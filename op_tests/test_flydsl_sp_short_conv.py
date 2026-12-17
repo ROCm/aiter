@@ -207,32 +207,99 @@ def _verify_edge_cases(device: torch.device) -> None:
     """Deterministic + random edge-case checks on 1 GPU (world=1, zero-IPC)."""
     from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
-    from aiter.ops.flydsl import (
-        SpHaloContext,
-        close_all_sp_halo_contexts,
-        get_or_create_sp_halo_ctx,
-        sp_fused_sconv,
-    )
-    from aiter.ops.flydsl import sp_short_conv as _sp_mod
+    from aiter.ops.flydsl import sp_fused_sconv
     from aiter.ops.flydsl.kernels.sp_short_conv import select_grid_x
 
-    assert SpHaloContext is _sp_mod.SpHaloContext
-    assert close_all_sp_halo_contexts is _sp_mod.close_all_sp_halo_contexts
-    assert get_or_create_sp_halo_ctx is _sp_mod.get_or_create_sp_halo_ctx
-    assert sp_fused_sconv is _sp_mod.sp_fused_sconv
-
     # select_grid_x invariants.
-    old_grid_env = os.environ.get("AITER_SP_SCONV_GRID")
-    try:
-        os.environ["AITER_SP_SCONV_GRID"] = "1"
-        assert select_grid_x(512, 9728, 256, world=4) >= 20
-        os.environ.pop("AITER_SP_SCONV_GRID", None)
-        assert select_grid_x(512, 4608, 512, world=1) >= 18
-    finally:
-        if old_grid_env is None:
-            os.environ.pop("AITER_SP_SCONV_GRID", None)
-        else:
-            os.environ["AITER_SP_SCONV_GRID"] = old_grid_env
+    assert select_grid_x(512, 9728, world=4) >= 20
+    assert select_grid_x(1, 512, world=1) >= 18
+
+    def _run_and_check(
+        label: str,
+        x_in: torch.Tensor,
+        w_in: torch.Tensor,
+        c_in: torch.Tensor,
+        meta: dict[str, torch.Tensor],
+        own: torch.Tensor,
+        *,
+        attention: torch.Tensor | None = None,
+        partial: torch.Tensor | None = None,
+        track_rows: torch.Tensor | None = None,
+        track_mask: torch.Tensor | None = None,
+        use_residual: bool = True,
+        prealloc_out: bool = True,
+    ) -> torch.Tensor:
+        T_loc, D_loc = x_in.shape
+        out_dt = (
+            partial.dtype
+            if (attention is not None and partial is not None)
+            else torch.bfloat16
+        )
+        out_buf = (
+            torch.full((T_loc, D_loc), float("nan"), dtype=out_dt, device=device)
+            if prealloc_out
+            else None
+        )
+        ns = torch.full(
+            (len(own), HALO_ROWS, D_loc),
+            float("nan"),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        c_before = c_in.clone()
+        got_y = sp_fused_sconv(
+            x_in,
+            w_in,
+            c_in,
+            ns,
+            safe_idx=meta["safe_idx"],
+            cache_mask=meta["cache_mask"],
+            cu=meta["cu"],
+            si=meta["si"],
+            query_start_loc=meta["qsl"],
+            cache_indices=meta["cache_indices"],
+            has_initial_state=meta["has_initial_state"],
+            owned=own,
+            valid_rows=T_loc,
+            attention=attention,
+            partial=partial,
+            track_rows=track_rows,
+            track_mask=track_mask,
+            use_residual=use_residual,
+            out=out_buf,
+        )
+        torch.cuda.synchronize(device)
+        assert torch.equal(c_in, c_before), f"{label}: sconv_cache mutated!"
+        assert not torch.isnan(got_y).any(), f"{label}: NaN in output"
+        ref_y, ref_ns = run_torch(
+            x_in,
+            w_in,
+            c_in,
+            meta["qsl"],
+            meta["cache_indices"],
+            meta["has_initial_state"],
+            attention=attention,
+            partial=partial,
+            track_rows=track_rows,
+            track_mask=track_mask,
+            owned=own,
+            use_residual=use_residual,
+        )
+        err_y = checkAllclose(
+            ref_y.to(dtypes.fp32),
+            got_y.to(dtypes.fp32),
+            rtol=1e-2,
+            atol=1e-2,
+            msg=f"{label} output",
+        )
+        assert err_y == 0, f"{label}: output mismatch {err_y:.4%}"
+        _assert_next_state(ns, ref_ns, own, track_rows, track_mask, label)
+        if attention is not None and partial is None and D_loc > 1000:
+            # Verify -0.0 signbit preserved on channel 1000.
+            assert torch.equal(
+                got_y[:, 1000].view(torch.uint16), ref_y[:, 1000].view(torch.uint16)
+            ), f"{label}: -0.0 signbit lost"
+        return got_y
 
     D = 4608
     # Sequence lengths 0, 1, 2, 3, 4 + long resumed sequence, slot=-1/-2, reserved slot=0.
@@ -295,6 +362,14 @@ def _verify_edge_cases(device: torch.device) -> None:
     owned_partial[B + 3] = False  # track_mask[3]=True but owned[B+3]=False -> NaN
     owned_partial[B + 2] = True  # track_mask[2]=False -> NaN
 
+    # Strided non-contiguous sconv_cache check.
+    pool = (
+        torch.randn((32, 4, HALO_ROWS, D), generator=g, device=device) * 0.3
+    ).bfloat16()
+    strided_cache = pool[:, 2]
+    assert not strided_cache.is_contiguous()
+    assert strided_cache.stride(0) == 4 * HALO_ROWS * D
+
     cases = [
         (
             "epilogue0_plain_fp32w",
@@ -344,16 +419,6 @@ def _verify_edge_cases(device: torch.device) -> None:
             False,
             cache,
         ),
-    ]
-
-    # Strided non-contiguous sconv_cache check.
-    pool = (
-        torch.randn((32, 4, HALO_ROWS, D), generator=g, device=device) * 0.3
-    ).bfloat16()
-    strided_cache = pool[:, 2]
-    assert not strided_cache.is_contiguous()
-    assert strided_cache.stride(0) == 4 * HALO_ROWS * D
-    cases.append(
         (
             "epilogue1_strided_cache",
             attn,
@@ -365,9 +430,8 @@ def _verify_edge_cases(device: torch.device) -> None:
             owned_partial,
             True,
             strided_cache,
-        )
-    )
-
+        ),
+    ]
     for (
         label,
         a_arg,
@@ -381,118 +445,37 @@ def _verify_edge_cases(device: torch.device) -> None:
         cache_arg,
     ) in cases:
         m = _build_metadata(seq_lens, has_init, slots, device, ci_dtype=ci_dt)
-        out_dt = (
-            p_arg.dtype if (a_arg is not None and p_arg is not None) else torch.bfloat16
-        )
-        out_buf = torch.full((T, D), float("nan"), dtype=out_dt, device=device)
-        ns = torch.full(
-            (len(own), HALO_ROWS, D), float("nan"), dtype=torch.bfloat16, device=device
-        )
-        cache_before = cache_arg.clone()
-        got_y = sp_fused_sconv(
+        _run_and_check(
+            label,
             x,
             w_arg,
             cache_arg,
-            ns,
-            safe_idx=m["safe_idx"],
-            cache_mask=m["cache_mask"],
-            cu=m["cu"],
-            si=m["si"],
-            query_start_loc=m["qsl"],
-            cache_indices=m["cache_indices"],
-            has_initial_state=m["has_initial_state"],
-            owned=own,
-            valid_rows=T,
+            m,
+            own,
             attention=a_arg,
             partial=p_arg,
             track_rows=tr_arg,
             track_mask=tm_arg,
             use_residual=use_res,
-            out=out_buf,
         )
-        torch.cuda.synchronize(device)
-        # sconv_cache must be strictly immutable during conv.
-        assert torch.equal(cache_arg, cache_before), f"{label}: sconv_cache mutated!"
-        assert not torch.isnan(got_y).any(), f"{label}: NaN in output"
-        ref_y, ref_ns = run_torch(
-            x,
-            w_arg,
-            cache_arg,
-            m["qsl"],
-            m["cache_indices"],
-            m["has_initial_state"],
-            attention=a_arg,
-            partial=p_arg,
-            track_rows=tr_arg,
-            track_mask=tm_arg,
-            owned=own,
-            use_residual=use_res,
-        )
-        err_y = checkAllclose(
-            ref_y.to(dtypes.fp32),
-            got_y.to(dtypes.fp32),
-            rtol=1e-2,
-            atol=1e-2,
-            msg=f"{label} output",
-        )
-        assert err_y == 0, f"{label}: output mismatch {err_y:.4%}"
-        _assert_next_state(ns, ref_ns, own, tr_arg, tm_arg, label)
-        if a_arg is not None and p_arg is None and use_res:
-            # Verify -0.0 signbit preserved on channel 1000.
-            assert torch.equal(
-                got_y[:, 1000].view(torch.uint16), ref_y[:, 1000].view(torch.uint16)
-            ), f"{label}: -0.0 signbit lost"
 
     # Dedicated negative cache_indices < -1 (ci=-2) with his=True & qlen=1 check.
-    m_neg = _build_metadata([1, 2], [True, True], [-2, 3], device)
-    x_neg = (torch.randn((3, D), generator=g, device=device) * 0.4).bfloat16()
-    ns_neg = torch.full(
-        (2, HALO_ROWS, D), float("nan"), dtype=torch.bfloat16, device=device
-    )
-    out_neg = torch.full((3, D), float("nan"), dtype=torch.bfloat16, device=device)
-    own_neg = torch.ones(2, dtype=torch.bool, device=device)
-    got_neg = sp_fused_sconv(
-        x_neg,
+    _run_and_check(
+        "neg_ci_lt_minus1",
+        (torch.randn((3, D), generator=g, device=device) * 0.4).bfloat16(),
         w_bf16,
         cache,
-        ns_neg,
-        safe_idx=m_neg["safe_idx"],
-        cache_mask=m_neg["cache_mask"],
-        cu=m_neg["cu"],
-        si=m_neg["si"],
-        query_start_loc=m_neg["qsl"],
-        cache_indices=m_neg["cache_indices"],
-        has_initial_state=m_neg["has_initial_state"],
-        owned=own_neg,
-        valid_rows=3,
-        out=out_neg,
+        _build_metadata([1, 2], [True, True], [-2, 3], device),
+        torch.ones(2, dtype=torch.bool, device=device),
     )
-    torch.cuda.synchronize(device)
-    ref_y_neg, ref_ns_neg = run_torch(
-        x_neg,
-        w_bf16,
-        cache,
-        m_neg["qsl"],
-        m_neg["cache_indices"],
-        m_neg["has_initial_state"],
-        owned=own_neg,
-    )
-    assert (
-        checkAllclose(
-            ref_y_neg.to(dtypes.fp32), got_neg.to(dtypes.fp32), rtol=1e-2, atol=1e-2
-        )
-        == 0
-    )
-    _assert_next_state(ns_neg, ref_ns_neg, own_neg, None, None, "neg_ci_lt_minus1")
 
     # Non-multiple-of-512 model_dim (D=520) with epilogue=1, partial_fp32=False/True, weight_fp32=True, has_track=True.
     D_odd = 520
     seq_odd = [0, 1, 3, 25, 2]
-    his_odd = [False, True, False, True, True]
-    slots_odd = [0, 2, -2, 4, PAD_SLOT_ID]
-    T_odd = sum(seq_odd)
-    B_odd = len(seq_odd)
-    m_odd = _build_metadata(seq_odd, his_odd, slots_odd, device)
+    T_odd, B_odd = sum(seq_odd), len(seq_odd)
+    m_odd = _build_metadata(
+        seq_odd, [False, True, False, True, True], [0, 2, -2, 4, PAD_SLOT_ID], device
+    )
     x_odd = (torch.randn((T_odd, D_odd), generator=g, device=device) * 0.4).bfloat16()
     a_odd = (torch.randn((T_odd, D_odd), generator=g, device=device) * 0.4).bfloat16()
     p_odd_bf16 = (
@@ -510,136 +493,47 @@ def _verify_edge_cases(device: torch.device) -> None:
     own_odd = torch.ones(2 * B_odd, dtype=torch.bool, device=device)
     own_odd[1] = False
     for p_label, p_odd in [("D520_pf0", p_odd_bf16), ("D520_pf1", p_odd_fp32)]:
-        out_odd = torch.full(
-            (T_odd, D_odd), float("nan"), dtype=p_odd.dtype, device=device
-        )
-        ns_odd = torch.full(
-            (2 * B_odd, HALO_ROWS, D_odd),
-            float("nan"),
-            dtype=torch.bfloat16,
-            device=device,
-        )
-        c_odd_before = c_odd.clone()
-        got_odd = sp_fused_sconv(
+        _run_and_check(
+            p_label,
             x_odd,
             w_odd_fp32,
             c_odd,
-            ns_odd,
-            safe_idx=m_odd["safe_idx"],
-            cache_mask=m_odd["cache_mask"],
-            cu=m_odd["cu"],
-            si=m_odd["si"],
-            query_start_loc=m_odd["qsl"],
-            cache_indices=m_odd["cache_indices"],
-            has_initial_state=m_odd["has_initial_state"],
-            owned=own_odd,
-            valid_rows=T_odd,
+            m_odd,
+            own_odd,
             attention=a_odd,
             partial=p_odd,
             track_rows=tr_odd,
             track_mask=tm_odd,
-            out=out_odd,
         )
-        torch.cuda.synchronize(device)
-        assert torch.equal(c_odd, c_odd_before), f"{p_label}: sconv_cache mutated!"
-        assert not torch.isnan(got_odd).any(), f"{p_label}: NaN in output"
-        ref_y_odd, ref_ns_odd = run_torch(
-            x_odd,
-            w_odd_fp32,
-            c_odd,
-            m_odd["qsl"],
-            m_odd["cache_indices"],
-            m_odd["has_initial_state"],
-            attention=a_odd,
-            partial=p_odd,
-            track_rows=tr_odd,
-            track_mask=tm_odd,
-            owned=own_odd,
-        )
-        assert (
-            checkAllclose(
-                ref_y_odd.to(dtypes.fp32), got_odd.to(dtypes.fp32), rtol=1e-2, atol=1e-2
-            )
-            == 0
-        ), f"{p_label}: output mismatch"
-        _assert_next_state(ns_odd, ref_ns_odd, own_odd, tr_odd, tm_odd, p_label)
 
     # Large 4096-row resumed sequence immutability & out=None check.
-    m_big = _build_metadata([4096], [True], [5], device)
-    x_big = (torch.randn((4096, D), generator=g, device=device) * 0.4).bfloat16()
-    a_big = (torch.randn((4096, D), generator=g, device=device) * 0.4).bfloat16()
-    p_big = (torch.randn((4096, D), generator=g, device=device) * 0.4).bfloat16()
-    ns_big = torch.full(
-        (1, HALO_ROWS, D), float("nan"), dtype=torch.bfloat16, device=device
-    )
-    own_big = torch.ones(1, dtype=torch.bool, device=device)
-    c_snap = cache.clone()
-    y_big = sp_fused_sconv(
-        x_big,
+    _run_and_check(
+        "4096_big",
+        (torch.randn((4096, D), generator=g, device=device) * 0.4).bfloat16(),
         w_bf16,
         cache,
-        ns_big,
-        safe_idx=m_big["safe_idx"],
-        cache_mask=m_big["cache_mask"],
-        cu=m_big["cu"],
-        si=m_big["si"],
-        query_start_loc=m_big["qsl"],
-        cache_indices=m_big["cache_indices"],
-        has_initial_state=m_big["has_initial_state"],
-        owned=own_big,
-        valid_rows=4096,
-        attention=a_big,
-        partial=p_big,
+        _build_metadata([4096], [True], [5], device),
+        torch.ones(1, dtype=torch.bool, device=device),
+        attention=(torch.randn((4096, D), generator=g, device=device) * 0.4).bfloat16(),
+        partial=(torch.randn((4096, D), generator=g, device=device) * 0.4).bfloat16(),
+        prealloc_out=False,
     )
-    torch.cuda.synchronize(device)
-    assert torch.equal(cache, c_snap), "4096-row resumed seq mutated sconv_cache!"
-    ref_y_big, ref_ns_big = run_torch(
-        x_big,
-        w_bf16,
-        cache,
-        m_big["qsl"],
-        m_big["cache_indices"],
-        m_big["has_initial_state"],
-        attention=a_big,
-        partial=p_big,
-        owned=own_big,
-    )
-    assert not torch.isnan(y_big).any(), "4096-row output contains NaN"
-    assert (
-        checkAllclose(
-            ref_y_big.to(dtypes.fp32), y_big.to(dtypes.fp32), rtol=1e-2, atol=1e-2
-        )
-        == 0
-    ), "4096-row output mismatch"
-    _assert_next_state(ns_big, ref_ns_big, own_big, None, None, "4096_big")
 
     # FakeTensorMode tracing check.
     with FakeTensorMode():
-        fx_x = torch.empty((16, D), dtype=torch.bfloat16, device=device)
-        fx_w = torch.empty((D, CONV_WIDTH), dtype=torch.bfloat16, device=device)
-        fx_c = torch.empty((4, HALO_ROWS, D), dtype=torch.bfloat16, device=device)
-        fx_ns = torch.empty((1, HALO_ROWS, D), dtype=torch.bfloat16, device=device)
-        fx_safe = torch.empty((1,), dtype=torch.int64, device=device)
-        fx_cm = torch.empty((1, 1, 1), dtype=torch.bool, device=device)
-        fx_cu = torch.empty((2,), dtype=torch.int64, device=device)
-        fx_si = torch.empty((16,), dtype=torch.int32, device=device)
-        fx_qsl = torch.empty((2,), dtype=torch.int32, device=device)
-        fx_ci = torch.empty((1,), dtype=torch.int32, device=device)
-        fx_his = torch.empty((1,), dtype=torch.bool, device=device)
-        fx_own = torch.empty((1,), dtype=torch.bool, device=device)
         fx_y = sp_fused_sconv(
-            fx_x,
-            fx_w,
-            fx_c,
-            fx_ns,
-            safe_idx=fx_safe,
-            cache_mask=fx_cm,
-            cu=fx_cu,
-            si=fx_si,
-            query_start_loc=fx_qsl,
-            cache_indices=fx_ci,
-            has_initial_state=fx_his,
-            owned=fx_own,
+            torch.empty((16, D), dtype=torch.bfloat16, device=device),
+            torch.empty((D, CONV_WIDTH), dtype=torch.bfloat16, device=device),
+            torch.empty((4, HALO_ROWS, D), dtype=torch.bfloat16, device=device),
+            torch.empty((1, HALO_ROWS, D), dtype=torch.bfloat16, device=device),
+            safe_idx=torch.empty((1,), dtype=torch.int64, device=device),
+            cache_mask=torch.empty((1, 1, 1), dtype=torch.bool, device=device),
+            cu=torch.empty((2,), dtype=torch.int64, device=device),
+            si=torch.empty((16,), dtype=torch.int32, device=device),
+            query_start_loc=torch.empty((2,), dtype=torch.int32, device=device),
+            cache_indices=torch.empty((1,), dtype=torch.int32, device=device),
+            has_initial_state=torch.empty((1,), dtype=torch.bool, device=device),
+            owned=torch.empty((1,), dtype=torch.bool, device=device),
             valid_rows=16,
         )
         assert isinstance(fx_y, FakeTensor)
@@ -648,7 +542,6 @@ def _verify_edge_cases(device: torch.device) -> None:
     # Focused host-validation checks.
     m0 = _build_metadata(seq_lens, has_init, slots, device)
     ns_val = torch.empty((B, HALO_ROWS, D), dtype=torch.bfloat16, device=device)
-    own_val = torch.ones(B, dtype=torch.bool, device=device)
     base_kw = {
         "safe_idx": m0["safe_idx"],
         "cache_mask": m0["cache_mask"],
@@ -657,92 +550,71 @@ def _verify_edge_cases(device: torch.device) -> None:
         "query_start_loc": m0["qsl"],
         "cache_indices": m0["cache_indices"],
         "has_initial_state": m0["has_initial_state"],
-        "owned": own_val,
+        "owned": torch.ones(B, dtype=torch.bool, device=device),
         "valid_rows": T,
     }
-    _expect_value_error(
-        lambda: sp_fused_sconv(
-            x, w_bf16, cache, ns_val, **{**base_kw, "si": m0["si"].long()}
+    bad_cases: list[tuple[str, dict[str, torch.Tensor], dict[str, object]]] = [
+        ("si wrong dtype", {}, {"si": m0["si"].long()}),
+        ("cu wrong dtype", {}, {"cu": m0["cu"].int()}),
+        (
+            "cache_indices wrong dtype",
+            {},
+            {"cache_indices": m0["cache_indices"].to(torch.int16)},
         ),
-        "si wrong dtype",
-    )
-    _expect_value_error(
-        lambda: sp_fused_sconv(
-            x, w_bf16, cache, ns_val, **{**base_kw, "cu": m0["cu"].int()}
+        (
+            "owned len B with track_rows",
+            {
+                "ns": torch.empty(
+                    (2 * B, HALO_ROWS, D), dtype=torch.bfloat16, device=device
+                )
+            },
+            {"track_rows": trows, "track_mask": tmask_active},
         ),
-        "cu wrong dtype",
-    )
-    _expect_value_error(
-        lambda: sp_fused_sconv(
-            x,
-            w_bf16,
-            cache,
-            ns_val,
-            **{**base_kw, "cache_indices": m0["cache_indices"].to(torch.int16)},
+        ("non-contiguous weight_2d", {"w": w_bf16.t().contiguous().t()}, {}),
+        (
+            "non-contiguous attention",
+            {},
+            {"attention": torch.empty((D, T), dtype=torch.bfloat16, device=device).t()},
         ),
-        "cache_indices wrong dtype",
-    )
-    _expect_value_error(
-        lambda: sp_fused_sconv(
-            x,
-            w_bf16,
-            cache,
-            torch.empty((2 * B, HALO_ROWS, D), dtype=torch.bfloat16, device=device),
-            **base_kw,
-            track_rows=trows,
-            track_mask=tmask_active,
+        (
+            "non-contiguous si",
+            {},
+            {"si": torch.zeros(2 * T, dtype=torch.int32, device=device)[::2]},
         ),
-        "owned len B with track_rows",
-    )
-    w_nc = w_bf16.t().contiguous().t()
-    _expect_value_error(
-        lambda: sp_fused_sconv(x, w_nc, cache, ns_val, **base_kw),
-        "non-contiguous weight_2d",
-    )
-    attn_nc = torch.empty((D, T), dtype=torch.bfloat16, device=device).t()
-    _expect_value_error(
-        lambda: sp_fused_sconv(x, w_bf16, cache, ns_val, **base_kw, attention=attn_nc),
-        "non-contiguous attention",
-    )
-    si_nc = torch.zeros(2 * T, dtype=torch.int32, device=device)[::2]
-    _expect_value_error(
-        lambda: sp_fused_sconv(x, w_bf16, cache, ns_val, **{**base_kw, "si": si_nc}),
-        "non-contiguous si",
-    )
-    _expect_value_error(
-        lambda: sp_fused_sconv(x, w_bf16, cache, ns_val, **base_kw, out=x),
-        "out aliases x_win",
-    )
-    _expect_value_error(
-        lambda: sp_fused_sconv(x, w_bf16, cache, cache[:B], **base_kw),
-        "next_state overlaps sconv_cache",
-    )
-    bad_c1 = torch.as_strided(cache, (2, HALO_ROWS, D), (HALO_ROWS * D, D // 2, 1))
-    _expect_value_error(
-        lambda: sp_fused_sconv(x, w_bf16, bad_c1, ns_val, **base_kw),
-        "sconv_cache stride(1) < D",
-    )
-    bad_c_align = torch.as_strided(
-        cache,
-        (2, HALO_ROWS, D),
-        (HALO_ROWS * (D + 4), D + 4, 1),
-    )
-    _expect_value_error(
-        lambda: sp_fused_sconv(x, w_bf16, bad_c_align, ns_val, **base_kw),
-        "sconv_cache unaligned stride(1)",
-    )
-    _expect_value_error(
-        lambda: sp_fused_sconv(
-            x, w_bf16, cache, ns_val, **{**base_kw, "valid_rows": 0}
+        ("out aliases x_win", {}, {"out": x}),
+        ("next_state overlaps sconv_cache", {"ns": cache[:B]}, {}),
+        (
+            "sconv_cache stride(1) < D",
+            {
+                "c": torch.as_strided(
+                    cache, (2, HALO_ROWS, D), (HALO_ROWS * D, D // 2, 1)
+                )
+            },
+            {},
         ),
-        "world=1 valid_rows=0",
-    )
-    _expect_value_error(
-        lambda: sp_fused_sconv(
-            x, w_bf16, cache, ns_val, **{**base_kw, "valid_rows": T - 1}
+        (
+            "sconv_cache unaligned stride(1)",
+            {
+                "c": torch.as_strided(
+                    cache, (2, HALO_ROWS, D), (HALO_ROWS * (D + 4), D + 4, 1)
+                )
+            },
+            {},
         ),
-        "world=1 valid_rows=T-1",
-    )
+        ("world=1 valid_rows=0", {}, {"valid_rows": 0}),
+        ("world=1 valid_rows=T-1", {}, {"valid_rows": T - 1}),
+    ]
+    for desc, pos_ov, kw_ov in bad_cases:
+        _expect_value_error(
+            lambda p=pos_ov, k=kw_ov: sp_fused_sconv(
+                p.get("x", x),
+                p.get("w", w_bf16),
+                p.get("c", cache),
+                p.get("ns", ns_val),
+                **{**base_kw, **k},
+            ),
+            desc,
+        )
 
 
 @benchmark()
@@ -883,6 +755,61 @@ def _run_dist_sp_verification() -> None:
     gloo = dist.new_group(backend="gloo")
 
     D = 4608
+    blk_start = 0 if rank == 0 else HALO_ROWS
+
+    def _fill_rank_x(x_dst: torch.Tensor, x_src: torch.Tensor, S_loc: int) -> None:
+        # Leave incoming halo rows as NaN to prove IPC halo exchange populates them.
+        x_dst.fill_(float("nan"))
+        x_dst[blk_start : blk_start + S_loc].copy_(
+            x_src[rank * S_loc : (rank + 1) * S_loc]
+        )
+
+    def _check_rank_out(
+        out_win: torch.Tensor,
+        ref_y: torch.Tensor,
+        ns_local: torch.Tensor,
+        ref_ns: torch.Tensor,
+        write_mask: torch.Tensor,
+        S_loc: int,
+        T_loc: int,
+        label: str,
+    ) -> None:
+        assert not torch.isnan(out_win).any(), f"{label} rank {rank}: NaN in out"
+        lo, hi = rank * S_loc, min((rank + 1) * S_loc, T_loc)
+        err_blk = checkAllclose(
+            ref_y[lo:hi].float(),
+            out_win[blk_start : blk_start + (hi - lo)].float(),
+            rtol=1e-2,
+            atol=1e-2,
+        )
+        assert err_blk == 0, f"{label} rank {rank}: block err={err_blk}"
+        if (~write_mask).any():
+            assert torch.isnan(
+                ns_local[~write_mask]
+            ).all(), f"{label} rank {rank}: untouched next_state overwritten"
+        if write_mask.any():
+            assert not torch.isnan(
+                ns_local[write_mask]
+            ).any(), f"{label} rank {rank}: NaN in written next_state"
+            err_loc = checkAllclose(
+                ref_ns[write_mask].float(),
+                ns_local[write_mask].float(),
+                rtol=0.0,
+                atol=0.0,
+            )
+            assert err_loc == 0, f"{label} rank {rank}: local next_state err={err_loc}"
+
+    def _make_single_seq_win(S_loc: int):
+        T_loc = S_loc * world
+        win_loc = S_loc + HALO_ROWS
+        off_loc = 0 if rank == 0 else rank * S_loc - HALO_ROWS
+        meta_loc = _build_metadata([T_loc], [True], [3], dev)
+        cu_loc = (meta_loc["cu"] - off_loc).clamp(0, win_loc)
+        qsl_loc = (meta_loc["qsl"] - off_loc).clamp(0, win_loc).to(torch.int32)
+        si_loc = meta_loc["si"][off_loc : off_loc + win_loc]
+        own_loc = torch.tensor([rank == world - 1], dtype=torch.bool, device=dev)
+        return T_loc, win_loc, off_loc, meta_loc, cu_loc, qsl_loc, si_loc, own_loc
+
     ctx = SpHaloContext(dist.group.WORLD, model_dim=D, device=dev)
     try:
         # 1. T=1001 (S=251, T%4!=0, S%32!=0), lens 0..4, BOS/EOS at shard boundaries +-1..3,
@@ -974,20 +901,14 @@ def _run_dist_sp_verification() -> None:
             trows_win = (trows_t - offset).clamp(0, win_rows - 1)
 
             qsl_l = meta_full["qsl"].long()
-            slens = qsl_l[1:] - qsl_l[:-1]
-            seq_owned = (((qsl_l[1:] - 1) // S) == rank) & (slens > 0)
+            seq_owned = (((qsl_l[1:] - 1) // S) == rank) & (
+                (qsl_l[1:] - qsl_l[:-1]) > 0
+            )
             trk_owned = ((trows_t[:, -1] // S) == rank) & tmask_t
             owned = torch.cat([seq_owned, trk_owned])
 
-            # Fill incoming halo slots with NaN to prove IPC halo exchange populated them!
-            x_win = torch.full(
-                (win_rows, D), float("nan"), dtype=torch.bfloat16, device=dev
-            )
-            own_blk = x_pad[rank * S : (rank + 1) * S]
-            if rank == 0:
-                x_win[:S].copy_(own_blk)
-            else:
-                x_win[HALO_ROWS : HALO_ROWS + S].copy_(own_blk)
+            x_win = torch.empty((win_rows, D), dtype=torch.bfloat16, device=dev)
+            _fill_rank_x(x_win, x_pad, S)
             a_win = a_pad[offset : offset + win_rows]
             p_win = p_pad[offset : offset + win_rows] if epi == 1 else None
             out_win = torch.full(
@@ -1020,35 +941,10 @@ def _run_dist_sp_verification() -> None:
             )
             ctx.check_error()
 
-            # Check owned live block rows against full-row FP32 oracle.
-            assert not torch.isnan(y_win).any(), f"{case_name} rank {rank}: NaN in out"
-            blk_start = 0 if rank == 0 else HALO_ROWS
-            lo, hi = rank * S, min((rank + 1) * S, T)
-            got_blk = y_win[blk_start : blk_start + (hi - lo)]
-            err_blk = checkAllclose(
-                ref_y_full[lo:hi].float(), got_blk.float(), rtol=1e-2, atol=1e-2
-            )
-            assert err_blk == 0, f"{case_name} rank {rank}: block err={err_blk}"
-
-            # Verify untouched slots remain NaN, then mask and reduce across ranks.
             write_mask = torch.cat([seq_owned, trk_owned & tmask_t])
-            if (~write_mask).any():
-                assert torch.isnan(
-                    ns_local[~write_mask]
-                ).all(), f"{case_name} rank {rank}: untouched next_state overwritten"
-            if write_mask.any():
-                assert not torch.isnan(
-                    ns_local[write_mask]
-                ).any(), f"{case_name} rank {rank}: NaN in written next_state"
-                err_loc = checkAllclose(
-                    ref_ns_full[write_mask].float(),
-                    ns_local[write_mask].float(),
-                    rtol=0.0,
-                    atol=0.0,
-                )
-                assert (
-                    err_loc == 0
-                ), f"{case_name} rank {rank}: local next_state err={err_loc}"
+            _check_rank_out(
+                y_win, ref_y_full, ns_local, ref_ns_full, write_mask, S, T, case_name
+            )
             ns_sum = torch.where(
                 write_mask.view(-1, 1, 1), ns_local, torch.zeros_like(ns_local)
             )
@@ -1066,15 +962,9 @@ def _run_dist_sp_verification() -> None:
         # 2. 10x back-to-back CUDAGraph replays with NO intervening all_reduce (2.5x HALO_SLOTS
         #    wrap stress test validating ack backpressure & last-post-CTA epoch advance!).
         S_cg = 512
-        T_cg = S_cg * world
-        win_cg = S_cg + HALO_ROWS
-        offset_cg = 0 if rank == 0 else rank * S_cg - HALO_ROWS
-        meta_cg = _build_metadata([T_cg], [True], [3], dev)
-        cu_cg = (meta_cg["cu"] - offset_cg).clamp(0, win_cg)
-        qsl_cg = (meta_cg["qsl"] - offset_cg).clamp(0, win_cg).to(torch.int32)
-        si_cg = meta_cg["si"][offset_cg : offset_cg + win_cg]
-        owned_cg = torch.tensor([rank == world - 1], dtype=torch.bool, device=dev)
-
+        T_cg, win_cg, offset_cg, meta_cg, cu_cg, qsl_cg, si_cg, owned_cg = (
+            _make_single_seq_win(S_cg)
+        )
         x_cg = torch.empty((win_cg, D), dtype=torch.bfloat16, device=dev)
         a_cg = torch.randn((win_cg, D), dtype=torch.bfloat16, device=dev) * 0.3
         p_cg = torch.randn((win_cg, D), dtype=torch.bfloat16, device=dev) * 0.3
@@ -1121,158 +1011,76 @@ def _run_dist_sp_verification() -> None:
         s_cap.synchronize()
         dist.barrier(group=gloo)
 
-        # Replay 10 times back-to-back on the stream without host sync between replays,
-        # then check final mutated replay against FP32 oracle.
         with torch.cuda.stream(s_cap):
             for _ in range(9):
                 cg.replay()
         s_cap.synchronize()
         dist.barrier(group=gloo)
 
-        g_fin = torch.Generator(device=dev).manual_seed(9999)
-        x_fin = (torch.randn((T_cg, D), generator=g_fin, device=dev) * 0.4).bfloat16()
-        a_fin = (torch.randn((T_cg, D), generator=g_fin, device=dev) * 0.4).bfloat16()
-        p_fin = (torch.randn((T_cg, D), generator=g_fin, device=dev) * 0.4).bfloat16()
-        x_cg.fill_(float("nan"))
-        out_cg.fill_(float("nan"))
-        ns_cg.fill_(float("nan"))
-        if rank == 0:
-            x_cg[:S_cg].copy_(x_fin[:S_cg])
-        else:
-            x_cg[HALO_ROWS : HALO_ROWS + S_cg].copy_(
-                x_fin[rank * S_cg : (rank + 1) * S_cg]
+        # Check final mutated CUDAGraph replay and post-ctx.reset() launch against FP32 oracle.
+        for label, seed, use_cg in [
+            ("CG wrap replay", 9999, True),
+            ("Post-reset", 12345, False),
+        ]:
+            if not use_cg:
+                del cg
+                ctx.reset()
+                assert int(ctx.epoch_buf[0].item()) == 1
+            g_step = torch.Generator(device=dev).manual_seed(seed)
+            x_step = (
+                torch.randn((T_cg, D), generator=g_step, device=dev) * 0.4
+            ).bfloat16()
+            a_step = (
+                torch.randn((T_cg, D), generator=g_step, device=dev) * 0.4
+            ).bfloat16()
+            p_step = (
+                torch.randn((T_cg, D), generator=g_step, device=dev) * 0.4
+            ).bfloat16()
+            _fill_rank_x(x_cg, x_step, S_cg)
+            out_cg.fill_(float("nan"))
+            ns_cg.fill_(float("nan"))
+            a_cg.copy_(a_step[offset_cg : offset_cg + win_cg])
+            p_cg.copy_(p_step[offset_cg : offset_cg + win_cg])
+            if use_cg:
+                with torch.cuda.stream(s_cap):
+                    cg.replay()
+                s_cap.synchronize()
+            else:
+                _cg_body()
+                assert int(ctx.epoch_buf[0].item()) == 2
+            ctx.check_error()
+            ref_step, ref_ns_step = run_torch(
+                x_step,
+                w_cg,
+                c_cg,
+                meta_cg["qsl"],
+                meta_cg["cache_indices"],
+                meta_cg["has_initial_state"],
+                attention=a_step,
+                partial=p_step,
             )
-        a_cg.copy_(a_fin[offset_cg : offset_cg + win_cg])
-        p_cg.copy_(p_fin[offset_cg : offset_cg + win_cg])
-        with torch.cuda.stream(s_cap):
-            cg.replay()
-        s_cap.synchronize()
-        ctx.check_error()
-        del cg
-
-        ref_fin, ref_ns_fin = run_torch(
-            x_fin,
-            w_cg,
-            c_cg,
-            meta_cg["qsl"],
-            meta_cg["cache_indices"],
-            meta_cg["has_initial_state"],
-            attention=a_fin,
-            partial=p_fin,
-        )
-        blk_s = 0 if rank == 0 else HALO_ROWS
-        assert not torch.isnan(out_cg).any(), f"CG wrap replay rank {rank}: NaN in out"
-        err_fin = checkAllclose(
-            ref_fin[rank * S_cg : (rank + 1) * S_cg].float(),
-            out_cg[blk_s : blk_s + S_cg].float(),
-            rtol=1e-2,
-            atol=1e-2,
-        )
-        assert err_fin == 0, f"CG wrap replay rank {rank}: err={err_fin}"
-        if bool(owned_cg[0].item()):
-            assert not torch.isnan(ns_cg).any(), f"CG wrap rank {rank}: NaN in ns_cg"
-            err_ns_cg = checkAllclose(
-                ref_ns_fin.float(), ns_cg.float(), rtol=0.0, atol=0.0
+            _check_rank_out(
+                out_cg, ref_step, ns_cg, ref_ns_step, owned_cg, S_cg, T_cg, label
             )
-            assert err_ns_cg == 0, f"CG wrap rank {rank}: ns_cg err={err_ns_cg}"
-        else:
-            assert torch.isnan(
-                ns_cg
-            ).all(), f"CG wrap rank {rank}: non-owner wrote ns_cg"
-
-        # 3. Verify ctx.reset() + one post-reset launch.
-        ctx.reset()
-        assert int(ctx.epoch_buf[0].item()) == 1
-        g_rst = torch.Generator(device=dev).manual_seed(12345)
-        x_rst_full = (
-            torch.randn((T_cg, D), generator=g_rst, device=dev) * 0.4
-        ).bfloat16()
-        a_rst_full = (
-            torch.randn((T_cg, D), generator=g_rst, device=dev) * 0.4
-        ).bfloat16()
-        p_rst_full = (
-            torch.randn((T_cg, D), generator=g_rst, device=dev) * 0.4
-        ).bfloat16()
-        x_cg.fill_(float("nan"))
-        out_cg.fill_(float("nan"))
-        ns_cg.fill_(float("nan"))
-        if rank == 0:
-            x_cg[:S_cg].copy_(x_rst_full[:S_cg])
-        else:
-            x_cg[HALO_ROWS : HALO_ROWS + S_cg].copy_(
-                x_rst_full[rank * S_cg : (rank + 1) * S_cg]
-            )
-        a_cg.copy_(a_rst_full[offset_cg : offset_cg + win_cg])
-        p_cg.copy_(p_rst_full[offset_cg : offset_cg + win_cg])
-        sp_fused_sconv(
-            x_cg,
-            w_cg,
-            c_cg,
-            ns_cg,
-            safe_idx=meta_cg["safe_idx"],
-            cache_mask=meta_cg["cache_mask"],
-            cu=cu_cg,
-            si=si_cg,
-            query_start_loc=qsl_cg,
-            cache_indices=meta_cg["cache_indices"],
-            has_initial_state=meta_cg["has_initial_state"],
-            owned=owned_cg,
-            valid_rows=S_cg,
-            ctx=ctx,
-            attention=a_cg,
-            partial=p_cg,
-            out=out_cg,
-        )
-        ctx.check_error()
-        assert int(ctx.epoch_buf[0].item()) == 2
-        ref_rst, ref_ns_rst = run_torch(
-            x_rst_full,
-            w_cg,
-            c_cg,
-            meta_cg["qsl"],
-            meta_cg["cache_indices"],
-            meta_cg["has_initial_state"],
-            attention=a_rst_full,
-            partial=p_rst_full,
-        )
-        assert not torch.isnan(out_cg).any(), f"Post-reset rank {rank}: NaN in out"
-        err_rst = checkAllclose(
-            ref_rst[rank * S_cg : (rank + 1) * S_cg].float(),
-            out_cg[blk_s : blk_s + S_cg].float(),
-            rtol=1e-2,
-            atol=1e-2,
-        )
-        assert err_rst == 0, f"Post-reset rank {rank}: err={err_rst}"
-        if bool(owned_cg[0].item()):
-            assert not torch.isnan(ns_cg).any(), f"Post-reset rank {rank}: NaN in ns"
-            assert (
-                checkAllclose(ref_ns_rst.float(), ns_cg.float(), rtol=0.0, atol=0.0)
-                == 0
-            )
-        else:
-            assert torch.isnan(
-                ns_cg
-            ).all(), f"Post-reset rank {rank}: non-owner wrote ns"
         dist.barrier(group=gloo)
         if rank == 0:
             aiter.logger.info(
                 "[PASS] dist 10x back-to-back CUDAGraph HALO_SLOTS wrap + ctx.reset()"
             )
 
-        # 4. When world > 2, verify large D > 6144 (n_batch > 8) sequential rank-1 push.
+        # 3. When world > 2, verify large D > 6144 (n_batch > 8) sequential rank-1 push.
         if world > 2:
-            D_lg = 6656
-            S_lg = 16
-            T_lg = S_lg * world
-            win_lg = S_lg + HALO_ROWS
-            offset_lg = 0 if rank == 0 else rank * S_lg - HALO_ROWS
+            D_lg, S_lg = 6656, 16
+            T_lg, win_lg, offset_lg, meta_lg, cu_lg, qsl_lg, si_lg, own_lg = (
+                _make_single_seq_win(S_lg)
+            )
             ctx_lg = SpHaloContext(dist.group.WORLD, model_dim=D_lg, device=dev)
             try:
                 g_lg = torch.Generator(device=dev).manual_seed(777)
-                x_lg_full = (
+                x_lg = (
                     torch.randn((T_lg, D_lg), generator=g_lg, device=dev) * 0.4
                 ).bfloat16()
-                a_lg_full = (
+                a_lg = (
                     torch.randn((T_lg, D_lg), generator=g_lg, device=dev) * 0.4
                 ).bfloat16()
                 w_lg = (
@@ -1281,22 +1089,8 @@ def _run_dist_sp_verification() -> None:
                 c_lg = (
                     torch.randn((8, HALO_ROWS, D_lg), generator=g_lg, device=dev) * 0.25
                 ).bfloat16()
-                meta_lg = _build_metadata([T_lg], [True], [3], dev)
-                cu_lg = (meta_lg["cu"] - offset_lg).clamp(0, win_lg)
-                qsl_lg = (meta_lg["qsl"] - offset_lg).clamp(0, win_lg).to(torch.int32)
-                si_lg = meta_lg["si"][offset_lg : offset_lg + win_lg]
-                own_lg = torch.tensor([rank == world - 1], dtype=torch.bool, device=dev)
-
-                x_win_lg = torch.full(
-                    (win_lg, D_lg), float("nan"), dtype=torch.bfloat16, device=dev
-                )
-                if rank == 0:
-                    x_win_lg[:S_lg].copy_(x_lg_full[:S_lg])
-                else:
-                    x_win_lg[HALO_ROWS : HALO_ROWS + S_lg].copy_(
-                        x_lg_full[rank * S_lg : (rank + 1) * S_lg]
-                    )
-                a_win_lg = a_lg_full[offset_lg : offset_lg + win_lg]
+                x_win_lg = torch.empty((win_lg, D_lg), dtype=torch.bfloat16, device=dev)
+                _fill_rank_x(x_win_lg, x_lg, S_lg)
                 out_lg = torch.full(
                     (win_lg, D_lg), float("nan"), dtype=torch.bfloat16, device=dev
                 )
@@ -1318,39 +1112,22 @@ def _run_dist_sp_verification() -> None:
                     owned=own_lg,
                     valid_rows=S_lg,
                     ctx=ctx_lg,
-                    attention=a_win_lg,
+                    attention=a_lg[offset_lg : offset_lg + win_lg],
                     out=out_lg,
                 )
                 ctx_lg.check_error()
                 ref_lg, ref_ns_lg = run_torch(
-                    x_lg_full,
+                    x_lg,
                     w_lg,
                     c_lg,
                     meta_lg["qsl"],
                     meta_lg["cache_indices"],
                     meta_lg["has_initial_state"],
-                    attention=a_lg_full,
+                    attention=a_lg,
                 )
-                blk_lg = 0 if rank == 0 else HALO_ROWS
-                assert not torch.isnan(out_lg).any()
-                assert (
-                    checkAllclose(
-                        ref_lg[rank * S_lg : (rank + 1) * S_lg].float(),
-                        out_lg[blk_lg : blk_lg + S_lg].float(),
-                        rtol=1e-2,
-                        atol=1e-2,
-                    )
-                    == 0
+                _check_rank_out(
+                    out_lg, ref_lg, ns_lg, ref_ns_lg, own_lg, S_lg, T_lg, f"D={D_lg}"
                 )
-                if bool(own_lg[0].item()):
-                    assert (
-                        checkAllclose(
-                            ref_ns_lg.float(), ns_lg.float(), rtol=0.0, atol=0.0
-                        )
-                        == 0
-                    )
-                else:
-                    assert torch.isnan(ns_lg).all()
                 dist.barrier(group=gloo)
                 if rank == 0:
                     aiter.logger.info(

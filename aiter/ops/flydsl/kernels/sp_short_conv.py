@@ -22,8 +22,7 @@ Architecture & invariants:
     on halo-independent interior rows using ``xcd_local_4`` CTA-to-tile mapping (4
     consecutive sub-tiles per XCD across 8 XCDs for L2 reuse), a 4-row sliding register
     window (1x ``x`` load per row), packed ``v_pk_{fma,add,mul}_f32`` arithmetic, and
-    ``AUX_NT`` streaming reads/stores (``stream_aux_mode="nt_out"``) on dead
-    ``attention`` / ``partial`` / ``out`` tensors.
+    ``AUX_NT`` streaming reads/stores on dead ``attention`` / ``partial`` / ``out`` tensors.
   - Only CTAs ``0..n_post_ctas-1`` (``n_post_ctas = max(n_col_tiles, 18) << NUM_CUS``) wait
     on the local halo-ready epoch word to finish boundary conv rows, EOS state staging, and
     masked track snapshots; the last arriving post-halo CTA advances ``epoch_buf`` cleanly.
@@ -31,8 +30,6 @@ Architecture & invariants:
 """
 
 from __future__ import annotations
-
-import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -45,7 +42,6 @@ from aiter.ops.flydsl.kernels import communication_ops_utils as comm
 # CDNA4 MUBUF cache-policy (CPol / aux) bits: SC0 = 1, NT = 2, SC1 = 16.
 AUX_NONE = 0
 AUX_NT = 2
-AUX_SC1_NT = comm.CACHE_DEVICE | AUX_NT
 
 CONV_WIDTH = 4
 HALO_ROWS = 3
@@ -125,7 +121,7 @@ def _agent_st_u32(addr_i64: fx.Int64, val: fx.Int32) -> None:
 
 
 def _pack_bf16x2(a: fx.Float32, b: fx.Float32) -> fx.Int32:
-    # Hardware RNE bf16x2 pack (v_cvt_pk_bf16_f32); no direct packed fx helper in 0.5.5.
+    # Hardware RNE bf16x2 pack (v_cvt_pk_bf16_f32); no direct packed fx helper in 0.6.0.
     return fx.Int32(
         rocdl.cvt_pk_bf16_f32(fx.Float32(a).ir_value(), fx.Float32(b).ir_value())
     )
@@ -142,7 +138,7 @@ def _v_pk_fma_f32(
     a: fx.Vector, b: fx.Vector, c: fx.Vector, *, scalar_c: bool = False
 ) -> fx.Vector:
     # Inline packed IEEE-754 v_pk_fma_f32 gives 2x VALU throughput while keeping
-    # exact non-reassociated tap FMA order (no stable packed non-contracting fx op in 0.5.5).
+    # exact non-reassociated tap FMA order (no stable packed non-contracting fx op in 0.6.0).
     constraint = "=v,v,v,s" if scalar_c else "=v,v,v,v"
     return fx.Vector(
         _llvm.inline_asm(
@@ -157,7 +153,7 @@ def _v_pk_fma_f32(
 
 def _v_pk_add_f32(a: fx.Vector, b: fx.Vector, *, scalar_a: bool = False) -> fx.Vector:
     # Blocks LLVM FMA contraction across residual/epilogue adds while keeping 2x packed VALU
-    # throughput and preserving signed -0.0 semantics (no non-contracting packed fx op in 0.5.5).
+    # throughput and preserving signed -0.0 semantics (no non-contracting packed fx op in 0.6.0).
     constraint = "=v,s,v" if scalar_a else "=v,v,v"
     return fx.Vector(
         _llvm.inline_asm(
@@ -224,66 +220,17 @@ def _pack_v4_bf16_pk(pairs: list[fx.Vector]) -> fx.Vector:
     return fx.Vector.from_elements(words, fx.Int32)
 
 
-def _resolve_stream_aux(mode: str) -> tuple[int, int]:
-    if mode == "nt":
-        return AUX_NT, AUX_NONE
-    if mode == "nt_out":
-        return AUX_NT, AUX_NT
-    if mode == "only_out_nt":
-        return AUX_NONE, AUX_NT
-    if mode == "sc1_nt":
-        return AUX_SC1_NT, AUX_NONE
-    if mode == "sc1_nt_out":
-        return AUX_SC1_NT, AUX_SC1_NT
-    if mode == "sc1":
-        return AUX_SC1_NT, comm.CACHE_DEVICE
-    return AUX_NONE, AUX_NONE
-
-
-def parse_stream_aux_env() -> str:
-    raw = os.environ.get("AITER_SP_SCONV_AUX", "nt_out").strip().lower()
-    if raw not in (
-        "none",
-        "nt",
-        "nt_out",
-        "only_out_nt",
-        "sc1_nt",
-        "sc1_nt_out",
-        "sc1",
-    ):
-        return "nt_out"
-    return raw
-
-
-def parse_block_threads_env() -> int:
-    raw = os.environ.get("AITER_SP_SCONV_THREADS", "256").strip()
-    return 512 if raw == "512" else 256
-
-
-def select_grid_x(
-    valid_rows: int, model_dim: int, block_threads: int, world: int = 1
-) -> int:
+def select_grid_x(valid_rows: int, model_dim: int, world: int = 1) -> int:
     n_col_tiles = (model_dim + _BN - 1) // _BN
     min_grid = max(n_col_tiles + (1 if world > 1 else 0), _POST_CTAS_MIN)
-    ov = os.environ.get("AITER_SP_SCONV_GRID", "").strip()
-    if ov:
-        return max(min_grid, int(ov))
-    if block_threads == 256:
-        if valid_rows <= 1024:
-            target = 1280
-        elif valid_rows <= 2560:
-            target = 1536
-        elif valid_rows <= 5120:
-            target = 4096
-        else:
-            target = 6144
+    if valid_rows <= 1024:
+        target = 1280
+    elif valid_rows <= 2560:
+        target = 1536
+    elif valid_rows <= 5120:
+        target = 4096
     else:
-        if valid_rows <= 1024:
-            target = 512
-        elif valid_rows <= 4096:
-            target = 1024
-        else:
-            target = 2048
+        target = 6144
     cap = max(min_grid, valid_rows * n_col_tiles)
     return max(min_grid, min(target, cap))
 
@@ -298,8 +245,6 @@ def build_sp_short_conv_launcher(
     has_track: bool,
     ci_i64: bool,
     use_residual: bool,
-    stream_aux_mode: str = "nt_out",
-    block_threads: int = 256,
 ):
     """Build a FlyDSL ``@flyc.jit`` launcher for standalone fused SP short convolution."""
     if model_dim <= 0 or model_dim % 8 != 0:
@@ -308,13 +253,12 @@ def build_sp_short_conv_launcher(
         raise ValueError(f"epilogue={epilogue} must be 0, 1, or 2")
     if epilogue != 1 and partial_fp32:
         raise ValueError("partial_fp32=True is only valid when epilogue == 1")
-    if block_threads not in (256, 512):
-        raise ValueError(f"block_threads={block_threads} must be 256 or 512")
 
+    block_threads = 256
     halo_slot0_off, halo_slot_bytes = compute_halo_layout(world, model_dim)
-    waves_per_wg = block_threads // 64
-    waves_shift = 2 if waves_per_wg == 4 else 3
-    waves_mask = waves_per_wg - 1
+    waves_per_wg = 4
+    waves_shift = 2
+    waves_mask = 3
     row_bytes = model_dim * 2
     row_bytes_f32 = model_dim * 4
     row_dwords = model_dim // 2
@@ -326,13 +270,11 @@ def build_sp_short_conv_launcher(
     n_post_ctas = max(n_col_tiles, _POST_CTAS_MIN)
     d_exact_bn = (model_dim % _BN) == 0
     scale_f32 = float((CONV_WIDTH + (1 if use_residual else 0)) ** -0.5)
-    stream_rd_aux, out_st_aux = _resolve_stream_aux(stream_aux_mode)
 
     kname = (
         f"sp_short_conv_W{world}_D{model_dim}_e{epilogue}"
         f"_pf{int(partial_fp32)}_wf{int(weight_fp32)}"
         f"_tr{int(has_track)}_ci{64 if ci_i64 else 32}_r{int(use_residual)}"
-        f"_t{block_threads}_ax{stream_aux_mode}"
     )
 
     # 4 KiB LDS for preloaded BF16 weights [512 cols x 4 taps x 2 B = 1024 i32s].
@@ -437,8 +379,7 @@ def build_sp_short_conv_launcher(
         atom_b128_sys = fx.make_copy_atom(
             rocdl.BufferCopy128b(comm.CACHE_SYSTEM), fx.Int32
         )
-        atom_b128_rd = fx.make_copy_atom(rocdl.BufferCopy128b(stream_rd_aux), fx.Int32)
-        atom_b128_out = fx.make_copy_atom(rocdl.BufferCopy128b(out_st_aux), fx.Int32)
+        atom_b128_nt = fx.make_copy_atom(rocdl.BufferCopy128b(AUX_NT), fx.Int32)
         atom_lds_wr64 = fx.make_copy_atom(fx.UniversalCopy64b(), fx.Int32)
         atom_lds_rd128 = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
 
@@ -694,32 +635,13 @@ def build_sp_short_conv_launcher(
                 p_pk = [
                     fx.Vector.from_elements(
                         [
-                            fx.Int32(v_part0[0]).bitcast(fx.Float32),
-                            fx.Int32(v_part0[1]).bitcast(fx.Float32),
+                            fx.Int32(vp[2 * j]).bitcast(fx.Float32),
+                            fx.Int32(vp[2 * j + 1]).bitcast(fx.Float32),
                         ],
                         fx.Float32,
-                    ),
-                    fx.Vector.from_elements(
-                        [
-                            fx.Int32(v_part0[2]).bitcast(fx.Float32),
-                            fx.Int32(v_part0[3]).bitcast(fx.Float32),
-                        ],
-                        fx.Float32,
-                    ),
-                    fx.Vector.from_elements(
-                        [
-                            fx.Int32(v_part1[0]).bitcast(fx.Float32),
-                            fx.Int32(v_part1[1]).bitcast(fx.Float32),
-                        ],
-                        fx.Float32,
-                    ),
-                    fx.Vector.from_elements(
-                        [
-                            fx.Int32(v_part1[2]).bitcast(fx.Float32),
-                            fx.Int32(v_part1[3]).bitcast(fx.Float32),
-                        ],
-                        fx.Float32,
-                    ),
+                    )
+                    for vp in (v_part0, v_part1)
+                    for j in fx.range_constexpr(2)
                 ]
             else:
                 p_pk = _unpack_v4_bf16_pk(v_part0)
@@ -732,40 +654,25 @@ def build_sp_short_conv_launcher(
                 tot_pk.append(t)
 
             if fx.const_expr(partial_fp32):
-                out0 = fx.Vector.from_elements(
-                    [
-                        fx.Float32(tot_pk[0][0]).bitcast(fx.Int32),
-                        fx.Float32(tot_pk[0][1]).bitcast(fx.Int32),
-                        fx.Float32(tot_pk[1][0]).bitcast(fx.Int32),
-                        fx.Float32(tot_pk[1][1]).bitcast(fx.Int32),
-                    ],
-                    fx.Int32,
-                )
-                out1 = fx.Vector.from_elements(
-                    [
-                        fx.Float32(tot_pk[2][0]).bitcast(fx.Int32),
-                        fx.Float32(tot_pk[2][1]).bitcast(fx.Int32),
-                        fx.Float32(tot_pk[3][0]).bitcast(fx.Int32),
-                        fx.Float32(tot_pk[3][1]).bitcast(fx.Int32),
-                    ],
-                    fx.Int32,
-                )
-                return out0, out1
+                outs = [
+                    fx.Vector.from_elements(
+                        [
+                            fx.Float32(tot_pk[2 * h + j][m]).bitcast(fx.Int32)
+                            for j in fx.range_constexpr(2)
+                            for m in fx.range_constexpr(2)
+                        ],
+                        fx.Int32,
+                    )
+                    for h in fx.range_constexpr(2)
+                ]
+                return outs[0], outs[1]
             # BF16 rounding boundary #2.
             return _pack_v4_bf16_pk(tot_pk), z4
 
-        def _issue_row_loads(
-            r_idx: fx.Int32,
-            pred_col,
-            sx,
-            sa,
-            sp0,
-            sp1,
-        ):
+        def _issue_epilogue_loads(r_idx: fx.Int32, pred_col, sa, sp0, sp1):
             soff_b = r_idx * fx.Int32(row_dwords)
-            lx = _buf_load_v4(atom_b128_none, sx, soff_b, pred=pred_col)
             la = (
-                _buf_load_v4(atom_b128_rd, sa, soff_b, pred=pred_col)
+                _buf_load_v4(atom_b128_nt, sa, soff_b, pred=pred_col)
                 if fx.const_expr(epilogue != 0)
                 else z4
             )
@@ -774,10 +681,17 @@ def build_sp_short_conv_launcher(
             if fx.const_expr(epilogue == 1):
                 if fx.const_expr(partial_fp32):
                     soff_f = r_idx * fx.Int32(row_dwords_f32)
-                    lp0 = _buf_load_v4(atom_b128_rd, sp0, soff_f, pred=pred_col)
-                    lp1 = _buf_load_v4(atom_b128_rd, sp1, soff_f, pred=pred_col)
+                    lp0 = _buf_load_v4(atom_b128_nt, sp0, soff_f, pred=pred_col)
+                    lp1 = _buf_load_v4(atom_b128_nt, sp1, soff_f, pred=pred_col)
                 else:
-                    lp0 = _buf_load_v4(atom_b128_rd, sp0, soff_b, pred=pred_col)
+                    lp0 = _buf_load_v4(atom_b128_nt, sp0, soff_b, pred=pred_col)
+            return la, lp0, lp1
+
+        def _issue_row_loads(r_idx: fx.Int32, pred_col, sx, sa, sp0, sp1):
+            lx = _buf_load_v4(
+                atom_b128_none, sx, r_idx * fx.Int32(row_dwords), pred=pred_col
+            )
+            la, lp0, lp1 = _issue_epilogue_loads(r_idx, pred_col, sa, sp0, sp1)
             return lx, la, lp0, lp1
 
         def _store_out(
@@ -790,11 +704,28 @@ def build_sp_short_conv_launcher(
         ) -> None:
             if fx.const_expr(partial_fp32):
                 soff_f = r_idx * fx.Int32(row_dwords_f32)
-                _buf_store_v4(atom_b128_out, out0, so0, soff_f, pred=pred_col)
-                _buf_store_v4(atom_b128_out, out1, so1, soff_f, pred=pred_col)
+                _buf_store_v4(atom_b128_nt, out0, so0, soff_f, pred=pred_col)
+                _buf_store_v4(atom_b128_nt, out1, so1, soff_f, pred=pred_col)
             else:
                 soff_b = r_idx * fx.Int32(row_dwords)
-                _buf_store_v4(atom_b128_out, out0, so0, soff_b, pred=pred_col)
+                _buf_store_v4(atom_b128_nt, out0, so0, soff_b, pred=pred_col)
+
+        def _store_ns_slot(
+            slot_idx: fx.Int32,
+            col_v8: fx.Int32,
+            w_pos: fx.Int32,
+            val: fx.Vector,
+            pred,
+        ) -> None:
+            ns_buf = _make_buf(
+                next_state_va + fx.Int64(slot_idx) * fx.Int64(HALO_ROWS * row_bytes),
+                ns_slot_layout,
+                HALO_ROWS * row_bytes,
+            )
+            ns_slice = fx.slice(ns_buf, (fx.Int32(0), col_v8, None))
+            _buf_store_v4(
+                atom_b128_none, val, ns_slice, w_pos * fx.Int32(row_dwords), pred=pred
+            )
 
         def _run_general_row(
             r_idx: fx.Int32,
@@ -854,24 +785,7 @@ def build_sp_short_conv_launcher(
                     )
                 taps.append(v_t)
 
-            v_attn = (
-                _buf_load_v4(
-                    atom_b128_rd, sa, r_idx * fx.Int32(row_dwords), pred=pred_col
-                )
-                if fx.const_expr(epilogue != 0)
-                else z4
-            )
-            v_p0 = z4
-            v_p1 = z4
-            if fx.const_expr(epilogue == 1):
-                if fx.const_expr(partial_fp32):
-                    soff_p = r_idx * fx.Int32(row_dwords_f32)
-                    v_p0 = _buf_load_v4(atom_b128_rd, sp0, soff_p, pred=pred_col)
-                    v_p1 = _buf_load_v4(atom_b128_rd, sp1, soff_p, pred=pred_col)
-                else:
-                    v_p0 = _buf_load_v4(
-                        atom_b128_rd, sp0, r_idx * fx.Int32(row_dwords), pred=pred_col
-                    )
+            v_attn, v_p0, v_p1 = _issue_epilogue_loads(r_idx, pred_col, sa, sp0, sp1)
 
             _wait_vmcnt(0)
             out0, out1 = _compute_and_pack(
@@ -1336,20 +1250,7 @@ def build_sp_short_conv_launcher(
                                     pred=pred_e,
                                 )
                             _wait_vmcnt(0)
-                        ns_buf = _make_buf(
-                            next_state_va
-                            + fx.Int64(b_idx) * fx.Int64(HALO_ROWS * row_bytes),
-                            ns_slot_layout,
-                            HALO_ROWS * row_bytes,
-                        )
-                        ns_slice = fx.slice(ns_buf, (fx.Int32(0), col_e, None))
-                        _buf_store_v4(
-                            atom_b128_none,
-                            val_e,
-                            ns_slice,
-                            w_pos * fx.Int32(row_dwords),
-                            pred=pred_e,
-                        )
+                        _store_ns_slot(b_idx, col_e, w_pos, val_e, pred_e)
                 eos_item = eos_item + fx.Int32(n_post_ctas)
             _wait_vmcnt(0)
 
@@ -1376,20 +1277,8 @@ def build_sp_short_conv_launcher(
                                 pred=pred_t,
                             )
                             _wait_vmcnt(0)
-                            ns_t_buf = _make_buf(
-                                next_state_va
-                                + fx.Int64(batch_i32 + b_idx)
-                                * fx.Int64(HALO_ROWS * row_bytes),
-                                ns_slot_layout,
-                                HALO_ROWS * row_bytes,
-                            )
-                            ns_t_slice = fx.slice(ns_t_buf, (fx.Int32(0), col_t, None))
-                            _buf_store_v4(
-                                atom_b128_none,
-                                val_t,
-                                ns_t_slice,
-                                w_pos * fx.Int32(row_dwords),
-                                pred=pred_t,
+                            _store_ns_slot(
+                                batch_i32 + b_idx, col_t, w_pos, val_t, pred_t
                             )
                     trk_item = trk_item + fx.Int32(n_post_ctas)
                 _wait_vmcnt(0)
@@ -1477,7 +1366,7 @@ def build_sp_short_conv_launcher(
             stream=stream,
         )
 
-    if block_threads == 256 and not partial_fp32 and d_exact_bn:
+    if not partial_fp32 and d_exact_bn:
         _launch.compile_hints["waves_per_eu"] = 5
 
     return _launch

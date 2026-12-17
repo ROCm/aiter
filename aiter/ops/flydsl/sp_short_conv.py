@@ -62,8 +62,6 @@ def _get_launcher(
     has_track: bool,
     ci_i64: bool,
     use_residual: bool,
-    stream_aux_mode: str,
-    block_threads: int,
 ):
     del dev_idx  # Keyed per device: compiled FlyDSL modules bind to the active device.
     return _k.build_sp_short_conv_launcher(
@@ -75,8 +73,6 @@ def _get_launcher(
         has_track=has_track,
         ci_i64=ci_i64,
         use_residual=use_residual,
-        stream_aux_mode=stream_aux_mode,
-        block_threads=block_threads,
     )
 
 
@@ -159,17 +155,8 @@ class SpHaloContext:
                         neighbor_ranks.add(0)
 
                     required_peer_devs = {
-                        int(peer_hip_devices[r])
-                        for r in neighbor_ranks
-                        if int(peer_hip_devices[r]) != cur_hip
+                        int(peer_hip_devices[r]) for r in neighbor_ranks
                     }
-                    for p_dev in sorted(required_peer_devs):
-                        if not torch.cuda.can_device_access_peer(cur_hip, p_dev):
-                            raise RuntimeError(
-                                "sp_fused_sconv requires P2P peer access from "
-                                f"cuda:{cur_hip} to neighbor device cuda:{p_dev}"
-                            )
-
                     hip = IpcHeap._load_hip()
                     hip.hipDeviceEnablePeerAccess.restype = ctypes.c_int
                     hip.hipDeviceEnablePeerAccess.argtypes = [
@@ -178,18 +165,23 @@ class SpHaloContext:
                     ]
                     hip.hipGetLastError.restype = ctypes.c_int
                     hip.hipGetLastError.argtypes = []
-                    for p_dev in sorted({int(d) for d in peer_hip_devices}):
-                        if p_dev != cur_hip and torch.cuda.can_device_access_peer(
-                            cur_hip, p_dev
-                        ):
-                            err = hip.hipDeviceEnablePeerAccess(int(p_dev), 0)
-                            if err == _HIP_ERROR_PEER_ACCESS_ALREADY_ENABLED:
-                                hip.hipGetLastError()
-                            elif err != 0:
-                                IpcHeap._hip_check(
-                                    err,
-                                    what=f"hipDeviceEnablePeerAccess({cur_hip}->{p_dev})",
+                    for p_dev in sorted({int(d) for d in peer_hip_devices} - {cur_hip}):
+                        can_access = torch.cuda.can_device_access_peer(cur_hip, p_dev)
+                        if not can_access:
+                            if p_dev in required_peer_devs:
+                                raise RuntimeError(
+                                    "sp_fused_sconv requires P2P peer access from "
+                                    f"cuda:{cur_hip} to neighbor device cuda:{p_dev}"
                                 )
+                            continue
+                        err = hip.hipDeviceEnablePeerAccess(p_dev, 0)
+                        if err == _HIP_ERROR_PEER_ACCESS_ALREADY_ENABLED:
+                            hip.hipGetLastError()
+                        elif err != 0:
+                            IpcHeap._hip_check(
+                                err,
+                                what=f"hipDeviceEnablePeerAccess({cur_hip}->{p_dev})",
+                            )
 
                     self.ipc_me_va = IpcHeap.alloc(self.ipc_total_bytes, fill=0)
                     my_handle = IpcHeap.get_mem_handle_bytes(self.ipc_me_va)
@@ -255,6 +247,11 @@ class SpHaloContext:
             raise RuntimeError(f"sp_fused_sconv IPC error bitmask: {err:#x}")
 
     def close(self) -> None:
+        """Release IPC handles and arena memory.
+
+        Callers must synchronize streams using this context before closing it, and
+        close cached contexts before destroying the underlying ``ProcessGroup``.
+        """
         if self._closed:
             return
         self._closed = True
@@ -290,7 +287,11 @@ def get_or_create_sp_halo_ctx(
     halo_rows: int = _k.HALO_ROWS,
     device: torch.device | int | None = None,
 ) -> SpHaloContext:
-    """Return a cached ``SpHaloContext`` for ``(group, model_dim, halo_rows, device)``."""
+    """Return a cached ``SpHaloContext`` for ``(group, model_dim, halo_rows, device)``.
+
+    Close the context (or call ``close_all_sp_halo_contexts()``) after synchronizing
+    in-flight streams and before destroying ``group``.
+    """
     dev_idx = _device_index(device)
     key = (
         id(group) if group is not None else None,
@@ -330,7 +331,7 @@ def _check_cuda_tensor(t: torch.Tensor, name: str, device: torch.device) -> None
         raise ValueError(f"{name} must be on device {device}, got {t.device}")
 
 
-def _check_metadata_tensor(
+def _check_tensor(
     t: torch.Tensor,
     name: str,
     device: torch.device,
@@ -468,11 +469,7 @@ def sp_fused_sconv(
             f"when world == 1, got valid_rows={valid_rows}"
         )
 
-    _check_cuda_tensor(weight_2d, "weight_2d", device)
     _check_cuda_tensor(sconv_cache, "sconv_cache", device)
-    _check_cuda_tensor(next_state, "next_state", device)
-    _check_cuda_tensor(cache_indices, "cache_indices", device)
-
     if sconv_cache.ndim != 3 or sconv_cache.dtype != torch.bfloat16:
         raise ValueError("sconv_cache must be 3-D bfloat16")
     if sconv_cache.stride(2) != 1 or sconv_cache.shape[1:] != (_k.HALO_ROWS, model_dim):
@@ -491,15 +488,15 @@ def sp_fused_sconv(
     if (sconv_cache.stride(0) * 2) % 16 != 0 or (sconv_cache.stride(1) * 2) % 16 != 0:
         raise ValueError("sconv_cache row/slot strides must be 16-byte aligned")
 
-    if weight_2d.shape != (model_dim, _k.CONV_WIDTH):
-        raise ValueError(
-            f"weight_2d must have shape {(model_dim, _k.CONV_WIDTH)}, got {tuple(weight_2d.shape)}"
-        )
-    if weight_2d.dtype not in (torch.bfloat16, torch.float32):
-        raise ValueError(f"Unsupported weight_2d dtype {weight_2d.dtype}")
-    if not weight_2d.is_contiguous():
-        raise ValueError("weight_2d must be contiguous")
+    _check_tensor(
+        weight_2d,
+        "weight_2d",
+        device,
+        shapes=((model_dim, _k.CONV_WIDTH),),
+        dtypes=(torch.bfloat16, torch.float32),
+    )
 
+    _check_cuda_tensor(cache_indices, "cache_indices", device)
     if cache_indices.ndim != 1 or not cache_indices.is_contiguous():
         raise ValueError(
             f"cache_indices must be contiguous 1-D, got shape={tuple(cache_indices.shape)}"
@@ -515,82 +512,35 @@ def sp_fused_sconv(
     if has_track and track_mask is None:
         raise ValueError("track_mask is required when track_rows is provided")
     expected_m = 2 * batch if has_track else batch
-    if (
-        next_state.shape != (expected_m, _k.HALO_ROWS, model_dim)
-        or next_state.dtype != torch.bfloat16
-        or not next_state.is_contiguous()
-    ):
-        raise ValueError(
-            f"next_state must be contiguous bf16 {(expected_m, _k.HALO_ROWS, model_dim)}, "
-            f"got {tuple(next_state.shape)} {next_state.dtype}"
-        )
+    _check_tensor(
+        next_state,
+        "next_state",
+        device,
+        shapes=((expected_m, _k.HALO_ROWS, model_dim),),
+        dtypes=(torch.bfloat16,),
+    )
     if _tensors_overlap(next_state, sconv_cache):
         raise ValueError("next_state must not overlap sconv_cache storage")
 
-    _check_metadata_tensor(
-        safe_idx,
-        "safe_idx",
-        device,
-        shapes=((batch,),),
-        dtypes=(torch.int64,),
-    )
-    _check_metadata_tensor(
-        cache_mask,
-        "cache_mask",
-        device,
-        shapes=((batch,), (batch, 1, 1)),
-        dtypes=(torch.bool, torch.uint8),
-    )
-    _check_metadata_tensor(
-        cu,
-        "cu",
-        device,
-        shapes=((batch + 1,),),
-        dtypes=(torch.int64,),
-    )
-    _check_metadata_tensor(
-        si,
-        "si",
-        device,
-        shapes=((n_win_rows,),),
-        dtypes=(torch.int32,),
-    )
-    _check_metadata_tensor(
-        query_start_loc,
-        "query_start_loc",
-        device,
-        shapes=((batch + 1,),),
-        dtypes=(torch.int32,),
-    )
-    _check_metadata_tensor(
-        has_initial_state,
-        "has_initial_state",
-        device,
-        shapes=((batch,),),
-        dtypes=(torch.bool, torch.uint8),
-    )
-    _check_metadata_tensor(
-        owned,
-        "owned",
-        device,
-        shapes=((expected_m,),),
-        dtypes=(torch.bool, torch.uint8),
-    )
+    _bool_u8 = (torch.bool, torch.uint8)
+    meta_specs = [
+        (safe_idx, "safe_idx", ((batch,),), (torch.int64,)),
+        (cache_mask, "cache_mask", ((batch,), (batch, 1, 1)), _bool_u8),
+        (cu, "cu", ((batch + 1,),), (torch.int64,)),
+        (si, "si", ((n_win_rows,),), (torch.int32,)),
+        (query_start_loc, "query_start_loc", ((batch + 1,),), (torch.int32,)),
+        (has_initial_state, "has_initial_state", ((batch,),), _bool_u8),
+        (owned, "owned", ((expected_m,),), _bool_u8),
+    ]
     if has_track:
-        _check_metadata_tensor(
-            track_rows,
-            "track_rows",
-            device,
-            shapes=((batch, _k.HALO_ROWS),),
-            dtypes=(torch.int64,),
+        meta_specs.extend(
+            [
+                (track_rows, "track_rows", ((batch, _k.HALO_ROWS),), (torch.int64,)),
+                (track_mask, "track_mask", ((batch,),), _bool_u8),
+            ]
         )
-        _check_metadata_tensor(
-            track_mask,
-            "track_mask",
-            device,
-            shapes=((batch,),),
-            dtypes=(torch.bool, torch.uint8),
-        )
+    for t_meta, t_name, t_shapes, t_dtypes in meta_specs:
+        _check_tensor(t_meta, t_name, device, shapes=t_shapes, dtypes=t_dtypes)
 
     if attention is None:
         if partial is not None:
@@ -599,30 +549,25 @@ def sp_fused_sconv(
         partial_fp32 = False
         out_dtype = torch.bfloat16
     else:
-        _check_cuda_tensor(attention, "attention", device)
-        if (
-            attention.shape != (n_win_rows, model_dim)
-            or attention.dtype != torch.bfloat16
-            or not attention.is_contiguous()
-        ):
-            raise ValueError(
-                f"attention must be contiguous {(n_win_rows, model_dim)} bfloat16"
-            )
+        _check_tensor(
+            attention,
+            "attention",
+            device,
+            shapes=((n_win_rows, model_dim),),
+            dtypes=(torch.bfloat16,),
+        )
         if partial is None:
             epilogue = 2
             partial_fp32 = False
             out_dtype = torch.bfloat16
         else:
-            _check_cuda_tensor(partial, "partial", device)
-            if (
-                partial.shape != (n_win_rows, model_dim)
-                or partial.dtype not in (torch.bfloat16, torch.float32)
-                or not partial.is_contiguous()
-            ):
-                raise ValueError(
-                    f"partial must be contiguous {(n_win_rows, model_dim)} "
-                    "bfloat16 or float32"
-                )
+            _check_tensor(
+                partial,
+                "partial",
+                device,
+                shapes=((n_win_rows, model_dim),),
+                dtypes=(torch.bfloat16, torch.float32),
+            )
             epilogue = 1
             partial_fp32 = partial.dtype == torch.float32
             out_dtype = partial.dtype
@@ -664,27 +609,20 @@ def sp_fused_sconv(
         else:
             out = torch.empty((n_win_rows, model_dim), dtype=out_dtype, device=device)
     else:
-        _check_cuda_tensor(out, "out", device)
-        if (
-            out.shape != (n_win_rows, model_dim)
-            or out.dtype != out_dtype
-            or not out.is_contiguous()
-        ):
-            raise ValueError(
-                f"out must be contiguous {(n_win_rows, model_dim)} {out_dtype}"
-            )
+        _check_tensor(
+            out, "out", device, shapes=((n_win_rows, model_dim),), dtypes=(out_dtype,)
+        )
         if _tensors_overlap(out, x_win):
             raise ValueError("out must not overlap x_win storage")
 
+    # Empty window is a full no-op on both out and next_state.
     if n_win_rows == 0:
         return out
     if any_fake and not _fly_env.compile.compile_only:
         return out
 
     weight_fp32 = weight_2d.dtype == torch.float32
-    stream_aux_mode = _k.parse_stream_aux_env()
-    block_threads = _k.parse_block_threads_env()
-    grid_x = _k.select_grid_x(valid_rows, model_dim, block_threads, world=world)
+    grid_x = _k.select_grid_x(valid_rows, model_dim, world=world)
 
     exe = _get_launcher(
         dev_idx,
@@ -696,8 +634,6 @@ def sp_fused_sconv(
         has_track,
         ci_i64,
         bool(use_residual),
-        stream_aux_mode,
-        block_threads,
     )
 
     if any_fake:
