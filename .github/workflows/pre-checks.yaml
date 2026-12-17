@@ -59,8 +59,8 @@ jobs:
         # it -- a third-party import in aiter/plugin turns this red.
         run: python3 -m pytest -q tests/test_plugin.py tests/test_plugin_cli.py tests/test_plugin_contracts.py tests/test_plugin_discovery.py tests/test_plugin_overhead.py
 
-  heavy-ci-gate:
-    name: Heavy CI Gate Script
+  heavy-ci-and-workflow-selftest:
+    name: Heavy CI and Workflow Selftest
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -75,7 +75,7 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies
         run: pip3 install pytest==8.3.4
-      - name: Run heavy CI gate tests
+      - name: Run heavy CI gate and workflow selftests
         run: |
           python3 -m pytest -q tests/test_heavy_ci_gate.py
           python3 .github/scripts/aiter_test_workflow_selftest.py
