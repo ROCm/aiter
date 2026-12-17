@@ -202,7 +202,7 @@ jobs:
       FAILED_RUN_ID: ${{ needs.resolve.outputs.failed_run_id }}
     steps:
       - name: Checkout target ref
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.resolve.outputs.ref }}
           persist-credentials: false
@@ -239,7 +239,7 @@ jobs:
 
       - name: Upload focused validation log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: aiter-revert-fast-${{ github.run_id }}
           path: latest_test.log
