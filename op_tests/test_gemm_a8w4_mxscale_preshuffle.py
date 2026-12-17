@@ -433,7 +433,9 @@ def test_gemm_mxscale_layout(m, n, k, combo, layout, scale):
     scales: A passed as [M, K] (n) or [K, M] (t), B as [N, K] (t) or [K, N] (n)
     through prepare_*_weight, ScaleA shuffle_scale'd by the caller (preshuffled) or
     the plain [M, K/32] (plain). An fp4 operand in a transposed layout is packed
-    along M / N, built here independently of the op. Graded as the nt cases."""
+    along M / N, built here independently of the op. Graded as the nt cases. The
+    timing covers the GEMM call only: prepare_*_weight runs before it, as for an
+    inference weight prepared at load."""
     from aiter.ops import gemm_op_a8w4 as op
 
     torch.manual_seed(SEED)
@@ -692,6 +694,31 @@ def test_rejected_inputs(m=64, n=512, k=1024):
             "positional",
         ),
     ]
+    cases += [
+        (
+            "ScaleB shape",
+            lambda: g8(xq, b, sa, sb[:, :-1]),
+            ValueError,
+            "ScaleB",
+        ),
+    ]
+    if xq.is_cuda:  # host operands next to a device A
+        cases.append(
+            (
+                "host B",
+                lambda: g8(xq, b.cpu(), sa, sb),
+                ValueError,
+                "B is on",
+            )
+        )
+        cases.append(
+            (
+                "host ScaleB",
+                lambda: g8(xq, b, sa, sb.cpu()),
+                ValueError,
+                "ScaleB is on",
+            )
+        )
     if xq.is_cuda:  # a host out next to a device A
         cases.append(
             (
@@ -786,6 +813,160 @@ def test_tuner_tasks_run_their_generator(m=32, n=256, k=512):
         assert not missing, f"{cls.TAG}: generator lacks {sorted(missing)}"
         assert tuple(data["out"].shape) == (m, n), cls.TAG
     aiter.logger.info("tuner tasks: generators take mp_tuner's call")
+
+
+def test_prepare_rejects_bad_scales(n=64, k=512):
+    """prepare_{a8w4,a4w8}_weight check the original B and ScaleB before any
+    reinterpretation or padding, in every layout: a ScaleB missing a row or a
+    group, of another dtype, transposed, or a plain one passed as preshuffled."""
+    from aiter.ops import gemm_op_a8w4 as op
+
+    rejected = 0
+    for combo, layout in itertools.product(COMBO_DTYPES, LAYOUTS):
+        b_fp4 = combo == "a8w4"
+        prepare = op.prepare_a8w4_weight if b_fp4 else op.prepare_a4w8_weight
+        rows, cols = (k, n) if layout[1] == "n" else (n, k)
+        if b_fp4:
+            b = torch.zeros(rows, cols // 2, dtype=torch.uint8)
+        else:
+            b = torch.zeros(rows, cols, dtype=dtypes.fp8)
+        good = torch.full((n, k // 32), 127, dtype=torch.uint8)
+        prepare(b, good, layout)
+        pre = shuffle_scale(good.view(dtypes.fp8_e8m0))
+        prepare(b, pre, layout, w_scale_preshuffled=True)
+        bad = {
+            "missing group": good[:, :-1],
+            "missing row": good[:-1],
+            "float32": good.float(),
+            "transposed": good.t().contiguous(),
+            "plain as preshuffled": None,
+        }
+        for label, scale in bad.items():
+            kwargs = {}
+            if scale is None:
+                scale, kwargs = good, {"w_scale_preshuffled": True}
+            try:
+                prepare(b, scale, layout, **kwargs)
+            except ValueError as e:
+                assert "ScaleB" in str(e), f"{combo} {layout} {label}: {e}"
+                rejected += 1
+                continue
+            raise AssertionError(f"{combo} {layout} {label}: ScaleB accepted")
+        try:
+            prepare(b.float(), good, layout)
+        except ValueError as e:
+            assert "B must be" in str(e), f"{combo} {layout} float32 B: {e}"
+            rejected += 1
+        else:
+            raise AssertionError(f"{combo} {layout} float32 B accepted")
+    aiter.logger.info("prepare_*_weight: %d bad B / ScaleB inputs rejected", rejected)
+
+
+# Kernel names with one bad field each (a8w4 / a4w8 base names that run 64x512x1024).
+BAD_KERNEL_FIELDS = {
+    "split 0": ("_sk1", "_sk0"),
+    "tile_m 0": ("64x64x128", "0x64x128"),
+    "tile_n 0": ("64x64x128", "64x0x128"),
+    "tile_k 0": ("64x64x128", "64x64x0"),
+    "unknown out token": ("_B16_", "_XX2_"),
+    "fp8 out token": ("_B16_", "_F8_"),
+}
+GOOD_KERNELS = {
+    "a8w4": "flydsl_mxpsh_64x64x128_F8_F4_B16_w0_x0_sk1",
+    "a4w8": "flydsl_mxpsh_64x64x128_F4_F8_B16_w0_x0_sk1",
+}
+
+
+def test_kernel_names(m=64, n=512, k=1024):
+    """A malformed explicit kernelName raises a ValueError naming it before any
+    launch or workspace, a malformed tuned row is skipped for the heuristic tile,
+    and an older name without the _sk suffix runs as split 1."""
+    from aiter.ops import gemm_op_a8w4 as op
+    from aiter.ops.flydsl import mxscale_preshuffle_kernels as mk
+
+    for combo, good in GOOD_KERNELS.items():
+        a_fp4 = combo == "a4w8"
+        gemm = op.gemm_a4w8_mxfp8 if a_fp4 else op.gemm_a8w4_mxfp8
+        pick = (
+            mk.pick_a4w8_kernel_name_gfx950
+            if a_fp4
+            else mk.pick_a8w4_kernel_name_gfx950
+        )
+        torch.manual_seed(SEED)
+        xq, x_scale, wq, w_scale = OPERANDS[combo](m, n, k)
+        ref = run_torch(xq, x_scale, wq, w_scale)
+        args = op_args(xq, x_scale, wq, w_scale)
+        legacy = good.replace("_x0_sk1", "_x0")
+        err = checkAllclose(
+            ref, gemm(*args, kernelName=legacy).float(), msg=f"{combo} {legacy}: "
+        )
+        assert err == 0, f"{combo} {legacy}: {err:.2%} off the reference"
+        bad_rows = {}
+        for i, (label, (old, new)) in enumerate(BAD_KERNEL_FIELDS.items()):
+            name = good.replace(old, new, 1)
+            assert name != good, label
+            try:
+                gemm(*args, kernelName=name)
+            except ValueError as e:
+                assert name in str(e), f"{combo} {label}: {e}"
+            else:
+                raise AssertionError(f"{combo} {label}: {name} ran")
+            bad_rows[(m + 32 * i, n, k)] = name
+        with pinned_tuned_tables({combo: bad_rows}):
+            for (mm, nn, kk), name in bad_rows.items():
+                got = op._mxscale_kernel_name_gfx950(combo, mm, nn, kk)
+                assert got == pick(mm, nn, kk), f"{combo}: tuned row {name} not skipped"
+    aiter.logger.info(
+        "kernel names: malformed names rejected or skipped, legacy names run"
+    )
+
+
+@benchmark()
+def test_compiled_out_alias(combo, backend, m=32, n=32, k=256):
+    """out= keeps aliasing under torch.compile: the GEMM result is the caller's out,
+    and an in-place update of it shows in out inside and outside the graph. All-one
+    operands and scales: every output element is K, then K + 2. Also the call
+    without out, and M = 0."""
+    from aiter.ops import gemm_op_a8w4 as op
+
+    a_fp4 = combo == "a4w8"
+    gemm = op.gemm_a4w8_mxfp8 if a_fp4 else op.gemm_a8w4_mxfp8
+    if a_fp4:
+        A = torch.full((m, k // 2), 0x22, dtype=torch.uint8)
+        B = torch.full((n, k), 0x38, dtype=torch.uint8).view(dtypes.fp8)
+    else:
+        A = torch.full((m, k), 0x38, dtype=torch.uint8).view(dtypes.fp8)
+        B = torch.full((n, k // 2), 0x22, dtype=torch.uint8)
+    sa = torch.full(
+        ((m + 255) // 256 * 256, (k + 255) // 256 * 8), 127, dtype=torch.uint8
+    )
+    sb = torch.full(
+        ((n + 255) // 256 * 256, (k + 255) // 256 * 8), 127, dtype=torch.uint8
+    )
+
+    def with_out(a, b, sa, sb, out):
+        y = gemm(a, b, sa, sb, out=out, a_scale_preshuffled=True)
+        y.add_(2)
+        return y, out.clone()
+
+    def no_out(a, b, sa, sb):
+        return gemm(a, b, sa, sb, a_scale_preshuffled=True) + 2
+
+    torch._dynamo.reset()
+    if backend != "eager":
+        with_out = torch.compile(with_out, backend=backend, fullgraph=True)
+        no_out = torch.compile(no_out, backend=backend, fullgraph=True)
+    out = torch.zeros(m, n, dtype=dtypes.bf16)
+    y, inside = with_out(A, B, sa, sb, out)
+    want = float(k + 2)
+    msg = f"{combo} {backend}"
+    assert y.data_ptr() == out.data_ptr(), f"{msg}: the result is not the caller's out"
+    for name, t in (("result", y), ("out inside", inside), ("caller's out", out)):
+        assert bool((t.float() == want).all()), f"{msg}: {name} is not {want}"
+    assert bool((no_out(A, B, sa, sb).float() == want).all()), f"{msg}: no out"
+    empty = gemm(A[:0], B, sa, sb, a_scale_preshuffled=True)
+    assert empty.shape == (0, n), f"{msg}: M = 0"
+    return {"gfx": get_gfx_runtime(), "result": y[0, 0].item(), "same storage": True}
 
 
 def qp_weight(n, k, inputs):
@@ -1038,6 +1219,17 @@ def main():
     aiter.logger.info("tuned dispatch summary (markdown):\n%s", _markdown(df))
     test_rejected_inputs()
     test_catalog_ids()
+    test_prepare_rejects_bad_scales()
+    test_kernel_names()
+    df = pd.DataFrame(
+        [
+            test_compiled_out_alias(combo, backend)
+            for combo, backend in itertools.product(
+                args.combos, ["eager", "aot_eager", "inductor"]
+            )
+        ]
+    )
+    aiter.logger.info("compiled out= alias summary (markdown):\n%s", _markdown(df))
 
 
 if __name__ == "__main__":

@@ -737,6 +737,44 @@ def check_mfma_tile_n(tag, N):
         )
 
 
+# The kernel reads all of A through one buffer descriptor, whose byte count is a
+# 32-bit field, and starts each 16-row B tile at a 32-bit dword offset (row *
+# K-bytes / 4) before widening it: A must stay below 4 GiB and the last B tile
+# must start below 8 GiB, else the kernel reads wrong memory without an error.
+_A_BYTES_LIMIT = 1 << 32
+_B_TILE_OFFSET_LIMIT = 1 << 33
+
+
+def check_operand_extent(tag, M, N, K, a_fp4):
+    """Reject an a8w4 / a4w8 shape whose A or B the kernel cannot address. M is the
+    runtime M, also when a padded-M tuned row is reused."""
+    a_bytes = M * (K // 2 if a_fp4 else K)
+    if a_bytes >= _A_BYTES_LIMIT:
+        raise NotImplementedError(
+            f"[FlyDSL gfx950 {tag}] A is {a_bytes} bytes (M={M}, K={K}); the kernel "
+            f"addresses A below 4 GiB"
+        )
+    b_tile_offset = (N - 16) * (K if a_fp4 else K // 2)
+    if b_tile_offset >= _B_TILE_OFFSET_LIMIT:
+        raise NotImplementedError(
+            f"[FlyDSL gfx950 {tag}] B's last 16-row tile starts {b_tile_offset} bytes "
+            f"in (N={N}, K={K}); the kernel addresses B tiles that start below 8 GiB"
+        )
+
+
+def check_same_gpu(tag, A, **others):
+    """All operands on A's GPU: the launch takes raw addresses and A's stream."""
+    for name, t in others.items():
+        if t is not None and t.device != A.device:
+            raise ValueError(
+                f"[FlyDSL gfx950 {tag}] {name} is on {t.device}, A on {A.device}"
+            )
+    if A.device.type != "cuda":
+        raise ValueError(
+            f"[FlyDSL gfx950 {tag}] operands must be on a GPU, got {A.device}"
+        )
+
+
 # The 1x32 mfma_tile (shuffle_scale'd) scales the a8w4 and a4w8 kernels read.
 _MFMA_TILE_SCALE_KWARGS = dict(A8W4_MFMA_TILE_SCALES)
 _A8W4, _A4W8 = ("fp8", "fp4"), ("fp4", "fp8")
@@ -751,8 +789,17 @@ def _mfma_tile_launch_params(combo, kernel_name, M, N, K):
         parse_kernel_name,
     )
 
-    p = parse_kernel_name(str(kernel_name))
-    if p is None or (p["a_dtype"], p["b_dtype"]) != combo:
+    try:
+        p = parse_kernel_name(str(kernel_name))
+    except KeyError:  # a dtype token the catalog does not know
+        return None
+    # The roles and sizes are checked before anything divides by them.
+    if (
+        p is None
+        or (p["a_dtype"], p["b_dtype"]) != combo
+        or p["out_dtype"] not in ("bf16", "fp16")
+        or min(p["tile_m"], p["tile_n"], p["tile_k"], p["split_k"]) < 1
+    ):
         return None
     ki = kernelInstance(**p)
     # The catalog has neither _sp (prefetch only) nor _npl variants of these combos.
@@ -804,6 +851,7 @@ def _run_mfma_tile_gfx950(combo, params, A, B, a_scale, b_scale, Out, kernel_nam
     M = int(A.shape[0])
     K = int(A.shape[-1]) * (2 if a_dtype == "fp4" else 1)
     N = int(Out.shape[-1])
+    check_same_gpu(tag, A, B=B, a_scale=a_scale, b_scale=b_scale, Out=Out)
     for name, t in (("A", A), ("B", B), ("a_scale", a_scale), ("b_scale", b_scale)):
         if not t.is_contiguous() or t.element_size() != 1:
             raise ValueError(
@@ -811,11 +859,10 @@ def _run_mfma_tile_gfx950(combo, params, A, B, a_scale, b_scale, Out, kernel_nam
                 f"{t.dtype} shape {tuple(t.shape)} stride {tuple(t.stride())}"
             )
     # The kernel writes Out through its raw address at row stride N.
-    if Out.shape != (M, N) or not Out.is_contiguous() or Out.device != A.device:
+    if Out.shape != (M, N) or not Out.is_contiguous():
         raise ValueError(
-            f"[FlyDSL gfx950 {tag}] Out must be a contiguous [M, N] = {(M, N)} on "
-            f"{A.device}, got shape {tuple(Out.shape)} stride {tuple(Out.stride())} "
-            f"on {Out.device}"
+            f"[FlyDSL gfx950 {tag}] Out must be a contiguous [M, N] = {(M, N)}, got "
+            f"shape {tuple(Out.shape)} stride {tuple(Out.stride())}"
         )
     b_cols = K // 2 if b_dtype == "fp4" else K
     if tuple(B.shape) != (N, b_cols):
@@ -824,6 +871,7 @@ def _run_mfma_tile_gfx950(combo, params, A, B, a_scale, b_scale, Out, kernel_nam
             f" = {(N, b_cols)}, got {tuple(B.shape)}"
         )
     check_mfma_tile_n(tag, N)
+    check_operand_extent(tag, M, N, K, a_dtype == "fp4")
     # Each operand's scale is read in 32-row x 256-K chunks (shuffle_scale pads
     # rows to 256 and K // 32 to 8).
     sc_cols = -(-K // 256) * 8
@@ -836,26 +884,31 @@ def _run_mfma_tile_gfx950(combo, params, A, B, a_scale, b_scale, Out, kernel_nam
             )
     if params is None:
         raise ValueError(
-            f"[FlyDSL gfx950 {tag}] {kernel_name!r} is not an {tag} mxpsh kernel for "
-            f"M={M}, N={N}, K={K}"
+            f"[FlyDSL gfx950 {tag}] {kernel_name!r} is not an {tag} mxpsh kernel that "
+            f"can launch M={M}, N={N}, K={K} (a malformed name, another combo, or a "
+            f"tile, split or launch grid the shape does not allow)"
         )
     tile_m, tile_n, tile_k, waves_per_eu, xcd_swizzle, split_k = params
-    return flydsl_mxscale_preshuffle_gemm(
-        A,
-        B,
-        a_scale,
-        b_scale,
-        Out,
-        a_dtype=a_dtype,
-        b_dtype=b_dtype,
-        tile_m=tile_m,
-        tile_n=tile_n,
-        tile_k=tile_k,
-        waves_per_eu=waves_per_eu,
-        xcd_swizzle=xcd_swizzle,
-        split_k=split_k,
-        **_MFMA_TILE_SCALE_KWARGS,
-    )
+    # A's GPU and its current stream for the GEMM, the split-K reduce and their
+    # temporaries, whichever GPU is current.
+    with torch.cuda.device(A.device):
+        return flydsl_mxscale_preshuffle_gemm(
+            A,
+            B,
+            a_scale,
+            b_scale,
+            Out,
+            a_dtype=a_dtype,
+            b_dtype=b_dtype,
+            tile_m=tile_m,
+            tile_n=tile_n,
+            tile_k=tile_k,
+            waves_per_eu=waves_per_eu,
+            xcd_swizzle=xcd_swizzle,
+            split_k=split_k,
+            stream=torch.cuda.current_stream(A.device),
+            **_MFMA_TILE_SCALE_KWARGS,
+        )
 
 
 def run_gemm_a8w4_gfx950(A, B, a_scale, b_scale, Out, kernel_name):

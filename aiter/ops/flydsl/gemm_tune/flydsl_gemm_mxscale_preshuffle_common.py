@@ -367,6 +367,11 @@ def instance_valid(ki: kernelInstance) -> bool:
     return not estimated_lds_bytes(ki) > _max_lds_bytes()
 
 
+# gfx9's hipDeviceProp_t::maxGridSize: workgroups along x, and along y and z.
+_GRID_X_LIMIT = (1 << 31) - 1
+_GRID_YZ_LIMIT = 1 << 16
+
+
 def fits_shape(
     ki: kernelInstance,
     M: int,
@@ -390,6 +395,14 @@ def fits_shape(
     The scale blocks / layouts are the kernel's (see SCALE_LAYOUTS), always named
     by the caller. A row-layout operand's scale panel must fit LDS next to A."""
     if K % 128 != 0:
+        return False
+    # The launch grid (ceil(M / tile_m), N / tile_n, split_k) must fit the device's
+    # workgroup counts, past which the launch fails with hipErrorInvalidValue.
+    if (
+        -(-M // ki.tile_m) > _GRID_X_LIMIT
+        or N // ki.tile_n > _GRID_YZ_LIMIT
+        or ki.split_k > _GRID_YZ_LIMIT
+    ):
         return False
     # Row-layout and coarse scales are a8w8-only (the kernel's row panels and
     # the wrapper's coarse check): every other combo reads mfma_tile 1x32.
