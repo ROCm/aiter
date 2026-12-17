@@ -423,6 +423,15 @@ def blocked_case(case: Case, *, seed=3):
     )
 
 
+def packed_kv(blocked: Case):
+    """The blocked case's cache as one packed tensor: a row a block, its keys then their scales."""
+    B, P = blocked.kv_block_bytes, blocked.block_pages
+    nb = blocked.kv.untyped_storage().nbytes() // B
+    return torch.as_strided(
+        blocked.kv, (nb, P * PAGE_ROWS * (D // 2 + D // 32)), (B, 1), 0
+    )
+
+
 def config(case: Case, **kw):
     r = case.rows
     return mqa_logits_mxfp4_config(
@@ -1046,15 +1055,19 @@ def check_blocked(model):
     for rows in shapes:
         case = make_case(rows, MODEL_HEADS[model])
         blocked = blocked_case(case)
+        packed = replace(blocked, _arch=(blocked.q_scale, packed_kv(blocked), None))
         tag = f"{rows.label} block_pages {blocked.block_pages}"
         for name, (cfg, build) in ways(case).items():
             schedule = schedule_for(cfg, case, build)
             ref = torch.full((rows.rows, rows.width), float("-inf"))
-            got = torch.full_like(ref, float("-inf"))
             launch(case, cfg, ref, schedule=schedule)
-            launch(blocked, cfg, got, schedule=schedule)
-            diff = int((ref.view(torch.int32) != got.view(torch.int32)).sum())
-            results.append((f"{tag} {name}", [f"{diff} cells differ"] if diff else []))
+            for kind, other in (("", blocked), (" packed", packed)):
+                got = torch.full_like(ref, float("-inf"))
+                launch(other, cfg, got, schedule=schedule)
+                diff = int((ref.view(torch.int32) != got.view(torch.int32)).sum())
+                results.append(
+                    (f"{tag} {name}{kind}", [f"{diff} cells differ"] if diff else [])
+                )
     return results
 
 

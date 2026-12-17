@@ -803,11 +803,34 @@ def _prefill_parts(
     )
 
 
+def _block_planes(kv_cache: torch.Tensor, page_size: int):
+    blocks = kv_cache.shape[0]
+    flat = kv_cache.view(blocks, -1)
+    keys = flat.shape[1] // (_TOKEN_BYTES + _SCALE_BYTES)
+    if kv_cache.dtype != torch.uint8 or not keys or keys % page_size:
+        raise ValueError(
+            f"a packed kv_cache must be uint8 blocks of whole {page_size}-row pages, got "
+            f"{kv_cache.dtype} {tuple(kv_cache.shape)}"
+        )
+    pages, base = blocks * keys // page_size, flat.storage_offset()
+    kv = flat.as_strided(
+        (pages, page_size, _TOKEN_BYTES),
+        (page_size * _TOKEN_BYTES, _TOKEN_BYTES, 1),
+        base,
+    )
+    ks = flat.as_strided(
+        (pages, page_size, _SCALE_BYTES),
+        (page_size * _SCALE_BYTES, _SCALE_BYTES, 1),
+        base + keys * _TOKEN_BYTES,
+    )
+    return kv, ks, flat.stride(0), keys // page_size
+
+
 def mqa_logits_mxfp4(
     q: torch.Tensor,
     q_scale: torch.Tensor,
     kv_cache: torch.Tensor,
-    kv_scale: torch.Tensor,
+    kv_scale: torch.Tensor | None,
     weights: torch.Tensor,
     block_tables: torch.Tensor,
     query_start_loc: torch.Tensor,
@@ -829,6 +852,8 @@ def mqa_logits_mxfp4(
     -- and each block holds ``block_pages`` (a power of two) consecutive 8-row pages. A full-layer
     table entry is then one block; a candidate table names logical pages ``block * block_pages +
     j``. ``kv_block_bytes`` must be a multiple of 512 and each block's key plane 512 B aligned.
+    ``kv_scale=None`` reads a packed ``kv_cache`` ``[blocks, ...]`` in place, each block its keys
+    then their scales, and derives both planes, ``kv_block_bytes`` and ``block_pages`` from it.
 
     ``out=None`` allocates ``[rows, max_seq_len]`` fp32 filled with ``-inf`` (pass one to avoid a
     per-call allocation; pre-fill it only if something reads past the windows). With
@@ -837,6 +862,10 @@ def mqa_logits_mxfp4(
     very ``query_start_loc`` / ``row_ends`` tensors.
     """
     inst = cfg._instance
+    if kv_scale is None:
+        kv_cache, kv_scale, kv_block_bytes, block_pages = _block_planes(
+            kv_cache, cfg.page_size
+        )
     if q.device != cfg.device:
         raise ValueError(f"q is on {q.device}; the config is for {cfg.device}")
     want, page_dim = _LAYOUT[cfg.arch]
