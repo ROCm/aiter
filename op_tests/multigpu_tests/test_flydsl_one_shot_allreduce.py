@@ -629,15 +629,17 @@ def _run_rank(
     cases: list[tuple],
     window: tuple[int, int] | None = None,
     extras: bool = True,
+    *,
+    timing: tuple[int, int] | None = None,
 ) -> dict:
     """One rank of one verify spawn: every case, then (with *extras*) the
     run-ahead loop and the fresh inputs.
 
     A case is ``(tokens, hidden)``. The engine is built once, so every case
-    shares its compiled rungs and IPC inboxes. Nothing is timed; the bench
-    scenario does that. *window* is the payload range production dispatch
-    routes to this engine, if any; the result then carries the rungs the
-    engine itself says that range selects.
+    shares its compiled rungs and IPC inboxes. *timing* is ``(reps, rounds)``
+    for ``fab.time_graphs``; None times nothing. *window* is the payload range
+    production dispatch routes to this engine, if any; the result then carries
+    the rungs the engine itself says that range selects.
     """
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
@@ -666,6 +668,11 @@ def _run_rank(
                 torch.cuda.synchronize()
                 res = _worst(res, _metrics(out, ref, tp, cpu_group, exact))
             nbytes = inp.numel() * inp.element_size()
+            if timing is not None:
+                reps, rounds = timing
+                res["us"] = fab.time_graphs(
+                    {"flydsl": g}, cpu_group, reps=reps, rounds=rounds
+                )["flydsl"]
             res["variant"] = eng.variant(nbytes)
             res["cfg"] = eng._pick_cfg(nbytes)
             del g
@@ -1259,6 +1266,7 @@ def _ranks(key: tuple) -> list[dict]:
             key[0],
             engine_kw=dict(key[1]),
             cases=_CASES[key],
+            timing=_TIMING,
             window=_WINDOWS.get(key),
         )
     return _RESULTS[key]
@@ -1366,13 +1374,23 @@ def test_one_shot_allreduce(
                 "the rank-order reference"
             )
     _check(f"tp={tp} {tokens}x{hidden} {engine_kw}", fails)
-    return {
+    out = {
         "gfx": ARCH,
         "variant": rows[0]["variant"],
         "sqnr_db": min(r["sqnr_db"] for r in rows),
         "bit_identical": not any(r["lanes_differing"] for r in rows),
-        "flydsl err": max(r["err"] for r in rows),
     }
+    if "us" in rows[0]:
+        nbytes = tokens * hidden * 2
+        # (tp - 1) adds per element.
+        flops = tokens * hidden * (tp - 1)
+        # The slowest rank is when the collective finishes.
+        us = max(r["us"] for r in rows)
+        out["flydsl us"] = us
+        out["flydsl TFLOPS"] = flops / us / 1e6
+        out["flydsl TB/s"] = nbytes / us / 1e6
+    out["flydsl err"] = max(r["err"] for r in rows)
+    return out
 
 
 @benchmark()
@@ -3310,7 +3328,7 @@ def _ci_rank(
         fused = _run_rank_fused(args, rank, device, dist)
     plain = None
     if cases:
-        plain = _run_rank(rank, tp, init_method, {}, cases, timing, extras=False)
+        plain = _run_rank(rank, tp, init_method, {}, cases, extras=False, timing=timing)
     else:
         destroy_model_parallel()
         destroy_distributed_environment()
