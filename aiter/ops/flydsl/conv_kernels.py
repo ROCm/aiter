@@ -562,11 +562,11 @@ WGM_MIN_BLOCKS_PER_CU = 4
 
 
 def _num_cu(device):
-    """CU count for tile/split-K heuristics: ``chip_info.get_cu_num()``, then torch, else 256."""
+    """CU count of device for tile/split-K heuristics, the one ``_lookup_tuned_tile`` uses, then torch, else 256."""
     try:
-        from aiter.jit.utils.chip_info import get_cu_num
+        from aiter.jit.utils.chip_info import get_tuned_cu_nums
 
-        cu = int(get_cu_num())
+        cu = int(get_tuned_cu_nums(device=getattr(device, "index", None))[0])
     except Exception:  # noqa: BLE001 -- no rocminfo (CPU-only host); try torch
         cu = 0
     if cu > 0:
