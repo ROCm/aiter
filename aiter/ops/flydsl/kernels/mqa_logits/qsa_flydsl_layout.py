@@ -454,6 +454,51 @@ def _cdiv(a: int, b: int) -> int:
     return -(-a // b)
 
 
+def _geometry_problem(
+    q: torch.Tensor,
+    compressed_k_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    compress_ratio: int,
+) -> str | None:
+    """The kernel hard-codes this geometry; anything else would be silently
+    mis-scored. One message per break, or None. `supports` and
+    `_check_supported` both read it, so a caller's dispatch and the kernel's
+    own refusal cannot drift apart."""
+    if compress_ratio != COMPRESS_RATIO:
+        return f"compress_ratio must be {COMPRESS_RATIO}, got {compress_ratio}"
+    if q.dtype != torch.bfloat16 or compressed_k_cache.dtype != torch.bfloat16:
+        return "q and compressed_k_cache must be bf16"
+    if tuple(q.shape[1:]) != (Q_HEADS, HDIMS) or not q.is_contiguous():
+        return f"q must be a contiguous [tokens, {Q_HEADS}, {HDIMS}] tensor"
+    if (
+        tuple(compressed_k_cache.shape[1:]) != (PAGE_SIZE, K_HEADS, HDIMS)
+        or not compressed_k_cache.is_contiguous()
+    ):
+        return (
+            "compressed_k_cache must be a contiguous "
+            f"[pages, {PAGE_SIZE}, {K_HEADS}, {HDIMS}] tensor"
+        )
+    if page_table.shape[0] == 0:
+        return "page_table must have at least one request"
+    return None
+
+
+def supports(
+    q: torch.Tensor,
+    compressed_k_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    compress_ratio: int,
+) -> bool:
+    """Whether this kernel scores that call: the geometry it hard-codes.
+
+    A caller that dispatches between scorers asks this rather than restating
+    `Q_HEADS` / `HDIMS` / `COMPRESS_RATIO` / `PAGE_SIZE`. The buffer-size
+    limits are not part of it: they depend on `columns`, which the caller
+    sizes, and stay in `_check_supported` where the kernel refuses the call.
+    """
+    return _geometry_problem(q, compressed_k_cache, page_table, compress_ratio) is None
+
+
 def _check_supported(
     q: torch.Tensor,
     compressed_k_cache: torch.Tensor,
@@ -462,24 +507,9 @@ def _check_supported(
     columns: int,
 ) -> None:
     """The kernel hard-codes these; anything else would be silently mis-scored."""
-    if compress_ratio != COMPRESS_RATIO:
-        raise ValueError(
-            f"compress_ratio must be {COMPRESS_RATIO}, got {compress_ratio}"
-        )
-    if q.dtype != torch.bfloat16 or compressed_k_cache.dtype != torch.bfloat16:
-        raise ValueError("q and compressed_k_cache must be bf16")
-    if tuple(q.shape[1:]) != (Q_HEADS, HDIMS) or not q.is_contiguous():
-        raise ValueError(f"q must be a contiguous [tokens, {Q_HEADS}, {HDIMS}] tensor")
-    if (
-        tuple(compressed_k_cache.shape[1:]) != (PAGE_SIZE, K_HEADS, HDIMS)
-        or not compressed_k_cache.is_contiguous()
-    ):
-        raise ValueError(
-            "compressed_k_cache must be a contiguous "
-            f"[pages, {PAGE_SIZE}, {K_HEADS}, {HDIMS}] tensor"
-        )
-    if page_table.shape[0] == 0:
-        raise ValueError("page_table must have at least one request")
+    problem = _geometry_problem(q, compressed_k_cache, page_table, compress_ratio)
+    if problem is not None:
+        raise ValueError(problem)
     if q.shape[0] * columns * 4 > _MAX_BYTES:
         raise ValueError("logits exceed the kernel's 2 GiB buffer addressing")
     if compressed_k_cache.numel() * 2 > _MAX_BYTES:
