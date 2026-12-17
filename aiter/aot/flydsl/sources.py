@@ -350,6 +350,19 @@ AOT_CACHES = {
             "kernels/act.py",
             "kernels/dpp_utils.py",
             "kernels/layout_utils.py",
+            "kernels/quant_utils.py",
+            "../../utility/mx_types.py",
+        ),
+    },
+    "moe_a6w4_quant": {
+        "sources": (
+            "kernels/moe_a6w4_quant.py",
+            "kernels/mxfp4_gemm_common.py",
+            "kernels/act.py",
+            "kernels/dpp_utils.py",
+            "kernels/layout_utils.py",
+            "kernels/quant_utils.py",
+            "../../utility/mx_types.py",
         ),
     },
     "mxmoe_gemm2": {

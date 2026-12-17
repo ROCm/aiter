@@ -20,6 +20,7 @@ from flydsl.expr.typing import Vector as Vec
 from flydsl.expr.typing import as_ir_value as _raw
 
 from .mxfp4_gemm_common import (
+    _A_ELEM,
     _e8m0_from_amax,
     _inline_dpp_pair_amax,
     _inline_dpp_quad_amax,
@@ -109,7 +110,7 @@ def scale_view(
 
 def scale_mma_atoms(a_dtype, b_dtype):
     """16 (opselA,opselB) scaled-MFMA atoms for FP4/FP8 operands."""
-    elem_a = Float8E4M3FN if a_dtype == "fp8" else Float4E2M1FN
+    elem_a = _A_ELEM[a_dtype]
     elem_b = Float8E4M3FN if b_dtype == "fp8" else Float4E2M1FN
     return {
         (osa, osb): fx.make_mma_atom(
@@ -280,7 +281,9 @@ def gemm2_body_v2(
     # BM16: single 16-row block owning a 32-row scale chunk (chunk==m_block_idx, rg0-only).
     is_bm16 = BM < 32
     kScaleSubBlocks = max(1, kMChunks // 2)
-    is_f8_a = a_dtype == "fp8"  # only the A path differs
+    # only the A path differs; fp6 (W4A6) = 32 B cells with the fp8 row pitch
+    is_f8_a = a_dtype in ("fp8", "fp6")
+    is_f6_a = a_dtype == "fp6"
     is_f8_b = b_dtype == "fp8"
     B_NDW = 8 if is_f8_b else 4
     a_pack = 1 if is_f8_a else 2
@@ -324,7 +327,7 @@ def gemm2_body_v2(
         aq_num_records = fx.Int64(i32_M) * fx.Int64(topk) * fx.Int64(K_BYTES)
     else:
         aq_num_records = fx.Int64(i32_max_m_blocks) * fx.Int64(BM) * fx.Int64(K_BYTES)
-    A_NDW = 8 if is_f8_a else 4
+    A_NDW = 6 if is_f6_a else (8 if is_f8_a else 4)  # fp6 operand: 192 bits
     a_frags = [
         [fx.make_rmem_tensor(A_NDW, Int32) for _ in range_constexpr(kHalves)]
         for _ in range_constexpr(kMChunks)
@@ -355,9 +358,15 @@ def gemm2_body_v2(
                 row_off = fx.Int32(slot * slot_bytes) + lds_row * KH_TILE_A
                 if const_expr(is_f8_a):
                     mask = lds_swizzle_mask_f8(lane_mod_16, KH_TILE_A)
-                    col0 = lane_div_16 * 16 + k * 128
-                    col_lo = col0 ^ mask
-                    col_hi = (col0 + 64) ^ mask
+                    if const_expr(is_f6_a):
+                        # the lane's 32 fp6 codes: one 32 B cell (24 B packed)
+                        col0 = lane_div_16 * 32 + k * 128
+                        col_lo = col0 ^ mask
+                        col_hi = (col0 + 16) ^ mask
+                    else:
+                        col0 = lane_div_16 * 16 + k * 128
+                        col_lo = col0 ^ mask
+                        col_hi = (col0 + 64) ^ mask
                     lo = Vec(
                         lds_vec_load(
                             s_aq_base,
@@ -376,7 +385,10 @@ def gemm2_body_v2(
                             align=16,
                         )
                     )
-                    a64 = Vec.from_elements([lo[0], lo[1], hi[0], hi[1]], fx.Int64)
+                    if const_expr(is_f6_a):
+                        a64 = Vec.from_elements([lo[0], lo[1], hi[0]], fx.Int64)
+                    else:
+                        a64 = Vec.from_elements([lo[0], lo[1], hi[0], hi[1]], fx.Int64)
                     a_frags[i][k].store(a64.bitcast(fx.Int32))
                 else:
                     mask = lds_swizzle_mask(lane_mod_16, KH_TILE_A)

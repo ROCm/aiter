@@ -92,9 +92,9 @@ def _assert_supported(
             f"flydsl mxfp4 gemm1 requires a_dtype in {tuple(MXFP4_G1_VARIANTS)}, "
             f"got {a_dtype!r}"
         )
-    if out_dtype not in ("fp4", "fp8"):
+    if out_dtype not in ("fp4", "fp6", "fp8"):
         raise NotImplementedError(
-            f"flydsl mxfp4 gemm1 requires out_dtype in ('fp4', 'fp8'), got {out_dtype!r}"
+            f"flydsl mxfp4 gemm1 requires out_dtype in ('fp4', 'fp6', 'fp8'), got {out_dtype!r}"
         )
     if act not in ("silu", "swiglu", "situv2"):
         raise NotImplementedError(
@@ -140,9 +140,20 @@ def _assert_supported(
             f"flydsl mxfp4 gemm1 requires 2*D_INTER (N_OUT) % {BN} == 0, "
             f"got D_INTER={D_INTER}"
         )
-    if BN not in (64, 128, 256):
+    if BN not in (64, 128, 256, 384):
         raise NotImplementedError(
-            f"flydsl mxfp4 gemm1 requires BN in (64, 128, 256), got {BN}"
+            f"flydsl mxfp4 gemm1 requires BN in (64, 128, 256, 384), got {BN}"
+        )
+    if BN == 384 and not (
+        a_dtype == "fp6"
+        and BM in (64, 128)
+        and num_waves == 4
+        and k_wave == 1
+        and not inline_quant
+    ):
+        raise NotImplementedError(
+            "flydsl mxfp4 gemm1 BN384 requires fp6 A, BM64/BM128, 4 waves, "
+            "k_wave 1 and no inline quantization"
         )
     if BN == 64 and not (
         (BM == 32 and a_dtype == "fp4" and out_dtype == "fp4" and not inline_quant)
@@ -193,14 +204,14 @@ def _assert_supported(
     # FP8 BM16 inline quant may also load B cached (no NT); kept out of
     # MXFP4_G1_VARIANTS so the tuner's search space is unchanged.
     variant = (BM, use_nt, inline_quant)
-    inline_cached = a_dtype == "fp8" and variant == (16, False, True)
+    inline_cached = a_dtype in ("fp8", "fp6") and variant == (16, False, True)
     if variant not in MXFP4_G1_VARIANTS[a_dtype] and not inline_cached:
         raise NotImplementedError(
             f"flydsl mxfp4 gemm1 unsupported variant "
             f"(a_dtype={a_dtype}, BM={BM}, use_nt={use_nt}, "
             f"inline_quant={inline_quant})"
         )
-    if inline_quant and not use_nt and out_dtype != "fp8":
+    if inline_quant and not use_nt and out_dtype not in ("fp8", "fp6"):
         raise NotImplementedError(
             "flydsl mxfp4 GEMM1 cached inline quantization requires FP8 output"
         )
