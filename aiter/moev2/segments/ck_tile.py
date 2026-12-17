@@ -126,6 +126,28 @@ def cktile_moe_stage1(
     # reduction. Non-split legacy A16W4 keeps CK-Tile's fused gate/up epilogue.
     workspace_rows = token_num * topk
     if needs_post_activation:
+        if post_activation_layout == "auto":
+            is_interleaved = (
+                hasattr(torch, "float4_e2m1fn_x2")
+                and w1.dtype == torch.float4_e2m1fn_x2
+            )
+        elif post_activation_layout == "interleaved":
+            is_interleaved = True
+        elif post_activation_layout == "standard":
+            is_interleaved = False
+        else:
+            raise ValueError(
+                f"Unsupported CK-Tile post activation layout: {post_activation_layout}"
+            )
+        if (
+            is_interleaved
+            and activation in (ActivationType.Silu, ActivationType.Swiglu)
+            and dtype != torch.bfloat16
+        ):
+            raise NotImplementedError(
+                f"CK-Tile MXFP4 stage1: the interleaved split-k {activation} "
+                f"post-activation writes BF16 only; got dtype={dtype}"
+            )
         # C++ picks the split-k kernel from this N-wide workspace, also when K
         # only allows k_batch == 1.
         k_batch = _cktile_gemm1_k_batch(model_dim, split_k, k_pad_zeros)
@@ -168,19 +190,6 @@ def cktile_moe_stage1(
 
     if needs_post_activation:
         valid_out = tmp_out[: token_num * topk, :]
-        if post_activation_layout == "auto":
-            is_interleaved = (
-                hasattr(torch, "float4_e2m1fn_x2")
-                and w1.dtype == torch.float4_e2m1fn_x2
-            )
-        elif post_activation_layout == "interleaved":
-            is_interleaved = True
-        elif post_activation_layout == "standard":
-            is_interleaved = False
-        else:
-            raise ValueError(
-                f"Unsupported CK-Tile post activation layout: {post_activation_layout}"
-            )
 
         if is_interleaved:
             if bias1 is not None:

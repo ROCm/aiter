@@ -13,7 +13,8 @@ The same path must trim only up's intermediate_pad tail rows of the standard
 The kernel adds its k_batch partials atomically into the workspace; a BF16
 workspace rounded every partial and partial sum, so k_batch > 1 must sum in
 FP32 and stay at the k_batch = 1 error. Only BF16 activations have FP32-output
-kernels: other activations must be refused at k_batch > 1.
+kernels: other activations must be refused at k_batch > 1. The interleaved
+layout's SiLU and SwiGLU write BF16 only: other output dtypes must be refused.
 
 Run this file directly for the numerical/performance sweep and Markdown table;
 use pytest for the numerical, selector and expected-error regression checks.
@@ -106,22 +107,9 @@ class _Launched(Exception):
     pass
 
 
-@pytest.mark.parametrize(
-    ("x_dtype", "dtype", "model_dim", "want"),
-    [
-        # model_dim 512 splits 2 ways: the partials sum in FP32, from BF16 only.
-        (torch.bfloat16, torch.bfloat16, 512, torch.float32),
-        (torch.bfloat16, torch.float16, 512, torch.float32),
-        (torch.float16, torch.float16, 512, "for BF16 activations"),
-        (torch.float8_e4m3fn, torch.bfloat16, 512, "for BF16 activations"),
-        # model_dim 256 allows only k_batch 1: the workspace keeps the out dtype.
-        (torch.bfloat16, torch.bfloat16, 256, torch.bfloat16),
-        (torch.float16, torch.float16, 256, torch.float16),
-    ],
-)
-def test_cktile_stage1_split_k_workspace_dtype(
-    monkeypatch, x_dtype, dtype, model_dim, want
-):
+def _split_k_call(monkeypatch, x_dtype, dtype, model_dim, **kwargs):
+    """A split_k=2 cktile_moe_stage1 call on CPU tensors, and the workspaces that
+    its stand-in gemm1 records before it raises _Launched."""
     workspaces = []
 
     def gemm1(XQ, WQ, Y, *args):
@@ -147,6 +135,30 @@ def test_cktile_stage1_split_k_workspace_dtype(
         None,
         split_k=2,
         dtype=dtype,
+        **kwargs,
+    )
+    return call, workspaces
+
+
+@pytest.mark.parametrize(
+    ("x_dtype", "dtype", "model_dim", "want"),
+    [
+        # model_dim 512 splits 2 ways: the partials sum in FP32, from BF16 only.
+        (torch.bfloat16, torch.bfloat16, 512, torch.float32),
+        (torch.bfloat16, torch.float16, 512, torch.float32),
+        (torch.float16, torch.float16, 512, "for BF16 activations"),
+        (torch.float8_e4m3fn, torch.bfloat16, 512, "for BF16 activations"),
+        # model_dim 256 allows only k_batch 1: the workspace keeps the out dtype.
+        (torch.bfloat16, torch.bfloat16, 256, torch.bfloat16),
+        (torch.float16, torch.float16, 256, torch.float16),
+    ],
+)
+def test_cktile_stage1_split_k_workspace_dtype(
+    monkeypatch, x_dtype, dtype, model_dim, want
+):
+    # The standard layout: the interleaved SiLU refuses an FP16 out.
+    call, workspaces = _split_k_call(
+        monkeypatch, x_dtype, dtype, model_dim, post_activation_layout="standard"
     )
     if isinstance(want, str):
         with pytest.raises(NotImplementedError, match=want):
@@ -157,6 +169,47 @@ def test_cktile_stage1_split_k_workspace_dtype(
             call()
         assert workspaces[0].dtype == want
         assert workspaces[0].shape == (4 * 2, 2 * INTER_DIM)
+
+
+_BF16_ONLY = "interleaved split-k .* writes BF16 only"
+
+
+@pytest.mark.parametrize("model_dim", [256, 512])
+@pytest.mark.parametrize(
+    ("activation", "layout", "dtype", "want"),
+    [
+        # The FlyDSL interleaved SiLU and SwiGLU write BF16 into any out.
+        (ActivationType.Silu, "auto", torch.float32, _BF16_ONLY),
+        (ActivationType.Silu, "auto", torch.float16, _BF16_ONLY),
+        (ActivationType.Swiglu, "auto", torch.float32, _BF16_ONLY),
+        (ActivationType.Swiglu, "auto", torch.float16, _BF16_ONLY),
+        (ActivationType.Silu, "interleaved", torch.float32, _BF16_ONLY),
+        (ActivationType.Silu, "auto", torch.bfloat16, None),
+        (ActivationType.Swiglu, "auto", torch.bfloat16, None),
+        # Interleaved Gelu and the standard layout's activations write out's dtype.
+        (ActivationType.Gelu, "auto", torch.float32, None),
+        (ActivationType.Swiglu, "standard", torch.float32, None),
+        (ActivationType.Silu, "standard", torch.float16, None),
+    ],
+)
+def test_cktile_stage1_interleaved_activation_needs_bf16_out(
+    monkeypatch, model_dim, activation, layout, dtype, want
+):
+    call, workspaces = _split_k_call(
+        monkeypatch,
+        torch.bfloat16,
+        dtype,
+        model_dim,
+        activation=activation,
+        post_activation_layout=layout,
+    )
+    if want is None:
+        with pytest.raises(_Launched):
+            call()
+    else:
+        with pytest.raises(NotImplementedError, match=want):
+            call()
+        assert workspaces == []
 
 
 def _quant(w, gate_up=None):
