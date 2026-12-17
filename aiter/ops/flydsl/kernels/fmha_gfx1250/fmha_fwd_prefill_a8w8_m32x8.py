@@ -221,14 +221,6 @@ RESCALE_THRESHOLD = min(8.0, math.log(torch.finfo(_TORCH_P_DTYPE).max) - 0.1)
 # global_store_async_from_lds_b128.
 
 
-def _enable_post_misched(qk_hdim, v_hdim):
-    """Whether LLVM's post-RA machine scheduler runs. Off everywhere except 256/128:
-    there it measured 1.5-2.0% slower without it (fp8 and bf8, thd and bshd, 16k-64k),
-    while every other (qk, v) pair gains or is flat (128/128 -2.0..-2.8%, paged up to
-    -4.4%, 256/256 -2.3%, 128/256 -1.3%). On gfx1250 True matches LLVM's default."""
-    return (qk_hdim, v_hdim) == (256, 128)
-
-
 # Depth of the LDS->VGPR ring feeding the PV+QK WMMA stream (see PVQK_LAG in fmha_utils).
 # Keep it a multiple of 4 -- an odd wrap flips slot parity, costing a cycle on half the
 # wmma.
@@ -1542,7 +1534,7 @@ def _ensure_thd_kernel(
 
     _launch.compile_hints["llvm_options"] = {
         "amdgpu-expert-scheduling-mode": ENABLE_SCHED_MODE2,
-        "enable-post-misched": _enable_post_misched(qk_hdim, v_hdim),
+        "enable-post-misched": False,
         # "amdgpu-sched-strategy": "coexec",  # gfx1250 co-exec sched for warp specialization
     }
     _launch.compile_hints["waves_per_eu"] = 2
@@ -1680,7 +1672,7 @@ def _ensure_paged_kernel(
 
     _launch.compile_hints["llvm_options"] = {
         "amdgpu-expert-scheduling-mode": ENABLE_SCHED_MODE2,
-        "enable-post-misched": _enable_post_misched(qk_hdim, v_hdim),
+        "enable-post-misched": False,
         # "amdgpu-sched-strategy": "coexec",  # gfx1250 co-exec sched for warp specialization
     }
     _launch.compile_hints["waves_per_eu"] = 2
@@ -1809,7 +1801,7 @@ def _ensure_bshd_kernel(
 
     _launch.compile_hints["llvm_options"] = {
         "amdgpu-expert-scheduling-mode": ENABLE_SCHED_MODE2,
-        "enable-post-misched": _enable_post_misched(qk_hdim, v_hdim),
+        "enable-post-misched": False,
         # "amdgpu-sched-strategy": "coexec",  # gfx1250 co-exec sched for warp specialization
     }
     _launch.compile_hints["waves_per_eu"] = 2
