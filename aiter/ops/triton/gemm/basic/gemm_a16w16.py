@@ -41,6 +41,39 @@ _GLUON_SUPPORTED_ARCHS = (
 _CLUSTER_FIELDS = ("BLOCK_M", "BLOCK_N", "BLOCK_K", "NUM_KSPLIT", "M_PEERS")
 
 
+def _gluon_a16w16_config(x, w, y, dtype, bias, activation, skip_reduce):
+    m, k = x.shape
+    n = w.shape[0]
+    out_dtype = y.dtype if y is not None else dtype
+    # Cluster tuning is specific to aligned, unfused BF16 TN launches. In
+    # particular, register loads cannot mask the M tail of a nearby bucket.
+    if (
+        m > 0
+        and not skip_reduce
+        and bias is None
+        and activation is None
+        and x.dtype == w.dtype == out_dtype == torch.bfloat16
+        and x.is_contiguous()
+        and w.is_contiguous()
+        and x.storage_offset() % 8 == w.storage_offset() % 8 == 0
+        and (y is None or (y.is_contiguous() and y.storage_offset() % 8 == 0))
+    ):
+        config, tuned = get_gemm_config(
+            "GEMM-A16W16",
+            m,
+            n,
+            k,
+            bounds=(m,),  # Only accept an exact M_LEQ_<m> entry.
+            specialized_filename=f"BF16-TN-N={n}-K={k}",
+            backend="gluon",
+        )
+        if tuned:
+            return config
+
+    # A miss must still consult the regular N/K file, not just DEFAULT.json.
+    return get_gemm_config("GEMM-A16W16", m, n, k, backend="gluon")[0]
+
+
 def _launch_a16w16_cluster(x, w, y, config, layout, *, bias=None, activation=None):
     from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a16w16 import (
         _KERNEL_MAP,
@@ -83,6 +116,11 @@ def _launch_a16w16_cluster(x, w, y, config, layout, *, bias=None, activation=Non
         )
         if lds > 160 * 1024 or pressure > 56:
             raise ValueError("cluster_splitk exceeds the LDS or TDM limit")
+        # The measured rolling loop can be faster than fully unrolling short
+        # slices. Keep the same resource guards for both loop forms.
+        unroll = config.get("LOOP_UNROLL", True)
+        if type(unroll) is not bool:
+            raise ValueError("LOOP_UNROLL must be a boolean")
     scratch = torch.empty(
         (clusters * peers * bm * bn * splits,), dtype=torch.float32, device=x.device
     )
@@ -183,6 +221,7 @@ def gemm_a16w16_(
         kernel_type (str): [gluon only] Kernel variant ("bandwidth_bound", "compute_bound", "cluster_splitk").
             For cluster_splitk, setting NUM_BUFFERS or num_warps in config
             selects the unrolled pipeline for 3 to 7 full K steps per split.
+            Set LOOP_UNROLL=False to retain a rolling loop with those settings.
             Omit both to keep the original three buffers and four warps.
         backend (Optional[str]): "triton", "gluon", or None (auto-detect).
             Only None lets a kernel plugin run the call.
@@ -565,7 +604,7 @@ def _gemm_a16w16_native(
         N, _ = w.shape
 
         if config is None:
-            config, _ = get_gemm_config("GEMM-A16W16", M, N, K, backend="gluon")
+            config = _gluon_a16w16_config(x, w, y, dtype, bias, activation, skip_reduce)
 
         kernel_type_from_config = config.pop("kernel_type", None)
         if kernel_type_from_config is not None:

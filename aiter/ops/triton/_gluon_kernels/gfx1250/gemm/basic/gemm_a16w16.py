@@ -984,11 +984,16 @@ def _issue_cluster_loads(
     k_offset,
     A_ROW: gl.constexpr = True,
     B_ROW: gl.constexpr = True,
+    B_FIRST: gl.constexpr = False,
 ):
     a_offsets = [0, 0, k_offset] if A_ROW else [0, k_offset, 0]
     b_offsets = [0, 0, k_offset] if B_ROW else [0, k_offset, 0]
+    # Descriptor construction order affects SGPR allocation for fused copies.
+    if B_FIRST:
+        b = gl.amd.gfx1250.tdm.update_tensor_descriptor(b_desc, add_offsets=b_offsets)
     a = gl.amd.gfx1250.tdm.update_tensor_descriptor(a_desc, add_offsets=a_offsets)
-    b = gl.amd.gfx1250.tdm.update_tensor_descriptor(b_desc, add_offsets=b_offsets)
+    if not B_FIRST:
+        b = gl.amd.gfx1250.tdm.update_tensor_descriptor(b_desc, add_offsets=b_offsets)
     # Fused loads need disjoint warp masks. A single warp issues two copies.
     if gl.num_warps() == 1:
         gl.amd.gfx1250.tdm.async_load(a, dest=a_buf.index(slot))
@@ -1121,6 +1126,9 @@ def _gemm_a16w16_cluster_kernel(
     ) + (((K - K % BK, 1, K % BK),) if K % BK else ())
     tile_id = gl.program_id(0)
     STATIC_BOUNDS: gl.constexpr = LOOP_UNROLL or PEERS > 1 or SPLITS == 16
+    # Preserve the original three-buffer schedule and the measured order
+    # for deeper rolling pipelines.
+    B_FIRST: gl.constexpr = not LOOP_UNROLL and NUM_BUFFERS > 3
     # Retain the measured loop form for unicast with fewer than 16 splits.
     begin = 0 if STATIC_BOUNDS else tile_id
     end = 1 if STATIC_BOUNDS else TILES
@@ -1160,11 +1168,19 @@ def _gemm_a16w16_cluster_kernel(
         acc = gl.zeros((SPLITS, TILE_M, BN), gl.float32, WMMA)
         for step in gl.static_range(DEPTH):
             _issue_cluster_loads(
-                a_desc, b_desc, a_buf, b_buf, step, step * BK, A_ROW, B_ROW
+                a_desc, b_desc, a_buf, b_buf, step, step * BK, A_ROW, B_ROW, B_FIRST
             )
         for step in (gl.static_range if LOOP_UNROLL else range)(DEPTH, K_STEPS):
             _issue_cluster_loads(
-                a_desc, b_desc, a_buf, b_buf, step % SLOTS, step * BK, A_ROW, B_ROW
+                a_desc,
+                b_desc,
+                a_buf,
+                b_buf,
+                step % SLOTS,
+                step * BK,
+                A_ROW,
+                B_ROW,
+                B_FIRST,
             )
             gl.amd.gfx1250.tdm.async_wait(DEPTH * OPS)
             acc = _cluster_wmma(

@@ -1,0 +1,102 @@
+{
+    "DEFAULT_FALLBACK": true,
+    "M_LEQ_1": {
+        "kernel_type": "cluster_splitk",
+        "BLOCK_M": 8,
+        "BLOCK_N": 32,
+        "BLOCK_K": 128,
+        "NUM_KSPLIT": 8,
+        "M_PEERS": 1,
+        "NUM_BUFFERS": 3,
+        "num_warps": 1,
+        "LOOP_UNROLL": false
+    },
+    "M_LEQ_2": {
+        "kernel_type": "cluster_splitk",
+        "BLOCK_M": 8,
+        "BLOCK_N": 32,
+        "BLOCK_K": 128,
+        "NUM_KSPLIT": 8,
+        "M_PEERS": 1,
+        "NUM_BUFFERS": 3,
+        "num_warps": 1,
+        "LOOP_UNROLL": false
+    },
+    "M_LEQ_4": {
+        "kernel_type": "cluster_splitk",
+        "BLOCK_M": 8,
+        "BLOCK_N": 32,
+        "BLOCK_K": 128,
+        "NUM_KSPLIT": 8,
+        "M_PEERS": 1,
+        "NUM_BUFFERS": 3,
+        "num_warps": 1,
+        "LOOP_UNROLL": false
+    },
+    "M_LEQ_8": {
+        "kernel_type": "cluster_splitk",
+        "BLOCK_M": 8,
+        "BLOCK_N": 32,
+        "BLOCK_K": 128,
+        "NUM_KSPLIT": 8,
+        "M_PEERS": 1,
+        "NUM_BUFFERS": 3,
+        "num_warps": 1,
+        "LOOP_UNROLL": false
+    },
+    "M_LEQ_10": {
+        "kernel_type": "cluster_splitk",
+        "BLOCK_M": 16,
+        "BLOCK_N": 32,
+        "BLOCK_K": 128,
+        "NUM_KSPLIT": 8,
+        "M_PEERS": 1,
+        "NUM_BUFFERS": 3,
+        "num_warps": 1,
+        "LOOP_UNROLL": false
+    },
+    "M_LEQ_12": {
+        "kernel_type": "cluster_splitk",
+        "BLOCK_M": 16,
+        "BLOCK_N": 32,
+        "BLOCK_K": 128,
+        "NUM_KSPLIT": 8,
+        "M_PEERS": 1,
+        "NUM_BUFFERS": 3,
+        "num_warps": 1,
+        "LOOP_UNROLL": false
+    },
+    "M_LEQ_16": {
+        "kernel_type": "cluster_splitk",
+        "BLOCK_M": 16,
+        "BLOCK_N": 32,
+        "BLOCK_K": 128,
+        "NUM_KSPLIT": 8,
+        "M_PEERS": 1,
+        "NUM_BUFFERS": 3,
+        "num_warps": 1,
+        "LOOP_UNROLL": false
+    },
+    "M_LEQ_24": {
+        "kernel_type": "cluster_splitk",
+        "BLOCK_M": 32,
+        "BLOCK_N": 32,
+        "BLOCK_K": 128,
+        "NUM_KSPLIT": 8,
+        "M_PEERS": 1,
+        "NUM_BUFFERS": 3,
+        "num_warps": 1,
+        "LOOP_UNROLL": false
+    },
+    "M_LEQ_32": {
+        "kernel_type": "cluster_splitk",
+        "BLOCK_M": 32,
+        "BLOCK_N": 32,
+        "BLOCK_K": 128,
+        "NUM_KSPLIT": 8,
+        "M_PEERS": 1,
+        "NUM_BUFFERS": 3,
+        "num_warps": 1,
+        "LOOP_UNROLL": false
+    }
+}
