@@ -47,6 +47,7 @@ def _validate_v2_gemm2_dtypes(a_dtype: str, b_dtype: str) -> None:
     if (a_dtype, b_dtype) not in {
         ("fp4", "fp4"),
         ("fp8", "fp4"),
+        ("fp6", "fp4"),
         ("fp8", "fp8"),
     }:
         raise AssertionError(f"unsupported v2 GEMM2 dtype pair {(a_dtype, b_dtype)!r}")
@@ -228,7 +229,8 @@ def compile_gemm2_a4w4_port(
         )
     _validate_v2_gemm2_dtypes(a_dtype, b_dtype)
     assert INTER_MAX % BK == 0, f"INTER_MAX must be a multiple of {BK}, got {INTER_MAX}"
-    is_f8 = a_dtype == "fp8"
+    # fp6 A (W4A6): 32 B cells, the fp8 row pitch and LDS layout
+    is_f8 = a_dtype in ("fp8", "fp6")
     if g2_bf16_lds is None:
         g2_bf16_lds = os.environ.get("MXFP4_G2_BF16_LDS", "1") == "1"
     g2_bf16_lds = bool(g2_bf16_lds)
@@ -289,7 +291,7 @@ def compile_gemm2_a4w4_port(
         output_range_tag = f"_nr{output_n_base}x{output_n_end}"
 
     # Kernel-name tags empty on the default so its name/IR stays byte-identical (each variant distinct).
-    atag = "_a8" if is_f8 else ""
+    atag = "_a6" if a_dtype == "fp6" else ("_a8" if is_f8 else "")
     btag = "_w8" if b_dtype == "fp8" else ""
     if use_scatter:
         etag = "scatter"

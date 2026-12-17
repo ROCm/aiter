@@ -14,6 +14,7 @@ _MXMOE_G1_FLAG_TOKENS = {
     "F16IN",
     "HPF",
     "FP8OUT",
+    "FP6OUT",
     "SITUV2",
     "SWIGLU",
     "W2",
@@ -27,7 +28,7 @@ _MXMOE_G2_FLAG_TOKENS = {"NT", "ATOMIC", "F4OUT", "CSHUFFLE"}
 _MXMOE_NUMERIC_RE = re.compile(r"^([A-Z]+)(\d+)$")
 _MXMOE_TILE_RE = re.compile(r"^(\d+)x(\d+)x(\d+)$")
 _MXMOE_PREFIX = {1: "flydsl_mxmoe_g1_a4w4_", 2: "flydsl_mxmoe_g2_a4w4_"}
-_MXMOE_G1_PREFIX_RE = re.compile(r"^flydsl_mxmoe_g1_a(?P<a>[48])w4_")
+_MXMOE_G1_PREFIX_RE = re.compile(r"^flydsl_mxmoe_g1_a(?P<a>[468])w4_")
 MXFP4_G1_VARIANTS = {
     "fp4": {
         (32, True, False),
@@ -45,6 +46,10 @@ MXFP4_G1_VARIANTS = {
         (16, True, True),
     },
 }
+# W4A6 (MXFP6 E2M3 activations in 32 B cells): the fp8 tile set.
+MXFP4_G1_VARIANTS["fp6"] = set(MXFP4_G1_VARIANTS["fp8"])
+# non-temporal W loads also for BM64 (as fp4 has)
+MXFP4_G1_VARIANTS["fp6"].add((64, True, False))
 
 
 def native_scale_layout_for(BM: int, out_dtype: str, kernel_name2=None) -> bool:
@@ -56,7 +61,7 @@ def native_scale_layout_for(BM: int, out_dtype: str, kernel_name2=None) -> bool:
     """
     if isinstance(kernel_name2, str) and kernel_name2.startswith("opus_moe2_"):
         return False
-    return int(BM) == 16 and str(out_dtype).lower() in ("fp4", "fp8")
+    return int(BM) == 16 and str(out_dtype).lower() in ("fp4", "fp6", "fp8")
 
 
 _FLYDSL_V2_GEMM2_RE = re.compile(
@@ -74,7 +79,9 @@ def _tokenize_mxfp4_kname(kname: str, stage: int, flag_tokens: set) -> dict:
         prefix_match = _MXMOE_G1_PREFIX_RE.match(kname)
         pfx = prefix_match.group(0) if prefix_match else ""
         if prefix_match:
-            mode["a_dtype"] = "fp8" if prefix_match.group("a") == "8" else "fp4"
+            mode["a_dtype"] = {"4": "fp4", "6": "fp6", "8": "fp8"}[
+                prefix_match.group("a")
+            ]
     else:
         pfx = _MXMOE_PREFIX[stage]
     if not pfx or not kname.startswith(pfx):
@@ -114,9 +121,18 @@ def _parse_mxfp4_g1_kname_cached(kname: str) -> dict:
     parsed = _tokenize_mxfp4_kname(kname, 1, _MXMOE_G1_FLAG_TOKENS)
     nums, flags = parsed["nums"], parsed["flags"]
     act = "situv2" if "SITUV2" in flags else ("swiglu" if "SWIGLU" in flags else "silu")
-    if "BF16Q" in flags and (act != "swiglu" or "FP8OUT" in flags):
+    if ("FP6OUT" in flags) != (parsed["mode"].get("a_dtype") == "fp6"):
+        # W4A6 quantizes the SwiGLU intermediate to MXFP6 as well, and only it does.
+        raise ValueError(
+            f"{kname}: _fp6out goes with the a6w4 prefix, and only with it"
+        )
+    if "FP8OUT" in flags and "FP6OUT" in flags:
+        raise ValueError(f"{kname}: _fp8out and _fp6out are exclusive")
+    if "BF16Q" in flags and (act != "swiglu" or "FP8OUT" in flags or "FP6OUT" in flags):
         # Defined and tested only for SwiGLU with MXFP4 output.
         raise ValueError(f"{kname}: _bf16q needs _swiglu and MXFP4 output")
+    if "UNSORTED" in flags and parsed["mode"].get("a_dtype") == "fp6":
+        raise ValueError(f"{kname}: _unsorted is not implemented for a6w4")
     if "UNSORTED" in flags and (nums["BM"] != 16 or "F16IN" not in flags):
         raise ValueError(f"{kname}: _unsorted needs BM16 and _f16in")
     return {
@@ -130,7 +146,9 @@ def _parse_mxfp4_g1_kname_cached(kname: str) -> dict:
         "use_nt": "NT" in flags,
         "xcd_swizzle": nums.get("xcd_swizzle", 0),
         "a_dtype": parsed["mode"].get("a_dtype", "fp4"),
-        "out_dtype": "fp8" if "FP8OUT" in flags else "fp4",
+        "out_dtype": (
+            "fp8" if "FP8OUT" in flags else ("fp6" if "FP6OUT" in flags else "fp4")
+        ),
         "act": act,
         "num_waves": 2 if "W2" in flags else 4,
         "k_wave": nums.get("k_wave", 1),

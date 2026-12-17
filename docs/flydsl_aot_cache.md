@@ -766,6 +766,7 @@ launches through this cache:
 | `gemm_a8w8_fp8_8wave`, `gemm_a8w8_int8_4wave` | per-token-per-channel a8w8 | `aot_factory` |
 | `mixed_moe_gemm1`, `mixed_moe_gemm2`, `mixed_fhmoe_gemm1`, `mixed_fhmoe_gemm2` | MX 2-stage MoE and FHMoE | `aot_factory` |
 | `mxfp4_moe_gemm1` | a4w4 stage 1 | `aot_factory` |
+| `moe_a6w4_quant` | W4A6 input quantization (`moe_a6w4.moe_a6w4_quant_rows`) | `aot_factory` |
 | `mxmoe_gemm2` | MX stage 2 (`mxmoe_dispatcher.get_g2`) | `bind_aot` under `get_g2`'s own key |
 | `moe_reduction` | stage-2 reduce | `aot_factory` |
 

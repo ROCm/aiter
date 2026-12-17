@@ -43,6 +43,7 @@ from .mxfp4_gemm_common import (
     kStages,
     lds_acc_bytes_for,
 )
+from .quant_utils import emit_bf16_to_e2m3_native, emit_f32_to_e2m3_native
 
 ACC_LDS_PAD_DW = 4
 
@@ -103,10 +104,20 @@ def _gemm1_body(
     unsorted_topk=0,
 ):
     # A-code tile bytes/row: fp4 packs 2 codes/byte (BK/2); fp8 is 1 B/elem (BK).
-    KH_TILE = BK if a_dtype == "fp8" else BK // 2
+    # fp6 (W4A6): 32 packed 6-bit codes (24 B) sit in a 32 B cell, so its rows have
+    # the fp8 pitch and reuse every byte-copy path of fp8 ("wide" A).
+    a_wide = a_dtype in ("fp8", "fp6")
+    out_wide = out_dtype in ("fp8", "fp6")
+    A_MAX_NORM = {"fp4": 6.0, "fp6": 7.5, "fp8": 448.0}[a_dtype]
+    OUT_MAX_NORM = {"fp4": 6.0, "fp6": 7.5, "fp8": 448.0}[out_dtype]
+    # Prequantized fp6 input is packed: 24 B per 32-element block, rows of 3K/4
+    # bytes (see _a6_* below). Inline quant keeps the 32 B cells in LDS.
+    a_packed = a_dtype == "fp6" and not inline_quant
+    KH_TILE = a_tile_bytes(a_dtype, inline_quant, BK)
+    A_SLOT_BYTES = BM * KH_TILE + a_slot_pad(BM, KH_TILE)
     K_HALF = k_half_for(K)
     # A row bytes: fp4 = K/2, fp8 = K (B is always mxfp4 -> keeps K_HALF).
-    A_ROW_BYTES = K if a_dtype == "fp8" else K_HALF
+    A_ROW_BYTES = (K * 3 // 4) if a_packed else (K if a_wide else K_HALF)
     K_TILES_TOTAL = K // BK
     K_TILES_PER_WAVE = K_TILES_TOTAL // k_wave
     kAS_per_chunk_dw = kas_per_chunk_dw_for(K)
@@ -118,24 +129,31 @@ def _gemm1_body(
     NUM_N_BLOCKS = N_OUT // BN
     inter = N_OUT // 2
     OUT_AS_PER_CHUNK_DW = kas_per_chunk_dw_for(inter)
-    OUT_ROW_BYTES = inter if out_dtype == "fp8" else k_half_for(inter)
+    OUT_ROW_BYTES = inter if out_wide else k_half_for(inter)
     kAStages, kSubBlocks, kMChunks, _ = _bm_constants(
         BM, BN, KH_TILE, K_TILES_TOTAL, k_wave, epi_splits, k_stages
     )
     kUnroll = K_TILES_PER_WAVE - k_stages
 
     k_split = (
-        a_dtype == "fp4"
+        a_dtype in ("fp4", "fp6")
         and not inline_quant
         and BM == 128
-        and BN == 256
+        and BN in (256, 384)
         and num_waves == 4
         and kMChunks > 1
         and kUnroll >= 1
     )
-    a_reg_depth = min(2, kUnroll) if k_split else 0
+    # fp6 stages one tile ahead: its 6 loads per wave and tile (fp4: 4) held two
+    # tiles deep cost more than they hide.
+    a_reg_depth = min(1 if a_dtype == "fp6" else 2, kUnroll) if k_split else 0
 
     BN_INT = BN // 2
+    # BN384 (six 16-column tiles per wave): two N blocks instead of three for
+    # N_OUT = 768, so every A tile is loaded to LDS and read from it 2/3 as often.
+    if const_expr(BN == 384):
+        # the rest of BN384's limits are checked by _assert_supported
+        assert interleave, "BN384 needs the gate/up interleaved weight layout"
     b_aux = 2 if use_nt else 0
     M_REPS = BM // 16
     N_REPS = BN // (num_waves * 16)
@@ -147,7 +165,6 @@ def _gemm1_body(
 
     mem_1x1 = fx.make_layout(1, 1)
     mem_4x1 = fx.make_layout(4, 1)
-    mem_8x1 = fx.make_layout(8, 1)
 
     n_block_idx = bx_i32 % fx.Int32(NUM_N_BLOCKS)
     m_block_idx = bx_i32 // fx.Int32(NUM_N_BLOCKS)
@@ -199,6 +216,7 @@ def _gemm1_body(
     # +kAStages*BM*KH_TILE.
 
     cached_actual_row = []
+    cached_row_plain = []  # per-lane row (8 lanes per row), register staging
     cached_row_inline = None
     if const_expr(inline_quant):
         rcls = wave_n * fx.Int32(4) + lane_div_16
@@ -223,7 +241,8 @@ def _gemm1_body(
         for sub in range_constexpr(kSubBlocks):
             idx = m_row + wave_n * fx.Int32(BM // 4) + fx.Int32(sub * 8) + lane_div_8
             actual_row = _global_i32_at(arg_mind, idx)
-            if const_expr(a_dtype == "fp8" and BM >= 64):
+            cached_row_plain.append(actual_row)
+            if const_expr(a_wide and BM >= 64):
                 cached_actual_row.append(
                     [
                         fx.Int32(
@@ -265,7 +284,7 @@ def _gemm1_body(
         mni_base = n_block_idx * fx.Int32(BN // 32) + wave_n * fx.Int32(
             N_REPS
         ) // fx.Int32(2)
-        np_list = [mni_base, mni_base + fx.Int32(1)]
+        np_list = [mni_base + fx.Int32(mw) for mw in range(B_SCALE_REPS)]
     else:
         if const_expr(BN == 64):
             np_gate = n_block_idx
@@ -292,18 +311,111 @@ def _gemm1_body(
         for J in range_constexpr(N_REPS):
             accm[i][J].store(fx.full(4, 0.0, fx.Float32))
     b = [[[None, None] for _ in range(N_REPS)] for _ in range(k_stages)]
-    b_scale_v = [[None, None] for _ in range(k_stages)]
+    b_scale_v = [[None] * max(2, B_SCALE_REPS) for _ in range(k_stages)]
 
     # s_aq as flat i32, divided into 4-element (128-bit) and 1-element tiles.
     s_aq_i32_flat = fx.make_view(
         fx.recast_iter(fx.Int32, lds_raw_ptr),
-        fx.make_layout(k_wave * kAStages * BM * KH_TILE // 4, 1),
+        fx.make_layout(k_wave * kAStages * A_SLOT_BYTES // 4, 1),
     )
     s_aq_i32x4_tiles = fx.logical_divide(s_aq_i32_flat, mem_4x1)
     s_aq_i32x1_tiles = fx.logical_divide(s_aq_i32_flat, mem_1x1)
+    s_aq_i16x1_tiles = fx.logical_divide(
+        fx.make_view(
+            fx.recast_iter(fx.Int16, lds_raw_ptr),
+            fx.make_layout(k_wave * kAStages * A_SLOT_BYTES // 2, 1),
+        ),
+        mem_1x1,
+    )
     i32x4_copy_atom = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Int32)
+    mem_2x1 = fx.make_layout(2, 1)
+    s_aq_i32x2_tiles = fx.logical_divide(s_aq_i32_flat, mem_2x1)
+    i32x2_copy_atom = fx.make_copy_atom(fx.UniversalCopy(64), fx.Int32)
+
+    # ---- packed fp6 A (prequantized input) ----
+    # Memory: row = K/32 cells of 24 B; an even cell holds its 6 code dwords in
+    # order, an odd cell holds [d4 d5 | d0 d1 d2 d3], so that in both the 16 B part
+    # (d0..d3) sits on a 16 B boundary and the 8 B part (d4, d5) on an 8 B one.
+    # LDS: a K tile of a row is 12 slots of 16 B (8 cells), rows 192 B apart; row r
+    # is rotated left by 3 * ((r >> 2) & 3) slots (two cells per step), which puts
+    # the 16 rows a lane group reads on 16 different 16 B offsets mod 256.
+    # A wave owns BM/4 rows = BM*3 slots, filled by 64-lane loads of 1 KiB in
+    # lane order (slot q = 64 * load + lane). BM32's second load has 32 spare
+    # lanes, which repeat lanes 0..31.
+    if const_expr(a_packed):
+        assert num_waves == 4 and k_wave == 1 and BK == 256 and K % 64 == 0
+        A6_ROWS_W = BM // 4
+        A6_SLOTS = A6_ROWS_W * 12
+        A6_NLOAD = (A6_SLOTS + 63) // 64
+        assert A6_NLOAD * 64 - A6_SLOTS in (0, 32)
+        a6_voff, a6_q = [], []
+        for d in range_constexpr(A6_NLOAD):
+            q = fx.Int32(64 * d) + lane
+            if const_expr(64 * (d + 1) > A6_SLOTS):
+                q = q - (lane & fx.Int32(32))
+            r_loc = q // fx.Int32(12)
+            r = wave_n * fx.Int32(A6_ROWS_W) + r_loc
+            g_slot = (
+                q
+                - r_loc * fx.Int32(12)
+                + ((r >> fx.Int32(2)) & fx.Int32(3)) * fx.Int32(3)
+            ) % fx.Int32(12)
+            a6_voff.append(
+                _global_i32_at(arg_mind, m_row + r) * fx.Int32(A_ROW_BYTES)
+                + g_slot * fx.Int32(16)
+            )
+            a6_q.append(q)
+
+    def _a6_lds_base(slot, d):
+        # start of this wave's rows in the slot, plus the 16 B that precede each
+        # 16-row group (three loads) -- see a_slot_pad
+        return (
+            aq_group_base
+            + fx.Int32(slot * A_SLOT_BYTES)
+            + wave_n * fx.Int32((BM // 4) * KH_TILE)
+            + (wave_n * fx.Int32(A6_ROWS_W) // fx.Int32(16) + fx.Int32(d // 3))
+            * fx.Int32(16)
+        )
+
+    def a6_issue_dma(slot, kt):
+        for d in range_constexpr(A6_NLOAD):
+            off = _a6_lds_base(slot, d) + fx.Int32(d * 1024)
+            fx.copy(
+                aq_dma_atom,
+                fx.slice(aq_dma_tiles4, (None, a6_voff[d] // fx.Int32(16))),
+                fx.slice(s_aq_i32x4_tiles, (None, off // fx.Int32(16))),
+                soffset=fx.Int32(kt * KH_TILE) // 4,
+            )
+
+    def a6_load_reg(kt):
+        regs = []
+        for d in range_constexpr(A6_NLOAD):
+            r = fx.make_rmem_tensor(mem_4x1, fx.Int32)
+            fx.copy(
+                aq_reg_atom,
+                fx.slice(aq_dma_tiles4, (None, a6_voff[d] // fx.Int32(16))),
+                r,
+                soffset=fx.Int32(kt * KH_TILE) // fx.Int32(4),
+            )
+            regs.append(r)
+        return regs
+
+    def a6_reg_write_lds(slot, regs):
+        for d in range_constexpr(A6_NLOAD):
+            dst = _a6_lds_base(slot, d) + a6_q[d] * fx.Int32(16)
+            fx.copy(
+                i32x4_copy_atom,
+                regs[d],
+                fx.slice(s_aq_i32x4_tiles, (None, dst // fx.Int32(16))),
+            )
 
     def issue_a_load_lds(slot, kt):
+        if const_expr(a_packed):
+            if const_expr(A6_NLOAD * 64 == A6_SLOTS):
+                a6_issue_dma(slot, kt)
+            else:
+                a6_reg_write_lds(slot, a6_load_reg(kt))
+            return
         # A wave-wide BufferCopyLDS128b writes 1024 contiguous bytes. That is
         # eight FP4 rows or four FP8 rows. Larger FP8 tiles use two four-row
         # passes; BM32 keeps register staging, which is faster at low occupancy.
@@ -328,7 +440,7 @@ def _gemm1_body(
             return
         for sub in range_constexpr(kSubBlocks):
             lds_row = wave_n * fx.Int32(BM // 4) + fx.Int32(sub * 8)
-            if const_expr(a_dtype == "fp8" and BM >= 64):
+            if const_expr(a_wide and BM >= 64):
                 for row_group in range_constexpr(2):
                     dst_row_base = lds_row + fx.Int32(row_group * 4)
                     mask = _lds_swizzle_mask(dst_row_base + lane_div_16)
@@ -346,7 +458,7 @@ def _gemm1_body(
                         fx.slice(s_aq_i32x4_tiles, (None, off // fx.Int32(16))),
                         soffset=fx.Int32(kt * KH_TILE) // 4,
                     )
-            elif const_expr(a_dtype == "fp8"):
+            elif const_expr(a_wide):
                 actual_row = cached_actual_row[sub]
                 dst_row = lds_row + lane_div_8
                 mask = _lds_swizzle_mask(dst_row)
@@ -410,11 +522,13 @@ def _gemm1_body(
         )
 
     def issue_a_load_fp8_reg(kt):
+        if const_expr(a_packed):
+            return a6_load_reg(kt)
         regs = []
         for sub in range_constexpr(kSubBlocks):
             for half in range_constexpr(2):
                 src_off = (
-                    cached_actual_row[sub] * fx.Int32(A_ROW_BYTES)
+                    cached_row_plain[sub] * fx.Int32(A_ROW_BYTES)
                     + fx.Int32(half * 128)
                     + lane_mod_8 * fx.Int32(16)
                 )
@@ -429,6 +543,9 @@ def _gemm1_body(
         return regs
 
     def a_fp8_reg_write_lds(slot, regs):
+        if const_expr(a_packed):
+            a6_reg_write_lds(slot, regs)
+            return
         for sub in range_constexpr(kSubBlocks):
             for half in range_constexpr(2):
                 dst_off = a_fp8_stage_dst(slot, sub, half)
@@ -494,12 +611,55 @@ def _gemm1_body(
                 for i in range_constexpr(2)
             ]
         for i, k in order:
-            if const_expr(a_dtype == "fp8"):
+            if const_expr(a_packed):
+                # cell (k * 4 + lane group) of the row, at its rotated LDS position;
+                # the 16 B part is 8 B into an odd cell, the 8 B part follows an
+                # even cell's 16 B part and leads an odd cell.
+                lds_row = lane_mod_16 + fx.Int32(i * 16)
+                rho2 = ((lane_mod_16 >> fx.Int32(2)) & fx.Int32(3)) * fx.Int32(2)
+                cell = (lane_div_16 + fx.Int32(k * 4 + 8) - rho2) & fx.Int32(7)
+                par = lane_div_16 & fx.Int32(1)
+                cbase = (
+                    aq_group_base
+                    + fx.Int32(slot * A_SLOT_BYTES + i * 16)
+                    + lds_row * fx.Int32(KH_TILE)
+                    + cell * fx.Int32(24)
+                )
+                lo = fx.Vector(
+                    fx.memref_load_vec(
+                        _lds_i32x4_frag((cbase + par * fx.Int32(8)) // fx.Int32(16))
+                    )
+                )
+                # the 8 B part is a ds_read_b64 of its own (see a_slot_pad)
+                r2 = fx.make_rmem_tensor(mem_2x1, fx.Int32)
+                fx.copy(
+                    i32x2_copy_atom,
+                    fx.slice(
+                        s_aq_i32x2_tiles,
+                        (
+                            None,
+                            (cbase + fx.Int32(16) - par * fx.Int32(16)) // fx.Int32(8),
+                        ),
+                    ),
+                    r2,
+                )
+                hi2 = fx.Vector(fx.memref_load_vec(r2))
+                hi = fx.Vector.from_elements([hi2[0], hi2[1], hi2[0], hi2[1]], fx.Int32)
+                t = fx.make_rmem_tensor(fx.make_layout(6, 1), fx.Int32)
+                t.store(lo.shuffle(hi, list(range(6))))
+                a[i][k] = t
+            elif const_expr(a_wide):
                 # fp8 128-K operand (v8i32) = two 16 B halves 64 B apart in the row
                 # (f8f6f4 ABI), packed lo++hi. k selects the 128-K half (upper = +128 B).
+                # fp6: the lane's 32 codes are one 32 B cell (24 B packed + 8 B unused):
+                # lo = its first 16 B, hi = the next 16 B.
                 kbase = fx.Int32(k * 128)
-                lo_col = (lane_div_16 * fx.Int32(16) + kbase) ^ mask
-                hi_col = (lane_div_16 * fx.Int32(16) + kbase + fx.Int32(64)) ^ mask
+                if const_expr(a_dtype == "fp6"):
+                    lo_col = (lane_div_16 * fx.Int32(32) + kbase) ^ mask
+                    hi_col = (lane_div_16 * fx.Int32(32) + kbase + fx.Int32(16)) ^ mask
+                else:
+                    lo_col = (lane_div_16 * fx.Int32(16) + kbase) ^ mask
+                    hi_col = (lane_div_16 * fx.Int32(16) + kbase + fx.Int32(64)) ^ mask
                 lds_row = lane_mod_16 + fx.Int32(i * 16)
                 boff = (
                     aq_group_base
@@ -509,11 +669,30 @@ def _gemm1_body(
                 lo = fx.Vector(
                     fx.memref_load_vec(_lds_i32x4_frag((boff + lo_col) // fx.Int32(16)))
                 )
-                hi = fx.Vector(
-                    fx.memref_load_vec(_lds_i32x4_frag((boff + hi_col) // fx.Int32(16)))
-                )
-                t = fx.make_rmem_tensor(mem_8x1, fx.Int32)
-                t.store(lo.shuffle(hi, list(range(8))))
+                if const_expr(a_dtype == "fp6"):
+                    # only 8 of the cell's upper 16 B are codes: ds_read_b64
+                    r2 = fx.make_rmem_tensor(mem_2x1, fx.Int32)
+                    fx.copy(
+                        i32x2_copy_atom,
+                        fx.slice(
+                            s_aq_i32x2_tiles, (None, (boff + hi_col) // fx.Int32(8))
+                        ),
+                        r2,
+                    )
+                    hi2 = fx.Vector(fx.memref_load_vec(r2))
+                    hi = fx.Vector.from_elements(
+                        [hi2[0], hi2[1], hi2[0], hi2[1]], fx.Int32
+                    )
+                else:
+                    hi = fx.Vector(
+                        fx.memref_load_vec(
+                            _lds_i32x4_frag((boff + hi_col) // fx.Int32(16))
+                        )
+                    )
+                # the fp6 MFMA operand is 6 dwords (192 bits), fp8's is 8
+                a_ndw = 6 if a_dtype == "fp6" else 8
+                t = fx.make_rmem_tensor(fx.make_layout(a_ndw, 1), fx.Int32)
+                t.store(lo.shuffle(hi, list(range(a_ndw))))
                 a[i][k] = t
             else:
                 lds_col = (lane_div_16 * fx.Int32(16) + fx.Int32(k * 64)) ^ mask
@@ -691,7 +870,7 @@ def _gemm1_body(
     s_asc_i32_flat = fx.make_view(
         fx.recast_iter(
             fx.Int32,
-            fx.add_offset(lds_raw_ptr, k_wave * kAStages * BM * KH_TILE),
+            fx.add_offset(lds_raw_ptr, k_wave * kAStages * A_SLOT_BYTES),
         ),
         fx.make_layout(kSubBlocks * K_TILES_TOTAL * 64, 1),
     )
@@ -754,7 +933,37 @@ def _gemm1_body(
         row_off = (
             aq_group_base + fx.Int32(slot * (BM * KH_TILE)) + r * fx.Int32(KH_TILE)
         )
-        if const_expr(a_dtype == "fp8"):
+        if const_expr(a_dtype == "fp6"):
+            # 8 bf16 -> 8 fp6 codes = 48 bits at bit 48*lib of the 32 B cell
+            # (B128_IDX*4 + lane_shr2_and3). v_cvt_scalef32_pk32_fp6_bf16 converts 32
+            # bf16 per lane; the 24 it does not have are zeros. Three 16-bit stores:
+            # the 6 B straddle a 16 B swizzle column at lib == 2.
+            cell = fx.Int32(B128_IDX * 128) + lane_shr2_and3 * fx.Int32(32)
+            src = fx.Vector.from_elements(
+                [h_dw_i[j] for j in range_constexpr(4)]
+                + [fx.Int32(0) for _ in range_constexpr(12)],
+                fx.Int32,
+            ).bitcast(fx.BFloat16)
+            pk = emit_bf16_to_e2m3_native(src, qs_raw)
+            # 48 bits at byte 6*lib as one aligned i32 + one i16 store. Even lib:
+            # i32 at +0, i16 at +4; odd lib (byte = 2 mod 4): i16 at +0, i32 at +2.
+            # Neither store straddles a 16 B swizzle column.
+            odd = fx.Int32(0) - (lib & fx.Int32(1))  # 0 / -1
+            even = odd ^ fx.Int32(-1)
+            byte = cell + lib * fx.Int32(6)
+            w32 = (pk[0] & even) | (
+                (pk[0].shrui(fx.Int32(16)) | (pk[1] << fx.Int32(16))) & odd
+            )
+            w16 = (pk[1] & even) | (pk[0] & odd)
+            b32 = byte + (odd & fx.Int32(2))
+            b16 = byte + (even & fx.Int32(4))
+            off32 = row_off + ((b32 & fx.Int32(-16)) ^ mask_r) + (b32 & fx.Int32(15))
+            off16 = row_off + ((b16 & fx.Int32(-16)) ^ mask_r) + (b16 & fx.Int32(15))
+            _scalar_store(s_aq_i32x1_tiles, off32 // fx.Int32(4), w32, fx.Int32)
+            _scalar_store(
+                s_aq_i16x1_tiles, off16 // fx.Int32(2), w16 & fx.Int32(0xFFFF), fx.Int16
+            )
+        elif const_expr(a_dtype == "fp8"):
             blk_byte = (
                 fx.Int32(B128_IDX * 128)
                 + lane_shr2_and3 * fx.Int32(32)
@@ -831,10 +1040,7 @@ def _gemm1_body(
             for i in range_constexpr(n)
         ]
         a = [_umax_i32(a[i], s2[i]) for i in range_constexpr(n)]
-        e8 = [
-            _inline_e8m0(a[i], max_norm=448.0 if a_dtype == "fp8" else 6.0)
-            for i in range_constexpr(n)
-        ]
+        e8 = [_inline_e8m0(a[i], max_norm=A_MAX_NORM) for i in range_constexpr(n)]
         for i in range_constexpr(n):
             B128_IDX, SUB, _hv = specs[i]
             qs_raw = as_ir_value((e8[i] << fx.Int32(23)).bitcast(fx.Float32))
@@ -975,6 +1181,8 @@ def _gemm1_body(
 
     def run_k_slice_ksplit(global_k_tile):
         bh = [[None] * N_REPS for _ in range(2)]
+        _ks_load = issue_a_load_fp8_reg if a_wide else issue_a_load_reg
+        _ks_write = a_fp8_reg_write_lds if a_wide else a_reg_write_lds
         a_regs = [None] * a_reg_depth
         issue_a_scale_load()
         for S in range_constexpr(k_stages):
@@ -987,7 +1195,7 @@ def _gemm1_body(
                 issue_b_load_half(bh[h], global_k_tile(0), j, h)
         for d in range_constexpr(a_reg_depth):
             if const_expr(k_stages + d < K_TILES_PER_WAVE):
-                a_regs[d] = issue_a_load_reg(global_k_tile(k_stages + d))
+                a_regs[d] = _ks_load(global_k_tile(k_stages + d))
 
         for KT in range_constexpr(K_TILES_PER_WAVE):
             read_slot = KT % kAStages
@@ -997,10 +1205,10 @@ def _gemm1_body(
             asc_cur = issue_a_scale_ds_read(global_k_tile(KT))
             if const_expr(wt < K_TILES_PER_WAVE):
                 rocdl.sched_barrier(0)
-                a_reg_write_lds(wt % kAStages, a_regs[KT % a_reg_depth])
+                _ks_write(wt % kAStages, a_regs[KT % a_reg_depth])
                 nxt = wt + a_reg_depth
                 if const_expr(nxt < K_TILES_PER_WAVE):
-                    a_regs[KT % a_reg_depth] = issue_a_load_reg(global_k_tile(nxt))
+                    a_regs[KT % a_reg_depth] = _ks_load(global_k_tile(nxt))
                 rocdl.sched_barrier(0)
             for h in range_constexpr(2):
                 a_h = issue_a_ds_read(read_slot, khalf=h)
@@ -1023,7 +1231,7 @@ def _gemm1_body(
 
         _relax_prologue = (BM == 128) and not inline_quant
         a_defer = (
-            a_dtype == "fp8"
+            a_wide
             and BM < 64
             and not inline_quant
             and num_waves == 4
@@ -1193,6 +1401,10 @@ def _gemm1_body(
         else:
             run_k_slice(3 * K_TILES_PER_WAVE)
 
+    if const_expr(a_dtype == "fp6"):
+        # Keep the epilogue's address arithmetic out of the last K tiles: hoisted
+        # there it lifts the VGPR high-water mark past 256.
+        rocdl.sched_barrier(0)
     gpu.barrier()
 
     # lds_acc reuses the s_aq region (offset 0) as an f32 accumulator.
@@ -1240,6 +1452,9 @@ def _gemm1_body(
         n_lane = tx_i32 % fx.Int32(16)
         wave_grp = n_lane // fx.Int32(4)
         kk = n_lane % fx.Int32(4)
+        # BN384 extra pass: 32 rows x column groups 4, 5
+        m_lane_b = tx_i32 // fx.Int32(8)
+        grp_b = fx.Int32(4) + (tx_i32 % fx.Int32(8)) // fx.Int32(4)
 
     CHUNKS_PER_SPLIT = kMChunks // epi_splits
 
@@ -1283,6 +1498,8 @@ def _gemm1_body(
 
     MR_PER_SPLIT = EPILOGUE_M_REPS // epi_splits
     scales_per_mr = [None] * EPILOGUE_M_REPS
+    scales_b = [None] * (EPILOGUE_M_REPS // 2)
+    assert BN != 384 or MR_PER_SPLIT % 2 == 0
 
     def run_epilogue(split):
         # Sorted payloads can exceed 2 GiB. The buffer resource starts at this
@@ -1293,13 +1510,43 @@ def _gemm1_body(
             arg_aqout + fx.Int64(m_row) * fx.Int64(OUT_ROW_BYTES), BM * OUT_ROW_BYTES
         )
 
-        def store_payload(row_local, packed0, packed1):
+        def store_payload(row_local, packed0, packed1, grp, kq):
             row_off = row_local * fx.Int32(OUT_ROW_BYTES)
-            if const_expr(out_dtype == "fp8"):
+            if const_expr(out_dtype == "fp6"):
+                # The four lanes of a 32-column group hold 48 bits each; together
+                # they write the whole 32 B cell (24 B of codes + 8 B of zeros) as
+                # four aligned 8 B stores, so no cache line is left partly written.
+                # Lane kq needs the head of lane kq+1's bits (quad rotate by DPP).
+                p1 = packed1 & fx.Int32(0xFFFF)
+                n0 = fx.Int32(
+                    dpp_utils.update_dpp_i32(packed0, packed0, 0x39, 0xF, 0xF, True)
+                )
+                n1 = fx.Int32(dpp_utils.update_dpp_i32(p1, p1, 0x39, 0xF, 0xF, True))
+                mix = p1 | (n0 << fx.Int32(16))
+                lo1 = packed0.shrui(fx.Int32(16)) | (p1 << fx.Int32(16))
+                hi2 = n0.shrui(fx.Int32(16)) | (n1 << fx.Int32(16))
+                is0 = kq == fx.Int32(0)
+                is1 = kq == fx.Int32(1)
+                is2 = kq == fx.Int32(2)
+                zero = fx.Int32(0)
+                lo = is0.select(packed0, is1.select(lo1, is2.select(mix, zero)))
+                hi = is0.select(mix, is1.select(n0, is2.select(hi2, zero)))
                 byte_pos = (
                     n_block_idx * fx.Int32(BN_INT)
-                    + wave_grp * fx.Int32(32)
-                    + kk * fx.Int32(8)
+                    + grp * fx.Int32(32)
+                    + kq * fx.Int32(8)
+                )
+                buffer_ops.buffer_store(
+                    fx.Vector.from_elements([lo, hi], fx.Int32),
+                    aqout_rsrc,
+                    row_off + byte_pos,
+                    offset_is_bytes=True,
+                )
+            elif const_expr(out_dtype == "fp8"):
+                byte_pos = (
+                    n_block_idx * fx.Int32(BN_INT)
+                    + grp * fx.Int32(32)
+                    + kq * fx.Int32(8)
                 )
                 buffer_ops.buffer_store(
                     fx.Vector.from_elements([packed0, packed1], fx.Int32),
@@ -1310,35 +1557,36 @@ def _gemm1_body(
             else:
                 byte_pos = (
                     n_block_idx * fx.Int32(BN_INT // 2)
-                    + wave_grp * fx.Int32(16)
-                    + kk * fx.Int32(4)
+                    + grp * fx.Int32(16)
+                    + kq * fx.Int32(4)
                 )
                 buffer_ops.buffer_store(
                     packed0, aqout_rsrc, row_off + byte_pos, offset_is_bytes=True
                 )
 
-        if const_expr(enable_bias):
+        def bias_for(grp, kq):
+            if const_expr(not enable_bias):
+                return None, None
             bias_gate = [None] * 8
             bias_up = [None] * 8
             bias_base = e * fx.Int32(N_OUT)
             for ee in range_constexpr(8):
                 out_col = n_block_idx * fx.Int32(BN_INT) + (
-                    wave_grp * fx.Int32(32) + fx.Int32(8) * kk + fx.Int32(ee)
+                    grp * fx.Int32(32) + fx.Int32(8) * kq + fx.Int32(ee)
                 )
                 bias_gate[ee] = _global_f32_at(arg_bias, bias_base + out_col)
                 bias_up[ee] = _global_f32_at(
                     arg_bias, bias_base + fx.Int32(inter) + out_col
                 )
+            return bias_gate, bias_up
 
-        for mr in range_constexpr(split * MR_PER_SPLIT, (split + 1) * MR_PER_SPLIT):
-            row_lds = fx.Int32((mr - split * MR_PER_SPLIT) * 16) + m_lane
-            row_local = fx.Int32(mr * 16) + m_lane
+        def epi_pass(row_lds, row_local, grp, kq, bias_gate, bias_up):
 
             gate_vs = [None] * 8
             up_vs = [None] * 8
             for ee in range_constexpr(8):
-                col_in_grp = fx.Int32(8) * kk + fx.Int32(ee)
-                gate_col = wave_grp * fx.Int32(32) + col_in_grp
+                col_in_grp = fx.Int32(8) * kq + fx.Int32(ee)
+                gate_col = grp * fx.Int32(32) + col_in_grp
                 up_col = fx.Int32(BN_INT) + gate_col
                 gate_vs[ee] = acc_load_sum(row_lds, gate_col)
                 up_vs[ee] = acc_load_sum(row_lds, up_col)
@@ -1365,13 +1613,27 @@ def _gemm1_body(
             lm_i = _inline_dpp_quad_amax(local_max.bitcast(fx.Int32))
             local_max = lm_i.bitcast(fx.Float32)
 
-            e8m0, qscale = _e8m0_from_amax(
-                local_max, max_norm=448.0 if out_dtype == "fp8" else 6.0
-            )
-            scales_per_mr[mr] = e8m0
+            e8m0, qscale = _e8m0_from_amax(local_max, max_norm=OUT_MAX_NORM)
 
             qscale_raw = as_ir_value(qscale)
-            if const_expr(out_dtype == "fp8"):
+            if const_expr(out_dtype == "fp6"):
+                # v_cvt_scalef32_2xpk16_fp6_f32: 2 x 16 f32 -> 32 fp6 codes; this lane
+                # has 8, the rest are zeros
+                zero = fx.Float32(0.0)
+                # (code 2i = src0[i], code 2i+1 = src1[i])
+                src0 = fx.Vector.from_elements(
+                    [result[2 * q] for q in range_constexpr(4)]
+                    + [zero for _ in range_constexpr(12)],
+                    fx.Float32,
+                )
+                src1 = fx.Vector.from_elements(
+                    [result[2 * q + 1] for q in range_constexpr(4)]
+                    + [zero for _ in range_constexpr(12)],
+                    fx.Float32,
+                )
+                pk = emit_f32_to_e2m3_native(src0, src1, qscale_raw)
+                store_payload(row_local, pk[0], pk[1], grp, kq)
+            elif const_expr(out_dtype == "fp8"):
                 i16x2 = fx.Vector.make_type(2, fx.Int16)
                 zero16 = fx.full(2, 0, fx.Int16)
                 packed0 = rocdl.cvt_scalef32_pk_fp8_f32(
@@ -1410,6 +1672,8 @@ def _gemm1_body(
                     row_local,
                     fx.Vector(packed0).bitcast(fx.Int32)[0],
                     fx.Vector(packed1).bitcast(fx.Int32)[0],
+                    grp,
+                    kq,
                 )
             else:
                 packed_i32 = as_ir_value(fx.Int32(0))
@@ -1426,6 +1690,44 @@ def _gemm1_body(
                     row_local,
                     fx.Int32(packed_i32),
                     fx.Int32(0),
+                    grp,
+                    kq,
+                )
+            return e8m0
+
+        bias_a = bias_for(wave_grp, kk)
+        if const_expr(BN == 384):
+            # 192 output columns = six 32-column groups. Groups 0..3 go as for
+            # BN256 (16 rows x 4 groups per pass); groups 4 and 5 take one more
+            # pass per 32 rows, with the lanes mapped to 32 rows x 2 groups.
+            bias_b = bias_for(grp_b, kk)
+            for pr in range_constexpr(
+                split * MR_PER_SPLIT // 2, (split + 1) * MR_PER_SPLIT // 2
+            ):
+                for h in range_constexpr(2):
+                    mr = pr * 2 + h
+                    scales_per_mr[mr] = epi_pass(
+                        fx.Int32((mr - split * MR_PER_SPLIT) * 16) + m_lane,
+                        fx.Int32(mr * 16) + m_lane,
+                        wave_grp,
+                        kk,
+                        *bias_a,
+                    )
+                scales_b[pr] = epi_pass(
+                    fx.Int32((pr * 2 - split * MR_PER_SPLIT) * 16) + m_lane_b,
+                    fx.Int32(pr * 32) + m_lane_b,
+                    grp_b,
+                    kk,
+                    *bias_b,
+                )
+        else:
+            for mr in range_constexpr(split * MR_PER_SPLIT, (split + 1) * MR_PER_SPLIT):
+                scales_per_mr[mr] = epi_pass(
+                    fx.Int32((mr - split * MR_PER_SPLIT) * 16) + m_lane,
+                    fx.Int32(mr * 16) + m_lane,
+                    wave_grp,
+                    kk,
+                    *bias_a,
                 )
 
     def store_scales():
@@ -1453,6 +1755,12 @@ def _gemm1_body(
                 ku = n_block_idx >> fx.Int32(2)
                 scale_wave_grp = (n_block_idx * fx.Int32(2) + wave_grp) & fx.Int32(3)
                 ikxdl = (n_block_idx >> fx.Int32(1)) & fx.Int32(1)
+            elif const_expr(BN == 384):
+                # logical scale column c = 6 * n_block_idx + group
+                c_a = n_block_idx * fx.Int32(6) + wave_grp
+                ku = c_a >> fx.Int32(3)
+                scale_wave_grp = c_a & fx.Int32(3)
+                ikxdl = (c_a >> fx.Int32(2)) & fx.Int32(1)
             else:
                 ku = n_block_idx >> fx.Int32(1)
                 scale_wave_grp = wave_grp
@@ -1522,6 +1830,23 @@ def _gemm1_body(
                         pair_i32,
                         fx.Int16,
                     )
+                    if const_expr(BN == 384):
+                        c_b = n_block_idx * fx.Int32(6) + grp_b
+                        dword_b = _layout_idx(
+                            ascaleout_layout,
+                            chunk,
+                            c_b >> fx.Int32(3),
+                            c_b & fx.Int32(3),
+                            m_lane_b & fx.Int32(15),
+                        )
+                        _scalar_store(
+                            ascaleout_i8_tiles,
+                            dword_b * fx.Int32(4)
+                            + ((c_b >> fx.Int32(2)) & fx.Int32(1)) * fx.Int32(2)
+                            + (m_lane_b >> fx.Int32(4)),
+                            scales_b[sub],
+                            fx.Int8,
+                        )
 
     if const_expr(epi_splits > 1):
         for split in range_constexpr(epi_splits):
@@ -1551,13 +1876,30 @@ def _gemm1_body(
                 store_scales()
 
 
+def a_tile_bytes(a_dtype, inline_quant, BK):
+    """A bytes per row and K tile, in LDS and (for prequantized input) in memory."""
+    if a_dtype == "fp6" and not inline_quant:
+        return BK * 3 // 4
+    return BK if a_dtype in ("fp8", "fp6") else BK // 2
+
+
+def a_slot_pad(BM, KH_TILE):
+    """Extra LDS bytes per A slot for packed fp6 rows (the only 192 B tile rows).
+
+    Each 16-row group is preceded by 16 B, so groups are 3088 B apart instead of
+    3072 B. Two operands' ds_read_b64 are then never a multiple of 512 B apart, and
+    the backend cannot fuse them into one ds_read2st64_b64 -- whose result has to
+    be split with register copies behind an s_waitcnt, stalling the reads."""
+    return BM if KH_TILE == 192 else 0
+
+
 def _bm_constants(
     BM, BN, KH_TILE, K_TILES_TOTAL, k_wave=1, epi_splits=1, k_stages=kStages
 ):
-    kAStages = 2 if (BM == 128 and BN != 256) else k_stages + 1
+    kAStages = 2 if (BM == 128 and BN < 256) else k_stages + 1
     kSubBlocks = 1 if BM < 32 else BM // 32
     kMChunks = kmchunks_for(BM)
-    s_aq_bytes = k_wave * kAStages * BM * KH_TILE
+    s_aq_bytes = k_wave * kAStages * (BM * KH_TILE + a_slot_pad(BM, KH_TILE))
     s_asc_bytes = kSubBlocks * K_TILES_TOTAL * 256
     lds_acc_bytes = k_wave * lds_acc_bytes_for(BM // epi_splits, BN + ACC_LDS_PAD_DW)
     lds_bytes = max(s_aq_bytes + s_asc_bytes, lds_acc_bytes)
@@ -1583,7 +1925,7 @@ def default_k_stages(BM, BN, KH_TILE, K_TILES_TOTAL, N_OUT, k_wave=1, epi_splits
 
 
 def default_epi_splits(BM, BN, k_wave=1, num_waves=4):
-    if BN == 256 and num_waves == 4 and k_wave == 1 and BM == 128:
+    if BN in (256, 384) and num_waves == 4 and k_wave == 1 and BM == 128:
         return 2
     return 1
 
@@ -1644,7 +1986,7 @@ def compile_gemm1_a4w4_port(
         )
     except NotImplementedError as exc:
         raise AssertionError(str(exc)) from exc
-    KH_TILE = BK if a_dtype == "fp8" else BK // 2
+    KH_TILE = a_tile_bytes(a_dtype, inline_quant, BK)
     assert (
         D_HIDDEN % BK == 0
     ), f"D_HIDDEN (K) must be a multiple of {BK}, got {D_HIDDEN}"
@@ -1665,8 +2007,8 @@ def compile_gemm1_a4w4_port(
     ), f"epi_splits must be a power of two, got {epi_splits}"
     if epi_splits > 1:
         assert (
-            BN == 256 and num_waves == 4 and k_wave == 1
-        ), "epi_splits > 1 requires BN256 / 4 waves / k_wave 1"
+            BN in (256, 384) and num_waves == 4 and k_wave == 1
+        ), "epi_splits > 1 requires BN256/BN384, 4 waves, k_wave 1"
         assert (
             kmchunks_for(BM) % epi_splits == 0
         ), f"epi_splits={epi_splits} does not divide BM={BM} evenly"

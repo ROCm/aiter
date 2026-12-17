@@ -4,7 +4,7 @@
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl.expr import math as fmath
-from flydsl.expr.typing import Float4E2M1FN, Float8E4M3FN, T
+from flydsl.expr.typing import Float4E2M1FN, Float6E2M3FN, Float8E4M3FN, T
 
 from aiter.ops.flydsl.kernels import buffer_ops
 
@@ -31,7 +31,7 @@ def _umod(x, d):
     return fx.Int32(fx.Uint32(x) % fx.Uint32(d))
 
 
-_A_ELEM = {"fp4": Float4E2M1FN, "fp8": Float8E4M3FN}
+_A_ELEM = {"fp4": Float4E2M1FN, "fp6": Float6E2M3FN, "fp8": Float8E4M3FN}
 
 
 def _scale_mma_atoms(a_dtype):
