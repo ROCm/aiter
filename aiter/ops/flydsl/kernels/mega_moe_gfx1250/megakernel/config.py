@@ -147,6 +147,27 @@ SLOTS_TILE_N512_TOKENS = {
     (5120, 2304, 4): 64,  # DSV4.1 Flash, EP4
     None: 0,
 }
+#: With IOD-placed weights, (SLOTS_TILE_M32_TOKENS, SLOTS_TILE_M64_TOKENS)
+#: by (hidden, inter, world). DSV4.1 Flash at EP2, MoE alone, us a layer, two
+#: repeats: 16 / 32 rows 320 tokens per rank 218.9 / 221.9, 384 231.5 /
+#: 225.9; 32 / 64 rows 640 235.4 / 250.0, 768 244.1 / 256.3, 896 255.5 /
+#: 258.3, 1024 288.1 / 260.3.
+SLOTS_TILE_M_TOKENS_PLACED = {
+    (5120, 2304, 2): (320, 896),  # DSV4.1 Flash, EP2
+}
+#: Tokens per rank up to which placed slots' GEMM2 runs 256 x 256 (3 stages)
+#: on the 512 x 128 W2 layout. DSV4.1 Flash at EP2, three repeats, 512 x 128
+#: -> 256 x 256: 16 tokens per rank 103.5 -> 101.2; 32 143.4 -> 143.9, 64
+#: 187.9 -> 188.2.
+SLOTS_G2_256_TOKENS_PLACED = {
+    (5120, 2304, 2): 16,  # DSV4.1 Flash, EP2
+    None: 0,
+}
+#: GEMM1 stages of the 512 x 128 tile (IOD-placed W1 on the 512 x 128
+#: layout) by tile_m. DSV4.1 Flash at EP2, us a layer, 3 / 4 stages: 64
+#: tokens per rank 189.6 / 188.0, 256 217.3 / 215.0, 512 236.0 / 234.2; 5
+#: (and 64-row 4) do not fit the CU's LDS beside GEMM2's.
+SLOTS_N512_K128_BUFFERS = {16: 4, 32: 4, 64: 3}
 SLOTS_TILE_M64 = {
     (6144, 3072): dict(tile_k2=256, num_buffers2=2),  # noqa: C408
     # Kimi-K3, EP8 simulated (max_tpr 2t): 192 tokens per rank 124.3 -> 120.8
@@ -230,12 +251,17 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
     shape = (config.hidden_dim, config.geometry.inter_dim)
     wshape = (*shape, config.world_size)
     tile = dict(SLOTS_TILE)
+    placed = iod_placement_reason() is not None
+    m32_tok = by_shape(SLOTS_TILE_M32_TOKENS, *wshape)
+    m64_tok = by_shape(SLOTS_TILE_M64_TOKENS, *wshape)
+    if placed:
+        m32_tok, m64_tok = SLOTS_TILE_M_TOKENS_PLACED.get(wshape, (m32_tok, m64_tok))
     rows_m64 = SLOTS_TILE_M64_ROWS.get(shape, SLOTS_TILE_M64_ROWS[None])
     rows_m32 = SLOTS_TILE_M32_ROWS.get(shape, SLOTS_TILE_M32_ROWS[None])
     if tile_m == 64 or (
         tile_m is None
         and (
-            max_tokens_per_rank > by_shape(SLOTS_TILE_M64_TOKENS, *wshape)
+            max_tokens_per_rank > m64_tok
             or (
                 rows_m64
                 and max_tokens_per_rank * config.world_size * config.topk
@@ -248,7 +274,7 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
     elif tile_m == 32 or (
         tile_m is None
         and (
-            max_tokens_per_rank > by_shape(SLOTS_TILE_M32_TOKENS, *wshape)
+            max_tokens_per_rank > m32_tok
             or (
                 rows_m32
                 and max_tokens_per_rank * config.world_size * config.topk
@@ -259,14 +285,25 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
         tile["tile_m"] = 32
     else:
         tile.update(SLOTS_TILE_M16)
-    if iod_placement_reason() is not None:
-        # A placed W2 (512 x 128 layout) is read by 512 x 128 tiles: every
-        # tile keeps SLOTS_TILE's GEMM2.
+    if placed:
+        # A placed W2 (512 x 128 layout) is read by 512 x 128 tiles, and
+        # 256 x 256 ones (b_placed 2) up to SLOTS_G2_256_TOKENS_PLACED.
         tile.update(
             tile_k2=SLOTS_TILE["tile_k2"], num_buffers2=SLOTS_TILE["num_buffers2"]
         )
+        if max_tokens_per_rank <= by_shape(SLOTS_G2_256_TOKENS_PLACED, *wshape):
+            tile.update(tile_n2=256, tile_k2=256, num_buffers2=3)
     if 0 < by_shape(SLOTS_TILE_N512_TOKENS, *wshape) < max_tokens_per_rank:
-        tile["tile_n"] = 512
+        if not placed:
+            tile["tile_n"] = 512
+        elif _placed_layouts(config)[0] == (512, 128):
+            # A placed W1 on the 512 x 128 layout: its 512-wide n tiles run
+            # 128-deep k tiles (a 256 x 256 W1 layout keeps 256-wide ones).
+            tile.update(
+                tile_n=512,
+                tile_k=128,
+                num_buffers=SLOTS_N512_K128_BUFFERS[tile["tile_m"]],
+            )
     if max_tokens_per_rank <= by_shape(SLOTS_WEIGHT_TDM_TOKENS, *wshape):
         tile["weight_th"] = (1, 1)
     return tile
@@ -289,7 +326,7 @@ def slots_reason(config) -> str | None:
         # (GEMM1 256 x 256 and GEMM2 512 x 128 read the layouts as laid).
         from .kernel import BUILDER_LOC
 
-        if not BUILDER_LOC or not _reads_placed(tile):
+        if not BUILDER_LOC or not _reads_placed(tile, config):
             return why
     return _mega_reason(config, tile)
 
@@ -318,18 +355,25 @@ def compact_reason(config) -> str | None:
         why = _mega_reason(config, tile)
         if why is not None:
             return why
-    return _placed_reason(variants)
+    return _placed_reason(config, variants)
 
 
-def _reads_placed(tile) -> bool:
-    """Whether a compact tile's GEMMs read the IOD-placed W1 and W2."""
+def _placed_layouts(config) -> tuple:
+    """The (tile_n, tile_k) layouts of this shape's IOD-placed W1 and W2."""
     from aiter.ops.flydsl import iod_locality
 
+    H, I = config.hidden_dim, config.geometry.inter_dim
+    return iod_locality.w13_tile(2 * I, H), iod_locality.w2_tile(H, I)
+
+
+def _reads_placed(tile, config) -> bool:
+    """Whether a tile's GEMMs read the IOD-placed W1 and W2."""
+    from aiter.ops.flydsl import iod_locality
+
+    l1, l2 = _placed_layouts(config)
     return bool(
-        iod_locality.placed_ratio(iod_locality.W13_TILE, tile["tile_n"], tile["tile_k"])
-        and iod_locality.placed_ratio(
-            iod_locality.W2_TILE, tile["tile_n2"], tile["tile_k2"]
-        )
+        iod_locality.placed_ratio(l1, tile["tile_n"], tile["tile_k"])
+        and iod_locality.placed_ratio(l2, tile["tile_n2"], tile["tile_k2"])
     )
 
 
@@ -353,10 +397,10 @@ def _compact_tiles(config):
         )
     if iod_placement_reason() is None:
         return rows
-    return tuple(r for r in rows if r[0] is None or _reads_placed(r[1]))
+    return tuple(r for r in rows if r[0] is None or _reads_placed(r[1], config))
 
 
-def _placed_reason(variants) -> str | None:
+def _placed_reason(config, variants) -> str | None:
     """Why the compact megakernel cannot read IOD-placed weights, or None
     (also when nothing is placed). Its GEMMs read them through the builder's
     ``b_placed`` when every variant's tiles serve the placed layouts."""
@@ -367,7 +411,7 @@ def _placed_reason(variants) -> str | None:
         return None
     from .kernel import BUILDER_LOC
 
-    if not BUILDER_LOC or not all(_reads_placed(t) for _, _, t, _ in variants):
+    if not BUILDER_LOC or not all(_reads_placed(t, config) for _, _, t, _ in variants):
         return why
     return None
 

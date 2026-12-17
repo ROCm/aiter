@@ -198,11 +198,18 @@ def flydsl_grouped_gemm_a8w4_masked(
             "preshuffled MXFP4 quant output requires N divisible by 256 "
             "and tile_n divisible by 64"
         )
+    from .iod_locality import placed_tile
     from .kernels.mxfp4_preshuffle_gfx1250_tdm import (
         launch_gemm_a8w4_tdm,
         launch_gemm_a8w4_tdm_ep,
     )
 
+    if placed_tile(w) is not None:
+        raise ValueError(
+            "MoE weights placed by moe_shuffle_weight_iod are readable only by "
+            "the MegaMoE megakernels and the S1F stage-1 GEMM, not by the "
+            "standalone grouped GEMM"
+        )
     if stream is None:
         stream = current_stream_arg()
     if isinstance(stream, torch.cuda.Stream):

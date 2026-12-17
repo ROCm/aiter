@@ -1056,7 +1056,8 @@ def gemm_queue(kc, n_mt):
         rocdl.s_barrier_signal(-1)
         rocdl.s_barrier_wait(-1)
         u = _uniform(comm_ops.load_i32_lds(bc_next))
-    if const_expr(STREAM and not XQ):
+    CLOC = bool(getattr(kc, "CLOC", 0)) and STREAM and not XQ
+    if const_expr(STREAM and not XQ and not CLOC):
         u = fx.Int32((bid == fx.Int32(0)).select(fx.Int32(0), bid - fx.Int32(P)))
         if is_prod:
             if is_t0:
@@ -1106,21 +1107,92 @@ def gemm_queue(kc, n_mt):
     # any GEMM2 one, so a GEMM2 item waits only on GEMM1 items already running
     # or still ahead in the other domain's queue, whose CTAs never wait on
     # GEMM2 before claiming them.
+    # X1S (an odd count of W1 layout n-tiles): each m-tile's last X1S n-tiles
+    # go to domain m % 2, so the domains' GEMM1 runs differ; GEMM1 items then
+    # come in m-tile pairs, both m-tiles' H1 n-tiles of the domain and then
+    # its m-tile's last ones. Domain 1's codes start past domain 0's.
+    # CLOC (compact STREAM on IOD-placed weights): the same queues, GEMM1 in
+    # STREAM's groups of GM1 m-tiles (n fastest outside, m inside), a
+    # group's domain n-tiles first, then the last X1S of its m-tiles of
+    # parity d. GM1 is even, so a full group has GM1 NT1 / 2 items on either
+    # domain. Static items go to the CTAs past the 8-CTA blocks that hold
+    # CTA 0 or a producer; those claim their first.
     SLOC = bool(kc.SLOC) and not STREAM and not XQ
-    if const_expr(SLOC):
+    DQ = SLOC or CLOC
+    X1S = int(getattr(kc, "X1S", 0)) if DQ else 0
+    if const_expr(DQ):
         R1S, R2S = kc.R1S, kc.R2S
         s_xr = (bid + _uniform(launch_rotation())) & fx.Int32(7)
         s_dom = s_xr >> fx.Int32(2)
         s_rank = (bid >> fx.Int32(3)) * fx.Int32(4) + (s_xr & fx.Int32(3))
         GD = G // 2
-        s_L1 = n_mt * fx.Int32(NT1 // 2)
-        s_LL = s_L1 + n_mt * fx.Int32(NT2 // 2)
+        H1 = (NT1 - X1S) // 2
+        C1 = 2 * H1 + X1S
+        s_np = n_mt >> fx.Int32(1)
+        s_odd = n_mt & fx.Int32(1)
+        if const_expr(CLOC):
+            KB = (P + 8) // 8
+            GD = 4 * (G // 8 - KB)
+            s_rank = s_rank - fx.Int32(4 * KB)
+            GMC = int(kc.GM1)
+            HG = GMC * NT1 // 2
+            s_F = n_mt // fx.Int32(GMC)
+            s_g = n_mt - s_F * fx.Int32(GMC)
+
+        def s_l1(d):
+            """Domain d's GEMM1 items."""
+            if const_expr(CLOC):
+                v = s_F * fx.Int32(HG) + s_g * fx.Int32(H1)
+                if const_expr(X1S):
+                    v = v + fx.Int32(X1S) * ((s_g + fx.Int32(1) - d) >> fx.Int32(1))
+                return v
+            if const_expr(not X1S):
+                return n_mt * fx.Int32(NT1 // 2)
+            return (
+                s_np * fx.Int32(C1)
+                + s_odd * fx.Int32(H1)
+                + fx.Int32(
+                    (d == fx.Int32(0)).select(s_odd * fx.Int32(X1S), fx.Int32(0))
+                )
+            )
+
+        s_L2 = n_mt * fx.Int32(NT2 // 2)
+        s_LL0 = s_l1(fx.Int32(0)) + s_L2
+        s_LL1 = s_l1(fx.Int32(1)) + s_L2
+
+        def s_ll(d):
+            return fx.Int32((d == fx.Int32(0)).select(s_LL0, s_LL1))
+
+        def s_off(d):
+            return d * s_LL0
+
         s_head0 = fx.Int32(CTL_QHEAD * 4) + par * fx.Int32(128)
         s_dh = fx.Int32((CTL_QHEAD1 - CTL_QHEAD) * 4)
         s_own = s_head0 + s_dom * s_dh
         s_oth = s_head0 + (fx.Int32(1) - s_dom) * s_dh
-        U = s_LL * fx.Int32(2)
-        u = fx.Int32((s_rank < s_LL).select(s_dom * s_LL + s_rank, U))
+        U = s_LL0 + s_LL1
+        u = fx.Int32((s_rank < s_ll(s_dom)).select(s_off(s_dom) + s_rank, U))
+        if const_expr(CLOC):
+            u = fx.Int32((bid >= fx.Int32(8 * KB)).select(u, U))
+            if bid < fx.Int32(8 * KB):
+                if is_t0:
+                    c_w = fx.Int32(GD) + _buffer_atomic_add_ret(
+                        rsrc_ctl, s_own, 1, SCOPE_DEV
+                    )
+                    c_nx = fx.Int32((c_w < s_ll(s_dom)).select(s_off(s_dom) + c_w, U))
+                    if c_w >= s_ll(s_dom):
+                        c_w2 = fx.Int32(GD) + _buffer_atomic_add_ret(
+                            rsrc_ctl, s_oth, 1, SCOPE_DEV
+                        )
+                        c_od = fx.Int32(1) - s_dom
+                        c_nx = fx.Int32(
+                            (c_w2 < s_ll(c_od)).select(s_off(c_od) + c_w2, U)
+                        )
+                    comm_ops.store_i32_lds(bc_next, c_nx)
+                rocdl.s_wait_dscnt(0)
+                rocdl.s_barrier_signal(-1)
+                rocdl.s_barrier_wait(-1)
+                u = _uniform(comm_ops.load_i32_lds(bc_next))
 
     def s_loc_n(d, k, R, NRUN):
         # The k-th n-tile of domain d: runs of R alternating domains, an odd
@@ -1147,20 +1219,84 @@ def gemm_queue(kc, n_mt):
         # U1 + m * NT2 + n) from its domain code u; else ue = u.
         ue = u
         s_steal = fx.Int32(0)
-        if const_expr(SLOC):
-            s_d = fx.Int32((u >= s_LL).select(fx.Int32(1), fx.Int32(0)))
-            s_w = u - s_d * s_LL
+        if const_expr(DQ):
+            s_d = fx.Int32((u >= s_LL0).select(fx.Int32(1), fx.Int32(0)))
+            s_w = u - s_off(s_d)
+            s_L1 = s_l1(s_d)
             s_g1 = s_w < s_L1
-            s_v = fx.Int32(s_g1.select(s_w, s_w - s_L1))
-            s_nt = fx.Int32(s_g1.select(fx.Int32(NT1 // 2), fx.Int32(NT2 // 2)))
-            s_m = s_v // s_nt
-            s_k = s_v - s_m * s_nt
-            ue = fx.Int32(
-                s_g1.select(
-                    s_m * fx.Int32(NT1) + s_loc_n(s_d, s_k, R1S, NT1 // R1S),
-                    U1 + s_m * fx.Int32(NT2) + s_loc_n(s_d, s_k, R2S, NT2 // R2S),
+            if const_expr(CLOC):
+                # GEMM1: group k's code r -- its gsz m-tiles' domain n-tiles
+                # (m fastest), then the last X1S of its m-tiles of parity d.
+                c_k = s_w // fx.Int32(HG)
+                c_base = c_k * fx.Int32(GMC)
+                c_gsz = n_mt - c_base
+                c_gsz = fx.Int32((c_gsz > fx.Int32(GMC)).select(fx.Int32(GMC), c_gsz))
+                c_gsz = fx.Int32((c_gsz < fx.Int32(1)).select(fx.Int32(1), c_gsz))
+                c_r = s_w - c_k * fx.Int32(HG)
+                c_hs = c_gsz * fx.Int32(H1)
+                c_sure = c_r < c_hs
+                c_nk = c_r // c_gsz
+                c_x = c_r - c_hs
+                c_j = c_x // fx.Int32(max(X1S, 1))
+                c_i1 = c_base + fx.Int32(
+                    c_sure.select(c_r - c_nk * c_gsz, fx.Int32(2) * c_j + s_d)
                 )
-            )
+                c_n1 = fx.Int32(
+                    c_sure.select(
+                        s_loc_n(s_d, c_nk, R1S, (NT1 - X1S) // R1S),
+                        fx.Int32(NT1 - X1S) + c_x - c_j * fx.Int32(max(X1S, 1)),
+                    )
+                )
+                c_i2, c_k2 = order(
+                    fx.Int32(s_g1.select(fx.Int32(0), s_w - s_L1)), NT2 // 2, kc.GM2
+                )
+                c_n2 = s_loc_n(s_d, c_k2, R2S, NT2 // R2S)
+                ue = fx.Int32(s_g1.select(fx.Int32(0), U1))
+            elif const_expr(not X1S):
+                s_v = fx.Int32(s_g1.select(s_w, s_w - s_L1))
+                s_nt = fx.Int32(s_g1.select(fx.Int32(NT1 // 2), fx.Int32(NT2 // 2)))
+                s_m = s_v // s_nt
+                s_k = s_v - s_m * s_nt
+                ue = fx.Int32(
+                    s_g1.select(
+                        s_m * fx.Int32(NT1) + s_loc_n(s_d, s_k, R1S, NT1 // R1S),
+                        U1 + s_m * fx.Int32(NT2) + s_loc_n(s_d, s_k, R2S, NT2 // R2S),
+                    )
+                )
+            else:
+                # GEMM1: pair p's code r -- m-tile 2p's H1 n-tiles, 2p + 1's,
+                # then 2p + d's last X1S; an odd last m-tile's H1, then on
+                # domain 0 its last X1S.
+                s_p = s_w // fx.Int32(C1)
+                s_r = s_w - s_p * fx.Int32(C1)
+                s_tail = s_p >= s_np
+                s_r = fx.Int32(s_tail.select(s_w - s_np * fx.Int32(C1), s_r))
+                s_hn = fx.Int32(s_tail.select(fx.Int32(H1), fx.Int32(2 * H1)))
+                s_sure = s_r < s_hn
+                s_mq = s_r // fx.Int32(H1)
+                s_m1 = s_p * fx.Int32(2) + fx.Int32(
+                    s_sure.select(s_mq, fx.Int32(s_tail.select(fx.Int32(0), s_d)))
+                )
+                s_n1 = fx.Int32(
+                    s_sure.select(
+                        s_loc_n(
+                            s_d,
+                            s_r - s_mq * fx.Int32(H1),
+                            R1S,
+                            (NT1 - X1S) // R1S,
+                        ),
+                        fx.Int32(NT1 - X1S) + s_r - s_hn,
+                    )
+                )
+                s_v2 = s_w - s_L1
+                s_m2 = s_v2 // fx.Int32(NT2 // 2)
+                s_k2 = s_v2 - s_m2 * fx.Int32(NT2 // 2)
+                ue = fx.Int32(
+                    s_g1.select(
+                        s_m1 * fx.Int32(NT1) + s_n1,
+                        U1 + s_m2 * fx.Int32(NT2) + s_loc_n(s_d, s_k2, R2S, NT2 // R2S),
+                    )
+                )
             s_steal = fx.Int32((s_d != s_dom).select(fx.Int32(1), fx.Int32(0)))
         n_items = n_items + fx.Int32(1)
         stamp(TR_LAST_ITEM)
@@ -1185,7 +1321,7 @@ def gemm_queue(kc, n_mt):
                         if XQ
                         else (
                             fx.Int32((s_steal != fx.Int32(0)).select(s_oth, s_own))
-                            if SLOC
+                            if DQ
                             else q_head
                         )
                     ),
@@ -1198,7 +1334,10 @@ def gemm_queue(kc, n_mt):
         if ue < U1:
             if const_expr(G2E):
                 n1_mine = n1_mine + fx.Int32(1)
-            i, n = order_x(u) if XQ else order(ue, NT1, kc.GM1 if STREAM else 1)
+            if const_expr(CLOC):
+                i, n = c_i1, c_n1
+            else:
+                i, n = order_x(u) if XQ else order(ue, NT1, kc.GM1 if STREAM else 1)
             i = rot(i)
             e_, mt_idx, rows = decode_mtile(i)
             if const_expr(STREAM):
@@ -1270,6 +1409,8 @@ def gemm_queue(kc, n_mt):
             if const_expr(XQ and kc.LOC):
                 i, kk = order(v, NT2D, kc.GM2)
                 n = loc_n(dom, kk, kc.R2, NT2 // kc.R2)
+            elif const_expr(CLOC):
+                i, n = c_i2, c_n2
             else:
                 i, n = order(v, NT2, kc.GM2 if STREAM else 1)
             i = rot(i)
@@ -1327,20 +1468,19 @@ def gemm_queue(kc, n_mt):
                 if g1_next:
                     nxq = xq_next(claim)
                 comm_ops.store_i32_lds(bc_next, nxq)
-            elif const_expr(SLOC):
+            elif const_expr(DQ):
                 # The claim's slot past the domain's static items; past its
                 # end, one claim on the other domain's head (once).
                 s_cd = fx.Int32(
                     (s_steal != fx.Int32(0)).select(fx.Int32(1) - s_dom, s_dom)
                 )
                 s_wn = fx.Int32(GD) + claim
-                s_nx = fx.Int32((s_wn < s_LL).select(s_cd * s_LL + s_wn, U))
-                if (s_wn >= s_LL) & (s_steal == fx.Int32(0)):
+                s_nx = fx.Int32((s_wn < s_ll(s_cd)).select(s_off(s_cd) + s_wn, U))
+                if (s_wn >= s_ll(s_cd)) & (s_steal == fx.Int32(0)):
                     s_c2 = _buffer_atomic_add_ret(rsrc_ctl, s_oth, 1, SCOPE_DEV)
                     s_w2 = fx.Int32(GD) + s_c2
-                    s_nx = fx.Int32(
-                        (s_w2 < s_LL).select((fx.Int32(1) - s_dom) * s_LL + s_w2, U)
-                    )
+                    s_od = fx.Int32(1) - s_dom
+                    s_nx = fx.Int32((s_w2 < s_ll(s_od)).select(s_off(s_od) + s_w2, U))
                 comm_ops.store_i32_lds(bc_next, s_nx)
             else:
                 comm_ops.store_i32_lds(bc_next, fx.Int32(SQ) + claim)

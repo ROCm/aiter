@@ -379,14 +379,19 @@ def make_megakernel(
     # (protocol.gemm_queue, SLOC): a domain's CTAs take the n-tiles in its
     # runs of R alternating domains, then steal the other domain's.
     R1S, R2S = loc_group1 * b_placed1, loc_group2 * b_placed2
+    # An odd count of W1 layout n-tiles: an expert's last one (X1 n-tiles)
+    # is on domain e % 2; the queue hands it to domain m % 2 for m-tile m.
+    X1S = b_placed1 if b_placed1 and (NT1 // b_placed1) % 2 else 0
     SLOC = int(
         not COMPACT
         and b_placed1
         and b_placed2
         and R1S % 2 == 0
         and R2S % 2 == 0
-        and NT1 % R1S == 0
+        and NT1 > X1S
+        and (NT1 - X1S) % R1S == 0
         and NT2 % R2S == 0
+        and (not X1S or EPR % 2 == 0)
         and G % 8 == 0
     )
     # Early GEMM2 CTAs (see the docstring). Only the XQ queue has a GEMM2
@@ -399,6 +404,25 @@ def make_megakernel(
         raise ValueError("g2_early_after must be < 1000")
     if not (STREAM and st_kw["XQ"]):
         G2E = 0
+    # compact STREAM (not XQ) on IOD-placed W1 / W2 claims by IOD domain as
+    # SLOC does, GEMM1 in its groups of GM1 m-tiles (protocol.gemm_queue,
+    # CLOC). Its CTAs past the producers' 8-CTA blocks take static items.
+    CLOC = int(
+        STREAM
+        and not st_kw["XQ"]
+        and b_placed1
+        and b_placed2
+        and not SE
+        and not G2E
+        and R1S % 2 == 0
+        and R2S % 2 == 0
+        and NT1 > X1S
+        and (NT1 - X1S) % R1S == 0
+        and NT2 % R2S == 0
+        and (not X1S or (EPR % 2 == 0 and st_kw["GM1"] % 2 == 0))
+        and G % 8 == 0
+        and G // 8 > (st_kw["P"] + 8) // 8
+    )
     # slots: while the plan is pending, a step of at least PREF_MIN_TOK tokens
     # (SLOTS_PREFETCH_MIN_TOK) has every CTA but 0 read the first 256 KB of
     # the W1 slice its first item most likely needs.
@@ -443,6 +467,7 @@ def make_megakernel(
             ("ds", DEFER_SC, 1),
             ("ge", G2E * 1000 + G2E_AFTER if G2E else 0, 0),
             ("sl", SLOC, 0),
+            ("cl", CLOC, 0),
             ("ep", EARLY, 1),
             ("pf", PREF_B // 1024, min(256 * 1024, int(tile_n) * (H // 2)) // 1024),
             ("pt", PREF_MIN_TOK if PREF_B else 32, 32),
@@ -462,8 +487,10 @@ def make_megakernel(
         G2E=G2E,
         G2E_AFTER=G2E_AFTER,
         SLOC=SLOC,
+        CLOC=CLOC,
         R1S=R1S or 1,
         R2S=R2S or 1,
+        X1S=X1S,
         DEST_STRIDE=DEST_STRIDE,
         E=E,
         EARLY=EARLY,

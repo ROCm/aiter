@@ -279,10 +279,13 @@ class MegaKernel:
                 )
                 return [dict(tile, num_buffers=a, num_buffers2=b) for a, b in ab]
 
+            from ..s1f_ctl import iod_placement_reason
+
             nb2 = int(t["num_buffers2"])
             ladder = [t] + rungs(t, nb2)[1:]
             k2 = int(t["tile_k2"])
-            if k2 > 128 and k2 % 128 == 0:
+            # A placed W2 is read only by the GEMM2 tile its layout serves.
+            if k2 > 128 and k2 % 128 == 0 and iod_placement_reason() is None:
                 ladder += rungs(dict(t, tile_k2=128), nb2 * k2 // 128)
             self._ladder = ladder
         return self._ladder
