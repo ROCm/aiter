@@ -70,6 +70,19 @@ def _quantize_rows(x):
     return q.contiguous(), scale.contiguous()
 
 
+def _quantize_mxfp4(x, weight=False):
+    """MXFP4 codes and shuffled E8M0 scales, as the MXFP4 linear quantizes; a weight's
+    codes preshuffled."""
+    from aiter.ops.shuffle import shuffle_weight
+
+    q, scale = aiter.get_hip_quant(aiter.QuantType.per_1x32)(
+        x.contiguous(), shuffle=True
+    )
+    if weight:
+        q = shuffle_weight(q, layout=(16, 16))
+    return q.contiguous(), scale.contiguous()
+
+
 def _exact(actual, expected, label):
     """Zero tolerance: any differing element fails."""
     a = actual.reshape(-1)
@@ -88,6 +101,7 @@ def _build(profile_name, rows, heads, K, prep_name, gemm, hadamard):
 
     from aiter.ops.flydsl.attention_a2a_intranode import AttentionA2AIntraNodeOp
     from aiter.ops.flydsl.attention_a2a_profiles import attention_a2a_profile
+    from aiter.ops.flydsl.kernels.gemm_a4w4_4wave_host import compile_a4w4_host_4w
     from aiter.ops.flydsl.kernels.gemm_a6w6_4wave_host import compile_a6w6_host_4w
     from aiter.ops.flydsl.kernels.gemm_a8w8_int8_4wave import compile_int8_gemm_4w
     from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
@@ -138,6 +152,19 @@ def _build(profile_name, rows, heads, K, prep_name, gemm, hadamard):
         amax_gemm = compile_a6w6_host_4w(
             K=K_PAD, xcd_swizzle=8, num_cu=cu, bias=prep.bias, amax=True
         )
+    elif gemm == "a4w4":
+        # MXFP4 operands as production quantizes them, the weights' rows in the host
+        # layout and their codes preshuffled; no column scales either.
+        scales = [None] * 3
+        x_op, x_scale = _quantize_mxfp4(x)
+        order = host_weight_order(3 * R).to(device)
+        fused, fused_scale = _quantize_mxfp4(torch.cat(raw)[order], weight=True)
+        order = host_weight_order(R).to(device)
+        role_ops = [_quantize_mxfp4(w[order], weight=True) for w in raw]
+        prep_gemm = compile_a4w4_host_4w(K=K, xcd_swizzle=8, num_cu=cu, prep=prep)
+        amax_gemm = compile_a4w4_host_4w(
+            K=K, xcd_swizzle=8, num_cu=cu, bias=prep.bias, amax=True
+        )
     else:
         x_op, x_scale = _quantize_rows(x)
         fused = shuffle_weight(torch.cat(weights), layout=(16, 16)).contiguous()
@@ -151,7 +178,7 @@ def _build(profile_name, rows, heads, K, prep_name, gemm, hadamard):
         )
     inputs = SimpleNamespace(x_op=x_op, x_scale=x_scale)
     # Per column: the INT8 host's scales, the biases with a bias, then the prep's columns.
-    fused_scales = None if gemm == "a6w6" else torch.cat(scales)
+    fused_scales = torch.cat(scales) if gemm == "int8" else None
     columns = prep.pack_columns(fused_scales, torch.cat(biases), params, heads, n=3 * R)
 
     CTX.bootstrapping[rank] = 1
@@ -188,6 +215,10 @@ def _build(profile_name, rows, heads, K, prep_name, gemm, hadamard):
         torch.cat(v_columns) if v_columns else torch.zeros(1, device=device)
     )
 
+    def flat(t):
+        # FlyDSL takes no FP4 or E8M0 tensors.
+        return (t.view(torch.uint8) if gemm == "a4w4" else t).view(-1)
+
     def reference():
         stream = fx.Stream(torch.cuda.current_stream())
         for role in range(3):
@@ -196,12 +227,13 @@ def _build(profile_name, rows, heads, K, prep_name, gemm, hadamard):
             table_args = (
                 (tables if tables is not None else role_columns[role]).view(-1),
             )
+            x_scales = (inputs.x_scale,) + ((w_scale,) if gemm != "int8" else ())
             _run_compiled(
                 prep_gemm if role < 2 else amax_gemm,
-                inputs.x_op.view(-1),
-                w_op.view(-1),
+                flat(inputs.x_op),
+                flat(w_op),
                 outs[role],
-                *((inputs.x_scale, w_scale) if gemm == "a6w6" else (inputs.x_scale,)),
+                *(flat(s) for s in x_scales),
                 role_columns[role],
                 *table_args,
                 parts[role].view(-1),
@@ -218,6 +250,8 @@ def _build(profile_name, rows, heads, K, prep_name, gemm, hadamard):
         x = (x.float() * amplitude).to(torch.bfloat16)
         if gemm == "a6w6":
             inputs.x_op, inputs.x_scale = aiter.quant_mxfp6_gemm(x)
+        elif gemm == "a4w4":
+            inputs.x_op, inputs.x_scale = _quantize_mxfp4(x)
         else:
             inputs.x_op, inputs.x_scale = _quantize_rows(x)
         reference()
@@ -524,7 +558,7 @@ def _check_mori_path():
 def _check_extents():
     """Shapes whose operands the host GEMM cannot address with its signed 32-bit byte
     offsets are refused before a session allocates them; Wan2.2's are not."""
-    for gemm in ("int8", "a6w6"):
+    for gemm in ("int8", "a6w6", "a4w4"):
         shape = {"world_size": 8, "heads": 40, "K": 5120, "gemm": gemm}
         reason = _unsupported(rows=139904, **shape)
         assert reason is not None and "2**31" in reason, (gemm, reason)
@@ -594,9 +628,10 @@ def main():
         "--gemms",
         type=str,
         nargs="*",
-        choices=("int8", "a6w6"),
+        choices=("int8", "a6w6", "a4w4"),
         default=["int8"],
-        help="host GEMM: int8 (INT8 4-wave) or a6w6 (MXFP6 A6W6 4-wave)",
+        help="host GEMM: int8 (INT8 4-wave), a6w6 (MXFP6 A6W6 4-wave) or a4w4 (MXFP4 "
+        "A4W4 4-wave)",
     )
     parser.add_argument(
         "--hadamards",
