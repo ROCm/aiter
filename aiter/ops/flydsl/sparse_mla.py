@@ -9,6 +9,10 @@ cache, kv_lora_rank 512, rope 64, at most 16 heads, bf16 dots, no sink, no
 second segment, no split-K. `flydsl_sparse_mla_fp8ds_supported` says whether
 a call is in that slice, and `flydsl_sparse_mla_fp8ds_min_tokens` gives the
 smallest query batch on which this kernel is faster than `sparse_mla_fwd`.
+
+The record is the one `sparse_mla_fwd` calls `fp8_dsv32_mla` (512 fp8 | 4 f32
+per-128 scales | 64 bf16 rope), not the 584 B `fp8_dsv4_mla` that vLLM also
+names fp8_ds_mla. The functions keep vLLM's name because vLLM imports them.
 """
 
 import functools
@@ -18,6 +22,7 @@ import torch
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from .kernels import sparse_mla_fp8ds_gfx942, sparse_mla_fp8ds_gfx950
+from .kernels.kernels_common import LOG2E
 from .kernels.sparse_mla_fp8ds_gfx950 import (
     KV_LORA_RANK,
     MAX_HEADS,
@@ -26,10 +31,8 @@ from .kernels.sparse_mla_fp8ds_gfx950 import (
 )
 from .kernels.tensor_shim import _run_compiled
 
-# Softmax runs in exp2.
-LOG2E = 1.4426950408889634
-
 __all__ = [
+    "MIN_TOKENS",
     "flydsl_sparse_mla_fp8ds_fwd",
     "flydsl_sparse_mla_fp8ds_min_tokens",
     "flydsl_sparse_mla_fp8ds_supported",
@@ -39,6 +42,10 @@ __all__ = [
 # KV rows are addressed in 64 bits, so the cache has no size cap. The index
 # descriptor is sized in bytes (numel * 4) and kept well inside i32.
 _MAX_INDICES = 1 << 29
+# q, out and lse are addressed by 32-bit byte offsets from the base a launch
+# gets, and their strides are i32 kernel arguments.
+_LAUNCH_REACH = 1 << 32
+_MAX_STRIDE = 1 << 31
 
 _BUILDERS = {
     "gfx942": sparse_mla_fp8ds_gfx942.build_sparse_mla_fp8ds_module,
@@ -59,6 +66,9 @@ if (
 # measured for 2048-key rows at H 8..16. Below it (decode, small chunks) the
 # Gluon kernel, which splits the rows, is faster.
 _MIN_TOKENS = {"gfx942": 80, "gfx950": 160}
+# The same thresholds keyed by CDNA generation (3: gfx942, 4: gfx950), the
+# table vLLM's loader (rocm_aiter_ops._flydsl_sparse_mla_ops) reads.
+MIN_TOKENS = {3: _MIN_TOKENS["gfx942"], 4: _MIN_TOKENS["gfx950"]}
 
 
 @functools.cache
@@ -89,6 +99,91 @@ def _kv_rows(kv):
         return None
     u8 = kv if kv.dtype == torch.uint8 else kv.view(torch.uint8)
     return u8.reshape(-1, RECORD_BYTES)
+
+
+def _reach_tokens(stride, num_heads, width):
+    """Tokens of a bf16 [T, H, >= width] tensor with these strides that one
+    launch reaches from its first token's base; 0 if a stride does not fit an
+    i32 kernel argument or one token alone is out of reach."""
+    token_bytes = 2 * ((num_heads - 1) * stride[1] + width)
+    if max(stride[0], stride[1]) >= _MAX_STRIDE or token_bytes > _LAUNCH_REACH:
+        return 0
+    if stride[0] == 0:
+        return _LAUNCH_REACH
+    return (_LAUNCH_REACH - token_bytes) // (2 * stride[0]) + 1
+
+
+def _tokens_per_launch(
+    q, kv_buffer, kv_indptr, kv_indices, kv_lora_rank, qk_rope_head_dim, out
+):
+    """Most tokens one launch takes of a call whose tensors and geometry
+    `flydsl_sparse_mla_fp8ds_supported` accepts; 0 if it declines them."""
+    if not (torch.is_tensor(q) and q.is_cuda and q.ndim == 3):
+        return 0
+    if q.dtype != torch.bfloat16:
+        return 0
+    num_tokens, num_heads, d_qk = q.shape
+    if kv_lora_rank != KV_LORA_RANK or qk_rope_head_dim != QK_ROPE_HEAD_DIM:
+        return 0
+    if d_qk != KV_LORA_RANK + QK_ROPE_HEAD_DIM or not 1 <= num_heads <= MAX_HEADS:
+        return 0
+    if get_gfx_runtime() not in _BUILDERS:
+        return 0
+    q_stride = q.stride()
+    if q_stride[2] != 1 or q_stride[0] % 2 or q_stride[1] % 2:
+        return 0
+    if q.data_ptr() % 4:
+        return 0
+    if not torch.is_tensor(kv_buffer) or kv_buffer.device != q.device:
+        return 0
+    kv = _kv_rows(kv_buffer)
+    if kv is None:
+        return 0
+    if kv.data_ptr() % 16:
+        return 0
+    for t in (kv_indptr, kv_indices):
+        if not torch.is_tensor(t) or t.device != q.device or t.ndim != 1:
+            return 0
+        if t.dtype not in (torch.int32, torch.int64):
+            return 0
+    if kv_indptr.numel() != num_tokens + 1 or kv_indices.numel() >= _MAX_INDICES:
+        return 0
+    # lse, and out when the call allocates it, are contiguous.
+    tokens = min(
+        _reach_tokens(q_stride, num_heads, d_qk),
+        _LAUNCH_REACH // (4 * num_heads),
+    )
+    if out is None:
+        return min(tokens, _LAUNCH_REACH // (2 * KV_LORA_RANK * num_heads))
+    if out.dtype != torch.bfloat16 or out.device != q.device or out.ndim != 3:
+        return 0
+    if out.shape[0] != num_tokens or out.shape[1] != num_heads:
+        return 0
+    out_stride = out.stride()
+    if out.shape[2] < KV_LORA_RANK or out_stride[2] != 1:
+        return 0
+    if out_stride[0] % 2 or out_stride[1] % 2:
+        return 0
+    if out.data_ptr() % 4:
+        return 0
+    return min(tokens, _reach_tokens(out_stride, num_heads, KV_LORA_RANK))
+
+
+def _split_tokens(step, num_tokens, q, kv_indptr, out, lse):
+    """(tokens, q, kv_indptr, out, lse) of each launch of at most `step`
+    tokens; the tensors themselves when one launch takes them all."""
+    if step >= num_tokens:
+        return ((num_tokens, q, kv_indptr, out, lse),)
+    return [
+        (
+            min(step, num_tokens - t0),
+            q[t0 : t0 + step],
+            kv_indptr[t0 : t0 + step + 1],
+            out[t0 : t0 + step],
+            lse[t0 : t0 + step],
+        )
+        for t0 in range(0, num_tokens, step)
+    ]
 
 
 def flydsl_sparse_mla_fp8ds_min_tokens() -> int:
@@ -129,15 +224,20 @@ def flydsl_sparse_mla_fp8ds_supported(
     return_lse are accepted with either value.
 
     True iff: gfx942 or gfx950; q is bf16 [T, H, 576] with 1 <= H <= 16,
-    stride(2) == 1, even token/head strides and a 4 B aligned base; kv_buffer
+    stride(2) == 1, even token/head strides below 2^31, one token spanning
+    at most 4 GiB and a 4 B aligned base; kv_buffer
     has a 16 B aligned base and holds 1-byte fp8_ds_mla records at a 656 B
     pitch ([N, 656], [N, 1, 656], [N, 1, 1, 656] or an unpadded [nb, block, 656])
     of any size (rows are addressed in 64 bits; slot ids are int32);
     kv_indptr / kv_indices are 1-D int32 or int64 on q's
     device with T + 1 / < 2^29 entries; out, if given, is bf16 [T, H, >= 512]
-    with stride(2) == 1, even strides and a 4 B aligned base; and none of
+    with stride(2) == 1, the same stride and span limits as q and a 4 B
+    aligned base; and none of
     kv_scale, q_scale, attn_sink, the extra_* segment, the inverse-RoPE / MXFP8
     epilogue, kv_splits or skip_reduce is used, with dot_precision "bf16".
+    q and out may span any size in total: the kernels reach them by 32-bit
+    offsets, so `flydsl_sparse_mla_fp8ds_fwd` splits a call into launches of
+    fewer tokens where one launch would reach 4 GiB or more past its base.
 
     Not checkable here (it would need a device read): the per-128 KV scales
     must be powers of two <= 2^7, which vLLM's fp8_ds_mla writer guarantees
@@ -146,15 +246,6 @@ def flydsl_sparse_mla_fp8ds_supported(
     docstrings.
     """
     del has_invalid, return_lse  # both are served
-    if not (torch.is_tensor(q) and q.is_cuda and q.ndim == 3):
-        return False
-    if q.dtype != torch.bfloat16:
-        return False
-    num_tokens, num_heads, d_qk = q.shape
-    if kv_lora_rank != KV_LORA_RANK or qk_rope_head_dim != QK_ROPE_HEAD_DIM:
-        return False
-    if d_qk != KV_LORA_RANK + QK_ROPE_HEAD_DIM or not 1 <= num_heads <= MAX_HEADS:
-        return False
     if any(
         a is not None
         for a in (
@@ -174,38 +265,12 @@ def flydsl_sparse_mla_fp8ds_supported(
         return False
     if skip_reduce or dot_precision != "bf16":
         return False
-    if get_gfx_runtime() not in _BUILDERS:
-        return False
-    if q.stride(2) != 1 or q.stride(0) % 2 or q.stride(1) % 2:
-        return False
-    if q.data_ptr() % 4:
-        return False
-    if not torch.is_tensor(kv_buffer) or kv_buffer.device != q.device:
-        return False
-    kv = _kv_rows(kv_buffer)
-    if kv is None:
-        return False
-    if kv.data_ptr() % 16:
-        return False
-    for t in (kv_indptr, kv_indices):
-        if not torch.is_tensor(t) or t.device != q.device or t.ndim != 1:
-            return False
-        if t.dtype not in (torch.int32, torch.int64):
-            return False
-    if kv_indptr.numel() != num_tokens + 1 or kv_indices.numel() >= _MAX_INDICES:
-        return False
-    if out is not None:
-        if out.dtype != torch.bfloat16 or out.device != q.device or out.ndim != 3:
-            return False
-        if out.shape[0] != num_tokens or out.shape[1] != num_heads:
-            return False
-        if out.shape[2] < KV_LORA_RANK or out.stride(2) != 1:
-            return False
-        if out.stride(0) % 2 or out.stride(1) % 2:
-            return False
-        if out.data_ptr() % 4:
-            return False
-    return True
+    return (
+        _tokens_per_launch(
+            q, kv_buffer, kv_indptr, kv_indices, kv_lora_rank, qk_rope_head_dim, out
+        )
+        > 0
+    )
 
 
 def flydsl_sparse_mla_fp8ds_fwd(
@@ -244,23 +309,19 @@ def flydsl_sparse_mla_fp8ds_fwd(
     A row with no unmasked key gives out = 0 and lse = -inf (the Gluon kernel
     returns NaN out for such a row).
 
-    The first call on a device for a new (H, has_invalid, return_lse)
-    JIT-compiles the kernel: call `flydsl_sparse_mla_fp8ds_warmup` on that
-    device before CUDA-graph capture. The launch itself does no host sync.
+    The call runs on q's device, which need not be the current one. The first
+    call on a device for a new (H, has_invalid, return_lse) JIT-compiles the
+    kernel: call `flydsl_sparse_mla_fp8ds_warmup` on that device before
+    CUDA-graph capture. The launch itself does no host sync.
 
     Returns:
         (out, lse), lse is None unless return_lse.
 
     """
-    if not flydsl_sparse_mla_fp8ds_supported(
-        q,
-        kv_buffer,
-        kv_indptr,
-        kv_indices,
-        kv_lora_rank=kv_lora_rank,
-        qk_rope_head_dim=qk_rope_head_dim,
-        out=out,
-    ):
+    tokens_per_launch = _tokens_per_launch(
+        q, kv_buffer, kv_indptr, kv_indices, kv_lora_rank, qk_rope_head_dim, out
+    )
+    if not tokens_per_launch:
         raise ValueError(
             "flydsl_sparse_mla_fp8ds_fwd: unsupported call, check "
             "flydsl_sparse_mla_fp8ds_supported"
@@ -293,25 +354,35 @@ def flydsl_sparse_mla_fp8ds_fwd(
         bool(has_invalid),
         bool(return_lse),
     )
-    _run_compiled(
-        launcher,
+    parts = _split_tokens(
+        tokens_per_launch,
+        num_tokens,
         q,
-        kv,
-        kv_indices,
         kv_indptr,
         out,
         lse if lse is not None else out,  # unused without return_lse
-        num_tokens,
-        q.stride(0),
-        q.stride(1),
-        out.stride(0),
-        out.stride(1),
-        float(softmax_scale * LOG2E),
-        n_indices * 4,
-        # Bound to q's device: current_stream() with no argument returns a
-        # stream on the ambient device, which may be a different one.
-        torch.cuda.current_stream(q.device),
     )
+    # FlyDSL compiles, loads and launches on the current device, not q's.
+    with torch.cuda.device(q.device):
+        stream = torch.cuda.current_stream(q.device)
+        for n_q, q_part, indptr_part, out_part, lse_part in parts:
+            _run_compiled(
+                launcher,
+                q_part,
+                kv,
+                kv_indices,
+                indptr_part,
+                out_part,
+                lse_part,
+                n_q,
+                q.stride(0),
+                q.stride(1),
+                out.stride(0),
+                out.stride(1),
+                float(softmax_scale * LOG2E),
+                n_indices * 4,
+                stream,
+            )
     return out, lse
 
 
