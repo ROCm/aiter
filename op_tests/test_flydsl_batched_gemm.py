@@ -162,6 +162,20 @@ COMPUTE_CASES = (
         4096,
         "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm4_cn2_ps2",
     ),
+    (
+        1,
+        333,
+        2048,
+        1280,
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn2_ps2_cv",
+    ),
+    (
+        1,
+        333,
+        2048,
+        2304,
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn2_ps2_cv_rn",
+    ),
 )
 
 # (b, m, n, k, kernelName, other kernelName): wo_a on two compute kernels. A compute kernel must run as fast right
@@ -575,6 +589,85 @@ def test_compute_operand_guards():
         )
 
 
+def test_compute_vmem_epilogue():
+    """Force _cv and _cv_rn on batch-1 views: aligned views take the VMEM
+    store path, misaligned bases and non-16B row pitches fall back to TDM,
+    and guard regions around the output view stay untouched."""
+    from unittest.mock import patch
+
+    from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as mxfp8
+
+    if get_gfx_runtime() not in COMPUTE_GFX:
+        pytest.skip("gfx1250 compute VMEM epilogue only")
+
+    sentinel = torch.tensor(float.fromhex("0x1.5p+3"), dtype=dtypes.bf16)
+    cases = (
+        (
+            333,
+            2048,
+            1280,
+            "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn2_ps2_cv",
+        ),
+        (
+            333,
+            2048,
+            2304,
+            "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn2_ps2_cv_rn",
+        ),
+    )
+    mxfp8._lazy_import()
+    for m, n, k, kernel_name in cases:
+        torch.manual_seed(SEED)
+        x8, xs8 = quant_act_e8m0(blockwise_randn(m, 1, k, dtype=dtypes.bf16), 32)
+        w8, ws8 = quant_weight_e8m0(blockwise_randn(1, n, k, dtype=dtypes.bf16), 32, 32)
+        w_shuf = shuffle_weight(w8)[0]
+        xq = x8[:, 0]
+        xs = xs8[:, 0].view(dtypes.fp8_e8m0)
+        ws = ws8[0].view(dtypes.fp8_e8m0)
+        ref = bmm_dequant_reference(x8, xs8, w8, ws8)[:, 0]
+
+        tdm_name = kernel_name.replace("_cv", "")
+        tdm_ref = torch.full((m, n), float("nan"), dtype=dtypes.bf16)
+        mxfp8.run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
+            xq, w_shuf, xs, ws, tdm_ref, tdm_name, w_scale_32x32=True
+        )
+        assertAllclose(ref, tdm_ref.to(dtypes.fp32), tol_err_ratio=0.01, msg=tdm_name)
+
+        views = (
+            ("aligned_vmem", 32, 8, True),
+            ("misaligned_base", 16, 1, False),
+            ("misaligned_pitch", 4, 0, False),
+        )
+        with patch.object(mxfp8, "_run_compiled", wraps=mxfp8._run_compiled) as run_spy:
+            for label, pad_cols, col_off, expect_vmem in views:
+                backing = torch.full((m + 4, n + pad_cols), sentinel, dtype=dtypes.bf16)
+                out = backing[2 : 2 + m, col_off : col_off + n]
+                out.fill_(float("nan"))
+                assert (
+                    mxfp8._can_store_c_vmem(
+                        out.data_ptr(), out.stride(0), 128, out.element_size()
+                    )
+                    is expect_vmem
+                ), f"{kernel_name} {label}"
+                run_spy.reset_mock()
+                mxfp8.run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
+                    xq, w_shuf, xs, ws, out, kernel_name, w_scale_32x32=True
+                )
+                assert run_spy.call_count == 1
+                got_vmem = run_spy.call_args.kwargs["specialization_key"][-3]
+                assert (
+                    got_vmem is expect_vmem
+                ), f"{kernel_name} {label}: c_vmem_store={got_vmem}"
+                assert torch.equal(
+                    out, tdm_ref
+                ), f"{kernel_name} {label}: output mismatch"
+                mask = torch.ones_like(backing, dtype=torch.bool)
+                mask[2 : 2 + m, col_off : col_off + n] = False
+                assert bool(
+                    (backing[mask] == sentinel).all()
+                ), f"{kernel_name} {label}: wrote into guard region"
+
+
 def atom_quantize_fp8(y_bf16: torch.Tensor):
     """Torch mirror of ATOM ``quantize_fp8``: group-32 over the flattened row,
     amax floored at 1e-10, code = ceil_pow2(amax/448). ``y_bf16`` is [rows, C]."""
@@ -943,6 +1036,7 @@ def main():
     custom_shape = any(flag in sys.argv for flag in ("-s", "--mnk", "-b", "--batch"))
     if gfx in COMPUTE_GFX:
         test_compute_operand_guards()
+        test_compute_vmem_epilogue()
         summarize(
             "batched_gemm a8w8 on explicit compute kernelNames",
             [test_batched_gemm_a8w8_compute(*case) for case in COMPUTE_CASES],
