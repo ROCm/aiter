@@ -2630,6 +2630,7 @@ __global__ void __launch_bounds__(640)
     constexpr int DB   = 128;
     constexpr int SK   = 64;
     constexpr int MAXB = 7;
+    constexpr int PD   = 4;
     constexpr int ROW  = SK + 8;
     constexpr int LPR  = SK / 8;
     constexpr int RPI  = 64 / LPR;
@@ -2637,7 +2638,7 @@ __global__ void __launch_bounds__(640)
     constexpr int LI   = R / RPI;
     constexpr int WV   = 2 * GS;
     constexpr int TM   = (R + 15) / 16;
-    static_assert(K == 32 * DB && LI >= 1 && R % RPI == 0 && R <= 32, "N, K, R");
+    static_assert(K == 32 * DB && LI >= 1 && R % RPI == 0 && R <= 32 && PD <= MAXB, "N, K, R");
     static_assert(64 * 4 * TM * 4 <= R * ROW * 2, "partial sums reuse the LDS rows");
 
     __builtin_amdgcn_s_setreg(1 | (4 << 6) | (3 << 11), 0xF);
@@ -2663,9 +2664,9 @@ __global__ void __launch_bounds__(640)
     for(int t = 0; t < TM; ++t)
         cc[t] = (f32x4){0.f, 0.f, 0.f, 0.f};
 
-    s16x8 g[MAXB][LI], a[MAXB][NU];
+    s16x8 g[PD][LI], a[PD][NU];
 #pragma unroll
-    for(int s = 0; s < MAXB; ++s)
+    for(int s = 0; s < PD; ++s)
     {
 #pragma unroll
         for(int i = 0; i < LI; ++i)
@@ -2683,8 +2684,21 @@ __global__ void __launch_bounds__(640)
                 wave_sync();
 #pragma unroll
             for(int i = 0; i < LI; ++i)
-                *reinterpret_cast<s16x8*>(my + (RPI * i + lr) * ROW + 8 * lk) = g[s][i];
+                *reinterpret_cast<s16x8*>(my + (RPI * i + lr) * ROW + 8 * lk) = g[s % PD][i];
             wave_sync();
+            s16x8 cur[NU];
+#pragma unroll
+            for(int u = 0; u < NU; ++u)
+                cur[u] = a[s % PD][u];
+            if(s + PD < nb)
+            {
+#pragma unroll
+                for(int i = 0; i < LI; ++i)
+                    g[s % PD][i] = __builtin_nontemporal_load(gp[i] + k8(s + PD));
+#pragma unroll
+                for(int u = 0; u < NU; ++u)
+                    a[s % PD][u] = xin ? xp[k8(s + PD) + u * 4] : zero;
+            }
 #pragma unroll
             for(int t = 0; t < TM; ++t)
             {
@@ -2693,8 +2707,8 @@ __global__ void __launch_bounds__(640)
                 for(int u = 0; u < NU; ++u)
                 {
                     const s16x8 bc = *reinterpret_cast<const s16x8*>(my + cr * ROW + 32 * u + 8 * q);
-                    cc[t] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(lo4(a[s][u]), lo4(bc), cc[t], 0, 0, 0);
-                    cc[t] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(hi4(a[s][u]), hi4(bc), cc[t], 0, 0, 0);
+                    cc[t] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(lo4(cur[u]), lo4(bc), cc[t], 0, 0, 0);
+                    cc[t] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(hi4(cur[u]), hi4(bc), cc[t], 0, 0, 0);
                 }
             }
         }
