@@ -334,6 +334,39 @@ class _UAParams(NamedTuple):
     deterministic: bool = (
         False  # batch-invariant decode and prefill, see unified_attention
     )
+    # relative-position bias (gfx950 Gluon kernel only)
+    rel_bias_r: torch.Tensor | None = None
+    rel_bias_proj: torch.Tensor | None = None
+    # output gate the gfx950 kernel applies itself when it does not split the KV
+    fused_gate: torch.Tensor | None = None
+
+
+def rel_bias_supported(
+    *,
+    head_size: int,
+    num_query_heads: int,
+    num_kv_heads: int,
+    d_rel: int,
+    block_size: int,
+    dtype: torch.dtype = torch.bfloat16,
+) -> bool:
+    """Return True if `unified_attention` takes `rel_bias_r` / `rel_bias_proj` for
+    these shapes on this device: the gfx950 Gluon kernel with bf16 q and KV cache,
+    a head size of at most 128 (LDS holds the bias tiles next to K and V), d_rel 16
+    (one MFMA) and 2 to 32 query heads per KV head."""
+    return (
+        d_rel == 16
+        and head_size <= 128
+        and num_query_heads % num_kv_heads == 0
+        and 2 <= num_query_heads // num_kv_heads <= 32
+        and dtype == torch.bfloat16
+        and gfx950_gluon_supported(
+            q_dtype=dtype,
+            kv_cache_dtype=dtype,
+            head_size=head_size,
+            block_size=block_size,
+        )
+    )
 
 
 def gfx950_gluon_supported(
@@ -804,7 +837,8 @@ def unified_attention(
     alibi_slopes=None,
     output_scale=None,
     qq_bias=None,
-    # Optional tensor for sinks
+    # Optional sink logits, [num_query_heads], or per token [num_tokens, num_query_heads]
+    # (gfx950 Gluon kernel only)
     sinks=None,
     shuffled_kv_cache: bool = False,
     skip_reduce: bool = False,
@@ -829,6 +863,12 @@ def unified_attention(
     output_rows: torch.Tensor | None = None,
     deterministic: bool = False,
     bidirectional_query_block: bool = False,
+    # Relative-position bias: query i's score for key j gets
+    # rel_bias_r[i, h] . rel_bias_proj[i - j] for 0 <= i - j < extent, else 0, added
+    # after softmax_scale. rel_bias_r [num_tokens, num_query_heads, d_rel],
+    # rel_bias_proj [extent, d_rel]; only where rel_bias_supported().
+    rel_bias_r: torch.Tensor | None = None,
+    rel_bias_proj: torch.Tensor | None = None,
 ):
     """Paged attention over a ragged batch.
 
@@ -899,7 +939,13 @@ def unified_attention(
     num_tokens, num_query_heads, head_size = q.shape
 
     if sinks is not None:
-        assert sinks.shape[0] == num_query_heads, "Sinks must be num_query_heads size"
+        assert sinks.shape in ((num_query_heads,), (num_tokens, num_query_heads)), (
+            "Sinks must be [num_query_heads] or [num_tokens, num_query_heads], got "
+            f"{tuple(sinks.shape)}"
+        )
+        assert sinks.stride(-1) == 1
+    use_rel_bias = rel_bias_r is not None
+    assert use_rel_bias == (rel_bias_proj is not None)
 
     epilogue = output_gate is not None or output_rows is not None
     final_out = out
@@ -1054,7 +1100,14 @@ def unified_attention(
         skip_reduce=skip_reduce,
         force_fp8_pv_on_fp4_kv_cache=force_fp8_pv_on_fp4_kv_cache,
         deterministic=deterministic,
+        rel_bias_r=rel_bias_r,
+        rel_bias_proj=rel_bias_proj,
+        # only with the bias: elsewhere the gate keeps the unfused roundings
+        fused_gate=output_gate if use_rel_bias and output_rows is None else None,
     )
+
+    if use_rel_bias or (sinks is not None and sinks.dim() == 2):
+        _check_gfx950_only_inputs(params, backend)
 
     if _is_fp4pt_v(params.v_cache_dtype):
         _check_fp4pt(params, backend)
@@ -1087,7 +1140,7 @@ def unified_attention(
                 assert False, f"No gluon subwrapper for {DEVICE_ARCH}"
         else:
             _unified_attention_2d_triton(params)
-        if epilogue and not fused_2d_gate:
+        if epilogue and not fused_2d_gate and params.fused_gate is None:
             _output_epilogue(out, final_out, output_gate, output_rows)
     else:
         use_gluon_3d = is_3d_gluon_available(params, backend)
@@ -1183,7 +1236,7 @@ def unified_attention(
             )
 
         if NUM_SEGMENTS == 1:
-            if epilogue:
+            if epilogue and params.fused_gate is None:
                 _output_epilogue(segm_output, final_out, output_gate, output_rows)
                 return final_out
             return segm_output
@@ -1240,6 +1293,39 @@ def unified_attention(
                 segm_tiles=segm_tiles,
             )
     return final_out
+
+
+def _check_gfx950_only_inputs(params: _UAParams, backend: str):
+    """The relative bias and per-token sinks exist only in the gfx950 Gluon kernel:
+    raise where another kernel would run and drop or misread them."""
+    if not (
+        DEVICE_ARCH == "gfx950"
+        and backend == "gluon"
+        and _gfx950_gluon_supported(params)
+    ):
+        raise NotImplementedError(
+            "rel_bias_r / rel_bias_proj and per-token sinks need the gfx950 Gluon "
+            f"kernel (arch {DEVICE_ARCH}, backend {backend})"
+        )
+    if params.rel_bias_r is None:
+        return
+    r, proj = params.rel_bias_r, params.rel_bias_proj
+    if not rel_bias_supported(
+        head_size=params.head_size,
+        num_query_heads=params.num_query_heads,
+        num_kv_heads=params.num_kv_heads,
+        d_rel=r.shape[-1],
+        block_size=params.block_size,
+        dtype=params.q_dtype,
+    ):
+        raise NotImplementedError(
+            f"rel_bias_r does not support q {tuple(params.q.shape)} {params.q_dtype}, "
+            f"{params.num_kv_heads} KV heads and d_rel {r.shape[-1]}"
+        )
+    assert not params.softcap
+    assert r.shape[:2] == (params.num_tokens, params.num_query_heads)
+    assert r.stride(-1) == 1 and r.dtype == proj.dtype == torch.bfloat16
+    assert proj.shape[1] == r.shape[2] and proj.is_contiguous()
 
 
 def _check_fp4pt(params: _UAParams, backend: str):
@@ -1630,6 +1716,7 @@ def _reduce_segments_triton(
         gate_ptr=output_gate,
         gate_stride_0=output_gate.stride(0) if output_gate is not None else None,
         rows_ptr=output_rows,
+        GATE_FP32=params.fused_gate is not None,
         **config,
         enable_fp_fusion=True,
     )
@@ -2066,6 +2153,7 @@ def _unified_attention_gfx950(
     BLOCK_M: int,
     TILE_SIZE: int,
     num_warps: int,
+    MFMA_DIM: int,
     NUM_SEGMENTS: int = 1,
     partial_acc=None,
     partial_m=None,
@@ -2092,6 +2180,15 @@ def _unified_attention_gfx950(
     """
     BLOCK_Q = BLOCK_M // params.num_queries_per_kv
     assert BLOCK_Q >= 1
+    rel_r, rel_proj = params.rel_bias_r, params.rel_bias_proj
+    if rel_r is not None:
+        # RelBias computes G as a 32-row MFMA per warp; the RB entries of the
+        # gfx950 Gluon config table keep to it
+        assert MFMA_DIM == 32 and BLOCK_M % (32 * num_warps) == 0, (
+            f"relative bias needs MFMA_DIM 32 and BLOCK_M a multiple of "
+            f"32 * num_warps, got MFMA_DIM {MFMA_DIM}, BLOCK_M {BLOCK_M}, "
+            f"num_warps {num_warps}"
+        )
 
     if params.all_decode:
         total_query_blocks = params.num_seqs
@@ -2163,7 +2260,7 @@ def _unified_attention_gfx950(
         HEAD_SIZE=params.head_size,
         BLOCK_Q=BLOCK_Q,
         BLOCK_M=BLOCK_M,
-        MFMA_DIM=config["MFMA_DIM"],
+        MFMA_DIM=MFMA_DIM,
         ARCH_NAME=DEVICE_ARCH,
         waves_per_eu=config["waves_per_eu"],
         USE_LOAD_BUFFER_OP=USE_LOAD_BUFFER_OP,
@@ -2180,6 +2277,25 @@ def _unified_attention_gfx950(
         partial_m_ptr=partial_m,
         partial_l_ptr=partial_l,
         partial_acc_ptr=partial_acc,
+        SINK_PER_TOKEN=params.sinks is not None and params.sinks.dim() == 2,
+        sink_stride_0=(
+            params.sinks.stride(0)
+            if params.sinks is not None and params.sinks.dim() == 2
+            else 0
+        ),
+        # a split launch leaves the gate to reduce_segments
+        gate_ptr=params.fused_gate if NUM_SEGMENTS == 1 else None,
+        gate_stride_0=(
+            params.fused_gate.stride(0)
+            if params.fused_gate is not None and NUM_SEGMENTS == 1
+            else 0
+        ),
+        rel_r_ptr=rel_r,
+        rel_r_stride_0=rel_r.stride(0) if rel_r is not None else 0,
+        rel_r_stride_1=rel_r.stride(1) if rel_r is not None else 0,
+        rel_proj_ptr=rel_proj,
+        D_REL=rel_r.shape[-1] if rel_r is not None else 0,
+        REL_EXTENT=rel_proj.shape[0] if rel_proj is not None else 0,
         enable_fp_fusion=True,
     )
 
@@ -2195,6 +2311,7 @@ def _unified_attention_2d_gfx950(params: _UAParams):
         BLOCK_M=BLOCK_M,
         TILE_SIZE=config["TILE_SIZE"],
         num_warps=config["num_warps"],
+        MFMA_DIM=config["MFMA_DIM"],
     )
 
 
@@ -2214,7 +2331,13 @@ def _unified_attention_3d_gfx950(
 
     config = get_unified_attention_config("attn_3d", params, backend="gluon")
     MFMA_DIM = config["MFMA_DIM"]
-    BLOCK_M = max(config["BLOCK_M"], triton.next_power_of_2(params.num_queries_per_kv))
+    if params.rel_bias_r is not None:
+        MFMA_DIM = 32  # the bias tile's MFMA has 32 rows per warp
+    BLOCK_M = max(
+        config["BLOCK_M"],
+        triton.next_power_of_2(params.num_queries_per_kv),
+        MFMA_DIM,
+    )
     q_rows = triton.next_power_of_2(params.max_seqlen_q * params.num_queries_per_kv)
     if not params.all_decode and q_rows <= 128:
         # short queries: one block covers the sequence
@@ -2236,6 +2359,7 @@ def _unified_attention_3d_gfx950(
         BLOCK_M=BLOCK_M,
         TILE_SIZE=TILE_SIZE,
         num_warps=BLOCK_M // MFMA_DIM,
+        MFMA_DIM=MFMA_DIM,
         NUM_SEGMENTS=NUM_SEGMENTS,
         partial_acc=segm_output if split else None,
         partial_m=segm_max if split else None,

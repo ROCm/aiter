@@ -82,6 +82,7 @@ _AXIS_KIND = {
     "K": "num",  # maximum KV length
     "SIMPLE": "bool",  # single-sequence, plain causal MHA prefill
     "EQ": "bool",  # equal query and KV lengths
+    "RB": "bool",  # relative-position bias (rel_bias_r)
 }
 
 
@@ -338,6 +339,14 @@ def _prefill_axes(params) -> tuple:
     )
 
 
+def _extra_axes(op: str, params, backend: str) -> tuple:
+    """Axes only Gluon tables use."""
+    if backend != "gluon":
+        return ()
+    rel_bias = (("RB", getattr(params, "rel_bias_r", None) is not None),)
+    return rel_bias + (_prefill_axes(params) if op == "attn_2d" else ())
+
+
 def _programs_per_cu(params) -> int:
     return triton.next_power_of_2(triton.cdiv(params.num_2d_prgms, params.num_sms))
 
@@ -442,9 +451,7 @@ def get_unified_attention_config(
         arch,
         params.num_queries_per_kv,
         v_cache_dtype=getattr(params, "v_cache_dtype", None),
-        extra_axes=(
-            _prefill_axes(params) if op == "attn_2d" and backend == "gluon" else ()
-        ),
+        extra_axes=_extra_axes(op, params, backend),
     )
     # NUM_SEGMENTS is derived out here rather than in the cached lookup: it
     # reads the launch's program count, which is not part of the cache key.
@@ -466,9 +473,7 @@ def explain(op: str, params, backend: str = "triton", arch: str | None = None) -
         _programs_per_cu(params),
         params.num_queries_per_kv,
         v_dtype=getattr(params, "v_cache_dtype", None),
-        extra_axes=(
-            _prefill_axes(params) if op == "attn_2d" and backend == "gluon" else ()
-        ),
+        extra_axes=_extra_axes(op, params, backend),
     )
     key, config = _lookup(table, axes, values)
     derived = compute_segment_params(
