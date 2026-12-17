@@ -11,11 +11,17 @@ jobs:
   check-ck:
     name: Check Repository Dependency
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
           submodules: 'recursive'
+          persist-credentials: false
+
+      - name: Check converted MoEv2 table sources
+        run: python3 aiter/moev2/dispatch/table_sources.py
 
       - name: Verify 3rdparty commits
         if: github.ref != 'refs/heads/main'
