@@ -24,6 +24,7 @@ std::vector<at::Tensor> fmha_v3_bwd(const at::Tensor& dout, // [b, sq, hq, d]
                                     std::optional<at::Tensor> dv,                 // [b, sk, hk, d]
                                     std::optional<const at::Tensor> alibi_slopes, // [hq] or [b, hq]
                                     std::optional<const at::Tensor> rng_state,
-                                    std::optional<at::Generator> gen);
+                                    std::optional<at::Generator> gen,
+                                    int how_v3_fp16_cvt = 1);
 } // namespace torch_itfs
 } // namespace aiter

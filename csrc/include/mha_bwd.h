@@ -161,8 +161,10 @@ struct mha_bwd_args
     std::function<std::shared_ptr<void>(size_t bytes)> pinned_host_alloc{};
 
     // gfx1250 deterministic only: number of private dq_acc planes, 0 picks it from the shape.
-    // Kept last so positional initialisers of the fields above stay valid.
     uint32_t det_split = 0;
+
+    // Keep new fields at the end for aggregate initializers. gfx942 FP16 only.
+    int v3_fp16_cvt = 1; // 0: RTNE, 1: RTNA, 2: RTZ
 };
 
 struct __attribute__((packed)) fmha_bwd_dqdkdv_args

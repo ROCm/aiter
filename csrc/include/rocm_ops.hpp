@@ -1078,7 +1078,8 @@ namespace py = pybind11;
           py::arg("dv")           = std::nullopt, \
           py::arg("alibi_slopes") = std::nullopt, \
           py::arg("rng_state")    = std::nullopt, \
-          py::arg("gen")          = std::nullopt);
+          py::arg("gen")          = std::nullopt, \
+          py::arg("how_v3_fp16_cvt") = 1);
 
 #define ROCSOLGEMM_PYBIND                                                          \
     m.def("rocb_create_extension", &rocb_create_extension, "create_extension");    \
@@ -1169,7 +1170,8 @@ namespace py = pybind11;
           py::arg("rng_state")           = std::nullopt, \
           py::arg("gen")                 = std::nullopt, \
           py::arg("cu_seqlens_q_padded") = std::nullopt, \
-          py::arg("cu_seqlens_k_padded") = std::nullopt);
+          py::arg("cu_seqlens_k_padded") = std::nullopt, \
+          py::arg("how_v3_fp16_cvt")     = 1);
 
 #define MHA_BWD_PYBIND                            \
     m.def("mha_bwd",                              \

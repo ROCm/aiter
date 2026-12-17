@@ -36,13 +36,16 @@ fmha_v3_varlen_bwd(const at::Tensor &dout,                  // [total_q, hq, d_v
                    std::optional<const at::Tensor> rng_state_,
                    std::optional<at::Generator> gen_,
                    std::optional<const at::Tensor> cu_seqlens_q_padded,
-                   std::optional<const at::Tensor> cu_seqlens_k_padded)
+                   std::optional<const at::Tensor> cu_seqlens_k_padded,
+                   int how_v3_fp16_cvt)
 {
     if (is_causal) { window_size_right = 0; }
 
     bool is_dropout = p_dropout > 0.0;
 
     auto q_dtype = q.dtype();
+    TORCH_CHECK(q_dtype != torch::kFloat16 || (how_v3_fp16_cvt >= 0 && how_v3_fp16_cvt <= 2),
+                "how_v3_fp16_cvt must be 0 (RTNE), 1 (RTNA), or 2 (RTZ)");
     TORCH_CHECK(q_dtype == torch::kFloat16 || q_dtype == torch::kBFloat16,
                 "FlashAttention only support fp16 and bf16 data type");
 
@@ -374,6 +377,7 @@ fmha_v3_varlen_bwd(const at::Tensor &dout,                  // [total_q, hq, d_v
                                 workspace_alloc};
         }();
 
+        args.v3_fp16_cvt = how_v3_fp16_cvt;
         float t = aiter::mha_bwd(args, stream_config);
         TORCH_CHECK(t >= 0, "invalid argument for fmha_v3_varlen_bwd");
     } else {

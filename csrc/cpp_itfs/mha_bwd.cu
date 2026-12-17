@@ -39,7 +39,7 @@ std::tuple<std::string, std::string, std::string> get_heuristic_kernel(std::stri
                                                                        int hdim_v,
                                                                        int mask_type,
                                                                        bool atomic32,
-                                                                       int bf16_cvt,
+                                                                       int cvt,
                                                                        bool mode,
                                                                        bool det,
                                                                        CFG* pre_cfgs,
@@ -78,7 +78,7 @@ std::tuple<std::string, std::string, std::string> get_heuristic_kernel(std::stri
 
         if((cfg.dtype == data_type) && (cfg.hdim_q == padded_hdim_q) &&
            (cfg.hdim_v == padded_hdim_v) && (cfg.mask == mask_type) && (cfg.atomic32 == atomic32) &&
-           ((cfg.bf16_cvt == 3) || (cfg.bf16_cvt == bf16_cvt)) &&
+           ((cfg.bf16_cvt == 3) || (cfg.bf16_cvt == cvt)) &&
            (cfg.mode == mode) && (cfg.det == det))
         {
             int tmp_ts_kv = 0;
@@ -118,7 +118,7 @@ std::tuple<std::string, std::string, std::string> get_heuristic_kernel(std::stri
         const auto& cfg = el.second;
 
         if((cfg.hdim_q == padded_hdim_q) && (cfg.mode == mode) && (cfg.det == det) &&
-           ((cfg.bf16_cvt == 3) || (cfg.bf16_cvt == bf16_cvt)))
+           ((cfg.bf16_cvt == 3) || (cfg.bf16_cvt == cvt)))
         {
             if((cfg.dtype == data_type) || (atomic32 == 0))
             {
@@ -409,6 +409,10 @@ float fmha_v3_bwd(mha_bwd_args a, const ck_tile::stream_config& s)
         mt = 2;  // top-left → bottom-right (equivalent when sq == sk)
     }
 
+    // The historical bf16_cvt CSV column selects rounding for both dtypes.
+    // Match the main and dQ kernels with the same mode.
+    const int cvt = arch_id == "gfx942" && a.data_type == "fp16" ? a.v3_fp16_cvt
+                                                                 : a.v3_bf16_cvt;
     auto [pre_kernel, dqdkdv_kernel, post_kernel] = get_heuristic_kernel(a.data_type,
                                                                          arch_id,
                                                                          a.seqlen_q,
@@ -417,7 +421,7 @@ float fmha_v3_bwd(mha_bwd_args a, const ck_tile::stream_config& s)
                                                                          a.hdim_v,
                                                                          mt,
                                                                          a.v3_atomic_fp32,
-                                                                         a.v3_bf16_cvt,
+                                                                         cvt,
                                                                          a.is_group_mode,
                                                                          a.is_deterministic,
                                                                          pre_cfgs,

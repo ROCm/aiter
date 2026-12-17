@@ -32,7 +32,8 @@ fmha_v3_varlen_bwd(const at::Tensor& dout,         // [total_q, hq, d_v]
                    std::optional<const at::Tensor> rng_state_,
                    std::optional<at::Generator> gen_,
                    std::optional<const at::Tensor> cu_seqlens_q_padded = std::nullopt,
-                   std::optional<const at::Tensor> cu_seqlens_k_padded = std::nullopt);
+                   std::optional<const at::Tensor> cu_seqlens_k_padded = std::nullopt,
+                   int how_v3_fp16_cvt = 1);
 
 } // namespace torch_itfs
 } // namespace aiter

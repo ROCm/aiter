@@ -28,13 +28,16 @@ std::vector<at::Tensor> fmha_v3_bwd(const at::Tensor &dout,         // [b, sq, h
                                     std::optional<at::Tensor> dv_,
                                     std::optional<const at::Tensor> alibi_slopes_, // [hq] or [b, hq]
                                     std::optional<const at::Tensor> rng_state_,
-                                    std::optional<at::Generator> gen_)
+                                    std::optional<at::Generator> gen_,
+                                    int how_v3_fp16_cvt)
 {
     if (is_causal) { window_size_right = 0; }
 
     bool is_dropout = p_dropout > 0.0;
 
     auto q_dtype = q.dtype();
+    TORCH_CHECK(q_dtype != torch::kFloat16 || (how_v3_fp16_cvt >= 0 && how_v3_fp16_cvt <= 2),
+                "how_v3_fp16_cvt must be 0 (RTNE), 1 (RTNA), or 2 (RTZ)");
     TORCH_CHECK(q_dtype == torch::kFloat16 || q_dtype == torch::kBFloat16,
     "FlashAttention only support fp16 and bf16 data type");
 
@@ -168,8 +171,10 @@ std::vector<at::Tensor> fmha_v3_bwd(const at::Tensor &dout,         // [b, sq, h
     }
 
     if (seqlen_q > 0) {
-        auto rng_state_ptr = reinterpret_cast<uint64_t*>(rng_state.data_ptr());
-        auto drop_seed_offset = std::make_pair(rng_state_ptr, rng_state_ptr + 1);
+        // Direct calls without dropout may omit the forward RNG state.
+        auto rng_state_ptr = rng_state.defined() ? reinterpret_cast<uint64_t*>(rng_state.data_ptr())
+                                                 : nullptr;
+        auto drop_seed_offset = std::make_pair(rng_state_ptr, rng_state_ptr ? rng_state_ptr + 1 : nullptr);
         ck_tile::stream_config stream_config{stream};
 
         auto args = [=]() {
@@ -323,6 +328,7 @@ std::vector<at::Tensor> fmha_v3_bwd(const at::Tensor &dout,         // [b, sq, h
                                 workspace_alloc};
         }();
 
+        args.v3_fp16_cvt = how_v3_fp16_cvt;
         float t = aiter::mha_bwd(args, stream_config);
         TORCH_CHECK(t >= 0, "invalid argument for fmha_v3_bwd");
     } else {

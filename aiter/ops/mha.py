@@ -2022,6 +2022,7 @@ def gen_fmha_v3_bwd_fake_tensors(
     alibi_slopes: Tensor | None = None,
     rng_state: Tensor | None = None,
     gen: Generator | None = None,
+    how_v3_fp16_cvt: int = 1,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     return common_mha_bwd_fake_tensors(q, k, v, dq, dk, dv)
 
@@ -2050,6 +2051,7 @@ def fmha_v3_bwd(
     alibi_slopes: Tensor | None = None,
     rng_state: Tensor | None = None,
     gen: Generator | None = None,
+    how_v3_fp16_cvt: int = 1,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]: ...
 
 
@@ -2397,6 +2399,7 @@ def gen_fmha_v3_varlen_bwd_fake_tensor(
     gen: Generator | None = None,
     cu_seqlens_q_padded: Tensor | None = None,
     cu_seqlens_k_padded: Tensor | None = None,
+    how_v3_fp16_cvt: int = 1,
 ):
     return gen_mha_varlen_bwd_fake_tensors_common(
         q, k, v, cu_seqlens_q, max_seqlen_q, zero_tensors, dq, dk, dv
@@ -2437,6 +2440,7 @@ def fmha_v3_varlen_bwd(
     gen: Generator | None = None,
     cu_seqlens_q_padded: Tensor | None = None,
     cu_seqlens_k_padded: Tensor | None = None,
+    how_v3_fp16_cvt: int = 1,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]: ...
 
 
@@ -3110,18 +3114,18 @@ def can_impl_fmha_v3_bwd(
         # bwd_hd128_bf16_causal_a32_rtne
         # bwd_hd128_bf16_causal_a32_rtna
         # bwd_hd128_bf16_causal_a32_rtz
-        # bwd_hd128_fp16_a16
-        # bwd_hd128_fp16_a32
-        # bwd_hd128_fp16_causal_a16
-        # bwd_hd128_fp16_causal_a32
+        # bwd_hd128_fp16_a16_{rtne,rtna,rtz}
+        # bwd_hd128_fp16_a32_{rtne,rtna,rtz}
+        # bwd_hd128_fp16_causal_a16_{rtne,rtna,rtz}
+        # bwd_hd128_fp16_causal_a32_{rtne,rtna,rtz}
         # bwd_hd64_bf16_a16_rtne
         # bwd_hd64_bf16_a16_rtna
         # bwd_hd64_bf16_a16_rtz
         # bwd_hd64_bf16_causal_a16_rtne
         # bwd_hd64_bf16_causal_a16_rtna
         # bwd_hd64_bf16_causal_a16_rtz
-        # bwd_hd64_fp16_a16
-        # bwd_hd64_fp16_causal_a16
+        # bwd_hd64_fp16_a16_{rtne,rtna,rtz}
+        # bwd_hd64_fp16_causal_a16_{rtne,rtna,rtz}
         npssk = seqlen_q == seqlen_k
         npssk &= seqlen_k % 64 == 0
         npssk &= stride_q == stride_do
@@ -3153,8 +3157,8 @@ def can_impl_fmha_v3_bwd(
         # bwd_hd64_bf16_causal_a32_rtne_pssk
         # bwd_hd64_bf16_causal_a32_rtna_pssk
         # bwd_hd64_bf16_causal_a32_rtz_pssk
-        # bwd_hd64_fp16_a32_pssk
-        # bwd_hd64_fp16_causal_a32_pssk
+        # bwd_hd64_fp16_a32_{rtne,rtna,rtz}_pssk
+        # bwd_hd64_fp16_causal_a32_{rtne,rtna,rtz}_pssk
         # nhead_stride_dq_acc >= stride_dq_acc must be guaranteed
         ret = hdim_q == 64 and is_v3_atomic_fp32 == True
         ret &= not swa
@@ -3169,8 +3173,8 @@ def can_impl_fmha_v3_bwd(
         # bwd_hd128_bf16_causal_a16_rtne_pddv
         # bwd_hd128_bf16_causal_a16_rtna_pddv
         # bwd_hd128_bf16_causal_a16_rtz_pddv
-        # bwd_hd128_fp16_a16_pddv
-        # bwd_hd128_fp16_causal_a16_pddv
+        # bwd_hd128_fp16_a16_{rtne,rtna,rtz}_pddv
+        # bwd_hd128_fp16_causal_a16_{rtne,rtna,rtz}_pddv
         ret = is_v3_atomic_fp32 == False
         ret &= hdim_q > 64 and hdim_q < 128
         ret &= seqlen_q == seqlen_k
@@ -3197,10 +3201,10 @@ def can_impl_fmha_v3_bwd(
         # bwd_hd128_bf16_causal_a32_rtne_psskddv
         # bwd_hd128_bf16_causal_a32_rtna_psskddv
         # bwd_hd128_bf16_causal_a32_rtz_psskddv
-        # bwd_hd128_fp16_a32_psskddv
-        # bwd_hd128_fp16_causal_a32_psskddv
-        # bwd_hd192_fp16_a32_psskddv
-        # bwd_hd192_fp16_causal_a32_psskddv
+        # bwd_hd128_fp16_a32_{rtne,rtna,rtz}_psskddv
+        # bwd_hd128_fp16_causal_a32_{rtne,rtna,rtz}_psskddv
+        # bwd_hd192_fp16_a32_{rtne,rtna,rtz}_psskddv
+        # bwd_hd192_fp16_causal_a32_{rtne,rtna,rtz}_psskddv
         # bwd_hd192_bf16_a32_rtne_psskddv
         # bwd_hd192_bf16_a32_rtna_psskddv
         # bwd_hd192_bf16_a32_rtz_psskddv
@@ -3215,8 +3219,8 @@ def can_impl_fmha_v3_bwd(
 
     def g7():
         # gfx942 hdim_q 192 7-GEMM kernels, run for a16 and a32 requests alike
-        # bwd_hd192_{bf16,fp16}_{,causal_,causal_br_}[{rtne,rtna,rtz}_]pssk
-        # bwd_hd192_128_{bf16,fp16}_{,causal_,causal_br_}[{rtne,rtna,rtz}_]pssk
+        # bwd_hd192_{bf16,fp16}_{,causal_,causal_br_}{rtne,rtna,rtz}_pssk
+        # bwd_hd192_128_{bf16,fp16}_{,causal_,causal_br_}{rtne,rtna,rtz}_pssk
         # They write dq with q's strides; a missing dq is allocated with empty_like(q).
         ret = hdim_q == 192 and hdim_v in (192, 128)
         dq_ = dq if dq is not None else torch.empty_like(q, device="meta")
@@ -3272,6 +3276,7 @@ def _flash_attn_backward_fake(
     dslopes: Tensor | None = None,
     dlse: Tensor | None = None,
     use_flydsl: bool = False,
+    how_v3_fp16_cvt: int = 1,
 ) -> torch.Tensor:
     batch_size = q.size(0)
     seqlen_q = q.size(1)
@@ -3319,6 +3324,7 @@ def _flash_attn_backward(
     dslopes: Tensor | None = None,
     dlse: Tensor | None = None,
     use_flydsl: bool = False,
+    how_v3_fp16_cvt: int = 1,
 ) -> torch.Tensor:
     # rtna & rtz are deprecated in gfx950
     if get_gfx() == "gfx950" and how_v3_bf16_cvt != 0:
@@ -3479,6 +3485,7 @@ def _flash_attn_backward(
             alibi_slopes,
             rng_state,
             None,
+            how_v3_fp16_cvt,
         )
     else:
         (
@@ -3537,6 +3544,7 @@ class FlashAttnFunc(torch.autograd.Function):
         cu_seqlens_kv: torch.Tensor | None = None,
         sink_ptr: Tensor | None = None,
         num_splits: int = 0,
+        how_v3_fp16_cvt: int = 1,
     ):
         is_grad = is_grad_enabled and any(
             t is not None and t.requires_grad
@@ -3604,6 +3612,7 @@ class FlashAttnFunc(torch.autograd.Function):
             ctx.head_size_q_og = head_size_q_og
             ctx.is_v3_atomic_fp32 = is_v3_atomic_fp32
             ctx.how_v3_bf16_cvt = how_v3_bf16_cvt
+            ctx.how_v3_fp16_cvt = how_v3_fp16_cvt
         out = out_padded[..., :head_size_v_og]
 
         result = [out]
@@ -3656,6 +3665,7 @@ class FlashAttnFunc(torch.autograd.Function):
             rng_state,
             ctx.is_v3_atomic_fp32,
             ctx.how_v3_bf16_cvt,
+            how_v3_fp16_cvt=ctx.how_v3_fp16_cvt,
             sink=sink,
             d_sink=d_sink,
             cu_q=cuq,
@@ -3688,7 +3698,7 @@ class FlashAttnFunc(torch.autograd.Function):
         # 17 cu_seqlens_kv
         # 18 sink_ptr
         # 19 num_splits
-        # Need to return exactly 19 gradient entries.
+        # 20 how_v3_fp16_cvt
         return (
             dq,  # q
             dk,  # k
@@ -3709,6 +3719,7 @@ class FlashAttnFunc(torch.autograd.Function):
             None,  # cu_seqlens_kv
             d_sink,  # sink_ptr
             None,  # num_splits
+            None,  # how_v3_fp16_cvt
         )
 
 
@@ -3821,8 +3832,26 @@ def flash_attn_func(
     q_descale: torch.Tensor | None = None,
     k_descale: torch.Tensor | None = None,
     v_descale: torch.Tensor | None = None,
+    is_v3_atomic_fp32: bool = True,
+    how_v3_fp16_cvt: int = 1,
 ):
     """dropout_p should be set to 0.0 during evaluation
+
+    On gfx942, is_v3_atomic_fp32 defaults to True (A32). With
+    deterministic=False, set it to False to request A16 where supported.
+    how_v3_fp16_cvt selects FP16 rounding in the ASM v3 backward
+    kernels. The mode IDs match how_v3_bf16_cvt.
+
+    * 0 = Round to Nearest Even (RTNE)
+    * 1 = Round to Nearest Away (RTNA, default)
+    * 2 = Round to Zero (RTZ)
+
+    RTNE and RTNA only differ on exact ties. RTNE picks the value with
+    an even significand. RTNA picks the larger magnitude.
+    As for BF16, P and dS use the selected mode, and the final dK and dV
+    conversions use RTNE. dQ uses the selected mode except in HD192 G7
+    kernels, which use RTNE for all three outputs.
+    Other backends ignore this option.
 
     On gfx950 with FlyDSL installed, dense attention selects OPUS, ASM v3 or
     FlyDSL by shape for either value of ENABLE_CK. ENABLE_CK=0 retains the
@@ -4001,12 +4030,13 @@ def flash_attn_func(
             return_lse,
             return_attn_probs,
             torch.is_grad_enabled(),
-            True,  # is_v3_atomic_fp32
+            is_v3_atomic_fp32,
             how_v3_bf16_cvt,
             cu_seqlens_q,
             cu_seqlens_kv,
             sink_ptr,
             num_splits,
+            how_v3_fp16_cvt,
         )
 
     # CK-free builds on other GPUs and inputs outside FlyDSL's coverage.
@@ -4542,6 +4572,7 @@ def _flash_attn_varlen_backward(
     cu_seqlens_k_padded: torch.Tensor | None = None,
     sink: Tensor | None = None,
     d_sink: Tensor | None = None,
+    how_v3_fp16_cvt: int = 1,
 ) -> torch.Tensor:
     _, nhead_q, hdim_q = q.shape
 
@@ -4565,16 +4596,16 @@ def _flash_attn_varlen_backward(
         # bwd_hd64_bf16_causal_a32_rtne_pssk_group
         # bwd_hd64_bf16_causal_a32_rtna_pssk_group
         # bwd_hd64_bf16_causal_a32_rtz_pssk_group
-        # bwd_hd64_fp16_a32_pssk_group
-        # bwd_hd64_fp16_causal_a32_pssk_group
+        # bwd_hd64_fp16_a32_{rtne,rtna,rtz}_pssk_group
+        # bwd_hd64_fp16_causal_a32_{rtne,rtna,rtz}_pssk_group
         # bwd_hd128_bf16_a32_rtne_pssk_group
         # bwd_hd128_bf16_a32_rtna_pssk_group
         # bwd_hd128_bf16_a32_rtz_pssk_group
         # bwd_hd128_bf16_causal_a32_rtne_pssk_group
         # bwd_hd128_bf16_causal_a32_rtna_pssk_group
         # bwd_hd128_bf16_causal_a32_rtz_pssk_group
-        # bwd_hd128_fp16_a32_pssk_group
-        # bwd_hd128_fp16_causal_a32_pssk_group
+        # bwd_hd128_fp16_a32_{rtne,rtna,rtz}_pssk_group
+        # bwd_hd128_fp16_causal_a32_{rtne,rtna,rtz}_pssk_group
         ret = (
             is_v3_atomic_fp32 == True
         )  # nhead_stride_dq_acc >= stride_dq_acc must be guaranteed
@@ -4589,8 +4620,8 @@ def _flash_attn_varlen_backward(
         # bwd_hd128_bf16_causal_a32_rtne_psskddv_group
         # bwd_hd128_bf16_causal_a32_rtna_psskddv_group
         # bwd_hd128_bf16_causal_a32_rtz_psskddv_group
-        # bwd_hd128_fp16_a32_psskddv_group
-        # bwd_hd128_fp16_causal_a32_psskddv_group
+        # bwd_hd128_fp16_a32_{rtne,rtna,rtz}_psskddv_group
+        # bwd_hd128_fp16_causal_a32_{rtne,rtna,rtz}_psskddv_group
         ret = (
             is_v3_atomic_fp32 == True
         )  # nhead_stride_dq_acc >= stride_dq_acc must be guaranteed
@@ -4600,8 +4631,8 @@ def _flash_attn_varlen_backward(
 
     def g7():
         # gfx942 hdim_q 192 7-GEMM kernels, run for a16 and a32 requests alike
-        # bwd_hd192_{bf16,fp16}_{,causal_,causal_br_}[{rtne,rtna,rtz}_]pssk_group
-        # bwd_hd192_128_{bf16,fp16}_{,causal_,causal_br_}[{rtne,rtna,rtz}_]pssk_group
+        # bwd_hd192_{bf16,fp16}_{,causal_,causal_br_}{rtne,rtna,rtz}_pssk_group
+        # bwd_hd192_128_{bf16,fp16}_{,causal_,causal_br_}{rtne,rtna,rtz}_pssk_group
         # They write dq with q's strides; a missing dq is allocated with empty_like(q).
         ret = hdim_q == 192 and hdim_v in (192, 128)
         dq_ = dq if dq is not None else torch.empty_like(q, device="meta")
@@ -4741,6 +4772,7 @@ def _flash_attn_varlen_backward(
             None,
             cu_seqlens_q_padded,
             cu_seqlens_k_padded,
+            how_v3_fp16_cvt,
         )
     elif can_impl_fmha_bwd_flydsl_:
         from .flydsl.fmha_kernels import flydsl_flash_attn_varlen_bwd
@@ -4838,6 +4870,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         q_descale=None,
         k_descale=None,
         v_descale=None,
+        how_v3_fp16_cvt: int = 1,
     ):
         is_grad = is_grad_enabled and any(x.requires_grad for x in [q, k, v])
         _reject_sink_autograd(
@@ -4905,6 +4938,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             ctx.head_size_q_og = head_size_q_og
             ctx.is_v3_atomic_fp32 = is_v3_atomic_fp32
             ctx.how_v3_bf16_cvt = how_v3_bf16_cvt
+            ctx.how_v3_fp16_cvt = how_v3_fp16_cvt
             ctx.cu_seqlens_q_padded = cu_seqlens_q_padded
             ctx.cu_seqlens_k_padded = cu_seqlens_k_padded
 
@@ -4963,6 +4997,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             rng_state=rng_state,
             is_v3_atomic_fp32=ctx.is_v3_atomic_fp32,
             how_v3_bf16_cvt=ctx.how_v3_bf16_cvt,
+            how_v3_fp16_cvt=ctx.how_v3_fp16_cvt,
             cu_seqlens_q_padded=ctx.cu_seqlens_q_padded,
             cu_seqlens_k_padded=ctx.cu_seqlens_k_padded,
             sink=None,
@@ -4988,7 +5023,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         # is_grad_enabled,
         # cu_seqlens_q_padded, cu_seqlens_k_padded,
         # is_v3_atomic_fp32, how_v3_bf16_cvt,
-        # sink_ptr, q_descale, k_descale, v_descale
+        # sink_ptr, q_descale, k_descale, v_descale, how_v3_fp16_cvt
         # (fwd-only inputs; not differentiable via autograd.
         #           bwd sink gradient d_sink is computed inside mha_varlen_bwd kernel,
         #           not returned here as a positional gradient.)
@@ -5023,6 +5058,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             None,  # q_descale
             None,  # k_descale
             None,  # v_descale
+            None,  # how_v3_fp16_cvt
         )
 
 
@@ -5058,8 +5094,23 @@ def flash_attn_varlen_func(
     q_descale: torch.Tensor | None = None,
     k_descale: torch.Tensor | None = None,
     v_descale: torch.Tensor | None = None,
+    how_v3_fp16_cvt: int = 1,
 ):
     """dropout_p should be set to 0.0 during evaluation
+
+    On gfx942, how_v3_fp16_cvt selects FP16 rounding in the ASM v3 backward
+    kernels. The mode IDs match how_v3_bf16_cvt.
+
+    * 0 = Round to Nearest Even (RTNE)
+    * 1 = Round to Nearest Away (RTNA, default)
+    * 2 = Round to Zero (RTZ)
+
+    RTNE and RTNA only differ on exact ties. RTNE picks the value with
+    an even significand. RTNA picks the larger magnitude.
+    As for BF16, P and dS use the selected mode, and the final dK and dV
+    conversions use RTNE. dQ uses the selected mode except in HD192 G7
+    kernels, which use RTNE for all three outputs.
+    Other backends ignore this option.
     Supports multi-query and grouped-query attention (MQA/GQA) by passing in K, V with fewer heads
     than Q. Note that the number of heads in Q must be divisible by the number of heads in KV.
     For example, if Q has 6 heads and K, V have 2 heads, head 0, 1, 2 of Q will attention to head
@@ -5243,6 +5294,7 @@ def flash_attn_varlen_func(
                 q_descale,
                 k_descale,
                 v_descale,
+                how_v3_fp16_cvt,
             )
 
     # The FlyDSL forward returns a plain tensor with no autograd graph, so it must
@@ -5343,6 +5395,7 @@ def flash_attn_varlen_func(
         q_descale,
         k_descale,
         v_descale,
+        how_v3_fp16_cvt,
     )
 
 
