@@ -39,6 +39,9 @@ SEARCH_SPACE = {
     "SCALE_MODE": ["n8k0", "n32k4", "128row", "block"],
     # gfx1250 back-to-back WMMA issue (HW_REG_WAVE_SCHED_MODE)
     "B2B_WMMA": [0, 1],
+    # gfx1250 gluon a16w16: 1 reads the next tile from LDS during the WMMA, 0 reads each
+    # tile just before its WMMA
+    "READ_AHEAD": [1, 0],
     "num_ctas": [1, 2, 4, 8, 16],
     "LOOP_UNROLL_FACTOR": [1, 2],
     "kpack": [1, 2],
