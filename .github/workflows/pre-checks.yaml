@@ -47,6 +47,24 @@ jobs:
         # it -- a third-party import in aiter/plugin turns this red.
         run: python3 -m pytest -q tests/test_plugin.py tests/test_plugin_cli.py tests/test_plugin_contracts.py tests/test_plugin_discovery.py tests/test_plugin_overhead.py
 
+  qsa-dispatch:
+    name: QSA Scorer Dispatch (CPU)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+      - name: Set up Python environment
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install CPU test dependencies
+        run: |
+          pip3 install pytest==8.3.4
+          pip3 install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Run scorer support and dispatcher regressions
+        # The fixture loads the real host code without optional GPU runtimes.
+        run: python3 -m pytest -q tests/test_qsa_flydsl_scorer_support.py
+
   heavy-ci-gate:
     name: Heavy CI Gate Script
     runs-on: ubuntu-latest
