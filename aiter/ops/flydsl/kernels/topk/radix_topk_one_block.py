@@ -20,7 +20,7 @@ from flydsl.expr.typing import T
 
 from aiter.jit.utils.chip_info import get_cu_num
 
-from ..kernels_common import atomic_add_i32, atomic_or_i32, pin_i32
+from ..kernels_common import atomic_add_i32, atomic_inc_i32, atomic_or_i32, pin_i32
 from ..tdm_ops_gfx1250 import make_tensor_descriptor_2d, tensor_load_2d, tensor_wait
 from ..tensor_shim import buf_scalar_load
 from .topk_common import (
@@ -629,12 +629,12 @@ def build_radix_topk_one_block_body(
             col, key, above, equal, num_needed, row_indices, row_values
         ):
             if above:
-                out_pos = atomic_add_i32(metadata, one, _RUNNING_ABOVE, "workgroup")
+                out_pos = atomic_inc_i32(metadata, _RUNNING_ABOVE, "workgroup")
                 if out_pos < top_k:
                     row_indices[out_pos] = reported_index(col)
                     write_selected_value(row_values, out_pos, col, key)
             elif equal:
-                back_pos = atomic_add_i32(metadata, one, _RUNNING_EQUAL, "workgroup")
+                back_pos = atomic_inc_i32(metadata, _RUNNING_EQUAL, "workgroup")
                 if back_pos < num_needed:
                     out_pos = top_k - one - back_pos
                     row_indices[out_pos] = reported_index(col)
@@ -1197,18 +1197,16 @@ def build_radix_topk_one_block_body(
                 )
                 if source == "global_row":
                     if above:
-                        pos = atomic_add_i32(metadata, one, _RUNNING_ABOVE, "workgroup")
+                        pos = atomic_inc_i32(metadata, _RUNNING_ABOVE, "workgroup")
                         if pos < definite_expected:
                             output_local_indices[pos] = col
                     elif equal:
-                        tie_pos = atomic_add_i32(
-                            metadata, one, _RUNNING_EQUAL, "workgroup"
-                        )
+                        tie_pos = atomic_inc_i32(metadata, _RUNNING_EQUAL, "workgroup")
                         if tie_pos < num_needed:
                             pos = definite_expected + tie_pos
                             output_local_indices[pos] = col
                 elif above | equal:
-                    out_pos = atomic_add_i32(metadata, one, _RUNNING_ABOVE, "workgroup")
+                    out_pos = atomic_inc_i32(metadata, _RUNNING_ABOVE, "workgroup")
                     if out_pos < top_k:
                         output_local_indices[out_pos] = col
 
@@ -1568,7 +1566,7 @@ def build_radix_topk_one_block_body(
                 # Ordered streaming emission does not consume this counter or
                 # the staging buffers. Avoid serializing those unused writes.
                 if active & (prefix > prefix_threshold) & collect_above:
-                    out_pos = atomic_add_i32(metadata, one, _RUNNING_ABOVE, "workgroup")
+                    out_pos = atomic_inc_i32(metadata, _RUNNING_ABOVE, "workgroup")
                     if out_pos < top_k:
                         if const_expr(stable):
                             if const_expr(stable_sort_enabled):
@@ -1581,8 +1579,8 @@ def build_radix_topk_one_block_body(
                     bucket = radix_bucket(key, shift, mask)
                     atomic_add_i32(histogram, one, bucket, "workgroup")
                 if active & compact_candidates:
-                    candidate_pos = atomic_add_i32(
-                        metadata, one, _CANDIDATE_COUNT, "workgroup"
+                    candidate_pos = atomic_inc_i32(
+                        metadata, _CANDIDATE_COUNT, "workgroup"
                     )
                     if candidate_pos < fx.Int32(candidate_capacity):
                         candidate_ordered_keys[candidate_pos] = key
