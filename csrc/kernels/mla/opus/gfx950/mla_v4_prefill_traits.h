@@ -228,6 +228,93 @@ struct opus_mla_v4_prefill_a8w8_32mx4_32nx1_traits
     }
 };
 
+// vLLM 584 B fp8_ds_mla direct variant of the fp8 32mx4_32nx1 kernel (H > 32). Same K/V/X layout as above plus a
+// per-K-slot scale brick area: wave w's brick holds the 8-byte UE8M0 trailers (7 used + 1 pad) of its 8 rows, each
+// row's trailer repeated 4x (32 B/row). The brick is padded to 264 B (66 dwords, 66 % 64 = 2) so the 32 keys'
+// ds_read_b64 (brick i % 4, row i / 4) hit 32 disjoint bank pairs. Q is bf16 and quantized in the prologue.
+template <int Q_TILE_SIZE_  = 32,
+          int KV_TILE_SIZE_ = 32,
+          int NUM_WARPS_    = 4,
+          typename D_NOPE_  = fp8_t,
+          typename D_ROPE_  = bf16_t,
+          typename D_OUT_   = bf16_t,
+          bool SPLIT_       = false,
+          bool Q_PER_32_    = true>
+struct opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1_traits
+{
+    static constexpr int Q_TILE_SIZE  = Q_TILE_SIZE_;
+    static constexpr int KV_TILE_SIZE = KV_TILE_SIZE_;
+    static constexpr int NUM_WARPS    = NUM_WARPS_;
+    static constexpr bool SPLIT       = SPLIT_;
+    static constexpr bool Q_PER_32    = Q_PER_32_; // false: one Q scale per 64 (as fused_deepseek_v4_mxfp8_quant_q_pack)
+    using kargs_type =
+        std::conditional_t<SPLIT_,
+                           opus_mla_prefill_split_kargs<opus_mla_v4_prefill_vllm_kargs>,
+                           opus_mla_v4_prefill_vllm_kargs>;
+
+    static constexpr int WARP_SIZE  = 64;
+    static constexpr int BLOCK_SIZE = NUM_WARPS * WARP_SIZE;
+
+    static constexpr int D_NOPE_SIZE        = 448;
+    static constexpr int D_NOPE_PADDED_SIZE = 512;
+    static constexpr int D_ROPE_SIZE        = 64;
+    static constexpr int D_HEAD_SIZE        = D_NOPE_SIZE + D_ROPE_SIZE;
+    static constexpr int D_SCALE_BLOCK      = 64; // K scale group (vLLM UE8M0 per 64 NoPE elements)
+    static constexpr int KV_ROW_BYTES       = 576; // intra-block token stride (448 fp8 + 128 B rope)
+    static constexpr int KV_SCALE_BYTES     = 8;   // scale trailer per token
+
+    using D_NOPE = D_NOPE_;
+    using D_ROPE = D_ROPE_;
+    using D_ATTN = D_NOPE_;
+    using D_OUT  = D_OUT_;
+    using D_ACC  = float;
+
+    static constexpr int T_M = NUM_WARPS;
+    static constexpr int T_N = 1;
+    static constexpr int T_K = 1;
+
+    static constexpr int W_M      = 32;
+    static constexpr int W_N      = 32;
+    static constexpr int W_K_NOPE = 64;
+    static constexpr int W_K_ROPE = 16;
+    static constexpr int W_K_PV   = 16;
+
+    static constexpr int GEMM0_NOPE_E_K = D_NOPE_SIZE / W_K_NOPE;
+    static constexpr int GEMM0_ROPE_E_K = D_ROPE_SIZE / W_K_ROPE;
+    static constexpr int GEMM1_E_N      = D_HEAD_SIZE / W_N;
+    static constexpr int GEMM1_E_K      = KV_TILE_SIZE / W_K_PV;
+    static_assert(Q_TILE_SIZE == W_M && KV_TILE_SIZE == W_N);
+
+    static constexpr int VEC_KV_NOPE = 16;
+    static constexpr int VEC_KV_ROPE = 8;
+    static constexpr int VEC_TR_V    = 4;
+    static constexpr int VEC_DEQ     = 8;
+
+    static constexpr int smem_brick        = 1056;
+    static constexpr int brick_rows        = 8;
+    static constexpr int smem_n_rpt        = KV_TILE_SIZE / brick_rows;
+    static constexpr int smem_d_rpt_nope   = D_NOPE_PADDED_SIZE / 128;
+    static constexpr int smem_k_nope_bytes = smem_d_rpt_nope * smem_n_rpt * smem_brick;
+    static constexpr int smem_k_rope_bytes = smem_n_rpt * smem_brick;
+    static constexpr int smem_scale_brick  = 264;
+    static constexpr int smem_k_scale_off  = smem_k_nope_bytes + smem_k_rope_bytes;
+    static constexpr int smem_k_scale_bytes = NUM_WARPS * smem_scale_brick;
+    static constexpr int smem_k_bytes      = smem_k_scale_off + smem_k_scale_bytes;
+    static constexpr int smem_v_row        = D_HEAD_SIZE + 64 / sizeof(D_ROPE);
+    static constexpr int smem_v_bytes      = KV_TILE_SIZE * smem_v_row * sizeof(D_ROPE);
+    static constexpr int K_SLOTS           = 3; // the DMA runs K_SLOTS - 1 tiles ahead
+    static constexpr int V_SLOTS           = 1;
+    static constexpr int smem_x_bytes =
+        NUM_WARPS * (GEMM1_E_K * WARP_SIZE * 16 + 2 * WARP_SIZE * 4);
+    static_assert(smem_n_rpt == NUM_WARPS, "one brick per wave in each d-chunk");
+    static_assert(smem_scale_brick >= 8 * 32 && smem_scale_brick % 8 == 0 && smem_k_scale_off % 16 == 0);
+
+    static constexpr size_t smem_size_bytes()
+    {
+        return K_SLOTS * smem_k_bytes + V_SLOTS * smem_v_bytes + smem_x_bytes;
+    }
+};
+
 // Compile-time tile/MFMA configuration for the split-precision 16mx1_16nx4 fp8
 // variant (T_M=1, T_N=NUM_WARPS). KV_TILE=64, NUM_WARPS=4, BLOCK_SIZE=256.
 template <int Q_TILE_SIZE_  = 16,
@@ -307,6 +394,25 @@ struct opus_mla_v4_prefill_a8w8_16mx1_16nx4_traits
              + T_N * W_M * sizeof(D_ACC)
              + T_N * W_M * W_N * sizeof(D_ACC);
     }
+};
+
+// vLLM 584 B fp8_ds_mla direct variant of the fp8 16mx1_16nx4 kernel (H <= 32): same tile configuration and LDS use,
+// kargs from opus_mla_v4_prefill_vllm_kargs; K is read straight from the paged cache, Q (bf16) is quantized in the
+// prologue.
+template <int Q_TILE_SIZE_  = 16,
+          int KV_TILE_SIZE_ = 64,
+          int NUM_WARPS_    = 4,
+          typename D_NOPE_  = fp8_t,
+          typename D_ROPE_  = bf16_t,
+          typename D_OUT_   = bf16_t,
+          bool SPLIT_       = false>
+struct opus_mla_v4_prefill_a8w8_vllm_16mx1_16nx4_traits
+    : opus_mla_v4_prefill_a8w8_16mx1_16nx4_traits<Q_TILE_SIZE_, KV_TILE_SIZE_, NUM_WARPS_, D_NOPE_, D_ROPE_, D_OUT_, SPLIT_>
+{
+    using kargs_type =
+        std::conditional_t<SPLIT_,
+                           opus_mla_prefill_split_kargs<opus_mla_v4_prefill_vllm_kargs>,
+                           opus_mla_v4_prefill_vllm_kargs>;
 };
 
 __host__ __device__ inline int ceil_div(int a, int b) { return (a + b - 1) / b; }
