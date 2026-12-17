@@ -5,73 +5,411 @@ import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import depreshuffle_b
+from aiter.ops.triton._gluon_kernels.common.utils import cluster_shape
+from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import (
+    cga_bases,
+    cga_drop_k,
+    cga_slice,
+    cga_swap,
+    depreshuffle_b,
+    enable_b2b_wmma,
+    make_wmma_layout,
+    store_c_tile,
+    tdm_load_pair,
+)
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import pid_grid
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
-from aiter.ops.triton.utils.logger import AiterTritonLogger  # debug
 
-_LOGGER = AiterTritonLogger()
-
-_GLUON_REPR_KEYS = [
-    "GROUP_K",
-    "GROUP_N",
-    "BLOCK_SIZE_M",
-    "BLOCK_SIZE_N",
-    "BLOCK_SIZE_K",
-    "GROUP_SIZE_M",
-    "NUM_KSPLIT",
-    "SPLITK_BLOCK_SIZE",
-    "EVEN_K",
-    # "GRID_MN",
-    "num_warps",
-    "cache_modifier",
-    "NUM_BUFFERS",
-]
-
-_gemm_a8w8_blockscale_bandwidth_bound_repr = make_kernel_repr(
-    "_gemm_a8w8_blockscale_gfx1250_bandwidth_bound_kernel", _GLUON_REPR_KEYS
+_gemm_a8w8_blockscale_repr = make_kernel_repr(
+    "gemm_a8w8_blockscale_gfx1250",
+    [
+        "B_PRESHUFFLED",
+        "GROUP_K",
+        "GROUP_N",
+        "BLOCK_SIZE_M",
+        "BLOCK_SIZE_N",
+        "BLOCK_SIZE_K",
+        "GROUP_SIZE_M",
+        "NUM_KSPLIT",
+        "SPLITK_BLOCK_SIZE",
+        "EVEN_K",
+        "EVEN_SPLITS",
+        "num_warps",
+        "cache_modifier",
+        "NUM_BUFFERS",
+        "num_ctas",
+        "TDM_FUSION",
+        "REGISTER_STORE",
+        "B2B_WMMA",
+    ],
 )
 
-_gemm_a8w8_blockscale_compute_bound_repr = make_kernel_repr(
-    "_gemm_a8w8_blockscale_gfx1250_compute_bound_kernel", _GLUON_REPR_KEYS
-)
+
+@gluon.jit
+def _issue_tile_loads(
+    a_desc,
+    b_desc,
+    smem_a,
+    smem_b,
+    k_tile,
+    off_am,
+    off_bn,
+    BLOCK_SIZE_K: gl.constexpr,
+    B_K_ELEMS: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    num_warps: gl.constexpr,
+    TDM_FUSION: gl.constexpr,
+):
+    """Copy K tile k_tile of A and B into LDS slot k_tile % NUM_BUFFERS.
+
+    B_K_ELEMS is the B row length of one K element: 16 for preshuffled B, else 1.
+    """
+    slot = k_tile % NUM_BUFFERS
+    a_offsets = [off_am, k_tile * BLOCK_SIZE_K]
+    b_offsets = [off_bn, k_tile * BLOCK_SIZE_K * B_K_ELEMS]
+    if TDM_FUSION:
+        # Put the offsets in the descriptors: the two copies then go out as one fused TDM op.
+        # clamp_bounds moves the bounds too, so edge tiles are zero-filled.
+        a_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+            a_desc, add_offsets=a_offsets, clamp_bounds=True
+        )
+        b_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+            b_desc, add_offsets=b_offsets, clamp_bounds=True
+        )
+        tdm_load_pair(a_desc, smem_a.index(slot), b_desc, smem_b.index(slot), num_warps)  # fmt: skip
+    else:
+        gl.amd.gfx1250.tdm.async_load(a_desc, a_offsets, smem_a.index(slot))
+        gl.amd.gfx1250.tdm.async_load(b_desc, b_offsets, smem_b.index(slot))
+
+
+@gluon.jit
+def _read_tile(
+    smem_a,
+    smem_b,
+    slot,
+    BLOCK_SIZE_N: gl.constexpr,
+    BLOCK_SIZE_K: gl.constexpr,
+    B_PRESHUFFLED: gl.constexpr,
+    dot_a_layout: gl.constexpr,
+    dot_b_layout: gl.constexpr,
+):
+    """Read the A and B tiles of LDS slot slot into the WMMA operand layouts."""
+    a = smem_a.index(slot).load(layout=dot_a_layout)
+    if B_PRESHUFFLED:
+        b_view = depreshuffle_b(smem_b.index(slot), BLOCK_SIZE_N, BLOCK_SIZE_K)
+    else:
+        b_view = smem_b.index(slot).permute((1, 0))
+    return a, b_view.load(layout=dot_b_layout)
+
+
+@gluon.jit
+def _load_scales(
+    a_scale_ptr,
+    b_scale_ptr,
+    offs_a_scale,
+    offs_b_scale,
+    b_scale_scalar_off,
+    SCALAR_B_SCALE: gl.constexpr,
+    B_FIRST: gl.constexpr,
+    cache_modifier: gl.constexpr,
+):
+    """Load the A scales of the tile rows and the B scales of its columns (one value with SCALAR_B_SCALE)."""
+    if not B_FIRST:
+        a_scale = gl.amd.cdna4.buffer_load(
+            ptr=a_scale_ptr, offsets=offs_a_scale, cache=cache_modifier
+        )
+    if SCALAR_B_SCALE:
+        b_scale = gl.load(
+            b_scale_ptr + b_scale_scalar_off, cache_modifier=cache_modifier
+        )
+    else:
+        b_scale = gl.amd.cdna4.buffer_load(
+            ptr=b_scale_ptr, offsets=offs_b_scale, cache=cache_modifier
+        )
+    if B_FIRST:
+        a_scale = gl.amd.cdna4.buffer_load(
+            ptr=a_scale_ptr, offsets=offs_a_scale, cache=cache_modifier
+        )
+    return a_scale, b_scale
+
+
+@gluon.jit
+def _clamped_scale_ptrs(
+    a_scale_base, b_scale_base, k_group, last_group, stride_ascale_k, stride_bscale_k
+):
+    """Scale pointers of K group min(k_group, last_group): a group past the split has
+    zero-filled TDM tiles, so the scales of the last group serve it."""
+    k_group = gl.minimum(k_group, last_group)
+    return (
+        a_scale_base + k_group * stride_ascale_k,
+        b_scale_base + k_group * stride_bscale_k,
+    )
+
+
+@gluon.jit
+def _scaled_wmma(
+    acc,
+    zeros,
+    a,
+    b,
+    a_scale,
+    b_scale,
+    SCALAR_B_SCALE: gl.constexpr,
+    SCALE_TILE: gl.constexpr,
+):
+    """acc += (a @ b) * a_scale[:, None] * b_scale[None, :].
+
+    SCALE_TILE multiplies by one a_scale x b_scale tile, made before the WMMA, else by
+    the two broadcast vectors.
+    """
+    if SCALAR_B_SCALE:
+        b_scale_row = b_scale
+    else:
+        b_scale_row = b_scale[None, :]
+    if SCALE_TILE:
+        ab_scale = a_scale[:, None] * b_scale_row
+        acc = acc + gl.amd.gfx1250.wmma(a, b, zeros) * ab_scale
+    else:
+        acc = acc + gl.amd.gfx1250.wmma(a, b, zeros) * a_scale[:, None] * b_scale_row
+    return acc
+
+
+@gluon.jit
+def _wait_tiles(PENDING: gl.constexpr, num_ctas: gl.constexpr):
+    """Wait until at most PENDING TDM ops are in flight, in step with the CTAs of the cluster."""
+    # cluster.arrive/wait keep the CTAs of a cluster in step, so their fetches multicast.
+    if num_ctas > 1:
+        gl.amd.gfx1250.cluster.arrive()
+    gl.amd.gfx1250.tdm.async_wait(PENDING)
+    if num_ctas > 1:
+        gl.amd.gfx1250.cluster.wait()
+
+
+@gluon.jit
+def _k_loop_preshuffled(
+    acc,
+    zeros,
+    a_desc,
+    b_desc,
+    smem_a,
+    smem_b,
+    smem_b_scale,
+    a_scale_ptr,
+    b_scale_ptr,
+    offs_a_scale,
+    offs_b_scale,
+    b_scale_scalar_off,
+    stride_ascale_k,
+    stride_bscale_k,
+    off_am,
+    off_bn,
+    NUM_K_ITER,
+    BLOCK_SIZE_N: gl.constexpr,
+    BLOCK_SIZE_K: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    TDM_OPS_PER_STAGE: gl.constexpr,
+    SCALAR_B_SCALE: gl.constexpr,
+    EVEN_SPLITS: gl.constexpr,
+    TDM_FUSION: gl.constexpr,
+    num_warps: gl.constexpr,
+    num_ctas: gl.constexpr,
+    cache_modifier: gl.constexpr,
+    wmma_layout: gl.constexpr,
+    dot_a_layout: gl.constexpr,
+    dot_b_layout: gl.constexpr,
+):
+    """K loop for preshuffled B: the A scales stay in registers, the scales of the next tile
+    load before its TDM copy, and one a_scale x b_scale tile scales each WMMA."""
+    a_scale_base = a_scale_ptr
+    b_scale_base = b_scale_ptr
+    a_scale, b_scale = _load_scales(a_scale_ptr, b_scale_ptr, offs_a_scale, offs_b_scale, b_scale_scalar_off, SCALAR_B_SCALE, True, cache_modifier)  # fmt: skip
+    num_loads = 0
+    num_computes = 0
+    for _ in gl.static_range(NUM_BUFFERS - 1):
+        _issue_tile_loads(a_desc, b_desc, smem_a, smem_b, num_loads, off_am, off_bn, BLOCK_SIZE_K, 16, NUM_BUFFERS, num_warps, TDM_FUSION)  # fmt: skip
+        num_loads += 1
+    _wait_tiles((NUM_BUFFERS - 2) * TDM_OPS_PER_STAGE, num_ctas)
+    cur_a, cur_b = _read_tile(smem_a, smem_b, 0, BLOCK_SIZE_N, BLOCK_SIZE_K, True, dot_a_layout, dot_b_layout)  # fmt: skip
+    if SCALAR_B_SCALE:
+        cur_b_scale = b_scale
+    else:
+        smem_b_scale.store(b_scale)
+    cur_a_scale = a_scale
+
+    for _ in range(NUM_K_ITER - (NUM_BUFFERS - 1)):
+        a_scale_ptr += stride_ascale_k
+        b_scale_ptr += stride_bscale_k
+        if not SCALAR_B_SCALE:
+            cur_b_scale = smem_b_scale.load(layout=gl.SliceLayout(0, wmma_layout))
+        acc = _scaled_wmma(acc, zeros, cur_a, cur_b, cur_a_scale, cur_b_scale, SCALAR_B_SCALE, True)  # fmt: skip
+        a_scale, b_scale = _load_scales(a_scale_ptr, b_scale_ptr, offs_a_scale, offs_b_scale, b_scale_scalar_off, SCALAR_B_SCALE, True, cache_modifier)  # fmt: skip
+        _issue_tile_loads(a_desc, b_desc, smem_a, smem_b, num_loads, off_am, off_bn, BLOCK_SIZE_K, 16, NUM_BUFFERS, num_warps, TDM_FUSION)  # fmt: skip
+        _wait_tiles((NUM_BUFFERS - 2) * TDM_OPS_PER_STAGE, num_ctas)
+        num_loads += 1
+        num_computes += 1
+        cur_a, cur_b = _read_tile(smem_a, smem_b, num_computes % NUM_BUFFERS, BLOCK_SIZE_N, BLOCK_SIZE_K, True, dot_a_layout, dot_b_layout)  # fmt: skip
+        if SCALAR_B_SCALE:
+            cur_b_scale = b_scale
+        else:
+            smem_b_scale.store(b_scale)
+        cur_a_scale = a_scale
+
+    # Drain the tiles in flight.
+    for i in gl.static_range(NUM_BUFFERS - 2):
+        if EVEN_SPLITS:
+            a_scale_ptr += stride_ascale_k
+            b_scale_ptr += stride_bscale_k
+            a_ptr, b_ptr = a_scale_ptr, b_scale_ptr
+        else:
+            # A split shorter than the pipeline has no scales past its last group.
+            a_ptr, b_ptr = _clamped_scale_ptrs(a_scale_base, b_scale_base, gl.maximum(NUM_K_ITER - (NUM_BUFFERS - 1), 0) + i + 1, NUM_K_ITER - 1, stride_ascale_k, stride_bscale_k)  # fmt: skip
+        if not SCALAR_B_SCALE:
+            cur_b_scale = smem_b_scale.load(layout=gl.SliceLayout(0, wmma_layout))
+        acc = _scaled_wmma(acc, zeros, cur_a, cur_b, cur_a_scale, cur_b_scale, SCALAR_B_SCALE, True)  # fmt: skip
+        a_scale, b_scale = _load_scales(a_ptr, b_ptr, offs_a_scale, offs_b_scale, b_scale_scalar_off, SCALAR_B_SCALE, True, cache_modifier)  # fmt: skip
+        _wait_tiles((NUM_BUFFERS - 3 - i) * TDM_OPS_PER_STAGE, num_ctas)
+        num_computes += 1
+        cur_a, cur_b = _read_tile(smem_a, smem_b, num_computes % NUM_BUFFERS, BLOCK_SIZE_N, BLOCK_SIZE_K, True, dot_a_layout, dot_b_layout)  # fmt: skip
+        if SCALAR_B_SCALE:
+            cur_b_scale = b_scale
+        else:
+            smem_b_scale.store(b_scale)
+        cur_a_scale = a_scale
+
+    if not SCALAR_B_SCALE:
+        cur_b_scale = smem_b_scale.load(layout=gl.SliceLayout(0, wmma_layout))
+    return _scaled_wmma(acc, zeros, cur_a, cur_b, cur_a_scale, cur_b_scale, SCALAR_B_SCALE, True)  # fmt: skip
+
+
+@gluon.jit
+def _k_loop_plain(
+    acc,
+    zeros,
+    a_desc,
+    b_desc,
+    smem_a,
+    smem_b,
+    smem_a_scale,
+    smem_b_scale,
+    a_scale_ptr,
+    b_scale_ptr,
+    offs_a_scale,
+    offs_b_scale,
+    b_scale_scalar_off,
+    stride_ascale_k,
+    stride_bscale_k,
+    off_am,
+    off_bn,
+    NUM_K_ITER,
+    BLOCK_SIZE_N: gl.constexpr,
+    BLOCK_SIZE_K: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    B_PRESHUFFLED: gl.constexpr,
+    B_K_ELEMS: gl.constexpr,
+    TDM_OPS_PER_STAGE: gl.constexpr,
+    SCALAR_B_SCALE: gl.constexpr,
+    EVEN_SPLITS: gl.constexpr,
+    TDM_FUSION: gl.constexpr,
+    num_warps: gl.constexpr,
+    num_ctas: gl.constexpr,
+    cache_modifier: gl.constexpr,
+    wmma_layout: gl.constexpr,
+    dot_a_layout: gl.constexpr,
+    dot_b_layout: gl.constexpr,
+):
+    """K loop that keeps both scales in LDS: the scales of the next tile load after its LDS
+    read, and each WMMA is scaled by the two broadcast scale vectors. It runs B as (N, K),
+    and preshuffled B in a cluster (B_K_ELEMS, B_PRESHUFFLED give the B layout)."""
+    a_scale_base = a_scale_ptr
+    b_scale_base = b_scale_ptr
+    a_scale, b_scale = _load_scales(a_scale_ptr, b_scale_ptr, offs_a_scale, offs_b_scale, b_scale_scalar_off, SCALAR_B_SCALE, False, cache_modifier)  # fmt: skip
+    num_loads = 0
+    num_computes = 0
+    for _ in gl.static_range(NUM_BUFFERS - 1):
+        _issue_tile_loads(a_desc, b_desc, smem_a, smem_b, num_loads, off_am, off_bn, BLOCK_SIZE_K, B_K_ELEMS, NUM_BUFFERS, num_warps, TDM_FUSION)  # fmt: skip
+        num_loads += 1
+    _wait_tiles((NUM_BUFFERS - 2) * TDM_OPS_PER_STAGE, num_ctas)
+    cur_a, cur_b = _read_tile(smem_a, smem_b, 0, BLOCK_SIZE_N, BLOCK_SIZE_K, B_PRESHUFFLED, dot_a_layout, dot_b_layout)  # fmt: skip
+    smem_a_scale.store(a_scale)
+    if not SCALAR_B_SCALE:
+        smem_b_scale.store(b_scale)
+    cur_b_scale = b_scale
+
+    for _ in range(NUM_K_ITER - (NUM_BUFFERS - 1)):
+        cur_a_scale = smem_a_scale.load(layout=gl.SliceLayout(1, wmma_layout))
+        if not SCALAR_B_SCALE:
+            cur_b_scale = smem_b_scale.load(layout=gl.SliceLayout(0, wmma_layout))
+        acc = _scaled_wmma(acc, zeros, cur_a, cur_b, cur_a_scale, cur_b_scale, SCALAR_B_SCALE, False)  # fmt: skip
+        _issue_tile_loads(a_desc, b_desc, smem_a, smem_b, num_loads, off_am, off_bn, BLOCK_SIZE_K, B_K_ELEMS, NUM_BUFFERS, num_warps, TDM_FUSION)  # fmt: skip
+        _wait_tiles((NUM_BUFFERS - 2) * TDM_OPS_PER_STAGE, num_ctas)
+        num_loads += 1
+        num_computes += 1
+        cur_a, cur_b = _read_tile(smem_a, smem_b, num_computes % NUM_BUFFERS, BLOCK_SIZE_N, BLOCK_SIZE_K, B_PRESHUFFLED, dot_a_layout, dot_b_layout)  # fmt: skip
+        a_scale_ptr += stride_ascale_k
+        b_scale_ptr += stride_bscale_k
+        a_scale, b_scale = _load_scales(a_scale_ptr, b_scale_ptr, offs_a_scale, offs_b_scale, b_scale_scalar_off, SCALAR_B_SCALE, False, cache_modifier)  # fmt: skip
+        smem_a_scale.store(a_scale)
+        if not SCALAR_B_SCALE:
+            smem_b_scale.store(b_scale)
+        cur_b_scale = b_scale
+
+    # Drain the tiles in flight.
+    cur_a_scale = smem_a_scale.load(layout=gl.SliceLayout(1, wmma_layout))
+    if not SCALAR_B_SCALE:
+        cur_b_scale = smem_b_scale.load(layout=gl.SliceLayout(0, wmma_layout))
+    for i in gl.static_range(NUM_BUFFERS - 2):
+        _wait_tiles((NUM_BUFFERS - 3 - i) * TDM_OPS_PER_STAGE, num_ctas)
+        if EVEN_SPLITS:
+            a_scale_ptr += stride_ascale_k
+            b_scale_ptr += stride_bscale_k
+            a_ptr, b_ptr = a_scale_ptr, b_scale_ptr
+        else:
+            # A split shorter than the pipeline has no scales past its last group.
+            a_ptr, b_ptr = _clamped_scale_ptrs(a_scale_base, b_scale_base, gl.maximum(NUM_K_ITER - (NUM_BUFFERS - 1), 0) + i + 1, NUM_K_ITER - 1, stride_ascale_k, stride_bscale_k)  # fmt: skip
+        a_scale, b_scale = _load_scales(a_ptr, b_ptr, offs_a_scale, offs_b_scale, b_scale_scalar_off, SCALAR_B_SCALE, False, cache_modifier)  # fmt: skip
+        next_a, next_b = _read_tile(smem_a, smem_b, (num_computes + 1) % NUM_BUFFERS, BLOCK_SIZE_N, BLOCK_SIZE_K, B_PRESHUFFLED, dot_a_layout, dot_b_layout)  # fmt: skip
+        acc = _scaled_wmma(acc, zeros, cur_a, cur_b, cur_a_scale, cur_b_scale, SCALAR_B_SCALE, False)  # fmt: skip
+        cur_a = next_a
+        cur_b = next_b
+        num_computes += 1
+        smem_a_scale.store(a_scale)
+        if not SCALAR_B_SCALE:
+            smem_b_scale.store(b_scale)
+        cur_b_scale = b_scale
+        cur_a_scale = smem_a_scale.load(layout=gl.SliceLayout(1, wmma_layout))
+        if not SCALAR_B_SCALE:
+            cur_b_scale = smem_b_scale.load(layout=gl.SliceLayout(0, wmma_layout))
+
+    return _scaled_wmma(acc, zeros, cur_a, cur_b, cur_a_scale, cur_b_scale, SCALAR_B_SCALE, False)  # fmt: skip
 
 
 @triton.heuristics(
     {
         "EVEN_K": lambda args: args["K"] % args["BLOCK_SIZE_K"] == 0,
-        # "GRID_MN": lambda args: triton.cdiv(args["M"], args["BLOCK_SIZE_M"])
-        # * triton.cdiv(args["N"], args["BLOCK_SIZE_N"]),
     }
 )
-@gluon.jit(repr=_gemm_a8w8_blockscale_bandwidth_bound_repr)
-def _gemm_a8w8_blockscale_bandwidth_bound_kernel(
-    # Pointers to matrices
+@gluon.jit(repr=_gemm_a8w8_blockscale_repr)
+def gemm_a8w8_blockscale_gfx1250(
     a_ptr,
     b_ptr,
     c_ptr,
     a_scale_ptr,
     b_scale_ptr,
-    # Matrix dimensions
     M,
     N,
     K,
-    # The stride variables represent how much to increase the ptr by when
-    # moving by 1 element in a particular dimension. E.g. `stride_am` is
-    # how much to increase `a_ptr` by to get the element one row down
-    # (A has M rows).
     stride_am,
     stride_ak,
-    stride_bk,
     stride_bn,
+    stride_bk,
     stride_ck,
     stride_cm,
     stride_cn,
     stride_ascale_m,
     stride_ascale_k,
-    stride_bscale_k,
     stride_bscale_n,
-    # Meta-parameters
+    stride_bscale_k,
+    B_PRESHUFFLED: gl.constexpr,
     GROUP_K: gl.constexpr,
     GROUP_N: gl.constexpr,
     BLOCK_SIZE_M: gl.constexpr,
@@ -81,84 +419,97 @@ def _gemm_a8w8_blockscale_bandwidth_bound_kernel(
     NUM_KSPLIT: gl.constexpr,
     SPLITK_BLOCK_SIZE: gl.constexpr,
     EVEN_K: gl.constexpr,
-    # GRID_MN: gl.constexpr,
+    EVEN_SPLITS: gl.constexpr,
     num_warps: gl.constexpr,
     warp_bases: gl.constexpr,
     cache_modifier: gl.constexpr,
     NUM_BUFFERS: gl.constexpr,
+    num_ctas: gl.constexpr,
+    TDM_FUSION: gl.constexpr,
+    REGISTER_STORE: gl.constexpr,
+    B2B_WMMA: gl.constexpr,
+    coalesced_store_layout: gl.constexpr,
 ):
+    """FP8 x FP8 GEMM with block scales: C = (A * a_scale) @ (B * b_scale).T.
+
+    A is (M, K). B is (N, K), or with B_PRESHUFFLED preshuffled on the host into
+    (N // 16, K * 16). a_scale has one value per row and GROUP_K elements of K;
+    b_scale one per GROUP_N x GROUP_K block. A K tile is one scale group
+    (BLOCK_SIZE_K == GROUP_K), so each WMMA result is scaled before it is added.
+    Each B layout has its own K-loop schedule of the scales: _k_loop_preshuffled for
+    preshuffled B in one CTA, _k_loop_plain otherwise.
+
+    BLOCK_SIZE_M x BLOCK_SIZE_N is the tile of a cluster of num_ctas CTAs. TDM streams
+    the K tiles NUM_BUFFERS - 1 deep. With split-K, c_ptr is the fp32 (NUM_KSPLIT, M, N)
+    slab of the partial tiles. EVEN_SPLITS: every split has SPLITK_BLOCK_SIZE elements of K
+    (the host knows K); else the last split is shorter.
     """
-    Note: this is Triton jited function and not meant to be called directly. Call gemm_a8w8_blockscale function
-    below
+    CTAS_M: gl.constexpr = cluster_shape(num_ctas, BLOCK_SIZE_M, BLOCK_SIZE_N)[0]
+    CTAS_N: gl.constexpr = num_ctas // CTAS_M
+    # One element of K is 16 bytes along a preshuffled B row.
+    B_K_ELEMS: gl.constexpr = 16 if B_PRESHUFFLED else 1
+    # async_wait counts TDM ops in flight: two copies per stage, or one fused op.
+    TDM_OPS_PER_STAGE: gl.constexpr = 1 if TDM_FUSION else 2
+    # When one scale group covers the whole tile, all columns share one B scale.
+    SCALAR_B_SCALE: gl.constexpr = (GROUP_N >= BLOCK_SIZE_N) and (
+        GROUP_K >= BLOCK_SIZE_K
+    )
 
-    Computes the 8 bit matmul C = A x B using the block-scale quantization approach, with block shape assumed to be the same as BLOCK_SIZE_N/K.
+    gl.static_assert(NUM_BUFFERS >= 2)
+    gl.static_assert(BLOCK_SIZE_K == GROUP_K)
+    gl.static_assert(REGISTER_STORE >= 0 and REGISTER_STORE <= 2)
+    gl.static_assert(REGISTER_STORE != 2 or num_ctas == 1)
 
-    Key parameters:
-    - A: Matrix A with shape (M, K).
-    - B: Matrix B with shape (K, N).
-    - C: Matrix C with shape (M, N) or (NUM_KSPLIT, M, N) when split-K.
-    - A_scale: Scale tensor for A with shape (M, *scale_k).
-    - B_scale: Scale tensor for B with shape (*scale_k, **scale_n).
+    if B2B_WMMA:
+        enable_b2b_wmma()
 
-    *scale_k = (K + GROUP_K - 1) // GROUP_K
-    **scale_n = (N + GROUP_N - 1) // GROUP_N
-    """
-
-    # program setup — split-K decomposition
+    # ---- program -> (output tile, K split) ----
     pid_unified = gl.program_id(axis=0)
     num_pid_m = gl.cdiv(M, BLOCK_SIZE_M)
     num_pid_n = gl.cdiv(N, BLOCK_SIZE_N)
     GRID_MN = num_pid_m * num_pid_n
     pid_k = pid_unified // GRID_MN
     pid = pid_unified % GRID_MN
-
     if NUM_KSPLIT == 1:
         pid_m, pid_n = pid_grid(pid, num_pid_m, num_pid_n, GROUP_SIZE_M=GROUP_SIZE_M)
     else:
         pid_m = pid // num_pid_n
         pid_n = pid % num_pid_n
 
-    # K-split range for this partition
     k_split_offset = pid_k * SPLITK_BLOCK_SIZE
     K_local = K - k_split_offset
     if NUM_KSPLIT > 1:
-        K_local = SPLITK_BLOCK_SIZE
+        if EVEN_SPLITS:
+            K_local = SPLITK_BLOCK_SIZE
+        else:
+            # The last split is shorter than SPLITK_BLOCK_SIZE.
+            K_local = gl.minimum(K_local, SPLITK_BLOCK_SIZE)
+    NUM_K_ITER = gl.cdiv(K_local, BLOCK_SIZE_K)
 
-    # acc layout
-    wmma_layout: gl.constexpr = gl.amd.AMDWMMALayout(
-        3, True, warp_bases, [], [16, 16, 128]
-    )
-
-    # TDM Shared Layouts
-    tdm_shared_a: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[BLOCK_SIZE_K, 8]], [BLOCK_SIZE_M, BLOCK_SIZE_K], [1, 0]
-    )
-    tdm_shared_b: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[BLOCK_SIZE_K, 8]], [BLOCK_SIZE_N, BLOCK_SIZE_K], [1, 0]
-    )
-
-    shared_a_scale: gl.constexpr = gl.SwizzledSharedLayout(
-        vec=16, per_phase=2, max_phase=8, order=[0]
-    )
-    shared_b_scale: gl.constexpr = gl.SwizzledSharedLayout(
-        vec=16, per_phase=2, max_phase=8, order=[0]
-    )
+    # ---- layouts. The CGA bases are [] for one CTA. ----
+    cga_c: gl.constexpr = cga_bases(CTAS_M, CTAS_N)
+    CGA_A: gl.constexpr = cga_drop_k(cga_c, 0)  # A is (M, K)
+    CGA_B_NK: gl.constexpr = cga_swap(cga_drop_k(cga_c, 1))  # B is stored N-major
+    wmma_layout: gl.constexpr = make_wmma_layout(warp_bases, cga_c)
     dot_a_layout: gl.constexpr = gl.DotOperandLayout(
         operand_index=0, parent=wmma_layout, k_width=8
     )
     dot_b_layout: gl.constexpr = gl.DotOperandLayout(
         operand_index=1, parent=wmma_layout, k_width=8
     )
-
-    # scales shared mem and offsets -- offsets in wmma layout to match tdm
-    smem_scale_a = gl.allocate_shared_memory(
-        gl.float32, [BLOCK_SIZE_M], layout=shared_a_scale
+    tdm_shared_a: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+        [[BLOCK_SIZE_K, 8]], [BLOCK_SIZE_M, BLOCK_SIZE_K], [1, 0], CGA_A
     )
+    if B_PRESHUFFLED:
+        tdm_shared_b: gl.constexpr = gl.SwizzledSharedLayout(
+            vec=1, per_phase=1, max_phase=1, order=[1, 0], cga_layout=CGA_B_NK
+        )
+    else:
+        tdm_shared_b: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+            [[BLOCK_SIZE_K, 8]], [BLOCK_SIZE_N, BLOCK_SIZE_K], [1, 0], CGA_B_NK
+        )
 
-    smem_scale_b = gl.allocate_shared_memory(
-        gl.float32, [BLOCK_SIZE_N], layout=shared_b_scale
-    )
-
+    # ---- scale addressing: one scale per row of A, one per GROUP_N columns of B ----
     offs_am = (
         pid_m * BLOCK_SIZE_M
         + gl.arange(0, BLOCK_SIZE_M, layout=gl.SliceLayout(1, wmma_layout))
@@ -167,30 +518,15 @@ def _gemm_a8w8_blockscale_bandwidth_bound_kernel(
         pid_n * BLOCK_SIZE_N
         + gl.arange(0, BLOCK_SIZE_N, layout=gl.SliceLayout(0, wmma_layout))
     ) % N
-
     offs_a_scale = offs_am * stride_ascale_m
-
-    offs_b_scale_n = offs_bn // GROUP_N
-    offs_b_scale = offs_b_scale_n * stride_bscale_n
-    # Fast path: when a single scale group spans the whole tile in both N and K,
-    # every column shares one b_scale, so load it with a single scalar global
-    # load (folded into the a-scale at the multiply) instead of a BLOCK_SIZE_N
-    # vector load of identical values.
-    SCALAR_B_SCALE: gl.constexpr = (GROUP_N >= BLOCK_SIZE_N) and (
-        GROUP_K >= BLOCK_SIZE_K
-    )
+    offs_b_scale = (offs_bn // GROUP_N) * stride_bscale_n
     b_scale_scalar_off = ((pid_n * BLOCK_SIZE_N) // GROUP_N) * stride_bscale_n
+    a_scale_ptr += (k_split_offset // GROUP_K) * stride_ascale_k
+    b_scale_ptr += (k_split_offset // GROUP_K) * stride_bscale_k
 
-    # Offset scale pointers to this split-K partition
-    k_scale_offset = k_split_offset // GROUP_K
-    a_scale_ptr += k_scale_offset * stride_ascale_k
-    b_scale_ptr += k_scale_offset * stride_bscale_k
-
-    # tdm offsets
-    off_am_tdm = pid_m * BLOCK_SIZE_M
-    off_bm_tdm = pid_n * BLOCK_SIZE_N
-
-    # TDM tensor descriptors — offset base pointers by k_split_offset
+    # ---- TDM descriptors and LDS ----
+    off_am = pid_m * BLOCK_SIZE_M
+    off_bn = pid_n * (BLOCK_SIZE_N // B_K_ELEMS)
     a_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
         base=a_ptr + k_split_offset * stride_ak,
         shape=(M, K_local),
@@ -199,1600 +535,47 @@ def _gemm_a8w8_blockscale_bandwidth_bound_kernel(
         layout=tdm_shared_a,
     )
     b_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-        base=b_ptr + k_split_offset * stride_bk,
-        shape=(N, K_local),
+        base=b_ptr + k_split_offset * B_K_ELEMS * stride_bk,
+        shape=(gl.cdiv(N, B_K_ELEMS), K_local * B_K_ELEMS),
         strides=(stride_bn, stride_bk),
-        block_shape=(BLOCK_SIZE_N, BLOCK_SIZE_K),
+        block_shape=(BLOCK_SIZE_N // B_K_ELEMS, BLOCK_SIZE_K * B_K_ELEMS),
         layout=tdm_shared_b,
     )
-    tdm_smem_a = gl.allocate_shared_memory(
+    smem_a = gl.allocate_shared_memory(
         a_desc.dtype, shape=[NUM_BUFFERS] + a_desc.block_shape, layout=tdm_shared_a
     )
-    tdm_smem_b = gl.allocate_shared_memory(
+    smem_b = gl.allocate_shared_memory(
         b_desc.dtype, shape=[NUM_BUFFERS] + b_desc.block_shape, layout=tdm_shared_b
     )
-
-    # loads/computes indexes/counters
-    num_loads = 0
-    num_computes = 0
-
-    # acc setup
-    acc_dtype = gl.float32 if c_ptr.type.element_ty != gl.int8 else gl.int32
-    acc = gl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=acc_dtype, layout=wmma_layout)
-    zeros = gl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=acc_dtype, layout=wmma_layout)
-
-    # ------------ Prologue ---------------
-
-    # load scales
-    a_scale = gl.amd.cdna4.buffer_load(
-        ptr=a_scale_ptr,
-        offsets=offs_a_scale,
-        cache=cache_modifier,
+    # Scale vectors in LDS: the store waits for their load off the WMMA path.
+    shared_scale_m: gl.constexpr = gl.SwizzledSharedLayout(
+        vec=16, per_phase=2, max_phase=8, order=[0], cga_layout=cga_slice(cga_c, 0)
     )
-    if SCALAR_B_SCALE:
-        b_scale = gl.load(
-            b_scale_ptr + b_scale_scalar_off, cache_modifier=cache_modifier
-        )
-    else:
-        b_scale = gl.amd.cdna4.buffer_load(
-            ptr=b_scale_ptr, offsets=offs_b_scale, cache=cache_modifier
-        )
-
-    # TDM prologue
-    for _ in gl.static_range(NUM_BUFFERS - 1):
-        gl.amd.gfx1250.tdm.async_load(
-            a_desc,
-            [off_am_tdm, num_loads * BLOCK_SIZE_K],
-            tdm_smem_a.index(num_loads % NUM_BUFFERS),
-        )
-        gl.amd.gfx1250.tdm.async_load(
-            b_desc,
-            [off_bm_tdm, num_loads * BLOCK_SIZE_K],
-            tdm_smem_b.index(num_loads % NUM_BUFFERS),
-        )
-        num_loads += 1
-
-    # wait for the buffers to finish
-    gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 2) * 2)
-
-    cur_a = tdm_smem_a.index(num_computes % NUM_BUFFERS).load(layout=dot_a_layout)
-    cur_b = (
-        tdm_smem_b.index(num_computes % NUM_BUFFERS)
-        .permute((1, 0))
-        .load(layout=dot_b_layout)
+    shared_scale_n: gl.constexpr = gl.SwizzledSharedLayout(
+        vec=16, per_phase=2, max_phase=8, order=[0], cga_layout=cga_slice(cga_c, 1)
     )
-
-    # store scales
-    smem_scale_a.store(a_scale)
+    smem_b_scale = None
     if not SCALAR_B_SCALE:
-        smem_scale_b.store(b_scale)
-    # Scalar case carries b_scale in a register (folded into the a-scale below).
-    cur_b_scale = b_scale
-
-    # setup for loop — iterate over this partition's K tiles
-    k_tiles_count = gl.cdiv(K_local, BLOCK_SIZE_K)
-
-    # ----- Main Loop --------
-
-    for k in range(k_tiles_count - (NUM_BUFFERS - 1)):
-        # Loading a scale and curr A scale
-        cur_a_scale = smem_scale_a.load(layout=gl.SliceLayout(1, wmma_layout))
-        if not SCALAR_B_SCALE:
-            cur_b_scale = smem_scale_b.load(layout=gl.SliceLayout(0, wmma_layout))
-
-        # wmma
-        res = gl.amd.gfx1250.wmma(cur_a, cur_b, zeros)
-        if SCALAR_B_SCALE:
-            acc += res * cur_a_scale[:, None] * cur_b_scale
-        else:
-            acc += res * cur_a_scale[:, None] * cur_b_scale[None, :]
-        # load into tdm
-        gl.amd.gfx1250.tdm.async_load(
-            a_desc,
-            [off_am_tdm, num_loads * BLOCK_SIZE_K],
-            tdm_smem_a.index(num_loads % NUM_BUFFERS),
-            pred=1,
+        smem_b_scale = gl.allocate_shared_memory(
+            gl.float32, [BLOCK_SIZE_N], layout=shared_scale_n
         )
-        gl.amd.gfx1250.tdm.async_load(
-            b_desc,
-            [off_bm_tdm, num_loads * BLOCK_SIZE_K],
-            tdm_smem_b.index(num_loads % NUM_BUFFERS),
-            pred=1,
-        )
-
-        # wait for loads before proceeding
-        gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 2) * 2)
-        num_loads += 1
-
-        next_a = tdm_smem_a.index((num_computes + 1) % NUM_BUFFERS).load(
-            layout=dot_a_layout
-        )
-        next_b = (
-            tdm_smem_b.index((num_computes + 1) % NUM_BUFFERS)
-            .permute((1, 0))
-            .load(layout=dot_b_layout)
-        )
-
-        # scales -- ptrs, load from global
-        a_scale_ptr += stride_ascale_k
-        b_scale_ptr += stride_bscale_k
-        a_scale = gl.amd.cdna4.buffer_load(
-            ptr=a_scale_ptr,
-            offsets=offs_a_scale,
-            cache=cache_modifier,
-        )
-        if SCALAR_B_SCALE:
-            b_scale = gl.load(
-                b_scale_ptr + b_scale_scalar_off, cache_modifier=cache_modifier
-            )
-        else:
-            b_scale = gl.amd.cdna4.buffer_load(
-                ptr=b_scale_ptr, offsets=offs_b_scale, cache=cache_modifier
-            )
-        smem_scale_a.store(a_scale)
-        if not SCALAR_B_SCALE:
-            smem_scale_b.store(b_scale)
-        cur_b_scale = b_scale
-
-        cur_a = next_a
-        cur_b = next_b
-        num_computes += 1
-
-    # ======= Epilogue ========
-
-    # scale from last store
-    cur_a_scale = smem_scale_a.load(layout=gl.SliceLayout(1, wmma_layout))
-    if not SCALAR_B_SCALE:
-        cur_b_scale = smem_scale_b.load(layout=gl.SliceLayout(0, wmma_layout))
-
-    for i in gl.static_range(NUM_BUFFERS - 2):
-        gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 3 - i) * 2)
-        a_scale_ptr += stride_ascale_k
-        b_scale_ptr += stride_bscale_k
-        a_scale = gl.amd.cdna4.buffer_load(
-            ptr=a_scale_ptr,
-            offsets=offs_a_scale,
-            cache=cache_modifier,
-        )
-        if SCALAR_B_SCALE:
-            b_scale = gl.load(
-                b_scale_ptr + b_scale_scalar_off, cache_modifier=cache_modifier
-            )
-        else:
-            b_scale = gl.amd.cdna4.buffer_load(
-                ptr=b_scale_ptr, offsets=offs_b_scale, cache=cache_modifier
-            )
-
-        next_a = tdm_smem_a.index((num_computes + 1) % NUM_BUFFERS).load(
-            layout=dot_a_layout
-        )
-        next_b = (
-            tdm_smem_b.index((num_computes + 1) % NUM_BUFFERS)
-            .permute((1, 0))
-            .load(layout=dot_b_layout)
-        )
-        # wmma
-        res = gl.amd.gfx1250.wmma(cur_a, cur_b, zeros)
-        if SCALAR_B_SCALE:
-            acc += res * cur_a_scale[:, None] * cur_b_scale
-        else:
-            acc += res * cur_a_scale[:, None] * cur_b_scale[None, :]
-        cur_a = next_a
-        cur_b = next_b
-        num_computes += 1
-
-        # scale store in smem and load for next iteration
-        smem_scale_a.store(a_scale)
-        if not SCALAR_B_SCALE:
-            smem_scale_b.store(b_scale)
-        cur_b_scale = b_scale
-
-        cur_a_scale = smem_scale_a.load(layout=gl.SliceLayout(1, wmma_layout))
-        if not SCALAR_B_SCALE:
-            cur_b_scale = smem_scale_b.load(layout=gl.SliceLayout(0, wmma_layout))
-
-    # wmma remaining tile
-    res = gl.amd.gfx1250.wmma(cur_a, cur_b, zeros)
-    if SCALAR_B_SCALE:
-        acc += res * cur_a_scale[:, None] * cur_b_scale
-    else:
-        acc += res * cur_a_scale[:, None] * cur_b_scale[None, :]
-
-    # Store — offset c_ptr by pid_k * stride_ck for split-K
-    tdm_shared_c: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[BLOCK_SIZE_N, 8]], [BLOCK_SIZE_M, BLOCK_SIZE_N], [1, 0]
-    )
-    tdm_smem_c = gl.allocate_shared_memory(
-        c_ptr.type.element_ty,
-        shape=[BLOCK_SIZE_M, BLOCK_SIZE_N],
-        layout=tdm_shared_c,
-    )
-    tdm_smem_c.store(acc.to(c_ptr.type.element_ty))
-
-    # wait for all wavefronts before write
-    gl.barrier()
-
-    c_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-        base=c_ptr + pid_k * stride_ck,
-        shape=(M, N),
-        strides=(stride_cm, stride_cn),
-        block_shape=(BLOCK_SIZE_M, BLOCK_SIZE_N),
-        layout=tdm_shared_c,
-    )
-    gl.amd.gfx1250.tdm.async_store(
-        c_desc, [pid_m * BLOCK_SIZE_M, pid_n * BLOCK_SIZE_N], tdm_smem_c
-    )
-    gl.amd.gfx1250.tdm.async_wait(0)
-
-
-@triton.heuristics(
-    {
-        "EVEN_K": lambda args: args["K"] % args["BLOCK_SIZE_K"] == 0,
-        # "GRID_MN": lambda args: triton.cdiv(args["M"], args["BLOCK_SIZE_M"])
-        # * triton.cdiv(args["N"], args["BLOCK_SIZE_N"]),
-    }
-)
-@gluon.jit(repr=_gemm_a8w8_blockscale_compute_bound_repr)
-def _gemm_a8w8_blockscale_compute_bound_kernel(
-    # Pointers to matrices
-    a_ptr,
-    b_ptr,
-    c_ptr,
-    a_scale_ptr,
-    b_scale_ptr,
-    # Matrix dimensions
-    M,
-    N,
-    K,
-    # The stride variables represent how much to increase the ptr by when
-    # moving by 1 element in a particular dimension. E.g. `stride_am` is
-    # how much to increase `a_ptr` by to get the element one row down
-    # (A has M rows).
-    stride_am,
-    stride_ak,
-    stride_bk,
-    stride_bn,
-    stride_ck,
-    stride_cm,
-    stride_cn,
-    stride_ascale_m,
-    stride_ascale_k,
-    stride_bscale_k,
-    stride_bscale_n,
-    # Meta-parameters
-    GROUP_K: gl.constexpr,
-    GROUP_N: gl.constexpr,
-    BLOCK_SIZE_M: gl.constexpr,
-    BLOCK_SIZE_N: gl.constexpr,
-    BLOCK_SIZE_K: gl.constexpr,
-    GROUP_SIZE_M: gl.constexpr,
-    NUM_KSPLIT: gl.constexpr,
-    SPLITK_BLOCK_SIZE: gl.constexpr,
-    EVEN_K: gl.constexpr,
-    # GRID_MN: gl.constexpr,
-    num_warps: gl.constexpr,
-    warp_bases: gl.constexpr,
-    cache_modifier: gl.constexpr,
-    NUM_BUFFERS: gl.constexpr,
-):
-    """
-    this is currently a copy of the bandwidth_bound kernel
-    """
-
-    # program setup — split-K decomposition
-    pid_unified = gl.program_id(axis=0)
-    num_pid_m = gl.cdiv(M, BLOCK_SIZE_M)
-    num_pid_n = gl.cdiv(N, BLOCK_SIZE_N)
-    GRID_MN = num_pid_m * num_pid_n
-    pid_k = pid_unified // GRID_MN
-    pid = pid_unified % GRID_MN
-
-    if NUM_KSPLIT == 1:
-        pid_m, pid_n = pid_grid(pid, num_pid_m, num_pid_n, GROUP_SIZE_M=GROUP_SIZE_M)
-    else:
-        pid_m = pid // num_pid_n
-        pid_n = pid % num_pid_n
-
-    k_split_offset = pid_k * SPLITK_BLOCK_SIZE
-    K_local = K - k_split_offset
-    if NUM_KSPLIT > 1:
-        K_local = SPLITK_BLOCK_SIZE
-
-    # acc layout
-    wmma_layout: gl.constexpr = gl.amd.AMDWMMALayout(
-        3, True, warp_bases, [], [16, 16, 128]
-    )
-
-    # TDM Shared Layouts
-    tdm_shared_a: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[BLOCK_SIZE_K, 8]], [BLOCK_SIZE_M, BLOCK_SIZE_K], [1, 0]
-    )
-    tdm_shared_b: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[BLOCK_SIZE_K, 8]], [BLOCK_SIZE_N, BLOCK_SIZE_K], [1, 0]
-    )
-
-    shared_a_scale: gl.constexpr = gl.SwizzledSharedLayout(
-        vec=16, per_phase=2, max_phase=8, order=[0]
-    )
-    shared_b_scale: gl.constexpr = gl.SwizzledSharedLayout(
-        vec=16, per_phase=2, max_phase=8, order=[0]
-    )
-    dot_a_layout: gl.constexpr = gl.DotOperandLayout(
-        operand_index=0, parent=wmma_layout, k_width=8
-    )
-    dot_b_layout: gl.constexpr = gl.DotOperandLayout(
-        operand_index=1, parent=wmma_layout, k_width=8
-    )
-
-    smem_scale_a = gl.allocate_shared_memory(
-        gl.float32, [BLOCK_SIZE_M], layout=shared_a_scale
-    )
-    smem_scale_b = gl.allocate_shared_memory(
-        gl.float32, [BLOCK_SIZE_N], layout=shared_b_scale
-    )
-
-    offs_am = (
-        pid_m * BLOCK_SIZE_M
-        + gl.arange(0, BLOCK_SIZE_M, layout=gl.SliceLayout(1, wmma_layout))
-    ) % M
-    offs_bn = (
-        pid_n * BLOCK_SIZE_N
-        + gl.arange(0, BLOCK_SIZE_N, layout=gl.SliceLayout(0, wmma_layout))
-    ) % N
-
-    offs_a_scale = offs_am * stride_ascale_m
-    offs_b_scale_n = offs_bn // GROUP_N
-    offs_b_scale = offs_b_scale_n * stride_bscale_n
-    # Fast path: when a single scale group spans the whole tile in both N and K,
-    # every column shares one b_scale, so load it with a single scalar global
-    # load (folded into the a-scale at the multiply) instead of a BLOCK_SIZE_N
-    # vector load of identical values.
-    SCALAR_B_SCALE: gl.constexpr = (GROUP_N >= BLOCK_SIZE_N) and (
-        GROUP_K >= BLOCK_SIZE_K
-    )
-    b_scale_scalar_off = ((pid_n * BLOCK_SIZE_N) // GROUP_N) * stride_bscale_n
-
-    k_scale_offset = k_split_offset // GROUP_K
-    a_scale_ptr += k_scale_offset * stride_ascale_k
-    b_scale_ptr += k_scale_offset * stride_bscale_k
-
-    off_am_tdm = pid_m * BLOCK_SIZE_M
-    off_bm_tdm = pid_n * BLOCK_SIZE_N
-
-    a_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-        base=a_ptr + k_split_offset * stride_ak,
-        shape=(M, K_local),
-        strides=(stride_am, stride_ak),
-        block_shape=(BLOCK_SIZE_M, BLOCK_SIZE_K),
-        layout=tdm_shared_a,
-    )
-    b_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-        base=b_ptr + k_split_offset * stride_bk,
-        shape=(N, K_local),
-        strides=(stride_bn, stride_bk),
-        block_shape=(BLOCK_SIZE_N, BLOCK_SIZE_K),
-        layout=tdm_shared_b,
-    )
-    tdm_smem_a = gl.allocate_shared_memory(
-        a_desc.dtype, shape=[NUM_BUFFERS] + a_desc.block_shape, layout=tdm_shared_a
-    )
-    tdm_smem_b = gl.allocate_shared_memory(
-        b_desc.dtype, shape=[NUM_BUFFERS] + b_desc.block_shape, layout=tdm_shared_b
-    )
-
-    num_loads = 0
-    num_computes = 0
 
     acc_dtype = gl.float32 if c_ptr.type.element_ty != gl.int8 else gl.int32
     acc = gl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=acc_dtype, layout=wmma_layout)
     zeros = gl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=acc_dtype, layout=wmma_layout)
 
-    # ------------ Prologue ---------------
-
-    a_scale = gl.amd.cdna4.buffer_load(
-        ptr=a_scale_ptr,
-        offsets=offs_a_scale,
-        cache=cache_modifier,
-    )
-    if SCALAR_B_SCALE:
-        b_scale = gl.load(
-            b_scale_ptr + b_scale_scalar_off, cache_modifier=cache_modifier
-        )
+    # With a cluster, the preshuffled schedule deadlocks on large grids: both B layouts
+    # then take the plain schedule.
+    if B_PRESHUFFLED and num_ctas == 1:
+        acc = _k_loop_preshuffled(acc, zeros, a_desc, b_desc, smem_a, smem_b, smem_b_scale, a_scale_ptr, b_scale_ptr, offs_a_scale, offs_b_scale, b_scale_scalar_off, stride_ascale_k, stride_bscale_k, off_am, off_bn, NUM_K_ITER, BLOCK_SIZE_N, BLOCK_SIZE_K, NUM_BUFFERS, TDM_OPS_PER_STAGE, SCALAR_B_SCALE, EVEN_SPLITS, TDM_FUSION, num_warps, num_ctas, cache_modifier, wmma_layout, dot_a_layout, dot_b_layout)  # fmt: skip
     else:
-        b_scale = gl.amd.cdna4.buffer_load(
-            ptr=b_scale_ptr, offsets=offs_b_scale, cache=cache_modifier
+        smem_a_scale = gl.allocate_shared_memory(
+            gl.float32, [BLOCK_SIZE_M], layout=shared_scale_m
         )
+        acc = _k_loop_plain(acc, zeros, a_desc, b_desc, smem_a, smem_b, smem_a_scale, smem_b_scale, a_scale_ptr, b_scale_ptr, offs_a_scale, offs_b_scale, b_scale_scalar_off, stride_ascale_k, stride_bscale_k, off_am, off_bn, NUM_K_ITER, BLOCK_SIZE_N, BLOCK_SIZE_K, NUM_BUFFERS, B_PRESHUFFLED, B_K_ELEMS, TDM_OPS_PER_STAGE, SCALAR_B_SCALE, EVEN_SPLITS, TDM_FUSION, num_warps, num_ctas, cache_modifier, wmma_layout, dot_a_layout, dot_b_layout)  # fmt: skip
 
-    for _ in gl.static_range(NUM_BUFFERS - 1):
-        gl.amd.gfx1250.tdm.async_load(
-            a_desc,
-            [off_am_tdm, num_loads * BLOCK_SIZE_K],
-            tdm_smem_a.index(num_loads % NUM_BUFFERS),
-        )
-        gl.amd.gfx1250.tdm.async_load(
-            b_desc,
-            [off_bm_tdm, num_loads * BLOCK_SIZE_K],
-            tdm_smem_b.index(num_loads % NUM_BUFFERS),
-        )
-        num_loads += 1
-
-    gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 2) * 2)
-
-    cur_a = tdm_smem_a.index(num_computes % NUM_BUFFERS).load(layout=dot_a_layout)
-    cur_b = (
-        tdm_smem_b.index(num_computes % NUM_BUFFERS)
-        .permute((1, 0))
-        .load(layout=dot_b_layout)
-    )
-
-    smem_scale_a.store(a_scale)
-    if not SCALAR_B_SCALE:
-        smem_scale_b.store(b_scale)
-    # Scalar case carries b_scale in a register (folded into the a-scale below).
-    cur_b_scale = b_scale
-
-    k_tiles_count = gl.cdiv(K_local, BLOCK_SIZE_K)
-
-    # ----- Main Loop --------
-
-    for k in range(k_tiles_count - (NUM_BUFFERS - 1)):
-        cur_a_scale = smem_scale_a.load(layout=gl.SliceLayout(1, wmma_layout))
-        if not SCALAR_B_SCALE:
-            cur_b_scale = smem_scale_b.load(layout=gl.SliceLayout(0, wmma_layout))
-
-        res = gl.amd.gfx1250.wmma(cur_a, cur_b, zeros)
-        if SCALAR_B_SCALE:
-            acc += res * cur_a_scale[:, None] * cur_b_scale
-        else:
-            acc += res * cur_a_scale[:, None] * cur_b_scale[None, :]
-
-        gl.amd.gfx1250.tdm.async_load(
-            a_desc,
-            [off_am_tdm, num_loads * BLOCK_SIZE_K],
-            tdm_smem_a.index(num_loads % NUM_BUFFERS),
-            pred=1,
-        )
-        gl.amd.gfx1250.tdm.async_load(
-            b_desc,
-            [off_bm_tdm, num_loads * BLOCK_SIZE_K],
-            tdm_smem_b.index(num_loads % NUM_BUFFERS),
-            pred=1,
-        )
-
-        gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 2) * 2)
-        num_loads += 1
-
-        next_a = tdm_smem_a.index((num_computes + 1) % NUM_BUFFERS).load(
-            layout=dot_a_layout
-        )
-        next_b = (
-            tdm_smem_b.index((num_computes + 1) % NUM_BUFFERS)
-            .permute((1, 0))
-            .load(layout=dot_b_layout)
-        )
-
-        a_scale_ptr += stride_ascale_k
-        b_scale_ptr += stride_bscale_k
-        a_scale = gl.amd.cdna4.buffer_load(
-            ptr=a_scale_ptr,
-            offsets=offs_a_scale,
-            cache=cache_modifier,
-        )
-        if SCALAR_B_SCALE:
-            b_scale = gl.load(
-                b_scale_ptr + b_scale_scalar_off, cache_modifier=cache_modifier
-            )
-        else:
-            b_scale = gl.amd.cdna4.buffer_load(
-                ptr=b_scale_ptr, offsets=offs_b_scale, cache=cache_modifier
-            )
-        smem_scale_a.store(a_scale)
-        if not SCALAR_B_SCALE:
-            smem_scale_b.store(b_scale)
-        cur_b_scale = b_scale
-
-        cur_a = next_a
-        cur_b = next_b
-        num_computes += 1
-
-    # ======= Epilogue ========
-
-    cur_a_scale = smem_scale_a.load(layout=gl.SliceLayout(1, wmma_layout))
-    if not SCALAR_B_SCALE:
-        cur_b_scale = smem_scale_b.load(layout=gl.SliceLayout(0, wmma_layout))
-
-    for i in gl.static_range(NUM_BUFFERS - 2):
-        gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 3 - i) * 2)
-        a_scale_ptr += stride_ascale_k
-        b_scale_ptr += stride_bscale_k
-        a_scale = gl.amd.cdna4.buffer_load(
-            ptr=a_scale_ptr,
-            offsets=offs_a_scale,
-            cache=cache_modifier,
-        )
-        if SCALAR_B_SCALE:
-            b_scale = gl.load(
-                b_scale_ptr + b_scale_scalar_off, cache_modifier=cache_modifier
-            )
-        else:
-            b_scale = gl.amd.cdna4.buffer_load(
-                ptr=b_scale_ptr, offsets=offs_b_scale, cache=cache_modifier
-            )
-
-        next_a = tdm_smem_a.index((num_computes + 1) % NUM_BUFFERS).load(
-            layout=dot_a_layout
-        )
-        next_b = (
-            tdm_smem_b.index((num_computes + 1) % NUM_BUFFERS)
-            .permute((1, 0))
-            .load(layout=dot_b_layout)
-        )
-
-        res = gl.amd.gfx1250.wmma(cur_a, cur_b, zeros)
-        if SCALAR_B_SCALE:
-            acc += res * cur_a_scale[:, None] * cur_b_scale
-        else:
-            acc += res * cur_a_scale[:, None] * cur_b_scale[None, :]
-        cur_a = next_a
-        cur_b = next_b
-        num_computes += 1
-
-        smem_scale_a.store(a_scale)
-        if not SCALAR_B_SCALE:
-            smem_scale_b.store(b_scale)
-        cur_b_scale = b_scale
-
-        cur_a_scale = smem_scale_a.load(layout=gl.SliceLayout(1, wmma_layout))
-        if not SCALAR_B_SCALE:
-            cur_b_scale = smem_scale_b.load(layout=gl.SliceLayout(0, wmma_layout))
-
-    # wmma remaining tile
-    res = gl.amd.gfx1250.wmma(cur_a, cur_b, zeros)
-    if SCALAR_B_SCALE:
-        acc += res * cur_a_scale[:, None] * cur_b_scale
-    else:
-        acc += res * cur_a_scale[:, None] * cur_b_scale[None, :]
-
-    # Store — offset c_ptr by pid_k * stride_ck for split-K
+    # The padding interval of the TDM store is the row of the per-CTA tile.
     tdm_shared_c: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[BLOCK_SIZE_N, 8]], [BLOCK_SIZE_M, BLOCK_SIZE_N], [1, 0]
+        [[BLOCK_SIZE_N // CTAS_N, 8]], [BLOCK_SIZE_M, BLOCK_SIZE_N], [1, 0], cga_c
     )
-    tdm_smem_c = gl.allocate_shared_memory(
-        c_ptr.type.element_ty,
-        shape=[BLOCK_SIZE_M, BLOCK_SIZE_N],
-        layout=tdm_shared_c,
-    )
-    tdm_smem_c.store(acc.to(c_ptr.type.element_ty))
-
-    gl.barrier()
-
-    c_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-        base=c_ptr + pid_k * stride_ck,
-        shape=(M, N),
-        strides=(stride_cm, stride_cn),
-        block_shape=(BLOCK_SIZE_M, BLOCK_SIZE_N),
-        layout=tdm_shared_c,
-    )
-    gl.amd.gfx1250.tdm.async_store(
-        c_desc, [pid_m * BLOCK_SIZE_M, pid_n * BLOCK_SIZE_N], tdm_smem_c
-    )
-    gl.amd.gfx1250.tdm.async_wait(0)
-
-
-_PRESHUFFLE_GLUON_REPR_KEYS = [
-    "GROUP_K",
-    "GROUP_N",
-    "BLOCK_SIZE_M",
-    "BLOCK_SIZE_N",
-    "BLOCK_SIZE_K",
-    "GROUP_SIZE_M",
-    "NUM_KSPLIT",
-    "SPLITK_BLOCK_SIZE",
-    "EVEN_K",
-    # "GRID_MN",
-    "num_warps",
-    "cache_modifier",
-    "NUM_BUFFERS",
-]
-
-_gemm_a8w8_blockscale_preshuffle_bandwidth_bound_repr = make_kernel_repr(
-    "_gemm_a8w8_blockscale_preshuffle_gfx1250_bandwidth_bound_kernel",
-    _PRESHUFFLE_GLUON_REPR_KEYS,
-)
-
-
-@triton.heuristics(
-    {
-        "EVEN_K": lambda args: args["K"] % args["BLOCK_SIZE_K"] == 0,
-        # "GRID_MN": lambda args: triton.cdiv(args["M"], args["BLOCK_SIZE_M"])
-        # * triton.cdiv(args["N"], args["BLOCK_SIZE_N"]),
-    }
-)
-@gluon.jit(repr=_gemm_a8w8_blockscale_preshuffle_bandwidth_bound_repr)
-def _gemm_a8w8_blockscale_preshuffle_bandwidth_bound_kernel(
-    # Pointers to matrices
-    a_ptr,
-    b_ptr,
-    c_ptr,
-    a_scale_ptr,
-    b_scale_ptr,
-    # Matrix dimensions
-    M,
-    N,
-    K,
-    stride_am,
-    stride_ak,
-    stride_bn,
-    stride_bk,
-    stride_ck,
-    stride_cm,
-    stride_cn,
-    stride_ascale_m,
-    stride_ascale_k,
-    stride_bscale_k,
-    stride_bscale_n,
-    # Meta-parameters
-    GROUP_K: gl.constexpr,
-    GROUP_N: gl.constexpr,
-    BLOCK_SIZE_M: gl.constexpr,
-    BLOCK_SIZE_N: gl.constexpr,
-    BLOCK_SIZE_K: gl.constexpr,
-    GROUP_SIZE_M: gl.constexpr,
-    NUM_KSPLIT: gl.constexpr,
-    SPLITK_BLOCK_SIZE: gl.constexpr,
-    EVEN_K: gl.constexpr,
-    # GRID_MN: gl.constexpr,
-    num_warps: gl.constexpr,
-    warp_bases: gl.constexpr,
-    cache_modifier: gl.constexpr,
-    NUM_BUFFERS: gl.constexpr,
-    MAYBE_LOOP_UNROLL: gl.constexpr = False,
-):
-    """
-    Gluon gfx1250 kernel for a8w8 blockscale GEMM with preshuffled weights.
-
-    Weight B is preshuffled on the host into shape (N//16, K*16).
-    The kernel unshuffles in shared memory before the WMMA dot.
-
-    A_scale strides are already adjusted by the wrapper for the
-    transposed vs non-transposed case.
-    """
-    # Fast path: when a single scale group spans the whole tile in both N and K,
-    # every column shares one b_scale, so load it with a single scalar global
-    # load (folded into the a-scale at the multiply) instead of a BLOCK_SIZE_N
-    # vector load of identical values.
-    LDS_A_SCALE: gl.constexpr = False
-    SCALAR_B_SCALE: gl.constexpr = (GROUP_N >= BLOCK_SIZE_N) and (
-        GROUP_K >= BLOCK_SIZE_K
-    )
-
-    # Step the A/B TDM descriptors along K with update_tensor_descriptor
-    # (add_offsets) and issue async_load at a fixed [0, 0], instead of passing
-    # absolute [row, num_loads*BLOCK_K] offsets every iteration. The absolute
-    # form forces the 8-SGPR tile descriptor to be rebuilt from VGPRs
-    # (v_readfirstlane) each load; stepping keeps it in SGPRs (s_add), removing
-    # the per-iter scalarization that dominates low-K shapes. The M/N block
-    # offset is baked into the base pointer and the descriptor shape is shrunk
-    # (M - off_am, K_local) so TDM boundary clamping stays correct.
-    # Fully unroll the K loop using a constexpr trip count derived from
-    # SPLITK_BLOCK_SIZE (like the Triton kernel), so per-iter counters/offsets
-    # become compile-time -- removing the rolled-loop overhead and the runtime
-    # descriptor address math (v_readfirstlane) that dominate low-K shapes.
-
-    # program setup — split-K decomposition
-    pid_unified = gl.program_id(axis=0)
-    num_pid_m = gl.cdiv(M, BLOCK_SIZE_M)
-    num_pid_n = gl.cdiv(N, BLOCK_SIZE_N)
-    GRID_MN = num_pid_m * num_pid_n
-    pid_k = pid_unified // GRID_MN
-    pid = pid_unified % GRID_MN
-
-    if NUM_KSPLIT == 1:
-        pid_m, pid_n = pid_grid(pid, num_pid_m, num_pid_n, GROUP_SIZE_M=GROUP_SIZE_M)
-    else:
-        pid_m = pid // num_pid_n
-        pid_n = pid % num_pid_n
-
-    k_split_offset = pid_k * SPLITK_BLOCK_SIZE
-    K_local = K - k_split_offset
-    if NUM_KSPLIT > 1:
-        K_local = SPLITK_BLOCK_SIZE
-
-    # Descriptor stepping (update_tensor_descriptor + fixed [0,0] async_load) vs
-    # absolute [row, k*BK] offsets. Toggle for testing.
-    USE_DESC_STEP: gl.constexpr = False
-
-    if MAYBE_LOOP_UNROLL:
-        LOOP_UNROLL: gl.constexpr = (
-            (SPLITK_BLOCK_SIZE + BLOCK_SIZE_K - 1) // BLOCK_SIZE_K
-        ) < 32
-    else:
-        LOOP_UNROLL: gl.constexpr = False
-    if LOOP_UNROLL:
-        NUM_K_ITER: gl.constexpr = (
-            SPLITK_BLOCK_SIZE + BLOCK_SIZE_K - 1
-        ) // BLOCK_SIZE_K
-    else:
-        NUM_K_ITER = gl.cdiv(K_local, BLOCK_SIZE_K)
-
-    # acc layout
-    wmma_layout: gl.constexpr = gl.amd.AMDWMMALayout(
-        3, True, warp_bases, [], [16, 16, 128]
-    )
-
-    # Shared memory layouts
-    tdm_shared_a: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[BLOCK_SIZE_K, 8]], [BLOCK_SIZE_M, BLOCK_SIZE_K], [1, 0]
-    )
-    tdm_shared_b: gl.constexpr = gl.SwizzledSharedLayout(
-        vec=1, per_phase=1, max_phase=1, order=[1, 0]
-    )
-
-    shared_a_scale: gl.constexpr = gl.SwizzledSharedLayout(
-        vec=16, per_phase=2, max_phase=8, order=[0]
-    )
-    shared_b_scale: gl.constexpr = gl.SwizzledSharedLayout(
-        vec=16, per_phase=2, max_phase=8, order=[0]
-    )
-
-    dot_a_layout: gl.constexpr = gl.DotOperandLayout(
-        operand_index=0, parent=wmma_layout, k_width=8
-    )
-    dot_b_layout: gl.constexpr = gl.DotOperandLayout(
-        operand_index=1, parent=wmma_layout, k_width=8
-    )
-
-    if LDS_A_SCALE:
-        smem_scale_a = gl.allocate_shared_memory(
-            gl.float32, [BLOCK_SIZE_M], layout=shared_a_scale
-        )
-    if not SCALAR_B_SCALE:
-        smem_scale_b = gl.allocate_shared_memory(
-            gl.float32, [BLOCK_SIZE_N], layout=shared_b_scale
-        )
-
-    offs_am = (
-        pid_m * BLOCK_SIZE_M
-        + gl.arange(0, BLOCK_SIZE_M, layout=gl.SliceLayout(1, wmma_layout))
-    ) % M
-    offs_bn = (
-        pid_n * BLOCK_SIZE_N
-        + gl.arange(0, BLOCK_SIZE_N, layout=gl.SliceLayout(0, wmma_layout))
-    ) % N
-
-    offs_a_scale = offs_am * stride_ascale_m
-    offs_b_scale_n = offs_bn // GROUP_N
-    offs_b_scale = offs_b_scale_n * stride_bscale_n
-
-    b_scale_scalar_off = ((pid_n * BLOCK_SIZE_N) // GROUP_N) * stride_bscale_n
-
-    # Offset scale pointers to this split-K partition
-    k_scale_offset = k_split_offset // GROUP_K
-    a_scale_ptr += k_scale_offset * stride_ascale_k
-    b_scale_ptr += k_scale_offset * stride_bscale_k
-
-    # TDM offsets
-    off_am_tdm = pid_m * BLOCK_SIZE_M
-    off_bn_tdm = pid_n * (BLOCK_SIZE_N // 16)
-
-    # TDM tensor descriptors: bake the (M, N) block offset into the base pointer
-    # and shrink the descriptor shape (M - off_am, K_local) so async_load uses a
-    # fixed [0, 0] and steps along K via update_tensor_descriptor (the boundary
-    # clamp stays correct, and the tile descriptor stays in SGPRs).
-    if USE_DESC_STEP:
-        a_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-            base=a_ptr + k_split_offset * stride_ak + off_am_tdm * stride_am,
-            shape=(M - off_am_tdm, K_local),
-            strides=(stride_am, stride_ak),
-            block_shape=(BLOCK_SIZE_M, BLOCK_SIZE_K),
-            layout=tdm_shared_a,
-        )
-        b_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-            base=b_ptr + k_split_offset * 16 * stride_bk + off_bn_tdm * stride_bn,
-            shape=(gl.cdiv(N, 16) - off_bn_tdm, K_local * 16),
-            strides=(stride_bn, stride_bk),
-            block_shape=(BLOCK_SIZE_N // 16, BLOCK_SIZE_K * 16),
-            layout=tdm_shared_b,
-        )
-    else:
-        a_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-            base=a_ptr + k_split_offset * stride_ak,
-            shape=(M, K_local),
-            strides=(stride_am, stride_ak),
-            block_shape=(BLOCK_SIZE_M, BLOCK_SIZE_K),
-            layout=tdm_shared_a,
-        )
-        b_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-            base=b_ptr + k_split_offset * 16 * stride_bk,
-            shape=(gl.cdiv(N, 16), K_local * 16),
-            strides=(stride_bn, stride_bk),
-            block_shape=(BLOCK_SIZE_N // 16, BLOCK_SIZE_K * 16),
-            layout=tdm_shared_b,
-        )
-
-    tdm_smem_a = gl.allocate_shared_memory(
-        a_desc.dtype,
-        shape=[NUM_BUFFERS, BLOCK_SIZE_M, BLOCK_SIZE_K],
-        layout=tdm_shared_a,
-    )
-    tdm_smem_b = gl.allocate_shared_memory(
-        b_desc.dtype,
-        shape=[NUM_BUFFERS, BLOCK_SIZE_N // 16, BLOCK_SIZE_K * 16],
-        layout=tdm_shared_b,
-    )
-
-    num_loads = 0
-    num_computes = 0
-
-    acc_dtype = gl.float32 if c_ptr.type.element_ty != gl.int8 else gl.int32
-    acc = gl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=acc_dtype, layout=wmma_layout)
-    zeros = gl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=acc_dtype, layout=wmma_layout)
-
-    # ------------ Prologue ---------------
-
-    if SCALAR_B_SCALE:
-        b_scale = gl.load(
-            b_scale_ptr + b_scale_scalar_off, cache_modifier=cache_modifier
-        )
-    else:
-        b_scale = gl.amd.cdna4.buffer_load(
-            ptr=b_scale_ptr, offsets=offs_b_scale, cache=cache_modifier
-        )
-    a_scale = gl.amd.cdna4.buffer_load(
-        ptr=a_scale_ptr,
-        offsets=offs_a_scale,
-        cache=cache_modifier,
-    )
-
-    for _ in gl.static_range(NUM_BUFFERS - 1):
-        if USE_DESC_STEP:
-            if not EVEN_K:
-                # Ragged K: clamp each tile to its own remaining K extent
-                # (add_offsets leaves the bound stale). Full tiles get
-                # remaining >= BLOCK_SIZE_K (no clamp); the last, partial tile
-                # gets clamped so TDM zero-fills past K.
-                a_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-                    a_desc,
-                    set_bounds=[M - off_am_tdm, K_local - num_loads * BLOCK_SIZE_K],
-                )
-                b_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-                    b_desc,
-                    set_bounds=[
-                        gl.cdiv(N, 16) - off_bn_tdm,
-                        K_local * 16 - num_loads * BLOCK_SIZE_K * 16,
-                    ],
-                )
-            gl.amd.gfx1250.tdm.async_load(
-                a_desc, [0, 0], tdm_smem_a.index(num_loads % NUM_BUFFERS)
-            )
-            gl.amd.gfx1250.tdm.async_load(
-                b_desc, [0, 0], tdm_smem_b.index(num_loads % NUM_BUFFERS)
-            )
-            # Advance to the next K tile.
-            a_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-                a_desc, add_offsets=[0, BLOCK_SIZE_K]
-            )
-            b_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-                b_desc, add_offsets=[0, BLOCK_SIZE_K * 16]
-            )
-        else:
-            gl.amd.gfx1250.tdm.async_load(
-                a_desc,
-                [off_am_tdm, num_loads * BLOCK_SIZE_K],
-                tdm_smem_a.index(num_loads % NUM_BUFFERS),
-            )
-            gl.amd.gfx1250.tdm.async_load(
-                b_desc,
-                [off_bn_tdm, num_loads * BLOCK_SIZE_K * 16],
-                tdm_smem_b.index(num_loads % NUM_BUFFERS),
-            )
-        num_loads += 1
-
-    gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 2) * 2)
-
-    cur_a = tdm_smem_a.index(num_computes % NUM_BUFFERS).load(layout=dot_a_layout)
-    cur_b = depreshuffle_b(
-        tdm_smem_b.index(num_computes % NUM_BUFFERS),
-        BLOCK_SIZE_N=BLOCK_SIZE_N,
-        BLOCK_SIZE_K=BLOCK_SIZE_K,
-    ).load(layout=dot_b_layout)
-
-    if not SCALAR_B_SCALE:
-        smem_scale_b.store(b_scale)
-    else:
-        cur_b_scale = b_scale
-    if LDS_A_SCALE:
-        smem_scale_a.store(a_scale)
-    else:
-        cur_a_scale = a_scale
-
-    # ----- Main Loop --------
-
-    for k in (gl.static_range if LOOP_UNROLL else range)(
-        NUM_K_ITER - (NUM_BUFFERS - 1)
-    ):
-        # Advance scales
-        a_scale_ptr += stride_ascale_k
-        b_scale_ptr += stride_bscale_k
-        if not SCALAR_B_SCALE:
-            cur_b_scale = smem_scale_b.load(layout=gl.SliceLayout(0, wmma_layout))
-        if LDS_A_SCALE:
-            cur_a_scale = smem_scale_a.load(layout=gl.SliceLayout(1, wmma_layout))
-
-        if SCALAR_B_SCALE:
-            cur_ab_scale = cur_a_scale[:, None] * cur_b_scale
-        else:
-            cur_ab_scale = cur_a_scale[:, None] * cur_b_scale[None, :]
-
-        res = gl.amd.gfx1250.wmma(cur_a, cur_b, zeros)
-        acc += res * cur_ab_scale
-
-        if SCALAR_B_SCALE:
-            b_scale = gl.load(
-                b_scale_ptr + b_scale_scalar_off, cache_modifier=cache_modifier
-            )
-        else:
-            b_scale = gl.amd.cdna4.buffer_load(
-                ptr=b_scale_ptr, offsets=offs_b_scale, cache=cache_modifier
-            )
-        a_scale = gl.amd.cdna4.buffer_load(
-            ptr=a_scale_ptr,
-            offsets=offs_a_scale,
-            cache=cache_modifier,
-        )
-
-        # TDM load next tile
-        if USE_DESC_STEP:
-            if not EVEN_K:
-                a_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-                    a_desc,
-                    set_bounds=[M - off_am_tdm, K_local - num_loads * BLOCK_SIZE_K],
-                )
-                b_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-                    b_desc,
-                    set_bounds=[
-                        gl.cdiv(N, 16) - off_bn_tdm,
-                        K_local * 16 - num_loads * BLOCK_SIZE_K * 16,
-                    ],
-                )
-            gl.amd.gfx1250.tdm.async_load(
-                a_desc, [0, 0], tdm_smem_a.index(num_loads % NUM_BUFFERS), pred=1
-            )
-            gl.amd.gfx1250.tdm.async_load(
-                b_desc, [0, 0], tdm_smem_b.index(num_loads % NUM_BUFFERS), pred=1
-            )
-            # Advance to the next K tile.
-            a_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-                a_desc, add_offsets=[0, BLOCK_SIZE_K]
-            )
-            b_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-                b_desc, add_offsets=[0, BLOCK_SIZE_K * 16]
-            )
-        else:
-            gl.amd.gfx1250.tdm.async_load(
-                a_desc,
-                [off_am_tdm, num_loads * BLOCK_SIZE_K],
-                tdm_smem_a.index(num_loads % NUM_BUFFERS),
-                pred=1,
-            )
-            gl.amd.gfx1250.tdm.async_load(
-                b_desc,
-                [off_bn_tdm, num_loads * BLOCK_SIZE_K * 16],
-                tdm_smem_b.index(num_loads % NUM_BUFFERS),
-                pred=1,
-            )
-
-        gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 2) * 2)
-        num_loads += 1
-
-        # Load next tile from shared (unshuffle B)
-        next_a = tdm_smem_a.index((num_computes + 1) % NUM_BUFFERS).load(
-            layout=dot_a_layout
-        )
-        next_b = depreshuffle_b(
-            tdm_smem_b.index((num_computes + 1) % NUM_BUFFERS),
-            BLOCK_SIZE_N=BLOCK_SIZE_N,
-            BLOCK_SIZE_K=BLOCK_SIZE_K,
-        ).load(layout=dot_b_layout)
-
-        if not SCALAR_B_SCALE:
-            smem_scale_b.store(b_scale)
-        else:
-            cur_b_scale = b_scale
-        if LDS_A_SCALE:
-            smem_scale_a.store(a_scale)
-        else:
-            cur_a_scale = a_scale
-
-        cur_a = next_a
-        cur_b = next_b
-        num_computes += 1
-
-    # ======= Epilogue ========
-
-    for i in gl.static_range(NUM_BUFFERS - 2):
-        a_scale_ptr += stride_ascale_k
-        b_scale_ptr += stride_bscale_k
-        if not SCALAR_B_SCALE:
-            cur_b_scale = smem_scale_b.load(layout=gl.SliceLayout(0, wmma_layout))
-        if LDS_A_SCALE:
-            cur_a_scale = smem_scale_a.load(layout=gl.SliceLayout(1, wmma_layout))
-
-        if SCALAR_B_SCALE:
-            cur_ab_scale = cur_a_scale[:, None] * cur_b_scale
-        else:
-            cur_ab_scale = cur_a_scale[:, None] * cur_b_scale[None, :]
-        res = gl.amd.gfx1250.wmma(cur_a, cur_b, zeros)
-        acc += res * cur_ab_scale
-
-        if SCALAR_B_SCALE:
-            b_scale = gl.load(
-                b_scale_ptr + b_scale_scalar_off, cache_modifier=cache_modifier
-            )
-        else:
-            b_scale = gl.amd.cdna4.buffer_load(
-                ptr=b_scale_ptr, offsets=offs_b_scale, cache=cache_modifier
-            )
-        a_scale = gl.amd.cdna4.buffer_load(
-            ptr=a_scale_ptr,
-            offsets=offs_a_scale,
-            cache=cache_modifier,
-        )
-
-        gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 3 - i) * 2)
-        next_a = tdm_smem_a.index((num_computes + 1) % NUM_BUFFERS).load(
-            layout=dot_a_layout
-        )
-        next_b = depreshuffle_b(
-            tdm_smem_b.index((num_computes + 1) % NUM_BUFFERS),
-            BLOCK_SIZE_N=BLOCK_SIZE_N,
-            BLOCK_SIZE_K=BLOCK_SIZE_K,
-        ).load(layout=dot_b_layout)
-
-        cur_a = next_a
-        cur_b = next_b
-        num_computes += 1
-
-        if not SCALAR_B_SCALE:
-            smem_scale_b.store(b_scale)
-        else:
-            cur_b_scale = b_scale
-        if LDS_A_SCALE:
-            smem_scale_a.store(a_scale)
-        else:
-            cur_a_scale = a_scale
-
-    # Final WMMA
-    if LDS_A_SCALE:
-        cur_a_scale = smem_scale_a.load(layout=gl.SliceLayout(1, wmma_layout))
-    if not SCALAR_B_SCALE:
-        cur_b_scale = smem_scale_b.load(layout=gl.SliceLayout(0, wmma_layout))
-
-    if SCALAR_B_SCALE:
-        cur_ab_scale = cur_a_scale[:, None] * cur_b_scale
-    else:
-        cur_ab_scale = cur_a_scale[:, None] * cur_b_scale[None, :]
-    res = gl.amd.gfx1250.wmma(cur_a, cur_b, zeros)
-    acc += res * cur_ab_scale
-
-    # Store — offset c_ptr by pid_k * stride_ck for split-K
-    tdm_shared_c: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[BLOCK_SIZE_N, 8]], [BLOCK_SIZE_M, BLOCK_SIZE_N], [1, 0]
-    )
-    tdm_smem_c = gl.allocate_shared_memory(
-        c_ptr.type.element_ty,
-        shape=[BLOCK_SIZE_M, BLOCK_SIZE_N],
-        layout=tdm_shared_c,
-    )
-    tdm_smem_c.store(acc.to(c_ptr.type.element_ty))
-
-    gl.barrier()
-
-    c_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-        base=c_ptr + pid_k * stride_ck,
-        shape=(M, N),
-        strides=(stride_cm, stride_cn),
-        block_shape=(BLOCK_SIZE_M, BLOCK_SIZE_N),
-        layout=tdm_shared_c,
-    )
-    gl.amd.gfx1250.tdm.async_store(
-        c_desc, [pid_m * BLOCK_SIZE_M, pid_n * BLOCK_SIZE_N], tdm_smem_c
-    )
-    gl.amd.gfx1250.tdm.async_wait(0)
-
-
-_gemm_a8w8_blockscale_preshuffle_compute_bound_repr = make_kernel_repr(
-    "_gemm_a8w8_blockscale_preshuffle_gfx1250_compute_bound_kernel",
-    _PRESHUFFLE_GLUON_REPR_KEYS,
-)
-
-
-@triton.heuristics(
-    {
-        "EVEN_K": lambda args: args["K"] % args["BLOCK_SIZE_K"] == 0,
-        # "GRID_MN": lambda args: triton.cdiv(args["M"], args["BLOCK_SIZE_M"])
-        # * triton.cdiv(args["N"], args["BLOCK_SIZE_N"]),
-    }
-)
-@gluon.jit(repr=_gemm_a8w8_blockscale_preshuffle_compute_bound_repr)
-def _gemm_a8w8_blockscale_preshuffle_compute_bound_kernel(
-    # Pointers to matrices
-    a_ptr,
-    b_ptr,
-    c_ptr,
-    a_scale_ptr,
-    b_scale_ptr,
-    # Matrix dimensions
-    M,
-    N,
-    K,
-    stride_am,
-    stride_ak,
-    stride_bn,
-    stride_bk,
-    stride_ck,
-    stride_cm,
-    stride_cn,
-    stride_ascale_m,
-    stride_ascale_k,
-    stride_bscale_k,
-    stride_bscale_n,
-    # Meta-parameters
-    GROUP_K: gl.constexpr,
-    GROUP_N: gl.constexpr,
-    BLOCK_SIZE_M: gl.constexpr,
-    BLOCK_SIZE_N: gl.constexpr,
-    BLOCK_SIZE_K: gl.constexpr,
-    GROUP_SIZE_M: gl.constexpr,
-    NUM_KSPLIT: gl.constexpr,
-    SPLITK_BLOCK_SIZE: gl.constexpr,
-    EVEN_K: gl.constexpr,
-    # GRID_MN: gl.constexpr,
-    num_warps: gl.constexpr,
-    warp_bases: gl.constexpr,
-    cache_modifier: gl.constexpr,
-    NUM_BUFFERS: gl.constexpr,
-    MAYBE_LOOP_UNROLL: gl.constexpr = False,
-):
-    """
-    Compute-bound variant with ds_read/wmma pipelining.
-
-    Issues load_shared_relaxed (ds_read) for tile i+1 *before* the wmma
-    for tile i so the LDS read latency is hidden behind the matrix op.
-    """
-    LDS_A_SCALE: gl.constexpr = False
-    SCALAR_B_SCALE: gl.constexpr = (GROUP_N >= BLOCK_SIZE_N) and (
-        GROUP_K >= BLOCK_SIZE_K
-    )
-
-    USE_DESC_STEP: gl.constexpr = False
-
-    # program setup — split-K decomposition
-    pid_unified = gl.program_id(axis=0)
-    num_pid_m = gl.cdiv(M, BLOCK_SIZE_M)
-    num_pid_n = gl.cdiv(N, BLOCK_SIZE_N)
-    GRID_MN = num_pid_m * num_pid_n
-    pid_k = pid_unified // GRID_MN
-    pid = pid_unified % GRID_MN
-
-    if NUM_KSPLIT == 1:
-        pid_m, pid_n = pid_grid(pid, num_pid_m, num_pid_n, GROUP_SIZE_M=GROUP_SIZE_M)
-    else:
-        pid_m = pid // num_pid_n
-        pid_n = pid % num_pid_n
-
-    k_split_offset = pid_k * SPLITK_BLOCK_SIZE
-    K_local = K - k_split_offset
-    if NUM_KSPLIT > 1:
-        K_local = SPLITK_BLOCK_SIZE
-
-    if MAYBE_LOOP_UNROLL:
-        LOOP_UNROLL: gl.constexpr = (
-            (SPLITK_BLOCK_SIZE + BLOCK_SIZE_K - 1) // BLOCK_SIZE_K
-        ) < 32
-    else:
-        LOOP_UNROLL: gl.constexpr = False
-    if LOOP_UNROLL:
-        NUM_K_ITER: gl.constexpr = (
-            SPLITK_BLOCK_SIZE + BLOCK_SIZE_K - 1
-        ) // BLOCK_SIZE_K
-    else:
-        NUM_K_ITER = gl.cdiv(K_local, BLOCK_SIZE_K)
-
-    # acc layout
-    wmma_layout: gl.constexpr = gl.amd.AMDWMMALayout(
-        3, True, warp_bases, [], [16, 16, 128]
-    )
-
-    # Shared memory layouts
-    tdm_shared_a: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[BLOCK_SIZE_K, 8]], [BLOCK_SIZE_M, BLOCK_SIZE_K], [1, 0]
-    )
-    tdm_shared_b: gl.constexpr = gl.SwizzledSharedLayout(
-        vec=1, per_phase=1, max_phase=1, order=[1, 0]
-    )
-
-    shared_a_scale: gl.constexpr = gl.SwizzledSharedLayout(
-        vec=16, per_phase=2, max_phase=8, order=[0]
-    )
-    shared_b_scale: gl.constexpr = gl.SwizzledSharedLayout(
-        vec=16, per_phase=2, max_phase=8, order=[0]
-    )
-
-    dot_a_layout: gl.constexpr = gl.DotOperandLayout(
-        operand_index=0, parent=wmma_layout, k_width=8
-    )
-    dot_b_layout: gl.constexpr = gl.DotOperandLayout(
-        operand_index=1, parent=wmma_layout, k_width=8
-    )
-
-    if LDS_A_SCALE:
-        smem_scale_a = gl.allocate_shared_memory(
-            gl.float32, [BLOCK_SIZE_M], layout=shared_a_scale
-        )
-    if not SCALAR_B_SCALE:
-        smem_scale_b = gl.allocate_shared_memory(
-            gl.float32, [BLOCK_SIZE_N], layout=shared_b_scale
-        )
-
-    offs_am = (
-        pid_m * BLOCK_SIZE_M
-        + gl.arange(0, BLOCK_SIZE_M, layout=gl.SliceLayout(1, wmma_layout))
-    ) % M
-    offs_bn = (
-        pid_n * BLOCK_SIZE_N
-        + gl.arange(0, BLOCK_SIZE_N, layout=gl.SliceLayout(0, wmma_layout))
-    ) % N
-
-    offs_a_scale = offs_am * stride_ascale_m
-    offs_b_scale_n = offs_bn // GROUP_N
-    offs_b_scale = offs_b_scale_n * stride_bscale_n
-
-    b_scale_scalar_off = ((pid_n * BLOCK_SIZE_N) // GROUP_N) * stride_bscale_n
-
-    k_scale_offset = k_split_offset // GROUP_K
-    a_scale_ptr += k_scale_offset * stride_ascale_k
-    b_scale_ptr += k_scale_offset * stride_bscale_k
-
-    # TDM offsets
-    off_am_tdm = pid_m * BLOCK_SIZE_M
-    off_bn_tdm = pid_n * (BLOCK_SIZE_N // 16)
-
-    if USE_DESC_STEP:
-        a_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-            base=a_ptr + k_split_offset * stride_ak + off_am_tdm * stride_am,
-            shape=(M - off_am_tdm, K_local),
-            strides=(stride_am, stride_ak),
-            block_shape=(BLOCK_SIZE_M, BLOCK_SIZE_K),
-            layout=tdm_shared_a,
-        )
-        b_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-            base=b_ptr + k_split_offset * 16 * stride_bk + off_bn_tdm * stride_bn,
-            shape=(gl.cdiv(N, 16) - off_bn_tdm, K_local * 16),
-            strides=(stride_bn, stride_bk),
-            block_shape=(BLOCK_SIZE_N // 16, BLOCK_SIZE_K * 16),
-            layout=tdm_shared_b,
-        )
-    else:
-        a_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-            base=a_ptr + k_split_offset * stride_ak,
-            shape=(M, K_local),
-            strides=(stride_am, stride_ak),
-            block_shape=(BLOCK_SIZE_M, BLOCK_SIZE_K),
-            layout=tdm_shared_a,
-        )
-        b_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-            base=b_ptr + k_split_offset * 16 * stride_bk,
-            shape=(gl.cdiv(N, 16), K_local * 16),
-            strides=(stride_bn, stride_bk),
-            block_shape=(BLOCK_SIZE_N // 16, BLOCK_SIZE_K * 16),
-            layout=tdm_shared_b,
-        )
-
-    tdm_smem_a = gl.allocate_shared_memory(
-        a_desc.dtype,
-        shape=[NUM_BUFFERS, BLOCK_SIZE_M, BLOCK_SIZE_K],
-        layout=tdm_shared_a,
-    )
-    tdm_smem_b = gl.allocate_shared_memory(
-        b_desc.dtype,
-        shape=[NUM_BUFFERS, BLOCK_SIZE_N // 16, BLOCK_SIZE_K * 16],
-        layout=tdm_shared_b,
-    )
-
-    num_loads = 0
-    num_computes = 0
-
-    acc_dtype = gl.float32 if c_ptr.type.element_ty != gl.int8 else gl.int32
-    acc = gl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=acc_dtype, layout=wmma_layout)
-    zeros = gl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=acc_dtype, layout=wmma_layout)
-
-    # ------------ Prologue ---------------
-
-    # Load first scales
-    if SCALAR_B_SCALE:
-        b_scale = gl.load(
-            b_scale_ptr + b_scale_scalar_off, cache_modifier=cache_modifier
-        )
-    else:
-        b_scale = gl.amd.cdna4.buffer_load(
-            ptr=b_scale_ptr, offsets=offs_b_scale, cache=cache_modifier
-        )
-    a_scale = gl.amd.cdna4.buffer_load(
-        ptr=a_scale_ptr,
-        offsets=offs_a_scale,
-        cache=cache_modifier,
-    )
-
-    # TDM prologue: fill pipeline with NUM_BUFFERS tiles (one more than bw-bound)
-    for _ in gl.static_range(NUM_BUFFERS):
-        if USE_DESC_STEP:
-            if not EVEN_K:
-                a_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-                    a_desc,
-                    set_bounds=[M - off_am_tdm, K_local - num_loads * BLOCK_SIZE_K],
-                )
-                b_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-                    b_desc,
-                    set_bounds=[
-                        gl.cdiv(N, 16) - off_bn_tdm,
-                        K_local * 16 - num_loads * BLOCK_SIZE_K * 16,
-                    ],
-                )
-            gl.amd.gfx1250.tdm.async_load(
-                a_desc, [0, 0], tdm_smem_a.index(num_loads % NUM_BUFFERS)
-            )
-            gl.amd.gfx1250.tdm.async_load(
-                b_desc, [0, 0], tdm_smem_b.index(num_loads % NUM_BUFFERS)
-            )
-            a_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-                a_desc, add_offsets=[0, BLOCK_SIZE_K]
-            )
-            b_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-                b_desc, add_offsets=[0, BLOCK_SIZE_K * 16]
-            )
-        else:
-            gl.amd.gfx1250.tdm.async_load(
-                a_desc,
-                [off_am_tdm, num_loads * BLOCK_SIZE_K],
-                tdm_smem_a.index(num_loads % NUM_BUFFERS),
-            )
-            gl.amd.gfx1250.tdm.async_load(
-                b_desc,
-                [off_bn_tdm, num_loads * BLOCK_SIZE_K * 16],
-                tdm_smem_b.index(num_loads % NUM_BUFFERS),
-            )
-        num_loads += 1
-
-    # Wait for tile 0 to land in LDS
-    gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 1) * 2)
-
-    # Pre-load tile 0 operands from LDS into registers (ds_read)
-    cur_a = tdm_smem_a.index(num_computes % NUM_BUFFERS).load(layout=dot_a_layout)
-    cur_b = depreshuffle_b(
-        tdm_smem_b.index(num_computes % NUM_BUFFERS),
-        BLOCK_SIZE_N=BLOCK_SIZE_N,
-        BLOCK_SIZE_K=BLOCK_SIZE_K,
-    ).load(layout=dot_b_layout)
-
-    # Stage first scales
-    if not SCALAR_B_SCALE:
-        smem_scale_b.store(b_scale)
-    else:
-        cur_b_scale = b_scale
-    if LDS_A_SCALE:
-        smem_scale_a.store(a_scale)
-    else:
-        cur_a_scale = a_scale
-
-    # ----- Main Loop --------
-    # Pipelining: ds_read(next) is issued BEFORE wmma(current), so the LDS
-    # read latency is hidden behind the matrix multiply execution.
-
-    for k in (gl.static_range if LOOP_UNROLL else range)(NUM_K_ITER - NUM_BUFFERS):
-        # -- Compute scales for current tile --
-        if not SCALAR_B_SCALE:
-            cur_b_scale = smem_scale_b.load(layout=gl.SliceLayout(0, wmma_layout))
-        if LDS_A_SCALE:
-            cur_a_scale = smem_scale_a.load(layout=gl.SliceLayout(1, wmma_layout))
-
-        if SCALAR_B_SCALE:
-            cur_ab_scale = cur_a_scale[:, None] * cur_b_scale
-        else:
-            cur_ab_scale = cur_a_scale[:, None] * cur_b_scale[None, :]
-
-        # -- WMMA for current tile (operands already in registers) --
-        res = gl.amd.gfx1250.wmma(cur_a, cur_b, zeros)
-        acc += res * cur_ab_scale
-
-        # -- Issue TDM load for tile (num_loads) --
-        if USE_DESC_STEP:
-            if not EVEN_K:
-                a_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-                    a_desc,
-                    set_bounds=[M - off_am_tdm, K_local - num_loads * BLOCK_SIZE_K],
-                )
-                b_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-                    b_desc,
-                    set_bounds=[
-                        gl.cdiv(N, 16) - off_bn_tdm,
-                        K_local * 16 - num_loads * BLOCK_SIZE_K * 16,
-                    ],
-                )
-            gl.amd.gfx1250.tdm.async_load(
-                a_desc, [0, 0], tdm_smem_a.index(num_loads % NUM_BUFFERS), pred=1
-            )
-            gl.amd.gfx1250.tdm.async_load(
-                b_desc, [0, 0], tdm_smem_b.index(num_loads % NUM_BUFFERS), pred=1
-            )
-            a_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-                a_desc, add_offsets=[0, BLOCK_SIZE_K]
-            )
-            b_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-                b_desc, add_offsets=[0, BLOCK_SIZE_K * 16]
-            )
-        else:
-            gl.amd.gfx1250.tdm.async_load(
-                a_desc,
-                [off_am_tdm, num_loads * BLOCK_SIZE_K],
-                tdm_smem_a.index(num_loads % NUM_BUFFERS),
-                pred=1,
-            )
-            gl.amd.gfx1250.tdm.async_load(
-                b_desc,
-                [off_bn_tdm, num_loads * BLOCK_SIZE_K * 16],
-                tdm_smem_b.index(num_loads % NUM_BUFFERS),
-                pred=1,
-            )
-
-        # Wait for next compute tile to land
-        gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 1) * 2)
-        num_loads += 1
-
-        # -- ds_read NEXT tile into registers (issued before next wmma) --
-        next_a = tdm_smem_a.index((num_computes + 1) % NUM_BUFFERS).load(
-            layout=dot_a_layout
-        )
-        next_b = depreshuffle_b(
-            tdm_smem_b.index((num_computes + 1) % NUM_BUFFERS),
-            BLOCK_SIZE_N=BLOCK_SIZE_N,
-            BLOCK_SIZE_K=BLOCK_SIZE_K,
-        ).load(layout=dot_b_layout)
-
-        # -- Advance and load next scales --
-        a_scale_ptr += stride_ascale_k
-        b_scale_ptr += stride_bscale_k
-        if SCALAR_B_SCALE:
-            b_scale = gl.load(
-                b_scale_ptr + b_scale_scalar_off, cache_modifier=cache_modifier
-            )
-        else:
-            b_scale = gl.amd.cdna4.buffer_load(
-                ptr=b_scale_ptr, offsets=offs_b_scale, cache=cache_modifier
-            )
-        a_scale = gl.amd.cdna4.buffer_load(
-            ptr=a_scale_ptr,
-            offsets=offs_a_scale,
-            cache=cache_modifier,
-        )
-
-        if not SCALAR_B_SCALE:
-            smem_scale_b.store(b_scale)
-        else:
-            cur_b_scale = b_scale
-        if LDS_A_SCALE:
-            smem_scale_a.store(a_scale)
-        else:
-            cur_a_scale = a_scale
-
-        cur_a = next_a
-        cur_b = next_b
-        num_computes += 1
-
-    # ======= Epilogue: drain remaining NUM_BUFFERS tiles, no more TDM loads ========
-
-    for i in gl.static_range(NUM_BUFFERS - 1):
-        if not SCALAR_B_SCALE:
-            cur_b_scale = smem_scale_b.load(layout=gl.SliceLayout(0, wmma_layout))
-        if LDS_A_SCALE:
-            cur_a_scale = smem_scale_a.load(layout=gl.SliceLayout(1, wmma_layout))
-
-        if SCALAR_B_SCALE:
-            cur_ab_scale = cur_a_scale[:, None] * cur_b_scale
-        else:
-            cur_ab_scale = cur_a_scale[:, None] * cur_b_scale[None, :]
-
-        # Wait for next tile
-        gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 2 - i) * 2)
-
-        # ds_read NEXT tile (issued before wmma of current)
-        next_a = tdm_smem_a.index((num_computes + 1) % NUM_BUFFERS).load(
-            layout=dot_a_layout
-        )
-        next_b = depreshuffle_b(
-            tdm_smem_b.index((num_computes + 1) % NUM_BUFFERS),
-            BLOCK_SIZE_N=BLOCK_SIZE_N,
-            BLOCK_SIZE_K=BLOCK_SIZE_K,
-        ).load(layout=dot_b_layout)
-
-        # WMMA for current tile
-        res = gl.amd.gfx1250.wmma(cur_a, cur_b, zeros)
-        acc += res * cur_ab_scale
-
-        cur_a = next_a
-        cur_b = next_b
-        num_computes += 1
-
-        # Advance scales for next iteration
-        a_scale_ptr += stride_ascale_k
-        b_scale_ptr += stride_bscale_k
-        if SCALAR_B_SCALE:
-            b_scale = gl.load(
-                b_scale_ptr + b_scale_scalar_off, cache_modifier=cache_modifier
-            )
-        else:
-            b_scale = gl.amd.cdna4.buffer_load(
-                ptr=b_scale_ptr, offsets=offs_b_scale, cache=cache_modifier
-            )
-        a_scale = gl.amd.cdna4.buffer_load(
-            ptr=a_scale_ptr,
-            offsets=offs_a_scale,
-            cache=cache_modifier,
-        )
-        if not SCALAR_B_SCALE:
-            smem_scale_b.store(b_scale)
-        else:
-            cur_b_scale = b_scale
-        if LDS_A_SCALE:
-            smem_scale_a.store(a_scale)
-        else:
-            cur_a_scale = a_scale
-
-    # Final WMMA — last tile, operands already in registers
-    if LDS_A_SCALE:
-        cur_a_scale = smem_scale_a.load(layout=gl.SliceLayout(1, wmma_layout))
-    if not SCALAR_B_SCALE:
-        cur_b_scale = smem_scale_b.load(layout=gl.SliceLayout(0, wmma_layout))
-
-    if SCALAR_B_SCALE:
-        cur_ab_scale = cur_a_scale[:, None] * cur_b_scale
-    else:
-        cur_ab_scale = cur_a_scale[:, None] * cur_b_scale[None, :]
-    res = gl.amd.gfx1250.wmma(cur_a, cur_b, zeros)
-    acc += res * cur_ab_scale
-
-    # Store — offset c_ptr by pid_k * stride_ck for split-K
-    tdm_shared_c: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
-        [[BLOCK_SIZE_N, 8]], [BLOCK_SIZE_M, BLOCK_SIZE_N], [1, 0]
-    )
-    tdm_smem_c = gl.allocate_shared_memory(
-        c_ptr.type.element_ty,
-        shape=[BLOCK_SIZE_M, BLOCK_SIZE_N],
-        layout=tdm_shared_c,
-    )
-    tdm_smem_c.store(acc.to(c_ptr.type.element_ty))
-
-    gl.barrier()
-
-    c_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-        base=c_ptr + pid_k * stride_ck,
-        shape=(M, N),
-        strides=(stride_cm, stride_cn),
-        block_shape=(BLOCK_SIZE_M, BLOCK_SIZE_N),
-        layout=tdm_shared_c,
-    )
-    gl.amd.gfx1250.tdm.async_store(
-        c_desc, [pid_m * BLOCK_SIZE_M, pid_n * BLOCK_SIZE_N], tdm_smem_c
-    )
-    gl.amd.gfx1250.tdm.async_wait(0)
-
-
-_KERNEL_MAP = {
-    "bandwidth_bound": _gemm_a8w8_blockscale_bandwidth_bound_kernel,
-    "compute_bound": _gemm_a8w8_blockscale_compute_bound_kernel,
-}
-
-_PRESHUFFLE_KERNEL_MAP = {
-    "bandwidth_bound": _gemm_a8w8_blockscale_preshuffle_bandwidth_bound_kernel,
-    "compute_bound": _gemm_a8w8_blockscale_preshuffle_compute_bound_kernel,
-}
+    store_c_tile(acc, c_ptr + pid_k * stride_ck, M, N, stride_cm, stride_cn, pid_m, pid_n, BLOCK_SIZE_M, BLOCK_SIZE_N, REGISTER_STORE, tdm_shared_c, coalesced_store_layout)  # fmt: skip
