@@ -143,13 +143,22 @@
         "REGISTER_STORE": 2
     },
     "M_LEQ_2048": {
-        "BLOCK_K": 512,
-        "BLOCK_M": 64,
-        "BLOCK_N": 32,
-        "NUM_BUFFERS": 3,
-        "kernel_type": "compute_bound",
+        "BLOCK_M": 128,
+        "BLOCK_N": 128,
+        "BLOCK_K": 256,
+        "NUM_BUFFERS": 6,
         "num_warps": 2,
-        "waves_per_eu": 1
+        "kernel_type": "compute_bound",
+        "waves_per_eu": 2,
+        "REGISTER_STORE": 1,
+        "num_ctas": 8,
+        "GROUP_SIZE_M": 8,
+        "B2B_WMMA": 0,
+        "TDM_STORE": 0,
+        "SLICED_K": 1,
+        "CLUSTER_M": 1,
+        "CLUSTER_N": 1,
+        "SPLIT_TAIL": 0
     },
     "M_LEQ_4096": {
         "BLOCK_M": 256,
