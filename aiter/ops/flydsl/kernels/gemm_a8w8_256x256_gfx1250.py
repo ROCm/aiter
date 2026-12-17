@@ -26,7 +26,6 @@ from .gemm_common_gfx1250 import (
     pipeline_fence_signal,
     pipeline_fence_wait,
     prefetch_kernel_code,
-    rolling_quad_producers,
     workgroup_barrier,
 )
 from .gfx1250_cluster import compute_mcast_masks_runtime
@@ -1703,10 +1702,11 @@ def launch_gemm_a8w8_256x256(
             rocdl.sched_barrier(0)
 
         if const_expr(_QUAD_SRC_C):
-            # 3-half rolling-overwrite KPAIR=2 Source C Reuse: persistent seeds
-            # (r_a, r_b, r_sa, r_sb) plus one per-parity temp half (a1 or b1).
-            # Every kslot starts and ends with (A_top, B_left) in (r_a, r_b), so
-            # odd buffer counts (nb=3) need no revolution unrolling or bank parity.
+            # 4-half stall-free KPAIR=2 Source C Reuse (128x256 nb3 has ~315 spare
+            # VGPRs): persistent seeds (r_a, r_b, r_sa, r_sb) plus fresh per-kslot
+            # second halves (a1, b1). Q1 finishes >=4 WMMAs before _sig()'s
+            # s_wait_dscnt(0), eliminating the tail DS stall on non-power-bound shapes;
+            # every kslot still starts and ends with (A_top, B_left) in (r_a, r_b).
             def _pair_regs(count, width):
                 return [
                     [
@@ -1733,21 +1733,6 @@ def launch_gemm_a8w8_256x256(
                                 [_stage_load_sb_raw(stg, sn, sa_pos)], fx.Int32
                             )
                         )
-
-            def _roll_loads(kind, kslot, base_idx, dst, n_outer, n_inner):
-                s0, s1 = 2 * kslot, 2 * kslot + 1
-                return rolling_quad_producers(
-                    n_outer,
-                    n_inner,
-                    lambda o: (
-                        _frag_loads(
-                            kind, s0, base_idx + o, dst[0][o].store, DS_PER_FRAG
-                        ),
-                        _frag_loads(
-                            kind, s1, base_idx + o, dst[1][o].store, DS_PER_FRAG
-                        ),
-                    ),
-                )
 
             def _prep_pair_tdm(kslot, future_kt, sa_super):
                 if const_expr(SA_PANEL_STAGES > 1):
@@ -1861,49 +1846,90 @@ def launch_gemm_a8w8_256x256(
                                 fn()
                     rocdl.sched_barrier(0)
 
-                # parity 0: temp a1, roll r_b in Q1/Q3 & r_a in Q2; parity 1: symmetric dual.
+                # Spread all DS producers onto odd post-d1-pair slots with >=4 WMMAs
+                # trailing before _sig()'s s_wait_dscnt(0) and >=8 WMMAs before next kslot.
                 s0, s1 = 2 * kslot, 2 * kslot + 1
+                ns0, ns1 = 2 * next_kslot, 2 * next_kslot + 1
                 is_p0 = const_expr(parity == 0)
-                t_kind, t_n = ("a", half_m) if is_p0 else ("b", half_n)
-                r_kind, r_n, r_dst = ("b", half_n, r_b) if is_p0 else ("a", half_m, r_a)
-                t_dst = r_a if is_p0 else r_b
-                tmp = [[None] * t_n for _ in range(2)]
-                q0_prod = {}
-                slot_i = 0
-                for lk, stg in ((0, s0), (1, s1)):
-                    for idx in range_constexpr(t_n):
 
-                        def _put(v, lk=lk, idx=idx):
-                            tmp[lk][idx] = _rmem(16, v)
+                def _spread_odd(thunks, odd_slots):
+                    prod = {}
+                    for ti, fn in enumerate(thunks):
+                        slot = odd_slots[(ti * len(odd_slots)) // len(thunks)]
+                        prod.setdefault(slot, []).append(fn)
+                    return prod
 
-                        for fn in _frag_loads(
-                            t_kind, stg, t_n + idx, _put, DS_PER_FRAG
-                        ):
-                            q0_prod.setdefault(2 * slot_i + 1, []).append(fn)
-                            slot_i += 1
-                q1_prod = _roll_loads(r_kind, kslot, r_n, r_dst, r_n, t_n)
-                q2_prod = (
-                    _roll_loads(t_kind, next_kslot, 0, t_dst, t_n, r_n)
+                def _mk_fresh(kind, stgs, base_i, cnt):
+                    buf = [[None] * cnt for _ in range(2)]
+                    thunks = []
+                    for lk, stg in enumerate(stgs):
+                        for idx in range_constexpr(cnt):
+
+                            def _put(v, lk=lk, idx=idx, b=buf):
+                                b[lk][idx] = _rmem(16, v)
+
+                            thunks.extend(
+                                _frag_loads(kind, stg, base_i + idx, _put, DS_PER_FRAG)
+                            )
+                    return buf, thunks
+
+                def _mk_seed(kind, stgs, dst, cnt):
+                    thunks = []
+                    for lk, stg in enumerate(stgs):
+                        for idx in range_constexpr(cnt):
+                            thunks.extend(
+                                _frag_loads(
+                                    kind, stg, idx, dst[lk][idx].store, DS_PER_FRAG
+                                )
+                            )
+                    return thunks
+
+                a1, a1_th = _mk_fresh("a", (s0, s1), half_m, half_m)
+                b1, b1_th = _mk_fresh("b", (s0, s1), half_n, half_n)
+                na_th = (
+                    _mk_seed("a", (ns0, ns1), r_a, half_m)
                     if const_expr(has_next)
-                    else {}
+                    else []
                 )
-                wait_pos = 2 * r_n - 1
-                q2_prod[wait_pos] = [_wait_refill] + q2_prod.get(wait_pos, [])
-                q3_prod = (
-                    _roll_loads(r_kind, next_kslot, 0, r_dst, r_n, t_n)
+                nb_th = (
+                    _mk_seed("b", (ns0, ns1), r_b, half_n)
                     if const_expr(has_next)
-                    else {}
+                    else []
                 )
                 if is_p0:
+                    q0_prod = _spread_odd(a1_th, (1, 3, 5, 7))
+                    q1_prod = _spread_odd(b1_th, (1, 3, 5, 7, 9, 11))
+                    q2_prod = (
+                        _spread_odd(nb_th, (5, 7, 9, 11, 13, 15))
+                        if const_expr(has_next)
+                        else {}
+                    )
+                    q2_prod[3] = [_wait_refill]
+                    q3_prod = (
+                        _spread_odd(na_th, (1, 3, 5, 7)) if const_expr(has_next) else {}
+                    )
                     _run_q(0, 0, r_a, r_b, q0_prod, True)
-                    _run_q(half_m, 0, tmp, r_b, q1_prod, False)
-                    _run_q(0, half_n, r_a, r_b, q2_prod, True, _sig)
-                    _run_q(half_m, half_n, tmp, r_b, q3_prod, False)
+                    _run_q(half_m, 0, a1, r_b, q1_prod, False)
+                    _run_q(0, half_n, r_a, b1, q2_prod, True, _sig)
+                    _run_q(half_m, half_n, a1, b1, q3_prod, False)
                 else:
+                    q0_prod = _spread_odd(b1_th, (1, 3, 5, 7, 9, 11))
+                    q1_prod = _spread_odd(a1_th, (1, 3, 5, 7))
+                    q2_prod = (
+                        _spread_odd(na_th, (5, 7, 9, 11))
+                        if const_expr(has_next)
+                        else {}
+                    )
+                    q2_prod[3] = [_wait_refill]
+                    q3_prod = (
+                        _spread_odd(nb_th, (1, 3, 5, 7, 9, 11))
+                        if const_expr(has_next)
+                        else {}
+                    )
                     _run_q(0, 0, r_a, r_b, q0_prod, False)
-                    _run_q(0, half_n, r_a, tmp, q1_prod, True)
-                    _run_q(half_m, 0, r_a, r_b, q2_prod, False, _sig)
-                    _run_q(half_m, half_n, r_a, tmp, q3_prod, True)
+                    _run_q(0, half_n, r_a, b1, q1_prod, True)
+                    _run_q(half_m, 0, a1, r_b, q2_prod, False, _sig)
+                    _run_q(half_m, half_n, a1, b1, q3_prod, True)
 
             _load_pair_scales(0, (fx.Int32(0), 0))
             for lk, stg in ((0, 0), (1, 1)):

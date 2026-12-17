@@ -1341,7 +1341,6 @@ def launch_gemm_a8w8(
 
 launch_gemm_a8w8.compile_hints["llvm_options"] = {
     "amdgpu-expert-scheduling-mode": True,
-    "amdgpu-enable-delay-alu": False,
     "amdgpu-kernarg-preload": AITER_FLYDSL_KERNARG_PRELOAD,
     "amdgpu-kernarg-preload-count": AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
 }
