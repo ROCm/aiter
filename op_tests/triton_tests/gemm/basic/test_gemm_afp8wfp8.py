@@ -1071,10 +1071,13 @@ def _gfx1250_base_config(M):
 
 
 # One key changed at a time from a base config that uses every path's default.
+# skip_reduce changes the output only with split-K.
 _GFX1250_KEY_CASES = [
     {},
     {"NUM_KSPLIT": 4},
+    {"NUM_KSPLIT": 4, "skip_reduce": True},
     {"NUM_KSPLIT": 4, "TDM_FUSION": 1},
+    {"NUM_KSPLIT": 4, "TDM_FUSION": 1, "skip_reduce": True},
     {"GROUP_SIZE_M": 4},
     {"REGISTER_STORE": 1},
     {"REGISTER_STORE": 2},
@@ -1089,14 +1092,14 @@ _GFX1250_KEY_CASES = [
     {"SCALE_MODE": "n8k0", "BLOCK_SIZE_K": 256},
     {"SCALE_MODE": "n32k4"},
     {"SCALE_MODE": "n32k4", "TDM_FUSION": 1, "NUM_KSPLIT": 4},
+    {"SCALE_MODE": "n32k4", "TDM_FUSION": 1, "NUM_KSPLIT": 4, "skip_reduce": True},
     {"SCALE_MODE": "128row", "BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 128},
 ]
 
 
 @pytest.mark.parametrize("M", [16, 256])
-@pytest.mark.parametrize("skip_reduce", [False, True])
 @pytest.mark.parametrize("keys", _GFX1250_KEY_CASES, ids=str)
-def test_gemm_afp8wfp8_preshuffle_gfx1250_keys(M: int, skip_reduce: bool, keys: dict):
+def test_gemm_afp8wfp8_preshuffle_gfx1250_keys(M: int, keys: dict):
     if not _gluon_available():
         pytest.skip("Gluon MXFP8 preshuffle requires gfx1250")
     if keys.get("SCALE_MODE") == "128row" and M < 32:
@@ -1105,6 +1108,7 @@ def test_gemm_afp8wfp8_preshuffle_gfx1250_keys(M: int, skip_reduce: bool, keys: 
     N, K, dtype = 2048, 4096, torch.bfloat16
     config = _gfx1250_base_config(M)
     config.update(keys)
+    skip_reduce = config.pop("skip_reduce", False)
     scale_mode = config["SCALE_MODE"]
     # "block" takes 128-element activation scales, a shuffled layout 32-element ones.
     group = 128 if scale_mode == "block" else 32
@@ -1126,7 +1130,7 @@ def test_gemm_afp8wfp8_preshuffle_gfx1250_keys(M: int, skip_reduce: bool, keys: 
         backend="gluon",
         scale_mode=scale_mode,
     )
-    if skip_reduce and config["NUM_KSPLIT"] > 1:
+    if skip_reduce:
         assert out.dim() == 3 and out.dtype == torch.float32
         out = out.sum(dim=0).to(dtype)
     err = checkAllclose(
