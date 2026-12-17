@@ -6,7 +6,9 @@ The coverage report (gaps) and the differential (every decline) fail on any othe
 key. An entry names the paths, a regular expression searched in the resolver's decline
 reason, the problems it covers and why (with the todo it is tracked under); the reports
 print the count per entry. Declined keys keep running on the legacy code, so a path that
-graduates with them still runs them there.
+graduates with them still runs them there. As in `known_unclaimed.py`, an entry is
+ported (the path runs its keys, and the entry goes) or kept as a legacy bug; `triage`:
+"pending" until that is decided, then "port" or "legacy bug".
 
 NOTE: part of the aiter.moev2 migration (under active development, not graduated).
 Please coordinate changes with the moev2 owners (@qli88). See aiter/moev2/README.md.
@@ -28,6 +30,7 @@ class Known:
     reason: str  # searched (`re.search`) in the resolver's decline reason
     holds: Callable  # (problem) -> bool
     why: str
+    triage: str = "pending"
 
 
 def _padded(problem):
@@ -105,6 +108,7 @@ KNOWN = (
         lambda p: not p.layout.g1u1,
         "legacy runs CK 2-stage (bf16) or ASM stage 1 + CK stage 2 (int8), which read a "
         "g1u0 w1 as half-size gate/up: wrong output, a legacy bug no segment reproduces",
+        triage="legacy bug",
     ),
     Known(
         "g1u0 keys no segment runs, outside the 1-stage fmoe keys (5.3)",
@@ -113,6 +117,7 @@ KNOWN = (
         _g1u0_outside_fmoe_1stage,
         "as above, on an arch without a g1u0 segment (int8 on gfx950): the resolver "
         "stops before the ranking region that names the legacy branch",
+        triage="legacy bug",
     ),
     Known(
         "CK 2-stage a16w4 (1f.2)",
@@ -120,6 +125,7 @@ KNOWN = (
         r"CK 2-stage a16w4 is not ported$",
         lambda p: True,
         "not ported: needs a16w4 caps on ck.gemm1/2 (bf16 x fp4 in their module key)",
+        triage="port",
     ),
     Known(
         "CK 2-stage, padding ignored (1e.2, 5.10)",
@@ -127,6 +133,7 @@ KNOWN = (
         r"CK 2-stage, padding ignored is not ported$",
         _padded,
         "legacy runs CK, which takes no padding, on padded weights (a legacy bug)",
+        triage="legacy bug",
     ),
     Known(
         "SiTUv2 on CK-Tile split-K or CK (1e.2)",
@@ -136,6 +143,7 @@ KNOWN = (
         "not ported: SiTUv2 outside FlyDSL and MXMOE (reached without the MXMOE "
         "fallback: AITER_BYPASS_TUNE_CONFIG, AITER_MXMOE_FALLBACK=0 or a shape it "
         "rejects); CK has no SiTUv2 instance",
+        triage="port",
     ),
     Known(
         "a bypassed tuned row turns the MXMOE fallback off (1e.2)",
@@ -144,6 +152,7 @@ KNOWN = (
         lambda p: True,
         "under AITER_BYPASS_TUNE_CONFIG legacy's MXMOE SiTUv2 fallback needs no tuned "
         "row, so a kept row sends the call to the next branch; not ported",
+        triage="port",
     ),
     Known(
         "padded keys on rows of kernels without padding (5.10)",
@@ -152,6 +161,7 @@ KNOWN = (
         _padded,
         "the row's MXMOE, CK or layout-v2 GEMM2 kernels take no padding; legacy runs "
         "them ignoring it (a legacy bug), the segments decline padding",
+        triage="legacy bug",
     ),
     Known(
         "CK-Tile alias rows outside the CK-Tile branches (5.12)",
@@ -160,6 +170,7 @@ KNOWN = (
         lambda p: True,
         "legacy runs ASM stage 1 under the swiglu_mxfp4_bf16_cktile alias name on "
         "weights not preshuffled (it reads the alias by position)",
+        triage="legacy bug",
     ),
     Known(
         "FHMoE on MXMOE rows (5.28)",
@@ -168,6 +179,7 @@ KNOWN = (
         lambda p: p.shared is not None,
         "legacy discards the row (MXMOE rows the aux kernels do not cover) and runs the "
         "FlyDSL heuristic; path fhmoe has no MXMOE segment to apply the discard checks",
+        triage="port",
     ),
     Known(
         "FHMoE under AITER_BYPASS_TUNE_CONFIG (5.28)",
@@ -176,6 +188,7 @@ KNOWN = (
         lambda p: p.shared is not None and _bypass_tuned(),
         "legacy ignores the row after its discard checks and runs the FlyDSL "
         "heuristic; path fhmoe has no segment of the row's family to apply them",
+        triage="port",
     ),
     Known(
         "padded a8w4 keys on Opus rows (1h.2)",
@@ -184,6 +197,7 @@ KNOWN = (
         _padded,
         "the Opus stages declare a8w4 caps without padding, which legacy passes to "
         "the Opus kernels; not ported",
+        triage="port",
     ),
     Known(
         "MXMOE a8w4 stage 1 with an Opus stage 2 (5.103)",
@@ -191,6 +205,7 @@ KNOWN = (
         r"^no segments run kernelName1=flydsl_mxmoe_g1_a8w4_\S+, kernelName2=opus_moe2_",
         lambda p: True,
         "upstream dsv4 rows pair the two; no v2 plan joins them; not ported",
+        triage="port",
     ),
     Known(
         "1-stage rows for calls the 1-stage kernels cannot serve (5.101)",
@@ -200,6 +215,7 @@ KNOWN = (
         "legacy runs the row without the call's bias or padding, or retargets it to a "
         "Gelu kernel that may not exist (a legacy bug); under AITER_BYPASS_TUNE_CONFIG "
         "legacy runs 2-stage, and v2 still declines the row first",
+        triage="legacy bug",
     ),
     Known(
         "post-reduction tuned rows (5.100)",
@@ -207,6 +223,7 @@ KNOWN = (
         r"^post-reduction tuned row$",
         lambda p: True,
         "kept gap: v2 has no host sort into an empty buffer and reduce into the output",
+        triage="port",
     ),
     Known(
         "a bf16 clamp off CK and the untuned FlyDSL kernels (5.157)",
@@ -218,6 +235,7 @@ KNOWN = (
         "inter_dim multiples of 128, no bias, padding or doweight_stage1; legacy runs "
         "CK there, which raises for a SiLU clamp and runs a Swiglu one at 7.0 (a "
         "legacy bug)",
+        triage="legacy bug",
     ),
     Known(
         "a SiLU clamp CK stage 1 cannot apply (5.157)",
@@ -228,6 +246,7 @@ KNOWN = (
         "raise for per_1x128 and runs CK block-scale stage 1 without the clamp (it "
         "ignores the limit). The gfx942 per-token FlyDSL whole graph legacy runs by "
         "default is ranked (`whole_graph.flydsl_clamps_by_default`)",
+        triage="legacy bug",
     ),
     Known(
         "an MXFP4/MXFP8 clamp off the FlyDSL layouts (5.157)",
@@ -242,6 +261,7 @@ KNOWN = (
         "(`mxfp4.flydsl_a16w4_runs`), and Opus runs tuned rows only; legacy runs CK or "
         "CK-Tile there, which raise for a SiLU clamp and run a Swiglu one at 7.0 (a "
         "legacy bug)",
+        triage="legacy bug",
     ),
     Known(
         "an 8-bit Swiglu clamp other than 7.0 (5.157)",
@@ -253,6 +273,7 @@ KNOWN = (
         "clamp on gfx942 only, for fnuz weights and activations in its layouts and the "
         "shapes its default config runs (`whole_graph.flydsl_applies_swiglu`); no "
         "untuned kernel does elsewhere",
+        triage="legacy bug",
     ),
     Known(
         "MXFP4 weights not preshuffled off the CK shapes (5.158)",
@@ -263,6 +284,7 @@ KNOWN = (
         "inter_dim multiples of 256 (`ck._fp4_shape_unsupported`); legacy runs CK "
         "there, which raises, or a tuned FlyDSL row, whose output is wrong (v2 "
         "discards it): a legacy bug",
+        triage="legacy bug",
     ),
     Known(
         "FHMoE on weights not preshuffled (5.158)",
@@ -271,6 +293,7 @@ KNOWN = (
         _unshuffled,
         "the FlyDSL kernels read preshuffled weights; legacy runs the tuned FlyDSL row, "
         "whose output is wrong (v2 discards it), and raises without one: a legacy bug",
+        triage="legacy bug",
     ),
     Known(
         "a16w4 interleaved gate/up on FlyDSL rows (5.8)",
@@ -279,6 +302,7 @@ KNOWN = (
         _interleaved,
         "legacy runs separated-layout fp4 FlyDSL kernels on interleaved weights (a "
         "legacy bug); the FlyDSL segments decline the interleaved gate mode",
+        triage="legacy bug",
     ),
     Known(
         "a4w4 interleaved gate/up off MXMOE (5.8)",
@@ -288,6 +312,7 @@ KNOWN = (
         "legacy runs kernels without a gate mode (separated FlyDSL, CK, 1-stage ASM) "
         "on interleaved weights, or CK-Tile, which raises (a legacy bug); only the "
         "MXMOE segments take the interleaved gate mode",
+        triage="legacy bug",
     ),
     Known(
         "per_1x32 calls with activation scales or num_local_tokens (5.103)",
@@ -296,6 +321,7 @@ KNOWN = (
         lambda p: bool(p.features & {"act_scales", "num_local_tokens"}),
         "the MXFP4 segments' caps leave out caller activation scales (a1_scale, "
         "a2_scale, also with fp8 hidden states) and num_local_tokens; not ported",
+        triage="port",
     ),
     Known(
         "a16wi4 with doweight_stage1 (5.103)",
@@ -303,6 +329,7 @@ KNOWN = (
         _NO_PLAN,
         lambda p: "doweight_stage1" in p.features,
         "no a16wi4 segment applies the routing weights in stage 1; not ported",
+        triage="port",
     ),
 )
 

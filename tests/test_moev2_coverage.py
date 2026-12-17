@@ -179,6 +179,7 @@ def test_known_declines_match_path_reason_and_problem():
     registered = set(paths.registered())
     for known in known_declines.KNOWN:
         assert known.paths <= registered and known.why, known.name
+        assert known.triage in ("pending", "port", "legacy bug"), known.name
     g1u0 = _problem(QuantType.No, dtypes.bf16, g1u1=False)
     reason = "ranking a16w16_g1u0[not fmoe_1stage]: CK 2-stage g1u0 is not ported"
     found = known_declines.find("a16w16", g1u0, reason)
