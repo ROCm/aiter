@@ -26,6 +26,8 @@ import tempfile
 
 from aiter.utility.tune_result import POWER_CONFIG_DIRNAME, power_selection_enabled
 
+from .table_sources import SWIGLU_LIMIT_TABLE
+
 POWER = pathlib.Path(__file__).resolve().parents[2] / "configs" / POWER_CONFIG_DIRNAME
 CONVERTED = POWER / "moev2"
 # Columns name (one of `NAMES`), source (relative to `POWER`), sha256, shape (the shape
@@ -36,7 +38,7 @@ LOCK = ".convert.lock"
 # The legacy tables a power table lays over: the main, FHMoE, stage-2 FP8 and
 # swiglu_limit tables, by the name legacy globs for.
 FHMOE = "tuned_fhmoe"
-SWIGLU_LIMIT = "tuned_swiglu_limit_fmoe"
+SWIGLU_LIMIT = SWIGLU_LIMIT_TABLE
 NAMES = ("tuned_fmoe", FHMOE, "tuned_stage2_fp8_fmoe", SWIGLU_LIMIT)
 COMMAND = "python -m aiter.moev2.dispatch.power"
 _FALLBACK = "flydsl_fallback"
