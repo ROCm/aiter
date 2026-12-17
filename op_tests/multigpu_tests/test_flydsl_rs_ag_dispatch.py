@@ -60,6 +60,7 @@ off. These cases run once per world size.
 
 import argparse
 import os
+import tempfile
 from multiprocessing import get_context
 
 import torch
@@ -621,22 +622,28 @@ def _direct_capture(cls, group, rank, tp, device):
     return rows
 
 
-def _all_worker(*, rank, tp, init_method, levels, skew_level, direct):
+def _all_worker(*, rank, tp, init_method, init_methods, levels, skew_level, direct):
     """Every case of one world size in one process: ``_worker`` for each of
     *levels*, ``_skew_worker`` and, with *direct*, ``_direct_worker``. Each
-    sets up and tears down its own group. Returns ``{"levels": {level: ...},
-    "skew": ..., "direct": ...}``."""
+    sets up and tears down its own group, the first ``len(levels) + 1`` on their
+    own rendezvous from *init_methods*: a group set up again on the address of
+    the one just destroyed can hang in the NCCL setup. Returns
+    ``{"levels": {level: ...}, "skew": ..., "direct": ...}``."""
     out = {"levels": {}, "skew": None, "direct": None}
-    for level in levels:
-        out["levels"][level] = _worker(
-            rank=rank, tp=tp, init_method=init_method, level=level
-        )
+    for level, addr in zip(levels, init_methods):
+        out["levels"][level] = _worker(rank=rank, tp=tp, init_method=addr, level=level)
     out["skew"] = _skew_worker(
-        rank=rank, tp=tp, init_method=init_method, level=skew_level
+        rank=rank, tp=tp, init_method=init_methods[len(levels)], level=skew_level
     )
     if direct:
         out["direct"] = _direct_worker(rank=rank, tp=tp, init_method=init_method)
     return out
+
+
+def _rendezvous(n, directory):
+    """*n* distinct file-store rendezvous addresses in *directory*. A TCP port
+    picked ahead of its use can be taken by then."""
+    return [f"file://{directory}/store{i}" for i in range(n)]
 
 
 def _spawn(target, tp, **kw):
@@ -685,13 +692,15 @@ def main():
         if not FlyQuickRsAg.supported(tp):
             print(f"skip tp={tp}: quick RS/AG needs gfx950 over xGMI")
             continue
-        results = _spawn(
-            _all_worker,
-            tp,
-            levels=levels,
-            skew_level=levels[0],
-            direct=not args.no_direct,
-        )
+        with tempfile.TemporaryDirectory() as directory:
+            results = _spawn(
+                _all_worker,
+                tp,
+                init_methods=_rendezvous(len(levels) + 1, directory),
+                levels=levels,
+                skew_level=levels[0],
+                direct=not args.no_direct,
+            )
         for level in levels:
             per_rank = [r["levels"][level] for r in results]
             print(f"\n### tp={tp} level={level}\n")
