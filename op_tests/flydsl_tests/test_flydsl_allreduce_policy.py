@@ -2049,6 +2049,46 @@ def test_fused_mesh_rung_block_sets_its_own_geometry():
         eng._by_cfg = pinned._by_cfg = {}
 
 
+def test_fused_mesh_padded_low_latency_rung_mxfp4_builds():
+    """A low-latency rung at a padded block 256 builds for MXFP4 too.
+
+    MXFP4 cannot pad, so it takes the width's own geometry (7168: block 896),
+    where no low-latency build exists: that rung runs its MXFP4 build without
+    the low-latency prefetch instead of failing to build.
+    """
+    from aiter.ops.flydsl import quick_allreduce as QA
+
+    hidden = 7168
+    rungs = (
+        P.FusedTwoShotRung(
+            0, 1, 512, low_latency=True, block=256, handshake="lamport"
+        ),
+    )
+    key = ("gfx950", "xgmi", 8, hidden)
+    with (
+        mock.patch.dict(P.FUSED_MESH_ST_LADDER, {key: rungs}),
+        _stubbed_ipc(256),
+    ):
+        eng = QA.FlyQuickAllReduceRMSNorm(
+            group=None,
+            device=None,
+            rank=0,
+            world_size=8,
+            algorithm="mesh",
+            link="xgmi",
+            min_bytes=0,
+        )
+        nbytes = 2 << 20
+        bf16, _ = eng._pick_cfg(hidden, nbytes)
+        mx, _ = eng._pick_cfg(hidden, nbytes, mxfp4=True)
+        # key: (hidden, super_tile, mxfp4, low_latency, knobs, block)
+        assert (bf16[2], bf16[3], bf16[-1]) == (False, True, 256)
+        assert (mx[2], mx[3], mx[-1]) == (True, False, 896)
+        assert eng._by_cfg[bf16][1]["h_pad"] == 8192
+        assert eng._by_cfg[mx][1]["h_pad"] == hidden
+        eng._by_cfg = {}
+
+
 def test_hier_engine_resolves_its_laps_and_codecs():
     """A hierarchical engine takes its local schedules and codecs from the
     caller, else from the rung, else from the defaults: the mesh on both

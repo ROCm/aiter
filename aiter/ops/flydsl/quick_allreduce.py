@@ -40,6 +40,7 @@ from flydsl.expr.typing import Float32, Int32, Int64, Stream
 from aiter.jit.utils.chip_info import get_lds_capacity_bytes
 
 from .allreduce_policy import (
+    LOW_LATENCY_BLOCK,
     AG_CODECS,
     DEFAULT_MESH_KNOBS,
     HANDSHAKES,
@@ -1687,6 +1688,16 @@ class FlyQuickAllReduceRMSNorm:
             )
         return got
 
+    @staticmethod
+    def _low_latency_at(low_latency: bool, block: int) -> bool:
+        """Whether a rung builds low-latency at the *block* it resolved to.
+
+        A low-latency rung is ``LOW_LATENCY_BLOCK`` threads wide. On a padded
+        rung an MXFP4 build cannot pad and takes the width's own geometry
+        (``_geom_for``), whose block may be another: that build runs without
+        the low-latency prefetch, which changes no result."""
+        return bool(low_latency) and int(block) == LOW_LATENCY_BLOCK
+
     def _build_hidden(self, hidden: int, mxfp4: bool = False) -> None:
         """Build every rung for *hidden*, the MXFP4-quantizing ones when *mxfp4*.
 
@@ -1704,6 +1715,7 @@ class FlyQuickAllReduceRMSNorm:
         rungs, by_cap = self._ladder(hidden)
         for (st, low_latency, kn, rung_block), rung_cap in by_cap.items():
             block, atoms_per_row, h_pad = self._geom_for(hidden, rung_block, mxfp4)
+            low_latency = self._low_latency_at(low_latency, block)
             key = (hidden, st, bool(mxfp4), low_latency, kn, block)
             if key in self._by_cfg:
                 continue
@@ -1780,6 +1792,7 @@ class FlyQuickAllReduceRMSNorm:
         rung = select_rung(rungs, live_bytes)
         want, low_latency, kn = rung.super_tile, rung.low_latency, rung.knobs
         block, atoms_per_row, _h_pad = self._geom_for(hidden, rung.block, mxfp4)
+        low_latency = self._low_latency_at(low_latency, block)
         tile_bytes = ATOMS // atoms_per_row * hidden * 2
         num_tiles = max(1, -(-int(live_bytes) // tile_bytes))
         if want != 1:

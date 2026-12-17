@@ -70,10 +70,9 @@
         },
         "hidden": {
           "7168": {
-            "_comment": "placeholder: the ladder shipped before per-width ladders, until this width is tuned",
+            "_comment": "placeholder: the ladder shipped before per-width ladders, until this width is tuned; split rows off (split 1) until retuned on gfx942 with the fp32 slot exchange",
             "rungs": [
-              {"min_bytes": 0, "atoms": 1, "grid_cap": 128, "fanout": "peer", "split": 16},
-              {"min_bytes": "144 KiB", "atoms": 1, "grid_cap": 128, "fanout": "peer", "split": 1}
+              {"min_bytes": 0, "atoms": 1, "grid_cap": 128, "fanout": "peer", "split": 1}
             ]
           }
         }
@@ -132,10 +131,10 @@
         },
         "hidden": {
           "7168": {
-            "_comment": "placeholder: the ladder shipped before per-width ladders, until this width is tuned",
+            "_comment": "placeholder: the ladder shipped before per-width ladders, until this width is tuned; split rows off (split 1) until retuned on gfx942 with the fp32 slot exchange",
             "rungs": [
-              {"min_bytes": 0, "atoms": 1, "grid_cap": 64, "fanout": "peer", "split": 16},
-              {"min_bytes": "56 KiB", "atoms": 1, "grid_cap": 128, "fanout": "peer", "split": 16}
+              {"min_bytes": 0, "atoms": 1, "grid_cap": 64, "fanout": "peer", "split": 1},
+              {"min_bytes": "56 KiB", "atoms": 1, "grid_cap": 128, "fanout": "peer", "split": 1}
             ]
           }
         }
@@ -220,15 +219,22 @@
           ]
         },
         "hidden": {
+          "6144": {
+            "rungs": [
+              {"min_bytes": 0, "atoms": 1, "grid_cap": 64, "fanout": "peer", "split": 4},
+              {"min_bytes": "96 KiB", "atoms": 1, "grid_cap": 32, "fanout": "peer", "split": 1}
+            ]
+          },
           "7168": {
             "rungs": [
               {"min_bytes": 0, "atoms": 1, "grid_cap": 256, "fanout": "peer", "split": 16},
-              {"min_bytes": "168 KiB", "atoms": 1, "grid_cap": 64, "fanout": "peer", "split": 1}
+              {"min_bytes": "168 KiB", "atoms": 1, "grid_cap": 32, "fanout": "peer", "split": 1}
             ]
           },
           "8192": {
             "rungs": [
-              {"min_bytes": 0, "atoms": 1, "grid_cap": 256, "fanout": "peer", "split": 16}
+              {"min_bytes": 0, "atoms": 1, "grid_cap": 256, "fanout": "peer", "split": 16},
+              {"min_bytes": "192 KiB", "atoms": 1, "grid_cap": 128, "fanout": "peer", "split": 1}
             ]
           }
         }
@@ -241,6 +247,15 @@
           ]
         },
         "hidden": {
+          "3072": {
+            "atoms_per_row": 1,
+            "rungs": [
+              {"min_bytes": 0, "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "block": 128},
+              {"min_bytes": "4608 KiB", "super_tile": 8, "grid_cap": 256, "handshake": "lamport"},
+              {"min_bytes": "6 MiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full"}
+            ],
+            "_comment": "retuned 2026-12-16 (fp32 split exchange, split rows on by default): fitted rungs below 6 MiB, the shipped ladder's rungs above (measured crossover, or the top of the sweep)"
+          },
           "4096": {
             "_comment": "search-tuned (tune_fused.py, window [1536 KiB, inf): 0.972x the previous ladder)",
             "rungs": [
@@ -249,11 +264,29 @@
             ],
             "atoms_per_row": 2
           },
+          "5120": {
+            "atoms_per_row": 4,
+            "rungs": [
+              {"min_bytes": 0, "super_tile": 8, "grid_cap": 256, "handshake": "lamport", "block": 128},
+              {"min_bytes": "3840 KiB", "super_tile": 8, "grid_cap": 256, "handshake": "lamport", "block": 256},
+              {"min_bytes": "5 MiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full"}
+            ],
+            "_comment": "retuned 2026-12-16 (fp32 split exchange, split rows on by default): fitted rungs below 5 MiB, the shipped ladder's rungs above (measured crossover, or the top of the sweep)"
+          },
           "6144": {
             "atoms_per_row": 2,
             "rungs": [
               {"min_bytes": 0, "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full"}
             ]
+          },
+          "7168": {
+            "atoms_per_row": null,
+            "rungs": [
+              {"min_bytes": 0, "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "block": 128},
+              {"min_bytes": "5376 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "block": 256},
+              {"min_bytes": "29 MiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;poll_sleep=1;lds_bufs=2;prio=1"}
+            ],
+            "_comment": "retuned 2026-12-16 (fp32 split exchange, split rows on by default): fitted rungs below 29 MiB, the shipped ladder's rungs above (measured crossover, or the top of the sweep)"
           },
           "8192": {
             "_comment": "search-tuned (tune_fused.py, window [1536 KiB, inf): 0.977x the previous ladder)",
@@ -261,15 +294,6 @@
               {"min_bytes": 0, "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full;fanout=peer;poll_sleep=1;lds_bufs=2;prio=2"}
             ],
             "atoms_per_row": 4
-          },
-          "7168": {
-            "_comment": "search-tuned (tune_fused.py, window [1536 KiB, inf): 0.966x the previous ladder). Rungs that no payload of the window selects as ST>1 or at all are dropped or set to ST=1: the same engines run.",
-            "rungs": [
-              {"min_bytes": 0, "super_tile": 1, "grid_cap": 64, "handshake": "lamport", "knobs": "stripe=full;fanout=peer;prio=2"},
-              {"min_bytes": "6132 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "fanout=peer;lds_bufs=2;prio=1"},
-              {"min_bytes": "24570 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;poll_sleep=1;lds_bufs=2;prio=1"}
-            ],
-            "atoms_per_row": null
           }
         }
       },
@@ -313,8 +337,19 @@
         "hidden": {
           "4096": {
             "rungs": [
-              {"min_bytes": 0, "atoms": 1, "grid_cap": 64, "fanout": "peer", "split": 8},
+              {"min_bytes": 0, "atoms": 1, "grid_cap": 256, "fanout": "peer", "split": 8},
               {"min_bytes": "96 KiB", "atoms": 1, "grid_cap": 128, "fanout": "peer", "split": 1}
+            ]
+          },
+          "5120": {
+            "rungs": [
+              {"min_bytes": 0, "atoms": 1, "grid_cap": 32, "fanout": "peer", "split": 2},
+              {"min_bytes": "120 KiB", "atoms": 1, "grid_cap": 64, "fanout": "peer", "split": 1}
+            ]
+          },
+          "6144": {
+            "rungs": [
+              {"min_bytes": 0, "atoms": 1, "grid_cap": 256, "fanout": "peer", "split": 4}
             ]
           },
           "7168": {
@@ -324,7 +359,8 @@
           },
           "8192": {
             "rungs": [
-              {"min_bytes": 0, "atoms": 1, "grid_cap": 256, "fanout": "peer", "split": 16}
+              {"min_bytes": 0, "atoms": 1, "grid_cap": 64, "fanout": "peer", "split": 16},
+              {"min_bytes": "96 KiB", "atoms": 1, "grid_cap": 256, "fanout": "peer", "split": 8}
             ]
           }
         }
@@ -343,6 +379,14 @@
               {"min_bytes": 0, "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport"}
             ]
           },
+          "3072": {
+            "atoms_per_row": 4,
+            "rungs": [
+              {"min_bytes": 0, "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "block": 256},
+              {"min_bytes": "12 MiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full"}
+            ],
+            "_comment": "retuned 2026-12-16 (fp32 split exchange, split rows on by default): fitted rungs below 12 MiB, the shipped ladder's rungs above (measured crossover, or the top of the sweep)"
+          },
           "4096": {
             "_comment": "search-tuned (tune_fused.py, window [2 MiB, inf): 0.982x the previous ladder)",
             "rungs": [
@@ -350,6 +394,33 @@
               {"min_bytes": "3 MiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "fanout=peer;lds_bufs=2;prio=1"}
             ],
             "atoms_per_row": 2
+          },
+          "5120": {
+            "atoms_per_row": 1,
+            "rungs": [
+              {"min_bytes": 0, "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "block": 256},
+              {"min_bytes": "15 MiB", "super_tile": 8, "grid_cap": 256, "handshake": "lamport"},
+              {"min_bytes": "21 MiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full"}
+            ],
+            "_comment": "retuned 2026-12-16 (fp32 split exchange, split rows on by default): fitted rungs below 21 MiB, the shipped ladder's rungs above (measured crossover, or the top of the sweep)"
+          },
+          "6144": {
+            "atoms_per_row": 4,
+            "rungs": [
+              {"min_bytes": 0, "super_tile": 8, "grid_cap": 256, "handshake": "lamport", "block": 256},
+              {"min_bytes": "9 MiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full"}
+            ],
+            "_comment": "retuned 2026-12-16 (fp32 split exchange, split rows on by default): fitted rungs below 9 MiB, the shipped ladder's rungs above (measured crossover, or the top of the sweep)"
+          },
+          "7168": {
+            "atoms_per_row": null,
+            "rungs": [
+              {"min_bytes": 0, "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "block": 256},
+              {"min_bytes": "29 MiB", "super_tile": 8, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;poll_sleep=1;recv_order=per_source;lds_bufs=2"},
+              {"min_bytes": "32760 KiB", "super_tile": 8, "grid_cap": 192, "handshake": "lamport", "knobs": "stripe=full;recv_order=per_source;lds_bufs=2"},
+              {"min_bytes": "65534 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=sector;recv_order=per_source;lds_bufs=2"}
+            ],
+            "_comment": "retuned 2026-12-16 (fp32 split exchange, split rows on by default): fitted rungs below 29 MiB, the shipped ladder's rungs above (measured crossover, or the top of the sweep)"
           },
           "8192": {
             "_comment": "search-tuned (tune_fused.py, window [2 MiB, inf): 0.976x the previous ladder)",
@@ -359,16 +430,6 @@
               {"min_bytes": "64 MiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full;fanout=peer;poll_sleep=1;lds_bufs=2;prio=2"}
             ],
             "atoms_per_row": 8
-          },
-          "7168": {
-            "_comment": "search-tuned (tune_fused.py, window [2 MiB, inf): 0.901x the previous ladder). The first rung is ST=1: no payload below 3066 KiB has more tiles than its grid, so its ST=8 engine never ran.",
-            "rungs": [
-              {"min_bytes": 0, "super_tile": 1, "grid_cap": 192, "handshake": "lamport", "knobs": "stripe=full;fanout=peer;recv_order=per_source;lds_bufs=2"},
-              {"min_bytes": "3066 KiB", "super_tile": 8, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;poll_sleep=1;recv_order=per_source;lds_bufs=2"},
-              {"min_bytes": "32760 KiB", "super_tile": 8, "grid_cap": 192, "handshake": "lamport", "knobs": "stripe=full;recv_order=per_source;lds_bufs=2"},
-              {"min_bytes": "65534 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=sector;recv_order=per_source;lds_bufs=2"}
-            ],
-            "atoms_per_row": null
           }
         }
       },

@@ -322,7 +322,9 @@ is none. A narrow block gives more tiles per payload at the cost of padding
 bytes. This helps small payloads on widths whose only native block is wide
 (7168: block 896, 5120: block 640, 8 rows per tile), where few workgroups
 run. Large payloads fill the GPU anyway, so they keep the native geometry. An
-MXFP4 build never pads, so it keeps the width's own geometry.
+MXFP4 build never pads, so it keeps the width's own geometry. On a padded
+low-latency rung that geometry is not 256 threads wide, so the MXFP4 build of
+that rung runs without the low-latency prefetch.
 
 A split row (one token row over several workgroups, from a `split` rung of
 the one-shot ladder) joins its sum of squares through HBM:
