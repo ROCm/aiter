@@ -2300,6 +2300,11 @@ def test_shared_tile_suffix_without_shared_weights(monkeypatch, stage):
     # MXFP8 shared weights select the fp8 variant of the same tile.
     mxfp8 = {**routed, **tile, "shared_w_dtype": "fp8"}
     assert build(name + suffix, **shared_mx) == mxfp8
+    if stage == 2:
+        # Reduce names carry the a16w4 k_wave / prefetch to the kernel.
+        reduce = name.replace("_atomic", "_reduce")
+        knobs = {"k_wave": 2, "prefetch": 2}
+        assert build(reduce + "_kw2_pf2") == {**build(reduce), **knobs}
 
 
 def test_shared_expert_rejects_unsupported_calls(monkeypatch):

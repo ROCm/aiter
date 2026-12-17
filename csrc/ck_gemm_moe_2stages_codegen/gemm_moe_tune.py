@@ -1570,11 +1570,7 @@ class FmoeTuner(TunerCommon):
         q_type,
         act_type,
     ):
-        # a16w4 (bf16 A x mxfp4 W) stage2 always atomic-scatters into moe_buf,
-        # whatever the kernelName's mode (same rule as fused_moe's
-        # stage2_uses_route_reduce), so it needs the zeroed buffer too.
-        is_a16w4 = kparams["a_dtype"] == "bf16" and kparams["b_dtype"] == "fp4"
-        if kparams.get("mode", "atomic") == "atomic" or is_a16w4:
+        if kparams.get("mode", "atomic") == "atomic":
             moe_buf.zero_()
 
         sort_block_m = kparams.get("sort_block_m", 0)
@@ -1609,6 +1605,8 @@ class FmoeTuner(TunerCommon):
             b_nt=kparams.get("b_nt", 0),
             xcd_swizzle=kparams.get("xcd_swizzle", 0),
             bias=bias,
+            k_wave=kparams.get("k_wave", 1),
+            prefetch=kparams.get("prefetch", 0),
         )
 
     @staticmethod
@@ -4711,16 +4709,15 @@ class FmoeTuner(TunerCommon):
                 if s2_a_dtype_str == "bf16" and (
                     s2_tile_m != blockM
                     or _s2_lds > 160 * 1024
-                    or inter_dim % kparams["tile_k"] != 0
+                    or inter_dim % (kparams.get("k_wave", 1) * kparams["tile_k"]) != 0
                 ):
                     continue
-                # a16w4 (fp4 W) stage2 always atomic-scatters and ignores persist,
-                # so its reduce/persist names launch the same kernel as the plain
-                # atomic one: tune only that.
+                # a16w4 (fp4 W) stage2 ignores persist, so its persist names launch
+                # the same kernel as the plain one: tune only that.
                 if (
                     a_dtype_str == "bf16"
                     and b_dtype_str == "fp4"
-                    and (kparams["mode"] == "reduce" or kparams.get("persist"))
+                    and kparams.get("persist")
                 ):
                     continue
                 s2_kparams = {**kparams, "sort_block_m": blockM}

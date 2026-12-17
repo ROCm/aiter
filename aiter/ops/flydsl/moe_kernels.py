@@ -48,7 +48,8 @@ def _warn_tile_override(axis: str, inter_dim: int, requested: int, resolved: int
 
 
 _SUFFIX_RE = re.compile(
-    r"(?:_kw(?P<kw>\d+))?(?P<fp4>_fp4)?(?P<fp8>_fp8)?(?:_sbm(?P<sbm>\d+))?"
+    r"(?:_kw(?P<kw>\d+))?(?:_pf(?P<pf>\d+))?(?P<fp4>_fp4)?(?P<fp8>_fp8)?"
+    r"(?:_sbm(?P<sbm>\d+))?"
     r"(?:_sh(?P<shm>\d+)x(?P<shn>\d+)x(?P<shk>\d+)(?:kw(?P<shkw>\d+))?)?$"
 )
 
@@ -282,7 +283,8 @@ def _a16w4_shared_tile(shared_tile: dict | None, stage: int) -> dict:
 def get_flydsl_kernel_params(name: str) -> dict | None:
     """Lookup kernel params by name.
 
-    Strips ``_kw{N}`` / ``_fp4`` / ``_fp8`` / ``_sbm{N}`` suffixes transparently.
+    Strips ``_kw{N}`` / ``_pf{N}`` / ``_fp4`` / ``_fp8`` / ``_sbm{N}`` suffixes
+    transparently.
     ``_sh{M}x{N}x{K}[kw{W}]`` gives the a16w4 shared-expert tile (``shared_tile_m/n/k``,
     ``shared_k_wave``). The kernel uses it only when the call gives shared weights.
     """
@@ -297,6 +299,8 @@ def get_flydsl_kernel_params(name: str) -> dict | None:
             extra: dict = {}
             if m.group("kw") is not None:
                 extra["k_wave"] = int(m.group("kw"))
+            if m.group("pf") is not None:
+                extra["prefetch"] = int(m.group("pf"))
             if m.group("fp4"):
                 extra["out_dtype"] = "fp4"
             if m.group("fp8"):
@@ -420,6 +424,11 @@ def get_flydsl_stage1_kernels(
     return kernels
 
 
+# a16w4 stage-2 (k_wave, prefetch) variants of each reduce config (k_wave > 1 needs
+# reduce, and inter_dim % (k_wave * tile_k) == 0).
+_A16W4_STAGE2_KW_PF = ((1, 2), (2, 2))
+
+
 def get_flydsl_stage2_kernels(
     a_dtype: str, b_dtype: str, out_dtype: str
 ) -> dict[str, dict]:
@@ -470,6 +479,15 @@ def get_flydsl_stage2_kernels(
                                 **base_params,
                                 "persist": True,
                             }
+                            if a_dtype == "bf16" and is_fp4 and mode == "reduce":
+                                for kw, pf in _A16W4_STAGE2_KW_PF:
+                                    suffix = f"_kw{kw}" if kw > 1 else ""
+                                    suffix += f"_pf{pf}" if pf else ""
+                                    kernels[base_name + suffix] = {
+                                        **base_params,
+                                        "k_wave": kw,
+                                        "prefetch": pf,
+                                    }
     _register_production_variants_stage2(kernels, a_dtype, b_dtype, out_dtype)
     return kernels
 
@@ -978,8 +996,8 @@ def compile_flydsl_moe_stage1(
     """Compile stage1 kernel (cached via underlying lru_cache).
 
     ``fp8_scale_rule`` ("nearest" | "ceil448"): e8m0 rule of the mixed kernel's fused
-    fp8 output quant (see ``compile_mixed_moe_gemm1_common``); only passed on when
-    it is not the default, which keeps the existing kernels' cache keys.
+    fp8 output quant (see ``compile_mixed_moe_gemm1_common``); passed on only when
+    it is not the default, so callers that omit it share one compiled kernel.
     """
     if activation_bf16 and act != "silu_clamped":
         raise ValueError("activation_bf16 requires silu_clamped")

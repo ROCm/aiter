@@ -387,6 +387,8 @@ def _flydsl_stage2_wrapper(
         force_reduce=force_reduce,
         stage2_fp8=stage2_fp8,
         requires_reduce=requires_reduce,
+        k_wave=parsed.get("k_wave", 1),
+        prefetch=parsed.get("prefetch", 0),
     )
 
 
