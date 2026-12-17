@@ -134,10 +134,13 @@ class SpHaloContext:
 
         try:
             with torch.cuda.device(self.device):
-                # Packed 5-int32 control block: [epoch, err, halo_done, post_done[0..1]].
-                self.ctrl_buf = torch.tensor(
-                    [1, 0, 0, 0, 0], dtype=torch.int32, device=self.device
-                )
+                # Packed 32-byte control block:
+                #   ctrl_buf[0] (i64): epoch (starts at 1)
+                #   ctrl_buf[1] (i64): halo_done (starts at 0)
+                #   ctrl_buf.view(i32)[4]: err bitmask
+                #   ctrl_buf.view(i32)[5:7]: post_done[0..1]
+                self.ctrl_buf = torch.zeros(4, dtype=torch.int64, device=self.device)
+                self.ctrl_buf[0] = 1
                 self.epoch_buf = self.ctrl_buf[:1]
 
                 if self.world > 1:
@@ -205,19 +208,22 @@ class SpHaloContext:
                 if self.world > 1:
                     dist.barrier(group=self.group)
         except Exception:
-            self.close()
+            self.close(collective=False)
             raise
 
     def reset(self) -> None:
         """Reset epoch, completion counters, error bitmask, and IPC header flags.
 
-        Collective across ``self.group`` when ``world > 1``: synchronizes the local
-        device and executes a process-group barrier so no rank starts the next epoch
-        before all peers finish clearing their IPC headers.
+        Collective across ``self.group`` when ``world > 1``: drains outstanding kernels
+        and barriers across all ranks before clearing state, then synchronizes and
+        barriers again before returning.
         """
         if self._closed:
             raise RuntimeError("Cannot reset a closed SpHaloContext")
         with torch.cuda.device(self.device):
+            torch.cuda.synchronize(self.device)
+            if self.world > 1 and self.group is not None:
+                dist.barrier(group=self.group)
             self.ctrl_buf.zero_()
             self.ctrl_buf[0] = 1
             if self.world > 1 and self.ipc_me_va:
@@ -237,26 +243,41 @@ class SpHaloContext:
     def check_error(self) -> None:
         """Synchronize and raise RuntimeError if any IPC wait timed out."""
         torch.cuda.synchronize(self.device)
-        err = int(self.ctrl_buf[1].item())
+        err = int(self.ctrl_buf.view(torch.int32)[4].item())
         if err != 0:
             raise RuntimeError(f"sp_fused_sconv IPC error bitmask: {err:#x}")
 
-    def close(self) -> None:
+    def close(self, *, collective: bool = True) -> None:
         """Release IPC handles and arena memory.
 
-        Callers must synchronize streams using this context before closing it, and
-        close cached contexts before destroying the underlying ``ProcessGroup``.
+        When ``collective=True`` (the default for explicit teardown) and ``world > 1``,
+        drains local streams and barriers across ``self.group`` before closing peer
+        imports, then barriers again before freeing the local IPC arena so no slower
+        peer can write an acknowledgement into freed memory. Destructors, ``atexit``,
+        and partial-construction rollback pass ``collective=False`` to avoid deadlocks.
         """
         if self._closed:
             return
         self._closed = True
+        do_barrier = (
+            collective
+            and self.world > 1
+            and self.group is not None
+            and dist.is_available()
+            and dist.is_initialized()
+        )
         if self.world > 1 and self.device is not None:
             with torch.cuda.device(self.device):
+                if do_barrier:
+                    torch.cuda.synchronize(self.device)
+                    dist.barrier(group=self.group)
                 hip = IpcHeap._load_hip()
                 for p_va in reversed(self._peer_ipc_handles):
                     with contextlib.suppress(Exception):
                         hip.hipIpcCloseMemHandle(ctypes.c_void_p(p_va))
                 self._peer_ipc_handles.clear()
+                if do_barrier:
+                    dist.barrier(group=self.group)
                 if self.ipc_me_va:
                     with contextlib.suppress(Exception):
                         hip.hipFree(ctypes.c_void_p(self.ipc_me_va))
@@ -272,7 +293,7 @@ class SpHaloContext:
     def __del__(self) -> None:
         if contextlib is not None:
             with contextlib.suppress(Exception):
-                self.close()
+                self.close(collective=False)
 
 
 def get_or_create_sp_halo_ctx(
@@ -284,12 +305,18 @@ def get_or_create_sp_halo_ctx(
 ) -> SpHaloContext:
     """Return a cached ``SpHaloContext`` for ``(group, model_dim, halo_rows, device)``.
 
-    Close the context (or call ``close_all_sp_halo_contexts()``) after synchronizing
-    in-flight streams and before destroying ``group``.
+    A given context maintains one monotonic epoch and must only be launched from one
+    serialized stream at a time (create distinct contexts for concurrent streams).
+    Close cached contexts before destroying ``group``.
     """
     dev_idx = _device_index(device)
+    effective_group = (
+        dist.group.WORLD
+        if (group is None and dist.is_available() and dist.is_initialized())
+        else group
+    )
     key = (
-        id(group) if group is not None else None,
+        id(effective_group) if effective_group is not None else None,
         int(model_dim),
         int(halo_rows),
         dev_idx,
@@ -299,23 +326,30 @@ def get_or_create_sp_halo_ctx(
         if ctx is not None and not ctx._closed:
             return ctx
         ctx = SpHaloContext(
-            group, model_dim=model_dim, halo_rows=halo_rows, device=dev_idx
+            effective_group, model_dim=model_dim, halo_rows=halo_rows, device=dev_idx
         )
         ctx._in_cache = True
         _CTX_CACHE[key] = ctx
         return ctx
 
 
-def close_all_sp_halo_contexts() -> None:
+def close_all_sp_halo_contexts(*, collective: bool = False) -> None:
     with _CTX_CACHE_LOCK:
         contexts = list(_CTX_CACHE.values())
         _CTX_CACHE.clear()
     for ctx in contexts:
         with contextlib.suppress(Exception):
-            ctx.close()
+            ctx.close(collective=collective)
 
 
 atexit.register(close_all_sp_halo_contexts)
+
+
+def _check_alignment(t: torch.Tensor, name: str, align: int) -> None:
+    if _is_fake_or_meta(t) or t.numel() == 0:
+        return
+    if int(t.data_ptr()) % align != 0:
+        raise ValueError(f"{name} base pointer must be {align}-byte aligned")
 
 
 def _check_cuda_tensor(t: torch.Tensor, name: str, device: torch.device) -> None:
@@ -479,6 +513,7 @@ def sp_fused_sconv(
         )
     if (sconv_cache.stride(0) * 2) % 16 != 0 or (sconv_cache.stride(1) * 2) % 16 != 0:
         raise ValueError("sconv_cache row/slot strides must be 16-byte aligned")
+    _check_alignment(sconv_cache, "sconv_cache", 16)
 
     _check_tensor(
         weight_2d,
@@ -486,6 +521,9 @@ def sp_fused_sconv(
         device,
         shapes=((model_dim, _k.CONV_WIDTH),),
         dtypes=(torch.bfloat16, torch.float32),
+    )
+    _check_alignment(
+        weight_2d, "weight_2d", 16 if weight_2d.dtype == torch.float32 else 8
     )
 
     _check_cuda_tensor(cache_indices, "cache_indices", device)
@@ -500,6 +538,8 @@ def sp_fused_sconv(
     ci_i64 = cache_indices.dtype == torch.int64
 
     batch = int(cache_indices.shape[0])
+    if n_win_rows > 0 and batch == 0:
+        raise ValueError("cache_indices must be non-empty when x_win has rows")
     has_track = track_rows is not None
     if has_track and track_mask is None:
         raise ValueError("track_mask is required when track_rows is provided")
@@ -511,8 +551,7 @@ def sp_fused_sconv(
         shapes=((expected_m, _k.HALO_ROWS, model_dim),),
         dtypes=(torch.bfloat16,),
     )
-    if _tensors_overlap(next_state, sconv_cache):
-        raise ValueError("next_state must not overlap sconv_cache storage")
+    _check_alignment(next_state, "next_state", 16)
 
     _bool_u8 = (torch.bool, torch.uint8)
     meta_specs = [
@@ -545,6 +584,7 @@ def sp_fused_sconv(
             shapes=((n_win_rows, model_dim),),
             dtypes=(torch.bfloat16,),
         )
+        _check_alignment(attention, "attention", 16)
         if partial is None:
             epilogue = 2
             partial_fp32 = False
@@ -557,6 +597,7 @@ def sp_fused_sconv(
                 shapes=((n_win_rows, model_dim),),
                 dtypes=(torch.bfloat16, torch.float32),
             )
+            _check_alignment(partial, "partial", 16)
             epilogue = 1
             partial_fp32 = partial.dtype == torch.float32
             out_dtype = partial.dtype
@@ -598,8 +639,17 @@ def sp_fused_sconv(
         _check_tensor(
             out, "out", device, shapes=((n_win_rows, model_dim),), dtypes=(out_dtype,)
         )
-        if _tensors_overlap(out, x_win):
-            raise ValueError("out must not overlap x_win storage")
+        _check_alignment(out, "out", 16)
+
+    for a_t, a_name, b_t, b_name in (
+        (out, "out", x_win, "x_win"),
+        (out, "out", sconv_cache, "sconv_cache"),
+        (next_state, "next_state", sconv_cache, "sconv_cache"),
+        (next_state, "next_state", x_win, "x_win"),
+        (next_state, "next_state", out, "out"),
+    ):
+        if _tensors_overlap(a_t, b_t):
+            raise ValueError(f"{a_name} must not overlap {b_name} storage")
 
     # Empty window is a full no-op on both out and next_state.
     if n_win_rows == 0:
@@ -610,54 +660,59 @@ def sp_fused_sconv(
     weight_fp32 = weight_2d.dtype == torch.float32
     grid_x = _k.select_grid_x(valid_rows, model_dim, world=world)
 
-    exe = _get_launcher(
-        dev_idx,
-        world,
-        model_dim,
-        epilogue,
-        partial_fp32,
-        weight_fp32,
-        has_track,
-        ci_i64,
-        bool(use_residual),
-    )
-
-    if any_fake:
-        cur_stream = fx.Stream(None)
-        ptr_args = (0,) * 16
-    else:
-        cur_stream = _ts.current_stream_arg(device)
-        use_ctx = ctx is not None and world > 1
-        ptr_args = (
-            int(x_win.data_ptr()),
-            int(weight_2d.data_ptr()),
-            int(sconv_cache.data_ptr()),
-            int(next_state.data_ptr()),
-            int(attention.data_ptr()) if attention is not None else 0,
-            int(partial.data_ptr()) if partial is not None else 0,
-            int(out.data_ptr()),
-            int(si.data_ptr()),
-            int(query_start_loc.data_ptr()),
-            int(cache_indices.data_ptr()),
-            int(has_initial_state.data_ptr()),
-            int(track_rows.data_ptr()) if has_track else 0,
-            int(track_mask.data_ptr()) if has_track else 0,
-            int(owned.data_ptr()),
-            int(ctx.peer_ipc_tab.data_ptr()) if use_ctx else 0,
-            int(ctx.ctrl_buf.data_ptr()) if use_ctx else 0,
+    def _dispatch():
+        exe = _get_launcher(
+            dev_idx,
+            world,
+            model_dim,
+            epilogue,
+            partial_fp32,
+            weight_fp32,
+            has_track,
+            ci_i64,
+            bool(use_residual),
+        )
+        if any_fake:
+            cur_stream = fx.Stream(None)
+            ptr_args = (0,) * 16
+        else:
+            cur_stream = _ts.current_stream_arg(device)
+            use_ctx = ctx is not None and world > 1
+            ptr_args = (
+                int(x_win.data_ptr()),
+                int(weight_2d.data_ptr()),
+                int(sconv_cache.data_ptr()),
+                int(next_state.data_ptr()),
+                int(attention.data_ptr()) if attention is not None else 0,
+                int(partial.data_ptr()) if partial is not None else 0,
+                int(out.data_ptr()),
+                int(si.data_ptr()),
+                int(query_start_loc.data_ptr()),
+                int(cache_indices.data_ptr()),
+                int(has_initial_state.data_ptr()),
+                int(track_rows.data_ptr()) if has_track else 0,
+                int(track_mask.data_ptr()) if has_track else 0,
+                int(owned.data_ptr()),
+                int(ctx.peer_ipc_tab.data_ptr()) if use_ctx else 0,
+                int(ctx.ctrl_buf.data_ptr()) if use_ctx else 0,
+            )
+        _ts._run_compiled(
+            exe,
+            *ptr_args,
+            valid_rows,
+            batch,
+            rank,
+            int(sconv_cache.stride(0) * 2),
+            int(sconv_cache.stride(1) * 2),
+            grid_x,
+            cur_stream,
         )
 
-    _ts._run_compiled(
-        exe,
-        *ptr_args,
-        valid_rows,
-        batch,
-        rank,
-        int(sconv_cache.stride(0) * 2),
-        int(sconv_cache.stride(1) * 2),
-        grid_x,
-        cur_stream,
-    )
+    if any_fake:
+        _dispatch()
+    else:
+        with torch.cuda.device(device):
+            _dispatch()
     return out
 
 

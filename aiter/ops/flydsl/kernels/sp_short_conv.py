@@ -120,6 +120,16 @@ def _agent_st_u32(addr_i64: fx.Int64, val: fx.Int32) -> None:
     )
 
 
+def _agent_st_u64(addr_i64: fx.Int64, val: fx.Int64) -> None:
+    # Monotonic agent-scope store lowers to ``global_store_dwordx2 ... sc1``.
+    fx.generic_store(
+        _gptr(addr_i64, fx.Int64, 8),
+        fx.Int64(val),
+        memory_order=fx.AtomicOrdering.Monotonic,
+        syncscope=rocdl.SyncScope.AgentOneAs,
+    )
+
+
 def _pack_bf16x2(a: fx.Float32, b: fx.Float32) -> fx.Int32:
     # Hardware RNE bf16x2 pack (v_cvt_pk_bf16_f32); no direct packed fx helper in 0.6.0.
     return fx.Int32(
@@ -304,11 +314,15 @@ def build_sp_short_conv_launcher(
         cache_s0_b_i64: fx.Int64,
         cache_s1_b_i32: fx.Int32,
     ):
-        # Packed 5-int32 device control block: [epoch, err, halo_done, post_done[0..1]].
+        # Packed 32-byte device control block:
+        #   [0..8)   : uint64 epoch
+        #   [8..16)  : uint64 halo_done
+        #   [16..20) : int32  err
+        #   [20..28) : int32  post_done[0..1]
         epoch_va = ctrl_va
-        err_va = ctrl_va + fx.Int64(4)
         halo_done_va = ctrl_va + fx.Int64(8)
-        post_done_va = ctrl_va + fx.Int64(12)
+        err_va = ctrl_va + fx.Int64(16)
+        post_done_va = ctrl_va + fx.Int64(20)
         n_win_rows_i32 = (
             valid_rows_i32 + fx.Int32(HALO_ROWS)
             if fx.const_expr(world > 1)
@@ -813,11 +827,13 @@ def build_sp_short_conv_launcher(
             )
             _store_out(r_idx, out0, out1, pred_col, so0, so1)
 
-        # Read current monotonic epoch ONLY on post-halo CTAs (wg_x < n_post_ctas).
-        epoch_i32 = fx.Int32(0)
+        # Read current monotonic 64-bit epoch ONLY on post-halo CTAs (wg_x < n_post_ctas).
+        # Contract: a given SpHaloContext must only be launched on one serialized stream
+        # at a time (use distinct SpHaloContext instances for concurrent streams).
+        epoch_u64 = fx.Int64(0)
         if fx.const_expr(world > 1):  # noqa: SIM102
             if wg_x < fx.Int32(n_post_ctas):
-                epoch_i32 = comm.wave_uniform_i32(comm.load_i32_global_agent(epoch_va))
+                epoch_u64 = comm.wave_uniform_i64(comm.load_i64_acquire(epoch_va))
 
         # =====================================================================
         # PHASE 0 (CTA 0, world > 1): Push outgoing halo BEFORE waiting, then
@@ -827,11 +843,10 @@ def build_sp_short_conv_launcher(
         if fx.const_expr(world > 1):  # noqa: SIM102
             if wg_x == fx.Int32(0):
                 ipc_me_va = comm.wave_uniform_i64(_load_i64(peer_ipc_tab_va, rank_i32))
-                epoch_u64 = fx.Int64(fx.Uint32(epoch_i32))
-                min_ack_u64 = (epoch_i32 > fx.Int32(HALO_SLOTS)).select(
+                min_ack_u64 = (epoch_u64 > fx.Int64(HALO_SLOTS)).select(
                     epoch_u64 - fx.Int64(HALO_SLOTS), fx.Int64(0)
                 )
-                h_slot = epoch_i32 & fx.Int32(HALO_SLOTS - 1)
+                h_slot = fx.Int32(epoch_u64 & fx.Int64(HALO_SLOTS - 1))
                 halo_off = fx.Int64(halo_slot0_off) + fx.Int64(h_slot) * fx.Int64(
                     halo_slot_bytes
                 )
@@ -974,7 +989,7 @@ def build_sp_short_conv_launcher(
                     )
                     ack_off = fx.Int64(ACK_FLAG_BASE) + fx.Int64(rank_i32) * fx.Int64(8)
                     _sys_st_u64(src_ipc_va + ack_off, epoch_u64)
-                    _agent_st_u32(halo_done_va, epoch_i32)
+                    _agent_st_u64(halo_done_va, epoch_u64)
                     _wait_vmcnt(0)
                 gpu.barrier()
 
@@ -1162,10 +1177,10 @@ def build_sp_short_conv_launcher(
                         gpu.barrier()
                         _load_w_to_lds(c_b, barrier=False)
                     if tid == fx.Int32(0):
-                        cur_done = comm.load_i32_global_agent(halo_done_va)
-                        while cur_done != epoch_i32:
+                        cur_done = comm.load_i64_acquire(halo_done_va)
+                        while cur_done != epoch_u64:
                             rocdl.s_sleep(1)
-                            cur_done = comm.load_i32_global_agent(halo_done_va)
+                            cur_done = comm.load_i64_acquire(halo_done_va)
                     gpu.barrier()
                 else:
                     if do_bnd:
@@ -1291,12 +1306,12 @@ def build_sp_short_conv_launcher(
             if fx.const_expr(world > 1):
                 gpu.barrier()
                 if tid == fx.Int32(0):
-                    slot_p = epoch_i32 & fx.Int32(1)
+                    slot_p = fx.Int32(epoch_u64 & fx.Int64(1))
                     done_word_va = post_done_va + fx.Int64(slot_p) * fx.Int64(4)
                     prev = fx.Int32(comm.atomic_add_agent(done_word_va, fx.Int32(1)))
                     if (prev + fx.Int32(1)) == fx.Int32(n_post_ctas):
                         _agent_st_u32(done_word_va, fx.Int32(0))
-                        _agent_st_u32(epoch_va, epoch_i32 + fx.Int32(1))
+                        _agent_st_u64(epoch_va, epoch_u64 + fx.Int64(1))
                         _wait_vmcnt(0)
 
     @flyc.jit

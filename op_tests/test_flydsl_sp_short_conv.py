@@ -591,7 +591,73 @@ def _verify_edge_cases(device: torch.device) -> None:
         ),
         ("world=1 valid_rows=0", {}, {"valid_rows": 0}),
         ("world=1 valid_rows=T-1", {}, {"valid_rows": T - 1}),
+        (
+            "zero batch on non-empty window",
+            {"ns": torch.empty((0, HALO_ROWS, D), dtype=torch.bfloat16, device=device)},
+            {
+                "query_start_loc": torch.zeros(1, dtype=torch.int32, device=device),
+                "cache_indices": torch.empty(0, dtype=torch.int32, device=device),
+                "has_initial_state": torch.empty(0, dtype=torch.bool, device=device),
+                "owned": torch.empty(0, dtype=torch.bool, device=device),
+            },
+        ),
+        (
+            "next_state overlaps x_win",
+            {"ns": x[: B * HALO_ROWS].view(B, HALO_ROWS, D)},
+            {},
+        ),
+        (
+            "next_state overlaps out",
+            {"ns": cache[:B]},
+            {"c": torch.empty((2, HALO_ROWS, D), dtype=torch.bfloat16, device=device)},
+        ),
+        (
+            "out overlaps sconv_cache",
+            {
+                "c": torch.empty(
+                    ((T + HALO_ROWS - 1) // HALO_ROWS + 1, HALO_ROWS, D),
+                    dtype=torch.bfloat16,
+                    device=device,
+                )
+            },
+            {},
+        ),
+        (
+            "unaligned weight_2d base pointer",
+            {
+                "w": torch.empty(
+                    D * CONV_WIDTH + 1, dtype=torch.bfloat16, device=device
+                )[1:].view(D, CONV_WIDTH)
+            },
+            {},
+        ),
+        (
+            "unaligned sconv_cache base pointer",
+            {
+                "c": torch.empty(
+                    2 * HALO_ROWS * D + 1, dtype=torch.bfloat16, device=device
+                )[1:].view(2, HALO_ROWS, D)
+            },
+            {},
+        ),
     ]
+    # Replace placeholder overlap cases with exact overlapping views.
+    out_ov = torch.empty((T, D), dtype=torch.bfloat16, device=device)
+    big_c = torch.empty(
+        ((T + HALO_ROWS - 1) // HALO_ROWS + 1, HALO_ROWS, D),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    bad_cases[-4] = (
+        "next_state overlaps out",
+        {"ns": out_ov[: B * HALO_ROWS].view(B, HALO_ROWS, D)},
+        {"out": out_ov},
+    )
+    bad_cases[-3] = (
+        "out overlaps sconv_cache",
+        {"c": big_c},
+        {"out": big_c.view(-1, D)[:T]},
+    )
     for desc, pos_ov, kw_ov in bad_cases:
         _expect_value_error(
             lambda p=pos_ov, k=kw_ov: sp_fused_sconv(
@@ -977,6 +1043,7 @@ def _run_dist_sp_verification() -> None:
 
         s_cap = torch.cuda.Stream(device=dev)
         x_cg.zero_()
+        s_cap.wait_stream(torch.cuda.current_stream(dev))
         with torch.cuda.stream(s_cap):
             for _ in range(2):
                 _cg_body()
@@ -988,61 +1055,145 @@ def _run_dist_sp_verification() -> None:
         s_cap.synchronize()
         dist.barrier(group=gloo)
 
+        # Replay 6 distinct payloads back-to-back on s_cap with no host sync between
+        # replays (wrapping the 4-slot ring) + deliberate rank-0 skew to exercise ack
+        # backpressure, retaining and checking every replay's output against FP32 oracle.
+        n_wrap = 6
+        x_steps, a_steps, p_steps, out_snaps, ns_snaps = [], [], [], [], []
+        for k in range(n_wrap):
+            g_k = torch.Generator(device=dev).manual_seed(9000 + k)
+            x_steps.append(
+                (torch.randn((T_cg, D), generator=g_k, device=dev) * 0.4).bfloat16()
+            )
+            a_steps.append(
+                (torch.randn((T_cg, D), generator=g_k, device=dev) * 0.4).bfloat16()
+            )
+            p_steps.append(
+                (torch.randn((T_cg, D), generator=g_k, device=dev) * 0.4).bfloat16()
+            )
+            out_snaps.append(torch.empty_like(out_cg))
+            ns_snaps.append(torch.empty_like(ns_cg))
+        skew_a = torch.randn((512, 512), dtype=torch.bfloat16, device=dev)
+        skew_b = torch.randn((512, 512), dtype=torch.bfloat16, device=dev)
+        s_cap.wait_stream(torch.cuda.current_stream(dev))
         with torch.cuda.stream(s_cap):
-            for _ in range(9):
+            for k in range(n_wrap):
+                if rank == 0:
+                    _ = torch.matmul(skew_a, skew_b)
+                _fill_rank_x(x_cg, x_steps[k], S_cg)
+                out_cg.fill_(float("nan"))
+                ns_cg.fill_(float("nan"))
+                a_cg.copy_(a_steps[k][offset_cg : offset_cg + win_cg])
+                p_cg.copy_(p_steps[k][offset_cg : offset_cg + win_cg])
                 cg.replay()
+                out_snaps[k].copy_(out_cg)
+                ns_snaps[k].copy_(ns_cg)
         s_cap.synchronize()
-        dist.barrier(group=gloo)
-
-        # Check final mutated CUDAGraph replay and post-ctx.reset() launch against FP32 oracle.
-        for label, seed, use_cg in [
-            ("CG wrap replay", 9999, True),
-            ("Post-reset", 12345, False),
-        ]:
-            if not use_cg:
-                del cg
-                ctx.reset()
-                assert int(ctx.epoch_buf[0].item()) == 1
-            g_step = torch.Generator(device=dev).manual_seed(seed)
-            x_step = (
-                torch.randn((T_cg, D), generator=g_step, device=dev) * 0.4
-            ).bfloat16()
-            a_step = (
-                torch.randn((T_cg, D), generator=g_step, device=dev) * 0.4
-            ).bfloat16()
-            p_step = (
-                torch.randn((T_cg, D), generator=g_step, device=dev) * 0.4
-            ).bfloat16()
-            _fill_rank_x(x_cg, x_step, S_cg)
-            out_cg.fill_(float("nan"))
-            ns_cg.fill_(float("nan"))
-            a_cg.copy_(a_step[offset_cg : offset_cg + win_cg])
-            p_cg.copy_(p_step[offset_cg : offset_cg + win_cg])
-            if use_cg:
-                with torch.cuda.stream(s_cap):
-                    cg.replay()
-                s_cap.synchronize()
-            else:
-                _cg_body()
-                assert int(ctx.epoch_buf[0].item()) == 2
-            ctx.check_error()
-            ref_step, ref_ns_step = run_torch(
-                x_step,
+        ctx.check_error()
+        for k in range(n_wrap):
+            ref_k, ref_ns_k = run_torch(
+                x_steps[k],
                 w_cg,
                 c_cg,
                 meta_cg["qsl"],
                 meta_cg["cache_indices"],
                 meta_cg["has_initial_state"],
-                attention=a_step,
-                partial=p_step,
+                attention=a_steps[k],
+                partial=p_steps[k],
             )
             _check_rank_out(
-                out_cg, ref_step, ns_cg, ref_ns_step, owned_cg, S_cg, T_cg, label
+                out_snaps[k],
+                ref_k,
+                ns_snaps[k],
+                ref_ns_k,
+                owned_cg,
+                S_cg,
+                T_cg,
+                f"CG wrap replay {k}",
             )
+        del cg
+
+        # Verify ctx.reset() + post-reset launch + 64-bit epoch rollover across 2^31.
+        ctx.reset()
+        assert int(ctx.epoch_buf[0].item()) == 1
+        _fill_rank_x(x_cg, x_steps[0], S_cg)
+        out_cg.fill_(float("nan"))
+        ns_cg.fill_(float("nan"))
+        a_cg.copy_(a_steps[0][offset_cg : offset_cg + win_cg])
+        p_cg.copy_(p_steps[0][offset_cg : offset_cg + win_cg])
+        _cg_body()
+        ctx.check_error()
+        assert int(ctx.epoch_buf[0].item()) == 2
+        ref_0, ref_ns_0 = run_torch(
+            x_steps[0],
+            w_cg,
+            c_cg,
+            meta_cg["qsl"],
+            meta_cg["cache_indices"],
+            meta_cg["has_initial_state"],
+            attention=a_steps[0],
+            partial=p_steps[0],
+        )
+        _check_rank_out(
+            out_cg, ref_0, ns_cg, ref_ns_0, owned_cg, S_cg, T_cg, "Post-reset"
+        )
+
+        # Rollover boundary test: cross 2^31 - 2 -> 2^31 - 1 -> 2^31 -> 2^31 + 1.
+        # Seed ack_flags to roll_base - 1 to simulate prior completed epochs.
+        ctx.reset()
+        roll_base = (1 << 31) - 2
+        ctx.ctrl_buf[0] = roll_base
+        import ctypes
+
+        from aiter.ops.flydsl.ipc_heap import IpcHeap
+        from aiter.ops.flydsl.kernels.sp_short_conv import ACK_FLAG_BASE
+
+        seed_acks = torch.full((8,), roll_base - 1, dtype=torch.int64, device=dev)
+        hip = IpcHeap._load_hip()
+        IpcHeap._hip_check(
+            hip.hipMemcpy(
+                ctypes.c_void_p(ctx.ipc_me_va + ACK_FLAG_BASE),
+                ctypes.c_void_p(int(seed_acks.data_ptr())),
+                ctypes.c_size_t(64),
+                3,  # hipMemcpyDeviceToDevice
+            ),
+            what="hipMemcpy(seed_ack_flags)",
+        )
+        torch.cuda.synchronize(dev)
+        dist.barrier(group=gloo)
+        for k in range(4):
+            _fill_rank_x(x_cg, x_steps[k], S_cg)
+            out_cg.fill_(float("nan"))
+            ns_cg.fill_(float("nan"))
+            a_cg.copy_(a_steps[k][offset_cg : offset_cg + win_cg])
+            p_cg.copy_(p_steps[k][offset_cg : offset_cg + win_cg])
+            _cg_body()
+        ctx.check_error()
+        assert int(ctx.epoch_buf[0].item()) == roll_base + 4
+        ref_last, ref_ns_last = run_torch(
+            x_steps[3],
+            w_cg,
+            c_cg,
+            meta_cg["qsl"],
+            meta_cg["cache_indices"],
+            meta_cg["has_initial_state"],
+            attention=a_steps[3],
+            partial=p_steps[3],
+        )
+        _check_rank_out(
+            out_cg,
+            ref_last,
+            ns_cg,
+            ref_ns_last,
+            owned_cg,
+            S_cg,
+            T_cg,
+            "Epoch 2^31 rollover",
+        )
         dist.barrier(group=gloo)
         if rank == 0:
             aiter.logger.info(
-                "[PASS] dist 10x back-to-back CUDAGraph HALO_SLOTS wrap + ctx.reset()"
+                "[PASS] dist 6x distinct CUDAGraph HALO_SLOTS wrap + ctx.reset() + 2^31 rollover"
             )
 
         # 3. When world > 2, verify large D > 6144 (n_batch > 8) sequential rank-1 push.
