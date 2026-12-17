@@ -133,6 +133,36 @@ class ExtraMTierTest(unittest.TestCase):
             tuned.clear_cache()
             self.assertEqual(tuned.tuned_token(3000, A4W4), 3584)
 
+    def test_the_tier_read_runs_no_table_merge_and_no_logging(self):
+        """The tiers come from the shipped files themselves: reading them runs no
+        `AITER_CONFIG_FMOE_FILE` merge (which logs) and leaves the logger alone, and
+        gives the tiers of the merged table legacy reads."""
+        from aiter import logger
+        from aiter.jit.core import AITER_CONFIG, AITER_CONFIGS
+
+        def merge(self):
+            raise AssertionError("the tier read ran the table merge")
+
+        with mock.patch.object(
+            AITER_CONFIG, "AITER_CONFIG_FMOE_FILE", property(merge)
+        ), mock.patch.object(
+            logger, "setLevel", side_effect=AssertionError("set the logger level")
+        ):
+            tuned.clear_cache()
+            tiers = tuned._shape_tiers()
+        merged = tuned.read_table(
+            AITER_CONFIGS.AITER_CONFIG_FMOE_FILE, tuned.index_columns(False), False
+        )
+        with mock.patch.object(tuned, "_default_table", lambda: merged):
+            tuned.clear_cache()
+            self.assertEqual(tiers, tuned._shape_tiers())
+        self.assertIn((3584, 384, 896, 16), tiers)
+        # A user's legacy table (AITER_CONFIG_FMOE) has no tiers.
+        with mock.patch.dict(os.environ, {"AITER_CONFIG_FMOE": "user.csv"}):
+            tuned.clear_cache()
+            self.assertEqual(tuned._shape_tiers(), {})
+        tuned.clear_cache()
+
     def test_decode_never_reads_the_table(self):
         def boom():
             raise AssertionError("decode read the tier table")

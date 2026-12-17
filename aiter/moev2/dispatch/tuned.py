@@ -4,9 +4,9 @@
 
 `read_table` is the CSV reader of the legacy `get_2stage_cfgs`; v2 reads a legacy table
 with it only to convert it (`convert`, and `tuned_table` for a legacy table in
-`AITER_MOEV2_TUNED_TABLE`) and, for `tuned_token`, the legacy default table's tiers
-(the token both legacy and v2 key a call on). v2 dispatch looks its rows up in
-`tuned_table`.
+`AITER_MOEV2_TUNED_TABLE`). For `tuned_token` (the token both legacy and v2 key a call
+on), the tier rows' keys are read straight from the shipped legacy default table's
+files. v2 dispatch looks its rows up in `tuned_table`.
 
 Every cache in v2 dispatch that depends on tuned tables, environment variables or the
 arch is declared with `@cached` (the default-parameter helpers in `segments/defaults.py`
@@ -25,7 +25,6 @@ module with the moev2 owners (@qli88). See aiter/moev2/README.md.
 """
 
 import functools
-import logging
 
 from aiter import logger
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime, gfx_from_cu_num
@@ -221,19 +220,45 @@ _str = functools.cache(str)
 
 @cached
 def _default_table():
-    """The legacy default table (`AITER_CONFIG_FMOE`) as legacy `get_2stage_cfgs` reads
-    it: where the tiers come from, for legacy and v2 alike. Read quietly: legacy logs
-    this table's merge and duplicate rows when it reads it itself."""
-    from aiter.jit.core import AITER_CONFIGS
+    """`({key: None}, {})`: the keys, typed as `read_table` types them, of the shipped
+    default table's rows at a tier token (above `EXTRA_TIER_MIN_TOKENS`, below
+    `_PADDED_M_TIERS[0]`, off the buckets), read straight from the files legacy's
+    `AITER_CONFIG_FMOE_FILE` merges: no merge, no log, no read of the whole table. None
+    while `AITER_CONFIG_FMOE` names a user's table."""
+    import csv
+    import os
 
-    level = logger.level
-    logger.setLevel(logging.ERROR)
-    try:
-        return read_table(
-            AITER_CONFIGS.AITER_CONFIG_FMOE_FILE, index_columns(False), False
-        )
-    finally:
-        logger.setLevel(level)
+    from aiter.jit.core import AITER_CONFIG_FMOE, model_config_files
+
+    if os.environ.get("AITER_CONFIG_FMOE", "").strip():
+        return {}, {}
+    keys = {}
+    for path in [AITER_CONFIG_FMOE, *model_config_files("tuned_fmoe")]:
+        with open(path, newline="") as f:
+            for row in csv.DictReader(f):
+                token = int(float(row["token"]))
+                if (
+                    not (
+                        EXTRA_TIER_MIN_TOKENS < token < _PADDED_M_TIERS[0]
+                        and token & (token - 1)
+                    )
+                    or (row.get("_tag") or "") == FLYDSL_FALLBACK_TAG
+                ):
+                    continue
+                cu_num = int(float(row["cu_num"]))
+                gfx = (row.get("gfx") or "").strip()
+                if gfx in ("", "0", "nan", "None"):
+                    gfx = gfx_from_cu_num(cu_num)
+                dims = tuple(int(float(row[c])) for c in INDEX_COLUMNS[3:7])
+                names = tuple(row[c] for c in INDEX_COLUMNS[7:12])
+                flags = tuple(_flag(row[c]) for c in INDEX_COLUMNS[12:])
+                keys[(gfx, cu_num, token, *dims, *names, *flags)] = None
+    return keys, {}
+
+
+def _flag(text) -> bool:
+    """A 0/1 or False/True key cell, as the pandas reader's value compares."""
+    return text.strip() not in ("0", "0.0", "False", "false", "")
 
 
 @cached
