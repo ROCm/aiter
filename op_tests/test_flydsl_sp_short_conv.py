@@ -295,9 +295,13 @@ def _verify_edge_cases(device: torch.device) -> None:
         assert err_y == 0, f"{label}: output mismatch {err_y:.4%}"
         _assert_next_state(ns, ref_ns, own, track_rows, track_mask, label)
         if attention is not None and partial is None and D_loc > 1000:
-            # Verify -0.0 signbit preserved on channel 1000.
+            # Verify -0.0 (0x8000) signbit is genuinely produced and preserved on ch 1000.
+            ref_bits = ref_y[:, 1000].view(torch.uint16)
+            assert (
+                ref_bits == 0x8000
+            ).all(), f"{label}: reference did not produce -0.0 on ch 1000"
             assert torch.equal(
-                got_y[:, 1000].view(torch.uint16), ref_y[:, 1000].view(torch.uint16)
+                got_y[:, 1000].view(torch.uint16), ref_bits
             ), f"{label}: -0.0 signbit lost"
         return got_y
 
@@ -340,13 +344,13 @@ def _verify_edge_cases(device: torch.device) -> None:
         torch.randn((32, HALO_ROWS, D), generator=g, device=device) * 0.3
     ).bfloat16()
 
-    # Signed -0.0 preservation check on channel 1000.
+    # Signed -0.0 preservation check on channel 1000 (4-tap conv underflows to -0.0 in bf16).
     attn[:, 1000] = -0.0
     part_bf16[:, 1000] = -0.0
     part_fp32[:, 1000] = -0.0
-    w_bf16[1000] = 0.0
-    x[:, 1000] = -0.0
-    cache[:, :, 1000] = -0.0
+    w_bf16[1000] = 1e-20
+    x[:, 1000] = -1e-25
+    cache[:, :, 1000] = -1e-25
 
     trows = torch.zeros((B, HALO_ROWS), dtype=torch.int64, device=device)
     trows[3] = torch.tensor([1, 2, 3], dtype=torch.int64, device=device)

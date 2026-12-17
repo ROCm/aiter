@@ -134,14 +134,11 @@ class SpHaloContext:
 
         try:
             with torch.cuda.device(self.device):
-                self.epoch_buf = torch.ones(1, dtype=torch.int32, device=self.device)
-                self.halo_done_buf = torch.zeros(
-                    1, dtype=torch.int32, device=self.device
+                # Packed 5-int32 control block: [epoch, err, halo_done, post_done[0..1]].
+                self.ctrl_buf = torch.tensor(
+                    [1, 0, 0, 0, 0], dtype=torch.int32, device=self.device
                 )
-                self.post_done_buf = torch.zeros(
-                    2, dtype=torch.int32, device=self.device
-                )
-                self.err_buf = torch.zeros(1, dtype=torch.int32, device=self.device)
+                self.epoch_buf = self.ctrl_buf[:1]
 
                 if self.world > 1:
                     cur_hip = int(self.device.index)
@@ -221,10 +218,8 @@ class SpHaloContext:
         if self._closed:
             raise RuntimeError("Cannot reset a closed SpHaloContext")
         with torch.cuda.device(self.device):
-            self.epoch_buf.fill_(1)
-            self.halo_done_buf.zero_()
-            self.post_done_buf.zero_()
-            self.err_buf.zero_()
+            self.ctrl_buf.zero_()
+            self.ctrl_buf[0] = 1
             if self.world > 1 and self.ipc_me_va:
                 hip = IpcHeap._load_hip()
                 IpcHeap._hip_check(
@@ -242,7 +237,7 @@ class SpHaloContext:
     def check_error(self) -> None:
         """Synchronize and raise RuntimeError if any IPC wait timed out."""
         torch.cuda.synchronize(self.device)
-        err = int(self.err_buf[0].item())
+        err = int(self.ctrl_buf[1].item())
         if err != 0:
             raise RuntimeError(f"sp_fused_sconv IPC error bitmask: {err:#x}")
 
@@ -638,7 +633,7 @@ def sp_fused_sconv(
 
     if any_fake:
         cur_stream = fx.Stream(None)
-        ptr_args = (0,) * 23
+        ptr_args = (0,) * 20
     else:
         cur_stream = _ts.current_stream_arg(device)
         use_ctx = ctx is not None and world > 1
@@ -662,10 +657,7 @@ def sp_fused_sconv(
             int(owned.data_ptr()),
             int(ctx.ipc_me_va) if use_ctx else 0,
             int(ctx.peer_ipc_tab.data_ptr()) if use_ctx else 0,
-            int(ctx.epoch_buf.data_ptr()) if use_ctx else 0,
-            int(ctx.err_buf.data_ptr()) if use_ctx else 0,
-            int(ctx.halo_done_buf.data_ptr()) if use_ctx else 0,
-            int(ctx.post_done_buf.data_ptr()) if use_ctx else 0,
+            int(ctx.ctrl_buf.data_ptr()) if use_ctx else 0,
         )
 
     _ts._run_compiled(

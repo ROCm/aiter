@@ -301,10 +301,7 @@ def build_sp_short_conv_launcher(
         owned_va: fx.Int64,
         ipc_me_va: fx.Int64,
         peer_ipc_tab_va: fx.Int64,
-        epoch_va: fx.Int64,
-        err_va: fx.Int64,
-        halo_done_va: fx.Int64,
-        post_done_va: fx.Int64,
+        ctrl_va: fx.Int64,
         valid_rows_i32: fx.Int32,
         n_win_rows_i32: fx.Int32,
         batch_i32: fx.Int32,
@@ -312,6 +309,12 @@ def build_sp_short_conv_launcher(
         cache_s0_b_i64: fx.Int64,
         cache_s1_b_i32: fx.Int32,
     ):
+        # Packed 5-int32 device control block: [epoch, err, halo_done, post_done[0..1]].
+        epoch_va = ctrl_va
+        err_va = ctrl_va + fx.Int64(4)
+        halo_done_va = ctrl_va + fx.Int64(8)
+        post_done_va = ctrl_va + fx.Int64(12)
+
         lds_arr = (
             fx.SharedAllocator().allocate(fx.Array[fx.Int32, lds_dwords, 16]).peek()
         )
@@ -1317,10 +1320,7 @@ def build_sp_short_conv_launcher(
         owned_va: fx.Int64,
         ipc_me_va: fx.Int64,
         peer_ipc_tab_va: fx.Int64,
-        epoch_va: fx.Int64,
-        err_va: fx.Int64,
-        halo_done_va: fx.Int64,
-        post_done_va: fx.Int64,
+        ctrl_va: fx.Int64,
         valid_rows_i32: fx.Int32,
         n_win_rows_i32: fx.Int32,
         batch_i32: fx.Int32,
@@ -1350,10 +1350,7 @@ def build_sp_short_conv_launcher(
             owned_va,
             ipc_me_va,
             peer_ipc_tab_va,
-            epoch_va,
-            err_va,
-            halo_done_va,
-            post_done_va,
+            ctrl_va,
             valid_rows_i32,
             n_win_rows_i32,
             batch_i32,
