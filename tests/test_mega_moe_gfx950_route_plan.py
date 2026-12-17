@@ -313,6 +313,7 @@ def test_ergo_large_m_bf16_rows_specs(inter_dim):
             assert config.fused_stage1.dedup_rows, (mtpr, config)
             # Four combine waves a token: only the per-expert norm adds their parts' sums of squares.
             assert config.fused_stage2.comb_split == 4, (mtpr, config)
+            assert config.fused_stage1.khalf_pipe, (mtpr, config)
             assert post_norm_supported(config, per_expert=True)
             assert not post_norm_supported(config)
             _, c_spec = large_m_kernel_specs(
