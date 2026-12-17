@@ -264,6 +264,90 @@ def _paged_gqa_lds_reason(lds_bytes: int, use_k32: bool) -> str | None:
     return None
 
 
+def _build_merge_kernel(n_splits: int, head_dim: int):
+    """The split-merge kernel: one wave per ``(row, head, D slice)``."""
+    # The merge reduces LSE in one wave, so a lane owns this many splits.
+    merge_per_lane = (n_splits + 63) // 64
+    merge_slots = merge_per_lane * 64
+    merge_slice = _merge_slice(head_dim)
+
+    @fx.struct
+    class MergeStorage:
+        weights: fx.Array[Float32, merge_slots, 16]
+
+    @flyc.kernel(
+        name="qsa_sparse_gqa_merge_"
+        + kernel_signature(ns=n_splits, ds=merge_slice, d=head_dim),
+        known_block_size=[64, 1, 1],
+    )
+    def merge_kernel(
+        partial_out: fx.Tensor,
+        partial_lse: fx.Tensor,
+        out: fx.Tensor,
+    ):
+        row = fx.block_idx.x
+        head = fx.block_idx.y
+        d_slice = fx.block_idx.z
+        lane = fx.thread_idx.x
+        zero_f = Float32(0.0)
+        neg_inf = Float32(_NEG_INF)
+        # The wave reduces the LSEs, so past 64 splits a lane owns several.
+        # An empty split is -inf and must lose to any finite LSE.
+        lses = []
+        for j in range_constexpr(merge_per_lane):
+            s = lane + Int32(j * 64)
+            s_live = s < Int32(n_splits)
+            part_lse = partial_lse[s_live.select(s, Int32(0)), row, head]
+            lses.append(s_live.select(part_lse, neg_inf))
+
+        # The partial outputs do not depend on the weights, so issue them
+        # behind the LSE loads. The reduce, the weight stores and the barrier
+        # then run while they are in flight, and the LSE wait does not cover
+        # them because the loads complete in order. A lane past the slice
+        # reads lane 0's element; only lanes in the slice write.
+        in_slice = lane < Int32(merge_slice)
+        d = d_slice * Int32(merge_slice) + in_slice.select(lane, Int32(0))
+        parts = []
+        for s in range_constexpr(n_splits):
+            parts.append(Float32(partial_out[Int32(s), row, head, d]))
+
+        lse_max = lses[0]
+        for j in range_constexpr(merge_per_lane):
+            if const_expr(j > 0):
+                lse_max = fx.max(lse_max, lses[j], fastmath="nnan")
+        for sh in (32, 16, 8, 4, 2, 1):
+            lse_max = fx.max(
+                lse_max, fx.gpu.shuffle_xor(lse_max, sh, 64), fastmath="nnan"
+            )
+
+        merge_storage = fx.SharedAllocator().allocate(MergeStorage).peek()
+        weights = merge_storage.weights.view(fx.make_layout(merge_slots, 1))
+
+        with fastmath(None):
+            any_live = lse_max > neg_inf
+        lse_exp = any_live.select(lse_max, zero_f)
+        den = zero_f
+        for j in range_constexpr(merge_per_lane):
+            with fastmath(None):
+                split_live = lses[j] > neg_inf
+            lse_exp_j = split_live.select(lses[j], lse_exp)
+            w = split_live.select(fxmath.exp2(lse_exp_j - lse_exp), zero_f)
+            weights[lane + Int32(j * 64)] = w
+            den = den + w
+        for sh in (32, 16, 8, 4, 2, 1):
+            den = den + fx.gpu.shuffle_xor(den, sh, 64)
+        gpu.barrier()
+
+        if in_slice:
+            merged = zero_f
+            for s in range_constexpr(n_splits):
+                merged = merged + weights[Int32(s)] * parts[s]
+            value = (den > zero_f).select(merged / den, zero_f)
+            out[row, head, d] = value.to(BFloat16)
+
+    return merge_kernel
+
+
 def build_qsa_sparse_gqa_module(
     n_q_heads: int,
     n_kv_heads: int,
@@ -310,9 +394,6 @@ def build_qsa_sparse_gqa_module(
         raise ValueError("thread and column mappings must divide evenly")
     if n_splits < 1 or n_splits > 128:
         raise ValueError(f"n_splits must be in 1..128, got {n_splits}")
-    # The merge reduces LSE in one wave, so a lane owns this many splits.
-    merge_per_lane = (n_splits + 63) // 64
-    merge_slots = merge_per_lane * 64
     merge_slice = _merge_slice(head_dim)
     # Same predicate flydsl_qsa_paged_gqa_supported applies to the selected launch. Raising
     # here keeps a direct builder call from StopIteration on an empty gather
@@ -431,10 +512,6 @@ def build_qsa_sparse_gqa_module(
     lds_reason = _paged_gqa_lds_reason(lds_bytes, use_k32)
     if lds_reason is not None:
         raise ValueError(lds_reason)
-
-    @fx.struct
-    class MergeStorage:
-        weights: fx.Array[Float32, merge_slots, 16]
 
     @flyc.kernel(
         name="qsa_sparse_gqa_split_"
@@ -1484,75 +1561,7 @@ def build_qsa_sparse_gqa_module(
             )
             partial_lse[split, row, head] = lse
 
-    @flyc.kernel(
-        name="qsa_sparse_gqa_merge_"
-        + kernel_signature(ns=n_splits, ds=merge_slice, d=head_dim),
-        known_block_size=[64, 1, 1],
-    )
-    def merge_kernel(
-        partial_out: fx.Tensor,
-        partial_lse: fx.Tensor,
-        out: fx.Tensor,
-    ):
-        row = fx.block_idx.x
-        head = fx.block_idx.y
-        d_slice = fx.block_idx.z
-        lane = fx.thread_idx.x
-        zero_f = Float32(0.0)
-        neg_inf = Float32(_NEG_INF)
-        # The wave reduces the LSEs, so past 64 splits a lane owns several.
-        # An empty split is -inf and must lose to any finite LSE.
-        lses = []
-        for j in range_constexpr(merge_per_lane):
-            s = lane + Int32(j * 64)
-            s_live = s < Int32(n_splits)
-            part_lse = partial_lse[s_live.select(s, Int32(0)), row, head]
-            lses.append(s_live.select(part_lse, neg_inf))
-
-        # The partial outputs do not depend on the weights, so issue them
-        # behind the LSE loads. The reduce, the weight stores and the barrier
-        # then run while they are in flight, and the LSE wait does not cover
-        # them because the loads complete in order. A lane past the slice
-        # reads lane 0's element; only lanes in the slice write.
-        in_slice = lane < Int32(merge_slice)
-        d = d_slice * Int32(merge_slice) + in_slice.select(lane, Int32(0))
-        parts = []
-        for s in range_constexpr(n_splits):
-            parts.append(Float32(partial_out[Int32(s), row, head, d]))
-
-        lse_max = lses[0]
-        for j in range_constexpr(merge_per_lane):
-            if const_expr(j > 0):
-                lse_max = fx.max(lse_max, lses[j], fastmath="nnan")
-        for sh in (32, 16, 8, 4, 2, 1):
-            lse_max = fx.max(
-                lse_max, fx.gpu.shuffle_xor(lse_max, sh, 64), fastmath="nnan"
-            )
-
-        merge_storage = fx.SharedAllocator().allocate(MergeStorage).peek()
-        weights = merge_storage.weights.view(fx.make_layout(merge_slots, 1))
-
-        with fastmath(None):
-            any_live = lse_max > neg_inf
-        lse_exp = any_live.select(lse_max, zero_f)
-        den = zero_f
-        for j in range_constexpr(merge_per_lane):
-            with fastmath(None):
-                split_live = lses[j] > neg_inf
-            lse_exp_j = split_live.select(lses[j], lse_exp)
-            w = split_live.select(fxmath.exp2(lse_exp_j - lse_exp), zero_f)
-            weights[lane + Int32(j * 64)] = w
-            den = den + w
-        for sh in (32, 16, 8, 4, 2, 1):
-            den = den + fx.gpu.shuffle_xor(den, sh, 64)
-        gpu.barrier()
-
-        if in_slice:
-            merged = zero_f
-            for s in range_constexpr(n_splits):
-                merged = merged + weights[Int32(s)] * parts[s]
-            value = (den > zero_f).select(merged / den, zero_f)
-            out[row, head, d] = value.to(BFloat16)
+    merge_kernel = _build_merge_kernel(n_splits, head_dim)
 
     @flyc.jit
     def launch(
