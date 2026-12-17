@@ -13,7 +13,8 @@ gfx942 aliases K and V in one LDS tile so the tile stays under 64 KiB.
 gfx950 decode still overlays one tile. Only gfx950 prefill stores K and V
 separately (``split_kv_lds``) and gathers this tile's V after K is
 visible so QK can run while V is in flight.  Softmax stays in registers
-(full-D QK on every wave, in-wave P transpose); LDS is MMA scratch only.
+(full-D QK on every wave, in-wave P transpose); LDS is MMA scratch, which
+decode also uses once to share a workgroup's single Q load across waves.
 Expand, partial RoPE, and the sigmoid output gate remain outside paged GQA.
 
 The GQA shape is a build parameter: the caller's tensors supply it.
@@ -469,6 +470,10 @@ def build_qsa_sparse_gqa_module(
     qk_sub_per_wave = n_subtiles // num_waves if qk_split else n_subtiles
     # One 4-wide f32 C fragment per lane per subtile.
     qk_score_slots = n_subtiles * 64 * 4 if qk_split else 1
+    # Decode loads Q once per workgroup: each wave takes qk_steps / num_waves
+    # K32 steps and the KV tile shares them. The gather map makes D a multiple
+    # of 64 at 128 threads and of 128 at 256, so the steps always divide.
+    q_load_steps = qk_steps // num_waves if decode_tr_pv else qk_steps
 
     def make_k_lds_view(k_arr, offset, shape):
         # gfx942 K tile. The offset selects this gather chunk.
@@ -905,9 +910,13 @@ def build_qsa_sparse_gqa_module(
             num_records_bytes=group_size * head_dim * 2,
         )
         q_frags = []
-        for ks in range_constexpr(qk_steps):
+        for j in range_constexpr(q_load_steps):
+            if const_expr(decode_tr_pv):
+                q_k0 = (wave * Int32(q_load_steps) + Int32(j)) * Int32(qk_k)
+            else:
+                q_k0 = Int32(j * qk_k)
             q_tile = fx.make_view(
-                fx.get_iter(q_group) + Int32(ks * qk_k),
+                fx.get_iter(q_group) + q_k0,
                 fx.make_layout((16, qk_k), (head_dim, 1)),
             )
             q_src = qk_q_copy.partition_S(q_tile)
@@ -928,9 +937,37 @@ def build_qsa_sparse_gqa_module(
         phys0 = load_page(tok0)
         phys1 = load_page(tok1) if const_expr(decode_tr_pv) else None
 
+        # The 16-row Q tile is exactly the BN16 KV tile, (step, lane)-major so
+        # every write and read is one conflict-free 16-byte lane vector. The
+        # first tile's opening barrier keeps the K store behind these reads.
+        q_lds_layout = fx.make_layout(qk_vec, 1)
+        if const_expr(decode_tr_pv):
+            for j in range_constexpr(q_load_steps):
+                q_slot = (wave * Int32(q_load_steps) + Int32(j)) * Int32(64) + lane
+                q_st = fx.make_rmem_tensor(q_lds_layout, BFloat16)
+                fx.memref_store_vec(fx.Vector(fx.memref_load_vec(q_frags[j])), q_st)
+                fx.copy(
+                    lds_copy,
+                    q_st,
+                    fx.make_view(k_arr.ptr + q_slot * Int32(qk_vec), q_lds_layout),
+                )
+            gpu.barrier()
+
         q_regs = []
         for ks in range_constexpr(qk_steps):
-            q_vec = fx.Vector(fx.memref_load_vec(q_frags[ks]))
+            if const_expr(decode_tr_pv):
+                q_ld = fx.make_rmem_tensor(q_lds_layout, BFloat16)
+                fx.copy(
+                    lds_copy,
+                    fx.make_view(
+                        k_arr.ptr + (Int32(ks * 64) + lane) * Int32(qk_vec),
+                        q_lds_layout,
+                    ),
+                    q_ld,
+                )
+                q_vec = fx.Vector(fx.memref_load_vec(q_ld))
+            else:
+                q_vec = fx.Vector(fx.memref_load_vec(q_frags[ks]))
             if const_expr(decode_tr_pv):
                 # Packed cndmask. The per-element f32 round-trip packed with
                 # v_perm, so out-of-range heads are zeroed here.
