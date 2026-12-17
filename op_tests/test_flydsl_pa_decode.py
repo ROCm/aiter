@@ -1612,6 +1612,33 @@ _FP8_CASES = _COMMON_CASES + [
         },
     ),
     ("mtp8-g8-page128", {"query_length": 8, "block_size": 128, "max_partitions": 7}),
+    # Four query splits of 17-tile tasks on 16 workgroups: gfx950 launches
+    # them split-major and reduces the planned partials (op_epilog pout_slot).
+    (
+        "mtp4-g16-page128-split-major",
+        {
+            "query_length": 4,
+            "kv_heads": 2,
+            "group_size": 16,
+            "block_size": 128,
+            "lengths": (4100, 4100),
+            "max_partitions": 4,
+            "split_major": True,
+        },
+    ),
+    # ATOM-style table bound: plan capacity makes the grid busy, so gfx950
+    # streams the 512 B K rows of a single M-tile (STREAM_KV).
+    (
+        "head512-page16-busy-stream",
+        {
+            "head_dim": 512,
+            "block_size": 16,
+            "lengths": (4096, 4096),
+            "max_partitions": None,
+            "table_width": 8192,
+            "max_context": None,
+        },
+    ),
 ]
 _BF16_CASES = _COMMON_CASES + [
     *_NONCAUSAL_CASES,
@@ -1735,6 +1762,7 @@ _BF16_CASES = _COMMON_CASES + [
             "block_size": 128,
             "max_partitions": 7,
             "quant": "fallback",
+            "split_major": True,
         },
     ),
     (
@@ -1866,6 +1894,18 @@ _BF16_CASES = _COMMON_CASES + [
             "lengths": (0, 1, 257, 300, 512),
             "max_partitions": None,
             "table_width": 768,
+            "max_context": None,
+        },
+    ),
+    # Busy-grid STREAM_KV on gfx950: 512 B BF16 K rows of a single M-tile.
+    (
+        "head256-page64-busy-stream",
+        {
+            "head_dim": 256,
+            "block_size": 64,
+            "lengths": (8192,) * 4,
+            "max_partitions": None,
+            "table_width": 2048,
             "max_context": None,
         },
     ),
@@ -2918,6 +2958,116 @@ def _check_select_rejected(monkeypatch, invalid, error, match):
         )
 
 
+def _gfx950_select(monkeypatch, **overrides):
+    """Cache key and traits a 256-CU gfx950 selects (host-side only)."""
+    traits = importlib.import_module("aiter.ops.flydsl.kernels.pa_decode.traits")
+    monkeypatch.setattr(traits, "get_rocm_arch", lambda: "gfx950")
+    kwargs = dict(
+        head_dim=128,
+        query_group_size=16,
+        block_size=128,
+        num_seqs=1,
+        num_kv_heads=1,
+        num_compute_units=256,
+        work_capacity=1,
+        query_length=4,
+        kv_dtype=torch.float8_e4m3fn,
+        query_dtype=torch.bfloat16,
+    )
+    kwargs.update(overrides)
+    schedule = traits.PaDecodeSchedule.select(**kwargs)
+    return schedule.cache_key, traits.PaDecodeTraits.create(schedule)
+
+
+@pytest.mark.parametrize(
+    "kv_dtype, trans_v, group, capacity, context, splits",
+    [
+        # FP8 plain V: four splits while one split CTA fits per CU, then two
+        # (four ran 1.07-1.14x slower at 102-128 tasks with cold KV).
+        pytest.param(torch.float8_e4m3fn, False, 16, 64, 32768, 4, id="fp8-plain-v-64"),
+        pytest.param(torch.float8_e4m3fn, False, 16, 65, 32768, 2, id="fp8-plain-v-65"),
+        pytest.param(
+            torch.float8_e4m3fn, True, 16, 128, 32768, 4, id="fp8-trans-v-128"
+        ),
+        # G8 MTP4 splits in two, so each CTA still fills a 16-row M-tile.
+        pytest.param(torch.float8_e4m3fn, True, 8, 128, 32768, 2, id="fp8-g8-mtile"),
+        # BF16 D128: two splits while the tasks fill a quarter of the CUs.
+        pytest.param(torch.bfloat16, True, 16, 64, 32768, 2, id="bf16-64"),
+        pytest.param(torch.bfloat16, True, 16, 65, 32768, 1, id="bf16-65"),
+        # FP8 also bounds the tiles to eight per CU.
+        pytest.param(
+            torch.float8_e4m3fn, True, 16, 16, 2048 * 256, 4, id="fp8-tile-bound"
+        ),
+        pytest.param(
+            torch.float8_e4m3fn, True, 16, 16, 2048 * 256 + 1, 1, id="fp8-past-bound"
+        ),
+    ],
+)
+def test_pa_decode_gfx950_mtp_query_split(
+    monkeypatch, kv_dtype, trans_v, group, capacity, context, splits
+):
+    key, _ = _gfx950_select(
+        monkeypatch,
+        kv_dtype=kv_dtype,
+        trans_v=trans_v,
+        query_group_size=group,
+        work_capacity=capacity,
+        max_context_length=context,
+    )
+    assert key.query_splits == splits
+
+
+@pytest.mark.parametrize(
+    "capacity, per_token, context, split_major",
+    [
+        # Split CTAs launch split-major while the tasks fill a quarter of the
+        # CUs; per-token FP8 splits only while the plan has empty slots.
+        pytest.param(64, False, 2048 * 256, True, id="quarter"),
+        pytest.param(65, False, 2048 * 256, False, id="past-quarter"),
+        pytest.param(16, True, 1024, True, id="per-token-empty-slots"),
+        pytest.param(16, True, 2048 * 256, False, id="per-token-full"),
+    ],
+)
+def test_pa_decode_gfx950_split_major(
+    monkeypatch, capacity, per_token, context, split_major
+):
+    key, _ = _gfx950_select(
+        monkeypatch,
+        work_capacity=capacity,
+        max_context_length=context,
+        per_token_kv=per_token,
+    )
+    assert key.query_splits > 1
+    assert key.split_major == split_major
+
+
+@pytest.mark.parametrize(
+    "head_dim, kv_dtype, block_size, stream",
+    [
+        # Busy grids stream single M-tiles from 512 B K rows; BF16 D192's
+        # 384 B rows ran 1.04x slower streamed.
+        pytest.param(192, torch.bfloat16, 64, False, id="bf16-d192"),
+        pytest.param(512, torch.float8_e4m3fn, 16, True, id="fp8-d512"),
+    ],
+)
+def test_pa_decode_gfx950_busy_grid_streaming(
+    monkeypatch, head_dim, kv_dtype, block_size, stream
+):
+    key, traits = _gfx950_select(
+        monkeypatch,
+        head_dim=head_dim,
+        kv_dtype=kv_dtype,
+        block_size=block_size,
+        query_group_size=8,
+        query_length=1,
+        num_seqs=2,
+        work_capacity=512,
+        max_context_length=131072,
+    )
+    assert key.busy_grid
+    assert traits.STREAM_KV == stream
+
+
 def _one_hot_kv(key, value, table, context, compute_type, tokens_per_channel=256):
     """Zero K and one-hot V in channel (token // tokens_per_channel) % dim.
 
@@ -3002,6 +3152,16 @@ def _check_pipe_policy(pa, case, arch, compile_kwargs):
         schedule = PaDecodeSchedule.select(**schedule_kwargs)
         fused = PaDecodeTraits.create(schedule).MTP4_FUSED
         assert fused == (tuned and case["mtp4_fused"])
+    if (
+        case["split_major"] is not None
+        and arch == "gfx950"
+        and schedule_kwargs["num_compute_units"] == 256
+        and not schedule_kwargs.get("per_token_kv", False)
+    ):
+        # The tuned 256-CU launch order these cases cover (op_epilog pout_slot
+        # under several KV heads); per-token full plans stay slot-major.
+        schedule = PaDecodeSchedule.select(**schedule_kwargs)
+        assert schedule.cache_key.split_major == case["split_major"]
     if case["pipe"]:
         traits = PaDecodeTraits.create(PaDecodeSchedule.select(**schedule_kwargs))
         assert traits.D256_PIPE == (arch == "gfx950")
@@ -3171,6 +3331,7 @@ def _run_pa_decode_case(case, device, monkeypatch):
             "pipe": False,
             "staged": None,
             "nhd_bufs": None,
+            "split_major": None,
             "nhd_contracts": False,
             "invalid_kind": "bf16",
             "plan_free": False,

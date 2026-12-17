@@ -456,14 +456,6 @@ class PaDecodeSchedule:
                         and tile_demand <= 8 * num_compute_units
                     )
                 )
-                # gfx950: only while each workgroup walks two or more KV tiles.
-                # With one tile per workgroup every split CTA re-reads that tile,
-                # which cold KV pays from HBM (B1 32K MTP: 1.06-1.12x slower).
-                and (
-                    not is_gfx950
-                    or tile_demand is None
-                    or tile_demand >= 2 * split_workgroups
-                )
             ):
                 # MTP tiles with idle CUs: per-CTA latency dominates,
                 # so split the query positions over more CTAs (re-reading K/V
@@ -482,7 +474,13 @@ class PaDecodeSchedule:
                             else (
                                 2 * num_compute_units
                                 if head_dim <= 64
-                                else num_compute_units
+                                # gfx950 D128 at 128 tasks ran 1.02-1.05x
+                                # slower split with cold KV.
+                                else (
+                                    num_compute_units // 2
+                                    if is_gfx950 and head_dim <= 128
+                                    else num_compute_units
+                                )
                             )
                         )
                         # Four D128 M-tiles hold 360 VGPRs; on busy gfx942
@@ -497,8 +495,28 @@ class PaDecodeSchedule:
                         )
                     ):
                         query_splits = 2
-                elif query_length % 4 == 0 and (
-                    sliding_window > 0 or 4 * split_workgroups <= 3 * num_compute_units
+                elif (
+                    query_length % 4 == 0
+                    # gfx950 splits no finer than one full M-tile per CTA:
+                    # G8 MTP4 in four (8-row CTAs) ran 1.10x slower.
+                    and (
+                        not is_gfx950
+                        or query_length // 4 * query_group_size >= MFMA_MNK
+                    )
+                    and (
+                        sliding_window > 0
+                        or (
+                            4 * split_workgroups <= 3 * num_compute_units
+                            # gfx950 plain V: past one split CTA per CU, four
+                            # splits ran 1.07-1.14x slower with cold KV (102-128
+                            # tasks); two splits still gain there.
+                            and (
+                                not is_gfx950
+                                or trans_v
+                                or 4 * split_workgroups <= num_compute_units
+                            )
+                        )
+                    )
                 ):
                     query_splits = 4
                 elif query_length % 2 == 0 and split_workgroups <= num_compute_units:
@@ -717,9 +735,12 @@ class PaDecodeSchedule:
                 is_gfx950
                 and kv_dtype != MXFP4_KV_DTYPE
                 and (kv_dtype in FP8_KV_DTYPES or head_dim <= 128)
-                # Per-token FP8 query splits (TUNED_PER_TOKEN) ran 1.05-1.10x
-                # slower split-major (UT mtp4-g16-page128-merge, cold KV).
-                and not per_token_kv
+                # Per-token FP8 (TUNED_PER_TOKEN) gains only while the plan has
+                # empty slots to skip; on full plans split-major ran 1.01-1.10x
+                # slower (UT mtp4-g16-page128-merge and -direct, cold KV).
+                and (
+                    not per_token_kv or split_workgroups < work_capacity * num_kv_heads
+                )
                 and split_workgroups <= num_compute_units // 4
             )
         ) and (
