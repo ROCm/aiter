@@ -25,6 +25,7 @@ from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
 )
 
 from .. import buffer_ops
+from ..act import swiglu_mul_batch
 from ..kernels_common import LOG2E
 from ..mega_moe.gemm2 import mma_one_j, scale_mma_atoms, scale_view
 from ..mxfp4_gemm_common import (
@@ -87,7 +88,8 @@ def _gate_up_batch(
     Keep the original SiLU implementation as the default fast path so existing
     code objects remain bitwise stable.  SiTUv2 reuses the batched
     transcendental helpers of AITER's generic mixed-MoE kernel.  The host
-    accepts only ``silu`` and ``situv2``.
+    accepts ``silu``, ``situv2`` and ``swigluoai`` (MegaMoEV2's
+    SwiGLU-OAI, ``act.swiglu_mul_batch``).
     """
 
     if act == "silu" and swiglu_limit is None:
@@ -102,6 +104,9 @@ def _gate_up_batch(
         return _silu_mul_batch(
             [fmin_f32(g, hi) for g in gs], [fclamp_f32(u, lo, hi) for u in us]
         )
+
+    if act == "swigluoai":
+        return swiglu_mul_batch(gs, us, fx.Float32(-float(swiglu_limit)))
 
     if act == "situv2":
         consts = situv2_consts(

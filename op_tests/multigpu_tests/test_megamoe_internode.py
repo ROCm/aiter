@@ -154,7 +154,12 @@ def parse_args(argv=None):
     p.add_argument("--inter-dim", type=int)
     p.add_argument("--experts", type=int)
     p.add_argument("--topk", type=int)
-    p.add_argument("--activation", "--act", choices=("silu", "situv2"))
+    p.add_argument("--activation", "--act", choices=("silu", "situv2", "swigluoai"))
+    p.add_argument(
+        "--swiglu-limit",
+        type=float,
+        help="override the network's swiglu_limit (swigluoai needs one > 0)",
+    )
     p.add_argument("--situ-beta", type=float, default=1.0)
     p.add_argument("--situ-linear-beta", type=float, default=1.0)
     p.add_argument("--tpr-list", default="512", help="tokens per rank, comma separated")
@@ -322,7 +327,14 @@ def split_choices(parser, flag, value, allowed):
 
 def resolve_network(args):
     net = dict(NETWORKS[args.network])
-    for key in ("model_dim", "inter_dim", "experts", "topk", "activation"):
+    for key in (
+        "model_dim",
+        "inter_dim",
+        "experts",
+        "topk",
+        "activation",
+        "swiglu_limit",
+    ):
         if getattr(args, key) is not None:
             net[key] = getattr(args, key)
     if args.smallop_quant:
@@ -395,8 +407,8 @@ class Shape:
             raise ValueError("experts must be a positive multiple of the EP size")
         if not 1 <= self.topk <= 16:
             raise ValueError("topk must be in [1, 16] for the rank-slot ABI")
-        if self.activation not in ("silu", "situv2"):
-            raise ValueError("activation must be silu or situv2")
+        if self.activation not in ("silu", "situv2", "swigluoai"):
+            raise ValueError("activation must be silu, situv2 or swigluoai")
 
     @property
     def local_experts(self) -> int:
@@ -1147,11 +1159,10 @@ class MoriSmallOp:
             if quant == "a4w4" or separated_weights
             else a8w4_weights
         )
-        self.activation = (
-            aiter.ActivationType.Situv2
-            if shape.activation == "situv2"
-            else aiter.ActivationType.Silu
-        )
+        self.activation = {
+            "situv2": aiter.ActivationType.Situv2,
+            "swigluoai": aiter.ActivationType.Swiglu,
+        }.get(shape.activation, aiter.ActivationType.Silu)
         self.gate_mode = (
             GateMode.SEPARATED.value
             if quant == "a4w4" or separated_weights
@@ -1423,7 +1434,10 @@ class MoriSmallOp:
                     gate, up = gate.clamp(max=self.swiglu_limit), up.clamp(
                         -self.swiglu_limit, self.swiglu_limit
                     )
-                activated = gate * torch.sigmoid(gate) * up
+                if shape.activation == "swigluoai":
+                    activated = gate * torch.sigmoid(1.702 * gate) * (up + 1)
+                else:
+                    activated = gate * torch.sigmoid(gate) * up
             aq, asc = self._quant_op(activated.bfloat16(), quant_mode="fp8")
             a = aq.float() * e8m0_to_f32(asc).repeat_interleave(32, dim=-1)
             values = ((a @ w2[expert].T) * weights[row, slot, None]).bfloat16().float()
