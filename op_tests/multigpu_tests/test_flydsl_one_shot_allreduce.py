@@ -44,6 +44,15 @@ see a read of a stale inbox slot: the stale data is the right answer. The
 slots are re-armed rather than flagged, so the run also feeds the kernel the
 NaN pattern it uses as a sentinel.
 
+``test_one_shot_allreduce_late_rank`` makes one rank late for every call, with
+GEMMs on a side stream of that rank, on 8-wave blocks. Its peers' data is then
+already in its inbox when its kernel starts, so its first wave finishes a round
+in a few microseconds, and a wave that the GEMMs keep from starting can read the
+block's colour after that first wave has stored the next one. Such a wave works
+a round ahead and the group hangs. The colour store must wait for every wave of
+the block; without that barrier, a late wave hangs the group. It runs under
+``--full`` only.
+
 ``--extended`` adds what production does not run: spot checks of pinned
 configurations no shipped rung uses, at each world size run, and the spot-check
 shapes on the production engine too. For the fused one-shot it adds the pinned
@@ -340,6 +349,21 @@ SQNR_FLOOR_DB = 45.0
 # spawn instead of leaving it to CI's per-file timeout. A full default run of
 # either FlyDSL all-reduce test takes a few minutes, JIT included.
 SPAWN_TIMEOUT_S = 600
+
+# Late-rank test: one rung of 8-wave blocks (the widest one-shot block), the
+# payload (whole rows of ROW), calls, the _sleep cycles that make the last rank
+# late before each call, and the side-stream GEMMs it keeps queued.
+LATE_RANK_RUNG = {"atoms": 2, "grid_cap": 64, "fanout": "peer", "block": 512}
+LATE_RANK_ROWS = 256
+LATE_RANK_CALLS = 50_000
+LATE_RANK_SLEEP_CYCLES = 20_000
+LATE_RANK_GEMMS = 4
+LATE_RANK_GEMM_DIM = 2048
+# Calls per batch: each ends with a stream sync, which paces the CPU against the
+# GPU, and a check of the last call's result. The spawn timeout is the hang
+# deadline; the run takes well under a minute with a cold JIT cache.
+LATE_RANK_BATCH = 64
+LATE_RANK_TIMEOUT_S = 180
 
 ZERO_BYTES_TIMEOUT_S = 300
 ZERO_BYTES_HIDDENS = (4096, 2880)
@@ -1100,6 +1124,59 @@ def _zero_bytes_rank(rank: int, tp: int, init_method: str, operation: str) -> di
     finally:
         _teardown(eng, cpu_group)
     return {"rows": rows}
+
+
+def _late_rank(rank: int, tp: int, init_method: str, calls: int) -> dict:
+    """One rank of the late-rank spawn.
+
+    The last rank sleeps on its stream before every call and keeps GEMMs queued
+    on a side stream; every rank runs the same pinned 8-wave rung. The result of
+    the last call of every batch is checked, after ``out`` is filled with NaN.
+    A hang blocks the batch sync; the spawn's timeout then terminates the pool,
+    since a teardown would wait on the stuck kernel as well.
+    """
+    device = torch.device(f"cuda:{rank}")
+    torch.cuda.set_device(device)
+    cpu_group = _init_dist(rank, tp, init_method, stock=False).cpu_group
+    eng = _engine(rank, tp, cpu_group, device, LATE_RANK_RUNG)
+    parts = _parts(LATE_RANK_ROWS, ROW, tp, 31337, device)
+    inp = parts[rank].contiguous()
+    out = torch.empty_like(inp)
+    exact = _rank_order_sum(parts)
+    late = rank == tp - 1
+    if late:
+        # Side-stream GEMMs only contend for the CUs; their values are noise.
+        side = torch.cuda.Stream(device=device)
+        gemm = torch.randn(
+            LATE_RANK_GEMM_DIM, LATE_RANK_GEMM_DIM, dtype=torch.bfloat16, device=device
+        )
+        gemm_out = torch.empty_like(gemm)
+        # The first GEMM pays the BLAS start-up; keep it out of the loop.
+        with torch.cuda.stream(side):
+            torch.matmul(gemm, gemm, out=gemm_out)
+        side_done = None
+    torch.cuda.synchronize()
+    import torch.distributed as dist
+
+    dist.barrier(group=cpu_group)
+    mismatches = 0
+    for start in range(0, calls, LATE_RANK_BATCH):
+        stop = min(start + LATE_RANK_BATCH, calls)
+        for call in range(start, stop):
+            if late:
+                if side_done is None or side_done.query():
+                    with torch.cuda.stream(side):
+                        for _ in range(LATE_RANK_GEMMS):
+                            torch.matmul(gemm, gemm, out=gemm_out)
+                    side_done = side.record_event()
+                torch.cuda._sleep(LATE_RANK_SLEEP_CYCLES)
+            if call == stop - 1:
+                out.fill_(float("nan"))
+            eng.allreduce(inp, out)
+        torch.cuda.current_stream().synchronize()
+        mismatches += int((out.view(torch.int16) != exact.view(torch.int16)).sum())
+    _teardown(eng, cpu_group)
+    return {"calls": calls, "mismatches": mismatches}
 
 
 def _spawn(target, world_size: int, *, timeout: float | None = None, **kwds) -> list:
@@ -3146,6 +3223,30 @@ def test_one_shot_allreduce_zero_bytes(tp, operation):
     }
 
 
+@benchmark()
+def test_one_shot_allreduce_late_rank(tp, calls):
+    """One rank always late, with GEMMs beside it: no wave may start a round
+    ahead of its block (see the module docstring)."""
+    try:
+        ranks = _spawn(_late_rank, tp, timeout=LATE_RANK_TIMEOUT_S, calls=calls)
+        fails = [
+            f"rank {rank}: {r['mismatches']} bf16 lanes differ from the rank-order "
+            "reference"
+            for rank, r in enumerate(ranks)
+            if r["mismatches"]
+        ]
+    except multiprocessing.TimeoutError:
+        ranks = None
+        fails = [
+            (
+                "hang: timed out; a wave of an 8-wave block most likely read the "
+                "colour after thread 0 had stored the next one"
+            )
+        ]
+    _check(f"tp={tp} late rank", fails)
+    return {"gfx": ARCH, "hung": ranks is None}
+
+
 def _summarize(name: str, rows: list[dict]) -> None:
     if rows:
         df = pd.DataFrame(rows).drop(columns=list(KNOBS), errors="ignore")
@@ -3342,6 +3443,12 @@ def _verify(args, tps, dts, configs, given, link) -> None:
         _summarize(
             "flydsl one-shot allreduce zero bytes",
             [test_one_shot_allreduce_zero_bytes(tp, "ar") for tp in tps],
+        )
+    # The stress test runs tens of thousands of calls per world size: --full only.
+    if ladder and given is None and args.full:
+        _summarize(
+            "flydsl one-shot allreduce late rank",
+            [test_one_shot_allreduce_late_rank(tp, LATE_RANK_CALLS) for tp in tps],
         )
 
 
