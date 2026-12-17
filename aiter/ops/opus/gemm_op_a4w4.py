@@ -27,18 +27,33 @@ layout constraints, the split-K planning (:func:`_a4w4_plan`,
   ``e8m0_shuffle``), 2D [batch * rows, K/32] or 3D [batch, rows, K/32] with
   rows >= M / N (no padding needed).
 
-Any M >= 1; N % 8 == 0; K % 256 == 0; M, N, K below 2^31 - 255 (the kernels
-index with int32). Output bf16 [M, N] (or [batch, M, N]). Python rejects any other
-shape before a kid is selected or launched (:func:`_check_a4w4_shape`).
+Shapes the entry takes: M >= 1; N % 8 == 0 (C columns past N are dropped per
+stored piece, 8 bf16 in the 2x2 pipeline, not per column); K % 256 == 0 (every
+kid's K tile is 256, with no K tail); M, N, K below
+2^31 - 255 (the kernels index with int32). Output bf16 [M, N] (or [batch, M, N]).
+Python rejects any other shape before a kid is selected or launched
+(:func:`_check_a4w4_shape`).
 
-Each kid also addresses one tile of A / B / C through a 32-bit buffer range with
-int offsets, so a kid with a B_M x B_N tile needs max(B_M, B_N) * K / 2 < 2^31
-and 2 * B_M * N < 2^31 bytes (:func:`_tile_ranges_fit`; e.g. K <= 2^24 - 256 and
-N <= 2^22 - 8 on a 256x256 tile). The heuristic leaves a kid that does not fit
-out; an explicit kid raises.
+What one kid runs natively is narrower than that, per kid:
 
-Local kids (``a4w4/gfx950/256``, plain; CU256 only, where the heuristic is
-calibrated): 100-105 persistent, 110-115 one
+* M / N that end inside a tile: the kids with M / N boundary handling only
+  (100-105, 110-115, 500-504). Kid 130 ("nob") has none and needs
+  M % 256 == 0 and N % 256 == 0.
+* Each kid addresses one tile of A / B / C through a 32-bit buffer range with
+  int offsets, so a kid with a B_M x B_N tile needs max(B_M, B_N) * K / 2 < 2^31
+  and 2 * B_M * N < 2^31 bytes (:func:`_tile_ranges_fit`; e.g. K <= 2^24 - 256
+  and N <= 2^22 - 8 on a 256x256 tile).
+* The small-tile kids have the launch grid and split-K limits listed below.
+
+:func:`_a4w4_plan` enforces these: an explicit kid outside its limits raises
+before the launch. The checks keep the 32-bit ranges and the launch grid from
+overflowing; they do not widen what a kernel addresses. The heuristic leaves a
+kid that does not fit out, which makes the shape run on another kid, not on the
+one that was left out.
+
+Local kids (``a4w4/gfx950``, plain; enabled on a 256-CU device only,
+``A4W4_PLAIN_CUS``: the heuristic is calibrated there, and a device with another
+CU count gets none of them): 100-105 persistent, 110-115 one
 tile per block, 130 persistent without M/N boundary handling (the pre-compiled
 2x2 pipeline, ``gen_co/gfx950/a4w4``), 500-504 the JIT-built 1x4 small-tile pipeline
 (launch grid (tiles of N, tiles of M, batch * split_k): ceil(M / B_M) <= 65536 and
@@ -220,6 +235,19 @@ def _small_grid_fits(B_M: int, M: int, batch: int, S: int) -> bool:
     return _cdiv(M, B_M) <= _GRID_DIM_MAX and batch * S <= _GRID_DIM_MAX
 
 
+def _splitk_padded(B_M: int, B_N: int, M: int, N: int) -> int:
+    """Elements of one [padded_M][padded_N] split-K partial (M, N up to whole tiles)."""
+    return _cdiv(M, B_M) * B_M * _cdiv(N, B_N) * B_N
+
+
+def _splitk_partials_fit(
+    B_M: int, B_N: int, M: int, N: int, batch: int, S: int
+) -> bool:
+    """Whether the fp32 partials [S][batch][padded_M][padded_N] of a small-tile kid
+    stay in the 32-bit range the shared split-K reduce kernel addresses."""
+    return 4 * S * batch * _splitk_padded(B_M, B_N, M, N) <= _SPLITK_PARTIAL_BYTES_MAX
+
+
 def _check_a4w4_shape(M: int, N: int, K: int, batch: int) -> None:
     """Reject a shape no a4w4 plain kid runs (the C++ entry repeats these checks)."""
     if M < 1 or batch < 1:
@@ -278,8 +306,8 @@ def _a4w4_plan(
                 f"{_SPLITK_REDUCE_ROWS_MAX} (one split-K reduce block per output "
                 f"row), got M={M} batch={batch}; do not split K"
             )
-        padded = _cdiv(M, inst.B_M) * inst.B_M * _cdiv(N, inst.B_N) * inst.B_N
-        if 4 * S * batch * padded > _SPLITK_PARTIAL_BYTES_MAX:
+        padded = _splitk_padded(inst.B_M, inst.B_N, M, N)
+        if not _splitk_partials_fit(inst.B_M, inst.B_N, M, N, batch, S):
             raise ValueError(
                 f"OPUS a4w4 kid {kid}: split_k={S} needs {4 * S * batch * padded} "
                 f"bytes of fp32 partials, over the {_SPLITK_PARTIAL_BYTES_MAX} the "

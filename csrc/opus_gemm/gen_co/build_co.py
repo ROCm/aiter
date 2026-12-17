@@ -914,13 +914,6 @@ def build_one(k, args, llvm_bin, workdir):
     return info
 
 
-# gfx950 CO families: their declared manifests (separate kid spaces) and image dirs.
-_GFX950_CO_FAMILIES = {
-    "a8w8_blockscale_bpreshuffle": gfx950_co_kernels_declared,
-    "a8w8_blockscale_mxfp8": gfx950_mxfp8_co_kernels_declared,
-}
-
-
 # Device-only clang++ flags of every gfx950 a4w4 entry (build_one_a4w4, recorded in build_info.json).
 _A4W4_FLAGS = ["--cuda-device-only", "-D__HIPCC_RTC__", "-O3", "-std=c++17"]
 
@@ -1041,6 +1034,13 @@ def build_one_a4w4(k, args, llvm_bin, workdir):
         **target_md,
         **md,
     }
+
+
+# gfx950 CO families: their declared manifests (separate kid spaces) and image dirs.
+_GFX950_CO_FAMILIES = {
+    "a8w8_blockscale_bpreshuffle": gfx950_co_kernels_declared,
+    "a8w8_blockscale_mxfp8": gfx950_mxfp8_co_kernels_declared,
+}
 
 
 # ---------------------------------------------------------------------------

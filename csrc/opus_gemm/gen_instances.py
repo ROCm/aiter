@@ -1585,12 +1585,13 @@ if __name__ == "__main__":
                 out.append(path)
         return out
 
+    # Only the kernels enabled on the target's CU count are emitted for it.
     available = {
         KernelKey(family, gfx, cu, kid): instance
         for gfx, cu in targets
         for family, arches in KERNEL_REGISTRY.items()
         if _registry_arch(gfx) in arches
-        for kid, instance in get_registry(family, gfx, cu).items()
+        for kid, instance in get_registry(family, gfx, cu, enabled_only=True).items()
     }
     csv_keys = set()
     for path in _expand_tune_paths(args.tune_files):

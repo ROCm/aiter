@@ -4,7 +4,11 @@
 
 import os
 
-from opus_gemm_common import A4W4_CO_PIPELINE_HEADER, OpusGemmInstance, mxfp8_direction
+from opus_gemm_common import (
+    A4W4_CO_PIPELINE_HEADER,
+    OpusGemmInstance,
+    mxfp8_direction,
+)
 
 from codegen.common import (
     WARP_SIZE,
@@ -17,9 +21,9 @@ from codegen.common import (
 # ---------------- gfx950 arch-override maps ----------------
 
 PIPELINE_HEADER_MAP = {
+    "a8w8_blockscale_mxfp8": "gfx950/opus_gemm_pipeline_a8w8_blockscale_mxfp8_4wave_gfx950.cuh",
     "a4w4_mxfp4_nt_co": A4W4_CO_PIPELINE_HEADER,
     "a4w4_mxfp4_nt_small": "gfx950/opus_gemm_pipeline_a4w4_mxfp4_nt_small_gfx950.cuh",
-    "a8w8_blockscale_mxfp8": "gfx950/opus_gemm_pipeline_a8w8_blockscale_mxfp8_4wave_gfx950.cuh",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "gfx950/opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
     "a4w4_mxfp4_nt_bpreshuffle_co": "gfx950/opus_gemm_pipeline_a4w4_mxfp4_nt_bpreshuffle_gfx950.cuh",
     "a4w4_mxfp4_nt_bpreshuffle_small": "gfx950/opus_gemm_pipeline_a4w4_mxfp4_nt_bpreshuffle_small_gfx950.cuh",
@@ -65,9 +69,9 @@ PIPELINE_HEADER_MAP_4G_SAFE = {
 }
 
 TRAITS_HEADER_MAP = {
+    "a8w8_blockscale_mxfp8": "gfx950/opus_gemm_traits_a8w8_blockscale_mxfp8_4wave_gfx950.cuh",
     "a4w4_mxfp4_nt_co": "gfx950/opus_gemm_traits_a4w4_mxfp4_nt_gfx950.cuh",
     "a4w4_mxfp4_nt_small": "gfx950/opus_gemm_traits_a4w4_mxfp4_nt_small_gfx950.cuh",
-    "a8w8_blockscale_mxfp8": "gfx950/opus_gemm_traits_a8w8_blockscale_mxfp8_4wave_gfx950.cuh",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "gfx950/opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
     "a4w4_mxfp4_nt_bpreshuffle_co": "gfx950/opus_gemm_traits_a4w4_mxfp4_nt_bpreshuffle_gfx950.cuh",
     "a4w4_mxfp4_nt_bpreshuffle_small": "gfx950/opus_gemm_traits_a4w4_mxfp4_nt_bpreshuffle_small_gfx950.cuh",
@@ -102,10 +106,10 @@ TRAITS_HEADER_MAP = {
 }
 
 KERNEL_FUNC_MAP = {
+    "a8w8_blockscale_mxfp8": "opus_gemm_mxfp8_4wave",
     # a4w4_mxfp4_nt_co: the __device__ body the gen_co stub wraps (build_co.py).
     "a4w4_mxfp4_nt_co": "opus_mxfp4::gemm_a4w4_mxfp4_nt_body",
     "a4w4_mxfp4_nt_small": "gemm_a4w4_mxfp4_nt_small_kernel",
-    "a8w8_blockscale_mxfp8": "opus_gemm_mxfp8_4wave",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_kernel",
     # a4w4_mxfp4_nt_bpreshuffle_co: the __device__ body the gen_co stub wraps (build_co.py).
     "a4w4_mxfp4_nt_bpreshuffle_co": "opus_mxfp4_bpreshuffle::gemm_a4w4_mxfp4_nt_bpreshuffle_body",
@@ -149,9 +153,9 @@ KERNEL_FUNC_MAP_4G_SAFE = {
 }
 
 TRAITS_NAME_MAP = {
+    "a8w8_blockscale_mxfp8": "opus_gemm_mxfp8_4wave_tile_traits",
     "a4w4_mxfp4_nt_co": "opus_mxfp4_nt_traits",
     "a4w4_mxfp4_nt_small": "opus_gemm_a4w4_mxfp4_nt_small_traits_gfx950",
-    "a8w8_blockscale_mxfp8": "opus_gemm_mxfp8_4wave_tile_traits",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits_gfx950",
     "a4w4_mxfp4_nt_bpreshuffle_co": "opus_mxfp4_nt_bpreshuffle_traits",
     "a4w4_mxfp4_nt_bpreshuffle_small": "opus_gemm_a4w4_mxfp4_nt_bpreshuffle_small_traits_gfx950",
@@ -186,9 +190,9 @@ TRAITS_NAME_MAP = {
 }
 
 KARGS_NAME_MAP = {
+    "a8w8_blockscale_mxfp8": "opus_gemm_blockscale_mxscale_bpreshuffle_kargs_gfx950",
     "a4w4_mxfp4_nt_co": "opus_gemm_mxfp4_kargs_gfx950",
     "a4w4_mxfp4_nt_small": "opus_gemm_mxfp4_small_kargs_gfx950",
-    "a8w8_blockscale_mxfp8": "opus_gemm_blockscale_mxscale_bpreshuffle_kargs_gfx950",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "opus_gemm_blockscale_mxscale_bpreshuffle_kargs_gfx950",
     "a4w4_mxfp4_nt_bpreshuffle_co": "opus_gemm_mxfp4_bpreshuffle_kargs_gfx950",
     "a4w4_mxfp4_nt_bpreshuffle_small": "opus_gemm_mxfp4_bpreshuffle_small_kargs_gfx950",

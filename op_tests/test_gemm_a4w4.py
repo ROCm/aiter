@@ -7,6 +7,9 @@ import functools
 import hashlib
 import json
 import os
+import subprocess
+import sys
+import tempfile
 
 import pandas as pd
 import torch
@@ -525,15 +528,26 @@ def test_compute_switch_penalty(
 
 
 # ---- gfx950 OPUS a4w4, layout="plain": row-major inputs (Triton gemm_afp4wfp4) ----
-# One case per kid class of the a4w4 plain family, each on M/N tails (M not a tile
-# multiple, N % 8 but not % 32) unless the kid needs aligned M/N, through every entry:
-# opus_gemm (2D), opus_bmm (3D scales), gemm_afp4wfp4_opus (batched, 2D scales with
-# rows > M so the per-batch scale stride is not M * K/32).
+# Native coverage: every case launches the kid it names (never the heuristic's pick)
+# and compares against the torch reference. One case per kid class of the a4w4 plain
+# family, each on M/N tails (M not a tile multiple, N % 8 but not % 32) through every
+# entry: opus_gemm (2D), opus_bmm (3D scales), gemm_afp4wfp4_opus (batched, 2D scales
+# with rows > M so the per-batch scale stride is not M * K/32). M/N tails run on the
+# kids with M/N boundary handling only; kid 130 ("nob") has none and runs full tiles
+# (what it rejects is in check_plain_python_contract, not here).
 #   (entry, batch, M, N, K, kid, split_k)
 PLAIN_KID_CASES = [
     *(("opus_gemm", 1, 1000, 1032, 1024, kid, 0) for kid in range(100, 106)),
     *(("opus_gemm", 1, 1000, 1032, 1024, kid, 0) for kid in range(110, 116)),
     ("opus_gemm", 1, 512, 512, 1024, 130, 0),  # nob: M, N multiples of 256
+    # Odd M on every 2x2 kid with boundary handling: 257 leaves one row in the last
+    # M tile (65 rows of a 192-row tile), 1 is a single row of a single tile.
+    *(
+        ("opus_gemm", 1, 257, 1032, 1024, kid, 0)
+        for kid in (*range(100, 106), *range(110, 116))
+    ),
+    ("opus_gemm", 1, 1, 1032, 1024, 100, 0),
+    ("opus_gemm", 1, 1, 1032, 1024, 113, 0),
     *(("opus_gemm", 1, 33, 264, 2048, kid, 0) for kid in range(500, 505)),
     ("opus_gemm", 1, 7, 264, 4096, 500, 4),  # split-K through the fp32 workspace
     ("opus_gemm", 1, 50, 136, 2048, 503, 2),
@@ -583,6 +597,21 @@ def _ref_plain(xq, wq, xs, ws, dtype):
     )
 
 
+def _plain_native_kid(kid, M, N):
+    """(registry record, whether the kid handles M / N that end inside a tile) of
+    the kid a native case pins. A tail on a kid without boundary handling ("nob")
+    is a rejection, not a native case."""
+    from csrc.opus_gemm.opus_gemm_common import get_registry
+
+    inst = get_registry("a4w4", get_gfx(), get_cu_num())[kid]
+    boundary = inst.co_variant != "nob"
+    if not boundary and (M % inst.B_M or N % inst.B_N):
+        raise AssertionError(
+            f"kid {kid} runs full {inst.B_M}x{inst.B_N} tiles only, got M={M} N={N}"
+        )
+    return inst, boundary
+
+
 def _check_plain(name, ref, out):
     assert not out.isnan().any(), f"{name}: unwritten (NaN) output elements"
     err = checkAllclose(
@@ -599,6 +628,7 @@ def test_gemm_plain_kid(entry, B, M, N, K, kid, split_k):
     from aiter.ops.opus import opus_bmm, opus_gemm
     from aiter.ops.opus.gemm_op_a4w4 import gemm_afp4wfp4_opus
 
+    inst, boundary = _plain_native_kid(kid, M, N)
     dtype = dtypes.bf16
     pad = PLAIN_SCALE_PAD if entry == "gemm_afp4wfp4_opus" else 0
     xq, xs = _quant_plain(B, M, K, dtype, pad)
@@ -625,6 +655,10 @@ def test_gemm_plain_kid(entry, B, M, N, K, kid, split_k):
     err = _check_plain(f"{entry} kid {kid}", ref, y)
     return {
         "gfx": get_gfx(),
+        "tile": f"{inst.B_M}x{inst.B_N}",
+        "M/N boundary": "yes" if boundary else "no (full tiles)",
+        "M tail": M % inst.B_M,
+        "N tail": N % inst.B_N,
         "us": us,
         "TFLOPS": B * M * N * K * 2 / us / 1e6,
         "err": err,
@@ -662,12 +696,17 @@ def test_gemm_plain(dtype, M, N, K):
     return ret
 
 
-def check_plain_large_offset(kid=100, M=65792, N=32768, K=256):
-    """A pre-compiled kid on a Y of > 2^31 elements: (M - 256) * N = 2^31, so the
-    last tile row's offset overflows 32-bit arithmetic. Only the first and last
-    rows are compared against the reference (the full one would need 8 GiB)."""
+def check_plain_large_offset(kid, M, N=32768, K=256):
+    """Native coverage of one pinned kid on a Y of > 2^31 elements, where the last M
+    tile's offset overflows 32-bit arithmetic: M=65792 puts it at (M - 256) * N =
+    2^31 exactly (full tiles); M=65793 is odd, its last tile holds one row and starts
+    at 2^31 + 2^23, so that one needs a kid with M/N boundary handling. Only the
+    first and last rows are compared against the reference (the full one would need
+    8 GiB); the NaN sentinel catches rows the kernel never writes."""
     from aiter.ops.opus import opus_gemm
 
+    inst, boundary = _plain_native_kid(kid, M, N)
+    assert M * N > 2**31
     dtype = dtypes.bf16
     xq, xs = _quant_plain(1, M, K, dtype)
     wq, ws = _quant_plain(1, N, K, dtype)
@@ -677,6 +716,22 @@ def check_plain_large_offset(kid=100, M=65792, N=32768, K=256):
         ref = run_torch(xq[0][rows], wq[0], xs[0][rows], ws[0], dtype)
         _check_plain(f"kid {kid} rows {rows.start}:{rows.stop} of M={M}", ref, y[rows])
     del y
+    return {
+        "kid": kid,
+        "tile": f"{inst.B_M}x{inst.B_N}",
+        "M/N boundary": "yes" if boundary else "no (full tiles)",
+        "M": M,
+        "N": N,
+        "K": K,
+        "M tail": M % inst.B_M,
+        "Y elements": M * N,
+        "rows compared": f"0:4, {M - 4}:{M}",
+        "err": 0,
+    }
+
+
+# (kid, M): pinned to a kid with M/N boundary handling, full tiles and an odd M.
+PLAIN_LARGE_OFFSET_CASES = [(100, 65792), (100, 65793)]
 
 
 def check_plain_co_images():
@@ -724,10 +779,175 @@ def _raises(match, fn, *args, **kwargs):
     raise AssertionError(f"expected a ValueError with {match!r}")
 
 
+# CU counts of a gfx950 device other than 256: a 128-CU chip (or a DPX partition of a
+# 256-CU one), a QPX and a CPX partition.
+PLAIN_OTHER_CUS = (128, 64, 32)
+# (M, N, K): the heuristic runs M <= 64 on a small-tile kid and compares the small-tile
+# and the 2x2 .co kids above it.
+PLAIN_ENABLEMENT_SHAPES = [
+    (16, 2048, 4096),
+    (64, 4096, 8192),
+    (1024, 4096, 4096),
+    (4096, 2048, 7168),
+]
+
+
+def _plain_codegen_kids(cu_num):
+    """The a4w4 kids the OPUS codegen (the real gen_instances.py; it needs no GPU)
+    emits for a gfx950 target with ``cu_num`` CUs."""
+    from csrc.opus_gemm import opus_gemm_common as registry
+
+    codegen_dir = os.path.dirname(os.path.abspath(registry.__file__))
+    target = f"gfx950/{cu_num}"
+    # The codegen imports the tree of this registry, not an installed aiter.
+    env = {**os.environ, "GPU_ARCHS": "gfx950"}
+    env["PYTHONPATH"] = os.pathsep.join(
+        filter(
+            None,
+            (os.path.dirname(os.path.dirname(codegen_dir)), env.get("PYTHONPATH")),
+        )
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        done = subprocess.run(
+            [
+                sys.executable,
+                os.path.join(codegen_dir, "gen_instances.py"),
+                "--working_path",
+                tmp,
+                "--targets",
+                target,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert done.returncode == 0, f"OPUS codegen failed for {target}:\n{done.stderr}"
+        with open(os.path.join(tmp, "compiled_kids.json")) as f:
+            keys = [registry.KernelKey.decode(key) for key in json.load(f)]
+    return {key.kid for key in keys if key.family == "a4w4"}
+
+
+def check_plain_cu_enablement():
+    """Where the plain kids are enabled, without a launch and whatever the device:
+    on a 256-CU gfx950 device only (A4W4_PLAIN_CUS). That is a rule on the CU count
+    of the device, applied where a kid is selected (a4w4_heuristic_kid), launched
+    (get_kernel_instance) or emitted (the codegen). It is not a difference between
+    the CU tables of the family, nor in what get_registry returns for them: a
+    registry that serves a CU count without a table (a compute partition) from
+    another table of the family needs both to be the same for every CU count.
+
+    Returns one row per CU count.
+    """
+    from aiter.ops.opus.gemm_op_a4w4 import _a4w4_plan
+    from aiter.ops.opus.policy import a4w4_heuristic_kid
+    from csrc.opus_gemm.opus_gemm_common import (
+        A4W4_TAGS,
+        KERNEL_REGISTRY,
+        get_kernel_instance,
+        get_registry,
+    )
+
+    gfx, family = "gfx950", "a4w4"
+
+    def names(table):
+        return {kid: inst.name for kid, inst in table.items()}
+
+    def plain_kids(table):
+        return {kid for kid, inst in table.items() if inst.kernel_tag in A4W4_TAGS}
+
+    def lookup(cu_num, **kwargs):
+        """get_registry, or None where the registry serves no gfx950 table to a
+        device with ``cu_num`` CUs (it rejects the lookup)."""
+        try:
+            return get_registry(family, gfx, cu_num, **kwargs)
+        except ValueError:
+            return None
+
+    def has_instance(kid, cu_num):
+        try:
+            return (
+                get_kernel_instance(gfx, family, kid, torch.bfloat16, cu_num=cu_num)
+                is not None
+            )
+        except ValueError:
+            return False
+
+    tables = KERNEL_REGISTRY[family][gfx]
+    full = names(tables[256])
+    plain = plain_kids(tables[256])
+    assert plain
+    # The family has the CU tables of every gfx950 family, all with the same kernels:
+    # "CU256 only" is not an empty CU128 table.
+    for other, arches in KERNEL_REGISTRY.items():
+        assert gfx not in arches or sorted(arches[gfx]) == sorted(tables), other
+    for cu_num, table in tables.items():
+        assert names(table) == full, f"the CU{cu_num} table holds other kernels"
+    # The codegen emits the plain kids for the CU256 target only.
+    emitted = {cu_num: _plain_codegen_kids(cu_num) & plain for cu_num in tables}
+    for cu_num, kids in emitted.items():
+        assert kids == (plain if cu_num == 256 else set()), f"gfx950/{cu_num}: {kids}"
+
+    rows = []
+    for cu_num in (256, *PLAIN_OTHER_CUS):
+        on = cu_num == 256
+        # get_registry returns the same kernels for every CU count it serves, a CU
+        # count with a table of its own included: the rule is not a filter in it.
+        table = lookup(cu_num)
+        assert table is not None or cu_num not in tables, cu_num
+        assert table is None or names(table) == full, cu_num
+        enabled = plain_kids(lookup(cu_num, enabled_only=True) or {})
+        assert enabled == (plain if on else set()), (cu_num, enabled)
+        # The heuristic selects a plain kid on CU256, and an explicit kernelId of it
+        # plans there (no split-K, no workspace). Elsewhere it rejects.
+        picks = set()
+        for M, N, K in PLAIN_ENABLEMENT_SHAPES:
+            try:
+                kid = a4w4_heuristic_kid(M, N, K, 1, gfx=gfx, cu_num=cu_num)
+            except ValueError:
+                assert not on, (M, N, K)
+                continue
+            assert on and kid in plain, (cu_num, M, N, K, kid)
+            assert _a4w4_plan(gfx, cu_num, kid, M, N, K, 1, 0) == (1, 0)
+            picks.add(kid)
+        # An explicit kernelId has an instance on CU256 only: no launch plan elsewhere.
+        launchable = {kid for kid in plain if has_instance(kid, cu_num)}
+        assert launchable == (plain if on else set()), (cu_num, launchable)
+        if not on:
+            M, N, K = PLAIN_ENABLEMENT_SHAPES[0]
+            for kid in sorted(plain):
+                _raises("registered OPUS", _a4w4_plan, gfx, cu_num, kid, M, N, K, 1, 0)
+        rows.append(
+            {
+                "device CUs": cu_num,
+                "kids in the table": (
+                    "no table" if table is None else len(plain_kids(table))
+                ),
+                "kids enabled": len(enabled),
+                "heuristic": ", ".join(f"kid {kid}" for kid in sorted(picks))
+                or "rejects",
+                "kids with an instance": len(launchable),
+                "kids emitted by codegen": (
+                    len(emitted[cu_num]) if cu_num in emitted else "-"
+                ),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
 def check_plain_python_contract():
-    """What gemm_afp4wfp4_opus and a4w4_heuristic_kid reject or select before any
-    launch: illegal shapes, operand dtypes, non-integer ids, split-K candidates and
-    the 32-bit limits of the split-K reduce path. Nothing here runs a kernel."""
+    """What gemm_afp4wfp4_opus, _a4w4_plan and a4w4_heuristic_kid reject or select
+    before any launch: illegal shapes, the per-kid limits (one tile over the 2 GiB
+    buffer range, the small-tile launch grid, the "nob" kid off full tiles), operand
+    dtypes, non-integer ids, split-K candidates and the limits of the split-K reduce
+    path. Nothing here runs a kernel on a rejected shape.
+
+    Returns one row per rejection. A rejection is an enforced constraint, not native
+    coverage: the kid (or the entry) does not run that shape. Where the heuristic
+    still runs the shape, it does so on another kid ("heuristic" column), which says
+    nothing about the kid that rejected it.
+    """
+    from aiter.ops.opus import opus_gemm
     from aiter.ops.opus.gemm_op_a4w4 import _a4w4_plan, gemm_afp4wfp4_opus
     from aiter.ops.opus.policy import a4w4_heuristic_kid
     from csrc.opus_gemm.opus_gemm_common import A4W4_TAGS, get_registry
@@ -742,6 +962,54 @@ def check_plain_python_contract():
     for kid in sorted(set(registry) - set(kids)):
         _raises("not a layout='plain' kid", plan, kid, 256, 256, 256, 1, 0)
     small = "a4w4_mxfp4_nt_small"
+    rejected = []
+
+    def heuristic(M, N, K, batch, split_k):
+        """What the entry does with the shape when no kid is given: the heuristic's
+        pick, if the plan of that pick accepts the shape."""
+        try:
+            kid = pick(M, N, K, batch, split_k=split_k)
+            plan(kid, M, N, K, batch, split_k)
+        except ValueError:
+            return "rejects"
+        return f"kid {kid}"
+
+    def reject(constraint, match, kid, M, N, K, batch=1, split_k=0):
+        """An explicit kid (through _a4w4_plan) or, kid None, the heuristic rejects."""
+        if kid is None:
+            _raises(match, pick, M, N, K, batch, split_k=split_k)
+        else:
+            _raises(match, plan, kid, M, N, K, batch, split_k)
+        rejected.append(
+            {
+                "constraint": constraint,
+                "rejected by": "heuristic" if kid is None else f"kid {kid}",
+                "M": M,
+                "N": N,
+                "K": K,
+                "batch": batch,
+                "split_k": split_k,
+                "error has": match,
+                "heuristic": heuristic(M, N, K, batch, split_k),
+            }
+        )
+
+    def reject_call(constraint, match, fn, *args, **kwargs):
+        """A public entry rejects the call (operands of the M, N, K below)."""
+        _raises(match, fn, *args, **kwargs)
+        rejected.append(
+            {
+                "constraint": constraint,
+                "rejected by": fn.__name__,
+                "M": M,
+                "N": N,
+                "K": K,
+                "batch": 1,
+                "split_k": 0,
+                "error has": match,
+                "heuristic": "-",
+            }
+        )
 
     # The heuristic picks a kid that splits K whenever split_k > 1, and the plan
     # accepts its pick (the unsplit pick of the first shape is a .co kid).
@@ -756,44 +1024,53 @@ def check_plain_python_contract():
         kid = pick(M, N, K, 1, split_k=S)
         assert kids[kid].kernel_tag == small, f"kid {kid} does not split K"
         assert plan(kid, M, N, K, 1, S)[0] == S
-    _raises("splits K=512 3 ways", pick, 100, 64, 512, 1, split_k=3)
+    reject("split_k <= K / 256", "splits K=512 3 ways", None, 100, 64, 512, split_k=3)
 
     # Illegal shapes fail in Python, in the heuristic and for an explicit kid.
-    for M, N, K, match in [
-        (1, 8, 257, "multiple of 256"),
-        (1, 1, 256, "multiple of 8"),
-        (1, 12, 256, "multiple of 8"),
-        (0, 8, 256, "M >= 1"),
-        (1, 8, 0, "multiple of 256"),
-        (1, 8, 2**31, "int32"),
-        (2**31, 8, 256, "int32"),
+    for M, N, K, constraint, match in [
+        (1, 8, 257, "K % 256 == 0", "multiple of 256"),
+        (1, 1, 256, "N % 8 == 0", "multiple of 8"),
+        (1, 12, 256, "N % 8 == 0", "multiple of 8"),
+        (0, 8, 256, "M >= 1", "M >= 1"),
+        (1, 8, 0, "K % 256 == 0", "multiple of 256"),
+        (1, 8, 2**31, "M, N, K in int32", "int32"),
+        (2**31, 8, 256, "M, N, K in int32", "int32"),
     ]:
-        _raises(match, pick, M, N, K, 1)
-        _raises(match, plan, 500, M, N, K, 1, 0)
+        reject(constraint, match, None, M, N, K)
+        reject(constraint, match, 500, M, N, K)
 
     # Split-K partials the reduce kernel cannot address (4 * S * M * N >= 2^32).
-    _raises("split-K reduce", plan, 503, 32768, 16384, 512, 1, 2)
-    _raises("split-K reduce", plan, 503, 32769, 65536, 512, 1, 2)
+    partials = "split-K partials < 4 GiB"
+    reject(partials, "split-K reduce", 503, 32768, 16384, 512, 1, 2)
+    reject(partials, "split-K reduce", 503, 32769, 65536, 512, 1, 2)
     assert plan(503, 16384, 16384, 512, 1, 2)[0] == 2
+    # No small-tile kid pads this one under 4 GiB: the heuristic rejects it too.
+    reject(partials, "split-K reduce", None, 32768, 16384, 512, 1, 2)
+    # Padded to 64x128 tiles the partials are 2^32 bytes, to the smaller tiles less:
+    # kid 504 rejects, and the heuristic picks a kid whose partials fit.
+    reject(partials, "split-K reduce", 504, 65535, 8072, 512, 1, 2)
+    kid = pick(65535, 8072, 512, 1, split_k=2)
+    assert kid != 504 and plan(kid, 65535, 8072, 512, 1, 2)[0] == 2
     # The split-K reduce runs one grid.y block per output row: batch * M <= 65535.
     rows = "batch * M <= 65535"
-    _raises(rows, plan, 503, 65537, 128, 512, 1, 2)
-    _raises(rows, plan, 503, 32768, 128, 512, 2, 2)
-    _raises(rows, pick, 65537, 128, 512, 1, split_k=2)
-    _raises(rows, pick, 32768, 128, 512, 2, split_k=2)
+    reject("split-K: " + rows, rows, 503, 65537, 128, 512, 1, 2)
+    reject("split-K: " + rows, rows, 503, 32768, 128, 512, 2, 2)
+    reject("split-K: " + rows, rows, None, 65537, 128, 512, 1, 2)
+    reject("split-K: " + rows, rows, None, 32768, 128, 512, 2, 2)
     assert plan(503, 65535, 128, 512, 1, 2)[0] == 2
     assert plan(503, 65537, 128, 512, 1, 0) == (1, 0)
     assert kids[pick(65535, 128, 512, 1, split_k=2)].kernel_tag == small
     pick(65537, 128, 512, 1)
     # Small-tile launch grid (tiles of N, tiles of M, batch * split_k): y, z <= 65536.
     grid = "launch grid needs"
+    grid_y, grid_z = "small-tile grid.y <= 65536", "small-tile grid.z <= 65536"
     assert plan(500, 65536 * 16, 8, 256, 1, 0) == (1, 0)
-    _raises(grid, plan, 500, 65536 * 16 + 1, 8, 256, 1, 0)
+    reject(grid_y, grid, 500, 65536 * 16 + 1, 8, 256, 1, 0)
     assert plan(500, 1, 8, 256, 65536, 0) == (1, 0)
-    _raises(grid, plan, 500, 1, 8, 256, 65537, 0)
+    reject(grid_z, grid, 500, 1, 8, 256, 65537, 0)
     assert plan(500, 1, 8, 512, 32768, 2)[0] == 2
-    _raises(grid, plan, 500, 1, 8, 512, 40000, 2)
-    _raises(grid, pick, 1, 8, 512, 40000, split_k=2)
+    reject(grid_z, grid, 500, 1, 8, 512, 40000, 2)
+    reject(grid_z, grid, None, 1, 8, 512, 40000, 2)
     # Unsplit, the heuristic leaves the small-tile kids out instead.
     assert kids[pick(1, 8, 256, 65537)].kernel_tag != small
     assert kids[pick(65536 * 64 + 1, 8, 256, 1)].kernel_tag != small
@@ -801,24 +1078,48 @@ def check_plain_python_contract():
     m = 65536 * 16 + 1
     assert plan(pick(m, 8, 256, 1), m, 8, 256, 1, 0) == (1, 0)
     # One tile of A / B / C is one 32-bit buffer range with int offsets:
-    # max(B_M, B_N) * K / 2 and 2 * B_M * N stay below 2^31, per kid.
+    # max(B_M, B_N) * K / 2 and 2 * B_M * N stay below 2^31, per kid. The check
+    # guards the range; the kid does not address more than this.
     span = "2 GiB buffer range"
+    span_ab, span_c = "one A / B tile <= 2 GiB", "one C tile <= 2 GiB"
     for kid, inst in sorted(kids.items()):
         k_max = (2**31 - 1) // max(inst.B_M, inst.B_N) * 2 // 256 * 256
         n_max = (2**31 - 1) // (2 * inst.B_M) // 256 * 256
         assert plan(kid, 256, 256, k_max, 1, 0) == (1, 0)
         assert plan(kid, 256, n_max, 256, 1, 0) == (1, 0)
-        _raises(span, plan, kid, 256, 256, k_max + 256, 1, 0)
-        _raises(span, plan, kid, 256, n_max + 256, 256, 1, 0)
+        reject(span_ab, span, kid, 256, 256, k_max + 256)
+        reject(span_c, span, kid, 256, n_max + 256, 256)
     # 256 * (K / 2) = 2^33 (kid 100) / 128 * (K / 2) = 2^32 (kid 103) wrapped the
     # A range to 0.
-    _raises(span, plan, 100, 128, 8, 2**26, 1, 0)
-    _raises(span, plan, 103, 128, 8, 2**26, 1, 0)
-    # The heuristic leaves the kids that do not fit out, down to the smallest tile.
+    reject(span_ab, span, 100, 128, 8, 2**26)
+    reject(span_ab, span, 103, 128, 8, 2**26)
+    # The heuristic leaves the kids that do not fit out, down to the smallest tile:
+    # the shape then runs on the kid it picks, not on the ones it left out.
     for N, K in [(8, 2**25), (8, 2**26), (2**23, 256), (2**25, 256)]:
         assert plan(pick(128, N, K, 1), 128, N, K, 1, 0) == (1, 0)
-    _raises(span, pick, 128, 8, 2**29, 1)
-    _raises(span, pick, 128, 2**27, 256, 1)
+    reject(span_ab, span, None, 128, 8, 2**29)
+    reject(span_c, span, None, 128, 2**27, 256)
+
+    # A kid without M / N boundary handling ("nob", kid 130) runs full tiles only.
+    # The heuristic never picks it off full tiles, and may pick it on them.
+    nobs = {kid: inst for kid, inst in kids.items() if inst.co_variant == "nob"}
+    assert nobs, "no a4w4 kid without M/N boundary handling is registered"
+    for kid, inst in sorted(nobs.items()):
+        bm, bn = inst.B_M, inst.B_N
+        nob = f"needs M % {bm} == 0 and N % {bn} == 0"
+        full = f"kid {kid}: M % {bm} == 0 and N % {bn} == 0"
+        assert plan(kid, 2 * bm, 3 * bn, 256, 1, 0) == (1, 0)
+        for M, N in [
+            (1, bn),
+            (2 * bm + 1, bn),
+            (bm - 1, bn),
+            (bm, bn + 8),
+            (2 * bm, bn - 8),
+            (1000, 1032),
+        ]:
+            reject(full, nob, kid, M, N, 256)
+            assert kids[pick(M, N, 256, 1)].co_variant != "nob"
+            assert kids[pick(M, N, 256, 4)].co_variant != "nob"
 
     # Operand dtype and id types, checked before the fp4x2 view / int().
     M, N, K = 32, 64, 256
@@ -826,11 +1127,55 @@ def check_plain_python_contract():
     wq, ws = _quant_plain(1, N, K, dtypes.bf16)
     args = (xq[0], wq[0], xs[0], ws[0])
     bf16_x = torch.zeros((M, K // 2), dtype=torch.bfloat16)
-    _raises("fp4x2 or uint8 x", gemm_afp4wfp4_opus, bf16_x, *args[1:])
-    _raises("fp4x2 or uint8 w", gemm_afp4wfp4_opus, xq[0], bf16_x, xs[0], ws[0])
-    _raises("kernelId must be an integer", gemm_afp4wfp4_opus, *args, kernelId=500.5)
-    _raises("splitK must be an integer", gemm_afp4wfp4_opus, *args, splitK=2.7)
-    _raises("bf16 output", gemm_afp4wfp4_opus, *args, dtype=torch.float16)
+    reject_call(
+        "fp4x2 / uint8 x", "fp4x2 or uint8 x", gemm_afp4wfp4_opus, bf16_x, *args[1:]
+    )
+    reject_call(
+        "fp4x2 / uint8 w",
+        "fp4x2 or uint8 w",
+        gemm_afp4wfp4_opus,
+        xq[0],
+        bf16_x,
+        xs[0],
+        ws[0],
+    )
+    reject_call(
+        "integer kernelId",
+        "kernelId must be an integer",
+        gemm_afp4wfp4_opus,
+        *args,
+        kernelId=500.5,
+    )
+    reject_call(
+        "integer splitK",
+        "splitK must be an integer",
+        gemm_afp4wfp4_opus,
+        *args,
+        splitK=2.7,
+    )
+    reject_call(
+        "bf16 output", "bf16 output", gemm_afp4wfp4_opus, *args, dtype=torch.float16
+    )
+    # The public entries reject the "nob" kid off full tiles before the launch: the
+    # NaN sentinel in Y stays untouched.
+    for kid, inst in sorted(nobs.items()):
+        nob = f"needs M % {inst.B_M} == 0 and N % {inst.B_N} == 0"
+        full = f"kid {kid}: M % {inst.B_M} == 0 and N % {inst.B_N} == 0"
+        y = torch.full((M, N), float("nan"), dtype=dtypes.bf16)
+        reject_call(
+            full,
+            nob,
+            opus_gemm,
+            xq[0],
+            wq[0],
+            y,
+            kid=kid,
+            family="a4w4",
+            x_scale=xs[0],
+            w_scale=ws[0],
+        )
+        reject_call(full, nob, gemm_afp4wfp4_opus, *args, y=y, kernelId=kid)
+        assert y.isnan().all(), f"kid {kid} wrote Y on a rejected shape"
     # uint8 operands are the same bytes as fp4x2.
     ref = gemm_afp4wfp4_opus(*args)
     out = gemm_afp4wfp4_opus(
@@ -838,10 +1183,24 @@ def check_plain_python_contract():
     )
     assert torch.equal(ref, out)
 
-    # The plain kids are not registered on CU128 on purpose; the error says so.
+    # The plain kids are enabled on CU256 only; on CU128 the error says so.
     _raises(
         "CU256 only", a4w4_heuristic_kid, 256, 256, 256, 1, gfx="gfx950", cu_num=128
     )
+    rejected.append(
+        {
+            "constraint": "gfx950 CU256 only",
+            "rejected by": "heuristic (cu_num=128)",
+            "M": 256,
+            "N": 256,
+            "K": 256,
+            "batch": 1,
+            "split_k": 0,
+            "error has": "CU256 only",
+            "heuristic": "-",
+        }
+    )
+    return pd.DataFrame(rejected)
 
 
 @benchmark()
@@ -871,6 +1230,8 @@ PLAIN_SPLITK_HEURISTIC_CASES = [
     (1000, 7168, 1024, 2),  # unsplit, the heuristic picks a .co kid here
     (7, 264, 4096, 4),
     (300, 264, 1280, 3),
+    # fp32 partials of 2^32 bytes on 64x128 tiles (kid 504), under on smaller tiles.
+    (65535, 8072, 512, 2),
 ]
 
 
@@ -1054,6 +1415,58 @@ def _bpreshuffle_kids():
         for kid, inst in get_registry("a4w4", get_gfx(), get_cu_num()).items()
         if inst.kernel_tag in A4W4_BPRESHUFFLE_TAGS
     }
+
+
+def check_bpreshuffle_cu_enablement():
+    """A4W4_PLAIN_CUS (check_plain_cu_enablement) switches the layout="plain" kids
+    only: the layout="bpreshuffle" kids of the same namespace are enabled on every
+    gfx950 CU table. get_registry(enabled_only=True) lists them there,
+    get_kernel_instance has them and the codegen emits them. No launch.
+
+    Returns one row per CU table.
+    """
+    from csrc.opus_gemm.opus_gemm_common import (
+        A4W4_BPRESHUFFLE_TAGS,
+        KERNEL_REGISTRY,
+        get_kernel_instance,
+        get_registry,
+    )
+
+    gfx, family = "gfx950", "a4w4"
+    rows = []
+    for cu_num, table in KERNEL_REGISTRY[family][gfx].items():
+        kids = {
+            kid
+            for kid, inst in table.items()
+            if inst.kernel_tag in A4W4_BPRESHUFFLE_TAGS
+        }
+        assert kids, cu_num
+        enabled = kids & set(get_registry(family, gfx, cu_num, enabled_only=True))
+        launchable = {
+            kid
+            for kid in kids
+            if get_kernel_instance(gfx, family, kid, torch.bfloat16, cu_num=cu_num)
+            is not None
+        }
+        emitted = kids & _plain_codegen_kids(cu_num)
+        for what, got in (
+            ("enabled", enabled),
+            ("with an instance", launchable),
+            ("emitted by codegen", emitted),
+        ):
+            assert got == kids, f"gfx950/{cu_num}: bpreshuffle kids not {what}: " + str(
+                sorted(kids - got)
+            )
+        rows.append(
+            {
+                "device CUs": cu_num,
+                "kids in the table": len(kids),
+                "kids enabled": len(enabled),
+                "kids with an instance": len(launchable),
+                "kids emitted by codegen": len(emitted),
+            }
+        )
+    return pd.DataFrame(rows)
 
 
 def opus_a4w4_kid_sweep(dtype=dtypes.bf16):
@@ -1592,6 +2005,11 @@ def main():
             )
         check_opus_bmm()
         check_bpreshuffle_launch_limits()
+        df = check_bpreshuffle_cu_enablement()
+        aiter.logger.info(
+            "gemm_a4w4 bpreshuffle kids by the CU table, no launch (markdown):\n%s",
+            df.to_markdown(index=False),
+        )
     if get_gfx() == "gfx950":  # the gfx1250 tables hold no BF16-only backend rows
         rows = []
         for table, path in FP16_TABLES.items():
@@ -1621,11 +2039,25 @@ def main():
 
     if get_gfx() == "gfx950":  # the OPUS a4w4 plain family is gfx950-only
         check_plain_co_images()
+        df = check_plain_cu_enablement()
+        aiter.logger.info(
+            "gemm_a4w4 plain kids by the CU count of the device, no launch "
+            "(markdown):\n%s",
+            df.to_markdown(index=False),
+        )
         df = pd.DataFrame([test_gemm_plain_kid(*case) for case in PLAIN_KID_CASES])
         aiter.logger.info(
-            "gemm_a4w4 plain kids summary (markdown):\n%s", df.to_markdown(index=False)
+            "gemm_a4w4 plain kids summary, native: each kid launched and compared "
+            "with the reference (markdown):\n%s",
+            df.to_markdown(index=False),
         )
-        check_plain_python_contract()
+        df = check_plain_python_contract()
+        aiter.logger.info(
+            "gemm_a4w4 plain enforced constraints: %d rejections before launch, "
+            "not native coverage (markdown):\n%s",
+            len(df),
+            df.to_markdown(index=False),
+        )
         df = pd.DataFrame(
             [
                 test_gemm_plain_splitk_heuristic(*case)
@@ -1636,7 +2068,13 @@ def main():
             "gemm_a4w4 plain split-K heuristic summary (markdown):\n%s",
             df.to_markdown(index=False),
         )
-        check_plain_large_offset()
+        df = pd.DataFrame(
+            [check_plain_large_offset(*case) for case in PLAIN_LARGE_OFFSET_CASES]
+        )
+        aiter.logger.info(
+            "gemm_a4w4 plain large-offset summary, native (markdown):\n%s",
+            df.to_markdown(index=False),
+        )
         df = pd.DataFrame(
             [
                 test_gemm_plain(dtype, m, n, k)
@@ -1645,7 +2083,9 @@ def main():
             ]
         )
         aiter.logger.info(
-            "gemm_a4w4 plain summary (markdown):\n%s", df.to_markdown(index=False)
+            "gemm_a4w4 plain summary, native on the heuristic's pick ('opus kid'; "
+            "not coverage of any other kid) (markdown):\n%s",
+            df.to_markdown(index=False),
         )
 
 
