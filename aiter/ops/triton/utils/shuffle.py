@@ -260,6 +260,25 @@ def unshuffle_scale_gemm(scales_shuffled: torch.Tensor, arch=None) -> torch.Tens
     return scales
 
 
+def shuffle_scale_gemm_128row(scales: torch.Tensor) -> torch.Tensor:
+    """Shuffle (rows, K//32) e8m0 GEMM scales into the gfx1250 "128row" layout.
+
+    Rows are padded to a multiple of 128 with e8m0 1.0. In each 128-row stripe,
+    a chunk of 4 scale groups holds the 32 row positions, then the 4 row
+    quarters, then the 4 groups. K//32 must be a multiple of 4.
+
+    Returns: (ceil(rows / 128), (K//32) * 128), the dtype of scales.
+    """
+    rows, groups = scales.shape
+    assert groups % 4 == 0, f"K//32 must be a multiple of 4, got {groups}"
+    padded = torch.nn.functional.pad(
+        scales.view(torch.uint8), (0, 0, 0, (-rows) % 128), value=0x7F
+    )
+    stripes = padded.shape[0] // 128
+    shuffled = padded.view(stripes, 4, 32, groups // 4, 4).permute(0, 3, 2, 1, 4)
+    return shuffled.reshape(stripes, groups * 128).view(scales.dtype)
+
+
 # --- MoE MX scales (a8w4 / a8w8 / a16w4 / a4w4) ---
 def shuffle_scale_moe(
     data: torch.Tensor,
