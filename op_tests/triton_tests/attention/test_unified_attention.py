@@ -4407,3 +4407,238 @@ def test_use_2d_kernel_gfx1201_config_boundaries(
         assert ua_mod.use_2d_kernel(params, backend="triton") is expected_2d
     finally:
         uau._get_unified_attention_config_cached.cache_clear()
+
+
+# ---------------------------------------------------------------------------
+# Relative-position bias (rel_bias_r / rel_bias_proj), per-token sinks and the
+# fused output gate: gfx950 Gluon kernel only.
+# ---------------------------------------------------------------------------
+
+_REL_D = 16  # d_rel: rel_bias_supported takes only one MFMA's worth
+
+
+def _rel_bias_data(
+    seq_lens,
+    num_heads,
+    head_size,
+    block_size,
+    extent,
+    *,
+    sinks="token",
+    gate=False,
+    rel_bias=True,
+):
+    """Inputs as Inkling2 passes them: bf16 q and paged KV, r [T, Hq, d_rel],
+    proj [extent, d_rel], per-token fp32 sinks [T, Hq] (or per-head [Hq]), and an
+    output gate that is a row-strided slice [T, Hq * D] of a wider projection."""
+    torch.manual_seed(0)
+    num_q_heads, num_kv_heads = num_heads
+    query_lens = [s[0] for s in seq_lens]
+    kv_lens = [s[1] for s in seq_lens]
+    num_tokens = sum(query_lens)
+    pages = [triton.cdiv(kv, block_size) for kv in kv_lens]
+    max_pages = max(pages)
+    # spare pages so a read past seq_len lands on keys the reference never sees
+    num_blocks = sum(pages) + 8
+    q = torch.randn(num_tokens, num_q_heads, head_size, device="cuda").bfloat16()
+    k = torch.randn(num_blocks, block_size, num_kv_heads, head_size, device="cuda")
+    v = torch.randn(num_blocks, block_size, num_kv_heads, head_size, device="cuda")
+    perm = torch.randperm(num_blocks, device="cuda").to(torch.int32)
+    table = torch.zeros(len(seq_lens), max_pages, dtype=torch.int32, device="cuda")
+    used = 0
+    for i, n in enumerate(pages):
+        table[i, :n] = perm[used : used + n]
+        used += n
+    data = SimpleNamespace(
+        query_lens=query_lens,
+        kv_lens=kv_lens,
+        q=q,
+        k=k.bfloat16(),
+        v=v.bfloat16(),
+        block_table=table,
+        cu_seqlens_q=torch.tensor(
+            [0] + query_lens, dtype=torch.int32, device="cuda"
+        ).cumsum(0, dtype=torch.int32),
+        seqused_k=torch.tensor(kv_lens, dtype=torch.int32, device="cuda"),
+        scale=head_size**-0.5,
+        r=None,
+        proj=None,
+        sinks=None,
+        gate=None,
+    )
+    if rel_bias:
+        # r in {-1/2, 0, 1/2} and proj in {-1, 0, 1}: every bias is a multiple of 1/2
+        # below 32, exact in bf16, so the prefill path's bf16 bias tile (RelBias.fold)
+        # loses nothing and the fp32 reference holds the kernel to the bf16 output's
+        # tolerance. Bias std ~1.3: a key given the wrong distance moves the output.
+        shape = (num_tokens, num_q_heads, _REL_D)
+        data.r = (0.5 * torch.randint(-1, 2, shape, device="cuda")).bfloat16()
+        proj = torch.randint(-1, 2, (extent, _REL_D), device="cuda").float()
+        # the extent's first and last distances carry the largest bias, so dropping
+        # either edge or reading one past it fails the comparison
+        proj[0] *= 2
+        proj[-1] *= 2
+        data.proj = proj.bfloat16()
+    if sinks == "token":
+        data.sinks = 2 * torch.randn(num_tokens, num_q_heads, device="cuda")
+    elif sinks == "head":
+        data.sinks = 2 * torch.randn(num_q_heads, device="cuda")
+    if gate:
+        width = num_q_heads * head_size
+        data.gate = torch.randn(num_tokens, 2 * width, device="cuda").bfloat16()[
+            :, width:
+        ]
+    return data
+
+
+def ref_rel_bias_attn(data, window=None):
+    """fp32 reference: score(i, j) = scale * q_i . k_j + r_i . proj[i - j] for
+    0 <= i - j < extent (else no bias), keys with i - j < 0 or >= window masked,
+    the sink as one more logit of value 0, then out * sigmoid(gate)."""
+    _, block_size, num_kv_heads, head_size = data.k.shape
+    num_q_heads = data.q.shape[1]
+    group = num_q_heads // num_kv_heads
+    out = []
+    start = 0
+    for i, (q_len, kv_len) in enumerate(zip(data.query_lens, data.kv_lens)):
+        rows = slice(start, start + q_len)
+        q = data.q[rows].float() * data.scale
+        page_ids = data.block_table[i, : triton.cdiv(kv_len, block_size)].long()
+        k = data.k[page_ids].reshape(-1, num_kv_heads, head_size)[:kv_len].float()
+        v = data.v[page_ids].reshape(-1, num_kv_heads, head_size)[:kv_len].float()
+        k = k.repeat_interleave(group, dim=1)
+        v = v.repeat_interleave(group, dim=1)
+        s = torch.einsum("qhd,khd->hqk", q, k)
+        qpos = torch.arange(kv_len - q_len, kv_len, device="cuda")[:, None]
+        dist = qpos - torch.arange(kv_len, device="cuda")[None, :]
+        if data.r is not None:
+            extent = data.proj.shape[0]
+            in_extent = (dist >= 0) & (dist < extent)
+            w = data.proj.float()[dist.clamp(0, extent - 1)]  # [q, k, d_rel]
+            bias = torch.einsum("qhd,qkd->hqk", data.r[rows].float(), w)
+            s = s + bias * in_extent
+        masked = dist < 0
+        if window is not None:
+            masked |= dist >= window
+        s = s.masked_fill(masked, float("-inf"))
+        if data.sinks is not None:
+            sink = (
+                data.sinks[rows].t() if data.sinks.dim() == 2 else data.sinks[:, None]
+            )
+            s = torch.cat([s, sink.expand(num_q_heads, q_len)[..., None]], dim=-1)
+        p = torch.softmax(s, dim=-1)
+        if data.sinks is not None:
+            p = p[..., :-1]
+        o = torch.einsum("hqk,khd->qhd", p, v)
+        if data.gate is not None:
+            o = o * torch.sigmoid(data.gate[rows].float()).view(q_len, num_q_heads, -1)
+        out.append(o)
+        start += q_len
+    return torch.cat(out)
+
+
+def _run_rel_bias(data, window=None):
+    max_q = max(data.query_lens)
+    max_k = max(data.kv_lens)
+    # NaN: a row the kernel leaves unwritten fails the comparison
+    out = torch.full_like(data.q, float("nan"))
+    unified_attention(
+        data.q,
+        data.k,
+        data.v,
+        out,
+        cu_seqlens_q=data.cu_seqlens_q,
+        max_seqlen_q=max_q,
+        seqused_k=data.seqused_k,
+        max_seqlen_k=max_k,
+        softmax_scale=data.scale,
+        causal=True,
+        window_size=(window - 1, 0) if window else (-1, -1),
+        block_table=data.block_table,
+        softcap=0.0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        sinks=data.sinks,
+        output_gate=data.gate,
+        rel_bias_r=data.r,
+        rel_bias_proj=data.proj,
+        backend="gluon",
+    )
+    return out
+
+
+# Unequal query and KV lengths: decodes only; a mixed batch with a decode, a chunk
+# over a short context, a fresh prefill (no context) and long contexts; and short
+# queries over long contexts, which split the KV like decode.
+_REL_DECODE = [(1, 1328), (1, 37), (1, 700), (1, 1), (1, 64)]
+_REL_PREFILL = [(1, 1328), (17, 37), (37, 37), (64, 2011), (5, 523)]
+_REL_SHORT_Q = [(4, 4000), (16, 1500), (1, 37), (9, 255)]
+# (seq lens, query/KV heads, head size, page size, window, extent). "local" is an
+# Inkling2-like local layer (bias over the window, GQA 6); its window is one tile,
+# so decode runs one segment and the kernel applies the gate. "full" has an extent
+# that ends mid-tile and is shorter than some contexts and longer than others; its
+# decode and short queries split the KV, and reduce_segments merges the segments
+# and applies the gate. "local-short-chunk" is a short windowed chunk with GQA 2,
+# whose 2d launch needs a config with 32 rows per warp for the bias tile.
+_REL_CASES = {
+    "local-decode": (_REL_DECODE, (6, 1), 128, 64, 64, 64),
+    "local-prefill": (_REL_PREFILL, (6, 1), 128, 64, 64, 64),
+    "local-short-chunk": ([(2, 128)], (2, 1), 64, 64, 64, 64),
+    "full-decode": (_REL_DECODE, (16, 2), 64, 256, None, 200),
+    "full-prefill": (_REL_PREFILL, (16, 2), 64, 256, None, 200),
+    "full-short-q": (_REL_SHORT_Q, (16, 2), 64, 256, None, 200),
+}
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@pytest.mark.parametrize("case", list(_REL_CASES))
+# with: per-token sinks and the fused output gate; without: neither
+@pytest.mark.parametrize("extras", [False, True], ids=["plain", "sinks-gate"])
+@torch.inference_mode()
+def test_unified_attention_rel_bias(case, extras):
+    seq_lens, heads, head_size, block_size, window, extent = _REL_CASES[case]
+    data = _rel_bias_data(
+        seq_lens,
+        heads,
+        head_size,
+        block_size,
+        extent,
+        sinks="token" if extras else None,
+        gate=extras,
+    )
+    out = _run_rel_bias(data, window)
+    ref = ref_rel_bias_attn(data, window)
+    torch.testing.assert_close(out.float(), ref, atol=1.5e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@pytest.mark.parametrize("batch", ["decode", "prefill"])
+# around the 64-key tile, where the bias-free key tiles end: one distance, a tile,
+# a tile plus one, and past every context (no bias-free tile)
+@pytest.mark.parametrize("extent", [1, 64, 65, 512])
+@torch.inference_mode()
+def test_unified_attention_rel_bias_extent_boundary(batch, extent):
+    if batch == "decode":
+        seq_lens = [(1, 300), (1, 65), (1, 64), (1, 130)]
+    else:
+        seq_lens = [(70, 300), (3, 66), (64, 64)]
+    data = _rel_bias_data(seq_lens, (8, 2), 128, 64, extent, sinks="token")
+    out = _run_rel_bias(data)
+    ref = ref_rel_bias_attn(data)
+    torch.testing.assert_close(out.float(), ref, atol=1.5e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@pytest.mark.parametrize("batch", ["decode", "prefill"])
+@torch.inference_mode()
+def test_unified_attention_per_token_sinks(batch):
+    """Per-token sinks without the bias (the gate stays unfused): each row reads
+    its own token's sink."""
+    seq_lens = _REL_DECODE if batch == "decode" else _REL_PREFILL
+    data = _rel_bias_data(
+        seq_lens, (8, 2), 128, 64, 0, sinks="token", gate=True, rel_bias=False
+    )
+    out = _run_rel_bias(data)
+    ref = ref_rel_bias_attn(data)
+    torch.testing.assert_close(out.float(), ref, atol=1.5e-2, rtol=1e-2)
