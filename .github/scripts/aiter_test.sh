@@ -278,11 +278,12 @@ for file in "${sharded_files[@]}"; do
             # One process (--suite ci): DEP8 decode steps of each production
             # instance against the fp32 reference, uniform and skewed routing
             # (V4-Pro concurrency 128 / 4096, V4.1-Flash 128 / 1024: the small-
-            # and large-input routes), layer rebinding and CUDA graph replay on
-            # V4-Pro, the draft MoE's BF16 return, and Muse Spark's post-GEMM2
-            # RMSNorm on the large-input route. --suite routes / size / norm are
-            # the full runs (every route and capacity, shared_in, edges, the
-            # norm), by hand. Needs an 8-XCD gfx950 and mori.
+            # and large-input routes, V4.1-Flash A8W4 also with shared_in), layer
+            # rebinding and CUDA graph replay on V4-Pro, the draft MoE's BF16
+            # return, and Muse Spark's post-GEMM2 RMSNorm on the large-input
+            # route. --suite routes / size / norm are the full runs (every route
+            # and capacity, shared_in, edges, the norm), by hand. Needs an 8-XCD
+            # gfx950 and mori.
             test_cmd=(
                 timeout 60m
                 bash -c '

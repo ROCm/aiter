@@ -27,7 +27,8 @@ reference (0.08 relL2, 0.25 for A4W4) on uneven ranks with an idle one, its rows
 concurrency (_ci_rows). DeepSeek-V4-Pro A8W4: concurrency 128 (small-input route) with -1 slots on both bound
 layers, and skewed (hot experts: the combine reads FP8 and BF16 rows); concurrency 4096 (large-input route),
 uniform and skewed; a CUDA graph over both layers replayed against eager. DeepSeek-V4.1-Flash A8W4 and A4W4:
-concurrency 128 (small-input route) and 1024 (large-input route), each uniform and skewed. The V4.1-Flash DSpark
+concurrency 128 (small-input route) and 1024 (large-input route), each uniform and skewed; on A8W4 each uniform
+call again with shared_in, against its output + the dense shared expert bit for bit. The V4.1-Flash DSpark
 draft MoE (128 experts, topk 3): the BF16 return of every route (configs) and a skewed concurrency-128 call, no
 rank sending FP8 rows; A4W4 under the combine_wire="fp8" opt-in: the FP8 rows of its large-input configs and a
 skewed call on that route. Muse Spark EP8 A4W4 (separated W1, post-GEMM2 RMSNorm, see --suite norm): uneven
@@ -2057,8 +2058,9 @@ def _shared_in_exact(moe, n):
 def _routes_shared_in(ctx, args):
     """shared_in: forward(shared_in=S) == forward() + dense(S), and with zero routing weights == dense(S), on every
     route and rank count (uneven and idle ranks), computed in the kernels: bit for bit where the tiles reproduce the
-    dense kernels (_shared_in_exact), else (the shared expert alone) within _SHARED_IN_RTOL. A network past the
-    shared expert's limits (shared_in_limit_violation) raises ValueError on every rank. Times the call against
+    dense kernels (_shared_in_exact), else forward(shared_in=S) == forward() + the zero-weight output bit for bit and
+    that output (the shared expert alone) within _SHARED_IN_RTOL of dense(S); every output finite. A network past
+    the shared expert's limits (shared_in_limit_violation) raises ValueError on every rank. Times the call against
     routed + dense."""
     from aiter.ops.flydsl.kernels.mega_moe.weights import shared_in_limit_violation
 
@@ -2122,16 +2124,20 @@ def _routes_shared_in(ctx, args):
             bad += _mismatches(out, routed)
             continue
         shared = dense(s_in)
+        # A NaN or Inf in routed, alone or shared reaches out through the equalities below, or rel.
+        bad += int(not torch.isfinite(out).all().item())
         if _shared_in_exact(moe, n):
             exact_calls += 1
             bad += _mismatches(out, routed + shared) + _mismatches(alone, shared)
         else:
             close_calls += 1
+            # The combine adds the kernel's shared rows, the same whatever the routing weights.
+            bad += _mismatches(out, routed + alone)
             # Rank-local (ranks differ in which calls are exact): _rel_l2 is a collective.
             err = alone.float() - shared.float()
             rel = (err.norm() / shared.float().norm().clamp_min(1e-12)).item()
             worst = max(worst, rel)
-            bad += int(rel > _SHARED_IN_RTOL)
+            bad += int(not rel <= _SHARED_IN_RTOL)  # NaN fails
     totals = torch.tensor([bad, exact_calls, close_calls, raised], device=device)
     dist.all_reduce(totals)
     bad, exact_calls, close_calls, raised = (int(v) for v in totals.tolist())
@@ -2526,13 +2532,15 @@ def _ci_check(ctx, args, label, out, x, w, ids, layer=0, norm=None):
 
 def _ci_call(ctx, args, rows, route, seed, hot=False, norm=None, invalid=False):
     """forward(max_tokens=max(rows)), which must take ``route``, against the reference; ``norm``: the call's
-    post-GEMM2 RMSNorm (weight, eps), ``invalid`` as _ci_inputs."""
+    post-GEMM2 RMSNorm (weight, eps), ``invalid`` as _ci_inputs. Returns the inputs and the output.
+    """
     x, w, ids = _ci_inputs(ctx, rows, seed, hot, invalid)
     forward_kw = {} if norm is None else _norm_kw(norm)
     out = _routed(ctx.moe, x, w, ids, max(rows), route, **forward_kw).clone()
     _barrier()
     tags = (" skewed" if hot else "") + (" masked_slots" if invalid else "")
     _ci_check(ctx, args, f"{route}{tags} rows={list(rows)}", out, x, w, ids, norm=norm)
+    return x, w, ids, out
 
 
 def _norm_kw(norm):
@@ -2572,10 +2580,28 @@ def _ci_v4_pro(ctx, args):
 
 
 def _ci_v41_flash(ctx, args):
-    """Concurrency 128 (small-input route) and 1024 (large-input route), each uniform and skewed."""
-    _ci_call(ctx, args, CI_V41_SMALL_ROWS, ROUTE_SMALL_M, args.seed + 3)
+    """Concurrency 128 (small-input route) and 1024 (large-input route), each uniform and skewed. On A8W4 each
+    uniform call again with shared_in: its output + dense(shared_in) bit for bit (on these rows the tiles reproduce
+    V4.1-Flash's dense kernels, _shared_in_exact), the shared add of the cross-rank combine.
+    """
+    shared_in = dense = None
+    if args.quant == "a8w4":
+        shared_in, dense = _shared_in_expert(ctx.device, args.seed + 5, ctx.net)
+    for rows, route, seed in (
+        (CI_V41_SMALL_ROWS, ROUTE_SMALL_M, args.seed + 3),
+        (CI_V41_LARGE_ROWS, ROUTE_LARGE_M, args.seed + 4),
+    ):
+        x, w, ids, out = _ci_call(ctx, args, rows, route, seed)
+        if shared_in is None:
+            continue
+        s_in = shared_in(x)
+        fused = _routed(ctx.moe, x, w, ids, max(rows), route, shared_in=s_in)
+        bad = _mismatches(fused, out + dense(s_in)) if rows[ctx.rank] else 0
+        bad = int(_reduce_float(bad, ctx.device, dist.ReduceOp.SUM))
+        _ci_report(
+            ctx, bad == 0, f"{route} shared_in rows={list(rows)} bad_elements={bad}"
+        )
     _ci_hot(ctx, args, CI_V41_SMALL_ROWS, args.seed + 8)
-    _ci_call(ctx, args, CI_V41_LARGE_ROWS, ROUTE_LARGE_M, args.seed + 4)
     _ci_call(ctx, args, CI_V41_LARGE_ROWS, ROUTE_LARGE_M, args.seed + 10, hot=True)
 
 
