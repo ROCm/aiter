@@ -41,7 +41,7 @@ _GLUON_SUPPORTED_ARCHS = (
 _CLUSTER_FIELDS = ("BLOCK_M", "BLOCK_N", "BLOCK_K", "NUM_KSPLIT", "M_PEERS")
 
 
-def _launch_a16w16_cluster(x, w, y, geometry, layout, *, bias=None, activation=None):
+def _launch_a16w16_cluster(x, w, y, config, layout, *, bias=None, activation=None):
     from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a16w16 import (
         _KERNEL_MAP,
         cluster_splitk_layouts,
@@ -49,14 +49,44 @@ def _launch_a16w16_cluster(x, w, y, geometry, layout, *, bias=None, activation=N
 
     m, k = x.shape
     n = w.shape[0]
-    bm, bn, _, splits, peers = geometry
+    geometry = tuple(config[field] for field in _CLUSTER_FIELDS)
+    bm, bn, bk, splits, peers = geometry
+    if any(type(v) is not int or v <= 0 or v & (v - 1) for v in geometry):
+        raise ValueError("cluster_splitk tile and cluster sizes must be powers of two")
+    if splits < 2 or splits * peers > 16:
+        raise ValueError("cluster_splitk needs at least two splits and at most 16 CTAs")
     a_row = layout[0] == "T"
     b_row = layout[1] == "N"
     clusters = triton.cdiv(m, peers * bm) * triton.cdiv(n, bn)
+    # Keep the original three-buffer loop for existing cluster configs.
+    buffers = config.get("NUM_BUFFERS", 3)
+    warps = config.get("num_warps", 4)
+    unroll = "NUM_BUFFERS" in config or "num_warps" in config
+    if unroll:
+        steps = k // (splits * bk)
+        if type(warps) is not int or warps not in (1, 2, 4):
+            raise ValueError("cluster_splitk needs 1, 2 or 4 warps")
+        if type(buffers) is not int or not (
+            3 <= steps <= 7 and 2 <= buffers <= steps + 1
+        ):
+            raise ValueError(
+                "Short cluster pipelines need 3-7 steps and 2 to steps+1 buffers"
+            )
+        # Account for the padded dimension of each operand, including transposes.
+        a_elems = bm * (bk + 8) if a_row else bk * (bm + 8)
+        b_elems = bn * (bk + 8) if b_row else bk * (bn + 16)
+        lds = min(buffers, steps) * (a_elems + b_elems) * x.element_size()
+        cus = torch.cuda.get_device_properties(x.device).multi_processor_count
+        ops = 2 if warps == 1 else 1
+        pressure = (
+            triton.cdiv(clusters * splits * peers, cus) * warps * (buffers - 1) * ops
+        )
+        if lds > 160 * 1024 or pressure > 56:
+            raise ValueError("cluster_splitk exceeds the LDS or TDM limit")
     scratch = torch.empty(
         (clusters * peers * bm * bn * splits,), dtype=torch.float32, device=x.device
     )
-    layouts = cluster_splitk_layouts(*geometry, a_row, b_row)
+    layouts = cluster_splitk_layouts(*geometry, a_row, b_row, warps)
     _KERNEL_MAP["cluster_splitk"][(clusters,)](
         x,
         w,
@@ -77,8 +107,11 @@ def _launch_a16w16_cluster(x, w, y, geometry, layout, *, bias=None, activation=N
         activation=(
             _get_activation_from_str(activation) if activation is not None else None
         ),
+        NUM_BUFFERS=buffers,
+        NUM_WARPS=warps,
+        LOOP_UNROLL=unroll,
         num_ctas=splits * peers,
-        num_warps=4,
+        num_warps=warps,
     )
 
 
@@ -148,6 +181,9 @@ def gemm_a16w16_(
         skip_reduce (Optional[bool]): [triton only] Skip reduction of split-K partial
             results. Returns shape (NUM_KSPLIT, M, N) instead of (M, N).
         kernel_type (str): [gluon only] Kernel variant ("bandwidth_bound", "compute_bound", "cluster_splitk").
+            For cluster_splitk, setting NUM_BUFFERS or num_warps in config
+            selects the unrolled pipeline for 3 to 7 full K steps per split.
+            Omit both to keep the original three buffers and four warps.
         backend (Optional[str]): "triton", "gluon", or None (auto-detect).
             Only None lets a kernel plugin run the call.
         persistent (bool): Use the persistent kernel, NUM_SMS workgroups
@@ -549,9 +585,8 @@ def _gemm_a16w16_native(
             y = torch.empty((M, N), dtype=dtype, device=x.device)
 
         if kernel_type == "cluster_splitk":
-            geometry = tuple(config[field] for field in _CLUSTER_FIELDS)
             _launch_a16w16_cluster(
-                x, w, y, geometry, layout, bias=bias, activation=activation
+                x, w, y, config, layout, bias=bias, activation=activation
             )
             return y
 
