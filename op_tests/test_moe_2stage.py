@@ -3046,9 +3046,9 @@ def test_relu2_rejects_mismatched_w2_dtype():
         # future NotImplementedError raised earlier in fused_moe_2stages
         # (for an unrelated reason) must not let this test pass without
         # actually exercising the w2 guard (see aiter-bot review on #9818).
-        assert "requires w2.dtype == w1.dtype" in str(e), (
-            f"expected the w2.dtype mismatch guard's message, got: {e!r}"
-        )
+        assert "requires w2.dtype == w1.dtype" in str(
+            e
+        ), f"expected the w2.dtype mismatch guard's message, got: {e!r}"
     aiter.logger.info("moe_2stage: Relu2 mismatched-w2-dtype rejection test passed")
 
 
@@ -3091,12 +3091,51 @@ def test_relu2_rejects_mismatched_w2_dtype_per_tensor():
     except NotImplementedError as e:
         # See the q_type=No sibling test: pin to the guard's message so a
         # future earlier NotImplementedError can't mask a broken guard.
-        assert "requires w2.dtype == w1.dtype" in str(e), (
-            f"expected the w2.dtype mismatch guard's message, got: {e!r}"
-        )
+        assert "requires w2.dtype == w1.dtype" in str(
+            e
+        ), f"expected the w2.dtype mismatch guard's message, got: {e!r}"
     aiter.logger.info(
         "moe_2stage: Relu2 per_Tensor mismatched-w2-dtype rejection test passed"
     )
+
+
+def test_swiglu_rejects_mismatched_w2_dtype():
+    # Same w1.dtype-only dispatch hazard as the Relu2 tests above, but for a
+    # gated activation: the guard in fused_moe_2stages is activation-agnostic
+    # (q_type=No/per_Tensor pick stage 2's kernel module from w1.dtype alone,
+    # for every activation), so Swiglu with a mismatched w2 must be rejected
+    # too. See aiter-bot finding on #9818.
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info(
+            "skip Swiglu mismatched-w2-dtype rejection on %s", get_gfx_runtime()
+        )
+        return
+    token, model_dim, inter_dim, E, topk = 4, 64, 128, 2, 1
+    try:
+        fused_moe_2stages(
+            torch.randn((token, model_dim), dtype=dtypes.bf16),
+            torch.randn((E, inter_dim, model_dim), dtype=dtypes.bf16),
+            torch.randn((E, model_dim, inter_dim), dtype=dtypes.fp16),
+            topk,
+            torch.arange(token, dtype=dtypes.i32),
+            torch.ones(token, dtype=dtypes.fp32),
+            torch.zeros(token, dtype=dtypes.i32),
+            torch.tensor([token], dtype=dtypes.i32),
+            torch.empty((token, model_dim), dtype=dtypes.bf16),
+            False,
+            32,
+            activation=aiter.ActivationType.Swiglu,
+            quant_type=aiter.QuantType.No,
+        )
+        raise AssertionError(
+            "expected NotImplementedError for Swiglu q_type=No with "
+            "mismatched w1/w2 dtype, none raised"
+        )
+    except NotImplementedError as e:
+        assert "requires w2.dtype == w1.dtype" in str(
+            e
+        ), f"expected the w2.dtype mismatch guard's message, got: {e!r}"
+    aiter.logger.info("moe_2stage: Swiglu mismatched-w2-dtype rejection test passed")
 
 
 def test_relu2_fp8_per_tensor_regression():
@@ -3993,6 +4032,7 @@ else:
     test_relu2_fp16_no_quant_regression()
     test_relu2_rejects_mismatched_w2_dtype()
     test_relu2_rejects_mismatched_w2_dtype_per_tensor()
+    test_swiglu_rejects_mismatched_w2_dtype()
     test_relu2_fp8_per_tensor_regression()
     test_relu2_stage1_rejects_unsafe_args()
     test_swiglu_mxfp4_nonsplit_nobias_dispatch()
