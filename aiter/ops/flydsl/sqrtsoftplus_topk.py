@@ -161,6 +161,15 @@ def sqrtsoftplus_topk(
     ``sqrtsoftplus_topk_supported`` accepts. ``placement`` (one
     ``expert_placement_supported`` accepts): the ids are physical slots, see
     ``ExpertPlacement``; the weights and the selection are the same."""
+    if placement is not None and not expert_placement_supported(
+        placement, gating_output
+    ):
+        # The kernel reads the tables as int32 [experts] / [experts, n] on the
+        # gating output's GPU; anything else would write wrong slot ids.
+        raise ValueError(
+            "sqrtsoftplus_topk: placement not supported for this call "
+            "(see expert_placement_supported)"
+        )
     device = gating_output.device.index
     if torch._C._cuda_getDevice() != device:
         # The launcher lookup, a first build and the launch all run on the

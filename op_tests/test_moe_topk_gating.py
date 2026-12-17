@@ -1427,6 +1427,96 @@ def bench_topk_gating_flydsl_sqrtsoftplus_placement(
     }
 
 
+def check_flydsl_sqrtsoftplus_placement_rejects():
+    """Calls the placed kernel cannot serve raise ValueError before any launch,
+    and leave the outputs untouched: other (experts, top-k) shapes, and
+    placements ``expert_placement_supported`` rejects. Nothing is compiled."""
+    from aiter.ops.flydsl.sqrtsoftplus_topk import ExpertPlacement, sqrtsoftplus_topk
+
+    def placement(experts, **kw):
+        t = {
+            "dispatch": torch.full((experts,), -1, dtype=torch.int32, device="cuda"),
+            "replica_count": torch.ones(experts, dtype=torch.int32, device="cuda"),
+            "replicas": torch.arange(experts, dtype=torch.int32, device="cuda").view(
+                experts, 1
+            ),
+            "load": torch.zeros(experts, dtype=torch.int32, device="cuda"),
+            "record_on": torch.ones(1, dtype=torch.int32, device="cuda"),
+        }
+        t.update(kw)
+        return ExpertPlacement(**t)
+
+    cases = []
+    # (experts, top-k) the kernel has no build for, placed and recording
+    for experts, topk in ((384, 8), (256, 6), (128, 6), (384, 3)):
+        cases.append((f"shape {experts}/{topk}", experts, topk, placement(experts)))
+    E = 384
+    cases += [
+        (
+            "int64 dispatch",
+            E,
+            6,
+            placement(E, dispatch=torch.full((E,), -1, device="cuda")),
+        ),
+        (
+            "int64 replicas",
+            E,
+            6,
+            placement(E, replicas=torch.zeros(E, 1, dtype=torch.int64, device="cuda")),
+        ),
+        ("tables for 128 experts", E, 6, placement(128)),
+        (
+            "cpu tables",
+            E,
+            6,
+            placement(
+                E, dispatch=torch.full((E,), -1, dtype=torch.int32, device="cpu")
+            ),
+        ),
+        (
+            "non-contiguous replicas",
+            E,
+            6,
+            placement(
+                E, replicas=torch.zeros(2, E, dtype=torch.int32, device="cuda").t()
+            ),
+        ),
+        (
+            "zero replica columns",
+            E,
+            6,
+            placement(E, replicas=torch.zeros(E, 0, dtype=torch.int32, device="cuda")),
+        ),
+        ("load without record_on", E, 6, placement(E, record_on=None)),
+        ("dp_rank >= dp_size", E, 6, placement(E, dp_size=4, dp_rank=4)),
+        ("dp_size 0", E, 6, placement(E, dp_size=0, dp_rank=0)),
+    ]
+    rows = []
+    for name, experts, topk, pl in cases:
+        logits = torch.randn(16, experts, device="cuda").to(torch.bfloat16)
+        bias = torch.zeros(experts, device="cuda")
+        w = torch.full((16, topk), 7.0, device="cuda")
+        i = torch.full((16, topk), 7, dtype=torch.int32, device="cuda")
+        try:
+            sqrtsoftplus_topk(w, i, logits, bias, True, 1.0, None, pl)
+            outcome = "no error"
+        except ValueError:
+            outcome = "ValueError"
+        except Exception as e:  # noqa: BLE001
+            outcome = type(e).__name__
+        torch.cuda.synchronize()
+        untouched = bool((i == 7).all()) and bool((w == 7.0).all())
+        rows.append(
+            {
+                "case": name,
+                "outcome": outcome,
+                "outputs untouched": untouched,
+                "bad": int(outcome != "ValueError" or not untouched),
+            }
+        )
+    return rows
+
+
 def main():
     if get_gfx() not in SUPPORTED_GFX:
         aiter.logger.warning("topk_gating unsupported on %s; skipping", get_gfx())
@@ -1483,11 +1573,13 @@ def main():
             "flydsl-sqrtsoftplus-scale",
             "flydsl-sqrtsoftplus-device",
             "flydsl-sqrtsoftplus-placement",
+            "flydsl-sqrtsoftplus-placement-rejects",
         ],
         help="Comma-separated list of sections to run: "
         "sigmoid,biased-sigmoid,softplus,softmax,nan,ties,eplb,shared,pad-rows,"
         "unaligned,flydsl-sqrtsoftplus,flydsl-sqrtsoftplus-scale,"
-        "flydsl-sqrtsoftplus-device,flydsl-sqrtsoftplus-placement "
+        "flydsl-sqrtsoftplus-device,flydsl-sqrtsoftplus-placement,"
+        "flydsl-sqrtsoftplus-placement-rejects "
         "(default: all except biased-sigmoid). "
         "Sigmoid, softplus and softmax are named after score functions; nan, ties, "
         "eplb, pad-rows and unaligned "
@@ -1854,6 +1946,17 @@ def main():
                 failed_sections.append("flydsl-sqrtsoftplus-device")
 
     # -- FlyDSL sqrtsoftplus router with an expert placement (EPLB) ---------
+    if "flydsl-sqrtsoftplus-placement-rejects" in sections:
+        # Rejected before any build: runs on any GPU with FlyDSL.
+        df = pd.DataFrame(check_flydsl_sqrtsoftplus_placement_rejects())
+        aiter.logger.info(
+            "FlyDSL sqrtsoftplus placement rejects (markdown):\n%s",
+            df.to_markdown(index=False),
+        )
+        if (df["bad"] > 0).any():
+            print(df[df["bad"] > 0].to_string(index=False))
+            failed_sections.append("flydsl-sqrtsoftplus-placement-rejects")
+
     if "flydsl-sqrtsoftplus-placement" in sections:
         if get_gfx_runtime() != "gfx950":
             print("SKIP: flydsl-sqrtsoftplus-placement needs gfx950")
