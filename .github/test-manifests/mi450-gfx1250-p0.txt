@@ -1,4 +1,4 @@
-# MI450/gfx1250 P0 operator selectors: 23 nodes.
+# MI450/gfx1250 P0 operator selectors: 42 nodes.
 #
 # Selected by the AITER team against ROCm/aiter main @ 1834ee16974f and
 # collected on gfx1250 hardware. The routing
@@ -6,18 +6,14 @@
 # the number of nodes it must collect. When collection changes, review what was
 # added, removed, or modified before editing a count; never edit a count to
 # restore a green result.
-#
-# The P0 selection is 27 nodes. Four are not gating yet:
-#   test_flydsl_grouped_gemm.py (3 nodes) fails until #7536 is fixed and is
-#     tracked in mi450-gfx1250-known-failures.txt; move it back here when that
-#     run reports it fixed.
-#   test_mla_flydsl.py::test_mla_flydsl page-faults in about one run in four,
-#     even as the first GPU user in its process (#7781).
 
 # Architecture and stepping guards.
 op_tests/test_asm_guard.py::test_rocminfo_reports_the_running_gpu 1
 op_tests/test_asm_guard.py::test_stepping_is_the_node_minimum 1
 op_tests/test_asm_guard.py::test_gate_follows_detected_stepping 1
+
+# gfx1250 A0 runs the persistent FlyDSL MLA PS1 kernel through JIT (#7781).
+op_tests/test_mla_flydsl.py::test_mla_flydsl 1
 
 # gfx1250 code-object registry/assets, bounded numerical loading, and dispatch.
 # Do not select test_gfx1250_co_kernel_matches_torch at function scope: it
@@ -37,5 +33,15 @@ op_tests/triton_tests/moe/moe_routing/test_moe_routing.py::test_topk_in_range 12
 # Invalid routing input contract.
 op_tests/test_moe_sorting.py::test_moe_sorting_invalid_topk_ids 1
 
+# Grouped FlyDSL MoE (fused_moe) against a PyTorch fp32 reference on a toy
+# shape. JIT-compiled: no tuned table holds the shape, so the AOT build never
+# covers it (#7536).
+op_tests/flydsl_tests/test_flydsl_grouped_gemm.py::test_grouped_a8w4_situv2_matches_torch_ref 1
+op_tests/flydsl_tests/test_flydsl_grouped_gemm.py::test_grouped_a4w4_situv2_matches_torch_ref 1
+op_tests/flydsl_tests/test_flydsl_grouped_gemm.py::test_grouped_a4w4_silu_matches_torch_ref 1
+
 # DeepSeek-V4 fused QK norm/RoPE input-layout contract.
 op_tests/test_flydsl_qk_norm_rope_quant.py::test_flydsl_qk_norm_rope_quant_cos_sin_4d 1
+
+# DCP decode top-k merge, wave32 build: every case mode on the edge shapes.
+op_tests/test_flydsl_dcp_topk_merge.py::test_dcp_topk_merge_modes 15
