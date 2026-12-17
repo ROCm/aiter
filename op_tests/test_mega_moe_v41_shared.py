@@ -11,7 +11,8 @@ the dense activation, each BF16 row against the dense output -- for both tile sh
 
 The row counts cover every V4.1-Flash tuned M bucket of the gate_up (N 4608, K 5120) and down (N 5120, K 2304)
 GEMMs up to 512 (the small-input route's rows a rank, where the kernel computes the shared expert) on both sides
-of each boundary, and a few past it.
+of each boundary, and a few past it. Rows whose tuned dense kernels cannot be reproduced by the shared tiles
+exercise the dense chain only.
 """
 
 import argparse
@@ -174,10 +175,7 @@ def test_v41_shared_tiles(rows, tile):
     ksplit = v41.dense_gate_up_ksplit(rows, MODEL_DIM, INTER_DIM)
     ret = {"gfx": get_gfx_runtime(), "ksplit": ksplit}
     if ksplit == 0:
-        # The dense table runs a kernel the tiles do not reproduce here: the kernel runs those calls dense.
-        assert (
-            rows > 512
-        ), f"rows={rows}: the V4.1-Flash tuned table should give the tiles a split"
+        # These rows use the dense chain in production even within the small-input range.
         return ret
     tiles = (rows + bm - 1) // bm
     q = torch.zeros(tiles * bm * INTER_DIM, dtype=torch.uint8, device=device)
@@ -237,11 +235,15 @@ def main():
         "kernel's 8-wave tile is -t 64,256,512,8",
     )
     args = parser.parse_args()
-    df = [
+    results = [
         test_v41_shared_tiles(rows, tuple(tile))
         for tile, rows in itertools.product(args.tile, args.rows)
     ]
-    df = pd.DataFrame(df)
+    if args.rows == ROWS:
+        assert any(
+            result["rows"] <= 512 and result["ksplit"] for result in results
+        ), "The default sweep must compare shared tiles against a dense kernel"
+    df = pd.DataFrame(results)
     aiter.logger.info(
         "v41 shared tiles vs dense (markdown):\n%s", df.to_markdown(index=False)
     )
