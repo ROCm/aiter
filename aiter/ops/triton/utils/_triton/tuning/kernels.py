@@ -1000,6 +1000,7 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
     )
 
     M, N, K = shape["M"], shape["N"], shape["K"]
+    # The quant kernels give shuffle_scale (n8k0) scales, the layout callers pass.
     x, _, w, _, _, x_scales, w_scales, _, y = generate_gemm_afp4wfp4_inputs(
         M,
         N,
@@ -1036,8 +1037,19 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
             return True  # the TDM kernel needs 256-wide K tiles that divide K
         if config["num_warps"] not in (2, 4, 8):
             return True  # the only warp layouts the kernel has
-        k_tiles = K // block_k
-        return config["NUM_BUFFERS"] > k_tiles  # the wrapper clamps it there anyway
+        if config["SCALE_MODE"] != "n8k0":
+            return True  # the wrapper takes the layout of the caller's scales, n8k0
+        num_ksplit = config["NUM_KSPLIT"]
+        if config["num_ctas"] > 1 and config["REGISTER_STORE"] == 2:
+            return True  # the coalesced store runs on one CTA
+        if num_ksplit > 1 and K // block_k < num_ksplit:
+            return True  # fewer K tiles than splits: the wrapper runs fewer splits
+        if config["GROUP_SIZE_M"] > 1 and M <= block_m:
+            return True  # one row of tiles: grouping changes nothing
+        # The K tiles of one split, rounded up as the wrapper does.
+        k_tiles = cdiv(cdiv(K, num_ksplit), block_k)
+        # The wrapper clamps NUM_BUFFERS to k_tiles; the smallest candidate stays for one K tile.
+        return config["NUM_BUFFERS"] > max(k_tiles, 2)
 
     return call, (x, w, x_scales, w_scales, y), should_skip
 
