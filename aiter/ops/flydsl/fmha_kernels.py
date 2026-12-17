@@ -16,9 +16,8 @@ forward-only bf16/f16 calls that would otherwise reach CK
 ``flydsl_mha_fwd`` handles dense gfx950 bf16/fp16 inference at the CK
 fallback in ``_flash_attn_forward``, after the native, OPUS and ASM paths.
 
-``flydsl_mha_batch_prefill`` serves ``mha_batch_prefill_func`` on gfx950 for the
-bf16/f16 and fp8 linear and vectorized KV configurations that would otherwise reach CK
-(``kernels/batch_prefill_gfx950.py``), and returns ``None`` for the rest.
+``flydsl_mha_batch_prefill`` serves both batch prefill entry points on gfx950
+for bf16/f16 and fp8 linear and vectorized KV (``kernels/batch_prefill_gfx950.py``).
 
 ``flydsl_flash_attn_func`` (gfx1201 / RDNA4) wraps the
 `flash_attn_func_gfx1201` kernel with:
@@ -1047,8 +1046,12 @@ def flydsl_mha_batch_prefill(
     kv_block_descale=None,
     sink_ptr=None,
     sink_size: int = 0,
+    bias=None,
+    zero_tensors: bool = False,
+    gen: torch.Generator | None = None,
+    return_raw: bool = False,
 ):
-    """Try the gfx950 paged kernel, preserving the two C++ ASM specializations.
+    """Run gfx950 paged attention, returning None for ASM or a different arch.
 
     SGLang supplies a packed list of page IDs with cumulative page counts and
     last-page lengths. vLLM supplies a strided matrix of page IDs and token
@@ -1057,14 +1060,16 @@ def flydsl_mha_batch_prefill(
 
     The optional outputs are natural-log LSE and uint8 dropout draws. As in
     dense forward, the draws use CK's keep threshold with independent Philox
-    counters. AITER_DISABLE_FLYDSL_BATCH_PREFILL=1 forces the C++ path.
+    counters.
     """
-    if int(os.environ.get("AITER_DISABLE_FLYDSL_BATCH_PREFILL", "0")):
-        return None
     from ...jit.utils.chip_info import get_cu_num_device, get_gfx_runtime
 
     if get_gfx_runtime() != "gfx950" or not q.is_cuda:
         return None
+    if bias is not None:
+        raise ValueError("gfx950 batch prefill does not support elementwise bias")
+    if return_raw and return_attn_probs and not dropout_p > 0:
+        raise ValueError("return_dropout_randval requires dropout_p > 0")
     device = q.device
     dtype = q.dtype
     kv_rank = k.dim()
@@ -1078,10 +1083,12 @@ def flydsl_mha_batch_prefill(
         or v.device != device
         or k.dtype != dtype
         or v.dtype != dtype
+        or max_seqlen_q < 0
+        or max_seqlen_k < 0
         or not 0 <= dropout_p < 1
         or not math.isfinite(softmax_scale)
     ):
-        return None
+        raise ValueError("Invalid gfx950 batch prefill tensor, sequence bound, or scale")
     total_q, num_heads, dq = q.shape
     vec = 16 // q.element_size()
     vectorized = kv_rank == 5
@@ -1096,13 +1103,13 @@ def flydsl_mha_batch_prefill(
             or k.stride(-1) != 1
             or v.stride(-1) != 1
         ):
-            return None
+            raise ValueError("Invalid gfx950 batch prefill vectorized K/V layout")
     else:
         num_kv_heads = k.size(-2)
         page_size = 1 if kv_rank == 3 else k.size(1)
         dv = v.size(-1)
         if k.shape[:-1] != v.shape[:-1] or k.size(-1) != dq:
-            return None
+            raise ValueError("Invalid gfx950 batch prefill linear K/V layout")
     if (
         not num_heads
         or not num_kv_heads
@@ -1110,7 +1117,7 @@ def flydsl_mha_batch_prefill(
         or page_size <= 0
         or any(d <= 0 or d > 256 or d % vec for d in (dq, dv))
     ):
-        return None
+        raise ValueError("Invalid gfx950 batch prefill head count, head size, or page size")
 
     fp8 = dtype == torch.float8_e4m3fn
     blockscale = kv_block_descale is not None
@@ -1126,7 +1133,7 @@ def flydsl_mha_batch_prefill(
             or kv_block_descale.device != device
             or kv_block_descale.dtype != torch.float32
         ):
-            return None
+            raise ValueError("Invalid gfx950 batch prefill FP8 KV blockscale configuration")
         descales = (q_descale,)
     else:
         descales = (q_descale, k_descale, v_descale)
@@ -1135,9 +1142,9 @@ def flydsl_mha_batch_prefill(
             d is None or d.dtype != torch.float32 or d.device != device or not d.numel()
             for d in descales
         ):
-            return None
+            raise ValueError("gfx950 FP8 batch prefill requires FP32 device descales")
     elif any(d is not None for d in descales):
-        return None
+        raise ValueError("gfx950 batch prefill descales require FP8 inputs")
 
     batch = cu_seqlens_q.numel() - 1
     vllm = block_table is not None
@@ -1146,14 +1153,14 @@ def flydsl_mha_batch_prefill(
     metadata = [cu_seqlens_q]
     if vllm:
         if indices.dim() != 2 or indices.size(0) != batch or indices.stride(1) != 1:
-            return None
+            raise ValueError("Invalid gfx950 batch prefill vLLM block table")
     else:
         if kv_indptr is None or kv_indptr.numel() != batch + 1:
-            return None
+            raise ValueError("Invalid gfx950 batch prefill SGLang page offsets")
         metadata.extend((kv_indptr, indices))
     if vllm or page_size > 1:
         if lengths is None or lengths.numel() != batch:
-            return None
+            raise ValueError("gfx950 batch prefill requires one KV length per request")
         metadata.append(lengths)
     if (
         batch < 0
@@ -1168,17 +1175,17 @@ def flydsl_mha_batch_prefill(
             for t in metadata
         )
     ):
-        return None
+        raise ValueError("gfx950 batch prefill requires contiguous int32 device metadata")
     if sink_ptr is not None and (
         sink_ptr.device != device or sink_ptr.shape != (num_heads,)
     ):
-        return None
+        raise ValueError("Invalid gfx950 batch prefill sink tensor")
     if alibi_slopes is not None and (
         alibi_slopes.device != device
         or alibi_slopes.dtype != torch.float32
         or alibi_slopes.shape not in ((num_heads,), (batch, num_heads))
     ):
-        return None
+        raise ValueError("Invalid gfx950 batch prefill ALiBi slopes")
 
     softcap = float(logits_soft_cap) if logits_soft_cap > 0 else 0.0
     softsign = bool(
@@ -1225,9 +1232,9 @@ def flydsl_mha_batch_prefill(
         or out.device != device
         or out.stride(-1) != 1
     ):
-        return None
+        raise ValueError("Invalid gfx950 batch prefill output buffer")
     if max_seqlen_k > 0 and total_q and (not indices.numel() or not k.size(0)):
-        return None
+        raise ValueError("gfx950 batch prefill requires a non-empty KV cache and table")
     if out is None:
         out = q.new_empty((total_q, num_heads, dv), dtype=out_dtype)
     lse = q.new_empty((num_heads, total_q), dtype=torch.float32) if return_lse else None
@@ -1243,7 +1250,26 @@ def flydsl_mha_batch_prefill(
             else q.new_empty((0,))
         )
         result.append(rand)
-    res = tuple(result) if len(result) > 1 else out
+    seed = None
+    if return_raw:
+        rng_state = q.new_empty((2,), dtype=torch.int64)
+        if dropout_p:
+            # The FlyDSL kernel uses a randomized seed with a zero starting offset.
+            rng_state[:1].random_(generator=gen)
+            rng_state[1:].zero_()
+            seed = rng_state
+        res = (
+            out,
+            lse if lse is not None else q.new_empty((0,), dtype=torch.float32),
+            rand if rand is not None else q.new_empty((0,)),
+            rng_state,
+        )
+    else:
+        res = tuple(result) if len(result) > 1 else out
+    if zero_tensors:
+        out.zero_()
+        if lse is not None:
+            lse.fill_(-float("inf"))
     if total_q == 0 or batch == 0:
         return res
     if max_seqlen_k == 0:
@@ -1275,7 +1301,7 @@ def flydsl_mha_batch_prefill(
         q = q.clone(memory_format=torch.contiguous_format)
         q_strides = q.stride()
         if not aligned(q, q_strides, vec):
-            return None
+            raise ValueError("gfx950 batch prefill query strides exceed the kernel limits")
     k_strides, v_strides = k.stride(), v.stride()
     if (
         k_strides[-1] != 1
@@ -1283,14 +1309,14 @@ def flydsl_mha_batch_prefill(
         or v_strides[-1] != 1
         or max(v_strides) > _INT32_MAX
     ):
-        return None
+        raise ValueError("gfx950 batch prefill K/V strides exceed the kernel limits")
     dest = out
     dest_strides = dest.stride()
     if not aligned(dest, dest_strides, 4):
         dest = torch.empty_like(out, memory_format=torch.contiguous_format)
         dest_strides = dest.stride()
         if not aligned(dest, dest_strides, 4):
-            return None
+            raise ValueError("gfx950 batch prefill output strides exceed the kernel limits")
 
     def kv_strides(strides):
         if vectorized:
@@ -1340,7 +1366,8 @@ def flydsl_mha_batch_prefill(
         sink_ptr = sink_ptr.to(torch.float32).contiguous()
     if alibi_slopes is not None:
         alibi_slopes = alibi_slopes.contiguous()
-    seed = q.new_empty((1,), dtype=torch.int64).random_() if dropout_p else None
+    if dropout_p and seed is None:
+        seed = q.new_empty((1,), dtype=torch.int64).random_(generator=gen)
 
     # Optional arguments share one placeholder pointer for this launch.
     dest_ptr = ptr_arg(dest)

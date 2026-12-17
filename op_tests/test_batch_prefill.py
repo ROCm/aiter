@@ -2806,7 +2806,7 @@ def test_batch_prefill_flydsl(
     kvcache_layout="linear",
     table_layout="sglang",
 ):
-    """FlyDSL (the gfx950 default) and CK (AITER_DISABLE_FLYDSL_BATCH_PREFILL=1) on shuffled pages,
+    """Both FlyDSL batch prefill APIs on shuffled pages,
     linear or vectorized KV, SGLang 1D or vLLM 2D tables,
     per-sequence lengths, and the soft cap Grok uses (30). quant="pertensor" quantizes Q, K and V to fp8 with one descale
     each (dtype is the bf16 output's) and grades against the dequantized inputs. Each
@@ -2905,30 +2905,34 @@ def test_batch_prefill_flydsl(
     # fp8: P is rounded to e4m3 (relative error up to 2**-4) before the PV product, as in
     # CK, while the reference keeps it in fp32.
     rtol, atol = (6e-2, 6e-2) if quant == "pertensor" else get_tolerances(dtype)
-    candidates = {"flydsl": "0", "ck": "1"}
-    # CK is no candidate where it fails on gfx950 with HIP 7.15: its page-16 causal kernel
-    # gives intermittent wrong output (should_skip_rocm72_issue matches ROCm 7.2 only), and
-    # its hd64 kernel can raise a GPU memory access fault at every page size (page 16 at
-    # seqlen 1024, page 1 at seqlen 4096, intermittently page 1024 causal bf16 MHA in CI;
-    # bf16 and fp16, MHA and GQA). The fault kills the process, so the whole file fails.
-    # CK builds no fp8 kernel with the LSE.
-    if (
-        (page_size == 16 and causal)
-        or head_dim == 64
-        or (quant == "pertensor" and return_lse)
-    ):
-        del candidates["ck"]
+    raw_kwargs = {k: v for k, v in kwargs.items() if k not in ("causal", "return_lse")}
+
+    def raw():
+        out, lse, _, _ = aiter.mha_batch_prefill(
+            *args,
+            dropout_p=0.0,
+            softmax_scale=head_dim**-0.5,
+            zero_tensors=False,
+            is_causal=causal,
+            window_size_left=-1,
+            window_size_right=-1,
+            sink_size=0,
+            return_softmax_lse=return_lse,
+            return_dropout_randval=False,
+            **raw_kwargs,
+        )
+        return (out, lse) if return_lse else out
+
+    candidates = {
+        "flydsl": lambda: aiter.mha_batch_prefill_func(*args, **kwargs),
+        "flydsl_raw": raw,
+    }
     ret = {"gfx": get_gfx_runtime()}
-    for name, disable in candidates.items():
-        with (
-            _env_var("AITER_DISABLE_FLYDSL_BATCH_PREFILL", disable),
-            _count_flydsl_batch_prefill() as served,
-        ):
-            res, us = run_perftest(aiter.mha_batch_prefill_func, *args, **kwargs)
+    for name, fn in candidates.items():
+        with _count_flydsl_batch_prefill() as served:
+            res, us = run_perftest(fn)
         out, lse = res if return_lse else (res, None)
-        assert (served[0] > 0) == (
-            name == "flydsl"
-        ), f"{name}: the FlyDSL kernel served {served[0]} calls"
+        assert served[0] > 0, f"{name}: FlyDSL was not called"
         assert out.dtype == dtype, f"{name}: output dtype {out.dtype}"
         err = checkAllclose(
             o_ref.to(dtypes.fp32),
@@ -2952,7 +2956,7 @@ def test_batch_prefill_flydsl(
 
 
 def test_batch_prefill_flydsl_gate():
-    """The configurations the FlyDSL gate hands back to the ASM / CK path."""
+    """Check gfx950 FlyDSL validation and the two ASM dispatch cases."""
     from aiter.ops.flydsl.fmha_kernels import flydsl_mha_batch_prefill
 
     torch.manual_seed(0)
@@ -3016,23 +3020,20 @@ def test_batch_prefill_flydsl_gate():
     ):
         empty_out, empty_lse = gate(return_lse=True, **metadata)
         assert not torch.count_nonzero(empty_out) and torch.isneginf(empty_lse).all()
-    declined = {
-        "descales with bf16": gate(q_descale=one, k_descale=one, v_descale=one),
-        "fp8 without v descale": gate(**fp8),
-        "fp8 blockscale on sub-tile pages": gate(
-            q=q8, k=k8, v=k8, q_descale=one, kv_block_descale=one.expand(sk, hk, 2)
-        ),
-        "asm fp8 hd256 page 64": gate(**asm_fp8),
-        "vllm without lengths": gate(block_table=indices.view(1, -1)),
-        "empty table with positive max_k": gate(indices=indices[:0]),
-        "asm page 128": gate(**page128),
-    }
-    with _env_var("AITER_DISABLE_FLYDSL_BATCH_PREFILL", "1"):
-        declined["disabled by env"] = gate()
+    with pytest.raises(ValueError, match="descales require FP8"):
+        gate(q_descale=one, k_descale=one, v_descale=one)
+    with pytest.raises(ValueError, match="requires FP32 device descales"):
+        gate(**fp8)
+    with pytest.raises(ValueError, match="FP8 KV blockscale"):
+        gate(q=q8, k=k8, v=k8, q_descale=one, kv_block_descale=one.expand(sk, hk, 2))
+    with pytest.raises(ValueError, match="one KV length per request"):
+        gate(block_table=indices.view(1, -1))
+    with pytest.raises(ValueError, match="non-empty KV cache and table"):
+        gate(indices=indices[:0])
+    assert gate(**asm_fp8) is None
+    assert gate(**page128) is None
     with _env_var("CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT", "1"):
         assert gate(logits_soft_cap=30.0) is not None
-    served = [name for name, out in declined.items() if out is not None]
-    assert not served, f"the FlyDSL gate served unsupported calls: {served}"
 
 
 _FLYDSL_BATCH_PREFILL_FEATURES = (
