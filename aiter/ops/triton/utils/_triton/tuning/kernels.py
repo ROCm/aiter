@@ -1107,7 +1107,8 @@ def gemm_afp4wfp4_preshuffle(shape, backend):
             return True  # one row of tiles: grouping changes nothing
         # The K tiles of one split, rounded up as the wrapper does.
         k_tiles = cdiv(cdiv(K, num_ksplit), block_k)
-        return config["NUM_BUFFERS"] > k_tiles  # the wrapper clamps it there anyway
+        # The wrapper clamps NUM_BUFFERS to k_tiles; the smallest candidate stays for one K tile.
+        return config["NUM_BUFFERS"] > max(k_tiles, 2)
 
     return call, (x, w, x_scales, w_scales, y), should_skip
 
@@ -1199,6 +1200,12 @@ def gemm_afp8wfp8_preshuffle(shape, backend):
             + scale_bytes
         )
         if lds_bytes > _LDS_CAP_BYTES["gfx1250"]:
+            return True
+        # The TDM store stages the C tile of a CTA in LDS (8 elements of pad per row).
+        if (
+            config["REGISTER_STORE"] == 0
+            and cta_m * (cta_n + 8) * c_bytes > _LDS_CAP_BYTES["gfx1250"]
+        ):
             return True
         if num_buffers < 2:
             return True  # the wrapper raises it to 2 anyway

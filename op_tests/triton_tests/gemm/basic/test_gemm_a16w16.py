@@ -374,30 +374,37 @@ def _gfx1250_base_config():
 
 # One key changed at a time from a base config that uses every path's default. K = 2880 is
 # not a multiple of BLOCK_K (a partial last tile); K = 64 has one K tile, fewer than the
-# NUM_BUFFERS - 1 tiles of the pipeline.
-_GFX1250_KEY_CASES = [
+# NUM_BUFFERS - 1 tiles of the pipeline. The keys that change the LDS tiles, the
+# descriptors or the cluster layouts run in every layout; the others only in TN.
+_GFX1250_LAYOUT_KEY_CASES = [
     {},
+    {"TDM_FUSION": 1},
+    {"num_ctas": 2},
+    {"num_ctas": 4, "REGISTER_STORE": 1},
+    {"num_ctas": 2, "TDM_FUSION": 1},
+    {"READ_AHEAD": 0},
+    {"READ_AHEAD": 0, "TDM_FUSION": 1},
+    {"READ_AHEAD": 0, "num_ctas": 2},
+]
+_GFX1250_TN_KEY_CASES = [
     {"NUM_BUFFERS": 2},
     {"NUM_BUFFERS": 6},
     {"REGISTER_STORE": 1},
     {"REGISTER_STORE": 2},
-    {"TDM_FUSION": 1},
     {"B2B_WMMA": 1},
-    {"num_ctas": 2},
-    {"num_ctas": 4, "REGISTER_STORE": 1},
-    {"num_ctas": 2, "TDM_FUSION": 1},
     {"num_warps": 2},
     {"num_warps": 8},
-    {"READ_AHEAD": 0},
     {"READ_AHEAD": 0, "NUM_BUFFERS": 6},
-    {"READ_AHEAD": 0, "TDM_FUSION": 1},
-    {"READ_AHEAD": 0, "num_ctas": 2},
 ]
+_GFX1250_KEY_CASES = [
+    (layout, keys)
+    for keys in _GFX1250_LAYOUT_KEY_CASES
+    for layout in ("TN", "NN", "NT", "TT")
+] + [("TN", keys) for keys in _GFX1250_TN_KEY_CASES]
 
 
-@pytest.mark.parametrize("layout", ["TN", "NN", "NT", "TT"])
 @pytest.mark.parametrize("M, N, K", [(1, 1024, 2880), (300, 640, 2880), (257, 512, 64)])
-@pytest.mark.parametrize("keys", _GFX1250_KEY_CASES, ids=str)
+@pytest.mark.parametrize("layout, keys", _GFX1250_KEY_CASES, ids=str)
 def test_gemm_a16w16_gfx1250_keys(layout, M, N, K, keys):
     if not is_gluon_supported():
         pytest.skip("Gluon not supported on this architecture")
