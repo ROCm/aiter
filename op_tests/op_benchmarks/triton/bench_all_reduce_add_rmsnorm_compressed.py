@@ -16,12 +16,8 @@ import aiter
 from aiter import logger
 from aiter.dist.parallel_state import get_tp_group
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
-from aiter.ops.triton.comms.fused.all_reduce_add_rmsnorm import TlLamport2RMSNorm
-from aiter.ops.triton.comms.fused.all_reduce_add_rmsnorm_compressed import (
-    TlLamport2QRMSNorm,
-)
-from aiter.ops.triton.comms.fused.all_reduce_add_rmsnorm_compressed import (
-    _get_config as get_compressed_config,
+from aiter.ops.triton.comms.fused.all_reduce_add_rmsnorm import (
+    TlLamport2RMSNorm,
 )
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.test_common import ensure_spawn_method
@@ -126,12 +122,15 @@ def _comms(args, tp):
     exact = TlLamport2RMSNorm(rank, args.world_size, args.hidden, max(args.tokens))
     exact.register(tp.cpu_group)
     comms["exact"] = exact
-    base = get_compressed_config(args.world_size)
     for name, config in get_sweep_configs(args, default="compressed").items():
-        config = {**base, **(config or {})}
         try:
-            op = TlLamport2QRMSNorm(
-                rank, args.world_size, args.hidden, max(args.tokens), config=config
+            op = TlLamport2RMSNorm(
+                rank,
+                args.world_size,
+                args.hidden,
+                max(args.tokens),
+                config=config,
+                fp8_all_gather=True,
             )
         except AssertionError as err:
             if rank == 0:

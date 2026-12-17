@@ -3,7 +3,4 @@
 # into CI lanes that do not run for pull requests by default.
 ci:multi-gpu:
   - changed-files:
-      - any-glob-to-any-file:
-          - "op_tests/multigpu_tests/**"
-          - "op_tests/triton_tests/comms/fused/test_all_reduce_add_rmsnorm_compressed.py"
-          - "op_tests/triton_tests/utils/comms.py"
+      - any-glob-to-any-file: "op_tests/multigpu_tests/**"

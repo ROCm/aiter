@@ -49,8 +49,8 @@ failedFiles=()
 testFailed=false
 
 if [[ "$MULTIGPU" == "TRUE" ]]; then
+    # Recursively find all files under op_tests/multigpu_tests
     mapfile -t files < <(find op_tests/multigpu_tests -type f -name "*.py" | sort)
-    files+=("op_tests/triton_tests/comms/fused/test_all_reduce_add_rmsnorm_compressed.py")
 else
     if [[ -z "${AITER_TEST:-}" ]]; then
         echo "AITER_TEST is not set"
@@ -144,12 +144,6 @@ for file in "${sharded_files[@]}"; do
     # batch gate so they exercise the persistent kernel at every batch size.
     test_cmd=(timeout 60m python3 "$file")
     case "$file" in
-        op_tests/multigpu_tests/triton_test/test_all_reduce_add_rmsnorm.py)
-            test_cmd=(timeout 60m python3 -m op_tests.multigpu_tests.triton_test.test_all_reduce_add_rmsnorm)
-            ;;
-        op_tests/triton_tests/comms/fused/test_all_reduce_add_rmsnorm_compressed.py)
-            test_cmd=(timeout 60m python3 -m pytest -q "$file")
-            ;;
         op_tests/test_flydsl_moe_a16wfp4.py|op_tests/test_flydsl_mxfp4_moe_past_4gib.py|op_tests/test_flydsl_mxmoe_gemm1_bf16q.py)
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;

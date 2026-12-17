@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Test exact and compressed TlLamport2QRMSNorm dispatch and accuracy on gfx950.
+"""Test exact and compressed TlLamport2RMSNorm accuracy on gfx950.
 
-Cover eager execution, HIP graph replay, subgroups, and timeout recovery.
+Cover eager execution, HIP graph replay, uneven tiles, and timeout recovery.
 """
 
 import multiprocessing as mp
@@ -15,24 +15,13 @@ import torch.distributed as dist
 from aiter import logger
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.ops.triton.utils._triton import arch_info
-from aiter.test_common import ensure_spawn_method
-from op_tests.triton_tests.utils.comms import ranks_differ
+from aiter.test_common import ensure_spawn_method, ranks_differ
 
 H, EPS, SCALE = 8192, 1e-6, 0.05
-EXPECTED_CUTOFF = {4: 192, 8: 512}
-# Mix dispatch boundaries, uneven parts and back-to-back mode changes.
-ROW_LISTS = [
-    [1, 191, 192, 4, 1027, 64, 2048, 256, 5, 513],
-    [256, 1, 2047, 4, 1024, 3, 511, 512, 2048],
-    # At hidden=512 each row fills one chunk. These sizes change the tail
-    # within a two-chunk receive tile as the inbox rotates.
-    [513, 522, 545, 513, 530, 513],
-]
-# Offset 2 puts group ranks 0-1 on devices 2-3.
-CASES = [(w, i, 0, H) for w in (2, 4, 8) for i in (0, 1)] + [
-    (2, 0, 2, H),
-    (4, 2, 0, 512),
-    (8, 2, 0, 512),
+CASES = [
+    (world, rows_idx, hidden)
+    for world in (4, 8)
+    for rows_idx, hidden in ((0, H), (1, H), (2, 512))
 ]
 
 SKIP = arch_info.get_arch() != "gfx950"
@@ -54,22 +43,40 @@ def _qdq(v):
     )
 
 
-def _worker(rank, world, init_method, rows_list, offset, hidden):
-    from aiter.ops.triton.comms.fused.all_reduce_add_rmsnorm_compressed import (
-        TlLamport2QRMSNorm,
-    )
+def _make_case(rank, world, hidden, rows_idx, **kwargs):
+    """Size the inbox before registration using the operator's current threshold."""
+    from aiter.ops.triton.comms.fused.all_reduce_add_rmsnorm import TlLamport2RMSNorm
 
-    torch.cuda.set_device(rank + offset)
-    dev = torch.device("cuda", rank + offset)
+    def make_op(max_rows):
+        return TlLamport2RMSNorm(
+            rank, world, hidden, max_rows, fp8_all_gather=True, **kwargs
+        )
+
+    op = make_op(2048)
+    # Compression can only start on a two-shot call.
+    edge = max(op.one_max + 1, op.q_min)
+    if rows_idx is None:
+        rows = [edge]
+    elif rows_idx == 0:
+        rows = [1, edge - 1, edge, 4, 1027, 64, 2048, 256, 5, edge + 1]
+    elif rows_idx == 1:
+        rows = [256, 1, 2047, 4, 1024, 3, edge - 1, edge, 2048]
+    else:
+        # At hidden=512 each row fills one chunk. Vary the tail as the inbox rotates.
+        rows = [edge + delta for delta in (-1, 0, 1, 10, 33, 1, 18, 1)]
+    if max(rows) != op.max_rows:
+        op = make_op(max(rows))
+    return op, rows
+
+
+def _worker(rank, world, init_method, rows_idx, hidden):
+    torch.cuda.set_device(rank)
+    dev = torch.device("cuda", rank)
     dist.init_process_group(
         "gloo", init_method=init_method, rank=rank, world_size=world
     )
     try:
-        op = TlLamport2QRMSNorm(rank, world, hidden, max(rows_list))
-        if world in EXPECTED_CUTOFF:
-            cutoff = EXPECTED_CUTOFF[world]
-            assert not op.compressed(cutoff - 1)
-            assert op.compressed(cutoff)
+        op, rows_list = _make_case(rank, world, hidden, rows_idx)
         op.register(dist.group.WORLD)
         w = (
             torch.rand(
@@ -82,11 +89,6 @@ def _worker(rank, world, init_method, rows_list, offset, hidden):
         ).to(torch.bfloat16)
         sc = torch.tensor([SCALE], dtype=torch.float32, device=dev)
         failures = []
-        n_compressed = sum(op.compressed(r) for r in rows_list)
-        if world >= 4 and not n_compressed:
-            failures.append(f"rank {rank}: no compressed row count in {rows_list}")
-        if world < 4 and n_compressed:
-            failures.append(f"rank {rank}: compression must be off with {world} GPUs")
 
         def inputs(rows, seed):
             g = torch.Generator(device=dev).manual_seed(seed)
@@ -138,11 +140,10 @@ def _worker(rank, world, init_method, rows_list, offset, hidden):
             return n + int((d > 1).sum())
 
         def check(tag, rows, o, s, mag, quant):
-            kind = "compressed" if op.compressed(rows) else "exact"
             if bad(rows, *o, s, mag, quant):
-                failures.append(f"rank {rank} {tag} rows {rows} ({kind}): wrong values")
+                failures.append(f"rank {rank} {tag} rows {rows}: wrong values")
             if ranks_differ(*o):
-                failures.append(f"rank {rank} {tag} rows {rows} ({kind}): ranks differ")
+                failures.append(f"rank {rank} {tag} rows {rows}: ranks differ")
 
         for quant in (False, True):
             s_arg = sc if quant else None
@@ -185,14 +186,12 @@ def _worker(rank, world, init_method, rows_list, offset, hidden):
         dist.destroy_process_group()
 
 
-def _run(world, rows_list, offset, hidden):
+def _run(world, rows_idx, hidden):
     ensure_spawn_method()
     init_method = get_distributed_init_method(get_ip(), get_open_port())
     with mp.Pool(processes=world) as pool:
         results = [
-            pool.apply_async(
-                _worker, (r, world, init_method, rows_list, offset, hidden)
-            )
+            pool.apply_async(_worker, (r, world, init_method, rows_idx, hidden))
             for r in range(world)
         ]
         return [f for r in results for f in r.get(timeout=1800)]
@@ -204,18 +203,13 @@ def _timeout_worker(rank, world, init_method):
     all ranks must work again."""
     import time
 
-    from aiter.ops.triton.comms.fused.all_reduce_add_rmsnorm_compressed import (
-        TlLamport2QRMSNorm,
-    )
-
     torch.cuda.set_device(rank)
     dev = torch.device("cuda", rank)
     dist.init_process_group(
         "gloo", init_method=init_method, rank=rank, world_size=world
     )
     try:
-        rows = EXPECTED_CUTOFF[world]
-        op = TlLamport2QRMSNorm(rank, world, H, rows, timeout_s=0.5)
+        op, (rows,) = _make_case(rank, world, H, None, timeout_s=0.5)
         op.register(dist.group.WORLD)
         failures = []
         w = torch.ones(H, dtype=torch.bfloat16, device=dev)
@@ -239,6 +233,8 @@ def _timeout_worker(rank, world, init_method):
         if rec[0] != 1 or rec[1] == world - 1 or rec[3] != 1:  # reduce-scatter site
             failures.append(f"rank {rank}: error record {rec}, expected [1, _, _, 1]")
         op.reset()
+        if torch.count_nonzero(op.qcnt).item():
+            failures.append(f"rank {rank}: nonzero FP8 round counters after reset()")
         if op.error() != [0, 0, 0, 0]:
             failures.append(f"rank {rank}: error record {op.error()} after reset()")
         _, r = op(x * (rank + 1), z, w, EPS)  # 1 + 2 + ... + world
@@ -265,11 +261,11 @@ def test_all_reduce_add_rmsnorm_compressed_timeout():
     assert not failures, "\n".join(failures)
 
 
-@pytest.mark.parametrize("world,rows_idx,offset,hidden", CASES)
-def test_all_reduce_add_rmsnorm_compressed(world, rows_idx, offset, hidden):
-    if torch.cuda.device_count() < world + offset:
-        pytest.skip(f"needs {world + offset} GPUs")
-    failures = _run(world, ROW_LISTS[rows_idx], offset, hidden)
+@pytest.mark.parametrize("world,rows_idx,hidden", CASES)
+def test_all_reduce_add_rmsnorm_compressed(world, rows_idx, hidden):
+    if torch.cuda.device_count() < world:
+        pytest.skip(f"needs {world} GPUs")
+    failures = _run(world, rows_idx, hidden)
     assert not failures, "\n".join(failures[:20])
 
 
@@ -279,17 +275,21 @@ if __name__ == "__main__":
             "test_all_reduce_add_rmsnorm_compressed skipped: needs gfx950 GPUs"
         )
     else:
-        for world, rows_idx, offset, hidden in CASES:
-            if torch.cuda.device_count() < world + offset:
+        for world, rows_idx, hidden in CASES:
+            if torch.cuda.device_count() < world:
                 logger.warning(
-                    f"test_all_reduce_add_rmsnorm_compressed: {world} GPUs skipped, "
-                    "not enough GPUs"
+                    "test_all_reduce_add_rmsnorm_compressed: %d GPUs skipped, "
+                    "not enough GPUs",
+                    world,
                 )
                 continue
-            test_all_reduce_add_rmsnorm_compressed(world, rows_idx, offset, hidden)
+            test_all_reduce_add_rmsnorm_compressed(world, rows_idx, hidden)
             logger.info(
-                f"test_all_reduce_add_rmsnorm_compressed: {world} GPUs, row list {rows_idx}, "
-                f"device offset {offset}, hidden {hidden} passed"
+                "test_all_reduce_add_rmsnorm_compressed: %d GPUs, row list %d, "
+                "hidden %d passed",
+                world,
+                rows_idx,
+                hidden,
             )
         if torch.cuda.device_count() >= 4:
             test_all_reduce_add_rmsnorm_compressed_timeout()

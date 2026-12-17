@@ -18,7 +18,7 @@ Arguments (script; pytest runs every case of CASES):
            the 2-rank group on devices 2-3.
   -t given explicitly overrides the world sizes.
 
-    python3 -m op_tests.multigpu_tests.triton_test.test_all_reduce_add_rmsnorm
+    python3 op_tests/multigpu_tests/triton_test/test_all_reduce_add_rmsnorm.py
     python3 -m pytest -q op_tests/multigpu_tests/triton_test/test_all_reduce_add_rmsnorm.py
 """
 
@@ -36,9 +36,9 @@ from aiter.ops.triton.utils._triton import arch_info
 from aiter.test_common import (
     add_multigpu_args,
     ensure_spawn_method,
+    ranks_differ,
     resolve_multigpu_args,
 )
-from op_tests.triton_tests.utils.comms import ranks_differ
 
 H, EPS, SCALE = 8192, 1e-6, 0.05
 # Row counts: one-shot is <= 4 rows by default. The second list has odd counts
