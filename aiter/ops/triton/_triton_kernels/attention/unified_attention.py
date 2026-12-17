@@ -1276,6 +1276,7 @@ _reduce_segments_repr = make_kernel_repr(
         "NUM_SEGMENTS_PER_SEQ",
         "SEGMENT_BLOCK",
         "BLOCK_D",
+        "GATE_NORM_EPS",
     ],
 )
 

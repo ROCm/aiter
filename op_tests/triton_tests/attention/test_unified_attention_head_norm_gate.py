@@ -10,12 +10,15 @@ and no Triton build are needed.
 """
 
 import ast
+import importlib.util
+import math
 import pathlib
 import types
 
+import pytest
 import torch
 
-_ROOT = pathlib.Path(__file__).resolve().parents[1]
+_ROOT = pathlib.Path(__file__).resolve().parents[3]
 _WRAPPER = _ROOT / "aiter" / "ops" / "triton" / "attention" / "unified_attention.py"
 _KERNEL = (
     _ROOT
@@ -116,7 +119,7 @@ class _TorchTL:
 
     @staticmethod
     def arange(start, end):
-        return torch.arange(start, end)
+        return torch.arange(start, end, device="cpu")
 
     @staticmethod
     def zeros_like(x):
@@ -159,8 +162,8 @@ def test_head_rms_gate_matches_lane_order_reference():
         _KERNEL, "_head_rms_gate", {"tl": _TorchTL, "triton": _TRITON}
     )
     torch.manual_seed(0)
-    x = torch.randn(4, 32, 64, dtype=torch.bfloat16).float()
-    gate = torch.randn(4, 32, 64, dtype=torch.bfloat16).float()
+    x = torch.randn(4, 32, 64, dtype=torch.bfloat16, device="cpu").float()
+    gate = torch.randn(4, 32, 64, dtype=torch.bfloat16, device="cpu").float()
     eps = 1e-6
     ref = _head_rms_gate_ref(x, gate, eps)
     for token in range(x.shape[0]):
@@ -181,9 +184,9 @@ def test_output_epilogue_runs_head_norm_gate():
             "attention_output_gate_rows": _Launcher(row_calls),
         },
     )
-    out = torch.empty(3, 4, 64, dtype=torch.bfloat16)
+    out = torch.empty(3, 4, 64, dtype=torch.bfloat16, device="cpu")
     final_out = torch.empty_like(out)
-    gate = torch.empty(3, 4 * 64 + 7, dtype=torch.bfloat16)[:, : 4 * 64]
+    gate = torch.empty(3, 4 * 64 + 7, dtype=torch.bfloat16, device="cpu")[:, : 4 * 64]
     eps = 1e-6
 
     epilogue(out, final_out, gate, None, eps)
@@ -229,18 +232,18 @@ def test_reduce_segments_triton_passes_gate_norm_eps():
             "reduce_segments": _Launcher(calls),
         },
     )
-    gate = torch.empty(3, 4 * 64 + 7, dtype=torch.bfloat16)[:, : 4 * 64]
+    gate = torch.empty(3, 4 * 64 + 7, dtype=torch.bfloat16, device="cpu")[:, : 4 * 64]
     params = types.SimpleNamespace(
         head_size=64,
         head_size_v=64,
         num_tokens=3,
         num_query_heads=4,
-        out=torch.empty(3, 4, 64, dtype=torch.bfloat16),
-        seqused_k=torch.zeros(2, dtype=torch.int32),
+        out=torch.empty(3, 4, 64, dtype=torch.bfloat16, device="cpu"),
+        seqused_k=torch.zeros(2, dtype=torch.int32, device="cpu"),
         num_seqs=2,
         output_scale=None,
-        block_table=torch.zeros(2, 8, dtype=torch.int32),
-        cu_seqlens_q=torch.zeros(3, dtype=torch.int32),
+        block_table=torch.zeros(2, 8, dtype=torch.int32, device="cpu"),
+        cu_seqlens_q=torch.zeros(3, dtype=torch.int32, device="cpu"),
         sliding_window=0,
     )
     eps = 1e-6
@@ -311,10 +314,88 @@ def test_unified_attention_wires_output_gate_norm_eps():
     reduce_kwargs = {kw.arg: ast.unparse(kw.value) for kw in reduce_calls[0].keywords}
     assert reduce_kwargs["gate_norm_eps"] == "output_gate_norm_eps or 0.0"
 
-    unified_src = ast.get_source_segment(src, unified)
-    assert "output_gate_norm_eps is None" in unified_src
-    assert 'DEVICE_ARCH == "gfx950"' in unified_src
-    assert "out.shape[-1] == 64" in unified_src
+    # The option is checked before `epilogue` is derived from the gate and rows,
+    # so a norm option without a gate raises instead of being dropped.
+    checks = [
+        (index, node)
+        for index, node in enumerate(unified.body)
+        if isinstance(node, ast.If)
+        and ast.unparse(node.test) == "output_gate_norm_eps is not None"
+    ]
+    assert len(checks) == 1
+    check_index, check = checks[0]
+    check_calls = _calls(check, "_check_output_gate_norm_eps")
+    assert len(check_calls) == 1
+    assert [ast.unparse(arg) for arg in check_calls[0].args] == [
+        "output_gate_norm_eps",
+        "output_gate",
+        "output_rows",
+        "out.shape[-1]",
+    ]
+    epilogue_index = next(
+        index
+        for index, node in enumerate(unified.body)
+        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "epilogue"
+    )
+    assert check_index < epilogue_index
+
+
+def _load_norm_eps_check(arch):
+    return _load_function(
+        _WRAPPER, "_check_output_gate_norm_eps", {"DEVICE_ARCH": arch}
+    )
+
+
+def test_output_gate_norm_eps_validation():
+    check = _load_norm_eps_check("gfx950")
+    gate = torch.empty(3, 4 * 64, dtype=torch.bfloat16, device="cpu")
+    rows = torch.zeros(3, dtype=torch.int32, device="cpu")
+
+    check(1e-6, gate, None, 64)
+    # zero and negative eps would norm in the separate epilogue but not in the split reduce
+    for eps in (0.0, -1e-6, math.nan):
+        with pytest.raises(ValueError, match="must be positive"):
+            check(eps, gate, None, 64)
+    with pytest.raises(ValueError, match="needs output_gate"):
+        check(1e-6, None, None, 64)
+    with pytest.raises(ValueError, match="needs output_gate"):
+        check(1e-6, gate, rows, 64)
+    with pytest.raises(ValueError, match="needs output_gate"):
+        check(1e-6, gate, None, 128)
+    with pytest.raises(ValueError, match="gfx950"):
+        _load_norm_eps_check("gfx942")(1e-6, gate, None, 64)
+
+
+def test_public_router_forwards_output_gate_norm_eps():
+    router_path = _ROOT / "aiter" / "ops" / "unified_attention.py"
+    router = _functions(router_path)["unified_attention"]
+    assert "output_gate_norm_eps" in _arg_names(router)
+    assert _default(router, "output_gate_norm_eps").value is None
+
+    unsupported = [
+        node
+        for node in ast.walk(router)
+        if isinstance(node, ast.Assign)
+        and ast.unparse(node.targets[0]) == "flydsl_unsupported"
+    ]
+    assert len(unsupported) == 1
+    flagged = {
+        ast.literal_eval(pair.elts[0]): ast.unparse(pair.elts[1])
+        for pair in ast.walk(unsupported[0].value)
+        if isinstance(pair, ast.Tuple)
+        and len(pair.elts) == 2
+        and isinstance(pair.elts[0], ast.Constant)
+    }
+    assert flagged["output_gate_norm_eps"] == "output_gate_norm_eps is not None"
+
+    forwarded = [
+        call
+        for call in _calls(router, "_triton_unified_attention")
+        if any(kw.arg == "output_gate_norm_eps" for kw in call.keywords)
+    ]
+    assert len(forwarded) == 1
+    kwargs = {kw.arg: ast.unparse(kw.value) for kw in forwarded[0].keywords}
+    assert kwargs["output_gate_norm_eps"] == "output_gate_norm_eps"
 
 
 def test_kernel_implements_head_norm_gate():
@@ -348,6 +429,37 @@ def test_kernel_implements_head_norm_gate():
     assert "_head_rms_gate(" in body
     assert "V_HEAD_SIZE" in body
     assert "tl.sigmoid(gate.to(tl.float32))" in body
+
+
+def test_reduce_segments_trace_name_has_gate_norm_eps():
+    """The norm epilogue and the gate-only epilogue compile to different kernels, so
+    they need different trace names."""
+    tree = ast.parse(_KERNEL.read_text())
+    repr_call = next(
+        node.value
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and ast.unparse(node.targets[0]) == "_reduce_segments_repr"
+    )
+    keys = [key.value for key in repr_call.args[1].elts]
+    assert "GATE_NORM_EPS" in keys
+
+    spec = importlib.util.spec_from_file_location(
+        "kernel_repr_under_test",
+        _ROOT / "aiter" / "ops" / "triton" / "utils" / "_triton" / "kernel_repr.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    name = module.make_kernel_repr(repr_call.args[0].value, keys)
+
+    def trace_name(eps):
+        constants = dict.fromkeys(keys, 1)
+        constants["GATE_NORM_EPS"] = eps
+        return name(types.SimpleNamespace(constants=constants))
+
+    assert trace_name(0.0) != trace_name(1e-6)
+    assert trace_name(0.0).endswith("GATE_NORM_EPS_0")
+    assert trace_name(1e-6) != trace_name(1e-5)
 
 
 def test_shuffled_fp8_kv_tail_rows_are_zeroed():

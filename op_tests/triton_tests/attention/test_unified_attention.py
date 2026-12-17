@@ -3360,6 +3360,8 @@ def test_unified_attn_output_gate_norm_eps(monkeypatch, backend, split):
         )
 
     plain = run(torch.empty_like(output))
+    # The plain call also runs the reduce (with gate_norm_eps=0.0); keep only the fused call's value.
+    epilogue_norm.clear()
     tokens, num_heads, head_size = plain.shape
     width = num_heads * head_size
     qkvg = 3 * torch.randn(

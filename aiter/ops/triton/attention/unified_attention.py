@@ -806,17 +806,17 @@ def unified_attention(
     if sinks is not None:
         assert sinks.shape[0] == num_query_heads, "Sinks must be num_query_heads size"
 
+    # Checked before `epilogue` is derived: a norm option without a gate must raise, not be dropped.
+    if output_gate_norm_eps is not None:
+        _check_output_gate_norm_eps(
+            output_gate_norm_eps, output_gate, output_rows, out.shape[-1]
+        )
     epilogue = output_gate is not None or output_rows is not None
     final_out = out
     if epilogue:
         assert not skip_reduce, "the output epilogue needs the reduce"
         assert out.dtype in (torch.bfloat16, torch.float16) and output_scale is None
         assert out.stride(-1) == 1 and out.stride(-2) == out.shape[-1]
-        if output_gate_norm_eps is not None:
-            assert (
-                output_gate is not None and output_rows is None and out.shape[-1] == 64
-            )
-            assert DEVICE_ARCH == "gfx950", "output_gate_norm_eps is a gfx950 path"
         if output_gate is not None:
             assert output_gate.dim() == 2 and output_gate.stride(1) == 1
             assert output_gate.shape == (num_tokens, num_query_heads * out.shape[-1])
@@ -1209,6 +1209,21 @@ def _2d_gate_fusable(params: _UAParams, output_rows) -> bool:
         and (nq * params.head_size_v) % 256 == 0
         and params.head_size == params.head_size_v
     )
+
+
+def _check_output_gate_norm_eps(norm_eps, output_gate, output_rows, head_size_v):
+    """Reject an output_gate_norm_eps that the epilogue cannot apply.
+
+    It raises (not assert) so that `python -O` cannot drop the norm in silence.
+    """
+    if not norm_eps > 0.0:  # also rejects NaN
+        raise ValueError(f"output_gate_norm_eps must be positive, got {norm_eps}")
+    if output_gate is None or output_rows is not None or head_size_v != 64:
+        raise ValueError(
+            "output_gate_norm_eps needs output_gate, no output_rows and 64-dim output heads"
+        )
+    if DEVICE_ARCH != "gfx950":
+        raise ValueError("output_gate_norm_eps is a gfx950 path")
 
 
 def _output_epilogue(out, final_out, output_gate, output_rows, norm_eps=None):

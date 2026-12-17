@@ -584,6 +584,7 @@ def check_triton_only_arg_routing(dtype):
         "output_rows": rows,
         "force_fp8_pv_on_fp4_kv_cache": True,
         "bidirectional_query_block": True,
+        "output_gate_norm_eps": 1e-6,
     }
 
     def run(backend, **extra):
