@@ -164,6 +164,7 @@ class GemmA16W16Gfx950Param:
     lds_combine: fx.Constexpr[bool]
     split_k_shared: fx.Constexpr[bool]
     split_k_row_mask: fx.Constexpr[bool]
+    split_k_help_polls: fx.Constexpr[int]
     mma_m: fx.Constexpr[int]
     mma_n: fx.Constexpr[int]
     mma_k: fx.Constexpr[int]
@@ -223,6 +224,7 @@ def make_gemm_a16w16_gfx950_param(
     has_bias: bool = False,
     split_k_resident: bool = True,
     m_tail: bool = True,
+    split_k_help_polls: int = SplitKReduction.HELP_POLLS,
     mma_m: int = 16,
     mma_n: int = 16,
     mma_k: int = 32,
@@ -432,6 +434,7 @@ def make_gemm_a16w16_gfx950_param(
             and not use_half_tile_interleaved
             and block_m * block_n >= SPLIT_K_TRIM_MIN_TILE_ELEMS
         ),
+        split_k_help_polls=split_k_help_polls,
         async_load_bytes=GFX950_DMA_BYTES,
         in_data_bytes=in_dbytes,
         out_data_bytes=out_dbytes,
@@ -467,6 +470,8 @@ def make_gemm_a16w16_gfx950_kernel_name(param: GemmA16W16Gfx950Param):
     name += "s" if param.split_k_shared else ""
     # "m": split-K partials of the rows below M only
     name += "m" if param.split_k_row_mask else ""
+    if param.split_k_help_polls != SplitKReduction.HELP_POLLS:
+        name += f"_polls{param.split_k_help_polls}"
     name += f"_gm{param.group_m}"
     name += f"_stg{param.k_stagger}" if param.k_stagger else ""
     name += "_bnt" if param.b_non_temporal else ""
@@ -767,6 +772,7 @@ def gemm_a16w16_gfx950_kernel(
             param.split_k,
             block_m * block_n,
             block_threads if const_expr(lds_combine) else threads_per_k_slice,
+            param.split_k_help_polls,
         )
         splitk_reduction.init(
             semaphore,

@@ -32,6 +32,10 @@ from aiter.ops.flydsl.gemm_kernels import (
     flydsl_hgemm_kernel_name,
     get_flydsl_hgemm_kernel_params,
 )
+from aiter.ops.flydsl.kernels.gemm_a16w16_gfx950 import (
+    gemm_a16w16,
+    get_split_k_workspace,
+)
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import (
     benchmark,
@@ -106,6 +110,12 @@ _PARTIAL_SUM_VARIANTS = [
     (800, 384, 7168, "ft", 4, False, dtypes.fp32),
     (256, 8192, 7168, "hti", 2, True, dtypes.bf16),
     (256, 8192, 7168, "hti", 2, False, dtypes.fp32),
+]
+# Rows of the shared split-K reduction (256 CUs), also run without polls: a split
+# that is not last withdraws at once, unless the last split arrived before that.
+_NO_POLL_VARIANTS = [
+    (800, 384, 7168, "ft", 4, True, dtypes.bf16),
+    (66, 6144, 6144, "ft", 2, False, dtypes.bf16),
 ]
 _CONCURRENT_COPY_MNK = [(8192, 8192, 128)]
 # (block_m, block_n, m_waves, n_waves)
@@ -437,12 +447,17 @@ def test_hgemm(m, n, k, dtype, policy, split_k):
     return ret
 
 
-def test_hgemm_partial_sums(m, n, k, policy, split_k, has_bias, out_dtype):
+def test_hgemm_partial_sums(
+    m, n, k, policy, split_k, has_bias, out_dtype, help_polls=None
+):
     """Split-K and slice-K partial sums must be added in fp32, deterministically.
 
     Small-integer inputs keep every fp32 partial sum exact in any order, so the
     output must be the exact product rounded once, bit for bit. Repeated runs on
-    Gaussian inputs must be bitwise identical.
+    Gaussian inputs must be bitwise identical. Every run fills the split-K
+    workspace with NaN first, so a partial read before it is stored shows.
+    ``help_polls`` sets how often a split of the shared reduction polls for the
+    others; the output must still match the default kernel's bit for bit.
     """
     tile = _tile_for(m, n, k, policy, split_k)
     assert tile is not None, f"no tuned tile for {(m, n, k, policy, split_k)}"
@@ -454,11 +469,21 @@ def test_hgemm_partial_sums(m, n, k, policy, split_k, has_bias, out_dtype):
         )
 
     kwargs = {key: v for key, v in tile.items() if key != "use_half_tile_interleaved"}
+    tiles = -(-m // tile["block_m"]) * -(-n // tile["block_n"])
+    numel = split_k * tiles * tile["block_m"] * tile["block_n"]
 
-    def run(a, w, bias):
+    def run(a, w, bias, polls=help_polls):
         out = torch.randn((m, n), dtype=out_dtype, device="cuda")
-        return flydsl_hgemm(
-            a, w, out=out, bias=bias, policy=policy, out_dtype=out_dtype, **kwargs
+        if split_k > 1:
+            stream = torch.cuda.current_stream(out.device)
+            get_split_k_workspace(stream, out.device, numel)[0].fill_(float("nan"))
+        if polls is None:
+            return flydsl_hgemm(
+                a, w, out=out, bias=bias, policy=policy, out_dtype=out_dtype, **kwargs
+            )
+        user_kwargs = dict(tile, split_k_help_polls=polls)
+        return gemm_a16w16(
+            a, w.t(), out=out, bias=bias, user_kwargs=user_kwargs, out_dtype=out_dtype
         )
 
     a, w = ints((m, k), 16), ints((n, k), 16)
@@ -470,6 +495,8 @@ def test_hgemm_partial_sums(m, n, k, policy, split_k, has_bias, out_dtype):
     y = run(a, w, bias)
     bad = int((y != exact.to(out_dtype)).sum())
     tag = f"{m}x{n}x{k} {policy} ks{split_k} kw{tile['k_waves']} bias{int(has_bias)} {out_dtype}"
+    if help_polls is not None:
+        tag += f" polls{help_polls}"
     assert bad == 0, f"{tag}: {bad}/{y.numel()} outputs differ from the exact product"
 
     a = torch.randn((m, k), generator=gen, device="cuda").to(dtypes.bf16)
@@ -482,6 +509,8 @@ def test_hgemm_partial_sums(m, n, k, policy, split_k, has_bias, out_dtype):
     first = run(a, w, bias).clone()
     for _ in range(9):
         assert torch.equal(run(a, w, bias), first), f"{tag}: run-to-run mismatch"
+    if help_polls is not None:
+        assert torch.equal(run(a, w, bias, None), first), f"{tag}: polls change C"
     aiter.logger.info("partial sums exact and deterministic: %s", tag)
 
 
@@ -2047,6 +2076,11 @@ def main():
     for m, n, k, policy, split_k, has_bias, out_dtype in _PARTIAL_SUM_VARIANTS:
         if (m, n, k) in wanted:
             test_hgemm_partial_sums(m, n, k, policy, split_k, has_bias, out_dtype)
+    for m, n, k, policy, split_k, has_bias, out_dtype in _NO_POLL_VARIANTS:
+        if (m, n, k) in wanted:
+            test_hgemm_partial_sums(
+                m, n, k, policy, split_k, has_bias, out_dtype, help_polls=0
+            )
 
 
 if __name__ == "__main__":

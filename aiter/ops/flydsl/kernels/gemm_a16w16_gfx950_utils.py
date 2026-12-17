@@ -123,13 +123,14 @@ class SplitKReduction:
     # Element offset past any workspace (validation keeps it below 2**31 bytes).
     SKIP = (2**31 - 16) // 4
 
-    def __init__(self, SPLIT_K, TILE_ELEMS, THREADS):
+    # Polls of a helping split before it leaves the reduction to the last arrival.
+    HELP_POLLS = 64
+
+    def __init__(self, SPLIT_K, TILE_ELEMS, THREADS, HELP_POLLS=HELP_POLLS):
         self.SPLIT_K = SPLIT_K
         self.TILE_ELEMS = TILE_ELEMS
         self.THREADS = THREADS
-
-    # Polls of a helping split before it leaves the reduction to the last arrival.
-    HELP_POLLS = 64
+        self.HELP_POLLS = HELP_POLLS
 
     @flyc.jit
     def init(self, semaphore, workspace, flag_ptr, tid, tile_idx, ks_idx):
