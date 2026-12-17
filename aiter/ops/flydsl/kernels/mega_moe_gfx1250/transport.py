@@ -5,6 +5,7 @@
 
 import torch
 
+from . import ep4
 from .arena import SymmetricArena, _ArenaLayout
 from .mori_caps import _mori_capabilities, _MoriCapabilities
 from .recipe import MegaMoEConfig, MegaMoERecipe, _stage_classes
@@ -31,7 +32,9 @@ def _arena_layout(config: MegaMoEConfig, caps) -> _ArenaLayout:
     ``required_vmm_bytes`` reports."""
     dispatch, combine = _stage_classes(config.recipe)
     return _ArenaLayout.merge(
-        dispatch.regions(config, caps), combine.regions(config, caps)
+        dispatch.regions(config, caps),
+        combine.regions(config, caps),
+        ep4.regions(config),
     )
 
 
@@ -64,10 +67,12 @@ class _EpDispatcher:
             )
         self.layout = _arena_layout(config, caps)
         self.res = _EpResources(SymmetricArena(communicator, self.layout))
+        self.stream = None
         try:
             self.res.allocate(config, self.device)
             self._dispatch.build(self.res)
             self._combine.build(self.res)
+            self.stream = ep4.build(config, self.res, self.device)
         except BaseException:
             self.close()
             raise
@@ -142,4 +147,5 @@ class _EpDispatcher:
         finally:
             # The plans hold the window and their kernels dereference it, so
             # they go before the arena does.
+            self.stream = None
             _close_all((self._combine, self._dispatch, self.res))
