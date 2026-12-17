@@ -61,3 +61,38 @@ def test_conv2d_nearest_up2x_3x3(N, C, K, H, W, dtype, has_bias, c_pad):
     atol, rtol = _TOL[dtype]
     ref = torch_nearest_up2x_conv3x3_ref(x, weight, bias)
     torch.testing.assert_close(out, ref, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("value", [0.0, 0.125])
+def test_large_fp16_fold(value):
+    if get_arch() not in SUPPORTED_ARCHS:
+        pytest.skip("no upsample config")
+    x = torch.full((1, 1, 1, 1), value, device="cuda", dtype=torch.float16)
+    w = torch.full((1, 1, 3, 3), 32768.0, device="cuda", dtype=x.dtype)
+    bias = torch.full((1,), 8.0, device="cuda", dtype=x.dtype)
+    expected = torch_nearest_up2x_conv3x3_ref(x, w, bias)
+    torch.testing.assert_close(conv2d_nearest_up2x_3x3(x, w, bias), expected)
+
+
+def test_capture_does_not_publish_uninitialized_weights():
+    if get_arch() not in SUPPORTED_ARCHS:
+        pytest.skip("no upsample config")
+    x = torch.ones((1, 1, 1, 1), device="cuda", dtype=torch.float16)
+    w = torch.ones((1, 1, 3, 3), device="cuda", dtype=x.dtype)
+    expected = torch_nearest_up2x_conv3x3_ref(x, w, None)
+    conv2d_nearest_up2x_3x3(x, w.clone())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = conv2d_nearest_up2x_3x3(x, w)
+    torch.testing.assert_close(conv2d_nearest_up2x_3x3(x, w), expected)
+    graph.replay()
+    torch.testing.assert_close(captured, expected)
+
+
+def test_channel_stride_overflow():
+    x = torch.empty_strided(
+        (1, 3, 1, 1), (1, 2**30, 1, 1), dtype=torch.float16, device="meta"
+    )
+    w = torch.empty((1, 3, 3, 3), dtype=x.dtype, device=x.device)
+    with pytest.raises(AssertionError, match="int32"):
+        conv2d_nearest_up2x_3x3(x, w)

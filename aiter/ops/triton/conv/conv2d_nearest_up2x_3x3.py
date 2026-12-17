@@ -25,9 +25,10 @@ def _fold_up2x_weight(weight: torch.Tensor, _block: int = 0) -> torch.Tensor:
     K, C = weight.shape[:2]
     folded = torch.empty((4, K, 4, C), device=weight.device, dtype=weight.dtype)
     if K * C:
-        block = 256
+        config = get_conv_config("CONV2D-NEAREST-UP2X-FOLD", M=K * C)
+        block = config.pop("BLOCK")
         _fold_up2x_kernel[(triton.cdiv(K * C, block),)](
-            weight, folded, C, K, *weight.stride(), BLOCK=block, num_warps=4
+            weight, folded, C, K, *weight.stride(), BLOCK=block, **config
         )
     return folded
 
@@ -60,11 +61,13 @@ def conv2d_nearest_up2x_3x3(
     Returns:
         torch.Tensor: Contiguous output (N, K, 2H, 2W), dtype of x.
 
-    Limits: the folded weights are summed in fp32 and rounded once to the input
+    FP16 folds are scaled by 1/4 to fit four finite taps. This can round tiny
+    subnormal weights to zero. The sum is rescaled before adding the bias.
+    The folded weights are summed in fp32 and rounded once to the input
     dtype, so the result differs from the conv on the upsampled tensor by the
     rounding of the weights and the summation order. The folded weights are
     cached per weight tensor (as in the other aiter conv ops), except for
-    inference tensors. x, the weights and the output must each fit in int32
+    inference tensors and during graph capture. x, the weights and the output must each fit in int32
     element offsets.
     """
     assert x.dim() == 4, f"x must be (N, C, H, W), got {tuple(x.shape)}"
@@ -87,7 +90,10 @@ def conv2d_nearest_up2x_3x3(
         assert bias.dtype == x.dtype, f"dtype mismatch: {bias.dtype} vs {x.dtype}"
         assert bias.device == x.device, "bias must be on the device of x"
         assert bias.is_contiguous(), "bias must be contiguous"
-    for size in (N * x.stride(0), 16 * K * C, N * K * 4 * H * W):
+    for tensor in (x, weight):
+        last = sum((n - 1) * s for n, s in zip(tensor.shape, tensor.stride()))
+        assert last < 2**31, "tensors must fit in int32 element offsets"
+    for size in (16 * K * C, N * K * 4 * H * W):
         assert size < 2**31, "tensors must fit in int32 element offsets"
 
     _LOGGER.info(
@@ -101,7 +107,13 @@ def conv2d_nearest_up2x_3x3(
     if y.numel() == 0:
         return y
 
-    w_folded = _get_or_make_pack(_PACK_CACHE_UP2X, weight, 0, _fold_up2x_weight)
+    # Captured folds do not write their result until the graph is replayed.
+    with torch.cuda.device(weight.device):
+        capturing = torch.cuda.is_current_stream_capturing()
+    if capturing:
+        w_folded = _fold_up2x_weight(weight)
+    else:
+        w_folded = _get_or_make_pack(_PACK_CACHE_UP2X, weight, 0, _fold_up2x_weight)
     shape_key = format_shape_key(N, C, H, W, K, 3, 3, 1, 1, 1, 1, 1, 1)
     config = get_conv_config(
         "CONV2D-NEAREST-UP2X-3X3", shape_key=shape_key, M=N * H * W
