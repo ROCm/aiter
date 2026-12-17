@@ -722,7 +722,7 @@ def _flash_attn_forward(
     dense_inference = (
         not is_varlen
         and q.shape == k.shape == v.shape
-        and sliding_window == 0
+        and window_size_left == -1
         and alibi_slopes is None
         and sink is None
         and not return_softmax
