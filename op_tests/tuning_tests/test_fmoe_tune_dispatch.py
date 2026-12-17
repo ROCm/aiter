@@ -771,6 +771,50 @@ class TestFmoeTuneDispatch(unittest.TestCase):
         left = self.pre_processed(self.tuner, [shape], [shape])
         self.assertEqual(list(left["token"]), [shape["token"]])
 
+    def test_fmoe_pre_process_keeps_one_per_1x128_row_per_shape(self):
+        # tune() runs per_128x128 as per_1x128: both rows would give it the
+        # same candidates twice.
+        shape = self.untuned().iloc[0].to_dict()
+        rows = [
+            {**shape, "q_type": "QuantType.per_128x128"},
+            {**shape, "q_type": "QuantType.per_1x128"},
+            {**shape, "token": 64, "q_type": "QuantType.per_128x128"},
+        ]
+        tuned = [{**shape, "token": 999, "kernelName1": "k1", "kernelName2": "k2"}]
+        for flags in ({}, {"all": True}):
+            with self.subTest(flags=flags):
+                left = self.pre_processed(self.tuner, rows, tuned, **flags)
+                self.assertEqual(
+                    list(zip(left["token"], left["q_type"])),
+                    [(32, "QuantType.per_1x128"), (64, "QuantType.per_1x128")],
+                )
+
+    def test_fmoe_pre_process_dedups_after_last_and_the_device_columns(self):
+        shape = self.untuned().iloc[0].to_dict()
+        tuned = [{**shape, "token": 999, "kernelName1": "k1", "kernelName2": "k2"}]
+        with self.subTest("--last keeps the last row, a copy of the first"):
+            rows = [
+                {**shape, "q_type": "QuantType.per_128x128"},
+                {**shape, "token": 64, "q_type": "QuantType.per_1x128"},
+                {**shape, "q_type": "QuantType.per_1x128"},
+            ]
+            left = self.pre_processed(self.tuner, rows, tuned, last=True)
+            self.assertEqual(
+                list(zip(left["token"], left["q_type"])),
+                [(32, "QuantType.per_1x128")],
+            )
+        with self.subTest("--last keeps the last row, an exact copy of the first"):
+            rows = [shape, {**shape, "token": 64}, shape]
+            left = self.pre_processed(self.tuner, rows, tuned, last=True)
+            self.assertEqual(list(left["token"]), [32])
+        with self.subTest("rows of another gfx become this device's"):
+            rows = [shape, {**shape, "gfx": "gfx942", "cu_num": 304}]
+            left = self.pre_processed(self.tuner, rows, tuned)
+            self.assertEqual(
+                list(zip(left["token"], left["gfx"], left["cu_num"])),
+                [(32, "gfx950", 256)],
+            )
+
     def test_fmoe_pre_process_all_and_last_still_retune_named_rows(self):
         shape = self.untuned().iloc[0].to_dict()
         rows = [{**shape, "token": t} for t in (1, 2)]

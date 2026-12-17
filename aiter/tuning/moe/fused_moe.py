@@ -146,7 +146,7 @@ from aiter.tuning.moe.routing import (
     routing_score,
 )
 from aiter.utility import fp4_utils
-from aiter.utility.base_tuner import TunerCommon, _write_csv_atomic
+from aiter.utility.base_tuner import TunerCommon, _read_csv, _write_csv_atomic
 from aiter.utility.mp_tuner import mp_tuner
 from aiter.utility.tune_result import row_tag
 
@@ -2638,11 +2638,35 @@ class FmoeTuner(TunerCommon):
         else:
             return pd.DataFrame()
 
+    def _one_row_per_shape(self, untunedf):
+        """``untunedf`` with q_type as fused_moe looks it up, deduplicated on
+        the keys: a per_128x128 and a per_1x128 row of one shape would give
+        tune() the same candidates twice."""
+        if "q_type" not in untunedf.columns:
+            return untunedf
+        untunedf = untunedf.assign(
+            q_type=untunedf["q_type"].map(lambda q: _QUANT_REMAP.get(q, q))
+        )
+        keys = [k for k in self.keys if k in untunedf.columns]
+        return untunedf.drop_duplicates(subset=keys).reset_index(drop=True)
+
+    def _last_untuned_row(self, untuned_file):
+        """The last row of ``untuned_file``, the one online tune appended and
+        --last tunes. Read before get_untuned_gemm_list drops duplicates,
+        which keeps the first copy of a row."""
+        last = _read_csv(untuned_file).iloc[-1:].reset_index(drop=True)
+        return self._normalize_fp8_columns(last)
+
     def pre_process(self, args):
         if args.all:
             self.get_retune_gemm_list(args)
+            self.untunedf = self._one_row_per_shape(self.untunedf)
         else:
-            self.untunedf = self.get_untuned_gemm_list(args.untune_file)
+            self.untunedf = (
+                self._last_untuned_row(args.untune_file)
+                if args.last
+                else self.get_untuned_gemm_list(args.untune_file)
+            )
 
             if not args.all or args.last:
                 self.tunedf = self.get_tuned_gemm_list(
@@ -2668,10 +2692,8 @@ class FmoeTuner(TunerCommon):
                     else pd.Series("", index=self.tunedf.index)
                 )
                 self.tunedf = self.tunedf[tags == self.swiglu_limit_tag]
-            if args.last:
-                self.untunedf = self.untunedf.iloc[-1:]
-
-            elif self.tunedf is not None:
+            self.untunedf = self._one_row_per_shape(self.untunedf)
+            if not args.last and self.tunedf is not None:
                 dedup_cols = [
                     col
                     for col in self.keys
