@@ -28,13 +28,14 @@ from aiter.fused_moe_registry import (
     resolve_fused_moe_impl,
 )
 from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.moe_limits import caller_swiglu_limit
 
 from .. import hooks
 from ..dispatch import kernel_names
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
-from ..problem import ScaleSpec
-from .base import Params, RowRejection, Segment
+from ..problem import FrozenMap, ScaleSpec
+from .base import RUNTIME, RUNTIME_CLAMPS, Params, RowRejection, Segment, with_clamps
 from .ck import (
     a8w8_blockscale_caps,
     a8w8_per_tensor_caps,
@@ -196,11 +197,15 @@ class WholeGraph(Segment):
 
     @property
     def capabilities(self):
+        """Swiglu at the call's clamp; SiLU too for the per-token and 1x128 pipelines
+        (`fused_moe_gfx942.runs_clamped_silu`)."""
+        swiglu = FrozenMap({"swiglu": frozenset({RUNTIME})})
         return (
-            a8w8_per_tensor_caps()
-            + a8w8_per_token_caps()
-            + a8w8_blockscale_caps()
-            + a16w16_caps()
+            with_clamps(a8w8_per_tensor_caps(), swiglu)
+            + with_clamps(
+                a8w8_per_token_caps() + a8w8_blockscale_caps(), RUNTIME_CLAMPS
+            )
+            + with_clamps(a16w16_caps(), swiglu)
         )
 
     def reads(self, p):
@@ -343,7 +348,9 @@ class WholeGraph(Segment):
             intermediate_pad=c["intermediate_pad"],
             bias1=c["bias1"],
             bias2=c["bias2"],
-            swiglu_limit=c["swiglu_limit"],
+            # gfx942 keys its compiles on the value: AOT prebuilds a Swiglu's None,
+            # not the 7.0 it means.
+            swiglu_limit=caller_swiglu_limit(c.activation, c["swiglu_limit"]),
             beta=c["beta"],
             linear_beta=c["linear_beta"],
             gate_mode=c.gate_mode,
