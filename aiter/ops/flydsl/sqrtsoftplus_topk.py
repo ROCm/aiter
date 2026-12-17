@@ -26,8 +26,8 @@ from .kernels.topk.sqrtsoftplus_topk import (
 from .kernels.topk.topk_launch import _launcher_on
 
 
-def _plain_tensors(*tensors) -> bool:
-    """Whether each argument is a tensor whose ``data_ptr()`` holds its values:
+def _plain_tensors(tensors) -> bool:
+    """Whether each of ``tensors`` is a tensor whose ``data_ptr()`` holds its values:
     strided (not sparse), and with no lazy negation or conjugation pending.
     The kernel reads raw pointers, so e.g. an int32 ``_neg_view()`` -- which is
     contiguous -- would be read as +1 where it means -1. Metadata only."""
@@ -57,7 +57,7 @@ def sqrtsoftplus_topk_supported(
     if type(need_renorm) is not bool or type(routed_scaling_factor) not in (int, float):
         return False
     tensors = (topk_weights, topk_indices, gating_output, correction_bias)
-    if not _plain_tensors(*tensors):
+    if not _plain_tensors(tensors):
         return False
     if not gating_output.is_cuda or any(
         t.device != gating_output.device for t in tensors
@@ -91,7 +91,7 @@ def sqrtsoftplus_topk_supported(
     ):
         return False
     if num_valid_rows is not None and (
-        not _plain_tensors(num_valid_rows)
+        not _plain_tensors((num_valid_rows,))
         or num_valid_rows.dtype != torch.int32
         or num_valid_rows.numel() < 1
         or num_valid_rows.device != gating_output.device
@@ -145,14 +145,14 @@ def placement_tables_supported(
     dp_rank: int = 0,
 ) -> bool:
     """Whether the kernel takes these placement tables (see ``ExpertPlacement``)
-    for this gating output: int32, contiguous, plain (``_plain_tensors``) and on
-    its device; ``record_on`` (>= 1 element) with ``load``; ``dp_size`` /
-    ``dp_rank`` Python ints with 0 <= dp_rank < dp_size < 2**31. Metadata only,
-    nothing is read."""
+    for this gating output (one ``sqrtsoftplus_topk_supported`` accepts): int32,
+    contiguous, plain (``_plain_tensors``) and on its device; ``record_on``
+    (>= 1 element) with ``load``; ``dp_size`` / ``dp_rank`` Python ints with
+    0 <= dp_rank < dp_size < 2**31. Metadata only, nothing is read."""
     tables = (dispatch, replica_count, replicas)
     if load is not None:
         tables += (load, record_on)
-    if not _plain_tensors(gating_output, *tables):
+    if not _plain_tensors(tables):
         return False
     device = gating_output.device
     if any(
