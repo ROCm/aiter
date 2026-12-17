@@ -257,8 +257,6 @@ def lse_merge(
     partial_lse: torch.Tensor,
     out: torch.Tensor,
     lse: torch.Tensor | None = None,
-    *,
-    single_row: bool = False,
 ) -> None:
     """
     Merge attention partials over disjoint key ranges into `out` (and `lse`) by log-sum-exp.
@@ -269,7 +267,6 @@ def lse_merge(
         with a contiguous last dimension.
     out: BSHD [batch, Sq, H, D], written as weighted by exp(partial_lse - lse).
     lse: optional FP32 [batch, H, Sq] receiving the merged log-sum-exp.
-    single_row: use a one-row tile for Sq == 1 instead of the tuned tile.
     """
     batch, sequence, heads, head_dim = out.shape
     if partial_out.shape[0] % batch or partial_out.shape[1:] != out.shape[1:]:
@@ -304,7 +301,7 @@ def lse_merge(
         raise ValueError(f"head dimension must be a power of two, got {head_dim}")
 
     config = _lse_merge_config()
-    block_m = 1 if single_row and sequence == 1 else config.kwargs["BLOCK_M"]
+    block_m = config.kwargs["BLOCK_M"]
     lse_strides = (lse.stride(0), lse.stride(1)) if lse is not None else (0, 0)
     _lse_merge_kernel[(triton.cdiv(sequence, block_m), heads, batch)](
         partial_out,

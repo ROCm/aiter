@@ -4492,6 +4492,117 @@
   .amdhsa_system_sgpr_workgroup_id_z 0
   .amdhsa_system_vgpr_workitem_id 0
 .end_amdhsa_kernel
+// One wave per (query, head). Lane i merges columns 8*i..8*i+7.
+// The four pointers are partial BF16, partial LSE, final BF16 and optional LSE.
+// Specialize the register footprint and load count for each split count.
+.macro pp_merge splits, regs
+.text
+.globl mla_pp_merge_\splits
+.p2align 8
+.type mla_pp_merge_\splits,@function
+mla_pp_merge_\splits:
+  s_load_dwordx8 s[4:11], s[0:1], 0
+  s_and_b32 s12, s2, 31
+  s_lshr_b32 s13, s2, 5
+  s_mul_i32 s13, s13, (32 * \splits)
+  s_add_u32 s13, s13, s12
+  s_lshl_b32 s14, s13, 2
+  v_mov_b32 v1, s14
+  s_lshl_b32 s14, s13, 10
+  v_lshlrev_b32 v2, 4, v0
+  v_add_u32 v3, s14, v2
+  s_lshl_b32 s14, s2, 10
+  v_add_u32 v2, s14, v2
+  s_mov_b32 s15, 0x8000
+  s_mov_b32 s16, 0xff800000
+  s_mov_b32 s17, 0x3fb8aa3b // log2(e)
+  s_mov_b32 s18, 0x3f317218 // ln(2)
+  s_waitcnt lgkmcnt(0)
+  .set i, 0
+  .rept \splits
+    global_load_dword v[20+i], v1, s[6:7] offset:(128*i)
+    .set i, i+1
+  .endr
+  .set i, 0
+  .rept \splits
+    global_load_dwordx4 v[20+\splits+4*i:23+\splits+4*i], v3, s[4:5]
+    v_add_u32 v3, s15, v3
+    .set i, i+1
+  .endr
+  v_mov_b32 v4, s16
+  v_mov_b32 v5, 0
+  .irp reg,8,9,10,11,12,13,14,15
+    v_mov_b32 v\reg, 0
+  .endr
+  s_waitcnt vmcnt(0)
+  .set i, 0
+  .rept \splits
+    v_max_f32 v4, v4, v[20+i]
+    .set i, i+1
+  .endr
+  // All-empty rows need a finite shift, zero output and LSE = -inf.
+  v_cmp_eq_f32 vcc, s16, v4
+  v_cndmask_b32 v4, v4, 0, vcc
+  .set i, 0
+  .rept \splits
+    v_sub_f32 v[20+i], v[20+i], v4
+    v_mul_f32 v[20+i], s17, v[20+i]
+    v_exp_f32 v[20+i], v[20+i]
+    .set i, i+1
+  .endr
+  .set i, 0
+  .rept \splits
+    v_add_f32 v5, v[20+i], v5
+    .set j, 0
+    .rept 4
+      v_lshlrev_b32 v6, 16, v[20+\splits+4*i+j]
+      v_and_b32 v7, 0xffff0000, v[20+\splits+4*i+j]
+      v_fma_f32 v[8+2*j], v6, v[20+i], v[8+2*j]
+      v_fma_f32 v[9+2*j], v7, v[20+i], v[9+2*j]
+      .set j, j+1
+    .endr
+    .set i, i+1
+  .endr
+  v_rcp_f32 v6, v5
+  v_cmp_eq_f32 vcc, 0, v5
+  v_cndmask_b32 v6, v6, 0, vcc
+  v_log_f32 v7, v5
+  .irp reg,8,9,10,11,12,13,14,15
+    v_mul_f32 v\reg, v6, v\reg
+  .endr
+  .irp pair,0,1,2,3
+    v_cvt_pk_bf16_f32 v[16+\pair], v[8+2*\pair], v[9+2*\pair]
+  .endr
+  global_store_dwordx4 v2, v[16:19], s[8:9]
+  s_cmp_eq_u64 s[10:11], 0
+  s_cbranch_scc1 .Lmerge_done_\splits
+  v_fma_f32 v4, s18, v7, v4
+  s_mov_b64 exec, 1
+  s_lshl_b32 s14, s2, 2
+  v_mov_b32 v1, s14
+  global_store_dword v1, v4, s[10:11]
+.Lmerge_done_\splits:
+  s_endpgm
+.size mla_pp_merge_\splits, .-mla_pp_merge_\splits
+.rodata
+.p2align 6
+.amdhsa_kernel mla_pp_merge_\splits
+  .amdhsa_next_free_sgpr 19
+  .amdhsa_next_free_vgpr \regs
+  .amdhsa_accum_offset \regs
+  .amdhsa_user_sgpr_kernarg_segment_ptr 1
+  .amdhsa_system_sgpr_workgroup_id_x 1
+  .amdhsa_system_vgpr_workitem_id 0
+.end_amdhsa_kernel
+.endm
+
+// Round the 20 + 5 * splits VGPRs up to a multiple of four.
+pp_merge 2, 32
+pp_merge 4, 40
+pp_merge 8, 60
+pp_merge 16, 100
+pp_merge 32, 180
+
 .rodata
 .p2align 6
 .amdgpu_metadata
@@ -4499,6 +4610,66 @@ amdhsa.version:
 - 1
 - 0
 amdhsa.kernels:
+- .name: mla_pp_merge_2
+  .symbol: mla_pp_merge_2.kd
+  .kernarg_segment_size: 32
+  .group_segment_fixed_size: 0
+  .private_segment_fixed_size: 0
+  .kernarg_segment_align: 8
+  .wavefront_size: 64
+  .sgpr_count: 19
+  .vgpr_count: 32
+  .max_flat_workgroup_size: 64
+  .args:
+  - { .name: _kernarg_raw, .size: 32, .value_kind: by_value, .offset: 0 }
+- .name: mla_pp_merge_4
+  .symbol: mla_pp_merge_4.kd
+  .kernarg_segment_size: 32
+  .group_segment_fixed_size: 0
+  .private_segment_fixed_size: 0
+  .kernarg_segment_align: 8
+  .wavefront_size: 64
+  .sgpr_count: 19
+  .vgpr_count: 40
+  .max_flat_workgroup_size: 64
+  .args:
+  - { .name: _kernarg_raw, .size: 32, .value_kind: by_value, .offset: 0 }
+- .name: mla_pp_merge_8
+  .symbol: mla_pp_merge_8.kd
+  .kernarg_segment_size: 32
+  .group_segment_fixed_size: 0
+  .private_segment_fixed_size: 0
+  .kernarg_segment_align: 8
+  .wavefront_size: 64
+  .sgpr_count: 19
+  .vgpr_count: 60
+  .max_flat_workgroup_size: 64
+  .args:
+  - { .name: _kernarg_raw, .size: 32, .value_kind: by_value, .offset: 0 }
+- .name: mla_pp_merge_16
+  .symbol: mla_pp_merge_16.kd
+  .kernarg_segment_size: 32
+  .group_segment_fixed_size: 0
+  .private_segment_fixed_size: 0
+  .kernarg_segment_align: 8
+  .wavefront_size: 64
+  .sgpr_count: 19
+  .vgpr_count: 100
+  .max_flat_workgroup_size: 64
+  .args:
+  - { .name: _kernarg_raw, .size: 32, .value_kind: by_value, .offset: 0 }
+- .name: mla_pp_merge_32
+  .symbol: mla_pp_merge_32.kd
+  .kernarg_segment_size: 32
+  .group_segment_fixed_size: 0
+  .private_segment_fixed_size: 0
+  .kernarg_segment_align: 8
+  .wavefront_size: 64
+  .sgpr_count: 19
+  .vgpr_count: 180
+  .max_flat_workgroup_size: 64
+  .args:
+  - { .name: _kernarg_raw, .size: 32, .value_kind: by_value, .offset: 0 }
 - .name: 'mla_hd512_fp8_pp'
   .symbol: mla_hd512_fp8_pp.kd
   .kernarg_segment_size: 80

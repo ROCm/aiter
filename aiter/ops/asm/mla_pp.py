@@ -109,6 +109,38 @@ def _launch(
 _launch_op = register_asm_custom_op("sparse_mla_pp_out", _launch, ("out", "lse"))
 
 
+class _MergeKernarg(ctypes.Structure):
+    _fields_: ClassVar = [
+        ("partial_out", ctypes.c_uint64),
+        ("partial_lse", ctypes.c_uint64),
+        ("out", ctypes.c_uint64),
+        ("lse", ctypes.c_uint64),
+    ]
+
+
+def _merge(
+    partial_out: torch.Tensor,
+    partial_lse: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor | None,
+    num_splits: int,
+) -> None:
+    # Dense [query * splits + split, head, 512] partials. One wave per head.
+    device = out.device.index
+    with device_guard(device):
+        args = _MergeKernarg(
+            partial_out.data_ptr(),
+            partial_lse.data_ptr(),
+            out.data_ptr(),
+            0 if lse is None else lse.data_ptr(),
+        )
+        func = get_function(_CODE_OBJECT, f"mla_pp_merge_{num_splits}", device)
+        launch_co(func, (out.shape[0] * 32, 1, 1), (64, 1, 1), args)
+
+
+_merge_op = register_asm_custom_op("sparse_mla_pp_merge", _merge, ("out", "lse"))
+
+
 @cache
 def _has_code_object(path):
     # Triton-only installations omit the packaged assembly.
@@ -177,8 +209,6 @@ def try_mla_pp(
         _launch_op(q, kv, indptr, indices, q_scale, kv_scale, out, lse, float(scale))
         return out, lse
 
-    from aiter.ops.triton.attention.utils import lse_merge
-
     partial_out = torch.empty(
         (n * num_splits, *q.shape[1:]), dtype=out.dtype, device=q.device
     )
@@ -197,12 +227,5 @@ def try_mla_pp(
         float(scale),
         num_splits,
     )
-    with torch.cuda.device(q.device):
-        lse_merge(
-            partial_out.unsqueeze(1),
-            partial_lse.unsqueeze(-1),
-            out.unsqueeze(1),
-            lse.unsqueeze(-1) if lse is not None else None,
-            single_row=True,
-        )
+    _merge_op(partial_out, partial_lse, out, lse, num_splits)
     return out, lse

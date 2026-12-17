@@ -16,8 +16,9 @@ work while the other does softmax. Both matrix products use the same KV
 bytes in LDS. The kernel combines the two partial outputs inside the workgroup.
 
 With split-KV, each workgroup reads a disjoint range from the original CSR row.
-It writes a BF16 partial output and an FP32 log-sum-exp. The existing
-`lse_merge` kernel combines the partials. The unsplit path needs no merge.
+It writes a BF16 partial output and an FP32 log-sum-exp.
+The ASM merge uses one wave per query and head. It combines the partials
+in FP32 and writes BF16 output. The unsplit path needs no merge.
 
 One full tile uses 32 KiB of KV and performs 4,194,304 matrix FLOPs.
 This gives 128 FLOP/B before Q loads, ID loads, and output stores.
