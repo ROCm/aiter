@@ -2281,8 +2281,8 @@ struct Fp8QkSource64 : PackedDecodeSource64<true, KvLayout>
         auto direct_offset = [&](auto j) {
             return (int(j) * 4 + wave) * H64DirectKLayout::wave_stride + lane * 16;
         };
-        // For whole queries in the short-tail H64 kernel, issue all four LDS
-        // reads before converting V. Other workers load one fragment at a time.
+        // Issue independent LDS reads before conversion so the later fragments
+        // can arrive while the first is being converted.
         using Raw = opus::vector_t<uint32_t, 4>;
         Raw raw[4];
         if constexpr(PrefetchV)
@@ -2400,13 +2400,15 @@ struct Fp8QkTwoSource64 : Fp8QkSource64<fused_kv_layout::strided_fp8_rows>
 };
 
 namespace fused_mla_32rows {
+enum class VPrefetch { Off, LongRows, Always };
+
 template <class Traits,
           bool H64Schedule  = false,
           int WaveGroups    = 1,
           int PVReuse       = 1,
           bool PackQkScales = false,
           bool DirectK      = false,
-          bool PrefetchV    = false,
+          VPrefetch PrefetchV = VPrefetch::Off,
           class Source>
 __device__ void fp8_qk_decode_accum64(const Source& source,
                                       int valid_kv_len,
@@ -2721,15 +2723,16 @@ __device__ void fp8_qk_decode_accum64(const Source& source,
             source.template dequant_current<H64Schedule, WaveGroups, DirectK, bool(prefetch)>(
                 raw_cur, s_kv.ptr, warp_id, lane_id, current_scales);
         };
-        if constexpr(PrefetchV)
+        if constexpr(PrefetchV == VPrefetch::LongRows)
         {
+            // Below six tiles the longer register lifetimes can cost more than the overlap.
             if(num_kv_tiles >= 6)
                 convert_v(number<1>{});
             else
                 convert_v(number<0>{});
         }
         else
-            convert_v(number<0>{});
+            convert_v(number<PrefetchV == VPrefetch::Always>{});
 
         D_ACC row_max = track_max<T>(v_s, temperature_scale, actual_max);
         bool below =

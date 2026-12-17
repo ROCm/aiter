@@ -665,6 +665,8 @@ __device__ __forceinline__ Value* persistent_job_lds()
     __shared__ __attribute__((aligned(Align))) Value data[Count];
     return data;
 }
+using fused_mla_32rows::VPrefetch;
+
 template <bool RotateQ,
           int KvLayout,
           bool H64Schedule     = false,
@@ -680,7 +682,7 @@ template <bool RotateQ,
           bool Scheduled       = false,
           bool RangePlan       = false,
           bool MultiTail       = false,
-          bool PrefetchV       = false>
+          VPrefetch PrefetchV  = VPrefetch::Off>
 __device__ __forceinline__ void
 fp8_qk_decode_64_step(FusedNormRopeAttnRopeCastArgs a, int4 item, int4 range = {})
 {
@@ -1269,6 +1271,8 @@ __global__ __launch_bounds__(256, 2) void forward(FusedNormRopeAttnRopeCastArgs 
     {
         token = interleave_query_48(w, Base);
         // Keep partial-output addressing out of the first Base workgroups.
+        // T257-264 benefits from overlapping V reads only on longer rows.
+        constexpr auto prefetch = Base == 256 ? VPrefetch::LongRows : VPrefetch::Off;
         fp8_qk_decode_64_step<true,
                               fused_kv_layout::strided_fp8_rows,
                               true,
@@ -1284,7 +1288,7 @@ __global__ __launch_bounds__(256, 2) void forward(FusedNormRopeAttnRopeCastArgs 
                               true,
                               false, // RangePlan
                               false, // MultiTail
-                              (Base == 256)>(a, make_int4(token, -1, 0, 0)); // PrefetchV
+                              prefetch>(a, make_int4(token, -1, 0, 0));
         return;
     }
     else
@@ -1440,6 +1444,9 @@ __global__ __launch_bounds__(256, 2) void persistent_long_staged(FusedNormRopeAt
                                                                  const int* plan)
 {
 #if defined(__gfx950__)
+    // T561-640 uses two splits. Overlap V reads in the first job and
+    // in each split, leaving short unsplit second jobs on the original path.
+    constexpr auto prefetch = Parts == 2 ? VPrefetch::Always : VPrefetch::Off;
     const int worker = blockIdx.x, n = a.tokens - h64_staged_workers;
     const int* records = plan + n + 1;
     const int4* ranges = reinterpret_cast<const int4*>(plan + worklist_range_offset(a.tokens, n, Parts));
@@ -1457,7 +1464,9 @@ __global__ __launch_bounds__(256, 2) void persistent_long_staged(FusedNormRopeAt
                           h64_staged_workers,
                           1,
                           true,
-                          true>(a, make_int4(first, -1, 0, 0), ranges[first]);
+                          true,
+                          false, // MultiTail
+                          prefetch>(a, make_int4(first, -1, 0, 0), ranges[first]);
     const int second = h64_staged_workers + worker;
     if(second >= plan[n])
         return;
@@ -1497,7 +1506,8 @@ __global__ __launch_bounds__(256, 2) void persistent_long_staged(FusedNormRopeAt
                               Parts,
                               true,
                               true,
-                              true>(
+                              true,
+                              prefetch>(
             a,
             make_int4(token, part, tiles * part / Parts, tiles * (part + 1) / Parts),
             ranges[token]);
