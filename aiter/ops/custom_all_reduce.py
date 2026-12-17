@@ -286,6 +286,30 @@ def lamportAllReduceAdd(
 ) -> None: ...
 
 
+@compile_ops(
+    "module_custom_all_reduce", fc_name="lamportAllReduceRMSNormKernel", develop=True
+)
+def fused_allreduce_rmsnorm_lamport_kernel(
+    _fa: int, numel: int, hidden: int
+) -> int: ...
+
+
+@compile_ops(
+    "module_custom_all_reduce", fc_name="lamportAllReduceRMSNorm", develop=True
+)
+def fused_allreduce_rmsnorm_lamport(
+    _fa: int,
+    inp: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    out: torch.Tensor,
+    residual_out: torch.Tensor,
+    kernel: int,
+    gemma_norm: bool = False,
+) -> None: ...
+
+
 @compile_ops("module_custom_all_reduce", develop=True)
 def register_input_buffer(
     _fa: int, self_ptr: int, ipc_handle_ptrs: list[int], offsets: list[int]

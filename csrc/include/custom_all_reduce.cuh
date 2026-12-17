@@ -4478,12 +4478,20 @@ inline constexpr int64_t lamportTwoShotInboxBytes(int ngpus)
     return (int64_t)kLamportBuffers * ngpus * lamportTwoShotMaxPart(ngpus) * 16;
 }
 
+// The fused RMSNorm two-shot's partials: [ngpus source ranks][kLamportMaxBlocks] of
+// {epoch, sum of squares}, 8B each.
+inline constexpr int64_t lamportPartialBytes(int ngpus)
+{
+    return (int64_t)ngpus * kLamportMaxBlocks * 8;
+}
+
 // A rank's lamport IPC buffer: the one-shot inbox, then the two-shot
 // reduce-scatter inbox and all-gather inbox (TP2 / TP4 / TP8: 15.75 / 19.5 /
-// 27MB).
+// 27MB), then the fused RMSNorm two-shot's partials (10 / 20 / 40KB).
 inline constexpr int64_t lamportBufferBytes(int ngpus)
 {
-    return lamportInboxBytes(ngpus) + 2 * lamportTwoShotInboxBytes(ngpus);
+    return lamportInboxBytes(ngpus) + 2 * lamportTwoShotInboxBytes(ngpus) +
+           lamportPartialBytes(ngpus);
 }
 
 struct __align__(16) LamportPeers
@@ -4501,6 +4509,45 @@ DINLINE uint32_t lamportSentinelMask(uint32_t w)
 
 // 0xffff -> 0x7fff, both NaN, so real data never looks like the sentinel
 DINLINE uint32_t lamportCanonicalize(uint32_t w) { return w ^ lamportSentinelMask(w); }
+
+// The wave64's sum, the same bits in every lane: an inclusive DPP scan read at lane 63.
+// DPP controls 0x111-0x118 are row_shr:1/2/4/8, 0x142 / 0x143 row_bcast:15 / row_bcast:31.
+DINLINE float lamportWaveSum(float v)
+{
+#if defined(__gfx942__) || defined(__gfx950__)
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x111, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x112, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x114, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x118, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x142, 0xa, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x143, 0xc, 0xf, false));
+    return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), 63));
+#else
+    __builtin_trap();
+#endif
+}
+
+// The fused kernels' next epoch, skipping 0 and 0xffffffff, the slots' values at init.
+DINLINE uint32_t lamportNextEpoch(uint32_t epoch) { return epoch >= 0xfffffffeu ? 1u : epoch + 1; }
+
+// The fused one-shot's XCD-local rows: one row per XCD, up to kLamportXcdRowBlocks blocks each.
+// kLamportXcds is the assumed dispatch stride (probed at init): b and b + kLamportXcds share one.
+constexpr int kLamportXcds         = 8;
+constexpr int kLamportXcdRowBlocks = 16;
+
+// Each block's XCD (hwreg XCC_ID), to check the round-robin dispatch the fused one-shot's
+// XCD-local rows rely on.
+template <int = 0>
+__global__ void lamportXccProbe(uint32_t* xcc)
+{
+#if defined(__gfx942__) || defined(__gfx950__)
+    // HW_REG_XCC_ID bits [3:0].
+    if(threadIdx.x == 0)
+        xcc[blockIdx.x] = __builtin_amdgcn_s_getreg((20) | (3 << 11)) & 0xf;
+#else
+    __builtin_trap();
+#endif
+}
 
 // Spin on one 16B inbox slot until none of its half-words is the sentinel.
 template <typename V>
@@ -4639,6 +4686,186 @@ __global__ void __launch_bounds__(ngpus * kLamportWaveSize, 1) lamportAllReduceW
 }
 
 /*
+ * One-shot all-reduce fused with the residual add and RMSNorm after it. The push,
+ * poll and re-arm are lamportAllReduceWaveSplit's verbatim, so it shares that
+ * kernel's inboxes and round counters. A row is a whole number of blocks, at most
+ * kLamportWaveSize (one wave adds the partials), all resident at once: each block posts
+ * its partial sum of squares to its slot, tagged with the launch's epoch, and waits for
+ * the row's other slots, so every block normalizes its own packs from registers. The
+ * partials are added in block order, the same bits on every rank. `ticket` is {epoch,
+ * blocks arrived}; the last block to arrive starts the next epoch. XCD: blocks b and
+ * b + kLamportXcds share an XCD and so its L2 (round-robin dispatch, probed once at init),
+ * so physical block b serves block b / kLamportXcds of row b % kLamportXcds and the
+ * handoff stays in that L2: the partial is stored at workgroup scope and each poll
+ * invalidates the CU's L1 before a plain load, as workgroup-scope atomic loads hang. Were
+ * the dispatch otherwise, the poll would hang rather than read a stale partial. The grid
+ * is kLamportXcds * blocks_per_row, rows <= kLamportXcds. GEMMA_NORM scales by
+ * (1 + weight).
+ */
+template <typename T, int ngpus, bool XCD, bool GEMMA_NORM>
+__global__ void __launch_bounds__(ngpus * kLamportWaveSize, 1) lamportAllReduceRMSNormWaveSplit(
+    const T* __restrict__ input,
+    const T* __restrict__ residual,
+    const T* __restrict__ weight,
+    T* __restrict__ out,
+    T* __restrict__ residual_out,
+    LamportPeers peers,
+    uint32_t* __restrict__ round_counter, // [kLamportMaxBlocks], rank-local
+    uint64_t* __restrict__ sumsq_slot,    // {epoch, partial} per block; XCD: per XCD and block
+    uint64_t* __restrict__ ticket,        // {epoch, blocks arrived}, rank-local
+    int rank,
+    int row_packs, // 16B packs per row, a multiple of kLamportWaveSize
+    int rows,
+    float eps)
+{
+#if defined(__gfx942__) || defined(__gfx950__)
+    static_assert(sizeof(T) == 2, "sentinel 0xffff is only defined for 2-byte dtypes");
+    constexpr int pack_size        = 16 / sizeof(T);
+    constexpr int64_t buffer_packs = (int64_t)ngpus * kLamportMaxPacks;
+    constexpr int slot_scope       = XCD ? __HIP_MEMORY_SCOPE_WORKGROUP : __HIP_MEMORY_SCOPE_AGENT;
+    using P        = typename opus::vector_t<T, pack_size>;
+    using A        = typename opus::vector_t<opus::fp32_t, pack_size>;
+    using ui32x4_t = __attribute__((__vector_size__(4 * sizeof(uint32_t)))) uint32_t;
+    union pack
+    {
+        P data;
+        ui32x4_t i;
+    };
+
+    const int blocks_per_row = row_packs / kLamportWaveSize;
+    const int row            = XCD ? blockIdx.x % kLamportXcds : blockIdx.x / blocks_per_row;
+    if(XCD && row >= rows)
+        return;
+    const int blk       = XCD ? row * blocks_per_row + blockIdx.x / kLamportXcds : blockIdx.x;
+    uint64_t* row_slots = sumsq_slot + row * (XCD ? kLamportXcdRowBlocks : blocks_per_row);
+
+    __shared__ uint32_t s_round;
+    __shared__ P s_data[ngpus][kLamportWaveSize]; // by source rank
+    if(threadIdx.x == 0)
+        s_round = round_counter[blk];
+    __syncthreads();
+    const uint32_t round = s_round;
+    const uint32_t rearm = (round + 2) % kLamportBuffers;
+
+    const int wave_id = __builtin_amdgcn_readfirstlane(threadIdx.x / kLamportWaveSize);
+    const int lane_id = threadIdx.x % kLamportWaveSize;
+    const int peer    = (rank + wave_id) % ngpus;
+    const int pack_id = blk * kLamportWaveSize + lane_id;
+
+    ui32x4_t* self_inbox = reinterpret_cast<ui32x4_t*>(peers.ptrs[rank]);
+    ui32x4_t* peer_inbox = reinterpret_cast<ui32x4_t*>(peers.ptrs[peer]);
+
+    // wave 0 takes its ticket and loads its residual and weight under the exchange
+    uint64_t tk = 0;
+    P res, w;
+    if(wave_id == 0)
+    {
+        if(lane_id == 0)
+            tk = __hip_atomic_fetch_add(ticket, 1ull, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        res = *(reinterpret_cast<const P*>(residual) + pack_id);
+        w   = *(reinterpret_cast<const P*>(weight) + pack_id % row_packs);
+    }
+
+    {
+        // every wave loads the same packs, the repeats mostly hit the cache
+        pack pack_val;
+        pack_val.data = *(reinterpret_cast<const P*>(input) + pack_id);
+#pragma unroll
+        for(int j = 0; j < 4; ++j)
+            pack_val.i[j] = lamportCanonicalize(pack_val.i[j]);
+
+        if(wave_id != 0)
+        {
+            __builtin_nontemporal_store(
+                pack_val.i,
+                peer_inbox + round * buffer_packs + rank * kLamportMaxPacks + pack_id);
+            pack_val.i = lamportPollSlot(self_inbox + round * buffer_packs +
+                                         peer * kLamportMaxPacks + pack_id);
+        }
+        s_data[peer][lane_id] = pack_val.data;
+    }
+    __syncthreads();
+
+    if(threadIdx.x == 0)
+        round_counter[blk] = (round + 1) % kLamportBuffers;
+    if(wave_id != 0)
+    {
+        // re-arm slot[peer] of last round's buffer, on every lane
+        const ui32x4_t sentinel{0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+        __builtin_nontemporal_store(
+            sentinel, self_inbox + rearm * buffer_packs + peer * kLamportMaxPacks + pack_id);
+        return;
+    }
+
+    A acc;
+#pragma unroll
+    for(int i = 0; i < ngpus; ++i)
+    {
+        const P rank_data = s_data[i][lane_id];
+#pragma unroll
+        for(int j = 0; j < pack_size; ++j)
+            acc[j] = i == 0 ? upcast_s(rank_data[j]) : acc[j] + upcast_s(rank_data[j]);
+    }
+    P pre;
+    float sq = 0.f;
+#pragma unroll
+    for(int j = 0; j < pack_size; ++j)
+    {
+        // round the reduced value first, as all-reduce then add_rmsnorm does
+        pre[j] = downcast_s<T>(upcast_s(downcast_s<T>(acc[j])) + upcast_s(res[j]));
+        const float r = upcast_s(pre[j]);
+        sq += r * r;
+    }
+    *(reinterpret_cast<P*>(residual_out) + pack_id) = pre;
+    sq = lamportWaveSum(sq);
+
+    const uint32_t epoch = __builtin_amdgcn_readfirstlane((uint32_t)(tk >> 32));
+    if(lane_id == 0)
+    {
+        if((uint32_t)tk == (XCD ? (uint32_t)(rows * blocks_per_row) : gridDim.x) - 1)
+            __hip_atomic_store(ticket,
+                               (uint64_t)lamportNextEpoch(epoch) << 32,
+                               __ATOMIC_RELAXED,
+                               __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(row_slots + blk % blocks_per_row,
+                           (uint64_t)epoch << 32 | __float_as_uint(sq),
+                           __ATOMIC_RELAXED,
+                           slot_scope);
+    }
+    float total = 0.f;
+    if(lane_id < blocks_per_row)
+    {
+        uint64_t v;
+        do
+        {
+            if constexpr(XCD)
+            {
+                asm volatile("buffer_inv sc0" ::: "memory");
+                v = *reinterpret_cast<volatile uint64_t*>(row_slots + lane_id);
+            }
+            else
+                v = __hip_atomic_load(row_slots + lane_id, __ATOMIC_RELAXED, slot_scope);
+        } while((uint32_t)(v >> 32) != epoch);
+        total = __uint_as_float((uint32_t)v);
+    }
+    total = lamportWaveSum(total);
+    const float rstd = rsqrtf(total / (float)(row_packs * pack_size) + eps);
+    P o;
+#pragma unroll
+    for(int j = 0; j < pack_size; ++j)
+    {
+        float wj = upcast_s(w[j]);
+        if constexpr(GEMMA_NORM)
+            wj += 1.0f;
+        o[j] = downcast_s<T>(upcast_s(pre[j]) * rstd * wj);
+    }
+    *(reinterpret_cast<P*>(out) + pack_id) = o;
+#else
+    __builtin_trap();
+#endif
+}
+
+/*
  * Two-shot: the message is ngpus chunks of `part` packs, chunk j is reduced on
  * rank j. Position t = kLamportWaveSize * blockIdx.x + lane, t < part, stands
  * for pack j * part + t of every chunk j, on every rank.
@@ -4770,8 +4997,188 @@ __global__ void __launch_bounds__(ngpus * kLamportWaveSize, 1) lamportAllReduceT
         round_counter[blockIdx.x] = (round + 1) % kLamportBuffers;
 }
 
+/*
+ * Two-shot all-reduce fused with the residual add and RMSNorm after it, for chunks of whole
+ * rows of at most kLamportWaveSize blocks (one wave adds a row's partials).
+ * lamportAllReduceTwoShotWaveSplit's exchange; as the residual is the same on every
+ * rank, every rank normalizes every row itself. After the reduce-scatter each block also
+ * takes the sum of squares of its packs of this rank's chunk and, with the all-gather data,
+ * stores it tagged with the launch's epoch into every rank's partials; a block then reads
+ * its row's partials, which arrive with the data, and adds them in block order (the same
+ * bits on every rank). Ranks share the epoch as they run the same launches, and a rank only
+ * overwrites a partial after the next reduce-scatter, so after every peer read it.
+ * GEMMA_NORM scales by (1 + weight).
+ */
+template <typename T, int ngpus, bool GEMMA_NORM>
+__global__ void __launch_bounds__(ngpus * kLamportWaveSize, 1)
+    lamportAllReduceRMSNormTwoShotWaveSplit(const T* __restrict__ input,
+                                            const T* __restrict__ residual,
+                                            const T* __restrict__ weight,
+                                            T* __restrict__ out,
+                                            T* __restrict__ residual_out,
+                                            LamportPeers peers,
+                                            LamportPeers partial_peers,
+                                            uint32_t* __restrict__ round_counter,
+                                            uint64_t* __restrict__ ticket,
+                                            int rank,
+                                            int part,      // packs per chunk, whole rows
+                                            int row_packs, // a multiple of kLamportWaveSize
+                                            float eps)
+{
+#if defined(__gfx942__) || defined(__gfx950__)
+    static_assert(sizeof(T) == 2, "sentinel 0xffff is only defined for 2-byte dtypes");
+    constexpr int pack_size        = 16 / sizeof(T);
+    constexpr int64_t max_part     = lamportTwoShotMaxPart(ngpus);
+    constexpr int64_t buffer_packs = ngpus * max_part;
+    constexpr int64_t inbox_packs  = kLamportBuffers * buffer_packs;
+    using P        = typename opus::vector_t<T, pack_size>;
+    using A        = typename opus::vector_t<opus::fp32_t, pack_size>;
+    using ui32x4_t = __attribute__((__vector_size__(4 * sizeof(uint32_t)))) uint32_t;
+    union pack
+    {
+        P data;
+        ui32x4_t i;
+    };
+
+    __shared__ uint32_t s_round, s_epoch;
+    __shared__ P s_data[ngpus][kLamportWaveSize]; // by source rank
+    if(threadIdx.x == 0)
+        s_round = round_counter[blockIdx.x];
+    __syncthreads();
+    const uint32_t round = s_round;
+    const uint32_t rearm = (round + 2) % kLamportBuffers;
+
+    const int wave_id        = __builtin_amdgcn_readfirstlane(threadIdx.x / kLamportWaveSize);
+    const int lane_id        = threadIdx.x % kLamportWaveSize;
+    const int peer           = (rank + wave_id) % ngpus;
+    const int pos            = blockIdx.x * kLamportWaveSize + lane_id;
+    const int blocks_per_row = row_packs / kLamportWaveSize;
+    const int row_block0     = blockIdx.x / blocks_per_row * blocks_per_row;
+
+    ui32x4_t* self_inbox = reinterpret_cast<ui32x4_t*>(peers.ptrs[rank]);
+    ui32x4_t* peer_inbox = reinterpret_cast<ui32x4_t*>(peers.ptrs[peer]);
+    const int64_t send_off = round * buffer_packs + rank * max_part + pos;
+    const int64_t recv_off = round * buffer_packs + peer * max_part + pos;
+    const int64_t at       = (int64_t)peer * part + pos;
+
+    // the ticket, residual and weight load under the exchange
+    uint64_t tk = 0;
+    if(threadIdx.x == 0)
+        tk = __hip_atomic_fetch_add(ticket, 1ull, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    const P res     = *(reinterpret_cast<const P*>(residual) + at);
+    const P res_own = *(reinterpret_cast<const P*>(residual) + (int64_t)rank * part + pos);
+    const P w       = *(reinterpret_cast<const P*>(weight) + pos % row_packs);
+
+    // reduce-scatter
+    {
+        pack pack_val;
+        pack_val.data = *(reinterpret_cast<const P*>(input) + at);
+#pragma unroll
+        for(int j = 0; j < 4; ++j)
+            pack_val.i[j] = lamportCanonicalize(pack_val.i[j]);
+        if(wave_id != 0)
+        {
+            __builtin_nontemporal_store(pack_val.i, peer_inbox + send_off);
+            pack_val.i = lamportPollSlot(self_inbox + recv_off);
+        }
+        s_data[peer][lane_id] = pack_val.data;
+    }
+    if(threadIdx.x == 0)
+        s_epoch = (uint32_t)(tk >> 32);
+    __syncthreads();
+    const uint32_t epoch = s_epoch;
+
+    // all-gather of this rank's chunk sum
+    pack sum_val;
+    {
+        A acc;
+#pragma unroll
+        for(int i = 0; i < ngpus; ++i)
+        {
+            const P rank_data = s_data[i][lane_id];
+#pragma unroll
+            for(int j = 0; j < pack_size; ++j)
+                acc[j] = i == 0 ? upcast_s(rank_data[j]) : acc[j] + upcast_s(rank_data[j]);
+        }
+#pragma unroll
+        for(int j = 0; j < pack_size; ++j)
+            sum_val.data[j] = downcast_s<T>(acc[j]);
+#pragma unroll
+        for(int j = 0; j < 4; ++j)
+            sum_val.i[j] = lamportCanonicalize(sum_val.i[j]);
+    }
+    // this block's partial of this rank's chunk, the same bits in every wave
+    float sq_own = 0.f;
+#pragma unroll
+    for(int j = 0; j < pack_size; ++j)
+    {
+        const float r = upcast_s(downcast_s<T>(upcast_s(sum_val.data[j]) + upcast_s(res_own[j])));
+        sq_own += r * r;
+    }
+    sq_own = lamportWaveSum(sq_own);
+    if(lane_id == 0)
+        __hip_atomic_store(reinterpret_cast<uint64_t*>(partial_peers.ptrs[peer]) +
+                               (int64_t)rank * kLamportMaxBlocks + blockIdx.x,
+                           (uint64_t)epoch << 32 | __float_as_uint(sq_own),
+                           __ATOMIC_RELAXED,
+                           __HIP_MEMORY_SCOPE_SYSTEM);
+    if(wave_id != 0)
+    {
+        __builtin_nontemporal_store(sum_val.i, peer_inbox + inbox_packs + send_off);
+        sum_val.i = lamportPollSlot(self_inbox + inbox_packs + recv_off);
+        // re-arm slot[peer] of last round's buffer in both inboxes, on every lane
+        const ui32x4_t sentinel{0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+        const int64_t rearm_off = rearm * buffer_packs + peer * max_part + pos;
+        __builtin_nontemporal_store(sentinel, self_inbox + rearm_off);
+        __builtin_nontemporal_store(sentinel, self_inbox + inbox_packs + rearm_off);
+    }
+    else if(lane_id == 0)
+    {
+        round_counter[blockIdx.x] = (round + 1) % kLamportBuffers;
+        if((uint32_t)tk == gridDim.x - 1)
+            __hip_atomic_store(ticket,
+                               (uint64_t)lamportNextEpoch(epoch) << 32,
+                               __ATOMIC_RELAXED,
+                               __HIP_MEMORY_SCOPE_AGENT);
+    }
+
+    // chunk peer's packs: residual add, then the row's rstd from its owner's partials
+    P pre;
+#pragma unroll
+    for(int j = 0; j < pack_size; ++j)
+        pre[j] = downcast_s<T>(upcast_s(sum_val.data[j]) + upcast_s(res[j]));
+    *(reinterpret_cast<P*>(residual_out) + at) = pre;
+    float total = 0.f;
+    if(lane_id < blocks_per_row)
+    {
+        const uint64_t* slot = reinterpret_cast<const uint64_t*>(partial_peers.ptrs[rank]) +
+                               (int64_t)peer * kLamportMaxBlocks + row_block0 + lane_id;
+        uint64_t v;
+        do
+            v = __hip_atomic_load(slot, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        while((uint32_t)(v >> 32) != epoch);
+        total = __uint_as_float((uint32_t)v);
+    }
+    total = lamportWaveSum(total);
+    const float rstd = rsqrtf(total / (float)(row_packs * pack_size) + eps);
+    P o;
+#pragma unroll
+    for(int j = 0; j < pack_size; ++j)
+    {
+        float wj = upcast_s(w[j]);
+        if constexpr(GEMMA_NORM)
+            wj += 1.0f;
+        o[j] = downcast_s<T>(upcast_s(pre[j]) * rstd * wj);
+    }
+    *(reinterpret_cast<P*>(out) + at) = o;
+#else
+    __builtin_trap();
+#endif
+}
+
 // What CustomAllreduce::allreduce() runs for a message; none keeps the
 // original dispatch (LL / LL128 / 1-stage / 2-stage).
+// It also names the fused RMSNorm kernels (lamportAllReduceRMSNormKernel).
 enum class LamportKernel : int
 {
     none     = 0,
@@ -4787,15 +5194,24 @@ struct LamportState
     LamportPeers two_shot_peers{};        // every rank's rs inbox, its ag inbox follows
     uint32_t* d_one_shot_round = nullptr; // [kLamportMaxBlocks], rank-local
     uint32_t* d_two_shot_round = nullptr; // [lamportTwoShotMaxBlocks(world_size)], rank-local
+    LamportPeers partial_peers{};         // every rank's fused RMSNorm two-shot partials
+    uint64_t* d_rms_slots      = nullptr; // [kLamportMaxBlocks], the fused one-shot's partials
+    uint64_t* d_rms_xcd_slots  = nullptr; // the same, [kLamportXcds][kLamportXcdRowBlocks]
+    uint64_t* d_rms_ticket     = nullptr; // {epoch, blocks arrived} of the fused kernels
+    int num_cus                = 0;       // a fused kernel's blocks must all be resident
+    bool xcd_round_robin       = false;   // b and b + kLamportXcds share an XCD (probed at init)
     int rank                   = 0;
     int world_size             = 0;
 
     ~LamportState()
     {
-        if(d_one_shot_round)
-            (void)hipFree(d_one_shot_round);
-        if(d_two_shot_round)
-            (void)hipFree(d_two_shot_round);
+        for(void* p : {(void*)d_one_shot_round,
+                       (void*)d_two_shot_round,
+                       (void*)d_rms_slots,
+                       (void*)d_rms_xcd_slots,
+                       (void*)d_rms_ticket})
+            if(p)
+                (void)hipFree(p);
     }
 
     // largest message of one launch, in bytes
@@ -4837,6 +5253,194 @@ struct LamportState
             return;
         const int num_blocks = (int)((part + kLamportWaveSize - 1) / kLamportWaveSize);
         launch<T>(false, stream, input, other, output, num_blocks, (int)part);
+    }
+
+    // The fused one-shot's XCD-local shape: up to kLamportXcds rows of up to
+    // kLamportXcdRowBlocks blocks each.
+    static bool rmsNormXcdShape(int64_t rows, int64_t row_packs)
+    {
+        return rows <= kLamportXcds && row_packs <= kLamportXcdRowBlocks * kLamportWaveSize;
+    }
+
+    // A fused kernel's blocks must all be resident and fit its round counters and partials.
+    int64_t rmsNormMaxBlocks() const { return std::min(num_cus, kLamportMaxBlocks); }
+
+    // Which fused kernel runs numel 2-byte elements in rows of hidden, or none. A row is 1 to
+    // kLamportWaveSize blocks of kLamportWaveSize packs (hidden a multiple of 512 up to 32768;
+    // one wave adds a row's partials), every block resident. The pick depends on the shape,
+    // the group and the CU count, never on the XCD probe, so every rank picks the same:
+    //   one-shot  up to kLamportXcds rows of up to kLamportXcdRowBlocks blocks (hidden 8192),
+    //             one row per XCD in the XCD-local layout; otherwise up to 64KB (TP2 128KB),
+    //             lamportKernel's one-shot range borrowed as is
+    //   two-shot  past those, rows that split evenly over the ranks, up to 2MB
+    //   one-shot  past the two-shot, as far as its blocks fit; at TP8 only up to 160KB unless
+    //             hidden > 16384, where the production route has no fused kernel. Past 160KB at
+    //             TP8 below hidden 16384 it loses to the route (up to +43%)
+    // The production route against today's (the gfx9 cap at 0), MI350X (SPX), CUDA graphs, bf16,
+    // TP2 / 4 / 8, hidden 1024-18432, 1-128 rows, 3 runs: 762 of 1110 shapes take a kernel,
+    // -2.6..-65.6% (median -15.6%), none slower; the others keep today's route. On gfx9
+    // should_lamport_ar_rms takes the hidden sizes in _LAMPORT_GFX9_RMS_HIDDEN, interpolating
+    // between the measured ones.
+    LamportKernel rmsNormKernel(int64_t numel, int64_t hidden) const
+    {
+        const int64_t row_packs = hidden * 2 / 16;
+        if(hidden <= 0 || numel <= 0 || numel % hidden != 0 || hidden * 2 % 16 != 0 ||
+           row_packs % kLamportWaveSize != 0 || row_packs > kLamportWaveSize * kLamportWaveSize)
+            return LamportKernel::none;
+        const int64_t rows  = numel / hidden;
+        const int64_t bytes = numel * 2;
+        const int64_t part  = bytes / 16 / world_size;
+        if((rmsNormXcdShape(rows, row_packs) || bytes <= (world_size == 2 ? 128 : 64) * 1024) &&
+           bytes / 16 / kLamportWaveSize <= rmsNormMaxBlocks())
+            return LamportKernel::one_shot;
+        if(rows % world_size == 0 && part <= lamportTwoShotMaxPart(world_size) &&
+           part / kLamportWaveSize <= rmsNormMaxBlocks())
+            return LamportKernel::two_shot;
+        if((world_size != 8 || bytes <= 160 * 1024 || hidden > 16384) &&
+           bytes / 16 / kLamportWaveSize <= rmsNormMaxBlocks())
+            return LamportKernel::one_shot;
+        return LamportKernel::none;
+    }
+
+    // one-shot all-reduce + residual add + RMSNorm over rows of `hidden`; a row must be 1 to
+    // kLamportWaveSize blocks of kLamportWaveSize 16B packs, every block resident
+    template <typename T>
+    void runOneShotRMSNorm(hipStream_t stream,
+                           const T* input,
+                           const T* residual,
+                           const T* weight,
+                           T* out,
+                           T* residual_out,
+                           int64_t numel,
+                           int64_t hidden,
+                           float eps,
+                           bool gemma_norm)
+    {
+        const int64_t bytes     = numel * (int64_t)sizeof(T);
+        const int64_t num_packs = bytes / 16;
+        const int64_t row_bytes = hidden * (int64_t)sizeof(T);
+        const int64_t row_packs = row_bytes / 16;
+        const int64_t rows      = hidden > 0 ? numel / hidden : 0;
+        if(hidden <= 0 || numel % hidden != 0 || row_bytes % 16 != 0 ||
+           row_packs % kLamportWaveSize != 0 || row_packs > kLamportWaveSize * kLamportWaveSize ||
+           num_packs / kLamportWaveSize > rmsNormMaxBlocks())
+            throw std::runtime_error("lamport one-shot rmsnorm: " + std::to_string(bytes) +
+                                     "B in rows of " + std::to_string(row_bytes) +
+                                     "B needs rows of 1 to " + std::to_string(kLamportWaveSize) +
+                                     " blocks of " + std::to_string(kLamportWaveSize) +
+                                     " packs, at most " + std::to_string(rmsNormMaxBlocks()) +
+                                     " blocks");
+        if(num_packs == 0)
+            return;
+        const bool xcd       = xcd_round_robin && rmsNormXcdShape(rows, row_packs) &&
+                               row_packs / kLamportWaveSize <= num_cus / kLamportXcds;
+        const int num_blocks = (int)(xcd ? kLamportXcds * (row_packs / kLamportWaveSize)
+                                         : num_packs / kLamportWaveSize);
+#define LAUNCH_LAMPORT_RMS_ONE_SHOT_KERNEL(NGPUS, XCD, GEMMA)                                      \
+    lamportAllReduceRMSNormWaveSplit<T, NGPUS, XCD, GEMMA>                                         \
+        <<<num_blocks, NGPUS * kLamportWaveSize, 0, stream>>>(input,                               \
+                                                              residual,                            \
+                                                              weight,                              \
+                                                              out,                                 \
+                                                              residual_out,                        \
+                                                              one_shot_peers,                      \
+                                                              d_one_shot_round,                    \
+                                                              XCD ? d_rms_xcd_slots : d_rms_slots, \
+                                                              d_rms_ticket,                        \
+                                                              rank,                                \
+                                                              (int)row_packs,                      \
+                                                              (int)rows,                           \
+                                                              eps)
+#define LAUNCH_LAMPORT_RMS_ONE_SHOT(NGPUS)                              \
+    case NGPUS:                                                         \
+        if(xcd)                                                         \
+        {                                                               \
+            if(gemma_norm)                                              \
+                LAUNCH_LAMPORT_RMS_ONE_SHOT_KERNEL(NGPUS, true, true);  \
+            else                                                        \
+                LAUNCH_LAMPORT_RMS_ONE_SHOT_KERNEL(NGPUS, true, false); \
+        }                                                               \
+        else if(gemma_norm)                                             \
+            LAUNCH_LAMPORT_RMS_ONE_SHOT_KERNEL(NGPUS, false, true);     \
+        else                                                            \
+            LAUNCH_LAMPORT_RMS_ONE_SHOT_KERNEL(NGPUS, false, false);    \
+        break;
+        switch(world_size)
+        {
+            LAUNCH_LAMPORT_RMS_ONE_SHOT(2)
+            LAUNCH_LAMPORT_RMS_ONE_SHOT(4)
+            LAUNCH_LAMPORT_RMS_ONE_SHOT(8)
+        default:
+            throw std::runtime_error("lamport all-reduce supports 2, 4 or 8 ranks, not " +
+                                     std::to_string(world_size));
+        }
+#undef LAUNCH_LAMPORT_RMS_ONE_SHOT
+#undef LAUNCH_LAMPORT_RMS_ONE_SHOT_KERNEL
+    }
+
+    // two-shot all-reduce + residual add + RMSNorm; each rank's chunk must be whole rows of 1
+    // to kLamportWaveSize blocks of kLamportWaveSize packs, every block resident
+    template <typename T>
+    void runTwoShotRMSNorm(hipStream_t stream,
+                           const T* input,
+                           const T* residual,
+                           const T* weight,
+                           T* out,
+                           T* residual_out,
+                           int64_t numel,
+                           int64_t hidden,
+                           float eps,
+                           bool gemma_norm)
+    {
+        const int64_t bytes     = numel * (int64_t)sizeof(T);
+        const int64_t row_bytes = hidden * (int64_t)sizeof(T);
+        const int64_t row_packs = row_bytes / 16;
+        const int64_t part      = bytes / 16 / world_size;
+        if(hidden <= 0 || row_bytes % 16 != 0 || row_packs % kLamportWaveSize != 0 ||
+           row_packs > kLamportWaveSize * kLamportWaveSize || bytes % (16 * world_size) != 0 ||
+           part % row_packs != 0 || part > lamportTwoShotMaxPart(world_size) ||
+           part / kLamportWaveSize > rmsNormMaxBlocks())
+            throw std::runtime_error("lamport two-shot rmsnorm: " + std::to_string(bytes) +
+                                     "B in rows of " + std::to_string(row_bytes) + "B needs " +
+                                     std::to_string(world_size) + " chunks of whole rows of 1 to " +
+                                     std::to_string(kLamportWaveSize) + " blocks, at most " +
+                                     std::to_string(rmsNormMaxBlocks()) + " blocks");
+        if(part == 0)
+            return;
+        const int num_blocks = (int)(part / kLamportWaveSize);
+#define LAUNCH_LAMPORT_RMS_TWO_SHOT_KERNEL(NGPUS, GEMMA)                        \
+    lamportAllReduceRMSNormTwoShotWaveSplit<T, NGPUS, GEMMA>                    \
+        <<<num_blocks, NGPUS * kLamportWaveSize, 0, stream>>>(input,            \
+                                                              residual,         \
+                                                              weight,           \
+                                                              out,              \
+                                                              residual_out,     \
+                                                              two_shot_peers,   \
+                                                              partial_peers,    \
+                                                              d_two_shot_round, \
+                                                              d_rms_ticket,     \
+                                                              rank,             \
+                                                              (int)part,        \
+                                                              (int)row_packs,   \
+                                                              eps)
+#define LAUNCH_LAMPORT_RMS_TWO_SHOT(NGPUS)                    \
+    case NGPUS:                                               \
+        if(gemma_norm)                                        \
+            LAUNCH_LAMPORT_RMS_TWO_SHOT_KERNEL(NGPUS, true);  \
+        else                                                  \
+            LAUNCH_LAMPORT_RMS_TWO_SHOT_KERNEL(NGPUS, false); \
+        break;
+        switch(world_size)
+        {
+            LAUNCH_LAMPORT_RMS_TWO_SHOT(2)
+            LAUNCH_LAMPORT_RMS_TWO_SHOT(4)
+            LAUNCH_LAMPORT_RMS_TWO_SHOT(8)
+        default:
+            throw std::runtime_error("lamport all-reduce supports 2, 4 or 8 ranks, not " +
+                                     std::to_string(world_size));
+        }
+#undef LAUNCH_LAMPORT_RMS_TWO_SHOT
+#undef LAUNCH_LAMPORT_RMS_TWO_SHOT_KERNEL
     }
 
     private:
@@ -5592,6 +6196,8 @@ class CustomAllreduce
                                     : open_ipc_handle(&handles[i]) + offsets[i];
             state->one_shot_peers.ptrs[i] = base;
             state->two_shot_peers.ptrs[i] = base + lamportInboxBytes(world_size_);
+            state->partial_peers.ptrs[i] =
+                base + lamportInboxBytes(world_size_) + 2 * lamportTwoShotInboxBytes(world_size_);
         }
         HIP_CALL(hipMemset(self_ptr, 0xff, lamportBufferBytes(world_size_)));
         HIP_CALL(hipMalloc((void**)&state->d_one_shot_round, sizeof(uint32_t) * kLamportMaxBlocks));
@@ -5599,6 +6205,32 @@ class CustomAllreduce
         const size_t two_shot_round_bytes = sizeof(uint32_t) * lamportTwoShotMaxBlocks(world_size_);
         HIP_CALL(hipMalloc((void**)&state->d_two_shot_round, two_shot_round_bytes));
         HIP_CALL(hipMemset(state->d_two_shot_round, 0, two_shot_round_bytes));
+        HIP_CALL(hipMalloc((void**)&state->d_rms_slots, sizeof(uint64_t) * kLamportMaxBlocks));
+        HIP_CALL(hipMemset(state->d_rms_slots, 0, sizeof(uint64_t) * kLamportMaxBlocks));
+        constexpr size_t xcd_slot_bytes = sizeof(uint64_t) * kLamportXcds * kLamportXcdRowBlocks;
+        HIP_CALL(hipMalloc((void**)&state->d_rms_xcd_slots, xcd_slot_bytes));
+        HIP_CALL(hipMemset(state->d_rms_xcd_slots, 0, xcd_slot_bytes));
+        HIP_CALL(hipMalloc((void**)&state->d_rms_ticket, sizeof(uint64_t)));
+        const uint64_t first_ticket = 1ull << 32; // epoch 1, see lamportNextEpoch
+        HIP_CALL(hipMemcpy(
+            state->d_rms_ticket, &first_ticket, sizeof(uint64_t), hipMemcpyHostToDevice));
+        int device;
+        HIP_CALL(hipGetDevice(&device));
+        HIP_CALL(hipDeviceGetAttribute(
+            &state->num_cus, hipDeviceAttributeMultiprocessorCount, device));
+        {
+            constexpr int kProbe = kLamportXcds * kLamportXcdRowBlocks;
+            uint32_t* d_xcc;
+            uint32_t h_xcc[kProbe];
+            HIP_CALL(hipMalloc((void**)&d_xcc, sizeof(h_xcc)));
+            lamportXccProbe<><<<kProbe, 64>>>(d_xcc);
+            HIP_CALL(hipGetLastError());
+            HIP_CALL(hipMemcpy(h_xcc, d_xcc, sizeof(h_xcc), hipMemcpyDeviceToHost));
+            HIP_CALL(hipFree(d_xcc));
+            state->xcd_round_robin = true;
+            for(int i = 0; i < kProbe; ++i)
+                state->xcd_round_robin &= h_xcc[i] == h_xcc[i % kLamportXcds];
+        }
         HIP_CALL(hipDeviceSynchronize());
         lamport_ = std::move(state);
     }
@@ -5680,6 +6312,40 @@ class CustomAllreduce
             lamport_->runOneShot<T>(stream, input, output, numel, other);
         else if(kernel == LamportKernel::two_shot)
             lamport_->runTwoShot<T>(stream, input, output, numel, other);
+    }
+
+    // Which fused lamport all-reduce + residual add + RMSNorm takes numel 2-byte elements
+    // in rows of hidden (LamportState::rmsNormKernel); none without the lamport path.
+    LamportKernel lamportAllReduceRMSNormKernel(int64_t numel, int64_t hidden) const
+    {
+        return lamport_ ? lamport_->rmsNormKernel(numel, hidden) : LamportKernel::none;
+    }
+
+    // residual_out = residual + all_reduce(input), out = rmsnorm(residual_out) * weight
+    // (* (1 + weight) with gemma_norm)
+    template <typename T>
+    void runLamportRMSNorm(hipStream_t stream,
+                           const T* input,
+                           const T* residual,
+                           const T* weight,
+                           T* out,
+                           T* residual_out,
+                           int64_t numel,
+                           int64_t hidden,
+                           float eps,
+                           LamportKernel kernel,
+                           bool gemma_norm)
+    {
+        if(!lamport_)
+            throw std::runtime_error("runLamportRMSNorm: initLamport was not called");
+        if(kernel == LamportKernel::one_shot)
+            lamport_->runOneShotRMSNorm<T>(
+                stream, input, residual, weight, out, residual_out, numel, hidden, eps, gemma_norm);
+        else if(kernel == LamportKernel::two_shot)
+            lamport_->runTwoShotRMSNorm<T>(
+                stream, input, residual, weight, out, residual_out, numel, hidden, eps, gemma_norm);
+        else
+            throw std::runtime_error("runLamportRMSNorm: kernel must be one_shot or two_shot");
     }
 
     template <typename T>
