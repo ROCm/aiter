@@ -10,6 +10,7 @@ import json
 import math
 import os
 import tempfile
+from unittest.mock import patch
 
 import pandas as pd
 import pytest
@@ -951,9 +952,9 @@ def test_flash_attn_varlen_func_paged_kv_num_splits(
 ):
     """The paged-KV path must split the KV when batch * heads * q-tiles cannot fill the GPU.
 
-    The split count is read from the launch grid of the split-KV kernel, which is
-    [splits * q-tiles, heads, batch]. A decode step with GQA (seqlen_q == 1) is packed into
-    the q-tile, so the kernel then launches nheads_k instead of nheads in the second dimension.
+    CK launches [splits * q-tiles, heads, batch] and packs GQA decode into
+    the q-tile, launching nheads_k instead of nheads in the second dimension.
+    FlyDSL specializes its forward kernel on the number of splits.
     The output must match the fp32 reference, as in test_flash_attn_varlen_func_paged_kv.
     """
     torch.random.manual_seed(0)
@@ -999,21 +1000,42 @@ def test_flash_attn_varlen_func_paged_kv_num_splits(
             block_table=block_table,
         )
 
-    out = call()  # also builds the module outside the profiled region
-    torch.cuda.synchronize()
-    grid = paged_kv_grid(call)
+    cus = torch.cuda.get_device_properties(q.device).multi_processor_count
+    if get_gfx_runtime() == "gfx950" and mha_ops._FLYDSL_AVAILABLE:
+        from aiter.ops.flydsl import fmha_kernels
 
-    device = torch.cuda.current_device()  # the C++ asks hipGetDevice for the CU count
-    num_sms = 2 * torch.cuda.get_device_properties(device).multi_processor_count
-    expected = ck_splitkv_num_splits_ref(
-        batch, nheads, max(seqlens_q), max(seqlens_k), d, num_sms
-    )
-    q_tiles = -(-max(seqlens_q) // ck_splitkv_q_tile(d))
-    assert (
-        expected > 1
-    ) == splits, f"mirror returned {expected} splits, table says {splits}"
-    heads_launched = nheads_k if max(seqlens_q) == 1 else nheads
-    assert grid[:3] == [expected * q_tiles, heads_launched, batch], grid
+        # The profiler can report a zero grid for FlyDSL. Record the split
+        # count passed to the real kernel builder and check the output below.
+        with patch.object(
+            fmha_kernels, "build_varlen_fwd", wraps=fmha_kernels.build_varlen_fwd
+        ) as build:
+            out = call()
+        build.assert_called_once()
+        config = build.call_args.kwargs
+        q_tiles = -(-max(seqlens_q) // config["block_m"])
+        groups = batch * nheads * q_tiles
+        # FlyDSL targets two workgroups per CU with at least four KV tiles
+        # per split. Head size 32 always uses a single split.
+        kv_tiles = max(seqlens_k) // config["block_n"]
+        limit = min(16, 2 * cus // groups, kv_tiles // 4)
+        expected = 1
+        if d != 32 and groups < cus and limit >= 2:
+            expected = 1 << (limit.bit_length() - 1)
+        assert config["num_splits"] == expected
+    else:
+        out = call()  # also builds the module outside the profiled region
+        torch.cuda.synchronize()
+        grid = paged_kv_grid(call)
+        num_sms = 2 * cus
+        expected = ck_splitkv_num_splits_ref(
+            batch, nheads, max(seqlens_q), max(seqlens_k), d, num_sms
+        )
+        q_tiles = -(-max(seqlens_q) // ck_splitkv_q_tile(d))
+        assert (
+            expected > 1
+        ) == splits, f"mirror returned {expected} splits, table says {splits}"
+        heads_launched = nheads_k if max(seqlens_q) == 1 else nheads
+        assert grid[:3] == [expected * q_tiles, heads_launched, batch], grid
 
     seqs = [
         (q[cq : cq + sq][None], k[ck : ck + sk][None], v[ck : ck + sk][None])
@@ -3117,45 +3139,6 @@ def _can_test_varlen_sink_routing():
     return (gfx == "gfx950" and mha_ops._FLYDSL_AVAILABLE) or (
         gfx == "gfx942" and mha_ops.ENABLE_CK
     )
-
-
-@pytest.mark.parametrize(
-    "d,hq,hk",
-    [(128, 8, 8), (128, 8, 2), (128, 32, 4), (128, 32, 2), (192, 4, 4), (192, 4, 2)],
-)
-@pytest.mark.parametrize("use_sink", [False, True])
-def test_varlen_fmha_v3_sink_routing(d, hq, hk, use_sink, monkeypatch):
-    """Check that asymmetric heads and GQA retain the learned sink logit."""
-    if not _can_test_varlen_sink_routing():
-        pytest.skip("requires FlyDSL on gfx950 or CK on gfx942")
-    gfx = get_gfx_runtime()
-    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "0")
-    monkeypatch.setenv("AITER_DISABLE_FMHA_OPUS", "0")
-    torch.manual_seed(0)
-    lens_q, lens_k = [24, 40], [48, 64]
-    cq = torch.tensor([0, 24, 64], device="cuda", dtype=torch.int32)
-    ck = torch.tensor([0, 48, 112], device="cuda", dtype=torch.int32)
-    q, k, v = [
-        torch.randn(n, h, width, device="cuda", dtype=dtypes.bf16)
-        for n, h, width in [(64, hq, d), (112, hk, d), (112, hk, 128)]
-    ]
-    sink = torch.linspace(-1.5, 2.5, hq, device="cuda") if use_sink else None
-    with _record_varlen_kernels() as seen:
-        out = aiter.flash_attn_varlen_func(
-            q, k, v, cq, ck, 40, 64, min_seqlen_q=1, causal=True, sink_ptr=sink
-        )
-    expected = "fmha_v3_varlen_fwd"
-    if use_sink:
-        expected = "flydsl" if gfx == "gfx950" else "mha_varlen_fwd"
-    elif d == 192 and gfx == "gfx950":
-        expected = "fmha_fwd_bf16_opus_varlen_fwd"
-    assert seen == [expected]
-    args = (q, k, v, lens_q, lens_k, d**-0.5, True, (-1, -1), 0.0)
-    ref, _, _ = _flydsl_varlen_ref(*args, sink)
-    torch.testing.assert_close(out.float(), ref, atol=0.02, rtol=0)
-    if use_sink:
-        no_sink, _, _ = _flydsl_varlen_ref(*args, None)
-        assert (out.float() - no_sink).abs().max() > 0.05
 
 
 _VSINK_DISPATCH_CASES = [
