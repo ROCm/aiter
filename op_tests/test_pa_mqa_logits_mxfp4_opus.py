@@ -22,7 +22,8 @@ timing; prefill and V4.1 build none. ``--all-kernels`` (kernel development) runs
 instance that takes the case instead, in every schedule mode it compiles.
 
 ``decode`` / ``prefill``: ``us`` / ``TFLOPS`` / ``TB/s``, and ``err`` against an f64-GEMM reference
-on sampled rows. Prefill shapes are 16384 rows (ATOM's batched-token budget). With
+on sampled rows. Prefill shapes are 16384 rows (ATOM's batched-token budget) unless
+``--prefill-rows`` says otherwise. With
 ``--all-kernels``, those columns per ``<instance>:<mode>`` (``table``: a schedule built once
 outside the timing; ``internal``: no schedule, built in the call; ``free`` / ``prefill``:
 schedule-free, the in-kernel assignment timed), ``default`` naming the config's own choice.
@@ -640,10 +641,10 @@ def test_decode(model, ratio, batch, ctx, mtp):
 
 
 @benchmark()
-def test_prefill(model, ratio, qlen, ctx):
-    """16384 rows: 16384 // `qlen` sequences, each a `qlen`-token chunk ending at `ctx` (fresh
+def test_prefill(model, ratio, qlen, ctx, rows=PREFILL_ROWS):
+    """`rows` rows: `rows` // `qlen` sequences, each a `qlen`-token chunk ending at `ctx` (fresh
     when ctx == qlen)."""
-    batch = PREFILL_ROWS // qlen
+    batch = rows // qlen
     rows = model_rows(
         model, ratio, f"{model} pre", [max(ctx, qlen)] * batch, [qlen] * batch
     )
@@ -1318,7 +1319,14 @@ def main():
         type=int,
         nargs="*",
         default=[16384, 4096],
-        help="prefill: chunk rows a sequence (16384 rows in all)",
+        help="prefill: chunk rows a sequence",
+    )
+    parser.add_argument(
+        "--prefill-rows",
+        type=int,
+        nargs="*",
+        default=[PREFILL_ROWS],
+        help="prefill: rows in all (a multiple of each --qlen)",
     )
     parser.add_argument(
         "--checks",
@@ -1361,10 +1369,11 @@ def main():
             df = summarize(
                 f"mqa_logits_mxfp4 {model} prefill",
                 [
-                    test_prefill(model, ratio, qlen, ctx)
-                    for ratio, qlen, ctx in itertools.product(
-                        ratios(model), args.qlen, args.ctx
+                    test_prefill(model, ratio, qlen, ctx, rows)
+                    for ratio, qlen, ctx, rows in itertools.product(
+                        ratios(model), args.qlen, args.ctx, args.prefill_rows
                     )
+                    if qlen <= rows
                 ],
             )
             failed |= bool((df.filter(regex=r"(^| )err$") > 0).any().any())

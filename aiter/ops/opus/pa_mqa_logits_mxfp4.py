@@ -123,6 +123,10 @@ _CANDIDATE_PREFILL_ROWS = 16384
 _PREFILL_ROUNDS = 8
 _PREFILL_MIN_WALK = 16
 _CAND_MAX_WALK = 32
+# gfx1250 non-gather rows at short widths: the PREFILL_MIN_WALK floor leaves one CTA per group,
+# so also aim for about GFX1250_PREFILL_CTAS CTAs with walks of at least GFX1250_PREFILL_MIN_WALK.
+_GFX1250_PREFILL_CTAS = 1024
+_GFX1250_PREFILL_MIN_WALK = 2
 # Candidate rows on gfx950 (one row a CTA over its own table of 2048 8-row pages, 256 tiles at
 # most): the walk -- tiles a CTA -- by the launch's row-tiles (rows x width tiles), short while
 # there are few tiles to share, longer as the grid fills. A row's parts are a multiple of
@@ -793,14 +797,16 @@ def _prefill_parts(
     if inst.gather:
         rounds = max(1, -(-groups * width_tiles // (_CAND_MAX_WALK * resident)))
         return max(1, min(rounds * resident // groups, _MAX_PREFILL_PARTS))
-    return max(
-        1,
-        min(
-            _PREFILL_ROUNDS * resident // groups,
-            width_tiles // _PREFILL_MIN_WALK,
-            _MAX_PREFILL_PARTS,
-        ),
-    )
+    parts = min(_PREFILL_ROUNDS * resident // groups, width_tiles // _PREFILL_MIN_WALK)
+    if arch == GFX1250:
+        parts = max(
+            parts,
+            min(
+                _GFX1250_PREFILL_CTAS // groups,
+                width_tiles // _GFX1250_PREFILL_MIN_WALK,
+            ),
+        )
+    return max(1, min(parts, _MAX_PREFILL_PARTS))
 
 
 def _block_planes(kv_cache: torch.Tensor, page_size: int):
