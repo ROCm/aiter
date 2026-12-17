@@ -1298,9 +1298,7 @@ def test_tuned_opus_fast_path_routing_and_meta_fallback(monkeypatch):
     tuned.opus_gemm(
         x, w, 12, config=cfg, out=torch.empty((6, 4), dtype=torch.bfloat16).t()
     )
-    tuned.opus_gemm(
-        x, w, 12, config=cfg, out=torch.empty((2, 6), dtype=torch.bfloat16)
-    )
+    tuned.opus_gemm(x, w, 12, config=cfg, out=torch.empty((2, 6), dtype=torch.bfloat16))
     tuned.opus_gemm(
         x, w, 12, bias=torch.empty((12,), dtype=torch.bfloat16)[::2], config=cfg
     )
