@@ -1688,20 +1688,21 @@ _MXSCALE_UNTUNED_REPORTED: set = set()
 
 def get_mxscale_bpreshuffle_config(m: int, n: int, k: int, w_scale_block: str):
     """Tuned row of an e8m0 block-scale GEMM on preshuffled weights, at M or a
-    padded M; None when untuned. Cached per shape and CU count of the current
-    device; a miss is reported once per (N, K, w_scale_block)."""
-    return _mxscale_bpreshuffle_config(get_cu_num(), m, n, k, w_scale_block)
+    padded M; None when untuned. Cached per shape and get_tuned_cu_nums(); a
+    miss is reported once per (N, K, w_scale_block)."""
+    cu_nums = get_tuned_cu_nums(get_cu_num())
+    return _mxscale_bpreshuffle_config(cu_nums, m, n, k, w_scale_block)
 
 
 @functools.lru_cache(maxsize=1024)
-def _mxscale_bpreshuffle_config(cu_num: int, m: int, n: int, k: int, w_scale_block):
+def _mxscale_bpreshuffle_config(cu_nums, m, n, k, w_scale_block):
     warm_up_tuned_shape(
         AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE_FILE,
         n,
         k,
         w_scale_block=w_scale_block,
     )
-    gfx = get_gfx()
+    gfx, cu_num = get_gfx(), cu_nums[0]
     # A0 bring-up: reuse gfx1250 family tuned rows when strict has none.
     if base_gfx_arch(gfx) != gfx and gfx not in {
         key[0] for key in _mxscale_bpreshuffle_tuned_nk()
@@ -1711,9 +1712,7 @@ def _mxscale_bpreshuffle_config(cu_num: int, m: int, n: int, k: int, w_scale_blo
     # A CU count without a row for this N/K at any M is skipped: same answer
     # as the walk of find_tuned_row.
     row, padded_m = None, m
-    if any(
-        (gfx, cu, n, k, w_scale_block) in tuned_nk for cu in get_tuned_cu_nums(cu_num)
-    ):
+    if any((gfx, cu, n, k, w_scale_block) in tuned_nk for cu in cu_nums):
         row, padded_m = find_tuned_row(
             _load_mxscale_bpreshuffle_tuned(),
             lambda cu, pm: (gfx, cu, pm, n, k, w_scale_block),
@@ -3457,16 +3456,17 @@ def _get_mxfp8_bpreshuffle_config(
     get_CKGEMM_config makes); an untuned shape uses the FlyDSL heuristic.
     gfx950 rows are FlyDSL mxpsh, 8-wave, 4-wave or K-wave kernels, or (kernelId "bmm") the
     batched GEMM at B = 1; an untuned gfx950 shape runs the mxpsh heuristic
-    tile. Cached per shape and CU count of the current device.
+    tile. Cached per shape and get_tuned_cu_nums().
     """
-    return _mxfp8_bpreshuffle_config(get_cu_num(), M, N, K, w_scale_block)
+    cu_nums = get_tuned_cu_nums(get_cu_num())
+    return _mxfp8_bpreshuffle_config(cu_nums, M, N, K, w_scale_block)
 
 
 @functools.lru_cache(maxsize=1024)
-def _mxfp8_bpreshuffle_config(cu_num: int, M: int, N: int, K: int, w_scale_block):
+def _mxfp8_bpreshuffle_config(cu_nums, M, N, K, w_scale_block):
     tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_MXFP8_BPRESHUFFLE_FILE
     warm_up_tuned_shape(tuned_file, N, K, w_scale_block=w_scale_block)
-    gfx = get_gfx()
+    gfx, cu_num = get_gfx(), cu_nums[0]
     # A0 bring-up: reuse gfx1250 family tuned rows when strict has none.
     if base_gfx_arch(gfx) != gfx and gfx not in {
         key[0] for key in _load_mxfp8_bpreshuffle_tuned(tuned_file)
