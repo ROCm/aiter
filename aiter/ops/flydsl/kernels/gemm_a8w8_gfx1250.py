@@ -15,10 +15,13 @@ from flydsl.runtime.device import get_rocm_arch
 
 from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
+    SCHED_BARRIER_LOCK_WMMA,
     flush_lds_store,
     get_flush_lds_size,
+    k_zigzag_quad_schedule,
     make_lds_copy_ops,
     pipeline_fence,
+    rolling_quad_producers,
     workgroup_barrier,
 )
 from aiter.ops.flydsl.kernels.gfx1250_cluster import compute_mcast_masks
@@ -895,7 +898,135 @@ def launch_gemm_a8w8(
         ):
             QUAD_PREFETCH_AFTER = 0
 
+        # 3-half rolling-overwrite K-pair Source C Reuse for already-1-wave
+        # compute quadrant tiles (HALF_M/HALF_N >= 3 gives >=24 WMMAs/Q to hide
+        # DS pacing without crossing an occupancy boundary or spilling VGPRs).
+        QUAD_SRC_C = (
+            (K_WS % 2 == 0)
+            and (n_acc >= 48)
+            and (HALF_M >= 3)
+            and (HALF_N >= 3)
+            and not (mx32 and a_scale_preshuffled and n_acc >= 64)
+        )
+
+        def _emit_block_pair(
+            wm0, wn0, a_pair, b_pair, sa_pair, sb_pair, prod, n_fast=True
+        ):
+            sched = k_zigzag_quad_schedule(len(a_pair[0]), len(b_pair[0]), n_fast)
+            for pos in range_constexpr(len(sched)):
+                lk, i, j = sched[pos]
+                wm, wn = wm0 + i, wn0 + j
+                sa_w, sb_w = _scale_pair(wm, wn, sa_pair[lk], sb_pair[lk])
+                _mma(
+                    wm * wmma_n_rep + wn,
+                    wm,
+                    wn,
+                    b_pair[lk][j],
+                    a_pair[lk][i],
+                    sa_w,
+                    sb_w,
+                )
+                if const_expr((pos + 1) % 2 == 0):
+                    rocdl.sched_barrier(SCHED_BARRIER_LOCK_WMMA)
+                if const_expr(pos in prod):
+                    for fn in prod[pos]:
+                        fn()
+
         def compute_ktile_quad(buf, sbuf, prefetch_kt):
+            if const_expr(QUAD_SRC_C):
+                # pipeline_fence already retired the previous slot before
+                # compute_ktile, so issuing the refill immediately hides it
+                # under all four quadrants.
+                if const_expr(prefetch_kt is not None):
+                    _issue_prefetch(prefetch_kt)
+                b_cur = [
+                    [fx.make_rmem_tensor(16, fx.Int32) for _ in range_constexpr(HALF_N)]
+                    for _ in range_constexpr(2)
+                ]
+
+                def _roll_b(wn_base, k0, k1):
+                    return rolling_quad_producers(
+                        HALF_N,
+                        HALF_M,
+                        lambda j: (
+                            [
+                                lambda j=j, wb=wn_base, k=k0: b_cur[0][j].store(
+                                    load_b(buf, wb + j, k)
+                                )
+                            ],
+                            [
+                                lambda j=j, wb=wn_base, k=k1: b_cur[1][j].store(
+                                    load_b(buf, wb + j, k)
+                                )
+                            ],
+                        ),
+                    )
+
+                for kg in range_constexpr(K_WS // 2):
+                    ks0, ks1 = 2 * kg, 2 * kg + 1
+                    if const_expr(kg == 0):
+                        for lk, ks in ((0, ks0), (1, ks1)):
+                            for j in range_constexpr(HALF_N):
+                                b_cur[lk][j].store(load_b(buf, j, ks))
+                        sb0, sa0 = _load_scales(buf, sbuf, ks0)
+                        sb1, sa1 = _load_scales(buf, sbuf, ks1)
+                        sa_p, sb_p = (sa0, sa1), (sb0, sb1)
+                    a_top = [
+                        [
+                            _rmem(16, load_a(buf, wm, ks))
+                            for wm in range_constexpr(HALF_M)
+                        ]
+                        for ks in (ks0, ks1)
+                    ]
+                    rocdl.sched_barrier(0)
+                    a_bot = [[None] * HALF_M for _ in range(2)]
+                    q0_prod = {}
+                    slot_i = 0
+                    for lk, ks in ((0, ks0), (1, ks1)):
+                        for wm in range_constexpr(HALF_M):
+
+                            def _la(lk=lk, wm=wm, ks=ks, dst=a_bot):
+                                dst[lk][wm] = _rmem(16, load_a(buf, HALF_M + wm, ks))
+
+                            q0_prod[2 * slot_i + 1] = [_la]
+                            slot_i += 1
+                    _emit_block_pair(0, 0, a_top, b_cur, sa_p, sb_p, q0_prod, True)
+                    _emit_block_pair(
+                        HALF_M,
+                        0,
+                        a_bot,
+                        b_cur,
+                        sa_p,
+                        sb_p,
+                        _roll_b(HALF_N, ks0, ks1),
+                        False,
+                    )
+                    has_nxt = const_expr(kg + 1 < K_WS // 2)
+                    nxt_box = [None, None]
+                    q2_prod = {}
+                    if const_expr(has_nxt):
+                        nks0, nks1 = 2 * (kg + 1), 2 * (kg + 1) + 1
+
+                        def _lsc(nks0=nks0, nks1=nks1, box=nxt_box):
+                            nsb0, nsa0 = _load_scales(buf, sbuf, nks0)
+                            nsb1, nsa1 = _load_scales(buf, sbuf, nks1)
+                            box[0], box[1] = (nsa0, nsa1), (nsb0, nsb1)
+
+                        q2_prod[1] = [_lsc]
+                    _emit_block_pair(0, HALF_N, a_top, b_cur, sa_p, sb_p, q2_prod, True)
+                    q3_prod = (
+                        _roll_b(0, 2 * (kg + 1), 2 * (kg + 1) + 1)
+                        if const_expr(has_nxt)
+                        else {}
+                    )
+                    _emit_block_pair(
+                        HALF_M, HALF_N, a_bot, b_cur, sa_p, sb_p, q3_prod, False
+                    )
+                    rocdl.sched_barrier(0)
+                    if const_expr(has_nxt):
+                        sa_p, sb_p = nxt_box[0], nxt_box[1]
+                return
+
             b_left = _load_b_half(buf, 0, 0)
             sb_k, sa_k = _load_scales(buf, sbuf, 0)
             for ks in range_constexpr(K_WS):
@@ -1210,6 +1341,7 @@ def launch_gemm_a8w8(
 
 launch_gemm_a8w8.compile_hints["llvm_options"] = {
     "amdgpu-expert-scheduling-mode": True,
+    "amdgpu-enable-delay-alu": False,
     "amdgpu-kernarg-preload": AITER_FLYDSL_KERNARG_PRELOAD,
     "amdgpu-kernarg-preload-count": AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
 }
