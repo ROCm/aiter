@@ -983,13 +983,13 @@ def build_qsa_sparse_gqa_module(
                 acc4 = fx.Vector.filled(4, 0.0, Float32)
                 if const_expr(use_k32):
                     n_tok = n0 + lane_m
-                    a_vec = load_amd_k8(n_tok, lane_kg * Int32(8))
+                    k_vecs = [
+                        load_amd_k8(n_tok, Int32(ks * qk_k) + lane_kg * Int32(8))
+                        for ks in range_constexpr(qk_steps)
+                    ]
+                    fx.rocdl.sched_barrier(0)
                     for ks in range_constexpr(qk_steps):
-                        if const_expr(ks > 0):
-                            a_vec = load_amd_k8(
-                                n_tok, Int32(ks * qk_k) + lane_kg * Int32(8)
-                            )
-                        acc4 = qk_mfma(a_vec, fx.Vector(q_regs[ks]), acc4)
+                        acc4 = qk_mfma(k_vecs[ks], fx.Vector(q_regs[ks]), acc4)
                 else:
                     k_row_bytes = Int32(k_stride)
                     sA = make_k_lds_view(k_arr, n0 * k_row_bytes, (16, qk_k))
@@ -1264,40 +1264,30 @@ def build_qsa_sparse_gqa_module(
                     ],
                     Float32,
                 )
+            pv_k32 = use_k32 and n_subtiles >= 2 and n_subtiles % 2 == 0
             next_acc = []
-            for c in range_constexpr(out_chunks):
-                d = wave * Int32(head_dim // num_waves) + Int32(c * 16) + lane_m
-                acc4 = fx.Vector(state[c]) * alpha4
-                v_ops = []
-                for ng in range_constexpr(n_subtiles):
-                    n0 = Int32(ng * 16) + lane_kg * Int32(4)
-                    if const_expr(use_k32):
-                        d_base = wave * Int32(head_dim // num_waves) + Int32(c * 16)
+            if const_expr(use_k32):
+                v_all = []
+                for c in range_constexpr(out_chunks):
+                    d_base = wave * Int32(head_dim // num_waves) + Int32(c * 16)
+                    v_ops = []
+                    for ng in range_constexpr(n_subtiles):
+                        src_n = (
+                            Int32(ng * 16)
+                            + lane_kg * Int32(4)
+                            + div_nonneg(lane_m, Int32(4))
+                        )
+                        src_d = d_base + (lane_m % Int32(4)) * Int32(4)
                         if const_expr(decode_tr_pv):
-                            src_n = (
-                                Int32(ng * 16)
-                                + lane_kg * Int32(4)
-                                + div_nonneg(lane_m, Int32(4))
-                            )
-                            src_d = d_base + (lane_m % Int32(4)) * Int32(4)
                             src = fx.make_view(
                                 k_arr.ptr + amd_decode_v_pack(src_n, src_d),
                                 fx.make_layout(4, 1),
                             )
-                            b_frag = fx.make_rmem_tensor(fx.make_layout(4, 1), BFloat16)
-                            fx.copy(pv_b_atom, src, b_frag)
-                            v_ops.append(b_frag)
                         else:
                             # ds_read_tr16 transposes a 16-lane x 4-bf16
                             # footprint. Lane t must source token t//4 and
                             # dimensions (t%4)*4 so its output is four tokens
                             # at this lane's output dimension.
-                            src_n = (
-                                Int32(ng * 16)
-                                + lane_kg * Int32(4)
-                                + div_nonneg(lane_m, Int32(4))
-                            )
-                            src_d = d_base + (lane_m % Int32(4)) * Int32(4)
                             src_owner = div_nonneg(src_d, Int32(8)) % Int32(col_owners)
                             src_off = (
                                 Int32(v_elem_off)
@@ -1311,10 +1301,57 @@ def build_qsa_sparse_gqa_module(
                             src = fx.make_view(
                                 k_arr.ptr + src_off, fx.make_layout(4, 1)
                             )
-                            b_frag = fx.make_rmem_tensor(fx.make_layout(4, 1), BFloat16)
-                            fx.copy(pv_b_atom, src, b_frag)
-                            v_ops.append(b_frag)
-                    else:
+                        b_frag = fx.make_rmem_tensor(fx.make_layout(4, 1), BFloat16)
+                        fx.copy(pv_b_atom, src, b_frag)
+                        v_ops.append(b_frag)
+                    v_all.append(v_ops)
+                fx.rocdl.sched_barrier(0)
+                if const_expr(pv_k32):
+                    p_pairs = []
+                    for ngp in range_constexpr(n_subtiles // 2):
+                        p0 = p_vecs[2 * ngp].bitcast(Int32)
+                        p1 = p_vecs[2 * ngp + 1].bitcast(Int32)
+                        p_pairs.append(
+                            fx.Vector.from_elements(
+                                [p0[0], p0[1], p1[0], p1[1]], Int32
+                            ).bitcast(BFloat16)
+                        )
+                    for c in range_constexpr(out_chunks):
+                        acc4 = fx.Vector(state[c]) * alpha4
+                        for ngp in range_constexpr(n_subtiles // 2):
+                            v0 = fx.Vector(
+                                fx.memref_load_vec(v_all[c][2 * ngp])
+                            ).bitcast(Int32)
+                            v1 = fx.Vector(
+                                fx.memref_load_vec(v_all[c][2 * ngp + 1])
+                            ).bitcast(Int32)
+                            v_vec8 = fx.Vector.from_elements(
+                                [v0[0], v0[1], v1[0], v1[1]], Int32
+                            ).bitcast(BFloat16)
+                            if const_expr(decode_tr_pv):
+                                acc4 = qk_mfma(v_vec8, p_pairs[ngp], acc4)
+                            else:
+                                acc4 = qk_mfma(p_pairs[ngp], v_vec8, acc4)
+                        next_acc.append(acc4)
+                else:
+                    for c in range_constexpr(out_chunks):
+                        acc4 = fx.Vector(state[c]) * alpha4
+                        for ng in range_constexpr(n_subtiles):
+                            v_vec = fx.Vector(fx.memref_load_vec(v_all[c][ng]))
+                            if const_expr(decode_tr_pv):
+                                # V @ P^T: A owns D rows and B owns query heads. The
+                                # resulting C fragment is D-in-vector/head-on-lane.
+                                acc4 = pv_mfma(v_vec, p_vecs[ng], acc4)
+                            else:
+                                acc4 = pv_mfma(p_vecs[ng], v_vec, acc4)
+                        next_acc.append(acc4)
+            else:
+                for c in range_constexpr(out_chunks):
+                    d = wave * Int32(head_dim // num_waves) + Int32(c * 16) + lane_m
+                    acc4 = fx.Vector(state[c]) * alpha4
+                    v_ops = []
+                    for ng in range_constexpr(n_subtiles):
+                        n0 = Int32(ng * 16) + lane_kg * Int32(4)
                         v_ops.append(
                             fx.Vector.from_elements(
                                 [
@@ -1326,18 +1363,9 @@ def build_qsa_sparse_gqa_module(
                                 BFloat16,
                             )
                         )
-                for ng in range_constexpr(n_subtiles):
-                    if const_expr(use_k32):
-                        v_vec = fx.Vector(fx.memref_load_vec(v_ops[ng]))
-                    else:
-                        v_vec = v_ops[ng]
-                    if const_expr(decode_tr_pv):
-                        # V @ P^T: A owns D rows and B owns query heads. The
-                        # resulting C fragment is D-in-vector/head-on-lane.
-                        acc4 = pv_mfma(v_vec, p_vecs[ng], acc4)
-                    else:
-                        acc4 = pv_mfma(p_vecs[ng], v_vec, acc4)
-                next_acc.append(acc4)
+                    for ng in range_constexpr(n_subtiles):
+                        acc4 = pv_mfma(p_vecs[ng], v_ops[ng], acc4)
+                    next_acc.append(acc4)
             return next_acc + [m_new, l_new]
 
         # Software-pipelined address resolution. Each iteration issues the
