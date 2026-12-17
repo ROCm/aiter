@@ -1,0 +1,90 @@
+{
+  "code_object": "hsa/gfx950/mla_opus/opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1.co",
+  "arch": "gfx950",
+  "bytes": 59984,
+  "sha256": "b61823c2651e2957ed9a47ca8600a9ab090e526b0014e3b9875c245b8f9238ab",
+  "build_command": "LLVM_BIN=/scratch/users/avirgoel/llvm-reg-pin/build/bin ARCH=gfx950 bash csrc/kernels/mla/opus/build_co.sh mla_v4_prefill_a8w8_vllm_32mx4_32nx1",
+  "compiler": {
+    "clang": "clang version 24.0.0git (https://github.com/yuyzhang512/llvm-project 583640bc544035fcc87177fee0410e0d87693919)",
+    "llvm_repo": "https://github.com/yuyzhang512/llvm-project",
+    "llvm_branch": "amdgpu-named-reg-pin-std",
+    "llvm_commit": "583640bc544035fcc87177fee0410e0d87693919",
+    "hipcc": "HIP version: 7.1.25424-4179531dcd"
+  },
+  "flags": {
+    "common": [
+      "-x hip",
+      "-std=c++20",
+      "-O3",
+      "--offload-arch=gfx950",
+      "-D__HIPCC_RTC__",
+      "-ffast-math",
+      "-fgpu-flush-denormals-to-zero",
+      "-fno-offload-uniform-block",
+      "-mllvm --amdgpu-kernarg-preload-count=32",
+      "-mllvm --lsr-drop-solution=1",
+      "-mllvm -amdgpu-early-inline-all=true",
+      "-mllvm -amdgpu-function-calls=false",
+      "-mllvm -enable-post-misched=0",
+      "-Rpass-analysis=kernel-resource-usage",
+      "--genco"
+    ],
+    "cu_header_overrides": [
+      "-fno-slp-vectorize",
+      "-mno-amdgpu-ieee",
+      "-mllvm -enable-post-misched=1",
+      "-mllvm -amdgpu-early-inline-all=false",
+      "-mllvm -amdgpu-function-calls=true"
+    ]
+  },
+  "inputs_sha256": {
+    "csrc/kernels/mla/opus/build_co.sh": "2d978267c0de5162ad2ea8ea67ec9f74ec045641c9e57f704b18ca5f3ec7142b",
+    "csrc/kernels/mla/opus/mla_prefill_kargs.h": "96c9f78f7d818e3ad19da69cd1e4a176e53accea6fe3e07b134eb17edd210fd7",
+    "csrc/kernels/mla/opus/mla_prefill_split.h": "f23462e827a3dff4c63c76d9e620857244d686b1909e548be1b44c9113ac7adf",
+    "csrc/kernels/mla/opus/gfx950/mla_v4_prefill_traits.h": "0005805d98d276d7281798a7fe2d175aa3c99b228aefb95961404c17939684dd",
+    "csrc/kernels/mla/opus/gfx950/mla_v4_prefill_a8w8_vllm_32mx4_32nx1.hpp": "38074ef724c252bfaaa5882667aebc521489ff3f13dbf8b224e41bc485c72494",
+    "csrc/kernels/mla/opus/gfx950/mla_v4_prefill_a8w8_vllm_32mx4_32nx1.cu": "450ba03423e999cdd0b0e76c2fd48ad1f4f1a30f119a20851c0d3b285ae14624"
+  },
+  "elf_sections": {
+    ".text": {
+      "bytes": 51200,
+      "sha256": "cca483fd2bef078a15803d8709054b233a0af2f9dfea999839ef2e71e09036e9"
+    },
+    ".rodata": {
+      "bytes": 128,
+      "sha256": "5919baa974bb8865b461bf2bceb50b2c4f78d705426e5f5b0b06cc94afa91a2b"
+    },
+    ".note": {
+      "bytes": 1044,
+      "sha256": "30783ea1120072b13932bff8dd5d0880c7f9dbf068e9eb34623efbd46353f1cb"
+    }
+  },
+  "kernels": {
+    "opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1_kernel": {
+      "arch_vgprs": 231,
+      "agprs": 256,
+      "combined_vgpr_count": 488,
+      "sgpr_count": 69,
+      "lds_bytes": 111584,
+      "scratch_bytes": 0,
+      "kernarg_bytes": 128,
+      "occupancy_waves_per_simd": 1
+    },
+    "opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1_split_kernel": {
+      "arch_vgprs": 227,
+      "agprs": 256,
+      "combined_vgpr_count": 484,
+      "sgpr_count": 70,
+      "lds_bytes": 111584,
+      "scratch_bytes": 0,
+      "kernarg_bytes": 160,
+      "occupancy_waves_per_simd": 1
+    }
+  },
+  "gpu_evidence_equivalence": {
+    "evidence_co_sha256": "48dbef95d3598db65db121d6d676321e7f754af00338719afe69618f8b7794bd",
+    "outer_byte_identical": false,
+    "text_rodata_note_byte_identical": true,
+    "reason": "Sole difference (37 bytes of 59,984) is the path-derived HIP compilation-unit identifier symbol __hip_cuid_58f1179a7daa80fb vs __hip_cuid_bd8ee42bf1719be0 in .dynstr/.strtab/.gnu.hash/.symtab; .text, .rodata, .note, and full disassembly are bit-identical."
+  }
+}
