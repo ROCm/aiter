@@ -22,6 +22,9 @@ jobs:
           submodules: 'recursive'
           persist-credentials: false
 
+      - name: Check converted MoEv2 table sources
+        run: python3 aiter/moev2/dispatch/table_sources.py
+
       - name: Verify 3rdparty commits
         if: github.ref != 'refs/heads/main'
         run: ./.github/scripts/check_deps.sh
