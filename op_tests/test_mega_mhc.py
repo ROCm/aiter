@@ -45,6 +45,7 @@ NATIVE_BACKENDS = ("hip", "asm")
 OUT_DTYPES = ("bf16", "mxfp8")
 # M covers decode through prefill; the ragged prefill sizes cover the split tail.
 # 1152 and 1280 (72 and 80 token tiles) take the gfx1250 three-way split.
+# 513/576/577/640 reach gfx950 mid576 and mid640 (512 and 768 are the neighbours).
 DECODE_TOKEN_COUNTS = (
     1,
     4,
@@ -56,6 +57,10 @@ DECODE_TOKEN_COUNTS = (
     192,
     256,
     512,
+    513,
+    576,
+    577,
+    640,
     768,
     1024,
     1152,
