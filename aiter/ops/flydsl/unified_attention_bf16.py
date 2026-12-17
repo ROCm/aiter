@@ -52,6 +52,7 @@ overlap. Workspaces and compiled kernels persist until
 from __future__ import annotations
 
 import functools
+import math
 import os
 
 import torch
@@ -271,6 +272,7 @@ def _route(
         out,
         seqused_k,
         max_seqlen_k,
+        softmax_scale,
         causal,
         window_size,
         block_table,
@@ -332,6 +334,7 @@ def _common_decline(
     out,
     seqused_k,
     max_seqlen_k,
+    softmax_scale,
     causal,
     window_size,
     block_table,
@@ -375,6 +378,9 @@ def _common_decline(
         return "alibi_slopes and qq_bias are not supported"
     if softcap not in (None, 0, 0.0):
         return f"softcap is not supported, got {softcap}"
+    # The kernels keep a raw-score running max and divide by the scale.
+    if not (0.0 < float(softmax_scale) < math.inf):
+        return f"requires a finite positive softmax_scale, got {softmax_scale}"
     if skip_reduce:
         return "skip_reduce is not supported"
     if not causal:

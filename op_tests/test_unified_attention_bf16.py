@@ -72,6 +72,7 @@ def _call(
     **kw,
 ):
     options = {
+        "softmax_scale": D**-0.5,
         "causal": True,
         "window_size": (-1, -1),
         "softcap": 0,
@@ -89,7 +90,7 @@ def _call(
         qlen,
         seqused_k,
         int(seqused_k.max().item()) if max_k is None else max_k,
-        D**-0.5,
+        options.pop("softmax_scale"),
         options.pop("causal"),
         options.pop("window_size"),
         table,
@@ -453,6 +454,12 @@ def _unsupported_cases():
     def softcap(args):
         return args, {"softcap": 30.0}, "softcap"
 
+    def zero_scale(args):
+        return args, {"softmax_scale": 0.0}, "softmax_scale"
+
+    def negative_scale(args):
+        return args, {"softmax_scale": -(D**-0.5)}, "positive softmax_scale"
+
     def ragged_sinks(args):
         q, k, v, out, cu, used, table = args
         sinks = torch.zeros(q.shape[1], device=q.device)
@@ -493,6 +500,8 @@ def _unsupported_cases():
         page16,
         window,
         softcap,
+        zero_scale,
+        negative_scale,
         ragged_sinks,
         cu_seqlens_int64,
         float16,
@@ -512,7 +521,7 @@ def test_unsupported_falls_back_or_raises(mutate, route_spy):
     with pytest.raises(RuntimeError, match=match):
         _call(*args, backend="flydsl", **kw)
     assert route_spy == []
-    if match not in ("page size", "softcap"):
+    if match not in ("page size", "softcap", "softmax_scale"):
         # The other inputs are invalid for the call itself or need arguments
         # this test does not give Triton; only the decline is checked.
         return
