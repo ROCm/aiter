@@ -21,6 +21,7 @@ import aiter
 from aiter import dtypes, per_tensor_quant
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.asm.asm_utils import strip_csv_comments
+from aiter.ops.mha import _FLYDSL_AVAILABLE
 from aiter.test_common import (
     benchmark,
     checkAllclose,
@@ -2867,6 +2868,9 @@ def _env_var(name, value):
 @contextlib.contextmanager
 def _count_flydsl_batch_prefill():
     """Count the calls the FlyDSL gate serves; mha_batch_prefill_func looks it up per call."""
+    if not _FLYDSL_AVAILABLE:
+        yield [0]
+        return
     from aiter.ops.flydsl import fmha_kernels
 
     orig = fmha_kernels.flydsl_mha_batch_prefill
