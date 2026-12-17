@@ -41,15 +41,20 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
     @fx.struct
     class Scratch:
         values: fx.Array[fx.BFloat16, elements, 16]
-        valid: fx.Array[fx.Int32, 32 * waves, 16]
+
+    def validity_mask(live):
+        """Use a wave32 ballot because fx.gpu lacks a typed lane-mask reduction."""
+        return fx.Int32(fx.rocdl.ballot(T.i32, live))
 
     def gather(pool, pool_rows, indices, position, stop, tile, tile_base, wave):
         first_row = wave * 8
-        index = position + first_row + fx.thread_idx.x % 8
+        index = position + fx.thread_idx.x % 32
         row = indices[(index < stop).select(index, position)]
-        safe_row = ((row >= 0) & (row < pool_rows)).select(row, fx.Int32(0))
+        in_pool = (row >= 0) & (row < pool_rows)
+        live = (index < stop) & in_pool
+        safe_row = in_pool.select(row, fx.Int32(0))
         rows = [
-            fx.Int32(fx.gpu.shuffle_idx(safe_row, item, 32))
+            fx.Int32(fx.gpu.shuffle_idx(safe_row, first_row + item, 32))
             for item in range_constexpr(8)
         ]
         descriptor = make_tensor_gather_descriptor(
@@ -60,6 +65,7 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
             lds_byte_offset=fx.Index((tile_base + first_row * pitch) * 2),
         )
         tdm_ops.tensor_load_gather(descriptor)
+        return validity_mask(live)
 
     @flyc.kernel
     def sparse_mla_tile(
@@ -76,7 +82,6 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
         head = (fx.block_idx.y * waves + thread // 32) * 16 + lane % 16
         shared = fx.SharedAllocator().allocate(Scratch)
         tile = shared.values.peek().view(fx.make_layout(elements, 1))
-        flags = shared.valid.peek().view(fx.make_layout(32 * waves, 1))
         atom = fx.make_mma_atom(fx.rocdl.WMMA(16, 16, 32, fx.BFloat16, fx.Float32))
         base = (token * heads + head) * width + half * 8
         query_tiles = [_pair(query, base + step * 32) for step in range_constexpr(width // 32)]
@@ -101,31 +106,35 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
                 else:
                     stride = 32
                     start = (split == splits - 1).select(pointers[token], stop)
+            first_mask = fx.Int32(0)
             if fx.const_expr(pipeline):
                 fx.gpu.barrier()
                 if start < stop:
-                    gather(pool, pool_rows, indices, start, stop, tile, fx.Int32(0), thread // 32)
+                    first_mask = gather(pool, pool_rows, indices, start, stop, tile, fx.Int32(0), thread // 32)
+            results = results + [first_mask.ir_value()]
             for position, state in range(start, stop, fx.Int32(stride), init=results):
-                offset = fx.Int32(position) + lane
-                slot = indices[(offset < stop).select(offset, start)]
-                live = (offset < stop) & (slot >= 0) & (slot < pool_rows)
-                safe = live.select(slot, fx.Int32(0))
+                next_mask = fx.Int32(0)
                 fx.gpu.barrier()
-                flags[thread] = live.select(fx.Int32(1), fx.Int32(0))
                 tile_base = fx.Int32(0)
                 if fx.const_expr(pipeline):
+                    live_mask = fx.Int32(state[chunks + 2])
                     tile_base = ((fx.Int32(position) - start) // stride % 2) * tile_size
                     tdm_ops.tensor_wait(0)
                     following = fx.Int32(position) + stride
                     if following < stop:
-                        gather(pool, pool_rows, indices, following, stop, tile, tile_size - tile_base, thread // 32)
+                        next_mask = gather(pool, pool_rows, indices, following, stop, tile, tile_size - tile_base, thread // 32)
                     fx.gpu.barrier()
-                    if (offset >= stop) | (slot < 0) | (slot >= pool_rows):
+                    if ((live_mask >> lane) & 1) == 0:
                         for item in range_constexpr(width // (8 * waves)):
                             column = (item * waves + thread // 32) * 8
                             destination = fx.add_offset(fx.get_iter(tile), tile_base + lane * pitch + column)
                             destination.store(fx.Vector.filled(8, 0.0, fx.BFloat16))
                 else:
+                    offset = fx.Int32(position) + lane
+                    slot = indices[(offset < stop).select(offset, start)]
+                    live = (offset < stop) & (slot >= 0) & (slot < pool_rows)
+                    safe = live.select(slot, fx.Int32(0))
+                    live_mask = validity_mask(live)
                     for item in range_constexpr(width // (8 * waves)):
                         column = (item * waves + thread // 32) * 8
                         pointer = fx.add_offset(fx.get_iter(pool), fx.Int64(safe) * width + fx.Int64(column))
@@ -145,7 +154,7 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
                 for block in range_constexpr(2):
                     vector = scores[block].load()
                     for item in range_constexpr(8):
-                        valid = flags[thread // 32 * 32 + block * 16 + half * 8 + item] != 0
+                        valid = ((live_mask >> (block * 16 + half * 8 + item)) & 1) != 0
                         logit = valid.select(vector[item] * score_scale, fx.Float32(float('-inf')))
                         logits.append(logit)
                         peak = fx.maxnumf(peak, logit)
@@ -171,7 +180,8 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
                     accum = _registers(fx.Vector(state[chunk]) * factor, 8, fx.Float32)
                     fx.gemm(atom, accum, values, weights, accum)
                     updated.append(accum.load().ir_value())
-                results = yield updated + [peak.ir_value(), total.ir_value()]
+                results = yield updated + [peak.ir_value(), total.ir_value(), next_mask.ir_value()]
+            results = results[:chunks + 2]
         if fx.const_expr(splits == 1):
             inverse = fx.Float32(1.0) / fx.Float32(results[chunks + 1])
             for chunk in range_constexpr(chunks):
