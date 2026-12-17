@@ -2076,6 +2076,52 @@ def test_an_8bit_swiglu_clamp_ck_does_not_apply_is_declined(monkeypatch, quant):
 
 
 @pytest.mark.parametrize(
+    "quant", [QuantType.per_Tensor, QuantType.per_Token, QuantType.per_1x128]
+)
+def test_a_gfx942_fp8_swiglu_clamp_runs_on_the_whole_graph(monkeypatch, quant):
+    """The gfx942 FlyDSL whole graph applies the Swiglu clamps CK and ASM do not, also
+    with stage-1 routing weights: its default config for the token count (the prefill
+    pipeline for per_1x128, whose decode kernels run no Swiglu), where it runs the
+    shape."""
+    from moe_dispatch import arch_sim
+
+    from aiter.moev2.migration import a8w8_blockscale, a8w8_pt, a8w8_ptok
+
+    _patch_lookup(monkeypatch, lambda problem: None)
+    path = {QuantType.per_1x128: a8w8_blockscale, QuantType.per_Tensor: a8w8_pt}
+    fnuz = torch.float8_e4m3fnuz
+
+    def resolve(token, limit, model_dim=7168, doweight=False):
+        args = (token, model_dim, 256, 256, 8, dtypes.bf16, fnuz, fnuz, quant, True)
+        args += (ActivationType.Swiglu, doweight, 0, 0)
+        p = MoeProblem.from_legacy_key(
+            *args, arch=gfx, cu_num=cu_num, swiglu_limit=limit
+        )
+        return resolver.resolve(p, path.get(quant, a8w8_ptok).SEGMENTS)
+
+    prefill = "impl__flydsl_gfx942__64_128_128_True:default:0"
+    with arch_sim.simulated_arch("gfx942") as (gfx, cu_num):
+        for token, config in ((2, "16_16_16_False_True"), (64, "16_128_64_False")):
+            for limit in (3.0, math.inf):
+                res = resolve(token, limit)
+                assert [c.segment.name for c in res.plan.segments] == [
+                    "impl.whole_graph"
+                ]
+                kernel = res.plan.segments[0].params.kernel
+                if quant == QuantType.per_1x128:
+                    assert kernel == prefill, (token, limit)
+                else:
+                    assert kernel == f"impl__flydsl_gfx942__{config}:default:0"
+            assert resolve(token, 7.0).plan.structure()[0][2] == "ck.gemm1"
+        res = resolve(64, 3.0, doweight=True)
+        assert [c.segment.name for c in res.plan.segments] == ["impl.whole_graph"]
+        # Its kernels tile model_dim by 256.
+        res = resolve(64, 3.0, model_dim=2176)
+        assert res.plan is None
+        assert ": impl.whole_graph: no default params for " in res.declined
+
+
+@pytest.mark.parametrize(
     "change",
     [
         {"doweight": True},

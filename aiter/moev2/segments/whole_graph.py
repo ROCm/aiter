@@ -28,7 +28,7 @@ from aiter.fused_moe_registry import (
     resolve_fused_moe_impl,
 )
 from aiter.ops.flydsl.moe_common import GateMode
-from aiter.ops.moe_limits import caller_swiglu_limit
+from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT, caller_swiglu_limit
 
 from .. import hooks
 from ..dispatch import kernel_names
@@ -83,6 +83,22 @@ _FP8_QUANT_NAMES = {
 }
 
 
+def _gfx942_default_layout(p) -> bool:
+    """A gfx942 g1u1 call the default FlyDSL whole graph runs: preshuffled weights,
+    gate and up separated, bf16 input, and no bias, prequantized activations, scatter,
+    padding or EP."""
+    return (
+        p.arch == "gfx942"
+        and p.is_g1u1
+        and p.fully_shuffled
+        and p.gate_mode is GateMode.SEPARATED
+        and p.in_dtype in (None, dtypes.bf16)
+        and not p.features & {"bias1", "bias2", "act_scales", "scatter"}
+        and not (p.layout.hidden_pad or p.layout.intermediate_pad)
+        and not p.is_ep
+    )
+
+
 def flydsl_clamps_by_default(p) -> bool:
     """Legacy `get_2stage_cfgs` runs a gfx942 per-token FP8 SiLU it clamps, where CK's
     clamping stage 1 cannot (`inter_dim` not a multiple of 128, or activations other
@@ -90,21 +106,49 @@ def flydsl_clamps_by_default(p) -> bool:
     which clamps."""
     ck_clamps = p.shape.inter_dim % 128 == 0 and p.act_in.dtype == dtypes.fp8
     return (
-        p.arch == "gfx942"
+        _gfx942_default_layout(p)
         and p.activation.activation == ActivationType.Silu
         and p.activation.swiglu_limit is not None
         and not ck_clamps
         and p.quant_type == QuantType.per_Token
         and p.w1.dtype == dtypes.fp8
-        and p.is_g1u1
-        and p.fully_shuffled
-        and p.gate_mode is GateMode.SEPARATED
-        and p.in_dtype in (None, dtypes.bf16)
-        and not p.features
-        & {"doweight_stage1", "bias1", "bias2", "act_scales", "scatter"}
-        and not (p.layout.hidden_pad or p.layout.intermediate_pad)
-        and not p.is_ep
+        and "doweight_stage1" not in p.features
     )
+
+
+def flydsl_applies_swiglu(p) -> bool:
+    """A gfx942 FP8 Swiglu with a clamp other than the 7.0 CK and ASM build in (legacy
+    runs them at 7.0), which the FlyDSL whole graph applies: fnuz weights and
+    activations, per-token, per-tensor or per_1x128, bf16 output (with stage-1
+    routing weights too)."""
+    return (
+        _gfx942_default_layout(p)
+        and p.activation.kind == "swiglu"
+        and p.activation.swiglu_limit != SWIGLU_DEFAULT_LIMIT
+        and p.quant_type in _FP8_QUANT_NAMES
+        and {p.w1.dtype, p.w2.dtype, p.act_in.dtype} == {torch.float8_e4m3fnuz}
+        and p.out_dtype == dtypes.bf16
+    )
+
+
+def _decode_cannot_run(shape) -> bool:
+    """The decode and batch-1 kernels run up to 256 tokens, with `model_dim` a multiple
+    of 256 and `inter_dim` of 64, as their split-K and batch-1 kernels assert."""
+    return shape.m > 256 or shape.model_dim % 256 or shape.inter_dim % 64
+
+
+def _swiglu_config(p):
+    """The default config for `flydsl_applies_swiglu`: `fused_moe_gfx942.default_config`
+    (the prefill pipeline for per_1x128, whose decode and batch-1 kernels run no
+    Swiglu); None where it cannot run the shape."""
+    from aiter.ops.flydsl.fused_moe_gfx942 import Config, config_runs, default_config
+
+    s = p.shape
+    config = default_config(s.m, prefill=p.quant_type == QuantType.per_1x128)
+    if not Config.from_string(config).use_prefill and _decode_cannot_run(s):
+        return None
+    args = (s.m, s.model_dim, s.inter_dim, s.experts, s.topk, p.quant_type)
+    return config if config_runs(config, *args) else None
 
 
 def _flydsl_unsupported(p, gfx942_impl, gelu_row):
@@ -213,7 +257,8 @@ def gfx942_blockscale(p, row, logs, found):
 class WholeGraph(Segment):
     """A whole-graph implementation (`impl__<name>__<config>`): one segment for the
     whole chain, from the sort to the reduce. A tuned row names it; the ranking runs
-    legacy's default one for a clamped SiLU (`flydsl_clamps_by_default`)."""
+    legacy's default one for a clamped SiLU (`flydsl_clamps_by_default`), and for a
+    Swiglu clamp CK and ASM do not apply (`flydsl_applies_swiglu`)."""
 
     name = "impl.whole_graph"
     reach = "ranked"
@@ -320,9 +365,7 @@ class WholeGraph(Segment):
             config = Config.from_string(config_string)
             if any(config.unsupported_reason(q) is not None for q in problems):
                 continue
-            if not config.use_prefill and (
-                s.m > 256 or s.model_dim % 256 or s.inter_dim % 64 or block_scale_swiglu
-            ):
+            if not config.use_prefill and (_decode_cannot_run(s) or block_scale_swiglu):
                 continue
             name = make_fused_moe_impl_kernel_name("flydsl_gfx942", config_string)
             out.append(Params(kernel=name, block_m=config.BLOCK_M))
@@ -330,13 +373,19 @@ class WholeGraph(Segment):
 
     def default_params(self, p):
         """The FlyDSL whole graph of `fused_moe_gfx942.default_config` for the call's
-        token count where legacy runs it (`flydsl_clamps_by_default`); None elsewhere.
-        """
-        if not flydsl_clamps_by_default(p):
-            return None
+        token count where legacy runs it (`flydsl_clamps_by_default`), or where it
+        applies a Swiglu clamp CK and ASM do not (`flydsl_applies_swiglu`, if it runs
+        the shape); None elsewhere."""
         from aiter.ops.flydsl.fused_moe_gfx942 import Config, default_config
 
-        config = default_config(p.shape.m)
+        if flydsl_clamps_by_default(p):
+            config = default_config(p.shape.m)
+        elif flydsl_applies_swiglu(p):
+            config = _swiglu_config(p)
+        else:
+            config = None
+        if config is None:
+            return None
         name = make_fused_moe_impl_kernel_name("flydsl_gfx942", config)
         return Params(
             kernel=name,

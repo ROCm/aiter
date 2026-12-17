@@ -87,7 +87,7 @@ RANKING = (
     # entry (run_1stage stays False), and fp8 weights with an empty kernelName1 take
     # the CK branch (`not kernelName1 and q_dtype_w in [..., fp8]`). A Swiglu clamp
     # other than 7.0, which CK and ASM do not apply (legacy runs them at 7.0), goes to
-    # the gfx942 whole graph, which has no default params for it yet.
+    # the whole graph, which applies it on gfx942 (`flydsl_applies_swiglu`).
     Entry(
         "fp8_per_tensor",
         match(quant_type=QuantType.per_Tensor, w1_dtype=FP8),

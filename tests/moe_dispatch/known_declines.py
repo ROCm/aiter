@@ -245,9 +245,10 @@ KNOWN = (
         r"(^no feasible plan$|: impl\.whole_graph: no default params)",
         _swiglu_clamp_not_7,
         "CK and ASM apply Swiglu at 7.0 only, and legacy runs them for any limit (a "
-        "legacy bug). No untuned kernel applies another clamp, but on gfx942 the FlyDSL "
-        "whole graph, which the ranking lists for it, does for FP8 weights (per-token "
-        "and per-tensor, and per_1x128 on its prefill configs): a port",
+        "legacy bug). The FlyDSL whole graph the ranking lists for it applies another "
+        "clamp on gfx942 only, for fnuz weights and activations in its layouts and the "
+        "shapes its default config runs (`whole_graph.flydsl_applies_swiglu`); no "
+        "untuned kernel does elsewhere",
     ),
     Known(
         "a16w4 interleaved gate/up on FlyDSL rows (5.8)",
