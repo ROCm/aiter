@@ -121,7 +121,9 @@ def _sorted_list(x_buf, bias_buf, scores, row, x_stride, lane, experts):
 def _select_wave32(x_buf, bias_buf, scores, row, x_stride, lane, scale, renorm):
     """Merge two adjacent virtual lanes per physical lane for 384 experts."""
     left, left_ids = _sorted_list(x_buf, bias_buf, scores, row, x_stride, lane * 2, 384)
-    right, right_ids = _sorted_list(x_buf, bias_buf, scores, row, x_stride, lane * 2 + 1, 384)
+    right, right_ids = _sorted_list(
+        x_buf, bias_buf, scores, row, x_stride, lane * 2 + 1, 384
+    )
     selected = Int32(0)
     for rank in range_constexpr(6):
         use_right = right[0] > left[0]
@@ -215,7 +217,12 @@ def _flush_fp32_denormals():
 
 @cache
 def build_sqrtsoftplus_topk_module(
-    experts: int, topk: int, has_valid: bool, renorm: bool, wave32: bool = False
+    experts: int,
+    topk: int,
+    has_valid: bool,
+    renorm: bool,
+    wave32: bool = False,
+    waves_per_block: int = 1,
 ):
     """The launcher of one configuration. Arguments: gating (bf16 [rows, experts],
     row stride ``x_stride``), bias (fp32 [experts]), weights (fp32) and ids (int32),
@@ -226,11 +233,14 @@ def build_sqrtsoftplus_topk_module(
 
     if wave32 and (experts, topk) != (384, 6):
         raise ValueError("wave32 requires 384 experts and top-6")
-    threads = 32 if wave32 else WAVE
+    if waves_per_block != 1 and not wave32:
+        raise ValueError("grouped rows require wave32")
+    wave = 32 if wave32 else WAVE
+    threads = wave * waves_per_block
 
     @fx.struct
     class RawScores:
-        scores: fx.Array[Float32, experts, 16]
+        scores: fx.Array[Float32, experts * waves_per_block, 16]
 
     name = "sqrtsoftplus_topk_" + kernel_signature(
         e=experts,
@@ -250,23 +260,25 @@ def build_sqrtsoftplus_topk_module(
         x_stride: Int32,
         out_stride: Int32,
         scale: Float32,
+        rows: Int32,
     ):
         _flush_fp32_denormals()
         scores = (
             fx.SharedAllocator()
             .allocate(RawScores)
             .scores.peek()
-            .view(fx.make_layout(experts, 1))
+            .view(fx.make_layout((waves_per_block, experts), (experts, 1)))
         )
+        scores = fx.slice(scores, (fx.thread_idx.x // wave, None))
         x_buf = ptr_buf_tensor(x, elem=fx.BFloat16)
         bias_buf = ptr_buf_tensor(bias, elem=Float32)
         w_buf = ptr_buf_tensor(out_w, elem=Float32)
         i_buf = ptr_buf_tensor(out_i, elem=Int32)
-        lane = fx.thread_idx.x
-        row = fx.block_idx.x
-        live = row >= 0
+        lane = fx.thread_idx.x % wave
+        row = fx.block_idx.x * waves_per_block + fx.thread_idx.x // wave
+        live = row < rows
         if const_expr(has_valid):
-            live = row < ptr_buf_tensor(nvr, elem=Int32)[0]
+            live = live & (row < ptr_buf_tensor(nvr, elem=Int32)[0])
         out_at = row * out_stride + lane
         if live:
             if const_expr(wave32):
@@ -275,13 +287,22 @@ def build_sqrtsoftplus_topk_module(
                 )
             else:
                 ow, oi, factor = _select(
-                    x_buf, bias_buf, scores, row, x_stride, lane, experts, topk, scale, renorm
+                    x_buf,
+                    bias_buf,
+                    scores,
+                    row,
+                    x_stride,
+                    lane,
+                    experts,
+                    topk,
+                    scale,
+                    renorm,
                 )
-            if lane < topk:
+            if (lane < topk) & (row < rows):
                 w_buf[out_at] = ow * factor
                 i_buf[out_at] = oi
         else:
-            if lane < topk:
+            if (lane < topk) & (row < rows):
                 w_buf[out_at] = Float32(0.0)
                 i_buf[out_at] = Int32(-1)
 
@@ -299,8 +320,12 @@ def build_sqrtsoftplus_topk_module(
         stream: fx.Stream,
     ):
         sqrtsoftplus_topk_kernel(
-            x, bias, out_w, out_i, nvr, x_stride, out_stride, scale
-        ).launch(grid=(rows, 1, 1), block=(threads, 1, 1), stream=stream)
+            x, bias, out_w, out_i, nvr, x_stride, out_stride, scale, rows
+        ).launch(
+            grid=((rows + waves_per_block - 1) // waves_per_block, 1, 1),
+            block=(threads, 1, 1),
+            stream=stream,
+        )
 
     launch.func.__name__ = f"launch_{name}"
     return launch

@@ -9,6 +9,7 @@ takes 2.4 instead of 2.9 us (384 / 6) and 2.0 instead of 2.5 us (128 / 3) at
 8..256 rows, and is also faster up to 16384 rows."""
 
 import os
+from functools import lru_cache
 
 import torch
 
@@ -93,6 +94,23 @@ def sqrtsoftplus_topk_supported(
     )
 
 
+@lru_cache(maxsize=1024)
+def _router_launcher(device, experts, topk, rows, has_valid, renorm):
+    # Cache only metadata and the per-device launcher, never tensors or scratch.
+    wave32 = get_gfx_runtime() == "gfx1250"
+    launcher = build_sqrtsoftplus_topk_module(
+        experts,
+        topk,
+        has_valid,
+        renorm,
+        wave32=wave32,
+        waves_per_block=(
+            4 if wave32 and (experts, topk) == (384, 6) and rows >= 256 else 1
+        ),
+    )
+    return _launcher_on(launcher, device)
+
+
 def sqrtsoftplus_topk(
     topk_weights: torch.Tensor,
     topk_indices: torch.Tensor,
@@ -122,14 +140,11 @@ def sqrtsoftplus_topk(
         return
     rows, experts = gating_output.shape
     topk = topk_indices.shape[1]
-    launcher = build_sqrtsoftplus_topk_module(
-        experts, topk, num_valid_rows is not None, bool(need_renorm),
-        wave32=get_gfx_runtime() == "gfx1250",
+    exe = _router_launcher(
+        device, experts, topk, rows, num_valid_rows is not None, bool(need_renorm)
     )
     # Unread without a count; any device tensor stands in for the argument.
     nvr = num_valid_rows if num_valid_rows is not None else correction_bias
-    # One launcher a GPU: a FlyDSL build is loaded on the GPU that first ran it.
-    exe = _launcher_on(launcher, device)
     _run_compiled(
         exe,
         gating_output.data_ptr(),
