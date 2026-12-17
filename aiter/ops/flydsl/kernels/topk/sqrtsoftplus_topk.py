@@ -118,11 +118,13 @@ def _select(x_buf, bias_buf, scores, row, x_stride, lane, experts, topk, scale, 
         vals[p], vals[q] = swap.select(vals[q], vals[p]), swap.select(vals[p], vals[q])
         ids[p], ids[q] = swap.select(ids[q], ids[p]), swap.select(ids[p], ids[q])
     # A lane can run out only when it holds fewer experts than are selected (the draft:
-    # 2 a lane, top-3). The HIP kernel then offers (-inf, id 0) for it, and a round such
-    # an offer wins takes its weight from lane 0's head only if that head IS expert 0,
-    # else 0.0 (`i_won ? orig[cursor] : 0`, read at lane `id & 63`). Reachable when a
-    # row has fewer than top-k experts above -inf (NaN logits). Not emitted where no
-    # lane can run out.
+    # 2 a lane, top-3). An exhausted lane then bids NaN, the HIP kernel's TAKEN: every
+    # v_max_f32 of the DPP max is IEEE maxNum and drops it, so the bid loses to every
+    # real one, -inf included, and a row with fewer than top-k valid experts (NaN
+    # logits) still gets distinct ids -- a repeated id is not inert even at weight 0,
+    # the fused MoE kernels queue every pair. Only a round every lane bids NaN in
+    # falls back to lane 0 (ballot 0), which offers id 0 at weight 0 (`genuine`
+    # below). Not emitted where no lane can run out.
     can_run_out = topk > per_lane
     cursor = Int32(0)
     oi = Int32(0)
@@ -149,7 +151,8 @@ def _select(x_buf, bias_buf, scores, row, x_stride, lane, experts, topk, scale, 
         for j in range_constexpr(per_lane - 1):
             vals[j] = won.select(vals[j + 1], vals[j])
             ids[j] = won.select(ids[j + 1], ids[j])
-        vals[per_lane - 1] = won.select(Float32(float("-inf")), vals[per_lane - 1])
+        # The head an exhausted queue bids from here on: NaN, below every real bid.
+        vals[per_lane - 1] = won.select(Float32(float("nan")), vals[per_lane - 1])
         ids[per_lane - 1] = won.select(Int32(0), ids[per_lane - 1])
         oi = _writelane(wi, k, oi)
     # the winners' unbiased scores (lanes >= topk hold id 0: a harmless read)
