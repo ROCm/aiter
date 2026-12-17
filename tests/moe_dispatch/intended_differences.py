@@ -31,8 +31,33 @@ def _silu_clamp(problem, limit):
     )
 
 
-def _swiglu_limit_set(problem, limit):
-    return problem.activation.kind == "swiglu" and limit is not None
+def _swiglu_limit_rerouted(problem, limit):
+    from aiter.fused_moe import _can_reroute_bf16_to_a16wmix
+
+    if problem.activation.kind != "swiglu":
+        return False
+    features, layout = problem.features, problem.layout
+    return _can_reroute_bf16_to_a16wmix(
+        gfx=problem.arch,
+        model_dim=problem.shape.model_dim,
+        inter_dim=problem.shape.inter_dim,
+        dtype=problem.out_dtype,
+        q_dtype_a=problem.act_in.dtype,
+        q_dtype_w=problem.w1.dtype,
+        q_type=problem.quant_type,
+        activation=problem.activation.activation,
+        is_shuffled=problem.fully_shuffled,
+        use_g1u1=layout.g1u1,
+        doweight_stage1="doweight_stage1" in features,
+        swiglu_limit=limit,
+        has_stage1_bias="bias1" in features,
+        hidden_pad=layout.hidden_pad,
+        intermediate_pad=layout.intermediate_pad,
+    )
+
+
+def _swiglu_limit_zero(problem, limit):
+    return problem.activation.kind == "swiglu" and limit == 0
 
 
 def _ignored_limit(problem, limit):
@@ -51,11 +76,18 @@ KNOWN = (
         "reroute's log lines) are not ported",
     ),
     Intended(
-        "a Swiglu limit the caller sets (5.157)",
-        _swiglu_limit_set,
-        "None and 0 are its 7.0 and inf is no clamp (`moe_limits.activation_clamp`), "
-        "so 0 and 7.0 run as None does; legacy reads the value: a finite one reroutes "
-        "bf16 to FlyDSL (7.0 too), 0 discards a FLAT ASM row, inf runs the kernels' 7.0",
+        "a Swiglu limit legacy reroutes bf16 for (5.157)",
+        _swiglu_limit_rerouted,
+        "None and 0 are its 7.0 (`moe_limits.activation_clamp`), so 7.0 runs as None "
+        "does, on CK, which applies it; legacy reads the value: a finite one reroutes "
+        "bf16 to the a16wmix FlyDSL kernels (`_can_reroute_bf16_to_a16wmix`, 7.0 too). "
+        "Any other Swiglu limit but 0 dispatches as legacy does",
+    ),
+    Intended(
+        "a Swiglu limit of 0 (5.157)",
+        _swiglu_limit_zero,
+        "it is the 7.0 (`moe_limits.activation_clamp`) the SwiGLU OAI FLAT ASM kernel "
+        "clamps at; legacy discards that tuned 1-stage row as an unsupported limit",
     ),
     Intended(
         "a limit on another activation or a g1u0 call (5.157)",

@@ -871,12 +871,18 @@ def _unrepeatable_stage1(launch):
 def _same_flydsl_limit(launch, where, x, y, call):
     """Whether `x` and `y`, the `swiglu_limit` of FlyDSL or MXMOE stage-1 `launch`, are
     one bound to its kernels (`runtime_swiglu_limit`: Swiglu's None is 7.0; None, 0 and
-    inf are no SiLU clamp)."""
+    inf are no SiLU clamp), or of a whole-graph `launch`'s request, one clamp
+    (`moe_limits.activation_clamp`)."""
     from aiter import ActivationType
+    from aiter.fused_moe_registry import FusedMoeRequest
     from aiter.moev2.segments.flydsl import _flydsl_stage1_wrapper
     from aiter.moev2.segments.mxmoe import _mxfp4_a4w4_stage1_fw
     from aiter.ops.flydsl.moe_kernels import runtime_swiglu_limit
+    from aiter.ops.moe_limits import activation_clamp
 
+    if where == "0.swiglu_limit" and isinstance(launch.args[0], FusedMoeRequest):
+        activation = launch.args[0].activation
+        return activation_clamp(activation, x) == activation_clamp(activation, y)
     if where != "swiglu_limit" or launch.func not in (
         _flydsl_stage1_wrapper,
         _mxfp4_a4w4_stage1_fw,

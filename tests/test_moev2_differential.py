@@ -141,6 +141,86 @@ def test_whole_graph_recording_matches_legacy(monkeypatch):
     assert not compare_launches(legacy, v2, call, out, out)
 
 
+@pytest.mark.parametrize(
+    "activation, limit",
+    [("Swiglu", limit) for limit in (None, 0.0, 7.0, 5.0, float("inf"))]
+    + [("Silu", limit) for limit in (None, 0.0, 5.0, float("inf"))],
+)
+def test_a_whole_graph_request_keeps_the_compiles_legacy_builds(
+    monkeypatch, activation, limit
+):
+    """v2 hands its kernels a Swiglu's 7.0 for the caller's None, but the gfx942 whole
+    graph keys its compiles on the value and AOT prebuilds None: the request carries
+    the caller's compile key (None for an explicit 7.0, the same clamp), and the
+    launch comparison reads its limit as the clamp."""
+    import dataclasses
+
+    import torch
+    from moe_dispatch.differential import compare_launches
+
+    import aiter.fused_moe_registry as registry
+    from aiter import ActivationType
+    from aiter.moev2 import hooks
+    from aiter.moev2.segments.whole_graph import WholeGraph
+    from aiter.ops.flydsl.fused_moe_gfx942 import _kernel_swiglu_limit
+    from aiter.ops.moe_limits import kernel_swiglu_limit
+
+    activation = getattr(ActivationType, activation)
+    monkeypatch.setitem(
+        registry._IMPLEMENTATIONS,
+        "differential_test",
+        lambda request, config: request.hidden_states,
+    )
+    impl = registry.resolve_fused_moe_impl(
+        registry.make_fused_moe_impl_kernel_name("differential_test", "unit_config")
+    )
+
+    class Call(dict):
+        quant_type = gate_mode = None
+        dtype = torch.bfloat16
+
+        def __missing__(self, key):
+            return None
+
+    call = Call(
+        hidden_states=torch.ones(1, 2),
+        w1=torch.ones(1, 4, 2),
+        w2=torch.ones(1, 2, 2),
+        topk_weight=torch.ones(1, 1),
+        topk_ids=torch.zeros(1, 1, dtype=torch.int32),
+        swiglu_limit=kernel_swiglu_limit(activation, limit),
+    )
+    call.activation = activation
+    run = SimpleNamespace(
+        c=call,
+        metadata=SimpleNamespace(full_impl=impl, ksplit=0),
+        token_num=1,
+        block_size_M=None,
+        q_dtype_a=None,
+        values={},
+    )
+    with hooks.set_kernel_bench_callable() as v2:
+        WholeGraph().execute(run, None)
+    request = v2[0][1].args[1]
+    act = activation.name.lower()
+    want = None if activation == ActivationType.Swiglu and limit == 7.0 else limit
+    assert _kernel_swiglu_limit(act, request.swiglu_limit) == _kernel_swiglu_limit(
+        act, want
+    )
+    legacy_request = dataclasses.replace(
+        request,
+        swiglu_limit=limit,
+        **{
+            f.name: getattr(request, f.name).clone()
+            for f in dataclasses.fields(request)
+            if isinstance(getattr(request, f.name), torch.Tensor)
+        },
+    )
+    legacy = [("whole_graph", partial(impl, legacy_request))]
+    out = torch.empty(1, 2)
+    assert not compare_launches(legacy, v2, call, out, out)
+
+
 def test_whole_graph_gpu_case_only_runs_on_its_tuned_architecture():
     from moe_dispatch import gpu_differential
 
@@ -1010,6 +1090,30 @@ def test_a_reference_case_rejects_an_output_its_quantization_does_not_explain():
     )
 
 
+def test_only_legacys_reroute_waives_a_swiglu_limit_of_7():
+    """v2 dispatches a Swiglu limit of 7.0 as None: a difference from legacy is
+    intended only where legacy reads the value, its bf16 a16wmix reroute."""
+    from moe_dispatch import arch_sim, intended_differences
+
+    from aiter import ActivationType, QuantType, dtypes
+    from aiter.moev2.problem import MoeProblem
+
+    def find(q_dtype, quant_type, gfx, cu_num):
+        args = (64, 2048, 256, 8, 2, dtypes.bf16, q_dtype, q_dtype, quant_type, True)
+        args += (ActivationType.Swiglu, False, 0, 0)
+        p = MoeProblem.from_legacy_key(
+            *args, is_shuffled=True, swiglu_limit=7.0, arch=gfx, cu_num=cu_num
+        )
+        entry = intended_differences.find(p, 7.0)
+        return entry and entry.name
+
+    with arch_sim.simulated_arch("gfx950") as (gfx, cu_num):
+        assert find(dtypes.bf16, QuantType.No, gfx, cu_num) == (
+            "a Swiglu limit legacy reroutes bf16 for (5.157)"
+        )
+        assert find(dtypes.fp8, QuantType.per_Token, gfx, cu_num) is None
+
+
 def test_a_v2_exception_is_no_intended_difference():
     """An intended difference waives a claimed key's plan and log changes, not a v2
     exception where legacy builds a plan."""
@@ -1022,9 +1126,10 @@ def test_a_v2_exception_is_no_intended_difference():
     )
     assert proc.returncode == 0, proc.stderr[-3000:]
     outcomes, problems, _, intended = json.loads(proc.stdout.splitlines()[-1])
-    assert outcomes["claimed"]
+    claimed = [label for label in outcomes["claimed"] if not label.endswith("|fhmoe")]
+    assert claimed
     raised = [p for p in problems if "RuntimeError: broken dispatcher" in p]
-    assert len(raised) == len(outcomes["claimed"]), problems
+    assert len(raised) == len(claimed), problems
     assert not intended
 
 

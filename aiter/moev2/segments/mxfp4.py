@@ -530,9 +530,9 @@ def _a16wi4_default_kernels(p) -> DefaultKernels:
 
 def _a16w16_default_kernels(p) -> DefaultKernels | None:
     """The untuned a16w16 FlyDSL kernels (legacy's a16wmix fallback): one tile per token
-    tier, no split-K, warned on every lookup. Only for bf16 SiLU or Swiglu on
-    preshuffled weights of 128-multiple dimensions, without padding, doweight_stage1 or
-    bias; None elsewhere."""
+    tier, no split-K, warned on every lookup. Only for bf16 SiLU or Swiglu on w1 and
+    w2 both preshuffled, of 128-multiple dimensions, without padding, doweight_stage1
+    or bias; None elsewhere."""
     from aiter.ops.flydsl.moe_kernels import flydsl_kernel_name
 
     s = p.shape
@@ -540,7 +540,7 @@ def _a16w16_default_kernels(p) -> DefaultKernels | None:
         p.out_dtype == p.act_in.dtype == p.w1.dtype == dtypes.bf16
         and p.activation.activation in (ActivationType.Silu, ActivationType.Swiglu)
         and p.layout.g1u1
-        and p.any_shuffled
+        and p.fully_shuffled
         and not p.features & {"doweight_stage1", "bias1", "bias2"}
         and not (p.layout.hidden_pad or p.layout.intermediate_pad)
         and s.model_dim % 128 == 0
@@ -1007,8 +1007,9 @@ class _FlydslStage1(Stage1):
             f"cannot run {p.activation.kind} {runs} (split-K); using default heuristics"
         )
 
-    def launched_out_dtype(self, p, row):
+    def launched_out_dtype(self, p, row) -> str | None:
         """The output dtype tuned `row`'s stage 1 is launched with; None: its name's."""
+        return None
 
     def row_params(self, p, row):
         return {"tuned": True}

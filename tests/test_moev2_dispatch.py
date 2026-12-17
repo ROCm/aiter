@@ -1938,6 +1938,31 @@ def test_a_gfx950_bf16_flydsl_row_runs_on_the_flydsl_segments():
         assert res.metadata.block_m == ref.block_m
 
 
+def test_a_bf16_clamp_on_partly_shuffled_weights_has_no_flydsl_default():
+    """The a16w16 FlyDSL kernels read w1 and w2 both preshuffled, and neither launch
+    shuffles one left row-major: a clamp CK does not apply, on weights only partly
+    shuffled, is declined (legacy's a16wmix reroute also needs both)."""
+    from moe_dispatch import arch_sim
+
+    from aiter.moev2.migration import a16w16
+
+    args = (64, 2048, 256, 8, 2, dtypes.bf16, dtypes.bf16, dtypes.bf16, QuantType.No)
+    args += (True, ActivationType.Silu, False, 0, 0)
+    with arch_sim.simulated_arch("gfx950") as (gfx, cu_num):
+        for mixed in (False, True):
+            kwargs = {"is_shuffled": True, "swiglu_limit": 3.0}
+            if mixed:
+                kwargs["opus_weights_shuffled"] = False
+            p = MoeProblem.from_legacy_key(*args, **kwargs, arch=gfx, cu_num=cu_num)
+            assert p.any_shuffled and p.fully_shuffled is not mixed
+            res = resolver.resolve(p, a16w16.SEGMENTS)
+            if not mixed:
+                assert res.plan.structure()[0][2] == "flydsl.gemm1"
+                continue
+            assert res.plan is None
+            assert "flydsl.gemm1, flydsl.gemm2: no default params for " in res.declined
+
+
 @pytest.mark.parametrize("activation", [ActivationType.Silu, ActivationType.Swiglu])
 def test_a_bf16_clamp_ck_does_not_apply_runs_on_flydsl(activation):
     """CK applies Swiglu's built-in 7.0 and no SiLU clamp, so a bf16 SiLU clamp or

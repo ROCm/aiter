@@ -28,6 +28,7 @@ from aiter.fused_moe_registry import (
     resolve_fused_moe_impl,
 )
 from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.moe_limits import caller_swiglu_limit
 
 from .. import hooks
 from ..dispatch import kernel_names
@@ -340,7 +341,9 @@ class WholeGraph(Segment):
             intermediate_pad=c["intermediate_pad"],
             bias1=c["bias1"],
             bias2=c["bias2"],
-            swiglu_limit=c["swiglu_limit"],
+            # gfx942 keys its compiles on the value: AOT prebuilds a Swiglu's None,
+            # not the 7.0 it means.
+            swiglu_limit=caller_swiglu_limit(c.activation, c["swiglu_limit"]),
             beta=c["beta"],
             linear_beta=c["linear_beta"],
             gate_mode=c.gate_mode,
