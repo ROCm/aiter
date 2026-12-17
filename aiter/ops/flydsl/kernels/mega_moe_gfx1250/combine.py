@@ -126,12 +126,19 @@ def _make_combine_fused_sync(
 # a block. A wave covers 256 contiguous elements of one slot row per load.
 DIRECT_ELEMS_PER_LANE = 8
 DIRECT_BLOCK_THREADS = 512
+DIRECT_SMALL_THREADS = 64
 
 
-def combine_direct_reduce_blocks(hidden_dim, token_count):
+def combine_direct_reduce_threads(hidden_dim, token_count):
+    """Spread small reductions across more workgroups to reduce decode latency."""
+    lanes = token_count * (hidden_dim // DIRECT_ELEMS_PER_LANE)
+    return DIRECT_SMALL_THREADS if lanes <= 81920 else DIRECT_BLOCK_THREADS
+
+
+def combine_direct_reduce_blocks(hidden_dim, token_count, threads=DIRECT_BLOCK_THREADS):
     """Grid of ``_make_combine_direct_reduce`` for ``token_count`` tokens (>= 1)."""
     lanes = max(int(token_count), 1) * (hidden_dim // DIRECT_ELEMS_PER_LANE)
-    return (lanes + DIRECT_BLOCK_THREADS - 1) // DIRECT_BLOCK_THREADS
+    return (lanes + threads - 1) // threads
 
 
 def _make_combine_direct_reduce(
@@ -140,6 +147,7 @@ def _make_combine_direct_reduce(
     hidden_dim,
     slot_stride_nbytes,
     add_shared=False,
+    block_threads=DIRECT_BLOCK_THREADS,
 ):
     """Stage B for the bf16 wire without the LDS round trip.
 
@@ -158,7 +166,7 @@ def _make_combine_direct_reduce(
     """
     topk = experts_per_token
     EPL = DIRECT_ELEMS_PER_LANE
-    lanes = DIRECT_BLOCK_THREADS
+    lanes = block_threads
     lanes_per_tok = hidden_dim // EPL
     if hidden_dim % EPL:
         raise ValueError(f"hidden_dim must be a multiple of {EPL}")
@@ -238,6 +246,10 @@ def _make_combine_direct_reduce(
             stream=stream,
         )
 
+    run.compile_hints["llvm_options"] = {
+        "amdgpu-kernarg-preload": True,
+        "amdgpu-kernarg-preload-count": 8,
+    }
     return run
 
 
