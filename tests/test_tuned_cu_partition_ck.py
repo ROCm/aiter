@@ -111,12 +111,13 @@ def test_ck_gemm_lookup(device, tmp_path, gpu, m, n, expected):
 
 def test_ck_gemm_lookup_for_another_cu_count_is_exact(device, tmp_path):
     """An explicit cu_num of another GPU does not use this partition's rows."""
-    device(MI300X_DPX)
+    gfx, _ = device(MI300X_DPX)
     tuned_file = write_csv(tmp_path, CK_ROWS)
     gemm_op_a8w8.get_CKGEMM_config.cache_clear()
-    assert (
-        gemm_op_a8w8.get_CKGEMM_config(128, 4096, 4096, tuned_file, cu_num=76) is None
+    config = gemm_op_a8w8.get_CKGEMM_config(
+        128, 4096, 4096, tuned_file, gfx=gfx, cu_num=76
     )
+    assert config is None
 
 
 @pytest.mark.parametrize("device_index, expected", [(1, "full_chip"), (0, None)])
