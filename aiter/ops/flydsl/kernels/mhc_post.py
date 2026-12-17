@@ -11,6 +11,7 @@ from flydsl.expr.typing import T
 @cache
 def build_post(mode: str, device: int, width: int, streams: int, wide: bool = False):
     """Specialize for the output layout and keep compiled handles device-local."""
+    vector_rne = mode == "post" and streams == 4 and width == 5120 and not wide
     vector_width = 16 if wide else 8
     tile_width = vector_width * 32
 
@@ -22,6 +23,17 @@ def build_post(mode: str, device: int, width: int, streams: int, wide: bool = Fa
         row = fx.block_idx.x
         column = fx.block_idx.y * tile_width + fx.thread_idx.x * vector_width
         vector_type = T.vec(vector_width, T.bf16)
+        post_values = []
+        combination_values = []
+        if const_expr(vector_rne):
+            # Read the token's coefficients before the output stores.
+            for dest in range_constexpr(streams):
+                post_values.append(post[row, dest])
+            for source in range_constexpr(streams):
+                source_values = []
+                for dest in range_constexpr(streams):
+                    source_values.append(combination[row, source, dest])
+                combination_values.append(source_values)
         value = fx.add_offset(fx.get_iter(hidden), row * width + column).load(vector_type)
         inputs = []
         for source in range_constexpr(streams):
@@ -29,16 +41,27 @@ def build_post(mode: str, device: int, width: int, streams: int, wide: bool = Fa
             vector = fx.add_offset(fx.get_iter(residual), offset).load(vector_type)
             inputs.append(vector.to(fx.Float32))
         for dest in range_constexpr(streams):
-            first = inputs[0] * combination[row, 0, dest]
-            factor = fx.Vector.filled(vector_width, post[row, dest], fx.Float32)
+            if const_expr(vector_rne):
+                first = inputs[0] * combination_values[0][dest]
+                factor = fx.Vector.filled(vector_width, post_values[dest], fx.Float32)
+            else:
+                first = inputs[0] * combination[row, 0, dest]
+                factor = fx.Vector.filled(vector_width, post[row, dest], fx.Float32)
             mixed = fx.fma(value.to(fx.Float32), factor, first)
             for source in range_constexpr(1, streams):
-                factor = fx.Vector.filled(vector_width, combination[row, source, dest], fx.Float32)
+                if const_expr(vector_rne):
+                    factor = fx.Vector.filled(vector_width, combination_values[source][dest], fx.Float32)
+                else:
+                    factor = fx.Vector.filled(vector_width, combination[row, source, dest], fx.Float32)
                 mixed = fx.fma(inputs[source], factor, mixed)
             offset = (row * streams + dest) * width + column
             target = fx.add_offset(fx.get_iter(output), offset)
             if const_expr(wide):
                 target.store(mixed.to(fx.BFloat16))
+            elif const_expr(vector_rne):
+                bits = mixed.bitcast(fx.Int32)
+                even = (bits + 0x7FFF + ((bits >> 16) & 1)) & -65536
+                target.store(even.bitcast(fx.Float32).to(fx.BFloat16))
             else:
                 rounded = []
                 for item in range_constexpr(8):
