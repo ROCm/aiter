@@ -1258,14 +1258,14 @@ def pa_decode_bf16_asm(
 # pa_decode_bf16, kv_layout="head_major" (gfx1250): decode (mtp=0, q_len 1) and
 # speculative verify (mtp=7, q_len 8) on a page-256 KV cache with contiguous KV heads,
 # optionally fusing out = head_RMSNorm(o) * sigmoid(gate) into the output stores.
-# Kernels: csv rows with head_major 1, selected by knl_name.
+# Kernels: csv rows with head_major 1, selected by variant.
 #   * Full attention: persistent kernels (main / q8 / h2) on metadata that gives each
 #     workgroup a list of work items (one request, all KV heads, a range of 64-token
 #     chunks); split requests are merged in the same launch. Metadata is built on the
 #     GPU (graph-capturable, once per step) or on the host (reference; the only one
 #     for the Hkv 2 pair-aware schedule). Cluster launch of 16 workgroups unless the
 #     stream is CU-masked or AITER_PA_DECODE_BF16_CLUSTER=0.
-#   * Sliding-window verify (window_left >= 0, no metadata): swa_rs / swa_rv / swa_plain.
+#   * Sliding-window verify (window_left >= 0, no metadata): swa_plain / swa_rs / swa_rv / swa_q4.
 # Wait mode assumes every workgroup is resident; if other streams hold CUs a merger
 # gives up after `timeout_us` and the group's completion merges instead (counted in
 # the status words; check=True / AITER_PA_DECODE_BF16_CHECK=1 warns).
@@ -1304,18 +1304,6 @@ _PA_HM_INFO_DROPPED = 18  # dropped requests; [19]: the first dropped request (-
 # KV cache [pages, 2, kv_heads, 16384]: one KV head's K (or V) block of a page
 _PA_HM_PAGE = 256
 _PA_HM_HEAD_BYTES = _PA_HM_PAGE * 64
-# Sliding-window objects plain / row split / row split 256 VGPRs / four-way row split
-# (pa_decode_bf16_hm_swa_asm's codes 0 / 1 / 2 / 3) by csv knl_name (kernelName of
-# pa_decode_bf16_asm, pa_decode_bf16_swa_kernel).
-_PA_HM_SWA_KERNELS = tuple(
-    f"_ZN5aiter{len(stem)}{stem}E"
-    for stem in (
-        "pa_fp8_pertensorFp8_gqa8_blk256_hm_1tg_8w_qlen8_msk1_swa",
-        "pa_fp8_pertensorFp8_gqa8_blk256_hm_2tg_8w_qlen8_msk1_swa",
-        "pa_fp8_pertensorFp8_gqa8_blk256_hm_2tg_8w_qlen8_msk1_swa_v256",
-        "pa_fp8_pertensorFp8_gqa8_blk256_hm_4tg_8w_qlen8_msk1_swa",
-    )
-)
 _PA_HM_Q8_SLOTS = 6  # q8 ring slots (the validated value)
 _PA_HM_RECORD_DWORDS = 16  # q8 first-item record per grid worker (kernarg 0x78)
 _PA_HM_INFO_WORDS = 32  # info words at the end of the metadata buffer
@@ -2420,12 +2408,38 @@ def _pa_decode_bf16_head_major_layout(
     return False
 
 
+@_functools.cache
+def _pa_hm_swa_kernels() -> tuple[str, ...]:
+    """Names for explicit pins and queries, in C++ object-code order, not CSV row order."""
+    from ..jit.core import AITER_ASM_DIR
+    from .asm.asm_utils import load_asm_cfg_csv
+
+    path = _os.path.join(
+        AITER_ASM_DIR, "gfx1250", "pa_decode_bf16", "pa_decode_bf16.csv"
+    )
+    rows = load_asm_cfg_csv(
+        path, frozenset({"qdtype", "kvdtype", "variant", "knl_name", "co_name"})
+    )
+    names = []
+    for variant in ("swa_plain", "swa_rs", "swa_rv", "swa_q4"):
+        matches = [
+            row["knl_name"]
+            for row in rows
+            if row["head_major"] == 1 and row["variant"] == variant
+        ]
+        if len(matches) != 1 or not matches[0] or matches[0] in names:
+            raise RuntimeError(f"{path}: expected a unique kernel for {variant}")
+        names.append(matches[0])
+    return tuple(names)
+
+
 def _pa_hm_swa_object(fn: str, kernel_name: str) -> int:
-    if kernel_name not in _PA_HM_SWA_KERNELS:
+    kernels = _pa_hm_swa_kernels()
+    if kernel_name not in kernels:
         raise ValueError(
-            f"{fn}: kernelName must be a sliding-window kernel {_PA_HM_SWA_KERNELS}, got {kernel_name!r}"
+            f"{fn}: kernelName must be a sliding-window kernel {kernels}, got {kernel_name!r}"
         )
-    return _PA_HM_SWA_KERNELS.index(kernel_name)
+    return kernels.index(kernel_name)
 
 
 def pa_decode_bf16_swa_kernel(
@@ -2452,7 +2466,7 @@ def pa_decode_bf16_swa_kernel(
                 "cuda", torch.cuda.current_device() if device is None else device
             )
         num_cu = _pa_hm_cus(torch.device(device))
-    return _PA_HM_SWA_KERNELS[
+    return _pa_hm_swa_kernels()[
         _pa_decode_bf16_hm_swa_object(int(batch), int(kv_heads), int(num_cu))
     ]
 

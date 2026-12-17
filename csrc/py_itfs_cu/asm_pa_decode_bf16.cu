@@ -371,7 +371,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
 // cache with contiguous KV heads, optionally fusing out = head_RMSNorm(o) * sigmoid(gate) into the
 // output stores.
 //
-// Kernels (pa_decode_bf16.csv rows with head_major 1, selected by knl_name, see kHmMain ...):
+// Kernels (pa_decode_bf16.csv rows with head_major 1, selected by variant):
 //   main / q8 / h2: persistent, split merge fused into the launch; metadata from
 //       pa_decode_bf16_hm_metadata_gpu (device) or pa_decode_bf16_hm_metadata (host reference).
 //       Entry pa_decode_bf16_hm_asm.
@@ -553,31 +553,25 @@ bool stream_all_cus(hipStream_t stream)
     return bits >= (int64_t)get_num_cu_func();
 }
 
-// head_major code objects by role (csv knl_name; csv rows with head_major 1). Persistent: main
-// (decode and verify), q8 (Hkv 4 verify), h2 (Hkv 2 verify). Sliding-window verify: swa_plain,
-// swa_rs (row split), swa_rv (row split, 256 VGPRs), swa_q4 (four-way row split).
-constexpr const char* kHmMain     = "_ZN5aiter50pa_fp8_pertensorFp8_gqa8_blk256_hm_1tg_mtp_msk1_psE";
-constexpr const char* kHmQ8       = "_ZN5aiter55pa_fp8_pertensorFp8_gqa8_blk256_hm_1tg_8w_qlen8_msk1_psE";
-constexpr const char* kHmH2       = "_ZN5aiter60pa_fp8_pertensorFp8_gqa8_blk256_hm_1tg_8w_qlen8_msk1_kvh2_psE";
-constexpr const char* kHmSwaPlain = "_ZN5aiter56pa_fp8_pertensorFp8_gqa8_blk256_hm_1tg_8w_qlen8_msk1_swaE";
-constexpr const char* kHmSwaRs    = "_ZN5aiter56pa_fp8_pertensorFp8_gqa8_blk256_hm_2tg_8w_qlen8_msk1_swaE";
-constexpr const char* kHmSwaRv    = "_ZN5aiter61pa_fp8_pertensorFp8_gqa8_blk256_hm_2tg_8w_qlen8_msk1_swa_v256E";
-constexpr const char* kHmSwaQ4    = "_ZN5aiter56pa_fp8_pertensorFp8_gqa8_blk256_hm_4tg_8w_qlen8_msk1_swaE";
-
-// A head_major object of the csv for this arch, cached by object path.
-AiterAsmKernel* load_ps_kernel(const std::string& arch_id, const char* knl_name)
+// Resolve the generated manifest only on a cache miss. All head_major variants share the same
+// dtype and geometry but have different launch contracts, so a match must be unique.
+AiterAsmKernel* load_hm_kernel(const std::string& arch_id, const char* variant)
 {
-    static SynchronizedCache<std::string_view, AiterAsmKernel> ps_kernels;
-    const auto it = cfg_pa_decode_bf16.find(arch_id + knl_name);
-    AITER_CHECK(it != cfg_pa_decode_bf16.end() && it->second.head_major == 1 &&
-                    it->second.hdim == kHeadDim && it->second.page_size == kKvPage &&
-                    it->second.gqa == kGqa,
-                "pa_decode_bf16_hm: no head_major kernel ", knl_name, " for arch ", arch_id);
-    const pa_decode_bf16Config* cfg = &it->second;
-    const char* name    = cfg->knl_name.c_str();
-    const char* co_name = cfg->co_name.c_str();
-    return &ps_kernels.get_or_create(std::string_view(cfg->co_name),
-                                     [&]() { return AiterAsmKernel(name, co_name); });
+    static SynchronizedCache<std::string, AiterAsmKernel> kernels;
+    return &kernels.get_or_create(arch_id + ":" + variant, [&]() {
+        const pa_decode_bf16Config* match = nullptr;
+        for(const auto& [key, cfg] : cfg_pa_decode_bf16)
+        {
+            if(cfg.arch != arch_id || cfg.head_major != 1 || cfg.variant != variant ||
+               cfg.qdtype != "fp8" || cfg.kvdtype != "fp8" || cfg.hdim != kHeadDim ||
+               cfg.page_size != kKvPage || cfg.gqa != kGqa)
+                continue;
+            AITER_CHECK(!match, "pa_decode_bf16_hm: duplicate variant ", variant, " for ", arch_id);
+            match = &cfg;
+        }
+        AITER_CHECK(match, "pa_decode_bf16_hm: missing variant ", variant, " for ", arch_id);
+        return AiterAsmKernel(match->knl_name.c_str(), match->co_name.c_str());
+    });
 }
 
 // Workgroups of `kernel` resident on the device at once (occupancy per CU x CUs), cached.
@@ -1441,8 +1435,7 @@ PsShape ps_check(const char* fn,
 }
 
 // Object choice, schedule-dependent kernel arguments and the launch. `args`
-// holds every pointer / stride / scale. Objects: main, q8 and h2 (kHmMain / kHmQ8 / kHmH2;
-// q8_slots: the q8 object's ring). Returns the launch code of pa_decode_bf16_hm_asm.
+// holds every pointer / stride / scale. Returns the launch code of pa_decode_bf16_hm_asm.
 int ps_launch(const std::string& arch_id,
               HmPsKernelArgs& args,
               int64_t workers,
@@ -1466,7 +1459,7 @@ int ps_launch(const std::string& arch_id,
     const int threads     = q8 ? int(32 * kPsQ8Waves) : 32 * q_len * kv_heads / 2;
     const int slots       = q8 && q8_slots ? q8_slots : ring_slots;
     const size_t lds_bytes = size_t(slots) * 2 * kPageSize * (kv_heads * kHeadDim + 16);
-    AiterAsmKernel* kernel = load_ps_kernel(arch_id, q8 ? kHmQ8 : kHmMain);
+    AiterAsmKernel* kernel = load_hm_kernel(arch_id, q8 ? "q8" : "main");
     uint32_t mode          = uint32_t(fuse_mode);
     if(mode == 1 && workers > (int64_t)resident_workgroups(kernel, threads, lds_bytes))
         mode = 0;
@@ -1481,7 +1474,7 @@ int ps_launch(const std::string& arch_id,
     if(use_h2 != 0 && kv_heads == 2 && q_len == 8 && workers > 0 &&
        (fuse_mode == 1 || fuse_mode == 2 || split_rows <= 1))
     {
-        h2_kernel = load_ps_kernel(arch_id, kHmH2);
+        h2_kernel = load_hm_kernel(arch_id, "h2");
         h2 = h2_groups <= (int64_t)resident_workgroups(h2_kernel, int(32 * kPsH2Waves), h2_lds);
     }
     if(h2)
@@ -1744,12 +1737,12 @@ static_assert(offsetof(HmSwaKernelArgs, page_stride) == 0x30 && offsetof(HmSwaKe
 
 struct HmSwaObject
 {
-    const char* knl_name;
+    const char* variant;
     uint32_t row_groups; // workgroups per (request, KV head): 1 plain, 2 rs / rv, 4 q4
     uint32_t slots;      // LDS ring slots per wave (8 KiB each)
 };
 constexpr HmSwaObject kHmSwaObjects[4] = {
-    {kHmSwaPlain, 1, 3}, {kHmSwaRs, 2, 3}, {kHmSwaRv, 2, 2}, {kHmSwaQ4, 4, 3}};
+    {"swa_plain", 1, 3}, {"swa_rs", 2, 3}, {"swa_rv", 2, 2}, {"swa_q4", 4, 3}};
 constexpr uint32_t kSwaWaves = 8;
 
 size_t swa_lds_bytes(uint32_t slots)
@@ -1881,7 +1874,7 @@ AITER_CTYPES_DEFINE_ENTRYPOINT(
     args.gate          = gate ? gate->data_ptr() : nullptr;
     args.eps           = eps;
 
-    AiterAsmKernel* kernel = load_ps_kernel(arch_id, obj.knl_name);
+    AiterAsmKernel* kernel = load_hm_kernel(arch_id, obj.variant);
     size_t arg_size        = sizeof(args);
     AiterAsmKernelArgs launch{&args, &arg_size, int(grid), 1, 1, int(32 * kSwaWaves), 1, 1, stream};
     launch.smem = (unsigned int)swa_lds_bytes(obj.slots);

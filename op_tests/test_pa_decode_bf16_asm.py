@@ -81,6 +81,7 @@ in the same graph. Use full_c36_b48,swa_c36_b48 for 36 active requests in a 48-s
 
 import argparse
 import dataclasses
+import functools
 import itertools
 import math
 import os
@@ -1550,10 +1551,23 @@ def hm_persistent(inp, window_left, meta, out=None, sinks=None, scales=None, gat
     return o
 
 
-# sliding-window kernels by short object names (all give the same rows bitwise)
-SWA_KERNEL = dict(
-    zip(("plain", "rs", "rv", "q4"), aiter.ops.attention._PA_HM_SWA_KERNELS)
-)
+def pa_manifest():
+    from aiter.jit.core import AITER_ASM_DIR
+
+    return os.path.join(
+        AITER_ASM_DIR, "gfx1250", "pa_decode_bf16", "pa_decode_bf16.csv"
+    )
+
+
+@functools.cache
+def swa_kernels():
+    """Read expected symbols independently of the dispatcher's object-code order."""
+    rows = pd.read_csv(pa_manifest())
+    return {
+        row.variant.removeprefix("swa_"): row.knl_name
+        for row in rows.itertuples()
+        if row.head_major == 1 and row.variant.startswith("swa_")
+    }
 
 
 def swa_rule(n, cus):
@@ -1576,7 +1590,7 @@ def swa(
 ):
     ptr = page_indptr(inp.lengths) if kv_indptr is None else kv_indptr
     return hm_attn(inp.q, inp.kv, inp.kv_lens, inp.kv_indices, ptr, 8, None, out, None, scales,
-                   gate, window_left, None if object is None else SWA_KERNEL[object])  # fmt: skip
+                   gate, window_left, None if object is None else swa_kernels()[object])  # fmt: skip
 
 
 def gpu_meta(lengths, q_len, kv_heads, fixed=False, **kw):
@@ -2273,7 +2287,7 @@ def check_refusals():
     m1 = aiter.get_pa_decode_bf16_metadata([300], 1, hkv, generator="host")
     m8w = aiter.get_pa_decode_bf16_metadata([300], 8, hkv, window_left=2047, generator="host")  # fmt: skip
     m2 = aiter.get_pa_decode_bf16_metadata([300, 300], 8, hkv, generator="host")
-    swa_name = aiter.ops.attention._PA_HM_SWA_KERNELS[0]
+    swa_name = swa_kernels()["plain"]
 
     def pa(q=q8, mtp=7, metadata=m8, kv_indptr=None, fn=aiter.pa_decode_bf16, pages=idx, **kw):  # fmt: skip
         kw.setdefault("kv_layout", "head_major")
@@ -2361,7 +2375,7 @@ def check_swa_rule(cus):
     """pa_decode_bf16_swa_kernel (the launch's own rule, from C++): q4 while 4 B Hkv <= CUs, rs while
     2 B Hkv <= CUs, rv while B Hkv < CUs, else plain, for this device's CUs and others.
     """
-    short = {v: k for k, v in SWA_KERNEL.items()}
+    short = {v: k for k, v in swa_kernels().items()}
     ok, seen = True, []
     for num_cu in (None, 256, 80, 304):
         n_cu = cus if num_cu is None else num_cu
@@ -2684,7 +2698,7 @@ def check_swa(
     inp = Inputs(lengths, 8, kv_heads, seed=seed, model=model)
     ref, bound = reference(inp, window_left, None, scales)
     outs, ratio, ok = {}, 0.0, True
-    for obj in SWA_KERNEL:
+    for obj in swa_kernels():
         for rep in range(2):
             out = torch.full(inp.q.shape, float("nan"), dtype=torch.bfloat16)
             swa(inp, window_left, out, scales, object=obj)
@@ -2719,7 +2733,7 @@ def check_swa_choice(cus):
     kernel.
     """
     ok, seen = True, []
-    short = {v: k for k, v in SWA_KERNEL.items()}
+    short = {v: k for k, v in swa_kernels().items()}
     for kv_heads in (4, 2):
         for batch in (1, 8, 16, 17, 32, 33, 40, 41, 63, 64, 80, 81, 160):
             want = short[aiter.pa_decode_bf16_swa_kernel(batch, kv_heads, cus)]
@@ -3164,10 +3178,8 @@ def perf(name, rounds=5, data="randn", gate_modes=("none", "gate", "torch")):
 
 def head_major_objects_installed():
     """Every head_major code object of the csv (rows with head_major 1) is installed."""
-    from aiter.jit.core import AITER_ASM_DIR
-
-    d = os.path.join(AITER_ASM_DIR, "gfx1250", "pa_decode_bf16")
-    csv = os.path.join(d, "pa_decode_bf16.csv")
+    csv = pa_manifest()
+    d = os.path.dirname(csv)
     if not os.path.exists(csv):
         return False
     rows = pd.read_csv(csv)
