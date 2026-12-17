@@ -576,11 +576,14 @@ def _gfx1250_base_config(M):
 
 
 # One key changed at a time from a base config that uses every path's default.
+# skip_reduce changes the output only with split-K.
 _GFX1250_KEY_CASES = [
     {},
     {"NUM_KSPLIT": 4},
+    {"NUM_KSPLIT": 4, "skip_reduce": True},
     # The last split has 4 K tiles, fewer than NUM_BUFFERS.
     {"NUM_KSPLIT": 3, "NUM_BUFFERS": 6},
+    {"NUM_KSPLIT": 3, "NUM_BUFFERS": 6, "skip_reduce": True},
     {"GROUP_SIZE_M": 4},
     {"REGISTER_STORE": 1},
     {"REGISTER_STORE": 2},
@@ -596,9 +599,8 @@ _GFX1250_KEY_CASES = [
 
 
 @pytest.mark.parametrize("M", [16, 256])
-@pytest.mark.parametrize("skip_reduce", [False, True])
 @pytest.mark.parametrize("keys", _GFX1250_KEY_CASES, ids=str)
-def test_gemm_mxfp4_preshuffled_gfx1250_keys(M: int, skip_reduce: bool, keys: dict):
+def test_gemm_mxfp4_preshuffled_gfx1250_keys(M: int, keys: dict):
     if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
         pytest.skip("Preshuffled gfx1250 kernel only supported on gfx1250")
     if keys.get("SCALE_MODE") == "128row" and M < 32:
@@ -606,6 +608,7 @@ def test_gemm_mxfp4_preshuffled_gfx1250_keys(M: int, skip_reduce: bool, keys: di
     N, K, dtype = 2048, 4096, torch.bfloat16
     config = _gfx1250_base_config(M)
     config.update(keys)
+    skip_reduce = config.pop("skip_reduce", False)
     scale_mode = config["SCALE_MODE"]
     x, w, w_preshuf, x_scales, w_scales, x_scales_shuffled, w_scales_shuffled, _, _ = (
         generate_gemm_afp4wfp4_inputs(
@@ -632,7 +635,7 @@ def test_gemm_mxfp4_preshuffled_gfx1250_keys(M: int, skip_reduce: bool, keys: di
         skip_reduce=skip_reduce,
         scale_mode=scale_mode,
     )
-    if skip_reduce and config["NUM_KSPLIT"] > 1:
+    if skip_reduce:
         assert out.dim() == 3 and out.dtype == torch.float32
         out = out.sum(dim=0).to(dtype)
     triton.testing.assert_close(torch_out, out)
