@@ -117,6 +117,7 @@ def build_batch_prefill(
     # tile-dependent scale. A nonpositive scale also reverses the raw order.
     SCALED_SCORE = SOFTCAP or alibi or blockscale or softmax_scale <= 0
     LOCAL = left >= 0 or (not causal and right >= 0)
+    page_index_type = fx.Int64 if vllm else fx.Int32
     RED_SHIFTS = [s for s in (16, 32) if s >= M]
     R4 = 4 * GROUPS if ACC >= 8 else M  # key distance of PV operand slots e and e + 4
 
@@ -295,9 +296,8 @@ def build_batch_prefill(
             page_beg = fx.Int64(batch) * table_stride
             kv_len = load_i32(last_base, batch)
         else:
-            start = load_i32(indptr_base, batch)
-            page_beg = fx.Int64(start)
-            num_pages = load_i32(indptr_base, batch + 1) - start
+            page_beg = load_i32(indptr_base, batch)
+            num_pages = load_i32(indptr_base, batch + 1) - page_beg
             if const_expr(PAGE == 1):
                 kv_len = num_pages
             else:
@@ -341,16 +341,21 @@ def build_batch_prefill(
                 r = (tid + i * THREADS) // CHUNKS
                 return r, imax(imin(kv0 + r, kv_len - 1), fx.Int32(0))
 
-            def load_pages(kv0):
+            def load_pages(kv0, prologue=False):
                 pages = []
                 for i in range_constexpr(LOADS_PER_THREAD):
                     _, key = load_key(kv0, i)
-                    idx = page_beg + fx.Int64(key // PAGE)
-                    # The prologue may run on an empty row in a mixed batch.
-                    # Its first page slot can hold arbitrary vLLM padding.
-                    safe_idx = fx.Int64((kv_len > 0).select(idx, fx.Int64(0)))
-                    page = load_i32(indices_base, safe_idx)
-                    pages.append(fx.Int32((kv_len > 0).select(page, fx.Int32(0))))
+                    # Packed offsets fit in i32. Only a strided vLLM table
+                    # needs wide row offsets. gload widens the byte address.
+                    idx = page_beg + page_index_type(key // PAGE)
+                    if const_expr(prologue):
+                        idx = (kv_len > 0).select(idx, page_index_type(0))
+                    page = load_i32(indices_base, idx)
+                    if const_expr(prologue):
+                        # The launch bound can overestimate the actual length.
+                        # Use a valid dummy cache page for an empty request.
+                        page = (kv_len > 0).select(page, fx.Int32(0))
+                    pages.append(fx.Int32(page))
                 return pages
 
             def issue_kv(lds_buf, base, s_page, s_tok, s_head, pages, kv0, is_v):
@@ -451,19 +456,23 @@ def build_batch_prefill(
                 ) * fx.Float32(LOG2E)
             width = fx.Int32(WAVE)
 
-            def soft_cap(score):
+            if const_expr(SOFTCAP):
                 cap2 = fx.Float32(LOG2E * softcap)
-                if const_expr(softsign):
-                    clipped = score / (fx.Float32(1.0) + fx.absf(score) / cap2)
-                else:
-                    # score already includes log2(e), so exp2(2*score/cap)
-                    # computes exp(2*scaled_dot/cap) for the tanh identity.
+                if const_expr(not blockscale and not softsign):
+                    # Fold the uniform descales and tanh factor once per workgroup.
+                    tanh_scale = c_scale * fx.Float32(2.0 / softcap)
+
+                def soft_cap(score, scale):
+                    if const_expr(softsign):
+                        score = score * scale
+                        return score / (fx.Float32(1.0) + fx.absf(score) / cap2)
+                    if const_expr(blockscale):
+                        factor = scale * fx.Float32(2.0 / softcap)
+                    else:
+                        factor = tanh_scale
                     with fx.arith.fastmath("afn,arcp"):
-                        e = fx.Float32(
-                            fx.exp2(score * fx.Float32(2.0 / softcap), fastmath="afn")
-                        )
-                        clipped = cap2 - (cap2 + cap2) / (fx.Float32(1.0) + e)
-                return clipped
+                        e = fx.Float32(fx.exp2(score * factor, fastmath="afn"))
+                        return cap2 - (cap2 + cap2) / (fx.Float32(1.0) + e)
 
             if const_expr(dropout_p > 0):
                 seed = gload(fx.Int64(ptrtoint(Seed)), 0, 1, fx.Int64)[0]
@@ -510,7 +519,7 @@ def build_batch_prefill(
                     x = op(x, x.shuffle_xor(fx.Int32(sh), width))
                 return x
 
-            pages0 = load_pages(fx.Int32(0))
+            pages0 = load_pages(fx.Int32(0), prologue=True)
             issue_kv(
                 k_lds, k_base, k_s_page, k_s_tok, k_s_head, pages0, fx.Int32(0), False
             )
@@ -612,10 +621,10 @@ def build_batch_prefill(
                     for v in range_constexpr(ACC):
                         sv = s[v]
                         key = kv0 + acc_row(v) + b * M
-                        if const_expr(SCALED_SCORE):
-                            sv = sv * tile_scale
                         if const_expr(SOFTCAP):
-                            sv = soft_cap(sv)
+                            sv = soft_cap(sv, tile_scale)
+                        elif const_expr(SCALED_SCORE):
+                            sv = sv * tile_scale
                         if const_expr(alibi):
                             # CK uses the vertical convention for causal
                             # ALiBi, including its row constant in the LSE.

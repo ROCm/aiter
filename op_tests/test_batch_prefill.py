@@ -3006,6 +3006,16 @@ def test_batch_prefill_flydsl_gate():
         indptr=torch.zeros_like(indptr), indices=indices[:0], max_k=0, return_lse=True
     )
     assert not torch.count_nonzero(empty_out) and torch.isposinf(empty_lse).all()
+    # The launch bound can stay positive when the actual KV length is zero.
+    # Neither packed tables nor strided tables may prefetch a padding page ID.
+    padding = torch.full_like(indices[:1], -1)
+    zero_indptr = torch.zeros_like(indptr)
+    for metadata in (
+        {"indptr": zero_indptr, "indices": padding},
+        {"block_table": padding.view(1, 1), "seqlen_k": zero_indptr[1:]},
+    ):
+        empty_out, empty_lse = gate(return_lse=True, **metadata)
+        assert not torch.count_nonzero(empty_out) and torch.isneginf(empty_lse).all()
     declined = {
         "descales with bf16": gate(q_descale=one, k_descale=one, v_descale=one),
         "fp8 without v descale": gate(**fp8),
