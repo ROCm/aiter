@@ -3119,11 +3119,14 @@ class CustomAllreduce:
             the lamport one-shot;
           - elsewhere custom_all_reduce(input.float()), and None means RCCL
             must run: the caller then all-reduces input.to(out_dtype). Where
-            the size window declines the fp32 bytes, None comes before the cast.
+            the size window declines the fp32 bytes, or the input is not
+            contiguous, None comes before the cast.
         Any other out_dtype raises ValueError.
 
-        Shapes, dtypes and sizes only decide the path, so every rank takes the
-        same one: the lamport kernel waits for its peers.
+        Only shapes, dtypes, sizes and contiguity decide the path; an input
+        that is not contiguous gives None before any cast, as without
+        out_dtype. Every rank must pass the same layout, so that all take the
+        same path: the lamport kernel waits for its peers.
         """
         if out_dtype is not None and out_dtype != input.dtype:
             if out_dtype != torch.float32 or input.dtype not in (
@@ -3135,12 +3138,12 @@ class CustomAllreduce:
                     "for a float16 / bfloat16 input, torch.float32; got "
                     f"{input.dtype} -> {out_dtype}"
                 )
-            if self.disabled:
-                return None  # no cast when the custom kernels are off
+            # no cast when the custom kernels are off or input is not contiguous
+            if self.disabled or not is_weak_contiguous(input):
+                return None
             if (
                 self.lamport_enabled
                 and use_new
-                and input.is_contiguous()
                 and self.should_custom_ar(input)
                 and input.numel() * input.element_size()
                 <= self._lamport_upcast_max_bytes

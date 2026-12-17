@@ -1036,7 +1036,8 @@ def check_kernel_cases(rows):
 #                skips that copy, it reads only the local input.
 # The forced kernels need no registration, so they are timed once per shape.
 # "upcast" is the forced one-shot with an fp32 output (lamportAllReduce with an
-# fp32 out), and "float+ar" the cast and fp32 all-reduce it replaces.
+# fp32 out), and "float+ar" the cast and fp32 all-reduce it replaces; both run
+# only at the sizes the one-shot fits, "float+ar" on both capture paths.
 # _LAMPORT_AR_UPCAST_MAX_BYTES of custom_all_reduce.py lists, for each (arch, tp)
 # it has an entry for, the largest size up to which "upcast us" was the smaller
 # at every size this sweep timed, on both capture paths. Up to it
@@ -1234,8 +1235,10 @@ def testLamportAllReduce(
                 candidates[name] = lambda k=k: forceKernel(ca, x, k)
         if fitsKernel(1, tp, nbytes):
             candidates["upcast"] = lambda: forceKernel(ca, x, 1, dtypes.fp32)
-    # what "upcast" replaces: the cast and the fp32 all-reduce
-    candidates["float+ar"] = lambda: tensor_model_parallel_all_reduce(x.float())
+    # what "upcast" replaces: the cast and the fp32 all-reduce, where the one-shot
+    # fits, on both paths: _LAMPORT_AR_UPCAST_MAX_BYTES compares "upcast" with each
+    if fitsKernel(1, tp, nbytes):
+        candidates["float+ar"] = lambda: tensor_model_parallel_all_reduce(x.float())
     for name, fn in candidates.items():
         out, us = timeGraph(fn, graphs)
         ret[f"{name} us"] = us
@@ -1334,10 +1337,10 @@ def checkUpcastGate(ca, tp, rank, dtype):
     the window, and with no cap (a pair the table does not list, or lamport
     off), the call is custom_all_reduce(x.float()), what a caller would run
     otherwise: bitwise the same in eager mode, and in warm-up that call's zeros.
-    Where that call goes to RCCL both return None. A view that is not contiguous
-    gives None, an fp32 input is all-reduced as it is, and the other dtype pairs
-    raise ValueError. With the lamport path off the forced fp32 one-shot
-    raises."""
+    Where that call goes to RCCL both return None. A view that is not contiguous,
+    transposed or sliced, gives None as without out_dtype; an fp32 input is
+    all-reduced as it is, and the other dtype pairs raise ValueError. With the
+    lamport path off the forced fp32 one-shot raises."""
 
     def warmup(x):
         with graph_capture():
@@ -1359,9 +1362,13 @@ def checkUpcastGate(ca, tp, rank, dtype):
             errs += [bitErr(eager, plain), bitErr(warmup(x), zeros)]
     x32 = x.float()
     other = dtypes.fp16 if dtype == dtypes.bf16 else dtypes.bf16
-    # a transposed view: not contiguous, so None as for its fp32 form
-    view = torch.zeros(8, x.numel() // 8, dtype=dtype, device=x.device).t()
-    errs.append(ca.custom_all_reduce(view, out_dtype=dtypes.fp32) is not None)
+    # views that are not contiguous: a transposed one, and a sliced one of 8 KiB,
+    # within every listed cap
+    for view in (
+        torch.zeros(8, x.numel() // 8, dtype=dtype, device=x.device).t(),
+        torch.zeros(8, 1024, dtype=dtype, device=x.device)[:, :512],
+    ):
+        errs.append(ca.custom_all_reduce(view, out_dtype=dtypes.fp32) is not None)
     # an fp32 input with an fp32 out_dtype is the plain all-reduce
     plain32 = ca.custom_all_reduce(x32)
     errs.append(bitErr(ca.custom_all_reduce(x32, out_dtype=dtypes.fp32), plain32))
@@ -1391,18 +1398,22 @@ def checkUpcastThrows(ca, tp, rank, dtype):
     numel = 8192 // dtype.itemsize
     other = dtypes.fp16 if dtype == dtypes.bf16 else dtypes.bf16
     x, _ = makeInputs(tp, rank, 4000, 1, numel, dtype)
+    out = torch.empty_like(x)
     out32 = torch.empty(numel, dtype=dtypes.fp32, device=x.device)
-    # one element (2B) past a 16B boundary, and four (16B) for an fp32 out
+    # one element (2B) past a 16B boundary, as inp or a same-dtype out, and four
+    # (16B) for an fp32 out
     x_shifted = torch.empty(numel + 1, dtype=dtype, device=x.device)[1:]
     out32_shifted = torch.empty(numel + 4, dtype=dtypes.fp32, device=x.device)[4:]
     cpu_x = x.cpu()
     cpu_out = torch.empty_like(cpu_x)
     cpu_out32 = torch.empty(numel, dtype=dtypes.fp32)
-    aligned = "16B aligned and out 32B"
+    aligned = "inp must be 16B aligned and out"
     on_gpu = "inp must be on a GPU"
     calls = [
         (lambda: aiter.lamportAllReduce(ca._ptr, x, out32_shifted, 1), aligned),
         (lambda: aiter.lamportAllReduce(ca._ptr, x_shifted, out32, 1), aligned),
+        (lambda: aiter.lamportAllReduce(ca._ptr, x, x_shifted, 1), aligned),
+        (lambda: aiter.lamportAllReduce(ca._ptr, x_shifted, out, 1), aligned),
         (lambda: forceKernel(ca, x, 2, dtypes.fp32), "runs on the one-shot"),
         (lambda: forceKernel(ca, x, 1, other), "dtype or fp32"),
         (lambda: aiter.lamportAllReduce(ca._ptr, cpu_x, cpu_out32, 1), on_gpu),

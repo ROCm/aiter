@@ -105,9 +105,9 @@ int64_t lamportKernel(fptr_t _fa, int64_t numel)
 // dispatch would pick, for tests and tuning, and is the one-shot that
 // CustomAllreduce.custom_all_reduce(out_dtype=torch.float32) runs. inp needs no
 // IPC registration. out is inp's dtype, or fp32 on the one-shot: each element
-// is then the fp32 sum of the ranks' inputs in rank order, not rounded. With an
-// fp32 out, inp must be 16B aligned and out 32B (a 16B pack of input is 32B of
-// output).
+// is then the fp32 sum of the ranks' inputs in rank order, not rounded. inp
+// must be 16B aligned and out 16B, or 32B when fp32: the kernels load and store
+// whole packs, and a 16B pack of input is 32B of fp32 output.
 void lamportAllReduce(fptr_t _fa, const aiter_tensor_t& inp, const aiter_tensor_t& out, int64_t kernel)
 {
     // Before the guard: its hipSetDevice aborts on a CPU tensor's device id (-1).
@@ -127,10 +127,10 @@ void lamportAllReduce(fptr_t _fa, const aiter_tensor_t& inp, const aiter_tensor_
             "lamportAllReduce: out must match the input's size and device, and its dtype or fp32");
     if(!inp.is_contiguous() || !out.is_contiguous())
         throw std::runtime_error("lamportAllReduce: tensors must be contiguous");
-    if(upcast && (reinterpret_cast<uintptr_t>(inp.data_ptr()) % 16 != 0 ||
-                  reinterpret_cast<uintptr_t>(out.data_ptr()) % 32 != 0))
+    if(reinterpret_cast<uintptr_t>(inp.data_ptr()) % 16 != 0 ||
+       reinterpret_cast<uintptr_t>(out.data_ptr()) % (upcast ? 32 : 16) != 0)
         throw std::runtime_error(
-            "lamportAllReduce: with an fp32 out, inp must be 16B aligned and out 32B");
+            "lamportAllReduce: inp must be 16B aligned and out 16B, or 32B when fp32");
 #define RUN_LAMPORT(T)                                                                   \
     if(upcast)                                                                           \
         fa->runLamport<T, opus::fp32_t>(stream,                                          \
