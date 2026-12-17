@@ -698,10 +698,15 @@ def build(
                         C._to_ptr_global(pub_base, fx.Int64, 8)
                         + fx.Int64((k_ + 1) * NPC)
                     )
-                pv_all = _load_all(ptrs)
-                while _any_missing(pv_all, NWG - 1, epoch):
-                    rocdl.s_sleep(1)  # raw: FlyDSL 0.5.5 has no sleep op
-                    pv_all = _load_all(ptrs)
+                # aiter's tagged-mailbox spin: all NWG - 1 slots re-read together until none is stale
+                pv_all = C.spin_mailbox(
+                    lambda: _load_all(ptrs),
+                    lambda v: _any_missing(v, NWG - 1, epoch),
+                    False,
+                    None,
+                    None,
+                    None,
+                )
                 fsum = _tree_sum([tot_c] + _values(pv_all, NWG - 1))
                 # G_ii sits in lane N_CAND + i of the same sum
                 if const_expr(PERM):
