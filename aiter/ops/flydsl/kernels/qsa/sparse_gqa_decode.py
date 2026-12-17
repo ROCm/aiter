@@ -96,6 +96,7 @@ def build_qsa_sparse_gqa_decode_module(
     head_dim: int,
     page_size: int,
     n_splits: int,
+    kv_strides: tuple[int, int, int] | None = None,
 ):
     if n_kv_heads < 1 or n_q_heads % n_kv_heads:
         raise ValueError(
@@ -110,6 +111,20 @@ def build_qsa_sparse_gqa_decode_module(
         raise ValueError(f"page_size must be positive, got {page_size}")
     if n_splits < 1 or n_splits > 128:
         raise ValueError(f"n_splits must be in 1..128, got {n_splits}")
+    dense_kv_strides = (
+        page_size * n_kv_heads * head_dim,
+        n_kv_heads * head_dim,
+        head_dim,
+    )
+    if kv_strides is None:
+        kv_strides = dense_kv_strides
+    else:
+        kv_strides = tuple(int(s) for s in kv_strides)
+        if len(kv_strides) != 3 or any(s <= 0 or s % 8 for s in kv_strides):
+            raise ValueError(
+                f"kv_strides must be 3 positive multiples of 8, got {kv_strides}"
+            )
+    strided_kv = kv_strides != dense_kv_strides
     merge_slice = _merge_slice(head_dim)
     qk_steps = head_dim // 32
     q_load_steps = qk_steps // _NUM_WAVES
@@ -134,6 +149,7 @@ def build_qsa_sparse_gqa_decode_module(
             bn=_BLOCK_N,
             blk=_THREADS,
             ns=n_splits,
+            **({"kvs": "x".join(str(s) for s in kv_strides)} if strided_kv else {}),
         ),
         known_block_size=[_THREADS, 1, 1],
     )
@@ -178,11 +194,11 @@ def build_qsa_sparse_gqa_decode_module(
         kv_copy = buf_copy_atom(16, BFloat16, cache_modifier=_KV_CACHE_POLICY)
         lds_copy = fx.make_copy_atom(fx.UniversalCopy128b(), BFloat16)
         pv_a_atom = fx.make_copy_atom(fx.rocdl.cdna4.LDSReadTrans(16, 64), BFloat16)
-        # Contiguous [pages, page, kv_heads, D]. The span is at most 4 GiB.
-        kv_pages = (1 << 31) // (page_size * n_kv_heads * head_dim)
+        # [pages, page, kv_heads, D] with unit D stride and span at most 4 GiB.
+        kv_pages = max(1, (1 << 31) // kv_strides[0])
         kv_layout4 = fx.make_layout(
             (kv_pages, page_size, n_kv_heads, head_dim),
-            (page_size * n_kv_heads * head_dim, n_kv_heads * head_dim, head_dim, 1),
+            (kv_strides[0], kv_strides[1], kv_strides[2], 1),
         )
         k_buf = fx.rocdl.make_buffer_tensor(fx.make_view(k_cache_p, kv_layout4))
         v_buf = fx.rocdl.make_buffer_tensor(fx.make_view(v_cache_p, kv_layout4))
