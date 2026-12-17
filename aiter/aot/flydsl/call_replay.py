@@ -284,12 +284,16 @@ def host_context():
 
 @contextlib.contextmanager
 def mega_moe_context():
-    """``Entry.context`` of MegaMoE: mori's shmem faked."""
+    """``Entry.context`` of MegaMoE: mori's shmem faked, as PE 0 of the world
+    size of the instance replayed (the signature's ``world_size``, which the
+    instance's heap checks against mori's number of PEs)."""
     import torch
 
+    from aiter.aot.flydsl.call_signature import remake
     from aiter.aot.flydsl.mega_moe import _fake_shmem
 
-    with _fake_shmem(torch.device("cuda", 0)):
+    world_size = remake(dict(_SIG.args)["world_size"])
+    with _fake_shmem(torch.device("cuda", 0), world_size):
         yield
 
 
