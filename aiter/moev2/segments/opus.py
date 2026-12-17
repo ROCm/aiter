@@ -35,7 +35,7 @@ from ..dispatch import kernel_names, overrides
 from ..dispatch.buf import Buf
 from ..dispatch.ops import Op
 from ..problem import ScaleSpec
-from .base import Params, RowRejection
+from .base import RUNTIME_CLAMPS, Params, RowRejection, with_clamps
 from .defaults import BLOCK_SIZE_M, TUNE_BLOCK_MS, default_block_m, tunable
 from .mxfp4 import (
     a8w4_caps,
@@ -128,7 +128,7 @@ class _OpusStage1(Stage1):
 
     @property
     def capabilities(self):
-        return a8w4_caps()
+        return with_clamps(a8w4_caps(), RUNTIME_CLAMPS)
 
     def owns(self, kernel) -> bool:
         return (
