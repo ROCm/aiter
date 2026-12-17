@@ -2059,6 +2059,8 @@ def test_warm_up_all_says_what_each_module_came_to(warm_up_env, monkeypatch, cap
     assert list(outcomes) == list(WARM_UP_MODULES)
     for name in ("chunk_gdn_h", "chunk_gdn_blocked"):
         assert outcomes.pop(name) == aot_warm_up.NO_JOB  # no table here
+    # The device is gfx950: this module replays for gfx942.
+    assert outcomes.pop("unified_attention_gfx942") == aot_warm_up.NO_JOB
     assert set(outcomes.values()) == {aot_warm_up.WARMED_UP}
     assert aot_warm_up.warm_up_all(["conv"]) == {"conv": aot_warm_up.WARMED_UP}
 

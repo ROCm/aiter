@@ -10,6 +10,9 @@ import torch
 
 from ..jit.utils.chip_info import get_cu_num_device, get_gfx_runtime_for_device
 
+_BACKENDS = ("flydsl", "triton", "gluon")
+_BACKEND_OVERRIDE = os.environ.get("AITER_UNIFIED_ATTENTION_BACKEND", "auto").lower()
+
 # Causal packed-GQA calls (group 4/8/16) launch one workgroup per KV head and
 # compact q-block slot, with no KV split. Below this many workgroups per CU the
 # Triton/Gluon kernel is faster (gfx950: 1.02-2.6x slower below it, mostly
@@ -18,6 +21,10 @@ from ..jit.utils.chip_info import get_cu_num_device, get_gfx_runtime_for_device
 # no workgroup-count, imbalance or tile-count threshold separates it without
 # misrouting other cells.
 _FLYDSL_MIN_WGS_PER_CU = 2
+
+# The gfx942 backend's cede thresholds were measured on 304-CU parts (MI300X,
+# MI325X); auto routing keeps other gfx942 parts and partition modes on Triton.
+_GFX942_FLYDSL_CU_NUMS = (304,)
 
 
 @functools.lru_cache(maxsize=16)
@@ -30,15 +37,26 @@ def _device_of(q) -> tuple[str, int]:
     return _device_info(torch.cuda.current_device() if index is None else index)
 
 
+def _arch_of(q) -> str | None:
+    """The architecture of ``q``'s GPU, or None when ``q`` is not on a GPU."""
+    return _device_of(q)[0] if q.is_cuda else None
+
+
 def _flydsl_may_serve(q, causal, max_seqlen_q, seqused_k) -> bool:
     """Host-only pre-check for auto routing, before FlyDSL is imported.
 
-    FlyDSL serves only fp8 e4m3fn on gfx950, so every other call skips it here.
-    Its gate also declines a causal batch that may hold decode rows.
+    FlyDSL serves only fp8 e4m3fn on gfx950 and e4m3fnuz on gfx942, so every other
+    call skips it here. The gfx950 gate also declines a causal batch that may hold
+    decode rows; the gfx942 gate declines a GPU without 304 CUs.
     """
-    if not q.is_cuda or q.dtype != torch.float8_e4m3fn or q.dim() != 3:
-        return False
-    if _device_of(q)[0] != "gfx950":
+    arch = _arch_of(q)
+    if arch == "gfx942":
+        return (
+            q.dtype == torch.float8_e4m3fnuz
+            and q.dim() == 3
+            and _device_of(q)[1] in _GFX942_FLYDSL_CU_NUMS
+        )
+    if arch != "gfx950" or q.dtype != torch.float8_e4m3fn or q.dim() != 3:
         return False
     if not causal or max_seqlen_q == 1:
         return True
@@ -48,12 +66,12 @@ def _flydsl_may_serve(q, causal, max_seqlen_q, seqused_k) -> bool:
 
 
 def _flydsl_fills_device(workgroups, q, k, causal, max_seqlen_q, seqused_k) -> bool:
-    """Auto routing's occupancy rule, given the adapter's ``packed_bn64_workgroups``.
+    """Auto routing's gfx950 occupancy rule, given the adapter's ``packed_bn64_workgroups``.
 
     Non-causal calls have no Triton/Gluon path and always run FlyDSL; causal
     decode follows AITER_UNIFIED_ATTN_PA_DECODE instead.
     """
-    if not causal or max_seqlen_q == 1:
+    if not causal or max_seqlen_q == 1 or _arch_of(q) != "gfx950":
         return True
     num_kv_heads = k.shape[1] if k.dim() == 5 else k.shape[2]
     wgs = workgroups(q.shape[0], q.shape[1], num_kv_heads, seqused_k.shape[0])
@@ -123,13 +141,17 @@ def unified_attention(
 
     ``backend=None`` tries FlyDSL then Triton/Gluon, except that causal decode
     (max_seqlen_q == 1) goes straight to Triton/Gluon unless
-    AITER_UNIFIED_ATTN_PA_DECODE=1, and so do causal packed-GQA prefills launching
-    fewer than two FlyDSL workgroups per CU; explicit ``"flydsl"`` raises RuntimeError when
-    declined. ``"triton"``/``"gluon"`` bypass FlyDSL. The Triton/Gluon fallback
-    supports causal attention only. Returns ``out`` written in place; with
-    ``skip_reduce`` the fallback may instead return unreduced segment buffers.
+    AITER_UNIFIED_ATTN_PA_DECODE=1 or the GPU is gfx942, whose FlyDSL backend
+    picks its own decode calls. On gfx950, so do causal packed-GQA prefills
+    launching fewer than two FlyDSL workgroups per CU. Explicit ``"flydsl"``
+    raises RuntimeError when declined. ``"triton"``/``"gluon"`` bypass FlyDSL.
+    AITER_UNIFIED_ATTENTION_BACKEND=flydsl|triton|gluon replaces
+    ``backend=None`` (default: auto); an invalid value raises only in a call
+    that reads it. The Triton/Gluon fallback supports causal attention only.
+    Returns ``out`` written in place; with ``skip_reduce`` the fallback may
+    instead return unreduced segment buffers.
 
-    FlyDSL contract: q/k/v are float8_e4m3fn, out is bf16/f16, and the three
+    gfx950 FlyDSL contract: q/k/v are float8_e4m3fn, out is bf16/f16, and the three
     descales are float32 with one element (0-dim is widened to [1]). Q/out are
     contiguous with equal row stride; the block table is int32 with stride-1
     last dim; K/V use the shuffled layout or a linear one whose last dim is
@@ -140,6 +162,12 @@ def unified_attention(
     prefill keys). Other shapes JIT-compile on first call; under
     FLYDSL_RUNTIME_RUN_ONLY=1 other linear strides decline and other shapes raise
     on a cache miss.
+
+    gfx942 FlyDSL serves Gemma-4's TP1 layer shapes; its contract is the
+    module docstring of ``aiter/ops/flydsl/unified_attention_kernels_gfx942.py``.
+    Auto routing tries it only on 304-CU parts (MI300X, MI325X), where its cede
+    thresholds were measured; other gfx942 parts and partition modes run
+    Triton/Gluon unless ``backend="flydsl"``.
 
     Triton/Gluon-only arguments: ``equal_seqlen_q`` (every sequence has query
     length ``max_seqlen_q``), ``attn_work`` (host-computed causal query-key pair
@@ -155,7 +183,7 @@ def unified_attention(
     of each query row. It also makes all keys in that request's current query
     block visible to every row. FlyDSL does not support this mode.
 
-    Decode (max_seqlen_q == 1) runs on the fmha kernel as 1-token rows, or on
+    gfx950 decode (max_seqlen_q == 1) runs on the fmha kernel as 1-token rows, or on
     FlyDSL pa_decode once ``pa_decode`` sets ``SUPPORTS_FP8_QUERY``. In that
     pa_decode route a captured call requires workspace capacity prepared outside
     capture on the same stream and head geometry; otherwise it falls back to
@@ -163,6 +191,12 @@ def unified_attention(
     Each captured call records a planner refresh, so sequence lengths may change
     between replays. Calls and graph replays sharing workspace must not overlap.
     """
+    if backend is None and _BACKEND_OVERRIDE != "auto":
+        if _BACKEND_OVERRIDE not in _BACKENDS:
+            raise ValueError(
+                "AITER_UNIFIED_ATTENTION_BACKEND must be auto, flydsl, triton or gluon"
+            )
+        backend = _BACKEND_OVERRIDE
     if backend is not None:
         backend = backend.lower()
     if backend not in (None, "flydsl", "triton", "gluon"):
@@ -185,11 +219,13 @@ def unified_attention(
     # table width are identical to the uniform cells). Non-causal decode has no
     # Triton path, so it stays on FlyDSL. backend="flydsl" or
     # AITER_UNIFIED_ATTN_PA_DECODE=1 sends causal decode to FlyDSL as well.
+    # gfx942's FlyDSL backend has its own decode kernel and cedes to Triton itself.
     auto_decode_to_triton = (
         backend is None
         and max_seqlen_q == 1
         and causal
         and _pa_decode_env() is not True
+        and _arch_of(q) != "gfx942"
     )
 
     # FlyDSL has no gate/row-select epilogue and no FP8-PV-on-FP4 path.
