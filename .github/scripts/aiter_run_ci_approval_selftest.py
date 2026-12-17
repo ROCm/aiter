@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Self-test the Aiter run-ci approval workflow script.
 
 The production logic lives as an actions/github-script block in
