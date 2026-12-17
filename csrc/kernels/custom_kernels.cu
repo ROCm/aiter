@@ -2504,7 +2504,7 @@ __device__ __forceinline__ void wave_sync()
 __device__ __forceinline__ s16x4 lo4(s16x8 v) { return __builtin_shufflevector(v, v, 0, 1, 2, 3); }
 __device__ __forceinline__ s16x4 hi4(s16x8 v) { return __builtin_shufflevector(v, v, 4, 5, 6, 7); }
 
-template <int N, int K>
+template <int N, int K, int R, bool XC>
 __global__ void __launch_bounds__(512)
     skinny_small_m_bf16_kernel(const uint16_t* __restrict__ x,
                                const uint16_t* __restrict__ W,
@@ -2520,11 +2520,10 @@ __global__ void __launch_bounds__(512)
     constexpr int LPR = SK / 8;
     constexpr int RPI = 64 / LPR;
     constexpr int NU  = SK / 32;
-    constexpr int R   = 16;
     constexpr int LI  = R / RPI;
     constexpr int WPG = 8;
     constexpr int SPW = IT;
-    static_assert(K % (GS * DU) == 0 && IT >= 1 && GS == 2, "K");
+    static_assert(K % (GS * DU) == 0 && IT >= 1 && GS == 2 && R % RPI == 0 && R <= 16, "K / R");
 
     // keep FP32 / FP16 / FP64 denormals (aiter builds with -fgpu-flush-denormals-to-zero)
     __builtin_amdgcn_s_setreg(1 | (4 << 6) | (3 << 11), 0xF);
@@ -2542,7 +2541,7 @@ __global__ void __launch_bounds__(512)
     for(int i = 0; i < LI; ++i)
         gp[i] = reinterpret_cast<const s16x8*>(W + (int64_t)min(n0 + RPI * i + lr, N - 1) * K + 8 * lk);
     const bool xin  = c < M;
-    const s16x8* xp = reinterpret_cast<const s16x8*>(x + (int64_t)(xin ? c : 0) * K + 8 * q);
+    const s16x8* xp = reinterpret_cast<const s16x8*>(x + (int64_t)(XC ? min(c, M - 1) : (xin ? c : 0)) * K + 8 * q);
     uint16_t* my     = wl[wv];
     const s16x8 zero = (s16x8){0, 0, 0, 0, 0, 0, 0, 0};
     f32x4 cc         = (f32x4){0.f, 0.f, 0.f, 0.f};
@@ -2556,7 +2555,7 @@ __global__ void __launch_bounds__(512)
             g[s][i] = __builtin_nontemporal_load(gp[i] + k8(s));
 #pragma unroll
         for(int u = 0; u < NU; ++u)
-            a[s][u] = xin ? xp[k8(s) + u * 4] : zero;
+            a[s][u] = (XC || xin) ? xp[k8(s) + u * 4] : zero;
     }
 #pragma unroll
     for(int s = 0; s < SPW; ++s)
@@ -2570,7 +2569,7 @@ __global__ void __launch_bounds__(512)
 #pragma unroll
         for(int u = 0; u < NU; ++u)
         {
-            const s16x8 bc = *reinterpret_cast<const s16x8*>(my + c * ROW + 32 * u + 8 * q);
+            const s16x8 bc = *reinterpret_cast<const s16x8*>(my + (c < R ? c : R - 1) * ROW + 32 * u + 8 * q);
             cc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(lo4(a[s][u]), lo4(bc), cc, 0, 0, 0);
             cc = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(hi4(a[s][u]), hi4(bc), cc, 0, 0, 0);
         }
@@ -2607,14 +2606,14 @@ __global__ void __launch_bounds__(512)
     for(int i = 0; i < 4; ++i)
     {
         const int m = 4 * q + i;
-        if(m < M && n < N)
+        if(m < M && c < R && n < N)
             y[(int64_t)m * N + n] = f32_to_bf16(acc[i]);
     }
 }
 
 #else
 
-template <int N, int K>
+template <int N, int K, int R, bool XC>
 __global__ void skinny_small_m_bf16_kernel(const uint16_t* __restrict__ x,
                                            const uint16_t* __restrict__ W,
                                            uint16_t* __restrict__ y,
@@ -2625,10 +2624,10 @@ __global__ void skinny_small_m_bf16_kernel(const uint16_t* __restrict__ x,
 
 #endif
 
-template <int N, int K>
+template <int N, int K, int R, bool XC>
 void launch(const void* x, const void* W, void* y, int M, hipStream_t stream)
 {
-    skinny_small_m_bf16_kernel<N, K><<<dim3((N + 15) / 16), dim3(512), 0, stream>>>(
+    skinny_small_m_bf16_kernel<N, K, R, XC><<<dim3((N + R - 1) / R), dim3(512), 0, stream>>>(
         reinterpret_cast<const uint16_t*>(x),
         reinterpret_cast<const uint16_t*>(W),
         reinterpret_cast<uint16_t*>(y),
@@ -2653,7 +2652,11 @@ void skinny_small_m_bf16(const void* in_w,
     if(!skinny_small_m_bf16_supported(M, N, K))
         throw std::runtime_error("skinny_small_m_bf16: unsupported shape M=" + std::to_string(M) +
                                  " N=" + std::to_string(N) + " K=" + std::to_string(K));
-    skinny_small_m::launch<4096, 2048>(in_x, in_w, out_y, M, stream);
+    // 8 rows of W per workgroup; up to M 9 every lane reads a valid row of x (rows past M are not written)
+    if(M <= 9)
+        skinny_small_m::launch<4096, 2048, 8, true>(in_x, in_w, out_y, M, stream);
+    else
+        skinny_small_m::launch<4096, 2048, 8, false>(in_x, in_w, out_y, M, stream);
     hipError_t err = hipGetLastError();
     if(hipSuccess != err)
         throw std::runtime_error("skinny_small_m_bf16 launch failed: " + std::to_string(err));
