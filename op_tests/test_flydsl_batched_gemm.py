@@ -17,8 +17,7 @@ and the a8w8 path ``batched_gemm_a8w8_mxscale_bpreshuffle`` with each e8m0
 block the arch runs: 1x32 / 32x32 and 1x128 / 128x128 on gfx950 and gfx1250,
 plus gfx1250's 1x32 (n32k4-shuffled) weight scale. gfx950 also runs 1x32 /
 1x32 on FlyDSL's ``run_bmm_a8w8_mxfp8``, since the public entry runs it on
-opus untuned. A K that 128 does not divide runs only on 1x32 / 32x32 (a ragged
-last k-tile); DeepSeek-V4.1's shared-expert down projection has K = 576 at TP4.
+opus untuned.
 
 On gfx1250 (the mxfp8_32 GEMM) and gfx950 (the bmm) this file also checks
 the fused quant epilogue: ``y_scale_out`` must be byte-identical to
@@ -78,8 +77,35 @@ A8W8_BLOCKS = {
 }
 # Archs whose a8w8 GEMM also reads a 1x32 weight scale (n32k4-shuffled).
 A8W8_1X32_GFX = ["gfx1250"]
-# Archs whose a8w8 32x32 GEMM runs a ragged last k-tile (K not a multiple of 128).
-RAGGED_K_GFX = ["gfx1250"]
+# (rows, block) of the a8w8 weight scales whose GEMM runs a ragged last k-tile
+# (K not a multiple of 128), per arch.
+RAGGED_K_BLOCKS = {"gfx1250": ((32, 32),), "gfx950": ((32, 32), (1, 32))}
+# gfx950 bmm on a ragged K (b, m, n, k, kernelName, None for the heuristic): a
+# last MFMA step of 32 (K = 288), 64 and 96 K; split in K (_sk), B straight into
+# registers (_bd) and per-stage scales (_sps).
+RAGGED_K_CASES = (
+    (1, 6, 5120, 288, None),
+    (1, 2048, 5120, 288, None),
+    (1, 64, 5120, 288, "flydsl_bmm_mxfp8_mfma_t16x32x128_w1x1_nb2_sk3"),
+    (1, 64, 5120, 288, "flydsl_bmm_mxfp8_mfma_t128x128x128_w1x4_nb3_sk1_bd2"),
+    (1, 64, 5120, 288, "flydsl_bmm_mxfp8_mfma_t64x64x128_w2x2_nb2_sk1_sps"),
+    (2, 300, 1024, 576, "flydsl_bmm_mxfp8_mfma_t64x32x128_w4x1_nb2_sk5"),
+    (2, 64, 1024, 352, "flydsl_bmm_mxfp8_mfma_t16x32x128_w1x1_nb2_sk3"),
+)
+# gfx950 bmm persistent (_pst<p>: p whole tiles a workgroup on 256 CUs, the next
+# tile's loads issued under the current one's last K steps), and the same names
+# where the grid is not whole, which run one tile a workgroup: P=2 with B in
+# registers (wq_b at c2048, M 481..640), P=4 with B through LDS, a padded-M
+# lookup (M=400) and batch 2.
+PST2 = "flydsl_bmm_mxfp8_mfma_t160x256x128_w1x4_nb3_sk1_bd2_xcd8_pst2"
+PST4 = "flydsl_bmm_mxfp8_mfma_t128x128x128_w1x4_nb2_sk1_xcd_pst4"
+PERSIST_CASES = (
+    (1, 590, 32768, 1280, PST2),
+    (1, 640, 32768, 1280, PST2),
+    (1, 480, 32768, 1280, PST4),
+    (1, 400, 32768, 1280, PST2),
+    (2, 640, 4096, 1280, PST2),
+)
 # Archs whose a8w8 mxfp8_32 batched GEMM also runs the compute kernel.
 COMPUTE_GFX = ["gfx1250", "gfx1250-strict"]
 # (b, m, n, k, kernelName): ragged M, persistent N tiles with and without the
@@ -135,6 +161,20 @@ COMPUTE_CASES = (
         1024,
         4096,
         "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm4_cn2_ps2",
+    ),
+    (
+        1,
+        333,
+        2048,
+        1280,
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn2_ps2_cv",
+    ),
+    (
+        1,
+        333,
+        2048,
+        2304,
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn2_ps2_cv_rn",
     ),
 )
 
@@ -329,8 +369,8 @@ def test_batched_gemm(b, m, n, k, dtype, layout):
         return weights[rows]
 
     # A ragged K (not a multiple of 128) has no whole n32k4 scale group, so
-    # a8w4, a8w8_128 and the n32k4 1x32 scale do not run it; 32x32 does, on the
-    # archs in RAGGED_K_GFX.
+    # a8w4, a8w8_128 and the n32k4 1x32 scale do not run it; the blocks in
+    # RAGGED_K_BLOCKS do.
     ragged_k = k % 128 != 0
     if get_gfx_runtime() in A8W4_GFX and not ragged_k:
         w_bnk, refs["a8w4"] = weight(32)
@@ -363,9 +403,7 @@ def test_batched_gemm(b, m, n, k, dtype, layout):
 
     a8w8_blocks = A8W8_BLOCKS[get_gfx_runtime()] if layout == "mbn" else ()
     for rows, block in a8w8_blocks:
-        if ragged_k and (
-            rows != 32 or block != 32 or get_gfx_runtime() not in RAGGED_K_GFX
-        ):
+        if ragged_k and (rows, block) not in RAGGED_K_BLOCKS.get(get_gfx_runtime(), ()):
             continue
         name = f"a8w8_{rows}x{block}"
         w_blk, refs[name] = weight(min(rows, 32))
@@ -444,8 +482,10 @@ def check_batches(out, ref, msg):
 
 @benchmark()
 def test_batched_gemm_a8w8_compute(b, m, n, k, kernel_name, dtype=dtypes.bf16):
-    """The 32x32 batched GEMM on an explicit compute kernelName; the output starts
-    as NaN and every batch is checked against its own dequantized reference."""
+    """The 32x32 batched GEMM on an explicit kernelName (None: the heuristic's);
+    the output starts as NaN and every batch is checked against its own
+    dequantized reference. Runs gfx1250's COMPUTE_CASES and gfx950's
+    RAGGED_K_CASES and PERSIST_CASES."""
     torch.manual_seed(SEED)
     x8, xs8 = quant_act_e8m0(blockwise_randn(m, b, k, dtype=dtype), 32)
     w = blockwise_randn(b, n, k, dtype=dtype)
@@ -481,6 +521,32 @@ def test_batched_gemm_a8w8_compute(b, m, n, k, kernel_name, dtype=dtypes.bf16):
         "compute TB/s": nbytes / us / 1e6,
         "compute err": err,
     }
+
+
+def test_persist_dispatch():
+    """A _pst<p> name launches persistent exactly where every one of 256 CUs
+    gets p whole tiles of a batch-1 bf16 GEMM, and its one-tile config
+    elsewhere (another M through a padded lookup, batch 2, fused quant, a
+    different CU count). A ``_pst<p>_npl`` name keeps ``_npl`` (no kernarg
+    preload) on both."""
+    from aiter.jit.utils.chip_info import get_cu_num
+    from aiter.ops.flydsl import batched_gemm_a8w8_gfx950 as bmm_gfx950
+
+    on_256 = get_cu_num() == 256
+    for npl in ("", "_npl"):
+        name = PST2 + npl
+        plain = PST2[: PST2.rindex("_pst")] + npl
+        for b, m, n, fuse, persistent in (
+            (1, 481, 32768, False, on_256),
+            (1, 640, 32768, False, on_256),
+            (1, 480, 32768, False, False),  # 3 x 128 tiles
+            (1, 641, 32768, False, False),  # 5 x 128 tiles
+            (2, 640, 16384, False, False),  # 512 tiles over two batches
+            (1, 640, 32768, True, False),
+        ):
+            got = bmm_gfx950._persist_fallback(name, b, m, n, fuse)
+            assert got == (name if persistent else plain), (b, m, n, fuse, got)
+            assert bmm_gfx950.kernarg_preload(got) == (not npl), got
 
 
 def test_compute_operand_guards():
@@ -523,6 +589,85 @@ def test_compute_operand_guards():
         )
 
 
+def test_compute_vmem_epilogue():
+    """Force _cv and _cv_rn on batch-1 views: aligned views take the VMEM
+    store path, misaligned bases and non-16B row pitches fall back to TDM,
+    and guard regions around the output view stay untouched."""
+    from unittest.mock import patch
+
+    from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as mxfp8
+
+    if get_gfx_runtime() not in COMPUTE_GFX:
+        pytest.skip("gfx1250 compute VMEM epilogue only")
+
+    sentinel = torch.tensor(float.fromhex("0x1.5p+3"), dtype=dtypes.bf16)
+    cases = (
+        (
+            333,
+            2048,
+            1280,
+            "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn2_ps2_cv",
+        ),
+        (
+            333,
+            2048,
+            2304,
+            "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn2_ps2_cv_rn",
+        ),
+    )
+    mxfp8._lazy_import()
+    for m, n, k, kernel_name in cases:
+        torch.manual_seed(SEED)
+        x8, xs8 = quant_act_e8m0(blockwise_randn(m, 1, k, dtype=dtypes.bf16), 32)
+        w8, ws8 = quant_weight_e8m0(blockwise_randn(1, n, k, dtype=dtypes.bf16), 32, 32)
+        w_shuf = shuffle_weight(w8)[0]
+        xq = x8[:, 0]
+        xs = xs8[:, 0].view(dtypes.fp8_e8m0)
+        ws = ws8[0].view(dtypes.fp8_e8m0)
+        ref = bmm_dequant_reference(x8, xs8, w8, ws8)[:, 0]
+
+        tdm_name = kernel_name.replace("_cv", "")
+        tdm_ref = torch.full((m, n), float("nan"), dtype=dtypes.bf16)
+        mxfp8.run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
+            xq, w_shuf, xs, ws, tdm_ref, tdm_name, w_scale_32x32=True
+        )
+        assertAllclose(ref, tdm_ref.to(dtypes.fp32), tol_err_ratio=0.01, msg=tdm_name)
+
+        views = (
+            ("aligned_vmem", 32, 8, True),
+            ("misaligned_base", 16, 1, False),
+            ("misaligned_pitch", 4, 0, False),
+        )
+        with patch.object(mxfp8, "_run_compiled", wraps=mxfp8._run_compiled) as run_spy:
+            for label, pad_cols, col_off, expect_vmem in views:
+                backing = torch.full((m + 4, n + pad_cols), sentinel, dtype=dtypes.bf16)
+                out = backing[2 : 2 + m, col_off : col_off + n]
+                out.fill_(float("nan"))
+                assert (
+                    mxfp8._can_store_c_vmem(
+                        out.data_ptr(), out.stride(0), 128, out.element_size()
+                    )
+                    is expect_vmem
+                ), f"{kernel_name} {label}"
+                run_spy.reset_mock()
+                mxfp8.run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
+                    xq, w_shuf, xs, ws, out, kernel_name, w_scale_32x32=True
+                )
+                assert run_spy.call_count == 1
+                got_vmem = run_spy.call_args.kwargs["specialization_key"][-3]
+                assert (
+                    got_vmem is expect_vmem
+                ), f"{kernel_name} {label}: c_vmem_store={got_vmem}"
+                assert torch.equal(
+                    out, tdm_ref
+                ), f"{kernel_name} {label}: output mismatch"
+                mask = torch.ones_like(backing, dtype=torch.bool)
+                mask[2 : 2 + m, col_off : col_off + n] = False
+                assert bool(
+                    (backing[mask] == sentinel).all()
+                ), f"{kernel_name} {label}: wrote into guard region"
+
+
 def atom_quantize_fp8(y_bf16: torch.Tensor):
     """Torch mirror of ATOM ``quantize_fp8``: group-32 over the flattened row,
     amax floored at 1e-10, code = ceil_pow2(amax/448). ``y_bf16`` is [rows, C]."""
@@ -545,7 +690,7 @@ def test_woa_fused_quant_epilogue(b, m, n, k):
     Other shapes contribute nothing. gfx950 runs its bmm on the raw 32x32
     weight scale; it fuses one split, so the bf16 reference runs one too.
     """
-    if n % 32 or k % 128 or (b * n) % 32:
+    if n % 32 or k % _fused_quant_k() or (b * n) % 32:
         return 0, 0
     torch.manual_seed(SEED)
     o_mbn = blockwise_randn(m, b, k, dtype=dtypes.bf16)
@@ -597,6 +742,12 @@ def test_woa_fused_quant_epilogue(b, m, n, k):
     return scale_mismatch, fp8_mismatch
 
 
+def _fused_quant_k():
+    """K granularity of the fused quant check: gfx1250's n32k4 weight scale
+    needs whole 128-K groups, gfx950's bmm reads the raw 32x32 scale."""
+    return 32 if base_gfx_arch(get_gfx_runtime()) == "gfx950" else 128
+
+
 def _fused_quant_shapes(args, include_ragged_m):
     shapes = [(b, m, n, k) for b in args.batch for (m, n, k) in args.mnk]
     if include_ragged_m:
@@ -615,7 +766,7 @@ def _run_fused_quant(shapes):
     bad = 0
     ran = 0
     for b, m, n, k in shapes:
-        if n % 32 or k % 128 or (b * n) % 32:
+        if n % 32 or k % _fused_quant_k() or (b * n) % 32:
             continue
         scale_mismatch, fp8_mismatch = test_woa_fused_quant_epilogue(b, m, n, k)
         ran += 1
@@ -673,6 +824,147 @@ def test_compute_switch_penalty(
         "other compute us": us_b,
         "alternating us": us_ab,
     }
+
+
+@benchmark()
+def test_batched_gemm_a8w8_fused_tuned(b, m, n, k, kernel_name, w_scale_block="32x32"):
+    """The public fused entry must use an eligible injected compute row.
+
+    Check GEMM against a per-batch dequantized FP32 reference, then require
+    exact FP8 and E8M0 bytes versus quantizing that kernel's BF16 output.
+    """
+    from unittest.mock import patch
+
+    from aiter.jit.utils.chip_info import get_cu_num
+    from aiter.ops import batched_gemm_op_a8w8 as ops
+
+    assert w_scale_block in ("1x32", "32x32")
+    torch.manual_seed(SEED)
+    x8, xs8 = quant_act_e8m0(blockwise_randn(m, b, k, dtype=dtypes.bf16), 32)
+    w = blockwise_randn(b, n, k, dtype=dtypes.bf16)
+    w *= torch.exp2(torch.arange(b) % 4 - 1.0).to(dtypes.bf16)[:, None, None]
+    w8, ws8 = quant_weight_e8m0(w, 32, 32)
+    w_shuf = shuffle_weight(w8)
+    w_scale = ws8 if w_scale_block == "32x32" else expand_32x32_to_n32k4(ws8)
+
+    y_bf16 = torch.full((m, b, n), float("nan"), dtype=dtypes.bf16)
+    run_bmm_a8w8_mxfp8(x8, w_shuf, xs8, w_scale, y_bf16, kernel_name=kernel_name)
+    assert torch.isfinite(y_bf16).all(), "unwritten or non-finite BF16 output"
+    x_scale = torch.exp2(xs8.to(dtypes.fp32) - 127).repeat_interleave(32, -1)
+    w_dequant_scale = torch.exp2(ws8.to(dtypes.fp32) - 127)
+    w_dequant_scale = w_dequant_scale.repeat_interleave(32, -2).repeat_interleave(
+        32, -1
+    )
+    ref = torch.einsum(
+        "mbk,bnk->mbn",
+        x8.to(dtypes.fp32) * x_scale,
+        w8.to(dtypes.fp32) * w_dequant_scale,
+    )
+    gemm_errors = []
+    for batch in range(b):
+        err = checkAllclose(
+            ref[:, batch],
+            y_bf16[:, batch].to(dtypes.fp32),
+            rtol=1e-2,
+            atol=1e-2,
+            tol_err_ratio=0.01,
+            msg=f"fused tuned M={m} batch {batch} GEMM",
+        )
+        assert err <= 0.01, f"batch {batch} GEMM mismatch ratio {err}"
+        gemm_errors.append(err)
+    qref, sref = atom_quantize_fp8(y_bf16.view(m, b * n))
+
+    cfg = {"libtype": "flydsl", "kernelName": kernel_name}
+    ops._fused_quant_tuned_kernel.cache_clear()
+    try:
+        with patch.object(ops, "lookup_mxscale_bmm_config", return_value=cfg):
+            assert (
+                ops._fused_quant_tuned_kernel(
+                    b, m, n, k, w_scale_block, get_gfx_runtime(), get_cu_num()
+                )
+                == kernel_name
+            ), "fused entry discarded the eligible compute row"
+            (y8, yscale), us = run_perftest(
+                ops.batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant,
+                x8,
+                w_shuf,
+                xs8,
+                w_scale,
+            )
+    finally:
+        ops._fused_quant_tuned_kernel.cache_clear()
+
+    errors = {}
+    for label, expected, actual in (
+        ("fp8", qref, y8.view(m, b * n)),
+        ("scale", sref, yscale),
+    ):
+        err = checkAllclose(
+            expected.view(torch.uint8).to(dtypes.fp32),
+            actual.view(torch.uint8).to(dtypes.fp32),
+            rtol=0,
+            atol=0,
+            msg=f"fused tuned M={m} {label} bytes",
+        )
+        assert err == 0, f"{label} mismatch ratio {err}"
+        errors[label] = err
+    nbytes = (
+        m * b * k
+        + b * n * k
+        + xs8.numel()
+        + w_scale.numel()
+        + y8.numel()
+        + yscale.numel()
+    )
+    return {
+        "gfx": get_gfx_runtime(),
+        "fused us": us,
+        "fused TFLOPS": 2 * b * m * n * k / us / 1e6,
+        "fused TB/s": nbytes / us / 1e6,
+        "GEMM err": max(gemm_errors),
+        "FP8 err": errors["fp8"],
+        "scale err": errors["scale"],
+    }
+
+
+# Inject tuned DSV4.1 compute rows instead of depending on CSV contents. M is
+# the token-row count; include each tuning interval's lower end. At M 1153 and
+# 1216 the t256x256 cluster_m 3 row has 5 M-tiles, so it launches with
+# cluster_m 1; at M 1409 and 1472 the cluster_m 2 row has 6 and launches with 2.
+FUSED_TUNED_CASES = tuple(
+    (8, m, 1024, 4096, name)
+    for ms, name in (
+        (
+            (481, 512),
+            (
+                "flydsl_mxfp8_32_bpreshuffle_compute_wmma"
+                "_t128x128x128_mw2_nw2_nb4_sk1_cm2_cn4"
+            ),
+        ),
+        (
+            (993, 1024),
+            (
+                "flydsl_mxfp8_32_bpreshuffle_compute_wmma"
+                "_t128x256x128_mw2_nw2_nb3_sk1_cm4_cn2"
+            ),
+        ),
+        (
+            (1153, 1216),
+            (
+                "flydsl_mxfp8_32_bpreshuffle_compute_wmma"
+                "_t256x256x128_mw2_nw2_nb2_sk1_cm3_cn2"
+            ),
+        ),
+        (
+            (1409, 1472),
+            (
+                "flydsl_mxfp8_32_bpreshuffle_compute_wmma"
+                "_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn1"
+            ),
+        ),
+    )
+    for m in ms
+)
 
 
 def summarize(title: str, rows: list) -> None:
@@ -744,6 +1036,7 @@ def main():
     custom_shape = any(flag in sys.argv for flag in ("-s", "--mnk", "-b", "--batch"))
     if gfx in COMPUTE_GFX:
         test_compute_operand_guards()
+        test_compute_vmem_epilogue()
         summarize(
             "batched_gemm a8w8 on explicit compute kernelNames",
             [test_batched_gemm_a8w8_compute(*case) for case in COMPUTE_CASES],
@@ -751,6 +1044,10 @@ def main():
         summarize(
             "compute kernels run alternately vs back to back",
             [test_compute_switch_penalty(*case) for case in SWITCH_CASES],
+        )
+        summarize(
+            "fused-quant entry on injected tuned compute rows",
+            [test_batched_gemm_a8w8_fused_tuned(*case) for case in FUSED_TUNED_CASES],
         )
 
     if epilogue_only:
@@ -776,6 +1073,17 @@ def main():
         ):
             gemm_rows.append(test_batched_gemm(b, m, n, k, dtype, layout))
         summarize("batched_gemm (a8w4 and a8w8, each vs its BF16 reference)", gemm_rows)
+
+    if arch == "gfx950" and not custom_shape:
+        summarize(
+            "gfx950 bmm on a ragged K vs its dequantized reference",
+            [test_batched_gemm_a8w8_compute(*case) for case in RAGGED_K_CASES],
+        )
+        test_persist_dispatch()
+        summarize(
+            "gfx950 persistent bmm (_pst) vs its dequantized reference",
+            [test_batched_gemm_a8w8_compute(*case) for case in PERSIST_CASES],
+        )
 
     if arch in ("gfx1250", "gfx950"):
         _run_fused_quant(_fused_quant_shapes(args, include_ragged_m=not custom_shape))

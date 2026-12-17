@@ -1,5 +1,5 @@
 ---
-applyTo: "aiter/ops/flydsl/**,aiter/ops/*.py,op_tests/**/*flydsl*.py,op_tests/flydsl_tests/**,op_tests/op_benchmarks/flydsl/**,aiter/aot/flydsl/**,aiter/jit/utils/chip_info.py"
+applyTo: "aiter/ops/flydsl/**,aiter/ops/*.py,op_tests/**/*flydsl*.py,op_tests/flydsl_tests/**,op_tests/op_benchmarks/flydsl/**,aiter/aot/flydsl/**,aiter/jit/utils/chip_info.py,op_tests/multigpu_tests/test_mega_moe*.py"
 ---
 
 # AITER FlyDSL / ops wrappers — PR review rules
@@ -11,6 +11,7 @@ file does not repeat them.
 |---|---|
 | New or changed `@flyc.kernel` / `@flyc.jit` body, layouts, copy/MMA, LDS | `.claude/skills/flydsl-kernel-authoring/SKILL.md` |
 | Migration off legacy IR (`ArithValue`, `fx.Index`, `buffer_ops`, raw dialects, `SmemPtr`), helper reuse, `_run_compiled` | `.claude/skills/flydsl-kernel-code-cleanup/SKILL.md` |
+| A launch moved to, or changed on, the `export_to_c` AOT cache (`aot_factory`, `bind_aot`, `.lazy()`, `specialization_key`) | `.claude/skills/flydsl-aot-export/SKILL.md` |
 | A FlyDSL test (`op_tests/**/*flydsl*.py`, `op_tests/flydsl_tests/**`) or any new FlyDSL test suite | `.claude/skills/aiter-op-test/SKILL.md` |
 
 Judge the kernel against aiter's pinned FlyDSL in `requirements.txt`, not a
@@ -79,6 +80,11 @@ These found real bugs in the same period:
   descales, fnuz dtypes on gfx942) instead of silently dropping them.
 - One kernel backend per PR (`README.md`), with stacked PRs when one depends on
   another. Do not apply it to pure renames or one-line test or device fixes.
+- MegaMoE CI budget: a PR that adds an instance, case, shape or route to
+  `test_mega_moe_v2.py --suite ci` or to the `test_mega_moe_tp.py` command in
+  `.github/scripts/aiter_test.sh`, or makes an existing one larger, shows both
+  steps together staying under 5 minutes cold on MI355X. Otherwise ask for the
+  coverage to go into an existing row.
 
 ## Architecture helpers (do not invent a mixed-device finding)
 
