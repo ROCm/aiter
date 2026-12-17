@@ -633,7 +633,7 @@ def sp_fused_sconv(
 
     if any_fake:
         cur_stream = fx.Stream(None)
-        ptr_args = (0,) * 20
+        ptr_args = (0,) * 19
     else:
         cur_stream = _ts.current_stream_arg(device)
         use_ctx = ctx is not None and world > 1
@@ -655,7 +655,6 @@ def sp_fused_sconv(
             int(track_rows.data_ptr()) if has_track else 0,
             int(track_mask.data_ptr()) if has_track else 0,
             int(owned.data_ptr()),
-            int(ctx.ipc_me_va) if use_ctx else 0,
             int(ctx.peer_ipc_tab.data_ptr()) if use_ctx else 0,
             int(ctx.ctrl_buf.data_ptr()) if use_ctx else 0,
         )

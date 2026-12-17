@@ -299,7 +299,6 @@ def build_sp_short_conv_launcher(
         track_rows_va: fx.Int64,
         track_mask_va: fx.Int64,
         owned_va: fx.Int64,
-        ipc_me_va: fx.Int64,
         peer_ipc_tab_va: fx.Int64,
         ctrl_va: fx.Int64,
         valid_rows_i32: fx.Int32,
@@ -819,6 +818,7 @@ def build_sp_short_conv_launcher(
         # =====================================================================
         if fx.const_expr(world > 1):  # noqa: SIM102
             if wg_x == fx.Int32(0):
+                ipc_me_va = comm.wave_uniform_i64(_load_i64(peer_ipc_tab_va, rank_i32))
                 epoch_u64 = fx.Int64(fx.Uint32(epoch_i32))
                 min_ack_u64 = (epoch_i32 > fx.Int32(HALO_SLOTS)).select(
                     epoch_u64 - fx.Int64(HALO_SLOTS), fx.Int64(0)
@@ -1318,7 +1318,6 @@ def build_sp_short_conv_launcher(
         track_rows_va: fx.Int64,
         track_mask_va: fx.Int64,
         owned_va: fx.Int64,
-        ipc_me_va: fx.Int64,
         peer_ipc_tab_va: fx.Int64,
         ctrl_va: fx.Int64,
         valid_rows_i32: fx.Int32,
@@ -1348,7 +1347,6 @@ def build_sp_short_conv_launcher(
             track_rows_va,
             track_mask_va,
             owned_va,
-            ipc_me_va,
             peer_ipc_tab_va,
             ctrl_va,
             valid_rows_i32,
