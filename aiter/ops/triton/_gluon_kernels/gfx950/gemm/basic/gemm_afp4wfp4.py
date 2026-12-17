@@ -429,6 +429,49 @@ def _split_scales(scales, layout: gl.constexpr):
     return top, bot
 
 
+@gluon.jit
+def _mfma_quadrants(a, a_scale, b, b_scale, acc):
+    """Add one K step to the four quadrant accumulators, in the order of the main
+    loop. a and b are (top, bottom) and (left, right), acc is (tl, bl, tr, br)."""
+    acc_tl = gl.amd.cdna4.mfma_scaled(
+        a=a[0],
+        a_scale=a_scale[0],
+        a_format="e2m1",
+        b=b[0],
+        b_scale=b_scale[0],
+        b_format="e2m1",
+        acc=acc[0],
+    )
+    acc_bl = gl.amd.cdna4.mfma_scaled(
+        a=a[1],
+        a_scale=a_scale[1],
+        a_format="e2m1",
+        b=b[0],
+        b_scale=b_scale[0],
+        b_format="e2m1",
+        acc=acc[1],
+    )
+    acc_tr = gl.amd.cdna4.mfma_scaled(
+        a=a[0],
+        a_scale=a_scale[0],
+        a_format="e2m1",
+        b=b[1],
+        b_scale=b_scale[1],
+        b_format="e2m1",
+        acc=acc[2],
+    )
+    acc_br = gl.amd.cdna4.mfma_scaled(
+        a=a[1],
+        a_scale=a_scale[1],
+        a_format="e2m1",
+        b=b[1],
+        b_scale=b_scale[1],
+        b_format="e2m1",
+        acc=acc[3],
+    )
+    return acc_tl, acc_bl, acc_tr, acc_br
+
+
 _gemm_afp4wfp4_preshuffle_pingpong_repr = make_kernel_repr(
     "_gemm_afp4wfp4_preshuffle_pingpong_kernel",
     ["BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K", "GROUP_SIZE_M", "NUM_WARPS"],
@@ -696,43 +739,12 @@ def _gemm_afp4wfp4_preshuffle_pingpong_kernel(
         a_bot = smem_a_bot.index(0).load(dot_a_layout)
         b_left = _load_preshuffled_b(smem_b_left, 0, dot_b_layout)
         b_right = _load_preshuffled_b(smem_b_right, 0, dot_b_layout)
-        as_top, as_bot = _split_scales(a_scales, linear_as_half)
-        bs_left, bs_right = _split_scales(b_scales, linear_bs_half)
-        acc_tl = gl.amd.cdna4.mfma_scaled(
-            a=a_top,
-            a_scale=as_top,
-            a_format="e2m1",
-            b=b_left,
-            b_scale=bs_left,
-            b_format="e2m1",
-            acc=acc_tl,
-        )
-        acc_bl = gl.amd.cdna4.mfma_scaled(
-            a=a_bot,
-            a_scale=as_bot,
-            a_format="e2m1",
-            b=b_left,
-            b_scale=bs_left,
-            b_format="e2m1",
-            acc=acc_bl,
-        )
-        acc_tr = gl.amd.cdna4.mfma_scaled(
-            a=a_top,
-            a_scale=as_top,
-            a_format="e2m1",
-            b=b_right,
-            b_scale=bs_right,
-            b_format="e2m1",
-            acc=acc_tr,
-        )
-        acc_br = gl.amd.cdna4.mfma_scaled(
-            a=a_bot,
-            a_scale=as_bot,
-            a_format="e2m1",
-            b=b_right,
-            b_scale=bs_right,
-            b_format="e2m1",
-            acc=acc_br,
+        acc_tl, acc_bl, acc_tr, acc_br = _mfma_quadrants(
+            (a_top, a_bot),
+            _split_scales(a_scales, linear_as_half),
+            (b_left, b_right),
+            _split_scales(b_scales, linear_bs_half),
+            (acc_tl, acc_bl, acc_tr, acc_br),
         )
         gl.barrier()  # WAR: the prologue below refills stage 0
 
@@ -885,41 +897,12 @@ def _gemm_afp4wfp4_preshuffle_pingpong_kernel(
         gl.barrier()
         a_bot = smem_a_bot.index(0).load(dot_a_layout)
         b_right = _load_preshuffled_b(smem_b_right, 0, dot_b_layout)
-        acc_tl = gl.amd.cdna4.mfma_scaled(
-            a=a_top,
-            a_scale=as_top,
-            a_format="e2m1",
-            b=b_left,
-            b_scale=bs_left,
-            b_format="e2m1",
-            acc=acc_tl,
-        )
-        acc_bl = gl.amd.cdna4.mfma_scaled(
-            a=a_bot,
-            a_scale=as_bot,
-            a_format="e2m1",
-            b=b_left,
-            b_scale=bs_left,
-            b_format="e2m1",
-            acc=acc_bl,
-        )
-        acc_tr = gl.amd.cdna4.mfma_scaled(
-            a=a_top,
-            a_scale=as_top,
-            a_format="e2m1",
-            b=b_right,
-            b_scale=bs_right,
-            b_format="e2m1",
-            acc=acc_tr,
-        )
-        acc_br = gl.amd.cdna4.mfma_scaled(
-            a=a_bot,
-            a_scale=as_bot,
-            a_format="e2m1",
-            b=b_right,
-            b_scale=bs_right,
-            b_format="e2m1",
-            acc=acc_br,
+        acc_tl, acc_bl, acc_tr, acc_br = _mfma_quadrants(
+            (a_top, a_bot),
+            (as_top, as_bot),
+            (b_left, b_right),
+            (bs_left, bs_right),
+            (acc_tl, acc_bl, acc_tr, acc_br),
         )
         a_scales = _load_preshuffled_scales(smem_as, 1, linear_as)
         b_scales = _load_preshuffled_scales(smem_bs, 1, linear_bs)
@@ -927,43 +910,12 @@ def _gemm_afp4wfp4_preshuffle_pingpong_kernel(
         a_bot = smem_a_bot.index(1).load(dot_a_layout)
         b_left = _load_preshuffled_b(smem_b_left, 1, dot_b_layout)
         b_right = _load_preshuffled_b(smem_b_right, 1, dot_b_layout)
-        as_top, as_bot = _split_scales(a_scales, linear_as_half)
-        bs_left, bs_right = _split_scales(b_scales, linear_bs_half)
-        acc_tl = gl.amd.cdna4.mfma_scaled(
-            a=a_top,
-            a_scale=as_top,
-            a_format="e2m1",
-            b=b_left,
-            b_scale=bs_left,
-            b_format="e2m1",
-            acc=acc_tl,
-        )
-        acc_bl = gl.amd.cdna4.mfma_scaled(
-            a=a_bot,
-            a_scale=as_bot,
-            a_format="e2m1",
-            b=b_left,
-            b_scale=bs_left,
-            b_format="e2m1",
-            acc=acc_bl,
-        )
-        acc_tr = gl.amd.cdna4.mfma_scaled(
-            a=a_top,
-            a_scale=as_top,
-            a_format="e2m1",
-            b=b_right,
-            b_scale=bs_right,
-            b_format="e2m1",
-            acc=acc_tr,
-        )
-        acc_br = gl.amd.cdna4.mfma_scaled(
-            a=a_bot,
-            a_scale=as_bot,
-            a_format="e2m1",
-            b=b_right,
-            b_scale=bs_right,
-            b_format="e2m1",
-            acc=acc_br,
+        acc_tl, acc_bl, acc_tr, acc_br = _mfma_quadrants(
+            (a_top, a_bot),
+            _split_scales(a_scales, linear_as_half),
+            (b_left, b_right),
+            _split_scales(b_scales, linear_bs_half),
+            (acc_tl, acc_bl, acc_tr, acc_br),
         )
 
     # Quadrant (i, j) starts at row i * HALF_M and column j * HALF_N of the tile.

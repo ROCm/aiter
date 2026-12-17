@@ -80,7 +80,7 @@ is around 10^5 configs per M, a gluon family a few hundred to a few thousand.
 ## Backends
 
 `--backend` defaults to what the wrapper picks on this arch (gluon on gfx1250 for the families that
-have a gluon kernel). Wrappers without a `backend=` argument, such as `gemm_afp4wfp4_preshuffle`,
+have a gluon kernel). Wrappers without a `backend=` argument, such as `gemm_a16wfp4`,
 cannot be forced onto the other backend; the driver refuses.
 
 ## Timing

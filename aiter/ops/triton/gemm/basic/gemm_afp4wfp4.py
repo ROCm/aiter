@@ -44,8 +44,6 @@ _GLUON_DEFAULT_ARCHS = (
 
 def _pingpong_env_unsupported():
     """Return why the ping-pong kernel is not used on this device, or None."""
-    if arch_info.get_arch() != "gfx950":
-        return "arch"
     try:
         num_xcds = get_num_xcds(default=None)
     except (RuntimeError, OSError):

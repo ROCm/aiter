@@ -4,8 +4,6 @@ import math
 import torch
 import triton
 
-from aiter.ops.triton._triton_kernels.gemm.basic.gemm_afp4wfp4 import _get_config
-from aiter.ops.triton.gemm.basic import gemm_afp4wfp4 as gemm_afp4wfp4_module
 from aiter.ops.triton.gemm.basic.gemm_afp4wfp4 import (
     gemm_afp4wfp4 as triton_gemm_afp4wfp4,
 )
@@ -42,7 +40,6 @@ def bench_gemm_fn(
     layout: str,
     preshuffle: bool,
     gluon: bool,
-    compute_bound: bool = False,
 ):
     c_dtype = torch.bfloat16
 
@@ -67,23 +64,7 @@ def bench_gemm_fn(
 
     rot_bufs = bencher.build_pool([_p_gen], [_out_vals_keys])
 
-    if compute_bound:
-        # Explicit config: the gfx950 Gluon compute_bound (ping-pong) kernel, with
-        # the tile of the gluon config.
-        config, _ = _get_config(M, N, K // 2, True, backend="gluon")
-        config["kernel_type"] = "compute_bound"
-        b = rot_bufs[0]
-        reason = gemm_afp4wfp4_module._preshuffle_pingpong_unsupported(
-            b[x_key], b[w_key], b["x_scales"], b["w_scales"], b["y"], c_dtype, config
-        )
-        if reason is not None:
-            raise RuntimeError(
-                f"compute_bound kernel cannot run M={M} N={N} K={K}: {reason}"
-            )
-        kernel_fn = functools.partial(
-            gemm_afp4wfp4_preshuffle, dtype=c_dtype, config=config, backend="gluon"
-        )
-    elif preshuffle:
+    if preshuffle:
         kernel_fn = functools.partial(
             gemm_afp4wfp4_preshuffle,
             dtype=c_dtype,
@@ -183,7 +164,6 @@ def run_model_benchmark(args):
             args.layout,
             args.preshuffle,
             args.gluon,
-            args.compute_bound,
         )
 
     bench_gemm_afp4wfp4.run(save_path="." if args.o else None, print_data=True)
@@ -207,7 +187,6 @@ def run_shape_benchmark(args):
             args.layout,
             args.preshuffle,
             args.gluon,
-            args.compute_bound,
         )
 
     bench_gemm_afp4wfp4.run(save_path="." if args.o else None, print_data=True)
@@ -230,17 +209,7 @@ def parse_args(args: list[str] | None = None):
         help="Use the Gluon backend. With --shuffle/--preshuffle on gfx950, the gluon "
         "config selects the kernel.",
     )
-    parser.add_argument(
-        "--compute-bound",
-        action="store_true",
-        help="Use the gfx950 Gluon compute_bound kernel through an explicit config "
-        '(kernel_type="compute_bound"). Needs --shuffle/--preshuffle. Fails if the '
-        "inputs cannot use it.",
-    )
-    parsed, defaults = get_ff_args(parser, args=args)
-    if parsed.compute_bound and not parsed.preshuffle:
-        parser.error("--compute-bound needs --shuffle/--preshuffle")
-    return parsed, defaults
+    return get_ff_args(parser, args=args)
 
 
 def main(args: list[str] | None = None) -> None:
