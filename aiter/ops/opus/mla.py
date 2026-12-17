@@ -161,6 +161,25 @@ def opus_mla_v4_prefill_a16w16_gfx1250_fwd(
 
 
 @compile_ops(PREFILL_MD_NAME, ffi_type="ctypes")
+def opus_mla_v4_prefill_a8w8_vllm_gfx950_fwd(
+    q: torch.Tensor,  # [N, H, 512] bf16, quantized in the kernel prologue
+    unified_kv: torch.Tensor,  # [nb, block_size, 584] uint8 vLLM fp8_ds_mla (prefix)
+    kv_indices_prefix: torch.Tensor,  # global slots phys_block * block_size + pos
+    kv_indptr_prefix: torch.Tensor,
+    kv: torch.Tensor,  # [nb, block_size, 584] uint8 vLLM fp8_ds_mla (extend)
+    kv_indices_extend: torch.Tensor,
+    kv_indptr_extend: torch.Tensor,
+    attn_sink: torch.Tensor | None,  # [H] fp32
+    out: torch.Tensor,
+    softmax_scale: float,
+    num_splits: int = 1,
+    partial_o: torch.Tensor | None = None,  # [N, num_splits, H, 512] fp32
+    partial_max: torch.Tensor | None = None,  # [N, num_splits, H] fp32
+    partial_sum: torch.Tensor | None = None,  # [N, num_splits, H] fp32
+) -> None: ...
+
+
+@compile_ops(PREFILL_MD_NAME, ffi_type="ctypes")
 def opus_mla_v4_prefill_a8w8_gfx950_fwd(
     q_nope: torch.Tensor,
     q_rope: torch.Tensor,

@@ -20,6 +20,7 @@
 #include "opus/gfx950/mla_v41_prefill_a8w8_16mx1_16nx4.hpp"
 #include "opus/gfx950/mla_v4_prefill_a16w16_16mx1_16nx4.hpp"
 #include "opus/gfx950/mla_v4_prefill_a8w8_16mx1_16nx4.hpp"
+#include "opus/gfx950/mla_v4_prefill_a8w8_vllm_16mx1_16nx4.hpp"
 
 #include <cstddef>
 
@@ -317,6 +318,90 @@ opus_mla_v4_prefill_a8w8_kargs(aiter_tensor_t* q_nope,
     return kargs;
 }
 
+// ---- MLA v4 direct vLLM 584 B fp8_ds_mla arguments ------------------------------------------
+
+static constexpr int kVllmTokenBytes = 584; // accounting width; the intra-block token stride is 576
+
+// A vLLM paged cache [num_blocks, block_size, 584] uint8: validation and the block geometry the kernels address.
+static void opus_mla_v4_vllm_cache_check(const char* name, const aiter_tensor_t* kv, int* block_size, int* block_shift, int* block_stride_bytes)
+{
+    AITER_CHECK(kv->dim() == 3 && kv->dtype() == AITER_DTYPE_u8 && kv->size(2) == kVllmTokenBytes,
+                name,
+                " must be a 3-D uint8 [num_blocks, block_size, 584]");
+    const int64_t bs = kv->size(1);
+    AITER_CHECK(bs > 0 && (bs & (bs - 1)) == 0, name, " block_size must be a power of 2, got ", bs);
+    AITER_CHECK(kv->stride(2) == 1 && kv->stride(1) == kVllmTokenBytes,
+                name,
+                " must be contiguous along [block_size, 584]");
+    const int64_t stride_bytes = kv->stride(0);
+    AITER_CHECK(stride_bytes >= bs * kVllmTokenBytes && stride_bytes % 16 == 0 && stride_bytes <= INT32_MAX,
+                name,
+                " block stride must be >= block_size * 584, a multiple of 16 B and < 2 GiB");
+    AITER_CHECK(reinterpret_cast<uintptr_t>(kv->data_ptr()) % 16 == 0, name, " base must be 16-byte aligned");
+    *block_size         = static_cast<int>(bs);
+    *block_shift        = __builtin_ctzll(static_cast<unsigned long long>(bs));
+    *block_stride_bytes = static_cast<int>(stride_bytes);
+}
+
+// The direct-vLLM kernels' validation and arguments (`kargs.N` 0: nothing to run).
+static opus_mla_v4_prefill_vllm_kargs opus_mla_v4_prefill_vllm_kargs_of(aiter_tensor_t* q,
+                                                                        aiter_tensor_t* unified_kv,
+                                                                        aiter_tensor_t* kv_indices_prefix,
+                                                                        aiter_tensor_t* kv_indptr_prefix,
+                                                                        aiter_tensor_t* kv,
+                                                                        aiter_tensor_t* kv_indices_extend,
+                                                                        aiter_tensor_t* kv_indptr_extend,
+                                                                        aiter_tensor_t* attn_sink,
+                                                                        aiter_tensor_t* out,
+                                                                        float softmax_scale)
+{
+    AITER_CHECK(q->dim() == 3 && q->dtype() == AITER_DTYPE_bf16 && q->size(2) == 512,
+                "q must be a 3-D bf16 [N, H, 512]");
+    AITER_CHECK(out->dim() == 3 && out->dtype() == AITER_DTYPE_bf16 && out->size(2) == 512 &&
+                    out->size(0) == q->size(0) && out->size(1) == q->size(1),
+                "out must be a bf16 [N, H, 512]");
+    AITER_CHECK(q->stride(2) == 1 && q->stride(1) >= 512 && q->stride(1) % 8 == 0 && q->stride(0) <= INT32_MAX &&
+                    reinterpret_cast<uintptr_t>(q->data_ptr()) % 16 == 0,
+                "q must be contiguous along the head dim with 16-byte aligned rows");
+    AITER_CHECK(out->stride(2) == 1 && out->stride(1) >= 512 && out->stride(0) <= INT32_MAX,
+                "out must be contiguous along the head dim");
+    for(const aiter_tensor_t* t : {kv_indptr_prefix, kv_indices_prefix, kv_indptr_extend, kv_indices_extend})
+        AITER_CHECK(t->dtype() == AITER_DTYPE_i32 && t->is_contiguous(), "kv_indptr/kv_indices must be contiguous int32");
+
+    const int N = static_cast<int>(q->size(0));
+    const int H = static_cast<int>(q->size(1));
+    AITER_CHECK(kv_indptr_prefix->size(0) == N + 1 && kv_indptr_extend->size(0) == N + 1,
+                "kv_indptr length must be N+1");
+    if(attn_sink)
+        AITER_CHECK(attn_sink->dim() == 1 && attn_sink->size(0) == H && attn_sink->dtype() == AITER_DTYPE_fp32 &&
+                        attn_sink->is_contiguous(),
+                    "attn_sink must be a contiguous fp32 [H]");
+
+    opus_mla_v4_prefill_vllm_kargs kargs{};
+    kargs.N = N;
+    kargs.H = H;
+    if(N == 0)
+        return kargs;
+    opus_mla_v4_vllm_cache_check("unified_kv", unified_kv, &kargs.prefix_block_size, &kargs.prefix_block_shift, &kargs.prefix_block_stride_bytes);
+    opus_mla_v4_vllm_cache_check("kv", kv, &kargs.extend_block_size, &kargs.extend_block_shift, &kargs.extend_block_stride_bytes);
+
+    kargs.q_ptr             = q->data_ptr();
+    kargs.unified_kv_ptr    = unified_kv->data_ptr();
+    kargs.kv_ptr            = kv->data_ptr();
+    kargs.attn_sink_ptr     = attn_sink ? attn_sink->data_ptr() : nullptr;
+    kargs.out_ptr           = out->data_ptr();
+    kargs.kv_indptr_prefix  = reinterpret_cast<const int*>(kv_indptr_prefix->data_ptr());
+    kargs.kv_indices_prefix = reinterpret_cast<const int*>(kv_indices_prefix->data_ptr());
+    kargs.kv_indptr_extend  = reinterpret_cast<const int*>(kv_indptr_extend->data_ptr());
+    kargs.kv_indices_extend = reinterpret_cast<const int*>(kv_indices_extend->data_ptr());
+    kargs.stride_q_n        = static_cast<int>(q->stride(0));
+    kargs.stride_q_h        = static_cast<int>(q->stride(1));
+    kargs.stride_o_n        = static_cast<int>(out->stride(0));
+    kargs.stride_o_h        = static_cast<int>(out->stride(1));
+    kargs.softmax_scale     = softmax_scale;
+    return kargs;
+}
+
 // ---- MLA v4.1 arguments -------------------------------------------------------------------
 
 static constexpr int kV41DHead     = 512;
@@ -485,8 +570,12 @@ using V4A16W16Traits16mx1 =
 template <bool SPLIT = false>
 using V4A8W8Traits16mx1 =
     opus_mla_v4_prefill_a8w8_16mx1_16nx4_traits<16, 64, 4, fp8_t, bf16_t, bf16_t, SPLIT>;
+template <bool SPLIT = false>
+using V4A8W8VllmTraits16mx1 =
+    opus_mla_v4_prefill_a8w8_vllm_16mx1_16nx4_traits<16, 64, 4, fp8_t, bf16_t, bf16_t, SPLIT>;
 constexpr const char* kV4A16W16Co32mx4 = "mla_opus/opus_mla_v4_prefill_a16w16_32mx4_32nx1.co";
 constexpr const char* kV4A8W8Co32mx4   = "mla_opus/opus_mla_v4_prefill_a8w8_32mx4_32nx1.co";
+constexpr const char* kV4A8W8VllmCo32mx4 = "mla_opus/opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1.co";
 
 // Launches `<name>_kernel` of `co`, or `<name>_split_kernel` for split-K, over grid
 // (N, H blocks, num_splits).
@@ -634,6 +723,65 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     {
         gfx950_v4_launch_32mx4<opus_mla_v4_prefill_a8w8_32mx4_32nx1_traits<>>(
             "opus_mla_v4_prefill_a8w8_32mx4_32nx1", kV4A8W8Co32mx4, kargs, split, stream);
+    }
+    if(num_splits > 1)
+        opus_mla_prefill_split_reduce<__hip_bfloat16>(
+            split, kargs.attn_sink_ptr, out, N, H, stream);
+}
+
+// Direct vLLM 584 B fp8_ds_mla caches + bf16 Q (quantized in the kernel prologue); H <= 32 JIT 16mx1, else the
+// 32mx4_32nx1 code object.
+AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
+    opus_mla_v4_prefill_a8w8_vllm_gfx950_fwd,
+    (aiter_tensor_t* q,
+     aiter_tensor_t* unified_kv,
+     aiter_tensor_t* kv_indices_prefix,
+     aiter_tensor_t* kv_indptr_prefix,
+     aiter_tensor_t* kv,
+     aiter_tensor_t* kv_indices_extend,
+     aiter_tensor_t* kv_indptr_extend,
+     aiter_tensor_t* attn_sink, // [H] fp32 (nullable)
+     aiter_tensor_t* out,
+     float softmax_scale,
+     int num_splits,
+     aiter_tensor_t* partial_o,   // [N, num_splits, H, 512] fp32 (nullable if num_splits 1)
+     aiter_tensor_t* partial_max, // [N, num_splits, H] fp32 (nullable if num_splits 1)
+     aiter_tensor_t* partial_sum, // [N, num_splits, H] fp32 (nullable if num_splits 1)
+     hipStream_t stream),
+    (q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv, kv_indices_extend, kv_indptr_extend,
+     attn_sink, out, softmax_scale, num_splits, partial_o, partial_max, partial_sum, stream))
+{
+    const opus_mla_v4_prefill_vllm_kargs kargs = opus_mla_v4_prefill_vllm_kargs_of(
+        q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv, kv_indices_extend, kv_indptr_extend,
+        attn_sink, out, softmax_scale);
+    const int N = kargs.N;
+    const int H = kargs.H;
+    const opus_mla_prefill_split_args split =
+        opus_mla_prefill_split_buffers(partial_o, partial_max, partial_sum, N, H, num_splits);
+    if(N == 0)
+        return;
+
+    HipDeviceGuard guard(q->device_id);
+
+    if(H <= 32)
+    {
+        auto launch = [&](auto traits, const auto& args) {
+            using KTraits = decltype(traits);
+            const dim3 grid(N, ceil_div(H, KTraits::Q_TILE_SIZE * KTraits::T_M), num_splits);
+            opus_mla_v4_prefill_a8w8_vllm_16mx1_16nx4_kernel<KTraits>
+                <<<grid, KTraits::BLOCK_SIZE, 0, stream>>>(args);
+        };
+        if(num_splits > 1)
+            launch(V4A8W8VllmTraits16mx1<true>{},
+                   opus_mla_prefill_split_kargs<opus_mla_v4_prefill_vllm_kargs>{kargs, split});
+        else
+            launch(V4A8W8VllmTraits16mx1<>{}, kargs);
+        HIP_CALL_LAUNCH(hipGetLastError());
+    }
+    else
+    {
+        gfx950_v4_launch_32mx4<opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1_traits<>>(
+            "opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1", kV4A8W8VllmCo32mx4, kargs, split, stream);
     }
     if(num_splits > 1)
         opus_mla_prefill_split_reduce<__hip_bfloat16>(
