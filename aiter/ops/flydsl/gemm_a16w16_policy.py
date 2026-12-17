@@ -374,8 +374,7 @@ def get_flydsl_a16w16_configs(
     if get_gfx_runtime() != "gfx950":
         return []
 
-    # Past 16, only the counts that the smallest shapes use.
-    split_k_candidates = list(range(1, 17)) + [20, 24, 28, 32]
+    split_k_candidates = list(range(1, 17))
     selections = {
         "block_m": [16, 32, 48, 64, 80, 96, 128, 256],
         "block_n": [16, 32, 64, 80, 96, 128, 160, 256],
