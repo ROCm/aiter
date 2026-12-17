@@ -314,7 +314,7 @@ def flydsl_flash_attn_func(
     if arch_base.startswith(("gfx110", "gfx115")):
         # gfx11 (RDNA3 / RDNA3.5) has its own wrapper and kernel; not gfx117x,
         # whose WMMA operands follow the gfx12 layout.
-        from .fmha_gfx11 import flash_attn_func_gfx11
+        from .kernels.fmha_gfx1100.fmha_gfx11 import flash_attn_func_gfx11
 
         return flash_attn_func_gfx11(
             q,
@@ -630,7 +630,7 @@ def flydsl_flash_attn_varlen_func(
             "flydsl_flash_attn_varlen_func requires gfx110x / gfx115x, "
             f"got {arch_base or 'no CUDA device'!r}"
         )
-    from .fmha_gfx11 import flash_attn_varlen_func_gfx11
+    from .kernels.fmha_gfx1100.fmha_gfx11 import flash_attn_varlen_func_gfx11
 
     return flash_attn_varlen_func_gfx11(
         q,
@@ -940,7 +940,7 @@ def flydsl_flash_attn_varlen_qkv_rope_fwd(
         return None
     if not _device_arch_base(qkv).startswith(("gfx110", "gfx115")):
         return None
-    from .fmha_gfx11 import flash_attn_varlen_qkv_rope_fwd_gfx11
+    from .kernels.fmha_gfx1100.fmha_gfx11 import flash_attn_varlen_qkv_rope_fwd_gfx11
 
     return flash_attn_varlen_qkv_rope_fwd_gfx11(
         qkv,
