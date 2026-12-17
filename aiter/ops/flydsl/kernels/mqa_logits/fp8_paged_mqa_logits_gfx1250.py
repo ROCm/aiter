@@ -188,6 +188,7 @@ def _build_kernel(
         kv_rsrc = kv_t.rsrc
         kv_base = buf_base_i64(KV_cache)
         table_rsrc = table_t.rsrc
+        table_address = buf_base_i64(kv_indices)
 
         nn = (has_next_n_lens != 0).select(
             _imin(fx.Int32(nn_t[pid_batch]), fx.Int32(next_n)), fx.Int32(next_n)
@@ -210,6 +211,8 @@ def _build_kernel(
         def _load_physical(tile):
             if const_expr(block_size == TILE):
                 slot = _imin(tile, tile_count - 1)
+                address = table_address + fx.Int64(table_base + slot) * 4
+                return fx.Int32(_global_load(address, 1, T.i32))
             else:
                 slot = udiv(_token_of(tile), block_size)
             return fx.Int32(
