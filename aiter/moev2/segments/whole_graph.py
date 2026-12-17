@@ -306,12 +306,19 @@ class WholeGraph(Segment):
         metadata = run.metadata
         if metadata.full_impl is None:
             raise NotImplementedError(f"{self.name}: no whole-graph implementation")
-        if run.token_num == 0:
-            # The lookup rounds 0 tokens up to the 1-token row, whose kernels plan for
-            # at least one token: legacy returns the empty output instead.
-            run.values["out"] = torch.empty(
-                (0, c.model_dim), dtype=run.dtype, device=run.device
-            )
+        hidden_states = c["hidden_states"]
+        tokens = run.token_num if hidden_states is None else hidden_states.shape[0]
+        if tokens == 0:
+            # No tokens (an idle data-parallel rank's dummy step): the lookup
+            # rounds 0 up to the 1-token row, whose whole-graph kernels plan for
+            # at least one token, so answer here as legacy _fused_moe_impl does:
+            # the caller's output when given, else an empty one.
+            output = c["output"]
+            if output is None:
+                output = torch.empty(
+                    (0, c.model_dim), dtype=run.dtype, device=run.device
+                )
+            run.values["out"] = output
             return
         request = FusedMoeRequest(
             hidden_states=c["hidden_states"],
