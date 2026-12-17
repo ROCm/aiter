@@ -41,7 +41,7 @@ TABLE = {
 def test_opus_a16w16_lookup(monkeypatch, n, cu_num, device, expected):
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", DEVICES.get)
     monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
-    monkeypatch.setattr(chip_info, "_current_device", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
     monkeypatch.setattr(policy, "_load_a16w16_opus_tuned", lambda: TABLE)
     policy.lookup_a16w16_opus_config.cache_clear()
     config = policy.lookup_a16w16_opus_config(
