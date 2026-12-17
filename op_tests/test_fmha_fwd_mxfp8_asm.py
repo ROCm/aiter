@@ -1230,6 +1230,54 @@ def test_fmha_fwd_mxfp8_paged_rejects_invalid_args():
 
 
 @_requires_gfx1250
+def test_paged_independent_band_rescale():
+    # On 256 CUs the first TQ256 tile sees 64768 keys. After 64 warmup
+    # blocks and before its 640-key tail, hit both ends of the interior.
+    sq, sk = 1025, 65537
+    peak_logit, peak_value = 14.0, 1.0 / 32
+    peaks = torch.tensor([64, 65, 499, 500]) * PAGED_KV_BLOCK
+    rows = torch.arange(sq)
+    # A record in one 16-row band must not rescale its neighbours.
+    active = (rows[:, None] // 16) % 4 == torch.arange(32) % 4
+    q = torch.zeros((sq, 32, 64))
+    q[:, :, 0] = active
+    k = torch.zeros((sk, 4, 64))
+    k[peaks, torch.arange(4), 0] = peak_logit / PAGED_SOFTMAX_SCALE
+    slots = torch.arange(sk)
+    v = (slots[:, None] < peaks).float()
+    v[peaks, torch.arange(4)] = peak_value
+    pages = -(-sk // PAGE)
+    cache = pa_decode_bf16_kv_cache(pages, 4, device="cuda", fill=0x7F)
+    pa_decode_bf16_write_kv(k, v.unsqueeze(-1).expand(-1, -1, 64), cache, slots)
+    out, lse = aiter.fmha_fwd_mxfp8_asm(
+        q.to(dtypes.fp8),
+        cache[:, 0],
+        cache[:, 1],
+        1.0,
+        1.0,
+        1.0,
+        PAGED_SOFTMAX_SCALE,
+        is_causal=True,
+        return_lse=True,
+        block_table=torch.arange(pages, dtype=torch.int32)[None, :],
+        seqlen_k=sk,
+        cu_seqlens_q=torch.tensor([0, sq], dtype=torch.int32),
+        max_seqlen_q=sq,
+    )
+    # Rescale the preceding ones, but not the peak itself. Both have P8
+    # exactly 256 in their own blocks; all subsequent values are zero.
+    weight = 1.0 + active.float() * math.expm1(peak_logit)
+    den = sk - sq + rows[:, None] + weight
+    ref = (peaks.repeat_interleave(8) + peak_value * weight) / den
+    torch.testing.assert_close(
+        out.float(), ref.unsqueeze(-1).expand_as(out), atol=0, rtol=PAGED_O_RTOL
+    )
+    torch.testing.assert_close(
+        lse, den.log().T, atol=PAGED_LSE_ATOL, rtol=PAGED_LSE_RTOL
+    )
+
+
+@_requires_gfx1250
 def test_paged_high_offset_window():
     # The last TQ256 tile starts its window at 2**30. Reuse one zero page
     # so the logical KV length only costs a 16 MiB page table.
