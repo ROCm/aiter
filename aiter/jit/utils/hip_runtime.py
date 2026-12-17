@@ -26,7 +26,10 @@ def _library_names() -> tuple[str, ...]:
         return names
 
     # Windows ROCm ships a version-suffixed DLL, e.g. `amdhip64_7.dll`.
-    from cpp_extension import _find_rocm_home
+    if __package__:
+        from .cpp_extension import _find_rocm_home
+    else:  # Standalone build scripts load these modules directly.
+        from cpp_extension import _find_rocm_home
 
     rocm_home = _find_rocm_home()
     if not rocm_home:

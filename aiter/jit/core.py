@@ -19,13 +19,11 @@ from typing import Any, Optional
 
 from packaging.version import Version, parse
 
-this_dir = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, f"{this_dir}/utils/")
-from build_targets import base_gfx_arch
-from chip_info import _detect_native, get_gfx, get_gfx_list, get_gfx_runtime
-from cpp_extension import _jit_compile, executable_path, get_hip_version
-from file_baton import FileBaton
-from jit_cache import (
+from .utils.build_targets import base_gfx_arch
+from .utils.chip_info import _detect_native, get_gfx, get_gfx_list, get_gfx_runtime
+from .utils.cpp_extension import _jit_compile, executable_path, get_hip_version
+from .utils.file_baton import FileBaton
+from .utils.jit_cache import (
     atomic_copy,
     publish_blob_sources,
     publish_compiled_kids,
@@ -33,7 +31,7 @@ from jit_cache import (
     snapshot_compiled_kids,
     stage_blob_sources,
 )
-from torch_guard import torch_compile_guard
+from .utils.torch_guard import torch_compile_guard
 
 AITER_REBUILD = int(os.environ.get("AITER_REBUILD", "0"))
 ENABLE_CK = int(os.environ.get("ENABLE_CK", "1")) != 0

@@ -22,10 +22,17 @@ import warnings
 from pathlib import Path
 
 import setuptools
-from _cpp_extension_versioner import ExtensionVersioner
-from file_baton import FileBaton
-from hipify import hipify_python
-from hipify.hipify_python import GeneratedFileCleaner
+
+if __package__:
+    from ._cpp_extension_versioner import ExtensionVersioner
+    from .file_baton import FileBaton
+    from .hipify import hipify_python
+    from .hipify.hipify_python import GeneratedFileCleaner
+else:  # Standalone build scripts load these modules directly.
+    from _cpp_extension_versioner import ExtensionVersioner
+    from file_baton import FileBaton
+    from hipify import hipify_python
+    from hipify.hipify_python import GeneratedFileCleaner
 from packaging.version import Version
 from setuptools.command.build_ext import build_ext
 
@@ -1687,7 +1694,10 @@ def _get_rocm_arch_flags(cflags: list[str] | None = None) -> list[str]:
     if IS_WINDOWS and "native" in archs:
         # clang's `--offload-arch=native` shells out to offload-arch, which
         # cannot detect the GPU on Windows, so resolve the arch ourselves.
-        from chip_info import _detect_native
+        if __package__:
+            from .chip_info import _detect_native
+        else:  # Standalone build scripts load these modules directly.
+            from chip_info import _detect_native
 
         archs = [a for a in archs if a != "native"] + _detect_native()
     flags = [f"--offload-arch={arch}" for arch in archs]
