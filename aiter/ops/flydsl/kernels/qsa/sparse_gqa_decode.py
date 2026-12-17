@@ -217,7 +217,6 @@ def build_qsa_sparse_gqa_decode_module(
         live_masks = storage.live_masks.view(fx.make_layout(_NUM_WAVES, 1))
 
         qk_mma = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 32, BFloat16))
-        pv_mma = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 16, BFloat16))
         qk_wave_mma = fx.make_tiled_mma(qk_mma, fx.make_layout((1, 1, 1), (0, 0, 0)))
         qk_q_copy = fx.make_tiled_copy_B(g_copy, qk_wave_mma).get_slice(lane)
 
@@ -230,16 +229,6 @@ def build_qsa_sparse_gqa_decode_module(
             fx.memref_store_vec(c_vec, qk_c)
             fx.gemm(qk_mma, qk_c, qk_a, qk_b, qk_c)
             return fx.Vector(fx.memref_load_vec(qk_c))
-
-        def pv_mfma(a_vec, b_vec, c_vec):
-            pv_a = fx.make_rmem_tensor(fx.make_layout(4, 1), BFloat16)
-            pv_b = fx.make_rmem_tensor(fx.make_layout(4, 1), BFloat16)
-            pv_c = fx.make_rmem_tensor(fx.make_layout(4, 1), Float32)
-            fx.memref_store_vec(a_vec, pv_a)
-            fx.memref_store_vec(b_vec, pv_b)
-            fx.memref_store_vec(c_vec, pv_c)
-            fx.gemm(pv_mma, pv_c, pv_a, pv_b, pv_c)
-            return fx.Vector(fx.memref_load_vec(pv_c))
 
         def kv_elem(n, d0):
             """Element offset of ``(token n, dim d0)`` in a K or V tile.
@@ -377,16 +366,21 @@ def build_qsa_sparse_gqa_decode_module(
 
             # K @ Q^T keeps the C fragment token-major per lane: lane holds
             # tokens ng*16 + lane_kg*4 + i for head lane_m, which is the PV
-            # B fragment as it stands.
+            # B fragment as it stands. Batch each ng's LDS reads before its
+            # MFMAs so LLVM does not serialize ds_read -> lgkmcnt(0) -> mfma.
             qk_accs = []
             for ng in range_constexpr(2):
                 n_tok = Int32(ng * 16) + lane_m
-                acc4 = fx.Vector.filled(4, 0.0, Float32)
-                for ks in range_constexpr(qk_steps):
-                    a_vec = lds_load8(
+                k_vecs = [
+                    lds_load8(
                         k_arr, kv_elem(n_tok, Int32(ks * 32) + lane_kg * Int32(8))
                     )
-                    acc4 = qk_mfma(a_vec, q_regs[ks], acc4)
+                    for ks in range_constexpr(qk_steps)
+                ]
+                fx.rocdl.sched_barrier(0)
+                acc4 = fx.Vector.filled(4, 0.0, Float32)
+                for ks in range_constexpr(qk_steps):
+                    acc4 = qk_mfma(k_vecs[ks], q_regs[ks], acc4)
                 qk_accs.append(acc4)
 
             m_prev = Float32(state[out_chunks])
@@ -430,7 +424,7 @@ def build_qsa_sparse_gqa_decode_module(
             # A zero denominator has nothing to carry.
             alpha = (l_prev == zero_f).select(zero_f, alpha)
             p_sum = Float32(0.0)
-            p_vecs = []
+            p_i32s = []
             for ng in range_constexpr(2):
                 probs = []
                 for i in range_constexpr(4):
@@ -441,13 +435,9 @@ def build_qsa_sparse_gqa_decode_module(
                     p_sum = p_sum + p
                     probs.append(p)
                 # cvt_pk_bf16_f32 has no stable export.
-                p_lo = fx.rocdl.cvt_pk_bf16_f32(probs[0], probs[1])
-                p_hi = fx.rocdl.cvt_pk_bf16_f32(probs[2], probs[3])
-                p_vecs.append(
-                    fx.Vector.from_elements([Int32(p_lo), Int32(p_hi)], Int32).bitcast(
-                        BFloat16
-                    )
-                )
+                p_i32s.append(Int32(fx.rocdl.cvt_pk_bf16_f32(probs[0], probs[1])))
+                p_i32s.append(Int32(fx.rocdl.cvt_pk_bf16_f32(probs[2], probs[3])))
+            p_vec8 = fx.Vector.from_elements(p_i32s, Int32).bitcast(BFloat16)
             p_peer = fx.gpu.shuffle_xor(p_sum, 32, 64)
             p_sum = p_sum + p_peer
             p_peer = fx.gpu.shuffle_xor(p_sum, 16, 64)
@@ -455,20 +445,20 @@ def build_qsa_sparse_gqa_decode_module(
             l_new = l_prev * alpha + p_sum
             alpha4 = fx.Vector.from_elements([alpha], Float32).broadcast_to(4)
 
-            # V @ P^T on this wave's D quarter. ds_read_tr16 transposes a
-            # 16-lane x 4-bf16 footprint: lane t sources token t//4 and dims
-            # (t%4)*4, and receives four tokens at dim d_base + t.
-            next_acc = []
+            # V @ P^T on this wave's D quarter using 16x16x32 BF16 MFMA.
+            # ds_read_tr16 transposes a 16-lane x 4-bf16 footprint; packing the
+            # two ng halves matches p_vec8's identical K permutation.
+            v_frags = []
             for c in range_constexpr(out_chunks):
                 d_base = wave * Int32(wave_d) + Int32(c * 16)
-                acc4 = fx.Vector(state[c]) * alpha4
+                src_d = d_base + (lane_m % Int32(4)) * Int32(4)
+                pair = []
                 for ng in range_constexpr(2):
                     src_n = (
                         Int32(ng * 16)
                         + lane_kg * Int32(4)
                         + div_nonneg(lane_m, Int32(4))
                     )
-                    src_d = d_base + (lane_m % Int32(4)) * Int32(4)
                     a_frag = fx.make_rmem_tensor(fx.make_layout(4, 1), BFloat16)
                     fx.copy(
                         pv_a_atom,
@@ -477,10 +467,17 @@ def build_qsa_sparse_gqa_decode_module(
                         ),
                         a_frag,
                     )
-                    acc4 = pv_mfma(
-                        fx.Vector(fx.memref_load_vec(a_frag)), p_vecs[ng], acc4
-                    )
-                next_acc.append(acc4)
+                    pair.append(fx.Vector(fx.memref_load_vec(a_frag)).bitcast(Int32))
+                v_frags.append(pair)
+            fx.rocdl.sched_barrier(0)
+            next_acc = []
+            for c in range_constexpr(out_chunks):
+                acc4 = fx.Vector(state[c]) * alpha4
+                v0, v1 = v_frags[c]
+                v_vec8 = fx.Vector.from_elements(
+                    [v0[0], v0[1], v1[0], v1[1]], Int32
+                ).bitcast(BFloat16)
+                next_acc.append(qk_mfma(v_vec8, p_vec8, acc4))
             results = yield next_acc + [m_new, l_new]
 
         m_final = Float32(results[out_chunks])
