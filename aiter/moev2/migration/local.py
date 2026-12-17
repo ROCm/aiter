@@ -75,15 +75,6 @@ CK_ACTIVATION_KINDS = tuple(a.name.lower() for a in CK_ACTIVATIONS)
 SEPARATED = (GateMode.SEPARATED,)
 
 
-def call_problem(call):
-    """The dispatch key of a `fused_moe_` call, as a `MoeProblem`, from a preview of
-    its prologue (nothing is prepared or copied)."""
-    args, kwargs, _ = api.dispatch_key(
-        executor.prologue(call, quant_remap, prepare=False)
-    )
-    return api.problem_from_key(args, kwargs)
-
-
 def activation_dtype(call):
     """`q_dtype_a` as `_fused_moe_impl` picks it for the call: `quant_dtype_a`, else the
     `policy.py` choice."""
