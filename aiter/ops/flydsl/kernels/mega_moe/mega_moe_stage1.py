@@ -761,7 +761,9 @@ def compile_mega_moe_stage1_bundle(
     a_dtype: str = "fp8",
     out_dtype: str = "fp8",
 ):
-    """Compile every production Stage1 variant into one profile module."""
+    """Compile the Stage1 ``variants`` into one module, which launches the
+    one ``variant_id`` names. The runtime builds one module per variant
+    (``_stage1_bundle_lazy``), launched as variant 0."""
     if not variants:
         raise ValueError("MegaMoE Stage1 bundle requires at least one variant")
     specs = tuple(
@@ -887,10 +889,13 @@ def _variant_fields(variants: tuple) -> tuple:
     )
 
 
-def _stage1_bundle_lazy(compile_kw: dict):
-    """The launch handle of compile_mega_moe_stage1_bundle(**compile_kw)."""
+def _stage1_bundle_lazy(compile_kw: dict, variant_id: int):
+    """The launch handle of a bundle of Stage1 variant ``variant_id`` alone
+    (launched as variant 0): one AOT entry per variant, built side by side."""
     variants = _variant_fields(tuple(compile_kw["variants"]))
-    return _stage1_bundle_launcher.lazy(**{**compile_kw, "variants": variants})
+    return _stage1_bundle_launcher.lazy(
+        **{**compile_kw, "variants": (variants[variant_id],)}
+    )
 
 
 def run_mega_moe_stage1(out, x, w, scale_x, scale_w, sorted_token_ids, expert_ids, num_valid_ids, out_scale,
@@ -951,7 +956,7 @@ def run_mega_moe_stage1_bundle(
     variants = tuple(compile_kw["variants"])
     if not 0 <= int(variant_id) < len(variants):
         raise ValueError(f"invalid Stage1 bundle variant_id={variant_id}")
-    launch = _stage1_bundle_lazy(compile_kw)
+    launch = _stage1_bundle_lazy(compile_kw, int(variant_id))
     _run_compiled(
         launch,
         out,
@@ -973,7 +978,7 @@ def run_mega_moe_stage1_bundle(
         addr_parity,
         addr_expected,
         fx.Int32(rank),
-        fx.Int32(variant_id),
+        fx.Int32(0),
         stream,
     )
 
@@ -1003,30 +1008,30 @@ def preload_mega_moe_stage1_bundle(
     rank,
     **compile_kw,
 ):
-    """Compile and load the complete Stage1 bundle without dispatching it."""
-    launch = _stage1_bundle_lazy(compile_kw)
-    return _preload_compiled(
-        launch,
-        out,
-        x,
-        w,
-        scale_x,
-        scale_w,
-        sorted_token_ids,
-        expert_ids,
-        num_valid_ids,
-        out_scale,
-        tokens,
-        addr_disp,
-        i32_cur_tok,
-        addr_in_tok,
-        addr_in_idx,
-        addr_in_wts,
-        addr_in_sc,
-        addr_parity,
-        addr_expected,
-        fx.Int32(rank),
-        fx.Int32(variant_id),
-        stream,
-    )
+    """Compile and load every Stage1 variant without dispatching it."""
+    for index in range(len(compile_kw["variants"])):
+        _preload_compiled(
+            _stage1_bundle_lazy(compile_kw, index),
+            out,
+            x,
+            w,
+            scale_x,
+            scale_w,
+            sorted_token_ids,
+            expert_ids,
+            num_valid_ids,
+            out_scale,
+            tokens,
+            addr_disp,
+            i32_cur_tok,
+            addr_in_tok,
+            addr_in_idx,
+            addr_in_wts,
+            addr_in_sc,
+            addr_parity,
+            addr_expected,
+            fx.Int32(rank),
+            fx.Int32(0),
+            stream,
+        )
 # fmt: on
