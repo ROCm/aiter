@@ -3218,6 +3218,49 @@ def test_dp_shared_expert_rejects_mismatched_w2_dtype():
     )
 
 
+def test_per_1x32_rejects_mismatched_w2_dtype():
+    # per_1x32 was excluded from the guard on the claim that cktile_moe_gemm2
+    # validates w2's dtype directly in C++ and fails loudly. That's only
+    # true for the a16w4 branch: the fp8-activation branch
+    # (moe_cktile2stages.cu:519-531) has no catch-all for a mismatched
+    # WQ.dtype and silently returns Y untouched. per_1x32 is now covered by
+    # the same guard as every other quant type. See aiter-bot finding on
+    # #9818.
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info(
+            "skip per_1x32 mismatched-w2-dtype rejection on %s", get_gfx_runtime()
+        )
+        return
+    token, model_dim, inter_dim, E, topk = 4, 64, 128, 2, 1
+    w1_raw = torch.randint(0, 255, (E, inter_dim * 2, model_dim), dtype=torch.uint8)
+    w1 = w1_raw.view(dtypes.fp4x2)
+    try:
+        fused_moe_2stages(
+            torch.randn((token, model_dim), dtype=dtypes.bf16),
+            w1,
+            torch.randn((E, model_dim, inter_dim)).to(dtypes.fp8),
+            topk,
+            torch.arange(token, dtype=dtypes.i32),
+            torch.ones(token, dtype=dtypes.fp32),
+            torch.zeros(token, dtype=dtypes.i32),
+            torch.tensor([token], dtype=dtypes.i32),
+            torch.empty((token, model_dim), dtype=dtypes.bf16),
+            True,
+            32,
+            activation=aiter.ActivationType.Silu,
+            quant_type=aiter.QuantType.per_1x32,
+        )
+        raise AssertionError(
+            "expected NotImplementedError for per_1x32 with mismatched "
+            "w1/w2 dtype, none raised"
+        )
+    except NotImplementedError as e:
+        assert "requires w2.dtype == w1.dtype" in str(
+            e
+        ), f"expected the w2.dtype mismatch guard's message, got: {e!r}"
+    aiter.logger.info("moe_2stage: per_1x32 mismatched-w2-dtype rejection test passed")
+
+
 def test_relu2_fp8_per_tensor_regression():
     if get_gfx_runtime() != "gfx950":
         aiter.logger.info(
@@ -4115,6 +4158,7 @@ else:
     test_swiglu_rejects_mismatched_w2_dtype()
     test_per_token_rejects_mismatched_w2_dtype()
     test_dp_shared_expert_rejects_mismatched_w2_dtype()
+    test_per_1x32_rejects_mismatched_w2_dtype()
     test_relu2_fp8_per_tensor_regression()
     test_relu2_stage1_rejects_unsafe_args()
     test_swiglu_mxfp4_nonsplit_nobias_dispatch()
