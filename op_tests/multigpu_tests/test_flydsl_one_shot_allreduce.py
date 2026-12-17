@@ -11,7 +11,7 @@ kernel, and ``bench`` compares it with the stock kernels production runs today.
 **verify** runs four sweeps, each ending in a markdown table. A default run
 drives the engine as production does -- no tuning knob pinned, so it walks
 ``ONESHOT_LADDER`` and picks a rung by payload size -- on payloads derived from
-``allreduce_policy``: at every world size, both ends of each rung's slice of
+``allreduce_policy``: at each world size run, both ends of each rung's slice of
 the window the policy routes to the one-shot. ``--atoms``, ``--grid-cap``,
 ``--fanout`` or ``--block`` pin a configuration instead.
 
@@ -44,8 +44,17 @@ see a read of a stale inbox slot: the stale data is the right answer. The
 slots are re-armed rather than flagged, so the run also feeds the kernel the
 NaN pattern it uses as a sentinel.
 
+``test_one_shot_allreduce_late_rank`` makes one rank late for every call, with
+GEMMs on a side stream of that rank, on 8-wave blocks. Its peers' data is then
+already in its inbox when its kernel starts, so its first wave finishes a round
+in a few microseconds, and a wave that the GEMMs keep from starting can read the
+block's colour after that first wave has stored the next one. Such a wave works
+a round ahead and the group hangs. The colour store must wait for every wave of
+the block; without that barrier, a late wave hangs the group. It runs under
+``--full`` only.
+
 ``--extended`` adds what production does not run: spot checks of pinned
-configurations no shipped rung uses, at every world size, and the spot-check
+configurations no shipped rung uses, at each world size run, and the spot-check
 shapes on the production engine too. For the fused one-shot it adds the pinned
 split builds and a large ``eps``.
 
@@ -109,8 +118,25 @@ and ``cdr_fused_2stage`` (``FUSED_REFERENCE``).
 
 Every rank is a ``multiprocessing`` spawn worker; one spawn per engine
 configuration and world size runs every sweep. OneShotAllReduce runs on
-gfx942/gfx950 at TP in {2, 4, 8}; other archs skip, and ``main()`` skips a
-world size when fewer GPUs are visible than TP.
+gfx942/gfx950 at TP in {2, 4, 8}; other archs skip.
+
+Arguments
+---------
+The default run (what CI runs: no arguments) takes ONE world size, the largest
+of {2, 4, 8} that fits (8 on an 8-GPU gfx9 machine), and bf16, the only dtype,
+in ONE process group: one timed CUDA-graph case per kernel production
+dispatches there (``_verify_ci``) -- one payload per rung of the shipped plain
+ladder, graded like ``test_one_shot_allreduce``, and every shipped fused
+one-shot instance with split off, graded like
+``test_one_shot_allreduce_rmsnorm_shipped``.
+``--full`` runs every verify sweep above, plain and fused, at every world size
+in {2, 4, 8} that fits on the visible GPUs; so do ``--extended``, ``-s`` and a
+pinned ``--atoms`` / ``--grid-cap`` / ``--fanout`` / ``--block``. ``--tp``
+names world sizes instead; one that is named but cannot run is an error.
+
+    python3 test_flydsl_one_shot_allreduce.py              # TP8, bf16, kernel cases
+    python3 test_flydsl_one_shot_allreduce.py --full       # TP 2, 4, 8, every sweep
+    python3 test_flydsl_one_shot_allreduce.py --tp 2 --operation ar
 """
 
 from __future__ import annotations
@@ -157,7 +183,12 @@ from aiter.dist.parallel_state import (
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.jit.utils.chip_info import get_gfx
-from aiter.test_common import benchmark, checkAllclose
+from aiter.test_common import (
+    add_multigpu_args,
+    benchmark,
+    checkAllclose,
+    resolve_multigpu_args,
+)
 
 set_start_method("spawn", force=True)
 
@@ -318,6 +349,21 @@ SQNR_FLOOR_DB = 45.0
 # spawn instead of leaving it to CI's per-file timeout. A full default run of
 # either FlyDSL all-reduce test takes a few minutes, JIT included.
 SPAWN_TIMEOUT_S = 600
+
+# Late-rank test: one rung of 8-wave blocks (the widest one-shot block), the
+# payload (whole rows of ROW), calls, the _sleep cycles that make the last rank
+# late before each call, and the side-stream GEMMs it keeps queued.
+LATE_RANK_RUNG = {"atoms": 2, "grid_cap": 64, "fanout": "peer", "block": 512}
+LATE_RANK_ROWS = 256
+LATE_RANK_CALLS = 50_000
+LATE_RANK_SLEEP_CYCLES = 20_000
+LATE_RANK_GEMMS = 4
+LATE_RANK_GEMM_DIM = 2048
+# Calls per batch: each ends with a stream sync, which paces the CPU against the
+# GPU, and a check of the last call's result. The spawn timeout is the hang
+# deadline; the run takes well under a minute with a cold JIT cache.
+LATE_RANK_BATCH = 64
+LATE_RANK_TIMEOUT_S = 180
 
 ZERO_BYTES_TIMEOUT_S = 300
 ZERO_BYTES_HIDDENS = (4096, 2880)
@@ -599,8 +645,10 @@ def _run_rank(
     cases: list[tuple],
     timing: tuple[int, int],
     window: tuple[int, int] | None = None,
+    extras: bool = True,
 ) -> dict:
-    """One rank of one verify spawn: every case, then the run-ahead loop.
+    """One rank of one verify spawn: every case, then (with *extras*) the
+    run-ahead loop and the fresh inputs.
 
     A case is ``(tokens, hidden)``. The engine is built once, so every case
     shares its compiled rungs and IPC inboxes. *timing* is ``(reps, rounds)``
@@ -643,6 +691,13 @@ def _run_rank(
             res["cfg"] = eng._pick_cfg(nbytes)
             del g
             rows.append(res)
+        if not extras:
+            return {
+                "rows": rows,
+                "run_ahead": None,
+                "fresh": None,
+                "production_cfgs": production_cfgs,
+            }
 
         # Run-ahead: many back-to-back calls with rank 0 deliberately late, so
         # the others get a chance to run ahead into the next inbox buffer.
@@ -907,7 +962,7 @@ def _capture_first_rank(rank: int, tp: int, init_method: str) -> dict:
     import torch.distributed as dist
 
     from aiter.dist.parallel_state import graph_capture
-    from aiter.ops.flydsl.allreduce_host_shared import launcher_loaded
+    from aiter.ops.flydsl.comm_collectives_host_shared import launcher_loaded
 
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
@@ -1069,6 +1124,59 @@ def _zero_bytes_rank(rank: int, tp: int, init_method: str, operation: str) -> di
     finally:
         _teardown(eng, cpu_group)
     return {"rows": rows}
+
+
+def _late_rank(rank: int, tp: int, init_method: str, calls: int) -> dict:
+    """One rank of the late-rank spawn.
+
+    The last rank sleeps on its stream before every call and keeps GEMMs queued
+    on a side stream; every rank runs the same pinned 8-wave rung. The result of
+    the last call of every batch is checked, after ``out`` is filled with NaN.
+    A hang blocks the batch sync; the spawn's timeout then terminates the pool,
+    since a teardown would wait on the stuck kernel as well.
+    """
+    device = torch.device(f"cuda:{rank}")
+    torch.cuda.set_device(device)
+    cpu_group = _init_dist(rank, tp, init_method, stock=False).cpu_group
+    eng = _engine(rank, tp, cpu_group, device, LATE_RANK_RUNG)
+    parts = _parts(LATE_RANK_ROWS, ROW, tp, 31337, device)
+    inp = parts[rank].contiguous()
+    out = torch.empty_like(inp)
+    exact = _rank_order_sum(parts)
+    late = rank == tp - 1
+    if late:
+        # Side-stream GEMMs only contend for the CUs; their values are noise.
+        side = torch.cuda.Stream(device=device)
+        gemm = torch.randn(
+            LATE_RANK_GEMM_DIM, LATE_RANK_GEMM_DIM, dtype=torch.bfloat16, device=device
+        )
+        gemm_out = torch.empty_like(gemm)
+        # The first GEMM pays the BLAS start-up; keep it out of the loop.
+        with torch.cuda.stream(side):
+            torch.matmul(gemm, gemm, out=gemm_out)
+        side_done = None
+    torch.cuda.synchronize()
+    import torch.distributed as dist
+
+    dist.barrier(group=cpu_group)
+    mismatches = 0
+    for start in range(0, calls, LATE_RANK_BATCH):
+        stop = min(start + LATE_RANK_BATCH, calls)
+        for call in range(start, stop):
+            if late:
+                if side_done is None or side_done.query():
+                    with torch.cuda.stream(side):
+                        for _ in range(LATE_RANK_GEMMS):
+                            torch.matmul(gemm, gemm, out=gemm_out)
+                    side_done = side.record_event()
+                torch.cuda._sleep(LATE_RANK_SLEEP_CYCLES)
+            if call == stop - 1:
+                out.fill_(float("nan"))
+            eng.allreduce(inp, out)
+        torch.cuda.current_stream().synchronize()
+        mismatches += int((out.view(torch.int16) != exact.view(torch.int16)).sum())
+    _teardown(eng, cpu_group)
+    return {"calls": calls, "mismatches": mismatches}
 
 
 def _spawn(target, world_size: int, *, timeout: float | None = None, **kwds) -> list:
@@ -2247,6 +2355,10 @@ def _run_rank_fused(args, rank, device, dist) -> None:
         # correctness limit, so it must not decide what this test covers.
         max_bytes=1 << 30,
     )
+    # (reps, rounds) to time each "fused" shape on a CUDA graph, as the plain
+    # verify does; per-shape microseconds on this rank.
+    timing = getattr(args, "timing", None)
+    us = {}
 
     def _check(m, hidden, tag):
         bad = []
@@ -2297,6 +2409,15 @@ def _run_rank_fused(args, rank, device, dist) -> None:
             r = _bits_agree(t, args.tp, dist)
             if r is not None:
                 bad.append(f"{tag}: {name} on rank {r} differs from rank 0")
+        if timing is not None:
+            g = fab.capture(
+                lambda: eng.allreduce_rmsnorm(inp, residual, weight, args.eps)
+            )
+            reps, rounds = timing
+            us[(m, hidden)] = fab.time_graphs(
+                {"fused": g}, dist.group.WORLD, reps=reps, rounds=rounds
+            )["fused"]
+            del g
         return bad
 
     failures = []
@@ -2373,6 +2494,9 @@ def _run_rank_fused(args, rank, device, dist) -> None:
             json.dump({"ranks": gathered}, fh)
     dist.barrier()
     eng.close()
+    if getattr(args, "persist", False):
+        # _ci_rank: the plain cases run next in the same process group.
+        return gathered, us
     dist.destroy_process_group()
 
 
@@ -3099,12 +3223,155 @@ def test_one_shot_allreduce_zero_bytes(tp, operation):
     }
 
 
+@benchmark()
+def test_one_shot_allreduce_late_rank(tp, calls):
+    """One rank always late, with GEMMs beside it: no wave may start a round
+    ahead of its block (see the module docstring)."""
+    try:
+        ranks = _spawn(_late_rank, tp, timeout=LATE_RANK_TIMEOUT_S, calls=calls)
+        fails = [
+            f"rank {rank}: {r['mismatches']} bf16 lanes differ from the rank-order "
+            "reference"
+            for rank, r in enumerate(ranks)
+            if r["mismatches"]
+        ]
+    except multiprocessing.TimeoutError:
+        ranks = None
+        fails = [
+            (
+                "hang: timed out; a wave of an 8-wave block most likely read the "
+                "colour after thread 0 had stored the next one"
+            )
+        ]
+    _check(f"tp={tp} late rank", fails)
+    return {"gfx": ARCH, "hung": ranks is None}
+
+
 def _summarize(name: str, rows: list[dict]) -> None:
     if rows:
         df = pd.DataFrame(rows).drop(columns=list(KNOBS), errors="ignore")
         aiter.logger.info(
             "%s summary (markdown):\n%s", name, df.to_markdown(index=False)
         )
+
+
+def _ci_rank(
+    rank: int,
+    tp: int,
+    init_method: str,
+    cases: list[tuple[int, int]],
+    timing: tuple[int, int],
+    fused_pairs: list[tuple[int, int]],
+):
+    """One rank of the default run's only process group: the fused one-shot on
+    *fused_pairs*, then the plain one-shot on *cases*, each timed on a CUDA graph.
+
+    The world is gloo, as the fused ranks of ``_fused_spawn`` have it, and
+    aiter.dist's groups are built on top of it (``graph_capture`` needs them).
+    ``_run_rank`` tears everything down at the end. Returns ``(plain, fused)``:
+    ``_run_rank``'s result and ``(gathered failures, per-shape us)``, or None for
+    an operation not run.
+    """
+    import torch.distributed as dist
+
+    device = torch.device(f"cuda:{rank}")
+    torch.cuda.set_device(device)
+    if ARCH is not None:
+        os.environ.setdefault("FLYDSL_GPU_ARCH", ARCH)
+    dist.init_process_group(
+        backend="gloo", init_method=init_method, world_size=tp, rank=rank
+    )
+    _init_dist(rank, tp, init_method, stock=False)
+    fused = None
+    if fused_pairs:
+        args = argparse.Namespace(
+            tp=tp,
+            tokens=[t for t, _ in fused_pairs],
+            hiddens=[h for _, h in fused_pairs],
+            mode="fused",
+            atoms=None,
+            grid_cap=None,
+            fanout=None,
+            block=None,
+            split=None,
+            input_scale=1.0,
+            repeat=1,
+            eps=RMS_EPS,
+            iters=RUN_AHEAD_ITERS,
+            out=None,
+            persist=True,
+            timing=timing,
+        )
+        fused = _run_rank_fused(args, rank, device, dist)
+    plain = None
+    if cases:
+        plain = _run_rank(rank, tp, init_method, {}, cases, timing, extras=False)
+    else:
+        destroy_model_parallel()
+        destroy_distributed_environment()
+    return plain, fused
+
+
+def _one_payload_per_rung(tp: int, link: str) -> list[tuple[int, int]]:
+    """The smallest production payload each rung of the shipped plain ladder
+    serves (``_production_payloads``), as ``(tokens, ROW)`` shapes."""
+    payloads, _window = _production_payloads(tp, link)
+    ladder = oneshot_ladder(world_size=tp, link=link)
+    first = {}
+    for nbytes in payloads:
+        rung = max(i for i, r in enumerate(ladder) if r.min_bytes <= nbytes)
+        first.setdefault(rung, nbytes)
+    return [(nbytes // _ROW_BYTES, ROW) for nbytes in first.values()]
+
+
+def _verify_ci(args, tps, dts, link) -> None:
+    """The default run (what CI runs): one process group per world size, one
+    timed CUDA-graph case per kernel production dispatches -- one payload per
+    rung of the shipped plain ladder, and every shipped fused one-shot instance
+    with split off, as production runs it -- graded by
+    ``test_one_shot_allreduce`` and ``test_one_shot_allreduce_rmsnorm_shipped``.
+    Everything else is in --full."""
+    for tp in tps:
+        cases, pairs = [], []
+        if args.operation in (None, "ar"):
+            cases = _one_payload_per_rung(tp, link)
+        if args.operation in (None, "ar_rmsnorm"):
+            pairs = [
+                (c.tokens, c.hidden)
+                for c in fab.fused_ladder_cases("oneshot", tp, link)
+            ]
+        ranks = _spawn(_ci_rank, tp, cases=cases, timing=_TIMING, fused_pairs=pairs)
+        if cases:
+            key = _key(tp, {})
+            _CASES[key] = cases
+            _RESULTS[key] = [plain for plain, _fused in ranks]
+            for dtype in dts:
+                _summarize(
+                    f"flydsl one-shot allreduce tp={tp}",
+                    [test_one_shot_allreduce(t, h, dtype, tp) for t, h in cases],
+                )
+        if pairs:
+            gathered = ranks[0][1][0]
+            _BATCH_CACHE[(tp, "fused", None, "shipped", False)] = _index_by_shape(
+                gathered, pairs
+            )
+            _summarize(
+                f"fused allreduce + rmsnorm tp={tp}",
+                [test_one_shot_allreduce_rmsnorm_shipped(tp, False)],
+            )
+            _summarize(
+                f"fused allreduce + rmsnorm shipped instances tp={tp} (timed)",
+                [
+                    {
+                        "tp": tp,
+                        "tokens": m,
+                        "hidden": h,
+                        # The slowest rank is when the collective finishes.
+                        "flydsl us": max(r[1][1][(m, h)] for r in ranks),
+                    }
+                    for m, h in pairs
+                ],
+            )
 
 
 def _verify(args, tps, dts, configs, given, link) -> None:
@@ -3176,6 +3443,12 @@ def _verify(args, tps, dts, configs, given, link) -> None:
         _summarize(
             "flydsl one-shot allreduce zero bytes",
             [test_one_shot_allreduce_zero_bytes(tp, "ar") for tp in tps],
+        )
+    # The stress test runs tens of thousands of calls per world size: --full only.
+    if ladder and given is None and args.full:
+        _summarize(
+            "flydsl one-shot allreduce late rank",
+            [test_one_shot_allreduce_late_rank(tp, LATE_RANK_CALLS) for tp in tps],
         )
 
 
@@ -3680,22 +3953,14 @@ def main():
         formatter_class=argparse.RawTextHelpFormatter,
         description=__doc__,
     )
-    parser.add_argument(
-        "-d",
-        "--dtype",
-        type=dtypes.str2Dtype,
-        nargs="*",
-        default=[dtypes.d_dtypes["bf16"]],
-        help="Payload dtype (bf16 only).\n    e.g.: -d bf16",
-    )
-    parser.add_argument(
-        "--tp",
-        type=int,
-        nargs="*",
-        default=None,
-        help="World sizes to sweep (2, 4, 8). Default all, skipping sizes with\n"
-        "fewer visible GPUs. A size that is named but cannot run is an error.\n"
-        "    e.g.: --tp 2",
+    # --tp, -d/--dtype (bf16 only) and --full. A world size that is named but
+    # cannot run is an error.
+    add_multigpu_args(
+        parser,
+        tp_choices=SUPPORTED_WORLDS,
+        dtypes=("bf16",),
+        tp_flags=("--tp",),
+        dtype_flags=("-d", "--dtype"),
     )
     parser.add_argument(
         "-s",
@@ -3726,7 +3991,7 @@ def main():
         "--extended",
         action="store_true",
         help="verify: also run what production does not: the spot-check\n"
-        "configurations at every world size, and the spot-check shapes on the\n"
+        "configurations at each world size run, and the spot-check shapes on the\n"
         "shipped ladder.",
     )
     parser.add_argument(
@@ -3749,15 +4014,15 @@ def main():
     _TIMING = (args.reps, args.rounds)
     _BASELINES = args.baselines
 
+    # The default run takes one world size (the largest that fits), --full every
+    # supported one that fits, and --tp the ones named.
+    tps, dts = resolve_multigpu_args(args, n_gpu=n_gpu)
     tps = fab.select_world_sizes(
-        args.tp or list(SUPPORTED_WORLDS),
+        args.tp or tps,
         explicit=bool(args.tp),
         n_gpu=n_gpu,
         supported=SUPPORTED_WORLDS,
     )
-    dts = [d for d in args.dtype if d == dtypes.bf16]
-    if len(dts) != len(args.dtype):
-        aiter.logger.warning("OneShotAllReduce payload is bf16; skipping others")
 
     # Pinned knobs per configuration; unset (None) knobs are left to the engine,
     # which walks ONESHOT_LADDER when none of atoms/grid_cap/fanout/block is set.
@@ -3779,10 +4044,19 @@ def main():
         if dts:
             _bench(args, tps, configs, given, link)
     else:
-        if args.operation in (None, "ar"):
-            _verify(args, tps, dts, configs, given, link)
-        if args.operation in (None, "ar_rmsnorm"):
-            _verify_fused(tps, args.extended)
+        sweeps = (
+            args.full
+            or args.extended
+            or given is not None
+            or configs != [dict.fromkeys(KNOBS)]
+        )
+        if not sweeps:
+            _verify_ci(args, tps, dts, link)
+        else:
+            if args.operation in (None, "ar"):
+                _verify(args, tps, dts, configs, given, link)
+            if args.operation in (None, "ar_rmsnorm"):
+                _verify_fused(tps, args.extended)
 
     if _FAILURES:
         raise SystemExit(
