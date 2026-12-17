@@ -2612,6 +2612,125 @@ __global__ void __launch_bounds__(512)
     }
 }
 
+
+// GLM-5.3-Flash in_proj (N 6416, K 4096): same output bits as the default hipBLASLt solution.
+__device__ __forceinline__ int inproj_seg_lo(int g)
+{
+    return g == 0 ? 0 : g == 1 ? 7 : g == 2 ? 14 : g == 3 ? 20 : g == 4 ? 26 : 32;
+}
+
+template <int N, int K, int R>
+__global__ void __launch_bounds__(640)
+    skinny_small_m_bf16_seg_kernel(const uint16_t* __restrict__ x,
+                                   const uint16_t* __restrict__ W,
+                                   uint16_t* __restrict__ y,
+                                   int M)
+{
+    constexpr int GS   = 5;
+    constexpr int DB   = 128;
+    constexpr int SK   = 64;
+    constexpr int MAXB = 7;
+    constexpr int ROW  = SK + 8;
+    constexpr int LPR  = SK / 8;
+    constexpr int RPI  = 64 / LPR;
+    constexpr int NU   = SK / 32;
+    constexpr int LI   = R / RPI;
+    constexpr int WV   = 2 * GS;
+    constexpr int TM   = (R + 15) / 16;
+    static_assert(K == 32 * DB && LI >= 1 && R % RPI == 0 && R <= 32, "N, K, R");
+    static_assert(64 * 4 * TM * 4 <= R * ROW * 2, "partial sums reuse the LDS rows");
+
+    __builtin_amdgcn_s_setreg(1 | (4 << 6) | (3 << 11), 0xF);
+
+    __shared__ __attribute__((aligned(16))) uint16_t wl[WV][R * ROW];
+    const int wv = threadIdx.x / 64, lane = threadIdx.x % 64, c = lane % 16, q = lane / 16;
+    const int sg = wv / 2, h = wv % 2;
+    const int b0 = inproj_seg_lo(sg), nb = inproj_seg_lo(sg + 1) - b0;
+    const int n0 = blockIdx.x * R;
+    const int lr = lane / LPR, lk = lane % LPR;
+    auto k8 = [&](int s) { return ((b0 + s) * DB + h * SK) / 8; };
+
+    const s16x8* gp[LI];
+#pragma unroll
+    for(int i = 0; i < LI; ++i)
+        gp[i] = reinterpret_cast<const s16x8*>(W + (int64_t)min(n0 + RPI * i + lr, N - 1) * K + 8 * lk);
+    const bool xin  = c < M;
+    const s16x8* xp = reinterpret_cast<const s16x8*>(x + (int64_t)(xin ? c : 0) * K + 8 * q);
+    uint16_t* my     = wl[wv];
+    const s16x8 zero = (s16x8){0, 0, 0, 0, 0, 0, 0, 0};
+    f32x4 cc[TM];
+#pragma unroll
+    for(int t = 0; t < TM; ++t)
+        cc[t] = (f32x4){0.f, 0.f, 0.f, 0.f};
+
+    s16x8 g[MAXB][LI], a[MAXB][NU];
+#pragma unroll
+    for(int s = 0; s < MAXB; ++s)
+    {
+#pragma unroll
+        for(int i = 0; i < LI; ++i)
+            g[s][i] = s < nb ? __builtin_nontemporal_load(gp[i] + k8(s)) : zero;
+#pragma unroll
+        for(int u = 0; u < NU; ++u)
+            a[s][u] = (s < nb && xin) ? xp[k8(s) + u * 4] : zero;
+    }
+#pragma unroll
+    for(int s = 0; s < MAXB; ++s)
+    {
+        if(s < nb)
+        {
+            if(s > 0)
+                wave_sync();
+#pragma unroll
+            for(int i = 0; i < LI; ++i)
+                *reinterpret_cast<s16x8*>(my + (RPI * i + lr) * ROW + 8 * lk) = g[s][i];
+            wave_sync();
+#pragma unroll
+            for(int t = 0; t < TM; ++t)
+            {
+                const int cr = min(16 * t + c, R - 1);
+#pragma unroll
+                for(int u = 0; u < NU; ++u)
+                {
+                    const s16x8 bc = *reinterpret_cast<const s16x8*>(my + cr * ROW + 32 * u + 8 * q);
+                    cc[t] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(lo4(a[s][u]), lo4(bc), cc[t], 0, 0, 0);
+                    cc[t] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(hi4(a[s][u]), hi4(bc), cc[t], 0, 0, 0);
+                }
+            }
+        }
+    }
+    if(wv != 0)
+    {
+#pragma unroll
+        for(int t = 0; t < TM; ++t)
+#pragma unroll
+            for(int i = 0; i < 4; ++i)
+                reinterpret_cast<float*>(wl[wv])[(lane * TM + t) * 4 + i] = cc[t][i];
+    }
+    __syncthreads();
+    if(wv != 0)
+        return;
+#pragma unroll
+    for(int t = 0; t < TM; ++t)
+    {
+        auto P = [&](int id, int i) -> float {
+            return id == 0 ? cc[t][i] : reinterpret_cast<const float*>(wl[id])[(lane * TM + t) * 4 + i];
+        };
+        const int r = 16 * t + c, n = n0 + r;
+#pragma unroll
+        for(int i = 0; i < 4; ++i)
+        {
+            float acc = P(0, i) + P(1, i);
+#pragma unroll
+            for(int g2 = 1; g2 < GS; ++g2)
+                acc += P(2 * g2, i) + P(2 * g2 + 1, i);
+            const int m = 4 * q + i;
+            if(m < M && r < R && n < N)
+                y[(int64_t)m * N + n] = f32_to_bf16(acc);
+        }
+    }
+}
+
 #else
 
 template <int N, int K>
@@ -2619,6 +2738,15 @@ __global__ void skinny_small_m_bf16_kernel(const uint16_t* __restrict__ x,
                                            const uint16_t* __restrict__ W,
                                            uint16_t* __restrict__ y,
                                            int M)
+{
+    UNREACHABLE_CODE
+}
+
+template <int N, int K, int R>
+__global__ void skinny_small_m_bf16_seg_kernel(const uint16_t* __restrict__ x,
+                                               const uint16_t* __restrict__ W,
+                                               uint16_t* __restrict__ y,
+                                               int M)
 {
     UNREACHABLE_CODE
 }
@@ -2635,11 +2763,22 @@ void launch(const void* x, const void* W, void* y, int M, hipStream_t stream)
         M);
 }
 
+template <int N, int K, int R>
+void launch_seg(const void* x, const void* W, void* y, int M, hipStream_t stream)
+{
+    skinny_small_m_bf16_seg_kernel<N, K, R><<<dim3((N + R - 1) / R), dim3(640), 0, stream>>>(
+        reinterpret_cast<const uint16_t*>(x),
+        reinterpret_cast<const uint16_t*>(W),
+        reinterpret_cast<uint16_t*>(y),
+        M);
+}
+
 } // namespace skinny_small_m
 
 bool skinny_small_m_bf16_supported(const int M, const int N, const int K)
 {
-    return M >= 1 && M <= skinny_small_m::MAX_M && N == 4096 && K == 2048;
+    return M >= 1 && M <= skinny_small_m::MAX_M &&
+           ((N == 4096 && K == 2048) || (N == 6416 && K == 4096));
 }
 
 void skinny_small_m_bf16(const void* in_w,
@@ -2653,7 +2792,10 @@ void skinny_small_m_bf16(const void* in_w,
     if(!skinny_small_m_bf16_supported(M, N, K))
         throw std::runtime_error("skinny_small_m_bf16: unsupported shape M=" + std::to_string(M) +
                                  " N=" + std::to_string(N) + " K=" + std::to_string(K));
-    skinny_small_m::launch<4096, 2048>(in_x, in_w, out_y, M, stream);
+    if(K == 2048)
+        skinny_small_m::launch<4096, 2048>(in_x, in_w, out_y, M, stream);
+    else
+        skinny_small_m::launch_seg<6416, 4096, 24>(in_x, in_w, out_y, M, stream);
     hipError_t err = hipGetLastError();
     if(hipSuccess != err)
         throw std::runtime_error("skinny_small_m_bf16 launch failed: " + std::to_string(err));

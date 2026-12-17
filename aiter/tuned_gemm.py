@@ -110,7 +110,7 @@ def is_skinny_default_shape(
     )
 
 
-SKINNY_SMALL_M_NK = ((4096, 2048),)
+SKINNY_SMALL_M_NK = ((4096, 2048), (6416, 4096))
 
 
 def is_skinny_small_m_shape(M: int, N: int, K: int, dtype, gfx: str | None = None):

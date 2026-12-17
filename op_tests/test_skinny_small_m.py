@@ -157,6 +157,10 @@ def test_bad_inputs_raise():
             torch.randn(4, k - 8, device="cuda").to(dtypes.bf16),
             w[:, : k - 8].contiguous(),
         ),
+        (
+            torch.randn(4, k, device="cuda").to(dtypes.bf16),
+            torch.randn(SKINNY_SMALL_M_NK[1][0], k, device="cuda").to(dtypes.bf16),
+        ),
     ]
     for x, ww in cases:
         out = torch.empty(x.shape[0], ww.shape[0], dtype=x.dtype, device="cuda")
@@ -177,6 +181,9 @@ def test_shape_gate():
     assert not is_skinny_small_m_shape(8, n, k, dtypes.fp16, "gfx942")
     assert not is_skinny_small_m_shape(8, n, k, dtypes.bf16, "gfx950")
     assert not is_skinny_small_m_shape(8, n + 16, k, dtypes.bf16, "gfx942")
+    for (n1, k1), (n2, k2) in zip(SKINNY_SMALL_M_NK, SKINNY_SMALL_M_NK[1:]):
+        assert not is_skinny_small_m_shape(8, n1, k2, dtypes.bf16, "gfx942")
+        assert not is_skinny_small_m_shape(8, n2, k1, dtypes.bf16, "gfx942")
 
 
 if __name__ == "__main__":
