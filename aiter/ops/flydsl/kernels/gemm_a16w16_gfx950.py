@@ -716,6 +716,16 @@ def gemm_a16w16_gfx950_kernel(
     ks_end = ks_begin + working_k
     ks_end = (ks_end < k).select(ks_end, k)
     k_tiles = (ks_end - ks_begin) // block_k
+    if const_expr(not (is_split_k or is_slice_k)):  # noqa: SIM102
+        # Never taken (working_k is whole K tiles). It stays so that kernels
+        # without split-K and slice-K keep the code their tuned rows were timed with.
+        if working_k % block_k != 0:
+            total_tiles = k // block_k
+            tiles = total_tiles // split_k
+            extra = total_tiles % split_k
+            prefix = (ks_idx < extra).select(ks_idx, extra)
+            ks_begin = (ks_idx * tiles + prefix) * block_k
+            k_tiles = tiles + (ks_idx < extra).select(fx.Int32(1), fx.Int32(0))
     if const_expr(param.k_stagger > 0):
         # Rotate only the global K loads, never the LDS ring index. The
         # actual partition length also handles a shorter final split.
