@@ -3575,7 +3575,7 @@ _staged_lookup = contextvars.ContextVar("aiter_moe_staged_lookup", default=False
 
 
 @functools.lru_cache(maxsize=256)
-def _staged_2stage_cfgs_per_cu(cu_num, *args, **kwargs):
+def _staged_2stage_cfgs_per_cu(cu_nums, *args, **kwargs):
     token = _staged_lookup.set(True)
     try:
         return _get_2stage_cfgs(*args, **kwargs)
@@ -3587,7 +3587,7 @@ def _staged_2stage_cfgs(*args, **kwargs):
     """get_2stage_cfgs for a staged call. A whole-MoE implementation has no
     separate stage 2: a gfx942 per_1x128 row gives the call its CK block-scale
     pair, and every other such row resolves as in get_2stage_cfgs."""
-    return _staged_2stage_cfgs_per_cu(get_cu_num(), *args, **kwargs)
+    return _staged_2stage_cfgs_per_cu(get_tuned_cu_nums(get_cu_num()), *args, **kwargs)
 
 
 _staged_2stage_cfgs.cache_clear = _staged_2stage_cfgs_per_cu.cache_clear
@@ -5551,13 +5551,13 @@ def _get_2stage_cfgs(
 
 
 @functools.lru_cache(maxsize=2048)
-def _get_2stage_cfgs_per_cu(cu_num, *args, **kwargs):
+def _get_2stage_cfgs_per_cu(cu_nums, *args, **kwargs):
     return _get_2stage_cfgs(*args, **kwargs)
 
 
 def get_2stage_cfgs(*args, **kwargs):
-    """MOEMetadata of a call on the current GPU, cached per CU count."""
-    return _get_2stage_cfgs_per_cu(get_cu_num(), *args, **kwargs)
+    """MOEMetadata of a call on the current GPU, cached per get_tuned_cu_nums()."""
+    return _get_2stage_cfgs_per_cu(get_tuned_cu_nums(get_cu_num()), *args, **kwargs)
 
 
 get_2stage_cfgs.__wrapped__ = _get_2stage_cfgs

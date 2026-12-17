@@ -15,6 +15,8 @@ fused_moe = importlib.import_module("aiter.fused_moe")
 
 MI300X_DPX = (152, 304)
 MI308X = (80,)
+MI355X_DPX = (128, 256)
+MI350P = (128,)
 BF16 = str(torch.bfloat16)
 
 
@@ -147,55 +149,52 @@ def test_moe_a16w4_lookup(monkeypatch, cu_nums, expected):
 
 
 def test_dp_shared_expert_lookup_follows_the_current_device(monkeypatch):
-    """One process on an MI300X (device 0) and an MI300X DPX partition (device 1)."""
+    """Both GPUs have 128 CUs, but only device 1 is a partition (MI355X DPX)."""
     from aiter import fused_moe_dp_shared_expert as dp_moe
 
-    devices = {0: (304,), 1: MI300X_DPX}
-    current = [0]
+    devices = {0: MI350P, 1: MI355X_DPX}
+    current = [1]
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
     monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
-    monkeypatch.setattr(dp_moe, "get_cu_num", lambda: devices[current[0]][0])
-    monkeypatch.setattr(dp_moe, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(dp_moe, "get_cu_num", lambda: 128)
+    monkeypatch.setattr(dp_moe, "get_gfx_runtime", lambda: "gfx950")
     row = {"ksplit": 0, "kernelName1": "ck2stages_a", "kernelName2": "ck2stages_b"}
-    table = {
-        moe_key(304, 64): {**row, "block_m": 32},
-        moe_key(152, 64): {**row, "block_m": 64},
-    }
+    table = {("gfx950",) + moe_key(256, 64)[1:]: {**row, "block_m": 64}}
     monkeypatch.setattr(dp_moe, "cfg_2stages", table)
     args = (64, 4096, 384, 128, 8, torch.bfloat16, torch.bfloat16, torch.bfloat16)
     args += (QuantType.No, True, ActivationType.Silu, False)
     dp_moe.get_2stage_cfgs.cache_clear()
     try:
-        assert dp_moe.get_2stage_cfgs(*args).block_m == 32
-        current[0] = 1
         assert dp_moe.get_2stage_cfgs(*args).block_m == 64
+        current[0] = 0
+        assert dp_moe.get_2stage_cfgs(*args).block_m == 32  # no row: heuristic
     finally:
         dp_moe.get_2stage_cfgs.cache_clear()
 
 
 @pytest.mark.parametrize("lookup", ["get_2stage_cfgs", "_staged_2stage_cfgs"])
 def test_fused_moe_lookup_follows_the_current_device(monkeypatch, lookup):
-    """One process on an MI300X (device 0) and an MI300X DPX partition (device 1)."""
-    devices = {0: (304,), 1: MI300X_DPX}
-    current = [0]
+    """Both GPUs have 128 CUs, but only device 1 is a partition (MI355X DPX)."""
+    devices = {0: MI350P, 1: MI355X_DPX}
+    current = [1]
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
     monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
-    monkeypatch.setattr(fused_moe, "get_cu_num", lambda: devices[current[0]][0])
-    monkeypatch.setattr(fused_moe, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(fused_moe, "get_cu_num", lambda: 128)
+    monkeypatch.setattr(fused_moe, "get_gfx_runtime", lambda: "gfx950")
     row = {"ksplit": 0, "kernelName1": "ck2stages_a", "kernelName2": "ck2stages_b"}
     table = {
-        moe_key(304, 64): {**row, "block_m": 32},
-        moe_key(152, 64): {**row, "block_m": 64},
+        ("gfx950",) + moe_key(256, 131072)[1:]: {**row, "block_m": 32},
+        ("gfx950",) + moe_key(128, 32768)[1:]: {**row, "block_m": 64},
     }
     monkeypatch.setattr(fused_moe, "cfg_2stages", (table, {}))
-    args = (64, 4096, 384, 128, 8, torch.bfloat16, torch.bfloat16, torch.bfloat16)
+    args = (131072, 4096, 384, 128, 8, torch.bfloat16, torch.bfloat16, torch.bfloat16)
     args += (QuantType.No, True, ActivationType.Silu, False, 0, 0)
     fused_moe.get_2stage_cfgs.cache_clear()
     try:
         assert getattr(fused_moe, lookup)(*args).block_m == 32
-        current[0] = 1
+        current[0] = 0
         assert getattr(fused_moe, lookup)(*args).block_m == 64
     finally:
         fused_moe.get_2stage_cfgs.cache_clear()

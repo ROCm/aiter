@@ -26,6 +26,7 @@ from aiter.jit.utils.chip_info import (
     find_tuned_cu_row,
     get_cu_num,
     get_gfx_runtime,
+    get_tuned_cu_nums,
     gfx_from_cu_num,
 )
 from aiter.utility import fp4_utils
@@ -380,13 +381,13 @@ class MOEMetadata:
 
 
 def get_2stage_cfgs(*args, **kwargs):
-    """MOEMetadata of a call shape on the current GPU, cached per CU count."""
-    return _get_2stage_cfgs(get_cu_num(), *args, **kwargs)
+    """MOEMetadata of a call on the current GPU, cached per get_tuned_cu_nums()."""
+    return _get_2stage_cfgs(get_tuned_cu_nums(get_cu_num()), *args, **kwargs)
 
 
 @functools.lru_cache(maxsize=1024)
 def _get_2stage_cfgs(
-    cu_num,
+    cu_nums,
     token,
     model_dim,
     inter_dim,
@@ -442,6 +443,7 @@ def _get_2stage_cfgs(
     profile_file = os.path.join(config_path, "profile_fmoe.csv")
     if cfg_2stages is None:
         cfg_2stages = get_cfg_2stages(tune_file)
+    cu_num = cu_nums[0]
     gfx = get_gfx_runtime()
     keys = (
         gfx,
