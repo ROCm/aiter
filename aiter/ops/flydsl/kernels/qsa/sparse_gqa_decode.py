@@ -371,13 +371,10 @@ def build_qsa_sparse_gqa_decode_module(
 
             # Every wave's QK and PV reads of the previous tile are done.
             gpu.barrier()
-            for i, arr in enumerate((k_arr, v_arr)):
-                for gr in range_constexpr(gather_rounds):
-                    d0 = (chunk0 + Int32(gr * _LANES_PER_TOKEN)) * Int32(8)
-                    vec8 = fx.Vector(
-                        fx.memref_load_vec(gathered[i * gather_rounds + gr])
-                    )
-                    lds_store8(arr, kv_elem(tok_row, d0), live.select(vec8, zeros8))
+            for gr in range_constexpr(gather_rounds):
+                d0 = (chunk0 + Int32(gr * _LANES_PER_TOKEN)) * Int32(8)
+                vec8 = fx.Vector(fx.memref_load_vec(gathered[gr]))
+                lds_store8(k_arr, kv_elem(tok_row, d0), live.select(vec8, zeros8))
             # ballot has no stable export. The i64 result is the wave64 mask.
             live_masks[wave] = Int64(fx.rocdl.ballot(Int64.ir_type, live))
             gpu.barrier()
@@ -466,6 +463,12 @@ def build_qsa_sparse_gqa_decode_module(
             p_sum = p_sum + p_peer
             l_new = l_prev * alpha + p_sum
             alpha4 = fx.Vector.from_elements([alpha], Float32).broadcast_to(4)
+
+            for gr in range_constexpr(gather_rounds):
+                d0 = (chunk0 + Int32(gr * _LANES_PER_TOKEN)) * Int32(8)
+                vec8 = fx.Vector(fx.memref_load_vec(gathered[gather_rounds + gr]))
+                lds_store8(v_arr, kv_elem(tok_row, d0), live.select(vec8, zeros8))
+            gpu.barrier()
 
             # V @ P^T on this wave's D quarter using 16x16x32 BF16 MFMA.
             # ds_read_tr16 transposes a 16-lane x 4-bf16 footprint; packing the
