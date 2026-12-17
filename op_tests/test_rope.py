@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2025, Advanced Micro Devices, Inc. All rights reserved.
 
-import torch
-import aiter
-from aiter.test_common import checkAllclose, perftest
+import argparse
 import itertools
 from enum import IntEnum
-import argparse
+
+import torch
+
+import aiter
 from aiter import dtypes
+from aiter.test_common import assertAllclose, checkAllclose, perftest
 
 
 @perftest()
@@ -580,8 +582,8 @@ def test_rope_sbhd(
     input_msg = f"""
 dtype: {input.dtype}, \
 freq_dtype: {freqs.dtype}, \
-dim_input: {str(input.shape):<20}, \
-dim_freqs: {str(freqs.shape):<20}, \
+dim_input: {input.shape!s:<20}, \
+dim_freqs: {freqs.shape!s:<20}, \
 rotate_style: {rotate_style.value}, \
 reuse_freqs_front_part: {reuse_freqs_front_part}, \
 nope_first: {nope_first}, \
@@ -683,8 +685,8 @@ def test_rope_sbhd_2c(
     input_msg = f"""
 dtype: {input_x.dtype}, \
 freq_dtype: {freqs.dtype}, \
-dim_input: {str(input_x.shape):<20} - {str(input_y.shape):<20}, \
-dim_freqs: {str(freqs.shape):<20}, \
+dim_input: {input_x.shape!s:<20} - {input_y.shape!s:<20}, \
+dim_freqs: {freqs.shape!s:<20}, \
 rotate_style: {rotate_style.value}, \
 reuse_freqs_front_part: {reuse_freqs_front_part}, \
 nope_first: {nope_first}, \
@@ -837,9 +839,9 @@ def test_rope_sbhd_1c_positions(
     input_msg = f"""
 dtype: {input.dtype}, \
 freq_dtype: {freqs.dtype}, \
-dim_input: {str(input.shape):<20}, \
-dim_freqs: {str(freqs.shape):<20}, \
-dim_positions: {str(positions.shape):<20}, \
+dim_input: {input.shape!s:<20}, \
+dim_freqs: {freqs.shape!s:<20}, \
+dim_positions: {positions.shape!s:<20}, \
 positions_dtype: {positions.dtype}, \
 dim_offsets: {str(offsets.shape) if offsets is not None else 'None'}, \
 rotate_style: {rotate_style.value}, \
@@ -912,9 +914,9 @@ def test_rope_sbhd_2c_positions(
     input_msg = f"""
 dtype: {input_x.dtype}, \
 freq_dtype: {freqs.dtype}, \
-dim_input: {str(input_x.shape):<20} - {str(input_y.shape):<20}, \
-dim_freqs: {str(freqs.shape):<20}, \
-dim_positions: {str(positions.shape):<20}, \
+dim_input: {input_x.shape!s:<20} - {input_y.shape!s:<20}, \
+dim_freqs: {freqs.shape!s:<20}, \
+dim_positions: {positions.shape!s:<20}, \
 positions_dtype: {positions.dtype}, \
 dim_offsets: {str(offsets.shape) if offsets is not None else 'None'}, \
 rotate_style: {rotate_style.value}, \
@@ -1007,9 +1009,9 @@ def compare_rope_sbhd_2c_positions_with_legacy(
 ):
     input_msg = f"""dtype: {input_x.dtype}, \
 freq_dtype: {freqs.dtype}, \
-dim_input: {str(input_x.shape):<20} - {str(input_y.shape):<20}, \
-dim_freqs: {str(freqs.shape):<20}, \
-dim_positions: {str(positions.shape):<20}, \
+dim_input: {input_x.shape!s:<20} - {input_y.shape!s:<20}, \
+dim_freqs: {freqs.shape!s:<20}, \
+dim_positions: {positions.shape!s:<20}, \
 positions_dtype: {positions.dtype}, \
 dim_offsets: {str(offsets.shape) if offsets is not None else 'None'}, \
 rotate_style: {rotate_style.value}, \
@@ -1183,8 +1185,8 @@ def test_rope_thd(
     input_msg = f"""
 dtype: {input.dtype}, \
 freq_dtype: {freqs.dtype}, \
-dim_input: {str(input.shape):<20}, \
-dim_freqs: {str(freqs.shape):<20}, \
+dim_input: {input.shape!s:<20}, \
+dim_freqs: {freqs.shape!s:<20}, \
 rotate_style: {rotate_style.value}, \
 reuse_freqs_front_part: {reuse_freqs_front_part}, \
 nope_first: {nope_first}, \
@@ -1227,12 +1229,33 @@ cu_seqlens: {cu_seqlens}
     )
 
 
-def test_rope_2d(input, height, width, freqs_h, freqs_w, grad):
+def expand_reused_freqs_2d(t, rotate_style, reuse_freqs_front_part):
+    # With reuse_freqs_front_part the d // 4 wide tables serve both halves of each
+    # d // 2 part: repeated for NEOX, interleaved for GPT-J (as in ref_rope_sbhd_fwd).
+    if not reuse_freqs_front_part:
+        return t
+    if rotate_style == RotateStyle.NEOX:
+        return torch.cat((t, t), dim=-1)
+    return t.repeat_interleave(2, dim=-1)
+
+
+def test_rope_2d(
+    input,
+    height,
+    width,
+    freqs_h,
+    freqs_w,
+    grad,
+    rotate_style=RotateStyle.NEOX,
+    reuse_freqs_front_part=False,
+):
     input_msg = f"""
 dtype: {input.dtype}, \
 freq_dtype: {freqs_h.dtype}, \
-dim_input: {str(input.shape):<20}, \
-dim_freqs: {str(freqs_h.shape):<20}
+dim_input: {input.shape!s:<20}, \
+dim_freqs: {freqs_h.shape!s:<20}, \
+rotate_style: {rotate_style.value}, \
+reuse_freqs_front_part: {reuse_freqs_front_part}
 """
 
     cos_h = freqs_h.cos()
@@ -1240,32 +1263,129 @@ dim_freqs: {str(freqs_h.shape):<20}
     cos_w = freqs_w.cos()
     sin_w = freqs_w.sin()
 
+    def full(t):
+        return expand_reused_freqs_2d(t, rotate_style, reuse_freqs_front_part)
+
     ref = ref_rope_2d_fwd(
-        input, height, width, cos_h, sin_h, cos_w, sin_w, RotateStyle.NEOX
+        input,
+        height,
+        width,
+        full(cos_h),
+        full(sin_h),
+        full(cos_w),
+        full(sin_w),
+        rotate_style,
     )
     ref.backward(grad)
 
     hip_fwd, hip_fwd_avg = hip_rope_2d_fwd(
-        input, cos_h, sin_h, cos_w, sin_w, height, width, RotateStyle.NEOX, False, False
+        input,
+        cos_h,
+        sin_h,
+        cos_w,
+        sin_w,
+        height,
+        width,
+        rotate_style,
+        reuse_freqs_front_part,
+        False,
     )
     hip_bwd, hip_bwd_avg = hip_rope_2d_bwd(
-        grad, cos_h, sin_h, cos_w, sin_w, height, width, RotateStyle.NEOX, False, False
+        grad,
+        cos_h,
+        sin_h,
+        cos_w,
+        sin_w,
+        height,
+        width,
+        rotate_style,
+        reuse_freqs_front_part,
+        False,
+    )
+    hip_inplace = input.detach().clone()
+    aiter.rope_2d_fwd_inplace(
+        hip_inplace,
+        cos_h,
+        sin_h,
+        cos_w,
+        sin_w,
+        height,
+        width,
+        rotate_style,
+        reuse_freqs_front_part,
+        False,
     )
 
-    checkAllclose(
+    assertAllclose(
         ref,
         hip_fwd,
         rtol=1e-3,
         atol=1e-3,
         msg=f"rope_2d_fwd - avg: {hip_fwd_avg:<8.2f} us - {input_msg}\n",
     )
-    checkAllclose(
+    assertAllclose(
+        ref,
+        hip_inplace,
+        rtol=1e-3,
+        atol=1e-3,
+        msg=f"rope_2d_fwd_inplace - {input_msg}\n",
+    )
+    assertAllclose(
         input.grad,
         hip_bwd,
         rtol=1e-3,
         atol=1e-3,
         msg=f"rope_2d_bwd - avg: {hip_bwd_avg:<8.2f} us - {input_msg}\n",
     )
+
+
+def test_rope_2d_autograd(dtype, reuse_freqs_front_part):
+    # RoPE2D through autograd, on a non-square image so that a backward pass
+    # given the height as the width would fail.
+    b, height, width, h, d = 2, 8, 16, 4, 128
+    rotate_style = RotateStyle.NEOX
+    f = d // 4 if reuse_freqs_front_part else d // 2
+    freqs_h = torch.randn((1, height, 1, f), dtype=dtype, device="cuda")
+    freqs_w = torch.randn((1, width, 1, f), dtype=dtype, device="cuda")
+    cos_h, sin_h = freqs_h.cos(), freqs_h.sin()
+    cos_w, sin_w = freqs_w.cos(), freqs_w.sin()
+    input = torch.randn(
+        (b, height * width, h, d), dtype=dtype, device="cuda", requires_grad=True
+    )
+    input_ref = input.detach().clone().requires_grad_(True)
+    grad = torch.randn((b, height * width, h, d), dtype=dtype, device="cuda")
+
+    def full(t):
+        return expand_reused_freqs_2d(t, rotate_style, reuse_freqs_front_part)
+
+    ref = ref_rope_2d_fwd(
+        input_ref,
+        height,
+        width,
+        full(cos_h),
+        full(sin_h),
+        full(cos_w),
+        full(sin_w),
+        rotate_style,
+    )
+    ref.backward(grad)
+    out = aiter.RoPE2D.apply(
+        input,
+        cos_h,
+        sin_h,
+        cos_w,
+        sin_w,
+        height,
+        width,
+        rotate_style,
+        reuse_freqs_front_part,
+        False,
+    )
+    out.backward(grad)
+
+    msg = f"RoPE2D {dtype} {height}x{width} reuse_freqs_front_part={reuse_freqs_front_part}"
+    assertAllclose(ref, out, rtol=1e-3, atol=1e-3, msg=f"{msg} fwd")
+    assertAllclose(input_ref.grad, input.grad, rtol=1e-3, atol=1e-3, msg=f"{msg} bwd")
 
 
 if __name__ == "__main__":
@@ -1745,11 +1865,20 @@ if __name__ == "__main__":
                 device="cuda",
                 requires_grad=True,
             )
-            freqs_h = torch.randn(
-                (1, height + margin, 1, d // 2), dtype=fdtype, device="cuda"
-            )
-            freqs_w = torch.randn(
-                (1, width + margin, 1, d // 2), dtype=fdtype, device="cuda"
-            )
             grad = torch.randn((b, height * width, h, d), dtype=dtype, device="cuda")
-            test_rope_2d(input, height, width, freqs_h, freqs_w, grad)
+            for rotate_style, reuse in itertools.product(
+                (RotateStyle.NEOX, RotateStyle.GPTJ), (False, True)
+            ):
+                f = d // 4 if reuse else d // 2
+                freqs_h = torch.randn(
+                    (1, height + margin, 1, f), dtype=fdtype, device="cuda"
+                )
+                freqs_w = torch.randn(
+                    (1, width + margin, 1, f), dtype=fdtype, device="cuda"
+                )
+                input.grad = None
+                test_rope_2d(
+                    input, height, width, freqs_h, freqs_w, grad, rotate_style, reuse
+                )
+        for dtype, reuse in itertools.product(l_dtype, (False, True)):
+            test_rope_2d_autograd(dtype, reuse)

@@ -1,28 +1,30 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-import torch
-import os
-from typing import Optional, Callable
-from dataclasses import dataclass
 import functools
+import os
+import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass
+
+import torch
+
 import aiter
-from aiter import logger
-from aiter import ActivationType, QuantType, dtypes
-from aiter.utility import fp4_utils
+from aiter import ActivationType, QuantType, dtypes, logger
 
 # from aiter import get_torch_quant as get_quant
 from aiter import get_hip_quant as get_quant
-from aiter.utility.fp4_utils import moe_mxfp4_sort
+from aiter.fused_moe import moe_sorting, swiglu
 from aiter.jit.core import (
-    AITER_ROOT_DIR,
     AITER_CSRC_DIR,
+    AITER_ROOT_DIR,
     PY,
     bd_dir,
     mp_lock,
 )
-from aiter.jit.utils.chip_info import get_cu_num
-from aiter.fused_moe import moe_sorting
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime, gfx_from_cu_num
+from aiter.utility import fp4_utils
+from aiter.utility.fp4_utils import moe_mxfp4_sort
 
 BLOCK_SIZE_M = 32
 
@@ -117,25 +119,25 @@ def fused_moe_dp_share_expert(
     hidden_states,
     w1,  # [expert(local_expert:EP), inter_dim*2, dim] N,K
     w2,  # [expert(local_expert:EP), dim, inter_dim]
-    expert_mask: Optional[torch.tensor] = None,  # EP
+    expert_mask: torch.Tensor | None = None,  # EP
     activation=ActivationType.Silu,
     quant_type=QuantType.No,
     doweight_stage1=False,
     # following for quant
-    w1_scale: Optional[torch.tensor] = None,  # [expert(local_expert:EP), inter_dim, 1]
-    w2_scale: Optional[torch.tensor] = None,  # [expert(local_expert:EP), model_dim, 1]
-    a1_scale: Optional[torch.tensor] = None,  # [expert(local_expert:EP), 1, model_dim]
-    a2_scale: Optional[torch.tensor] = None,  # [expert(local_expert:EP), 1, inter_dim]
+    w1_scale: torch.Tensor | None = None,  # [expert(local_expert:EP), inter_dim, 1]
+    w2_scale: torch.Tensor | None = None,  # [expert(local_expert:EP), model_dim, 1]
+    a1_scale: torch.Tensor | None = None,  # [expert(local_expert:EP), 1, model_dim]
+    a2_scale: torch.Tensor | None = None,  # [expert(local_expert:EP), 1, inter_dim]
     # following for tuning
     block_size_M=None,
-    num_local_tokens: Optional[torch.tensor] = None,
+    num_local_tokens: torch.Tensor | None = None,
     moe_sorting_dispatch_policy=0,
     dtype=None,
     dp_size=1,
     dp_rank=0,
-    moe_buf: Optional[
-        torch.tensor
-    ] = None,  # you can use no-shared expert result here, it will atomic add to it
+    moe_buf: (
+        torch.Tensor | None
+    ) = None,  # you can use no-shared expert result here, it will atomic add to it
 ):
     """user API"""
     orig_M, model_dim = hidden_states.shape
@@ -151,9 +153,8 @@ def fused_moe_dp_share_expert(
     ], f"Invalid MoE weight: {w1.shape=} {w2.shape=}"
     isG1U1 = inter_dim != w1.shape[1]
 
-    global_E = E
     if expert_mask is not None:
-        global_E = expert_mask.numel()
+        expert_mask.numel()
     dtype = hidden_states.dtype if dtype is None else dtype
     assert dtype in [
         dtypes.fp16,
@@ -163,6 +164,14 @@ def fused_moe_dp_share_expert(
     q_dtype_w = w1.dtype
     q_dtype_a = w1.dtype if w1.dtype != torch.uint32 else dtypes.fp8
     q_dtype_a = dtypes.fp4x2 if quant_type == QuantType.per_1x32 else q_dtype_a
+
+    if moe_buf is None:
+        moe_buf = torch.zeros_like(hidden_states, dtype=dtype)
+    if M == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup (get_2stage_cfgs) below: this path never reads `metadata`.
+        return moe_buf
 
     metadata = get_2stage_cfgs(
         get_padded_M(M),  # consider token_num > 1024 as prefill
@@ -180,12 +189,7 @@ def fused_moe_dp_share_expert(
     )
 
     block_size_M = metadata.block_m if block_size_M is None else block_size_M
-
-    if moe_buf is None:
-        moe_buf = torch.zeros_like(hidden_states, dtype=dtype)
     moe_buf_dp = moe_buf[start:end]
-    if M == 0:
-        return moe_buf
     fused_moe_2stages(
         hidden_states_dp,
         w1,
@@ -229,7 +233,7 @@ def fused_moe_1stage(
     w2_scale=None,  # [expert(local_expert:EP), model_dim, 1]
     a1_scale=None,  # [expert(local_expert:EP), 1, model_dim]
     a2_scale=None,  # [expert(local_expert:EP), 1, inter_dim]
-    num_local_tokens: Optional[torch.tensor] = None,
+    num_local_tokens: torch.Tensor | None = None,
 ):
     if quant_type == QuantType.No and activation == ActivationType.Silu and not isG1U1:
         # pure bf16
@@ -267,7 +271,7 @@ def fused_moe_1stage(
                 a1_scale = scale_t
 
         token_num = hidden_states.shape[0]
-        E, model_dim, inter_dim = get_inter_dim(w1.shape, w2.shape)
+        E, _model_dim, _inter_dim = get_inter_dim(w1.shape, w2.shape)
         if quant_type == QuantType.per_1x32:
             a1_scale = fp4_utils.moe_mxfp4_sort(
                 a1_scale,
@@ -323,7 +327,7 @@ def get_block_size_M(token, topk, expert, inter_dim):
         rnd = (tg_num + cu_num - 1) // cu_num
         empty = cu_num - tg_num % cu_num
         tmp.append((rnd, empty, el))
-    return sorted(tmp, key=lambda x: x[:2])[0][-1]
+    return min(tmp, key=lambda x: x[:2])[-1]
 
 
 cfg_2stages = None
@@ -383,8 +387,20 @@ def get_2stage_cfgs(
         import pandas as pd
 
         cfg_2stages = pd.read_csv(tune_file)
+        # Migrate legacy cu_num-only CSVs to the (gfx, cu_num, ...) schema.
+        if "gfx" not in cfg_2stages.columns:
+            cfg_2stages["gfx"] = cfg_2stages["cu_num"].map(gfx_from_cu_num)
+        else:
+            bad = cfg_2stages["gfx"].isna() | cfg_2stages["gfx"].astype(str).isin(
+                ["0", "", "nan", "None"]
+            )
+            if bad.any():
+                cfg_2stages.loc[bad, "gfx"] = cfg_2stages.loc[bad, "cu_num"].map(
+                    gfx_from_cu_num
+                )
         cfg_2stages = cfg_2stages.set_index(
             [
+                "gfx",
                 "cu_num",
                 "token",
                 "model_dim",
@@ -410,7 +426,9 @@ def get_2stage_cfgs(
     if cfg_2stages is None:
         cfg_2stages = get_cfg_2stages(tune_file)
     cu_num = get_cu_num()
+    gfx = get_gfx_runtime()
     keys = (
+        gfx,
         cu_num,
         token,
         model_dim,
@@ -433,8 +451,22 @@ def get_2stage_cfgs(
                 f"\n{token},{model_dim},{inter_dim},{expert},{topk},{activation},{dtype},{q_dtype_a},{q_dtype_ws},{q_type},{int(use_g1u1)},{int(doweight_stage1)}"
             )
         logger.info("\033[34m Start tuning fmoe")
-        os.system(
-            f"{PY} {AITER_CSRC_DIR}/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py -i {untune_file} -o {tune_file} -o2 {profile_file} --last"
+        # No shell: the command has no shell features, and the list form keeps
+        # the required security scan's B605 (start_process_with_a_shell) gate
+        # green for every PR that touches this file.
+        subprocess.run(
+            [
+                PY,
+                f"{AITER_CSRC_DIR}/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py",
+                "-i",
+                untune_file,
+                "-o",
+                tune_file,
+                "-o2",
+                profile_file,
+                "--last",
+            ],
+            check=False,
         )
 
     def FinalFunc():
@@ -561,7 +593,7 @@ def fused_moe_2stages(
     w2_scale=None,  # [expert(local_expert:EP), model_dim, 1]
     a1_scale=None,  # [expert(local_expert:EP), 1, model_dim]
     a2_scale=None,  # [expert(local_expert:EP), 1, inter_dim]
-    num_local_tokens: Optional[torch.tensor] = None,
+    num_local_tokens: torch.Tensor | None = None,
 ):
 
     quant_func = get_quant(quant_type)
@@ -748,7 +780,12 @@ def fused_moe_2stages(
     return moe_out
 
 
-def torch_moe_act(act_input, torch_act, inter_dim):
+def torch_moe_act(act_input, torch_act, inter_dim, activation=None):
+    if activation == ActivationType.Swiglu:
+        if act_input.shape[-1] != 2 * inter_dim:
+            raise NotImplementedError("ActivationType.Swiglu requires g1u1 weights")
+        gate, up = act_input.split([inter_dim, inter_dim], dim=-1)
+        return swiglu(gate, up)
     if act_input.shape[-1] == inter_dim:
         return torch_act(act_input)
     else:
@@ -779,7 +816,7 @@ def asm_stage1(
         out = out.view(dtype)
     device = out.device
     token_num, _, _ = out.shape
-    E, model_dim, inter_dim = get_inter_dim(w1.shape, w2.shape)
+    E, _model_dim, inter_dim = get_inter_dim(w1.shape, w2.shape)
 
     if quant_type == QuantType.per_Tensor:
         a1_scale = a1_scale.view(1, 1).repeat(token_num, 1)
@@ -882,7 +919,9 @@ def torch_moe(
 
             act_input = sub_tokens @ (w1[E_id].transpose(0, 1))
             act_out = (
-                torch_moe_act(act_input, torch_act, inter_dim).to(dtype).to(computeType)
+                torch_moe_act(act_input, torch_act, inter_dim, activation=activation)
+                .to(dtype)
+                .to(computeType)
             )
             if fc2_smooth_scale is not None:
                 act_out = act_out * (fc2_smooth_scale[E_id])

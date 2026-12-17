@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
-from copy import copy
-from dataclasses import dataclass
 import os
 import sys
+from copy import copy
+from dataclasses import dataclass
 
 this_dir = os.path.dirname(os.path.abspath(__file__))
 AITER_CORE_DIR = os.path.abspath(f"{this_dir}/../../../")
@@ -15,7 +15,16 @@ else:
     )  # develop mode
 sys.path.insert(0, AITER_CORE_DIR)
 
-from chip_info import get_gfx  # noqa: E402
+from chip_info import _detect_native, get_gfx, get_lds_capacity_bytes
+
+DEFAULT_PIPELINE = "flatmm_v1"
+
+# Python pipeline name -> the `sPipeline` template argument of CustomConfig in
+# include/gemm_a8w8_bpreshuffle_cktile_common.cuh. Keep the two in sync.
+PIPELINE_IDS = {
+    "flatmm_v1": 0,
+    "rowcol_wp_v2": 1,
+}
 
 
 @dataclass
@@ -40,40 +49,148 @@ class kernelInstance:
     NWTile: int
     KWTile: int
     sScheduler: str
+    # Which device kernel/pipeline composition the instance runs on. The tile
+    # geometry above is shared; this selects what consumes it:
+    #
+    #  "flatmm_v1"    - ck_tile::FlatmmKernel + FlatmmPipelineAGmemBGmemCRegV1
+    #                   with the ScaleM/ScaleN epilogue. The historical (and
+    #                   default) cktile a8w8-bpreshuffle path.
+    #  "rowcol_wp_v2" - ck_tile::QuantGemmKernel in QuantType::RowColQuant mode
+    #                   driving WeightPreshufflePipelineAGmemBGmemCRegV2. Same
+    #                   host-side inputs as flatmm_v1 (B preshuffled with
+    #                   shuffle_weight(16, 16), per-token A scale (M,) and
+    #                   per-channel B scale (N,) applied natively by the
+    #                   kernel's RowCol scale windows -- no replication).
+    #                   Requires M/N/K divisible by the tile: the quant route
+    #                   is instantiated with the pads clamped false.
+    #
+    # The value is part of `name`, so a tuned-CSV row that selects a non-default
+    # pipeline stays self-describing and round-trips through
+    # chip_info.build_tune_dict()'s kernelName lookup.
+    sPipeline: str = DEFAULT_PIPELINE
+
+    @property
+    def supports_m_padding(self) -> bool:
+        return self.sPipeline == DEFAULT_PIPELINE
+
+    @property
+    def supports_k_padding(self) -> bool:
+        return self.sPipeline == DEFAULT_PIPELINE
 
     @property
     def name(self) -> str:
-        return ("_").join(
-            [
-                "a8w8_bpreshuffle_cktile",
-                ("x").join(
-                    map(
-                        lambda x: str(x),
-                        [
-                            self.sTransposeC,
-                            self.sUseStructuredSparsity,
-                            self.sTileParitionerGroupNum,
-                            self.sTileParitionerM01,
-                            self.sNumWaveGroups,
-                            self.sDoubleSmemBuffer,
-                            self.PadM,
-                            self.PadN,
-                            self.PadK,
-                            self.BlockPerCu,
-                        ],
-                    )
-                ),
-                ("x").join(map(lambda x: str(x), [self.MTile, self.NTile, self.KTile])),
-                ("x").join(map(lambda x: str(x), [self.MWarp, self.NWarp, self.KWarp])),
-                ("x").join(
-                    map(lambda x: str(x), [self.MWTile, self.NWTile, self.KWTile])
-                ),
-                self.sScheduler.lower(),
-            ]
-        )
+        parts = [
+            "a8w8_bpreshuffle_cktile",
+            ("x").join(
+                str(x)
+                for x in [
+                    self.sTransposeC,
+                    self.sUseStructuredSparsity,
+                    self.sTileParitionerGroupNum,
+                    self.sTileParitionerM01,
+                    self.sNumWaveGroups,
+                    self.sDoubleSmemBuffer,
+                    self.PadM,
+                    self.PadN,
+                    self.PadK,
+                    self.BlockPerCu,
+                ]
+            ),
+            ("x").join(str(x) for x in [self.MTile, self.NTile, self.KTile]),
+            ("x").join(str(x) for x in [self.MWarp, self.NWarp, self.KWarp]),
+            ("x").join(str(x) for x in [self.MWTile, self.NWTile, self.KWTile]),
+            self.sScheduler.lower(),
+        ]
+        # Only non-default pipelines extend the name, so every already-tuned
+        # flatmm_v1 CSV row keeps matching byte-for-byte.
+        if self.sPipeline != DEFAULT_PIPELINE:
+            parts.append(self.sPipeline)
+        return ("_").join(parts)
 
 
 BLOCK_PER_CU_MAX = 4
+
+
+def flatmm_lds_bytes(kernel, gfx):
+    """LDS bytes for this FP8/BF16 flatmm_v1 tuning composition on gfx94/950.
+
+    Mirror CK's FlatmmPipelineAGmemBGmemCRegV1Policy A descriptor and
+    CShuffleEpilogue (row-major, 16-bit output). FlatmmKernel reuses the same
+    allocation, so its size is max(pipeline, epilogue), not their sum.
+    This checks LDS, not other template constraints or compiler failures.
+    """
+    # The pipeline always uses two A buffers, irrespective of the config's
+    # sDoubleSmemBuffer flag. Non-16x16 warps pad between K packs.
+    a_space = kernel.MTile * kernel.KTile
+    if (kernel.MWTile, kernel.NWTile) != (16, 16):
+        k_pack = min(kernel.MWTile * kernel.KWTile // 64, 16)
+        a_space += kernel.KTile - k_pack
+    pipeline = 2 * a_space  # sizeof(fp8) == 1
+
+    # CShuffleEpilogueProblem uses its default vector width and shuffle dtype
+    # (BF16). Eight-wave layouts shuffle the whole N tile per iteration.
+    m_wave = kernel.MWTile * kernel.MWarp
+    n_wave = kernel.NWTile * kernel.NWarp
+    vector_c = min(n_wave, 8)
+    elems_per_thread = kernel.MWTile * kernel.NWTile // 64
+    m_shuffle = 1
+    if elems_per_thread > vector_c:
+        m_shuffle = min(elems_per_thread // vector_c, kernel.MTile // m_wave)
+        if m_wave * m_shuffle * n_wave * 2 > get_lds_capacity_bytes(gfx):
+            m_shuffle = 1
+    m_shuffle *= m_wave
+    n_shuffle = kernel.NTile if kernel.MWarp * kernel.NWarp == 8 else n_wave
+    if kernel.MTile % m_shuffle or kernel.NTile % n_shuffle:
+        m_shuffle, n_shuffle = m_wave, n_wave
+
+    epilogue = m_shuffle * n_shuffle * 2
+    if gfx == "gfx950":
+        # 64 banks, 4 bytes/bank. Pad even bank-word strides by one word
+        # (or by the C vector width when the MFMA C layout is transposed).
+        m_layer = max(1, 64 * 4 // n_shuffle // 2)
+        pad = (
+            (vector_c if kernel.sTransposeC else 2)
+            if (n_shuffle * m_layer // 2) % 2 == 0
+            else 0
+        )
+        epilogue += (m_shuffle // m_layer - 1) * pad * 2
+    return max(pipeline, epilogue)
+
+
+def filter_lds_kernels(kernels_dict, gfx=None, *, verbose=False):
+    """Prune oversized flatmm tuning tiles without renumbering IDs."""
+    targets = (gfx or os.environ.get("GPU_ARCHS") or get_gfx()).split(";")
+    targets = [target.strip().split(":")[0].lower() for target in targets]
+    # get_gfx() follows GPU_ARCHS and can return an explicit build target.
+    targets = [
+        _detect_native()[0] if target == "native" else target for target in targets
+    ]
+    limits = {
+        target: get_lds_capacity_bytes(target)
+        for target in targets
+        if target in ("gfx942", "gfx950")
+    }
+    if not limits:
+        return dict(kernels_dict)
+    # A single tune module compiled for multiple targets must fit all of them.
+    kept = {}
+    for kernel_id, kernel in kernels_dict.items():
+        if kernel.sPipeline != DEFAULT_PIPELINE:
+            kept[kernel_id] = kernel
+            continue
+        for target, limit in limits.items():
+            required = flatmm_lds_bytes(kernel, target)
+            if required > limit:
+                if verbose:
+                    print(
+                        f"Skipping CK-Tile tuning candidate {kernel_id} ({kernel.name}): "
+                        f"LDS requires {required} bytes, limit {limit} bytes for {target}",
+                        file=sys.stderr,
+                    )
+                break
+        else:
+            kept[kernel_id] = kernel
+    return kept
 
 
 def expand_blockpercu(base_dict, max_bpc=BLOCK_PER_CU_MAX, field_name="BlockPerCu"):
@@ -394,6 +511,37 @@ kernels_list_950 = {
 
 }
 
+# QuantGemmKernel(RowColQuant) x WeightPreshufflePipelineAGmemBGmemCRegV2.
+# Same host-side inputs as the flatmm_v1 table above (B preshuffled with
+# shuffle_weight(16, 16), native per-token/per-channel scales); only the
+# device-side composition differs.
+#
+# Kept in a SEPARATE table, appended after the flatmm table has been
+# BlockPerCu-expanded, so that adding a rowcol tile can never renumber an
+# existing flatmm kernelId. Ids here are local to this table.
+#
+# The quant route runs unpadded, so a tile is only a candidate where it divides
+# M, N and K. These are chosen to be divisible for the live GLM-5.2 N/K pairs
+# (N in {2688, 6144}, K in {6144, 12288}) -- note 2688 % 192 == 0 but
+# 2688 % 256 != 0, and no MTile divides M == 1.
+# fmt: off
+kernels_list_950_rowcol_wp_v2 = {
+    #   N_Tile == 128 family:
+    0: kernelInstance( 0, 0, 8, 4, 1, 0, 0, 0, 0, 1,   16,   128,   256,  1,  4,  1,   16,    16,    128, "Intrawave", "rowcol_wp_v2"),
+    1: kernelInstance( 0, 0, 8, 4, 1, 0, 0, 0, 0, 1,   32,   128,   256,  1,  4,  1,   16,    16,    128, "Intrawave", "rowcol_wp_v2"),
+    2: kernelInstance( 0, 0, 8, 4, 1, 0, 0, 0, 0, 1,   64,   128,   256,  1,  4,  1,   16,    16,    128, "Intrawave", "rowcol_wp_v2"),
+    3: kernelInstance( 0, 0, 8, 4, 1, 0, 0, 0, 0, 1,  128,   128,   128,  1,  4,  1,   16,    16,    128, "Intrawave", "rowcol_wp_v2"),
+    4: kernelInstance( 0, 0, 8, 4, 1, 0, 0, 0, 0, 1,  128,   128,   256,  1,  4,  1,   16,    16,    128, "Intrawave", "rowcol_wp_v2"),
+    5: kernelInstance( 0, 0, 8, 4, 1, 0, 0, 0, 0, 1,  128,   128,   256,  1,  4,  1,   16,    16,    128, "Default",   "rowcol_wp_v2"),
+    #   narrow-N / small-M, where 32-64 x 64 tiles lead at M <= 1024:
+    6: kernelInstance( 0, 0, 8, 4, 1, 0, 0, 0, 0, 1,   16,    64,   512,  1,  4,  1,   16,    16,    128, "Intrawave", "rowcol_wp_v2"),
+    7: kernelInstance( 0, 0, 8, 4, 1, 0, 0, 0, 0, 1,   32,    64,   512,  1,  4,  1,   16,    16,    128, "Intrawave", "rowcol_wp_v2"),
+    8: kernelInstance( 0, 0, 8, 4, 1, 0, 0, 0, 0, 1,   64,    64,   256,  1,  4,  1,   16,    16,    128, "Intrawave", "rowcol_wp_v2"),
+    #   wide-N / large-M, where 192-wide tiles lead at M >= 2048:
+    9: kernelInstance( 0, 0, 8, 4, 1, 0, 0, 0, 0, 1,  128,   192,   128,  1,  4,  1,   16,    16,    128, "Intrawave", "rowcol_wp_v2"),
+   10: kernelInstance( 0, 0, 8, 4, 1, 0, 0, 0, 0, 1,  256,   192,   128,  1,  4,  1,   16,    16,    128, "Intrawave", "rowcol_wp_v2"),
+}
+
 default_kernels_dict_950 = {
     (-1): kernelInstance( 0, 0, 8, 4, 1, 0, 0, 0, 0,1, 128,   256,   256,  1,  4,  1,   16,    16,    128, "Default"),
     (-2): kernelInstance( 0, 0, 8, 4, 1, 0, 0, 0, 0,1, 16,    64,    512,  1,  4,  1,   16,    16,    128, "Default"),
@@ -403,13 +551,42 @@ default_kernels_dict_950 = {
 
 # fmt: on
 
+
+def append_expanded(base_expanded, extra):
+    """Append BlockPerCu-expanded `extra` after `base_expanded`, renumbering
+    only the appended entries.
+
+    Kernel ids are positional, so inserting into a table shifts every id after
+    the insertion point -- including the ids `expand_blockpercu` hands out.
+    Growing a secondary table (e.g. the rowcol_wp_v2 candidates) must not
+    renumber the primary one, so it is expanded on its own and appended.
+    """
+    out = dict(base_expanded)
+    next_id = max(out.keys()) + 1
+    for inst in expand_blockpercu(extra).values():
+        out[next_id] = inst
+        next_id += 1
+    return out
+
+
 arch = get_gfx()
+_expanded_942 = expand_blockpercu(kernels_list_942)
+_expanded_950 = append_expanded(
+    expand_blockpercu(kernels_list_950), kernels_list_950_rowcol_wp_v2
+)
 if arch == "gfx942":
-    kernels_list = expand_blockpercu(kernels_list_942)
+    kernels_list = _expanded_942
     default_kernels_dict = default_kernels_dict_942
 else:
-    kernels_list = expand_blockpercu(kernels_list_950)
+    kernels_list = _expanded_950
     default_kernels_dict = default_kernels_dict_950
 
 # Name-based reverse lookup for get_tune_dict() — built once at import time
-kernels_by_name = {v.name: v for v in kernels_list.values()}
+# Must include kernels from ALL arches, not just the current get_gfx() arch.
+# In a multi-target build (GPU_ARCHS=gfx942;gfx950), get_gfx() returns only the
+# last entry, but build_tune_dict processes CSV rows for all build targets.
+# Note: cannot use {**a, **b} merge — both arches use overlapping integer IDs,
+# which would drop entries. Collect values from both dicts instead.
+kernels_by_name = {
+    v.name: v for v in list(_expanded_942.values()) + list(_expanded_950.values())
+}

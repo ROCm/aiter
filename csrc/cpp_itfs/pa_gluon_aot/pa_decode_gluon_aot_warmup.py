@@ -5,12 +5,12 @@ import torch
 import triton
 
 import aiter
-from aiter.ops.triton.utils.types import torch_to_triton_dtype
 from aiter.ops.triton.gluon.pa_decode_gluon import (
     paged_attention_decode_v2_gluon_dot_kernel,
     paged_attention_decode_v2_gluon_large_block_dot_kernel,
     paged_attention_decode_v2_reduce_kernel,
 )
+from aiter.ops.triton.utils.types import torch_to_triton_dtype
 
 TORCH_TO_TL_DTYPE_SIG = {
     torch.float8_e4m3fnuz: "fp8e4b8",
@@ -299,6 +299,8 @@ def warmup_pa_decode(
         QUERY_SEQ_LEN=query_seq_len,
         ONE_QUERY_GROUP_SIZE=one_query_group_size,
         HEAD_SIZE_POW2=head_size_pow2,
+        KEY_HEAD_PADDED=head_size != head_size_pow2,
+        VALUE_HEAD_PADDED=head_size != head_size_pow2,
         KV_BLOCK_SIZE=kv_block_size,
         CONTEXT_PARTITION_SIZE=context_partition_size,
         KV_COMPUTE_BLOCK_SIZE=kv_compute_block_size,
@@ -349,6 +351,7 @@ def warmup_pa_decode(
         OUTPUT_SEQ_LEN=query_seq_len,
         ONE_OUTPUT_GROUP_SIZE=one_query_group_size,
         HEAD_SIZE_POW2=head_size_pow2,
+        VALUE_HEAD_PADDED=head_size != head_size_pow2,
         CONTEXT_PARTITION_SIZE=context_partition_size,
         USE_SINKS=int(use_sinks),
         grid=reduce_grid,

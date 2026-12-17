@@ -37,7 +37,7 @@ mha_varlen_bwd(const at::Tensor &dout,         // [total_q, hq, d_v]
                std::optional<at::Generator> gen_,
                std::optional<const at::Tensor> cu_seqlens_q_padded, // [b+1]
                std::optional<const at::Tensor> cu_seqlens_k_padded, // [b+1]
-               std::optional<const at::Tensor> sink_,               // [b, hq] log-space sink scores (float)
+               std::optional<const at::Tensor> sink_,               // [hq] log-space sink scores (float)
                std::optional<at::Tensor> d_sink_)                   // [hq] sink gradient output (float)
 {
     if (is_causal) { window_size_right = 0; }
@@ -162,6 +162,17 @@ mha_varlen_bwd(const at::Tensor &dout,         // [total_q, hq, d_v]
                         ? torch::zeros({static_cast<int64_t>(bytes)}, opts.dtype(at::kByte))
                         : torch::empty({static_cast<int64_t>(bytes)}, opts.dtype(at::kByte));
         return workspace.data_ptr();
+    };
+
+    // Pinned host buffer allocator backed by PyTorch's CachingHostAllocator.
+    // The returned shared_ptr owns the at::Tensor; aiter holds it alive via a
+    // stream-tail hipLaunchHostFunc keepalive so the buffer is not recycled
+    // while async D2H/H2D copies are still in flight on the stream.
+    auto pinned_host_alloc = [](size_t bytes) -> std::shared_ptr<void> {
+        auto t = std::make_shared<at::Tensor>(torch::empty(
+            {static_cast<int64_t>(bytes)},
+            torch::TensorOptions().dtype(at::kByte).pinned_memory(true)));
+        return std::shared_ptr<void>(t, t->data_ptr());
     };
 
     at::Tensor dk_expanded, dv_expanded;
@@ -295,8 +306,8 @@ mha_varlen_bwd(const at::Tensor &dout,         // [total_q, hq, d_v]
                 CHECK_DEVICE(sink);
                 TORCH_CHECK(sink.dtype() == torch::kFloat32, "sink must be float32");
                 TORCH_CHECK(sink.is_contiguous(), "sink must be contiguous");
-                TORCH_CHECK(sink.dim() == 2 && sink.size(0) == batch_size && sink.size(1) == num_heads,
-                            "sink must have shape [batch_size, num_heads]");
+                TORCH_CHECK(sink.dim() == 1 && sink.size(0) == num_heads,
+                            "sink must have shape [num_heads]");
                 sink_data_ptr = sink.data_ptr();
             }
             if (d_sink_.has_value() && d_sink_.value().defined()) {
@@ -340,7 +351,7 @@ mha_varlen_bwd(const at::Tensor &dout,         // [total_q, hq, d_v]
                                 dk_expanded.data_ptr(),
                                 dv_expanded.data_ptr(),
                                 nullptr, // dbias
-                                sink_data_ptr,   // sink_ptr [b, hq]
+                                sink_data_ptr,   // sink_ptr [hq]
                                 d_sink_data_ptr, // d_sink_ptr [hq]
                                 seqstart_q_ptr, // seqstart_q_ptr (physical cumulative)
                                 seqstart_k_ptr, // seqstart_k_ptr (physical cumulative)
@@ -396,7 +407,8 @@ mha_varlen_bwd(const at::Tensor &dout,         // [total_q, hq, d_v]
                                 p_dropout,
                                 p_undrop,
                                 drop_seed_offset,
-                                workspace_alloc};
+                                workspace_alloc,
+                                pinned_host_alloc};
         }();
 
         float t = aiter::mha_bwd(args, stream_config);

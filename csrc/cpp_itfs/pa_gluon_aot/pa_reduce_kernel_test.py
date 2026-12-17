@@ -1,25 +1,26 @@
-import sys
+import argparse
 import hashlib
+import sys
+
+import numpy as np
+import torch
 import triton
 import triton.language as tl
-import aiter
-import torch
-import numpy as np
-import argparse
-
 from jinja2 import Template
-from aiter.test_common import perftest
+
+import aiter
 from aiter.ops.triton.gluon.pa_decode_gluon import (
     paged_attention_decode_v2_reduce_kernel,
 )
-from csrc.cpp_itfs.torch_utils import torch_to_c_types
+from aiter.test_common import perftest
 from csrc.cpp_itfs.gluon_aot_tools.compile import (
     CompileArgs,
     compile_kernel,
 )
+from csrc.cpp_itfs.torch_utils import torch_to_c_types
 from csrc.cpp_itfs.utils import (
-    compile_template_op,
     AITER_CORE_DIR,
+    compile_template_op,
     get_default_func_name,
     run_lib,
 )
@@ -74,7 +75,7 @@ def compile_reduce_kernel(
     context_partition_size: int,
     use_sinks: int,
     md_name: str,
-    func_name: str = None,
+    func_name: str | None = None,
 ):
     """Compile the reduce kernel for paged attention decode."""
     head_size_pow2 = triton.next_power_of_2(head_size)
@@ -88,6 +89,7 @@ def compile_reduce_kernel(
                 head_size_pow2,
                 context_partition_size,
                 use_sinks,
+                head_size != head_size_pow2,
             ),
         )
 
@@ -135,6 +137,7 @@ def compile_reduce_kernel(
             f"{head_size_pow2}",
             f"{context_partition_size}",
             f"{use_sinks}",
+            f"{int(head_size != head_size_pow2)}",  # VALUE_HEAD_PADDED
         ]
         signature = ",".join(signature_parts)
 
@@ -196,7 +199,7 @@ def run_compiled_kernel(
     max_context_partition_num: int,
     context_partition_size: int,
     md_name: str,
-    func_name: str = None,
+    func_name: str | None = None,
 ):
     """
     Compile and run the compiled kernel with perftest timing
@@ -291,6 +294,7 @@ def run_direct_kernel(
         OUTPUT_SEQ_LEN=output_seq_len,
         ONE_OUTPUT_GROUP_SIZE=one_output_group_size,
         HEAD_SIZE_POW2=triton.next_power_of_2(head_size),
+        VALUE_HEAD_PADDED=head_size != triton.next_power_of_2(head_size),
         CONTEXT_PARTITION_SIZE=context_partition_size,
         USE_SINKS=sinks is not None,
     )

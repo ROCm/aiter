@@ -1,6 +1,9 @@
 name: Tuning Tests
 
 on:
+  schedule:
+    # Runs daily at 04:00 Beijing time.
+    - cron: "0 20 * * *"
   workflow_dispatch:
     inputs:
       suite:
@@ -19,21 +22,26 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  DOCKER_IMAGE: rocm/pytorch:latest
   GPU_ARCHS: gfx950
   REPORT_DIR: tuning_test_reports
   LOG_DIR: .github/test-logs/tuning-tests
 
 jobs:
+  ci_config:
+    uses: ./.github/workflows/ci-config.yaml
+
   cpu-validation:
-    if: ${{ github.event.inputs.suite == 'all' || github.event.inputs.suite == 'level01' }}
+    if: ${{ github.event_name == 'schedule' || github.event.inputs.suite == 'all' || github.event.inputs.suite == 'level01' }}
     name: README Level 0+1
-    runs-on: linux-aiter-mi35x-1
+    runs-on: linux-aiter-do-mi350x-dpx-1
     timeout-minutes: 45
+    needs: ci_config
+    env:
+      DOCKER_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Sync CK submodule
         run: |
@@ -85,11 +93,11 @@ jobs:
             -e PYTHONUNBUFFERED=1 \
             -w /workspace \
             tuning_tests_level01 \
-            bash -lc "set -euo pipefail; python3 -m unittest op_tests.tuning_tests.test_csv_validation op_tests.tuning_tests.test_tuner_infra op_tests.tuning_tests.test_mp_tuner_logic -v 2>&1 | tee /workspace/${LOG_DIR}/level01.log"
+            bash -lc "set -euo pipefail; python3 -m unittest op_tests.tuning_tests.test_csv_validation op_tests.tuning_tests.test_tuner_infra op_tests.tuning_tests.test_mp_tuner_logic op_tests.tuning_tests.test_compare_logic op_tests.tuning_tests.test_dispatch_verification op_tests.tuning_tests.test_config_shape_collision op_tests.tuning_tests.test_fast_tuning op_tests.tuning_tests.test_a6w6_tuning op_tests.tuning_tests.test_mixed_mxfp_tuning op_tests.tuning_tests.test_a16w16_tuned_config_lookup op_tests.tuning_tests.test_arch_resolution -v 2>&1 | tee /workspace/${LOG_DIR}/level01.log && python3 -m pytest op_tests/tuning_tests/test_fhmoe_tuner.py -v 2>&1 | tee -a /workspace/${LOG_DIR}/level01.log"
 
       - name: Upload level 0+1 artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tuning-tests-level01-${{ github.run_id }}
           if-no-files-found: ignore
@@ -106,14 +114,17 @@ jobs:
         run: ./.github/scripts/clean_up_rocm.sh
 
   gpu-pipeline:
-    if: ${{ github.event.inputs.suite == 'all' || github.event.inputs.suite == 'tune_pipeline' }}
+    if: ${{ github.event_name == 'schedule' || github.event.inputs.suite == 'all' || github.event.inputs.suite == 'tune_pipeline' }}
     name: README Level 2 Pipeline
-    runs-on: linux-aiter-mi35x-1
+    runs-on: linux-aiter-do-mi350x-dpx-1
     timeout-minutes: 75
+    needs: ci_config
+    env:
+      DOCKER_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Sync CK submodule
         run: |
@@ -169,7 +180,7 @@ jobs:
 
       - name: Upload pipeline artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tuning-tests-tune-pipeline-${{ github.run_id }}
           if-no-files-found: ignore
@@ -186,14 +197,17 @@ jobs:
         run: ./.github/scripts/clean_up_rocm.sh
 
   gpu-run-config:
-    if: ${{ github.event.inputs.suite == 'all' || github.event.inputs.suite == 'run_config' }}
+    if: ${{ github.event_name == 'schedule' || github.event.inputs.suite == 'all' || github.event.inputs.suite == 'run_config' }}
     name: README Level 2 Run Config
-    runs-on: linux-aiter-mi35x-1
+    runs-on: linux-aiter-do-mi350x-dpx-1
     timeout-minutes: 120
+    needs: ci_config
+    env:
+      DOCKER_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Sync CK submodule
         run: |
@@ -249,7 +263,7 @@ jobs:
 
       - name: Upload run_config artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tuning-tests-run-config-${{ github.run_id }}
           if-no-files-found: ignore

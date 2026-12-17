@@ -16,12 +16,10 @@
  */
 #pragma once
 #include "aiter_hip_common.h"
-#include "dispatch_utils.h"
-#include <ATen/hip/HIPContext.h>
-#include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
-#include <torch/all.h>
-#include <torch/extension.h>
-#include <torch/torch.h>
+#include "aiter_tensor.h"
+#include "aiter_dispatch.h"
+#include "aiter_stream.h"
+#include "aiter_opus_plus.h"
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -31,20 +29,12 @@ namespace aiter {
 template <typename T, typename Operation>
 inline __device__ T performOperation(T a, T b);
 
-template <typename Operation>
-torch::Tensor aten_compute(torch::Tensor& input, torch::Tensor& other);
-
 struct AddOp
 {
     template <typename T>
     inline __device__ static T apply(T a, T b)
     {
         return a + b;
-    }
-
-    static torch::Tensor compute(torch::Tensor& input, torch::Tensor& other)
-    {
-        return torch::add(input, other);
     }
 };
 
@@ -55,11 +45,6 @@ struct SubOp
     {
         return a - b;
     }
-
-    static torch::Tensor compute(torch::Tensor& input, torch::Tensor& other)
-    {
-        return torch::sub(input, other);
-    }
 };
 
 struct MulOp
@@ -69,11 +54,6 @@ struct MulOp
     {
         return a * b;
     }
-
-    static torch::Tensor compute(torch::Tensor& input, torch::Tensor& other)
-    {
-        return torch::mul(input, other);
-    }
 };
 
 struct DivOp
@@ -81,13 +61,7 @@ struct DivOp
     template <typename T>
     inline __device__ static T apply(T a, T b)
     {
-        // assert(b == static_cast<T>(0));
         return a / b;
-    }
-
-    static torch::Tensor compute(torch::Tensor& input, torch::Tensor& other)
-    {
-        return torch::div(input, other);
     }
 };
 
@@ -123,30 +97,6 @@ inline __device__ T performOperation(T a, T b)
         {
             return Operation::apply(a, b);
         }
-    }
-    else
-    {
-        static_assert(false, "Unsupported operation");
-    }
-}
-template <typename Operation>
-torch::Tensor aten_compute(torch::Tensor& input, torch::Tensor& other)
-{
-    if constexpr(std::is_same_v<Operation, AddOp>)
-    {
-        return Operation::compute(input, other);
-    }
-    else if constexpr(std::is_same_v<Operation, SubOp>)
-    {
-        return Operation::compute(input, other);
-    }
-    else if constexpr(std::is_same_v<Operation, MulOp>)
-    {
-        return Operation::compute(input, other);
-    }
-    else if constexpr(std::is_same_v<Operation, DivOp>)
-    {
-        return Operation::compute(input, other);
     }
     else
     {
@@ -1202,6 +1152,168 @@ __global__ void operator_contiguous_kernel(const void* __restrict a,
     }
 }
 
+// The flat kernels' buffer cache-policy bits, applied on gfx942 and gfx950 only.
+constexpr int kFlatPlain = RT;
+constexpr int kFlatNT    = 2;
+constexpr int kFlatSC1   = 16;
+constexpr int kFlatSC0NT = GROUP_NT;
+
+// c = a (op) b for a whole number of 16-byte vectors, one per thread; out-of-range vectors of the
+// last block are dropped by the buffer descriptor. fp32 math, one rounding to _T. load_bits and
+// store_bits: the cache-policy bits of its loads and stores (kFlat*).
+template <class _T, typename Operation, int load_bits, int store_bits>
+__global__ __launch_bounds__(256) void operator_flat_kernel(void* __restrict__ c,
+                                                            const void* __restrict__ a,
+                                                            const void* __restrict__ b,
+                                                            uint32_t nbytes)
+{
+    constexpr int VEC = 16 / sizeof(_T);
+    using fvec_t      = opus::vector_t<float, VEC>;
+#if defined(__gfx942__) || defined(__gfx950__)
+    constexpr int load_aux  = load_bits;
+    constexpr int store_aux = store_bits;
+#else
+    constexpr int load_aux  = RT;
+    constexpr int store_aux = RT;
+#endif
+    auto ga     = opus::make_gmem(static_cast<const _T*>(a), nbytes);
+    auto gb     = opus::make_gmem(static_cast<const _T*>(b), nbytes);
+    auto gc     = opus::make_gmem(static_cast<const _T*>(c), nbytes);
+    const int i = (blockIdx.x * 256 + threadIdx.x) * VEC;
+    const fvec_t x =
+        __builtin_convertvector((load_vector_nbytes<_T, VEC, 16, load_aux>(ga, i)), fvec_t);
+    const fvec_t y =
+        __builtin_convertvector((load_vector_nbytes<_T, VEC, 16, load_aux>(gb, i)), fvec_t);
+    fvec_t r;
+#pragma unroll
+    for(int k = 0; k < VEC; ++k)
+        r[k] = performOperation<float, Operation, true>(x[k], y[k]);
+    store_vector_nbytes<_T, _T, VEC, 16, store_aux>(
+        gc, __builtin_convertvector(r, opus::vector_t<_T, VEC>), i);
+}
+
+// c = a (op) scalar, otherwise as operator_flat_kernel.
+template <class _T, typename Operation, int load_bits, int store_bits>
+__global__ __launch_bounds__(512) void operator_flat_scalar_kernel(void* __restrict__ c,
+                                                                   const void* __restrict__ a,
+                                                                   uint32_t nbytes,
+                                                                   float scalar)
+{
+    constexpr int VEC = 16 / sizeof(_T);
+    using fvec_t      = opus::vector_t<float, VEC>;
+#if defined(__gfx942__) || defined(__gfx950__)
+    constexpr int load_aux  = load_bits;
+    constexpr int store_aux = store_bits;
+#else
+    constexpr int load_aux  = RT;
+    constexpr int store_aux = RT;
+#endif
+    auto ga     = opus::make_gmem(static_cast<const _T*>(a), nbytes);
+    auto gc     = opus::make_gmem(static_cast<const _T*>(c), nbytes);
+    const int i = (blockIdx.x * 512 + threadIdx.x) * VEC;
+    const fvec_t x =
+        __builtin_convertvector((load_vector_nbytes<_T, VEC, 16, load_aux>(ga, i)), fvec_t);
+    fvec_t r;
+#pragma unroll
+    for(int k = 0; k < VEC; ++k)
+        r[k] = performOperation<float, Operation, true>(x[k], scalar);
+    store_vector_nbytes<_T, _T, VEC, 16, store_aux>(
+        gc, __builtin_convertvector(r, opus::vector_t<_T, VEC>), i);
+}
+
+template <class T>
+using flat_native_t = std::conditional_t<std::is_same_v<T, hip_bfloat16>, __bf16, T>;
+template <class T>
+inline constexpr bool flat_supported_v =
+    std::is_same_v<T, hip_bfloat16> || std::is_same_v<T, _Float16> || std::is_same_v<T, float>;
+
+// Whether an output of nbytes at c overlaps an operand of nbytes at p without being that operand.
+// A thread of a flat kernel reads and writes only its own vector, so an output that is one of the
+// operands is safe (in place), and one shifted against an operand is not: threads would read what
+// other threads have written. torch refuses such an output.
+inline bool binary_flat_partial_overlap(const void* c, const void* p, int64_t nbytes)
+{
+    const uintptr_t x = (uintptr_t)c, y = (uintptr_t)p;
+    return x != y && (x < y ? y - x : x - y) < (uintptr_t)nbytes;
+}
+
+// The arch whose cache-policy bits the flat kernels take for operands on device_id; none: they
+// don't run there, nor for any device_id but the current one: compile_ops installs the stream of
+// torch's current device (HIP's on ROCm), which a launch on another device can't use. The bits
+// are measured on gfx950 and gfx942 only; other archs keep the general kernels. _FLAT_GFX in
+// aiter/ops/aiter_operator.py must list the same archs.
+enum class FlatArch
+{
+    none,
+    gfx942,
+    gfx950
+};
+
+inline FlatArch binary_flat_arch(int device_id)
+{
+    static SynchronizedCache<int, FlatArch> cache;
+    int device = -1;
+    HIP_CALL(hipGetDevice(&device));
+    if(device != device_id)
+        return FlatArch::none;
+    return cache.get_or_create(device, []() {
+        const std::string arch = get_gpu_arch();
+        return arch == "gfx950"   ? FlatArch::gfx950
+               : arch == "gfx942" ? FlatArch::gfx942
+                                  : FlatArch::none;
+    });
+}
+
+// Launches operator_flat_kernel when it applies (same dtype everywhere, add / sub / mul, 16-byte
+// aligned, a whole number of 16-byte vectors, < 2 GiB, c equal to a or b or apart from them,
+// supported arch, the operands' device_id current); returns false otherwise. Its cache-policy
+// bits, by output size:
+// - gfx942: plain loads and sc1 stores below 1 MiB, nt loads and sc0 nt stores from 1 MiB.
+// - gfx950: plain loads at every size: with the inputs in cache nt loads lost more than they gained
+//   with the inputs out of the caches. sc0 nt stores from 1.5 MiB when c is neither operand, and in
+//   place from 4 MiB up to 16.75 MiB: with the inputs in cache, sc0 nt stores in place were level
+//   with torch's kernel or ahead of it in bf16 there, where sc1 stores fell behind it at most sizes
+//   timed, from 4 MiB with ROCm 10.1 and from 9 MiB with ROCm 7.2; from 18 MiB sc1 stores are the
+//   faster. sc1 stores otherwise.
+// flat_bits() in op_tests/test_aiter_add.py must match.
+template <typename Operation, class _T0, class _T1>
+bool binary_flat_launch(
+    const void* a, const void* b, void* c, int64_t n, int device_id, hipStream_t stream)
+{
+    if constexpr(!std::is_same_v<_T0, _T1> || std::is_same_v<Operation, DivOp> ||
+                 !flat_supported_v<_T0>)
+        return false;
+    else
+    {
+        using T              = flat_native_t<_T0>;
+        const int64_t nbytes = n * (int64_t)sizeof(_T0);
+        if(nbytes == 0 || nbytes % 16 != 0 || nbytes >= (int64_t(1) << 31) ||
+           ((uintptr_t)a | (uintptr_t)b | (uintptr_t)c) % 16 != 0 ||
+           binary_flat_partial_overlap(c, a, nbytes) || binary_flat_partial_overlap(c, b, nbytes))
+            return false;
+        const FlatArch arch = binary_flat_arch(device_id);
+        if(arch == FlatArch::none)
+            return false;
+        const int grid      = (int)((nbytes / 16 + 255) / 256);
+        const bool in_place = c == a || c == b;
+        const bool sc1_store =
+            arch == FlatArch::gfx942
+                ? nbytes < (int64_t(1) << 20)
+                : (in_place ? nbytes < (int64_t(4) << 20) || nbytes >= (int64_t(67) << 18)
+                            : nbytes < (int64_t(3) << 19));
+        if(sc1_store)
+            operator_flat_kernel<T, Operation, kFlatPlain, kFlatSC1>
+                <<<grid, 256, 0, stream>>>(c, a, b, (uint32_t)nbytes);
+        else if(arch == FlatArch::gfx942)
+            operator_flat_kernel<T, Operation, kFlatNT, kFlatSC0NT>
+                <<<grid, 256, 0, stream>>>(c, a, b, (uint32_t)nbytes);
+        else
+            operator_flat_kernel<T, Operation, kFlatPlain, kFlatSC0NT>
+                <<<grid, 256, 0, stream>>>(c, a, b, (uint32_t)nbytes);
+        return true;
+    }
+}
+
 template <class _T, typename Operation, class _T0, class _T1>
 __global__ void operator_element_kernel(const void* __restrict a,
                                         const void* __restrict b,
@@ -1389,11 +1501,11 @@ __global__ void operator_contiguous_big_tile_kernel(const void* __restrict a,
 }
 } // namespace aiter
 
-__inline__ std::vector<int64_t> broadcastShapes(const torch::Tensor& tensor1,
-                                                const torch::Tensor& tensor2)
+__inline__ std::vector<int64_t> broadcastShapes(const aiter_tensor_t& tensor1,
+                                                const aiter_tensor_t& tensor2)
 {
-    auto shape1 = tensor1.sizes().vec();
-    auto shape2 = tensor2.sizes().vec();
+    std::vector<int64_t> shape1(tensor1.shape, tensor1.shape + tensor1.ndim);
+    std::vector<int64_t> shape2(tensor2.shape, tensor2.shape + tensor2.ndim);
 
     int64_t max_dim = std::max(shape1.size(), shape2.size());
     shape1.insert(shape1.begin(), max_dim - shape1.size(), 1);
@@ -1431,10 +1543,10 @@ template <typename Operation, class _T0, class _T1>
 struct BinaryOperationPattern<1, Operation, _T0, _T1>
 {
     static void
-    apply(torch::Tensor& input, torch::Tensor& other, torch::Tensor& output, bool order_flag)
+    apply(aiter_tensor_t& input, aiter_tensor_t& other, aiter_tensor_t& output, bool order_flag)
     {
         int dim     = input.dim();
-        auto shape  = output.sizes().vec();
+        auto shape  = std::vector<int64_t>(output.shape, output.shape + output.ndim);
         void* buf_a = reinterpret_cast<void*>(input.data_ptr());
         void* buf_b = reinterpret_cast<void*>(other.data_ptr());
         void* buf_c = reinterpret_cast<void*>(output.data_ptr());
@@ -1455,12 +1567,12 @@ struct BinaryOperationPattern<1, Operation, _T0, _T1>
                            ((K + BIG_TILE_SIZE_K - 1) / BIG_TILE_SIZE_K);
         const dim3 grid_dim(grid_x, 1, 1);
         const dim3 block_dim(256, 1, 1);
-        const hipStream_t stream = at::hip::getCurrentHIPStream();
+        const hipStream_t stream = aiter::getCurrentHIPStream();
         bool types_match         = typeid(_T0) == typeid(_T1);
 
         if(order_flag)
         {
-            VLLM_DISPATCH_FLOATING_TYPES(output.scalar_type(), "operator_tn_big_tile_kernel", [&] {
+            VLLM_DISPATCH_FLOATING_TYPES_rmTorch(output.dtype(), "operator_tn_big_tile_kernel", [&] {
                 aiter::operator_tn_big_tile_kernel<scalar_t,
                                                    256,
                                                    BIG_TILE_SIZE_N,
@@ -1475,7 +1587,7 @@ struct BinaryOperationPattern<1, Operation, _T0, _T1>
         }
         else
         {
-            VLLM_DISPATCH_FLOATING_TYPES(output.scalar_type(), "operator_tn_big_tile_kernel", [&] {
+            VLLM_DISPATCH_FLOATING_TYPES_rmTorch(output.dtype(), "operator_tn_big_tile_kernel", [&] {
                 aiter::operator_tn_big_tile_kernel<scalar_t,
                                                    256,
                                                    BIG_TILE_SIZE_N,
@@ -1496,10 +1608,10 @@ template <typename Operation, class _T0, class _T1>
 struct BinaryOperationPattern<2, Operation, _T0, _T1>
 {
     static void
-    apply(torch::Tensor& input, torch::Tensor& other, torch::Tensor& output, bool order_flag)
+    apply(aiter_tensor_t& input, aiter_tensor_t& other, aiter_tensor_t& output, bool order_flag)
     {
         int dim    = input.dim();
-        auto shape = output.sizes().vec();
+        auto shape = std::vector<int64_t>(output.shape, output.shape + output.ndim);
 
         void* buf_a      = reinterpret_cast<void*>(input.data_ptr());
         void* buf_b      = reinterpret_cast<void*>(other.data_ptr());
@@ -1514,7 +1626,7 @@ struct BinaryOperationPattern<2, Operation, _T0, _T1>
             N = shape[0] * shape[1] * shape[2];
             K = shape[3];
         }
-        const hipStream_t stream = at::hip::getCurrentHIPStream();
+        const hipStream_t stream = aiter::getCurrentHIPStream();
         bool types_match         = typeid(_T0) == typeid(_T1);
 
         const uint32_t rows = 8;
@@ -1546,8 +1658,8 @@ struct BinaryOperationPattern<2, Operation, _T0, _T1>
             const dim3 grid_dim(grid_x, 1, 1);
             if(order_flag)
             {
-                VLLM_DISPATCH_FLOATING_TYPES(
-                    output.scalar_type(), "operator_bcastK_unroll_vectorize_naive", [&] {
+                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(
+                    output.dtype(), "operator_bcastK_unroll_vectorize_naive", [&] {
                         aiter::operator_bcastK_unroll_vectorize_naive<scalar_t,
                                                                       rows,
                                                                       Operation,
@@ -1560,8 +1672,8 @@ struct BinaryOperationPattern<2, Operation, _T0, _T1>
             }
             else
             {
-                VLLM_DISPATCH_FLOATING_TYPES(
-                    output.scalar_type(), "operator_bcastK_unroll_vectorize_naive", [&] {
+                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(
+                    output.dtype(), "operator_bcastK_unroll_vectorize_naive", [&] {
                         aiter::operator_bcastK_unroll_vectorize_naive<scalar_t,
                                                                       rows,
                                                                       Operation,
@@ -1587,8 +1699,8 @@ struct BinaryOperationPattern<2, Operation, _T0, _T1>
             const dim3 grid_dim(grid_x, 1, 1);
             if(order_flag)
             {
-                VLLM_DISPATCH_FLOATING_TYPES(
-                    output.scalar_type(), "operator_bcast_scalar_unroll_vectorize_naive", [&] {
+                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(
+                    output.dtype(), "operator_bcast_scalar_unroll_vectorize_naive", [&] {
                         aiter::operator_bcast_scalar_unroll_vectorize_naive<scalar_t,
                                                                             rows,
                                                                             Operation,
@@ -1600,8 +1712,8 @@ struct BinaryOperationPattern<2, Operation, _T0, _T1>
             }
             else
             {
-                VLLM_DISPATCH_FLOATING_TYPES(
-                    output.scalar_type(), "operator_bcast_scalar_unroll_vectorize_naive", [&] {
+                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(
+                    output.dtype(), "operator_bcast_scalar_unroll_vectorize_naive", [&] {
                         aiter::operator_bcast_scalar_unroll_vectorize_naive<scalar_t,
                                                                             rows,
                                                                             Operation,
@@ -1621,8 +1733,8 @@ struct BinaryOperationPattern<2, Operation, _T0, _T1>
 
             if(order_flag)
             {
-                VLLM_DISPATCH_FLOATING_TYPES(
-                    output.scalar_type(), "operator_bcast_tile_kernel", [&] {
+                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(
+                    output.dtype(), "operator_bcast_tile_kernel", [&] {
                         aiter::operator_bcast_tile_kernel<scalar_t, rows, Operation, true, _T0, _T1>
                             <<<grid_dim, block_dim, 0, stream>>>(
                                 buf_a, buf_b, buf_c, M, N, K, types_match);
@@ -1630,12 +1742,15 @@ struct BinaryOperationPattern<2, Operation, _T0, _T1>
             }
             else
             {
-                VLLM_DISPATCH_FLOATING_TYPES(
-                    output.scalar_type(), "operator_bcast_tile_kernel", [&] {
-                        aiter::
-                            operator_bcast_tile_kernel<scalar_t, rows, Operation, false, _T1, _T0>
+                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(
+                    output.dtype(), "operator_bcast_tile_kernel", [&] {
+                        // Do not reformat: `aiter::` must stay on the same line as the
+                        // kernel name, otherwise PyTorch fails to hipify this file.
+                        // clang-format off
+                        aiter::operator_bcast_tile_kernel<scalar_t, rows, Operation, false, _T1, _T0>
                             <<<grid_dim, block_dim, 0, stream>>>(
                                 buf_b, buf_a, buf_c, M, N, K, types_match);
+                        // clang-format on
                     });
             }
         }
@@ -1651,8 +1766,8 @@ struct BinaryOperationPattern<2, Operation, _T0, _T1>
 
             if(order_flag)
             {
-                VLLM_DISPATCH_FLOATING_TYPES(
-                    output.scalar_type(), "operator_bcast_big_tile_kernel", [&] {
+                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(
+                    output.dtype(), "operator_bcast_big_tile_kernel", [&] {
                         aiter::operator_bcast_big_tile_kernel<scalar_t,
                                                               256,
                                                               BIG_TILE_SIZE_N,
@@ -1668,8 +1783,8 @@ struct BinaryOperationPattern<2, Operation, _T0, _T1>
             }
             else
             {
-                VLLM_DISPATCH_FLOATING_TYPES(
-                    output.scalar_type(), "operator_bcast_big_tile_kernel", [&] {
+                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(
+                    output.dtype(), "operator_bcast_big_tile_kernel", [&] {
                         aiter::operator_bcast_big_tile_kernel<scalar_t,
                                                               256,
                                                               BIG_TILE_SIZE_N,
@@ -1692,10 +1807,10 @@ template <typename Operation, class _T0, class _T1>
 struct BinaryOperationPattern<3, Operation, _T0, _T1>
 {
     static void
-    apply(torch::Tensor& input, torch::Tensor& other, torch::Tensor& output, bool order_flag)
+    apply(aiter_tensor_t& input, aiter_tensor_t& other, aiter_tensor_t& output, bool order_flag)
     {
         int dim     = input.dim();
-        auto shape  = output.sizes().vec();
+        auto shape  = std::vector<int64_t>(output.shape, output.shape + output.ndim);
         void* buf_a = reinterpret_cast<void*>(input.data_ptr());
         void* buf_b = reinterpret_cast<void*>(other.data_ptr());
         void* buf_c = reinterpret_cast<void*>(output.data_ptr());
@@ -1721,7 +1836,7 @@ struct BinaryOperationPattern<3, Operation, _T0, _T1>
                      ((K + BIG_TILE_SIZE_K - 1) / BIG_TILE_SIZE_K);
         const dim3 grid_dim(grid_x, 1, 1);
         const dim3 block_dim(256, 1, 1);
-        const hipStream_t stream = at::hip::getCurrentHIPStream();
+        const hipStream_t stream = aiter::getCurrentHIPStream();
         bool types_match         = typeid(_T0) == typeid(_T1);
         constexpr int rows       = 8;
         int vec_size             = 16 / output.element_size();
@@ -1744,8 +1859,8 @@ struct BinaryOperationPattern<3, Operation, _T0, _T1>
             const dim3 block_dim(256, 1, 1);
             if(order_flag)
             {
-                VLLM_DISPATCH_FLOATING_TYPES(
-                    output.scalar_type(), "operator_bcastM1K_unroll_kernel", [&] {
+                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(
+                    output.dtype(), "operator_bcastM1K_unroll_kernel", [&] {
                         aiter::operator_bcastM1K_unroll_kernel<scalar_t,
                                                                rows,
                                                                Operation,
@@ -1758,8 +1873,8 @@ struct BinaryOperationPattern<3, Operation, _T0, _T1>
             }
             else
             {
-                VLLM_DISPATCH_FLOATING_TYPES(
-                    output.scalar_type(), "operator_bcastM1K_unroll_kernel", [&] {
+                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(
+                    output.dtype(), "operator_bcastM1K_unroll_kernel", [&] {
                         aiter::operator_bcastM1K_unroll_kernel<scalar_t,
                                                                rows,
                                                                Operation,
@@ -1775,8 +1890,8 @@ struct BinaryOperationPattern<3, Operation, _T0, _T1>
         {
             if(order_flag)
             {
-                VLLM_DISPATCH_FLOATING_TYPES(
-                    output.scalar_type(), "operator_bcast1_big_tile_kernel", [&] {
+                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(
+                    output.dtype(), "operator_bcast1_big_tile_kernel", [&] {
                         aiter::operator_bcast1_big_tile_kernel<scalar_t,
                                                                256,
                                                                BIG_TILE_SIZE_N,
@@ -1792,8 +1907,8 @@ struct BinaryOperationPattern<3, Operation, _T0, _T1>
             }
             else
             {
-                VLLM_DISPATCH_FLOATING_TYPES(
-                    output.scalar_type(), "operator_bcast1_big_tile_kernel", [&] {
+                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(
+                    output.dtype(), "operator_bcast1_big_tile_kernel", [&] {
                         aiter::operator_bcast1_big_tile_kernel<scalar_t,
                                                                256,
                                                                BIG_TILE_SIZE_N,
@@ -1816,10 +1931,10 @@ template <typename Operation, class _T0, class _T1>
 struct BinaryOperationPattern<5, Operation, _T0, _T1>
 {
     static void
-    apply(torch::Tensor& input, torch::Tensor& other, torch::Tensor& output, bool order_flag)
+    apply(aiter_tensor_t& input, aiter_tensor_t& other, aiter_tensor_t& output, bool order_flag)
     {
         int dim     = input.dim();
-        auto shape  = output.sizes().vec();
+        auto shape  = std::vector<int64_t>(output.shape, output.shape + output.ndim);
         void* buf_a = reinterpret_cast<void*>(input.data_ptr());
         void* buf_b = reinterpret_cast<void*>(other.data_ptr());
         void* buf_c = reinterpret_cast<void*>(output.data_ptr());
@@ -1830,7 +1945,7 @@ struct BinaryOperationPattern<5, Operation, _T0, _T1>
         int num_elements         = output.numel();
         int vec_size             = 16 / output.element_size();
         constexpr uint32_t row   = 8;
-        const hipStream_t stream = at::hip::getCurrentHIPStream();
+        const hipStream_t stream = aiter::getCurrentHIPStream();
         bool types_match         = typeid(_T0) == typeid(_T1);
 
         // optimize kernel
@@ -1856,8 +1971,8 @@ struct BinaryOperationPattern<5, Operation, _T0, _T1>
             const dim3 block_dim(wg, 1, 1);
             if(order_flag)
             {
-                VLLM_DISPATCH_FLOATING_TYPES(
-                    output.scalar_type(), "operator_bcastMN1_unroll_vec_naive", [&] {
+                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(
+                    output.dtype(), "operator_bcastMN1_unroll_vec_naive", [&] {
                         aiter::operator_bcastMN1_unroll_vec_naive<scalar_t,
                                                                   row,
                                                                   Operation,
@@ -1870,8 +1985,8 @@ struct BinaryOperationPattern<5, Operation, _T0, _T1>
             }
             else
             {
-                VLLM_DISPATCH_FLOATING_TYPES(
-                    output.scalar_type(), "operator_bcastMN1_unroll_vec_naive", [&] {
+                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(
+                    output.dtype(), "operator_bcastMN1_unroll_vec_naive", [&] {
                         aiter::operator_bcastMN1_unroll_vec_naive<scalar_t,
                                                                   row,
                                                                   Operation,
@@ -1890,7 +2005,7 @@ struct BinaryOperationPattern<5, Operation, _T0, _T1>
             const dim3 grid_dim((num_elements + 256 - 1) / 256, 1, 1);
             if(order_flag)
             {
-                VLLM_DISPATCH_FLOATING_TYPES(output.scalar_type(), "operator_bcastMN1_naive", [&] {
+                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(output.dtype(), "operator_bcastMN1_naive", [&] {
                     aiter::operator_bcastMN1_naive<scalar_t, row, Operation, true, _T0, _T1>
                         <<<grid_dim, block_dim, 0, stream>>>(
                             buf_a, buf_b, buf_c, forward_dim, bcast_dim, types_match);
@@ -1898,7 +2013,7 @@ struct BinaryOperationPattern<5, Operation, _T0, _T1>
             }
             else
             {
-                VLLM_DISPATCH_FLOATING_TYPES(output.scalar_type(), "operator_bcastMN1_naive", [&] {
+                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(output.dtype(), "operator_bcastMN1_naive", [&] {
                     aiter::operator_bcastMN1_naive<scalar_t, row, Operation, false, _T0, _T1>
                         <<<grid_dim, block_dim, 0, stream>>>(
                             buf_b, buf_a, buf_c, forward_dim, bcast_dim, types_match);
@@ -1913,10 +2028,10 @@ template <typename Operation, class _T0, class _T1>
 struct BinaryOperationPattern<6, Operation, _T0, _T1>
 {
     static void
-    apply(torch::Tensor& input, torch::Tensor& other, torch::Tensor& output, bool order_flag)
+    apply(aiter_tensor_t& input, aiter_tensor_t& other, aiter_tensor_t& output, bool order_flag)
     {
         int dim     = output.dim();
-        auto shape  = output.sizes().vec();
+        auto shape  = std::vector<int64_t>(output.shape, output.shape + output.ndim);
         void* buf_a = reinterpret_cast<void*>(input.data_ptr());
         void* buf_b = reinterpret_cast<void*>(other.data_ptr());
         void* buf_c = reinterpret_cast<void*>(output.data_ptr());
@@ -1928,7 +2043,7 @@ struct BinaryOperationPattern<6, Operation, _T0, _T1>
         int num_elements         = output.numel();
         int vec_size             = 16 / output.element_size();
         constexpr uint32_t row   = 8;
-        const hipStream_t stream = at::hip::getCurrentHIPStream();
+        const hipStream_t stream = aiter::getCurrentHIPStream();
         bool types_match         = typeid(_T0) == typeid(_T1);
 
         // optimize kernel
@@ -1953,8 +2068,8 @@ struct BinaryOperationPattern<6, Operation, _T0, _T1>
             const dim3 block_dim(wg, 1, 1);
             if(order_flag)
             {
-                VLLM_DISPATCH_FLOATING_TYPES(
-                    output.scalar_type(), "operator_bcast1N1_unroll_vec_naive", [&] {
+                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(
+                    output.dtype(), "operator_bcast1N1_unroll_vec_naive", [&] {
                         aiter::operator_bcast1N1_unroll_vec_naive<scalar_t,
                                                                   row,
                                                                   Operation,
@@ -1967,8 +2082,8 @@ struct BinaryOperationPattern<6, Operation, _T0, _T1>
             }
             else
             {
-                VLLM_DISPATCH_FLOATING_TYPES(
-                    output.scalar_type(), "operator_bcast1N1_unroll_vec_naive", [&] {
+                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(
+                    output.dtype(), "operator_bcast1N1_unroll_vec_naive", [&] {
                         aiter::operator_bcast1N1_unroll_vec_naive<scalar_t,
                                                                   row,
                                                                   Operation,
@@ -1987,7 +2102,7 @@ struct BinaryOperationPattern<6, Operation, _T0, _T1>
             const dim3 grid_dim((num_elements + 256 - 1) / 256, 1, 1);
             if(order_flag)
             {
-                VLLM_DISPATCH_FLOATING_TYPES(output.scalar_type(), "operator_bcast1N1_naive", [&] {
+                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(output.dtype(), "operator_bcast1N1_naive", [&] {
                     aiter::operator_bcast1N1_naive<scalar_t, row, Operation, true, _T0, _T1>
                         <<<grid_dim, block_dim, 0, stream>>>(
                             buf_a, buf_b, buf_c, m, n, k, types_match);
@@ -1995,7 +2110,7 @@ struct BinaryOperationPattern<6, Operation, _T0, _T1>
             }
             else
             {
-                VLLM_DISPATCH_FLOATING_TYPES(output.scalar_type(), "operator_bcast1N1_naive", [&] {
+                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(output.dtype(), "operator_bcast1N1_naive", [&] {
                     aiter::operator_bcast1N1_naive<scalar_t, row, Operation, false, _T0, _T1>
                         <<<grid_dim, block_dim, 0, stream>>>(
                             buf_b, buf_a, buf_c, m, n, k, types_match);
@@ -2011,10 +2126,10 @@ template <typename Operation, class _T0, class _T1>
 struct BinaryOperationPattern<7, Operation, _T0, _T1>
 {
     static void
-    apply(torch::Tensor& input, torch::Tensor& other, torch::Tensor& output, bool order_flag)
+    apply(aiter_tensor_t& input, aiter_tensor_t& other, aiter_tensor_t& output, bool order_flag)
     {
         int dim     = output.dim();
-        auto shape  = output.sizes().vec();
+        auto shape  = std::vector<int64_t>(output.shape, output.shape + output.ndim);
         void* buf_a = reinterpret_cast<void*>(input.data_ptr());
         void* buf_b = reinterpret_cast<void*>(other.data_ptr());
         void* buf_c = reinterpret_cast<void*>(output.data_ptr());
@@ -2026,7 +2141,7 @@ struct BinaryOperationPattern<7, Operation, _T0, _T1>
         int num_elements         = output.numel();
         int vec_size             = 16 / output.element_size();
         constexpr uint32_t row   = 8;
-        const hipStream_t stream = at::hip::getCurrentHIPStream();
+        const hipStream_t stream = aiter::getCurrentHIPStream();
         bool types_match         = typeid(_T0) == typeid(_T1);
 
         // optimize kernel
@@ -2096,8 +2211,8 @@ struct BinaryOperationPattern<7, Operation, _T0, _T1>
     case case_row: {                                                                   \
         if(!need_pad)                                                                  \
         {                                                                              \
-            VLLM_DISPATCH_FLOATING_TYPES(                                              \
-                output.scalar_type(), "operator_bcastN11_unroll_vec_naive", [&] {      \
+            VLLM_DISPATCH_FLOATING_TYPES_rmTorch(                                              \
+                output.dtype(), "operator_bcastN11_unroll_vec_naive", [&] {      \
                     aiter::operator_bcastN11_unroll_vec_naive<scalar_t,                \
                                                               case_row,                \
                                                               Operation,               \
@@ -2110,8 +2225,8 @@ struct BinaryOperationPattern<7, Operation, _T0, _T1>
         }                                                                              \
         else                                                                           \
         {                                                                              \
-            VLLM_DISPATCH_FLOATING_TYPES(                                              \
-                output.scalar_type(), "operator_bcastN11_unroll_vec_pad", [&] {        \
+            VLLM_DISPATCH_FLOATING_TYPES_rmTorch(                                              \
+                output.dtype(), "operator_bcastN11_unroll_vec_pad", [&] {        \
                     aiter::operator_bcastN11_unroll_vec_pad<scalar_t,                  \
                                                             case_row,                  \
                                                             Operation,                 \
@@ -2162,7 +2277,7 @@ struct BinaryOperationPattern<7, Operation, _T0, _T1>
             const dim3 grid_dim((num_elements + 256 - 1) / 256, 1, 1);
             if(order_flag)
             {
-                VLLM_DISPATCH_FLOATING_TYPES(output.scalar_type(), "operator_bcastN11_naive", [&] {
+                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(output.dtype(), "operator_bcastN11_naive", [&] {
                     aiter::operator_bcastN11_naive<scalar_t, row, Operation, true, _T0, _T1>
                         <<<grid_dim, block_dim, 0, stream>>>(
                             buf_a, buf_b, buf_c, m, n, k, types_match);
@@ -2170,7 +2285,7 @@ struct BinaryOperationPattern<7, Operation, _T0, _T1>
             }
             else
             {
-                VLLM_DISPATCH_FLOATING_TYPES(output.scalar_type(), "operator_bcastN11_naive", [&] {
+                VLLM_DISPATCH_FLOATING_TYPES_rmTorch(output.dtype(), "operator_bcastN11_naive", [&] {
                     aiter::operator_bcastN11_naive<scalar_t, row, Operation, false, _T0, _T1>
                         <<<grid_dim, block_dim, 0, stream>>>(
                             buf_b, buf_a, buf_c, m, n, k, types_match);
@@ -2185,10 +2300,10 @@ template <typename Operation, class _T0, class _T1>
 struct BinaryOperationPattern<4, Operation, _T0, _T1>
 {
     static void
-    apply(torch::Tensor& input, torch::Tensor& other, torch::Tensor& output, bool order_flag)
+    apply(aiter_tensor_t& input, aiter_tensor_t& other, aiter_tensor_t& output, bool order_flag)
     {
         int dim    = input.dim();
-        auto shape = output.sizes().vec();
+        auto shape = std::vector<int64_t>(output.shape, output.shape + output.ndim);
 
         const uint32_t rows = 8;
         void* buf_a         = reinterpret_cast<void*>(input.data_ptr());
@@ -2220,7 +2335,7 @@ struct BinaryOperationPattern<4, Operation, _T0, _T1>
             }
         }
 
-        const hipStream_t stream = at::hip::getCurrentHIPStream();
+        const hipStream_t stream = aiter::getCurrentHIPStream();
         bool types_match         = typeid(_T0) == typeid(_T1);
         int vec                  = 16 / output.element_size();
         hipDevice_t dev;
@@ -2235,7 +2350,7 @@ struct BinaryOperationPattern<4, Operation, _T0, _T1>
             const int grid_x      = (num_elements / vec + wg - 1) / wg;
             const dim3 grid_dim(grid_x, 1, 1);
             const dim3 block_dim(wg, 1, 1);
-            VLLM_DISPATCH_FLOATING_TYPES(output.scalar_type(), "operator_element_kernel", [&] {
+            VLLM_DISPATCH_FLOATING_TYPES_rmTorch(output.dtype(), "operator_element_kernel", [&] {
                 aiter::operator_element_kernel<scalar_t, Operation, _T0, _T1>
                     <<<grid_dim, block_dim, 0, stream>>>(
                         buf_a, buf_b, buf_c, num_elements, types_match);
@@ -2253,12 +2368,15 @@ struct BinaryOperationPattern<4, Operation, _T0, _T1>
             grid_x = grid_x < num_cu * occupancy ? grid_x : num_cu * occupancy;
             const dim3 grid_dim(grid_x, 1, 1);
             const dim3 block_dim(wg, 1, 1);
-            VLLM_DISPATCH_FLOATING_TYPES(
-                output.scalar_type(), "operator_contiguous_kernel_naive", [&] {
-                    aiter::
-                        operator_contiguous_kernel_naive<scalar_t, rows, Operation, true, _T0, _T1>
+            VLLM_DISPATCH_FLOATING_TYPES_rmTorch(
+                output.dtype(), "operator_contiguous_kernel_naive", [&] {
+                    // Do not reformat: `aiter::` must stay on the same line as the
+                    // kernel name, otherwise PyTorch fails to hipify this file.
+                    // clang-format off
+                    aiter::operator_contiguous_kernel_naive<scalar_t, rows, Operation, true, _T0, _T1>
                         <<<grid_dim, block_dim, 0, stream>>>(
                             buf_a, buf_b, buf_c, num_elements, types_match);
+                    // clang-format on
                 });
         }
         else if(N % rows == 0 && K % vec == 0)
@@ -2268,7 +2386,7 @@ struct BinaryOperationPattern<4, Operation, _T0, _T1>
             const dim3 grid_dim(grid_x, 1, 1);
             const dim3 block_dim(wg, 1, 1);
 
-            VLLM_DISPATCH_FLOATING_TYPES(output.scalar_type(), "operator_contiguous_kernel", [&] {
+            VLLM_DISPATCH_FLOATING_TYPES_rmTorch(output.dtype(), "operator_contiguous_kernel", [&] {
                 aiter::operator_contiguous_kernel<scalar_t, rows, Operation, true, _T0, _T1>
                     <<<grid_dim, block_dim, 0, stream>>>(buf_a, buf_b, buf_c, M, N, K, types_match);
             });
@@ -2284,8 +2402,8 @@ struct BinaryOperationPattern<4, Operation, _T0, _T1>
             const dim3 grid_dim(grid_x, 1, 1);
             const dim3 block_dim(wg, 1, 1);
 
-            VLLM_DISPATCH_FLOATING_TYPES(
-                output.scalar_type(), "operator_contiguous_big_tile_kernel", [&] {
+            VLLM_DISPATCH_FLOATING_TYPES_rmTorch(
+                output.dtype(), "operator_contiguous_big_tile_kernel", [&] {
                     aiter::operator_contiguous_big_tile_kernel<scalar_t,
                                                                256,
                                                                BIG_TILE_SIZE_N,
@@ -2303,15 +2421,75 @@ struct BinaryOperationPattern<4, Operation, _T0, _T1>
 };
 
 template <int pattern, typename Operation, class _T0, class _T1>
-void binary_operation_process(torch::Tensor& input,
-                              torch::Tensor& other,
-                              torch::Tensor& output,
+void binary_operation_process(aiter_tensor_t& input,
+                              aiter_tensor_t& other,
+                              aiter_tensor_t& output,
                               bool order_flag)
 {
     BinaryOperationPattern<pattern, Operation, _T0, _T1>::apply(input, other, output, order_flag);
 }
 
-void binary_op_dispatch(const std::string& op_type,
-                        torch::Tensor& input,
-                        torch::Tensor& other,
-                        torch::Tensor& output);
+// output = input (op) scalar for a host scalar, output contiguous with input's dtype and shape (it
+// may be input itself, and may not overlap it otherwise). Runs operator_flat_scalar_kernel on a
+// whole number of 16-byte vectors below 2 GiB on a supported arch, input on the current device;
+// returns false when it does not apply. fp16 does not apply: torch's fp16 kernels on gfx942 give
+// +0.0 for some zero results whose IEEE sign is negative, and this kernel, computing in fp32, keeps
+// the sign. Its cache-policy bits, by output size:
+// - gfx942: nt loads; sc0 nt stores from 1.25 MiB when the output overwrites the input and from
+//   2.5 MiB otherwise, where sc1 stores fall behind, and sc1 stores below.
+// - gfx950: plain loads, as binary_flat_launch's. Plain stores from 4 MiB up to 48 MiB when the
+//   output overwrites the input, where sc1 stores fell behind torch with the input in cache, and
+//   sc1 stores otherwise.
+// flat_scalar_bits() in op_tests/test_aiter_add.py must match.
+template <typename Operation, class _T0>
+bool binary_scalar_process(aiter_tensor_t& input, float scalar, aiter_tensor_t& output)
+{
+    if constexpr(!aiter::flat_supported_v<_T0> || std::is_same_v<_T0, _Float16>)
+        return false;
+    else
+    {
+        const int64_t n = output.numel();
+        if(n == 0)
+            return true;
+        if(output.dtype() != input.dtype() || !input.is_contiguous() || !output.is_contiguous() ||
+           input.dim() != output.dim())
+            return false;
+        for(int i = 0; i < input.dim(); ++i)
+            if(input.size(i) != output.size(i))
+                return false;
+        using T              = aiter::flat_native_t<_T0>;
+        const void* a        = input.data_ptr();
+        void* c              = output.data_ptr();
+        const int64_t nbytes = n * (int64_t)sizeof(_T0);
+        if(((uintptr_t)a | (uintptr_t)c) % 16 != 0 || nbytes % 16 != 0 ||
+           nbytes >= (int64_t(1) << 31) || aiter::binary_flat_partial_overlap(c, a, nbytes))
+            return false;
+        const aiter::FlatArch arch = aiter::binary_flat_arch(input.device_id);
+        if(arch == aiter::FlatArch::none)
+            return false;
+        const bool in_place      = a == c;
+        const int grid           = (int)((nbytes / 16 + 511) / 512);
+        const hipStream_t stream = aiter::getCurrentHIPStream();
+        if(arch == aiter::FlatArch::gfx942)
+        {
+            if(nbytes < (in_place ? int64_t(5) << 18 : int64_t(5) << 19))
+                aiter::operator_flat_scalar_kernel<T, Operation, aiter::kFlatNT, aiter::kFlatSC1>
+                    <<<grid, 512, 0, stream>>>(c, a, (uint32_t)nbytes, scalar);
+            else
+                aiter::operator_flat_scalar_kernel<T, Operation, aiter::kFlatNT, aiter::kFlatSC0NT>
+                    <<<grid, 512, 0, stream>>>(c, a, (uint32_t)nbytes, scalar);
+        }
+        else if(in_place && nbytes >= (int64_t(4) << 20) && nbytes < (int64_t(48) << 20))
+            aiter::operator_flat_scalar_kernel<T, Operation, aiter::kFlatPlain, aiter::kFlatPlain>
+                <<<grid, 512, 0, stream>>>(c, a, (uint32_t)nbytes, scalar);
+        else
+            aiter::operator_flat_scalar_kernel<T, Operation, aiter::kFlatPlain, aiter::kFlatSC1>
+                <<<grid, 512, 0, stream>>>(c, a, (uint32_t)nbytes, scalar);
+        return true;
+    }
+}
+
+bool binary_op_dispatch(const std::string& op_type,
+                        aiter_tensor_t& input,
+                        aiter_tensor_t& other,
+                        aiter_tensor_t& output);

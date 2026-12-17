@@ -1,32 +1,39 @@
+import functools
+import math
 import sys
+
+import matplotlib.pyplot as plt
 import torch
 import triton
-import math
+
+from aiter.ops.triton.gemm.feed_forward.ff_a16w16 import (
+    ff_a16w16_gated,
+    ff_a16w16_nogate,
+)
 from aiter.ops.triton.gemm.feed_forward.ff_a16w16_fused_gated import (
     ff_a16w16_fused_gated,
 )
 from aiter.ops.triton.gemm.feed_forward.ff_a16w16_fused_ungated import (
     ff_a16w16_fused_ungated,
 )
-from aiter.ops.triton.gemm.feed_forward.ff_a16w16 import (
-    ff_a16w16_gated,
-    ff_a16w16_nogate,
+from op_tests.op_benchmarks.triton.utils.argparse import (
+    add_argparse_ff,
+    get_do_bench_graph_kwargs,
+    get_ff_args,
+    get_parser,
+    get_rot_bufs_kwargs,
+)
+from op_tests.op_benchmarks.triton.utils.benchmark_utils import (
+    get_shape_benchmark_object,
+    model_benchmark_shapes,
+    print_vgpr,
+)
+from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
+    RotatingBufferBench,
 )
 from op_tests.triton_tests.gemm.feed_forward.ff_test_utils import (
     generate_ff_inputs,
 )
-from op_tests.op_benchmarks.triton.utils.argparse import (
-    get_parser,
-    get_ff_args,
-    add_argparse_ff,
-)
-
-from op_tests.op_benchmarks.triton.utils.benchmark_utils import (
-    model_benchmark_shapes,
-    get_shape_benchmark_object,
-    print_vgpr,
-)
-import matplotlib.pyplot as plt
 
 
 def get_model_benchmark_object(
@@ -79,28 +86,30 @@ def get_model_benchmark_object(
     return benchmark
 
 
+# generate_ff_inputs returns (x, w1, w2, out_dtype, intermediate, y). out_dtype is
+# not a tensor, so drop it. The e2e fused kernels do not take an intermediate, so
+# drop it for them; ff_a16w16_gated / ff_a16w16_nogate write into it.
+_POOL_KEYS = ["x", "w1", "w2", "_", "_", "y"]
+_POOL_KEYS_INTERMEDIATE = ["x", "w1", "w2", "_", "intermediate", "y"]
+
+
 def bench_fn(
+    bencher: RotatingBufferBench,
     batch: int,
     hidden_dim: int,
     intermediate_dim: int,
     metric: str,
     layout: str,
     gating: bool,
-    activation: str = None,
+    activation: str | None = None,
     e2e_fused: bool = False,
+    bias: bool = False,
+    no_y: bool = False,
     **kwargs,
 ):
     # NOTE: Assume bias and output has the same dtype
     c_dtype = torch.bfloat16
-    x, w1, w2, out_dtype, _, y = generate_ff_inputs(
-        batch,
-        hidden_dim,
-        intermediate_dim,
-        c_dtype,
-        layout=layout,
-        gating=gating,
-        output=True,
-    )
+    elem = c_dtype.itemsize
 
     # flops
     if gating:
@@ -115,29 +124,75 @@ def bench_fn(
         if activation is not None:
             flops += batch * intermediate_dim
 
-    # memory transfer
-    if gating:
-        mem_read = (batch * intermediate_dim) * x.element_size() + (
-            hidden_dim * intermediate_dim * 2
-        ) * w1.element_size()
-    else:
-        mem_read = (
-            batch * intermediate_dim * x.element_size()
-            + (hidden_dim * intermediate_dim) * w1.element_size()
-        )
-    mem_write = (batch * hidden_dim) * x.element_size()
+    # memory transfer: read x (batch x hidden), w1 and w2, write y (batch x hidden)
+    w1_elems = hidden_dim * intermediate_dim * (2 if gating else 1)
+    w2_elems = intermediate_dim * hidden_dim
+    mem_read = (batch * hidden_dim + w1_elems + w2_elems) * elem
+    mem_write = (batch * hidden_dim) * elem
+
+    # -no_y: do not pass y, so the call allocates it.
+    rot_keys = _POOL_KEYS if e2e_fused else _POOL_KEYS_INTERMEDIATE
+    if no_y:
+        rot_keys = rot_keys[:-1] + ["_"]
+    fixed_gens, fixed_keys = None, None
+    if bias:
+        # The same b_up and b_down on every call.
+        fixed_gens = [
+            lambda: (
+                torch.randn(intermediate_dim, dtype=c_dtype, device="cuda"),
+                torch.randn(hidden_dim, dtype=c_dtype, device="cuda"),
+            )
+        ]
+        fixed_keys = [["b_up", "b_down"]]
+        mem_read += (intermediate_dim + hidden_dim) * elem
     mem = mem_read + mem_write
+    bencher.build_pool(
+        [
+            functools.partial(
+                generate_ff_inputs,
+                batch,
+                hidden_dim,
+                intermediate_dim,
+                c_dtype,
+                layout=layout,
+                gating=gating,
+                output=True,
+            )
+        ],
+        [rot_keys],
+        fixed_gens,
+        fixed_keys,
+    )
 
     if e2e_fused:
         fn = ff_a16w16_fused_gated if gating else ff_a16w16_fused_ungated
+
+        def kernel_fn(x, w1, w2, y=None, b_up=None, b_down=None):
+            fn_kwargs = {"activation": activation}
+            if y is not None:
+                # The fused kernels add to a given y by default; overwrite it, so
+                # that every timed call computes the result (with a zero fill of y
+                # when the config has more than one program along N).
+                fn_kwargs.update(y=y, accumulate=False)
+            if b_up is not None:
+                fn_kwargs.update(b_up=b_up, b_down=b_down)
+            fn(x, w1, w2, c_dtype, **fn_kwargs)
+
     else:
         fn = ff_a16w16_gated if gating else ff_a16w16_nogate
 
-    ms = triton.testing.do_bench(
-        lambda: fn(x, w1, w2, c_dtype, y=y, activation=activation),
-        warmup=25,
-        rep=100,  # noqa: E731
-    )
+        def kernel_fn(x, w1, w2, intermediate, y=None):
+            fn(
+                x,
+                w1,
+                w2,
+                c_dtype,
+                intermediate=intermediate,
+                y=y,
+                activation=activation,
+            )
+
+    ms = bencher.bench(kernel_fn)
 
     # Return exactly one scalar depending on which metric is active
     if metric == "time":
@@ -152,7 +207,7 @@ def bench_fn(
         raise ValueError("Unknown metric: " + metric)
 
 
-def run_model_benchmark(args):
+def run_model_benchmark(args, bencher):
     """
     Runs benchmark given a --model argument.
     """
@@ -167,6 +222,7 @@ def run_model_benchmark(args):
         intermediate_dim = math.ceil(intermediate_dim / args.tp)
 
         return bench_fn(
+            bencher,
             M,
             hidden_dim,
             intermediate_dim,
@@ -175,12 +231,14 @@ def run_model_benchmark(args):
             gating=not args.ungated,
             activation=args.activation,
             e2e_fused=args.e2e,
+            bias=args.bias,
+            no_y=args.no_y,
         )
 
     bench_a16w16.run(save_path="." if args.o else None, print_data=True)
 
 
-def run_shape_benchmark(args):
+def run_shape_benchmark(args, bencher):
     """
     Runs a benchmark with given tensor shapes.
     """
@@ -195,6 +253,7 @@ def run_shape_benchmark(args):
         # Divide N by tensor parallel
         N = math.ceil(N / args.tp)
         return bench_fn(
+            bencher,
             M,
             N,
             K,
@@ -203,6 +262,8 @@ def run_shape_benchmark(args):
             gating=not args.ungated,
             activation=args.activation,
             e2e_fused=args.e2e,
+            bias=args.bias,
+            no_y=args.no_y,
         )
 
     bench_a16w16.run(save_path="." if args.o else None, print_data=True)
@@ -212,22 +273,25 @@ def run_benchmark(args, defaults):
     assert not (args.shape and args.model) or not (
         args.shape and args.M
     ), "User can specify --shape or --model MODEL -M VAL exclusively"
+    bencher = RotatingBufferBench.from_dict(
+        {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
+    )
     if args.model:
         unsupported_args = []
         for arg in unsupported_args:
             if getattr(args, arg, None) != getattr(defaults, arg, None):
-                raise Exception(
+                raise RuntimeError(
                     f"Argument '{arg}' is not supported for benchmarking with the --model flag."
                 )
-        run_model_benchmark(args)
+        run_model_benchmark(args, bencher)
     else:
         unsupported_args = []
         for arg in unsupported_args:
             if getattr(args, arg, None) != getattr(defaults, arg, None):
-                raise Exception(
+                raise RuntimeError(
                     f"Argument '{arg}' is not supported for benchmarking without the --model flag."
                 )
-        run_shape_benchmark(args)
+        run_shape_benchmark(args, bencher)
 
 
 def parse_args():
@@ -247,14 +311,28 @@ def parse_args():
     parser.add_argument(
         "-e2e", action="store_true", help="Bench end-to-end (E2E) fused kernel."
     )
-    return get_ff_args(parser)
+    parser.add_argument(
+        "-bias",
+        action="store_true",
+        help="Pass b_up and b_down (ungated E2E fused kernel only).",
+    )
+    parser.add_argument(
+        "-no_y",
+        action="store_true",
+        help="Do not pass y; the call allocates the output. Without it, y is passed "
+        "and the fused (-e2e) kernels overwrite it (accumulate=False).",
+    )
+    args, defaults = get_ff_args(parser)
+    if args.bias and not (args.e2e and args.ungated):
+        parser.error("-bias needs -e2e and -ungated")
+    return args, defaults
 
 
 def main():
     args, defaults = parse_args()
     if args.print_vgpr:
         print("Retrieving VGPR usage for Triton kernels...")
-        fun = lambda: run_benchmark(args, defaults)  # noqa: E731
+        fun = lambda: run_benchmark(args, defaults)
         print_vgpr(fun, "Fused FF")
         return 0
     run_benchmark(args, defaults)

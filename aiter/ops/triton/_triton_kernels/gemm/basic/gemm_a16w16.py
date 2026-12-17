@@ -1,12 +1,21 @@
+import triton
 import triton.language as tl
+
+from aiter.ops.triton._triton_kernels.common.pid_preprocessing import (
+    pid_grid,
+    remap_xcd,
+)
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
-from aiter.ops.triton.utils._triton.pid_preprocessing import pid_grid, remap_xcd
 from aiter.ops.triton.utils.gemm_config_utils import (
     compute_splitk_params,
     get_gemm_config,
 )
 
-import triton
+# The finite maxima of torch.float16, torch.bfloat16 and torch.float32; this
+# module stays torch-free.
+_FP16_MAX = tl.constexpr(65504.0)
+_BF16_MAX = tl.constexpr(3.3895313892515355e38)
+_FP32_MAX = tl.constexpr(3.4028234663852886e38)
 
 _gemm_a16w16_repr = make_kernel_repr(
     "_gemm_a16_w16_kernel",
@@ -24,20 +33,7 @@ _gemm_a16w16_repr = make_kernel_repr(
         "use_activation",
         "ADD_BIAS",
         "SKIP_REDUCE",
-    ],
-)
-
-
-_gemm_a16w16_reduce_repr = make_kernel_repr(
-    "_gemm_a16w16_reduce_kernel",
-    [
-        "BLOCK_SIZE_M",
-        "BLOCK_SIZE_N",
-        "ACTUAL_KSPLIT",
-        "MAX_KSPLIT",
-        "activation",
-        "use_activation",
-        "ADD_BIAS",
+        "ROUND_BEFORE_ACT",
     ],
 )
 
@@ -83,6 +79,8 @@ def _gemm_a16_w16_kernel(
     use_activation: tl.constexpr,
     ADD_BIAS: tl.constexpr,
     SKIP_REDUCE: tl.constexpr,
+    NUM_XCDS: tl.constexpr,
+    ROUND_BEFORE_ACT: tl.constexpr,
 ):
     """Kernel for computing the matmul C = A x B.
     A has shape (M, K), B has shape (K, N) and C has shape (M, N)
@@ -102,7 +100,9 @@ def _gemm_a16_w16_kernel(
     pid_unified = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
-    pid_unified = remap_xcd(pid_unified, num_pid_m * num_pid_n * NUM_KSPLIT, NUM_XCDS=8)
+    pid_unified = remap_xcd(
+        pid_unified, num_pid_m * num_pid_n * NUM_KSPLIT, NUM_XCDS=NUM_XCDS
+    )
     pid_k = pid_unified % NUM_KSPLIT
     pid = pid_unified // NUM_KSPLIT
 
@@ -167,12 +167,27 @@ def _gemm_a16_w16_kernel(
                     other=0.0,
                     cache_modifier=cache_modifier,
                 )
-            accumulator += tl.dot(a, b, input_precision="ieee")
+            accumulator = tl.dot(a, b, acc=accumulator)
             # Advance the ptrs to the next K block.
             a_ptrs += BLOCK_SIZE_K * stride_ak
             b_ptrs += BLOCK_SIZE_K * stride_bk
 
         if use_activation and NUM_KSPLIT == 1:
+            # Cast to the 16-bit output type to reduce the gfx1151 epilogue spills.
+            # Bound only finite values below the type minimum; -inf still gives NaN.
+            if ROUND_BEFORE_ACT and (
+                c_ptr.type.element_ty == tl.float16
+                or c_ptr.type.element_ty == tl.bfloat16
+            ):
+                min_finite: tl.constexpr = (
+                    -_FP16_MAX if c_ptr.type.element_ty == tl.float16 else -_BF16_MAX
+                )
+                accumulator = tl.where(
+                    (accumulator < min_finite) & (accumulator >= -_FP32_MAX),
+                    min_finite,
+                    accumulator,
+                )
+                accumulator = accumulator.to(c_ptr.type.element_ty).to(tl.float32)
             accumulator = activation(accumulator)
 
         # Write back the block of the output matrix C with masks.
@@ -183,7 +198,7 @@ def _gemm_a16_w16_kernel(
             c_ptr
             + stride_cm * offs_cm[:, None]
             + stride_cn * offs_cn[None, :]
-            + pid_k * stride_ck
+            + pid_k.to(tl.int64) * stride_ck
         )
         if EVEN_MN:
             tl.store(c_ptrs, c)
@@ -192,77 +207,10 @@ def _gemm_a16_w16_kernel(
             tl.store(c_ptrs, c, mask=c_mask)
 
 
-@triton.jit(repr=_gemm_a16w16_reduce_repr)
-def _gemm_a16w16_reduce_kernel(
-    bias_ptr,
-    c_in_ptr,
-    c_out_ptr,
-    M,
-    N,
-    stride_c_in_k,
-    stride_c_in_m,
-    stride_c_in_n,
-    stride_c_out_m,
-    stride_c_out_n,
-    BLOCK_SIZE_M: tl.constexpr,
-    BLOCK_SIZE_N: tl.constexpr,
-    ACTUAL_KSPLIT: tl.constexpr,
-    MAX_KSPLIT: tl.constexpr,
-    activation: tl.constexpr,
-    use_activation: tl.constexpr,
-    ADD_BIAS: tl.constexpr,
-):
-
-    tl.assume(stride_c_in_k > 0)
-    tl.assume(stride_c_in_m > 0)
-    tl.assume(stride_c_in_n > 0)
-    tl.assume(stride_c_out_m > 0)
-    tl.assume(stride_c_out_n > 0)
-
-    pid_m = tl.program_id(axis=0)
-    pid_n = tl.program_id(axis=1)
-
-    tl.assume(pid_m > 0)
-    tl.assume(pid_n > 0)
-
-    offs_m = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
-    offs_n = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
-    offs_k = tl.arange(0, MAX_KSPLIT)
-    c_in_ptrs = (
-        c_in_ptr
-        + (offs_k[:, None, None] * stride_c_in_k)
-        + (offs_m[None, :, None] * stride_c_in_m)
-        + (offs_n[None, None, :] * stride_c_in_n)
-    )
-
-    if ACTUAL_KSPLIT == MAX_KSPLIT:
-        c = tl.load(c_in_ptrs)
-    else:
-        c = tl.load(c_in_ptrs, mask=offs_k[:, None, None] < ACTUAL_KSPLIT, other=0.0)
-    c = tl.sum(c, axis=0)
-    acc_dtype = tl.float32 if c_in_ptr.type.element_ty != tl.int8 else tl.int32
-    if ADD_BIAS:
-        bias = tl.load(bias_ptr + offs_n).to(dtype=acc_dtype)
-        bias = tl.broadcast_to(bias[None, :], (BLOCK_SIZE_M, BLOCK_SIZE_N))
-        c += bias
-
-    if use_activation:
-        c = activation(c)
-    c = c.to(c_out_ptr.type.element_ty)
-
-    c_out_ptrs = (
-        c_out_ptr
-        + (offs_m[:, None] * stride_c_out_m)
-        + (offs_n[None, :] * stride_c_out_n)
-    )
-
-    tl.store(c_out_ptrs, c)
-
-
 def _get_config(
     M: int,
     N: int,
     K: int,
 ):
-    config, is_tunned = get_gemm_config("GEMM-A16W16", M, N, K)
-    return compute_splitk_params(config, K), is_tunned
+    config, is_tuned = get_gemm_config("GEMM-A16W16", M, N, K, backend="triton")
+    return compute_splitk_params(config, K), is_tuned

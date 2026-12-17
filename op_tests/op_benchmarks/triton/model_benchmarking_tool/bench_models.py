@@ -1,38 +1,50 @@
-from abc import ABC, abstractmethod
-from contextlib import redirect_stdout, redirect_stderr
-from typing import Callable, TypeAlias, Optional
-import io
-import logging
-import shlex
-import os
-import pandas as pd
-import json
-import re
-import matplotlib.pyplot as plt
 import argparse
-from triton.runtime.errors import OutOfResources
-import aiter.ops.triton.utils._triton.arch_info as arch_info
+import io
+import json
+import logging
+import math
+import os
+import re
+import shlex
+import warnings
+from abc import ABC, abstractmethod
+from collections.abc import Callable
+from contextlib import redirect_stderr, redirect_stdout
+from typing import TypeAlias
 
-from op_tests.op_benchmarks.triton.bench_gemm_a16w16 import (
-    main as bench_gemm_a16w16_main,
-)
-from op_tests.op_benchmarks.triton.bench_gemm_a8w8_per_token_scale import (
-    main as bench_gemm_a8w8_per_token_scale_main,
-)
-from op_tests.op_benchmarks.triton.bench_gemm_a8w8_blockscale import (
-    main as bench_gemm_a8w8_blockscale_main,
-)
-from op_tests.op_benchmarks.triton.bench_gemm_afp4wfp4 import (
-    main as bench_gemm_afp4wfp4_main,
-)
+import matplotlib.pyplot as plt
+import pandas as pd
+from triton.runtime.errors import OutOfResources
+
+from aiter.ops.triton.utils._triton import arch_info
 from op_tests.op_benchmarks.triton.bench_batched_gemm_a8w8 import (
     main as bench_batched_gemm_a8w8_main,
+)
+from op_tests.op_benchmarks.triton.bench_batched_gemm_a16wfp4 import (
+    main as bench_batched_gemm_a16wfp4_main,
 )
 from op_tests.op_benchmarks.triton.bench_batched_gemm_afp4wfp4 import (
     main as bench_batched_gemm_afp4wfp4_main,
 )
-from op_tests.op_benchmarks.triton.bench_batched_gemm_a16wfp4 import (
-    main as bench_batched_gemm_a16wfp4_main,
+from op_tests.op_benchmarks.triton.bench_gemm_a8w8_blockscale import (
+    main as bench_gemm_a8w8_blockscale_main,
+)
+from op_tests.op_benchmarks.triton.bench_gemm_a8w8_per_token_scale import (
+    main as bench_gemm_a8w8_per_token_scale_main,
+)
+from op_tests.op_benchmarks.triton.bench_gemm_a16w16 import (
+    main as bench_gemm_a16w16_main,
+)
+from op_tests.op_benchmarks.triton.bench_gemm_afp4wfp4 import (
+    main as bench_gemm_afp4wfp4_main,
+)
+from op_tests.op_benchmarks.triton.bench_mha import main as bench_mha_main
+from op_tests.op_benchmarks.triton.bench_mla_decode import main as bench_mla_main
+from op_tests.op_benchmarks.triton.bench_moe_gemm_a4w4 import (
+    main as bench_moe_gemm_a4w4_main,
+)
+from op_tests.op_benchmarks.triton.bench_moe_gemm_a8w4 import (
+    main as bench_moe_gemm_a8w4_main,
 )
 from op_tests.op_benchmarks.triton.bench_moe_gemm_a8w8 import (
     main as bench_moe_gemm_a8w8_main,
@@ -40,16 +52,9 @@ from op_tests.op_benchmarks.triton.bench_moe_gemm_a8w8 import (
 from op_tests.op_benchmarks.triton.bench_moe_gemm_a8w8_blockscale import (
     main as bench_moe_gemm_a8w8_blockscale_main,
 )
-from op_tests.op_benchmarks.triton.bench_moe_gemm_a8w4 import (
-    main as bench_moe_gemm_a8w4_main,
-)
-from op_tests.op_benchmarks.triton.bench_moe_gemm_a4w4 import (
-    main as bench_moe_gemm_a4w4_main,
-)
 from op_tests.op_benchmarks.triton.bench_rmsnorm import main as bench_rmsnorm_main
 from op_tests.op_benchmarks.triton.bench_rope import main as bench_rope_main
-from op_tests.op_benchmarks.triton.bench_mha import main as bench_mha_main
-from op_tests.op_benchmarks.triton.bench_mla_decode import main as bench_mla_main
+from op_tests.op_benchmarks.triton.bench_unified_attention import DEFAULT_BLOCK_SIZE
 from op_tests.op_benchmarks.triton.bench_unified_attention import (
     main as bench_unified_attention_main,
 )
@@ -74,6 +79,9 @@ KERNEL_DICT: dict[str, Callable[[list[str]], None]] = {
     "moe_op_gemm_a8w4": bench_moe_gemm_a8w4_main,
     "moe_op_gemm_a4w4": bench_moe_gemm_a4w4_main,
     "rmsnorm": bench_rmsnorm_main,
+    # Fused RMSNorm + residual add + MXFP4 quant. Reuses bench_rmsnorm.py
+    # (via its --quant mxfp4 mode), so there is no separate bench script.
+    "fused_rms_mxfp4_quant": bench_rmsnorm_main,
     "rope": bench_rope_main,
     "mha": bench_mha_main,
     "mla": bench_mla_main,
@@ -94,6 +102,14 @@ ROPE_METRIC_NOTE = (
 )
 
 MLA_METRIC_NOTE = "Note: MLA benchmark only reports time (ms)."
+
+# model_shapes.json model name -> bench_mla_decode.py --model value
+# (<family>-<size> from utils/model_configs.json). The MLA benchmark is skipped
+# for models that aren't in this mapping.
+MLA_BENCH_MODELS: dict[str, str] = {
+    "DeepSeek-R1": "deepseek-V3",
+    "Kimi-K2 Thinking": "kimik25-tp4",
+}
 
 
 class KernelHandler(ABC):
@@ -217,13 +233,27 @@ class GemmKernelHandler(KernelHandler):
             "Kernel": self._kernel,
             "batch_size": None,
             "seq_len": None,
-            "B": shape["B"] if "B" in shape else None,
+            "B": shape.get("B", None),
             "M": self._M,
             "N": shape["N"],
             "K": shape["K"],
             "gemm_layout": self._gemm_layout,
             self._metric: bench_result,
         }
+
+
+# MoE benchmarks print one line per batch. Each layer group is
+# "<name> <us>us <TF/s> TF/s <TB/s> TB/s", optionally followed by " [kernel]".
+# a4w4 omits that bracket and prints the kernel name once after the groups.
+# `total` is both GEMMs back to back, the whole MLP.
+# The bench prints a fixed number of significant digits, so a large value can end
+# in a bare decimal point ("1071.") and the fraction digits are optional.
+_MOE_TOTAL_RE = re.compile(
+    r"total\s+"
+    r"(?P<us>\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)us\s+"
+    r"(?P<tflops>\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)\s+TF/s\s+"
+    r"(?P<tbps>\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)\s+TB/s"
+)
 
 
 class MoeKernelHandler(KernelHandler):
@@ -242,22 +272,21 @@ class MoeKernelHandler(KernelHandler):
         return f"--M {M} --shape {dim1} {dim2} --experts {E} {topk}"
 
     def parse_stdout(self, stdout: str) -> float:
-        lines = [line for line in stdout.splitlines() if line.strip()]
-        data_line = lines[-1]
-        data: dict[str, float] = {}
-        for result in data_line.split("|"):
-            key, value = result.split(":")
-            data[key.strip()] = float(value.strip())
+        matches = list(_MOE_TOTAL_RE.finditer(stdout))
+        if not matches:
+            raise ValueError(f"Unexpected MoE bench output format: {stdout!r}")
+        measurement = matches[-1]
+        us = float(measurement.group("us"))
+        tflops = float(measurement.group("tflops"))
+        tbps = float(measurement.group("tbps"))
         metric = self._metric
         if metric == "time":
-            bench_result = data["Kernel latency (us)"] * 1e-3  # Convert from us to ms
-        elif metric == "throughput":
-            bench_result = data["TFLOPS"]
-        elif metric == "bandwidth":
-            bench_result = data["TBPS"] * 1e3  # Convert from TBps to GBps
-        else:
-            raise ValueError(f"Unknown metric: {metric}")
-        return bench_result
+            return us * 1e-3  # us -> ms
+        if metric == "throughput":
+            return tflops
+        if metric == "bandwidth":
+            return tbps * 1e3  # TB/s -> GB/s
+        raise ValueError(f"Unknown metric: {metric}")
 
     def build_result_row(self, bench_result: float | str) -> ResultRow:
         shape = self._shape
@@ -306,6 +335,17 @@ class RmsnormKernelHandler(KernelHandler):
             "N": shape["N"],
             self._metric: bench_result,
         }
+
+
+class FusedRmsMxfp4QuantKernelHandler(RmsnormKernelHandler):
+    """Handler for fused RMSNorm + residual add + MXFP4 quant.
+
+    Identical shape handling to RMSNorm (reads N from model_shapes.json); only
+    the bench args differ, flipping bench_rmsnorm.py into its fused-quant mode.
+    """
+
+    def build_args(self) -> str:
+        return super().build_args() + " --quant mxfp4 --add-residual"
 
 
 class RopeKernelHandler(KernelHandler):
@@ -378,15 +418,22 @@ class MhaKernelHandler(KernelHandler):
 
     def build_args(self) -> str:
         shape = self._shape
-        # bshd (batch-seq-head-dim) - fwd
-        # thd (token-head-dim) - fwd_varlen with equal seq lens
+        # bshd uses fwd. thd uses fwd_varlen with equal sequence lengths.
         fn = "fwd_varlen" if self._mha_layout == "thd" else "fwd"
-        sliding_window_left = shape.get("sliding_window_left", -1)
+        window_left = int(shape.get("sliding_window_left", -1))
+        window_right = int(shape.get("sliding_window_right", -1))
         sink = shape.get("sink", None)
+        # Pass both window bounds. An omitted window option in bench_mha.py runs its default sweep
+        # (dense plus a representative causal sliding window case).
+        # Leave -backend / -impl at bench_mha defaults (triton / default): native
+        # Triton supports a left window and a sink. A right window needs dao_ai,
+        # which rejects sinks; no model shape currently uses a right window.
         args = (
             f"-fn {fn} -causal true --dtype bf16 -b {self._batch_size} "
             f"-hq {shape['hq']} -hk {shape['hkv']} -sq {self._seq_len} -sk {self._seq_len} "
-            f"-d {shape['dqk']} -dv {shape['dv']} --window-size-left {sliding_window_left} -metric {self._metric}"
+            f"-d {shape['dqk']} -dv {shape['dv']} "
+            f"--window-size-left {window_left} --window-size-right {window_right} "
+            f"--metric {self._metric}"
         )
         if fn == "fwd_varlen":
             args += " -equal_seqlens"
@@ -424,7 +471,7 @@ class MhaKernelHandler(KernelHandler):
             "dqk": shape["dqk"],
             "dv": shape["dv"],
             "mha_layout": self._mha_layout,
-            "sink": shape.get("sink", "false"),
+            "sink": bool(shape.get("sink", False)),
             "sliding_window": shape.get("sliding_window_left", None),
             self._metric: bench_result,
         }
@@ -443,7 +490,8 @@ class MlaKernelHandler(KernelHandler):
 
     def build_args(self) -> str:
         return (
-            f"--model deepseek-V3 --dtype bf16 --tensor-parallelism {self._tp} "
+            f"--model {MLA_BENCH_MODELS[self._model]} --dtype bf16 "
+            f"--tensor-parallelism {self._tp} "
             f"-b {self._batch_size} --seqlen {self._seq_len} -equal_seqlens -causal"
         )
 
@@ -458,6 +506,14 @@ class MlaKernelHandler(KernelHandler):
         data = lines[2]
         if len(data) < 10:
             raise ValueError(f"Unexpected MLA bench data line: {data!r}")
+        # Columns: row_idx, model, B, H, S, kv_lora_rank, qk_rope_head_dim,
+        #          rotary_dim, num_kv_splits, <time>.
+        # The benchmark takes the head count from model_configs.json, so check
+        # it against the head count from model_shapes.json.
+        if int(float(data[3])) != self._shape["hq"]:
+            raise ValueError(
+                f"MLA bench head count H={data[3]} doesn't match hq={self._shape['hq']}"
+            )
         return float(data[9])
 
     def build_result_row(self, bench_result: float | str) -> ResultRow:
@@ -488,13 +544,16 @@ class UnifiedAttnKernelHandler(KernelHandler):
 
     def build_args(self) -> str:
         shape = self._shape
-        block_size = int(shape.get("block_size", 0))
         sliding_window = shape.get("sliding_window", None)
         args = (
             f"-b {self._batch_size} -hq {shape['hq']} -hk {shape['hkv']} "
             f"-d {shape['dqk']} -dv {shape['dv']} -sq {self._seq_len} -sk {self._seq_len} "
-            f"-block_size {block_size} --metric {self._metric}"
+            f"--metric {self._metric}"
         )
+        # A shape without block_size uses bench_unified_attention's own default.
+        block_size = shape.get("block_size")
+        if block_size is not None:
+            args += f" -block_size {int(block_size)}"
         if sliding_window is not None:
             args += f" -sliding_window {sliding_window}"
         return args
@@ -512,6 +571,7 @@ class UnifiedAttnKernelHandler(KernelHandler):
 
     def build_result_row(self, bench_result: float | str) -> ResultRow:
         shape = self._shape
+        block_size = shape.get("block_size")
         return {
             "Model": self._model,
             "Kernel": self._kernel,
@@ -522,6 +582,9 @@ class UnifiedAttnKernelHandler(KernelHandler):
             "dqk": shape["dqk"],
             "dv": shape["dv"],
             "sliding_window": shape.get("sliding_window", None),
+            "block_size": (
+                int(block_size) if block_size is not None else DEFAULT_BLOCK_SIZE
+            ),
             self._metric: bench_result,
         }
 
@@ -530,6 +593,7 @@ _HANDLER_RULES: list[tuple[Callable[[str], bool], type[KernelHandler]]] = [
     (lambda k: "moe" in k, MoeKernelHandler),
     (lambda k: "gemm" in k and "moe" not in k, GemmKernelHandler),
     (lambda k: k == "rmsnorm", RmsnormKernelHandler),
+    (lambda k: k == "fused_rms_mxfp4_quant", FusedRmsMxfp4QuantKernelHandler),
     (lambda k: k == "rope", RopeKernelHandler),
     (lambda k: k == "mha", MhaKernelHandler),
     (lambda k: k == "mla", MlaKernelHandler),
@@ -558,20 +622,52 @@ def read_json(json_path: str) -> ModelShapesData:
     return data
 
 
+def validate_result(value: float | str, handler: KernelHandler) -> float | str:
+    # Time, throughput, and bandwidth are always positive. Zero or negative is
+    # considered sentinel value.
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        print(f"Non-numeric result on {handler.to_str()}: {value!r}")
+        return "N/A"
+    if not math.isfinite(number) or number <= 0:
+        print(f"Invalid result on {handler.to_str()}: {value!r}")
+        return "N/A"
+    return value
+
+
 def call_function(
     bench_fn: Callable[[list[str]], None], handler: KernelHandler
-) -> Optional[str]:
+) -> float | str:
     stdout = io.StringIO()
     stderr = io.StringIO()
-    raw_result: Optional[str] = None
+    result: float | str = "N/A"
 
     try:
-        with redirect_stdout(stdout), redirect_stderr(stderr):
+        with (
+            warnings.catch_warnings(record=True) as captured_warnings,
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
             bench_fn(shlex.split(handler.build_args()))
+        warning_output = "".join(
+            warnings.formatwarning(
+                message=w.message,
+                category=w.category,
+                filename=w.filename,
+                lineno=w.lineno,
+                line=w.line,
+            )
+            for w in captured_warnings
+        )
+        if warning_output:
+            # TODO: Replace this print statement with proper logging - warning.
+            print(f"Warnings stream isn't empty: [{warning_output}]")
         if stderr.getvalue():
+            # TODO: Replace this print statement with proper logging - error.
             print(f"Standard error stream isn't empty: [{stderr.getvalue()}]")
         else:
-            raw_result = stdout.getvalue()
+            result = validate_result(handler.parse_stdout(stdout.getvalue()), handler)
     except OutOfResources as e:
         # Parse the error message to extract required LDS and hardware limit.
         # Expected format: "out of resource: shared memory, Required: XXXX, Hardware limit: XXXX..."
@@ -581,30 +677,20 @@ def call_function(
             hw_limit = int(match.group(2))
             ratio: float = required / hw_limit
             print(
-                "Out of LDS on %s: %d / %d (%.1fx)"
-                % (
-                    handler.to_str(),
-                    required,
-                    hw_limit,
-                    ratio,
-                )
+                f"Out of LDS on {handler.to_str()}: {required} / {hw_limit} "
+                f"({ratio:.1f}x)"
             )
         else:
-            print("Out of resources while benchmarking %s. %s" % (handler.to_str(), e))
+            print(f"Out of resources while benchmarking {handler.to_str()}. {e}")
 
-    except (Exception, SystemExit) as e:
+    except (Exception, SystemExit) as e:  # noqa: BLE001
         print(
-            "Unexpected error while benchmarking %s. %s: %s"
-            % (
-                handler.to_str(),
-                type(e).__name__,
-                e,
-            )
+            f"Unexpected error while benchmarking {handler.to_str()}. {type(e).__name__}: {e}"
         )
 
     # Close matplotlib figures to silence errors and avoid memory leaks.
     plt.close("all")
-    return raw_result
+    return result
 
 
 def print_and_save_results(
@@ -672,9 +758,25 @@ def run_benchmarks(
                 print(f"FP4 is not supported on this device. Skipping {kernel}.")
                 continue
 
-            if kernel == "moe_op_gemm_a8w8" and arch_info.get_arch() != "gfx950":
+            # FP8xFP8 path, verified on gfx950 and gfx1250.
+            # gfx942: FNUZ tensors, USE_FNUZ=False.
+            # gfx1200/gfx1201: RDNA; this script is CDNA only.
+            if kernel == "moe_op_gemm_a8w8" and arch_info.get_arch() not in (
+                "gfx950",
+                "gfx1250",
+            ):
                 print(
-                    f"Float8 x MX is not supported on this device. Skipping {kernel}."
+                    f"moe_op_gemm_a8w8 is not verified on this device. Skipping {kernel}."
+                )
+                continue
+
+            # bench_mla_decode.py hardcodes the DeepSeek-V3 MLA dimensions and
+            # takes only the head count from model_configs.json. Run it only for
+            # models with a model_configs.json entry in MLA_BENCH_MODELS.
+            if kernel == "mla" and model not in MLA_BENCH_MODELS:
+                print(
+                    f"Skipping mla for model '{model}': "
+                    "bench_mla_decode.py has no config for this model."
                 )
                 continue
 
@@ -690,11 +792,7 @@ def run_benchmarks(
                 for batch_size in batch_sizes:
                     for seq_len in seq_lens:
                         handler.set_iteration(shape, batch_size, seq_len)
-                        stdout = call_function(bench_fn, handler)
-                        if stdout is not None:
-                            bench_result = handler.parse_stdout(stdout)
-                        else:
-                            bench_result = "N/A"
+                        bench_result = call_function(bench_fn, handler)
                         results.append(handler.build_result_row(bench_result))
     return results
 
@@ -873,7 +971,7 @@ def filter_models_and_kernels(
         filtered: ModelShapesData = {}
         for m, kernels in data.items():
             matched_kernels = _filter_by_regex(
-                kernel_pattern, "kernel", sorted(list(kernels.keys()))
+                kernel_pattern, "kernel", sorted(kernels.keys())
             )
             kept = {k: kernels[k] for k in matched_kernels}
             if kept:
@@ -888,8 +986,8 @@ def filter_models_and_kernels(
 
 def main() -> None:
     data = read_json("model_shapes.json")
-    available_models = sorted(list(data.keys()))
-    available_kernels = sorted(list(KERNEL_DICT.keys()))
+    available_models = sorted(data.keys())
+    available_kernels = sorted(KERNEL_DICT.keys())
     args = parse_args(available_models, available_kernels)
 
     models = args.model

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 import argparse
 import os
-import sys
 import shutil
+import sys
 from pathlib import Path
 
 import pandas as pd
@@ -17,12 +17,16 @@ AITER_CORE_DIR = (
     else os.path.abspath(f"{this_dir}/../../aiter/jit/utils")
 )
 sys.path.insert(0, AITER_CORE_DIR)
-from chip_info import build_tune_dict, write_lookup_header  # noqa: E402
-
-from gemm_a8w8_blockscale_instance import (  # noqa: E402
-    default_kernels_dict,
+from chip_info import (
+    build_tune_dict,
+    write_lookup_header,
+    write_name_keyed_lookup_header,
+)
+from gemm_a8w8_blockscale_instance import (
     KernelInstance,
+    candidate_kernels_by_name,
     candidate_kernels_dict,
+    default_kernels_dict,
 )
 
 """
@@ -51,6 +55,7 @@ class gemm_a8w8_blockscale_codegen:
                 default_kernels_dict,
                 candidate_kernels_dict,
                 libtype="ck",
+                kernels_by_name=candidate_kernels_by_name,
             )
         return default_kernels_dict
 
@@ -58,55 +63,33 @@ class gemm_a8w8_blockscale_codegen:
         """
         Generate kernel instance code for ck gemm a8w8 blockscale
         """
+        instance_params = f"""                    {k.BLOCK_SIZE},
+                    {k.ScaleBlockM}, {k.ScaleBlockN}, {k.ScaleBlockK},
+                    {k.MPerBLOCK}, {k.NPerBLOCK}, {k.KPerBLOCK},
+                    {k.AK1}, {k.BK1},
+                    {k.MPerXDL}, {k.NPerXDL},
+                    {k.WAVE_MAP_M}, {k.WAVE_MAP_N},
+                    S<{(", ").join(str(x) for x in k.ABLOCK_TRANSFER)}>,
+                    S<{(", ").join(str(x) for x in k.BBLOCK_TRANSFER)}>,
+                    {k.CSHUFFLE_MX_PER_WAVE_PERSHUFFLE},
+                    {k.CSHUFFLE_NX_PER_WAVE_PERSHUFFLE},
+                    S<{(", ").join(str(x) for x in k.CBLOCK_TRANSFER)}>,
+                    S<{(", ").join(str(x) for x in k.CBLOCK_SPV)}>,
+                    ck::BlockGemmPipelineScheduler::{k.PIPELINE_Sched},
+                    ck::BlockGemmPipelineVersion::v{k.PIPELINE_VERSION},
+                    spec"""
+        # Mirrors minimum_occupancy in DeviceGemmMultiD_ABScale_Xdl_CShuffle_V3.
+        min_occupancy = (
+            1
+            if k.PIPELINE_Sched == "Intrawave"
+            and k.MPerBLOCK * k.NPerBLOCK // k.BLOCK_SIZE > 64
+            else 2
+        )
 
         LEGACY_INSTANCE_IMPL = f"""// SPDX-License-Identifier: MIT
 // Copyright (c) 2024, Advanced Micro Devices, Inc. All rights reserved.
 
 #include "gemm_a8w8_blockscale_common.cuh"
-
-enum class GemmSpecialization {{
-    Default    = 0,
-    MPadding   = 1,
-    NPadding   = 2,
-    KPadding   = 3,
-    MNPadding  = 4,
-    MKPadding  = 5,
-    NKPadding  = 6,
-    MNKPadding = 7
-}};
-
-static const std::unordered_map<std::string, GemmSpecialization> g_gemm_spec_names{{
-    {{"", GemmSpecialization::Default}},
-    {{"M", GemmSpecialization::MPadding}},
-    {{"N", GemmSpecialization::NPadding}},
-    {{"K", GemmSpecialization::KPadding}},
-    {{"MN", GemmSpecialization::MNPadding}},
-    {{"MK", GemmSpecialization::MKPadding}},
-    {{"NK", GemmSpecialization::NKPadding}},
-    {{"MNK", GemmSpecialization::MNKPadding}}
-}};
-
-static GemmSpecialization GetGemmSpec(const int64_t m,
-                               const int64_t n,
-                               const int64_t k,
-                               const int64_t m_per_block,
-                               const int64_t n_per_block,
-                               const int64_t k_per_block)
-{{
-    auto IntegerDivideCeil = [](int x, int y) {{
-        return (x + y - size_t{{1}}) / y;
-    }};
-
-    std::string spec = "";
-    if (IntegerDivideCeil(m, m_per_block) * m_per_block - m != 0)
-        spec += "M";
-    if (IntegerDivideCeil(n, n_per_block) * n_per_block - n != 0)
-        spec += "N";
-    if (IntegerDivideCeil(k, k_per_block) * k_per_block - k != 0)
-        spec += "K";
-
-    return g_gemm_spec_names.at(spec);
-}}
 
 template <typename DDataType, typename EDataType>
 torch::Tensor
@@ -127,105 +110,57 @@ torch::Tensor
     // Get whether this input needs to be padded.
     auto gemm_spec = GetGemmSpec(M, N, K, {k.MPerBLOCK}, {k.NPerBLOCK}, {k.KPerBLOCK});
 
+    using CKGemmSpec = ck::tensor_operation::device::GemmSpecialization;
+
+    // Run kernel instance.
+    auto run_kernel = [&]<CKGemmSpec spec> [[clang::always_inline]] (std::integral_constant<CKGemmSpec, spec>) {{
+        using LegacyGemmInstance = DeviceLegacyGemmHelperF8BlockScale<
+                    DDataType, EDataType,
+{instance_params}>;
+        // The same kernel with FP32 output, for the deterministic split-K partials.
+        using PartialsGemmInstance = DeviceLegacyGemmHelperF8BlockScale<
+                    DDataType, FP32,
+{instance_params}>;
+
+        return gemm_a8w8_blockscale_impl<DDataType, EDataType, LegacyGemmInstance,
+                    PartialsGemmInstance,
+                    ck::BlockGemmPipelineVersion::v{k.PIPELINE_VERSION},
+                    {min_occupancy}, {k.KPerBLOCK}, {k.MPerBLOCK}, {k.NPerBLOCK}>(XQ, WQ, x_scale, w_scale, Y, KBatch);
+    }};
 
     if(gemm_spec == GemmSpecialization::Default)
     {{
-        // Default
-        __INSTANCE_CONTENT_DEFAULT__
+        return run_kernel(std::integral_constant<CKGemmSpec, CKGemmSpec::Default>{{}});
     }} else if(gemm_spec == GemmSpecialization::MPadding)
     {{
-        // MNK Padding
-        __INSTANCE_CONTENT_MPAD__
+        return run_kernel(std::integral_constant<CKGemmSpec, CKGemmSpec::MPadding>{{}});
     }} else if(gemm_spec == GemmSpecialization::NPadding)
     {{
-        // N Padding
-        __INSTANCE_CONTENT_NPAD__
+        return run_kernel(std::integral_constant<CKGemmSpec, CKGemmSpec::NPadding>{{}});
     }} else if(gemm_spec == GemmSpecialization::KPadding)
     {{
-        // K Padding
-        __INSTANCE_CONTENT_KPAD__
+        return run_kernel(std::integral_constant<CKGemmSpec, CKGemmSpec::KPadding>{{}});
     }} else if(gemm_spec == GemmSpecialization::MNPadding)
     {{
-        // MN Padding
-        __INSTANCE_CONTENT_MNPAD__
+        return run_kernel(std::integral_constant<CKGemmSpec, CKGemmSpec::MNPadding>{{}});
     }} else if(gemm_spec == GemmSpecialization::MKPadding)
     {{
-        // MK Padding
-        __INSTANCE_CONTENT_MKPAD__
+        return run_kernel(std::integral_constant<CKGemmSpec, CKGemmSpec::MKPadding>{{}});
     }} else if(gemm_spec == GemmSpecialization::NKPadding)
     {{
-        // NK Padding
-        __INSTANCE_CONTENT_NKPAD__
+        return run_kernel(std::integral_constant<CKGemmSpec, CKGemmSpec::NKPadding>{{}});
     }} else if(gemm_spec == GemmSpecialization::MNKPadding)
     {{
-        // MNK Padding
-        __INSTANCE_CONTENT_MNKPAD__
+        return run_kernel(std::integral_constant<CKGemmSpec, CKGemmSpec::MNKPadding>{{}});
     }} else
     {{
         throw std::runtime_error("Unsupported GemmSpecialization!");
     }}
 }}
-
 """
-
-        LEGACY_INSTANCE = f"""using LegacyGemmInstance = DeviceLegacyGemmHelperF8BlockScale<
-            DDataType, EDataType,
-            {k.BLOCK_SIZE},
-            {k.ScaleBlockM}, {k.ScaleBlockN}, {k.ScaleBlockK},
-            {k.MPerBLOCK}, {k.NPerBLOCK}, {k.KPerBLOCK},
-            {k.AK1}, {k.BK1},
-            {k.MPerXDL}, {k.NPerXDL},
-            {k.WAVE_MAP_M}, {k.WAVE_MAP_N},
-            S<{(", ").join(map(lambda x:str(x),k.ABLOCK_TRANSFER))}>,
-            S<{(", ").join(map(lambda x:str(x),k.BBLOCK_TRANSFER))}>,
-            {k.CSHUFFLE_MX_PER_WAVE_PERSHUFFLE},
-            {k.CSHUFFLE_NX_PER_WAVE_PERSHUFFLE},
-            S<{(", ").join(map(lambda x:str(x),k.CBLOCK_TRANSFER))}>,
-            S<{(", ").join(map(lambda x:str(x),k.CBLOCK_SPV))}>,
-            ck::BlockGemmPipelineScheduler::{k.PIPELINE_Sched},
-            ck::BlockGemmPipelineVersion::v{k.PIPELINE_VERSION},
-            ck::tensor_operation::device::GemmSpecialization::{{GemmSpec}}>;
-
-        // Run kernel instance.
-        return gemm_a8w8_blockscale_impl<DDataType, EDataType, LegacyGemmInstance>(XQ, WQ, x_scale, w_scale, Y, KBatch);
-"""
-        INSTANCE_IMPL_str = (
-            LEGACY_INSTANCE_IMPL.replace(
-                "__INSTANCE_CONTENT_DEFAULT__",
-                LEGACY_INSTANCE.replace("{GemmSpec}", "Default"),
-            )
-            .replace(
-                "__INSTANCE_CONTENT_MPAD__",
-                LEGACY_INSTANCE.replace("{GemmSpec}", "MPadding"),
-            )
-            .replace(
-                "__INSTANCE_CONTENT_NPAD__",
-                LEGACY_INSTANCE.replace("{GemmSpec}", "NPadding"),
-            )
-            .replace(
-                "__INSTANCE_CONTENT_KPAD__",
-                LEGACY_INSTANCE.replace("{GemmSpec}", "KPadding"),
-            )
-            .replace(
-                "__INSTANCE_CONTENT_MNPAD__",
-                LEGACY_INSTANCE.replace("{GemmSpec}", "MNPadding"),
-            )
-            .replace(
-                "__INSTANCE_CONTENT_MKPAD__",
-                LEGACY_INSTANCE.replace("{GemmSpec}", "MKPadding"),
-            )
-            .replace(
-                "__INSTANCE_CONTENT_NKPAD__",
-                LEGACY_INSTANCE.replace("{GemmSpec}", "NKPadding"),
-            )
-            .replace(
-                "__INSTANCE_CONTENT_MNKPAD__",
-                LEGACY_INSTANCE.replace("{GemmSpec}", "MNKPadding"),
-            )
-        )
 
         Path(os.path.join(self.impl_path, f"{k.name}.cuh")).write_text(
-            INSTANCE_IMPL_str
+            LEGACY_INSTANCE_IMPL
         )
 
         INSTANCE_template = """// SPDX-License-Identifier: MIT
@@ -261,10 +196,20 @@ template torch::Tensor
 
     def gen_lookup_dict(self, kernels_dict):
         """
-        Generate lookup dictionary for kernel instances
+        Generate lookup dictionary for kernel instances.
+
+        - Tune mode (istune=True): emits a kernelId-keyed table for the
+          tuner's *_tune.cu, unchanged from before.
+        - Non-tune mode (istune=False): emits a name-keyed registry consumed
+          by gemm_a8w8_blockscale.cu's Python-driven dispatch.  The Python
+          frontend (aiter/ops/gemm_op_a8w8.py) reads the tuned CSV and passes
+          the resolved kernelName string in; C++ looks it up directly here.
         """
 
-        LOOKUP_head = """#pragma once
+        output_path = os.path.join(self.working_path, "gemm_a8w8_blockscale_lookup.h")
+
+        if self.istune:
+            LOOKUP_head = """#pragma once
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2024, Advanced Micro Devices, Inc. All rights reserved.
 
@@ -273,23 +218,49 @@ template torch::Tensor
 #define GENERATE_LOOKUP_TABLE(DTYPE, ETYPE)                                                                                      \\
    {                                                                                                                             \\"""
 
-        LOOKUP_template = """
+            LOOKUP_template = """
        {{{MNK},                                                                                                       \\
         {kernel_name}<DTYPE, ETYPE>}},                       \\"""
 
-        LOOKUP_end = """
+            LOOKUP_end = """
    }
 
 #endif // USE_ROCM
 """
-        write_lookup_header(
-            os.path.join(self.working_path, "gemm_a8w8_blockscale_lookup.h"),
-            kernels_dict,
-            LOOKUP_head,
-            LOOKUP_template,
-            LOOKUP_end,
-            self.istune,
-        )
+            write_lookup_header(
+                output_path,
+                kernels_dict,
+                LOOKUP_head,
+                LOOKUP_template,
+                LOOKUP_end,
+                self.istune,
+            )
+        else:
+            LOOKUP_head = """#pragma once
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2024, Advanced Micro Devices, Inc. All rights reserved.
+
+#ifdef USE_ROCM
+
+#define GENERATE_LOOKUP_TABLE(DTYPE, ETYPE)                                                                                      \\
+   {                                                                                                                             \\"""
+
+            LOOKUP_template = """
+       {{"{kernel_name}",                                                                                                       \\
+        {kernel_name}<DTYPE, ETYPE>}},                       \\"""
+
+            LOOKUP_end = """
+   }
+
+#endif // USE_ROCM
+"""
+            write_name_keyed_lookup_header(
+                output_path,
+                kernels_dict,
+                LOOKUP_head,
+                LOOKUP_template,
+                LOOKUP_end,
+            )
 
     def gen_manifest_head(self, kernels_dict):
         """
@@ -327,8 +298,11 @@ torch::Tensor
             "w",
         ) as f:
             f.write(MAINFEST_head)
-            for _, k in kernels_dict.items():
-                f.write(MAINFEST_template.format(kernel_name=k.name))
+            seen_kernel_names = set()
+            for k in kernels_dict.values():
+                if k.name not in seen_kernel_names:
+                    seen_kernel_names.add(k.name)
+                    f.write(MAINFEST_template.format(kernel_name=k.name))
             f.write(MAINFEST_end)
 
     def gen_code(self, kernels_dict: dict):
@@ -337,7 +311,7 @@ torch::Tensor
         """
 
         # generate instances code
-        for _, k in kernels_dict.items():
+        for k in kernels_dict.values():
             self.gen_ck_instance(k)
 
         # generate lookup dict for kernel instances

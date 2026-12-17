@@ -1,27 +1,27 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-import torch
-import aiter
-from aiter.jit.utils.chip_info import get_gfx
-from aiter.jit.core import is_experimental_enabled
-from aiter.test_common import checkAllclose, benchmark, run_perftest
-from aiter import dtypes
-import random
-import itertools
 import argparse
-import pandas as pd
+import itertools
 import math
 import os
+import random
 from pathlib import Path
-from typing import Union
+
+import pandas as pd
+import torch
+
+import aiter
+from aiter import dtypes
+from aiter.jit.utils.chip_info import get_gfx
+from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 torch.set_default_device("cuda")
 torch.set_printoptions(sci_mode=False)
 
 
 def dump_mla_metadata_v1_txt(
-    filepath: Union[str, Path],
+    filepath: str | Path,
     *,
     batch: int,
     q_seq_len: int,
@@ -64,8 +64,10 @@ def dump_mla_metadata_v1_txt(
     work_ind_line = " ".join(f"{int(v):>{w}}" for v in wi)
 
     lines = [
-        f"batch:{batch}, q_seq_len:{q_seq_len}, max_num_blocks:{max_num_blocks}, "
-        f"work_q:{work_q}, work_kv:{work_kv}, total_tgs:{total_tgs}\n",
+        (
+            f"batch:{batch}, q_seq_len:{q_seq_len}, max_num_blocks:{max_num_blocks}, "
+            f"work_q:{work_q}, work_kv:{work_kv}, total_tgs:{total_tgs}\n"
+        ),
         line_for("bs_indptr", lambda r: int(r[0].item())),
         line_for("partial_indptr", lambda r: int(r[1].item())),
         line_for("w_q_start", lambda r: int(r[2].item())),
@@ -87,9 +89,37 @@ def dump_mla_metadata_v1_txt(
 def check_support(dtype, kv_dtype, nhead):
     if dtype == dtypes.fp8 and kv_dtype == dtypes.bf16:
         return False
-    if dtype == dtypes.bf16 and nhead == 32 and get_gfx() == "gfx942":
-        return False
-    return True
+    return not (dtype == dtypes.bf16 and nhead == 32 and get_gfx() == "gfx942")
+
+
+def check_fold_seqlen_indptr_cuda_graph_capture():
+    """Keep single-request offsets and padded empty ranges under graph replay."""
+    cases = (
+        ([0, 2], 2, [0, 2, 4, 6]),
+        ([0, 2, 3, 3], 3, [0, 2, 4, 6, 7, 8, 9, 9, 9, 9]),
+    )
+    inputs = [
+        (torch.tensor(indptr, dtype=torch.int32, device="cuda"), total_q)
+        for indptr, total_q, _ in cases
+    ]
+
+    warmup_stream = torch.cuda.Stream()
+    warmup_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(warmup_stream):
+        for indptr, total_q in inputs:
+            aiter.mla._fold_seqlen_indptr(indptr, 3, total_q=total_q)
+    torch.cuda.current_stream().wait_stream(warmup_stream)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        folded = [
+            aiter.mla._fold_seqlen_indptr(indptr, 3, total_q=total_q)
+            for indptr, total_q in inputs
+        ]
+    graph.replay()
+    for actual, (_, _, expected) in zip(folded, cases):
+        torch.testing.assert_close(actual, actual.new_tensor(expected), atol=0, rtol=0)
 
 
 def init_3buffer_kv_cache(
@@ -142,9 +172,12 @@ def init_3buffer_kv_cache(
     scale_indices = torch.randint(
         0, len(scale_values), size=(num_page, page_size, 1, scale_dim)
     )
-    kv_nope_scale_factors_fp32 = torch.tensor(
-        [scale_values[idx] for idx in scale_indices.flatten()], dtype=torch.float32
-    ).reshape(num_page, page_size, 1, scale_dim)
+    # Vectorized gather (avoid a per-element Python loop over a CUDA tensor,
+    # which is catastrophically slow for large num_page, e.g. b=256 c=81920).
+    _scale_values_t = torch.tensor(
+        scale_values, dtype=torch.float32, device=scale_indices.device
+    )
+    kv_nope_scale_factors_fp32 = _scale_values_t[scale_indices].to(torch.float32)
 
     # Apply per-channel scaling and quantize to FP8
     kv_nope_scaled_buffer = kv_nope_buffer_fp32.reshape(
@@ -161,6 +194,60 @@ def init_3buffer_kv_cache(
         kv_nope_scale_factors_fp32,
         kv_rope_buffer_bf16,
         kv_nope_buffer_fp32,
+    )
+
+
+def init_3buffer_q_buffer(
+    total_q_len: int,
+    nhead: int,
+    qk_nope_head_dim: int,
+    qk_rope_head_dim: int,
+    scale_dim: int,
+) -> tuple:
+
+    assert (
+        qk_nope_head_dim % scale_dim == 0
+    ), f"qk_nope_head_dim ({qk_nope_head_dim}) must be divisible by scale_dim ({scale_dim})"
+
+    q_nope_buffer_fp32 = torch.randn(
+        (total_q_len, nhead, qk_nope_head_dim), dtype=torch.float32
+    )
+    q_rope_buffer_bf16 = torch.randn(
+        (total_q_len, nhead, qk_rope_head_dim),
+        dtype=torch.bfloat16,
+    )
+
+    # Create full Q buffer (for golden reference without quantization)
+    q_buffer = torch.cat(
+        [q_nope_buffer_fp32.to(torch.bfloat16), q_rope_buffer_bf16], dim=-1
+    )
+
+    # Generate random scale factors
+    scale_values = [1.0, 2.0, 4.0, 8.0]
+    # scale_values = [1.0, 1.0, 1.0, 1.0]
+    scale_indices = torch.randint(
+        0, len(scale_values), size=(total_q_len, nhead, scale_dim)
+    )
+    _scale_values_t = torch.tensor(
+        scale_values, dtype=torch.float32, device=scale_indices.device
+    )
+    q_nope_scale_factors_fp32 = _scale_values_t[scale_indices].to(torch.float32)
+
+    # Apply per-channel scaling and quantize to FP8
+    q_nope_scaled_buffer = q_nope_buffer_fp32.reshape(
+        total_q_len, nhead, scale_dim, qk_nope_head_dim // scale_dim
+    ) / q_nope_scale_factors_fp32.reshape(total_q_len, nhead, scale_dim, 1)
+
+    q_nope_buffer_fp8 = q_nope_scaled_buffer.reshape(
+        total_q_len, nhead, qk_nope_head_dim
+    ).to(dtypes.fp8)
+
+    return (
+        q_buffer,
+        q_nope_buffer_fp8,
+        q_nope_scale_factors_fp32,
+        q_rope_buffer_bf16,
+        q_nope_buffer_fp32,
     )
 
 
@@ -242,8 +329,6 @@ def cal_diff(
     x, y = x.double(), y.double()
     # RMSE = ((x - y) * (x - y)).mean().sqrt().item()
     cos_diff = 1 - 2 * (x * y).sum().item() / max((x * x + y * y).sum().item(), 1e-12)
-    # amax_diff = (x - y).abs().max().item()
-    # print(f"{name}: {cos_diff=}, {RMSE=}, {amax_diff=}")
     if use_fp8:
         assert cos_diff < 3e-2
     else:
@@ -257,15 +342,14 @@ def ref_masked_attention(
     scale: float,
     dtype,
     is_causal=True,
-    is_fp8_q=False,
-    is_fp8_kvc=False,
     q_scale=None,
     kv_scale=None,
     causal_diagonal=None,
+    fp8_p_scale=None,
 ):
-    if is_fp8_q and q_scale is not None:
+    if q_scale is not None:
         scale *= q_scale
-    if is_fp8_kvc and kv_scale is not None:
+    if kv_scale is not None:
         scale *= kv_scale
     attn_weights = torch.einsum("qhd,khd->hqk", query.float(), key.float()) * scale
 
@@ -282,14 +366,16 @@ def ref_masked_attention(
     lse = attn_weights.logsumexp(dim=-1)
     m = attn_weights.max(-1).values
     attn_weights_exp = torch.exp(attn_weights - m.unsqueeze(-1))
-    l = attn_weights_exp.sum(-1)  # noqa: E741
-    if is_fp8_q:
-        attn_weights_fp8 = attn_weights_exp.to(dtypes.fp8)
+    l = attn_weights_exp.sum(-1)
+    if fp8_p_scale is not None:
+        attn_weights_fp8 = (attn_weights_exp * fp8_p_scale).to(dtypes.fp8)
         attn_weights_exp = attn_weights_fp8.to(torch.float)
 
     out = torch.einsum("hqk,khd->qhd", attn_weights_exp.float(), value.float())
     out = out / l.transpose(0, 1).unsqueeze(-1)
-    if is_fp8_kvc and kv_scale is not None:
+    if fp8_p_scale is not None:
+        out = out / fp8_p_scale
+    if kv_scale is not None:
         out *= kv_scale
     return out.to(dtype), lse
 
@@ -364,7 +450,7 @@ def torch_mla_extend(
     q_scale=None,
     kv_scale=None,
 ):
-    num_page, page_size, nhead_kv, _ = kvc_cache.shape
+    _num_page, page_size, _nhead_kv, _ = kvc_cache.shape
     is_fp8_q = q.dtype == dtypes.fp8
     is_fp8_kvc = kvc_cache.dtype == dtypes.fp8
 
@@ -382,6 +468,8 @@ def torch_mla_extend(
     os = []
     lses = []
     for i in range(bs):
+        if qs[i].shape[0] == 0:
+            continue
         cur_num_page = kvs[i].shape[0]
         real_kv_seq_len = (cur_num_page - 1) * page_size + kv_last_page_lens.tolist()[i]
         kvc = kvs[i].flatten(0, 1)[:real_kv_seq_len,]
@@ -395,10 +483,9 @@ def torch_mla_extend(
             sm_scale,
             dtype,
             is_causal=is_causal,
-            is_fp8_q=is_fp8_q,
-            is_fp8_kvc=is_fp8_kvc,
             q_scale=q_scale,
             kv_scale=kv_scale,
+            fp8_p_scale=1.0 if is_fp8_q else None,
         )
         os.append(o)
         lses.append(lse)
@@ -406,6 +493,103 @@ def torch_mla_extend(
     # Each lse is (nheads, seq_q_i); concatenate query positions along dim=1, then (total_q, nheads).
     lse = torch.concat(lses, dim=1).transpose(0, 1)
     return o, lse
+
+
+def _ds32_to_e8m0(s):
+    """Convert per-block scale factors to the E8M0 exponent byte the ds_32 kernel
+    expects. Accepts uint8 (already E8M0) or float (factor -> exponent byte)."""
+    if s is None or s.dtype == torch.uint8:
+        return s
+    return (
+        ((s.to(torch.float32).view(torch.int32) >> 23) & 0xFF)
+        .to(torch.uint8)
+        .contiguous()
+    )
+
+
+def torch_mla_extend_ds32(
+    q_nope_fp8,  # [total_q, nhead,   kv_lora_rank]      fp8
+    q_rope_bf16,  # [total_q, nhead,   qk_rope_head_dim]  bf16
+    kv_nope_fp8,  # [num_page, page_size, nhead_kv, kv_lora_rank]     fp8
+    kv_rope_bf16,  # [num_page, page_size, nhead_kv, qk_rope_head_dim] bf16
+    q_scale,  # [total_q, nhead,   scale_dim]
+    kv_scale,  # [num_page, page_size, nhead_kv, scale_dim]
+    qo_indptr,
+    kv_indptr,
+    kv_indices,
+    kv_last_page_lens,
+    page_size,
+    nhead_kv,
+    sm_scale,
+    kv_lora_rank,
+    qk_rope_head_dim,
+    dtype,
+    is_causal=True,
+    scale_dim=4,
+):
+    """DSA v3.2 (ds_32) golden reference. Extends torch_mla_extend by dequantizing
+    the split fp8-NoPE / bf16-RoPE Q and KV buffers per the dsa_v32_splitkv.hpp
+    formulas, then delegating the attention itself to torch_mla_extend.
+
+    Dequant (dsa_v32_splitkv.hpp): each 32-wide NoPE block d is scaled by its
+    E8M0/fp32 factor -> x_deq = x_fp8 * scale[block]. QK^T uses the full
+    [NoPE_deq | RoPE] vector (D_QK = kv_lora_rank + qk_rope_head_dim); softmax is
+    scaled by sm_scale; V is the dequantized NoPE part only (D_V = kv_lora_rank).
+    """
+    total_q, nhead = q_nope_fp8.shape[0], q_nope_fp8.shape[1]
+    num_page = kv_nope_fp8.shape[0]
+
+    # Accept E8M0 exponent bytes (kernel format) or fp32 factors. E8M0 byte b
+    # represents the power-of-two factor 2^(b-127); this matches the kernel's
+    # `bit_cast<float>(e8m0 << 23)` dequant so the ref aligns with out_ref.
+    def _scale_to_factor(s):
+        if s.dtype == torch.uint8:
+            return torch.exp2(s.to(torch.float32) - 127.0)
+        return s.to(torch.float32)
+
+    q_scale = _scale_to_factor(q_scale)
+    kv_scale = _scale_to_factor(kv_scale)
+
+    # --- Dequantize Q: NoPE_fp8 * per-block scale, then concat RoPE ---
+    q_nope_deq = (
+        (
+            q_nope_fp8.to(torch.float32).reshape(total_q, nhead, scale_dim, -1)
+            * q_scale.reshape(total_q, nhead, scale_dim, 1)
+        )
+        .reshape(total_q, nhead, kv_lora_rank)
+        .to(torch.bfloat16)
+    )
+    q = torch.cat([q_nope_deq, q_rope_bf16], dim=-1)  # [total_q, nhead, D_QK]
+
+    # --- Dequantize KV: NoPE_fp8 * per-block scale, then concat RoPE ---
+    kv_nope_deq = (
+        (
+            kv_nope_fp8.to(torch.float32).reshape(
+                num_page, page_size, nhead_kv, scale_dim, -1
+            )
+            * kv_scale.reshape(num_page, page_size, nhead_kv, scale_dim, 1)
+        )
+        .reshape(num_page, page_size, nhead_kv, kv_lora_rank)
+        .to(torch.bfloat16)
+    )
+    kvc_cache = torch.cat(
+        [kv_nope_deq, kv_rope_bf16], dim=-1
+    )  # [num_page, page_size, nhead_kv, D_QK]
+
+    # Attention (QK over D_QK, softmax*sm_scale, V = NoPE part) via the base path.
+    return torch_mla_extend(
+        q,
+        kvc_cache,
+        qo_indptr,
+        kv_indptr,
+        kv_indices,
+        kv_last_page_lens,
+        sm_scale,
+        kv_lora_rank,
+        qk_rope_head_dim,
+        dtype,
+        is_causal,
+    )
 
 
 def torch_mla_extend_split_kv(
@@ -426,13 +610,18 @@ def torch_mla_extend_split_kv(
     is_causal=True,
     q_scale=None,
     kv_scale=None,
+    fast_mode=True,
+    intra_batch_mode=False,
+    plan_dtypes=None,
 ):
 
-    num_page, page_size, nhead_kv, _ = kvc_cache.shape
+    _num_page, page_size, _nhead_kv, _ = kvc_cache.shape
     total_q, nheads, _ = q.shape
     dev = kvc_cache.device
     is_fp8_q = q.dtype == dtypes.fp8
     is_fp8_kvc = kvc_cache.dtype == dtypes.fp8
+    if plan_dtypes is None:
+        plan_dtypes = (q.dtype, kvc_cache.dtype)
 
     if is_fp8_q:
         q = q.to(torch.float)
@@ -443,105 +632,28 @@ def torch_mla_extend_split_kv(
     kvc = torch.index_select(kvc_cache, 0, kv_indices)
     kvs = torch.tensor_split(kvc, kv_indptr.tolist()[1:])
     num_works = work_indptr[-1].item()
-    partial_os = []
-    partial_lses = []
+    partial_records = []  # (partial_qo_loc, o, lse) for kv-split (partial) works
     final_out = torch.empty(total_q, nheads, kv_lora_rank, dtype=dtype, device=dev)
     final_lse = torch.empty(total_q, nheads, dtype=torch.float32, device=dev)
 
     io_transformed = False
-    use_qseqlen_fold = False
     q_ratio = 1
-    if (
-        nheads == 16
-        or (get_gfx() == "gfx942" and nheads == 128 and is_fp8_q and is_fp8_kvc)
-        or (
-            get_gfx() == "gfx950"
-            and nheads == 128
-            and is_fp8_q
-            and is_fp8_kvc
-            and max_seqlen_q != 4
-        )
-        or (
-            get_gfx() == "gfx950"
-            and nheads == 128
-            and is_fp8_q
-            and is_fp8_kvc
-            and is_experimental_enabled()
-        )
-        or (
-            get_gfx() == "gfx942"
-            and nheads in (16, 32, 64)
-            and nheads * max_seqlen_q == 128
-            and is_fp8_q
-            and is_fp8_kvc
-            and is_experimental_enabled()
-        )
-        or (
-            get_gfx() == "gfx950"
-            and nheads == 32
-            and is_fp8_q
-            and is_fp8_kvc
-            and max_seqlen_q == 4
-        )
-        or (
-            get_gfx() == "gfx950"
-            and nheads == 32
-            and is_fp8_q
-            and is_fp8_kvc
-            and max_seqlen_q == 2
-        )
-        or (
-            get_gfx() == "gfx950"
-            and nheads == 8
-            and is_fp8_q
-            and is_fp8_kvc
-            and max_seqlen_q == 4
-        )
-        or (
-            get_gfx() == "gfx942"
-            and nheads == 8
-            and not is_fp8_q
-            and not is_fp8_kvc
-            and max_seqlen_q == 2
-        )
-        or (
-            get_gfx() == "gfx950"
-            and nheads == 64
-            and is_fp8_q
-            and is_fp8_kvc
-            and max_seqlen_q == 1
-        )
-        or (get_gfx() == "gfx950" and not is_fp8_q and not is_fp8_kvc)
-    ):
-        # Natively support cases
-        pass
-    elif nheads in range(32, 128 + 1, 16):
-        # we use nhead=16 to simulate such cases by customized metadata
-        # metadata also views qo's tensor as shape (total_s * (nhead // 16), 16, ...)
+    # Read the head fold from the planner rules mla_decode_fwd and
+    # get_mla_metadata_v1 use, for the planner mode the metadata was built with.
+    fold_factor = aiter.get_mla_decode_shape_support(
+        nheads,
+        max_seqlen_q,
+        *plan_dtypes,
+        fast_mode=fast_mode,
+        intra_batch_mode=intra_batch_mode,
+        page_size=page_size,
+    ).fold_factor
+    if fold_factor > 1:
+        # mla_decode_fwd views qo as (total_s * fold_factor, nheads // fold_factor)
         ori_nheads = nheads
-        use_qseqlen_fold = (
-            get_gfx() == "gfx950"
-            and is_fp8_q
-            and is_fp8_kvc
-            and (
-                (max_seqlen_q * (nheads // 16)) == 4
-                or (nheads == 64 and max_seqlen_q == 2)
-            )
-        )
-
-        if use_qseqlen_fold and nheads == 64 and max_seqlen_q == 2:
-            fold_factor = nheads // 32
-            nheads = 32
-        else:
-            fold_factor = nheads // 16
-            nheads = 16
-
+        nheads = nheads // fold_factor
         total_s = total_q * fold_factor
-        if use_qseqlen_fold:
-            max_seqlen_q = max_seqlen_q * fold_factor
-            q_ratio = 1
-            q = q.view(total_s, nheads, -1)
-        elif max_seqlen_q == 1:
+        if max_seqlen_q == 1:
             q_ratio = fold_factor
             q = q.view(total_s, nheads, -1)
         else:
@@ -567,6 +679,8 @@ def torch_mla_extend_split_kv(
         partial_qo_loc = row[1].item()
         qo_start = row[2].item()
         qo_end = row[3].item()
+        if qo_start == qo_end:
+            continue
         kv_start = row[4].item()
         # kv_end = row[5].item()
         kv_offset = row[6].item()
@@ -595,9 +709,21 @@ def torch_mla_extend_split_kv(
         # For a split chunk, we need to account for the position offsets of Q and KV within the batch
         causal_diagonal = None
         if is_causal:
-            q_local_start = qo_start - qo_indptr[batch_idx].item()
+            if q_ratio > 1:
+                # Folded head layout: qo_start/qo_end index the folded token
+                # space, where every (batch, head-group) pair is its own batch of
+                # max_seqlen_q tokens starting at row[0] * max_seqlen_q. qo_indptr
+                # only describes the unfolded batches, so measuring the query
+                # offset against it shifts the diagonal by head_group *
+                # max_seqlen_q for every group past the first.
+                q_local_start = qo_start - row[0].item() * max_seqlen_q
+                total_q_len = max_seqlen_q
+            else:
+                q_local_start = qo_start - qo_indptr[batch_idx].item()
+                total_q_len = (
+                    qo_indptr[batch_idx + 1].item() - qo_indptr[batch_idx].item()
+                )
             kv_local_start = (kv_start - kv_indptr[batch_idx].item()) * page_size
-            total_q_len = qo_indptr[batch_idx + 1].item() - qo_indptr[batch_idx].item()
             causal_diagonal = (
                 q_local_start - kv_local_start + cur_real_kv_seq_len - total_q_len
             )
@@ -609,30 +735,34 @@ def torch_mla_extend_split_kv(
             sm_scale,
             out_dtype,
             is_causal=is_causal,
-            is_fp8_q=is_fp8_q,
-            is_fp8_kvc=is_fp8_kvc,
             q_scale=q_scale,
             kv_scale=kv_scale,
             causal_diagonal=causal_diagonal,
+            fp8_p_scale=1.0 if is_fp8_q else None,
         )
 
         if partial_qo_loc == -1:
             final_out[qo_start:qo_end, :, :] = o
             final_lse[qo_start:qo_end, :] = lse.transpose(0, 1)  # [seq_q, num_heads]
         else:
-            partial_os.append(o)
-            partial_lses.append(lse)
+            partial_records.append((partial_qo_loc, o, lse))
 
-    partial_o = (
-        torch.concat(partial_os)
-        if partial_os
-        else torch.empty(0, nheads, qk_rope_head_dim, dtype=torch.float32, device=dev)
-    )
-    partial_lse = (
-        torch.concat(partial_lses, dim=1).transpose(0, 1)
-        if partial_lses
-        else torch.empty(0, nheads, dtype=torch.float32, device=dev)
-    )
+    if partial_records:
+        dv = partial_records[0][1].shape[-1]
+        buf_rows = max(loc + o.shape[0] for loc, o, _ in partial_records)
+        partial_o = torch.zeros(buf_rows, nheads, dv, dtype=torch.float32, device=dev)
+        partial_lse = torch.full(
+            (buf_rows, nheads), float("-inf"), dtype=torch.float32, device=dev
+        )
+        for loc, o, lse in partial_records:
+            n = o.shape[0]
+            partial_o[loc : loc + n] = o.to(torch.float32)
+            partial_lse[loc : loc + n] = lse.transpose(0, 1).to(torch.float32)
+    else:
+        partial_o = torch.empty(
+            0, nheads, kv_lora_rank, dtype=torch.float32, device=dev
+        )
+        partial_lse = torch.empty(0, nheads, dtype=torch.float32, device=dev)
     partial_o = torch.where(
         torch.isnan(partial_o), torch.zeros_like(partial_o), partial_o
     )
@@ -643,14 +773,7 @@ def torch_mla_extend_split_kv(
         partial_lse,
     )
 
-    return (
-        partial_o,
-        partial_lse,
-        final_out,
-        final_lse,
-        io_transformed,
-        use_qseqlen_fold,
-    )
+    return (partial_o, partial_lse, final_out, final_lse, io_transformed)
 
 
 def torch_mla_reduce_v1(
@@ -822,9 +945,12 @@ def torch_mla_split_kv_and_reduce(
     is_causal=True,
     q_scale=None,
     kv_scale=None,
+    fast_mode=True,
+    intra_batch_mode=False,
+    plan_dtypes=None,
 ):
     total_q, nhead, _ = q.shape
-    partial_out, partial_lse, split_out, split_lse, io_transformed, use_qseqlen_fold = (
+    partial_out, partial_lse, split_out, split_lse, io_transformed = (
         torch_mla_extend_split_kv(
             q,
             kv_cache,
@@ -843,6 +969,9 @@ def torch_mla_split_kv_and_reduce(
             is_causal=is_causal,
             q_scale=q_scale,
             kv_scale=kv_scale,
+            fast_mode=fast_mode,
+            intra_batch_mode=intra_batch_mode,
+            plan_dtypes=plan_dtypes,
         )
     )
 
@@ -858,7 +987,7 @@ def torch_mla_split_kv_and_reduce(
     )
 
     if io_transformed:
-        if max_seqlen_q == 1 or use_qseqlen_fold:
+        if max_seqlen_q == 1:
             split_out = split_out.reshape(total_q, nhead, kv_lora_rank)
             split_lse = split_lse.reshape(total_q, nhead)
         else:
@@ -913,6 +1042,8 @@ def torch_mla_extend_3buffer_split_kv_and_reduce(
     q_scale=None,
     kv_scale=None,
     scale_dim=4,
+    fast_mode=True,
+    intra_batch_mode=False,
 ):
 
     num_page = kvc_cache.shape[0]
@@ -956,7 +1087,96 @@ def torch_mla_extend_3buffer_split_kv_and_reduce(
         is_causal,
         q_scale,
         kv_scale,
+        fast_mode=fast_mode,
+        intra_batch_mode=intra_batch_mode,
+        # mla_decode_fwd plans the byte KV buffer as fp8.
+        plan_dtypes=(q.dtype, dtypes.fp8),
     )
+
+
+# get_mla_metadata_v1 planner per mode: (fast_mode, intra_batch_mode).
+# fast -> v1_2, v1_0 -> the -nps default, v1_1 -> neither flag.
+MLA_METADATA_MODES = {
+    "fast": (True, False),
+    "v1_0": (False, True),
+    "v1_1": (False, False),
+}
+
+
+def _make_mla_metadata(
+    qo_indptr,
+    kv_indptr,
+    kv_last_page_lens,
+    nhead,
+    nhead_kv,
+    dtype,
+    kvtype,
+    page_size,
+    max_seqlen_qo,
+    decode_qlen,
+    max_split_per_batch,
+    non_persistent_mode=False,
+    causal=True,
+    is_cp_round_robin=False,
+    metadata_mode=None,
+    kv_granularity=None,
+):
+    if metadata_mode is None:
+        metadata_mode = "v1_0" if non_persistent_mode else "fast"
+    fast_mode, intra_batch_mode = MLA_METADATA_MODES[metadata_mode]
+    if kv_granularity is None:
+        kv_granularity = max(
+            page_size,
+            32 if nhead == 64 and dtype == dtypes.fp8 and kvtype == dtypes.fp8 else 16,
+        )
+    names = (
+        "work_meta_data",
+        "work_indptr",
+        "work_info_set",
+        "reduce_indptr",
+        "reduce_final_map",
+        "reduce_partial_map",
+    )
+    info = aiter.get_mla_metadata_info_v1(
+        qo_indptr.numel() - 1,
+        max_seqlen_qo,
+        nhead,
+        dtype,
+        kvtype,
+        is_sparse=False,
+        fast_mode=fast_mode,
+        num_kv_splits=max_split_per_batch,
+        intra_batch_mode=intra_batch_mode,
+    )
+    metadata = {
+        name: torch.empty(shape, dtype=buffer_dtype, device=qo_indptr.device)
+        for name, (shape, buffer_dtype) in zip(names, info)
+    }
+    aiter.get_mla_metadata_v1(
+        qo_indptr,
+        kv_indptr,
+        kv_last_page_lens,
+        nhead // nhead_kv,
+        nhead_kv,
+        causal and not is_cp_round_robin,
+        metadata["work_meta_data"],
+        metadata["work_info_set"],
+        metadata["work_indptr"],
+        metadata["reduce_indptr"],
+        metadata["reduce_final_map"],
+        metadata["reduce_partial_map"],
+        page_size=page_size,
+        kv_granularity=kv_granularity,
+        max_seqlen_qo=int(max_seqlen_qo),
+        uni_seqlen_qo=decode_qlen,
+        fast_mode=fast_mode,
+        max_split_per_batch=max_split_per_batch,
+        intra_batch_mode=intra_batch_mode,
+        dtype_q_nope=dtype,
+        dtype_kv_nope=kvtype,
+        is_cp_round_robin=is_cp_round_robin,
+    )
+    return metadata
 
 
 @benchmark()
@@ -978,6 +1198,10 @@ def test_mla(
     paged_layout,
     scale_dim,
     return_lse,
+    causal,
+    metadata_mode=None,
+    kv_granularity=None,
+    pad_batches=0,
 ):
     ret = {}
 
@@ -1014,6 +1238,12 @@ def test_mla(
         else:
             kv_last_page_lens.fill_(ctx_lens % page_size)
 
+    # Trailing CUDA-graph padding rows: no queries and no KV.
+    num_real = batch_size - pad_batches
+    seq_lens_kv[num_real:] = 0
+    kv_block_nums[num_real:] = 0
+    kv_last_page_lens[num_real:] = page_size
+
     kv_indptr[1 : batch_size + 1] = torch.cumsum(kv_block_nums, dim=0)
     num_page = kv_indptr[-1].item()
     kv_indices = torch.randperm(num_page, dtype=torch.int)
@@ -1032,7 +1262,7 @@ def test_mla(
     kv_nope_buffer_fp8 = None
     kv_rope_buffer_bf16 = None
 
-    if paged_layout == "3BUFFER":
+    if paged_layout == "3BUFFER" or paged_layout == "DS32_OPUS":
         (
             kv_buffer,
             kv_nope_buffer_fp8,
@@ -1058,11 +1288,23 @@ def test_mla(
     # if nhead == 16 and decode_qlen != 1:
     #     return
     seq_lens_qo.fill_(decode_qlen)
+    seq_lens_qo[num_real:] = 0
 
     max_seqlen_qo = seq_lens_qo.max().item()
     qo_indptr[1 : batch_size + 1] = torch.cumsum(seq_lens_qo, dim=0)
     total_q = qo_indptr[-1].item()
     q = torch.randn((total_q, nhead, qk_head_dim), dtype=torch.bfloat16)
+    if paged_layout == "DS32_OPUS":
+        (
+            q,
+            q_nope_buffer_fp8,
+            q_nope_scale_factors_fp32,
+            q_rope_buffer_bf16,
+            _,
+        ) = init_3buffer_q_buffer(
+            total_q, nhead, qk_nope_head_dim, qk_rope_head_dim, scale_dim
+        )
+
     # troch implementation
     out_ref, lse_ref = torch_mla_extend(
         q,
@@ -1074,7 +1316,7 @@ def test_mla(
         sm_scale,
         kv_lora_rank,
         qk_rope_head_dim,
-        is_causal=True,
+        is_causal=causal,
         dtype=out_dtype,
     )
 
@@ -1088,69 +1330,31 @@ def test_mla(
             (cu_num + batch_size - 1) // batch_size, max_split_per_batch
         )
 
-    (
-        (work_meta_data_size, work_meta_data_type),
-        (work_indptr_size, work_indptr_type),
-        (work_info_set_size, work_info_set_type),
-        (reduce_indptr_size, reduce_indptr_type),
-        (reduce_final_map_size, reduce_final_map_type),
-        (reduce_partial_map_size, reduce_partial_map_type),
-    ) = aiter.get_mla_metadata_info_v1(
-        batch_size,
-        max_seqlen_qo,
-        nhead,
-        dtype,
-        kvtype,
-        is_sparse=False,
-        fast_mode=True if not non_persistent_mode else False,
-        num_kv_splits=max_split_per_batch,
-        intra_batch_mode=non_persistent_mode,
-    )
-
-    # aiter implementation
-    # the tensor's meaning please refer aiter/ops/attention.py
-    work_meta_data = torch.empty(
-        work_meta_data_size, dtype=work_meta_data_type, device="cuda"
-    )
-    work_indptr = torch.empty(work_indptr_size, dtype=work_indptr_type, device="cuda")
-    work_info_set = torch.empty(
-        work_info_set_size,
-        dtype=work_info_set_type,
-        device="cuda",
-    )
-    reduce_indptr = torch.empty(
-        reduce_indptr_size, dtype=reduce_indptr_type, device="cuda"
-    )
-    reduce_final_map = torch.empty(
-        reduce_final_map_size, dtype=reduce_final_map_type, device="cuda"
-    )
-    reduce_partial_map = torch.empty(
-        reduce_partial_map_size, dtype=reduce_partial_map_type, device="cuda"
-    )
-
-    aiter.get_mla_metadata_v1(
+    if metadata_mode is None:
+        metadata_mode = "v1_0" if non_persistent_mode else "fast"
+    fast_mode, intra_batch_mode = MLA_METADATA_MODES[metadata_mode]
+    metadata = _make_mla_metadata(
         qo_indptr,
         kv_indptr,
         kv_last_page_lens,
-        nhead // nhead_kv,
+        nhead,
         nhead_kv,
-        False,
-        work_meta_data,
-        work_info_set,
-        work_indptr,
-        reduce_indptr,
-        reduce_final_map,
-        reduce_partial_map,
-        page_size=page_size,
-        kv_granularity=max(page_size, 16),  # for qh32 kv split is disabled
-        max_seqlen_qo=int(max_seqlen_qo),
-        uni_seqlen_qo=decode_qlen,
-        fast_mode=True if not non_persistent_mode else False,
-        max_split_per_batch=max_split_per_batch,
-        intra_batch_mode=non_persistent_mode,
-        dtype_q=dtype,
-        dtype_kv=kvtype,
+        dtype,
+        kvtype,
+        page_size,
+        max_seqlen_qo,
+        decode_qlen if pad_batches == 0 else -1,
+        max_split_per_batch,
+        causal=causal,
+        metadata_mode=metadata_mode,
+        kv_granularity=kv_granularity,
     )
+    work_meta_data = metadata["work_meta_data"]
+    work_indptr = metadata["work_indptr"]
+    work_info_set = metadata["work_info_set"]
+    reduce_indptr = metadata["reduce_indptr"]
+    reduce_final_map = metadata["reduce_final_map"]
+    reduce_partial_map = metadata["reduce_partial_map"]
 
     if os.environ.get("DUMP_MLA_METADATA", ""):
         kv_gran = max(page_size, 16)
@@ -1175,62 +1379,11 @@ def test_mla(
             work_info_set=work_info_set,
         )
 
-    # """ test code for decode_update_mla_metadata_v1 """
-    # torch.set_printoptions(linewidth=200)
-    # print(f"{kv_indptr=}")
-    # print(f"{work_indptr=}")
-    # print(f"{work_info_set[:work_indptr[-1].item()]=}")
-    # print(f"{reduce_indptr=}")
-    # print(f"{reduce_final_map=}")
-    # print(f"{reduce_partial_map=}")
-
-    # print("*************** decode_update_mla_metadata_v1 ********************")
-    # if decode_qlen > 1:
-    #     num_reject_tokens = torch.randint(0, 4, (batch_size,), dtype=torch.int32)
-    #     kv_len_delta_csum = torch.cumsum(num_reject_tokens - 1, dim=0).to(torch.int32)
-    #     kv_indptr[1:] = kv_indptr[1:] - kv_len_delta_csum
-    # else:
-    #     kv_indptr = kv_indptr + torch.arange(batch_size + 1, dtype=torch.int32)
-    #     num_reject_tokens = None
-    # num_page = kv_indptr[-1].item()
-    # kv_indices = torch.randperm(num_page, dtype=torch.int)
-    # from aiter.ops.attention import decode_update_mla_metadata_v1
-
-    # decode_update_mla_metadata_v1(
-    #     qo_indptr,
-    #     kv_indptr,
-    #     kv_last_page_lens,
-    #     nhead // nhead_kv,
-    #     nhead_kv,
-    #     False,
-    #     work_meta_data,
-    #     work_info_set,
-    #     work_indptr,
-    #     reduce_indptr,
-    #     reduce_final_map,
-    #     reduce_partial_map,
-    #     page_size=page_size,
-    #     kv_granularity=max(page_size, 16),
-    #     max_seqlen_qo=1,
-    #     dtype_q=dtype,
-    #     dtype_kv=kvtype,
-    #     num_reject_tokens=num_reject_tokens,
-    # )
-    # print(f"{num_reject_tokens=}")
-    # print(f"{kv_indptr=}")
-    # print(f"{work_info_set[:32]=}")
-    # print(f"{work_indptr=}")
-    # print(f"{reduce_indptr=}")
-    # print(f"{reduce_final_map=}")
-    # print(f"{reduce_partial_map=}")
-    # return
-
     def test_absorb_decode_bf16_fp8():
         out_asm = torch.empty((total_q, nhead, v_head_dim), dtype=out_dtype).fill_(-1)
-        kv_buffer_fp8 = kv_buffer.to(kvtype)
-        kv_scale = torch.ones([1], dtype=torch.float, device="cuda")
+        kv_buffer_fp8, kv_scale = aiter.per_tensor_quant(kv_buffer, quant_dtype=kvtype)
 
-        out_ref_fp8, lse_ref_fp8 = torch_mla_extend(
+        out_ref_fp8, _lse_ref_fp8 = torch_mla_extend(
             q,
             kv_buffer_fp8,
             qo_indptr,
@@ -1241,12 +1394,12 @@ def test_mla(
             kv_lora_rank,
             qk_rope_head_dim,
             dtype=out_dtype,
-            is_causal=True,
+            is_causal=causal,
             q_scale=None,
             kv_scale=kv_scale,
         )
 
-        (attn_logits, attn_lse), us_asm_decode = run_perftest(
+        (attn_logits, _attn_lse), us_asm_decode = run_perftest(
             aiter.mla.mla_decode_fwd,
             q,
             kv_buffer_fp8.view(num_page, page_size, nhead_kv, qk_head_dim),
@@ -1266,23 +1419,20 @@ def test_mla(
             reduce_indptr=reduce_indptr,
             reduce_final_map=reduce_final_map,
             reduce_partial_map=reduce_partial_map,
-            intra_batch_mode=non_persistent_mode,
+            intra_batch_mode=intra_batch_mode,
+            fast_mode=fast_mode,
             kv_scale=kv_scale,
+            causal=causal,
         )
 
         err = checkAllclose(
-            out_ref,
-            out_asm,
-            msg=f"mla_decode-absorb    [golden vs aiter_asm]: {us_asm_decode:>8.2f} us......",
-        )
-        checkAllclose(
             out_ref_fp8,
             out_asm,
             msg=f"mla_decode-absorb_fp8    [golden fp8 vs aiter_asm]: {us_asm_decode:>8.2f} us......",
         )
 
         if not non_persistent_mode:
-            partial_out_ref, partial_lse_ref, split_out_ref, split_lse_ref = (
+            partial_out_ref, _partial_lse_ref, split_out_ref, _split_lse_ref = (
                 torch_mla_split_kv_and_reduce(
                     q,
                     kv_buffer_fp8,
@@ -1301,9 +1451,11 @@ def test_mla(
                     reduce_final_map=reduce_final_map,
                     reduce_partial_map=reduce_partial_map,
                     max_seqlen_q=max_seqlen_qo,
-                    is_causal=True,
+                    is_causal=causal,
                     q_scale=None,
                     kv_scale=kv_scale,
+                    fast_mode=fast_mode,
+                    intra_batch_mode=intra_batch_mode,
                 )
             )
 
@@ -1318,6 +1470,7 @@ def test_mla(
                     attn_logits[: partial_out_ref.shape[0]].flatten(0, 1),
                     msg=f"mla_decode-absorb_fp8    [partial_out_ref vs attn_logits]: {us_asm_decode:>8.2f} us......",
                 )
+        cal_diff(out_ref_fp8, out_asm, "out", True)
         return err, us_asm_decode
 
     def test_absorb_decode_bf16():
@@ -1343,8 +1496,10 @@ def test_mla(
             reduce_indptr=reduce_indptr,
             reduce_final_map=reduce_final_map,
             reduce_partial_map=reduce_partial_map,
-            intra_batch_mode=non_persistent_mode,
+            intra_batch_mode=intra_batch_mode,
+            fast_mode=fast_mode,
             return_lse=return_lse,
+            causal=causal,
         )
 
         err = checkAllclose(
@@ -1359,7 +1514,7 @@ def test_mla(
                 msg=f"mla_decode-absorb    [lse_ref vs attn_lse]: {us_asm_decode:>8.2f} us......",
             )
         if not non_persistent_mode:
-            partial_out_ref, partial_lse_ref, split_out_ref, split_lse_ref = (
+            partial_out_ref, _partial_lse_ref, split_out_ref, _split_lse_ref = (
                 torch_mla_split_kv_and_reduce(
                     q,
                     kv_buffer,
@@ -1378,7 +1533,9 @@ def test_mla(
                     reduce_final_map=reduce_final_map,
                     reduce_partial_map=reduce_partial_map,
                     max_seqlen_q=max_seqlen_qo,
-                    is_causal=True,
+                    is_causal=causal,
+                    fast_mode=fast_mode,
+                    intra_batch_mode=intra_batch_mode,
                 )
             )
 
@@ -1401,11 +1558,16 @@ def test_mla(
         # for page_size == 1.
         out_asm = torch.empty((total_q, nhead, v_head_dim), dtype=out_dtype).fill_(-1)
 
-        q_fp8 = q.to(dtypes.fp8)
-        q_scale = torch.ones([1], dtype=torch.float, device="cuda")
-
-        kv_buffer_fp8 = kv_buffer.to(dtypes.fp8)
-        kv_scale = torch.ones([1], dtype=torch.float, device="cuda")
+        q_fp8, q_scale = aiter.per_tensor_quant(q, quant_dtype=dtypes.fp8)
+        # Q and KV are both bf16 randn, so amax quantization gives them similar
+        # scales. Quantizing KV against half the FP8 range keeps
+        # q_scale / kv_scale <= ~0.6 even when Q has the larger amax, so a kernel
+        # that applies q_scale to V fails.
+        kv_buffer_fp8, kv_scale = aiter.per_tensor_quant(
+            kv_buffer,
+            quant_dtype=dtypes.fp8,
+            dtypeMax=0.5 * torch.finfo(dtypes.fp8).max,
+        )
 
         out_ref_fp8, lse_ref_fp8 = torch_mla_extend(
             q_fp8 if dtype == dtypes.fp8 else q,
@@ -1418,8 +1580,8 @@ def test_mla(
             kv_lora_rank,
             qk_rope_head_dim,
             dtype=out_dtype,
-            is_causal=True,
-            q_scale=None,
+            is_causal=causal,
+            q_scale=q_scale,
             kv_scale=kv_scale,
         )
 
@@ -1445,30 +1607,26 @@ def test_mla(
             reduce_indptr=reduce_indptr,
             reduce_final_map=reduce_final_map,
             reduce_partial_map=reduce_partial_map,
-            intra_batch_mode=non_persistent_mode,
+            intra_batch_mode=intra_batch_mode,
+            fast_mode=fast_mode,
             return_lse=return_lse,
+            causal=causal,
         )
 
-        err = checkAllclose(
-            out_ref,
-            out_asm,
-            msg=f"mla_decode-absorb_fp8    [golden vs aiter_asm]: {us_asm_decode:>8.2f} us......",
-        )
-
-        if not non_persistent_mode and return_lse:
-            err = checkAllclose(
-                lse_ref,
-                attn_lse.reshape(total_q, nhead),
-                msg=f"mla_decode-absorb_fp8    [lse_ref vs attn_lse]: {us_asm_decode:>8.2f} us......",
-            )
         err = checkAllclose(
             out_ref_fp8,
             out_asm,
             msg=f"mla_decode-absorb_fp8    [golden fp8 vs aiter_asm]: {us_asm_decode:>8.2f} us......",
         )
+        if not non_persistent_mode and return_lse:
+            checkAllclose(
+                lse_ref_fp8,
+                attn_lse.reshape(total_q, nhead),
+                msg=f"mla_decode-absorb_fp8    [lse_ref_fp8 vs attn_lse]: {us_asm_decode:>8.2f} us......",
+            )
 
         if not non_persistent_mode:
-            partial_out_ref, partial_lse_ref, split_out_ref, split_lse_ref = (
+            partial_out_ref, _partial_lse_ref, split_out_ref, _split_lse_ref = (
                 torch_mla_split_kv_and_reduce(
                     q_fp8 if dtype == dtypes.fp8 else q,
                     kv_buffer_fp8,
@@ -1487,26 +1645,34 @@ def test_mla(
                     reduce_final_map=reduce_final_map,
                     reduce_partial_map=reduce_partial_map,
                     max_seqlen_q=max_seqlen_qo,
-                    is_causal=True,
+                    is_causal=causal,
                     q_scale=q_scale,
                     kv_scale=kv_scale,
+                    fast_mode=fast_mode,
+                    intra_batch_mode=intra_batch_mode,
                 )
             )
 
-            checkAllclose(
+            split_err = checkAllclose(
                 split_out_ref,
                 out_asm,
                 msg=f"mla_decode-absorb_fp8    [golden fp8 split_out_ref vs aiter_asm]: {us_asm_decode:>8.2f} us......",
             )
+            # Enforce the gfx942 QH64 regression; retain warning-only checks for
+            # unrelated shapes with pre-existing short-context FP8 mismatches.
+            if nhead == 64 and get_gfx() == "gfx942":
+                assert split_err < 0.05
 
             if partial_out_ref.shape[0] > 0:
-                checkAllclose(
+                partial_err = checkAllclose(
                     partial_out_ref,
                     attn_logits[: partial_out_ref.shape[0]].flatten(0, 1),
                     msg=f"mla_decode-absorb_fp8    [partial_out_ref vs attn_logits]: {us_asm_decode:>8.2f} us......",
                 )
+                if nhead == 64 and get_gfx() == "gfx942":
+                    assert partial_err < 0.05
 
-        cal_diff(out_ref, out_asm, "out", True)
+        cal_diff(out_ref_fp8, out_asm, "out", True)
         return err, us_asm_decode
 
     def test_absorb_decode_3buffer():
@@ -1522,7 +1688,7 @@ def test_mla(
             dim=-1,
         )
 
-        out_ref_fp8, lse_ref_fp8 = torch_mla_extend_3buffer(
+        out_ref_fp8, _lse_ref_fp8 = torch_mla_extend_3buffer(
             q,
             kv_buffer_bytes,
             qo_indptr,
@@ -1535,17 +1701,11 @@ def test_mla(
             kv_lora_rank,
             qk_rope_head_dim,
             dtype=out_dtype,
-            is_causal=True,
+            is_causal=causal,
             scale_dim=scale_dim,
         )
 
-        checkAllclose(
-            out_ref,
-            out_ref_fp8,
-            msg="mla_decode-absorb_fp8    [golden fp8 vs golden]:......",
-        )
-
-        (attn_logits, attn_lse), us_asm_decode = run_perftest(
+        (attn_logits, _attn_lse), us_asm_decode = run_perftest(
             aiter.mla.mla_decode_fwd,
             q,
             kv_buffer_bytes,
@@ -1565,22 +1725,19 @@ def test_mla(
             reduce_indptr=reduce_indptr,
             reduce_final_map=reduce_final_map,
             reduce_partial_map=reduce_partial_map,
-            intra_batch_mode=non_persistent_mode,
+            intra_batch_mode=intra_batch_mode,
+            fast_mode=fast_mode,
+            causal=causal,
         )
 
         err = checkAllclose(
-            out_ref,
-            out_asm,
-            msg=f"mla_decode-absorb_fp8    [golden vs aiter_asm]: {us_asm_decode:>8.2f} us......",
-        )
-        checkAllclose(
             out_ref_fp8,
             out_asm,
             msg=f"mla_decode-absorb_fp8    [golden fp8 vs aiter_asm]: {us_asm_decode:>8.2f} us......",
         )
 
         if not non_persistent_mode:
-            partial_out_ref, partial_lse_ref, split_out_ref, split_lse_ref = (
+            partial_out_ref, _partial_lse_ref, split_out_ref, _split_lse_ref = (
                 torch_mla_extend_3buffer_split_kv_and_reduce(
                     q,
                     kv_buffer_bytes,
@@ -1601,8 +1758,10 @@ def test_mla(
                     reduce_final_map=reduce_final_map,
                     reduce_partial_map=reduce_partial_map,
                     max_seqlen_q=max_seqlen_qo,
-                    is_causal=True,
+                    is_causal=causal,
                     scale_dim=scale_dim,
+                    fast_mode=fast_mode,
+                    intra_batch_mode=intra_batch_mode,
                 )
             )
 
@@ -1619,7 +1778,69 @@ def test_mla(
                     msg=f"mla_decode-absorb_fp8    [partial_out_ref vs attn_logits]: {us_asm_decode:>8.2f} us......",
                 )
 
-        cal_diff(out_ref, out_asm, "out", True)
+        cal_diff(out_ref_fp8, out_asm, "out", True)
+        return err, us_asm_decode
+
+    def test_absorb_decode_ds32_opus():
+
+        out_asm = torch.empty((total_q, nhead, v_head_dim), dtype=out_dtype).fill_(-1)
+        q_scale_e8m0 = _ds32_to_e8m0(q_nope_scale_factors_fp32)
+        kv_scale_e8m0 = _ds32_to_e8m0(kv_nope_scale_factors_fp32)
+        out_ref_fp8, _lse_ref_fp8 = torch_mla_extend_ds32(
+            q_nope_buffer_fp8,
+            q_rope_buffer_bf16,
+            kv_nope_buffer_fp8,
+            kv_rope_buffer_bf16,
+            q_scale_e8m0,
+            kv_scale_e8m0,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            kv_last_page_lens,
+            page_size,
+            nhead_kv,
+            sm_scale,
+            kv_lora_rank,
+            qk_rope_head_dim,
+            dtype=out_dtype,
+            is_causal=True,
+            scale_dim=scale_dim,
+        )
+
+        (_attn_logits, _attn_lse), us_asm_decode = run_perftest(
+            aiter.mla.mla_decode_fwd_ds32,
+            q_nope_buffer_fp8,
+            q_rope_buffer_bf16,
+            kv_nope_buffer_fp8,
+            kv_rope_buffer_bf16,
+            out_asm,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            kv_last_page_lens,
+            max_seqlen_qo,
+            page_size,
+            nhead_kv,
+            sm_scale,
+            num_kv_splits=max_split_per_batch,
+            work_meta_data=work_meta_data,
+            work_indptr=work_indptr,
+            work_info_set=work_info_set,
+            reduce_indptr=reduce_indptr,
+            reduce_final_map=reduce_final_map,
+            reduce_partial_map=reduce_partial_map,
+            intra_batch_mode=non_persistent_mode,
+            q_scale=q_scale_e8m0,
+            kv_scale=kv_scale_e8m0,
+        )
+
+        err = checkAllclose(
+            out_ref_fp8,
+            out_asm,
+            msg=f"mla_decode-absorb_fp8    [golden fp8 vs aiter_asm]: {us_asm_decode:>8.2f} us......",
+        )
+
+        cal_diff(out_ref_fp8, out_asm, "out", True)
         return err, us_asm_decode
 
     err = None
@@ -1627,6 +1848,8 @@ def test_mla(
 
     if paged_layout == "3BUFFER" and not non_persistent_mode:
         err, us_asm_decode = test_absorb_decode_3buffer()
+    elif paged_layout == "DS32_OPUS" and not non_persistent_mode:
+        err, us_asm_decode = test_absorb_decode_ds32_opus()
     elif dtype == torch.bfloat16 and kvtype == dtypes.fp8:
         err, us_asm_decode = test_absorb_decode_bf16_fp8()
     elif dtype == torch.bfloat16:
@@ -1650,6 +1873,327 @@ def test_mla(
     ret["decode:TB/s"] = bytes / us_asm_decode / 1e6
 
     return ret
+
+
+def test_mla_v1_0_kv_tail():
+    # v1_0 folds a 1-4 key tail into the previous split. gfx942 plans 16 splits per
+    # row, so 17-20 keys end in one split at granularity 16; gfx950 plans
+    # seqlen // 196 splits, so 513-516 keys do at granularity 256. 16 and 512 keep
+    # their split count and are the controls.
+    gfx = get_gfx()
+    if gfx == "gfx942":
+        kv_granularity, ctx_lens = 16, [16, 17, 18, 19, 20]
+    elif gfx == "gfx950":
+        kv_granularity, ctx_lens = 256, [512, 513, 514, 515, 516]
+    else:
+        return
+    bad = {}
+    for ctx_len in ctx_lens:
+        ret = test_mla(
+            ctx_lens=ctx_len,
+            batch_size=1,
+            nhead=16,
+            kv_lora_rank=512,
+            qk_nope_head_dim=512,
+            qk_rope_head_dim=64,
+            v_head_dim=512,
+            dtype=dtypes.bf16,
+            kvtype=dtypes.bf16,
+            page_size=1,
+            varlen=False,
+            decode_qlen=1,
+            max_split_per_batch=32,
+            non_persistent_mode=True,
+            paged_layout="LEGACY",
+            scale_dim=16,
+            return_lse=False,
+            causal=True,
+            metadata_mode="v1_0",
+            kv_granularity=kv_granularity,
+        )
+        if ret["decode:err"] > 0.05:
+            bad[ctx_len] = ret["decode:err"]
+    assert not bad, (
+        f"v1_0 decode mismatches the reference at kv_granularity {kv_granularity}: "
+        + ", ".join(f"ctx_len {k} on {v:.1%} of outputs" for k, v in bad.items())
+    )
+
+
+def check_fp8_gqa16_multi_tile_batch(
+    decode_qlen: int, persistent: bool = True, return_lse: bool = False
+) -> None:
+    """gfx950 fp8 gqa16 decode with 128 rows of 3 KV tiles each.
+    The waves of a workgroup share Q, K, V and softmax data through LDS. A
+    missing s_barrier or s_waitcnt gives wrong rows only under load, so every
+    call runs a full batch next to a copy on a side stream."""
+    nhead, kv_lora_rank, qk_head_dim, num_kv = 16, 512, 576, 1 << 20
+    batch_size, sm_scale = 128, 1.0 / 16
+    one = torch.ones(1, dtype=torch.float)
+    kv_buffer = torch.randn((num_kv, qk_head_dim)).to(dtypes.fp8)
+    copy_src, copy_dst = torch.zeros(64 << 20), torch.empty(64 << 20)
+    side_stream = torch.cuda.Stream()
+    qo_indptr = torch.arange(batch_size + 1, dtype=torch.int) * decode_qlen
+    kv_last_page_lens = torch.ones(batch_size, dtype=torch.int)
+    num_bad = 0
+    for kv_len in range(257, 385, 2):
+        kv_indptr = torch.arange(batch_size + 1, dtype=torch.int) * kv_len
+        kv_indices = torch.randint(0, num_kv, (batch_size * kv_len,), dtype=torch.int)
+        q = torch.randn((batch_size * decode_qlen, nhead, qk_head_dim)) * 3
+        q = q.to(dtypes.fp8)
+        out = torch.empty(
+            (batch_size * decode_qlen, nhead, kv_lora_rank), dtype=torch.bfloat16
+        )
+        if persistent:
+            splits = _make_mla_metadata(
+                qo_indptr,
+                kv_indptr,
+                kv_last_page_lens,
+                nhead,
+                1,
+                dtypes.fp8,
+                dtypes.fp8,
+                1,
+                decode_qlen,
+                decode_qlen,
+                1,
+            )
+        else:
+            splits = {
+                "num_kv_splits": 1,
+                "num_kv_splits_indptr": torch.arange(batch_size + 1, dtype=torch.int),
+            }
+        side_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side_stream):
+            for _ in range(4):
+                copy_dst.copy_(copy_src)
+        aiter.mla.mla_decode_fwd(
+            q,
+            kv_buffer.view(-1, 1, 1, qk_head_dim),
+            out,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            kv_last_page_lens,
+            decode_qlen,
+            sm_scale=sm_scale,
+            q_scale=one,
+            kv_scale=one,
+            return_lse=return_lse,
+            **splits,
+        )
+        torch.cuda.current_stream().wait_stream(side_stream)
+        k = kv_buffer[kv_indices.long()].float().view(batch_size, kv_len, -1)
+        q = q.float().view(batch_size, decode_qlen, nhead, -1)
+        s = torch.einsum("bqhd,bkd->bqhk", q, k) * sm_scale
+        last = kv_len - decode_qlen + torch.arange(decode_qlen).view(1, -1, 1, 1)
+        s = s.masked_fill(torch.arange(kv_len) > last, float("-inf"))
+        ref = torch.softmax(s, -1) @ k[:, None, :, :kv_lora_rank]
+        err = (out.float().view_as(ref) - ref).abs().amax(-1)
+        num_bad += int((err > 0.1 * ref.abs().amax(-1)).sum())
+    assert num_bad == 0, (
+        f"qlen {decode_qlen}, persistent {persistent}, lse {return_lse}: "
+        f"{num_bad} wrong (row, query, head) outputs"
+    )
+
+
+_HEADS = 16
+_KV_LEN = 2048
+_KV_LORA_RANK = 512
+_ROPE_DIM = 64
+_HEAD_DIM = _KV_LORA_RANK + _ROPE_DIM
+_PAGE_SIZE = 1
+_SOFTMAX_SCALE = 1.0 / 16.0
+_FP8_MAX = 448.0
+
+
+def _make_case(*, long_tail: bool, nhead: int = _HEADS, q_len: int = 1):
+    query = torch.zeros((q_len, nhead, _HEAD_DIM), device="cuda", dtype=torch.float32)
+    query[..., _KV_LORA_RANK:] = 1.0
+    cache = torch.ones(
+        (_KV_LEN, _PAGE_SIZE, 1, _HEAD_DIM), device="cuda", dtype=torch.float32
+    )
+    cache[..., _KV_LORA_RANK:] = -1.75 if long_tail else 0.0
+    if long_tail:
+        cache[0, ..., _KV_LORA_RANK:] = 0.0
+    qo_indptr = torch.tensor([0, q_len], device="cuda", dtype=torch.int32)
+    kv_indptr = torch.tensor([0, _KV_LEN], device="cuda", dtype=torch.int32)
+    kv_indices = torch.arange(_KV_LEN, device="cuda", dtype=torch.int32)
+    last_pages = torch.ones(1, device="cuda", dtype=torch.int32)
+    scale = torch.ones(1, device="cuda", dtype=torch.float32)
+    return (
+        query.to(dtypes.fp8),
+        cache.to(dtypes.fp8),
+        qo_indptr,
+        kv_indptr,
+        kv_indices,
+        last_pages,
+        scale,
+    )
+
+
+def _reference(query, cache, *, cp_world_size=1):
+    query = query.float()
+    cache = cache[:, 0].float()
+    outputs = [[], [], []]
+    rank_lses = []
+    for rank in range(cp_world_size):
+        local_cache = cache[rank::cp_world_size]
+        query_outputs = [[], [], []]
+        query_lses = []
+        for query_index in range(query.shape[0]):
+            visible_tokens = (
+                cache.shape[0] - query.shape[0] + query_index - rank
+            ) // cp_world_size + 1
+            for variant, p_scale in enumerate((None, 1.0, _FP8_MAX)):
+                output, lse = ref_masked_attention(
+                    query[query_index : query_index + 1],
+                    local_cache,
+                    local_cache[..., :_KV_LORA_RANK],
+                    _SOFTMAX_SCALE,
+                    torch.float32,
+                    causal_diagonal=visible_tokens - 1,
+                    fp8_p_scale=p_scale,
+                )
+                query_outputs[variant].append(output)
+                if variant == 0:
+                    query_lses.append(lse.transpose(0, 1))
+
+        for variant in range(3):
+            outputs[variant].append(torch.cat(query_outputs[variant]).flatten(0, 1))
+        rank_lses.append(torch.cat(query_lses).flatten())
+    rank_lses = torch.stack(rank_lses)
+    weights = torch.softmax(rank_lses, dim=0).unsqueeze(-1)
+    merged = tuple((torch.stack(values) * weights).sum(dim=0) for values in outputs)
+    return (*merged, torch.logsumexp(rank_lses, dim=0))
+
+
+def _run_aiter_rank(case, *, persistent, return_lse, cp_world_size, cp_rank):
+    query, cache, qo_indptr, kv_indptr, kv_indices, last_pages, scale = case
+    global_kv_indptr = kv_indptr if cp_world_size > 1 else None
+    if cp_world_size > 1:
+        kv_indices = kv_indices[cp_rank::cp_world_size].contiguous()
+        kv_indptr = torch.tensor(
+            [0, kv_indices.numel()], device=query.device, dtype=torch.int32
+        )
+    q_len, nhead = query.shape[:2]
+    output = torch.full(
+        (q_len, nhead, _KV_LORA_RANK),
+        float("nan"),
+        device=query.device,
+        dtype=torch.bfloat16,
+    )
+    metadata = {}
+    if persistent:
+        metadata = _make_mla_metadata(
+            qo_indptr,
+            kv_indptr,
+            last_pages,
+            nhead,
+            1,
+            query.dtype,
+            cache.dtype,
+            _PAGE_SIZE,
+            q_len,
+            q_len,
+            1,
+            is_cp_round_robin=cp_world_size > 1,
+        )
+    _, lse = aiter.mla.mla_decode_fwd(
+        query,
+        cache,
+        output,
+        qo_indptr,
+        kv_indptr,
+        kv_indices,
+        last_pages,
+        q_len,
+        _PAGE_SIZE,
+        1,
+        _SOFTMAX_SCALE,
+        q_scale=scale,
+        kv_scale=scale,
+        num_kv_splits=1,
+        return_lse=return_lse,
+        causal=True,
+        g_kv_indptr=global_kv_indptr,
+        cp_world_size=cp_world_size,
+        cp_rank=cp_rank,
+        **metadata,
+    )
+    torch.cuda.synchronize()
+    return output.flatten(0, 1).float(), (
+        lse.flatten().float() if lse is not None else None
+    )
+
+
+def _run_aiter(case, *, persistent, return_lse, cp_world_size):
+    results = [
+        _run_aiter_rank(
+            case,
+            persistent=persistent,
+            return_lse=return_lse,
+            cp_world_size=cp_world_size,
+            cp_rank=rank,
+        )
+        for rank in range(cp_world_size)
+    ]
+    if cp_world_size == 1:
+        return results[0]
+    rank_lses = torch.stack([result[1] for result in results])
+    lse = torch.logsumexp(rank_lses, dim=0)
+    weights = torch.exp(rank_lses - lse).unsqueeze(-1)
+    output = (torch.stack([result[0] for result in results]) * weights).sum(dim=0)
+    return output, lse
+
+
+def _max_abs_error(actual, expected):
+    return (actual - expected).abs().amax().item()
+
+
+def test_mla_fp8_softmax_underflow(
+    nhead=_HEADS,
+    q_len=1,
+    persistent=False,
+    return_lse=False,
+    cp_world_size=1,
+):
+    gfx = get_gfx()
+    if gfx != "gfx950":
+        print(f"Skipping: requires gfx950, got {gfx}")
+        return
+    if cp_world_size > 1:
+        persistent = True
+        return_lse = True
+    run_args = {
+        "persistent": persistent,
+        "return_lse": return_lse,
+        "cp_world_size": cp_world_size,
+    }
+    print(
+        f"Case: {nhead=}, {q_len=}, {persistent=}, {return_lse=}, {cp_world_size=}",
+        flush=True,
+    )
+    for long_tail in (False, True):
+        case = _make_case(long_tail=long_tail, nhead=nhead, q_len=q_len)
+        output, lse = _run_aiter(case, **run_args)
+        fp32, unscaled, scaled, expected_lse = _reference(
+            case[0], case[1], cp_world_size=cp_world_size
+        )
+        fp32_error = _max_abs_error(output, fp32)
+        unscaled_error = _max_abs_error(output, unscaled)
+        scaled_error = _max_abs_error(output, scaled)
+        print(
+            f"FP8 MLA softmax: {long_tail=}, out={output.mean().item():.6f}, "
+            f"{fp32_error=:.6f}, {unscaled_error=:.6f}, {scaled_error=:.6f}"
+        )
+        assert fp32_error < 0.03, f"Softmax numerator mass mismatch: {fp32_error=:g}"
+        if return_lse:
+            lse_error = _max_abs_error(lse, expected_lse)
+            print(f"LSE error: {lse_error=:.6f}")
+            assert lse_error < 0.03, f"LSE mismatch: {lse_error=:g}"
+        if long_tail:
+            assert _max_abs_error(scaled, fp32) < 0.03
+            assert _max_abs_error(unscaled, fp32) > 0.1
 
 
 parser = argparse.ArgumentParser(
@@ -1742,7 +2286,7 @@ parser.add_argument(
     type=dtypes.str2tuple,
     nargs="*",
     const=None,
-    default=[(16, 1), (16, 2), (16, 4), (48, 1), (128, 2)],
+    default=[(16, 1), (16, 2), (16, 4), (48, 1), (64, 1), (128, 2)],
     help="""Number of heads.
     e.g.: -n 16,1""",
 )
@@ -1769,10 +2313,20 @@ parser.add_argument(
     --varlen # True""",
 )
 parser.add_argument(
+    "-mm",
+    "--metadata_mode",
+    type=str,
+    choices=list(MLA_METADATA_MODES),
+    default=None,
+    help="""get_mla_metadata_v1 planner: fast (v1_2), v1_0 or v1_1.
+    Default: v1_0 with -nps, else fast.
+    e.g.: -mm v1_1""",
+)
+parser.add_argument(
     "-pl",
     "--paged_layout",
     type=str,
-    choices=["LEGACY", "3BUFFER"],
+    choices=["LEGACY", "3BUFFER", "DS32_OPUS"],
     default="LEGACY",
     help="""kv paged layout for persistent mode.
         LEGACY: kv buffer is common buffer with nope and rope parts.
@@ -1783,9 +2337,9 @@ parser.add_argument(
     "-sd",
     "--scale_dim",
     type=int,
-    default=4,
+    default=16,
     help="""scale dim.
-    e.g.: -sd 4""",
+    e.g.: -sd 16""",
 )
 parser.add_argument(
     "-lse",
@@ -1794,35 +2348,120 @@ parser.add_argument(
     help="""return lse. Default: False.
     --lse # True""",
 )
+parser.add_argument(
+    "--causal",
+    action=argparse.BooleanOptionalAction,
+    default=True,
+    help="""apply the causal mask across the decode_qlen query tokens. Default: True.
+    Only matters for decode_qlen > 1; --no-causal needs a non-masked (msk0)
+    kernel, which today exists for gfx950 bf16/bf16 persistent only.
+    e.g.: --no-causal""",
+)
+parser.add_argument(
+    "-pad",
+    "--pad_batches",
+    type=int,
+    nargs="*",
+    default=[0],
+    help="""trailing CUDA-graph padding rows (no queries, no KV) per batch.
+    Non-zero runs the planner with uni_seqlen_qo=-1. Default: 0.
+    e.g.: -pad 0 1""",
+)
+parser.add_argument(
+    "--softmax-underflow",
+    action="store_true",
+    help="Run gfx950 FP8 persistent/LSE/CP uniform/long-tail checks (KV=2048, split=1).",
+)
+parser.add_argument(
+    "--cp-world-size",
+    type=int,
+    choices=[1, 2],
+    default=1,
+    help="CP size for --softmax-underflow; CP=2 requires -n 16,4 or 32,4 and -lse.",
+)
 
-args = parser.parse_args()
-for nhead, decode_qlen in args.nhead:
-    df = []
-    for dtype, kvtype, ctx_len, batch_size, max_split_per_batch in itertools.product(
-        args.dtype, args.kv_dtype, args.ctxLen, args.batchSize, args.max_split_per_batch
-    ):
-        if check_support(dtype, kvtype, nhead):
-            ret = test_mla(
-                ctx_len,
-                batch_size,
-                nhead,
-                args.kv_lora_rank,
-                args.qk_nope_head_dim,
-                args.qk_rope_head_dim,
-                args.v_head_dim,
-                dtype,
-                kvtype,
-                args.block_size,
-                varlen=args.varlen,
-                decode_qlen=decode_qlen,
-                max_split_per_batch=max_split_per_batch,
-                non_persistent_mode=args.non_persistent_mode,
-                paged_layout=args.paged_layout,
-                scale_dim=args.scale_dim,
+
+def main():
+    args = parser.parse_args()
+    if args.softmax_underflow:
+        if not args.nhead or any(
+            (nhead, q_len) not in ((16, 1), (16, 4), (64, 1), (32, 4), (8, 4))
+            for nhead, q_len in args.nhead
+        ):
+            parser.error("For underflow, specify a supported head/query pair with -n")
+        if args.non_persistent_mode:
+            parser.error("Use test_mla.py for non-persistent underflow checks")
+        if args.cp_world_size > 1 and (
+            not args.return_lse
+            or any(nhead not in (16, 32) or q_len != 4 for nhead, q_len in args.nhead)
+        ):
+            parser.error("CP underflow requires -n 16,4 and/or 32,4 with -lse")
+        for nhead, q_len in args.nhead:
+            test_mla_fp8_softmax_underflow(
+                nhead=nhead,
+                q_len=q_len,
+                persistent=True,
                 return_lse=args.return_lse,
+                cp_world_size=args.cp_world_size,
             )
-            df.append(ret)
-    df = pd.DataFrame(df)
-    # df.to_csv(f"mla_nhead{nhead}decode_qlen{decode_qlen}.csv")
-    df_md = df.to_markdown(index=False)
-    aiter.logger.info("mla_persistent summary (markdown):\n%s", df_md)
+        return
+    if args.cp_world_size != 1:
+        parser.error("--cp-world-size is only supported with --softmax-underflow")
+    for nhead, decode_qlen in args.nhead:
+        df = []
+        for (
+            dtype,
+            kvtype,
+            ctx_len,
+            batch_size,
+            max_split_per_batch,
+            pad_batches,
+        ) in itertools.product(
+            args.dtype,
+            args.kv_dtype,
+            args.ctxLen,
+            args.batchSize,
+            args.max_split_per_batch,
+            args.pad_batches,
+        ):
+            if check_support(dtype, kvtype, nhead) and pad_batches < batch_size:
+                ret = test_mla(
+                    ctx_len,
+                    batch_size,
+                    nhead,
+                    args.kv_lora_rank,
+                    args.qk_nope_head_dim,
+                    args.qk_rope_head_dim,
+                    args.v_head_dim,
+                    dtype,
+                    kvtype,
+                    args.block_size,
+                    varlen=args.varlen,
+                    decode_qlen=decode_qlen,
+                    max_split_per_batch=max_split_per_batch,
+                    non_persistent_mode=args.non_persistent_mode,
+                    paged_layout=args.paged_layout,
+                    scale_dim=args.scale_dim,
+                    return_lse=args.return_lse,
+                    causal=args.causal,
+                    metadata_mode=args.metadata_mode
+                    or ("v1_0" if args.non_persistent_mode else "fast"),
+                    pad_batches=pad_batches,
+                )
+                df.append(ret)
+        df = pd.DataFrame(df)
+        df_md = df.to_markdown(index=False)
+        aiter.logger.info("mla_persistent summary (markdown):\n%s", df_md)
+    check_fold_seqlen_indptr_cuda_graph_capture()
+    aiter.logger.info("_fold_seqlen_indptr cuda-graph capture: passed")
+    test_mla_v1_0_kv_tail()
+    aiter.logger.info("v1_0 KV tail end-to-end: passed")
+    if get_gfx() == "gfx950":
+        check_fp8_gqa16_multi_tile_batch(1)
+        check_fp8_gqa16_multi_tile_batch(1, return_lse=True)
+        aiter.logger.info("fp8 gqa16 qlen 1 multi-tile batch: passed")
+    return df if args.nhead else None
+
+
+if __name__ == "__main__":
+    df = main()

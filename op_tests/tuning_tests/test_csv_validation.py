@@ -7,8 +7,13 @@ Catches: duplicates, invalid times, high errRatio, git merge conflicts,
 missing untuned files.
 """
 
+import csv
+import math
 import os
+import re
 import unittest
+from typing import Any, ClassVar
+
 import pandas as pd
 
 AITER_ROOT = os.path.dirname(
@@ -18,13 +23,18 @@ CONFIGS_DIR = os.path.join(AITER_ROOT, "aiter", "configs")
 
 
 class TestCSVValidation(unittest.TestCase):
-
-    TUNED_CSVS = {
+    TUNED_CSVS: ClassVar[dict[str, Any]] = {
         "a8w8": "a8w8_tuned_gemm.csv",
         "a8w8_bpreshuffle": "a8w8_bpreshuffle_tuned_gemm.csv",
         "a8w8_blockscale": "a8w8_blockscale_tuned_gemm.csv",
         "a8w8_blockscale_bpreshuffle": "a8w8_blockscale_bpreshuffle_tuned_gemm.csv",
+        "a8w8_blockscale_mxscale_bpreshuffle": (
+            "a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv"
+        ),
         "a4w4_blockscale": "a4w4_blockscale_tuned_gemm.csv",
+        "a6w6_blockscale": "a6w6_blockscale_tuned_gemm.csv",
+        "a6w4_asm": "a6w4_asm_tuned_gemm.csv",
+        "a4w6_asm": "a4w6_asm_tuned_gemm.csv",
         "a8w8_batched": "a8w8_tuned_batched_gemm.csv",
         "bf16": "bf16_tuned_gemm.csv",
         "bf16_batched": "bf16_tuned_batched_gemm.csv",
@@ -41,6 +51,7 @@ class TestCSVValidation(unittest.TestCase):
 
     def _get_key_cols(self, df):
         candidates = [
+            "gfx",
             "cu_num",
             "M",
             "N",
@@ -66,6 +77,30 @@ class TestCSVValidation(unittest.TestCase):
             f"{name}: {len(dupes)} duplicate rows (first 10):\n{dupes.head(10)}",
         )
 
+    def _check_gemm_bandwidth_gbps(self, name, bpes):
+        df = self._load_csv(name)
+        lhs_bpe, rhs_bpe, out_bpe = bpes
+        expected = (
+            (
+                df["M"] * df["K"] * lhs_bpe
+                + df["N"] * df["K"] * rhs_bpe
+                + df["M"] * df["N"] * out_bpe
+            )
+            / (df["us"] * 1e-6)
+            / 1e9
+        )
+        error = (df["bw"] - expected.round(2)).abs()
+        self.assertFalse(
+            error.isna().any(),
+            f"{name}: bw validation contains missing values",
+        )
+        self.assertLessEqual(
+            float(error.max()),
+            0.02,
+            f"{name}: bw must be stored in GB/s; largest error:\n"
+            f"{df.loc[error.idxmax()]}",
+        )
+
     def test_a8w8_no_duplicates(self):
         self._check_no_duplicates("a8w8", extra_keys=["q_dtype_w"])
 
@@ -80,8 +115,29 @@ class TestCSVValidation(unittest.TestCase):
     def test_a8w8_blockscale_bpreshuffle_no_duplicates(self):
         self._check_no_duplicates("a8w8_blockscale_bpreshuffle", extra_keys=["libtype"])
 
+    def test_a8w8_blockscale_mxscale_bpreshuffle_no_duplicates(self):
+        # One row per shape and block: kernelId names the backend (bmm or mxfp8
+        # on gfx950), not a second contract.
+        self._check_no_duplicates(
+            "a8w8_blockscale_mxscale_bpreshuffle", extra_keys=["w_scale_block"]
+        )
+
     def test_a4w4_blockscale_no_duplicates(self):
         self._check_no_duplicates("a4w4_blockscale")
+
+    def test_a6w6_blockscale_no_duplicates(self):
+        self._check_no_duplicates("a6w6_blockscale")
+
+    def test_a6w4_asm_no_duplicates(self):
+        self._check_no_duplicates("a6w4_asm")
+
+    def test_a4w6_asm_no_duplicates(self):
+        self._check_no_duplicates("a4w6_asm")
+
+    def test_mxfp_gemm_bandwidth_is_gbps(self):
+        self._check_gemm_bandwidth_gbps("a6w6_blockscale", (0.75, 0.75, 2.0))
+        self._check_gemm_bandwidth_gbps("a6w4_asm", (0.75, 0.5, 2.0))
+        self._check_gemm_bandwidth_gbps("a4w6_asm", (0.5, 0.75, 2.0))
 
     def test_a8w8_batched_no_duplicates(self):
         self._check_no_duplicates("a8w8_batched")
@@ -117,17 +173,66 @@ class TestCSVValidation(unittest.TestCase):
             ],
         )
 
-    def test_no_git_conflict_markers(self):
-        for name, fname in self.TUNED_CSVS.items():
-            with self.subTest(csv=name):
-                path = os.path.join(CONFIGS_DIR, fname)
-                if not os.path.exists(path):
+    def test_flydsl_stage2_sort_block_matches_fmoe_config(self):
+        """Stage2 must consume the same sorting layout emitted by stage1."""
+        tile_pattern = re.compile(r"_t([0-9]+)x[0-9]+x[0-9]+")
+        sort_block_pattern = re.compile(r"_sbm([0-9]+)(?:_|$)")
+        mismatches = []
+
+        for root, _, files in os.walk(CONFIGS_DIR):
+            for filename in files:
+                if "tuned_fmoe" not in filename or not filename.endswith(".csv"):
                     continue
-                with open(path, "r") as f:
-                    content = f.read()
+                path = os.path.join(root, filename)
+                df = pd.read_csv(path)
+                if "block_m" not in df.columns or "kernelName2" not in df.columns:
+                    continue
+                for index, row in df.iterrows():
+                    kernel_name = str(row["kernelName2"])
+                    if not kernel_name.startswith("flydsl_moe2_"):
+                        continue
+                    tile_match = tile_pattern.search(kernel_name)
+                    if tile_match is None:
+                        continue
+                    sort_block_match = sort_block_pattern.search(kernel_name)
+                    sort_block_m = int(
+                        sort_block_match.group(1)
+                        if sort_block_match is not None
+                        else tile_match.group(1)
+                    )
+                    block_m = int(row["block_m"])
+                    if sort_block_m != block_m:
+                        relative_path = os.path.relpath(path, AITER_ROOT)
+                        mismatches.append(
+                            f"{relative_path}:{index + 2}: block_m={block_m}, "
+                            f"sort_block_m={sort_block_m}, kernelName2={kernel_name}"
+                        )
+
+        self.assertFalse(
+            mismatches,
+            "FlyDSL stage2 sorting layout mismatches:\n" + "\n".join(mismatches),
+        )
+
+    def _iter_all_config_csvs(self, *, tuned_only: bool = False):
+        for root, _, files in os.walk(CONFIGS_DIR):
+            for filename in sorted(files):
+                if not filename.endswith(".csv"):
+                    continue
+                if tuned_only and "untuned" in filename:
+                    continue
+                yield os.path.join(root, filename)
+
+    def test_no_git_conflict_markers(self):
+        """Scan every CSV under aiter/configs/ (including model_configs/)."""
+        for path in self._iter_all_config_csvs():
+            rel = os.path.relpath(path, AITER_ROOT)
+            with self.subTest(csv=rel), open(
+                path, encoding="utf-8", errors="replace"
+            ) as f:
+                content = f.read()
                 for marker in ["<<<<<<<", "=======", ">>>>>>>"]:
                     self.assertNotIn(
-                        marker, content, f"{name}: git conflict marker '{marker}' found"
+                        marker, content, f"{rel}: git conflict marker '{marker}' found"
                     )
 
     def test_no_invalid_times(self):
@@ -143,21 +248,36 @@ class TestCSVValidation(unittest.TestCase):
                 )
 
     def test_error_ratios_within_bounds(self):
-        for name in self.TUNED_CSVS:
-            with self.subTest(csv=name):
-                df = self._load_csv(name)
-                if "errRatio" not in df.columns:
+        """Ensure errRatio <= 0.2 across all tuned CSVs including model_configs/."""
+        for path in self._iter_all_config_csvs(tuned_only=True):
+            rel = os.path.relpath(path, AITER_ROOT)
+            with self.subTest(csv=rel), open(path, encoding="utf-8", newline="") as f:
+                reader = csv.DictReader(f)
+                if not reader.fieldnames:
                     continue
-                err_col = df["errRatio"]
-                if err_col.dtype == object:
-                    err_col = err_col.str.rstrip("%").astype(float) / 100.0
-                else:
-                    err_col = pd.to_numeric(err_col, errors="coerce")
-                high = df[err_col > 0.2]
+                err_col = next(
+                    (c for c in reader.fieldnames if c.strip() == "errRatio"), None
+                )
+                if err_col is None:
+                    continue
+                high = []
+                for lineno, row in enumerate(reader, start=2):
+                    raw = (row.get(err_col) or "").strip()
+                    if not raw:
+                        continue
+                    try:
+                        val = (
+                            float(raw[:-1]) / 100.0 if raw.endswith("%") else float(raw)
+                        )
+                    except ValueError:
+                        continue
+                    if val > 0.2:
+                        high.append((lineno, raw))
                 self.assertEqual(
-                    len(high),
-                    0,
-                    f"{name}: {len(high)} rows with errRatio > 0.2:\n{high.head(5)}",
+                    high,
+                    [],
+                    f"{rel}: {len(high)} rows with errRatio > 0.2 (first 5): "
+                    f"{high[:5]}",
                 )
 
     def test_untuned_csvs_exist(self):
@@ -165,6 +285,9 @@ class TestCSVValidation(unittest.TestCase):
             "a8w8_untuned_gemm.csv",
             "a8w8_bpreshuffle_untuned_gemm.csv",
             "a8w8_blockscale_untuned_gemm.csv",
+            "a6w6_blockscale_untuned_gemm.csv",
+            "a6w4_asm_untuned_gemm.csv",
+            "a4w6_asm_untuned_gemm.csv",
             "a8w8_untuned_batched_gemm.csv",
             "bf16_untuned_batched_gemm.csv",
             "untuned_fmoe.csv",
@@ -173,6 +296,61 @@ class TestCSVValidation(unittest.TestCase):
             with self.subTest(file=f):
                 path = os.path.join(CONFIGS_DIR, f)
                 self.assertTrue(os.path.exists(path), f"Missing: {f}")
+
+    def test_all_csvs_parseable_with_consistent_columns(self):
+        """Every config CSV must have a unique header and consistent column counts."""
+        for path in self._iter_all_config_csvs():
+            rel = os.path.relpath(path, AITER_ROOT)
+            with self.subTest(csv=rel), open(path, encoding="utf-8", newline="") as f:
+                reader = csv.reader(f)
+                header = next(reader, None)
+                self.assertIsNotNone(header, f"{rel}: empty CSV file")
+                stripped = [c.strip() for c in header]
+                self.assertEqual(
+                    len(stripped),
+                    len(set(stripped)),
+                    f"{rel}: duplicate header columns: {stripped}",
+                )
+                expected_cols = len(stripped)
+                for lineno, row in enumerate(reader, start=2):
+                    if not row or all(not c.strip() for c in row):
+                        continue
+                    self.assertEqual(
+                        len(row),
+                        expected_cols,
+                        f"{rel}:{lineno}: expected {expected_cols} columns, "
+                        f"got {len(row)}",
+                    )
+
+    def test_all_tuned_csvs_no_nonfinite_us(self):
+        """Catch NaN / inf / -inf latency rows in both top-level and model_configs/."""
+        for path in self._iter_all_config_csvs(tuned_only=True):
+            rel = os.path.relpath(path, AITER_ROOT)
+            with self.subTest(csv=rel), open(path, encoding="utf-8", newline="") as f:
+                reader = csv.DictReader(f)
+                if not reader.fieldnames:
+                    continue
+                us_col = next((c for c in reader.fieldnames if c.strip() == "us"), None)
+                if us_col is None:
+                    continue
+                bad_rows = []
+                for lineno, row in enumerate(reader, start=2):
+                    raw = (row.get(us_col) or "").strip()
+                    if not raw:
+                        continue
+                    try:
+                        val = float(raw)
+                    except ValueError:
+                        bad_rows.append((lineno, raw))
+                        continue
+                    if math.isnan(val) or math.isinf(val):
+                        bad_rows.append((lineno, raw))
+                self.assertEqual(
+                    bad_rows,
+                    [],
+                    f"{rel}: non-finite or unparseable us values (first 5): "
+                    f"{bad_rows[:5]}",
+                )
 
 
 if __name__ == "__main__":

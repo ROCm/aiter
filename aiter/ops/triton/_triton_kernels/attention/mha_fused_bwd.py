@@ -2,16 +2,16 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import functools
-import json
+
 import triton
 import triton.language as tl
 
-
-from aiter.ops.triton.utils._triton import arch_info
-from aiter.ops.triton.utils.core import AITER_TRITON_CONFIGS_PATH
-from aiter.ops.triton.utils._triton.pid_preprocessing import remap_xcd
-from aiter.ops.triton.utils._triton.mha_kernel_utils import _compute_fp8_scaling_factors
+from aiter.ops.triton._triton_kernels.common.mha_kernel_utils import (
+    _compute_fp8_scaling_factors,
+)
+from aiter.ops.triton._triton_kernels.common.pid_preprocessing import remap_xcd
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
+from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 
 # This function computes delta given output Out and gradient DO
 # Here is the I/O shape:
@@ -25,6 +25,7 @@ _bwd_preprocess_repr = make_kernel_repr(
         "BLOCK_D_MODEL",
         "IS_VARLEN",
         "IS_FP8",
+        "USE_INT64_STRIDES",
     ],
 )
 
@@ -32,19 +33,19 @@ _bwd_preprocess_repr = make_kernel_repr(
 @triton.jit(repr=_bwd_preprocess_repr)
 def _bwd_preprocess(
     o_ptr,
-    do_ptr,  # noqa: E741
+    do_ptr,
     delta_ptr,
-    stride_o_b,
-    stride_o_h,
-    stride_o_m,
+    stride_o_b_in,
+    stride_o_h_in,
+    stride_o_m_in,
     stride_o_k,
-    stride_do_b,
-    stride_do_h,
-    stride_do_m,
+    stride_do_b_in,
+    stride_do_h_in,
+    stride_do_m_in,
     stride_do_k,
-    stride_delta_b,
-    stride_delta_h,
-    stride_delta_m,
+    stride_delta_b_in,
+    stride_delta_h_in,
+    stride_delta_m_in,
     stride_descale_do_z,
     cu_seqlens_q,
     max_seqlen_q,
@@ -54,7 +55,29 @@ def _bwd_preprocess(
     BLOCK_D_MODEL_POW2: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     IS_FP8: tl.constexpr,
+    USE_INT64_STRIDES: tl.constexpr,
 ):
+    if USE_INT64_STRIDES:
+        stride_o_b = tl.cast(stride_o_b_in, tl.int64)
+        stride_o_h = tl.cast(stride_o_h_in, tl.int64)
+        stride_o_m = tl.cast(stride_o_m_in, tl.int64)
+        stride_do_b = tl.cast(stride_do_b_in, tl.int64)
+        stride_do_h = tl.cast(stride_do_h_in, tl.int64)
+        stride_do_m = tl.cast(stride_do_m_in, tl.int64)
+        stride_delta_b = tl.cast(stride_delta_b_in, tl.int64)
+        stride_delta_h = tl.cast(stride_delta_h_in, tl.int64)
+        stride_delta_m = tl.cast(stride_delta_m_in, tl.int64)
+    else:
+        stride_o_b = stride_o_b_in
+        stride_o_h = stride_o_h_in
+        stride_o_m = stride_o_m_in
+        stride_do_b = stride_do_b_in
+        stride_do_h = stride_do_h_in
+        stride_do_m = stride_do_m_in
+        stride_delta_b = stride_delta_b_in
+        stride_delta_h = stride_delta_h_in
+        stride_delta_m = stride_delta_m_in
+
     pid_m = tl.program_id(0)  # seqlen
     bid = tl.program_id(1)  # batch
     hid = tl.program_id(2)  # head
@@ -276,7 +299,7 @@ def _bwd_dkdvdq_inner(
                     * descale_do
                 )
             else:
-                dv += tl.dot(pT_dropout.to(do.type.element_ty), do)
+                dv = tl.dot(pT_dropout.to(do.type.element_ty), do, acc=dv)
         else:
             if IS_FP8:
                 scale_pT, descale_pT = _compute_fp8_scaling_factors(pT, FP8_MAX)
@@ -286,7 +309,7 @@ def _bwd_dkdvdq_inner(
                     * descale_do
                 )
             else:
-                dv += tl.dot(pT.to(do.type.element_ty), do)
+                dv = tl.dot(pT.to(do.type.element_ty), do, acc=dv)
 
         # Load delta
         Di = tl.load(D + offs_m * stride_deltam, mask=mask_m)
@@ -312,7 +335,7 @@ def _bwd_dkdvdq_inner(
                 * descale_q
             )
         else:
-            dk += tl.dot(dsT.to(qT.type.element_ty), tl.trans(qT))
+            dk = tl.dot(dsT.to(qT.type.element_ty), tl.trans(qT), acc=dk)
 
         # We can compute the dq_partial here and do a atomic add to the correct memory location
         # NOTE: Possible problems with the atomic add: contention, is inside a loop which has achieved bad perf before
@@ -671,7 +694,7 @@ def _bwd_kernel_dkdvdq_causal(
         dropout_p,
         philox_seed,
         batch_philox_offset,
-        dropout_offset,  #
+        dropout_offset,
         seqlen_q,
         seqlen_k,  # max sequence length for q and k
         start_n,
@@ -718,7 +741,7 @@ def _bwd_kernel_dkdvdq_causal(
         dropout_p,
         philox_seed,
         batch_philox_offset,
-        dropout_offset,  #
+        dropout_offset,
         seqlen_q,
         seqlen_k,  # max sequence length for q and k
         start_n,
@@ -1062,12 +1085,6 @@ def _bwd_kernel_dkdvdq_noncausal(
 
 @functools.lru_cache(maxsize=1024)
 def _get_config():
-    if not hasattr(_get_config, "_config_dict"):
-        dev = arch_info.get_arch()
-        _get_config._config_dict = {}
-        fpath = f"{AITER_TRITON_CONFIGS_PATH}/{dev}-MHA-DEFAULT.json"
-        with open(fpath, "r") as file:
-            config = json.load(file)
-        _get_config._config_dict = config
-
-    return _get_config._config_dict["bkwd_fused"]
+    cfg_dir = resolve_config_dir("attention", "MHA", backend="triton")
+    config = load_config_json(f"{cfg_dir}/DEFAULT.json")
+    return config["bkwd_fused"]
