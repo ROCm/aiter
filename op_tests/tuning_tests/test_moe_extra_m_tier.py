@@ -157,6 +157,13 @@ class ExtraMTierTest(unittest.TestCase):
             tuned.clear_cache()
             self.assertEqual(tiers, tuned._shape_tiers())
         self.assertIn((3584, 384, 896, 16), tiers)
+        # An empty AITER_CONFIG_FMOE leaves the default path empty: skipped, as the
+        # merge skips it; the model tables still give their tiers.
+        with mock.patch.dict(os.environ, {"AITER_CONFIG_FMOE": ""}), mock.patch(
+            "aiter.jit.core.AITER_CONFIG_FMOE", ""
+        ):
+            tuned.clear_cache()
+            self.assertIn((3584, 384, 896, 16), tuned._shape_tiers())
         # A user's legacy table (AITER_CONFIG_FMOE) has no tiers.
         with mock.patch.dict(os.environ, {"AITER_CONFIG_FMOE": "user.csv"}):
             tuned.clear_cache()

@@ -234,6 +234,8 @@ def _default_table():
         return {}, {}
     keys = {}
     for path in [AITER_CONFIG_FMOE, *model_config_files("tuned_fmoe")]:
+        if not path or not os.path.isfile(path):
+            continue  # as the merge skips it
         with open(path, newline="") as f:
             for row in csv.DictReader(f):
                 token = int(float(row["token"]))
