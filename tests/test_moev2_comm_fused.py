@@ -401,18 +401,24 @@ def test_claims_test_the_a8w4_claim_at_the_padded_count(monkeypatch):
 
 
 def test_claims_need_a_comm_fused_row_with_the_runtime_s_runner(monkeypatch):
-    monkeypatch.setattr(comm_fused.a8w4, "claims", lambda op: True)
+    monkeypatch.setattr(
+        comm_fused.a8w4, "claims", lambda op, stage2_override=False: True
+    )
     asked = _comm_rows_match(monkeypatch, cells=None)
     runtime = CommFusedMoeRuntime(runners=_runners([]))
     assert not comm_fused.claims(_runtime_call(runtime, _moe_args(3)))
     assert asked == [(4, 4)]
-    monkeypatch.setattr(comm_fused.a8w4, "claims", lambda op: False)
+    monkeypatch.setattr(
+        comm_fused.a8w4, "claims", lambda op, stage2_override=False: False
+    )
     assert not comm_fused.claims(_runtime_call(runtime, _moe_args(3)))
     assert asked == [(4, 4)]  # the a8w4 claim first
 
 
 def test_a_call_without_its_comm_fused_row_runs_on_legacy(monkeypatch):
-    monkeypatch.setattr(comm_fused.a8w4, "claims", lambda op: True)
+    monkeypatch.setattr(
+        comm_fused.a8w4, "claims", lambda op, stage2_override=False: True
+    )
     fake = _FakeLocal()
     monkeypatch.setattr(comm_fused.a8w4, "LOCAL", fake)
     _comm_rows_match(monkeypatch, cells=None)
@@ -432,7 +438,9 @@ def test_the_hook_hands_calls_back_while_legacys_variables_are_set(monkeypatch, 
 
     # caplog listens on the root logger; aiter's logger does not propagate.
     monkeypatch.setattr(logging.getLogger("aiter"), "propagate", True)
-    monkeypatch.setattr(comm_fused.a8w4, "claims", lambda op: True)
+    monkeypatch.setattr(
+        comm_fused.a8w4, "claims", lambda op, stage2_override=False: True
+    )
     asked = _comm_rows_match(monkeypatch)
     monkeypatch.setattr(paths, "active", lambda: (comm_fused.PATH,))
     monkeypatch.setattr(paths, "_warned_legacy_tables", set())
@@ -477,7 +485,9 @@ def test_the_hook_hands_calls_back_while_legacys_variables_are_set(monkeypatch, 
 
 
 def test_a_runner_set_without_a_shape_is_not_claimed(monkeypatch):
-    monkeypatch.setattr(comm_fused.a8w4, "claims", lambda op: True)
+    monkeypatch.setattr(
+        comm_fused.a8w4, "claims", lambda op, stage2_override=False: True
+    )
     monkeypatch.setattr(
         comm_fused, "_local_problem", lambda op: pytest.fail("not looked up")
     )
