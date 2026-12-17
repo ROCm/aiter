@@ -1596,7 +1596,19 @@ def check_flydsl_sqrtsoftplus_placement_rejects():
             return "no error"
         except ValueError:
             return "ValueError"
-        except Exception as e:  # noqa: BLE001
+        # What a wrong accept raises before or at launch, recorded as a bad row
+        # so the table still covers every case: a None table read
+        # (AttributeError), a sparse table's data_ptr() or another torch
+        # / HIP error (RuntimeError; c10::Error and AcceleratorError are
+        # subclasses), a bad argument type or shape (TypeError, IndexError,
+        # NotImplementedError). Any other exception stops the test.
+        except (
+            AttributeError,
+            IndexError,
+            NotImplementedError,
+            RuntimeError,
+            TypeError,
+        ) as e:
             return type(e).__name__
 
     rows = []
