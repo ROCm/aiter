@@ -208,117 +208,6 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
         epoch = _uniform(buf_copy_load(state_t, ST_EPOCH, cache_modifier=BYPASS)) + 1
         half = epoch & 1  # the expert counters come in two halves, used on alternate epochs
 
-        # ---- 1. dispatch ---------------------------------------------------------------------------
-        # Wave 0 of workgroups 1..producers takes tokens bid - 1, bid - 1 + producers, ... For each:
-        #   (a) lane k < topk is route k. It takes a place among this rank's routes to its expert from
-        #       the local counter send_cnt, so its slot on the destination is
-        #       local expert * CAP + rank * mtpr + place; it adds 1 to the destination's
-        #       counts[half][local expert][rank] and stores its srcmap / route_w slot there.
-        #   (b) the row is quantized to MXFP8 once and stored once per destination rank (routes to one
-        #       rank share it), into tok_rows[rank * mtpr + token] there.
-        # Then the workgroup waits for its stores; the last producer to finish flags every rank.
-        if (bid >= 1) & (bid <= producers):
-            if wave == 0:
-                for t in range(bid - 1, n_tok, fx.Int32(producers)):
-                    # (a) routes
-                    k_ok = lane < topk
-                    r_idx = t * topk + k_ok.select(lane, 0)
-                    expert = ids_t[r_idx]
-                    valid = k_ok & (expert >= 0) & (expert < E)
-                    expert = valid.select(expert, 0)
-                    dest = expert // epr
-                    local_e = expert - dest * epr
-                    delta = delta_t[dest]
-                    if valid:
-                        place = fx.Int32(comm.atomic_add_agent(addr(send_cnt) + fx.Int64(expert) * 4, fx.Int32(1)))
-                        count_at = ((half * epr + local_e) * npes + rank) * 4
-                        comm.atomic_add_system(addr(counts) + delta + fx.Int64(count_at), fx.Int32(1))
-                        slot = fx.Int64(local_e * CAP + rank * mtpr + place) * 4
-                        comm.store_i32_global(addr(srcmap) + delta + slot, (rank * mtpr + t) | (lane << 24))
-                        comm.store_i32_global(addr(route_w) + delta + slot, wts_t[r_idx].bitcast(fx.Int32))
-
-                    # (b) the row, small_m's layout: segment c, lane l holds values [1024c + 16l, +16), so
-                    #     one store instruction writes 1 KB in a row; neighbouring lanes share a scale.
-                    x_t = ptr_buf_tensor(addr(x) + fx.Int64(t) * (2 * D), fx.Int32, unit_elems=4)
-                    segs, scales = [], []
-                    for c in range_constexpr(SEGS):
-                        vals = []
-                        for h in range_constexpr(2):
-                            bf = buf_copy_load(x_t, c * 128 + lane * 2 + h, unit_elems=4).bitcast(fx.BFloat16)
-                            vals += [bf[i] for i in range_constexpr(8)]
-                        e8m0, words = _mx_quant(vals, pair_lanes=True)
-                        segs.append(Vec.from_elements(words, fx.Int32))
-                        scales.append(e8m0)
-                    # Scale dword w (lane w < SC_DWORDS) = the E8M0 of blocks 4w .. 4w + 3, i.e. of
-                    # segment w // 8, lanes 8 (w % 8) + 0, 2, 4, 6.
-                    scale_dw = fx.Int32(0)
-                    for c in range_constexpr(SEGS):
-                        dw = fx.Int32(0)
-                        for i in range_constexpr(4):
-                            byte = fx.Int32(fx.gpu.shuffle_idx(scales[c], (lane % 8) * 8 + 2 * i, WAVE))
-                            dw = dw | (byte << (8 * i))
-                        scale_dw = (lane // 8 == c).select(dw, scale_dw)
-
-                    dest_or_none = valid.select(dest, -1)
-                    row = fx.Int64(rank * mtpr + t)
-                    for k in range_constexpr(topk):
-                        d_k = _lane(dest_or_none, k)
-                        first = d_k >= 0  # route k is the token's first route to rank d_k
-                        for j in range_constexpr(k):
-                            first = first & (_lane(dest_or_none, j) != d_k)
-                        if first:
-                            peer = fx.Int64(comm.wave_uniform_i64(delta_t[d_k]))
-                            row_t = ptr_buf_tensor(addr(tok_rows) + peer + row * D, fx.Int32, unit_elems=4)
-                            sc_t = ptr_buf_tensor(addr(tok_scales) + peer + row * (D // 32))
-                            for c in range_constexpr(SEGS):
-                                buf_copy_store(row_t, c * WAVE + lane, segs[c], unit_elems=4)
-                            if lane < SC_DWORDS:
-                                sc_t[lane] = scale_dw
-            rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)  # this workgroup's remote stores landed
-            fx.barrier()
-            ktrace.mark("d1_sends_drained")
-            if wave == 0:
-                last = fx.Int32(0)
-                if lane == 0:
-                    comm.fence_system_release()
-                    old = fx.Int32(comm.atomic_add_agent(addr(state) + ST_PRODUCED * 4, fx.Int32(1)))
-                    last = (old + 1 == epoch * producers).select(1, 0)
-                if _lane(last, 0) != 0:
-                    # The last producer: every producer's stores have landed. Lane p flags rank p.
-                    comm.fence_system_acquire()
-                    if lane < npes:
-                        comm.store_i32_system(addr(disp_flag) + delta_t[lane], rank, epoch)
-        ktrace.mark("p1_sent")
-
-        # ---- 2. plan -------------------------------------------------------------------------------
-        # Wave 0 waits for every source rank's flag, reads counts[half][e][s] (lane e: local expert e)
-        # and builds in LDS: rows[e], before[e][s] (rows of e from ranks < s) and incl[e], the M tiles
-        # of experts 0..e. M tiles go by expert: expert e owns [incl[e] - tiles(e), incl[e]).
-        if wave == 0:
-            if lane < npes:
-                comm.spin_until_eq_i32(addr(disp_flag) + fx.Int64(lane) * 4, epoch)
-            comm.invalidate_l1()
-            ktrace.mark("p2a_flags")
-            e_ok = lane < epr
-            e = e_ok.select(lane, 0)
-            total = fx.Int32(0)
-            for s in range_constexpr(npes):
-                if e_ok:
-                    before[e * npes + s] = total
-                total = total + buf_copy_load(counts_t, (half * epr + e) * npes + s, cache_modifier=BYPASS)
-            total = e_ok.select(total, 0)
-            tiles_incl = (total + TILE_M - 1) // TILE_M
-            for off in range_constexpr(6):  # inclusive scan over the lanes
-                prev = fx.Int32(fx.shuffle_up(tiles_incl, 1 << off, WAVE))
-                tiles_incl = tiles_incl + (lane >= (1 << off)).select(prev, 0)
-            rows[lane] = total
-            incl[lane] = e_ok.select(tiles_incl, 1 << 30)
-            if lane == 0:
-                word[0] = _lane(tiles_incl, epr - 1)
-        fx.barrier()
-        num_tiles = _uniform(word[0])
-        ktrace.mark("p2_plan")
-
         def tile_rows(m_tile, a_is_a2, a_rows, route, route_wt):
             """The expert of M tile m_tile; fill the LDS tables a_rows / route / route_wt for its 64 rows.
             (The tables are parameters: an LDS store inside a runtime branch needs them local.)"""
@@ -351,23 +240,119 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
             fx.barrier()
             return e
 
-        # ---- 3. GEMM1 ------------------------------------------------------------------------------
-        # Unit u = (M tile, N tile), num_tiles * N1 of them; workgroup c takes c, c + grid, ...
-        # A unit is 64 rows x (128 gate + 128 up weight rows), K = D; wave w owns 32 gate and the
-        # same 32 up rows. SiLU(gate) * up goes to LDS, then 32-column MXFP8 blocks to a2 / a2s.
-        a2_t = ptr_buf_tensor(a2, fx.Int32, unit_elems=4)
-        a2s_t = ptr_buf_tensor(a2s, fx.Int8)
-        for u in range(bid, num_tiles * N1, fx.Int32(grid)):
-            ktrace.range_push("g1_unit")
-            m_tile = _uniform(u // N1)
-            n_tile = _uniform(u % N1)
-            e = tile_rows(m_tile, False, a_rows, route, route_wt)
-            col0 = n_tile * G1_COLS + wave * 32
-            acc = gemm(
-                stage, addr(tok_rows), addr(tok_scales), a_rows,
-                addr(w1) + fx.Int64(e) * (I * D), addr(w1s) + fx.Int64(e) * (2 * I * D // 32),
-                [col0, col0 + 16, I + col0, I + col0 + 16], k=D, tile_k=TILE_K,
-            )  # fmt: skip
+        def dispatch():
+            # Wave 0 of workgroups 1..producers takes tokens bid - 1, bid - 1 + producers, ... For each:
+            #   (a) lane k < topk is route k. It takes a place among this rank's routes to its expert from
+            #       the local counter send_cnt, so its slot on the destination is
+            #       local expert * CAP + rank * mtpr + place; it adds 1 to the destination's
+            #       counts[half][local expert][rank] and stores its srcmap / route_w slot there.
+            #   (b) the row is quantized to MXFP8 once and stored once per destination rank (routes to one
+            #       rank share it), into tok_rows[rank * mtpr + token] there.
+            # Then the workgroup waits for its stores; the last producer to finish flags every rank.
+            if (bid >= 1) & (bid <= producers):
+                if wave == 0:
+                    for t in range(bid - 1, n_tok, fx.Int32(producers)):
+                        # (a) routes
+                        k_ok = lane < topk
+                        r_idx = t * topk + k_ok.select(lane, 0)
+                        expert = ids_t[r_idx]
+                        valid = k_ok & (expert >= 0) & (expert < E)
+                        expert = valid.select(expert, 0)
+                        dest = expert // epr
+                        local_e = expert - dest * epr
+                        delta = delta_t[dest]
+                        if valid:
+                            place = fx.Int32(comm.atomic_add_agent(addr(send_cnt) + fx.Int64(expert) * 4, fx.Int32(1)))
+                            count_at = ((half * epr + local_e) * npes + rank) * 4
+                            comm.atomic_add_system(addr(counts) + delta + fx.Int64(count_at), fx.Int32(1))
+                            slot = fx.Int64(local_e * CAP + rank * mtpr + place) * 4
+                            comm.store_i32_global(addr(srcmap) + delta + slot, (rank * mtpr + t) | (lane << 24))
+                            comm.store_i32_global(addr(route_w) + delta + slot, wts_t[r_idx].bitcast(fx.Int32))
+
+                        # (b) the row, small_m's layout: segment c, lane l holds values [1024c + 16l, +16), so
+                        #     one store instruction writes 1 KB in a row; neighbouring lanes share a scale.
+                        x_t = ptr_buf_tensor(addr(x) + fx.Int64(t) * (2 * D), fx.Int32, unit_elems=4)
+                        segs, scales = [], []
+                        for c in range_constexpr(SEGS):
+                            vals = []
+                            for h in range_constexpr(2):
+                                bf = buf_copy_load(x_t, c * 128 + lane * 2 + h, unit_elems=4).bitcast(fx.BFloat16)
+                                vals += [bf[i] for i in range_constexpr(8)]
+                            e8m0, words = _mx_quant(vals, pair_lanes=True)
+                            segs.append(Vec.from_elements(words, fx.Int32))
+                            scales.append(e8m0)
+                        # Scale dword w (lane w < SC_DWORDS) = the E8M0 of blocks 4w .. 4w + 3, i.e. of
+                        # segment w // 8, lanes 8 (w % 8) + 0, 2, 4, 6.
+                        scale_dw = fx.Int32(0)
+                        for c in range_constexpr(SEGS):
+                            dw = fx.Int32(0)
+                            for i in range_constexpr(4):
+                                byte = fx.Int32(fx.gpu.shuffle_idx(scales[c], (lane % 8) * 8 + 2 * i, WAVE))
+                                dw = dw | (byte << (8 * i))
+                            scale_dw = (lane // 8 == c).select(dw, scale_dw)
+
+                        dest_or_none = valid.select(dest, -1)
+                        row = fx.Int64(rank * mtpr + t)
+                        for k in range_constexpr(topk):
+                            d_k = _lane(dest_or_none, k)
+                            first = d_k >= 0  # route k is the token's first route to rank d_k
+                            for j in range_constexpr(k):
+                                first = first & (_lane(dest_or_none, j) != d_k)
+                            if first:
+                                peer = fx.Int64(comm.wave_uniform_i64(delta_t[d_k]))
+                                row_t = ptr_buf_tensor(addr(tok_rows) + peer + row * D, fx.Int32, unit_elems=4)
+                                sc_t = ptr_buf_tensor(addr(tok_scales) + peer + row * (D // 32))
+                                for c in range_constexpr(SEGS):
+                                    buf_copy_store(row_t, c * WAVE + lane, segs[c], unit_elems=4)
+                                if lane < SC_DWORDS:
+                                    sc_t[lane] = scale_dw
+                rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)  # this workgroup's remote stores landed
+                fx.barrier()
+                ktrace.mark("d1_sends_drained")
+                if wave == 0:
+                    last = fx.Int32(0)
+                    if lane == 0:
+                        comm.fence_system_release()
+                        old = fx.Int32(comm.atomic_add_agent(addr(state) + ST_PRODUCED * 4, fx.Int32(1)))
+                        last = (old + 1 == epoch * producers).select(1, 0)
+                    if _lane(last, 0) != 0:
+                        # The last producer: every producer's stores have landed. Lane p flags rank p.
+                        comm.fence_system_acquire()
+                        if lane < npes:
+                            comm.store_i32_system(addr(disp_flag) + delta_t[lane], rank, epoch)
+            ktrace.mark("p1_sent")
+
+        def plan(rows, incl, before, word):
+            # Wave 0 waits for every source rank's flag, reads counts[half][e][s] (lane e: local expert e)
+            # and builds in LDS: rows[e], before[e][s] (rows of e from ranks < s) and incl[e], the M tiles
+            # of experts 0..e. M tiles go by expert: expert e owns [incl[e] - tiles(e), incl[e]).
+            if wave == 0:
+                if lane < npes:
+                    comm.spin_until_eq_i32(addr(disp_flag) + fx.Int64(lane) * 4, epoch)
+                comm.invalidate_l1()
+                ktrace.mark("p2a_flags")
+                e_ok = lane < epr
+                e = e_ok.select(lane, 0)
+                total = fx.Int32(0)
+                for s in range_constexpr(npes):
+                    if e_ok:
+                        before[e * npes + s] = total
+                    total = total + buf_copy_load(counts_t, (half * epr + e) * npes + s, cache_modifier=BYPASS)
+                total = e_ok.select(total, 0)
+                tiles_incl = (total + TILE_M - 1) // TILE_M
+                for off in range_constexpr(6):  # inclusive scan over the lanes
+                    prev = fx.Int32(fx.shuffle_up(tiles_incl, 1 << off, WAVE))
+                    tiles_incl = tiles_incl + (lane >= (1 << off)).select(prev, 0)
+                rows[lane] = total
+                incl[lane] = e_ok.select(tiles_incl, 1 << 30)
+                if lane == 0:
+                    word[0] = _lane(tiles_incl, epr - 1)
+            fx.barrier()
+            num_tiles = _uniform(word[0])
+            ktrace.mark("p2_plan")
+            return num_tiles
+
+        def store_a2_mxfp8(acc, m_tile, n_tile, a2_t, a2s_t):
             # acc[0..1]: gate rows, acc[2..3]: the same up rows; lane value i = (row 16m + row16,
             # column 16j + 4g + i of the wave's 32)
             for s in range_constexpr(2):
@@ -391,38 +376,8 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                 buf_copy_store(a2_t, (a2_row * I + col) // 16 + h, Vec.from_elements(words[4 * h:4 * h + 4], fx.Int32),
                                unit_elems=4)  # fmt: skip
             a2s_t[a2_row * (I // 32) + col // 32] = e8m0.to(fx.Int8)
-            fx.barrier()
-            ktrace.range_pop()
-        ktrace.mark("p3_g1_done")
 
-        # ---- 4. GEMM1 -> GEMM2: one grid barrier (every a2 row written and visible to every XCD) ----
-        rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
-        fx.barrier()
-        if tid == 0:
-            comm.fence_agent_release()
-            comm.atomic_add_agent(addr(state) + ST_G1_DONE * 4, fx.Int32(1))
-            comm.spin_until_eq_i32(addr(state) + ST_G1_DONE * 4, epoch * grid)
-            comm.fence_agent_acquire()
-        fx.barrier()
-        ktrace.mark("p4_plan_nv")
-
-        # ---- 5. GEMM2 ------------------------------------------------------------------------------
-        # Unit v = (M tile, N tile), num_tiles * N2 of them, round robin as GEMM1. A unit is
-        # 64 rows x 256 hidden columns, K = I, A = the tile's a2 rows; wave w owns 64 columns.
-        # Every row times its route weight goes to LDS, then as bf16 to comb_inp[token * topk + k]
-        # on its source rank.
-        for v in range(bid, num_tiles * N2, fx.Int32(grid)):
-            ktrace.range_push("g2_unit")
-            ktrace.mark("g2_go")
-            m_tile = _uniform(v // N2)
-            n_tile = _uniform(v % N2)
-            e = tile_rows(m_tile, True, a_rows, route, route_wt)
-            col0 = n_tile * G2_COLS + wave * 64
-            acc = gemm(
-                stage, addr(a2), addr(a2s), a_rows,
-                addr(w2) + fx.Int64(e) * (D * I // 2), addr(w2s) + fx.Int64(e) * (D * I // 32),
-                [col0 + 16 * j for j in range_constexpr(4)], k=I, tile_k=TILE_K,
-            )  # fmt: skip
+        def scatter_bf16(acc, n_tile, route, route_wt, comb_inp):
             for j in range_constexpr(4):
                 for m in range_constexpr(TILE_M // 16):
                     r = m * 16 + row16
@@ -444,68 +399,137 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                     col = n_tile * G2_COLS + q * 8
                     dst = addr(comb_inp) + delta_t[src] + (fx.Int64(dst_row) * D + fx.Int64(col)) * 2
                     _store_global_128(dst, bf8.bitcast(fx.Int32))
-            fx.barrier()
-            ktrace.range_pop()
-        ktrace.mark("p5_g2_done")
 
-        # ---- 6. combine ----------------------------------------------------------------------------
-        # Each workgroup takes a ticket once its own remote stores have landed. The last ticket (every
-        # workgroup of this rank is done) flags every rank, then resets this launch's counters and
-        # writes the epoch back. The last `reducers` tickets wait for every rank's flag and sum each
-        # token's top-k rows into out.
-        rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
-        fx.barrier()
-        ktrace.mark("c0_stores_drained")
-        if tid == 0:
-            old = fx.Int32(comm.atomic_add_agent(addr(state) + ST_TICKET * 4, fx.Int32(1)))
-            word[1] = old - (epoch - 1) * grid
-        fx.barrier()
-        ticket = _uniform(word[1])
-        ktrace.mark("c1_ticket", ticket)
-        if ticket == grid - 1:
-            if tid < npes:
-                comm.fence_system_acquire()
-                comm.fence_system_release()
-                comm.store_i32_system(addr(comb_flag) + delta_t[tid], rank, epoch)
-            # Every workgroup of this rank has read the plan and the epoch.
-            for i in range_constexpr((epr * npes + BLOCK - 1) // BLOCK):
-                idx = tid + i * BLOCK
-                if idx < epr * npes:
-                    buf_copy_store(counts_t, half * (epr * npes) + idx, fx.Int32(0), cache_modifier=BYPASS)
-            for i in range_constexpr((E + BLOCK - 1) // BLOCK):
-                idx = tid + i * BLOCK
-                if idx < E:
-                    buf_copy_store(send_cnt_t, idx, fx.Int32(0), cache_modifier=BYPASS)
-            if tid == 0:
-                buf_copy_store(state_t, ST_EPOCH, epoch, cache_modifier=BYPASS)
-        first_reducer = grid - reducers
-        if ticket >= first_reducer:
-            if tid < npes:
-                comm.spin_until_eq_i32(addr(comb_flag) + fx.Int64(tid) * 4, epoch)
-                comm.invalidate_l1()
+        def run_gemm(num_tiles, use_a2, a_rows, route, route_wt, a2, a2s, comb_inp):
+            # Each workgroup takes the same round-robin walk over (M tile, N tile).
+            # Specialize the inputs and epilogue for the two GEMM stages.
+            if const_expr(use_a2):
+                n_tiles = N2
+                k = I
+                a, a_scale = addr(a2), addr(a2s)
+                weights, scales = addr(w2), addr(w2s)
+                weight_rows = D
+            else:
+                n_tiles = N1
+                k = D
+                a, a_scale = addr(tok_rows), addr(tok_scales)
+                weights, scales = addr(w1), addr(w1s)
+                weight_rows = 2 * I
+                a2_t = ptr_buf_tensor(a2, fx.Int32, unit_elems=4)
+                a2s_t = ptr_buf_tensor(a2s, fx.Int8)
+
+            for unit in range(bid, num_tiles * n_tiles, fx.Int32(grid)):
+                if const_expr(use_a2):
+                    ktrace.range_push("g2_unit")
+                    ktrace.mark("g2_go")
+                else:
+                    ktrace.range_push("g1_unit")
+
+                m_tile = _uniform(unit // n_tiles)
+                n_tile = _uniform(unit % n_tiles)
+                e = fx.Int64(tile_rows(m_tile, use_a2, a_rows, route, route_wt))
+                if const_expr(use_a2):
+                    col0 = n_tile * G2_COLS + wave * 64
+                    w_rows = [col0 + 16 * j for j in range_constexpr(4)]
+                else:
+                    col0 = n_tile * G1_COLS + wave * 32
+                    w_rows = [col0, col0 + 16, I + col0, I + col0 + 16]
+                acc = gemm(
+                    stage, a, a_scale, a_rows,
+                    weights + e * (weight_rows * k // 2),
+                    scales + e * (weight_rows * k // 32),
+                    w_rows, k=k, tile_k=TILE_K,
+                )  # fmt: skip
+                if const_expr(use_a2):
+                    scatter_bf16(acc, n_tile, route, route_wt, comb_inp)
+                else:
+                    store_a2_mxfp8(acc, m_tile, n_tile, a2_t, a2s_t)
+                fx.barrier()
+                ktrace.range_pop()
+
+            if const_expr(use_a2):
+                ktrace.mark("p5_g2_done")
+            else:
+                ktrace.mark("p3_g1_done")
+
+        def wait_for_gemm1():
+            # Publish all a2 writes before any workgroup starts GEMM2.
+            rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
             fx.barrier()
-            ktrace.mark("c2_flags")
-            # Item = (token, 64-unit piece of its row); a wave sums one item at a time.
-            comb_t = ptr_buf_tensor(comb_inp, fx.Int32, unit_elems=4)
-            out_t = ptr_buf_tensor(out, fx.Int32, unit_elems=4)
-            pieces = ROW_UNITS // WAVE
-            worker = (ticket - first_reducer) * WAVES + wave
-            for item in range(worker, n_tok * pieces, fx.Int32(reducers * WAVES)):
-                tok = item // pieces
-                unit = (item % pieces) * WAVE + lane
-                total = Vec.filled(8, 0.0, fx.Float32)
-                for k in range_constexpr(topk):
-                    eid = ids_t[tok * topk + k]
-                    ok = (eid >= 0) & (eid < E)  # a dropped route wrote no row
-                    row_k = buf_copy_load(comb_t, (tok * topk + k) * ROW_UNITS + unit, unit_elems=4)
-                    row_k = Vec.from_elements([ok.select(row_k[i], 0) for i in range_constexpr(4)], fx.Int32)
-                    total = total + row_k.bitcast(fx.BFloat16).to(fx.Float32)
-                buf_copy_store(out_t, tok * ROW_UNITS + unit, total.to(fx.BFloat16).bitcast(fx.Int32), unit_elems=4)
+            if tid == 0:
+                comm.fence_agent_release()
+                comm.atomic_add_agent(addr(state) + ST_G1_DONE * 4, fx.Int32(1))
+                comm.spin_until_eq_i32(addr(state) + ST_G1_DONE * 4, epoch * grid)
+                comm.fence_agent_acquire()
+            fx.barrier()
+            ktrace.mark("p4_plan_nv")
+
+        def combine(comb_inp, word):
+            # Each workgroup takes a ticket once its own remote stores have landed. The last ticket (every
+            # workgroup of this rank is done) flags every rank, then resets this launch's counters and
+            # writes the epoch back. The last `reducers` tickets wait for every rank's flag and sum each
+            # token's top-k rows into out.
+            rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+            fx.barrier()
+            ktrace.mark("c0_stores_drained")
+            if tid == 0:
+                old = fx.Int32(comm.atomic_add_agent(addr(state) + ST_TICKET * 4, fx.Int32(1)))
+                word[1] = old - (epoch - 1) * grid
+            fx.barrier()
+            ticket = _uniform(word[1])
+            ktrace.mark("c1_ticket", ticket)
+            if ticket == grid - 1:
+                if tid < npes:
+                    comm.fence_system_acquire()
+                    comm.fence_system_release()
+                    comm.store_i32_system(addr(comb_flag) + delta_t[tid], rank, epoch)
+                # Every workgroup of this rank has read the plan and the epoch.
+                for i in range_constexpr((epr * npes + BLOCK - 1) // BLOCK):
+                    idx = tid + i * BLOCK
+                    if idx < epr * npes:
+                        buf_copy_store(counts_t, half * (epr * npes) + idx, fx.Int32(0), cache_modifier=BYPASS)
+                for i in range_constexpr((E + BLOCK - 1) // BLOCK):
+                    idx = tid + i * BLOCK
+                    if idx < E:
+                        buf_copy_store(send_cnt_t, idx, fx.Int32(0), cache_modifier=BYPASS)
+                if tid == 0:
+                    buf_copy_store(state_t, ST_EPOCH, epoch, cache_modifier=BYPASS)
+            first_reducer = grid - reducers
+            if ticket >= first_reducer:
+                if tid < npes:
+                    comm.spin_until_eq_i32(addr(comb_flag) + fx.Int64(tid) * 4, epoch)
+                    comm.invalidate_l1()
+                fx.barrier()
+                ktrace.mark("c2_flags")
+                # Item = (token, 64-unit piece of its row); a wave sums one item at a time.
+                comb_t = ptr_buf_tensor(comb_inp, fx.Int32, unit_elems=4)
+                out_t = ptr_buf_tensor(out, fx.Int32, unit_elems=4)
+                pieces = ROW_UNITS // WAVE
+                worker = (ticket - first_reducer) * WAVES + wave
+                for item in range(worker, n_tok * pieces, fx.Int32(reducers * WAVES)):
+                    tok = item // pieces
+                    unit = (item % pieces) * WAVE + lane
+                    total = Vec.filled(8, 0.0, fx.Float32)
+                    for k in range_constexpr(topk):
+                        eid = ids_t[tok * topk + k]
+                        ok = (eid >= 0) & (eid < E)  # a dropped route wrote no row
+                        row_k = buf_copy_load(comb_t, (tok * topk + k) * ROW_UNITS + unit, unit_elems=4)
+                        row_k = Vec.from_elements([ok.select(row_k[i], 0) for i in range_constexpr(4)], fx.Int32)
+                        total = total + row_k.bitcast(fx.BFloat16).to(fx.Float32)
+                    buf_copy_store(out_t, tok * ROW_UNITS + unit, total.to(fx.BFloat16).bitcast(fx.Int32), unit_elems=4)
+                if const_expr(ktrace.tracing_enabled()):
+                    rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+                    ktrace.mark("c3_reduced")
             if const_expr(ktrace.tracing_enabled()):
-                rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
-                ktrace.mark("c3_reduced")
-        if const_expr(ktrace.tracing_enabled()):
-            ktrace.mark("p9_end")
+                ktrace.mark("p9_end")
+
+        # FlyDSL emits these stages into one kernel.
+        dispatch()
+        num_tiles = plan(rows, incl, before, word)
+        run_gemm(num_tiles, False, a_rows, route, route_wt, a2, a2s, comb_inp)
+        wait_for_gemm1()
+        run_gemm(num_tiles, True, a_rows, route, route_wt, a2, a2s, comb_inp)
+        combine(comb_inp, word)
 
     value_attrs = {"rocdl.waves_per_eu": 2, "rocdl.flat_work_group_size": f"{BLOCK},{BLOCK}"}
 
@@ -583,7 +607,8 @@ class NaiveMegaMoE:
         """Unshuffled MXFP4 weights: w1 [epr, 2I, D/2], w2 [epr, D, I/2], E8M0 scales [.., .., K/32]."""
         self.weights = tuple(t.contiguous() for t in (w1, w1_scale, w2, w2_scale))
 
-    def __call__(self, x, wts, ids):
+    def forward(self, x, wts, ids):
+        """Run one fused MegaMoE layer and return the local tokens' outputs."""
         n = x.shape[0]
         assert 0 < n <= self.mtpr and x.dtype == torch.bfloat16 and ids.dtype == torch.int32
         assert wts.dtype == torch.float32 and self.weights is not None
@@ -598,3 +623,5 @@ class NaiveMegaMoE:
             ptr_arg(self.peer_delta), current_stream_arg(),
         )  # fmt: skip
         return self.out[:n]
+
+    __call__ = forward
