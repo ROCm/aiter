@@ -1088,7 +1088,9 @@ def flydsl_mha_batch_prefill(
         or not 0 <= dropout_p < 1
         or not math.isfinite(softmax_scale)
     ):
-        raise ValueError("Invalid gfx950 batch prefill tensor, sequence bound, or scale")
+        raise ValueError(
+            "Invalid gfx950 batch prefill tensor, sequence bound, or scale"
+        )
     total_q, num_heads, dq = q.shape
     vec = 16 // q.element_size()
     vectorized = kv_rank == 5
@@ -1117,7 +1119,9 @@ def flydsl_mha_batch_prefill(
         or page_size <= 0
         or any(d <= 0 or d > 256 or d % vec for d in (dq, dv))
     ):
-        raise ValueError("Invalid gfx950 batch prefill head count, head size, or page size")
+        raise ValueError(
+            "Invalid gfx950 batch prefill head count, head size, or page size"
+        )
 
     fp8 = dtype == torch.float8_e4m3fn
     blockscale = kv_block_descale is not None
@@ -1133,7 +1137,9 @@ def flydsl_mha_batch_prefill(
             or kv_block_descale.device != device
             or kv_block_descale.dtype != torch.float32
         ):
-            raise ValueError("Invalid gfx950 batch prefill FP8 KV blockscale configuration")
+            raise ValueError(
+                "Invalid gfx950 batch prefill FP8 KV blockscale configuration"
+            )
         descales = (q_descale,)
     else:
         descales = (q_descale, k_descale, v_descale)
@@ -1175,7 +1181,9 @@ def flydsl_mha_batch_prefill(
             for t in metadata
         )
     ):
-        raise ValueError("gfx950 batch prefill requires contiguous int32 device metadata")
+        raise ValueError(
+            "gfx950 batch prefill requires contiguous int32 device metadata"
+        )
     if sink_ptr is not None and (
         sink_ptr.device != device or sink_ptr.shape != (num_heads,)
     ):
@@ -1301,7 +1309,9 @@ def flydsl_mha_batch_prefill(
         q = q.clone(memory_format=torch.contiguous_format)
         q_strides = q.stride()
         if not aligned(q, q_strides, vec):
-            raise ValueError("gfx950 batch prefill query strides exceed the kernel limits")
+            raise ValueError(
+                "gfx950 batch prefill query strides exceed the kernel limits"
+            )
     k_strides, v_strides = k.stride(), v.stride()
     if (
         k_strides[-1] != 1
@@ -1316,7 +1326,9 @@ def flydsl_mha_batch_prefill(
         dest = torch.empty_like(out, memory_format=torch.contiguous_format)
         dest_strides = dest.stride()
         if not aligned(dest, dest_strides, 4):
-            raise ValueError("gfx950 batch prefill output strides exceed the kernel limits")
+            raise ValueError(
+                "gfx950 batch prefill output strides exceed the kernel limits"
+            )
 
     def kv_strides(strides):
         if vectorized:
