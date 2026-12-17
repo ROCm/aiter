@@ -88,9 +88,9 @@ class MLAConfig:
     USE_LDS_PIPELINE: gl.constexpr
     Q_FROM_LDS: gl.constexpr
     P_SHARED_LAYOUT: gl.constexpr
-    P_XCHG_LAYOUT: gl.constexpr
-    ALPHA_XCHG_LAYOUT: gl.constexpr
-    XCHG_MODE: gl.constexpr
+    P_EXCHANGE_LAYOUT: gl.constexpr
+    ALPHA_EXCHANGE_LAYOUT: gl.constexpr
+    FUSED_P_ALPHA_LDS_EXCHANGE: gl.constexpr
 
     @gluon.constexpr_function
     def __init__(
@@ -122,11 +122,11 @@ class MLAConfig:
         KV_ROW_PAD=8,
         Q_FROM_LDS=False,
         Q_ROW_PAD=8,
-        XCHG_MODE=0,
+        FUSED_P_ALPHA_LDS_EXCHANGE=False,
     ):
         self.USE_LDS_PIPELINE = gl.constexpr(USE_LDS_PIPELINE)
         self.Q_FROM_LDS = gl.constexpr(Q_FROM_LDS)
-        self.XCHG_MODE = gl.constexpr(XCHG_MODE)
+        self.FUSED_P_ALPHA_LDS_EXCHANGE = gl.constexpr(FUSED_P_ALPHA_LDS_EXCHANGE)
         # Constants
         self.KV_LORA_RANK = gl.constexpr(KV_LORA_RANK)
         self.QK_ROPE_HEAD_DIM = gl.constexpr(QK_ROPE_HEAD_DIM)
@@ -508,8 +508,9 @@ class MLAConfig:
             )
         )
 
-        # XCHG_MODE=1: LDS layouts for the alpha and P exchange of one ring tile.
-        self.P_XCHG_LAYOUT = gl.constexpr(
+        # FUSED_P_ALPHA_LDS_EXCHANGE: LDS layouts for the alpha and P exchange
+        # of one ring tile.
+        self.P_EXCHANGE_LAYOUT = gl.constexpr(
             gl.SharedLinearLayout(
                 [
                     [0, 1],
@@ -527,7 +528,7 @@ class MLAConfig:
                 ]
             )
         )
-        self.ALPHA_XCHG_LAYOUT = gl.constexpr(
+        self.ALPHA_EXCHANGE_LAYOUT = gl.constexpr(
             gl.SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[0])
         )
 
@@ -880,8 +881,8 @@ class MLAProgram:
 
     @gluon.jit
     def with_q(self, q_lora, q_rope):
-        # The same program with new Q operands. EARLY_PRIME issues the first KV
-        # loads with a program built before Q is ready, then attaches Q.
+        # The same program with new Q operands. PREFETCH_KV_BEFORE_Q_LOAD
+        # issues the first KV loads before Q is ready, then attaches Q.
         return MLAProgram(
             self.cfg,
             q_lora,
@@ -1750,17 +1751,17 @@ class MLAProgram:
             S = gl.where(pos[None, :] < seq_len, S, float("-inf"))
 
         p, alpha, M = self.softmax_part0(S, M)
-        if cfg.XCHG_MODE == 1:
+        if cfg.FUSED_P_ALPHA_LDS_EXCHANGE:
             # Write alpha and P to two LDS buffers, then read both after one
             # barrier. This removes the barriers of the shared conversion scratch.
             L = L * alpha + gl.sum(p, 1)
             v = self.lds_unshuffle_kv_lora_trans(buffer_id).load(cfg.V_DOT_LAYOUT)
             p8 = p.to(v.dtype)
             a_s = gl.allocate_shared_memory(
-                gl.float32, [cfg.BLOCK_M], cfg.ALPHA_XCHG_LAYOUT, alpha
+                gl.float32, [cfg.BLOCK_M], cfg.ALPHA_EXCHANGE_LAYOUT, alpha
             )
             p_s = gl.allocate_shared_memory(
-                p8.dtype, [cfg.BLOCK_M, cfg.TILE_SIZE], cfg.P_XCHG_LAYOUT, p8
+                p8.dtype, [cfg.BLOCK_M, cfg.TILE_SIZE], cfg.P_EXCHANGE_LAYOUT, p8
             )
             alpha_pv = a_s.load(gl.SliceLayout(1, cfg.PV_WMMA_LAYOUT))
             acc = acc * alpha_pv[:, None]
@@ -2005,24 +2006,17 @@ def _mla_split_fp8_q(q_lora, q_rope, FP8_MAX: gl.constexpr):
 
 
 @gluon.jit
-def _mla_compute_split_fp8_pv(
-    pgm: MLAProgram, p, kv_lora_trans, acc, ROWSPLIT: gl.constexpr
-):
+def _mla_compute_split_fp8_pv(pgm: MLAProgram, p, kv_lora_trans, acc):
     p256 = p * 256.0
     p_hi = p256.to(gl.float8e4nv)
     p_lo = (p256 - p_hi.to(gl.float32)).to(gl.float8e4nv)
-    if ROWSPLIT:
-        p_row = gl.arange(
-            0,
-            pgm.cfg.BLOCK_M,
-            layout=gl.SliceLayout(1, pgm.cfg.QK_WMMA_UNPACKED_LAYOUT),
-        )
-        p_c = gl.where((p_row < pgm.cfg.BLOCK_M // 2)[:, None], p_hi, p_lo)
-        acc = pgm.compute_pkv_lora_trans(p_c, kv_lora_trans, None, acc)
-    else:
-        acc = pgm.compute_pkv_lora_trans(p_hi, kv_lora_trans, None, acc)
-        acc = pgm.compute_pkv_lora_trans(p_lo, kv_lora_trans, None, acc)
-    return acc
+    p_row = gl.arange(
+        0,
+        pgm.cfg.BLOCK_M,
+        layout=gl.SliceLayout(1, pgm.cfg.QK_WMMA_UNPACKED_LAYOUT),
+    )
+    p_c = gl.where((p_row < pgm.cfg.BLOCK_M // 2)[:, None], p_hi, p_lo)
+    return pgm.compute_pkv_lora_trans(p_c, kv_lora_trans, None, acc)
 
 
 @gluon.jit
@@ -2047,7 +2041,8 @@ def _mla_load_q_regs(
     num_query_heads,
 ):
     # Load Q from global memory straight into the WMMA operand layout. No LDS
-    # buffer, so nothing stays live beside the KV ring (EARLY_PRIME).
+    # buffer, so nothing stays live beside the KV ring
+    # (PREFETCH_KV_BEFORE_Q_LOAD).
     layout: gl.constexpr = cfg.Q_DOT_LAYOUT
     m = gl.arange(0, cfg.BLOCK_M, layout=gl.SliceLayout(1, layout))
     pos = token_q_block_local_idx * cfg.BLOCK_Q + m // cfg.NUM_QUERIES_PER_KV
@@ -2096,7 +2091,8 @@ def _mla_decode_kv_ring(
     NUM_STAGES: gl.constexpr,
     PRIMED: gl.constexpr = False,
 ):
-    # PRIMED: the caller already issued the prime loads (EARLY_PRIME).
+    # PRIMED: the caller already issued the prime loads
+    # (PREFETCH_KV_BEFORE_Q_LOAD).
     # Keeps NUM_STAGES - 1 tiles of this segment in flight. Each tile is two
     # TDM loads, LoRA then RoPE, and the wait counts below rely on that order.
     # Like the two-stage loop, a tile waits for its LoRA, issues the next fill
@@ -2178,10 +2174,9 @@ _mla_decode_fwd_kernel_repr = make_kernel_repr(
         "KV_CACHE_DTYPE",
         "TDM_PARTIAL_STORE",
         "Q_FROM_LDS",
-        "XCHG_MODE",
-        "EARLY_PRIME",
-        "SPLIT_FP8",
-        "ROWSPLIT",
+        "FUSED_P_ALPHA_LDS_EXCHANGE",
+        "PREFETCH_KV_BEFORE_Q_LOAD",
+        "A16W8_FP8_WMMA_SPLIT",
     ],
 )
 
@@ -2238,10 +2233,9 @@ def _mla_decode_fwd_kernel(
     output_stride_1: gl.int32 = 0,
     TDM_PARTIAL_STORE: gl.constexpr = 0,
     Q_FROM_LDS: gl.constexpr = 0,
-    XCHG_MODE: gl.constexpr = 0,
-    EARLY_PRIME: gl.constexpr = 0,
-    SPLIT_FP8: gl.constexpr = 0,
-    ROWSPLIT: gl.constexpr = 0,
+    FUSED_P_ALPHA_LDS_EXCHANGE: gl.constexpr = 0,
+    PREFETCH_KV_BEFORE_Q_LOAD: gl.constexpr = 0,
+    A16W8_FP8_WMMA_SPLIT: gl.constexpr = 0,
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
 ):
@@ -2251,19 +2245,17 @@ def _mla_decode_fwd_kernel(
     if Q_FROM_LDS:
         gl.static_assert(QUERY_DTYPE != "nvfp4" and KV_CACHE_DTYPE != "nvfp4")
         gl.static_assert(not USE_LDS_PIPELINE)
-    # ROWSPLIT uses padding rows 8-15 for the lo parts of Q and P.
-    if ROWSPLIT:
-        gl.static_assert(SPLIT_FP8 and EARLY_PRIME and num_stages == 2)
-        gl.static_assert(BLOCK_M == 16 and num_query_heads == 8 * num_kv_heads)
-    # Split Q and P into hi/lo FP8 parts for the two-stage WMMA loop.
-    if SPLIT_FP8:
+    # Split BF16 Q and FP32 P into hi/lo FP8 halves in rows 0-7 and 8-15 for
+    # the two-stage FP8 WMMA loop.
+    if A16W8_FP8_WMMA_SPLIT:
         gl.static_assert(QUERY_DTYPE == "bf16" and KV_CACHE_DTYPE == "fp8")
-        gl.static_assert(num_stages == 2)
+        gl.static_assert(PREFETCH_KV_BEFORE_Q_LOAD and num_stages == 2)
+        gl.static_assert(BLOCK_M == 16 and num_query_heads == 8 * num_kv_heads)
         gl.static_assert(not USE_LDS_PIPELINE and not Q_FROM_LDS)
         CFG_QUERY_DTYPE: gl.constexpr = "fp8"
     else:
         CFG_QUERY_DTYPE: gl.constexpr = QUERY_DTYPE
-    if EARLY_PRIME:
+    if PREFETCH_KV_BEFORE_Q_LOAD:
         # Issue the first KV loads, then load Q straight into registers.
         gl.static_assert(not USE_LDS_PIPELINE and not Q_FROM_LDS)
         gl.static_assert(QUERY_DTYPE != "nvfp4" and KV_CACHE_DTYPE != "nvfp4")
@@ -2295,11 +2287,11 @@ def _mla_decode_fwd_kernel(
         KV_ROW_PAD,
         Q_FROM_LDS,
         Q_ROW_PAD,
-        XCHG_MODE,
+        FUSED_P_ALPHA_LDS_EXCHANGE,
     )
 
-    if XCHG_MODE == 1:
-        # P_XCHG_LAYOUT covers one 64x64 P tile.
+    if FUSED_P_ALPHA_LDS_EXCHANGE:
+        # P_EXCHANGE_LAYOUT covers one 64x64 P tile.
         gl.static_assert(TILE_SIZE == 64 and BLOCK_M == 64)
 
     if USE_LDS_PIPELINE:
@@ -2369,7 +2361,7 @@ def _mla_decode_fwd_kernel(
 
     if out_scale_ptr is not None:
         out_factor = out_factor / tl.load(out_scale_ptr)
-    if SPLIT_FP8:
+    if A16W8_FP8_WMMA_SPLIT:
         out_factor = out_factor * (1.0 / 256.0)
 
     context_len = seq_len - num_tokens_per_seq
@@ -2383,7 +2375,7 @@ def _mla_decode_fwd_kernel(
         KV_LORA_RANK_LOAD: gl.constexpr = KV_LORA_RANK
         QK_ROPE_HEAD_DIM_LOAD: gl.constexpr = QK_ROPE_HEAD_DIM
 
-    if not EARLY_PRIME and not SPLIT_FP8:
+    if not PREFETCH_KV_BEFORE_Q_LOAD:
         q_lora_shared = gl.allocate_shared_memory(
             query_ptr.type.element_ty,
             shape=[BLOCK_M, KV_LORA_RANK_LOAD],
@@ -2430,7 +2422,7 @@ def _mla_decode_fwd_kernel(
         query_offset_1_lora, num_query_heads - 1
     ) * query_stride_1
     q_lora_ptrs = query_ptr + q_lora_rows[:, None] + offs_q_d_lora[None, :]
-    if not EARLY_PRIME:
+    if not PREFETCH_KV_BEFORE_Q_LOAD:
         Q_lora_load = gl.load(q_lora_ptrs)
 
     query_pos_rope = (
@@ -2454,42 +2446,12 @@ def _mla_decode_fwd_kernel(
     q_rope_ptrs = (
         query_ptr + q_rope_rows[:, None] + (KV_LORA_RANK_LOAD + offs_q_d_rope)[None, :]
     )
-    if not EARLY_PRIME:
+    if not PREFETCH_KV_BEFORE_Q_LOAD:
         Q_rope_load = gl.load(q_rope_ptrs)
-    if EARLY_PRIME:
+    if PREFETCH_KV_BEFORE_Q_LOAD:
         # Placeholders: Q is loaded after the first KV loads are issued.
         Q_lora = seq_len
         Q_rope = seq_len
-    elif SPLIT_FP8:
-        ql_hi, qr_hi, ql_lo, qr_lo, q_s = _mla_split_fp8_q(
-            Q_lora_load, Q_rope_load, FP8_MAX
-        )
-        sh_l = gl.allocate_shared_memory(
-            gl.float8e4nv, [BLOCK_M, KV_LORA_RANK_LOAD], cfg.Q_LORA_SHARED_LAYOUT, ql_hi
-        )
-        sh_r = gl.allocate_shared_memory(
-            gl.float8e4nv,
-            [BLOCK_M, QK_ROPE_HEAD_DIM_LOAD],
-            cfg.Q_ROPE_SHARED_LAYOUT,
-            qr_hi,
-        )
-        sl_l = gl.allocate_shared_memory(
-            gl.float8e4nv, [BLOCK_M, KV_LORA_RANK_LOAD], cfg.Q_LORA_SHARED_LAYOUT, ql_lo
-        )
-        sl_r = gl.allocate_shared_memory(
-            gl.float8e4nv,
-            [BLOCK_M, QK_ROPE_HEAD_DIM_LOAD],
-            cfg.Q_ROPE_SHARED_LAYOUT,
-            qr_lo,
-        )
-        Q_lora = sh_l.load(layout=cfg.Q_DOT_LAYOUT)
-        Q_rope = sh_r.load(layout=cfg.Q_DOT_LAYOUT)
-        Q_lora_lo = sl_l.load(layout=cfg.Q_DOT_LAYOUT)
-        Q_rope_lo = sl_r.load(layout=cfg.Q_DOT_LAYOUT)
-        qk_factor = (
-            gl.convert_layout(q_s, gl.SliceLayout(1, cfg.QK_WMMA_UNPACKED_LAYOUT))
-            * qk_factor
-        )[:, None]
     else:
         Q_lora, Q_rope = _mla_process_q(
             cfg, Q_lora_load, Q_rope_load, q_lora_shared, q_rope_shared
@@ -2637,7 +2599,7 @@ def _mla_decode_fwd_kernel(
         stride_kv_buffer_3,
     )
 
-    if EARLY_PRIME:
+    if PREFETCH_KV_BEFORE_Q_LOAD:
         # Issue the first KV loads, then wait for Q and store it: the Q global
         # loads and the first pages are in flight together.
         if num_stages > 2:
@@ -2673,25 +2635,19 @@ def _mla_decode_fwd_kernel(
             num_tokens_per_seq,
             num_query_heads,
         )
-        if SPLIT_FP8:
+        if A16W8_FP8_WMMA_SPLIT:
             Q_lora, Q_rope, Q_lora_lo, Q_rope_lo, q_s = _mla_split_fp8_q(
                 Q_lora, Q_rope, FP8_MAX
             )
-            if ROWSPLIT:
-                q_row = gl.arange(
-                    0, BLOCK_M, layout=gl.SliceLayout(1, cfg.Q_DOT_LAYOUT)
-                )
-                q_top = (q_row < BLOCK_M // 2)[:, None]
-                Q_lora = gl.where(q_top, Q_lora, Q_lora_lo)
-                Q_rope = gl.where(q_top, Q_rope, Q_rope_lo)
+            q_row = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, cfg.Q_DOT_LAYOUT))
+            q_top = (q_row < BLOCK_M // 2)[:, None]
+            Q_lora = gl.where(q_top, Q_lora, Q_lora_lo)
+            Q_rope = gl.where(q_top, Q_rope, Q_rope_lo)
             qk_factor = (
                 gl.convert_layout(q_s, gl.SliceLayout(1, cfg.QK_WMMA_UNPACKED_LAYOUT))
                 * qk_factor
             )[:, None]
         pgm = pgm.with_q(Q_lora, Q_rope)
-
-    if SPLIT_FP8:
-        pgm_lo = pgm.with_q(Q_lora_lo, Q_rope_lo)
 
     if USE_LDS_PIPELINE:
         _mla_decode_lds_pipeline(
@@ -2718,7 +2674,7 @@ def _mla_decode_fwd_kernel(
             seq_len,
             qk_factor,
             num_stages,
-            PRIMED=EARLY_PRIME,
+            PRIMED=PREFETCH_KV_BEFORE_Q_LOAD,
         )
     else:
         if KV_CACHE_DTYPE == "nvfp4":
@@ -2731,7 +2687,7 @@ def _mla_decode_fwd_kernel(
         j_hbm: gl.int32 = 0
         buffer_id: gl.int32 = 0
 
-        if EARLY_PRIME:
+        if PREFETCH_KV_BEFORE_Q_LOAD:
             j_hbm = j_hbm_early
             physical_block_idx = first_block_idx
             next_physical_block_idx = next_block_idx_early
@@ -2767,8 +2723,6 @@ def _mla_decode_fwd_kernel(
                 kv_lora = pgm.tdm_shared_load_kv_lora(1, buffer_id)
                 kv_lora_scales = None
             S = pgm.compute_qk_lora(kv_lora, q_lora_scales, kv_lora_scales, S)
-            if SPLIT_FP8 and not ROWSPLIT:
-                S = pgm_lo.compute_qk_lora(kv_lora, None, None, S)
 
             next_buffer_id = pgm.get_next_buffer_id(buffer_id)
             row_offsets = pgm.get_kv_buffer_row_offsets(physical_block_idx)
@@ -2784,9 +2738,7 @@ def _mla_decode_fwd_kernel(
                 k_rope = pgm.tdm_shared_load_k_rope(2, buffer_id)
                 k_rope_scales = None
             S = pgm.compute_qk_rope(k_rope, q_rope_scales, k_rope_scales, S)
-            if SPLIT_FP8 and not ROWSPLIT:
-                S = pgm_lo.compute_qk_rope(k_rope, None, None, S)
-            if ROWSPLIT:
+            if A16W8_FP8_WMMA_SPLIT:
                 S = _mla_fold_row_halves(S, TILE_SIZE)
             S = S * qk_factor
 
@@ -2819,10 +2771,8 @@ def _mla_decode_fwd_kernel(
                 )
             else:
                 kv_lora_trans = pgm.tdm_shared_load_kv_lora_trans(2, buffer_id)
-                if SPLIT_FP8:
-                    acc = _mla_compute_split_fp8_pv(
-                        pgm, p, kv_lora_trans, acc, ROWSPLIT
-                    )
+                if A16W8_FP8_WMMA_SPLIT:
+                    acc = _mla_compute_split_fp8_pv(pgm, p, kv_lora_trans, acc)
                 else:
                     acc = pgm.compute_pkv_lora_trans(
                         p, kv_lora_trans, kv_lora_scales, acc
@@ -2842,8 +2792,6 @@ def _mla_decode_fwd_kernel(
             kv_lora = pgm.tdm_shared_load_kv_lora(1, buffer_id)
             kv_lora_scales = None
         S = pgm.compute_qk_lora(kv_lora, q_lora_scales, kv_lora_scales, S)
-        if SPLIT_FP8 and not ROWSPLIT:
-            S = pgm_lo.compute_qk_lora(kv_lora, None, None, S)
         if KV_CACHE_DTYPE == "nvfp4":
             k_rope = pgm.tdm_shared_load_k_rope(1, buffer_id)
             k_rope_scales = pgm.tdm_shared_load_k_rope_scales(
@@ -2853,9 +2801,7 @@ def _mla_decode_fwd_kernel(
             k_rope = pgm.tdm_shared_load_k_rope(0, buffer_id)
             k_rope_scales = None
         S = pgm.compute_qk_rope(k_rope, q_rope_scales, k_rope_scales, S)
-        if SPLIT_FP8 and not ROWSPLIT:
-            S = pgm_lo.compute_qk_rope(k_rope, None, None, S)
-        if ROWSPLIT:
+        if A16W8_FP8_WMMA_SPLIT:
             S = _mla_fold_row_halves(S, TILE_SIZE)
         S = S * qk_factor
 
@@ -2863,7 +2809,7 @@ def _mla_decode_fwd_kernel(
             0, cfg.TILE_SIZE, layout=gl.SliceLayout(0, cfg.QK_WMMA_UNPACKED_LAYOUT)
         )
         mask_pos = pgm.query_pos_qk
-        if ROWSPLIT:
+        if A16W8_FP8_WMMA_SPLIT:
             # Rows 8-15 hold the lo split of the token in rows 0-7, not a
             # second token: they take its causal bound, so the folded S of
             # rows r and r + 8 gets one mask and one softmax (M, L, P).
@@ -2899,8 +2845,8 @@ def _mla_decode_fwd_kernel(
             )
         else:
             kv_lora_trans = pgm.tdm_shared_load_kv_lora_trans(0, buffer_id)
-            if SPLIT_FP8:
-                acc = _mla_compute_split_fp8_pv(pgm, p, kv_lora_trans, acc, ROWSPLIT)
+            if A16W8_FP8_WMMA_SPLIT:
+                acc = _mla_compute_split_fp8_pv(pgm, p, kv_lora_trans, acc)
             else:
                 acc = pgm.compute_pkv_lora_trans(p, kv_lora_trans, kv_lora_scales, acc)
 
@@ -2931,7 +2877,7 @@ def _mla_decode_fwd_kernel(
             segm_idx,
         )
     else:
-        if ROWSPLIT:
+        if A16W8_FP8_WMMA_SPLIT:
             acc = _mla_fold_row_halves(acc, KV_LORA_RANK)
         acc = acc * out_factor
         if cfg.NUM_SEGMENTS_PER_SEQ == 1:

@@ -660,7 +660,7 @@ _mla_decode_fwd_reduce_kernel_repr = make_kernel_repr(
         "TILE_SIZE",
         "KV_LORA_RANK",
         "NUM_SEGMENTS_PER_SEQ",
-        "SEGMENTS_P2",
+        "NUM_SEGMENTS_POW2",
         "ALL_DECODE",
     ],
 )
@@ -692,9 +692,11 @@ def _mla_decode_fwd_reduce_kernel(
     FP8_MAX: tl.constexpr = float8_info.max,
     # Width of the segment aranges: a power of 2 >= NUM_SEGMENTS_PER_SEQ.
     # Zero means NUM_SEGMENTS_PER_SEQ, which must then be a power of 2.
-    SEGMENTS_P2: tl.constexpr = 0,
+    NUM_SEGMENTS_POW2: tl.constexpr = 0,
 ):
-    SEG_RANGE: tl.constexpr = SEGMENTS_P2 if SEGMENTS_P2 > 0 else NUM_SEGMENTS_PER_SEQ
+    SEG_RANGE: tl.constexpr = (
+        NUM_SEGMENTS_POW2 if NUM_SEGMENTS_POW2 > 0 else NUM_SEGMENTS_PER_SEQ
+    )
     query_token_idx = tl.program_id(0)
     query_head_idx = tl.program_id(1)
 
