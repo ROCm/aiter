@@ -3774,12 +3774,12 @@ void smooth_per_token_scaled_quant(
         input.dim() < 4, __func__, " only support input dim <=3, but get dim: ", input.dim());
     int32_t input_dim0    = input.size(0);
     int32_t input_dim1    = input.dim() > 2 ? input.size(1) : 1;
-    int32_t input_stride0 = input.stride(0);
-    int32_t input_stride1 = input.dim() > 2 ? input.stride(1) : cols;
+    int64_t input_stride0 = input.stride(0);
+    int64_t input_stride1 = input.dim() > 2 ? input.stride(1) : cols;
     int32_t out_dim0 = out.size(0);
     int32_t out_dim1 = out.dim() > 2 ? out.size(1) : 1;
-    int32_t out_stride0 = out.stride(0);
-    int32_t out_stride1 = out.dim() > 2 ? out.stride(1) : cols;
+    int64_t out_stride0 = out.stride(0);
+    int64_t out_stride1 = out.dim() > 2 ? out.stride(1) : cols;
     int32_t input_stride0_cols = input_stride0 / cols;
     int32_t input_stride1_cols = input_stride1 / cols;
     int32_t out_stride0_cols = out_stride0 / cols;
