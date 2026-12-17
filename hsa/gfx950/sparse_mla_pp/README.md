@@ -4,8 +4,11 @@ Call `aiter.ops.asm.mla_pp.try_mla_pp` with FP8 E4M3FN Q and flat KV rows.
 Use 32 heads, a width of 512, and finite positive FP32 scales.
 Use contiguous int32 CSR offsets and indices. Align Q, KV and output to 16 bytes.
 The helper returns `None` for unsupported layouts or a missing code object.
-With no split override, PP requires at least 512 queries.
-For 1 to 512 queries, set `kv_splits` to 1, 2, 4, 8, 16, or 32 to select PP.
+Leave `kv_splits=None` for automatic selection. For 1–8, 9–16, 17–64,
+and 65–128 queries, PP uses up to 16, 8, 4, and 2 splits, respectively.
+PP reduces the count if a split averages fewer than 128 CSR entries.
+Above 128 queries, PP uses one workgroup per query by default.
+For up to 512 queries, set `kv_splits` to 1, 2, 4, 8, 16, or 32 to override this policy.
 
 One workgroup processes one KV range of a query. Two groups of four waves
 use a ping-pong schedule on alternate 64-key tiles. One group does matrix
