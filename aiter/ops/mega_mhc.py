@@ -228,6 +228,8 @@ def _asm_scratch_tokens(tokens):
 
 
 @compile_ops("module_mega_mhc_asm", fc_name="mega_mhc_asm_available", ffi_type="ctypes")
+
+
 def _mega_mhc_gfx1250_asm_available(
     tile_tokens: int,
     mxfp8: bool,
@@ -286,6 +288,8 @@ def _asm_tile(
 
 
 @compile_ops("module_mega_mhc_asm", fc_name="mega_mhc_asm", ffi_type="ctypes")
+
+
 def _mega_mhc_gfx1250_asm_launch(
     residual_out: Tensor,
     post_out: Tensor,
@@ -775,6 +779,33 @@ def mega_mhc(
                 residual_out, sublayer_out, residual, post_layer_mix.view(t, 4, 1), comb_res_mix
             ):
                 raise ValueError("Unsupported mHC post layout")
+            if (
+                h == 5120
+                and sinkhorn_repeat == 20
+                and t in (1, 2, 4, 8, 16, 32, 48, 64)
+            ):
+                from .flydsl.mhc_pre_decode import run_pre_decode
+
+                return run_pre_decode(
+                    residual,
+                    fn,
+                    hc_scale,
+                    hc_base,
+                    rms_eps,
+                    hc_pre_eps,
+                    hc_sinkhorn_eps,
+                    hc_post_mult_value,
+                    sinkhorn_repeat,
+                    pre_mix,
+                    norm_weight,
+                    norm_eps,
+                    residual_out,
+                    sublayer_out,
+                    post_layer_mix,
+                    comb_res_mix,
+                    fuse_post,
+                    out_dtype == "mxfp8",
+                )
             sums = hc_base.new_empty((t, 25))
             splits = 128 if fuse_post else (32 if t > 16 else 0)
             prefill = has_post and out_dtype == "bf16" and h % 1024 == 0 and t >= 512
