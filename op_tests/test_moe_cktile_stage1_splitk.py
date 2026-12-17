@@ -859,6 +859,8 @@ def test_cktile_stage1_split_k_error_at_k_batch_1(activation, bias):
     assert workspace_one.dtype == torch.bfloat16
     ref = act_torch(_gate_up_torch(x, topk_ids, w1[2], b[0]), activation, INTER_DIM)
     err, err_one = _rel(a2, ref), _rel(a2_one, ref)
+    # The ratio alone passes two all-zero outputs (err == err_one == 1).
+    assert err_one < 1e-2, f"k_batch=1: {err_one:.3e}"
     # The FP32 sum is rounded at most once, where k_batch = 1 rounds: about
     # equal for the interleaved layout's BF16 cast, below for the standard
     # layout's FP32 activation. BF16 partials add a rounding per split.
