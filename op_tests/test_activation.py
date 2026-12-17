@@ -32,6 +32,8 @@ def torch_silu_and_mul(input: torch.Tensor, limit: float = 0.0) -> torch.Tensor:
 def _bf16_round_bias(out, ref32, msg):
     """The signed error of a BF16 output against its FP32 result, relative to
     the mean magnitude; None for another output type or fewer than 512 outputs.
+    ``ref32`` is the FP32 result, or a function that returns it, called only
+    when the check runs.
 
     A BF16 output must be rounded to nearest, not toward zero (as test_mhc.py
     checks for mhc_post). Truncation stays inside the tolerance checks but moves
@@ -42,6 +44,8 @@ def _bf16_round_bias(out, ref32, msg):
     purpose (OPUS_FP32_to_BF16_DEFAULT 1 or 2)."""
     if out.dtype != dtypes.bf16 or out.numel() < 512:
         return None
+    if callable(ref32):
+        ref32 = ref32()
     ref32 = ref32.to(dtypes.fp32)
     bias = (((out.float() - ref32) * ref32.sign()).mean() / ref32.abs().mean()).item()
     if os.environ.get("OPUS_FP32_to_BF16_DEFAULT") not in ("1", "2"):
@@ -144,11 +148,6 @@ def test_silu_and_mul(m, n, dtype, output_dtype=None, limit=0.0):
     out_dtype = output_dtype if output_dtype is not None else dtype
     out = torch.empty((m, n // 2), dtype=out_dtype, device="cuda")
 
-    # Reference: compute in input dtype, convert to output dtype if needed
-    ref = torch_silu_and_mul(input, limit=limit)
-    if output_dtype is not None:
-        ref = ref.to(output_dtype)
-
     _, us_aiter = run_perftest(
         aiter.silu_and_mul,
         out,
@@ -156,11 +155,20 @@ def test_silu_and_mul(m, n, dtype, output_dtype=None, limit=0.0):
         limit,
     )
 
+    # Reference: compute in input dtype, convert to output dtype if needed
+    ref_in = torch_silu_and_mul(input, limit=limit)
+    ref = ref_in if output_dtype is None else ref_in.to(output_dtype)
+
     # Check if the results are close
     err = checkAllclose(ref, out)
     round_bias = _bf16_round_bias(
         out,
-        torch_silu_and_mul(input.float(), limit=limit),
+        # an fp32 input's reference already is the fp32 result
+        lambda: (
+            ref_in
+            if dtype == dtypes.fp32
+            else torch_silu_and_mul(input.float(), limit=limit)
+        ),
         f"silu_and_mul m={m} n={n} {dtype}->{out_dtype}",
     )
 
@@ -240,7 +248,7 @@ def test_gelu_fast(m, n, dtype, output_dtype=None):
     # Check if the results are close
     err = checkAllclose(ref, out)
     round_bias = _bf16_round_bias(
-        out, torch_gelu_ref(input.float()), f"gelu_fast m={m} n={n} {dtype}"
+        out, lambda: torch_gelu_ref(input.float()), f"gelu_fast m={m} n={n} {dtype}"
     )
 
     # Record input/output types for clarity
