@@ -2746,7 +2746,7 @@ __global__ void __launch_bounds__(640)
 }
 
 
-template <int N, int K, int DU, int R, int PD>
+template <int N, int K, int DU, int R, int PD, int RV>
 __global__ void __launch_bounds__(256)
     skinny_small_m_bf16_du_kernel(const uint16_t* __restrict__ x,
                                   const uint16_t* __restrict__ W,
@@ -2760,17 +2760,17 @@ __global__ void __launch_bounds__(256)
     constexpr int LPR = SK / 8;
     constexpr int RPI = 64 / LPR;
     constexpr int NU  = SK / 32;
-    constexpr int LI  = R / RPI;
+    constexpr int LI  = RV / RPI;
     constexpr int TM  = R / 16;
     constexpr int P   = PD < IT ? PD : IT;
-    static_assert(K % DU == 0 && R % 16 == 0 && R % RPI == 0, "N, K, R");
+    static_assert(K % DU == 0 && R % 16 == 0 && RV <= R && RV % RPI == 0 && LI >= 1, "N, K, R");
     static_assert(64 * 4 * TM * 4 <= R * ROW * 2, "partial sums reuse the LDS rows");
 
     __builtin_amdgcn_s_setreg(1 | (4 << 6) | (3 << 11), 0xF);
 
     __shared__ __attribute__((aligned(16))) uint16_t wl[KS][R * ROW];
     const int wv = threadIdx.x / 64, lane = threadIdx.x % 64, c = lane % 16, q = lane / 16;
-    const int n0 = blockIdx.x * R;
+    const int n0 = blockIdx.x * RV;
     const int lr = lane / LPR, lk = lane % LPR;
     auto k8 = [&](int s) { return (s * DU + wv * SK) / 8; };
 
@@ -2855,7 +2855,7 @@ __global__ void __launch_bounds__(256)
         {
             float acc = Pq(0, i) + Pq(1, i) + Pq(2, i) + Pq(3, i);
             const int m = 4 * q + i;
-            if(m < M && n < N)
+            if(m < M && n < N && 16 * t + c < RV)
                 y[(int64_t)m * N + n] = f32_to_bf16(acc);
         }
     }
@@ -2881,7 +2881,7 @@ __global__ void skinny_small_m_bf16_seg_kernel(const uint16_t* __restrict__ x,
     UNREACHABLE_CODE
 }
 
-template <int N, int K, int DU, int R, int PD>
+template <int N, int K, int DU, int R, int PD, int RV>
 __global__ void skinny_small_m_bf16_du_kernel(const uint16_t* __restrict__ x,
                                               const uint16_t* __restrict__ W,
                                               uint16_t* __restrict__ y,
@@ -2912,10 +2912,10 @@ void launch_seg(const void* x, const void* W, void* y, int M, hipStream_t stream
         M);
 }
 
-template <int N, int K, int DU, int R, int PD>
+template <int N, int K, int DU, int R, int PD, int RV>
 void launch_du(const void* x, const void* W, void* y, int M, hipStream_t stream)
 {
-    skinny_small_m_bf16_du_kernel<N, K, DU, R, PD><<<dim3((N + R - 1) / R), dim3(256), 0, stream>>>(
+    skinny_small_m_bf16_du_kernel<N, K, DU, R, PD, RV><<<dim3((N + RV - 1) / RV), dim3(256), 0, stream>>>(
         reinterpret_cast<const uint16_t*>(x),
         reinterpret_cast<const uint16_t*>(W),
         reinterpret_cast<uint16_t*>(y),
@@ -2947,9 +2947,11 @@ void skinny_small_m_bf16(const void* in_w,
     else if(N == 6416)
         skinny_small_m::launch_seg<6416, 4096, 24>(in_x, in_w, out_y, M, stream);
     else if(N == 38720)
-        skinny_small_m::launch_du<38720, 4096, 512, 16, 2>(in_x, in_w, out_y, M, stream);
+        skinny_small_m::launch_du<38720, 4096, 512, 16, 2, 16>(in_x, in_w, out_y, M, stream);
+    else if(M <= 7)
+        skinny_small_m::launch_du<4096, 8192, 256, 16, 4, 8>(in_x, in_w, out_y, M, stream);
     else
-        skinny_small_m::launch_du<4096, 8192, 256, 16, 4>(in_x, in_w, out_y, M, stream);
+        skinny_small_m::launch_du<4096, 8192, 256, 16, 4, 16>(in_x, in_w, out_y, M, stream);
     hipError_t err = hipGetLastError();
     if(hipSuccess != err)
         throw std::runtime_error("skinny_small_m_bf16 launch failed: " + std::to_string(err));
