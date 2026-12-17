@@ -10,8 +10,8 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.jit.utils.chip_info import get_lds_capacity_bytes
-from aiter.ops.flydsl.aot_launch import aot_factory
 
 from .tensor_shim import (
     AITER_FLYDSL_KERNARG_PRELOAD,
