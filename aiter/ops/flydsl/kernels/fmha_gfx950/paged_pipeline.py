@@ -761,13 +761,17 @@ class DualwaveFp8KernelContext:
             fx.Int64(rocdl.readfirstlane(T.i32, pages[1].ir_value())),
         )
 
-    def make_page_view(self, tensor_iter, page_id, *, is_value=False):
+    def make_page_view(self, tensor_iter, page_id, *, is_value=False, num_bytes=None):
+        """Bounded page view; ``num_bytes`` narrows the bound below the full page."""
         page_bytes = self.v_page_bytes if is_value else self.k_page_bytes
         # Rebase in 64 bits before constructing the bounded per-page resource.
         page_ptr = fx.add_offset(tensor_iter, page_id * page_bytes)
         page = fx.make_view(page_ptr, fx.make_layout(page_bytes, 1))
         return fx.logical_divide(
-            fx.rocdl.make_buffer_tensor(page, num_records_bytes=page_bytes),
+            fx.rocdl.make_buffer_tensor(
+                page,
+                num_records_bytes=page_bytes if num_bytes is None else num_bytes,
+            ),
             fx.make_layout(1, 1),
         )
 

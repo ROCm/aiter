@@ -408,6 +408,8 @@ def build_flash_attn_paged_fp8_module(
         # V128 stores packets j+2/j+3; segmented V stores j+4/j+5. Keep
         # byte masking out of iterations whose furthest packet is fully valid.
         if const_expr(traits.ROW_MAJOR_KV):
+            # Row-major V zeroes tail tokens while loading (select, or a DMA
+            # view bounded to the written tokens), so mask_v has no work.
             v_prefix_end = fx.Int64(t_end)
         else:
             v_ahead = 4 if traits.FP8_PV_SEGMENTED else 2

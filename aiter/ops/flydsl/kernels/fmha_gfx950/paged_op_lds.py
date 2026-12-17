@@ -276,7 +276,8 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8KernelContext):
     def load_v(self, tile_start, buf_id, page_id=None, *, mask_padding=True):
         """Stage native V pages in the matching FP8 LDS layout."""
         if const_expr(self.traits.V_LOAD_LAYOUT == "dma_tr8"):
-            # mask_padding does not apply: tail-page tokens are not bounded yet.
+            # mask_padding does not apply: the producer bounds every page view
+            # to its written tokens, so tail tokens arrive as zeros.
             self._stage_v_fp8_rows_dma(tile_start, buf_id, page_id=page_id)
             return
         if const_expr(self.traits.K_LDS_PAGE_GROUPED and self.traits.CACHE_BUFFERED):
@@ -359,7 +360,22 @@ class DualwaveFp8KvGmemToLdsLoader(DualwaveFp8KernelContext):
         passes = -(-num_dma // traits.NUM_WAVES)
         if page_id is None:
             page_id = self.load_page_id(tile_start)
-        src_div = self.make_page_view(self.v_base_iter, page_id, is_value=True)
+        # The DMA cannot select zeros for unwritten tail slots, which may hold
+        # NaN. Bound the view to this page's written tokens instead: an NHD
+        # page stores them first, and out-of-range DMA lanes write 0 to LDS.
+        page_start = fx.Int64(tile_start)
+        if const_expr(traits.PAGE_SIZE != traits.BLOCK_N):
+            page_start = page_start - page_start % traits.PAGE_SIZE
+        page_tokens = fx.min(
+            fx.max(fx.Int64(self.seqlen_kv_v) - page_start, fx.Int64(0)),
+            fx.Int64(traits.PAGE_SIZE),
+        )
+        src_div = self.make_page_view(
+            self.v_base_iter,
+            page_id,
+            is_value=True,
+            num_bytes=page_tokens * (traits.NUM_HEADS_KV * traits.HEAD_DIM_V),
+        )
         tile_base = _v_tr8_tile_base(self, buf_id)
         for pas in range_constexpr(passes):
             dma_id = self.wave_id_uni + pas * traits.NUM_WAVES
