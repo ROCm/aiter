@@ -250,6 +250,189 @@ def test_chain_graph_replay_matches_eager(m):
         )
 
 
+class _Chain:
+    """One chain layer's operands for ``m`` rows (own output buffers / pages) and a call that runs it on the current
+    stream: quantize ``xin`` and run ``qkv_chain_insert`` ``layers`` times, as a decode graph runs it once per layer.
+    """
+
+    def __init__(self, m, seed, layers=1):
+        self.m, self.layers = m, layers
+        self.w = _weights()
+        self.x, self.pos, self.slot = make_inputs(m, seed)
+        self.xin = self.x.clone()
+        self.kv = torch.zeros(NB, 2, 128, 72, dtype=torch.uint8)
+        self.ix = torch.zeros(NB, 128, 72, dtype=torch.uint8)
+        self.q = torch.empty(m, 2048, dtype=torch.bfloat16)
+        self.iq = torch.empty(m, 128, dtype=dtypes.fp8)
+
+    def __call__(self):
+        from aiter.ops.flydsl.kernels.qkv_chain import qkv_chain_insert
+
+        wsh, _, chain_scale, qw, kw, iqw, ikw, cs, ks, vs = self.w
+        for _ in range(self.layers):
+            codes, sc = per_group_quant_hip(
+                self.xin,
+                quant_dtype=dtypes.fp8,
+                group_size=32,
+                scale_type=dtypes.fp8_e8m0,
+            )
+            qkv_chain_insert(
+                codes, sc, wsh, chain_scale, self.m, qw, kw, iqw, ikw, cs, self.pos,
+                self.slot, self.slot, self.kv, self.ix, ks, vs, self.q, self.iq, eps=1e-6,
+            )  # fmt: skip
+
+    def outputs(self):
+        return (
+            self.q.clone(),
+            self.iq.view(torch.uint8).clone(),
+            self.kv.clone(),
+            self.ix.clone(),
+        )
+
+    def eager(self):
+        """The eager result for the current ``xin``, from cleared pages."""
+        self.kv.zero_()
+        self.ix.zero_()
+        self()
+        torch.cuda.synchronize()
+        out = self.outputs()
+        self.kv.zero_()
+        self.ix.zero_()
+        return out
+
+
+def _same(a, b):
+    return all(torch.equal(x, y) for x, y in zip(a, b))
+
+
+@needs_gfx950
+@pytest.mark.parametrize("m", [8, 64])
+def test_chain_recapture_does_not_leak_counters(m):
+    """A framework that destroys and recaptures its decode graphs (RL rollout sleep / wake) can do so any number of
+    times: 600 capture / replay / destroy cycles on a stream the chain ran on eagerly (a framework's warmup forward
+    before each capture) with no error, every capture reusing the stream's one counter set, every replay equal to eager,
+    and a graph kept alive throughout still equal to eager at the end. Everything runs on that stream, in its order.
+    """
+    from aiter.ops.flydsl.kernels import qkv_chain as chain
+
+    s = torch.cuda.Stream()
+    with torch.cuda.stream(s):
+        # two calls per graph: the counters advance inside one replay too
+        c = _Chain(m, 200 + m, layers=2)
+        keep = _Chain(m, 250 + m)
+        ref = c.eager()
+        keep_ref = keep.eager()
+        keeper = torch.cuda.CUDAGraph()  # captured first, alive across all the cycles
+        with torch.cuda.graph(keeper, stream=s):
+            keep()
+        other = make_inputs(m, 300 + m)[0]
+        for cycle in range(600):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=s):
+                c()
+            if cycle % 50 == 0 or cycle == 599:
+                # changed inputs, then back: parity after many recaptures
+                for x in (other, c.x):
+                    c.xin.copy_(x)
+                    want = ref if x is c.x else c.eager()
+                    for _ in range(2):
+                        c.kv.zero_()
+                        c.ix.zero_()
+                        graph.replay()
+                        torch.cuda.synchronize()
+                        assert _same(
+                            c.outputs(), want
+                        ), f"cycle {cycle}: replay != eager"
+            else:
+                graph.replay()
+            graph.reset()
+            del graph
+        keep.kv.zero_()
+        keep.ix.zero_()
+        keeper.replay()
+        torch.cuda.synchronize()
+        assert _same(keep.outputs(), keep_ref)
+        # one set for the stream, built by the eager calls and shared with every capture on it: nothing per capture
+        eager_set = chain._counters.eager_cached(c.x.device, s)
+        assert eager_set is not None
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=s):
+            c()
+            assert chain._counters(c.x.device, s) is eager_set
+
+
+@needs_gfx950
+def test_chain_many_graphs_replay_serially():
+    """Several graphs (rows 1 / 8 / 32 / 64 / 96, one shared memory pool, as a decode-graph set is captured) on one
+    stream: setup, eager warmups, captures, replays and eager calls all on it. Every capture reuses the stream's
+    eager-built counter set, and the graphs replayed interleaved with eager calls each equal eager.
+    """
+    from aiter.ops.flydsl.kernels import qkv_chain as chain
+
+    s = torch.cuda.Stream()
+    with torch.cuda.stream(s):
+        chains = [_Chain(m, 400 + m, layers=3) for m in (1, 8, 32, 64, 96)]
+        refs = [c.eager() for c in chains]
+        eager_set = chain._counters.eager_cached(chains[0].x.device, s)
+        assert eager_set is not None
+        pool = torch.cuda.graph_pool_handle()
+        graphs = []
+        for c in chains:
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, pool=pool, stream=s):
+                c()
+                assert chain._counters(c.x.device, s) is eager_set
+            graphs.append(g)
+        for i in [0, 1, 2, 3, 4, 2, 0, 4, 1, 3] * 3:
+            c = chains[i]
+            c.kv.zero_()
+            c.ix.zero_()
+            graphs[i].replay()
+            torch.cuda.synchronize()
+            assert _same(c.outputs(), refs[i]), f"rows {c.m}"
+            assert _same(
+                c.eager(), refs[i]
+            )  # eager calls on the same stream in between
+
+
+@needs_gfx950
+def test_chain_graphs_of_two_streams_replay_concurrently():
+    """Each stream has its own counter set: graphs captured on two streams, replayed at the same time on two streams,
+    each equal to eager."""
+    from aiter.ops.flydsl.kernels import qkv_chain as chain
+
+    chains = [_Chain(64, 500 + i, layers=4) for i in range(2)]
+    streams = [torch.cuda.Stream() for _ in chains]
+    graphs, refs = [], []
+    for c, s in zip(chains, streams):
+        with torch.cuda.stream(s):
+            refs.append(c.eager())
+        eager_set = chain._counters.eager_cached(c.x.device, s)
+        assert eager_set is not None
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, stream=s):
+            c()
+            assert chain._counters(c.x.device, s) is eager_set  # the stream's set
+        graphs.append(g)
+    sets = [
+        chain._counters.eager_cached(c.x.device, s) for c, s in zip(chains, streams)
+    ]
+    assert sets[0].data_ptr() != sets[1].data_ptr()
+    for _ in range(20):
+        for c in chains:
+            c.kv.zero_()
+            c.ix.zero_()
+        start = torch.cuda.Event()
+        start.record()
+        for s, g in zip(streams, graphs):
+            s.wait_event(start)
+            with torch.cuda.stream(s):
+                g.replay()
+        torch.cuda.synchronize()
+        for c, r in zip(chains, refs):
+            assert _same(c.outputs(), r)
+
+
 # ---------------------------------------------------------------------------
 # gemm_a8w8_qkv_front + fused_qknorm_idxrqknorm (absorbed from the former
 # op_tests/test_gemm_a8w8_qkv_front.py): the static tier lookup (no GPU work)

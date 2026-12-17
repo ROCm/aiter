@@ -11,6 +11,7 @@ module with the moev2 owners (@qli88). See aiter/moev2/README.md.
 """
 
 import functools
+from dataclasses import replace
 
 import torch
 
@@ -18,12 +19,14 @@ import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swiglu_limit
 
-from ..dispatch import kernel_names
+from ..dispatch import kernel_names, overrides
 from ..dispatch.buf import Buf
 from ..dispatch.ops import Op
 from ..policy import quant_remap
 from ..problem import ScaleSpec, scale_spec
-from .base import Cap, Segment
+from .base import Cap, Params
+from .defaults import TUNE_BLOCK_MS, default_stage1_params, tunable
+from .stage import Stage1, Stage2
 
 
 def ck_moe_stage1(
@@ -134,38 +137,255 @@ def per_tensor_fp8():
     return scale_spec(QuantType.per_Tensor, dtypes.fp8)
 
 
-def a8w8_per_tensor_caps():
-    fp8 = frozenset({per_tensor_fp8()})
-    return (
-        Cap(
-            arch=frozenset({"gfx942", "gfx950"}),
-            act_in=fp8,
-            w1=fp8,
-            w2=fp8,
-            out_dtype=frozenset({dtypes.bf16, dtypes.fp16}),
-            activation=frozenset({"silu", "gelu"}),
-            gate_mode=frozenset({"separated"}),
-            features=frozenset(
-                {
-                    "ep_mask",
-                    "num_local_tokens",
-                    "doweight_stage1",
-                    "act_scales",
-                    "a1_scale",
-                }
-            ),
+def _cap(specs, weights=None):
+    weights = specs if weights is None else weights
+    return Cap(
+        arch=frozenset({"gfx942", "gfx950"}),
+        act_in=specs,
+        w1=weights,
+        w2=weights,
+        out_dtype=frozenset({dtypes.bf16, dtypes.fp16}),
+        activation=frozenset({"silu", "gelu", "swiglu", "gelutanh"}),
+        gate_mode=frozenset({"separated"}),
+        features=frozenset(
+            {"ep_mask", "num_local_tokens", "doweight_stage1", "act_scales", "a1_scale"}
         ),
     )
 
 
-class CkGemm1(Segment):
+def per_token_fp8():
+    """fp8 per-token `ScaleSpec` of the running arch."""
+    return scale_spec(QuantType.per_Token, dtypes.fp8)
+
+
+def blockscale_fp8():
+    """fp8 `ScaleSpec` with 1x128 activation groups (128x128 weight blocks)."""
+    return scale_spec(QuantType.per_1x128, dtypes.fp8)
+
+
+def a8w8_per_tensor_caps():
+    return (_cap(frozenset({per_tensor_fp8()})),)
+
+
+def a8w8_per_token_caps():
+    return (_cap(frozenset({per_token_fp8()})),)
+
+
+def a8w8_blockscale_caps():
+    return (_cap(frozenset({blockscale_fp8()})),)
+
+
+def per_tensor_int8():
+    return scale_spec(QuantType.per_Tensor, dtypes.i8)
+
+
+def per_token_int8():
+    return scale_spec(QuantType.per_Token, dtypes.i8)
+
+
+def per_token_int4():
+    """int4 weights packed eight to a `uint32`, per-token scales (fp8 activations)."""
+    return scale_spec(QuantType.per_Token, torch.uint32)
+
+
+def int8_per_tensor_caps():
+    return (_cap(frozenset({per_tensor_int8()})),)
+
+
+def int8_per_token_caps():
+    return (_cap(frozenset({per_token_int8()})),)
+
+
+def int4_per_token_caps():
+    return (_cap(frozenset({per_token_fp8()}), frozenset({per_token_int4()})),)
+
+
+def a16w16_caps():
+    """bf16/fp16 activations and weights, unquantized (`QuantType.No`)."""
+    return tuple(
+        _cap(frozenset({scale_spec(QuantType.No, d)}))
+        for d in (dtypes.bf16, dtypes.fp16)
+    )
+
+
+def a4w4_caps():
+    """MXFP4 activations and weights, as the a4w4 path runs them: gfx950, no
+    num_local_tokens or caller-quantized activations."""
+    from .mxfp4 import a4w4_caps
+
+    return tuple(
+        replace(cap, features=cap.features | {"doweight_stage1"}) for cap in a4w4_caps()
+    )
+
+
+def a8w4_caps():
+    """mxfp8 activations into MXFP4 weights, as the a8w4 path runs them: gfx950, gate
+    and up separated."""
+    from .mxfp4 import a8w4_caps
+
+    return tuple(
+        replace(
+            cap,
+            gate_mode=frozenset({"separated"}),
+            features=cap.features | {"doweight_stage1"},
+        )
+        for cap in a8w4_caps()
+    )
+
+
+def mxfp8_caps():
+    """mxfp8 activations and weights, gate and up separated: legacy's CK branch takes
+    them, though `gen_instances.py` builds no f8 1x32 instance ahead of time."""
+    from .mxfp4 import mxfp8_caps
+
+    return tuple(
+        replace(
+            cap,
+            gate_mode=frozenset({"separated"}),
+            features=cap.features | {"doweight_stage1"},
+        )
+        for cap in mxfp8_caps()
+    )
+
+
+def ck_2stage_caps():
+    """The `gen_instances.py` build list: f8 and i8 (and f8 x i4) per-tensor/per-token,
+    f8 1x128, fp4 1x32 (fp4 or fp8 activations), and unquantized f16/b16; and the f8
+    1x32 calls legacy hands the CK branch."""
+    return (
+        a8w8_per_tensor_caps()
+        + a8w8_per_token_caps()
+        + a8w8_blockscale_caps()
+        + int8_per_tensor_caps()
+        + int8_per_token_caps()
+        + int4_per_token_caps()
+        + a4w4_caps()
+        + a8w4_caps()
+        + mxfp8_caps()
+        + a16w16_caps()
+    )
+
+
+def ck_stage1_caps():
+    """Stage 1 always splits w1 into gate and up (`N = w1.size(1) / 2`): g1u1 only."""
+    return tuple(replace(cap, g1u1=frozenset({True})) for cap in ck_2stage_caps())
+
+
+def _ck_dtype(dtype):
+    """The codegen name of a dtype (legacy `dtype2str_dict`), for either fp8; None for
+    a dtype the codegen has no name for."""
+    if dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
+        return "f8"
+    return {
+        dtypes.fp16: "f16",
+        dtypes.bf16: "b16",
+        dtypes.i8: "i8",
+        dtypes.fp4x2: "fp4x2",
+        torch.uint32: "i4",
+        torch.int4: "i4",
+    }.get(dtype)
+
+
+def ck_module_builds(p) -> bool:
+    """False where the CK module of the problem fails to build, so every plan with a
+    CK GEMM raises: 1x128 Swiglu (`gridwise_moe_gemm_blockscale` static-asserts on its
+    activation)."""
+    return not (p.quant_type == QuantType.per_1x128 and p.activation.kind == "swiglu")
+
+
+def _ck_tunable(p) -> bool:
+    """The problems the legacy CK generator lists instances for without raising:
+    per-1x32 only as fp4 x fp4 without Swiglu (fp8 x fp4 goes to CK-Tile), and the
+    activations the codegen maps (`ACT_OP_MAP`) where the module builds."""
+    from csrc.ck_gemm_moe_2stages_codegen.gemm_moe_ck2stages_common import (
+        ACT_OP_MAP,
+    )
+
+    if p.quant_type == QuantType.per_1x32 and not (
+        p.act_in.dtype == p.w1.dtype == dtypes.fp4x2 and p.activation.kind != "swiglu"
+    ):
+        return False
+    return p.activation.kind in ACT_OP_MAP and ck_module_builds(p)
+
+
+@functools.cache
+def _ck_instances(stage, arch, a, b, c, quant, act, doweight, splitk=False):
+    """`(name, MPerBlock)` of the CK instances the codegen builds for one call;
+    `splitk`: the 1x128 split-K stage 1 ones."""
+    from csrc.ck_gemm_moe_2stages_codegen.gemm_moe_ck2stages_common import (
+        get_gemm1_kernels_list,
+        get_gemm2_kernels_list,
+    )
+
+    if stage == 1:
+        _, kernels = get_gemm1_kernels_list(
+            a, b, c, False, quant, act, doweight, True, splitk=splitk, arch=arch
+        )
+    else:
+        _, kernels = get_gemm2_kernels_list(
+            a, b, c, False, quant, not doweight, True, arch=arch
+        )
+    return tuple((k.name, k.MPerBlock) for k in kernels.values())
+
+
+def ck_param_space(segment, p, stage):
+    names = tuple(_ck_dtype(d) for d in (p.act_in.dtype, p.w1.dtype, p.out_dtype))
+    if not (segment.accepts(p) and tunable(p) and _ck_tunable(p)) or None in names:
+        return ()
+    key = (
+        p.arch,
+        *names,
+        int(p.quant_type),
+        p.activation.kind,
+        "doweight_stage1" in p.features,
+    )
+    blockscale = p.quant_type == QuantType.per_1x128
+    nts = (False, True) if blockscale else (False,)
+    fields = {"ksplit": 0} if blockscale and stage == 1 else {}
+    plain = tuple(
+        Params(kernel=name, block_m=block_m, nt=nt, **fields)
+        for block_m in TUNE_BLOCK_MS
+        for name, m_per_block in _ck_instances(stage, *key)
+        if m_per_block == block_m
+        for nt in nts
+    )
+    # Split-K stage 1 applies the activation after the reduction, which
+    # `ck_moe_stage1` does for Silu and Gelu only, without the SiLU clamp.
+    if not (
+        blockscale
+        and stage == 1
+        and names[:2] == ("f8", "f8")
+        and p.activation.kind in ("silu", "gelu")
+        and normalize_swiglu_limit(p.activation.swiglu_limit) is None
+    ):
+        return plain
+    # Some candidates fail and the tuner drops them: the launcher rejects some
+    # splits for KPerBlock 256 (7168 / 8), pipeline v3 writes zeros (todo 5.67).
+    model_dim = p.shape.model_dim
+    ksplits = [k for k in range(2, 9) if model_dim % (128 * k) == 0]
+    return plain + tuple(
+        Params(kernel=name, block_m=block_m, nt=nt, ksplit=ksplit)
+        for block_m in TUNE_BLOCK_MS
+        for name, m_per_block in _ck_instances(1, *key, splitk=True)
+        if m_per_block == block_m
+        for ksplit in ksplits
+        for nt in nts
+    )
+
+
+class CkGemm1(Stage1):
     name = "ck.gemm1"
     prefixes = (kernel_names.CK2STAGES,)
     covers = (Op.GEMM1, Op.ACT)
 
     @property
     def capabilities(self):
-        return a8w8_per_tensor_caps()
+        return ck_stage1_caps()
+
+    def stage1_args(self, run, activation):
+        if run.stage1_func is ck_moe_stage1 and activation.silu_limit is not None:
+            return {"swiglu_limit": activation.silu_limit}
+        return {}
 
     def owns(self, kernel) -> bool:
         """An empty kernelName1 runs the CK heuristic kernel."""
@@ -173,8 +393,37 @@ class CkGemm1(Segment):
             kernel.family == kernel_names.CK2STAGES and kernel.stage == 1
         )
 
+    def declines_row(self, p, row):
+        kernel_name2 = str(row.get("kernelName2", "") or "")
+        if (
+            not row.get("kernelName1")
+            and not overrides.bypass_tuned()
+            and p.w1.dtype
+            not in (dtypes.bf16, dtypes.fp16, torch.uint32, dtypes.fp4x2, dtypes.fp8)
+            and not (
+                p.quant_type == QuantType.per_1x128 and "doweight_stage1" in p.features
+            )
+        ):
+            # get_2stage_cfgs runs ASM stage 1 under the empty name for these weights.
+            return f"tuned row with an empty kernelName1 for {p.w1.dtype} weights"
+        if (
+            p.quant_type == QuantType.per_1x32
+            and p.any_shuffled
+            and not kernel_name2.startswith("flydsl_")
+        ):
+            # get_2stage_cfgs keeps such a row only after its default MXFP4 choices
+            # (FlyDSL, CK-Tile split-K) pass on it.
+            return "tuned CK row for shuffled MXFP4 weights"
+        return None
+
+    def reads(self, p):
+        return (Buf("sorted", None), Buf("tokens", p.act_in))
+
     def produces(self, p, params):
         return Buf("inter", ScaleSpec(p.out_dtype))
+
+    def default_params(self, p):
+        return default_stage1_params(p)
 
     def build(self, p, params):
         return functools.partial(
@@ -187,23 +436,32 @@ class CkGemm1(Segment):
             use_non_temporal_load=params.nt,
         )
 
+    def param_space(self, p):
+        return ck_param_space(self, p, 1)
 
-class CkGemm2(Segment):
+
+class CkGemm2(Stage2):
     name = "ck.gemm2"
     prefixes = (kernel_names.CK2STAGES,)
     covers = (Op.GEMM2, Op.REDUCE)
 
     @property
     def capabilities(self):
-        return a8w8_per_tensor_caps()
+        return ck_2stage_caps()
 
     def owns(self, kernel) -> bool:
         return kernel is None or (
             kernel.family == kernel_names.CK2STAGES and kernel.stage == 2
         )
 
+    def reads(self, p):
+        return (Buf("sorted", None), Buf("inter", p.act_in))
+
     def produces(self, p, params):
         return Buf("out", ScaleSpec(p.out_dtype))
+
+    def default_params(self, p):
+        return Params(kernel="")
 
     def build(self, p, params):
         return functools.partial(
@@ -213,3 +471,6 @@ class CkGemm2(Segment):
             quant_type=p.quant_type,
             use_non_temporal_load=params.nt,
         )
+
+    def param_space(self, p):
+        return ck_param_space(self, p, 2)

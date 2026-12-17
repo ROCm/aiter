@@ -12,7 +12,7 @@ from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import ReductionOp, T
 
-from aiter.ops.flydsl.aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
 
 from ..quant_utils import emit_mx_e8m0_scale
