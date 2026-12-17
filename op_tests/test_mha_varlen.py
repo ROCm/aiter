@@ -1620,7 +1620,8 @@ def _flydsl_varlen_ref(
 
 
 _FLYDSL_VARLEN_SKIP = pytest.mark.skipif(
-    get_gfx_runtime() != "gfx950", reason="the FlyDSL varlen kernel is gfx950-only"
+    get_gfx_runtime() != "gfx950" or not mha_ops._FLYDSL_AVAILABLE,
+    reason="requires FlyDSL on gfx950",
 )
 
 
@@ -1886,14 +1887,25 @@ def test_flash_attn_varlen_func_flydsl_dispatch_order():
     q, k, v = [
         torch.randn(total, h, 128, device="cuda").to(dtypes.fp8) for h in (8, 2, 2)
     ]
+
+    def descale(x, scales):
+        per_head = scales.expand(len(lens), k.size(1)).repeat_interleave(
+            x.size(1) // k.size(1), dim=1
+        )
+        return torch.cat(
+            [t.float() * s[:, None] for t, s in zip(x.split(lens), per_head)]
+        )
+
     lengths = (cu, cu, max_len, max_len)
     for shape, left, expected in [
         ((1,), -1, asm_v3),
         ((2, 2), -1, served),
         ((1,), 64, served),
     ]:
-        scale = torch.ones(shape, device="cuda")
-        v_scale = torch.linspace(0.5, 1.5, scale.numel(), device="cuda").view(shape)
+        n = torch.Size(shape).numel()
+        q_scale = torch.linspace(0.55, 1.05, n, device="cuda").view(shape)
+        k_scale = torch.linspace(0.75, 1.15, n, device="cuda").view(shape)
+        v_scale = torch.linspace(0.5, 1.5, n, device="cuda").view(shape)
         opts = {"causal": True, "window_size": (left, 0, 0)}
         with _record_varlen_kernels() as seen:
             out = aiter.flash_attn_varlen_func(
@@ -1901,23 +1913,27 @@ def test_flash_attn_varlen_func_flydsl_dispatch_order():
                 k,
                 v,
                 *lengths,
-                q_descale=scale,
-                k_descale=scale,
+                q_descale=q_scale,
+                k_descale=k_scale,
                 v_descale=v_scale,
                 **opts,
             )
             other = aiter.flash_attn_varlen_fp8_pertensor_func(
-                q, k, v, scale, scale, v_scale, *lengths, **opts
+                q, k, v, q_scale, k_scale, v_scale, *lengths, **opts
             )
         assert seen == expected * 2
-        v_ref = torch.cat(
-            [
-                x.float() * s[:, None]
-                for x, s in zip(v.split(lens), v_scale.expand(2, 2))
-            ]
-        )
+
         ref, _, _ = _flydsl_varlen_ref(
-            q, k, v_ref, lens, lens, 128**-0.5, True, opts["window_size"], 0.0, None
+            descale(q, q_scale),
+            descale(k, k_scale),
+            descale(v, v_scale),
+            lens,
+            lens,
+            128**-0.5,
+            True,
+            opts["window_size"],
+            0.0,
+            None,
         )
         for result in (out, other):
             assert result.dtype == bf16
@@ -2167,7 +2183,7 @@ if __name__ == "__main__":
     for dtype, shape in itertools.product(args.dtype, PAGED_KV_SPLIT_SHAPES):
         test_flash_attn_varlen_func_paged_kv_num_splits(dtypes.d_dtypes[dtype], *shape)
 
-    if get_gfx_runtime() == "gfx950":
+    if get_gfx_runtime() == "gfx950" and mha_ops._FLYDSL_AVAILABLE:
         test_flash_attn_varlen_func_flydsl_gate()
         test_flash_attn_varlen_func_flydsl_dispatch_order()
         flydsl_rows = [
@@ -2180,7 +2196,7 @@ if __name__ == "__main__":
         )
     else:
         aiter.logger.warning(
-            "%s: the FlyDSL varlen path is gfx950-only; skipping its checks",
+            "%s: skipping varlen checks that require FlyDSL on gfx950",
             get_gfx_runtime(),
         )
 
@@ -3096,6 +3112,13 @@ def test_flash_attn_varlen_func_opus_oversized_kv(d, causal, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+def _can_test_varlen_sink_routing():
+    gfx = get_gfx_runtime()
+    return (gfx == "gfx950" and mha_ops._FLYDSL_AVAILABLE) or (
+        gfx == "gfx942" and mha_ops.ENABLE_CK
+    )
+
+
 @pytest.mark.parametrize(
     "d,hq,hk",
     [(128, 8, 8), (128, 8, 2), (128, 32, 4), (128, 32, 2), (192, 4, 4), (192, 4, 2)],
@@ -3103,9 +3126,9 @@ def test_flash_attn_varlen_func_opus_oversized_kv(d, causal, monkeypatch):
 @pytest.mark.parametrize("use_sink", [False, True])
 def test_varlen_fmha_v3_sink_routing(d, hq, hk, use_sink, monkeypatch):
     """Check that asymmetric heads and GQA retain the learned sink logit."""
-    gfx = get_gfx()
-    if gfx not in ("gfx942", "gfx950"):
-        pytest.skip("v3 varlen sink routing requires gfx942 or gfx950")
+    if not _can_test_varlen_sink_routing():
+        pytest.skip("requires FlyDSL on gfx950 or CK on gfx942")
+    gfx = get_gfx_runtime()
     monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "0")
     monkeypatch.setenv("AITER_DISABLE_FMHA_OPUS", "0")
     torch.manual_seed(0)
@@ -3152,8 +3175,8 @@ def test_flash_attn_varlen_func_sink_bypasses_v3_asm(sink, window, monkeypatch):
     covering the longest sequence is normalized to -1, so it is not SWA and does
     not exclude ASM on its own.
     """
-    if get_gfx() not in ("gfx942", "gfx950"):
-        pytest.skip("fmha_v3_varlen_fwd ASM kernels require gfx942/gfx950")
+    if not _can_test_varlen_sink_routing():
+        pytest.skip("requires FlyDSL on gfx950 or CK on gfx942")
     monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "0")
     seqlens = [256, 192, 320]
     nheads, nheads_k, hdim = 8, 2, 128
@@ -3205,7 +3228,7 @@ def test_flash_attn_varlen_func_sink_bypasses_v3_asm(sink, window, monkeypatch):
     if sink == "none":
         assert seen == ["fmha_v3_varlen_fwd"] and not calls
         return
-    assert seen == ["flydsl" if get_gfx() == "gfx950" else "mha_varlen_fwd"]
+    assert seen == ["flydsl" if get_gfx_runtime() == "gfx950" else "mha_varlen_fwd"]
     (fallback_args,) = calls
     assert fallback_args["window_size_left"] == -1
     assert fallback_args["sink_size"] == sink_size

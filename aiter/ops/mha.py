@@ -5124,6 +5124,32 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         )
 
 
+def _check_triton_varlen_options(logits_soft_cap, window_size):
+    if logits_soft_cap != 0:
+        raise NotImplementedError("Triton varlen does not support logits_soft_cap")
+    if len(window_size) > 2 and window_size[2] != 0:
+        raise NotImplementedError("Triton varlen does not support sink tokens")
+
+
+def _align_triton_varlen_heads(q, k, v, dao_ai):
+    """Keep native split QK heads when both Triton passes support them."""
+    dq, dv = q.size(-1), v.size(-1)
+    if dq == dv:
+        return q, k, v
+    if (
+        not dao_ai
+        and q.dtype != dtypes.fp8
+        and all(n >= 16 and n & (n - 1) == 0 for n in (dv, dq - dv))
+    ):
+        return q, k, v
+    if dq < dv:
+        q = torch.nn.functional.pad(q, (0, dv - dq))
+        k = torch.nn.functional.pad(k, (0, dv - dq))
+    else:
+        v = torch.nn.functional.pad(v, (0, dq - dv))
+    return q, k, v
+
+
 def _pack_varlen_for_triton(cu, padded, *tensors):
     """Move physical padding behind the packed rows without a device sync."""
     if (
@@ -5219,6 +5245,8 @@ def flash_attn_varlen_func(
     ASM v3 before FlyDSL. E4M3 inputs produce BF16 outputs. Use three FP32
     descales, each scalar or shaped (batch, nheads_k), or omit all three
     for unit scales. Training on gfx950 uses Triton for both passes.
+    The gfx950 Triton fallback does not support paged KV, logit soft caps
+    or sink tokens. Its default implementation also rejects a zero left window.
 
     Arguments:
         q: (total_q, nheads, headdim_q), where total_q = total number of query tokens in the batch.
@@ -5436,6 +5464,52 @@ def flash_attn_varlen_func(
             flash_attn_varlen_func as flash_attn_varlen_func_triton,
         )
 
+        if _FMHA_ARCH == "gfx950":
+            from .triton.attention.mha import _resolve_implementation
+
+            _check_triton_varlen_options(logits_soft_cap, window_size)
+            if block_table is not None:
+                raise NotImplementedError("Triton varlen does not support paged KV")
+            dao_ai = _resolve_implementation(None) == "dao_ai"
+            left, right = window_size[:2]
+            if not dao_ai:
+                if left == 0:
+                    raise NotImplementedError(
+                        "Default Triton varlen does not support a zero left window"
+                    )
+                # A zero right window is the bottom-right causal mask.
+                if right == 0 or causal:
+                    causal, window_size = True, (left, -1)
+            if alibi_slopes is not None:
+                batch = cu_seqlens_q.numel() - 1
+                if alibi_slopes.shape == (q.size(1),):
+                    alibi_slopes = alibi_slopes.expand(batch, -1).contiguous()
+                elif alibi_slopes.shape != (batch, q.size(1)):
+                    raise ValueError(
+                        "alibi_slopes must have shape (Hq,) or (batch, Hq)"
+                    )
+            dv = v.size(-1)
+            out_dtype = dtypes.bf16 if q.dtype == dtypes.fp8 else q.dtype
+            if out is not None and (
+                out.shape != (*q.shape[:-1], dv)
+                or out.device != q.device
+                or out.dtype != out_dtype
+            ):
+                raise ValueError(
+                    "out must match the varlen result shape, device and dtype"
+                )
+            if softmax_scale is None and q.size(-1) != dv:
+                # Padding Q/K must not change the original scale.
+                softmax_scale = q.size(-1) ** -0.5
+            # Dao-AI and the masked packing operations require a 16-bit input.
+            if q.dtype == dtypes.fp8 and (
+                dao_ai
+                or cu_seqlens_q_padded is not None
+                or cu_seqlens_k_padded is not None
+            ):
+                q, k, v = (t.to(out_dtype) for t in (q, k, v))
+            q, k, v = _align_triton_varlen_heads(q, k, v, dao_ai)
+
         # Triton only reads logical offsets. Pack padded training inputs
         # and restore Q's physical layout on return.
         q_index = None
@@ -5465,26 +5539,29 @@ def flash_attn_varlen_func(
             return_lse=return_lse,
             return_attn_probs=return_attn_probs,
             block_table=block_table,
-            out=out if q_index is None else None,
+            out=None if _FMHA_ARCH == "gfx950" else out,
             sink=sink_ptr,
         )
-        if q_index is None:
+        if _FMHA_ARCH != "gfx950":
             return result
         values = list(result) if isinstance(result, tuple) else [result]
-        y = values[0].index_select(0, q_index)
-        if out is None:
-            values[0] = y.masked_fill(~valid[:, None, None], 0)
-        else:
-            values[0] = out.copy_(torch.where(valid[:, None, None], y, out))
+        y = values[0]
+        if y.size(-1) != dv:
+            y = y[..., :dv]
+        if y.dtype != out_dtype:
+            y = y.to(out_dtype)
+        if q_index is not None:
+            y = y.index_select(0, q_index)
+            y = torch.where(valid[:, None, None], y, 0 if out is None else out)
+        values[0] = y if out is None else out.copy_(y)
         if return_lse:
-            from .triton.attention.mha import _resolve_implementation
-
-            # Dao-AI stores LSE as [heads, rows], default as [rows, heads].
-            axis = 1 if _resolve_implementation(None) == "dao_ai" else 0
-            mask = valid[None, :] if axis else valid[:, None]
-            values[1] = (
-                values[1].index_select(axis, q_index).masked_fill(~mask, -torch.inf)
-            )
+            # Preserve the original layout saved for Triton's backward.
+            lse = values[1] if dao_ai else values[1].transpose(0, 1)
+            if q_index is not None:
+                lse = lse.index_select(1, q_index).masked_fill(
+                    ~valid[None, :], -torch.inf
+                )
+            values[1] = lse
         return tuple(values) if isinstance(result, tuple) else values[0]
     return FlashAttnVarlenFunc.apply(
         q,
@@ -6049,6 +6126,10 @@ def flash_attn_varlen_fp8_pertensor_func(
             k_descale=k_descale,
             v_descale=v_descale,
         )
+    if _FMHA_ARCH == "gfx950":
+        _check_triton_varlen_options(logits_soft_cap, window_size)
+        if sink_ptr is not None:
+            raise NotImplementedError("Triton FP8 varlen does not support sink_ptr")
     # The gfx1250 FP8 D192x128 ASM kernel is reached through
     # _flash_attn_varlen_forward, which takes it before CK; with CK disabled,
     # go there only for calls that kernel accepts (same gate, same arguments).

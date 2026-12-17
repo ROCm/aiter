@@ -40,6 +40,7 @@ import torch
 import torch.nn.functional as F
 
 from ...jit.utils import chip_info
+from ...utility.graph_alloc import capture_scoped_cache, persistent_alloc
 from .fmha_bwd_gfx942 import flash_attn_varlen_bwd_gfx942
 from .kernels.fmha_gfx1201.flash_attn_func import (
     build_flash_attn_func_module,
@@ -1326,10 +1327,11 @@ def _varlen_layout(t, alignment=1):
     return t
 
 
-@cache
+@capture_scoped_cache
 def _fp8_fwd_one(device):
     """The descale of a call with no descales: 1, on ``device``."""
-    return torch.ones(1, dtype=torch.float32, device=device)
+    with persistent_alloc(device):
+        return torch.ones(1, dtype=torch.float32, device=device)
 
 
 def _fp8_fwd_descales(q, descales, batch, num_kv_heads):

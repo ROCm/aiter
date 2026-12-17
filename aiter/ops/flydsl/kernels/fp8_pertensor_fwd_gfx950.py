@@ -771,13 +771,6 @@ def build_fp8_pertensor_fwd(
                 ph_off = u64(gload(rng_base, fx.Int64(8), 1, fx.Int64, 8)[0]) + u64(
                     (batch * num_heads + head) * WAVE + ph_s * 32
                 )
-                ph_keys = [
-                    (
-                        u32(seed) + u32((r * 0x9E3779B9) & 0xFFFFFFFF),
-                        u32(seed >> 32) + u32((r * 0xBB67AE85) & 0xFFFFFFFF),
-                    )
-                    for r in range_constexpr(7)
-                ]
                 ph_row = u32(q_row >> 5)
                 # LDS of the pair: [wave of the pair][g * 4 + i][j] rows of 16 bytes.
                 rng_pair = (wave // 2) * (RNG_BYTES // 2)
@@ -789,29 +782,14 @@ def build_fp8_pertensor_fwd(
                     + (l16 % 2) * 8
                 )
 
-                def mulhilo(a, b):
-                    prod = u64(b) * u64(a)
-                    return u32(prod), u32(prod >> 32)
-
-                def philox(key):
-                    """The 4 words of the output for one key."""
-                    ctr = ph_off + u64(key & 31)
-                    c = [u32(ctr), u32(ctr >> 32), ph_row, u32(key >> 5)]
-                    for r in range_constexpr(7):
-                        lo0, hi0 = mulhilo(0xD2511F53, c[0])
-                        lo1, hi1 = mulhilo(0xCD9E8D57, c[2])
-                        c = [
-                            hi1 ^ c[1] ^ ph_keys[r][0],
-                            lo1,
-                            hi0 ^ c[3] ^ ph_keys[r][1],
-                            lo0,
-                        ]
-                    return c
-
                 def rng_fill(kv0):
                     """The lane's two outputs of the key tile, to LDS."""
                     for n in range_constexpr(2):
-                        c = philox(kv0 + g * 4 + ph_j * 16 + ph_i + n)
+                        key = kv0 + g * 4 + ph_j * 16 + ph_i + n
+                        ctr = ph_off + u64(key & 31)
+                        c = fx.random.universal.philox(
+                            seed, u32(ctr), u32(ctr >> 32), ph_row, u32(key >> 5), 7
+                        )
                         for half in range_constexpr(2):
                             words = Vec.from_elements(
                                 [fx.Int32(c[half * 2]), fx.Int32(c[half * 2 + 1])],
