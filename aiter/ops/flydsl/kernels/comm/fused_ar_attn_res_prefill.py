@@ -138,7 +138,6 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
     A_TOTAL = H // ATOM
     assert THREADS % WORLD_ == 0
     assert NWG <= 1024, "per-block flag slots"
-    STRIDE = NWG * TNUM
     APT = (A_TOTAL + THREADS - 1) // THREADS
     TAIL = A_TOTAL % THREADS != 0
     ROW_I32 = H // 2
@@ -184,12 +183,11 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
         # sizes from the token count M (a launch argument): rows owned per rank, packs per rank's part, its first
-        # pack, reduce-scatter iterations, phase-2 turns
+        # pack, phase-2 turns
         M_ = fx.Int32(m_rows)
         MR_ = M_ // fx.Int32(WORLD_)
         PART_ = MR_ * fx.Int32(A_TOTAL)
         START_ = fx.Int32(RANK) * PART_
-        ITER_ = (PART_ + fx.Int32(STRIDE - 1)) // fx.Int32(STRIDE)
         TURNS_ = (M_ + fx.Int32(NWG - 1)) // fx.Int32(NWG)
         warp_id = tid // fx.Int32(TNUM)
         lane = tid % fx.Int32(TNUM)
@@ -329,72 +327,40 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
         _barrier()
 
         # ---- phase 1: reduce-scatter (main's stage 1) ----
-        if const_expr(RSW != NWG):
-            STRIDE_R = RSW * TNUM
-            ITER_R = (PART_ + fx.Int32(STRIDE_R - 1)) // fx.Int32(STRIDE_R)
-            if (bid >= fx.Int32(0)) & (bid < fx.Int32(RSW)):  # bid >= 0: see cq_iscp
-                itw = fx.Int32(0)
-                while itw < ITER_R:
-                    if const_expr(CPQ):  # noqa: SIM102
-                        if itw % CQ_IPQ == fx.Int32(0):
-                            # the peers' chunk itw // CQ_IPQ of this rank's part is in their registered buffers
-                            if tid < fx.Int32(WORLD_) and tid != fx.Int32(RANK):
-                                C.spin_until_reached_i32_system(
-                                    faddr(
-                                        fx.Int32(CHF_OFF + GB * CHQ_MAX * WORLD)
-                                        + (itw // CQ_IPQ) * fx.Int32(WORLD)
-                                        + tid
-                                    ),
-                                    cq_ep,
-                                    acquire=not CPQ_L,
-                                )
-                            _barrier()
-                    idxw = (
-                        START_ + bid * fx.Int32(TNUM) + lane + itw * fx.Int32(STRIDE_R)
-                    )
-                    livew = idxw < (START_ + PART_)
-                    vw = _ld16(src_in, livew.select(idxw, START_))
-                    for e in range_constexpr(4):
-                        fx.ptr_store(
-                            vw[e], sh + fx.Int64(tid * fx.Int32(4) + fx.Int32(e))
-                        )
-                    _lds_barrier()
-                    if warp_id == fx.Int32(0):
-                        accw = atom_bf16_to_f32(
-                            fx.Vector.from_elements(
-                                [
-                                    fx.Int32(sh[lane * fx.Int32(4) + fx.Int32(e)])
-                                    for e in range_constexpr(4)
-                                ],
-                                fx.Int32,
+        # Workgroups 0..RSW-1 take TNUM packs each per pass, warp w (= source rank w) loading lane's pack: pass itw,
+        # workgroup bid, lane l reads pack START_ + l + bid * TNUM + itw * RSW * TNUM, the layout
+        # ((TNUM, RSW), ITER):((1, TNUM), RSW * TNUM). The by-source LDS stage puts element e of thread
+        # tid = w * TNUM + l at sh[tid * 4 + e], the layout (4, TNUM, WORLD):(1, 4, 4 * TNUM); warp 0 sums the WORLD
+        # sources of its lane. Hand-written index arithmetic: ITER and the part length are runtime (M is a launch
+        # argument), and these few lines are the whole map.
+        STRIDE_R = RSW * TNUM
+        ITER_R = (PART_ + fx.Int32(STRIDE_R - 1)) // fx.Int32(STRIDE_R)
+
+        def rs_passes():
+            itw = fx.Int32(0)
+            while itw < ITER_R:
+                if const_expr(CPQ):  # noqa: SIM102
+                    if itw % CQ_IPQ == fx.Int32(0):
+                        # the peers' chunk itw // CQ_IPQ of this rank's part is in their registered buffers
+                        if tid < fx.Int32(WORLD_) and tid != fx.Int32(RANK):
+                            C.spin_until_reached_i32_system(
+                                faddr(
+                                    fx.Int32(CHF_OFF + GB * CHQ_MAX * WORLD)
+                                    + (itw // CQ_IPQ) * fx.Int32(WORLD)
+                                    + tid
+                                ),
+                                cq_ep,
+                                acquire=not CPQ_L,
                             )
-                        )
-                        for r in range_constexpr(1, WORLD_):
-                            basew = (fx.Int32(r * TNUM) + lane) * fx.Int32(4)
-                            accw = accw + atom_bf16_to_f32(
-                                fx.Vector.from_elements(
-                                    [
-                                        fx.Int32(sh[basew + fx.Int32(e)])
-                                        for e in range_constexpr(4)
-                                    ],
-                                    fx.Int32,
-                                )
-                            )
-                        if livew:
-                            _st16(my_tmp, idxw - START_, atom_f32_to_bf16(accw))
-                    _lds_barrier()
-                    itw = itw + fx.Int32(1)
-        else:
-            it = fx.Int32(0)
-            while it < ITER_:
-                idx = START_ + bid * fx.Int32(TNUM) + lane + it * fx.Int32(STRIDE)
-                live = idx < (START_ + PART_)
-                v = _ld16(src_in, live.select(idx, START_))
+                        _barrier()
+                idxw = START_ + bid * fx.Int32(TNUM) + lane + itw * fx.Int32(STRIDE_R)
+                livew = idxw < (START_ + PART_)
+                vw = _ld16(src_in, livew.select(idxw, START_))
                 for e in range_constexpr(4):
-                    fx.ptr_store(v[e], sh + fx.Int64(tid * fx.Int32(4) + fx.Int32(e)))
+                    fx.ptr_store(vw[e], sh + fx.Int64(tid * fx.Int32(4) + fx.Int32(e)))
                 _lds_barrier()
                 if warp_id == fx.Int32(0):
-                    acc = atom_bf16_to_f32(
+                    accw = atom_bf16_to_f32(
                         fx.Vector.from_elements(
                             [
                                 fx.Int32(sh[lane * fx.Int32(4) + fx.Int32(e)])
@@ -404,20 +370,26 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
                         )
                     )
                     for r in range_constexpr(1, WORLD_):
-                        base = (fx.Int32(r * TNUM) + lane) * fx.Int32(4)
-                        acc = acc + atom_bf16_to_f32(
+                        basew = (fx.Int32(r * TNUM) + lane) * fx.Int32(4)
+                        accw = accw + atom_bf16_to_f32(
                             fx.Vector.from_elements(
                                 [
-                                    fx.Int32(sh[base + fx.Int32(e)])
+                                    fx.Int32(sh[basew + fx.Int32(e)])
                                     for e in range_constexpr(4)
                                 ],
                                 fx.Int32,
                             )
                         )
-                    if live:
-                        _st16(my_tmp, idx - START_, atom_f32_to_bf16(acc))
+                    if livew:
+                        _st16(my_tmp, idxw - START_, atom_f32_to_bf16(accw))
                 _lds_barrier()
-                it = it + fx.Int32(1)
+                itw = itw + fx.Int32(1)
+
+        if const_expr(RSW != NWG):
+            if (bid >= fx.Int32(0)) & (bid < fx.Int32(RSW)):  # bid >= 0: see cq_iscp
+                rs_passes()
+        else:
+            rs_passes()
 
         # ---- phase-2 buffers and per-thread columns ----
         def bufs():

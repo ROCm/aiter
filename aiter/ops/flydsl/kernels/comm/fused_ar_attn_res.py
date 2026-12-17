@@ -400,11 +400,17 @@ def build(
         res_buf = _buffer_ptr(_to_sgpr_i64(buf_base_i64(res_ptr)), T.i32, 16, NREC)
         bank_buf = _buffer_ptr(_to_sgpr_i64(buf_base_i64(bank_ptr)), T.i32, 16, NREC)
         cw_buf = _buffer_ptr(_to_sgpr_i64(buf_base_i64(cw_ptr)), T.f32, 16, NREC)
+
+        # gpart, the exchange of the row partials between a row's NWG workgroups: per token row t a doubled ring of
+        # 2 * NWG slots of NPC (value, tag) words of 8 B, the layout (NPC, 2 * NWG, M):(1, NPC, 2 * NWG * NPC) in words.
+        # Its four uses must agree: the epoch read (slot g, word 0's tag), the publish (slot g, word lane), its mirror
+        # (slot g + NWG) and the poll (slots g + 1 .. g + NWG - 1); all go through gslot.
+        def gslot(s_):
+            return t * fx.Int32(2 * NWG * NPC) + s_ * fx.Int32(NPC)
+
         # counter_ptr carries gpart's address: the epoch is the tag (hi dword) of this workgroup's own slot, lane 0
         counter_addr = (
-            buf_base_i64(counter_ptr)
-            + fx.Int64(t * fx.Int32(2 * NWG) + g) * fx.Int64(NPC * 8)
-            + fx.Int64(4)
+            buf_base_i64(counter_ptr) + fx.Int64(gslot(g)) * fx.Int64(8) + fx.Int64(4)
         )
         if const_expr(NWG > 1):
             epoch_raw = fx.Int32(C.load_i32_global_agent(counter_addr))
@@ -480,7 +486,10 @@ def build(
                 fidx = _finish_idx(lane, N_CAND, NG, HALFD, PERM)
                 pub_idx = _pub_idx(lane, N_CAND, NV, PERM)
                 # this wave's LDS staging addresses (lane-only), in 16 B units: the * 4 keeps the 16 B alignment the
-                # b128 accesses need
+                # b128 accesses need. xpose holds NCOL atoms per lane: the store layout (NCOL, WAVE, NWAVES):(1, NCOL,
+                # WAVE * NCOL); the MFMA reads lane l's operand from column (l % 16) % NCOL of row group l // 16. The
+                # % NCOL clamp is not affine and stays explicit: without it lane 63 reads past the array when NCOL < 16
+                # (those columns of C are unused).
                 xbase_p = fx.Int32(
                     wave * fx.Int32(WAVE * NCOL) + lane * fx.Int32(NCOL)
                 ) * fx.Int32(ATOM_I32)
@@ -500,12 +509,7 @@ def build(
                     )
                     lane8z = fx.Uint32(lane8).to(fx.Int64)
                     pub_base = fx.Int64(
-                        gaddr
-                        + fx.Int64(
-                            (t * fx.Int32(2 * NWG * NPC) + g * fx.Int32(NPC))
-                            * fx.Int32(8)
-                        )
-                        + lane8z
+                        gaddr + fx.Int64(gslot(g) * fx.Int32(8)) + lane8z
                     )
             xbase = xbase_p
 
