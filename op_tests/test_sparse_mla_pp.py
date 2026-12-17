@@ -71,6 +71,27 @@ def assert_reference(q, kv, rows, qs, ks, out, lse, sample=None):
         torch.testing.assert_close(lse[i], logits.logsumexp(-1), rtol=0, atol=0.04)
 
 
+def test_pp_auto_splits():
+    from aiter.ops.asm.mla_pp import _auto_splits
+
+    for n, expected in (
+        (1, 16),
+        (8, 16),
+        (9, 8),
+        (16, 8),
+        (17, 4),
+        (64, 4),
+        (65, 2),
+        (128, 2),
+        (129, 1),
+        (512, 1),
+        (16384, 1),
+    ):
+        assert _auto_splits(n, n * 2048) == expected
+        assert _auto_splits(n, 0) == 1
+        assert _auto_splits(n, n * 512) == min(expected, 4)
+
+
 def test_pp_ragged_refills(pp):
     gen = torch.Generator(device="cuda").manual_seed(1967)
     counts = [0, 1, 63, 64, 65, 127, 128, 129, 193, 257, 512, 2051, 2176, 2304]

@@ -152,6 +152,15 @@ def _decline(reason):
     logger.debug("Sparse MLA PP fallback: %s", reason)
 
 
+def _auto_splits(queries: int, entries: int) -> int:
+    # MI355X, ~2K IDs per query. Limit splits for short CSR rows without
+    # reading GPU offsets. Each pair of wave groups processes 128 IDs.
+    for limit, splits in ((8, 16), (16, 8), (64, 4), (128, 2)):
+        if queries <= limit and entries >= queries * splits * 128:
+            return splits
+    return 1
+
+
 def try_mla_pp(
     q, kv, indptr, indices, q_scale, kv_scale, out, return_lse, scale, kv_splits=None
 ):
@@ -163,7 +172,9 @@ def try_mla_pp(
     if q.ndim != 3 or q.shape[1:] != (32, 512):
         return _decline("expected H32/D512 queries")
     n = q.shape[0]
-    if n >= 512 and kv_splits in (None, 1):
+    if n > 0 and kv_splits is None:
+        num_splits = _auto_splits(n, indices.numel())
+    elif n > 512 and kv_splits == 1:
         num_splits = 1
     elif 1 <= n <= 512 and kv_splits in (1, 2, 4, 8, 16, 32):
         num_splits = int(kv_splits)

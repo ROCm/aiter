@@ -127,9 +127,7 @@ def bench_case(args, kv, q, ids, masked, eviction, seed):
             splits = args.pp_splits
         for split in splits:
             if args.backend == "pp":
-                if (queries < 512 and split == "default") or (
-                    queries > 512 and split not in ("default", "1")
-                ):
+                if queries > 512 and split not in ("default", "1"):
                     continue
                 arm = "pp" if split == "default" else f"pp_{split}"
             elif args.backend == "base":
@@ -230,12 +228,6 @@ def main():
         kv = make_pool(slots)
         for mode in args.modes:
             for queries in args.queries:
-                if (
-                    args.backend == "pp"
-                    and queries < 512
-                    and args.pp_splits == ["default"]
-                ):
-                    continue
                 for seed in args.seeds:
                     masked = mode == "masked"
                     q, ids = make_inputs(kv, queries, keys, masked, seed)
