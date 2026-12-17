@@ -34,9 +34,10 @@ BF16_LDS_LIMIT_BYTES = 64 * 1024
 MXFP4_LDS_LIMIT_BYTES = 160 * 1024
 PAGE_ID_STAGE_LIMIT = 4096  # i32 page ids, 16 KiB of LDS.
 LDS_BYTES_PER_CU = 160 * 1024  # gfx950; NHD runs only there.
-# gfx942 K/V streaming (PaDecodeTraits.STREAM_KV): lane K-row bytes from which
-# a single or two M-tiles stream on busy grids and from which every tile
-# streams, head groups per K load piece, K pieces and V head chunks in flight.
+# K/V streaming on gfx942 and gfx950 (PaDecodeTraits.STREAM_KV): lane K-row
+# bytes from which a single (gfx950: 512) or two M-tiles stream on busy grids
+# and from which every tile streams, head groups per K load piece, K pieces and
+# V head chunks in flight.
 STREAM_KV_ROW_BYTES = 384
 STREAM_KV_TWO_MTILE_ROW_BYTES = 256
 STREAM_KV_MTILES_ROW_BYTES = 1024
@@ -616,8 +617,12 @@ class PaDecodeSchedule:
         # latency (STREAM_KV; gfx942 V prefetch and WAVES_PER_EU_2).
         busy_grid = split_workgroups * query_splits > num_compute_units
         # Two waves per SIMD only pay when two CTAs per CU have work.
+        # Only gfx942 reads it (WAVES_PER_EU_2): elsewhere it would only key
+        # identical kernels twice.
         two_per_cu = (
-            busy_grid and split_workgroups * query_splits >= 2 * num_compute_units
+            "gfx94" in arch
+            and busy_grid
+            and split_workgroups * query_splits >= 2 * num_compute_units
         )
         # gfx942: a sliding window bounds every task to a few tiles, so
         # streaming them only pays from three CTAs per CU (BF16 MTP4 windows
@@ -703,9 +708,9 @@ class PaDecodeSchedule:
         # splits forced by LDS only gain when tasks are long. Several KV heads
         # launch head-major on small grids, where the plan's empty slots
         # otherwise delay every head after the first. gfx950 gains only while
-        # at most a quarter of the CUs hold work (on fuller grids slot-major
-        # order ran up to 1.25x faster), and not for BF16 rows past D128
-        # (0.91-0.93x on LDS-forced splits).
+        # the tasks, counted before query splits, fill at most a quarter of the
+        # CUs (on fuller grids slot-major order ran up to 1.25x faster), and
+        # not for BF16 rows past D128 (0.91-0.93x on LDS-forced splits).
         split_major = (
             "gfx94" in arch
             or (
