@@ -554,10 +554,16 @@ DEV void s1_epilogue(const Params& p,
                      const WaveIds& w)
 {
     constexpr int GATE_TILES = C.n_tiles / 2;
-    const float inv_gs_gate  = p.inv_gs[2 * e];
-    const float inv_gs_up    = p.inv_gs[2 * e + 1];
-    const int I              = p.n_out;
-    const int n_begin        = (w.nblock * C.waves + w.wave_n) * 16 * GATE_TILES;
+    // Workaround for a clang 24 (ROCm 10.1) codegen issue (SLP, since LLVM 86aaf7b55ef5):
+    // with VGPR scales it packs acc * inv_gs into v_pk_mul_f32 with op_sel:[0,1] on a
+    // VGPR pair, whose lo half read 0 in lanes 48-63 on gfx950 (intermittent wrong
+    // rows). e is wave-uniform, so keep the scales in SGPRs.
+    const float inv_gs_gate = __builtin_bit_cast(
+        float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, p.inv_gs[2 * e])));
+    const float inv_gs_up = __builtin_bit_cast(
+        float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, p.inv_gs[2 * e + 1])));
+    const int I       = p.n_out;
+    const int n_begin = (w.nblock * C.waves + w.wave_n) * 16 * GATE_TILES;
 #pragma unroll
     for(int m = 0; m < MA; m++)
     {
