@@ -740,6 +740,24 @@ def gemm_mxfp4_asm(
     ``[M,N]`` output with the requested dtype on A's device, as in Gluon.
     An empty batch returns empty output buffers without launching a kernel."""
     require_gfx1250_asm("gemm_mxfp4_asm")
+    if kernelName and "_iod" in kernelName:
+        from aiter.ops.gemm_iod_locality import (
+            _resolve_f4_launch_geometry,
+            is_iod_packed,
+            verify_cluster_bijection,
+        )
+
+        if not (is_iod_packed(B, "mxfp4") and is_iod_packed(ScaleB, "mxfp4")):
+            raise ValueError(
+                f"{kernelName} requires IOD-repacked MXFP4 B and ScaleB from prepare_mxfp4_iod"
+            )
+        if A.shape[0] > 0:
+            gx, gy, cx, cy = _resolve_f4_launch_geometry(A.shape[0], B.shape[0])
+            if cx != 4 or cy not in (2, 4) or gx < 2 or gx % 2 != 0:
+                raise ValueError(
+                    f"{kernelName} requires cluster 4x2 or 4x4 with even grid_x (got {cx}x{cy}, grid {gx}x{gy})"
+                )
+            verify_cluster_bijection(A.device, gx * cx, gy * cy, cx, cy, 2)
     M = A.shape[0]
     N = B.shape[0]
     out = _alloc_f4gemm_out(M, N, dtype, A.device, y)

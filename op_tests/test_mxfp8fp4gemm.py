@@ -487,11 +487,24 @@ def test_gemm(
             splitk=splitk if knl_name == "auto" else requested_splitk,
         )
 
-    if knl and "_iod" in knl:
+    iod_unsup = None
+    if intype == "a8w8" and outtype == "bf16" and apre and knl and "_iod" in knl:
         from aiter.ops.gemm_iod_locality import prepare_mxfp8_iod
 
-        b_iod, sb_iod = prepare_mxfp8_iod(inp["B"], inp["sB"], N, K)
-        asm_args = (inp["A"], b_iod, inp["sA"], sb_iod)
+        try:
+            b_iod, sb_iod = prepare_mxfp8_iod(
+                inp["B"],
+                inp["sB"],
+                M,
+                N,
+                K,
+                splitk=splitk,
+                cluster_y=geometry[3] if geometry else 4,
+            )
+            asm_args = (inp["A"], b_iod, inp["sA"], sb_iod)
+        except ValueError as exc:
+            iod_unsup = str(exc)
+            asm_args = (inp["A"], inp["B"], inp["sA"], inp["sB"])
     else:
         asm_args = (inp["A"], inp["B"], inp["sA"], inp["sB"])
     candidates = {"asm": (run_asm, asm_args)}
@@ -525,13 +538,15 @@ def test_gemm(
     # skipped. Other failures (OOM, memory faults, ...) must propagate.
     # An explicit --knl-name that isn't in the cfg is a real error (typo / missing
     # build). A name resolved from the CSV is still a default selection.
-    _NOT_SUPPORTED_MARKERS = ("cannot get heuristic kernel",)
+    _NOT_SUPPORTED_MARKERS = ("cannot get heuristic kernel", "direct IOD requires")
     if not knl_name:
         _NOT_SUPPORTED_MARKERS += ("kernel not in cfg_mxfp8fp4gemm",)
     if explicit_splitk:
         _NOT_SUPPORTED_MARKERS += ("invalid splitk=",)
     for name, (cand, cand_args) in candidates.items():
         try:
+            if iod_unsup is not None:
+                raise ValueError(iod_unsup)
             out, us = run_perftest(
                 cand,
                 *cand_args,

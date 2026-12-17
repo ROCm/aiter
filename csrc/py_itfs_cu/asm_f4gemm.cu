@@ -181,7 +181,11 @@ static bool supports_shape(const Config& cfg, int M, int N, int K)
     if(M % m_align || N % F4GEMM_N_ALIGN || K % F4GEMM_K_ALIGN)
         return false;
     if(cfg.ps_mode == 1)
+    {
+        if(cfg.knl_name.find("_iod") != std::string::npos)
+            return N % 1024 == 0 && K >= 256 && K % 256 == 0;
         return true;
+    }
     return cfg.ps_mode == 0 && cfg.tile_m == 192 && cfg.tile_n == 256 &&
            cfg.cluster_x == 4 && cfg.cluster_y == 4 && cfg.intype == "mxfp4" &&
            cfg.outtype == "bf16" && cfg.a_preshuffle == 0 && cfg.scale == 1 &&
@@ -201,6 +205,8 @@ static std::tuple<std::string, int> get_heuristic_kernel(
         if(el.first.find(arch_id) != 0)
             continue;
         const auto& cfg = el.second;
+        if(cfg.knl_name.find("_iod") != std::string::npos)
+            continue;
         if(cfg.intype != intype || cfg.a_preshuffle != a_preshuffle)
             continue;
         if(cfg.outtype != outtype)
@@ -437,6 +443,14 @@ static void f4gemm_launch(aiter_tensor_t* A,
         cfg.knl_name, [&]() { return AiterAsmKernel(cfg.knl_name.c_str(), cfg.co_name.c_str()); });
 
     const auto geometry = get_launch_geometry(cfg, Mdim, Ndim);
+    if(cfg.knl_name.find("_iod") != std::string::npos)
+    {
+        AITER_CHECK(geometry.cluster_x == 4 &&
+                        (geometry.cluster_y == 2 || geometry.cluster_y == 4) &&
+                        geometry.grid_x >= 2 && geometry.grid_x % 2 == 0,
+                    __func__,
+                    ": _iod kernel requires runtime cluster 4x2 or 4x4 with even grid_x");
+    }
     const int gdx = geometry.grid_x * geometry.cluster_x;
     const int gdy = geometry.grid_y * geometry.cluster_y;
     const int gdz = 1;
