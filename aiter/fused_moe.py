@@ -407,6 +407,12 @@ def fused_moe(
 ):
     """Run fused MoE, dispatching to FHMoE when shared-expert tensors are present.
 
+    ``output`` (optional) receives the result and is returned. Its byte range
+    must not overlap any input the call still reads: ``hidden_states``,
+    ``topk_ids``, ``topk_weight``, the weights and their scales. Only
+    ``hidden_states`` is checked at run time; disjoint views of the same storage
+    are fine.
+
     ``deterministic=True`` gives bitwise the same output for a token whatever the
     batch, and from run to run: the FlyDSL kernels with one K structure for
     every token count, no split-K, and the non-atomic reduce epilogue in stage 2
@@ -933,9 +939,9 @@ def fused_moe_(
     Returns a new ``[M, model_dim]`` tensor of ``dtype`` (``hidden_states``'
     dtype when None), ``M = topk_ids.shape[0]``, ``model_dim = w2.shape[1]``.
     Given ``output`` -- contiguous, of exactly that shape, dtype and device, not
-    overlapping ``hidden_states`` -- the result is written into it and
-    ``output`` itself is returned. Nothing else is written through the
-    arguments, except under the stage-2 scatter below.
+    overlapping any input (only ``hidden_states`` is checked) -- the result is
+    written into it and ``output`` itself is returned. Nothing else is written
+    through the arguments, except under the stage-2 scatter below.
 
     This is the layer beneath the public ``fused_moe``, whose signature stays
     as callers know it. That function sends a call with shared experts (any
