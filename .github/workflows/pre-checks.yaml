@@ -78,6 +78,7 @@ jobs:
       - name: Run heavy CI gate tests
         run: |
           python3 -m pytest -q tests/test_heavy_ci_gate.py
+          python3 .github/scripts/aiter_test_workflow_selftest.py
           python3 .github/scripts/aiter_heavy_ci_status_selftest.py
 
   black:
