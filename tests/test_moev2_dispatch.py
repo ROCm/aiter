@@ -2053,6 +2053,29 @@ def test_a_bf16_clamp_ck_does_not_apply_runs_on_flydsl(activation):
 
 
 @pytest.mark.parametrize(
+    "quant", [QuantType.per_Tensor, QuantType.per_Token, QuantType.per_1x128]
+)
+def test_an_8bit_swiglu_clamp_ck_does_not_apply_is_declined(monkeypatch, quant):
+    """CK and ASM apply Swiglu's built-in 7.0 only; legacy runs them for any limit
+    (a legacy bug), v2 declines another one (inf: none) where no kernel applies it."""
+    from aiter.moev2.migration import a8w8_blockscale, a8w8_pt, a8w8_ptok
+
+    _patch_lookup(monkeypatch, lambda problem: None)
+    path = {QuantType.per_1x128: a8w8_blockscale, QuantType.per_Tensor: a8w8_pt}
+    args = (64, 7168, 256, 256, 8, dtypes.bf16, dtypes.fp8, dtypes.fp8, quant, True)
+    args += (ActivationType.Swiglu, False, 0, 0)
+    for limit in (None, 0.0, 7.0, 3.0, math.inf):
+        p = MoeProblem.from_legacy_key(
+            *args, arch="gfx950", cu_num=256, swiglu_limit=limit
+        )
+        res = resolver.resolve(p, path.get(quant, a8w8_ptok).SEGMENTS)
+        if limit in (3.0, math.inf):
+            assert res.plan is None, (limit, res.plan.structure())
+        else:
+            assert res.plan is not None, (limit, res.declined)
+
+
+@pytest.mark.parametrize(
     "change",
     [
         {"doweight": True},

@@ -62,14 +62,18 @@ def _silu_clamp(problem):
     )
 
 
-def _clamp_ck_skips(problem):
-    """A clamp CK stage 1 does not apply to bf16: SiLU, or Swiglu other than 7.0."""
+def _swiglu_clamp_not_7(problem):
     from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT
 
-    clamp = problem.activation.swiglu_limit
-    if problem.activation.kind == "swiglu":
-        return clamp != SWIGLU_DEFAULT_LIMIT
-    return _silu_clamp(problem)
+    return (
+        problem.activation.kind == "swiglu"
+        and problem.activation.swiglu_limit != SWIGLU_DEFAULT_LIMIT
+    )
+
+
+def _clamp_ck_skips(problem):
+    """A clamp CK stage 1 does not apply to bf16: SiLU, or Swiglu other than 7.0."""
+    return _silu_clamp(problem) or _swiglu_clamp_not_7(problem)
 
 
 def _interleaved(problem):
@@ -222,15 +226,28 @@ KNOWN = (
         "default is ranked (`whole_graph.flydsl_clamps_by_default`)",
     ),
     Known(
-        "an MXFP4/MXFP8 SiLU clamp off the FlyDSL layouts (5.157)",
-        frozenset({"a4w4", "a8w4", "mxfp8"}),
-        r"^ranking (a4w4|a8w4|mxfp8)\[[^]]*\]: flydsl\.gemm1, flydsl\.gemm2: no default "
-        r"params",
-        _silu_clamp,
-        "CK and CK-Tile apply no per_1x32 SiLU clamp; the FlyDSL kernels that do need "
-        "preshuffled weights, no doweight_stage1, and for fp8 activations gate/up "
-        "interleaved or w1 tagged separated (`mxfp4.flydsl_mxfp4_runs`); legacy runs CK "
-        "or CK-Tile there, which raise at execution",
+        "an MXFP4/MXFP8 clamp off the FlyDSL layouts (5.157)",
+        frozenset({"a4w4", "a16w4", "a8w4", "mxfp8"}),
+        r"^ranking (a4w4|a8w4|mxfp8|a16w4_swiglu|a8w4_swiglu)\[[^]]*\]: (flydsl\.gemm1, "
+        r"flydsl\.gemm2: no default params|no listed structure is feasible)",
+        _clamp_ck_skips,
+        "CK and CK-Tile apply no per_1x32 SiLU clamp and Swiglu at 7.0 only; the FlyDSL "
+        "kernels that apply the others need preshuffled weights, no doweight_stage1, "
+        "for fp8 activations gate/up interleaved or w1 tagged separated "
+        "(`mxfp4.flydsl_mxfp4_runs`), for bf16 ones the a16w4 tiles "
+        "(`mxfp4.flydsl_a16w4_runs`), and Opus runs tuned rows only; legacy runs CK or "
+        "CK-Tile there, which raise for a SiLU clamp and run a Swiglu one at 7.0 (a "
+        "legacy bug)",
+    ),
+    Known(
+        "an 8-bit Swiglu clamp other than 7.0 (5.157)",
+        frozenset({"a8w8_pt", "a8w8_ptok", "a8w8_blockscale"}),
+        r"(^no feasible plan$|: impl\.whole_graph: no default params)",
+        _swiglu_clamp_not_7,
+        "CK and ASM apply Swiglu at 7.0 only, and legacy runs them for any limit (a "
+        "legacy bug). No untuned kernel applies another clamp, but on gfx942 the FlyDSL "
+        "whole graph, which the ranking lists for it, does for FP8 weights (per-token "
+        "and per-tensor, and per_1x128 on its prefill configs): a port",
     ),
     Known(
         "a16w4 interleaved gate/up on FlyDSL rows (5.8)",

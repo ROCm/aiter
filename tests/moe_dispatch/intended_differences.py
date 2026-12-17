@@ -56,6 +56,15 @@ def _swiglu_limit_rerouted(problem, limit):
     )
 
 
+def _swiglu_clamp_not_7(problem, limit):
+    from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT
+
+    return (
+        problem.activation.kind == "swiglu"
+        and problem.activation.swiglu_limit != SWIGLU_DEFAULT_LIMIT
+    )
+
+
 def _swiglu_limit_zero(problem, limit):
     return problem.activation.kind == "swiglu" and limit == 0
 
@@ -81,7 +90,14 @@ KNOWN = (
         "None and 0 are its 7.0 (`moe_limits.activation_clamp`), so 7.0 runs as None "
         "does, on CK, which applies it; legacy reads the value: a finite one reroutes "
         "bf16 to the a16wmix FlyDSL kernels (`_can_reroute_bf16_to_a16wmix`, 7.0 too). "
-        "Any other Swiglu limit but 0 dispatches as legacy does",
+        "Any other Swiglu limit but 0 and inf dispatches as legacy does",
+    ),
+    Intended(
+        "a Swiglu clamp other than 7.0 (5.157)",
+        _swiglu_clamp_not_7,
+        "CK, CK-Tile and ASM build in Swiglu's 7.0; where legacy runs them for another "
+        "limit (a finite one, or inf: no clamp), so at 7.0 (a legacy bug), v2 runs the "
+        "kernels that apply the call's clamp (FlyDSL), or declines (known_declines.py)",
     ),
     Intended(
         "a Swiglu limit of 0 (5.157)",

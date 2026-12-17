@@ -29,6 +29,7 @@ import torch
 import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT
 
 from ..problem import FrozenMap
 from ..segments.base import Segment
@@ -144,6 +145,15 @@ def _fmoe_1stage(p) -> bool:
     return _fmoe_1stage_key(p) in fmoe_1stage_keys(p.arch)
 
 
+def _swiglu_other_clamp(p) -> bool:
+    """A Swiglu clamp other than the 7.0 CK, CK-Tile and ASM build in (a finite limit,
+    or none: inf)."""
+    return (
+        p.activation.kind == "swiglu"
+        and p.activation.swiglu_limit != SWIGLU_DEFAULT_LIMIT
+    )
+
+
 def _inter_dim_128(p) -> bool:
     return p.shape.inter_dim % 128 == 0
 
@@ -201,6 +211,7 @@ PREDICATES = {
     "cktile_relu2": cktile_relu2,
     "padded": _padded,
     "flydsl_clamps_by_default": flydsl_clamps_by_default,
+    "swiglu_other_clamp": _swiglu_other_clamp,
 }
 
 _GETTERS = {**MATCH_FIELDS, **SCALARS}

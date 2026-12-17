@@ -34,7 +34,10 @@ ASM1 = tuple(ranking_table.ASM_1STAGE.split(" | "))
 ASM2 = ("sort", "quant.a1", "asm.stage1", "quant.inter", "ck.gemm2")
 FLAT = ("sort.flat", "asm.fmoe_1stage")
 WHOLE = (ranking_table.WHOLE_GRAPH,)
-ABOVE_16 = "fp8_per_token[not flydsl_clamps_by_default, fmoe_1stage, m>16]"
+ABOVE_16 = (
+    "fp8_per_token[not flydsl_clamps_by_default, fmoe_1stage, m>16, "
+    "not swiglu_other_clamp]"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -198,6 +201,7 @@ def test_cuts_and_moving_one():
     table = rr.moved(ranking_table.RANKING, "fp8_per_token", "m", 17, 9)
     moved = next(e for e in table if e.name == "fp8_per_token")
     assert [r.when.domains.get("m") for r in moved.regions] == [
+        None,
         None,
         ranking.Domain(lo=9),
         ranking.Domain(hi=9),
