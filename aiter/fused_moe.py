@@ -5794,15 +5794,13 @@ def fused_moe_2stages(
     assert (
         _metadata is None or _metadata_transform is None
     ), "fused_moe_2stages: _metadata and _metadata_transform are exclusive"
-    if (
-        QuantType(quant_type) in (QuantType.No, QuantType.per_Tensor)
-        and w2.dtype != w1.dtype
-    ):
-        # Stage 2's kernel module is picked from w1.dtype alone for every
-        # activation (not just Relu2, see #9818); per_1x32 is excluded since
+    if QuantType(quant_type) != QuantType.per_1x32 and w2.dtype != w1.dtype:
+        # get_2stage_cfgs keys its stage 2 kernel module choice on q_dtype_w
+        # (derived from w1.dtype) for every quant type and activation (not
+        # just Relu2/No/per_Tensor, see #9818); per_1x32 is excluded since
         # cktile_moe_gemm2 validates w2's dtype directly in C++.
         raise NotImplementedError(
-            "q_type=No or per_Tensor requires w2.dtype == w1.dtype; got "
+            "requires w2.dtype == w1.dtype for q_type != per_1x32; got "
             f"w1.dtype={w1.dtype!r}, w2.dtype={w2.dtype!r} (stage 2's "
             "kernel module is chosen from w1.dtype, so w2 would be read "
             "as w1's dtype)."

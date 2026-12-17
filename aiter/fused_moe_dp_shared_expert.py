@@ -173,6 +173,15 @@ def fused_moe_dp_share_expert(
         # lookup (get_2stage_cfgs) below: this path never reads `metadata`.
         return moe_buf
 
+    if QuantType(quant_type) != QuantType.per_1x32 and w2.dtype != w1.dtype:
+        # Same w1.dtype-keyed stage 2 dispatch hazard as fused_moe.py's
+        # fused_moe_2stages (see #9818); per_1x32 excluded, C++ validates it.
+        raise NotImplementedError(
+            "requires w2.dtype == w1.dtype for q_type != per_1x32; got "
+            f"w1.dtype={w1.dtype!r}, w2.dtype={w2.dtype!r} (stage 2's "
+            "kernel module is chosen from w1.dtype, so w2 would be read "
+            "as w1's dtype)."
+        )
     metadata = get_2stage_cfgs(
         get_padded_M(M),  # consider token_num > 1024 as prefill
         model_dim,
@@ -603,6 +612,15 @@ def fused_moe_2stages(
     dtype = moe_out.dtype
     device = hidden_states.device
 
+    if QuantType(quant_type) != QuantType.per_1x32 and w2.dtype != w1.dtype:
+        # Same w1.dtype-keyed stage 2 dispatch hazard as fused_moe.py's
+        # fused_moe_2stages (see #9818); per_1x32 excluded, C++ validates it.
+        raise NotImplementedError(
+            "requires w2.dtype == w1.dtype for q_type != per_1x32; got "
+            f"w1.dtype={w1.dtype!r}, w2.dtype={w2.dtype!r} (stage 2's "
+            "kernel module is chosen from w1.dtype, so w2 would be read "
+            "as w1's dtype)."
+        )
     metadata = get_2stage_cfgs(
         get_padded_M(token_num),  # consider token_num > 1024 as prefill
         model_dim,

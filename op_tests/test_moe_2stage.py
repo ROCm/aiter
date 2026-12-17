@@ -3138,6 +3138,86 @@ def test_swiglu_rejects_mismatched_w2_dtype():
     aiter.logger.info("moe_2stage: Swiglu mismatched-w2-dtype rejection test passed")
 
 
+def test_per_token_rejects_mismatched_w2_dtype():
+    # Widened guard check: fused_moe_2stages's w1/w2 dtype guard now covers
+    # every quant type except per_1x32 (not just No/per_Tensor), since
+    # get_2stage_cfgs keys its stage 2 kernel module on q_dtype_w (derived
+    # from w1.dtype) for every quant type. An i8 w1 with a mismatched fp8 w2
+    # under per_Token must be rejected the same way. See aiter-bot finding
+    # on #9818.
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info(
+            "skip per_Token mismatched-w2-dtype rejection on %s", get_gfx_runtime()
+        )
+        return
+    token, model_dim, inter_dim, E, topk = 4, 64, 128, 2, 1
+    try:
+        fused_moe_2stages(
+            torch.randn((token, model_dim), dtype=dtypes.bf16),
+            (torch.randn((E, inter_dim, model_dim)) * 10).to(dtypes.i8),
+            torch.randn((E, model_dim, inter_dim)).to(dtypes.fp8),
+            topk,
+            torch.arange(token, dtype=dtypes.i32),
+            torch.ones(token, dtype=dtypes.fp32),
+            torch.zeros(token, dtype=dtypes.i32),
+            torch.tensor([token], dtype=dtypes.i32),
+            torch.empty((token, model_dim), dtype=dtypes.bf16),
+            False,
+            32,
+            activation=aiter.ActivationType.Silu,
+            quant_type=aiter.QuantType.per_Token,
+            q_dtype_a=dtypes.i8,
+            q_dtype_w=dtypes.i8,
+        )
+        raise AssertionError(
+            "expected NotImplementedError for per_Token with mismatched "
+            "w1/w2 dtype, none raised"
+        )
+    except NotImplementedError as e:
+        assert "requires w2.dtype == w1.dtype" in str(
+            e
+        ), f"expected the w2.dtype mismatch guard's message, got: {e!r}"
+    aiter.logger.info("moe_2stage: per_Token mismatched-w2-dtype rejection test passed")
+
+
+def test_dp_shared_expert_rejects_mismatched_w2_dtype():
+    # fused_moe_dp_shared_expert.fused_moe_dp_share_expert had no w1/w2
+    # dtype guard at all -- its get_2stage_cfgs shares the exact same
+    # w1.dtype-keyed stage 2 dispatch hazard as fused_moe.py's
+    # fused_moe_2stages. See aiter-bot finding on #9818.
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info(
+            "skip dp_shared_expert mismatched-w2-dtype rejection on %s",
+            get_gfx_runtime(),
+        )
+        return
+    from aiter.fused_moe_dp_shared_expert import fused_moe_dp_share_expert
+
+    E, model_dim, inter_dim = 2, 64, 128
+    w1 = torch.randn((E, inter_dim, model_dim), dtype=dtypes.bf16)
+    w2 = torch.randn((E, model_dim, inter_dim), dtype=dtypes.fp16)
+    x = torch.randn((4, model_dim), dtype=dtypes.bf16)
+    try:
+        fused_moe_dp_share_expert(
+            x,
+            w1,
+            w2,
+            activation=aiter.ActivationType.Silu,
+            quant_type=aiter.QuantType.No,
+        )
+        raise AssertionError(
+            "expected NotImplementedError for dp_shared_expert with "
+            "mismatched w1/w2 dtype, none raised"
+        )
+    except NotImplementedError as e:
+        assert "requires w2.dtype == w1.dtype" in str(
+            e
+        ), f"expected the w2.dtype mismatch guard's message, got: {e!r}"
+    aiter.logger.info(
+        "moe_2stage: dp_shared_expert mismatched-w2-dtype rejection test passed"
+    )
+
+
 def test_relu2_fp8_per_tensor_regression():
     if get_gfx_runtime() != "gfx950":
         aiter.logger.info(
@@ -4033,6 +4113,8 @@ else:
     test_relu2_rejects_mismatched_w2_dtype()
     test_relu2_rejects_mismatched_w2_dtype_per_tensor()
     test_swiglu_rejects_mismatched_w2_dtype()
+    test_per_token_rejects_mismatched_w2_dtype()
+    test_dp_shared_expert_rejects_mismatched_w2_dtype()
     test_relu2_fp8_per_tensor_regression()
     test_relu2_stage1_rejects_unsafe_args()
     test_swiglu_mxfp4_nonsplit_nobias_dispatch()
