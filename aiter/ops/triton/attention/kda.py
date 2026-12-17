@@ -14,6 +14,8 @@ _LOGGER = AiterTritonLogger()
 _LOG_INFO = _LOGGER._logger.isEnabledFor(logging.INFO)
 
 _ARCH = arch_info.get_arch()
+# gfx942 runs the gfx950 kernel: its buffer ops are the same on CDNA3.
+_CDNA_KERNEL = _ARCH in ("gfx942", "gfx950")
 
 fused_recurrent_kda_packed_decode_kernel = None
 get_kda_config = None
@@ -22,14 +24,14 @@ if _ARCH in ("gfx1250", "gfx1250-strict"):
         fused_recurrent_kda_packed_decode_kernel,
         get_kda_config,
     )
-elif _ARCH == "gfx950":
+elif _CDNA_KERNEL:
     from aiter.ops.triton._gluon_kernels.gfx950.attention.kda_decode import (
         fused_recurrent_kda_packed_decode_kernel,
         get_kda_config,
     )
 
 
-# Routed on the public entry: it takes no backend pin, and the gfx950 and
+# Routed on the public entry: it takes no backend pin, and the gfx942/gfx950 and
 # gfx1250 Gluon kernels are chosen beneath it. `config` is AITER's tuning dict,
 # a hint a provider may ignore.
 @_route(op="fused_recurrent_kda")
@@ -65,7 +67,7 @@ def fused_recurrent_kda(
     norm_weight: torch.Tensor | None = None,
     norm_eps: float = 1e-5,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Fused recurrent Kimi Delta Attention (KDA), gfx950/gfx1250 Gluon decode path.
+    """Fused recurrent Kimi Delta Attention (KDA), gfx942/gfx950/gfx1250 Gluon decode.
 
     Per token: S = exp(g_t) * S, then S += beta_t * k_t (x) (v_t - S^T k_t),
     then o_t = S^T q_t. Requires triton >= 3.6.0 on gfx1250.
@@ -78,8 +80,8 @@ def fused_recurrent_kda(
         beta: [B, T, HV] scalar or [B, T, HV, V] headwise write strengths.
         A_log: [HV] gate parameter
         dt_bias: [HV, K] optional bias added to g inside the gate chain.
-        initial_state: fp32 (or bf16 on gfx950) state slabs, [slots, HV, V, K] when
-            ``state_v_first`` (default) else [slots, HV, K, V]
+        initial_state: fp32 (or bf16 on gfx942/gfx950) state slabs, [slots, HV, V, K]
+            when ``state_v_first`` (default) else [slots, HV, K, V]
         scale: q scale factor; defaults to K**-0.5.
         output_final_state: return the post-recurrence state
         inplace_final_state: update ``initial_state``'s slabs in place
@@ -127,7 +129,9 @@ def fused_recurrent_kda(
     """
 
     if fused_recurrent_kda_packed_decode_kernel is None:
-        raise RuntimeError(f"kda gluon decode requires gfx950/gfx1250 (found {_ARCH})")
+        raise RuntimeError(
+            f"kda gluon decode requires gfx942/gfx950/gfx1250 (found {_ARCH})"
+        )
     if allow_neg_eigval and not use_beta_sigmoid_in_kernel:
         raise ValueError(
             "allow_neg_eigval=True requires use_beta_sigmoid_in_kernel=True"
@@ -274,7 +278,7 @@ def fused_recurrent_kda(
         ), f"spec conv_state needs {W - 2 + max_tok} taps, got {conv_state.shape[2]}"
 
     state_dtypes = (
-        (torch.float32, torch.bfloat16) if _ARCH == "gfx950" else (torch.float32,)
+        (torch.float32, torch.bfloat16) if _CDNA_KERNEL else (torch.float32,)
     )
     state_dtype = initial_state.dtype if initial_state is not None else torch.float32
     if initial_state is not None:
@@ -335,7 +339,7 @@ def fused_recurrent_kda(
         return sr, t.shape[0] * sr
 
     state_dst = final_state
-    if state_dst is None and _ARCH == "gfx950":
+    if state_dst is None and _CDNA_KERNEL:
         n_dst = B * T if is_paged else N
         state_dst = q.new_empty(n_dst, *state_shape, dtype=state_dtype)
     slot_rows_in, rows_in = _rows(initial_state)
@@ -427,7 +431,7 @@ def fused_recurrent_kda(
         W=W,
         USE_CONV=use_conv,
         USE_RMS_GATE=use_rms_gate,
-        **({"RESIDENT_STATE": bool(resident_state)} if _ARCH == "gfx950" else {}),
+        **({"RESIDENT_STATE": bool(resident_state)} if _CDNA_KERNEL else {}),
         num_warps=num_warps,
         enable_fp_fusion=True,
         **(
