@@ -449,8 +449,8 @@ class NvFp4MoeWeights:
 def _fused_moe_nvfp4(req) -> Tensor:
     """fused_moe full_impl of fp4x2 weights with w1/w2_global_scale (FusedMoeRequest
     req): its shuffled weights and scales wrapped as NvFp4MoeWeights; writes
-    req.output when given (no copy back in fused_moe; fused_moe has checked that
-    it does not overlap the inputs)."""
+    req.output when given and 16-byte aligned (no copy back in fused_moe; fused_moe
+    has checked that it does not overlap the inputs)."""
     from aiter import ActivationType
 
     unsupported = None
@@ -494,9 +494,11 @@ def _fused_moe_nvfp4(req) -> Tensor:
         req.w2_global_scale,
         shuffled=True,
     )
-    return moe_nvfp4(
-        W, req.hidden_states, req.topk_ids, req.topk_weight, out=req.output
-    )
+    # misaligned output (16-byte stores): a fresh tensor that fused_moe copies back
+    out = req.output
+    if out is not None and out.data_ptr() % 16:
+        out = None
+    return moe_nvfp4(W, req.hidden_states, req.topk_ids, req.topk_weight, out=out)
 
 
 def _gemm(kernel, sort, T, topk, E, x, w, w_sc, inv_gs, out, K, ntiles, n_out):
@@ -526,19 +528,19 @@ def moe_nvfp4(
         topk_w: [T, topk] routing weights (any float dtype).
         fallback: None: the fallback path iff uses_fallback(T, topk, E); True /
             False: force it on / off.
-        out: contiguous [T, H] output in the x dtype on the x device, not
-            overlapping x; allocated if None.
+        out: contiguous, 16-byte aligned [T, H] output in the x dtype on the x
+            device, not overlapping x; allocated if None.
 
     Returns:
         [T, H] in the x dtype (out if given).
 
     Raises:
-        ValueError: out not a contiguous [T, H] tensor of the x dtype and
-            device, x not bf16 or f16 [T, W.H], x, topk_ids or topk_w of another
-            shape or off the weights device, topk above 127 (the slot field
-            of the sorted ids), fallback=False for a shape the fused sort cannot
-            take, a shape without default-rule kernels, or a shape over the
-            kernel limits (32-bit byte offsets: T * H and T * topk * I
+        ValueError: out not a contiguous, 16-byte aligned [T, H] tensor of the
+            x dtype and device, x not bf16 or f16 [T, W.H], x, topk_ids or
+            topk_w of another shape or off the weights device, topk above 127
+            (the slot field of the sorted ids), fallback=False for a shape the
+            fused sort cannot take, a shape without default-rule kernels, or a
+            shape over the kernel limits (32-bit byte offsets: T * H and T * topk * I
             below 2^30, T * H below 2^29 for f16 x with stage-2 atomics; at
             most MAX_GRID_Y sorted blocks).
     """
@@ -590,9 +592,11 @@ def moe_nvfp4(
         or out.dtype != x.dtype
         or out.device != dev
         or not out.is_contiguous()
+        or out.data_ptr() % 16
     ):
         raise ValueError(
-            f"NVFP4 MoE: out must be a contiguous {x.dtype} [{T}, {H}] on {dev}"
+            f"NVFP4 MoE: out must be a contiguous, 16-byte aligned {x.dtype}"
+            f" [{T}, {H}] on {dev}"
         )
     # stage-2 target: the (token, slot) f32 rows of the top-k reduce, the bf16 output
     # (atomics) or an f32 workspace (f16 output: f16 atomics overflow on partial sums)
