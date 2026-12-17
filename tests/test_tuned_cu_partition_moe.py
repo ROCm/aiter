@@ -79,6 +79,27 @@ def test_fused_moe_lookup_order(monkeypatch, cu_nums, token, rows, expected):
     assert hit.value.args[0] == expected
 
 
+def test_padded_mxfp4_call_reaches_the_full_chip_row_of_its_logical_width(
+    monkeypatch,
+):
+    cu_nums = (128, 256)
+    monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", lambda _: cu_nums)
+    monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: cu_nums)
+    monkeypatch.setattr(fused_moe, "get_cu_num", lambda: cu_nums[0])
+    monkeypatch.setattr(fused_moe, "get_gfx_runtime", lambda: "gfx950")
+    fp4 = str(dtypes.fp4x2)
+    key = ("gfx950", 256, 64, 7168, 512, 256, 8, str(ActivationType.Silu), BF16, fp4)
+    key += (fp4, str(QuantType.per_1x32), True, False)
+    monkeypatch.setattr(fused_moe, "cfg_2stages", (Table({key: {}}), Table()))
+    args = (64, 7168, 640, 256, 8, torch.bfloat16, dtypes.fp4x2, dtypes.fp4x2)
+    args += (QuantType.per_1x32, True, ActivationType.Silu, False, 0, 128)
+    fused_moe.get_2stage_cfgs.cache_clear()
+    with pytest.raises(Hit) as hit:
+        fused_moe.get_2stage_cfgs(*args)
+    fused_moe.get_2stage_cfgs.cache_clear()
+    assert hit.value.args[0] == (256, 64)
+
+
 def test_full_chip_flydsl_blockscale_row_runs_on_a_partition(monkeypatch):
     """The row is tuned for the call's activation at the full chip's CU count."""
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", lambda _: MI300X_DPX)

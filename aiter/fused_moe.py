@@ -38,6 +38,7 @@ from aiter.fused_moe_registry import (  # noqa: F401
 )
 from aiter.jit.core import AITER_CONFIGS, AITER_CSRC_DIR, PY, bd_dir, mp_lock
 from aiter.jit.utils.chip_info import (  # noqa: F401
+    find_tuned_cu_row,
     get_cu_num,
     get_gfx,
     get_gfx_runtime,
@@ -4022,7 +4023,13 @@ def _get_2stage_cfgs(
             + (str(activation),)
             + keys[8:]
         )
-        logical_cfg = active_cfg_2stages[0].get(logical_keys)
+        logical_cfg = find_tuned_cu_row(
+            active_cfg_2stages[0],
+            lambda cu: logical_keys[:1] + (cu,) + logical_keys[2:],
+            gfx,
+            cu_num,
+            "fused_moe",
+        )
         if (
             logical_cfg is not None
             and logical_cfg.get("run_1stage") == 1
