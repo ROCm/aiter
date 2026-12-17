@@ -91,7 +91,7 @@ def sqrtsoftplus_topk_supported(
     ):
         return False
     if num_valid_rows is not None and (
-        not _plain_tensors((num_valid_rows,))
+        not isinstance(num_valid_rows, torch.Tensor)
         or num_valid_rows.dtype != torch.int32
         or num_valid_rows.numel() < 1
         or num_valid_rows.device != gating_output.device
