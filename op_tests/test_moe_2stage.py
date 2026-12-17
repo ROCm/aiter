@@ -2946,49 +2946,74 @@ def test_relu2_rejects_unsupported_quant_configs():
     )
 
 
-def test_relu2_rejects_mixed_input_dtype():
-    # Regression for Copilot finding: q_type=No must reject non-BF16 input_dtype even when q_dtype_a/q_dtype_w are None.
+def test_relu2_fp16_no_quant_regression():
+    # FP16 Relu2 with q_type=No runs on legacy CK (ck_moe_stage1 +
+    # ck_moe_stage2, the f16 relu2 module) and must keep matching the torch
+    # reference. Weights are scaled by 1/sqrt(K): unscaled randn overflows
+    # FP16 in the reference itself.
     if get_gfx_runtime() != "gfx950":
         aiter.logger.info(
-            "skip Relu2 mixed-input-dtype rejection on %s", get_gfx_runtime()
+            "skip Relu2 FP16 no-quant regression on %s", get_gfx_runtime()
         )
         return
-    model_dim, inter_dim, E, topk = 7168, 256, 257, 9
-    try:
-        get_2stage_cfgs(
-            get_padded_M(128),
-            model_dim,
-            inter_dim,
-            E,
-            topk,
-            torch.bfloat16,
-            None,
-            None,
-            aiter.QuantType.No,
-            False,
-            aiter.ActivationType.Relu2,
-            False,
-            0,
-            0,
-            True,
-            GateMode.SEPARATED.value,
-            input_dtype=dtypes.fp16,
+    model_dim, inter_dim, E, topk = 1024, 512, 8, 2
+    dtype = dtypes.fp16
+    for token in (1, 32, 256):
+        torch.manual_seed(0)
+        x = torch.randn((token, model_dim), dtype=dtype)
+        w1 = (torch.randn((E, inter_dim, model_dim)) / model_dim**0.5).to(dtype)
+        w2 = (torch.randn((E, model_dim, inter_dim)) / inter_dim**0.5).to(dtype)
+        weights, ids = fused_topk(x, torch.randn((token, E), dtype=dtype), topk, True)
+        stage1 = torch_moe_stage1(
+            x,
+            w1,
+            w2,
+            weights,
+            ids,
+            dtype=dtype,
+            activation=aiter.ActivationType.Relu2,
+            quant_type=aiter.QuantType.No,
+            a1_scale=None,
+            w1_scale=None,
+            doweight=False,
         )
-        raise AssertionError(
-            "expected NotImplementedError for Relu2 q_type=No with FP16 "
-            "input_dtype, none raised"
+        ref = torch_moe_stage2(
+            stage1.view(token, topk, -1),
+            w1,
+            w2,
+            weights,
+            ids,
+            dtype=dtype,
+            quant_type=aiter.QuantType.No,
+            w2_scale=None,
+            a2_scale=None,
+            doweight=True,
         )
-    except NotImplementedError:
-        pass
-    aiter.logger.info("moe_2stage: Relu2 mixed-input-dtype rejection test passed")
+        with _track_ck_moe_stage1_dispatch() as dispatched:
+            out = fused_moe(
+                x,
+                shuffle_weight(w1, layout=(16, 16)),
+                shuffle_weight(w2, layout=(16, 16)),
+                weights,
+                ids,
+                quant_type=aiter.QuantType.No,
+                activation=aiter.ActivationType.Relu2,
+            )
+        assert dispatched, (
+            f"{token=}: expected the legacy ck_moe_stage1 path to be used for "
+            f"gate-only no-quant FP16 Relu2, but it was never dispatched"
+        )
+        assert out.dtype == dtype and torch.isfinite(out).all().item()
+        err = checkAllclose(ref, out, msg=f"Relu2 FP16 no-quant {token=}")
+        assert err < 0.01, f"{token=}: FP16 Relu2 q_type=No mismatch, {err=}"
+    aiter.logger.info("moe_2stage: Relu2 FP16 no-quant regression test passed")
 
 
 def test_relu2_rejects_mismatched_w2_dtype():
-    # Regression for Copilot finding: q_dtype_w (from _resolve_quant_dtypes)
-    # is derived from w1.dtype alone, so a q_type=No Relu2 call with a
-    # BF16 w1 but FP16 w2 would pass the existing dtype guard even though
-    # the legacy ck_gemm_moe_2stages kernel reads w2's raw pointer using
-    # w1's dtype -- silently misinterpreting w2's bits instead of erroring.
+    # Relu2 q_type=No runs on legacy CK, which picks both stages' kernel
+    # modules from w1.dtype; a BF16 w1 with an FP16 w2 would have w2's bits
+    # read as BF16 (wrong output, no error), so fused_moe_2stages rejects it
+    # before any launch.
     if get_gfx_runtime() != "gfx950":
         aiter.logger.info(
             "skip Relu2 mismatched-w2-dtype rejection on %s", get_gfx_runtime()
@@ -3911,7 +3936,7 @@ else:
     run_plain_fp8_limit_cases()
     test_relu2_gate_only_regression()
     test_relu2_rejects_unsupported_quant_configs()
-    test_relu2_rejects_mixed_input_dtype()
+    test_relu2_fp16_no_quant_regression()
     test_relu2_rejects_mismatched_w2_dtype()
     test_relu2_fp8_per_tensor_regression()
     test_relu2_stage1_rejects_unsafe_args()
