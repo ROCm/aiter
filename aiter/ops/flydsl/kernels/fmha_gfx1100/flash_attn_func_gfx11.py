@@ -30,8 +30,8 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from .kernels_common import LOG2E as _LOG2E
-from .tensor_shim import (
+from ..kernels_common import LOG2E as _LOG2E
+from ..tensor_shim import (
     _run_compiled,
     buf_base_i64,
     buf_copy_load,

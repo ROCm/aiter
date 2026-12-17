@@ -31,9 +31,9 @@ import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.flydsl import flydsl_flash_attn_func, flydsl_fp8_quant
-from aiter.ops.flydsl import fmha_gfx11 as flydsl_fmha_gfx11
 from aiter.ops.flydsl import fmha_kernels as flydsl_fmha_kernels
 from aiter.ops.flydsl.fmha_kernels import _validate_gfx1201_launch_limits
+from aiter.ops.flydsl.kernels.fmha_gfx1100 import fmha_gfx11 as flydsl_fmha_gfx11
 from aiter.ops.quant import per_tensor_quant
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
