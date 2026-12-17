@@ -327,12 +327,8 @@ def cal_diff(
     y: torch.Tensor,
     name: str,
     use_fp8: bool = False,
-    mask: torch.Tensor | None = None,
 ) -> None:
     x_d, y_d = x.double(), y.double()
-    if mask is not None:
-        x_d = x_d[mask]
-        y_d = y_d[mask]
     if x_d.numel() == 0:
         return
     assert (
@@ -1523,16 +1519,15 @@ def test_mla(
                 catastrophic_check=True,
                 msg=f"mla_decode-absorb_fp8    [golden fp8 split_out_ref vs aiter_asm]: {us_asm_decode:>8.2f} us......",
             )
-            if partial_out_ref.shape[0] > 0:
+            if partial_out_ref.shape[0] > 0 and partial_mask.any():
                 partial_act = attn_logits[: partial_out_ref.shape[0]].flatten(0, 1)
                 assertAllclose(
-                    partial_out_ref,
-                    partial_act,
+                    partial_out_ref[partial_mask],
+                    partial_act[partial_mask],
                     rtol=1e-2,
                     atol=1e-2,
                     tol_err_ratio=0.01,
                     catastrophic_check=True,
-                    mask=partial_mask[:, None, None],
                     msg=f"mla_decode-absorb_fp8    [partial_out_ref vs attn_logits]: {us_asm_decode:>8.2f} us......",
                 )
         cal_diff(out_ref_fp8, out_asm, "out", False)
@@ -1639,16 +1634,15 @@ def test_mla(
                 catastrophic_check=True,
                 msg=f"mla_decode-absorb    [golden split_out_ref vs aiter_asm]: {us_asm_decode:>8.2f} us......",
             )
-            if partial_out_ref.shape[0] > 0:
+            if partial_out_ref.shape[0] > 0 and partial_mask.any():
                 partial_act = attn_logits[: partial_out_ref.shape[0]].flatten(0, 1)
                 assertAllclose(
-                    partial_out_ref,
-                    partial_act,
+                    partial_out_ref[partial_mask],
+                    partial_act[partial_mask],
                     rtol=1e-2,
                     atol=1e-2,
                     tol_err_ratio=0.01,
                     catastrophic_check=True,
-                    mask=partial_mask[:, None, None],
                     msg=f"mla_decode-absorb    [partial_out_ref vs attn_logits]: {us_asm_decode:>8.2f} us......",
                 )
         cal_diff(out_ref, out_asm, "out", False)
@@ -1783,24 +1777,24 @@ def test_mla(
             )
             cal_diff(split_out_ref, out_asm, "split_out", True)
 
-            if partial_out_ref.shape[0] > 0:
+            if partial_out_ref.shape[0] > 0 and partial_mask.any():
                 partial_act = attn_logits[: partial_out_ref.shape[0]].flatten(0, 1)
+                partial_ref_valid = partial_out_ref[partial_mask]
+                partial_act_valid = partial_act[partial_mask]
                 assertAllclose(
-                    partial_out_ref,
-                    partial_act,
+                    partial_ref_valid,
+                    partial_act_valid,
                     rtol=3e-2,
                     atol=3e-2,
                     tol_err_ratio=0.01,
                     catastrophic_check=True,
-                    mask=partial_mask[:, None, None],
                     msg=f"mla_decode-absorb_fp8    [partial_out_ref vs attn_logits]: {us_asm_decode:>8.2f} us......",
                 )
                 cal_diff(
-                    partial_out_ref,
-                    partial_act,
+                    partial_ref_valid,
+                    partial_act_valid,
                     "partial_out",
                     True,
-                    mask=partial_mask,
                 )
 
         cal_diff(out_ref_fp8, out_asm, "out", True)
