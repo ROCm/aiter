@@ -763,6 +763,8 @@ class DeviceMoEPipeline:
         max_tokens_per_rank=None,
         recv_token_bound=None,
         shared_mlp="none",
+        shared_in_once=0,
+        router=0,
     ):
         self.dist_ctx = dist_ctx
         self.E, self.hdim, self.idim, self.topk = E, hdim, idim, topk
@@ -778,6 +780,9 @@ class DeviceMoEPipeline:
         self.recv_token_bound = recv_token_bound
         self.shared_mlp = shared_mlp
         self.alt_stream = None
+        self.shared_in_once = bool(shared_in_once)
+        self.router = bool(router)
+        self._router_w = None
         self.stage1_fused = stage1_fused
         self.stage2_fused = stage2_fused
         self.combine_quant = combine_quant
@@ -923,8 +928,16 @@ class DeviceMoEPipeline:
         self._sh_pre = pre
         g = torch.Generator(device="cpu").manual_seed(1234 + self.dist_ctx.rank)
 
+        blk32 = os.environ.get("BENCH_SHARED_SCALE", "32x32") == "32x32"
+
         def weight(n, k):
             w = (torch.randn(n, k, generator=g) * 0.02).to(self.dev, torch.bfloat16)
+            if blk32:
+                # MiniMax-M3.1's shared expert: one e8m0 per 32x32 weight block,
+                # row-major; the weight bytes 16x16-shuffled as ATOM stores them.
+                q, sc = _mxfp8_quant(w, 32)
+                q = shuffle_weight(q, (16, 16)) if pre else q
+                return q.contiguous(), sc.contiguous().view(torch.float8_e8m0fnu)
             q, sc = quantize_fp8(w)
             if pre:
                 q, sc = shuffle_weight(q, (16, 16)), shuffle_mxfp8_bpreshuffle_scale(sc)
@@ -936,9 +949,22 @@ class DeviceMoEPipeline:
         if self.shared_mlp == "alt":
             self.alt_stream = torch.cuda.Stream()
 
+    def _router_launch(self, xn):
+        """One router GEMM on the MoE's stream (ATOM's fused router is one launch)."""
+        if self._router_w is None:
+            g = torch.Generator(device="cpu").manual_seed(4321 + self.dist_ctx.rank)
+            self._router_w = (torch.randn(self.E, self.hdim, generator=g) * 0.02).to(
+                self.dev, torch.bfloat16
+            )
+        return torch.mm(xn, self._router_w.t())
+
     def _shared_forward(self):
         gate_up = self._sh_gemm(
-            self._sh_x, self._sh_w1, self._sh_xs, self._sh_s1, isBpreshuffled=self._sh_pre
+            self._sh_x,
+            self._sh_w1,
+            self._sh_xs,
+            self._sh_s1,
+            isBpreshuffled=self._sh_pre,
         )
         act, act_scale = self._sh_act(gate_up, 1.702, 1.0, 7.0)
         return self._sh_gemm(
@@ -949,7 +975,7 @@ class DeviceMoEPipeline:
     def _layer_step(self, x, layer_idx):
         ids, wts = self.routings[layer_idx]
         xn = _rmsnorm(x)  # keep the quantized activations in range across 61 layers
-        if self.n_layers != 1:
+        if self.n_layers != 1 and not self.shared_in_once:
             # Later layers consume the previous output, so their shared inputs
             # cannot be prepared once outside this chained graph.
             self._quantize_shared_input(xn)
@@ -959,8 +985,15 @@ class DeviceMoEPipeline:
             else None
         )
         shared_add = shared_ready = None
+        fork = None
+        if self.router:
+            # ATOM forks before the router and launches the shared MLP after it,
+            # so the router is first in line on the MoE's stream.
+            fork = torch.cuda.Event()
+            fork.record(torch.cuda.current_stream())
+            self._router_out = self._router_launch(xn)
         if self.shared_mlp != "none":
-            if self.n_layers != 1:
+            if self.n_layers != 1 and not self.shared_in_once:
                 from aiter.ops.quant import dynamic_per_group_scaled_quant
 
                 dynamic_per_group_scaled_quant(
@@ -970,8 +1003,9 @@ class DeviceMoEPipeline:
                 shared_add = self._shared_forward()
             else:
                 cur = torch.cuda.current_stream()
-                fork = torch.cuda.Event()
-                fork.record(cur)
+                if fork is None:
+                    fork = torch.cuda.Event()
+                    fork.record(cur)
                 self.alt_stream.wait_event(fork)
                 with torch.cuda.stream(self.alt_stream):
                     shared_add = self._shared_forward()
@@ -1007,9 +1041,7 @@ class DeviceMoEPipeline:
     def _pipeline(self, x0):
         x = x0
         if _PLAN_PREFETCH:
-            self.mega.prefetch_compact_plan(
-                self.routings[0][0], self.recv_token_bound
-            )
+            self.mega.prefetch_compact_plan(self.routings[0][0], self.recv_token_bound)
         for layer_idx in range(self.n_layers):
             x = self._layer_step(x, layer_idx)
         return x
@@ -1025,7 +1057,7 @@ class DeviceMoEPipeline:
         self.x0_static = x0.clone()
         if self.shared_mlp != "none":
             self._shared_setup(self.x0_static)
-        if self.n_layers == 1:
+        if self.n_layers == 1 or self.shared_in_once:
             # A single-layer MoE receives FP8 shared activations from upstream.
             # Preparation is outside both the captured graph and its timing.
             self._quantize_shared_input(_rmsnorm(self.x0_static))
@@ -1690,6 +1722,8 @@ def main():
             max_tokens_per_rank=max_tokens_per_rank,
             recv_token_bound=global_tokens,
             shared_mlp=args.shared_mlp,
+            shared_in_once=args.shared_in_once,
+            router=args.router,
         )
         pipe.setup(x0)
         if args.acc_verify and not profile_pass:
@@ -1783,6 +1817,8 @@ def main():
                     "sim_ep": args.sim_ep or dist_ctx.world,
                     "swiglu_limit": args.swiglu_limit,
                     "shared_mlp": args.shared_mlp,
+                    "shared_in_once": args.shared_in_once,
+                    "router": args.router,
                     "experts": E,
                     "topk": topk,
                     "fused_shared_experts": n_shared,
@@ -1934,6 +1970,20 @@ def _parse_args():
         default=0.0,
         help="0: SiLU experts; > 0: SwiGLU-OAI (gate * sigmoid(1.702 * gate) * "
         "(up + 1)) with this clamp, routed and FP8 shared (MiniMax-M3.1: 7)",
+    )
+    p.add_argument(
+        "--shared_in_once",
+        type=int,
+        default=0,
+        help="1: quantize the shared expert's input rows once before the capture "
+        "(upstream writes them in ATOM); timing only, accuracy is not meaningful",
+    )
+    p.add_argument(
+        "--router",
+        type=int,
+        default=0,
+        help="1: a router GEMM launch opens every layer on the MoE's stream and the "
+        "separate shared MLP is launched after it, as ATOM's ROUTED_FIRST does",
     )
     p.add_argument("-hd", "--hidden", type=int, default=7168, help="model/hidden dim")
     p.add_argument("-id", "--inter", type=int, default=3072, help="intermediate dim")
