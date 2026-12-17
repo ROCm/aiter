@@ -776,6 +776,24 @@ def _mla_sparse_prefill_fake(
 # AITER would run natively, which is a question the dispatcher answers before
 # the op begins; a provider asked to serve this contract is not offered it and
 # so cannot be asked to honour a pin it has no kernel for.
+# Use K64 for the validated large-N, single-split capture shapes.
+# N256/P640 retains the original path until its first-stage gate passes.
+_FLYDSL_KV64_P128_TOKENS = frozenset((
+    256, 512, 896, 1024, 2176, 2816, 2944, 3072, 3200, 3328, 3584, 3968, 4224, 4352, 4608,
+    4992, 5760, 6400, 6912, 8192, 8448, 8576, 8704, 8832, 8960, 9088, 9216, 9344, 9472, 9600,
+    9728, 9856, 10240, 10496, 10624, 10880, 11008, 11264, 11520, 11648, 12032, 12288, 12544,
+    12800, 12928, 13056, 13312, 13568, 13696, 13824, 13952, 14208, 14336, 14464, 14592, 14720,
+    14848, 15232, 15360, 15488, 15616, 15744, 15872, 16000, 16128, 16256, 16384,
+))
+
+_FLYDSL_KV64_P640_TOKENS = frozenset((
+    512, 896, 1024, 2048, 2176, 2816, 2944, 3072, 3200, 3328, 3584, 3968, 4224, 4352, 4608,
+    4992, 5760, 6400, 6912, 8192, 8448, 8576, 8704, 8832, 8960, 9088, 9216, 9344, 9472, 9600,
+    9728, 9856, 10240, 10496, 10624, 10880, 11008, 11264, 11520, 11648, 12032, 12288, 12544,
+    12800, 12928, 13056, 13312, 13568, 13696, 13824, 13952, 14208, 14336, 14464, 14592, 14720,
+    14848, 15232, 15360, 15488, 15616, 15744, 15872, 16000, 16128, 16256, 16384,
+))
+
 def _mla_sparse_prefill_native(
     q: torch.Tensor,
     unified_kv: torch.Tensor,
@@ -857,6 +875,17 @@ def _mla_sparse_prefill_native(
                     build_tiled_sparse_mla(
                         q.device.index, q.size(2), q.size(1), 4, splits,
                         optimized_merge=q.size(0) <= 128 and q.size(1) == 64 and q.size(2) == 512,
+                        optimized_prefill=(
+                            num_kv_splits is None and splits == 1
+                            and q.size(1) == 64 and q.size(2) == 512
+                            and kv_indices_extend.numel() == q.size(0) * 128
+                            and (
+                                (q.size(0) in _FLYDSL_KV64_P128_TOKENS
+                                 and kv_indices_prefix.numel() == q.size(0) * 128)
+                                or (q.size(0) in _FLYDSL_KV64_P640_TOKENS
+                                    and kv_indices_prefix.numel() == q.size(0) * 640)
+                            )
+                        ),
                     ),
                     q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv,
                     kv_indices_extend, kv_indptr_extend, attn_sink, out,
