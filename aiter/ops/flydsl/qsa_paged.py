@@ -1084,9 +1084,10 @@ def _decode_plan(
     head_dim: int,
     page_size: int,
     n_splits: int,
+    kv_strides: tuple[int, int, int] | None = None,
 ):
     return build_qsa_sparse_gqa_decode_module(
-        n_q_heads, n_kv_heads, head_dim, page_size, n_splits
+        n_q_heads, n_kv_heads, head_dim, page_size, n_splits, kv_strides
     )
 
 
@@ -1273,15 +1274,20 @@ def flydsl_qsa_paged_gqa(
     if num_cus is None:
         num_cus = int(get_cu_num())
     # The BN32 decode tile is gfx950-only and reads K/V through one uniform
-    # contiguous descriptor, so wide or non-contiguous caches keep the ladder.
+    # 32-bit descriptor, so wide caches (span > 4 GiB) keep the ladder.
     decode_splits = None
-    if (
-        use_k32
-        and not wide_cache
-        and k_cache.is_contiguous()
-        and v_cache.is_contiguous()
-    ):
+    decode_kv_strides = None
+    raw_kv_strides = tuple(int(s) for s in k_cache.stride()[:3])
+    if use_k32 and not wide_cache and all(s > 0 for s in raw_kv_strides):
         decode_splits = _decode_splits(rows, n_sel, n_kv_heads, head_dim, num_cus)
+        if decode_splits is not None:
+            dense_kv_strides = (
+                page_size * n_kv_heads * head_dim,
+                n_kv_heads * head_dim,
+                head_dim,
+            )
+            if raw_kv_strides != dense_kv_strides:
+                decode_kv_strides = raw_kv_strides
     if decode_splits is None:
         block_n, block_threads, n_splits = _launch_config(
             rows, n_sel, n_kv_heads, head_dim, num_cus
@@ -1300,7 +1306,14 @@ def flydsl_qsa_paged_gqa(
         )
     else:
         n_splits = decode_splits
-        plan = _decode_plan(n_q_heads, n_kv_heads, head_dim, page_size, n_splits)
+        plan = _decode_plan(
+            n_q_heads,
+            n_kv_heads,
+            head_dim,
+            page_size,
+            n_splits,
+            decode_kv_strides,
+        )
     if n_splits == 1:
         # The split kernel stores straight into out. A caller workspace
         # is not a second buffer on this path.
