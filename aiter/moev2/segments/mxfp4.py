@@ -54,6 +54,7 @@ from .base import (
 from .ck import a16w16_caps
 from .defaults import BLOCK_SIZE_M, TUNE_BLOCK_MS, default_nt, tunable
 from .flydsl import (
+    _can_reroute_mxfp4_to_flydsl,
     _flydsl_mxfp4_layout_is_compatible,
     _flydsl_stage1_wrapper,
     _flydsl_stage2_wrapper,
@@ -437,20 +438,30 @@ def flydsl_a16w4_runs(p) -> bool:
     """Whether the heuristic FlyDSL fallback's a16w4 kernels take the problem: where
     legacy's heuristic sends it to them (`ck_tile.flydsl_a16w4`; legacy raises for what
     they cannot run there, `executor.a16w4_unsupported`), else -- for a clamp CK-Tile
-    cannot apply -- where they run it. They apply neither stage-1 routing weights nor
-    bias, and read preshuffled g1u1 weights with gate and up separated."""
+    cannot apply -- where their default names run it: legacy's Swiglu reroute
+    (`_can_reroute_mxfp4_to_flydsl`: bf16 output, which stage 2 writes as bf16;
+    model_dim % 256 and inter_dim % 128 for their tiles; preshuffled g1u1 weights, gate
+    and up separated; no stage-1 routing weights), without bias or padding."""
     from .ck_tile import flydsl_a16w4
 
+    s = p.shape
     return flydsl_a16w4(p) or (
-        p.out_dtype in (dtypes.bf16, dtypes.fp16)
-        and p.quant_type == QuantType.per_1x32
-        and p.w1.dtype == dtypes.fp4x2
-        and _flydsl_mxfp4_layout_is_compatible(
-            dtypes.bf16, p.gate_mode, p.layout.gate_up_interleave
+        _can_reroute_mxfp4_to_flydsl(
+            model_dim=s.model_dim,
+            inter_dim=s.inter_dim,
+            dtype=p.out_dtype,
+            q_dtype_a=p.act_in.dtype,
+            q_dtype_w=p.w1.dtype,
+            q_type=p.quant_type,
+            activation=p.activation.activation,
+            is_shuffled=p.fully_shuffled,
+            use_g1u1=p.layout.g1u1,
+            doweight_stage1="doweight_stage1" in p.features,
+            gate_mode=p.gate_mode,
+            gate_up_interleave=p.layout.gate_up_interleave,
         )
-        and p.fully_shuffled
-        and p.layout.g1u1
-        and not p.features & {"doweight_stage1", "bias1", "bias2"}
+        and not p.features & {"bias1", "bias2"}
+        and not (p.layout.hidden_pad or p.layout.intermediate_pad)
     )
 
 

@@ -1979,19 +1979,26 @@ def test_a_bf16_clamp_ck_does_not_apply_runs_on_flydsl(activation):
 
 
 @pytest.mark.parametrize(
-    "doweight, kwargs",
-    [(True, {}), (False, {"has_stage1_bias": True}), (False, {"is_shuffled": False})],
-    ids=["doweight_stage1", "bias", "unshuffled"],
+    "change",
+    [
+        {"doweight": True},
+        {"has_stage1_bias": True},
+        {"is_shuffled": False},
+        {"dtype": dtypes.fp16},
+        {"model_dim": 2176},
+    ],
+    ids=["doweight_stage1", "bias", "unshuffled", "fp16_output", "model_dim_2176"],
 )
 def test_an_unclamped_a16w4_swiglu_runs_no_flydsl_default_that_cannot_run_it(
-    monkeypatch, doweight, kwargs
+    monkeypatch, change
 ):
     """CK-Tile applies Swiglu's 7.0, so an unclamped a16w4 Swiglu falls back to the
-    FlyDSL a16w4 kernels, which apply neither stage-1 routing weights nor bias and
-    read preshuffled weights only: a call needing them is declined."""
+    FlyDSL a16w4 kernels, which apply neither stage-1 routing weights nor bias, read
+    preshuffled weights only, write bf16, and tile model_dim by 256 under their
+    default names: a call needing more is declined."""
 
-    def resolve(doweight, limit, **kwargs):
-        args = (64, 2048, 256, 8, 2, dtypes.bf16, dtypes.bf16, dtypes.fp4x2)
+    def resolve(limit, doweight=False, dtype=dtypes.bf16, model_dim=2048, **kwargs):
+        args = (64, model_dim, 256, 8, 2, dtype, dtypes.bf16, dtypes.fp4x2)
         args += (QuantType.per_1x32, True, ActivationType.Swiglu, doweight, 0, 0)
         kwargs = {"is_shuffled": True, **kwargs}
         p = MoeProblem.from_legacy_key(
@@ -1999,10 +2006,10 @@ def test_an_unclamped_a16w4_swiglu_runs_no_flydsl_default_that_cannot_run_it(
         )
         return _a16w4_resolve(monkeypatch, p)
 
-    res = resolve(False, math.inf)
+    res = resolve(math.inf)
     assert res.plan.structure()[0][2] == "flydsl.gemm1"
-    assert resolve(doweight, None, **kwargs).plan.structure()[0][2] == "cktile.gemm1"
-    res = resolve(doweight, math.inf, **kwargs)
+    assert resolve(None, **change).plan.structure()[0][2] == "cktile.gemm1"
+    res = resolve(math.inf, **change)
     assert res.plan is None
     assert "flydsl.gemm1, flydsl.gemm2: no default params for " in res.declined
 
