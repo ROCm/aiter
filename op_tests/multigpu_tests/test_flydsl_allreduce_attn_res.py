@@ -216,6 +216,58 @@ def _worker(rank, world, init_method, hidden=H):
         e_out = (got[0].double() - ref_out).abs().max().item()
         exact = torch.equal(got[1], ref_prefix)
         rows.append((tag, e_out, exact, e_out <= TOL and exact))
+    # Counter wrap: the prefill kernel's call counters (start / end flags, cpq epoch) and its grid-barrier generation
+    # are preset just below the i32 wrap, and tmp is poisoned before every call. A wait that missed the wrap would
+    # pass at once and read the poisoned tmp, so each call across the wrap must still match the reference.
+    pf = ca._fly_attn_res_pf.get(H) if hasattr(ca, "_fly_attn_res_pf") else None
+    if pf is not None:
+        from aiter.ops.flydsl.kernels.comm.fused_attn_res_layout import (
+            CHE_OFF,
+            CHF_OFF,
+            CHQ_MAX,
+            CNT_OFF,
+            END_OFF,
+            GBAR_OFF,
+            START_OFF,
+        )
+        from aiter.ops.flydsl.kernels.comm.transport import WORLD as SLOTS
+
+        m, nvb = 2048, 3  # fused eagerly after attention
+        inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
+        residual = torch.empty_like(inp)
+        bank = torch.empty(m, NB, H, dtype=torch.bfloat16, device=dev)
+        top = 2**31 - 1
+        torch.cuda.synchronize()
+        dist.barrier(group=group)
+        f = pf.flags
+        for nwg, gb in pf._gslot.items():
+            # as after a call: count c, the peers' start flags c - 1 and end flags c. The next call's start flag
+            # is top, its end flag wraps to INT_MIN, the call after starts past the wrap.
+            c = top - 1
+            f[CNT_OFF : CNT_OFF + nwg] = c
+            f[START_OFF : START_OFF + nwg * SLOTS] = c - 1
+            f[END_OFF : END_OFF + nwg * SLOTS] = c
+            f[CHE_OFF + gb] = top  # cpq epoch: the next call's wraps
+            chf = CHF_OFF + gb * CHQ_MAX * SLOTS
+            f[chf : chf + CHQ_MAX * SLOTS] = top
+            f[GBAR_OFF + gb * 2 + 1] = top  # barrier generation
+        torch.cuda.synchronize()
+        dist.barrier(group=group)
+        for call in range(3):
+            s = fresh(m, inp, residual, bank)
+            pf.tmp.fill_(float("nan"))
+            torch.cuda.synchronize()
+            dist.barrier(group=group)
+            got = ca.fused_allreduce_attn_res(inp, residual, bank, nvb, cw, ow)
+            torch.cuda.synchronize()
+            tag = f"M={m} nvb={nvb} prefill counters across the i32 wrap, call {call}"
+            if got is None:
+                rows.append((tag + " returned None", float("nan"), False, False))
+                continue
+            ref_out, ref_prefix = _reference(s, residual, bank, nvb, cw, ow)
+            e_out = (got[0].double() - ref_out).abs().max().item()
+            exact = torch.equal(got[1], ref_prefix)
+            rows.append((tag, e_out, exact, e_out <= TOL and exact))
     # Under CUDA graph capture the policy keeps the separate path from 9 to 2047 tokens (only GPU time counts there):
     # a decode batch of 64 requests captured into a graph gets None, while the same call eagerly fuses.
     m, nvb = 64, 8

@@ -26,7 +26,7 @@ Knobs (off = the build above; the shipped launch is in the policy file):
   lsync     light end sync and grid barrier on the uncached heaps: no system release before the flags, no acquire
             after the spins; lsync=2 also lets the workgroups outside the reduce-scatter skip the end sync
   p2d       phase-2 rows handed out dynamically: the first row is bid, later ones come from a local counter
-  gbar      grid-barrier counter slot (one per NWG, so interleaved geometries never share a counter)
+  gbar      grid-barrier slot (one per NWG, so interleaved geometries never share a barrier)
 """
 
 import flydsl.compiler as flyc
@@ -191,8 +191,16 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
         def faddr(word):
             return my_flags + (word * fx.Int32(4)).to(fx.Int64)
 
+        # the call counters (start / end flags, cpq epoch) grow without reset and wrap at 2**31 after about a
+        # billion calls: every wait on them compares the wrapping difference (spin_until_reached_i32_system)
         cnt_addr = faddr(fx.Int32(CNT_OFF) + bid)
         flag = C.load_i32_global_system(cnt_addr) + fx.Int32(1)
+        # grid barrier of this slot: an arrival counter and a generation word. The generation is read here, before
+        # this workgroup arrives; only the last arrival of the call bumps it, so the others wait for a change
+        # (no order, no wrap) and the counter is back at 0 for the next call.
+        gb_cnt = faddr(fx.Int32(GBAR_OFF + GB * 2))
+        gb_gen = faddr(fx.Int32(GBAR_OFF + GB * 2 + 1))
+        gen0 = C.load_i32_global_system(gb_gen)
         if const_expr(CPQ):
             cq_ep = C.load_i32_global_system(faddr(fx.Int32(CHE_OFF + GB))) + fx.Int32(
                 1
@@ -295,7 +303,7 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
                 ).to(fx.Int64),
                 flag,
             )
-            C.spin_until_ge_i32_system(
+            C.spin_until_reached_i32_system(
                 faddr(fx.Int32(START_OFF) + bid * fx.Int32(WORLD_) + tid), flag
             )
         rocdl.s_barrier()
@@ -311,7 +319,7 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
                         if itw % CQ_IPQ == fx.Int32(0):
                             # the peers' chunk itw // CQ_IPQ of this rank's part is in their registered buffers
                             if tid < fx.Int32(WORLD_) and tid != fx.Int32(RANK):
-                                C.spin_until_ge_i32_system(
+                                C.spin_until_reached_i32_system(
                                     faddr(
                                         fx.Int32(CHF_OFF + GB * CHQ_MAX * WORLD)
                                         + (itw // CQ_IPQ) * fx.Int32(WORLD)
@@ -492,7 +500,7 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
                     ).to(fx.Int64),
                     flag2,
                 )
-                C.spin_until_ge_i32_system(
+                C.spin_until_reached_i32_system(
                     faddr(fx.Int32(END_OFF) + bid * fx.Int32(WORLD_) + tid), flag2
                 )
         else:
@@ -505,7 +513,7 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
                     ).to(fx.Int64),
                     flag2,
                 )
-                C.spin_until_ge_i32_system(
+                C.spin_until_reached_i32_system(
                     faddr(fx.Int32(END_OFF) + bid * fx.Int32(WORLD_) + tid),
                     flag2,
                     acquire=True,
@@ -513,12 +521,15 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
         rocdl.s_barrier()
         if tid == fx.Int32(0):
             C.store_i32_global_system_monotonic(cnt_addr, flag2)
-            gaddr = faddr(fx.Int32(GBAR_OFF + GB))
             if const_expr(not LSYNC):
                 C.fence_system_release()
-            a = fx.Int32(C.atomic_add_agent_one_as(gaddr, 1))
-            target = ((a // fx.Int32(NWG)) + fx.Int32(1)) * fx.Int32(NWG)
-            C.spin_until_ge_i32_agent(gaddr, target)
+            a = fx.Int32(C.atomic_add_agent_one_as(gb_cnt, 1))
+            if a == fx.Int32(NWG - 1):
+                # the last arrival: zero the counter for the next call (stream order), then release the others
+                C.store_i32_global_system_monotonic(gb_cnt, fx.Int32(0))
+                C.store_i32_global_system_monotonic(gb_gen, gen0 + fx.Int32(1))
+            if a != fx.Int32(NWG - 1):
+                C.spin_until_ne_i32_agent(gb_gen, gen0)
             if const_expr(not LSYNC):
                 C.fence_system_acquire()
             if const_expr(CPQ):  # noqa: SIM102

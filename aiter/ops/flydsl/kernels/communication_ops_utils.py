@@ -70,6 +70,8 @@ __all__ = [
     "spin_until_ge_i32_system",
     "spin_until_ge_i64",
     "spin_until_gt_i32",
+    "spin_until_ne_i32_agent",
+    "spin_until_reached_i32_system",
     "spin_until_shifted_eq_i64",
     "store_i32_global_agent_release",
     "store_i32_global_system_monotonic",
@@ -458,6 +460,32 @@ def spin_until_ge_i32_agent(addr_i64, val, *, sleep=True):
     """Spin on an agent-visible i32 flag until it reaches ``val``."""
     cur = fx.Int32(load_i32_global_agent(addr_i64))
     while cur < fx.Int32(val):
+        if fx.const_expr(sleep):
+            fx.rocdl.s_sleep(1)
+        cur = fx.Int32(load_i32_global_agent(addr_i64))
+    return cur
+
+
+@flyc.jit
+def spin_until_reached_i32_system(addr_i64, val, *, acquire=False, sleep=True):
+    """spin_until_ge_i32_system for a counter that wraps: waits until ``flag - val`` (wrapping i32) is >= 0.
+
+    A plain signed ``flag < val`` passes at once when ``val`` has wrapped to INT_MIN; the difference stays right
+    across the wrap while the flag is less than 2**31 steps from ``val``.
+    """
+    cur = fx.Int32(load_i32_global_system(addr_i64, acquire=acquire))
+    while cur - fx.Int32(val) < fx.Int32(0):
+        if fx.const_expr(sleep):
+            fx.rocdl.s_sleep(1)
+        cur = fx.Int32(load_i32_global_system(addr_i64, acquire=acquire))
+    return cur
+
+
+@flyc.jit
+def spin_until_ne_i32_agent(addr_i64, val, *, sleep=True):
+    """Spin on an agent-visible i32 word while it equals ``val`` (a generation word: no order, so no wrap)."""
+    cur = fx.Int32(load_i32_global_agent(addr_i64))
+    while cur == fx.Int32(val):
         if fx.const_expr(sleep):
             fx.rocdl.s_sleep(1)
         cur = fx.Int32(load_i32_global_agent(addr_i64))
