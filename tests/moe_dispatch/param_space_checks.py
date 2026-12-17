@@ -923,6 +923,14 @@ def known_difference(family, info, raised):
         return Known("gfx1201: no v2 path (todo 1b.2)")
     if family == "flydsl" and _is_a8w4_g942(info):
         return Known("gfx942 a8w4: no v2 segment runs the `_g942` stage 1")
+    if (
+        family == "flydsl"
+        and _activation(info) == "silu"
+        and q_type == QuantType.per_1x32
+        and q_a == torch.bfloat16
+        and q_w == aiter.dtypes.fp4x2
+    ):
+        return Known("SiLU a16w4: no v2 segment runs the a16w4 FlyDSL kernels for SiLU")
     if family == "cktile" and info[4] % 256:
         return Known(
             "CK-Tile MXFP4 at inter_dim % 256: dispatch discards the stage 2 row",
