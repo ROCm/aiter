@@ -97,8 +97,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      checks: write
-      pull-requests: write
+      checks: write # Reviewdog check reports and annotations
+      pull-requests: write # Reviewdog inline pull request reviews
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
