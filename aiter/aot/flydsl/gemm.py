@@ -26,9 +26,9 @@ where the runtime's choice can change (:func:`scan_sizes`: tile-count edges,
 padded-M lookup pieces, the heuristics' size classes), and one M per set of
 kernels they request is replayed (``SCAN_ARCHS``, ``replay.py``): bisecting
 between the two ends would not do there, as the choices are not monotonic in
-M. So are gfx950's split-K HGEMM rows (:func:`scans`), at every M-tile count:
-their reduction skips the rows past M only where M leaves its last M tile
-ragged, and is shared only where the grid fits on the CUs. Other rows
+M. So are gfx950's full-tile split-K HGEMM rows (:func:`scans`), at every M-tile
+count: their reduction skips the rows past M only where M leaves its last M
+tile ragged, and is shared only where the grid fits on the CUs. Other rows
 are replayed at the smallest M they serve and bisected between the two ends
 where they request different kernels. Either way that also reaches the FlyDSL
 heuristic kernels the runtime falls back to below a shape's smallest tuned M.
@@ -610,8 +610,8 @@ _HEURISTIC_MAX_M_TILES = 32
 
 def _tiling(kernel_name: str) -> tuple[int, int]:
     """(tile_m, cluster_m) of a kernelName, (0, 0) for one without them. A
-    gfx950 split-K HGEMM's cluster_m is 0: each of its M-tile counts may
-    request other kernels (:func:`scans`)."""
+    gfx950 full-tile split-K HGEMM's cluster_m is 0: each of its M-tile
+    counts may request other kernels (:func:`scans`)."""
     match = _TILING.search(kernel_name)
     if match:
         return int(match[1]), int(match[2])
@@ -621,7 +621,8 @@ def _tiling(kernel_name: str) -> tuple[int, int]:
 
 def scans(job: dict) -> bool:
     """Whether a row is scanned on an arch outside ``SCAN_ARCHS`` too: a gfx950
-    split-K HGEMM's, whose kernels follow M's tile counts (``replay.py``)."""
+    full-tile split-K HGEMM's, whose kernels follow M's tile counts
+    (``replay.py``)."""
     return _tiling(job["kernel_name"])[0] > 0
 
 
