@@ -1605,6 +1605,7 @@ _reduce_segments_repr = make_kernel_repr(
         "LENGTH_AWARE_SPLIT",
         "SEQ_BLOCK",
         "LENGTH_AWARE_SEGMENT_BLOCK",
+        "GATE_FP32",
     ],
 )
 
@@ -1652,6 +1653,8 @@ def reduce_segments(
     gate_stride_0=None,
     # Output row r is query token rows[r] (only those rows are reduced), or None.
     rows_ptr=None,
+    # Gate in fp32 and round once, instead of the unfused ops' roundings.
+    GATE_FP32: tl.constexpr = False,
 ):
     out_row_idx = tl.program_id(0)
     if rows_ptr is not None:
@@ -1706,12 +1709,11 @@ def reduce_segments(
         _, window_tiles = split_window_tiles(
             seq_len, query_len, TILE_SIZE, SLIDING_WINDOW
         )
-        tiles_per_segment = cdiv_fn(window_tiles, num_segments)
+        # at least 1: an empty (padding) sequence must get 0 segments, not x / 0
+        tiles_per_segment = tl.maximum(cdiv_fn(window_tiles, num_segments), 1)
         act_num_segments = cdiv_fn(window_tiles, tiles_per_segment)
     else:
-        tiles_per_segment = cdiv_fn(seq_len, num_segments * TILE_SIZE)
-        if LENGTH_AWARE_SPLIT:
-            tiles_per_segment = tl.maximum(tiles_per_segment, 1)
+        tiles_per_segment = tl.maximum(cdiv_fn(seq_len, num_segments * TILE_SIZE), 1)
         act_num_segments = cdiv_fn(seq_len, tiles_per_segment * TILE_SIZE)
     single_tile: tl.constexpr = (
         SEGMENT_BLOCK == 0 or SEGMENT_BLOCK >= NUM_SEGMENTS_PER_SEQ
@@ -1901,7 +1903,9 @@ def reduce_segments(
         acc = tl.clamp(acc, FP8_MIN, FP8_MAX)
 
     result = acc.to(output_ptr.type.element_ty)
-    if gate_ptr is not None:
+    if gate_ptr is not None and GATE_FP32:
+        result = (acc * tl.sigmoid(gate.to(tl.float32))).to(output_ptr.type.element_ty)
+    elif gate_ptr is not None:
         gate = tl.sigmoid(gate.to(tl.float32)).to(gate.dtype).to(tl.float32)
         result = (result.to(tl.float32) * gate).to(output_ptr.type.element_ty)
 

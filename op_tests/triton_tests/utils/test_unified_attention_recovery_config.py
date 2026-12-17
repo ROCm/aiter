@@ -93,7 +93,7 @@ def test_recovery_config_selected(q, k, preload_pages, _packaged_table):
         params.kv_cache_dtype,
         config_utils._programs_per_cu(params),
         params.num_queries_per_kv,
-        extra_axes=config_utils._prefill_axes(params),
+        extra_axes=config_utils._extra_axes("attn_2d", params, "gluon"),
     )
     key, leaf = config_utils._lookup(*_packaged_table, axes_values)
     config = _config(params)

@@ -92,6 +92,7 @@ _AXIS_KIND = {
     "K": "num",  # maximum KV length
     "SIMPLE": "bool",  # single-sequence, plain causal MHA prefill
     "EQ": "bool",  # equal query and KV lengths
+    "RB": "bool",  # relative-position bias (rel_bias_r)
 }
 
 
@@ -358,7 +359,8 @@ def _prefill_axes(params) -> tuple:
 
 def _extra_axes(op: str, params, backend: str) -> tuple:
     if backend == "gluon":
-        return _prefill_axes(params) if op == "attn_2d" else ()
+        rel_bias = (("RB", getattr(params, "rel_bias_r", None) is not None),)
+        return rel_bias + (_prefill_axes(params) if op == "attn_2d" else ())
     kv_rows = (
         getattr(params, "num_seqs", 0)
         * params.max_seqlen_k
