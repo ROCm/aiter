@@ -64,6 +64,10 @@ from .kernels.qsa.sparse_gqa import (
     _paged_gqa_lds_reason,
     build_qsa_sparse_gqa_module,
 )
+from .kernels.qsa.sparse_gqa_decode import (
+    _decode_splits,
+    build_qsa_sparse_gqa_decode_module,
+)
 from .kernels.tensor_shim import _run_compiled as _dispatch_compiled
 from .kernels.topk.topk_launch import _launch_key
 from .kernels.topk.topk_per_row_decode_persistent import (
@@ -1073,6 +1077,19 @@ def _plan(
     )
 
 
+@functools.lru_cache(maxsize=32)
+def _decode_plan(
+    n_q_heads: int,
+    n_kv_heads: int,
+    head_dim: int,
+    page_size: int,
+    n_splits: int,
+):
+    return build_qsa_sparse_gqa_decode_module(
+        n_q_heads, n_kv_heads, head_dim, page_size, n_splits
+    )
+
+
 def flydsl_qsa_paged_gqa_supported(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -1255,9 +1272,30 @@ def flydsl_qsa_paged_gqa(
     n_sel = int(indices.shape[1])
     if num_cus is None:
         num_cus = int(get_cu_num())
-    block_n, block_threads, n_splits = _launch_config(
-        rows, n_sel, n_kv_heads, head_dim, num_cus
-    )
+    # The BN32 decode tile is gfx950-only and reads K/V through one uniform
+    # descriptor, so a wide cache keeps the ladder's launch.
+    decode_splits = None
+    if use_k32 and not wide_cache:
+        decode_splits = _decode_splits(rows, n_sel, n_kv_heads, head_dim, num_cus)
+    if decode_splits is None:
+        block_n, block_threads, n_splits = _launch_config(
+            rows, n_sel, n_kv_heads, head_dim, num_cus
+        )
+        plan = _plan(
+            n_q_heads,
+            n_kv_heads,
+            head_dim,
+            page_size,
+            use_k32,
+            block_n,
+            block_threads,
+            n_splits,
+            wide_cache,
+            kv_strides,
+        )
+    else:
+        n_splits = decode_splits
+        plan = _decode_plan(n_q_heads, n_kv_heads, head_dim, page_size, n_splits)
     if n_splits == 1:
         # The split kernel stores straight into out. A caller workspace
         # is not a second buffer on this path.
@@ -1276,18 +1314,7 @@ def flydsl_qsa_paged_gqa(
         )
 
     _run_compiled(
-        _plan(
-            n_q_heads,
-            n_kv_heads,
-            head_dim,
-            page_size,
-            use_k32,
-            block_n,
-            block_threads,
-            n_splits,
-            wide_cache,
-            kv_strides,
-        ),
+        plan,
         q,
         k_cache,
         v_cache,
