@@ -305,14 +305,27 @@ def _muse_norm_gate_tdm(
     row = fx.block_idx.x
     waves = block_size // _WAVE_SIZE
 
-    _tdm_move_row(stream, x, row, hidden, waves, False)
-    _tdm_move_row(branch, y, row, hidden, waves, False)
+    def load_rows():
+        _tdm_move_row(stream, x, row, hidden, waves, False)
+        _tdm_move_row(branch, y, row, hidden, waves, False)
+
+    # Issue prefetched coefficient loads before the row transfer. In the other
+    # order the compiler fetches their pointers from the kernel arguments only
+    # after the TDM issue and stalls on that load there: 320-1,024 rows are
+    # 2-8% slower, and 4-16% at 65-1,024 rows with post weights (gfx1250, CUDA
+    # Graph). Only block 512 without post weights keeps the row first: its
+    # few coefficient loads would just delay the transfer (65-192 rows +1-3%).
+    coeff_first = prefetch_coeff and (
+        weighted_post or block_size != _TDM_SMALL_BLOCK_SIZE
+    )
+    if fx.const_expr(not coeff_first):
+        load_rows()
     coeffs = None
     if fx.const_expr(prefetch_coeff):
-        # Load the per-column coefficients while the row transfer is in flight.
-        # It hides their latency but holds them in VGPRs for the whole row,
-        # which lowers occupancy, so the wrapper enables it only when every
-        # row fits in one wave of resident workgroups.
+        # The coefficients land while the row transfer is in flight. That hides
+        # their latency but holds them in VGPRs for the whole row, which lowers
+        # occupancy, so the wrapper enables it only when every row fits in one
+        # wave of resident workgroups.
         coeffs = {"alpha": [], "beta": [], "pre": [], "post": []}
         for chunk in fx.range_constexpr(hidden // (block_size * _VECTOR_WIDTH)):
             col = (fx.thread_idx.x + chunk * block_size) * _VECTOR_WIDTH
@@ -323,6 +336,8 @@ def _muse_norm_gate_tdm(
                 coeffs["post"].append(
                     _load_vector(post_weight + col, fx.BFloat16, False)
                 )
+    if fx.const_expr(coeff_first):
+        load_rows()
     # The TDM box becomes visible to the LDS consumers after tensor completion.
     fx.rocdl.s_wait_tensorcnt(0)
     fx.barrier()
