@@ -868,10 +868,11 @@ namespace aiter {
                 if constexpr (x_tdm) { lds_load_x_tile((k) + 2, (LDS_SLOT)); }                     \
             }                                                                                      \
         } while (0)
-        // w_preshuffle_bf16: bf16 hi/lo MFMA; otherwise fp32 MFMA. The bf16 body (and the
-        // gfx950-only mfma_f32_16x16x32_bf16 builtin) exists only in the gfx950 device
-        // pass; every other arch compiles the fp32 path unconditionally, which then reads
-        // the packed fn as hi + lo (lds_read_fn_packed4).
+        // w_preshuffle_bf16: bf16 hi/lo MFMA; otherwise fp32 MFMA. The bf16 body exists in
+        // the gfx942/gfx950 device passes (MHC_BF16_MFMA; the mfma_f32_16x16x32_bf16
+        // builtin is gfx950-only) and, as WMMA, in gfx1250's; every other arch compiles
+        // the fp32 path unconditionally, which then reads the packed fn as hi + lo
+        // (lds_read_fn_packed4).
 #if MHC_BF16_MFMA
 #define MHC_PRE_GEMM_STEP(BUF, LDS_SLOT, k, DO_PREFETCH, X_WAIT)                    \
         if constexpr (w_preshuffle_bf16) {                                   \
