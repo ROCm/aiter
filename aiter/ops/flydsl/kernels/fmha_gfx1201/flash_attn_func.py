@@ -74,6 +74,7 @@ def build_flash_attn_func_module(
     v_token_stride=None,
     kv_tail=False,
     return_lse=False,
+    rebase_v=False,
 ):
     """Build the gfx1201 Flash Attention kernel.
 
@@ -81,6 +82,7 @@ def build_flash_attn_func_module(
         K / V head ``h // (num_heads // num_kv_heads)``.
     q_token_stride, k_token_stride, v_token_stride: elements between consecutive
         tokens (``None`` = plain BSHD); multiples of 8, at least heads x head_dim.
+    rebase_v: use a separate buffer descriptor per KV tile for large V spans.
     kv_tail: the KV length may not be a multiple of BLOCK_N; K rows past it are
         clamped to the last real row (their scores are masked).
     return_lse: also write the natural-log softmax log-sum-exp of every query
@@ -151,6 +153,9 @@ def build_flash_attn_func_module(
     del cross_attn
     KV_TAIL = kv_tail
     RETURN_LSE = return_lse
+    REBASE_V = rebase_v
+    # Large batches pass strides in 16-byte units through the Int32 launch ABI.
+    BSTRIDE_UNIT = 8 if REBASE_V else 1
     NUM_KV_HEADS = num_heads if num_kv_heads is None else int(num_kv_heads)
     assert NUM_KV_HEADS >= 1 and NUM_HEADS % NUM_KV_HEADS == 0
     GROUP = NUM_HEADS // NUM_KV_HEADS
@@ -319,8 +324,8 @@ def build_flash_attn_func_module(
         batch_idx = batch_q_tile_id // num_q_tiles
         q_start = q_tile_idx * BLOCK_M
 
-        q_batch_base = batch_idx * fx.Uint64(q_bstride)
-        k_batch_base = batch_idx * fx.Uint64(k_bstride)
+        q_batch_base = batch_idx * fx.Uint64(q_bstride) * BSTRIDE_UNIT
+        k_batch_base = batch_idx * fx.Uint64(k_bstride) * BSTRIDE_UNIT
 
         def global_idx(token_idx, col):
             return q_batch_base + token_idx * TOK_Q + head_idx * HEAD_DIM + col
@@ -332,17 +337,18 @@ def build_flash_attn_func_module(
         def kv_global_idx(token_idx, col):
             return k_batch_base + token_idx * TOK_K + kv_head_idx * HEAD_DIM + col
 
-        # Hardware OOB handling keeps the tail prefetch branch-free and reads V
-        # rows past the KV length as zero: the descriptor ends at the batch
-        # slice's last real element. It must fit the 32-bit ``num_records``.
+        # V tail loads use the descriptor bound for zero fill.
         ELEM_BYTES = (elem_numeric_cls.width + 7) // 8
-        v_batch_elems = (seq_len_kv_real_v - fx.Uint64(1)) * fx.Uint64(
-            TOK_V
-        ) + fx.Uint64(NUM_KV_HEADS * HEAD_DIM)
-        v_buf_ptr = _bounds_checked_buf_ptr(
-            fx.add_offset(v_elem_ptr, fx.Int64(batch_idx * fx.Uint64(v_bstride))),
-            fx.Int64(v_batch_elems) * fx.Int64(ELEM_BYTES),
+        v_base_ptr = fx.add_offset(
+            v_elem_ptr, fx.Int64(batch_idx * fx.Uint64(v_bstride) * BSTRIDE_UNIT)
         )
+        if const_expr(not REBASE_V):
+            v_batch_elems = (seq_len_kv_real_v - fx.Uint64(1)) * fx.Uint64(
+                TOK_V
+            ) + fx.Uint64(NUM_KV_HEADS * HEAD_DIM)
+            v_buf_ptr = _bounds_checked_buf_ptr(
+                v_base_ptr, fx.Int64(v_batch_elems) * fx.Int64(ELEM_BYTES)
+            )
 
         def v_idx(token_idx, col):
             return token_idx * TOK_V + kv_head_idx * HEAD_DIM + col
@@ -452,6 +458,24 @@ def build_flash_attn_func_module(
 
         def coop_load_v_global(tile_start):
             tile_start = fx.Int64(tile_start)
+            if const_expr(REBASE_V):
+                # The final speculative prefetch may start beyond the last row.
+                remaining = fx.Int64(seq_len_kv_real_v) - tile_start
+                rows = (remaining < fx.Int64(BLOCK_N)).select(
+                    remaining, fx.Int64(BLOCK_N)
+                )
+                span = (rows - fx.Int64(1)) * fx.Int64(TOK_V) + fx.Int64(
+                    NUM_KV_HEADS * HEAD_DIM
+                )
+                size = (rows > fx.Int64(0)).select(
+                    span * fx.Int64(ELEM_BYTES), fx.Int64(0)
+                )
+                ptr = _bounds_checked_buf_ptr(
+                    fx.add_offset(v_base_ptr, tile_start * fx.Int64(TOK_V)), size
+                )
+                tile_start = fx.Int64(0)
+            else:
+                ptr = v_buf_ptr
             vecs = []
             for batch in range_constexpr(NUM_BATCHES_KV):
                 linear_chunk = tid + fx.Uint64(batch * BLOCK_SIZE)
@@ -468,7 +492,7 @@ def build_flash_attn_func_module(
                     row_idx = tile_start + lds_row
                 for sv in range_constexpr(V_SUBVECS):
                     col = load_col_base + fx.Uint64(sv * 8)
-                    vecs.append(_load_kv_piece(v_buf_ptr, v_idx, row_idx, col, 8))
+                    vecs.append(_load_kv_piece(ptr, v_idx, row_idx, col, 8))
             return vecs
 
         def coop_store_v_lds(vecs, buf_id=0):
@@ -857,6 +881,11 @@ def build_flash_attn_func_module(
 
     launch_flash_attn_func.compile_hints = dict(_fmha_compile_hints)
 
+    def _batch_arg(stride):
+        if stride % BSTRIDE_UNIT or not 0 <= stride // BSTRIDE_UNIT < 2**31:
+            raise ValueError("batch stride exceeds the gfx1201 launch range")
+        return stride // BSTRIDE_UNIT
+
     def _args(
         Q,
         K,
@@ -885,9 +914,13 @@ def build_flash_attn_func_module(
             seq_len,
             seq_len_kv_real,
             seq_len_kv,
-            seq_len * TOK_Q if q_batch_stride is None else q_batch_stride,
-            seq_len_kv * TOK_K if k_batch_stride is None else k_batch_stride,
-            seq_len_kv * TOK_V if v_batch_stride is None else v_batch_stride,
+            _batch_arg(seq_len * TOK_Q if q_batch_stride is None else q_batch_stride),
+            _batch_arg(
+                seq_len_kv * TOK_K if k_batch_stride is None else k_batch_stride
+            ),
+            _batch_arg(
+                seq_len_kv * TOK_V if v_batch_stride is None else v_batch_stride
+            ),
         )
 
     def _launch(*args, stream=None, **kwargs):

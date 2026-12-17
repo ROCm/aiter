@@ -1337,6 +1337,59 @@ def test_flydsl_fmha_bf16_softmax_scale():
 
 
 @_gfx1201_only
+def test_flydsl_fmha_bf16_large_v_span():
+    """The last V row starts at byte 2**32 within one batch."""
+    if torch.cuda.mem_get_info()[0] < 5 * 2**30:
+        pytest.skip("needs 5 GiB of free device memory")
+    q = torch.zeros((1, 3, 2, 64), device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros((1, 1025, 1, 64), device=q.device, dtype=q.dtype)
+    v = torch.empty_strided(k.shape, (0, 2**21, 64, 1), device=q.device, dtype=q.dtype)
+    v.fill_(-3)
+    v[:, -1].fill_(2)
+    q[..., 0] = 16
+    k[:, -1, :, 0] = 16
+    out, lse = flydsl_flash_attn_func(q, k, v, causal=False, return_lse=True)
+    # The last score is 32, all others zero. Wrapped addresses would read -3.
+    assert (
+        checkAllclose(
+            torch.full_like(out.float(), 2),
+            out.float(),
+            rtol=0,
+            atol=0.01,
+            tol_err_ratio=0,
+        )
+        == 0
+    )
+    assert (
+        checkAllclose(
+            torch.full_like(lse, 32), lse, rtol=0, atol=0.001, tol_err_ratio=0
+        )
+        == 0
+    )
+
+
+@_gfx1201_only
+def test_flydsl_fmha_bf16_misaligned_out():
+    q, k, v = _make_qkv(1, 128, 4, 64, torch.bfloat16)
+    buf = torch.full((q.numel() + 1,), float("nan"), device=q.device, dtype=q.dtype)
+    out = buf[1:].view_as(q)
+    with pytest.warns(UserWarning, match="misaligned out"):
+        result = flydsl_flash_attn_func(q, k, v, out=out)
+    assert result.data_ptr() == out.data_ptr()
+    _check_ref(out, q, k, v, False, 1.0 / 8.0)
+
+
+@_gfx1201_only
+def test_flydsl_fmha_bf16_sequence_limit():
+    q, k, v = _make_qkv(1, 128, 4, 64, torch.bfloat16)
+    with (
+        patch.object(flydsl_fmha_kernels, "_GFX1201_KERNEL_INT32_MAX", 127),
+        pytest.raises(ValueError, match="Int32 limit"),
+    ):
+        flydsl_flash_attn_func(q, k, v)
+
+
+@_gfx1201_only
 def test_flydsl_fmha_bf16_large_batch_offset():
     """Batch offsets past 2**32 bytes: each slice gets a 64-bit base address."""
     batch, seq, heads, dim = 600, 1024, 32, 128  # 4.8 GiB per tensor

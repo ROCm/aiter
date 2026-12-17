@@ -186,14 +186,7 @@ def _validate_gfx1201_launch_limits(
                 f"{name}={value} exceeds the gfx1201 kernel Int32 limit "
                 f"({_GFX1201_KERNEL_INT32_MAX})"
             )
-    if not fp8:
-        v_batch_bytes = seq_len_kv * num_heads * head_dim * 2
-        if v_batch_bytes >= _GFX1201_BUFFER_MAX_BYTES:
-            raise ValueError(
-                f"one BF16/F16 V batch requires {v_batch_bytes} bytes, but the "
-                "gfx1201 buffer descriptor requires a byte count below 2^32"
-            )
-    else:
+    if fp8:
         # The FP8 kernel's typed V# helpers narrow flattened Q/K/V/O element
         # offsets to Int32. Bound the padded tensors before materializing them
         # so a large batch cannot wrap those buffer indices.
@@ -226,6 +219,7 @@ def _get_kernel(
     lds_vec_width: int,
     token_strides: tuple[int, int, int],
     return_lse: bool,
+    rebase_v: bool,
 ):
     # device_index intentionally participates in the cache key; the builder
     # observes the active device selected by the caller's device context.
@@ -246,6 +240,7 @@ def _get_kernel(
         q_token_stride=token_strides[0],
         k_token_stride=token_strides[1],
         v_token_stride=token_strides[2],
+        rebase_v=rebase_v,
         kv_tail=kv_tail,
         return_lse=return_lse,
     )
@@ -281,31 +276,25 @@ def _get_fp8_gfx1201_kernel(
     )
 
 
-def _bshd_view_direct(t: torch.Tensor) -> bool:
-    """True if the gfx1201 BF16/F16 kernel reads ``t`` in place: head_dim and
-    heads packed (strides 1 and head_dim), token / batch strides multiples of 8
-    elements and a 16-byte aligned start. Covers plain BSHD and views of a packed
-    tensor such as ``qkv[:, :, i]`` of ``[B, S, 3, H, D]``. Strides of size-1
-    dims are ignored (PyTorch leaves them arbitrary)."""
-    batch, seq, num_heads, head_dim = t.shape
-    s_b, s_t, s_h, s_d = t.stride()
-    return (
-        s_d == 1
-        and (num_heads == 1 or s_h == head_dim)
-        and (seq == 1 or (s_t >= num_heads * head_dim and s_t % 8 == 0))
-        and (batch == 1 or (s_b % 8 == 0 and 0 <= s_b < 2**31))
+def _bshd_view_strides(t: torch.Tensor) -> tuple[int, int] | None:
+    """Return direct token/batch strides in elements, or None if a copy is needed."""
+    batch, seq, heads, dim = t.shape
+    sb, st, sh, sd = t.stride()
+    if seq == 1:
+        st = heads * dim
+    if batch == 1:
+        sb = 0
+    if (
+        sd == 1
+        and (heads == 1 or sh == dim)
+        and st >= heads * dim
+        and st % 8 == 0
+        and sb % 8 == 0
+        and 0 <= sb < 2**34
         and t.data_ptr() % 16 == 0
-    )
-
-
-def _bshd_view_strides(t: torch.Tensor) -> tuple[int, int]:
-    """(token stride, batch stride) the kernel uses for ``t``; a size-1 dim gets
-    the plain BSHD value (token) or 0 (batch), whatever its stride."""
-    batch, seq, num_heads, head_dim = t.shape
-    return (
-        t.stride(1) if seq > 1 else num_heads * head_dim,
-        t.stride(0) if batch > 1 else 0,
-    )
+    ):
+        return st, sb
+    return None
 
 
 def _flydsl_flash_attn_func_bf16(
@@ -322,6 +311,8 @@ def _flydsl_flash_attn_func_bf16(
     lds_vec_width,
     waves_per_eu,
     daz,
+    strides,
+    write_in_place,
 ):
     """gfx1201 BF16/F16 launch; the caller has validated devices, shapes, dtypes
     and ``out``. Reads Q/K/V views in place, takes any sequence lengths without
@@ -341,33 +332,43 @@ def _flydsl_flash_attn_func_bf16(
             if out is not None:
                 out.record_stream(launch_stream)
 
-            # Plain BSHD and packed views are read in place; anything else is
-            # copied. .contiguous() returns an already-contiguous tensor as is,
-            # so a misaligned one is cloned.
-            def _readable(t):
-                if _bshd_view_direct(t):
-                    return t
-                c = t.contiguous()
-                return (
-                    c
-                    if _bshd_view_direct(c)
-                    else t.clone(memory_format=torch.contiguous_format)
+            # Keep the wrapper's stride checks. A contiguous but misaligned view
+            # needs an actual copy, which contiguous() alone would skip.
+            q_c, k_c, v_c = q, k, v
+            if None in strides:
+                tensors = [q, k, v]
+                for i, stride in enumerate(strides):
+                    if stride is None:
+                        tensors[i] = tensors[i].clone(
+                            memory_format=torch.contiguous_format
+                        )
+                        strides[i] = _bshd_view_strides(tensors[i])
+                        if strides[i] is None:
+                            raise ValueError(
+                                "batch stride exceeds the gfx1201 launch range"
+                            )
+                q_c, k_c, v_c = tensors
+            # Include masked lanes so their offsets cannot wrap into earlier rows.
+            row_width = v.shape[2] * head_dim
+            last_row = ((seq_kv + block_n - 1) // block_n) * block_n - 1
+            v_bytes = (last_row * strides[2][0] + row_width) * 2
+            rebase_v = v_bytes >= _GFX1201_BUFFER_MAX_BYTES or (
+                batch > 1 and any(b >= 2**31 for _, b in strides)
+            )
+            if rebase_v and (block_n - 1) * strides[2][0] + row_width >= 2**31:
+                # Widely spaced views can exceed a descriptor even within one tile.
+                if block_n * row_width >= 2**31:
+                    raise ValueError("one V tile exceeds the gfx1201 buffer limit")
+                warnings.warn(
+                    "flydsl_flash_attn_func materializes widely spaced V rows",
+                    stacklevel=2,
                 )
-
-            q_c, k_c, v_c = (_readable(t) for t in (q, k, v))
-            strides = [_bshd_view_strides(t) for t in (q_c, k_c, v_c)]
-            # V is read through a per-batch buffer descriptor (32-bit size).
-            v_bytes = ((seq_kv - 1) * strides[2][0] + v.shape[2] * head_dim) * 2
-            if v_bytes >= _GFX1201_BUFFER_MAX_BYTES:
-                raise ValueError(
-                    f"one BF16/F16 V batch requires {v_bytes} bytes, but the "
-                    "gfx1201 buffer descriptor requires a byte count below 2^32"
-                )
+                v_c = v_c.contiguous()
+                strides[2] = _bshd_view_strides(v_c)
+                if strides[2] is None:
+                    raise ValueError("batch stride exceeds the gfx1201 launch range")
             # The kernel writes O as plain BSHD: allocate it that way and write
             # into out only if it is plain BSHD and aligned.
-            write_in_place = (
-                out is not None and out.is_contiguous() and out.data_ptr() % 16 == 0
-            )
             o = (
                 out
                 if write_in_place
@@ -409,6 +410,7 @@ def _flydsl_flash_attn_func_bf16(
                     )
                 ),
                 token_strides=tuple(tok for tok, _ in strides),
+                rebase_v=rebase_v,
                 return_lse=return_lse,
             )
             exe(
@@ -596,19 +598,31 @@ def flydsl_flash_attn_func(
             alias_inputs.extend((q_descale, k_descale, v_descale))
         if any(_storage_overlaps(out, tensor) for tensor in alias_inputs):
             raise ValueError("out must not overlap q, k, v, or FP8 descale storage")
-    in_place = (lambda t: t.is_contiguous()) if is_fp8 else _bshd_view_direct
-    materialized_inputs = not (in_place(q) and in_place(k) and in_place(v))
-    temporary_output = out is not None and not out.is_contiguous()
+    if is_fp8:
+        materialized_inputs = not (
+            q.is_contiguous() and k.is_contiguous() and v.is_contiguous()
+        )
+        temporary_output = out is not None and not out.is_contiguous()
+    else:
+        strides = [_bshd_view_strides(q), _bshd_view_strides(k), _bshd_view_strides(v)]
+        materialized_inputs = None in strides
+        temporary_output = out is not None and (
+            not out.is_contiguous() or out.data_ptr() % 16 != 0
+        )
     if materialized_inputs or temporary_output:
         parts = []
         if materialized_inputs:
             parts.append("non-contiguous Q/K/V")
         if temporary_output:
-            parts.append("a non-contiguous out")
+            parts.append(
+                "a non-contiguous out"
+                if not out.is_contiguous()
+                else "a misaligned out"
+            )
         warnings.warn(
             "flydsl_flash_attn_func materializes "
             + " and ".join(parts)
-            + "; provide contiguous tensors to avoid the copy",
+            + "; provide contiguous, 16-byte aligned tensors to avoid the copy",
             stacklevel=2,
         )
 
@@ -633,6 +647,15 @@ def flydsl_flash_attn_func(
             f"the {_GFX1201_LDS_CAPACITY_BYTES}-byte hardware limit"
         )
     if not is_fp8:
+        _validate_gfx1201_launch_limits(
+            batch=batch,
+            seq_len=seq_len_real,
+            seq_len_kv_real=seq_len_kv_real,
+            seq_len_kv=seq_len_kv_real,
+            num_heads=k.shape[2],
+            head_dim=head_dim,
+            fp8=False,
+        )
         return _flydsl_flash_attn_func_bf16(
             q,
             k,
@@ -647,6 +670,8 @@ def flydsl_flash_attn_func(
             lds_vec_width,
             waves_per_eu,
             daz,
+            strides,
+            write_in_place=out is not None and not temporary_output,
         )
 
     # FP8: pad sequence lengths to their respective tile sizes. Non-causal padded
