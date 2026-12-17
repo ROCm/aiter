@@ -94,7 +94,10 @@ def _launch_a16w16_cluster(x, w, y, config, layout, *, bias=None, activation=Non
     # Keep the original three-buffer loop for existing cluster configs.
     buffers = config.get("NUM_BUFFERS", 3)
     warps = config.get("num_warps", 4)
-    unroll = "NUM_BUFFERS" in config or "num_warps" in config
+    a_in_regs = config.get("A_IN_REGS", False)
+    if type(a_in_regs) is not bool:
+        raise ValueError("A_IN_REGS must be a boolean")
+    unroll = a_in_regs or "NUM_BUFFERS" in config or "num_warps" in config
     if unroll:
         steps = k // (splits * bk)
         if type(warps) is not int or warps not in (1, 2, 4):
@@ -107,10 +110,21 @@ def _launch_a16w16_cluster(x, w, y, config, layout, *, bias=None, activation=Non
             )
         # Account for the padded dimension of each operand, including transposes.
         a_elems = bm * (bk + 8) if a_row else bk * (bm + 8)
+        if a_in_regs:
+            # Direct A loads have no descriptor to mask M or K tails.
+            if not (a_row and x.is_contiguous() and peers == 1 and bm <= 16):
+                raise ValueError(
+                    "A_IN_REGS needs contiguous A, one peer and BLOCK_M <= 16"
+                )
+            if m % bm or k % (splits * bk) or buffers != steps + 1:
+                raise ValueError(
+                    "A_IN_REGS needs full M and K tiles and all B steps in flight"
+                )
+            a_elems = 0
         b_elems = bn * (bk + 8) if b_row else bk * (bn + 16)
         lds = min(buffers, steps) * (a_elems + b_elems) * x.element_size()
         cus = torch.cuda.get_device_properties(x.device).multi_processor_count
-        ops = 2 if warps == 1 else 1
+        ops = 2 if warps == 1 and not a_in_regs else 1
         pressure = (
             triton.cdiv(clusters * splits * peers, cus) * warps * (buffers - 1) * ops
         )
@@ -148,6 +162,7 @@ def _launch_a16w16_cluster(x, w, y, config, layout, *, bias=None, activation=Non
         NUM_BUFFERS=buffers,
         NUM_WARPS=warps,
         LOOP_UNROLL=unroll,
+        A_IN_REGS=a_in_regs,
         num_ctas=splits * peers,
         num_warps=warps,
     )
@@ -223,6 +238,9 @@ def gemm_a16w16_(
             selects the unrolled pipeline for 3 to 7 full K steps per split.
             Set LOOP_UNROLL=False to retain a rolling loop with those settings.
             Omit both to keep the original three buffers and four warps.
+            A_IN_REGS=True loads contiguous A directly into registers for
+            full M and K tiles with BLOCK_M <= 16, M_PEERS=1 and
+            NUM_BUFFERS equal to the number of steps per split plus one.
         backend (Optional[str]): "triton", "gluon", or None (auto-detect).
             Only None lets a kernel plugin run the call.
         persistent (bool): Use the persistent kernel, NUM_SMS workgroups

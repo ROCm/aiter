@@ -1030,6 +1030,53 @@ def _cluster_wmma(
 
 
 @gluon.jit
+def _cluster_register_gemm(
+    a_base,
+    b_desc,
+    b_buf,
+    acc,
+    WMMA: gl.constexpr,
+    K: gl.constexpr,
+    BM: gl.constexpr,
+    BK: gl.constexpr,
+    SPLITS: gl.constexpr,
+    B_ROW: gl.constexpr,
+):
+    K_PART: gl.constexpr = K // SPLITS
+    STEPS: gl.constexpr = K_PART // BK
+    # Start all B copies before the vector loads of A.
+    for i in gl.static_range(STEPS):
+        offsets = [0, 0, i * BK] if B_ROW else [0, i * BK, 0]
+        desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(b_desc, add_offsets=offsets)
+        gl.amd.gfx1250.tdm.async_load(desc, dest=b_buf.index(i))
+
+    OP: gl.constexpr = gl.DotOperandLayout(0, WMMA, 8)
+    split = gl.arange(0, SPLITS, layout=gl.SliceLayout(1, gl.SliceLayout(2, OP)))
+    rows = gl.arange(0, BM, layout=gl.SliceLayout(0, gl.SliceLayout(2, OP)))
+    cols = gl.arange(0, BK, layout=gl.SliceLayout(0, gl.SliceLayout(1, OP)))
+    offset = (
+        split[:, None, None] * K_PART + rows[None, :, None] * K + cols[None, None, :]
+    )
+    tiles = ()
+    for i in gl.static_range(STEPS):
+        tiles += (gl.amd.gfx1250.buffer_load(a_base, offset + i * BK),)
+
+    # No slot is reused. One wait covers all B tiles.
+    gl.amd.gfx1250.tdm.async_wait(0)
+    odd = acc
+    for i in gl.static_range(STEPS):
+        b = b_buf.index(i)
+        if B_ROW:
+            b = b.permute([0, 2, 1])
+        operand = b.load(gl.DotOperandLayout(1, WMMA, 8))
+        if i % 2 == 0:
+            acc = gl.amd.gfx1250.wmma(tiles[i], operand, acc)
+        else:
+            odd = gl.amd.gfx1250.wmma(tiles[i], operand, odd)
+    return acc + odd
+
+
+@gluon.jit
 def _cluster_input_desc(
     ptr,
     rows,
@@ -1065,6 +1112,7 @@ def _cluster_input_desc(
             "NUM_BUFFERS",
             "NUM_WARPS",
             "LOOP_UNROLL",
+            "A_IN_REGS",
         ],
     )
 )
@@ -1096,6 +1144,7 @@ def _gemm_a16w16_cluster_kernel(
     NUM_BUFFERS: gl.constexpr = 3,
     NUM_WARPS: gl.constexpr = 4,
     LOOP_UNROLL: gl.constexpr = False,
+    A_IN_REGS: gl.constexpr = False,
 ):
     TILE_M: gl.constexpr = PEERS * BM
     TILES_M: gl.constexpr = gl.cdiv(M, TILE_M)
@@ -1113,9 +1162,13 @@ def _gemm_a16w16_cluster_kernel(
     gl.static_assert(DEPTH <= K_STEPS and (not LOOP_UNROLL or K_STEPS <= 7))
     SLOTS: gl.constexpr = min(NUM_BUFFERS, K_STEPS)
     OPS: gl.constexpr = 2 if NUM_WARPS == 1 else 1
-    a_buf = gl.allocate_shared_memory(
-        A.type.element_ty, [SLOTS] + A_SHARED.shape, A_SHARED
-    )
+    if A_IN_REGS:
+        gl.static_assert(A_ROW and lda is None and PEERS == 1 and BM <= 16)
+        gl.static_assert(M % BM == 0 and K % (SPLITS * BK) == 0 and DEPTH == K_STEPS)
+    else:
+        a_buf = gl.allocate_shared_memory(
+            A.type.element_ty, [SLOTS] + A_SHARED.shape, A_SHARED
+        )
     b_buf = gl.allocate_shared_memory(
         B.type.element_ty, [SLOTS] + B_SHARED.shape, B_SHARED
     )
@@ -1166,31 +1219,42 @@ def _gemm_a16w16_cluster_kernel(
             # Peers rendezvous before issuing the first multicast B load.
             _cluster_barrier()
         acc = gl.zeros((SPLITS, TILE_M, BN), gl.float32, WMMA)
-        for step in gl.static_range(DEPTH):
-            _issue_cluster_loads(
-                a_desc, b_desc, a_buf, b_buf, step, step * BK, A_ROW, B_ROW, B_FIRST
+        if A_IN_REGS:
+            acc = _cluster_register_gemm(
+                a_base, b_desc, b_buf, acc, WMMA, K, BM, BK, SPLITS, B_ROW
             )
-        for step in (gl.static_range if LOOP_UNROLL else range)(DEPTH, K_STEPS):
-            _issue_cluster_loads(
-                a_desc,
-                b_desc,
-                a_buf,
-                b_buf,
-                step % SLOTS,
-                step * BK,
-                A_ROW,
-                B_ROW,
-                B_FIRST,
-            )
-            gl.amd.gfx1250.tdm.async_wait(DEPTH * OPS)
-            acc = _cluster_wmma(
-                a_buf, b_buf, (step - DEPTH) % SLOTS, acc, WMMA, A_ROW, B_ROW
-            )
-        for stage in gl.static_range(DEPTH):
-            gl.amd.gfx1250.tdm.async_wait((DEPTH - 1 - stage) * OPS)
-            acc = _cluster_wmma(
-                a_buf, b_buf, (K_STEPS - DEPTH + stage) % SLOTS, acc, WMMA, A_ROW, B_ROW
-            )
+        else:
+            for step in gl.static_range(DEPTH):
+                _issue_cluster_loads(
+                    a_desc, b_desc, a_buf, b_buf, step, step * BK, A_ROW, B_ROW, B_FIRST
+                )
+            for step in (gl.static_range if LOOP_UNROLL else range)(DEPTH, K_STEPS):
+                _issue_cluster_loads(
+                    a_desc,
+                    b_desc,
+                    a_buf,
+                    b_buf,
+                    step % SLOTS,
+                    step * BK,
+                    A_ROW,
+                    B_ROW,
+                    B_FIRST,
+                )
+                gl.amd.gfx1250.tdm.async_wait(DEPTH * OPS)
+                acc = _cluster_wmma(
+                    a_buf, b_buf, (step - DEPTH) % SLOTS, acc, WMMA, A_ROW, B_ROW
+                )
+            for stage in gl.static_range(DEPTH):
+                gl.amd.gfx1250.tdm.async_wait((DEPTH - 1 - stage) * OPS)
+                acc = _cluster_wmma(
+                    a_buf,
+                    b_buf,
+                    (K_STEPS - DEPTH + stage) % SLOTS,
+                    acc,
+                    WMMA,
+                    A_ROW,
+                    B_ROW,
+                )
 
         # Distribute remaining whole tiles over the splits and zero-pad the final partial tile.
         for step in gl.static_range(len(K_TAILS)):
