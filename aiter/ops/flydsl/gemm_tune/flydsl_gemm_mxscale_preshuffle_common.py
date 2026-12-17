@@ -364,12 +364,17 @@ def instance_valid(ki: kernelInstance) -> bool:
         ki.tile_m * arb
     ) % 4096 != 0:  # A coop load: n_coop = tile_m*arb//4096 must be integral
         return False
+    # The kernel splits the A tile over its threads, min(4, tile_n // 16) waves of
+    # 64, 16 bytes each: three waves (tile_n 48) need a multiple of 3072 bytes.
+    if (ki.tile_m * arb) % (_nw * 64 * 16) != 0:
+        return False
     return not estimated_lds_bytes(ki) > _max_lds_bytes()
 
 
 # gfx9's hipDeviceProp_t::maxGridSize: workgroups along x, and along y and z.
 _GRID_X_LIMIT = (1 << 31) - 1
 _GRID_YZ_LIMIT = 1 << 16
+_C_TILE_BYTES_LIMIT = 1 << 31
 
 
 def fits_shape(
@@ -394,7 +399,7 @@ def fits_shape(
 
     The scale blocks / layouts are the kernel's (see SCALE_LAYOUTS), always named
     by the caller. A row-layout operand's scale panel must fit LDS next to A."""
-    if K % 128 != 0:
+    if K % 128 != 0 or K <= 0 or N <= 0:
         return False
     # The launch grid (ceil(M / tile_m), N / tile_n, split_k) must fit the device's
     # workgroup counts, past which the launch fails with hipErrorInvalidValue.
@@ -403,6 +408,11 @@ def fits_shape(
         or N // ki.tile_n > _GRID_YZ_LIMIT
         or ki.split_k > _GRID_YZ_LIMIT
     ):
+        return False
+    # A workgroup's C rows (tile_m x N; fp32 split-K partials, else 2-byte) sit
+    # behind one buffer descriptor whose store offsets are 32-bit and relative to
+    # the row tile: keep a full row tile below 2 GiB (a ragged last one is smaller).
+    if ki.tile_m * N * (4 if ki.split_k > 1 else 2) >= _C_TILE_BYTES_LIMIT:
         return False
     # Row-layout and coarse scales are a8w8-only (the kernel's row panels and
     # the wrapper's coarse check): every other combo reads mfma_tile 1x32.

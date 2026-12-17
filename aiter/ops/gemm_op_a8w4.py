@@ -123,6 +123,14 @@ _FP4_PACKED = frozenset({torch.uint8, dtypes.fp4x2})
 _E8M0 = frozenset({torch.uint8, dtypes.fp8_e8m0})
 
 
+def _e8m0_bytes(scale):
+    """An e8m0 scale as its uint8 bytes, which every path reads alike. Inductor's
+    post-grad pass skips a node reading a float8_e8m0fnu tensor unless it is a
+    view / copy, so the auto_functionalized_v2 around an op mutating out would
+    be left in the graph ("auto_functionalized_v2 was not removed")."""
+    return scale.view(torch.uint8) if scale.dtype == dtypes.fp8_e8m0 else scale
+
+
 def _check_layout(layout):
     if layout not in _LAYOUTS:
         raise ValueError(f"layout must be one of {_LAYOUTS}, got {layout!r}")
@@ -249,6 +257,12 @@ def _quant_prepare_weight(W, layout, b_fp4):
         raise NotImplementedError(f"quant_prepare_{tag}_weight: {N}x{K} is too large")
     kg_pad = (K // 32 + 7) // 8 * 8
     n_pad = (N + 255) // 256 * 256
+    # One block a 32-row x 8-group scale tile: gfx9 launches at most 65536 along y.
+    if kg_pad // 8 > 1 << 16:
+        raise NotImplementedError(
+            f"quant_prepare_{tag}_weight: K={K} needs {kg_pad // 8} blocks along the "
+            f"launch grid's y, past its 65536"
+        )
     B = torch.empty(
         (N, K // 2 if b_fp4 else K),
         dtype=torch.uint8 if b_fp4 else dtypes.fp8,
@@ -457,8 +471,10 @@ def _gemm_a8w4_mxfp8_new_fake(
 # writes into ``out`` and returns None. A registered op returning its mutated
 # argument would lose the alias under torch.compile (the compiled graph returns
 # a copy), so the wrapper returns the caller's ``out`` itself.
+# Registered as torch.ops.aiter.gemm_a8w4_mxfp8, the op's name and leading
+# arguments before this PR; the public function below takes the module name.
 @mxfp8_compile_guard(mutates_args=[], gen_fake=_gemm_a8w4_mxfp8_new_fake)
-def _gemm_a8w4_mxfp8_new(
+def gemm_a8w4_mxfp8(
     A: Tensor,
     B: Tensor,
     ScaleA: Tensor,
@@ -483,6 +499,9 @@ def _gemm_a8w4_mxfp8_new(
         layout,
         a_scale_preshuffled,
     )
+
+
+_gemm_a8w4_mxfp8_new = gemm_a8w4_mxfp8
 
 
 @mxfp8_compile_guard(mutates_args=["out"], gen_fake=lambda *args, **kwargs: None)
@@ -611,8 +630,8 @@ def gemm_a8w4_mxfp8(
     _gemm_a8w4_mxfp8_out(
         A,
         B,
-        ScaleA,
-        ScaleB,
+        _e8m0_bytes(ScaleA),
+        _e8m0_bytes(ScaleB),
         out,
         a_preshuffle,
         kernelName,
@@ -648,14 +667,17 @@ def _gemm_a8w4_impl(
         raise NotImplementedError(
             f"a8w4 MXFP8xMXFP4 GEMM: unsupported output dtype {dtype}"
         )
-    if K % 128 != 0:  # gfx1250: A (m/2,k/128) preshuffle; gfx950: 128-K MFMA steps
-        raise NotImplementedError(f"a8w4 MXFP8xMXFP4 GEMM requires K%128==0, got K={K}")
+    if K % 128 != 0 or K <= 0:  # gfx1250: A (m/2,k/128) preshuffle; gfx950: 128-K steps
+        raise NotImplementedError(
+            f"a8w4 MXFP8xMXFP4 GEMM requires K > 0 and K%128==0, got K={K}"
+        )
     if N % 16 != 0:  # B 16x16 preshuffle
         raise NotImplementedError(f"a8w4 MXFP8xMXFP4 GEMM requires N%16==0, got N={N}")
-    if M == 0:
+    if M == 0 or N == 0:
         # No rows to compute -- e.g. the dummy step an idle data-parallel rank
         # runs to stay in its group's collectives. Answer before the tuned
-        # lookup and the preshuffle guard below, which is moot for M=0.
+        # lookup and the preshuffle guard below, which is moot for M=0. An empty
+        # N likewise launches nothing.
         if dtype != dtypes.bf16 and get_gfx_runtime() != "gfx950":
             raise NotImplementedError(
                 f"gfx1250 a8w4 MXFP8xMXFP4 GEMM: unsupported output dtype {dtype}"
@@ -663,7 +685,7 @@ def _gemm_a8w4_impl(
         return (
             out
             if out is not None
-            else torch.empty((0, N), dtype=dtype, device=A.device)
+            else torch.empty((M, N), dtype=dtype, device=A.device)
         )
     if get_gfx_runtime() == "gfx950":
         _mxscale_kernels().check_mfma_tile_n("a8w4", N)
@@ -846,7 +868,15 @@ def gemm_a4w8_mxfp8(
             a_scale_preshuffled,
         )
     _gemm_a4w8_mxfp8_out(
-        A, B, ScaleA, ScaleB, out, kernelName, splitk, layout, a_scale_preshuffled
+        A,
+        B,
+        _e8m0_bytes(ScaleA),
+        _e8m0_bytes(ScaleB),
+        out,
+        kernelName,
+        splitk,
+        layout,
+        a_scale_preshuffled,
     )
     return out
 
@@ -864,14 +894,16 @@ def _gemm_a4w8_impl(
         raise NotImplementedError(
             f"a4w8 MXFP4xMXFP8 GEMM: unsupported output dtype {dtype}"
         )
-    if K % 128 != 0:
-        raise NotImplementedError(f"a4w8 MXFP4xMXFP8 GEMM requires K%128==0, got K={K}")
+    if K % 128 != 0 or K <= 0:
+        raise NotImplementedError(
+            f"a4w8 MXFP4xMXFP8 GEMM requires K > 0 and K%128==0, got K={K}"
+        )
     _mxscale_kernels().check_mfma_tile_n("a4w8", N)
-    if M == 0:
+    if M == 0 or N == 0:
         return (
             out
             if out is not None
-            else torch.empty((0, N), dtype=dtype, device=A.device)
+            else torch.empty((M, N), dtype=dtype, device=A.device)
         )
     gfx = get_gfx_runtime()
     if gfx != "gfx950":

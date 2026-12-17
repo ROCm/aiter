@@ -227,6 +227,60 @@ def _fused_splitk_buffers(
     )
 
 
+_MFMA_TILE_COMBOS = (("fp8", "fp4"), ("fp4", "fp8"))
+
+
+def _check_mfma_tile_call(
+    A,
+    B,
+    a_scale,
+    b_scale,
+    Out,
+    a_dtype,
+    b_dtype,
+    tile_m,
+    tile_n,
+    tile_k,
+    waves_per_eu,
+    xcd_swizzle,
+    split_k,
+    scales,
+):
+    """A direct a8w4 / a4w8 launch's checks, before anything divides by a tile."""
+    from .gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
+        fits_shape,
+        instance_valid,
+        kernelInstance,
+    )
+
+    tag = _COMBO_TAG[(a_dtype, b_dtype)]
+    check_same_gpu(tag, A, B=B, a_scale=a_scale, b_scale=b_scale, Out=Out)
+    M = int(A.shape[0])
+    K = int(A.shape[-1]) * (2 if a_dtype == "fp4" else 1)
+    N = int(Out.shape[-1])
+    tiles = (int(tile_m), int(tile_n), int(tile_k), int(split_k))
+    if min(tiles) < 1:
+        raise ValueError(f"[FlyDSL gfx950 {tag}] tile / split {tiles} must be positive")
+    check_mfma_tile_n(tag, N)
+    check_operand_extent(tag, M, N, K, a_dtype == "fp4")
+    ki = kernelInstance(
+        tile_m=tiles[0],
+        tile_n=tiles[1],
+        tile_k=tiles[2],
+        a_dtype=a_dtype,
+        b_dtype=b_dtype,
+        out_dtype="bf16",
+        waves_per_eu=int(waves_per_eu),
+        xcd_swizzle=int(xcd_swizzle),
+        split_k=tiles[3],
+    )
+    if not (instance_valid(ki) and fits_shape(ki, M, N, K, **scales)):
+        raise ValueError(
+            f"[FlyDSL gfx950 {tag}] tile {ki.name} cannot launch M={M}, N={N}, K={K} "
+            f"(tile, split, scale, launch grid or C-row limits)"
+        )
+
+
 def flydsl_mxscale_preshuffle_gemm(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -253,6 +307,7 @@ def flydsl_mxscale_preshuffle_gemm(
     l2_reduce: bool | None = None,
     scale_prefetch: bool = False,
     kernarg_preload: bool = True,
+    _checked: bool = False,
 ) -> torch.Tensor:
     """Run the gfx950 MXFP4/6/8 preshuffle GEMM. a8w8 = a_dtype="fp8", b_dtype="fp8";
     a8w4 = "fp8" / "fp4" and a4w8 = "fp4" / "fp8", which (as a4w4 / a6w4) take
@@ -261,6 +316,10 @@ def flydsl_mxscale_preshuffle_gemm(
     A is [M, K]; N is taken from Out ([M, N]); K from A. Returns Out.
     ``kernarg_preload=False`` (a ``_npl`` row) compiles the GEMM kernel without
     kernarg preload; the split-K reduce keeps it.
+
+    An a8w4 / a4w8 call is checked here as run_gemm_a8w4_gfx950 checks it (one GPU,
+    the addressable A and B, a tile the launch grid and C rows allow) unless that
+    caller did (``_checked``), and without a ``stream`` runs on A's GPU's.
     """
     from .gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
         SCALE_BLOCKS_A,
@@ -276,6 +335,57 @@ def flydsl_mxscale_preshuffle_gemm(
         )
     if b_dtype not in ("fp4", "fp8"):
         raise ValueError(f"unsupported b_dtype {b_dtype!r}; expected 'fp4' or 'fp8'")
+    if (a_dtype, b_dtype) in _MFMA_TILE_COMBOS and not _checked:
+        _check_mfma_tile_call(
+            A,
+            B,
+            a_scale,
+            b_scale,
+            Out,
+            a_dtype,
+            b_dtype,
+            tile_m,
+            tile_n,
+            tile_k,
+            waves_per_eu,
+            xcd_swizzle,
+            split_k,
+            {
+                "a_scale_block": a_scale_block,
+                "b_scale_block": b_scale_block,
+                "a_scale_layout": a_scale_layout,
+                "b_scale_layout": b_scale_layout,
+            },
+        )
+        if stream is None:
+            with torch.cuda.device(A.device):
+                return flydsl_mxscale_preshuffle_gemm(
+                    A,
+                    B,
+                    a_scale,
+                    b_scale,
+                    Out,
+                    a_dtype=a_dtype,
+                    b_dtype=b_dtype,
+                    tile_m=tile_m,
+                    tile_n=tile_n,
+                    tile_k=tile_k,
+                    waves_per_eu=waves_per_eu,
+                    xcd_swizzle=xcd_swizzle,
+                    split_k=split_k,
+                    stream=torch.cuda.current_stream(A.device),
+                    a_scale_block=a_scale_block,
+                    b_scale_block=b_scale_block,
+                    a_scale_layout=a_scale_layout,
+                    b_scale_layout=b_scale_layout,
+                    fused_split_k=fused_split_k,
+                    prefetch=prefetch,
+                    b_nt=b_nt,
+                    l2_reduce=l2_reduce,
+                    scale_prefetch=scale_prefetch,
+                    kernarg_preload=kernarg_preload,
+                    _checked=True,
+                )
 
     M = int(A.shape[0])
     K = int(A.shape[-1]) * (2 if a_dtype == "fp4" else 1)
@@ -907,6 +1017,7 @@ def _run_mfma_tile_gfx950(combo, params, A, B, a_scale, b_scale, Out, kernel_nam
             xcd_swizzle=xcd_swizzle,
             split_k=split_k,
             stream=torch.cuda.current_stream(A.device),
+            _checked=True,
             **_MFMA_TILE_SCALE_KWARGS,
         )
 

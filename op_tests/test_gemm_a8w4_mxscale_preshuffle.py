@@ -922,11 +922,12 @@ def test_kernel_names(m=64, n=512, k=1024):
 
 
 @benchmark()
-def test_compiled_out_alias(combo, backend, m=32, n=32, k=256):
+def test_compiled_out_alias(combo, backend, m=32, n=32, k=256, scales="uint8"):
     """out= keeps aliasing under torch.compile: the GEMM result is the caller's out,
     and an in-place update of it shows in out inside and outside the graph. All-one
     operands and scales: every output element is K, then K + 2. Also the call
-    without out, and M = 0."""
+    without out, and M = 0, eager and compiled. ``scales`` is the scales' dtype,
+    uint8 or e8m0 (float8_e8m0fnu, which Inductor reads only through a view)."""
     from aiter.ops import gemm_op_a8w4 as op
 
     a_fp4 = combo == "a4w8"
@@ -943,6 +944,8 @@ def test_compiled_out_alias(combo, backend, m=32, n=32, k=256):
     sb = torch.full(
         ((n + 255) // 256 * 256, (k + 255) // 256 * 8), 127, dtype=torch.uint8
     )
+    if scales == "e8m0":
+        sa, sb = sa.view(dtypes.fp8_e8m0), sb.view(dtypes.fp8_e8m0)
 
     def with_out(a, b, sa, sb, out):
         y = gemm(a, b, sa, sb, out=out, a_scale_preshuffled=True)
@@ -952,10 +955,17 @@ def test_compiled_out_alias(combo, backend, m=32, n=32, k=256):
     def no_out(a, b, sa, sb):
         return gemm(a, b, sa, sb, a_scale_preshuffled=True) + 2
 
+    def empty_rows(a, b, sa, sb, out):
+        return (
+            gemm(a, b, sa, sb, out=out, a_scale_preshuffled=True),
+            gemm(a, b, sa, sb, a_scale_preshuffled=True),
+        )
+
     torch._dynamo.reset()
     if backend != "eager":
         with_out = torch.compile(with_out, backend=backend, fullgraph=True)
         no_out = torch.compile(no_out, backend=backend, fullgraph=True)
+        empty_rows = torch.compile(empty_rows, backend=backend, fullgraph=True)
     out = torch.zeros(m, n, dtype=dtypes.bf16)
     y, inside = with_out(A, B, sa, sb, out)
     want = float(k + 2)
@@ -966,6 +976,10 @@ def test_compiled_out_alias(combo, backend, m=32, n=32, k=256):
     assert bool((no_out(A, B, sa, sb).float() == want).all()), f"{msg}: no out"
     empty = gemm(A[:0], B, sa, sb, a_scale_preshuffled=True)
     assert empty.shape == (0, n), f"{msg}: M = 0"
+    out0 = torch.empty(0, n, dtype=dtypes.bf16)
+    y0, new0 = empty_rows(A[:0], B, sa, sb, out0)
+    assert y0.data_ptr() == out0.data_ptr(), f"{msg}: M = 0 result is not out"
+    assert y0.shape == new0.shape == (0, n), f"{msg}: compiled M = 0"
     return {"gfx": get_gfx_runtime(), "result": y[0, 0].item(), "same storage": True}
 
 
@@ -1204,7 +1218,13 @@ def main():
             )
         ]
     )
-    aiter.logger.info("layout summary (markdown):\n%s", _markdown(df))
+    # B is always prepare_*_weight's; "plain" / "preshuffled" names ScaleA's form only.
+    df = df.rename(columns={"scale": "ScaleA"})
+    df.insert(df.columns.get_loc("layout") + 1, "B", "prepared")
+    aiter.logger.info(
+        "layout summary, prepared B, ScaleA plain or preshuffled (markdown):\n%s",
+        _markdown(df),
+    )
     qp_cases = [
         (n, k, combo, layout, inputs)
         for inputs, combo, layout in itertools.product(
@@ -1223,9 +1243,9 @@ def main():
     test_kernel_names()
     df = pd.DataFrame(
         [
-            test_compiled_out_alias(combo, backend)
-            for combo, backend in itertools.product(
-                args.combos, ["eager", "aot_eager", "inductor"]
+            test_compiled_out_alias(combo, backend, scales=scales)
+            for combo, backend, scales in itertools.product(
+                args.combos, ["eager", "aot_eager", "inductor"], ["uint8", "e8m0"]
             )
         ]
     )
