@@ -38,7 +38,7 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl import flydsl_qk_norm_rope_quant
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 from aiter.utility.fp4_utils import f32_to_mx_e8m0_scale
@@ -49,12 +49,12 @@ torch.set_default_device("cuda")
 _FP8 = dtypes.fp8
 _FP8_MAX = float(torch.finfo(_FP8).max)
 _FP8_MX_DTYPE = (
-    MxDtypeInt.FP8_E4M3_FNUZ if get_gfx() == "gfx942" else MxDtypeInt.FP8_E4M3
+    MxDtypeInt.FP8_E4M3_FNUZ if get_gfx_runtime() == "gfx942" else MxDtypeInt.FP8_E4M3
 )
 _DEV = "cuda"
 # Positive allow-list: an unknown new card must not silently run an unbuilt
 # kernel. The fused SWA scatter rides the same HIP op, so no extra gate.
-SUPPORTED_GFX = ["gfx942", "gfx950", "gfx1250"]
+SUPPORTED_GFX = ["gfx942", "gfx950", "gfx1200", "gfx1201", "gfx1250"]
 PE_BYTE_OFFSET = 464
 # No "%peak" column: a datasheet peak is not a ceiling this kernel can be measured
 # against, and reporting one against it is actively misleading.
@@ -787,7 +787,7 @@ def test_fused_qk_norm_rope_group_quant_swa(T, H, D, RD, *, is_neox, q_fp8, G, G
         return round(nbytes / u / 1e6, 3) if u == u and u > 0 else None  # noqa: PLR0124
 
     return {
-        "gfx": get_gfx(),
+        "gfx": get_gfx_runtime(),
         "bs": bs,
         "num_phys_blocks": num_phys_blocks,
         "n_pad": n_pad,
@@ -815,9 +815,10 @@ def test_fused_qk_norm_rope_group_quant_swa(T, H, D, RD, *, is_neox, q_fp8, G, G
 
 
 def main():
-    if get_gfx() not in SUPPORTED_GFX:
+    if get_gfx_runtime() not in SUPPORTED_GFX:
         aiter.logger.warning(
-            "fused_qk_norm_rope_group_quant unsupported on %s; skipping", get_gfx()
+            "fused_qk_norm_rope_group_quant unsupported on %s; skipping",
+            get_gfx_runtime(),
         )
         return
 
