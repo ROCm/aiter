@@ -849,8 +849,9 @@ def sparse_mla_fwd(
         [C, H, kv_lora_rank] bf16 (the latent V), lse is None unless return_lse.
 
     Set AITER_SPARSE_MLA_PP=1 to enable gfx950 assembly for eligible FP8
-    H32/D512 inputs with at least 512 queries. For 1 to 512 queries, set
-    kv_splits to 1, 2, 4, 8, 16, or 32 to select the PP split count.
+    H32/D512 inputs. PP selects the split count from the query count and
+    average CSR length. For up to 512 queries, override the default with
+    kv_splits set to 1, 2, 4, 8, 16, or 32.
     PP requires finite, strictly positive q_scale and kv_scale values.
     Other inputs use the usual path.
     """

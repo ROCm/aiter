@@ -148,11 +148,34 @@ def test_pp_ragged_refills(pp):
     assert torch.equal(lse, again_lse)
 
 
+@pytest.mark.parametrize("kv_splits,expected", [(None, 16), (1, 1), (4, 4)])
+def test_pp_small_batch(pp, monkeypatch, kv_splits, expected):
+    from aiter.ops.asm import mla_pp
+
+    launch = mla_pp._launch_op
+    plans = []
+
+    def record(*args):
+        plans.append(args[9] if len(args) > 9 else 1)
+        return launch(*args)
+
+    monkeypatch.setattr(mla_pp, "_launch_op", record)
+    gen = torch.Generator(device="cuda").manual_seed(123)
+    q = random_fp8((1, 32, 512), gen)
+    kv = random_fp8((2048, 512), gen)
+    rows = [torch.arange(2048, device="cuda", dtype=torch.int32)]
+    ptr, idx = csr(rows, 1)
+    qs, ks = scales()
+    out, lse = pp(q, kv, ptr, idx, qs, ks, kv_splits=kv_splits)
+    assert plans == [expected]
+    assert_reference(q, kv, rows, qs, ks, out, lse)
+
+
 @pytest.mark.parametrize("kv_splits", [None, 3, 1])
 def test_pp_fallback(gfx950, monkeypatch, tmp_path, kv_splits):
     from aiter.ops.asm import mla_pp
 
-    if kv_splits == 1:
+    if kv_splits in (None, 1):
         # A valid split plan must fall back on a Triton-only installation.
         monkeypatch.setattr(mla_pp, "_CODE_OBJECT", str(tmp_path / "missing.co"))
 
