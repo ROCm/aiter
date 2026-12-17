@@ -25,7 +25,7 @@ def _pair(buffer, offset):
 
 
 @cache
-def build_tiled_sparse_mla(device, width, heads, waves, splits):
+def build_tiled_sparse_mla(device, width, heads, waves, splits, optimized_merge=False):
     """Share a tile of KV rows across the heads assigned to the workgroup."""
     pitch = width + 8
     pipeline = width in (256, 512) and waves == 4
@@ -34,9 +34,14 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
     chunks = width // 16
     separate_extend = splits in (5, 7, 9)
     use_exp2 = width == 512 and heads == 64 and splits == 8
-    vector_merge = pipeline and width == 512 and heads == 64 and splits in (5, 7, 8, 9)
+    fast_merge = optimized_merge and width == 512 and heads == 64 and splits in (4, 8, 16, 32)
+    aligned_merge = fast_merge and splits in (4, 8)
+    vector_merge = aligned_merge or (pipeline and width == 512 and heads == 64 and splits in (5, 7, 8, 9))
     merge = build_sparse_merge(width, splits, heads if vector_merge else None)
     merge_threads = 128 if vector_merge else 256
+    if fast_merge:
+        from .sparse_mla_merge import build_sparse_mla_merge
+        merge = build_sparse_mla_merge(width, heads, splits)
 
     @fx.struct
     class Scratch:
@@ -72,7 +77,7 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
         query: fx.Tensor, prefix: fx.Tensor, prefix_ids: fx.Tensor,
         prefix_ptr: fx.Tensor, extend: fx.Tensor, extend_ids: fx.Tensor,
         extend_ptr: fx.Tensor, sink: fx.Tensor, output: fx.Tensor, scale: fx.Float32,
-        partials: fx.Tensor, prefix_rows: fx.Int32, extend_rows: fx.Int32,
+        partials: fx.Tensor, prefix_rows: fx.Int32, extend_rows: fx.Int32, tokens: fx.Int32,
     ):
         token = fx.block_idx.x
         split = fx.block_idx.z
@@ -204,6 +209,8 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
                         address = read_row * pitch + lane * 16
                         bits = fx.add_offset(fx.get_iter(tile), address).load(T.vec(16, T.bf16))
                         target = token * heads * splits * (width + 4) + (read_row * splits + split) * width
+                        if fx.const_expr(aligned_merge):
+                            target = ((token * heads + read_row) * splits + split) * width
                         offset = target + phase * (width // 2) + lane * 8
                         fx.add_offset(fx.get_iter(partials), offset).store(fx.Vector(bits).bitcast(fx.Float32))
             else:
@@ -215,6 +222,8 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
                 if fx.const_expr(vector_merge):
                     stats = token * heads * splits * (width + 4) + heads * splits * width
                     offset = stats + (head * splits + split) * 4
+                    if fx.const_expr(aligned_merge):
+                        offset = tokens * heads * splits * width + ((token * heads + head) * splits + split) * 2
                     pair = fx.Vector.from_elements([
                         maximum / log2e if use_exp2 else maximum,
                         fx.Float32(results[chunks + 1]),
@@ -234,9 +243,12 @@ def build_tiled_sparse_mla(device, width, heads, waves, splits):
     ):
         sparse_mla_tile(
             query, prefix, prefix_ids, prefix_ptr, extend, extend_ids, extend_ptr,
-            sink, output, scale, partials, prefix_rows, extend_rows,
+            sink, output, scale, partials, prefix_rows, extend_rows, tokens,
         ).launch(grid=(tokens, heads // (16 * waves), splits), block=(32 * waves, 1, 1), stream=stream)
         if fx.const_expr(splits > 1):
-            merge(partials, output).launch(grid=(tokens, heads, 1), block=(merge_threads, 1, 1), stream=stream)
+            if fx.const_expr(fast_merge):
+                merge(partials, output, tokens, stream)
+            else:
+                merge(partials, output).launch(grid=(tokens, heads, 1), block=(merge_threads, 1, 1), stream=stream)
 
     return launch

@@ -8,16 +8,18 @@ from flydsl.expr.typing import T
 
 
 @cache
-def build_sparse_mla(device, width, splits):
+def build_sparse_mla(device, width, splits, merge_heads=None):
     """Assign a wave to each query head, retaining its entire output locally."""
     count = width // 32
+    fast_merge = width == 512 and merge_heads == 64 and splits in (4, 8, 16, 32)
+    aligned_merge = fast_merge and splits in (4, 8)
 
     @flyc.kernel
     def sparse_mla_csr(
         query: fx.Tensor, prefix: fx.Tensor, prefix_ids: fx.Tensor,
         prefix_ptr: fx.Tensor, extend: fx.Tensor, extend_ids: fx.Tensor,
         extend_ptr: fx.Tensor, sink: fx.Tensor, output: fx.Tensor,
-        scale: fx.Float32, partials: fx.Tensor,
+        scale: fx.Float32, partials: fx.Tensor, tokens: fx.Int32,
     ):
         token = fx.block_idx.x
         head = fx.block_idx.y
@@ -64,13 +66,28 @@ def build_sparse_mla(device, width, splits):
                 value = fx.Float32(result[index]) * inverse
                 output[token, head, columns[index]] = value.to(fx.BFloat16)
         else:
-            for index in fx.range_constexpr(count):
-                partials[token, head, split, columns[index]] = fx.Float32(result[index])
-            if lane == 0:
-                partials[token, head, split, width] = fx.Float32(result[count])
-                partials[token, head, split, width + 1] = fx.Float32(result[count + 1])
+            if fx.const_expr(aligned_merge):
+                # Payload rows have exactly 512 F32 elements; statistics follow
+                # the complete payload region in the same allocation.
+                record = token * merge_heads + head
+                payload = (record * splits + split) * width
+                for index in fx.range_constexpr(count):
+                    fx.add_offset(fx.get_iter(partials), payload + columns[index]).store(fx.Float32(result[index]))
+                if lane == 0:
+                    stats = tokens * merge_heads * splits * width + (record * splits + split) * 2
+                    pair = fx.Vector.from_elements([fx.Float32(result[count]), fx.Float32(result[count + 1])], fx.Float32)
+                    fx.add_offset(fx.get_iter(partials), stats).store(pair)
+            else:
+                for index in fx.range_constexpr(count):
+                    partials[token, head, split, columns[index]] = fx.Float32(result[index])
+                if lane == 0:
+                    partials[token, head, split, width] = fx.Float32(result[count])
+                    partials[token, head, split, width + 1] = fx.Float32(result[count + 1])
 
     sparse_mla_merge = build_sparse_merge(width, splits)
+    if fast_merge:
+        from .sparse_mla_merge import build_sparse_mla_merge
+        sparse_mla_merge = build_sparse_mla_merge(width, merge_heads, splits)
 
     @flyc.jit
     def launch(
@@ -81,12 +98,15 @@ def build_sparse_mla(device, width, splits):
     ):
         sparse_mla_csr(
             query, prefix, prefix_ids, prefix_ptr, extend, extend_ids,
-            extend_ptr, sink, output, scale, partials,
+            extend_ptr, sink, output, scale, partials, tokens,
         ).launch(grid=(tokens, heads, splits), block=(32, 1, 1), stream=stream)
         if fx.const_expr(splits > 1):
-            sparse_mla_merge(partials, output).launch(
-                grid=(tokens, heads, 1), block=(256, 1, 1), stream=stream
-            )
+            if fx.const_expr(fast_merge):
+                sparse_mla_merge(partials, output, tokens, stream)
+            else:
+                sparse_mla_merge(partials, output).launch(
+                    grid=(tokens, heads, 1), block=(256, 1, 1), stream=stream
+                )
 
     return launch
 

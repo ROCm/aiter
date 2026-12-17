@@ -854,7 +854,10 @@ def _mla_sparse_prefill_native(
                     splits = 2
                 partials = attn_sink.new_empty((*q.shape[:2], splits, q.size(2) + 4)) if splits > 1 else attn_sink
                 _run_compiled(
-                    build_tiled_sparse_mla(q.device.index, q.size(2), q.size(1), 4, splits),
+                    build_tiled_sparse_mla(
+                        q.device.index, q.size(2), q.size(1), 4, splits,
+                        optimized_merge=q.size(0) <= 128 and q.size(1) == 64 and q.size(2) == 512,
+                    ),
                     q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv,
                     kv_indices_extend, kv_indptr_extend, attn_sink, out,
                     float(softmax_scale), q.size(0), partials, unified_kv.size(0),
@@ -882,7 +885,10 @@ def _mla_sparse_prefill_native(
                 splits = 32 if q.size(0) == 1 else (16 if q.size(0) <= 8 else 4)
             partials = attn_sink.new_empty((*q.shape[:2], splits, q.size(2) + 4)) if splits > 1 else attn_sink
             _run_compiled(
-                build_sparse_mla(q.device.index, q.size(2), splits), q, unified_kv,
+                build_sparse_mla(
+                    q.device.index, q.size(2), splits,
+                    merge_heads=q.size(1) if q.size(0) <= 128 else None,
+                ), q, unified_kv,
                 kv_indices_prefix, kv_indptr_prefix, kv, kv_indices_extend,
                 kv_indptr_extend, attn_sink, out, float(softmax_scale),
                 q.size(0), q.size(1), partials, current_stream_arg(q.device),
