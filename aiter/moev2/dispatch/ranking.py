@@ -39,6 +39,7 @@ from ..segments.ck_tile import (
     flydsl_mxfp4,
 )
 from ..segments.defaults import BLOCK_SIZE_M
+from ..segments.whole_graph import flydsl_clamps_by_default
 from . import overrides
 from .ops import Op
 
@@ -199,6 +200,7 @@ PREDICATES = {
     "cktile_interleaved_swiglu": cktile_interleaved_swiglu,
     "cktile_relu2": cktile_relu2,
     "padded": _padded,
+    "flydsl_clamps_by_default": flydsl_clamps_by_default,
 }
 
 _GETTERS = {**MATCH_FIELDS, **SCALARS}
@@ -488,8 +490,9 @@ def best(problem, plans, table=None, tuned_row=False):
 
 
 def rankable(plans):
-    """The plans the ranking chooses among: whole-graph plans have reach "tuned"."""
-    return [plan for plan in plans if len(plan) > 1]
+    """The plans the ranking chooses among: a whole-graph plan only of a ranked
+    segment."""
+    return [plan for plan in plans if len(plan) > 1 or plan[0].reach == "ranked"]
 
 
 def _shape_free(segment) -> bool:

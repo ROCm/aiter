@@ -80,10 +80,6 @@ def default_plan_problems(problems, paths):
                     resolved, raised = None, str(error)
                 if resolved is not None and resolved.plan is None:
                     continue
-                if resolved is not None and resolved.metadata.full_impl is not None:
-                    # The FlyDSL whole graph of a clamped SiLU: picked before the
-                    # ranking, which has no entry for it.
-                    continue
                 plans = ranking.rankable(resolver.feasible_plans(p, path.segments)[0])
                 _, structure, _ = ranking.best(p, plans)
                 if structure is None:

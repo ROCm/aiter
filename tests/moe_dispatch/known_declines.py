@@ -213,12 +213,13 @@ KNOWN = (
     ),
     Known(
         "a SiLU clamp CK stage 1 cannot apply (5.157)",
-        frozenset({"a8w8_pt", "a8w8_ptok", "a8w8_blockscale"}),
+        frozenset({"a8w8_blockscale"}),
         r": ck\.gemm1: no default params",
         _silu_clamp,
-        "the clamped CK SiLU instances need inter_dim % 128 == 0; legacy runs the "
-        "gfx942 FlyDSL whole graph there by default, which the ranking cannot pick "
-        "(whole-graph plans run from tuned rows only), and raises elsewhere",
+        "the clamped CK SiLU instances need inter_dim % 128 == 0; legacy skips its "
+        "raise for per_1x128 and runs CK block-scale stage 1 without the clamp (it "
+        "ignores the limit). The gfx942 per-token FlyDSL whole graph legacy runs by "
+        "default is ranked (`whole_graph.flydsl_clamps_by_default`)",
     ),
     Known(
         "an MXFP4/MXFP8 SiLU clamp off the FlyDSL layouts (5.157)",

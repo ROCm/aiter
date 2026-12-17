@@ -1351,7 +1351,7 @@ _FLYDSL_DEFAULT_STAGES = {
 
 def test_only_ranked_segments_have_default_params():
     from aiter.moev2.migration import fhmoe
-    from aiter.moev2.segments import ck_tile, mxfp4
+    from aiter.moev2.segments import ck_tile, mxfp4, whole_graph
 
     problems = (
         _problem(),
@@ -1376,6 +1376,9 @@ def test_only_ranked_segments_have_default_params():
             elif segment.name == "cktile.gemm1":
                 branch = ck_tile.cktile_default_kernels(p)
                 assert (params is None) == (branch is None), p
+            elif segment.name == "impl.whole_graph":
+                runs = whole_graph.flydsl_clamps_by_default(p)
+                assert (params is None) == (not runs), p
             elif segment.name in _FLYDSL_DEFAULT_STAGES:
                 if p.act_in.dtype == dtypes.bf16:
                     runs = mxfp4.flydsl_a16w4_runs(p)
@@ -1936,6 +1939,52 @@ def test_a_gfx950_bf16_flydsl_row_runs_on_the_flydsl_segments():
         legacy.get_2stage_cfgs.cache_clear()
         ref = legacy.get_2stage_cfgs(*args)
         assert res.metadata.block_m == ref.block_m
+
+
+@pytest.mark.parametrize(
+    "m, change, whole",
+    [
+        (1, {}, "16_16_16_False:default:0"),
+        (2, {}, "16_16_16_False_True:default:0"),
+        (64, {}, "16_128_64_False:default:0"),
+        (512, {}, "64_128_128_True:default:0"),
+        (64, {"inter_dim": 256}, None),
+        (64, {"doweight": True}, None),
+        (64, {"opus_weights_shuffled": False}, None),
+        (64, {"arch": "gfx950"}, None),
+    ],
+)
+def test_a_per_token_clamp_ck_cannot_apply_runs_legacys_default_whole_graph(
+    m, change, whole
+):
+    """gfx942 per-token FP8 SiLU clamped where CK's clamping stage 1 cannot (inter_dim
+    not a multiple of 128): the ranking runs legacy's default FlyDSL whole graph, the
+    config of the token count, logged as legacy does (no "run_1stage" line); outside
+    legacy's conditions it does not."""
+    from moe_dispatch import arch_sim
+
+    from aiter.moev2.migration import a8w8_ptok
+
+    change = dict(change)
+    arch = change.pop("arch", "gfx942")
+    inter_dim = change.pop("inter_dim", 192)
+    doweight = change.pop("doweight", False)
+    with arch_sim.simulated_arch(arch) as (gfx, cu_num):
+        args = (m, 4096, inter_dim, 64, 8, dtypes.bf16, dtypes.fp8, dtypes.fp8)
+        args += (QuantType.per_Token, True, ActivationType.Silu, doweight, 0, 0)
+        kwargs = {"is_shuffled": True, "swiglu_limit": 3.0, **change}
+        p = MoeProblem.from_legacy_key(*args, **kwargs, arch=gfx, cu_num=cu_num)
+        res = resolver.resolve(p, a8w8_ptok.SEGMENTS)
+    if whole is None:
+        assert (
+            res.plan is None or res.plan.segments[0].segment.name != "impl.whole_graph"
+        )
+        return
+    name = f"impl__flydsl_gfx942__{whole}"
+    assert res.metadata.full_impl.config == whole
+    assert res.plan.source == "default"
+    assert [line for _, line in res.logs][-1].startswith(f"[fused_moe] using {name!r}")
+    assert not any(line.startswith("run_1stage") for _, line in res.logs)
 
 
 def test_a_bf16_clamp_on_partly_shuffled_weights_has_no_flydsl_default():
@@ -4140,7 +4189,7 @@ _DISCARD_1STAGE = "its kernels cannot run silu clamped at 7; using default heuri
         ("no_limit_row", "", _DISCARD_1STAGE),
         ("ksplit_env", "", None),
         ("blockscale_heuristic", "", None),
-        ("flydsl_default", None, None),
+        ("flydsl_default", "impl__flydsl_gfx942__16_128_64_False:default:0", None),
         ("flydsl_default_ep", None, None),
         ("one_stage_heuristic", "", None),
         ("per_tensor", "", None),
@@ -4153,8 +4202,9 @@ def test_a_silu_clamp_runs_on_the_kernels_that_apply_it(
     the segments' caps say clamps it: its swiglu_limit table row, a row whose kernels
     cannot clamp it discarded with a warning (split-K, ASM 1-stage), else the CK
     default; CK hands the clamp to its kernel. Where CK cannot clamp (inter_dim not a
-    multiple of 128) the call is declined: the gfx942 FlyDSL whole graph legacy runs
-    there is not ranked."""
+    multiple of 128), a gfx942 per-token call runs the FlyDSL whole graph legacy runs
+    there by default, and one under expert parallelism, which legacy runs on neither,
+    is declined."""
     from moe_dispatch import arch_sim
 
     path, arch, args, kwargs, limit, main, env = _clamped_case(case)
@@ -4177,6 +4227,10 @@ def test_a_silu_clamp_runs_on_the_kernels_that_apply_it(
         assert out is None
         assert res.declined.startswith("ranking ")
         assert ": ck.gemm1: no default params for " in res.declined
+        return
+    if kernel.startswith("impl__"):
+        assert out["full_impl"]["config"] == kernel.rpartition("__")[2]
+        assert [c.segment.name for c in res.plan.segments] == ["impl.whole_graph"]
         return
     stage1 = out["stage1"]
     assert stage1["fn"] == "fused_moe.ck_moe_stage1"

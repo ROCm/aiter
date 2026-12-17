@@ -83,6 +83,30 @@ _FP8_QUANT_NAMES = {
 }
 
 
+def flydsl_clamps_by_default(p) -> bool:
+    """Legacy `get_2stage_cfgs` runs a gfx942 per-token FP8 SiLU it clamps, where CK's
+    clamping stage 1 cannot (`inter_dim` not a multiple of 128, or activations other
+    than FP8), on the default FlyDSL whole graph (`fused_moe_gfx942.default_config`),
+    which clamps."""
+    ck_clamps = p.shape.inter_dim % 128 == 0 and p.act_in.dtype == dtypes.fp8
+    return (
+        p.arch == "gfx942"
+        and p.activation.activation == ActivationType.Silu
+        and p.activation.swiglu_limit is not None
+        and not ck_clamps
+        and p.quant_type == QuantType.per_Token
+        and p.w1.dtype == dtypes.fp8
+        and p.is_g1u1
+        and p.fully_shuffled
+        and p.gate_mode is GateMode.SEPARATED
+        and p.in_dtype in (None, dtypes.bf16)
+        and not p.features
+        & {"doweight_stage1", "bias1", "bias2", "act_scales", "scatter"}
+        and not (p.layout.hidden_pad or p.layout.intermediate_pad)
+        and not p.is_ep
+    )
+
+
 def _flydsl_unsupported(p, gfx942_impl, gelu_row):
     """What of the call a FlyDSL whole-graph row cannot run, as `fused_moe.get_2stage_cfgs`
     discards it (None: nothing). The gfx942 backend (`gfx942_impl`) also runs
@@ -187,11 +211,12 @@ def gfx942_blockscale(p, row, logs, found):
 
 
 class WholeGraph(Segment):
-    """A tuned row's whole-graph implementation (`impl__<name>__<config>`): one
-    segment for the whole chain, from the sort to the reduce."""
+    """A whole-graph implementation (`impl__<name>__<config>`): one segment for the
+    whole chain, from the sort to the reduce. A tuned row names it; the ranking runs
+    legacy's default one for a clamped SiLU (`flydsl_clamps_by_default`)."""
 
     name = "impl.whole_graph"
-    reach = "tuned"
+    reach = "ranked"
     prefixes = (kernel_names.IMPL,)
     covers = (Op.SORT, Op.REDUCE)
 
@@ -302,6 +327,23 @@ class WholeGraph(Segment):
             name = make_fused_moe_impl_kernel_name("flydsl_gfx942", config_string)
             out.append(Params(kernel=name, block_m=config.BLOCK_M))
         return tuple(out)
+
+    def default_params(self, p):
+        """The FlyDSL whole graph of `fused_moe_gfx942.default_config` for the call's
+        token count where legacy runs it (`flydsl_clamps_by_default`); None elsewhere.
+        """
+        if not flydsl_clamps_by_default(p):
+            return None
+        from aiter.ops.flydsl.fused_moe_gfx942 import Config, default_config
+
+        config = default_config(p.shape.m)
+        name = make_fused_moe_impl_kernel_name("flydsl_gfx942", config)
+        return Params(
+            kernel=name,
+            impl=resolve_fused_moe_impl(name),
+            block_m=Config.from_string(config).BLOCK_M,
+            ksplit=0,
+        )
 
     def build(self, p, params):
         return params.impl

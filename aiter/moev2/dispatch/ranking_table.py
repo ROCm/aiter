@@ -72,6 +72,7 @@ FHMOE_2STAGE = "sort | quant.a1 | flydsl_fhmoe.gemm1 | quant.inter | flydsl_fhmo
 MXMOE_2STAGE = "sort.aux | quant.a1 | mxmoe.gemm1 | mxmoe.gemm2"
 CKTILE_2STAGE = "sort | quant.a1 | cktile.gemm1 | quant.inter | cktile.gemm2"
 ASM_1STAGE = "sort | asm.fmoe_1stage"
+WHOLE_GRAPH = "impl.whole_graph"
 # The legacy 2-stage branches of g1u0 weights: their stage 1 kernels read `w1` as gate
 # and up (todo 5.3).
 CK_G1U0 = "CK 2-stage g1u0"
@@ -110,7 +111,9 @@ RANKING = (
             Region(when(fmoe_1stage=False), legacy=CK_G1U0),
         ],
     ),
-    # get_2stage_cfgs without a tuned row, per-token fp8 weights: keys in
+    # get_2stage_cfgs without a tuned row, per-token fp8 weights: a gfx942 SiLU it
+    # clamps where CK's clamping stage 1 cannot runs the default FlyDSL whole graph
+    # (`clamped_silu and not ck_can_clamp_silu`, with that branch's conditions); keys in
     # fused_moe_1stage_dict run 1-stage ASM `fmoe` when `token > 16 or inter_dim % 128`;
     # everything else takes the CK branch (fp8 weights, empty kernelName1), as does a
     # clamped SiLU, which the 1-stage kernels do not apply.
@@ -118,9 +121,18 @@ RANKING = (
         "fp8_per_token",
         match(quant_type=QuantType.per_Token, w1_dtype=FP8),
         regions=[
-            Region(when(fmoe_1stage=True, m__gt=16), prefer=[ASM_1STAGE, CK_2STAGE]),
+            Region(when(flydsl_clamps_by_default=True), prefer=[WHOLE_GRAPH]),
             Region(
-                when(fmoe_1stage=True, m__le=16, inter_dim_128=False),
+                when(flydsl_clamps_by_default=False, fmoe_1stage=True, m__gt=16),
+                prefer=[ASM_1STAGE, CK_2STAGE],
+            ),
+            Region(
+                when(
+                    flydsl_clamps_by_default=False,
+                    fmoe_1stage=True,
+                    m__le=16,
+                    inter_dim_128=False,
+                ),
                 prefer=[ASM_1STAGE, CK_2STAGE],
             ),
         ],
