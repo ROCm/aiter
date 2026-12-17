@@ -21,6 +21,7 @@ from packaging.version import Version, parse
 
 this_dir = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, f"{this_dir}/utils/")
+from build_targets import base_gfx_arch
 from chip_info import _detect_native, get_gfx, get_gfx_list, get_gfx_runtime
 from cpp_extension import _jit_compile, executable_path, get_hip_version
 from file_baton import FileBaton
@@ -167,6 +168,11 @@ AITER_CONFIG_FMOE_SWIGLU_LIMIT = os.getenv(
     f"{AITER_ROOT_DIR}/aiter/configs/tuned_swiglu_limit_fmoe.csv",
 )
 
+AITER_CONFIG_FMOE_STAGE2_FP8 = os.getenv(
+    "AITER_CONFIG_FMOE_STAGE2_FP8",
+    f"{AITER_ROOT_DIR}/aiter/configs/tuned_stage2_fp8_fmoe.csv",
+)
+
 # NVFP4 MoE kernel rows (aiter/ops/moe_nvfp4_dispatch.py)
 AITER_CONFIG_MOE_NVFP4 = os.getenv(
     "AITER_CONFIG_MOE_NVFP4",
@@ -278,9 +284,22 @@ AITER_CONFIG_MEGA_MOE_TP = os.getenv(
     f"{AITER_ROOT_DIR}/aiter/configs/mega_moe_tp_tuned.csv",
 )
 
+# the small-M schedule's per-batch launch configs (row tile, CTAs, two-shot all-reduce)
+AITER_CONFIG_MEGA_MOE_TP_SM = os.getenv(
+    "AITER_CONFIG_MEGA_MOE_TP_SM",
+    f"{AITER_ROOT_DIR}/aiter/configs/mega_moe_tp_sm_tuned.csv",
+)
+
 AITER_CONFIG_MEGA_MOE_TP_BIGM = os.getenv(
     "AITER_CONFIG_MEGA_MOE_TP_BIGM",
     f"{AITER_ROOT_DIR}/aiter/configs/mega_moe_tp_bigm_tuned.csv",
+)
+
+# the chain of launches for decode-size steps (MegaMoeTP.forward_small): expert tiles and
+# router launch per padded row count
+AITER_CONFIG_MEGA_MOE_TP_CHAIN = os.getenv(
+    "AITER_CONFIG_MEGA_MOE_TP_CHAIN",
+    f"{AITER_ROOT_DIR}/aiter/configs/mega_moe_tp_chain_tuned.csv",
 )
 
 AITER_CONFIG_PAGED_MQA_LOGITS = os.getenv(
@@ -402,6 +421,14 @@ class AITER_CONFIG:
         )
 
     @property
+    def AITER_CONFIG_FMOE_STAGE2_FP8_FILE(self):
+        return self.get_config_file(
+            "AITER_CONFIG_FMOE_STAGE2_FP8",
+            AITER_CONFIG_FMOE_STAGE2_FP8,
+            "tuned_stage2_fp8_fmoe",
+        )
+
+    @property
     def AITER_CONFIG_FHMOE_FILE(self):
         return self.get_config_file(
             "AITER_CONFIG_FHMOE", AITER_CONFIG_FHMOE, "tuned_fhmoe"
@@ -512,11 +539,27 @@ class AITER_CONFIG:
         )
 
     @property
+    def AITER_CONFIG_MEGA_MOE_TP_SM_FILE(self):
+        return self.get_config_file(
+            "AITER_CONFIG_MEGA_MOE_TP_SM",
+            AITER_CONFIG_MEGA_MOE_TP_SM,
+            "mega_moe_tp_sm_tuned",
+        )
+
+    @property
     def AITER_CONFIG_MEGA_MOE_TP_BIGM_FILE(self):
         return self.get_config_file(
             "AITER_CONFIG_MEGA_MOE_TP_BIGM",
             AITER_CONFIG_MEGA_MOE_TP_BIGM,
             "mega_moe_tp_bigm_tuned",
+        )
+
+    @property
+    def AITER_CONFIG_MEGA_MOE_TP_CHAIN_FILE(self):
+        return self.get_config_file(
+            "AITER_CONFIG_MEGA_MOE_TP_CHAIN",
+            AITER_CONFIG_MEGA_MOE_TP_CHAIN,
+            "mega_moe_tp_chain_tuned",
         )
 
     @property
@@ -546,11 +589,18 @@ class AITER_CONFIG:
         )
 
     def _raise_on_duplicate_shapes(
-        self, merge_df, source_pairs, merge_name: str, env_name: str | None = None
+        self,
+        merge_df,
+        source_pairs,
+        merge_name: str,
+        env_name: str | None = None,
+        power_rank: bool | None = None,
     ):
         """Reject duplicate shapes in `merge_df`, keyed on the columns of the
         family's *untuned* CSV. On collision, rewrite each source file keeping
         the best (lowest `us`) row per key and raise so the caller re-runs.
+        `power_rank`: rank by energy where a power tune wrote watts; None: only
+        under AITER_SELECT=power.
 
         `source_pairs` is [(path, df)] in the same row order as `merge_df`, so
         the write-back can map merged rows back to their originating file.
@@ -625,7 +675,9 @@ class AITER_CONFIG:
         # column textual in `comparable`, where "10.5" sorts before "9.5", so
         # coerce the ranking columns alone.
         ranked = comparable.assign(us=pd.to_numeric(merge_df["us"], errors="coerce"))
-        power_rank = _runtime_power_selection() and (
+        if power_rank is None:
+            power_rank = _runtime_power_selection()
+        power_rank = power_rank and (
             "watts" in merge_df.columns or "tflops_per_w" in merge_df.columns
         )
         if power_rank:
@@ -795,6 +847,10 @@ class AITER_CONFIG:
 
                         cu_num = pd.to_numeric(df["cu_num"], errors="coerce")
                         df[c] = cu_num.map(gfx_from_cu_num)
+                    elif merge_name == "tuned_grouped_fmoe":
+                        # Grouped-MoE readers treat a blank cell as "use the
+                        # default"; "0" would override defaults that are not 0.
+                        df[c] = ""
                     else:
                         df[c] = str(_FILL_DEFAULTS.get(c, 0))
             source_pairs[i] = (path, df[all_cols])
@@ -990,6 +1046,8 @@ def validate_and_update_archs():
         "gfx1151",
         "gfx1152",
         "gfx1153",
+        "gfx1170",
+        "gfx1171",
         "gfx1200",
         "gfx1201",
         "gfx1250",
@@ -1614,6 +1672,19 @@ def build_module(
         flags_cc += flags_extra_cc
         flags_hip += flags_extra_hip
         archs = validate_and_update_archs()
+        # If GPU_ARCHS has gfx1250 but the GPU is gfx1250-strict, also build for gfx1250-strict.
+        if "native" not in archs:
+            try:
+                runtime_arch = get_gfx_runtime()
+            except Exception:  # noqa: BLE001 -- no GPU visible: keep GPU_ARCHS
+                runtime_arch = None
+            if (
+                runtime_arch
+                and runtime_arch not in archs
+                and base_gfx_arch(runtime_arch) != runtime_arch
+                and base_gfx_arch(runtime_arch) in archs
+            ):
+                archs = archs + [runtime_arch]
         flags_hip += [f"--offload-arch={arch}" for arch in archs]
         flags_hip = sorted(set(flags_hip))  # remove same flags
         flags_hip = [el for el in flags_hip if hip_flag_checker(el)]
@@ -2367,6 +2438,7 @@ def compile_ops(
     gen_fake: Callable[..., Any] | None = None,
     ffi_type: str = "pybind",
     develop: bool = False,
+    mutates_args: list[str] | str = "unknown",
 ):
     def decorator(func):
         loadName = fc_name if fc_name is not None else func.__name__
@@ -2378,7 +2450,9 @@ def compile_ops(
             def ctypes_wrapper(*args, **kwargs):
                 return ctypes_caller(*args, **kwargs)
 
-            @torch_compile_guard(device="cuda", calling_func_=func)
+            @torch_compile_guard(
+                device="cuda", calling_func_=func, mutates_args=mutates_args
+            )
             def ctypes_custom_wrapper(*args, **kwargs):
                 return ctypes_wrapper(*args, **kwargs)
 
@@ -2675,7 +2749,12 @@ def compile_ops(
                     module._set_current_hip_stream(raw_stream(current_device()))
                 return op(*args, **kwargs)
 
-            @torch_compile_guard(device="cuda", gen_fake=gen_fake, calling_func_=func)
+            @torch_compile_guard(
+                device="cuda",
+                gen_fake=gen_fake,
+                calling_func_=func,
+                mutates_args=mutates_args,
+            )
             def custom_wrapper(*args, **kwargs):
                 return wrapper(*args, **kwargs)
 
