@@ -36,8 +36,9 @@ def try_post(output, hidden, residual, post, combination, *, reduce=False, pre=N
         return False
     if any(torch._C._overlaps(output, tensor) for tensor in operands):
         return False
+    wide = mode == "post" and streams == 4 and rows <= 128 and width % 512 == 0
     _run_compiled(
-        build_post(mode, hidden.device.index, width, streams),
+        build_post(mode, hidden.device.index, width, streams, wide),
         output,
         *operands,
         rows,

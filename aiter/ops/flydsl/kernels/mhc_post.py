@@ -9,8 +9,10 @@ from flydsl.expr.typing import T
 
 
 @cache
-def build_post(mode: str, device: int, width: int, streams: int):
+def build_post(mode: str, device: int, width: int, streams: int, wide: bool = False):
     """Specialize for the output layout and keep compiled handles device-local."""
+    vector_width = 16 if wide else 8
+    tile_width = vector_width * 32
 
     @flyc.kernel
     def mhc_post_vector(
@@ -18,8 +20,8 @@ def build_post(mode: str, device: int, width: int, streams: int):
         post: fx.Tensor, combination: fx.Tensor,
     ):
         row = fx.block_idx.x
-        column = fx.block_idx.y * 256 + fx.thread_idx.x * 8
-        vector_type = T.vec(8, T.bf16)
+        column = fx.block_idx.y * tile_width + fx.thread_idx.x * vector_width
+        vector_type = T.vec(vector_width, T.bf16)
         value = fx.add_offset(fx.get_iter(hidden), row * width + column).load(vector_type)
         inputs = []
         for source in range_constexpr(streams):
@@ -28,20 +30,22 @@ def build_post(mode: str, device: int, width: int, streams: int):
             inputs.append(vector.to(fx.Float32))
         for dest in range_constexpr(streams):
             first = inputs[0] * combination[row, 0, dest]
-            factor = fx.Vector.filled(8, post[row, dest], fx.Float32)
+            factor = fx.Vector.filled(vector_width, post[row, dest], fx.Float32)
             mixed = fx.fma(value.to(fx.Float32), factor, first)
             for source in range_constexpr(1, streams):
-                factor = fx.Vector.filled(8, combination[row, source, dest], fx.Float32)
+                factor = fx.Vector.filled(vector_width, combination[row, source, dest], fx.Float32)
                 mixed = fx.fma(inputs[source], factor, mixed)
-            rounded = []
-            for item in range_constexpr(8):
-                bits = mixed[item].bitcast(fx.Int32)
-                even = (bits + 0x7FFF + ((bits >> 16) & 1)) & -65536
-                rounded.append(even.bitcast(fx.Float32).to(fx.BFloat16))
             offset = (row * streams + dest) * width + column
-            fx.add_offset(fx.get_iter(output), offset).store(
-                fx.Vector.from_elements(rounded, fx.BFloat16)
-            )
+            target = fx.add_offset(fx.get_iter(output), offset)
+            if const_expr(wide):
+                target.store(mixed.to(fx.BFloat16))
+            else:
+                rounded = []
+                for item in range_constexpr(8):
+                    bits = mixed[item].bitcast(fx.Int32)
+                    even = (bits + 0x7FFF + ((bits >> 16) & 1)) & -65536
+                    rounded.append(even.bitcast(fx.Float32).to(fx.BFloat16))
+                target.store(fx.Vector.from_elements(rounded, fx.BFloat16))
 
     @flyc.kernel
     def mhc_post_flydsl(
@@ -91,7 +95,7 @@ def build_post(mode: str, device: int, width: int, streams: int):
     ):
         if const_expr(mode == "post"):
             mhc_post_vector(output, hidden, residual, post, combination).launch(
-                grid=(rows, width // 256, 1), block=(32, 1, 1), stream=stream
+                grid=(rows, width // tile_width, 1), block=(32, 1, 1), stream=stream
             )
         else:
             mhc_post_flydsl(output, hidden, residual, post, combination, pre).launch(
