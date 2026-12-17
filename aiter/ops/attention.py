@@ -4416,6 +4416,8 @@ def _mla_legacy_max_qo_tiles_per_batch(
         get_gfx() == "gfx950"
         and q_dtype == dtypes.bf16
         and kv_dtype == dtypes.bf16
+        and num_head_qo >= 16
+        and num_head_qo % 16 == 0
         and packed_qo_len >= 64
         and num_head_qo <= 64
         and (packed_qo_len < 128 or num_head_qo == 48)
@@ -4483,6 +4485,9 @@ def _mla_legacy_max_qo_tiles_per_batch(
     elif (
         (
             get_gfx() == "gfx950"
+            and num_head_qo >= 16
+            and num_head_qo <= 128
+            and num_head_qo % 16 == 0
             and (packed_qo_len >= 128 or num_head_qo > 64)
             and kv_dtype == dtypes.bf16
             and q_dtype == dtypes.bf16
