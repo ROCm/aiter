@@ -54,6 +54,20 @@ def autotune_configs(
     return [default_config if default_config is not None else configs[0]]
 
 
+def config_from_entry(
+    entry: dict, fallback: triton.Config | None = None
+) -> triton.Config:
+    """``triton.Config`` of a published entry: its ``num_warps`` / ``num_stages``
+    (from ``fallback`` when absent, else required) and its other keys as kwargs."""
+    entry = dict(entry)
+    if fallback is None:
+        num_warps, num_stages = entry.pop("num_warps"), entry.pop("num_stages")
+    else:
+        num_warps = entry.pop("num_warps", fallback.num_warps)
+        num_stages = entry.pop("num_stages", fallback.num_stages)
+    return triton.Config(entry, num_warps=num_warps, num_stages=num_stages)
+
+
 @functools.lru_cache(maxsize=1024 if USE_LRU_CACHE else 0)
 def _get_tuned_kernel_entry(
     op: str, config_name: str, kernel_name: str, backend: str
@@ -119,7 +133,4 @@ def get_tuned_kernel_config(
             fallback,
         )
         return fallback
-    entry = dict(entry)
-    num_warps = entry.pop("num_warps", fallback.num_warps)
-    num_stages = entry.pop("num_stages", fallback.num_stages)
-    return triton.Config(entry, num_warps=num_warps, num_stages=num_stages)
+    return config_from_entry(entry, fallback)
