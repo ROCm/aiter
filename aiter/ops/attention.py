@@ -1090,8 +1090,9 @@ def pa_decode_bf16(
         :func:`pa_decode_bf16_metadata_info`, and ``check=True`` /
         ``AITER_PA_DECODE_BF16_CHECK=1`` raise). A metadata built
         with ``window_left >= 0`` is valid only for launches with that window.
-        No allocation and no sync with ``metadata`` and ``out`` given and
-        by-value scales (CUDA-graph safe).
+        With checks disabled, no allocation and no sync with ``metadata`` and
+        ``out`` given and by-value scales (CUDA-graph safe). Check mode also
+        validates the scheduled page-table entries before launching.
       * scales: ``query_scale``/``key_scale``/``value_scale`` as Python floats
         (graph-safe) or 1-element tensors (read on the host: a GPU tensor
         syncs); None = 1. ``softmax_scale`` by value. Logit = softmax_scale *
@@ -1513,7 +1514,8 @@ class PaDecodeBf16Metadata:
             to "last" when the workers cannot all be resident), "last", or "off" (timing only).
         timeout_us: wait-mode poll limit per merger (default 2000); after it the group's completion
             merges the whole group (correct, slower; counted in `status`).
-        check: None = env AITER_PA_DECODE_BF16_CHECK (read at import); True: sync after the launch,
+        check: None = env AITER_PA_DECODE_BF16_CHECK (read at import); True: check table bounds and
+            physical page IDs for the scheduled chunks before launching, sync after the launch,
             raise if the GPU generator's last update dropped requests or wrote an empty schedule
             (info[0] != 0, see pa_decode_bf16_metadata_info), warn about timed-out mergers and
             non-zero counters (then zeroed); not CUDA-graph safe.
@@ -2571,6 +2573,8 @@ def _pa_decode_bf16_head_major(
     check = metadata.check
     if check is None:
         check = _PA_HM_CHECK_ENV
+    if check:
+        _pa_hm_check_pages(metadata, kv_indices, K.size(0))
     before = metadata.status.tolist() if check and metadata.status is not None else None
     require_gfx1250_asm("pa_decode_bf16_asm")
     code = _pa_decode_bf16_hm_asm(
@@ -2645,6 +2649,31 @@ def pa_decode_bf16_status(metadata: PaDecodeBf16Metadata, reset: bool = False) -
         "fallback_merges": words[1:4],
         "counter_groups_nonzero": nonzero,
     }
+
+
+def _pa_hm_check_pages(
+    metadata: PaDecodeBf16Metadata, kv_indices: torch.Tensor, num_pages: int
+) -> None:
+    """Check the scheduled chunk ranges, not unused block-table slots or padding."""
+    items = int(metadata.work_indptr[-1].item())
+    if not items:
+        return
+    chunks = _PA_HM_PAGE // _PA_HM_CHUNK
+    table = kv_indices.view(-1).cpu().numpy()
+    for start, stop in metadata.work_info[:items, 4:6].tolist():
+        if not 0 <= start < stop <= table.size * chunks:
+            raise ValueError(
+                f"pa_decode_bf16: scheduled chunks [{start}, {stop}) outside "
+                f"kv_indices ({table.size} pages)"
+            )
+        first = start // chunks
+        ids = table[first : (stop + chunks - 1) // chunks]
+        bad = _np.flatnonzero((ids < 0) | (ids >= num_pages))
+        if bad.size:
+            i = first + bad[0]
+            raise ValueError(
+                f"pa_decode_bf16: kv_indices[{i}] = {table[i]} outside KV cache [0, {num_pages})"
+            )
 
 
 def _pa_hm_check(metadata: PaDecodeBf16Metadata, before) -> None:

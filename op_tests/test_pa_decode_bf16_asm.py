@@ -37,7 +37,7 @@ head_major Checks
     4 x cumsum(ceil(len / 256)), the q8 first-item records match work_info;
   * refusals: every unsupported argument combination of get_pa_decode_bf16_metadata and
     pa_decode_bf16(kv_layout="head_major") raises before any kernel runs (window_left other than -1 /
-    2047 with metadata, lengths < q_len on the host generator, ...);
+    2047 with metadata, lengths < q_len on the host generator, invalid scheduled pages in check mode, ...);
   * GPU metadata (one-workgroup kernel): every table bitwise equal to the host generator's on model
     shapes and random problems (q_len 8 / 1, Hkv 4 / 2, window -1 / 2047, worker counts, cluster
     padding, item charges incl. aiter's serial generator); zero-length padding ends the batch,
@@ -2091,7 +2091,7 @@ def check_gpu_metadata_launch_edges():
     ok = True
     inp = Inputs([5000, 300, 70000], 8, 4, seed=17)
     stride = 300
-    table = torch.zeros((4, stride), dtype=torch.int32)
+    table = torch.full((4, stride), -1, dtype=torch.int32)
     ptr = page_indptr(inp.lengths).tolist()
     for b in range(3):
         table[b, : ptr[b + 1] - ptr[b]] = inp.kv_indices[ptr[b] : ptr[b + 1]]
@@ -2101,7 +2101,8 @@ def check_gpu_metadata_launch_edges():
     q = torch.cat(
         [inp.q.view(torch.uint8), torch.zeros_like(inp.q.view(torch.uint8)[:8])]
     ).view(FP8)
-    out = hm_attn(q, inp.kv, lens, table.view(-1), metadata=mt)
+    # Check only scheduled pages: the gaps between rows and the padding row are -1.
+    out = hm_attn(q, inp.kv, lens, table, metadata=dataclasses.replace(mt, check=True))
     mf = aiter.get_pa_decode_bf16_metadata(None, 8, 4, max_batch=4)
     aiter.update_pa_decode_bf16_metadata_(mf, lens)
     flat_out = hm_attn(q, inp.kv, lens, inp.kv_indices, metadata=mf)
@@ -2246,10 +2247,10 @@ def check_refusals():
     m2 = aiter.get_pa_decode_bf16_metadata([300, 300], 8, hkv, generator="host")
     swa_name = aiter.ops.attention._PA_HM_SWA_KERNELS[0]
 
-    def pa(q=q8, mtp=7, metadata=m8, kv_indptr=None, fn=aiter.pa_decode_bf16, **kw):
+    def pa(q=q8, mtp=7, metadata=m8, kv_indptr=None, fn=aiter.pa_decode_bf16, pages=idx, **kw):  # fmt: skip
         kw.setdefault("kv_layout", "head_major")
         return fn(
-            q, K, V, idx, lens, 0.125, kv_indptr, mtp=mtp, metadata=metadata, **kw
+            q, K, V, pages, lens, 0.125, kv_indptr, mtp=mtp, metadata=metadata, **kw
         )
 
     meta = aiter.get_pa_decode_bf16_metadata
@@ -2297,6 +2298,9 @@ def check_refusals():
         "metadata q_len 8, mtp 0": lambda: pa(q=q1, mtp=0),
         "metadata window 2047, launch -1": lambda: pa(metadata=m8w),
         "metadata for more requests": lambda: pa(metadata=m2),
+        "check: truncated table": lambda: pa(q=q1, mtp=0, metadata=dataclasses.replace(m1, check=True), pages=idx[:1]),
+        "check: negative page": lambda: pa(metadata=dataclasses.replace(m8, check=True), pages=idx - 1),
+        "check: page past cache": lambda: pa(metadata=dataclasses.replace(m8, check=True), pages=idx + 3),
         "fuse_mode 'x'": lambda: pa(metadata=dataclasses.replace(m8, fuse_mode="x")),
     }  # fmt: skip
     missed = []
