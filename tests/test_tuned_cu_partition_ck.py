@@ -281,6 +281,57 @@ def test_batched_lookup_per_device(spx_and_dpx, monkeypatch, module):
     assert names == ["x_x_1x256x64x128_1x256x64x128", "x_x_1x128x64x128_1x128x64x128"]
 
 
+@pytest.fixture
+def current_gpu(monkeypatch):
+    """GPU 0 is an MI350P and GPU 1 an MI355X DPX partition, both of 128 CUs.
+
+    Returns [index of the current GPU], which starts at 1.
+    """
+    current = [1]
+    devices = {0: (128,), 1: (128, 256)}
+    monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
+    monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
+    for module in (gemm_op_a8w8, batched_gemm_op_a8w8, batched_gemm_op_bf16):
+        monkeypatch.setattr(module, "get_gfx", lambda: "gfx950")
+        monkeypatch.setattr(module, "get_cu_num", lambda: 128)
+    return current
+
+
+def test_lookups_without_a_device_follow_the_current_gpu(current_gpu, tmp_path):
+    """Without a device, the cache key has the tuned CU counts of the current GPU."""
+    q_dtype = torch.float8_e4m3fn
+    rows = gemm_rows(("gfx950", 256, 128, 1024, 4096, "full_chip"))
+    tuned_file = write_csv(tmp_path, [r | {"q_dtype_w": str(q_dtype)} for r in rows])
+    gemm_op_a8w8.get_CKGEMM_config.cache_clear()
+    gemm_op_a8w8.get_GEMM_config_with_quant_type.cache_clear()
+    for lookup in (
+        lambda: gemm_op_a8w8.get_CKGEMM_config(128, 1024, 4096, tuned_file),
+        lambda: gemm_op_a8w8.get_GEMM_config_with_quant_type(
+            128, 1024, 4096, q_dtype, tuned_file
+        ),
+    ):
+        current_gpu[0] = 1
+        assert lookup()["kernelName"] == "full_chip"
+        current_gpu[0] = 0
+        assert lookup() is None
+
+
+@pytest.mark.parametrize("module", [batched_gemm_op_a8w8, batched_gemm_op_bf16])
+def test_batched_lookup_without_a_device_follows_the_current_gpu(
+    current_gpu, monkeypatch, module
+):
+    lookup = module.get_CKBatchedGEMM_config
+    row = {"kernelName": "x_x_1x256x64x128_1x256x64x128", "splitK": 0}
+    tuned = {("gfx950", 256, 2, 64, 64, 128): row}
+    monkeypatch.setattr(lookup, "ck_batched_gemm_dict", tuned, False)
+    monkeypatch.setattr(lookup, "has_gfx", True, False)
+    lookup.cache_clear()
+    assert lookup(2, 64, 64, 128) is row
+    current_gpu[0] = 0
+    assert lookup(2, 64, 64, 128) is None
+
+
 def unbuilt_ck(calls):
     """A CK op of a module that has only the default kernel."""
 

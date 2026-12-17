@@ -19,6 +19,7 @@ from ..jit.utils.chip_info import (
     find_tuned_cu_row,
     get_cu_num,
     get_cu_num_device,
+    get_tuned_cu_nums,
 )
 from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
 from ..jit.utils.torch_guard import torch_compile_guard
@@ -74,7 +75,6 @@ def compute_batched_gemm_SplitK(
     return splitK
 
 
-@functools.lru_cache(maxsize=1024)
 def get_CKBatchedGEMM_config(
     B: int,
     M: int,
@@ -86,6 +86,13 @@ def get_CKBatchedGEMM_config(
 
     device is a torch device index and defaults to the current device.
     """
+    # Without a device, the cache key has the tuned CU counts of the current one.
+    cu_nums = None if device is not None else get_tuned_cu_nums(get_cu_num())
+    return _ck_batched_gemm_config(B, M, N, K, device, cu_nums)
+
+
+@functools.lru_cache(maxsize=1024)
+def _ck_batched_gemm_config(B, M, N, K, device, cu_nums):
     if not hasattr(get_CKBatchedGEMM_config, "ck_batched_gemm_dict"):
         print(
             "Loading CKBatchedGEMM config from:",
@@ -142,6 +149,9 @@ def get_CKBatchedGEMM_config(
             f"shape is B:{B}, M:{M}, N:{N}, K:{K}, not found tuned config in CKGEMM, will use default config!"
         )
     return config
+
+
+get_CKBatchedGEMM_config.cache_clear = _ck_batched_gemm_config.cache_clear
 
 
 def batched_gemm_a8w8_CK(

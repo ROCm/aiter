@@ -24,7 +24,7 @@ from ..jit.core import (
 )
 from ..jit.utils.asm_guard import require_gfx1250_asm
 from ..jit.utils.build_targets import base_gfx_arch, is_gfx1250_family
-from ..jit.utils.chip_info import get_cu_num, get_cu_num_device
+from ..jit.utils.chip_info import get_cu_num, get_cu_num_device, get_tuned_cu_nums
 from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
 from ..jit.utils.torch_guard import torch_compile_guard
 from ..ops.gemm_op_common import (
@@ -611,7 +611,6 @@ _CKGEMM_CONFIG_CACHE: dict = {}
 _CKGEMM_HAS_GFX: dict = {}
 
 
-@functools.lru_cache(maxsize=1024)
 def get_CKGEMM_config(
     M: int, N: int, K: int, tuned_file=None, *, gfx=None, cu_num=None, device=None
 ):
@@ -620,6 +619,15 @@ def get_CKGEMM_config(
     device is a torch device index and defaults to the current device. A row
     of the full chip that serves a partition has fullChip set.
     """
+    # Without a device, the cache key has the tuned CU counts of the current one.
+    cu_nums = None
+    if device is None:
+        cu_nums = get_tuned_cu_nums(get_cu_num() if cu_num is None else cu_num)
+    return _ckgemm_config(M, N, K, tuned_file, gfx, cu_num, device, cu_nums)
+
+
+@functools.lru_cache(maxsize=1024)
+def _ckgemm_config(M, N, K, tuned_file, gfx, cu_num, device, cu_nums):
     if tuned_file is None:
         tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_FILE
     if tuned_file not in _CKGEMM_CONFIG_CACHE:
@@ -685,11 +693,13 @@ def get_CKGEMM_config(
     return config
 
 
+get_CKGEMM_config.cache_clear = _ckgemm_config.cache_clear
+
+
 _GEMM_QUANT_TYPE_CACHE: dict = {}
 _GEMM_QUANT_TYPE_HAS_GFX: dict = {}
 
 
-@functools.lru_cache(maxsize=1024)
 def get_GEMM_config_with_quant_type(
     M: int,
     N: int,
@@ -702,6 +712,13 @@ def get_GEMM_config_with_quant_type(
 
     device is a torch device index and defaults to the current device.
     """
+    # Without a device, the cache key has the tuned CU counts of the current one.
+    cu_nums = None if device is not None else get_tuned_cu_nums(get_cu_num())
+    return _gemm_config_with_quant_type(M, N, K, q_dtype_w, tuned_file, device, cu_nums)
+
+
+@functools.lru_cache(maxsize=1024)
+def _gemm_config_with_quant_type(M, N, K, q_dtype_w, tuned_file, device, cu_nums):
     if tuned_file is None:
         tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE
     # Load file if not cached
@@ -763,6 +780,9 @@ def get_GEMM_config_with_quant_type(
             f"shape is M:{M}, N:{N}, K:{K}, q_dtype_w:{q_dtype_w}, not found tuned config in {tuned_file}, will use default config!"
         )
     return config
+
+
+get_GEMM_config_with_quant_type.cache_clear = _gemm_config_with_quant_type.cache_clear
 
 
 def gemm_a8w8_fake(
