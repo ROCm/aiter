@@ -10,6 +10,7 @@ import torch
 from torch import Tensor
 
 from aiter import logger
+from aiter.aot.flydsl.call_warm_up import GEMM_REPLAY, replayed_entry
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
 from ..jit.core import AITER_CONFIGS, AITER_LOG_TUNED_CONFIG, compile_ops
@@ -22,12 +23,7 @@ from ..jit.utils.chip_info import (
     log_tuned_cu_fallback,
 )
 from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
-from ..ops.gemm_op_common import (
-    find_padded_m_row,
-    find_tuned_row,
-    get_padded_m,
-    warm_up_tuned_shape,
-)
+from ..ops.gemm_op_common import find_padded_m_row, find_tuned_row, get_padded_m
 from ..utility import dtypes
 
 _FLYDSL_AVAILABLE = importlib.util.find_spec("flydsl") is not None
@@ -122,7 +118,6 @@ def get_GEMM_config(M: int, N: int, K: int, device: int | None = None):
     device is a torch device index and defaults to the current device.
     """
     tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_FILE
-    warm_up_tuned_shape(tuned_file, N, K)
     if not hasattr(get_GEMM_config, "gemm_dict"):
         gemm_dict = pd.read_csv(
             AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_FILE
@@ -269,9 +264,6 @@ def _a4w4_mxscale_config(
 
     gfx = get_gfx()
     cu_num = get_cu_num() if device is None else get_cu_num_device(device)
-    warm_up_tuned_shape(
-        AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_MXSCALE_BPRESHUFFLE_FILE, N, K
-    )
     rows = _load_a4w4_mxscale_tuned(
         AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_MXSCALE_BPRESHUFFLE_FILE
     )
@@ -481,6 +473,7 @@ _A4W4_UNBUILT_CK: set[str] = set()
 
 
 @torch_compile_guard(mutates_args=[], gen_fake=gemm_a4w4_fake)
+@replayed_entry("gemm_a4w4", tokens=("A", "A_scale"), flat=("A",), **GEMM_REPLAY)
 def gemm_a4w4(
     A: Tensor,  # A:[M, K/2] f4x2
     B: Tensor,  # B:[N, K/2] f4x2
