@@ -1990,9 +1990,18 @@ def _unified_attention_gfx950(
     BLOCK_Q = BLOCK_M // params.num_queries_per_kv
     assert BLOCK_Q >= 1
 
+    # Short windowed queries fit one block per sequence. Keep the original
+    # grid for wider heads, which can run slower with fewer programs.
+    one_q_block = (
+        not params.all_decode
+        and params.sliding_window > 0
+        and params.head_size == TILE_SIZE
+        and params.max_seqlen_q <= BLOCK_Q
+    )
     if params.all_decode:
-        total_query_blocks = params.num_seqs
-        grid = (total_query_blocks, params.num_kv_heads)
+        grid = (params.num_seqs, params.num_kv_heads)
+    elif one_q_block:
+        grid = (params.num_kv_heads, params.num_seqs)
     else:
         total_query_blocks = params.num_tokens // BLOCK_Q + params.num_seqs
         grid = (params.num_kv_heads, total_query_blocks)
@@ -2067,6 +2076,7 @@ def _unified_attention_gfx950(
         USE_STORE_BUFFER_OP=USE_STORE_BUFFER_OP,
         num_warps=num_warps,
         ALL_DECODE=params.all_decode,
+        ONE_Q_BLOCK=one_q_block,
         CAUSAL=params.causal,
         # useful for debugging when needed
         REMOVE_INDIRECT_ACCESS=False,
