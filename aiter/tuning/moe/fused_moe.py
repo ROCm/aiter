@@ -135,6 +135,7 @@ from aiter.tuning.moe.reference import (
 )
 from aiter.tuning.moe.retime import (
     RETIME_ROUTINGS,
+    fuses_quant,
     merge,
     plan,
     with_routing,
@@ -1953,13 +1954,11 @@ class FmoeTuner(TunerCommon):
                 )
                 .astype(int)
             )
-            # Dedup fused (_fp4/_fp8) and non-fused stage1 separately: the fairness
-            # penalty below is applied only to non-fused, so dedup must not drop the
-            # fused kernel by raw us before that penalty runs. Keep v2 and non-v2
-            # candidates separate as well because they use different layouts.
-            profileDF["_is_fused"] = (
-                profileDF["kernelName"].astype(str).str.endswith(("_fp4", "_fp8"))
-            )
+            # Dedup fused (_fp4/_fp8/_qi) and non-fused stage1 separately: the
+            # fairness penalty below is applied only to non-fused, so dedup must not
+            # drop the fused kernel by raw us before that penalty runs. Keep v2 and
+            # non-v2 candidates separate as well because they use different layouts.
+            profileDF["_is_fused"] = profileDF["kernelName"].map(fuses_quant)
             profileDF = policy.sort_frame(profileDF)
             profileDF = profileDF.drop_duplicates(
                 ["stage", "block_m", "flat", "nt", "v2", "a16w16", "_is_fused"],

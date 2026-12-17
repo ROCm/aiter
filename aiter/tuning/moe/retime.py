@@ -53,6 +53,12 @@ def _best(cands):
     return min(cands, key=lambda c: c[1])
 
 
+def fuses_quant(name):
+    """True for a kernel that quantizes the activation itself, so
+    post_process adds no quant launch to it."""
+    return str(name).endswith(_FUSED_QUANT)
+
+
 def _config_class(stage, name, flat, v2):
     """The steps around the kernels a config does inside.
 
@@ -61,9 +67,33 @@ def _config_class(stage, name, flat, v2):
     it, after this pass. Configs of different classes are only comparable
     after that, so each class is shortlisted against its own best.
     """
-    fused = bool(v2) or name.endswith(_FUSED_QUANT)
+    fused = bool(v2) or fuses_quant(name)
     fused |= flat == AsmMoeMode.POST_REDUCE.value
     return fused, stage == "asm_1stage_xbf16", flat in _RAW_ROUTE
+
+
+def config_class(tag, has_flat=False, quant_by_block_m=False):
+    """The class of the config whose 1-stage or stage1 kernel has ``tag``.
+
+    ``tag``: (shape key, stage, kernel name, block_m, flat, v2, ...).
+    ``has_flat``: the shape has a FLAT candidate, so post_process adds the
+    host sort, timed per ``block_m``, to the configs that need it.
+    ``quant_by_block_m``: post_process adds an activation quant timed per
+    ``block_m`` to the unfused configs. The configs of one class get the same
+    steps from post_process, so their raw kernel times rank them.
+    """
+    stage, name, block_m = tag[1], str(tag[2]), tag[3]
+    if stage in ONE_STAGE:
+        flat = int(tag[4]) if len(tag) > 4 else AsmMoeMode.SORTED.value
+        v2 = 0
+    else:
+        flat = AsmMoeMode.SORTED.value
+        v2 = int(tag[5]) if len(tag) > 5 else 0
+    cls = _config_class(stage, name, flat, v2)
+    fused, _, raw_route = cls
+    if (has_flat and not raw_route) or (quant_by_block_m and not fused):
+        return cls + (block_m,)
+    return cls
 
 
 def _shape_shortlist(rows, margin, cap, quant_by_block_m=False):
@@ -76,25 +106,18 @@ def _shape_shortlist(rows, margin, cap, quant_by_block_m=False):
     """
     has_flat = any(len(tag) > 4 and int(tag[4]) in _RAW_ROUTE for _, tag, _ in rows)
 
-    def class_of(cls, block_m):
-        fused, _, raw_route = cls
-        if (has_flat and not raw_route) or (quant_by_block_m and not fused):
-            return cls + (block_m,)
-        return cls
-
     classes = defaultdict(lambda: ([], []))
     stage_rows = defaultdict(list)
     for i, tag, us in rows:
         stage, name, block_m = tag[1], str(tag[2]), tag[3]
-        flat = int(tag[4]) if len(tag) > 4 else AsmMoeMode.SORTED.value
+        cls = config_class(tag, has_flat, quant_by_block_m)
         if stage in ONE_STAGE:
-            cls = class_of(_config_class(stage, name, flat, 0), block_m)
             classes[cls][0].append((i, us))
             continue
         v2 = int(tag[5]) if len(tag) > 5 else 0
         nt = int(tag[6]) if len(tag) > 6 else 0
         a16w16 = int(name.startswith(_A16W16))
-        stage_rows[stage].append((block_m, nt, v2, a16w16, name, i, us))
+        stage_rows[stage].append((block_m, nt, v2, a16w16, name, cls, i, us))
 
     stage1, stage2 = defaultdict(list), defaultdict(list)
     for stage, groups in (("stage1", stage1), ("stage2", stage2)):
@@ -102,18 +125,17 @@ def _shape_shortlist(rows, margin, cap, quant_by_block_m=False):
         # Same nt copies as FmoeTuner._pair_nt_agnostic: only CK reads the hint.
         if any(nt == 1 for _, nt, *_ in cands):
             cands = cands + [
-                (bm, 1, v2, a16, name, i, us)
-                for bm, nt, v2, a16, name, i, us in cands
+                (bm, 1, v2, a16, name, cls, i, us)
+                for bm, nt, v2, a16, name, cls, i, us in cands
                 if nt == 0 and not name.startswith("moe_ck2stages")
             ]
-        for bm, nt, v2, a16, name, i, us in cands:
-            cls = _config_class(stage, name, AsmMoeMode.SORTED.value, v2)
+        for bm, nt, v2, a16, name, cls, i, us in cands:
             key = (bm, nt, v2, a16) + ((cls,) if stage == "stage1" else ())
             groups[key].append((i, us))
     for key, s1 in stage1.items():
         s2 = stage2.get(key[:4])
         if s2:
-            classes[class_of(key[4], key[0])][1].append((s1, s2))
+            classes[key[4]][1].append((s1, s2))
 
     kept, configs = [], set()
     for single, pairs in classes.values():

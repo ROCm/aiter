@@ -24,6 +24,7 @@ import os
 import sys
 import tempfile
 import unittest
+from collections import defaultdict
 from pathlib import Path
 from unittest import mock
 
@@ -571,6 +572,33 @@ class TestFmoeWinnerReplay(unittest.TestCase):
             ]
             self.assertWinner(results, two_stage(6.0, 1.0), timed=["_act_to_fp8"])
 
+    def test_f_gfx942_a8w4_charges_x_quant_to_non_qi_stage1(self):
+        from aiter.ops.quant import fused_dynamic_mxfp8_quant_moe_sort
+
+        shape = self.make_shape(
+            32, self.dtypes.fp8, self.dtypes.fp4x2, self.QuantType.per_1x32
+        )
+        timed = [fused_dynamic_mxfp8_quant_moe_sort]
+        cases = (
+            ("the _qi stage1 quantizes x: 11 + 1 beats 10 + 3 + 1", 11.0, "s1_qi"),
+            ("the other stage1 still wins: 10 + 3 + 1 beats 20 + 1", 20.0, "s1"),
+        )
+        for name, qi_us, winner in cases:
+            with self.subTest(name), mock.patch.object(
+                self.fused_moe, "_is_a8w4_g942", return_value=True
+            ), mock.patch("aiter.fused_moe.moe_sorting", return_value=(None,) * 5):
+                results = [
+                    self.cand("stage1", "s1", 10.0, shape=shape),
+                    self.cand("stage1", "s1_qi", qi_us, shape=shape),
+                    self.cand("stage2", "s2", 1.0, shape=shape),
+                ]
+                expected = (
+                    two_stage(qi_us, 1.0, kernel1="s1_qi", xbf16=1)
+                    if winner == "s1_qi"
+                    else two_stage(13.0, 1.0)
+                )
+                self.assertWinner(results, expected, timed, timed_us=3.0)
+
     def test_f_per_1x128_charges_quant_to_non_xbf16_kernels(self):
         from aiter.ops.quant import per_group_quant_hip
 
@@ -968,6 +996,106 @@ class TestFmoeWinnerReplay(unittest.TestCase):
                 fused_dynamic_mxfp8_quant_moe_sort,
                 lambda _, kwargs: kwargs["block_size"],
             )
+
+    def test_the_second_pass_classes_get_the_same_steps_from_post_process(self):
+        # retime ranks a class on raw kernel times, so every config of one
+        # class must get the same time added by post_process. Each config wins
+        # in turn (1 us per kernel against 50) and its added time is read back.
+        from aiter.tuning.moe import retime
+
+        costs = {
+            "moe_sorting": 0.1,
+            "fused_dynamic_mxfp4_quant_moe_sort": 0.2,
+            "fused_dynamic_mxfp8_quant_moe_sort": 0.3,
+            "_act_to_fp8": 0.4,
+            "per_group_quant_hip": 0.5,
+        }
+
+        def cost(func, args, kwargs):
+            name = getattr(func, "__wrapped__", func).__name__
+            block_m = kwargs.get("block_size", args[5] if len(args) > 5 else 0)
+            return costs[name] + block_m / 1000
+
+        def one(name, bm, flat=0, stage="asm_1stage"):
+            return ((stage, f"{name}_bm{bm}", bm, 0, flat),)
+
+        def two(name, bm, v2=0):
+            return (
+                ("stage1", f"{name}_bm{bm}", bm, v2, 0),
+                ("stage2", f"s2_v{v2}_bm{bm}", bm, v2, 0),
+            )
+
+        def tag(shape, stage, name, bm, v2, flat):
+            """The tag of asm() or cand()."""
+            if stage in retime.ONE_STAGE:
+                return (shape, stage, name, bm, flat)
+            return (shape, stage, name, bm, 0, v2, 0)
+
+        no_sort = self.AsmMoeMode.NO_SORT.value
+        post_reduce = self.AsmMoeMode.POST_REDUCE.value
+        per_1x32, per_1x128 = self.QuantType.per_1x32, self.QuantType.per_1x128
+        fp4, fp8 = self.dtypes.fp4x2, self.dtypes.fp8
+        both = (32, 64)
+        cases = {
+            "host sort, with a FLAT candidate": (
+                self.shape,
+                False,
+                [one("asm", bm) for bm in both]
+                + [one("asm_flat", bm, no_sort) for bm in both]
+                + [two("s1", bm) for bm in both],
+            ),
+            "a4w4 quant + sort": (
+                self.make_shape(32, fp4, fp4, per_1x32),
+                False,
+                [two(name, bm) for name in ("s1", "s1_fp4") for bm in both]
+                + [two("s1v2", bm, v2=1) for bm in both]
+                + [one("asm_post_reduce", 32, post_reduce)],
+            ),
+            "fp8 activation cast": (
+                self.make_shape(32, fp8, fp4, per_1x32),
+                False,
+                [two(name, bm) for name in ("s1", "s1_fp8") for bm in both]
+                + [two("s1v2", bm, v2=1) for bm in both],
+            ),
+            "gfx942 a8w4 x quant": (
+                self.make_shape(32, fp8, fp4, per_1x32),
+                True,
+                [two(name, bm) for name in ("s1", "s1_qi") for bm in both],
+            ),
+            "per_1x128 quant": (
+                self.make_shape(32, fp8, fp8, per_1x128),
+                False,
+                [one("asm_xbf16", 32, stage="asm_1stage_xbf16")]
+                + [one("asm", bm) for bm in both]
+                + [two("s1", bm) for bm in both],
+            ),
+        }
+        for case, (shape, g942, configs) in cases.items():
+            with (
+                self.subTest(case),
+                mock.patch.object(self.fused_moe, "_is_a8w4_g942", return_value=g942),
+                (
+                    mock.patch("aiter.fused_moe.moe_sorting", return_value=(None,) * 5)
+                    if g942
+                    else contextlib.nullcontext()
+                ),
+            ):
+                kernels = list(dict.fromkeys(k for config in configs for k in config))
+                tags = {k: tag(shape, *k) for k in kernels}
+                has_flat = any(k[4] == no_sort for k in kernels)
+                by_block_m = self.fused_moe._quant_by_block_m(shape)
+                added = defaultdict(set)
+                for config in configs:
+                    results = [
+                        (tags[k], 1.0 if k in config else 50.0, 0.0) for k in kernels
+                    ]
+                    out = self.replay(results, timed_us=cost)
+                    self.assertEqual(out.iloc[0]["kernelName1"], config[0][1])
+                    cls = retime.config_class(tags[config[0]], has_flat, by_block_m)
+                    added[cls].add(round(out.iloc[0]["us"] - len(config), 6))
+                for cls, steps in added.items():
+                    self.assertEqual(len(steps), 1, (cls, steps))
+                self.assertGreater(len({s for v in added.values() for s in v}), 1)
 
     def test_close_configs_failing_on_another_routing_leave_no_winner(self):
         merged = self.second_pass(self.close_and_far_configs(), lambda *_: -1)
