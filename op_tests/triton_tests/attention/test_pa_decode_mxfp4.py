@@ -519,3 +519,75 @@ def test_pa_decode_mxfp4_torch_compile():
     out = run(q, kv, cl, bt16)
     ref = reference(q, cache, sel, ctx_lens, H, scale)
     _assert_close_rel(out, ref)
+
+
+def test_pa_decode_mxfp4_per_head_context_lengths():
+    """Each (row, kv_head) may have a different context length across partition boundaries."""
+    batch, qlen, H, ctx = 2, 1, 3, 512
+    cache, sel, ctx_lens, q, bt16 = make_case(batch, qlen, ctx, H, seed=51)
+    # Place heads of the same row on opposite sides of PART=128 and PART=256 boundaries.
+    ctx_lens = torch.tensor(
+        [[120, 140, 270], [250, 260, 17]], dtype=torch.int32, device="cuda"
+    )
+    kv = cache.view(-1, 2 * H, BLOCK, 68)
+    out = torch.full_like(q, float("nan"))
+    scale = D**-0.5
+    pa_decode_mxfp4_gluon(
+        out,
+        q,
+        kv,
+        ctx_lens.view(-1),
+        bt16,
+        scale,
+        H,
+        max_context_partition_num=3,
+        partition_size=128,
+        num_warps=4,
+    )
+    ref = reference(q, cache, sel, ctx_lens, H, scale)
+    _assert_close_rel(out, ref)
+
+
+def test_pa_decode_mxfp4_cudagraph_survives_partials_growth():
+    """Growing _PARTIALS after CUDA graph capture must not invalidate earlier graphs."""
+    mod._PARTIALS.clear()
+    H = 2
+    scale = D**-0.5
+
+    # 1. Capture a small graph using the initial 65536-element _PARTIALS buffer.
+    cache_s, sel_s, ctx_s, q_s, bt_s = make_case(1, 1, 300, H, seed=61)
+    kv_s = cache_s.view(-1, 2 * H, BLOCK, 68)
+    cl_s = ctx_s.view(-1).clone()
+    out_s = torch.full_like(q_s, float("nan"))
+    pa_decode_mxfp4_gluon(
+        out_s, q_s, kv_s, cl_s, bt_s, scale, H, max_context_partition_num=4
+    )
+    torch.cuda.synchronize()
+
+    key = (q_s.device, q_s.dtype)
+    old_cap = mod._PARTIALS[key][0].numel()
+    retained_before = len(mod._RETAINED_PARTIALS)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        pa_decode_mxfp4_gluon(
+            out_s, q_s, kv_s, cl_s, bt_s, scale, H, max_context_partition_num=4
+        )
+
+    # 2. Force _PARTIALS to grow via a larger eager call (num_seqs * splits * 16 > 65536).
+    cache_l, _, ctx_l, q_l, bt_l = make_case(64, 1, 256, H, seed=62)
+    kv_l = cache_l.view(-1, 2 * H, BLOCK, 68)
+    out_l = torch.empty_like(q_l)
+    pa_decode_mxfp4_gluon(
+        out_l, q_l, kv_l, ctx_l.view(-1), bt_l, scale, H, max_context_partition_num=64
+    )
+    torch.cuda.synchronize()
+    assert mod._PARTIALS[key][0].numel() > old_cap
+    assert len(mod._RETAINED_PARTIALS) == retained_before + 1
+
+    # 3. Allocate fresh tensors to ensure the old buffer was not reclaimed, then replay.
+    _ = torch.full((old_cap * D,), 12345.0, dtype=torch.bfloat16, device="cuda")
+    out_s.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    _assert_close_rel(out_s, reference(q_s, cache_s, sel_s, ctx_s, H, scale))

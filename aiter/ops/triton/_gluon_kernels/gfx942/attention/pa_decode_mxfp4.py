@@ -503,7 +503,7 @@ def pa_decode_mxfp4_kernel(
         query_ptr + seq * stride_q_seq + qg[:, None] * stride_q_group + qd[None, :],
     )
     num_parts = gl.cdiv(context_length, PART)
-    max_nb = gl.cdiv(context_length, 16)
+    max_nb = gl.minimum(gl.cdiv(context_length, 16), bt_cols)
 
     g_offs = gl.arange(0, GROUP, layout=gl.SliceLayout(1, blocked_query_layout))
     d_offs = gl.arange(0, HEAD, layout=gl.SliceLayout(0, blocked_query_layout))

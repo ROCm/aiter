@@ -33,6 +33,7 @@ _SMALL1 = 2
 _SMALL2 = 8
 
 _PARTIALS: dict = {}
+_RETAINED_PARTIALS: list = []
 
 _pa_decode_mxfp4_launch = fast_launch(pa_decode_mxfp4_kernel, by_specialization=True)
 _pa_decode_mxfp4_reduce_launch = fast_launch(
@@ -58,6 +59,10 @@ def _partials(
     key = (device, dtype)
     buf = _PARTIALS.get(key)
     if buf is None or buf[0].numel() < n:
+        if buf is not None:
+            # Keep replaced buffers alive so previously captured CUDA graphs
+            # do not replay into recycled allocator storage.
+            _RETAINED_PARTIALS.append(buf)
         cap = max(n, 1 << 16)
         buf = (
             torch.empty(cap, dtype=torch.float32, device=device),
@@ -117,7 +122,8 @@ def pa_decode_mxfp4_gluon(
         kv_cache: Paged MXFP4 cache of shape ``[num_blocks, 2 * H, 128, 68]``,
             ``uint8``, with contiguous per-block storage (8704 B per page).
         context_lengths: Contiguous ``int32`` tensor with at least ``rows * H``
-            entries giving visible token counts per ``(row, kv_head)``.
+            entries giving visible token counts per ``(row, kv_head)``
+            (must satisfy ``context_lengths[i] <= 16 * bt_cols``).
         block_tables: ``int32`` 2D tensor with contiguous rows, at least
             ``rows * H`` rows, and ``bt_cols > 0`` page-16 entries per row.
         softmax_scale: Attention scale factor.
