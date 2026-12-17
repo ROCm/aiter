@@ -17,8 +17,8 @@ BF16 = str(torch.bfloat16)
 DEVICES = {0: (304,), 1: (152, 304)}
 
 
-def bf16_key(cu, m, n):
-    return ("gfx942", cu, m, n, 4096, False, BF16, BF16, False, False)
+def bf16_key(cu, m, n, gfx="gfx942"):
+    return (gfx, cu, m, n, 4096, False, BF16, BF16, False, False)
 
 
 TABLE = {
@@ -58,3 +58,22 @@ def test_bf16_lookup(m, n, cu_num, device, expected):
         m, n, 4096, False, BF16, BF16, gfx="gfx942", cu_num=cu_num, device=device
     )
     assert (config and config["kernelName"]) == expected
+
+
+def test_cached_lookup_follows_the_current_device(monkeypatch):
+    """Device 0 (MI350P) and device 1 (MI355X DPX partition) both have 128 CUs."""
+    devices = {0: (128,), 1: (128, 256)}
+    current = [1]
+    monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
+    row = {"libtype": "asm", "kernelName": "full"}
+    table = {bf16_key(256, 64, 4096, "gfx950"): row}
+    monkeypatch.setattr(tuned_gemm, "get_GEMM_A16W16_config_", lambda: table)
+    args = (64, 4096, 4096, False, BF16, BF16, False, False, "gfx950", 128)
+    tuned_gemm.get_GEMM_A16W16_config.cache_clear()
+    try:
+        assert tuned_gemm.get_GEMM_A16W16_config(*args)["kernelName"] == "full"
+        current[0] = 0
+        assert tuned_gemm.get_GEMM_A16W16_config(*args)["libtype"] == "torch"
+    finally:
+        tuned_gemm.get_GEMM_A16W16_config.cache_clear()

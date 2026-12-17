@@ -409,7 +409,6 @@ def _flydsl_bpreshuffle_fallback_kernel(
     return None
 
 
-@functools.lru_cache(maxsize=4096)
 def get_GEMM_A16W16_config(
     M: int,
     N: int,
@@ -423,7 +422,22 @@ def get_GEMM_A16W16_config(
     cu_num: int | None = None,
     device: int | None = None,
 ):
+    """The tuned config, else the default config.
+
+    Cached per device. Without a device, cached per get_tuned_cu_nums(cu_num),
+    which follows the current device when the GPUs of the node differ.
+    """
     cu_num = get_cu_num() if cu_num is None else cu_num
+    cu_nums = get_tuned_cu_nums(cu_num) if device is None else None
+    return _get_GEMM_A16W16_config(
+        M, N, K, bias, dtype, otype, scaleAB, bpreshuffle, gfx, cu_num, device, cu_nums
+    )
+
+
+@functools.lru_cache(maxsize=4096)
+def _get_GEMM_A16W16_config(
+    M, N, K, bias, dtype, otype, scaleAB, bpreshuffle, gfx, cu_num, device, cu_nums
+):
     if gfx is None:
         gfx = get_gfx_runtime()
     config = get_GEMM_A16W16_tuned_config(
@@ -511,6 +525,9 @@ def get_GEMM_A16W16_config(
         return default_config
 
     return config
+
+
+get_GEMM_A16W16_config.cache_clear = _get_GEMM_A16W16_config.cache_clear
 
 
 def save_shapes(
