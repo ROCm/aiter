@@ -758,8 +758,8 @@ def lookup_mxscale_bmm_config(
     ``bpreshuffle`` picks the table, and therefore B's layout; see
     _load_mxscale_bmm_tuned for why the two are separate files.
 
-    ``device`` is the HIP ordinal whose partition gives the CU counts of the
-    lookup (get_tuned_cu_nums), and defaults to the current device.
+    ``device`` is the torch device index whose partition gives the CU counts
+    of the lookup (get_tuned_cu_nums), and defaults to the current device.
 
     ``w_scale_block`` is the caller's weight-scale block ("128x128" or "32x32"
     for OPUS), and it selects among rows rather than describing them: a row

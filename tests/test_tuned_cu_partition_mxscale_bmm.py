@@ -3,6 +3,7 @@
 """MXFP8 BMM tuned-row lookup on compute partitions, with the partition mocked."""
 
 import pytest
+import torch
 
 from aiter.jit.utils import chip_info
 from aiter.ops import batched_gemm_op_a8w8, gemm_op_common
@@ -13,7 +14,7 @@ TABLE = {
     ("gfx950", 256, 8, 100, 512, 7168, "128x128"): {"kernelId": "full_chip_m100"},
     ("gfx950", 128, 8, 512, 512, 7168, "128x128"): {"kernelId": "own_128"},
 }
-# HIP device 0 is an MI355X in SPX mode, device 1 a partition of an MI355X in DPX.
+# Device 0 is an MI355X in SPX mode, device 1 a partition of an MI355X in DPX.
 # The node has two kinds of GPUs. The current device is device 1.
 DEVICES = {0: (256,), 1: (128, 256)}
 
@@ -22,7 +23,7 @@ DEVICES = {0: (256,), 1: (128, 256)}
 def node(monkeypatch):
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", DEVICES.get)
     monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
-    monkeypatch.setattr(chip_info, "_current_device", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
     monkeypatch.setattr(policy, "_load_mxscale_bmm_tuned", lambda *_: TABLE)
     monkeypatch.setattr(
         gemm_op_common, "get_padded_m", lambda m, n, k, gl: (256, 512)[gl]
@@ -51,9 +52,9 @@ def test_mxscale_bmm_lookup(m, cu_num, device, expected):
 
 
 def test_mxscale_bmm_lookup_follows_the_current_device(monkeypatch):
-    """vLLM asks without gfx and cu_num, so the current device gives them."""
+    """vLLM asks without gfx and cu_num, so they are resolved before the cache."""
     current = [0]
-    monkeypatch.setattr(chip_info, "_current_device", lambda: current[0])
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
     monkeypatch.setattr(policy, "get_gfx", lambda: "gfx950")
     monkeypatch.setattr(policy, "get_cu_num", lambda: DEVICES[current[0]][0])
     lookup = batched_gemm_op_a8w8.lookup_mxscale_bmm_config
