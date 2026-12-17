@@ -858,6 +858,14 @@ fi
 "$SKILLS_ROOT/review-pr/triage.py" citest "$WORK/pr.diff" "$PROJECT_ROOT" \
   | tee "$WORK/ci_coverage.txt"
 
+# M1 / M2: per changed multi-GPU test, the process groups its default run (what CI runs)
+# starts, and whether the description carries the --full result. CI runs those files one
+# after another in one 8-GPU job with a 120-minute timeout, and tests that start a group per
+# world size, dtype or scenario (#5799: 29, #5461: 27) took it past that on every run of
+# 2026-12-07/08. Read from the head images: the loop is in main, the Pool functions below.
+"$SKILLS_ROOT/review-pr/triage.py" mgputest "$WORK/pr.diff" "$WORK/head" "$WORK/pr_meta.json" \
+  | tee "$WORK/mgpu_tests.txt"
+
 # New files that are largely a copy of one already in the tree. Step 6 asks for the twin
 # and left finding it to the reader; 3% of open PRs add one at >=60% overlap. The pair is
 # evidence, not a finding -- an arch-specific variant is the normal shape, and the defect
