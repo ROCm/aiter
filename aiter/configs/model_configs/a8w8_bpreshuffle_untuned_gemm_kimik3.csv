@@ -13,7 +13,10 @@ M,N,K,q_dtype_w
 2048,576,7168,torch.float8_e4m3fn
 4096,576,7168,torch.float8_e4m3fn
 8192,576,7168,torch.float8_e4m3fn
+8192,49376,7168,torch.float8_e4m3fn
 16384,576,7168,torch.float8_e4m3fn
+16384,49376,7168,torch.float8_e4m3fn
+18432,49376,7168,torch.float8_e4m3fn
 32768,576,7168,torch.float8_e4m3fn
 1,1536,128,torch.float8_e4m3fn
 2,1536,128,torch.float8_e4m3fn
