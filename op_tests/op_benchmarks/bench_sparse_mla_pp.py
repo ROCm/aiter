@@ -7,7 +7,6 @@ import argparse
 import importlib
 import inspect
 import json
-import os
 import random
 from pathlib import Path
 from statistics import median
@@ -105,7 +104,8 @@ def bench_case(args, kv, q, ids, masked, eviction, seed):
         )
         graphs["hk"], errors["hk"], outputs["hk"] = graph, error, out
     else:
-        mla = importlib.import_module("aiter.ops.triton.attention.sparse_mla")
+        if args.backend != "pp":
+            mla = importlib.import_module("aiter.ops.triton.attention.sparse_mla")
         if args.backend == "base":
             # Measure the merge target's default dispatch, including fallbacks.
             name, target = "sparse_mla_fwd", mla
@@ -140,6 +140,22 @@ def bench_case(args, kv, q, ids, masked, eviction, seed):
             split_count = None if split == "default" else int(split)
 
             def forward(split_count=split_count, out=out):
+                if args.backend == "pp":
+                    result = mla_pp.try_mla_pp(
+                        q,
+                        kv,
+                        ptr,
+                        ids.flatten(),
+                        one,
+                        one,
+                        out,
+                        False,
+                        SCALE,
+                        split_count,
+                    )
+                    if result is None:
+                        raise RuntimeError("Unsupported PP benchmark input")
+                    return result[0]
                 return mla.sparse_mla_fwd(
                     q,
                     kv,
@@ -206,7 +222,6 @@ def main():
         p.error("A gfx950 GPU is required")
     if min(args.queries) < 1 or args.rounds < 1:
         p.error("Use positive query counts and rounds")
-    os.environ["AITER_SPARSE_MLA_PP"] = "1" if args.backend == "pp" else "0"
     torch.set_num_threads(1)
     eviction = torch.empty(512 << 20, dtype=torch.uint8, device="cuda")
     results = []

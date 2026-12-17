@@ -1,13 +1,10 @@
 # gfx950 sparse MLA PP
 
-Set `AITER_SPARSE_MLA_PP=1` to enable this path in `sparse_mla_fwd`.
-Use FP8 E4M3FN Q and a flat FP8 KV pool with scalar scales.
-Use 32 heads, a latent width of 512, and `qk_rope_head_dim=0`.
-Use finite, positive Q and KV scales. Set `dot_precision="fp8"`.
-The wrapper converts int64 CSR inputs to int32. All values must fit in int32.
-Align Q, KV and output pointers to 16 bytes.
-If the PP code object is absent, the wrapper uses its usual fallback.
-With no split override, the wrapper selects PP at 512 queries or more.
+Call `aiter.ops.asm.mla_pp.try_mla_pp` with FP8 E4M3FN Q and flat KV rows.
+Use 32 heads, a width of 512, and finite positive FP32 scales.
+Use contiguous int32 CSR offsets and indices. Align Q, KV and output to 16 bytes.
+The helper returns `None` for unsupported layouts or a missing code object.
+With no split override, PP requires at least 512 queries.
 For 1 to 512 queries, set `kv_splits` to 1, 2, 4, 8, 16, or 32 to select PP.
 
 One workgroup processes one KV range of a query. Two groups of four waves
@@ -41,7 +38,7 @@ with ROCm 7.2.4:
 Run the accuracy tests from the AITER root:
 
 ```sh
-python -m pytest -q op_tests/triton_tests/attention/test_sparse_mla_pp.py
+python -m pytest -q op_tests/test_sparse_mla_pp.py
 ```
 
 ## Benchmark
@@ -49,7 +46,7 @@ python -m pytest -q op_tests/triton_tests/attention/test_sparse_mla_pp.py
 Run the ticket benchmark on one gfx950 GPU:
 
 ```sh
-python op_tests/op_benchmarks/triton/bench_sparse_mla_pp.py \
+python op_tests/op_benchmarks/bench_sparse_mla_pp.py \
     --backend pp --output /tmp/pp.json
 ```
 
@@ -63,7 +60,7 @@ reference checkout. Use the same GPU for all runs.
 To compare split counts, run:
 
 ```sh
-python op_tests/op_benchmarks/triton/bench_sparse_mla_pp.py \
+python op_tests/op_benchmarks/bench_sparse_mla_pp.py \
     --backend pp --queries 1 4 8 16 32 64 128 256 512 \
     --pp-splits 1 2 4 8 16 32 --output /tmp/pp-split.json
 ```

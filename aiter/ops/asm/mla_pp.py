@@ -158,7 +158,10 @@ def try_mla_pp(
     """Return BF16 output and optional FP32 LSE, or None for unsupported inputs.
 
     Both q_scale and kv_scale must be finite and strictly positive.
+    Supply valid CSR offsets into indices. Invalid KV IDs are masked.
     """
+    if q.ndim != 3 or q.shape[1:] != (32, 512):
+        return _decline("expected H32/D512 queries")
     n = q.shape[0]
     if n >= 512 and kv_splits in (None, 1):
         num_splits = 1
@@ -171,6 +174,17 @@ def try_mla_pp(
     if not (
         n <= 1 << 17
         and q.is_cuda
+        and torch.cuda.get_device_properties(q.device).gcnArchName.split(":")[0]
+        == "gfx950"
+        and q.dtype == torch.float8_e4m3fn
+        and kv.dtype in (torch.float8_e4m3fn, torch.uint8)
+        and indptr.device == indices.device == q.device
+        and indptr.shape == (n + 1,)
+        and indices.ndim == 1
+        and all(
+            isinstance(s, torch.Tensor) and s.dtype == torch.float32 and s.numel() == 1
+            for s in (q_scale, kv_scale)
+        )
         and q.is_contiguous()
         and q.data_ptr() % 16 == 0
         and kv.device == q.device

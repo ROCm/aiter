@@ -8,8 +8,6 @@ from itertools import accumulate
 import pytest
 import torch
 
-from aiter.ops.triton.attention.sparse_mla import sparse_mla_fwd
-
 FP8 = torch.float8_e4m3fn
 SCALE = 512**-0.5
 BATCH = 512
@@ -25,26 +23,15 @@ def gfx950():
 
 
 @pytest.fixture
-def pp(gfx950, monkeypatch):
-    from aiter.ops.asm import mla_pp
+def pp(gfx950):
+    from aiter.ops.asm.mla_pp import try_mla_pp
 
-    calls = []
-    launch = mla_pp._launch_op
-
-    def checked_launch(*args):
-        calls.append(True)
-        launch(*args)
-
-    monkeypatch.setenv("AITER_SPARSE_MLA_PP", "1")
-    monkeypatch.setattr(mla_pp, "_launch_op", checked_launch)
-
-    def checked_run(*args, **kwargs):
-        calls.clear()
-        result = run(*args, **kwargs)
-        assert calls, "sparse_mla_fwd did not select PP"
+    def run(q, kv, ptr, idx, qs, ks, *, out=None, return_lse=True, kv_splits=None):
+        result = try_mla_pp(q, kv, ptr, idx, qs, ks, out, return_lse, SCALE, kv_splits)
+        assert result is not None
         return result
 
-    return checked_run
+    return run
 
 
 def random_fp8(shape, gen):
@@ -64,37 +51,6 @@ def csr(rows, batch):
 
 def scales(q=1.0, kv=1.0):
     return tuple(torch.tensor([s], device="cuda", dtype=torch.float32) for s in (q, kv))
-
-
-def run(
-    q,
-    kv,
-    ptr,
-    idx,
-    qs,
-    ks,
-    *,
-    out=None,
-    return_lse=True,
-    has_invalid=True,
-    kv_splits=None,
-):
-    return sparse_mla_fwd(
-        q,
-        kv,
-        ptr,
-        idx,
-        SCALE,
-        kv_scale=ks,
-        q_scale=qs,
-        kv_lora_rank=512,
-        qk_rope_head_dim=0,
-        dot_precision="fp8",
-        has_invalid=has_invalid,
-        kv_splits=kv_splits,
-        out=out,
-        return_lse=return_lse,
-    )
 
 
 def assert_reference(q, kv, rows, qs, ks, out, lse, sample=None):
@@ -143,9 +99,6 @@ def test_pp_ragged_refills(pp):
     assert_reference(q, kv, rows, qs, ks, out, lse)
     assert torch.count_nonzero(out[len(rows) :]) == 0
     assert torch.isneginf(lse[len(rows) :]).all()
-    again, again_lse = pp(q, kv, ptr.long(), idx.long(), qs, ks)
-    assert torch.equal(out, again)
-    assert torch.equal(lse, again_lse)
 
 
 def test_pp_handoff_duplicate_head_fragments(pp):
@@ -371,27 +324,3 @@ def test_pp_unaligned_storage(gfx950, tensor):
     ptr = torch.tensor([0, 64], device="cuda", dtype=torch.int32)
     idx = torch.arange(64, device="cuda", dtype=torch.int32)
     assert mla_pp.try_mla_pp(q, kv, ptr, idx, *scales(), out, False, SCALE, 1) is None
-
-
-@pytest.mark.parametrize("kv_splits", [None, 3, 1])
-def test_pp_fallback(gfx950, monkeypatch, tmp_path, kv_splits):
-    from aiter.ops.asm import mla_pp
-
-    if kv_splits == 1:
-        # A valid split plan must fall back on a Triton-only installation.
-        monkeypatch.setattr(mla_pp, "_CODE_OBJECT", str(tmp_path / "missing.co"))
-
-    def unexpected_launch(*args):
-        pytest.fail("PP must not launch on the fallback path")
-
-    monkeypatch.setattr(mla_pp, "_launch_op", unexpected_launch)
-    q = torch.zeros((1, 32, 512), device="cuda", dtype=torch.float32).to(FP8)
-    kv = torch.full((64, 512), 0x38, device="cuda", dtype=torch.uint8)
-    ptr = torch.tensor([0, 64], device="cuda", dtype=torch.int32)
-    idx = torch.arange(64, device="cuda", dtype=torch.int32)
-    qs, ks = scales()
-    monkeypatch.delenv("AITER_SPARSE_MLA_PP", raising=False)
-    base, _ = run(q, kv, ptr, idx, qs, ks, has_invalid=False, kv_splits=kv_splits)
-    monkeypatch.setenv("AITER_SPARSE_MLA_PP", "1")
-    actual, _ = run(q, kv, ptr, idx, qs, ks, has_invalid=False, kv_splits=kv_splits)
-    torch.testing.assert_close(actual, base, rtol=0, atol=0)
