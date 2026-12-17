@@ -181,9 +181,10 @@ def test_shape_gate():
     assert not is_skinny_small_m_shape(8, n, k, dtypes.fp16, "gfx942")
     assert not is_skinny_small_m_shape(8, n, k, dtypes.bf16, "gfx950")
     assert not is_skinny_small_m_shape(8, n + 16, k, dtypes.bf16, "gfx942")
-    for (n1, k1), (n2, k2) in zip(SKINNY_SMALL_M_NK, SKINNY_SMALL_M_NK[1:]):
-        assert not is_skinny_small_m_shape(8, n1, k2, dtypes.bf16, "gfx942")
-        assert not is_skinny_small_m_shape(8, n2, k1, dtypes.bf16, "gfx942")
+    for n1, k1 in SKINNY_SMALL_M_NK:
+        for n2, k2 in SKINNY_SMALL_M_NK:
+            if (n1, k2) not in SKINNY_SMALL_M_NK:
+                assert not is_skinny_small_m_shape(8, n1, k2, dtypes.bf16, "gfx942")
 
 
 if __name__ == "__main__":
