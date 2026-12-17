@@ -112,6 +112,7 @@ def gen_gemm_a8w8_bpreshuffle_ck_fake_tensors(
     "module_gemm_a8w8_bpreshuffle",
     fc_name="gemm_a8w8_bpreshuffle",
     gen_fake=gen_gemm_a8w8_bpreshuffle_ck_fake_tensors,
+    direct_eager=True,
 )
 def gemm_a8w8_bpreshuffle_ck(
     XQ: torch.Tensor,
@@ -120,7 +121,10 @@ def gemm_a8w8_bpreshuffle_ck(
     w_scale: torch.Tensor,
     Out: torch.Tensor,
     splitK: int = 0,
-) -> torch.Tensor: ...
+) -> torch.Tensor:
+    """Tensors must be dense (strided) and carry no neg or conj bit: a plain
+    eager call runs this op's body without the torch.ops dispatch, and nothing
+    on that path checks either."""
 
 
 def gen_gemm_a8w8_bpreshuffle_cktile_fake_tensors(
@@ -138,6 +142,7 @@ def gen_gemm_a8w8_bpreshuffle_cktile_fake_tensors(
     "module_gemm_a8w8_bpreshuffle_cktile",
     fc_name="gemm_a8w8_bpreshuffle_cktile",
     gen_fake=gen_gemm_a8w8_bpreshuffle_cktile_fake_tensors,
+    direct_eager=True,
 )
 def gemm_a8w8_bpreshuffle_cktile(
     XQ: Tensor,
@@ -146,7 +151,10 @@ def gemm_a8w8_bpreshuffle_cktile(
     w_scale: Tensor,
     out: Tensor,
     splitK: int = 0,
-) -> Tensor: ...
+) -> Tensor:
+    """Tensors must be dense (strided) and carry no neg or conj bit: a plain
+    eager call runs this op's body without the torch.ops dispatch, and nothing
+    on that path checks either."""
 
 
 def _ck_bpreshuffle_output_fits(m: int, n: int, out_elem_bytes: int) -> bool:
@@ -1014,7 +1022,7 @@ def _warn_bias_overrides_tuned_row(
 # INT8 choices are made beneath it. The torch_compile_guard sits outside the
 # route, as on fused_moe_ and mhc_pre, so a compiling caller still sees one
 # opaque op and the route runs inside it.
-@torch_compile_guard(gen_fake=gemm_a8w8_bpreshuffle_fake)
+@torch_compile_guard(gen_fake=gemm_a8w8_bpreshuffle_fake, direct_eager=True)
 @_route(op="gemm_a8w8_bpreshuffle")
 def gemm_a8w8_bpreshuffle(
     XQ: Tensor,
@@ -1044,6 +1052,10 @@ def gemm_a8w8_bpreshuffle(
             FP8 rejects a bias.
         dtype: output dtype; ``bf16`` or ``fp16``.
         check: AITER's own debug flag; a provider may ignore it.
+
+    Tensors must be dense (strided) and carry no neg or conj bit: a plain
+    eager call runs this op's body without the torch.ops dispatch, and nothing
+    on that path checks either.
 
     The gfx950 INT8 path uses the 4-wave FlyDSL kernel with INT32
     accumulation, FP32 row/column scales, and BF16 output. Untuned supported
