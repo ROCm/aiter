@@ -42,8 +42,9 @@ overflowing; they do not widen what a kernel addresses. The heuristic leaves a
 kid that does not fit out, which makes the shape run on another kid, not on the
 one that was left out.
 
-Local kids (``a4w4/gfx950/256``, plain; the CU128 table is empty, the heuristic
-is calibrated on CU256 only): 100-105 persistent, 110-115 one
+Local kids (``a4w4/gfx950``, plain; enabled on a 256-CU device only,
+``A4W4_PLAIN_CUS``: the heuristic is calibrated there, and a device with another
+CU count gets none of them): 100-105 persistent, 110-115 one
 tile per block, 130 persistent without M/N boundary handling (the pre-compiled
 2x2 pipeline, ``gen_co/gfx950/a4w4``), 500-504 the JIT-built 1x4 small-tile pipeline
 (launch grid (tiles of N, tiles of M, batch * split_k): ceil(M / B_M) <= 65536 and

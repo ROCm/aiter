@@ -1111,10 +1111,10 @@ def a4w4_heuristic_kid(
             f"needs batch * M <= {_SPLITK_REDUCE_ROWS_MAX} (one split-K reduce "
             "block per output row); do not split K"
         )
-    kids = get_registry("a4w4", gfx, cu_num)
+    kids = get_registry("a4w4", gfx, cu_num, enabled_only=True)
     if not kids:
         raise ValueError(
-            f"no OPUS a4w4 kernels are registered for {gfx} with {cu_num} CUs: the "
+            f"no OPUS a4w4 kernels are enabled on {gfx} with {cu_num} CUs: the "
             "family is built and its heuristic calibrated for gfx950 CU256 only"
         )
     # A kid addresses one tile of A / B / C through a 32-bit buffer range.

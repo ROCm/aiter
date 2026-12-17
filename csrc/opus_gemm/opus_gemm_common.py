@@ -4409,13 +4409,28 @@ KERNEL_REGISTRY = {
         "gfx950": {cu: dict(sorted(a8w8_blockscale_mxscale_gemm_bpreshuffle_kernels_list.items())) for cu in (128, 256)},
     },
     "a8w8_blockscale_mxfp8": {"gfx950": {cu: dict(sorted(a8w8_blockscale_mxfp8_kernels_list.items())) for cu in (128, 256)}},
-    # CU256 only: a4w4_heuristic_kid (aiter/ops/opus/policy.py) is calibrated there.
-    # CU128 is a gfx950 build target, so it keeps an (empty) table.
-    "a4w4": {"gfx950": {128: {}, 256: dict(sorted(a4w4_kernels_list.items()))}},
+    # The same kids in both CU tables, as in every family: the CU key names the
+    # table, it does not select kernels. What enables the layout="plain" kids is
+    # A4W4_PLAIN_CUS (below), and it enables them on CU256 only.
+    "a4w4": {"gfx950": {cu: dict(sorted(a4w4_kernels_list.items())) for cu in (128, 256)}},
 }
 
 
 # fmt: on
+
+# CU counts of a gfx950 device on which the a4w4 layout="plain" kids (A4W4_TAGS)
+# are enabled: a4w4_heuristic_kid (aiter/ops/opus/policy.py) is calibrated on
+# CU256 only. The CU tables stay identical, so get_registry lists these kids for
+# every CU count; get_registry(enabled_only=True) and get_kernel_instance leave
+# them out for any other count (a 128-CU chip, a compute partition). So the
+# heuristic selects none of them there, no entry launches one, and codegen emits
+# them for the CU256 target only.
+A4W4_PLAIN_CUS = frozenset({256})
+
+
+def kernel_enabled_on(instance, cu_num: int) -> bool:
+    """Whether a registered kernel is enabled on a device with ``cu_num`` CUs."""
+    return instance.kernel_tag not in A4W4_TAGS or cu_num in A4W4_PLAIN_CUS
 
 
 # Generated names must identify one configuration. Multiple IDs may alias
@@ -4479,13 +4494,26 @@ def _get_registry_records(family: str, gfx: str, cu_num: int) -> dict[int, objec
     return tables[cu_num]
 
 
-def get_registry(family: str, gfx: str, cu_num: int) -> dict[int, object]:
-    """Select available kernels from the family/gfx/CU table."""
+def get_registry(
+    family: str, gfx: str, cu_num: int, *, enabled_only: bool = False
+) -> dict[int, object]:
+    """Select available kernels from the family/gfx/CU table.
+
+    ``enabled_only`` leaves out the kernels that are not enabled on a device with
+    ``cu_num`` CUs (``kernel_enabled_on``). A heuristic selects from that view and
+    codegen emits it; the table itself does not depend on the CU count.
+    """
     family = family.strip().lower()
     gfx = gfx.split(":", 1)[0].strip().lower()
     # Fold strict here too so the a16w16 gfx1250 CO-existence filter below applies.
     gfx = base_gfx_arch(gfx)
     records = _get_registry_records(family, gfx, cu_num)
+    if enabled_only:
+        records = {
+            kid: instance
+            for kid, instance in records.items()
+            if kernel_enabled_on(instance, cu_num)
+        }
     if family == "a16w16" and gfx == "gfx1250":
         return {
             kid: instance
@@ -4846,7 +4874,11 @@ def get_kernel_instance(
         return None
 
     instance = _get_registry_records(family, arch, cu_num).get(kid)
-    if instance is None or instance.kernel_tag not in family_tags:
+    if (
+        instance is None
+        or instance.kernel_tag not in family_tags
+        or not kernel_enabled_on(instance, cu_num)
+    ):
         return None
     instance_arch = (instance.arch_prefix or "gfx950").lower()
     if instance_arch != arch:

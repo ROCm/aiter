@@ -6,6 +6,9 @@ import functools
 import hashlib
 import json
 import os
+import subprocess
+import sys
+import tempfile
 
 import pandas as pd
 import torch
@@ -771,6 +774,162 @@ def _raises(match, fn, *args, **kwargs):
     raise AssertionError(f"expected a ValueError with {match!r}")
 
 
+# CU counts of a gfx950 device other than 256: a 128-CU chip (or a DPX partition of a
+# 256-CU one), a QPX and a CPX partition.
+PLAIN_OTHER_CUS = (128, 64, 32)
+# (M, N, K): the heuristic runs M <= 64 on a small-tile kid and compares the small-tile
+# and the 2x2 .co kids above it.
+PLAIN_ENABLEMENT_SHAPES = [
+    (16, 2048, 4096),
+    (64, 4096, 8192),
+    (1024, 4096, 4096),
+    (4096, 2048, 7168),
+]
+
+
+def _plain_codegen_kids(cu_num):
+    """The a4w4 kids the OPUS codegen (the real gen_instances.py; it needs no GPU)
+    emits for a gfx950 target with ``cu_num`` CUs."""
+    from csrc.opus_gemm import opus_gemm_common as registry
+
+    codegen_dir = os.path.dirname(os.path.abspath(registry.__file__))
+    target = f"gfx950/{cu_num}"
+    # The codegen imports the tree of this registry, not an installed aiter.
+    env = {**os.environ, "GPU_ARCHS": "gfx950"}
+    env["PYTHONPATH"] = os.pathsep.join(
+        filter(
+            None,
+            (os.path.dirname(os.path.dirname(codegen_dir)), env.get("PYTHONPATH")),
+        )
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        done = subprocess.run(
+            [
+                sys.executable,
+                os.path.join(codegen_dir, "gen_instances.py"),
+                "--working_path",
+                tmp,
+                "--targets",
+                target,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert done.returncode == 0, f"OPUS codegen failed for {target}:\n{done.stderr}"
+        with open(os.path.join(tmp, "compiled_kids.json")) as f:
+            keys = [registry.KernelKey.decode(key) for key in json.load(f)]
+    return {key.kid for key in keys if key.family == "a4w4"}
+
+
+def check_plain_cu_enablement():
+    """Where the plain kids are enabled, without a launch and whatever the device:
+    on a 256-CU gfx950 device only (A4W4_PLAIN_CUS). That is a rule on the CU count
+    of the device, applied where a kid is selected (a4w4_heuristic_kid), launched
+    (get_kernel_instance) or emitted (the codegen). It is not a difference between
+    the CU tables of the family, nor in what get_registry returns for them: a
+    registry that serves a CU count without a table (a compute partition) from
+    another table of the family needs both to be the same for every CU count.
+
+    Returns one row per CU count.
+    """
+    from aiter.ops.opus.gemm_op_a4w4 import _a4w4_plan
+    from aiter.ops.opus.policy import a4w4_heuristic_kid
+    from csrc.opus_gemm.opus_gemm_common import (
+        A4W4_TAGS,
+        KERNEL_REGISTRY,
+        get_kernel_instance,
+        get_registry,
+    )
+
+    gfx, family = "gfx950", "a4w4"
+
+    def names(table):
+        return {kid: inst.name for kid, inst in table.items()}
+
+    def plain_kids(table):
+        return {kid for kid, inst in table.items() if inst.kernel_tag in A4W4_TAGS}
+
+    def lookup(cu_num, **kwargs):
+        """get_registry, or None where the registry serves no gfx950 table to a
+        device with ``cu_num`` CUs (it rejects the lookup)."""
+        try:
+            return get_registry(family, gfx, cu_num, **kwargs)
+        except ValueError:
+            return None
+
+    def has_instance(kid, cu_num):
+        try:
+            return (
+                get_kernel_instance(gfx, family, kid, torch.bfloat16, cu_num=cu_num)
+                is not None
+            )
+        except ValueError:
+            return False
+
+    tables = KERNEL_REGISTRY[family][gfx]
+    full = names(tables[256])
+    plain = plain_kids(tables[256])
+    assert plain
+    # The family has the CU tables of every gfx950 family, all with the same kernels:
+    # "CU256 only" is not an empty CU128 table.
+    for other, arches in KERNEL_REGISTRY.items():
+        assert gfx not in arches or sorted(arches[gfx]) == sorted(tables), other
+    for cu_num, table in tables.items():
+        assert names(table) == full, f"the CU{cu_num} table holds other kernels"
+    # The codegen emits the plain kids for the CU256 target only.
+    emitted = {cu_num: _plain_codegen_kids(cu_num) & plain for cu_num in tables}
+    for cu_num, kids in emitted.items():
+        assert kids == (plain if cu_num == 256 else set()), f"gfx950/{cu_num}: {kids}"
+
+    rows = []
+    for cu_num in (256, *PLAIN_OTHER_CUS):
+        on = cu_num == 256
+        # get_registry returns the same kernels for every CU count it serves, a CU
+        # count with a table of its own included: the rule is not a filter in it.
+        table = lookup(cu_num)
+        assert table is not None or cu_num not in tables, cu_num
+        assert table is None or names(table) == full, cu_num
+        enabled = plain_kids(lookup(cu_num, enabled_only=True) or {})
+        assert enabled == (plain if on else set()), (cu_num, enabled)
+        # The heuristic selects a plain kid on CU256, and an explicit kernelId of it
+        # plans there (no split-K, no workspace). Elsewhere it rejects.
+        picks = set()
+        for M, N, K in PLAIN_ENABLEMENT_SHAPES:
+            try:
+                kid = a4w4_heuristic_kid(M, N, K, 1, gfx=gfx, cu_num=cu_num)
+            except ValueError:
+                assert not on, (M, N, K)
+                continue
+            assert on and kid in plain, (cu_num, M, N, K, kid)
+            assert _a4w4_plan(gfx, cu_num, kid, M, N, K, 1, 0) == (1, 0)
+            picks.add(kid)
+        # An explicit kernelId has an instance on CU256 only: no launch plan elsewhere.
+        launchable = {kid for kid in plain if has_instance(kid, cu_num)}
+        assert launchable == (plain if on else set()), (cu_num, launchable)
+        if not on:
+            M, N, K = PLAIN_ENABLEMENT_SHAPES[0]
+            for kid in sorted(plain):
+                _raises("registered OPUS", _a4w4_plan, gfx, cu_num, kid, M, N, K, 1, 0)
+        rows.append(
+            {
+                "device CUs": cu_num,
+                "kids in the table": (
+                    "no table" if table is None else len(plain_kids(table))
+                ),
+                "kids enabled": len(enabled),
+                "heuristic": ", ".join(f"kid {kid}" for kid in sorted(picks))
+                or "rejects",
+                "kids with an instance": len(launchable),
+                "kids emitted by codegen": (
+                    len(emitted[cu_num]) if cu_num in emitted else "-"
+                ),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
 def check_plain_python_contract():
     """What gemm_afp4wfp4_opus, _a4w4_plan and a4w4_heuristic_kid reject or select
     before any launch: illegal shapes, the per-kid limits (one tile over the 2 GiB
@@ -1014,7 +1173,7 @@ def check_plain_python_contract():
     )
     assert torch.equal(ref, out)
 
-    # CU128 keeps an empty table on purpose; the error says so.
+    # The plain kids are enabled on CU256 only; on CU128 the error says so.
     _raises(
         "CU256 only", a4w4_heuristic_kid, 256, 256, 256, 1, gfx="gfx950", cu_num=128
     )
@@ -1292,6 +1451,12 @@ def main():
 
     if get_gfx() == "gfx950":  # the OPUS a4w4 plain family is gfx950-only
         check_plain_co_images()
+        df = check_plain_cu_enablement()
+        aiter.logger.info(
+            "gemm_a4w4 plain kids by the CU count of the device, no launch "
+            "(markdown):\n%s",
+            df.to_markdown(index=False),
+        )
         df = pd.DataFrame([test_gemm_plain_kid(*case) for case in PLAIN_KID_CASES])
         aiter.logger.info(
             "gemm_a4w4 plain kids summary, native: each kid launched and compared "
