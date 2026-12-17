@@ -1272,12 +1272,24 @@ __global__ __launch_bounds__(256, 2) void forward(FusedNormRopeAttnRopeCastArgs 
 {
 #if defined(__gfx950__)
     int w = blockIdx.x, token = w, part = -1, lo = 0, hi = 0;
-    if(w < Base)
+    int tiles = 0;
+    if constexpr(Base == 256)
     {
-        token = interleave_query_48(w, Base);
-        // Keep partial-output addressing out of the first Base workgroups.
-        // T257-264 benefits from overlapping V reads only on longer rows.
-        constexpr auto prefetch = Base == 256 ? VPrefetch::LongRows : VPrefetch::Off;
+        if(w >= Base)
+        {
+            const int tail = (w - Base) / Parts;
+            tiles          = plan[tail];
+            token          = Base + tail;
+            if(!tiles && (w - Base) % Parts)
+                return;
+        }
+    }
+    if(w < Base || (Base == 256 && !tiles))
+    {
+        if(w < Base)
+            token = interleave_query_48(w, Base);
+        // Reuse the whole-query epilogue for unsplit T257-264 tails.
+        constexpr auto prefetch = Base == 256 ? VPrefetch::BeforeLastQK : VPrefetch::Off;
         fp8_qk_decode_64_step<true,
                               fused_kv_layout::strided_fp8_rows,
                               true,
@@ -1298,10 +1310,11 @@ __global__ __launch_bounds__(256, 2) void forward(FusedNormRopeAttnRopeCastArgs 
     }
     else
     {
-        int tail  = (w - Base) / Parts;
-        part      = (w - Base) % Parts;
-        token     = Base + tail;
-        int tiles = plan[tail];
+        int tail = (w - Base) / Parts;
+        part     = (w - Base) % Parts;
+        token    = Base + tail;
+        if constexpr(Base != 256)
+            tiles = plan[tail];
         if(!tiles)
         {
             if(part)
