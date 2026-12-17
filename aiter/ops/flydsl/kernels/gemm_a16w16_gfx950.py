@@ -82,7 +82,6 @@ SLICE_K_ROW_PAD = 4
 GFX950_LDS_BYTES = 163840
 
 
-@functools.cache
 def device_cu_num():
     """CUs of the device (what the tuned tables are keyed on); 256 without one."""
     try:
@@ -1830,14 +1829,22 @@ _PARAM_ITEMS = {}
 
 
 @functools.cache
-def _gemm_a16w16_gfx950_param_for(items):
+def _gemm_a16w16_gfx950_param_for(items, split_k_resident, m_tail):
     # Building the param struct coerces every field through FlyDSL's typing
     # layer, which costs more host time than the launch itself; it depends
     # only on the config and two facts about the grid, so a few structs per
     # config serve every M.
-    param = make_gemm_a16w16_gfx950_param(**dict(items))
-    # Kept alive by this cache, so its id stays its own.
-    _PARAM_ITEMS[id(param)] = items
+    param = make_gemm_a16w16_gfx950_param(
+        **dict(items), split_k_resident=split_k_resident, m_tail=m_tail
+    )
+    # Kept alive by this cache, so its id stays its own. Keyed by the
+    # reduction the facts pick, so that a kernel has one key.
+    _PARAM_ITEMS[id(param)] = (
+        items,
+        param.split_k_shared,
+        param.lds_combine,
+        param.split_k_row_mask,
+    )
     return param
 
 
@@ -1846,13 +1853,12 @@ def make_gemm_a16w16_param_and_validate(m, n, k, kwargs):
     split_k = kwargs.get("split_k", 1)
     block_m = kwargs.get("block_m", 256)
     tiles = -(-m // block_m) * -(-n // kwargs.get("block_n", 256))
-    kwargs = {
-        **kwargs,
-        "split_k_resident": tiles * split_k <= device_cu_num(),
-        "m_tail": m % block_m != 0,
-    }
     try:
-        result = _gemm_a16w16_gfx950_param_for(tuple(sorted(kwargs.items())))
+        result = _gemm_a16w16_gfx950_param_for(
+            tuple(sorted(kwargs.items())),
+            tiles * split_k <= device_cu_num(),
+            m % block_m != 0,
+        )
     except Exception:  # noqa: BLE001 - invalid policies are filtered here
         return None
     if result.bpreshuffle and (n % 16 or k % 32):

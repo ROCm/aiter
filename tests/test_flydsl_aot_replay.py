@@ -606,6 +606,30 @@ def test_gemm_scan_takes_each_tile_count_ragged_at_both_parities_and_full():
     ]
 
 
+def test_gemm_scans_every_tile_count_of_a_gfx950_split_k_hgemm(monkeypatch):
+    from aiter.aot.flydsl import gemm
+    from aiter.ops import gemm_op_common
+
+    monkeypatch.setattr(
+        gemm_op_common, "get_padded_m", lambda m, n, k, gl: _padded_m(m, gl, n)
+    )
+    name = (
+        "flydsl_hgemm_abf16_wbf16_bf16_t48x32x64x6_ks8_w1x2x1_bias0_ktail0_gm0_"
+        "pft_gfx950"
+    )
+    tuned = ((704, *gemm._tiling(name)), (736, *gemm._tiling(name)))
+    job = {"table": "bf16_tuned_gemm", "kernel_name": name, "gfx": "gfx950"}
+    job.update(m=736, n=64, k=7168, tuned=tuned)
+    assert replay._scans(gemm, job)
+    assert not replay._scans(gemm, {**job, "kernel_name": name.replace("ks8", "ks1")})
+    # Its reduction masks the rows past M only where M leaves the last M tile
+    # ragged, so both ends of a range can be ragged around a full M (720).
+    assert {705, 720, 721} <= set(gemm.scan_sizes(job, 705))
+    # The grid size picks the reduction too: every count, ragged and full.
+    sizes = set(gemm.scan_sizes(job, 1))
+    assert all({c * 48 - 47, c * 48} <= sizes for c in range(1, 16))
+
+
 def test_gemm_scan_covers_the_heuristics_where_a_sparse_table_has_no_row(
     monkeypatch,
 ):

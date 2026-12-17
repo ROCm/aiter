@@ -31,7 +31,8 @@ A module provides
   - ``config_env(csv_paths)``: the environment that points the runtime's
     tuned-config lookups at the given tables;
   - ``configure(parser)`` for options of its own, ``SCAN_ARCHS``, the archs
-    whose jobs have their sizes identified, ``scan_sizes(job, low)``, the
+    whose jobs have their sizes identified, ``scans(job)``, whether a job of
+    another arch has them identified too, ``scan_sizes(job, low)``, the
     sizes of a job's range to identify there (default: every one), and
     ``REFUSALS``, the limits the runtime meets at sizes inside a row's range
     (all below).
@@ -47,7 +48,8 @@ nothing compiled), and one size per set of kernels not yet built is replayed
 for real. A runtime whose choices are not monotonic in the size needs that,
 as a gfx1250 GEMM's are: its kernels follow M's tile counts (the heuristics'
 picks, the plain kernel where cluster_m fits to one workgroup), so two sizes
-that request one kernel can bound a size that requests another.
+that request one kernel can bound a size that requests another. A module
+names such jobs of other archs in ``scans``.
 
 Otherwise, where a job's two ends request different FlyDSL kernels, the sizes
 between them are bisected down to every size at which the runtime switches
@@ -501,11 +503,10 @@ def _entries_below(module: Any, job: dict, low: int) -> tuple[list[dict], bool]:
 
     Returns the results of those sizes, and whether the job's own size
     requests an entry."""
-    arch = job_arch(job, _default_arch(module))
     with _entry_identifier(module, job) as identify:
         own = identify(job["m"])
         found: dict = {}
-        if _scans(module, arch):
+        if _scans(module, job):
             for size in _scan_sizes(module, job, low):
                 found.setdefault(identify(size), size)
         else:
@@ -558,16 +559,18 @@ def _unidentified(module: Any, job: dict, size: int, error: tuple) -> dict:
     return result
 
 
-def _scans(module: Any, arch: str) -> bool:
-    return arch in getattr(module, "SCAN_ARCHS", ())
+def _scans(module: Any, job: dict) -> bool:
+    arch = job_arch(job, _default_arch(module))
+    scans = getattr(module, "scans", None)
+    return arch in getattr(module, "SCAN_ARCHS", ()) or bool(scans and scans(job))
 
 
 def _replay_batch(
     module_name: str, jobs: list[dict], kernel_name: str, entries_only: bool = False
 ) -> dict:
     """Replay each job at its size, then the smaller sizes it serves: every
-    one of them identified where the module scans the job's arch
-    (``SCAN_ARCHS``), else the smallest, bisecting between the two where they
+    one of them identified where the module scans the job (``SCAN_ARCHS``,
+    ``scans``), else the smallest, bisecting between the two where they
     request different kernels. With ``entries_only`` those sizes are
     identified by the AOT entries they request and only an entry no size
     built yet is built (:func:`_entries_below`)."""
@@ -593,7 +596,7 @@ def _replay_batch(
             # requests no FlyDSL kernel only if it names no entry either.
             result["unreached"] = not reached and not high
             continue
-        if _scans(module, job_arch(job, _default_arch(module))):
+        if _scans(module, job):
             probes += _scan(module, job, low_m, high)
             continue
         low_result, low = replay_job(module, {**job, "m": low_m}, probe=True)
@@ -737,7 +740,8 @@ def replay_arch(
             print(f"  [UNREACHED] {count} x handed to: {reason}", flush=True)
     probes_failed = sum(1 for r in probes if r["compile_time"] is None)
     if probes:
-        tag = "SCAN" if _scans(module, arch) else "BISECT"
+        scanned = {_scans(module, job) for job in jobs}
+        tag = "/".join(("BISECT", "SCAN")[s] for s in sorted(scanned))
         print(
             f"  [{tag}] {len(probes)} sizes inside rows' ranges, "
             f"{probes_failed} failed",

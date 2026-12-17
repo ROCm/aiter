@@ -26,7 +26,9 @@ where the runtime's choice can change (:func:`scan_sizes`: tile-count edges,
 padded-M lookup pieces, the heuristics' size classes), and one M per set of
 kernels they request is replayed (``SCAN_ARCHS``, ``replay.py``): bisecting
 between the two ends would not do there, as the choices are not monotonic in
-M. Rows of other archs
+M. So are gfx950's split-K HGEMM rows (:func:`scans`), at every M-tile count:
+their reduction skips the rows past M only where M leaves its last M tile
+ragged, and is shared only where the grid fits on the CUs. Other rows
 are replayed at the smallest M they serve and bisected between the two ends
 where they request different kernels. Either way that also reaches the FlyDSL
 heuristic kernels the runtime falls back to below a shape's smallest tuned M.
@@ -596,6 +598,10 @@ def replays_row(table: Table, flydsl: bool) -> bool:
 
 # tile_m and cluster_m of a kernelName, as the gfx1250 name parsers read them.
 _TILING = re.compile(r"_t(\d+)x\d+x\d+_.*_cm(\d+)_cn")
+# tile_m and split_k of a gfx950 full-tile HGEMM kernelName.
+_HGEMM_TILING = re.compile(
+    r"^flydsl_hgemm_.*_t(\d+)x\d+x\d+x\d+_ks(\d+)_.*_pft_gfx950$"
+)
 # The untuned-shape heuristics' tile_m range, and the M tiles a tile below the
 # largest may span (_MAX_M_BLOCKS of the gfx1250 WMMA tuning lists).
 _HEURISTIC_TILE_M = (16, 256)
@@ -603,9 +609,20 @@ _HEURISTIC_MAX_M_TILES = 32
 
 
 def _tiling(kernel_name: str) -> tuple[int, int]:
-    """(tile_m, cluster_m) of a kernelName, (0, 0) for one without them."""
+    """(tile_m, cluster_m) of a kernelName, (0, 0) for one without them. A
+    gfx950 split-K HGEMM's cluster_m is 0: each of its M-tile counts may
+    request other kernels (:func:`scans`)."""
     match = _TILING.search(kernel_name)
-    return (int(match[1]), int(match[2])) if match else (0, 0)
+    if match:
+        return int(match[1]), int(match[2])
+    match = _HGEMM_TILING.search(kernel_name)
+    return (int(match[1]), 0) if match and int(match[2]) > 1 else (0, 0)
+
+
+def scans(job: dict) -> bool:
+    """Whether a row is scanned on an arch outside ``SCAN_ARCHS`` too: a gfx950
+    split-K HGEMM's, whose kernels follow M's tile counts (``replay.py``)."""
+    return _tiling(job["kernel_name"])[0] > 0
 
 
 def scan_sizes(job: dict, low: int) -> list[int]:
@@ -630,7 +647,7 @@ def scan_sizes(job: dict, low: int) -> list[int]:
         ]
         for tile_m, cluster_m in {_tiling(job["kernel_name"]), *hits}:
             if tile_m:
-                window = math.lcm(*range(1, cluster_m + 1))
+                window = math.lcm(*range(1, cluster_m + 1)) if cluster_m else end
                 sizes |= _tile_sizes(start, end, tile_m, window)
         # The heuristics pick where no row is found, or a found row may not launch.
         if not hits or _TABLES[job["table"]].all_rows:
