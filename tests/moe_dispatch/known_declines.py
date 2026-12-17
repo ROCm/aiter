@@ -55,6 +55,23 @@ def _no_1stage_kernel_for(problem):
     )
 
 
+def _silu_clamp(problem):
+    return (
+        problem.activation.kind == "silu"
+        and problem.activation.swiglu_limit is not None
+    )
+
+
+def _clamp_ck_skips(problem):
+    """A clamp CK stage 1 does not apply to bf16: SiLU, or Swiglu other than 7.0."""
+    from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT
+
+    clamp = problem.activation.swiglu_limit
+    if problem.activation.kind == "swiglu":
+        return clamp != SWIGLU_DEFAULT_LIMIT
+    return _silu_clamp(problem)
+
+
 def _interleaved(problem):
     from aiter.ops.flydsl.moe_common import GateMode
 
@@ -184,12 +201,35 @@ KNOWN = (
         "kept gap: v2 has no host sort into an empty buffer and reduce into the output",
     ),
     Known(
-        "1-stage plan with a finite SiLU limit (5.100)",
-        _MXFP4_PATHS,
-        r"^1-stage plan with a SiLU limit \(legacy raises\)$",
-        lambda p: True,
-        "legacy `_fused_moe_impl` raises when it runs the plan, after the dispatch the "
-        "differential records",
+        "a bf16 clamp off CK and the untuned FlyDSL kernels (5.157)",
+        frozenset({"a16w16"}),
+        r"^ranking a16w16\[otherwise\]: flydsl\.gemm1, flydsl\.gemm2: no default params",
+        _clamp_ck_skips,
+        "CK stage 1 applies no bf16 SiLU clamp and Swiglu at 7.0 only; the untuned "
+        "FlyDSL kernels that apply the others need bf16 in and out, model_dim and "
+        "inter_dim multiples of 128, no bias, padding or doweight_stage1; legacy runs "
+        "CK there, which raises for a SiLU clamp and runs a Swiglu one at 7.0 (a "
+        "legacy bug)",
+    ),
+    Known(
+        "a SiLU clamp CK stage 1 cannot apply (5.157)",
+        frozenset({"a8w8_pt", "a8w8_ptok", "a8w8_blockscale"}),
+        r": ck\.gemm1: no default params",
+        _silu_clamp,
+        "the clamped CK SiLU instances need inter_dim % 128 == 0; legacy runs the "
+        "gfx942 FlyDSL whole graph there by default, which the ranking cannot pick "
+        "(whole-graph plans run from tuned rows only), and raises elsewhere",
+    ),
+    Known(
+        "an MXFP4/MXFP8 SiLU clamp off the FlyDSL layouts (5.157)",
+        frozenset({"a4w4", "a8w4", "mxfp8"}),
+        r"^ranking (a4w4|a8w4|mxfp8)\[[^]]*\]: flydsl\.gemm1, flydsl\.gemm2: no default "
+        r"params",
+        _silu_clamp,
+        "CK and CK-Tile apply no per_1x32 SiLU clamp; the FlyDSL kernels that do need "
+        "preshuffled weights, no doweight_stage1, and for fp8 activations gate/up "
+        "interleaved or w1 tagged separated (`mxfp4.flydsl_mxfp4_runs`); legacy runs CK "
+        "or CK-Tile there, which raise at execution",
     ),
     Known(
         "a16w4 interleaved gate/up on FlyDSL rows (5.8)",
@@ -198,6 +238,15 @@ KNOWN = (
         _interleaved,
         "legacy runs separated-layout fp4 FlyDSL kernels on interleaved weights (a "
         "legacy bug); the FlyDSL segments decline the interleaved gate mode",
+    ),
+    Known(
+        "a4w4 interleaved gate/up off MXMOE (5.8)",
+        frozenset({"a4w4"}),
+        rf"({_NO_PLAN_OR_ROW}|^no segment runs 1-stage |^ranking a4w4_interleave\[)",
+        _interleaved,
+        "legacy runs kernels without a gate mode (separated FlyDSL, CK, 1-stage ASM) "
+        "on interleaved weights, or CK-Tile, which raises (a legacy bug); only the "
+        "MXMOE segments take the interleaved gate mode",
     ),
     Known(
         "per_1x32 calls with activation scales or num_local_tokens (5.103)",
