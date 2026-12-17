@@ -3949,36 +3949,47 @@ def test_the_shipped_swiglu_limit_rows_run_as_legacy_runs_them():
     from aiter.moev2.migration import a8w8_blockscale, a8w8_ptok
 
     owners = {QuantType.per_Token: a8w8_ptok, QuantType.per_1x128: a8w8_blockscale}
+    archs = ("gfx942", "gfx950")
     checked = collections.Counter()
-    with arch_sim.simulated_arch("gfx942") as (gfx, cu_num):
-        frame = pd.read_csv(AITER_CONFIGS.AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE)
-        frame = frame[~frame["_tag"].str.endswith(tuned.FLYDSL_FALLBACK_TAG)]
-        assert set(zip(frame["gfx"], frame["cu_num"])) == {(gfx, cu_num)}
-        for _, row in frame.iterrows():
-            limit = float(row["_tag"].removeprefix("swiglu_limit="))
-            combo = keys._row_combo(row, dtypes.fp8)
-            for variant, extra in itertools.product(
-                keys.TUNED_VARIANTS, ({}, {"has_num_local_tokens": True})
-            ):
-                extra = {"swiglu_limit": limit, **extra}
-                key = keys._make_key(
-                    "tuned", variant, keys._row_shape(row), combo, extra
-                )
-                args, kwargs = key.args, key.call_kwargs()
-                legacy.get_2stage_cfgs.cache_clear()
-                if not checked:
-                    # Legacy logs its first read of the table.
-                    _outcome(legacy.get_2stage_cfgs.__wrapped__, *args, **kwargs)
-                want, want_logs = _outcome(
-                    legacy.get_2stage_cfgs.__wrapped__, *args, **kwargs
-                )
-                path = owners[combo[4]].LOCAL
-                out, logs = _outcome(path.dispatch_record, args, kwargs)
-                assert (out, logs) == (as_v2_record(want), want_logs), key.label()
-                checked[str(combo[4]), "error" in out] += 1
+
+    def check(arch):
+        with arch_sim.simulated_arch(arch) as (gfx, cu_num):
+            frame = pd.read_csv(AITER_CONFIGS.AITER_CONFIG_FMOE_SWIGLU_LIMIT_FILE)
+            frame = frame[~frame["_tag"].str.endswith(tuned.FLYDSL_FALLBACK_TAG)]
+            tables = set(zip(frame["gfx"], frame["cu_num"]))
+            assert tables == {arch_sim.ARCHS[a] for a in archs}
+            frame = frame[(frame["gfx"] == gfx) & (frame["cu_num"] == cu_num)]
+            first_read = True
+            for _, row in frame.iterrows():
+                limit = float(row["_tag"].removeprefix("swiglu_limit="))
+                combo = keys._row_combo(row, dtypes.fp8)
+                for variant, extra in itertools.product(
+                    keys.TUNED_VARIANTS, ({}, {"has_num_local_tokens": True})
+                ):
+                    extra = {"swiglu_limit": limit, **extra}
+                    key = keys._make_key(
+                        "tuned", variant, keys._row_shape(row), combo, extra
+                    )
+                    args, kwargs = key.args, key.call_kwargs()
+                    legacy.get_2stage_cfgs.cache_clear()
+                    if first_read:
+                        # Legacy logs its first read of the table.
+                        _outcome(legacy.get_2stage_cfgs.__wrapped__, *args, **kwargs)
+                        first_read = False
+                    want, want_logs = _outcome(
+                        legacy.get_2stage_cfgs.__wrapped__, *args, **kwargs
+                    )
+                    path = owners[combo[4]].LOCAL
+                    out, logs = _outcome(path.dispatch_record, args, kwargs)
+                    assert (out, logs) == (as_v2_record(want), want_logs), key.label()
+                    checked[gfx, str(combo[4]), "error" in out] += 1
+
+    for arch in archs:
+        check(arch)
     assert checked == {
-        ("QuantType.per_1x128", False): 96,
-        ("QuantType.per_Token", False): 90,
+        ("gfx942", "QuantType.per_1x128", False): 96,
+        ("gfx942", "QuantType.per_Token", False): 90,
+        ("gfx950", "QuantType.per_1x128", False): 312,
     }
 
 
