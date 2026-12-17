@@ -81,6 +81,8 @@ def _launch_a16w16_backend(
     workspace: torch.Tensor | None,
     kid: int,
     split_k: int,
+    *,
+    eager_launcher=None,
 ) -> None:
     if (
         torch.compiler.is_compiling()
@@ -97,16 +99,14 @@ def _launch_a16w16_backend(
             split_k,
         )
         return
-    with torch.cuda.device(XQ.device):
-        _opus_gemm_a16w16_launch_raw(
-            XQ,
-            WQ,
-            Y,
-            bias,
-            workspace,
-            kid,
-            split_k,
-        )
+    launcher = (
+        _opus_gemm_a16w16_launch_raw if eager_launcher is None else eager_launcher
+    )
+    if XQ.device.index == torch.cuda.current_device():
+        launcher(XQ, WQ, Y, bias, workspace, kid, split_k)
+    else:
+        with torch.cuda.device(XQ.device):
+            launcher(XQ, WQ, Y, bias, workspace, kid, split_k)
 
 
 def _check_a16w16_launch_layout(
@@ -267,27 +267,16 @@ def _launch_a16w16_gemm_resolved(
             device=XQ.device,
         )
     )
-    XQ3 = XQ.unsqueeze(0)
-    WQ3 = WQ.unsqueeze(0)
-    Y3 = Y.unsqueeze(0)
-    if (
-        torch.compiler.is_compiling()
-        or XQ.is_meta
-        or getattr(XQ, "fake_mode", None) is not None
-    ):
-        _opus_gemm_a16w16_launch_raw(
-            XQ3, WQ3, Y3, bias, workspace, plan.resolved_kid, plan.abi_split_k
-        )
-        return Y
-    if XQ.device.index == torch.cuda.current_device():
-        _opus_gemm_a16w16_launch_direct(
-            XQ3, WQ3, Y3, bias, workspace, plan.resolved_kid, plan.abi_split_k
-        )
-    else:
-        with torch.cuda.device(XQ.device):
-            _opus_gemm_a16w16_launch_direct(
-                XQ3, WQ3, Y3, bias, workspace, plan.resolved_kid, plan.abi_split_k
-            )
+    _launch_a16w16_backend(
+        XQ.unsqueeze(0),
+        WQ.unsqueeze(0),
+        Y.unsqueeze(0),
+        bias,
+        workspace,
+        plan.resolved_kid,
+        plan.abi_split_k,
+        eager_launcher=_opus_gemm_a16w16_launch_direct,
+    )
     return Y
 
 
