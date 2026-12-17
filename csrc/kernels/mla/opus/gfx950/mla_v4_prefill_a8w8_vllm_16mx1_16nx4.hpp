@@ -662,10 +662,12 @@ __global__ __launch_bounds__(Traits::BLOCK_SIZE, 2) void opus_mla_v4_prefill_a8w
     const int sink_head_idx = h_block_start + lane_id % T::W_M;
     const bool has_sink = kargs.attn_sink_ptr != nullptr;
     auto g_attn_sink = make_gmem(reinterpret_cast<const D_ACC*>(kargs.attn_sink_ptr), has_sink ? kargs.H * sizeof(D_ACC) : 0);
-    D_ACC sink_log2 = has_sink ? load(g_attn_sink, sink_head_idx)[0] * LOG2_E : -opus::numeric_limits<D_ACC>::infinity();
+    // No sink: keep every softmax-finalization operand finite. A literal -inf through max/exp2 is undefined under
+    // -ffast-math (module_mla_prefill_opus is built with it) and the folded result zeroed the whole output tile.
+    D_ACC sink_log2 = has_sink ? load(g_attn_sink, sink_head_idx)[0] * LOG2_E : m_row;
     D_ACC m_final = max(m_row, sink_log2);
     D_ACC alpha = __builtin_amdgcn_exp2f(m_row - m_final);
-    D_ACC l_final = l_row * alpha + __builtin_amdgcn_exp2f(sink_log2 - m_final);
+    D_ACC l_final = l_row * alpha + (has_sink ? __builtin_amdgcn_exp2f(sink_log2 - m_final) : D_ACC(0.0f));
     D_ACC o_scale = (l_final > D_ACC(0.0f)) ? (alpha / l_final) : D_ACC(0.0f);
     scale_output_tile<T>(v_o, o_scale);
 

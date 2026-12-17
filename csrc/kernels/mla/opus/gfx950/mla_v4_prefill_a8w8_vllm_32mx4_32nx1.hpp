@@ -809,10 +809,11 @@ __device__ inline void opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1_fwd(typename Tr
     // store writes whole 128 B rows of 8 heads.
     const bool has_sink = kargs.attn_sink_ptr != nullptr;
     auto g_attn_sink = make_gmem(reinterpret_cast<const D_ACC*>(kargs.attn_sink_ptr), has_sink ? kargs.H * sizeof(D_ACC) : 0);
-    const D_ACC sink_log2 = has_sink ? load(g_attn_sink, h_block_start + head_rel)[0] * LOG2_E : -numeric_limits<D_ACC>::infinity();
+    // No sink: keep every softmax-finalization operand finite (see the 16mx1 kernel; this .co is also built with -ffast-math).
+    const D_ACC sink_log2 = has_sink ? load(g_attn_sink, h_block_start + head_rel)[0] * LOG2_E : m_row;
     const D_ACC m_final = max(m_row, sink_log2);
     const D_ACC alpha   = __builtin_amdgcn_exp2f(m_row - m_final);
-    const D_ACC l_final = l_row * alpha + __builtin_amdgcn_exp2f(sink_log2 - m_final);
+    const D_ACC l_final = l_row * alpha + (has_sink ? __builtin_amdgcn_exp2f(sink_log2 - m_final) : D_ACC(0.0f));
     const D_ACC o_scale = (l_final > D_ACC(0.0f)) ? (alpha / l_final) : D_ACC(0.0f);
     lds_store(xsm, X_OSC + warp_id * T::WARP_SIZE * 4 + lane_id * 4, o_scale);
     s_waitcnt_lgkmcnt(0_I);

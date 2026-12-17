@@ -2,7 +2,7 @@
   "code_object": "hsa/gfx950/mla_opus/opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1.co",
   "arch": "gfx950",
   "bytes": 59984,
-  "sha256": "b61823c2651e2957ed9a47ca8600a9ab090e526b0014e3b9875c245b8f9238ab",
+  "sha256": "5b07a1596ef396d11e19c19eb2f7a2fbe60b7754501a1a1b36e3ec3e60151e03",
   "build_command": "LLVM_BIN=/scratch/users/avirgoel/llvm-reg-pin/build/bin ARCH=gfx950 bash csrc/kernels/mla/opus/build_co.sh mla_v4_prefill_a8w8_vllm_32mx4_32nx1",
   "compiler": {
     "clang": "clang version 24.0.0git (https://github.com/yuyzhang512/llvm-project 583640bc544035fcc87177fee0410e0d87693919)",
@@ -42,13 +42,13 @@
     "csrc/kernels/mla/opus/mla_prefill_kargs.h": "96c9f78f7d818e3ad19da69cd1e4a176e53accea6fe3e07b134eb17edd210fd7",
     "csrc/kernels/mla/opus/mla_prefill_split.h": "f23462e827a3dff4c63c76d9e620857244d686b1909e548be1b44c9113ac7adf",
     "csrc/kernels/mla/opus/gfx950/mla_v4_prefill_traits.h": "0005805d98d276d7281798a7fe2d175aa3c99b228aefb95961404c17939684dd",
-    "csrc/kernels/mla/opus/gfx950/mla_v4_prefill_a8w8_vllm_32mx4_32nx1.hpp": "38074ef724c252bfaaa5882667aebc521489ff3f13dbf8b224e41bc485c72494",
+    "csrc/kernels/mla/opus/gfx950/mla_v4_prefill_a8w8_vllm_32mx4_32nx1.hpp": "19e6ed34621dbbadd7b1f4e3e2475b9bcf8757c26c97446e3c3fafd5f072afcd",
     "csrc/kernels/mla/opus/gfx950/mla_v4_prefill_a8w8_vllm_32mx4_32nx1.cu": "450ba03423e999cdd0b0e76c2fd48ad1f4f1a30f119a20851c0d3b285ae14624"
   },
   "elf_sections": {
     ".text": {
       "bytes": 51200,
-      "sha256": "cca483fd2bef078a15803d8709054b233a0af2f9dfea999839ef2e71e09036e9"
+      "sha256": "8d9d95951448466468b22994972bbb9c9ee99f5e6408bb7175d42a6c738902e3"
     },
     ".rodata": {
       "bytes": 128,
@@ -82,9 +82,10 @@
     }
   },
   "gpu_evidence_equivalence": {
-    "evidence_co_sha256": "48dbef95d3598db65db121d6d676321e7f754af00338719afe69618f8b7794bd",
-    "outer_byte_identical": false,
-    "text_rodata_note_byte_identical": true,
-    "reason": "Sole difference (37 bytes of 59,984) is the path-derived HIP compilation-unit identifier symbol __hip_cuid_58f1179a7daa80fb vs __hip_cuid_bd8ee42bf1719be0 in .dynstr/.strtab/.gnu.hash/.symtab; .text, .rodata, .note, and full disassembly are bit-identical."
+    "superseded_co_sha256": "b61823c2651e2957ed9a47ca8600a9ab090e526b0014e3b9875c245b8f9238ab",
+    "earlier_gpu_evidence_co_sha256": "48dbef95d3598db65db121d6d676321e7f754af00338719afe69618f8b7794bd",
+    "text_changed": true,
+    "rodata_note_byte_identical_to_superseded": true,
+    "reason": "Only the no-sink softmax finalization changed (finite sink_log2 = m_row and an explicit 0 sink term instead of -inf through max/exp2 under -ffast-math). Same size (59,984 B), same VGPR/AGPR/SGPR/LDS/scratch/occupancy; .text differs, .rodata and .note are byte-identical to the superseded build. GPU verification of this exact .co: see the pkgverify-fix1 evidence."
   }
 }
