@@ -12,6 +12,7 @@ from dataclasses import replace
 
 import pandas as pd
 import torch
+import torch.nn.functional as F
 
 import aiter
 from aiter import dtypes, presorted_moe
@@ -151,6 +152,71 @@ def _record_fmoe_g1u1_launches(launches):
 _BLOCK_SCALE_QUANTS = (aiter.QuantType.per_128x128, aiter.QuantType.per_1x128)
 
 
+# Per-element bound for the gfx950 MXFP4 fused-MoE rows whose output columns
+# were wrong in #9252: |ref|/128 + 0.15*S + |q-ref| on the exact fp64 layer,
+# its product error scale S, and the layer at production's quantization points q.
+_MXFP4_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+_MXFP4_VALUES = _MXFP4_E2M1 + tuple(-v for v in _MXFP4_E2M1)
+
+
+def _mxfp4_round(x):
+    """Round [..., C] fp32 to MXFP4 (RCEIL scale, nearest e2m1), as production does."""
+    shape = x.shape
+    blocks = x.float().reshape(-1, shape[-1] // 32, 32)
+    ratio = (blocks.abs().amax(-1) / 6.0).clamp_min(2.0**-126)
+    mantissa, exponent = torch.frexp(ratio)
+    exponent = exponent - (mantissa == 0.5).to(exponent.dtype)
+    scale = torch.exp2(exponent.float())[..., None]
+    scaled = (blocks / scale).clamp(-6.0, 6.0)
+    pos = torch.tensor(_MXFP4_E2M1, dtype=torch.float32, device=x.device)
+    mids = (pos[1:] + pos[:-1]) / 2
+    mag = scaled.abs()
+    index = torch.bucketize(mag, mids)
+    tie = (index < 7) & (mag == mids[index.clamp(max=6)])
+    index = torch.where(tie & (index % 2 == 1), index + 1, index)
+    code = index + 8 * torch.signbit(scaled).long()
+    table = torch.tensor(_MXFP4_VALUES, dtype=torch.float64, device=x.device)
+    return (table[code] * scale.double()).reshape(shape)
+
+
+def _mxfp4_weight(w, scale, expert, rows, cols):
+    """One expert's MXFP4 weight [rows, cols] as fp64."""
+    values = fp4_utils.mxfp4_to_f32(w[expert].contiguous()).view(rows, cols // 32, 32)
+    scale = scale.view(-1, rows, cols // 32)[expert]
+    scales = fp4_utils.e8m0_to_f32(scale.contiguous())
+    return (values.double() * scales.double()[..., None]).view(rows, cols)
+
+
+def _mxfp4_layer_bound(x, w1q, w2q, w1s, w2s, topk_w, topk_ids, model_dim, inter_dim):
+    """Exact fp64 layer, its product error scale S, and the layer at production's MXFP4 points."""
+    xd = x.double()
+    xq = _mxfp4_round(x)
+    out = torch.zeros((x.shape[0], model_dim), dtype=torch.float64, device=x.device)
+    square = torch.zeros_like(out)
+    quant = torch.zeros_like(out)
+    for expert in torch.unique(topk_ids).tolist():
+        token, slot = torch.where(topk_ids == expert)
+        route = topk_w[token, slot].double()[:, None]
+        w1 = _mxfp4_weight(w1q, w1s, expert, 2 * inter_dim, model_dim)
+        y = xd[token] @ w1.T
+        gate, up = y[:, :inter_dim], y[:, inter_dim:]
+        h = F.silu(gate) * up
+        w2 = _mxfp4_weight(w2q, w2s, expert, model_dim, inter_dim)
+        out.index_add_(0, token, route * (h @ w2.T))
+        rms = ((xd[token] * xd[token]) @ (w1 * w1).T).sqrt()
+        sig = torch.sigmoid(gate)
+        dg = (sig * (1 + gate * (1 - sig)) * up).abs()
+        du = F.silu(gate).abs()
+        sigma = (dg * rms[:, :inter_dim]) ** 2 + (du * rms[:, inter_dim:]) ** 2
+        square.index_add_(0, token, route**2 * ((h * h + sigma) @ (w2 * w2).T))
+        yq = xq[token] @ w1.T
+        hq = _mxfp4_round(F.silu(yq[:, :inter_dim]) * yq[:, inter_dim:])
+        quant.index_add_(0, token, route * (hq @ w2.T))
+    tiny = torch.finfo(torch.bfloat16).tiny * torch.finfo(torch.bfloat16).eps
+    bound = out.abs() / 128.0 + 0.15 * square.sqrt() + (quant - out).abs() + tiny
+    return out, bound
+
+
 @benchmark()
 def test_fmoe(
     dtype,
@@ -182,9 +248,14 @@ def test_fmoe(
     expected_kernel1: str | None = None,
     static_a1_scale: torch.Tensor | None = None,
     static_a2_scale: torch.Tensor | None = None,
+    per_element: bool = False,
+    seed: int | None = None,
+    routing_bias: float = 0.0,
 ):
     if get_gfx() not in ["gfx950"] and qType in [aiter.QuantType.per_1x32]:
         return
+    if seed is not None:
+        torch.manual_seed(seed)
     if actType == aiter.ActivationType.Situv2:
         beta = DEFAULT_SITUV2_BETA if beta is None else float(beta)
         linear_beta = (
@@ -244,6 +315,8 @@ def test_fmoe(
             end_col = start_col + topk
     else:
         score = torch.randn((token, E), dtype=dtype)
+    if routing_bias:
+        score[:, :topk] += routing_bias
 
     topk_weights, topk_ids = fused_topk(input, score, topk, True)
 
@@ -683,6 +756,29 @@ def test_fmoe(
             num_warmup=2,
             **_fused_moe_kwargs,
         )
+    if per_element:
+        ref64, bound64 = _mxfp4_layer_bound(
+            input,
+            w1_qt,
+            w2_qt,
+            w1_scale,
+            w2_scale,
+            topk_weights,
+            topk_ids,
+            model_dim,
+            inter_dim,
+        )
+        ratio = (out2_ck.double() - ref64).abs() / bound64
+        worst = int(ratio.argmax())
+        max_ratio = float(ratio.max())
+        n_over = int((ratio > 1).sum())
+        assert n_over == 0, (
+            f"per-element bound failed: token={token} model_dim={model_dim} "
+            f"inter_dim={inter_dim} E={E} topk={topk} max |err|/bound="
+            f"{max_ratio:.3f}, {n_over} over, worst token/col="
+            f"{worst // model_dim}/{worst % model_dim}"
+        )
+
     if expected_kernel1 is not None:
         launched = sorted(set(fmoe_launches))
         assert launched == [
@@ -1080,6 +1176,25 @@ def _iter_padded_flat_cases(row, kwargs, kernel_name1, seen_stored_rows):
         }
 
 
+# The gfx950 MXFP4 rows that #9252 showed can select kernels with fixed wrong
+# output columns. Each case runs at a partial M inside the row's bucket (the
+# bucket itself can pass) and checks every output element against the fp64 bound.
+_MXFP4_PER_ELEMENT_CASES = {
+    (8, 8192, 256, 512, 10): (6, 1, 0.0),
+    (16, 8192, 256, 512, 10): (12, 2, 0.0),
+    (32, 8192, 256, 512, 10): (24, 3, 10.0),
+    (64, 8192, 256, 512, 10): (48, 4, 0.0),
+    (8, 8192, 256, 513, 11): (6, 5, 0.0),
+    (16, 8192, 256, 513, 11): (12, 6, 0.0),
+    (32, 8192, 256, 513, 11): (24, 7, 10.0),
+    (64, 8192, 256, 513, 11): (48, 8, 0.0),
+    (4, 4096, 512, 513, 11): (3, 9, 0.0),
+    (16, 4096, 512, 513, 11): (12, 10, 0.0),
+    (8, 4096, 256, 513, 11): (6, 11, 0.0),
+    (64, 4096, 512, 256, 1): (48, 12, 0.0),
+}
+
+
 def _iter_csv_cases():
     """Yield FlyDSL/Opus and SwiGLU OAI asm FLAT cases from every selected model CSV."""
     cu = get_cu_num()
@@ -1232,6 +1347,24 @@ def _iter_csv_cases():
             row, kwargs, kernel_name1, seen_stored_rows
         ):
             yield padded_kwargs, extras
+        bound_case = _MXFP4_PER_ELEMENT_CASES.get(
+            (
+                kwargs["token"],
+                kwargs["model_dim"],
+                kwargs["inter_dim"],
+                kwargs["E"],
+                kwargs["topk"],
+            )
+        )
+        if bound_case is not None:
+            token, seed, routing_bias = bound_case
+            yield {
+                **kwargs,
+                "token": token,
+                "per_element": True,
+                "seed": seed,
+                "routing_bias": routing_bias,
+            }, extras
 
 
 def _csv_case_kernels(kwargs, extras):
@@ -1290,7 +1423,13 @@ def _iter_kernel_cover_cases(cases):
     validated = unvalidated = dropped = 0
     for kwargs, extras in cases:
         kernels = _csv_case_kernels(kwargs, extras)
-        if kernels and kernels <= _csv_validated_kernels:
+        # A per-element case re-runs its row's kernels on purpose: it checks the
+        # values the row's ratio/cosine gates can pass.
+        if (
+            kernels
+            and kernels <= _csv_validated_kernels
+            and not kwargs.get("per_element")
+        ):
             dropped += 1
             continue
         yield kwargs, extras
