@@ -8,7 +8,7 @@ from types import ModuleType
 
 # Before FlyDSL and any kernel is imported: what each source held when this
 # process imported it, for the AOT cache to build an entry from it.
-from .source_snapshot import install as _record_sources
+from aiter.aot.flydsl.source_snapshot import install as _record_sources
 
 _record_sources()
 
@@ -385,8 +385,14 @@ __all__ = [
     "sparse_pa_nvfp4_prefill",
 ]
 
-_fused_moe_impl_path = "aiter.ops.flydsl.fused_moe_gfx942:run_flydsl_moe_gfx942_impl"
-register_fused_moe_impl("flydsl_gfx942", _fused_moe_impl_path)
+register_fused_moe_impl(
+    "flydsl_gfx942",
+    "aiter.ops.flydsl.fused_moe_gfx942:run_flydsl_moe_gfx942_impl",
+)
+register_fused_moe_impl(
+    "flydsl_gfx942_fp8_blockscale",
+    "aiter.ops.flydsl.fused_moe_fp8_blockscale_gfx942:run_flydsl_moe_fp8_blockscale_gfx942_impl",
+)
 
 
 def __getattr__(name: str):

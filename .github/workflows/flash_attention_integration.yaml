@@ -44,13 +44,11 @@ on:
       - '.github/workflows/flash_attention_integration.yaml'
       - '.github/scripts/flash_attention/**'
       - '.github/workflows/ci-config.yaml'
-  pull_request_review:
-    types: [submitted]
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'pull_request_review' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   # Keep on upstream (Dao-AILab) main; do not re-point at a personal fork/branch.
@@ -60,9 +58,12 @@ env:
   DOCKER_PULL_MAX_ATTEMPTS: "3"
   DOCKER_PULL_RETRY_DELAY_SECONDS: "10"
 
+permissions:
+  contents: read
+
 jobs:
   ci-gate:
-    uses: ./.github/workflows/heavy-ci-gate.yaml
+    uses: ./.github/workflows/heavy-ci-gate.yaml # zizmor: ignore[self-repository]
     permissions:
       contents: read
       pull-requests: read
@@ -85,6 +86,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
@@ -114,12 +116,12 @@ jobs:
               - 'csrc/py_itfs_ck/attention_kernels.cu'
       - name: Compute job gates
         id: gate
+        env:
+          CK: ${{ steps.filter.outputs.ck }}
+          DISPATCH: ${{ github.event_name == 'workflow_dispatch' }}
+          SHARED: ${{ steps.filter.outputs.shared }}
+          TRITON: ${{ steps.filter.outputs.triton }}
         run: |
-          SHARED="${{ steps.filter.outputs.shared }}"
-          TRITON="${{ steps.filter.outputs.triton }}"
-          CK="${{ steps.filter.outputs.ck }}"
-          DISPATCH="${{ github.event_name == 'workflow_dispatch' }}"
-
           if [ "$TRITON" = "true" ] || [ "$SHARED" = "true" ] || [ "$DISPATCH" = "true" ]; then
             echo "run_triton=true" >> "$GITHUB_OUTPUT"
           fi
@@ -133,7 +135,7 @@ jobs:
       (needs.prechecks.outputs.run_triton == 'true' ||
       needs.prechecks.outputs.run_ck == 'true')
     needs: [ci-gate, prechecks]
-    uses: ./.github/workflows/ci-config.yaml
+    uses: ./.github/workflows/ci-config.yaml # zizmor: ignore[self-repository]
 
   check-signal:
     if: >-
@@ -142,10 +144,14 @@ jobs:
       needs.prechecks.outputs.run_ck == 'true')
     needs: [ci-gate, prechecks]
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
 
@@ -180,14 +186,15 @@ jobs:
       - name: Checkout aiter repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
 
       - name: Docker login
         if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork }}
         env:
-          DOCKER_USERNAME: ${{ secrets[needs.ci_config.outputs.docker_username_secret] }}
-          DOCKER_PASSWORD: ${{ secrets[needs.ci_config.outputs.docker_password_secret] }}
+          DOCKER_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKERHUB_PASSWORD }}
         run: |
           for attempt in 1 2 3; do
             if echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin; then
@@ -203,15 +210,22 @@ jobs:
           exit 0
 
       - name: Pull base image
-        run: bash .github/scripts/docker_pull_with_retry.sh "${{ env.BASE_IMAGE }}"
+        env:
+          BASE_IMAGE: ${{ env.BASE_IMAGE }}
+        run: bash .github/scripts/docker_pull_with_retry.sh "${BASE_IMAGE}"
 
       # ===========================================
       # Flash Attention v2
       # ===========================================
       - name: Generate Dockerfile (v2)
+        env:
+          BASE_IMAGE: ${{ env.BASE_IMAGE }}
+          FA_BRANCH: ${{ env.FA_BRANCH }}
+          FA_REPOSITORY_URL: ${{ env.FA_REPOSITORY_URL }}
         run: |
-          cat <<'EOF' > Dockerfile.triton
-          FROM ${{ env.BASE_IMAGE }}
+          {
+          printf 'FROM %s\n\n' "${BASE_IMAGE}"
+          cat <<'EOF'
 
           # Install test dependencies
           RUN pip install --upgrade pip
@@ -220,8 +234,10 @@ jobs:
           # The aiter under test, and flash-attention built against it. One script, shared with
           # the windows job, because the ORDER is the whole recipe.
           COPY . /aiter
-          ENV FA_BRANCH=${{ env.FA_BRANCH }}
-          ENV FA_REPOSITORY_URL=${{ env.FA_REPOSITORY_URL }}
+          EOF
+          printf 'ENV FA_BRANCH=%s\n' "${FA_BRANCH}"
+          printf 'ENV FA_REPOSITORY_URL=%s\n' "${FA_REPOSITORY_URL}"
+          cat <<'EOF'
           RUN bash /aiter/.github/scripts/flash_attention/install.sh /aiter /flash-attention
 
           # Verify aiter is installed from PR branch
@@ -230,6 +246,7 @@ jobs:
 
           WORKDIR /flash-attention
           EOF
+          } > Dockerfile.triton
 
       - name: Build Docker image (v2)
         run: docker build -t fa_triton_test:ci -f Dockerfile.triton .
@@ -317,18 +334,26 @@ jobs:
       # ===========================================
       - name: Generate Dockerfile (v3)
         if: ${{ matrix.label == 'MI350X-DPX' }}
+        env:
+          AITER_SUBMODULE_PATH: ${{ env.AITER_SUBMODULE_PATH }}
+          BASE_IMAGE: ${{ env.BASE_IMAGE }}
+          FA_BRANCH: ${{ env.FA_BRANCH }}
+          FA_REPOSITORY_URL: ${{ env.FA_REPOSITORY_URL }}
         run: |
-          cat <<'EOF' > Dockerfile.triton_v3
-          FROM ${{ env.BASE_IMAGE }}
+          {
+          printf 'FROM %s\n\n' "${BASE_IMAGE}"
+          cat <<'EOF'
 
           RUN pip install --upgrade pip
           RUN pip install pytest pytest-rerunfailures pytest-timeout einops
 
           COPY . /aiter
 
-          RUN git clone -b ${{ env.FA_BRANCH }} ${{ env.FA_REPOSITORY_URL }} /flash-attention && \
-              rm -rf /flash-attention/${{ env.AITER_SUBMODULE_PATH }} && \
-              cp -a /aiter /flash-attention/${{ env.AITER_SUBMODULE_PATH }} && \
+          EOF
+          printf 'RUN git clone -b %s %s /flash-attention && \\\n' "${FA_BRANCH}" "${FA_REPOSITORY_URL}"
+          printf '    rm -rf /flash-attention/%s && \\\n' "${AITER_SUBMODULE_PATH}"
+          printf '    cp -a /aiter /flash-attention/%s && \\\n' "${AITER_SUBMODULE_PATH}"
+          cat <<'EOF'
               rm -rf /flash-attention/.git && \
               cd /flash-attention/hopper && \
               FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE \
@@ -342,6 +367,7 @@ jobs:
 
           WORKDIR /flash-attention
           EOF
+          } > Dockerfile.triton_v3
 
       - name: Build Docker image (v3)
         if: ${{ matrix.label == 'MI350X-DPX' }}
@@ -414,8 +440,8 @@ jobs:
             bench_dao_ai_${{ matrix.label }}/
           retention-days: 90
 
-  # RDNA3 (aiter-gfx1100): GitHub Actions `container:` so the same job runs on
-  # today's DinD scale set and on kubernetes-mode (the hook starts the job pod).
+  # RDNA3 (aiter-gfx1100): GitHub Actions `container:`; the scale set runs in
+  # kubernetes-mode, so the hook starts the job pod.
   # Do not docker run/exec here: kubernetes-mode has no nested Docker.
   flash_attention_triton_rdna3:
     if: ${{ needs.ci-gate.outputs.should_run == 'true' && needs.prechecks.outputs.run_triton == 'true' }}
@@ -440,9 +466,9 @@ jobs:
       - name: Checkout aiter repo
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-          persist-credentials: false
 
       - name: Triton JIT cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -465,6 +491,7 @@ jobs:
         if: ${{ github.event_name != 'push' }}
         timeout-minutes: 60
         working-directory: /flash-attention
+        shell: bash
         run: |
           set -o pipefail
           bash "${GITHUB_WORKSPACE}/.github/scripts/flash_attention/bench.sh" fa \
@@ -474,8 +501,12 @@ jobs:
         if: ${{ github.event_name != 'push' }}
         timeout-minutes: 60
         working-directory: /flash-attention
+        shell: bash
         run: |
           set -o pipefail
+          # bench.sh cds to /aiter. The image jobs COPY the tree there; this
+          # container job only has the checkout.
+          ln -sfn "${GITHUB_WORKSPACE}" /aiter
           mkdir -p "${GITHUB_WORKSPACE}/bench_dao_ai_RDNA3"
           bash "${GITHUB_WORKSPACE}/.github/scripts/flash_attention/bench.sh" mha "${GITHUB_WORKSPACE}/bench_dao_ai_RDNA3" \
             |& tee "${GITHUB_WORKSPACE}/benchmark_mha_daoai_RDNA3.log"
@@ -519,7 +550,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
+        with:
+          persist-credentials: false
       - name: Download current MHA bench CSV (MI350X DPX)
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         continue-on-error: true
@@ -610,6 +642,7 @@ jobs:
       - name: Checkout aiter repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 1
 
@@ -656,6 +689,7 @@ jobs:
       - name: Checkout aiter repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Python
@@ -697,14 +731,15 @@ jobs:
       - name: Checkout aiter repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
 
       - name: Docker login
         if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork }}
         env:
-          DOCKER_USERNAME: ${{ secrets[needs.ci_config.outputs.docker_username_secret] }}
-          DOCKER_PASSWORD: ${{ secrets[needs.ci_config.outputs.docker_password_secret] }}
+          DOCKER_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKERHUB_PASSWORD }}
         run: |
           for attempt in 1 2 3; do
             if echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin; then
