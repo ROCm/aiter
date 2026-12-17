@@ -804,7 +804,8 @@ class FusedStage2Knobs:
     # Large-input fused kernel: this many waves (1, 2 or 4) share a Combine token, each reducing its own part of the
     # row, and a Combine block is 8 / comb_split tokens: the tokens whose rows arrive last are reduced that much
     # sooner (their reduce is one wave's serial load chain). With 8-wave workgroups keep tokens * comb_split / 8 at
-    # or below the workgroup count, so every block is claimed by a workgroup that left GEMM2.
+    # or below the workgroup count, so every block is claimed by a workgroup that left GEMM2. With the per-expert
+    # post-norm a token's waves add their parts' sums of squares (one workgroup barrier a block).
     comb_split: int = 1
 
 
@@ -1003,12 +1004,13 @@ def large_m_buckets(mtpr: int) -> tuple[int, ...]:
     return tuple(b for b in FUSED_TOKEN_BUCKETS if first <= b <= mtpr)
 
 
-def post_norm_supported(config: "MegaMoEConfig") -> bool:
-    """Whether a large-input config takes the post-GEMM2 RMSNorm. The norm takes each route's RMS over its whole
-    unweighted row: a column-split Combine (comb_split > 1) sees part of the row, and ret_merge returns several
-    routes already weighted and summed into one."""
+def post_norm_supported(config: "MegaMoEConfig", per_expert: bool = False) -> bool:
+    """Whether a large-input config takes the post-GEMM2 RMSNorm (per_expert: its per-expert form). The norm takes
+    each route's RMS over its whole unweighted row: a column-split Combine (comb_split > 1) sees part of the row
+    (the per-expert norm's split waves add their sums of squares), and ret_merge returns several routes already
+    weighted and summed into one."""
     k2 = config.fused_stage2
-    return k2.comb_split <= 1 and not k2.ret_merge
+    return (k2.comb_split <= 1 or per_expert) and not k2.ret_merge
 
 
 def large_m_runtime_knobs(config: "MegaMoEConfig") -> tuple:
@@ -2514,6 +2516,9 @@ def _tune_ergo_ep8_large(config: MegaMoEConfig) -> MegaMoEConfig:
     1024 (uniform routing); 713 -> 481 at 128, 1029 -> 688 at 512, 1628 -> 1016 at 1024 (Zipf 0.3). Every bucket
     takes it: streamed W1 (b_nt 3), more or fewer producer CTAs and other early-GEMM2 exits measured within noise
     or slower.
+    Four waves a combine token (each a quarter of the row's norm sums and reduce): a token's per-expert norm reads
+    its 8 routes twice, one wave's serial chain; on Ergo serving routes 426 -> 374 us a layer at 128 rows a rank
+    (-12%), -10% at 256, -7% at 512, -2% at 1024.
     """
     config = _tune_ep8_h7168_large(config, 1)
     return replace(
@@ -2525,6 +2530,7 @@ def _tune_ergo_ep8_large(config: MegaMoEConfig) -> MegaMoEConfig:
             route_i8=False,
             unit128=0,
             unit128_a_look=0,
+            comb_split=4,
         ),
     )
 

@@ -3168,9 +3168,9 @@ def large_m_kernel_specs(
         raise ValueError("post_norm_per_expert is a post_norm mode")
     s1, stage2 = config.stage1, config.stage2
     k1, k2 = config.fused_stage1, config.fused_stage2
-    if post_norm and not post_norm_supported(config):
+    if post_norm and not post_norm_supported(config, post_norm_per_expert):
         # Backstop: MegaMoEV2 refuses these at construction.
-        raise ValueError("post_norm excludes comb_split > 1 and ret_merge")
+        raise ValueError("post_norm excludes ret_merge, and comb_split > 1 without post_norm_per_expert")
     nw = int(s1.num_waves)
     if nw not in (4, 8):
         raise ValueError(f"fused path needs 4 or 8 Stage1 waves, got {nw}")
@@ -3829,6 +3829,12 @@ def compile_mega_moe_stage1(
     else:
         ctl_byte_off = n_scale_bytes
         assert not G2_SKIP_PAD or G2_CLASS_BYTE + G2_CLASS_N <= n_scale_bytes
+    # A column-split per-expert norm: each wave's sums of squares over its part of the row, an f32 a route, in the
+    # control words.
+    _cf = dict(fused_combine)
+    C_PE_SPLIT = int(_cf.get("split", 1)) > 1 and bool(_cf.get("post_norm_per_expert", False))
+    CTL_CNORM = ctl_words
+    ctl_words += NUM_WAVES * int(_cf["topk"]) if C_PE_SPLIT else 0
     a_scale_bytes = ctl_byte_off + ctl_words * 4
     if lds_pool_bytes + a_scale_bytes > lds_max:
         raise ValueError(f"large-input kernel LDS: pool {lds_pool_bytes} + A-scale {a_scale_bytes} B > {lds_max} B")
@@ -4030,12 +4036,13 @@ def compile_mega_moe_stage1(
         return Vec(buffer_load(c_gain_rsrc, c_eid * fx.Int32(model_dim) + c_ec * fx.Int32(4), vec_width=4,
             dtype=T.i32)).bitcast(fx.Float32)
 
-    def _c_norm_coefs(c_tok, c_lane, c_rsrcs, c_srsrcs, c_valid, c_gain_rsrc, c_wts_addr, c_eps):
+    def _c_norm_coefs(c_tok, c_lane, c_rsrcs, c_srsrcs, c_valid, c_gain_rsrc, c_wts_addr, c_eps, c_col0=0,
+                      c_red=None, c_wave=None):
         # 0 for an invalid slot, whose weight may be NaN. Per expert: (1 / rms, w) a slot, the weight applied
         # after the route's BF16 rounding.
         sumsq = [fx.Float32(0.0) for _ in range(C_TOPK)]
-        for j in range_constexpr(C_N_I32 // 64):
-            c_ec = c_lane + fx.Int32(j * 64)
+        for j in range_constexpr(C_SPAN // 64 if C_PE_SPLIT else C_N_I32 // 64):
+            c_ec = c_col0 + c_lane + fx.Int32(j * 64)
             words = []
             sc_raw = []
             for c_k in range_constexpr(C_TOPK):
@@ -4049,11 +4056,29 @@ def compile_mega_moe_stage1(
                     z = z * g
                 zz = z * z
                 sumsq[c_k] = sumsq[c_k] + ((zz[0] + zz[1]) + (zz[2] + zz[3]))
-        coefs = []
+        sums = []
         for c_k in range_constexpr(C_TOPK):
             s = sumsq[c_k]
             for sh in range_constexpr(6):
                 s = s + s.shuffle_xor(32 >> sh, 64)
+            sums.append(s)
+        if const_expr(C_PE_SPLIT):
+            # The token's split waves' partials (every wave of the workgroup gets here: one barrier). Every lane
+            # holds the reduced sum and stores it.
+            for c_k in range_constexpr(C_TOPK):
+                fx.ptr_store(Vec.from_elements([sums[c_k]], fx.Float32),
+                    c_red + (c_wave * fx.Int32(C_TOPK) + fx.Int32(c_k)))
+            fx.barrier()
+            c_w0 = (c_wave // fx.Int32(C_SPLIT)) * fx.Int32(C_SPLIT)
+            for c_k in range_constexpr(C_TOPK):
+                t = fx.Float32(0.0)
+                for p in range_constexpr(C_SPLIT):
+                    slot = c_red + ((c_w0 + fx.Int32(p)) * fx.Int32(C_TOPK) + fx.Int32(c_k))
+                    t = t + Vec(fx.make_view(slot, fx.make_layout(1, 1)).load())[0]
+                sums[c_k] = t
+        coefs = []
+        for c_k in range_constexpr(C_TOPK):
+            s = sums[c_k]
             w = load_at(AddrBuffer(c_wts_addr), c_tok * fx.Int32(C_TOPK) + fx.Int32(c_k), fx.Float32, 1)
             rs = fmath.rsqrt(s * fx.Float32(1.0 / model_dim) + c_eps)
             if const_expr(C_NORM_PE):
@@ -6093,7 +6118,12 @@ def compile_mega_moe_stage1(
             c_tok = c_claim_b * fx.Int32(NUM_WAVES) + c_wave
             if const_expr(C_SPLIT > 1):
                 c_tok = c_claim_b * fx.Int32(C_TOK_PER_BLOCK) + c_wave // fx.Int32(C_SPLIT)
-            if (c_claim_b < c_blocks) & (c_tok < c_cur_tok):
+            c_live = c_tok < c_cur_tok
+            if const_expr(C_PE_SPLIT):
+                # Block-uniform (the norm's barrier): a wave past the last token redoes it, storing the same values.
+                c_live = c_claim_b < c_blocks
+                c_tok = (c_tok < c_cur_tok).select(c_tok, c_cur_tok - fx.Int32(1))
+            if (c_claim_b < c_blocks) & c_live:
                 c_row0 = c_comb_inp + fx.Int64(c_tok * fx.Int32(C_TOPK)) * fx.Int64(c_row_nbytes)
                 c_rsrcs = []
                 c_srsrcs = []
@@ -6139,7 +6169,8 @@ def compile_mega_moe_stage1(
                 if const_expr(C_NORM):
                     c_gain_rsrc = create_buffer_resource_from_addr(c_norm_gain)
                     c_coefs = _c_norm_coefs(
-                        c_tok, c_lane, c_rsrcs, c_srsrcs, c_valid, c_gain_rsrc, addr_in_wts, c_norm_eps
+                        c_tok, c_lane, c_rsrcs, c_srsrcs, c_valid, c_gain_rsrc, addr_in_wts, c_norm_eps,
+                        c_col0, fx.recast_iter(fx.Float32, a_scale_lds.ptr) + (ctl_byte_off // 4 + CTL_CNORM), c_wave
                     )
                 # U-way unrolled reducer: each lane step issues U*topk independent i32
                 # loads (U sub-steps 64 i32 apart via soffset) before any decode, so the
@@ -6147,7 +6178,9 @@ def compile_mega_moe_stage1(
                 # 8-lane group (8 lanes x 4 FP8 = one 32-element block) and broadcast.
                 if const_expr(C_SPLIT > 1):
                     for c_ec in range(c_col0 + c_lane, c_col0 + fx.Int32(C_SPAN), 64 * C_U):
-                        _c_accum_step(c_ec, C_U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid)
+                        _c_accum_step(
+                            c_ec, C_U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs, c_gain_rsrc, c_eids
+                        )
                 else:
                     for c_ec in range(c_lane, fx.Int32(C_MAIN_END), 64 * C_U):
                         _c_accum_step(

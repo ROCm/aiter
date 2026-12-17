@@ -231,7 +231,7 @@ class MegaMoEV2:
                     model_dim=self.model_dim, inter_dim=self.inter_dim, quant=quant,
                     combine_wire=self.combine_wire,
                 )
-                if not post_norm_supported(config):
+                if not post_norm_supported(config, self.post_gemm2_rms_per_expert):
                     k2 = config.fused_stage2
                     raise ValueError(
                         f"post_gemm2_rmsnorm: the large-input config of the {bucket}-token bucket has "
