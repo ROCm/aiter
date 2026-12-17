@@ -10,6 +10,7 @@ import torch
 from aiter import ActivationType, QuantType, dtypes
 from aiter.jit.utils import chip_info
 from aiter.ops.flydsl import moe_a16w4_policy
+from aiter.ops.flydsl.moe_common import GateMode
 
 fused_moe = importlib.import_module("aiter.fused_moe")
 
@@ -18,6 +19,17 @@ MI308X = (80,)
 MI355X_DPX = (128, 256)
 MI350P = (128,)
 BF16 = str(torch.bfloat16)
+HY4_FHMOE = {
+    "model_dim": 6144,
+    "inter_dim": 256,
+    "experts": 257,
+    "topk": 9,
+    "dtype": torch.bfloat16,
+    "hidden_pad": 0,
+    "intermediate_pad": 0,
+    "gate_mode": GateMode.INTERLEAVE,
+    "doweight_stage1": False,
+}
 
 
 class Hit(Exception):
@@ -198,6 +210,45 @@ def test_fused_moe_lookup_follows_the_current_device(monkeypatch, lookup):
         assert getattr(fused_moe, lookup)(*args).block_m == 64
     finally:
         fused_moe.get_2stage_cfgs.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "check, kwargs",
+    [("supports_dsv4_i384_fhmoe", {}), ("supports_mxfp8_fhmoe_config", HY4_FHMOE)],
+)
+def test_fhmoe_support_check_follows_the_current_device(monkeypatch, check, kwargs):
+    """Both GPUs have 128 CUs, but only device 1 is a partition (MI355X DPX)."""
+    from aiter import fhmoe
+
+    devices = {0: MI350P, 1: MI355X_DPX}
+    current = [1]
+    monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
+    monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
+    monkeypatch.setattr(fhmoe, "get_cu_num", lambda: 128)
+    monkeypatch.setattr(fhmoe, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.delenv("AITER_BYPASS_TUNE_CONFIG", raising=False)
+    looked_up = []
+
+    def no_row(*_args, **_kwargs):
+        looked_up.append(chip_info.get_tuned_cu_nums(128))
+        raise ValueError("no row")
+
+    monkeypatch.setattr(fused_moe, "get_2stage_cfgs", no_row)
+    caches = (
+        fhmoe._supports_dsv4_i384_fhmoe_config,
+        fhmoe._supports_mxfp8_fhmoe_config,
+    )
+    for cache in caches:
+        cache.cache_clear()
+    try:
+        assert not getattr(fhmoe, check)(64, **kwargs)
+        current[0] = 0
+        assert not getattr(fhmoe, check)(64, **kwargs)
+    finally:
+        for cache in caches:
+            cache.cache_clear()
+    assert looked_up == [MI355X_DPX, MI350P]
 
 
 @pytest.mark.parametrize("module", ["fused_moe", "fused_moe_dp_shared_expert"])
