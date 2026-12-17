@@ -346,6 +346,8 @@ def get_GEMM_A16W16_config(
     bpreshuffle: bool = False,
     gfx: str | None = None,
     cu_num: int | None = None,
+    *,
+    allow_flydsl_default: bool = True,
 ):
     cu_num = get_cu_num() if cu_num is None else cu_num
     if gfx is None:
@@ -418,6 +420,7 @@ def get_GEMM_A16W16_config(
                 if (
                     gfx == "gfx1250"
                     and cu_num == 256
+                    and allow_flydsl_default
                     and not _gfx1250_gluon_a16w16_has_config(N, K)
                 ):
                     kernel_name = _gfx1250_flydsl_default_kernel(
@@ -626,6 +629,9 @@ def _gemm_a16w16(
             bpreshuffle=bpreshuffle,
             gfx=gfx,
             cu_num=cu_num,
+            # The offset guard assumes dense C. An unfused bias sees a rounded BF16 dot product.
+            allow_flydsl_default=(out is None or out.is_contiguous())
+            and (bias is None or bias.dtype == inp_view.dtype),
         )
         if config["libtype"] == "opus" and not (
             _opus_reads_layout(inp_view, k) and _opus_reads_layout(B, k)

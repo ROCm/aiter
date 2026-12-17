@@ -355,13 +355,12 @@ class TestGfx1250DefaultDispatch(unittest.TestCase):
     Triton's default config and can write C, else Triton's default config.
     """
 
-    def _default(
-        self, m, n, k, dtype=BF16, otype=BF16, bias=False, gfx="gfx1250", cu_num=256
-    ):
+    def _mock_device(self, gfx, cu_num):
         from aiter.ops.triton.utils._triton import arch_info
 
         patches = [
             mock.patch.object(tuned, "get_GEMM_A16W16_config_", dict),
+            mock.patch.object(tuned, "warm_up_tuned_shape"),
             mock.patch.object(tuned, "get_gfx_runtime", lambda: gfx),
             mock.patch.object(tuned, "get_cu_num", lambda: cu_num),
             mock.patch.object(tuned, "get_padded_m", lambda m_, _n, _k, _gl: m_),
@@ -372,7 +371,68 @@ class TestGfx1250DefaultDispatch(unittest.TestCase):
             self.addCleanup(p.stop)
         tuned.get_GEMM_A16W16_config.cache_clear()
         self.addCleanup(tuned.get_GEMM_A16W16_config.cache_clear)
+
+    def _default(
+        self, m, n, k, dtype=BF16, otype=BF16, bias=False, gfx="gfx1250", cu_num=256
+    ):
+        self._mock_device(gfx, cu_num)
         return tuned.get_GEMM_A16W16_config(m, n, k, bias, dtype, otype)
+
+    def test_mm_checks_layout_and_bias_on_each_call(self):
+        self._mock_device("gfx1250", 256)
+        m, n, k = 512, 4096, 512
+        x = torch.empty(m, k, dtype=torch.bfloat16, device="cpu")
+        w = x.new_empty((n, k))
+        dense = x.new_empty((m, n))
+        wide = x.new_empty((m, 2 * n))
+        bf16_bias = x.new_empty((n,))
+        fp32_bias = x.new_empty((n,), dtype=torch.float32)
+        calls = []
+
+        def record(*args, config, out):
+            calls.append(config["libtype"])
+            return dense if out is None else out
+
+        with (
+            mock.patch(
+                "aiter.ops.opus._arch._device_arch_and_cu",
+                return_value=("gfx1250", 256),
+            ),
+            mock.patch.object(
+                tuned, "_gfx1250_gluon_a16w16_has_config", return_value=False
+            ),
+            mock.patch.dict(tuned.solMap, flydsl=record, triton=record),
+        ):
+            # Keep the cache warm across calls with the same shape and bias flag.
+            for out, bias, expected in (
+                (dense, None, "flydsl"),
+                (x.new_empty((n, m)).T, None, "triton"),
+                (wide[:, ::2], None, "triton"),
+                (wide[:, :n], None, "triton"),
+                (None, None, "flydsl"),
+                (None, fp32_bias, "triton"),
+                (dense, bf16_bias, "flydsl"),
+                (dense, fp32_bias, "triton"),
+                (None, bf16_bias, "flydsl"),
+            ):
+                with self.subTest(
+                    strides=None if out is None else out.stride(),
+                    bias=None if bias is None else bias.dtype,
+                ):
+                    calls.clear()
+                    tuned.tgemm.mm(x, w, bias, out=out)
+                    self.assertEqual(calls, [expected])
+
+            # The same kernel named by a tuned row still wins over the default.
+            row = tuned.get_GEMM_A16W16_config(m, n, k, True, BF16, BF16)
+            key = ("gfx1250", 256, m, n, k, True, BF16, BF16, False, False)
+            tuned.get_GEMM_A16W16_config.cache_clear()
+            with mock.patch.object(
+                tuned, "get_GEMM_A16W16_config_", lambda: {key: row}
+            ):
+                calls.clear()
+                tuned.tgemm.mm(x, w, fp32_bias, out=wide[:, :n])
+                self.assertEqual(calls, ["flydsl"])
 
     def test_large_shapes_take_flydsl(self):
         for m, tile in (
