@@ -29,14 +29,8 @@ addresses. All entries mask invalid IDs and write zero for fully masked rows.
 
 ## Code object
 
-The full AITER build includes the code object. The assembly does not need
-a JIT build at run time. To rebuild it, run this command in this directory
-with ROCm 7.2.4:
-
-```sh
-/opt/rocm/llvm/bin/clang++ -target amdgcn-amd-amdhsa -mcpu=gfx950 \
-    -x assembler mla_hd512_fp8_pp.s -o mla_hd512_fp8_pp.co
-```
+The full AITER build includes `mla_hd512_fp8_pp.co` for gfx950.
+The kernel needs no JIT build at run time.
 
 Run the accuracy tests from the AITER root:
 
