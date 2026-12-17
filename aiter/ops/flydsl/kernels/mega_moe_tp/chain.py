@@ -42,8 +42,7 @@ from aiter.ops.shuffle import shuffle_scale, shuffle_weight
 
 from ..moe_slots_shared_reduce import moe_slots_shared_reduce
 from ..moe_sorting_onewg import max_sorted_rows
-from ..tensor_shim import _run_compiled
-from ..topk.topk_launch import _launcher_on
+from ..tensor_shim import _launcher_on, _run_compiled
 from .chain_gemm import (
     TOPK,
     E,

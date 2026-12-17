@@ -112,9 +112,14 @@ class MegaV2Spec:
             ),
             large_m=fused
             and self.routed
-            and self.max_tok_per_rank in cfg.LARGE_M_MTPRS
-            and (self.world_size, epr, self.model_dim, self.inter_dim)
-            not in cfg.SMALL_M_ONLY_LAYOUTS,
+            and cfg.large_m_layout_mtpr(
+                self.max_tok_per_rank,
+                world_size=self.world_size,
+                experts_per_rank=epr,
+                model_dim=self.model_dim,
+                inter_dim=self.inter_dim,
+                quant=self.quant,
+            ),
         )
 
 
