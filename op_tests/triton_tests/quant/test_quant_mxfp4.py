@@ -613,16 +613,17 @@ def test_dynamic_mxfp4_quant_ceil_scales_edge_blocks(dtype, scaling_mode):
     # One row, four 32-blocks: all zeros; amax 1e-12, below the "roundup" amax
     # floor; amax 6 (scale 2^0, no rounding up) over the E2M1 ties; amax
     # 6 * (1 + 2^-6), which rounds the scale up to 2^1.
-    ties = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0])
+    ties = torch.tensor(
+        [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0], dtype=dtype, device="cuda"
+    )
     x = torch.cat(
         [
-            torch.zeros(32),
-            torch.full((32,), 1e-12),
+            torch.zeros(32, dtype=dtype, device="cuda"),
+            torch.full((32,), 1e-12, dtype=dtype, device="cuda"),
             torch.cat([ties, -ties]).repeat(2),
-            torch.full((32,), 6 * (1 + 2**-6)),
+            torch.full((32,), 6 * (1 + 2**-6), dtype=dtype, device="cuda"),
         ]
-    )
-    x = x.view(1, -1).to(device="cuda", dtype=dtype)
+    ).view(1, -1)
 
     x_fp4, scales = dynamic_mxfp4_quant(x, scaling_mode=scaling_mode)
 
