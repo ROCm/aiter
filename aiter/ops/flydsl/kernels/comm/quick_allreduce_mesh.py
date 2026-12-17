@@ -48,7 +48,9 @@ from ...allreduce_policy import (
     MeshKnobs,
     mesh_super_tiles,
 )
+from ...allreduce_policy import lane_split_geometry as ls_geometry
 from .quick_allreduce_codec import (
+    codecs_for_virtual_block,
     SCALE_CODEC_TAG,
     _clamp_fp16_overflow,
     _codec_dequant,
@@ -61,18 +63,19 @@ from .quick_allreduce_codec import (
     add_f16,
     codecs_for_block,
     lamport_safe_plane_words,
+    lamport_slots,
     scale_slot_of,
+    split_lamport_packet,
     thread_lane,
 )
 from .quick_allreduce_epilogue import QuickReducePlainEpilogue
 from .quick_allreduce_fusions import check_fusion_args
 from .quick_allreduce_lamport import (
+    _any_sentinel,
     check_handshake,
     lamport_addrs,
     lamport_defers_rearm,
     lamport_first_reads,
-    lamport_offsets,
-    lamport_packets,
     lamport_poll,
     lamport_pushed,
     lamport_rearm_dwords,
@@ -115,6 +118,7 @@ __all__ = [
     "DEFAULT_DIVISOR",
     "TILE_BYTES",
     "WORLD",
+    "ls_geometry",
     "make_quick_allreduce_mesh_kernel",
     "mesh_lds_bytes",
 ]
@@ -196,23 +200,83 @@ def mesh_lds_bytes(
     codec: str,
     partial_floats: int = 0,
     lds_bufs: int = 1,
+    *,
+    tile_atoms: int | None = None,
+    hidden: int | None = None,
+    super_tile: int = 1,
 ) -> int:
-    """LDS of one mesh workgroup: a packed rank-tile per (destination,
-    rank-atom), ``lds_bufs`` times over, then the epilogue's per-wave
-    partials, if any.
+    """LDS of one mesh workgroup: a packet per destination, ``lds_bufs`` times
+    over, the lane split's own area (``super_tile`` slots of 16 B a virtual
+    lane), then the epilogue's per-wave partials, if any.
 
-    The wider codecs pack bigger rank-tiles, so from INT6 on LDS, not VGPRs,
+    The wider codecs pack bigger packets, so from INT6 on LDS, not VGPRs,
     can bound how many workgroups a CU holds (gfx942 TP8 ST=8).
     """
-    c = codecs_for_block(int(block))[codec]
-    pack_rows = (int(world_size) - 1) * (ATOMS // int(world_size))
-    return int(lds_bufs) * pack_rows * c.rank_tile_bytes + int(partial_floats) * 4
+    if tile_atoms is None:
+        n_virtual = (ATOMS // int(world_size)) * int(block)
+        own = 0
+    else:
+        *_, n_virtual = ls_geometry(hidden, block, tile_atoms, world_size)
+        own = int(super_tile) * n_virtual * 16
+    c = codecs_for_virtual_block(n_virtual)[codec]
+    pack_rows = int(world_size) - 1
+    return (
+        int(lds_bufs) * pack_rows * c.rank_tile_bytes + own + int(partial_floats) * 4
+    )
 
 
 def mesh_fanout_fits(block: int, world_size: int, codec: str) -> bool:
     """Whether the mesh fanout fits in *block*'s quads. For host-side gates."""
     have, need = mesh_fanout_quads(block, world_size, codec)
     return have >= need
+
+
+# Ownership: atom split and lane split (``tile_atoms``)
+# ====================================================
+#
+# The fused all-reduce + RMSNorm mesh with **lane-split** ownership, which
+# ``make_quick_allreduce_mesh_kernel(tile_atoms=A)`` builds. The build above
+# gives every thread ``ATOMS = 8`` 16 B atoms of a tile and every rank
+# ``ATOMS / world_size`` whole atoms of it. A tile is then ``block * 64``
+# elements, so a width has only the blocks ``rows * hidden / 64``: 5120 builds
+# at 640 threads and no other.
+#
+# This build frees both:
+#
+# * A tile is ``tile_atoms = A`` atoms (1..8) of ``block`` threads. A token row is
+#   ``A`` atoms of ``T = hidden / (8 A)`` consecutive threads, so a tile holds
+#   ``Nr = block / T`` rows, one per thread group. Thread ``i = g T + l`` holds
+#   row ``g``'s columns ``(a T + l) * 8 .. + 8`` for ``a < A``: for one atom,
+#   consecutive lanes read consecutive 16 B, and every unit a thread holds is in
+#   one row, so the norm is a reduction per thread group.
+# * Rank ``r`` owns the lanes ``[r w, (r + 1) w)`` of *every* atom,
+#   ``w = block / world_size``, rather than whole atoms. On the wire, rank
+#   ``r``'s chunk is one packet of ``V = A w`` *virtual* lanes, ``v = a w + l'``
+#   for lane ``l' = i - r w`` of atom ``a``. The codec addresses a packet by the
+#   virtual lane and shuffles on the real one; ``w`` is a multiple of 16, so a
+#   group-16 scale never straddles two ranks and ``v = i (mod 8)``.
+#
+# Per tile (Lamport handshake, ``super_tile = 1``):
+#
+# 1. Load the ``A`` input atoms. Quantize each; a lane of a peer's chunk stages
+#    its words in that peer's LDS packet, a lane of our own chunk stages its raw
+#    fp16 atom in the *own* area. Push every packet (``fanout_striped``).
+# 2. Reduce our chunk: virtual lane ``v`` on thread ``v mod block`` in
+#    ``ceil(V / block)`` rounds, our share from the own area, the peers' from
+#    the inbox, in rank order. Threads past ``V`` sit the round out.
+# 3. Quantize the reduced chunk once into one LDS packet and push it to every
+#    peer.
+#    The thread that quantizes a virtual lane also decodes it, into the own
+#    area, exactly as every peer will.
+# 4. Thread ``i`` decodes its ``A`` atoms from the packet of the rank that owns
+#    its lanes: a peer's from the inbox, ours from the own area, so every rank
+#    holds the same bits. Then the residual add and the norm of its row.
+#
+# ``hidden`` is never padded: every multiple of 1024 up to 8192 builds at
+# blocks 128, 256 and 512 with ``T = 128`` (``ls_geometry``, which is
+# ``allreduce_policy.lane_split_geometry``: the ladder loader checks it too).
+# The build is Lamport and ``super_tile = 1`` only; the knobs it reads are
+# ``stripe`` and ``fanout``.
 
 
 def make_quick_allreduce_mesh_kernel(
@@ -231,10 +295,21 @@ def make_quick_allreduce_mesh_kernel(
     rank: int,
     handshake: str = "flag",
     knobs: MeshKnobs = DEFAULT_MESH_KNOBS,
+    tile_atoms: int | None = None,
 ):
+    """The mesh all-reduce. ``tile_atoms`` (fused only) selects the lane split:
+    a tile of ``tile_atoms`` atoms of ``block`` threads, ranks owning lanes
+    rather than atoms (see "Ownership" above this function)."""
     check_fusion_args(fusion, hidden, h_pad, mxfp4=mxfp4)
     lamport = check_handshake(handshake)
     knobs = MeshKnobs.parse(knobs)
+    if tile_atoms is not None:
+        if fusion != "rmsnorm" or block is None:
+            raise ValueError("tile_atoms needs fusion='rmsnorm' and a block")
+        if mxfp4:
+            raise ValueError("the lane-split build has no MXFP4 variant")
+        if h_pad not in (None, hidden):
+            raise ValueError("the lane-split build never pads hidden")
     knobs.check(handshake=handshake, where="knobs")
     if low_latency and (fusion == "none" or super_tile != 1):
         raise ValueError("low_latency needs a fused build with super_tile=1")
@@ -261,12 +336,36 @@ def make_quick_allreduce_mesh_kernel(
             world_size=world_size,
             mxfp4=mxfp4,
             low_latency=low_latency,
+            tile_atoms=tile_atoms,
         )
     block = epilogue.block
-    tile_i32 = block * ATOMS * 4
+    if ATOMS % world_size != 0:
+        raise ValueError(f"ATOMS={ATOMS} is not divisible by world_size={world_size}")
+    # Each rank owns this many 16-byte atoms of an atom-split tile
+    # (8 GPUs -> 1, 4 -> 2, 2 -> 4).
+    rank_atoms = ATOMS // world_size
+    # Ownership (see "Ownership" below): the atom split gives rank r the atoms
+    # [r * rank_atoms, (r + 1) * rank_atoms) of an 8-atom tile; the lane split
+    # (``tile_atoms``) gives it the lanes [r * w, (r + 1) * w) of every atom of
+    # a ``tile_atoms``-atom tile. Either way rank r's chunk of a tile is one
+    # packet of ``n_virtual`` virtual lanes.
+    lane_split = tile_atoms is not None
+    a_tile = int(tile_atoms) if lane_split else ATOMS
+    if lane_split:
+        _row_t, _n_rows, w_lanes, n_virtual = ls_geometry(
+            hidden, block, tile_atoms, world_size
+        )
+    else:
+        w_lanes, n_virtual = None, rank_atoms * block
+    # Virtual lane v is reduced on thread ``v % block`` in round ``v // block``:
+    # the atom split's rounds are its ``rank_atoms`` atoms, every lane live; a
+    # lane-split chunk need not fill its last round.
+    rounds = -(-n_virtual // block)
+    partial_round = n_virtual % block != 0
+    tile_i32 = block * a_tile * 4
     tile_bytes = tile_i32 * 4
 
-    c = codecs_for_block(block)[codec]
+    c = codecs_for_virtual_block(n_virtual)[codec]
     quads_per_block = block // QUAD_LANES
     policy = _INBOX_POLICY[inbox_memory]
     payload_policy = policy["payload"]
@@ -274,8 +373,6 @@ def make_quick_allreduce_mesh_kernel(
     release_scope = policy["release"]
     acquire_scope = policy["acquire"]
     recv_policy = policy["recv"]
-    if ATOMS % world_size != 0:
-        raise ValueError(f"ATOMS={ATOMS} is not divisible by world_size={world_size}")
     legal_super_tiles = mesh_super_tiles(handshake)
     if super_tile not in legal_super_tiles:
         raise ValueError(
@@ -284,11 +381,9 @@ def make_quick_allreduce_mesh_kernel(
         )
     if grid < 1:
         raise ValueError(f"grid must be positive, got {grid}")
-    # Each rank owns this many 16-byte atoms of a 32 KiB tile
-    # (8 GPUs → 1, 4 → 2, 2 → 4). LDS still holds all ATOMS atoms.
-    rank_atoms = ATOMS // world_size
-    # Last-sector pad is ST * rank_atoms * rank_tile_i32 after the ST tiles.
-    rank_payload_i32 = rank_atoms * c.rank_tile_i32
+    # A rank's chunk of a sub-tile is one packet; the handshake sector, if
+    # any, follows the ST packets.
+    rank_payload_i32 = c.rank_tile_i32
     release_i32_off = super_tile * rank_payload_i32
     # A Lamport slot has no handshake sector.
     wire_tile_i32 = release_i32_off + (0 if lamport else 16)
@@ -330,15 +425,34 @@ def make_quick_allreduce_mesh_kernel(
     sector_fastest = fanout_axis != "peer"
     lds_bufs = knobs.lds_bufs
 
-    # One pack row per (destination, rank-atom).
-    pack_rows = n_push * rank_atoms
+    # One pack row per destination: its packet. The all-gather packet, the
+    # same for every destination, is row 0 of its buffer.
+    pack_rows = n_push
     # ``lds_bufs`` copies of the pack staging, one after another.
     pack_i32 = lds_bufs * pack_rows * c.rank_tile_i32
+    # The lane split's own area: our chunk's raw atoms for the reduce, then its
+    # decoded all-gather values, 16 B a virtual lane, one slot a sub-tile.
+    own_i32 = super_tile * n_virtual * 4 if lane_split else 0
     # The epilogue's per-wave LDS partials, if any, follow the pack staging.
     lds_bytes = mesh_lds_bytes(
-        block, world_size, codec, epilogue.partial_floats, lds_bufs
+        block,
+        world_size,
+        codec,
+        epilogue.partial_floats,
+        lds_bufs,
+        tile_atoms=tile_atoms,
+        hidden=hidden,
+        super_tile=super_tile,
     )
-    PackStorage = make_pack_storage(pack_i32)
+    if lane_split:
+
+        @fx.struct
+        class PackStorage:
+            pack: fx.Array[fx.Int32, pack_i32, 16]
+            own: fx.Array[fx.Int32, own_i32, 16]
+
+    else:
+        PackStorage = make_pack_storage(pack_i32)
 
     # flags_i32 is also the i32 offset of the wire area, so the flag prefix has
     # to be a whole number of 64 B sectors (16 i32s). At a smaller multiple every
@@ -401,8 +515,17 @@ def make_quick_allreduce_mesh_kernel(
         pack_layout = fx.make_layout(
             (lds_bufs * pack_rows, c.rank_tile_i32), (c.rank_tile_i32, 1)
         )
-        # Four group-16 scale bytes share the i32 slot eight threads already own.
-        scale_slot, pair_in_slot = scale_slot_of(tid, block)
+        # Ownership. Round q reduces virtual lane ``q * block + tid``.
+        round_layout = fx.make_layout((rounds, block), (block, 1))
+        if const_expr(lane_split):
+            # Thread -> (owner rank, lane in the owner's lanes); atom a of it is
+            # virtual lane ``a * w + l`` of the owner's packet.
+            rank_layout = fx.make_layout((world_size, w_lanes), (w_lanes, 1))
+            owner, l_rank = fx.idx2crd(tid, rank_layout).unpack()
+            virt_layout = fx.make_layout((a_tile, w_lanes), (w_lanes, 1))
+            own_area_layout = fx.make_layout(
+                (super_tile, n_virtual, 4), (n_virtual * 4, 4, 1)
+            )
         # The first mode is the lap on the flag handshake, the buffer on the
         # Lamport one.
         wire_slot_layout = fx.make_layout(
@@ -419,6 +542,7 @@ def make_quick_allreduce_mesh_kernel(
         lds = allocator.allocate(PackStorage).peek()
         pack = lds.pack.view(pack_layout)
         smem_ptr = lds.pack.ptr
+        own_ptr = lds.own.ptr if const_expr(lane_split) else None
         peers = [peer0, peer1, peer2, peer3, peer4, peer5, peer6, peer7][:world_size]
         self_inbox = peers[self_rank]
         inbox = _buffer_ptr(self_inbox, T.i32, 4)
@@ -491,10 +615,49 @@ def make_quick_allreduce_mesh_kernel(
             return fx.Int32(flags_i32) + slot
 
         def _load_tile_atoms(tile):
-            return [_load_atom(tile, atom) for atom in range_constexpr(ATOMS)]
+            return [_load_atom(tile, atom) for atom in range_constexpr(a_tile)]
 
-        def _own_atoms(atoms):
-            """This rank's reduce-scatter share, out of a whole tile's atoms."""
+        def _vlane(q):
+            """The virtual lane this thread reduces in round *q*."""
+            return fx.get_scalar(fx.crd2idx((fx.Int32(q), tid), round_layout))
+
+        def _active(q):
+            """Whether round *q*'s lane is live here; None where every lane of
+            the round is (every atom-split round)."""
+            if const_expr(not partial_round or q < rounds - 1):
+                return None
+            return _vlane(q) < fx.Int32(n_virtual)
+
+        def _vsafe(q):
+            """``_vlane(q)``, clamped to lane 0 where it is not live, so every
+            address it reaches stays inside the packet."""
+            act = _active(q)
+            if const_expr(act is None):
+                return _vlane(q)
+            return act.select(_vlane(q), fx.Int32(0))
+
+        def _virt(a):
+            """The lane-split virtual lane of this thread's atom *a*."""
+            return fx.get_scalar(fx.crd2idx((fx.Int32(a), l_rank), virt_layout))
+
+        def _own_ptr(sub, v):
+            return own_ptr + fx.get_scalar(
+                fx.crd2idx((sub, v, fx.Int32(0)), own_area_layout)
+            )
+
+        def _own_store(sub, v, atom):
+            fx.ptr_store(fx.Vector(atom), _own_ptr(sub, v))
+
+        def _own_load(sub, v):
+            return fx.ptr_load(
+                _own_ptr(sub, v), result_type=fx.Vector.make_type(4, fx.Int32)
+            )
+
+        def _own_atoms(atoms, sub=None):
+            """This rank's reduce-scatter share, one atom per round: out of the
+            tile's atoms (atom split), or from the own area (lane split)."""
+            if const_expr(lane_split):
+                return [_own_load(sub, _vsafe(q)) for q in range_constexpr(rounds)]
             return atoms[self_rank * rank_atoms : (self_rank + 1) * rank_atoms]
 
         def _row_in(buf_row0, row):
@@ -504,84 +667,105 @@ def make_quick_allreduce_mesh_kernel(
                 return row
             return row + buf_row0
 
-        def _lds_write_packet(row, words, scale, is_leader):
-            lds_write_packet(pack, c, row, words, scale, is_leader, tid, scale_slot)
+        def _lds_write_packet(row, words, scale, is_leader, v):
+            slot, _pair = scale_slot_of(v, n_virtual)
+            lds_write_packet(pack, c, row, words, scale, is_leader, v, slot)
 
-        def _pack_reduce_scatter(atoms, row0=None):
-            """Quantize each destination's slice of this tile into LDS.
+        def _pack_reduce_scatter(atoms, row0=None, sub=None):
+            """Quantize each destination's chunk of this tile into its LDS
+            packet (row = its index in ``push_peers``).
 
-            *atoms* is this thread's share of the whole tile, as loaded by
-            ``_load_tile_atoms``: always ``ATOMS`` (8) 16 B atoms. Destination *d*
-            owns ``atoms[d * rank_atoms : (d+1) * rank_atoms]``. Those packets
-            are later NT-stored into *d*'s reduce-scatter inbox. Our own
-            slice is never packed: it stays in registers.
+            *atoms* is this thread's ``a_tile`` atoms (``_load_tile_atoms``).
+            Atom split: atom ``d * rank_atoms + k`` is lane ``k * block + tid``
+            of destination ``d``'s packet, and our own atoms stay in
+            registers. Lane split: every atom of this thread is lane
+            ``a * w + l`` of its lanes' owner's packet; if that is us, the raw
+            atom goes to the own area's slot *sub* for the reduce instead.
             """
-            for j, dest in enumerate(push_peers):
-                for k in range_constexpr(rank_atoms):
-                    words, scale, is_leader = _codec_quant(
-                        c, atoms[dest * rank_atoms + k], lane, tid
-                    )
+            if const_expr(not lane_split):
+                for j, dest in enumerate(push_peers):
+                    for k in range_constexpr(rank_atoms):
+                        v = _vlane(k)
+                        words, scale, is_leader = _codec_quant(
+                            c, atoms[dest * rank_atoms + k], lane, v
+                        )
+                        if const_expr(lamport):
+                            words = lamport_safe_plane_words(c, words, v)
+                        _lds_write_packet(
+                            _row_in(row0, fx.Int32(j)), words, scale, is_leader, v
+                        )
+            else:
+                is_own = owner == fx.Int32(self_rank)
+                # The owner's index in ``push_peers``, which skips this rank.
+                push_j = owner - (owner > fx.Int32(self_rank)).select(
+                    fx.Int32(1), fx.Int32(0)
+                )
+                for a in range_constexpr(a_tile):
+                    v = _virt(a)
+                    # Every lane quantizes: the codec's shuffles span its group.
+                    words, scale, is_leader = _codec_quant(c, atoms[a], lane, v)
                     if const_expr(lamport):
-                        words = lamport_safe_plane_words(c, words, tid)
-                    _lds_write_packet(
-                        _row_in(row0, fx.Int32(j * rank_atoms + k)),
-                        words,
-                        scale,
-                        is_leader,
-                    )
+                        words = lamport_safe_plane_words(c, words, v)
+                    if is_own:
+                        _own_store(sub, v, atoms[a])
+                    else:
+                        _lds_write_packet(
+                            _row_in(row0, push_j), words, scale, is_leader, v
+                        )
 
-        def _pack_all_gather(accs, row0=None):
-            """Quantize the reduced slice and replicate it for every peer.
+        def _pack_all_gather(accs, row0=None, sub=None):
+            """Quantize our reduced chunk into the one all-gather packet, which
+            every destination gets, and decode it back as every peer will.
 
-            After reduce-scatter this rank holds ``rank_atoms`` reduced
-            atoms. Copy the same packets into every destination slot so the
-            NT fanout can push them into every peer's all-gather inbox, and
-            return our own chunk decoded from those same packets.
+            Returns our decoded atoms per round (atom split); the lane split
+            parks them in the own area's slot *sub*, since other threads read
+            them.
             """
             own = []
-            for k in range_constexpr(rank_atoms):
-                words, scale, is_leader = _codec_quant(c, accs[k], lane, tid)
+            for q in range_constexpr(rounds):
+                v = _vsafe(q)
+                act = _active(q)
+                words, scale, is_leader = _codec_quant(c, accs[q], lane, v)
                 if const_expr(lamport):
                     # Before our own decode below, so it decodes what the
                     # peers do.
-                    words = lamport_safe_plane_words(c, words, tid)
-                for j in range_constexpr(n_push):
-                    _lds_write_packet(
-                        _row_in(row0, fx.Int32(j * rank_atoms + k)),
-                        words,
-                        scale,
-                        is_leader,
-                    )
+                    words = lamport_safe_plane_words(c, words, v)
                 # The same scale arithmetic as a peer's decode of this packet,
                 # so every rank writes identical bits.
-                own.append(
-                    _codec_dequant(
-                        c,
-                        words,
-                        _ag_scale(_scale_from_word(c, scale, pair_in_slot)),
-                        tid,
-                    )
+                _slot, pair = scale_slot_of(v, n_virtual)
+                dq = _codec_dequant(
+                    c, words, _ag_scale(_scale_from_word(c, scale, pair)), v
                 )
+                if const_expr(act is None):
+                    _lds_write_packet(
+                        _row_in(row0, fx.Int32(0)), words, scale, is_leader, v
+                    )
+                    if const_expr(lane_split):
+                        _own_store(sub, v, dq)
+                else:
+                    if act:
+                        _lds_write_packet(
+                            _row_in(row0, fx.Int32(0)), words, scale, is_leader, v
+                        )
+                        _own_store(sub, v, dq)
+                own.append(dq)
             return own
 
-        def _fanout_nt(phase, inbox_src, sub, row0=None):
-            """NT-store one rank-tile from LDS to every destination's inbox
-            (``fanout_striped``), from the pack buffer at row *row0*."""
+        def _fanout_nt(phase, inbox_src, sub, row0=None, ag=False):
+            """NT-store our packet to every destination's inbox
+            (``fanout_striped``), from the pack buffer at row *row0*: each
+            destination's own packet, or with *ag* the one all-gather packet."""
 
             def _lds_ptr(j, k, vec_idx):
-                row = j
-                if const_expr(rank_atoms != 1):
-                    row = j * fx.Int32(rank_atoms) + fx.Int32(k)
+                row = fx.Int32(0) if const_expr(ag) else j
                 return smem_ptr + _pack_off(_row_in(row0, row), vec_idx)
 
             def _wire_i32(k, vec_idx):
-                if const_expr(rank_atoms != 1):
-                    vec_idx = vec_idx + fx.Int32(k * c.rank_tile_i32)
                 return _sub_tile_i32(phase, inbox_src, sub) + vec_idx
 
             fanout_striped(
                 stripes,
-                rank_atoms,
+                1,
                 push_peers,
                 peers,
                 sector_fastest,
@@ -667,16 +851,17 @@ def make_quick_allreduce_mesh_kernel(
             # (`recv_policy`), which bypass both caches.
             _acquire_inbox(acquire_scope)
 
-        def _recv_quantized(phase, src, sub, k=0):
+        def _recv_quantized(phase, src, sub, v):
+            """Virtual lane *v* of *src*'s packet in our inbox, read directly
+            (flag handshake: after ``_wait_release``)."""
             base = _sub_tile_i32(phase, src, sub)
-            if const_expr(k):
-                base = base + fx.Int32(k * c.rank_tile_i32)
+            slot, pair = scale_slot_of(v, n_virtual)
 
             def _get(off):
                 return _buffer_load(inbox, base + off, 1, fx.Int32, recv_policy)[0]
 
-            words, word = _codec_load(c, _get, tid, scale_slot)
-            return words, _scale_from_word(c, word, pair_in_slot)
+            words, word = _codec_load(c, _get, v, slot)
+            return words, _scale_from_word(c, word, pair)
 
         def _reduce_scattered(sub, own, polled=None):
             """Dequant-accumulate every peer's reduce-scatter packet for *sub*,
@@ -684,9 +869,10 @@ def make_quick_allreduce_mesh_kernel(
 
             *polled* is ``_lamport_recv``'s result on the Lamport handshake;
             on the flag handshake the packets are read here."""
-            accs = [None] * rank_atoms
+            accs = [None] * rounds
             for src in range_constexpr(world_size):
-                for k in range_constexpr(rank_atoms):
+                for k in range_constexpr(rounds):
+                    v = _vsafe(k)
                     if const_expr(src == self_rank):
                         if const_expr(accs[k] is None):
                             accs[k] = own[k]
@@ -695,14 +881,14 @@ def make_quick_allreduce_mesh_kernel(
                     else:
                         if const_expr(polled is None):
                             words, scale = _recv_quantized(
-                                PHASE_REDUCE_SCATTER, fx.Int32(src), sub, k
+                                PHASE_REDUCE_SCATTER, fx.Int32(src), sub, v
                             )
                         else:
                             words, scale = polled[(src, k)]
                         if const_expr(accs[k] is None):
-                            accs[k] = _codec_dequant(c, words, scale, tid)
+                            accs[k] = _codec_dequant(c, words, scale, v)
                         else:
-                            accs[k] = _codec_dequant(c, words, scale, tid, accs[k])
+                            accs[k] = _codec_dequant(c, words, scale, v, accs[k])
             if const_expr(isinstance(polled, _LazyPolled)):
                 polled.finish()
             return accs
@@ -715,18 +901,34 @@ def make_quick_allreduce_mesh_kernel(
             into each packet's group scale.
             """
             gathered = []
+            if const_expr(lane_split):
+                # Every atom comes from the rank that owns this thread's lanes:
+                # a peer's packet in the inbox, or our own decoded chunk.
+                from_inbox = owner != fx.Int32(self_rank)
+                for a in range_constexpr(a_tile):
+                    v = _virt(a)
+                    if const_expr(polled is None):
+                        words, scale = _recv_quantized(
+                            PHASE_ALL_GATHER, owner, sub, v
+                        )
+                    else:
+                        words, scale = polled[a]
+                    peer = _codec_dequant(c, words, _ag_scale(scale), v)
+                    gathered.append(from_inbox.select(peer, _own_load(sub, v)))
+                return gathered
             for src in range_constexpr(world_size):
                 for k in range_constexpr(rank_atoms):
                     if const_expr(src == self_rank):
                         gathered.append(own[k])
                     else:
+                        v = _vlane(k)
                         if const_expr(polled is None):
                             words, scale = _recv_quantized(
-                                PHASE_ALL_GATHER, fx.Int32(src), sub, k
+                                PHASE_ALL_GATHER, fx.Int32(src), sub, v
                             )
                         else:
                             words, scale = polled[(src, k)]
-                        gathered.append(_codec_dequant(c, words, _ag_scale(scale), tid))
+                        gathered.append(_codec_dequant(c, words, _ag_scale(scale), v))
             if const_expr(isinstance(polled, _LazyPolled)):
                 polled.finish()
             return gathered
@@ -744,7 +946,7 @@ def make_quick_allreduce_mesh_kernel(
             if const_expr(knobs.prio != 0):
                 rocdl.s_setprio(level)
 
-        def _lamport_fanout(buf, sub, row0=None, keep_prio=False):
+        def _lamport_fanout(buf, sub, row0=None, keep_prio=False, ag=False):
             """Push one sub-tile into every peer's slot for this rank in *buf*.
 
             No drain and no flag: the packet words are their own flag. On a
@@ -754,7 +956,7 @@ def make_quick_allreduce_mesh_kernel(
             polls next passes *keep_prio*, and the poll resets it.
             """
             _prio(knobs.prio)
-            _fanout_nt(buf, rank, sub, row0)
+            _fanout_nt(buf, rank, sub, row0, ag)
             lamport_pushed(release_scope)
             if const_expr(not keep_prio):
                 _prio(0)
@@ -770,7 +972,7 @@ def make_quick_allreduce_mesh_kernel(
                 lamport_rearm_dwords(inbox, rearm, rearm_cm)
             _prio(0)
 
-        def _lamport_recv(buf, sub):
+        def _lamport_recv(buf, sub, ag=False):
             """Every peer's packet of *sub* in *buf*, ``{(src, k): (words,
             scale)}``, once none of the dwords this thread reads is the
             sentinel (``lamport_poll``, ``poll_sleep`` knob); then put the
@@ -789,17 +991,58 @@ def make_quick_allreduce_mesh_kernel(
             before a dword of this round has been decoded and every lane of a
             wave has left every spin, which the shared-dword re-arm needs.
             """
-            keys = [(src, k) for src in push_peers for k in range_constexpr(rank_atoms)]
-            offs, rearm = lamport_offsets(
-                c,
-                tid,
-                scale_slot,
-                (
-                    _sub_tile_i32(buf, fx.Int32(src), sub)
-                    + fx.Int32(k * c.rank_tile_i32)
-                    for src, k in keys
-                ),
-            )
+            # (key, packet base, virtual lane, liveness or None) per packet lane
+            # this thread reads: (source, round) for the reduce-scatter and the
+            # atom split's all-gather; atom ``a`` of the lane split's all-gather,
+            # from the rank that owns this thread's lanes.
+            if const_expr(lane_split and ag):
+                from_inbox = owner != fx.Int32(self_rank)
+                base = _sub_tile_i32(buf, owner, sub)
+                reads = [(a, base, _virt(a), from_inbox) for a in range_constexpr(a_tile)]
+            else:
+                reads = [
+                    (
+                        (src, k),
+                        _sub_tile_i32(buf, fx.Int32(src), sub),
+                        _vsafe(k),
+                        _active(k),
+                    )
+                    for src in push_peers
+                    for k in range_constexpr(rounds)
+                ]
+            offs, rearm, pairs = [], [], []
+            for _key, base, v, act in reads:
+                slot, pair = scale_slot_of(v, n_virtual)
+                pairs.append(pair)
+                for off, pred in lamport_slots(c, v, slot):
+                    offs.append(base + off)
+                    if const_expr(act is not None):
+                        pred = act if pred is True else pred & act
+                    rearm.append((base + off, pred))
+            keys = [key for key, *_ in reads]
+            per = len(offs) // len(reads)
+
+            def _decode(got, i):
+                words, word = split_lamport_packet(
+                    c, [got[i * per + e] for e in range_constexpr(per)]
+                )
+                return words, _scale_from_word(c, word, pairs[i])
+
+            if const_expr(any(r[3] is not None for r in reads)):
+                # Some lanes read nothing live (a lane split's partial round,
+                # or its own lanes): they neither spin, which could never end,
+                # nor re-arm, which could race the real reader.
+                first = lamport_first_reads(inbox, offs)
+                addrs = lamport_addrs(self_inbox, offs)
+                got = fx.Vector.from_elements(first, fx.Int32)
+                while _pending(got, reads, per):
+                    if const_expr(knobs.poll_sleep != 0):
+                        rocdl.s_sleep(knobs.poll_sleep)
+                    got = fx.Vector.from_elements(
+                        [_load_flag(x) for x in addrs], fx.Int32
+                    )
+                _lamport_rearm(rearm)
+                return {key: _decode(got, i) for i, key in enumerate(keys)}
             if const_expr(knobs.recv_order == "per_source"):
                 first = lamport_first_reads(inbox, offs)
                 addrs = lamport_addrs(self_inbox, offs)
@@ -814,19 +1057,28 @@ def make_quick_allreduce_mesh_kernel(
                         knobs.poll_sleep,
                     )
                     return {
-                        (src, k): (words, _scale_from_word(c, word, pair_in_slot))
-                        for k, (words, word) in enumerate(
-                            lamport_packets(c, got, rank_atoms)
-                        )
+                        keys[i * rounds + k]: _decode(got, k)
+                        for k in range_constexpr(rounds)
                     }
 
                 return _LazyPolled(_fetch, lambda: _lamport_rearm(rearm))
             got = lamport_poll(inbox, self_inbox, offs, knobs.poll_sleep)
             _lamport_rearm(rearm)
-            return {
-                key: (words, _scale_from_word(c, word, pair_in_slot))
-                for key, (words, word) in zip(keys, lamport_packets(c, got, len(keys)))
-            }
+            return {key: _decode(got, i) for i, key in enumerate(keys)}
+
+        def _pending(got, reads, per):
+            """Whether a live read of *got* is still the sentinel."""
+            hit = None
+            for i, (_key, _base, _v, act) in enumerate(reads):
+                h = _any_sentinel(
+                    fx.Vector.from_elements(
+                        [got[i * per + e] for e in range_constexpr(per)], fx.Int32
+                    )
+                )
+                if const_expr(act is not None):
+                    h = h & act
+                hit = h if hit is None else hit | h
+            return hit
 
         def _next_buf(buf):
             nxt = buf + fx.Int32(1)
@@ -883,14 +1135,29 @@ def make_quick_allreduce_mesh_kernel(
 
         # ST>1 carries nothing in registers between the three super-tile
         # loops; these move our own share and reduced chunk instead.
-        def _load_own_share(tile, k):
-            """Our reduce-scatter share of *tile*, reloaded from the input."""
-            return _load_atom(tile, self_rank * rank_atoms + k)
+        def _load_own_share(tile, sub):
+            """Our reduce-scatter share of sub-tile *sub*: reloaded from the
+            input (atom split), or the own area's slot (lane split)."""
+            if const_expr(lane_split):
+                return _own_atoms(None, sub)
+            return [
+                _load_atom(tile, self_rank * rank_atoms + k)
+                for k in range_constexpr(rank_atoms)
+            ]
+
+        def _stash_own_chunk(tile, own_ag):
+            """Park our decoded chunk for the third loop: in ``out`` (atom
+            split, ``_stash_own``); the lane split keeps it in the own area."""
+            if const_expr(not lane_split):
+                for k in range_constexpr(rank_atoms):
+                    _stash_own(tile, self_rank * rank_atoms + k, own_ag[k])
 
         def _unstash_own_chunk(tile):
             """The own slot for ``_recv_all_gather`` in the third loop: what
             ``_stash_own`` parked, or ``None`` per atom where that store was
-            already final."""
+            already final (atom split); unused by the lane split."""
+            if const_expr(lane_split):
+                return None
             return [
                 _unstash_own(tile, self_rank * rank_atoms + k)
                 for k in range_constexpr(rank_atoms)
@@ -912,21 +1179,22 @@ def make_quick_allreduce_mesh_kernel(
             ag_buf = _next_buf(color)
             rs_row0 = None  # pack 0 of the tile: the first buffer
             ag_row0 = fx.Int32(pack_rows) if const_expr(lds_bufs == 2) else None
+            sub0 = fx.Int32(0)
             _pack_free()
-            _pack_reduce_scatter(atoms, rs_row0)
+            _pack_reduce_scatter(atoms, rs_row0, sub0)
             _pack_join()
-            _lamport_fanout(color, fx.Int32(0), rs_row0, keep_prio=True)
+            _lamport_fanout(color, sub0, rs_row0, keep_prio=True)
             _rearm_round(color)
-            polled = _lamport_recv(color, fx.Int32(0))
-            acc = _reduce_scattered(fx.Int32(0), _own_atoms(atoms), polled)
+            polled = _lamport_recv(color, sub0)
+            acc = _reduce_scattered(sub0, _own_atoms(atoms, sub0), polled)
 
             _pack_free()
-            own_ag = _pack_all_gather(acc, ag_row0)
+            own_ag = _pack_all_gather(acc, ag_row0, sub0)
             _pack_join()
-            _lamport_fanout(ag_buf, fx.Int32(0), ag_row0, keep_prio=True)
+            _lamport_fanout(ag_buf, sub0, ag_row0, keep_prio=True, ag=True)
             _rearm_round(ag_buf)
-            polled = _lamport_recv(ag_buf, fx.Int32(0))
-            gathered = _recv_all_gather(fx.Int32(0), own_ag, polled)
+            polled = _lamport_recv(ag_buf, sub0, ag=True)
+            gathered = _recv_all_gather(sub0, own_ag, polled)
             _finish_tile(tile, gathered, pre)
             return _next_buf(ag_buf)
 
@@ -948,7 +1216,7 @@ def make_quick_allreduce_mesh_kernel(
                     atoms = _load_tile_atoms(tile)
                     rs_row0 = _stage_row0(s)
                     _pack_free()
-                    _pack_reduce_scatter(atoms, rs_row0)
+                    _pack_reduce_scatter(atoms, rs_row0, s)
                     _pack_join()
                     _lamport_fanout(color, s, rs_row0)
                 _rearm_round(color)
@@ -957,25 +1225,22 @@ def make_quick_allreduce_mesh_kernel(
                 # not once the whole group has.
                 for s in range(fx.Int32(0), n_this, fx.Int32(1)):
                     tile = bid + (i + s) * n_blocks
-                    own_rs = [
-                        _load_own_share(tile, k) for k in range_constexpr(rank_atoms)
-                    ]
+                    own_rs = _load_own_share(tile, s)
                     ag_row0 = _stage_row0(n_this + s)
                     _prio(knobs.prio)
                     polled = _lamport_recv(color, s)
                     acc = _reduce_scattered(s, own_rs, polled)
                     _pack_free()
-                    own_ag = _pack_all_gather(acc, ag_row0)
-                    for k in range_constexpr(rank_atoms):
-                        _stash_own(tile, self_rank * rank_atoms + k, own_ag[k])
+                    own_ag = _pack_all_gather(acc, ag_row0, s)
+                    _stash_own_chunk(tile, own_ag)
                     _pack_join()
-                    _lamport_fanout(ag_buf, s, ag_row0)
+                    _lamport_fanout(ag_buf, s, ag_row0, ag=True)
                 _rearm_round(ag_buf)
 
                 for s in range(fx.Int32(0), n_this, fx.Int32(1)):
                     tile = bid + (i + s) * n_blocks
                     _prio(knobs.prio)
-                    polled = _lamport_recv(ag_buf, s)
+                    polled = _lamport_recv(ag_buf, s, ag=True)
                     gathered = _recv_all_gather(s, _unstash_own_chunk(tile), polled)
                     _finish_tile(tile, gathered, None)
 
@@ -985,19 +1250,21 @@ def make_quick_allreduce_mesh_kernel(
                 tile = bid + i * n_blocks
                 atoms = _load_tile_atoms(tile)
                 pre = _prefetch(tile)
-                _pack_reduce_scatter(atoms)
+                sub0 = fx.Int32(0)
+                _pack_reduce_scatter(atoms, None, sub0)
                 gpu.barrier()
-                _fanout_nt(PHASE_REDUCE_SCATTER, rank, fx.Int32(0))
+                _fanout_nt(PHASE_REDUCE_SCATTER, rank, sub0)
                 _publish(PHASE_REDUCE_SCATTER, rank, color)
 
                 _wait_release(PHASE_REDUCE_SCATTER, color)
                 # ST=1 keeps the whole tile in registers across the wait, so
-                # our share is simply read back out of it.
-                acc = _reduce_scattered(fx.Int32(0), _own_atoms(atoms))
+                # our share is simply read back out of it (atom split), or out
+                # of the own area (lane split).
+                acc = _reduce_scattered(sub0, _own_atoms(atoms, sub0))
 
-                own_ag = _pack_all_gather(acc)
+                own_ag = _pack_all_gather(acc, None, sub0)
                 gpu.barrier()
-                _fanout_nt(PHASE_ALL_GATHER, rank, fx.Int32(0))
+                _fanout_nt(PHASE_ALL_GATHER, rank, sub0, ag=True)
                 _publish(PHASE_ALL_GATHER, rank, color)
 
                 _wait_release(PHASE_ALL_GATHER, color)
@@ -1016,7 +1283,7 @@ def make_quick_allreduce_mesh_kernel(
                 for s in range(fx.Int32(0), n_this, fx.Int32(1)):
                     tile = bid + (i + s) * n_blocks
                     atoms = _load_tile_atoms(tile)
-                    _pack_reduce_scatter(atoms)
+                    _pack_reduce_scatter(atoms, None, s)
                     gpu.barrier()
                     _fanout_nt(PHASE_REDUCE_SCATTER, rank, s)
                     if (s + fx.Int32(1)) < n_this:
@@ -1039,15 +1306,12 @@ def make_quick_allreduce_mesh_kernel(
                     # chunk is stored now rather than carried to the third loop;
                     # the all-gather publish below releases it.
                     tile = bid + (i + s) * n_blocks
-                    own_rs = [
-                        _load_own_share(tile, k) for k in range_constexpr(rank_atoms)
-                    ]
+                    own_rs = _load_own_share(tile, s)
                     acc = _reduce_scattered(s, own_rs)
-                    own_ag = _pack_all_gather(acc)
-                    for k in range_constexpr(rank_atoms):
-                        _stash_own(tile, self_rank * rank_atoms + k, own_ag[k])
+                    own_ag = _pack_all_gather(acc, None, s)
+                    _stash_own_chunk(tile, own_ag)
                     gpu.barrier()
-                    _fanout_nt(PHASE_ALL_GATHER, rank, s)
+                    _fanout_nt(PHASE_ALL_GATHER, rank, s, ag=True)
                     if (s + fx.Int32(1)) < n_this:
                         rocdl.s_waitcnt(lgkmcnt=0)
                         gpu.barrier()
@@ -1183,9 +1447,14 @@ def make_quick_allreduce_mesh_kernel(
     # both have to be part of the symbol name -- two variants that differ only
     # in cache bits or wire format must not collide in the JIT cache.
     tag = f"{SCALE_CODEC_TAG}_ws{world_size}_r{self_rank}_st{super_tile}_g{grid}"
-    tag += f"_{inbox_memory}_{codec}_b{block}" + epilogue.tag
+    tag += f"_{inbox_memory}_{codec}_b{block}"
+    if lane_split:
+        tag += f"_a{a_tile}"
+    tag += epilogue.tag
     if lamport:
         tag += "_lamport"
+    if lane_split:
+        tag += "_ls"
     tag += knobs.tag()
     launcher = (
         launch_quick_allreduce_mesh_fused
@@ -1219,6 +1488,8 @@ def make_quick_allreduce_mesh_kernel(
         "flag_policy": flag_policy,
         "release_scope": release_scope,
         "rank_atoms": rank_atoms,
+        "tile_atoms": a_tile,
+        "virtual_block": n_virtual,
         "grid": grid,
         "block": block,
         "rank": self_rank,

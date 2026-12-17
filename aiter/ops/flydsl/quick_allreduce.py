@@ -111,6 +111,7 @@ from .kernels.comm.quick_allreduce_hier import (
     make_quick_allreduce_hier_kernel,
 )
 from .kernels.comm.quick_allreduce_mesh import (
+    ls_geometry,
     DEFAULT_DIVISOR,
     make_quick_allreduce_mesh_kernel,
     mesh_fanout_fits,
@@ -229,6 +230,7 @@ def _build_mesh(
     low_latency=False,
     handshake="flag",
     knobs=DEFAULT_MESH_KNOBS,
+    tile_atoms=None,
 ):
     if rs_codec != ag_codec:
         raise ValueError(
@@ -250,6 +252,7 @@ def _build_mesh(
         low_latency=low_latency,
         handshake=handshake,
         knobs=knobs,
+        tile_atoms=tile_atoms,
     )
 
 
@@ -1179,6 +1182,7 @@ class FlyQuickAllReduceRMSNorm:
         low_latency: bool | None = None,
         handshake: str | None = None,
         tuning: MeshKnobs | str | None = None,
+        tile_atoms: int | None = None,
     ):
         check_world_size(world_size)
         if handshake is not None and handshake not in HANDSHAKES:
@@ -1311,15 +1315,27 @@ class FlyQuickAllReduceRMSNorm:
                     f"{str(tuning)!r}"
                 )
             self._pins["knobs"] = tuning
+        # ``tile_atoms`` pins the lane-split build
+        # (``FusedTwoShotRung.tile_atoms``) on every rung, at the pinned
+        # ``block``; None keeps each rung's own.
+        self.tile_atoms = None
+        if tile_atoms is not None:
+            if algorithm != "mesh" or self.block is None:
+                raise ValueError("tile_atoms needs algorithm='mesh' and a pinned block")
+            self.tile_atoms = int(tile_atoms)
+            self._pins["tile_atoms"] = self.tile_atoms
         # hidden -> (that width's ladder, its grid cap per
-        # (super-tile, low_latency, knobs, block)).
+        # (super-tile, low_latency, knobs, block, tile_atoms)).
         self._ladders: dict[
-            int, tuple[tuple, dict[tuple[int, bool, MeshKnobs, int | None], int]]
+            int,
+            tuple[
+                tuple, dict[tuple[int, bool, MeshKnobs, int | None, int | None], int]
+            ],
         ] = {}
 
-        # (hidden, super_tile, mxfp4, low_latency, knobs, block) -> (engine,
-        # spec). MXFP4 builds, low-latency builds and each rung block are
-        # separate engines, built on first use.
+        # (hidden, super_tile, mxfp4, low_latency, knobs, block, tile_atoms) ->
+        # (engine, spec). MXFP4 builds, low-latency builds and each rung block
+        # and tile_atoms are separate engines, built on first use.
         self._by_cfg: dict[tuple, tuple] = {}
         try:
             for h in sorted({int(x) for x in hiddens}):
@@ -1331,6 +1347,8 @@ class FlyQuickAllReduceRMSNorm:
     #: The engine of a registered schedule (``algorithm="pull"``), which has
     #: none of the inbox / ladder / geometry state below; ``None`` otherwise.
     _registered_engine = None
+    #: The lane-split mesh's atoms per tile (prototype pin), or None.
+    tile_atoms = None
 
     def _init_registered(
         self,
@@ -1436,6 +1454,30 @@ class FlyQuickAllReduceRMSNorm:
     def _supports_hidden(self) -> dict[int, bool]:
         return {}
 
+    @staticmethod
+    def _tile_bytes(
+        block: int, atoms_per_row: int, hidden: int, tile_atoms: int | None = None
+    ) -> int:
+        """HBM bytes of one tile: ``ATOMS / atoms_per_row`` rows of *hidden*,
+        or ``block`` threads of ``tile_atoms`` atoms on a lane-split build."""
+        if tile_atoms is not None:
+            return int(block) * int(tile_atoms) * 16
+        return ATOMS // atoms_per_row * int(hidden) * 2
+
+    def _tile_atoms_for(self, rung_tile_atoms: int | None, mxfp4: bool = False):
+        """The ``tile_atoms`` a rung builds with: the constructor pin, else the
+        rung's. None for an MXFP4 build, which keeps the width's own geometry,
+        and under a constructor ``block`` or ``atoms_per_row`` pin without
+        ``tile_atoms``: like ``_block_for``, that pin overrides every rung's
+        geometry with the atom-split build."""
+        if mxfp4:
+            return None
+        if self.tile_atoms is not None:
+            return self.tile_atoms
+        if self.block is not None or self.atoms_per_row is not None:
+            return None
+        return rung_tile_atoms
+
     def supports_hidden(self, hidden: int) -> bool:
         """Whether a fused build exists for hidden dim, padded ones included.
 
@@ -1447,6 +1489,14 @@ class FlyQuickAllReduceRMSNorm:
             return self._registered_engine.supports_hidden(hidden)
         got = self._supports_hidden.get(hidden)
         if got is None:
+            if self.tile_atoms is not None:
+                try:
+                    ls_geometry(hidden, self.block, self.tile_atoms, self.world_size)
+                    got = True
+                except ValueError:
+                    got = False
+                self._supports_hidden[hidden] = got
+                return got
             got = self._supports_hidden[hidden] = bool(
                 self._native_opts(hidden) or self._padded_opts(hidden)
             )
@@ -1480,7 +1530,10 @@ class FlyQuickAllReduceRMSNorm:
         self, hidden: int, block: int | None = None
     ) -> tuple[tuple[int, int], ...]:
         """``(block, atoms_per_row)`` options of this width without padding,
-        restricted to the rung's *block* if set."""
+        restricted to the rung's *block* if set. None on the lane-split mesh,
+        whose geometry is its own (``_geom_for``)."""
+        if self.tile_atoms is not None:
+            return ()
         opts = quick_reduce_row_block_options(
             int(hidden), self.world_size, wide_rows=self._wide_rows(hidden, block)
         )
@@ -1524,7 +1577,11 @@ class FlyQuickAllReduceRMSNorm:
         )
 
     def _geom_for(
-        self, hidden: int, block: int | None = None, mxfp4: bool = False
+        self,
+        hidden: int,
+        block: int | None = None,
+        mxfp4: bool = False,
+        tile_atoms: int | None = None,
     ) -> tuple[int, int, int]:
         """``(block, atoms_per_row, h_pad)`` for hidden dim at a rung's *block*
         (``FusedTwoShotRung.block``; None: the width's geometry).
@@ -1536,6 +1593,18 @@ class FlyQuickAllReduceRMSNorm:
         uses the width's own geometry.
         """
         hidden = int(hidden)
+        if mxfp4 and self.tile_atoms is not None:
+            raise ValueError("the lane-split mesh has no MXFP4 build")
+        ta = self._tile_atoms_for(tile_atoms, mxfp4)
+        if ta is not None:
+            # A lane-split rung (``FusedTwoShotRung.tile_atoms``): a row is
+            # ``ta`` atoms, never padded. Its MXFP4 build takes the branch below
+            # with ``block`` None, the width's own geometry.
+            blk = self._block_for(block)
+            ls_geometry(hidden, blk, ta, self.world_size)
+            return blk, ta, hidden
+        if mxfp4 and tile_atoms is not None:
+            block = None
         if mxfp4 and block is not None:
             got = self._geom_for(hidden, block)
             if got[2] != hidden:
@@ -1601,10 +1670,10 @@ class FlyQuickAllReduceRMSNorm:
             return hidden
         if nbytes is not None:
             rung = select_rung(self._ladder(hidden)[0], int(nbytes))
-            return self._geom_for(hidden, rung.block, mxfp4)[2]
+            return self._geom_for(hidden, rung.block, mxfp4, rung.tile_atoms)[2]
         return max(
-            self._geom_for(hidden, b, mxfp4)[2]
-            for b in {r.block for r in self._ladder(hidden)[0]}
+            self._geom_for(hidden, b, mxfp4, ta)[2]
+            for b, ta in {(r.block, r.tile_atoms) for r in self._ladder(hidden)[0]}
         )
 
     def _grid_for(
@@ -1636,7 +1705,7 @@ class FlyQuickAllReduceRMSNorm:
         return max(1, int(shared.item()))
 
     def _ladder(self, hidden: int) -> tuple[tuple, dict[tuple, int]]:
-        """``(rungs, grid cap per (super-tile, low_latency, knobs, block))`` at
+        """``(rungs, grid cap per (super-tile, low_latency, knobs, block, tile_atoms))`` at
         *hidden*: the policy's
         ladder for this width, or its default ladder, with the pins applied.
 
@@ -1655,6 +1724,17 @@ class FlyQuickAllReduceRMSNorm:
             if "handshake" in self._pins and "knobs" not in self._pins:
                 rungs = [_pin_handshake(r, self._pins["handshake"]) for r in rungs]
             rungs = tuple(dataclasses.replace(r, **self._pins) for r in rungs)
+            # A constructor block / atoms_per_row pins the atom-split
+            # geometry, so it runs a lane-split rung atom-split.
+            geometry_pinned = self.block is not None or self.atoms_per_row is not None
+            rungs = tuple(
+                dataclasses.replace(r, tile_atoms=None)
+                if r.tile_atoms is not None
+                and self.tile_atoms is None
+                and geometry_pinned
+                else r
+                for r in rungs
+            )
             named = {r.handshake for r in rungs}
             if len(named) != 1:
                 raise ValueError(
@@ -1664,17 +1744,18 @@ class FlyQuickAllReduceRMSNorm:
             by_cap = {}
             for r in rungs:
                 by_cap.setdefault(
-                    (r.super_tile, r.low_latency, r.knobs, r.block), r.grid_cap
+                    (r.super_tile, r.low_latency, r.knobs, r.block, r.tile_atoms),
+                    r.grid_cap,
                 )
-            # One ST=1 fallback per (knobs, block), so a rung falls back to a
-            # kernel with its own knobs and geometry.
-            for kn, blk in {(k, b) for _st, _ll, k, b in list(by_cap)}:
+            # One ST=1 fallback per (knobs, block, tile_atoms), so a rung falls
+            # back to a kernel with its own knobs and geometry.
+            for kn, blk, ta in {(k, b, a) for _st, _ll, k, b, a in list(by_cap)}:
                 by_cap.setdefault(
-                    (1, False, kn, blk),
+                    (1, False, kn, blk, ta),
                     min(
                         c
-                        for (_st, _ll, k, b), c in by_cap.items()
-                        if (k, b) == (kn, blk)
+                        for (_st, _ll, k, b, a), c in by_cap.items()
+                        if (k, b, a) == (kn, blk, ta)
                     ),
                 )
             got = self._ladders[hidden] = (
@@ -1682,21 +1763,31 @@ class FlyQuickAllReduceRMSNorm:
                 dict(
                     sorted(
                         by_cap.items(),
-                        key=lambda kv: (*kv[0][:2], str(kv[0][2]), kv[0][3] or 0),
+                        key=lambda kv: (
+                            *kv[0][:2],
+                            str(kv[0][2]),
+                            kv[0][3] or 0,
+                            kv[0][4] or 0,
+                        ),
                     )
                 ),
             )
         return got
 
     @staticmethod
-    def _low_latency_at(low_latency: bool, block: int) -> bool:
+    def _low_latency_at(
+        low_latency: bool, block: int, tile_atoms: int | None = None
+    ) -> bool:
         """Whether a rung builds low-latency at the *block* it resolved to.
 
-        A low-latency rung is ``LOW_LATENCY_BLOCK`` threads wide. On a padded
-        rung an MXFP4 build cannot pad and takes the width's own geometry
-        (``_geom_for``), whose block may be another: that build runs without
-        the low-latency prefetch, which changes no result."""
-        return bool(low_latency) and int(block) == LOW_LATENCY_BLOCK
+        An atom-split low-latency rung is ``LOW_LATENCY_BLOCK`` threads wide; a
+        lane-split one (*tile_atoms*) may be any block. On a padded or
+        lane-split rung an MXFP4 build takes the width's own atom-split
+        geometry (``_geom_for``), whose block may be another: that build runs
+        without the low-latency prefetch, which changes no result."""
+        if not low_latency:
+            return False
+        return tile_atoms is not None or int(block) == LOW_LATENCY_BLOCK
 
     def _build_hidden(self, hidden: int, mxfp4: bool = False) -> None:
         """Build every rung for *hidden*, the MXFP4-quantizing ones when *mxfp4*.
@@ -1713,10 +1804,13 @@ class FlyQuickAllReduceRMSNorm:
                 hidden, self.world_size, self.block, wide_rows=self._wide_rows(hidden)
             )
         rungs, by_cap = self._ladder(hidden)
-        for (st, low_latency, kn, rung_block), rung_cap in by_cap.items():
-            block, atoms_per_row, h_pad = self._geom_for(hidden, rung_block, mxfp4)
-            low_latency = self._low_latency_at(low_latency, block)
-            key = (hidden, st, bool(mxfp4), low_latency, kn, block)
+        for (st, low_latency, kn, rung_block, rung_ta), rung_cap in by_cap.items():
+            block, atoms_per_row, h_pad = self._geom_for(
+                hidden, rung_block, mxfp4, rung_ta
+            )
+            ta = self._tile_atoms_for(rung_ta, mxfp4)
+            low_latency = self._low_latency_at(low_latency, block, ta)
+            key = (hidden, st, bool(mxfp4), low_latency, kn, block, ta)
             if key in self._by_cfg:
                 continue
             check_build_outside_capture(owner="FlyQuickAllReduceRMSNorm", hidden=hidden)
@@ -1736,14 +1830,16 @@ class FlyQuickAllReduceRMSNorm:
                 handshake=rungs[0].handshake,
                 **({"low_latency": True} if low_latency else {}),
                 **({"knobs": kn} if self._algo.has_knobs else {}),
+                **({"tile_atoms": ta} if ta is not None else {}),
             )
-            if spec["hbm_tile_bytes"] != ATOMS // atoms_per_row * hidden * 2:
+            tile_bytes = self._tile_bytes(block, atoms_per_row, hidden, ta)
+            if spec["hbm_tile_bytes"] != tile_bytes:
                 # ``_pick_cfg`` computes the tile size without a build; check
                 # that it matches the kernel.
                 raise AssertionError(
                     f"fused {self._algo.name} at hidden={hidden}, block={block}: "
                     f"hbm_tile_bytes={spec['hbm_tile_bytes']}, expected "
-                    f"{ATOMS // atoms_per_row * hidden * 2}"
+                    f"{tile_bytes}"
                 )
             if spec["lds_bytes"] * (2 if low_latency else 1) > self._lds_capacity:
                 raise ValueError(
@@ -1791,19 +1887,26 @@ class FlyQuickAllReduceRMSNorm:
         rungs, by_cap = self._ladder(hidden)
         rung = select_rung(rungs, live_bytes)
         want, low_latency, kn = rung.super_tile, rung.low_latency, rung.knobs
-        block, atoms_per_row, _h_pad = self._geom_for(hidden, rung.block, mxfp4)
-        low_latency = self._low_latency_at(low_latency, block)
-        tile_bytes = ATOMS // atoms_per_row * hidden * 2
+        block, atoms_per_row, _h_pad = self._geom_for(
+            hidden, rung.block, mxfp4, rung.tile_atoms
+        )
+        ta = self._tile_atoms_for(rung.tile_atoms, mxfp4)
+        low_latency = self._low_latency_at(low_latency, block, ta)
+        tile_bytes = self._tile_bytes(block, atoms_per_row, hidden, ta)
         num_tiles = max(1, -(-int(live_bytes) // tile_bytes))
         if want != 1:
             if self._batch_publishes:
                 want = want if num_tiles >= want else 1
             else:
-                key = (hidden, want, bool(mxfp4), False, kn, block)
+                key = (hidden, want, bool(mxfp4), False, kn, block, ta)
                 built = self._by_cfg.get(key)
-                grid = built[0].grid if built else by_cap[(want, False, kn, rung.block)]
+                grid = (
+                    built[0].grid
+                    if built
+                    else by_cap[(want, False, kn, rung.block, rung.tile_atoms)]
+                )
                 want = want if num_tiles > grid else 1
-        key = (hidden, want, bool(mxfp4), bool(low_latency), kn, block)
+        key = (hidden, want, bool(mxfp4), bool(low_latency), kn, block, ta)
         if key not in self._by_cfg:
             self._build_hidden(hidden, mxfp4)
         return key, num_tiles

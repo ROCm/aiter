@@ -335,6 +335,38 @@ pass. That is why the TP8 xGMI ladders run block 128 only up to 4 MiB: past
 it the workgroups take a second tile, and the build is about 40 % slower than
 block 256.
 
+A mesh rung of a width's ladder can also set `tile_atoms` with its `block`
+(`FusedTwoShotRung.tile_atoms`). That picks the **lane-split** build
+(`make_quick_allreduce_mesh_kernel(tile_atoms=A)`):
+
+* A tile is `A` atoms of `block` threads. A token row is `A` atoms of
+  `T = hidden / (8 A)` consecutive threads.
+* Each rank owns `block / world_size` lanes of every atom, rather than whole
+  atoms. On the wire, a rank's share is one packet of `A * block /
+  world_size` lanes, padded to the 64 B sector grid.
+
+The block no longer follows the width, and nothing is padded. Every multiple
+of 1024 up to 8192 builds at blocks 128, 256 and 512, including 5120, whose
+only atom-split block is 640. The loader checks the geometry at the width
+(`allreduce_policy.lane_split_geometry`). An MXFP4 build of a lane-split rung
+uses the width's own atom-split geometry.
+
+Both ownerships run the same kernel body. Unit (atom `a`, thread `i`) of a tile
+maps to (owner rank, virtual lane `v` of the owner's packet). The owner reduces
+`v` on thread `v % block`, in round `v // block`:
+
+* **Atom split**: owner `a // rank_atoms`, `v = (a % rank_atoms) * block + i`.
+  The reducing thread holds the unit, so its own share stays in registers.
+* **Lane split**: owner `i // w`, `v = a * w + i % w`. Its own share passes
+  through an LDS area, one slot per sub-tile.
+
+A rank's chunk is one packet of `rank_atoms * block` or `tile_atoms * w` lanes
+(`codecs_for_virtual_block`). The all-gather packet is staged once and pushed
+to every peer. So the lane split takes everything the atom split does: either
+handshake, any super-tile, every codec and knob, and the low-latency build. A
+lane-split low-latency rung may be any block; an atom-split one is 256
+threads.
+
 A split row (one token row over several workgroups, from a `split` rung of
 the one-shot ladder) joins its sum of squares through HBM:
 

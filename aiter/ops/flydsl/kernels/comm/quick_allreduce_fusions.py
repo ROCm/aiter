@@ -54,6 +54,8 @@ from ...allreduce_policy import (
 from .transport import (
     ATOMS,
     WAVE,
+    _buffer_load,
+    _buffer_ptr,
     atom_bf16_to_f32,
     atom_f32_to_bf16,
     make_hbm_operand,
@@ -297,12 +299,24 @@ class RowIO:
     tensor bounded by the live payload.
     """
 
-    def __init__(self, *, operand, atom_row, copy, copy_atom, atoms_per_tile):
+    def __init__(
+        self, *, operand, atom_row, copy, copy_atom, atoms_per_tile, gain=None
+    ):
         self.operand = operand
         self._atom_row = atom_row
         self._copy = copy
         self._copy_atom = copy_atom
         self._atoms_per_tile = atoms_per_tile
+        self._gain = gain
+
+    def load_gain(self, buf, ptr_i64, atom):
+        """This thread's 16 B of *atom* of the gain row (``hidden`` wide, the
+        same for every token). *buf* is ``operand(ptr, records=hidden * 2)``;
+        a row-group build reads the raw pointer instead, since its row groups
+        all take the same columns."""
+        if self._gain is None:
+            return self.load(buf, fx.Int32(0), atom)
+        return self._gain(ptr_i64, atom)
 
     def load(self, buf, tile, atom):
         """This thread's 16 B of *atom* of *tile* of *buf*, as raw i32x4."""
@@ -340,13 +354,33 @@ def make_row_io(
     padded: bool,
     hidden: int | None,
     bound_rows: bool,
+    row_threads: int | None = None,
 ):
     """The :class:`RowIO` of one kernel, built in its body.
 
     A tile is ``rows_per_tile`` rows of ``atoms_per_row`` atoms, rows
     ``row_stride_i32`` apart in HBM. *bound_rows* says whether a padded build's
     tiles can outrun ``M`` (see ``nbytes`` in :func:`make_rowbuf_atom_row`).
+
+    *row_threads* (``T``, a divisor of *block*; default *block*) is how many
+    consecutive threads hold a row. Below *block* the tile has ``block / T``
+    row groups: atom ``a`` of thread ``i = g T + l`` is row
+    ``(a // atoms_per_row) * (block / T) + g``, i32 columns
+    ``((a % atoms_per_row) * T + l) * 4 ..+4`` (the lane-split mesh).
     """
+    groups = 1 if row_threads is None else block // int(row_threads)
+    if groups > 1:
+        return _make_grouped_row_io(
+            tid=tid,
+            nbytes=nbytes,
+            num_tiles=num_tiles,
+            block=block,
+            atoms_per_row=atoms_per_row,
+            rows_per_tile=rows_per_tile,
+            row_stride_i32=row_stride_i32,
+            padded=padded,
+            row_threads=int(row_threads),
+        )
     atoms_per_tile = rows_per_tile * atoms_per_row
     hbm_i32_ptr = fx.PointerType.get(
         T.i32, address_space=fx.AddressSpace.Global, alignment=16
@@ -394,6 +428,84 @@ def make_row_io(
         copy=copy,
         copy_atom=copy_atom,
         atoms_per_tile=atoms_per_tile,
+    )
+
+
+def _make_grouped_row_io(
+    *,
+    tid,
+    nbytes,
+    num_tiles,
+    block: int,
+    atoms_per_row: int,
+    rows_per_tile: int,
+    row_stride_i32: int,
+    padded: bool,
+    row_threads: int,
+):
+    """``make_row_io`` with ``block / row_threads`` row groups (see there)."""
+    if padded:
+        raise ValueError("a row-group build does not pad hidden")
+    groups = block // row_threads
+    atom_rows = rows_per_tile // groups
+    atoms_per_tile = atom_rows * atoms_per_row
+    hbm_i32_ptr = fx.PointerType.get(
+        T.i32, address_space=fx.AddressSpace.Global, alignment=16
+    )
+    # (tile, atom row, atom in row, row group, i32 of the group's T lanes).
+    hbm_layout = fx.make_layout(
+        (num_tiles, atom_rows, atoms_per_row, groups, row_threads * ATOM_I32),
+        (
+            rows_per_tile * row_stride_i32,
+            groups * row_stride_i32,
+            row_threads * ATOM_I32,
+            row_stride_i32,
+            1,
+        ),
+    )
+    group_layout = fx.make_layout(
+        (groups, row_threads * ATOM_I32), (row_stride_i32, 1)
+    )
+    thread_layout = fx.make_layout((groups, row_threads), (row_threads, 1))
+    copy_atom = fx.make_copy_atom(rocdl.BufferCopy128b(), fx.Int32)
+    copy = fx.make_tiled_copy_tv(
+        copy_atom, thread_layout, fx.make_layout((1, ATOM_I32), (1, 1))
+    ).get_slice(tid)
+
+    def atom_row(buf, tile, atom):
+        r, a = divmod(atom, atoms_per_row)
+        return fx.make_view(
+            fx.get_iter(
+                fx.slice(buf, (tile, fx.Int32(r), fx.Int32(a), None, None))
+            ),
+            group_layout,
+        )
+
+    # The gain's i32 columns of this thread: (atom in row, lane in group, word).
+    _g, lane = fx.idx2crd(tid, thread_layout).unpack()
+    gain_layout = fx.make_layout(
+        (atoms_per_row, row_threads, ATOM_I32), (row_threads * ATOM_I32, ATOM_I32, 1)
+    )
+
+    def gain(ptr_i64, atom):
+        off = fx.get_scalar(fx.crd2idx((fx.Int32(atom), lane, fx.Int32(0)), gain_layout))
+        rsrc = _buffer_ptr(
+            ptr_i64, T.i32, 16, fx.Int64(atoms_per_row * row_threads * 16)
+        )
+        return _buffer_load(rsrc, off, ATOM_I32, fx.Int32)
+
+    return RowIO(
+        operand=make_hbm_operand(
+            padded=False,
+            nbytes=nbytes,
+            hbm_i32_ptr=hbm_i32_ptr,
+            hbm_layout=hbm_layout,
+        ),
+        atom_row=atom_row,
+        copy=copy,
+        copy_atom=copy_atom,
+        atoms_per_tile=atoms_per_tile,
+        gain=gain,
     )
 
 
@@ -608,7 +720,7 @@ def wave_reduce_add(values):
     return sums
 
 
-def block_reduce_add(values, *, tid, block: int, lds=None):
+def block_reduce_add(values, *, tid, block: int, lds=None, group_threads=None):
     """Block-wide sums of *values*, one per row, broadcast to every thread.
 
     Two levels: a full-wave ``shuffle_xor`` butterfly, then the cross-wave
@@ -643,11 +755,23 @@ def block_reduce_add(values, *, tid, block: int, lds=None):
         lds[fx.Int32(row * n_waves) + wid] = locals_[row]
     gpu.barrier()
 
+    # *group_threads* (a multiple of the wave) splits the block into thread
+    # groups that each reduce their own rows: the lane-split mesh holds a row
+    # on ``group_threads`` consecutive threads. A thread sums only its group's
+    # waves, in wave order.
+    group = block if group_threads is None else int(group_threads)
+    waves_per_group = group // WAVE
+    first = None
+    if const_expr(group != block):
+        first = (tid // fx.Int32(group)) * fx.Int32(waves_per_group)
     totals = []
     for row in range_constexpr(len(locals_)):
         total = None
-        for w in range_constexpr(n_waves):
-            v = fx.Float32(lds[fx.Int32(row * n_waves + w)])
+        for w in range_constexpr(waves_per_group):
+            slot = fx.Int32(row * n_waves + w)
+            if const_expr(first is not None):
+                slot = slot + first
+            v = fx.Float32(lds[slot])
             total = v if total is None else total + v
         totals.append(total)
     return totals
@@ -713,14 +837,16 @@ def rstd_from_total(total, eps, hidden: int):
     return fmath.rsqrt(total * (1.0 / hidden) + eps)
 
 
-def rms_rstd(rows, eps, hidden: int, *, tid, block: int, lds=None):
+def rms_rstd(rows, eps, hidden: int, *, tid, block: int, lds=None, group_threads=None):
     """``rsqrt(mean(x^2) + eps)`` per row, on the fp32 values.
 
     *rows* is a list of lists: the fp32 atoms of each row this thread holds. The
     reciprocal square root is taken on the fp32 accumulator rather than on the
     bf16 already stored to ``residual_out``, which is what the reference does.
     """
-    totals = block_reduce_add(rms_local_sumsq(rows), tid=tid, block=block, lds=lds)
+    totals = block_reduce_add(
+        rms_local_sumsq(rows), tid=tid, block=block, lds=lds, group_threads=group_threads
+    )
     return [rstd_from_total(t, eps, hidden) for t in totals]
 
 

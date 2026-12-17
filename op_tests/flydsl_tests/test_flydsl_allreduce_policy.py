@@ -1142,6 +1142,86 @@ def test_fused_ladder_file_rejects_a_narrow_low_latency_block(tmp_path):
         P.load_fused_ladders(_write_ladders(tmp_path, doc))
 
 
+_LANE_SPLIT_RUNG = {
+    "min_bytes": 0,
+    "super_tile": 1,
+    "grid_cap": 64,
+    "handshake": "lamport",
+    "block": 256,
+    "tile_atoms": 2,
+}
+
+
+def test_fused_ladder_file_takes_a_lane_split_rung(tmp_path):
+    """A mesh rung of a width's ladder can pick the lane-split build: 4096 at
+    two atoms a tile is a 256-thread row, one row a 256-thread tile."""
+    doc = _ladder_doc()
+    doc["platforms"][0]["mesh"]["hidden"]["4096"]["rungs"] = [dict(_LANE_SPLIT_RUNG)]
+    got = P.load_fused_ladders(_write_ladders(tmp_path, doc))
+    (rung,) = got.mesh[("gfx950", "pcie", 4, 4096)]
+    assert (rung.block, rung.tile_atoms) == (256, 2)
+    assert P.lane_split_geometry(4096, 256, 2, 4) == (256, 1, 64, 128)
+
+
+@pytest.mark.parametrize(
+    "edit, match",
+    [
+        ({"block": None}, "needs the rung's block"),
+        ({"tile_atoms": 9}, "1..8"),
+        ({"tile_atoms": 3}, "whole number"),
+        ({"block": 128}, "256-thread row"),
+    ],
+)
+def test_fused_ladder_file_rejects_a_bad_lane_split_rung(tmp_path, edit, match):
+    """The loader checks a lane-split rung's own fields and its geometry at
+    the width, so a ladder cannot ship a rung that fails at its first build."""
+    rung = {k: v for k, v in {**_LANE_SPLIT_RUNG, **edit}.items() if v is not None}
+    doc = _ladder_doc()
+    doc["platforms"][0]["mesh"]["hidden"]["4096"]["rungs"] = [rung]
+    with pytest.raises(ValueError, match=match):
+        P.load_fused_ladders(_write_ladders(tmp_path, doc))
+
+
+@pytest.mark.parametrize("edit", [{"handshake": "flag"}, {"super_tile": 8}])
+def test_fused_ladder_file_takes_lane_split_on_either_handshake_and_st(
+    tmp_path, edit
+):
+    """The lane split shares the mesh body, so it takes the flag handshake and
+    super-tiles as the atom split does."""
+    doc = _ladder_doc()
+    doc["platforms"][0]["mesh"]["hidden"]["4096"]["rungs"] = [
+        {**_LANE_SPLIT_RUNG, **edit}
+    ]
+    got = P.load_fused_ladders(_write_ladders(tmp_path, doc))
+    assert got.mesh[("gfx950", "pcie", 4, 4096)][0].tile_atoms == 2
+
+
+def test_fused_ladder_file_takes_a_low_latency_lane_split_rung(tmp_path):
+    """A lane-split rung may be low-latency at any block (xgmi only, ST1), an
+    atom-split one only at 256 threads."""
+    doc = _ladder_doc()
+    plat = doc["platforms"][0]
+    plat["link"] = "xgmi"
+    plat["mesh"]["hidden"]["4096"]["rungs"] = [
+        {**_LANE_SPLIT_RUNG, "block": 512, "low_latency": True}
+    ]
+    got = P.load_fused_ladders(_write_ladders(tmp_path, doc))
+    (rung,) = got.mesh[("gfx950", "xgmi", 4, 4096)]
+    assert (rung.block, rung.tile_atoms, rung.low_latency) == (512, 2, True)
+    plat["mesh"]["hidden"]["4096"]["rungs"][0].pop("tile_atoms")
+    with pytest.raises(ValueError, match="256 threads wide"):
+        P.load_fused_ladders(_write_ladders(tmp_path, doc))
+
+
+def test_fused_ladder_file_rejects_a_default_lane_split_rung(tmp_path):
+    """The default ladder runs at every width, so it takes no lane-split rung
+    (its block alone is rejected)."""
+    doc = _ladder_doc()
+    doc["platforms"][0]["mesh"]["default"]["rungs"] = [dict(_LANE_SPLIT_RUNG)]
+    with pytest.raises(ValueError, match="take no block"):
+        P.load_fused_ladders(_write_ladders(tmp_path, doc))
+
+
 def test_fused_ladder_file_rejects_duplicates_and_other_schemas(tmp_path):
     doc = _ladder_doc()
     doc["platforms"].append(doc["platforms"][0])
@@ -1986,6 +2066,10 @@ def test_shipped_mesh_rung_blocks_build():
             if rung.block is None:
                 continue
             where = (arch, link, ws, hidden, rung)
+            if rung.tile_atoms is not None:
+                # A lane-split rung has its own geometry, never padded.
+                P.lane_split_geometry(hidden, rung.block, rung.tile_atoms, ws)
+                continue
             assert algo.fused_block_ok(rung.block, ws, rs_codec), where
             native = quick_reduce_row_block_options(hidden, ws, wide_rows=True)
             padded = quick_reduce_padded_row_block_options(hidden, ws, wide_rows=True)
@@ -2026,7 +2110,7 @@ def test_fused_mesh_rung_block_sets_its_own_geometry():
         got = {}
         for nbytes in (small, large):
             cfg, tiles = eng._pick_cfg(hidden, nbytes)
-            got[nbytes] = (cfg[-1], tiles, eng._by_cfg[cfg][1]["h_pad"])
+            got[nbytes] = (cfg[5], tiles, eng._by_cfg[cfg][1]["h_pad"])
         assert got[small] == (256, -(-small // (2 * hidden * 2)), 8192)
         assert got[large] == (896, -(-large // (8 * hidden * 2)), hidden)
         assert eng.pads_hidden(hidden, small) == 8192
@@ -2047,6 +2131,79 @@ def test_fused_mesh_rung_block_sets_its_own_geometry():
         )
         assert pinned._geom_for(hidden, 256) == (896, 1, hidden)
         eng._by_cfg = pinned._by_cfg = {}
+
+
+def test_fused_mesh_lane_split_rung_sets_its_own_tile():
+    """A lane-split rung (``tile_atoms``) builds at its block with a tile of
+    ``block * tile_atoms * 16`` bytes, never padded, and its MXFP4 build keeps
+    the width's own geometry. 5120 at TP8 is native only at block 640; the
+    lane-split rung runs it at block 256, five atoms a tile, two rows a tile.
+    """
+    from aiter.ops.flydsl import quick_allreduce as QA
+
+    hidden, cut = 5120, 4 << 20
+    lamport = {"handshake": "lamport"}
+    rungs = (
+        P.FusedTwoShotRung(0, 1, 256, block=256, tile_atoms=5, **lamport),
+        P.FusedTwoShotRung(cut, 1, 256, **lamport),
+    )
+    key = ("gfx950", "xgmi", 8, hidden)
+    with (
+        mock.patch.dict(P.FUSED_MESH_ST_LADDER, {key: rungs}),
+        _stubbed_ipc(256),
+    ):
+        eng = QA.FlyQuickAllReduceRMSNorm(
+            group=None,
+            device=None,
+            rank=0,
+            world_size=8,
+            algorithm="mesh",
+            link="xgmi",
+            min_bytes=0,
+        )
+        small, large = 2 << 20, cut + (1 << 20)
+        cfg, tiles = eng._pick_cfg(hidden, small)
+        spec = eng._by_cfg[cfg][1]
+        assert (cfg[5], cfg[6], tiles) == (256, 5, -(-small // (256 * 5 * 16)))
+        assert (spec["h_pad"], spec["rows_per_tile"], spec["virtual_block"]) == (
+            hidden,
+            2,
+            160,
+        )
+        cfg, tiles = eng._pick_cfg(hidden, large)
+        assert (cfg[5], cfg[6], tiles) == (640, None, -(-large // (8 * hidden * 2)))
+        mx, _ = eng._pick_cfg(hidden, small, mxfp4=True)
+        assert (mx[2], mx[5], mx[6]) == (True, 640, None)
+        assert eng.pads_hidden(hidden) == hidden
+        # A constructor block pin overrides every rung's geometry with the
+        # atom-split build (5120 at block 256 pads to 8192), as it does a
+        # rung's block; it does not keep the rung's tile_atoms.
+        pinned = QA.FlyQuickAllReduceRMSNorm(
+            group=None,
+            device=None,
+            rank=0,
+            world_size=8,
+            algorithm="mesh",
+            link="xgmi",
+            min_bytes=0,
+            block=256,
+        )
+        assert pinned._tile_atoms_for(5) is None
+        assert pinned._geom_for(hidden, 256, tile_atoms=5) == (256, 4, 8192)
+        assert all(r.tile_atoms is None for r in pinned._ladder(hidden)[0])
+        # A super-tile pin keeps the lane split, which takes any super-tile.
+        st4 = QA.FlyQuickAllReduceRMSNorm(
+            group=None,
+            device=None,
+            rank=0,
+            world_size=8,
+            algorithm="mesh",
+            link="xgmi",
+            min_bytes=0,
+            super_tile=4,
+        )
+        assert st4._ladder(hidden)[0][0].tile_atoms == 5
+        eng._by_cfg = pinned._by_cfg = st4._by_cfg = {}
 
 
 def test_fused_mesh_padded_low_latency_rung_mxfp4_builds():
@@ -2081,9 +2238,9 @@ def test_fused_mesh_padded_low_latency_rung_mxfp4_builds():
         nbytes = 2 << 20
         bf16, _ = eng._pick_cfg(hidden, nbytes)
         mx, _ = eng._pick_cfg(hidden, nbytes, mxfp4=True)
-        # key: (hidden, super_tile, mxfp4, low_latency, knobs, block)
-        assert (bf16[2], bf16[3], bf16[-1]) == (False, True, 256)
-        assert (mx[2], mx[3], mx[-1]) == (True, False, 896)
+        # key: (hidden, super_tile, mxfp4, low_latency, knobs, block, tile_atoms)
+        assert (bf16[2], bf16[3], bf16[5]) == (False, True, 256)
+        assert (mx[2], mx[3], mx[5]) == (True, False, 896)
         assert eng._by_cfg[bf16][1]["h_pad"] == 8192
         assert eng._by_cfg[mx][1]["h_pad"] == hidden
         eng._by_cfg = {}

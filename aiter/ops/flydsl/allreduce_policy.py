@@ -582,6 +582,13 @@ class FusedTwoShotRung:
     in the JSON file a ``"knobs": "stripe=full;fanout=peer"`` string): every
     knob works with a fused build, low-latency included. The
     ring takes only the defaults.
+    ``tile_atoms`` (mesh rungs of per-width ladders, with ``block``) picks the
+    lane-split build: a tile of ``tile_atoms`` atoms of ``block`` threads, a
+    token row ``tile_atoms`` atoms of ``hidden / (8 * tile_atoms)`` threads,
+    ranks owning lanes rather than atoms. It never pads, so it frees the block
+    from the width (5120 builds at 128, 256 and 512). Either handshake, any
+    super-tile, and low-latency at any block (``super_tile=1``); an MXFP4 build
+    of the rung keeps the width's own geometry.
     """
 
     min_bytes: int
@@ -591,6 +598,7 @@ class FusedTwoShotRung:
     handshake: str = "flag"
     knobs: MeshKnobs = DEFAULT_MESH_KNOBS
     block: int | None = None
+    tile_atoms: int | None = None
 
     def __post_init__(self) -> None:
         self.knobs.check(
@@ -1792,6 +1800,42 @@ def _check_oneshot_rung(rung: FusedOneShotRung, where: str) -> None:
         )
 
 
+def lane_split_geometry(hidden: int, block: int, tile_atoms: int, world_size: int):
+    """``(T, Nr, w, V)`` of a lane-split build, or ``ValueError`` naming the
+    constraint that fails.
+
+    ``T`` threads hold a row (``hidden = 8 * tile_atoms * T``), ``Nr = block /
+    T`` rows a tile, ``w = block / world_size`` lanes a rank owns, and ``V =
+    tile_atoms * w`` virtual lanes a rank's packet carries.
+    """
+    hidden, block = int(hidden), int(block)
+    a, ws = int(tile_atoms), int(world_size)
+    if ws not in SUPPORTED_WORLDS:
+        raise ValueError(f"world_size must be one of {SUPPORTED_WORLDS}, got {ws}")
+    if not 1 <= a <= 8:
+        raise ValueError(f"tile_atoms must be in 1..8, got {a}")
+    if hidden % (8 * a):
+        raise ValueError(f"hidden={hidden} is not a whole number of {a}-atom rows")
+    t = hidden // (8 * a)
+    if t % 64:
+        raise ValueError(
+            f"hidden={hidden} at tile_atoms={a} gives rows of {t} threads, not a "
+            "multiple of the 64-lane wave"
+        )
+    if block % t or not 128 <= block <= 1024 or block % 128:
+        raise ValueError(
+            f"block={block} is not a multiple of the {t}-thread row, or not a "
+            "multiple of 128 in [128, 1024]"
+        )
+    w = block // ws
+    if w % 16:
+        raise ValueError(
+            f"block={block} at world_size={ws} gives {w} lanes a rank, not a "
+            "multiple of 16 (one 64 B nibble sector)"
+        )
+    return t, block // t, w, a * w
+
+
 #: Workgroup width of the low-latency mesh build (``transport.BLOCK``).
 LOW_LATENCY_BLOCK = 256
 
@@ -1842,11 +1886,27 @@ def _two_shot_check(
                     f"{where}.block: must be a multiple of {BLOCK_ALIGN} up to "
                     f"{MAX_BLOCK}, got {rung.block!r}"
                 )
-            if rung.low_latency and rung.block != LOW_LATENCY_BLOCK:
+            if (
+                rung.low_latency
+                and rung.block != LOW_LATENCY_BLOCK
+                and rung.tile_atoms is None
+            ):
                 raise ValueError(
-                    f"{where}.block: a low-latency build is {LOW_LATENCY_BLOCK} "
-                    f"threads wide, got {rung.block}"
+                    f"{where}.block: an atom-split low-latency build is "
+                    f"{LOW_LATENCY_BLOCK} threads wide, got {rung.block}"
                 )
+        if rung.tile_atoms is not None:
+            if not block:
+                raise ValueError(
+                    f"{where}.tile_atoms: only a mesh rung takes tile_atoms"
+                )
+            if not _is_int(rung.tile_atoms) or not 1 <= rung.tile_atoms <= 8:
+                raise ValueError(
+                    f"{where}.tile_atoms: must be an integer in 1..8, got "
+                    f"{rung.tile_atoms!r}"
+                )
+            if rung.block is None:
+                raise ValueError(f"{where}.tile_atoms: needs the rung's block")
 
     return check
 
@@ -2038,6 +2098,13 @@ def load_fused_ladders(path: str) -> FusedLadders:
                         f"{ew}: the default ladder runs at every width, so its "
                         "rungs take no block"
                     )
+                for i, r in enumerate(rungs):
+                    if getattr(r, "tile_atoms", None) is None:
+                        continue
+                    try:
+                        lane_split_geometry(int(hidden), r.block, r.tile_atoms, ws)
+                    except ValueError as exc:
+                        raise ValueError(f"{ew}.rungs[{i}].tile_atoms: {exc}") from None
                 if family == "oneshot" and hidden is None:
                     splits = sorted({r.split for r in rungs} - {1})
                     if splits:

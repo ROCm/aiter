@@ -2825,11 +2825,15 @@ def _run_rank_fused(
             }
 
             # Only where the plain kernel can run the fused block on the same
-            # tiles: not on a block it does not build, nor on a padded row.
+            # tiles: not on a block it does not build, nor on a padded row, nor
+            # on a lane-split rung (``cfg[6]``), whose wire groups no plain
+            # kernel shares.
+            lane_split = cfg[6] is not None
             if (
                 unfused
                 and block in SUPPORTED_BLOCKS
                 and eng.pads_hidden(hidden, nbytes) == hidden
+                and not lane_split
             ):
                 ar_q = torch.empty_like(inp)
                 _plain(block).allreduce(inp, ar_q)
@@ -2878,20 +2882,19 @@ def _run_rank_fused(
                 quant_exact = torch.equal(q, ref_q.view(torch.uint8)) and torch.equal(
                     q_s.flatten()[live], ref_s.view(torch.uint8).flatten()[live]
                 )
-                if eng.pads_hidden(hidden, nbytes, mxfp4=True) == eng.pads_hidden(
-                    hidden, nbytes
-                ):
+                if not lane_split and eng.pads_hidden(
+                    hidden, nbytes, mxfp4=True
+                ) == eng.pads_hidden(hidden, nbytes):
                     row["mxfp4_equal"] = (
                         quant_exact
                         and torch.equal(out_q, out)
                         and torch.equal(res_out_q, res_out)
                     )
                 else:
-                    # Padded rung (``FusedTwoShotRung.block``): the MXFP4 build
-                    # cannot pad and uses the width's own geometry. Its INT4
-                    # wire rounds differently from the bf16 call, so check only
-                    # that its quantization is exact and its out meets the
-                    # SQNR floor.
+                    # Padded or lane-split rung: the MXFP4 build uses the
+                    # width's own atom-split geometry. Its INT4 wire rounds
+                    # differently from the bf16 call, so check only that its
+                    # quantization is exact and its out meets the SQNR floor.
                     row["mxfp4_equal"] = quant_exact and (
                         _sqnr_db(out_q.to(torch.float32), out_ref.to(torch.float32))
                         >= FUSED_SQNR_MIN_DB
@@ -3378,6 +3381,14 @@ def _fused_rung_fails(
             cu_count=cu_count,
             ladder=ladder,
         )
+        if rung.tile_atoms is not None and (
+            f"_a{rung.tile_atoms}_rms_h" not in r["variant"]
+            or "_ls" not in r["variant"]
+        ):
+            fails.append(
+                f"rank {r['rank']}: ran {r['variant']}, not the lane-split build "
+                f"of the rung {rung}"
+            )
         want_st = f"_st{expect}_"
         if want_st not in r["variant"]:
             fails.append(
@@ -4139,6 +4150,7 @@ def _bare_fused_engine(algorithm: str, tp: int, **knobs):
     eng.rs_codec, _ag = _resolve_codecs(algo, tp, None, None)
     eng.block = knobs.get("block")
     eng.atoms_per_row = knobs.get("atoms_per_row")
+    eng.tile_atoms = knobs.get("tile_atoms")
     eng._apr_substituted = set()
     eng._pins = {"low_latency": True} if knobs.get("low_latency") else {}
     return eng
@@ -5058,7 +5070,7 @@ def _fused_applies(algorithm: str, knobs: dict, tp: int, hidden: int) -> bool:
     if not eng.supports_hidden(hidden):
         return False
     block, got_apr, _h_pad = eng._geom_for(hidden)
-    if low_latency and block != BLOCK:
+    if low_latency and block != BLOCK and knobs.get("tile_atoms") is None:
         return False
     return apr is None or got_apr == apr
 

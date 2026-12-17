@@ -32,6 +32,7 @@ from flydsl.expr.typing import ReductionOp, T, as_ir_value
 from .. import buffer_ops
 from ..quant_utils import emit_mx_e8m0_scale
 from .quick_allreduce_codec import _atom_bf16_to_f16
+from ...allreduce_policy import lane_split_geometry
 from .quick_allreduce_fusions import (
     MXFP4_GROUP,
     make_row_io,
@@ -68,6 +69,7 @@ class _QuickReduceRMSNorm:
         block,
         world_size: int,
         mxfp4: bool = False,
+        tile_atoms: int | None = None,
     ):
         hidden = int(hidden)
         self.hidden = hidden
@@ -80,14 +82,34 @@ class _QuickReduceRMSNorm:
                 f"mxfp4 needs an unpadded hidden that is a multiple of "
                 f"{MXFP4_GROUP}, got hidden={hidden} (h_pad={self.h_pad})"
             )
-        # An explicit block picks among the widths this hidden dim admits; None
-        # keeps the widest.
-        self.block, self.atoms_per_row = quick_reduce_row_block_at(
-            self.h_pad, world_size, block, wide_rows=self.wide_rows
-        )
         self.padded = self.h_pad != hidden
         self.rank_atoms = ATOMS // world_size
-        self.rows_per_tile = ATOMS // self.atoms_per_row
+        self.lane_split = tile_atoms is not None
+        if tile_atoms is None:
+            # An explicit block picks among the widths this hidden dim admits;
+            # None keeps the widest.
+            self.block, self.atoms_per_row = quick_reduce_row_block_at(
+                self.h_pad, world_size, block, wide_rows=self.wide_rows
+            )
+            self.tile_atoms = ATOMS
+            self.row_threads = self.block
+        else:
+            # The mesh's lane-split tile: ``tile_atoms`` atoms of ``block``
+            # threads, a row ``tile_atoms`` atoms of ``row_threads`` threads.
+            if self.padded or self.mxfp4 or block is None:
+                raise ValueError(
+                    "a lane-split tile needs a block, and no pad and no MXFP4"
+                )
+            row_t, _nr, _w, _v = lane_split_geometry(
+                hidden, block, tile_atoms, world_size
+            )
+            self.block, self.atoms_per_row = int(block), int(tile_atoms)
+            self.tile_atoms = int(tile_atoms)
+            self.row_threads = row_t
+        # Rows a tile holds: ``tile_atoms / atoms_per_row`` atom rows, each
+        # once per ``row_threads``-thread group.
+        self.rows_per_thread = self.tile_atoms // self.atoms_per_row
+        self.rows_per_tile = self.rows_per_thread * (self.block // self.row_threads)
         self.n_waves = self.block // WAVE
         # i32 between one token row and the next *in HBM*, and the HBM bytes a
         # whole tile spans. The wire tile is rows_per_tile rows of h_pad, the
@@ -109,6 +131,8 @@ class _QuickReduceRMSNorm:
         # h_pad changes both the geometry and which loads carry a mask, so a
         # padded build must not share a JIT key with the plain one.
         tag = f"_rms_h{self.hidden}"
+        if self.row_threads != self.block:
+            tag += f"_t{self.row_threads}"
         if self.padded:
             tag += f"_p{self.h_pad}"
         if self.mxfp4:
@@ -124,6 +148,8 @@ class _QuickReduceRMSNorm:
             "mxfp4": self.mxfp4,
             "atoms_per_row": self.atoms_per_row,
             "rows_per_tile": self.rows_per_tile,
+            "tile_atoms": self.tile_atoms,
+            "row_threads": self.row_threads,
         }
 
 
@@ -166,6 +192,7 @@ class _BoundQuickReduceRMSNorm:
             # A partial last tile has rows past M; their descriptors must not
             # reach past the tensor.
             bound_rows=True,
+            row_threads=epi.row_threads,
         )
         self.io = io
         self.sq_lds = None
@@ -189,7 +216,7 @@ class _BoundQuickReduceRMSNorm:
         # One row shared by every token, so the gain is read once here rather
         # than once per tile.
         self.w_atoms = [
-            io.load(w_buf, fx.Int32(0), a) for a in range_constexpr(epi.atoms_per_row)
+            io.load_gain(w_buf, w_ptr, a) for a in range_constexpr(epi.atoms_per_row)
         ]
 
     def _bind_mxfp4(self, q_ptr, q_scale_ptr):
@@ -289,7 +316,13 @@ class _BoundQuickReduceRMSNorm:
                 self.io.store(self.res_out_buf, tile, base + idx[a], packed[a])
 
         rstds = rms_rstd(
-            rows, self.eps, epi.hidden, tid=self.tid, block=epi.block, lds=self.sq_lds
+            rows,
+            self.eps,
+            epi.hidden,
+            tid=self.tid,
+            block=epi.block,
+            lds=self.sq_lds,
+            group_threads=epi.row_threads,
         )
         for r in range_constexpr(n_rows):
             outs = scale_by_weight(rows[r], rstds[r], self.w_atoms, self.w_bias)
@@ -324,7 +357,10 @@ class MeshRMSNormEpilogue(_QuickReduceRMSNorm):
     def __init__(self, *, low_latency: bool = False, **kwargs):
         super().__init__(**kwargs)
         self.low_latency = bool(low_latency)
-        if self.low_latency and self.block != BLOCK:
+        # The atom split's low-latency build is the 256-thread block; a lane
+        # split may take it at any block (the host compiles it for two
+        # workgroups a CU, whatever registers that leaves).
+        if self.low_latency and not self.lane_split and self.block != BLOCK:
             raise ValueError(
                 f"the low-latency build needs block={BLOCK}, hidden={self.hidden} "
                 f"gives block={self.block}"
@@ -338,7 +374,7 @@ class MeshRMSNormEpilogue(_QuickReduceRMSNorm):
         return {**super().spec(), "low_latency": self.low_latency}
 
     def _rows_per_norm(self):
-        return self.rows_per_tile
+        return self.rows_per_thread
 
     def bind(self, **kwargs):
         return _BoundMeshRMSNorm(self, **kwargs)
@@ -360,13 +396,16 @@ class _BoundMeshRMSNorm(_BoundQuickReduceRMSNorm):
         with no dependence on a peer, so the loads retire during the exchanges."""
         if not self.epi.low_latency:
             return None
-        return [self.io.load(self.res_in_buf, tile, j) for j in range_constexpr(ATOMS)]
+        return [
+            self.io.load(self.res_in_buf, tile, j)
+            for j in range_constexpr(self.epi.tile_atoms)
+        ]
 
     def finish_tile(self, tile, gathered, pre=None):
         self._norm_rows(
             tile,
             0,
-            self.epi.rows_per_tile,
+            self.epi.rows_per_thread,
             gathered,
             (
                 (lambda j: self.io.load(self.res_in_buf, tile, j))
