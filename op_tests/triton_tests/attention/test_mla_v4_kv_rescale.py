@@ -4,7 +4,16 @@
 import pytest
 import torch
 
-from aiter.ops.triton.attention.mla_v4_kv_rescale import to_dma_kv_layout
+from aiter.ops.triton.attention.mla_v4_kv_rescale import (
+    SUPPORTED_ARCHS,
+    to_dma_kv_layout,
+)
+from aiter.ops.triton.utils._triton import arch_info
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or arch_info.get_arch() not in SUPPORTED_ARCHS,
+    reason=f"to_dma_kv_layout requires one of {SUPPORTED_ARCHS}",
+)
 
 _D_NOPE = 448
 _D_PADDED = 512

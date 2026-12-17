@@ -21,7 +21,10 @@ import triton
 from aiter.ops.triton._triton_kernels.attention.mla_v4_kv_rescale import (
     _to_dma_layout_kernel,
 )
+from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
+
+SUPPORTED_ARCHS = ("gfx950", "gfx1250")
 
 _D_NOPE = 448
 _D_PADDED = 512
@@ -63,6 +66,11 @@ def to_dma_kv_layout(kv_nope: torch.Tensor, kv_rope: torch.Tensor) -> torch.Tens
         ``QK^T`` still reads bf16 RoPE from ``kv_rope``, and the DMA kernel
         also rounds attention weights ``P`` to ``e4m3``).
     """
+    arch = arch_info.get_arch()
+    if arch not in SUPPORTED_ARCHS:
+        raise NotImplementedError(
+            f"to_dma_kv_layout supports only {SUPPORTED_ARCHS}, got {arch}"
+        )
     assert kv_nope.dtype == torch.float8_e4m3fn, kv_nope.dtype
     assert (
         kv_nope.dim() == 2 and kv_nope.shape[1] == _D_PADDED and kv_nope.stride(1) == 1
