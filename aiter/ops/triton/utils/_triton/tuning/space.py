@@ -60,6 +60,30 @@ TRITON_ONLY_KEYS = {"matrix_instr_nonkdim", "kpack"}
 # spec.vector_tiles sweeps them.
 MIN_DOT_TILE = 8
 
+# Dense peaks per arch: HBM TB/s, and TFLOPS per operand width in bits. They give the ridge point
+# (FLOPs per byte) that bound_class compares a shape's arithmetic intensity with.
+PEAKS = {
+    "gfx1250": {"hbm_tbps": 17.0, "tflops": {16: 2000.0, 8: 6000.0, 4: 12000.0}},
+    "gfx950": {"hbm_tbps": 8.0, "tflops": {16: 2500.0, 8: 5000.0, 4: 10000.0}},
+    "gfx942": {"hbm_tbps": 5.3, "tflops": {16: 1307.0, 8: 2615.0}},
+}
+# CUs of a full device, when the planner cannot read them from the device
+DEFAULT_CU_NUM = {"gfx1250": 256, "gfx950": 256, "gfx942": 304}
+# A compute-bound shape sweeps large tiles, 2, 4 or 8 warps, low waves_per_eu and no split-K. The
+# M/N tile floor is halved while it leaves fewer tiles than the device has CUs. A shape below
+# RIDGE_MARGIN x the ridge is near compute bound: it keeps every BLOCK_SIZE_M and waves_per_eu.
+RIDGE_MARGIN = 1.5
+COMPUTE_BOUND_MIN_BLOCK_MN = 128
+COMPUTE_BOUND_MIN_BLOCK_K = 32
+COMPUTE_BOUND_NUM_WARPS = (2, 4, 8)
+COMPUTE_BOUND_MAX_WAVES_PER_EU = 2
+# A memory-bound shape sweeps at most 4 warps, NUM_BUFFERS 2 only for a short K loop of one
+# split (or when no deeper pipeline of the same config is swept), and only configs with enough
+# workgroups (num_tiles) to spread the reads over the GPU.
+MEMORY_BOUND_MAX_NUM_WARPS = 4
+MEMORY_BOUND_MAX_K_TILES_2_BUFFERS = 3
+MEMORY_BOUND_MIN_TILES = 64
+
 
 class UnknownConfigKey(Exception):
     pass
@@ -120,7 +144,32 @@ def default_values(spec, backend, M, keys, buckets, cu_num=None):
     return values
 
 
-def candidate_values(spec, backend, keys, defaults, default_path):
+def bound_class(spec, shape, arch):
+    """'memory' below the ridge point, 'near compute' up to RIDGE_MARGIN x the ridge, 'compute'
+    above that, None without a peak or bytes.
+
+    Intensity = GEMM FLOPs / HBM bytes of A, B and C. The peak is the one of the wider operand.
+    """
+    peaks = PEAKS.get(arch.removesuffix("-strict"))  # gfx1250-strict is the same chip
+    width = max(spec.bits)
+    if peaks is None or width not in peaks["tflops"]:
+        return None
+    a_bits, b_bits, c_bits = spec.hbm_bits or (*spec.bits, 16)
+    B, M, N, K = shape.get("B", 1), shape["M"], shape["N"], shape["K"]
+    flops = 2 * B * M * N * K
+    nbytes = B * (M * K * a_bits + N * K * b_bits + M * N * c_bits) / 8
+    if nbytes == 0:
+        return None  # an empty batch
+    intensity = flops / nbytes
+    ridge = peaks["tflops"][width] / peaks["hbm_tbps"]
+    if intensity < ridge:
+        return "memory"
+    if intensity < RIDGE_MARGIN * ridge:
+        return "near compute"
+    return "compute"
+
+
+def candidate_values(spec, backend, arch, keys, defaults, default_path):
     """Candidate list per key. A one-element list means the key is pinned (not swept)."""
     values, pinned = {}, []
     for key in keys:
@@ -138,39 +187,59 @@ def candidate_values(spec, backend, keys, defaults, default_path):
         gluon_never_reads = backend == "gluon" and (
             key in spec.gluon_ignored_keys or name in TRITON_ONLY_KEYS
         )
-        if gluon_never_reads:
-            candidates = [
-                defaults[key]
-            ]  # sweeping it would only repeat the same kernel
+        # kpack changes the kernel on gfx942 only: Triton ignores it on gfx950 and gfx1250
+        kpack_no_effect = name == "kpack" and arch != "gfx942"
+        if gluon_never_reads or kpack_no_effect:
+            # sweeping it would only repeat the same kernel
+            candidates = [defaults[key]]
         values[key] = list(candidates)
         if len(values[key]) == 1:
             pinned.append(key)
     return values, pinned
 
 
-def filter_by_shape(key, values, shape, backend, allow_oversized_tiles):
+def filter_by_shape(
+    key, values, shape, backend, allow_oversized_tiles, bound, min_block_mn
+):
     """Drop values the shape makes pointless; always keep at least one.
 
     Block sizes above the next power of two of their dimension are dropped unless
-    allow_oversized_tiles; NUM_KSPLIT values that do not divide K are always dropped.
+    allow_oversized_tiles. K is the logical K: the fp4 kernels also count BLOCK_SIZE_K in
+    elements. NUM_KSPLIT values that do not divide K are always dropped. bound is bound_class:
+    a compute-bound shape keeps only large tiles, 2, 4 or 8 warps, low waves_per_eu and no
+    split-K (min_block_mn is its M/N tile floor); a near compute-bound shape keeps every
+    BLOCK_SIZE_M and waves_per_eu; a memory-bound shape keeps at most
+    MEMORY_BOUND_MAX_NUM_WARPS warps.
     """
     name = ALIASES.get(key, key)
-    M, N, K = shape["M"], shape["N"], shape["K"]
+    compute_rules = bound in ("compute", "near compute")
+    kept = values
     if name == "NUM_KSPLIT":
-        kept = [v for v in values if K % v == 0]
+        kept = [v for v in values if shape["K"] % v == 0]
+        if compute_rules:
+            kept = [v for v in kept if v == 1]
     elif name in ("BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K"):
         if name == "BLOCK_SIZE_M" and backend == "gluon":
-            values = [
-                v for v in values if v >= 16
-            ] or values  # gluon tiles start at 16 rows
-        dim = {"BLOCK_SIZE_M": M, "BLOCK_SIZE_N": N, "BLOCK_SIZE_K": K}[name]
-        kept = (
-            values
-            if allow_oversized_tiles
-            else [v for v in values if v <= next_pow2(dim)]
-        )
-    else:
-        return values
+            # gluon tiles start at 16 rows
+            values = [v for v in values if v >= 16] or values
+        dim = shape[name[-1]]  # BLOCK_SIZE_M -> M
+        kept = values
+        if not allow_oversized_tiles:
+            kept = [v for v in values if v <= next_pow2(dim)]
+        near_m = name == "BLOCK_SIZE_M" and bound == "near compute"
+        if compute_rules and not near_m:
+            floor = (
+                COMPUTE_BOUND_MIN_BLOCK_K if name == "BLOCK_SIZE_K" else min_block_mn
+            )
+            # a dimension below the floor keeps its largest tile
+            floor = min(floor, max(kept or values))
+            kept = [v for v in kept if v >= floor]
+    elif name == "num_warps" and compute_rules:
+        kept = [v for v in values if v in COMPUTE_BOUND_NUM_WARPS]
+    elif name == "num_warps" and bound == "memory":
+        kept = [v for v in values if v <= MEMORY_BOUND_MAX_NUM_WARPS]
+    elif name == "waves_per_eu" and bound == "compute":
+        kept = [v for v in values if v <= COMPUTE_BOUND_MAX_WAVES_PER_EU]
     return kept or [min(values)]
 
 
@@ -254,60 +323,158 @@ def exceeds_lds(config, spec, arch, backend):
     return buffers * tile_bytes > _LDS_CAP_BYTES.get(arch, 64 * 1024)
 
 
-def build_space(spec, shape, backend, arch, kernel_should_skip, cu_num=None):
+def split_count(shape, config, spec, backend):
+    """The K splits that do work in the wrapper (spec.split_count), else NUM_KSPLIT."""
+    if spec.split_count is not None:
+        return spec.split_count(config, shape, backend)
+    return config.get("NUM_KSPLIT", 1)
+
+
+def drop_shallow_buffers(shape, configs, spec, backend):
+    """Memory-bound rule: drop a NUM_BUFFERS 2 config when its K loop is long and the same config
+    with more buffers is also in the space. A kernel that allows only 2 buffers keeps them.
+    """
+    # the configs that have a deeper pipeline, without their NUM_BUFFERS
+    deeper = set()
+    for config in configs:
+        if config.get("NUM_BUFFERS", 2) > 2:
+            deeper.add(str({k: v for k, v in config.items() if k != "NUM_BUFFERS"}))
+
+    kept = []
+    for config in configs:
+        block_k = config.get("BLOCK_SIZE_K", config.get("BLOCK_K"))
+        if config.get("NUM_BUFFERS") == 2 and block_k is not None:
+            k_per_split = cdiv(shape["K"], split_count(shape, config, spec, backend))
+            long_loop = cdiv(k_per_split, block_k) > MEMORY_BOUND_MAX_K_TILES_2_BUFFERS
+            others = str({k: v for k, v in config.items() if k != "NUM_BUFFERS"})
+            if long_loop and others in deeper:
+                continue
+        kept.append(config)
+    return kept
+
+
+def num_tiles(shape, config, spec, backend):
+    """Workgroups that do work: batch x M tiles x N tiles x CTAs per tile x K splits."""
+    block_m = config.get("BLOCK_SIZE_M", config.get("BLOCK_M", 1))
+    block_n = config.get("BLOCK_SIZE_N", config.get("BLOCK_N", 1))
+    ctas_m, ctas_n = 1, 1
+    if spec.cta_split is not None:
+        # BLOCK_SIZE_M/N is the tile of a cluster of CTAs
+        ctas_m, ctas_n = spec.cta_split(config)
+    elif backend == "gluon" and "CTAS_M" in config:
+        # BLOCK_SIZE_M/N is the tile of one CTA: the wrapper multiplies it by CTAS_M/N
+        ctas_m, ctas_n = config["CTAS_M"], config.get("CTAS_N", 1)
+        block_m, block_n = block_m * ctas_m, block_n * ctas_n
+    tiles = cdiv(shape["M"], block_m) * cdiv(shape["N"], block_n) * ctas_m * ctas_n
+    return shape.get("B", 1) * tiles * split_count(shape, config, spec, backend)
+
+
+def drop_few_tiles(shape, configs, spec, backend):
+    """Memory-bound rule: drop the configs with fewer than MEMORY_BOUND_MIN_TILES workgroups.
+    A shape that cannot reach that many keeps the configs with the most workgroups."""
+    if not configs:
+        return configs
+    tiles = [num_tiles(shape, config, spec, backend) for config in configs]
+    need = min(MEMORY_BOUND_MIN_TILES, max(tiles))
+    return [config for config, n in zip(configs, tiles) if n >= need]
+
+
+def compute_bound_min_block_mn(shape, device_cu_num):
+    """COMPUTE_BOUND_MIN_BLOCK_MN, halved while the tiles at that size cannot fill the CUs."""
+    floor = COMPUTE_BOUND_MIN_BLOCK_MN
+    while floor > MIN_DOT_TILE:
+        tiles = shape.get("B", 1) * cdiv(shape["M"], floor) * cdiv(shape["N"], floor)
+        if tiles >= device_cu_num:
+            break
+        floor //= 2
+    return floor
+
+
+def prune(shape, candidate_lists, spec, arch, backend, kernel_should_skip, bound):
+    """The configs of all candidate combinations that no rule rejects, and the count per rule."""
+    keys = list(candidate_lists)
+    configs = []
+    skipped = {
+        "generic rules": 0,
+        "LDS": 0,
+        "registers": 0,
+        "kernel rules": 0,
+        "shallow NUM_BUFFERS": 0,
+        "too few tiles": 0,
+    }
+    for combination in itertools.product(*candidate_lists.values()):
+        config = dict(zip(keys, combination))
+        if should_skip_generic(shape, config, backend):
+            skipped["generic rules"] += 1
+            continue
+        if exceeds_lds(config, spec, arch, backend):
+            skipped["LDS"] += 1
+            continue
+        if exceeds_registers(config, spec, arch):
+            skipped["registers"] += 1
+            continue
+        if kernel_should_skip is not None and kernel_should_skip(config):
+            skipped["kernel rules"] += 1
+            continue
+        configs.append(config)
+
+    # the memory-bound rules compare configs with each other, so they run last
+    if bound == "memory":
+        kept = drop_shallow_buffers(shape, configs, spec, backend)
+        skipped["shallow NUM_BUFFERS"] = len(configs) - len(kept)
+        configs = kept
+        kept = drop_few_tiles(shape, configs, spec, backend)
+        skipped["too few tiles"] = len(configs) - len(kept)
+        configs = kept
+    return configs, skipped
+
+
+def build_space(
+    spec, shape, backend, arch, kernel_should_skip, cu_num=None, device_cu_num=None
+):
     """All configs to benchmark for one shape, plus a report of how the space was built.
-    cu_num picks the tree whose DEFAULT.json gives the keys (config_tree)."""
+    cu_num picks the tree whose DEFAULT.json gives the keys (config_tree); device_cu_num is the
+    CU count of the device (DEFAULT_CU_NUM of the arch when it cannot be read)."""
     keys, buckets, default_path = load_defaults(spec, backend, cu_num)
     defaults = default_values(spec, backend, shape["M"], keys, buckets, cu_num)
-    values, pinned = candidate_values(spec, backend, keys, defaults, default_path)
+    values, pinned = candidate_values(spec, backend, arch, keys, defaults, default_path)
+    bound = bound_class(spec, shape, arch)
+    cus = device_cu_num or DEFAULT_CU_NUM.get(arch.removesuffix("-strict"), 256)
+    min_block_mn = compute_bound_min_block_mn(shape, cus)
 
-    def shape_filtered(allow_oversized_tiles):
-        return {
-            k: (
-                v
-                if k in pinned
-                else filter_by_shape(k, v, shape, backend, allow_oversized_tiles)
-            )
-            for k, v in values.items()
-        }
-
-    def prune(candidate_lists):
-        configs = []
-        skipped = {"generic rules": 0, "LDS": 0, "registers": 0, "kernel rules": 0}
-        for combination in itertools.product(*candidate_lists.values()):
-            config = dict(zip(keys, combination))
-            if should_skip_generic(shape, config, backend):
-                skipped["generic rules"] += 1
-                continue
-            if exceeds_lds(config, spec, arch, backend):
-                skipped["LDS"] += 1
-                continue
-            if exceeds_registers(config, spec, arch):
-                skipped["registers"] += 1
-                continue
-            if kernel_should_skip is not None and kernel_should_skip(config):
-                skipped["kernel rules"] += 1
-                continue
-            configs.append(config)
-        return configs, skipped
-
-    allow_oversized_tiles = False
-    shape_filtered_values = shape_filtered(allow_oversized_tiles)
-    configs, skipped = prune(shape_filtered_values)
-    if not configs and skipped["kernel rules"]:
-        # the kernel rejects every tile that fits the shape (it needs 64-row tiles at M=16, say):
-        # allow block sizes above the shape; NUM_KSPLIT must still divide K
-        allow_oversized_tiles = True
-        shape_filtered_values = shape_filtered(allow_oversized_tiles)
-        configs, skipped = prune(shape_filtered_values)
+    # when the kernel rejects every tile that fits the shape (it needs 64-row tiles at M=16,
+    # say), try again with block sizes above the shape; NUM_KSPLIT must still divide K
+    for allow_oversized_tiles in (False, True):
+        candidate_lists = {}
+        for key, key_values in values.items():
+            if key not in pinned:
+                key_values = filter_by_shape(
+                    key,
+                    key_values,
+                    shape,
+                    backend,
+                    allow_oversized_tiles,
+                    bound,
+                    min_block_mn,
+                )
+            candidate_lists[key] = key_values
+        configs, skipped = prune(
+            shape, candidate_lists, spec, arch, backend, kernel_should_skip, bound
+        )
+        if configs or not skipped["kernel rules"]:
+            break
 
     report = {
         "default_path": default_path,
         "keys": keys,
         "pinned": pinned,
-        "candidate_values": shape_filtered_values,
+        "candidate_values": candidate_lists,
         "oversized_tiles_allowed": allow_oversized_tiles,
-        "raw": math.prod(len(v) for v in shape_filtered_values.values()),
+        "bound": bound,
+        "compute_bound_min_block_mn": (
+            min_block_mn if bound in ("compute", "near compute") else None
+        ),
+        "raw": math.prod(len(v) for v in candidate_lists.values()),
         "skipped": skipped,
         "final": len(configs),
     }
