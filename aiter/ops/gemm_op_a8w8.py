@@ -1302,7 +1302,8 @@ def _splitk_deferrable(XQ: Tensor, WQ: Tensor, dtype, max_m: int):
 
     name = str(config.get("kernelName", ""))
     cfg = parse_wmma_kernel_name(name)
-    if cfg is None or cfg["split_k"] not in (2, 4, 8):
+    # A fused split-K row reduces in the kernel: its output is final.
+    if cfg is None or cfg["split_k"] not in (2, 4, 8) or cfg["fused_splitk"]:
         return None
     return name, cfg["split_k"]
 
