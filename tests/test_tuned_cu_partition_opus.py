@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""OPUS A16W16 tuned-row lookup on compute partitions, with the partition mocked.
-
-HIP device 0 is an MI300X in SPX mode (304 CUs) and device 1 a partition of an
-MI300X in DPX mode (152 CUs).
-"""
+"""OPUS A16W16 tuned-row lookup on compute partitions, with the partition mocked."""
 
 import pytest
 import torch
@@ -12,13 +8,28 @@ import torch
 from aiter.jit.utils import chip_info
 from aiter.ops.opus import policy
 
-# The node has two kinds of GPUs. The current device is device 1.
+# Device 0 is an MI300X in SPX mode (304 CUs) and device 1 a partition of an
+# MI300X in DPX mode (152 CUs). The current device is device 1.
 DEVICES = {0: (304,), 1: (152, 304)}
 BF16 = str(torch.bfloat16)
 
 
-def key(cu, n):
-    return ("gfx942", cu, 64, n, 4096, False, BF16, BF16, False, False)
+def key(cu, n, gfx="gfx942"):
+    return (gfx, cu, 64, n, 4096, False, BF16, BF16, False, False)
+
+
+def lookup(arch, cu_num, n, device):
+    return policy.lookup_a16w16_opus_config(
+        arch=arch,
+        cu_num=cu_num,
+        M=64,
+        N=n,
+        K=4096,
+        has_bias=False,
+        input_dtype=torch.bfloat16,
+        output_dtype=torch.bfloat16,
+        device=device,
+    )
 
 
 TABLE = {
@@ -44,16 +55,25 @@ def test_opus_a16w16_lookup(monkeypatch, n, cu_num, device, expected):
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
     monkeypatch.setattr(policy, "_load_a16w16_opus_tuned", lambda: TABLE)
     policy.lookup_a16w16_opus_config.cache_clear()
-    config = policy.lookup_a16w16_opus_config(
-        arch="gfx942",
-        cu_num=cu_num,
-        M=64,
-        N=n,
-        K=4096,
-        has_bias=False,
-        input_dtype=torch.bfloat16,
-        output_dtype=torch.bfloat16,
-        device=device,
-    )
+    config = lookup("gfx942", cu_num, n, device)
     policy.lookup_a16w16_opus_config.cache_clear()
     assert (config and config["solidx"]) == expected
+
+
+@pytest.mark.parametrize("pass_device", [False, True])
+def test_opus_a16w16_lookup_cache_follows_the_device(monkeypatch, pass_device):
+    """Device 0 is an MI350P and device 1 an MI355X DPX partition, 128 CUs each."""
+    current = [1]
+    devices = {0: (128,), 1: (128, 256)}
+    monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
+    monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
+    table = {key(256, 4096, "gfx950"): {"solidx": 7}}
+    monkeypatch.setattr(policy, "_load_a16w16_opus_tuned", lambda: table)
+    policy.lookup_a16w16_opus_config.cache_clear()
+    try:
+        assert lookup("gfx950", 128, 4096, 1 if pass_device else None)["solidx"] == 7
+        current[0] = 0
+        assert lookup("gfx950", 128, 4096, 0 if pass_device else None) is None
+    finally:
+        policy.lookup_a16w16_opus_config.cache_clear()

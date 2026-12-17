@@ -31,7 +31,7 @@ from csrc.opus_gemm.opus_gemm_common import (
 
 from ...jit.core import AITER_CONFIGS, AITER_LOG_TUNED_CONFIG
 from ...jit.utils.build_targets import base_gfx_arch
-from ...jit.utils.chip_info import find_tuned_cu_row, get_cu_num
+from ...jit.utils.chip_info import find_tuned_cu_row, get_cu_num, get_tuned_cu_nums
 from ...jit.utils.chip_info import get_gfx_runtime as get_gfx
 from ..gemm_op_common import (
     get_padded_m,
@@ -139,7 +139,6 @@ def _load_a16w16_opus_tuned() -> dict:
     return df.drop_duplicates(keys).set_index(keys).to_dict("index")
 
 
-@lru_cache(maxsize=4096)
 def lookup_a16w16_opus_config(
     *,
     arch: str,
@@ -157,6 +156,17 @@ def lookup_a16w16_opus_config(
     A compute partition also uses the rows of its full chip
     (get_tuned_cu_nums of device, which defaults to the current device).
     """
+    cu_nums = get_tuned_cu_nums(cu_num) if device is None else None
+    return _lookup_a16w16_opus_config(
+        arch, cu_num, M, N, K, has_bias, input_dtype, output_dtype, device, cu_nums
+    )
+
+
+@lru_cache(maxsize=4096)
+def _lookup_a16w16_opus_config(
+    arch, cu_num, M, N, K, has_bias, input_dtype, output_dtype, device, cu_nums
+):
+    """Cached per device, or per cu_nums of the current device when device is None."""
     arch = str(arch).lower().split(":", 1)[0]
     shape = (
         int(M),
@@ -177,6 +187,9 @@ def lookup_a16w16_opus_config(
         device,
     )
     return None if config is None else dict(config)
+
+
+lookup_a16w16_opus_config.cache_clear = _lookup_a16w16_opus_config.cache_clear
 
 
 def _heuristic_a16w16_kid_gfx950(
