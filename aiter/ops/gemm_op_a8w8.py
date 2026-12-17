@@ -36,6 +36,7 @@ from ..ops.gemm_op_common import (
 from ..plugin import route as _route
 from ..utility import dtypes
 from ..utility.graph_alloc import capture_scoped_cache, persistent_alloc
+from .custom import gemm_a8w8_blockscale_skinny
 from .mxfp8fp4gemm_common import (
     _MXFP8_GEMM_CONFIG_KEYS,
     get_mxfp8_asm_dir,
@@ -1939,6 +1940,33 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
     return Y
 
 
+# (N, K) -> largest M whose FP8 blockscale GEMMs with BF16 output go to
+# gemm_a8w8_blockscale_skinny on gfx942, with the same output bits.
+# DeepSeek-R1 / V3 self_attn.o_proj (N 7168, K 2048) and self_attn.q_b_proj (N 3072, K 1536).
+BLOCKSCALE_SKINNY_NKM = {(7168, 2048): 16, (3072, 1536): 32}
+
+
+def _blockscale_skinny_eligible(XQ, WQ, x_scale, w_scale, dtype) -> bool:
+    if XQ.dim() != 2 or WQ.dim() != 2:
+        return False
+    m, k = XQ.shape
+    n = WQ.shape[0]
+    return (
+        1 <= m <= BLOCKSCALE_SKINNY_NKM.get((n, k), 0)
+        and dtype == dtypes.bf16
+        and XQ.dtype == WQ.dtype == dtypes.fp8
+        and x_scale.dtype == w_scale.dtype == dtypes.fp32
+        and WQ.shape[1] == k
+        and tuple(x_scale.shape) == (m, k // 128)
+        and tuple(w_scale.shape) == (n // 128, k // 128)
+        and XQ.is_contiguous()
+        and WQ.is_contiguous()
+        and x_scale.is_contiguous()
+        and w_scale.is_contiguous()
+        and get_gfx() == "gfx942"
+    )
+
+
 @replayed_entry("gemm_a8w8_blockscale", tokens=("XQ", "x_scale"), **GEMM_REPLAY)
 def _gemm_a8w8_blockscale_native(
     XQ: Tensor,
@@ -1975,6 +2003,15 @@ def _gemm_a8w8_blockscale_native(
         # runs to stay in its group's collectives. Answer before any of the
         # branches below reach a tuned lookup or a kernel launch.
         return torch.empty(m, n, dtype=dtype, device=XQ.device)
+    if (
+        not isBpreshuffled
+        and not is_group32
+        and split_k is None
+        and _blockscale_skinny_eligible(XQ, WQ, x_scale, w_scale, dtype)
+    ):
+        Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
+        gemm_a8w8_blockscale_skinny(XQ, WQ, x_scale, w_scale, Y)
+        return Y
     if isBpreshuffled:
         if is_group32:
             assert (
