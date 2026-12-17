@@ -1110,7 +1110,8 @@ template <bool RotateQ,
           bool OrderGroups     = false,
           bool SplitTail       = false,
           int TailBulk         = 256,
-          int TailSplits       = 4>
+          int TailSplits       = 4,
+          VPrefetch PrefetchV  = VPrefetch::Off>
 __global__ __launch_bounds__(
     HeadTile * 4,
     SplitTail
@@ -1129,7 +1130,11 @@ __global__ __launch_bounds__(
                               OrderGroups,
                               SplitTail,
                               TailBulk,
-                              TailSplits>(args, make_int4(0, 0, 0, 0));
+                              TailSplits,
+                              false, // Scheduled
+                              false, // RangePlan
+                              false, // MultiTail
+                              PrefetchV>(args, make_int4(0, 0, 0, 0));
     };
     if constexpr(HeadTile == 128 && QNorm && TwoSources)
     {
@@ -1444,9 +1449,9 @@ __global__ __launch_bounds__(256, 2) void persistent_long_staged(FusedNormRopeAt
                                                                  const int* plan)
 {
 #if defined(__gfx950__)
-    // T561-640 uses two splits. Overlap V reads in the first job and
-    // in each split, leaving short unsplit second jobs on the original path.
-    constexpr auto prefetch = Parts == 2 ? VPrefetch::Always : VPrefetch::Off;
+    // Both two- and four-way plans overlap V reads in the first job
+    // and each split. Keep unsplit short second jobs on the original path.
+    constexpr auto prefetch = VPrefetch::Always;
     const int worker = blockIdx.x, n = a.tokens - h64_staged_workers;
     const int* records = plan + n + 1;
     const int4* ranges = reinterpret_cast<const int4*>(plan + worklist_range_offset(a.tokens, n, Parts));
@@ -1864,28 +1869,28 @@ template <bool WidePositions>
 static void launch_h64_separate(const FusedNormRopeAttnRopeCastArgs& args, hipStream_t stream)
 {
     constexpr int layout = fused_kv_layout::strided_fp8_rows;
+    auto launch = [&]<bool Ordered, VPrefetch Prefetch = VPrefetch::Off>() {
+        fused_norm_rope_attn_rope_cast_fp8_qk_decode_64<true,
+                                                        layout,
+                                                        true,
+                                                        false,
+                                                        true,
+                                                        64,
+                                                        true,
+                                                        WidePositions,
+                                                        Ordered,
+                                                        false, // SplitTail
+                                                        256,
+                                                        4,
+                                                        Prefetch>
+            <<<args.tokens, 256, 0, stream>>>(args);
+    };
     if(args.tokens == 768)
-        fused_norm_rope_attn_rope_cast_fp8_qk_decode_64<true,
-                                                        layout,
-                                                        true,
-                                                        false,
-                                                        true,
-                                                        64,
-                                                        true,
-                                                        WidePositions,
-                                                        true>
-            <<<args.tokens, 256, 0, stream>>>(args);
+        launch.template operator()<true>();
+    else if(args.tokens >= 265 && args.tokens <= 512)
+        launch.template operator()<false, VPrefetch::Always>();
     else
-        fused_norm_rope_attn_rope_cast_fp8_qk_decode_64<true,
-                                                        layout,
-                                                        true,
-                                                        false,
-                                                        true,
-                                                        64,
-                                                        true,
-                                                        WidePositions,
-                                                        false>
-            <<<args.tokens, 256, 0, stream>>>(args);
+        launch.template operator()<false>();
 }
 
 template <int Bulk, int Splits, bool WidePositions>
