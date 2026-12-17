@@ -711,13 +711,24 @@ def test_fmha_fwd_mxfp8_paged(
         assert not bool((o_ws == 0xFF).all()), "split-KV object not run"
         assert torch.equal(out_g.view(torch.int16), out.view(torch.int16))
         assert torch.equal(lse_s, lse)
-        # A graph captured on a stream that already ran a split-KV call reuses its
-        # workspace; one captured on PyTorch's capture stream gets its own, zeroed
-        # by the graph. Every replay must reproduce the eager result.
-        for capture_stream in (side, None):
+        # Exercise a warm stream, PyTorch's capture stream, and a cold stream.
+        # On multi-GPU runs make a different device current for the cold miss.
+        cold = torch.cuda.Stream(device=q.device)
+        cold_key = (q.device, cold.cuda_stream)
+        mha_ops._FMHA_PAGED_SPLIT_WS.pop(cold_key, None)
+        other = (q.get_device() + 1) % torch.cuda.device_count()
+        for stream, caller in (
+            (side, q.device),
+            (None, q.device),
+            (cold, other),
+        ):
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=capture_stream):
+            with torch.cuda.graph(graph, stream=stream), torch.cuda.device(caller):
                 _, lse_g = call(out_g)
+            if stream is cold:
+                assert (
+                    cold_key not in mha_ops._FMHA_PAGED_SPLIT_WS
+                ), "captured split-KV counters escaped into the eager cache"
             for _ in range(3):
                 out_g.fill_(float("nan"))
                 graph.replay()
@@ -954,10 +965,14 @@ def test_fmha_fwd_mxfp8_paged_varlen_q(nheads, nheads_k, window_left, seqs):
     }
 
 
+def _supports_asm():
+    return get_gfx_runtime() in SUPPORTED_GFX and is_gfx1250_asm_supported()
+
+
 def main():
-    if get_gfx_runtime() not in SUPPORTED_GFX:
+    if not _supports_asm():
         aiter.logger.warning(
-            "fmha_fwd_mxfp8 unsupported on %s; skipping", get_gfx_runtime()
+            "fmha_fwd_mxfp8 requires gfx1250 B0+; skipping %s", get_gfx_runtime()
         )
         return
 
@@ -1151,6 +1166,8 @@ def main():
         "fmha_fwd_mxfp8 paged varlen-Q summary:\n%s", df.to_markdown(index=False)
     )
     test_fmha_fwd_mxfp8_paged_rejects_invalid_args()
+    test_paged_independent_band_rescale()
+    test_paged_high_offset_window()
 
 
 # Script-only sweep entries (main() drives them with arguments); pytest runs the
@@ -1162,7 +1179,7 @@ test_fmha_fwd_mxfp8_paged_varlen_q.__test__ = False
 # gfx1250 B0+: the paged objects are gated off MI450 A0 like the other gfx1250
 # ASM kernels (#7779), so the pytest entries below stay out of the MI450 manifests.
 _requires_gfx1250 = pytest.mark.skipif(
-    get_gfx_runtime() not in SUPPORTED_GFX or not is_gfx1250_asm_supported(),
+    not _supports_asm(),
     reason="gfx1250 B0+ ASM kernels",
 )
 

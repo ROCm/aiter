@@ -1191,7 +1191,10 @@ def fmha_fwd_mxfp8_asm(
             [nheads, total_q]. Each sequence's Q is the tail of its KV
             (0 <= q_b <= seqlen_k[b]); the offsets are not checked.
         max_seqlen_q: with cu_seqlens_q, an upper bound of every q_b (it sizes
-            the grid), at most max_seqlen_k.
+            the grid), at most max_seqlen_k. For a single packed sequence
+            with 32 query heads and 4 KV heads on 256 CUs, full attention
+            can use a second grid of 64-row tiles for the middle or suffix.
+            Both grids read the live Q length. This does not split KV.
         batch_order: optional contiguous int32 [batch] permutation on q's
             device; sequences are dispatched in this order. With a tensor
             seqlen_k it defaults to longest first,
@@ -1385,8 +1388,11 @@ def _fmha_paged_split_ws(device: torch.device) -> tuple[Tensor, Tensor]:
     lse_ws[
         :_FMHA_PAGED_SPLIT_COUNTER_BYTES
     ].zero_()  # ordered before use on this stream
-    if torch.cuda.is_current_stream_capturing():
-        return o_ws, lse_ws
+    # The counter fill runs on Q's device, which need not be current.
+    # A captured fill only runs on replay, so keep its workspace graph-local.
+    with torch.cuda.device(device):
+        if torch.cuda.is_current_stream_capturing():
+            return o_ws, lse_ws
     with _FMHA_PAGED_SPLIT_WS_LOCK:
         return _FMHA_PAGED_SPLIT_WS.setdefault(key, (o_ws, lse_ws))
 

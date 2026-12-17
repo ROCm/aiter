@@ -730,10 +730,11 @@ def _read_text(path):
 
 def environment():
     root = os.path.dirname(os.path.dirname(os.path.abspath(aiter.__file__)))
+    device = torch.cuda.current_device()
     env = {
-        "gpu": torch.cuda.get_device_name(0),
+        "gpu": torch.cuda.get_device_name(device),
         "gcn_arch": get_gfx_runtime(),
-        "cus": _fmha_paged_cu_count(torch.device("cuda", torch.cuda.current_device())),
+        "cus": _fmha_paged_cu_count(torch.device("cuda", device)),
         "visible_devices": os.environ.get(
             "HIP_VISIBLE_DEVICES", os.environ.get("CUDA_VISIBLE_DEVICES", "")
         ),
@@ -746,7 +747,10 @@ def environment():
         "aiter_branch": _run(["git", "-C", root, "rev-parse", "--abbrev-ref", "HEAD"]),
         "python": sys.version.split()[0],
     }
-    co_dir = os.path.join(root, "hsa", "gfx1250", "fmha_fwd_mxfp8")
+    # The loader follows AITER_ASM_DIR even when the objects live outside the checkout.
+    co_dir = os.path.join(
+        os.environ["AITER_ASM_DIR"], env["gcn_arch"], "fmha_fwd_mxfp8"
+    )
     for co in (
         "fmha_fwd_fp8_d64_page256_hm_causal.co",
         "fmha_fwd_fp8_d64_page256_hm_causal_tq128.co",
