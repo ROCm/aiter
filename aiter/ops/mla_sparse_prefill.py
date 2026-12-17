@@ -777,7 +777,7 @@ def _mla_sparse_prefill_fake(
 # the op begins; a provider asked to serve this contract is not offered it and
 # so cannot be asked to honour a pin it has no kernel for.
 # Use K64 for the validated large-N, single-split capture shapes.
-# N256/P640 retains the original path until its first-stage gate passes.
+# N256/P640 uses the separately validated four-slot pipeline below.
 _FLYDSL_KV64_P128_TOKENS = frozenset((
     256, 512, 896, 1024, 2176, 2816, 2944, 3072, 3200, 3328, 3584, 3968, 4224, 4352, 4608,
     4992, 5760, 6400, 6912, 8192, 8448, 8576, 8704, 8832, 8960, 9088, 9216, 9344, 9472, 9600,
@@ -813,6 +813,53 @@ def _mla_sparse_prefill_native(
     ``backend`` argument. ``out`` is written in place when given and returned
     either way, so a provider that allocates must still return what it wrote.
     """
+    # Short eager launches expose the generic dispatcher's repeated shape reads.
+    # Keep the full input contract, but resolve this accepted scope once.
+    if (
+        num_kv_splits is None and q.shape == (256, 64, 512)
+        and kv_indices_prefix.numel() == 256 * 640
+        and kv_indices_extend.numel() == 256 * 128
+        and os.getenv("AITER_FLYDSL_SPARSE_MLA") == "1"
+        and get_gfx_runtime() == "gfx1250"
+        and q.is_cuda and q.dtype == torch.bfloat16
+        and attn_sink is not None and attn_sink.shape == (64,)
+        and attn_sink.dtype == torch.float32
+        and unified_kv.ndim == 2 and kv.ndim == 2
+    ):
+        device = q.device
+        prefix_shape, extend_shape = unified_kv.shape, kv.shape
+        if (
+            prefix_shape[1] == 512 and extend_shape[1] == 512
+            and min(prefix_shape[0], extend_shape[0]) > 0
+            and unified_kv.dtype == torch.bfloat16 and kv.dtype == torch.bfloat16
+            and min(kv_indptr_prefix.numel(), kv_indptr_extend.numel()) >= 257
+            and (out is None or (out.shape == q.shape and out.dtype == q.dtype))
+            and all(tensor.ndim == 1 and tensor.dtype == torch.int32 for tensor in (
+                kv_indices_prefix, kv_indptr_prefix, kv_indices_extend, kv_indptr_extend
+            ))
+            and all(tensor.device == device and tensor.is_contiguous() for tensor in (
+                q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv, kv_indices_extend,
+                kv_indptr_extend, attn_sink, out if out is not None else q,
+            ))
+        ):
+            from .flydsl.kernels.sparse_mla_tile import build_tiled_sparse_mla
+            from .flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
+
+            with torch.cuda.device(device):
+                if out is None:
+                    out = torch.empty_like(q)
+                _run_compiled(
+                    build_tiled_sparse_mla(
+                        device.index, 512, 64, 4, 1,
+                        optimized_merge=False, optimized_prefill=False, pipelined_prefill=True,
+                    ),
+                    q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv,
+                    kv_indices_extend, kv_indptr_extend, attn_sink, out,
+                    float(softmax_scale), 256, attn_sink, prefix_shape[0],
+                    extend_shape[0], current_stream_arg(device),
+                )
+                return out
+
     if (
         os.getenv("AITER_FLYDSL_SPARSE_MLA") == "1"
         and num_kv_splits in (None, 1)
@@ -875,6 +922,12 @@ def _mla_sparse_prefill_native(
                     build_tiled_sparse_mla(
                         q.device.index, q.size(2), q.size(1), 4, splits,
                         optimized_merge=q.size(0) <= 128 and q.size(1) == 64 and q.size(2) == 512,
+                        pipelined_prefill=(
+                            num_kv_splits is None and splits == 1
+                            and q.size(0) == 256 and q.size(1) == 64 and q.size(2) == 512
+                            and kv_indices_prefix.numel() == 256 * 640
+                            and kv_indices_extend.numel() == 256 * 128
+                        ),
                         optimized_prefill=(
                             num_kv_splits is None and splits == 1
                             and q.size(1) == 64 and q.size(2) == 512

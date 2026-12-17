@@ -25,8 +25,12 @@ def _pair(buffer, offset):
 
 
 @cache
-def build_tiled_sparse_mla(device, width, heads, waves, splits, optimized_merge=False, optimized_prefill=False):
+def build_tiled_sparse_mla(device, width, heads, waves, splits, optimized_merge=False, optimized_prefill=False, pipelined_prefill=False):
     """Share a tile of KV rows across the heads assigned to the workgroup."""
+    if pipelined_prefill:
+        assert not optimized_prefill and width == 512 and heads == 64 and waves == 4 and splits == 1
+        from .sparse_mla_tile_pipelined import build_pipelined_sparse_mla
+        return build_pipelined_sparse_mla(device, width, heads, waves, splits)
     if optimized_prefill:
         assert width == 512 and heads == 64 and waves == 4 and splits == 1
         return _build_tiled_sparse_mla_prefill_kv64(device, width, heads, waves, splits)
