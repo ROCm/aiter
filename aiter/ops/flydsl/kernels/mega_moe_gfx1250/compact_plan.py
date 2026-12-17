@@ -102,12 +102,18 @@ def compact_plan_lds_bytes(
     emit_runs: bool = True,
     s1f: bool = True,
     use_sparse: bool = False,
+    route_cap: int | None = None,
 ) -> int:
     """Upper bound on the dynamic LDS (bytes) ``compile_tdm_compact_plan``
     allocates for these parameters. Mirrors its ``smem.allocate`` calls and
     their alignments; keep it in sync with that function. The dominant term is
     ``t2e`` (``ceil(compact_cap / tile_m) * 4``), so a 16-row tile at EP16 can
-    overflow ``compact_plan_lds_limit()`` while a 32-row tile fits."""
+    overflow ``compact_plan_lds_limit()`` while a 32-row tile fits.
+
+    ``route_cap`` is that function's: a launch it bounds below ``max_routes``
+    gets the LDS route table and, with ``emit_runs``, the staged send list
+    (``chunk_cap`` dwords each), which a build sized by ``max_routes`` alone may
+    not have."""
 
     def _al(off: int, a: int) -> int:
         return (off + a - 1) // a * a
@@ -116,12 +122,10 @@ def compact_plan_lds_bytes(
     epr = int(experts_per_rank)
     segs = npes * epr
     hist_dwords = _align32(segs)
-    max_routes = max(1, int(max_routes))
-    route_vec = 4 if max_routes % 4 == 0 else (2 if max_routes % 2 == 0 else 1)
     plan_blocks = max(1, int(plan_blocks))
-    per_block = -(-max_routes // plan_blocks)
-    chunk_cap = -(-per_block // route_vec) * route_vec
-    merge_routes = chunk_cap <= _LDS_ROUTE_CAP
+    _, chunk_cap, merge_routes = compact_plan_route_table(
+        max_routes=max_routes, plan_blocks=plan_blocks, route_cap=route_cap
+    )
     stage_send = emit_runs and merge_routes
     n_chunks = (segs + WAVE - 1) // WAVE
     bnd_n = npes + 1

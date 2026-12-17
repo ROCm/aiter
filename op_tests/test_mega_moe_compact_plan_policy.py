@@ -5,7 +5,8 @@
 The geometry (``compact_plan_blocks``, ``compact_plan_route_cap``,
 ``compact_plan_route_table``) lives in ``mega_moe_gfx1250/config.py``, which
 imports nothing but ``os``. It is loaded from its own path, so these tests run
-without FlyDSL, MoRI or a GPU.
+without FlyDSL, MoRI or a GPU. The last ones, on the plan's LDS budget with a
+route cap, import the kernel modules and skip without FlyDSL; none launches.
 
 The property under test: a decode step of an arena built for a large
 ``max_tokens_per_rank`` (a server's --max-num-batched-tokens, e.g. 32768, so
@@ -157,3 +158,94 @@ def test_an_empty_block_override_is_unset(monkeypatch):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+# --- the plan's LDS budget with a route cap (these import FlyDSL) -----------
+
+
+def _plan_modules():
+    """``compact_plan`` (the LDS budget) and the dispatch stage that picks the
+    cap. Both import FlyDSL, so the tests below skip without it."""
+    pytest.importorskip("flydsl")
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import compact_plan
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages import dispatch_compact
+
+    return compact_plan, dispatch_compact
+
+
+def _budget(compact_plan, **over):
+    args = {
+        "npes": 4,
+        "experts_per_rank": 32,
+        "compact_cap": 65536,
+        "max_routes": ARENA_MAX_ROUTES,
+        "tile_m": 32,
+        "plan_blocks": 1,
+        "emit_runs": True,
+        "s1f": True,
+    }
+    args.update(over)
+    return compact_plan.compact_plan_lds_bytes(**args)
+
+
+@pytest.mark.parametrize("emit_runs, tables", [(True, 2), (False, 1)])
+def test_the_lds_budget_counts_the_tables_a_route_cap_adds(emit_runs, tables):
+    """A decode launch of a large arena has no LDS route table without a cap.
+    With one it has the table, and the staged send list where the plan emits
+    runs: ``chunk_cap`` dwords each, which the budget must count."""
+    compact_plan, _ = _plan_modules()
+    s1f = emit_runs  # compile_tdm_compact_plan: s1f implies emit_runs
+    base = _budget(compact_plan, emit_runs=emit_runs, s1f=s1f)
+    capped = _budget(compact_plan, emit_runs=emit_runs, s1f=s1f, route_cap=8192)
+    grown = capped - base
+    assert 0 <= grown - tables * 8192 * 4 < tables * 16  # 16-byte aligned tables
+
+
+def test_a_cap_that_binds_nothing_leaves_the_lds_budget_alone():
+    compact_plan, _ = _plan_modules()
+    assert _budget(compact_plan, route_cap=ARENA_MAX_ROUTES) == _budget(compact_plan)
+    # A small arena already keeps its routes in LDS: the cap adds nothing.
+    small = {"max_routes": 4096}
+    assert _budget(compact_plan, route_cap=8192, **small) == _budget(
+        compact_plan, **small
+    )
+
+
+def _dispatch(max_routes=ARENA_MAX_ROUTES):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        config=SimpleNamespace(world_size=4, experts_per_rank=32),
+        compact=SimpleNamespace(max_routes=max_routes, cap=65536),
+    )
+
+
+@pytest.mark.parametrize("plan_s1f", [True, False])
+def test_the_route_cap_is_taken_only_where_its_tables_fit_the_lds(
+    monkeypatch, plan_s1f
+):
+    """The step's tile is chosen for the plan without a cap. A cap whose route
+    table and send list no longer fit beside the plan's other tables is not
+    taken: that launch keeps the global route path."""
+    compact_plan, dispatch_compact = _plan_modules()
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.s1f_stage1 import s1f_flag_m
+
+    pick = dispatch_compact._CompactDispatch._plan_route_cap
+    tile = s1f_flag_m(32) if plan_s1f else 32
+    shape = {"tile_m": tile, "emit_runs": plan_s1f, "s1f": plan_s1f}
+    need = _budget(compact_plan, route_cap=8192, **shape)
+    assert need > _budget(compact_plan, **shape)
+
+    monkeypatch.setattr(compact_plan, "compact_plan_lds_limit", lambda: need)
+    assert pick(_dispatch(), 1, 32, plan_s1f) == 8192
+    monkeypatch.setattr(compact_plan, "compact_plan_lds_limit", lambda: need - 1)
+    assert pick(_dispatch(), 1, 32, plan_s1f) is None
+
+
+def test_no_route_cap_where_the_block_count_proves_none(monkeypatch):
+    compact_plan, dispatch_compact = _plan_modules()
+    pick = dispatch_compact._CompactDispatch._plan_route_cap
+    monkeypatch.setattr(compact_plan, "compact_plan_lds_limit", lambda: 1 << 30)
+    assert pick(_dispatch(), 2, 32, True) == 2 * 8192
+    assert pick(_dispatch(), 16, 32, True) is None  # the clamped block count
+    assert pick(_dispatch(max_routes=4096), 1, 32, True) is None  # binds nothing
