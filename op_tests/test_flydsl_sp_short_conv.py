@@ -136,28 +136,21 @@ def _build_metadata(
     *,
     ci_dtype: torch.dtype = torch.int32,
 ):
-    B = len(seq_lens)
     offsets = [0]
     for ln in seq_lens:
         offsets.append(offsets[-1] + ln)
     qsl = torch.tensor(offsets, dtype=torch.int32, device=device)
-    cu = qsl.to(torch.int64)
     si_list = []
     for bi, ln in enumerate(seq_lens):
         si_list.extend([bi] * ln)
     si = torch.tensor(si_list, dtype=torch.int32, device=device)
     cache_indices = torch.tensor(slots, dtype=ci_dtype, device=device)
     has_initial_state = torch.tensor(has_init, dtype=torch.bool, device=device)
-    safe_idx = cache_indices.clamp(min=0).to(torch.int64)
-    cache_mask = (has_initial_state & (cache_indices > 0)).view(B, 1, 1)
     return {
         "qsl": qsl,
-        "cu": cu,
         "si": si,
         "cache_indices": cache_indices,
         "has_initial_state": has_initial_state,
-        "safe_idx": safe_idx,
-        "cache_mask": cache_mask,
     }
 
 
@@ -252,9 +245,6 @@ def _verify_edge_cases(device: torch.device) -> None:
             w_in,
             c_in,
             ns,
-            safe_idx=meta["safe_idx"],
-            cache_mask=meta["cache_mask"],
-            cu=meta["cu"],
             si=meta["si"],
             query_start_loc=meta["qsl"],
             cache_indices=meta["cache_indices"],
@@ -530,9 +520,6 @@ def _verify_edge_cases(device: torch.device) -> None:
             torch.empty((D, CONV_WIDTH), dtype=torch.bfloat16, device=device),
             torch.empty((4, HALO_ROWS, D), dtype=torch.bfloat16, device=device),
             torch.empty((1, HALO_ROWS, D), dtype=torch.bfloat16, device=device),
-            safe_idx=torch.empty((1,), dtype=torch.int64, device=device),
-            cache_mask=torch.empty((1, 1, 1), dtype=torch.bool, device=device),
-            cu=torch.empty((2,), dtype=torch.int64, device=device),
             si=torch.empty((16,), dtype=torch.int32, device=device),
             query_start_loc=torch.empty((2,), dtype=torch.int32, device=device),
             cache_indices=torch.empty((1,), dtype=torch.int32, device=device),
@@ -547,9 +534,6 @@ def _verify_edge_cases(device: torch.device) -> None:
     m0 = _build_metadata(seq_lens, has_init, slots, device)
     ns_val = torch.empty((B, HALO_ROWS, D), dtype=torch.bfloat16, device=device)
     base_kw = {
-        "safe_idx": m0["safe_idx"],
-        "cache_mask": m0["cache_mask"],
-        "cu": m0["cu"],
         "si": m0["si"],
         "query_start_loc": m0["qsl"],
         "cache_indices": m0["cache_indices"],
@@ -559,7 +543,7 @@ def _verify_edge_cases(device: torch.device) -> None:
     }
     bad_cases: list[tuple[str, dict[str, torch.Tensor], dict[str, object]]] = [
         ("si wrong dtype", {}, {"si": m0["si"].long()}),
-        ("cu wrong dtype", {}, {"cu": m0["cu"].int()}),
+        ("query_start_loc wrong dtype", {}, {"query_start_loc": m0["qsl"].long()}),
         (
             "cache_indices wrong dtype",
             {},
@@ -681,9 +665,6 @@ def test_sp_short_conv(rows: int, dim: int, epilogue: int, track: str):
             w_,
             cache_,
             ns_,
-            safe_idx=meta["safe_idx"],
-            cache_mask=meta["cache_mask"],
-            cu=meta["cu"],
             si=meta["si"],
             query_start_loc=meta["qsl"],
             cache_indices=meta["cache_indices"],
@@ -808,11 +789,10 @@ def _run_dist_sp_verification() -> None:
         win_loc = S_loc + HALO_ROWS
         off_loc = 0 if rank == 0 else rank * S_loc - HALO_ROWS
         meta_loc = _build_metadata([T_loc], [True], [3], dev)
-        cu_loc = (meta_loc["cu"] - off_loc).clamp(0, win_loc)
         qsl_loc = (meta_loc["qsl"] - off_loc).clamp(0, win_loc).to(torch.int32)
         si_loc = meta_loc["si"][off_loc : off_loc + win_loc]
         own_loc = torch.tensor([rank == world - 1], dtype=torch.bool, device=dev)
-        return T_loc, win_loc, off_loc, meta_loc, cu_loc, qsl_loc, si_loc, own_loc
+        return T_loc, win_loc, off_loc, meta_loc, qsl_loc, si_loc, own_loc
 
     ctx = SpHaloContext(dist.group.WORLD, model_dim=D, device=dev)
     try:
@@ -899,7 +879,6 @@ def _run_dist_sp_verification() -> None:
             si_pad = torch.cat(
                 [meta_full["si"], meta_full["si"][-1:].expand(padded - T)]
             )
-            cu_win = (meta_full["cu"] - offset).clamp(0, win_rows)
             qsl_win = (meta_full["qsl"] - offset).clamp(0, win_rows).to(torch.int32)
             si_win = si_pad[offset : offset + win_rows]
             trows_win = (trows_t - offset).clamp(0, win_rows - 1)
@@ -927,9 +906,6 @@ def _run_dist_sp_verification() -> None:
                 w,
                 cache,
                 ns_local,
-                safe_idx=meta_full["safe_idx"],
-                cache_mask=meta_full["cache_mask"],
-                cu=cu_win,
                 si=si_win,
                 query_start_loc=qsl_win,
                 cache_indices=meta_full["cache_indices"],
@@ -966,7 +942,7 @@ def _run_dist_sp_verification() -> None:
         # 2. 10x back-to-back CUDAGraph replays with NO intervening all_reduce (2.5x HALO_SLOTS
         #    wrap stress test validating ack backpressure & last-post-CTA epoch advance!).
         S_cg = 512
-        T_cg, win_cg, offset_cg, meta_cg, cu_cg, qsl_cg, si_cg, owned_cg = (
+        T_cg, win_cg, offset_cg, meta_cg, qsl_cg, si_cg, owned_cg = (
             _make_single_seq_win(S_cg)
         )
         x_cg = torch.empty((win_cg, D), dtype=torch.bfloat16, device=dev)
@@ -987,9 +963,6 @@ def _run_dist_sp_verification() -> None:
                 w_cg,
                 c_cg,
                 ns_cg,
-                safe_idx=meta_cg["safe_idx"],
-                cache_mask=meta_cg["cache_mask"],
-                cu=cu_cg,
                 si=si_cg,
                 query_start_loc=qsl_cg,
                 cache_indices=meta_cg["cache_indices"],
@@ -1075,7 +1048,7 @@ def _run_dist_sp_verification() -> None:
         # 3. When world > 2, verify large D > 6144 (n_batch > 8) sequential rank-1 push.
         if world > 2:
             D_lg, S_lg = 6656, 16
-            T_lg, win_lg, offset_lg, meta_lg, cu_lg, qsl_lg, si_lg, own_lg = (
+            T_lg, win_lg, offset_lg, meta_lg, qsl_lg, si_lg, own_lg = (
                 _make_single_seq_win(S_lg)
             )
             ctx_lg = SpHaloContext(dist.group.WORLD, model_dim=D_lg, device=dev)
@@ -1106,9 +1079,6 @@ def _run_dist_sp_verification() -> None:
                     w_lg,
                     c_lg,
                     ns_lg,
-                    safe_idx=meta_lg["safe_idx"],
-                    cache_mask=meta_lg["cache_mask"],
-                    cu=cu_lg,
                     si=si_lg,
                     query_start_loc=qsl_lg,
                     cache_indices=meta_lg["cache_indices"],

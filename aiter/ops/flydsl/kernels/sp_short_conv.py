@@ -289,9 +289,6 @@ def build_sp_short_conv_launcher(
         attn_va: fx.Int64,
         partial_va: fx.Int64,
         out_va: fx.Int64,
-        safe_idx_va: fx.Int64,
-        cache_mask_va: fx.Int64,
-        cu_va: fx.Int64,
         si_va: fx.Int64,
         qsl_va: fx.Int64,
         cache_indices_va: fx.Int64,
@@ -302,7 +299,6 @@ def build_sp_short_conv_launcher(
         peer_ipc_tab_va: fx.Int64,
         ctrl_va: fx.Int64,
         valid_rows_i32: fx.Int32,
-        n_win_rows_i32: fx.Int32,
         batch_i32: fx.Int32,
         rank_i32: fx.Int32,
         cache_s0_b_i64: fx.Int64,
@@ -313,6 +309,18 @@ def build_sp_short_conv_launcher(
         err_va = ctrl_va + fx.Int64(4)
         halo_done_va = ctrl_va + fx.Int64(8)
         post_done_va = ctrl_va + fx.Int64(12)
+        n_win_rows_i32 = (
+            valid_rows_i32 + fx.Int32(HALO_ROWS)
+            if fx.const_expr(world > 1)
+            else valid_rows_i32
+        )
+
+        def _load_ci_i64(idx_i32: fx.Int32) -> fx.Int64:
+            if fx.const_expr(ci_i64):
+                return fx.Int64(
+                    comm.wave_uniform_i64(_load_i64(cache_indices_va, idx_i32))
+                )
+            return fx.Int64(comm.wave_uniform_i32(_load_i32(cache_indices_va, idx_i32)))
 
         lds_arr = (
             fx.SharedAllocator().allocate(fx.Array[fx.Int32, lds_dwords, 16]).peek()
@@ -747,10 +755,10 @@ def build_sp_short_conv_launcher(
             x_aux: int,
         ) -> None:
             seq = comm.wave_uniform_i32(_load_i32(si_va, r_idx))
-            bos = comm.wave_uniform_i32(fx.Int32(_load_i64(cu_va, seq)))
-            slot = fx.Int64(comm.wave_uniform_i64(_load_i64(safe_idx_va, seq)))
-            cmask = comm.wave_uniform_i32(_load_u8(cache_mask_va, seq))
-            has_cache = (cmask != fx.Int32(0)) & (slot > fx.Int64(0))
+            bos = comm.wave_uniform_i32(_load_i32(qsl_va, seq))
+            slot = _load_ci_i64(seq)
+            has_init = comm.wave_uniform_i32(_load_u8(has_init_va, seq)) != fx.Int32(0)
+            has_cache = has_init & (slot > fx.Int64(0))
             safe_slot = (slot > fx.Int64(0)).select(slot, fx.Int64(0))
             slot_cache_buf = _make_buf(
                 cache_va + safe_slot * cache_s0_b_i64,
@@ -1036,7 +1044,7 @@ def build_sp_short_conv_launcher(
                     w_r_last = w_r0 + w_len - fx.Int32(1)
                     seq0 = comm.wave_uniform_i32(_load_i32(si_va, w_r0))
                     seq_last = comm.wave_uniform_i32(_load_i32(si_va, w_r_last))
-                    bos0 = comm.wave_uniform_i32(fx.Int32(_load_i64(cu_va, seq0)))
+                    bos0 = comm.wave_uniform_i32(_load_i32(qsl_va, seq0))
                     is_fast = (seq0 == seq_last) & (
                         (w_r0 - bos0) >= fx.Int32(HALO_ROWS)
                     )
@@ -1206,15 +1214,7 @@ def build_sp_short_conv_launcher(
                 c_idx = fx.Int32(c_idx_v)
                 is_owned = comm.wave_uniform_i32(_load_u8(owned_va, b_idx))
                 if is_owned != fx.Int32(0):
-                    ci_raw = (
-                        fx.Int64(
-                            comm.wave_uniform_i64(_load_i64(cache_indices_va, b_idx))
-                        )
-                        if fx.const_expr(ci_i64)
-                        else fx.Int64(
-                            comm.wave_uniform_i32(_load_i32(cache_indices_va, b_idx))
-                        )
-                    )
+                    ci_raw = _load_ci_i64(b_idx)
                     st_r = comm.wave_uniform_i32(_load_i32(qsl_va, b_idx))
                     en_r = comm.wave_uniform_i32(_load_i32(qsl_va, b_idx + fx.Int32(1)))
                     qlen = en_r - st_r
@@ -1308,9 +1308,6 @@ def build_sp_short_conv_launcher(
         attn_va: fx.Int64,
         partial_va: fx.Int64,
         out_va: fx.Int64,
-        safe_idx_va: fx.Int64,
-        cache_mask_va: fx.Int64,
-        cu_va: fx.Int64,
         si_va: fx.Int64,
         qsl_va: fx.Int64,
         cache_indices_va: fx.Int64,
@@ -1321,7 +1318,6 @@ def build_sp_short_conv_launcher(
         peer_ipc_tab_va: fx.Int64,
         ctrl_va: fx.Int64,
         valid_rows_i32: fx.Int32,
-        n_win_rows_i32: fx.Int32,
         batch_i32: fx.Int32,
         rank_i32: fx.Int32,
         cache_s0_b_i64: fx.Int64,
@@ -1337,9 +1333,6 @@ def build_sp_short_conv_launcher(
             attn_va,
             partial_va,
             out_va,
-            safe_idx_va,
-            cache_mask_va,
-            cu_va,
             si_va,
             qsl_va,
             cache_indices_va,
@@ -1350,7 +1343,6 @@ def build_sp_short_conv_launcher(
             peer_ipc_tab_va,
             ctrl_va,
             valid_rows_i32,
-            n_win_rows_i32,
             batch_i32,
             rank_i32,
             cache_s0_b_i64,

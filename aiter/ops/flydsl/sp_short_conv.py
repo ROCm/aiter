@@ -375,9 +375,6 @@ def sp_fused_sconv(
     sconv_cache: torch.Tensor,
     next_state: torch.Tensor,
     *,
-    safe_idx: torch.Tensor,
-    cache_mask: torch.Tensor,
-    cu: torch.Tensor,
     si: torch.Tensor,
     query_start_loc: torch.Tensor,
     cache_indices: torch.Tensor,
@@ -519,9 +516,6 @@ def sp_fused_sconv(
 
     _bool_u8 = (torch.bool, torch.uint8)
     meta_specs = [
-        (safe_idx, "safe_idx", ((batch,),), (torch.int64,)),
-        (cache_mask, "cache_mask", ((batch,), (batch, 1, 1)), _bool_u8),
-        (cu, "cu", ((batch + 1,),), (torch.int64,)),
         (si, "si", ((n_win_rows,),), (torch.int32,)),
         (query_start_loc, "query_start_loc", ((batch + 1,),), (torch.int32,)),
         (has_initial_state, "has_initial_state", ((batch,),), _bool_u8),
@@ -583,9 +577,6 @@ def sp_fused_sconv(
             attention,
             partial,
             out,
-            safe_idx,
-            cache_mask,
-            cu,
             si,
             query_start_loc,
             cache_indices,
@@ -633,7 +624,7 @@ def sp_fused_sconv(
 
     if any_fake:
         cur_stream = fx.Stream(None)
-        ptr_args = (0,) * 19
+        ptr_args = (0,) * 16
     else:
         cur_stream = _ts.current_stream_arg(device)
         use_ctx = ctx is not None and world > 1
@@ -645,9 +636,6 @@ def sp_fused_sconv(
             int(attention.data_ptr()) if attention is not None else 0,
             int(partial.data_ptr()) if partial is not None else 0,
             int(out.data_ptr()),
-            int(safe_idx.data_ptr()),
-            int(cache_mask.data_ptr()),
-            int(cu.data_ptr()),
             int(si.data_ptr()),
             int(query_start_loc.data_ptr()),
             int(cache_indices.data_ptr()),
@@ -663,7 +651,6 @@ def sp_fused_sconv(
         exe,
         *ptr_args,
         valid_rows,
-        n_win_rows,
         batch,
         rank,
         int(sconv_cache.stride(0) * 2),
