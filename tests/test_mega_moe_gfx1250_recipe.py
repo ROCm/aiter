@@ -16,15 +16,18 @@ import types
 
 import pytest
 import torch
+from mori_stand_in import install_mori_stand_in
 
 pytest.importorskip("flydsl", reason="MegaMoE is built with FlyDSL")
-pytest.importorskip("mori.cco", reason="MegaMoE's kernels import mori's cco")
+install_mori_stand_in()
 
-from aiter import ActivationType, QuantType
+from aiter import ActivationType, QuantType, dtypes
+from aiter.jit.utils import chip_info
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import (
     arena,
     mori_caps,
     recipe,
+    s1f_ctl,
     transport,
 )
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import mega_moe as MM
@@ -198,6 +201,10 @@ def _reference_regions(config, tile_m):
             if 4 <= ws <= 32:
                 comb_inp += land * 8
     regions.append(("comb_inp", comb_inp))
+    # The stage-1 kernel's per-tile arrival flags, laid down last: one 256 B
+    # flag word (a 4 B slot per rank) for every 16-row tile of the compact rows.
+    if compact and s1f_ctl.allocates_flags(config) and ws * 4 <= 256:
+        regions.append(("tile_flag", -(-rows // 16) * 256))
     return regions
 
 
@@ -522,3 +529,630 @@ def test_compact_refuses_a_plan_started_for_another_alignment(mori):
     wts = torch.zeros(4, 8, dtype=torch.float32)
     with pytest.raises(ValueError, match="the compact plan already started"):
         stage.dispatch(x, wts, ids, recv_token_bound=8)
+
+
+# -- m_tile(): the per-expert row alignment forward() pads to -------------------
+def test_compact_m_tile_honors_tile_m_override(mori, monkeypatch):
+    """AITER_TDM_TILE_M is read per call, not cached at construction."""
+    config = _config(D.COMPACT, C.FUSED_SCATTER, "fp4", ("bf16",), 4, 7168, 8, 16, 8)
+    stage = recipe._stage_classes(config.recipe)[0](config, None)
+    assert stage.align_m_for(8) == COMPACT_TILE
+    monkeypatch.setenv("AITER_TDM_TILE_M", str(COMPACT_TILE // 4))
+    monkeypatch.setenv("AITER_TDM_TILE_M2", str(COMPACT_TILE // 4))
+    assert stage.align_m_for(8) == COMPACT_TILE // 4
+
+
+def _fake_find_grouped_config(monkeypatch, GM, row):
+    """Replace _find_grouped_config with a stub that returns ``row`` (or None)
+    and records its calls, so a caller's CSV-row lookup is checked by what it
+    asks for, not by whatever a real tuned CSV happens to carry for this shape
+    on the test machine -- and without the real function's own lru_cache (keyed
+    on arguments only, not on a live get_gfx()) aliasing two scenarios that
+    resolve to the same q_dtype_a."""
+    calls = []
+
+    def fake(**kwargs):
+        calls.append(kwargs)
+        return None if row is None else dict(row)
+
+    monkeypatch.setattr(GM, "_find_grouped_config", fake)
+    return calls
+
+
+def _resolve_tdm(monkeypatch, row, **overrides):
+    """``(resolve_tdm_tiles(...), the CSV lookups it made)`` for a V4.1-Flash
+    EP shape (fp8 activations, fused scatter), the lookup answering ``row``;
+    ``overrides`` replace any of those keys."""
+    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+
+    calls = _fake_find_grouped_config(monkeypatch, GM, row)
+    kwargs = {
+        "csv_token_count": 37,
+        "split_m": None,
+        "model_dim": 7168,
+        "inter_dim": 1024,
+        "experts": 8,
+        "topk": -1,
+        "activation": ActivationType.Silu,
+        "dtype": dtypes.bf16,
+        "q_dtype_a": dtypes.fp8,
+        "q_dtype_w": dtypes.fp4x2,
+        "quant_type": QuantType.per_1x32,
+        "ep_fused": True,
+    }
+    kwargs.update(overrides)
+    return GM.resolve_tdm_tiles(**kwargs), calls
+
+
+# -- resolve_tdm_tiles(): the GEMM's own CSV-row + env-override derivation ------
+def test_resolve_tdm_tiles_csv_miss_configures_no_tile(monkeypatch):
+    """A CSV miss with no env override sets no tile: _grouped_a8w4_tdm_moe's own
+    defaults then apply, and may still be narrowed."""
+    (cfg_row, tdm_kw), _ = _resolve_tdm(monkeypatch, None)
+    assert cfg_row is None
+    assert tdm_kw == {"tiles_configured": False}
+
+
+def test_resolve_tdm_tiles_sparse_row_precedence(monkeypatch):
+    """Every knob a sparse row leaves blank falls back the documented way:
+    the *2 stage to the (CSV-or-default) stage-1 value, tile_n/tile_k/m_warp/
+    num_buffers to their own hard defaults."""
+    (_, tdm_kw), _ = _resolve_tdm(monkeypatch, {"tile_m": "40"})
+    assert tdm_kw["tile_m"] == 40
+    assert tdm_kw["tile_n"] == 4 * 64  # int(n_warp=4) * 64
+    assert tdm_kw["tile_k"] == 128
+    assert tdm_kw["m_warp"] == 1
+    assert tdm_kw["n_warp"] == 4
+    assert tdm_kw["num_buffers"] == 2
+    assert tdm_kw["tile_m2"] == 40  # follows tile_m
+    assert tdm_kw["tile_n2"] == 256  # follows tile_n
+    assert tdm_kw["tile_k2"] == 128  # follows tile_k
+    assert tdm_kw["m_warp2"] == 1  # follows m_warp
+    assert tdm_kw["n_warp2"] == 4  # follows n_warp
+    assert tdm_kw["num_buffers2"] == 2  # follows num_buffers
+    assert (tdm_kw["cluster_m"], tdm_kw["cluster_n"], tdm_kw["cluster_m2"]) == (
+        -1,
+        -1,
+        -1,
+    )
+    assert tdm_kw["cluster_n2"] == -1  # follows cluster_n
+    assert tdm_kw["waves_per_tensor_tdm"] == -1
+    assert tdm_kw["waves_per_tensor_tdm2"] == -1  # follows waves_per_tensor_tdm
+    for key in (
+        "next_stage_prefetch",
+        "tdm_as_in_prologue",
+        "tdm_b_th",
+        "lds_soa_load_interleave",
+        "defer_output_store_wait2",
+        "mma_prio",
+        "persistent_contiguous_tasks2",
+        "packed_expert_map",
+        "reuse_resident_b2",
+        "rolled_drain",
+        "a_preshuffle",
+        "persistent_workers",
+        "persistent_workers2",
+    ):
+        assert tdm_kw[key] == 0, key
+    assert tdm_kw["ds_first_n"] == -1
+    assert (tdm_kw["k_waves1"], tdm_kw["k_waves2"]) == (1, 1)
+    assert tdm_kw["tiles_configured"] is True  # cfg_row is not None
+
+
+def test_resolve_tdm_tiles_dense_row_and_eligibility(monkeypatch):
+    """Every column a dense row sets passes straight through; persistent_workers2
+    is omitted (not resolved to 0) when persistent_workers2_eligible is False."""
+    row = {
+        "tile_m": "16",
+        "tile_n": "96",
+        "tile_k": "64",
+        "m_warp": "2",
+        "n_warp": "6",
+        "num_buffers": "5",
+        "tile_m2": "24",
+        "tile_n2": "112",
+        "tile_k2": "80",
+        "m_warp2": "3",
+        "n_warp2": "7",
+        "num_buffer_stage2": "9",
+        "cluster_m": "2",
+        "cluster_n": "3",
+        "cluster_m2": "4",
+        "cluster_n2": "5",
+        "waves_per_tensor_tdm": "11",
+        "waves_per_tensor_tdm2": "13",
+        "next_stage_prefetch": "1",
+        "tdm_as_in_prologue": "1",
+        "tdm_b_th": "2",
+        "lds_soa_load_interleave": "1",
+        "defer_output_store_wait2": "1",
+        "ds_first_n1": "3",
+        "mma_prio1": "1",
+        "persistent_contiguous_tasks2": "1",
+        "packed_expert_map": "1",
+        "reuse_resident_b2": "1",
+        "rolled_drain": "1",
+        "split_k1": "2",
+        "split_k2": "4",
+        "a_preshuffle": "1",
+        "persistent_workers": "1",
+        "persistent_workers2": "1",
+    }
+    (_, eligible_kw), _ = _resolve_tdm(
+        monkeypatch, row, persistent_workers2_eligible=True
+    )
+    want = {
+        "tile_m": 16,
+        "tile_n": 96,
+        "tile_k": 64,
+        "m_warp": 2,
+        "n_warp": 6,
+        "num_buffers": 5,
+        "tile_m2": 24,
+        "tile_n2": 112,
+        "tile_k2": 80,
+        "m_warp2": 3,
+        "n_warp2": 7,
+        "num_buffers2": 9,
+        "cluster_m": 2,
+        "cluster_n": 3,
+        "cluster_m2": 4,
+        "cluster_n2": 5,
+        "waves_per_tensor_tdm": 11,
+        "waves_per_tensor_tdm2": 13,
+        "next_stage_prefetch": 1,
+        "tdm_as_in_prologue": 1,
+        "tdm_b_th": 2,
+        "lds_soa_load_interleave": 1,
+        "defer_output_store_wait2": 1,
+        "ds_first_n": 3,
+        "mma_prio": 1,
+        "persistent_contiguous_tasks2": 1,
+        "packed_expert_map": 1,
+        "reuse_resident_b2": 1,
+        "rolled_drain": 1,
+        "k_waves1": 2,
+        "k_waves2": 4,
+        "a_preshuffle": 1,
+        "persistent_workers": 1,
+        "persistent_workers2": 1,
+        "tiles_configured": True,
+    }
+    assert eligible_kw == want
+
+    (_, ineligible_kw), _ = _resolve_tdm(
+        monkeypatch, row, persistent_workers2_eligible=False
+    )
+    assert "persistent_workers2" not in ineligible_kw
+    assert {**ineligible_kw, "persistent_workers2": 1} == want
+
+
+@pytest.mark.parametrize(
+    "env, a4w4, want",
+    [
+        # Stage-1 overrides win over the CSV row; stage 2 follows them unless
+        # its own override is set.
+        (
+            {
+                "AITER_TDM_TILE_M": "32",
+                "AITER_TDM_TILE_K2": "256",
+                "AITER_TDM_M_WARP": "4",
+            },
+            False,
+            {"tile_m": 32, "tile_m2": 32, "tile_k2": 256, "m_warp": 4, "m_warp2": 4},
+        ),
+        # Stage-2 overrides alone win over the CSV's stage 2 and leave stage 1.
+        (
+            {"AITER_TDM_TILE_M2": "48", "AITER_TDM_M_WARP2": "3"},
+            False,
+            {"tile_m": 16, "tile_m2": 48, "m_warp": 2, "m_warp2": 3, "n_warp": 6},
+        ),
+        # The A preshuffle override applies on the a4w4 arm only.
+        ({"AITER_GROUPED_A4W4_A_PRESHUFFLE": "1"}, True, {"a_preshuffle": 1}),
+        ({"AITER_GROUPED_A4W4_A_PRESHUFFLE": "1"}, False, {"a_preshuffle": 0}),
+    ],
+)
+def test_resolve_tdm_tiles_env_overrides(monkeypatch, env, a4w4, want):
+    """An AITER_TDM_* override wins over the CSV row, a stage-2 knob without
+    its own override follows the (possibly overridden) stage-1 one."""
+    row = {
+        "tile_m": "16",
+        "tile_m2": "32",
+        "tile_n": "96",
+        "m_warp": "2",
+        "m_warp2": "2",
+        "n_warp": "6",
+        "a_preshuffle": "0",
+    }
+    for name in ("AITER_TDM_TILE_M", "AITER_TDM_TILE_M2"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    (_, tdm_kw), _ = _resolve_tdm(
+        monkeypatch,
+        row,
+        q_dtype_a=dtypes.fp4x2 if a4w4 else dtypes.fp8,
+        is_grouped_a4w4=a4w4,
+    )
+    assert {key: tdm_kw[key] for key in want} == want
+    assert tdm_kw["tiles_configured"] is True
+
+
+# -- resolve_strict_q_dtype_a(): the one gfx1250-strict a4w4->a8w4 rule --------
+def test_resolve_strict_q_dtype_a_is_a_no_op_off_strict_or_fp4x2():
+    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+
+    assert (
+        GM.resolve_strict_q_dtype_a(dtypes.fp4x2, gfx="gfx1250", a1_scale_given=False)
+        == dtypes.fp4x2
+    )
+    assert (
+        GM.resolve_strict_q_dtype_a(
+            dtypes.fp8, gfx="gfx1250-strict", a1_scale_given=False
+        )
+        == dtypes.fp8
+    )
+
+
+def test_resolve_strict_q_dtype_a_falls_back_or_raises():
+    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+
+    assert (
+        GM.resolve_strict_q_dtype_a(
+            dtypes.fp4x2, gfx="gfx1250-strict", a1_scale_given=False
+        )
+        == dtypes.fp8
+    )
+    with pytest.raises(NotImplementedError, match="ROCm/aiter#8527"):
+        GM.resolve_strict_q_dtype_a(
+            dtypes.fp4x2, gfx="gfx1250-strict", a1_scale_given=True
+        )
+
+
+# -- _compact_gemm_tiles(): a thin caller of resolve_tdm_tiles -----------------
+@pytest.mark.parametrize("recv_bound", [None, 5])
+@pytest.mark.parametrize("wire", ["fp4", "fp8"])
+def test_compact_gemm_tiles_matches_resolve_tdm_tiles(monkeypatch, wire, recv_bound):
+    """tile_m/tile_m2/m_warp2 follow resolve_tdm_tiles's CSV row exactly for a
+    representative (nonzero) row, with and without a recv bound splitting the
+    arena-capacity bucket, and tdm_b_th goes through _select_tdm_b_th. No AITER_TDM_*
+    env override here (no mori fixture): that case is its own test below."""
+    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.dispatch_compact import (
+        _compact_gemm_tiles,
+    )
+
+    monkeypatch.delenv("AITER_TDM_TILE_M", raising=False)
+    monkeypatch.delenv("AITER_TDM_TILE_M2", raising=False)
+    config = _config(D.COMPACT, C.FUSED_SCATTER, wire, ("bf16",), 4, 7168, 8, 16, 8)
+    row = {
+        "tile_m": "32",
+        "tile_m2": "48",
+        "m_warp": "2",
+        "m_warp2": "4",
+        "tdm_b_th": "3",
+    }
+    calls = _fake_find_grouped_config(monkeypatch, GM, row)
+    tile_m, tile_m2, m_warp2, tdm_b_th = _compact_gemm_tiles(
+        config, recv_bound=recv_bound
+    )
+    assert (tile_m, tile_m2, m_warp2) == (32, 48, 4)
+    assert tdm_b_th == 3
+    # The compact dispatch always passes its own recv bound (the arena capacity
+    # when not given) as both the CSV token count and split_m, EP-agnostic topk,
+    # ep_fused=True, and the wire's own q_dtype_a (never the bf16 one).
+    want_csv = config.max_recv if recv_bound is None else recv_bound
+    assert calls[-1]["token_num"] == GM._get_padded_m(want_csv)
+    assert calls[-1]["split_m"] == want_csv
+    assert calls[-1]["topk"] == -1
+    assert calls[-1]["ep_fused"] is True
+    assert calls[-1]["q_dtype_a"] == (dtypes.fp4x2 if wire == "fp4" else dtypes.fp8)
+
+
+def test_compact_gemm_tiles_tile_m_env_override_skips_s1f_widening(mori, monkeypatch):
+    """AITER_TDM_TILE_M (COMPACT_TILE, set by the mori fixture) wins over the
+    CSV row and skips the fp4 wire's S1F prefill widening."""
+    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.dispatch_compact import (
+        _compact_gemm_tiles,
+    )
+
+    config = _config(D.COMPACT, C.FUSED_SCATTER, "fp4", ("bf16",), 4, 7168, 8, 16, 8)
+    _fake_find_grouped_config(monkeypatch, GM, {"tile_m": "16"})
+    tile_m, tile_m2, _, _ = _compact_gemm_tiles(config, recv_bound=8)
+    assert tile_m == COMPACT_TILE  # the env override, not the CSV row's 16
+    assert tile_m2 == COMPACT_TILE
+
+
+# -- the GEMM calls the shared resolvers with the right arguments --------------
+def _stub_grouped_gemm_internals(monkeypatch, GM):
+    """Replace resolve_tdm_tiles and _grouped_a8w4_tdm_moe with recorders, so
+    grouped_gemm_gfx1250_a8w4 can be driven on CPU tensors without reaching any
+    kernel: if a future change stops calling resolve_tdm_tiles for either dispatch
+    kind, these asserts (checking what it was called with) fail."""
+    resolver_calls = []
+
+    def fake_resolver(**kwargs):
+        resolver_calls.append(kwargs)
+        return {"tile_m": "32"}, {"tile_m": 32}
+
+    tdm_calls = []
+
+    def fake_tdm_moe(*args, **kwargs):
+        tdm_calls.append(kwargs)
+        return torch.zeros(
+            (args[0].shape[0], kwargs["model_dim"]), dtype=torch.bfloat16
+        )
+
+    monkeypatch.setattr(GM, "resolve_tdm_tiles", fake_resolver)
+    monkeypatch.setattr(GM, "_grouped_a8w4_tdm_moe", fake_tdm_moe)
+    monkeypatch.setattr(GM, "get_gfx", lambda: "gfx1250")
+    return resolver_calls, tdm_calls
+
+
+def _grouped_gemm_call(**overrides):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
+
+    model_dim, topk, experts = 7168, 8, 8
+    tokens = int(overrides.pop("tokens", 4))
+    kwargs = {
+        "hidden_states": torch.zeros(tokens, model_dim, dtype=torch.bfloat16),
+        "w1": torch.zeros(1, dtype=torch.uint8),
+        "w2": torch.zeros(1, dtype=torch.uint8),
+        "topk_weight": torch.zeros(tokens, topk, dtype=torch.float32),
+        "topk_ids": torch.zeros(tokens, topk, dtype=torch.int32),
+        "E": experts,
+        "model_dim": model_dim,
+        "inter_dim": 1024,
+        "dtype": dtypes.bf16,
+        "activation": ActivationType.Silu,
+        "quant_type": QuantType.per_1x32,
+        "q_dtype_a": dtypes.fp8,
+        "q_dtype_w": torch.uint8,
+        "isG1U1": True,
+        "doweight_stage1": False,
+        "w1_scale": torch.zeros(1),
+        "w2_scale": torch.zeros(1),
+        "expert_mask": torch.zeros(experts, dtype=torch.int32),
+        "hidden_pad": 0,
+        "intermediate_pad": 0,
+        "bias1": None,
+        "bias2": None,
+    }
+    kwargs.update(overrides)
+    return kwargs, Stage2ScatterContext
+
+
+def test_grouped_gemm_calls_resolver_with_compact_csv_tokens(monkeypatch):
+    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+
+    resolver_calls, tdm_calls = _stub_grouped_gemm_internals(monkeypatch, GM)
+    kwargs, Stage2ScatterContext = _grouped_gemm_call(tokens=4)
+    ctx = Stage2ScatterContext(
+        arena_handle=1,
+        combine_input_offset=0,
+        slot_stride_bytes=128,
+        max_tokens_per_rank=16,
+        world_size=4,
+        source_token_map=torch.zeros(1, dtype=torch.int32),
+        compact_layout=True,
+        compact_recv_bound=37,
+    )
+    GM.set_flydsl_dispatch_context(ctx)
+    try:
+        out = GM.grouped_gemm_gfx1250_a8w4(**kwargs, stage2_scatter=ctx)
+    finally:
+        GM.set_flydsl_dispatch_context(None)
+    assert out is not None
+    assert len(resolver_calls) == 1 and len(tdm_calls) == 1
+    # The compact context's own recv bound splits the CSV bucket, not token_num.
+    assert resolver_calls[0]["csv_token_count"] == 37
+    assert resolver_calls[0]["split_m"] == 37
+    assert resolver_calls[0]["topk"] == -1  # EP-agnostic
+    assert resolver_calls[0]["ep_fused"] is True
+
+
+def test_grouped_gemm_calls_resolver_with_mori_csv_tokens(monkeypatch):
+    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+
+    resolver_calls, tdm_calls = _stub_grouped_gemm_internals(monkeypatch, GM)
+    kwargs, Stage2ScatterContext = _grouped_gemm_call(tokens=5)
+    scatter = Stage2ScatterContext(
+        arena_handle=1,
+        combine_input_offset=0,
+        slot_stride_bytes=128,
+        max_tokens_per_rank=16,
+        world_size=4,
+        source_token_map=torch.zeros(1, dtype=torch.int32),
+    )
+    GM.set_flydsl_dispatch_context(None)  # mori never sets a dispatch_context
+    out = GM.grouped_gemm_gfx1250_a8w4(**kwargs, stage2_scatter=scatter)
+    assert out is not None
+    assert len(resolver_calls) == 1 and len(tdm_calls) == 1
+    # No compact context: the CSV bucket follows topk_ids' own row count, and
+    # nothing splits it.
+    assert resolver_calls[0]["csv_token_count"] == 5  # tokens, from _grouped_gemm_call
+    assert resolver_calls[0]["split_m"] is None
+    assert resolver_calls[0]["topk"] == -1
+    assert resolver_calls[0]["ep_fused"] is True  # stage2_scatter is not None
+
+
+# -- MegaMoEGfx1250.m_tile() on the compact dispatch --------------------------
+def test_compact_m_tile_follows_recv_token_bound(mori, monkeypatch):
+    """align_m_for() resolves the tile of the given bound, not the capacity's."""
+    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+
+    monkeypatch.delenv("AITER_TDM_TILE_M", raising=False)
+    real = GM.resolve_tdm_tiles
+
+    def by_bound(**kw):
+        _, tdm_kw = real(**kw)
+        tdm_kw["tile_m"] = tdm_kw["tile_m2"] = 16 if kw["csv_token_count"] <= 8 else 64
+        return None, tdm_kw
+
+    _fake_find_grouped_config(monkeypatch, GM, None)
+    monkeypatch.setattr(GM, "resolve_tdm_tiles", by_bound)
+    config = _config(D.COMPACT, C.FUSED_SCATTER, "fp8", ("bf16",), 4, 7168, 8, 16, 8)
+    assert config.max_recv > 8
+    stage = recipe._stage_classes(config.recipe)[0](config, None)
+    moe = object.__new__(MM.MegaMoEGfx1250)
+    moe._ep = types.SimpleNamespace(_dispatch=stage)
+    assert MM.MegaMoEGfx1250.m_tile(moe, 5) == 16
+    assert MM.MegaMoEGfx1250.m_tile(moe) == 64
+
+
+# -- m_tile() parity with the GEMM forward() runs -------------------------------
+class _AlignSeen(Exception):
+    pass
+
+
+def _gemm_align(monkeypatch, GM, moe, bound):
+    """The row alignment the real `_compute` -> `fused_moe` ->
+    `grouped_gemm_gfx1250_a8w4` path picks for a mori batch of ``bound`` rows,
+    read at its first use (`_tdm_align_up`), before any kernel launches."""
+
+    def _seen(value, align):
+        raise _AlignSeen(align)
+
+    monkeypatch.setattr(GM, "_tdm_align_up", _seen)
+    config = moe._config
+    epr, hidden, inter = (
+        config.experts_per_rank,
+        config.hidden_dim,
+        config.geometry.inter_dim,
+    )
+    topk = config.topk
+    w1 = torch.zeros(epr, 2 * inter, hidden // 2, dtype=torch.uint8)
+    w2 = torch.zeros(epr, hidden, inter // 2, dtype=torch.uint8)
+    s1 = torch.zeros(epr, 2 * inter, hidden // 32, dtype=torch.uint8)
+    s2 = torch.zeros(epr, hidden, inter // 32, dtype=torch.uint8)
+    wire = config.dispatch_wire_spec.quant_dtype
+    cols = hidden // 2 if wire == dtypes.fp4x2 else hidden
+    x = (
+        torch.zeros(bound, cols, dtype=torch.bfloat16)
+        if wire is None
+        else torch.zeros(bound, cols, dtype=torch.uint8).view(wire)
+    )
+    scales = (
+        None if wire is None else torch.zeros(bound, hidden // 32, dtype=torch.uint8)
+    )
+    batch = types.SimpleNamespace(
+        x=x,
+        topk_weights=torch.zeros(bound, topk, dtype=torch.float32),
+        topk_ids=torch.zeros(bound, topk, dtype=torch.int32),
+        scales=scales,
+        num_local_tokens=torch.tensor([bound], dtype=torch.int32),
+    )
+    fused = moe.recipe.combine == C.FUSED_SCATTER
+    target = types.SimpleNamespace(
+        output=None,
+        scatter=(
+            GM.Stage2ScatterContext(
+                arena_handle=0,
+                combine_input_offset=0,
+                slot_stride_bytes=config.combine_slot_stride_bytes,
+                max_tokens_per_rank=config.max_tokens_per_rank,
+                world_size=config.world_size,
+                source_token_map=torch.zeros(bound, topk, dtype=torch.int32),
+            )
+            if fused
+            else None
+        ),
+        dispatch_context=None,
+    )
+    with pytest.raises(_AlignSeen) as seen:
+        MM.MegaMoEGfx1250._compute(
+            moe,
+            batch,
+            target,
+            w1=w1,
+            w2=w2,
+            w1_scale=s1,
+            w2_scale=s2,
+            bias1=None,
+            bias2=None,
+            a1_scale=None,
+            a2_scale=None,
+        )
+    return seen.value.args[0]
+
+
+@pytest.mark.parametrize("gfx", ["gfx1250", "gfx1250-strict"])
+@pytest.mark.parametrize("combine", [C.FUSED_SCATTER, C.MORI])
+@pytest.mark.parametrize("wire", ["bf16", "fp8", "fp4"])
+@pytest.mark.parametrize(
+    "row", [None, {"tile_m": "32"}, {"tile_m": "32", "tile_m2": "64"}]
+)
+def test_mori_m_tile_matches_the_gemm_forward_runs(
+    monkeypatch, gfx, combine, wire, row
+):
+    """m_tile() on the mori dispatch equals the row alignment the real
+    `_compute` -> `fused_moe` -> `grouped_gemm_gfx1250_a8w4` path picks, from
+    the same CSV lookup, for both combines (``ep_fused`` is a CSV key), on
+    every wire, with and without a tuned row, and on
+    gfx1250-strict (the a4w4 -> a8w4 fallback, which the fp4 wire's own
+    scales refuse)."""
+    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+
+    calls = _fake_find_grouped_config(monkeypatch, GM, row)
+    monkeypatch.setattr(GM, "get_gfx", lambda: gfx)
+    import aiter.fused_moe as FM
+
+    monkeypatch.setattr(FM, "get_gfx_runtime", lambda: gfx)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: gfx)
+    config = _config(D.MORI, combine, wire, ("bf16",), 4, 7168, 8, 16, 8)
+    moe = object.__new__(MM.MegaMoEGfx1250)
+    moe._config, moe.recipe = config, config.recipe
+    moe._ep = types.SimpleNamespace(_dispatch=object())
+    moe.expert_mask = torch.ones(config.experts_per_rank * 4, dtype=torch.int32)
+    strict = gfx == "gfx1250-strict"
+    if strict and wire == "fp4":
+        with pytest.raises(NotImplementedError, match="pre-quantized fp4"):
+            MM.MegaMoEGfx1250.m_tile(moe, 5)
+        with pytest.raises(NotImplementedError, match="pre-quantized fp4"):
+            _gemm_align(monkeypatch, GM, moe, 5)
+        return
+    # gfx1250 picks fp4 activations for the bf16 wire; strict falls back to fp8.
+    want_q = dtypes.fp8 if strict or wire == "fp8" else dtypes.fp4x2
+    for bound in (5, config.max_recv):
+        del calls[:]
+        tile = MM.MegaMoEGfx1250.m_tile(moe, bound)
+        assert tile == _gemm_align(monkeypatch, GM, moe, bound), bound
+        # The same CSV lookup, key for key, so a row keyed on any of them
+        # reaches both.
+        assert len(calls) == 2 and calls[0] == calls[1], calls
+        assert (calls[0]["q_dtype_a"], calls[0]["dtype"]) == (want_q, dtypes.bf16)
+        if row is None:
+            assert tile == 64  # the GEMM's own default tile
+
+
+def test_resolve_grouped_tiles_falls_back_before_the_lookup(monkeypatch):
+    """On gfx1250-strict the a4w4 call becomes a8w4 before its CSV lookup, and
+    the a4w4-only A preshuffle override no longer applies."""
+    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+
+    monkeypatch.setenv("AITER_GROUPED_A4W4_A_PRESHUFFLE", "1")
+    calls = _fake_find_grouped_config(monkeypatch, GM, {"tile_m": "32"})
+    kwargs = {
+        "q_dtype_a": dtypes.fp4x2,
+        "is_grouped_a4w4": True,
+        "a1_scale_given": False,
+        "csv_token_count": 37,
+        "split_m": None,
+        "model_dim": 7168,
+        "inter_dim": 1024,
+        "experts": 8,
+        "topk": -1,
+        "activation": ActivationType.Silu,
+        "dtype": dtypes.bf16,
+        "q_dtype_w": dtypes.fp4x2,
+        "quant_type": QuantType.per_1x32,
+        "ep_fused": True,
+    }
+    native = GM.resolve_grouped_tiles(gfx="gfx1250", **kwargs)
+    strict = GM.resolve_grouped_tiles(gfx="gfx1250-strict", **kwargs)
+    assert (native.q_dtype_a, native.is_grouped_a4w4) == (dtypes.fp4x2, True)
+    assert (strict.q_dtype_a, strict.is_grouped_a4w4) == (dtypes.fp8, False)
+    assert [c["q_dtype_a"] for c in calls] == [dtypes.fp4x2, dtypes.fp8]
+    assert (native.tdm_kw["a_preshuffle"], strict.tdm_kw["a_preshuffle"]) == (1, 0)
+    assert native.align_m == strict.align_m == 32
