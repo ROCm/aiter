@@ -675,176 +675,357 @@ def flash_attn_varlen_func_benchmark(
     )
 
 
-def _skip_unless_varlen_fwd_device():
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA device required")
-    if get_gfx() not in ("gfx942", "gfx950"):
-        pytest.skip("varlen forward paths under test are gfx942/gfx950")
+# Query heads of test_varlen_flash_attn_seq_padding, which takes no head count of its own.
+SEQ_PADDING_NHEADS = 8
 
 
-def _cumulative_seqlens(lens):
-    return torch.nn.functional.pad(
-        torch.tensor(lens, dtype=torch.int32, device="cuda").cumsum(
-            0, dtype=torch.int32
-        ),
-        (1, 0),
-    )
+EXPANDED_LAYOUTS = ["q", "k", "v", "q_one_token", "kv_one_token", "kv_mqa"]
 
 
-def _clone_result(result):
-    if isinstance(result, torch.Tensor):
-        return result.clone()
-    return tuple(t.clone() for t in result)
+@pytest.mark.parametrize("d", [128, 256])
+@pytest.mark.parametrize("layout", EXPANDED_LAYOUTS)
+def test_flash_attn_varlen_func_expanded_inputs(layout, d, monkeypatch):
+    """Expanded q/k/v must match a dense copy and reach the kernel uncopied.
 
-
-def _compile_and_replay(fn, inputs, *, fullgraph, require_cudagraphs):
-    """Compile fn with CUDA graphs on and call it once per set of inputs.
-
-    cudagraph trees warms up on the first call and records on the second, so at least
-    three sets of inputs are needed for a call to replay a recorded graph. Results live
-    in the cudagraph memory pool and are overwritten by the next call, so they are
-    copied out before the next one. With require_cudagraphs, a region that cannot be
-    captured raises instead of silently falling back.
+    The ASM varlen kernels misread a token stride of 0, with no error. One-token
+    and MQA inputs must stay on the same kernel as the dense call. hd256 runs
+    self-attention, which gfx950 sends to mha_v4's THD rows.
     """
-    cfg = torch._inductor.config.triton
-    saved = (cfg.cudagraphs, cfg.cudagraph_trees, cfg.cudagraph_or_error)
-    torch.compiler.reset()
-    try:
-        cfg.cudagraphs = True
-        cfg.cudagraph_trees = True
-        cfg.cudagraph_or_error = require_cudagraphs
-        compiled = torch.compile(fn, fullgraph=fullgraph)
-        results = [_clone_result(compiled(*args)) for args in inputs]
-        torch.cuda.synchronize()
-        return results
-    finally:
-        cfg.cudagraphs, cfg.cudagraph_trees, cfg.cudagraph_or_error = saved
-        torch.compiler.reset()
+    torch.manual_seed(0)
+    batch = 1 if layout.endswith("one_token") else 13
+    seqlen_k = 1 if layout == "kv_one_token" else 32
+    seqlen_q = 1
+    if d == 256:
+        seqlen_q = seqlen_k = 1 if layout.endswith("one_token") else 32
+    nheads, nheads_k = 4, 2
+    q = torch.randn(batch * seqlen_q, nheads, d, device="cuda", dtype=dtypes.bf16)
+    k = torch.randn(batch * seqlen_k, nheads_k, d, device="cuda", dtype=dtypes.bf16)
+    v = torch.randn_like(k)
+
+    def zero_token_stride(x):
+        return x.as_strided(x.shape, (0, *x.stride()[1:]))
+
+    if layout == "q_one_token":
+        q = zero_token_stride(q)
+    elif layout == "kv_one_token":
+        k, v = zero_token_stride(k), zero_token_stride(v)
+    elif layout == "kv_mqa":
+        k, v = k[:, :1].expand_as(k), v[:, :1].expand_as(v)
+    elif layout == "q":
+        q = q[:1].expand_as(q)
+    elif layout == "k":
+        k = k[:1].expand_as(k)
+    else:
+        v = v[:1].expand_as(v)
+    cu_seqlens_q = torch.arange(batch + 1, dtype=torch.int32, device="cuda") * seqlen_q
+    cu_seqlens_k = cu_seqlens_q if d == 256 else cu_seqlens_q * seqlen_k
+    args = (cu_seqlens_q, cu_seqlens_k, seqlen_q, seqlen_k)
+
+    seen = []
+
+    def spy(name, fn):
+        def wrapped(q, k, v, *a, **kw):
+            seen.append((name, q.data_ptr(), k.data_ptr(), v.data_ptr()))
+            return fn(q, k, v, *a, **kw)
+
+        return wrapped
+
+    for name in (
+        "fmha_v3_varlen_fwd",
+        "fmha_fwd_bf16_opus_varlen_fwd",
+        "mha_varlen_fwd",
+    ):
+        monkeypatch.setattr(mha_ops, name, spy(name, getattr(mha_ops, name)))
+    v4_entry = mha_ops._mha_v4_thd_entry()
+    if v4_entry is not None:
+        v4_spy = (spy("mha_v4", v4_entry[0]), *v4_entry[1:])
+        monkeypatch.setattr(mha_ops, "_mha_v4_thd_entry", lambda: v4_spy)
+
+    def dense(x):
+        return torch.empty(x.shape, dtype=x.dtype, device=x.device).copy_(x)
+
+    out, lse = aiter.flash_attn_varlen_func(q, k, v, *args, return_lse=True)
+    out_ref, lse_ref = aiter.flash_attn_varlen_func(
+        dense(q), dense(k), dense(v), *args, return_lse=True
+    )
+    torch.testing.assert_close(out, out_ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(lse, lse_ref, atol=1e-3, rtol=1e-3)
+    assert seen[0][1:] == (q.data_ptr(), k.data_ptr(), v.data_ptr())
+    if layout in ("q_one_token", "kv_one_token", "kv_mqa"):
+        assert seen[0][0] == seen[-1][0]
 
 
-# Every backend the functional forward can reach must be capturable. bf16 head-dim 128
-# takes the fmha v3 varlen path, fp16 fails v3's bf16 gate and lands on the CK fallback,
-# and bf16 D_QK=192 / D_V=128 is claimed by OPUS on gfx950. return_lse=False also covers
-# the branch that discards an LSE the caller did not ask for, which the gfx1250 ASM path
-# produces regardless; that backend itself needs hardware this test cannot assume.
-# The FlyDSL varlen dispatch runs a host-side architecture probe that Dynamo cannot
-# trace, so the call graph-breaks before the forward. Graph breaks are permitted, but
-# every compiled region, including the one that holds the forward, must be captured.
-@pytest.mark.parametrize("return_lse", [True, False])
-@pytest.mark.parametrize(
-    "dtype, headdim_q, headdim_v",
-    [(dtypes.bf16, 128, 128), (dtypes.fp16, 128, 128), (dtypes.bf16, 192, 128)],
-)
-def test_flash_attn_varlen_func_without_out_is_cudagraph_capturable(
-    dtype, headdim_q, headdim_v, return_lse
+PAGED_KV_HEAD_CONFIGS = [(64, 8, 2), (96, 8, 2), (128, 8, 2), (256, 8, 8)]
+
+
+@pytest.mark.parametrize("dtype", [dtypes.fp16, dtypes.bf16])
+@pytest.mark.parametrize("d, nheads, nheads_k", PAGED_KV_HEAD_CONFIGS)
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("return_lse", [False, True])
+@pytest.mark.parametrize("seqlens_q", [[1, 5, 16], [1, 1, 1]])
+def test_flash_attn_varlen_func_paged_kv(
+    dtype, d, nheads, nheads_k, causal, return_lse, seqlens_q
 ):
-    """Dropout-free varlen inference without out= is CUDA-graph capturable."""
-    _skip_unless_varlen_fwd_device()
+    """block_table path must match the fp32 PyTorch reference.
 
+    Cache slots that the block table does not reference hold +/-100, so a
+    kernel that reads the wrong page or past a sequence end fails.
+    """
     torch.random.manual_seed(0)
-    batch, seqlen, nheads = 2, 32, 4
-    total = batch * seqlen
-    cu_seqlens = _cumulative_seqlens([seqlen] * batch)
+    page_size = 128
+    seqlens_k = [300, 129, 16]
+    num_pages = [(s + page_size - 1) // page_size for s in seqlens_k]
+    total_pages = sum(num_pages) + 4
+    k = torch.randn(sum(seqlens_k), nheads_k, d, device="cuda", dtype=dtype)
+    v = torch.randn_like(k)
+    k_cache = torch.full(
+        (total_pages, page_size, nheads_k, d), 100.0, device="cuda", dtype=dtype
+    )
+    v_cache = torch.full_like(k_cache, -100.0)
+    pages = torch.randperm(total_pages, device="cuda", dtype=torch.int32)
+    block_table = torch.zeros(
+        len(seqlens_q), max(num_pages), device="cuda", dtype=torch.int32
+    )
+    page, start = 0, 0
+    for i, (n, s) in enumerate(zip(num_pages, seqlens_k)):
+        block_table[i, :n] = pages[page : page + n]
+        page += n
+        for j, p in enumerate(block_table[i, :n].tolist()):
+            lo, hi = start + j * page_size, min(start + (j + 1) * page_size, start + s)
+            k_cache[p, : hi - lo] = k[lo:hi]
+            v_cache[p, : hi - lo] = v[lo:hi]
+        start += s
+    cu_seqlens_q = torch.tensor(
+        [0] + list(itertools.accumulate(seqlens_q)), dtype=torch.int32, device="cuda"
+    )
+    cu_seqlens_k = torch.tensor(
+        [0] + list(itertools.accumulate(seqlens_k)), dtype=torch.int32, device="cuda"
+    )
+    q = torch.randn(sum(seqlens_q), nheads, d, device="cuda", dtype=dtype)
 
-    def attn(q, k, v, cu):
-        return aiter.flash_attn_varlen_func(
-            q,
-            k,
-            v,
-            cu,
-            cu,
-            max_seqlen_q=seqlen,
-            max_seqlen_k=seqlen,
-            dropout_p=0.0,
-            causal=False,
-            return_lse=return_lse,
+    out = aiter.flash_attn_varlen_func(
+        q,
+        k_cache,
+        v_cache,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max(seqlens_q),
+        max(seqlens_k),
+        causal=causal,
+        return_lse=return_lse,
+        block_table=block_table,
+    )
+    if return_lse:
+        out, lse = out
+
+    seqs = [
+        (q[cq : cq + sq][None], k[ck : ck + sk][None], v[ck : ck + sk][None])
+        for cq, sq, ck, sk in zip(
+            cu_seqlens_q.tolist(), seqlens_q, cu_seqlens_k.tolist(), seqlens_k
         )
-
-    def randn(headdim):
-        return torch.randn(total, nheads, headdim, device="cuda", dtype=dtype)
-
-    inputs = [
-        (randn(headdim_q), randn(headdim_q), randn(headdim_v), cu_seqlens)
-        for _ in range(3)
     ]
-    expected = [attn(*args) for args in inputs]
-    actual = _compile_and_replay(attn, inputs, fullgraph=False, require_cudagraphs=True)
 
-    for result, reference in zip(actual, expected):
-        if return_lse:
-            out, lse = result
-            out_ref, lse_ref = reference
-            assert lse.shape == (nheads, total)
-            torch.testing.assert_close(lse, lse_ref, atol=0, rtol=0)
-        else:
-            assert isinstance(result, torch.Tensor), "return_lse=False returns out only"
-            out, out_ref = result, reference
-        assert out.shape == (total, nheads, headdim_v)
-        torch.testing.assert_close(out, out_ref, atol=0, rtol=0)
-
-
-# Padded cu_seqlens are validated by reading cu_seqlens_*_padded[0] on the host, which
-# is an illegal synchronization inside a capturing graph, so these calls deliberately
-# keep the in-place forward and are never captured. The same host read breaks the graph,
-# so the call cannot be compiled with fullgraph; what matters is that it still compiles
-# and computes correctly instead of aborting a recording graph.
-def test_flash_attn_varlen_func_with_padded_cu_seqlens_compiles_without_capture():
-    """Padded varlen inference compiles and matches eager, without being captured."""
-    _skip_unless_varlen_fwd_device()
-
-    torch.random.manual_seed(0)
-    nheads, headdim = 4, 128
-    padded_seqlens = [32, 32]
-    seqlens = [24, 16]
-    total = sum(padded_seqlens)
-    cu_seqlens = _cumulative_seqlens(seqlens)
-    cu_seqlens_padded = _cumulative_seqlens(padded_seqlens)
-
-    def attn(q, k, v, cu):
-        return aiter.flash_attn_varlen_func(
-            q,
-            k,
-            v,
-            cu,
-            cu,
-            max_seqlen_q=max(seqlens),
-            max_seqlen_k=max(seqlens),
-            dropout_p=0.0,
-            causal=False,
-            return_lse=True,
-            cu_seqlens_q_padded=cu_seqlens_padded,
-            cu_seqlens_k_padded=cu_seqlens_padded,
+    def ref(**kwargs):
+        return torch.cat(
+            [run_torch(*s, None, None, causal=causal, **kwargs)[0] for s in seqs]
         )
 
-    # fp16 closes the v3 and OPUS gates, so the padded offsets reach the CK fallback.
-    inputs = [
-        tuple(
-            torch.randn(total, nheads, headdim, device="cuda", dtype=dtypes.fp16)
-            for _ in range(3)
+    out_ref = ref()
+    out_pt = ref(upcast=False, reorder_ops=True)
+    out_diff = (out - out_ref).abs().max().item()
+    out_tol = max(4 * (out_pt - out_ref).abs().max().item(), 0.01)
+    assert out_diff <= out_tol, f"forward diff {out_diff} exceeds tolerance {out_tol}"
+    if return_lse:
+        lse_ref = torch.cat(
+            [opus_ref_lse(qi, ki, causal)[0] for qi, ki, _ in seqs], dim=1
         )
-        + (cu_seqlens,)
-        for _ in range(3)
-    ]
-    expected = [attn(*args) for args in inputs]
-    actual = _compile_and_replay(
-        attn, inputs, fullgraph=False, require_cudagraphs=False
+        opus_check_lse("paged_kv", lse, lse_ref)
+
+
+def ck_splitkv_q_tile(d):
+    return 32 if d <= 32 else 64
+
+
+def ck_splitkv_kv_tile(d):
+    return 64 if d <= 64 else 128
+
+
+def clamp_num_splits_to_kv_tiles(num_splits, num_n_blocks):
+    """Python mirror of clamp_num_splits_to_kv_tiles in csrc/include/mha_common.h."""
+    n = max(1, min(num_splits, num_n_blocks))
+    while n > 1 and -(-num_n_blocks // n) == -(-num_n_blocks // (n - 1)):
+        n -= 1
+    return n
+
+
+def ck_splitkv_num_splits_ref(
+    batch, nheads, max_seqlen_q, max_seqlen_k, d, num_sms, max_splits=128
+):
+    """Python mirror of override_num_splits_if_necessary in csrc/include/mha_common.h.
+
+    It mirrors the C++ so that the expected split count follows the device's CU count. The
+    shape table below pins whether each shape splits at all, so a wrong mirror cannot hide
+    behind a kernel that is wrong in the same way.
+    """
+    num_m_blocks = -(-max_seqlen_q // ck_splitkv_q_tile(d))
+    num_n_blocks = -(-max_seqlen_k // ck_splitkv_kv_tile(d))
+    batch_nheads_mblocks = batch * nheads * num_m_blocks
+    if batch_nheads_mblocks >= 0.8 * num_sms:
+        return 1
+    max_splits = min(max_splits, num_sms)
+    eff = []
+    for n in range(1, max_splits + 1):
+        waves = batch_nheads_mblocks * n / num_sms
+        eff.append(waves / math.ceil(waves))
+    best = max(eff)
+    fill_splits = next(n for n in range(1, max_splits + 1) if eff[n - 1] >= 0.85 * best)
+    return clamp_num_splits_to_kv_tiles(fill_splits, num_n_blocks)
+
+
+# seqlens_q, seqlens_k, nheads, nheads_k, d, causal, splits
+# splits: the shape cannot fill the device and has several KV tiles, so the KV must be split.
+# The first grid dimension is splits * q-tiles, with q-tiles from ck_splitkv_q_tile.
+PAGED_KV_SPLIT_SHAPES = [
+    ([1], [5184], 8, 8, 128, False, True),  # decode, far from filling the device
+    ([1] * 2, [4096] * 2, 32, 8, 128, False, True),  # GQA decode
+    ([1] * 16, [2048] * 16, 8, 8, 64, False, True),
+    ([16] * 4, [2048] * 4, 32, 8, 128, False, True),  # short prefill chunk
+    ([64] * 2, [4096] * 2, 32, 8, 128, False, True),  # q-tile of 64 rows, full
+    ([80] * 2, [2048] * 2, 32, 8, 128, False, True),  # two q-tiles of 64 rows
+    ([1], [5184], 8, 8, 32, False, True),  # head dim 32
+    ([48] * 2, [2048] * 2, 8, 8, 32, False, True),  # two q-tiles of 32 rows
+    ([1] * 16, [5184] * 16, 8, 8, 32, False, True),
+    ([1] * 4, [16, 300, 5184, 129], 8, 8, 128, False, True),  # mixed KV lengths
+    ([1, 16, 32], [2048] * 3, 8, 8, 128, True, True),  # causal, mixed q lengths
+    ([1], [16], 8, 8, 128, False, False),  # one KV tile: nothing to split
+    ([1], [256], 8, 8, 128, False, True),  # short KV: capped by the KV tiles
+    ([1] * 8, [256] * 8, 32, 8, 128, False, True),
+    ([1] * 8, [1024] * 8, 32, 8, 128, False, True),  # clamped to fewer splits
+    ([1], [256], 8, 8, 32, False, True),
+    ([16] * 16, [512] * 16, 32, 8, 128, False, False),  # fills the device: no split
+]
+
+
+def paged_kv_grid(call):
+    """Launch grid of the split-KV kernel of call(), read from the profiler trace.
+
+    Like test_aiter_add.py, this re-profiles because the profiler now and then records no
+    kernel for a short run.
+    """
+    names = []
+    for _ in range(3):
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            call()
+            torch.cuda.synchronize()
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = os.path.join(tmp, "trace.json")
+            prof.export_chrome_trace(trace)
+            with open(trace) as f:
+                events = json.load(f)["traceEvents"]
+        kernels = [e for e in events if e.get("cat") == "kernel"]
+        names = [e["name"] for e in kernels]
+        # CK class names: FmhaFwdSplitKVKernel and FmhaFwdSplitKVCombineKernel
+        main = [
+            e for e in kernels if "SplitKV" in e["name"] and "Combine" not in e["name"]
+        ]
+        if main:
+            assert len(main) == 1, f"expected one split-KV kernel, got {names}"
+            return main[0]["args"]["grid"]
+    raise AssertionError(
+        f"no split-KV kernel in the profiler trace, kernels seen: {names}"
     )
 
-    # Rows past a batch entry's real length are physical padding that no kernel writes,
-    # so they hold whatever the fresh allocation contained and are not comparable.
-    real_rows = torch.zeros(total, dtype=torch.bool, device="cuda")
-    row = 0
-    for seqlen, padded_seqlen in zip(seqlens, padded_seqlens):
-        real_rows[row : row + seqlen] = True
-        row += padded_seqlen
 
-    for (out, lse), (out_ref, lse_ref) in zip(actual, expected):
-        assert out.shape == (total, nheads, headdim)
-        assert lse.shape == (nheads, total)
-        torch.testing.assert_close(out[real_rows], out_ref[real_rows], atol=0, rtol=0)
-        torch.testing.assert_close(
-            lse[:, real_rows], lse_ref[:, real_rows], atol=0, rtol=0
+@pytest.mark.parametrize("dtype", [dtypes.fp16, dtypes.bf16])
+@pytest.mark.parametrize(
+    "seqlens_q, seqlens_k, nheads, nheads_k, d, causal, splits", PAGED_KV_SPLIT_SHAPES
+)
+def test_flash_attn_varlen_func_paged_kv_num_splits(
+    dtype, seqlens_q, seqlens_k, nheads, nheads_k, d, causal, splits
+):
+    """The paged-KV path must split the KV when batch * heads * q-tiles cannot fill the GPU.
+
+    The split count is read from the launch grid of the split-KV kernel, which is
+    [splits * q-tiles, heads, batch]. A decode step with GQA (seqlen_q == 1) is packed into
+    the q-tile, so the kernel then launches nheads_k instead of nheads in the second dimension.
+    The output must match the fp32 reference, as in test_flash_attn_varlen_func_paged_kv.
+    """
+    torch.random.manual_seed(0)
+    page_size, batch = 128, len(seqlens_q)
+    num_pages = [(s + page_size - 1) // page_size for s in seqlens_k]
+    k = torch.randn(sum(seqlens_k), nheads_k, d, device="cuda", dtype=dtype)
+    v = torch.randn_like(k)
+    # Slots that the block table does not reference hold +/-100, so a kernel that reads
+    # past a sequence end, as an empty split might, fails.
+    k_cache = torch.full(
+        (sum(num_pages), page_size, nheads_k, d), 100.0, device="cuda", dtype=dtype
+    )
+    v_cache = torch.full_like(k_cache, -100.0)
+    pages = torch.randperm(sum(num_pages), device="cuda", dtype=torch.int32)
+    block_table = torch.zeros(batch, max(num_pages), device="cuda", dtype=torch.int32)
+    page, start = 0, 0
+    for i, (n, s) in enumerate(zip(num_pages, seqlens_k)):
+        block_table[i, :n] = pages[page : page + n]
+        page += n
+        for j, p in enumerate(block_table[i, :n].tolist()):
+            lo, hi = start + j * page_size, min(start + (j + 1) * page_size, start + s)
+            k_cache[p, : hi - lo] = k[lo:hi]
+            v_cache[p, : hi - lo] = v[lo:hi]
+        start += s
+    cu_seqlens_q = torch.tensor(
+        [0] + list(itertools.accumulate(seqlens_q)), dtype=torch.int32, device="cuda"
+    )
+    cu_seqlens_k = torch.tensor(
+        [0] + list(itertools.accumulate(seqlens_k)), dtype=torch.int32, device="cuda"
+    )
+    q = torch.randn(sum(seqlens_q), nheads, d, device="cuda", dtype=dtype)
+
+    def call():
+        return aiter.flash_attn_varlen_func(
+            q,
+            k_cache,
+            v_cache,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max(seqlens_q),
+            max(seqlens_k),
+            causal=causal,
+            block_table=block_table,
         )
+
+    out = call()  # also builds the module outside the profiled region
+    torch.cuda.synchronize()
+    grid = paged_kv_grid(call)
+
+    device = torch.cuda.current_device()  # the C++ asks hipGetDevice for the CU count
+    num_sms = 2 * torch.cuda.get_device_properties(device).multi_processor_count
+    expected = ck_splitkv_num_splits_ref(
+        batch, nheads, max(seqlens_q), max(seqlens_k), d, num_sms
+    )
+    q_tiles = -(-max(seqlens_q) // ck_splitkv_q_tile(d))
+    assert (
+        expected > 1
+    ) == splits, f"mirror returned {expected} splits, table says {splits}"
+    heads_launched = nheads_k if max(seqlens_q) == 1 else nheads
+    assert grid[:3] == [expected * q_tiles, heads_launched, batch], grid
+
+    seqs = [
+        (q[cq : cq + sq][None], k[ck : ck + sk][None], v[ck : ck + sk][None])
+        for cq, sq, ck, sk in zip(
+            cu_seqlens_q.tolist(), seqlens_q, cu_seqlens_k.tolist(), seqlens_k
+        )
+    ]
+
+    def ref(**kwargs):
+        return torch.cat(
+            [run_torch(*s, None, None, causal=causal, **kwargs)[0] for s in seqs]
+        )
+
+    out_ref = ref()
+    out_pt = ref(upcast=False, reorder_ops=True)
+    out_diff = (out - out_ref).abs().max().item()
+    out_tol = max(4 * (out_pt - out_ref).abs().max().item(), 0.01)
+    assert out_diff <= out_tol, f"forward diff {out_diff} exceeds tolerance {out_tol}"
 
 
 @pytest.mark.parametrize("batch_size", [1, 4])
@@ -1725,6 +1906,175 @@ def test_flash_attn_varlen_func_flydsl_dispatch_order():
     }
     wrong = {name: seen for name, (seen, want) in cases.items() if seen != want}
     assert not wrong, f"calls on other kernels than expected: {wrong}"
+
+
+def _skip_unless_varlen_fwd_device():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    if get_gfx() not in ("gfx942", "gfx950"):
+        pytest.skip("varlen forward paths under test are gfx942/gfx950")
+
+
+def _cumulative_seqlens(lens):
+    return torch.nn.functional.pad(
+        torch.tensor(lens, dtype=torch.int32, device="cuda").cumsum(
+            0, dtype=torch.int32
+        ),
+        (1, 0),
+    )
+
+
+def _clone_result(result):
+    if isinstance(result, torch.Tensor):
+        return result.clone()
+    return tuple(t.clone() for t in result)
+
+
+def _compile_and_replay(fn, inputs, *, fullgraph, require_cudagraphs):
+    """Compile fn with CUDA graphs on and call it once per set of inputs.
+
+    cudagraph trees warms up on the first call and records on the second, so at least
+    three sets of inputs are needed for a call to replay a recorded graph. Results live
+    in the cudagraph memory pool and are overwritten by the next call, so they are
+    copied out before the next one. With require_cudagraphs, a region that cannot be
+    captured raises instead of silently falling back.
+    """
+    cfg = torch._inductor.config.triton
+    saved = (cfg.cudagraphs, cfg.cudagraph_trees, cfg.cudagraph_or_error)
+    torch.compiler.reset()
+    try:
+        cfg.cudagraphs = True
+        cfg.cudagraph_trees = True
+        cfg.cudagraph_or_error = require_cudagraphs
+        compiled = torch.compile(fn, fullgraph=fullgraph)
+        results = [_clone_result(compiled(*args)) for args in inputs]
+        torch.cuda.synchronize()
+        return results
+    finally:
+        cfg.cudagraphs, cfg.cudagraph_trees, cfg.cudagraph_or_error = saved
+        torch.compiler.reset()
+
+
+# Cover the v3 bf16 and CK fp16 paths at head dim 128 and the OPUS bf16 path
+# at D_QK=192 / D_V=128 on gfx950, with and without LSE. Disable FlyDSL varlen
+# dispatch so its tensor address checks do not block fullgraph tracing before
+# these forward paths.
+@pytest.mark.parametrize("return_lse", [True, False])
+@pytest.mark.parametrize(
+    "dtype, headdim_q, headdim_v",
+    [(dtypes.bf16, 128, 128), (dtypes.fp16, 128, 128), (dtypes.bf16, 192, 128)],
+)
+def test_flash_attn_varlen_func_without_out_is_cudagraph_capturable(
+    dtype, headdim_q, headdim_v, return_lse, monkeypatch
+):
+    """Dropout-free varlen inference without out= is CUDA-graph capturable."""
+    _skip_unless_varlen_fwd_device()
+    monkeypatch.setenv("AITER_DISABLE_FLYDSL_VARLEN", "1")
+
+    torch.random.manual_seed(0)
+    batch, seqlen, nheads = 2, 32, 4
+    total = batch * seqlen
+    cu_seqlens = _cumulative_seqlens([seqlen] * batch)
+
+    def attn(q, k, v, cu):
+        return aiter.flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu,
+            cu,
+            max_seqlen_q=seqlen,
+            max_seqlen_k=seqlen,
+            dropout_p=0.0,
+            causal=False,
+            return_lse=return_lse,
+        )
+
+    def randn(headdim):
+        return torch.randn(total, nheads, headdim, device="cuda", dtype=dtype)
+
+    inputs = [
+        (randn(headdim_q), randn(headdim_q), randn(headdim_v), cu_seqlens)
+        for _ in range(3)
+    ]
+    expected = [attn(*args) for args in inputs]
+    actual = _compile_and_replay(attn, inputs, fullgraph=True, require_cudagraphs=True)
+
+    for result, reference in zip(actual, expected):
+        if return_lse:
+            out, lse = result
+            out_ref, lse_ref = reference
+            assert lse.shape == (nheads, total)
+            torch.testing.assert_close(lse, lse_ref, atol=0, rtol=0)
+        else:
+            assert isinstance(result, torch.Tensor), "return_lse=False returns out only"
+            out, out_ref = result, reference
+        assert out.shape == (total, nheads, headdim_v)
+        torch.testing.assert_close(out, out_ref, atol=0, rtol=0)
+
+
+# Padded cu_seqlens are validated by reading cu_seqlens_*_padded[0] on the host, which
+# is an illegal synchronization inside a capturing graph, so these calls deliberately
+# keep the in-place forward and are never captured. The same host read breaks the graph,
+# so the call cannot be compiled with fullgraph; what matters is that it still compiles
+# and computes correctly instead of aborting a recording graph.
+def test_flash_attn_varlen_func_with_padded_cu_seqlens_compiles_without_capture():
+    """Padded varlen inference compiles and matches eager, without being captured."""
+    _skip_unless_varlen_fwd_device()
+
+    torch.random.manual_seed(0)
+    nheads, headdim = 4, 128
+    padded_seqlens = [32, 32]
+    seqlens = [24, 16]
+    total = sum(padded_seqlens)
+    cu_seqlens = _cumulative_seqlens(seqlens)
+    cu_seqlens_padded = _cumulative_seqlens(padded_seqlens)
+
+    def attn(q, k, v, cu):
+        return aiter.flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu,
+            cu,
+            max_seqlen_q=max(seqlens),
+            max_seqlen_k=max(seqlens),
+            dropout_p=0.0,
+            causal=False,
+            return_lse=True,
+            cu_seqlens_q_padded=cu_seqlens_padded,
+            cu_seqlens_k_padded=cu_seqlens_padded,
+        )
+
+    # fp16 closes the v3 and OPUS gates, so the padded offsets reach the CK fallback.
+    inputs = [
+        tuple(
+            torch.randn(total, nheads, headdim, device="cuda", dtype=dtypes.fp16)
+            for _ in range(3)
+        )
+        + (cu_seqlens,)
+        for _ in range(3)
+    ]
+    expected = [attn(*args) for args in inputs]
+    actual = _compile_and_replay(
+        attn, inputs, fullgraph=False, require_cudagraphs=False
+    )
+
+    # Rows past a batch entry's real length are physical padding that no kernel writes,
+    # so they hold whatever the fresh allocation contained and are not comparable.
+    real_rows = torch.zeros(total, dtype=torch.bool, device="cuda")
+    row = 0
+    for seqlen, padded_seqlen in zip(seqlens, padded_seqlens):
+        real_rows[row : row + seqlen] = True
+        row += padded_seqlen
+
+    for (out, lse), (out_ref, lse_ref) in zip(actual, expected):
+        assert out.shape == (total, nheads, headdim)
+        assert lse.shape == (nheads, total)
+        torch.testing.assert_close(out[real_rows], out_ref[real_rows], atol=0, rtol=0)
+        torch.testing.assert_close(
+            lse[:, real_rows], lse_ref[:, real_rows], atol=0, rtol=0
+        )
 
 
 if __name__ == "__main__":
