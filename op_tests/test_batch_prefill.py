@@ -3043,6 +3043,7 @@ _FLYDSL_BATCH_PREFILL_FEATURES = (
     "blockscale",
     "window",
     "unaligned",
+    "unaligned_q",
     "packed",
 )
 
@@ -3056,8 +3057,11 @@ def test_batch_prefill_flydsl_features(mode):
     fp8 = mode == "blockscale"
     dq, dv = (96, 160) if fp8 else (80, 112)
     hq, hk, page = 6, 2, 128 if fp8 else 16
-    if mode == "unaligned":
+    if mode in ("unaligned", "unaligned_q"):
         page = 1
+    if mode == "unaligned_q":
+        # Keep the head size native so only the alignment check copies Q.
+        dq = dv = 128
     qlens, klens = [3, 7, 73], [0, 4, 259]
     counts = [(n + page - 1) // page for n in klens]
     cu = convert_lens_to_indptr(torch.tensor(qlens)).cuda()
@@ -3101,8 +3105,10 @@ def test_batch_prefill_flydsl_features(mode):
         width = get_vector_size(dtype)
         k = k.view(-1, page, hk, dq // width, width).permute(0, 2, 3, 1, 4).contiguous()
         v = v.view(-1, page // width, width, hk, dv).permute(0, 3, 1, 4, 2).contiguous()
-    if mode == "unaligned":
+    if mode in ("unaligned", "unaligned_q"):
         k, v = k.squeeze(1), v.squeeze(1)
+    if mode == "unaligned_q":
+        q = torch.nn.functional.pad(q, (1, 0))[..., 1:]
     if mode in ("unaligned", "packed"):
         # Misalign both the first address and the strides between vectors.
         k = torch.nn.functional.pad(k, (1, 0))[..., 1:]

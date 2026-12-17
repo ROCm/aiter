@@ -1065,20 +1065,26 @@ def flydsl_mha_batch_prefill(
 
     if get_gfx_runtime() != "gfx950" or not q.is_cuda:
         return None
+    device = q.device
+    dtype = q.dtype
+    kv_rank = k.dim()
     if (
-        q.dtype not in _BATCH_PREFILL_GFX950_DTYPES
+        dtype not in _BATCH_PREFILL_GFX950_DTYPES
         or q.dim() != 3
-        or k.dim() not in (3, 4, 5)
-        or v.dim() != k.dim()
+        or kv_rank not in (3, 4, 5)
+        or v.dim() != kv_rank
         or k.size(0) != v.size(0)
-        or any(t.device != q.device or t.dtype != q.dtype for t in (k, v))
+        or k.device != device
+        or v.device != device
+        or k.dtype != dtype
+        or v.dtype != dtype
         or not 0 <= dropout_p < 1
         or not math.isfinite(softmax_scale)
     ):
         return None
     total_q, num_heads, dq = q.shape
     vec = 16 // q.element_size()
-    vectorized = k.dim() == 5
+    vectorized = kv_rank == 5
     if vectorized:
         pages, num_kv_heads, chunks, page_size, width = k.shape
         dv = v.size(3)
@@ -1093,7 +1099,7 @@ def flydsl_mha_batch_prefill(
             return None
     else:
         num_kv_heads = k.size(-2)
-        page_size = 1 if k.dim() == 3 else k.size(1)
+        page_size = 1 if kv_rank == 3 else k.size(1)
         dv = v.size(-1)
         if k.shape[:-1] != v.shape[:-1] or k.size(-1) != dq:
             return None
@@ -1106,7 +1112,7 @@ def flydsl_mha_batch_prefill(
     ):
         return None
 
-    fp8 = q.dtype == torch.float8_e4m3fn
+    fp8 = dtype == torch.float8_e4m3fn
     blockscale = kv_block_descale is not None
     if blockscale:
         # The scale is constant over a whole key tile. CK generates this
@@ -1117,7 +1123,7 @@ def flydsl_mha_batch_prefill(
             or k_descale is not None
             or v_descale is not None
             or kv_block_descale.shape != (k.size(0), num_kv_heads, 2)
-            or kv_block_descale.device != q.device
+            or kv_block_descale.device != device
             or kv_block_descale.dtype != torch.float32
         ):
             return None
@@ -1126,10 +1132,7 @@ def flydsl_mha_batch_prefill(
         descales = (q_descale, k_descale, v_descale)
     if fp8:
         if any(
-            d is None
-            or d.dtype != torch.float32
-            or d.device != q.device
-            or not d.numel()
+            d is None or d.dtype != torch.float32 or d.device != device or not d.numel()
             for d in descales
         ):
             return None
@@ -1156,22 +1159,22 @@ def flydsl_mha_batch_prefill(
         batch < 0
         or indices is None
         or indices.dtype != torch.int32
-        or indices.device != q.device
+        or indices.device != device
         or any(
             t.dtype != torch.int32
             or t.dim() != 1
             or not t.is_contiguous()
-            or t.device != q.device
+            or t.device != device
             for t in metadata
         )
     ):
         return None
     if sink_ptr is not None and (
-        sink_ptr.device != q.device or sink_ptr.shape != (num_heads,)
+        sink_ptr.device != device or sink_ptr.shape != (num_heads,)
     ):
         return None
     if alibi_slopes is not None and (
-        alibi_slopes.device != q.device
+        alibi_slopes.device != device
         or alibi_slopes.dtype != torch.float32
         or alibi_slopes.shape not in ((num_heads,), (batch, num_heads))
     ):
@@ -1204,7 +1207,7 @@ def flydsl_mha_batch_prefill(
         and max_seqlen_k > 0
         and (
             (
-                q.dtype == torch.bfloat16
+                dtype == torch.bfloat16
                 and dq == 128
                 and page_size == 128
                 and right == 0
@@ -1215,11 +1218,11 @@ def flydsl_mha_batch_prefill(
     ):
         return None
 
-    out_dtype = torch.bfloat16 if fp8 else q.dtype
+    out_dtype = torch.bfloat16 if fp8 else dtype
     if out is not None and (
         out.shape != (total_q, num_heads, dv)
         or out.dtype != out_dtype
-        or out.device != q.device
+        or out.device != device
         or out.stride(-1) != 1
     ):
         return None
@@ -1255,40 +1258,49 @@ def flydsl_mha_batch_prefill(
     # Keep the existing power-of-two LDS layout. Only Q needs padding:
     # DMA duplicates a valid K chunk opposite the zero Q tail. V stores
     # are bounded by dv. Never materialize a padded copy of the KV pool.
-    head_dim = next(d for d in (64, 128, 256) if d >= max(dq, dv))
+    padded_dim = max(dq, dv)
+    head_dim = 64 if padded_dim <= 64 else 128 if padded_dim <= 128 else 256
     if dq != head_dim:
         q = F.pad(q, (0, head_dim - dq))
 
-    def aligned(t, width):
+    def aligned(t, strides, width):
         return (
-            t.stride(-1) == 1
+            strides[-1] == 1
             and t.data_ptr() % (width * t.element_size()) == 0
-            and all(s % width == 0 and s <= _INT32_MAX for s in t.stride()[:-1])
+            and all(s % width == 0 and s <= _INT32_MAX for s in strides[:-1])
         )
 
-    if not aligned(q, vec):
+    q_strides = q.stride()
+    if not aligned(q, q_strides, vec):
         q = q.clone(memory_format=torch.contiguous_format)
-    if not aligned(q, vec) or any(
-        t.stride(-1) != 1 or max(t.stride()) > _INT32_MAX for t in (k, v)
+        q_strides = q.stride()
+        if not aligned(q, q_strides, vec):
+            return None
+    k_strides, v_strides = k.stride(), v.stride()
+    if (
+        k_strides[-1] != 1
+        or max(k_strides) > _INT32_MAX
+        or v_strides[-1] != 1
+        or max(v_strides) > _INT32_MAX
     ):
         return None
-    dest = (
-        out
-        if aligned(out, 4)
-        else torch.empty_like(out, memory_format=torch.contiguous_format)
-    )
-    if not aligned(dest, 4):
-        return None
+    dest = out
+    dest_strides = dest.stride()
+    if not aligned(dest, dest_strides, 4):
+        dest = torch.empty_like(out, memory_format=torch.contiguous_format)
+        dest_strides = dest.stride()
+        if not aligned(dest, dest_strides, 4):
+            return None
 
-    def kv_strides(t):
+    def kv_strides(strides):
         if vectorized:
-            return t.stride(0), t.stride(2), t.stride(1)
-        if t.dim() == 3:
-            return t.stride(0), 0, t.stride(1)
-        return t.stride()[:3]
+            return strides[0], strides[2], strides[1]
+        if kv_rank == 3:
+            return strides[0], 0, strides[1]
+        return strides[:3]
 
     blocks_128 = batch * num_heads * ((max_seqlen_q + 127) // 128)
-    small = blocks_128 < 0.8 * get_cu_num_device(q.device.index)
+    small = blocks_128 < 0.8 * get_cu_num_device(device.index)
     block_m = 128 if head_dim <= 128 and not small else 64
     block_n = 128 if fp8 and head_dim >= 128 else block_m
     exe = build_batch_prefill(
@@ -1298,7 +1310,7 @@ def flydsl_mha_batch_prefill(
         page_size,
         bool(causal),
         float(softmax_scale),
-        q.dtype,
+        dtype,
         block_m,
         block_n,
         bool(return_lse),
@@ -1306,9 +1318,9 @@ def flydsl_mha_batch_prefill(
         dq=dq,
         dv=dv,
         vectorized=vectorized,
-        k_inner=k.stride(3) if vectorized else 0,
-        v_inner=v.stride(3) if vectorized else 0,
-        kv_dma=aligned(k, vec) and aligned(v, vec),
+        k_inner=k_strides[3] if vectorized else 0,
+        v_inner=v_strides[3] if vectorized else 0,
+        kv_dma=aligned(k, k_strides, vec) and aligned(v, v_strides, vec),
         vllm=vllm,
         blockscale=blockscale,
         left=left,
@@ -1330,25 +1342,28 @@ def flydsl_mha_batch_prefill(
         alibi_slopes = alibi_slopes.contiguous()
     seed = q.new_empty((1,), dtype=torch.int64).random_() if dropout_p else None
 
+    # Optional arguments share one placeholder pointer for this launch.
+    dest_ptr = ptr_arg(dest)
+
     def ptr(t):
-        return ptr_arg(t if t is not None else dest)
+        return ptr_arg(t) if t is not None else dest_ptr
 
     _run_compiled(
         exe,
-        ptr(q),
-        ptr(k),
-        ptr(v),
-        ptr(dest),
-        ptr(cu_seqlens_q),
+        ptr_arg(q),
+        ptr_arg(k),
+        ptr_arg(v),
+        dest_ptr,
+        ptr_arg(cu_seqlens_q),
         ptr(None if vllm else kv_indptr),
-        ptr(indices),
+        ptr_arg(indices),
         ptr(lengths if vllm or page_size > 1 else None),
-        q.stride(0),
-        q.stride(1),
-        *kv_strides(k),
-        *kv_strides(v),
-        dest.stride(0),
-        dest.stride(1),
+        q_strides[0],
+        q_strides[1],
+        *kv_strides(k_strides),
+        *kv_strides(v_strides),
+        dest_strides[0],
+        dest_strides[1],
         (max_seqlen_q + block_m - 1) // block_m,
         ptr(lse),
         total_q,
@@ -1363,8 +1378,8 @@ def flydsl_mha_batch_prefill(
         ptr(rand),
         max_seqlen_k,
         batch,
-        current_stream_arg(q.device),
-        specialization_key=q.device.index,
+        current_stream_arg(device),
+        specialization_key=device.index,
     )
     if dest is not out:
         out.copy_(dest)
