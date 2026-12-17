@@ -387,13 +387,14 @@ _AR_RESIDUAL_MAX_BYTES = {
     ("gfx950", 8): None,
 }
 
-# Max input bytes custom_all_reduce_upcast takes, per (arch, TP). An entry is
-# the largest size up to which the lamport one-shot with an fp32 output was
-# faster than the cast and fp32 all-reduce it replaces at every size timed, in
-# CUDA graphs on both capture paths (the "upcast us" and "float+ar us" columns
-# of op_tests/multigpu_tests/test_custom_allreduce_lamport.py). Larger inputs
-# and pairs not listed decline, and the caller all-reduces x.float(); a pair is
-# added only from a run of that test on it.
+# Max input bytes custom_all_reduce(..., out_dtype=torch.float32) runs on the
+# lamport one-shot with an fp32 output, per (arch, TP). An entry is the largest
+# size up to which that kernel was faster than the cast and fp32 all-reduce it
+# replaces at every size timed, in CUDA graphs on both capture paths (the
+# "upcast us" and "float+ar us" columns of the lamport suite of
+# op_tests/multigpu_tests/test_custom_allreduce.py --full). Larger inputs and
+# pairs not listed run custom_all_reduce(input.float()); a pair is added only
+# from a run of that suite on it.
 _LAMPORT_AR_UPCAST_MAX_BYTES: dict[tuple[str, int], int] = {
     # bf16 and fp16 at hidden sizes 4608, 7168 and 8192, from 1 row up to 576 KiB
     # (64 rows of 4608)
@@ -1424,7 +1425,7 @@ class CustomAllreduce:
         self._register_for_capturing_opt_out = False
         self._is_gfx1250 = _is_gfx1250  # kernel dimension (arch)
         # Lamport fused AR + RMSNorm size cap, plain all-reduce's and
-        # custom_all_reduce_upcast's; 0 until their inbox is set up.
+        # custom_all_reduce's fp32 output's; 0 until their inbox is set up.
         self._lamport_max_bytes = 0
         self._lamport_ar_max_bytes = 0
         self._lamport_upcast_max_bytes = 0
@@ -2288,7 +2289,8 @@ class CustomAllreduce:
     # RMSNorm once gfx9 has it, see the TODO above _init_lamport_ar_rms.
     def _initLamport(self, world_size: int):
         """Set up the lamport one-shot / two-shot path of all_reduce, which
-        all_reduce_add also takes with the add fused (lamportAllReduceAdd).
+        all_reduce_add also takes with the add fused (lamportAllReduceAdd) and
+        custom_all_reduce takes with an fp32 output (out_dtype=torch.float32).
 
         On by default on the gfx9 archs in _LAMPORT_GFX with 2, 4 or 8 ranks;
         AITER_CUSTOM_AR_DISABLE_LAMPORT=1 keeps the original dispatch there.
@@ -3098,9 +3100,62 @@ class CustomAllreduce:
         return self.all_reduce_residual(input, residual, registered_input=False)
 
     def custom_all_reduce(
-        self, input: torch.Tensor, use_new: bool = True, open_fp8_quant: bool = False
+        self,
+        input: torch.Tensor,
+        use_new: bool = True,
+        open_fp8_quant: bool = False,
+        *,
+        out_dtype: torch.dtype | None = None,
     ) -> torch.Tensor | None:
-        # when custom allreduce is disabled, this will be None
+        """All-reduce of input on the custom kernels; None when custom
+        allreduce is disabled or the input is not one it takes, and the caller
+        then runs RCCL.
+
+        out_dtype is None or the input's dtype for the sum in the input's
+        dtype. torch.float32 with an fp16 / bf16 input gives the fp32 sum, not
+        rounded to the input's dtype:
+          - where _LAMPORT_AR_UPCAST_MAX_BYTES admits the input, the fp32 sum
+            of the ranks' inputs in rank order, bit for bit, in one launch of
+            the lamport one-shot;
+          - elsewhere custom_all_reduce(input.float()), and None means RCCL
+            must run: the caller then all-reduces input.to(out_dtype). Where
+            the size window declines the fp32 bytes, None comes before the cast.
+        Any other out_dtype raises ValueError.
+
+        Shapes, dtypes and sizes only decide the path, so every rank takes the
+        same one: the lamport kernel waits for its peers.
+        """
+        if out_dtype is not None and out_dtype != input.dtype:
+            if out_dtype != torch.float32 or input.dtype not in (
+                torch.float16,
+                torch.bfloat16,
+            ):
+                raise ValueError(
+                    "custom_all_reduce: out_dtype must be the input's dtype or, "
+                    "for a float16 / bfloat16 input, torch.float32; got "
+                    f"{input.dtype} -> {out_dtype}"
+                )
+            if self.disabled:
+                return None  # no cast when the custom kernels are off
+            if (
+                self.lamport_enabled
+                and use_new
+                and input.is_contiguous()
+                and self.should_custom_ar(input)
+                and input.numel() * input.element_size()
+                <= self._lamport_upcast_max_bytes
+            ):
+                out = torch.empty(input.shape, dtype=torch.float32, device=input.device)
+                ops.lamportAllReduce(self._ptr, _lamport_aligned(input), out, 1)
+                return out
+            # The fp32 form has twice the bytes. Where the size window declines
+            # them, its all-reduce returns None: return None before the cast,
+            # which the caller would repeat for RCCL.
+            if not self._fits_custom_ar_size(
+                torch.empty(input.shape, dtype=out_dtype, device="meta")
+            ):
+                return None
+            return self.custom_all_reduce(input.to(out_dtype), use_new, open_fp8_quant)
         if self.disabled or not self.should_custom_ar(input):
             return None
         # gfx1250 within the custom window, up to world_size x the Lamport cap:
@@ -3207,40 +3262,6 @@ class CustomAllreduce:
         return self.all_reduce_add(
             input, addend, use_new=use_new, open_fp8_quant=open_fp8_quant
         )
-
-    def should_custom_ar_upcast(self, inp: torch.Tensor) -> bool:
-        """Whether custom_all_reduce_upcast takes inp: a contiguous fp16 / bf16
-        tensor that should_custom_ar takes, on a communicator with the lamport
-        path, no larger than _LAMPORT_AR_UPCAST_MAX_BYTES lists for this arch
-        and TP.
-
-        Shapes, dtypes and sizes only, so every rank decides the same: the
-        kernel waits for its peers, a rank taking another path would hang them.
-        """
-        return (
-            self.lamport_enabled
-            and inp.dtype in (torch.float16, torch.bfloat16)
-            and inp.is_contiguous()
-            and self.should_custom_ar(inp)
-            and inp.numel() * inp.element_size() <= self._lamport_upcast_max_bytes
-        )
-
-    def custom_all_reduce_upcast(self, input: torch.Tensor) -> torch.Tensor | None:
-        """All-reduce of an fp16 / bf16 input into a new fp32 tensor, in one
-        launch of the lamport one-shot. Each element is the fp32 sum of the
-        ranks' inputs in rank order, not rounded; an all-reduce of
-        input.float() that sums in another order, as RCCL's ring does, can
-        differ in the last bits.
-
-        None when should_custom_ar_upcast declines input; the caller then
-        all-reduces input.float(). The input needs no IPC registration, so this
-        runs the same eager, in warmup and in a captured graph.
-        """
-        if not self.should_custom_ar_upcast(input):
-            return None
-        out = torch.empty(input.shape, dtype=torch.float32, device=input.device)
-        ops.lamportAllReduceUpcast(self._ptr, _lamport_aligned(input), out)
-        return out
 
     # reduce_scatter split_dim enum — must match `aiter::ReduceScatterSplitDim`
     # in csrc/include/custom_all_reduce.cuh.

@@ -102,9 +102,17 @@ int64_t lamportKernel(fptr_t _fa, int64_t numel)
 }
 
 // Runs one lamport kernel (1 one-shot, 2 two-shot) on inp whatever the
-// dispatch would pick, for tests and tuning. inp needs no IPC registration.
+// dispatch would pick, for tests and tuning, and is the one-shot that
+// CustomAllreduce.custom_all_reduce(out_dtype=torch.float32) runs. inp needs no
+// IPC registration. out is inp's dtype, or fp32 on the one-shot: each element
+// is then the fp32 sum of the ranks' inputs in rank order, not rounded. With an
+// fp32 out, inp must be 16B aligned and out 32B (a 16B pack of input is 32B of
+// output).
 void lamportAllReduce(fptr_t _fa, const aiter_tensor_t& inp, const aiter_tensor_t& out, int64_t kernel)
 {
+    // Before the guard: its hipSetDevice aborts on a CPU tensor's device id (-1).
+    if(!inp.is_gpu())
+        throw std::runtime_error("lamportAllReduce: inp must be on a GPU");
     HipDeviceGuard device_guard(inp.device_id);
     hipStream_t stream        = aiter::getCurrentHIPStream();
     auto fa                   = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
@@ -112,28 +120,37 @@ void lamportAllReduce(fptr_t _fa, const aiter_tensor_t& inp, const aiter_tensor_
     if(lamport_kernel != aiter::LamportKernel::one_shot &&
        lamport_kernel != aiter::LamportKernel::two_shot)
         throw std::runtime_error("lamportAllReduce: kernel must be 1 (one-shot) or 2 (two-shot)");
-    if(out.numel() != inp.numel() || out.dtype() != inp.dtype() || out.device_id != inp.device_id)
-        throw std::runtime_error("lamportAllReduce: out must match the input's size, dtype and device");
+    const bool upcast = out.dtype() != inp.dtype();
+    if(out.numel() != inp.numel() || out.device_id != inp.device_id ||
+       (upcast && out.dtype() != AITER_DTYPE_fp32))
+        throw std::runtime_error(
+            "lamportAllReduce: out must match the input's size and device, and its dtype or fp32");
     if(!inp.is_contiguous() || !out.is_contiguous())
         throw std::runtime_error("lamportAllReduce: tensors must be contiguous");
+    if(upcast && (reinterpret_cast<uintptr_t>(inp.data_ptr()) % 16 != 0 ||
+                  reinterpret_cast<uintptr_t>(out.data_ptr()) % 32 != 0))
+        throw std::runtime_error(
+            "lamportAllReduce: with an fp32 out, inp must be 16B aligned and out 32B");
+#define RUN_LAMPORT(T)                                                                   \
+    if(upcast)                                                                           \
+        fa->runLamport<T, opus::fp32_t>(stream,                                          \
+                                        reinterpret_cast<const T*>(inp.data_ptr()),      \
+                                        reinterpret_cast<opus::fp32_t*>(out.data_ptr()), \
+                                        inp.numel(),                                     \
+                                        lamport_kernel);                                 \
+    else                                                                                 \
+        fa->runLamport<T>(stream,                                                        \
+                          reinterpret_cast<const T*>(inp.data_ptr()),                    \
+                          reinterpret_cast<T*>(out.data_ptr()),                          \
+                          inp.numel(),                                                   \
+                          lamport_kernel)
     switch(inp.dtype())
     {
-    case AITER_DTYPE_fp16:
-        fa->runLamport<opus::fp16_t>(stream,
-                                     reinterpret_cast<const opus::fp16_t*>(inp.data_ptr()),
-                                     reinterpret_cast<opus::fp16_t*>(out.data_ptr()),
-                                     inp.numel(),
-                                     lamport_kernel);
-        break;
-    case AITER_DTYPE_bf16:
-        fa->runLamport<opus::bf16_t>(stream,
-                                     reinterpret_cast<const opus::bf16_t*>(inp.data_ptr()),
-                                     reinterpret_cast<opus::bf16_t*>(out.data_ptr()),
-                                     inp.numel(),
-                                     lamport_kernel);
-        break;
+    case AITER_DTYPE_fp16: RUN_LAMPORT(opus::fp16_t); break;
+    case AITER_DTYPE_bf16: RUN_LAMPORT(opus::bf16_t); break;
     default: throw std::runtime_error("lamportAllReduce only supports float16 and bfloat16");
     }
+#undef RUN_LAMPORT
 }
 
 // out = all-reduce(inp + other) with the add fused into the lamport kernel
@@ -147,6 +164,9 @@ void lamportAllReduceAdd(fptr_t _fa,
                          const aiter_tensor_t& out,
                          int64_t kernel)
 {
+    // Before the guard: its hipSetDevice aborts on a CPU tensor's device id (-1).
+    if(!inp.is_gpu())
+        throw std::runtime_error("lamportAllReduceAdd: inp must be on a GPU");
     HipDeviceGuard device_guard(inp.device_id);
     hipStream_t stream = aiter::getCurrentHIPStream();
     auto fa            = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
@@ -185,44 +205,6 @@ void lamportAllReduceAdd(fptr_t _fa,
     default: throw std::runtime_error("lamportAllReduceAdd only supports float16 and bfloat16");
     }
 #undef RUN_LAMPORT_ADD
-}
-
-// out (fp32) = the all-reduce of inp (fp16/bf16) on the lamport one-shot: each
-// element the fp32 sum of the ranks' inputs in rank order, not rounded. Up to
-// oneShotMaxBytes() of input; inp needs no IPC registration; inp must be 16B
-// aligned and out 32B (a 16B pack of input is 32B of output).
-void lamportAllReduceUpcast(fptr_t _fa, const aiter_tensor_t& inp, const aiter_tensor_t& out)
-{
-    // Before the guard: its hipSetDevice aborts on a CPU tensor's device id (-1).
-    if(!inp.is_gpu())
-        throw std::runtime_error("lamportAllReduceUpcast: inp must be on a GPU");
-    HipDeviceGuard device_guard(inp.device_id);
-    hipStream_t stream = aiter::getCurrentHIPStream();
-    auto fa            = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
-    if(!fa->lamport_)
-        throw std::runtime_error("lamportAllReduceUpcast: initLamport was not called");
-    if(out.numel() != inp.numel() || out.dtype() != AITER_DTYPE_fp32 ||
-       out.device_id != inp.device_id)
-        throw std::runtime_error(
-            "lamportAllReduceUpcast: out must be fp32 with the input's size and device");
-    if(!inp.is_contiguous() || !out.is_contiguous())
-        throw std::runtime_error("lamportAllReduceUpcast: tensors must be contiguous");
-    if(reinterpret_cast<uintptr_t>(inp.data_ptr()) % 16 != 0 ||
-       reinterpret_cast<uintptr_t>(out.data_ptr()) % 32 != 0)
-        throw std::runtime_error("lamportAllReduceUpcast: inp must be 16B aligned and out 32B");
-    auto* output = reinterpret_cast<opus::fp32_t*>(out.data_ptr());
-    switch(inp.dtype())
-    {
-    case AITER_DTYPE_fp16:
-        fa->lamport_->runOneShot(
-            stream, reinterpret_cast<const opus::fp16_t*>(inp.data_ptr()), output, inp.numel());
-        break;
-    case AITER_DTYPE_bf16:
-        fa->lamport_->runOneShot(
-            stream, reinterpret_cast<const opus::bf16_t*>(inp.data_ptr()), output, inp.numel());
-        break;
-    default: throw std::runtime_error("lamportAllReduceUpcast only supports float16 and bfloat16");
-    }
 }
 
 // ---- Internal dispatch helpers ----

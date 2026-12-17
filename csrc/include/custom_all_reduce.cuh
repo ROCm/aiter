@@ -5634,7 +5634,8 @@ class CustomAllreduce
     // so up to 64MB (TP8 down to 0.90x), so it runs there. Two-shot was still
     // 1.01-1.27x faster above these caps on gfx942; that gain is given up.
     // The forced kernels (lamportAllReduce) take up to oneShotMaxBytes()
-    // (640KB) and twoShotMaxBytes() (2MB), for the sweeps.
+    // (640KB) and twoShotMaxBytes() (2MB), for the sweeps; the one-shot also
+    // serves custom_all_reduce(out_dtype=torch.float32).
     LamportKernel lamportKernel(int64_t numel) const
     {
         if(!lamport_)
@@ -5677,11 +5678,12 @@ class CustomAllreduce
 
     // Runs one lamport kernel; LamportKernel::none does nothing. With other
     // (numel elements too) it all-reduces input + other, adding as it loads
-    // (lamportLoadPack), bit for bit all-reducing the materialized sum.
-    template <typename T>
+    // (lamportLoadPack), bit for bit all-reducing the materialized sum. OutT is
+    // T, or fp32 for the one-shot's sum as it is, not rounded.
+    template <typename T, typename OutT = T>
     void runLamport(hipStream_t stream,
                     const T* input,
-                    T* output,
+                    OutT* output,
                     int64_t numel,
                     LamportKernel kernel,
                     const T* other = nullptr)
@@ -5689,9 +5691,15 @@ class CustomAllreduce
         if(kernel != LamportKernel::none && !lamport_)
             throw std::runtime_error("runLamport: initLamport was not called");
         if(kernel == LamportKernel::one_shot)
-            lamport_->runOneShot<T>(stream, input, output, numel, other);
+            lamport_->runOneShot<T, OutT>(stream, input, output, numel, other);
         else if(kernel == LamportKernel::two_shot)
-            lamport_->runTwoShot<T>(stream, input, output, numel, other);
+        {
+            if constexpr(std::is_same_v<OutT, T>)
+                lamport_->runTwoShot<T>(stream, input, output, numel, other);
+            else
+                throw std::runtime_error(
+                    "lamport all-reduce: an fp32 output runs on the one-shot (kernel 1) only");
+        }
     }
 
     template <typename T>
