@@ -254,15 +254,10 @@ def _check_mfma_tile_call(
     )
 
     tag = _COMBO_TAG[(a_dtype, b_dtype)]
-    check_same_gpu(tag, A, B=B, a_scale=a_scale, b_scale=b_scale, Out=Out)
-    M = int(A.shape[0])
-    K = int(A.shape[-1]) * (2 if a_dtype == "fp4" else 1)
-    N = int(Out.shape[-1])
+    M, N, K = _check_mfma_tile_operands(A, B, a_scale, b_scale, Out, a_dtype, b_dtype)
     tiles = (int(tile_m), int(tile_n), int(tile_k), int(split_k))
     if min(tiles) < 1:
         raise ValueError(f"[FlyDSL gfx950 {tag}] tile / split {tiles} must be positive")
-    check_mfma_tile_n(tag, N)
-    check_operand_extent(tag, M, N, K, a_dtype == "fp4")
     ki = kernelInstance(
         tile_m=tiles[0],
         tile_n=tiles[1],
@@ -318,8 +313,10 @@ def flydsl_mxscale_preshuffle_gemm(
     kernarg preload; the split-K reduce keeps it.
 
     An a8w4 / a4w8 call is checked here as run_gemm_a8w4_gfx950 checks it (one GPU,
-    the addressable A and B, a tile the launch grid and C rows allow) unless that
-    caller did (``_checked``), and without a ``stream`` runs on A's GPU's.
+    operand shapes and capacities, the addressable A and B, a tile the launch grid
+    and C rows allow) unless that caller did (``_checked``). It runs under A's GPU,
+    on its current stream without a ``stream``; a torch stream of another GPU is
+    rejected.
     """
     from .gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
         SCALE_BLOCKS_A,
@@ -357,35 +354,42 @@ def flydsl_mxscale_preshuffle_gemm(
                 "b_scale_layout": b_scale_layout,
             },
         )
-        if stream is None:
-            with torch.cuda.device(A.device):
-                return flydsl_mxscale_preshuffle_gemm(
-                    A,
-                    B,
-                    a_scale,
-                    b_scale,
-                    Out,
-                    a_dtype=a_dtype,
-                    b_dtype=b_dtype,
-                    tile_m=tile_m,
-                    tile_n=tile_n,
-                    tile_k=tile_k,
-                    waves_per_eu=waves_per_eu,
-                    xcd_swizzle=xcd_swizzle,
-                    split_k=split_k,
-                    stream=torch.cuda.current_stream(A.device),
-                    a_scale_block=a_scale_block,
-                    b_scale_block=b_scale_block,
-                    a_scale_layout=a_scale_layout,
-                    b_scale_layout=b_scale_layout,
-                    fused_split_k=fused_split_k,
-                    prefetch=prefetch,
-                    b_nt=b_nt,
-                    l2_reduce=l2_reduce,
-                    scale_prefetch=scale_prefetch,
-                    kernarg_preload=kernarg_preload,
-                    _checked=True,
-                )
+        # A bare handle's device cannot be read: only a torch stream is checked.
+        if isinstance(stream, torch.cuda.Stream) and stream.device != A.device:
+            raise ValueError(
+                f"[FlyDSL gfx950 {_COMBO_TAG[(a_dtype, b_dtype)]}] stream is on "
+                f"{stream.device}, A on {A.device}"
+            )
+        with torch.cuda.device(A.device):
+            return flydsl_mxscale_preshuffle_gemm(
+                A,
+                B,
+                a_scale,
+                b_scale,
+                Out,
+                a_dtype=a_dtype,
+                b_dtype=b_dtype,
+                tile_m=tile_m,
+                tile_n=tile_n,
+                tile_k=tile_k,
+                waves_per_eu=waves_per_eu,
+                xcd_swizzle=xcd_swizzle,
+                split_k=split_k,
+                stream=(
+                    torch.cuda.current_stream(A.device) if stream is None else stream
+                ),
+                a_scale_block=a_scale_block,
+                b_scale_block=b_scale_block,
+                a_scale_layout=a_scale_layout,
+                b_scale_layout=b_scale_layout,
+                fused_split_k=fused_split_k,
+                prefetch=prefetch,
+                b_nt=b_nt,
+                l2_reduce=l2_reduce,
+                scale_prefetch=scale_prefetch,
+                kernarg_preload=kernarg_preload,
+                _checked=True,
+            )
 
     M = int(A.shape[0])
     K = int(A.shape[-1]) * (2 if a_dtype == "fp4" else 1)
@@ -954,10 +958,10 @@ def pick_a4w8_kernel_name_gfx950(M, N, K, split_k=None):
     return None if ki is None else ki.name
 
 
-def _run_mfma_tile_gfx950(combo, params, A, B, a_scale, b_scale, Out, kernel_name):
-    """Check the operands of an a8w4 / a4w8 launch, then launch ``params``."""
-    tag = _COMBO_TAG[combo]
-    a_dtype, b_dtype = combo
+def _check_mfma_tile_operands(A, B, a_scale, b_scale, Out, a_dtype, b_dtype):
+    """An a8w4 / a4w8 launch's operands: one GPU, contiguous bytes, B / Out / scale
+    shapes and capacities, N % 32, the addressable A and B. Returns M, N, K."""
+    tag = _COMBO_TAG[(a_dtype, b_dtype)]
     M = int(A.shape[0])
     K = int(A.shape[-1]) * (2 if a_dtype == "fp4" else 1)
     N = int(Out.shape[-1])
@@ -992,6 +996,14 @@ def _run_mfma_tile_gfx950(combo, params, A, B, a_scale, b_scale, Out, kernel_nam
                 f"[FlyDSL gfx950 {tag}] {name} holds {t.numel()} bytes; the "
                 f"shuffle_scale layout of {rows} rows x K={K} needs {need}"
             )
+    return M, N, K
+
+
+def _run_mfma_tile_gfx950(combo, params, A, B, a_scale, b_scale, Out, kernel_name):
+    """Check the operands of an a8w4 / a4w8 launch, then launch ``params``."""
+    tag = _COMBO_TAG[combo]
+    a_dtype, b_dtype = combo
+    M, N, K = _check_mfma_tile_operands(A, B, a_scale, b_scale, Out, a_dtype, b_dtype)
     if params is None:
         raise ValueError(
             f"[FlyDSL gfx950 {tag}] {kernel_name!r} is not an {tag} mxpsh kernel that "

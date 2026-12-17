@@ -269,7 +269,7 @@ def _quant_prepare_weight(W, layout, b_fp4):
         device=W.device,
     )
     ScaleB = torch.empty((n_pad, kg_pad), dtype=torch.uint8, device=W.device)
-    if N:
+    if N and K:  # an empty weight launches no (zero-block) grid
         with torch.cuda.device(W.device):
             _run_compiled(
                 build_mx_quant_preshuffle_weight(b_fp4, kn),

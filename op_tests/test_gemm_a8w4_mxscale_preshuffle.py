@@ -1219,8 +1219,9 @@ def main():
         ]
     )
     # B is always prepare_*_weight's; "plain" / "preshuffled" names ScaleA's form only.
-    df = df.rename(columns={"scale": "ScaleA"})
-    df.insert(df.columns.get_loc("layout") + 1, "B", "prepared")
+    if not df.empty:
+        df = df.rename(columns={"scale": "ScaleA"})
+        df.insert(df.columns.get_loc("layout") + 1, "B", "prepared")
     aiter.logger.info(
         "layout summary, prepared B, ScaleA plain or preshuffled (markdown):\n%s",
         _markdown(df),
