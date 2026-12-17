@@ -455,6 +455,14 @@ class PaDecodeSchedule:
                         and tile_demand <= 8 * num_compute_units
                     )
                 )
+                # gfx950: only while each workgroup walks two or more KV tiles.
+                # With one tile per workgroup every split CTA re-reads that tile,
+                # which cold KV pays from HBM (B1 32K MTP: 1.06-1.12x slower).
+                and (
+                    not is_gfx950
+                    or tile_demand is None
+                    or tile_demand >= 2 * split_workgroups
+                )
             ):
                 # MTP tiles with idle CUs: per-CTA latency dominates,
                 # so split the query positions over more CTAs (re-reading K/V
