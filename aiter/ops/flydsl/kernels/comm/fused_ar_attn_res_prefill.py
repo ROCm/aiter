@@ -78,7 +78,7 @@ KNOBS = ("ps_round", "row_map", "rs_wgs", "stag", "cpq", "cpq_l", "lsync", "p2d"
 
 # The workgroup barriers stay raw s_waitcnt + s_barrier: with all 14 as fgpu.barrier() the compiler moved vmcnt waits and
 # loads across them, and the kernel took 1.3-2.6 % longer per call at 1024-2048 tokens (TP8, CUDA graph, ABBA, two runs
-# each, 2026-12-17; 2048 tokens nvb 8: 177.0 against 173.6 us).
+# each, FlyDSL 0.5.5, 2026-12-17; 2048 tokens nvb 8: 177.0 against 173.6 us).
 
 
 def _lds_barrier():
@@ -625,7 +625,7 @@ def build(H, nvb, nwg, nwaves, rank, eps, out_eps, world=WORLD, knobs=None, gbar
                 (bid // fx.Int32(WORLD_)) % fx.Int32(4) * fx.Int32(100 * STAG)
             ).to(fx.Int64)
             while C.memrealtime() < t_go:
-                rocdl.s_sleep(2)  # raw: FlyDSL 0.5.5 has no sleep op
+                rocdl.s_sleep(2)  # raw: FlyDSL 0.6.0 has no sleep op
         if const_expr(P2D):
             # dynamic rows: the first row is bid, every later one is grabbed from a local counter (the grab
             # is issued before the row's loads and read after them, so its latency hides behind the row);

@@ -94,7 +94,7 @@ def _any_missing(v, n, epoch):
     x = vi[1] ^ epoch
     for k in range(1, n):
         x = x | (vi[2 * k + 1] ^ epoch)
-    # raw ballot: FlyDSL 0.5.5 has no vote / any-lane API
+    # raw ballot: FlyDSL 0.6.0 has no vote / any-lane API
     b = fx.Int64(rocdl.ballot(T.i64, (x != fx.Int32(0)).ir_value()))
     return b != fx.Int64(0)
 
@@ -107,7 +107,7 @@ def _values(v, n):
 def _from_row_above(x):
     """lanes of rows 0 and 2 get x from 16 lanes up (v_permlane16_swap: one VALU op, no LDS round trip).
 
-    Raw permlane16_swap: FlyDSL 0.5.5 has it only as the private coop _permlane_swap; warp_broadcast and shuffle
+    Raw permlane16_swap: FlyDSL 0.6.0 has it only as the private coop _permlane_swap; warp_broadcast and shuffle
     go through ds_bpermute, the LDS pipe."""
     from flydsl._mlir import ir
     from flydsl._mlir.dialects import llvm
@@ -154,7 +154,7 @@ def _finish_idx(lane, N_CAND, NG, HALFD, PERM):
 
 
 def _endpgm():
-    # raw s_endpgm: FlyDSL 0.5.5 has no exit op; its rewriter's alternative (the rest of the body under `if t < M:`)
+    # raw s_endpgm: FlyDSL 0.6.0 has no exit op; its rewriter's alternative (the rest of the body under `if t < M:`)
     # is not measured here
     from flydsl._mlir.dialects import llvm
 
@@ -187,7 +187,7 @@ def _bperm(v, addr):
     """v from lane addr // 4 (addr: a byte address, precomputed before the poll).
 
     Raw ds_bpermute: fgpu.shuffle_idx takes a lane index and bounds-checks it, 4 more VALU per exchange
-    (v_ashrrev + v_cmp_gt + v_cndmask + v_lshlrev, gfx950 ISA), 12 on _finish's critical path.
+    (v_ashrrev + v_cmp_gt + v_cndmask + v_lshlrev, gfx950 ISA, FlyDSL 0.5.5), 12 on _finish's critical path.
     """
     bits = fx.Vector.from_elements([fx.Float32(v)], fx.Float32).bitcast(fx.Int32)[0]
     r = fx.Int32(rocdl.ds_bpermute(T.i32, addr.ir_value(), bits.ir_value()))
