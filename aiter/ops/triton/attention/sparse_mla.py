@@ -15,6 +15,12 @@ from aiter.ops.triton._gluon_kernels.gfx950.attention.sparse_mla import (
 from aiter.ops.triton._gluon_kernels.gfx950.attention.sparse_mla_fp8 import (
     _sparse_mla_fp8,
 )
+from aiter.ops.triton._gluon_kernels.gfx1250.attention.sparse_mla_fp8 import (
+    _sparse_mla_fp8 as _sparse_mla_fp8_gfx1250,
+)
+from aiter.ops.triton._gluon_kernels.gfx1250.attention.sparse_mla_fp8 import (
+    _sparse_mla_fp8_reduce as _sparse_mla_fp8_reduce_gfx1250,
+)
 from aiter.ops.triton.attention.pa_decode_sparse import (
     _PREFILL_MIN_ROWS,
     _as_int32_contiguous_1d,
@@ -24,7 +30,11 @@ from aiter.ops.triton.attention.pa_decode_sparse import (
 )
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.common_utils import max_addressable_bytes
-from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
+from aiter.ops.triton.utils.config_utils import (
+    load_config_json,
+    resolve_config_dir,
+    select_leq_config,
+)
 from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
@@ -92,6 +102,9 @@ FNUZ_DSV32_ARCHS = ("gfx942",)
 # run outside PACKED_ARCHS. An fp8_scalar two-loop would launch the kernel below
 # rather than pa_decode_sparse, so sparse_mla_fwd rejects extra_kv first.
 PACKED_ARCHS = ("gfx950",)
+
+# Archs whose only sparse MLA kernel is the 512-wide fp8_scalar one with fp8 dots.
+FP8_KERNEL_ONLY_ARCHS = ("gfx1250",)
 
 
 def _get_config(arch: str | None = None, fp8_dots: bool = False) -> dict:
@@ -718,6 +731,265 @@ def _sparse_mla_fwd_gfx950_fp8(
     return out, lse
 
 
+def _gfx1250_plan(num_queries, head_blocks, avg_keys):
+    """(launch config, split count) for gfx1250's fp8 kernel, bucketed by the
+    programs one split launches."""
+    cfg_dir = resolve_config_dir("attention", "SPARSE_MLA", backend="gluon")
+    configs = load_config_json(f"{cfg_dir}/DEFAULT.json")["_sparse_mla_fp8"]
+    cfg = select_leq_config(configs, num_queries * head_blocks, prefix="M_LEQ_")
+    tiles = max(1, math.ceil(avg_keys / cfg["BLOCK_K"]))
+    return cfg, min(cfg.pop("KV_SPLITS"), tiles)
+
+
+def _gfx1250_cache(cache, block_size):
+    """(e4m3 row view, descriptor rows, row offset, block stride in rows, log2
+    block size) of an fp8_scalar cache from _cache_pointers, or None if the
+    kernel cannot address it."""
+    if block_size > 1:
+        mapped = _fp8_paged_map(cache, cache.data_ptr(), 512)
+        if mapped is None:
+            return None
+        row0, stride, log2b = mapped
+    else:
+        if cache.ndim != 2 or cache.stride(0) != 512 or cache.stride(1) != 1:
+            return None
+        row0, stride, log2b = 0, 1, 0
+    rows = max_addressable_bytes(cache) // 512
+    if rows >= 2**31:
+        return None
+    flat = cache.new_empty(0).set_(
+        cache.untyped_storage(), cache.storage_offset(), (rows, 512), (512, 1)
+    )
+    return flat.view(torch.float8_e4m3fn), rows, row0, stride, log2b
+
+
+def _sparse_mla_fwd_gfx1250_fp8(
+    q,
+    q_scale,
+    main,
+    kv_scale,
+    kv_indptr,
+    kv_indices,
+    softmax_scale,
+    out,
+    *,
+    extra=None,
+    extra_indptr=None,
+    extra_indices=None,
+    attn_sink=None,
+    return_lse=False,
+    kv_splits=None,
+    inv_rope_positions=None,
+    inv_rope_cos_sin_cache=None,
+    out_mxfp8=None,
+):
+    """Launch gfx1250's fp8 kernel (and the merge when split). main and extra
+    are _gfx1250_cache tuples. The store that writes out applies the output
+    epilogue, as on gfx950."""
+    C, H, _ = q.shape
+    block_h = 16 if H >= 16 else 8
+    head_blocks = triton.cdiv(H, block_h)
+    avg = kv_indices.numel() / max(1, C)
+    if extra is not None:
+        avg += extra_indices.numel() / max(1, C)
+    cfg, num_splits = _gfx1250_plan(C, head_blocks, avg)
+    if kv_splits is not None:
+        num_splits = max(1, int(kv_splits))
+    _check_epilogue(q, out, inv_rope_positions, inv_rope_cos_sin_cache, out_mxfp8)
+    inv_rope = inv_rope_positions is not None
+    mxfp8 = out_mxfp8 is not None
+    epilogue = {
+        "pos_ptr": inv_rope_positions,
+        "cos_sin_ptr": inv_rope_cos_sin_cache,
+        "out_scale_ptr": out_mxfp8[1] if mxfp8 else None,
+        "cs_stride": inv_rope_cos_sin_cache.stride(0) if inv_rope else 0,
+        "os_stride0": out_mxfp8[1].stride(0) if mxfp8 else 0,
+    }
+    if mxfp8:
+        out = out_mxfp8[0].view(C, H, 512)
+    else:
+        out = _check_out(out, q, 512)
+    lse = (
+        torch.empty((C, H), dtype=torch.float32, device=q.device)
+        if return_lse
+        else None
+    )
+    split = num_splits > 1
+    P = _launch_splits(num_splits)
+    if split:
+        part_m = torch.empty((C, P, H), dtype=torch.float32, device=q.device)
+        part_l = torch.empty_like(part_m)
+        part_acc = torch.empty((C, P, H, 512), dtype=torch.bfloat16, device=q.device)
+    else:
+        part_m = part_l = part_acc = None
+    has_extra = extra is not None
+    x = extra if has_extra else main
+    q_bf16 = q.dtype == torch.bfloat16
+    _sparse_mla_fp8_gfx1250[(C * head_blocks, 1, P)](
+        q,
+        main[0],
+        x[0],
+        out,
+        kv_indptr,
+        kv_indices,
+        extra_indptr if has_extra else kv_indptr,
+        extra_indices if has_extra else kv_indices,
+        attn_sink,
+        None if q_bf16 else q_scale,
+        kv_scale,
+        None if split else lse,
+        part_m,
+        part_l,
+        part_acc,
+        epilogue["pos_ptr"],
+        epilogue["cos_sin_ptr"],
+        epilogue["out_scale_ptr"],
+        main[1],
+        x[1],
+        main[2],
+        main[3],
+        x[2],
+        x[3],
+        C,
+        softmax_scale,
+        num_splits,
+        num_heads=H,
+        q_stride0=q.stride(0),
+        q_stride1=q.stride(1),
+        out_stride0=out.stride(0),
+        out_stride1=out.stride(1),
+        cs_stride=epilogue["cs_stride"],
+        os_stride0=epilogue["os_stride0"],
+        BLOCK_H=block_h,
+        BLOCK_K=cfg["BLOCK_K"],
+        NUM_BUFFERS=cfg["NUM_BUFFERS"],
+        QK_N_WARPS=cfg["QK_N_WARPS"],
+        LAZY_LOG2=8,
+        MAIN_BLOCK_LOG2=main[4],
+        EXTRA_BLOCK_LOG2=x[4],
+        HEAD_BLOCKS=head_blocks,
+        HAS_EXTRA=has_extra,
+        Q_BF16=q_bf16,
+        SPLIT=split,
+        num_warps=cfg["num_warps"],
+        waves_per_eu=cfg["waves_per_eu"],
+    )
+    if split:
+        _sparse_mla_fp8_reduce_gfx1250[(C, H)](
+            part_m,
+            part_l,
+            part_acc,
+            attn_sink,
+            out,
+            lse,
+            epilogue["pos_ptr"],
+            epilogue["cos_sin_ptr"],
+            epilogue["out_scale_ptr"],
+            out.stride(0),
+            out.stride(1),
+            epilogue["cs_stride"],
+            epilogue["os_stride0"],
+            H,
+            NUM_SPLITS=P,
+            HAS_SINK=attn_sink is not None,
+            HAS_LSE=lse is not None,
+            num_warps=4,
+        )
+    return out, lse
+
+
+def _sparse_mla_fwd_gfx1250(
+    q,
+    kv_buffer,
+    fmt,
+    kv_indptr,
+    kv_indices,
+    softmax_scale,
+    *,
+    kv_scale,
+    kv_lora_rank,
+    qk_rope_head_dim,
+    kv_splits,
+    skip_reduce,
+    has_invalid,
+    dot_precision,
+    q_scale,
+    out,
+    return_lse,
+    attn_sink,
+    extra_kv,
+    extra_indptr,
+    extra_indices,
+    extra_kv_scale,
+    inv_rope_positions,
+    inv_rope_cos_sin_cache,
+    out_mxfp8,
+):
+    """gfx1250: the fp8 kernel (_gluon_kernels/gfx1250/attention/sparse_mla_fp8.py)
+    or a ValueError that says which input it does not take."""
+    _, H, d_qk = q.shape
+    why = None
+    if fmt != "fp8_scalar" or dot_precision != "fp8":
+        why = "an fp8_scalar cache with dot_precision='fp8'"
+    elif kv_lora_rank != 512 or qk_rope_head_dim != 0:
+        why = (
+            "a 512-wide row with the rope inside (kv_lora_rank=512, qk_rope_head_dim=0)"
+        )
+    elif H % 16 and H != 8:
+        why = "8 heads or a multiple of 16"
+    elif skip_reduce or has_invalid:
+        why = "no skip_reduce or -1 sentinels"
+    elif q.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+        why = "bf16 or float8_e4m3fn q"
+    elif q.stride(2) != 1:
+        why = "q with contiguous rows"
+    elif q.dtype == torch.float8_e4m3fn and (q_scale is None or q_scale.numel() != 1):
+        why = "fp8 q with a per-tensor q_scale"
+    elif (
+        extra_kv is not None
+        and extra_kv_scale is not None
+        and extra_kv_scale.data_ptr() != kv_scale.data_ptr()
+    ):
+        why = "one kv_scale tensor for both caches"
+    main = extra = None
+    if why is None:
+        cache, _, _, block_size = _cache_pointers(fmt, kv_buffer, d_qk, kv_scale)
+        main = _gfx1250_cache(cache, block_size)
+        if extra_kv is not None:
+            x_cache, _, _, x_block = _cache_pointers(fmt, extra_kv, d_qk, kv_scale)
+            extra = _gfx1250_cache(x_cache, x_block)
+        if main is None or (extra_kv is not None and extra is None):
+            why = "caches whose page pitch is whole rows and block a power of two"
+    if why is not None:
+        raise ValueError(f"sparse_mla_fwd on gfx1250 takes only {why}.")
+    if q.dtype == torch.float8_e4m3fn:
+        q_scale = q_scale.reshape(1).to(torch.float32).contiguous()
+    if attn_sink is not None:
+        attn_sink = attn_sink.reshape(-1).to(torch.float32).contiguous()
+    if extra_kv is not None:
+        extra_indptr = _as_int32_contiguous_1d(extra_indptr)
+        extra_indices = _as_int32_contiguous_1d(extra_indices)
+    return _sparse_mla_fwd_gfx1250_fp8(
+        q,
+        q_scale,
+        main,
+        kv_scale.reshape(1).to(torch.float32).contiguous(),
+        _as_int32_contiguous_1d(kv_indptr),
+        _as_int32_contiguous_1d(kv_indices),
+        softmax_scale,
+        out,
+        extra=extra,
+        extra_indptr=extra_indptr,
+        extra_indices=extra_indices,
+        attn_sink=attn_sink,
+        return_lse=return_lse,
+        kv_splits=kv_splits,
+        inv_rope_positions=inv_rope_positions,
+        inv_rope_cos_sin_cache=inv_rope_cos_sin_cache,
+        out_mxfp8=out_mxfp8,
+    )
+
+
 def sparse_mla_fwd(
     q: torch.Tensor,
     kv_buffer: torch.Tensor,
@@ -753,8 +1025,11 @@ def sparse_mla_fwd(
     dtype and kv_scale; each row gives what the caller has to pass. R is the
     QK width, kv_lora_rank + qk_rope_head_dim. fp8 is read in the arch's native
     encoding: e4m3fnuz on gfx942, OCP e4m3 on gfx950. gfx942 takes fp8_scalar
-    under either dot precision and fp8_dsv32_mla under bf16 dots. fp8 q and the
-    other fp8 formats are gfx950-only.
+    under either dot precision and fp8_dsv32_mla under bf16 dots. Of gfx942 and
+    gfx950, only gfx950 takes fp8 q and the other fp8 formats. gfx1250 takes
+    only fp8_scalar with dot_precision="fp8", a 512-wide row (kv_lora_rank=512,
+    qk_rope_head_dim=0), 8 heads or a multiple of 16, and bf16 or fp8 q. Other
+    inputs raise ValueError on gfx1250.
 
         format         kv_buffer                     kv_scale        geometry args
         bf16           [slots, R], [nb, block, R],   None            as the model
@@ -835,7 +1110,8 @@ def sparse_mla_fwd(
             f32 (cos | sin). The trailing 64 lanes of each output row are
             rotated back (inverse GPT-J RoPE) before the store. DeepSeek-V4
             caches only (fp8_dsv4_mla, fp8_g64, the two-loop), whose rope lives
-            inside the row, and gfx950's 512-wide fp8_scalar with fp8 dots.
+            inside the row, and the 512-wide fp8_scalar with fp8 dots (gfx950
+            and gfx1250).
         out_mxfp8: (data [C, H * D] e4m3, scale [C, H * D // 32] uint8 E8M0) in
             place of out, for the same caches: the output is stored
             MXFP8-quantized, one scale per 32 lanes, and data viewed as
@@ -869,7 +1145,11 @@ def sparse_mla_fwd(
     has_extra = all(a is not None for a in extra)
     if any(a is not None for a in extra) and not has_extra:
         raise ValueError("extra_kv, extra_indptr and extra_indices go together")
-    if has_extra and arch_info.get_arch() not in PACKED_ARCHS:
+    if (
+        has_extra
+        and arch_info.get_arch() not in PACKED_ARCHS
+        and not (arch_info.get_arch() in FP8_KERNEL_ONLY_ARCHS and fmt == "fp8_scalar")
+    ):
         # fp8_scalar extra never reaches _forward_paged and would launch the
         # kernel below. The two-loop stays gfx950-only for every cache format.
         _check_packed_arch(arch_info.get_arch())
@@ -933,6 +1213,33 @@ def sparse_mla_fwd(
             out_mxfp8,
         )
     arch = arch_info.get_arch()
+    if arch in FP8_KERNEL_ONLY_ARCHS:
+        return _sparse_mla_fwd_gfx1250(
+            q,
+            kv_buffer,
+            fmt,
+            kv_indptr,
+            kv_indices,
+            softmax_scale,
+            kv_scale=kv_scale,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            kv_splits=kv_splits,
+            skip_reduce=skip_reduce,
+            has_invalid=has_invalid,
+            dot_precision=dot_precision,
+            q_scale=q_scale,
+            out=out,
+            return_lse=return_lse,
+            attn_sink=attn_sink,
+            extra_kv=extra_kv if has_extra else None,
+            extra_indptr=extra_indptr,
+            extra_indices=extra_indices,
+            extra_kv_scale=extra_kv_scale,
+            inv_rope_positions=inv_rope_positions,
+            inv_rope_cos_sin_cache=inv_rope_cos_sin_cache,
+            out_mxfp8=out_mxfp8,
+        )
     assert arch in SUPPORTED_ARCHS, f"sparse_mla_fwd does not support {arch}"
     _check_fp8_arch(arch, fmt, q.dtype)
     q_is_fp8 = q.dtype == torch.float8_e4m3fn

@@ -15,6 +15,7 @@ from aiter.ops.triton.attention.sparse_mla import (
     FNUZ_ARCHS,
     FNUZ_DSV32_ARCHS,
     FP8_ARCHS,
+    FP8_KERNEL_ONLY_ARCHS,
     FP8_SCALAR_ARCHS,
     SUPPORTED_ARCHS,
     sparse_mla_fwd,
@@ -613,3 +614,177 @@ def test_fp8_dots_keep_the_softmax_tail():
         # zero and the max-rel error is the whole tail. A scale on this arch
         # should tighten this to the fnuz bound above.
         assert e > 0.5, f"unscaled tail should flush, rel-err {e:.3e}"
+
+
+def _skip_unless_gfx1250_fp8():
+    arch = arch_info.get_arch()
+    if arch not in FP8_KERNEL_ONLY_ARCHS:
+        pytest.skip(
+            f"the fp8-only sparse MLA path is {'/'.join(FP8_KERNEL_ONLY_ARCHS)}-only"
+        )
+
+
+@pytest.mark.parametrize("H", [8, 16, 64])
+@pytest.mark.parametrize(
+    "C,topk,ragged,pool",
+    [
+        (6, 640, False, 1 << 16),
+        (24, 640, False, 1 << 16),
+        (8, 500, True, 1 << 16),
+        (512, 256, True, 1 << 13),
+    ],
+    ids=["decode640", "decode24", "ragged500", "prefill"],
+)
+@pytest.mark.parametrize(
+    "opts",
+    [
+        {},
+        {"q_fp8": True, "sink": True, "check_lse": True},
+        {"block": 64, "kv_splits": 3, "empty_row": True},
+        {"kv_splits": 8, "sink": True, "check_lse": True},
+    ],
+    ids=["plain", "q_fp8_sink_lse", "paged_splits_empty", "splits8_sink_lse"],
+)
+def test_sparse_mla_fp8_gfx1250(H, C, topk, ragged, pool, opts):
+    """gfx1250's fp8 kernel on a 512-wide fp8_scalar cache, rope inside the row."""
+    _skip_unless_gfx1250_fp8()
+    _run_and_check(
+        "tensor",
+        C=C,
+        H=H,
+        topk=topk,
+        ragged=ragged,
+        pool=pool,
+        tol=7e-2,
+        rope=0,
+        dot_precision="fp8",
+        **opts,
+    )
+
+
+@pytest.mark.parametrize("one_alloc", [True, False], ids=["one_alloc", "two_allocs"])
+@pytest.mark.parametrize("splits", [1, 3])
+@pytest.mark.parametrize("C", [6, 256])
+def test_sparse_mla_fp8_gfx1250_two_caches(one_alloc, splits, C):
+    """The SWA + top-k caches under one scale, read in one pass on gfx1250."""
+    _skip_unless_gfx1250_fp8()
+    H, B, nb = 16, 64, 512
+    sm = KV_LORA**-0.5
+    torch.manual_seed(0)
+    q = torch.randn(C, H, KV_LORA, dtype=torch.bfloat16, device="cuda") * 0.125
+    kv = torch.randn(2, nb * B, KV_LORA, dtype=torch.bfloat16, device="cuda") * 0.125
+    u8, ks = quantize_flat_fp8(kv)
+    if one_alloc:  # the two caches' pages interleaved in one allocation
+        pool = torch.stack([u8[0].view(nb, B, -1), u8[1].view(nb, B, -1)], dim=1)
+        main, extra = pool[:, 0], pool[:, 1]
+    else:
+        main, extra = u8[0].clone().view(nb, B, -1), u8[1].clone().view(nb, B, -1)
+    truth = torch.cat([dequant_flat_fp8(main, ks), dequant_flat_fp8(extra, ks)])
+    m_idx, m_ptr = make_indices(C, nb * B, 128, "cuda", 1, ragged=True)
+    x_idx, x_ptr = make_indices(C, nb * B, 512, "cuda", 2, ragged=True)
+    parts = []
+    for c in range(C):
+        parts.append(m_idx[m_ptr[c] : m_ptr[c + 1]])
+        parts.append(x_idx[x_ptr[c] : x_ptr[c + 1]] + nb * B)
+    idx = torch.cat(parts)
+    sink = torch.randn(H, dtype=torch.float32, device="cuda")
+    truth = truth.reshape(-1, KV_LORA).to(torch.bfloat16)
+    ref = reference(q, truth, idx, m_ptr + x_ptr, sm, sink)
+    out, _ = sparse_mla_fwd(
+        q,
+        main,
+        m_ptr,
+        m_idx,
+        sm,
+        kv_scale=ks,
+        qk_rope_head_dim=0,
+        dot_precision="fp8",
+        attn_sink=sink,
+        kv_splits=splits,
+        extra_kv=extra,
+        extra_indptr=x_ptr,
+        extra_indices=x_idx,
+    )
+    assert not out.isnan().any()
+    e = rel_err(out, ref)
+    assert e < 7e-2, f"{one_alloc=} {splits=} {C=}: rel-err {e:.3e}"
+
+
+def _mxfp8_ref(x):
+    """The MXFP8 pass on f32 rows [C, H, D]: (dequantized rows, E8M0 bytes)."""
+    C = x.shape[0]
+    blocks = x.reshape(C, -1, 32)
+    amax = blocks.abs().amax(-1).clamp_min(torch.finfo(torch.float32).tiny)
+    bits = (torch.ceil(torch.log2(amax / 448.0)) + 127.0).clamp(0.0, 254.0)
+    step = torch.exp2(bits - 127.0)[..., None]
+    deq = (blocks / step).to(torch.float8_e4m3fn).float() * step
+    return deq.reshape(x.shape), bits.to(torch.uint8).reshape(C, -1)
+
+
+@pytest.mark.parametrize("mxfp8", [False, True])
+@pytest.mark.parametrize(
+    "C,splits",
+    [(6, 8), (6, 1), (256, 1)],
+    ids=["decode_reduce", "decode_direct", "prefill_direct"],
+)
+@pytest.mark.parametrize("H", [8, 16])
+def test_sparse_mla_fp8_gfx1250_epilogue(H, C, splits, mxfp8):
+    """The inverse-RoPE (and MXFP8) output epilogue on gfx1250, in the reduce
+    and in the direct store, against the same call's bf16 rows put through the
+    standalone passes."""
+    _skip_unless_gfx1250_fp8()
+    B, nb = 64, 512
+    sm = KV_LORA**-0.5
+    torch.manual_seed(0)
+    q = torch.randn(C, H, KV_LORA, dtype=torch.bfloat16, device="cuda") * 0.125
+    kv = torch.randn(2, nb * B, KV_LORA, dtype=torch.bfloat16, device="cuda") * 0.125
+    u8, ks = quantize_flat_fp8(kv)
+    pool = torch.stack([u8[0].view(nb, B, -1), u8[1].view(nb, B, -1)], dim=1)
+    main, extra = pool[:, 0], pool[:, 1]
+    m_idx, m_ptr = make_indices(C, nb * B, 128, "cuda", 1, ragged=True)
+    x_idx, x_ptr = make_indices(C, nb * B, 512, "cuda", 2, ragged=True)
+    sink = torch.randn(H, dtype=torch.float32, device="cuda")
+    ang = torch.rand(4096, 32, dtype=torch.float32, device="cuda") * 6.2831853
+    cos_sin = torch.cat([ang.cos(), ang.sin()], dim=1)
+    pos = torch.randint(0, 4096, (C,), device="cuda")
+    args = (q, main, m_ptr, m_idx, sm)
+    kwargs = {
+        "kv_scale": ks,
+        "qk_rope_head_dim": 0,
+        "dot_precision": "fp8",
+        "attn_sink": sink,
+        "kv_splits": splits,
+        "extra_kv": extra,
+        "extra_indptr": x_ptr,
+        "extra_indices": x_idx,
+    }
+    plain, _ = sparse_mla_fwd(*args, **kwargs)
+    ref = _inv_rope_ref(plain, pos, cos_sin)
+    epi = {"inv_rope_positions": pos, "inv_rope_cos_sin_cache": cos_sin}
+    if mxfp8:
+        data = torch.empty(C, H * KV_LORA, dtype=torch.float8_e4m3fn, device="cuda")
+        scale = torch.empty(C, H * KV_LORA // 32, dtype=torch.uint8, device="cuda")
+        sparse_mla_fwd(*args, **kwargs, **epi, out_mxfp8=(data, scale))
+        ref, ref_scale = _mxfp8_ref(ref)
+        assert (scale == ref_scale).float().mean() > 0.999
+        step = torch.exp2(scale.float() - 127.0).view(C, -1, 1)
+        out = (data.float().view(C, -1, 32) * step).view(C, H, KV_LORA)
+        # one e4m3 step: 3 mantissa bits, or the subnormal step of the block
+        sub = torch.exp2(ref_scale.float() - 136.0).view(C, -1, 1)
+        atol = sub.expand(C, H * KV_LORA // 32, 32).reshape(C, H, KV_LORA)
+        tol = 2**-3
+    else:
+        out, _ = sparse_mla_fwd(*args, **kwargs, **epi)
+        ref = ref.to(torch.bfloat16).float()
+        atol, tol = 1e-6, 2**-7
+    # the same rows up to one rounding step: only the RoPE's FMA can differ
+    diff = (out.float() - ref).abs()
+    assert (diff <= tol * ref.abs() + atol).all(), f"max diff {diff.max().item():.3e}"
+
+
+def test_sparse_mla_gfx1250_rejects_other_inputs():
+    """gfx1250 has only the fp8 kernel: anything else raises, not a wrong launch."""
+    _skip_unless_gfx1250_fp8()
+    q, cache, ks, idx, ptr, _ = _build("tensor", 4, 16, 64, 1024, False, rope=0)
+    with pytest.raises(ValueError, match="gfx1250"):
+        sparse_mla_fwd(q, cache, ptr, idx, 0.05, kv_scale=ks, qk_rope_head_dim=0)
