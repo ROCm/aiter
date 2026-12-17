@@ -3,7 +3,6 @@
 
 import argparse
 import itertools
-import math
 import os
 import random
 from pathlib import Path
@@ -13,8 +12,8 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
-from aiter.test_common import benchmark, checkAllclose, run_perftest
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.test_common import assertAllclose, benchmark, checkAllclose, run_perftest
 
 torch.set_default_device("cuda")
 torch.set_printoptions(sci_mode=False)
@@ -89,7 +88,7 @@ def dump_mla_metadata_v1_txt(
 def check_support(dtype, kv_dtype, nhead):
     if dtype == dtypes.fp8 and kv_dtype == dtypes.bf16:
         return False
-    return not (dtype == dtypes.bf16 and nhead == 32 and get_gfx() == "gfx942")
+    return not (dtype == dtypes.bf16 and nhead == 32 and get_gfx_runtime() == "gfx942")
 
 
 def check_fold_seqlen_indptr_cuda_graph_capture():
@@ -324,15 +323,48 @@ def split_3buffer_kv_cache(
 
 
 def cal_diff(
-    x: torch.Tensor, y: torch.Tensor, name: str, use_fp8: bool = False
+    x: torch.Tensor,
+    y: torch.Tensor,
+    name: str,
+    use_fp8: bool = False,
+    mask: torch.Tensor | None = None,
 ) -> None:
-    x, y = x.double(), y.double()
-    # RMSE = ((x - y) * (x - y)).mean().sqrt().item()
-    cos_diff = 1 - 2 * (x * y).sum().item() / max((x * x + y * y).sum().item(), 1e-12)
-    if use_fp8:
-        assert cos_diff < 3e-2
-    else:
-        assert cos_diff < 1e-5
+    x_d, y_d = x.double(), y.double()
+    if mask is not None:
+        x_d = x_d[mask]
+        y_d = y_d[mask]
+    if x_d.numel() == 0:
+        return
+    assert (
+        torch.isfinite(x_d).all() and torch.isfinite(y_d).all()
+    ), f"{name}: non-finite values in reference or output"
+
+    # Compute per-row dot/norm sums once and aggregate them for global cos_diff;
+    # checking worst per-row cosine distance over the head-dim vector ensures a
+    # single corrupted, zeroed, or mis-masked (token, head) row cannot hide in
+    # a large-batch global average.
+    row_x = x_d.reshape(-1, x_d.shape[-1])
+    row_y = y_d.reshape(-1, y_d.shape[-1])
+    row_xy = (row_x * row_y).sum(dim=-1)
+    row_denom = (row_x * row_x + row_y * row_y).sum(dim=-1)
+    cos_diff = 1.0 - 2.0 * row_xy.sum().item() / max(row_denom.sum().item(), 1e-12)
+    row_cos = torch.where(
+        row_denom > 1e-6,
+        1.0 - 2.0 * row_xy / row_denom.clamp(min=1e-12),
+        torch.zeros_like(row_denom),
+    )
+    max_row_cos = row_cos.max().item()
+
+    global_thr = 5e-3 if use_fp8 else 1e-5
+    row_thr = 1e-2 if use_fp8 else 1e-4
+    assert cos_diff < global_thr, (
+        f"{name}: global cos_diff={cos_diff:.3e} >= {global_thr:.0e} "
+        f"(max_row_cos={max_row_cos:.3e})"
+    )
+    assert max_row_cos < row_thr, (
+        f"{name}: max per-row cos_diff={max_row_cos:.3e} >= {row_thr:.0e} "
+        f"(global cos_diff={cos_diff:.3e})"
+    )
 
 
 def ref_masked_attention(
@@ -357,11 +389,8 @@ def ref_masked_attention(
         s_q = query.shape[0]
         s_k = key.shape[0]
         diagonal = causal_diagonal if causal_diagonal is not None else s_k - s_q
-        attn_bias = torch.zeros(s_q, s_k, dtype=query.dtype)
         temp_mask = torch.ones(s_q, s_k, dtype=torch.bool).tril(diagonal=diagonal)
-        attn_bias.masked_fill_(temp_mask.logical_not(), float("-inf"))
-        attn_bias.to(query.dtype)
-        attn_weights += attn_bias
+        attn_weights.masked_fill_(temp_mask.logical_not(), float("-inf"))
 
     lse = attn_weights.logsumexp(dim=-1)
     m = attn_weights.max(-1).values
@@ -463,6 +492,7 @@ def torch_mla_extend(
     qs = torch.tensor_split(q, qo_indptr.tolist()[1:])
     kvc = torch.index_select(kvc_cache, 0, kv_indices)
     kvs = torch.tensor_split(kvc, kv_indptr.tolist()[1:])
+    kv_last_page_lens_list = kv_last_page_lens.tolist()
     bs = qo_indptr.shape[0] - 1
 
     os = []
@@ -471,11 +501,15 @@ def torch_mla_extend(
         if qs[i].shape[0] == 0:
             continue
         cur_num_page = kvs[i].shape[0]
-        real_kv_seq_len = (cur_num_page - 1) * page_size + kv_last_page_lens.tolist()[i]
+        real_kv_seq_len = (cur_num_page - 1) * page_size + kv_last_page_lens_list[i]
         kvc = kvs[i].flatten(0, 1)[:real_kv_seq_len,]
         q = qs[i]
         k = kvc
         v, _ = torch.split(kvc, [kv_lora_rank, qk_rope_head_dim], dim=-1)
+        # Keep P in exact FP32 (fp8_p_scale=None): gfx950 causal persistent FP8
+        # ASM kernels scale P by fp8_max (448) while msk0/qseqlen1/qseqlen2 and
+        # gfx942 kernels use unscaled P (1.0). Comparing against an exact FP32 P
+        # oracle avoids spurious double-quantization/underflow error on either.
         o, lse = ref_masked_attention(
             q,
             k,
@@ -485,7 +519,6 @@ def torch_mla_extend(
             is_causal=is_causal,
             q_scale=q_scale,
             kv_scale=kv_scale,
-            fp8_p_scale=1.0 if is_fp8_q else None,
         )
         os.append(o)
         lses.append(lse)
@@ -613,6 +646,7 @@ def torch_mla_extend_split_kv(
     fast_mode=True,
     intra_batch_mode=False,
     plan_dtypes=None,
+    return_partial_mask=False,
 ):
 
     _num_page, page_size, _nhead_kv, _ = kvc_cache.shape
@@ -629,9 +663,14 @@ def torch_mla_extend_split_kv(
     if is_fp8_kvc:
         kvc_cache = kvc_cache.to(torch.float)
 
+    kv_indptr_list = kv_indptr.tolist()
+    qo_indptr_list = qo_indptr.tolist()
+    kv_last_page_lens_list = kv_last_page_lens.tolist()
+
     kvc = torch.index_select(kvc_cache, 0, kv_indices)
-    kvs = torch.tensor_split(kvc, kv_indptr.tolist()[1:])
-    num_works = work_indptr[-1].item()
+    kvc_flat = kvc.flatten(0, 1)
+    num_works = int(work_indptr[-1].item())
+    work_info_list = work_info_set[:num_works].tolist()
     partial_records = []  # (partial_qo_loc, o, lse) for kv-split (partial) works
     final_out = torch.empty(total_q, nheads, kv_lora_rank, dtype=dtype, device=dev)
     final_lse = torch.empty(total_q, nheads, dtype=torch.float32, device=dev)
@@ -673,28 +712,24 @@ def torch_mla_extend_split_kv(
         final_lse = final_lse.view(total_s, nheads)
         io_transformed = True
 
-    for work_idx in range(num_works):
-        row = work_info_set[work_idx]
-        batch_idx = row[0].item() // q_ratio
-        partial_qo_loc = row[1].item()
-        qo_start = row[2].item()
-        qo_end = row[3].item()
+    for row in work_info_list:
+        raw_batch_idx = row[0]
+        batch_idx = raw_batch_idx // q_ratio
+        partial_qo_loc = row[1]
+        qo_start = row[2]
+        qo_end = row[3]
         if qo_start == qo_end:
             continue
-        kv_start = row[4].item()
-        # kv_end = row[5].item()
-        kv_offset = row[6].item()
-        cur_num_page = kvs[batch_idx].shape[0]
-        cur_real_kv_seq_len = (
-            cur_num_page - 1
-        ) * page_size + kv_last_page_lens.tolist()[batch_idx]
-        real_sum_kv_seq_len = (
-            kv_indptr.tolist()[batch_idx] * page_size + cur_real_kv_seq_len
-        )
-
-        slice_k = kvc.flatten(0, 1)[
-            kv_start * page_size : real_sum_kv_seq_len - kv_offset
+        kv_start = row[4]
+        kv_offset = row[6]
+        kv_page_begin = kv_indptr_list[batch_idx]
+        cur_num_page = kv_indptr_list[batch_idx + 1] - kv_page_begin
+        cur_real_kv_seq_len = (cur_num_page - 1) * page_size + kv_last_page_lens_list[
+            batch_idx
         ]
+        real_sum_kv_seq_len = kv_page_begin * page_size + cur_real_kv_seq_len
+
+        slice_k = kvc_flat[kv_start * page_size : real_sum_kv_seq_len - kv_offset]
         slice_q = q[qo_start:qo_end]
 
         v, _ = torch.split(slice_k, [kv_lora_rank, qk_rope_head_dim], dim=-1)
@@ -716,14 +751,12 @@ def torch_mla_extend_split_kv(
                 # only describes the unfolded batches, so measuring the query
                 # offset against it shifts the diagonal by head_group *
                 # max_seqlen_q for every group past the first.
-                q_local_start = qo_start - row[0].item() * max_seqlen_q
+                q_local_start = qo_start - raw_batch_idx * max_seqlen_q
                 total_q_len = max_seqlen_q
             else:
-                q_local_start = qo_start - qo_indptr[batch_idx].item()
-                total_q_len = (
-                    qo_indptr[batch_idx + 1].item() - qo_indptr[batch_idx].item()
-                )
-            kv_local_start = (kv_start - kv_indptr[batch_idx].item()) * page_size
+                q_local_start = qo_start - qo_indptr_list[batch_idx]
+                total_q_len = qo_indptr_list[batch_idx + 1] - qo_indptr_list[batch_idx]
+            kv_local_start = (kv_start - kv_page_begin) * page_size
             causal_diagonal = (
                 q_local_start - kv_local_start + cur_real_kv_seq_len - total_q_len
             )
@@ -738,7 +771,6 @@ def torch_mla_extend_split_kv(
             q_scale=q_scale,
             kv_scale=kv_scale,
             causal_diagonal=causal_diagonal,
-            fp8_p_scale=1.0 if is_fp8_q else None,
         )
 
         if partial_qo_loc == -1:
@@ -754,15 +786,18 @@ def torch_mla_extend_split_kv(
         partial_lse = torch.full(
             (buf_rows, nheads), float("-inf"), dtype=torch.float32, device=dev
         )
+        partial_mask = torch.zeros(buf_rows, dtype=torch.bool, device=dev)
         for loc, o, lse in partial_records:
             n = o.shape[0]
             partial_o[loc : loc + n] = o.to(torch.float32)
             partial_lse[loc : loc + n] = lse.transpose(0, 1).to(torch.float32)
+            partial_mask[loc : loc + n] = True
     else:
         partial_o = torch.empty(
             0, nheads, kv_lora_rank, dtype=torch.float32, device=dev
         )
         partial_lse = torch.empty(0, nheads, dtype=torch.float32, device=dev)
+        partial_mask = torch.empty(0, dtype=torch.bool, device=dev)
     partial_o = torch.where(
         torch.isnan(partial_o), torch.zeros_like(partial_o), partial_o
     )
@@ -773,6 +808,15 @@ def torch_mla_extend_split_kv(
         partial_lse,
     )
 
+    if return_partial_mask:
+        return (
+            partial_o,
+            partial_lse,
+            final_out,
+            final_lse,
+            io_transformed,
+            partial_mask,
+        )
     return (partial_o, partial_lse, final_out, final_lse, io_transformed)
 
 
@@ -787,9 +831,7 @@ def torch_mla_reduce_v1(
     final_lse: torch.Tensor,  # [bs, h] or None
 ) -> None:
     device = partial_output.device
-    dtype = partial_output.dtype
 
-    # Check input types
     assert partial_output.dtype == torch.float32, "partial_output must be float32"
     assert partial_lse.dtype == torch.float32, "partial_lse must be float32"
 
@@ -800,128 +842,143 @@ def torch_mla_reduce_v1(
     if num_reduce_tile == 0:
         return
 
-    # Process each reduce tile
-    for tile_idx in range(num_reduce_tile):
-        reduce_tile_start = reduce_indptr[tile_idx].item()
-        reduce_tile_end = reduce_indptr[tile_idx + 1].item()
+    # Hoist small metadata tensors once instead of syncing per (tile, seq, head, split).
+    indptr_list = reduce_indptr.tolist()
+    partial_map_list = reduce_partial_map.tolist()
+    final_map_list = reduce_final_map.tolist() if reduce_final_map is not None else None
 
-        if reduce_tile_start == reduce_tile_end:
+    # Group active output rows by split count so each group reduces in a batched
+    # GPU pass over (rows, splits, heads, head_dim).
+    groups: dict[int, tuple[list[int], list[list[int]]]] = {}
+    for tile_idx in range(num_reduce_tile):
+        start = indptr_list[tile_idx]
+        end = indptr_list[tile_idx + 1]
+        num_splits = end - start
+        if num_splits <= 0:
             continue
 
-        num_splits = reduce_tile_end - reduce_tile_start
-
-        # Get reduce partial map for this tile
-        tile_reduce_partial_map = reduce_partial_map[reduce_tile_start:reduce_tile_end]
-
-        # Determine final output location
-        if reduce_final_map is not None:
-            # Use provided final map
-            q_start = reduce_final_map[tile_idx, 0].item()
-            q_end = reduce_final_map[tile_idx, 1].item()
+        tile_rpm = partial_map_list[start:end]
+        if final_map_list is not None:
+            q_start, q_end = final_map_list[tile_idx]
+        elif num_splits >= 2:
+            qo_len = tile_rpm[1] - tile_rpm[0]
+            q_start = tile_idx * qo_len
+            q_end = (tile_idx + 1) * qo_len
         else:
-            # Compute from reduce_partial_map
-            if num_splits >= 2:
-                reduce_partial_map_0 = tile_reduce_partial_map[0].item()
-                reduce_partial_map_1 = tile_reduce_partial_map[1].item()
-                qo_len = reduce_partial_map_1 - reduce_partial_map_0
-                q_start = tile_idx * qo_len
-                q_end = (tile_idx + 1) * qo_len
+            q_start = tile_idx * max_seqlen_q
+            q_end = (tile_idx + 1) * max_seqlen_q
+
+        if q_start >= q_end:
+            continue
+
+        out_rows, buf_rows = groups.setdefault(num_splits, ([], []))
+        for local_seq in range(q_end - q_start):
+            out_rows.append(q_start + local_seq)
+            buf_rows.append([loc + local_seq for loc in tile_rpm])
+
+    if not groups:
+        return
+
+    p_out_rows = partial_output.shape[0]
+    p_lse_rows, p_lse_heads = partial_lse.shape[0], partial_lse.shape[1]
+    clean_out = torch.where(
+        torch.isnan(partial_output),
+        torch.zeros_like(partial_output),
+        partial_output,
+    )
+    clean_lse = torch.where(
+        torch.isnan(partial_lse),
+        torch.full_like(partial_lse, float("-inf")),
+        partial_lse,
+    )
+    if p_lse_heads < num_heads:
+        pad = torch.full(
+            (p_lse_rows, num_heads - p_lse_heads),
+            float("-inf"),
+            dtype=torch.float32,
+            device=device,
+        )
+        clean_lse = torch.cat([clean_lse, pad], dim=1)
+    elif p_lse_heads > num_heads:
+        clean_lse = clean_lse[:, :num_heads]
+
+    # Bound peak gather scratch (~256 MiB) for large synthetic inputs.
+    max_tmp_bytes = 256 * 1024 * 1024
+    bytes_per_row_split = max(num_heads * head_dim * 4, 1)
+
+    for num_splits, (out_rows, buf_rows) in groups.items():
+        out_idx_all = torch.tensor(out_rows, dtype=torch.long, device=device)
+        buf_idx_all = torch.tensor(buf_rows, dtype=torch.long, device=device)
+        chunk_rows = max(1, max_tmp_bytes // (num_splits * bytes_per_row_split))
+
+        for c0 in range(0, out_idx_all.shape[0], chunk_rows):
+            c1 = c0 + chunk_rows
+            out_idx = out_idx_all[c0:c1]
+            buf_idx = buf_idx_all[c0:c1]  # [R, S]
+
+            if p_lse_rows > 0:
+                lse_valid = (buf_idx >= 0) & (buf_idx < p_lse_rows)
+                safe_lse_idx = buf_idx.clamp(0, p_lse_rows - 1)
+                lses = torch.where(
+                    lse_valid.unsqueeze(-1),
+                    clean_lse[safe_lse_idx],
+                    torch.full(
+                        (1, 1, 1), float("-inf"), dtype=torch.float32, device=device
+                    ),
+                )  # [R, S, H]
             else:
-                # Fallback: use max_seqlen_q
-                q_start = tile_idx * max_seqlen_q
-                q_end = (tile_idx + 1) * max_seqlen_q
+                lses = torch.full(
+                    (*buf_idx.shape, num_heads),
+                    float("-inf"),
+                    dtype=torch.float32,
+                    device=device,
+                )
 
-        # Process each sequence position and head
-        for seq_idx in range(q_start, q_end):
-            for head_idx in range(num_heads):
-                local_seq_idx = seq_idx - q_start
-                partial_lses = []
-                partial_outputs = []
+            if p_out_rows > 0:
+                out_valid = (buf_idx >= 0) & (buf_idx < p_out_rows)
+                safe_out_idx = buf_idx.clamp(0, p_out_rows - 1)
+                outs = torch.where(
+                    out_valid.unsqueeze(-1).unsqueeze(-1),
+                    clean_out[safe_out_idx],
+                    torch.zeros((1, 1, 1, 1), dtype=torch.float32, device=device),
+                )  # [R, S, H, Dv]
+            else:
+                outs = torch.zeros(
+                    (*buf_idx.shape, num_heads, head_dim),
+                    dtype=torch.float32,
+                    device=device,
+                )
 
-                for split_idx in range(num_splits):
-                    partial_qo_loc = tile_reduce_partial_map[split_idx].item()
-
-                    partial_buffer_idx = partial_qo_loc + local_seq_idx
-
-                    # Get LSE value
-                    if (
-                        partial_buffer_idx < partial_lse.shape[0]
-                        and head_idx < partial_lse.shape[1]
-                    ):
-                        lse_val = partial_lse[partial_buffer_idx, head_idx].item()
-                        # Handle NaN
-                        if math.isnan(lse_val):
-                            lse_val = float("-inf")
-                    else:
-                        lse_val = float("-inf")
-
-                    # Get output values
-                    if (
-                        partial_buffer_idx < partial_output.shape[0]
-                        and head_idx < partial_output.shape[1]
-                    ):
-                        out_vals = partial_output[
-                            partial_buffer_idx, head_idx, :
-                        ].clone()
-                        # Handle NaN
-                        out_vals = torch.where(
-                            torch.isnan(out_vals), torch.zeros_like(out_vals), out_vals
-                        )
-                    else:
-                        out_vals = torch.zeros(head_dim, dtype=dtype, device=device)
-
-                    partial_lses.append(lse_val)
-                    partial_outputs.append(out_vals)
-
-                if len(partial_lses) == 0:
-                    continue
-
-                # Numerically stable online reduction (matching C++ implementation)
-                # Start with first split
-                if len(partial_lses) == 0:
-                    continue
-
-                # Initialize with first split
-                max_lse = partial_lses[0]
-                reg_out = partial_outputs[0].clone()  # [head_dim]
-                sum_e_lse = 1.0
-
-                # Online update for remaining splits
-                for split_idx in range(1, num_splits):
-                    lse = partial_lses[split_idx]
-                    oaccu = partial_outputs[split_idx]  # [head_dim]
-
-                    # Update max LSE
-                    new_max_lse = max(max_lse, lse)
-
-                    # Compute scales
-                    old_scale = math.exp(max_lse - new_max_lse)
-                    new_scale = math.exp(lse - new_max_lse)
-
-                    # Update output: old_scale * reg_out + new_scale * oaccu
-                    reg_out = old_scale * reg_out + new_scale * oaccu
-
-                    # Update sum
-                    max_lse = new_max_lse
-                    sum_e_lse = sum_e_lse * old_scale + new_scale
-
-                # Normalize by sum_e_lse
-                if sum_e_lse > 0 and not math.isnan(sum_e_lse):
-                    reg_out = reg_out / sum_e_lse
-                else:
-                    # Handle edge case
-                    reg_out = torch.zeros_like(reg_out)
-
-                # Write to final output
-                final_output[seq_idx, head_idx, :] = reg_out.to(final_output.dtype)
-
-                # Compute and write final LSE if needed
+            if num_splits == 1:
+                final_output[out_idx] = outs[:, 0].to(final_output.dtype)
                 if final_lse is not None:
-                    if sum_e_lse > 0 and not math.isnan(sum_e_lse):
-                        final_lse_val = max_lse + math.log(sum_e_lse)
-                    else:
-                        final_lse_val = float("inf")
-                    final_lse[seq_idx, head_idx] = final_lse_val
+                    final_lse[out_idx] = lses[:, 0]
+                continue
+
+            max_lse = lses.max(dim=1, keepdim=True).values  # [R, 1, H]
+            scales = torch.exp(lses - max_lse)  # [R, S, H]
+            sum_scales = scales.sum(dim=1)  # [R, H]
+            valid = (sum_scales > 0) & (~torch.isnan(sum_scales))
+
+            safe_scales = torch.where(
+                valid.unsqueeze(1), scales, torch.zeros_like(scales)
+            )
+            weighted = (safe_scales.unsqueeze(-1) * outs).sum(dim=1)  # [R, H, Dv]
+            safe_denom = torch.where(valid, sum_scales, torch.ones_like(sum_scales))
+            reg_out = torch.where(
+                valid.unsqueeze(-1),
+                weighted / safe_denom.unsqueeze(-1),
+                torch.zeros_like(weighted),
+            )
+            final_output[out_idx] = reg_out.to(final_output.dtype)
+
+            if final_lse is not None:
+                res_lse = torch.where(
+                    valid,
+                    max_lse.squeeze(1) + torch.log(safe_denom),
+                    torch.full_like(sum_scales, float("inf")),
+                )
+                final_lse[out_idx] = res_lse
 
 
 def torch_mla_split_kv_and_reduce(
@@ -948,9 +1005,10 @@ def torch_mla_split_kv_and_reduce(
     fast_mode=True,
     intra_batch_mode=False,
     plan_dtypes=None,
+    return_partial_mask=False,
 ):
     total_q, nhead, _ = q.shape
-    partial_out, partial_lse, split_out, split_lse, io_transformed = (
+    partial_out, partial_lse, split_out, split_lse, io_transformed, partial_mask = (
         torch_mla_extend_split_kv(
             q,
             kv_cache,
@@ -972,6 +1030,7 @@ def torch_mla_split_kv_and_reduce(
             fast_mode=fast_mode,
             intra_batch_mode=intra_batch_mode,
             plan_dtypes=plan_dtypes,
+            return_partial_mask=True,
         )
     )
 
@@ -1015,6 +1074,8 @@ def torch_mla_split_kv_and_reduce(
                 .contiguous()
             )
 
+    if return_partial_mask:
+        return partial_out, partial_lse, split_out, split_lse, partial_mask
     return partial_out, partial_lse, split_out, split_lse
 
 
@@ -1305,21 +1366,6 @@ def test_mla(
             total_q, nhead, qk_nope_head_dim, qk_rope_head_dim, scale_dim
         )
 
-    # troch implementation
-    out_ref, lse_ref = torch_mla_extend(
-        q,
-        kv_buffer,
-        qo_indptr,
-        kv_indptr,
-        kv_indices,
-        kv_last_page_lens,
-        sm_scale,
-        kv_lora_rank,
-        qk_rope_head_dim,
-        is_causal=causal,
-        dtype=out_dtype,
-    )
-
     # It is necessary to limit the size of the tensor in the DP mode
     # so reduce the split_num in the DP mode.
     if nhead >= 128:
@@ -1425,56 +1471,88 @@ def test_mla(
             causal=causal,
         )
 
-        err = checkAllclose(
+        err = assertAllclose(
             out_ref_fp8,
             out_asm,
+            rtol=1e-2,
+            atol=1e-2,
+            tol_err_ratio=0.01,
+            catastrophic_check=True,
             msg=f"mla_decode-absorb_fp8    [golden fp8 vs aiter_asm]: {us_asm_decode:>8.2f} us......",
         )
 
         if not non_persistent_mode:
-            partial_out_ref, _partial_lse_ref, split_out_ref, _split_lse_ref = (
-                torch_mla_split_kv_and_reduce(
-                    q,
-                    kv_buffer_fp8,
-                    qo_indptr,
-                    kv_indptr,
-                    kv_indices,
-                    kv_last_page_lens,
-                    sm_scale,
-                    kv_lora_rank,
-                    qk_rope_head_dim,
-                    dtype=out_dtype,
-                    work_meta_data=work_meta_data,
-                    work_info_set=work_info_set,
-                    work_indptr=work_indptr,
-                    reduce_indptr=reduce_indptr,
-                    reduce_final_map=reduce_final_map,
-                    reduce_partial_map=reduce_partial_map,
-                    max_seqlen_q=max_seqlen_qo,
-                    is_causal=causal,
-                    q_scale=None,
-                    kv_scale=kv_scale,
-                    fast_mode=fast_mode,
-                    intra_batch_mode=intra_batch_mode,
-                )
+            (
+                partial_out_ref,
+                _partial_lse_ref,
+                split_out_ref,
+                _split_lse_ref,
+                partial_mask,
+            ) = torch_mla_split_kv_and_reduce(
+                q,
+                kv_buffer_fp8,
+                qo_indptr,
+                kv_indptr,
+                kv_indices,
+                kv_last_page_lens,
+                sm_scale,
+                kv_lora_rank,
+                qk_rope_head_dim,
+                dtype=out_dtype,
+                work_meta_data=work_meta_data,
+                work_info_set=work_info_set,
+                work_indptr=work_indptr,
+                reduce_indptr=reduce_indptr,
+                reduce_final_map=reduce_final_map,
+                reduce_partial_map=reduce_partial_map,
+                max_seqlen_q=max_seqlen_qo,
+                is_causal=causal,
+                q_scale=None,
+                kv_scale=kv_scale,
+                fast_mode=fast_mode,
+                intra_batch_mode=intra_batch_mode,
+                return_partial_mask=True,
             )
 
-            checkAllclose(
+            assertAllclose(
                 split_out_ref,
                 out_asm,
+                rtol=1e-2,
+                atol=1e-2,
+                tol_err_ratio=0.01,
+                catastrophic_check=True,
                 msg=f"mla_decode-absorb_fp8    [golden fp8 split_out_ref vs aiter_asm]: {us_asm_decode:>8.2f} us......",
             )
             if partial_out_ref.shape[0] > 0:
-                checkAllclose(
+                partial_act = attn_logits[: partial_out_ref.shape[0]].flatten(0, 1)
+                assertAllclose(
                     partial_out_ref,
-                    attn_logits[: partial_out_ref.shape[0]].flatten(0, 1),
+                    partial_act,
+                    rtol=1e-2,
+                    atol=1e-2,
+                    tol_err_ratio=0.01,
+                    catastrophic_check=True,
+                    mask=partial_mask[:, None, None],
                     msg=f"mla_decode-absorb_fp8    [partial_out_ref vs attn_logits]: {us_asm_decode:>8.2f} us......",
                 )
-        cal_diff(out_ref_fp8, out_asm, "out", True)
+        cal_diff(out_ref_fp8, out_asm, "out", False)
         return err, us_asm_decode
 
     def test_absorb_decode_bf16():
-        kv_last_page_lens = torch.ones(batch_size, dtype=torch.int)
+        out_ref, lse_ref = torch_mla_extend(
+            q,
+            kv_buffer,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            kv_last_page_lens,
+            sm_scale,
+            kv_lora_rank,
+            qk_rope_head_dim,
+            is_causal=causal,
+            dtype=out_dtype,
+        )
+        bf16_kv_last_page_lens = torch.ones(batch_size, dtype=torch.int)
         out_asm = torch.empty((total_q, nhead, v_head_dim), dtype=out_dtype).fill_(-1)
         (attn_logits, attn_lse), us_asm_decode = run_perftest(
             aiter.mla.mla_decode_fwd,
@@ -1484,7 +1562,7 @@ def test_mla(
             qo_indptr,
             kv_indptr,
             kv_indices,
-            kv_last_page_lens,
+            bf16_kv_last_page_lens,
             max_seqlen_qo,
             page_size,
             nhead_kv,
@@ -1502,54 +1580,78 @@ def test_mla(
             causal=causal,
         )
 
-        err = checkAllclose(
+        err = assertAllclose(
             out_ref,
             out_asm,
+            rtol=1e-2,
+            atol=1e-2,
+            tol_err_ratio=0.01,
+            catastrophic_check=True,
             msg=f"mla_decode-absorb    [golden vs aiter_asm]: {us_asm_decode:>8.2f} us......",
         )
         if not non_persistent_mode and return_lse:
-            checkAllclose(
+            assertAllclose(
                 lse_ref,
                 attn_lse.reshape(total_q, nhead),
+                rtol=1e-2,
+                atol=1e-2,
+                tol_err_ratio=0.01,
+                catastrophic_check=True,
                 msg=f"mla_decode-absorb    [lse_ref vs attn_lse]: {us_asm_decode:>8.2f} us......",
             )
         if not non_persistent_mode:
-            partial_out_ref, _partial_lse_ref, split_out_ref, _split_lse_ref = (
-                torch_mla_split_kv_and_reduce(
-                    q,
-                    kv_buffer,
-                    qo_indptr,
-                    kv_indptr,
-                    kv_indices,
-                    kv_last_page_lens,
-                    sm_scale,
-                    kv_lora_rank,
-                    qk_rope_head_dim,
-                    dtype=out_dtype,
-                    work_meta_data=work_meta_data,
-                    work_info_set=work_info_set,
-                    work_indptr=work_indptr,
-                    reduce_indptr=reduce_indptr,
-                    reduce_final_map=reduce_final_map,
-                    reduce_partial_map=reduce_partial_map,
-                    max_seqlen_q=max_seqlen_qo,
-                    is_causal=causal,
-                    fast_mode=fast_mode,
-                    intra_batch_mode=intra_batch_mode,
-                )
+            (
+                partial_out_ref,
+                _partial_lse_ref,
+                split_out_ref,
+                _split_lse_ref,
+                partial_mask,
+            ) = torch_mla_split_kv_and_reduce(
+                q,
+                kv_buffer,
+                qo_indptr,
+                kv_indptr,
+                kv_indices,
+                bf16_kv_last_page_lens,
+                sm_scale,
+                kv_lora_rank,
+                qk_rope_head_dim,
+                dtype=out_dtype,
+                work_meta_data=work_meta_data,
+                work_info_set=work_info_set,
+                work_indptr=work_indptr,
+                reduce_indptr=reduce_indptr,
+                reduce_final_map=reduce_final_map,
+                reduce_partial_map=reduce_partial_map,
+                max_seqlen_q=max_seqlen_qo,
+                is_causal=causal,
+                fast_mode=fast_mode,
+                intra_batch_mode=intra_batch_mode,
+                return_partial_mask=True,
             )
 
-            checkAllclose(
+            assertAllclose(
                 split_out_ref,
                 out_asm,
+                rtol=1e-2,
+                atol=1e-2,
+                tol_err_ratio=0.01,
+                catastrophic_check=True,
                 msg=f"mla_decode-absorb    [golden split_out_ref vs aiter_asm]: {us_asm_decode:>8.2f} us......",
             )
             if partial_out_ref.shape[0] > 0:
-                checkAllclose(
+                partial_act = attn_logits[: partial_out_ref.shape[0]].flatten(0, 1)
+                assertAllclose(
                     partial_out_ref,
-                    attn_logits[: partial_out_ref.shape[0]].flatten(0, 1),
+                    partial_act,
+                    rtol=1e-2,
+                    atol=1e-2,
+                    tol_err_ratio=0.01,
+                    catastrophic_check=True,
+                    mask=partial_mask[:, None, None],
                     msg=f"mla_decode-absorb    [partial_out_ref vs attn_logits]: {us_asm_decode:>8.2f} us......",
                 )
+        cal_diff(out_ref, out_asm, "out", False)
         return err, us_asm_decode
 
     def test_absorb_decode_fp8():
@@ -1613,64 +1715,93 @@ def test_mla(
             causal=causal,
         )
 
-        err = checkAllclose(
+        # FP8 P quantization (3-bit mantissa) has ~0.03-0.06 max element error at
+        # short contexts (ctx <= 21) where output std ~ 1/sqrt(ctx), with <= 0.02%
+        # mismatch at atol/rtol=0.03 (<= 0.05% on short partial splits). Pair
+        # assertAllclose with per-row cal_diff so single-row corruption still fails.
+        err = assertAllclose(
             out_ref_fp8,
             out_asm,
+            rtol=3e-2,
+            atol=3e-2,
+            tol_err_ratio=0.01,
+            catastrophic_check=True,
             msg=f"mla_decode-absorb_fp8    [golden fp8 vs aiter_asm]: {us_asm_decode:>8.2f} us......",
         )
         if not non_persistent_mode and return_lse:
-            checkAllclose(
+            assertAllclose(
                 lse_ref_fp8,
                 attn_lse.reshape(total_q, nhead),
+                rtol=1e-2,
+                atol=1e-2,
+                tol_err_ratio=0.01,
+                catastrophic_check=True,
                 msg=f"mla_decode-absorb_fp8    [lse_ref_fp8 vs attn_lse]: {us_asm_decode:>8.2f} us......",
             )
 
         if not non_persistent_mode:
-            partial_out_ref, _partial_lse_ref, split_out_ref, _split_lse_ref = (
-                torch_mla_split_kv_and_reduce(
-                    q_fp8 if dtype == dtypes.fp8 else q,
-                    kv_buffer_fp8,
-                    qo_indptr,
-                    kv_indptr,
-                    kv_indices,
-                    kv_last_page_lens,
-                    sm_scale,
-                    kv_lora_rank,
-                    qk_rope_head_dim,
-                    dtype=out_dtype,
-                    work_meta_data=work_meta_data,
-                    work_info_set=work_info_set,
-                    work_indptr=work_indptr,
-                    reduce_indptr=reduce_indptr,
-                    reduce_final_map=reduce_final_map,
-                    reduce_partial_map=reduce_partial_map,
-                    max_seqlen_q=max_seqlen_qo,
-                    is_causal=causal,
-                    q_scale=q_scale,
-                    kv_scale=kv_scale,
-                    fast_mode=fast_mode,
-                    intra_batch_mode=intra_batch_mode,
-                )
+            (
+                partial_out_ref,
+                _partial_lse_ref,
+                split_out_ref,
+                _split_lse_ref,
+                partial_mask,
+            ) = torch_mla_split_kv_and_reduce(
+                q_fp8 if dtype == dtypes.fp8 else q,
+                kv_buffer_fp8,
+                qo_indptr,
+                kv_indptr,
+                kv_indices,
+                kv_last_page_lens,
+                sm_scale,
+                kv_lora_rank,
+                qk_rope_head_dim,
+                dtype=out_dtype,
+                work_meta_data=work_meta_data,
+                work_info_set=work_info_set,
+                work_indptr=work_indptr,
+                reduce_indptr=reduce_indptr,
+                reduce_final_map=reduce_final_map,
+                reduce_partial_map=reduce_partial_map,
+                max_seqlen_q=max_seqlen_qo,
+                is_causal=causal,
+                q_scale=q_scale,
+                kv_scale=kv_scale,
+                fast_mode=fast_mode,
+                intra_batch_mode=intra_batch_mode,
+                return_partial_mask=True,
             )
 
-            split_err = checkAllclose(
+            assertAllclose(
                 split_out_ref,
                 out_asm,
+                rtol=3e-2,
+                atol=3e-2,
+                tol_err_ratio=0.01,
+                catastrophic_check=True,
                 msg=f"mla_decode-absorb_fp8    [golden fp8 split_out_ref vs aiter_asm]: {us_asm_decode:>8.2f} us......",
             )
-            # Enforce the gfx942 QH64 regression; retain warning-only checks for
-            # unrelated shapes with pre-existing short-context FP8 mismatches.
-            if nhead == 64 and get_gfx() == "gfx942":
-                assert split_err < 0.05
+            cal_diff(split_out_ref, out_asm, "split_out", True)
 
             if partial_out_ref.shape[0] > 0:
-                partial_err = checkAllclose(
+                partial_act = attn_logits[: partial_out_ref.shape[0]].flatten(0, 1)
+                assertAllclose(
                     partial_out_ref,
-                    attn_logits[: partial_out_ref.shape[0]].flatten(0, 1),
+                    partial_act,
+                    rtol=3e-2,
+                    atol=3e-2,
+                    tol_err_ratio=0.01,
+                    catastrophic_check=True,
+                    mask=partial_mask[:, None, None],
                     msg=f"mla_decode-absorb_fp8    [partial_out_ref vs attn_logits]: {us_asm_decode:>8.2f} us......",
                 )
-                if nhead == 64 and get_gfx() == "gfx942":
-                    assert partial_err < 0.05
+                cal_diff(
+                    partial_out_ref,
+                    partial_act,
+                    "partial_out",
+                    True,
+                    mask=partial_mask,
+                )
 
         cal_diff(out_ref_fp8, out_asm, "out", True)
         return err, us_asm_decode
@@ -1880,7 +2011,7 @@ def test_mla_v1_0_kv_tail():
     # row, so 17-20 keys end in one split at granularity 16; gfx950 plans
     # seqlen // 196 splits, so 513-516 keys do at granularity 256. 16 and 512 keep
     # their split count and are the controls.
-    gfx = get_gfx()
+    gfx = get_gfx_runtime()
     if gfx == "gfx942":
         kv_granularity, ctx_lens = 16, [16, 17, 18, 19, 20]
     elif gfx == "gfx950":
@@ -1934,7 +2065,7 @@ def test_mla_xcd_wave_cap():
     # the re-cut fills: the planner gives an empty batch one group, and the
     # wave has room for both, so an empty batch must not push the plan past
     # its wave.
-    if get_gfx() != "gfx950":
+    if get_gfx_runtime() != "gfx950":
         return
     torch.manual_seed(0)
     nhead, qlen, ctx_len, batch_size = 128, 2, 8192, 11
@@ -2169,9 +2300,11 @@ def _make_case(
     cache = torch.ones(
         (num_pages, page_size, 1, _HEAD_DIM), device="cuda", dtype=torch.float32
     )
-    cache[..., _KV_LORA_RANK:] = _LONG_TAIL_SCORE[get_gfx()] if long_tail else 0.0
     if long_tail:
+        cache[..., _KV_LORA_RANK:] = _LONG_TAIL_SCORE[get_gfx_runtime()]
         cache[0, 0, ..., _KV_LORA_RANK:] = 0.0
+    else:
+        cache[..., _KV_LORA_RANK:] = 0.0
     qo_indptr = torch.tensor([0, q_len], device="cuda", dtype=torch.int32)
     kv_indptr = torch.tensor([0, num_pages], device="cuda", dtype=torch.int32)
     kv_indices = torch.arange(num_pages, device="cuda", dtype=torch.int32)
@@ -2191,6 +2324,7 @@ def _make_case(
 def _reference(query, cache, *, cp_world_size=1):
     query = query.float()
     cache = cache.flatten(0, 1).float()  # pages -> tokens
+    fp8_p_scale = _FP8_P_SCALE[get_gfx_runtime()]
     outputs = [[], [], []]
     rank_lses = []
     for rank in range(cp_world_size):
@@ -2201,7 +2335,7 @@ def _reference(query, cache, *, cp_world_size=1):
             visible_tokens = (
                 cache.shape[0] - query.shape[0] + query_index - rank
             ) // cp_world_size + 1
-            for variant, p_scale in enumerate((None, 1.0, _FP8_P_SCALE[get_gfx()])):
+            for variant, p_scale in enumerate((None, 1.0, fp8_p_scale)):
                 output, lse = ref_masked_attention(
                     query[query_index : query_index + 1],
                     local_cache,
@@ -2316,7 +2450,7 @@ def test_mla_fp8_softmax_underflow(
     cp_world_size=1,
     page_size=_PAGE_SIZE,
 ):
-    gfx = get_gfx()
+    gfx = get_gfx_runtime()
     if gfx not in _FP8_P_SCALE:
         print(f"Skipping: requires gfx942 or gfx950, got {gfx}")
         return
@@ -2629,7 +2763,7 @@ def main():
     aiter.logger.info("_fold_seqlen_indptr cuda-graph capture: passed")
     test_mla_v1_0_kv_tail()
     aiter.logger.info("v1_0 KV tail end-to-end: passed")
-    if get_gfx() == "gfx950":
+    if get_gfx_runtime() == "gfx950":
         test_mla_xcd_wave_cap()
         aiter.logger.info("XCD wave cap re-cut on and off: passed")
         check_fp8_gqa16_multi_tile_batch(1)
