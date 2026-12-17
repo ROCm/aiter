@@ -249,6 +249,19 @@ KNOWN = (
         triage="legacy bug",
     ),
     Known(
+        "a per-token SiLU clamp the default whole graph cannot run (5.161)",
+        frozenset({"a8w8_ptok"}),
+        r"^ranking fp8_per_token\[flydsl_clamps_by_default\]: impl\.whole_graph: "
+        r"no default params",
+        _silu_clamp,
+        "the gfx942 FlyDSL whole graph legacy runs for a per-token SiLU clamp CK stage "
+        "1 cannot apply takes the token count's default config, unchecked: its kernels "
+        "tile model_dim by 256 (and the decode ones inter_dim by 64), and the backend "
+        "runs only the config's block size; elsewhere it raises at launch (a legacy "
+        "bug)",
+        triage="legacy bug",
+    ),
+    Known(
         "an MXFP4/MXFP8 clamp off the FlyDSL layouts (5.157)",
         frozenset({"a4w4", "a16w4", "a8w4", "mxfp8"}),
         r"^ranking (a4w4|a8w4|mxfp8|a16w4_swiglu|a8w4_swiglu)\[[^]]*\]: (flydsl\.gemm1, "

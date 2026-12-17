@@ -1952,6 +1952,12 @@ def test_a_gfx950_bf16_flydsl_row_runs_on_the_flydsl_segments():
         (64, {"doweight": True}, None),
         (64, {"opus_weights_shuffled": False}, None),
         (64, {"arch": "gfx950"}, None),
+        # Where the backend would refuse the call: a shape its config does not run,
+        # or a caller's block size other than the config's.
+        (64, {"model_dim": 2176}, None),
+        (512, {"model_dim": 2176}, None),
+        (64, {"block_size_M": 64}, None),
+        (64, {"block_size_M": 16}, "16_128_64_False:default:0"),
     ],
 )
 def test_a_per_token_clamp_ck_cannot_apply_runs_legacys_default_whole_graph(
@@ -1968,9 +1974,10 @@ def test_a_per_token_clamp_ck_cannot_apply_runs_legacys_default_whole_graph(
     change = dict(change)
     arch = change.pop("arch", "gfx942")
     inter_dim = change.pop("inter_dim", 192)
+    model_dim = change.pop("model_dim", 4096)
     doweight = change.pop("doweight", False)
     with arch_sim.simulated_arch(arch) as (gfx, cu_num):
-        args = (m, 4096, inter_dim, 64, 8, dtypes.bf16, dtypes.fp8, dtypes.fp8)
+        args = (m, model_dim, inter_dim, 64, 8, dtypes.bf16, dtypes.fp8, dtypes.fp8)
         args += (QuantType.per_Token, True, ActivationType.Silu, doweight, 0, 0)
         kwargs = {"is_shuffled": True, "swiglu_limit": 3.0, **change}
         p = MoeProblem.from_legacy_key(*args, **kwargs, arch=gfx, cu_num=cu_num)
@@ -2091,11 +2098,15 @@ def test_a_gfx942_fp8_swiglu_clamp_runs_on_the_whole_graph(monkeypatch, quant):
     path = {QuantType.per_1x128: a8w8_blockscale, QuantType.per_Tensor: a8w8_pt}
     fnuz = torch.float8_e4m3fnuz
 
-    def resolve(token, limit, model_dim=7168, doweight=False):
+    def resolve(token, limit, model_dim=7168, doweight=False, block_size_M=None):
         args = (token, model_dim, 256, 256, 8, dtypes.bf16, fnuz, fnuz, quant, True)
         args += (ActivationType.Swiglu, doweight, 0, 0)
         p = MoeProblem.from_legacy_key(
-            *args, arch=gfx, cu_num=cu_num, swiglu_limit=limit
+            *args,
+            arch=gfx,
+            cu_num=cu_num,
+            swiglu_limit=limit,
+            block_size_M=block_size_M,
         )
         return resolver.resolve(p, path.get(quant, a8w8_ptok).SEGMENTS)
 
@@ -2119,6 +2130,16 @@ def test_a_gfx942_fp8_swiglu_clamp_runs_on_the_whole_graph(monkeypatch, quant):
         res = resolve(64, 3.0, model_dim=2176)
         assert res.plan is None
         assert ": impl.whole_graph: no default params for " in res.declined
+        # The backend runs the caller's block size, which must be the config's, but
+        # for per_1x128, whose row block is internal to it.
+        res = resolve(64, 3.0, block_size_M=32)
+        if quant == QuantType.per_1x128:
+            assert res.plan.segments[0].params.kernel == prefill
+        else:
+            assert res.plan is None
+            assert ": impl.whole_graph: no default params for " in res.declined
+            res = resolve(64, 3.0, block_size_M=16)
+            assert [c.segment.name for c in res.plan.segments] == ["impl.whole_graph"]
 
 
 @pytest.mark.parametrize(

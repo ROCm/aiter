@@ -137,15 +137,24 @@ def _decode_cannot_run(shape) -> bool:
     return shape.m > 256 or shape.model_dim % 256 or shape.inter_dim % 64
 
 
-def _swiglu_config(p):
-    """The default config for `flydsl_applies_swiglu`: `fused_moe_gfx942.default_config`
-    (the prefill pipeline for per_1x128, whose decode and batch-1 kernels run no
-    Swiglu); None where it cannot run the shape."""
+def _default_config(p, prefill=False):
+    """`fused_moe_gfx942.default_config` for the call's token count (the prefill
+    pipeline at any with `prefill`); None where the backend would refuse the call: a
+    shape the config does not run, or a caller's `block_size_M` other than its BLOCK_M
+    (but for per_1x128, whose row block is internal to the backend)."""
     from aiter.ops.flydsl.fused_moe_gfx942 import Config, config_runs, default_config
 
     s = p.shape
-    config = default_config(s.m, prefill=p.quant_type == QuantType.per_1x128)
-    if not Config.from_string(config).use_prefill and _decode_cannot_run(s):
+    config = default_config(s.m, prefill=prefill)
+    parsed = Config.from_string(config)
+    if not parsed.use_prefill and _decode_cannot_run(s):
+        return None
+    block_size_M = p.extras.get("block_size_M")
+    if (
+        block_size_M is not None
+        and block_size_M != parsed.BLOCK_M
+        and p.quant_type != QuantType.per_1x128
+    ):
         return None
     args = (s.m, s.model_dim, s.inter_dim, s.experts, s.topk, p.quant_type)
     return config if config_runs(config, *args) else None
@@ -374,14 +383,15 @@ class WholeGraph(Segment):
     def default_params(self, p):
         """The FlyDSL whole graph of `fused_moe_gfx942.default_config` for the call's
         token count where legacy runs it (`flydsl_clamps_by_default`), or where it
-        applies a Swiglu clamp CK and ASM do not (`flydsl_applies_swiglu`, if it runs
-        the shape); None elsewhere."""
-        from aiter.ops.flydsl.fused_moe_gfx942 import Config, default_config
+        applies a Swiglu clamp CK and ASM do not (`flydsl_applies_swiglu`; the prefill
+        pipeline for per_1x128, whose decode and batch-1 kernels run no Swiglu), if the
+        backend runs the call (`_default_config`); None elsewhere."""
+        from aiter.ops.flydsl.fused_moe_gfx942 import Config
 
         if flydsl_clamps_by_default(p):
-            config = default_config(p.shape.m)
+            config = _default_config(p)
         elif flydsl_applies_swiglu(p):
-            config = _swiglu_config(p)
+            config = _default_config(p, prefill=p.quant_type == QuantType.per_1x128)
         else:
             config = None
         if config is None:
