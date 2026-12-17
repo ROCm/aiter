@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""gfx1250 BF16 H64/D512 long N8 sparse attention.
+"""gfx1250 BF16 H64/D512 small-batch long-context sparse attention.
 
-Use KV32, one wave per head group, eight KV splits, deferred scalar
-ID waits, loop-invariant Q fragments and a two-head FP32 merge.
-All 152 captured N8/P512/E128 shapes pass paired 17-round Gluon/OPUS
-acceptance; the public dispatcher limits the default scope.
+Use KV32/W1/S8 with Q LDS for N8, and KV64/W2/S128 with resident
+global Q for oversized N1/N2 capacities. Both paths retain FP32
+numerators, deferred scalar ID waits and two-head reductions.
+The public dispatcher bounds each default scope.
 """
 
 from functools import cache
@@ -60,16 +60,21 @@ def _wait_ids512(packed):
 
 @cache
 def build_wmma_sparse_mla(device, width, heads, waves, splits, kv_tile=32):
-    assert width == 512 and heads == 64 and waves == 1 and splits == 8 and kv_tile == 32
+    assert width == 512 and heads == 64
+    assert (waves, splits, kv_tile) in ((1, 8, 32), (2, 128, 64))
     pitch = width + 8
     tile_size = pitch * kv_tile
     query_base = tile_size * 2
-    elements = query_base + 16 * waves * pitch
+    elements = query_base + 16 * waves * pitch if kv_tile == 32 else query_base
+    levels = kv_tile.bit_length() - 2
     chunks = width // 16
     masks = kv_tile // 32
     score_blocks = kv_tile // 16
-    from aiter.ops.flydsl.kernels.sparse_mla_merge import build_aligned
-    merge = build_aligned(width, heads, splits, groups=2)
+    from aiter.ops.flydsl.kernels.sparse_mla_merge import build_aligned, build_parallel
+    if kv_tile == 32:
+        merge = build_aligned(width, heads, splits, groups=2)
+    else:
+        merge = build_parallel(width, heads, splits, 256, 2, 2)
 
     @fx.struct
     class Scratch:
@@ -128,17 +133,21 @@ def build_wmma_sparse_mla(device, width, heads, waves, splits, kv_tile=32):
         tile = shared.values.peek().view(fx.make_layout(elements, 1))
         atom = fx.make_mma_atom(fx.rocdl.WMMA(16, 16, 32, fx.BFloat16, fx.Float32))
         base = (token * heads + head) * width + half * 8
-        # Q is contiguous. Stage it coalesced, then preload the WMMA fragments.
-        for item in range_constexpr(16 * waves * width // (32 * waves * 8)):
-            offset = (item * (32 * waves) + thread) * 8
-            target = (token * heads + fx.block_idx.y * (16 * waves)) * width + offset
-            value = fx.add_offset(fx.get_iter(query), target).load(T.vec(8, T.bf16))
-            padded_offset = (offset // width) * pitch + offset % width
-            fx.add_offset(fx.get_iter(tile), query_base + padded_offset).store(value)
-        fx.gpu.barrier()
-        local_head = (thread // 32) * 16 + lane % 16
-        query_fragments = [_pair(tile, query_base + local_head * pitch + half * 8 + step * 32)
-                           for step in range_constexpr(16)]
+        if fx.const_expr(kv_tile == 32):
+            # Q is contiguous. Stage it coalesced, then preload the WMMA fragments.
+            for item in range_constexpr(16 * waves * width // (32 * waves * 8)):
+                offset = (item * (32 * waves) + thread) * 8
+                target = (token * heads + fx.block_idx.y * (16 * waves)) * width + offset
+                value = fx.add_offset(fx.get_iter(query), target).load(T.vec(8, T.bf16))
+                padded_offset = (offset // width) * pitch + offset % width
+                fx.add_offset(fx.get_iter(tile), query_base + padded_offset).store(value)
+            fx.gpu.barrier()
+            local_head = (thread // 32) * 16 + lane % 16
+            query_fragments = [_pair(tile, query_base + local_head * pitch + half * 8 + step * 32)
+                               for step in range_constexpr(16)]
+        else:
+            local_head = (thread // 32) * 16 + lane % 16
+            query_fragments = [_pair(query, base + step * 32) for step in range_constexpr(width // 32)]
         results = [fx.Vector.filled(8, 0.0, fx.Float32).ir_value() for chunk in range_constexpr(chunks)]
         initial = (split == 0).select(fx.Float32(1.0), fx.Float32(0.0))
         log2e = fx.Float32(1.4426950408889634)
@@ -205,9 +214,9 @@ def build_wmma_sparse_mla(device, width, heads, waves, splits, kv_tile=32):
                 logits = [fx.Vector(scores[block].load())[item]
                           for block in range_constexpr(score_blocks) for item in range_constexpr(8)]
                 maxima = logits
-                for level in range_constexpr(4):
+                for level in range_constexpr(levels):
                     maxima = [fx.maxnumf(maxima[2 * item], maxima[2 * item + 1])
-                              for item in range_constexpr(16 >> (level + 1))]
+                              for item in range_constexpr((kv_tile // 2) >> (level + 1))]
                 peak = fx.maxnumf(previous, maxima[0])
                 peak = fx.maxnumf(peak, peak.shuffle_xor(16, 32))
                 # Keep a bounded reference exponent; only large increases rescale FP32 O.
@@ -222,9 +231,9 @@ def build_wmma_sparse_mla(device, width, heads, waves, splits, kv_tile=32):
                     fp32_weights.append(weight)
                     probabilities.append(weight.to(fx.BFloat16))
                 sums = fp32_weights
-                for level in range_constexpr(4):
+                for level in range_constexpr(levels):
                     sums = [sums[2 * item] + sums[2 * item + 1]
-                            for item in range_constexpr(16 >> (level + 1))]
+                            for item in range_constexpr((kv_tile // 2) >> (level + 1))]
                 total = sums[0]
                 total = total + total.shuffle_xor(16, 32) + factor * fx.Float32(state[chunks + 1])
                 weight_tiles = [_registers(fx.Vector.from_elements(probabilities[phase * 16:(phase + 1) * 16], fx.BFloat16), 16, fx.BFloat16)

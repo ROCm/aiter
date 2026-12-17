@@ -30,7 +30,7 @@ def _load(buffer, offset, vector):
 
 @cache
 def build_parallel(width, heads, splits, threads, groups, chains):
-    assert width == 512 and heads % groups == 0 and 1 < splits <= 32
+    assert width == 512 and heads % groups == 0 and 1 < splits <= 128
     per_head = threads // groups
     vector = width // per_head
     assert vector in (2, 4, 8, 16) and per_head % 32 == 0
@@ -46,25 +46,55 @@ def build_parallel(width, heads, splits, threads, groups, chains):
         lane = thread % 32
         head = fx.block_idx.y * groups + thread // per_head
         column = (thread % per_head) * vector
-        safe_split = (lane < splits).select(lane, fx.Int32(0))
-        part_base = (token * heads + head) * splits * stride
-        pair = _load(stats_buffer, part_base + safe_split * stride + width, 2)
-        local_peak = (lane < splits).select(pair[0], fx.Float32(float("-inf")))
-        local_total = (lane < splits).select(pair[1], fx.Float32(0.0))
-        maximum = local_peak
-        for offset in (16, 8, 4, 2, 1):
-            maximum = fx.maxnumf(maximum, maximum.shuffle_xor(offset, 32))
-        exponent = (local_peak - maximum) * fx.Float32(1.4426950408889634)
-        weight = fx.Float32(fx.rocdl.exp2(T.f32, exponent.ir_value()))
-        weight = (lane < splits).select(weight, fx.Float32(0.0))
-        denominator = weight * local_total
-        for offset in (16, 8, 4, 2, 1):
-            denominator = denominator + denominator.shuffle_xor(offset, 32)
-        inverse = fx.Float32(fx.rocdl.rcp(T.f32, denominator.ir_value()))
-        weight = weight * inverse
+        if fx.const_expr(splits <= 32):
+            safe_split = (lane < splits).select(lane, fx.Int32(0))
+            part_base = (token * heads + head) * splits * stride
+            pair = _load(stats_buffer, part_base + safe_split * stride + width, 2)
+            local_peak = (lane < splits).select(pair[0], fx.Float32(float("-inf")))
+            local_total = (lane < splits).select(pair[1], fx.Float32(0.0))
+            maximum = local_peak
+            for offset in (16, 8, 4, 2, 1):
+                maximum = fx.maxnumf(maximum, maximum.shuffle_xor(offset, 32))
+            exponent = (local_peak - maximum) * fx.Float32(1.4426950408889634)
+            weight = fx.Float32(fx.rocdl.exp2(T.f32, exponent.ir_value()))
+            weight = (lane < splits).select(weight, fx.Float32(0.0))
+            denominator = weight * local_total
+            for offset in (16, 8, 4, 2, 1):
+                denominator = denominator + denominator.shuffle_xor(offset, 32)
+            inverse = fx.Float32(fx.rocdl.rcp(T.f32, denominator.ir_value()))
+            weight = weight * inverse
+        else:
+            part_base = (token * heads + head) * splits * stride
+            local_peaks = []
+            local_totals = []
+            for group in fx.range_constexpr((splits + 31) // 32):
+                split = lane + group * 32
+                safe_split = (split < splits).select(split, fx.Int32(0))
+                pair = _load(stats_buffer, part_base + safe_split * stride + width, 2)
+                local_peaks.append((split < splits).select(pair[0], fx.Float32(float("-inf"))))
+                local_totals.append((split < splits).select(pair[1], fx.Float32(0.0)))
+            maximum = _tree(local_peaks, maximum=True)
+            for offset in (16, 8, 4, 2, 1):
+                maximum = fx.maxnumf(maximum, maximum.shuffle_xor(offset, 32))
+            weights = []
+            denominators = []
+            for group in fx.range_constexpr((splits + 31) // 32):
+                exponent = (local_peaks[group] - maximum) * fx.Float32(1.4426950408889634)
+                weight = fx.Float32(fx.rocdl.exp2(T.f32, exponent.ir_value()))
+                weight = (lane + group * 32 < splits).select(weight, fx.Float32(0.0))
+                weights.append(weight)
+                denominators.append(weight * local_totals[group])
+            denominator = _tree(denominators)
+            for offset in (16, 8, 4, 2, 1):
+                denominator = denominator + denominator.shuffle_xor(offset, 32)
+            inverse = fx.Float32(fx.rocdl.rcp(T.f32, denominator.ir_value()))
+            weights = [weight * inverse for weight in weights]
         values = [fx.Vector.filled(vector, 0.0, fx.Float32) for item in fx.range_constexpr(chains)]
         for split in fx.range_constexpr(splits):
-            factor = fx.Float32(fx.gpu.shuffle_idx(weight, split, 32))
+            if fx.const_expr(splits <= 32):
+                factor = fx.Float32(fx.gpu.shuffle_idx(weight, split, 32))
+            else:
+                factor = fx.Float32(fx.gpu.shuffle_idx(weights[split // 32], split % 32, 32))
             part = _load(values_buffer, part_base + split * stride + column, vector)
             values[split % chains] = fx.fma(part, fx.Vector.filled(vector, factor, fx.Float32), values[split % chains])
         value = _tree(values).to(fx.BFloat16)
