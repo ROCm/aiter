@@ -764,27 +764,10 @@ def test_fmha_fwd_mxfp8_paged(
     }
 
 
-# varlen Q (cu_seqlens_q): "q_len:kv_len" per sequence; every sequence's Q is the
-# tail of its KV. Mixed chunk sizes like an ATOM chunked-prefill batch, a
-# zero-length sequence, a small-q batch that takes the 128-row tile, and a
-# uniform batch that must match the uniform-Q path bit for bit.
-PAGED_VARLEN_Q_CASES = [
-    # (nheads, nheads_k, window_left, sequences)
-    (128, 16, -1, "1000:3000 200:5000 0:800 700:2800"),
-    (128, 16, 2047, "1000:3000 200:5000 0:800 700:2800"),
-    (32, 4, -1, "4096:4160 2048:12000 1024:9000 256:30000 64:4000 1:1000"),
-    (32, 4, 2047, "4096:4160 2048:12000 1024:9000 256:30000 64:4000 1:1000"),
-    (32, 4, 299, "4096:4160 2048:12000 1024:9000 256:30000 64:4000 1:1000"),
-    (128, 16, -1, "100:2000 128:5000 64:700"),
-    (32, 4, -1, "1300:5000 1300:5000 1300:5000"),
-    (32, 4, 2047, "1300:5000 1300:5000 1300:5000"),
-    # Muse TP4: 18 tiles, unpaired SWA with a one-row tail.
-    (32, 4, 2047, "4353:5000"),
-    # Full causal mirror pairs: one complete round, no cached prefix.
-    (32, 4, -1, "4096:4096"),
-    # Partial round with an unpaired center tile, at the prefix limit.
-    (32, 4, -1, "3073:7169"),
-    (32, 4, -1, "3585:19969"),
+# Varlen Q: (nheads, nheads_k, window_left, "q_len:kv_len ...").
+# Each query sequence is the tail of its KV sequence.
+PAGED_VARLEN_Q_MIXED = "4096:4160 2048:12000 1024:9000 256:30000 64:4000 1:1000"
+PAGED_VARLEN_Q_REGRESSIONS = [
     # One full unpaired round followed by a two-tile suffix.
     (32, 4, -1, "2305:16385"),
     # Two 256-row tiles between the outer pairs, last row on a partial KV page.
@@ -802,6 +785,24 @@ PAGED_VARLEN_Q_CASES = [
     (32, 4, 0, "1:1 256:256 1000:1000 17:5017"),
     (32, 4, 1, "1000:1000 64:64 1300:5000"),
     (32, 4, 63, "1:1 2048:2048 513:100513"),
+]
+PAGED_VARLEN_Q_CASES = [
+    (128, 16, -1, "1000:3000 200:5000 0:800 700:2800"),
+    (128, 16, 2047, "1000:3000 200:5000 0:800 700:2800"),
+    (32, 4, -1, PAGED_VARLEN_Q_MIXED),
+    (32, 4, 2047, PAGED_VARLEN_Q_MIXED),
+    (32, 4, 299, PAGED_VARLEN_Q_MIXED),
+    (128, 16, -1, "100:2000 128:5000 64:700"),
+    (32, 4, -1, "1300:5000 1300:5000 1300:5000"),
+    (32, 4, 2047, "1300:5000 1300:5000 1300:5000"),
+    # Muse TP4: 18 tiles, unpaired SWA with a one-row tail.
+    (32, 4, 2047, "4353:5000"),
+    # Full causal mirror pairs: one complete round, no cached prefix.
+    (32, 4, -1, "4096:4096"),
+    # Partial round with an unpaired center tile, at the prefix limit.
+    (32, 4, -1, "3073:7169"),
+    (32, 4, -1, "3585:19969"),
+    *PAGED_VARLEN_Q_REGRESSIONS,
 ]
 
 
@@ -1229,46 +1230,57 @@ def test_fmha_fwd_mxfp8_paged_rejects_invalid_args():
             call_s(split_kv, ws)
 
 
-@_requires_gfx1250
-def test_paged_independent_band_rescale():
-    # On 256 CUs the first TQ256 tile sees 64768 keys. After 64 warmup
-    # blocks and before its 640-key tail, hit both ends of the interior.
-    sq, sk = 1025, 65537
-    peak_logit, peak_value = 14.0, 1.0 / 32
-    peaks = torch.tensor([64, 65, 499, 500]) * PAGED_KV_BLOCK
-    rows = torch.arange(sq)
-    # A record in one 16-row band must not rescale its neighbours.
-    active = (rows[:, None] // 16) % 4 == torch.arange(32) % 4
-    q = torch.zeros((sq, 32, 64))
-    q[:, :, 0] = active
-    k = torch.zeros((sk, 4, 64))
-    k[peaks, torch.arange(4), 0] = peak_logit / PAGED_SOFTMAX_SCALE
-    slots = torch.arange(sk)
-    v = (slots[:, None] < peaks).float()
-    v[peaks, torch.arange(4)] = peak_value
-    pages = -(-sk // PAGE)
-    cache = pa_decode_bf16_kv_cache(pages, 4, device="cuda", fill=0x7F)
-    pa_decode_bf16_write_kv(k, v.unsqueeze(-1).expand(-1, -1, 64), cache, slots)
-    out, lse = aiter.fmha_fwd_mxfp8_asm(
-        q.to(dtypes.fp8),
-        cache[:, 0],
-        cache[:, 1],
+def _run_single_packed(q, kv_cache, block_table, seqlen_k, window_left=-1):
+    return aiter.fmha_fwd_mxfp8_asm(
+        q,
+        kv_cache[:, 0],
+        kv_cache[:, 1],
         1.0,
         1.0,
         1.0,
         PAGED_SOFTMAX_SCALE,
         is_causal=True,
         return_lse=True,
-        block_table=torch.arange(pages, dtype=torch.int32)[None, :],
-        seqlen_k=sk,
-        cu_seqlens_q=torch.tensor([0, sq], dtype=torch.int32),
-        max_seqlen_q=sq,
+        block_table=block_table,
+        seqlen_k=seqlen_k,
+        cu_seqlens_q=torch.tensor([0, q.shape[0]], dtype=torch.int32),
+        max_seqlen_q=q.shape[0],
+        window_left=window_left,
     )
+
+
+@_requires_gfx1250
+def test_paged_independent_band_rescale():
+    # On 256 CUs the first TQ256 tile sees 64768 keys. After 64 warmup
+    # blocks and before its 640-key tail, hit both ends of the interior.
+    sq, sk = 1025, 65537
+    nheads, nheads_k = 32, 4
+    peak_logit, peak_value = 14.0, 1.0 / 32
+    peaks = torch.tensor([64, 65, 499, 500]) * PAGED_KV_BLOCK
+    rows = torch.arange(sq)
+    # A record in one 16-row band must not rescale its neighbours.
+    active = (rows[:, None] // 16) % 4 == torch.arange(nheads) % 4
+    q = torch.zeros((sq, nheads, 64))
+    q[:, :, 0] = active
+    kv_heads = torch.arange(nheads_k)
+    k = torch.zeros((sk, nheads_k, 64))
+    k[peaks, kv_heads, 0] = peak_logit / PAGED_SOFTMAX_SCALE
+    slots = torch.arange(sk)
+    v = (slots[:, None] < peaks).float()
+    v[peaks, kv_heads] = peak_value
+
+    pages = -(-sk // PAGE)
+    cache = pa_decode_bf16_kv_cache(pages, nheads_k, device="cuda", fill=0x7F)
+    pa_decode_bf16_write_kv(k, v.unsqueeze(-1).expand_as(k), cache, slots)
+    table = torch.arange(pages, dtype=torch.int32)[None, :]
+    out, lse = _run_single_packed(q.to(dtypes.fp8), cache, table, sk)
+
     # Rescale the preceding ones, but not the peak itself. Both have P8
     # exactly 256 in their own blocks; all subsequent values are zero.
     weight = 1.0 + active.float() * math.expm1(peak_logit)
     den = sk - sq + rows[:, None] + weight
-    ref = (peaks.repeat_interleave(8) + peak_value * weight) / den
+    prefix = peaks.repeat_interleave(nheads // nheads_k)
+    ref = (prefix + peak_value * weight) / den
     torch.testing.assert_close(
         out.float(), ref.unsqueeze(-1).expand_as(out), atol=0, rtol=PAGED_O_RTOL
     )
@@ -1285,20 +1297,7 @@ def test_paged_high_offset_window():
     q = torch.zeros((sq, 32, 64), dtype=dtypes.fp8)
     kv = pa_decode_bf16_kv_cache(1, 4, device="cuda", fill=0)
     table = torch.zeros((1, -(-sk // PAGE)), dtype=torch.int32)
-    out, lse = aiter.fmha_fwd_mxfp8_asm(
-        q,
-        kv[:, 0],
-        kv[:, 1],
-        1.0,
-        1.0,
-        1.0,
-        is_causal=True,
-        block_table=table,
-        seqlen_k=sk,
-        cu_seqlens_q=torch.tensor([0, sq], dtype=torch.int32),
-        max_seqlen_q=sq,
-        window_left=window - 1,
-    )
+    out, lse = _run_single_packed(q, kv, table, sk, window_left=window - 1)
     assert torch.count_nonzero(out) == 0
     torch.testing.assert_close(
         lse,
@@ -1321,7 +1320,10 @@ PAGED_CI_CASES = [
     *PAGED_SPLIT_KV_CASES[-4:],
     *PAGED_SHORT_ROW_CASES,
 ]
-PAGED_VARLEN_Q_CI_CASES = [PAGED_VARLEN_Q_CASES[2], *PAGED_VARLEN_Q_CASES[-11:]]
+PAGED_VARLEN_Q_CI_CASES = [
+    (32, 4, -1, PAGED_VARLEN_Q_MIXED),
+    *PAGED_VARLEN_Q_REGRESSIONS,
+]
 
 
 @_requires_gfx1250
