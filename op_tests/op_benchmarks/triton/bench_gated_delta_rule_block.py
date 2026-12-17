@@ -5,11 +5,12 @@
 
 Times wall / device (K1..K6) / launch-only / host gap for flydsl vs hip (optional
 triton). Shapes are built from ``--model`` + ``--tp`` + ``--t`` + ``--n`` for
-Qwen3.5-35B (Hv=32) and Qwen3.5-397B (Hv=64) only.
+Qwen3.5-35B (Hv=32), Qwen3.5-397B (Hv=64) and Qwen3.8 (Hv=48), all with Hk=16.
 
 Example::
 
     python bench_gated_delta_rule_block.py --model 35b --tp 1 --t 8192 --n 1
+    python bench_gated_delta_rule_block.py --model 38 --tp 2 --t 12000 --n 1
     python bench_gated_delta_rule_block.py --model 397b --tp 4 --t 8192 --n 8 \\
         --snapshot-dtype bf16 fp32
 """
@@ -44,6 +45,7 @@ _K5_TEST_PATH = (
 MODELS = {
     "35b": {"label": "Qwen3.5-35B", "Hv": 32},
     "397b": {"label": "Qwen3.5-397B", "Hv": 64},
+    "38": {"label": "Qwen3.8", "Hv": 48},
 }
 
 STAGE_RULES = [
@@ -478,7 +480,7 @@ def main() -> None:
         "--model",
         default="35b",
         choices=sorted(MODELS),
-        help="Qwen3.5-35B (Hv=32) or Qwen3.5-397B (Hv=64).",
+        help="Qwen3.5-35B (Hv=32), Qwen3.5-397B (Hv=64) or Qwen3.8 (Hv=48).",
     )
 
     parser.add_argument(
