@@ -24,6 +24,12 @@ from aiter import (
     mxfp4_moe_sort_fwd,
 )
 from aiter import get_hip_quant as get_quant
+from aiter.aot.flydsl.call_warm_up import (
+    MOE_REPLAY,
+    ORDINARY_STAGE2,
+    nested_frame_needed,
+    replayed_entry,
+)
 from aiter.fhmoe_contract import (  # noqa: F401
     FHMOE_BUFFER_MAX_BYTES,
     fhmoe_reduce_output_nbytes,
@@ -349,6 +355,13 @@ def get_topk_valid_mask(
     return expert_mask[topk_ids]
 
 
+@replayed_entry(
+    "fused_moe",
+    tokens=("hidden_states", "topk_weight", "topk_ids"),
+    maybe_tokens=("output", "a1_scale", "a2_scale"),
+    opaque_when_set=("stage2_scatter",),
+    **MOE_REPLAY,
+)
 @drop_presort_after
 def fused_moe(
     hidden_states,
@@ -877,6 +890,17 @@ def _can_use_bf16_g1u1_small_m_direct(
 # Version 3: adds the post_gemm2_rms_* arguments; a v2 provider would skip
 # the post-GEMM2 RMSNorm, so v2 is not superseded either.
 @torch_compile_guard(gen_fake=fused_moe_fake, direct_eager=True)
+# The entry of this op's real execution: under torch.compile it is all of a
+# fused_moe call that runs (the public wrapper is traced away), and a caller
+# of the op itself has no other. Inside the fused_moe entry it notes nothing.
+@replayed_entry(
+    "fused_moe_op",
+    tokens=("hidden_states", "topk_weight", "topk_ids"),
+    maybe_tokens=("output", "a1_scale", "a2_scale"),
+    opaque_when_set=("ep_source_token_map",),
+    outermost=True,
+    **MOE_REPLAY,
+)
 @_route(op="fused_moe", version=3)
 def fused_moe_(
     hidden_states: torch.Tensor,
@@ -1011,7 +1035,15 @@ def fused_moe_(
             source_token_map=ep_source_token_map,
             combine_quant_bits=int(ep_combine_quant),
         )
-    return _fused_moe_impl(
+    # Inside fused_moe or fused_moe_op (or with the warm-up off) the entry
+    # wrapper is skipped.
+    # getattr: a test may monkeypatch _fused_moe_impl with a plain function.
+    impl = (
+        _fused_moe_impl
+        if nested_frame_needed()
+        else getattr(_fused_moe_impl, "__wrapped__", _fused_moe_impl)
+    )
+    return impl(
         hidden_states=hidden_states,
         w1=w1,
         w2=w2,
@@ -1079,6 +1111,20 @@ def _warn_flydsl_blockscale_fallback(reason: str) -> None:
 # rest in its segments (`execute`, `check_call`). Mirror changes there or coordinate
 # with the moev2 owners (@qli88), then run the tests/moe_dispatch checks in
 # aiter/moev2/README.md.
+@replayed_entry(
+    "fused_moe_impl",
+    tokens=("hidden_states", "topk_weight", "topk_ids"),
+    maybe_tokens=("output", "a1_scale", "a2_scale"),
+    opaque_when_set=("stage2_scatter",),
+    # Its one caller, fused_moe_prepare_stage2, captures stage 2 instead of
+    # running it, and the caller runs it later through fused_moe_run_stage2,
+    # outside this entry: the replay runs the ordinary stage 2 in its place,
+    # which builds the sorting, stage 1 and the default stage 2. The per-slot
+    # and replaced-operand stage 2 variants are not warmed up.
+    stand_ins=(("_stage2_override", ORDINARY_STAGE2),),
+    scaled=(("_config_shape", 0),),  # (topk * M, 1)
+    **MOE_REPLAY,
+)
 def _fused_moe_impl(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -2372,6 +2418,12 @@ def fused_moe_router_supported(
     )
 
 
+@replayed_entry(
+    "fused_moe_router",
+    tokens=("hidden_states", "gating_output"),
+    maybe_tokens=("a1_scale", "a2_scale"),
+    **MOE_REPLAY,
+)
 def fused_moe_router(
     hidden_states: torch.Tensor,
     gating_output: torch.Tensor,  # [M, global_expert] router logits

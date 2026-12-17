@@ -67,6 +67,11 @@ class GpuRuntimeReached(RuntimeError):
     """Host code under :func:`dry_run` reached the GPU runtime."""
 
 
+class OtherBackend(RuntimeError):
+    """Host code under :func:`dry_run` reached Triton's driver, which the dry
+    run does not carry out (a launch, unless ``skip_triton``)."""
+
+
 def _forbid(*_args, **_kwargs):
     raise GpuRuntimeReached("FlyDSL AOT dry run reached the GPU runtime")
 
@@ -92,7 +97,7 @@ class _TritonDriver:
         return 0
 
     def __getattr__(self, name):
-        raise RuntimeError(f"Triton {name} is outside the FlyDSL AOT dry run")
+        raise OtherBackend(f"Triton {name} is outside the FlyDSL AOT dry run")
 
 
 def _triton_driver_patches(arch: str) -> list:
@@ -101,6 +106,25 @@ def _triton_driver_patches(arch: str) -> list:
     except ImportError:
         return []
     return [(driver, "_active", _TritonDriver(arch))]
+
+
+def _skip_triton_launch(*_args, **_kwargs):
+    return None
+
+
+def _triton_launch_patches() -> list:
+    """A Triton launch (``kernel[grid](...)``, autotuned or not) does nothing:
+    its outputs are FakeTensors whose shapes the caller made, and the FlyDSL
+    launches after it in the same call are still reached."""
+    try:
+        from triton.runtime.autotuner import Autotuner
+        from triton.runtime.jit import JITFunction
+    except ImportError:
+        return []
+    return [
+        (JITFunction, "run", _skip_triton_launch),
+        (Autotuner, "run", _skip_triton_launch),
+    ]
 
 
 def _raw_stream_patches() -> list:
@@ -207,6 +231,7 @@ def dry_run(
     name: str | None = None,
     *,
     python_ops: bool = False,
+    skip_triton: bool = False,
     num_xcds: int | None = None,
 ) -> Iterator[None]:
     """Make the current process look like an ``arch`` GPU with ``cu_num`` CUs
@@ -215,7 +240,10 @@ def dry_run(
     ``name`` is the device name host code reads, e.g. to pick a per-GPU-model
     tuning table; it defaults to ``arch``. With ``python_ops``, aiter's
     registered ops that have a Python body run it instead of their fake, so a
-    replay can enter at a public op (e.g. ``gemm_a8w8_bpreshuffle``)."""
+    replay can enter at a public op (e.g. ``gemm_a8w8_bpreshuffle``). With
+    ``skip_triton``, Triton launches do nothing instead of raising
+    :class:`OtherBackend`, so a call that runs a Triton op before its FlyDSL
+    kernels reaches them."""
     import torch
     from flydsl.compiler.jit_executor import CompiledArtifact
     from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
@@ -379,6 +407,7 @@ def dry_run(
             (jit_core, "_needs_arch_rebuild", lambda _md_name: False),
             *_raw_stream_patches(),
             *_triton_driver_patches(arch),
+            *(_triton_launch_patches() if skip_triton else ()),
         ):
             stack.enter_context(mock.patch.object(owner, attribute, value))
         for module in _torch_guard_modules():

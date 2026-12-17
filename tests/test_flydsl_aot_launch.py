@@ -110,7 +110,7 @@ def test_specialization_key_the_cache_cannot_key_runs_the_jit(monkeypatch):
     # The real launch, as far as the disk key: nothing is built or loaded.
     resolved = []
 
-    def resolve(self, key, make_exe, args):
+    def resolve(self, key, make_exe, args, known=None):
         self._disk_key(key, args)
         resolved.append(key)
         return lambda *a: None
@@ -140,7 +140,7 @@ def test_binding_keeps_the_loaded_kernel_until_the_cache_is_invalidated(monkeypa
 
     ran, resolved = [], []
 
-    def resolve(self, key, make_exe, args):
+    def resolve(self, key, make_exe, args, known=None):
         resolved.append(key)
         return lambda *a: ran.append((key, a))
 
@@ -401,7 +401,7 @@ def test_compile_hook_that_only_identifies_kernels_is_not_a_verify_failure(
         made.append(1)
         return _Launcher()
 
-    def no_export(self, key, make_exe, args):
+    def no_export(self, key, make_exe, args, known=None):
         raise aot_cache._NoExport("flyc.compile returned no function to export")
 
     # An AOT replay that only identifies kernels stops flyc.compile: nothing
@@ -410,13 +410,37 @@ def test_compile_hook_that_only_identifies_kernels_is_not_a_verify_failure(
     assert isinstance(cache._kernel(("k",), make_exe, ()), aot_cache._JitKernel)
     assert made == [1]
 
-    def export_failed(self, key, make_exe, args):
+    def export_failed(self, key, make_exe, args, known=None):
         raise RuntimeError("export failed")
 
     # A real export failure still fails under verify.
     monkeypatch.setattr(aot_cache.FlyDSLAotCache, "_resolve", export_failed)
     with pytest.raises(RuntimeError, match="export failed"):
         cache._kernel(("k",), make_exe, ())
+
+
+def test_an_export_failure_fails_a_warm_up_replay_and_not_a_launch(monkeypatch):
+    """A prebuild under ENTRIES_ONLY (a warm-up's replay) raises it: the job
+    fails. Elsewhere it takes the JIT path."""
+    from aiter.aot.flydsl import aot_cache
+
+    monkeypatch.setattr(aot_cache, "_MODE", "1")
+    monkeypatch.setattr(aot_cache, "_load_module", object())
+    cache = aot_cache.FlyDSLAotCache("test_export_failure")
+
+    def export_failed(self, key, make_exe, args, known=None):
+        raise RuntimeError("export failed")
+
+    monkeypatch.setattr(aot_cache.FlyDSLAotCache, "_resolve", export_failed)
+    monkeypatch.setattr(aot_cache, "_prebuilding", lambda: True)
+    assert isinstance(cache._kernel(("k",), _Launcher, ()), aot_cache._JitKernel)
+    monkeypatch.setenv(aot_cache.ENTRIES_ONLY_ENV, "1")
+    monkeypatch.setattr(aot_cache, "export_failures", [])
+    with pytest.raises(RuntimeError, match="export failed"):
+        cache._kernel(("k",), _Launcher, ())
+    assert len(aot_cache.export_failures) == 1  # for a host try/except
+    monkeypatch.setattr(aot_cache, "_prebuilding", lambda: False)
+    assert isinstance(cache._kernel(("k",), _Launcher, ()), aot_cache._JitKernel)
 
 
 class _FakeCompiled:
@@ -523,13 +547,34 @@ def test_a_launch_that_misses_looks_again_after_its_cache_s_warm_up(
         return True
 
     monkeypatch.setattr(aot_warm_up, "warm_up_module", replay)
-    cache._resolve(("k",), _make_exe, ())
+    # (The warm-up runs in _load, before the cache's lock.)
+    cache._load(("k",), _make_exe, ())
     # The prebuild inside did not warm up again, and the launch built nothing.
     assert asked == ["a_module"] and cache._builds == 1
     assert len(list(tmp_path.glob("*.o"))) == 1
     # A key the replay does not cover is built at its launch, without another.
-    cache._resolve(("other",), _make_exe, ())
+    cache._load(("other",), _make_exe, ())
     assert asked == ["a_module"] and cache._builds == 2
+
+
+def test_a_first_launch_that_finds_its_entry_keys_it_once(monkeypatch, tmp_path):
+    """The lookup before the warm-up hands what it found to the load."""
+    from aiter.aot.flydsl import aot_cache
+
+    cache = _runtime_cache(monkeypatch, tmp_path, "test_keyed_once")
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    cache._resolve(("k",), _make_exe, ())  # a prebuild
+    monkeypatch.delenv("COMPILE_ONLY")
+    keyed, found = [], []
+    disk_key, find = aot_cache.FlyDSLAotCache._disk_key, cache._find
+    monkeypatch.setattr(
+        aot_cache.FlyDSLAotCache,
+        "_disk_key",
+        lambda self, key, args: (keyed.append(key), disk_key(self, key, args))[1],
+    )
+    monkeypatch.setattr(cache, "_find", lambda *a: (found.append(a[1]), find(*a))[1])
+    cache._load(("k",), _make_exe, ())
+    assert keyed == [("k",)] and len(found) == 1 and cache._builds == 1
 
 
 def test_launch_without_an_entry_builds_it_unless_a_source_changed(
@@ -1999,3 +2044,17 @@ if __name__ == "__main__":
         child_a6w6()
     else:
         child_gdn_h_and_pa_plan()
+
+
+def test_build_only_reports_the_entries_then_on_disk(monkeypatch, tmp_path):
+    from aiter.aot.flydsl import aot_cache
+
+    cache = _runtime_cache(monkeypatch, tmp_path, "test_build_only")
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    monkeypatch.setenv(aot_cache.ENTRIES_ONLY_ENV, "1")
+    entry = cache._disk_key(("k",), ())
+    with aot_cache.build_only({(cache.name, entry)}) as on_disk:
+        cache._prebuild(("other",), _make_exe, ())  # only named
+        cache._prebuild(("k",), _make_exe, ())
+    assert on_disk == {(cache.name, entry)}
+    assert len(list(tmp_path.glob("*.o"))) == 1
