@@ -222,7 +222,7 @@ def _worker(rank, world, init_method, hidden=H):
     # Counter wrap: the prefill kernel's call counters (start / end flags, cpq epoch) and its grid-barrier generation
     # are preset just below the i32 wrap, and tmp is poisoned before every call. A wait that missed the wrap would
     # pass at once and read the poisoned tmp, so each call across the wrap must still match the reference.
-    pf = ca._fly_attn_res_pf.get(H) if hasattr(ca, "_fly_attn_res_pf") else None
+    pf = ca._fly_attn_res._prefill.get(H) if ca._fly_attn_res is not None else None
     if pf is not None:
         from aiter.ops.flydsl.kernels.comm.fused_attn_res_layout import (
             CHE_OFF,
@@ -271,6 +271,47 @@ def _worker(rank, world, init_method, hidden=H):
             e_out = (got[0].double() - ref_out).abs().max().item()
             exact = torch.equal(got[1], ref_prefix)
             rows.append((tag, e_out, exact, e_out <= TOL and exact))
+    # A failure on one rank only (rank 1): a compile that fails, then an IPC allocation that fails. Every rank
+    # must decline the width (None from then on) instead of hanging in the kernel or in the buffer exchange.
+    if H == 7168 and world > 1:
+        from aiter.dist.device_communicators.flydsl_backends import (
+            FlyDSLAllReduceAttnRes,
+        )
+        from aiter.ops.flydsl import fused_ar_attn_res as dec_mod
+        from aiter.ops.flydsl.communication_ops_host_utils import IpcSymmetricHeap
+
+        def boom(*a, **k):
+            raise RuntimeError("injected failure on rank 1")
+
+        for what, owner, name in (
+            ("compile", dec_mod._FusedRows, "compile_only"),
+            ("IPC allocation", IpcSymmetricHeap, "create_tensor"),
+        ):
+            torch.cuda.synchronize()
+            dist.barrier(group=group)
+            backend = FlyDSLAllReduceAttnRes(group=group, device=dev)
+            orig = getattr(owner, name)
+            if rank == 1:
+                setattr(owner, name, boom)
+            try:
+                primed = backend.prime(H)
+            finally:
+                setattr(owner, name, orig)
+            m, nvb = 8, 8
+            inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
+            residual = torch.empty_like(inp)
+            bank = torch.empty(m, NB, H, dtype=torch.bfloat16, device=dev)
+            fresh(m, inp, residual, bank)
+            declined = not primed and not backend.ready(H)
+            backend.close()
+            rows.append(
+                (
+                    f"hidden={H} {what} failure on rank 1: every rank declines",
+                    0.0,
+                    True,
+                    declined,
+                )
+            )
     # Under CUDA graph capture the policy keeps the separate path from 9 to 2047 tokens (only GPU time counts there):
     # a decode batch of 64 requests captured into a graph gets None, while the same call eagerly fuses.
     m, nvb = 64, 8

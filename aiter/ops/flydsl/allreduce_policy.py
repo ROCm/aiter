@@ -1772,6 +1772,35 @@ def fused_attn_res_takes(
     return False
 
 
+def fused_attn_res_platform(*, arch: str, link: str, world_size: int) -> dict:
+    """Every width's AttnRes rules and prefill launch for one platform, ``{hidden: entry}``; empty without one.
+    What the ranks vote on before they build anything (``FlyDSLAllReduceAttnRes``)."""
+    return {
+        h: e
+        for (a, lk, w, h), e in _attn_res_table().items()
+        if (a, lk, w) == (arch, link, int(world_size))
+    }
+
+
+def fused_attn_res_max_tokens(
+    *, arch: str, link: str, world_size: int, hidden: int
+) -> int:
+    """The largest token count any rule of this width fuses, at either place and in either mode (0 without
+    rules): the prefill engine's buffers are sized from it."""
+    entry = _attn_res_table().get((arch, link, int(world_size), int(hidden)), {})
+    tops = [
+        rule["max_tokens"]
+        for place in ATTN_RES_PLACES
+        for mode in ("graph", "eager")
+        for rule in entry.get(place, {}).get(mode, [])
+    ]
+    if any(t is None for t in tops):
+        raise ValueError(
+            f"AttnRes rules for hidden={hidden} need a max_tokens to size the prefill buffers"
+        )
+    return max(tops, default=0)
+
+
 def fused_attn_res_prefill_config(
     *, arch: str, link: str, world_size: int, hidden: int
 ) -> dict | None:

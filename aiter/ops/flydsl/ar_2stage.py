@@ -23,7 +23,10 @@ class FlyAR2Stage:
             raise ValueError(
                 f"FlyAR2Stage: world size 2..{WORLD} (the flag layout has TP8 slots), got {self.world}"
             )
-        from aiter.ops.flydsl.ipc_heap import IpcHeap
+        if data_mem not in ("uncached", "finegrained"):
+            raise ValueError(
+                f"FlyAR2Stage: data_mem must be 'uncached' or 'finegrained', got {data_mem!r}"
+            )
 
         def heap(memory):
             return IpcSymmetricHeap(
@@ -34,34 +37,33 @@ class FlyAR2Stage:
                 memory=memory,
             )
 
-        if data_mem in ("coarse_in", "coarse"):
-            # hipDeviceMallocDefault (coarse-grained, L2-cached) input buffer, as production CA's torch.empty input
-            # pool; the tmp too ("coarse") or uncached like CA's meta buffer that holds its tmp ("coarse_in")
-            self.heap_data = heap("finegrained")
-            self.heap_data._flags = IpcHeap._HIP_DEVICE_MALLOC_DEFAULT
-            self.heap_tmp = self.heap_data if data_mem == "coarse" else heap("uncached")
-        else:
-            self.heap_data = heap(data_mem)
-            self.heap_tmp = self.heap_data
+        self.heap_data = heap(data_mem)
         self.heap_flag = heap("uncached")
-        self.inbuf = self.heap_data.create_tensor((self.max_numel,), torch.bfloat16)
-        self.tmp = self.heap_tmp.create_tensor(
-            (self.max_numel // self.world + 64,), torch.bfloat16
-        )
-        self.flags = self.heap_flag.create_tensor((FLAG_WORDS,), torch.int32)
-        self.flags.zero_()
-        torch.cuda.synchronize(device)
-        self._heaps = (
-            [self.heap_data]
-            + ([self.heap_tmp] if self.heap_tmp is not self.heap_data else [])
-            + [self.heap_flag]
-        )
-        for h in self._heaps:
-            h.publish()
-        self.in_tab = self.heap_data.p2p_table(self.inbuf)
-        self.tmp_tab = self.heap_tmp.p2p_table(self.tmp)
-        self.flag_tab = self.heap_flag.p2p_table(self.flags)
+        self._heaps = [self.heap_data, self.heap_flag]
         self._launch = {}
+        # An allocation that fails on one rank (an OOM) is passed into every heap's publish, which every rank
+        # joins: the failure is voted and raised on all of them instead of leaving the peers waiting in it.
+        error = None
+        try:
+            self.inbuf = self.heap_data.create_tensor((self.max_numel,), torch.bfloat16)
+            self.tmp = self.heap_data.create_tensor(
+                (self.max_numel // self.world + 64,), torch.bfloat16
+            )
+            self.flags = self.heap_flag.create_tensor((FLAG_WORDS,), torch.int32)
+            self.flags.zero_()
+            torch.cuda.synchronize(device)
+        except Exception as exc:  # noqa: BLE001
+            error = exc
+        try:
+            for h in self._heaps:
+                h.publish(error=error)
+        except Exception:
+            # every rank raised at the same publish, so closing (a collective) is safe on all of them
+            self.close()
+            raise
+        self.in_tab = self.heap_data.p2p_table(self.inbuf)
+        self.tmp_tab = self.heap_data.p2p_table(self.tmp)
+        self.flag_tab = self.heap_flag.p2p_table(self.flags)
 
     def close(self):
         for h in self._heaps:

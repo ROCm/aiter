@@ -7,7 +7,11 @@ import torch
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.allreduce_policy import resolve_link
-from aiter.ops.flydsl.comm_collectives_host_shared import _StEngine, resolve_inbox_flags
+from aiter.ops.flydsl.comm_collectives_host_shared import (
+    _StEngine,
+    preload_launcher,
+    resolve_inbox_flags,
+)
 from aiter.ops.flydsl.kernels.comm.fused_ar_attn_res import (
     build,
 )
@@ -89,34 +93,64 @@ class _FusedRows:
             None,
         ]  # launch, scratch, compiled handle (set at the first call)
 
-    def run(self, inp, residual, bank, nvb, cw, ow, out2, eps):
+    def _entry(self, nvb, eps):
         if (entry := self._by_key.get((nvb, eps))) is None:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    f"FlyQuickAllReduceAttnResDecode: M={self.M} nvb={nvb} eps={eps} was not warmed up before graph capture"
-                )
-            self._by_key[(nvb, eps)] = entry = self._prepare(self._build(nvb, eps), nvb)
-        launch, gpart, compiled = entry
-        args = (
-            bank.stride(0),
-            bank.stride(1),
-            inp.data_ptr(),
-            residual.data_ptr(),
-            bank.data_ptr(),
-            cw.data_ptr(),
+            entry = self._by_key[(nvb, eps)] = self._prepare(self._build(nvb, eps), nvb)
+        return entry
+
+    def _args(self, gpart, inp, residual, bank, s0, s1, cw, ow, out2):
+        return (
+            s0,
+            s1,
+            inp,
+            residual,
+            bank,
+            cw,
             gpart.data_ptr(),
-            out2.data_ptr(),
-            ow.data_ptr(),
+            out2,
+            ow,
             gpart.data_ptr(),
             int(self._eng._gpu_peer_ptrs),
             int(self._eng._colors),
             self.rank,
             fx.Stream(torch.cuda.current_stream().cuda_stream),
         )
+
+    def compile_only(self, nvb, eps):
+        """Compile the launch for (nvb, eps) and load it, without launching: local, so a rank whose compile fails
+        can tell its peers before any of them waits in the kernel. The launch takes only addresses, scalars and
+        the stream, so the binary is the one every later call runs."""
+        launch, gpart, compiled = self._entry(nvb, eps)
+        if compiled is None:
+            p = gpart.data_ptr()
+            with torch.cuda.device(self.device):
+                preload_launcher(launch, *self._args(gpart, p, p, p, 0, 0, p, p, p))
+
+    def run(self, inp, residual, bank, nvb, cw, ow, out2, eps):
+        if (entry := self._by_key.get((nvb, eps))) is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    f"FlyQuickAllReduceAttnResDecode: M={self.M} nvb={nvb} eps={eps} was not warmed up before graph capture"
+                )
+            entry = self._entry(nvb, eps)
+        launch, gpart, compiled = entry
+        args = self._args(
+            gpart,
+            inp.data_ptr(),
+            residual.data_ptr(),
+            bank.data_ptr(),
+            bank.stride(0),
+            bank.stride(1),
+            cw.data_ptr(),
+            ow.data_ptr(),
+            out2.data_ptr(),
+        )
         if compiled is None:
             # compile once and keep the handle: calling the @flyc.jit launch re-traces it, ~35 ms of host time per
             # call outside a CUDA graph; the handle takes only addresses, scalars and the stream, as here
-            entry[2] = flyc.compile(launch, *args)  # builds and runs this first call
+            entry[2] = flyc.compile(
+                launch, *args
+            )  # builds (or finds) and runs this first call
         else:
             compiled(*args)
 
@@ -168,6 +202,41 @@ class FlyQuickAllReduceAttnResDecode:
         self._fused_arch = get_gfx_runtime() == "gfx950"
         self._rows = {}
 
+    def rows(self, m, eps=(1e-6, 1e-6)):
+        """The fused kernel's state for batch size m, set up on first use: an IPC inbox with every peer, a
+        collective that votes a failure onto every rank."""
+        if (rows := self._rows.get(m)) is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    f"FlyQuickAllReduceAttnResDecode: M={m} was not warmed up before graph capture"
+                )
+            rows = self._rows[m] = _FusedRows(
+                group=self.group,
+                device=self.device,
+                rank=self.rank,
+                world_size=self.world_size,
+                hidden=self.hidden,
+                num_tokens=m,
+                inbox_memory=self.inbox_memory,
+                link=self.link,
+                eps=tuple(float(e) for e in eps),
+            )
+        return rows
+
+    def compile_only(self, m, nvb, eps=(1e-6, 1e-6)):
+        """Compile and load the launch of (m, nvb, eps) without launching it (rows(m) first)."""
+        self._rows[m].compile_only(nvb, tuple(float(e) for e in eps))
+
+    def warm(self, m, nvb, eps=(1e-6, 1e-6)):
+        """One call on zeros at (m, nvb, eps), after compile_only on every rank: keeps the launch handle, so later
+        calls (inside a graph capture too) only launch. A collective, like every call.
+        """
+        h = self.hidden
+        z = torch.zeros((m, h), dtype=torch.bfloat16, device=self.device)
+        bank = torch.zeros((m, nvb, h), dtype=torch.bfloat16, device=self.device)
+        w = torch.zeros(h, dtype=torch.float32, device=self.device)
+        self(z, z, bank, nvb, w, w, *eps)
+
     def fuses(self, num_tokens, nvb):
         """Whether a call with these shapes runs the fused kernel (the same answer on every rank)."""
         return (
@@ -183,22 +252,7 @@ class FlyQuickAllReduceAttnResDecode:
             # the caller's own all-reduce + read is faster here
             return None
         self._check(inp, residual, bank, nvb, cw, ow)
-        if (rows := self._rows.get(m)) is None:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    f"FlyQuickAllReduceAttnResDecode: M={m} was not warmed up before graph capture"
-                )
-            rows = self._rows[m] = _FusedRows(
-                group=self.group,
-                device=self.device,
-                rank=self.rank,
-                world_size=self.world_size,
-                hidden=self.hidden,
-                num_tokens=m,
-                inbox_memory=self.inbox_memory,
-                link=self.link,
-                eps=(float(score_eps), float(out_eps)),
-            )
+        rows = self.rows(m, (score_eps, out_eps))
         out2 = torch.empty((2, m, self.hidden), dtype=inp.dtype, device=inp.device)
         rows.run(
             inp, residual, bank, nvb, cw, ow, out2, (float(score_eps), float(out_eps))

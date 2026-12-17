@@ -466,9 +466,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
         ca_comm = self.ca_comm
         if ca_comm is None or ca_comm.disabled:
             return None
-        return ca_comm.fused_allreduce_attn_res(
+        got = ca_comm.fused_allreduce_attn_res(
             input_, residual, bank, nvb, cw, ow, score_eps, out_eps, place
         )
+        if got is not None:
+            kind = "decode" if input_.shape[0] <= 8 else "prefill"
+            _route("fused_allreduce_attn_res", f"flydsl_attn_res_{kind}", input_)
+        return got
 
     def fused_allreduce_rmsnorm(
         self,

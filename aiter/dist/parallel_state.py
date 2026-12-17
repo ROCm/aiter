@@ -982,9 +982,10 @@ class GroupCoordinator:
         Whether it returns None depends only on the shapes, nvb, the GPU arch,
         this group and whether the call is captured into a CUDA graph, so
         every rank makes the same choice; the kernel and the
-        caller's fallback are both collectives. The first fused call at a new M
-        is also a collective that sets up the kernel's IPC inbox: run it on
-        every rank before CUDA-graph capture (a warm-up pass does).
+        caller's fallback are both collectives. Building a width is a
+        collective too, done before CUDA-graph capture
+        (AITER_FLY_AR_FUSED_HIDDENS, or the first eager call on every rank);
+        a failure on any rank makes every rank return None.
         """
         if self.world_size == 1 or self.device_communicator is None:
             return None
