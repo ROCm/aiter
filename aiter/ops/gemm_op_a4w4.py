@@ -111,12 +111,18 @@ def compute_gemm_SplitK(M: int, N: int, K: int, tile_m: int, tile_n: int, tile_k
     return 3
 
 
-@functools.lru_cache(maxsize=1024)
 def get_GEMM_config(M: int, N: int, K: int, device: int | None = None):
     """Tuned row of the shape.
 
     device is a torch device index and defaults to the current device.
     """
+    # Cache key: the device, else the tuned CU counts of the current GPU.
+    cu_nums = get_tuned_cu_nums(get_cu_num()) if device is None else None
+    return _get_GEMM_config_cached(M, N, K, device, cu_nums)
+
+
+@functools.lru_cache(maxsize=1024)
+def _get_GEMM_config_cached(M: int, N: int, K: int, device: int | None, cu_nums):
     tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_FILE
     if not hasattr(get_GEMM_config, "gemm_dict"):
         gemm_dict = pd.read_csv(
@@ -180,6 +186,9 @@ def get_GEMM_config(M: int, N: int, K: int, device: int | None = None):
             f"shape is M:{M}, N:{N}, K:{K}, not found tuned config in {tuned_file}, will use default config!"
         )
     return config
+
+
+get_GEMM_config.cache_clear = _get_GEMM_config_cached.cache_clear
 
 
 # gfx1250 MXFP4 rows (1x32 e8m0 scales in the 32x4 layout), kept apart from the
@@ -251,7 +260,6 @@ def flydsl_a4w4_fallback_kernel(M: int, N: int, K: int, cu_num: int) -> str | No
     return min(general, key=rank).name if general else None
 
 
-@functools.lru_cache(maxsize=1024)
 def _a4w4_mxscale_config(
     M: int, N: int, K: int, device: int | None = None
 ) -> tuple[str, str] | None:
@@ -260,6 +268,15 @@ def _a4w4_mxscale_config(
     device is a torch device index and defaults to the current device."""
     if not _FLYDSL_AVAILABLE:  # optional dependency: asm serves all
         return None
+    # Cache key: the device, else the tuned CU counts of the current GPU.
+    cu_nums = get_tuned_cu_nums(get_cu_num()) if device is None else None
+    return _a4w4_mxscale_config_cached(M, N, K, device, cu_nums)
+
+
+@functools.lru_cache(maxsize=1024)
+def _a4w4_mxscale_config_cached(
+    M: int, N: int, K: int, device: int | None, cu_nums
+) -> tuple[str, str] | None:
     from .flydsl.a4w4_mxscale_bpreshuffle_gemm_gfx1250 import a4w4_kernel_launchable
 
     gfx = get_gfx()
@@ -272,10 +289,9 @@ def _a4w4_mxscale_config(
         k[0] for k in rows if isinstance(k, tuple) and k
     }:
         gfx = base_gfx_arch(gfx)
-    cu_nums = get_tuned_cu_nums(cu_num, device)
     for gl in (None, 0, 1):
         padded_m = M if gl is None else get_padded_m(M, N, K, gl)
-        for tuned_cu in cu_nums:
+        for tuned_cu in get_tuned_cu_nums(cu_num, device):
             row = rows.get((gfx, tuned_cu, padded_m, N, K))
             if row is not None and (
                 row[0] != "flydsl" or a4w4_kernel_launchable(row[1], M, N, K)
@@ -293,6 +309,9 @@ def _a4w4_mxscale_config(
         f"falling back to flydsl kernel '{name}'."
     )
     return "flydsl", name
+
+
+_a4w4_mxscale_config.cache_clear = _a4w4_mxscale_config_cached.cache_clear
 
 
 def _f4gemm_asm_dispatch(

@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from aiter.jit.utils import chip_info
-from aiter.ops import gemm_op_a4w4
+from aiter.ops import gemm_op_a4w4, gemm_op_common
 
 MI355X_DPX = ("gfx950", (128, 256))
 MI355X_QPX = ("gfx950", (64, 256))
@@ -110,6 +110,36 @@ def test_a4w4_mxscale_lookup_per_device(monkeypatch):
     gemm_op_a4w4._a4w4_mxscale_config.cache_clear()
     names = [gemm_op_a4w4._a4w4_mxscale_config(1024, 4096, 4096, d) for d in (0, 1)]
     assert names == [("asm", "full_chip"), ("asm", "own_128")]
+
+
+def test_a4w4_lookup_without_device(device, monkeypatch):
+    """A lookup without a device keeps apart an MI355X DPX partition and an
+    MI350P, which both have 128 CUs."""
+    lookup = gemm_op_a4w4.get_GEMM_config
+    monkeypatch.setattr(lookup, "gemm_dict", A4W4_TABLE, False)
+    monkeypatch.setattr(lookup, "has_gfx", True, False)
+    monkeypatch.setattr(gemm_op_common, "get_padded_m", lambda m, n, k, gl: m)
+    lookup.cache_clear()
+    names = []
+    for gpu in (MI355X_DPX, MI350P):
+        device(gpu)
+        config = lookup(1024, 3072, 1536)
+        names.append(config and config["kernelName"])
+    assert names == ["full_chip", None]
+
+
+def test_a4w4_mxscale_lookup_without_device(device, monkeypatch):
+    """The gfx1250 lookup without a device also keeps them apart."""
+    rows = {("gfx1250", 256, 1024, 4096, 4096): ("asm", "full_chip")}
+    monkeypatch.setattr(gemm_op_a4w4, "_load_a4w4_mxscale_tuned", lambda _: rows)
+    monkeypatch.setattr(gemm_op_a4w4, "get_padded_m", lambda m, n, k, gl: m)
+    monkeypatch.setattr(gemm_op_a4w4, "flydsl_a4w4_fallback_kernel", lambda *_: None)
+    gemm_op_a4w4._a4w4_mxscale_config.cache_clear()
+    names = []
+    for gpu in (GFX1250_HALF, ("gfx1250", (128,))):
+        device(gpu)
+        names.append(gemm_op_a4w4._a4w4_mxscale_config(1024, 4096, 4096))
+    assert names == [("asm", "full_chip"), None]
 
 
 def test_a4w4_unbuilt_full_chip_kernel(device, monkeypatch):
