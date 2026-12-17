@@ -255,6 +255,7 @@ def replay_job(
     size inside a row's range rather than the row's own), is an error the
     module names in ``REFUSALS``: a limit the runtime meets there (e.g. no
     FlyDSL kernel that fits an untuned M)."""
+    from aiter.aot.flydsl.aot_cache import export_failures
     from aiter.aot.flydsl.dry_run import GpuRuntimeReached, dry_run
 
     arch = job_arch(job, getattr(module, "AOT_ARCH_DEFAULT", "gfx950"))
@@ -266,6 +267,7 @@ def replay_job(
         "compile_arch": arch,
     }
     started = time.time()
+    export_failures.clear()
     with requested_kernels() as kernels:
         try:
             with dry_run(
@@ -275,6 +277,8 @@ def replay_job(
                 num_xcds=job.get("num_xcds"),
             ):
                 module.replay(job)
+            if export_failures:  # raised, and caught by host code
+                raise RuntimeError(f"export failed: {export_failures[0]}")
             result["compile_time"] = time.time() - started
         except NotImplementedError as error:
             result["compile_time"] = 0.0
@@ -952,8 +956,8 @@ def main(module_name: str, description: str) -> None:
     ``--cu-num`` (the jobs of a device with that CU count),
     ``--entries-only`` (fill the AOT cache alone, without a second trace of
     a kernel that is built or a trace of a size below a row; what the
-    runtime's warm-up of an op or of a tuned shape runs with,
-    ``aiter.aot.flydsl.aot_warm_up``), the module's own options
+    runtime's warm-up of an op runs with, ``aiter.aot.flydsl.aot_warm_up``),
+    the module's own options
     (``configure(parser)``) and the internal ``--arch`` a per-arch replay
     process runs with. The per-arch processes get the same
     command line, plus ``--arch``."""
