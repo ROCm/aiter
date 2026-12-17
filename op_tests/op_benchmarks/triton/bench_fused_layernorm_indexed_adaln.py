@@ -25,7 +25,7 @@ from op_tests.op_benchmarks.triton.utils.benchmark_utils import (
 from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
     RotatingBufferBench,
 )
-from op_tests.triton_tests.fusions.test_fused_rmsnorm_indexed_adaln import make
+from op_tests.triton_tests.utils.indexed_adaln import make
 
 # (tokens, hidden, table rows) for the diffusion transformers this op targets.
 # Tokens is batch x sequence. The table holds one row per batch sample.
@@ -43,19 +43,10 @@ def bench_fn_impl(M, N, G, metric, args, bencher):
     gen = functools.partial(
         make, M, N, G, torch.bfloat16, "cuda", runs=not args.scattered
     )
-    bencher.build_pool([gen], [["x", "weight", "shift", "scale", "indices", "bias"]])
-
-    def run(x, weight, shift, scale, indices, bias):
-        return fused_layernorm_indexed_adaln(
-            x,
-            shift,
-            scale,
-            indices,
-            weight=weight if args.affine != "none" else None,
-            bias=bias if args.affine == "weight_bias" else None,
-        )
-
-    ms = bencher.bench(run)
+    weight = "weight" if args.affine != "none" else "_"
+    bias = "bias" if args.affine == "weight_bias" else "_"
+    bencher.build_pool([gen], [["x", weight, "shift", "scale", "indices", bias]])
+    ms = bencher.bench(fused_layernorm_indexed_adaln)
     if metric == "time":
         return ms * 1000  # us
     if metric == "bandwidth":

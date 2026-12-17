@@ -77,12 +77,6 @@ def fused_layernorm_indexed_adaln(
 
         out[m] = layernorm(x[m], weight, bias) * (1 + scale[indices[m]]) + shift[indices[m]]
 
-    This is the AdaLN step of most diffusion transformers (PixArt, SD3, FLUX,
-    Wan): ``norm(x) * (1 + scale) + shift`` with ``nn.LayerNorm(N,
-    elementwise_affine=False)``. For a per-sample modulation of shape [B, N],
-    pass the table as is and set ``indices[m]`` to the sample of token m, for
-    example ``torch.arange(B).repeat_interleave(S)`` for x of shape [B * S, N].
-
     Key parameters:
     - x: [M, N] activations, contiguous
     - shift, scale: [G, N] modulation table, one row per index value
