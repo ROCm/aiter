@@ -19,10 +19,12 @@ rather than the uniform attention the mathematics would give. Reading the value
 here would synchronize on a device scalar, so that contract belongs to whoever
 produces the scales.
 
-- Uniform query length 1 to 8 per sequence, with or without sinks: the
-  ping-pong decode kernel, planner and reducer. Without ``explicit``, batches
-  below ``_MIN_AUTO_UNIFORM_WORK`` query tokens x KV heads x ``max_seqlen_k``
-  return None for Triton, which is faster there. Without sinks, a batch with
+- Uniform query length 1 to 8 per sequence (q holds ``num_seqs *
+  max_seqlen_q`` rows; shorter sequences and padding follow ``cu_seqlens_q``),
+  with or without sinks: the ping-pong decode kernel, planner and reducer.
+  Without ``explicit``, batches below ``_MIN_AUTO_UNIFORM_WORK`` query tokens x
+  KV heads x ``max_seqlen_k`` return None for Triton, which is faster there.
+  Without sinks, a batch with
   one task slot per sequence instead runs the varlen launch below with one
   block per sequence, writing ``out`` directly.
 - Other query lengths (prefill and mixed batches, without sinks): each
@@ -108,6 +110,7 @@ overlap. Workspaces and compiled kernels persist until
 from __future__ import annotations
 
 import functools
+import math
 import os
 import typing
 
@@ -337,6 +340,7 @@ def _route(
         out,
         seqused_k,
         max_seqlen_k,
+        softmax_scale,
         causal,
         window_size,
         block_table,
@@ -372,9 +376,8 @@ def _route(
                 None,
                 "sinks without a sliding window require a uniform query length of 1..8",
             )
-    # Varlen routes read query rows from cu_seqlens_q, and a uniform batch
-    # without a window may be sent to the varlen launch.
-    if not (uniform and windowed) and (
+    # Every route reads query rows from cu_seqlens_q: q may be padded.
+    if (
         cu_seqlens_q is None
         or cu_seqlens_q.dtype != torch.int32
         or not cu_seqlens_q.is_contiguous()
@@ -398,6 +401,7 @@ def _common_decline(
     out,
     seqused_k,
     max_seqlen_k,
+    softmax_scale,
     causal,
     window_size,
     block_table,
@@ -472,6 +476,9 @@ def _common_decline(
         return "alibi_slopes and qq_bias are not supported"
     if softcap not in (None, 0, 0.0):
         return f"softcap is not supported, got {softcap}"
+    # The kernels keep a raw-score running max and divide by the scale.
+    if not (0.0 < float(softmax_scale) < math.inf):
+        return f"requires a finite positive softmax_scale, got {softmax_scale}"
     if skip_reduce:
         return "skip_reduce is not supported"
     if not causal:
@@ -945,6 +952,7 @@ def _unified_attention_uniform(
     k,
     v,
     out,
+    cu_seqlens_q,
     seqused_k,
     max_seqlen_k,
     softmax_scale,
@@ -955,9 +963,9 @@ def _unified_attention_uniform(
     k_descale=None,
     v_descale=None,
 ):
-    """Sequence s owns query rows [s * query_length, (s + 1) * query_length):
-    the plan reads ``seqused_k`` directly and no query map is built. The
-    reducer folds in ``sinks``."""
+    """At most ``query_length`` queries per sequence: the plan reads
+    ``seqused_k`` directly, and the tile kernel and reducer read each
+    sequence's rows from ``cu_seqlens_q``. The reducer folds in ``sinks``."""
     import flydsl.compiler as flyc
     import flydsl.expr as fx
 
@@ -1041,8 +1049,7 @@ def _unified_attention_uniform(
             int(q.stride(1)),
             ptr_arg(plan.work_info, fx.Int32),
             capacity,
-            # Uniform query rows: the query map is unread.
-            ptr_arg(plan.work_info, fx.Int32),
+            ptr_arg(cu_seqlens_q, fx.Int32),
             k_scale,
             v_scale,
             stream,
@@ -1080,6 +1087,7 @@ def _unified_attention_uniform(
             ),
             stream=stream,
             reduce_info=plan.reduce_info,
+            cu_seqlens_q=cu_seqlens_q,
         )
     return out
 
@@ -1105,8 +1113,8 @@ def _unified_attention_window(
 ):
     """One CTA per (sequence, KV head) over its window; writes out directly.
 
-    ``query_length`` 1..8 takes uniform rows; None splits ``cu_seqlens_q`` into
-    pseudo-sequences.
+    ``query_length`` 1..8 bounds each sequence's queries, which CTAs read from
+    ``cu_seqlens_q``; None splits ``cu_seqlens_q`` into pseudo-sequences.
     """
     import flydsl.expr as fx
 
@@ -1162,7 +1170,7 @@ def _unified_attention_window(
                     or d == query_length
                 )
             )
-            query_map = seqused_k
+            query_map = cu_seqlens_q
             contexts = seqused_k
             grid_seqs = num_seqs * (query_length // cta_queries)
         sink_dtype = None if sinks is None else _SINK_DTYPES[sinks.dtype]
@@ -1238,13 +1246,9 @@ def unified_attention_flydsl(
 ) -> torch.Tensor | None:
     """Run a validated configuration and return ``out``, else return None.
 
-    ``cu_seqlens_q`` is read on the GPU and must cover q. When q has
-    ``num_seqs * max_seqlen_q`` tokens and ``max_seqlen_q`` <= 8 it must equal
-    ``arange(num_seqs + 1) * max_seqlen_q``; uniform routes then take rows from
-    the tensor shapes. Padding q past ``cu_seqlens_q[-1]`` up to that count
-    breaks this, so pad with whole uniform sequences instead. ``seqused_k``
-    holds KV lengths including the query tokens, as for Triton; each must be at
-    least its query count.
+    ``cu_seqlens_q`` is read on the GPU and must cover q; rows of q past
+    ``cu_seqlens_q[-1]`` are padding. ``seqused_k`` holds KV lengths including
+    the query tokens, as for Triton; each must be at least its query count.
     With ``explicit``, a declined configuration or an unprepared graph capture
     raises RuntimeError naming the cause instead of returning None. Without it,
     uniform decode below ``_MIN_AUTO_UNIFORM_WORK`` also returns None.
@@ -1376,6 +1380,7 @@ def unified_attention_flydsl(
         k,
         v,
         out,
+        cu_seqlens_q,
         seqused_k,
         max_seqlen_k,
         softmax_scale,
