@@ -37,8 +37,14 @@ def pp(gfx950, monkeypatch):
 
     monkeypatch.setenv("AITER_SPARSE_MLA_PP", "1")
     monkeypatch.setattr(mla_pp, "_launch_op", checked_launch)
-    yield
-    assert calls, "sparse_mla_fwd did not select PP"
+
+    def checked_run(*args, **kwargs):
+        calls.clear()
+        result = run(*args, **kwargs)
+        assert calls, "sparse_mla_fwd did not select PP"
+        return result
+
+    return checked_run
 
 
 def random_fp8(shape, gen):
@@ -132,12 +138,12 @@ def test_pp_ragged_refills(pp):
     ptr, idx = csr(rows, BATCH)
     qs, ks = scales(0.75, 1.25)
     out = torch.full_like(q, float("nan"), dtype=torch.bfloat16)
-    actual, lse = run(q, kv, ptr, idx, qs, ks, out=out)
+    actual, lse = pp(q, kv, ptr, idx, qs, ks, out=out)
     assert actual is out
     assert_reference(q, kv, rows, qs, ks, out, lse)
     assert torch.count_nonzero(out[len(rows) :]) == 0
     assert torch.isneginf(lse[len(rows) :]).all()
-    again, again_lse = run(q, kv, ptr, idx, qs, ks)
+    again, again_lse = pp(q, kv, ptr.long(), idx.long(), qs, ks)
     assert torch.equal(out, again)
     assert torch.equal(lse, again_lse)
 
@@ -150,12 +156,14 @@ def test_pp_handoff_duplicate_head_fragments(pp):
     half = random_fp8((n, 16, 512), gen)
     q = torch.cat((half, half), dim=1)
     kv = random_fp8((16384, 512), gen)
-    ids = torch.randint(len(kv), (n, keys), device="cuda", dtype=torch.int32, generator=gen)
+    ids = torch.randint(
+        len(kv), (n, keys), device="cuda", dtype=torch.int32, generator=gen
+    )
     ids = ids.sort(dim=1).values
     ids[1::2, ::7] = -1
     ptr = torch.arange(n + 1, device="cuda", dtype=torch.int32) * keys
     qs, ks = scales()
-    out, lse = run(q, kv, ptr, ids.flatten(), qs, ks)
+    out, lse = pp(q, kv, ptr, ids.flatten(), qs, ks)
     assert torch.equal(out[:, :16], out[:, 16:])
     assert torch.equal(lse[:, :16], lse[:, 16:])
 
@@ -180,7 +188,7 @@ def test_pp_rollback_at_tail(pp):
         rows.append(tail)
     ptr, idx = csr(rows, BATCH)
     qs, ks = scales()
-    out, lse = run(q, kv, ptr, idx, qs, ks)
+    out, lse = pp(q, kv, ptr, idx, qs, ks)
     assert_reference(q, kv, rows, qs, ks, out, lse)
 
 
@@ -205,7 +213,7 @@ def test_pp_repeated_band_rollback(pp, kv_splits):
     ids = ids.flatten(1)
     ptr = torch.arange(n + 1, device="cuda", dtype=torch.int32) * ids.shape[1]
     qs, ks = scales()
-    out, lse = run(q, kv, ptr, ids.flatten(), qs, ks, kv_splits=kv_splits)
+    out, lse = pp(q, kv, ptr, ids.flatten(), qs, ks, kv_splits=kv_splits)
     assert_reference(q, kv, ids, qs, ks, out, lse)
 
 
@@ -231,7 +239,7 @@ def test_pp_masked_rollback_v_columns(pp, kv_splits):
     ids = ids.flatten(1)
     ptr = torch.arange(n + 1, device="cuda", dtype=torch.int32) * ids.shape[1]
     qs, ks = scales()
-    out, lse = run(q, kv, ptr, ids.flatten(), qs, ks, kv_splits=kv_splits)
+    out, lse = pp(q, kv, ptr, ids.flatten(), qs, ks, kv_splits=kv_splits)
     assert torch.equal(out[:, :, 1:], out[:, :, 1:2].expand_as(out[:, :, 1:]))
     assert_reference(q, kv, ids, qs, ks, out, lse)
 
@@ -255,7 +263,7 @@ def test_pp_split_ragged(pp, kv_splits):
     ptr, idx = csr(rows, len(rows))
     qs, ks = scales(0.75, 1.25)
     out = torch.full_like(q, float("nan"), dtype=torch.bfloat16)
-    actual, lse = run(q, kv, ptr, idx, qs, ks, out=out, kv_splits=kv_splits)
+    actual, lse = pp(q, kv, ptr, idx, qs, ks, out=out, kv_splits=kv_splits)
     assert actual is out
     assert_reference(q, kv, rows, qs, ks, out, lse)
 
@@ -266,7 +274,7 @@ def test_pp_split_empty_list(pp):
     ptr = torch.zeros(2, device="cuda", dtype=torch.int32)
     ids = torch.empty(0, device="cuda", dtype=torch.int32)
     qs, ks = scales()
-    out, lse = run(q, kv, ptr, ids, qs, ks, kv_splits=32)
+    out, lse = pp(q, kv, ptr, ids, qs, ks, kv_splits=32)
     assert torch.count_nonzero(out) == 0
     assert torch.isneginf(lse).all()
 
@@ -301,7 +309,7 @@ def test_pp_5gib_pool(pp, stride, batch, kv_splits):
     ids[0, -128:] = -1
     ptr = torch.arange(batch + 1, device="cuda", dtype=torch.int32) * ids.shape[1]
     qs, ks = scales()
-    out, lse = run(q, kv, ptr, ids.flatten(), qs, ks, kv_splits=kv_splits)
+    out, lse = pp(q, kv, ptr, ids.flatten(), qs, ks, kv_splits=kv_splits)
     assert_reference(q, kv, ids, qs, ks, out, lse, sample=(0, batch - 1))
     assert torch.count_nonzero(out[1:-1]) == 0
     assert torch.isneginf(lse[1:-1]).all()
@@ -320,11 +328,11 @@ def test_pp_graph_replay(pp, kv_splits):
     qs, ks = scales()
     out = torch.empty_like(q, dtype=torch.bfloat16)
 
-    run(q, kv, ptr, ids, qs, ks, out=out, return_lse=False, kv_splits=kv_splits)
+    pp(q, kv, ptr, ids, qs, ks, out=out, return_lse=False, kv_splits=kv_splits)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        result, lse = run(
+        result, lse = pp(
             q, kv, ptr, ids, qs, ks, out=out, return_lse=False, kv_splits=kv_splits
         )
     assert result is out and lse is None
@@ -343,12 +351,38 @@ def test_pp_graph_replay(pp, kv_splits):
     assert torch.count_nonzero(out[1:]) == 0
 
 
-@pytest.mark.parametrize("kv_splits", [None, 3])
-def test_pp_preserves_one_query_dispatch(gfx950, monkeypatch, kv_splits):
+@pytest.mark.parametrize("tensor", ["q", "kv", "out"])
+def test_pp_unaligned_storage(gfx950, tensor):
     from aiter.ops.asm import mla_pp
 
+    def allocate(name, shape, dtype):
+        buf = torch.empty(torch.Size(shape).numel() + 1, dtype=dtype, device="cuda")
+        if tensor == name:
+            # DLPack exposes the shifted pointer with storage_offset() == 0.
+            view = torch.from_dlpack(buf[1:])
+            assert view.storage_offset() == 0 and view.data_ptr() % 16
+        else:
+            view = buf[:-1]
+        return view.view(shape)
+
+    q = allocate("q", (1, 32, 512), torch.uint8).view(FP8)
+    kv = allocate("kv", (64, 512), torch.uint8).view(FP8)
+    out = allocate("out", q.shape, torch.bfloat16)
+    ptr = torch.tensor([0, 64], device="cuda", dtype=torch.int32)
+    idx = torch.arange(64, device="cuda", dtype=torch.int32)
+    assert mla_pp.try_mla_pp(q, kv, ptr, idx, *scales(), out, False, SCALE, 1) is None
+
+
+@pytest.mark.parametrize("kv_splits", [None, 3, 1])
+def test_pp_fallback(gfx950, monkeypatch, tmp_path, kv_splits):
+    from aiter.ops.asm import mla_pp
+
+    if kv_splits == 1:
+        # A valid split plan must fall back on a Triton-only installation.
+        monkeypatch.setattr(mla_pp, "_CODE_OBJECT", str(tmp_path / "missing.co"))
+
     def unexpected_launch(*args):
-        pytest.fail("PP must not launch for one query")
+        pytest.fail("PP must not launch on the fallback path")
 
     monkeypatch.setattr(mla_pp, "_launch_op", unexpected_launch)
     q = torch.zeros((1, 32, 512), device="cuda", dtype=torch.float32).to(FP8)

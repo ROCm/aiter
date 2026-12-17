@@ -1,6 +1,23 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
+// Two groups of four waves share Q (32 heads x 512) and take even/odd
+// 64-key tiles. After setup, the odd group waits one barrier so QK/PV
+// overlaps peer softmax. Each phase barrier publishes P and the rescale
+// flag and swaps roles. A rescale adds two barriers: maxima ready, then
+// corrected P ready and flag clear. The final merge reuses retired KV space.
+//
+// LDS byte offsets: 0x00000 four 32 KiB KV slots (two per group),
+// 0x20000 two four-tile index rings, 0x20800 two FP8 P tiles,
+// 0x21800 wave maxima, 0x21c00 flags, 0x21c10 merge statistics,
+// 0x21e00 temporary Q tile (narrow entries only).
+//
+// The +5.0 log2 bias (0x40a00000) gives FP8 P a 32x gain. The rescale
+// threshold 8.4 (0x41066666) leaves headroom below E4M3 max (2^8.4 < 448).
+// The wide bodies differ in KV cache hints. At index_count <= 0x480000
+// (2048 x 2304, a small-batch tuning cutoff), all chunks use nt.
+// Above it only the first 128 bytes per row use nt.
+
 .text
 .globl mla_hd512_fp8_pp
 .p2align 8
@@ -1653,7 +1670,7 @@
   s_and_b32 s41, s41, -0x40
   s_lshl_b32 s37, s41, 0x2
   v_lshl_add_u32 v246, v1, 0x2, s37
-  v_sub_u32 v247, 0x100, v246
+  v_subrev_u32 v247, 0x100, v246
   buffer_load_dword v246, v246, s[12:15], 0x0 offen
   buffer_load_dword v247, v247, s[12:15], 0x0 offen
   .Lmla_hd512_fp8_pp_wide_tail_prefetch_done:
@@ -2960,7 +2977,7 @@
   s_and_b32 s41, s41, -0x40
   s_lshl_b32 s37, s41, 0x2
   v_lshl_add_u32 v246, v1, 0x2, s37
-  v_sub_u32 v247, 0x100, v246
+  v_subrev_u32 v247, 0x100, v246
   buffer_load_dword v246, v246, s[12:15], 0x0 offen
   buffer_load_dword v247, v247, s[12:15], 0x0 offen
   .Lmla_hd512_fp8_pp_wide_stream_tail_prefetch_done:

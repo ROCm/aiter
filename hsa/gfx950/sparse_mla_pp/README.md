@@ -3,7 +3,10 @@
 Set `AITER_SPARSE_MLA_PP=1` to enable this path in `sparse_mla_fwd`.
 Use FP8 E4M3FN Q and a flat FP8 KV pool with scalar scales.
 Use 32 heads, a latent width of 512, and `qk_rope_head_dim=0`.
-Use `dot_precision="fp8"` and int32 CSR indices.
+Use finite, positive Q and KV scales. Set `dot_precision="fp8"`.
+The wrapper converts int64 CSR inputs to int32. All values must fit in int32.
+Align Q, KV and output pointers to 16 bytes.
+If the PP code object is absent, the wrapper uses its usual fallback.
 With no split override, the wrapper selects PP at 512 queries or more.
 For 1 to 512 queries, set `kv_splits` to 1, 2, 4, 8, 16, or 32 to select PP.
 
@@ -49,7 +52,8 @@ python op_tests/op_benchmarks/triton/bench_sparse_mla_pp.py \
     --backend pp --output /tmp/pp.json
 ```
 
-Use the same script with `--backend gluon` on the checkout for
+Use `--backend base` on the merge target to measure the default `sparse_mla_fwd`
+dispatch. Use the same script with `--backend gluon` on the checkout for
 [AITER PR #9239](https://github.com/ROCm/aiter/pull/9239). Use `--backend hk`
 on the checkout for [AITER PR #6743](https://github.com/ROCm/aiter/pull/6743).
 Use an absolute path to the benchmark script. Set `PYTHONPATH` to the

@@ -789,8 +789,9 @@ def sparse_mla_fwd(
         qk_rope_head_dim: width of the appended rope. 0 means rope-free, and
             the QK contraction becomes a single dot over kv_lora_rank.
         kv_buffer: the KV pool, one of the formats in the table above.
-        kv_indptr: [C + 1] int32 prefix sum of per-query index counts.
-        kv_indices: flat int32 GLOBAL slot ids into the pool.
+        kv_indptr: [C + 1] int32 or int64 prefix sum of per-query index counts.
+        kv_indices: flat int32 or int64 GLOBAL slot ids into the pool.
+            Both index tensors must contain values that fit in int32.
         softmax_scale: the layer's softmax scale.
         kv_scale: f32 cache scale, shape per the table; the packed formats
             carry their own scales and take None.
@@ -850,6 +851,7 @@ def sparse_mla_fwd(
     Set AITER_SPARSE_MLA_PP=1 to enable gfx950 assembly for eligible FP8
     H32/D512 inputs with at least 512 queries. For 1 to 512 queries, set
     kv_splits to 1, 2, 4, 8, 16, or 32 to select the PP split count.
+    PP requires finite, strictly positive q_scale and kv_scale values.
     Other inputs use the usual path.
     """
     if q.ndim != 3:
@@ -969,6 +971,8 @@ def sparse_mla_fwd(
         extra_indices = _as_int32_contiguous_1d(extra_indices)
         extra_indptr = _as_int32_contiguous_1d(extra_indptr)
     fp8_dots = _resolve_dot_precision(dot_precision, fmt, arch)
+    kv_indices = _as_int32_contiguous_1d(kv_indices)
+    kv_indptr = _as_int32_contiguous_1d(kv_indptr)
     if (
         arch == "gfx950"
         and fmt == "fp8_scalar"
@@ -1005,8 +1009,6 @@ def sparse_mla_fwd(
         # per (query, head-block) tile when the dots are fp8, so a caller-supplied
         # scale has nothing to apply to; callers pass layer._q_scale regardless.
         q_scale = None
-    kv_indices = _as_int32_contiguous_1d(kv_indices)
-    kv_indptr = _as_int32_contiguous_1d(kv_indptr)
     has_sink = attn_sink is not None
     if has_sink:
         attn_sink = attn_sink.reshape(-1).to(torch.float32).contiguous()

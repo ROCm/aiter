@@ -106,7 +106,11 @@ def bench_case(args, kv, q, ids, masked, eviction, seed):
         graphs["hk"], errors["hk"], outputs["hk"] = graph, error, out
     else:
         mla = importlib.import_module("aiter.ops.triton.attention.sparse_mla")
-        if args.backend == "gluon":
+        if args.backend == "base":
+            # Measure the merge target's default dispatch, including fallbacks.
+            name, target = "sparse_mla_fwd", mla
+            splits = ["default"]
+        elif args.backend == "gluon":
             name = "_sparse_mla_fwd_gfx950_fp8"
             target = mla
             if (
@@ -128,6 +132,8 @@ def bench_case(args, kv, q, ids, masked, eviction, seed):
                 ):
                     continue
                 arm = "pp" if split == "default" else f"pp_{split}"
+            elif args.backend == "base":
+                arm = "base"
             else:
                 arm = f"gluon_{split}"
             out = torch.empty_like(q, dtype=torch.bfloat16)
@@ -175,7 +181,7 @@ def bench_case(args, kv, q, ids, masked, eviction, seed):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--backend", choices=("pp", "gluon", "hk"), required=True)
+    p.add_argument("--backend", choices=("pp", "gluon", "hk", "base"), required=True)
     p.add_argument(
         "--queries", type=int, nargs="+", default=[1, 512, 2048, 8192, 16384]
     )

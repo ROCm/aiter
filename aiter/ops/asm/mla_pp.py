@@ -6,10 +6,12 @@
 import ctypes
 import math
 import os
+from functools import cache
 from typing import ClassVar
 
 import torch
 
+from aiter import logger
 from aiter.jit.core import AITER_ASM_DIR
 from aiter.ops.asm.asm_utils import (
     device_guard,
@@ -107,22 +109,38 @@ def _launch(
 _launch_op = register_asm_custom_op("sparse_mla_pp_out", _launch, ("out", "lse"))
 
 
+@cache
+def _has_code_object(path):
+    # Triton-only installations omit the packaged assembly.
+    return os.path.isfile(path)
+
+
+@cache
+def _decline(reason):
+    logger.debug("Sparse MLA PP fallback: %s", reason)
+
+
 def try_mla_pp(
     q, kv, indptr, indices, q_scale, kv_scale, out, return_lse, scale, kv_splits=None
 ):
-    """Return BF16 output and optional FP32 LSE, or None for unsupported inputs."""
+    """Return BF16 output and optional FP32 LSE, or None for unsupported inputs.
+
+    Both q_scale and kv_scale must be finite and strictly positive.
+    """
     n = q.shape[0]
     if n >= 512 and kv_splits in (None, 1):
         num_splits = 1
     elif 1 <= n <= 512 and kv_splits in (1, 2, 4, 8, 16, 32):
         num_splits = int(kv_splits)
     else:
-        return None
+        return _decline("unsupported batch size or split count")
+    if not _has_code_object(_CODE_OBJECT):
+        return _decline("missing PP code object")
     if not (
         n <= 1 << 17
         and q.is_cuda
         and q.is_contiguous()
-        and q.storage_offset() % 16 == 0
+        and q.data_ptr() % 16 == 0
         and kv.device == q.device
         and kv.ndim == 2
         and kv.size(1) == 512
@@ -130,7 +148,7 @@ def try_mla_pp(
         and kv.stride(1) == 1
         and 512 <= kv.stride(0) < 1 << 14
         and kv.stride(0) % 16 == 0
-        and kv.storage_offset() % 16 == 0
+        and kv.data_ptr() % 16 == 0
         and indptr.dtype == indices.dtype == torch.int32
         and indptr.is_contiguous()
         and indices.is_contiguous()
@@ -139,7 +157,7 @@ def try_mla_pp(
         and math.isfinite(scale)
         and scale > 0
     ):
-        return None
+        return _decline("unsupported input layout, alignment or scale")
     if out is None:
         out = torch.empty_like(q, dtype=torch.bfloat16)
     elif not (
@@ -147,9 +165,9 @@ def try_mla_pp(
         and out.device == q.device
         and out.dtype == torch.bfloat16
         and out.is_contiguous()
-        and out.storage_offset() % 8 == 0
+        and out.data_ptr() % 16 == 0
     ):
-        return None
+        return _decline("unsupported output layout or alignment")
     lse = (
         torch.empty(q.shape[:2], dtype=torch.float32, device=q.device)
         if return_lse
@@ -185,5 +203,6 @@ def try_mla_pp(
             partial_lse.unsqueeze(-1),
             out.unsqueeze(1),
             lse.unsqueeze(-1) if lse is not None else None,
+            single_row=True,
         )
     return out, lse
