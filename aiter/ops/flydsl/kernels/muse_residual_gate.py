@@ -10,6 +10,7 @@ from flydsl._mlir.dialects import scf
 from flydsl.expr import math as fmath
 
 from .dpp_utils import update_dpp_i32
+from .kernels_common import kernel_signature
 from .tensor_shim import buf_copy_store, ptr_buf_tensor
 
 _WAVE_SIZE = 32
@@ -23,6 +24,16 @@ _VMEM_ROWS_PER_BLOCK_GFX950 = 2
 _VMEM_WAVES_PER_ROW_GFX950 = 4
 _VMEM_WAVE_SIZE_GFX950 = 64
 _GFX950_BUFFER_NONTEMPORAL = 2
+
+
+def _named_kernel(body, path, **params):
+    """Build ``body`` as a kernel named for the public op, path and config.
+
+    Profiles show only this symbol. The epsilons stay out of it: they are model
+    constants, and their float spelling is not a valid symbol.
+    """
+    name = f"flydsl_muse_residual_gate_rmsnorm_{path}_{kernel_signature(**params)}"
+    return flyc.kernel(name=name)(body)
 
 
 def _dpp_f32(value, old, ctrl, row_mask=0xF):
@@ -206,7 +217,6 @@ def _fuse_row(
             _store_vector(normalized + col, output, streaming)
 
 
-@flyc.kernel
 def _muse_norm_gate_vmem(
     stream: fx.Pointer,
     branch: fx.Pointer,
@@ -267,7 +277,6 @@ def _tdm_move_row(tensor, shared, row, hidden, waves, store):
         fx.copy(atom, global_[None, row], local[None, 0])
 
 
-@flyc.kernel
 def _muse_norm_gate_tdm(
     stream: fx.Tensor,
     branch: fx.Tensor,
@@ -365,7 +374,16 @@ def _launch_vmem(
     gfx950_tiled: fx.Constexpr[bool] = False,
 ):
     rows_per_block = _VMEM_ROWS_PER_BLOCK_GFX950 if gfx950_tiled else 1
-    _muse_norm_gate_vmem(
+    kernel = _named_kernel(
+        _muse_norm_gate_vmem,
+        "vmem",
+        h=hidden,
+        b=block_size,
+        wp=weighted_post,
+        nt=streaming,
+        tl=gfx950_tiled,
+    )
+    kernel(
         stream,
         branch,
         alpha,
@@ -408,7 +426,16 @@ def _launch_tdm(
     reload: fx.Constexpr[bool],
     gpu_stream: fx.Stream,
 ):
-    _muse_norm_gate_tdm(
+    kernel = _named_kernel(
+        _muse_norm_gate_tdm,
+        "tdm",
+        h=hidden,
+        b=block_size,
+        wp=weighted_post,
+        pf=prefetch_coeff,
+        rl=reload,
+    )
+    kernel(
         stream,
         branch,
         alpha,

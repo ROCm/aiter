@@ -7,6 +7,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import math as fmath
 
+from .kernels_common import kernel_signature
 from .muse_residual_gate import _tdm_move_row
 
 _TOP_K = 8
@@ -22,7 +23,16 @@ def _wave_inverse_rms(sumsq, width, eps, wave_size):
     return fmath.rsqrt(sumsq * (1.0 / width) + eps)
 
 
-@flyc.kernel
+def _named_kernel(body, path, **params):
+    """Build ``body`` as a kernel named for the public op, path and config.
+
+    Profiles show only this symbol. The epsilon stays out of it: it is a model
+    constant, and its float spelling is not a valid symbol.
+    """
+    name = f"flydsl_muse_post_expert_combine_{path}_{kernel_signature(**params)}"
+    return flyc.kernel(name=name)(body)
+
+
 def _muse_post_expert_combine(
     slots: fx.Tensor,
     scores: fx.Pointer,
@@ -90,7 +100,6 @@ def _muse_post_expert_combine(
         fx.rocdl.s_wait_tensorcnt(0)
 
 
-@flyc.kernel
 def _muse_post_expert_combine_vmem_staged(
     slots: fx.Tensor,
     scores: fx.Pointer,
@@ -192,7 +201,12 @@ def _launch_post_expert_combine(
     use_staged_vmem: fx.Constexpr[bool] = False,
 ):
     if fx.const_expr(use_staged_vmem):
-        kernel = _muse_post_expert_combine_vmem_staged(
+        kernel = _named_kernel(
+            _muse_post_expert_combine_vmem_staged,
+            "vmem_staged",
+            w=width,
+            ws=wave_size,
+        )(
             slots,
             scores,
             gamma,
@@ -203,7 +217,10 @@ def _launch_post_expert_combine(
             wave_size,
         )
     else:
-        kernel = _muse_post_expert_combine(
-            slots, scores, gamma, output, width, eps, wave_size, use_tdm
-        )
+        kernel = _named_kernel(
+            _muse_post_expert_combine,
+            "tdm" if use_tdm else "vmem",
+            w=width,
+            ws=wave_size,
+        )(slots, scores, gamma, output, width, eps, wave_size, use_tdm)
     kernel.launch(grid=(tokens, 1, 1), block=(_TOP_K * wave_size, 1, 1), stream=stream)
