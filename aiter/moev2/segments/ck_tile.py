@@ -202,15 +202,16 @@ def cktile_moe_stage1(
             if bias1 is not None:
                 raise ValueError("CK-Tile interleaved split-k bias is not supported")
             inter_dim = out.shape[-1]
-            # The FlyDSL interleaved activations read 16-bit input: round the
-            # FP32 sum of the splits once (a no-op when k_batch == 1).
+            # The FlyDSL interleaved activations read the workspace as it is (the
+            # FP32 sum of the splits when `k_batch > 1`) and round once, at their
+            # BF16 output.
             if activation == ActivationType.Swiglu:
                 from aiter.ops.flydsl.moe_kernels import (
                     flydsl_swiglu_and_mul_interleaved,
                 )
 
                 flydsl_swiglu_and_mul_interleaved(
-                    valid_out.to(dtype).view(-1, inter_dim * 2),
+                    valid_out.view(-1, inter_dim * 2),
                     out.view(-1, inter_dim),
                 )
             elif activation == ActivationType.Silu:
@@ -219,7 +220,7 @@ def cktile_moe_stage1(
                 )
 
                 flydsl_silu_and_mul_interleaved(
-                    valid_out.to(dtype).view(-1, inter_dim * 2),
+                    valid_out.view(-1, inter_dim * 2),
                     out.view(-1, inter_dim),
                     sorted_token_ids,
                     num_valid_ids,
