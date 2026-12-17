@@ -283,6 +283,25 @@ def build_qsa_sparse_gqa_decode_module(
             max_size=False,
             num_records_bytes=group_size * head_dim * 2,
         )
+        total_tiles = div_nonneg(n_sel + Int32(_BLOCK_N - 1), Int32(_BLOCK_N))
+        tile_start = div_nonneg(split * total_tiles, Int32(n_splits))
+        tile_end = div_nonneg((split + one) * total_tiles, Int32(n_splits))
+        col_start = tile_start * Int32(_BLOCK_N)
+        col_end = fx.min(tile_end * Int32(_BLOCK_N), n_sel)
+        n_tiles = (tile_end > tile_start).select(tile_end - tile_start, zero)
+
+        def load_index(t):
+            col_i = col_start + t * Int32(_BLOCK_N) + tok_row
+            in_col = col_i < col_end
+            return idx_buf[row * n_sel + in_col.select(col_i, zero)]
+
+        def load_page(tok):
+            safe_tok = (tok >= zero).select(tok, zero)
+            lp = div_nonneg(safe_tok, page)
+            lp_live = lp < table_width
+            return pt_buf[safe_req * table_width + lp_live.select(lp, zero)]
+
+        # Overlap tile 0 and tile 1 index loads with the prologue Q gather.
         q_frags = []
         for j in range_constexpr(q_load_steps):
             q_step = wave * Int32(q_load_steps) + Int32(j)
@@ -294,6 +313,8 @@ def build_qsa_sparse_gqa_decode_module(
             q_frag = fx.make_fragment_like(q_src)
             fx.copy(g_copy, q_src, q_frag)
             q_frags.append(q_frag)
+        tok0 = load_index(zero)
+        tok1 = load_index(one)
         for j in range_constexpr(q_load_steps):
             q_step = wave * Int32(q_load_steps) + Int32(j)
             lds_store8(
@@ -301,18 +322,13 @@ def build_qsa_sparse_gqa_decode_module(
                 (q_step * Int32(64) + lane) * Int32(8),
                 fx.Vector(fx.memref_load_vec(q_frags[j])),
             )
+        # Overlap tile 0 page_table load with the Q LDS barrier and reads.
+        phys0 = load_page(tok0)
         gpu.barrier()
         q_regs = [
             lds_load8(q_arr, (Int32(ks * 64) + lane) * Int32(8))
             for ks in range_constexpr(qk_steps)
         ]
-
-        total_tiles = div_nonneg(n_sel + Int32(_BLOCK_N - 1), Int32(_BLOCK_N))
-        tile_start = div_nonneg(split * total_tiles, Int32(n_splits))
-        tile_end = div_nonneg((split + one) * total_tiles, Int32(n_splits))
-        col_start = tile_start * Int32(_BLOCK_N)
-        col_end = fx.min(tile_end * Int32(_BLOCK_N), n_sel)
-        n_tiles = (tile_end > tile_start).select(tile_end - tile_start, zero)
 
         # See ``_NEG_INF``. The carried max stays -inf until a finite score
         # arrives; ``m_exp`` below is only the exponent base.
@@ -322,17 +338,19 @@ def build_qsa_sparse_gqa_decode_module(
         init_acc = [fx.Vector.filled(4, 0.0, Float32) for _ in range(out_chunks)]
         init_acc.append(neg_inf)
         init_acc.append(zero_f)
+        init_acc.extend([tok0, tok1, phys0])
 
         for tile64, state in range(0, n_tiles, 1, init=init_acc):
             t = Int32(tile64)
+            tok = Int32(state[out_chunks + 2])
+            tok_n1 = Int32(state[out_chunks + 3])
+            phys = Int32(state[out_chunks + 4])
             col_i = col_start + t * Int32(_BLOCK_N) + tok_row
             in_col = col_i < col_end
-            tok = idx_buf[row * n_sel + in_col.select(col_i, col_start)]
             safe_tok = (tok >= zero).select(tok, zero)
             lp = div_nonneg(safe_tok, page)
             page_off = safe_tok - lp * page
             lp_live = lp < table_width
-            phys = pt_buf[safe_req * table_width + lp_live.select(lp, zero)]
             phys_live = (phys >= zero) & (phys < n_cache_blocks)
             live = valid_req & in_col & (tok >= zero) & lp_live & phys_live
             safe_phys = phys_live.select(phys, zero)
@@ -363,6 +381,10 @@ def build_qsa_sparse_gqa_decode_module(
             # ballot has no stable export. The i64 result is the wave64 mask.
             live_masks[wave] = Int64(fx.rocdl.ballot(Int64.ir_type, live))
             gpu.barrier()
+            # Issue next-tile page_table and +2 index loads so they hide behind
+            # this tile's QK, softmax, and PV.
+            tok_n2 = load_index(t + Int32(2))
+            phys_n1 = load_page(tok_n1)
 
             # K @ Q^T keeps the C fragment token-major per lane: lane holds
             # tokens ng*16 + lane_kg*4 + i for head lane_m, which is the PV
@@ -478,7 +500,7 @@ def build_qsa_sparse_gqa_decode_module(
                     [v0[0], v0[1], v1[0], v1[1]], Int32
                 ).bitcast(BFloat16)
                 next_acc.append(qk_mfma(v_vec8, p_vec8, acc4))
-            results = yield next_acc + [m_new, l_new]
+            results = yield next_acc + [m_new, l_new, tok_n1, tok_n2, phys_n1]
 
         m_final = Float32(results[out_chunks])
         l_final = Float32(results[out_chunks + 1])
