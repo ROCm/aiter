@@ -224,7 +224,7 @@ def test_quant_1x128_e8m0(m, n, q_dtype, h_dtype, shuffle, strided):
 
 
 def _mx32_indices(rows, scale_n):
-    """Flat MX-shuffle index of every valid (row, group) for group size 32."""
+    """Flat MX-shuffle index of every valid (row, group), for any group size."""
     pad = ((scale_n + 7) // 8) * 8
     x = torch.arange(rows)[:, None]
     y = torch.arange(scale_n)[None, :]
@@ -590,6 +590,30 @@ def test_mx_quant_moe_sort_threshold(m, n, h_dtype, q_dtype, pattern=None):
     ), f"{m=} {n=} {h_dtype=} {q_dtype=} {pattern=} {scale_err=} {out_err=}"
 
 
+def test_mx_quant_moe_sort_int32_boundary():
+    """Group size 128 takes the fused kernel at any M: 131072 rows of 16384 columns
+    hold 2^31 elements, one past int32, and every row must still be quantized."""
+    m, n, G, topk, block_m = 1 << 17, 16384, 128, 8, 32
+    row = torch.randn((1, n), dtype=dtypes.bf16)
+    sorted_ids = torch.arange(m, dtype=torch.int32)
+    num_valid_ids = torch.tensor([m, m], dtype=torch.int32)
+    # One broadcast row gives the 2^31-element input without allocating 4 GiB.
+    out, scale = fused_dynamic_mx_quant_moe_sort(
+        row.expand(m, n),
+        sorted_ids,
+        num_valid_ids,
+        m,
+        topk,
+        block_m,
+        quant_dtype=dtypes.fp8,
+        group_size=G,
+    )
+    ref_out, ref_scale = _mx_reference(row, G, dtypes.fp8)
+    got_scale = scale.view(torch.uint8).flatten()[_mx32_indices(m, n // G)]
+    assert torch.equal(got_scale, ref_scale.expand(m, -1)), "scales differ"
+    assert torch.equal(out.view(torch.uint8), ref_out.expand(m, -1)), "data differs"
+
+
 parser = argparse.ArgumentParser(
     formatter_class=argparse.RawTextHelpFormatter,
     description="config input of test",
@@ -788,6 +812,7 @@ if "fp8_mx_nonfinite" in args.quant and get_gfx() in (
         test_mx_quant_moe_sort_threshold(m, n, h_dtype, dtypes.fp8, pattern)
         if pattern in (None, "snan") and get_gfx() != "gfx942":
             test_mx_quant_moe_sort_threshold(m, n, h_dtype, dtypes.fp4x2, pattern)
+    test_mx_quant_moe_sort_int32_boundary()
     # A BF16 Inf beside the finite 2^127 on the generic (group 32 and 128), m32k4 and
     # fused-MoE paths: the scale is 2^127 and the finite value must come out as 1.
     for (m, n), shuffle in itertools.product(((40, 256), (1024, 7168)), [True, False]):

@@ -3759,7 +3759,7 @@ static void fused_dynamic_mx_quant_moe_sort_hip_impl(aiter_tensor_t& output,
 {
     AITER_CHECK(total_routes >= 0, __func__, " total_routes must be non-negative");
     int cols = input.size(-1);
-    int topk = input.numel() / (cols * token_num);
+    int topk = input.numel() / (static_cast<int64_t>(cols) * token_num);
     // One input row per route (stage 2's topk-replicated rows, or top-1
     // routing) versus one per token shared by its routes (stage 1).
     const bool route_owns_row = static_cast<int64_t>(topk) * token_num == total_routes;
