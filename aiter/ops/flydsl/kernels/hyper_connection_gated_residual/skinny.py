@@ -37,6 +37,7 @@ from flydsl.expr.typing import T
 
 from aiter.ops.flydsl.kernels.act import sigmoid_f32
 from aiter.ops.flydsl.kernels.communication_ops_utils import (
+    atomic_add_agent_acq_rel,
     atomic_add_agent_acq_rel_av_none,
     av_store_b128,
 )
@@ -48,12 +49,18 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
     ptr_buf_tensor,
 )
 
-WAVE = 64
-# sc1: agent-visible partial loads. Partials are read across XCDs, which do
-# not share L2.
+from .common import is_skinny_only_arch, wave_size
+
+WAVE = 64  # the grouped up kernel is wave64; RDNA4 runs _build_up_mix_rows
+# CDNA: sc1, agent-visible partial loads (partials are read across XCDs, which
+# do not share L2). RDNA4: the same bit is SCOPE_DEV.
 CPOL_AGENT = 0x10
 DOWN_VEC = 8  # bf16 per 16-byte load
 UP_VEC = 4
+# Most channels per block of the RDNA4 up kernel. A block's output store is
+# chan_per_block bf16 wide; at 16 B or more the kernel runs at the weight-read
+# time, narrower stores were measured 1.5-2.5x slower on gfx1201.
+UP_CHAN_RDNA = 16
 PART_M = 4  # partial slots per column; bounds m_rows
 # i32 per arrival slot: one 128-byte line each, so columns' atomics don't
 # serialize on a shared line.
@@ -86,14 +93,17 @@ def _build_down_fused(
     fold_w: bool = True,
     w_len: int = 0,
     w_bf16: bool = True,
+    rdna: bool = False,
 ):
     # combine=False normalizes the residual as-is: block_output/injection are
     # unread and r2 is not written (the up kernel then reads the residual).
     # fold_w=False applies the norm's (1 + w) to the weight in fp32 instead of
     # expecting it baked into w_dn; w_len selects a shared or per-branch w.
+    # rdna selects wave32 and the plain acq_rel publication (no AV accesses).
+    wave = 32 if rdna else 64
     stream_dim = hidden // hc_count
     cols_per_block = waves_per_block * cols_per_wave
-    per_iter = WAVE * DOWN_VEC
+    per_iter = wave * DOWN_VEC
     assert stream_dim % per_iter == 0, f"stream_dim={stream_dim} % {per_iter}"
     assert n_pad % cols_per_block == 0
     # A 16-byte coherent store carries PART_M f32 dots; more rows spill into
@@ -103,8 +113,8 @@ def _build_down_fused(
     # The arrival counters are never reset; they only have to wrap cleanly.
     assert hc_count & (hc_count - 1) == 0, "hc_count must be a power of two"
     iters = stream_dim // per_iter
-    block_threads = waves_per_block * WAVE
-    log2_wave = int(math.log2(WAVE))
+    block_threads = waves_per_block * wave
+    log2_wave = int(math.log2(wave))
     inv_hc = 1.0 / hc_count
     inv_hs = 1.0 / stream_dim
     total_rows = m_groups * m_rows
@@ -119,7 +129,8 @@ def _build_down_fused(
         name=f"gr_skinny_down_hc{hc_count}_h{hidden}_np{n_pad}_m{m_rows}"
         f"_g{m_groups}_is{inj_stride}_w{waves_per_block}_c{cols_per_wave}"
         f"{'' if combine else '_nocomb'}"
-        f"{'' if fold_w else f'_nw{w_len}' + ('bf16' if w_bf16 else 'f32')}",
+        f"{'' if fold_w else f'_nw{w_len}' + ('bf16' if w_bf16 else 'f32')}"
+        f"{'_rdna' if rdna else ''}",
         known_block_size=[block_threads, 1, 1],
     )
     def kernel(
@@ -135,8 +146,8 @@ def _build_down_fused(
         counters: fx.Tensor,  # [m_groups * n_pad * COUNTER_STRIDE] i32, persistent
     ):
         tid = fx.thread_idx.x
-        wid = tid // WAVE
-        lane = tid % WAVE
+        wid = tid // wave
+        lane = tid % wave
         grp = fx.block_idx.x * waves_per_block + wid
         n0 = grp * cols_per_wave
         mg = fx.block_idx.y
@@ -253,11 +264,11 @@ def _build_down_fused(
                         acc[cc][m] = acc[cc][m] + xe * wv[cc][e]
 
         for sh in range_constexpr(log2_wave):
-            off = WAVE // (2 << sh)
+            off = wave // (2 << sh)
             for m in range_constexpr(m_rows):
-                sq[m] = sq[m] + fx.gpu.shuffle_xor(sq[m], off, WAVE)
+                sq[m] = sq[m] + fx.gpu.shuffle_xor(sq[m], off, wave)
                 for cc in range_constexpr(cols_per_wave):
-                    acc[cc][m] = acc[cc][m] + fx.gpu.shuffle_xor(acc[cc][m], off, WAVE)
+                    acc[cc][m] = acc[cc][m] + fx.gpu.shuffle_xor(acc[cc][m], off, wave)
 
         # After the butterfly every lane holds the same rstd and dots, so lane 0
         # alone stores them and arrives.
@@ -284,6 +295,8 @@ def _build_down_fused(
         slot = fx.Int64(fx.ptrtoint(fx.get_iter(counters))) + fx.Int64(
             (mg * n_pad + grp) * COUNTER_STRIDE
         ) * fx.Int64(4)
+        # RDNA4: the arrival's acquire orders plain loads after it.
+        part_cm = 0 if rdna else CPOL_AGENT
         arrival = fx.Int32(0)
         if is_lane0:
             for cc in range_constexpr(cols_per_wave):
@@ -295,14 +308,27 @@ def _build_down_fused(
                     ]
                     for _ in range_constexpr(PART_M - len(dots)):
                         dots.append(fx.Float32(0.0))
-                    av_store_b128(
-                        part_addr(
-                            mg * part_group_elems
-                            + ((s * n_pad + n0 + cc) * n_chunks + ch) * PART_M
-                        ),
-                        fx.Vector.from_elements(dots, dtype=fx.Float32),
+                    part_off = (
+                        mg * part_group_elems
+                        + ((s * n_pad + n0 + cc) * n_chunks + ch) * PART_M
                     )
-            arrival = fx.Int32(atomic_add_agent_acq_rel_av_none(slot, fx.Int32(1)))
+                    dvec = fx.Vector.from_elements(dots, dtype=fx.Float32)
+                    if const_expr(rdna):
+                        # SCOPE_DEV store, ordered by the acq_rel arrival below.
+                        buf_copy_store(
+                            part_t,
+                            part_off,
+                            dvec,
+                            elem=fx.Float32,
+                            unit_elems=PART_M,
+                            cache_modifier=CPOL_AGENT,
+                        )
+                    else:
+                        av_store_b128(part_addr(part_off), dvec)
+            if const_expr(rdna):
+                arrival = fx.Int32(atomic_add_agent_acq_rel(slot, fx.Int32(1)))
+            else:
+                arrival = fx.Int32(atomic_add_agent_acq_rel_av_none(slot, fx.Int32(1)))
         is_last = (arrival & fx.Int32(hc_count - 1)) == fx.Int32(hc_count - 1)
         writer = is_last & is_lane0
 
@@ -316,7 +342,7 @@ def _build_down_fused(
                         mg * part_group_elems + (n * n_chunks + ch) * PART_M,
                         elem=fx.Float32,
                         unit_elems=PART_M,
-                        cache_modifier=CPOL_AGENT,
+                        cache_modifier=part_cm,
                     )
                 )
                 for ss in range_constexpr(1, hc_count):
@@ -327,7 +353,7 @@ def _build_down_fused(
                             + ((ss * n_pad + n) * n_chunks + ch) * PART_M,
                             elem=fx.Float32,
                             unit_elems=PART_M,
-                            cache_modifier=CPOL_AGENT,
+                            cache_modifier=part_cm,
                         )
                     )
                 for mm in range_constexpr(min(PART_M, m_rows - ch * PART_M)):
@@ -503,25 +529,234 @@ def _build_up_mix_grouped(
     return launch
 
 
+@lru_cache(maxsize=64)
+def _build_up_mix_rows(
+    hidden: int,
+    hc_count: int,
+    lowrank: int,
+    w_len: int,
+    m_rows: int,
+    lora_stride: int,
+    chan_per_block: int,
+    m_groups: int = 1,
+    w_bf16: bool = False,
+):
+    # RDNA4 form of _build_up_mix_grouped. A block is one wave32 per stream and
+    # covers ``chan_per_block`` consecutive channels: each wave reads its rows of
+    # w_up whole (32 lanes x 16 B = one 512 B row per load) and reduces the dots
+    # across the wave. Waves are the unit that has to spread over the CUs, so a
+    # wave owns one stream instead of all hc streams of a channel. The streams'
+    # terms meet in LDS.
+    wave = 32
+    stream_dim = hidden // hc_count
+    assert lowrank % DOWN_VEC == 0
+    assert stream_dim % chan_per_block == 0
+    k_iters = (lowrank + wave * DOWN_VEC - 1) // (wave * DOWN_VEC)
+    ragged = lowrank != k_iters * wave * DOWN_VEC
+    log2_wave = int(math.log2(wave))
+    inv_hc = 1.0 / hc_count
+    block_threads = hc_count * wave
+    shared_w = w_len != hidden
+    total_rows = m_groups * m_rows
+    out_elems = total_rows * stream_dim
+    n_terms = chan_per_block * m_rows
+    assert n_terms <= wave
+
+    @flyc.kernel(
+        name=f"gr_skinny_up_rows_hc{hc_count}_hs{stream_dim}_r{lowrank}_m{m_rows}"
+        f"_g{m_groups}_ls{lora_stride}_c{chan_per_block}"
+        f"{'_wbf16' if w_bf16 else ''}",
+        known_block_size=[block_threads, 1, 1],
+    )
+    def kernel(
+        packed: fx.Tensor,  # [m_rows, lora_stride] bf16, lora is cols [0, lowrank)
+        r2: fx.Tensor,  # [m_rows, hidden] bf16
+        rrms: fx.Tensor,  # [m_rows, hc] f32
+        w: fx.Tensor,  # [w_len] bf16 or f32
+        w_up: fx.Tensor,  # [hidden, lowrank] bf16
+        block_input: fx.Tensor,  # [m_rows, stream_dim] bf16
+    ):
+        tid = fx.thread_idx.x
+        s = tid // wave  # stream of this wave
+        lane = tid % wave
+        c0 = fx.block_idx.x * chan_per_block
+        m_base = fx.block_idx.y * m_rows
+
+        @fx.struct
+        class SharedStorage:
+            terms: fx.Array[fx.Float32, hc_count * n_terms, 16]
+
+        smem = fx.SharedAllocator().allocate(SharedStorage).terms.peek().ptr
+
+        lora_g = GTensor(packed, T.bf16, (1, total_rows * lora_stride))
+        r2_g = GTensor(r2, T.bf16, (1, total_rows * hidden))
+        rrms_g = GTensor(rrms, T.f32, (1, total_rows * hc_count))
+        w_g = GTensor(w, T.bf16 if w_bf16 else T.f32, (1, w_len))
+        wup_g = GTensor(w_up, T.bf16, (1, hidden * lowrank))
+        out_t = _bounded(block_input, fx.BFloat16, out_elems)
+
+        # All loads before the first use; see _build_down_fused.
+        ks = [i * wave * DOWN_VEC + lane * DOWN_VEC for i in range_constexpr(k_iters)]
+        if const_expr(ragged):
+            live = [k < fx.Int32(lowrank) for k in ks]
+            ks = [lv.select(k, fx.Int32(0)) for lv, k in zip(live, ks)]
+        wu_raw = [
+            [
+                wup_g.load(
+                    (s * stream_dim + c0 + r) * lowrank + ks[i], vec_size=DOWN_VEC
+                )
+                for i in range_constexpr(k_iters)
+            ]
+            for r in range_constexpr(chan_per_block)
+        ]
+        lo_raw = [
+            [
+                lora_g.load((m_base + m) * lora_stride + ks[i], vec_size=DOWN_VEC)
+                for m in range_constexpr(m_rows)
+            ]
+            for i in range_constexpr(k_iters)
+        ]
+        wv_raw = [
+            w_g.load(c0 + r if shared_w else s * stream_dim + c0 + r, vec_size=1)
+            for r in range_constexpr(chan_per_block)
+        ]
+        rr_raw = [
+            rrms_g.load((m_base + m) * hc_count + s, vec_size=1)
+            for m in range_constexpr(m_rows)
+        ]
+        r2_raw = [
+            [
+                r2_g.load((m_base + m) * hidden + s * stream_dim + c0 + r, vec_size=1)
+                for m in range_constexpr(m_rows)
+            ]
+            for r in range_constexpr(chan_per_block)
+        ]
+
+        acc = [
+            [fx.Float32(0.0) for _ in range_constexpr(m_rows)]
+            for _ in range_constexpr(chan_per_block)
+        ]
+        for i in range_constexpr(k_iters):
+            for m in range_constexpr(m_rows):
+                lo = fx.Vector(lo_raw[i][m]).to(fx.Float32)
+                for r in range_constexpr(chan_per_block):
+                    wu = fx.Vector(wu_raw[r][i]).to(fx.Float32)
+                    dot = fx.Float32(0.0)
+                    for e in range_constexpr(DOWN_VEC):
+                        dot = dot + lo[e] * wu[e]
+                    if const_expr(ragged):
+                        dot = live[i].select(dot, fx.Float32(0.0))
+                    acc[r][m] = acc[r][m] + dot
+        for sh in range_constexpr(log2_wave):
+            for r in range_constexpr(chan_per_block):
+                for m in range_constexpr(m_rows):
+                    acc[r][m] = acc[r][m] + fx.gpu.shuffle_xor(
+                        acc[r][m], wave // (2 << sh), wave
+                    )
+
+        # After the butterfly every lane holds the dots; lane 0 posts this
+        # stream's gated terms.
+        if lane == fx.Int32(0):
+            for r in range_constexpr(chan_per_block):
+                wv = (
+                    fx.BFloat16(wv_raw[r]).to(fx.Float32)
+                    if w_bf16
+                    else fx.Float32(wv_raw[r])
+                )
+                for m in range_constexpr(m_rows):
+                    r2v = fx.BFloat16(r2_raw[r][m]).to(fx.Float32)
+                    xn = fx.BFloat16(r2v * rr_raw[m] * (fx.Float32(1.0) + wv)).to(
+                        fx.Float32
+                    )
+                    fx.ptr_store(
+                        sigmoid_f32(acc[r][m]) * xn,
+                        smem + (s * n_terms + r * m_rows + m),
+                    )
+        fx.gpu.barrier()
+
+        # Lane t of wave 0 sums the streams' terms of output (r, m) = (t // m_rows,
+        # t % m_rows).
+        writer = (s == fx.Int32(0)) & (lane < fx.Int32(n_terms))
+        if writer:
+            mix = fx.ptr_load(smem + lane, result_type=fx.Float32)
+            for ss in range_constexpr(1, hc_count):
+                mix = mix + fx.ptr_load(
+                    smem + (ss * n_terms + lane), result_type=fx.Float32
+                )
+            r_out = lane // fx.Int32(m_rows)
+            m_out = lane % fx.Int32(m_rows)
+            buf_copy_store(
+                out_t,
+                (m_base + m_out) * stream_dim + c0 + r_out,
+                (mix * fx.Float32(inv_hc)).to(fx.BFloat16),
+                elem=fx.BFloat16,
+            )
+
+    @flyc.jit
+    def launch(
+        packed: fx.Tensor,
+        r2: fx.Tensor,
+        rrms: fx.Tensor,
+        w: fx.Tensor,
+        w_up: fx.Tensor,
+        block_input: fx.Tensor,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        kernel(packed, r2, rrms, w, w_up, block_input).launch(
+            grid=(stream_dim // chan_per_block, m_groups, 1),
+            block=(block_threads, 1, 1),
+            stream=stream,
+        )
+
+    return launch
+
+
 # Temporary diagnostic override for comparing skinny schedules. It is not a
 # supported tuning knob and may be removed once the schedule is finalized.
 _COLS_PER_WAVE = int(os.environ.get("AITER_GR_SKINNY_COLS_PER_WAVE", "2"))
 
 
+def _up_chan(m_rows: int, stream_dim: int) -> int:
+    """Channels per block of the RDNA4 up kernel: lane t of wave 0 reduces one
+    (channel, row) pair, so chan * m_rows <= one wave."""
+    chan = UP_CHAN_RDNA
+    while chan > 1 and (stream_dim % chan or chan * m_rows > 32):
+        chan //= 2
+    return chan
+
+
 @lru_cache(maxsize=64)
+def _skinny_supported(
+    wave: int,
+    hidden: int,
+    n_pad: int,
+    hc_count: int,
+    lowrank: int,
+    waves_per_block: int,
+) -> bool:
+    stream_dim = hidden // hc_count
+    pow2 = hc_count > 0 and hc_count & (hc_count - 1) == 0
+    # The wave32 up kernel owns whole w_up rows, not hc lane groups.
+    up_ok = (
+        lowrank % DOWN_VEC == 0
+        if wave == 32
+        else wave % hc_count == 0 and lowrank % ((wave // hc_count) * UP_VEC) == 0
+    )
+    return (
+        pow2
+        and up_ok
+        and stream_dim % (wave * DOWN_VEC) == 0
+        and n_pad % (waves_per_block * _COLS_PER_WAVE) == 0
+        and stream_dim % waves_per_block == 0
+    )
+
+
 def skinny_supported(
     hidden: int, n_pad: int, hc_count: int, lowrank: int, waves_per_block: int = 4
 ) -> bool:
     """Whether both skinny builders accept this shape (mirrors their asserts)."""
-    stream_dim = hidden // hc_count
-    pow2 = hc_count > 0 and hc_count & (hc_count - 1) == 0
-    return (
-        pow2
-        and WAVE % hc_count == 0
-        and stream_dim % (WAVE * DOWN_VEC) == 0
-        and n_pad % (waves_per_block * _COLS_PER_WAVE) == 0
-        and lowrank % ((WAVE // hc_count) * UP_VEC) == 0
-        and stream_dim % waves_per_block == 0
+    return _skinny_supported(
+        wave_size(), hidden, n_pad, hc_count, lowrank, waves_per_block
     )
 
 
@@ -624,6 +859,7 @@ def skinny_two_kernel(
 
     if cols_per_wave is None:
         cols_per_wave = _COLS_PER_WAVE
+    rdna = is_skinny_only_arch()
     down = _build_down_fused(
         hidden,
         n_pad,
@@ -638,15 +874,16 @@ def skinny_two_kernel(
         fold_w=fold_w,
         w_len=w.numel(),
         w_bf16=w.dtype == torch.bfloat16,
+        rdna=rdna,
     )
-    up = _build_up_mix_grouped(
+    up = (_build_up_mix_rows if rdna else _build_up_mix_grouped)(
         hidden,
         hc_count,
         lowrank,
         w.numel(),
         tokens,
         n_pad,
-        waves_per_block,
+        _up_chan(tokens, stream_dim) if rdna else waves_per_block,
         w_bf16=w.dtype == torch.bfloat16,
     )
     fxs = fx.Stream(stream)
@@ -717,6 +954,7 @@ def skinny_chunked_two_kernel(
 
     if cols_per_wave is None:
         cols_per_wave = _COLS_PER_WAVE
+    rdna = is_skinny_only_arch()
     down = _build_down_fused(
         hidden,
         n_pad,
@@ -732,15 +970,16 @@ def skinny_chunked_two_kernel(
         fold_w=fold_w,
         w_len=w.numel(),
         w_bf16=w.dtype == torch.bfloat16,
+        rdna=rdna,
     )
-    up = _build_up_mix_grouped(
+    up = (_build_up_mix_rows if rdna else _build_up_mix_grouped)(
         hidden,
         hc_count,
         lowrank,
         w.numel(),
         chunk_m,
         n_pad,
-        waves_per_block,
+        _up_chan(chunk_m, stream_dim) if rdna else waves_per_block,
         m_groups,
         w.dtype == torch.bfloat16,
     )
