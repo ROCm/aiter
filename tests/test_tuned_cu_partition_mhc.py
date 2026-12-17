@@ -29,20 +29,20 @@ def test_mhc_policy_lookup(monkeypatch, cu_nums, policy):
 
 
 def test_mhc_policy_follows_the_current_device(monkeypatch):
-    """One process on an MI355X DPX partition (device 0) and an MI355X (device 1)."""
-    devices = {0: (128, 256), 1: (256,)}
-    current = [0]
+    """Both GPUs have 128 CUs, but only device 1 is a partition (MI355X DPX)."""
+    devices = {0: (128,), 1: (128, 256)}
+    current = [1]
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
     monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
     monkeypatch.setattr(mhc, "get_gfx_runtime", lambda: "gfx950")
-    monkeypatch.setattr(mhc, "get_cu_num", lambda: devices[current[0]][0])
+    monkeypatch.setattr(mhc, "get_cu_num", lambda: 128)
     mhc.get_mhc_fused_post_pre_config.cache_clear()
     try:
         config = mhc.get_mhc_fused_post_pre_config(4096, 7168)
         assert config == mhc._mhc_fused_config_gfx950_256(4096, 7168, 128)
-        current[0] = 1
+        current[0] = 0
         config = mhc.get_mhc_fused_post_pre_config(4096, 7168)
-        assert config == mhc._mhc_fused_config_gfx950_256(4096, 7168, 256)
+        assert config == mhc._mhc_fused_config_default(4096, 7168, 128)
     finally:
         mhc.get_mhc_fused_post_pre_config.cache_clear()

@@ -12,7 +12,12 @@ from torch import Tensor
 from aiter import dtypes
 
 from ..jit.core import compile_ops
-from ..jit.utils.chip_info import find_tuned_cu_row, get_cu_num, get_gfx_runtime
+from ..jit.utils.chip_info import (
+    find_tuned_cu_row,
+    get_cu_num,
+    get_gfx_runtime,
+    get_tuned_cu_nums,
+)
 from ..jit.utils.torch_guard import torch_compile_guard
 from ..plugin import route as _route
 
@@ -722,15 +727,17 @@ def get_mhc_fused_post_pre_config(
     of MHC_FUSED_DECODE_CONFIG_GFX950_256 come first. Packed BF16 with shuffled
     residuals has separate GEMM + reduction tuning. K = hidden_size per stream.
     """
+    cu_nums = get_tuned_cu_nums(get_cu_num())
     return _mhc_fused_post_pre_config(
-        get_cu_num(), m, hidden_size, w_preshuffle_bf16, res_preshuffle
+        cu_nums, m, hidden_size, w_preshuffle_bf16, res_preshuffle
     )
 
 
 @functools.lru_cache(maxsize=1024)
 def _mhc_fused_post_pre_config(
-    num_cu, m, hidden_size, w_preshuffle_bf16, res_preshuffle
+    cu_nums, m, hidden_size, w_preshuffle_bf16, res_preshuffle
 ) -> tuple[int, int, int, int]:
+    num_cu = cu_nums[0]
     try:
         arch = get_gfx_runtime()
     except Exception:  # noqa: BLE001
