@@ -25,6 +25,40 @@ SUPPORTED_MMA = {GEMM_DTYPE_BF16: ((16, 16, 32),), GEMM_DTYPE_FP16: ((16, 16, 32
 GEMM_DTYPE_BITS = {GEMM_DTYPE_BF16: 16, GEMM_DTYPE_FP16: 16}
 FRAGMENT_LOAD_BITS = 128
 STORE_VEC_BITS = 128
+# Schedule barrier mask allowing VALU/SALU/VMEM/DS overlap while locking WMMA order
+# (bits 0x1 ALL_ALU and 0x8 MFMA/WMMA cleared).
+_SCHED_BARRIER_LOCK_WMMA = 0x3F6
+
+
+def _interleaved_quadrant_schedule(k_group, half_m_steps, half_n_steps, n_fast):
+    """Return (local_k, m_idx, n_idx) issue order for one interleaved quadrant.
+
+    For k_group > 1, pairs consecutive K-steps on the same accumulator (d1
+    Source C Reuse) with K-zigzag serpentine traversal for A/B operand reuse.
+    """
+    if k_group == 1:
+        quadrant_steps = half_m_steps * half_n_steps
+        return [
+            (
+                (0, step // half_n_steps, step % half_n_steps)
+                if n_fast
+                else (0, step % half_m_steps, step // half_m_steps)
+            )
+            for step in range(quadrant_steps)
+        ]
+    n_outer = half_m_steps if n_fast else half_n_steps
+    n_inner = half_n_steps if n_fast else half_m_steps
+    schedule = []
+    tile_pos = 0
+    for outer in range(n_outer):
+        inners = range(n_inner) if outer % 2 == 0 else range(n_inner - 1, -1, -1)
+        for inner in inners:
+            m_idx, n_idx = (outer, inner) if n_fast else (inner, outer)
+            ks = range(k_group) if tile_pos % 2 == 0 else range(k_group - 1, -1, -1)
+            for lk in ks:
+                schedule.append((lk, m_idx, n_idx))
+            tile_pos += 1
+    return schedule
 
 
 def _validate_interleaved_tile(
@@ -533,54 +567,106 @@ def build_gemm_gfx1250(
                     ]
                 )
 
+            # Group two K-steps for Source C Reuse only when accumulators already
+            # occupy 1 wave/SIMD (m_steps * n_steps > 48), avoiding VGPR occupancy cliffs.
+            k_group = 2 if (wmma_k_steps % 2 == 0 and m_steps * n_steps > 48) else 1
+            num_k_groups = wmma_k_steps // k_group
+            q_wmma_steps = quadrant_steps * k_group
+
             a_first_half = [
-                fx.make_rmem_tensor(fragment_words, fx.Int32)
-                for _ in range_constexpr(half_m_steps)
+                [
+                    fx.make_rmem_tensor(fragment_words, fx.Int32)
+                    for _ in range_constexpr(half_m_steps)
+                ]
+                for _ in range_constexpr(k_group)
             ]
             b_first_half = [
-                fx.make_rmem_tensor(fragment_words, fx.Int32)
-                for _ in range_constexpr(half_n_steps)
+                [
+                    fx.make_rmem_tensor(fragment_words, fx.Int32)
+                    for _ in range_constexpr(half_n_steps)
+                ]
+                for _ in range_constexpr(k_group)
             ]
 
-            def first_half_loads(stage, k_step, parity):
-                a_pointer, a_row_stride = fragment_pointer("a", stage, k_step)
-                b_pointer, b_row_stride = fragment_pointer("b", stage, k_step)
-                a_loads = [
-                    lambda index=index: a_first_half[index].store(
-                        load_packed_fragment(a_pointer, index * a_row_stride)
-                    )
-                    for index in range_constexpr(half_m_steps)
+            def first_half_loads(stage, k_start, parity):
+                a_ptrs = [
+                    fragment_pointer("a", stage, k_start + lk)
+                    for lk in range_constexpr(k_group)
                 ]
-                b_loads = [
-                    lambda index=index: b_first_half[index].store(
-                        load_packed_fragment(b_pointer, index * b_row_stride)
-                    )
-                    for index in range_constexpr(half_n_steps)
+                b_ptrs = [
+                    fragment_pointer("b", stage, k_start + lk)
+                    for lk in range_constexpr(k_group)
                 ]
-                return (a_loads, b_loads) if parity == 0 else (b_loads, a_loads)
+                q3_sched = _interleaved_quadrant_schedule(
+                    k_group, half_m_steps, half_n_steps, parity == 0
+                )
+                late_count = k_group * (half_n_steps if parity == 0 else half_m_steps)
+                late_order = [
+                    (lk, n_idx if parity == 0 else m_idx)
+                    for lk, m_idx, n_idx in q3_sched[-late_count:]
+                ]
+                early_count = half_m_steps if parity == 0 else half_n_steps
+                early_order = [
+                    (lk, idx) for lk in range(k_group) for idx in range(early_count)
+                ]
+                a_early = [
+                    lambda lk=lk, index=idx: a_first_half[lk][index].store(
+                        load_packed_fragment(a_ptrs[lk][0], index * a_ptrs[lk][1])
+                    )
+                    for lk, idx in early_order
+                ]
+                b_late = [
+                    lambda lk=lk, index=idx: b_first_half[lk][index].store(
+                        load_packed_fragment(b_ptrs[lk][0], index * b_ptrs[lk][1])
+                    )
+                    for lk, idx in late_order
+                ]
+                b_early = [
+                    lambda lk=lk, index=idx: b_first_half[lk][index].store(
+                        load_packed_fragment(b_ptrs[lk][0], index * b_ptrs[lk][1])
+                    )
+                    for lk, idx in early_order
+                ]
+                a_late = [
+                    lambda lk=lk, index=idx: a_first_half[lk][index].store(
+                        load_packed_fragment(a_ptrs[lk][0], index * a_ptrs[lk][1])
+                    )
+                    for lk, idx in late_order
+                ]
+                return (a_early, b_late) if parity == 0 else (b_early, a_late)
 
-            def second_half_loads(operand, stage, k_step):
+            def second_half_loads(operand, stage, k_start):
                 count = half_m_steps if operand == "a" else half_n_steps
-                pointer, row_stride = fragment_pointer(operand, stage, k_step)
-                fragments = [None] * count
-                parts = [[] for _ in range_constexpr(count)]
+                ptrs = [
+                    fragment_pointer(operand, stage, k_start + lk)
+                    for lk in range_constexpr(k_group)
+                ]
+                fragments = [[None] * count for _ in range(k_group)]
+                parts = [[[] for _ in range(count)] for _ in range(k_group)]
 
-                def load_part(index, part):
-                    parts[index].append(
+                def load_part(lk, index, part):
+                    pointer, row_stride = ptrs[lk]
+                    parts[lk][index].append(
                         load_fragment_part(
                             pointer, (count + index) * row_stride + part * frag_k_stride
                         )
                     )
                     if const_expr(part == frag_loads - 1):
                         fragment = fx.make_rmem_tensor(fragment_words, fx.Int32)
-                        fragment.store(join_fragment_parts(parts[index]))
-                        fragments[index] = fragment
+                        fragment.store(join_fragment_parts(parts[lk][index]))
+                        fragments[lk][index] = fragment
 
-                loads = {
-                    index * frag_loads
-                    + part: lambda index=index, part=part: load_part(index, part)
+                items = [
+                    (lk, index, part)
+                    for lk in range(k_group)
                     for index in range(count)
                     for part in range(frag_loads)
+                ]
+                loads = {
+                    slot: lambda lk=lk, index=index, part=part: load_part(
+                        lk, index, part
+                    )
+                    for slot, (lk, index, part) in enumerate(items)
                 }
                 return (loads, fragments)
 
@@ -595,35 +681,45 @@ def build_gemm_gfx1250(
             ):
                 if const_expr(before is not None):
                     before()
-                for step in range_constexpr(quadrant_steps):
-                    if const_expr(n_fast):
-                        m_index, n_index = (step // half_n_steps, step % half_n_steps)
-                    else:
-                        m_index, n_index = (step % half_m_steps, step // half_m_steps)
+                sched = _interleaved_quadrant_schedule(
+                    k_group, half_m_steps, half_n_steps, n_fast
+                )
+                for step in range_constexpr(q_wmma_steps):
+                    lk, m_index, n_index = sched[step]
                     acc = accumulators[
                         (m_step_start + m_index) * n_steps + n_step_start + n_index
                     ]
-                    fx.gemm(mma, acc, b_fragments[n_index], a_fragments[m_index], acc)
+                    fx.gemm(
+                        mma,
+                        acc,
+                        b_fragments[lk][n_index],
+                        a_fragments[lk][m_index],
+                        acc,
+                    )
+                    if const_expr(k_group > 1 and (step + 1) % k_group == 0):
+                        rocdl.sched_barrier(_SCHED_BARRIER_LOCK_WMMA)
                     if const_expr(step in loads):
                         loads[step]()
                     if const_expr(step == max(loads, default=-1)):
-                        for _ in range_constexpr(len(loads)):
-                            rocdl.sched_mfma(1)
-                            rocdl.sched_dsrd(frag_loads // 2)
+                        if const_expr(k_group == 1):
+                            for _ in range_constexpr(len(loads)):
+                                rocdl.sched_mfma(1)
+                                rocdl.sched_dsrd(frag_loads // 2)
                         rocdl.sched_barrier(0)
 
             def compute_interleaved_tile(
                 k_tile, has_next_tile, parity, read_stage=None
             ):
                 read_stage = k_tile % stages if read_stage is None else read_stage
-                for k_step in range_constexpr(wmma_k_steps):
-                    at_boundary = k_step == wmma_k_steps - 1
+                for kg in range_constexpr(num_k_groups):
+                    k_start = kg * k_group
+                    at_boundary = kg == num_k_groups - 1
                     next_stage = (
                         (1 - read_stage if stages == 2 else (k_tile + 1) % stages)
                         if at_boundary
                         else read_stage
                     )
-                    next_k_step = 0 if at_boundary else k_step + 1
+                    next_k_start = 0 if at_boundary else (kg + 1) * k_group
 
                     def signal_next_stage(at_boundary=at_boundary):
                         rocdl.sched_barrier(0)
@@ -644,12 +740,12 @@ def build_gemm_gfx1250(
 
                     has_next_step = not at_boundary or has_next_tile
                     early_loads, late_loads = (
-                        first_half_loads(next_stage, next_k_step, parity)
+                        first_half_loads(next_stage, next_k_start, parity)
                         if has_next_step
                         else ([], [])
                     )
-                    refill_step = quadrant_steps // 4
-                    early_load_slots = quadrant_steps - refill_step
+                    refill_step = q_wmma_steps // 4
+                    early_load_slots = q_wmma_steps - refill_step
                     third_quadrant_loads = {refill_step - 1: refill_stage}
                     third_quadrant_loads.update(
                         {
@@ -662,17 +758,17 @@ def build_gemm_gfx1250(
                     )
                     last_quadrant_loads.update(
                         {
-                            quadrant_steps - len(late_loads) + index: load
+                            q_wmma_steps - len(late_loads) + index: load
                             for index, load in enumerate(late_loads)
                         }
                     )
                     if parity == 0:
                         loads, b_second_half = second_half_loads(
-                            "b", read_stage, k_step
+                            "b", read_stage, k_start
                         )
                         compute_quadrant(0, 0, a_first_half, b_first_half, loads, False)
                         loads, a_second_half = second_half_loads(
-                            "a", read_stage, k_step
+                            "a", read_stage, k_start
                         )
                         compute_quadrant(
                             0, half_n_steps, a_first_half, b_second_half, loads, False
@@ -696,11 +792,11 @@ def build_gemm_gfx1250(
                         )
                     else:
                         loads, a_second_half = second_half_loads(
-                            "a", read_stage, k_step
+                            "a", read_stage, k_start
                         )
                         compute_quadrant(0, 0, a_first_half, b_first_half, loads, True)
                         loads, b_second_half = second_half_loads(
-                            "b", read_stage, k_step
+                            "b", read_stage, k_start
                         )
                         compute_quadrant(
                             half_m_steps, 0, a_second_half, b_first_half, loads, True

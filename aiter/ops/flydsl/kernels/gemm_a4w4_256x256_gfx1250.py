@@ -31,6 +31,35 @@ from .gfx1250_cluster import compute_mcast_masks_runtime
 from .kernels_common import format_kernel_name
 from .splitk_fused_epilogue_gfx1250 import emit_fused_splitk_epilogue
 
+# Schedule barrier mask allowing VALU/SALU/VMEM/DS overlap while locking WMMA order
+# (bits 0x1 ALL_ALU and 0x8 MFMA/WMMA cleared) so operand reuse hints stay legal.
+_SCHED_BARRIER_LOCK_WMMA = 0x3F6
+
+
+def _quadrant_snake_schedule(n_m, n_n, k_steps):
+    """Return (i, j, k, reuse_a, reuse_b) for one MXFP4 quadrant.
+
+    Holds the 16-VGPR weight operand (matrix_a = wt[j][k]) across serpentine
+    activation rows (matrix_b = act[i][k]), achieving 87.5% legal operand reuse
+    without FP4 d1 Source C Reuse stalls.
+    """
+    seq = [
+        (i, j, k)
+        for k in range(k_steps)
+        for j in range(n_n)
+        for i in (range(n_m) if j % 2 == 0 else range(n_m - 1, -1, -1))
+    ]
+    out = []
+    for idx, (i, j, k) in enumerate(seq):
+        if idx + 1 < len(seq):
+            ni, nj, nk = seq[idx + 1]
+            ra = nj == j and nk == k
+            rb = ni == i and nk == k
+        else:
+            ra = rb = False
+        out.append((i, j, k, ra, rb))
+    return out
+
 
 class _Operand(NamedTuple):
     """LDS loaders and next-stage seed registers of one WMMA operand and its scales."""
@@ -356,8 +385,8 @@ def launch_gemm_a4w4_256x256(
         wnb = wave_n * warp_tile_n
 
         # matrix_b_scale selects which half of the shared A-scale word this 16-row block uses.
-        wmma_atoms = [
-            fx.make_mma_atom(
+        wmma_atoms = {
+            (sa_sel, ra, rb): fx.make_mma_atom(
                 fx.rocdl.WMMAScale(
                     WMMA_M,
                     WMMA_N,
@@ -366,10 +395,14 @@ def launch_gemm_a4w4_256x256(
                     fx.Float4E2M1FN,
                     fx.Float32,
                     opsel_b=sa_sel,
+                    reuse_a=ra,
+                    reuse_b=rb,
                 )
             )
-            for sa_sel in range_constexpr(2)
-        ]
+            for sa_sel in (0, 1)
+            for ra in (False, True)
+            for rb in (False, True)
+        }
         c_frags = [fx.make_rmem_tensor(16, fx.Float32) for _ in range_constexpr(n_acc)]
         for cf in c_frags:
             cf.store(Vec.filled(16, 0.0, fx.Float32))
@@ -379,10 +412,10 @@ def launch_gemm_a4w4_256x256(
             t.store(v)
             return t
 
-        def _mma_one(wm, wn, k, act, wt, sa_k, sb_k):
+        def _mma_one(wm, wn, k, act, wt, sa_k, sb_k, ra=False, rb=False):
             idx = wm * wmma_n_rep + wn
             fx.gemm(
-                wmma_atoms[wm % 2],
+                wmma_atoms[(wm % 2, ra, rb)],
                 c_frags[idx],
                 wt,
                 act,
@@ -392,15 +425,11 @@ def launch_gemm_a4w4_256x256(
             )
 
         def _mma_at(wm0, wn0, act, wt, sa_k, sb_k, pos, n_fast):
-            """WMMA at linear position `pos` of the wm x wn x k block, minor index first."""
-            n_minor = len(wt) if n_fast else len(act)
-            minor, k, major = (
-                pos % n_minor,
-                (pos // n_minor) % K_STEPS,
-                pos // (n_minor * K_STEPS),
-            )
-            i, j = (major, minor) if n_fast else (minor, major)
-            _mma_one(wm0 + i, wn0 + j, k, act[i][k], wt[j][k], sa_k, sb_k)
+            """WMMA at linear position `pos` using serpentine operand-reuse order."""
+            sched = _quadrant_snake_schedule(len(act), len(wt), K_STEPS)
+            i, j, k, ra, rb = sched[pos]
+            _mma_one(wm0 + i, wn0 + j, k, act[i][k], wt[j][k], sa_k, sb_k, ra=ra, rb=rb)
+            rocdl.sched_barrier(_SCHED_BARRIER_LOCK_WMMA)
 
         cluster.cluster_barrier()
         # Keep fragment displacements as DS immediates inside the K loop.
