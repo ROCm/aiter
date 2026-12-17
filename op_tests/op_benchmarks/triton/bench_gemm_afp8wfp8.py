@@ -10,6 +10,7 @@ Use --test to validate an FP64 reference before timing each shape.
 
 import csv
 import functools
+import json
 import math
 import warnings
 from pathlib import Path
@@ -23,6 +24,7 @@ from aiter.ops.triton.gemm.basic.gemm_afp8wfp8 import (
     gemm_afp8wfp8_preshuffle,
 )
 from aiter.ops.triton.utils._triton import arch_info
+from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
 from op_tests.op_benchmarks.triton.utils.argparse import (
     add_argparse_ff,
     get_do_bench_graph_kwargs,
@@ -37,6 +39,9 @@ from op_tests.op_benchmarks.triton.utils.benchmark_utils import (
 )
 from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
     RotatingBufferBench,
+)
+from op_tests.triton_tests.gemm.basic.test_gemm_afp8wfp8 import (
+    shuffle_scales_for_gluon,
 )
 
 DTYPE_MAP = {
@@ -62,12 +67,17 @@ def generate_inputs(M, N, K, preshuffle, a_group, w_group, transpose):
     return x, w, wk, xs, xsk, ws
 
 
-def _generate_bench_inputs(M, N, K, preshuffle, a_group, w_group, transpose, dtype):
+def _generate_bench_inputs(
+    M, N, K, preshuffle, a_group, w_group, transpose, dtype, scale_mode
+):
     x, w, w_kernel, xs, x_scales_kernel, w_scales = generate_inputs(
         M, N, K, preshuffle, a_group, w_group, transpose
     )
+    x_scales_kernel, w_scales_kernel = shuffle_scales_for_gluon(
+        x_scales_kernel, w_scales, M, N, K, scale_mode
+    )
     y = torch.empty((M, N), dtype=dtype, device=x.device)
-    return x, w, w_kernel, xs, x_scales_kernel, w_scales, y
+    return x, w, w_kernel, xs, x_scales_kernel, w_scales, w_scales_kernel, y
 
 
 def bench_gemm_fn(
@@ -83,8 +93,25 @@ def bench_gemm_fn(
     transpose_x_scale: bool,
     w_scale_group_size: tuple[int, int] = (128, 128),
     test: bool = False,
+    config_overrides: dict | None = None,
 ):
     group_n, group_k = w_scale_group_size
+    config = None
+    assert not config_overrides or (
+        preshuffle and backend == "gluon"
+    ), "--config is for --preshuffle -backend gluon"
+    if preshuffle and backend == "gluon":
+        # The tuned config of this shape, with the --config keys changed. It also gives
+        # the scale layout that the inputs must have.
+        config, _ = get_gemm_config(
+            "GEMM-AFP8WFP8_PRESHUFFLED", M, N, K, backend="gluon"
+        )
+        config.update(config_overrides or {})
+    scale_mode = (config or {}).get("SCALE_MODE", "block")
+    if scale_mode != "block" and (x_scale_group_size != 32 or transpose_x_scale):
+        raise ValueError(
+            f"SCALE_MODE {scale_mode} needs --x-scale-group-size 32 --no-transpose-x-scale"
+        )
     if K % x_scale_group_size or K % group_k or (preshuffle and N % 128):
         warnings.warn(
             f"Skipping M={M} N={N} K={K}: incompatible scale groups or preshuffle alignment."
@@ -102,7 +129,11 @@ def bench_gemm_fn(
     }
     if preshuffle:
         kernel_fn = functools.partial(
-            gemm_afp8wfp8_preshuffle, backend=backend, **kwargs
+            gemm_afp8wfp8_preshuffle,
+            backend=backend,
+            config=config,
+            scale_mode=scale_mode,
+            **kwargs,
         )
     else:
         # Only the preshuffle wrapper has a gluon backend.
@@ -111,22 +142,25 @@ def bench_gemm_fn(
         )
 
     if test:
-        x, w, w_kernel, xs, x_scales_kernel, w_scales, y_ref = _generate_bench_inputs(
-            M,
-            N,
-            K,
-            preshuffle,
-            x_scale_group_size,
-            w_scale_group_size,
-            transpose_x_scale,
-            dtype,
+        x, w, w_kernel, xs, x_scales_kernel, w_scales, w_scales_kernel, y_ref = (
+            _generate_bench_inputs(
+                M,
+                N,
+                K,
+                preshuffle,
+                x_scale_group_size,
+                w_scale_group_size,
+                transpose_x_scale,
+                dtype,
+                scale_mode,
+            )
         )
         out = kernel_fn(
             **{
                 "x": x,
                 w_key: w_kernel,
                 "x_scales": x_scales_kernel,
-                "w_scales": w_scales,
+                "w_scales": w_scales_kernel,
                 "y": y_ref,
             }
         )
@@ -156,10 +190,11 @@ def bench_gemm_fn(
         w_scale_group_size,
         transpose_x_scale,
         dtype,
+        scale_mode,
     )
-    # (x, w, w_kernel, xs, x_scales_kernel, w_scales, y); drop the raw/untransposed
-    # tensors only needed for the --test reference check above
-    _out_vals_keys = ["x", "_", w_key, "_", "x_scales", "w_scales", "y"]
+    # (x, w, w_kernel, xs, x_scales_kernel, w_scales, w_scales_kernel, y); drop the
+    # raw tensors only needed for the --test reference check above
+    _out_vals_keys = ["x", "_", w_key, "_", "x_scales", "_", "w_scales", "y"]
 
     rot_bufs = bencher.build_pool([_p_gen], [_out_vals_keys])
 
@@ -203,6 +238,7 @@ def _bench_args(args):
         "transpose_x_scale": args.transpose_x_scale,
         "w_scale_group_size": tuple(args.w_scale_group_size),
         "test": args.test,
+        "config_overrides": json.loads(args.config),
     }
 
 
@@ -329,6 +365,12 @@ def parse_args(args: list[str] | None = None):
         metavar=("N_GROUP", "K_GROUP"),
         default=(128, 128),
         help="Weight scale block: 1 32, 32 32, or 128 128.",
+    )
+    parser.add_argument(
+        "--config",
+        default="{}",
+        help="JSON of config keys to change in the tuned config, for --preshuffle "
+        'with the gluon backend, for example {"SCALE_MODE": "n32k4", "TDM_FUSION": 1}.',
     )
     parser.add_argument(
         "-test",
