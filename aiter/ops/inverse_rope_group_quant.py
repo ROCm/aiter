@@ -206,31 +206,65 @@ def _inverse_rope_group_quant_native(
         x_scale = torch.empty(shape, dtype=dtypes.fp8_e8m0, device=o.device)
 
     if (
-        _FLYDSL_INVERSE and scale_layout == "row" and quant_group_size == 32
-        and o.is_cuda and o.size(2) > 0 and o.size(2) % 32 == 0 and S > 0
-        and o.dtype == cos_cache.dtype == torch.bfloat16 and positions.dtype == torch.int64
-        and positions.shape == (S,) and cos_cache.size(0) > 0
+        _FLYDSL_INVERSE
+        and scale_layout == "row"
+        and quant_group_size == 32
+        and o.is_cuda
+        and o.size(2) > 0
+        and o.size(2) % 32 == 0
+        and S > 0
+        and o.dtype == cos_cache.dtype == torch.bfloat16
+        and positions.dtype == torch.int64
+        and positions.shape == (S,)
+        and cos_cache.size(0) > 0
         and 0 < cos_cache.size(1) <= o.size(2) // 2
-        and sin_cache.shape == cos_cache.shape and x_fp8.dtype == torch.float8_e4m3fn
+        and sin_cache.shape == cos_cache.shape
+        and x_fp8.dtype == torch.float8_e4m3fn
         and x_scale.dtype in (torch.uint8, dtypes.fp8_e8m0)
         and x_fp8.shape == (S, num_groups, D)
         and x_scale.shape == (S, num_groups, scale_groups)
-        and all(tensor.device == o.device and tensor.is_contiguous()
-                for tensor in (o, positions, cos_cache, sin_cache, x_fp8, x_scale))
+        and all(
+            tensor.device == o.device and tensor.is_contiguous()
+            for tensor in (o, positions, cos_cache, sin_cache, x_fp8, x_scale)
+        )
     ):
         from aiter.jit.utils.chip_info import get_gfx_runtime
 
         if get_gfx_runtime() == "gfx1250":
-            from .flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
+            from .flydsl.kernels.tensor_shim import (
+                _run_compiled,
+                current_stream_arg,
+                ptr_arg,
+            )
+            import flydsl.expr as fx
             from .flydsl.kernels.inverse_rope_mxfp8 import build_inverse_rope
 
-            with torch.cuda.device(o.device):
+            def launch():
                 _run_compiled(
-                    build_inverse_rope(o.device.index, o.size(2), cos_cache.size(1), cos_cache.size(0)),
-                    o, positions, cos_cache, sin_cache, x_fp8.view_as(o),
-                    x_scale.view(torch.uint8).view(S, o.size(1), o.size(2) // 32),
-                    S, o.size(1), current_stream_arg(o.device),
+                    build_inverse_rope(
+                        o.device.index,
+                        o.size(2),
+                        cos_cache.size(1),
+                        cos_cache.size(0),
+                        heads_static=o.size(1),
+                        rows_static=S,
+                    ),
+                    o,
+                    positions,
+                    cos_cache,
+                    sin_cache,
+                    ptr_arg(x_fp8, fx.Float8E4M3FN),
+                    ptr_arg(x_scale, fx.Uint8),
+                    S,
+                    o.size(1),
+                    current_stream_arg(o.device),
                 )
+
+            if torch.cuda.current_device() == o.device.index:
+                launch()
+            else:
+                with torch.cuda.device(o.device):
+                    launch()
             return x_fp8, x_scale
 
     _inverse_rope_group_quant_kernel(
