@@ -810,7 +810,7 @@ def tuned_shapes():
 FALLBACK_PICKS = (
     (1, 1536, 7168, "wmma_t16x512x256_mw1_nw4_nb2_sk1_cm1_cn1"),
     (48, 6400, 7168, "wmma_t64x256x256_mw1_nw4_nb2_sk1_cm1_cn1"),
-    (333, 4096, 1536, "compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm2_cn4"),
+    (333, 4096, 1536, "compute_wmma_t128x128x128_mw2_nw2_nb4_sk1_cm1_cn4"),
     (16384, 7168, 2048, "compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm4_cn4"),
 )
 
