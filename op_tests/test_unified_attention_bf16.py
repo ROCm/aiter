@@ -76,7 +76,6 @@ def _call(
         "softmax_scale": D**-0.5,
         "causal": True,
         "window_size": (-1, -1),
-        "softmax_scale": D**-0.5,
         "softcap": 0,
         "q_descale": None,
         "k_descale": None,
