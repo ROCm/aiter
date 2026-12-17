@@ -87,6 +87,7 @@ ENV_NOT_CODE = frozenset(
         "AITER_UNIFIED_ATTN_FLYDSL_TUNING",
         "AITER_UNIFIED_ATTN_FLYDSL_VARLEN",
         "AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED",
+        "AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA",
         # MegaMoEV2.forward(shared_in=)'s dispatch: whether V4.1-Flash's shared
         # expert runs in the MegaMoE kernels; a shared_in variant is keyed by
         # its own factory arguments (v41_shared, its tile, shared_add).

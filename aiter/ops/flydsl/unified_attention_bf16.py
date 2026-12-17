@@ -6,7 +6,18 @@
 Validated scope: BF16 paged attention on gfx950 with the linear
 ``[blocks, page, kv_heads, dim]`` KV cache, the MiMo V2.6 attention geometry
 (Q/K 192, V/output 128, 16 query heads per KV head), page sizes 64 and 128,
-causal full attention and causal sliding windows.
+causal full attention and causal sliding windows. The KV cache may also be
+float8_e4m3fn with per-tensor ``k_descale``/``v_descale``; queries and output
+stay BF16. The scales are per tensor: the kernels read element 0, so
+a scalar, a one-element tensor or a broadcast view of one is accepted and
+anything addressing more than one element is declined rather than silently read
+as a global scale. Give both or neither, since the Triton fallback reads its
+descales only when both are present. Omitting them is 1.0. The caller owes a
+finite positive ``softmax_scale * k_descale``: the kernels compare unscaled
+maxima and pre-mask with ``-inf``, so a zero or negative K scale yields NaN
+rather than the uniform attention the mathematics would give. Reading the value
+here would synchronize on a device scalar, so that contract belongs to whoever
+produces the scales.
 
 - Uniform query length 1 to 8 per sequence (q holds ``num_seqs *
   max_seqlen_q`` rows; shorter sequences and padding follow ``cu_seqlens_q``),
@@ -26,19 +37,64 @@ causal full attention and causal sliding windows.
 ``flydsl_decline_reason`` names the first unsupported property.
 
 The optimized varlen specialization (``unified_attention_varlen``) covers
-page 128, one KV head, ``max_seqlen_k >= 4096``, a direct-output plan and
-256 CUs. ``AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED=0`` keeps the generic
-varlen kernel while leaving other FlyDSL routes enabled.
+BF16 or FP8 KV, page 128, one KV head, ``max_seqlen_k >= 4096``, a
+direct-output plan and 256 CUs. ``AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED=0``
+keeps the generic varlen kernel while leaving other FlyDSL routes enabled.
+It writes unsplit blocks directly to ``out`` and reduces only split tail blocks.
 
-Hardware: every route accepts any gfx950 device. Only full MI350X and MI355X
-devices have 256 CUs; MI350P and compute-partitioned devices take the generic
-varlen kernel. Correctness depends on the ISA, not the SKU: plans read the
-device's CU count. Performance was measured on MI355X only; MI350X is the same
-chip at a lower power cap and clock, and ``AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED=0``
-or ``AITER_UNIFIED_ATTN_FLYDSL=0`` opts out if it regresses there.
+With FP8 KV it widens V to BF16 (exact) but runs QK as scaled E4M3 MFMAs: Q is
+scaled per row and split into two E4M3 terms, and K is read from LDS unwidened.
+So this is not a quantize-the-cache-only path, and its accuracy is a property
+of Q's distribution rather than of the cache: the two terms add mantissa and
+not exponent range, so a row's components far below the one that sets its scale
+reach neither term. The generic, window and decode routes instead widen both K
+and V and keep Q in BF16, which is distribution-independent;
+``AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED=0`` is the way to get that
+precision for a model whose Q range exceeds what two terms carry.
+``AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA=1`` instead takes one E4M3 Q term and
+quantizes P to E4M3, running PV in E4M3 too. Both the default QK quantization
+and that flag apply only to this specialization.
 
-Compilation: ``softmax_scale`` and the host shapes that pick a route are
-compile-time constants, so each new value compiles (or loads) a kernel.
+That flag is experimental and should not be enabled in serving yet. P is cast
+to E4M3 with no per-row scale, so a probability far enough below its row's peak
+leaves the numerator while the denominator, summed in FP32, keeps it. A row
+that attends sharply over a long context loses the whole tail that way, even
+when the tail carries most of its mass. An aggregate error figure over random
+batches will not show this, because the rows it happens to are rare. Raising P
+into range would need a lower rescale threshold for this path, which costs
+rescales.
+
+Hardware: every route accepts any gfx950 device, and the optimized
+specialization additionally asks for 256 CUs. Correctness depends on the ISA,
+not the SKU: plans read the device's CU count. Everything here, the FP8 routes
+included, was developed and measured on one configuration, a full MI355X
+(gfx950, 8 XCDs, 256 CUs, memory unpartitioned), which is the intended target.
+
+A CU count is not a product identity, so that gate admits more than has been
+validated. Full MI350X also has 256 CUs and takes the specialization unmeasured;
+it is the same chip at a lower power cap and clock, so the schedule should hold,
+but no number here was taken on one. Memory partition mode is not queried
+anywhere, and a mode that changes cache bandwidth would change the tuning
+without changing the gate. MI350P (4 XCDs, 128 CUs) and compute-partitioned
+devices fall below 256 CUs and keep the generic varlen kernel, which is the
+documented fallback. ``AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED=0`` keeps that
+kernel everywhere and ``AITER_UNIFIED_ATTN_FLYDSL=0`` leaves FlyDSL entirely, so
+an unvalidated configuration that regresses has two ways out. Deploying to a
+configuration other than full MI355X should measure it first, or gate the route
+on the device name rather than on the CU count.
+
+Compilation: ``softmax_scale``, page size, KV dtype, sink dtype and the host
+shapes that pick a route are compile-time constants, so each new combination
+of them compiles (or loads) a kernel. Tensor dimensions and strides passed at
+run time do not, unless they select a different one of those keys: a batch
+that grows or sequences that lengthen reuse the kernel already built.
+
+``max_seqlen_k`` is a trusted launch bound rather than a hint, in the same way
+as the scales above: the host sizes the plan, the reducer's partition cap and
+the workspace from it, while the plan on the device reads the actual
+``seqused_k``. It must cover every sequence's length. Only the properties a
+host can see are checked here -- that it fits the block table -- because
+comparing it against ``seqused_k`` would synchronize on device memory.
 
 Graph capture: first run an uncaptured call on the capture stream with the same
 route-selecting host arguments as the call to capture. A larger workspace alone
@@ -56,6 +112,7 @@ from __future__ import annotations
 import functools
 import math
 import os
+import typing
 
 import torch
 from torch._subclasses.fake_tensor import is_fake
@@ -73,6 +130,7 @@ _HEAD_DIM = 192
 _VALUE_DIM = 128
 _GQA = 16
 _PAGE_SIZES = (64, 128)
+_KV_DTYPES = {torch.bfloat16: "bf16", torch.float8_e4m3fn: "fp8"}
 _MAX_QUERY_LENGTH = 8
 _MAX_BATCH = 4096
 # Queries per varlen pseudo-sequence.
@@ -161,8 +219,16 @@ def _varlen_optimized_enabled() -> bool:
     return os.environ.get("AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED", "1") != "0"
 
 
+def _fp8_mfma_enabled() -> bool:
+    return os.environ.get("AITER_UNIFIED_ATTN_FLYDSL_FP8_MFMA", "0") == "1"
+
+
 def _pseudo_capacity(num_tokens, num_seqs, block=_QUERY_BLOCK):
-    # Sequence i has ceil(q_i / b) <= q_i / b + (b - 1) / b query blocks.
+    # An upper bound on the batch's query blocks, from host-visible shapes only:
+    # sequence i has ceil(q_i / b) <= q_i / b + (b - 1) / b of them. Callers size
+    # workspaces by it, so it has to bound the real count; they must not read it
+    # as the count, which it overshoots by up to one block per sequence and by
+    # the whole of any padding row.
     return -(-num_tokens // block) + num_seqs
 
 
@@ -355,7 +421,10 @@ def _common_decline(
         return "disabled by AITER_UNIFIED_ATTN_FLYDSL=0"
     if not q.is_cuda:
         return "query is not on a GPU"
-    if any(is_fake(t) for t in (q, k, v, out, seqused_k, block_table, sinks)):
+    if any(
+        is_fake(t)
+        for t in (q, k, v, out, seqused_k, block_table, sinks, k_descale, v_descale)
+    ):
         # AOT deliberately traces FakeTensors under compile-only. Outside that
         # mode ptr_arg turns them into null pointers, which must never launch.
         from flydsl.utils import env
@@ -367,12 +436,40 @@ def _common_decline(
         return f"requires gfx950, got {arch}"
     if shuffled_kv_cache or k.dim() != 4 or v.dim() != 4:
         return "requires the linear [blocks, page, kv_heads, dim] KV cache"
-    tensors = (("q", q), ("k", k), ("v", v), ("out", out))
-    for name, t in tensors:
+    for name, t in (("q", q), ("out", out)):
         if t.dtype != torch.bfloat16:
-            return f"requires bfloat16 q/k/v/out, got {name} {t.dtype}"
-    if any(x is not None for x in (q_descale, k_descale, v_descale, q_scales)):
-        return "BF16 route takes no q/k/v descales or q_scales"
+            return f"requires bfloat16 q/out, got {name} {t.dtype}"
+    if k.dtype != v.dtype or k.dtype not in _KV_DTYPES:
+        return f"requires bfloat16 or float8_e4m3fn k/v, got {k.dtype}/{v.dtype}"
+    if q_descale is not None or q_scales is not None:
+        return "BF16 queries take no q_descale or q_scales"
+    if k.dtype == torch.bfloat16:
+        if k_descale is not None or v_descale is not None:
+            return "BF16 KV takes no k/v descales"
+    else:
+        for name, s in (("k_descale", k_descale), ("v_descale", v_descale)):
+            if s is None:
+                continue
+            if s.dtype != torch.float32 or s.numel() < 1 or s.device != q.device:
+                return f"{name} must be a float32 tensor on the query device"
+            if s.layout != torch.strided:
+                return f"{name} must be a strided tensor, got {s.layout}"
+            # Per-tensor: the kernels read element 0. Accept what addresses
+            # exactly one element, a scalar or a broadcast view of one as a
+            # serving adapter passes, and decline the rest rather than read a
+            # per-head or per-sequence scale as if it were global.
+            if any(
+                size != 1 and stride != 0 for size, stride in zip(s.shape, s.stride())
+            ):
+                return (
+                    f"{name} is per-tensor: pass a scalar, a one-element tensor "
+                    f"or a broadcast of one, got shape {tuple(s.shape)} with "
+                    f"strides {tuple(s.stride())}"
+                )
+        if (k_descale is None) != (v_descale is None):
+            # Triton's 2D kernel reads its descales only when both are given, so
+            # one alone would mean different math on either side of the fallback.
+            return "k_descale and v_descale must be given together or not at all"
     if output_scale is not None:
         return "output_scale is not supported"
     if alibi_slopes is not None or qq_bias is not None:
@@ -541,6 +638,42 @@ def _partial_need(num_kv_heads, capacity, rows):
     }
 
 
+class _KVLaunch(typing.NamedTuple):
+    """The KV half of a kernel launch: the compile-time ``kv_dtype`` and the four
+    device operands that go with it. Every launcher takes the same five, so they
+    travel as one value instead of four parallel positional arguments, and a
+    callee reads them by name rather than by position."""
+
+    kv_dtype: str
+    k: object
+    v: object
+    k_scale: object
+    v_scale: object
+
+
+def _kv_launch_args(k, v, k_descale, v_descale):
+    """The ping-pong kernel's ``kv_dtype`` and its K, V, K-scale and V-scale
+    launch arguments. FP8 without a descale reads a unit scale."""
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+
+    from .kernels.tensor_shim import ptr_arg
+
+    kv_dtype = _KV_DTYPES[k.dtype]
+    if kv_dtype == "bf16":
+        null = flyc.from_c_void_p(fx.Float32, 0)
+        return _KVLaunch(
+            kv_dtype, ptr_arg(k, fx.BFloat16), ptr_arg(v, fx.BFloat16), null, null
+        )
+    from .pa_decode import _constant_scale
+
+    scales = (
+        ptr_arg(_constant_scale(k.device, 1.0) if s is None else s, fx.Float32)
+        for s in (k_descale, v_descale)
+    )
+    return _KVLaunch(kv_dtype, ptr_arg(k, fx.Int8), ptr_arg(v, fx.Int8), *scales)
+
+
 def _canonical_out(q, out):
     """Whether ``out`` has the dense [tokens, heads, 128] strides that direct
     stores assume. Size-one dimensions can pass ``out.is_contiguous()`` with
@@ -550,10 +683,11 @@ def _canonical_out(q, out):
 
 def _varlen_optimized_eligible(q, k, out, max_seqlen_k):
     """Whether the optimized varlen specialization (``unified_attention_varlen``)
-    covers this call: one KV head, page 128, a context of at least 4096 tokens
-    and a canonical ``out``. Every miss runs the generic varlen kernel.
+    covers this call: BF16 or FP8 KV, one KV head, page 128, a context of at
+    least 4096 tokens and a canonical ``out``. Every miss runs the generic
+    varlen kernel.
     """
-    if not _varlen_optimized_enabled():
+    if not _varlen_optimized_enabled() or k.dtype not in _KV_DTYPES:
         return False
     if k.shape[1] != 128 or k.shape[2] != 1 or int(max_seqlen_k) < 4096:
         return False
@@ -566,9 +700,11 @@ def _varlen_optimized_spec(q, k, out, num_seqs, max_seqlen_k, num_cu):
     # _route has already applied the generic varlen kill switch.
     if not _varlen_optimized_eligible(q, k, out, max_seqlen_k):
         return None
-    # The specialization's schedule is tuned on the 256-CU MI355X. MI350X has the
-    # same 256 CUs and takes it unmeasured; parts with fewer CUs, including
-    # MI355X compute partitions, keep the generic kernel.
+    # The specialization's schedule is tuned on the full MI355X, the one
+    # configuration it was measured on. A CU count is not a product identity:
+    # full MI350X has the same 256 CUs and takes it unmeasured, and memory
+    # partition mode is not read at all. Parts with fewer CUs, including MI350P
+    # and every compute partition, keep the generic kernel.
     if num_cu != 256:
         return None
     from . import unified_attention_varlen
@@ -588,6 +724,8 @@ def _unified_attention_varlen_optimized(
     num_cu,
     spec,
     explicit,
+    k_descale=None,
+    v_descale=None,
 ):
     from . import unified_attention_varlen
 
@@ -606,8 +744,6 @@ def _unified_attention_varlen_optimized(
             workspace["captured"] = True
         return unified_attention_varlen.run(
             q,
-            k,
-            v,
             out,
             cu_seqlens_q,
             seqused_k,
@@ -616,6 +752,10 @@ def _unified_attention_varlen_optimized(
             workspace,
             num_cu,
             spec,
+            _kv_launch_args(k, v, k_descale, v_descale),
+            # Validated by _varlen_optimized_eligible.
+            int(k.shape[1]),
+            fp8_mfma=_fp8_mfma_enabled(),
         )
 
 
@@ -632,6 +772,8 @@ def _unified_attention_varlen(
     explicit,
     query_block=_QUERY_BLOCK,
     uniform=False,
+    k_descale=None,
+    v_descale=None,
 ):
     """Generic varlen launch over pseudo-sequences of ``query_block`` queries.
 
@@ -734,6 +876,9 @@ def _unified_attention_varlen(
                 ptr_arg(psum, fx.Float32),
                 ptr_arg(pout, fx.BFloat16),
             )
+        kv_dtype, k_arg, v_arg, k_scale, v_scale = _kv_launch_args(
+            k, v, k_descale, v_descale
+        )
         compiled = compile_pa_decode_pingpong.lazy(
             head_dim=_HEAD_DIM,
             value_dim=_VALUE_DIM,
@@ -743,13 +888,14 @@ def _unified_attention_varlen(
             softmax_scale=float(softmax_scale),
             varlen=True,
             direct_output=bool(direct),
+            kv_dtype=kv_dtype,
         )
         _run_compiled(
             compiled,
             *partials,
             ptr_arg(q, fx.BFloat16),
-            ptr_arg(k, fx.BFloat16),
-            ptr_arg(v, fx.BFloat16),
+            k_arg,
+            v_arg,
             ptr_arg(block_table, fx.Int32),
             # Read only by the direct-output specialization.
             ptr_arg(out, fx.BFloat16) if direct else null_f32,
@@ -760,6 +906,8 @@ def _unified_attention_varlen(
             ptr_arg(plan.work_info, fx.Int32),
             capacity,
             ptr_arg(query_map, fx.Int32),
+            k_scale,
+            v_scale,
             stream,
         )
         if direct:
@@ -812,6 +960,8 @@ def _unified_attention_uniform(
     sinks,
     explicit,
     query_length,
+    k_descale=None,
+    v_descale=None,
 ):
     """At most ``query_length`` queries per sequence: the plan reads
     ``seqused_k`` directly, and the tile kernel and reducer read each
@@ -867,6 +1017,9 @@ def _unified_attention_uniform(
         live_task_upper_bound = num_kv_heads * min(
             capacity, num_seqs * -(-int(max_seqlen_k) // _PLAN_TILE_TOKENS)
         )
+        kv_dtype, k_arg, v_arg, k_scale, v_scale = _kv_launch_args(
+            k, v, k_descale, v_descale
+        )
         compiled = compile_pa_decode_pingpong.lazy(
             head_dim=_HEAD_DIM,
             value_dim=_VALUE_DIM,
@@ -876,6 +1029,7 @@ def _unified_attention_uniform(
             softmax_scale=float(softmax_scale),
             # One CTA per CU: fuse task pairs when live tasks can exceed the CUs.
             pair_ctas=live_task_upper_bound > num_cu,
+            kv_dtype=kv_dtype,
         )
         null_f32 = flyc.from_c_void_p(fx.Float32, 0)
         _run_compiled(
@@ -884,8 +1038,8 @@ def _unified_attention_uniform(
             ptr_arg(psum, fx.Float32),
             ptr_arg(pout, fx.BFloat16),
             ptr_arg(q, fx.BFloat16),
-            ptr_arg(k, fx.BFloat16),
-            ptr_arg(v, fx.BFloat16),
+            k_arg,
+            v_arg,
             ptr_arg(block_table, fx.Int32),
             # Unread: this route writes partials for the reducer.
             null_f32,
@@ -896,6 +1050,8 @@ def _unified_attention_uniform(
             ptr_arg(plan.work_info, fx.Int32),
             capacity,
             ptr_arg(cu_seqlens_q, fx.Int32),
+            k_scale,
+            v_scale,
             stream,
         )
         output = out.as_strided(
@@ -952,6 +1108,8 @@ def _unified_attention_window(
     window,
     sinks,
     explicit,
+    k_descale=None,
+    v_descale=None,
 ):
     """One CTA per (sequence, KV head) over its window; writes out directly.
 
@@ -1016,6 +1174,9 @@ def _unified_attention_window(
             contexts = seqused_k
             grid_seqs = num_seqs * (query_length // cta_queries)
         sink_dtype = None if sinks is None else _SINK_DTYPES[sinks.dtype]
+        kv_dtype, k_arg, v_arg, k_scale, v_scale = _kv_launch_args(
+            k, v, k_descale, v_descale
+        )
         compiled = compile_pa_decode_pingpong.lazy(
             head_dim=_HEAD_DIM,
             value_dim=_VALUE_DIM,
@@ -1027,6 +1188,7 @@ def _unified_attention_window(
             window=window,
             sink_dtype=sink_dtype,
             seq_query_length=query_length or 0,
+            kv_dtype=kv_dtype,
         )
         sink_arg = ptr_arg(contexts, fx.Int32)
         if sinks is not None:
@@ -1038,8 +1200,8 @@ def _unified_attention_window(
             compiled,
             ptr_arg(out, fx.BFloat16),
             ptr_arg(q, fx.BFloat16),
-            ptr_arg(k, fx.BFloat16),
-            ptr_arg(v, fx.BFloat16),
+            k_arg,
+            v_arg,
             ptr_arg(block_table, fx.Int32),
             int(block_table.shape[1]),
             int(q.stride(0)),
@@ -1049,6 +1211,8 @@ def _unified_attention_window(
             ptr_arg(query_map, fx.Int32),
             grid_seqs,
             num_kv_heads,
+            k_scale,
+            v_scale,
             torch.cuda.current_stream(dev),
         )
     return out
@@ -1121,6 +1285,13 @@ def unified_attention_flydsl(
                 f"{reason}"
             )
         return None
+    if q.shape[0] == 0:
+        # Nothing to attend over, but the routes size their grids from the
+        # sequence count and the captured query bound, not from the row count:
+        # a packed batch of empty sequences launches CTAs whose Q load falls
+        # back to row zero, which this buffer does not have. The contract
+        # checks above have already run, so the answer is the empty out.
+        return out
     if (
         route == "uniform"
         and not explicit
@@ -1142,6 +1313,8 @@ def unified_attention_flydsl(
             min(_sliding_window(window_size), 1 << 30),
             sinks,
             explicit,
+            k_descale=k_descale,
+            v_descale=v_descale,
         )
     if route == "varlen":
         num_cu = _num_cu(q.device.index)
@@ -1161,6 +1334,8 @@ def unified_attention_flydsl(
                 num_cu,
                 spec,
                 explicit,
+                k_descale=k_descale,
+                v_descale=v_descale,
             )
         return _unified_attention_varlen(
             q,
@@ -1173,6 +1348,8 @@ def unified_attention_flydsl(
             softmax_scale,
             block_table,
             explicit,
+            k_descale=k_descale,
+            v_descale=v_descale,
         )
     # pa_decode takes the vectorized rank-5 K/V layout, not this linear cache, so
     # uniform batches launch the ping-pong kernel here. With one task per
@@ -1195,6 +1372,8 @@ def unified_attention_flydsl(
             explicit,
             query_block=int(max_seqlen_q),
             uniform=True,
+            k_descale=k_descale,
+            v_descale=v_descale,
         )
     return _unified_attention_uniform(
         q,
@@ -1209,4 +1388,6 @@ def unified_attention_flydsl(
         sinks,
         explicit,
         int(max_seqlen_q),
+        k_descale=k_descale,
+        v_descale=v_descale,
     )
