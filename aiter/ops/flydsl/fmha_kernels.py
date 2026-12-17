@@ -1800,6 +1800,15 @@ def flydsl_mha_varlen_fwd(
             and not sink_size
             and bias is None
             and sink_ptr is None
+            # The head-dim-80 buffer tiles below have 64 rows, so they read K/V twice
+            # as often as the 128x64 global-load tiles above. Past 512 query rows per
+            # CU the global tiles win: 0.80x of CK's time at 16 heads x 32k, not 1.24x.
+            and (
+                d != 80
+                or total_q * num_heads
+                <= 512
+                * torch.cuda.get_device_properties(q.device).multi_processor_count
+            )
         ):
             if d == 80:
                 # Five 16-column MFMA tiles exactly cover V. 128 keys
