@@ -20,6 +20,13 @@ the two twice with a fresh process each time, then compare the files:
 
     # The same calls under tie='low' or deterministic=True
     python bench_topk_select_routing.py --grid select --tie low -o head_low.csv
+
+    # top_k_per_row_prefill's `sampled` vs its per-row paths past the row cap,
+    # rows ending a share of the pitch or more in (`min_row_len`)
+    python bench_topk_select_routing.py --grid prefill_hint --patterns floor \
+        suffix --prefill-backend sampled -o s.csv
+    python bench_topk_select_routing.py --grid prefill_hint --patterns floor \
+        suffix --prefill-backend per_row -o r.csv
 """
 
 from __future__ import annotations
@@ -51,15 +58,33 @@ GRIDS = {
         "rows": [1, 64, 128, 256, 1024, 4096],
         "widths": [32768, 65536, 131072, 163840, 196608, 262144],
     },
+    # Past `sampled`'s prefill row cap, where `min_row_len` lifts it.
+    "prefill_hint": {
+        "op": "prefill",
+        "k": [512, 1024, 2048],
+        "rows": [65, 128, 256, 512, 1024, 2048, 4096],
+        "widths": [131072, 262144, 524288, 1048576],
+        "fracs": [0.25, 0.5, 0.75, 0.875, 0.9375, 1.0],
+    },
 }
+_FRACS = ("floor", "suffix")  # patterns placed by a share of the width
 FIELDS = ["op", "k", "pattern", "rows", "width", "backend", "us", "ok"]
 
 
-def _ends(pattern, rows, width, k, gen):
-    """Row ends for a pattern: None for dense rows."""
+def _ends(pattern, rows, width, k, gen, frac=None):
+    """Row ends for a pattern: None for dense rows. `floor` and `suffix` start at
+    `frac` of the width: every row ending there (the least a `min_row_len` of
+    it allows), or a causal run from there (an early band of a longer
+    suffix)."""
     dev = "cuda"
     if pattern == "dense":
         return None
+    if pattern in ("floor", "suffix"):
+        low = max(k, math.ceil(frac * width))
+        if pattern == "floor":
+            return torch.full((rows,), low, dtype=torch.int32, device=dev)
+        ends = torch.arange(low, low + rows, dtype=torch.int32, device=dev)
+        return ends.clamp_(max=width)
     if pattern == "full":
         return torch.full((rows,), width, dtype=torch.int32, device=dev)
     if pattern == "causal":
@@ -138,6 +163,40 @@ def _prefill_backend(rows, width, k, dev):
     return "sampled" if use and use(rows, width, 1, k, False, dev) else "per_row"
 
 
+def _prefill_forced(backend, x, starts, stop, idx, rows, width, k, dev):
+    """A prefill call on one backend whatever the routing: `sampled` on a
+    preallocated workspace, or the per-row paths `sampled` is kept off."""
+    import os
+
+    from aiter.ops import topk
+
+    if backend == "sampled":
+        if not topk.topk_sampled_supports(rows, width, k, dev):
+            return None
+        ws = torch.empty(
+            topk.topk_sampled_workspace_size(rows, width, k),
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        return functools.partial(
+            topk.top_k_per_row_prefill_sampled,
+            x, starts, stop, idx, None, rows, width, 1, k, workspace=ws,
+        )  # fmt: skip
+
+    def per_row():
+        saved = os.environ.get("AITER_DISABLE_TOPK_SAMPLED")
+        os.environ["AITER_DISABLE_TOPK_SAMPLED"] = "1"
+        try:
+            topk.top_k_per_row_prefill(x, starts, stop, idx, None, rows, width, 1, k)
+        finally:
+            if saved is None:
+                os.environ.pop("AITER_DISABLE_TOPK_SAMPLED")
+            else:
+                os.environ["AITER_DISABLE_TOPK_SAMPLED"] = saved
+
+    return per_row
+
+
 def run(args):
     import aiter  # noqa: F401
     import aiter.ops.topk_select as ts
@@ -156,8 +215,12 @@ def run(args):
         ts._BACKENDS_BY_TIE[None] = (args.force_backend,)
         ts._choose.cache_clear()
     results = []
+    fracs = args.fracs or grid.get("fracs", [None])
+    patterns = [
+        (p, f) for p in args.patterns for f in (fracs if p in _FRACS else [None])
+    ]
     for k in ks:
-        for pattern in args.patterns:
+        for pattern, frac in patterns:
             for width in widths:
                 for rows in rows_list:
                     if width < k or rows * width > args.max_elems:
@@ -166,7 +229,8 @@ def run(args):
                         rows * 13 + width + k
                     )
                     x = torch.randn(rows, width, device="cuda", generator=gen)
-                    ends = _ends(pattern, rows, width, k, gen)
+                    ends = _ends(pattern, rows, width, k, gen, frac)
+                    label = pattern if frac is None else f"{pattern}{frac:g}"
                     idx = torch.empty(rows, k, dtype=torch.int32, device="cuda")
                     if grid["op"] == "select":
                         try:
@@ -213,6 +277,13 @@ def run(args):
                             1,
                             k,
                         )
+                        if args.prefill_backend != "auto":
+                            backend = args.prefill_backend
+                            fn = _prefill_forced(
+                                backend, x, starts, stop, idx, rows, width, k, dev
+                            )
+                            if fn is None:
+                                continue
 
                     us = _graph_us(fn, args.calls)
                     ok = _correct(x, idx, ends, k)
@@ -220,7 +291,7 @@ def run(args):
                         {
                             "op": grid["op"],
                             "k": k,
-                            "pattern": pattern,
+                            "pattern": label,
                             "rows": rows,
                             "width": width,
                             "backend": backend,
@@ -229,7 +300,7 @@ def run(args):
                         }
                     )
                     print(
-                        f"{grid['op']} k={k} {pattern} {rows}x{width} "
+                        f"{grid['op']} k={k} {label} {rows}x{width} "
                         f"{backend or '?'} {us:.2f} us{'' if ok else ' WRONG'}"
                     )
                     del x, ends, idx
@@ -312,10 +383,20 @@ def main():
         "--patterns",
         nargs="+",
         default=["dense", "short"],
-        choices=["dense", "short", "half", "causal", "full", "tiny"],
+        choices=["dense", "short", "half", "causal", "full", "tiny", "floor", "suffix"],
         help="row ends: none, uniform in [k, width], uniform in [width/2, "
         "width], causal, the full width, or uniform in [k, 4k] -- rows far "
-        "short of a preallocated pitch",
+        "short of a preallocated pitch; floor / suffix: every row at, or a "
+        "causal run from, each --fracs share of the width",
+    )
+    parser.add_argument(
+        "--fracs", type=float, nargs="+", help="floor / suffix shares of the width"
+    )
+    parser.add_argument(
+        "--prefill-backend",
+        choices=["auto", "sampled", "per_row"],
+        default="auto",
+        help="prefill grids: time this backend wherever it serves",
     )
     parser.add_argument(
         "--force-backend", help="time this topk_select backend wherever it serves"
