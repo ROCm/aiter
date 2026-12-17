@@ -3018,6 +3018,105 @@ def test_prefill_sampled_routing():
     print("[prefill_sampled_routing] PASS: by stride0 / rows / k / stable / env")
 
 
+def _prefill_routed(rows, width, k, **kw):
+    """Return the args of the mocked `sampled` launch, or None if it did not run."""
+    x = torch.randn(rows, width, device="cuda")
+    rs, re = _bounds(rows, width)
+    idx = torch.empty(rows, k, dtype=torch.int32, device="cuda")
+    with mock.patch.object(T, "_top_k_per_row_prefill_sampled", autospec=True) as fn:
+        fn.side_effect = lambda *a, **kw: None
+        T.top_k_per_row_prefill(x, rs, re, idx, None, rows, width, 1, k, **kw)
+        return fn.call_args.args if fn.called else None
+
+
+def _masked_topk_matches(x, ends, idx, k):
+    """True when `idx` holds the top-k of each row's first `ends` columns."""
+    col = torch.arange(x.shape[1], device=x.device)
+    live = col[None, :] < ends[:, None].long()
+    ref = x.masked_fill(~live, float("-inf")).topk(k, dim=1).values.sort(1).values
+    got = x.gather(1, idx.long().clamp(min=0)).sort(1).values
+    in_bounds = bool(((idx >= 0) & (idx < ends[:, None])).all())
+    return in_bounds and torch.equal(got, ref)
+
+
+def test_prefill_sampled_min_row_len():
+    """Past the row cap, `sampled` runs only when `min_row_len` reaches the share,
+    and the result matches torch.topk."""
+    width = T._SAMPLED_MIN_STRIDE0.get(get_gfx_runtime())
+    if width is None:
+        print("[prefill_sampled_min_row_len] SKIP: `sampled` does not route here")
+        return
+    rows, k = 2 * T._SAMPLED_PREFILL_MAX_ROWS, _SAMPLED_K
+    num, den = T._SAMPLED_PREFILL_MIN_ROW_SHARE
+    reach = -(-width * num // den)  # the least floor that reaches the share
+    torch.manual_seed(0)
+    for floor, want in ((None, False), (reach - 1, False), (reach, True)):
+        got = _prefill_routed(rows, width, k, min_row_len=floor) is not None
+        assert got == want, f"min_row_len={floor}: routed {got}, expected {want}"
+        ask = T.top_k_per_row_prefill_uses_sampled(rows, width, k, min_row_len=floor)
+        assert ask == want, f"uses_sampled(min_row_len={floor}) = {ask}"
+    assert _prefill_routed(rows, width, k, min_row_len=width, stable=True) is None
+    with mock.patch.dict(os.environ, {"AITER_DISABLE_TOPK_SAMPLED": "1"}):
+        assert _prefill_routed(rows, width, k, min_row_len=width) is None
+        assert not T.top_k_per_row_prefill_uses_sampled(
+            rows, width, k, min_row_len=width
+        )
+    try:
+        T.top_k_per_row_prefill_uses_sampled(rows, width, k, min_row_len=-1)
+        raise AssertionError("min_row_len=-1 must raise")
+    except ValueError:
+        pass
+    # The real kernels: rows ending from the floor up, a causal run.
+    x = torch.randn(rows, width, device="cuda")
+    starts = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    ends = torch.arange(reach, reach + rows, dtype=torch.int32, device="cuda")
+    ends = ends.clamp_(max=width)
+    idx = torch.empty(rows, k, dtype=torch.int32, device="cuda")
+    T.top_k_per_row_prefill(
+        x, starts, ends, idx, None, rows, width, 1, k, min_row_len=reach
+    )
+    assert _masked_topk_matches(x, ends, idx, k), "wrong top-k past the row cap"
+    print("[prefill_sampled_min_row_len] PASS: floor / uses_sampled / env / bounds")
+
+
+def test_prefill_sampled_workspace():
+    """`sampled` uses a large enough `workspace`; a smaller one falls back to the
+    per-row paths; an unusable one raises."""
+    width = T._SAMPLED_MIN_STRIDE0.get(get_gfx_runtime())
+    if width is None:
+        print("[prefill_sampled_workspace] SKIP: `sampled` does not route here")
+        return
+    rows, k = 4, _SAMPLED_K
+    size = T.topk_sampled_workspace_size(rows, width, k)
+    ws = torch.empty(size, dtype=torch.uint8, device="cuda")
+    args = _prefill_routed(rows, width, k, workspace=ws)
+    assert args is not None and args[9] is ws, "`sampled` must run on the workspace"
+    small = torch.empty(size - 1, dtype=torch.uint8, device="cuda")
+    assert _prefill_routed(rows, width, k, workspace=small) is None
+    for bad in (ws.cpu(), torch.empty(size + 1, dtype=torch.uint8, device="cuda")[1:]):
+        try:
+            _prefill_routed(rows, width, k, workspace=bad)
+            raise AssertionError("an unusable workspace must raise")
+        except ValueError:
+            pass
+    # The real kernels, on the caller's buffer and on the fallback.
+    torch.manual_seed(1)
+    x = torch.randn(rows, width, device="cuda")
+    rs, re = _bounds(rows, width)
+    for buf in (ws, small):
+        idx = torch.empty(rows, k, dtype=torch.int32, device="cuda")
+        with mock.patch.object(
+            T, "get_topk_scratch_workspace", wraps=T.get_topk_scratch_workspace
+        ) as own:
+            T.top_k_per_row_prefill(
+                x, rs, re, idx, None, rows, width, 1, k, workspace=buf
+            )
+        sampled_scratch = [c for c in own.call_args_list if c.args[1] == size]
+        assert not sampled_scratch, "`sampled` must not allocate its own scratch"
+        assert _masked_topk_matches(x, re, idx, k), "wrong top-k"
+    print("[prefill_sampled_workspace] PASS: used / fallback / rejected")
+
+
 def _stable_ref(x, starts, ends, k, key):
     """The stable contract (op_tests/test_topk_per_row_stable.py): rank by key, a
     tie to the smaller column, the selected columns ascending; a window of at most
@@ -3192,6 +3291,8 @@ _REGRESSIONS = {
     "flydsl-decode-stable-launch-forms": test_flydsl_decode_stable_launch_forms,
     "flydsl-one-block-long-rows": test_flydsl_one_block_long_rows,
     "sampled-routing": test_prefill_sampled_routing,
+    "sampled-min-row-len": test_prefill_sampled_min_row_len,
+    "sampled-workspace": test_prefill_sampled_workspace,
     "sampled-layout": test_sampled_layout_contract,
     "sampled-nan": test_sampled_nan_order,
     "sampled-overflow": test_sampled_overflow_all_equal,
