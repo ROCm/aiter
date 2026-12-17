@@ -730,6 +730,32 @@ def test_the_spec_plans_what_the_constructor_builds(spec):
     assert built == spec.bundle_plan("gfx950", 256)
 
 
+def test_the_gpu_differential_counts_every_symmetric_allocation(monkeypatch):
+    """The EP8 differential's memory cases count MORI symmetric tensors by the
+    allocator on ``mori.shmem``: the dispatch/combine op's heap and MegaMoE's
+    shared buffers (``_zeroed_sym``) both allocate through it."""
+    import mori.shmem as ms
+    from moe_dispatch import mega_moe_v2_differential as differential
+
+    from aiter.ops.flydsl.communication_ops_host_utils import MoriSymmetricHeap
+    from aiter.ops.flydsl.kernels import flydsl_dispatch_combine_intranode_op as op
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+    monkeypatch.setattr(
+        torch.cuda, "memory_stats", lambda *a, **k: {"requested_bytes.all.current": 0}
+    )
+    monkeypatch.setattr(
+        ms,
+        "mori_shmem_create_tensor",
+        lambda shape, dtype: torch.zeros(shape, dtype=dtype),
+    )
+    heap = object.__new__(MoriSymmetricHeap)  # its constructor needs MORI's PEs
+    with differential._allocations() as allocated:
+        heap.create_tensor((16,), torch.int32)
+        op._zeroed_sym((8,), torch.int32)
+    assert (allocated["tensors"], allocated["symmetric"]) == (2, (16 + 8) * 4)
+
+
 @pytest.mark.parametrize(
     "kw, match",
     [
