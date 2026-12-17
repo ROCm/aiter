@@ -30,6 +30,9 @@ permissions:
 jobs:
   detect_aiter_test_scope:
     name: Detect Aiter Test Scope
+    if: >-
+      github.event.action != 'labeled' ||
+      contains(fromJSON('["run-ci", "ci:mi300x", "ci:multi-gpu"]'), github.event.label.name)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -119,7 +122,17 @@ jobs:
           )
 
           run_tests=false
+          run_multigpu_tests="${HAS_MULTIGPU_LABEL}"
           reason=only_ignored_changed_files
+          for file in "${changed_files[@]}"; do
+            case "${file}" in
+              op_tests/multigpu_tests/*)
+                run_multigpu_tests=true
+                break
+                ;;
+            esac
+          done
+
           for file in "${changed_files[@]}"; do
             case "${file}" in
               .github/workflows/aiter-test.yaml)
@@ -138,7 +151,7 @@ jobs:
           done
 
           echo "run_tests=${run_tests}" >> "$GITHUB_OUTPUT"
-          echo "run_multigpu_tests=${HAS_MULTIGPU_LABEL}" >> "$GITHUB_OUTPUT"
+          echo "run_multigpu_tests=${run_multigpu_tests}" >> "$GITHUB_OUTPUT"
           echo "reason=${reason}" >> "$GITHUB_OUTPUT"
 
           {
@@ -146,18 +159,21 @@ jobs:
             echo
             echo "- Changed files: ${#changed_files[@]}"
             echo "- Aiter tests required: ${run_tests}"
-            echo "- Aiter multi-GPU tests required: ${HAS_MULTIGPU_LABEL}"
+            echo "- Aiter multi-GPU tests required: ${run_multigpu_tests}"
             echo "- Reason: ${reason}"
             if [ "${run_tests}" = "true" ]; then
               echo "Aiter tests are required because at least one changed file matches the Aiter test scope."
-            elif [ "${HAS_MULTIGPU_LABEL}" = "true" ]; then
-              echo "Aiter multi-GPU tests are required because a multi-GPU CI label is present."
+            elif [ "${run_multigpu_tests}" = "true" ]; then
+              echo "Aiter multi-GPU tests are required because a multi-GPU CI label is present or op_tests/multigpu_tests/** changed."
             else
               echo "Aiter tests are not required for this pull request."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
   ci-gate:
+    if: >-
+      github.event.action != 'labeled' ||
+      contains(fromJSON('["run-ci", "ci:mi300x", "ci:multi-gpu"]'), github.event.label.name)
     uses: ./.github/workflows/heavy-ci-gate.yaml # zizmor: ignore[self-repository]
     permissions:
       contents: read
@@ -716,6 +732,7 @@ jobs:
           PR_DRAFT: ${{ github.event.pull_request.draft }}
           EVENT_ACTION: ${{ github.event.action }}
           LABEL_NAME: ${{ github.event.label.name }}
+          REQUEST_MULTIGPU_TESTS: ${{ needs.detect_aiter_test_scope.outputs.run_multigpu_tests }}
         run: |
           set -euo pipefail
 
@@ -743,6 +760,13 @@ jobs:
             echo "run_multigpu_tests=false" >> "$GITHUB_OUTPUT"
             echo "reason=non_multigpu_label" >> "$GITHUB_OUTPUT"
             echo "Aiter multi-GPU tests are skipped for label '${LABEL_NAME}'." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ "${REQUEST_MULTIGPU_TESTS}" = "true" ]; then
+            echo "run_multigpu_tests=true" >> "$GITHUB_OUTPUT"
+            echo "reason=multigpu_requested_after_build" >> "$GITHUB_OUTPUT"
+            echo "Aiter multi-GPU tests are required because a multi-GPU CI label is present or op_tests/multigpu_tests/** changed." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
