@@ -2436,7 +2436,7 @@ def _gemm_a8w8_blockscale_bpreshuffle_native(
     )
     # Triton path first: it allocates its own output, so skip the Y buffer the
     # ck/asm paths below need.
-    if (config is not None and config["libtype"] == "triton") or gfx == "gfx1250":
+    if (config is not None and config["libtype"] == "triton") or is_gfx1250_family(gfx):
         # kernelName optionally carries the backend hint ("triton"/"gluon");
         # anything else -> None (auto gluon->triton detection). config=None lets
         # the triton impl load its own tuned config internally. WQ is already
