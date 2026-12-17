@@ -10,6 +10,7 @@ import torch
 from torch import Generator, Tensor
 
 from ..jit.core import (
+    AITER_ASM_DIR,
     AITER_META_DIR,
     CK_DIR,
     ENABLE_CK,
@@ -26,6 +27,7 @@ from ..jit.utils.mha_recipes import (
 from ..jit.utils.torch_guard import torch_compile_guard
 from ..plugin import route as _route
 from ..utility import dtypes
+from .asm.asm_utils import load_asm_cfg_csv
 
 _FLYDSL_AVAILABLE = importlib.util.find_spec("flydsl") is not None
 
@@ -5537,6 +5539,119 @@ def _mha_batch_prefill(
     return out, softmax_lse, S_dmask, rng_state
 
 
+_BATCH_PREFILL_ASM_CSV_STR_COLS = frozenset(
+    {
+        "dtype",
+        "kv_layout",
+        "lookup_table",
+        "qscale",
+        "abi",
+        "grid_layout",
+        "knl_name",
+        "co_name",
+    }
+)
+
+
+def _can_impl_batch_prefill_asm(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    *,
+    causal: bool = False,
+    window_size=(-1, -1),
+    dropout_p: float = 0.0,
+    logits_soft_cap: float = 0.0,
+    alibi_slopes: Tensor | None = None,
+    return_lse: bool = False,
+    out: Tensor | None = None,
+    kv_last_page_lens: Tensor | None = None,
+    block_table: Tensor | None = None,
+    q_descale: Tensor | None = None,
+    kv_block_descale: Tensor | None = None,
+    sink_ptr: Tensor | None = None,
+    sink_size: int = 0,
+) -> bool:
+    """Whether mha_batch_prefill runs an ASM kernel for this linear K/V call: a
+    fmha_batch_prefill.csv row matches it and fmha_batch_prefill_v3 accepts it.
+    Mirrors mha_fwd_batch_prefill.cu and the mask setup of mha_batch_prefill_kernels.cu.
+    """
+    if (
+        dropout_p > 0.0
+        or logits_soft_cap > 0.0
+        or alibi_slopes is not None
+        or kv_block_descale is not None
+        or sink_ptr is not None
+        or sink_size > 0
+        or kv_last_page_lens is None
+        or k.dim() not in (3, 4)
+    ):
+        return False
+    left, right = (-1 if w >= max_seqlen_k else w for w in window_size[:2])
+    if causal and max_seqlen_q != 1:
+        right = 0
+    if left < 0 and right == 0:
+        mask = 2
+    elif left == -1 and right == -1:
+        mask = 0
+    else:
+        return False
+    fp8 = q.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+    if fp8 and out is not None and out.dtype != torch.bfloat16:
+        return False
+    if fp8:
+        dtype = "fp8bf16"
+    else:
+        dtype = {torch.bfloat16: "bf16", torch.float16: "fp16"}.get(q.dtype)
+    key = (
+        dtype,
+        q.size(-1),
+        v.size(-1),
+        mask,
+        1 if k.dim() == 3 else k.size(1),
+        "linear",
+        "vllm" if block_table is not None else "sglang",
+        "pertensor" if q_descale is not None else "no",
+    )
+    gqa = q.size(1) // k.size(-2)
+    return _batch_prefill_asm_row_accepts(key, max_seqlen_q, return_lse, gqa)
+
+
+# Reads the CSV on the host, so torch.compile can trace the caller.
+@torch.compiler.assume_constant_result
+def _batch_prefill_asm_row_accepts(
+    key: tuple, max_seqlen_q: int, return_lse: bool, gqa: int
+) -> bool:
+    csv_path = os.path.join(
+        AITER_ASM_DIR, get_gfx_runtime(), "fmha_v3_fwd", "fmha_batch_prefill.csv"
+    )
+    if not os.path.isfile(csv_path):
+        return False
+    for cfg in load_asm_cfg_csv(csv_path, _BATCH_PREFILL_ASM_CSV_STR_COLS):
+        if (
+            (
+                cfg["dtype"],
+                cfg["hdim_q"],
+                cfg["hdim_v"],
+                cfg["mask"],
+                cfg["page_size"],
+                cfg["kv_layout"],
+                cfg["lookup_table"],
+                cfg["qscale"],
+            )
+            != key
+            or (cfg["min_seqlen_q"] > 0 and max_seqlen_q < cfg["min_seqlen_q"])
+            or (cfg["max_seqlen_q"] > 0 and max_seqlen_q > cfg["max_seqlen_q"])
+        ):
+            continue
+        return (cfg["lse"] or not return_lse) and not (
+            cfg["gqa_pow2"] and gqa & (gqa - 1)
+        )
+    return False
+
+
 def mha_batch_prefill_func(
     q,
     k,
@@ -5602,7 +5717,31 @@ def mha_batch_prefill_func(
             raise ValueError("K/V linear layout must match page size and head count")
     if k.stride(-1) != 1 or v.stride(-1) != 1:
         raise ValueError("Batch prefill requires K/V with contiguous last dimension")
-    if _FLYDSL_AVAILABLE and is_linear:
+    if (
+        _FLYDSL_AVAILABLE
+        and is_linear
+        and not int(os.environ.get("AITER_DISABLE_FLYDSL_BATCH_PREFILL", "0"))
+        and not _can_impl_batch_prefill_asm(
+            q,
+            k,
+            v,
+            max_seqlen_q,
+            max_seqlen_k,
+            causal=causal,
+            window_size=window_size,
+            dropout_p=dropout_p,
+            logits_soft_cap=logits_soft_cap,
+            alibi_slopes=alibi_slopes,
+            return_lse=return_lse,
+            out=out,
+            kv_last_page_lens=kv_last_page_lens,
+            block_table=block_table,
+            q_descale=q_descale,
+            kv_block_descale=kv_block_descale,
+            sink_ptr=sink_ptr,
+            sink_size=sink_size,
+        )
+    ):
         from .flydsl.fmha_kernels import flydsl_mha_batch_prefill
 
         _flydsl_result = flydsl_mha_batch_prefill(
