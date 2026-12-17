@@ -114,6 +114,15 @@ class TestA16W16TunedConfigLookup(unittest.TestCase):
                 self.assertEqual(tuned_config, row)
                 lookup.assert_not_called()
 
+    def test_hipblaslt_row_in_an_aot_replay_is_used(self):
+        """A replay hides the GPUs, so it must not ask hipBLASLt."""
+        row = {"libtype": "hipblaslt", "solidx": 205437, "kernelName": "tuned_k"}
+        with mock.patch.dict("os.environ", {"AITER_AOT_REPLAY": "1"}):
+            tuned_config, config, lookup = self._hipblaslt_lookup(row, "other_k")
+        self.assertEqual(tuned_config, row)
+        self.assertEqual(config, row)
+        lookup.assert_not_called()
+
     def test_hipblaslt_row_with_unknown_solution_index_is_skipped(self):
         """An index the installed hipBLASLt rejects is treated as stale."""
         row = {"libtype": "hipblaslt", "solidx": 205437, "kernelName": "tuned_k"}

@@ -101,9 +101,10 @@ def _hipblaslt_solution_matches(solidx: int, kernel_name: str) -> bool:
 
     A solution index is valid only for the hipBLASLt version that the row was
     tuned with. Another version can map it to another kernel, which writes a
-    wrong result. A row without a kernel name cannot be checked.
+    wrong result. A row without a kernel name cannot be checked, and an AOT
+    replay (AITER_AOT_REPLAY=1) has no device to check it on.
     """
-    if kernel_name in ("", "nan", "None"):
+    if kernel_name in ("", "nan", "None") or os.getenv("AITER_AOT_REPLAY") == "1":
         return True
     global extensions_created
     if not extensions_created:
