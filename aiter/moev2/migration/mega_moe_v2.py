@@ -171,7 +171,7 @@ def run(call):
 
 
 # AITER_MOEV2=mega_moe_v2 until its EP8 differential passes and it is asked to graduate.
-PATH = paths.Path(NAME, claims, run, entry="mega_v2")
+PATH = paths.Path(NAME, claims, run, entry="mega_v2", tuned_tables=None)
 paths.register(PATH)
 
 

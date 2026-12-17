@@ -190,8 +190,7 @@ class Run:
     `block_size_M`: the caller's, else the plan's. `stage2_args`: what stage 1 took
     for stage 2 (`segments.stage`). `done`: set by a segment that has the answer early
     (a zero-token call, after the sort); the walk stops there. Before the first
-    segment, `c` may be replaced (a contiguous input); a segment may replace `metadata`
-    (`prequant`)."""
+    segment, `c` may be replaced (a contiguous input)."""
 
     c: Call
     metadata: MOEMetadata

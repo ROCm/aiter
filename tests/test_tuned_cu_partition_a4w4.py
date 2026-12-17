@@ -84,7 +84,7 @@ def test_a4w4_lookup_per_device(monkeypatch):
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", cu_nums.get)
     monkeypatch.setattr(gemm_op_a4w4, "get_gfx", lambda: "gfx950")
     monkeypatch.setattr(
-        gemm_op_a4w4, "get_cu_num_custom_op", lambda d: cu_nums[d][0], raising=False
+        gemm_op_a4w4, "get_cu_num_device", lambda d: cu_nums[d][0], raising=False
     )
     lookup = gemm_op_a4w4.get_GEMM_config
     monkeypatch.setattr(lookup, "gemm_dict", A4W4_TABLE, False)
@@ -100,7 +100,7 @@ def test_a4w4_mxscale_lookup_per_device(monkeypatch):
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", cu_nums.get)
     monkeypatch.setattr(gemm_op_a4w4, "get_gfx", lambda: "gfx1250")
     monkeypatch.setattr(
-        gemm_op_a4w4, "get_cu_num_custom_op", lambda d: cu_nums[d][0], raising=False
+        gemm_op_a4w4, "get_cu_num_device", lambda d: cu_nums[d][0], raising=False
     )
     rows = {
         ("gfx1250", 256, 1024, 4096, 4096): ("asm", "full_chip"),

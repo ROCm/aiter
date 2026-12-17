@@ -17,7 +17,7 @@ from ..jit.utils.asm_guard import require_gfx1250_asm
 from ..jit.utils.build_targets import base_gfx_arch
 from ..jit.utils.chip_info import (
     get_cu_num,
-    get_cu_num_custom_op,
+    get_cu_num_device,
     get_tuned_cu_nums,
     log_tuned_cu_fallback,
 )
@@ -117,7 +117,10 @@ def compute_gemm_SplitK(M: int, N: int, K: int, tile_m: int, tile_n: int, tile_k
 
 @functools.lru_cache(maxsize=1024)
 def get_GEMM_config(M: int, N: int, K: int, device: int | None = None):
-    """Tuned row of the shape. device is a HIP ordinal and defaults to the current device."""
+    """Tuned row of the shape.
+
+    device is a torch device index and defaults to the current device.
+    """
     tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_FILE
     warm_up_tuned_shape(tuned_file, N, K)
     if not hasattr(get_GEMM_config, "gemm_dict"):
@@ -141,7 +144,7 @@ def get_GEMM_config(M: int, N: int, K: int, device: int | None = None):
             ).to_dict("index")
             get_GEMM_config.has_gfx = False
     gfx = get_gfx()
-    cu_num = get_cu_num() if device is None else get_cu_num_custom_op(device)
+    cu_num = get_cu_num() if device is None else get_cu_num_device(device)
     if get_GEMM_config.has_gfx:
         config, padded_M = find_tuned_row(
             get_GEMM_config.gemm_dict,
@@ -259,13 +262,13 @@ def _a4w4_mxscale_config(
 ) -> tuple[str, str] | None:
     """(libtype, kernelName) for a gfx1250 shape: the tuned row at M or a padded M (a FlyDSL
     row that cannot launch for the real M is skipped), else the FlyDSL fallback.
-    device is a HIP ordinal and defaults to the current device."""
+    device is a torch device index and defaults to the current device."""
     if not _FLYDSL_AVAILABLE:  # optional dependency: asm serves all
         return None
     from .flydsl.a4w4_mxscale_bpreshuffle_gemm_gfx1250 import a4w4_kernel_launchable
 
     gfx = get_gfx()
-    cu_num = get_cu_num() if device is None else get_cu_num_custom_op(device)
+    cu_num = get_cu_num() if device is None else get_cu_num_device(device)
     warm_up_tuned_shape(
         AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_MXSCALE_BPRESHUFFLE_FILE, N, K
     )
