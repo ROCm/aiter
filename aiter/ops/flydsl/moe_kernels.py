@@ -991,13 +991,14 @@ def compile_flydsl_moe_stage1(
     k_wave: int = 1,
     v2_output_layout: bool = False,
     activation_bf16: bool = False,
-    fp8_scale_rule: str = "nearest",
+    fp8_scale_round: int | None = None,
 ):
     """Compile stage1 kernel (cached via underlying lru_cache).
 
-    ``fp8_scale_rule`` ("nearest" | "ceil448"): e8m0 rule of the mixed kernel's fused
-    fp8 output quant (see ``compile_mixed_moe_gemm1_common``); passed on only when
-    it is not the default, so callers that omit it share one compiled kernel.
+    ``fp8_scale_round`` (``MxScaleRoundMode`` value or ``None``): e8m0 rule of the
+    mixed kernel's fused fp8 output quant (see ``compile_mixed_moe_gemm1_common``);
+    passed on only when it is not the default, so callers that omit it share one
+    compiled kernel.
     """
     if activation_bf16 and act != "silu_clamped":
         raise ValueError("activation_bf16 requires silu_clamped")
@@ -1064,8 +1065,8 @@ def compile_flydsl_moe_stage1(
             k_wave=k_wave,
             v2_output_layout=v2_output_layout,
             **(
-                {"fp8_scale_rule": fp8_scale_rule}
-                if fp8_scale_rule != "nearest"
+                {"fp8_scale_round": int(fp8_scale_round)}
+                if fp8_scale_round is not None
                 else {}
             ),
         )
@@ -1850,7 +1851,7 @@ def _flydsl_moe_stage1_impl(
     fused_shared_w1_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
-    fp8_scale_rule: str = "nearest",
+    fp8_scale_round: int | None = None,
     _compile_kernel=compile_flydsl_moe_stage1,
     _build_mx_args=_s1_args_fp4,
 ):
@@ -2248,8 +2249,8 @@ def _flydsl_moe_stage1_impl(
     # The injected FHMoE compiler does not implement the v2 sorted-row layout.
     if _v2_output_layout:
         compile_kwargs["v2_output_layout"] = True
-    if fp8_scale_rule != "nearest":
-        compile_kwargs["fp8_scale_rule"] = fp8_scale_rule
+    if fp8_scale_round is not None:
+        compile_kwargs["fp8_scale_round"] = int(fp8_scale_round)
     exe = _compile_kernel(**compile_kwargs)
     _run_compiled(exe, args)
 
@@ -2438,14 +2439,16 @@ def flydsl_moe_stage1(
     fused_shared_w1_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
-    fp8_scale_rule: str = "nearest",
+    fp8_scale_round: int | None = None,
 ):
     """Fused gate+up GEMM (MOE stage1).
 
     a: (token_num, model_dim), w1: (E, 2*inter_dim, model_dim) pre-shuffled
     (``gate_mode="gate_only"`` with ``act="relu2"``: (E, inter_dim, model_dim)).
-    ``fp8_scale_rule`` ("nearest" | "ceil448"): e8m0 rule of the fused fp8 output
-    quant of the mixed (fp8/fp4 activation) kernels.
+    ``fp8_scale_round`` (``MxScaleRoundMode`` / ``MxScaleRoundModeInt`` value, or
+    ``None`` for nearest power of two with headroom): e8m0 rule of the fused fp8
+    output quant of the mixed (fp8/fp4 activation) kernels; ``RoundUp`` matches
+    aiter's MXFP8 quantizers bit-exactly.
     model_dim and inter_dim INCLUDE padding (model_dim_pad, inter_dim_pad).
     bias: optional (E, 2*inter_dim) f32 bias added before activation.
     For fp4 stage1, `w1`/`w1_scale` must use the same preshuffle layout as
@@ -2506,7 +2509,7 @@ def flydsl_moe_stage1(
         fused_shared_w1_scale=fused_shared_w1_scale,
         shared_inter_bf16=shared_inter_bf16,
         shared_tile=shared_tile,
-        fp8_scale_rule=fp8_scale_rule,
+        fp8_scale_round=fp8_scale_round,
     )
 
 

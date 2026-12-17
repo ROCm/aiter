@@ -39,6 +39,7 @@ from aiter.ops.flydsl.kernels.act import (
 )
 from aiter.ops.flydsl.kernels.kernels_common import default_f8_type
 from aiter.ops.flydsl.moe_common import GateMode
+from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
 
 from .layout_utils import crd2idx, idx2crd
 from .mfma_epilogues import c_shuffle_epilog, default_epilog
@@ -53,9 +54,16 @@ from .mfma_preshuffle_pipeline import (
     swizzle_xor16,
     tile_chunk_coord_i32,
 )
+from .quant_utils import emit_mx_e8m0_scale
 from .tensor_shim import ptr_rsrc
 
 _VALID_A_DTYPES = frozenset(("fp8", "fp16", "bf16", "int8", "fp4"))
+# MxScaleRoundMode values the fused fp8 output quant accepts (emit_mx_e8m0_scale).
+_MX_ROUND_MODES = frozenset(
+    v
+    for k, v in vars(MxScaleRoundModeInt).items()
+    if not k.startswith("_") and isinstance(v, int)
+)
 _VALID_B_DTYPES = frozenset(("fp8", "fp16", "int8", "int4", "fp4", "mxfp4"))
 
 
@@ -149,7 +157,7 @@ def compile_mixed_moe_gemm1_common(
     shared_expert_id: int | None = None,
     clamp_shared: bool = True,
     v2_output_layout: bool = False,
-    fp8_scale_rule: str = "nearest",
+    fp8_scale_round: int | None = None,
 ):
     """Compile stage1 kernel: act(X @ W_gate.T, X @ W_up.T) -> [tokens*topk, inter_dim].
 
@@ -157,16 +165,22 @@ def compile_mixed_moe_gemm1_common(
     model_dim]`` (no up projection, same preshuffle), one B stream over
     ``[0, inter_dim)`` and the epilogue is ``relu(gate)^2``.
 
-    ``fp8_scale_rule`` selects the e8m0 block scale of the fused fp8 output quant:
-    ``"nearest"`` (default) rounds the block amax to the nearest power of two and
-    takes 8 exponent steps of headroom; ``"ceil448"`` is ``2^ceil(log2(amax / 448))``
-    (the two differ when the amax mantissa is in [1.5, 1.75]). Only the fp8 output
-    quant reads it.
+    ``fp8_scale_round`` selects the e8m0 block scale of the fused fp8 output quant.
+    ``None`` (default) rounds the block amax to the nearest power of two and takes
+    8 exponent steps of headroom. Otherwise it is an ``MxScaleRoundMode`` value
+    (``aiter.utility.mx_types``, int mirror ``MxScaleRoundModeInt``), computed by
+    ``emit_mx_e8m0_scale(..., dtype=FP8_E4M3)`` like aiter's other MX quantizers;
+    ``RoundUp`` is ``2^ceil(log2(amax / 448))``, the rule the MXFP8 input quant
+    uses, so the output scales agree bit-exactly with an external quantizer. The
+    rule does not change accuracy; only the fp8 output quant reads it.
     """
-    if fp8_scale_rule not in ("nearest", "ceil448"):
-        raise ValueError(
-            f"fp8_scale_rule must be 'nearest' or 'ceil448', got {fp8_scale_rule!r}"
-        )
+    if fp8_scale_round is not None:
+        fp8_scale_round = int(fp8_scale_round)
+        if fp8_scale_round not in _MX_ROUND_MODES:
+            raise ValueError(
+                f"fp8_scale_round must be None or an MxScaleRoundMode value "
+                f"{sorted(_MX_ROUND_MODES)}, got {fp8_scale_round!r}"
+            )
     heterogeneous_b = shared_expert_id is not None
     if heterogeneous_b and shared_expert_id != experts - 1:
         raise ValueError(
@@ -302,7 +316,9 @@ def compile_mixed_moe_gemm1_common(
     kw_tag = f"_kw{k_wave}" if k_wave > 1 else ""
     go_tag = "_go" if mock_gate_only else ("_gonly" if gate_only else "")
     # The rule only exists in the fp8 output quant; keep one name per kernel.
-    sc_tag = "_sc448" if need_fp8 and fp8_scale_rule == "ceil448" else ""
+    sc_tag = (
+        f"_mxr{fp8_scale_round}" if need_fp8 and fp8_scale_round is not None else ""
+    )
     gui_tag = "_gui" if gate_up_interleave else ""
     as1_tag = "_as1" if a_scale_one else ""
     xcd_tag = f"_xcd{xcd_swizzle}" if xcd_swizzle > 0 else ""
@@ -2239,7 +2255,6 @@ def compile_mixed_moe_gemm1_common(
                 c256_i32 = fx.Int32(256)
                 c0xFF800000_i32 = fx.Int32(0xFF800000)
                 c0x400000_i32 = fx.Int32(0x400000)
-                c0x1FFFFF_i32 = fx.Int32(0x1FFFFF)
                 c0x7FFFFFFF_i32 = fx.Int32(0x7FFFFFFF)
                 c0x80000000_i32 = fx.Int32(0x80000000)
                 c0x3F800000_i32 = fx.Int32(0x3F800000)
@@ -2297,22 +2312,26 @@ def compile_mixed_moe_gemm1_common(
                             peer = local_max.shuffle_xor(off, c64_i32)
                             local_max = fx.maximumf(local_max, peer)
 
-                        max_i32 = local_max.bitcast(fx.Uint32)
-                        if const_expr(need_fp8 and fp8_scale_rule == "ceil448"):
-                            # 2^ceil(log2(amax/448)): the exponent of amax, +1 when
-                            # its mantissa exceeds 1.75 (448 = 1.75 * 2^8), then the
-                            # 8 steps of headroom below.
-                            max_rounded = (max_i32 + c0x1FFFFF_i32) & fx.Uint32(
-                                c0xFF800000_i32
+                        if const_expr(need_fp8 and fp8_scale_round is not None):
+                            # aiter's MX scale rule; the helper returns the biased
+                            # e8m0 of the scale itself, so no headroom step here.
+                            e8m0_biased = fx.Int32(
+                                emit_mx_e8m0_scale(
+                                    local_max,
+                                    mode=fp8_scale_round,
+                                    dtype=MxDtypeInt.FP8_E4M3,
+                                )
                             )
                         else:
+                            # Nearest power of two of amax, then the headroom below.
+                            max_i32 = local_max.bitcast(fx.Uint32)
                             max_rounded = (max_i32 + c0x400000_i32) & fx.Uint32(
                                 c0xFF800000_i32
                             )
-                        exp_field = max_rounded >> c23_i32
-                        e8m0_biased = fx.max(
-                            fx.Int32(exp_field) - c_headroom_i32, c0_i32
-                        )
+                            exp_field = max_rounded >> c23_i32
+                            e8m0_biased = fx.max(
+                                fx.Int32(exp_field) - c_headroom_i32, c0_i32
+                            )
 
                         quant_exp = c254_i32 - e8m0_biased
                         quant_scale = (quant_exp << c23_i32).bitcast(fx.Float32)

@@ -34,6 +34,7 @@ from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight, shuffle_weigh
 from aiter.test_common import checkAllclose
 from aiter.utility import fp4_utils
 from aiter.utility.fp4_utils import e8m0_shuffle
+from aiter.utility.mx_types import MxScaleRoundModeInt
 
 Q_TYPE = QuantType.per_1x32
 
@@ -1301,7 +1302,7 @@ def test_flydsl_a8w4_gate_only_relu2_per_route(
         w1_scale=shuffle_scale_a16w4(w1_scale.view(E * inter_dim, -1), E, False),
         a1_scale=a_scale_sorted,
         k_wave=k_wave1,
-        fp8_scale_rule="ceil448",
+        fp8_scale_round=MxScaleRoundModeInt.RoundUp,
     )
     routes = flydsl_moe_stage2(
         inter_fp8,
