@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """A6W6, A6W4, A4W6 and mixed MXFP tuned-row lookups on compute partitions.
 
-The partition info is mocked: HIP device 0 is an MI355X in SPX mode (256 CUs)
+The partition info is mocked: torch device 0 is an MI355X in SPX mode (256 CUs)
 and device 1 a partition of an MI355X in DPX mode (128 CUs).
 """
 
@@ -28,7 +28,7 @@ TABLE = {
 def node(monkeypatch):
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", DEVICES.get)
     monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
-    monkeypatch.setattr(chip_info, "_current_device", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
 
 
 @pytest.fixture(autouse=True)
@@ -100,7 +100,7 @@ def test_a6w6_lookup_follows_set_device(monkeypatch):
     monkeypatch.setattr(gemm_op_a6w6, "_load_gemm_a6w6_configs", lambda _: TABLE)
     monkeypatch.setattr(gemm_op_a6w6, "get_gfx", lambda: "gfx950")
     monkeypatch.setattr(gemm_op_a6w6, "get_cu_num", lambda: cu_nums[current["device"]])
-    monkeypatch.setattr(chip_info, "_current_device", lambda: current["device"])
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current["device"])
     for device, expected in [(1, "own_128"), (0, "full_chip"), (1, "own_128")]:
         current["device"] = device
         config = gemm_op_a6w6.get_GEMM_A6W6_config(256, 1024, 4096, "a6w6.csv")
@@ -119,7 +119,6 @@ def test_a6w6_lookup_takes_a_torch_device(monkeypatch, device, expected):
     gpus = {0: ("gfx950", 256), 1: ("gfx950", 128)}
     monkeypatch.setattr(gemm_op_a6w6, "_load_gemm_a6w6_configs", lambda _: TABLE)
     monkeypatch.setattr(gemm_op_a6w6, "_get_device_gfx_cu", gpus.get)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
     config = gemm_op_a6w6.get_GEMM_A6W6_config(
         256, 1024, 4096, "a6w6.csv", device=device
     )
