@@ -267,16 +267,16 @@ def _iod_lookup():
     return _iod_lookup_fn
 
 
-def _s1f_reads_placed() -> bool:
+def _s1f_reads_placed(config) -> bool:
     """Whether the stage-1 GEMM1 reads an IOD-placed W1: its 256 x 256 n/k
     tiles serve the placed layout when the builder reads placed weights."""
     from aiter.ops.flydsl import iod_locality
 
     from .s1f_stage1 import BUILDER_LOC
 
+    layout = iod_locality.w13_tile(2 * config.geometry.inter_dim, config.hidden_dim)
     return bool(
-        BUILDER_LOC
-        and iod_locality.placed_ratio(iod_locality.W13_TILE, _S1F_TILE_N, _S1F_TILE_K)
+        BUILDER_LOC and iod_locality.placed_ratio(layout, _S1F_TILE_N, _S1F_TILE_K)
     )
 
 
@@ -289,7 +289,7 @@ def blocking_reasons(config) -> list:
     """
     reasons = []
     iod = iod_placement_reason()
-    if iod and not _s1f_reads_placed():
+    if iod and not _s1f_reads_placed(config):
         reasons.append(iod)
     if config.dispatch_wire != "fp4":
         reasons.append(f"needs the fp4 dispatch wire, got {config.dispatch_wire}")
