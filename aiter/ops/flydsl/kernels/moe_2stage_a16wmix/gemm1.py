@@ -463,8 +463,7 @@ def _gemm1_body_a16w4(
             for ni in range_constexpr(num_acc_n):
                 g = fx.Float32(fx.Vector(fx.memref_load_vec(acc_gate[mi][ni]))[ii])
                 if const_expr(gate_only):
-                    # relu(g)^2 in f32 (the CK-Tile MoeRelu2 epilogue squares the
-                    # f32 accumulator too), then one bf16 rounding.
+                    # relu(g)^2 in f32, then one bf16 rounding.
                     r = fx.max(g, fx.Float32(0.0))
                     y = r * r
                 else:
@@ -547,9 +546,9 @@ def compile_gemm1_a16w4_port(
 ):
     """a16w4/a16wi4/a16w16 (bf16 A x mxfp4/int4/bf16 W1) fused stage1 builder.
 
-    ``gate_only=True`` with ``act="relu2"`` (Ergo-style gate-only ReLU^2 experts): W1 is
+    ``gate_only=True`` with ``act="relu2"`` (gate-only ReLU^2 experts): W1 is
     ``[E, D_INTER, D_HIDDEN]`` (no up half) in the same N-major preshuffle, one B stream
-    over ``[0, D_INTER)``, epilogue ``relu(gate)^2``; the output layout is unchanged.
+    over ``[0, D_INTER)``, epilogue ``relu(gate)^2``; the output layout is the gated one.
 
     ``w_dtype="fp4"`` (default): in-kernel mxfp4->bf16 upconvert, per-1x32 e8m0 scale.
     ``"int4"`` (a16wi4): packed signed int4 (SAME preshuffle byte layout as mxfp4) +

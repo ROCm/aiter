@@ -1350,6 +1350,11 @@ def _relu2_routes_reference(hidden, weight1, weight2, routing_ids, local_ids):
             {"tile_n": 64, "tile_k": 256, "k_wave": 4},
             {"tile_n": 64, "tile_k": 256, "k_wave": 2},
         ),
+        (
+            16,
+            {"tile_n": 64, "tile_k": 256, "k_wave": 4},
+            {"tile_n": 128, "tile_k": 256, "k_wave": 2, "prefetch": 2},
+        ),
         # Prefill tiles, with and without the pipelined stage-2 K loop.
         (
             32,
@@ -1539,25 +1544,20 @@ def test_stage2_per_route_k_wave_and_prefetch(tile_k, k_wave, prefetch):
     assert err == 0, err
 
 
-def test_relu2_routes_table_names_round_trip():
-    """Every kernel name in the shipped table parses into stage kwargs that give
-    the name back, and both stages of a row share the activation type and block."""
-    import csv
+def test_relu2_routes_table_loads():
+    """Every row of the shipped table loads into kwargs the stage functions take."""
+    import inspect
 
     from aiter.ops.flydsl import moe_relu2_routes as routes
+    from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage1, flydsl_moe_stage2
 
-    with open(routes.DEFAULT_TABLE, newline="", encoding="utf-8") as source:
-        rows = list(csv.DictReader(source))
-    assert rows
-    for row in rows:
-        parsed = [routes.stage_kwargs(row[f"kernelName{i}"]) for i in (1, 2)]
-        for name, (stage, a_dtype, block_m, kwargs) in zip(
-            (row["kernelName1"], row["kernelName2"]), parsed
-        ):
-            assert routes.stage_name(stage, a_dtype, block_m, **kwargs) == name
-            assert (a_dtype, block_m) == (row["a_dtype"], parsed[0][2]), name
-    with pytest.raises(ValueError, match="unknown option"):
-        routes.stage_kwargs("flydsl_moe2_abf16_wfp4_bf16_t16x64x256_routes_w3")
+    table = routes._load(str(routes.DEFAULT_TABLE))
+    assert table
+    for stage, fn in ((1, flydsl_moe_stage1), (2, flydsl_moe_stage2)):
+        accepted = set(inspect.signature(fn).parameters)
+        for rows in table.values():
+            for _, config in rows:
+                assert set(config[1 + stage]) <= accepted, config
 
 
 def test_relu2_routes_config(tmp_path, monkeypatch):
@@ -1566,9 +1566,10 @@ def test_relu2_routes_config(tmp_path, monkeypatch):
     at that token count only if it is at least 1% faster than bf16."""
     from aiter.ops.flydsl import moe_relu2_routes as routes
 
-    rows = [
-        "gfx,cu_num,token,model_dim,inter_dim,expert,topk,a_dtype,us,kernelName1,kernelName2"
-    ]
+    stages = [c for stage in (1, 2) for c, _, _ in routes._STAGE_COLUMNS[stage]]
+    rows = [",".join([*routes._KEY[:-1], "token", "a_dtype", "block_m", *stages, "us"])]
+    # tile_n 128, tile_k 256 and default options for both stages.
+    options = "128,256,0,0,1,0,128,256,0,0,1,0,0"
     for token, a_dtype, block_m, us in (
         (16, "bf16", 16, 30.0),
         (256, "bf16", 32, 200.0),
@@ -1577,13 +1578,9 @@ def test_relu2_routes_config(tmp_path, monkeypatch):
         (1024, "fp8", 64, 398.0),
         (4096, "bf16", 32, 900.0),
     ):
-        kernels = [
-            routes.stage_name(stage, a_dtype, block_m, tile_n=128, tile_k=256)
-            for stage in (1, 2)
-        ]
         rows.append(
-            f"{get_gfx_runtime()},{get_cu_num()},{token},1024,512,8,4,{a_dtype},{us},"
-            f"{kernels[0]},{kernels[1]}"
+            f"{get_gfx_runtime()},{get_cu_num()},1024,512,8,4,{token},{a_dtype},"
+            f"{block_m},{options},{us}"
         )
     table = tmp_path / "tuned.csv"
     table.write_text("\n".join(rows) + "\n")
@@ -1608,6 +1605,9 @@ def test_relu2_routes_config(tmp_path, monkeypatch):
         assert config(4, 2048, 512, 8, 4, a_dtypes=both) is None
         with pytest.raises(ValueError):
             config(4, 1024, 512, 8, 4, a_dtypes=("fp4",))
+        monkeypatch.setenv(routes.TABLE_ENV, str(tmp_path / "missing.csv"))
+        with pytest.raises(FileNotFoundError):
+            config(4, 1024, 512, 8, 4, a_dtypes=both)
     finally:
         routes.clear_cache()
 

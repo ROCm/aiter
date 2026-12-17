@@ -7,83 +7,48 @@ The route stages are ``flydsl_moe_stage1`` with ``act="relu2"`` and
 ``gate_mode="gate_only"`` (W1 is ``[E, inter_dim, model_dim]``), and
 ``flydsl_moe_stage2`` with ``mode="reduce"`` and ``return_per_slot=True``: one
 unweighted output row per route. Stage 1 reads bf16 activations (a16w4) or MXFP8
-activations quantized by ``fused_dynamic_mxfp8_quant_moe_sort`` (a8w4); with MXFP8 it
-writes an MXFP8 intermediate with the ``ceil448`` scale rule.
+activations quantized by ``fused_dynamic_mxfp8_quant_moe_sort`` (a8w4).
 
-``relu2_routes_config`` reads ``tuned_flydsl_relu2_routes.csv``: per shape, token
-tier and activation type, the two stages as kernel names (``stage_name``, which
-lists the stage kwargs that differ from the stage functions' defaults) and the
-route pipeline's time in microseconds (sort, MXFP8 quant and both stages).
-
-The rows are picked by hand, timing the whole pipeline on routing captured from
-serving, with the expert weights out of cache as in a forward pass. TODO: tune them with ``gemm_moe_tune.py`` once its EP routing is no longer
-balanced: with every expert at ``token * topk / experts`` rows it favors block
-sizes that lose on the skewed routing of serving.
+``relu2_routes_config`` reads ``tuned_flydsl_relu2_routes.csv``, laid out like
+``tuned_flydsl_moe_a16w4.csv``: per shape, token tier and activation type, the sort
+block, one column per stage option and the route pipeline's time in microseconds
+(sort, MXFP8 quant and both stages). Rows are timed on captured EP routing with cold
+weights; ``gemm_moe_tune.py`` times balanced EP routing, which picks different tiles.
 """
 
 import csv
 import functools
 import os
-import re
 from pathlib import Path
 from types import MappingProxyType
 from typing import NamedTuple
 
-# Stage kwargs a name can carry: (name tag, kwarg). A tag is written when the kwarg
-# differs from the stage function's default (0 for these, 1 for k_wave).
-_INT_KNOBS = (
-    ("bnt", "b_nt"),
-    ("xcd", "xcd_swizzle"),
-    ("kw", "k_wave"),
-    ("pf", "prefetch"),
-)
-_DEFAULTS = {"b_nt": 0, "xcd_swizzle": 0, "k_wave": 1, "prefetch": 0}
-_ASYNC = "ac"
-_STAGE_TAG = {1: "gonly", 2: "routes"}
-_NAME = re.compile(
-    r"flydsl_moe(?P<stage>[12])_a(?P<a>bf16|fp8)_wfp4_(?P<out>bf16|fp8)_"
-    r"t(?P<tile_m>\d+)x(?P<tile_n>\d+)x(?P<tile_k>\d+)_(?:gonly|routes)"
-    r"(?P<opts>(?:_[a-z]+\d*)*)"
-)
+_KEY = ("gfx", "cu_num", "hidden_dim", "inter_dim", "experts", "topk", "a_dtype")
+# Per stage: (column, kwarg, default). Defaults are those of the stage functions;
+# the configs carry only the kwargs that differ from them.
+_STAGE_COLUMNS = {
+    1: (
+        ("stage1_n", "tile_n", None),
+        ("stage1_k", "tile_k", None),
+        ("stage1_b_nt", "b_nt", 0),
+        ("stage1_xcd_swizzle", "xcd_swizzle", 0),
+        ("stage1_k_wave", "k_wave", 1),
+        ("stage1_async_copy", "use_async_copy", 0),
+    ),
+    2: (
+        ("stage2_n", "tile_n", None),
+        ("stage2_k", "tile_k", None),
+        ("stage2_b_nt", "b_nt", 0),
+        ("stage2_xcd_swizzle", "xcd_swizzle", 0),
+        ("stage2_k_wave", "k_wave", 1),
+        ("stage2_prefetch", "prefetch", 0),
+        ("stage2_async_copy", "use_async_copy", 0),
+    ),
+}
 
 TABLE_ENV = "AITER_CONFIG_FLYDSL_RELU2_ROUTES"
 _CONFIGS = Path(__file__).resolve().parents[2] / "configs"
 DEFAULT_TABLE = _CONFIGS / "tuned_flydsl_relu2_routes.csv"
-
-
-def stage_name(stage: int, a_dtype: str, tile_m: int, **kwargs) -> str:
-    """Kernel name of a route stage; ``kwargs`` are the stage kwargs besides
-    ``tile_m`` (``tile_n``, ``tile_k`` and any of the tunable knobs)."""
-    out = a_dtype if stage == 1 else "bf16"
-    name = (
-        f"flydsl_moe{stage}_a{a_dtype}_wfp4_{out}_"
-        f"t{tile_m}x{kwargs['tile_n']}x{kwargs['tile_k']}_{_STAGE_TAG[stage]}"
-    )
-    for tag, key in _INT_KNOBS:
-        value = kwargs.get(key, _DEFAULTS[key])
-        if value != _DEFAULTS[key]:
-            name += f"_{tag}{value}"
-    if kwargs.get("use_async_copy"):
-        name += f"_{_ASYNC}"
-    return name
-
-
-def stage_kwargs(name: str) -> tuple[int, str, int, dict]:
-    """``(stage, a_dtype, tile_m, kwargs)`` of a ``stage_name`` name."""
-    match = _NAME.fullmatch(name)
-    if match is None:
-        raise ValueError(f"not a ReLU² route stage name: {name!r}")
-    kwargs = {"tile_n": int(match["tile_n"]), "tile_k": int(match["tile_k"])}
-    tags = dict(_INT_KNOBS)
-    for opt in match["opts"].split("_")[1:]:
-        if opt == _ASYNC:
-            kwargs["use_async_copy"] = True
-            continue
-        tag = opt.rstrip("0123456789")
-        if tag not in tags or tag == opt:
-            raise ValueError(f"unknown option {opt!r} in {name!r}")
-        kwargs[tags[tag]] = int(opt[len(tag) :])
-    return int(match["stage"]), match["a"], int(match["tile_m"]), kwargs
 
 
 class RouteConfig(NamedTuple):
@@ -98,33 +63,36 @@ class RouteConfig(NamedTuple):
     us: float
 
 
+def _stage_kwargs(row: dict, stage: int) -> MappingProxyType:
+    kwargs = {}
+    for column, kwarg, default in _STAGE_COLUMNS[stage]:
+        value = int(row[column])
+        if value != default:
+            kwargs[kwarg] = bool(value) if kwarg == "use_async_copy" else value
+    return MappingProxyType(kwargs)
+
+
 @functools.cache
 def _load(path: str) -> dict[tuple, list[tuple[int, RouteConfig]]]:
-    """{(gfx, cu_num, model_dim, inter_dim, expert, topk, a_dtype): [(token, config)]},
-    token-sorted."""
+    """{(gfx, cu_num, hidden_dim, inter_dim, experts, topk, a_dtype): [(token,
+    config)]}, token-sorted."""
     table: dict[tuple, list[tuple[int, RouteConfig]]] = {}
     try:
         with open(path, newline="", encoding="utf-8") as source:
             rows = list(csv.DictReader(source))
     except FileNotFoundError:
+        if path != str(DEFAULT_TABLE):
+            raise
         return table
     for row in rows:
-        a_dtype = row["a_dtype"]
-        stages = [stage_kwargs(row[f"kernelName{i}"]) for i in (1, 2)]
-        block_m = stages[0][2]
-        if any(s[1] != a_dtype or s[2] != block_m for s in stages):
-            raise ValueError(f"ReLU² route row with mismatched kernels: {row}")
-        key = (
-            row["gfx"],
-            int(row["cu_num"]),
-            *(int(row[c]) for c in ("model_dim", "inter_dim", "expert", "topk")),
-            a_dtype,
-        )
+        if row["a_dtype"] not in ("bf16", "fp8"):
+            raise ValueError(f"ReLU² route row with a_dtype {row['a_dtype']!r}")
+        key = tuple(row[c] if c in ("gfx", "a_dtype") else int(row[c]) for c in _KEY)
         config = RouteConfig(
-            a_dtype,
-            block_m,
-            MappingProxyType(stages[0][3]),
-            MappingProxyType(stages[1][3]),
+            row["a_dtype"],
+            int(row["block_m"]),
+            _stage_kwargs(row, 1),
+            _stage_kwargs(row, 2),
             float(row["us"]),
         )
         table.setdefault(key, []).append((int(row["token"]), config))
@@ -166,8 +134,9 @@ def relu2_routes_config(
     only when its row is at least ``FP8_MIN_GAIN`` faster than bf16's (the MXFP8
     row's time includes the input quantization). MXFP8 changes the inputs of both
     GEMMs, so accept it only for experts trained with MXFP8 activations or on the
-    user's request. The table is ``$AITER_CONFIG_FLYDSL_RELU2_ROUTES``, else the
-    shipped one; edits to a table already read need ``clear_cache()``.
+    user's request. The table is ``$AITER_CONFIG_FLYDSL_RELU2_ROUTES`` (which must
+    exist), else the shipped one; edits to a table already read need
+    ``clear_cache()``.
     """
     path = os.environ.get(TABLE_ENV) or str(DEFAULT_TABLE)
     return _config(path, token, model_dim, inter_dim, experts, topk, tuple(a_dtypes))

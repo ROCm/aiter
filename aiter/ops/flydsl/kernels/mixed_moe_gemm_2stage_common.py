@@ -155,13 +155,13 @@ def compile_mixed_moe_gemm1_common(
 
     ``gate_mode=GateMode.GATE_ONLY`` with ``act="relu2"``: W1 is ``[E, inter_dim,
     model_dim]`` (no up projection, same preshuffle), one B stream over
-    ``[0, inter_dim)`` and the epilogue is ``relu(gate)^2`` (Ergo-style experts).
+    ``[0, inter_dim)`` and the epilogue is ``relu(gate)^2``.
 
     ``fp8_scale_rule`` selects the e8m0 block scale of the fused fp8 output quant:
     ``"nearest"`` (default) rounds the block amax to the nearest power of two and
-    takes 8 exponent steps of headroom; ``"ceil448"`` is the OCP / vLLM
-    ``kMxfp8Dynamic`` rule ``2^ceil(log2(amax / 448))`` (the two differ when the amax
-    mantissa is in [1.5, 1.75]). Only the fp8 output quant reads it.
+    takes 8 exponent steps of headroom; ``"ceil448"`` is ``2^ceil(log2(amax / 448))``
+    (the two differ when the amax mantissa is in [1.5, 1.75]). Only the fp8 output
+    quant reads it.
     """
     if fp8_scale_rule not in ("nearest", "ceil448"):
         raise ValueError(
@@ -1956,8 +1956,8 @@ def compile_mixed_moe_gemm1_common(
 
                 def activate_pair(g, u):
                     if const_expr(act == "relu2"):
-                        # Gate-only ReLU^2 (no up operand): relu(g)^2 in f32, as the
-                        # CK-Tile MoeRelu2 epilogue and the a16w4 port compute it.
+                        # Gate-only ReLU^2 (no up operand): relu(g)^2 in f32, then
+                        # one bf16 rounding.
                         r = fx.maximumf(g, c0_f32_act)
                         return r * r
                     if const_expr(act == "silu"):

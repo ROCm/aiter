@@ -316,8 +316,7 @@ def flydsl_a16w4_gemm1(
             shared_k_wave=shared_k_wave,
             shared_w_dtype=sh_wd if sh_wd != "bf16" else None,
         ),
-        # Only passed when set: keeps the functools.cache key of the gated
-        # kernels unchanged.
+        # Passed only when set, so callers that omit it share one compiled kernel.
         **({"gate_only": True} if gate_only else {}),
     )
     max_m_blocks = int(sorted_expert_ids.numel())
@@ -515,7 +514,8 @@ def flydsl_a16w4_gemm2(
             shared_tile_k=shared_tile_k,
             shared_w_dtype=sh_wd if sh_wd != "bf16" else None,
         ),
-        # Only passed when unweighted: keeps the weighted kernels' cache key.
+        # Passed only when unweighted, so weighted callers share one compiled
+        # kernel.
         **({} if _weighted else {"reduce_weighted": False}),
         **({"k_wave": int(k_wave)} if int(k_wave) > 1 else {}),
         **({"prefetch": int(prefetch)} if int(prefetch) else {}),
