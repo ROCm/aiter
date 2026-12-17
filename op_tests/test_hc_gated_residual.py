@@ -648,7 +648,7 @@ def _run_splitk_decode():
     """MI308X folded decode of 2-64 rows takes split-K."""
     from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import op
 
-    if get_gfx() != "gfx942" or op.get_cu_num() not in op._SPLITK_CU_NUMS:
+    if get_gfx_runtime() != "gfx942" or op.get_cu_num() not in op._SPLITK_CU_NUMS:
         print("[skip] splitk_decode: 80-CU gfx942 only")
         return
 
@@ -741,7 +741,7 @@ def _run_splitk_cross_device():
     """A split-K shape compiled on one device launches on another in-process."""
     from aiter.ops.flydsl.kernels.hyper_connection_gated_residual import op
 
-    if get_gfx() != "gfx942" or op.get_cu_num() not in op._SPLITK_CU_NUMS:
+    if get_gfx_runtime() != "gfx942" or op.get_cu_num() not in op._SPLITK_CU_NUMS:
         print("[skip] splitk_cross_device: 80-CU gfx942 only")
         return
     if torch.cuda.device_count() < 2:
