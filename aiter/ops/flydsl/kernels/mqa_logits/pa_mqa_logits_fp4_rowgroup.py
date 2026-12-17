@@ -50,10 +50,8 @@ from functools import lru_cache
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from flydsl._mlir import ir
-from flydsl._mlir.dialects import llvm, vector
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import gpu, rocdl
-from flydsl.expr import math as fmath
 from flydsl.expr.primitive import range_constexpr
 from flydsl.expr.typing import Float4E2M1FN, Int32, T, as_ir_value
 
@@ -174,11 +172,13 @@ def _global_i32(addr, words, nt=False):
     """``words`` i32 at the 64-bit global address ``addr``, a vector; a pool
     past 4 GiB is reached only this way (a buffer load's offset, index x stride
     included, is 32 bits). ``nt``: nontemporal."""
-    vt = ir.VectorType.get([words], T.i32)
-    ptr = llvm.IntToPtrOp(
-        ir.Type.parse("!llvm.ptr<1>"), as_ir_value(fx.Int64(addr))
-    ).result
-    return llvm.LoadOp(vt, ptr, alignment=4 * words, nontemporal=nt or None).result
+    ptr = fx.inttoptr(
+        fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4 * words),
+        fx.Int64(addr),
+    )
+    return fx.generic_load(
+        ptr, dtype=fx.Vector[fx.Int32, words], nontemporal=nt
+    ).ir_value()
 
 
 def _addr_i32_buffer(addr, width=1, records=None):
@@ -273,13 +273,17 @@ def _readlane(v, lane):
     return fx.Int32(rocdl.readlane(T.i32, fx.Int32(v), fx.Int32(lane)))
 
 
-def _relu2(x):
-    """2 relu(x) as x + |x|: one v_add_f32, the abs a source modifier (the 1/2
-    is in the head weights). Not asm: it reads the MFMA result, and only a
-    compiled op gets the MFMA -> VALU wait states. Its only consumers are the
-    asm FMAs, so there is nothing for it to be packed with."""
-    x = fx.Float32(x)
-    return x + fx.Float32(fmath.absf(x))
+def _relu(x):
+    """relu(x) as maximum(x, 0): one v_maximum3_f32 on gfx950. Not asm: it reads
+    the MFMA result, and only a compiled op gets the MFMA -> VALU wait states.
+
+    Not x + |x| (2 relu(x), abs as a free source modifier): newer LLVM pairs
+    those adds into v_pk_add_f32, which has no abs modifier, so every pair costs
+    two v_and_b32 and the packed op's extra MFMA -> VALU nops (+576 VALU,
+    +369 s_nop in this kernel; 9-22% slower at DSV4 decode shapes). gfx950 has
+    no packed f32 maximum, so this op stays one VALU per logit. The product
+    with the head weight is bitwise the same: 2x * (w / 2) == x * w."""
+    return fx.Float32(fx.Float32(x).maximumf(fx.Float32(0.0)))
 
 
 def _fma(a, b, c):
@@ -292,9 +296,9 @@ def _lds_barrier():
     s_barrier. gpu.barrier also waits on every global read in flight, and
     the reads issued ahead of a hand-off are exactly the ones meant to stay
     in flight across it."""
-    llvm.fence(llvm.AtomicOrdering.release, syncscope="workgroup")
+    fx.memory_fence(ordering=fx.AtomicOrdering.Release, syncscope="workgroup")
     rocdl.s_barrier()
-    llvm.fence(llvm.AtomicOrdering.acquire, syncscope="workgroup")
+    fx.memory_fence(ordering=fx.AtomicOrdering.Acquire, syncscope="workgroup")
 
 
 def _add(a, b):
@@ -318,6 +322,9 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
     out_nt: bool = False,
     wave_min_steps: int = 2,
     pages_per_block: int = 1,
+    packed_out: bool = False,
+    kv_page_stride: int | None = None,
+    kvs_page_stride: int | None = None,
 ):
     """The MQA as a GEMM: M a sequence's query rows (query_start_loc's, any
     count, 0 included) times the heads, cut into tiles of ``tile_m`` (whole
@@ -325,7 +332,9 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
     keys up to each row's bound (row_ends; a sequence's length its last
     row's). A workgroup scores one tile against a run of its sequence's keys,
     ``rows_per_wave`` rows a wave. ``pages_per_block``: a block-table entry
-    names that many consecutive pages (its first's id divided by it)."""
+    names that many consecutive pages (its first's id divided by it).
+    ``packed_out``: row r's logits at element ``out_offsets[r]`` of a flat out
+    rather than at ``r * stride_out``."""
     assert page_size in SUPPORTED_PAGE_SIZES, page_size
     assert heads % MFMA_M == 0 and heads // MFMA_M <= 8, heads
     assert head_dim % 128 == 0, head_dim
@@ -356,6 +365,8 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
     # bytes from tile nt to nt + 1 within a K chunk's rows
     tile_stride = 16 * page_size if lane_major else 16 * MFMA_N
     kv_page, kvs_page = page_bytes(page_size, head_dim)
+    kv_page = kv_page if kv_page_stride is None else kv_page_stride
+    kvs_page = kvs_page if kvs_page_stride is None else kvs_page_stride
     kv_tile_bytes = 64 * page_size  # one k_tile of a page
     # dwords of a lane's q_scale row: m_tiles bytes padded to a multiple of 4
     qs_dw = (m_tiles + 3) // 4
@@ -370,7 +381,8 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
     @flyc.kernel
     def pa_mqa_logits_fp4_rowgroup_kernel(
         # rows: query_start_loc[B]
-        out_ptr: fx.Int64,  # [rows, stride_out] f32
+        out_ptr: fx.Int64,  # [rows, stride_out] f32, or flat when packed_out
+        off_ptr: fx.Int64,  # [rows] i32 each row's first element (packed_out)
         q_ptr: fx.Int64,  # [rows, H, D / 2] u8
         qs_ptr: fx.Int64,  # [rows, K_TILES, 4, 16, qs_pad] u8
         kv_ptr: fx.Int64,  # [num_pages, kv_page] u8
@@ -393,7 +405,7 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
         args_read = _read_all(
             out_ptr, q_ptr, qs_ptr, kv_ptr, kvs_ptr, bt_ptr, w_ptr, ends_ptr,
             qsl_ptr, stride_out, weight_scale, last_page, batch,
-            base_slots, max_steps,
+            base_slots, max_steps, *((off_ptr,) if packed_out else ()),
         )  # fmt: skip
         tid = gpu.thread_idx.x
         # (one allocator a kernel: the workgroup's shared assignment and rows)
@@ -473,7 +485,7 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
                 incl = base + _wave_inclusive_scan(takes)
                 run = incl - takes
                 hit = fx.Int64(rocdl.ballot(T.i64, (run <= slot) & (slot < incl)))
-                found = hit != fx.Int64(0)
+                found = hit != 0
                 at = found.select(fx.Int32(fx.cttz(hit)), fx.Int32(0))
                 return (
                     _uniform(_readlane(incl, WARP_SIZE - 1)),
@@ -511,6 +523,7 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
         # This workgroup's work: one sequence's steps [s0, s_hi), shared out
         # by length -- a long sequence gets more workgroups than a short one
         ends_bt = _addr_i32_buffer(ends_ptr)
+        off_bt = _addr_i32_buffer(off_ptr) if packed_out else None
         qsl_bt = _addr_i32_buffer(qsl_ptr)
         # Sequences in chunks of WARP_SIZE, lane l holding chunk c's c * WARP_SIZE
         # + l (so the chunks in order are the sequences in order), at a
@@ -524,7 +537,7 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
             row's bound, 0 for a sequence of no rows."""
             first = fx.Int32(qsl_bt[seq])
             end = fx.Int32(qsl_bt[seq + fx.Int32(1)])
-            last = fx.Int32(ends_bt[fx.max(end - fx.Int32(1), fx.Int32(0))])
+            last = fx.Int32(ends_bt[fx.max(end - 1, fx.Int32(0))])
             return end - first, (end > first).select(last, fx.Int32(0))
 
         def chunk_steps(c):
@@ -643,6 +656,12 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
                 fx.Int32(ends_bt[row_of(first, count, n0 + r)]) for r in range(rows)
             ]
 
+        def read_row_offsets(seq, tile):
+            """Where read_rows' rows start in a packed out, read with their
+            bounds: a store waiting on its offset's load costs up to 9 us."""
+            first, count = seq_rows(seq, tile)
+            return [fx.Int32(off_bt[row_of(first, count, n0 + r)]) for r in range(rows)]
+
         def first_pages(seq, start, stride):
             """The pages of the walk's first steps (the ones its first key
             reads wait on), stride steps apart."""
@@ -731,7 +750,7 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
             b = slot // parts
             part = slot % parts
             part = (b < batch).select(part, parts)
-            b = fx.min(b, batch - fx.Int32(1))
+            b = fx.min(b, batch - 1)
         else:
             # every sequence's first run first: under a long max_seq_len most
             # runs of short sequences are empty, and the busy ones launch
@@ -755,7 +774,8 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
         # (read here only by a wave walking its sequence alone, see below)
         rows_raw = read_rows(b, fx.Int32(0)) if streams == 1 else []
         row_ends_raw = read_row_ends(b, fx.Int32(0))
-        static_rows = list(rows_raw) + list(row_ends_raw)
+        row_offsets_raw = read_row_offsets(b, fx.Int32(0)) if packed_out else []
+        static_rows = list(rows_raw) + list(row_ends_raw) + list(row_offsets_raw)
         if fx.const_expr(num_warps == 1):
             b_c, t_c, s0_c, s_hi_c, deep_c, mult_c = choose_work(slot, chunk0, b_st)
         else:
@@ -826,7 +846,7 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
             for h in range_constexpr(2):
                 work_reg = fx.make_rmem_tensor(4, fx.Int32)
                 fx.copy(work_copy, work_views[h], work_reg)
-                work.append(fx.Vector(work_reg.load()))
+                work.append(work_reg.load())
             b_c, s0_c = _uniform(work[0][0]), _uniform(work[0][1])
             s_hi_c, deep_c = _uniform(work[0][2]), _uniform(work[0][3])
             t_c, mult_c = _uniform(work[1][0]), _uniform(work[1][1])
@@ -836,6 +856,8 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
             if fx.const_expr(streams == 1):
                 rows_raw = read_rows(b_c, t_c)
             row_ends_raw = read_row_ends(b_c, t_c)
+            if fx.const_expr(packed_out):
+                row_offsets_raw = read_row_offsets(b_c, t_c)
         b, s0, s_hi, mult = b_c, s0_c, s_hi_c, mult_c
         tile = t_c
         deep = deep_c != fx.Int32(0)
@@ -897,24 +919,20 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
                     # 1 row a sequence, B = 64 at 16K keys: 26 -> 20 us, 165 ->
                     # 142 VGPRs)
                     phys = _uniform(phys)
-                kv_page_base = fx.Int64(kv_ptr) + fx.Int64(phys) * kv_page
-                kvs_page_base = fx.Int64(kvs_ptr) + fx.Int64(phys) * kvs_page
+                kv_page_base = kv_ptr + fx.Int64(phys) * kv_page
+                kvs_page_base = kvs_ptr + fx.Int64(phys) * kvs_page
                 # the scales first: the MFMAs that wait on a step's keys wait on
                 # them too, so the reads issued after them all count as slack
                 # (in the loop body's first wait as well, which also covers its
                 # entry)
                 kvs = [
-                    fx.Int32(
-                        vector.ExtractOp(
-                            _global_i32(
-                                kvs_page_base
-                                + fx.Int64(lane_kvs_off + fx.Int32(kt * 4 * page_size)),
-                                1,
-                            ),
-                            [],
-                            [0],
-                        ).result
-                    )
+                    fx.Vector(
+                        _global_i32(
+                            kvs_page_base
+                            + fx.Int64(lane_kvs_off + fx.Int32(kt * 4 * page_size)),
+                            1,
+                        )
+                    )[0]
                     for kt in range(k_tiles)
                 ]
                 kv = []
@@ -991,9 +1009,7 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
                         reg = fx.make_rmem_tensor(width, fx.Int32)
                         fx.copy(lds_copy4 if width == 4 else lds_copy1, view, reg)
                         vec = fx.Vector(reg.load())
-                        lds_rows.append(
-                            vec.ir_value() if width == 4 else fx.Int32(vec[0])
-                        )
+                        lds_rows.append(vec.ir_value() if width == 4 else vec[0])
 
                 # ---- the rows' query operands, scales and head weights ----
                 q_ops, q_scales, w_lane = [], [], []
@@ -1035,9 +1051,7 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
                                 w4.append((dw & fx.Int32(-65536)).bitcast(fx.Float32))
                         else:
                             w4 = fx.Vector(raw[mi]).bitcast(fx.Float32)
-                        # the 1/2 of relu as (x + |x|) / 2
-                        half = weight_scale * fx.Float32(0.5)
-                        w_r.append([w4[e] * half for e in range(4)])
+                        w_r.append([w4[e] * weight_scale for e in range(4)])
                     w_lane.append(w_r)
 
                 # ---- each row's exclusive key bound, and the wave's walk ----
@@ -1077,10 +1091,14 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
 
                 out_wins = []
                 for r in range_constexpr(rows):
-                    row_addr = (
-                        fx.Int64(out_ptr)
-                        + fx.Int64(row0 + r) * fx.Int64(stride_out) * 4
+                    # uniform: a per-lane base would make the window's
+                    # descriptor a VGPR value
+                    first = (
+                        fx.Int64(_uniform(row_offsets_raw[r]))
+                        if packed_out
+                        else fx.Int64(row0 + r) * fx.Int64(stride_out)
                     )
+                    row_addr = out_ptr + first * 4
                     out_wins.append(
                         fx.rocdl.make_buffer_tensor(
                             fx.make_view(
@@ -1097,7 +1115,7 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
                         )
                     )
 
-                zero4 = fx.Vector.filled(4, 0.0, fx.Float32)
+                zero4 = fx.full(4, 0.0, fx.Float32)
 
                 def tile_mfmas(kv, kvs, nt):
                     """Every row's MFMA output for tile nt: [rows][m_tiles]."""
@@ -1107,7 +1125,7 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
                         frag.store(fx.Vector(kv[kt * TILES + nt]))
                         b_frags.append(frag)
                     kv_scales = [
-                        (fx.Int32(kvs[kt]) >> fx.Int32(8 * nt)) & fx.Int32(0xFF)
+                        (fx.Int32(kvs[kt]) >> fx.Int32(8 * nt)) & 0xFF
                         for kt in range(k_tiles)
                     ]
                     accs = []
@@ -1143,7 +1161,7 @@ def build_pa_mqa_logits_fp4_rowgroup_module(
                         for mi in range_constexpr(m_tiles):
                             logit = fx.Vector(accs[r][mi].load())
                             for e in range_constexpr(4):
-                                t = _relu2(logit[e])
+                                t = _relu(logit[e])
                                 w = w_lane[r][mi][e]
                                 total = (
                                     _vop("v_mul_f32 $0, $1, $2", t, w)
@@ -1295,6 +1313,9 @@ def compile_pa_mqa_logits_fp4_rowgroup(
     out_nt: bool,
     wave_min_steps: int,
     pages_per_block: int,
+    packed_out: bool = False,
+    kv_page_stride: int | None = None,
+    kvs_page_stride: int | None = None,
 ):
     kfn, row_groups = build_pa_mqa_logits_fp4_rowgroup_module(
         page_size=page_size,
@@ -1312,12 +1333,16 @@ def compile_pa_mqa_logits_fp4_rowgroup(
         out_nt=out_nt,
         wave_min_steps=wave_min_steps,
         pages_per_block=pages_per_block,
+        packed_out=packed_out,
+        kv_page_stride=kv_page_stride,
+        kvs_page_stride=kvs_page_stride,
     )
     block_threads = num_warps * WARP_SIZE
 
     @flyc.jit
     def launch_pa_mqa_logits_fp4_rowgroup(
         out: fx.Int64,
+        off: fx.Int64,
         q: fx.Int64,
         qs: fx.Int64,
         kv: fx.Int64,
@@ -1336,7 +1361,7 @@ def compile_pa_mqa_logits_fp4_rowgroup(
         stream: fx.Stream,
     ):
         kfn(
-            out, q, qs, kv, kvs, bt, w, ends, qsl, stride_out,
+            out, off, q, qs, kv, kvs, bt, w, ends, qsl, stride_out,
             weight_scale, last_page, batch, base_slots, max_steps,
         ).launch(
             grid=(fx.Int64(grid_x), 1, 1),
@@ -1602,6 +1627,7 @@ def flydsl_pa_mqa_logits_fp4_rowgroup(
     *,
     weight_scale: float = 1.0,
     out: torch.Tensor | None = None,
+    out_offsets: torch.Tensor | None = None,
     stream: torch.cuda.Stream | None = None,
 ) -> torch.Tensor:
     """Logits of every query row against its sequence's keys, from 8- or
@@ -1624,6 +1650,10 @@ def flydsl_pa_mqa_logits_fp4_rowgroup(
                     is its last row's
     out             [rows, >= plan.max_seq_len] f32. Columns past a row's
                     bound are left as they were.
+    out_offsets     [rows] i32: ``out`` is flat and row r's columns start at
+                    element out_offsets[r] (each row as long as its bound;
+                    the caller keeps the spans apart). Starts on a 256-byte
+                    boundary store as fast as the plane's rows.
 
     Work is shared out by length, a long sequence's M tiles getting more
     workgroups than a short one's, by each workgroup from the lengths: no
@@ -1636,9 +1666,15 @@ def flydsl_pa_mqa_logits_fp4_rowgroup(
         kv_cache[0].numel(),
         kv_scale[0].numel(),
     ), "the plan's heads and page size must be the operands'"
-    for t in (kv_cache, kv_scale):
-        # the kernel addresses page i at i * page bytes
-        assert t[0].is_contiguous() and t.stride(0) == t[0].numel(), t.stride()
+    for t, align in ((kv_cache, 16), (kv_scale, 4)):
+        # the kernel specializes on each operand physical page stride; its
+        # page loads are align-byte vectors
+        assert t.element_size() == 1, t.dtype
+        assert t[0].is_contiguous() and t.stride(0) >= t[0].numel(), t.stride()
+        assert t.stride(0) % align == 0 and t.data_ptr() % align == 0, (
+            t.stride(0),
+            t.data_ptr() % align,
+        )
     # callers may hand over buffers sized for a larger batch: rows past
     # the last sequence's are not read
     assert block_tables.dtype == torch.int32 and block_tables.stride(1) == 1
@@ -1664,21 +1700,33 @@ def flydsl_pa_mqa_logits_fp4_rowgroup(
         out_nt=plan.out_nt,
         wave_min_steps=plan.wave_min_steps,
         pages_per_block=plan.pages_per_block,
+        packed_out=out_offsets is not None,
+        kv_page_stride=kv_cache.stride(0),
+        kvs_page_stride=kv_scale.stride(0),
     )
-    if out is None:
-        out = torch.full(
-            (num_rows, plan.max_seq_len),
-            float("-inf"),
-            dtype=torch.float32,
-            device=q_fp4.device,
-        )
-    assert out.shape[0] >= num_rows and out.shape[1] >= plan.max_seq_len
-    assert out.stride(1) == 1
+    if out_offsets is not None:
+        assert out is not None and out.dim() == 1 and out.is_contiguous()
+        assert out.dtype == torch.float32
+        assert out_offsets.dtype == torch.int32 and out_offsets.shape == (num_rows,)
+        assert out_offsets.is_contiguous()
+        stride_out = 0
+    else:
+        if out is None:
+            out = torch.full(
+                (num_rows, plan.max_seq_len),
+                float("-inf"),
+                dtype=torch.float32,
+                device=q_fp4.device,
+            )
+        assert out.shape[0] >= num_rows and out.shape[1] >= plan.max_seq_len
+        assert out.stride(1) == 1
+        stride_out = out.stride(0)
     for t in (q_fp4, q_scale):
         assert t.is_contiguous(), "the kernel addresses its operands as dense"
     _run_compiled(
         launcher,
         out.data_ptr(),
+        0 if out_offsets is None else out_offsets.data_ptr(),
         q_fp4.data_ptr(),
         q_scale.data_ptr(),
         kv_cache.data_ptr(),
@@ -1687,7 +1735,7 @@ def flydsl_pa_mqa_logits_fp4_rowgroup(
         weights.data_ptr(),
         row_ends.data_ptr(),
         query_start_loc.data_ptr(),
-        out.stride(0),
+        stride_out,
         float(weight_scale),
         kv_cache.shape[0] - 1,
         batch,

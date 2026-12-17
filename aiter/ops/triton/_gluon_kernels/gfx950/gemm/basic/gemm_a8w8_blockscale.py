@@ -8,7 +8,10 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.runtime.jit import constexpr_function
 
-from aiter.ops.triton.utils._triton.pid_preprocessing import pid_grid, remap_xcd
+from aiter.ops.triton._triton_kernels.common.pid_preprocessing import (
+    pid_grid,
+    remap_xcd,
+)
 
 _SUPPORTED_TILES = ((64, 128), (128, 128), (128, 256))
 
@@ -164,6 +167,8 @@ def _prefetch_scales(
     b_scale_ptr,
     offs_a_scale,
     offs_b_scale,
+    a_scale_mask,
+    b_scale_mask,
     stride_ascale_k,
     stride_bscale_k,
     BLOCK_SIZE_K: gl.constexpr,
@@ -182,10 +187,10 @@ def _prefetch_scales(
     a_scale_ptr_iter = a_scale_ptr + k_scale_off * stride_ascale_k
     b_scale_ptr_iter = b_scale_ptr + k_scale_off * stride_bscale_k
     gl.amd.cdna4.async_copy.buffer_load_to_shared(
-        bufs_as.index(buf_idx), a_scale_ptr_iter, offs_a_scale
+        bufs_as.index(buf_idx), a_scale_ptr_iter, offs_a_scale, mask=a_scale_mask
     )
     gl.amd.cdna4.async_copy.buffer_load_to_shared(
-        bufs_bs.index(buf_idx), b_scale_ptr_iter, offs_b_scale
+        bufs_bs.index(buf_idx), b_scale_ptr_iter, offs_b_scale, mask=b_scale_mask
     )
 
 
@@ -220,6 +225,7 @@ def _compute_MN_tile(
     EVEN_K: gl.constexpr,
     NEED_M_MASK: gl.constexpr,
     NEED_N_MASK: gl.constexpr,
+    NEED_SCALE_MASK: gl.constexpr,
     NUM_WARPS: gl.constexpr,
 ):
     """
@@ -375,6 +381,20 @@ def _compute_MN_tile(
         n_mask = offs_bn[None, :] < N
     else:
         n_mask = None
+    # Keep aligned M/N shapes on the previous mask-free scale-copy path; only
+    # ragged shapes pay for the boundary predicates.
+    if NEED_SCALE_MASK:
+        if NEED_M_MASK:
+            a_scale_mask = offs_am_scale_blk < M
+        else:
+            a_scale_mask = None
+        if NEED_N_MASK:
+            b_scale_mask = offs_bn_scale_n_blk < (N + GROUP_N - 1) // GROUP_N
+        else:
+            b_scale_mask = None
+    else:
+        a_scale_mask = None
+        b_scale_mask = None
     last_k_iter = num_k_iter - 1
 
     # Prologue: kick off stage 0's global->LDS prefetch (both scales
@@ -387,6 +407,8 @@ def _compute_MN_tile(
         b_scale_ptr,
         offs_a_scale,
         offs_b_scale,
+        a_scale_mask,
+        b_scale_mask,
         stride_ascale_k,
         stride_bscale_k,
         BLOCK_SIZE_K,
@@ -465,6 +487,8 @@ def _compute_MN_tile(
             b_scale_ptr,
             offs_a_scale,
             offs_b_scale,
+            a_scale_mask,
+            b_scale_mask,
             stride_ascale_k,
             stride_bscale_k,
             BLOCK_SIZE_K,
@@ -534,6 +558,8 @@ def _compute_MN_tile(
                 b_scale_ptr,
                 offs_a_scale,
                 offs_b_scale,
+                a_scale_mask,
+                b_scale_mask,
                 stride_ascale_k,
                 stride_bscale_k,
                 BLOCK_SIZE_K,
@@ -575,6 +601,8 @@ def _compute_MN_tile(
                 b_scale_ptr,
                 offs_a_scale,
                 offs_b_scale,
+                a_scale_mask,
+                b_scale_mask,
                 stride_ascale_k,
                 stride_bscale_k,
                 BLOCK_SIZE_K,
@@ -638,6 +666,8 @@ def _compute_MN_tile(
                 b_scale_ptr,
                 offs_a_scale,
                 offs_b_scale,
+                a_scale_mask,
+                b_scale_mask,
                 stride_ascale_k,
                 stride_bscale_k,
                 BLOCK_SIZE_K,
@@ -711,8 +741,10 @@ def _compute_MN_tile(
         "EVEN_K": lambda args: args["K"] % args["BLOCK_SIZE_K"] == 0,
         "NEED_M_MASK": lambda args: args["M"] % args["BLOCK_SIZE_M"] != 0,
         "NEED_N_MASK": lambda args: args["N"] % args["BLOCK_SIZE_N"] != 0,
-        "GRID_MN": lambda args: triton.cdiv(args["M"], args["BLOCK_SIZE_M"])
-        * triton.cdiv(args["N"], args["BLOCK_SIZE_N"]),
+        "NEED_SCALE_MASK": lambda args: (
+            args["M"] % args["BLOCK_SIZE_M"] != 0
+            or args["N"] % args["BLOCK_SIZE_N"] != 0
+        ),
     }
 )
 @gluon.jit
@@ -755,7 +787,7 @@ def _gemm_a8w8_blockscale_kernel(
     EVEN_K: gl.constexpr,
     NEED_M_MASK: gl.constexpr,
     NEED_N_MASK: gl.constexpr,
-    GRID_MN: gl.constexpr,
+    NEED_SCALE_MASK: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     cache_modifier: gl.constexpr,
 ):
@@ -793,7 +825,8 @@ def _gemm_a8w8_blockscale_kernel(
     num_pid_n = gl.cdiv(N, BLOCK_SIZE_N)
 
     if NUM_KSPLIT == 1:
-        remap_xcd(pid, GRID_MN)
+        grid_mn = num_pid_m * num_pid_n
+        remap_xcd(pid, grid_mn)
         pid_m, pid_n = pid_grid(pid, num_pid_m, num_pid_n, GROUP_SIZE_M=GROUP_SIZE_M)
     else:
         pid_m = pid // num_pid_n
@@ -849,6 +882,7 @@ def _gemm_a8w8_blockscale_kernel(
             EVEN_K=EVEN_K,
             NEED_M_MASK=NEED_M_MASK,
             NEED_N_MASK=NEED_N_MASK,
+            NEED_SCALE_MASK=NEED_SCALE_MASK,
             NUM_WARPS=NUM_WARPS,
         )
     else:
@@ -882,5 +916,6 @@ def _gemm_a8w8_blockscale_kernel(
             EVEN_K=True,
             NEED_M_MASK=NEED_M_MASK,
             NEED_N_MASK=NEED_N_MASK,
+            NEED_SCALE_MASK=NEED_SCALE_MASK,
             NUM_WARPS=NUM_WARPS,
         )

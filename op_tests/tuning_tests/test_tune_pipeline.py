@@ -33,6 +33,12 @@ def _gpu_available():
         return False
 
 
+def _get_gfx_runtime():
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return get_gfx_runtime()
+
+
 def _get_platform_dtypes():
     """Return (fp8_str, quant_type_str) based on GPU arch."""
     try:
@@ -286,6 +292,72 @@ class TestTunePipeline(unittest.TestCase):
                 "timeout": 1800,
                 "timeout_mp1": 2400,
             },
+            "fhmoe": {
+                "script": "op_tests/tuners/tune_fhmoe.py",
+                "header": [
+                    "gfx",
+                    "cu_num",
+                    "token",
+                    "model_dim",
+                    "inter_dim",
+                    "expert",
+                    "topk",
+                    "shared_expert_id",
+                    "act_type",
+                    "dtype",
+                    "q_dtype_a",
+                    "q_dtype_w",
+                    "q_type",
+                    "use_g1u1",
+                    "doweight_stage1",
+                    "hidden_pad",
+                    "intermediate_pad",
+                    "gate_mode",
+                    "block_m",
+                    "ksplit",
+                    "kernelName1",
+                    "kernelName2",
+                ],
+                "shapes": [
+                    (
+                        "gfx950",
+                        256,
+                        32,
+                        6144,
+                        256,
+                        257,
+                        9,
+                        256,
+                        "ActivationType.Silu",
+                        "torch.bfloat16",
+                        "torch.float8_e4m3fn",
+                        "torch.float8_e4m3fn",
+                        "QuantType.per_1x32",
+                        1,
+                        0,
+                        0,
+                        0,
+                        "GateMode.INTERLEAVE",
+                        32,
+                        0,
+                        "flydsl_moe1_afp8_wfp8_bf16_t32x64x256_w3_gui_fp8",
+                        "flydsl_moe2_afp8_wfp8_bf16_t32x128x256_atomic",
+                    )
+                ],
+                "keys": [
+                    "gfx",
+                    "cu_num",
+                    "token",
+                    "model_dim",
+                    "inter_dim",
+                    "expert",
+                    "topk",
+                    "shared_expert_id",
+                ],
+                "extra_args": ["--tokens", "32", "--quick"],
+                "timeout": 900,
+                "timeout_mp1": 900,
+            },
             "gdn_k5_opt": {
                 "script": "csrc/gdn_k5/chunk_gdn_h_opt_tune.py",
                 "header": [
@@ -503,6 +575,11 @@ class TestTunePipeline(unittest.TestCase):
                 self.assertIn(
                     key, df.columns, f"{name} ({mp_label}): missing column {key}"
                 )
+            if name == "fhmoe":
+                self.assertIn("kernelName1", df.columns)
+                self.assertIn("kernelName2", df.columns)
+                self.assertTrue(df["kernelName1"].fillna("").str.strip().ne("").all())
+                self.assertTrue(df["kernelName2"].fillna("").str.strip().ne("").all())
             for _, row in df.iterrows():
                 us = float(row.get("us", -1))
                 self.assertNotEqual(
@@ -583,6 +660,11 @@ class TestTunePipeline(unittest.TestCase):
 
     def test_fmoe_mp_default(self):
         self._run_one("fmoe", mp=None)
+
+    def test_fhmoe_mp1(self):
+        if _get_gfx_runtime() != "gfx950":
+            self.skipTest("FHMoE tuning requires gfx950")
+        self._run_one("fhmoe", mp=1)
 
     def test_a6w6_blockscale_mp1(self):
         self._run_one("a6w6_blockscale", mp=1)
@@ -782,6 +864,55 @@ class TestComparePipeline(unittest.TestCase):
             import shutil
 
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_gradlib_fp8_compare(self):
+        """Both production benchmarks must validate per-token/channel FP8 scales."""
+        if __package__:
+            from .test_run_config import _parse_benchmark_results
+        else:
+            from test_run_config import _parse_benchmark_results
+
+        gfx = _get_gfx_runtime()
+        if gfx not in ("gfx942", "gfx950"):
+            self.skipTest("Row-wise hipBLASLt FP8 comparison requires gfx942/gfx950")
+        fp8 = "torch.float8_e4m3fn" if gfx == "gfx950" else "torch.float8_e4m3fnuz"
+        with tempfile.TemporaryDirectory() as tmp:
+            untuned = os.path.join(tmp, "untuned.csv")
+            tuned = os.path.join(tmp, "tuned.csv")
+            _write_csv(
+                untuned,
+                ["M", "N", "K", "bias", "dtype", "outdtype", "scaleAB", "bpreshuffle"],
+                [(80, 4096, 8192, False, fp8, "torch.bfloat16", True, False)],
+            )
+            script = "gradlib/gradlib/gemm_tuner.py"
+            seed = _run_tuner(script, untuned, tuned, timeout=900)
+            self.assertEqual(seed.returncode, 0, seed.stdout + seed.stderr)
+            self.assertTrue(os.path.isfile(tuned), seed.stdout + seed.stderr)
+            self.assertEqual(len(pd.read_csv(tuned)), 1)
+            result = _run_tuner(
+                script,
+                untuned,
+                tuned,
+                extra_args=["--all", "--compare", "--update_improved", "--verbose"],
+                timeout=900,
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            for label in ("Pre-tune", "Post-tune"):
+                self.assertIn(f"{label} Benchmark Results", output)
+            # The final comparison table also ends in OK. Count only the
+            # individual benchmarks (Shape | E2E(us) | Status).
+            benchmark_lines = [
+                line for line in output.splitlines() if line.count("|") == 2
+            ]
+            errors, mismatches, ok_count, skip_count = _parse_benchmark_results(
+                benchmark_lines
+            )
+            self.assertEqual(errors, [], output)
+            self.assertEqual(mismatches, [], output)
+            self.assertEqual(skip_count, 0, output)
+            self.assertEqual(ok_count, 2, output)  # pre-tune and post-tune
+            self.assertIn("Compare Report", output)
 
 
 @unittest.skipUnless(_gpu_available(), "No GPU available")

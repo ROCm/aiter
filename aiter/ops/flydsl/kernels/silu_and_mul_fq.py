@@ -9,6 +9,8 @@ bf16, optional topk_ids i32 / bias (expert, inter_dim*2) f32; sorted_token_ids
 FP8, or BF16 per quant_mode) + out_scale_sorted tiled E8M0 scale (fp4/fp8 only).
 """
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
@@ -17,6 +19,7 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Int32, T
 from flydsl.runtime.device import get_rocm_arch as get_hip_arch
 
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels.quant_utils import emit_f32_to_e2m1, emit_mx_e8m0_scale
 from aiter.utility.mx_types import (
     MX_DEFAULT_ROUND_MODE as _DEFAULT_MODE,
@@ -31,6 +34,8 @@ BLOCK_THREADS = 256
 WARP_SIZE = 64
 
 
+@aot_factory("moe_silu_and_mul_fq")
+@functools.cache
 def build_silu_and_mul_fq_module(
     inter_dim: int,
     topk: int,
@@ -357,8 +362,8 @@ def build_silu_and_mul_fq_module(
                                 dtype=_mx_dtype,
                             )
                         )
-                        quant_exp = fx.Int32(254) - e8m0_biased
-                        quant_scale = (quant_exp << fx.Int32(23)).bitcast(fx.Float32)
+                        quant_exp = 254 - e8m0_biased
+                        quant_scale = (quant_exp << 23).bitcast(fx.Float32)
 
                         if const_expr(_need_fp4):
                             # Pack VEC values into VEC//2 fp4 nibble bytes.
