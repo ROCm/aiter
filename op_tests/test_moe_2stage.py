@@ -16,6 +16,7 @@ import torch.nn.functional as F
 
 import aiter
 from aiter import dtypes, presorted_moe
+from aiter.aot.flydsl.call_warm_up import MAX_REPLAYS_ENV
 from aiter.aot.flydsl.common import override_env, run_only_env
 from aiter.fhmoe_contract import FHMOE_BUFFER_MAX_BYTES
 from aiter.fused_moe import (
@@ -4065,11 +4066,13 @@ try:
         if _force_moe_bound_zero:
             os.environ["AITER_BF16_FP8_MOE_BOUND"] = "0"
         try:
-            aot_guard = (
-                run_only_env()
-                if kwargs.get("check_aot_cache", False)
-                else nullcontext()
-            )
+            aot_guard = ExitStack()
+            if kwargs.get("check_aot_cache", False):
+                aot_guard.enter_context(run_only_env())
+                # Run-only needs every case warmed up; the sweep differs in more
+                # than the token count, so the per-process replay cap would
+                # leave its later cases without an AOT entry.
+                aot_guard.enter_context(override_env(MAX_REPLAYS_ENV, "0"))
             with aot_guard:
                 ret = test_fmoe(
                     **kwargs, kernel_bench=args.kernel, ref_dtype=args.ref_dtype
