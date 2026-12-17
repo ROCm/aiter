@@ -81,65 +81,67 @@ def test_bit_identical_to_default(
 
 
 def test_public_entry_layouts(m=4):
-    n, k = SKINNY_SMALL_M_NK[0]
-    row = {"libtype": "skinny", "solidx": 3, "splitK": 0, "kernelName": ""}
-    x = torch.randn(m, k, device="cuda").to(dtypes.bf16)
-    w = torch.randn(n, k, device="cuda").to(dtypes.bf16)
-    padded_w = torch.randn(n, k + 1, device="cuda").to(dtypes.bf16)[:, :k]
-    offset_x = torch.randn(m * k + 1, device="cuda").to(dtypes.bf16)[1:].view(m, k)
-    offset_w = torch.randn(n * k + 1, device="cuda").to(dtypes.bf16)[1:].view(n, k)
-    cases = {
-        "padded weight": (x, padded_w, "torch"),
-        "activation offset": (offset_x, w, "torch"),
-        "weight offset": (x, offset_w, "torch"),
-        "contiguous": (x, w, "skinny"),
-    }
-    taken = []
-
-    def spy(name):
-        real = tuned_gemm.solMap[name]
-
-        def run(*args, **kwargs):
-            taken.append(name)
-            return real(*args, **kwargs)
-
-        return run
-
-    spies = {name: spy(name) for name in ("skinny", "torch")}
-    with (
-        mock.patch.object(tuned_gemm, "get_GEMM_A16W16_config", lambda **_: row),
-        mock.patch.dict(tuned_gemm.solMap, spies),
-    ):
-        for name, (a, b, path) in cases.items():
-            taken.clear()
-            out = tuned_gemm.gemm_a16w16(a, b)
-            assert taken == [path], f"{name}: ran {taken}, expected {path}"
-            _assert_same_bits(out, F.linear(a, b), name)
-        sentinel = 0x7FA5
-        out_cases = {
-            "out with a 16-byte storage offset": (n, 8, "skinny"),
-            "out with padded rows": (n + 1, 0, "torch"),
-            "out with a 2-byte storage offset": (n, 1, "torch"),
+    for n, k in SKINNY_SMALL_M_NK:
+        row = {"libtype": "skinny", "solidx": 3, "splitK": 0, "kernelName": ""}
+        x = torch.randn(m, k, device="cuda").to(dtypes.bf16)
+        w = torch.randn(n, k, device="cuda").to(dtypes.bf16)
+        padded_w = torch.randn(n, k + 1, device="cuda").to(dtypes.bf16)[:, :k]
+        offset_x = torch.randn(m * k + 1, device="cuda").to(dtypes.bf16)[1:].view(m, k)
+        offset_w = torch.randn(n * k + 1, device="cuda").to(dtypes.bf16)[1:].view(n, k)
+        cases = {
+            "padded weight": (x, padded_w, "torch"),
+            "activation offset": (offset_x, w, "torch"),
+            "weight offset": (x, offset_w, "torch"),
+            "contiguous": (x, w, "skinny"),
         }
-        for name, (ld, start, path) in out_cases.items():
-            size = start + m * ld + 8
+        taken = []
 
-            def guarded():
-                buf = torch.full((size,), sentinel, dtype=torch.int16, device="cuda")
-                return buf, buf.view(dtypes.bf16).as_strided((m, n), (ld, 1), start)
+        def spy(name):
+            real = tuned_gemm.solMap[name]
 
-            buf, out = guarded()
-            taken.clear()
-            tuned_gemm.gemm_a16w16_out(x, w, out)
-            assert taken == [path], f"{name}: ran {taken}, expected {path}"
-            if path == "skinny":
-                ref = F.linear(x, w)
-            else:
-                ref = torch.mm(x, w.t(), out=guarded()[1])
-            _assert_same_bits(out, ref, name)
-            rest = torch.ones(size, dtype=torch.bool, device="cuda")
-            rest.as_strided((m, n), (ld, 1), start).fill_(False)
-            assert (buf[rest] == sentinel).all(), f"{name}: wrote outside out"
+            def run(*args, **kwargs):
+                taken.append(name)
+                return real(*args, **kwargs)
+
+            return run
+
+        spies = {name: spy(name) for name in ("skinny", "torch")}
+        with (
+            mock.patch.object(tuned_gemm, "get_GEMM_A16W16_config", lambda **_: row),
+            mock.patch.dict(tuned_gemm.solMap, spies),
+        ):
+            for name, (a, b, path) in cases.items():
+                taken.clear()
+                out = tuned_gemm.gemm_a16w16(a, b)
+                assert taken == [path], f"{name}: ran {taken}, expected {path}"
+                _assert_same_bits(out, F.linear(a, b), name)
+            sentinel = 0x7FA5
+            out_cases = {
+                "out with a 16-byte storage offset": (n, 8, "skinny"),
+                "out with padded rows": (n + 1, 0, "torch"),
+                "out with a 2-byte storage offset": (n, 1, "torch"),
+            }
+            for name, (ld, start, path) in out_cases.items():
+                size = start + m * ld + 8
+
+                def guarded():
+                    buf = torch.full(
+                        (size,), sentinel, dtype=torch.int16, device="cuda"
+                    )
+                    return buf, buf.view(dtypes.bf16).as_strided((m, n), (ld, 1), start)
+
+                buf, out = guarded()
+                taken.clear()
+                tuned_gemm.gemm_a16w16_out(x, w, out)
+                assert taken == [path], f"{name}: ran {taken}, expected {path}"
+                if path == "skinny":
+                    ref = F.linear(x, w)
+                else:
+                    ref = torch.mm(x, w.t(), out=guarded()[1])
+                _assert_same_bits(out, ref, name)
+                rest = torch.ones(size, dtype=torch.bool, device="cuda")
+                rest.as_strided((m, n), (ld, 1), start).fill_(False)
+                assert (buf[rest] == sentinel).all(), f"{name}: wrote outside out"
     torch.cuda.synchronize()
 
 
