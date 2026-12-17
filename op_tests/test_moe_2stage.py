@@ -3041,8 +3041,14 @@ def test_relu2_rejects_mismatched_w2_dtype():
             "expected NotImplementedError for Relu2 q_type=No with "
             "mismatched w1/w2 dtype, none raised"
         )
-    except NotImplementedError:
-        pass
+    except NotImplementedError as e:
+        # Pin to the guard's own message, not just its exception type: a
+        # future NotImplementedError raised earlier in fused_moe_2stages
+        # (for an unrelated reason) must not let this test pass without
+        # actually exercising the w2 guard (see aiter-bot review on #9818).
+        assert "requires w2.dtype == w1.dtype" in str(e), (
+            f"expected the w2.dtype mismatch guard's message, got: {e!r}"
+        )
     aiter.logger.info("moe_2stage: Relu2 mismatched-w2-dtype rejection test passed")
 
 
@@ -3082,8 +3088,12 @@ def test_relu2_rejects_mismatched_w2_dtype_per_tensor():
             "expected NotImplementedError for Relu2 q_type=per_Tensor with "
             "mismatched w1/w2 dtype, none raised"
         )
-    except NotImplementedError:
-        pass
+    except NotImplementedError as e:
+        # See the q_type=No sibling test: pin to the guard's message so a
+        # future earlier NotImplementedError can't mask a broken guard.
+        assert "requires w2.dtype == w1.dtype" in str(e), (
+            f"expected the w2.dtype mismatch guard's message, got: {e!r}"
+        )
     aiter.logger.info(
         "moe_2stage: Relu2 per_Tensor mismatched-w2-dtype rejection test passed"
     )
