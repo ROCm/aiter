@@ -10,10 +10,19 @@ import flydsl.expr as fx
 from flydsl.expr.typing import T
 
 
+def _softmax_exp2(value, native):
+    if native:
+        # fx.exp2 includes range-repair code. The native lowering is faster for
+        # nonpositive softmax differences: N8/S16/K4 passes all eight captured
+        # short-context shapes in 17 alternating rounds against Gluon and OPUS.
+        return fx.Float32(fx.rocdl.exp2(T.f32, value.ir_value()))
+    return fx.exp2(value)
+
+
 @cache
 def build_fused_sparse_mla(device, width, splits=32):
-    assert width == 512 and splits == 32
-    key_tile = 2
+    assert width == 512 and splits in (16, 32)
+    key_tile = 4 if splits == 16 else 2
     merge_waves = 8
     merge_vec = 2
     merge_accum = 4
@@ -91,8 +100,8 @@ def build_fused_sparse_mla(device, width, splits=32):
                     score = valid.select(score * score_scale, fx.Float32(float('-inf')))
                     logits.append(score)
                     maximum = fx.maxnumf(maximum, score)
-                alpha = fx.exp2(fx.Float32(state[count]) - maximum)
-                weights = [fx.exp2(logits[key] - maximum)
+                alpha = _softmax_exp2(fx.Float32(state[count]) - maximum, splits == 16)
+                weights = [_softmax_exp2(logits[key] - maximum, splits == 16)
                            for key in fx.range_constexpr(key_tile)]
                 total = fx.Float32(state[count + 1]) * alpha
                 for key in fx.range_constexpr(key_tile):
@@ -119,7 +128,7 @@ def build_fused_sparse_mla(device, width, splits=32):
             maximum = peak
             for shift in (16, 8, 4, 2, 1):
                 maximum = fx.maxnumf(maximum, maximum.shuffle_xor(shift, 32))
-            weight = fx.exp2(peak - maximum)
+            weight = _softmax_exp2(peak - maximum, splits == 16)
             denominator = weight * total
             for shift in (16, 8, 4, 2, 1):
                 denominator = denominator + denominator.shuffle_xor(shift, 32)

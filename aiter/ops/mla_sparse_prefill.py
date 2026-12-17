@@ -866,15 +866,19 @@ def _mla_sparse_prefill_native(
                 return out
             if (
                 num_kv_splits is None
-                and q.size(0) in (1, 2, 4)
                 and q.size(1) == 64 and q.size(2) == 512
-                and kv_indices_prefix.numel() + kv_indices_extend.numel() <= q.size(0) * 768
                 and kv_indices_extend.numel() <= q.size(0) * 128
+                and (
+                    (q.size(0) in (1, 2, 4)
+                     and kv_indices_prefix.numel() + kv_indices_extend.numel() <= q.size(0) * 768)
+                    or (q.size(0) == 8 and kv_indices_prefix.numel() == 0)
+                )
             ):
                 from aiter.ops.flydsl.kernels.sparse_mla_csr_fused import build_fused_sparse_mla
 
                 _run_compiled(
-                    build_fused_sparse_mla(q.device.index, q.size(2)), q, unified_kv,
+                    build_fused_sparse_mla(q.device.index, q.size(2),
+                                           16 if q.size(0) == 8 else 32), q, unified_kv,
                     kv_indices_prefix, kv_indptr_prefix, kv, kv_indices_extend,
                     kv_indptr_extend, attn_sink, out, float(softmax_scale),
                     q.size(0), q.size(1), unified_kv.size(0), kv.size(0), current_stream_arg(q.device),
