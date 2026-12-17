@@ -201,7 +201,9 @@ RESCALE_THRESHOLD = 8.0
 
 def _vgpr_tight(num_q_tiles, qk_hdim, vo_hdim):
     """128/128 at two q-tiles per wave: the one config the WMMA RAM bank hint pushes past
-    the 512-VGPR budget. With the hint on and ring 28 / f32 P carry, 46 of its 70
+    the 512-VGPR budget. That hint (LLVM -amdgpu-wmma-ram-bank-hint, on by default)
+    starts each WMMA's srcB and srcC 4 VGPR RAM banks apart so their halves read in one
+    cycle. With the hint on and ring 28 / f32 P carry, 46 of its 70
     layout x page x mask variants spill (compile-only survey, 2026-12-16); ring 24 plus
     the bf16 P carry is spill-free on all 70, at 441-480 VGPR. Every other config stays
     spill-free with its normal ring and the f32 carry."""
@@ -1406,13 +1408,6 @@ def _ensure_thd_kernel(
 
     _launch.compile_hints["llvm_options"] = {
         "amdgpu-expert-scheduling-mode": ENABLE_SCHED_MODE2,
-        # Start each 16-bit WMMA's srcB and srcC 4 VGPR RAM banks apart, so their halves
-        # read in one cycle (experimental LLVM; off by default there). Its VGPR cost is
-        # what _vgpr_tight pays for.
-        "amdgpu-wmma-ram-bank-hint": True,
-        # No post-RA machine scheduler: the pre-RA schedule (ring stretches, tap
-        # placement) is what the kernel lays out by hand, and the post-RA pass only
-        # reshuffles it. Measured -0.9% to -3.9% on every 16k/64k shape, no regression.
         "enable-post-misched": False,
         # "amdgpu-sched-strategy": "coexec",  # gfx1250 co-exec sched for warp specialization
     }
@@ -1539,13 +1534,6 @@ def _ensure_paged_kernel(
 
     _launch.compile_hints["llvm_options"] = {
         "amdgpu-expert-scheduling-mode": ENABLE_SCHED_MODE2,
-        # Start each 16-bit WMMA's srcB and srcC 4 VGPR RAM banks apart, so their halves
-        # read in one cycle (experimental LLVM; off by default there). Its VGPR cost is
-        # what _vgpr_tight pays for.
-        "amdgpu-wmma-ram-bank-hint": True,
-        # No post-RA machine scheduler: the pre-RA schedule (ring stretches, tap
-        # placement) is what the kernel lays out by hand, and the post-RA pass only
-        # reshuffles it. Measured -0.9% to -3.9% on every 16k/64k shape, no regression.
         "enable-post-misched": False,
         # "amdgpu-sched-strategy": "coexec",  # gfx1250 co-exec sched for warp specialization
     }
@@ -1663,13 +1651,6 @@ def _ensure_bshd_kernel(
 
     _launch.compile_hints["llvm_options"] = {
         "amdgpu-expert-scheduling-mode": ENABLE_SCHED_MODE2,
-        # Start each 16-bit WMMA's srcB and srcC 4 VGPR RAM banks apart, so their halves
-        # read in one cycle (experimental LLVM; off by default there). Its VGPR cost is
-        # what _vgpr_tight pays for.
-        "amdgpu-wmma-ram-bank-hint": True,
-        # No post-RA machine scheduler: the pre-RA schedule (ring stretches, tap
-        # placement) is what the kernel lays out by hand, and the post-RA pass only
-        # reshuffles it. Measured -0.9% to -3.9% on every 16k/64k shape, no regression.
         "enable-post-misched": False,
         # "amdgpu-sched-strategy": "coexec",  # gfx1250 co-exec sched for warp specialization
     }
