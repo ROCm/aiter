@@ -721,7 +721,7 @@ def test_the_spec_plans_what_the_constructor_builds(spec):
         spec.experts // spec.world_size, model=spec.model_dim, inter=spec.inter_dim
     )
     dev = torch.device("cuda", 0)
-    with dry_run("gfx950", 256), seg_mod._counting_shmem(dev, []):
+    with dry_run("gfx950", 256), seg_mod._counting_shmem(dev, [], spec.world_size):
         fake = [
             torch.empty(t.shape, dtype=t.dtype, device=dev)
             for t in (weights.w1, weights.w1_scale, weights.w2, weights.w2_scale)
