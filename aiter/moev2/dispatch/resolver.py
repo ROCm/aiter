@@ -770,6 +770,8 @@ def _resolve(
         # A tuner's row is keyed on the call's activation.
         cfg = dict(row)
         selected = tuned_table.Found(cells=cfg, tier=problem.shape.m, exact=True)
+    if selected is not None and selected.pad:
+        keys += (selected.pad,)
     if cfg is None:
         note(f"tuned lookup: miss (tier {problem.shape.m})")
         matched = None
@@ -920,7 +922,12 @@ def _resolve(
         full_impl = None
     if full_impl is not None:
         rejection = matched[0].check_row(
-            problem, cfg, kernel_name1, fallback=blockscale_pair, exact=selected.exact
+            problem,
+            cfg,
+            kernel_name1,
+            fallback=blockscale_pair,
+            exact=selected.exact,
+            keys=keys,
         )
         if rejection is not None:
             if rejection.warning is not None:

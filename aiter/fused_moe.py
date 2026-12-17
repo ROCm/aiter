@@ -4013,6 +4013,7 @@ def get_2stage_cfgs(
         fhmoe_keys = (expert - 1, hidden_pad, intermediate_pad, str(gate_mode))
         keys += fhmoe_keys
         keys_disabled += fhmoe_keys
+    row_keys = keys
 
     def MainFunc():
         with open(untune_file, "a") as f:
@@ -4034,6 +4035,16 @@ def get_2stage_cfgs(
             f"[Hint] tuned configs are saved in {tune_file}, you can set AITER_CONFIG_FMOE to this file to use tuned configs"
         )
         logger.info("\033[0m")
+
+    def _lookup_padded_cfg(c2s):
+        if not c2s or not intermediate_pad or config_file is not None:
+            return None
+        primary, fallback = c2s
+        padded = keys[:7] + (str(activation),) + keys[8:] + (intermediate_pad,)
+        result = primary.get(padded, None)
+        if result is None:
+            result = fallback.get(keys_disabled + (intermediate_pad,), None)
+        return result
 
     def _lookup_cfg(c2s):
         """Return the row for `keys` and the token tier of that row."""
@@ -4062,7 +4073,11 @@ def get_2stage_cfgs(
                     break
         return result, tier
 
-    cfg, cfg_tier = _lookup_cfg(active_cfg_2stages)
+    padded_cfg = _lookup_padded_cfg(active_cfg_2stages)
+    if padded_cfg is not None:
+        cfg, cfg_tier = padded_cfg, token
+    else:
+        cfg, cfg_tier = _lookup_cfg(active_cfg_2stages)
     # The table the row comes from: the swiglu_limit table when it has one.
     cfg_tables = active_cfg_2stages
     limit_tag = (
@@ -4116,10 +4131,18 @@ def get_2stage_cfgs(
 
     def tuned_for_activation(tables):
         """Whether ``tables`` hold the row under the call's own activation:
-        a row found only through the act_type-agnostic table is not."""
-        return bool(tables) and (
-            keys[:2] + (cfg_tier,) + keys[3:7] + (str(activation),) + keys[8:]
-            in tables[0]
+        a row found only through the act_type-agnostic table is not. In the
+        default table, a row keyed on the call's intermediate_pad counts too."""
+        if not tables:
+            return False
+        exact = row_keys[:2] + (cfg_tier,) + row_keys[3:7] + (str(activation),)
+        exact += row_keys[8:]
+        if exact in tables[0]:
+            return True
+        return (
+            bool(intermediate_pad)
+            and config_file is None
+            and exact + (intermediate_pad,) in tables[0]
         )
 
     # FP8 wins when both are set, as in _flydsl_v2_stage2_wrapper.
@@ -4157,6 +4180,8 @@ def get_2stage_cfgs(
         cfg, _ = _lookup_cfg(cfg_2stages)
         if cfg is None:
             logger.warning(f"Fmoe tuning not support for {keys}")
+    if cfg is not None and cfg is padded_cfg:
+        keys += (intermediate_pad,)
 
     # A padded call (stored inter_dim, zero-filled intermediate_pad) can reuse a
     # row tuned at the logical width, but only a FLAT or EMSORT MXFP4 SiLU/GELU
@@ -4713,7 +4738,9 @@ def get_2stage_cfgs(
             unsupported = "prequantized activations"
         elif has_num_local_tokens and not gfx942_impl:
             unsupported = "num_local_tokens"
-        elif hidden_pad or intermediate_pad:
+        elif hidden_pad or (
+            intermediate_pad and not kernel_name1.startswith("impl__flydsl_gfx942__")
+        ):
             unsupported = "hidden/intermediate padding"
         elif gate_mode is not GateMode.SEPARATED:
             unsupported = f"gate mode {gate_mode.value!r}"
@@ -4722,6 +4749,15 @@ def get_2stage_cfgs(
             and not gfx942_gelu_row
         ):
             unsupported = f"activation {activation}"
+        if unsupported is None and intermediate_pad:
+            from aiter.ops.flydsl.fused_moe_gfx942 import intermediate_pad_reason
+
+            unsupported = intermediate_pad_reason(
+                kernel_name1.removeprefix("impl__flydsl_gfx942__"),
+                inter_dim,
+                intermediate_pad,
+                q_type == QuantType.No and q_dtype_w == dtypes.bf16,
+            )
         if unsupported is not None:
             cfg = blockscale_ck_cfg
             full_impl = None
