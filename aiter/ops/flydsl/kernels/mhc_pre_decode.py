@@ -3511,7 +3511,11 @@ def build_mhc(
     shape_rows=None,
 ):
     """Use only the captured decode signatures accepted against both baselines."""
-    if width != 5120 or repeats != 20 or shape_rows not in (1, 2, 4, 8, 16, 32, 48, 64):
+    if (
+        width != 5120
+        or repeats != 20
+        or shape_rows not in (1, 2, 4, 8, 16, 32, 48, 64, 128, 256)
+    ):
         raise ValueError("Unsupported mHC decode specialization")
     if scope not in ("full", "fused") or prefill:
         raise ValueError("The decode path is a single fused launch")
@@ -3521,6 +3525,8 @@ def build_mhc(
         factory = _build_two
     elif fuse_post and not quantize and shape_rows in (4, 8):
         factory = _build_four
+    elif shape_rows >= 128:
+        factory = _build_matrix16
     elif shape_rows <= 4:
         factory = _build_post2 if fuse_post else _build_matrix16
     else:

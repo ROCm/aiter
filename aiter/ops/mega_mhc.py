@@ -769,8 +769,13 @@ def mega_mhc(
             from .flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
             from .flydsl.mhc_post import try_post
 
+            use_pre_decode = (
+                h == 5120
+                and sinkhorn_repeat == 20
+                and t in (1, 2, 4, 8, 16, 32, 48, 64, 128, 256)
+            )
             fuse_post = (
-                has_post and 0 < t <= 64 and h % 1024 == 0
+                has_post and (0 < t <= 64 or use_pre_decode) and h % 1024 == 0
                 and not any(torch._C._overlaps(residual_out, operand) for operand in (
                     sublayer_out, post_layer_mix, comb_res_mix
                 ))
@@ -779,11 +784,7 @@ def mega_mhc(
                 residual_out, sublayer_out, residual, post_layer_mix.view(t, 4, 1), comb_res_mix
             ):
                 raise ValueError("Unsupported mHC post layout")
-            if (
-                h == 5120
-                and sinkhorn_repeat == 20
-                and t in (1, 2, 4, 8, 16, 32, 48, 64)
-            ):
+            if use_pre_decode:
                 from .flydsl.mhc_pre_decode import run_pre_decode
 
                 return run_pre_decode(
