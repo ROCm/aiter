@@ -1,0 +1,4 @@
+gfx,cu_num,M,N,K,w_scale_block,libtype,kernelId,splitK,us,kernelName,tflops,bw,errRatio
+gfx950,256,256,8192,8192,1x32,flydsl,bmm,1,27.81,flydsl_bmm_mxfp8_mfma_t64x128x256_w1x4_nb4_sk1_bd2_xcd4,1235.6,2639.0,0.0
+gfx950,256,512,8192,8192,1x32,flydsl,bmm,1,43.32,flydsl_bmm_mxfp8_mfma_t128x128x128_w1x4_nb3_sk1_bd2_xcd4,1586.4,1840.0,0.0
+gfx950,256,1024,8192,8192,1x32,flydsl,bmm,1,66.15,flydsl_bmm_mxfp8_mfma_t128x256x128_w1x4_nb3_sk1_bd2_xcd8,2077.7,1395.4,0.0
