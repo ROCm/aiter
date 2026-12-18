@@ -185,9 +185,12 @@ SLOTS_TILE_M_TOKENS_PLACED = {
 #: Tokens per rank up to which placed slots' GEMM2 runs 256 x 256 (3 stages)
 #: on the 512 x 128 W2 layout. DSV4.1 Flash at EP2, three repeats, 512 x 128
 #: -> 256 x 256: 16 tokens per rank 103.5 -> 101.2; 32 143.4 -> 143.9, 64
-#: 187.9 -> 188.2.
+#: 187.9 -> 188.2. At EP4 (every slots step), real size, interleaved: 16
+#: 120.1 -> 119.2, 64 153.0 -> 151.0, 128 158.1 -> 154.7, 256 169.6 -> 168.3,
+#: 512 204.9 -> 204.9, 768 234.6 -> 231.7.
 SLOTS_G2_256_TOKENS_PLACED = {
     (5120, 2304, 2): 16,  # DSV4.1 Flash, EP2
+    (5120, 2304, 4): 1 << 30,  # DSV4.1 Flash, EP4
     None: 0,
 }
 #: GEMM1 stages of the 512 x 128 tile (IOD-placed W1 on the 512 x 128
@@ -805,11 +808,15 @@ WEIGHT_TDM_TH = {
 #: the other M3.1 settings (96, 0) 161.8 / 168.0, (112, 0) 162.3 / 168.4,
 #: (96, 96) 162.2 / 168.9. DSV4.1 Flash at EP2 (large tile, uniform routing):
 #: (0, 0) -> (80, 0) 6144 tokens per rank 802.9 -> 792.3; (96, 0) and
-#: (112, 0) gain less.
+#: (112, 0) gain less. At EP4, interleaved, IOD-placed / unplaced: 1024
+#: tokens per rank 266.3 -> 254.1 / 260.1 -> 257.2, 2048 344.5 -> 331.6 /
+#: 339.2 -> 342.2, 4096 540.1 -> 518.8 / 532.5 -> 533.8, 6144 737.7 -> 714.9
+#: / 730.9 -> 730.7; (96, 0) and (112, 0) within noise of it.
 GEMM_SHORT_ROWS = {
     (3584, 3072): (96, 0),  # Kimi-K3
     (6144, 3072): (96, 0),  # MiniMax-M3.1
     (5120, 2304, 2): (80, 0),  # DSV4.1 Flash, EP2
+    (5120, 2304, 4): (80, 0),  # DSV4.1 Flash, EP4
     None: (0, 0),
 }
 
