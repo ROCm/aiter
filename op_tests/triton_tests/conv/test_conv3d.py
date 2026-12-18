@@ -13,7 +13,7 @@ collapse to the same 4 distinct shapes. A few small extra shapes exercise
 stride/pad/dilation and non-3x3x3 kernels through the same general path.
 
 Tolerances reuse the shared dynamic model with K_red = C*T*R*S. The same
-module also covers configuration lookup.
+module also covers configuration lookup and benchmark graph and pool behavior.
 """
 
 import pytest
@@ -51,6 +51,8 @@ from op_tests.triton_tests.conv._helpers import (
     ALL_SUPPORTED_ARCHS,
     _winograd_tolerances,
     apply_activation,
+    assert_conv_benchmark_graph_packing_and_outputs,
+    assert_prepacked_pool_sizes_only_rotating_packed_inputs,
     conv_padding_reference,
     dynamic_conv_tolerances,
 )
@@ -1383,6 +1385,38 @@ def test_conv3d_config_layout_variant_precedence(
     assert (
         selected("ndhwc", key="missing", M=65) == "any"
     ), "generic fallback was not used after shape and bucket misses"
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="Convolution benchmarks require a GPU"
+)
+def test_prepacked_pool_sizes_only_rotating_packed_inputs(monkeypatch):
+    assert_prepacked_pool_sizes_only_rotating_packed_inputs(monkeypatch, dimensions=3)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="Convolution benchmarks require a GPU"
+)
+@pytest.mark.parametrize(
+    "method,layout,kernel_size,channels",
+    [
+        ("1x1x1", "ncdhw", 1, 8),
+        ("cblocked", "ncdhw", 3, 64),
+        ("winograd_cblocked", "ncdhw", 3, 64),
+    ],
+)
+def test_conv_benchmark_graph_packing_and_outputs(
+    monkeypatch, tmp_path, method, layout, kernel_size, channels
+):
+    assert_conv_benchmark_graph_packing_and_outputs(
+        monkeypatch,
+        tmp_path,
+        dimensions=3,
+        method=method,
+        layout=layout,
+        kernel_size=kernel_size,
+        channels=channels,
+    )
 
 
 if __name__ == "__main__":
