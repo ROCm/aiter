@@ -297,8 +297,9 @@ def qsa_indexer_decode_prep(
     """Return index Q and update ring/compressed state, including YaRN RoPE.
 
     group_locs is int32 [rows,4], oldest member first; write_locs is int32
-    [rows], with zero as the dump slot. With multiple query rows per request,
-    publish every ring write before the separate compression launch.
+    [rows]. A zero destination skips compression and its ring reads. Q,
+    stats and the current token's ring writes still run. With multiple query
+    rows per request, publish every ring write before the compression launch.
     Cache storage must not overlap read-only inputs.
     Warm this mode before graph capture. All metadata values remain on GPU.
     """

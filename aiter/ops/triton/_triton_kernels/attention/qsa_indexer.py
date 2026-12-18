@@ -266,6 +266,10 @@ def _indexer_decode_prep(
     # compression of the group ending at this token (oldest member first, written to WriteLocs).
     position_stride = position_stride.to(tl.int64)
     row = tl.program_id(0)
+    destination = 0
+    if COMPRESS:
+        # Overlap the destination load with Q preparation.
+        destination = tl.load(WriteLocs + row).to(tl.int64)
     # Long rows' logits (min bits, ~max bits) slots start all ones; the logits kernel folds into them.
     words = tl.arange(0, 2 * STAT_SLOTS)
     tl.store(
@@ -301,7 +305,6 @@ def _indexer_decode_prep(
     )
     tl.store(Q + row.to(tl.int64) * H * D + heads[:, None] * D + cols[None, :], q)
     key = tl.load(src + H * D + cols)
-    key_other = tl.load(src + H * D + other)
     slot = tl.load(Slots + row).to(tl.int64)
     tl.store(KeyState + slot * D + cols, key)
     axes = tl.arange(0, 4)
@@ -310,7 +313,9 @@ def _indexer_decode_prep(
         tl.load(Positions + axes * position_stride + row, mask=axes < 3, other=0),
         mask=axes < 3,
     )
-    if COMPRESS:
+    # Incomplete groups need no compression and may have unwritten ring members.
+    if destination != 0:
+        key_other = tl.load(src + H * D + other)
         first = tl.load(GroupLocs + row * RATIO).to(tl.int64)
         own = first == slot
         acc = _ring_member(KeyState, first, own, key, cols, D)
@@ -343,9 +348,7 @@ def _indexer_decode_prep(
             ROT,
             CACHE_STRIDE,
         )
-        tl.store(
-            Compressed + tl.load(WriteLocs + row).to(tl.int64) * D + cols[None, :], k
-        )
+        tl.store(Compressed + destination * D + cols[None, :], k)
 
 
 @triton.jit(repr=make_kernel_repr("_indexer_ring_compress", ["D", "ROT", "RATIO"]))
@@ -365,37 +368,39 @@ def _indexer_ring_compress(
     RATIO: tl.constexpr,
     CACHE_STRIDE: tl.constexpr,
 ):
-    # The fused decode compression after every row's ring store has landed (all members read back).
+    # Compress complete groups after every row's ring write has landed.
     row = tl.program_id(0)
-    cols = tl.arange(0, D)
-    other = _partner(cols, ROT)
-    first = tl.load(GroupLocs + row * RATIO).to(tl.int64)
-    acc = tl.load(KeyState + first * D + cols).to(tl.float32)
-    acc_other = tl.load(KeyState + first * D + other).to(tl.float32)
-    for member in tl.static_range(1, RATIO):
-        loc = tl.load(GroupLocs + row * RATIO + member).to(tl.int64)
-        acc = acc + tl.load(KeyState + loc * D + cols).to(tl.float32)
-        acc_other = acc_other + tl.load(KeyState + loc * D + other).to(tl.float32)
-    mean = (acc * (1.0 / RATIO)).to(tl.bfloat16).to(tl.float32)
-    mean_other = (acc_other * (1.0 / RATIO)).to(tl.bfloat16).to(tl.float32)
-    one = tl.zeros([1], dtype=tl.int64)
-    c0 = tl.load(RopeState + first * 3) + one
-    c1 = tl.load(RopeState + first * 3 + 1) + one
-    c2 = tl.load(RopeState + first * 3 + 2) + one
-    k = _norm_rope(
-        mean[None, :],
-        mean_other[None, :],
-        n_cols,
-        k_eps,
-        KWeight,
-        Cache,
-        Axis,
-        c0,
-        c1,
-        c2,
-        1,
-        D,
-        ROT,
-        CACHE_STRIDE,
-    )
-    tl.store(Compressed + tl.load(WriteLocs + row).to(tl.int64) * D + cols[None, :], k)
+    destination = tl.load(WriteLocs + row).to(tl.int64)
+    if destination != 0:
+        cols = tl.arange(0, D)
+        other = _partner(cols, ROT)
+        first = tl.load(GroupLocs + row * RATIO).to(tl.int64)
+        acc = tl.load(KeyState + first * D + cols).to(tl.float32)
+        acc_other = tl.load(KeyState + first * D + other).to(tl.float32)
+        for member in tl.static_range(1, RATIO):
+            loc = tl.load(GroupLocs + row * RATIO + member).to(tl.int64)
+            acc = acc + tl.load(KeyState + loc * D + cols).to(tl.float32)
+            acc_other = acc_other + tl.load(KeyState + loc * D + other).to(tl.float32)
+        mean = (acc * (1.0 / RATIO)).to(tl.bfloat16).to(tl.float32)
+        mean_other = (acc_other * (1.0 / RATIO)).to(tl.bfloat16).to(tl.float32)
+        one = tl.zeros([1], dtype=tl.int64)
+        c0 = tl.load(RopeState + first * 3) + one
+        c1 = tl.load(RopeState + first * 3 + 1) + one
+        c2 = tl.load(RopeState + first * 3 + 2) + one
+        k = _norm_rope(
+            mean[None, :],
+            mean_other[None, :],
+            n_cols,
+            k_eps,
+            KWeight,
+            Cache,
+            Axis,
+            c0,
+            c1,
+            c2,
+            1,
+            D,
+            ROT,
+            CACHE_STRIDE,
+        )
+        tl.store(Compressed + destination * D + cols[None, :], k)

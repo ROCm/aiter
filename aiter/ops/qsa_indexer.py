@@ -208,7 +208,9 @@ def qsa_decode_indexer(
     is int32 [rows,pages], one row per query, with 16 compressed keys per page.
     lengths is each query's visible compressed-key count; seq_lens is int32
     [rows], not a host request list. group_locs is int32 [rows,4], oldest
-    member first. Inert/padded rows use valid dump slots and zero lengths.
+    member first. A zero write_locs entry skips group compression; Q and
+    the current token's ring writes still run. Inert/padded rows use valid
+    dump slots and zero lengths.
     Cache storage must not overlap read-only inputs.
 
     Set verify=True for verify/draft-extend windows (at most four

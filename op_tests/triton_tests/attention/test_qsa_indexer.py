@@ -46,6 +46,79 @@ def test_decode_preparation(mode, stats_enabled):
         assert bool((stats == -1).all())
 
 
+@pytest.mark.parametrize("window", (1, 2, 3, 4))
+@pytest.mark.parametrize("capture", (False, True), ids=("eager", "graph"))
+def test_prefill_to_decode_unused_ring(window, capture):
+    device = helpers._gpu()
+    _, prefill = helpers.make_prep_inputs("prefill", 4, 4, device)
+    cache = prefill["cos_sin_cache"]
+    # Invalid ring positions read the NaN guard rows if compression is not skipped.
+    # Keep backing storage behind the view so a regression cannot fault the GPU.
+    guarded = torch.full((256, 64), float("nan"), dtype=cache.dtype, device=device)
+    guarded[: cache.shape[0]].copy_(cache)
+    prefill["cos_sin_cache"] = guarded[: cache.shape[0]]
+    prefill["key_state"][helpers.RING :].fill_(float("nan"))
+    prefill["rope_state"][helpers.RING :].fill_(128)
+    qsa_indexer_prefill_prep(**prefill)
+    assert bool((prefill["rope_state"][helpers.RING :] == 128).all())
+
+    source = helpers.decode_case((5,), device, window=window, context=64)
+    for name in (
+        *helpers.STATE_NAMES,
+        "cos_sin_cache",
+        "axis_map",
+        "q_weight",
+        "k_weight",
+        "q_eps",
+        "k_eps",
+    ):
+        source.inputs[name] = prefill[name]
+    source.inputs["compressed"][0].fill_(7)
+    source.state = helpers.clone_state(
+        {name: source.inputs[name] for name in helpers.STATE_NAMES}
+    )
+    inputs = {name: source.inputs[name] for name in (*helpers._SHARED, "group_locs")}
+    q = torch.empty((window, 4, 128), dtype=torch.bfloat16, device=device)
+    stats = torch.empty((window, 256, 2), dtype=torch.int32, device=device)
+
+    def call():
+        return qsa_indexer_decode_prep(
+            **inputs, verify=window > 1, q_out=q, stats_out=stats
+        )
+
+    graph = None
+    if capture:
+        call()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            call()
+        helpers.reset_state(source)
+    oracle_state = source.state
+    # Complete the next groups and wrap the ring without resetting live state.
+    for length in range(5, 13, window):
+        if length != 5:
+            helpers.decode_step(source, (length,))
+        q.fill_(float("nan"))
+        stats.zero_()
+        expected = helpers.reference_prep(inputs, oracle_state, decode=True)
+        graph.replay() if graph is not None else call()
+        torch.testing.assert_close(q, expected.q, rtol=0, atol=0)
+        assert bool((stats == -1).all())
+        for name in helpers.STATE_NAMES:
+            # Check untouched poison bits and dump slot 0 as well as live writes.
+            torch.testing.assert_close(
+                source.inputs[name].view(torch.uint8),
+                expected.state[name].view(torch.uint8),
+                rtol=0,
+                atol=0,
+                msg=name,
+            )
+        oracle_state = expected.state
+    if graph is not None:
+        torch.cuda.synchronize(device)
+        graph.reset()
+
+
 @pytest.mark.parametrize("mode", ("prefill", "decode", "verify"))
 @pytest.mark.parametrize("capture", (False, True), ids=("eager", "graph"))
 def test_prep_rotating_pool(mode, capture):
