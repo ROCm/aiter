@@ -23,7 +23,14 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from aiter import dtypes, gemm_a16w16_asm, hipb_create_extension, hipb_mm, logger
+from aiter import (
+    dtypes,
+    gemm_a16w16_asm,
+    getHipblasltKernelName,
+    hipb_create_extension,
+    hipb_mm,
+    logger,
+)
 from aiter.aot.flydsl.call_warm_up import GEMM_REPLAY, replayed_entry
 from aiter.jit.core import AITER_CONFIGS, AITER_LOG_TUNED_CONFIG
 from aiter.jit.utils.build_targets import base_gfx_arch
@@ -88,6 +95,34 @@ def get_GEMM_A16W16_config_():
     return gemm_dict
 
 
+@functools.cache
+def _hipblaslt_solution_matches(solidx: int, kernel_name: str) -> bool:
+    """Whether the installed hipBLASLt has ``kernel_name`` at index ``solidx``.
+
+    A solution index is valid only for the hipBLASLt version that the row was
+    tuned with. Another version can map it to another kernel, which writes a
+    wrong result. A row without a kernel name cannot be checked, and an AOT
+    replay (AITER_AOT_REPLAY=1) has no device to check it on.
+    """
+    if kernel_name in ("", "nan", "None") or os.getenv("AITER_AOT_REPLAY") == "1":
+        return True
+    global extensions_created
+    if not extensions_created:
+        hipb_create_extension()
+        extensions_created = True
+    try:
+        live_name = getHipblasltKernelName(solidx)
+    except RuntimeError:
+        live_name = None
+    if live_name != kernel_name:
+        logger.warning(
+            f"hipBLASLt solution {solidx} is {live_name!r} in the installed "
+            f"hipBLASLt, not the tuned {kernel_name!r}; ignoring its tuned rows"
+        )
+        return False
+    return True
+
+
 def is_skinny_default_shape(
     M: int,
     N: int,
@@ -126,8 +161,9 @@ def get_GEMM_A16W16_tuned_config(
 ):
     """Return the tuned config for this GEMM, or None if no usable row exists.
 
-    Rows naming a FlyDSL kernel missing from the catalog, or an OPUS candidate
-    that no longer resolves, are skipped as if absent.
+    Rows naming a FlyDSL kernel missing from the catalog, an OPUS candidate
+    that no longer resolves, or a hipBLASLt solution index that names another
+    kernel in the installed hipBLASLt, are skipped as if absent.
     """
     cfg = get_GEMM_A16W16_config_()
     cu_num = get_cu_num() if cu_num is None else cu_num
@@ -213,6 +249,10 @@ def get_GEMM_A16W16_tuned_config(
                     f"bf16gemm kernel table for {runtime_gfx} in this build; "
                     "falling back to next candidate."
                 )
+                config = None
+            elif config["libtype"] == "hipblaslt" and not _hipblaslt_solution_matches(
+                int(config["solidx"]), str(config.get("kernelName", ""))
+            ):
                 config = None
             if config is None:
                 continue
