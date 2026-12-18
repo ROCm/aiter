@@ -271,7 +271,7 @@ def bigm_need(cfg) -> MemoryNeed:
     RB = 2 * H if cfg.comm_dtype == "bf16" else c.i8_row_bytes(H)
     ar = cfg.comm_mode == "ar"
     regions = (
-        T * H // 2,
+        T * (H if cfg.act_dtype == "fp8" else H // 2),
         T * H // 32,
         T * K1 * 4,
         T * K1 * 4,
@@ -280,7 +280,7 @@ def bigm_need(cfg) -> MemoryNeed:
         T * H * (2 if ar else 1),
         T * 4,
         2 * T * H * 2,
-        tp * 64,
+        2 * tp * 64,
     )
     align = _engine_module()._ALIGN
     cursor = 0
@@ -297,14 +297,14 @@ def bigm_need(cfg) -> MemoryNeed:
         + 3 * m * H * 2  # normed, resout, ybuf
         + T * K1 * (H * 2 + 4 + 4)  # routes, lrix, lwt
         + 8 * uslots * 4 * 4  # utab
-        + (c.BIGM_CTRL_INTS + 32) * 4  # ctrl
+        + c.BIGM_CTRL_TOTAL * 4  # ctrl
         + m * H * 2
         + m * K1 * 4
         + m * K1 * 4
         + m * H * 2
         + T * H
         + T * 4  # pads
-        # (ar, comm_dtype "int8": AITER_BIGM_YG8) the dequantized gathered y rows
-        + (T * H * 2 if ar and cfg.comm_dtype == "int8" else 0)
+        # (ar) ygout (YG8) or _ygb (YDC)
+        + (T * H * 2 if ar else 0)
     )
     return MemoryNeed(device=device, symmetric=-(-cursor // align) * align)

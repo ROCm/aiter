@@ -52,6 +52,7 @@ from .common import (
     lds_ld_i32,
     lds_st,
     make_trace,
+    mxfp8x8,
     now,
     pack_bf16x8,
     rsrc,
@@ -64,6 +65,7 @@ from .common import (
 from .communication import build_communication
 from .gemm import build_bigm_unit, build_gemm
 from .mega_moe_tp_config import (
+    C_BIGM_EPB,
     C_ECNT,
     C_EPOCH,
     C_ERR,
@@ -656,6 +658,8 @@ def compile_bigm_kernel(
     situ_linear_beta: float = 1.0,
     xl: bool = False,
     sh8: bool = False,
+    a8: bool = False,
+    rg: int = UNIT_ROWS,
 ):
     """act: the units' activation ("swiglu", "silu", "situv2" with situ_beta / situ_linear_beta);
     E < 1024 routed experts (+ the last one, counted apart: a fused shared expert, or the last
@@ -664,6 +668,7 @@ def compile_bigm_kernel(
     3 no tail, y of every rank's rows (bf16, the "q" region: the y gather of the ar mode).
     sh8: the shared expert (index E) with MXFP8 weights (w1h / w1hs / w2h / w2hs), the routed
     ones MXFP4 (w1 / w2: E experts).
+    a8: activations and GEMM1->GEMM2 intermediate as MXFP8 (E4M3 + E8M0 per 32) instead of MXFP4.
     The MoE interface (MegaMoeTP.forward, ag_rs): the caller's normed own rows x [m, H] and their
     routing (ids / tw [m, K1], the shared expert's column included) are gathered; the tail sums the
     MoE output (y), and with tailq res_out = y + res_in, the next-layer norm + FP8 rows of every
@@ -672,10 +677,11 @@ def compile_bigm_kernel(
     assert H % 256 == 0 and 0 < E < 1024, f"big-M: H {H} / {E} routed experts"
     assert act in ("swiglu", "silu", "situv2")
     assert not xl or tailq == 3
+    assert rg in (UNIT_ROWS, UNIT_ROWS // 2)
     # (the topk sums' route validity: one wave ballot per item of ZQ rows; MegaMoeTP's
     # big_ok keeps such shapes on the small engine)
     assert ZQ * (K + 1) <= 64, f"big-M: topk {K + 1} > {64 // ZQ}"
-    RG = UNIT_ROWS  # (one CTA of NW waves per CU)
+    RG = rg  # (one CTA of NW waves per CU)
     K1, NE = K + 1, E + 1
     HV = H // 8  # 16 B (8 bf16) columns of a row
     P16 = ceildiv(H // 16, NT)  # (YD) 16-column iterations of a row
@@ -708,9 +714,10 @@ def compile_bigm_kernel(
     # GEMM2 B ring depth (6 = a whole group: the route stores of a group never sit between a
     # GEMM2 load and its wait)
     BS2 = int(_opt("AITER_BIGM_BS2", "3"))
-    # the B rings' depths divide the unit's GEMM1 chunks (H / 256) / GEMM2 k-steps (I / 128): the
-    # largest divisor up to the requested depth (H 4096: BST 3 -> 2; I 512: BS2 3 -> 2, 6 -> 4)
-    BST = max(d for d in range(1, 4) if (H // 256) % d == 0)
+    # the B rings' depths divide the unit's GEMM1 chunks (H / 128 if a8 else H / 256) /
+    # GEMM2 k-steps (I / 128): the largest divisor up to the requested depth
+    KCH_B = H // (128 if a8 else 256)
+    BST = max(d for d in range(1, 4) if KCH_B % d == 0)
     BS2 = max(d for d in range(1, BS2 + 1) if (I // 128) % d == 0)
     # item order (see ORDER below); the host picks 3 (one unit round per chunk) or 4 (several)
     ORD = int(_opt("AITER_BIGM_ORD", str(order)))
@@ -786,7 +793,9 @@ def compile_bigm_kernel(
     YRB = RB if YG8 else 2 * H  # bytes of a gathered y row (ar)
     # int8 route rows, one f32 scale per 64 columns (tuned per plan): many routes per token
     # (Kimi K3.1's 16) -- the topk sum reads ~half the bytes (TP8 16k: RQ -25%, total -6%)
-    I8R = int(_opt("AITER_BIGM_I8R", "0")) and not R8
+    I8R = (
+        int(_opt("AITER_BIGM_I8R", "0")) and not R8 and (NW * 64 + H // 16 <= NAB * 128)
+    )
     assert not I8R or not (EB or E4)
     # (the I8R topk sum: one thread per 16 columns, no column loop)
     assert not I8R or H // 16 <= NT, H
@@ -805,6 +814,7 @@ def compile_bigm_kernel(
         AUX_SYS if RWT else 0,
         i8r=I8R,
         sh8=sh8,
+        a8=a8,
     )
     # partial units (tuned per plan): a unit of at most 64 rows (an expert's last) runs a
     # 64-row body (half the MFMA tiles; same LDS ranges, within the full layout), one of
@@ -815,11 +825,11 @@ def compile_bigm_kernel(
         bu = (BST, BS2, act, swiglu_limit, R8, (situ_beta, situ_linear_beta))
         rx_ = AUX_SYS if RWT else 0
         lay_h, unit_body_h = build_bigm_unit(
-            H, I, K1, RG // 2, NAB, *bu, rx_, i8r=I8R, sh8=sh8
+            H, I, K1, RG // 2, NAB, *bu, rx_, i8r=I8R, sh8=sh8, a8=a8
         )
         assert lay_h["BYTES"] <= lay["BYTES"]
         _, unit_body_q = build_bigm_unit(
-            H, I, K1, RG, NAB, *bu, rx_, mtc=6, i8r=I8R, sh8=sh8
+            H, I, K1, RG, NAB, *bu, rx_, mtc=6, i8r=I8R, sh8=sh8, a8=a8
         )
     # row-phase / plan scratch after the unit's LDS (also reused ranges)
     LBASE = lay["BYTES"]
@@ -924,8 +934,9 @@ def compile_bigm_kernel(
 
     name = (
         f"bigm_kernel_h{H}_i{I}_e{E}k{K}_tp{tp}_c{C}_rg{RG}_{fb(eps)}{'g' if gemma else 'r'}"
-        + f"_v39_t{tailq}_c1h{NSBA}_o{ORD}s{NSB}a{UA}d{RQD}r{R8}w{SXW}e{E4}b{BS2}"
+        + f"_v40_t{tailq}_c1h{NSBA}_o{ORD}s{NSB}a{UA}d{RQD}r{R8}w{SXW}e{E4}b{BS2}"
         + f"n{NAB}q{SRT}"
+        + ("_a8" if a8 else "")
         + ("_eb" if EB else "")
         + ("_xl" if XL else "")
         + ("_yg8" if YG8 else "")
@@ -1120,8 +1131,7 @@ def compile_bigm_kernel(
         wb: fx.Int64,  # this rank's data arena (SdmaComm: hipIpc, not a MORI window)
         pbases: fx.Int64,  # [tp] int64 every rank's arena as mapped here (the put destinations)
         dc: fx.Int64,  # MORI device communicator
-        consumed: fx.Int64,  # [tp][NQ] int32 puts awaited before this launch (persistent;
-        # the next launch's at consumed ^ (tp * NQ * 4): two buffers in turn)
+        consumed: fx.Int64,  # [2][tp][NQ] int32 signal-base ping-pong buffers (persistent)
         offs: fx.Int64,  # [8] int64 arena region offsets
         xin: fx.Int64,  # [m, H] bf16 own rows
         ids: fx.Int64,  # [m, K1] int32
@@ -1184,10 +1194,13 @@ def compile_bigm_kernel(
         def ca(i):
             return ctrl + fx.Int64(i * i32(4))
 
+        # Device-resident monotonic launch epoch per CTA so CUDA/HIP graph replays
+        # advance signal bases and YDS flags without host scalar updates.
+        ep = g_ld_sys(ca(i32(C_BIGM_EPB) + bid)) + i32(1)
+        cpar = (ep - i32(1)) & i32(1)
+
         if const_expr(YDS):
-            # (YDS) this launch's number: the persistent count (read before any item; the GW
-            # item stores it + 1 at the end) + 1
-            a["yl"] = g_ld_sys(ca(i32(C_ERR + 20))) + i32(1)
+            a["yl"] = ep
 
         def yflag_v():
             return (a["yl"] & i32(0xFFFFFF)) | i32(0x5A000000)
@@ -1214,7 +1227,13 @@ def compile_bigm_kernel(
 
         def sig_base(p, q):
             return fx.Int32(
-                bld(rcons, (p * i32(NQ) + i32(q)) * i32(4), 0, T.i32, AUX_SYS)
+                bld(
+                    rcons,
+                    (cpar * i32(tp * NQ) + p * i32(NQ) + i32(q)) * i32(4),
+                    0,
+                    T.i32,
+                    AUX_SYS,
+                )
             )
 
         # ---- SDMA (MORI device functions) ----
@@ -1417,7 +1436,7 @@ def compile_bigm_kernel(
             CPUTS = (
                 (QID, "ids", K1 * 4),
                 (QID, "tw", K1 * 4),
-                (QX, "xq", H // 2),
+                (QX, "xq", H if a8 else H // 2),
                 (QXS, "xs", H // 32),
             )
             for ci in range_constexpr(4):
@@ -1494,13 +1513,27 @@ def compile_bigm_kernel(
                 for kk in range_constexpr(PIT):
                     p = col(tid, kk)
                     y = bf16x8_to_f32(ld[ii][kk])
-                    am = amax(y)
-                    am = am.maximumf(am.shuffle_xor(i32(1), i32(64)))
-                    am = am.maximumf(am.shuffle_xor(i32(2), i32(64)))
-                    e8, qs = _e8m0_from_amax(am, max_norm=6.0)
-                    bst(
-                        fp4_pack(y, qs), rq, row0 * i32(H // 2) + p * i32(4), 0, AUX_SYS
-                    )
+                    if const_expr(a8):
+                        d0, d1, e8 = mxfp8x8(y)
+                        bst(
+                            fx.Vector.from_elements([d0, d1], fx.Int32),
+                            rq,
+                            row0 * i32(H) + p * i32(8),
+                            0,
+                            AUX_SYS,
+                        )
+                    else:
+                        am = amax(y)
+                        am = am.maximumf(am.shuffle_xor(i32(1), i32(64)))
+                        am = am.maximumf(am.shuffle_xor(i32(2), i32(64)))
+                        e8, qs = _e8m0_from_amax(am, max_norm=6.0)
+                        bst(
+                            fp4_pack(y, qs),
+                            rq,
+                            row0 * i32(H // 2) + p * i32(4),
+                            0,
+                            AUX_SYS,
+                        )
                     if (lane & i32(3)) == i32(0):
                         bst(
                             fx.Int8(e8),
@@ -1891,8 +1924,8 @@ def compile_bigm_kernel(
                 rows = uni(fx.Int32(bld(rut, ent + i32(8), 0, T.i32, AUX_SYS)))
                 rl = rsrc(lrix + fx.Int64(lbase(k) * i32(4)))
                 rlw = rsrc(lwt + fx.Int64(lbase(k) * i32(4)))
-                rx = rsrc(wp("xq") + fx.Int64(B * i32(H // 2)))
-                rxs = rsrc(wp("xs") + fx.Int64(B * i32(H // 32)))
+                rx = rsrc(wp("xq") + fx.Int64(B) * fx.Int64(H if a8 else H // 2))
+                rxs = rsrc(wp("xs") + fx.Int64(B) * fx.Int64(H // 32))
                 nrt = i32(tp) * s * i32(K1)
                 r_rt = rsrc(routes + rbase(k), nrt * i32(H * 2))
                 uargs = (
@@ -2487,9 +2520,6 @@ def compile_bigm_kernel(
                 wait_ph(i32(k), P_RF, cnt(P_RF, chunk(i32(k))[1]))
             if const_expr(tailq in (1, 3) and not (YDS)):
                 wait_puts(QY, NSB, i32(C - 1))
-            if const_expr(YDS):  # noqa: SIM102 - preserve FlyDSL branches
-                if tid == i32(0):
-                    g_st_sys(ca(i32(C_ERR + 20)), a["yl"])
             if const_expr(tailq == 1):
                 wait_puts(QS, NSB, i32(C - 1))
             gpu.barrier()
@@ -2498,10 +2528,11 @@ def compile_bigm_kernel(
             # One thread per peer (tid, not lane: every wave would store it)
             if tid < i32(tp):  # noqa: SIM102 - preserve FlyDSL branches
                 if tid != rank:
+                    nxt_base = cpar ^ i32(1)
                     for qi in range_constexpr(len(QUEUES)):
                         q_ = QUEUES[qi]
-                        addr = (consumed ^ fx.Int64(tp * NQ * 4)) + fx.Int64(
-                            (tid * i32(NQ) + i32(q_)) * i32(4)
+                        addr = consumed + fx.Int64(
+                            (nxt_base * i32(tp * NQ) + tid * i32(NQ) + i32(q_)) * i32(4)
                         )
                         g_st_sys(addr, sig_base(tid, q_) + i32(C * PPC[q_]))
 
@@ -2562,6 +2593,9 @@ def compile_bigm_kernel(
                     g_st_sys(rec + fx.Int64(12), jj)
             t = claim()
             alive_ = t < nall
+        gpu.barrier()
+        if tid == i32(0):
+            g_st_sys(ca(i32(C_BIGM_EPB) + bid), ep)
 
     kargs = list(inspect.signature(kernel).parameters)
     kernel = flyc.kernel(name=name, known_block_size=[NT, 1, 1])(kernel)
