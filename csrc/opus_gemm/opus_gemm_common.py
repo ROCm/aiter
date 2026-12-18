@@ -2770,9 +2770,10 @@ def co_source_sha256(header):
     recomputes it, so images older than their headers fail the test.
     """
     import hashlib
+    import posixpath  # the relative paths are hashed: "/" on every host, not os.sep
 
     include = os.path.join(os.path.dirname(os.path.abspath(__file__)), "include")
-    texts, todo = {}, [os.path.normpath(header)]
+    texts, todo = {}, [posixpath.normpath(header)]
     while todo:
         rel = todo.pop()
         if rel in texts:
@@ -2781,7 +2782,7 @@ def co_source_sha256(header):
             text = f.read()
         for name in _QUOTED_INCLUDE.findall(text):
             # Quoted includes resolve next to the including file, then in include/.
-            beside = os.path.normpath(os.path.join(os.path.dirname(rel), name))
+            beside = posixpath.normpath(posixpath.join(posixpath.dirname(rel), name))
             todo.append(
                 beside if os.path.exists(os.path.join(include, beside)) else name
             )

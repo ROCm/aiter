@@ -768,10 +768,10 @@ def check_plain_co_images():
 def _raises(match, fn, *args, **kwargs):
     try:
         fn(*args, **kwargs)
-    except ValueError as e:
+    except (ValueError, RuntimeError) as e:  # RuntimeError: a check of the C++ entry
         assert match in str(e), f"expected {match!r} in the error, got: {e}"
         return
-    raise AssertionError(f"expected a ValueError with {match!r}")
+    raise AssertionError(f"expected an error with {match!r}")
 
 
 # CU counts of a gfx950 device other than 256: a 128-CU chip (or a DPX partition of a
@@ -821,6 +821,42 @@ def _plain_codegen_kids(cu_num):
         with open(os.path.join(tmp, "compiled_kids.json")) as f:
             keys = [registry.KernelKey.decode(key) for key in json.load(f)]
     return {key.kid for key in keys if key.family == "a4w4"}
+
+
+def _plain_native_enabled(cu_num):
+    """Whether main() runs the native plain cases: on a device with ``cu_num`` CUs the
+    plain kids are enabled on. The CPU checks before them run on any gfx950 device."""
+    from csrc.opus_gemm.opus_gemm_common import A4W4_PLAIN_CUS
+
+    return cu_num in A4W4_PLAIN_CUS
+
+
+def check_plain_incomplete_inventory():
+    """Without a launch: the heuristic still picks a kid that runs the shape when the
+    .co variant its round rule prefers has no image (the registry drops a kid without
+    one). Here the persistent kids are missing and 65537 tiles, more than CUs and than
+    a small-tile grid takes in z, are left to a one-tile-per-block kid."""
+    from unittest import mock
+
+    from aiter.ops.opus import policy
+    from aiter.ops.opus.gemm_op_a4w4 import _a4w4_plan
+
+    get_registry = policy.get_registry
+
+    def no_persistent(*args, **kwargs):
+        return {
+            kid: inst
+            for kid, inst in get_registry(*args, **kwargs).items()
+            if inst.kernel_tag != "a4w4_mxfp4_nt_co" or inst.co_variant == "np"
+        }
+
+    M, N, K, batch = 1, 8, 256, 65537
+    policy.a4w4_heuristic_kid.cache_clear()
+    with mock.patch.object(policy, "get_registry", no_persistent):
+        kid = policy.a4w4_heuristic_kid(M, N, K, batch, gfx="gfx950", cu_num=256)
+    policy.a4w4_heuristic_kid.cache_clear()
+    assert get_registry("a4w4", "gfx950", 256)[kid].co_variant == "np", kid
+    assert _a4w4_plan("gfx950", 256, kid, M, N, K, batch, 0) == (1, 0)
 
 
 def check_plain_cu_enablement():
@@ -886,6 +922,7 @@ def check_plain_cu_enablement():
     rows = []
     for cu_num in (256, *PLAIN_OTHER_CUS):
         on = cu_num == 256
+        assert _plain_native_enabled(cu_num) == on, cu_num  # the gate in main()
         # get_registry returns the same kernels for every CU count it serves, a CU
         # count with a table of its own included: the rule is not a filter in it.
         table = lookup(cu_num)
@@ -942,7 +979,7 @@ def check_plain_python_contract():
     still runs the shape, it does so on another kid ("heuristic" column), which says
     nothing about the kid that rejected it.
     """
-    from aiter.ops.opus import opus_gemm
+    from aiter.ops.opus import opus_bmm, opus_gemm
     from aiter.ops.opus.gemm_op_a4w4 import _a4w4_plan, gemm_afp4wfp4_opus
     from aiter.ops.opus.policy import a4w4_heuristic_kid
     from csrc.opus_gemm.opus_gemm_common import get_registry
@@ -1145,6 +1182,30 @@ def check_plain_python_contract():
     )
     reject_call(
         "bf16 output", "bf16 output", gemm_afp4wfp4_opus, *args, dtype=torch.float16
+    )
+    # The C++ entry takes e8m0 or uint8 scales, no other one-byte dtype.
+    reject_call(
+        "e8m0 / uint8 scales",
+        "x_scale must be e8m0 or uint8",
+        gemm_afp4wfp4_opus,
+        xq[0],
+        wq[0],
+        xs[0].view(torch.int8),
+        ws[0],
+    )
+    # opus_bmm takes the scales batch-first 3D, as in every OPUS family; flattened to
+    # 2D [batch * rows, K/32] they are gemm_afp4wfp4_opus's (PLAIN_KID_CASES).
+    reject_call(
+        "opus_bmm: 3D scales",
+        "batch-first 3D x_scale",
+        opus_bmm,
+        xq,
+        wq,
+        torch.empty((1, M, N), dtype=dtypes.bf16),
+        kid=500,
+        family="a4w4",
+        x_scale=xs[0],
+        w_scale=ws[0],
     )
     # The public entries reject the "nob" kid off full tiles before the launch: the
     # NaN sentinel in Y stays untouched.
@@ -1457,6 +1518,14 @@ def main():
             "(markdown):\n%s",
             df.to_markdown(index=False),
         )
+        check_plain_incomplete_inventory()
+        if not _plain_native_enabled(get_cu_num()):
+            aiter.logger.warning(
+                "the a4w4 plain kids are not enabled on a gfx950 device with %s CUs; "
+                "skipping their native cases",
+                get_cu_num(),
+            )
+            return
         df = pd.DataFrame([test_gemm_plain_kid(*case) for case in PLAIN_KID_CASES])
         aiter.logger.info(
             "gemm_a4w4 plain kids summary, native: each kid launched and compared "

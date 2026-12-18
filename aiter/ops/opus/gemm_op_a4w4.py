@@ -15,8 +15,11 @@
   ``opus_gemm`` / ``opus_bmm`` reject any other XQ / WQ dtype; only
   :func:`gemm_afp4wfp4_opus` also takes uint8 (viewed as fp4x2).
 * ``x_scale`` / ``w_scale``: 1x32 e8m0 (or uint8), row-major (no
-  ``e8m0_shuffle``), 2D [batch * rows, K/32] or 3D [batch, rows, K/32] with
-  rows >= M / N (no padding needed).
+  ``e8m0_shuffle``), [rows, K/32] per batch with rows >= M / N (no padding
+  needed): 2D [rows, K/32] for ``opus_gemm`` and 3D [batch, rows, K/32] for
+  ``opus_bmm`` (the rank of XQ, as in every OPUS family). Only
+  :func:`gemm_afp4wfp4_opus` also takes the batches flattened, 2D
+  [batch * rows, K/32].
 
 Shapes the entry takes: M >= 1; N % 8 == 0 (C columns past N are dropped per
 stored piece, 8 bf16 in the 2x2 pipeline, not per column); K % 256 == 0 (every

@@ -3254,8 +3254,10 @@ _A4W4_KARGS = """
     const int K = (int)(XQ.size(2) * 2);
     const int N = WQ.size(1);
     const int sf_cols_a = x_scale.size(-1), sf_cols_b = w_scale.size(-1);
-    const int sf_rows_a = x_scale.dim() == 3 ? x_scale.size(1) : x_scale.size(0) / batch;
-    const int sf_rows_b = w_scale.dim() == 3 ? w_scale.size(1) : w_scale.size(0) / batch;
+    // Scale bytes per batch, the row count in 64 bits: rows >= M / N has no upper bound
+    // (2^31 rows of 8 columns are +16 GiB; narrowed to int they were -16 GiB).
+    constexpr auto sf_batch_bytes = [](int64_t rows, int64_t cols) {{ return rows * cols; }};
+    static_assert(sf_batch_bytes(int64_t(1) << 31, 8) == int64_t(1) << 34, "scale rows narrowed");
 
     {kargs_name} kargs{{}};
     kargs.ptr_a = XQ.data_ptr();
@@ -3275,8 +3277,8 @@ _A4W4_KARGS = """
     kargs.stride_c_batch = (long long)M * N;
     kargs.stride_sfa = sf_cols_a;  // bytes of one row-major scale row (K/32)
     kargs.stride_sfb = sf_cols_b;
-    kargs.stride_sfa_batch = (long long)sf_rows_a * sf_cols_a;
-    kargs.stride_sfb_batch = (long long)sf_rows_b * sf_cols_b;
+    kargs.stride_sfa_batch = sf_batch_bytes(x_scale.dim() == 3 ? x_scale.size(1) : x_scale.size(0) / batch, sf_cols_a);
+    kargs.stride_sfb_batch = sf_batch_bytes(w_scale.dim() == 3 ? w_scale.size(1) : w_scale.size(0) / batch, sf_cols_b);
     auto stream = aiter::getCurrentHIPStream();
     // The kernel binds one tile of A / B / C to a buffer descriptor with a 32-bit
     // byte range and indexes it with int offsets over the full tile.

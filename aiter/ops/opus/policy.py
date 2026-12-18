@@ -1164,6 +1164,7 @@ def a4w4_heuristic_kid(
         if smalls:
             return min(smalls)
     best, best_cost = None, float("inf")
+    spare = {}  # .co kids the round rule below leaves out: rounds * tile area
     for kid, inst in sorted(kids.items()):
         if inst.kernel_tag != "a4w4_mxfp4_nt_co" or S > 1:
             continue
@@ -1181,12 +1182,14 @@ def a4w4_heuristic_kid(
         if inst.co_variant != "np":
             # One round: the one-tile-per-block variant does it without cross-tile code.
             if tiles <= cu_num:
+                spare[kid] = area
                 continue
             cost = 3.2 + -(-tiles // cu_num) * area * K * R * 1.5
             if boundary:
                 cost *= 1.003  # prefer the no-boundary variant when it applies
         else:
             if tiles > cu_num:
+                spare[kid] = -(-tiles // cu_num) * area
                 continue
             cost = 3.2 + area * K * R * (1.0 + 0.5 * tiles / cu_num)
         if cost < best_cost:
@@ -1205,6 +1208,10 @@ def a4w4_heuristic_kid(
         # Only an uncalibrated small-tile kid is left (e.g. the others do not
         # address this N / K): the smallest tile.
         best = min(smalls)
+    if best is None and spare:
+        # The variant the round rule prefers has no image (an incomplete .co
+        # inventory): the other variant runs the shape, least padded work first.
+        best = min(spare, key=lambda kid: (spare[kid], kid))
     if best is None:
         raise ValueError(
             f"no OPUS a4w4 plain kernel applies to M={M} N={N} K={K} split_k={split_k}"
