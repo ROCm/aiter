@@ -1058,10 +1058,9 @@ def flydsl_mha_batch_prefill(
     ``[pages, page_size, Hk, D]``), the SGLang 1D page table, head dim 64/128/256 with
     ``hd_v == hd_q``, GQA, causal (bottom-right) or full attention, ``return_lse``, and
     the tanh ``logits_soft_cap``. Returns the output (and the ``[Hq, total_q]``
-    natural-log LSE with ``return_lse``), or None so the caller keeps its ASM/CK
-    dispatch: for any other option, and for what the ASM kernels serve without a soft cap
-    (bf16 hd128 page-128 causal without LSE, fp8 hd256 page-64 with a power-of-two GQA
-    ratio). Never raises on an unsupported configuration.
+    natural-log LSE with ``return_lse``), or None for any other option so the caller
+    keeps its ASM/CK dispatch. ``mha_batch_prefill_func`` checks the ASM batch-prefill CSV
+    before it calls this function. Never raises on an unsupported configuration.
     ``AITER_DISABLE_FLYDSL_BATCH_PREFILL=1`` always returns None.
     """
     if int(os.environ.get("AITER_DISABLE_FLYDSL_BATCH_PREFILL", "0")):
@@ -1126,21 +1125,6 @@ def flydsl_mha_batch_prefill(
         return None
     page_size = 1 if k.dim() == 3 else k.size(1)
     if page_size > 1 and kv_last_page_lens is None:
-        return None
-    # The C++ dispatch sends these to ASM. The bf16 kernel has no LSE, and at
-    # max_seqlen_q == 1 the dispatch drops causal and reaches CK instead.
-    gqa = num_heads // num_kv_heads
-    if not softcap and (
-        (
-            q.dtype == torch.bfloat16
-            and head_dim == 128
-            and page_size == 128
-            and causal
-            and max_seqlen_q != 1
-            and not return_lse
-        )
-        or (fp8 and head_dim == 256 and page_size == 64 and gqa & (gqa - 1) == 0)
-    ):
         return None
 
     if k.dim() == 3:
