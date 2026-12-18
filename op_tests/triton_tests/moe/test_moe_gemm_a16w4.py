@@ -100,6 +100,20 @@ class Case:
     hbm_swizzling: bool = False
 
 
+def _skip_if_unsupported(m, n, k, n_expts_tot):
+    if int(os.environ.get("AITER_IN_FFM_AM", "0")) == 1 and (
+        m > 1024
+        or n > 1024
+        or k > 1024
+        or n_expts_tot > 128
+        or (m >= 1024 or n >= 1024 or k >= 1024 and n_expts_tot >= 128)
+    ):
+        pytest.skip("Test will take too long on FFM")
+
+    if not (arch_info.is_fp4_avail() or arch_info.get_arch() == _TUNED_ARCH):
+        pytest.skip("MXFP4 not supported on this architecture")
+
+
 @pytest.mark.parametrize(
     ", ".join(f.name for f in fields(Case)),
     [
@@ -175,17 +189,7 @@ def test_op(
     device="cuda",
 ):
 
-    if int(os.environ.get("AITER_IN_FFM_AM", "0")) == 1 and (
-        m > 1024
-        or n > 1024
-        or k > 1024
-        or n_expts_tot > 128
-        or (m >= 1024 or n >= 1024 or k >= 1024 and n_expts_tot >= 128)
-    ):
-        pytest.skip("Test will take too long on FFM")
-
-    if not (arch_info.is_fp4_avail() or arch_info.get_arch() == _TUNED_ARCH):
-        pytest.skip("MXFP4 not supported on this architecture")
+    _skip_if_unsupported(m, n, k, n_expts_tot)
 
     if hbm_swizzling:
         if not arch_info.is_mx_scale_preshuffling_avail():
@@ -264,6 +268,75 @@ def test_op(
         backend=backend,
     )
     assert_close(ref_y, tri_y, maxtol=maxtol, rmstol=rmstol)
+
+
+@pytest.mark.parametrize(
+    "m, n, k, n_expts_tot, n_expts_act, alpha, limit, add_residual",
+    [
+        # DeepSeek-V4.1 TP8 bm64 (BK=256, BN=128, NS=2, NW=8, WPE=2): #9189
+        (256, 1024, 5120, 32, 6, 1.0, 10.0, False),
+        # GPT-OSS, m=1 resolves to bm16: fails with the inline-asm clamp (#9189)
+        (1, 6144, 3072, 32, 4, 1.702, 7.0, True),
+    ],
+)
+def test_op_swiglu_clamp_matches_torch_ref(
+    m, n, k, n_expts_tot, n_expts_act, alpha, limit, add_residual
+):
+    """Regression test for ROCm/aiter#9189: SwiGLU clamp against torch reference."""
+    _skip_if_unsupported(m, n, k, n_expts_tot)
+    device = "cuda"
+    torch.manual_seed(0)
+    weight_dtype = str_to_torch_dtype["mxfp4_e2m1"]
+    m, rdata, gindx, _ = init_routing_data(
+        m, n_expts_tot, n_expts_act, True, False, device=device
+    )
+    x, w, _, _ = init_compute_data(
+        m,
+        n,
+        k,
+        gindx,
+        None,
+        n_expts_tot,
+        n_expts_act,
+        torch.bfloat16,
+        torch.bfloat16,
+        False,
+        device=device,
+    )
+    w_tri, w_scale_tri = downcast_to_mxfp(w, weight_dtype, axis=1)
+    w_ref = upcast_from_mxfp(w_tri, w_scale_tri, torch.bfloat16, axis=1)
+
+    ref_y = moe_gemm_torch(
+        x,
+        w_ref,
+        None,
+        rdata,
+        gindx,
+        None,
+        None,
+        True,
+        alpha,
+        limit,
+        add_residual,
+    )
+    tri_y = moe_gemm_a16w4(
+        x,
+        w_tri,
+        None,
+        w_scale_tri,
+        None,
+        None,
+        None,
+        rdata,
+        gather_indx=gindx,
+        out_dtype=torch.bfloat16,
+        apply_swiglu=True,
+        alpha=alpha,
+        limit=limit,
+        swiglu_add_residual=add_residual,
+        backend="triton",
+    )
+    assert_close(ref_y, tri_y, maxtol=4e-1, rmstol=4e-2)
 
 
 def _ep_setup(
