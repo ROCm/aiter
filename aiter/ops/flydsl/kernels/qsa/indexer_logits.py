@@ -16,7 +16,6 @@ Torch einsum reference only in association). Two CTAs share a CU.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir import ir
 from flydsl.expr import gpu, rocdl
 
 from aiter.ops.flydsl.kernels.qsa.indexer_topk import (
@@ -74,13 +73,15 @@ def _step(words, s):
 
 
 def _mfma(a, b, c):
-    # Preserve the packed SSA fragment ABI; fx.gemm requires tensor fragments.
-    return fx.Vector(
-        rocdl.mfma_f32_32x32x8bf16_1k(
-            ir.VectorType.get([16], fx.Float32.ir_type),
-            [a.ir_value(), b.ir_value(), c.ir_value(), 0, 0, 0],
-        )
-    )
+    frag_a = fx.make_rmem_tensor(4, fx.BFloat16)
+    frag_b = fx.make_rmem_tensor(4, fx.BFloat16)
+    frag_c = fx.make_rmem_tensor(16, fx.Float32)
+    frag_a.store(fx.Vector(a).bitcast(fx.BFloat16))
+    frag_b.store(fx.Vector(b).bitcast(fx.BFloat16))
+    frag_c.store(fx.Vector(c))
+    mma = fx.make_mma_atom(rocdl.MFMA(32, 32, 8, fx.BFloat16))
+    fx.gemm(mma, frag_c, frag_a, frag_b, frag_c)
+    return fx.Vector(frag_c.load())
 
 
 def _relu(values):
@@ -130,15 +131,17 @@ def _store(relu, output, block, end, column, half, start, pitch, scale, low, hig
 
 
 def _fold(stats, offset, value):
-    # BufferAtomic exposes Min but no explicit unsigned-min operation. Stats
-    # compare FP32 bit patterns including 0xffffffff, so retain buffer_atomic_umin.
-    rocdl.raw_ptr_buffer_atomic_umin(
-        fx.Int32.ir_type,
-        fx.Int32(value).ir_value(),
-        rocdl.get_buffer_rsrc(stats),
-        offset.ir_value(),
-        fx.Int32(0).ir_value(),
-        aux=ir.IntegerAttr.get(fx.Int32.ir_type, 0),
+    # Unsigned min of FP32 bits, with 0xffffffff as the unset sentinel.
+    data = fx.make_rmem_tensor(1, fx.Uint32)
+    data.store(fx.Vector.from_elements([fx.Uint32(value)], fx.Uint32))
+    # Stats and byte offsets are 4-byte aligned. Recast the base before converting
+    # the offset to words, preserving the masked buffer accesses.
+    ptr_type = fx.PointerType.get(fx.Uint32.ir_type, stats.memspace, 4)
+    words = fx.recast_iter(ptr_type, stats)
+    fx.copy(
+        fx.make_copy_atom(rocdl.BufferAtomicMin(fx.Uint32), fx.Uint32),
+        data,
+        fx.make_view(words + (offset >> 2), fx.make_layout(1, 1)),
     )
 
 

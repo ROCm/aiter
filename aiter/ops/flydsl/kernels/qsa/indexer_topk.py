@@ -20,7 +20,6 @@ from types import SimpleNamespace
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir.dialects import llvm
 from flydsl.expr import gpu, rocdl
 
 from aiter.ops.flydsl.kernels.qsa.sparse_prefill_common import (
@@ -112,34 +111,30 @@ def _put(output, index, value):
 
 def _sync():
     fx.memory_fence(syncscope="wavefront")
-    # A workgroup barrier cannot replace this wave-only rendezvous.
+    # FlyDSL 0.5.5 has no fx.gpu wave-only barrier. Verified on gfx942:
+    # gpu.barrier() emits s_barrier; this lowers to llvm.amdgcn.wave.barrier
+    # without a workgroup rendezvous. Independent row waves may diverge here.
     rocdl.wave_barrier()
 
 
-def _intrinsic(name, dtype, *args):
-    return dtype(
-        llvm.call_intrinsic(dtype.ir_type, name, [a.ir_value() for a in args], [], [])
-    )
-
-
 def _popcount(mask):
-    return fx.Int32(_intrinsic("llvm.ctpop.i64", fx.Int64, mask))
+    return fx.Int32(fx.ctpop(mask))
 
 
 def _minnum(a, b):
-    return _intrinsic("llvm.minnum.f32", fx.Float32, a, b)
+    return fx.minnumf(a, b)
 
 
 def _maxnum(a, b):
-    return _intrinsic("llvm.maxnum.f32", fx.Float32, a, b)
+    return fx.maxnumf(a, b)
 
 
 def _umin(a, b):
-    return _intrinsic("llvm.umin.i32", fx.Int32, a, b)
+    return fx.Int32(fx.min(fx.Uint32(a), fx.Uint32(b)))
 
 
 def _umax(a, b):
-    return _intrinsic("llvm.umax.i32", fx.Int32, a, b)
+    return fx.Int32(fx.max(fx.Uint32(a), fx.Uint32(b)))
 
 
 def _ugt(a, b):
@@ -224,9 +219,7 @@ def _threshold_owned(owned, need, lane):
         found_above = hit.select(higher, found_above)
         found_size = hit.select(owned[i], found_size)
         higher = higher + owned[i]
-    source = fx.Int32(
-        _intrinsic("llvm.cttz.i64", fx.Int64, ballot(found >= 0), fx.Boolean(False))
-    )
+    source = fx.Int32(fx.cttz(ballot(found >= 0)))
     return (
         readlane(found, source),
         readlane(found_above, source),
@@ -478,7 +471,7 @@ def _key_range(high_key, low_key):
     differ = high_key ^ low_key
     top = (differ == 0).select(
         fx.Int32(-1),
-        31 - _intrinsic("llvm.ctlz.i32", fx.Int32, differ, fx.Boolean(False)),
+        31 - fx.ctlz(differ),
     )
     shifted = (fx.Int32(2) << (top & 31)) - 1
     prefix_mask = (top < 0).select(
