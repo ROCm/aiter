@@ -1,12 +1,12 @@
 M,N,K,iod_layout,kernelName,iod_order,iod_fast
 1,5120,8192,v1,flydsl_bmm_mxfp8_32_wmma_t16x32x1024_mw1_nw2_nb4_sk1_cm1_cn1,1,1
 2,5120,8192,v1,flydsl_bmm_mxfp8_32_wmma_t16x32x1024_mw1_nw2_nb4_sk1_cm1_cn1,1,1
-4,5120,8192,v1,flydsl_bmm_mxfp8_32_wmma_t16x32x1024_mw1_nw2_nb4_sk1_cm1_cn1,1,1
-8,5120,8192,v1,flydsl_bmm_mxfp8_32_wmma_t16x32x1024_mw1_nw2_nb4_sk1_cm1_cn1,1,1
-16,5120,8192,v1,flydsl_bmm_mxfp8_32_wmma_t16x32x1024_mw1_nw2_nb4_sk1_cm1_cn1,1,1
+4,5120,8192,v1,flydsl_bmm_mxfp8_32_wmma_t16x32x1024_mw1_nw2_nb6_sk1_cm1_cn1,1,1
+8,5120,8192,v1,flydsl_bmm_mxfp8_32_wmma_t16x32x1024_mw1_nw2_nb6_sk1_cm1_cn1,1,1
+16,5120,8192,v1,flydsl_bmm_mxfp8_32_wmma_t16x32x1024_mw1_nw2_nb6_sk1_cm1_cn1,1,1
 32,5120,8192,v1,flydsl_bmm_mxfp8_32_wmma_t16x64x1024_mw1_nw4_nb3_sk1_cm1_cn1,1,1
 64,5120,8192,v1,flydsl_bmm_mxfp8_32_wmma_t32x64x1024_mw2_nw2_nb3_sk1_cm1_cn1,1,1
-128,5120,8192,v1,flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb3_sk1_cm1_cn1,1,1
+128,5120,8192,v1,flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn1,1,1
 256,5120,8192,v1,flydsl_bmm_mxfp8_32_wmma_t64x128x512_mw1_nw4_nb3_sk1_cm1_cn1,2,1
 1,1792,5120,v1,flydsl_bmm_mxfp8_32_wmma_t16x32x1024_mw1_nw2_nb4_sk1_cm1_cn1,1,1
 2,1792,5120,v1,flydsl_bmm_mxfp8_32_wmma_t16x32x1024_mw1_nw2_nb4_sk1_cm1_cn1,1,1
