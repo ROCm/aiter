@@ -681,6 +681,45 @@ def check_small_m_layout_fallback():
     ), f"strided B on the small-M row of {(m, n, k)}: {err:.2%} outside tolerance"
 
 
+def check_small_m_batched_out():
+    """A contiguous batched out= ([1, M, N] for a [1, M, K] A) keeps its small-M row: the layout check sees the [M, N]
+    view the kernel writes, not the 3D tensor."""
+    from aiter.ops.flydsl import gemm_kernels
+    from aiter.tuned_gemm import gemm_a16w16_out
+
+    rows = _small_m_rows()
+    if not rows:
+        return
+    m, n, k, _ = rows[0]
+    torch.manual_seed(SEED)
+    a = torch.empty((1, m, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
+    w = torch.empty((n, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
+    out = torch.empty((1, m, n), dtype=dtypes.bf16, device="cuda")
+    policies = []
+    hgemm = gemm_kernels.flydsl_hgemm
+
+    def spy(*args, **kwargs):
+        policies.append(kwargs.get("policy"))
+        return hgemm(*args, **kwargs)
+
+    gemm_kernels.flydsl_hgemm = spy
+    try:
+        gemm_a16w16_out(a, w, out)
+    finally:
+        gemm_kernels.flydsl_hgemm = hgemm
+    assert (
+        policies and policies[0] in SMALL_M_POLICIES
+    ), f"batched out= on the small-M row of {(m, n, k)} left it: {policies}"
+    err = checkAllclose(
+        run_torch(a[0], w, dtypes.bf16).float(),
+        out[0].float(),
+        rtol=SMALL_M_RTOL,
+        atol=SMALL_M_ATOL,
+        msg="small-M row, batched out=",
+    )
+    assert err == 0, f"batched out= on {(m, n, k)}: {err:.2%} outside tolerance"
+
+
 def check_small_m_unfused_bias():
     """A bias of another dtype than A is added after the GEMM, not by the kernel, so it must not move a small-M row to
     torch. The shipped rows are all without bias, so a row with bias is made here from one of them.
@@ -2244,6 +2283,7 @@ def _run_small_m_checks(all_rows=False):
     check_small_m_large_b()
     check_small_m_exact_m()
     check_small_m_layout_fallback()
+    check_small_m_batched_out()
     check_small_m_unfused_bias()
     check_small_m_aot_strided_a()
 

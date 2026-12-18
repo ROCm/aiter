@@ -732,8 +732,11 @@ def _gemm_a16w16(
                 ),
                 "solidx": 0,
             }
+    # the [M, N] view of a batched out=, which is what the backend writes and the
+    # small-M layout check must see
+    out_2d = None if out is None else out.view(-1, n)
     if config["libtype"] == "flydsl" and _small_m_row_rejects_layout(
-        config, inp_view, B, _flydsl_kernel_bias(bias, inp_view.dtype, otype), out
+        config, inp_view, B, _flydsl_kernel_bias(bias, inp_view.dtype, otype), out_2d
     ):
         # A small-M row is chosen from shape and dtype alone, but its kernels
         # read only packed B / out and a row-major A: fall back, as for OPUS.
@@ -741,7 +744,6 @@ def _gemm_a16w16(
     libtype = config["libtype"]
     solution_idx = config["solidx"]
     solfunc = solMap[libtype]
-    out_2d = None if out is None else out.view(-1, n)
     result = solfunc(
         inp_view,
         B,
