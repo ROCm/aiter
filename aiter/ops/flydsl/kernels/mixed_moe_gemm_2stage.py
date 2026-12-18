@@ -117,6 +117,7 @@ def compile_mixed_moe_gemm2(
     b_nt: int = 0,
     xcd_swizzle: int = 0,
     use_global_a: bool = True,
+    a_sorted_rows: bool = False,
 ):
     """Compile an ordinary stage2 MoE kernel."""
     return compile_mixed_moe_gemm2_common(
@@ -141,6 +142,7 @@ def compile_mixed_moe_gemm2(
         waves_per_eu=waves_per_eu,
         use_async_copy=use_async_copy,
         use_global_a=use_global_a,
+        a_sorted_rows=a_sorted_rows,
         cu_num_mul=cu_num_mul,
         b_nt=b_nt,
         xcd_swizzle=xcd_swizzle,
