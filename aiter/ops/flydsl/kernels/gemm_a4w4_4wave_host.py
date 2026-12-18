@@ -138,39 +138,44 @@ def _stage_m0(stage_ptrs, offset):
 
 
 class LdsDma:
-    """One ``buffer_load_* ... lds`` and its M0 value, ``m0()``.
+    """One ``buffer_load_* ... lds``; M0 is ``m0_base`` (SGPRs) plus ``m0_offset``.
 
     LLVM neither counts these loads in vmcnt, so the K loop waits for them explicitly,
-    nor inserts hazard wait states before inline asm. It writes M0 for the load, which
-    needs one wait state after that write. Under SGPR pressure it also restores an SGPR
-    operand with v_readlane right before the asm, and a VMEM read of a VALU-written
-    SGPR needs five. Called, the load issues in an asm of its own after an ``s_nop``
-    for the five; in the K loop it issues in its MFMA pair's asm (``_mfma_pair``). The
-    instruction ``offset`` moves both the LDS and the memory address, so loads whose
-    LDS destinations lie within 4 KB share an M0 value, their ``voffset`` less the
-    ``offset``.
+    nor inserts hazard wait states before inline asm. Under SGPR pressure it restores an
+    SGPR operand with v_readlane right before the asm, and a VMEM read of a
+    VALU-written SGPR needs five wait states. Called, the load issues in an asm of its
+    own after an ``s_nop`` for the five, LLVM writing M0 before the asm; in the K loop
+    it issues in its MFMA pairs' asm (``_mfma_pairs``). The instruction ``offset``
+    moves both the LDS and the memory address, so loads whose LDS destinations lie
+    within 4 KB share an M0 value, their ``voffset`` less the ``offset``.
     """
 
-    def __init__(self, instruction, m0, voffset, rsrc, soffset, offset=0):
+    def __init__(
+        self, instruction, m0_base, m0_offset, voffset, rsrc, soffset, offset=0
+    ):
         self.instruction = instruction
-        self.m0 = m0
+        self.m0_base = m0_base
+        self.m0_offset = m0_offset
         self.voffset = voffset
         self.rsrc = rsrc
         self.soffset = soffset
         self.offset = offset
 
-    def operands(self):
-        """The asm operands: ``voffset``, ``rsrc``, ``soffset``."""
-        return [
-            fx.Int32(self.voffset).ir_value(),
-            self.rsrc,
-            fx.Int32(self.soffset).ir_value(),
-        ]
+    @property
+    def m0_key(self):
+        """Equal for loads with the same M0 value."""
+        return id(self.m0_base), self.m0_offset
 
-    def text(self, first):
-        """The instruction, its ``operands()`` being asm operands ``first`` on."""
+    def m0(self):
+        if const_expr(self.m0_offset == 0):
+            return self.m0_base
+        return self.m0_base + self.m0_offset
+
+    def text(self, voffset, rsrc, soffset):
+        """The instruction, its operands being asm operands ``voffset``, ``rsrc`` and
+        ``soffset``."""
         return (
-            f"{self.instruction} ${first}, ${first + 1}, ${first + 2} offen"
+            f"{self.instruction} ${voffset}, ${rsrc}, ${soffset} offen"
             + (f" offset:{self.offset}" if self.offset else "")
             + " lds"
         )
@@ -178,8 +183,13 @@ class LdsDma:
     def __call__(self):
         _llvm.inline_asm(
             res=None,
-            operands_=self.operands() + [fx.Int32(self.m0()).ir_value()],
-            asm_string=f"s_nop {VMEM_SGPR_WAITS - 1}\n" + self.text(0),
+            operands_=[
+                fx.Int32(self.voffset).ir_value(),
+                self.rsrc,
+                fx.Int32(self.soffset).ir_value(),
+                fx.Int32(self.m0()).ir_value(),
+            ],
+            asm_string=f"s_nop {VMEM_SGPR_WAITS - 1}\n" + self.text(0, 1, 2),
             constraints="v,s,s,{m0}",
             has_side_effects=True,
         )
@@ -211,7 +221,8 @@ class G2SRows:
         return [
             LdsDma(
                 "buffer_load_dwordx4",
-                lambda q=q: self.m0[stage] + q // M0_GROUP * M0_GROUP * 1024,
+                self.m0[stage],
+                q // M0_GROUP * M0_GROUP * 1024,
                 self.voffsets[q],
                 self.rsrc,
                 soffset,
@@ -251,7 +262,8 @@ class G2SWeights:
         return [
             LdsDma(
                 "buffer_load_dwordx4",
-                lambda: self.m0[stage] + h * GROUPS * 1024,
+                self.m0[stage],
+                h * GROUPS * 1024,
                 self.voffsets[g],
                 self.rsrc,
                 soffset,
@@ -287,7 +299,8 @@ class G2SScales:
         return [
             LdsDma(
                 "buffer_load_dword",
-                lambda k=k: self.m0[stage] + k * 256,
+                self.m0[stage],
+                k * 256,
                 self.voffsets[k],
                 self.rsrc,
                 soffset,
@@ -296,54 +309,108 @@ class G2SScales:
         ]
 
 
-def _mfma_pair(a_ops, b_ops, scale_a, scale_b, i, j, h0, c, load=None):
-    """Accumulator ``(i, j)``'s two K halves, ``h0`` first, as two
-    ``v_mfma_scale_f32_16x16x128_f8f6f4`` in one inline asm, the second reading the
-    first's result: between two asm statements LLVM puts an ``s_nop 0``, since it
-    assumes an inline asm reading another's result has gfx950's dst forwarding hazard,
-    which an MFMA's SrcC on the previous MFMA's destination doesn't have. ``c is None``
-    starts the accumulation from an inline zero.
+def _mfma_pairs(a_ops, b_ops, scales_a, scales_b, cells, m0_in_asm=True):
+    """Each cell ``(h0, j, i, c, load)``'s accumulator ``(i, j)``, ``c``, over both K
+    halves, ``h0`` first, as two ``v_mfma_scale_f32_16x16x128_f8f6f4``, all cells in one
+    inline asm; the new accumulators. The second MFMA reads the first's result: between
+    two asm statements LLVM puts an ``s_nop 0``, since it assumes an inline asm reading
+    another's result has gfx950's dst forwarding hazard, which an MFMA's SrcC on the
+    previous MFMA's destination doesn't have. ``c is None`` starts the accumulation
+    from an inline zero.
 
     The accumulators are pinned to AGPRs as in the other hosts. Byte ``i % 2 + 2 h`` of
-    ``scale_a`` belongs to A row block ``i`` and K half ``h``, byte ``j % 2 + 2 h`` of
-    ``scale_b`` to B row block ``j``; op_sel and op_sel_hi hold the byte's low and high
-    bit. ``load`` (an ``LdsDma``) follows the MFMAs in the asm, with LLVM's M0 write for
-    it before them: an SGPR operand that LLVM restores right before the asm is then two
-    MFMAs and an ``s_nop`` behind it, its five wait states, and nothing lands between.
+    ``scales_a[i // 2]`` belongs to A row block ``i`` and K half ``h``, byte
+    ``j % 2 + 2 h`` of ``scales_b[j // 2]`` to B row block ``j``; op_sel and op_sel_hi
+    hold the byte's low and high bit.
+
+    A cell's ``load`` (an ``LdsDma``) follows its MFMAs. An SGPR operand that LLVM
+    restores right before the asm needs five wait states before the load, which the
+    MFMAs ahead of it in the asm count towards; past the first cell no ``s_nop`` is
+    left to add. With ``m0_in_asm`` the asm writes M0 where it changes, from
+    ``m0_base`` (one SGPR operand per base, as each base's offsets are constants),
+    before the cell's MFMAs, which cover the write's one wait state. Without, the asm
+    holds at most one load, and LLVM writes its M0 before the asm: after an asm that
+    writes M0, LLVM puts an ``s_nop 0`` ahead of an asm right behind it.
     """
     fmt = f"cbsz:{CFG_E2M1} blgp:{CFG_E2M1}"
-    halves = (h0, 1 - h0)
+    vec = fx.Vector.make_type(4, fx.Float32)
+    n = len(cells)
+    constraints = ["=a"] * n
     operands = []
-    for h in halves:
-        operands += [Vec(a_ops[h][i]).ir_value(), Vec(b_ops[h][j]).ir_value()]
-    operands += [fx.Int32(scale_a).ir_value(), fx.Int32(scale_b).ir_value()]
-    constraints = "=a,v,v,v,v,v,v"
-    src_c = ["0" if c is None else "$7", "$0"]
-    if c is not None:
-        constraints += ",0"
-        operands.append(Vec(c).ir_value())
-    asm = "\n".join(
-        f"v_mfma_scale_f32_16x16x128_f8f6f4 $0, ${1 + 2 * k}, ${2 + 2 * k}, {src_c[k]},"
-        f" $5, $6 op_sel:[{i % 2},{j % 2},0] op_sel_hi:[{h},{h},0] {fmt}"
-        for k, h in enumerate(halves)
-    )
-    if load is not None:
-        constraints += ",{m0},v,s,s"
-        operands.append(fx.Int32(load.m0()).ir_value())
-        first = 1 + len(operands)
-        operands += load.operands()
-        asm += f"\ns_nop {VMEM_SGPR_WAITS - len(halves) - 1}\n" + load.text(first)
-    return _llvm.inline_asm(
-        res=fx.Vector.make_type(4, fx.Float32),
+    numbers = {}
+
+    def number(key, value, constraint):
+        """The asm operand number of ``value``, one per ``key``."""
+        if key not in numbers:
+            numbers[key] = n + len(operands)
+            operands.append(value)
+            constraints.append(constraint)
+        return numbers[key]
+
+    lines = []
+    m0 = None
+    scc = False
+    issued = 0  # wait states since the start of the asm
+    for k, (h0, j, i, c, load) in enumerate(cells):
+        if c is not None:
+            number(("c", k), Vec(c).ir_value(), str(k))
+        if load is not None and not m0_in_asm:
+            assert m0 is None, "one load per asm without m0_in_asm"
+            m0 = load.m0_key
+            number(("m0",), fx.Int32(load.m0()).ir_value(), "{m0}")
+        elif load is not None and load.m0_key != m0:
+            m0 = load.m0_key
+            base = fx.Int32(load.m0_base).ir_value()
+            base = number(("m0", id(load.m0_base)), base, "s")
+            if load.m0_offset:
+                lines.append(f"s_add_u32 m0, ${base}, {load.m0_offset}")
+                scc = True
+            else:
+                lines.append(f"s_mov_b32 m0, ${base}")
+            issued += 1
+        for h in (h0, 1 - h0):
+            a = number(("a", h, i), Vec(a_ops[h][i]).ir_value(), "v")
+            b = number(("b", h, j), Vec(b_ops[h][j]).ir_value(), "v")
+            sa = number(("sa", i // 2), fx.Int32(scales_a[i // 2]).ir_value(), "v")
+            sb = number(("sb", j // 2), fx.Int32(scales_b[j // 2]).ir_value(), "v")
+            src_c = "0" if c is None and h == h0 else f"${k}"
+            lines.append(
+                f"v_mfma_scale_f32_16x16x128_f8f6f4 ${k}, ${a}, ${b}, {src_c},"
+                f" ${sa}, ${sb} op_sel:[{i % 2},{j % 2},0] op_sel_hi:[{h},{h},0] {fmt}"
+            )
+            issued += 1
+        if load is not None:
+            if issued < VMEM_SGPR_WAITS:
+                lines.append(f"s_nop {VMEM_SGPR_WAITS - issued - 1}")
+                issued = VMEM_SGPR_WAITS
+            voffset = fx.Int32(load.voffset).ir_value()
+            soffset = fx.Int32(load.soffset).ir_value()
+            lines.append(
+                load.text(
+                    number(("voffset", id(load.voffset)), voffset, "v"),
+                    number(("rsrc", id(load.rsrc)), load.rsrc, "s"),
+                    number(("soffset", id(load.soffset)), soffset, "s"),
+                )
+            )
+            issued += 1
+    if m0 is not None and m0_in_asm:
+        constraints.append("~{m0}")
+    if scc:
+        constraints.append("~{scc}")
+    res = _llvm.inline_asm(
+        res=vec if n == 1 else _llvm.StructType.get_literal([vec] * n),
         operands_=operands,
-        asm_string=asm,
-        constraints=constraints,
+        asm_string="\n".join(lines),
+        constraints=",".join(constraints),
         has_side_effects=True,
     )
+    if n == 1:
+        return [res]
+    return [_llvm.extractvalue(vec, res, [k]) for k in range(n)]
 
 
 class Schedule:
-    """A K tile's MFMA pairs (``_mfma_pair``) and the slots of its two barriers, reads
+    """A K tile's MFMA pairs (``_mfma_pairs``) and the slots of its two barriers, reads
     and VMEM ops.
 
     Each K tile runs ``gemm_a6w6_4wave``'s sweeps: ``mblk_n`` B row blocks at a time over
@@ -357,8 +424,8 @@ class Schedule:
     barrier. Phase ``p`` (after barrier ``p``) issues its VMEM ops (``slots``) spread
     evenly over its slots that hold no read, from ``DMA_DELAY`` MFMAs after the barrier:
     the four waves leave a barrier together, and their first loads would otherwise queue
-    behind each other. The barriers, reads and VMEM ops go between pairs, after an odd
-    MFMA, and so does a barrier's wait, a pair ahead of it.
+    behind each other. The barriers, reads and VMEM ops go after an odd MFMA, the
+    barriers and reads between pairs, and so does a barrier's wait, a pair ahead of it.
 
     ``rows``, for a block's last tile: one sweep per A block over all eight B blocks, so
     that A block ``i``'s accumulators are done after its 16 MFMAs (``StagedRows``). The
@@ -915,6 +982,7 @@ def compile_a4w4_host_4w(
                     loads,
                     sched=sched,
                     epi=None,
+                    merge_loads=True,
                 ):
                     """One K tile in LDS ``stage`` in ``sched``'s order. ``waits``: the
                     vmcnt before each barrier; ``READS_DONE`` for a barrier after the
@@ -922,7 +990,11 @@ def compile_a4w4_host_4w(
                     needs; None for no barrier. Without vmcnt waits a tile reads
                     nothing: it is a last tile, unless ``carry``. ``loads``: each
                     phase's VMEM ops. ``epi(idx, accs)`` adds work after MFMA ``idx``
-                    (``StagedRows.step``)."""
+                    (``StagedRows.step``). ``merge_loads``: VMEM ops may share an asm,
+                    as in the loop tiles. In the static tiles each ends its asm: LLVM
+                    computes a next block's load offsets right before their loads, and
+                    an asm with several loads would keep all of theirs live, which
+                    spills VGPRs in the monokernel."""
                     has_next = waits[0] is not None and waits[0] != READS_DONE
                     next_stage = (stage + 1) % STAGES
                     new_a = [[None] * WAVE_TILES for _ in range(2)]
@@ -932,31 +1004,46 @@ def compile_a4w4_host_4w(
                     sb = [Vec(scales[1])[k] for k in range(4)]
                     vmem = [list(ops) for ops in loads]
                     slots = [sched.slots(p, len(vmem[p])) for p in range(2)]
+                    run = []
                     for pair, (h, j, i) in enumerate(sched.order[::2]):
                         # The work after the pair follows its second MFMA, ``idx``; a
                         # VMEM op there issues in the pair's asm. No barrier has one.
+                        # The pairs since the last work share one asm, so that the
+                        # MFMAs ahead of a VMEM op in it cover its wait states.
+                        # Without ``merge_loads`` a VMEM op ends the asm.
                         idx = 2 * pair + 1
                         phase = sched.phase(idx)
                         slot = len(vmem[phase]) > 0 and idx in slots[phase]
-                        accs[i][j] = _mfma_pair(
-                            a_ops,
-                            b_ops,
-                            sa[i // 2],
-                            sb[j // 2],
-                            i,
-                            j,
-                            h,
-                            accs[i][j],
-                            vmem[phase].pop(0) if slot else None,
-                        )
-                        fx.rocdl.sched_barrier(0)
-                        if const_expr(
+                        load = vmem[phase].pop(0) if slot else None
+                        run.append((h, j, i, accs[i][j], load))
+                        barrier = (
                             idx in sched.bars
                             and waits[sched.bars.index(idx)] is not None
+                        )
+                        reads = sched.reads[idx] if has_next else []
+                        wait = (
+                            idx + 2 in sched.bars
+                            and waits[sched.bars.index(idx + 2)] is not None
+                        )
+                        if const_expr(
+                            barrier
+                            or len(reads) > 0
+                            or wait
+                            or epi is not None
+                            or idx == len(sched.order) - 1
+                            or (load is not None and not merge_loads)
                         ):
+                            new = _mfma_pairs(
+                                a_ops, b_ops, sa, sb, run, m0_in_asm=merge_loads
+                            )
+                            for cell, acc in zip(run, new):
+                                accs[cell[2]][cell[1]] = acc
+                            run.clear()
+                            fx.rocdl.sched_barrier(0)
+                        if const_expr(barrier):
                             fx.rocdl.s_barrier()
                             fx.rocdl.sched_barrier(0)
-                        for key in sched.reads[idx] if has_next else []:
+                        for key in reads:
                             if const_expr(key[0] == "s"):
                                 new_scales[key[1]] = read_scale(next_stage, key[1])
                             elif const_expr(key[0] == "b"):
@@ -974,18 +1061,16 @@ def compile_a4w4_host_4w(
                         # loads and reads, so that the barrier's gap holds only itself.
                         # The second barrier frees only A, whose reads the wave's MFMAs
                         # have taken before it, so its wait skips the reads just issued.
-                        if const_expr(idx + 2 in sched.bars):
+                        if const_expr(wait):
                             bar = sched.bars.index(idx + 2)
                             vmcnt = waits[bar]
                             if const_expr(vmcnt == READS_DONE):
                                 fx.rocdl.s_waitcnt(lgkmcnt=0)
-                                fx.rocdl.sched_barrier(0)
-                            elif const_expr(vmcnt is not None and bar == 1):
+                            elif const_expr(bar == 1):
                                 fx.rocdl.s_waitcnt(vmcnt=vmcnt)
-                                fx.rocdl.sched_barrier(0)
-                            elif const_expr(vmcnt is not None):
+                            else:
                                 fx.rocdl.s_waitcnt(vmcnt=vmcnt, lgkmcnt=0)
-                                fx.rocdl.sched_barrier(0)
+                            fx.rocdl.sched_barrier(0)
                     # Each VMEM op got one of its phase's slots.
                     assert not vmem[0] and not vmem[1]
                     new_scales = None if new_scales[0] is None else tuple(new_scales)
@@ -1042,8 +1127,18 @@ def compile_a4w4_host_4w(
                             loads,
                             last_sched,
                             staged_rows.step,
+                            merge_loads=False,
                         )
-                    return k_tile(accs, a_ops, b_ops, scales, stage, waits, loads)
+                    return k_tile(
+                        accs,
+                        a_ops,
+                        b_ops,
+                        scales,
+                        stage,
+                        waits,
+                        loads,
+                        merge_loads=False,
+                    )
 
                 def epilogue_loads(tile=tile, apply_prep=apply_prep):
                     # The bias and norm-weight loads land under the last tile's MFMAs.
