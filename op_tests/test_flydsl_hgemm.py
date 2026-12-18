@@ -1766,6 +1766,138 @@ def check_tdm_swiglu(dtype):
         raise AssertionError(f"TDM swiglu accepted {reason}")
 
 
+def check_tdm_activation(dtype):
+    """The fused ``gelu_tanh`` epilogue must match the GEMM plus a separate GELU.
+
+    The epilogue reads the staged output tile in ``out_dtype``, so it starts
+    from exactly the products the unfused GEMM writes. In BF16 the two then
+    agree bit for bit over normal magnitudes; FP16 keeps three more mantissa
+    bits, so ``x * sigmoid(2u)`` and ``0.5 * x * (1 + tanh(u))`` break a tie
+    differently on a few elements and it is graded on one ULP.
+
+    They also part in the vanishing negative tail, where the sigmoid form
+    underflows to zero a little before the tanh form does. Error against an FP64
+    reference is the same for both everywhere, so neither is the wrong one.
+
+    Both consumer tile configs from sglang#59314 are covered, including the
+    16-row tail launch, which is not interleaved and so has no epilogue at all.
+    """
+    import torch.nn.functional as F
+
+    from aiter.ops.flydsl import flydsl_gemm_a16w16_tdm as gemm
+
+    configs = (
+        {
+            "name": "main",
+            "block_m": 256,
+            "block_n": 256,
+            "block_k": 128,
+            "stages": 2,
+            "m_waves": 2,
+            "n_waves": 2,
+            "group_m": 8,
+            "interleave": True,
+            # One full tile plus a 16-row remainder, as in the Wan 2.2 FFN.
+            "m": 272,
+        },
+        {
+            "name": "tail",
+            "block_m": 64,
+            "block_n": 256,
+            "block_k": 128,
+            "stages": 2,
+            "m_waves": 1,
+            "n_waves": 4,
+            "group_m": 1,
+            "interleave": True,
+            "m": 16,
+        },
+    )
+    n, k = 512, 512
+    for case in configs:
+        cfg = {key: value for key, value in case.items() if key not in ("name", "m")}
+        m = case["m"]
+        torch.manual_seed(SEED)
+        a = torch.empty(m, k, device="cuda", dtype=dtype).uniform_(-0.25, 0.25)
+        w = torch.empty(n, k, device="cuda", dtype=dtype).uniform_(-0.25, 0.25)
+        bias = torch.empty(n, device="cuda", dtype=dtype).uniform_(-0.25, 0.25)
+        plain = torch.empty(m, n, device="cuda", dtype=dtype)
+        fused = torch.empty(m, n, device="cuda", dtype=dtype)
+        gemm(a, w.t(), plain, bias, **cfg)
+        gemm(a, w.t(), fused, bias, activation="gelu_tanh", **cfg)
+        reference = F.gelu(plain, approximate="tanh")
+        if dtype == dtypes.bf16:
+            assert torch.equal(reference, fused), (
+                f"{case['name']}: fused gelu_tanh is not the separate GELU of"
+                " the same products"
+            )
+        assert (
+            checkAllclose(
+                reference.float(),
+                fused.float(),
+                atol=torch.finfo(dtype).eps,
+                rtol=0,
+                tol_err_ratio=0,
+                msg=f"fused gelu_tanh ({case['name']})",
+            )
+            == 0
+        )
+
+    # Magnitudes large enough to reach the tail where the two formulations part.
+    cfg = {key: value for key, value in configs[0].items() if key not in ("name", "m")}
+    m = configs[0]["m"]
+    torch.manual_seed(SEED)
+    a = torch.empty(m, k, device="cuda", dtype=dtype).normal_(0, 4.0)
+    w = torch.empty(n, k, device="cuda", dtype=dtype).normal_(0, 4.0)
+    plain = torch.empty(m, n, device="cuda", dtype=dtype)
+    fused = torch.empty(m, n, device="cuda", dtype=dtype)
+    gemm(a, w.t(), plain, None, **cfg)
+    gemm(a, w.t(), fused, None, activation="gelu_tanh", **cfg)
+    reference = F.gelu(plain, approximate="tanh")
+    assert (
+        checkAllclose(
+            reference.float(),
+            fused.float(),
+            atol=1e-4,
+            rtol=0,
+            tol_err_ratio=0,
+            msg="fused gelu_tanh in the underflow tail",
+        )
+        == 0
+    )
+
+    # The epilogue runs over the staged tile, which only the interleaved path
+    # writes whole before the writeout, and only an unsplit K accumulates.
+    a = torch.zeros(128, 768, device="cuda", dtype=dtype)
+    w = torch.zeros(128, 768, device="cuda", dtype=dtype)
+    out = torch.empty(128, 128, device="cuda", dtype=dtype)
+    base = {
+        "block_m": 128,
+        "block_n": 128,
+        "block_k": 128,
+        "stages": 2,
+        "m_waves": 2,
+        "n_waves": 2,
+    }
+    calls = {
+        "activation without interleave": lambda: gemm(
+            a, w.t(), out, activation="gelu_tanh", interleave=False, **base
+        ),
+        "activation with split K": lambda: gemm(
+            a, w.t(), out, activation="gelu_tanh", interleave=True, split_k=3, **base
+        ),
+        "unknown activation": lambda: gemm(
+            a, w.t(), out, activation="gelu", interleave=True, **base
+        ),
+    }
+    for reason, call in calls.items():
+        try:
+            call()
+        except (ValueError, RuntimeError):
+            continue
+        raise AssertionError(f"TDM accepted {reason}")
+
+
 def summarize(title, rows):
     df = pd.DataFrame(rows)
     if df.empty:
@@ -1893,6 +2025,7 @@ def main():
             summarize(f"TDM FP32 partials {dtype}", precision_rows)
             check_tdm_contracts(dtype)
             check_tdm_swiglu(dtype)
+            check_tdm_activation(dtype)
         return
     torch.set_default_device("cuda")
     wanted = set(args.mnk)
