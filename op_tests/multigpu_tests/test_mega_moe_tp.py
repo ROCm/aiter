@@ -973,15 +973,17 @@ def sp_rs_norm_ref(inputs):
 
 
 def check_sp_rs_norm(op, inputs, out, res_out):
-    """rel_l2 of (res_out, out) vs torch (+ the router's experts / weights); raises on a
-    mismatch. Returns (rel_l2, torch normed rows of this rank)."""
+    """rel_l2 of res_out and of out vs torch, each below 0.01 (+ the router's experts /
+    weights); raises on a mismatch. Returns (the larger rel_l2, torch normed rows of this
+    rank)."""
     ctx = S.ctx
     rt = inputs[3]
     E, K, scale, shared_w = SPRS_ROUTER
     rows, h, ref = sp_rs_norm_ref(inputs)
     m = rows.stop - rows.start
-    e = max(rel_l2(res_out[rows], h), rel_l2(out[rows], ref))
-    bad, info = op.poll_errors() or not e < 0.01, f"rel_l2={e:.4f}"
+    e_res, e_out = rel_l2(res_out[rows], h), rel_l2(out[rows], ref)
+    bad = op.poll_errors() or not (e_res < 0.01 and e_out < 0.01)
+    info = f"rel_l2 res_out={e_res:.4f} out={e_out:.4f}"
     if rt is not None:
         wg, bias, ids, tw = rt
         logits = (ref.to(dtypes.bf16).float() @ wg.float().t()).to(dtypes.bf16)
@@ -997,11 +999,11 @@ def check_sp_rs_norm(op, inputs, out, res_out):
         dist.all_reduce(st)
         e_w = float(e_w.max()) if e_w.numel() else 0.0
         info += f" same experts {float(st[0] / st[1]):.3f} weight err {e_w:.1e}"
-        bad = bad or float(st[0] / st[1]) < 0.9 or e_w > 0.02
+        bad = bad or not (float(st[0] / st[1]) >= 0.9 and e_w <= 0.02)
         bad = bad or not bool((ids[:, K] == E).all() and (tw[:, K] == shared_w).all())
     if not ctx.all_ok(not bad):
         raise CaseFailure(f"M={m * ctx.world} router={rt is not None}: {info}")
-    return e, ref
+    return max(e_res, e_out), ref
 
 
 def case_masked(shape, wt, ctx, S, mode):
@@ -1201,6 +1203,23 @@ def local_rel_l2(actual, expected) -> float:
     return float(d.pow(2).sum().sqrt() / expected.float().pow(2).sum().sqrt())
 
 
+def rows_within(actual, expected, bound) -> bool:
+    """Whether every row of this rank's actual is within relative L2 bound of the same row
+    of expected; a NaN or inf fails."""
+    e = expected.float()
+    d = (actual.float() - e).norm(dim=-1)
+    return bool((d <= bound * e.norm(dim=-1)).all())
+
+
+def row_miss(actual, expected) -> float:
+    """The largest fraction of one row of this rank's actual outside _rank_miss's
+    tolerances (rtol 0.1, atol 0.1 x expected's RMS)."""
+    e = expected.float()
+    atol = 0.1 * float(e.pow(2).mean().sqrt())
+    close = torch.isclose(e, actual.float(), rtol=0.1, atol=atol)
+    return float((~close).float().mean(dim=-1).max())
+
+
 def _late_want(step, late, word, ok, limits) -> str:
     """What a rank (late: the late one) missed at a step of _late_rank: "" if nothing;
     limits: its time in the call, in limits."""
@@ -1316,8 +1335,10 @@ def _late_rank_layer(shape, wt, ctx, mode, part, local, **kw):
 
         def make(step):
             c = make_case(shape, wt, ctx, mode, local * ctx.world, "random", 16 + step)
+            # per row: one wrong row hides in the rank's rel_l2 and, the more rows the
+            # rank has, in its fraction outside (_rank_miss)
             return lambda: layer(c.x, c.w, c.ids), lambda y: (
-                local_rel_l2(y, c.ref) <= RTOL
+                local_rel_l2(y, c.ref) <= RTOL and row_miss(y, c.ref) <= CLOSE_MISS
             )
 
         def codes():  # the small-batch engine's own timeouts
@@ -1349,10 +1370,10 @@ def _late_rank_sprs(shape, ctx):
         inputs = sp_rs_norm_inputs(SPRS_HIDDEN, tokens, False, 3000 + step)
         rows, h, ref = sp_rs_norm_ref(inputs)
 
-        def correct(y):
+        def correct(y):  # per row: one wrong row of the rank's 1024 hides in its rel_l2
             out, res_out = y
-            e = max(local_rel_l2(res_out[rows], h), local_rel_l2(out[rows], ref))
-            return e < 0.01
+            ok = rows_within(res_out[rows], h, 0.01)
+            return ok and rows_within(out[rows], ref, 0.01)
 
         return lambda: op(*inputs[:3]), correct
 
