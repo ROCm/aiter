@@ -30,7 +30,8 @@ packed FP4 at both routed GEMMs and a fused MXFP8 shared expert.
 reference (0.08 relL2, 0.25 for A4W4) on uneven ranks with an idle one. DeepSeek-V4-Pro A8W4: the small-input
 route with -1 slots on both bound layers, a hot-expert small-input call whose combine reads FP8 and BF16 rows,
 the large-input route, and a CUDA graph over both layers replayed against eager. DeepSeek-V4.1-Flash A8W4 and
-A4W4: the small-input route (uniform and hot-expert) and the large-input route; on A8W4 also, on the small-input
+A4W4: the small-input route (uniform and hot-expert) and the large-input route (A4W4 under combine_wire="int4"
+with -1 slots); on A8W4 also, on the small-input
 route, forward(shared_in=) == forward() + shared_in.dense() bit for bit, in the kernel where the plan takes it.
 The V4.1-Flash DSpark draft MoE (128 experts, topk 3): the return format of each route (configs), its 1024-row
 small-input runtime on a hot-expert route (no rank sending FP8 rows) and, under the combine_wire="fp8" opt-in,
@@ -2814,7 +2815,21 @@ def _ci_v41_flash(ctx, args):
             f"{ROUTE_SMALL_M} shared_in rows={list(rows)} bad_elements={bad} kernel_ranks={kernel_ranks} "
             f"wrong_path_ranks={wrong_path}",
         )
-    _ci_call(ctx, args, CI_LARGE_ROWS, ROUTE_LARGE_M, args.seed + 4)
+    if args.combine_wire == "int4":
+        large_quant = moe._large_m.launch_config(max(CI_LARGE_ROWS)).p2p_quant
+        _ci_report(
+            ctx,
+            large_quant == "int4_blockwise_1x16",
+            f"{ROUTE_LARGE_M} combine_wire=int4 p2p_quant={large_quant}",
+        )
+    _ci_call(
+        ctx,
+        args,
+        CI_LARGE_ROWS,
+        ROUTE_LARGE_M,
+        args.seed + 4,
+        invalid=args.combine_wire == "int4",
+    )
     _ci_hot(ctx, args, args.seed + 8)
 
 
@@ -2924,7 +2939,9 @@ def _run_ci(args, rank, world, device):
     for network, quant, mtpr, wire, check in (
         ("v4_pro", "a8w4", 8192, "auto", _ci_v4_pro),
         ("v41_flash", "a8w4", 8192, "auto", _ci_v41_flash),
-        ("v41_flash", "a4w4", 8192, "auto", _ci_v41_flash),
+        # Cover opt-in INT4 combine wire on large_m (with -1 slots) without adding a CI instance;
+        # v41_flash_draft/a4w4/fp8 still covers the same V4.1-Flash EP8 A4W4 FP8 large-input tune.
+        ("v41_flash", "a4w4", 8192, "int4", _ci_v41_flash),
         ("v41_flash_draft", "a8w4", 1024, "auto", _ci_draft),
         # The draft's large-input route is opt-in: combine_wire="fp8".
         ("v41_flash_draft", "a4w4", 8192, "fp8", _ci_draft),

@@ -2326,6 +2326,50 @@ def test_combine_wire_int4_specs_and_heap_sizing():
         assert moe_i4._combine_input[0].numel() * 2 == 16384 * 16 * 2048
         assert moe_i4._combine_input[0].numel() < moe_fp8._combine_input[0].numel()
 
+        # Mixed-route (non-fused-only) MegaMoEV2 keeps its shared _combine_input BF16-sized for
+        # the staged route, while LargeMRuntime slices a smaller INT4 view and _comb_inp_nbytes.
+        ep4_job = {
+            "experts_per_rank": 96,
+            "model_dim": 5120,
+            "inter_dim": 2304,
+            "w1_gate_up": "interleaved",
+        }
+        ep4_w = aot._weights(ep4_job, device)
+        ep4_i4 = MegaMoEV2(
+            rank=0,
+            world_size=4,
+            model_dim=5120,
+            inter_dim=2304,
+            experts=384,
+            topk=6,
+            quant="a8w4",
+            max_tok_per_rank=4096,
+            swiglu_limit=10.0,
+            routed=True,
+            combine_wire="int4",
+            **ep4_w,
+        )
+        assert not ep4_i4._bundle_plan.fused_only
+        assert ep4_i4._combine_input[0].numel() * 2 == 4096 * 6 * (2 * 5120)
+        assert ep4_i4._large_m.comb_op.shmem_comb_inp_tok.numel() * 2 == 4096 * 6 * 2944
+        assert ep4_i4._large_m._g2_inv["comb_inp_nbytes"] == 4096 * 6 * 2944
+
+    # AOT CLI: default args pick production_jobs(), while explicit --combine-wire int4 bypasses it.
+    parser = aot._build_arg_parser()
+    auto_jobs = aot._jobs_for_args(parser.parse_args(["--mtpr", "2048"]))
+    assert len(auto_jobs) > len(aot.DEFAULT_EXPERTS_PER_RANKS) * len(aot.DEFAULT_QUANTS)
+    assert all(j["combine_wire"] != "int4" for j in auto_jobs)
+    int4_jobs = aot._jobs_for_args(
+        parser.parse_args(["--combine-wire", "int4", "--mtpr", "2048"])
+    )
+    assert len(int4_jobs) == len(aot.DEFAULT_EXPERTS_PER_RANKS) * len(
+        aot.DEFAULT_QUANTS
+    )
+    assert all(
+        j["combine_wire"] == "int4" and j["kernel_name"].endswith("_int4wire")
+        for j in int4_jobs
+    )
+
 
 _FUSED_SHAPES = ({}, V41_FLASH_EP4_SHAPE, V41_FLASH_EP2_SHAPE, V41_FLASH_EP8_SHAPE)
 
