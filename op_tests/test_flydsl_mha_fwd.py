@@ -3,7 +3,7 @@
 
 """FlyDSL FMHA forward accuracy and performance.
 
-gfx950 exercises the default dense inference route against CK and fp32.
+gfx950 checks the dense inference route against an FP32 reference.
 gfx1250 exercises the m32x8 prefill kernels.
 
 Two layouts, one table each:
@@ -1228,7 +1228,7 @@ def check_routing_declines():
 
 @benchmark()
 def test_dense_inference(B, sq, sk, h, hk, d, dtype, causal, lse, dropout_p, layout):
-    """Compare both public dispatches on the same BSHD inputs."""
+    """Check dense BSHD inference against the FP32 reference."""
 
     torch.manual_seed(42)
 
@@ -1261,84 +1261,132 @@ def test_dense_inference(B, sq, sk, h, hk, d, dtype, causal, lse, dropout_p, lay
     nbytes = _nbytes(B * sq, B * sk, h, hk, d, d, dtype.itemsize, dtype.itemsize, lse)
     if dropout_p:
         nbytes += B * h * sq * sk
-    ret = {"gfx": get_gfx_runtime()}
-    for name, disable in {"flydsl": "0", "ck": "1"}.items():
-        with (
-            patch.dict(os.environ, {"AITER_DISABLE_FLYDSL_MHA_FWD": disable}),
-            patch.object(mha, "mha_fwd", wraps=mha.mha_fwd) as ck,
-        ):
-            data, us = run_perftest(
-                forward, num_rotate_args=1, num_iters=_ITERS, num_warmup=_WARMUP
-            )
-            assert ck.called == (
-                name == "ck"
-            ), f"{name} unexpectedly called CK {ck.call_count} times"
-        out = data[0] if isinstance(data, tuple) else data
-        randval = data[-1] if dropout_p else None
-        if dropout_p:
-            assert randval.dtype == torch.uint8 and randval.shape == (B, h, sq, sk)
-            kept = ck_randval_to_dropout_mask(randval, dropout_p) >= 0
-            assert abs(kept.float().mean().item() - (1 - dropout_p)) < 0.01
-        ref = run_torch_batch(
-            q, k, v, d**-0.5, causal, lse, None, (-1, -1), dropout_p, randval
+    data, us = run_perftest(
+        forward, num_rotate_args=1, num_iters=_ITERS, num_warmup=_WARMUP
+    )
+    out = data[0] if isinstance(data, tuple) else data
+    randval = data[-1] if dropout_p else None
+    if dropout_p:
+        assert randval.dtype == torch.uint8 and randval.shape == (B, h, sq, sk)
+        kept = ck_randval_to_dropout_mask(randval, dropout_p) >= 0
+        assert abs(kept.float().mean().item() - (1 - dropout_p)) < 0.01
+    ref = run_torch_batch(
+        q, k, v, d**-0.5, causal, lse, None, (-1, -1), dropout_p, randval
+    )
+    if lse:
+        ref, ref_lse = ref
+        assert data[1].dtype == torch.float32 and data[1].shape == (B, h, sq)
+        assert (
+            checkAllclose(ref_lse, data[1], rtol=1e-3, atol=1e-3, msg="FlyDSL LSE") == 0
         )
-        if lse:
-            ref, ref_lse = ref
-            assert data[1].dtype == torch.float32 and data[1].shape == (B, h, sq)
-            assert (
-                checkAllclose(ref_lse, data[1], rtol=1e-3, atol=1e-3, msg=f"{name} LSE")
-                == 0
-            )
-        assert out.dtype == dtype and out.shape == q.shape
-        rtol, atol = (2e-2, 1e-2) if dtype == dtypes.bf16 else (1e-3, 1e-3)
-        err = checkAllclose(ref, out.float(), rtol=rtol, atol=atol, msg=f"{name} dense")
-        assert err == 0, f"{name} mismatch fraction {err}"
-        ret[f"{name} us"] = us
-        ret[f"{name} TFLOPS"] = flops / us / 1e6
-        ret[f"{name} TB/s"] = nbytes / us / 1e6
-        ret[f"{name} err"] = err
-    return ret
+    assert out.dtype == dtype and out.shape == q.shape
+    rtol, atol = (2e-2, 1e-2) if dtype == dtypes.bf16 else (1e-3, 1e-3)
+    err = checkAllclose(ref, out.float(), rtol=rtol, atol=atol, msg="FlyDSL dense")
+    assert err == 0, f"FlyDSL mismatch fraction {err}"
+    return {
+        "gfx": get_gfx_runtime(),
+        "flydsl us": us,
+        "flydsl TFLOPS": flops / us / 1e6,
+        "flydsl TB/s": nbytes / us / 1e6,
+        "flydsl err": err,
+    }
 
 
 def check_dense_routing():
-    """The default route must actually launch FlyDSL. Unsupported calls stay on CK."""
+    """Check actual launch boundaries without compiling a kernel per shape."""
+    from aiter.ops.flydsl import fmha_kernels as fm
 
-    q, k, v = torch.randn(3, 2, 129, 6, 80, dtype=dtypes.bf16, device="cuda")
-    with patch.dict(os.environ):
-        os.environ.pop("AITER_DISABLE_FLYDSL_MHA_FWD", None)
-        with patch.object(mha, "mha_fwd", side_effect=AssertionError("unexpected CK")):
-            flash_attn_func(q, k, v)
-            out, lse = flash_attn_func(q, k[:, :0], v[:, :0], return_lse=True)
-            assert out.count_nonzero() == 0 and torch.isposinf(lse).all()
+    # Sq, Sk, Hq, Dqk, Dv, causal, OPUS env override, expected backend.
+    bf16 = [
+        (512, 512, 16, 64, 64, False, "1", "dense"),
+        (2048, 2048, 16, 128, 128, True, "1", "dense"),
+        (2049, 2049, 16, 128, 128, True, "1", "opus"),
+        (2049, 2049, 16, 128, 128, True, None, "opus"),
+        (2049, 2049, 16, 128, 128, True, "0", "dense"),
+        (4096, 4096, 16, 128, 128, False, None, "opus"),
+        (4096, 4096, 16, 128, 128, False, "0", "dense"),
+        (4096, 4096, 16, 128, 128, False, "1", "opus"),
+        (6144, 6144, 16, 128, 128, True, "1", "asm"),
+        (3071, 3071, 16, 192, 128, False, None, "asm"),
+        (3072, 3072, 16, 192, 128, False, None, "opus"),
+        (8191, 8191, 16, 192, 128, True, None, "asm"),
+        (8192, 8192, 16, 192, 128, True, None, "opus"),
+    ]
+    fp8 = [
+        (128, 4096, 16, 128, 128, False, None, "native"),
+        (3071, 3071, 16, 128, 128, False, None, "dense"),
+        (3072, 3072, 16, 128, 128, False, None, "asm"),
+        (4096, 4096, 8, 64, 64, False, None, "native"),
+        (4096, 4096, 16, 64, 64, False, None, "dense"),
+        (4096, 4096, 16, 192, 128, False, None, "native"),
+        (4097, 4097, 16, 192, 128, False, None, "dense"),
+        (6143, 6143, 16, 256, 256, True, None, "dense"),
+        (6144, 6144, 16, 256, 256, True, None, "asm"),
+    ]
+    sentinel = torch.empty(1, device="cuda", dtype=torch.bfloat16)
+    result = (sentinel, None, None, None)
+    with (
+        patch.dict(os.environ),
+        patch.object(fm, "flydsl_mha_fwd", return_value=result) as dense,
+        patch.object(
+            fm, "flydsl_flash_attn_batch_fwd", return_value=sentinel
+        ) as native,
+        patch.object(mha, "fmha_v3_fwd", return_value=result) as asm,
+        patch.object(mha, "fmha_fwd_bf16_opus_fwd", return_value=sentinel) as opus,
+        patch.object(mha, "_mha_fwd_ck", side_effect=AssertionError("unexpected CK")),
+    ):
+        os.environ.pop("AITER_DISABLE_FMHA_OPUS", None)
+        backends = {"dense": dense, "native": native, "asm": asm, "opus": opus}
 
-        # Use a sentinel at the dispatch boundary to avoid compiling a CK
-        # instance for each feature combination.
-        sentinel = torch.empty_like(q)
-        with patch.object(
-            mha, "mha_fwd", return_value=(sentinel, None, None, None)
-        ) as ck:
+        def check(expected, *args, **kwargs):
+            for fn in backends.values():
+                fn.reset_mock()
+            flash_attn_func(*args, **kwargs)
+            assert [name for name, fn in backends.items() if fn.called] == [expected]
+            backends[expected].assert_called_once()
 
-            def expect_ck(query, **kwargs):
-                ck.reset_mock()
-                flash_attn_func(query, k, v, **kwargs)
-                ck.assert_called_once()
+        for dtype, cases in ((dtypes.bf16, bf16), (dtypes.fp8, fp8)):
+            scales = {}
+            if dtype == dtypes.fp8:
+                scales = {
+                    name: torch.ones(1, device="cuda")
+                    for name in ("q_descale", "k_descale", "v_descale")
+                }
+            for sq, sk, h, d, dv, causal, enable, expected in cases:
+                os.environ.pop("AITER_ENABLE_FMHA_OPUS", None)
+                if enable is not None:
+                    os.environ["AITER_ENABLE_FMHA_OPUS"] = enable
+                q = torch.empty(1, sq, h, d, device="cuda", dtype=dtype)
+                k = torch.empty(1, sk, 4, d, device="cuda", dtype=dtype)
+                v = torch.empty(1, sk, 4, dv, device="cuda", dtype=dtype)
+                check(expected, q, k, v, causal=causal, **scales)
 
-            expect_ck(q, window_size=(7, 2))
-            expect_ck(q, sink_ptr=torch.ones(6, device=q.device))
-            expect_ck(q, bias=q.new_zeros((1, 6, 129, 129)))
-            expect_ck(q, alibi_slopes=torch.ones(6, device=q.device))
-            expect_ck(
-                q,
-                cu_seqlens_q=torch.tensor(
-                    [0, 129, 258], device=q.device, dtype=torch.int32
-                ),
-            )
-            expect_ck(q.new_empty(q.numel() + 1)[1:].view_as(q))
-            expect_ck(q.detach().requires_grad_(), dropout_p=0.1, return_lse=True)
-            with patch(
-                "aiter.jit.utils.chip_info.get_gfx_runtime", return_value="gfx942"
-            ):
-                expect_ck(q)
+        q, k, v = torch.randn(3, 2, 129, 6, 80, dtype=dtypes.bf16, device="cuda")
+        check("dense", q, k, v, window_size=(7, 2))
+        check("dense", q, k, v, sink_ptr=q.new_ones(6, dtype=torch.float32))
+        check("dense", q, k, v, bias=q.new_zeros((1, 6, 129, 129)))
+        check("dense", q, k, v, alibi_slopes=q.new_ones(6, dtype=torch.float32))
+        cu = torch.tensor([0, 129, 258], device=q.device, dtype=torch.int32)
+        check("dense", q, k, v, cu_seqlens_q=cu, cu_seqlens_kv=cu)
+        check("dense", q.new_empty(q.numel() + 1)[1:].view_as(q), k, v)
+        check("dense", q.requires_grad_(), k, v, dropout_p=0.1, return_lse=True)
+
+    # Direct entry points select by device and FlyDSL availability.
+    for available, arch in ((True, "gfx950"), (False, "gfx950"), (True, "gfx942")):
+        with (
+            patch.object(mha, "_FLYDSL_AVAILABLE", available),
+            patch.object(mha, "get_gfx_runtime", return_value=arch),
+            patch.object(fm, "flydsl_mha_fwd", return_value=result) as fwd,
+            patch.object(fm, "flydsl_mha_bwd", return_value=result) as bwd,
+            patch.object(mha, "_mha_fwd_ck", return_value=result) as ck_fwd,
+            patch.object(mha, "_mha_bwd_ck", return_value=result) as ck_bwd,
+        ):
+            aiter.mha_fwd(q, k, v, 0.0, 1.0, False, -1, -1, 0, True, False)
+            lse = torch.empty(2, 6, 129, device=q.device)
+            aiter.mha_bwd(q, q, k, v, q, lse, 0.0, 1.0, False, -1, -1, True)
+            flydsl = available and arch == "gfx950"
+            assert (fwd.called, bwd.called) == (flydsl, flydsl)
+            assert (ck_fwd.called, ck_bwd.called) == (not flydsl, not flydsl)
 
 
 def check_dense_graph_replay():
@@ -1373,6 +1421,9 @@ def check_dense_graph_replay():
 
 
 def check_dense_inference():
+    for enabled in (False, True):
+        with patch.object(mha, "ENABLE_CK", enabled):
+            check_dense_routing()
     cases = [
         # Sq, Sk, query/KV heads, D, dtype, causal, LSE, dropout, input layout.
         (1, 777, 8, 1, 128, dtypes.bf16, False, True, 0.0, "bshd"),
@@ -1386,10 +1437,14 @@ def check_dense_inference():
         (129, 257, 6, 2, 256, dtypes.bf16, False, True, 0.0, "bshd"),
         (2048, 2048, 16, 16, 256, dtypes.bf16, False, False, 0.0, "bshd"),
     ]
-    with patch.dict(
-        os.environ, {"AITER_ENABLE_FMHA_OPUS": "0", "AITER_DISABLE_FLYDSL_MHA_FWD": "0"}
+    # The reference reconstructs dropout from the public uint8 mask format.
+    with (
+        patch.object(mha, "ENABLE_CK", True),
+        patch.dict(os.environ, {"AITER_ENABLE_FMHA_OPUS": "0"}),
     ):
-        check_dense_routing()
+        q, k, v = torch.randn(3, 2, 129, 6, 80, dtype=dtypes.bf16, device="cuda")
+        out, lse = flash_attn_func(q, k[:, :0], v[:, :0], return_lse=True)
+        assert out.count_nonzero() == 0 and torch.isposinf(lse).all()
         check_dense_graph_replay()
         rows = [test_dense_inference(2, *case) for case in cases]
     summarize("Dense forward on gfx950", rows)

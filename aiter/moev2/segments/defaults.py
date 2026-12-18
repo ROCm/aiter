@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Default kernel parameters used when no tuned row applies.
+"""Default kernel parameters used when no tuned row applies, and the problems and
+block_m values the tuner tries.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 This module moved here from aiter/fused_moe.py and is shared with the legacy MoE path:
@@ -15,7 +16,18 @@ import os
 from aiter import QuantType
 from aiter.jit.utils.chip_info import get_cu_num
 
+from .base import Params
+
 BLOCK_SIZE_M = 32
+# The block_m values the tuner tries.
+TUNE_BLOCK_MS = (16, 32, 64, 128)
+
+
+def tunable(p) -> bool:
+    """The problems the tuner lists candidates for, as legacy `FmoeTuner.tune()`: g1u1
+    only, per-1x32 only on gfx950. (Legacy also tunes gfx942 a8w4, over the `_g942`
+    stage 1 no segment runs.)"""
+    return p.is_g1u1 and (p.quant_type != QuantType.per_1x32 or p.arch == "gfx950")
 
 
 @functools.lru_cache(maxsize=2048)
@@ -56,6 +68,24 @@ def default_ksplit(quant_type, token, topk, expert, inter_dim, model_dim):
     if quant_type in (QuantType.per_1x128, QuantType.per_1x32):
         return get_ksplit(token, topk, expert, inter_dim, model_dim)
     return 0
+
+
+def default_nt(p) -> bool:
+    s = p.shape
+    return use_nt(s.m, s.topk, s.experts)
+
+
+def default_stage1_params(p):
+    """The legacy default 2-stage branch (CK, ASM stage 1): the launcher's heuristic
+    kernel (an empty name), `default_block_m`, `default_ksplit` and `use_nt`."""
+    s = p.shape
+    dims = (p.quant_type, s.m, s.topk, s.experts, s.inter_dim, s.model_dim)
+    return Params(
+        kernel="",
+        block_m=default_block_m(*dims),
+        ksplit=default_ksplit(*dims),
+        nt=default_nt(p),
+    )
 
 
 @functools.lru_cache(maxsize=2048)
