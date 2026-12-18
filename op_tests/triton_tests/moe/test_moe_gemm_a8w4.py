@@ -1,6 +1,7 @@
 # adapted from triton_kernels package
 # original code https://github.com/triton-lang/triton/blob/main/python/triton_kernels/tests/test_matmul.py
 
+import os
 from dataclasses import dataclass, fields
 
 import pytest
@@ -584,3 +585,36 @@ def test_ep_scatter_window_limit(y_rows, over, fused, monkeypatch):
     assert not over or standalone
     assert bool(standalone) or fused
     assert_close(ref_rows, out[dst_row.long()])
+
+
+@pytest.mark.skipif(
+    "AITER_MOE_STRESS_ITERS" not in os.environ,
+    reason="opt-in stress test: set AITER_MOE_STRESS_ITERS, e.g. to 2000000",
+)
+def test_ep_scatter_is_repeatable_under_load():
+    """Replay one fused EP-scatter call; each output must equal the first bit for bit."""
+    _skip_unless_supported("gluon", True)
+    iters = int(os.environ["AITER_MOE_STRESS_ITERS"])
+    # The TDM scatter from LDS gave a wrong row in about 1 of 250000 calls here.
+    n = 4096
+    inputs = make_inputs(
+        512, n, 4096, True, True, True, True, 256, 8, "mxfloat8_e4m3fn", True
+    )
+    maxtol, rmstol = inputs[15:17]
+    ref_rows = _ep_reference_rows(inputs)
+    rows = ref_rows.shape[0]
+    dst_row = torch.randperm(rows, device="cuda").to(torch.int32)
+    out = torch.zeros((rows, n), dtype=torch.bfloat16, device="cuda")
+    scatter = EpCombineScatter(out=out, dst_row=dst_row, fused=True)
+
+    _run_ep_scatter(inputs, "gluon", True, scatter)
+    assert_close(ref_rows, out[dst_row.long()], maxtol=maxtol, rmstol=rmstol)
+    # Compare bits, so that equal NaNs are not a mismatch. Count on the GPU: a
+    # host sync for each call removes the load that shows the fault.
+    out_bits = out.view(torch.int16)
+    first_bits = out_bits.clone()
+    bad = torch.zeros((), dtype=torch.int64, device="cuda")
+    for _ in range(iters):
+        _run_ep_scatter(inputs, "gluon", True, scatter)
+        bad += (out_bits != first_bits).any()
+    assert bad.item() == 0, f"{bad.item()} of {iters} calls gave a different output"
