@@ -112,6 +112,197 @@ def is_skinny_default_shape(
     )
 
 
+def _validate_a16w16_tuned_config(
+    config: dict,
+    *,
+    M: int,
+    N: int,
+    K: int,
+    bias: bool,
+    dtype: str,
+    otype: str,
+    scaleAB: bool,
+    bpreshuffle: bool,
+    padded_M: int,
+    gfx: str,
+    runtime_gfx: str,
+    cu_num: int,
+    borrowed_rows: bool,
+    warned_invalid_opus: set,
+):
+    """Validate one tuned CSV row against the active runtime/catalog, or return None."""
+    if config["libtype"] == "flydsl":
+        flydsl_config = _get_flydsl_gemm_kernels().get_flydsl_hgemm_kernel_params(
+            config["kernelName"]
+        )
+        # None means the tuned CSV names a kernel absent from this
+        # catalog version; it is unrelated to FlyDSL import availability.
+        if flydsl_config is None or (
+            bpreshuffle
+            and (
+                flydsl_config["policy"] not in ("ft", "sk", "rg", "rk")
+                or (
+                    flydsl_config["policy"] == "ft"
+                    and (
+                        flydsl_config["split_k"] != 1
+                        or flydsl_config["k_waves"] != 1
+                    )
+                )
+                or gfx != "gfx950"
+                or str(dtype) != str(dtypes.bf16)
+            )
+        ):
+            logger.warning(
+                f"FlyDSL kernel '{config['kernelName']}' from tuned config is not "
+                "recognized by the current catalog; falling back to next candidate."
+            )
+            return None
+        if not _get_flydsl_gemm_kernels().flydsl_hgemm_policy_runs_on(
+            flydsl_config["policy"], runtime_gfx
+        ):
+            # e.g. a gfx1250-strict runtime borrowing a gfx1250 TDM row.
+            logger.warning(
+                f"FlyDSL kernel '{config['kernelName']}' from tuned config does not "
+                f"run on {runtime_gfx}; falling back to next candidate."
+            )
+            return None
+    elif (
+        config["libtype"] == "asm"
+        and gemm_a16w16_asm_has_kernel(runtime_gfx, N, bpreshuffle, bias) != 1
+    ):
+        # The asm module's kernel table holds only the arches it was
+        # built for (GPU_ARCHS): without the running one, launching this
+        # row raises, so treat it as missing and let the default decide.
+        logger.warning(
+            f"asm kernel '{config['kernelName']}' from tuned config has no "
+            f"bf16gemm kernel table for {runtime_gfx} in this build; "
+            "falling back to next candidate."
+        )
+        return None
+    # OPUS resolves kernel ids for the exact arch, so a borrowed gfx1250
+    # OPUS row cannot launch on gfx1250-strict; fall through to the default.
+    if borrowed_rows and config["libtype"] == "opus":
+        return None
+    if config["libtype"] == "opus":
+        resolved = None
+        if _opus_launch is not None:
+            from aiter.ops.opus.policy import resolve_a16w16_tuned_candidate
+            from csrc.opus_gemm.opus_gemm_common import (
+                get_kernel_instance,
+                parse_integer,
+            )
+
+            # OPUS dispatch resolves the kid under the device's exact
+            # arch, not the gfx1250 row key a strict device reuses.
+            try:
+                kid = parse_integer(config["solidx"], name="saved kernel id")
+                instance = get_kernel_instance(
+                    runtime_gfx, "a16w16", kid, cu_num=cu_num
+                )
+                name = str(config.get("kernelName", ""))
+                if instance is not None and (
+                    name in ("", "nan", "None") or name == instance.name
+                ):
+                    resolved = resolve_a16w16_tuned_candidate(
+                        arch=runtime_gfx,
+                        M=M,
+                        N=N,
+                        K=K,
+                        batch=1,
+                        cu_num=cu_num,
+                        has_bias=bias,
+                        input_dtype=eval(dtype),
+                        output_dtype=eval(otype),
+                        requested_kid=kid,
+                        requested_split_k=config.get("splitK"),
+                    )
+            except (ValueError, KeyError, TypeError):
+                pass
+        if resolved is None:
+            # Discard the whole stale (kid, split-K) pair before
+            # trying another padded row or the default fallback.
+            invalid_row = (
+                padded_M,
+                config.get("solidx"),
+                config.get("splitK"),
+            )
+            if invalid_row not in warned_invalid_opus:
+                logger.warning(
+                    "Ignoring invalid OPUS tuned row for gfx=%s, "
+                    "shape=(%d,%d,%d), kid=%r, splitK=%r; trying "
+                    "the next padded row or default backend",
+                    runtime_gfx,
+                    padded_M,
+                    N,
+                    K,
+                    config.get("solidx"),
+                    config.get("splitK"),
+                )
+                warned_invalid_opus.add(invalid_row)
+            return None
+        config = dict(config)
+        config["solidx"] = int(resolved.resolved_kid)
+    if AITER_LOG_TUNED_CONFIG:
+        kernelName = (
+            config["kernelName"] if config["libtype"] != "hipblaslt" else ""
+        )
+        logger.info(
+            f"shape is M:{M}, N:{N}, K:{K} {dtype=} {otype=} {bias=}, {scaleAB=}, {bpreshuffle=} found padded_M: {padded_M}, N:{N}, K:{K} is tuned on cu_num = {cu_num} in {AITER_CONFIGS.AITER_CONFIG_GEMM_BF16_FILE}, libtype is {config['libtype']}, kernel name is {kernelName}"
+        )
+    return config
+
+
+def _gfx1250_nearest_m_candidates(
+    cfg: dict,
+    *,
+    gfx: str,
+    cu_num: int,
+    M: int,
+    N: int,
+    K: int,
+    bias: bool,
+    dtype: str,
+    otype: str,
+    scaleAB: bool,
+    bpreshuffle: bool,
+) -> list[tuple[int, dict]]:
+    """Tuned opus/flydsl rows matching (gfx, cu_num, N, K, ...) ordered by nearest M."""
+    dtype_s = str(dtype)
+    otype_s = str(otype)
+    candidates: list[tuple[int, dict]] = []
+    for key, row in cfg.items():
+        if not (isinstance(key, tuple) and len(key) == 10):
+            continue
+        (
+            k_gfx,
+            k_cu,
+            k_m,
+            k_n,
+            k_k,
+            k_bias,
+            k_dt,
+            k_odt,
+            k_scale,
+            k_bp,
+        ) = key
+        if (
+            k_gfx == gfx
+            and k_cu == cu_num
+            and k_n == N
+            and k_k == K
+            and k_bias == bias
+            and k_dt == dtype_s
+            and k_odt == otype_s
+            and k_scale == scaleAB
+            and k_bp == bpreshuffle
+            and row.get("libtype") in ("opus", "flydsl")
+        ):
+            candidates.append((int(k_m), row))
+    # Closest |k_m - M| first; break exact ties toward k_m >= M (larger tile).
+    candidates.sort(key=lambda item: (abs(item[0] - M), item[0] < M, item[0]))
+    return candidates
+
+
 def get_GEMM_A16W16_tuned_config(
     M: int,
     N: int,
@@ -164,131 +355,67 @@ def get_GEMM_A16W16_tuned_config(
             None,
         )
         if config is not None:
-            if config["libtype"] == "flydsl":
-                flydsl_config = (
-                    _get_flydsl_gemm_kernels().get_flydsl_hgemm_kernel_params(
-                        config["kernelName"]
-                    )
-                )
-                # None means the tuned CSV names a kernel absent from this
-                # catalog version; it is unrelated to FlyDSL import availability.
-                if flydsl_config is None or (
-                    bpreshuffle
-                    and (
-                        flydsl_config["policy"] not in ("ft", "sk", "rg", "rk")
-                        or (
-                            flydsl_config["policy"] == "ft"
-                            and (
-                                flydsl_config["split_k"] != 1
-                                or flydsl_config["k_waves"] != 1
-                            )
-                        )
-                        or gfx != "gfx950"
-                        or str(dtype) != str(dtypes.bf16)
-                    )
-                ):
-                    logger.warning(
-                        f"FlyDSL kernel '{config['kernelName']}' from tuned config is not "
-                        "recognized by the current catalog; falling back to next candidate."
-                    )
-                    config = None
-                elif not _get_flydsl_gemm_kernels().flydsl_hgemm_policy_runs_on(
-                    flydsl_config["policy"], runtime_gfx
-                ):
-                    # e.g. a gfx1250-strict runtime borrowing a gfx1250 TDM row.
-                    logger.warning(
-                        f"FlyDSL kernel '{config['kernelName']}' from tuned config does not "
-                        f"run on {runtime_gfx}; falling back to next candidate."
-                    )
-                    config = None
-            elif (
-                config["libtype"] == "asm"
-                and gemm_a16w16_asm_has_kernel(runtime_gfx, N, bpreshuffle, bias) != 1
-            ):
-                # The asm module's kernel table holds only the arches it was
-                # built for (GPU_ARCHS): without the running one, launching this
-                # row raises, so treat it as missing and let the default decide.
-                logger.warning(
-                    f"asm kernel '{config['kernelName']}' from tuned config has no "
-                    f"bf16gemm kernel table for {runtime_gfx} in this build; "
-                    "falling back to next candidate."
-                )
-                config = None
-            if config is None:
-                continue
-            # OPUS resolves kernel ids for the exact arch, so a borrowed gfx1250
-            # OPUS row cannot launch on gfx1250-strict; fall through to the default.
-            if borrowed_rows and config["libtype"] == "opus":
-                config = None
-                continue
-            if config["libtype"] == "opus":
-                resolved = None
-                if _opus_launch is not None:
-                    from aiter.ops.opus.policy import resolve_a16w16_tuned_candidate
-                    from csrc.opus_gemm.opus_gemm_common import (
-                        get_kernel_instance,
-                        parse_integer,
-                    )
-
-                    # OPUS dispatch resolves the kid under the device's exact
-                    # arch, not the gfx1250 row key a strict device reuses.
-                    try:
-                        kid = parse_integer(config["solidx"], name="saved kernel id")
-                        instance = get_kernel_instance(
-                            runtime_gfx, "a16w16", kid, cu_num=cu_num
-                        )
-                        name = str(config.get("kernelName", ""))
-                        if instance is not None and (
-                            name in ("", "nan", "None") or name == instance.name
-                        ):
-                            resolved = resolve_a16w16_tuned_candidate(
-                                arch=runtime_gfx,
-                                M=M,
-                                N=N,
-                                K=K,
-                                batch=1,
-                                cu_num=cu_num,
-                                has_bias=bias,
-                                input_dtype=eval(dtype),
-                                output_dtype=eval(otype),
-                                requested_kid=kid,
-                                requested_split_k=config.get("splitK"),
-                            )
-                    except (ValueError, KeyError, TypeError):
-                        pass
-                if resolved is None:
-                    # Discard the whole stale (kid, split-K) pair before
-                    # trying another padded row or the default fallback.
-                    invalid_row = (
-                        padded_M,
-                        config.get("solidx"),
-                        config.get("splitK"),
-                    )
-                    if invalid_row not in warned_invalid_opus:
-                        logger.warning(
-                            "Ignoring invalid OPUS tuned row for gfx=%s, "
-                            "shape=(%d,%d,%d), kid=%r, splitK=%r; trying "
-                            "the next padded row or default backend",
-                            runtime_gfx,
-                            padded_M,
-                            N,
-                            K,
-                            config.get("solidx"),
-                            config.get("splitK"),
-                        )
-                        warned_invalid_opus.add(invalid_row)
-                    config = None
-                    continue
-                config = dict(config)
-                config["solidx"] = int(resolved.resolved_kid)
-            if AITER_LOG_TUNED_CONFIG:
-                kernelName = (
-                    config["kernelName"] if config["libtype"] != "hipblaslt" else ""
-                )
-                logger.info(
-                    f"shape is M:{M}, N:{N}, K:{K} {dtype=} {otype=} {bias=}, {scaleAB=}, {bpreshuffle=} found padded_M: {padded_M}, N:{N}, K:{K} is tuned on cu_num = {cu_num} in {AITER_CONFIGS.AITER_CONFIG_GEMM_BF16_FILE}, libtype is {config['libtype']}, kernel name is {kernelName}"
-                )
-            return config
+            validated = _validate_a16w16_tuned_config(
+                config,
+                M=M,
+                N=N,
+                K=K,
+                bias=bias,
+                dtype=dtype,
+                otype=otype,
+                scaleAB=scaleAB,
+                bpreshuffle=bpreshuffle,
+                padded_M=padded_M,
+                gfx=gfx,
+                runtime_gfx=runtime_gfx,
+                cu_num=cu_num,
+                borrowed_rows=borrowed_rows,
+                warned_invalid_opus=warned_invalid_opus,
+            )
+            if validated is not None:
+                return validated
+    # On gfx1250, unscaled non-preshuffled BF16 shapes that miss exact and
+    # get_padded_m lookups otherwise fall back to Triton bandwidth_bound (~2.5-3x
+    # slower than opus/flydsl). Reuse the nearest tuned opus/flydsl row for the
+    # same (cu_num, N, K, bias, dtype, otype) when a validated candidate exists.
+    if (
+        base_gfx_arch(runtime_gfx) == "gfx1250"
+        and not scaleAB
+        and not bpreshuffle
+        and str(dtype) == str(dtypes.bf16)
+    ):
+        for cand_m, cand_row in _gfx1250_nearest_m_candidates(
+            cfg,
+            gfx=gfx,
+            cu_num=cu_num,
+            M=M,
+            N=N,
+            K=K,
+            bias=bias,
+            dtype=dtype,
+            otype=otype,
+            scaleAB=scaleAB,
+            bpreshuffle=bpreshuffle,
+        ):
+            validated = _validate_a16w16_tuned_config(
+                cand_row,
+                M=M,
+                N=N,
+                K=K,
+                bias=bias,
+                dtype=dtype,
+                otype=otype,
+                scaleAB=scaleAB,
+                bpreshuffle=bpreshuffle,
+                padded_M=cand_m,
+                gfx=gfx,
+                runtime_gfx=runtime_gfx,
+                cu_num=cu_num,
+                borrowed_rows=borrowed_rows,
+                warned_invalid_opus=warned_invalid_opus,
+            )
+            if validated is not None:
+                return validated
     return None
 
 
