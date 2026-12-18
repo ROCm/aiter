@@ -8,6 +8,7 @@ correctness.
     python3 op_tests/test_pa_mqa_logits_mxfp4_opus.py --modes decode -m v41-full -b 1 64 --mtp 6
     python3 op_tests/test_pa_mqa_logits_mxfp4_opus.py --modes semantics --checks edges graph
     python3 op_tests/test_pa_mqa_logits_mxfp4_opus.py --all-kernels --modes decode -m v4 -b 64
+    python3 op_tests/test_pa_mqa_logits_mxfp4_opus.py --modes decode prefill --blocked
 
 Models (``-m``): ``v4`` (DeepSeek-V4, 64 index heads, compression ratio 4, 64-row pages, one a
 table entry), ``v41-full`` (V4.1 full layers, 32 heads, 8-row pages, a table entry a 128-token PAGE
@@ -21,11 +22,14 @@ timing; prefill and V4.1 build none. ``--all-kernels`` (kernel development) runs
 instance that takes the case instead, in every schedule mode it compiles.
 
 ``decode`` / ``prefill``: ``us`` / ``TFLOPS`` / ``TB/s``, and ``err`` against an f64-GEMM reference
-on sampled rows. Prefill shapes are 16384 rows (ATOM's batched-token budget). With
+on sampled rows. Prefill shapes are 16384 rows (ATOM's batched-token budget) unless
+``--prefill-rows`` says otherwise. With
 ``--all-kernels``, those columns per ``<instance>:<mode>`` (``table``: a schedule built once
 outside the timing; ``internal``: no schedule, built in the call; ``free`` / ``prefill``:
 schedule-free, the in-kernel assignment timed), ``default`` naming the config's own choice.
-Each table is also printed as one JSON line, which benchmark drivers collect.
+Each table is also printed as one JSON line, which benchmark drivers collect. ``--blocked``
+(gfx1250, 32 heads) times the planes laid out in blocks shared with other data (``kv_block_bytes``,
+see ``blocked``); ``kv_block_bytes`` 0 in the table marks a case that has no such layout.
 
 ``semantics`` (``--checks``), each against the reference (with ``--all-kernels``, on every instance
 and mode, every mode bit for bit its instance's ``table``):
@@ -41,6 +45,9 @@ and mode, every mode bit for bit its instance's ``table``):
   graph    schedule + launch captured in a CUDA graph and replayed on new data
   pool     (gfx950) a kv_cache past 4 GiB: the case's groups copied across byte 4 GiB of a larger
            pool, the table moved with them, and every way bit for bit as on the original pool
+  blocked  (gfx1250, 32 heads) the planes in blocks shared with other data, ``kv_block_bytes``
+           apart (a block: its 8-row key pages, their scale pages, then foreign bytes): every way
+           bit for bit as on the contiguous planes
   errors   the interface refuses what it cannot run (layouts, bounds, a foreign schedule, ...)
 """
 
@@ -79,6 +86,9 @@ PREFILL_ROWS = 16384
 SAMPLE_ROWS = 16  # rows checked against the reference in a perf shape
 # --all-kernels: every instance x schedule mode, not the API's own choice
 ALL_KERNELS = False
+# --blocked: decode / prefill read the planes in blocks shared with other data
+BLOCKED = False
+BLOCK_FOREIGN_BYTES = 1536  # other data after a block's key and scale pages
 REL_TOL = 1e-5  # of the largest finite |logit|; a misrouted E8M0 moves cells by 2x
 MODEL_HEADS = {"v4": 64, "v41-full": 32, "v41-cand": 32}
 
@@ -304,8 +314,10 @@ class Case:
     page_size: int  # the plane as kv_cache [pages, page_size, 64]
     pages_per_block: int
     block_tables: torch.Tensor
-    # gfx950's permuted (q_scale, kv, kv_scale), made on first use
+    # gfx950's permuted (q_scale, kv, kv_scale), made on first use, or blocked_case's planes
     _arch: tuple | None = None
+    kv_block_bytes: int = 0
+    block_pages: int = 0
 
     def _layout(self):
         d = self.data
@@ -329,7 +341,7 @@ class Case:
         """(q_scale, kv_cache, kv_scale) in the device's layout. gfx950's are permuted copies of
         the data as it was at the first call: after editing the data in place, refresh().
         """
-        if self._arch is None or not _permuted():
+        if self._arch is None or not (_permuted() or self.kv_block_bytes):
             self._arch = self._layout()
         return self._arch
 
@@ -369,6 +381,56 @@ def make_case(rows: Rows, heads, *, page64=False, nan=False, seed=1):
         torch.int32
     )
     return Case(rows, heads, data, TILE, 1, table.contiguous())
+
+
+def blocks_kv(case: Case):
+    """Whether the case's planes can sit in blocks shared with other data (``kv_block_bytes``)."""
+    return (
+        base_gfx_arch(get_gfx()) == "gfx1250"
+        and case.heads == 32
+        and case.page_size == PAGE_ROWS
+    )
+
+
+def blocked_case(case: Case, *, seed=3):
+    """The case with its pages moved into blocks ``kv_block_bytes`` apart, each holding
+    ``block_pages`` 8-row key pages, then their scale pages, then foreign bytes. A full-layer
+    table entry is one block; a candidate table's page p is page p % P of block p // P, so the
+    tables stay as they are."""
+    d = case.data
+    P = case.pages_per_block if case.rows.kind == "full" else PAGE_TOKENS // PAGE_ROWS
+    pages = d.values.shape[0] // PAGE_ROWS
+    nb = -(-pages // P)
+    key_b, scl_b = P * PAGE_ROWS * (D // 2), P * PAGE_ROWS * (D // 32)
+    B = -(-(key_b + scl_b + BLOCK_FOREIGN_BYTES) // 512) * 512
+    raw = torch.randint(0, 256, (nb * B,), dtype=torch.uint8, generator=_gen(seed))
+    blocks = raw.view(nb, B)
+    values = torch.zeros(nb * P * PAGE_ROWS, D // 2, dtype=torch.uint8)
+    scales = torch.zeros(nb * P * PAGE_ROWS, D // 32, dtype=torch.uint8)
+    values[: d.values.shape[0]] = d.values
+    scales[: d.scales.shape[0]] = d.scales
+    blocks[:, :key_b] = values.view(nb, key_b)
+    blocks[:, key_b : key_b + scl_b] = scales.view(nb, scl_b)
+    # data_ptr at block 0's key / scale pages, numel covering every logical page
+    kv = torch.as_strided(raw, (pages, PAGE_ROWS, D // 2), (key_b // P, D // 2, 1))
+    kv_scale = torch.as_strided(
+        raw[key_b:], (pages, PAGE_ROWS, D // 32), (scl_b // P, D // 32, 1)
+    )
+    return replace(
+        case,
+        _arch=(d.q_scale, kv, kv_scale),
+        kv_block_bytes=B,
+        block_pages=P,
+    )
+
+
+def packed_kv(blocked: Case):
+    """The blocked case's cache as one packed tensor: a row a block, its keys then their scales."""
+    B, P = blocked.kv_block_bytes, blocked.block_pages
+    nb = blocked.kv.untyped_storage().nbytes() // B
+    return torch.as_strided(
+        blocked.kv, (nb, P * PAGE_ROWS * (D // 2 + D // 32)), (B, 1), 0
+    )
 
 
 def config(case: Case, **kw):
@@ -414,6 +476,8 @@ def launch(
         weight_scale=d.weight_scale,
         out=out,
         out_offsets=out_offsets,
+        kv_block_bytes=case.kv_block_bytes,
+        block_pages=case.block_pages,
     )
 
 
@@ -511,6 +575,8 @@ def run_ways(model, rows: Rows):
     """Time and check every way of `model` on `rows`; the @benchmark tests' common body."""
     heads = MODEL_HEADS[model]
     case = make_case(rows, heads, page64=model == "v4")
+    if BLOCKED and blocks_kv(case):
+        case = blocked_case(case)
     case.arch_inputs()  # gfx950's permuted copies, made outside the timing
     n = rows.rows
     sample = sorted(
@@ -538,6 +604,8 @@ def run_ways(model, rows: Rows):
         ret["default"] = default_way(case)
     else:
         ret["schedule"] = builds_schedule(case)
+    if BLOCKED:
+        ret["kv_block_bytes"] = case.kv_block_bytes
     # Preallocated, as the model passes it.
     out = torch.empty(n, rows.width, dtype=torch.float32)
     for name, (cfg, build) in ways(case).items():
@@ -573,10 +641,10 @@ def test_decode(model, ratio, batch, ctx, mtp):
 
 
 @benchmark()
-def test_prefill(model, ratio, qlen, ctx):
-    """16384 rows: 16384 // `qlen` sequences, each a `qlen`-token chunk ending at `ctx` (fresh
+def test_prefill(model, ratio, qlen, ctx, rows=PREFILL_ROWS):
+    """`rows` rows: `rows` // `qlen` sequences, each a `qlen`-token chunk ending at `ctx` (fresh
     when ctx == qlen)."""
-    batch = PREFILL_ROWS // qlen
+    batch = rows // qlen
     rows = model_rows(
         model, ratio, f"{model} pre", [max(ctx, qlen)] * batch, [qlen] * batch
     )
@@ -973,6 +1041,37 @@ def check_pool(model, straddle=1 << 20):
     return results
 
 
+def check_blocked(model):
+    """The planes in blocks shared with other data: every way bit for bit as on the contiguous
+    planes."""
+    if MODEL_HEADS[model] != 32 or base_gfx_arch(get_gfx()) != "gfx1250":
+        return []
+    shapes = [
+        model_rows(model, 2, f"{model} blocked dec", [2048, 1500, 777], [6, 4, 1]),
+        model_rows(model, 1, f"{model} blocked dec r1", [3000, 2048, 70], [1, 6, 6]),
+        model_rows(model, 2, f"{model} blocked dec long", [20000, 17000], [6, 6]),
+        model_rows(model, 1, f"{model} blocked pre 200@1000", [1200], [200]),
+    ]
+    results = []
+    for rows in shapes:
+        case = make_case(rows, MODEL_HEADS[model])
+        blocked = blocked_case(case)
+        packed = replace(blocked, _arch=(blocked.q_scale, packed_kv(blocked), None))
+        tag = f"{rows.label} block_pages {blocked.block_pages}"
+        for name, (cfg, build) in ways(case).items():
+            schedule = schedule_for(cfg, case, build)
+            ref = torch.full((rows.rows, rows.width), float("-inf"))
+            launch(case, cfg, ref, schedule=schedule)
+            for kind, other in (("", blocked), (" packed", packed)):
+                got = torch.full_like(ref, float("-inf"))
+                launch(other, cfg, got, schedule=schedule)
+                diff = int((ref.view(torch.int32) != got.view(torch.int32)).sum())
+                results.append(
+                    (f"{tag} {name}{kind}", [f"{diff} cells differ"] if diff else [])
+                )
+    return results
+
+
 def check_graph(model):
     """Schedule + launch captured once, replayed on new contents of the same tensors (new q, new
     and shorter windows) == the same call made eagerly."""
@@ -1047,7 +1146,11 @@ def check_errors(model):
             "query_start_loc": qsl,
             "row_ends": ends,
         }
-        extra = {k: kw.pop(k) for k in ("schedule", "out", "out_offsets") if k in kw}
+        extra = {
+            k: kw.pop(k)
+            for k in ("schedule", "out", "out_offsets", "kv_block_bytes", "block_pages")
+            if k in kw
+        }
         a.update(kw)
         return lambda: mqa_logits_mxfp4(*a.values(), cfg=cfg, **extra)
 
@@ -1075,6 +1178,9 @@ def check_errors(model):
             row_ends=torch.cat([ends, ends]),
         ),
         "int64 row_ends": call(row_ends=ends.long()),
+        "kv_block_bytes not a multiple of 512": call(
+            kv_block_bytes=1000, block_pages=case.pages_per_block
+        ),
         "out narrower than cfg.max_seq_len": call(out=torch.empty(rows.rows, 1)),
         "max_seq_len of 2^29": lambda: mqa_logits_mxfp4_config(
             torch.cuda.current_device(),
@@ -1124,6 +1230,7 @@ SEMANTIC_CHECKS = {
     "padding": check_padding,
     "graph": check_graph,
     "pool": check_pool,
+    "blocked": check_blocked,
     "errors": check_errors,
 }
 
@@ -1212,7 +1319,14 @@ def main():
         type=int,
         nargs="*",
         default=[16384, 4096],
-        help="prefill: chunk rows a sequence (16384 rows in all)",
+        help="prefill: chunk rows a sequence",
+    )
+    parser.add_argument(
+        "--prefill-rows",
+        type=int,
+        nargs="*",
+        default=[PREFILL_ROWS],
+        help="prefill: rows in all (a multiple of each --qlen)",
     )
     parser.add_argument(
         "--checks",
@@ -1226,8 +1340,14 @@ def main():
         action="store_true",
         help="kernel development: every registered instance x schedule mode, not the API's choice",
     )
+    parser.add_argument(
+        "--blocked",
+        action="store_true",
+        help="decode / prefill: the planes in blocks shared with other data (gfx1250, 32 heads)",
+    )
     args = parser.parse_args()
     globals()["ALL_KERNELS"] = args.all_kernels
+    globals()["BLOCKED"] = args.blocked
 
     def ratios(model):
         return [4] if model == "v4" else [1] if model == "v41-cand" else args.ratio
@@ -1249,10 +1369,11 @@ def main():
             df = summarize(
                 f"mqa_logits_mxfp4 {model} prefill",
                 [
-                    test_prefill(model, ratio, qlen, ctx)
-                    for ratio, qlen, ctx in itertools.product(
-                        ratios(model), args.qlen, args.ctx
+                    test_prefill(model, ratio, qlen, ctx, rows)
+                    for ratio, qlen, ctx, rows in itertools.product(
+                        ratios(model), args.qlen, args.ctx, args.prefill_rows
                     )
+                    if qlen <= rows
                 ],
             )
             failed |= bool((df.filter(regex=r"(^| )err$") > 0).any().any())
