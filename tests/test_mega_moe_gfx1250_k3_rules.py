@@ -60,12 +60,7 @@ def _k3(world, max_tpr=1024, routed=K3_ROUTED, shared=K3_SHARED):
 
 def _rows(config, tokens_per_rank):
     """Rows an expert at tokens_per_rank, the way config counts them."""
-    return (
-        tokens_per_rank
-        * config.world_size
-        * config.topk
-        / config.geometry.experts
-    )
+    return tokens_per_rank * config.world_size * config.topk / config.geometry.experts
 
 
 @pytest.mark.parametrize(
@@ -174,7 +169,7 @@ def test_k3_has_no_row_thresholds_for_the_slots_tile():
 # -- the LDS fallback ----------------------------------------------------------
 # The CU's LDS is checked when a launcher is traced (_preload_compiled), so the
 # fallback lives in MegaKernel._line_up, over a faked compile.
-from aiter.ops.flydsl.kernels import tensor_shim  # noqa: E402
+from aiter.ops.flydsl.kernels import tensor_shim
 
 
 def _lds_error():
@@ -187,7 +182,12 @@ def _kernel(fits, tile=None):
     k = object.__new__(host.MegaKernel)
     k.layout = "compact"
     k.config = types.SimpleNamespace(experts_per_rank=226)
-    k.tile = tile or dict(tile_m=128, num_buffers=3, tile_k2=128, num_buffers2=4)
+    k.tile = tile or {
+        "tile_m": 128,
+        "num_buffers": 3,
+        "tile_k2": 128,
+        "num_buffers2": 4,
+    }
     k._launches = {}
     k._rung = 0
     k._ladder = None
@@ -223,7 +223,9 @@ def compile_with(monkeypatch):
 
 
 def test_pipeline_ladder_is_deepest_first_and_never_deeper():
-    k = _kernel(None, dict(tile_m=16, num_buffers=4, tile_k2=128, num_buffers2=2))
+    k = _kernel(
+        None, {"tile_m": 16, "num_buffers": 4, "tile_k2": 128, "num_buffers2": 2}
+    )
     got = [(t["num_buffers"], t["num_buffers2"]) for t in k._pipeline_ladder()]
     assert got[0] == (4, 2)
     assert set(got) == {(a, 2) for a in (2, 3, 4)}
@@ -236,7 +238,9 @@ def test_pipeline_ladder_then_halves_a_deep_gemm2_k_tile():
     """The 16-row slots tile (GEMM2 512 x 256, 2 stages) at EP4 with 896
     experts: its LDS is GEMM2's at the shallowest pipeline, so the ladder
     goes on with 128-deep GEMM2 k-tiles, up to the same bytes in flight."""
-    k = _kernel(None, dict(tile_m=16, num_buffers=4, tile_k2=256, num_buffers2=2))
+    k = _kernel(
+        None, {"tile_m": 16, "num_buffers": 4, "tile_k2": 256, "num_buffers2": 2}
+    )
     ladder = k._pipeline_ladder()
     deep = [t for t in ladder if t["tile_k2"] == 256]
     half = [t for t in ladder if t["tile_k2"] == 128]
@@ -282,7 +286,9 @@ def test_other_compile_errors_are_not_swallowed(monkeypatch):
 
 
 def test_line_up_raises_when_the_shallowest_pipeline_does_not_fit(compile_with):
-    k = _kernel(None, dict(tile_m=16, num_buffers=3, tile_k2=128, num_buffers2=2))
+    k = _kernel(
+        None, {"tile_m": 16, "num_buffers": 3, "tile_k2": 128, "num_buffers2": 2}
+    )
     compile_with(k, lambda t: False)
     with pytest.warns(UserWarning), pytest.raises(ValueError, match="do not fit"):
         k._line_up(lambda: k._launcher(3), ())
