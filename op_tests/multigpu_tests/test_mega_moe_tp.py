@@ -29,6 +29,7 @@ import aiter
 from aiter import dtypes
 from aiter.fused_moe import torch_moe_stage1, torch_moe_stage2
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.flydsl.kernels.mega_moe_tp.mega_moe_tp_config import DYN_MAX
 from aiter.ops.flydsl.kernels.mega_moe_tp.sp_rs_norm import SpRsNorm
 from aiter.ops.flydsl.mega_moe_tp import (
     MegaMoeTP,
@@ -45,6 +46,8 @@ SEED = 123
 # rel_l2 gate vs the torch reference (pass: rel_l2 <= 0.1, as op_tests/multigpu_tests/
 # test_mega_moe_v2.py), for every comm format: fp8 / bf16 comm, MXFP8 all-reduce second hop
 RTOL = 0.10
+# tight FP32-oracle rel_l2 gate for A8W4 (act_dtype="fp8" vs unquantized a16=True oracle)
+A8W4_RTOL = 0.08
 # the small chain (forward_small) vs torch with the chain's activation rounding: batch and
 # worst row
 SMALL_RTOL = 0.02
@@ -598,6 +601,309 @@ def case_bigm(shape, wt, ctx, S, mode, comm="fp8"):
     return worst
 
 
+def _bigm_graph_replay(
+    layer,
+    shape,
+    wt,
+    ctx,
+    mode,
+    tokens,
+    tail=False,
+    bf16=False,
+    tn_local=True,
+    a16_ref=False,
+    rtol=RTOL,
+    replays=6,
+):
+    """Capture BigM in a CUDA graph and replay with mutated inputs on every step."""
+    cases = [
+        make_case(
+            shape, wt, ctx, mode, tokens, "random", SEED + tokens + s, a16=a16_ref
+        )
+        for s in (3, 4, 5)
+    ]
+    H = shape.model_dim
+    m = cases[0].x.shape[0] if mode == "ag_rs" else -(-tokens // ctx.world)
+    own = slice(ctx.rank * m, (ctx.rank + 1) * m)
+    rows_sl = own if tn_local else slice(None)
+    if tail:
+        layer.engine.tn_local = tn_local
+    res_cases, nw_cases, eager = [], [], []
+    for s, c in enumerate(cases):
+        if tail:
+            gen = torch.Generator(device=ctx.device).manual_seed(77 + ctx.rank + s)
+            res = torch.randn(c.x.shape, generator=gen, device=ctx.device).to(
+                dtypes.bf16
+            )
+            nw = (0.1 * torch.randn((H,), device=ctx.device)).to(dtypes.bf16)
+            dist.broadcast(nw, src=0)
+            res_cases.append(res)
+            nw_cases.append(nw)
+            out_e = torch.empty_like(c.ref, dtype=dtypes.bf16)
+            res_e = res.clone()
+            outs = layer(c.x, c.w, c.ids, out=out_e, tail=(res_e, res_e, nw), bf16=bf16)
+            torch.cuda.synchronize()
+            if layer.poll_errors():
+                raise CaseFailure(
+                    f"watchdog error before capture: {layer.poll_errors()}"
+                )
+            eager.append((out_e, res_e, *(t[rows_sl].clone() for t in outs[1:])))
+        else:
+            out_e = torch.empty_like(c.ref, dtype=dtypes.bf16)
+            eager.append(call(layer, c, out=out_e).clone())
+
+    cx = cases[0].x.clone()
+    cw = cases[0].w.clone()
+    cids = cases[0].ids.clone()
+    gout = torch.empty_like(cases[0].ref, dtype=dtypes.bf16)
+    if tail:
+        cres = res_cases[0].clone()
+        cnw = nw_cases[0].clone()
+    dist.barrier()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        if tail:
+            gouts = layer(cx, cw, cids, out=gout, tail=(cres, cres, cnw), bf16=bf16)
+        else:
+            gy = layer(cx, cw, cids, out=gout)
+
+    worst = 0.0
+    for i in range(replays):
+        k = i % len(cases)
+        cx.copy_(cases[k].x)
+        cw.copy_(cases[k].w)
+        cids.copy_(cases[k].ids)
+        gout.fill_(float("nan"))
+        if tail:
+            cres.copy_(res_cases[k])
+            cnw.copy_(nw_cases[k])
+        g.replay()
+        torch.cuda.synchronize()
+        if tail:
+            ey, er, eq, es = eager[k][:4]
+            gy_o, gq_o, gs_o = gouts[0], gouts[1][rows_sl], gouts[2][rows_sl]
+            bad = [
+                what
+                for what, ok in (
+                    ("watchdog", not layer.poll_errors()),
+                    ("finite y", bool(torch.isfinite(gy_o).all())),
+                    ("y == eager", torch.equal(gy_o, ey)),
+                    ("res_out == eager", torch.equal(cres, er)),
+                    ("q == eager", torch.equal(gq_o, eq)),
+                    ("scale == eager", torch.equal(gs_o, es)),
+                    (
+                        "bf16 rows == eager",
+                        not bf16 or torch.equal(gouts[3][rows_sl], eager[k][4]),
+                    ),
+                )
+                if not ok
+            ]
+            if not ctx.all_ok(not bad):
+                raise CaseFailure(
+                    f"M={tokens} replay={i} tail bf16={bf16} local={tn_local}: "
+                    f"{bad or 'other rank'}"
+                )
+            worst = max(
+                worst, check(gy_o, cases[k], rtol, f"M={tokens} tail replay={i}")
+            )
+        else:
+            same = (
+                not layer.poll_errors()
+                and bool(torch.isfinite(gy).all())
+                and gy.data_ptr() == gout.data_ptr()
+                and torch.equal(gy, eager[k])
+            )
+            if not ctx.all_ok(same):
+                raise CaseFailure(
+                    f"M={tokens} replay={i}: err={layer.poll_errors()} != eager"
+                )
+            worst = max(worst, check(gy, cases[k], rtol, f"M={tokens} replay={i}"))
+    if tail:
+        layer.engine.tn_local = True
+    return worst
+
+
+def case_bigm_graph(shape, wt, ctx, S, mode):
+    """BigM CUDA graph capture + mutated replays (ag_rs plain & tail bf16, ar even & uneven)."""
+    pad = 64
+    cap = max_local(mode, shape, wt)
+    if cap < pad:
+        return "skipped (max_local_tokens < 64)"
+    layer = new_layer(
+        shape,
+        wt,
+        ctx,
+        mode,
+        cap,
+        "fp8",
+        bigm_min_tokens=pad * ctx.world,
+    )
+    if not layer.bigm_m:
+        layer.close()
+        return "skipped (no big-M path)"
+    cold_c = make_case(shape, wt, ctx, mode, pad * ctx.world, "random", SEED)
+
+    def _cold_capture():
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            layer(cold_c.x, cold_c.w, cold_c.ids)
+
+    expect_raise(
+        _cold_capture,
+        "unprepared big-M inside CUDA graph capture",
+        errors=(RuntimeError,),
+    )
+    prep_counts = [pad]
+    pad_m = min(pad + 1, cap)
+    if pad_m > pad:
+        prep_counts.append(pad_m)
+    layer.prepare(prep_counts, tail=(mode == "ag_rs"), tail_bf16=False)
+    worst = 0.0
+    if mode == "ag_rs":
+        for t in sorted({c * ctx.world for c in prep_counts}):
+            worst = max(
+                worst,
+                _bigm_graph_replay(layer, shape, wt, ctx, mode, t, replays=6),
+            )
+        for tn_local in (True, False):
+            layer.engine.tn_local = tn_local
+            layer.prepare([pad], tail=True, tail_bf16=True)
+            for bf16 in (False, True):
+                worst = max(
+                    worst,
+                    _bigm_graph_replay(
+                        layer,
+                        shape,
+                        wt,
+                        ctx,
+                        mode,
+                        pad * ctx.world,
+                        tail=True,
+                        bf16=bf16,
+                        tn_local=tn_local,
+                        replays=6,
+                    ),
+                )
+    else:
+        layer.prepare([pad], tail=False, tail_bf16=False)
+        for t in (pad * ctx.world, pad * ctx.world + 1):
+            worst = max(
+                worst,
+                _bigm_graph_replay(layer, shape, wt, ctx, mode, t, replays=6),
+            )
+    # Verify reset() restarts device-resident epochs and SDMA bases cleanly.
+    layer.reset()
+    worst = max(
+        worst,
+        _bigm_graph_replay(layer, shape, wt, ctx, mode, pad * ctx.world, replays=3),
+    )
+    layer.close()
+    return worst
+
+
+def case_bigm_a8w4(shape, wt, ctx, S, mode):
+    """BigM act_dtype='fp8' (A8W4): FP32-oracle rel_l2, CUDAGraph, tail, and MXFP8 shared."""
+    pad = 64
+    cap = max_local(mode, shape, wt)
+    if cap < pad:
+        return "skipped (max_local_tokens < 64)"
+    max_loc = max(cap, DYN_MAX // ctx.world + pad)
+    bmin = pad * ctx.world if cap <= DYN_MAX // ctx.world else None
+    layer = new_layer(
+        shape,
+        wt,
+        ctx,
+        mode,
+        max_loc,
+        "fp8",
+        act_dtype="fp8",
+        bigm_min_tokens=bmin,
+    )
+    if not layer.bigm_m:
+        layer.close()
+        return "skipped (no big-M path)"
+    m_lo = max(pad, layer.bigm_m)
+    tokens = [m_lo * ctx.world]
+    if m_lo + 1 <= max_loc:
+        tokens.append((m_lo + 1) * ctx.world)
+    if mode == "ar":
+        tokens.append(m_lo * ctx.world + 1)
+    worst = 0.0
+    for t in tokens:
+        c = make_case(shape, wt, ctx, mode, t, "random", SEED + t, a16=True)
+        out = torch.empty_like(c.ref, dtype=dtypes.bf16)
+        y = call(layer, c, out=out)
+        worst = max(worst, check(y, c, A8W4_RTOL, f"a8w4 M={t}"))
+        if mode == "ar" and not identical_across_ranks(y):
+            raise CaseFailure(f"a8w4 ar M={t}: output differs across ranks")
+    if mode == "ag_rs":
+        layer.engine.tn_local = False
+        layer.prepare([m_lo], tail=True, tail_bf16=True)
+        worst = max(
+            worst,
+            _bigm_graph_replay(
+                layer,
+                shape,
+                wt,
+                ctx,
+                mode,
+                m_lo * ctx.world,
+                tail=True,
+                bf16=True,
+                tn_local=False,
+                a16_ref=True,
+                rtol=A8W4_RTOL,
+                replays=6,
+            ),
+        )
+    else:
+        layer.prepare([m_lo], tail=False, tail_bf16=False)
+        worst = max(
+            worst,
+            _bigm_graph_replay(
+                layer,
+                shape,
+                wt,
+                ctx,
+                mode,
+                m_lo * ctx.world,
+                a16_ref=True,
+                rtol=A8W4_RTOL,
+                replays=6,
+            ),
+        )
+    layer.close()
+
+    # MXFP8 shared expert + A8W4 routed experts on BigM.
+    sh = build_shared(shape, wt, ctx, SEED)
+    layer_sh = new_layer(
+        shape,
+        wt,
+        ctx,
+        mode,
+        max_loc,
+        "fp8",
+        act_dtype="fp8",
+        shared=sh,
+        bigm_min_tokens=bmin,
+    )
+    c_sh = make_case(
+        shape,
+        wt,
+        ctx,
+        mode,
+        m_lo * ctx.world,
+        "shared",
+        SEED + 99,
+        a16=True,
+        shared=sh,
+    )
+    y_sh = call(layer_sh, c_sh)
+    worst = max(worst, check(y_sh, c_sh, A8W4_RTOL, f"a8w4 sh8 M={m_lo * ctx.world}"))
+    layer_sh.close()
+    return worst
+
+
 def case_shared(shape, wt, ctx, S, mode):
     """The MXFP8 shared expert (the last one; the routed ones MXFP4): small-M up to 256
     tokens, the LB schedule above, then the big-M kernel; no fused tail on the small
@@ -1138,8 +1444,10 @@ def _rank_max(v: float) -> float:
     return float(t.item())
 
 
-def _layer(model: str, mode: str, comm_dtype: str, ar_gather: str):
-    key = (model, mode, comm_dtype, ar_gather)
+def _layer(
+    model: str, mode: str, comm_dtype: str, ar_gather: str, act_dtype: str = "fp4"
+):
+    key = (model, mode, comm_dtype, ar_gather, act_dtype)
     if key not in S.layers:
         S.layers[key] = new_layer(
             MODELS[model],
@@ -1149,6 +1457,7 @@ def _layer(model: str, mode: str, comm_dtype: str, ar_gather: str):
             max_local(mode, MODELS[model], S.weights[model]),
             comm_dtype,
             ar_gather,
+            act_dtype=act_dtype,
         )
     return S.layers[key]
 
@@ -1194,7 +1503,9 @@ def _work(shape, wt, c: Case, tokens: int) -> tuple[int, int]:
 
 
 @benchmark()
-def test_mega_moe_tp(model: str, mode: str, tokens: int, route: str, seed: int):
+def test_mega_moe_tp(
+    model: str, mode: str, tokens: int, route: str, seed: int, act_dtype: str = "fp4"
+):
     """MegaMoE TP vs the torch reference (not timed): rel_l2 gate, checkAllclose err,
     CUDA-graph latency and roofline numbers per candidate."""
     ctx, shape, wt = S.ctx, MODELS[model], S.weights[model]
@@ -1202,7 +1513,16 @@ def test_mega_moe_tp(model: str, mode: str, tokens: int, route: str, seed: int):
         raise CaseSkip(
             f"{mode}: up to {max_local(mode, shape, wt)} local tokens (no big-M path)"
         )
-    c = make_case(shape, wt, ctx, mode, tokens, route, SEED + 1000 * seed + tokens)
+    c = make_case(
+        shape,
+        wt,
+        ctx,
+        mode,
+        tokens,
+        route,
+        SEED + 1000 * seed + tokens,
+        a16=(act_dtype == "fp8"),
+    )
     # name -> (comm_dtype, ar_gather)
     candidates = {
         "megamoe_tp": ("fp8", "bf16"),
@@ -1214,8 +1534,9 @@ def test_mega_moe_tp(model: str, mode: str, tokens: int, route: str, seed: int):
         candidates["megamoe_tp bf16comm ag8"] = ("bf16", "fp8")
     flops, nbytes = _work(shape, wt, c, tokens)
     ret = {"gfx": get_gfx_runtime()}
+    gate = A8W4_RTOL if act_dtype == "fp8" else RTOL
     for name, (comm, agather) in candidates.items():
-        layer = _layer(model, mode, comm, agather)
+        layer = _layer(model, mode, comm, agather, act_dtype)
         out = torch.empty_like(c.ref, dtype=dtypes.bf16)
         y = call(layer, c, out=out).clone()
         e = rel_l2(y, c.ref)
@@ -1230,8 +1551,8 @@ def test_mega_moe_tp(model: str, mode: str, tokens: int, route: str, seed: int):
                 printLog=ctx.rank == 0,
             )
         )
-        if not e <= RTOL:
-            raise CaseFailure(f"{name}: rel_l2={e:.4f} > {RTOL}")
+        if not e <= gate:
+            raise CaseFailure(f"{name}: rel_l2={e:.4f} > {gate}")
         if mode == "ar" and not identical_across_ranks(y):
             raise CaseFailure(f"{name}: all-reduce output differs across ranks")
         us = _graph_us(layer, c, out)
@@ -1256,6 +1577,8 @@ CASES = {
     "big-M": case_bigm,
     "big-M bf16 comm": lambda *a: case_bigm(*a, comm="bf16"),
     "big-M int8 comm": lambda *a: case_bigm(*a, comm="int8"),
+    "big-M graph": case_bigm_graph,
+    "big-M a8w4": case_bigm_a8w4,
     "MXFP8 shared expert": case_shared,
     "a16w4 / auto": case_a16,
     "bf16 comm few tokens": case_bf16comm,
@@ -1435,6 +1758,13 @@ def main() -> int:
         help="Input / routing seeds.\n    e.g.: --seeds 0",
     )
     parser.add_argument(
+        "--act-dtype",
+        nargs="*",
+        default=["fp4"],
+        choices=["fp4", "fp8"],
+        help="Activation precision.\n    e.g.: --act-dtype fp4 fp8",
+    )
+    parser.add_argument(
         "--cases",
         nargs="*",
         default=[*CASES, *MODEL_CASES],
@@ -1455,12 +1785,15 @@ def main() -> int:
     rows = {"accuracy + perf": [], "feature cases": [], "SpRsNorm": []}
     for model in args.models:
         S.weights = {model: build_weights(MODELS[model], ctx, SEED)}
-        for mode, tokens, route, seed in itertools.product(
-            args.modes, args.tokens, args.routes, args.seeds
+        for mode, act_dtype, tokens, route, seed in itertools.product(
+            args.modes, args.act_dtype, args.tokens, args.routes, args.seeds
         ):
             rows["accuracy + perf"].append(
-                _run(test_mega_moe_tp, model, mode, tokens, route, seed)
+                _run(test_mega_moe_tp, model, mode, tokens, route, seed, act_dtype)
             )
+        for layer in S.layers.values():
+            layer.close()
+        S.layers = {}
         for mode, case in itertools.product(args.modes, CASES):
             if case in args.cases:
                 rows["feature cases"].append(

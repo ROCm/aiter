@@ -5,24 +5,55 @@ mega_moe_tp_kernel.py): MegaMoeTPBigM (the SDMA queues and hipIpc arena, buffers
 plans, launches), the bf16 row gather of the fused tail.
 """
 
-import ctypes
+import functools
 import inspect
 import os
 import time
 
+import flydsl.compiler as flyc
+import flydsl.expr as fx
 import torch
 import torch.distributed as dist
+from flydsl.expr import gpu, range_constexpr, rocdl
 from flydsl.utils import env as fenv
 
 from aiter.jit.core import AITER_CONFIGS
 
 from ....communication import SdmaComm, compile_signal_read
-from ..tensor_shim import _preload_compiled, _run_compiled
-from .common import device_key, nearest, tuned_rows
+from ..communication_ops_utils import fence_acquire, fence_release
+from ..tensor_shim import (
+    _preload_compiled,
+    _run_compiled,
+    buf_copy_load,
+    buf_copy_store,
+    ptr_buf_tensor,
+)
+from .common import (
+    AUX_SYS,
+    MAX_TP,
+    alive,
+    before,
+    device_key,
+    g_add_agent,
+    g_ld_sys,
+    g_st_sys,
+    i32,
+    nearest,
+    now,
+    tuned_rows,
+    uni64,
+    wait_vm,
+)
 from .gemm import bigm_lds
 from .mega_moe_tp import LDS_LIMIT
 from .mega_moe_tp_config import (
     BIGM_CTRL_INTS,
+    BIGM_CTRL_TOTAL,
+    C_BIGM_GR_ENT,
+    C_BIGM_GR_EPB,
+    C_BIGM_GR_EXT,
+    C_BIGM_GR_GO,
+    C_BIGM_GR_RDY,
     C_ERR,
     CMAX,
     NQ,
@@ -41,43 +72,7 @@ def _bigm_cached(launch, args):
     """Collective-free: compile launch(*args) without dispatching a kernel. FlyDSL's disk cache
     (keyed on the traced IR and the linked SDMA bitcode) makes this a load in a warm process.
     """
-    _preload_compiled(launch, *args)
-
-
-_HIP = None
-
-
-def _hip():
-    """the HIP runtime torch uses (ctypes): stream write / wait value"""
-    global _HIP
-    if _HIP is None:
-        torch.cuda.init()
-        with open("/proc/self/maps") as maps:
-            path = next(l.split()[-1] for l in maps if "libamdhip64" in l)
-        lib = ctypes.CDLL(path)
-        lib.hipStreamWriteValue32.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.c_uint,
-        ]
-        lib.hipStreamWaitValue32.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.c_uint,
-            ctypes.c_uint32,
-        ]
-        lib.hipStreamWriteValue32.restype = lib.hipStreamWaitValue32.restype = (
-            ctypes.c_int
-        )
-        _HIP = lib
-    return _HIP
-
-
-def _hip_check(err):
-    if err != 0:
-        raise RuntimeError(f"MegaMoeTP big-M: HIP stream value op failed ({err})")
+    return _preload_compiled(launch, *args)
 
 
 def _kcopy(dst, src):
@@ -88,16 +83,146 @@ def _kcopy(dst, src):
     torch.mul(src, 1, out=dst)
 
 
-class _CudaBuf:
-    """__cuda_array_interface__ of raw device bytes (a peer's arena as mapped here)."""
+@functools.cache
+def _compile_gather_rows_kernel(H: int, tp: int, nb: int, dev: int):
+    """Graph-capturable collective bf16 row gather over hipIpc-mapped arena buffers."""
+    NT = 256
+    HV = H // 8
 
-    def __init__(self, ptr, nbytes):
-        self.__cuda_array_interface__ = {
-            "shape": (nbytes,),
-            "typestr": "|u1",
-            "data": (ptr, False),
-            "version": 3,
-        }
+    @flyc.kernel(
+        name=f"bigm_gather_rows_h{H}_tp{tp}_nb{nb}", known_block_size=[NT, 1, 1]
+    )
+    def kernel(
+        pbases: fx.Int64,
+        brows_off: fx.Int64,
+        bflag_off: fx.Int64,
+        src: fx.Int64,
+        ctrl: fx.Int64,
+        rank: fx.Int32,
+        m: fx.Int32,
+    ):
+        tid = fx.Int32(gpu.thread_id("x"))
+        bid = fx.Int32(gpu.block_id("x"))
+
+        def ca(idx):
+            return ctrl + fx.Int64(idx * i32(4))
+
+        ep = g_ld_sys(ca(i32(C_BIGM_GR_EPB) + bid)) + i32(1)
+        bases_buf = ptr_buf_tensor(pbases, elem=fx.Int64, n=tp)
+        peer_bases = [uni64(bases_buf[i32(p)]) for p in range(tp)]
+
+        def poll_flag(addr, target):
+            cur = g_ld_sys(addr)
+            t0 = now()
+            while before(cur, target) & alive(t0):
+                rocdl.s_sleep(2)
+                cur = g_ld_sys(addr)
+            return cur
+
+        own_base = peer_bases[0]
+        for p in range_constexpr(1, MAX_TP):
+            if i32(p) < i32(tp):
+                own_base = (rank == i32(p)).select(peer_bases[p], own_base)
+
+        # Entry barrier: ensure every peer entered epoch ep before overwriting brows.
+        if tid == i32(0):
+            if g_add_agent(ca(i32(C_BIGM_GR_ENT)), i32(1)) == i32(nb - 1):
+                g_st_sys(ca(i32(C_BIGM_GR_ENT)), i32(0))
+                for p in range_constexpr(tp):
+                    if i32(p) != rank:
+                        g_st_sys(
+                            peer_bases[p] + bflag_off + fx.Int64(rank * i32(64)),
+                            ep,
+                        )
+                bad = i32(0)
+                for p in range_constexpr(tp):
+                    if i32(p) != rank:
+                        cur = poll_flag(
+                            own_base + bflag_off + fx.Int64(i32(p * 64)), ep
+                        )
+                        bad = bad | before(cur, ep).select(i32(1), i32(0))
+                if bad != i32(0):
+                    g_st_sys(ca(i32(C_ERR)), i32(1))
+                g_st_sys(ca(i32(C_BIGM_GR_GO)), ep)
+            else:
+                poll_flag(ca(i32(C_BIGM_GR_GO)), ep)
+        gpu.barrier()
+
+        total_vecs = m * i32(HV)
+        src_buf = ptr_buf_tensor(
+            src,
+            elem=fx.Int32,
+            unit_elems=4,
+            num_records_bytes=fx.Int64(total_vecs) * fx.Int64(16),
+        )
+        dst_bytes = fx.Int64(m) * fx.Int64(tp) * fx.Int64(HV) * fx.Int64(16)
+        dst_bufs = [
+            ptr_buf_tensor(
+                peer_bases[p] + brows_off,
+                elem=fx.Int32,
+                unit_elems=4,
+                num_records_bytes=dst_bytes,
+            )
+            for p in range(tp)
+        ]
+        dst_base = rank * total_vecs
+        for q_ in range(bid * i32(NT) + tid, total_vecs, i32(nb * NT)):
+            q = i32(q_)
+            v = buf_copy_load(src_buf, q, elem=fx.Int32, unit_elems=4)
+            for p in range_constexpr(tp):
+                buf_copy_store(
+                    dst_bufs[p],
+                    dst_base + q,
+                    v,
+                    elem=fx.Int32,
+                    unit_elems=4,
+                    cache_modifier=AUX_SYS,
+                )
+        wait_vm(0)
+        gpu.barrier()
+
+        # Exit barrier: ensure this rank's stores are visible and all peers' rows landed.
+        if tid == i32(0):
+            if g_add_agent(ca(i32(C_BIGM_GR_EXT)), i32(1)) == i32(nb - 1):
+                g_st_sys(ca(i32(C_BIGM_GR_EXT)), i32(0))
+                fence_release(fx.rocdl.SyncScope.OneAs)
+                data_off = bflag_off + fx.Int64(i32(tp * 64))
+                for p in range_constexpr(tp):
+                    if i32(p) != rank:
+                        g_st_sys(
+                            peer_bases[p] + data_off + fx.Int64(rank * i32(64)),
+                            ep,
+                        )
+                bad = i32(0)
+                for p in range_constexpr(tp):
+                    if i32(p) != rank:
+                        cur = poll_flag(own_base + data_off + fx.Int64(i32(p * 64)), ep)
+                        bad = bad | before(cur, ep).select(i32(1), i32(0))
+                if bad != i32(0):
+                    g_st_sys(ca(i32(C_ERR)), i32(1))
+                g_st_sys(ca(i32(C_BIGM_GR_RDY)), ep)
+            else:
+                poll_flag(ca(i32(C_BIGM_GR_RDY)), ep)
+            g_st_sys(ca(i32(C_BIGM_GR_EPB) + bid), ep)
+        gpu.barrier()
+        fence_acquire(fx.rocdl.SyncScope.OneAs)
+
+    @flyc.jit
+    def launch(
+        pbases: fx.Int64,
+        brows_off: fx.Int64,
+        bflag_off: fx.Int64,
+        src: fx.Int64,
+        ctrl: fx.Int64,
+        rank: fx.Int32,
+        m: fx.Int32,
+        stream: fx.Stream,
+    ):
+        kernel(pbases, brows_off, bflag_off, src, ctrl, rank, m).launch(
+            grid=(nb, 1, 1), block=(NT, 1, 1), stream=stream
+        )
+
+    return launch
 
 
 class MegaMoeTPBigM:
@@ -132,11 +257,13 @@ class MegaMoeTPBigM:
         ygather=False,
         situ=(1.0, 1.0),
         shared=None,
+        a8=False,
     ):
         """shared: the shared expert's (index experts) MXFP8 (w1, w1_scale, w2, w2_scale)
         (mega_moe_tp.shuffle_weight_mega_fp8 + e8m0_shuffle); w1 / w2 then the routed ones
-        only (experts)"""
+        only (experts). a8: activations and intermediate as MXFP8."""
         self.sh8 = shared is not None
+        self.a8 = bool(a8)
         self.H, self.I, self.E, self.K = hidden, inter, experts, topk
         self.K1, self.NE = topk + 1, experts + 1
         self.tp = dist.get_world_size(group)
@@ -164,13 +291,17 @@ class MegaMoeTPBigM:
         # the E (reduce-scatter) rows: int8 + scales, or bf16 (AITER_BIGM_EB, comm_dtype bf16)
         RB = 2 * H if dict(self.opts).get("AITER_BIGM_EB") == "1" else i8_row_bytes(H)
         # the kernel's 32-bit offsets into these regions (the route rows: per chunk, _chunks)
-        for what, n in (("E rows", T * RB), ("y gather rows", T * H * 2)):
+        for what, n in (
+            ("X rows", T * (H if self.a8 else H // 2)),
+            ("E rows", T * RB),
+            ("y gather rows", T * H * 2),
+        ):
             if n >= 1 << 31:
                 raise ValueError(
                     f"MegaMoeTP big-M: {what} of {T} tokens exceed 32-bit offsets"
                 )
         sizes = {
-            "xq": T * H // 2,
+            "xq": T * (H if self.a8 else H // 2),
             "xs": T * H // 32,
             "ids": T * K1 * 4,
             "tw": T * K1 * 4,
@@ -193,25 +324,32 @@ class MegaMoeTPBigM:
             if self.yg8
             else None
         )
+        self._ygb = (
+            torch.empty((T, H), dtype=torch.bfloat16, device=sd.device)
+            if self.ydc
+            else None
+        )
         for r_ in self.REGIONS:
             sd.reserve(r_, sizes[r_])
         # gather_rows: every rank's bf16 tail rows (not a kernel region)
-        sd.reserve("brows", 2 * T * H * 2)  # two buffers in turn
-        sd.reserve("bflag", tp * 64)  # per-rank epoch flags (gather_rows)
+        sd.reserve("brows", 2 * T * H * 2)
+        sd.reserve(
+            "bflag", 2 * tp * 64
+        )  # per-rank entry + data epoch flags (gather_rows)
         sd.commit()
-        # the signal-base buffer each launch reads (the other: the next launch's, from GW)
-        self._cpar = 0
-        self._cons = tuple(int(c.data_ptr()) for c in sd.consumed)
-        if self._cons[0] % (2 * tp * NQ * 4) or self._cons[1] != self._cons[0] ^ (
-            tp * NQ * 4
-        ):
-            raise RuntimeError(f"MegaMoeTP big-M: misaligned signal bases {self._cons}")
         dev = self.device = sd.device
         self.offs = torch.tensor(
             [sd.offset(r_) for r_ in self.REGIONS], dtype=torch.int64, device=dev
         )
+        self._brows_off = sd.offset("brows")
+        self._bflag_off = sd.offset("bflag")
         m = T // tp
         bf = torch.bfloat16
+        self._brows_out = (
+            sd.storage[self._brows_off : self._brows_off + T * H * 2]
+            .view(bf)
+            .view(T, H)
+        )
         self.normed = torch.empty((m, H), dtype=bf, device=dev)
         self.resout = torch.empty((m, H), dtype=bf, device=dev)
         self.ybuf = torch.empty((m, H), dtype=bf, device=dev)
@@ -219,13 +357,16 @@ class MegaMoeTPBigM:
         self.routes = torch.empty(T * K1 * H, dtype=bf, device=dev)
         self.lrix = torch.empty(T * K1, dtype=torch.int32, device=dev)
         self.lwt = torch.empty(T * K1, dtype=torch.float32, device=dev)
+        self.cu = torch.cuda.get_device_properties(dev).multi_processor_count
+        self._gr_nb = min(self.cu, 64)
+        self.rg, self.nab = self._nab()
         # unit slots of every chunk ([C][8][ucap of the batch]); _chunks grows it if a plan
         # needs more
-        self.uslots = 2 * (-(-tp * m * K1 // UNIT_ROWS) // 8) + CMAX * (
+        self.uslots = 2 * (-(-tp * m * K1 // self.rg) // 8) + CMAX * (
             -(-self.NE // 8) + UQ + 2
         )
         self.utab = torch.zeros(8 * self.uslots * 4, dtype=torch.int32, device=dev)
-        self.ctrl = torch.zeros(BIGM_CTRL_INTS + 32, dtype=torch.int32, device=dev)
+        self.ctrl = torch.zeros(BIGM_CTRL_TOTAL, dtype=torch.int32, device=dev)
         self.chunks_t = {}
         # moe()'s padding buffers (m not a multiple of PAD), the largest padded size
         self._pads = (
@@ -238,22 +379,20 @@ class MegaMoeTPBigM:
         )
         self._pad_dirty = 0  # rows below may hold an earlier call's tokens / routes
         self._ready = set()
-        self._brows_peer = None  # gather_rows' state (set up on its first call)
-        self.cu = torch.cuda.get_device_properties(dev).multi_processor_count
-        self.nab = self._nab()
 
     def _nab(self):
-        """the A ring depth (dividing the GEMM1 chunk count) whose LDS (+ the kernel's
-        persistent scratch, < 2 KiB; the plan scratch may reuse the unit's) fits a CU: 4,
-        else the deepest (below 4 nothing is in flight at the chunk wait: H 3584 -> 7)
+        """the unit row count and A ring depth (dividing the GEMM1 chunk count) whose LDS
+        (+ the kernel's persistent scratch, < 2 KiB; the plan scratch may reuse the unit's)
+        fits a CU: 4, else the deepest (below 4 nothing is in flight at the chunk wait)
         """
-        kch = self.H // 256
-        for n in (4, 7, 6, 5, 3, 2):
-            if (
-                kch % n == 0
-                and bigm_lds(UNIT_ROWS, n, self.I)["BYTES"] + 2048 <= LDS_LIMIT
-            ):
-                return n
+        kch = self.H // (128 if self.a8 else 256)
+        for rg in (UNIT_ROWS, UNIT_ROWS // 2):
+            for n in (4, 7, 6, 5, 3, 2):
+                if (
+                    kch % n == 0
+                    and bigm_lds(rg, n, self.I, a8=self.a8)["BYTES"] + 2048 <= LDS_LIMIT
+                ):
+                    return rg, n
         raise ValueError(
             f"MegaMoeTP big-M: no A ring depth fits hidden {self.H} / inter {self.I}"
         )
@@ -261,15 +400,8 @@ class MegaMoeTPBigM:
     def gather_rows(self, rows, local=False):
         """Collective: every rank's rows [m, H] bf16 -> [tp * m, H] (rank r's at r * m), a
         view of the arena valid until the next call. local: this rank's rows only (placed
-        at rank * m; no peer writes). Each rank writes its rows into every
-        peer's arena (hipIpc mapping; one side stream per peer), then stream-ordered flags:
-        hipStreamWriteValue32 of this call's epoch into every peer's flag slot of this rank,
-        hipStreamWaitValue32 on every peer's slot here. No host sync (the host keeps running
-        ahead of the GPU). Two buffers in turn: a peer's writes of call k + 2 follow its wait
-        for this rank's flag of call k + 1, which this stream writes after whatever it ran on
-        call k's rows."""
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("MegaMoeTP big-M: gather_rows is not graph-capturable")
+        at rank * m; no peer writes). Graph-capturable: uses device-resident monotonic
+        epoch barriers and direct shader stores over hipIpc-mapped buffers."""
         m, H = rows.shape
         T = m * self.tp
         if T > self.Tmax or rows.dtype != torch.bfloat16 or H != self.H:
@@ -277,75 +409,50 @@ class MegaMoeTPBigM:
                 f"MegaMoeTP big-M: gather_rows needs bf16 [m, {self.H}] rows, m * tp <= "
                 f"{self.Tmax}; got {rows.dtype} {tuple(rows.shape)}"
             )
-        stream = torch.cuda.current_stream()
-        if self._brows_peer is None:
-            off, half = self.sd.offset("brows"), self.Tmax * H * 2
-            bases = self.sd.arena.base_ptrs
-            self._brows_peer = [
-                [
-                    torch.as_tensor(
-                        _CudaBuf(b_ + off + i * half, half), device=self.device
-                    )
-                    .view(torch.bfloat16)
-                    .view(self.Tmax, H)
-                    for b_ in bases
-                ]
-                for i in range(2)
-            ]
-            foff = self.sd.offset("bflag")
-            # flag slot of rank r (64 B apart) in rank p's arena, as mapped here
-            self._bflag = [[b_ + foff + r * 64 for r in range(self.tp)] for b_ in bases]
-            self.sd.view("bflag", (self.tp * 16,), torch.int32).zero_()
-            self._brows_streams = [
-                torch.cuda.Stream(self.device) for _ in range(self.tp)
-            ]
-            self._bepoch = 0
-            torch.cuda.synchronize(self.device)
-            dist.barrier(group=self.sd.group)
-        self._bepoch += 1
-        ep = self._bepoch & 0x7FFFFFFF
-        dst = self._brows_peer[self._bepoch & 1]
+        if m == 0:
+            return self._brows_out[:0]
         src = rows.contiguous()
-        lo, hi = self.rank * m, (self.rank + 1) * m
         if local:
-            _kcopy(dst[self.rank][lo:hi], src)
-            return dst[self.rank][:T]
-        ev = torch.cuda.Event()
-        ev.record(stream)
-        for p in range(self.tp):
-            if p == self.rank:
-                continue
-            s_ = self._brows_streams[p]
-            s_.wait_event(ev)
-            with torch.cuda.stream(s_):
-                _kcopy(dst[p][lo:hi], src)
-            src.record_stream(s_)
-        _kcopy(dst[self.rank][lo:hi], src)
-        hip, sh = _hip(), stream.cuda_stream
-        for p in range(self.tp):
-            if p != self.rank:
-                stream.wait_stream(self._brows_streams[p])
-        for p in range(self.tp):  # this rank's rows landed in p's arena
-            if p != self.rank:
-                _hip_check(
-                    hip.hipStreamWriteValue32(sh, self._bflag[p][self.rank], ep, 0)
+            lo, hi = self.rank * m, (self.rank + 1) * m
+            _kcopy(self._brows_out[lo:hi], src)
+            return self._brows_out[:T]
+        dev = (
+            torch.cuda.current_device()
+            if self.device.index is None
+            else self.device.index
+        )
+        launch = _compile_gather_rows_kernel(self.H, self.tp, self._gr_nb, dev)
+        args = (
+            self.sd.bases.data_ptr(),
+            self._brows_off,
+            self._bflag_off,
+            src.data_ptr(),
+            self.ctrl.data_ptr(),
+            self.rank,
+            m,
+            torch.cuda.current_stream(),
+        )
+        if launch not in self._ready or getattr(launch, "_cf", None) is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "MegaMoeTP big-M: gather_rows not prepared before CUDA graph "
+                    "capture; call prepare(local_tokens, tail_bf16=True) (or run it "
+                    "eagerly) first"
                 )
-        for p in range(self.tp):  # every peer's rows landed here
-            if p != self.rank:
-                _hip_check(
-                    hip.hipStreamWaitValue32(
-                        sh, self._bflag[self.rank][p], ep, 0, 0x7FFFFFFF
-                    )
-                )
-        return dst[self.rank][:T]
+            if launch not in self._ready:
+                _bigm_cached(launch, args)
+                torch.cuda.synchronize(self.device)
+                dist.barrier(group=self.sd.group)
+                self._ready.add(launch)
+        _run_compiled(launch, *args)
+        return self._brows_out[:T]
 
     def poll_errors(self) -> int:
         """Nonzero if a wait on a peer inside the kernel gave up since the last clear."""
         return int(self.ctrl[C_ERR].item())
 
     def clear_errors(self) -> None:
-        # (the watchdog word only: the words after it persist across launches, e.g. the
-        # YDS launch number at C_ERR + 20 -- every rank's must stay in step)
+        # (the watchdog word only: persistent epoch words after it stay untouched)
         self.ctrl[C_ERR].zero_()
 
     def error_flag(self):
@@ -367,11 +474,13 @@ class MegaMoeTPBigM:
             got.data_ptr(),
             torch.cuda.current_stream(),
         )
-        self.sd.consumed[self._cpar].copy_(got)
+        self.sd.consumed[0].copy_(got)
+        self.sd.consumed[1].copy_(got)
         self.ctrl.zero_()
-        # (ctrl holds the YDS launch count too: it restarts, so the y gather's flags of the
-        # earlier launches -- the "qs" region, compared with that count -- must go as well)
+        # (ctrl holds the persistent epoch counts too: they restart, so qs and bflag flags
+        # from earlier launches must go as well)
         self.sd.view("qs", (self.Tmax,), torch.int32).zero_()
+        self.sd.view("bflag", (self.tp * 32,), torch.int32).zero_()
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.sd.group)
 
@@ -466,6 +575,11 @@ class MegaMoeTPBigM:
         sizes = tuple(self._split(m))
         c = self.chunks_t.get(T)
         if c is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "MegaMoeTP big-M: batch size not prepared before CUDA graph "
+                    "capture; call prepare(local_tokens) (or run it eagerly) first"
+                )
             # the kernel's 32-bit (unsigned buffer) offsets of a chunk's route rows (rows * H
             # bf16; R8: the scales' offset is halved signed: 2 GiB)
             lim = 1 << (
@@ -504,23 +618,36 @@ class MegaMoeTPBigM:
         )
         self.wsh = tuple(t.view(torch.uint8) for t in shared) if self.sh8 else None
 
+    def prepare_chunks(self, local_tokens):
+        """Pre-populate chunk metadata and size utab outside CUDA graph capture."""
+        for m in local_tokens:
+            mp = -(-int(m) // PAD) * PAD
+            if 0 < mp * self.tp <= self.Tmax:
+                self._chunks(mp * self.tp)
+
     def _ucap(self, T):
         return unit_cap(
             self.tp,
             max(self._split(T // self.tp)),
             self.K1,
             self.NE,
-            UNIT_ROWS,
+            self.rg,
         )
 
     def _run(self, launch, args):
-        if launch not in self._ready:
-            # compile (or load) on every rank first: the kernel's waits on peers have a 2 s
-            # watchdog, a launch must not start while a peer is still compiling
-            _bigm_cached(launch, args)
-            torch.cuda.synchronize()
-            dist.barrier(group=self.sd.group)
-            self._ready.add(launch)
+        if launch not in self._ready or getattr(launch, "_cf", None) is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "MegaMoeTP big-M: kernel not prepared before CUDA graph capture; "
+                    "call prepare(local_tokens) (or run it eagerly) first"
+                )
+            if launch not in self._ready:
+                # compile (or load) on every rank first: the kernel's waits on peers have a 2 s
+                # watchdog, a launch must not start while a peer is still compiling
+                _bigm_cached(launch, args)
+                torch.cuda.synchronize()
+                dist.barrier(group=self.sd.group)
+                self._ready.add(launch)
         _run_compiled(launch, *args)
 
     def moe(
@@ -589,12 +716,21 @@ class MegaMoeTPBigM:
         # rows m.. of x / tw / ids / res must be zero / no route; rows below _pad_dirty may hold
         # an earlier call's tokens
         xp, twp, idp, rp, qc, qsc = self._pads
-        hi_ = min(self._pad_dirty, mp)
-        if hi_ > m:  # rows m .. mp of this call: clear what an earlier call left there
-            xp[m:hi_].zero_()
-            twp[m:hi_].zero_()
-            idp[m:hi_].fill_(-1)
-            rp[m:hi_].zero_()
+        if torch.cuda.is_current_stream_capturing():
+            xp[m:mp].zero_()
+            twp[m:mp].zero_()
+            idp[m:mp].fill_(-1)
+            if tail is not None:
+                rp[m:mp].zero_()
+        else:
+            hi_ = min(self._pad_dirty, mp)
+            if (
+                hi_ > m
+            ):  # rows m .. mp of this call: clear what an earlier call left there
+                xp[m:hi_].zero_()
+                twp[m:hi_].zero_()
+                idp[m:hi_].fill_(-1)
+                rp[m:hi_].zero_()
         # dirty from now on: this call's rows (< m), plus an earlier call's beyond mp
         self._pad_dirty = self._pad_dirty if self._pad_dirty > mp else m
         xp, twp, idp, rp = xp[:mp], twp[:mp], idp[:mp], rp[:mp]
@@ -659,6 +795,8 @@ class MegaMoeTPBigM:
             situ_linear_beta=self.situ[1],
             xl=xl,
             sh8=self.sh8,
+            a8=self.a8,
+            rg=self.rg,
         )
 
     def io_rows_per_kernel(self, lo, hi):
@@ -727,7 +865,7 @@ class MegaMoeTPBigM:
                 self.sd.base,
                 self.sd.bases.data_ptr(),
                 self.sd.dev_comm.ptr,
-                self._cons[self._cpar],
+                self.sd.consumed.data_ptr(),
                 self.offs.data_ptr(),
                 x.data_ptr(),
                 topk_ids.data_ptr(),
@@ -755,7 +893,6 @@ class MegaMoeTPBigM:
                 torch.cuda.current_stream(),
             ),
         )
-        self._cpar ^= 1  # (the next launch reads what this one's GW wrote)
         if gather:
             if self.yg8 or ydc:
                 return y
