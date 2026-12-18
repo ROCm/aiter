@@ -1385,6 +1385,67 @@ def test_triton_unified_attn(
         )
 
 
+@pytest.mark.parametrize("num_segments", [None, 4])
+def test_triton_unified_attn_window_masked_row(num_segments, monkeypatch):
+    _check_masked_initial_tiles(num_segments, monkeypatch, use_qq_bias=False)
+
+
+@pytest.mark.parametrize("num_segments", [None, 4])
+def test_triton_unified_attn_global_qq_bias_masked_row(num_segments, monkeypatch):
+    _check_masked_initial_tiles(num_segments, monkeypatch, use_qq_bias=True)
+
+
+@torch.inference_mode()
+def _check_masked_initial_tiles(num_segments, monkeypatch, use_qq_bias):
+    """Fully masked initial tiles must not set the max for later logits of -128."""
+    module = sys.modules[unified_attention.__module__]
+    monkeypatch.setattr(
+        module, "use_2d_kernel", lambda params, backend="triton": num_segments is None
+    )
+    if num_segments is not None:
+        monkeypatch.setattr(
+            module, "_split_launch_config", lambda config: (num_segments, 16)
+        )
+    head_size, block_size, seq_len, window = 64, 16, 512, 8
+    num_blocks = triton.cdiv(seq_len, block_size)
+    dtype = torch.bfloat16
+    query = torch.ones(seq_len, 1, head_size, dtype=dtype, device="cuda")
+    key_cache = torch.full(
+        (num_blocks, block_size, 1, head_size), -16.0, dtype=dtype, device="cuda"
+    )
+    value_cache = torch.ones_like(key_cache)
+    output = torch.empty_like(query)
+    qq_bias = None
+    if use_qq_bias:
+        qq_bias = torch.zeros((seq_len, seq_len), dtype=torch.float32, device="cuda")
+        # These rows see only keys 64..119, all in the first of four segments.
+        qq_bias[192:256, :64] = float("-inf")
+        qq_bias[192:256, 120:] = float("-inf")
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=torch.tensor([0, seq_len], dtype=torch.int32, device="cuda"),
+        seqused_k=torch.tensor([seq_len], dtype=torch.int32, device="cuda"),
+        max_seqlen_q=seq_len,
+        max_seqlen_k=seq_len,
+        softmax_scale=head_size**-0.5,
+        causal=True,
+        window_size=(-1, -1) if use_qq_bias else (window - 1, 0),
+        qq_bias=qq_bias,
+        block_table=torch.arange(num_blocks, dtype=torch.int32, device="cuda")[None],
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        backend="triton",
+    )
+    torch.testing.assert_close(
+        output.float(), torch.ones_like(output, dtype=torch.float)
+    )
+
+
 # Query lengths that leave padded rows in the last query block (BLOCK_Q of 2/4/8),
 # on the 3D split-KV path (long KV) and the 2D path (KV <= 512).
 @pytest.mark.parametrize(
