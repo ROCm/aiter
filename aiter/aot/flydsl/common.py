@@ -696,10 +696,12 @@ GEMM_MODULES = ("aiter.aot.flydsl.gemm",)
 PREBUILD_GEMM_ENV = "AITER_FLYDSL_AOT_PREBUILD_GEMM"
 PREBUILD_MOE_ENV = "AITER_FLYDSL_AOT_PREBUILD_MOE"
 PREBUILD_MEGA_MOE_ENV = "AITER_FLYDSL_AOT_PREBUILD_MEGA_MOE"
+PREBUILD_MXFP6_MOE_ENV = "AITER_FLYDSL_AOT_PREBUILD_MXFP6_MOE"
 PREBUILD_ENVS = {
     "aiter.aot.flydsl.gemm": PREBUILD_GEMM_ENV,
     "aiter.aot.flydsl.moe": PREBUILD_MOE_ENV,
     "aiter.aot.flydsl.mega_moe": PREBUILD_MEGA_MOE_ENV,
+    "aiter.aot.flydsl.mxfp6_moe": PREBUILD_MXFP6_MOE_ENV,
 }
 
 
@@ -848,8 +850,9 @@ def _build_host_modules() -> None:
 
 def run_aot(cache_dir: str) -> None:
     """Build the FlyDSL AOT cache a build ships, as ``setup.py`` does: by
-    default nothing; the MegaMoE profiles, MoE tables and ``AOT_MODULES``
-    only with ``AITER_FLYDSL_AOT_PREBUILD_{MEGA_MOE,MOE,GEMM}=1``. Each
+    default nothing; the MegaMoE profiles, MXFP6 MoE tuned rows, MoE tables and
+    ``AOT_MODULES`` only with
+    ``AITER_FLYDSL_AOT_PREBUILD_{MEGA_MOE,MXFP6_MOE,MOE,GEMM}=1``. Each
     replays aiter's runtime, which needs aiter fully imported for the target
     arch, so each arch replays in a process of its own.
 
@@ -864,7 +867,10 @@ def run_aot(cache_dir: str) -> None:
     at once deadlock on its import cycle."""
     prebuild_moe = prebuild_asked(PREBUILD_MOE_ENV)
     prebuild_mega_moe = prebuild_asked(PREBUILD_MEGA_MOE_ENV)
-    stage_count = prebuild_moe + prebuild_mega_moe + len(AOT_MODULES)
+    prebuild_mxfp6_moe = prebuild_asked(PREBUILD_MXFP6_MOE_ENV)
+    stage_count = (
+        prebuild_moe + prebuild_mega_moe + prebuild_mxfp6_moe + len(AOT_MODULES)
+    )
     if os.path.isdir(cache_dir):
         # An earlier build's: aiter uses this directory whenever it exists.
         print(f"[aiter] FlyDSL AOT: removing an earlier build's {cache_dir}")
@@ -873,6 +879,7 @@ def run_aot(cache_dir: str) -> None:
         print(
             "[aiter] FlyDSL AOT: nothing to prebuild (the runtime builds "
             f"kernels at first call; {PREBUILD_MEGA_MOE_ENV}=1, "
+            f"{PREBUILD_MXFP6_MOE_ENV}=1, "
             f"{PREBUILD_MOE_ENV}=1 or {PREBUILD_GEMM_ENV}=1 prebuild them)",
             flush=True,
         )
@@ -883,6 +890,7 @@ def run_aot(cache_dir: str) -> None:
     from .mega_moe import run as run_mega_moe_replay
     from .moe import default_csvs as moe_csvs
     from .moe import run as run_moe_replay
+    from .mxfp6_moe import run as run_mxfp6_moe_replay
     from .replay import default_replay
     from .replay import run as run_replay
 
@@ -902,6 +910,9 @@ def run_aot(cache_dir: str) -> None:
 
     def mega_moe_stage() -> str | None:
         return "FlyDSL MEGA_MOE replay failed" if run_mega_moe_replay() else None
+
+    def mxfp6_moe_stage() -> str | None:
+        return "FlyDSL MXFP6_MOE replay failed" if run_mxfp6_moe_replay() else None
 
     def module_stage(module_name: str, jobs, argv, env) -> str | None:
         failed = run_replay(module_name, jobs, argv, env=env)
@@ -935,6 +946,8 @@ def run_aot(cache_dir: str) -> None:
                 host_modules_built.wait()
                 if prebuild_mega_moe:
                     outcomes.append(pool.submit(mega_moe_stage))
+                if prebuild_mxfp6_moe:
+                    outcomes.append(pool.submit(mxfp6_moe_stage))
                 for module_name in AOT_MODULES:
                     try:
                         replay_args = default_replay(module_name)
