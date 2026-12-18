@@ -56,10 +56,20 @@ def _tile_ok(tag, layout, tile_m, tile_n, tile_k, M, N, K):
     lds += tile_lds_bytes(tile_n, tile_k, b_dtype == "fp4", layout[1] == "t")
     if lds > _LDS_BYTES:
         return False
-    # Launch grid, and C rows behind one buffer descriptor (32-bit offsets).
-    if -(-M // tile_m) > _GRID_X or N // tile_n > _GRID_YZ:
+    # Launch grid (gx is ceil(M / tile_m) in 32-bit arithmetic), and C rows
+    # behind one buffer descriptor (32-bit offsets).
+    if M + tile_m >= 1 << 31 or -(-M // tile_m) > _GRID_X or N // tile_n > _GRID_YZ:
         return False
-    return tile_m * N * 2 < 1 << 31
+    if tile_m * N * 2 >= 1 << 31:
+        return False
+    # A K-major operand's tile is one buffer of its rows: a 32-bit record count.
+    for kmajor, rows, fp4 in (
+        (layout[0] == "n", tile_m, a_dtype == "fp4"),
+        (layout[1] == "t", tile_n, b_dtype == "fp4"),
+    ):
+        if kmajor and rows * (K // 2 if fp4 else K) >= 1 << 32:
+            return False
+    return True
 
 
 def pick_plain_tile(tag, layout, M, N, K):
@@ -101,6 +111,9 @@ def _scale_geom(tag, name, s, rows, kg):
     rs, ks = (int(x) for x in s.stride())
     if rs < 0 or ks < 0:
         raise ValueError(f"[FlyDSL gfx950 {tag} plain] {name} strides {(rs, ks)}")
+    # A size-1 dim's stride is never stepped: zero keeps the offsets small.
+    rs = 0 if rows == 1 else rs
+    ks = 0 if kg == 1 else ks
     nrec = (rows - 1) * rs + (kg - 1) * ks + 1
     if nrec >= 1 << 31:
         raise NotImplementedError(
@@ -108,6 +121,14 @@ def _scale_geom(tag, name, s, rows, kg):
             f"addresses scales below 2 GiB"
         )
     return rs, ks, nrec
+
+
+def _span(t):
+    """[first, last + 1) byte addresses of a strided tensor's elements."""
+    if t.numel() == 0:
+        return t.data_ptr(), t.data_ptr()
+    last = sum((n - 1) * st for n, st in zip(t.shape, t.stride()) if n > 0)
+    return t.data_ptr(), t.data_ptr() + (last + 1) * t.element_size()
 
 
 def run_plain_gemm_gfx950(
@@ -174,6 +195,15 @@ def run_plain_gemm_gfx950(
             f"[FlyDSL gfx950 {tag} plain] a {layout!r} A needs M % "
             f"{32 if a_fp4 else 16} == 0, got M={M}"
         )
+    # 16-byte loads from each operand's base (A and B rows are 16-byte multiples).
+    for name, t in (("A", A), ("B", B)):
+        if t.data_ptr() % 16:
+            raise ValueError(
+                f"[FlyDSL gfx950 {tag} plain] {name} must start 16-byte aligned, at "
+                f"{t.data_ptr():#x}"
+            )
+    if K >= 1 << 31:
+        raise NotImplementedError(f"[FlyDSL gfx950 {tag} plain] K={K} past 32 bits")
     kg = K // 32
     sa_rs, sa_ks, sa_nrec = _scale_geom(tag, "ScaleA", ScaleA, M, kg)
     sb_rs, sb_ks, sb_nrec = _scale_geom(tag, "ScaleB", ScaleB, N, kg)
@@ -211,6 +241,15 @@ def run_plain_gemm_gfx950(
     exe = build_plain_gemm(
         N, K, tile_m, tile_n, tile_k, a_dtype, b_dtype, layout, out_dtype
     )
+    if Out is not None and Out.numel():
+        o0, o1 = _span(Out)
+        for name, t in (("A", A), ("B", B), ("ScaleA", ScaleA), ("ScaleB", ScaleB)):
+            t0, t1 = _span(t)
+            if t0 < o1 and o0 < t1:
+                raise ValueError(
+                    f"[FlyDSL gfx950 {tag} plain] Out overlaps {name}: the kernel "
+                    f"reads {name} while it writes Out"
+                )
     with torch.cuda.device(A.device):
         if Out is None:
             Out = torch.empty((M, N), dtype=dtype, device=A.device)

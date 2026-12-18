@@ -339,6 +339,22 @@ def _plain_kernels():
     return mxscale_plain_kernels
 
 
+def _check_plain_flags(tag, a_scale_preshuffled, splitk):
+    """The flags a plain B (b_preshuffled=False) takes, checked before any shape
+    answer, an empty one included."""
+    if a_scale_preshuffled:
+        # Whether passed or left at its default, a True flag names a
+        # shuffle_scale'd ScaleA, which this path does not read.
+        raise ValueError(
+            f"gfx950 {tag} GEMM: a plain B (b_preshuffled=False) reads a plain "
+            f"[M, K/32] ScaleA: pass a_scale_preshuffled=False"
+        )
+    if splitk not in (None, 1):
+        raise NotImplementedError(
+            f"gfx950 {tag} GEMM: a plain B runs one split, got splitk={splitk}"
+        )
+
+
 def _gemm_mxscale_plain_gfx950(
     tag,
     A,
@@ -355,17 +371,7 @@ def _gemm_mxscale_plain_gfx950(
     """gfx950 with ``b_preshuffled=False``: the FlyDSL GEMM on plain quantized
     operands (A and B in the layout's orientation as a quantizer writes them) and
     plain [M, K/32] / [N, K/32] e8m0 scales, read in place."""
-    if a_scale_preshuffled:
-        # Whether passed or left at its default, a True flag names a
-        # shuffle_scale'd ScaleA, which this path does not read.
-        raise ValueError(
-            f"gfx950 {tag} GEMM: a plain B (b_preshuffled=False) reads a plain "
-            f"[M, K/32] ScaleA: pass a_scale_preshuffled=False"
-        )
-    if splitk not in (None, 1):
-        raise NotImplementedError(
-            f"gfx950 {tag} GEMM: a plain B runs one split, got splitk={splitk}"
-        )
+    _check_plain_flags(tag, a_scale_preshuffled, splitk)
     return _plain_kernels().run_plain_gemm_gfx950(
         tag, A, B, ScaleA, ScaleB, out, layout, kernelName, dtype=dtype
     )
@@ -714,6 +720,8 @@ def _gemm_a8w4_impl(
 ):
     require_gfx1250_asm("gemm_a8w4_mxfp8")
     _check_layout(layout)
+    if not b_preshuffled:
+        _check_plain_flags("a8w4", a_scale_preshuffled, splitk)
     M, K = _logical_mk(A, layout, False)
     N = B.shape[0] if b_preshuffled else _plain_kernels().logical_n(B, layout, True)
     if out is not None:
@@ -979,6 +987,8 @@ def _gemm_a4w8_impl(
     b_preshuffled=True,
 ):
     _check_layout(layout)
+    if not b_preshuffled:
+        _check_plain_flags("a4w8", a_scale_preshuffled, splitk)
     M, K = _logical_mk(A, layout, True)
     N = B.shape[0] if b_preshuffled else _plain_kernels().logical_n(B, layout, False)
     if out is not None:

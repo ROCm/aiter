@@ -507,7 +507,9 @@ def test_gemm_mxscale_plain(m, n, k, combo, layout, scales):
     """The public op on plain quantized operands and scales (b_preshuffled=False),
     read in place by the plain-layout kernel: graded against the fp32 reference
     into a NaN-filled out, and the call without out against it. ``vs prepared nt``
-    says whether the bf16 result equals the prepared nt path's bit for bit."""
+    says whether the bf16 result equals the prepared nt path's bit for bit. The
+    time is a hot-cache average and ``TB/s`` the effective bandwidth over the
+    operand and output bytes."""
     from aiter.ops import gemm_op_a8w4 as op
 
     torch.manual_seed(SEED)
@@ -578,7 +580,11 @@ def test_plain_training_cost(workload, layout, m, n, k, combo):
       before the plain-layout kernel);
     - ``plain``: the same plain operands read in place (b_preshuffled=False).
 
-    Quantization is outside all three. Each is graded against the fp32 reference."""
+    Quantization is outside all three. Each is graded against the fp32 reference.
+    Times are run_perftest's averages over repeated calls of the same closure,
+    so caches are warm (hot-cache times, not a cold first call); ``TB/s`` is the
+    effective bandwidth, the minimum operand + output bytes over that time, not
+    the bytes a conversion path actually moves."""
     from aiter.ops import gemm_op_a8w4 as op
 
     torch.manual_seed(SEED)
@@ -1387,7 +1393,9 @@ def main():
         ]
     )
     aiter.logger.info(
-        "training GEMM cost from quantized operands (markdown):\n%s", _markdown(df)
+        "training GEMM cost from quantized operands, hot-cache times, effective "
+        "bandwidth (markdown):\n%s",
+        _markdown(df),
     )
     qp_cases = [
         (n, k, combo, layout, inputs)

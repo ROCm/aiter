@@ -274,6 +274,12 @@ def build_plain_gemm(
         atom = fx.make_mma_atom(
             fx.rocdl.cdna4.MFMA_Scale(16, 16, 128, _ELEM[a_dtype], _ELEM[b_dtype])
         )
+        # Rows past M (a ragged last tile) read row M - 1's scales: their output
+        # is never stored, and the offsets stay inside the scale's span.
+        a_sc_rows = []
+        for mi in range_constexpr(m_chunks):
+            row = bx_m + mi * 16 + r
+            a_sc_rows.append((row < i32_m).select(row, i32_m - 1))
         lda_units = lda // 16
         ldb_units = ldb // 16
         n_acc = m_chunks * n_chunks
@@ -301,7 +307,7 @@ def build_plain_gemm(
                 c_frags[i].store(Vec(accs[i]))
             for s in range_constexpr(k_steps):
                 sa = [
-                    load_scale(sa_t, sa_rs, sa_ks, bx_m + mi * 16 + r, kt, s)
+                    load_scale(sa_t, sa_rs, sa_ks, a_sc_rows[mi], kt, s)
                     for mi in range_constexpr(m_chunks)
                 ]
                 sb = [
