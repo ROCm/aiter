@@ -278,6 +278,7 @@ def compile_pa_decode_tile(
     wave_pairs: bool = False,
     wave_dims: bool = False,
     causal: bool = True,
+    grid_slots: int | None = None,
 ):
     """Select and cache a PA-decode kernel and launch wrapper.
 
@@ -329,6 +330,11 @@ def compile_pa_decode_tile(
     plan's ``reduce_info``, slot s runs packed task s and zero-fills sequence s
     when it owns no task, and ``pout`` is the output.
     ``work_capacity`` is a positive host integer matching the work plan.
+    ``grid_slots`` (gfx950 tile+reducer plans) is the leading plan slots a
+    context or window bound proves hold every task. When ``gfx950_trims_grid``
+    accepts it, the caller launches that many slots, slot-major, and strides
+    each KV head's partials by them (``query_splits`` and ``split_major`` of
+    the returned dict decide it); otherwise it launches ``work_capacity``.
     Positive ``sliding_window`` includes the query token.
     Plans cover the MTP window union; scores are masked per query row.
     ``causal=False`` lets every query row see the whole context; its window is
@@ -453,6 +459,7 @@ def compile_pa_decode_tile(
         mask_unowned_kv=mask_unowned_kv,
         causal=causal,
         direct_output=direct_output,
+        grid_slots=grid_slots,
     )
     cached = _PA_DECODE_TILE_CACHE.get(schedule.cache_key)
     if cached is not None:
@@ -933,6 +940,8 @@ def compile_pa_decode_tile(
     compiled = {
         "launch": pa_decode_tile_launch,
         "kernel": pa_decode_tile_kernel,
+        "query_splits": traits.query_splits,
+        "split_major": traits.SPLIT_MAJOR,
     }
     return _PA_DECODE_TILE_CACHE.setdefault(traits.cache_key, compiled)
 

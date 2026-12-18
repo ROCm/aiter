@@ -23,6 +23,7 @@ from aiter.utility import dtypes
 
 from .kernels.pa_decode.traits import (
     d256_page64_pipe,
+    gfx950_trims_grid,
     nhd_max_query_length,
     nvfp4_kv,
     require_nhd_pipe,
@@ -1008,7 +1009,9 @@ def pa_decode(
     Refresh ``work_plan`` on the current stream after changing lengths. Its
     max_partitions is bounded by device CUs. Match sliding_window and, for
     windowed plans, query_length. Scratch is [KV heads, capacity, query rows
-    (, D)], with query rows = query_length * query_group_size.
+    (, D)], with query rows = query_length * query_group_size. A gfx950 call
+    bounded by ``max_context_length`` or a window may pack its partials into
+    the leading KV heads x launched slots rows of it.
 
     ``max_context_length`` selects the scheduling bound, rounded up to
     whole pages as in tuning. This keeps the selected specialization independent
@@ -1665,6 +1668,21 @@ def pa_decode(
     )
     one_partition_output = direct_output and num_partitions == 1
     num_compute_units = torch.cuda.get_device_properties(dev).multi_processor_count
+    # A gfx950 call bounded by max_context_length or a window gives each
+    # sequence at most max_partitions tasks, packed from slot 0, so it can
+    # launch just those slots (in whole XCD rounds) and keep later heads and
+    # query splits from queuing behind empty ones. The reducer then strides
+    # each KV head's partials by the launched slots.
+    trim_slots = None
+    if (
+        arch == "gfx950"
+        and not direct_output
+        and (max_context_length is not None or sliding_window > 0)
+    ):
+        xcds = max(1, get_num_xcds())
+        trim_slots = min(
+            work_plan.capacity, -(-num_seqs * max_partitions // xcds) * xcds
+        )
     # Other gfx1250 plans merge each sequence's tasks, at most P of them, in a
     # cluster of P CTAs. Its idle CTAs wait at the cluster barrier, so the grid
     # stays within the plan's or the default two-per-CU budget. gfx1250 keeps
@@ -1835,6 +1853,7 @@ def pa_decode(
             cluster_seqs=cluster_seqs,
             cluster_steps=cluster_steps,
             cluster_runs=cluster_runs,
+            grid_slots=trim_slots,
             **(
                 {
                     "quant_dtype": "mxfp8" if quant_mx else "fp8",
@@ -1844,6 +1863,15 @@ def pa_decode(
                 else {}
             ),
         )
+    grid_slots = work_plan.capacity
+    if trim_slots is not None and gfx950_trims_grid(
+        trim_slots,
+        grid_slots,
+        num_kv_heads,
+        compiled["query_splits"],
+        compiled["split_major"],
+    ):
+        grid_slots = trim_slots
 
     total_rows = query_length * query_group_size
     expected_scalar_shape = (num_kv_heads, work_plan.capacity, total_rows)
@@ -1966,7 +1994,7 @@ def pa_decode(
                 (context_lengths if cluster_merge else work_plan.work_info),
                 fx.Int32,
             ),
-            work_plan.capacity,
+            grid_slots,
             *merge_args,
             s,
         )
@@ -1984,9 +2012,9 @@ def pa_decode(
                 output_5d.stride(1),
                 output_5d.stride(2),
                 output_5d.stride(3),
-                pmax.stride(0),
+                pmax.stride(1) * grid_slots,
                 pmax.stride(1),
-                pout.stride(0),
+                pout.stride(1) * grid_slots,
                 pout.stride(1),
                 pout.stride(2),
                 query_seq_len=query_length,

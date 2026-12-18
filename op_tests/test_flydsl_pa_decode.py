@@ -1753,6 +1753,9 @@ _BF16_CASES = _COMMON_CASES + [
         "mtp4-g16-page128-direct",
         {"query_length": 4, "group_size": 16, "block_size": 128, "quant": "fused"},
     ),
+    # gfx950 launches only the slots the length bound fills (7 per sequence,
+    # whole XCD rounds), slot-major: its two KV heads no longer wait behind
+    # empty plan slots, and the reducer strides them by the launched slots.
     (
         "mtp4-g16-page128-cluster",
         {
@@ -1762,7 +1765,7 @@ _BF16_CASES = _COMMON_CASES + [
             "block_size": 128,
             "max_partitions": 7,
             "quant": "fallback",
-            "split_major": True,
+            "split_major": False,
         },
     ),
     (
@@ -2962,18 +2965,18 @@ def _gfx950_select(monkeypatch, **overrides):
     """Cache key and traits a 256-CU gfx950 selects (host-side only)."""
     traits = importlib.import_module("aiter.ops.flydsl.kernels.pa_decode.traits")
     monkeypatch.setattr(traits, "get_rocm_arch", lambda: "gfx950")
-    kwargs = dict(
-        head_dim=128,
-        query_group_size=16,
-        block_size=128,
-        num_seqs=1,
-        num_kv_heads=1,
-        num_compute_units=256,
-        work_capacity=1,
-        query_length=4,
-        kv_dtype=torch.float8_e4m3fn,
-        query_dtype=torch.bfloat16,
-    )
+    kwargs = {
+        "head_dim": 128,
+        "query_group_size": 16,
+        "block_size": 128,
+        "num_seqs": 1,
+        "num_kv_heads": 1,
+        "num_compute_units": 256,
+        "work_capacity": 1,
+        "query_length": 4,
+        "kv_dtype": torch.float8_e4m3fn,
+        "query_dtype": torch.bfloat16,
+    }
     kwargs.update(overrides)
     schedule = traits.PaDecodeSchedule.select(**kwargs)
     return schedule.cache_key, traits.PaDecodeTraits.create(schedule)
@@ -3039,6 +3042,53 @@ def test_pa_decode_gfx950_split_major(
     )
     assert key.query_splits > 1
     assert key.split_major == split_major
+
+
+@pytest.mark.parametrize(
+    "kv_heads, capacity, context, window, trimmed",
+    [
+        # Two KV heads of a split-major MTP grid: trimmed, slot-major.
+        pytest.param(2, 64, 2048, 0, True, id="two-heads"),
+        # The bound fills every slot: nothing to trim.
+        pytest.param(2, 64, 2048, 0, False, id="full"),
+        # One KV head and one split: the empty slots dispatch last.
+        pytest.param(1, 64, 2048, 0, False, id="one-column"),
+        # Split-major windowed grids of more KV heads keep every slot.
+        pytest.param(8, 32, 0, 128, False, id="eight-heads-window"),
+    ],
+)
+def test_pa_decode_gfx950_trimmed_grid(
+    monkeypatch, kv_heads, capacity, context, window, trimmed
+):
+    traits = importlib.import_module("aiter.ops.flydsl.kernels.pa_decode.traits")
+    single = kv_heads == 1
+    options = {
+        "num_kv_heads": kv_heads,
+        "work_capacity": capacity,
+        "max_context_length": context or None,
+        "sliding_window": window,
+        "query_length": 1 if single else 4,
+        "query_group_size": 8 if single else 16,
+    }
+    key, _ = _gfx950_select(monkeypatch, **options)
+    grid_slots = 8 if trimmed or single or window else capacity
+    trimmed_key, trimmed_traits = _gfx950_select(
+        monkeypatch, **options, grid_slots=grid_slots
+    )
+    assert (
+        traits.gfx950_trims_grid(
+            grid_slots,
+            capacity,
+            kv_heads,
+            trimmed_traits.query_splits,
+            trimmed_traits.SPLIT_MAJOR,
+        )
+        == trimmed
+    )
+    if trimmed:
+        assert key.split_major and not trimmed_key.split_major
+    else:
+        assert trimmed_key == key
 
 
 @pytest.mark.parametrize(

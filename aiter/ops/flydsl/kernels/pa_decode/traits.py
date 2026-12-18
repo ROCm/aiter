@@ -170,6 +170,28 @@ def max_tiles_per_task(num_seqs, work_capacity, num_partitions, max_context_leng
     return min(max_tiles, max(-(-max_tiles // num_partitions), by_budget))
 
 
+def gfx950_trims_grid(
+    grid_slots, work_capacity, num_kv_heads, query_splits, split_major
+) -> bool:
+    """Whether a gfx950 tile launch keeps only ``grid_slots`` of the plan slots.
+
+    ``grid_slots`` is the host's bound on the slots a call's tasks can fill.
+    A trimmed grid launches slot-major, so a task's query splits and KV heads
+    keep the XCD of its slot, and no head or split queues behind empty slots.
+    A grid of one KV head and one split keeps every slot: its empty slots
+    dispatch last and cost nothing. Split-major grids of more than two KV
+    heads keep every slot too: their heads and splits already dispatch first,
+    and slot-major over a few slots packs them onto a few XCDs (windowed
+    single-sequence decode with 8 KV heads ran 3-8% slower trimmed: one
+    query split with warm KV, two with cold KV).
+    """
+    return (
+        grid_slots < work_capacity
+        and num_kv_heads * query_splits > 1
+        and (not split_major or num_kv_heads <= 2)
+    )
+
+
 def _nhd_single_cta_bytes(
     stage_pages: int, m_tiles: int, per_token: bool, single_tile_plan: bool
 ) -> int:
@@ -312,11 +334,14 @@ class PaDecodeSchedule:
         mask_unowned_kv: bool = True,
         causal: bool = True,
         direct_output: bool = False,
+        grid_slots: int | None = None,
     ) -> PaDecodeSchedule:
         """Choose the existing policy from host-known grid and query bounds.
 
         ``kv_dtype`` and ``query_dtype`` are torch dtypes, as in
         ``compile_pa_decode_tile``; this is their one conversion to FlyDSL types.
+        ``grid_slots`` (gfx950) is the plan slots a bounded call may launch; see
+        ``gfx950_trims_grid``. It changes only the launch order.
         """
         if isinstance(work_capacity, bool) or not isinstance(work_capacity, int):
             raise TypeError("work_capacity must be a positive int")
@@ -760,6 +785,18 @@ class PaDecodeSchedule:
             )
             or (num_kv_heads > 1 and not busy_grid)
         )
+        # A gfx950 grid trimmed to the slots its tasks fill has no empty slots
+        # for split-major to skip; split-major would only spread a task's
+        # splits and heads over the XCDs (MTP, 2 KV heads, batch 1 x 1K, cold
+        # KV: split-major ran up to 5% slower).
+        if (
+            is_gfx950
+            and grid_slots is not None
+            and gfx950_trims_grid(
+                grid_slots, work_capacity, num_kv_heads, query_splits, split_major
+            )
+        ):
+            split_major = False
         cache_key = PaDecodeCacheKey(
             head_dim=head_dim,
             query_group_size=query_group_size,
