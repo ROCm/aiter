@@ -2594,7 +2594,8 @@ def _run_norm(args, rank, world, device):
 
 
 # --suite ci: uneven rows per rank (one idle); the largest picks each route's runtime bucket.
-CI_SMALL_ROWS = (64, 1, 33, 0, 50, 64, 2, 17)
+# Rank 5 (16 rows) takes the V4.1-Flash fused shared_in kernel alongside dense-fallback ranks.
+CI_SMALL_ROWS = (64, 1, 33, 0, 50, 16, 2, 17)
 CI_LARGE_ROWS = (2048, 600, 0, 1024, 2048, 7, 1536, 2048)
 CI_DRAFT_ROWS = (1024, 520, 3, 700, 0, 1, 900, 640)
 CI_HOT_ROWS = (128, 96, 128, 0, 128, 77, 128, 128)
