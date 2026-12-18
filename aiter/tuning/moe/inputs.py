@@ -4,7 +4,6 @@
 """Input generators of the fused MoE tuner: weights, routing and per-stage data."""
 
 import hashlib
-import os
 
 import torch
 
@@ -35,13 +34,9 @@ from aiter.tuning.moe.reference import (
     run_torch_moe_stage1,
     torch_dynamic_mxfp8_quant,
 )
+from aiter.tuning.moe.routing import TUNE_MOE_EXPERT_BALANCE, routing_score
 from aiter.utility import fp4_utils
 from aiter.utility.fp4_utils import gfx942_mxfp8_block_exponent, moe_mxfp4_sort
-
-TUNE_MOE_EXPERT_BALANCE = (
-    os.environ.get("TUNE_MOE_EXPERT_BALANCE", "False").lower() == "true"
-)
-
 
 # Positional order of the dict returned by ``generate_data_1stage``.
 # The asm 1-stage tasks select/reorder their kernel inputs by integer index
@@ -219,6 +214,8 @@ def generate_data(
     use_g1u1,
     blockM,
     device="cuda",
+    *,
+    routing_seed=0,
 ):
     torch.manual_seed(0)
     input = torch.randn((token, model_dim), dtype=dtype, device=device) / 10
@@ -249,10 +246,7 @@ def generate_data(
             start_col = end_col % expert
             end_col = start_col + topk
     else:
-        routing_seed = os.environ.get("TUNE_MOE_ROUTING_SEED")
-        if routing_seed is not None:
-            torch.manual_seed(int(routing_seed))
-        score = torch.randn((token, expert), dtype=dtype, device=device)
+        score = routing_score(token, expert, routing_seed, dtype, device)
     topk_weights, topk_ids = fused_topk(input, score, topk, True)
     if q_type == QuantType.per_1x128:
         a1_qt, a1_scale = aiter.pertoken_quant(
@@ -342,6 +336,8 @@ def generate_asm_stage1(
     doweight_stage1,
     blockM,
     device="cuda",
+    *,
+    routing_seed=0,
 ):
     _data = generate_data(
         token,
@@ -355,7 +351,8 @@ def generate_asm_stage1(
         q_type,
         use_g1u1,
         blockM,
-        device,
+        routing_seed=routing_seed,
+        device=device,
     )
     a1_qt = _data["a1_qt"]
     w1_qt = _data["w1_qt"]
@@ -432,6 +429,8 @@ def generate_data_2stages(
     stage=1,
     use_real_mxfp8=False,
     device="cuda",
+    *,
+    routing_seed=0,
 ):
     _data = generate_data(
         token,
@@ -445,7 +444,8 @@ def generate_data_2stages(
         q_type,
         use_g1u1,
         blockM,
-        device,
+        routing_seed=routing_seed,
+        device=device,
     )
     input = _data["input"]
     a1_qt = _data["a1_qt"]
@@ -838,6 +838,8 @@ def generate_data_1stage(
     use_g1u1,
     blockM=32,
     device="cuda",
+    *,
+    routing_seed=0,
 ):
     _data = generate_data(
         token,
@@ -851,7 +853,8 @@ def generate_data_1stage(
         q_type,
         use_g1u1,
         blockM,
-        device,
+        routing_seed=routing_seed,
+        device=device,
     )
     input = _data["input"]
     a1_qt = _data["a1_qt"]

@@ -32,6 +32,7 @@ from aiter.ops.flydsl.moe_kernels import (
 )
 from aiter.ops.quant import per_1x32_f4_quant, per_1x32_f8_scale_f8_quant
 from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight, shuffle_weight_a16w4
+from aiter.tuning.moe.routing import TUNE_MOE_EXPERT_BALANCE, routing_score
 from aiter.utility import fp4_utils
 from aiter.utility.fp4_utils import e8m0_shuffle, moe_mxfp4_sort
 
@@ -258,12 +259,18 @@ def gen(
     activation=ActivationType.Silu,
     situ_beta=DEFAULT_SITUV2_BETA,
     situ_linear_beta=DEFAULT_SITUV2_LINEAR_BETA,
+    routing_seed=0,
 ):
     torch.manual_seed(0)
     inp = torch.randn((token, model_dim), dtype=dtypes.bf16) / 10
     w1 = torch.randn((E, inter_dim * 2, model_dim), dtype=dtypes.bf16) / 10
     w2 = torch.randn((E, model_dim, inter_dim), dtype=dtypes.bf16) / 10
-    score = balanced_score(token, E, topk, dtypes.bf16)
+    # Draws in generate_data's order and shapes, so routing 0 is the one the
+    # other fmoe candidates are timed on.
+    if TUNE_MOE_EXPERT_BALANCE:
+        score = balanced_score(token, E, topk, dtypes.bf16)
+    else:
+        score = routing_score(token, E, routing_seed, dtypes.bf16, inp.device)
     topk_weights, topk_ids = fused_topk(inp, score, topk, True)
 
     w1_qt, w1_scale = quant_w(w1, b_dtype)
