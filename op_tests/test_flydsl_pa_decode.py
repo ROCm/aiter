@@ -421,13 +421,21 @@ def test_pa_decode_reduce_split_groups(device, head_size, dtype, with_sinks):
         # same products in the same order as the register-only ladder.
         ladder = run(32, 1)
         small = [seq for seq, c in enumerate(counts) if c <= 32]
-        for split in (1, 4):
+        for split in (1, 4, 8):
             if fits(256, split):
                 rung = run(256, split)
                 assert torch.equal(
                     ladder[small].view(torch.int16), rung[small].view(torch.int16)
                 ), f"gfx950 dual rung split={split} differs from the ladder"
-    for partitions, split in ((32, 4), (24, 4), (32, 2), (64, 16), (256, 4), (256, 16)):
+    for partitions, split in (
+        (32, 4),
+        (24, 4),
+        (32, 2),
+        (64, 16),
+        (256, 4),
+        (256, 8),
+        (256, 16),
+    ):
         if not fits(partitions, split) or (arch == "gfx950" and partitions <= 64):
             continue
         single, grouped = run(partitions, 1), run(partitions, split)
@@ -3129,6 +3137,37 @@ def test_pa_decode_gfx950_trimmed_grid(
         assert key.split_major and not trimmed_key.split_major
     else:
         assert trimmed_key == key
+
+
+@pytest.mark.parametrize(
+    "query_length, kv_heads, capacity, split_major",
+    [
+        # One query position over two KV heads, every CTA resident at once:
+        # slot-major (the NHD head-256 page-64 two-head token-row plan).
+        pytest.param(1, 2, 32, False, id="decode-two-heads"),
+        # Grids of more KV heads and MTP grids keep split-major.
+        pytest.param(1, 4, 16, True, id="decode-four-heads"),
+        pytest.param(3, 2, 32, True, id="mtp3-two-heads"),
+    ],
+)
+def test_pa_decode_gfx950_resident_two_head_grid(
+    monkeypatch, query_length, kv_heads, capacity, split_major
+):
+    key, _ = _gfx950_select(
+        monkeypatch,
+        head_dim=256,
+        block_size=64,
+        query_group_size=8 if query_length == 1 else 4,
+        query_length=query_length,
+        num_seqs=4,
+        num_kv_heads=kv_heads,
+        work_capacity=capacity,
+        num_partitions=8,
+        max_context_length=4097,
+        trans_v=False,
+    )
+    assert not key.busy_grid and key.query_splits == 1
+    assert key.split_major == split_major
 
 
 @pytest.mark.parametrize(

@@ -889,6 +889,20 @@ class PaDecodeSchedule:
         )
         if trimmed_grid:
             split_major = False
+        # A gfx950 decode grid (one query position) of two KV heads that fits
+        # the CUs starts every CTA at once, so no head queues behind empty
+        # slots and split-major only changes where the CTAs land. Slot-major
+        # ran 0.6-1.5% faster with warm KV and 2.4-2.6% with cold KV (NHD
+        # head-256 page-64 two-head token rows); MTP grids keep split-major.
+        if (
+            is_gfx950
+            and split_major
+            and query_splits == 1
+            and query_length == 1
+            and num_kv_heads == 2
+            and work_capacity * num_kv_heads <= num_compute_units
+        ):
+            split_major = False
         # gfx950 deals workgroups round-robin over its XCDs. On a busy
         # slot-major grid, split k of a task follows split 0 on the same XCD
         # one launch wave later, after that XCD's L2 has dropped the task's

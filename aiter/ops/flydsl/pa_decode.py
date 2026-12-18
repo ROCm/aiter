@@ -305,22 +305,30 @@ def launch_pa_decode_ps_reduce(
     if dual:
         # Partition groups fill the CTA while the grid stays within 16 waves
         # per CU. D128 sequences averaging at most 32 partitions keep one, or
-        # on gfx1250 the four that split their 32-partition rung. gfx950 keeps
-        # four as well: a skewed batch's long rows (above 32 live partitions)
-        # then split their partial loads over up to four groups; a group of
-        # at most 64 partitions issues its chunk before the weight barrier,
-        # where one group of 128 or 256 loads them all after it. Group 0 adds
-        # the group sums, so those rows round differently from one group's
-        # partition-order sum.
+        # on gfx1250 the four that split their 32-partition rung. gfx950 takes
+        # up to eight: a skewed batch's long rows (above 32 live partitions)
+        # then split their partial loads over the groups; a group of at most
+        # 64 partitions issues its chunk before the weight barrier, where one
+        # group of 128 or 256 loads them all after it, and eight groups halve
+        # the chunk each wave loads and weights. Group 0 adds the group sums,
+        # so those rows round differently from one group's partition-order
+        # sum. Where fewer than four groups fit the budget, gfx950 keeps one:
+        # two groups of 128 partitions still load after the barrier, and ran
+        # slower than one.
         group_waves = head_size // wave // (2 if pairs else 1)
         budget = max_cta_waves * props.multi_processor_count
         max_groups = max_cta_waves // group_waves
-        if head_size == 128 and exp_sums.shape[1] <= DUAL_REGISTER_PARTITIONS * batch:
-            max_groups = (
-                SPLIT_GROUPS if arch in ("gfx1250", "gfx1250-strict", "gfx950") else 1
-            )
+        short_plan = (
+            head_size == 128 and exp_sums.shape[1] <= DUAL_REGISTER_PARTITIONS * batch
+        )
+        if short_plan:
+            max_groups = SPLIT_GROUPS if arch in ("gfx1250", "gfx1250-strict") else 1
+            if arch == "gfx950":
+                max_groups = 2 * SPLIT_GROUPS
         while 2 * groups <= max_groups and 2 * groups * group_waves * ctas <= budget:
             groups *= 2
+        if short_plan and arch == "gfx950" and groups < SPLIT_GROUPS:
+            groups = 1
         per_seq = rows * kv_heads
         if (
             arch not in ("gfx1250", "gfx1250-strict")
