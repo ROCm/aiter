@@ -528,7 +528,7 @@ def _small_m_formats(ids, experts_per_rank, world):
 
 def _ret_merge_groups(ids, experts_per_rank, experts, rank, merge):
     """Per route, the top-k slot mask of the return row it shares under ret_merge ``merge``
-    (mega_moe_large_m._ret_merge_bits: a token's first ``merge`` routes to one remote rank); 0 if alone.
+    (mega_moe_large_m._route_dedup_and_merge: a token's first ``merge`` routes to one remote rank); 0 if alone.
     """
     destination = torch.div(ids.long(), experts_per_rank, rounding_mode="floor")
     remote = (ids >= 0) & (ids < experts) & (destination != rank)
