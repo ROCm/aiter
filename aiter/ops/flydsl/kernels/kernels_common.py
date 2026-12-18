@@ -113,6 +113,22 @@ def atomic_add_i32(memref, val, offset, syncscope):
     return _atomic_rmw_i32(fx.atomic_add, memref, val, offset, syncscope)
 
 
+def atomic_inc_i32(memref, offset, syncscope):
+    """Atomically add 1 and return the previous value.
+
+    The 1 comes out of an empty asm in an SGPR. LLVM turns the add into one atomic
+    per wave and needs the sum over its lanes: a popcount for an SGPR operand, but
+    a loop over the lanes when the constant shares a VGPR with a neighbouring
+    atomic (LLVM since llvm/llvm-project#211757, FlyDSL 0.5.5 and 0.6.0).
+    FlyDSL has no public op for this: ``rocdl.readfirstlane`` folds away on a
+    constant and ``rocdl.sched.sgpr`` is an experimental scheduling hint.
+    """
+    from flydsl._mlir.dialects import llvm
+
+    one = fx.Int32(llvm.inline_asm(T.i32, [fx.Int32(1).ir_value()], "", "=s,0"))
+    return atomic_add_i32(memref, one, offset, syncscope)
+
+
 def atomic_or_i32(memref, val, offset, syncscope):
     """Atomically OR an int32 value in and return the previous value."""
     return _atomic_rmw_i32(fx.atomic_or, memref, val, offset, syncscope)
