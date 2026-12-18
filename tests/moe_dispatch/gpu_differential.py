@@ -506,6 +506,14 @@ _A8W4 = (
     *((m, 7168, 384, 385, 7, "Silu", False, "bf16", False, "fp4", _FP8_A_STD) for m in (2048,)),
     *((m, 7168, 384, 384, 6, "Silu", False, "bf16", False, "fp4", _FP8_A) for m in (1, 2, 512, 2048)),
     *((m, 7168, 384, 384, 6, "Silu", False, "bf16", False, "fp4", _FP8_A) for m in (64,)),
+    # DeepSeek-V4-Pro TP8 as served (gate/up interleaved, clamp 10): legacy runs 1 and 2
+    # tokens on its Gluon kernels (`segments/gluon_small_m.py`) and a8w4 leaves them to it;
+    # 3 tokens is a8w4's.
+    *((m, 7168, 384, 384, 6, "Silu", False, "bf16", False, "fp4",
+       {**_FP8_A_INTERLEAVE, "swiglu_limit": 10.0,
+        "legacy": "1- and 2-token a8w4 on legacy's Gluon path"}) for m in (1, 2)),
+    *((m, 7168, 384, 384, 6, "Silu", False, "bf16", False, "fp4",
+       {**_FP8_A_INTERLEAVE, "swiglu_limit": 10.0}) for m in (3,)),
     *((m, 7168, 384, 385, 7, "Silu", False, "bf16", False, "fp4", _FP8_A) for m in (16,)),
     *((m, 3584, 384, 896, 16, "Situv2", False, "bf16", False, "fp4", _FP8_A) for m in (512, 2048)),
     *((m, 7168, 384, 384, 6, "Silu", False, "bf16", True, "fp4", _FP8_A) for m in (2,)),

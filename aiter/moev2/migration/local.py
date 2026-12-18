@@ -270,7 +270,9 @@ def legacy_mxfp4_a8w4_small_m(call) -> bool:
     """`_fused_moe_impl` runs the call on its 1- and 2-token Gluon kernels: the check
     legacy uses (`segments.gluon_small_m`), given the values `_fused_moe_impl` derives
     from the call's arguments. Legacy's test hook and its `kernel_bench_callable` are not
-    read: with either set, v2 still leaves these calls to legacy."""
+    read: with either set, v2 still leaves these calls to legacy, which then runs its
+    two-stage path (so the parity harness, which sets `kernel_bench_callable`, does not
+    compare them)."""
     # An `fhmoe_` call (shared expert): legacy runs it through FHMoE, whose
     # `_fused_moe_impl` call passes overrides the check declines.
     if "shared_expert_id" in call:
@@ -290,11 +292,9 @@ def legacy_mxfp4_a8w4_small_m(call) -> bool:
     activation = ActivationType(call["activation"])
     quant_type = QuantType(call["quant_type"])
     quant_type = quant_remap.get(quant_type, quant_type)
-    swiglu_limit = call["swiglu_limit"]
-    if activation == ActivationType.Silu:
-        # Legacy normalizes a SiLU limit; 0 and inf, which it leaves, do not pass the
-        # check either.
-        swiglu_limit = activation_clamp(activation, swiglu_limit)
+    use_g1u1 = inter_dim != w1.shape[1]
+    # As legacy normalizes the limit: for SiLU None, 0 and inf mean no clamp.
+    swiglu_limit = activation_clamp(activation, call["swiglu_limit"], use_g1u1)
     block_size_M = call["block_size_M"]
     return gluon_small_m._mxfp4_a8w4_small_m_direct_supported(
         hidden_states=hidden_states,
@@ -303,7 +303,7 @@ def legacy_mxfp4_a8w4_small_m(call) -> bool:
         topk_weight=call["topk_weight"],
         topk_ids=call["topk_ids"],
         shape=shape,
-        use_g1u1=inter_dim != w1.shape[1],
+        use_g1u1=use_g1u1,
         activation=activation,
         quant_type=quant_type,
         q_dtype_a=activation_dtype(call),
