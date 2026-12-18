@@ -287,6 +287,13 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             "[FlyDSL gfx1250 mxfp8] rotate_n (_rn) needs a compute-bound nb2/nb4 "
             "persistent (_ps) split_k=1 batch-1 kernel"
         )
+    if n_major and not (
+        compute_bound and int(split_k) == 1 and batch == 1 and persistent_n_tiles == 1
+    ):
+        raise RuntimeError(
+            "[FlyDSL gfx1250 mxfp8] n_major (_nm) needs a compute-bound "
+            "split_k=1 batch-1 non-persistent kernel"
+        )
     mx32 = scale_block == MX32_BLOCK_K
     if not mx32 and scale_block != BLOCK_K:
         raise RuntimeError(
@@ -860,6 +867,7 @@ def run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
         c_vmem_store=cfg["c_vmem_store"],
         xcd_swizzle=cfg["xcd_swizzle"],
         rotate_n=cfg["rotate_n"],
+        n_major=cfg["n_major"],
     )
 
 

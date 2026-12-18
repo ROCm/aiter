@@ -15,6 +15,7 @@ from flydsl.runtime.device import get_rocm_arch
 
 from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
+    INST_PREFETCH,
     flush_lds_store,
     get_flush_lds_size,
     make_lds_copy_ops,
@@ -258,6 +259,7 @@ def launch_gemm_a8w8(
         + ("_ktail" if k_tail else "")
         + (f"_pd{k_pipe}" if k_pipe else "")
         + ("_bnt" if b_nt else "")
+        + ("_ipf" if INST_PREFETCH else "")
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
@@ -275,7 +277,8 @@ def launch_gemm_a8w8(
         i32_ldc: fx.Int32,
         arg_scale_out_k: fx.Pointer,
     ):
-        prefetch_kernel_code(num_waves)
+        if const_expr(INST_PREFETCH):
+            prefetch_kernel_code(num_waves)
         if const_expr(k_tail):
             # The ragged last tile needs no separate extent: every view spans
             # the whole K and boundary_check drops what lies past it.
@@ -775,7 +778,7 @@ def launch_gemm_a8w8(
                 rocdl.sched_barrier(0)
             for ks in range_constexpr(K_WS):
                 n_after = min(ks + k_pipe, K_WS) - (ks + 1)
-                rocdl.s_wait_dscnt(n_after * L_STEP)
+                rocdl.s_wait_dscnt(min(n_after * L_STEP, 63))
                 rocdl.sched_barrier(0)
                 act, wt, sb_k, sa_k = q.pop(0)
                 _mma_rows(list(range(wmma_m_rep)), act, wt, sa_k, sb_k)
