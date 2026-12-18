@@ -175,6 +175,40 @@ def test_gemm(dtype, M, N, K, layout, output, backend, shuffle):
     torch.testing.assert_close(a, b, atol=0.01, rtol=1e-2)
 
 
+@pytest.mark.skipif(
+    DEVICE_ARCH != "gfx908",
+    reason="gfx908 INT8 block-scale GEMM default config regression test",
+)
+@pytest.mark.parametrize("dtype", ["fp16", "bf16"])
+@pytest.mark.parametrize("M", [1, 8, 16, 32, 64, 128, 256])
+def test_gemm_gfx908_int8(dtype, M):
+    torch.cuda.empty_cache()
+    torch.cuda.synchronize()
+    torch.manual_seed(0)
+
+    N, K = 256, 256
+    block_shape_n, block_shape_k = block_shape
+    scale_n = (N + block_shape_n - 1) // block_shape_n
+    scale_k = (K + block_shape_k - 1) // block_shape_k
+    out_dtype = str_to_torch_dtype[dtype]
+
+    x = torch.randint(-128, 128, (M, K), dtype=torch.int8, device="cuda")
+    weight = torch.randint(-128, 128, (N, K), dtype=torch.int8, device="cuda")
+    x_scale = torch.empty((M, scale_k), dtype=torch.float32, device="cuda").uniform_(
+        0.005, 0.02
+    )
+    w_scale = torch.empty(
+        (scale_n, scale_k), dtype=torch.float32, device="cuda"
+    ).uniform_(0.005, 0.02)
+
+    ref = run_torch(x, weight, x_scale, w_scale, out_dtype)
+    out = gemm_a8w8_blockscale(
+        x, weight, x_scale, w_scale, dtype=out_dtype, backend="triton"
+    )
+
+    torch.testing.assert_close(out, ref, atol=0.01, rtol=1e-2)
+
+
 def test_legacy_gluon_import_path_warns():
     """The pre-move path still resolves here, but tells callers to move on."""
     legacy = "aiter.ops.triton.gluon.gemm_a8w8_blockscale"
