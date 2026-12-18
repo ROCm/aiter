@@ -15,10 +15,12 @@ from flydsl.runtime.device import get_rocm_arch
 
 from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
+    INST_PREFETCH,
     flush_lds_store,
     get_flush_lds_size,
     make_lds_copy_ops,
     pipeline_fence,
+    prefetch_kernel_code,
     workgroup_barrier,
 )
 from aiter.ops.flydsl.kernels.gfx1250_cluster import compute_mcast_masks
@@ -73,6 +75,8 @@ def launch_gemm_a8w8(
     k_tail: Constexpr[bool] = False,
     arg_scale_out: fx.Pointer = _NULL_SCALE_PTR,
     fuse_quant_out: Constexpr[bool] = False,
+    k_pipe: Constexpr[int] = 0,
+    b_nt: Constexpr[bool] = False,
 ):
     # fuse_quant_out: the bf16 C tile is group-32 MXFP8-quantized in the
     # epilogue instead of written as bf16. arg_c carries the e4m3 [M,B,N]
@@ -235,6 +239,12 @@ def launch_gemm_a8w8(
             f"limit is {lds_cap} bytes"
         )
     use_quadrant = (wmma_m_rep % 2 == 0) and (wmma_n_rep % 2 == 0) and (n_acc >= 8)
+    if k_pipe and (use_quadrant or not is_mxscale or k_pipe > K_WS):
+        raise ValueError(
+            f"[FlyDSL gfx1250] k_pipe={k_pipe} needs the mxscale row path and "
+            f"at most tile_k/128={K_WS} K steps"
+        )
+    use_ipf = INST_PREFETCH and use_cluster
     scale_tag = "mx32" if mx32 else ("mx128" if mx128 else "ptpc")
     kernel_name = format_kernel_name(
         f"{'batched_' if batched else ''}gemm_a8w8_{scale_tag}"
@@ -247,6 +257,9 @@ def launch_gemm_a8w8(
         + ("_aspre" if a_scale_preshuffled else "")
         + ("_bs32x32" if b_scale_32x32 else "")
         + ("_ktail" if k_tail else "")
+        + (f"_pd{k_pipe}" if k_pipe else "")
+        + ("_bnt" if b_nt else "")
+        + ("_ipf" if use_ipf else "")
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
@@ -264,6 +277,8 @@ def launch_gemm_a8w8(
         i32_ldc: fx.Int32,
         arg_scale_out_k: fx.Pointer,
     ):
+        if const_expr(use_ipf):
+            prefetch_kernel_code(num_waves)
         if const_expr(k_tail):
             # The ragged last tile needs no separate extent: every view spans
             # the whole K and boundary_check drops what lies past it.
@@ -372,7 +387,7 @@ def launch_gemm_a8w8(
         B_TILE = (tile_n // 16, tile_k * 16)
         gB = _gv(gB_base, b_off0, (tile_n // 16, i32_k * 16), (k64 * 16, 1))
         atomB, coordB = fx.rocdl.cdna5.make_tiled_tdm_atom(
-            fx.rocdl.TensorLoad(),
+            fx.rocdl.TensorLoad(cache_modifier=1 if b_nt else 0),
             gB,
             fx.make_layout(B_TILE, (B_LDS_ROW, 1)),
             B_TILE,
@@ -747,7 +762,38 @@ def launch_gemm_a8w8(
                 _mma_rows(_BACK, act_b, wt, sa_k, sb_k)
             return _load_state(buf, sbuf, nxt_ks)
 
+        L_STEP = LDS_LOAD_B128 * (wmma_m_rep + wmma_n_rep) + sb_loads + sa_loads
+
+        def _load_step_all(buf, sbuf, ks):
+            act = [_rmem(16, load_a(buf, wm, ks)) for wm in range_constexpr(wmma_m_rep)]
+            wt = [_rmem(16, load_b(buf, wn, ks)) for wn in range_constexpr(wmma_n_rep)]
+            sb_k = [load_sb(buf, sbuf, wn, ks) for wn in range_constexpr(sb_loads)]
+            sa_k = [load_sa(buf, sbuf, wm, ks) for wm in range_constexpr(sa_loads)]
+            return act, wt, sb_k, sa_k
+
+        def compute_ktile_row_pipelined(buf, sbuf, prefetch_kt):
+            q = []
+            for j in range_constexpr(k_pipe):
+                q.append(_load_step_all(buf, sbuf, j))
+                rocdl.sched_barrier(0)
+            for ks in range_constexpr(K_WS):
+                n_after = min(ks + k_pipe, K_WS) - (ks + 1)
+                rocdl.s_wait_dscnt(min(n_after * L_STEP, 63))
+                rocdl.sched_barrier(0)
+                act, wt, sb_k, sa_k = q.pop(0)
+                _mma_rows(list(range(wmma_m_rep)), act, wt, sa_k, sb_k)
+                rocdl.sched_barrier(0)
+                if const_expr(ks == 0 and prefetch_kt is not None):
+                    _issue_prefetch(prefetch_kt)
+                    rocdl.sched_barrier(0)
+                if const_expr(ks + k_pipe < K_WS):
+                    q.append(_load_step_all(buf, sbuf, ks + k_pipe))
+                    rocdl.sched_barrier(0)
+
         def compute_ktile_row(buf, sbuf, prefetch_kt):
+            if const_expr(k_pipe):
+                compute_ktile_row_pipelined(buf, sbuf, prefetch_kt)
+                return
             state = _load_state(buf, sbuf, 0)
             for ks in range_constexpr(K_WS):
                 nxt_ks = ks + 1 if const_expr(ks + 1 < K_WS) else None
@@ -793,6 +839,7 @@ def launch_gemm_a8w8(
         # MX32 needs both front and back rows to overlap packed scale loads.
         ROW_SEED_PIPE = (
             (not use_quadrant)
+            and (not k_pipe)
             and (K_WS % 2 == 0)
             and (n_acc <= 20)
             and (

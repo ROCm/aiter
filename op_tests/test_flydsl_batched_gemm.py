@@ -176,6 +176,64 @@ COMPUTE_CASES = (
         2304,
         "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn2_ps2_cv_rn",
     ),
+    # DeepSeek-V4.1 M=576 tuned configs (full and partial M): clustered BMM
+    # (_bnt, _pd2), 192x128 nb3 compute, and 128x128 nb4 _nm with Source-C reuse.
+    (
+        1,
+        576,
+        32768,
+        1280,
+        "flydsl_bmm_mxfp8_32_wmma_t144x256x128_mw1_nw4_nb3_sk1_cm4_cn4_bnt",
+    ),
+    (
+        1,
+        561,
+        32768,
+        1280,
+        "flydsl_bmm_mxfp8_32_wmma_t144x256x128_mw1_nw4_nb3_sk1_cm4_cn4_bnt",
+    ),
+    (
+        8,
+        576,
+        1024,
+        4096,
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw2_nb3_sk1_cm3_cn4",
+    ),
+    (
+        8,
+        561,
+        1024,
+        4096,
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw2_nb3_sk1_cm3_cn4",
+    ),
+    (
+        1,
+        576,
+        5120,
+        8192,
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x128x128_mw2_nw2_nb4_sk1_cm1_cn5_nm",
+    ),
+    (
+        1,
+        561,
+        5120,
+        8192,
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x128x128_mw2_nw2_nb4_sk1_cm1_cn5_nm",
+    ),
+    (
+        1,
+        576,
+        1792,
+        5120,
+        "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn4_pd2_bnt",
+    ),
+    (
+        1,
+        561,
+        1792,
+        5120,
+        "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn4_pd2_bnt",
+    ),
 )
 
 # (b, m, n, k, kernelName, other kernelName): wo_a on two compute kernels. A compute kernel must run as fast right
@@ -654,7 +712,7 @@ def test_compute_vmem_epilogue():
                     xq, w_shuf, xs, ws, out, kernel_name, w_scale_32x32=True
                 )
                 assert run_spy.call_count == 1
-                got_vmem = run_spy.call_args.kwargs["specialization_key"][-3]
+                got_vmem = run_spy.call_args.kwargs["specialization_key"][-4]
                 assert (
                     got_vmem is expect_vmem
                 ), f"{kernel_name} {label}: c_vmem_store={got_vmem}"
@@ -942,6 +1000,13 @@ FUSED_TUNED_CASES = tuple(
             ),
         ),
         (
+            (561, 576),
+            (
+                "flydsl_mxfp8_32_bpreshuffle_compute_wmma"
+                "_t192x128x128_mw2_nw2_nb3_sk1_cm3_cn4"
+            ),
+        ),
+        (
             (993, 1024),
             (
                 "flydsl_mxfp8_32_bpreshuffle_compute_wmma"
@@ -965,6 +1030,93 @@ FUSED_TUNED_CASES = tuple(
     )
     for m in ms
 )
+
+
+def test_m576_graph_replay():
+    """Verify sentinel overwrite and changed-input HIP Graph replay on the four
+    newly tuned M=576 kernels (bf16 and fused-quant)."""
+    cases = (
+        (
+            1,
+            576,
+            32768,
+            1280,
+            "flydsl_bmm_mxfp8_32_wmma_t144x256x128_mw1_nw4_nb3_sk1_cm4_cn4_bnt",
+            False,
+        ),
+        (
+            8,
+            576,
+            1024,
+            4096,
+            "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw2_nb3_sk1_cm3_cn4",
+            True,
+        ),
+        (
+            1,
+            576,
+            5120,
+            8192,
+            "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t128x128x128_mw2_nw2_nb4_sk1_cm1_cn5_nm",
+            False,
+        ),
+        (
+            1,
+            576,
+            1792,
+            5120,
+            "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn4_pd2_bnt",
+            False,
+        ),
+    )
+    for b, m, n, k, kname, fq in cases:
+        torch.manual_seed(SEED)
+        x1, xs1 = quant_act_e8m0(blockwise_randn(m, b, k, dtype=dtypes.bf16), 32)
+        x2, xs2 = quant_act_e8m0(blockwise_randn(m, b, k, dtype=dtypes.bf16), 32)
+        w8, ws8 = quant_weight_e8m0(blockwise_randn(b, n, k, dtype=dtypes.bf16), 32, 32)
+        w_shuf = shuffle_weight(w8)
+        out = torch.empty((m, b, n), dtype=dtypes.fp8 if fq else dtypes.bf16)
+        ys = torch.empty((m, b * n // 32), dtype=torch.uint8) if fq else None
+
+        def run(xq=x1, wq=w_shuf, xsc=xs1, wsc=ws8, o=out, s=ys, kn=kname):
+            run_bmm_a8w8_mxfp8(xq, wq, xsc, wsc, o, kernel_name=kn, y_scale_out=s)
+
+        run()
+        torch.cuda.synchronize()
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            run()
+        stream.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            run()
+        stream.synchronize()
+        if fq:
+            out.view(torch.uint8).fill_(0x5A)
+            ys.fill_(0x5A)
+        else:
+            out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        if fq:
+            assert not torch.all(out.view(torch.uint8) == 0x5A), kname
+        else:
+            assert torch.isfinite(out).all(), kname
+        first_out = out.clone()
+        x1.copy_(x2)
+        xs1.copy_(xs2)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert not torch.equal(out, first_out), kname
+        ref_out = torch.empty_like(out)
+        ref_ys = torch.empty_like(ys) if fq else None
+        run_bmm_a8w8_mxfp8(
+            x2, w_shuf, xs2, ws8, ref_out, kernel_name=kname, y_scale_out=ref_ys
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(out, ref_out), kname
+        if fq:
+            assert torch.equal(ys, ref_ys), kname
 
 
 def summarize(title: str, rows: list) -> None:
@@ -1049,6 +1201,7 @@ def main():
             "fused-quant entry on injected tuned compute rows",
             [test_batched_gemm_a8w8_fused_tuned(*case) for case in FUSED_TUNED_CASES],
         )
+        test_m576_graph_replay()
 
     if epilogue_only:
         shapes = (
