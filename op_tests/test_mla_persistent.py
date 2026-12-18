@@ -2023,8 +2023,8 @@ def check_gfx942_bf16_fp8_hip_stage1():
     ]
     old = os.environ.get("AITER_MLA_DECODE_GFX942_HIP")
     try:
-        for kv_lens, decode_qlen, max_split in itertools.product(
-            cases, (1, 2), (1, 16)
+        for kv_lens, decode_qlen, max_split, q_scale in itertools.product(
+            cases, (1, 2), (1, 16), (None, torch.ones(1))
         ):
             batch_size = len(kv_lens)
             kv_indptr = torch.tensor([0] + kv_lens).cumsum(0).int()
@@ -2067,6 +2067,7 @@ def check_gfx942_bf16_fp8_hip_stage1():
                     kv_last_page_lens,
                     decode_qlen,
                     sm_scale=1.0 / math.sqrt(192),
+                    q_scale=q_scale,
                     kv_scale=kv_scale,
                     num_kv_splits=max_split,
                     **meta,
