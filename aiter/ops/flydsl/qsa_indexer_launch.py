@@ -18,7 +18,7 @@ from aiter.ops.flydsl.kernels.topk.topk_launch import _launch_key, _launcher_on
 _compile_lock = threading.RLock()
 
 
-def _run_variants(exe, args, count_index, variants, device):
+def _run_variants(exe, args, count_index, variants, device, *, warmup=None):
     """Warm all constexpr variants with zero work, then execute this call once."""
     with torch.cuda.device(device):
         exe = _launcher_on(exe, device.index)
@@ -31,6 +31,8 @@ def _run_variants(exe, args, count_index, variants, device):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Warm the QSA indexer before graph capture")
             with _compile_lock:
+                if warmup is not None:
+                    warmup()
                 for choice in variants:
                     warm_args = (
                         *args[:count_index],
@@ -159,19 +161,25 @@ def decode_topk(logits, lengths, positions, sequence_lengths, out, stats=None):
                 2 * indexer_topk.CANDIDATES,
             )
         )
+    flat_logits = logits.view(-1)
+
+    def run_parts(count=0):
+        args = (
+            flat_logits,
+            width,
+            lengths,
+            stats,
+            *scratch,
+            max(parts, 1),
+            count,
+            stream,
+        )
+        _run_variants(indexer_topk._launch_parts, args, 8, [()], device)
+
+    if parts:
+        run_parts(rows)
     args = (
-        logits.view(-1),
-        width,
-        lengths,
-        stats,
-        *scratch,
-        max(parts, 1),
-        rows if parts else 0,
-        stream,
-    )
-    _run_variants(indexer_topk._launch_parts, args, 8, [()], device)
-    args = (
-        logits.view(-1),
+        flat_logits,
         width,
         rows,
         lengths,
@@ -187,4 +195,12 @@ def decode_topk(logits, lengths, positions, sequence_lengths, out, stats=None):
         stream,
     )
     variants = [(w, long) for w in (False, True) for long in (False, True)]
-    _run_variants(indexer_topk._launch_decode, args, 12, variants, device)
+    # A short-row warmup also prepares the parts launcher for a later long graph.
+    _run_variants(
+        indexer_topk._launch_decode,
+        args,
+        12,
+        variants,
+        device,
+        warmup=run_parts if not parts else None,
+    )

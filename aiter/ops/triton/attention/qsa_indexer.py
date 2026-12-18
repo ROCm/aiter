@@ -3,11 +3,16 @@
 """Gemma norm/MRoPE and cache preparation for the gfx942 QSA indexer."""
 
 import math
+from functools import cache
 from numbers import Real
 
 import torch
 
-from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.chip_info import (
+    get_cu_num_device,
+    get_gfx_runtime,
+    get_gfx_runtime_for_device,
+)
 from aiter.ops.triton._triton_kernels.attention.qsa_indexer import (
     _indexer_decode_prep,
     _indexer_k_compress,
@@ -17,8 +22,15 @@ from aiter.ops.triton._triton_kernels.attention.qsa_indexer import (
 from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 
 
-def _config():
-    folder = resolve_config_dir("attention", "QSA_INDEXER_PREP", backend="triton")
+@cache
+def _config(device):
+    folder = resolve_config_dir(
+        "attention",
+        "QSA_INDEXER_PREP",
+        backend="triton",
+        arch=get_gfx_runtime_for_device(device),
+        cu_num=get_cu_num_device(device.index),
+    )
     return load_config_json(f"{folder}/DEFAULT.json")
 
 
@@ -40,17 +52,25 @@ def _same_device(device, tensors):
 
 
 def _span(tensor):
-    if tensor.numel() == 0:
+    size = tensor.numel()
+    if size == 0:
         return (0, 0)
-    extent = 1 + sum((n - 1) * s for n, s in zip(tensor.shape, tensor.stride()))
-    return tensor.data_ptr(), tensor.data_ptr() + extent * tensor.element_size()
+    extent = (
+        size
+        if tensor.is_contiguous()
+        else 1 + sum((n - 1) * s for n, s in zip(tensor.shape, tensor.stride()))
+    )
+    start = tensor.data_ptr()
+    return start, start + extent * tensor.element_size()
 
 
 def _no_overlap(outputs, inputs):
-    for i, output in enumerate(outputs):
-        lo, hi = _span(output)
-        for other in (*outputs[:i], *inputs):
-            a, b = _span(other)
+    if not outputs:
+        return
+    output_spans = tuple(_span(tensor) for tensor in outputs)
+    input_spans = tuple(_span(tensor) for tensor in inputs)
+    for i, (lo, hi) in enumerate(output_spans):
+        for a, b in (*output_spans[:i], *input_spans):
             if lo < b and a < hi:
                 raise ValueError(
                     "QSA indexer outputs and cache writes must not overlap other inputs"
@@ -122,7 +142,9 @@ def _check_shared(
         _check(q_out, "q_out", torch.bfloat16, (rows, 4, 128))
         outputs += (q_out,)
     _same_device(qk.device, (*inputs, *outputs))
-    _no_overlap(outputs, inputs)
+    _no_overlap(outputs, ())
+    if q_out is not None:
+        _no_overlap((q_out,), inputs)
 
 
 def qsa_indexer_prefill_prep(
@@ -150,6 +172,7 @@ def qsa_indexer_prefill_prep(
     QK is BF16 [M,640]. Each nonzero write_locs entry compresses the four
     consecutive QK rows starting at member_rows. RoPE uses the first member's
     rope_matrix row. The caller must provide distinct live state/write slots.
+    Cache storage must not overlap read-only inputs.
     The supplied cos/sin table may include YaRN scaling; it is not rebuilt.
     """
     _check_shared(
@@ -177,7 +200,8 @@ def qsa_indexer_prefill_prep(
         tensors += (stats_out,)
     _same_device(qk.device, tensors)
     outputs = (key_state, rope_state, compressed) + (() if q_out is None else (q_out,))
-    _no_overlap(outputs, (member_rows, write_locs, rope_matrix))
+    if q_out is not None:
+        _no_overlap((q_out,), (member_rows, write_locs, rope_matrix))
     if stats_out is not None:
         _no_overlap(
             (stats_out,),
@@ -205,7 +229,7 @@ def qsa_indexer_prefill_prep(
         if stats_out is None
         else stats_out
     )
-    config = _config()
+    config = _config(qk.device)
     q_config, k_config = config["q_prep"], config["k_compress"]
     _indexer_q_prep[(-(-rows // q_config["TB"]),)](
         qk,
@@ -278,6 +302,7 @@ def qsa_indexer_decode_prep(
     group_locs is int32 [rows,4], oldest member first; write_locs is int32
     [rows], with zero as the dump slot. With multiple query rows per request,
     publish every ring write before the separate compression launch.
+    Cache storage must not overlap read-only inputs.
     Warm this mode before graph capture. All metadata values remain on GPU.
     """
     _check_shared(
@@ -306,7 +331,8 @@ def qsa_indexer_decode_prep(
         tensors += (stats_out,)
     _same_device(qk.device, tensors)
     outputs = (key_state, rope_state, compressed) + (() if q_out is None else (q_out,))
-    _no_overlap(outputs, (group_locs, write_locs))
+    if q_out is not None:
+        _no_overlap((q_out,), (group_locs, write_locs))
     if stats_out is not None:
         _no_overlap(
             (stats_out,),
@@ -329,7 +355,7 @@ def qsa_indexer_decode_prep(
         else q_out
     )
     stats = stats_out if stats_out is not None else write_locs
-    config = _config()
+    config = _config(qk.device)
     _indexer_decode_prep[(rows,)](
         qk,
         q,

@@ -66,7 +66,8 @@ def qsa_prefill_indexer(
     The norm/RoPE table may contain YaRN scaling. Prep updates all rows,
     even with row_range=(first,end). Caller-owned contiguous out [>=rows,2051]
     preserves unselected rows. Without out, unselected rows are unspecified.
-    out and q_out must not overlap inputs. Capture requires a previous call
+    Cache storage must not overlap read-only inputs. out and q_out must not
+    overlap inputs. Capture requires a previous call
     with the same host layout and stream; captured plans remain pinned.
     Replay must use that host layout. Changes to seq_lens, extend_lens or
     row_range require a matching graph or recapture; updating GPU metadata
@@ -147,7 +148,6 @@ def qsa_prefill_indexer(
                 *(() if q_out is None else (q_out,)),
             ),
         )
-    _no_overlap((key_state, rope_state, compressed), metadata)
     if q_out is not None:
         _no_overlap((q_out,), metadata)
     with torch.cuda.device(qk.device):
@@ -208,6 +208,7 @@ def qsa_decode_indexer(
     lengths is each query's visible compressed-key count; seq_lens is int32
     [rows], not a host request list. group_locs is int32 [rows,4], oldest
     member first. Inert/padded rows use valid dump slots and zero lengths.
+    Cache storage must not overlap read-only inputs.
 
     Set verify=True for verify/draft-extend windows (at most four
     rows per request in an eight-slot ring). Raw writes then precede a second
@@ -268,7 +269,6 @@ def qsa_decode_indexer(
         )
         extra += (logits_out,)
     _same_device(qk.device, extra)
-    _no_overlap((key_state, rope_state, compressed), extra)
     if q_out is not None:
         _no_overlap((q_out,), extra)
     with torch.cuda.device(qk.device):

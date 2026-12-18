@@ -55,3 +55,29 @@ def test_prep_rejects_cpu_metadata_before_state_writes():
         qsa_indexer_decode_prep(**inputs)
     for name in helpers.STATE_NAMES:
         assert torch.equal(source.inputs[name], before[name])
+
+
+def test_prep_reuses_device_config(monkeypatch):
+    from aiter.ops.triton.attention import qsa_indexer as prep
+
+    device = helpers._gpu()
+    source, inputs = helpers.make_prep_inputs("decode", 2, 12000, device)
+    expected = helpers.reference_prep(source.inputs, source.state, decode=True)
+    resolve = prep.resolve_config_dir
+    requests = []
+
+    def counted(*args, **kwargs):
+        requests.append(kwargs)
+        return resolve(*args, **kwargs)
+
+    monkeypatch.setattr(prep, "resolve_config_dir", counted)
+    prep._config.cache_clear()
+    try:
+        for _ in range(2):
+            q = qsa_indexer_decode_prep(**inputs)
+            torch.testing.assert_close(q, expected.q, rtol=0, atol=0)
+        assert len(requests) == 1
+        assert requests[0]["arch"] == "gfx942"
+        assert requests[0]["cu_num"] == prep.get_cu_num_device(device.index)
+    finally:
+        prep._config.cache_clear()

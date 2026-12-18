@@ -385,6 +385,49 @@ def test_prep_kernels_compile_once(device):
     assert counts() == first
 
 
+def test_decode_short_warmup_then_long_capture(device, monkeypatch):
+    """Short warmup prepares long-row kernels without repeating the empty launch."""
+    import flydsl.compiler as flyc
+
+    from aiter.ops.flydsl.kernels.qsa import indexer_topk
+
+    for name in ("_launch_parts", "_launch_decode"):
+        monkeypatch.setattr(
+            indexer_topk, name, flyc.jit(getattr(indexer_topk, name).func)
+        )
+    run_variants = launches._run_variants
+    parts_rows = []
+
+    def trace(exe, args, *rest, **kwargs):
+        if exe is indexer_topk._launch_parts:
+            parts_rows.append(args[8])
+        return run_variants(exe, args, *rest, **kwargs)
+
+    monkeypatch.setattr(launches, "_run_variants", trace)
+    short = helpers.decode_case((7,), device, context=64)
+    helpers.run_decode(**short.inputs)
+    assert parts_rows == [0]
+    parts_rows.clear()
+    helpers.run_decode(**short.inputs)
+    assert not parts_rows
+
+    source = helpers.decode_case((196608,), device, context=196608)
+    expected = helpers.reference_prep(source.inputs, source.state, decode=True)
+    q = torch.full_like(expected.q, float("nan"))
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph):
+            out = helpers.run_decode(**source.inputs, q_out=q)
+        assert parts_rows == [source.rows]
+        q.fill_(float("nan"))
+        helpers.reset_state(source)
+        graph.replay()
+        helpers.check_decode(source, out, q=q, expected=expected)
+    finally:
+        torch.cuda.synchronize(device)
+        graph.reset()
+
+
 @pytest.mark.parametrize(
     "lengths,padding,context",
     DECODE_CASES,
@@ -690,6 +733,9 @@ def test_prefill_rejects_alias(device):
     q_alias = source.inputs["qk"].view(-1)[:512].view(1, 4, 128)
     with pytest.raises(ValueError, match="overlap"):
         helpers.run_prefill(**source.inputs, q_out=q_alias)
+    aliased = dict(source.inputs, compressed=source.inputs["key_state"])
+    with pytest.raises(ValueError, match="overlap"):
+        helpers.run_prefill(**aliased)
     for name in helpers.STATE_NAMES:
         assert torch.equal(source.inputs[name], before[name])
 
@@ -1100,6 +1146,8 @@ def main():
     args = parser.parse_args()
     device = helpers._gpu()
     test_prefill_write_plan_validation(device)
+    with pytest.MonkeyPatch.context() as patch:
+        test_decode_short_warmup_then_long_capture(device, patch)
     for row_range in ((3, 100), (0, 0)):
         test_prefill_row_range_without_out(row_range, device)
     for seq, ext in PREFILL_CASES:
