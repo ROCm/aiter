@@ -169,6 +169,7 @@ class Case:
 )
 @pytest.mark.parametrize("has_y_gammas", [False, True])
 @pytest.mark.parametrize("apply_swiglu", [False, True])
+@pytest.mark.parametrize("relu2_limit", [None, 4.0])
 @pytest.mark.parametrize("fused_quant", [False, True])
 @pytest.mark.parametrize("out_mx_quant", [False, True])
 @pytest.mark.parametrize("preshuffled", [False, True])
@@ -181,6 +182,7 @@ def test_op(
     do_scatter,
     has_y_gammas,
     apply_swiglu,
+    relu2_limit,
     fused_quant,
     out_mx_quant,
     preshuffled,
@@ -216,6 +218,12 @@ def test_op(
             pytest.skip("do_gather (TDM async_gather) is not supported on gfx1250.")
         if apply_swiglu and has_y_gammas:
             pytest.skip("Swiglu and gammas are not supported together on gfx1250.")
+
+    if relu2_limit is not None:
+        if apply_swiglu:
+            pytest.skip("relu2_tanh_clamp and swiglu are mutually exclusive.")
+        if backend == "gluon":
+            pytest.skip("relu2_tanh_clamp epilogue is triton-backend only.")
 
     n_out = n // (2 if apply_swiglu else 1)
     if out_mx_quant:
@@ -305,7 +313,15 @@ def test_op(
         rmstol = 4e-2
 
     ref_y = moe_gemm_torch(
-        x_ref, w_ref, bias_ref, rdata, gindx, sindx, gammas, apply_swiglu
+        x_ref,
+        w_ref,
+        bias_ref,
+        rdata,
+        gindx,
+        sindx,
+        gammas,
+        apply_swiglu,
+        relu2_tanh_clamp_limit=relu2_limit,
     )
     if not act_mxfp8 and fused_quant:
         quant_static_scale = ref_y.abs().max().float() / 448.0
@@ -332,6 +348,7 @@ def test_op(
         apply_swiglu,
         preshuffled=preshuffled,
         out_mx_quant=out_mx_quant,
+        relu2_tanh_clamp_limit=relu2_limit,
         backend=backend,
     )
     if out_mx_quant:
