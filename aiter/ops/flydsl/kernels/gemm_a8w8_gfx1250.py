@@ -186,9 +186,7 @@ def launch_gemm_a8w8(
         )
     cluster_k = split_k if cluster_splitk else 1
     use_cluster = cluster_m > 1 or cluster_n > 1 or cluster_splitk
-    short_decode = False
-    # Four M tiles in two-row runs: overlap the next row's LDS reads
-    # with the current WMMA and use TDM for the 128-column output.
+    # Four M tiles in two-row runs: use the row pipeline and TDM stores.
     row_panel = (
         iod_k == 8192
         and unit == 256
@@ -197,11 +195,10 @@ def launch_gemm_a8w8(
         and iod_run == 2
         and tile_m == 64
         and tile_n == 128
-        and tile_k == 256
-        and m_warp == n_warp == 2
-        and num_buffers == 4
+        and (tile_k, m_warp, n_warp, num_buffers) in ((256, 2, 2, 4), (512, 1, 4, 3))
     )
-    short_decode = short_decode or (fast and unit != 128 and not row_panel)
+    paired_panel = row_panel and tile_k == 512
+    short_decode = fast and unit != 128 and not row_panel
     small_panel = (
         iod_k == 5120
         and iod_rows == 8
@@ -214,6 +211,21 @@ def launch_gemm_a8w8(
         and m_warp == 2
         and n_warp == 2
     )
+    unroll_ring = small_panel or paired_panel
+    # The two-wave decode tile has eight WMMA steps and little other
+    # work to hide LDS latency. Wider tiles need a shallower register queue.
+    if paired_panel:
+        k_pipe = 2
+    elif short_decode and unit == 256 and iod_k in (5120, 8192):
+        if (tile_m, tile_n, tile_k, m_warp, n_warp) == (16, 32, 1024, 1, 2):
+            k_pipe = 6
+        elif (tile_m, tile_n, tile_k, m_warp, n_warp) in (
+            (16, 64, 1024, 1, 4),
+            (32, 64, 1024, 2, 2),
+            (32, 64, 512, 2, 2),
+            (64, 64, 512, 2, 2),
+        ):
+            k_pipe = 4 if iod_k == 5120 and tile_k == 1024 else 2
     WMMA_M = WMMA_N = 16
     WMMA_K = 128
     WAVE = 32
@@ -619,15 +631,42 @@ def launch_gemm_a8w8(
                         )
                     half = (domain ^ phase ^ (q >> 2) ^ (q >> 5)) & 1
                 base = (q << 15) + (half << 14) + (col % (16384 // unit)) * unit
-                if const_expr(tile_k > unit):
-                    box, pitch = (tile_k // 256, tile_n * 256), iod.PITCH
-                elif const_expr(tile_n * unit >= 32768):
-                    box, pitch = (tile_n * unit // 16384, iod.GRAN), 32768
+                if const_expr(tile_k == 512 and tile_n == 128):
+                    # Two 64-column granules per 256-K panel, two panels per
+                    # stage. Keep both physical strides in a single TDM load.
+                    tile = (2, (2, iod.GRAN))
+                    stride = (2 * iod.GRAN, (iod.GRAN, 1))
+                    view = _gv(gB_base, fx.Int64(base), tile, (iod.PITCH, (32768, 1)))
+                    atom, coord = fx.rocdl.cdna5.make_tiled_tdm_atom(
+                        fx.rocdl.TensorLoad(),
+                        view,
+                        fx.make_layout(tile, stride),
+                        tile,
+                        num_warps=1,
+                    )
+                    blk = fx.zipped_divide(coord, tile)[None, (0, None)]
+                    _tcopy(
+                        W_B,
+                        atom,
+                        blk,
+                        fx.add_offset(pa, STAGE_A),
+                        tile,
+                        stride,
+                        STAGE_B,
+                        fx.Int32(0),
+                    )
                 else:
-                    box, pitch = (2, tile_n * unit // 2), tile_n * unit // 2
-                view = _gv(gB_base, fx.Int64(base), box, (fx.Int64(pitch), 1))
-                atom, blk = _tdm1(view, box, box[1], b_mask)
-                _tcopy_2d(W_B, atom, blk, fx.add_offset(pa, STAGE_A), box, fx.Int32(0))
+                    if const_expr(tile_k > unit):
+                        box, pitch = (tile_k // 256, tile_n * 256), iod.PITCH
+                    elif const_expr(tile_n * unit >= 32768):
+                        box, pitch = (tile_n * unit // 16384, iod.GRAN), 32768
+                    else:
+                        box, pitch = (2, tile_n * unit // 2), tile_n * unit // 2
+                    view = _gv(gB_base, fx.Int64(base), box, (fx.Int64(pitch), 1))
+                    atom, blk = _tdm1(view, box, box[1], b_mask)
+                    _tcopy_2d(
+                        W_B, atom, blk, fx.add_offset(pa, STAGE_A), box, fx.Int32(0)
+                    )
             else:
                 _tcopy_2d(W_B, atomB, blkB, fx.add_offset(pa, STAGE_A), B_TILE, ktb)
             if const_expr(is_mxscale and not preload):
@@ -1113,7 +1152,7 @@ def launch_gemm_a8w8(
             issue(i, i)
         n_steady = K_TILES - (num_buffers - 1)
         scale_regs = None
-        if const_expr(small_panel):
+        if const_expr(unroll_ring):
             # Gather existing 256-K panels and fold ring indices at compile time.
             steps = iod_k // tile_k
             for j in range_constexpr(steps):

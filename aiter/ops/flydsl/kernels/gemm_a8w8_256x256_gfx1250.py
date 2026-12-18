@@ -205,7 +205,10 @@ def launch_gemm_a8w8_256x256(
     assert (
         use_cluster or cluster_n * cluster_k == 1
     ), "a plain launch has no cluster_n or K splits"
-    cluster_sync_revs = 1 if iod_tail_first else 8
+    # Keep multicast peers together through the 6144-K loop and the
+    # four-buffer short-K grid. The two-buffer persistent grid runs ahead.
+    short_ring = iod_k == 1280 and num_buffers == 4 and persistent_n_tiles == 1
+    cluster_sync_revs = 1 if iod_k == 6144 or short_ring else 8
     m_run_max, m_run_min = 32, 8
     WMMA_M = WMMA_N = 16
     WMMA_K = 128
@@ -262,6 +265,12 @@ def launch_gemm_a8w8_256x256(
         if mx32 and not a_scale_preshuffled
         else 1
     )
+    if iod_k == 1280 and num_buffers == 2 and persistent_n_tiles > 1:
+        # Release the scale slot with its data so the drain can prefetch
+        # the next N tile while this tile writes C.
+        SA_PANEL_STAGES = 1
+    elif short_ring:
+        SA_PANEL_STAGES = 2
     SA_PANEL_WIDTH = SA_PANEL_STAGES * (SUPER_K // 32)
     SA_PANEL_PAD = 4 if SA_PANEL_STAGES > 1 else 0
     SA_PANEL_ROW = SA_PANEL_WIDTH + SA_PANEL_PAD
@@ -2135,29 +2144,39 @@ def launch_gemm_a8w8_256x256(
         # Retire the last steady producer before the shared drain.
         rocdl.s_wait_dscnt(0)
         rocdl.sched_barrier(0)
+
+        def _drain_step(g, has_next):
+            _compute_stage_lean(
+                g,
+                (g + 1) % UNROLL,
+                g % 2,
+                (g + 1) % 2,
+                g // KPAIR,
+                (
+                    pref_delta[g // KPAIR]
+                    if const_expr(DRAIN_PREF[g] or (BB_OK and g == BB_SLOT))
+                    else None
+                ),
+                num_buffers - 2 - g // KPAIR,
+                has_next,
+                False,
+                g % KPAIR == KPAIR - 1,
+                0,
+                n_full * num_buffers + g // KPAIR,
+                prefetch=const_expr(DRAIN_PREF[g] or (BB_OK and g == BB_SLOT)),
+                fence_extra=DRAIN_PREF_BEFORE[g],
+                pref_gate=pref_bb if const_expr(BB_OK and g == BB_SLOT) else None,
+            )
+
         for g in range_constexpr(UNROLL):
-            if g < drain_s * KPAIR:
-                _compute_stage_lean(
-                    g,
-                    (g + 1) % UNROLL,
-                    g % 2,
-                    (g + 1) % 2,
-                    g // KPAIR,
-                    (
-                        pref_delta[g // KPAIR]
-                        if const_expr(DRAIN_PREF[g] or (BB_OK and g == BB_SLOT))
-                        else None
-                    ),
-                    num_buffers - 2 - g // KPAIR,
-                    g < UNROLL - 1,
-                    False,
-                    g % KPAIR == KPAIR - 1,
-                    0,
-                    n_full * num_buffers + g // KPAIR,
-                    prefetch=const_expr(DRAIN_PREF[g] or (BB_OK and g == BB_SLOT)),
-                    fence_extra=DRAIN_PREF_BEFORE[g],
-                    pref_gate=pref_bb if const_expr(BB_OK and g == BB_SLOT) else None,
-                )
+            if const_expr(iod_unit):
+                last = (iod_k // tile_k - 1) % UNROLL
+                if const_expr(g <= last):
+                    # The final live stage can still own the next persistent
+                    # tile's refill. Keep its signal/wait and producer active.
+                    _drain_step(g, g < last or DRAIN_PREF[g])
+            elif g < drain_s * KPAIR:
+                _drain_step(g, g < UNROLL - 1)
         accs = [c_frags[idx].load() for idx in range_constexpr(n_acc)]
 
         if const_expr(c_relocate):

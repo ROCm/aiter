@@ -42,6 +42,11 @@ def test_compute_stage(n, k, seed):
     assert (((g ^ (g >> 3) ^ (g >> 6) ^ phase[g >> 7]) & 1) == domain).all()
     if k == 6144:
         assert (q >> 6).max() > 63
+    if k == 8192:
+        # 128x512 B tile: two 64-column granules from each 256-K panel.
+        tile = g.reshape(n // 128, 2, k // 512, 2).transpose(1, 2)
+        assert (tile.diff(dim=2) == 2).all()
+        assert (tile.diff(dim=3) == 16).all()
     if k == 5120:
         # Both K=512 and K=1024 TDM reads share the same packed K=256 panels.
         for step in (2, 4):

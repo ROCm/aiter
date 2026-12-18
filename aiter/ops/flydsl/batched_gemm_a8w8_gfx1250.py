@@ -688,6 +688,7 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
                 (placed.unit == 128 and tile_k == 128 and tile_n in (128, 256))
                 or (placed.unit == 256 and tile_k == 256 and tile_n in (64, 128, 256))
                 or (placed.unit == 256 and tile_k in (512, 1024) and tile_n in (32, 64))
+                or (placed.unit == 256 and tile_k == 512 and tile_n == 128)
             )
         ):
             raise ValueError(f"incompatible IOD BMM tile: {name!r}")
