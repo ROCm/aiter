@@ -1005,17 +1005,26 @@ def test_prefill_layout_cache_clear_rejects_capture(device):
 def test_indexer_to_sparse_prefill(heads, device):
     from aiter.ops.qsa import qsa_sparse_prefill
 
-    source = helpers.synthetic((2055, 13), (7, 9), device)
+    # Select about a quarter of the long request's groups.
+    source = helpers.synthetic((8195, 13), (7, 9), device)
     indices = helpers.run_prefill(**source.inputs)
-    q = (
-        torch.randn((source.rows, heads, 256), dtype=torch.bfloat16, device=device)
+    generator = torch.Generator(device=device).manual_seed(17)
+    q = torch.randn(
+        (source.rows, heads, 256),
+        generator=generator,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    k = torch.randn(
+        (sum(source.seq_lens), 1, 256),
+        generator=generator,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    v = (
+        torch.randn(k.shape, generator=generator, dtype=torch.bfloat16, device=device)
         * 0.1
     )
-    k = (
-        torch.randn((sum(source.seq_lens), 1, 256), dtype=torch.bfloat16, device=device)
-        * 0.1
-    )
-    v = torch.randn(k.shape, dtype=torch.bfloat16, device=device) * 0.1
     actual = qsa_sparse_prefill(
         q,
         k,
@@ -1044,7 +1053,7 @@ def test_indexer_to_sparse_prefill(heads, device):
         expected,
         actual.float(),
         rtol=0.02,
-        atol=0.02,
+        atol=1e-3,
         msg="QSA indexer to sparse prefill",
     )
     assert err == 0
