@@ -60,16 +60,18 @@ def _local_exponents(words, n: fx.Constexpr[int], lanes: fx.Constexpr[int]):
     return exponent4, exponent8
 
 
-def build_quant_dual_wide(*, tokens, hidden, threads=256, elements=16, prefetch=5):
+def build_quant_dual_wide(*, tokens, hidden, threads=256, elements=16, prefetch=5,
+                          token_capacity=None, runtime_extent=False):
     if (
-        tokens < 4096
+        tokens < 0
         or hidden != 5120
         or elements not in (16, 32)
         or hidden % (32 * elements * prefetch)
         or threads not in (128, 256, 512)
     ):
         raise ValueError("Unsupported wide dual-format quant shape")
-    padded = (tokens + 255) // 256 * 256
+    physical_tokens = tokens if token_capacity is None else token_capacity
+    padded = max(256, (tokens + 255) // 256 * 256)
     rows, parts, lanes = threads // 32, elements // 8, 32 // elements
     reset = max(16, (tokens + 511) // 512)
 
@@ -84,12 +86,14 @@ def build_quant_dual_wide(*, tokens, hidden, threads=256, elements=16, prefetch=
         q8: fx.Pointer,
         s8: fx.Pointer,
         ready: fx.Pointer,
+        execution_tokens: fx.Int32,
     ):
         tid = fx.thread_idx.x
+        live_reset = fx.max(fx.Int32(16), (execution_tokens + 511) // 512) if const_expr(runtime_extent) else fx.Int32(reset)
         if fx.block_idx.x == 0:
             for part in range_constexpr((reset + threads - 1) // threads):
                 index = part * threads + tid
-                if index < reset:
+                if index < live_reset:
                     store(view(ready, fx.Int64), index, fx.Int64(0), fx.Int64)
         lane, wave = tid % 32, tid // 32
         row = fx.block_idx.x * rows + wave
@@ -103,7 +107,7 @@ def build_quant_dual_wide(*, tokens, hidden, threads=256, elements=16, prefetch=
                         + lane * elements
                         + packet * 8
                     )
-                    values.append(_typed_quant_input(x, row, col, hidden, tokens))
+                    values.append(_typed_quant_input(x, row, col, hidden, physical_tokens, execution_tokens, runtime_extent))
                 fragments.append(values)
             for part in range_constexpr(prefetch):
                 col = (group * prefetch + part) * 32 * elements + lane * elements
@@ -139,7 +143,7 @@ def build_quant_dual_wide(*, tokens, hidden, threads=256, elements=16, prefetch=
                     elements8.append(word8[1])
                 packed4 = fx.Vector.from_elements(elements4, fx.Int32)
                 packed8 = fx.Vector.from_elements(elements8, fx.Int32)
-                if const_expr(tokens == padded) or row < tokens:
+                if const_expr(not runtime_extent and tokens == padded) or row < (execution_tokens if const_expr(runtime_extent) else fx.Int32(tokens)):
                     store(
                         view(q4, fx.Int32, unit_elems=parts),
                         row * (hidden // elements) + col // elements,
@@ -168,7 +172,7 @@ def build_quant_dual_wide(*, tokens, hidden, threads=256, elements=16, prefetch=
                 scale8 = scale8 | scale8.shuffle_xor(lanes * 2, 32)
                 if lane % (lanes * 4) == 0:
                     index = row * (hidden // 128) + col // 128
-                    if const_expr(tokens == padded) or row < tokens:
+                    if const_expr(not runtime_extent and tokens == padded) or row < (execution_tokens if const_expr(runtime_extent) else fx.Int32(tokens)):
                         store(view(s4), index, scale4, cache_modifier=24)
                     store(view(s8), index, scale8)
 
@@ -182,23 +186,42 @@ def build_quant_dual_wide(*, tokens, hidden, threads=256, elements=16, prefetch=
         ready: fx.Pointer,
         stream: fx.Stream,
     ):
-        kernel(x, q4, s4, q8, s8, ready).launch(
+        kernel(x, q4, s4, q8, s8, ready, fx.Int32(tokens)).launch(
             grid=(padded // rows,), block=(threads,), stream=stream
         )
+
+
+    @flyc.jit
+    def run_runtime(
+        x: fx.Pointer,
+        q4: fx.Pointer,
+        s4: fx.Pointer,
+        q8: fx.Pointer,
+        s8: fx.Pointer,
+        ready: fx.Pointer,
+        execution_tokens: fx.Int32, stream: fx.Stream,
+    ):
+        kernel(x, q4, s4, q8, s8, ready, execution_tokens).launch(
+            grid=(fx.max(fx.Int32(256), (execution_tokens + 255) // 256 * 256) // rows,), block=(threads,), stream=stream
+        )
+
+    run = run_runtime if runtime_extent else run
 
     return run
 
 
-def build_quant_fp4_apre_wide(*, tokens, hidden, threads=256, tile_h=3584, prefetch=7):
+def build_quant_fp4_apre_wide(*, tokens, hidden, threads=256, tile_h=3584, prefetch=7,
+                              token_capacity=None, runtime_extent=False):
     if (
-        tokens < 4096
+        tokens < 0
         or hidden != 7168
         or threads not in (256, 512)
         or hidden % tile_h
         or tile_h % (512 * prefetch)
     ):
         raise ValueError("Unsupported wide FP4 shared APRE quant profile")
-    padded = (tokens + 255) // 256 * 256
+    physical_tokens = tokens if token_capacity is None else token_capacity
+    padded = max(256, (tokens + 255) // 256 * 256)
     tile_rows, waves, h_tiles = 16, threads // 32, hidden // tile_h
     payload_words, scale_words = tile_rows * tile_h // 8, tile_rows * tile_h // 128
     reset = max(16, (tokens + 511) // 512)
@@ -214,12 +237,14 @@ def build_quant_fp4_apre_wide(*, tokens, hidden, threads=256, tile_h=3584, prefe
         shared_q: fx.Pointer,
         shared_scales: fx.Pointer,
         ready: fx.Pointer,
+        execution_tokens: fx.Int32,
     ):
         tid = fx.thread_idx.x
+        live_reset = fx.max(fx.Int32(16), (execution_tokens + 511) // 512) if const_expr(runtime_extent) else fx.Int32(reset)
         if fx.block_idx.x == 0:
             for part in range_constexpr((reset + threads - 1) // threads):
                 index = part * threads + tid
-                if index < reset:
+                if index < live_reset:
                     store(view(ready, fx.Int64), index, fx.Int64(0), fx.Int64)
         lane, wave = tid % 32, tid // 32
         m_group, h_tile = fx.block_idx.x // h_tiles, fx.block_idx.x % h_tiles
@@ -238,10 +263,10 @@ def build_quant_fp4_apre_wide(*, tokens, hidden, threads=256, tile_h=3584, prefe
                     fragments.append(
                         [
                             _typed_quant_input(
-                                x, row, h_tile * tile_h + first, hidden, tokens
+                                x, row, h_tile * tile_h + first, hidden, physical_tokens, execution_tokens, runtime_extent
                             ),
                             _typed_quant_input(
-                                x, row, h_tile * tile_h + first + 8, hidden, tokens
+                                x, row, h_tile * tile_h + first + 8, hidden, physical_tokens, execution_tokens, runtime_extent
                             ),
                         ]
                     )
@@ -275,7 +300,7 @@ def build_quant_fp4_apre_wide(*, tokens, hidden, threads=256, tile_h=3584, prefe
                         logical = logical ^ (((logical >> 6) & 7) << 2)
                         fx.ptr_store(word, qp.ptr + logical)
                     packed = fx.Vector.from_elements(output_words, fx.Int32)
-                    if const_expr(tokens == padded) or row < tokens:
+                    if const_expr(not runtime_extent and tokens == padded) or row < (execution_tokens if const_expr(runtime_extent) else fx.Int32(tokens)):
                         store(
                             qb,
                             row * (hidden // 16) + col // 16,
@@ -309,7 +334,7 @@ def build_quant_fp4_apre_wide(*, tokens, hidden, threads=256, tile_h=3584, prefe
                 )
                 value = fx.Int32(sp.ptr[scale_column * tile_rows + scale_row])
                 row = m_group * tile_rows + scale_row
-                if const_expr(tokens == padded) or row < tokens:
+                if const_expr(not runtime_extent and tokens == padded) or row < (execution_tokens if const_expr(runtime_extent) else fx.Int32(tokens)):
                     store(
                         sb,
                         row * (hidden // 128) + h_tile * (tile_h // 128) + scale_column,
@@ -341,9 +366,26 @@ def build_quant_fp4_apre_wide(*, tokens, hidden, threads=256, tile_h=3584, prefe
         ready: fx.Pointer,
         stream: fx.Stream,
     ):
-        kernel(x, q, scales, shared_q, shared_scales, ready).launch(
+        kernel(x, q, scales, shared_q, shared_scales, ready, fx.Int32(tokens)).launch(
             grid=(padded // tile_rows * h_tiles,), block=(threads,), stream=stream
         )
+
+
+    @flyc.jit
+    def run_runtime(
+        x: fx.Pointer,
+        q: fx.Pointer,
+        scales: fx.Pointer,
+        shared_q: fx.Pointer,
+        shared_scales: fx.Pointer,
+        ready: fx.Pointer,
+        execution_tokens: fx.Int32, stream: fx.Stream,
+    ):
+        kernel(x, q, scales, shared_q, shared_scales, ready, execution_tokens).launch(
+            grid=(fx.max(fx.Int32(256), (execution_tokens + 255) // 256 * 256) // tile_rows * h_tiles,), block=(threads,), stream=stream
+        )
+
+    run = run_runtime if runtime_extent else run
 
     run.compile_hints["llvm_options"] = {"amdgpu-sched-strategy": "max-ilp"}
     return run

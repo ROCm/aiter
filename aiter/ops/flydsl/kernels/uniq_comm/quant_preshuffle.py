@@ -243,6 +243,8 @@ def _typed_quant_input(
     column: fx.Int32,
     hidden: fx.Constexpr[int],
     tokens: fx.Constexpr[int],
+    valid_tokens: fx.Int32 = 0,
+    runtime_extent: fx.Constexpr[bool] = False,
 ):
     # Preserve the accepted small-offset path and widen before multiplication
     # when the input crosses 4 GiB. Only the within-row column enters VADDR.
@@ -253,25 +255,27 @@ def _typed_quant_input(
     base = fx.Int64(buf_base_i64(x)) + row_bytes
     ptype = fx.PointerType.get(fx.BFloat16.ir_type, fx.AddressSpace.Global, 16)
     pointer = fx.inttoptr(ptype, base) + column
-    if const_expr(tokens % 256 == 0):
+    if const_expr(not runtime_extent and tokens > 0 and tokens % 256 == 0):
         return fx.generic_load(pointer, count=8, nontemporal=True)
     values = fx.Vector.filled(8, 0.0, fx.BFloat16)
-    if row < tokens:
+    if row < (valid_tokens if const_expr(runtime_extent) else fx.Int32(tokens)):
         values = fx.generic_load(pointer, count=8, nontemporal=True)
     return values
 
 
-def build_quant_preshuffle(*, tokens, hidden):
+def build_quant_preshuffle(*, tokens, hidden, token_capacity=None, runtime_extent=False):
     """Use a small LDS transpose to coalesce the additional shared-APRE stores."""
     from .ep4_quant_route_config import quant_profile
     profile = quant_profile(tokens, hidden)
     if profile is not None and profile[0] == "apre_wide":
         from .quant_ep4_tuned import build_quant_fp4_apre_wide
         return build_quant_fp4_apre_wide(tokens=tokens, hidden=hidden,
-                                       threads=profile[1], tile_h=profile[2], prefetch=profile[3])
-    if tokens < 4096 or hidden not in (5120, 7168):
-        raise ValueError("Unique communication requires T>=4096/H5120 or H7168")
-    shared_tokens = (tokens + 255) // 256 * 256
+                                       threads=profile[1], tile_h=profile[2], prefetch=profile[3],
+                                       token_capacity=token_capacity, runtime_extent=runtime_extent)
+    if tokens < 0 or hidden not in (5120, 7168):
+        raise ValueError("Unique quant requires nonnegative local width and H5120 or H7168")
+    physical_tokens = tokens if token_capacity is None else token_capacity
+    shared_tokens = max(256, (tokens + 255) // 256 * 256)
     threads = profile[1] if profile is not None and profile[0] == "apre" else 512
     small_tokens = hidden == 7168 and tokens in (4096, 6144)
     tile_h = (profile[2] if profile is not None and profile[0] == "apre"
@@ -340,10 +344,12 @@ def build_quant_preshuffle(*, tokens, hidden):
         shared_q: fx.Pointer,
         shared_scales: fx.Pointer,
         dispatch_ready: fx.Pointer,
+        execution_tokens: fx.Int32,
     ):
         tid = fx.thread_idx.x
+        reset = fx.max(fx.Int32(16), (execution_tokens + 511) // 512) if const_expr(runtime_extent) else fx.Int32(reset_ready_chunks)
         if const_expr(reset_ready_chunks <= threads):
-            if (fx.block_idx.x == 0) & (tid < reset_ready_chunks):
+            if (fx.block_idx.x == 0) & (tid < reset):
                 store(view(dispatch_ready, fx.Int64), tid, fx.Int64(0), fx.Int64)
         else:
             if fx.block_idx.x == 0:
@@ -380,7 +386,7 @@ def build_quant_preshuffle(*, tokens, hidden):
                     within = (group * max(input_prefetch, 1) + part) * 256 + lane * 8
                     fragments.append(
                         _typed_quant_input(
-                            x, row, h_tile * tile_h + within, hidden, tokens
+                            x, row, h_tile * tile_h + within, hidden, physical_tokens, execution_tokens, runtime_extent
                         )
                     )
                 output_exponents = []
@@ -398,7 +404,7 @@ def build_quant_preshuffle(*, tokens, hidden):
                         )
                     )
                     output_exponents.append(exponent)
-                    if const_expr(shared_tokens == tokens) or row < tokens:
+                    if const_expr(not runtime_extent and shared_tokens == tokens) or row < (execution_tokens if const_expr(runtime_extent) else fx.Int32(tokens)):
                         store(
                             qb,
                             row * (hidden // 8) + col // 8,
@@ -454,8 +460,8 @@ def build_quant_preshuffle(*, tokens, hidden):
                     + scale_column
                 )
                 if (
-                    const_expr(shared_tokens == tokens)
-                    or m_group * tile_rows + scale_row < tokens
+                    const_expr(not runtime_extent and shared_tokens == tokens)
+                    or m_group * tile_rows + scale_row < (execution_tokens if const_expr(runtime_extent) else fx.Int32(tokens))
                 ):
                     store(sb, scale_offset, scale_value, cache_modifier=dispatch_cpol)
         for part in range_constexpr((scale_words + threads - 1) // threads):
@@ -487,11 +493,30 @@ def build_quant_preshuffle(*, tokens, hidden):
         dispatch_ready: fx.Pointer,
         stream: fx.Stream,
     ):
-        kernel(x, q, scales, shared_q, shared_scales, dispatch_ready).launch(
+        kernel(x, q, scales, shared_q, shared_scales, dispatch_ready, fx.Int32(tokens)).launch(
             grid=(shared_tokens // tile_rows * h_tiles,),
             block=(threads,),
             stream=stream,
         )
+
+
+    @flyc.jit
+    def run_runtime(
+        x: fx.Pointer,
+        q: fx.Pointer,
+        scales: fx.Pointer,
+        shared_q: fx.Pointer,
+        shared_scales: fx.Pointer,
+        dispatch_ready: fx.Pointer,
+        execution_tokens: fx.Int32, stream: fx.Stream,
+    ):
+        kernel(x, q, scales, shared_q, shared_scales, dispatch_ready, execution_tokens).launch(
+            grid=(fx.max(fx.Int32(256), (execution_tokens + 255) // 256 * 256) // tile_rows * h_tiles,),
+            block=(threads,),
+            stream=stream,
+        )
+
+    run = run_runtime if runtime_extent else run
 
     # Keep the accepted algorithm's compiler strategy for the geometry sweep.
     # Each new workgroup geometry still requires independent measured acceptance.

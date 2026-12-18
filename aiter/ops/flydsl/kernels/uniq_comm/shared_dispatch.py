@@ -33,36 +33,45 @@ BLOCK_THREADS = 128
 
 
 def build_shared128_fused(
-    *, rank, world, tokens, hidden, inter, experts, route_k, offsets, role_mask=3
+    *, rank, world, tokens, hidden, inter, experts, route_k, offsets, role_mask=3,
+    token_capacity=None, local_tokens=None, runtime_extent=False
 ):
+    if local_tokens is not None and local_tokens != tokens:
+        raise ValueError("Shared token counts are runtime launch arguments, not factory configuration")
+    dispatch_tokens = tokens
+    if not 0 <= tokens <= dispatch_tokens:
+        raise ValueError("Shared width exceeds the EP execution width")
     if role_mask not in (1, 2, 3):
         raise ValueError("role_mask must select shared (1), dispatch (2), or both (3)")
     selected_roles = role_mask
     if (
         (world, hidden, inter, experts, route_k)
         not in ((4, 7168, 2048, 64, 8), (4, 5120, 2304, 96, 6))
-        or tokens < 4096
+        or dispatch_tokens < 4096
         or not 0 <= rank < world
     ):
         raise ValueError("Unsupported EP4 unique-communication shared profile")
-    shared_tokens = (tokens + 255) // 256 * 256
+    shared_tokens = max(256, (tokens + 255) // 256 * 256)
     mode = "sdma_uc48"
     strategy, expert_sched = "max-ilp", True
-    g2_output_waves, deferred_output = 1, True
+    generic_tokens = 4096 <= tokens <= 32768 and tokens not in (4096, 6144, 8192, 16384)
+    short_shared = generic_tokens and hidden == 7168 and tokens < 5632
+    multi_output = short_shared and tokens >= 4864
+    g2_output_waves, deferred_output = (4 if multi_output else 1), True
     g1_b_align, g2_pair_align = 32768, 16384
-    code_prefetch, prologue_prefetch = True, True
-    g1_register_map, g2_register_map = 1, 0
-    g1_input_scope, g1_scale_hint = 2, 2 if hidden == 7168 else -1
-    g1_scale_first, g2_scale_first = True, True
-    g2_output_owner = 3
-    g2_dslead = 3
+    code_prefetch, prologue_prefetch = not multi_output, True
+    g1_register_map, g2_register_map = 1, int(multi_output)
+    g1_input_scope, g1_scale_hint = 2, (0 if short_shared else 2) if hidden == 7168 else -1
+    g1_scale_first, g2_scale_first = not multi_output, True
+    g2_output_owner = 0 if multi_output else 3
+    g2_dslead = 2 if multi_output else (4 if short_shared else 3)
     g2_tdm_waves, g2_a_hint = 2, 2
     stage_masks = False
     acc_init = 0
     a_hint, b_hint = -1, 2
     option = {
         "cm": 1,
-        "cn": (8 if tokens in (4096, 6144) else 4) if inter == 2048 else 1,
+        "cn": (8 if tokens in (4096, 6144) or generic_tokens and tokens < 8192 else 4) if inter == 2048 else 1,
         "bm": 256,
         "bn": 256,
         "bk": 256,
@@ -83,7 +92,7 @@ def build_shared128_fused(
         else DISPATCH_WORKERS
     )
     bk, mw, nw, buffers = (option[key] for key in ("bk", "mw", "nw", "buffers"))
-    shared_worker_limit = 192 if tokens in (4096, 6144) else SHARED_WORKERS
+    shared_worker_limit = 256 if generic_tokens else (192 if tokens in (4096, 6144) else SHARED_WORKERS)
     shared_workers = min(shared_worker_limit, shared_tokens // bm * cn)
     if shared_workers % (cm * cn) or dispatch_workers % (cm * cn):
         raise ValueError("Physical clusters must not straddle role boundaries")
@@ -104,7 +113,7 @@ def build_shared128_fused(
         "has_bias": 0,
         "quant_wmma_rep": 8,
         "next_stage_prefetch": 1,
-        "num_waves_per_tensor_tdm": 2,
+        "num_waves_per_tensor_tdm": 4 if multi_output else 2,
         "tdm_as_in_prologue": 0,
         "tdm_b_th": 0,
         "enable_ep_scatter": 0,
@@ -124,6 +133,7 @@ def build_shared128_fused(
         "lds_base": holder,
         "inline_dense": 1,
         "tdm_snop": 1,
+        "shared_issue_group": 2 if multi_output else 0,
     }
     g1, block1, _, _, info1 = build_gemm_a8w4_tdm_task(
         K=hidden,
@@ -156,13 +166,14 @@ def build_shared128_fused(
         cluster_n=cn if option["g2_next"] else 1,
         inline_ring=int(option["ring"] > 1),
         persistent_workers=shared_workers if option["g2_next"] else 0,
+        shared_acc_init=int(short_shared),
         shared_a_hint=g2_a_hint,
         shared_b_hint=b_hint,
         shared_input_scope=2,
         shared_overlap_output=int(deferred_output),
         shared_overlap_dslead=g2_dslead,
-        shared_overlap_pad=16,
-        shared_counted_c_wait=1,
+        shared_overlap_pad=8 if short_shared else 16,
+        shared_counted_c_wait=0 if multi_output else 1,
         shared_output_wave_start=g2_output_owner,
         shared_output_waves=g2_output_waves,
         shared_pair_align=g2_pair_align,
@@ -182,12 +193,13 @@ def build_shared128_fused(
     sdma, chunks = build_communication(
         rank=rank,
         world=world,
-        tokens=tokens,
+        tokens=dispatch_tokens,
         hidden=hidden,
         experts=experts,
         route_k=route_k,
         offsets=offsets,
         dispatch_workers=dispatch_workers,
+        token_capacity=token_capacity, local_tokens=tokens, runtime_extent=runtime_extent,
     )
     name = f"uniq_c402_cn8_q2_exact_s{shared_workers}_d{dispatch_workers}_c512_{mode}_h{hidden}_i{inter}"
     if role_mask != 3:
@@ -291,7 +303,10 @@ def build_shared128_fused(
         dev_comm: fx.Int64,
         sdma_epoch: fx.Pointer,
         role_mask: fx.Int32,
+        execution_tokens: fx.Int32,
     ):
+        live_shared = (fx.max(fx.Int32(256), (execution_tokens + 255) // 256 * 256)
+                       if const_expr(runtime_extent) else fx.Int32(shared_tokens))
         raw = fx.SharedAllocator(static=True).allocate(arena_bytes)._ptr
         holder[0] = fx.inttoptr(
             fx.PointerType.get(fx.Int8.ir_type, fx.AddressSpace.Shared, 16),
@@ -325,13 +340,13 @@ def build_shared128_fused(
                                 ends,
                                 s2,
                                 ends,
-                                fx.Int32(shared_tokens),
+                                live_shared,
                                 fx.Int32(2 * inter),
                                 fx.Float32(float("inf")),
                                 fx.Float32(1),
                                 fx.Float32(0),
                                 panel * cn + n_owner,
-                                fx.Int32(shared_tokens),
+                                live_shared,
                                 fx.Int32(0),
                                 m_begin,
                                 (
@@ -364,7 +379,7 @@ def build_shared128_fused(
                     # read uses DEV scope, including fresh input replays.
                     cluster.cluster_barrier()
                     if (role_mask & 9) != 0 if stage_masks else True:
-                        if const_expr(hidden == 7168 and shared_tokens // bm == shared_workers // cn):
+                        if const_expr(hidden == 7168 and shared_tokens // bm == shared_workers // cn and not multi_output):
                             prefetch_shared_g2()
                         if const_expr(hidden == 7168 and tokens == 16384):
                             llvm_dialect.InlineAsmOp(res=None, operands_=[],
@@ -384,13 +399,13 @@ def build_shared128_fused(
                                     ends,
                                     s2,
                                     ends,
-                                    fx.Int32(shared_tokens),
+                                    live_shared,
                                     fx.Int32(hidden),
                                     fx.Float32(float("inf")),
                                     fx.Float32(1),
                                     fx.Float32(0),
                                     panel * cn + n_owner,
-                                    fx.Int32(shared_tokens),
+                                    live_shared,
                                     fx.Int32(0),
                                     m_begin + by,
                                     (
@@ -419,11 +434,11 @@ def build_shared128_fused(
                     cluster.cluster_barrier()
 
                 m_owner = bx // cn
-                if const_expr(shared_tokens // bm == shared_workers // cn):
+                if const_expr(not runtime_extent and shared_tokens // bm == shared_workers // cn):
                     run_shared(m_owner * cm)
                 else:
                     for m_begin in range(
-                        m_owner * cm, shared_tokens // bm, shared_workers // cn * cm
+                        m_owner * cm, live_shared // bm, shared_workers // cn * cm
                     ):
                         run_shared(m_begin)
         else:
@@ -439,7 +454,7 @@ def build_shared128_fused(
                     sdma_epoch,
                     state,
                     worker,
-                    fx.recast_iter(fx.Int64, holder[0]),
+                    fx.recast_iter(fx.Int64, holder[0]), execution_tokens,
                 )
 
     compile_hints = {
@@ -467,7 +482,10 @@ def build_shared128_fused(
         "ready_reset_entries": chunks,
         "metadata_ready_producers": 8,
         "sdma_queues": 4,
-        "sdma_active_queues": 2 if tokens in (4096, 6144) else 4,
+        "sdma_active_queues": 4 if token_capacity is not None else (2 if dispatch_tokens in (4096, 6144) else 4),
+        "token_capacity": token_capacity or dispatch_tokens,
+        "execution_tokens": dispatch_tokens,
+        "shared_tokens": tokens,
         "local_sdma_completion": True,
         "full_rank_source_lifetime_rendezvous": True,
     }
@@ -517,13 +535,69 @@ def build_shared128_fused(
             ready,
             dev_comm,
             sdma_epoch,
-            fx.Int32(role_mask),
+            fx.Int32(role_mask), fx.Int32(tokens),
             value_attrs=attrs,
         ).launch(
             grid=(grid_workers // cm, cm),
             block=(BLOCK_THREADS,),
             stream=stream,
         )
+
+
+    @flyc.jit
+    def public_launch_runtime(
+        a1: fx.Pointer,
+        s1: fx.Pointer,
+        w1: fx.Pointer,
+        ws1: fx.Pointer,
+        a2: fx.Pointer,
+        s2: fx.Pointer,
+        w2: fx.Pointer,
+        ws2: fx.Pointer,
+        output: fx.Pointer,
+        ends: fx.Pointer,
+        q: fx.Pointer,
+        scales: fx.Pointer,
+        ids: fx.Pointer,
+        weights: fx.Pointer,
+        arena: fx.Int64,
+        counters: fx.Pointer,
+        state: fx.Pointer,
+        ready: fx.Pointer,
+        dev_comm: fx.Int64,
+        sdma_epoch: fx.Pointer,
+        execution_tokens: fx.Int32, stream: fx.Stream,
+    ):
+        kernel(
+            a1,
+            s1,
+            w1,
+            ws1,
+            a2,
+            s2,
+            w2,
+            ws2,
+            output,
+            ends,
+            q,
+            scales,
+            ids,
+            weights,
+            arena,
+            counters,
+            state,
+            ready,
+            dev_comm,
+            sdma_epoch,
+            fx.Int32(role_mask), execution_tokens,
+            value_attrs=attrs,
+        ).launch(
+            grid=(grid_workers // cm, cm),
+            block=(BLOCK_THREADS,),
+            stream=stream,
+        )
+
+    public_launch = public_launch_runtime if runtime_extent else public_launch
 
     public_launch.compile_hints.update(compile_hints)
     public_launch.fused_info = dict(fused_info)

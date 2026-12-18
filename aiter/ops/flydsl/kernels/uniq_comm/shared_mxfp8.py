@@ -63,7 +63,7 @@ def _quantize_group(values, output, scales, offset, scale_offset):
 
 
 def build_shared_fp8_quant(*, tokens, hidden):
-    padded = (tokens + 255) // 256 * 256
+    padded = max(256, (tokens + 255) // 256 * 256)
     groups = hidden // 32
     threads = 128
 
@@ -130,19 +130,22 @@ def _fp8_operand(data, scales, row, kt, width):
 
 
 def build_shared8_fused(
-    *, rank, world, tokens, hidden, inter, experts, route_k, offsets, role_mask=3
+    *, rank, world, tokens, hidden, inter, experts, route_k, offsets, role_mask=3,
+    token_capacity=None, local_tokens=None
 ):
+    dispatch_tokens = tokens
+    tokens = tokens if local_tokens is None else local_tokens
     if (
         (world, hidden, inter, experts, route_k)
         not in ((4, 7168, 2048, 64, 8), (4, 5120, 2304, 96, 6))
-        or tokens < 4096
+        or dispatch_tokens < 4096 or not 0 <= tokens <= dispatch_tokens
         or not 0 <= rank < world
         or role_mask not in (1, 3)
     ):
         raise ValueError(
             "Unsupported EP4 MXFP8 shared/dispatch profile"
         )
-    padded = (tokens + 255) // 256 * 256
+    padded = max(256, (tokens + 255) // 256 * 256)
     threads, waves, tile_m = 128, 4, 16
     shared_workers = min(128, padded // tile_m)
     cn = 8 if tokens in (4096, 6144) else 4
@@ -154,12 +157,13 @@ def build_shared8_fused(
     sdma, chunks = build_communication(
         rank=rank,
         world=world,
-        tokens=tokens,
+        tokens=dispatch_tokens,
         hidden=hidden,
         experts=experts,
         route_k=route_k,
         offsets=offsets,
         dispatch_workers=dispatch_workers,
+        token_capacity=token_capacity, local_tokens=tokens,
     )
     grid_workers = shared_workers + (dispatch_workers if role_mask & 2 else 0)
     lds_bytes = tile_m * inter * 2

@@ -15,6 +15,7 @@ from flydsl.expr import const_expr
 from aiter.ops.flydsl.kernels.tensor_shim import buf_copy_store as store
 from aiter.ops.flydsl.kernels.tensor_shim import ptr_buf_tensor as view
 
+from .execution_extent import check_extent, runtime_rows
 from .route_pack_expert_ranges import copy_expert_range
 from .route_pack_histogram_overlap import produce_deferred_hist_ready
 from .route_pack_prefix import scan_replicated_prefix_wide
@@ -35,6 +36,9 @@ def build_route_split(
     route_k=8,
     workers=768,
     output_banks=4,
+    token_capacity=None,
+    token_counts=None,
+    runtime_extent=False,
 ):
     """Frozen M32 named-ASYNC route+pack with canonical M256 padding."""
     if (world, hidden, experts, route_k) not in (
@@ -42,14 +46,16 @@ def build_route_split(
         (4, 5120, 96, 6),
     ) or tokens < 4096:
         raise ValueError("Unsupported EP4 retained route+pack geometry")
-    if capacity != (world * tokens * route_k + experts * 255 + 255) // 256 * 256:
+    physical_tokens, source_counts = check_extent(tokens, token_capacity, token_counts, world)
+    live_capacity = (sum(source_counts) * route_k + experts * 255 + 255) // 256 * 256
+    if capacity < live_capacity:
         raise ValueError(
             "Route capacity must include every origin and M256 expert padding"
         )
     if type(rank) is not int or not 0 <= rank < world:
         raise ValueError("rank must identify one of the four EP ranks")
     chunks = 64
-    entries = world * tokens * route_k
+    entries = world * (physical_tokens if runtime_extent else tokens) * route_k
     # Keep the accepted 64-producer prefix/publication ABI. Only each
     # producer's entry span changes; vector8 tails use bounded buffer accesses.
     chunk_size = (entries + chunks * 512 - 1) // (chunks * 512) * 512
@@ -106,11 +112,12 @@ def build_route_split(
         output: fx.Pointer,
         output_scales: fx.Pointer,
         state: fx.Pointer,
+        n0: fx.Int32, n1: fx.Int32, n2: fx.Int32, n3: fx.Int32,
     ):
         metadata = (
             fx.SharedAllocator().allocate(fx.Array[fx.Int32, metadata_entries]).peek()
         )
-        if const_expr(chunk_size > threads * count_vector * 2):
+        if const_expr(runtime_extent or chunk_size > threads * count_vector * 2):
             produce_streaming_buckets(
                 ids,
                 buckets,
@@ -128,6 +135,7 @@ def build_route_split(
                 state,
                 fx.Int32(0),
                 -1,
+                tokens, physical_tokens, source_counts, route_k, runtime_extent, n0, n1, n2, n3,
             )
         else:
             produce_deferred_hist_ready(
@@ -147,6 +155,7 @@ def build_route_split(
                 count_vector,
                 producer_histogram_groups,
                 fx.block_idx.x,
+                tokens, physical_tokens, source_counts, route_k,
             )
         # Complete every producing wave before the sequential pack launch.
         # HIP stream ordering replaces only cross-WG publication/polling.
@@ -175,6 +184,7 @@ def build_route_split(
         output: fx.Pointer,
         output_scales: fx.Pointer,
         state: fx.Pointer,
+        n0: fx.Int32, n1: fx.Int32, n2: fx.Int32, n3: fx.Int32,
     ):
         tid, bid = fx.thread_idx.x, fx.block_idx.x
         allocator = fx.SharedAllocator()
@@ -233,7 +243,9 @@ def build_route_split(
         )
         inv4 = view(inverse, fx.Int32, unit_elems=4, unit_stride=1)
         for row in range(
-            total_end + (bid * threads + tid) * 4, capacity, workers * threads * 4
+            total_end + (bid * threads + tid) * 4,
+            runtime_rows(n0, n1, n2, n3, experts, route_k) if const_expr(runtime_extent) else fx.Int32(live_capacity),
+            workers * threads * 4
         ):
             store(
                 inv4,
@@ -339,7 +351,8 @@ def build_route_split(
             row_weights,
             output,
             output_scales,
-            state,
+            state, fx.Int32(source_counts[0]), fx.Int32(source_counts[1]),
+            fx.Int32(source_counts[2]), fx.Int32(source_counts[3]),
         ).launch(grid=(chunks, 1, 1), block=(threads, 1, 1), stream=stream)
         kernel(
             ids,
@@ -358,15 +371,88 @@ def build_route_split(
             row_weights,
             output,
             output_scales,
-            state,
+            state, fx.Int32(source_counts[0]), fx.Int32(source_counts[1]),
+            fx.Int32(source_counts[2]), fx.Int32(source_counts[3]),
         ).launch(
             grid=(workers, 1, 1),
             block=(threads, 1, 1),
             stream=stream,
         )
 
+
+    @flyc.jit
+    def run_runtime(
+        ids: fx.Pointer,
+        payload: fx.Pointer,
+        scales: fx.Pointer,
+        weights: fx.Pointer,
+        buckets: fx.Pointer,
+        histogram: fx.Pointer,
+        prefix: fx.Pointer,
+        counts: fx.Pointer,
+        starts: fx.Pointer,
+        ends: fx.Pointer,
+        cursors: fx.Pointer,
+        routes: fx.Pointer,
+        inverse: fx.Pointer,
+        row_weights: fx.Pointer,
+        output: fx.Pointer,
+        output_scales: fx.Pointer,
+        state: fx.Pointer,
+        n0: fx.Int32, n1: fx.Int32, n2: fx.Int32, n3: fx.Int32, stream: fx.Stream,
+    ):
+        bucket_kernel(
+            ids,
+            payload,
+            scales,
+            weights,
+            buckets,
+            histogram,
+            prefix,
+            counts,
+            starts,
+            ends,
+            cursors,
+            routes,
+            inverse,
+            row_weights,
+            output,
+            output_scales,
+            state, n0, n1,
+            n2, n3,
+        ).launch(grid=(chunks, 1, 1), block=(threads, 1, 1), stream=stream)
+        kernel(
+            ids,
+            payload,
+            scales,
+            weights,
+            buckets,
+            histogram,
+            prefix,
+            counts,
+            starts,
+            ends,
+            cursors,
+            routes,
+            inverse,
+            row_weights,
+            output,
+            output_scales,
+            state, n0, n1,
+            n2, n3,
+        ).launch(
+            grid=(workers, 1, 1),
+            block=(threads, 1, 1),
+            stream=stream,
+        )
+
+    run = run_runtime if runtime_extent else run
+
     return {
         "run": run,
+        "live_capacity": live_capacity,
+        "token_capacity": physical_tokens,
+        "token_counts": source_counts,
         "backend": "split",
         "chunks": chunks,
         "compile_hints": {"waves_per_eu": 8},

@@ -11,6 +11,7 @@ import fcntl
 import hashlib
 import importlib.util
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -28,6 +29,16 @@ _PLACEMENT = """
     if (engineId != channel)
       throw std::runtime_error("Unexpected MORI EP4/Q4 queue creation order");
     engineId = (group * 4 + channel + 4) % 16;
+  }
+  // Same Q4 creation order, queue bank and packet/signal ABI. This separate
+  // policy only compares physical engine placement in the original domain.
+  static std::atomic<unsigned> candidateSequence{0};
+  if (setting && std::atoi(setting) == 4) {
+    const unsigned ordinal = candidateSequence.fetch_add(1);
+    const unsigned group = (ordinal / 4) % 3, channel = ordinal % 4;
+    if (engineId != channel)
+      throw std::runtime_error("Unexpected MORI EP4/Q4 candidate creation order");
+    engineId = (channel * 4 + group + 0) % 16;
   }
 """
 
@@ -72,9 +83,14 @@ def build_sdma_cco():
     if "&&" in link_args or ";" in link_args:
         raise RuntimeError("Unsupported MORI linker wrapper")
     source = Path(entry["file"]).read_text()
-    anchor = "SdmaQueue::SdmaQueue(uint32_t localNodeId, uint32_t engineId) {"
-    if source.count(anchor) != 1:
-        raise RuntimeError("MORI SDMA constructor ABI changed")
+    # Both installed MORI revisions have the same two-uint32_t constructor.
+    # The first parameter was renamed without changing the queue or CCO ABI.
+    constructors = list(re.finditer(
+        r"SdmaQueue::SdmaQueue\(\s*uint32_t (?:localNodeId|hsakmtNodeId),"
+        r"\s*uint32_t engineId\)\s*\{", source))
+    if len(constructors) != 1:
+        raise RuntimeError("Unsupported MORI SDMA constructor signature")
+    anchor = constructors[0].group()
     source = "#include <atomic>\n" + source.replace(anchor, anchor + _PLACEMENT)
     archive = build / "src/application/libmori_application_static.a"
     installed = build / "src/cco/libmori_cco.so"

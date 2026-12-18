@@ -20,11 +20,13 @@ def supports_route_pack(*, world, tokens, hidden, experts, route_k, capacity):
     return (
         (world, hidden, experts, route_k) in ((4, 7168, 64, 8), (4, 5120, 96, 6))
         and tokens >= 4096
-        and capacity == (world * tokens * route_k + experts * 255 + 255) // 256 * 256
+        and capacity >= (world * tokens * route_k + experts * 255 + 255) // 256 * 256
     )
 
 
-def build_route_pack(*, rank, world, tokens, hidden, experts, route_k, capacity):
+def build_route_pack(*, rank, world, tokens, hidden, experts, route_k, capacity,
+                     token_capacity=None, token_counts=None, runtime_extent=False,
+                     profile_tokens=None):
     """Build the accepted split or cooperative launch without reading device metadata."""
     dimensions = (rank, world, tokens, hidden, experts, route_k, capacity)
     if any(type(value) is not int for value in dimensions):
@@ -39,12 +41,17 @@ def build_route_pack(*, rank, world, tokens, hidden, experts, route_k, capacity)
     ):
         raise ValueError("Unsupported EP4 retained route+pack profile")
     from .ep4_quant_route_config import route_profile
-    profile = route_profile(tokens, hidden, experts, route_k)
+    if profile_tokens is not None and (type(profile_tokens) is not int
+                                      or not 4096 <= profile_tokens <= tokens):
+        raise ValueError("Route profile must be a retained representative within its execution bound")
+    profile = route_profile(tokens if profile_tokens is None else profile_tokens,
+                            hidden, experts, route_k)
     if profile is not None and profile[0] == "split":
         from .route_pack_ep4_split import build_route_split
         result = build_route_split(rank=rank, world=world, tokens=tokens, hidden=hidden,
                                    experts=experts, route_k=route_k, capacity=capacity,
-                                   workers=profile[1])
+                                   workers=profile[1], token_capacity=token_capacity,
+                                   token_counts=token_counts, runtime_extent=runtime_extent)
         result["configuration"] = f"split_w{profile[1]}_b4_c64_m32"
         return result
     options = {}
@@ -59,6 +66,7 @@ def build_route_pack(*, rank, world, tokens, hidden, experts, route_k, capacity)
         experts=experts,
         route_k=route_k,
         capacity=capacity,
+        token_capacity=token_capacity, token_counts=token_counts, runtime_extent=runtime_extent,
         **options,
     )
     result["configuration"] = (

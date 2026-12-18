@@ -56,12 +56,15 @@ def _mix_first_bf16(first, second):
     return fx.Vector.from_elements(values, fx.Float32)
 
 
-def build_routed_combine(*, world, tokens, hidden, experts, route_k):
+def build_routed_combine(*, world, tokens, hidden, experts, route_k, token_capacity=None, runtime_extent=False):
     """One wave owns a token; missing rank contributions are exactly zero."""
     if (world, hidden, experts, route_k) not in (
         (4, 7168, 64, 8), (4, 5120, 96, 6)
-    ) or tokens < 4096:
+    ) or tokens < 0:
         raise ValueError("Unsupported EP4 unique-communication combine profile")
+    physical_tokens = tokens if token_capacity is None else token_capacity
+    if not 0 <= tokens <= physical_tokens:
+        raise ValueError("Combine exceeds the fixed peer-plane capacity")
     rows = 4
     chunk_h = hidden // 4
     skip_empty = True
@@ -70,7 +73,7 @@ def build_routed_combine(*, world, tokens, hidden, experts, route_k):
     load_cpol = 17
     shared_cpol = 18
     threads = rows * 32
-    total = tokens * hidden
+    total = physical_tokens * hidden
     wide_planes = world * total * 2 > 0xFFFFFFFF
     fragments = chunk_h // 256
     h_chunks = hidden // chunk_h
@@ -85,6 +88,7 @@ def build_routed_combine(*, world, tokens, hidden, experts, route_k):
         out: fx.Pointer,
         counters: fx.Pointer,
         ids: fx.Pointer,
+        execution_tokens: fx.Int32,
     ):
         wave, lane = fx.thread_idx.x // 32, fx.thread_idx.x % 32
         data_storage = (
@@ -95,7 +99,7 @@ def build_routed_combine(*, world, tokens, hidden, experts, route_k):
         token = fx.block_idx.x // h_chunks * rows + wave
         h = fx.block_idx.x % h_chunks * chunk_h
         gid = fx.Int32(-1)
-        if (lane < route_k) & (token < tokens):
+        if (lane < route_k) & (token < (execution_tokens if const_expr(runtime_extent) else fx.Int32(tokens))):
             gid = fx.Int32(load(view(ids), token * (route_k + 1) + lane))
         # Shader Programming Guide 4.2.1, Table 19: NT or RT_NT
         # lowers far-cache priority for the large partial planes, while
@@ -121,7 +125,7 @@ def build_routed_combine(*, world, tokens, hidden, experts, route_k):
             if const_expr(wide_planes):
                 plane_source = view(
                     buf_base_i64(partials)
-                    + (fx.Int64(peer) * tokens + token64) * hidden * 2,
+                    + (fx.Int64(peer) * physical_tokens + token64) * hidden * 2,
                     fx.Int32,
                     unit_elems=4,
                     unit_stride=1,
@@ -172,7 +176,7 @@ def build_routed_combine(*, world, tokens, hidden, experts, route_k):
                 col = token * hidden + h + fragment * 256 + lane * 8
                 value = fx.Vector.filled(4, 0, fx.Int32)
                 if const_expr(peer == 4):
-                    if const_expr(tokens % rows == 0) or token < tokens:
+                    if const_expr(not runtime_extent and tokens % rows == 0) or token < (execution_tokens if const_expr(runtime_extent) else fx.Int32(tokens)):
                         index = (
                             (h + fragment * 256 + lane * 8) // 2
                             if const_expr(wide_planes)
@@ -217,8 +221,8 @@ def build_routed_combine(*, world, tokens, hidden, experts, route_k):
         # final descriptor to the live rows, while all waves still join LDS.
         live_rows = (
             rows
-            if const_expr(tokens % rows == 0)
-            else fx.min(fx.Int32(rows), tokens - first)
+            if const_expr(not runtime_extent and tokens % rows == 0)
+            else fx.min(fx.Int32(rows), (execution_tokens if const_expr(runtime_extent) else fx.Int32(tokens)) - first)
         )
         global_rows = fx.make_view(
             fx.inttoptr(ptype, address),
@@ -257,10 +261,31 @@ def build_routed_combine(*, world, tokens, hidden, experts, route_k):
         ids: fx.Pointer,
         stream: fx.Stream,
     ):
-        kernel(partials, shared, out, counters, ids).launch(
-            grid=((tokens + rows - 1) // rows * h_chunks,),
-            block=(threads,),
-            stream=stream,
-        )
+        if const_expr(tokens > 0):
+            kernel(partials, shared, out, counters, ids, fx.Int32(tokens)).launch(
+                grid=((tokens + rows - 1) // rows * h_chunks,),
+                block=(threads,),
+                stream=stream,
+            )
+
+
+    @flyc.jit
+    def run_runtime(
+        partials: fx.Pointer,
+        shared: fx.Pointer,
+        out: fx.Pointer,
+        counters: fx.Pointer,
+        ids: fx.Pointer,
+        execution_tokens: fx.Int32, stream: fx.Stream,
+    ):
+        if execution_tokens > 0:
+            kernel(partials, shared, out, counters, ids, execution_tokens).launch(
+                grid=((execution_tokens + rows - 1) // rows * h_chunks,),
+                block=(threads,),
+                stream=stream,
+            )
+
+    run = run_runtime if runtime_extent else run
+
 
     return run

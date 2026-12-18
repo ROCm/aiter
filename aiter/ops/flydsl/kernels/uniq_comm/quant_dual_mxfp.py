@@ -49,18 +49,21 @@ def _dual_exponents(values):
     return exponent4, exponent8
 
 
-def build_quant_dual(*, tokens, hidden, threads=256, tile_h=2560, prefetch=5):
+def build_quant_dual(*, tokens, hidden, threads=256, tile_h=2560, prefetch=5,
+                     token_capacity=None, runtime_extent=False):
     from .ep4_quant_route_config import quant_profile
     profile = quant_profile(tokens, hidden)
     if (profile is not None and profile[0] == "dual_wide"
             and threads in (256, 512) and tile_h == 2560 and prefetch == 5):
         from .quant_ep4_tuned import build_quant_dual_wide
         return build_quant_dual_wide(tokens=tokens, hidden=hidden,
-                                     threads=profile[1], elements=16, prefetch=profile[3])
-    if (tokens < 4096 or hidden not in (5120, 7168) or threads not in (128, 256, 512)
+                                     threads=profile[1], elements=16, prefetch=profile[3],
+                                     token_capacity=token_capacity, runtime_extent=runtime_extent)
+    if (tokens < 0 or hidden not in (5120, 7168) or threads not in (128, 256, 512)
             or hidden % tile_h or tile_h % (256 * prefetch)):
         raise ValueError("Unsupported local dual-format quant profile")
-    padded = (tokens + 255) // 256 * 256
+    physical_tokens = tokens if token_capacity is None else token_capacity
+    padded = max(256, (tokens + 255) // 256 * 256)
     tile_rows, h_tiles = threads // 32, hidden // tile_h
     reset = max(16, (tokens + 511) // 512)
 
@@ -69,12 +72,13 @@ def build_quant_dual(*, tokens, hidden, threads=256, tile_h=2560, prefetch=5):
         known_block_size=(threads, 1, 1),
     )
     def kernel(x: fx.Pointer, q4: fx.Pointer, s4: fx.Pointer,
-               q8: fx.Pointer, s8: fx.Pointer, ready: fx.Pointer):
+               q8: fx.Pointer, s8: fx.Pointer, ready: fx.Pointer, execution_tokens: fx.Int32):
         tid = fx.thread_idx.x
+        live_reset = fx.max(fx.Int32(16), (execution_tokens + 511) // 512) if const_expr(runtime_extent) else fx.Int32(reset)
         if fx.block_idx.x == 0:
             for part in range_constexpr((reset + threads - 1) // threads):
                 index = part * threads + tid
-                if index < reset:
+                if index < live_reset:
                     store(view(ready, fx.Int64), index, fx.Int64(0), fx.Int64)
         lane, wave = tid % 32, tid // 32
         row = fx.block_idx.x // h_tiles * tile_rows + wave
@@ -83,7 +87,7 @@ def build_quant_dual(*, tokens, hidden, threads=256, tile_h=2560, prefetch=5):
             fragments = []
             for part in range_constexpr(prefetch):
                 col = h_tile * tile_h + (group * prefetch + part) * 256 + lane * 8
-                fragments.append(_typed_quant_input(x, row, col, hidden, tokens))
+                fragments.append(_typed_quant_input(x, row, col, hidden, physical_tokens, execution_tokens, runtime_extent))
             scales4, scales8 = [], []
             for part in range_constexpr(prefetch):
                 col = h_tile * tile_h + (group * prefetch + part) * 256 + lane * 8
@@ -98,7 +102,7 @@ def build_quant_dual(*, tokens, hidden, threads=256, tile_h=2560, prefetch=5):
                     (exponent8 << 23).bitcast(fx.Float32),
                     v2i32_ty=T.vec(2, T.i32), rocdl=fx.rocdl,
                 ))
-                if const_expr(tokens == padded) or row < tokens:
+                if const_expr(not runtime_extent and tokens == padded) or row < (execution_tokens if const_expr(runtime_extent) else fx.Int32(tokens)):
                     # Dispatch retains its accepted system-visible store policy.
                     store(view(q4), row * (hidden // 8) + col // 8,
                           word4, cache_modifier=24)
@@ -111,15 +115,25 @@ def build_quant_dual(*, tokens, hidden, threads=256, tile_h=2560, prefetch=5):
                 for part in range_constexpr(prefetch):
                     col = h_tile * tile_h + (group * prefetch + part) * 256 + lane * 8
                     index = row * (hidden // 128) + col // 128
-                    if const_expr(tokens == padded) or row < tokens:
+                    if const_expr(not runtime_extent and tokens == padded) or row < (execution_tokens if const_expr(runtime_extent) else fx.Int32(tokens)):
                         store(view(s4), index, scales4[part], cache_modifier=24)
                     store(view(s8), index, scales8[part])
 
     @flyc.jit
     def run(x: fx.Pointer, q4: fx.Pointer, s4: fx.Pointer,
             q8: fx.Pointer, s8: fx.Pointer, ready: fx.Pointer, stream: fx.Stream):
-        kernel(x, q4, s4, q8, s8, ready).launch(
+        kernel(x, q4, s4, q8, s8, ready, fx.Int32(tokens)).launch(
             grid=(padded // tile_rows * h_tiles,), block=(threads,), stream=stream,
         )
+
+
+    @flyc.jit
+    def run_runtime(x: fx.Pointer, q4: fx.Pointer, s4: fx.Pointer,
+            q8: fx.Pointer, s8: fx.Pointer, ready: fx.Pointer, execution_tokens: fx.Int32, stream: fx.Stream):
+        kernel(x, q4, s4, q8, s8, ready, execution_tokens).launch(
+            grid=(fx.max(fx.Int32(256), (execution_tokens + 255) // 256 * 256) // tile_rows * h_tiles,), block=(threads,), stream=stream,
+        )
+
+    run = run_runtime if runtime_extent else run
 
     return run

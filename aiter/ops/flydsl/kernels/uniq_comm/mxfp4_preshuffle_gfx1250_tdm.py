@@ -208,6 +208,91 @@ def _pack_bytes_i32(byte_vals):
 assert WN_PER_MX_BLOCK_EP * 16 == EP_SCALE_BLOCK
 
 
+
+_PREFETCH_CHUNK_SHIFT = 12
+_HWREG_MODE_SCALAR_PREFETCH_EN = 1 | (24 << 6)
+
+def _routed_code_span(func_index):
+    """Return this call site's address and its span to the function end."""
+
+    def asm(result_type, text):
+        return llvm_dialect.InlineAsmOp(
+            res=result_type,
+            operands_=[],
+            asm_string=text,
+            constraints="=s",
+            has_side_effects=True,
+            is_align_stack=False,
+        ).res
+
+    # FlyDSL has no code-address/size query. LLVM's assembler provides the
+    # function-end label, numbered by definition order within the GPU module.
+    label = f".Lroutedprefetch{func_index}"
+    pc = asm(T.i64, f"{label}:\ns_getpc_b64 $0")
+    size = asm(T.i32, f"s_mov_b32 $0, .Lfunc_end{func_index}-{label}")
+    return fx.Int64(pc) - 4, fx.Int32(size)
+
+def prefetch_routed_code(num_waves, max_bytes, func_index=0, prefetch_prologue=False):
+    """Prefetch a function-bounded span in 4 KiB chunks over waves.
+
+    Call once at a kernel entry, never inside a persistent task loop.
+    ``func_index`` is the function's definition-order index in its GPU module.
+    """
+    assert num_waves > 0
+    # FlyDSL has no s_setreg or instruction-prefetch wrapper. The intrinsics
+    # implement PR #7827's explicit MODE.SCALAR_PREFETCH_EN and SQC-I$ prefetch.
+    llvm_dialect.call_intrinsic(
+        None,
+        "llvm.amdgcn.s.setreg",
+        [fx.Int32(_HWREG_MODE_SCALAR_PREFETCH_EN).ir_value(), fx.Int32(1).ir_value()],
+        [],
+        [],
+    )
+    if prefetch_prologue:
+        # FlyDSL has no PC-relative instruction-prefetch wrapper. The caller
+        # enables this only for large clustered GEMMs with more than 4 KiB
+        # of code. Fetch their cold prologue before computing the full span.
+        llvm_dialect.InlineAsmOp(
+            res=None,
+            operands_=[],
+            asm_string="s_wait_xcnt 0\ns_prefetch_inst_pc_rel 0x0, null, 31",
+            constraints="~{memory}",
+            has_side_effects=True,
+            is_align_stack=False,
+        )
+    start, size = _routed_code_span(func_index)
+    # S_PREFETCH_INST rounds its address down to 128 B. Include that prefix
+    # in the span so an unaligned call site does not omit the final code line.
+    size = size + fx.Int32(start & 127)
+    start = start & -128
+    cap = fx.Int32(max_bytes)
+    span = (size < cap).select(size, cap)
+    last_line = ((span - 1) >> 7) << 7
+    wave = fx.Int32(rocdl.wave_id())
+    chunks = max_bytes >> _PREFETCH_CHUNK_SHIFT
+    for i in range_constexpr(-(-chunks // num_waves)):
+        off = (fx.Int32(i * num_waves) + wave) << _PREFETCH_CHUNK_SHIFT
+        off = (off < last_line).select(off, last_line)
+        lines = (span - off + 127) >> 7
+        lines = (lines < 32).select(lines, fx.Int32(32)) - 1
+        ptr = llvm_dialect.IntToPtrOp(
+            llvm_dialect.PointerType.get(address_space=1),
+            (start + fx.Int64(off)).ir_value(),
+        ).result
+        # ISA 8.5 requires translated memory addresses before scalar prefetch.
+        # FlyDSL has no s_wait_xcnt wrapper in the supported release.
+        llvm_dialect.InlineAsmOp(
+            res=None,
+            operands_=[],
+            asm_string="s_wait_xcnt 0",
+            constraints="~{memory}",
+            has_side_effects=True,
+            is_align_stack=False,
+        )
+        llvm_dialect.call_intrinsic(
+            None, "llvm.amdgcn.s.prefetch.inst.p1", [ptr, lines.ir_value()], [], []
+        )
+
 def build_gemm_a8w4_tdm_task(
     *,
     K,
@@ -277,6 +362,9 @@ def build_gemm_a8w4_tdm_task(
     shared_a_scale_hint=-1,
     shared_scale_tdm_first=0,
     routed_gemm_opt=0,
+    shared_issue_group=0,
+    routed_input_policy=0,
+    routed_prefetch_bytes=0,
 ):
     """Build the grouped contiguous-M a8w4 TDM GEMM tile body (``gemm_task``).
 
@@ -511,6 +599,7 @@ def build_gemm_a8w4_tdm_task(
         assert persistent_workers % (cluster_n * cluster_m) == 0
     prefill_w2x2_b4 = native_shape and (not persistent_workers or clustered)
     sched_mma_group, sched_first_group = 2, 1
+    assert shared_issue_group in (0, 2)
     native_fp4 = bool(
         a_is_fp4 and a_preshuffled and prefill_w2x2_b4 and k_waves == 1 and pin_vgpr
     )
@@ -691,6 +780,8 @@ def build_gemm_a8w4_tdm_task(
         choices = ((0, wmma_m_rep, False),)
     if routed_gemm_opt == 1:
         choices = ((0, 0, False), (4, 4, False), (0, 8, False))
+    if routed_gemm_opt == 2 and routed_input_policy == 2:
+        choices = ((6, 6, False), (0, 8, False))
     output_n_rep = warp_tile_n // 16
     num_waves = m_warp * n_warp
     block = num_waves * k_waves * WAVE
@@ -880,6 +971,7 @@ def build_gemm_a8w4_tdm_task(
     )
     _ds_first = f"_dsfirst{sched_ds_first}" if sched_ds_first else ""
     _explicit_vgpr_partition = "_regpart" if pin_vgpr else ""
+    _shared_issue_marker = "_sharedgroup2" if shared_issue_group == 2 and inline_dense and n_experts == 1 and stage1_act == 0 else ""
     _planar_lds = "_planarlds" if planar_lds_on else ""
     _interleaved_lds_load = "_interleavelds" if interleaved_lds_load_on else ""
     _epq = f"_epq{ep_quant_bits}" if ep_quant_bits else ""
@@ -912,6 +1004,10 @@ def build_gemm_a8w4_tdm_task(
         f"{_interleaved_lds_load}{_persistent}{_drain}{_early_timeout}{_malign}{_kwaves}{_g1opt}{_g2opt}"
     )
 
+    assert routed_input_policy in (0, 1, 2, 3)
+    if routed_input_policy:
+        assert n_experts == 96 and ((routed_gemm_opt == 1 and K == 5120 and static_n == 4608)
+                                     or (routed_gemm_opt == 2 and K == 2304 and static_n == 5120))
     assert routed_gemm_opt in (0, 1, 2)
     if routed_gemm_opt:
         assert persistent_workers and n_experts in (64, 96)
@@ -922,8 +1018,19 @@ def build_gemm_a8w4_tdm_task(
     routed_c_base = 192 if routed_gemm_opt == 1 else 176 if routed_gemm_opt == 2 else 256
     routed_b_base = routed_c_base + 512 if routed_gemm_opt else 768
     routed_alt_b_base = routed_b_base + 128
+    _kname += _shared_issue_marker
     if routed_gemm_opt:
         _kname += f"_routedopt{routed_gemm_opt}"
+    if routed_gemm_opt == 1 and routed_input_policy == 2:
+        _kname += "_cover13_b6_pf32"
+    if routed_gemm_opt == 1 and cluster_m == 2:
+        _kname += "_cm2scope1w256pf48"
+    if routed_input_policy:
+        _kname += f"_rinput{routed_input_policy}"
+    if routed_gemm_opt == 2 and routed_input_policy == 2:
+        _kname += "_compactg2_body68_cover13_ifetch64"
+    if routed_prefetch_bytes:
+        _kname += f"_rpf{routed_prefetch_bytes // 1024}"
 
     # Compile the static path directly, preserving its launch ABI and the
     # compiler's knowledge of block IDs. Only persistent workers need a helper
@@ -1558,6 +1665,9 @@ def build_gemm_a8w4_tdm_task(
         # CDNA5 ISA 4.1.1 Table 10: RT=0, HT=2, NT_HT=6. Scope
         # and all synchronization remain unchanged; only retention differs.
         b_cache_hint = shared_b_hint if shared_b_hint >= 0 else b_cache_hint
+        b_cache_hint = 2 if routed_input_policy in (1, 3) else b_cache_hint
+        if const_expr(routed_gemm_opt == 1 and routed_input_policy == 2):
+            b_cache_hint = 6
         add_tdm_loads(
             gB_base,
             b_off0,
@@ -1594,7 +1704,7 @@ def build_gemm_a8w4_tdm_task(
             | (
                 shared_a_scale_hint
                 if shared_a_scale_hint >= 0
-                else (2 if shared_input_scope else 0)
+                else (2 if shared_input_scope or routed_input_policy in (1, 3) else 0)
             ),
             # Share unchanged native scales across A's N peers.
             wg_mask=(a_mcast_mask if reuse_operands else None),
@@ -1633,7 +1743,7 @@ def build_gemm_a8w4_tdm_task(
             assert all(
                 len(wv) == 2 and len(assigned) == 2 for wv, assigned in job_groups
             )
-        if const_expr(shared_scale_tdm_first):
+        if const_expr(shared_scale_tdm_first or routed_input_policy in (2, 3)):
             # Preserve every job's actual owner, multicast mask, offset, byte
             # extent and fence. Each owner still issues two TDMs per K256;
             # only the scale/payload ordering within that pair changes.
@@ -2014,6 +2124,10 @@ def build_gemm_a8w4_tdm_task(
             (21 if resident_ring else 25) if native_fp4 else 8,
             max(0, n_acc - sched_mma_group),
         )
+        if const_expr(routed_gemm_opt == 1 and routed_input_policy == 2):
+            FENCE_COVER_MMA = min(13, max(0, n_acc - sched_mma_group))
+        if const_expr(routed_gemm_opt == 2 and routed_input_policy == 2):
+            FENCE_COVER_MMA = min(13, max(0, n_acc - sched_mma_group))
         # Whole KSL1 rows before the reuse fence, separate from IGLP group size.
         ready_prefix_wm = min(1, front_wm) if resident_ring else 0
         carry_closing_mma = 8 if resident_ring else 0
@@ -2428,6 +2542,8 @@ def build_gemm_a8w4_tdm_task(
                 phase_group = (
                     (2 if ksl == 0 else 4) if resident_ring else sched_mma_group
                 )
+                if const_expr(shared_issue_group == 2 and inline_dense and n_experts == 1 and stage1_act == 0):
+                    phase_group = 2
                 mma_groups = []
                 for i in range_constexpr(mma_total + 1):
                     if const_expr(mma_total > 0):
@@ -3341,6 +3457,8 @@ def launch_gemm_a8w4_tdm(
     local_weight: Constexpr[int] = 0,
     arg_expert_counts: fx.Pointer = None,
     routed_gemm_opt: Constexpr[int] = 0,
+    routed_input_policy: Constexpr[int] = 0,
+    routed_prefetch_bytes: Constexpr[int] = 0,
 ):
     """Launch the grouped contiguous-M a8w4 MoE GEMM for gfx1250.
 
@@ -3409,6 +3527,8 @@ def launch_gemm_a8w4_tdm(
         static_n=static_n,
         local_weight=local_weight,
         routed_gemm_opt=routed_gemm_opt,
+        routed_input_policy=routed_input_policy,
+        routed_prefetch_bytes=routed_prefetch_bytes,
     )
     clustered = layout["clustered_persistent"]
     next_n_on = layout["next_n_prefetch"]
@@ -3437,7 +3557,10 @@ def launch_gemm_a8w4_tdm(
         # alternate. This module launches one kernel; prefetch once per entry,
         # not on every iteration of the inlined persistent task.
         if const_expr(clustered):
-            prefetch_kernel_code(block // 32, prefetch_prologue=True)
+            if const_expr(routed_prefetch_bytes):
+                prefetch_routed_code(block // 32, routed_prefetch_bytes, prefetch_prologue=True)
+            else:
+                prefetch_kernel_code(block // 32, prefetch_prologue=True)
 
         def run_task(task_id, rows, *owner_state):
             # i32_m remains the allocation capacity: the scale buffer's

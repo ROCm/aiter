@@ -28,7 +28,7 @@ from .shared_dispatch_communication import build_communication
 def _shared8_schedule(tokens, tile_m, cluster_m, cluster_n, shared_clusters):
     # Match the native FFN and host buffers. A final cluster member can have
     # zero valid rows; the copied GEMM's descriptors and scale stores guard it.
-    padded = (tokens + 255) // 256 * 256
+    padded = max(256, (tokens + 255) // 256 * 256)
     row_groups = (padded + tile_m * cluster_m - 1) // (tile_m * cluster_m)
     parts, remainder = divmod(shared_clusters, row_groups)
     if cluster_n == 2 and parts == 3 and remainder >= row_groups - remainder:
@@ -53,8 +53,26 @@ def build_shared8_dispatch_optimized(
     route_k,
     offsets,
     role_mask=3,
+    swiglu_limit=0.0,
+    token_capacity=None,
+    local_tokens=None,
+    runtime_extent=False,
 ):
+    if local_tokens is not None and local_tokens != tokens:
+        raise ValueError("Shared token counts are runtime launch arguments, not factory configuration")
+    dispatch_tokens = tokens
+    if not 0 <= tokens <= dispatch_tokens:
+        raise ValueError("Shared width exceeds the EP execution width")
+    generic_tokens = 4096 <= tokens <= 32768 and tokens not in (4096, 6144, 8192, 16384)
     shared_workers, tile_m, num_buffers = 224, 256, 2
+    metadata_assist = generic_tokens and (5632 <= tokens < 6144 or 6912 < tokens < 16384)
+    if generic_tokens:
+        if 5632 <= tokens < 6144 or 8192 < tokens < 16384:
+            shared_workers = 240
+        elif 6912 < tokens < 7680:
+            shared_workers = 252
+    if 8192 < tokens < 16384:
+        shared_workers = 248
     schedule, counter_mode, pause = "strided", "cluster", 1
     cluster_m = cluster_n = m_warp = n_warp = 2
     task_order, strategy, drain_mode = "mn", "max-ilp", "full"
@@ -62,7 +80,7 @@ def build_shared8_dispatch_optimized(
     code_prefetch, collective = "both", "legacy"
     if (
         (world, hidden, inter, experts, route_k) != (4, 5120, 2304, 96, 6)
-        or tokens < 4096
+        or dispatch_tokens < 4096
         or not 0 <= rank < world
         or role_mask not in (1, 2, 3)
     ):
@@ -76,6 +94,13 @@ def build_shared8_dispatch_optimized(
     padded, row_groups, stage_order = _shared8_schedule(
         tokens, tile_m, cm, cn, shared_clusters
     )
+    if not runtime_extent and tokens not in (4096, 6144, 8192, 16384) and stage_order == "global" and shared_clusters // row_groups == 3:
+        stage_order = "row"
+    if runtime_extent:
+        # Bucket-stable algorithms support every exact count within the bucket.
+        # Row-balanced borrowing requires an exact three/four-owner split, so
+        # the bounded runtime profile uses row or global complete handoffs.
+        stage_order = "row" if dispatch_tokens < 8192 else "global"
     if stage_order in ("row", "row_balanced") and shared_clusters < row_groups:
         raise ValueError("Row handoff needs at least one resident cluster per M block")
     retained_tuning, retained_reuse = True, "ab"
@@ -83,7 +108,7 @@ def build_shared8_dispatch_optimized(
     # two wave-parity steady bodies spill, while one body per GEMM does not.
     # Preserve M256/N256/K128/b2 and the accepted 0.5.5 instruction stream.
     single_steady = _flydsl_version == "0.5.0"
-    steady_owners = (0, 1) if single_steady else (None, None)
+    steady_owners = ((1, 1) if generic_tokens and 6144 < tokens <= 6912 else (0, 1)) if single_steady else (None, None)
     g1, block1, lds1 = build_native_shared8_task(
         first=True,
         tile_m=tile_m,
@@ -99,6 +124,7 @@ def build_shared8_dispatch_optimized(
         reuse_operands=retained_reuse,
         freeze_mma_order=retained_tuning,
         steady_owner=steady_owners[0],
+        swiglu_limit=swiglu_limit,
     )
     g2, block2, lds2 = build_native_shared8_task(
         first=False,
@@ -122,12 +148,15 @@ def build_shared8_dispatch_optimized(
     sdma, chunks = build_communication(
         rank=rank,
         world=world,
-        tokens=tokens,
+        tokens=dispatch_tokens,
         hidden=hidden,
         experts=experts,
         route_k=route_k,
         offsets=offsets,
         dispatch_workers=dispatch_workers,
+        prepacked_dispatch=8192 < dispatch_tokens < 16384,
+        metadata_workers=256 if metadata_assist else None,
+        token_capacity=token_capacity, local_tokens=tokens, runtime_extent=runtime_extent,
     )
     n1 = (2 * inter) // (tile_n * cn)
     n2 = hidden // (tile_n * cn)
@@ -140,7 +169,7 @@ def build_shared8_dispatch_optimized(
     selected_roles = role_mask
     grid_workers = (
         256
-        if role_mask == 3
+        if role_mask == 3 or (metadata_assist and role_mask == 2)
         else (shared_workers if role_mask == 1 else dispatch_workers)
     )
     name = (
@@ -151,6 +180,8 @@ def build_shared8_dispatch_optimized(
     )
     if single_steady:
         name += "_steady01"
+    if swiglu_limit:
+        name += "_limit" + str(float(swiglu_limit)).replace(".", "p")
     attrs = {"rocdl.cluster_dims": f"{cm},{cn},1"}
     counter_entries = row_groups if stage_order in ("row", "row_balanced") else 1
 
@@ -305,7 +336,11 @@ def build_shared8_dispatch_optimized(
         dev_comm: fx.Int64,
         sdma_epoch: fx.Pointer,
         shared_done: fx.Pointer,
+        execution_tokens: fx.Int32,
     ):
+        live_padded = (fx.max(fx.Int32(256), (execution_tokens + 255) // 256 * 256)
+                       if const_expr(runtime_extent) else fx.Int32(padded))
+        live_groups = (live_padded + tile_m * cm - 1) // (tile_m * cm)
         # Typed SCHED_MODE bit2 API; Shader Guide 4.3.7.4.2.
         # Keep compiler dependency waits and all completion barriers.
         fx.rocdl.disable_xdl_arb_stall()
@@ -332,9 +367,19 @@ def build_shared8_dispatch_optimized(
                     sdma_epoch,
                     state,
                     bx * cn + by,
-                    fx.recast_iter(fx.Int64, base),
+                    fx.recast_iter(fx.Int64, base), execution_tokens,
                 )
         else:
+            if const_expr(metadata_assist and selected_roles & 2):
+                sdma(
+                    ids, weights, arena, counters, ready, dev_comm,
+                    sdma_epoch, state, bx * cn + by,
+                    fx.recast_iter(fx.Int64, base), execution_tokens,
+                )
+                if const_expr(selected_roles & 1):
+                    # Complete this physical cluster's metadata role
+                    # before any member reuses LDS for multicast.
+                    phase_barrier()
             if selected_roles & 1:
                 sx = bx - dispatch_workers // cn
                 cluster_id = sx // cm
@@ -349,14 +394,14 @@ def build_shared8_dispatch_optimized(
                     else fx.Boolean(True)
                 )
                 if const_expr(stage_order in ("row", "row_balanced")):
-                    slot = cluster_id % row_groups
-                    parts = shared_clusters // row_groups + fx.Int32(
-                        slot < shared_clusters % row_groups
+                    slot = cluster_id % live_groups
+                    parts = shared_clusters // live_groups + fx.Int32(
+                        slot < shared_clusters % live_groups
                     )
                     expected = parts * (1 if counter_mode == "cluster" else cm * cn)
                 begin_ticket(shared_done, slot, expected, ticket_lds)
                 if const_expr(stage_order == "global"):
-                    first1, step1, limit1 = cluster_id, shared_clusters, row_groups * n1
+                    first1, step1, limit1 = cluster_id, shared_clusters, live_groups * n1
                     for task in range(first1, limit1, step1):
                         m_tile = task // n1 * cm + local_m
                         panel = task % n1
@@ -366,7 +411,7 @@ def build_shared8_dispatch_optimized(
                             w1,
                             fx.recast_iter(fx.Int8, s1),
                             fx.recast_iter(fx.Int8, ws1),
-                            fx.Int32(padded),
+                            live_padded,
                             fx.Int32(2 * inter),
                             fx.Int32(hidden),
                             fx.Int32(hidden // 32),
@@ -381,7 +426,7 @@ def build_shared8_dispatch_optimized(
                         drain()
                 else:
                     m_tile = slot * cm + local_m
-                    part = cluster_id // row_groups
+                    part = cluster_id // live_groups
                     for panel in range(part, n1, parts):
                         g1(
                             a2,
@@ -389,7 +434,7 @@ def build_shared8_dispatch_optimized(
                             w1,
                             fx.recast_iter(fx.Int8, s1),
                             fx.recast_iter(fx.Int8, ws1),
-                            fx.Int32(padded),
+                            live_padded,
                             fx.Int32(2 * inter),
                             fx.Int32(hidden),
                             fx.Int32(hidden // 32),
@@ -405,7 +450,7 @@ def build_shared8_dispatch_optimized(
                 await_stage(shared_done, slot, ticket_lds, leader)
                 prefetch_stage2()
                 if const_expr(stage_order == "global"):
-                    first2, step2, limit2 = cluster_id, shared_clusters, row_groups * n2
+                    first2, step2, limit2 = cluster_id, shared_clusters, live_groups * n2
                     for task in range(first2, limit2, step2):
                         m_tile = task // n2 * cm + local_m
                         panel = task % n2
@@ -415,7 +460,7 @@ def build_shared8_dispatch_optimized(
                             w2,
                             fx.recast_iter(fx.Int8, s2),
                             fx.recast_iter(fx.Int8, ws2),
-                            fx.Int32(padded),
+                            live_padded,
                             fx.Int32(hidden),
                             fx.Int32(inter),
                             fx.Int32(inter // 32),
@@ -434,8 +479,8 @@ def build_shared8_dispatch_optimized(
                     # of a four-cluster row, preserving row-ready publication.
                     first2 = (parts == 4).select((part + 2) % parts, part)
                     limit2 = fx.min(parts * 3, fx.Int32(n2))
-                    full_rows = shared_clusters % row_groups
-                    extra = (part == 1) & (slot < row_groups - full_rows)
+                    full_rows = shared_clusters % live_groups
+                    extra = (part == 1) & (slot < live_groups - full_rows)
                     local_tasks = (limit2 - first2 + parts - 1) // parts
                     # Use one SG2 body for local tasks and the borrowed tail;
                     # duplicating this large body would increase the code footprint.
@@ -452,7 +497,7 @@ def build_shared8_dispatch_optimized(
                             w2,
                             fx.recast_iter(fx.Int8, s2),
                             fx.recast_iter(fx.Int8, ws2),
-                            fx.Int32(padded),
+                            live_padded,
                             fx.Int32(hidden),
                             fx.Int32(inter),
                             fx.Int32(inter // 32),
@@ -476,7 +521,7 @@ def build_shared8_dispatch_optimized(
                             w2,
                             fx.recast_iter(fx.Int8, s2),
                             fx.recast_iter(fx.Int8, ws2),
-                            fx.Int32(padded),
+                            live_padded,
                             fx.Int32(hidden),
                             fx.Int32(inter),
                             fx.Int32(inter // 32),
@@ -536,9 +581,62 @@ def build_shared8_dispatch_optimized(
             ready,
             dev_comm,
             sdma_epoch,
-            shared_done,
+            shared_done, fx.Int32(tokens),
             value_attrs=attrs,
         ).launch(grid=(grid_workers // cn, cn), block=(128,), stream=stream)
+
+
+    @flyc.jit
+    def run_runtime(
+        a1: fx.Pointer,
+        s1: fx.Pointer,
+        w1: fx.Pointer,
+        ws1: fx.Pointer,
+        a2: fx.Pointer,
+        s2: fx.Pointer,
+        w2: fx.Pointer,
+        ws2: fx.Pointer,
+        output: fx.Pointer,
+        ends: fx.Pointer,
+        q: fx.Pointer,
+        scales: fx.Pointer,
+        ids: fx.Pointer,
+        weights: fx.Pointer,
+        arena: fx.Int64,
+        counters: fx.Pointer,
+        state: fx.Pointer,
+        ready: fx.Pointer,
+        dev_comm: fx.Int64,
+        sdma_epoch: fx.Pointer,
+        shared_done: fx.Pointer,
+        execution_tokens: fx.Int32, stream: fx.Stream,
+    ):
+        kernel(
+            a1,
+            s1,
+            w1,
+            ws1,
+            a2,
+            s2,
+            w2,
+            ws2,
+            output,
+            ends,
+            q,
+            scales,
+            ids,
+            weights,
+            arena,
+            counters,
+            state,
+            ready,
+            dev_comm,
+            sdma_epoch,
+            shared_done, execution_tokens,
+            value_attrs=attrs,
+        ).launch(grid=(grid_workers // cn, cn), block=(128,), stream=stream)
+
+    run = run_runtime if runtime_extent else run
 
     run.compile_hints.update(
         {
@@ -557,6 +655,8 @@ def build_shared8_dispatch_optimized(
         "shared_wg": shared_workers if role_mask & 1 else 0,
         "dispatch_wg": dispatch_workers if role_mask & 2 else 0,
         "grid_wg": grid_workers,
+        "metadata_wg": (256 - (world - 1)) if metadata_assist and role_mask & 2 else 0,
+        "metadata_helper_wg": shared_workers if metadata_assist and role_mask & 2 else 0,
         "full_grid_wg": 256,
         "shared_clusters": shared_clusters,
         "cluster": [cm, cn, 1],
@@ -567,6 +667,10 @@ def build_shared8_dispatch_optimized(
         "schedule": schedule,
         "lds_bytes": lds_bytes,
         "shared_done_entries": counter_entries,
+        "token_capacity": token_capacity or dispatch_tokens,
+        "execution_tokens": dispatch_tokens,
+        "shared_tokens": tokens,
+        "row_groups": row_groups,
         "shared_counter_entries": counter_entries,
         "profile_stages": profile_stages,
         "task_order": task_order,

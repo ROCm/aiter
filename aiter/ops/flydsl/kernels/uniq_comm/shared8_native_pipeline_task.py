@@ -46,8 +46,12 @@ def build_native_shared8_task(
     reuse_operands="none",
     freeze_mma_order=False,
     steady_owner=None,
+    swiglu_limit=0.0,
 ):
     """Return one native MXFP8 tile task and its block/LDS requirements."""
+    if swiglu_limit < 0:
+        raise ValueError("swiglu_limit must be non-negative")
+    activation_limit = float(swiglu_limit) if swiglu_limit else float("inf")
     assert steady_owner in (None, 0, 1)
     assert reuse_operands in ("none", "a", "b", "ab")
     assert reuse_operands == "none" or freeze_mma_order
@@ -1174,8 +1178,8 @@ def build_native_shared8_task(
                                         accs[wm * wmma_n_rep + 4 * wp][t],
                                         accs[wm * wmma_n_rep + 4 * wp + 1][t],
                                         swiglu=False,
-                                        limit_f32=fx.Float32(float("inf")),
-                                        neg_limit_f32=fx.Float32(float("-inf")),
+                                        limit_f32=fx.Float32(activation_limit),
+                                        neg_limit_f32=fx.Float32(-activation_limit),
                                     )
                                     for t in range_constexpr(8)
                                 ],
@@ -1191,8 +1195,8 @@ def build_native_shared8_task(
                                         accs[wm * wmma_n_rep + 4 * wp + 2][t],
                                         accs[wm * wmma_n_rep + 4 * wp + 3][t],
                                         swiglu=False,
-                                        limit_f32=fx.Float32(float("inf")),
-                                        neg_limit_f32=fx.Float32(float("-inf")),
+                                        limit_f32=fx.Float32(activation_limit),
+                                        neg_limit_f32=fx.Float32(-activation_limit),
                                     )
                                     for t in range_constexpr(8)
                                 ],

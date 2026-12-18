@@ -306,6 +306,7 @@ class _Stage1Fusion:
         self.launches: dict = {}
         self.precompiled: set = set()
         self._packed_sc = None
+        self._diagnostics = None
 
     def arm(self) -> None:
         """Allocate the stage-1 buffers, or record why this instance cannot.
@@ -326,7 +327,7 @@ class _Stage1Fusion:
             _fallback_warn(self, reasons)
             return
         from .compact_plan import compact_run_buffer_dwords
-        from .s1f_stage1 import N_XCC, S1F_PRODUCERS, s1f_ctl_words
+        from .s1f_stage1 import CTL_DIAGNOSTIC_PTR, N_XCC, S1F_PRODUCERS, s1f_ctl_words
 
         device = self.d.res.total_recv.device
         self.cu = _s1f_cu_num()
@@ -366,6 +367,16 @@ class _Stage1Fusion:
             device=device,
         )
         self.ticket_span = self.cu * math.lcm(*(c for _, c in _S1F_VARIANTS.values()))
+        diagnostic_directory = os.environ.get("AITER_S1F_DIAGNOSTICS_DIR", "").strip()
+        if diagnostic_directory:
+            from aiter.ops.flydsl.s1f_diagnostics import S1FDiagnostics
+
+            self._diagnostics = S1FDiagnostics(
+                diagnostic_directory, config=config, workers=self.ticket_span
+            )
+            self.ctl[CTL_DIAGNOSTIC_PTR : CTL_DIAGNOSTIC_PTR + 2].view(torch.int64).fill_(
+                self._diagnostics.device_ptr
+            )
         # The producer gathers whole wire rows, so the sender quant writes
         # payload | e8m0 | pad at the compact wire pitch.
         self.wire = torch.empty(
@@ -603,6 +614,7 @@ class _Stage1Fusion:
                 tdm_b_th=tdm_b_th,
                 m_warp=m_warp,
                 n_warp=n_warp,
+                diagnostics=self._diagnostics is not None,
                 **_s1f_gemm_opts(config, tile_m),
             )
             self.launches[key] = launch

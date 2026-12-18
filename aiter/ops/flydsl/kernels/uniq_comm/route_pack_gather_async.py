@@ -1,23 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Gather full-live FP4 rows into APRE layout with two named-barrier cohorts."""
+"""Gather full-live FP4 rows into APRE layout with two lockstep M16 cohorts."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
-from flydsl._mlir.dialects import llvm, rocdl
 from flydsl.expr import const_expr, range_constexpr
 
 from aiter.ops.flydsl.kernels.tensor_shim import buf_base_i64
 
-from .route_pack_barriers import (
-    BARRIER_POINTER_TYPE,
-    allocate_named_barrier,
-    compiler_barrier,
-    named_lds_barrier,
-    stage_barrier,
-)
+from .route_pack_barriers import stage_barrier
 from .route_pack_output_lds_pipeline import store_lds_pipeline
 from .route_pack_output_scale_vectors import store_wave_scales
 
@@ -40,19 +33,13 @@ def gather_async(
     output_cpol: fx.Constexpr[int],
     wide_addresses: fx.Constexpr[bool] = False,
 ):
-    first = allocate_named_barrier(8)
-    second = allocate_named_barrier(8)
     stage_barrier(True)
     tid = fx.Uint32(fx.thread_idx.x % 256)
-    # FlyDSL0.5 lacks a typed readfirstlane wrapper. Cohort index, block loop
-    # and barrier selection are uniform within every wave of the cohort.
+    # FlyDSL0.5 lacks a typed readfirstlane wrapper. Each M32 step assigns
+    # one M16 block to each cohort; all sixteen waves execute both WG fences.
+    # Unlike independently advancing named barriers, the next LDS overwrite
+    # cannot overtake either cohort's completion (Shader Guide 4.3.6).
     group = fx.Int32(fx.rocdl.readfirstlane(fx.Int32.ir_type, fx.thread_idx.x // 256))
-    barrier = (group == 0).select(first, second)
-    pointer = llvm.IntToPtrOp(
-        ir.Type.parse(BARRIER_POINTER_TYPE), barrier.ir_value()
-    ).result
-    rocdl.s_barrier_join(pointer)
-    compiler_barrier()
     qw, sw, vectors = hidden // 8, hidden // 128, hidden // 32
     qpitch, spitch = qw + pad, sw + pad
     qp = staging + group * 16 * (qpitch + spitch)
@@ -63,7 +50,8 @@ def gather_async(
     row, column = tid // 16, tid % 16
     wave = fx.Int32(fx.rocdl.readfirstlane(fx.Int32.ir_type, tid // 32))
     scale_vectors, scale_waves = sw // 4, 16 * (sw // 4) // 32
-    for block in range(group, actual_rows // 16, 2):
+    for step in range(0, actual_rows // 32):
+        block = step * 2 + group
         source = fx.Int32(sources[block * 16 + row])
         source_index = fx.Int64(source) if const_expr(wide_addresses) else source
         base = fx.add_offset(gq, source_index * qw + column * 4)
@@ -92,7 +80,7 @@ def gather_async(
                 gp, lp, 0, aux=ir.IntegerAttr.get(fx.Int32.ir_type, 22)
             )
         fx.rocdl.s_wait_asynccnt(0)
-        named_lds_barrier(barrier)
+        stage_barrier(True)
         store_lds_pipeline(
             output,
             qp,
@@ -121,5 +109,5 @@ def gather_async(
             False,
             group * 256,
         )
-        named_lds_barrier(barrier)
+        stage_barrier(True)
     stage_barrier(True)

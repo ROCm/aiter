@@ -110,38 +110,38 @@ def measure(fn):
 
 
 class RouteCase:
-    def __init__(self, owner, tokens=8192):
+    def __init__(self, owner, tokens=8192, hidden=7168, experts=64, topk=8):
         self.device = torch.device("cuda", torch.cuda.current_device())
         self.world, self.tokens, self.hidden, self.experts, self.topk = (
             4,
             tokens,
-            7168,
-            64,
-            8,
+            hidden,
+            experts,
+            topk,
         )
         self.owner = owner
         rows = self.world * self.tokens
         self.capacity = (rows * self.topk + self.experts * 255 + 255) // 256 * 256
         torch.manual_seed(0)
-        ids, self.weights = make_routing(rows, 64, 4, 8, self.device)
-        self.ids = ids.masked_fill(ids // 65 != owner, -1)
+        ids, self.weights = make_routing(rows, experts, self.world, topk, self.device)
+        self.ids = ids.masked_fill(ids // (experts + 1) != owner, -1)
         self.q = torch.randint(
-            0, 256, (rows, 3584), dtype=torch.uint8, device=self.device
+            0, 256, (rows, hidden // 2), dtype=torch.uint8, device=self.device
         )
         self.scales = torch.randint(
-            113, 134, (rows, 224), dtype=torch.uint8, device=self.device
+            113, 134, (rows, hidden // 32), dtype=torch.uint8, device=self.device
         )
         self.storages, self.out = {}, {}
         shapes = {
-            "counts": ((64,), torch.int32),
-            "starts": ((64,), torch.int32),
-            "ends": ((64,), torch.int32),
-            "cursors": ((64,), torch.int32),
-            "routes": ((rows, 8), torch.int32),
+            "counts": ((experts,), torch.int32),
+            "starts": ((experts,), torch.int32),
+            "ends": ((experts,), torch.int32),
+            "cursors": ((experts,), torch.int32),
+            "routes": ((rows, topk), torch.int32),
             "inverse": ((self.capacity,), torch.int32),
             "row_weights": ((self.capacity, 2), torch.int32),
-            "q": ((self.capacity, 3584), torch.uint8),
-            "scales": ((self.capacity, 224), torch.uint8),
+            "q": ((self.capacity, hidden // 2), torch.uint8),
+            "scales": ((self.capacity, hidden // 32), torch.uint8),
         }
         for key, (shape, dtype) in shapes.items():
             self.storages[key], self.out[key] = guarded(shape, dtype, self.device)
@@ -151,9 +151,9 @@ class RouteCase:
             "rank": self.owner,
             "world": 4,
             "tokens": self.tokens,
-            "hidden": 7168,
-            "experts": 64,
-            "route_k": 8,
+            "hidden": self.hidden,
+            "experts": self.experts,
+            "route_k": self.topk,
             "capacity": self.capacity,
         }
         kernels = build_route_pack(**dimensions)

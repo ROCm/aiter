@@ -25,6 +25,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
     ptr_buf_tensor as view,
 )
 
+from .execution_extent import clear_routes, load_ids, physical_entry
 from .route_pack_barriers import stage_barrier
 from .route_pack_protocol import CPOL_DEV, _dev_acquire, _dev_release
 
@@ -47,6 +48,10 @@ def produce_deferred_hist_ready(
     vector: fx.Constexpr[int],
     groups: fx.Constexpr[int],
     producer: fx.Int32,
+    tokens: fx.Constexpr[int] = 0,
+    token_capacity: fx.Constexpr[int] = 0,
+    token_counts: fx.Constexpr[tuple] = (),
+    route_k: fx.Constexpr[int] = 8,
 ):
     tid, pitch = fx.thread_idx.x, experts + 1
     group = tid // (threads // groups)
@@ -75,18 +80,20 @@ def produce_deferred_hist_ready(
         base = producer * chunk_size + (part * threads + tid) * vector
         values = []
         for packet in range_constexpr(vector // access):
-            values.append(
-                load(
-                    ib,
-                    base + packet * access,
-                    fx.Int32,
-                    access,
-                    cache_modifier=CPOL_DEV,
-                )
-            )
+            if const_expr(tokens > 0):
+                value = load_ids(ids, base + packet * access, access,
+                                 tokens, token_capacity, route_k, token_counts)
+            else:
+                value = load(ib, base + packet * access, fx.Int32, access,
+                             cache_modifier=CPOL_DEV)
+            values.append(value)
         incoming.append(values)
         if (base < entries) & (base < (producer + 1) * chunk_size):
-            if const_expr(access == 1):
+            if const_expr(tokens > 0):
+                for packet in range_constexpr(vector // access):
+                    clear_routes(routes, base + packet * access, access,
+                                 tokens, token_capacity, route_k, token_counts)
+            elif const_expr(access == 1):
                 store(rb, base, fx.Int32(-1), cache_modifier=CPOL_DEV)
             else:
                 for packet in range_constexpr(vector // access):
@@ -125,7 +132,10 @@ def produce_deferred_hist_ready(
                         syncscope=fx.rocdl.SyncScope.Workgroup,
                     )
                 )
-            pending.append((hit, expert, slot, base + item))
+            entry = base + item
+            if const_expr(tokens > 0):
+                entry = physical_entry(entry, tokens, token_capacity, route_k)
+            pending.append((hit, expert, slot, entry))
     stage_barrier(True)
     if tid < experts:
         total = fx.Int32(0)

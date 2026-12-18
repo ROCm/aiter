@@ -5,12 +5,14 @@
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import mori.cco.device.flydsl as cco
+from .execution_extent import runtime_source_limit, runtime_width
 from flydsl.expr import const_expr, range_constexpr
 
 from aiter.ops.flydsl.kernels import communication_ops_utils as comm
 from aiter.ops.flydsl.kernels.tensor_shim import buf_base_i64
 from aiter.ops.flydsl.kernels.tensor_shim import buf_copy_load as load
 from aiter.ops.flydsl.kernels.tensor_shim import ptr_buf_tensor as view
+from aiter.ops.flydsl.kernels.uniq_comm.execution_extent import check_extent, source_limit
 from aiter.ops.flydsl.kernels.uniq_comm.bf16_reduce import (
     ordered_add as _ordered_add,
 )
@@ -32,7 +34,7 @@ def retire_scatter_exact(
     rank: fx.Constexpr[int],
     world: fx.Constexpr[int],
     flag_offset: fx.Constexpr[int],
-    grid: fx.Constexpr[int],
+    grid: fx.Int32,
 ):
     """The final completed WG resets arrivals before publishing real epochs.
 
@@ -87,7 +89,8 @@ def _load_gvs_source(
 
 
 def build_reduce_scatter_rendezvous(
-    *, rank, world, tokens, hidden, route_k, partial_offset, flag_offset, source_rows
+    *, rank, world, tokens, hidden, route_k, partial_offset, flag_offset, source_rows,
+    token_capacity=None, token_counts=None, reset_completion=False, runtime_extent=False
 ):
     """EP4/T>=4096/H7168 profile, including scatter-ready completion."""
     if (
@@ -96,6 +99,7 @@ def build_reduce_scatter_rendezvous(
         or not 0 <= rank < world
     ):
         raise ValueError("Unsupported EP4 fused-scatter profile")
+    physical_tokens, source_counts = check_extent(tokens, token_capacity, token_counts, world)
     if flag_offset <= 0 or flag_offset % 8 or partial_offset % 16:
         raise ValueError("Fused scatter needs aligned partials and ready flags")
     if not 0 < source_rows <= 0x7FFFFFFF:
@@ -138,6 +142,7 @@ def build_reduce_scatter_rendezvous(
         counters: fx.Pointer,
         dev_comm: fx.Int64,
         sdma_epoch: fx.Pointer,
+        n0: fx.Int32, n1: fx.Int32, n2: fx.Int32, n3: fx.Int32, grid: fx.Int32,
     ):
         wave = comm.wave_uniform_i32(fx.thread_idx.x // 32)
         wave_m = comm.wave_uniform_i32(wave // h_waves)
@@ -166,15 +171,18 @@ def build_reduce_scatter_rendezvous(
             ) * task_buffers + task_part
             task_id = tile_index * world + (cohort + rank) % world
             origin = task_id % world
-            first_row = origin * tokens + task_id // world * tile_m
+            first_row = origin * physical_tokens + task_id // world * tile_m
             # Each wave checks both adjacent rows in one ballot. This avoids
             # another LDS metadata exchange before deciding on the paired copy.
             mapped_lane = fx.Int32(-1)
+            limit = (runtime_source_limit(origin, n0, n1, n2, n3)
+                     if const_expr(runtime_extent) else source_limit(origin, source_counts))
             valid_task = (
                 fx.Boolean(True)
-                if const_expr(workers == world * tokens)
-                else tile_index < tokens
+                if const_expr(not runtime_extent and workers == world * tokens)
+                else tile_index < (runtime_width(n0, n1, n2, n3) if const_expr(runtime_extent) else fx.Int32(tokens))
             )
+            valid_task = valid_task & (tile_index < limit)
             if (lane < tile_m * route_k) & valid_task:
                 mapped_lane = fx.Int32(load(route_map, first_row * route_k + lane))
             all_live_mask = fx.Int32(
@@ -193,8 +201,8 @@ def build_reduce_scatter_rendezvous(
             dst_base = fx.Int64(window.lsa_ptr(origin, partial_offset))
             ptype = fx.PointerType.get(fx.BFloat16.ir_type, fx.AddressSpace.Global, 16)
             plane = fx.make_view(
-                fx.inttoptr(ptype, dst_base + fx.Int64(rank * tokens) * row_bytes),
-                fx.make_layout((tokens, hidden), (hidden, 1)),
+                fx.inttoptr(ptype, dst_base + fx.Int64(rank * physical_tokens) * row_bytes),
+                fx.make_layout((physical_tokens, hidden), (hidden, 1)),
             )
             box = data_storage.view(
                 fx.make_layout(
@@ -441,13 +449,13 @@ def build_reduce_scatter_rendezvous(
             # SYS retirement covers all WG output. The prior producer barrier
             # already carries all other waves' LDS writes to this issuer.
             fx.rocdl.s_wait_tensorcnt(0)
-            if const_expr(small_tokens):
+            if const_expr(runtime_extent or reset_completion or small_tokens):
                 retire_scatter_exact(
-                    arena, counters, rank, world, flag_offset, workers
+                    arena, counters, rank, world, flag_offset, grid
                 )
             else:
                 retire_scatter_grid_parallel(
-                    arena, counters, rank, world, flag_offset, workers
+                    arena, counters, rank, world, flag_offset, grid
                 )
 
     @flyc.jit
@@ -460,9 +468,30 @@ def build_reduce_scatter_rendezvous(
         sdma_epoch: fx.Pointer,
         stream: fx.Stream,
     ):
-        kernel(grouped, routes, arena, counters, dev_comm, sdma_epoch).launch(
+        kernel(grouped, routes, arena, counters, dev_comm, sdma_epoch,
+               fx.Int32(source_counts[0]), fx.Int32(source_counts[1]),
+               fx.Int32(source_counts[2]), fx.Int32(source_counts[3]), fx.Int32(workers)).launch(
             grid=(workers,), block=(threads,), stream=stream
         )
+
+
+    @flyc.jit
+    def run_runtime(
+        grouped: fx.Pointer,
+        routes: fx.Pointer,
+        arena: fx.Int64,
+        counters: fx.Pointer,
+        dev_comm: fx.Int64,
+        sdma_epoch: fx.Pointer,
+        n0: fx.Int32, n1: fx.Int32, n2: fx.Int32, n3: fx.Int32, stream: fx.Stream,
+    ):
+        kernel(grouped, routes, arena, counters, dev_comm, sdma_epoch,
+               n0, n1,
+               n2, n3, world * ((runtime_width(n0, n1, n2, n3) + cohort_size - 1) // cohort_size * cohort_size)).launch(
+            grid=(world * ((runtime_width(n0, n1, n2, n3) + cohort_size - 1) // cohort_size * cohort_size),), block=(threads,), stream=stream
+        )
+
+    run = run_runtime if runtime_extent else run
 
     run.compile_hints["llvm_options"] = {"amdgpu-sched-strategy": "max-ilp"}
     run.scatter_ready_fused = bool(fused_rendezvous)
@@ -470,7 +499,7 @@ def build_reduce_scatter_rendezvous(
     run.scatter_completion_grid = workers
     run.scatter_completion_group = completion_group
     run.scatter_arrival_bits = arrival_bits
-    run.scatter_completion_reset = small_tokens
+    run.scatter_completion_reset = reset_completion or small_tokens
     run.scatter_completion_index = 16 if padded_arrivals else 3
     run.scatter_group_start = 32 if padded_arrivals else 4
     run.scatter_group_stride = 16 if padded_arrivals else 1

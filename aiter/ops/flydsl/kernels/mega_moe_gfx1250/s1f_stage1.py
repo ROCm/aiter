@@ -121,6 +121,9 @@ CTL_ENTRY = 0  # u64 entry ticket (words 0-1)
 #: launches (~12 days at 2000 launches/s).
 GEN_MOD = (1 << 31) - 1
 CTL_HEAD = 32  # + 32 * parity: the global GEMM1 work head
+# Reserved line between the work heads and per-XCC heads. It is read only
+# by an opt-in failure path; the normal control-block ABI is unchanged.
+CTL_DIAGNOSTIC_PTR = 96  # u64 address of file-backed, HIP-mapped failure records
 #: Per-XCC GEMM1 queue heads H[parity][xcc], 128 B apart (reserved).
 CTL_XHEAD = 128  # + 32 * (8 * parity + xcc), words 128..639
 #: Run-block claim head (+ 32 * parity). 64 KB away from the entry ticket and
@@ -243,14 +246,33 @@ def _now():
 
 
 def _trap():
+    # No typed conditional-trap API guards an inactive wave here. CDNA5 ISA
+    # section 3.2.2: EXEC does not mask scalar instructions, including S_TRAP.
+    # LLVM may lower a divergent failure check to a VCC branch that falls
+    # through when EXEC=0; keep the guard and trap in one inline-asm block.
     _llvm.InlineAsmOp(
         res=None,
         operands_=[],
-        asm_string="s_trap 2",
+        asm_string="s_cbranch_execz 1f\ns_trap 2\n1:",
         constraints="",
         has_side_effects=True,
         is_align_stack=False,
     )
+
+
+def _write_s1f_failure(record, site, values):
+    """Publish failure metadata to HIP-mapped host memory before the trap.
+
+    System-scope stores use the existing typed API. The release site word is
+    the commit marker; normal execution never calls this diagnostic helper.
+    """
+    for index, value in enumerate(values):
+        comm_ops.store_i32_global_system_monotonic(
+            record + fx.Int64((index + 1) * 4), fx.Int32(value)
+        )
+    comm_ops.waitcnt_stores()
+    comm_ops.store_i32_global_system_release(record, fx.Int32(site))
+    comm_ops.waitcnt_stores()
 
 
 def _ring_barrier():
@@ -512,6 +534,7 @@ def make_s1f_stage1(
     lds_soa=0,
     out_preshuffled=0,
     a_preshuffled=0,
+    diagnostics=False,
 ):
     """Build the S1F stage-1 kernel; returns a ``@flyc.jit`` launcher.
 
@@ -839,6 +862,7 @@ def make_s1f_stage1(
             + f"_poll{POLL}"
             + (f"_sf{SHARED_FIRST}" if SHARED_FIRST else "")
             + (f"_ts{SPAN}" if SPAN != G else "")
+            + ("_diag" if diagnostics else "")
             + f"_{g1_name}"
         )
 
@@ -932,6 +956,38 @@ def make_s1f_stage1(
             )
             par = tword & fx.Int32(1)
             other = fx.Int32(1) - par
+
+            def fail(site, info0=0, info1=0, info2=0, info3=0):
+                if const_expr(diagnostics):
+                    diagnostic = comm_ops.load_i64_global(
+                        addr_ctl + fx.Int64(CTL_DIAGNOSTIC_PTR * 4)
+                    )
+                    # Some checks run under a lane predicate; select the first
+                    # active lane rather than assuming lane 0 is participating.
+                    if (diagnostic != fx.Int64(0)) & (lane == _uniform(lane)):
+                        tick = _now()
+                        peers = [fx.Int32(-1) for _ in range(8)]
+                        if const_expr(site == 14):
+                            for source in range_constexpr(min(8, npes)):
+                                peers[source] = fx.Int32(buffer_load(
+                                    create_buffer_resource_from_addr(
+                                        my_win + fx.Int64(off_tile_flag)
+                                        + fx.Int64(info0) * fx.Int64(FLAG_STRIDE)
+                                    ), fx.Int32(source), vec_width=1, dtype=T.i32,
+                                    cache_modifier=SCOPE_SYS
+                                ))
+                        values = [
+                            fx.Int32(rank), gen, tword, bid, wave, inp_cur_tok,
+                            fx.Int32(tile_m), fx.Int32(P), slot_id, xcc,
+                            fx.Int32(info0), fx.Int32(info1), fx.Int32(info2),
+                            fx.Int32(info3), _i32_lo(tick), _i32_hi(tick), *peers,
+                        ]
+                        _write_s1f_failure(
+                            diagnostic + fx.Int64(bid * fx.Int32(4) + wave)
+                            * fx.Int64(128), site, values
+                        )
+                _trap()
+
             # ---- zero the other parity's counters for the next launch ----
             # The pieces live in LDS, so only the heads need zeroing here.
             rsrc_ctl = create_buffer_resource_from_addr(addr_ctl)
@@ -993,7 +1049,7 @@ def make_s1f_stage1(
                         fx.rocdl.s_sleep(1)
                         sp = sp + fx.Int32(1)
                     if sp >= fx.Int32(MB_SPIN):
-                        _trap()
+                        fail(1, addr_i32 - ring, want, _uniform(_vld(addr_i32)))
 
                 # ===================== W1: claimer / op records =====================
                 if wave == fx.Int32(1):
@@ -1100,7 +1156,7 @@ def make_s1f_stage1(
                         )
                         has = b_st != fx.Int32(0)
                         if has & (b_end == fx.Int32(0)):
-                            _trap()  # a piece longer than 31 - RBK runs
+                            fail(2, b_st, b_end)  # a piece longer than 31 - RBK runs
                         own_lo = fx.Int32(has.select(_ctz(b_st), fx.Int32(0)))
                         own_hi = fx.Int32(has.select(_ctz(b_end), fx.Int32(0)))
                         owned = (lane >= own_lo) & (lane < own_hi) & inb
@@ -1116,7 +1172,7 @@ def make_s1f_stage1(
                             & (soff_l + n_l <= fx.Int32(max_routes))
                         )
                         if _uniform(ballot(T.i32, owned & ~ok)) != fx.Int32(0):
-                            _trap()
+                            fail(3, row0_l, n_l, soff_l, dest_l)
                         # pieces: index within the block, ops per piece
                         b_own = _uniform(ballot(T.i32, owned & start))
                         n_pc = _popc(b_own)
@@ -1152,7 +1208,7 @@ def make_s1f_stage1(
                                 )
                             )
                         if _uniform(ballot(T.i32, bad)) != fx.Int32(0):
-                            _trap()
+                            fail(4, routes[0], n_routes, n_l, soff_l)
                         # ---- next claim (in flight until the block's end) ----
                         more = nblk + fx.Int32(1) < blk_cap
                         nxt = _buffer_atomic_add_ret(
@@ -1175,7 +1231,7 @@ def make_s1f_stage1(
                                 fx.rocdl.s_sleep(1)
                                 spin = spin + fx.Int32(1)
                             if spin >= fx.Int32(MB_SPIN):
-                                _trap()
+                                fail(5, pc_a - ring, _vld(pc_a), nops_l)
                             _vst(
                                 ring + fx.Int32(MB_PI) + pslot_l * fx.Int32(4),
                                 dest_l | (tile_l << fx.Int32(4)),
@@ -1190,7 +1246,7 @@ def make_s1f_stage1(
                             fx.rocdl.s_sleep(1)
                             spin = spin + fx.Int32(1)
                         if spin >= fx.Int32(MB_SPIN):
-                            _trap()
+                            fail(6, kb, m_ops, _uniform(_vld(ring + fx.Int32(MB_RCONS))))
                         rec = (
                             ring
                             + fx.Int32(MB_REC)
@@ -1324,7 +1380,7 @@ def make_s1f_stage1(
                                 | (row0 < fx.Int32(0))
                                 | (row0 + n > fx.Int32(compact_cap))
                             ):
-                                _trap()
+                                fail(7, n, dest, row0, k)
                             sl = slot_lds(k)
                             g0 = fx.Vector.from_elements(
                                 [
@@ -1397,7 +1453,7 @@ def make_s1f_stage1(
                                     fx.rocdl.s_sleep(1)
                                     spin = spin + fx.Int32(1)
                                     if spin >= fx.Int32(MB_SPIN):
-                                        _trap()
+                                        fail(8, k, h, infl, rtot)
                                     # waiting for a record, or for a free slot
                     # sentinels (n = 0) for ops k, k + 1 (, k + 2): both storers stop
                     for j in range_constexpr(MB_NSENT):
@@ -1470,7 +1526,7 @@ def make_s1f_stage1(
                             )
                         old = _uniform(readlane(T.i32, arith.unwrap(old), 0))
                         if old < fx.Int32(1):
-                            _trap()
+                            fail(9, old, psl, pinfo, hh)
                         pub = fx.Int32(0)
                         if old == fx.Int32(1):
                             if lane == fx.Int32(0):
@@ -1519,7 +1575,7 @@ def make_s1f_stage1(
                                 live = fx.Int32(0)
                             else:
                                 if n > fx.Int32(R):
-                                    _trap()
+                                    fail(10, n, hdr, k)
                                 row0_s = _uniform(fx.Int32(smv[3]))
                                 if const_expr(APRE):
                                     # Lane (row, slab group): 8 lanes cover one
@@ -1628,7 +1684,7 @@ def make_s1f_stage1(
                             fx.rocdl.s_sleep(1)
                             spin = spin + fx.Int32(1)
                             if spin >= fx.Int32(MB_SPIN):
-                                _trap()
+                                fail(11, k, h, infl, spin)
                     while infl > fx.Int32(0):
                         vs = vs + retire(h, infl, vs)
                         h = next_op(h)
@@ -1811,7 +1867,7 @@ def make_s1f_stage1(
                         code_s = fx.Int32((c == fx.Int32(-2)).select(fx.Int32(-1), c))
                     it = it + fx.Int32(1)
                 if it >= fx.Int32(SPIN_LIMIT):
-                    _trap()
+                    fail(12, code_s, xq_s, it)
                 return code_s, xq_s
 
             def publish_slot(code_n, tinfo_n, ready_n, xq_n):
@@ -2025,7 +2081,7 @@ def make_s1f_stage1(
                     if ready == fx.Int32(0):
                         if is_w0:
                             if (mask == fx.Int32(0)) | (mask >= fx.Int32(1 << npes)):
-                                _trap()
+                                fail(13, m, mask, ready, seq)
                             if const_expr(SUB > 1):
                                 ts = tinfo_words(m)
                                 ok = ready_sub(flag_load_sub(m), ts)
@@ -2062,7 +2118,7 @@ def make_s1f_stage1(
                                     POLL_SLEEP,
                                 )
                             if (spent & fx.Int32(0xFFFFFF)) >= fx.Int32(SPIN_LIMIT):
-                                _trap()
+                                fail(14, m, mask, seq, spent)
                             if lane == fx.Int32(0):
                                 comm_ops.store_i32_lds(fx.Int64(bc_tok), seq)
                         else:
@@ -2073,7 +2129,7 @@ def make_s1f_stage1(
                                 cur = _load_i32_lds_volatile(bc_tok)
                                 it1 = it1 + fx.Int32(1)
                             if it1 >= fx.Int32(SPIN_LIMIT * 64):
-                                _trap()
+                                fail(15, m, seq, cur, it1)
 
                 # Per-item holder, bound explicitly (not closed over) so each
                 # item's hooks see their own iteration's values.

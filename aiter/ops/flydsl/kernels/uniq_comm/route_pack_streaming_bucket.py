@@ -20,6 +20,8 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
     ptr_buf_tensor as view,
 )
 
+from .execution_extent import (clear_routes, load_ids, physical_entry, runtime_width,
+                               runtime_load_ids, runtime_clear_routes, runtime_physical_entry)
 from .route_pack_barriers import stage_barrier
 from .route_pack_protocol import CPOL_DEV, _dev_release
 
@@ -42,6 +44,12 @@ def produce_streaming_buckets(
     state: fx.Pointer,
     ticket: fx.Int32,
     flags: fx.Constexpr[int],
+    tokens: fx.Constexpr[int] = 0,
+    token_capacity: fx.Constexpr[int] = 0,
+    token_counts: fx.Constexpr[tuple] = (),
+    route_k: fx.Constexpr[int] = 8,
+    runtime_extent: fx.Constexpr[bool] = False,
+    n0: fx.Int32 = 0, n1: fx.Int32 = 0, n2: fx.Int32 = 0, n3: fx.Int32 = 0,
 ):
     tid, pitch = fx.thread_idx.x, experts + 1
     group = tid // (threads // groups)
@@ -51,8 +59,12 @@ def produce_streaming_buckets(
             fx.ptr_store(fx.Int32(0), metadata + slot)
     stage_barrier(True)
     access = min(vector, 4)
-    source_base = producer * chunk_size
-    remaining = fx.max(fx.Int32(0), fx.min(fx.Int32(chunk_size), entries - source_base))
+    scan_tokens = runtime_width(n0, n1, n2, n3) if const_expr(runtime_extent) else fx.Int32(tokens)
+    scan_entries = 4 * scan_tokens * route_k if const_expr(runtime_extent) else fx.Int32(entries)
+    scan_chunk = ((scan_entries + 64 * 512 - 1) // (64 * 512) * 512
+                  if const_expr(runtime_extent) else fx.Int32(chunk_size))
+    source_base = producer * scan_chunk
+    remaining = fx.max(fx.Int32(0), fx.min(scan_chunk, scan_entries - source_base))
     ib = view(
         buf_base_i64(ids) + fx.Int64(source_base) * 4,
         fx.Int32,
@@ -74,21 +86,28 @@ def produce_streaming_buckets(
     # The first scan counts and clears routes; the second places the entries.
     # HIP stream ordering publishes both histogram and buckets to the pack.
     for phase in range_constexpr(2):
-        for offset in range(0, chunk_size, threads * vector):
+        for offset in range(0, scan_chunk, threads * vector):
             local = offset + tid * vector
             values = []
             for packet in range_constexpr(vector // access):
-                values.append(
-                    load(
-                        ib,
-                        local + packet * access,
-                        fx.Int32,
-                        access,
-                        cache_modifier=CPOL_DEV,
-                    )
-                )
+                if const_expr(runtime_extent):
+                    value = runtime_load_ids(ids, source_base + local + packet * access, access,
+                                             scan_tokens, token_capacity, route_k, n0, n1, n2, n3)
+                elif const_expr(tokens > 0):
+                    value = load_ids(ids, source_base + local + packet * access, access,
+                                     tokens, token_capacity, route_k, token_counts)
+                else:
+                    value = load(ib, local + packet * access, fx.Int32, access,
+                                 cache_modifier=CPOL_DEV)
+                values.append(value)
                 if const_expr(phase == 0):  # noqa: SIM102
-                    if local + packet * access < remaining:
+                    if const_expr(runtime_extent):
+                        runtime_clear_routes(routes, source_base + local + packet * access, access,
+                                             scan_tokens, token_capacity, route_k, n0, n1, n2, n3)
+                    elif const_expr(tokens > 0):
+                        clear_routes(routes, source_base + local + packet * access, access,
+                                     tokens, token_capacity, route_k, token_counts)
+                    elif local + packet * access < remaining:
                         store(
                             rb,
                             local + packet * access,
@@ -115,6 +134,11 @@ def produce_streaming_buckets(
                         )
                     )
                     if const_expr(phase == 1):
+                        entry = source_base + local + item
+                        if const_expr(runtime_extent):
+                            entry = runtime_physical_entry(entry, scan_tokens, token_capacity, route_k)
+                        elif const_expr(tokens > 0):
+                            entry = physical_entry(entry, tokens, token_capacity, route_k)
                         index = expert * chunk_size + slot
                         if const_expr(64 * experts * chunk_size * 4 <= 0xFFFFFFFF):
                             index = (producer * experts + expert) * chunk_size + slot
@@ -132,12 +156,12 @@ def produce_streaming_buckets(
                                 ),
                                 address,
                             )
-                            fx.generic_store(pointer, source_base + local + item)
+                            fx.generic_store(pointer, entry)
                         else:
                             store(
                                 bb,
                                 index,
-                                source_base + local + item,
+                                entry,
                                 cache_modifier=CPOL_DEV,
                             )
         if const_expr(phase == 0):

@@ -121,7 +121,7 @@ def decode_words(
     return result
 
 
-def build_routed_combine(*, world, tokens, hidden, experts, route_k, local_rank):
+def build_routed_combine(*, world, tokens, hidden, experts, route_k, local_rank, token_capacity=None, runtime_extent=False):
     """Use the accepted M4 decoder directly, including partial final token tiles."""
     if (
         (world, hidden, experts, route_k)
@@ -129,10 +129,13 @@ def build_routed_combine(*, world, tokens, hidden, experts, route_k, local_rank)
             (4, 7168, 64, 8),
             (4, 5120, 96, 6),
         )
-        or tokens < 4096
+        or tokens < 0
         or not 0 <= local_rank < world
     ):
         raise ValueError("Unsupported EP4 lossless-combine profile")
+    physical_tokens = tokens if token_capacity is None else token_capacity
+    if not 0 <= tokens <= physical_tokens:
+        raise ValueError("Combine exceeds the fixed peer-plane capacity")
     rows, chunk_h, prefetch_group = 4, hidden // 2, 2
     metadata_cache, local_raw, nt, scalar_lut = True, True, True, True
     if 4096 <= tokens < 6144:
@@ -154,13 +157,14 @@ def build_routed_combine(*, world, tokens, hidden, experts, route_k, local_rank)
         out: fx.Pointer,
         counters: fx.Pointer,
         ids: fx.Pointer,
+        execution_tokens: fx.Int32,
     ):
         wave, lane = fx.thread_idx.x // 32, fx.thread_idx.x % 32
         token = fx.block_idx.x // h_chunks * rows + wave
         h = fx.block_idx.x % h_chunks * chunk_h
         gid = fx.Int32(-1)
         if lane < route_k:  # noqa: SIM102
-            if const_expr(tokens % rows == 0) or token < tokens:
+            if const_expr(not runtime_extent and tokens % rows == 0) or token < (execution_tokens if const_expr(runtime_extent) else fx.Int32(tokens)):
                 gid = fx.Int32(load(view(ids), token * (route_k + 1) + lane))
         presents = [
             fx.Int32(
@@ -175,7 +179,7 @@ def build_routed_combine(*, world, tokens, hidden, experts, route_k, local_rank)
         pointers, cached = [], []
         ptype = fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Global, 4)
         for peer in range_constexpr(world):
-            row = fx.Int32(peer * tokens) + token
+            row = fx.Int32(peer * physical_tokens) + token
             pointers.append(
                 fx.inttoptr(ptype, buf_base_i64(partials) + fx.Int64(row) * hidden * 2)
             )
@@ -214,7 +218,7 @@ def build_routed_combine(*, world, tokens, hidden, experts, route_k, local_rank)
                                 fx.rocdl.readlane(fx.Int32.ir_type, cached[peer], block)
                             )
                         else:
-                            row = fx.Int32(peer * tokens) + token
+                            row = fx.Int32(peer * physical_tokens) + token
                             code = comm.wave_uniform_i32(
                                 fx.Int32(load(view(metadata), row * 32 + block))
                             )
@@ -231,7 +235,7 @@ def build_routed_combine(*, world, tokens, hidden, experts, route_k, local_rank)
             shared_words = []
             for index in range_constexpr(count):
                 value = fx.Vector.filled(4, 0, fx.Int32)
-                if const_expr(tokens % rows == 0) or token < tokens:
+                if const_expr(not runtime_extent and tokens % rows == 0) or token < (execution_tokens if const_expr(runtime_extent) else fx.Int32(tokens)):
                     shared_col = h + (begin + index) * 256 + lane * 8
                     if const_expr(not wide_shared):
                         shared_col = token * hidden + shared_col
@@ -263,7 +267,7 @@ def build_routed_combine(*, world, tokens, hidden, experts, route_k, local_rank)
                     )
                     total = _mix_add_bf16(total, value)
                 total = _mix_add_bf16(total, shared_words[index])
-                if const_expr(tokens % rows == 0) or token < tokens:
+                if const_expr(not runtime_extent and tokens % rows == 0) or token < (execution_tokens if const_expr(runtime_extent) else fx.Int32(tokens)):
                     col = (
                         fx.Int64(token) * hidden + h + (begin + index) * 256 + lane * 8
                     )
@@ -282,10 +286,32 @@ def build_routed_combine(*, world, tokens, hidden, experts, route_k, local_rank)
         ids: fx.Pointer,
         stream: fx.Stream,
     ):
-        kernel(partials, metadata, shared, out, counters, ids).launch(
-            grid=((tokens + rows - 1) // rows * h_chunks,),
-            block=(threads,),
-            stream=stream,
-        )
+        if const_expr(tokens > 0):
+            kernel(partials, metadata, shared, out, counters, ids, fx.Int32(tokens)).launch(
+                grid=((tokens + rows - 1) // rows * h_chunks,),
+                block=(threads,),
+                stream=stream,
+            )
+
+
+    @flyc.jit
+    def run_runtime(
+        partials: fx.Pointer,
+        metadata: fx.Pointer,
+        shared: fx.Pointer,
+        out: fx.Pointer,
+        counters: fx.Pointer,
+        ids: fx.Pointer,
+        execution_tokens: fx.Int32, stream: fx.Stream,
+    ):
+        if execution_tokens > 0:
+            kernel(partials, metadata, shared, out, counters, ids, execution_tokens).launch(
+                grid=((execution_tokens + rows - 1) // rows * h_chunks,),
+                block=(threads,),
+                stream=stream,
+            )
+
+    run = run_runtime if runtime_extent else run
+
 
     return run

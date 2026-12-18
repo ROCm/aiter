@@ -3,11 +3,14 @@
 
 """Count-aware APRE M256 routed GEMMs for the retained EP4 profiles."""
 
+import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
+from flydsl.utils import env
 
-from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+from .kernels.tensor_shim import _run_compiled, _compile_and_keep, current_stream_arg, ptr_arg
 from .kernels.uniq_comm.mxfp4_preshuffle_gfx1250_tdm import launch_gemm_a8w4_tdm
+from .uniq_execution import ExecutionConfiguration, EXECUTION_BUCKETS, LEGACY_ROUTED_BUCKETS
 
 
 # Keep count-aware tuning for H5120. H7168 uses the original end-padded,
@@ -15,21 +18,26 @@ from .kernels.uniq_comm.mxfp4_preshuffle_gfx1250_tdm import launch_gemm_a8w4_tdm
 _ROUTED_GEMM_CONFIGS = {(False, 5120, 2304, 96): {4096: (2, 256), 6144: (2, 512), 8192: (2, 256), 16384: (2, 256)},
  (True, 4608, 5120, 96): {4096: (1, 256), 6144: (1, 256), 8192: (1, 512), 16384: (1, 512)}}
 
-_GENERIC_ROUTED_GEMM_LIMITS = {(False, 5120, 2304, 96): 32768, (True, 4608, 5120, 96): 16384}
-
-
-def _select_routed_gemm_config(N, K, n_experts, first, tokens_per_rank, expert_counts):
-    if expert_counts is None or not isinstance(tokens_per_rank, int) or tokens_per_rank < 4096:
+def _select_routed_gemm_config(N, K, n_experts, first, configuration_bucket, expert_counts,
+                             configuration_capacity=None):
+    if configuration_bucket is None:
+        return 0, 256
+    if type(configuration_bucket) is not int or configuration_bucket not in EXECUTION_BUCKETS:
+        raise ValueError("Routed GEMM requires a preselected configuration bucket, not live token counts")
+    if expert_counts is None:
         return 0, 256
     key = (first, N, K, n_experts)
     config = _ROUTED_GEMM_CONFIGS.get(key)
     if config is None:
         return 0, 256
-    if tokens_per_rank in config:
-        return config[tokens_per_rank]
-    if tokens_per_rank <= _GENERIC_ROUTED_GEMM_LIMITS.get(key, 0):
-        return (1 if first else 2), 256
-    return 0, 256
+    bucket = configuration_bucket
+    workers = None
+    if configuration_capacity is not None:
+        profile = ExecutionConfiguration.of(configuration_capacity, 5120, bucket=bucket).profile(5120)
+        bucket, workers = profile.routed, profile.routed_workers
+    bucket = next(point for point in reversed(LEGACY_ROUTED_BUCKETS) if bucket >= point)
+    routed_opt, default_workers = config[bucket]
+    return routed_opt, default_workers if workers is None else workers[0 if first else 1]
 
 
 def flydsl_grouped_gemm_a8w4_masked(
@@ -47,7 +55,10 @@ def flydsl_grouped_gemm_a8w4_masked(
     quant_scale,
     ep_row_map=None,
     expert_counts=None,
-    tokens_per_rank=None,
+    configuration_bucket=None,
+    configuration_capacity=None,
+    swiglu_limit=0.0,
+    precompile=False,
 ):
     """Use independently retained WPT2 M256/N256/K256 routed tiles.
 
@@ -66,7 +77,11 @@ def flydsl_grouped_gemm_a8w4_masked(
         raise ValueError("Unsupported routed GEMM geometry or expert map")
     if not first and ep_row_map is None:
         raise ValueError("GEMM2 requires its routed row/weight map")
-    routed_opt, workers = _select_routed_gemm_config(N, K, n_experts, bool(first), tokens_per_rank, expert_counts)
+    # The caller preselects this bucket from immutable graph/allocation setup.
+    # M, expert_counts and row maps remain runtime inputs to the compiled handle.
+    routed_opt, workers = _select_routed_gemm_config(
+        N, K, n_experts, bool(first), configuration_bucket, expert_counts, configuration_capacity)
+    routed_input_policy = routed_prefetch_bytes = 0
     tile_m, tile_n, tile_k = 256, 256, 256
     inter = N // 2 if first else K
     m_warp, n_warp, num_buffers = 2, 2, 4
@@ -108,7 +123,10 @@ def flydsl_grouped_gemm_a8w4_masked(
     bias_ptr = ptr_arg(a)
     quant_scale_tensor = quant_scale
     ep_row_map_tensor = ep_row_map if ep_row_map is not None else out
-    swiglu_limit, situ_beta, situ_linear_beta = float("inf"), 1.0, 1.0
+    if swiglu_limit < 0:
+        raise ValueError("swiglu_limit must be non-negative")
+    swiglu_limit = float(swiglu_limit) if swiglu_limit else float("inf")
+    situ_beta, situ_linear_beta = 1.0, 1.0
     gemm_spec = (
         K,
         tile_m,
@@ -130,8 +148,7 @@ def flydsl_grouped_gemm_a8w4_masked(
     ep_spec = (0, 0, 0, 0, 0, 0, 0)
     layout_spec = (0, 0, 0, 1, workers, 0, 1, 0, 1)
     launch_spec = (int(first), N, int(not first))
-    _run_compiled(
-        launch_gemm_a8w4_tdm,
+    arguments = (
         ptr_arg(out, out_dtype),
         ptr_arg(a),
         ptr_arg(w),
@@ -156,7 +173,10 @@ def flydsl_grouped_gemm_a8w4_masked(
         *launch_spec,
         ptr_arg(expert_counts if expert_counts is not None else a, fx.Int32),
         routed_opt,
-        specialization_key=(
+        routed_input_policy,
+        routed_prefetch_bytes,
+    )
+    specialization = (
             gemm_spec,
             route_spec,
             quant_spec,
@@ -165,7 +185,31 @@ def flydsl_grouped_gemm_a8w4_masked(
             layout_spec,
             launch_spec,
             routed_opt,
+            routed_input_policy,
+            routed_prefetch_bytes,
+            swiglu_limit,
             out.device,
-        ),
-    )
+        )
+    if precompile:
+        cache = getattr(launch_gemm_a8w4_tdm, "_cf_by_specialization", {})
+        if cache.get(specialization) is None:
+            # The pointer ABI is identical to the real launch, on out.device.
+            # All pointers are null placeholders, so compile cannot execute.
+            compile_args = list(arguments)
+            pointer_types = {0: out_dtype, 1: fx.Uint8, 2: fx.Uint8, 3: fx.Int32,
+                             4: fx.Int32, 17: fx.Uint8, 21: fx.Uint8, 25: fx.Uint8,
+                             39: fx.Int32, 54: fx.Int32}
+            assert len(compile_args) == 58, "Routed GEMM compiler ABI changed"
+            for index, dtype in pointer_types.items():
+                compile_args[index] = flyc.from_c_void_p(dtype, 0)
+            compile_args[6] = fx.Stream(None)
+            with torch.cuda.device(out.device):
+                handle = _compile_and_keep(launch_gemm_a8w4_tdm, *compile_args)
+            if handle is not None:
+                cache[specialization] = handle
+                launch_gemm_a8w4_tdm._cf_by_specialization = cache
+            elif not env.compile.compile_only:
+                raise RuntimeError("Routed GEMM precompile returned no executable handle")
+        return out
+    _run_compiled(launch_gemm_a8w4_tdm, *arguments, specialization_key=specialization)
     return out

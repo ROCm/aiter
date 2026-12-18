@@ -24,6 +24,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
 
 from .route_pack_early_private_histogram import await_histograms
 from .route_pack_streaming_bucket import produce_streaming_buckets
+from .execution_extent import check_extent, runtime_rows
 from .route_pack_expert_ranges import copy_expert_range
 from .route_pack_histogram_overlap import (
     await_complete_buckets,
@@ -38,7 +39,8 @@ from .route_pack_replicated_prefix_narrow import scan_replicated_prefix_narrow
 
 def build_route_cooperative(
     *, rank, world, tokens, hidden, capacity, experts=64, route_k=8,
-    workers=None, output_banks=8, output_lds_lookahead=2
+    workers=None, output_banks=8, output_lds_lookahead=2,
+    token_capacity=None, token_counts=None, runtime_extent=False
 ):
     """Frozen M32 named-ASYNC route+pack with canonical M256 padding."""
     if (world, hidden, experts, route_k) not in (
@@ -47,7 +49,9 @@ def build_route_cooperative(
         raise ValueError(
             "Unsupported EP4 retained route+pack geometry"
         )
-    if capacity != (world * tokens * route_k + experts * 255 + 255) // 256 * 256:
+    physical_tokens, source_counts = check_extent(tokens, token_capacity, token_counts, world)
+    live_capacity = (sum(source_counts) * route_k + experts * 255 + 255) // 256 * 256
+    if capacity < live_capacity:
         raise ValueError(
             "Route capacity must include every origin and M256 expert padding"
         )
@@ -59,7 +63,7 @@ def build_route_cooperative(
     bucket_flags = 0
     bucket_gate = 128
     chunks = 64
-    entries = world * tokens * route_k
+    entries = world * (physical_tokens if runtime_extent else tokens) * route_k
     # Keep the accepted 64-producer prefix/publication ABI. Only each
     # producer's entry span changes; vector8 tails use bounded buffer accesses.
     chunk_size = (entries + chunks * 512 - 1) // (chunks * 512) * 512
@@ -124,6 +128,7 @@ def build_route_cooperative(
         output: fx.Pointer,
         output_scales: fx.Pointer,
         state: fx.Pointer,
+        n0: fx.Int32, n1: fx.Int32, n2: fx.Int32, n3: fx.Int32,
     ):
         tid, bid = fx.thread_idx.x, fx.block_idx.x
         allocator = fx.SharedAllocator()
@@ -143,11 +148,12 @@ def build_route_cooperative(
         ticket = fx.Int32(load(sb, ticket_base + bid, cache_modifier=CPOL_DEV)) ^ 1
         ticket = fx.Int32(fx.rocdl.readfirstlane(fx.Int32.ir_type, ticket))
         if bid < chunks:
-            if const_expr(chunk_size > threads * count_vector * 4):
+            if const_expr(runtime_extent or chunk_size > threads * count_vector * 4):
                 produce_streaming_buckets(
                     ids, buckets, histogram, routes, metadata.ptr, rank,
                     entries, experts, chunk_size, threads, count_vector,
-                    producer_histogram_groups, bid, state, ticket, early_hist_flags)
+                    producer_histogram_groups, bid, state, ticket, early_hist_flags,
+                    tokens, physical_tokens, source_counts, route_k, runtime_extent, n0, n1, n2, n3)
             else:
                 produce_deferred_hist_ready(
                     ids,
@@ -166,6 +172,7 @@ def build_route_cooperative(
                     count_vector,
                     producer_histogram_groups,
                     bid,
+                    tokens, physical_tokens, source_counts, route_k,
                 )
         publish_complete_buckets(
             state,
@@ -224,7 +231,9 @@ def build_route_cooperative(
         )
         inv4 = view(inverse, fx.Int32, unit_elems=4, unit_stride=1)
         for row in range(
-            total_end + (bid * threads + tid) * 4, capacity, workers * threads * 4
+            total_end + (bid * threads + tid) * 4,
+            runtime_rows(n0, n1, n2, n3, experts, route_k) if const_expr(runtime_extent) else fx.Int32(live_capacity),
+            workers * threads * 4
         ):
             store(
                 inv4,
@@ -332,7 +341,8 @@ def build_route_cooperative(
             row_weights,
             output,
             output_scales,
-            state,
+            state, fx.Int32(source_counts[0]), fx.Int32(source_counts[1]),
+            fx.Int32(source_counts[2]), fx.Int32(source_counts[3]),
         ).launch(
             grid=(workers, 1, 1),
             block=(threads, 1, 1),
@@ -340,8 +350,61 @@ def build_route_cooperative(
             unit_attrs=["cooperative"],
         )
 
+
+    @flyc.jit
+    def run_runtime(
+        ids: fx.Pointer,
+        payload: fx.Pointer,
+        scales: fx.Pointer,
+        weights: fx.Pointer,
+        buckets: fx.Pointer,
+        histogram: fx.Pointer,
+        prefix: fx.Pointer,
+        counts: fx.Pointer,
+        starts: fx.Pointer,
+        ends: fx.Pointer,
+        cursors: fx.Pointer,
+        routes: fx.Pointer,
+        inverse: fx.Pointer,
+        row_weights: fx.Pointer,
+        output: fx.Pointer,
+        output_scales: fx.Pointer,
+        state: fx.Pointer,
+        n0: fx.Int32, n1: fx.Int32, n2: fx.Int32, n3: fx.Int32, stream: fx.Stream,
+    ):
+        kernel(
+            ids,
+            payload,
+            scales,
+            weights,
+            buckets,
+            histogram,
+            prefix,
+            counts,
+            starts,
+            ends,
+            cursors,
+            routes,
+            inverse,
+            row_weights,
+            output,
+            output_scales,
+            state, n0, n1,
+            n2, n3,
+        ).launch(
+            grid=(workers, 1, 1),
+            block=(threads, 1, 1),
+            stream=stream,
+            unit_attrs=["cooperative"],
+        )
+
+    run = run_runtime if runtime_extent else run
+
     return {
         "run": run,
+        "live_capacity": live_capacity,
+        "token_capacity": physical_tokens,
+        "token_counts": source_counts,
         "backend": "cooperative",
         "chunks": chunks,
         "compile_hints": {"waves_per_eu": 8},
