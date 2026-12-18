@@ -87,7 +87,7 @@ def fused_indexed_gated_residual(
     BLOCK_M = min(config.pop("BLOCK_M"), triton.next_power_of_2(M))
 
     _fused_indexed_gated_residual_kernel[
-        (triton.cdiv(M, BLOCK_M), triton.cdiv(N, BLOCK_N))
+        (triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N),)
     ](
         out,
         residual,
