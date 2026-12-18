@@ -617,6 +617,8 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             "(one WMMA scale lane group per 32 columns)"
         )
 
+    if a_preshuffle and not XQ.is_contiguous():
+        raise ValueError("gfx1250 MXFP8 preshuffled A must be contiguous")
     if a_preshuffle and a_rows != M + (M & 1):
         raise RuntimeError(
             f"[FlyDSL gfx1250 mxfp8] a_preshuffle needs A padded to an even "
@@ -1123,6 +1125,8 @@ def run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
         raise ValueError("gfx1250 MXFP8 output needs non-overlapping, contiguous rows")
     if XQ.ndim == 2 and XQ.stride(1) != 1:
         raise ValueError("gfx1250 MXFP8 A needs contiguous rows")
+    if cfg["a_preshuffle"] and not XQ.is_contiguous():
+        raise ValueError("gfx1250 MXFP8 preshuffled A must be contiguous")
     if not WQ.is_contiguous() or not w_scale.is_contiguous():
         raise ValueError("gfx1250 MXFP8 preshuffled weight and w_scale must be dense")
     if not x_scale.is_contiguous() and x_scale.stride(0) != 1:

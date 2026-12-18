@@ -381,6 +381,91 @@ def test_gfx1250_specialization_keys_include_device_and_offset(monkeypatch):
         assert k_aligned[-5] is False and k_offset[-5] is True
         assert k_aligned[-3] is False and k_offset[-3] is False
 
+        # Batched MX32 & MX128 generic specialization keys include XQ.device.
+        bmm_keys = []
+        monkeypatch.setattr(bmm, "_lazy_import", lambda: None)
+        monkeypatch.setattr(bmm, "_check_e8m0", lambda *a, **kw: None)
+        monkeypatch.setattr(bmm, "_ptr_arg", lambda t: t)
+        monkeypatch.setattr(bmm, "_fx", SimpleNamespace(Stream=lambda s: s))
+        monkeypatch.setattr(
+            bmm,
+            "_run_compiled",
+            lambda exe, *args, specialization_key=None: bmm_keys.append(
+                specialization_key
+            ),
+        )
+        bm, bb, bn, bk = 16, 2, 256, 512
+        bx = torch.empty((bm, bb, bk), dtype=dtypes.fp8, device="cuda")
+        bw = torch.empty((bb, bn, bk), dtype=dtypes.fp8, device="cuda")
+        bo = torch.empty((bm, bb, bn), dtype=dtypes.bf16, device="cuda")
+        bmm.run_bmm_a8w8_mxfp8_32_gfx1250(
+            bx,
+            bw,
+            torch.empty((bm, bb, bk // 32), dtype=dtypes.fp8_e8m0, device="cuda"),
+            torch.empty((bb, bn, bk // 32), dtype=dtypes.fp8_e8m0, device="cuda"),
+            bo,
+        )
+        bmm.run_bmm_a8w8_mxfp8_128_gfx1250(
+            bx,
+            bw,
+            torch.empty((bm, bb, bk // 128), dtype=dtypes.fp8_e8m0, device="cuda"),
+            torch.empty(
+                (bb, bn // 128, bk // 128), dtype=dtypes.fp8_e8m0, device="cuda"
+            ),
+            bo,
+        )
+        assert bmm_keys[-2][0] == bx.device and bmm_keys[-1][0] == bx.device
+
+        # Preshuffled A must be fully contiguous (reject row padding); row-major A keeps row padding.
+        x_apre_pad = torch.empty((80, 144), dtype=dtypes.fp8, device="cuda")[:, :128]
+        w128 = torch.empty((256, 128), dtype=dtypes.fp8, device="cuda")
+        xs128 = torch.empty((80, 1), dtype=dtypes.fp8_e8m0, device="cuda")
+        ws128 = torch.empty((2, 1), dtype=dtypes.fp8_e8m0, device="cuda")
+        y128 = torch.empty((80, 256), dtype=dtypes.bf16, device="cuda")
+        with pytest.raises(ValueError, match="preshuffled A must be contiguous"):
+            mxfp8.run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
+                x_apre_pad,
+                w128,
+                xs128,
+                ws128,
+                y128,
+                mxfp8.K128_SWEEP_NAME,
+                a_is_preshuffled=True,
+            )
+        # Row-major padded A still succeeds.
+        mxfp8.run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
+            x_apre_pad, w128, xs128, ws128, y128, mxfp8.K128_SWEEP_NAME
+        )
+
+        # Padded-K PTPC untuned fallback must pick a tile matching w_k (640), not logical k (512).
+        picked = []
+        monkeypatch.setattr(gemm_op_a8w8, "_bpreshuffle_config", lambda *_: None)
+        monkeypatch.setattr(
+            gemm_op_a8w8,
+            "gemm_a8w8_bpreshuffle_flydsl",
+            lambda XQ, WQ, xs, ws, Y, cfg, bias: picked.append(
+                (XQ.shape[1], cfg["kernelName"])
+            )
+            or Y,
+        )
+        xq_padk = torch.empty((16, 512), dtype=dtypes.fp8, device="cuda")
+        wq_padk = torch.empty((24576, 640), dtype=dtypes.fp8, device="cuda")
+        y_padk = torch.empty((16, 24576), dtype=dtypes.bf16, device="cuda")
+        gemm_op_a8w8._gemm_a8w8_bpreshuffle_into(
+            xq_padk,
+            wq_padk,
+            torch.empty((16, 1), dtype=torch.float32, device="cuda"),
+            torch.empty((24576, 1), dtype=torch.float32, device="cuda"),
+            y_padk,
+            None,
+        )
+        assert len(picked) == 1 and picked[0][0] == 640
+        cfg_padk = ptpc.parse_wmma_kernel_name(picked[0][1])
+        assert (
+            cfg_padk is not None
+            and 640 % (cfg_padk["split_k"] * cfg_padk["tile_k"]) == 0
+        )
+
 
 def _gpu():
     return torch.cuda.is_available()

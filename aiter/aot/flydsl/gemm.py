@@ -643,10 +643,22 @@ def _variants(table: Table, job: dict, flydsl: bool) -> list[dict]:
         if cols == 128:
             from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
                 is_compute_wmma_kernel_name,
+                parse_wmma_kernel_name,
             )
 
             if is_compute_wmma_kernel_name(job["kernel_name"]):
                 variants.append({**dense, "offset_scale": True})
+                cfg = parse_wmma_kernel_name(job["kernel_name"])
+                if (
+                    cfg is not None
+                    and job["n"]
+                    % (cfg["tile_n"] * cfg["cluster_n"] * cfg["persistent_n_tiles"])
+                    != 0
+                ):
+                    variants.append({**dense, "outdtype": "float16"})
+                    variants.append(
+                        {**dense, "outdtype": "float16", "offset_scale": True}
+                    )
         if (rows, cols) == (1, 32) and _unsplit_8wave(job["kernel_name"]):
             variants.append({"x_block": 32, "scales_preshuffled": True})
         return variants

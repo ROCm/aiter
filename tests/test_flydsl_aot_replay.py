@@ -396,6 +396,31 @@ def test_mx128_compute_row_replays_offset_scale_variant(tmp_path, monkeypatch):
     assert len(keys) == 2  # aligned A-scale and 1-byte-offset A-scale.
 
 
+def test_mx128_partial_n_compute_row_replays_bf16_and_fp16_scale_variants(
+    tmp_path, monkeypatch
+):
+    """Partial-N MX128 compute rows replay BF16 and FP16 for both scale alignments."""
+    from aiter.aot.flydsl import gemm
+    from aiter.ops import gemm_op_a8w8
+
+    name = (
+        "flydsl_mxfp8_128_bpreshuffle_compute_wmma_"
+        "t256x256x128_mw2_nw2_nb4_sk1_cm1_cn4"
+    )
+    path = tmp_path / "a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv"
+    path.write_text(
+        "gfx,cu_num,M,N,K,w_scale_block,libtype,kernelName\n"
+        f"gfx1250,256,8192,2176,7168,128x128,flydsl,{name}\n"
+    )
+    row = {"libtype": "flydsl", "kernelName": name}
+    monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *_: row)
+    jobs = gemm.parse_csv(str(path))
+    with dry_run("gfx1250", 256, python_ops=True), replay.identified_kernels() as keys:
+        for job in jobs:
+            gemm.replay(job)
+    assert len(keys) == 4  # BF16/FP16 x aligned/1-byte-offset A-scale.
+
+
 @pytest.mark.parametrize("inst_prefetch", [True, False])
 def test_generic_a8w8_prefetches_its_code_only_with_inst_prefetch(
     tmp_path, monkeypatch, inst_prefetch

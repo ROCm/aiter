@@ -1238,10 +1238,10 @@ def _gemm_a8w8_bpreshuffle_into(
             default_kernel_name,
         )
 
-        kernel_name = default_kernel_name(m, n, k)
+        kernel_name = default_kernel_name(m, n, w_k)
         if kernel_name is not None:
             logger.warning(
-                f"[gfx1250] gemm_a8w8_bpreshuffle untuned M={m}, N={n}, K={k}; "
+                f"[gfx1250] gemm_a8w8_bpreshuffle untuned M={m}, N={n}, K={w_k}; "
                 f"falling back to flydsl kernel '{kernel_name}'."
             )
             return gemm_a8w8_bpreshuffle_flydsl(
