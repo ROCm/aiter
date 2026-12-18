@@ -70,6 +70,7 @@ EXTRA_COMBOS = (
     ("Silu", "bfloat16", "bfloat16", "bfloat16", "No", False, False),
     ("Silu", "float16", "float16", "float16", "No", True, False),
     ("Relu2", "bfloat16", "bfloat16", "float4_e2m1fn_x2", "per_1x32", False, False),
+    ("Silu", "bfloat16", "bfloat16", "float4_e2m1fn_x2", "per_1x32", True, False),
     # #9185: gate-only Relu2 per-tensor fp8 runs `ck_moe_stage1` on gfx950 and raises
     # elsewhere; int8 raises.
     ("Relu2", "bfloat16", "fp8", "fp8", "per_Tensor", False, False),
