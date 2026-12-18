@@ -397,22 +397,26 @@ _AR_RESIDUAL_MAX_BYTES = {
 }
 
 # Max input bytes custom_all_reduce(..., out_dtype=torch.float32) runs on the
-# lamport one-shot with an fp32 output, per (arch, TP). An entry is the largest
-# size up to which that kernel was faster than the cast and fp32 all-reduce it
-# replaces at every size timed, in CUDA graphs on both capture paths (the
-# "upcast us" and "float+ar us" columns of the lamport suite of
-# op_tests/multigpu_tests/test_custom_allreduce.py --full). Larger inputs and
-# pairs not listed run custom_all_reduce(input.float()); a pair is added only
-# from a run of that suite on it.
+# lamport one-shot with an fp32 output, per (arch, TP). Larger inputs and pairs
+# not listed run all_reduce's 1-/2-stage kernels into fp32, or the cast where
+# custom_all_reduce's docstring says. An entry is the largest size up to which
+# the one-shot was faster than those kernels at every size timed, in CUDA
+# graphs on both capture paths (the "upcast us" and "upcast12 us" columns of
+# the lamport suite of op_tests/multigpu_tests/test_custom_allreduce.py
+# --full); a pair is added only from a run of that suite on it. The gfx942
+# entry was timed against the cast and fp32 all-reduce ("float+ar us"), before
+# those kernels.
 _LAMPORT_AR_UPCAST_MAX_BYTES: dict[tuple[str, int], int] = {
     # bf16 and fp16 at hidden sizes 4608, 7168 and 8192, from 1 row up to 576 KiB
     # (64 rows of 4608)
     ("gfx942", 2): 576 * 1024,
     ("gfx950", 2): 576 * 1024,
-    ("gfx950", 4): 576 * 1024,
-    # up to 144 KiB (16 rows of 4608); at 224 KiB (16 rows of 7168) the cast and
-    # fp32 all-reduce is faster on the registered path
-    ("gfx950", 8): 144 * 1024,
+    # up to 144 KiB (16 rows of 4608); from 224 KiB (16 rows of 7168) the
+    # kernels into fp32 are faster on the registered path
+    ("gfx950", 4): 144 * 1024,
+    # up to 72 KiB (8 rows of 4608); from 112 KiB (8 rows of 7168) the kernels
+    # into fp32 are faster on the registered path
+    ("gfx950", 8): 72 * 1024,
 }
 
 
@@ -3154,10 +3158,13 @@ class CustomAllreduce:
           - where _LAMPORT_AR_UPCAST_MAX_BYTES admits the input, the fp32 sum
             of the ranks' inputs in rank order, bit for bit, in one launch of
             the lamport one-shot;
-          - elsewhere custom_all_reduce(input.float()), and None means RCCL
-            must run: the caller then all-reduces input.to(out_dtype). Where
-            the size window declines the fp32 bytes, or the input is not
-            contiguous, None comes before the cast.
+          - elsewhere the same sums from all_reduce's 1-/2-stage kernels,
+            which read input and write the fp32 sums in one launch, where
+            custom_all_reduce(input.float()) would run those kernels; on
+            gfx1250, with use_new off and at 6 ranks that call itself. None
+            means RCCL must run: the caller then all-reduces
+            input.to(out_dtype). Where the size window declines the fp32
+            bytes, or the input is not contiguous, None comes before any cast.
         Any other out_dtype raises ValueError.
 
         Only shapes, dtypes, sizes and contiguity decide the path; an input
@@ -3195,7 +3202,17 @@ class CustomAllreduce:
                 torch.empty(input.shape, dtype=out_dtype, device="meta")
             ):
                 return None
-            return self.custom_all_reduce(input.to(out_dtype), use_new, open_fp8_quant)
+            # custom_all_reduce(input.float()) would run all_reduce's 1-/2-stage
+            # kernels here; their upcast form reads input and writes the fp32
+            # sums, without the cast. gfx1250, use_new off and 6 ranks keep the
+            # cast: those kernels have no upcast form.
+            if self._is_gfx1250 or not use_new or self.world_size not in (2, 4, 8):
+                return self.custom_all_reduce(
+                    input.to(out_dtype), use_new, open_fp8_quant
+                )
+            return self._all_reduce_out_of_place(
+                input, out_dtype, use_new, open_fp8_quant
+            )
         if self.disabled or not self.should_custom_ar(input):
             return None
         # gfx1250 within the custom window, up to world_size x the Lamport cap:
@@ -3209,29 +3226,41 @@ class CustomAllreduce:
             out = torch.empty_like(input)
             self._fly_oneshot.allreduce(input, out)
             return out
+        return self._all_reduce_out_of_place(
+            input, input.dtype, use_new, open_fp8_quant
+        )
+
+    def _all_reduce_out_of_place(
+        self,
+        input: torch.Tensor,
+        out_dtype: torch.dtype,
+        use_new: bool,
+        open_fp8_quant: bool,
+    ) -> torch.Tensor:
+        """all_reduce of input into a new tensor of out_dtype: in capture on
+        the path the ranks agreed, in eager mode through the copy-in pool, and
+        in the warm-up before a capture zeros, the allocation pattern of the
+        captured call."""
         if self._IS_CAPTURING:
-            if torch.cuda.is_current_stream_capturing():
-                return self.all_reduce(
-                    input,
-                    use_new=use_new,
-                    open_fp8_quant=open_fp8_quant,
-                    registered_input=self._capture_registered(input),
-                )
-            else:
-                # if warm up, mimic the allocation pattern
-                # since custom allreduce is out-of-place
-                return torch.zeros_like(input)
+            if not torch.cuda.is_current_stream_capturing():
+                return torch.zeros(input.shape, dtype=out_dtype, device=input.device)
+            registered = self._capture_registered(input)
         else:
             # note: outside of cuda graph context,
             # custom allreduce incurs a cost of cudaMemcpy, which should
             # be small(<=1% of overall latency) compared to the performance
             # gains of using custom kernels
-            return self.all_reduce(
-                input,
-                use_new=use_new,
-                open_fp8_quant=open_fp8_quant,
-                registered_input=False,
-            )
+            registered = False
+        out = None
+        if out_dtype != input.dtype:
+            out = torch.empty(input.shape, dtype=out_dtype, device=input.device)
+        return self.all_reduce(
+            input,
+            out=out,
+            use_new=use_new,
+            open_fp8_quant=open_fp8_quant,
+            registered_input=registered,
+        )
 
     @property
     def supports_all_reduce_add(self) -> bool:

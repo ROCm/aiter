@@ -626,6 +626,41 @@ void all_reduce(fptr_t _fa,
     void* actual_inp = inp.data_ptr();
     void* actual_out = out.data_ptr();
 
+    // An fp32 out with an fp16 / bf16 inp: the fp32 all-reduce of inp upcast,
+    // bit for bit, on the 1-/2-stage upcast kernels
+    // (CustomAllreduce::allreduce_upcast), which read the registered input or
+    // the copy-in pool and write out directly. open_fp8_quant does not apply,
+    // as with an fp32 inp.
+    if(out.dtype() != dtype)
+    {
+        if(out.dtype() != AITER_DTYPE_fp32 ||
+           (dtype != AITER_DTYPE_fp16 && dtype != AITER_DTYPE_bf16) || out.numel() != inp.numel())
+            throw std::runtime_error("all_reduce: out must match inp's size, and its dtype or, "
+                                     "for an fp16 / bf16 inp, fp32");
+        if(!use_new)
+            throw std::runtime_error("all_reduce: an fp32 out with an fp16 / bf16 inp needs use_new");
+        if(reinterpret_cast<uintptr_t>(actual_out) % 16 != 0)
+            throw std::runtime_error("all_reduce: an fp32 out must be 16B aligned");
+        auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+        fa->check_upcast(numel);
+        if(reg_inp_ptr != 0)
+        {
+            if(data_bytes > reg_inp_bytes)
+                throw std::runtime_error("registered buffer is too small to contain the input");
+            HIP_CALL(hipMemcpyAsync((void*)reg_inp_ptr, actual_inp, data_bytes,
+                                    hipMemcpyDeviceToDevice, stream));
+            actual_inp = (void*)reg_inp_ptr;
+        }
+        auto* out32 = reinterpret_cast<opus::fp32_t*>(actual_out);
+        if(dtype == AITER_DTYPE_fp16)
+            fa->allreduce_upcast<opus::fp16_t>(
+                stream, reinterpret_cast<opus::fp16_t*>(actual_inp), out32, numel);
+        else
+            fa->allreduce_upcast<opus::bf16_t>(
+                stream, reinterpret_cast<opus::bf16_t*>(actual_inp), out32, numel);
+        return;
+    }
+
     // reg_inp_ptr == 0 means the input tensor itself is IPC-registered
     // (graph mode), so the write-mode kernel can directly write to peer
     // GPUs via IPC-registered output buffers.  In eager mode (reg_inp_ptr

@@ -12,14 +12,21 @@ variants. Each is timed and checked against the sum of the ranks' inputs. On
 gfx9 at TP4 / TP8 the run also fails if a lamport case does not run the lamport
 kernel it is named for, or another case runs one (CustomAllreduce::lamportKernel);
 the 1-stage / 2-stage choice is inside the C++ dispatch and is not checked.
-With bf16 or fp16, a message the fp32-output gate takes (within the
-communicator's cap, _lamport_upcast_max_bytes, and the custom size window) also
-runs ``custom_all_reduce(x, out_dtype=torch.float32)``, captured in its own graph
-in graph mode, then once in warm-up, where the lamport one-shot returns the sum
-and the fall-through zeros. Its result must be the fp32 sum in rank order bit for
-bit ("fp32 err"). Once per process group the first case also runs the argument
-checks of lamportAllReduce and the device check of lamportAllReduceAdd ("throws
-err"), which launch nothing.
+With bf16 or fp16, a message whose fp32 form the custom size window takes also
+runs ``custom_all_reduce(x, out_dtype=torch.float32)``: the lamport one-shot
+within the communicator's cap (_lamport_upcast_max_bytes, gfx9 only); above it
+what ``custom_all_reduce(x.float())`` would run, which is all_reduce's
+1-/2-stage kernels into fp32 on gfx9 at 2, 4 and 8 ranks, and that call itself
+on gfx1250 and at 6 ranks. It is captured in its own graph in graph mode, then
+runs once in warm-up, where the one-shot returns the sum and, above the cap, the
+call must return what ``custom_all_reduce(x.float())`` returns there by its own
+route (zeros on gfx9, the sum where gfx1250's lamport two-shot runs). Its result
+must be the fp32 sum in rank order bit for bit ("fp32 err"). Once per process
+group, on gfx9 with the lamport path on, the first case also runs the 1-/2-stage
+kernels into fp32 directly at sizes that take each of them, and checks that the
+call above the cap launches them ("fp32 err"); and the argument checks of
+lamportAllReduce and all_reduce and the device check of lamportAllReduceAdd
+("throws err"), which launch nothing.
 
 --full adds, per world size and dtype: the regressions (the tail shapes, eager
 and graph; with bf16 the LL128 mixed sizes at TP2 and TP4, the gfx1250 LL /
@@ -30,8 +37,9 @@ lamport suite (gfx9, TP2/4/8, bf16 and fp16): lamport on and off as two process
 groups per world size, both capture paths (registered / copy_in), the forced
 one-shot / two-shot kernels, bit-for-bit rank-order results, the 0xffff
 sentinel, unaligned inputs and size changes, and the fp32 output: the forced
-one-shot, ``custom_all_reduce(x, out_dtype=torch.float32)`` at its cap and past
-it, and the argument checks of ``lamportAllReduce`` and the device check of
+one-shot, the 1-/2-stage kernels into fp32, ``custom_all_reduce(x,
+out_dtype=torch.float32)`` at its cap and past it, and the argument checks of
+``lamportAllReduce`` and ``all_reduce`` and the device check of
 ``lamportAllReduceAdd`` (run_lamport_suite).
 
 Arguments
@@ -79,6 +87,7 @@ from aiter.dist.parallel_state import (
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.custom_all_reduce import all_reduce as opAllReduce
 from aiter.test_common import (
     add_multigpu_args,
     benchmark,
@@ -129,6 +138,19 @@ def _dispatched_kernel(x):
     return _LAMPORT_KERNEL_NAMES[aiter.lamportKernel(ca._ptr, x.numel())]
 
 
+def warmupFp32(ca, x):
+    """custom_all_reduce(x, out_dtype=fp32) and custom_all_reduce(x.float()), in
+    warm-up (inside graph_capture, not captured). Above the lamport one-shot's
+    cap the first stands for the second, so their results must match whatever
+    route the second takes: zeros where all_reduce's out-of-place kernels run,
+    the sum where a lamport kernel runs (the same eager and in warm-up)."""
+    with graph_capture():
+        got = ca.custom_all_reduce(x, out_dtype=torch.float32)
+        cast = ca.custom_all_reduce(x.float())
+    torch.cuda.synchronize()
+    return got, cast
+
+
 def _run_allreduce_case(rankID, tp_size, case_idx, shape, dtype, withGraph, graphs):
     """All-reduce one shape on an initialized rank and check it against the
     sum of every rank's input.
@@ -177,22 +199,26 @@ def _run_allreduce_case(rankID, tp_size, case_idx, shape, dtype, withGraph, grap
     )
     result = {"us": us, "err": checkAllclose(ref, out, msg=msg), "kernel": kernel}
 
-    # custom_all_reduce(x, out_dtype=fp32) where its gate takes the lamport
-    # one-shot: the message is within the communicator's cap and the custom size
-    # window. In graph mode it gets its own graph, whose output starts as NaN so
-    # that a replay that writes nothing shows. Then once in warm-up (graph_capture
-    # without a captured graph): the one-shot returns the sum, the fall-through
-    # zeros, so the route shows even where both give the same bits. The result is
-    # an error value, not an assert: a rank that stopped alone would leave its
-    # peers inside the next collective.
+    # custom_all_reduce(x, out_dtype=fp32) where the custom size window takes
+    # the fp32 form: the lamport one-shot within the communicator's cap, else
+    # what custom_all_reduce(x.float()) would run. In graph mode it gets its own
+    # graph, whose output starts as NaN so that a replay that writes nothing
+    # shows. Then once in warm-up (warmupFp32): the one-shot returns the sum;
+    # above the cap the call returns what custom_all_reduce(x.float()) returns
+    # there, so the route shows even where both give the same bits. The result
+    # is an error value, not an assert: a rank that stopped alone would leave
+    # its peers inside the next collective.
     ca = get_tp_group().device_communicator.ca_comm
     two_byte = dtype in (torch.float16, torch.bfloat16)
     if (
         two_byte
         and ca is not None
-        and x.numel() * x.element_size() <= ca._lamport_upcast_max_bytes
         and ca.should_custom_ar(x)
+        and ca._fits_custom_ar_size(
+            torch.empty(x.shape, dtype=torch.float32, device="meta")
+        )
     ):
+        lamport = x.numel() * x.element_size() <= ca._lamport_upcast_max_bytes
         if withGraph:
             graph32 = torch.cuda.CUDAGraph()
             with graph_capture() as gc, torch.cuda.graph(graph32, stream=gc.stream):
@@ -203,14 +229,18 @@ def _run_allreduce_case(rankID, tp_size, case_idx, shape, dtype, withGraph, grap
             torch.cuda.synchronize()
         else:
             out32 = ca.custom_all_reduce(x, out_dtype=torch.float32)
-        with graph_capture():
-            warm32 = ca.custom_all_reduce(x, out_dtype=torch.float32)
-        torch.cuda.synchronize()
-        result["fp32 err"] = max(bitErr(out32, ref32), bitErr(warm32, ref32))
+        warm32, warm_cast = warmupFp32(ca, x)
+        result["fp32 err"] = max(
+            bitErr(out32, ref32), bitErr(warm32, ref32 if lamport else warm_cast)
+        )
     # The host-side checks of the lamport ops launch nothing, so they run once per
     # process group, on the first case.
     if case_idx == 0 and two_byte and ca is not None and ca.lamport_enabled:
         result["throws err"] = checkUpcastThrows(ca, tp_size, rankID, dtype)
+        result["fp32 err"] = max(
+            result.get("fp32 err", 0.0),
+            checkUpcastAllReduce(ca, tp_size, rankID, dtype),
+        )
     return result
 
 
@@ -1036,25 +1066,26 @@ def check_kernel_cases(rows):
 #                skips that copy, it reads only the local input.
 # The forced kernels need no registration, so they are timed once per shape.
 # "upcast" is the forced one-shot with an fp32 output (lamportAllReduce with an
-# fp32 out), and "float+ar" the cast and fp32 all-reduce it replaces; both run
-# only at the sizes the one-shot fits, "float+ar" on both capture paths.
-# _LAMPORT_AR_UPCAST_MAX_BYTES of custom_all_reduce.py lists, for each (arch, tp)
-# it has an entry for, the largest size up to which "upcast us" was the smaller
-# at every size this sweep timed, on both capture paths. Up to it
-# custom_all_reduce(x, out_dtype=torch.float32) runs the one-shot; above it, and
-# for every pair the table does not list, it runs custom_all_reduce(x.float()).
+# fp32 out); "upcast12" all_reduce's 1-/2-stage kernels into fp32, which run
+# without it; "float+ar" the cast and fp32 all-reduce both replace. All three
+# run only at the sizes the one-shot fits, "upcast12" and "float+ar" on both
+# capture paths. _LAMPORT_AR_UPCAST_MAX_BYTES of custom_all_reduce.py lists, for
+# each (arch, tp) it has an entry for, the largest size up to which "upcast us"
+# was below "upcast12 us" at every size this sweep timed, on both capture paths.
+# Up to it custom_all_reduce(x, out_dtype=torch.float32) runs the one-shot;
+# above it, and for every pair the table does not list, the 1-/2-stage kernels.
 #
 # Lamport results must match an fp32 rank-order sum bit for bit ("err" is the
-# mismatching fraction, 0 expected; for "upcast" the fp32 sum itself, not
-# rounded); "orig err" and "float+ar err" are checkAllclose's at bf16
-# tolerance. Every case also injects the 0xffff sentinel bit pattern on one
+# mismatching fraction, 0 expected; for "upcast" and "upcast12" the fp32 sum
+# itself, not rounded); "orig err" and "float+ar err" are checkAllclose's at
+# bf16 tolerance. Every case also injects the 0xffff sentinel bit pattern on one
 # rank, which must not hang and must come out as NaN. Each case logs one PASS /
 # FAIL line, judged on the worst rank. The ranks log only warnings and errors
 # unless AITER_LOG_LEVEL is set.
 # ---------------------------------------------------------------------------
 LAMPORT_TPS = (2, 4, 8)
-# 4608 as well as 7168 and 8192: its rows set _LAMPORT_AR_UPCAST_MAX_BYTES's TP8
-# entry, so --full times every entry of the table
+# 4608 as well as 7168 and 8192: its rows set _LAMPORT_AR_UPCAST_MAX_BYTES's TP4
+# and TP8 entries, so --full times every entry of the table
 LAMPORT_N = [4608, 7168, 8192]
 LAMPORT_TIMEOUT_S = 1800
 DISABLE_LAMPORT_ENV = "AITER_CUSTOM_AR_DISABLE_LAMPORT"
@@ -1195,6 +1226,13 @@ def timeGraph(fn, graphs):
     return out, ms * 1000 / CALLS_PER_GRAPH
 
 
+def upcast12(ca, x):
+    """all_reduce's 1-/2-stage kernels into fp32: what custom_all_reduce(x,
+    out_dtype=torch.float32) runs above the one-shot's cap, on the capture path
+    the ranks agreed."""
+    return ca._all_reduce_out_of_place(x, dtypes.fp32, True, False)
+
+
 def forceKernel(ca, x, kernel, out_dtype=None):
     out = torch.empty_like(x, dtype=out_dtype)
     aiter.lamportAllReduce(ca._ptr, x, out, kernel)
@@ -1235,9 +1273,11 @@ def testLamportAllReduce(
                 candidates[name] = lambda k=k: forceKernel(ca, x, k)
         if fitsKernel(1, tp, nbytes):
             candidates["upcast"] = lambda: forceKernel(ca, x, 1, dtypes.fp32)
-    # what "upcast" replaces: the cast and the fp32 all-reduce, where the one-shot
-    # fits, on both paths: _LAMPORT_AR_UPCAST_MAX_BYTES compares "upcast" with each
+    # where the one-shot fits, on both paths: "upcast12", which runs above
+    # _LAMPORT_AR_UPCAST_MAX_BYTES and which the table compares "upcast" with,
+    # and the cast and fp32 all-reduce both replace
     if fitsKernel(1, tp, nbytes):
+        candidates["upcast12"] = lambda: upcast12(ca, x)
         candidates["float+ar"] = lambda: tensor_model_parallel_all_reduce(x.float())
     for name, fn in candidates.items():
         out, us = timeGraph(fn, graphs)
@@ -1246,7 +1286,7 @@ def testLamportAllReduce(
         # outside the lamport ranges "lamport" is the original dispatch, which
         # is not bitwise rank-order on every path; "float+ar" is the baseline
         # of "upcast", not code under test
-        if name == "upcast":
+        if name in ("upcast", "upcast12"):
             ret[f"{name} err"] = bitErr(out, ref32)
         elif name == "float+ar" or (name == "lamport" and kernel == 0):
             ret[f"{name} err"] = checkAllclose(
@@ -1335,18 +1375,13 @@ def checkUpcastGate(ca, tp, rank, dtype):
     one-shot runs, in eager mode and in warm-up (inside graph_capture, not
     captured): bitwise the fp32 rank-order sum. One pack past the cap, outside
     the window, and with no cap (a pair the table does not list, or lamport
-    off), the call is custom_all_reduce(x.float()), what a caller would run
-    otherwise: bitwise the same in eager mode, and in warm-up that call's zeros.
-    Where that call goes to RCCL both return None. A view that is not contiguous,
+    off), the call gives what custom_all_reduce(x.float()) gives, what a caller
+    would run otherwise: in eager mode bitwise the fp32 rank-order sum (from the
+    1-/2-stage kernels into fp32), and in warm-up that call's result there
+    (warmupFp32). Where that call goes to RCCL both return None. A view that is not contiguous,
     transposed or sliced, gives None as without out_dtype; an fp32 input is
     all-reduced as it is, and the other dtype pairs raise ValueError. With the
     lamport path off the forced fp32 one-shot raises."""
-
-    def warmup(x):
-        with graph_capture():
-            out = ca.custom_all_reduce(x, out_dtype=dtypes.fp32)
-        torch.cuda.synchronize()
-        return out
 
     cap = ca._lamport_upcast_max_bytes
     errs = []
@@ -1355,11 +1390,15 @@ def checkUpcastGate(ca, tp, rank, dtype):
         eager = ca.custom_all_reduce(x, out_dtype=dtypes.fp32)
         if nbytes <= cap and ca.should_custom_ar(x):
             ref32 = sumFp32(xs)
-            errs += [bitErr(eager, ref32), bitErr(warmup(x), ref32)]
+            errs += [bitErr(eager, ref32), bitErr(warmupFp32(ca, x)[0], ref32)]
         else:
             plain = ca.custom_all_reduce(x.float())
-            zeros = None if plain is None else torch.zeros_like(plain)
-            errs += [bitErr(eager, plain), bitErr(warmup(x), zeros)]
+            ref32 = None if plain is None else sumFp32(xs)
+            errs += [
+                bitErr(eager, plain),
+                bitErr(eager, ref32),
+                bitErr(*warmupFp32(ca, x)),
+            ]
     x32 = x.float()
     other = dtypes.fp16 if dtype == dtypes.bf16 else dtypes.bf16
     # views that are not contiguous: a transposed one, and a sliced one of 8 KiB,
@@ -1390,11 +1429,11 @@ def checkUpcastGate(ca, tp, rank, dtype):
 
 
 def checkUpcastThrows(ca, tp, rank, dtype):
-    """The host-side checks of lamportAllReduce and lamportAllReduceAdd: each
-    call must raise RuntimeError with its own message before any launch, so no
-    rank waits for a peer and the default run's first case runs it too. The CPU
-    calls come last: without the device check they abort the process in
-    hipSetDevice(-1) instead of raising."""
+    """The host-side checks of all_reduce's fp32 out, lamportAllReduce and
+    lamportAllReduceAdd: each call must raise RuntimeError with its own message
+    before any launch, so no rank waits for a peer and the default run's first
+    case runs it too. The CPU calls come last: without the device check they
+    abort the process in hipSetDevice(-1) instead of raising."""
     numel = 8192 // dtype.itemsize
     other = dtypes.fp16 if dtype == dtypes.bf16 else dtypes.bf16
     x, _ = makeInputs(tp, rank, 4000, 1, numel, dtype)
@@ -1409,7 +1448,21 @@ def checkUpcastThrows(ca, tp, rank, dtype):
     cpu_out32 = torch.empty(numel, dtype=dtypes.fp32)
     aligned = "inp must be 16B aligned and out"
     on_gpu = "inp must be on a GPU"
+    pool = ca._pool["input"]
+
+    def allReduce(out, use_new=True):
+        opAllReduce(ca._ptr, x, out, use_new, False, pool.data_ptr, pool.max_size)
+
+    # all_reduce with an out of another dtype or size: every out holds at least
+    # x's bytes, so a build without these checks writes within it
+    out_dtype = "and its dtype or, for an fp16 / bf16 inp, fp32"
+    out32_long = torch.empty(numel + 4, dtype=dtypes.fp32, device=x.device)
+    out32_misaligned = torch.empty(numel + 1, dtype=dtypes.fp32, device=x.device)[1:]
     calls = [
+        (lambda: allReduce(torch.empty_like(x, dtype=other)), out_dtype),
+        (lambda: allReduce(out32_long), out_dtype),
+        (lambda: allReduce(out32, use_new=False), "needs use_new"),
+        (lambda: allReduce(out32_misaligned), "fp32 out must be 16B aligned"),
         (lambda: aiter.lamportAllReduce(ca._ptr, x, out32_shifted, 1), aligned),
         (lambda: aiter.lamportAllReduce(ca._ptr, x_shifted, out32, 1), aligned),
         (lambda: aiter.lamportAllReduce(ca._ptr, x, x_shifted, 1), aligned),
@@ -1428,6 +1481,57 @@ def checkUpcastThrows(ca, tp, rank, dtype):
             errs.append(fragment not in str(e))
         else:
             errs.append(True)
+    return float(max(errs))
+
+
+# Messages that take each kernel of all_reduce into fp32 on gfx950 at TP 2, 4
+# and 8 (CustomAllreduce::allreduce_upcast, packs of 4 elements): 1,545 packs do
+# not split into equal parts, so the 1-stage kernel; 1,544 packs (193 per rank
+# at TP8) and 33 rows of 4608 split with a partial tile, the 2-stage tail
+# variant; 64 rows of 4608 split into whole tiles, the 2-stage kernel without a
+# tail. Elsewhere select_ar_stage runs the 1-stage kernel on more of them.
+UPCAST12_SHAPES = [(1, 6180), (1, 6176), (33, 4608), (64, 4608)]
+
+
+def launchedKernels(fn):
+    """fn's result and the names of the GPU kernels it launched."""
+    activities = [
+        torch.profiler.ProfilerActivity.CPU,
+        torch.profiler.ProfilerActivity.CUDA,
+    ]
+    with torch.profiler.profile(activities=activities) as prof:
+        out = fn()
+        torch.cuda.synchronize()
+    names = [e.name for e in prof.events() if str(e.device_type).endswith("CUDA")]
+    return out, names
+
+
+def checkUpcastAllReduce(ca, tp, rank, dtype):
+    """all_reduce's 1-/2-stage kernels into fp32: the all_reduce op with an fp16
+    / bf16 inp and an fp32 out, eager through the copy-in pool, at
+    UPCAST12_SHAPES, must give the fp32 sum in rank order bit for bit. Then
+    custom_all_reduce(x, out_dtype=fp32) one pack past the communicator's cap
+    (8 KiB without one), where the custom size window admits the fp32 form, must
+    give the same and launch only all-reduce kernels of the upcast form."""
+    pool = ca._pool["input"]
+    errs = []
+    for i, (m, n) in enumerate(UPCAST12_SHAPES):
+        x, xs = makeInputs(tp, rank, 5000 + i, m, n, dtype)
+        out = torch.empty(x.shape, dtype=dtypes.fp32, device=x.device)
+        opAllReduce(ca._ptr, x, out, True, False, pool.data_ptr, pool.max_size)
+        errs.append(bitErr(out, sumFp32(xs)))
+    cap = ca._lamport_upcast_max_bytes
+    nbytes = cap + PACK_BYTES if cap > 0 else 8192
+    x, xs = makeInputs(tp, rank, 5100, 1, nbytes // dtype.itemsize, dtype)
+    if ca.should_custom_ar(x) and ca._fits_custom_ar_size(
+        torch.empty(x.shape, dtype=dtypes.fp32, device="meta")
+    ):
+        out, names = launchedKernels(
+            lambda: ca.custom_all_reduce(x, out_dtype=dtypes.fp32)
+        )
+        reduces = [k for k in names if "cross_device_reduce" in k]
+        errs.append(bitErr(out, sumFp32(xs)))
+        errs.append(not reduces or any("_upcast" not in k for k in reduces))
     return float(max(errs))
 
 
@@ -1484,7 +1588,12 @@ def _lamport_worker(tp, rank, shapes, dtype, lamport, init_method):
 
     resize_err = checkSizeChanges(ca, tp, rank, dtype) if lamport else None
     unaligned_err = checkUnalignedInput(ca, tp, rank, dtype) if lamport else None
-    gate_err = checkUpcastGate(ca, tp, rank, dtype)
+    # the fp32 output's route at and past the cap, and the 1-/2-stage kernels
+    # into fp32, which need no lamport path
+    gate_err = max(
+        checkUpcastGate(ca, tp, rank, dtype),
+        checkUpcastAllReduce(ca, tp, rank, dtype),
+    )
     throws_err = checkUpcastThrows(ca, tp, rank, dtype) if lamport else None
     graphs = GraphKeeper()
     rows = []
