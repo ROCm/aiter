@@ -680,6 +680,12 @@ BOUNDED_CASES = (
         (256, 300, 777),
     ),
     (
+        "flydsl_mxfp8_128_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm1_cn2_ps2",
+        1920,
+        1536,
+        (256, 300),
+    ),
+    (
         "flydsl_mxfp8_128_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb2_sk1_cm2_cn1_ps2",
         1152,
         1536,
@@ -766,6 +772,31 @@ def test_mx128_kernel_direct(kernel_name, m, n, k):
     graph.replay()
     assert torch.equal(out, eager), f"{kernel_name}: graph replay differs at M={m}"
     return {"err": err}
+
+
+def test_mx32_bounded_n_32x32():
+    """MX32 32x32 compute with partial N (not divisible by tile_n) must use bounded_n,
+    not N_PAD, so the store bounds n_cols are defined and output is exact."""
+    from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as flydsl_gemm
+
+    flydsl_gemm._lazy_import()
+    kernel_name = (
+        "flydsl_mxfp8_32_bpreshuffle_compute_wmma_"
+        "t256x256x128_mw2_nw2_nb4_sk1_cm1_cn2"
+    )
+    m, n, k = 256, 384, 1536
+    xq, x_scale, weight, w_scale = _fused_splitk_operands(32, m, n, k)
+    ref = run_torch(xq, x_scale, weight, w_scale, (32, 32), x_block=32)
+    w_shuf = shuffle_weight(weight, layout=(16, 16))
+    guarded = torch.full((m + 2, n), float("nan"), dtype=dtypes.bf16)
+    out = guarded[1 : m + 1]
+    flydsl_gemm.run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
+        xq, w_shuf, x_scale, w_scale, out, kernel_name, w_scale_32x32=True
+    )
+    assertAllclose(
+        ref, out.float(), tol_err_ratio=0, msg=f"MX32 bounded_n M={m} N={n} K={k}: "
+    )
+    assert guarded[[0, -1]].isnan().all(), f"{kernel_name}: wrote outside M={m} N={n}"
 
 
 def test_fused_splitk_whole_row_passes():
@@ -1597,6 +1628,7 @@ if __name__ == "__main__":
         for name, n, k, ms in BOUNDED_CASES:
             for m in ms:
                 test_mx128_kernel_direct(name, m, n, k)
+        test_mx32_bounded_n_32x32()
     if get_gfx() == "gfx950":
         from aiter.ops.flydsl.gemm_a8w8_mxfp8_decode import (
             fits_shape,

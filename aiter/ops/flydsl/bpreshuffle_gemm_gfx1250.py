@@ -138,6 +138,19 @@ def run_preshuffle_gemm_a8_gfx1250(
     N = WQ.shape[0]
     if K != WQ.shape[1]:
         raise RuntimeError(f"[FlyDSL gfx1250] K mismatch: A.K={K} vs B.K={WQ.shape[1]}")
+    xq_s0, xq_s1 = XQ.stride()
+    lda = K if M == 1 else xq_s0
+    if xq_s1 != 1 or not K <= lda < 1 << 31:
+        raise ValueError(
+            "[FlyDSL gfx1250] XQ needs non-overlapping contiguous rows and an "
+            f"int32 row stride, got strides={(xq_s0, xq_s1)} for {M}x{K}"
+        )
+    wq_s0, wq_s1 = WQ.stride()
+    if wq_s1 != 1 or (N > 1 and wq_s0 != K):
+        raise ValueError(
+            "[FlyDSL gfx1250] WQ must be contiguous, got "
+            f"strides={(wq_s0, wq_s1)} for {N}x{K}"
+        )
     if N % tile_n != 0:
         raise RuntimeError(f"[FlyDSL gfx1250] N={N} not a multiple of tile_n={tile_n}")
     if K % _WMMA_K != 0 or K % tile_k != 0:
@@ -188,26 +201,25 @@ def run_preshuffle_gemm_a8_gfx1250(
             f"[FlyDSL gfx1250] {nb}-buffer pipeline needs >= {min_k_tiles} K-tiles per "
             f"split-k chunk, got {num_k_tiles} (K={K}, split_k={split_k}, tile_k={tile_k})"
         )
-    if split_k > 1:
-        if Out.stride(1) != 1:
-            raise RuntimeError(
-                "[FlyDSL gfx1250] split_k>1 needs contiguous Out rows, got "
-                f"strides={tuple(Out.stride())} for {M}x{N}"
-            )
-        # A padded row stride is reduced row-by-row, so each row start must keep
-        # the 16B alignment the vectorised copy needs.
-        if Out.stride(0) != N and (Out.stride(0) & 7 or N & 7):
-            raise RuntimeError(
-                f"[FlyDSL gfx1250] split_k>1 with padded Out rows needs N and "
-                f"stride(0) to be multiples of 8, got N={N}, "
-                f"stride(0)={Out.stride(0)}"
-            )
+    out_s0, out_s1 = Out.stride()
+    ldc = N if M == 1 else out_s0
+    if out_s1 != 1 or not N <= ldc < 1 << 31:
+        raise ValueError(
+            "[FlyDSL gfx1250] Out needs non-overlapping contiguous rows and an "
+            f"int32 row stride, got strides={(out_s0, out_s1)} for {M}x{N}"
+        )
+    # A padded row stride is reduced row-by-row, so each row start must keep
+    # the 16B alignment the vectorised copy needs.
+    if split_k > 1 and ldc != N and (ldc & 7 or N & 7):
+        raise RuntimeError(
+            f"[FlyDSL gfx1250] split_k>1 with padded Out rows needs N and "
+            f"stride(0) to be multiples of 8, got N={N}, "
+            f"stride(0)={ldc}"
+        )
 
     sa = _as_1d_fp32(x_scale, M, "x_scale")
     sb = _as_1d_fp32(w_scale, N, "w_scale")
 
-    lda = XQ.stride(0)
-    ldc = Out.stride(0)
     defer_reduce = partials is not None
     fused = (
         bool(fused_splitk)
@@ -293,7 +305,7 @@ def run_preshuffle_gemm_a8_gfx1250(
         1,  # batch (runtime)
         *gemm_spec[15:],
         _ptr_arg(Out),  # arg_scale_out
-        specialization_key=gemm_spec,
+        specialization_key=(XQ.device, *gemm_spec),
     )
     if partials is not None and not fused and not defer_reduce:
         _launch_splitk_reduce(partials, Out, out_dtype, stream)

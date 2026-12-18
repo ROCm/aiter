@@ -78,12 +78,13 @@ def flush_lds_store(flush_addr):
 
 def make_lds_copy_ops(bits):
     """Create one reusable layout/copy atom and return its load/store callables."""
-    assert bits in (32, 64, 128), f"bits must be 32/64/128, got {bits}"
-    elem_count = bits // fx.Int32.width
+    assert bits in (8, 32, 64, 128), f"bits must be 8/32/64/128, got {bits}"
+    elem = fx.Uint8 if bits == 8 else fx.Int32
+    elem_count = bits // elem.width
     layout = fx.make_layout(elem_count, 1)
-    atom = fx.make_copy_atom(fx.UniversalCopy(bits), fx.Int32)
+    atom = fx.make_copy_atom(fx.UniversalCopy(bits), elem)
     ptr_ty = fx.PointerType.get(
-        elem_ty=fx.Int32.ir_type,
+        elem_ty=elem.ir_type,
         address_space=fx.AddressSpace.Shared,
         alignment=bits // 8,
     )
@@ -94,12 +95,12 @@ def make_lds_copy_ops(bits):
         return fx.Tensor(fx.make_view(ptr, layout))
 
     def load(lds_base_idx, byte_offset):
-        rmem = fx.make_rmem_tensor(layout, fx.Int32)
+        rmem = fx.make_rmem_tensor(layout, elem)
         fx.copy(atom, _view(lds_base_idx, byte_offset), rmem)
         return rmem.load()
 
     def store(lds_base_idx, byte_offset, data):
-        rmem = fx.make_rmem_tensor(layout, fx.Int32)
+        rmem = fx.make_rmem_tensor(layout, elem)
         rmem.store(data)
         fx.copy(atom, rmem, _view(lds_base_idx, byte_offset))
 

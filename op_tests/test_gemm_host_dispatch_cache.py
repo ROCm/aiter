@@ -269,6 +269,119 @@ def test_blockscale_bpreshuffle_nested_body_and_rebind(monkeypatch):
     assert bool((y == 1).all())
 
 
+def test_gfx1250_specialization_keys_include_device_and_offset(monkeypatch):
+    """JIT specialization keys include XQ.device, and FakeTensor storage_offset sets a_scale_unaligned."""
+    from types import SimpleNamespace
+
+    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.ops.flydsl import bpreshuffle_gemm_gfx1250 as ptpc
+    from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as mxfp8
+
+    ptpc_keys = []
+    mx_keys = []
+    monkeypatch.setattr(ptpc, "_lazy_import", lambda: None)
+    monkeypatch.setattr(ptpc, "_ptr_arg", lambda t: t)
+    monkeypatch.setattr(ptpc, "_fx", SimpleNamespace(Stream=lambda s: s))
+    monkeypatch.setattr(
+        ptpc,
+        "_run_compiled",
+        lambda exe, *args, specialization_key=None: ptpc_keys.append(
+            (args, specialization_key)
+        ),
+    )
+    monkeypatch.setattr(mxfp8, "_lazy_import", lambda: None)
+    monkeypatch.setattr(mxfp8, "_ptr_arg", lambda t: t)
+    monkeypatch.setattr(mxfp8, "_data_ptr", lambda t: 0)
+    monkeypatch.setattr(mxfp8, "_fx", SimpleNamespace(Stream=lambda s: s))
+    monkeypatch.setattr(
+        mxfp8,
+        "_run_compiled",
+        lambda exe, *args, specialization_key=None: mx_keys.append(specialization_key),
+    )
+
+    with dry_run("gfx1250", 256):
+        # Issue #1 + #2: PTPC rejects strided XQ / non-contiguous WQ (no silent copy),
+        # keeps zero-copy padded-row XQ, and includes XQ.device in specialization_key.
+        x_back = torch.empty((16, 1024), dtype=dtypes.fp8, device="cuda")
+        x_strided = x_back[:, ::2]
+        w_nc = torch.empty((512, 128), dtype=dtypes.fp8, device="cuda").t()
+        x_pad = x_back[:, :512]
+        w_ok = torch.empty((128, 512), dtype=dtypes.fp8, device="cuda")
+        sa = torch.empty((16,), dtype=torch.float32, device="cuda")
+        sb = torch.empty((128,), dtype=torch.float32, device="cuda")
+        out = torch.empty((16, 128), dtype=dtypes.bf16, device="cuda")
+
+        with pytest.raises(
+            ValueError, match="XQ needs non-overlapping contiguous rows"
+        ):
+            ptpc.run_preshuffle_gemm_a8_gfx1250(
+                x_strided,
+                w_ok,
+                sa,
+                sb,
+                out,
+                16,
+                64,
+                128,
+                num_buffers=2,
+                m_warp=1,
+                n_warp=2,
+            )
+        with pytest.raises(ValueError, match="WQ must be contiguous"):
+            ptpc.run_preshuffle_gemm_a8_gfx1250(
+                x_pad, w_nc, sa, sb, out, 16, 64, 128, num_buffers=2, m_warp=1, n_warp=2
+            )
+
+        # Padded-row XQ keeps zero-copy stride(0) == 1024 and carries XQ.device in key.
+        ptpc.run_preshuffle_gemm_a8_gfx1250(
+            x_pad, w_ok, sa, sb, out, 16, 64, 128, num_buffers=2, m_warp=1, n_warp=2
+        )
+        args1, key1 = ptpc_keys[-1]
+        assert key1[0] == x_pad.device
+        assert args1[1].stride() == (1024, 1)
+
+        # Issue #1 + #5: MX128 compute & generic keys include XQ.device, and FakeTensor
+        # 1-byte storage_offset flips a_scale_unaligned while keeping [-3] == c_vmem_store.
+        m, n, k = 256, 1024, 1024
+        xq = torch.empty((m, k), dtype=dtypes.fp8, device="cuda")
+        wq = torch.empty((n, k), dtype=dtypes.fp8, device="cuda")
+        ws = torch.empty((n // 128, k // 128), dtype=dtypes.fp8_e8m0, device="cuda")
+        y = torch.empty((m, n), dtype=dtypes.bf16, device="cuda")
+        xs_aligned = torch.empty((m, k // 128), dtype=dtypes.fp8_e8m0, device="cuda")
+        xs_offset = torch.empty(
+            (m * (k // 128) + 1,), dtype=dtypes.fp8_e8m0, device="cuda"
+        )[1:].view(m, k // 128)
+        mxfp8.run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
+            xq,
+            wq,
+            xs_aligned,
+            ws,
+            y,
+            "flydsl_mxfp8_128_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm1_cn2",
+        )
+        mxfp8.run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
+            xq,
+            wq,
+            xs_offset,
+            ws,
+            y,
+            "flydsl_mxfp8_128_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm1_cn2",
+        )
+        mxfp8.run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
+            xq,
+            wq,
+            xs_aligned,
+            ws,
+            y,
+            "flydsl_mxfp8_128_bpreshuffle_wmma_t64x128x128_mw2_nw2_nb2_sk1_cm1_cn1",
+        )
+        k_aligned, k_offset, k_generic = mx_keys[-3:]
+        assert k_aligned[0] == xq.device and k_offset[0] == xq.device
+        assert k_generic[0] == xq.device
+        assert k_aligned[-5] is False and k_offset[-5] is True
+        assert k_aligned[-3] is False and k_offset[-3] is False
+
+
 def _gpu():
     return torch.cuda.is_available()
 

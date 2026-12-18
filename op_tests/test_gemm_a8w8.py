@@ -857,6 +857,33 @@ def run_ptpc_k512_sweep_ci_correctness():
         replay.fill_(float("nan"))
         graph.replay()
         assert torch.equal(replay, eager)
+        if (m, n) == (16, 24576):
+            # Row-padded XQ falls back to the generic kernel zero-copy; strided inner
+            # dim or non-contiguous WQ must be rejected loudly rather than misread.
+            x_pad = torch.empty((m, 2 * k), dtype=x.dtype, device=x.device)[:, :k]
+            x_pad.copy_(x)
+            out_pad = aiter.gemm_a8w8_bpreshuffle(x_pad, packed, sa, sb)
+            assertAllclose(
+                reference,
+                out_pad[rows[:, None], cols].float(),
+                tol_err_ratio=0,
+                msg="PTPC K512 row-padded fallback",
+            )
+            x_strided = torch.empty((m, 2 * k), dtype=x.dtype, device=x.device)[:, ::2]
+            x_strided.copy_(x)
+            try:
+                aiter.gemm_a8w8_bpreshuffle(x_strided, packed, sa, sb)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("expected ValueError for strided XQ")
+            packed_nc = packed.t().contiguous().t()
+            try:
+                aiter.gemm_a8w8_bpreshuffle(x, packed_nc, sa, sb)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("expected ValueError for non-contiguous WQ")
 
 
 @torch.no_grad()

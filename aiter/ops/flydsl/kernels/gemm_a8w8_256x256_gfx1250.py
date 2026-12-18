@@ -555,7 +555,12 @@ def launch_gemm_a8w8_256x256(
         # cluster column back (else the last tile), as all-out-of-bounds B
         # loads stall the cluster for several us when B is cold. With padded
         # M the mirror loads cost more than they save.
-        N_PAD = const_expr(b_scale_32x32 and cluster_n > 1 and persistent_n_tiles == 1)
+        N_PAD = const_expr(
+            b_scale_32x32
+            and cluster_n > 1
+            and persistent_n_tiles == 1
+            and not bounded_n
+        )
         blk_n_ld = blk_n
         b_oob = None
         sb_oob = None
@@ -1001,9 +1006,20 @@ def launch_gemm_a8w8_256x256(
                 + (0 if const_expr(b_scale_32x32) else (sb_col % 32) * 4),
             )
         else:
-            sa_sel = ((wmb + lane) % 4) * 0x01010101
+            sa_sel = (
+                fx.Int32(0)
+                if const_expr(a_scale_unaligned)
+                else ((wmb + lane) % 4) * 0x01010101
+            )
             sb_sel = fx.Int32(0)
-            sa_byte = fx.index_cast(T.index, ((wmb + lane) // 4) * 4)
+            sa_byte = fx.index_cast(
+                T.index,
+                (
+                    (wmb + lane)
+                    if const_expr(a_scale_unaligned)
+                    else ((wmb + lane) // 4) * 4
+                ),
+            )
             sb_byte = fx.index_cast(
                 T.index, (wnb // 128) * SC_K
             )  # contiguous, see above
@@ -1039,6 +1055,7 @@ def launch_gemm_a8w8_256x256(
                 _planar_base(PLANAR_SB_BASE, STAGE_SB, slot) + sb_byte + par * sc_par_b
             )
 
+        lds_load_b8 = make_lds_copy_ops(8)[0] if const_expr(a_scale_unaligned) else None
         lds_load_b32, _ = make_lds_copy_ops(32)
         lds_load_b128, _ = make_lds_copy_ops(128)
 
@@ -1175,6 +1192,7 @@ def launch_gemm_a8w8_256x256(
                 if const_expr(stage % KPAIR == 1):
                     sa_rem = sa_rem + sa_drift
                 sa_addr = sa_addr + fx.index_cast(T.index, sa_rem)
+                return fx.Int32(lds_load_b8(sa_addr, sm * 32)[0])
             return lds_load_b32(sa_addr, sm * 32)[0]
 
         def _stage_load_sb_raw(stage, sn, sa_pos):
@@ -1641,9 +1659,15 @@ def launch_gemm_a8w8_256x256(
             has_next_tile = (tile_idx < persistent_n_tiles - 1) & pref_on
             had_prev_tile = (tile_idx > 0) & pref_on
             if const_expr(bounded_n):
-                # The drain prefetches with this tile's bounds: whole tiles only.
-                has_next_tile = has_next_tile & (blk_n + n_adv + tile_n <= i32_n)
-                had_prev_tile = had_prev_tile & (blk_n + tile_n <= i32_n)
+                # The drain prefetches with this tile's bounds: whole clusters only,
+                # so every workgroup in a cluster agrees on defer/cluster barriers.
+                cluster_end = (
+                    blk_n + (fx.Int32(cluster_n) - fx.Int32(local_y)) * tile_n
+                    if const_expr(use_cluster and cluster_n > 1)
+                    else blk_n + tile_n
+                )
+                has_next_tile = has_next_tile & (cluster_end + n_adv <= i32_n)
+                had_prev_tile = had_prev_tile & (cluster_end <= i32_n)
             n_pref = _min_i32(drain_s, C_EARLY_SLOTS)
             prev_pref = had_prev_tile.select(n_pref, fx.Int32(0))
             pref_shift = tdm_tile_shift

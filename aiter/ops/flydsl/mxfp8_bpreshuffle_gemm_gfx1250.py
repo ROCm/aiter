@@ -718,8 +718,11 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     if compute_bound:
         # A block128 A-scale row off a 4-byte boundary (16 when a K step loads one
         # row) stalls its load: take the variant that loads from aligned addresses.
+        a_scale_addr = _data_ptr(a_scale) or (
+            a_scale.storage_offset() * a_scale.element_size()
+        )
         a_scale_unaligned = not mx32 and bool(
-            (_data_ptr(a_scale) | stride_ascale_k) & (15 if k_pair == 1 else 3)
+            (a_scale_addr | stride_ascale_k) & (15 if k_pair == 1 else 3)
         )
         # Split short K only for the 256x256 four-buffer scale panel.
         if (
@@ -760,7 +763,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             *specialization,
             batch,
             *tail,
-            specialization_key=specialization + tail,
+            specialization_key=(XQ.device, *specialization, *tail),
         )
     else:
         specialization = constexpr_args + (
@@ -788,7 +791,14 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             quad_early,
             no_loop_cbar,
             rank0,
-            specialization_key=(specialization, c_pad, quad_early, no_loop_cbar, rank0),
+            specialization_key=(
+                XQ.device,
+                specialization,
+                c_pad,
+                quad_early,
+                no_loop_cbar,
+                rank0,
+            ),
         )
     if partials is not None and not fused:
         dense = ldc == N
