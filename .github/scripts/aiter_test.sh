@@ -202,6 +202,11 @@ for file in "${sharded_files[@]}"; do
             # Use pytest to run these alongside the numerical regression cases.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
+        op_tests/test_moe_decode_v41_gfx942.py)
+            # Its __main__ only prints a benchmark table; the checks are the
+            # pytest cases (all skipped off gfx942).
+            test_cmd=(timeout 60m python3 -m pytest -q "$file")
+            ;;
         op_tests/test_mla_v4_nm.py)
             # The test cases are pytest functions; the script entry point is an
             # opt-in perf sweep that exits 0 without running anything by default.

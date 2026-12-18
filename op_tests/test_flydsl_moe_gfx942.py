@@ -535,13 +535,20 @@ def test_num_local_tokens_dispatch():
     assert kernel(qwen, 1024, None, False) == row
     assert kernel(qwen, 1024, None, True) == row
     assert kernel(qwen, 1024, 10.0, True) == row
-    for token, config in (
-        (1, "16_16_16_False:default:0"),
-        (2, "16_16_16_False_True:default:0"),
-        (32, "16_128_64_False:default:0"),
-        (512, "64_128_128_True:default:0"),
-    ):
-        assert kernel(v41, token, 10.0, True) == flydsl(config), token
+    hip = "16_16_16_False:default:0:hip"
+    # On the 304-CU MI300X the FlyDSL batch-1 kernels are faster at 2 tokens.
+    for cu_num, two in ((80, hip), (304, "16_16_16_False_True:default:0")):
+        with patch("aiter.ops.flydsl.fused_moe_gfx942.get_cu_num", return_value=cu_num):
+            for token, config in (
+                (1, "16_16_16_False:default:0"),
+                (2, two),
+                (4, hip),
+                (16, hip),
+                (32, "16_128_64_False:default:0"),
+                (512, "64_128_128_True:default:0"),
+            ):
+                got = kernel(v41, token, 10.0, True)
+                assert got == flydsl(config), (cu_num, token)
     # inter_dim 512 is a multiple of 128, so bypass uses the CK runtime-limit
     # stage-1. The whole-graph default would clamp BF16 activations.
     assert kernel(qwen, 1024, 10.0, True, bypass="1") is None

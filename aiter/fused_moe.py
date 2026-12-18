@@ -4757,7 +4757,7 @@ def get_2stage_cfgs(
     ):
         from aiter.ops.flydsl.fused_moe_gfx942 import default_config
 
-        flydsl_config = default_config(token)
+        flydsl_config = default_config(token, (expert, topk, model_dim, inter_dim))
         kernel_name1 = make_fused_moe_impl_kernel_name("flydsl_gfx942", flydsl_config)
         full_impl = resolve_fused_moe_impl(kernel_name1)
         cfg = {"block_m": int(flydsl_config.split("_", 1)[0]), "ksplit": 0}
