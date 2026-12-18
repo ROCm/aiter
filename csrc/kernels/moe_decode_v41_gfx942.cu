@@ -350,7 +350,6 @@ __global__ __launch_bounds__(kTopk * 64) __attribute__((amdgpu_waves_per_eu(4, 8
 constexpr int kSbMaxTokens = 16;
 constexpr int kSbMaxPairs  = kSbMaxTokens * kTopk;
 constexpr int kSbItem      = 8;  // tokens an item, one MFMA chain
-constexpr int kSbDepth     = 8;  // gate-up B loads in flight
 constexpr int kSbCols      = 128; // down columns a workgroup
 
 __host__ __device__ constexpr int sb_exp(int i) { return 1 + i; }

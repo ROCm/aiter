@@ -474,11 +474,15 @@ def test_num_local_tokens_dispatch():
     qwen_csv = configs / "qwen3_5_35b_fp8_ptpc_tuned_fmoe.csv"
     qwen, v41 = (2048, 512, 257, 9), (5120, 576, 385, 7)
 
-    def kernel(shape, token, limit, has_num_local_tokens, is_ep=False, bypass="0"):
+    def kernel(
+        shape, token, limit, has_num_local_tokens, is_ep=False, bypass="0", cu_num=80
+    ):
         env = {"AITER_CONFIG_FMOE": str(qwen_csv), "AITER_BYPASS_TUNE_CONFIG": bypass}
         with patch.dict(os.environ, env), patch(
             "aiter.fused_moe.cfg_2stages", None
-        ), patch("aiter.fused_moe.get_cu_num", return_value=80), patch(
+        ), patch("aiter.fused_moe.get_cu_num", return_value=cu_num), patch(
+            "aiter.ops.flydsl.fused_moe_gfx942.get_cu_num", return_value=cu_num
+        ), patch(
             # Returns the chosen kernel name in place of its implementation.
             "aiter.fused_moe.resolve_fused_moe_impl",
             lambda name: name if name.startswith("impl__") else None,
@@ -504,13 +508,21 @@ def test_num_local_tokens_dispatch():
     assert kernel(qwen, 1024, None, False) == row
     assert kernel(qwen, 1024, None, True) == row
     assert kernel(qwen, 1024, 10.0, True) == row
+    hip = "16_16_16_False:default:0:hip"
     for token, config in (
         (1, "16_16_16_False:default:0"),
-        (2, "16_16_16_False_True:default:0"),
+        (2, hip),
+        (4, hip),
+        (16, hip),
         (32, "16_128_64_False:default:0"),
         (512, "64_128_128_True:default:0"),
     ):
         assert kernel(v41, token, 10.0, True) == flydsl(config), token
+    # On the 304-CU MI300X the FlyDSL batch-1 kernels are faster at 2 tokens.
+    assert kernel(v41, 2, 10.0, True, cu_num=304) == flydsl(
+        "16_16_16_False_True:default:0"
+    )
+    assert kernel(v41, 4, 10.0, True, cu_num=304) == flydsl(hip)
     # inter_dim 512 is a multiple of 128, so bypass uses the CK runtime-limit
     # stage-1. The whole-graph default would clamp BF16 activations.
     assert kernel(qwen, 1024, 10.0, True, bypass="1") is None

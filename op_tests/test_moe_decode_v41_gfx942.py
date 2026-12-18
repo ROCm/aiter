@@ -13,9 +13,11 @@ import torch
 from aiter import ActivationType, QuantType, dtypes, get_gfx
 from aiter.ops.flydsl import fused_moe_gfx942
 from aiter.ops.moe_decode_v41_gfx942 import (
+    _GROUP_INTS,
     MOE_BATCH1_GFX942_SHAPE,
     MOE_SMALLBATCH_GFX942_MAX_TOKENS,
     _gateup,
+    _sb_prep,
     moe_batch1_gfx942,
     moe_batch1_gfx942_supported,
     moe_smallbatch_gfx942,
@@ -25,6 +27,7 @@ from aiter.ops.shuffle import shuffle_weight
 
 EXPERTS, TOPK, HIDDEN, INTER = MOE_BATCH1_GFX942_SHAPE
 LIMIT = 10.0
+HIP = "16_16_16_False:default:0:hip"
 
 requires_gfx942 = pytest.mark.skipif(
     not torch.cuda.is_available() or get_gfx() != "gfx942",
@@ -256,19 +259,9 @@ def run_each(x, ids, tw):
     )
 
 
-@requires_gfx942
-@pytest.mark.parametrize("tokens", [2, 5, 16])
-@pytest.mark.parametrize("pool", [EXPERTS - 1, 16])
-def test_small_batch_rows_have_the_batch1_bits(tokens, pool):
-    """2 to 16 tokens: every row has the bits the one-token kernels give that
-    token, so a token's output does not depend on the batch around it. A pool of
-    16 experts gives experts with more than one item."""
-    x, ids, tw = make_tokens(10 + tokens, tokens, pool)
+def dispatch(x, ids, tw, config, limit=LIMIT):
     (w1, w2), (_, w1s, _, w2s) = weights()
-    out = run_small(x, ids, tw)
-    assert torch.equal(out, run_each(x, ids, tw))
-    assert all(torch.equal(run_small(x, ids, tw), out) for _ in range(3))
-    dispatched = fused_moe_gfx942.run_flydsl_moe_gfx942(
+    return fused_moe_gfx942.run_flydsl_moe_gfx942(
         x,
         w1,
         w2,
@@ -281,10 +274,34 @@ def test_small_batch_rows_have_the_batch1_bits(tokens, pool):
         None,
         None,
         0,
-        fused_moe_gfx942.default_config(tokens),
-        LIMIT,
+        config,
+        limit,
     )
-    assert torch.equal(dispatched, out)
+
+
+def prep_items(x, ids, count=None):
+    """The number of (expert, up to 8 routes) items the prep makes."""
+    tokens = x.shape[0]
+    xs = torch.empty((tokens, 2, HIDDEN), dtype=torch.uint8, device="cuda")
+    xscale = torch.empty((tokens,), dtype=dtypes.fp32, device="cuda")
+    grp = torch.empty((_GROUP_INTS,), dtype=dtypes.i32, device="cuda")
+    has_count = count is not None
+    _sb_prep(xs, xscale, grp, x, ids, count if has_count else ids, has_count)
+    return int(grp[0])
+
+
+@requires_gfx942
+@pytest.mark.parametrize("tokens", [2, 5, 16])
+@pytest.mark.parametrize("pool", [EXPERTS - 1, 16])
+def test_small_batch_rows_have_the_batch1_bits(tokens, pool):
+    """2 to 16 tokens: every row has the bits the one-token kernels give that
+    token, so a token's output does not depend on the batch around it. A pool of
+    16 experts gives experts with more than one item."""
+    x, ids, tw = make_tokens(10 + tokens, tokens, pool)
+    out = run_small(x, ids, tw)
+    assert torch.equal(out, run_each(x, ids, tw))
+    assert all(torch.equal(run_small(x, ids, tw), out) for _ in range(3))
+    assert torch.equal(dispatch(x, ids, tw, HIP), out)
 
 
 @requires_gfx942
@@ -296,8 +313,16 @@ def test_small_batch_count_pads_and_graph_replay():
     five = torch.tensor([5], dtype=dtypes.i32, device="cuda")
     ids_past = ids.clone()
     ids_past[5:] = EXPERTS
-    counted = run_small(x, ids_past, tw, five)
+    # Backed, a read of the expert past the end would not fault.
+    (w1, w2), (_, w1s, _, w2s) = weights()
+    w1, w1s, w2, w2s = (_backed(t) for t in (w1, w1s, w2, w2s))
+    counted = moe_smallbatch_gfx942(x, w1, w2, tw, ids_past, w1s, w2s, LIMIT, five)
     assert torch.equal(counted[:5], out[:5]) and not counted[5:].any()
+    # The prep makes the items of the 5 active tokens only. The order of the
+    # routes within the items varies between runs; their number does not.
+    ids_none = ids.clone()
+    ids_none[5:] = -1
+    assert prep_items(x, ids_past, five) == prep_items(x, ids_none)
     pad_ids, zero_tw = ids.clone(), tw.clone()
     pad_ids[3, 1], zero_tw[3, 1] = -1, 0.0
     assert torch.equal(run_small(x, pad_ids, tw), run_small(x, ids, zero_tw))
@@ -343,6 +368,65 @@ def test_small_batch_refuses_what_it_cannot_run():
     assert not supported(topk_weight=tw[:3])
     assert not supported(w1=w1[:-1])
     assert not supported(swiglu_limit=None)
+
+
+@requires_gfx942
+def test_hip_runs_only_where_the_config_says(monkeypatch):
+    """At 2 to 16 tokens the hip config runs the small-batch kernels and every
+    other config its own FlyDSL kernels; a call the small-batch kernels cannot
+    take runs the hip config's 16_16_16 decode."""
+    x, ids, tw = make_tokens(40, 4)
+    ran = []
+    monkeypatch.setattr(
+        fused_moe_gfx942, "moe_smallbatch_gfx942", lambda *a: ran.append("hip")
+    )
+    monkeypatch.setattr(fused_moe_gfx942, "_run_decode", lambda *a: ran.append("fly"))
+    dispatch(x, ids, tw, HIP)
+    dispatch(x, ids, tw, "16_16_16_False:default:0")
+    dispatch(x, ids, tw, HIP, limit=None)
+    assert ran == ["hip", "fly", "fly"]
+
+
+def test_hip_config_gates(monkeypatch):
+    """hip is one config string, in the tune space, for 2 to 16 per-token
+    tokens of this shape; the default takes it from 3 tokens, and at 2 on 80
+    CUs only."""
+    Config, Problem = fused_moe_gfx942.Config, fused_moe_gfx942._Problem
+    config = Config.from_string(HIP)
+    assert config.use_smallbatch_hip and config.to_string() == HIP
+    assert HIP in fused_moe_gfx942.get_tune_space()
+    for other in (
+        "16_16_16_False_True:default:0:hip",
+        "16_128_64_False:default:0:hip",
+        "64_128_128_True:default:0:hip",
+        "16_16_16_False:default:0:nt-hip",
+        "16_16_16_False:default:0:hip-hip",
+    ):
+        with pytest.raises(ValueError):
+            Config.from_string(other)
+
+    def reason(batch, experts=EXPERTS, topk=TOPK, quant="ptpc"):
+        gateup = 2 * INTER
+        problem = Problem(batch, experts, gateup, HIDDEN, HIDDEN, INTER, topk, quant)
+        return config.unsupported_reason(problem)
+
+    assert reason(2) is None and reason(16) is None and reason(4, quant="") is None
+    assert reason(1) and reason(17)
+    assert reason(4, experts=257) and reason(4, topk=8)
+    assert reason(4, quant="per_tensor") and reason(4, quant="no")
+
+    default = fused_moe_gfx942.default_config
+    for cu_num in (80, 304):
+        monkeypatch.setattr(fused_moe_gfx942, "get_cu_num", lambda n=cu_num: n)
+        two = HIP if cu_num == 80 else "16_16_16_False_True:default:0"
+        assert default(2, MOE_BATCH1_GFX942_SHAPE) == two
+        for token in (4, 8, 16):
+            assert default(token, MOE_BATCH1_GFX942_SHAPE) == HIP
+        assert default(1, MOE_BATCH1_GFX942_SHAPE) == "16_16_16_False:default:0"
+        assert default(32, MOE_BATCH1_GFX942_SHAPE) == "16_128_64_False:default:0"
+        assert default(2) == "16_16_16_False_True:default:0"
+        assert default(4) == "16_16_16_False:default:0"
+        assert default(4, (257, 9, 2048, 512)) == "16_16_16_False:default:0"
 
 
 def cold_us_per_call(routings=40, passes=5, replays=20):

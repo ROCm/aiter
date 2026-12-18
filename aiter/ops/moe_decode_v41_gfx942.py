@@ -175,30 +175,13 @@ def moe_batch1_gfx942_supported(
     token, int32 ids and fp32 weights of its 7 routes, contiguous preshuffled
     per-channel FP8 w1 [385, 1152, 5120] / w2 [385, 5120, 576] with fp32 row scales,
     and a SiLU clamp."""
-    experts, topk, hidden, inter = MOE_BATCH1_GFX942_SHAPE
+    _, topk, hidden, _ = MOE_BATCH1_GFX942_SHAPE
     return (
-        swiglu_limit is not None
-        and hidden_states.dtype == dtypes.bf16
+        hidden_states.dtype == dtypes.bf16
         and hidden_states.numel() == hidden
         and hidden_states.is_contiguous()
         and hidden_states.data_ptr() % 16 == 0
-        and w1.dtype == dtypes.fp8
-        and tuple(w1.shape) == (experts, 2 * inter, hidden)
-        and w1.is_contiguous()
-        and w1.data_ptr() % 16 == 0
-        and w2.dtype == dtypes.fp8
-        and tuple(w2.shape) == (experts, hidden, inter)
-        and w2.is_contiguous()
-        and w2.data_ptr() % 16 == 0
-        and w1_scale is not None
-        and w1_scale.dtype == dtypes.fp32
-        and w1_scale.numel() == experts * 2 * inter
-        and w1_scale.is_contiguous()
-        and w2_scale is not None
-        and w2_scale.dtype == dtypes.fp32
-        and w2_scale.numel() == experts * hidden
-        and w2_scale.is_contiguous()
-        and w2_scale.data_ptr() % 16 == 0
+        and _weights_supported(w1, w2, w1_scale, w2_scale, swiglu_limit)
         and topk_ids.dtype == dtypes.i32
         and topk_ids.numel() == topk
         and topk_ids.is_contiguous()
@@ -269,10 +252,10 @@ def moe_smallbatch_gfx942(
     splits the tokens into FP8 halves and groups the routes by expert, so
     gate-up and Down read each expert's weights once for up to 8 of its tokens;
     Down stores each route's bf16 term and a last launch sums each token's terms
-    in route order. No sort, atomics or zero-fill. Routes with a negative id,
-    and every route of the rows at and past num_local_tokens (an int32 CUDA
-    tensor), add nothing; those rows come out zero. Check
-    :func:`moe_smallbatch_gfx942_supported` first.
+    in route order. No sort, global atomics or zero-fill. Routes with an id
+    that is negative or past the last expert, and every route of the rows at
+    and past num_local_tokens (an int32 CUDA tensor), add nothing; those rows
+    come out zero. Check :func:`moe_smallbatch_gfx942_supported` first.
     """
     _, topk, hidden, inter = MOE_BATCH1_GFX942_SHAPE
     tokens = hidden_states.shape[0]

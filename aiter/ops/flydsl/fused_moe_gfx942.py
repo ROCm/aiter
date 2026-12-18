@@ -25,6 +25,7 @@ from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.common import (
 )
 from aiter.ops.flydsl.kernels.tensor_shim import current_stream_arg
 from aiter.ops.moe_decode_v41_gfx942 import (
+    MOE_BATCH1_GFX942_SHAPE,
     MOE_SMALLBATCH_GFX942_MAX_TOKENS,
     moe_batch1_gfx942,
     moe_batch1_gfx942_supported,
@@ -48,8 +49,8 @@ class Config:
     down_output_padding_bytes: int = 0
     use_batch1_algorithm: bool = False
     # Options, an optional fourth field of the config string ("nt", "s<n>",
-    # "sk", "al", joined by "-" in that order); strings without it are
-    # unchanged. They are per_1x128 options (unsupported_reason).
+    # "sk", "al", "hip", joined by "-" in that order); strings without it are
+    # unchanged. All but hip are per_1x128 options (unsupported_reason).
     # weight_nt: both GEMMs load the weights non-temporally (each expert's
     # weights are read once per call when its rows fit one row block), and
     # Gate/Up issues its first weight tile before the routing and scales.
@@ -72,6 +73,11 @@ class Config:
     # (2048x768 at 8192 tokens, M64: 558 / 533), before with fewer
     # (2048x768 at 1024 tokens: M64 102 / 111, M32 133 / 143).
     atomic_after_loads: bool = False
+    # use_smallbatch_hip ("hip", per-token FP8 at DeepSeek-V4.1-Flash TP4's
+    # shape, 2 to 16 tokens): the HIP kernels of moe_smallbatch_gfx942, which
+    # give each token the bits of the one-token kernels. A call they cannot
+    # take runs this config's 16_16_16 decode.
+    use_smallbatch_hip: bool = False
 
     def __post_init__(self):
         # "atomic" is the default Down adding each route into the output
@@ -94,6 +100,14 @@ class Config:
         tile = (self.BLOCK_M, self.BLOCK_N, self.BLOCK_K)
         if self.use_batch1_algorithm and tile != (16, 16, 16):
             raise ValueError("Direct decoding uses the 16_16_16 tile")
+        if self.use_smallbatch_hip and (
+            tile != (16, 16, 16)
+            or self.use_prefill
+            or self.use_batch1_algorithm
+            or self.weight_nt
+            or self.batch1_splitk_down
+        ):
+            raise ValueError("hip is an option of the 16_16_16_False config only")
         if self.down_split and not self.use_prefill:
             raise ValueError("down_split is a prefill option")
         if self.batch1_splitk_down and self.use_prefill:
@@ -131,6 +145,8 @@ class Config:
             options.append("sk")
         if self.atomic_after_loads:
             options.append("al")
+        if self.use_smallbatch_hip:
+            options.append("hip")
         suffix = ":" + "-".join(options) if options else ""
         return (
             f"{self.BLOCK_M}_{self.BLOCK_N}_{self.BLOCK_K}_{self.use_prefill}{batch1}:"
@@ -163,6 +179,7 @@ class Config:
                 f"the padding are decimal integers ({layout})"
             )
         weight_nt, down_split, splitk_down, after_loads = False, 0, False, False
+        smallbatch_hip = False
         for option in options.split("-") if options else ():
             if option == "nt" and not weight_nt:
                 weight_nt = True
@@ -170,6 +187,8 @@ class Config:
                 splitk_down = True
             elif option == "al" and not after_loads:
                 after_loads = True
+            elif option == "hip" and not smallbatch_hip:
+                smallbatch_hip = True
             elif option[:1] == "s" and _decimal(option[1:]) and not down_split:
                 if int(option[1:]) == 0:
                     raise ValueError(f"Invalid Down split {option!r} in {data!r}")
@@ -198,6 +217,7 @@ class Config:
                 down_split=down_split,
                 batch1_splitk_down=splitk_down,
                 atomic_after_loads=after_loads,
+                use_smallbatch_hip=smallbatch_hip,
             )
         except ValueError as error:
             # __post_init__ checks (Down path, tile and option combinations).
@@ -213,6 +233,17 @@ class Config:
         return config
 
     def unsupported_reason(self, problem: "_Problem") -> str | None:
+        if self.use_smallbatch_hip:
+            if not 2 <= problem.batch <= MOE_SMALLBATCH_GFX942_MAX_TOKENS:
+                return "hip runs 2 to 16 tokens"
+            shape = (problem.experts, problem.topk, problem.model_dim)
+            if (
+                shape + (problem.inter_dim,) != MOE_BATCH1_GFX942_SHAPE
+                or problem.hidden_dim != problem.model_dim
+            ):
+                return "hip runs DeepSeek-V4.1-Flash TP4's MoE shape only"
+            if problem.quant_type not in ("", "ptpc"):
+                return "hip runs per-token FP8 only"
         if self.use_batch1_algorithm and not 2 <= problem.batch <= 8:
             return "direct decoding requires 2 to 8 tokens"
         # Batch 1 runs the batch-1 kernels for any tile; tune it only as 16_16_16.
@@ -455,10 +486,19 @@ def _check_block_scales(w1_shape, s1_shape, s1_dtype, w2_shape, s2_shape, s2_dty
             )
 
 
-def default_config(token: int) -> str:
+def default_config(token: int, shape: tuple[int, ...] | None = None) -> str:
     """Config for a token bucket with no tuned row: the batch-1 kernels at 2
     tokens, the 16-row split-K decode tiles to 16, the 128-wide ones to 256 and
-    the prefill pipeline above."""
+    the prefill pipeline above. At DeepSeek-V4.1-Flash TP4's shape (``shape``,
+    as (experts, routes, hidden, intermediate), is MOE_BATCH1_GFX942_SHAPE) the
+    hip kernels take 3 to 16 tokens, and 2 on the 80-CU MI308X only: on the
+    304-CU MI300X the batch-1 kernels are faster at 2 tokens."""
+    if (
+        shape == MOE_BATCH1_GFX942_SHAPE
+        and 2 <= token <= MOE_SMALLBATCH_GFX942_MAX_TOKENS
+        and (token > 2 or get_cu_num() == 80)
+    ):
+        return Config(16, 16, 16, False, use_smallbatch_hip=True).to_string()
     if token == 2:
         return Config(16, 16, 16, False, use_batch1_algorithm=True).to_string()
     if token <= 16:
@@ -470,13 +510,15 @@ def default_config(token: int) -> str:
 
 def get_tune_space():
     """Configs gemm_moe_tune.py times for gfx942 FlyDSL rows (bf16, per-token
-    and per-tensor shapes). The per_1x128 options (atomic Down, nt, s<n>, sk,
-    al) are not in it: the tuner times no block-scale row, and those options
-    are rejected on the other quant types (unsupported_reason)."""
+    and per-tensor shapes), and hip where it runs. The per_1x128 options
+    (atomic Down, nt, s<n>, sk, al) are not in it: the tuner times no
+    block-scale row, and those options are rejected on the other quant types
+    (unsupported_reason)."""
     prefill = [(256, 128), (128, 256), (128, 128)]
     configs = [
         Config(16, 16, 16, False),
         Config(16, 16, 16, False, use_batch1_algorithm=True),
+        Config(16, 16, 16, False, use_smallbatch_hip=True),
         Config(16, 128, 64, False),
     ]
     configs.extend(Config(64, block_n, block_k, True) for block_n, block_k in prefill)
@@ -1318,7 +1360,7 @@ def run_flydsl_moe_gfx942(
     # weight before the activation, as the CK stage 1 does, and Down applies none.
     # num_local_tokens: rows at and past it (CUDA-graph padding) run no route
     # and their output rows are unspecified, as in fused_moe. The sorted paths
-    # hand it to moe_sorting; the batch-1 kernels read it themselves.
+    # hand it to moe_sorting; the batch-1 and hip kernels read it themselves.
     if num_local_tokens is not None and not (
         isinstance(num_local_tokens, torch.Tensor) and num_local_tokens.is_cuda
     ):
@@ -1404,7 +1446,7 @@ def run_flydsl_moe_gfx942(
             # The block-scaled batch-1 kernels have no SwiGLU; their SiLU clamps.
             raise RuntimeError("Unsupported input for the gfx942 FlyDSL MoE backend")
     if (
-        2 <= problem.batch <= MOE_SMALLBATCH_GFX942_MAX_TOKENS
+        config.use_smallbatch_hip
         and problem.quant_type == "ptpc"
         and activation_str == "silu"
         and not doweight_stage1
@@ -1419,7 +1461,7 @@ def run_flydsl_moe_gfx942(
             swiglu_limit,
         )
     ):
-        # DeepSeek-V4.1-Flash TP4's 2 to 16 tokens: each gets the batch-1 bits.
+        # Each of the 2 to 16 tokens gets the one-token bits.
         if num_local_tokens is not None and num_local_tokens.dtype != torch.int32:
             num_local_tokens = num_local_tokens.to(torch.int32)
         return moe_smallbatch_gfx942(
