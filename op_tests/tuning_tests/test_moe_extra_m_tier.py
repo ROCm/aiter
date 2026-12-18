@@ -97,41 +97,43 @@ class ExtraMTierTest(unittest.TestCase):
     def test_tier_comes_from_the_shape_rows(self):
         with _Table([(384, 2048), (384, 3584), (384, 4096)]):
             for m, want in ((2048, 2048), (2049, 3584), (3584, 3584), (3585, 4096)):
-                self.assertEqual(tuned.tuned_token(m, A4W4), want, m)
-                self.assertEqual(tuned.tuned_token(m, OTHER), get_padded_M(m), m)
+                self.assertEqual(tuned.tuned_token(m, *A4W4), want, m)
+                self.assertEqual(tuned.tuned_token(m, *OTHER), get_padded_M(m), m)
             # a dedicated table (FHMoE's config_file) has no tiers
-            self.assertEqual(tuned.tuned_token(3000, A4W4, "dedicated.csv"), 4096)
+            self.assertEqual(
+                tuned.tuned_token(3000, *A4W4, config_file="dedicated.csv"), 4096
+            )
         with _Table([(384, 2048), (384, 4096)]):
-            self.assertEqual(tuned.tuned_token(3000, A4W4), 4096)
+            self.assertEqual(tuned.tuned_token(3000, *A4W4), 4096)
 
     def test_another_shapes_off_bucket_row_does_not_move_kimi(self):
         """tuned_M(2500, (3000, 3584)) was 3000 when the tiers were one global list."""
         with _Table([(384, 3584), (384, 4096), (768, 3000), (768, 4096)]):
-            self.assertEqual(tuned.tuned_token(2500, A4W4), 3584)
-            self.assertEqual(tuned.tuned_token(3200, A4W4), 3584)
-            self.assertEqual(tuned.tuned_token(2500, OTHER), 3000)
-            self.assertEqual(tuned.tuned_token(3200, OTHER), 4096)
+            self.assertEqual(tuned.tuned_token(2500, *A4W4), 3584)
+            self.assertEqual(tuned.tuned_token(3200, *A4W4), 3584)
+            self.assertEqual(tuned.tuned_token(2500, *OTHER), 3000)
+            self.assertEqual(tuned.tuned_token(3200, *OTHER), 4096)
             # call_cache: a cell never holds two tuned tokens of one shape
             cells = {}
             for m in range(2049, 4097, 7):
                 for shape in (A4W4, OTHER, A8W4):
-                    key = (tuned.tuned_token(m, None), shape)
+                    key = (tuned.tuned_token(m), shape)
                     self.assertEqual(
-                        cells.setdefault(key, tuned.tuned_token(m, shape)),
-                        tuned.tuned_token(m, shape),
+                        cells.setdefault(key, tuned.tuned_token(m, *shape)),
+                        tuned.tuned_token(m, *shape),
                         m,
                     )
 
     def test_a_users_tuned_table_turns_the_tiers_off(self):
         """v2 reads the user's table, which may lack the shipped tier row."""
         with _Table([(384, 3584), (384, 4096)]):
-            self.assertEqual(tuned.tuned_token(3000, A4W4), 3584)
+            self.assertEqual(tuned.tuned_token(3000, *A4W4), 3584)
             with mock.patch.dict(os.environ, {"AITER_MOEV2_TUNED_TABLE": "user.csv"}):
                 tuned.clear_cache()  # the variable is read once per process
-                self.assertEqual(tuned.tuned_token(3000, A4W4), 4096)
-                self.assertEqual(tuned.tuned_token(3000, None), 4096)
+                self.assertEqual(tuned.tuned_token(3000, *A4W4), 4096)
+                self.assertEqual(tuned.tuned_token(3000), 4096)
             tuned.clear_cache()
-            self.assertEqual(tuned.tuned_token(3000, A4W4), 3584)
+            self.assertEqual(tuned.tuned_token(3000, *A4W4), 3584)
 
     def test_the_tier_read_runs_no_table_merge_and_no_logging(self):
         """The tiers come from the shipped files themselves: reading them runs no
@@ -170,6 +172,26 @@ class ExtraMTierTest(unittest.TestCase):
             self.assertEqual(tuned._shape_tiers(), {})
         tuned.clear_cache()
 
+    def test_a_prefill_call_pays_one_cache_hit(self):
+        """After a shape's first call, a call of it reads neither the environment, the
+        table file nor the arch: cache hits only."""
+        tuned.clear_cache()
+        want = tuned.tuned_token(3000, *A4W4)
+
+        def boom(*args, **kwargs):
+            raise AssertionError("read again on a later call")
+
+        with mock.patch.object(
+            tuned.envs, "tuned_table_files", boom
+        ), mock.patch.object(tuned, "_default_table", boom), mock.patch.object(
+            tuned, "get_gfx_runtime", boom
+        ), mock.patch.object(
+            tuned, "get_cu_num", boom
+        ):
+            self.assertEqual(tuned.tuned_token(3000, *A4W4), want)
+            self.assertEqual(tuned.tuned_token(2500, *A4W4), want)
+        self.assertEqual(want, 3584)
+
     def test_decode_never_reads_the_table(self):
         def boom():
             raise AssertionError("decode read the tier table")
@@ -178,26 +200,26 @@ class ExtraMTierTest(unittest.TestCase):
             tuned, "_all_tiers", boom
         ):
             for m in (1, 7, 16, 129, 512, 1000, 1024):
-                self.assertEqual(tuned.tuned_token(m, A4W4), get_padded_M(m), m)
-                self.assertEqual(tuned.tuned_token(m, None), get_padded_M(m), m)
+                self.assertEqual(tuned.tuned_token(m, *A4W4), get_padded_M(m), m)
+                self.assertEqual(tuned.tuned_token(m), get_padded_M(m), m)
         # decode-size off-bucket rows (other models' tables) are not tiers
         with _Table([(384, 40), (384, 168), (384, 1000), (384, 3000)]):
-            self.assertEqual(tuned.tuned_token(30, A4W4), 32)
-            self.assertEqual(tuned.tuned_token(1000, A4W4), 1024)
-            self.assertEqual(tuned.tuned_token(2500, A4W4), 3000)
+            self.assertEqual(tuned.tuned_token(30, *A4W4), 32)
+            self.assertEqual(tuned.tuned_token(1000, *A4W4), 1024)
+            self.assertEqual(tuned.tuned_token(2500, *A4W4), 3000)
 
     def test_shipped_table(self):
         """The shipped Kimi-K3.1 A4W4 shape has the 3584 tier, its A8W4 and A16W4
         shapes none."""
         tuned.clear_cache()
-        self.assertEqual(tuned.tuned_token(3000, A4W4), 3584)
-        self.assertEqual(tuned.tuned_token(3000, A8W4), 4096)
-        self.assertEqual(tuned.tuned_token(3600, A4W4), 4096)
+        self.assertEqual(tuned.tuned_token(3000, *A4W4), 3584)
+        self.assertEqual(tuned.tuned_token(3000, *A8W4), 4096)
+        self.assertEqual(tuned.tuned_token(3600, *A4W4), 4096)
         # same dims as the A4W4 row, other activation dtype (the shipped A16W4
         # rows): the tier key covers the dtypes, not only the dims
         for q_a in (dtypes.bf16, dtypes.fp8):
             shape = A4W4[:5] + (q_a,) + A4W4[6:]
-            self.assertEqual(tuned.tuned_token(3000, shape), 4096, q_a)
+            self.assertEqual(tuned.tuned_token(3000, *shape), 4096, q_a)
         self.assertIn(3584, tuned._all_tiers())
 
     def test_get_2stage_cfgs_runs_the_tier_row(self):
@@ -208,7 +230,7 @@ class ExtraMTierTest(unittest.TestCase):
 
         fm.get_2stage_cfgs.cache_clear()
         try:
-            tier = cfg(tuned.tuned_token(3000, A4W4), A4W4)
+            tier = cfg(tuned.tuned_token(3000, *A4W4), A4W4)
             bucket = cfg(4096, A4W4)
         finally:
             fm.get_2stage_cfgs.cache_clear()

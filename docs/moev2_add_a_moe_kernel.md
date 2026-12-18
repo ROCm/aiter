@@ -211,7 +211,7 @@ it dispatches, and raises before any dispatch on a bad call:
 `api.dispatch_key(c)` and `api.problem_from_key` (together, `api.build_problem`) build
 the `MoeProblem` of section 2. Four of its fields are decided here, not by the caller:
 
-- **M is the bucket, or a tuned tier inside it.** `tuned.tuned_token(M, shape)`: the
+- **M is the bucket, or a tuned tier inside it.** `tuned.tuned_token(M, *shape)`: the
   smallest default-table row of that exact shape above 1024 tokens in
   `[M, get_padded_M(M))` (a tier, e.g. Kimi-K3.1's A4W4 row at 3584 tokens), else
   `get_padded_M(M)`: the next power of two below 32768, then 32768 for 32768 to 131071,

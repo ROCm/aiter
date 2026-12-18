@@ -273,7 +273,9 @@ def unsupported(problem) -> str | None:
     m = problem.shape.m
     # The token a call of m rows keys on: its bucket, or a tuned tier of its shape.
     keyed = tuned.tuned_token(
-        m, problem.legacy_key()[0][1:], problem.extras.get("tuned_table")
+        m,
+        *problem.legacy_key()[0][1:12],
+        config_file=problem.extras.get("tuned_table"),
     )
     if keyed != m:
         return (

@@ -79,7 +79,7 @@ def dispatch_key(c: Call, q_dtype_a=None, config_file=None):
         c["doweight_stage1"],
     )
     args = (
-        tuned.tuned_token(c.M, shape, config_file),
+        tuned.tuned_token(c.M, *shape, config_file=config_file),
         *shape,
         c["hidden_pad"],
         c["intermediate_pad"],

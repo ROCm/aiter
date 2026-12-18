@@ -183,39 +183,43 @@ def exact_key(problem):
 EXTRA_TIER_MIN_TOKENS = 1024
 
 
-def tuned_token(M, shape, config_file=None):
+def tuned_token(M, *shape, config_file=None):
     """The token a lookup for M rows keys on, the one place it is decided: the smallest
     tier in [M, get_padded_M(M)), else get_padded_M(M).
 
     `shape`: `get_2stage_cfgs`'s positional arguments after the token, model_dim ..
-    doweight_stage1 (more are ignored); its tiers are the default table's rows of that
-    exact shape and activation. `shape=None` (the call cache's row key, never a lookup's)
-    takes the tiers of every shape, so calls that share it share the token of any shape.
-    A dedicated table (`config_file`) and the swiglu-limit and STAGE2_FP8 tables have no
+    doweight_stage1, flat; its tiers are the default table's rows of that exact shape
+    and activation. No `shape` (the call cache's row key, never a lookup's) takes the
+    tiers of every shape, so calls that share it share the token of any shape. A
+    dedicated table (`config_file`) and the swiglu-limit and STAGE2_FP8 tables have no
     tiers, and none apply while `AITER_MOEV2_TUNED_TABLE` names a user's table (which
-    may lack the shipped tier row v2 would then key on): every call keys on its bucket.
+    may lack the shipped tier row v2 would then key on). A prefill call pays one cache
+    hit (`_tiers`); a call of up to `EXTRA_TIER_MIN_TOKENS` rows, `get_padded_M` only.
     """
-    if (
-        M <= EXTRA_TIER_MIN_TOKENS
-        or config_file is not None
-        or envs.tuned_table_files()
-    ):
-        return get_padded_M(M)
-    if shape is None:
-        tiers = _all_tiers()
-    else:
-        by_dims = _shape_tiers().get(shape[:4])
-        if by_dims is None:
-            return get_padded_M(M)
-        dtype, q_a, q_w, q_type, g1u1, act, dw1 = shape[4:11]
-        key = (_str(act), _str(dtype), _str(q_a), _str(q_w), _str(q_type), g1u1, dw1)
-        tiers = by_dims.get(key + (get_gfx_runtime(), get_cu_num()), ())
     padded = get_padded_M(M)
-    return next((t for t in tiers if M <= t < padded), padded)
+    if M <= EXTRA_TIER_MIN_TOKENS or config_file is not None:
+        return padded
+    if not shape:
+        tiers = _all_tiers()
+    elif shape[:4] in _shape_tiers():  # dims first: ints hash fast, enums do not
+        tiers = _tiers(shape)
+    else:
+        return padded
+    for t in tiers:
+        if M <= t < padded:
+            return t
+    return padded
 
 
-# The table's spelling of an enum or dtype (str() of a pybind enum takes ~2 us).
-_str = functools.cache(str)
+@cached
+def _tiers(shape):
+    """The sorted tier tokens of `shape` (`tuned_token`'s), as a tuple."""
+    by_dims = _shape_tiers().get(shape[:4])
+    if by_dims is None:
+        return ()
+    dtype, q_a, q_w, q_type, g1u1, act, dw1 = shape[4:11]
+    key = (str(act), str(dtype), str(q_a), str(q_w), str(q_type), g1u1, dw1)
+    return tuple(by_dims.get(key + (get_gfx_runtime(), get_cu_num()), ()))
 
 
 @cached
@@ -266,7 +270,10 @@ def _flag(text) -> bool:
 @cached
 def _shape_tiers():
     """The default table's tiers: {(model_dim, inter_dim, expert, topk): {the rest
-    of the lookup key, then gfx and cu_num: sorted tier tokens}}."""
+    of the lookup key, then gfx and cu_num: sorted tier tokens}}; none while
+    `AITER_MOEV2_TUNED_TABLE` names a user's table (`clear_cache()` re-reads it)."""
+    if envs.tuned_table_files():
+        return {}
     tiers = {}
     for key in _default_table()[0]:
         token = int(key[2])

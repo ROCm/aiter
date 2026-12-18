@@ -149,6 +149,7 @@ from aiter.moev2.segments.opus import _opus_stage2_fp8_enabled
 # helpers must patch aiter.moev2.segments.sort, which every caller below reads (except a
 # rebinding of `_moe_sorting_impl` here, see `moe_sorting`).
 from aiter.moev2.segments.sort import (  # noqa: F401
+    _FUSED_DECODE_SORT_QUANT_DIM,
     _FUSED_DECODE_SORT_QUANT_MAX_M,
     _FUSED_DECODE_SORT_QUANT_ROUTES,
     _MOE_SORT_BACKEND,
@@ -281,7 +282,7 @@ def _row_strided_quant_input(hidden_states, quant_type, q_dtype_a) -> bool:
         and hidden_states.dtype in (dtypes.bf16, dtypes.fp16)
         and _is_row_major_2d(hidden_states)
         and not (
-            hidden_states.shape[1] == 4096
+            hidden_states.shape[1] == _FUSED_DECODE_SORT_QUANT_DIM
             and hidden_states.shape[0] <= _FUSED_DECODE_SORT_QUANT_MAX_M
         )
     )
@@ -392,7 +393,7 @@ def _is_fused_decode_sort_quant_enabled(
         runtime_is_gfx950
         and hidden_states.dtype == dtypes.bf16
         and 1 <= tokens <= _FUSED_DECODE_SORT_QUANT_MAX_M
-        and hidden_states.shape[1] == 4096
+        and hidden_states.shape[1] == _FUSED_DECODE_SORT_QUANT_DIM
         and hidden_states.is_contiguous()
         and topk_ids.dtype == dtypes.i32
         and (global_experts, topk) in _FUSED_DECODE_SORT_QUANT_ROUTES
@@ -1629,7 +1630,22 @@ def _fused_moe_impl(
         resolve=None,
         exclude_flydsl_blockscale=False,
     ):
-        shape = (
+        return (resolve or get_2stage_cfgs)(
+            moev2_tuned.tuned_token(
+                config_M,
+                model_dim,
+                inter_dim,
+                E,
+                config_topk,
+                dtype,
+                q_dtype_a,
+                q_dtype_w,
+                quant_type,
+                isG1U1,
+                activation,
+                doweight_stage1,
+                config_file=_metadata_config_file,
+            ),
             model_dim,
             inter_dim,
             E,
@@ -1641,10 +1657,6 @@ def _fused_moe_impl(
             isG1U1,
             activation,
             doweight_stage1,
-        )
-        return (resolve or get_2stage_cfgs)(
-            moev2_tuned.tuned_token(config_M, shape, _metadata_config_file),
-            *shape,
             hidden_pad,
             intermediate_pad,
             isShuffled,
@@ -5907,7 +5919,22 @@ def fused_moe_2stages(
     if _metadata is not None:
         metadata = _metadata
     else:
-        shape = (
+        metadata = get_2stage_cfgs(
+            moev2_tuned.tuned_token(
+                token_num,
+                model_dim,
+                inter_dim,
+                E,
+                topk,
+                dtype,
+                q_dtype_a,
+                q_dtype_w,
+                quant_type,
+                isG1U1,
+                activation,
+                doweight_stage1,
+                config_file=_metadata_config_file,
+            ),
             model_dim,
             inter_dim,
             E,
@@ -5919,10 +5946,6 @@ def fused_moe_2stages(
             isG1U1,
             activation,
             doweight_stage1,
-        )
-        metadata = get_2stage_cfgs(
-            moev2_tuned.tuned_token(token_num, shape, _metadata_config_file),
-            *shape,
             hidden_pad,
             intermediate_pad,
             is_shuffled,

@@ -12,7 +12,7 @@ function by its class in `PARAMS`:
 - PRESENT: whether it is None;
 - WEIGHT: dtype, shape and the `is_shuffled` / `gate_up_interleave` tags;
 - ROWS: dtype, the shape after the first dimension, and the first dimension (the token
-  count) as `tuned.tuned_token(M, None)` cuts it: the `get_padded_M` bucket, split at
+  count) as `tuned.tuned_token(M)` cuts it: the `get_padded_M` bucket, split at
   every tier of the default tuned table, so calls that share it share their tuned-row token;
 - EXEC: not at all; only the execution reads it, and the execution runs on every call;
 
@@ -207,7 +207,7 @@ def _weight(w):
 
 def _rows(t):
     shape = t.shape
-    return t.dtype, tuple(shape[1:]), tuned.tuned_token(shape[0], None)
+    return t.dtype, tuple(shape[1:]), tuned.tuned_token(shape[0])
 
 
 class _Projection:

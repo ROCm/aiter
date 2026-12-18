@@ -87,6 +87,8 @@ def _aux_uses_opus(output_aux, block_size, routed_rows=None, num_experts=None):
 # sync with AITER_MXFP4_SORT_QUANT_ROUTES in moe_sorting_opus_kernels.cu.
 _FUSED_DECODE_SORT_QUANT_ROUTES = {(512, 10), (513, 11)}
 _FUSED_DECODE_SORT_QUANT_MAX_M = 128
+# The one activation width (model_dim) the kernel takes.
+_FUSED_DECODE_SORT_QUANT_DIM = 4096
 
 
 def fused_decode_inputs(hidden_states, topk_ids, topk_weights) -> bool:
@@ -100,7 +102,7 @@ def fused_decode_inputs(hidden_states, topk_ids, topk_weights) -> bool:
     if (
         not (
             1 <= tokens <= _FUSED_DECODE_SORT_QUANT_MAX_M
-            and hidden_states.shape[1] == 4096
+            and hidden_states.shape[1] == _FUSED_DECODE_SORT_QUANT_DIM
             and hidden_states.dtype == dtypes.bf16
             and topk_ids.dtype == dtypes.i32
             and topk_ids.ndim == 2
