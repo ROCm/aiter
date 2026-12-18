@@ -148,27 +148,29 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k):
     def scale_of(fragment):
         return (fx.Vector(fragment.load())[0] >> (g * 8)) & 0xFF
 
-    def compute(kt, first_slot, next_newer):
+    def compute(kt, next_newer):
         for ks in range_constexpr(K_STEPS):
-            current = slots[(first_slot + ks) % 2]
-            following = slots[(first_slot + ks + 1) % 2]
+            current = slots[ks % 2]
+            following = slots[(ks + 1) % 2]
             last = ks + 1 == K_STEPS
-            if const_expr(not last or next_newer is not None):
+            if const_expr(not last):
                 load_w(following, kt * K_STEPS + ks + 1)
 
             a_frag, a_scales, w_frag, w_scales = current
             for m in range_constexpr(M_BLOCKS):
-                if const_expr(m + 1 == M_BLOCKS):
-                    if const_expr(not last):
-                        load_a(following, kt, ks + 1)
-                    elif const_expr(next_newer is not None):
-                        wait_oldest(next_newer)
-                        load_a(following, kt + 1, 0)
+                if const_expr(m + 1 == M_BLOCKS and not last):
+                    load_a(following, kt, ks + 1)
                 for j in range_constexpr(len(w_rows)):
                     fx.gemm(
                         mma, acc[j][m], w_frag[j], a_frag[m], acc[j][m],
                         scale_a=scale_of(w_scales[j]), scale_b=scale_of(a_scales[m]),
                     )  # fmt: skip
+        if const_expr(next_newer is not None):
+            # The last MFMA has consumed this tile's operands. Start the
+            # next tile in slot zero regardless of the number of K steps.
+            load_w(slots[0], (kt + 1) * K_STEPS)
+            wait_oldest(next_newer)
+            load_a(slots[0], kt + 1, 0)
 
     # Prologue: fill the first LDS stages and prepare the first MFMA operands.
     for t in range_constexpr(AHEAD):
@@ -177,23 +179,16 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k):
     wait_oldest(AHEAD - 1)
     load_a(slots[0], 0, 0)
 
-    # Steady state: unroll two tiles so the VGPR slot index stays static.
-    for pair in range(STEADY // 2):
-        for i in range_constexpr(2):
-            kt = fx.Int32(pair) * 2 + i
-            nxt = kt + AHEAD
-            issue(nxt, nxt % LDS_STAGES)
-            compute(kt, (i * K_STEPS) % 2, AHEAD - 1)
-    if const_expr(STEADY % 2):
-        kt = STEADY - 1
-        nxt = kt + AHEAD
+    # Steady state: refill the released LDS stage and compute one K tile.
+    for kt in range(STEADY):
+        nxt = fx.Int32(kt) + AHEAD
         issue(nxt, nxt % LDS_STAGES)
-        compute(kt, 0, AHEAD - 1)
+        compute(fx.Int32(kt), AHEAD - 1)
 
     # Epilogue: drain the remaining tiles without issuing new DMA.
     for j in range_constexpr(AHEAD):
         kt = STEADY + j
         newer = AHEAD - 2 - j if j + 1 < AHEAD else None
-        compute(kt, (kt * K_STEPS) % 2, newer)
+        compute(kt, newer)
     fx.barrier()  # the caller will reuse the ring's LDS for the output tile
     return acc
