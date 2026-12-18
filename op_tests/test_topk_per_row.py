@@ -2322,6 +2322,11 @@ def test_flydsl_one_block_rows(mode, num_rows, width, top_k, stable, data, lens)
     gen = torch.Generator(device="cuda").manual_seed(top_k + num_rows)
     logits = {
         "randn": lambda: torch.randn(num_rows, width, generator=gen),
+        "bf16": lambda: torch.randn(num_rows, width, generator=gen)
+        .to(torch.bfloat16)
+        .to(torch.float32),
+        "shifted": lambda: torch.randn(num_rows, width, generator=gen) * 3.3 + 12.8,
+        "uniform": lambda: torch.rand(num_rows, width, generator=gen) + 1.0,
         # 64 distinct values overflow a sampled bound's candidate buffer, so
         # those rows take the two-pass fallback.
         "ties": lambda: torch.randint(0, 64, (num_rows, width), generator=gen).float(),
@@ -2370,6 +2375,18 @@ def test_flydsl_one_block_long_rows():
     if get_gfx_runtime() not in _FLYDSL_TOPK_ONE_BLOCK_ARCHES:
         print("[flydsl_one_block_long_rows] one-block kernel not served here; skip")
         return
+    from aiter.ops.flydsl.kernels.topk.radix_topk_one_block import (
+        _long_row_block_threads,
+    )
+
+    cu_num = chip_info.get_cu_num()
+    for stable in (False, True):
+        for k in (512, 1024, 2048):
+            assert _long_row_block_threads(k, stable, "gfx1250", cu_num + 1) == 512
+            assert _long_row_block_threads(k, stable, "gfx1250", cu_num) == 1024
+            assert _long_row_block_threads(k, stable, "gfx950", cu_num + 1) == 1024
+        assert _long_row_block_threads(4096, stable, "gfx1250", cu_num + 1) == 1024
+
     # 768 and 1024 rows exceed a 256-CU part, so blocks walk rows; stable
     # k = 4096 at 300 decode rows takes 512-thread blocks without the row cache,
     # and decode rows of 6144 at k = 2048, too short to sample, without the bound.
@@ -2377,6 +2394,9 @@ def test_flydsl_one_block_long_rows():
         ("decode", 768, 32768, 512, "randn", "full"),
         ("decode", 768, 16384, 512, "ties", "full"),
         ("decode", 768, 32768, 2048, "randn", "full"),
+        ("decode", 512, 131072, 1024, "bf16", "full"),
+        ("decode", 512, 131072, 2048, "shifted", "full"),
+        ("decode", 512, 131072, 2048, "uniform", "full"),
         ("decode", 768, 6144, 2048, "randn", "full"),
         ("decode", 300, 20000, 4096, "randn", "full"),
         ("prefill", 1024, 40000, 512, "randn", "causal"),
