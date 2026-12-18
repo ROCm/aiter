@@ -3822,3 +3822,102 @@ def test_use_2d_kernel_gfx1201_config_boundaries(
         assert ua_mod.use_2d_kernel(params, backend="triton") is expected_2d
     finally:
         uau._get_unified_attention_config_cached.cache_clear()
+
+
+@pytest.mark.parametrize("max_query_len", [2, 4, 8, 9])
+@pytest.mark.parametrize(
+    "batch, seed, long_ctx", [(7, 0, 0), (35, 1, 0), (4, 2, 40000)]
+)
+@pytest.mark.parametrize("block_size", [16, 64])
+@torch.inference_mode()
+def test_triton_unified_attn_hd512_short_query(
+    max_query_len: int,
+    batch: int,
+    seed: int,
+    long_ctx: int,
+    block_size: int,
+    monkeypatch,
+) -> None:
+    """hd512 GQA 8 short multi-token queries (a speculative-decoding verify), the
+    query lengths mixed up to max_query_len: up to 8 rows they may take the 3D
+    split-KV launch, where the rows of one query block end at different causal
+    horizons; 9 rows stay on the 2D launch."""
+    seq_lens = _spec_verify_seq_lens(batch, max_query_len, seed)
+    if long_ctx:
+        seq_lens = [(q, long_ctx + 97 * i) for i, (q, _) in enumerate(seq_lens)]
+    seq_lens[0] = (max_query_len, seq_lens[0][1])
+    max_ctx = max(k for _, k in seq_lens)
+
+    module = sys.modules[unified_attention.__module__]
+    use_2d_kernel = module.use_2d_kernel
+    chosen = []
+
+    def spy(params, *args, **kwargs):
+        chosen.append(use_2d_kernel(params, *args, **kwargs))
+        return chosen[-1]
+
+    monkeypatch.setattr(module, "use_2d_kernel", spy)
+    torch.manual_seed(seed)
+    (
+        query,
+        key_cache,
+        value_cache,
+        _shuffled_key_cache,
+        _shuffled_value_cache,
+        _sinks,
+        output,
+        cu_query_lens,
+        kv_lens,
+        max_seqlen_q,
+        max_kv_len,
+        scale,
+        window_size,
+        block_tables,
+        *_,
+    ) = generate_data(
+        seq_lens=seq_lens,
+        num_blocks=batch * (max_ctx // block_size + 1) + 64,
+        block_size=block_size,
+        head_size=512,
+        num_heads=(16, 2),
+        sliding_window=None,
+        shuffled_kv_cache=False,
+        device="cuda",
+    )
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=kv_lens,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_kv_len,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        sinks=None,
+    )
+    ref_output = ref_paged_attn(
+        query=query,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        query_lens=[q for q, _ in seq_lens],
+        kv_lens=kv_lens,
+        block_tables=block_tables,
+        scale=scale,
+        out_dtype=torch.bfloat16,
+        sliding_window=None,
+        soft_cap=None,
+        sinks=None,
+    )
+    assert not output.isnan().any()
+    torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
+    if DEVICE_ARCH == "gfx942" and long_ctx:
+        # few long requests: 3D split-KV up to 8 query rows, 2D beyond
+        assert chosen == [max_query_len > 8]
