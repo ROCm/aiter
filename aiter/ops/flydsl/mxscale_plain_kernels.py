@@ -28,7 +28,7 @@ _E8M0 = frozenset({torch.uint8, dtypes.fp8_e8m0})
 _OUT = {torch.bfloat16: "bf16", torch.float16: "fp16"}
 _NAME_RE = re.compile(
     r"^flydsl_mxplain_(\d+)x(\d+)x(\d+)_(F8|F4)_(F8|F4)_(nt|nn|tn|tt)_(B16|F16)"
-    r"(?:_w(\d+)x(\d+)_s(\d+))?(?:_d(a|b|ab))?$"
+    r"(?:_w(\d+)x(\d+)_s(\d+))?$"
 )
 _SHORT = {"F8": "fp8", "F4": "fp4"}
 _LDS_BYTES = 160 * 1024
@@ -42,19 +42,14 @@ _BM_ALIGN = {"fp8": 32, "fp4": 64}
 _TILE_M = (32, 64, 128, 256)
 _TILE_N = (64, 128, 256)
 _MAX_WAVE_ACC = 64
-# An operand read straight from memory keeps a 16-byte LDS placeholder.
-_LDS_PLACEHOLDER = 16
 # Per-wave VGPR estimate (_wave_regs) a tile may take: every kernel of the
 # 732-kernel gfx950 compile sweep above it spilled, none at or below.
 _MAX_WAVE_REGS = 464
 
 
-def _wave_regs(
-    tile_m, tile_n, tile_k, a_fp4, b_fp4, layout, wave_m, stages, a_direct, b_direct
-):
-    """Rough VGPRs a wave holds: accumulators, a direct operand's two K tiles in
-    flight or an LDS operand's staged loads, the scale words and the MFMA
-    operands of one step."""
+def _wave_regs(tile_m, tile_n, tile_k, a_fp4, b_fp4, layout, wave_m, stages):
+    """Rough VGPRs a wave holds: accumulators, the staged loads of each operand,
+    the scale words and the MFMA operands of one step."""
     m_chunks = tile_m // wave_m // 16
     n_chunks = tile_n // (NUM_WAVES // wave_m) // 16
     k_steps = tile_k // 128
@@ -67,16 +62,8 @@ def _wave_regs(
         return row_b // 16 * (rows if kmajor else tile_k) // 256 * 4
 
     regs = 4 * m_chunks * n_chunks
-    regs += (
-        2 * k_steps * m_chunks * a_dw
-        if a_direct
-        else staged(tile_m, a_fp4, layout[0] == "n")
-    )
-    regs += (
-        2 * k_steps * n_chunks * b_dw
-        if b_direct
-        else staged(tile_n, b_fp4, layout[1] == "t")
-    )
+    regs += staged(tile_m, a_fp4, layout[0] == "n")
+    regs += staged(tile_n, b_fp4, layout[1] == "t")
     regs += (m_chunks + n_chunks) * k_steps * stages
     return regs + n_chunks * b_dw + a_dw
 
@@ -100,17 +87,9 @@ def _tile_ok(
     K,
     wave_m=1,
     stages=1,
-    a_direct=False,
-    b_direct=False,
 ):
     a_dtype, b_dtype = _COMBOS[tag]
     if tile_m not in _TILE_M or tile_n not in _TILE_N:
-        return False
-    # Only a K-major operand is read straight into the MFMA registers, and with
-    # both read so there is no LDS for a second stage to double-buffer.
-    if (a_direct and layout[0] != "n") or (b_direct and layout[1] != "t"):
-        return False
-    if a_direct and b_direct and stages != 1:
         return False
     if tile_k not in (128, 256) or K % tile_k or tile_m <= 0 or tile_n <= 0:
         return False
@@ -134,18 +113,13 @@ def _tile_ok(
             layout,
             wave_m,
             stages,
-            a_direct,
-            b_direct,
         )
         > _MAX_WAVE_REGS
     ):
         return False
     a_lds = tile_lds_bytes(tile_m, tile_k, a_dtype == "fp4", layout[0] == "n")
     b_lds = tile_lds_bytes(tile_n, tile_k, b_dtype == "fp4", layout[1] == "t")
-    lds = (_LDS_PLACEHOLDER if a_direct else a_lds * stages) + (
-        _LDS_PLACEHOLDER if b_direct else b_lds * stages
-    )
-    if lds > _LDS_BYTES:
+    if (a_lds + b_lds) * stages > _LDS_BYTES:
         return False
     # Launch grid (gx is ceil(M / tile_m) in 32-bit arithmetic), and C rows
     # behind one buffer descriptor (32-bit offsets).
@@ -188,13 +162,11 @@ def pick_plain_tile(tag, layout, M, N, K):
 
 def parse_plain_kernel_name(name):
     """(tile_m, tile_n, tile_k, a_dtype, b_dtype, layout, out_dtype, wave_m,
-    stages, a_direct, b_direct) or None. A name without ``_w{m}x{n}_s{stages}``
-    is 1 x 4, one stage; without ``_d...`` both operands go through LDS."""
+    stages) or None. A name without ``_w{m}x{n}_s{stages}`` is 1 x 4, one stage."""
     m = _NAME_RE.match(name or "")
     if m is None:
         return None
-    bm, bn, bk, a, b, layout, out, wm, wn, st, direct = m.groups()
-    direct = direct or ""
+    bm, bn, bk, a, b, layout, out, wm, wn, st = m.groups()
     wave_m, stages = (1, 1) if wm is None else (int(wm), int(st))
     if wm is not None and int(wm) * int(wn) != NUM_WAVES:
         return None
@@ -208,8 +180,6 @@ def parse_plain_kernel_name(name):
         "bf16" if out == "B16" else "fp16",
         wave_m,
         stages,
-        "a" in direct,
-        "b" in direct,
     )
 
 
@@ -337,21 +307,8 @@ def run_plain_gemm_gfx950(
                 f"flydsl_mxplain kernel of {tag} {layout} {out_dtype}"
             )
         tile_m, tile_n, tile_k = parsed[:3]
-        wave_m, stages, a_direct, b_direct = parsed[7:]
-        if not _tile_ok(
-            tag,
-            layout,
-            tile_m,
-            tile_n,
-            tile_k,
-            M,
-            N,
-            K,
-            wave_m,
-            stages,
-            a_direct,
-            b_direct,
-        ):
+        wave_m, stages = parsed[7:]
+        if not _tile_ok(tag, layout, tile_m, tile_n, tile_k, M, N, K, wave_m, stages):
             raise ValueError(
                 f"[FlyDSL gfx950 {tag} plain] {kernel_name!r} cannot launch M={M}, "
                 f"N={N}, K={K} (tile, LDS, launch grid or C-row limits)"
@@ -363,7 +320,6 @@ def run_plain_gemm_gfx950(
                 f"[FlyDSL gfx950 {tag} plain] no tile for M={M}, N={N}, K={K}"
             )
         tile_m, tile_n, tile_k, wave_m, stages = tile
-        a_direct, b_direct = False, False
     lda = int(A.shape[1])
     exe = build_plain_gemm(
         N,
@@ -377,8 +333,6 @@ def run_plain_gemm_gfx950(
         out_dtype,
         wave_m,
         stages,
-        a_direct,
-        b_direct,
     )
     if Out is not None and Out.numel():
         o0, o1 = _span(Out)

@@ -85,15 +85,12 @@ PLAIN_SCALES = ["rowmajor", "transposed"]
 # Short K (one 128-K tile; three, an odd count for the double-buffered stage) and
 # ragged M tails (1 and 65 for a K-major A; a t layout's A takes M % 16 / % 32).
 PLAIN_EDGE_MNK = [(1, 64, 128), (65, 192, 384), (96, 64, 128), (160, 128, 384)]
-# Kernel knobs on a 64 x 64 x 128 tile: (wave_m, stages, a_direct, b_direct).
+# Kernel knobs on a 64 x 64 x 128 tile: (wave_m, stages).
 PLAIN_VARIANTS = {
     "default": None,
-    "w2x2_s2": (2, 2, False, False),
-    "w4x1_s1": (4, 1, False, False),
-    "w1x4_s2": (1, 2, False, False),
-    "da": (1, 1, True, False),
-    "db_s2": (1, 2, False, True),
-    "dab": (2, 1, True, True),
+    "w2x2_s2": (2, 2),
+    "w4x1_s1": (4, 1),
+    "w1x4_s2": (1, 2),
 }
 
 # DeepSeek-V4.1-Flash (dim 5120) dense FP8xFP4 shapes as (N, K): the shared expert
@@ -548,22 +545,17 @@ def test_gemm_mxscale_plain(m, n, k, combo, layout, scales):
 
 
 def plain_variant_ok(combo, layout, m, variant):
-    """Whether a PLAIN_VARIANTS entry applies: a direct operand must be K-major,
-    and a t layout's A needs M % 16 (fp8) / M % 32 (fp4)."""
-    if layout[0] == "t" and m % (32 if combo == "a4w8" else 16):
-        return False
-    knobs = PLAIN_VARIANTS[variant]
-    if knobs is None:
-        return True
-    _, _, a_direct, b_direct = knobs
-    return (not a_direct or layout[0] == "n") and (not b_direct or layout[1] == "t")
+    """Whether a PLAIN_VARIANTS entry applies: a t layout's A needs M % 16 (fp8) /
+    M % 32 (fp4)."""
+    del variant
+    return not (layout[0] == "t" and m % (32 if combo == "a4w8" else 16))
 
 
 @benchmark()
 def test_gemm_mxscale_plain_edges(m, n, k, combo, layout, variant):
     """Plain operands at short K and ragged M, through the default kernel choice
     and an explicit 64 x 64 x 128 kernel per knob (wave layout, double-buffered
-    stage, operands read straight from memory), graded as test_gemm_mxscale_plain:
+    stage), graded as test_gemm_mxscale_plain:
     the fp32 reference into a NaN-filled out."""
     from aiter.ops import gemm_op_a8w4 as op
     from aiter.ops.flydsl.mxscale_plain_kernels import plain_kernel_name
