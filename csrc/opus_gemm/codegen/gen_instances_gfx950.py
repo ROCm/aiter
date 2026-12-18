@@ -18,6 +18,8 @@ from codegen.common import (
 
 PIPELINE_HEADER_MAP = {
     "a8w8_blockscale_mxfp8": "gfx950/opus_gemm_pipeline_a8w8_blockscale_mxfp8_4wave_gfx950.cuh",
+    "a8w8_mxfp8_co": "gfx950/opus_gemm_pipeline_a8w8_mxfp8_gfx950.cuh",
+    "a8w8_mxfp8_bpreshuffle_co": "gfx950/opus_gemm_pipeline_a8w8_mxfp8_gfx950.cuh",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "gfx950/opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
     "a8w8_mxscale_bmm_bpreshuffle_compact": "gfx950/opus_bmm_pipeline_mxscale_compact_gfx950.cuh",
     "a8w8_scale": "gfx950/opus_bmm_pipeline_a8w8_mxscale_gfx950.cuh",
@@ -62,6 +64,8 @@ PIPELINE_HEADER_MAP_4G_SAFE = {
 
 TRAITS_HEADER_MAP = {
     "a8w8_blockscale_mxfp8": "gfx950/opus_gemm_traits_a8w8_blockscale_mxfp8_4wave_gfx950.cuh",
+    "a8w8_mxfp8_co": "gfx950/opus_gemm_traits_a8w8_mxfp8_gfx950.cuh",
+    "a8w8_mxfp8_bpreshuffle_co": "gfx950/opus_gemm_traits_a8w8_mxfp8_gfx950.cuh",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "gfx950/opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
     "a8w8_mxscale_bmm_bpreshuffle_compact": "gfx950/opus_bmm_traits_mxscale_compact_gfx950.cuh",
     "a8w8_scale": "gfx950/opus_gemm_traits_a8w8_scale_gfx950.cuh",
@@ -95,6 +99,8 @@ TRAITS_HEADER_MAP = {
 
 KERNEL_FUNC_MAP = {
     "a8w8_blockscale_mxfp8": "opus_gemm_mxfp8_4wave",
+    "a8w8_mxfp8_co": "gemm_a8w8_mxfp8_body",
+    "a8w8_mxfp8_bpreshuffle_co": "gemm_a8w8_mxfp8_body",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_kernel",
     "a8w8_mxscale_bmm_bpreshuffle_compact": "opus_bmm_mxscale_compact_kernel",
     "a8w8_scale": "gemm_a8w8_scale_kernel",
@@ -136,6 +142,8 @@ KERNEL_FUNC_MAP_4G_SAFE = {
 
 TRAITS_NAME_MAP = {
     "a8w8_blockscale_mxfp8": "opus_gemm_mxfp8_4wave_tile_traits",
+    "a8w8_mxfp8_co": "opus_mxfp8_traits",
+    "a8w8_mxfp8_bpreshuffle_co": "opus_mxfp8_traits",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits_gfx950",
     "a8w8_mxscale_bmm_bpreshuffle_compact": "opus_bmm_mxscale_compact_traits_gfx950",
     "a8w8_scale": "opus_gemm_a8w8_scale_traits_gfx950",
@@ -169,6 +177,8 @@ TRAITS_NAME_MAP = {
 
 KARGS_NAME_MAP = {
     "a8w8_blockscale_mxfp8": "opus_gemm_blockscale_mxscale_bpreshuffle_kargs_gfx950",
+    "a8w8_mxfp8_co": "opus_gemm_mxfp8_kargs_gfx950",
+    "a8w8_mxfp8_bpreshuffle_co": "opus_gemm_mxfp8_kargs_gfx950",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "opus_gemm_blockscale_mxscale_bpreshuffle_kargs_gfx950",
     "a8w8_mxscale_bmm_bpreshuffle_compact": "opus_bmm_compact_kargs_gfx950",
     "a8w8_scale": "opus_gemm_scale_kargs_gfx950",
@@ -3590,6 +3600,261 @@ struct {alias} : {entry["traits"]} {{}};
         )
 
 
+# ---------- a8w8_mxfp8 / a8w8_mxfp8_bpreshuffle (MXFP8 x MXFP8, 1x32 e8m0) ----------
+# XQ / WQ are the logical [batch, M, K] / [batch, N, K] views of the stored
+# operands; the launcher picks the layout from their strides (as the gfx950
+# a16w16 4-wave launchers do) and runs that layout's image (index A_T * 2 + B_T),
+# loaded by opus_co_launch_gfx950.cuh from gen_co/gfx950/<family>/ (112-byte kargs):
+#   XQ K-contiguous (K, 1) = A [M, K]; M-contiguous (1, M) = A stored [K, M] (T).
+#   WQ K-contiguous (K, 1) = B [N, K]; N-contiguous (1, N) = B stored [K, N].
+# a8w8_mxfp8: plain operands, images <name>_<nt|nn|tt|tn>.co.
+# a8w8_mxfp8_bpreshuffle: NT only, WQ = shuffle_weight(w, layout=(16, 16)) of
+# B [N, K], image <name>.co.
+# x_scale / w_scale e8m0 row-major [batch * rows, K/32] (or [batch, rows, K/32])
+# and Y [batch, M, N] bf16 in every layout. opus_gemm_a8w8_mxfp8(_bpreshuffle)_launch
+# (opus_gemm.cu) checks the shapes.
+
+
+def gen_a8w8_mxfp8_co_instance(
+    cg, k, traits_header, kargs_name, instance_impl_preamble, **_unused
+):
+    """Host launcher of one pre-compiled a8w8_mxfp8(_bpreshuffle) kid.
+
+    The device code is the kid's layout images (build_co.py --arch gfx950),
+    loaded at runtime by opus_co_launch_gfx950.cuh; no device TU.
+    Variant "" persistent (grid = min(tiles, CUs)), "np" / "nob" one tile per
+    block ("nob": no M/N boundary handling), "sk" split-K: splitK = S segments
+    of K, resolved by the caller (aiter/ops/opus/gemm_op_a8w8.py); S > 1 needs a
+    caller-owned fp32 workspace [S][batch][padded_M][padded_N] (padded to whole
+    tiles) for the partials, which splitk_reduce_kernel sums into Y.
+    """
+    from opus_gemm_common import (
+        A8W8_MXFP8_CO_MODE,
+        A8W8_MXFP8_KARGS_BYTES,
+        A8W8_MXFP8_LAYOUTS,
+        a8w8_mxfp8_co_dir,
+        a8w8_mxfp8_co_images,
+        a8w8_mxfp8_overlap,
+    )
+
+    variant = k.co_variant
+    mode = A8W8_MXFP8_CO_MODE[variant]
+    # A K that is a multiple of 32 but not of 2 B_K runs on the boundary kids ("np", persistent): the kernel rounds
+    # its K tiles up to a pair and the caller zeroes the scales of the 1x32 groups past K (see below). "nob" has no
+    # buffer ranges and split-K splits whole tile pairs, so those need K % (2 B_K) == 0.
+    ragged_ok = variant in ("np", "")
+    co_dir = a8w8_mxfp8_co_dir(k)
+    symbols = dict(a8w8_mxfp8_co_images(k))
+    images = ", ".join(
+        f'"{symbols[layout]}"' if layout in symbols else "nullptr"
+        for layout in A8W8_MXFP8_LAYOUTS
+    )
+    # Overlap images (plain "np"): the last M / N tile starts at M - B_M / N - B_N, so only a matrix smaller than a
+    # tile keeps the 16-byte alignment of its partial tile.
+    overlap = a8w8_mxfp8_overlap(k)
+    if variant == "nob":
+        align_code = f"""AITER_CHECK(M % {k.B_M} == 0 && N % {k.B_N} == 0,
+                "{k.name} needs M % {k.B_M} == 0 and N % {k.B_N} == 0 (M=", M, " N=", N, ")");"""
+    else:
+        align_code = (
+            f"""AITER_CHECK(N % 16 == 0, "{k.name} needs N % 16 == 0 (N=", N, ")");"""
+        )
+    if ragged_ok:
+        # The kernel runs ceil(K / {2 * k.B_K}) * 2 K tiles of 4 scale groups each. The groups past K / 32 multiply
+        # whatever follows the operands' K bytes (the next row, or zero past the buffer range), so their scales must
+        # be 0x00 (2^-127 each: the products underflow to 0): scales of a ragged K have every group of those tiles.
+        # The kernel and k_groups round such a K up to a K tile pair in int32.
+        k_groups_code = f"""AITER_CHECK(K % {2 * k.B_K} == 0 || K <= INT_MAX - {2 * k.B_K - 1},
+                "{k.name}: K=", K, " is not a multiple of {2 * k.B_K} and exceeds INT_MAX - {2 * k.B_K - 1}");
+    const int k_groups = K % {2 * k.B_K} == 0 ? K / 32 : (K + {2 * k.B_K - 1}) / {2 * k.B_K} * {2 * k.B_K // 32};
+    AITER_CHECK(x_scale.size(-1) >= k_groups && w_scale.size(-1) >= k_groups,
+                "{k.name}: K=", K, " is not a multiple of {2 * k.B_K}: x_scale / w_scale need ", k_groups,
+                " columns, those past ceil(K / 32) = ", (K + 31) / 32, " on 0x00 (got ", x_scale.size(-1), " / ",
+                w_scale.size(-1), ")");"""
+        k_base_check = f"""AITER_CHECK(K % 32 == 0, "{k.name} needs K % 32 == 0 (K=", K, ")");
+    {k_groups_code}"""
+    else:
+        k_base_check = (
+            f"AITER_CHECK(K % {2 * k.B_K} == 0, "
+            f'"{k.name} needs K % {2 * k.B_K} == 0 (K=", K, ")");'
+        )
+    if mode == 2:
+        mode_code = f"""const int S = splitK < 1 ? 1 : splitK;
+    // S segments of whole K tile pairs: S * {2 * k.B_K} divides K. splitK is any int here (a caller reaches this launcher
+    // without the Python planner), so each check computes only what the ones before it bound: K / {2 * k.B_K} bounds S
+    // first, which keeps S * {2 * k.B_K} at most K.
+    AITER_CHECK(S <= K / {2 * k.B_K}, "{k.name}: splitK=", S, " exceeds K / {2 * k.B_K} = ", K / {2 * k.B_K}, " (K=", K, ")");
+    AITER_CHECK(K % (S * {2 * k.B_K}) == 0, "{k.name}: K=", K, " is not a multiple of splitK * {2 * k.B_K} (splitK=", S, ")");
+    const int padded_m = (M + {k.B_M} - 1) / {k.B_M} * {k.B_M}, padded_n = (N + {k.B_N} - 1) / {k.B_N} * {k.B_N};
+    if (S > 1) {{
+        AITER_CHECK(workspace.has_value(), "{k.name}: splitK > 1 requires a workspace");
+        // splitk_reduce_kernel runs one row per grid.y block.
+        AITER_CHECK((int64_t)batch * M <= 65535,
+                    "{k.name}: split-K reduce requires batch * M <= 65535 (M=", M, " batch=", batch, ")");
+        // splitk_reduce_kernel reads the fp32 partials [S][batch][padded_M][padded_N] through one 32-bit buffer
+        // range. One segment's elements are exact in 64 bits (batch * M <= 65535); the limit is divided by S
+        // instead of the size multiplied by it.
+        const uint64_t ws_segment = (uint64_t)batch * padded_m * padded_n;
+        AITER_CHECK(ws_segment <= UINT32_MAX / 4 / (uint64_t)S,
+                    "{k.name}: split-K workspace of splitK=", S, " exceeds 4 GiB");
+        kargs.ptr_ws = opus_validate_workspace(workspace.value(), XQ, AITER_DTYPE_fp32,
+                                               ws_segment * S, 256, "{k.name}");
+    }}
+    // One block per (tile, K segment). S > 1: the workspace limit above bounds S * tiles * {k.B_M} * {k.B_N} * 4 bytes,
+    // so tiles * S is below 2^16.
+    kargs.split_k = S;
+    const dim3 grid(tiles * S);"""
+        reduce_code = """if (S > 1) {
+        // fp32 partials [S][batch][padded_M][padded_N] -> Y.
+        splitk_reduce_kernel<16, 64, __bf16, false, __bf16, true>
+            <<<dim3((N + 1023) / 1024, batch * M), dim3(64), 0, stream>>>(
+                kargs.ptr_ws, reinterpret_cast<__bf16*>(Y.data_ptr()), S, M, N, batch,
+                padded_m, padded_n, nullptr, 0);
+    }"""
+    else:
+        reduce_code = ""
+        mode_code = f"""AITER_CHECK(splitK <= 1, "{k.name} does not split K (splitK=", splitK, ")");"""
+        # persistent: at most one block per CU, walking the batch-major tile list
+        if mode == 0:
+            mode_code += """
+    const int cus = (int)get_num_cu_func();
+    kargs.grid_blocks = tiles < cus ? tiles : cus;
+    const dim3 grid(kargs.grid_blocks);"""
+        else:  # one tile per block: (tiles per batch, 1, batch)
+            mode_code += """
+    const dim3 grid(tiles / batch, 1, batch);"""
+    if overlap:
+        # Any M, N >= 8 (one 16-byte C store) and K: the kernel rewrites the 16-byte chunks its copies cannot load
+        # whole -- those at K of a row-major operand (K % 32 != 0) and the one that holds M / N in the last K row of an
+        # operand stored [K, M] / [K, N] below one tile. When it has such a chunk and the K tile count is odd it runs
+        # its zero-scale K tile first, so the scales carry 4 zeroed groups in front (aiter.ops.opus builds them:
+        # _a8w8_mxfp8_k_prepend / _a8w8_mxfp8_scale).
+        layout_checks = f"""AITER_CHECK(N >= 8, "{k.name} needs N >= 8 (N=", N, ")");"""
+        early_checks = f"""AITER_CHECK(M > 0 && N > 0 && K > 0, "{k.name}: M, N and K must be positive");
+    {k_groups_code}"""
+    else:
+        layout_checks = f"""// A / B stored [K, M] / [K, N]: 16-byte rows of M / N.
+    AITER_CHECK(!a_t || M % 16 == 0, "{k.name}: A stored [K, M] needs M % 16 == 0 (M=", M, ")");
+    AITER_CHECK(!b_t || N % 16 == 0, "{k.name}: B stored [K, N] needs N % 16 == 0 (N=", N, ")");"""
+        early_checks = f"{k_base_check}\n    {align_code}"
+    INSTANCE_IMPL = f"""{instance_impl_preamble()}
+#include "{traits_header}"
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__HIPCC_RTC__)
+#include "opus_gemm_common.cuh"
+#include "gfx950/opus_co_launch_gfx950.cuh"
+template <typename D_C>
+void
+{k.name}(
+    aiter_tensor_t &XQ,
+    aiter_tensor_t &WQ,
+    aiter_tensor_t &Y,
+    aiter_tensor_t &x_scale,
+    aiter_tensor_t &w_scale,
+    std::optional<aiter_tensor_t> workspace,
+    int splitK)
+{{
+    static_assert(std::is_same<D_C, bf16_t>::value, "{k.kernel_tag} writes bf16");
+    const int batch = XQ.size(0);
+    const int M = XQ.size(1);
+    const int K = XQ.size(2);
+    const int N = WQ.size(1);
+    {early_checks}
+    // 32-bit buffer ranges: one C tile (the kernel bases C per tile in 64 bits) stays under 2 GiB.
+    // C is bounded on a whole {k.B_M}-row tile whatever M is: the epilogue stores every tile row at
+    // r * N + c (+ 2^30 elements for a masked column) and the buffer range drops the rows past M, so
+    // that offset must not wrap back into the range.
+    AITER_CHECK(2 * ((int64_t)({k.B_M} - 1) * N + {k.B_N}) <= INT32_MAX &&
+                    (batch == 1 || (int64_t)M * N <= INT32_MAX),
+                "{k.name}: M=", M, " N=", N, " batch=", batch, " exceeds the 32-bit buffer ranges of C");
+    // Layout from strides: operand [rows, K] is dense K-contiguous (stored [rows, K]) or dense
+    // rows-contiguous (stored [K, rows]); batch strides rows * K (checked only for batch > 1).
+    // The stride of a dimension of size 1 says nothing, so one row (or K == 1), which is the same
+    // memory either way, is row-major: [1, K] keeps its parent's row stride through contiguous(),
+    // and a 16-byte copy of an operand stored [K, 1] spans K rows the kernel does not rewrite.
+    auto transposed = [&](const aiter_tensor_t& t, int64_t rows, const char* what) {{
+        const bool batch_ok = batch == 1 || t.stride(0) == rows * K;
+        if ((K == 1 || t.stride(2) == 1) && (rows == 1 || t.stride(1) == K) && batch_ok) return false;
+        AITER_CHECK(t.stride(1) == 1 && t.stride(2) == rows && batch_ok, "{k.name}: ", what,
+                    " must be dense K-contiguous (strides (", K, ", 1)) or dense ", rows,
+                    "-row-contiguous (strides (1, ", rows, ")); got strides (", t.stride(0), ", ",
+                    t.stride(1), ", ", t.stride(2), ")");
+        return true;
+    }};
+    const bool a_t = transposed(XQ, M, "XQ");
+    const bool b_t = transposed(WQ, N, "WQ");
+    // Images by layout index A_T * 2 + B_T (nt, nn, tt, tn; nullptr: not built for this family).
+    static const char* const kImages[4] = {{{images}}};
+    const int layout = (a_t ? 2 : 0) + (b_t ? 1 : 0);
+    AITER_CHECK(kImages[layout] != nullptr, "{k.name}: takes K-contiguous XQ / WQ only (NT)");
+    {layout_checks}
+    // A / B are based in 64 bits per tile (row-major [rows, K], the shuffled B too: per tile of rows; stored
+    // [K, rows]: per K tile), so an operand may exceed 4 GiB and only one tile of it -- {k.B_M} / {k.B_N} rows of K, or
+    // {k.B_K} k rows of M / N -- and its e8m0 scales (64-bit base per tile, 32-bit offsets) are bounded. The scales are bounded
+    // on their own row stride (sf_stride): it is wider than ceil(K / 32) for a ragged K or a wider scale tensor.
+    // batch > 1: the 32-bit batch strides keep the whole operand under 2 GiB.
+    auto operand_fits = [&](bool t, int64_t rows, int64_t tile_rows, int64_t sf_stride) {{
+        if (rows * sf_stride * batch > INT32_MAX) return false;
+        if (batch > 1) return rows * K * batch <= INT32_MAX;
+        return (t ? ({k.B_K} + 1) * rows : tile_rows * K) <= INT32_MAX;
+    }};
+    AITER_CHECK(operand_fits(a_t, M, {k.B_M}, x_scale.size(-1)), "{k.name}: A M=", M, " K=", K, " batch=", batch,
+                " exceeds the 32-bit buffer ranges");
+    AITER_CHECK(operand_fits(b_t, N, {k.B_N}, w_scale.size(-1)), "{k.name}: B N=", N, " K=", K, " batch=", batch,
+                " exceeds the 32-bit buffer ranges");
+    static AiterAsmKernelFast* kKernels[4] = {{}};   // loaded on first use (the module cache is thread-safe)
+    if (!kKernels[layout])
+        kKernels[layout] = &opus_gfx950_co::co_kernel(kImages[layout], std::string(kImages[layout]) + ".co", "gfx950/{co_dir}");
+
+    {kargs_name} kargs{{}};
+    kargs.ptr_a = XQ.data_ptr();
+    kargs.ptr_b = WQ.data_ptr();
+    kargs.ptr_c = Y.data_ptr();
+    kargs.ptr_sfa = x_scale.data_ptr();
+    kargs.ptr_sfb = w_scale.data_ptr();
+    kargs.m = M;
+    kargs.n = N;
+    kargs.k = K;
+    kargs.batch = batch;
+    kargs.stride_a = a_t ? M : K;  // row stride of the stored A (bytes)
+    kargs.stride_b = b_t ? N : K;  // row stride of the stored B (bpreshuffle: of B [N, K] before the shuffle)
+    kargs.stride_c = N;
+    // batch == 1: the batch strides are unused (batch_id is 0), and M * K / N * K / M * N may exceed int.
+    kargs.stride_a_batch = batch == 1 ? 0 : M * K;
+    kargs.stride_b_batch = batch == 1 ? 0 : N * K;
+    kargs.stride_c_batch = batch == 1 ? 0 : M * N;
+    // Row-major e8m0 scales; the row stride is the scale's own width (K / 32, or more for a ragged K, see above).
+    kargs.stride_sfa = (int)x_scale.size(-1);
+    kargs.stride_sfb = (int)w_scale.size(-1);
+    kargs.stride_sfa_batch = batch == 1 ? 0 : M * (int)x_scale.size(-1);
+    kargs.stride_sfb_batch = batch == 1 ? 0 : N * (int)w_scale.size(-1);
+    const int tiles = ((M + {k.B_M} - 1) / {k.B_M}) * ((N + {k.B_N} - 1) / {k.B_N}) * batch;
+    kargs.grid_blocks = tiles;
+    kargs.split_k = 1;
+    auto stream = aiter::getCurrentHIPStream();
+    {mode_code}
+    opus_co_launch_gfx950<{A8W8_MXFP8_KARGS_BYTES}>(*kKernels[layout], grid, dim3({k.BLOCK_SIZE}), kargs, stream);
+    {reduce_code}
+}}
+#endif // launcher only on regular host pass
+"""
+    write_if_changed(os.path.join(cg.impl_path, f"{k.name}.cuh"), INSTANCE_IMPL)
+    for CDtype in k.output_dtypes:
+        cg._host_instantiations.append(
+            {
+                "kid_name": k.name,
+                "dtype": CDtype,
+                "host_decl": (
+                    f"template void\n{k.name}<{CDtype}>(\n    aiter_tensor_t &XQ,\n"
+                    "    aiter_tensor_t &WQ,\n    aiter_tensor_t &Y,\n"
+                    "    aiter_tensor_t &x_scale,\n    aiter_tensor_t &w_scale,\n"
+                    "    std::optional<aiter_tensor_t> workspace,\n    int splitK);\n"
+                ),
+                # splitK > 1 launches the shared reduce kernel (splitk_reduce TU).
+                **({"splitk_reduce_arch": "gfx950"} if mode == 2 else {}),
+            }
+        )
+
+
 # ---------- Self-register at import time ----------
 # ---------------- gfx950 a16w16 4-wave (pre-built .co) ----------------
 
@@ -3914,6 +4179,8 @@ register_emit("gfx950", "a8w8", gen_noscale_instance_gfx950)
 register_emit("gfx950", "a16w16_mono_tile", gen_mono_tile_instance)
 register_emit("gfx950", "a16w16_flatmm", gen_flatmm_instance)
 register_emit("gfx950", "a16w16_flatmm_splitk", gen_flatmm_splitk_instance)
+register_emit("gfx950", "a8w8_mxfp8_co", gen_a8w8_mxfp8_co_instance)
+register_emit("gfx950", "a8w8_mxfp8_bpreshuffle_co", gen_a8w8_mxfp8_co_instance)
 register_emit("gfx950", "a16w16_4wave", gen_a16w16_4wave_instance)
 register_emit("gfx950", "a16w16_4wave_ws", gen_a16w16_4wave_instance)
 
