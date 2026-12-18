@@ -29,6 +29,7 @@ import aiter
 from aiter import dtypes
 from aiter.fused_moe import torch_moe_stage1, torch_moe_stage2
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.flydsl.kernels.mega_moe_tp import chain as small_chain
 from aiter.ops.flydsl.kernels.mega_moe_tp.sp_rs_norm import SpRsNorm
 from aiter.ops.flydsl.mega_moe_tp import (
     MegaMoeTP,
@@ -1053,6 +1054,34 @@ def case_small(shape, wt, ctx, S):
         bad = int((y_pad[nv:] != 0).any()) + int(not torch.equal(y_pad[:nv], y[:nv]))
         if _rank_max(bad):
             raise CaseFailure(f"rows={rows}: num_valid_rows={nv} changed the output")
+    # dropped routes (ids outside [0, E)) through the expert GEMMs, on the in-launch sum (<= FUSED_SUM_ROWS rows)
+    # and on the separate reduce: a dropped slot adds zero, the bits of the same slot kept with weight 0
+    for rows in (64, 128):
+        x = torch.randn((rows, H), dtype=dtypes.bf16, device=dev, generator=gen)
+        cfg = small_chain.small_cfg(rows, dev)
+        (xq, xs), (q8, s8), tw, ti = small_chain.route_quant_small(
+            x, small["gate"], small["lines"], small["bias"], 2.0, cfg[1]
+        )
+        plan = small_chain.get_plan(rows, cfg[0])
+        rw = (routed[0], small_chain._routed_s13(routed[1], small), *routed[2:])
+        sw = (small["sw1"], small["ss13"], small["sw2"], small["ss2"])
+        drop = torch.zeros_like(ti, dtype=torch.bool)
+        drop[::3, 1] = True
+        drop[1::5, 3] = True
+        ids_drop = torch.where(drop, torch.where(drop.cumsum(0) % 2 == 0, -1, E), ti)
+        y_drop = small_chain.expert_gemms(
+            plan, xq, xs, q8, s8, rw, sw, ids_drop.to(torch.int32).contiguous(), tw
+        )
+        y_zero = small_chain.expert_gemms(
+            plan, xq, xs, q8, s8, rw, sw, ti, torch.where(drop, 0.0, tw).contiguous()
+        )
+        torch.cuda.synchronize()
+        if _rank_max(
+            int(not torch.equal(y_drop.view(torch.int16), y_zero.view(torch.int16)))
+        ):
+            raise CaseFailure(
+                f"rows={rows}: dropped routes are not a zero contribution"
+            )
     fs = MegaMoeTP.forward_small
     expect_raise(lambda: fs(x.float(), *routed, small), "fp32 hidden states")
     expect_raise(lambda: fs(x[:7], *routed, small), "7 rows")
