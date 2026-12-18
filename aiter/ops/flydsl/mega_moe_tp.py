@@ -753,14 +753,16 @@ class MegaMoeTP:
         return e
 
     def check_errors(self) -> None:
-        """Raise RuntimeError if a wait, on any rank, gave up (the word stays set until
-        reset())."""
+        """Raise one RuntimeError naming every kernel whose error word is set (a wait, on
+        any rank, gave up); the words stay set until reset()."""
+        msgs = []
         if self._bigm is not None and self._bigm.poll_errors():
-            raise RuntimeError(
+            msgs.append(
                 "MegaMoeTP: a big-M wait on a peer gave up (results invalid until reset())"
             )
-        for eng in self._engines():
-            eng.check_errors()
+        msgs += [m for m in (eng.error_message() for eng in self._engines()) if m]
+        if msgs:
+            raise RuntimeError("\n".join(msgs))
 
     def reset(self) -> None:
         """Collective: restart the cross-rank state and clear the error words (after a

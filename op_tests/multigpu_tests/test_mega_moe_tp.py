@@ -602,6 +602,18 @@ def case_bigm(shape, wt, ctx, S, mode, comm="fp8"):
             ((res.t().contiguous().t(), res, nw), "non-contiguous res_in"),
         ):
             expect_raise(lambda bad=bad: layer(x, w, ids, tail=bad), f"big-M {what}")
+    # both kernels' words set: one check_errors() names both; reset() clears both
+    layer.engine.error_flag().fill_(1)
+    layer.bigm().error_flag().fill_(1)
+    msg = ""
+    try:
+        layer.check_errors()
+    except RuntimeError as exc:
+        msg = str(exc)
+    layer.reset()
+    named = "big-M" in msg and "inside the kernel" in msg
+    if not ctx.all_ok(named and not layer.poll_errors()):
+        raise CaseFailure(f"check_errors() with both error words set: {msg!r}")
     layer.close()
     layer.close()
     return worst

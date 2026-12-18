@@ -1310,15 +1310,22 @@ class MegaMoeTPEngine:
         tensor (no sync)."""
         return self._flag.local[FLAG_ERR : FLAG_ERR + 1]
 
+    def error_message(self) -> str:
+        """check_errors()' message, "" while the error word is clear (synchronizes)."""
+        if not self.poll_errors():
+            return ""
+        own = int(self.ctrl[CTRL_ERR].item())
+        what = "|".join(n for b, n in _ERR_NAMES if own & b) or "on another rank"
+        return (
+            f"MegaMoeTP rank {self.rank}: a wait inside the kernel timed out "
+            f"({what}); the outputs are invalid until reset() (collective). Ranks "
+            "out of step (different call counts or local token counts) time out."
+        )
+
     def check_errors(self) -> None:
-        if self.poll_errors():
-            own = int(self.ctrl[CTRL_ERR].item())
-            what = "|".join(n for b, n in _ERR_NAMES if own & b) or "on another rank"
-            raise RuntimeError(
-                f"MegaMoeTP rank {self.rank}: a wait inside the kernel timed out "
-                f"({what}); the outputs are invalid until reset() (collective). Ranks "
-                "out of step (different call counts or local token counts) time out."
-            )
+        msg = self.error_message()
+        if msg:
+            raise RuntimeError(msg)
 
     def reset(self) -> None:
         torch.cuda.synchronize(self.device)
