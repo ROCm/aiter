@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""FlyDSL AOT cache (``aiter/aot/flydsl/aot_cache.py``) on the preshuffle GEMM.
+"""FlyDSL AOT cache for preshuffle GEMM and A16W16 replay on gfx950.
 
-Each mode runs in a fresh process, because trace cost only shows there:
+The A16W16 test checks a fresh RUN_ONLY process against an AOT-built cache.
+Each preshuffle mode runs in a fresh process, because trace cost only shows there:
 
 * ``jit``: ``AITER_FLYDSL_AOT_CACHE=0``. FlyDSL traces every config, even
   when its own disk cache is warm.
@@ -32,6 +33,7 @@ import hashlib
 import itertools
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -272,6 +274,144 @@ def test_aot_cache():
     aiter.logger.info(
         "FlyDSL AOT cache summary (markdown):\n%s",
         pd.DataFrame(rows).to_markdown(index=False),
+    )
+
+
+# One split-K A16W16 row (dsv3_bf16_tuned_gemm.csv, M=2 N=256 K=7168, ks7); the
+# CU count is filled in from the live device.
+_HGEMM_CSV = (
+    "gfx,cu_num,M,N,K,bias,dtype,outdtype,scaleAB,bpreshuffle,libtype,solidx,"
+    "splitK,us,kernelName,err_ratio,tflops,bw\n"
+    "gfx950,{cu_num},2,256,7168,False,torch.bfloat16,torch.bfloat16,False,False,"
+    "flydsl,312,7,5.1366,"
+    "flydsl_hgemm_abf16_wbf16_bf16_t16x32x128x7_ks7_w1x2x1_bias0_ktail0_gm0_pft_gfx950,"
+    "0.0137,1.43,720.26\n"
+)
+_DEVICE_PROBE = """
+import torch
+if torch.version.hip is not None and torch.cuda.is_available():
+    # Importing aiter reads the arch too, so every failure to read it must skip.
+    try:
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+        from aiter.ops.opus._arch import _device_arch_and_cu
+        arch, cu_num = _device_arch_and_cu(torch.device("cuda", 0))
+        # flydsl_hgemm checks get_gfx_runtime() against its build target.
+        if get_gfx_runtime() == arch:
+            print("device", arch, cu_num)
+    except (AssertionError, ImportError, KeyError, RuntimeError):
+        pass
+"""
+_HGEMM_RUN_ONLY = """
+import torch
+import aiter.tuned_gemm as tuned_gemm
+from aiter.test_common import checkAllclose
+# gemm_a16w16 picks its backend here, from the arch and CU count it reads itself. A
+# missed row falls back to another one and never reads the cache, so count FlyDSL calls.
+flydsl_gemm, flydsl_calls = tuned_gemm.solMap["flydsl"], []
+def counted(*args, **kwargs):
+    flydsl_calls.append(args[0].shape)
+    return flydsl_gemm(*args, **kwargs)
+tuned_gemm.solMap["flydsl"] = counted
+m, n, k = 2, 256, 7168
+# seeded values in {-1, 0, 1}: sums stay exact and within bf16's exact integer range
+# (|out| <= 161 for this seed), and a dropped K-slice or swapped row/column changes the result
+g = torch.Generator().manual_seed(0)
+a = torch.randint(-1, 2, (m, k), generator=g).to("cuda", torch.bfloat16)
+w = torch.randint(-1, 2, (n, k), generator=g).to("cuda", torch.bfloat16)
+ref = (a.float() @ w.float().t()).to(torch.bfloat16)
+out = tuned_gemm.gemm_a16w16(a, w, otype=torch.bfloat16)
+assert flydsl_calls == [a.shape], f"the tuned row did not reach FlyDSL: {flydsl_calls}"
+assert out.shape == ref.shape and out.dtype == ref.dtype and out.device == ref.device
+err = checkAllclose(out.float(), ref.float(), rtol=0, atol=0, tol_err_ratio=0)
+assert err == 0, f"A16W16 RUN_ONLY: {err:.2%} of elements differ"
+"""
+# One budget for every child of the test, so a hung child fails this test with
+# its output instead of stalling the pytest run that hosts it.
+_BUDGET_S = 240
+
+
+def _run(name, cmd, env, deadline):
+    """Run cmd in its own process group; kill the group (replay workers too) at deadline."""
+    proc = subprocess.Popen(
+        [sys.executable, *cmd],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        out, _ = proc.communicate(timeout=max(deadline - time.monotonic(), 1))
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        out, _ = proc.communicate()
+        pytest.fail(
+            f"{name} step ran past the test's {_BUDGET_S}s budget:\n{out[-4000:]}"
+        )
+    assert proc.returncode == 0, f"{name}:\n{out[-4000:]}"
+    return out
+
+
+def test_a16w16_aot_cache_serves_a_run_only_process(tmp_path):
+    """A fresh FLYDSL_RUNTIME_RUN_ONLY process must load the kernel the AOT
+    replay built for a tuned A16W16 row; a cache miss raises there."""
+    deadline = time.monotonic() + _BUDGET_S
+    # The children must not inherit FlyDSL, AITER AOT cache, arch or import settings:
+    # an inherited COMPILE_ONLY would make the run-only child skip the launch, an
+    # inherited AITER_FLYDSL_AOT_CACHE_DIR would bypass the fresh cache under tmp_path,
+    # a disabled or verify-mode cache would stop AOT/run-only from matching, and CU_NUM,
+    # FLYDSL_GPU_ARCH, ARCH or AITER_AOT_REPLAY would move the arch or CU count one child
+    # builds or looks up away from the other's. AITER_AOT_IMPORT and AITER_TRITON_ONLY
+    # make `import aiter.tuned_gemm` fail in the run-only child.
+    env = dict(
+        os.environ,
+        FLYDSL_RUNTIME_CACHE_DIR=str(tmp_path / "cache"),
+        FLYDSL_RUNTIME_ENABLE_CACHE="1",
+        AITER_FLYDSL_AOT_CACHE_DIR=str(tmp_path / "cache" / "aot"),
+        AITER_CONFIG_GEMM_BF16=str(tmp_path / "bf16_tuned_gemm.csv"),
+    )
+    for name in (
+        "FLYDSL_RUNTIME_RUN_ONLY",
+        "GPU_ARCHS",
+        "COMPILE_ONLY",
+        "CU_NUM",
+        "AITER_AOT_REPLAY",
+        "FLYDSL_GPU_ARCH",
+        "ARCH",
+        "AITER_AOT_IMPORT",
+        "AITER_TRITON_ONLY",
+        "AITER_FLYDSL_AOT_CACHE",
+        "AITER_FLYDSL_AOT_ENTRIES_ONLY",
+        "AITER_FLYDSL_AOT_RUNTIME_BUILD",
+    ):
+        env.pop(name, None)
+    # Device 0 is read in a child through the helper gemm_a16w16 looks its row up
+    # with on gfx950 (device properties, not rocminfo), so that this pytest process
+    # starts no HIP runtime for the tests that follow.
+    probe = _run("device probe", ["-c", _DEVICE_PROBE], env, deadline)
+    lines = [line.split() for line in probe.splitlines() if line.startswith("device ")]
+    _, arch, cu_num = lines[-1] if lines else (None, None, None)
+    if arch != "gfx950":
+        pytest.skip(f"needs a gfx950 GPU as device 0, found {arch}")
+    # The row takes the CU count the runtime looks rows up with.
+    Path(env["AITER_CONFIG_GEMM_BF16"]).write_text(
+        _HGEMM_CSV.format(cu_num=cu_num)
+    )
+    # GPU_ARCHS picks the arch the replay builds for. An inference process has
+    # none, so the run-only child detects its arch as inference does.
+    aot = ["-m", "aiter.aot.flydsl.gemm", "--csv", env["AITER_CONFIG_GEMM_BF16"]]
+    _run("AOT", aot, {**env, "GPU_ARCHS": "gfx950"}, deadline)
+    run_only = ["-c", _HGEMM_RUN_ONLY]
+    _run(
+        "RUN_ONLY",
+        run_only,
+        {
+            **env,
+            "FLYDSL_RUNTIME_RUN_ONLY": "1",
+            "AITER_FLYDSL_AOT_RUNTIME_BUILD": "0",
+        },
+        deadline,
     )
 
 
