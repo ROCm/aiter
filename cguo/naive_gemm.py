@@ -8,16 +8,10 @@ GEMM2 both call gemm(): one 64-row M tile of MXFP8 activations times a few
 The two GEMMs differ only in where the tile's A rows are (the ``a_rows`` table)
 and which weight rows each wave owns (``w_rows``).
 
-Every K tile (tile_k K elements):
-
-  1. the workgroup copies the 64 A rows' K tile (FP8) and their E8M0 scales
-     global -> LDS, then a barrier,
-  2. each wave loads its weight rows' K tile (FP4) and their E8M0 scales,
-     reads the A rows from LDS and runs len(w_rows) x 4 MFMAs per 128 K,
-     then a barrier (the next K tile overwrites the LDS stage).
-
-Nothing overlaps (no prefetch, one LDS stage). Weights are the plain row-major
-reference layout: [N, K/2] FP4 bytes and [N, K/32] E8M0 bytes.
+Three LDS stages hold activation tiles and E8M0 scales. The prologue issues
+two tiles, the main loop refills the released stage, and the epilogue drains
+the ring. Two sets of VGPR fragments alternate between K steps. GMEM weights
+and scales keep their plain row-major layouts [N, K/2] and [N, K/32].
 
 MFMA: v_mfma_scale_f32_16x16x128_f8f6f4 with the weights as operand A (FP4) and
 the activations as operand B (FP8), so one instruction is a 16 (weight rows) x
@@ -32,9 +26,10 @@ this)::
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import range_constexpr
+from flydsl.expr import const_expr, range_constexpr, rocdl
 
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import make_lds_copy_ops
+from aiter.ops.flydsl.kernels.mega_moe.gemm_ring import _dma
 from aiter.ops.flydsl.kernels.tensor_shim import buf_copy_load, ptr_buf_tensor
 
 WAVE = 64
@@ -42,11 +37,13 @@ WAVES = 4
 BLOCK = WAVES * WAVE
 TILE_M = 64  # rows of one M tile
 MFMA_K = 128  # K of one MFMA = 4 E8M0 blocks of 32
+LDS_STAGES = 3
+WAVE_COPY_BYTES = WAVE * 16
 
 
 def stage_bytes(tile_k):
-    """LDS bytes gemm() needs: one K tile of the 64 A rows, then their scales."""
-    return TILE_M * (tile_k + 16) + TILE_M * (tile_k // 32)
+    """LDS bytes for the activation and scale ring."""
+    return LDS_STAGES * TILE_M * (tile_k + tile_k // 32)
 
 
 def cat8(lo, hi):
@@ -68,61 +65,135 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k):
     Returns acc[j][m], 4 fp32 per lane in the layout of the module docstring.
     """
     assert tile_k % MFMA_K == 0 and k % tile_k == 0, f"k={k}, tile_k={tile_k}"
-    A_PITCH = tile_k + 16  # LDS bytes of one A row; +16 spreads the ds_read_b128 banks
-    AS_LDS = TILE_M * A_PITCH  # then the rows' scales, tile_k / 128 dwords each
-    SC_WORDS = tile_k // MFMA_K
-    UNITS = tile_k // 16  # 16-byte pieces of one A row's K tile
+    K_TILES = k // tile_k
+    K_STEPS = tile_k // MFMA_K
+    M_BLOCKS = TILE_M // 16
+    STEP_BYTES = TILE_M * (MFMA_K + 4)
+    STAGE_BYTES = K_STEPS * STEP_BYTES
+    SCALE_OFFSET = TILE_M * MFMA_K
+    AHEAD = min(K_TILES, LDS_STAGES - 1)
+    STEADY = K_TILES - AHEAD
 
     tid = fx.Int32(fx.thread_idx.x)
     lane = tid % WAVE
+    wave = tid // WAVE
     row16 = lane % 16
     g = lane // 16
-    ld32, st32 = make_lds_copy_ops(32)
-    ld128, st128 = make_lds_copy_ops(128)
-    a_t = ptr_buf_tensor(a, fx.Int32, unit_elems=4)  # 16-byte units
-    as_t = ptr_buf_tensor(a_scale)
+    ld32, _ = make_lds_copy_ops(32)
+    ld128, _ = make_lds_copy_ops(128)
+    lds = fx.inttoptr(
+        fx.PointerType.get(fx.Int8.ir_type, fx.AddressSpace.Shared, 16), fx.Int32(stage)
+    )
+    a_t = fx.logical_divide(ptr_buf_tensor(a, fx.Int8), fx.make_layout(1, 1))
+    as_t = fx.logical_divide(ptr_buf_tensor(a_scale, fx.Int8), fx.make_layout(1, 1))
+    a_copy = fx.make_copy_atom(rocdl.cdna4.BufferLoadAsyncLDS128b(), 128)
+    scale_copy = fx.make_copy_atom(rocdl.cdna4.BufferLoadAsyncLDS32b(), 32)
     w_t = ptr_buf_tensor(w, fx.Int32, unit_elems=4)
     ws_t = ptr_buf_tensor(w_scale)
     mma = fx.make_mma_atom(
-        fx.rocdl.cdna4.MFMA_Scale(16, 16, MFMA_K, fx.Float4E2M1FN, fx.Float8E4M3FN, opsel_a=0, opsel_b=0)
+        rocdl.cdna4.MFMA_Scale(16, 16, MFMA_K, fx.Float4E2M1FN, fx.Float8E4M3FN, opsel_a=0, opsel_b=0)
     )
-    acc = [[fx.make_rmem_tensor(4, fx.Float32) for _ in range_constexpr(TILE_M // 16)] for _ in w_rows]
+    acc = [[fx.make_rmem_tensor(4, fx.Float32) for _ in range_constexpr(M_BLOCKS)] for _ in w_rows]
     for acc_j in acc:
         for acc_jm in acc_j:
             acc_jm.store(fx.Vector.filled(4, 0.0, fx.Float32))
 
-    def scale_of(dword):  # this lane's E8M0 (block g) out of a row's 4 scales for one MFMA
-        return (dword >> (g * 8)) & 0xFF
+    def new_slot():
+        return (
+            [fx.make_rmem_tensor(8, fx.Int32) for _ in range_constexpr(M_BLOCKS)],
+            [fx.make_rmem_tensor(1, fx.Int32) for _ in range_constexpr(M_BLOCKS)],
+            [fx.make_rmem_tensor(4, fx.Int32) for _ in w_rows],
+            [fx.make_rmem_tensor(1, fx.Int32) for _ in w_rows],
+        )
 
-    for kt_i in range(k // tile_k):
-        kt = fx.Int32(kt_i)
+    slots = [new_slot(), new_slot()]
 
-        # ---- 1. the 64 A rows' K tile and scales -> LDS ----------------------------
-        for i in range_constexpr(TILE_M * UNITS // BLOCK):
-            r = (tid + i * BLOCK) // UNITS
-            q = (tid + i * BLOCK) % UNITS
-            st128(stage, r * A_PITCH + q * 16, buf_copy_load(a_t, a_rows[r] * (k // 16) + kt * UNITS + q, unit_elems=4))
-        if tid < TILE_M * SC_WORDS:
-            dword = as_t[a_rows[tid // SC_WORDS] * (k // MFMA_K) + kt * SC_WORDS + tid % SC_WORDS]
-            st32(stage, AS_LDS + tid * 4, fx.Vector.from_elements([dword], fx.Int32))
+    # A DMA writes one contiguous 1 KiB wave chunk. Each 16-row block has
+    # two chunks, one for each 64-K half of the lane's FP8 operand.
+    chunks = [wave + WAVES * i for i in range_constexpr(M_BLOCKS * 2 // WAVES)]
+    a_offsets = [a_rows[(chunk // 2) * 16 + row16] * k + (chunk % 2) * 64 + g * 16 for chunk in chunks]
+    scale_offset = a_rows[lane] * (k // 32)
+
+    def issue(kt, lds_slot):
+        for ks in range_constexpr(K_STEPS):
+            base = lds_slot * STAGE_BYTES + ks * STEP_BYTES
+            for chunk, offset in zip(chunks, a_offsets):
+                _dma(a_copy, a_t, offset, lds, base + chunk * WAVE_COPY_BYTES, kt * tile_k + ks * MFMA_K)
+            if wave == 0:
+                _dma(scale_copy, as_t, scale_offset, lds, base + SCALE_OFFSET, kt * (tile_k // 32) + ks * 4)
+        rocdl.asyncmark()
+
+    def wait_oldest(newer_tiles):
+        rocdl.wait_asyncmark(newer_tiles)
+        rocdl.s_waitcnt(lgkmcnt=0)
         fx.barrier()
 
-        # ---- 2. per 128 K: this wave's weights, the A rows from LDS, MFMAs ---------
-        for ks in range_constexpr(SC_WORDS):
-            w_frag, w_sc = [], []
-            for w_row in w_rows:
-                row = w_row + row16
-                frag = fx.make_rmem_tensor(4, fx.Int32)
-                frag.store(buf_copy_load(w_t, row * (k // 32) + (kt * SC_WORDS + ks) * 4 + g, unit_elems=4))
-                w_frag.append(frag)
-                w_sc.append(scale_of(ws_t[row * (k // MFMA_K) + kt * SC_WORDS + ks]))
-            for m in range_constexpr(TILE_M // 16):
-                r = m * 16 + row16
-                at = r * A_PITCH + ks * MFMA_K + g * 16
-                x_frag = fx.make_rmem_tensor(8, fx.Int32)
-                x_frag.store(cat8(ld128(stage, at), ld128(stage, at + 64)))
-                x_sc = scale_of(fx.Vector(ld32(stage, AS_LDS + (r * SC_WORDS + ks) * 4))[0])
+    def load_a(slot, kt, ks):
+        a_frag, a_scales, _, _ = slot
+        base = (kt % LDS_STAGES) * STAGE_BYTES + ks * STEP_BYTES
+        for m in range_constexpr(M_BLOCKS):
+            off = base + 2 * m * WAVE_COPY_BYTES + lane * 16
+            a_frag[m].store(cat8(ld128(stage, off), ld128(stage, off + WAVE_COPY_BYTES)))
+            row = m * 16 + row16
+            a_scales[m].store(ld32(stage, base + SCALE_OFFSET + row * 4))
+
+    def load_w(slot, step):
+        _, _, w_frag, w_scales = slot
+        for j in range_constexpr(len(w_rows)):
+            row = w_rows[j] + row16
+            w_frag[j].store(buf_copy_load(w_t, row * (k // 32) + step * 4 + g, unit_elems=4))
+            dword = ws_t[row * (k // MFMA_K) + step]
+            w_scales[j].store(fx.Vector.from_elements([dword], fx.Int32))
+
+    def scale_of(fragment):
+        return (fx.Vector(fragment.load())[0] >> (g * 8)) & 0xFF
+
+    def compute(kt, first_slot, next_newer):
+        for ks in range_constexpr(K_STEPS):
+            current = slots[(first_slot + ks) % 2]
+            following = slots[(first_slot + ks + 1) % 2]
+            last = ks + 1 == K_STEPS
+            if const_expr(not last or next_newer is not None):
+                load_w(following, kt * K_STEPS + ks + 1)
+
+            a_frag, a_scales, w_frag, w_scales = current
+            for m in range_constexpr(M_BLOCKS):
+                if const_expr(m + 1 == M_BLOCKS):
+                    if const_expr(not last):
+                        load_a(following, kt, ks + 1)
+                    elif const_expr(next_newer is not None):
+                        wait_oldest(next_newer)
+                        load_a(following, kt + 1, 0)
                 for j in range_constexpr(len(w_rows)):
-                    fx.gemm(mma, acc[j][m], w_frag[j], x_frag, acc[j][m], scale_a=w_sc[j], scale_b=x_sc)
-        fx.barrier()  # every wave is done with the stage
+                    fx.gemm(
+                        mma, acc[j][m], w_frag[j], a_frag[m], acc[j][m],
+                        scale_a=scale_of(w_scales[j]), scale_b=scale_of(a_scales[m]),
+                    )  # fmt: skip
+
+    # Prologue: fill the first LDS stages and prepare the first MFMA operands.
+    for t in range_constexpr(AHEAD):
+        issue(t, t)
+    load_w(slots[0], 0)
+    wait_oldest(AHEAD - 1)
+    load_a(slots[0], 0, 0)
+
+    # Steady state: unroll two tiles so the VGPR slot index stays static.
+    for pair in range(STEADY // 2):
+        for i in range_constexpr(2):
+            kt = fx.Int32(pair) * 2 + i
+            nxt = kt + AHEAD
+            issue(nxt, nxt % LDS_STAGES)
+            compute(kt, (i * K_STEPS) % 2, AHEAD - 1)
+    if const_expr(STEADY % 2):
+        kt = STEADY - 1
+        nxt = kt + AHEAD
+        issue(nxt, nxt % LDS_STAGES)
+        compute(kt, 0, AHEAD - 1)
+
+    # Epilogue: drain the remaining tiles without issuing new DMA.
+    for j in range_constexpr(AHEAD):
+        kt = STEADY + j
+        newer = AHEAD - 2 - j if j + 1 < AHEAD else None
+        compute(kt, (kt * K_STEPS) % 2, newer)
+    fx.barrier()  # the caller will reuse the ring's LDS for the output tile
     return acc
