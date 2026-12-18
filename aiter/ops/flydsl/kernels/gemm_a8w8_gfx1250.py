@@ -85,6 +85,8 @@ def launch_gemm_a8w8(
     high: Constexpr[int] = 0,
     fast: Constexpr[int] = 0,
     iod_stripe: Constexpr[int] = 0,
+    iod_k4: Constexpr[bool] = False,
+    iod_rotate: Constexpr[bool] = False,
     iod_rows: Constexpr[int] = 0,
     iod_run: Constexpr[int] = 1,
 ):
@@ -165,7 +167,7 @@ def launch_gemm_a8w8(
     row_panel = (
         iod_k == 8192
         and unit == 256
-        and iod_stripe == 512
+        and iod_stripe in (256, 512, 1024, 1280, 2560)
         and iod_rows == 4
         and iod_run == 2
         and tile_m == 64
@@ -203,7 +205,7 @@ def launch_gemm_a8w8(
     # work to hide LDS latency. Wider tiles need a shallower register queue.
     if paired_panel or mid_panel:
         k_pipe = 2
-    elif short_decode and unit == 256 and iod_k in (5120, 8192):
+    elif short_decode and unit >= 256 and iod_k in (5120, 8192):
         if (tile_m, tile_n, tile_k, m_warp, n_warp) == (16, 32, 1024, 1, 2):
             k_pipe = 6
         elif (tile_m, tile_n, tile_k, m_warp, n_warp) in (
@@ -589,12 +591,19 @@ def launch_gemm_a8w8(
             _tcopy(W_A, atomA, blkA, pa, A_TILE, A_BOX_STRIDE, STAGE_A, ktb)
             if const_expr(iod_width):
                 col = fx.Int32(blk_n)
-                step = 8 if unit == 256 else 2
+                step = 8 if unit >= 256 else 2
                 q = iod.extra_q(col, iod_k, unit, iod_stripe) + ktb * (
                     tile_k // unit * step
                 )
+                if const_expr(unit == 1024 and tile_k == 512):
+                    q = q + (ktb >> 1) * step
                 domain = col // (iod_stripe or 1024)
-                if const_expr(iod_rows and iod_k == 8192 and unit == 256):
+                if const_expr(iod_rotate):
+                    q0 = iod.extra_q(col, iod_k, unit, iod_stripe)
+                    half = (
+                        domain ^ (q0 >> 2) ^ (q0 >> 5) ^ (fx.Int32(phases) >> (q0 >> 6))
+                    ) & 1
+                elif const_expr(iod_rows and iod_k == 8192 and unit == 256):
                     # 512 columns per domain: four pages per panel, with
                     # the same q[2] bit across all 32 K steps.
                     q0 = iod.extra_q(col, iod_k, unit, iod_stripe)
@@ -609,13 +618,17 @@ def launch_gemm_a8w8(
                             fx.Int32(high) >> ((q >> 6) & 31), phase
                         )
                     half = (domain ^ phase ^ (q >> 2) ^ (q >> 5)) & 1
+                if const_expr(iod_k4):
+                    q = iod.transpose_k4(q)
+                k_pitch = 32768 if iod_k4 else iod.PITCH
+                n_pitch = iod.PITCH if iod_k4 else 32768
                 base = (q << 15) + (half << 14) + (col % (16384 // unit)) * unit
-                if const_expr(tile_k == 512 and tile_n == 128):
+                if const_expr(tile_k == 2 * unit and tile_n * unit == 32768):
                     # Two 64-column granules per 256-K panel, two panels per
                     # stage. Keep both physical strides in a single TDM load.
                     tile = (2, (2, iod.GRAN))
                     stride = (2 * iod.GRAN, (iod.GRAN, 1))
-                    view = _gv(gB_base, fx.Int64(base), tile, (iod.PITCH, (32768, 1)))
+                    view = _gv(gB_base, fx.Int64(base), tile, (k_pitch, (n_pitch, 1)))
                     atom, coord = fx.rocdl.cdna5.make_tiled_tdm_atom(
                         fx.rocdl.TensorLoad(cache_modifier=1 if b_nt else 0),
                         view,
@@ -636,10 +649,13 @@ def launch_gemm_a8w8(
                         fx.Int32(0),
                     )
                 else:
-                    if const_expr(tile_k > unit):
-                        box, pitch = (tile_k // 256, tile_n * 256), iod.PITCH
+                    if const_expr(unit == 1024 and tile_k == 512):
+                        box, pitch = (tile_n // 16, 8192), 32768
+                        base = base + ((ktb & 1) << 13)
+                    elif const_expr(tile_k > unit):
+                        box, pitch = (tile_k // unit, tile_n * unit), k_pitch
                     elif const_expr(tile_n * unit >= 32768):
-                        box, pitch = (tile_n * unit // 16384, iod.GRAN), 32768
+                        box, pitch = (tile_n * unit // 16384, iod.GRAN), n_pitch
                     else:
                         box, pitch = (2, tile_n * unit // 2), tile_n * unit // 2
                     view = _gv(gB_base, fx.Int64(base), box, (fx.Int64(pitch), 1))
@@ -714,7 +730,11 @@ def launch_gemm_a8w8(
         def load_b(buf, wn, ks):
             nbl = wnb // 16 + wn
             if const_expr(iod_width and tile_k > unit):
-                off = (ks // 2) * (tile_n * 256) + nbl * 4096 + (ks % 2) * 2048
+                off = (
+                    (ks // (unit // 128)) * (tile_n * unit)
+                    + nbl * (unit * 16)
+                    + (ks % (unit // 128)) * 2048
+                )
             else:
                 off = nbl * B_LDS_ROW + ks * 2048
             b0 = fx.Int64(STAGE_A + off + kgrp * 256 + lane16 * 16)

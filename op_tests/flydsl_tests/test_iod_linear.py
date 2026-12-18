@@ -8,6 +8,7 @@ from aiter.ops.flydsl.iod_gemm import (
     _BLOCK_PROFILES,
     BLOCK_LAYOUTS,
     GRAN,
+    LAYOUT_KIND,
     PlacedWeight,
     block_profile,
 )
@@ -38,19 +39,38 @@ def test_pack_preserves_storage(unit):
 def test_all_m_share_one_placement(nk):
     unit, stripe = BLOCK_LAYOUTS[nk]
     storage = torch.empty(0, dtype=torch.uint8)
-    b = PlacedWeight(storage, nk, 42, unit, high=3, stripe=stripe)
+    b = PlacedWeight(
+        storage,
+        nk,
+        42,
+        unit,
+        high=3,
+        stripe=stripe,
+        k4=LAYOUT_KIND[nk] == "k4",
+        rotate=LAYOUT_KIND[nk] == "rotate",
+    )
     for m in {1, 3, 127, 255, 256, 257, 511, 8193} | {
         m for m, n, k in _BLOCK_PROFILES if (n, k) == nk
     }:
         name, launch = block_profile(m, b)
         assert name.startswith("flydsl_")
         assert launch.storage is b.storage
+        assert (launch.k4, launch.rotate) == (b.k4, b.rotate)
         assert (launch.phases, launch.high, launch.unit, launch.stripe) == (
             42,
             3,
             unit,
             stripe,
         )
+
+
+def test_reject_mismatched_layout(monkeypatch):
+    nk = (5120, 8192)
+    unit, stripe = BLOCK_LAYOUTS[nk]
+    b = PlacedWeight(torch.empty(0), nk, 42, unit, stripe=stripe, k4=True)
+    monkeypatch.setitem(LAYOUT_KIND, nk, "rotate")
+    with pytest.raises(ValueError, match="incompatible"):
+        block_profile(576, b)
 
 
 @pytest.mark.parametrize("nk", [(4096, 1280), (5120, 2048), (8192, 1280)])

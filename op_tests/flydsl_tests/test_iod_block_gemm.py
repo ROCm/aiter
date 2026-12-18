@@ -7,10 +7,15 @@ import torch
 from aiter.ops.flydsl.iod_gemm import (
     BLOCK_LAYOUTS,
     GRAN,
+    LAYOUT_KIND,
+    check_layout,
     coords,
     extra_q,
     place,
+    probe_layout,
+    storage_size,
     tail_first_col,
+    transpose_k4,
 )
 
 
@@ -48,15 +53,74 @@ def test_compute_stage(n, k, seed):
         assert (tile.diff(dim=2) == 2).all()
         assert (tile.diff(dim=3) == 16).all()
     if k == 5120:
-        # Both K=512 and K=1024 TDM reads share the same packed K=256 panels.
-        for step in (2, 4):
-            assert (g.reshape(n // width, -1, step).diff(dim=2) == 16).all()
+        if unit < 1024:
+            assert (g.reshape(n // width, -1, 1024 // unit).diff(dim=2) == 16).all()
+        if unit > 256:
+            assert (g.reshape(n // 64, 64 // width, -1).diff(dim=1) == 2).all()
+            return
     # Each TDM traverses a 256-column tile in 32 KiB steps, including
     # across the two 128-K panels when KPAIR is two.
     stages = g.reshape(n // 256, 256 // width, k // unit).transpose(1, 2)
     for length in (128, 256) if unit == 128 else (256,):
         block = stages.reshape(n // 256, k // length, -1)
         assert (block.diff(dim=2) == 2).all()
+
+
+@pytest.mark.parametrize("n,k", [(1792, 5120), (5120, 8192)])
+def test_k4_layout(monkeypatch, n, k):
+    from aiter.ops.flydsl.kernels.iod import probe
+
+    unit, stripe = 256, BLOCK_LAYOUTS[n, k][1]
+    buf = torch.empty(storage_size(n, k, stripe), dtype=torch.uint8)
+    monkeypatch.setattr(
+        probe, "probe_pages", lambda addr, pages, dev: [i % 2 for i in pages]
+    )
+    monkeypatch.setitem(LAYOUT_KIND, (n, k), "k4")
+    mask, _, index = probe_layout(buf, (n, k), unit, stripe)
+    g = index.view(n // 64, k // unit)
+    assert torch.equal(transpose_k4(transpose_k4(g >> 1)), g >> 1)
+    domain = (torch.arange(n // 64) * 64 // stripe)[:, None] & 1
+    assert (((g ^ (g >> 3) ^ (g >> 6) ^ (mask >> (g >> 7))) & 1) == domain).all()
+    assert (g.view(-1, 4).diff(dim=1) == 2).all()
+    assert (g.view(n // 256, 4, -1).diff(dim=1) == 16).all()
+
+
+@pytest.mark.parametrize("n,k", [(1792, 5120), (5120, 8192)])
+def test_rotate_pairs(monkeypatch, n, k):
+    from aiter.ops.flydsl.kernels.iod import probe
+
+    stripe = BLOCK_LAYOUTS[n, k][1]
+    buf = torch.empty(storage_size(n, k, stripe), dtype=torch.uint8)
+    monkeypatch.setattr(
+        probe, "probe_pages", lambda addr, pages, dev: [i % 3 == 1 for i in pages]
+    )
+    monkeypatch.setitem(LAYOUT_KIND, (n, k), "rotate")
+    mask, _, idx = probe_layout(buf, (n, k), 256, stripe)
+    g = idx.view(n // 64, k // 256)
+    home = (g ^ (g >> 3) ^ (g >> 6) ^ (mask >> (g >> 7))) & 1
+    assert (g.diff(dim=1) == 16).all()
+    assert (home[:, 0] == (torch.arange(n // 64) * 64 // stripe & 1)).all()
+    for i in range(0, n - stripe, 2 * stripe):
+        count = min(stripe, n - i - stripe) // 64
+        left, right = i // 64, (i + stripe) // 64
+        assert (home[left : left + count] != home[right : right + count]).all()
+
+
+@pytest.mark.parametrize("unit", [512, 1024])
+def test_wide_granule(monkeypatch, unit):
+    from aiter.ops.flydsl.kernels.iod import probe
+
+    nk = (1792, 5120)
+    buf = torch.empty(storage_size(*nk, 256), dtype=torch.uint8)
+    monkeypatch.setattr(probe, "probe_pages", lambda addr, pages, dev: [1] * len(pages))
+    monkeypatch.setitem(LAYOUT_KIND, nk, "v1")
+    _, _, idx = probe_layout(buf, nk, unit, 256)
+    tile = idx.view(1792 // 64, 64 * unit // GRAN, 5120 // unit)
+    assert (tile.diff(dim=1) == 2).all()
+    if unit == 512:
+        assert (tile.view(-1, 2).diff(dim=1) == 16).all()
+    with pytest.raises(ValueError):
+        check_layout(nk, "k4", unit, 256)
 
 
 @pytest.mark.parametrize("n,k", [(5120, 8192), (5120, 2048)])
@@ -70,7 +134,7 @@ def test_compute_panel_phase(n, k):
         delta = torch.arange((k - start) // unit) * 8
         q = base + delta
         expected = (cols // stripe) ^ (q >> 2) ^ (q >> 5) ^ (phases >> (q >> 6))
-        bits = (phases >> (base >> 6)) ^ -(((cols >> 8) ^ (cols // stripe)) & 1)
+        bits = (phases >> (base >> 6)) ^ -(((base >> 2) ^ (cols // stripe)) & 1)
         half = (bits >> (delta >> 6)) ^ (delta >> 5)
         assert torch.equal(half & 1, expected & 1)
 

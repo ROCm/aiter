@@ -17,32 +17,51 @@ PAGE = 2 << 20
 PITCH = 256 << 10
 
 
+def check_layout(nk, version, unit, stripe):
+    if version == "v1" and unit in (128, 256):
+        return
+    if (
+        nk == (1792, 5120)
+        and stripe in (256, 512)
+        and version == "v1"
+        and unit in (512, 1024)
+    ):
+        return
+    if version in ("k4", "rotate") and unit == 256:
+        if nk == (1792, 5120) and stripe in (256, 512):
+            return
+        if nk == (5120, 8192) and stripe in (256, 512, 1024, 1280, 2560):
+            return
+    raise ValueError(f"unsupported IOD layout {version}, {unit}, {stripe} for {nk}")
+
+
 def _profiles():
     root = Path(__file__).resolve().parents[2] / "configs"
-    layouts, profiles = {}, {}
+    layouts, profiles, kinds = {}, {}, {}
     for kind in ("layouts", "profiles"):
         with (root / f"gfx1250_mxfp8_32x32_iod_{kind}.csv").open() as f:
             for row in csv.DictReader(f):
                 nk = int(row["N"]), int(row["K"])
-                if row["iod_layout"] != "v1":
-                    raise ValueError(f"unsupported IOD layout for {nk}")
+                version = row["iod_layout"]
                 if kind == "layouts":
                     if nk in layouts:
                         raise ValueError(f"duplicate IOD layout for {nk}")
                     layouts[nk] = int(row["iod_unit_k"]), int(row["iod_stripe"])
+                    kinds[nk] = version
+                    check_layout(nk, version, *layouts[nk])
                 else:
                     key = (int(row["M"]), *nk)
-                    if nk not in layouts or key in profiles:
+                    if kinds.get(nk) != version or key in profiles:
                         raise ValueError(f"invalid IOD profile for {key}")
                     profiles[key] = (
                         row["kernelName"],
                         int(row["iod_order"]),
                         int(row["iod_fast"]),
                     )
-    return layouts, profiles
+    return layouts, profiles, kinds
 
 
-BLOCK_LAYOUTS, _BLOCK_PROFILES = _profiles()
+BLOCK_LAYOUTS, _BLOCK_PROFILES, LAYOUT_KIND = _profiles()
 
 
 @dataclass(frozen=True)
@@ -55,12 +74,21 @@ class PlacedWeight:
     fast: int = 0
     stripe: int = 0
     order: int = 0
+    k4: bool = False
+    rotate: bool = False
+
+    def matches_layout(self):
+        return (
+            BLOCK_LAYOUTS.get(self.shape) == (self.unit, self.stripe)
+            and self.k4 == (LAYOUT_KIND[self.shape] == "k4")
+            and self.rotate == (LAYOUT_KIND[self.shape] == "rotate")
+        )
 
 
 def block_profile(m, weight):
     """Untuned M uses a nonpersistent grid with no divisibility constraint."""
     n, k = weight.shape
-    if m <= 0 or BLOCK_LAYOUTS.get((n, k)) != (weight.unit, weight.stripe):
+    if m <= 0 or not weight.matches_layout():
         raise ValueError("incompatible IOD weight or M")
     profile = _BLOCK_PROFILES.get((m, n, k))
     if profile is not None:
@@ -69,7 +97,7 @@ def block_profile(m, weight):
         # The decode tile below needs four complete 1024-K stages.
         name = "flydsl_bmm_mxfp8_32_wmma_t64x128x256_mw2_nw2_nb3_sk1_cm1_cn1"
         order, fast = 1, 2
-    elif weight.unit == 256:
+    elif weight.unit >= 256:
         name = "flydsl_bmm_mxfp8_32_wmma_t16x32x1024_mw1_nw2_nb4_sk1_cm1_cn1"
         order, fast = 1, 1
     elif m < 256:
@@ -84,9 +112,17 @@ def block_profile(m, weight):
     return name, replace(weight, order=order, fast=fast)
 
 
+def transpose_k4(q):
+    """Transpose four 64-N lanes and four K panels inside each 1 MiB.
+
+    The page index and both IOD hash bits (2 and 5) stay unchanged.
+    """
+    return (q & ~27) | ((q & 3) << 3) | ((q >> 3) & 3)
+
+
 def extra_q(col, k, unit, stripe):
     local = col // (2 * stripe) * stripe + col % stripe
-    group = 512 if unit == 256 else 256
+    group = 128 if unit == 1024 else (512 if unit == 256 else 256)
     return local // group * (group * k // GRAN) + local % group // (GRAN // unit)
 
 
@@ -112,11 +148,19 @@ def probe_layout(storage, shape, unit, stripe):
         width = GRAN // unit
         col = torch.arange(n // width)[:, None] * width
         q = extra_q(col, k, unit, stripe) + torch.arange(k // unit) * (
-            8 if unit == 256 else 2
+            8 if unit >= 256 else 2
         )
+        # In rotate mode anchor the first K slice to its probed domain.
+        # Paired stripes stay opposite but can swap domains together over K.
+        home = q[:, :1] if LAYOUT_KIND[shape] == "rotate" else q
         half = (
-            (col // stripe) ^ (q >> 2) ^ (q >> 5) ^ torch.as_tensor(phases)[q >> 6]
+            (col // stripe)
+            ^ (home >> 2)
+            ^ (home >> 5)
+            ^ torch.as_tensor(phases)[home >> 6]
         ) & 1
+        if LAYOUT_KIND[shape] == "k4":
+            q = transpose_k4(q)
         idx = (2 * q + half).flatten()
     if idx.unique().numel() != idx.numel() or idx.max() >= storage.numel() // GRAN:
         raise ValueError("invalid IOD placement")
@@ -163,7 +207,16 @@ def place(shuffled, unit=None, *, stripe=0, page_offset=0):
             n // width, width // 16, k // unit, unit * 16
         )
         storage.view(-1, GRAN)[idx] = panels.transpose(1, 2).reshape(-1, GRAN)
-        return PlacedWeight(storage, (n, k), mask, unit, high, stripe=stripe)
+        return PlacedWeight(
+            storage,
+            (n, k),
+            mask,
+            unit,
+            high,
+            stripe=stripe,
+            k4=LAYOUT_KIND[shape] == "k4",
+            rotate=LAYOUT_KIND[shape] == "rotate",
+        )
 
 
 def coords(cid, count, width, group, rotation, select, run=1):

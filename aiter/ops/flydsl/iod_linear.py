@@ -13,6 +13,7 @@ import torch
 from .iod_gemm import (
     BLOCK_LAYOUTS,
     GRAN,
+    LAYOUT_KIND,
     PAGE,
     PlacedWeight,
     probe_layout,
@@ -123,7 +124,16 @@ def iod_linear(
     n, k = weight.shape
     unit, stripe = BLOCK_LAYOUTS[n, k]
     storage = weight.view(torch.uint8).as_strided((storage_size(n, k, stripe),), (1,))
-    placed = PlacedWeight(storage, (n, k), low, unit, high, stripe=stripe)
+    placed = PlacedWeight(
+        storage,
+        (n, k),
+        low,
+        unit,
+        high,
+        stripe=stripe,
+        k4=LAYOUT_KIND[n, k] == "k4",
+        rotate=LAYOUT_KIND[n, k] == "rotate",
+    )
     out = x.new_empty((x.shape[0], n), dtype=torch.bfloat16)
     if x.shape[0]:
         run_bmm_a8w8_mxfp8_32_gfx1250(

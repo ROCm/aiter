@@ -571,12 +571,12 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
     Without ``kernel_name``, a prefill-sized M runs the compute-bound kernel
     (``pick_bmm_mx32_compute_kernel_name``), fused quant included.
     """
-    from .iod_gemm import BLOCK_LAYOUTS, PlacedWeight
+    from .iod_gemm import PlacedWeight
 
     placed = WQ if isinstance(WQ, PlacedWeight) else None
     if placed is not None:
         n, k = placed.shape
-        if BLOCK_LAYOUTS.get((n, k)) != (placed.unit, placed.stripe):
+        if not placed.matches_layout():
             raise ValueError("incompatible 32x32 IOD weight layout")
         if not w_scale_32x32 or y_scale_out is not None:
             raise ValueError("IOD BMM requires 32x32 block scales and unfused output")
@@ -693,6 +693,11 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
                 or (placed.unit == 256 and tile_k == 256 and tile_n in (64, 128, 256))
                 or (placed.unit == 256 and tile_k in (512, 1024) and tile_n in (32, 64))
                 or (placed.unit == 256 and tile_k == 512 and tile_n == 128)
+                or (
+                    placed.unit in (512, 1024)
+                    and tile_k in (512, 1024)
+                    and tile_n in (32, 64)
+                )
             )
         ):
             raise ValueError(f"incompatible IOD BMM tile: {name!r}")
@@ -706,6 +711,8 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
             placed.high,
             placed.fast,
             placed.stripe,
+            placed.k4,
+            placed.rotate,
         )
         if placed.order > 1:
             rows = (m + tile_m * cm - 1) // (tile_m * cm)

@@ -234,8 +234,6 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     iod = ()
     if isinstance(WQ, PlacedWeight):
         n, k = WQ.shape
-        from .iod_gemm import BLOCK_LAYOUTS
-
         pair = compute_kernel_k_pair(num_buffers, tile_n, tile_m) == 2
         paired = (
             pair
@@ -253,7 +251,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             or not w_scale_32x32
             or scale_block != 32
             or batch != 1
-            or BLOCK_LAYOUTS.get((n, k)) != (WQ.unit, WQ.stripe)
+            or not WQ.matches_layout()
             or (split_k != 1 and not split_panel)
             or tile_k != 128
             or not (paired or (tile_n == 256 and WQ.unit == 128))
@@ -277,7 +275,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
                     (XQ.shape[0] + tile_m - 1) // tile_m + cluster_m - 1
                 ) // cluster_m
                 run = WQ.order if WQ.order > 0 and rows % WQ.order == 0 else 1
-                iod += (WQ.unit, WQ.high, WQ.stripe, rows, run)
+                iod += (WQ.unit, WQ.high, WQ.stripe, rows, run, WQ.k4, WQ.rotate)
                 # A single M cluster spans the grid; launch the two unmatched
                 # N clusters before the six complete octets of the 3x2 grid.
                 if (

@@ -179,6 +179,8 @@ def launch_gemm_a8w8_256x256(
     iod_stripe: Constexpr[int] = 0,
     iod_rows: Constexpr[int] = 0,
     iod_run: Constexpr[int] = 1,
+    iod_k4: Constexpr[bool] = False,
+    iod_rotate: Constexpr[bool] = False,
     iod_tail_first: Constexpr[bool] = False,
 ):
     """A launch clusters ``i32_cm`` rows, the cluster_m that fits M, so no ``.cluster_dims`` is
@@ -687,13 +689,20 @@ def launch_gemm_a8w8_256x256(
         if const_expr(iod_unit):
             col = fx.Int32(blk_n_ld)
             domain = (col // iod_stripe) & 1
-            b_off0 = fx.Int64(iod.extra_q(col, iod_k, iod_unit, iod_stripe)) * 32768
+            q_base = iod.extra_q(col, iod_k, iod_unit, iod_stripe)
+            if const_expr(iod_k4):
+                q_base = iod.transpose_k4(q_base)
+            b_off0 = fx.Int64(q_base) * 32768
+            if const_expr(iod_rotate):
+                b_off0 = b_off0 + fx.Int64(
+                    iod.half_offset(q_base, domain, fx.Int64(phases))
+                )
             if const_expr(iod_unit == 256):
                 # A 512-column panel starts at a page boundary. Each K pair
                 # advances eight granule pairs; q[2] is fixed by the column.
                 b_off0 = b_off0 + (k_elem0 // 256) * iod.PITCH
                 panel_bits = fx.Int32(phases) >> (fx.Int32(b_off0) >> 21)
-                panel_bits = panel_bits ^ (fx.Int32(0) - (domain ^ ((col >> 8) & 1)))
+                panel_bits = panel_bits ^ (fx.Int32(0) - (domain ^ ((q_base >> 2) & 1)))
             if const_expr(iod_k == 6144 and persistent_n_tiles == 1):
                 # A 256x6144 panel occupies exactly three 1 MiB half-pages.
                 # Extract both page phases once, including the 63/64 crossing.
@@ -808,6 +817,8 @@ def launch_gemm_a8w8_256x256(
                 if const_expr(iod_unit):
                     shape, lds_stride = (STAGE_B // iod.GRAN, iod.GRAN), iod.GRAN
                     stride, bound = fx.Int32(32768), None
+                    if const_expr(iod_k4):
+                        stride = fx.Int32(iod.PITCH)
                     if const_expr(iod_unit == 128 and tile_n == 128):
                         # Two K panels from the same half of a 256-column group.
                         stride = fx.Int32(65536)
@@ -904,9 +915,14 @@ def launch_gemm_a8w8_256x256(
                 panel_wave = (wave >= 2) if const_expr(SB_PANEL) else (wave == 2)
                 slot = panel_wave.select(sa_panel % SA_RING, fx.Int32(slot))
                 tile_delta = panel_wave.select(sa_panel * SA_PANEL_WIDTH, tile_delta)
-            if const_expr(iod_unit == 256):
+            if const_expr(iod_unit == 256 and not iod_rotate):
                 delta = fx.Int32(tile_delta)
                 bit = (panel_bits >> (delta >> 21)) ^ (delta >> 20)
+                if const_expr(iod_k4):
+                    low = (delta & (3 << 18)) & (wave == 1).select(
+                        fx.Int32(-1), fx.Int32(0)
+                    )
+                    delta = delta - low + (low >> 3)
                 tile_delta = delta + (
                     (bit << 14) & (wave == 1).select(fx.Int32(16384), fx.Int32(0))
                 )
@@ -916,7 +932,7 @@ def launch_gemm_a8w8_256x256(
                 tile_delta = delta + (
                     (bit << 14) & (wave == 1).select(fx.Int32(16384), fx.Int32(0))
                 )
-            elif const_expr(iod_width):
+            elif const_expr(iod_width and not iod_rotate):
                 q = (fx.Int32(b_off0) + fx.Int32(tile_delta)) >> 15
                 if const_expr(iod_unit and iod_k == 1280):
                     # 40 MiB spans just 20 pages. Fold the IOD domain into
