@@ -643,6 +643,155 @@ __global__ void __launch_bounds__(512, 1)
     }
 }
 
+// fp16 / bf16 inputs and an fp32 result: the all-reduce of the inputs upcast to
+// fp32, without the upcast. Each element is the fp32 sum of its inputs in rank
+// order 0..ngpus-1, the order of the fp32 kernels above, so the result is bit
+// for bit the fp32 all-reduce of the upcast tensor. A thread reads kUpcastPack
+// inputs (8B) of each rank per step and writes their sums (16B); size counts
+// these packs.
+constexpr int kUpcastPack = 4;
+using UpcastSums          = opus::vector_t<opus::fp32_t, kUpcastPack>;
+
+template <typename T, int ngpus>
+__global__ void __launch_bounds__(512, 1)
+    cross_device_reduce_1stage_upcast(RankData* _input_dp,
+                                      RankSignals sg,
+                                      Signal* self_sg,
+                                      opus::fp32_t* __restrict__ result,
+                                      int rank,
+                                      int size)
+{
+    using P = typename opus::vector_t<T, kUpcastPack>;
+    auto dp = *_input_dp;
+    start_sync<ngpus>(sg, self_sg, rank);
+    for(int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < size; idx += gridDim.x * blockDim.x)
+    {
+        P v[ngpus];
+#pragma unroll
+        for(int i = 0; i < ngpus; i++)
+            v[i] = ((const P*)dp.ptrs[i])[idx];
+        UpcastSums acc;
+#pragma unroll
+        for(int j = 0; j < kUpcastPack; j++)
+            acc[j] = upcast_s(v[0][j]);
+#pragma unroll
+        for(int i = 1; i < ngpus; i++)
+        {
+#pragma unroll
+            for(int j = 0; j < kUpcastPack; j++)
+                acc[j] += upcast_s(v[i][j]);
+        }
+        ((UpcastSums*)result)[idx] = acc;
+    }
+    end_sync<ngpus, true>(sg, self_sg, rank);
+}
+
+// Stage 2 of cross_device_reduce_2stage_upcast hands every pack of sums, at its
+// pack index in the message, to an epilogue; this one stores them. begin() runs
+// once per thread, between the two stages.
+struct UpcastStore
+{
+    opus::fp32_t* __restrict__ result;
+    DINLINE void begin() const {}
+    DINLINE void operator()(int idx, const UpcastSums& sums) const
+    {
+        reinterpret_cast<UpcastSums*>(result)[idx] = sums;
+    }
+};
+
+// The 2-stage form (see cross_device_reduce_1stage_upcast): stage 1 sums this
+// rank's part of the packs into its tmp buffer in fp32, stage 2 gathers every
+// rank's part through the epilogue. size must be a multiple of ngpus (equal
+// parts); has_tail when a part is not a multiple of THREAD_NUM / ngpus.
+template <typename T, int ngpus, bool has_tail, typename Epilogue>
+__global__ void __launch_bounds__(512, 1)
+    cross_device_reduce_2stage_upcast(RankData* _input_dp,
+                                      RankSignals sg,
+                                      Signal* self_sg,
+                                      Epilogue epilogue,
+                                      int rank,
+                                      int size)
+{
+    using P                = typename opus::vector_t<T, kUpcastPack>;
+    constexpr int tnum_gpu = THREAD_NUM / ngpus;
+    int warp_id            = threadIdx.x / tnum_gpu;
+    int lane_id            = threadIdx.x % tnum_gpu;
+    int tid                = blockIdx.x * tnum_gpu + lane_id;
+    int stride             = gridDim.x * tnum_gpu;
+    int part               = size / ngpus;
+    int start              = rank * part;
+    int end                = start + part;
+    __shared__ P tmp_smem[THREAD_NUM];
+    const P* ptrs[ngpus];
+    UpcastSums* tmps[ngpus];
+#pragma unroll
+    for(int i = 0; i < ngpus; i++)
+    {
+        int target = (rank + i) % ngpus;
+        ptrs[i]    = (const P*)_input_dp->ptrs[i];
+        tmps[i]    = get_tmp_buf<UpcastSums>(sg.signals[target]);
+    }
+    auto tmp_out = tmps[0];
+    start_sync<ngpus>(sg, self_sg, rank);
+    // stage 1: reduce scatter, rank order 0..ngpus-1
+    int loop_end = end;
+    if constexpr(has_tail)
+    {
+        loop_end -= (end - start) % tnum_gpu;
+    }
+    int idx = start + tid;
+    for(; idx < loop_end; idx += stride)
+    {
+        tmp_smem[threadIdx.x] = ptrs[warp_id][idx];
+        __syncthreads();
+        if(warp_id == 0)
+        {
+            UpcastSums acc;
+            P v0 = tmp_smem[threadIdx.x];
+#pragma unroll
+            for(int j = 0; j < kUpcastPack; ++j)
+                acc[j] = upcast_s(v0[j]);
+#pragma unroll
+            for(int i = 1; i < ngpus; ++i)
+            {
+                P vi = tmp_smem[i * tnum_gpu + threadIdx.x];
+#pragma unroll
+                for(int j = 0; j < kUpcastPack; ++j)
+                    acc[j] += upcast_s(vi[j]);
+            }
+            tmp_out[idx - start] = acc;
+        }
+        __syncthreads();
+    }
+    if constexpr(has_tail)
+    {
+        // the remaining packs, by their owner threads without shared memory
+        if(warp_id == 0 && idx < end)
+        {
+            UpcastSums acc;
+            P v0 = ptrs[0][idx];
+#pragma unroll
+            for(int j = 0; j < kUpcastPack; ++j)
+                acc[j] = upcast_s(v0[j]);
+#pragma unroll
+            for(int i = 1; i < ngpus; ++i)
+            {
+                P vi = ptrs[i][idx];
+#pragma unroll
+                for(int j = 0; j < kUpcastPack; ++j)
+                    acc[j] += upcast_s(vi[j]);
+            }
+            tmp_out[idx - start] = acc;
+        }
+    }
+    end_sync<ngpus>(sg, self_sg, rank);
+    epilogue.begin();
+
+    // stage 2: allgather, with the tid of stage 1 (see cross_device_reduce_2stage)
+    for(int idx = tid; idx < part; idx += stride)
+        epilogue((warp_id + rank) % ngpus * part + idx, tmps[warp_id][idx]);
+}
+
 // HAS_RESIDUAL: see cross_device_reduce_2stage_naive; the reducing rank adds it
 // before sending.
 template <typename T, int ngpus, bool is_broadcast_reg_outptr = false, bool HAS_RESIDUAL = false>
@@ -5932,6 +6081,90 @@ class CustomAllreduce
     }
 #undef REDUCE_CASE
 #undef KL
+}
+
+// cross_device_reduce_2stage_upcast on numel elements of input (registered, or
+// the copy-in pool), its stage 2 through epilogue. numel must be a multiple of
+// kUpcastPack * world_size_.
+template <typename T, typename Epilogue>
+void launch_2stage_upcast(hipStream_t stream, T* input, int numel, const Epilogue& epilogue)
+{
+    const int size       = numel / kUpcastPack;
+    const int tnum_gpu   = THREAD_NUM / world_size_;
+    const int part       = size / world_size_;
+    const int blocks     = std::min(kMaxBlocks, (part + tnum_gpu - 1) / tnum_gpu);
+    const bool tail      = part % tnum_gpu != 0;
+    RankData* input_ptrs = get_buffer_RD(stream, input);
+#define KL_2STAGE_UPCAST(ngpus)                                                              \
+    case ngpus:                                                                              \
+        if(tail)                                                                             \
+            cross_device_reduce_2stage_upcast<T, ngpus, true, Epilogue>                      \
+                <<<blocks, THREAD_NUM, 0, stream>>>(                                         \
+                    input_ptrs, sg_, self_sg_, epilogue, rank_, size);                       \
+        else                                                                                 \
+            cross_device_reduce_2stage_upcast<T, ngpus, false, Epilogue>                     \
+                <<<blocks, THREAD_NUM, 0, stream>>>(                                         \
+                    input_ptrs, sg_, self_sg_, epilogue, rank_, size);                       \
+        break;
+    switch(world_size_)
+    {
+        KL_2STAGE_UPCAST(2)
+        KL_2STAGE_UPCAST(4)
+        KL_2STAGE_UPCAST(8)
+    default:
+        throw std::runtime_error("the 2-stage upcast all-reduce supports 2, 4 or 8 ranks, not " +
+                                 std::to_string(world_size_));
+    }
+#undef KL_2STAGE_UPCAST
+}
+
+// Throws unless the upcast kernels take numel elements: whole packs, on 2, 4
+// or 8 ranks, fully connected beyond 2. The ops call it before they copy the
+// input into the pool.
+void check_upcast(int64_t numel) const
+{
+    if(numel % kUpcastPack != 0)
+        throw std::runtime_error("all-reduce into fp32: numel must be a multiple of " +
+                                 std::to_string(kUpcastPack));
+    if(world_size_ != 2 && world_size_ != 4 && world_size_ != 8)
+        throw std::runtime_error("all-reduce into fp32 supports 2, 4 or 8 ranks, not " +
+                                 std::to_string(world_size_));
+    if(world_size_ != 2 && !full_nvlink_)
+        throw std::runtime_error("all-reduce into fp32 requires fully connected peers");
+}
+
+// The fp32 all-reduce of the fp16 / bf16 input upcast, into output, in one
+// launch: bit for bit allreduce<fp32_t> of the upcast input. The 1-stage or
+// 2-stage upcast kernel, as select_ar_stage picks for the fp32 bytes; the
+// 2-stage one also needs equal parts per rank, else the 1-stage one runs.
+// numel as check_upcast takes it; input is registered, or the copy-in pool.
+template <typename T>
+void allreduce_upcast(hipStream_t stream, T* input, opus::fp32_t* output, int numel)
+{
+    static_assert(sizeof(T) == 2, "the inputs are fp16 or bf16");
+    check_upcast(numel);
+    bool call_1stage, call_2stage;
+    select_ar_stage((size_t)numel * sizeof(opus::fp32_t), call_1stage, call_2stage);
+    const int size = numel / kUpcastPack;
+    if(call_2stage && size % world_size_ == 0)
+    {
+        launch_2stage_upcast<T>(stream, input, numel, UpcastStore{output});
+        return;
+    }
+    RankData* input_ptrs = get_buffer_RD(stream, input);
+    const int blocks     = std::min(kMaxBlocks, (size + THREAD_NUM - 1) / THREAD_NUM);
+#define KL_1STAGE_UPCAST(ngpus)                                                               \
+    case ngpus:                                                                               \
+        cross_device_reduce_1stage_upcast<T, ngpus><<<blocks, THREAD_NUM, 0, stream>>>(       \
+            input_ptrs, sg_, self_sg_, output, rank_, size);                                  \
+        break;
+    switch(world_size_)
+    {
+        KL_1STAGE_UPCAST(2)
+        KL_1STAGE_UPCAST(4)
+        KL_1STAGE_UPCAST(8)
+    }
+#undef KL_1STAGE_UPCAST
 }
 
 // allreduce plus a residual that is identical on every rank. Same 1-/2-stage
