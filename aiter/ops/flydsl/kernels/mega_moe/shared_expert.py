@@ -107,6 +107,11 @@ _TILE_SMALL = (32, 64, 128)
 _TILE_LARGE = (64, 128, 256)
 _TILE_LARGE_FROM = 128
 SHARED_TILES = (_TILE_SMALL, _TILE_LARGE)
+# GEMM1 K splits the tiles run (a split-K N dense gate_up GEMM: p0 + p1 + ... over its N K-contiguous slices): the
+# splits of V4.1-Flash's 40 128-K steps the dense kernels take (decsk: 2, 4 or 5), each for a model_dim whose 128-K
+# steps it divides (shared_ksplits). A partial sum accumulated from +0 is never -0, so the split-K workspace's
+# ((0 + p0) + p1) + ... has the same bits.
+SHARED_KSPLITS = (1, 2, 4, 5)
 
 
 def default_shared_tile(rows):
@@ -114,30 +119,36 @@ def default_shared_tile(rows):
     return _TILE_LARGE if rows >= _TILE_LARGE_FROM else _TILE_SMALL
 
 
-def shared_variants(bucket, mtpr, model_dim):
+def shared_variants(bucket, mtpr, model_dim, inter_dim):
     """(GEMM1 K split, tile) of the shared_in kernels a small-input token bucket may launch, for the AOT preload:
-    the tiles of its rows (those nearest_token_bucket maps to it, at most ``mtpr``), each with every split of
-    ``model_dim`` (shared_ksplits; the dense tuned table, which picks the split per row count, is not read at
-    prebuild time).
+    for each of its rows (those nearest_token_bucket maps to it, at most ``mtpr``) its tile with the split
+    dense_gate_up_ksplit reads off the dense tuned table for that row count; each tile with every split of
+    ``model_dim`` (shared_ksplits) where the table cannot be read (no chip to look it up for).
     """
-    tiles = {
-        default_shared_tile(rows)
-        for rows in range(1, mtpr + 1)
-        if nearest_token_bucket(rows, FUSED_TOKEN_BUCKETS) == bucket
-    }
-    return sorted(
-        (split, tile) for split in shared_ksplits(model_dim) for tile in tiles
-    )
+    rows = [
+        r
+        for r in range(1, mtpr + 1)
+        if nearest_token_bucket(r, FUSED_TOKEN_BUCKETS) == bucket
+    ]
+    try:
+        pairs = {
+            (dense_gate_up_ksplit(r, model_dim, inter_dim), default_shared_tile(r))
+            for r in rows
+        }
+    except (
+        RuntimeError
+    ):  # the chip info (gfx, CU count) the table is keyed by cannot be read
+        tiles = {default_shared_tile(r) for r in rows}
+        return sorted(
+            (split, tile) for split in shared_ksplits(model_dim) for tile in tiles
+        )
+    return sorted(pairs)
 
 
 # Dense group-32 MXFP8 kernel families whose split-K <N> kernels add N partial sums of K-contiguous slices, each
 # accumulated from zero over its 128-K steps in ascending K with the 16x16x128 scaled MFMA (unsplit: N = 1): the
 # order the tiles reproduce. op_tests/test_mega_moe_shared_expert.py checks the tiles bit for bit against the dense
 # launches over the V4.1-Flash tuned rows. Another family or split syntax is not assumed to match (0).
-# The K splits GEMM1's tiles run (the tuned kernels' 2 and 4, and the decode split-K GEMM's 5), each for a model_dim
-# whose 128-K steps it divides (shared_ksplits): a partial sum accumulated from +0 is never -0, so ``0 + p0`` (the
-# split-K workspace's order) and ``p0`` (the K-wave and decode split-K kernels') have the same bits.
-SHARED_KSPLITS = (1, 2, 4, 5)
 _SPLIT_K_NAME = re.compile(r"^flydsl_(?:mxpsh|bmm_mxfp8_mfma)_.*?_sk(\d+)(?:_|$)")
 _REPORTED_NAMES = set()
 

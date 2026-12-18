@@ -171,15 +171,21 @@ def test_dense_split_follows_the_tuned_table(monkeypatch, gate_up, expected):
     )
 
 
+def _no_chip(*args):
+    raise RuntimeError("no gfx arch")
+
+
 @pytest.mark.parametrize("model_dim, splits", [(5120, (1, 2, 4, 5)), (7168, (1, 2, 4))])
 def test_ksplits_divide_the_k_steps(monkeypatch, model_dim, splits):
-    """The tiles run a K split whose slices are whole 128-K steps (V4-Pro's 56 take no 5); the preload builds those."""
+    """The tiles run a K split whose slices are whole 128-K steps (V4-Pro's 56 take no 5); the preload builds those
+    where the dense tuned table cannot be read."""
     assert shared_expert.shared_ksplits(model_dim) == splits
     for dense in (*shared_expert.SHARED_KSPLITS, 3):
         monkeypatch.setattr(shared_expert, "dense_kernel_ksplit", lambda *a, d=dense: d)
         expected = dense if dense in splits else 1
         assert shared_expert.dense_gate_up_ksplit(48, model_dim, INTER_DIM) == expected
-    variants = shared_expert.shared_variants(64, 512, model_dim)
+    monkeypatch.setattr(shared_expert, "dense_gate_up_ksplit", _no_chip)
+    variants = shared_expert.shared_variants(64, 512, model_dim, INTER_DIM)
     assert {split for split, _ in variants} == set(splits)
 
 
@@ -203,7 +209,9 @@ def test_ksplits_divide_the_k_steps(monkeypatch, model_dim, splits):
         ("flydsl_mxfp8_kw_96x96_kw2_d2_F8_F8_B16", 2),
         ("flydsl_mxfp8_kw_48x96_kw4_d3_F8_F8_F32", 0),  # not a K-wave name
         # The decode split-K kernel: its workgroups' slices, summed in split order; 8 splits the tiles do not run.
+        ("flydsl_mxfp8_decsk_t32x128x128_w1x4_sk4_bd2", 4),
         ("flydsl_mxfp8_decsk_t64x128x128_w1x4_sk4_bd2", 4),
+        ("flydsl_mxfp8_decsk_t64x128x128_w1x4_sk2_bd2", 2),
         ("flydsl_mxfp8_decsk_t80x128x128_w1x4_sk2_bd2", 2),
         ("flydsl_mxfp8_decsk_t48x192x128_w1x4_sk5_bd2", 5),
         ("flydsl_mxfp8_decsk_t48x192x128_w1x4_sk8_bd2", 0),
@@ -282,10 +290,12 @@ def test_tiles_fit_two_workgroups_a_cu():
     assert max(DispatchSlot) == DispatchSlot.SEND_CNT == DispatchSlot.SH_ACT_SCALE + 1
 
 
-def test_preloaded_variants_cover_the_calls():
+def test_preloaded_variants_cover_the_calls(monkeypatch):
+    # No chip to read the dense tuned table for (as on a CPU-only host): every split of every tile.
+    monkeypatch.setattr(shared_expert, "dense_gate_up_ksplit", _no_chip)
     seen = set()
     for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= 512):
-        variants = shared_expert.shared_variants(bucket, 512, MODEL_DIM)
+        variants = shared_expert.shared_variants(bucket, 512, MODEL_DIM, INTER_DIM)
         for rows in range(1, 513):
             if nearest_token_bucket(rows, FUSED_TOKEN_BUCKETS) == bucket:
                 tile = shared_expert.default_shared_tile(rows)
@@ -298,6 +308,25 @@ def test_preloaded_variants_cover_the_calls():
         for s in shared_expert.SHARED_KSPLITS
         for t in ((32, 64, 128), (64, 128, 256))
     }
+
+
+def test_preloaded_variants_follow_the_tuned_table(monkeypatch):
+    """With the dense tuned table readable, a bucket preloads the (split, tile) its rows take (1: the rows whose
+    dense kernel the tiles do not reproduce run them unsplit)."""
+    table = {
+        rows: (4 if rows <= 80 else 5 if rows <= 160 else 1) for rows in range(1, 513)
+    }
+    monkeypatch.setattr(
+        shared_expert, "dense_gate_up_ksplit", lambda rows, *a: table[rows]
+    )
+    for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= 512):
+        want = {
+            (table[rows], shared_expert.default_shared_tile(rows))
+            for rows in range(1, 513)
+            if nearest_token_bucket(rows, FUSED_TOKEN_BUCKETS) == bucket
+        }
+        variants = shared_expert.shared_variants(bucket, 512, MODEL_DIM, INTER_DIM)
+        assert set(variants) == want, bucket
 
 
 def _configs(mtpr, world, epr, model_dim=MODEL_DIM, inter_dim=INTER_DIM, topk=6):
