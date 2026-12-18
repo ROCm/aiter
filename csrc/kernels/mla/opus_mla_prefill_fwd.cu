@@ -20,6 +20,8 @@
 #include "opus/gfx950/mla_v41_prefill_a8w8_16mx1_16nx4.hpp"
 #include "opus/gfx950/mla_v4_prefill_a16w16_16mx1_16nx4.hpp"
 #include "opus/gfx950/mla_v4_prefill_a8w8_16mx1_16nx4.hpp"
+#include "opus/gfx950/mla_v4_prefill_a8w8_vllm_16mx1_16nx4.hpp"
+#include "opus/mla_prefill_split_mxfp8_reduce.h"
 
 #include <cstddef>
 
@@ -317,6 +319,90 @@ opus_mla_v4_prefill_a8w8_kargs(aiter_tensor_t* q_nope,
     return kargs;
 }
 
+// ---- MLA v4 direct vLLM 584 B fp8_ds_mla arguments ------------------------------------------
+
+static constexpr int kVllmTokenBytes = 584; // accounting width; the intra-block token stride is 576
+
+// A vLLM paged cache [num_blocks, block_size, 584] uint8: validation and the block geometry the kernels address.
+static void opus_mla_v4_vllm_cache_check(const char* name, const aiter_tensor_t* kv, int* block_size, int* block_shift, int* block_stride_bytes)
+{
+    AITER_CHECK(kv->dim() == 3 && kv->dtype() == AITER_DTYPE_u8 && kv->size(2) == kVllmTokenBytes,
+                name,
+                " must be a 3-D uint8 [num_blocks, block_size, 584]");
+    const int64_t bs = kv->size(1);
+    AITER_CHECK(bs > 0 && (bs & (bs - 1)) == 0, name, " block_size must be a power of 2, got ", bs);
+    AITER_CHECK(kv->stride(2) == 1 && kv->stride(1) == kVllmTokenBytes,
+                name,
+                " must be contiguous along [block_size, 584]");
+    const int64_t stride_bytes = kv->stride(0);
+    AITER_CHECK(stride_bytes >= bs * kVllmTokenBytes && stride_bytes % 16 == 0 && stride_bytes <= INT32_MAX,
+                name,
+                " block stride must be >= block_size * 584, a multiple of 16 B and < 2 GiB");
+    AITER_CHECK(reinterpret_cast<uintptr_t>(kv->data_ptr()) % 16 == 0, name, " base must be 16-byte aligned");
+    *block_size         = static_cast<int>(bs);
+    *block_shift        = __builtin_ctzll(static_cast<unsigned long long>(bs));
+    *block_stride_bytes = static_cast<int>(stride_bytes);
+}
+
+// The direct-vLLM kernels' validation and arguments (`kargs.N` 0: nothing to run).
+static opus_mla_v4_prefill_vllm_kargs opus_mla_v4_prefill_vllm_kargs_of(aiter_tensor_t* q,
+                                                                        aiter_tensor_t* unified_kv,
+                                                                        aiter_tensor_t* kv_indices_prefix,
+                                                                        aiter_tensor_t* kv_indptr_prefix,
+                                                                        aiter_tensor_t* kv,
+                                                                        aiter_tensor_t* kv_indices_extend,
+                                                                        aiter_tensor_t* kv_indptr_extend,
+                                                                        aiter_tensor_t* attn_sink,
+                                                                        aiter_tensor_t* out,
+                                                                        float softmax_scale)
+{
+    AITER_CHECK(q->dim() == 3 && q->dtype() == AITER_DTYPE_bf16 && q->size(2) == 512,
+                "q must be a 3-D bf16 [N, H, 512]");
+    AITER_CHECK(!out || (out->dim() == 3 && out->dtype() == AITER_DTYPE_bf16 && out->size(2) == 512 &&
+                         out->size(0) == q->size(0) && out->size(1) == q->size(1)),
+                "out must be a bf16 [N, H, 512]");
+    AITER_CHECK(q->stride(2) == 1 && q->stride(1) >= 512 && q->stride(1) % 8 == 0 && q->stride(0) <= INT32_MAX &&
+                    reinterpret_cast<uintptr_t>(q->data_ptr()) % 16 == 0,
+                "q must be contiguous along the head dim with 16-byte aligned rows");
+    AITER_CHECK(!out || (out->stride(2) == 1 && out->stride(1) >= 512 && out->stride(0) <= INT32_MAX),
+                "out must be contiguous along the head dim");
+    for(const aiter_tensor_t* t : {kv_indptr_prefix, kv_indices_prefix, kv_indptr_extend, kv_indices_extend})
+        AITER_CHECK(t->dtype() == AITER_DTYPE_i32 && t->is_contiguous(), "kv_indptr/kv_indices must be contiguous int32");
+
+    const int N = static_cast<int>(q->size(0));
+    const int H = static_cast<int>(q->size(1));
+    AITER_CHECK(kv_indptr_prefix->size(0) == N + 1 && kv_indptr_extend->size(0) == N + 1,
+                "kv_indptr length must be N+1");
+    if(attn_sink)
+        AITER_CHECK(attn_sink->dim() == 1 && attn_sink->size(0) == H && attn_sink->dtype() == AITER_DTYPE_fp32 &&
+                        attn_sink->is_contiguous(),
+                    "attn_sink must be a contiguous fp32 [H]");
+
+    opus_mla_v4_prefill_vllm_kargs kargs{};
+    kargs.N = N;
+    kargs.H = H;
+    if(N == 0)
+        return kargs;
+    opus_mla_v4_vllm_cache_check("unified_kv", unified_kv, &kargs.prefix_block_size, &kargs.prefix_block_shift, &kargs.prefix_block_stride_bytes);
+    opus_mla_v4_vllm_cache_check("kv", kv, &kargs.extend_block_size, &kargs.extend_block_shift, &kargs.extend_block_stride_bytes);
+
+    kargs.q_ptr             = q->data_ptr();
+    kargs.unified_kv_ptr    = unified_kv->data_ptr();
+    kargs.kv_ptr            = kv->data_ptr();
+    kargs.attn_sink_ptr     = attn_sink ? attn_sink->data_ptr() : nullptr;
+    kargs.out_ptr           = out ? out->data_ptr() : nullptr;
+    kargs.kv_indptr_prefix  = reinterpret_cast<const int*>(kv_indptr_prefix->data_ptr());
+    kargs.kv_indices_prefix = reinterpret_cast<const int*>(kv_indices_prefix->data_ptr());
+    kargs.kv_indptr_extend  = reinterpret_cast<const int*>(kv_indptr_extend->data_ptr());
+    kargs.kv_indices_extend = reinterpret_cast<const int*>(kv_indices_extend->data_ptr());
+    kargs.stride_q_n        = static_cast<int>(q->stride(0));
+    kargs.stride_q_h        = static_cast<int>(q->stride(1));
+    kargs.stride_o_n        = out ? static_cast<int>(out->stride(0)) : 0;
+    kargs.stride_o_h        = out ? static_cast<int>(out->stride(1)) : 0;
+    kargs.softmax_scale     = softmax_scale;
+    return kargs;
+}
+
 // ---- MLA v4.1 arguments -------------------------------------------------------------------
 
 static constexpr int kV41DHead     = 512;
@@ -485,8 +571,13 @@ using V4A16W16Traits16mx1 =
 template <bool SPLIT = false>
 using V4A8W8Traits16mx1 =
     opus_mla_v4_prefill_a8w8_16mx1_16nx4_traits<16, 64, 4, fp8_t, bf16_t, bf16_t, SPLIT>;
+
+template <bool SPLIT = false, bool MXFP8_OUT = false>
+using V4A8W8VllmTraits16mx1 =
+    opus_mla_v4_prefill_a8w8_vllm_16mx1_16nx4_traits<16, 64, 4, fp8_t, bf16_t, bf16_t, SPLIT, MXFP8_OUT>;
 constexpr const char* kV4A16W16Co32mx4 = "mla_opus/opus_mla_v4_prefill_a16w16_32mx4_32nx1.co";
 constexpr const char* kV4A8W8Co32mx4   = "mla_opus/opus_mla_v4_prefill_a8w8_32mx4_32nx1.co";
+constexpr const char* kV4A8W8VllmCo32mx4 = "mla_opus/opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1.co";
 
 // Launches `<name>_kernel` of `co`, or `<name>_split_kernel` for split-K, over grid
 // (N, H blocks, num_splits).
@@ -638,6 +729,193 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     if(num_splits > 1)
         opus_mla_prefill_split_reduce<__hip_bfloat16>(
             split, kargs.attn_sink_ptr, out, N, H, stream);
+}
+
+// Direct vLLM 584 B fp8_ds_mla caches + bf16 Q (quantized in the kernel prologue); H <= 32 JIT 16mx1, else the
+// 32mx4_32nx1 code object.
+AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
+    opus_mla_v4_prefill_a8w8_vllm_gfx950_fwd,
+    (aiter_tensor_t* q,
+     aiter_tensor_t* unified_kv,
+     aiter_tensor_t* kv_indices_prefix,
+     aiter_tensor_t* kv_indptr_prefix,
+     aiter_tensor_t* kv,
+     aiter_tensor_t* kv_indices_extend,
+     aiter_tensor_t* kv_indptr_extend,
+     aiter_tensor_t* attn_sink, // [H] fp32 (nullable)
+     aiter_tensor_t* out,
+     float softmax_scale,
+     int num_splits,
+     aiter_tensor_t* partial_o,   // [N, num_splits, H, 512] fp32 (nullable if num_splits 1)
+     aiter_tensor_t* partial_max, // [N, num_splits, H] fp32 (nullable if num_splits 1)
+     aiter_tensor_t* partial_sum, // [N, num_splits, H] fp32 (nullable if num_splits 1)
+     hipStream_t stream),
+    (q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv, kv_indices_extend, kv_indptr_extend,
+     attn_sink, out, softmax_scale, num_splits, partial_o, partial_max, partial_sum, stream))
+{
+    const opus_mla_v4_prefill_vllm_kargs kargs = opus_mla_v4_prefill_vllm_kargs_of(
+        q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv, kv_indices_extend, kv_indptr_extend,
+        attn_sink, out, softmax_scale);
+    const int N = kargs.N;
+    const int H = kargs.H;
+    const opus_mla_prefill_split_args split =
+        opus_mla_prefill_split_buffers(partial_o, partial_max, partial_sum, N, H, num_splits);
+    if(N == 0)
+        return;
+
+    HipDeviceGuard guard(q->device_id);
+
+    if(H <= 32)
+    {
+        auto launch = [&](auto traits, const auto& args) {
+            using KTraits = decltype(traits);
+            const dim3 grid(N, ceil_div(H, KTraits::Q_TILE_SIZE * KTraits::T_M), num_splits);
+            opus_mla_v4_prefill_a8w8_vllm_16mx1_16nx4_kernel<KTraits>
+                <<<grid, KTraits::BLOCK_SIZE, 0, stream>>>(args);
+        };
+        if(num_splits > 1)
+            launch(V4A8W8VllmTraits16mx1<true>{},
+                   opus_mla_prefill_split_kargs<opus_mla_v4_prefill_vllm_kargs>{kargs, split});
+        else
+            launch(V4A8W8VllmTraits16mx1<>{}, kargs);
+        HIP_CALL_LAUNCH(hipGetLastError());
+    }
+    else
+    {
+        gfx950_v4_launch_32mx4<opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1_traits<>>(
+            "opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1", kV4A8W8VllmCo32mx4, kargs, split, stream);
+    }
+    if(num_splits > 1)
+        opus_mla_prefill_split_reduce<__hip_bfloat16>(
+            split, kargs.attn_sink_ptr, out, N, H, stream);
+}
+
+// The fused inverse-RoPE + per-32 UE8M0 MXFP8 output sibling of opus_mla_v4_prefill_a8w8_vllm_gfx950_fwd: the kernels
+// write out_data [N, H * 512] e4m3 and out_scale [N, H * 16] E8M0 bytes instead of a bf16 [N, H, 512] tensor.
+// `positions` [N] (int64 / int32) and `cos_sin_cache` [P, 64] fp32 = [cos(32) | sin(32)] are both given (the trailing 64
+// columns of every head get the inverse GPT-J rotation by cos_sin_cache[positions[token]]) or both null (quantize only).
+// Split-K keeps fp32 partials; opus_mla_prefill_split_reduce_mxfp8_kernel merges them, and only then rotates and
+// quantizes -- the bf16 reducer is never pointed at an fp8 buffer.
+AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
+    opus_mla_v4_prefill_a8w8_vllm_mxfp8_gfx950_fwd,
+    (aiter_tensor_t* q,
+     aiter_tensor_t* unified_kv,
+     aiter_tensor_t* kv_indices_prefix,
+     aiter_tensor_t* kv_indptr_prefix,
+     aiter_tensor_t* kv,
+     aiter_tensor_t* kv_indices_extend,
+     aiter_tensor_t* kv_indptr_extend,
+     aiter_tensor_t* attn_sink,     // [H] fp32 (nullable)
+     aiter_tensor_t* out_data,      // [N, H * 512] e4m3
+     aiter_tensor_t* out_scale,     // [N, H * 16] uint8 (E8M0)
+     aiter_tensor_t* positions,     // [N] int64 / int32 (nullable with cos_sin_cache)
+     aiter_tensor_t* cos_sin_cache, // [P, 64] fp32 (nullable with positions)
+     float softmax_scale,
+     int num_splits,
+     aiter_tensor_t* partial_o,   // [N, num_splits, H, 512] fp32 (nullable if num_splits 1)
+     aiter_tensor_t* partial_max, // [N, num_splits, H] fp32 (nullable if num_splits 1)
+     aiter_tensor_t* partial_sum, // [N, num_splits, H] fp32 (nullable if num_splits 1)
+     hipStream_t stream),
+    (q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv, kv_indices_extend, kv_indptr_extend,
+     attn_sink, out_data, out_scale, positions, cos_sin_cache, softmax_scale, num_splits, partial_o,
+     partial_max, partial_sum, stream))
+{
+    const opus_mla_v4_prefill_vllm_kargs kargs = opus_mla_v4_prefill_vllm_kargs_of(
+        q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv, kv_indices_extend, kv_indptr_extend,
+        attn_sink, nullptr, softmax_scale);
+    const int N = kargs.N;
+    const int H = kargs.H;
+    const opus_mla_prefill_split_args split =
+        opus_mla_prefill_split_buffers(partial_o, partial_max, partial_sum, N, H, num_splits);
+    if(N == 0)
+        return;
+
+    AITER_CHECK(out_data->dtype() == AITER_DTYPE_fp8 && out_data->dim() == 2 && out_data->size(0) == N &&
+                    out_data->size(1) == static_cast<int64_t>(H) * 512 && out_data->stride(1) == 1 &&
+                    out_data->stride(0) <= INT32_MAX && out_data->stride(0) % 16 == 0 &&
+                    reinterpret_cast<uintptr_t>(out_data->data_ptr()) % 16 == 0,
+                "out_data must be an e4m3 [N, H * 512] with 16-byte aligned rows");
+    AITER_CHECK((out_scale->dtype() == AITER_DTYPE_u8 || out_scale->dtype() == AITER_DTYPE_fp8_e8m0) &&
+                    out_scale->dim() == 2 && out_scale->size(0) == N &&
+                    out_scale->size(1) == static_cast<int64_t>(H) * 16 && out_scale->stride(1) == 1 &&
+                    out_scale->stride(0) <= INT32_MAX && out_scale->stride(0) % 4 == 0 &&
+                    reinterpret_cast<uintptr_t>(out_scale->data_ptr()) % 4 == 0,
+                "out_scale must be a uint8 [N, H * 16] with 4-byte aligned rows");
+    AITER_CHECK((positions == nullptr) == (cos_sin_cache == nullptr),
+                "positions and cos_sin_cache are both given or both omitted");
+    if(cos_sin_cache)
+    {
+        AITER_CHECK(cos_sin_cache->dtype() == AITER_DTYPE_fp32 && cos_sin_cache->dim() == 2 &&
+                        cos_sin_cache->size(1) == 64 && cos_sin_cache->stride(1) == 1 &&
+                        cos_sin_cache->stride(0) % 2 == 0 && cos_sin_cache->stride(0) <= INT32_MAX &&
+                        reinterpret_cast<uintptr_t>(cos_sin_cache->data_ptr()) % 8 == 0,
+                    "cos_sin_cache must be a fp32 [P, 64] = [cos(32) | sin(32)]");
+        AITER_CHECK((positions->dtype() == AITER_DTYPE_i64 || positions->dtype() == AITER_DTYPE_i32) &&
+                        positions->dim() == 1 && positions->size(0) >= N && positions->stride(0) == 1,
+                    "positions must be a contiguous int64 / int32 [N]");
+    }
+
+    opus_mla_prefill_mxfp8_args mx{};
+    mx.out_data_ptr  = out_data->data_ptr();
+    mx.out_scale_ptr = out_scale->data_ptr();
+    mx.pos_ptr       = positions ? positions->data_ptr() : nullptr;
+    mx.cs_ptr        = cos_sin_cache ? reinterpret_cast<const float*>(cos_sin_cache->data_ptr()) : nullptr;
+    mx.stride_data_n  = static_cast<int>(out_data->stride(0));
+    mx.stride_scale_n = static_cast<int>(out_scale->stride(0));
+    mx.stride_cs_pos  = cos_sin_cache ? static_cast<int>(cos_sin_cache->stride(0)) : 0;
+    mx.pos_is_i64     = positions && positions->dtype() == AITER_DTYPE_i64 ? 1 : 0;
+
+    HipDeviceGuard guard(q->device_id);
+
+    if(H <= 32)
+    {
+        auto launch = [&](auto traits, const auto& args) {
+            using KTraits = decltype(traits);
+            const dim3 grid(N, ceil_div(H, KTraits::Q_TILE_SIZE * KTraits::T_M), num_splits);
+            opus_mla_v4_prefill_a8w8_vllm_16mx1_16nx4_kernel<KTraits>
+                <<<grid, KTraits::BLOCK_SIZE, 0, stream>>>(args);
+        };
+        if(num_splits > 1)
+            launch(V4A8W8VllmTraits16mx1<true>{},
+                   opus_mla_prefill_split_kargs<opus_mla_v4_prefill_vllm_kargs>{kargs, split});
+        else
+            launch(V4A8W8VllmTraits16mx1<false, true>{},
+                   opus_mla_prefill_mxfp8_kargs<opus_mla_v4_prefill_vllm_kargs>{kargs, mx});
+        HIP_CALL_LAUNCH(hipGetLastError());
+    }
+    else if(num_splits > 1)
+    {
+        gfx950_v4_launch_32mx4<opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1_traits<>>(
+            "opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1", kV4A8W8VllmCo32mx4, kargs, split, stream);
+    }
+    else
+    {
+        using Traits = opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1_traits<32, 32, 4, fp8_t, bf16_t, bf16_t, false, true, true>;
+        static AiterAsmKernel impl("opus_mla_v4_prefill_a8w8_vllm_32mx4_32nx1_mxfp8_kernel", kV4A8W8VllmCo32mx4);
+        opus_mla_prefill_mxfp8_kargs<opus_mla_v4_prefill_vllm_kargs> args{kargs, mx};
+        size_t arg_size = sizeof(args);
+        impl.launch_kernel({&args,
+                            &arg_size,
+                            N,
+                            ceil_div(H, Traits::Q_TILE_SIZE * Traits::T_M),
+                            1,
+                            Traits::BLOCK_SIZE,
+                            1,
+                            1,
+                            stream});
+    }
+    if(num_splits > 1)
+    {
+        auto reduce = [&](auto parts) {
+            constexpr int PARTS = decltype(parts)::value;
+            opus_mla_prefill_split_reduce_mxfp8_kernel<PARTS><<<dim3(N, H, 1), 512, 0, stream>>>(
+                split, static_cast<const float*>(kargs.attn_sink_ptr), H, mx);
+            HIP_CALL_LAUNCH(hipGetLastError());
+        };
+        [&]<int... I>(std::integer_sequence<int, I...>) {
+            ((num_splits == I + 2 && (reduce(std::integral_constant<int, I + 2>{}), true)) || ...);
+        }(std::make_integer_sequence<int, kOpusMlaPrefillMaxSplits - 1>{});
+    }
 }
 
 // ---- MLA v4.1 -----------------------------------------------------------------------------

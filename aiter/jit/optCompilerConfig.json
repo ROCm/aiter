@@ -862,13 +862,16 @@
             "f'{AITER_CSRC_DIR}/kernels/mla/opus_mla_prefill_fwd.cu'",
             "f'{AITER_CSRC_DIR}/kernels/mla/opus/gfx950/mla_v4_prefill_a16w16_16mx1_16nx4.hpp'",
             "f'{AITER_CSRC_DIR}/kernels/mla/opus/gfx950/mla_v4_prefill_a8w8_16mx1_16nx4.hpp'",
+            "f'{AITER_CSRC_DIR}/kernels/mla/opus/gfx950/mla_v4_prefill_a8w8_vllm_16mx1_16nx4.hpp'",
             "f'{AITER_CSRC_DIR}/kernels/mla/opus/gfx950/mla_v41_prefill_a8w4_16mx1_16nx4.hpp'",
             "f'{AITER_CSRC_DIR}/kernels/mla/opus/gfx950/mla_v41_prefill_a8w8_16mx1_16nx4.hpp'",
             "f'{AITER_CSRC_DIR}/kernels/mla/opus/gfx950/mla_global_load.hpp'",
             "f'{AITER_CSRC_DIR}/kernels/mla/opus/mla_prefill_kargs.h'",
             "f'{AITER_CSRC_DIR}/kernels/mla/opus/gfx950/mla_v4_prefill_traits.h'",
             "f'{AITER_CSRC_DIR}/kernels/mla/opus/gfx950/mla_v41_prefill_traits.h'",
-            "f'{AITER_CSRC_DIR}/kernels/mla/opus/mla_prefill_split.h'"
+            "f'{AITER_CSRC_DIR}/kernels/mla/opus/mla_prefill_split.h'",
+            "f'{AITER_CSRC_DIR}/kernels/mla/opus/mla_prefill_split_mxfp8_reduce.h'",
+            "f'{AITER_CSRC_DIR}/kernels/mla/opus/gfx950/mla_mxfp8_epilogue.hpp'"
         ],
         "flags_extra_cc": [],
         "flags_extra_hip": [
