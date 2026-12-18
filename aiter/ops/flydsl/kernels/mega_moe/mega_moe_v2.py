@@ -30,6 +30,7 @@ from .mega_moe_config import (
     M31_EP8_FUSED_LAYOUT,
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
+    ROUTE_STAGED,
     MegaMoEConfig,
     Stage1Config,
     build_mega_moe_bundle_plan,
@@ -49,6 +50,7 @@ from .v41_shared_expert import v41_shared_enabled
 from .weights import (
     check_bindable,
     check_forward_inputs,
+    check_post_combine_norm_inputs,
     contiguous_weights,
     m31_ep8_expert_order,
     weight_spec,
@@ -72,6 +74,10 @@ class MegaMoEV2:
 
     # forward(mask_invalid_slots=...) is accepted: combine can skip -1 top-k slots.
     supports_combine_mask = True
+    post_combine_rmsnorm = False
+    post_combine_rms_zero_centered = False
+    post_combine_add_residual = False
+    post_combine_quant_fp8 = False
 
     # fmt: off
     def __init__(self, *, rank: int, world_size: int, model_dim: int, inter_dim: int, experts: int, topk: int,
@@ -82,7 +88,9 @@ class MegaMoEV2:
         large_m_state_slots: int = 1, small_m_mtprs: tuple[int, ...] | None = None, routed: bool = False,
         combine_wire: str = "auto", device: int | None = None, post_gemm2_rmsnorm: bool = False,
         post_gemm2_rms_zero_centered: bool = False, w1_gate_up: str = "interleaved",
-        m31_full_a4w4: bool = False, m31_rank_xor: tuple[int, ...] = ()):
+        m31_full_a4w4: bool = False, m31_rank_xor: tuple[int, ...] = (),
+        post_combine_rmsnorm: bool = False, post_combine_rms_zero_centered: bool = False,
+        post_combine_add_residual: bool = False, post_combine_quant_fp8: bool = False):
     # fmt: on
         """``post_gemm2_rmsnorm``: forward() returns ``sum_k w_k * rms_norm(weight * y_k)``, each expert
         output ``y_k`` scaled by the bf16 ``post_gemm2_rms_weight`` the call passes (by ``1 + weight`` with
@@ -178,6 +186,23 @@ class MegaMoEV2:
         # takes no staged route (MegaMoEBundlePlan.fused_only).
         self.post_gemm2_rmsnorm = bool(post_gemm2_rmsnorm)
         self.post_gemm2_rms_zero_centered = bool(post_gemm2_rms_zero_centered)
+        self.post_combine_rmsnorm = bool(post_combine_rmsnorm)
+        self.post_combine_rms_zero_centered = bool(post_combine_rms_zero_centered)
+        self.post_combine_add_residual = bool(post_combine_add_residual)
+        self.post_combine_quant_fp8 = bool(post_combine_quant_fp8)
+        if not self.post_combine_rmsnorm and (
+            self.post_combine_rms_zero_centered
+            or self.post_combine_add_residual
+            or self.post_combine_quant_fp8
+        ):
+            raise ValueError(
+                "post_combine_rms_zero_centered, post_combine_add_residual and post_combine_quant_fp8 "
+                "require post_combine_rmsnorm=True"
+            )
+        if self.post_gemm2_rmsnorm and self.post_combine_rmsnorm:
+            raise ValueError("post_combine_rmsnorm cannot be combined with post_gemm2_rmsnorm")
+        if self.post_combine_rmsnorm and self.model_dim % 512 != 0:
+            raise ValueError(f"post_combine_rmsnorm requires model_dim divisible by 512, got {self.model_dim}")
         if self.post_gemm2_rmsnorm:
             if small_m_mtprs:
                 raise ValueError("post_gemm2_rmsnorm: the small-input route has no post-GEMM2 RMSNorm")
@@ -258,6 +283,17 @@ class MegaMoEV2:
             ),
             large_m=large_m and not self.large_m_dropped,
         )
+        if self.post_combine_rmsnorm and not (self._bundle_plan.small_m_mtprs or self._bundle_plan.large_m):
+            raise ValueError(
+                "post_combine_rmsnorm is fused-only and requires at least one small_m or large_m "
+                "fused route (pass routed=True or small_m_mtprs=...)"
+            )
+        self._post_combine_buffers = None
+        if self.post_combine_quant_fp8:
+            self._post_combine_buffers = (
+                torch.empty((self.mtpr, self.model_dim), dtype=torch.float8_e4m3fn, device=self.dev),
+                torch.empty((self.mtpr, self.model_dim // 32), dtype=torch.uint8, device=self.dev),
+            )
         self._active_bundle_entry = None
         self.max_recv = self.world_size * self.mtpr
         compact = not self._bundle_plan.fixed_slot_dispatch
@@ -329,6 +365,11 @@ class MegaMoEV2:
                 act=self.act,
                 situ_beta=self.situ_beta,
                 situ_linear_beta=self.situ_linear_beta,
+                post_combine_rmsnorm=self.post_combine_rmsnorm,
+                post_combine_rms_zero_centered=self.post_combine_rms_zero_centered,
+                post_combine_add_residual=self.post_combine_add_residual,
+                post_combine_quant_fp8=self.post_combine_quant_fp8,
+                post_combine_buffers=self._post_combine_buffers,
             )
         self._small_m_runtimes = []
         if self._bundle_plan.small_m_mtprs:
@@ -362,6 +403,15 @@ class MegaMoEV2:
                     device=self.dev.index,
                     m31_full_a4w4=self._m31_full_a4w4,
                     m31_rank_xor=m31_rank_xor,
+                    post_combine_rmsnorm=self.post_combine_rmsnorm,
+                    post_combine_rms_zero_centered=self.post_combine_rms_zero_centered,
+                    post_combine_add_residual=self.post_combine_add_residual,
+                    post_combine_quant_fp8=self.post_combine_quant_fp8,
+                    post_combine_buffers=(
+                        (self._post_combine_buffers[0][:m], self._post_combine_buffers[1][:m])
+                        if self._post_combine_buffers is not None
+                        else None
+                    ),
                 )
                 for m in self._bundle_plan.small_m_mtprs
             ]
@@ -383,7 +433,9 @@ class MegaMoEV2:
         """Largest max_tokens the small-input route serves (0 when not built)."""
         return self._bundle_plan.small_m_mtprs[-1] if self._small_m_runtimes else 0
 
-    def forward_small_m(self, x_bf16, wts, topk_ids, *, max_tokens, stream=None, slice_output=True):
+    def forward_small_m(self, x_bf16, wts, topk_ids, *, max_tokens, stream=None, slice_output=True,
+        post_combine_rms_weight=None, post_combine_rms_eps=1e-6, residual=None, residual_out=None,
+        out_fp8=None, out_scale=None):
         """forward() for a call the small-input route must serve; kept for existing callers.
 
         ``topk_ids`` may contain -1 (skipped, contributing zero).
@@ -395,6 +447,8 @@ class MegaMoEV2:
         return self.forward(
             x_bf16, wts, topk_ids, stream=stream, slice_output=slice_output,
             mask_invalid_slots=True, max_tokens=max_tokens,
+            post_combine_rms_weight=post_combine_rms_weight, post_combine_rms_eps=post_combine_rms_eps,
+            residual=residual, residual_out=residual_out, out_fp8=out_fp8, out_scale=out_scale,
         )
 
     @property
@@ -1343,6 +1397,8 @@ class MegaMoEV2:
     def forward(
         self, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, mask_invalid_slots=None,
         max_tokens=None, shared_in=None, post_gemm2_rms_weight=None, post_gemm2_rms_eps=1e-6,
+        post_combine_rms_weight=None, post_combine_rms_eps=1e-6, residual=None, residual_out=None,
+        out_fp8=None, out_scale=None,
     ):
         """``mask_invalid_slots``: ids may contain -1 (skipped, contributing zero).
         None or False leaves the check off (it costs prefill time); the small-
@@ -1358,7 +1414,8 @@ class MegaMoEV2:
         The output is a view of the route's combine buffer, valid until the next
         call. ``slice_output=False`` returns the whole buffer: as many rows as
         the route's capacity (the instance MTPR, or the small-input capacity the
-        route took), of which rows past this rank's own are undefined.
+        route took), of which rows past this rank's own are undefined. When
+        ``post_combine_quant_fp8=True``, returns ``(y, out_fp8, out_scale)``.
 
         ``shared_in`` (a weights.SharedExpertInput, V4.1-Flash's FP8 shared
         expert): the output is ``routed + shared``, bit for bit
@@ -1384,8 +1441,19 @@ class MegaMoEV2:
 
         ``post_gemm2_rms_weight`` / ``post_gemm2_rms_eps``: this layer's post-GEMM2 RMSNorm weight
         (bf16 ``[model_dim]``, required with ``post_gemm2_rmsnorm``) and epsilon.
+
+        ``post_combine_rms_weight`` / ``post_combine_rms_eps`` / ``residual`` / ``residual_out`` /
+        ``out_fp8`` / ``out_scale``: fused post-combine RMSNorm / Add+RMSNorm inputs and optional
+        outputs when ``post_combine_rmsnorm=True``.
         """
         post_norm = self._post_norm(post_gemm2_rms_weight, post_gemm2_rms_eps)
+        if not self.post_combine_rmsnorm and any(
+            v is not None for v in (post_combine_rms_weight, residual, residual_out, out_fp8, out_scale)
+        ):
+            self._post_combine_norm(
+                post_combine_rms_weight, post_combine_rms_eps, residual, residual_out,
+                out_fp8, out_scale, int(x_bf16.shape[0]), self.mtpr, slice_output, x_bf16,
+            )
         if self._m31_full_a4w4:
             # A staged or dense fallback would change precision and could
             # silently read physically placed weights as logical experts.
@@ -1408,19 +1476,30 @@ class MegaMoEV2:
         if out is not None:
             return out
         route = self._route(int(x_bf16.shape[0]), max_tokens)
+        if self.post_combine_rmsnorm and route[0] == ROUTE_STAGED:
+            raise ValueError(
+                "post_combine_rmsnorm is fused-only and requires a small_m or large_m route (pass max_tokens=...)"
+            )
+        post_combine_norm = self._post_combine_norm(
+            post_combine_rms_weight, post_combine_rms_eps, residual, residual_out,
+            out_fp8, out_scale, int(x_bf16.shape[0]), route[1],
+            slice_output, x_bf16,
+        )
         if shared_in is not None:
             return self._forward_shared(
                 route, x_bf16, wts, topk_ids, shared_in, stream=stream, slice_output=slice_output,
                 mask_invalid_slots=mask_invalid_slots, max_tokens=max_tokens, post_norm=post_norm,
+                **self._post_combine_kw(post_combine_norm),
             )
         return self._forward_route(
             route, x_bf16, wts, topk_ids, stream=stream, slice_output=slice_output,
             mask_invalid_slots=mask_invalid_slots, max_tokens=max_tokens, post_norm=post_norm,
+            **self._post_combine_kw(post_combine_norm),
         )
 
     def _forward_shared(
         self, route, x_bf16, wts, topk_ids, shared_in, *, stream, slice_output, mask_invalid_slots, max_tokens,
-        post_norm=None,
+        post_norm=None, post_combine_norm=None,
     ):
         """forward(shared_in=): the routed call with the shared expert in a kernel where one takes it, else
         ``shared_in.dense()`` added to the routed rows. Every launch runs on the caller's stream."""
@@ -1433,10 +1512,19 @@ class MegaMoEV2:
             if fused and kind == ROUTE_SMALL_M:
                 runtime = self._small_m_runtimes[self._bundle_plan.small_m_mtprs.index(capacity)]
                 if runtime.shared_in_ready(rows, shared_in):
-                    return runtime.forward(x_bf16, wts, topk_ids, slice_output=slice_output, shared_in=shared_in)
+                    return runtime.forward(
+                        x_bf16, wts, topk_ids, slice_output=slice_output, shared_in=shared_in,
+                        **MegaMoEV2._post_combine_kw(post_combine_norm),
+                    )
             elif fused and kind == ROUTE_LARGE_M and slice_output and self._large_m.shared_in_ready(rows, shared_in):
                 return self._large_m.forward(
-                    x_bf16, wts, topk_ids, slice_output=True, max_tokens=max_tokens, shared_in=shared_in
+                    x_bf16, wts, topk_ids, slice_output=True, max_tokens=max_tokens, shared_in=shared_in,
+                    **MegaMoEV2._post_combine_kw(post_combine_norm),
+                )
+            if getattr(self, "post_combine_rmsnorm", False):
+                raise ValueError(
+                    "post_combine_rmsnorm with shared_in requires a fused shared_in route "
+                    "(slice_output=True, AITER_MEGA_SHARED_IN=1, and shared_in_ready)"
                 )
             # A rank without rows has no shared rows to add (and a dense launch of none may fail).
             shared = shared_in.dense() if rows else None
@@ -1452,7 +1540,7 @@ class MegaMoEV2:
 
     def _forward_route(
         self, route, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, mask_invalid_slots=None,
-        max_tokens=None, post_norm=None,
+        max_tokens=None, post_norm=None, post_combine_norm=None,
     ):
         """forward() on a given (route, capacity); tests pin a route through this,
         identically on every rank. ``max_tokens`` selects the large-input route's
@@ -1463,17 +1551,18 @@ class MegaMoEV2:
             return self._launch_route(
                 route, x_bf16, wts, topk_ids, slice_output, mask_invalid_slots,
                 torch.cuda.current_stream(), max_tokens, post_norm,
+                **self._post_combine_kw(post_combine_norm),
             )
         launch_stream = torch_stream(stream)
         with torch.cuda.stream(launch_stream):
             return self._launch_route(
                 route, x_bf16, wts, topk_ids, slice_output, mask_invalid_slots, launch_stream, max_tokens,
-                post_norm,
+                post_norm, **self._post_combine_kw(post_combine_norm),
             )
 
     def _launch_route(
         self, route, x_bf16, wts, topk_ids, slice_output, mask_invalid_slots, stream, max_tokens=None,
-        post_norm=None,
+        post_norm=None, post_combine_norm=None,
     ):
         """``stream``: the current torch stream. The fused routes take stream None
         (the current stream) and check their inputs themselves."""
@@ -1481,11 +1570,16 @@ class MegaMoEV2:
         if route == ROUTE_LARGE_M:
             return self._large_m.forward(
                 x_bf16, wts, topk_ids, slice_output=slice_output, max_tokens=max_tokens,
-                **self._large_m_norm(post_norm),
+                **self._large_m_norm(post_norm), **self._post_combine_kw(post_combine_norm),
             )
         if route == ROUTE_SMALL_M:
             return self._small_m_runtime(capacity).forward(
-                x_bf16, wts, topk_ids, slice_output=slice_output
+                x_bf16, wts, topk_ids, slice_output=slice_output,
+                **self._post_combine_kw(post_combine_norm),
+            )
+        if self.post_combine_rmsnorm:
+            raise ValueError(
+                "post_combine_rmsnorm is fused-only and requires a small_m or large_m route (pass max_tokens=...)"
             )
         run_tokens = check_forward_inputs(
             x_bf16, wts, topk_ids, max_rows=self.mtpr, model_dim=self.model_dim,
@@ -1538,6 +1632,8 @@ class MegaMoEV2:
     def forward_prequant(
         self, x_q, scales, wts, topk_ids, *, stream=None, slice_output=True, mask_invalid_slots=None,
         max_tokens=None, post_gemm2_rms_weight=None, post_gemm2_rms_eps=1e-6,
+        post_combine_rms_weight=None, post_combine_rms_eps=1e-6, residual=None, residual_out=None,
+        out_fp8=None, out_scale=None,
     ):
         """forward() on input quantized by quantize().
 
@@ -1551,6 +1647,11 @@ class MegaMoEV2:
         if self._m31_full_a4w4:
             raise ValueError("full M3.1 A4W4 uses forward(shared_in=...), not staged forward_prequant")
         post_norm = self._post_norm(post_gemm2_rms_weight, post_gemm2_rms_eps)
+        if not self.post_combine_rmsnorm:
+            self._post_combine_norm(
+                post_combine_rms_weight, post_combine_rms_eps, residual, residual_out,
+                out_fp8, out_scale, int(x_q.shape[0]), self.mtpr, slice_output, x_q,
+            )
         out = self._moev2(
             True, x_q, scales, wts, topk_ids, stream, slice_output,
             mask_invalid_slots, max_tokens, None,
@@ -1560,8 +1661,12 @@ class MegaMoEV2:
         run_tokens = int(x_q.shape[0])
         if run_tokens > self.mtpr:
             raise ValueError(f"run_tokens={run_tokens} > max_tok_per_rank={self.mtpr}")
-        route, _ = self._route(run_tokens, max_tokens, small_m=False)
+        route, capacity = self._route(run_tokens, max_tokens, small_m=False)
         if route == ROUTE_LARGE_M:
+            post_combine_norm = self._post_combine_norm(
+                post_combine_rms_weight, post_combine_rms_eps, residual, residual_out,
+                out_fp8, out_scale, run_tokens, capacity, slice_output, x_q,
+            )
             return self._large_m.forward_prequant(
                 x_q,
                 scales,
@@ -1571,6 +1676,11 @@ class MegaMoEV2:
                 slice_output=slice_output,
                 max_tokens=max_tokens,
                 **self._large_m_norm(post_norm),
+                **self._post_combine_kw(post_combine_norm),
+            )
+        if self.post_combine_rmsnorm:
+            raise ValueError(
+                "post_combine_rmsnorm is fused-only and requires a large_m route for forward_prequant"
             )
         wts, norm = self._staged_post_norm(wts, run_tokens, post_norm)
         launch_stream = torch_stream(stream)
@@ -1589,8 +1699,8 @@ class MegaMoEV2:
         self, prequant, x, scales, wts, topk_ids, stream, slice_output, mask_invalid_slots, max_tokens, shared_in,
     ):
         """The output of the moev2 path that claims this call, or None to run here."""
-        # The moev2 path has no post-GEMM2 RMSNorm.
-        if self.post_gemm2_rmsnorm or not moev2_paths.any_active("mega_v2"):
+        # The moev2 path has no post-GEMM2 or post-combine RMSNorm.
+        if self.post_gemm2_rmsnorm or self.post_combine_rmsnorm or not moev2_paths.any_active("mega_v2"):
             return None
         call = {
             "mega": self,
@@ -1637,6 +1747,36 @@ class MegaMoEV2:
         """The large-input route's ``post_norm`` keyword: none without the norm, the call the moev2
         mega_moe_v2 path makes (tests/moe_dispatch/mega_moe_v2_differential.py compares the two)."""
         return {} if post_norm is None else {"post_norm": post_norm}
+
+    def _post_combine_norm(
+        self, weight, eps, residual, residual_out, out_fp8, out_scale,
+        run_tokens: int, capacity: int, slice_output: bool, inp,
+    ):
+        bufs = getattr(self, "_post_combine_buffers", None)
+        if self.post_combine_quant_fp8 and out_fp8 is None and out_scale is None and bufs is not None:
+            out_fp8 = bufs[0][:run_tokens] if slice_output else bufs[0][:capacity]
+            out_scale = bufs[1][:run_tokens] if slice_output else bufs[1][:capacity]
+        return check_post_combine_norm_inputs(
+            enabled=self.post_combine_rmsnorm,
+            add_residual=self.post_combine_add_residual,
+            quant_fp8=self.post_combine_quant_fp8,
+            weight=weight,
+            eps=eps,
+            residual=residual,
+            residual_out=residual_out,
+            out_fp8=out_fp8,
+            out_scale=out_scale,
+            run_tokens=run_tokens,
+            capacity=capacity,
+            model_dim=self.model_dim,
+            device=self.dev,
+            slice_output=slice_output,
+            inp=inp,
+        )
+
+    @staticmethod
+    def _post_combine_kw(post_combine_norm):
+        return {} if post_combine_norm is None else {"post_combine_norm": post_combine_norm}
 
     def _staged_post_norm(self, wts, run_tokens, post_norm):
         """(dispatch weights, combine post_norm) of a staged call: under the norm the routes go out

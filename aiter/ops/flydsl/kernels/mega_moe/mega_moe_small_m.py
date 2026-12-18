@@ -45,6 +45,13 @@ from ..tensor_shim import (
     buf_copy_store,
     ptr_buf_tensor,
 )
+from .combine_norm import (
+    add_residual_and_sq,
+    inv_rms_from_total_sq,
+    store_normed_chunk,
+    wave_inv_rms,
+    wave_uniform_row_addr,
+)
 from .dispatch import _wave_inclusive_scan_i32, _wave_reduce_max_i32
 from .gemm_ring import (
     gemm1_ring_lds_bytes,
@@ -94,6 +101,7 @@ from .v41_shared_expert import (
 from .weights import (
     check_bindable,
     check_forward_inputs,
+    check_post_combine_norm_inputs,
     contiguous_weights,
     weight_spec,
 )
@@ -1022,7 +1030,9 @@ def _fc_store_row(acc, out_rsrc, index, shared, once=False):
 def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, experts_per_rank, N_OUT,
     flag_is_value=False, l1_acquire=False, row_format=False, reset_running=0, reset_tok=0, tok_done=False,
     n_blocks=1, bf16_head_tokens=0, fp8_flat=False, shared_add=False, hot_reducers=0, flag_first=False,
-    rank_xor=(), src_wts=False):
+    rank_xor=(), src_wts=False,
+    post_combine_norm=False, post_combine_zero_centered=False, post_combine_add_residual=False,
+    post_combine_quant_fp8=False):
     """Combine after this WG's P2P scatter: grid ticket, cross-device flag, reduce by the last WGs.
 
     ``flag_is_value``: ``arg_flag`` is this launch's flag itself (identical on every rank) instead of the address
@@ -1065,6 +1075,10 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
     assert not bf16_head_tokens or row_format
     assert not hot_reducers or (row_format and not tok_done)
     assert not src_wts or (shared_add and not tok_done and not bf16_head_tokens)
+    assert not (src_wts and post_combine_norm), "src_wts cannot be combined with post_combine_norm"
+    assert post_combine_norm or not (
+        post_combine_zero_centered or post_combine_add_residual or post_combine_quant_fp8
+    )
 
     # fmt: off
     @flyc.jit
@@ -1072,8 +1086,13 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
         arg_xdb: fx.Int64, arg_p2p_xdb: fx.Int64, arg_inp: fx.Int64, arg_out: fx.Int64, arg_trecv: fx.Int64,
         arg_idx: fx.Int64, i32_cur_tok: fx.Int32, i32_grid: fx.Int32, i32_fp8_rows: fx.Int32, arg_running: fx.Int64,
         arg_tok_off: fx.Int64, arg_tok_reset: fx.Int64, arg_xdb_off: fx.Int64, retire=None, shared_wait=None,
-        arg_wts=None):
+        arg_wts=None, pc_args=None):
     # fmt: on
+        pc_gain, pc_eps, pc_res_in, pc_res_out, pc_out_fp8, pc_out_scale = (
+            pc_args
+            if pc_args is not None
+            else (fx.Int64(0), fx.Float32(0.0), fx.Int64(0), fx.Int64(0), fx.Int64(0), fx.Int64(0))
+        )
         ticket_ptr = lds_typed_ptr(fx.Int32(lds_fc_off), T.i32, align=4)
         flag_ptr = lds_typed_ptr(fx.Int32(lds_fc_off + 8), T.i64, align=8)
         assert not (shared_add and tok_done) or shared_wait is not None, "shared_add with tok_done needs shared_wait"
@@ -1170,23 +1189,9 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
             idx_rsrc = AddrBuffer(arg_idx)
             out_rsrc = AddrBuffer(arg_out)
             wts_rsrc = AddrBuffer(arg_wts) if const_expr(src_wts) else None
-            items = i32_cur_tok * fx.Int32(chunks)
-            worker = (fx.Int32(ticket) - first) * fx.Int32(4) + wave
-            for item in range(worker, items, nred * fx.Int32(4)):
-                tok = item // fx.Int32(chunks)
-                col = (item - tok * fx.Int32(chunks)) * fx.Int32(256) + lane * fx.Int32(4)
-                src = tok * fx.Int32(topk * row_i32) + col
-                # The id and row loads issue together; the row of an invalid (-1) slot is never written this
-                # launch, so it is zeroed after the load instead of gating the load on the id.
-                eids = [load_at(idx_rsrc, tok * fx.Int32(topk) + fx.Int32(k), fx.Int32, 1) for k in range_constexpr(topk)]
-                # src_wts: an invalid slot's weight (-1 id, any value, NaN too) is replaced by 0 (its row by 0 words).
-                wts = [((eids[k] >= fx.Int32(0)) & (eids[k] < fx.Int32(total_experts))).select(
-                    load_at(wts_rsrc, tok * fx.Int32(topk) + fx.Int32(k), fx.Float32, 1), fx.Float32(0.0))
-                    for k in range_constexpr(topk)] if const_expr(src_wts) else None
-                # Written through by this rank's CTAs before their tickets (another XCD's, possibly): read past the
-                # caches.
-                shared = load_at(out_rsrc, tok * fx.Int32(row_i32) + col, fx.Int32, 4, _SC0_SC1_CACHE) if const_expr(
-                    shared_add and not tok_done) else None
+
+            def _wait_tok_format(tok, eids, default_fp8_peers):
+                fp8_tok = default_fp8_peers
                 if const_expr(tok_done):
                     nvalid = fx.Int32(0)
                     for k in range_constexpr(topk):
@@ -1209,20 +1214,20 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
                     while (cnt != target) & ((fbits >> fx.Int32(npes)) == fx.Int32(0)):
                         cnt = fx.Int32(comm_ops.load_i32_acquire(cnt_addr))
                         fbits = flag_bits()
-                    fp8_peers = (cnt == target).select(fx.Int32(0), fbits & fx.Int32((1 << npes) - 1))
+                    fp8_tok = (cnt == target).select(fx.Int32(0), fbits & fx.Int32((1 << npes) - 1))
                     comm_ops.invalidate_l1()
-                    if const_expr(shared_add):
-                        shared_wait(tok)
-                        shared = load_at(out_rsrc, tok * fx.Int32(row_i32) + col, fx.Int32, 4, _SC0_SC1_CACHE)
                 # The source-weighted protocol only sends BF16. Keep the
                 # epoch handshake but specialize away peer format detection.
-                fp8_tok = fx.Int32(0) if const_expr(src_wts) else fp8_peers
+                fp8_tok = fx.Int32(0) if const_expr(src_wts) else fp8_tok
                 if const_expr(bf16_head_tokens):
                     # The first tokens' rows are BF16 from every sender.
-                    fp8_tok = (tok < fx.Int32(bf16_head_tokens)).select(fx.Int32(0), fp8_peers)
+                    fp8_tok = (tok < fx.Int32(bf16_head_tokens)).select(fx.Int32(0), fp8_tok)
+                return fp8_tok
+
+            def _reduce_chunk(tok, col, src, eids, fp8_tok, wts=None):
+                acc = Vec.filled(8, 0.0, fx.Float32)
                 if fp8_tok == fx.Int32(0):
                     vals = [load_at(inp_rsrc, src + fx.Int32(k * row_i32), fx.Int32, 4, 2) for k in range_constexpr(topk)]
-                    acc = Vec.filled(8, 0.0, fx.Float32)
                     for k in range_constexpr(topk):
                         valid = (eids[k] >= fx.Int32(0)) & (eids[k] < fx.Int32(total_experts))
                         words = fx.Vector(vals[k])
@@ -1233,7 +1238,6 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
                             acc = acc + words.bitcast(fx.BFloat16).to(fx.Float32) * wts[k]
                         else:
                             acc = acc + words.bitcast(fx.BFloat16).to(fx.Float32)
-                    _fc_store_row(acc, out_rsrc, tok * fx.Int32(row_i32) + col, shared, once=src_wts)
                     if const_expr(bf16_head_tokens):
                         if tok < fx.Int32(bf16_head_tokens):
                             for k in range_constexpr(topk):
@@ -1242,7 +1246,6 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
                 else:
                     # Some peer sent FP8 rows: the lane's 8 values are 2 i32 of its FP8 row (byte col * 2) plus the
                     # scale byte of their 32-value block.
-                    acc = Vec.filled(8, 0.0, fx.Float32)
                     sc_byte = col // fx.Int32(16)
                     flat = []
                     if const_expr(fp8_flat):
@@ -1295,7 +1298,225 @@ def make_fused_combine_tail(*, lds_fc_off, reducers, npes, topk, total_experts, 
                                     words = fx.Vector(load_at(inp_rsrc, row_k + col, fx.Int32, 4, 2))
                                     contrib = words.bitcast(fx.BFloat16).to(fx.Float32)
                         acc = acc + contrib
-                    _fc_store_row(acc, out_rsrc, tok * fx.Int32(row_i32) + col, shared)
+                return acc
+
+            worker = (fx.Int32(ticket) - first) * fx.Int32(4) + wave
+            if const_expr(post_combine_norm):
+                has_res_out = pc_res_out != fx.Int64(0)
+                pc_gain_u = fx.Int64(comm_ops.wave_uniform_i64(pc_gain))
+                if const_expr(chunks % 2 == 0):
+                    lds_sq = lds_typed_ptr(fx.Int32(0), T.f32, align=4)
+                    chunks_per_wave = chunks // 2
+                    half = fx.Int32(rocdl.readfirstlane(T.i32, (wave & fx.Int32(1)).ir_value()))
+                    for pair_base in range(
+                        (fx.Int32(ticket) - first) * fx.Int32(2), i32_cur_tok, nred * fx.Int32(2)
+                    ):
+                        tok = pair_base + (wave >> fx.Int32(1))
+                        tok_active = tok < i32_cur_tok
+                        h_pack = Vec.filled(chunks_per_wave * 4, 0, fx.Int32)
+                        my_sq = fx.Float32(0.0)
+                        if tok_active:
+                            eids = [
+                                load_at(idx_rsrc, tok * fx.Int32(topk) + fx.Int32(k), fx.Int32, 1)
+                                for k in range_constexpr(topk)
+                            ]
+                            fp8_tok = _wait_tok_format(tok, eids, fp8_peers)
+                            out_row = wave_uniform_row_addr(arg_out, tok, N_OUT * 2)
+                            res_in_row = (
+                                wave_uniform_row_addr(pc_res_in, tok, N_OUT * 2)
+                                if const_expr(post_combine_add_residual)
+                                else fx.Int64(0)
+                            )
+                            res_out_row = (
+                                wave_uniform_row_addr(pc_res_out, tok, N_OUT * 2)
+                                if const_expr(post_combine_add_residual)
+                                else fx.Int64(0)
+                            )
+                            h_words = []
+                            sq_sum = fx.Float32(0.0)
+                            for slot_c in range_constexpr(chunks_per_wave):
+                                c = fx.Int32(slot_c * 2) + half
+                                col = c * fx.Int32(256) + lane * fx.Int32(4)
+                                src = tok * fx.Int32(topk * row_i32) + col
+                                shared = (
+                                    load_at(
+                                        out_rsrc,
+                                        tok * fx.Int32(row_i32) + col,
+                                        fx.Int32,
+                                        4,
+                                        _SC0_SC1_CACHE,
+                                    )
+                                    if const_expr(shared_add)
+                                    else None
+                                )
+                                acc = _reduce_chunk(tok, col, src, eids, fp8_tok)
+                                if const_expr(shared is not None):
+                                    acc = acc + fx.Vector(shared).bitcast(fx.BFloat16).to(fx.Float32)
+                                h_i32, sq_sum = add_residual_and_sq(
+                                    acc,
+                                    col,
+                                    sq_sum,
+                                    res_in_row,
+                                    res_out_row,
+                                    has_res_out,
+                                    vec_words=4,
+                                    add_residual=post_combine_add_residual,
+                                )
+                                for w in range_constexpr(4):
+                                    h_words.append(fx.Int32(h_i32[w]))
+                            h_pack = Vec.from_elements(h_words, fx.Int32)
+                            my_sq = fx.Float32(fx.coop.warp_sum(fx.Float32(sq_sum)))
+                            if lane == fx.Int32(0):
+                                fx.ptr_store(my_sq, lds_sq + wave)
+                        fx.barrier()
+                        if tok_active:
+                            other_sq = fx.Float32(fx.ptr_load(lds_sq + (wave ^ fx.Int32(1))))
+                            inv_rms = inv_rms_from_total_sq(my_sq + other_sq, N_OUT, pc_eps)
+                            out_row = wave_uniform_row_addr(arg_out, tok, N_OUT * 2)
+                            out_fp8_row = (
+                                wave_uniform_row_addr(pc_out_fp8, tok, N_OUT)
+                                if const_expr(post_combine_quant_fp8)
+                                else fx.Int64(0)
+                            )
+                            out_scale_row = (
+                                wave_uniform_row_addr(pc_out_scale, tok, N_OUT // 32)
+                                if const_expr(post_combine_quant_fp8)
+                                else fx.Int64(0)
+                            )
+                            gains = [
+                                load_at(
+                                    AddrBuffer(pc_gain_u),
+                                    (fx.Int32(slot_c * 2) + half) * fx.Int32(256) + lane * fx.Int32(4),
+                                    fx.Int32,
+                                    4,
+                                    cache_modifier=0,
+                                )
+                                for slot_c in range_constexpr(chunks_per_wave)
+                            ]
+                            for slot_c in range_constexpr(chunks_per_wave):
+                                col = (fx.Int32(slot_c * 2) + half) * fx.Int32(256) + lane * fx.Int32(4)
+                                h_slot = Vec.from_elements(
+                                    [fx.Int32(h_pack[slot_c * 4 + w]) for w in range_constexpr(4)],
+                                    fx.Int32,
+                                )
+                                store_normed_chunk(
+                                    h_slot,
+                                    inv_rms,
+                                    col,
+                                    lane,
+                                    pc_gain_u,
+                                    out_row,
+                                    out_fp8_row,
+                                    out_scale_row,
+                                    vec_words=4,
+                                    zero_centered=post_combine_zero_centered,
+                                    quant_fp8=post_combine_quant_fp8,
+                                    out_store_cm=2,
+                                    gain_words=gains[slot_c],
+                                )
+                else:
+                    for tok in range(worker, i32_cur_tok, nred * fx.Int32(4)):
+                        eids = [
+                            load_at(idx_rsrc, tok * fx.Int32(topk) + fx.Int32(k), fx.Int32, 1)
+                            for k in range_constexpr(topk)
+                        ]
+                        fp8_tok = _wait_tok_format(tok, eids, fp8_peers)
+                        out_row = wave_uniform_row_addr(arg_out, tok, N_OUT * 2)
+                        res_in_row = (
+                            wave_uniform_row_addr(pc_res_in, tok, N_OUT * 2)
+                            if const_expr(post_combine_add_residual)
+                            else fx.Int64(0)
+                        )
+                        res_out_row = (
+                            wave_uniform_row_addr(pc_res_out, tok, N_OUT * 2)
+                            if const_expr(post_combine_add_residual)
+                            else fx.Int64(0)
+                        )
+                        out_fp8_row = (
+                            wave_uniform_row_addr(pc_out_fp8, tok, N_OUT)
+                            if const_expr(post_combine_quant_fp8)
+                            else fx.Int64(0)
+                        )
+                        out_scale_row = (
+                            wave_uniform_row_addr(pc_out_scale, tok, N_OUT // 32)
+                            if const_expr(post_combine_quant_fp8)
+                            else fx.Int64(0)
+                        )
+                        h_chunks = []
+                        sq_sum = fx.Float32(0.0)
+                        for c in range_constexpr(chunks):
+                            col = fx.Int32(c * 256) + lane * fx.Int32(4)
+                            src = tok * fx.Int32(topk * row_i32) + col
+                            shared = (
+                                load_at(out_rsrc, tok * fx.Int32(row_i32) + col, fx.Int32, 4, _SC0_SC1_CACHE)
+                                if const_expr(shared_add)
+                                else None
+                            )
+                            acc = _reduce_chunk(tok, col, src, eids, fp8_tok)
+                            if const_expr(shared is not None):
+                                acc = acc + fx.Vector(shared).bitcast(fx.BFloat16).to(fx.Float32)
+                            h_c, sq_sum = add_residual_and_sq(
+                                acc,
+                                col,
+                                sq_sum,
+                                res_in_row,
+                                res_out_row,
+                                has_res_out,
+                                vec_words=4,
+                                add_residual=post_combine_add_residual,
+                            )
+                            h_chunks.append(h_c)
+                        inv_rms = wave_inv_rms(sq_sum, N_OUT, pc_eps)
+                        gains = [
+                            load_at(
+                                AddrBuffer(pc_gain_u),
+                                fx.Int32(c * 256) + lane * fx.Int32(4),
+                                fx.Int32,
+                                4,
+                                cache_modifier=0,
+                            )
+                            for c in range_constexpr(chunks)
+                        ]
+                        for c in range_constexpr(chunks):
+                            col = fx.Int32(c * 256) + lane * fx.Int32(4)
+                            store_normed_chunk(
+                                h_chunks[c],
+                                inv_rms,
+                                col,
+                                lane,
+                                pc_gain_u,
+                                out_row,
+                                out_fp8_row,
+                                out_scale_row,
+                                vec_words=4,
+                                zero_centered=post_combine_zero_centered,
+                                quant_fp8=post_combine_quant_fp8,
+                                out_store_cm=2,
+                                gain_words=gains[c],
+                            )
+            else:
+                items = i32_cur_tok * fx.Int32(chunks)
+                for item in range(worker, items, nred * fx.Int32(4)):
+                    tok = item // fx.Int32(chunks)
+                    col = (item - tok * fx.Int32(chunks)) * fx.Int32(256) + lane * fx.Int32(4)
+                    src = tok * fx.Int32(topk * row_i32) + col
+                    # The id and row loads issue together; the row of an invalid (-1) slot is never written this
+                    # launch, so it is zeroed after the load instead of gating the load on the id.
+                    eids = [load_at(idx_rsrc, tok * fx.Int32(topk) + fx.Int32(k), fx.Int32, 1) for k in range_constexpr(topk)]
+                    # src_wts: an invalid slot's weight (-1 id, any value, NaN too) is replaced by 0 (its row by 0 words).
+                    wts = [((eids[k] >= fx.Int32(0)) & (eids[k] < fx.Int32(total_experts))).select(
+                        load_at(wts_rsrc, tok * fx.Int32(topk) + fx.Int32(k), fx.Float32, 1), fx.Float32(0.0))
+                        for k in range_constexpr(topk)] if const_expr(src_wts) else None
+                    # Written through by this rank's CTAs before their tickets (another XCD's, possibly): read past the
+                    # caches.
+                    shared = load_at(out_rsrc, tok * fx.Int32(row_i32) + col, fx.Int32, 4, _SC0_SC1_CACHE) if const_expr(
+                        shared_add and not (tok_done and shared_wait is not None)) else None
+                    fp8_tok = _wait_tok_format(tok, eids, fp8_peers)
+                    if const_expr(shared_add and tok_done and shared_wait is not None):
+                        shared_wait(tok)
+                        shared = load_at(out_rsrc, tok * fx.Int32(row_i32) + col, fx.Int32, 4, _SC0_SC1_CACHE)
+                    acc = _reduce_chunk(tok, col, src, eids, fp8_tok, wts)
+                    _fc_store_row(acc, out_rsrc, tok * fx.Int32(row_i32) + col, shared, once=src_wts)
 
     return fused_combine_tail
 
@@ -1344,6 +1565,8 @@ def compile_mega_moe_stage1(
     sh_shard: bool = False, sh_g1_map: int = 0, m31_rows: int = 0, m31_prepacked: bool = False,
     m31_rank_xor: tuple = (),
     situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
+    post_combine_norm: bool = False, post_combine_zero_centered: bool = False,
+    post_combine_add_residual: bool = False, post_combine_quant_fp8: bool = False,
 ):
     # act "situv2" (Kimi-K3): SiTUv2 with compile-time situ_beta / situ_linear_beta (passed only then, so the
     # kernels of the other activations keep their cache keys).
@@ -1592,7 +1815,11 @@ def compile_mega_moe_stage1(
         reset_running=half_counts, reset_tok=fz_mtpr if tok_counters else 0, tok_done=tok_done,
         n_blocks=g2_n_blocks, bf16_head_tokens=bf16_head_tokens, fp8_flat=comb_fp8_flat,
         shared_add=bool(v41_shared), hot_reducers=int(comb_hot_reducers), **({"rank_xor": RX} if RX else {}),
-        flag_first=bool(comb_flag_first) and tok_counters, **({"src_wts": True} if FA4 else {}))
+        flag_first=bool(comb_flag_first) and tok_counters, **({"src_wts": True} if FA4 else {}),
+        post_combine_norm=bool(post_combine_norm),
+        post_combine_zero_centered=bool(post_combine_zero_centered),
+        post_combine_add_residual=bool(post_combine_add_residual),
+        post_combine_quant_fp8=bool(post_combine_quant_fp8))
     # The GEMM2 scratch words (the claim result, the plan word) are written while GEMM1 runs: past its A buffers.
     g2_scratch_off = max(g2_lay["bytes"], g1_a_bytes)
     # g2_steal: one more scratch word (at +16), the stolen unit: (XCD offset << 16 | unit in that XCD's slice), so a
@@ -1781,6 +2008,8 @@ def compile_mega_moe_stage1(
         f"{'_bm128' if DUAL128 else ''}{'_cf64' if M31_CNT_FIRST else ''}{'_hot' if M31_HOT else ''}"
         f"{'_wide' if M31_WIDE else ''}{'_t384' if M31_384 else ''}{'_pk' if M31_PACKED else ''}"
         f"{f'_rx{RX[0]:08x}{RX[1]:08x}' if RX else ''}"
+        f"{'_pcn' if post_combine_norm else ''}{'_pczc' if post_combine_zero_centered else ''}"
+        f"{'_pca' if post_combine_add_residual else ''}{'_pcq' if post_combine_quant_fp8 else ''}"
     )
 
     @flyc.jit
@@ -1788,6 +2017,7 @@ def compile_mega_moe_stage1(
         out: fx.Tensor, x: fx.Tensor, w: fx.Tensor, scale_x: fx.Tensor, scale_w: fx.Tensor, out_scale: fx.Tensor,
         addr_disp: fx.Int64, i32_cur_tok: fx.Int32, addr_in_tok: fx.Int64, addr_in_idx: fx.Int64,
         addr_in_wts: fx.Int64, addr_parity: fx.Int64, addr_expected: fx.Int64, i32_rank: fx.Int32, sh_args,
+        pc_args=None,
     ):
         # The kernel body; sh_args: v41_shared's six addresses (x, its scales, gate_up and its scales, down and
         # its scales), None without it.
@@ -3082,7 +3312,7 @@ def compile_mega_moe_stage1(
             fx.Int32(launch_grid_x), fp8_rows, reset_running_addr(), tok_off, tok_reset,
             _disp_ptr(DispatchSlot.FC_XDB_OFF), retire=_retire,
             shared_wait=_sh_tok_wait if const_expr(v41_shared and tok_done) else None,
-            **({"arg_wts": addr_in_wts} if FA4 else {}))
+            **({"arg_wts": addr_in_wts} if FA4 else {}), pc_args=pc_args)
 
     value_attrs = {
         "rocdl.waves_per_eu": waves_per_eu_hint,
@@ -3091,6 +3321,42 @@ def compile_mega_moe_stage1(
         # operands between the halves.
         "llvm.passthrough": [["amdgpu-agpr-alloc", "0"]],
     }
+    if v41_shared and post_combine_norm:
+
+        @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
+        def kernel_sh_pc(
+            out: fx.Tensor, x: fx.Tensor, w: fx.Tensor, scale_x: fx.Tensor, scale_w: fx.Tensor,
+            out_scale: fx.Tensor, addr_disp: fx.Int64, i32_cur_tok: fx.Int32, addr_in_tok: fx.Int64,
+            addr_in_idx: fx.Int64, addr_in_wts: fx.Int64, addr_parity: fx.Int64, addr_expected: fx.Int64,
+            i32_rank: fx.Int32, addr_sh_x: fx.Int64, addr_sh_xs: fx.Int64, addr_sh_gu: fx.Int64,
+            addr_sh_gus: fx.Int64, addr_sh_dn: fx.Int64, addr_sh_dns: fx.Int64,
+            pc_gain: fx.Int64, pc_eps: fx.Float32, pc_res_in: fx.Int64, pc_res_out: fx.Int64,
+            pc_out_fp8: fx.Int64, pc_out_scale: fx.Int64,
+        ):
+            stage1_body(out, x, w, scale_x, scale_w, out_scale, addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx,
+                addr_in_wts, addr_parity, addr_expected, i32_rank,
+                (addr_sh_x, addr_sh_xs, addr_sh_gu, addr_sh_gus, addr_sh_dn, addr_sh_dns),
+                (pc_gain, pc_eps, pc_res_in, pc_res_out, pc_out_fp8, pc_out_scale))
+
+        @flyc.jit
+        def launch_sh_pc(
+            out: fx.Tensor, x: fx.Tensor, w: fx.Tensor, scale_x: fx.Tensor, scale_w: fx.Tensor,
+            out_scale: fx.Tensor, addr_disp: fx.Int64, i32_cur_tok: fx.Int32, addr_in_tok: fx.Int64,
+            addr_in_idx: fx.Int64, addr_in_wts: fx.Int64, addr_parity: fx.Int64, addr_expected: fx.Int64,
+            i32_rank: fx.Int32, addr_sh_x: fx.Int64, addr_sh_xs: fx.Int64, addr_sh_gu: fx.Int64,
+            addr_sh_gus: fx.Int64, addr_sh_dn: fx.Int64, addr_sh_dns: fx.Int64,
+            pc_gain: fx.Int64, pc_eps: fx.Float32, pc_res_in: fx.Int64, pc_res_out: fx.Int64,
+            pc_out_fp8: fx.Int64, pc_out_scale: fx.Int64, stream: fx.Stream,
+        ):
+            kernel_sh_pc(
+                out, x, w, scale_x, scale_w, out_scale, addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx,
+                addr_in_wts, addr_parity, addr_expected, i32_rank, addr_sh_x, addr_sh_xs, addr_sh_gu, addr_sh_gus,
+                addr_sh_dn, addr_sh_dns, pc_gain, pc_eps, pc_res_in, pc_res_out, pc_out_fp8, pc_out_scale,
+                value_attrs=value_attrs,
+            ).launch(grid=(launch_grid_x, 1, 1), block=(TOTAL_THREADS, 1, 1), stream=stream)
+
+        return launch_sh_pc
+
     if v41_shared:
 
         @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
@@ -3120,6 +3386,36 @@ def compile_mega_moe_stage1(
             ).launch(grid=(launch_grid_x, 1, 1), block=(TOTAL_THREADS, 1, 1), stream=stream)
 
         return launch_sh
+
+    if post_combine_norm:
+
+        @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
+        def kernel_pc(
+            out: fx.Tensor, x: fx.Tensor, w: fx.Tensor, scale_x: fx.Tensor, scale_w: fx.Tensor,
+            out_scale: fx.Tensor, addr_disp: fx.Int64, i32_cur_tok: fx.Int32, addr_in_tok: fx.Int64,
+            addr_in_idx: fx.Int64, addr_in_wts: fx.Int64, addr_parity: fx.Int64, addr_expected: fx.Int64,
+            i32_rank: fx.Int32, pc_gain: fx.Int64, pc_eps: fx.Float32, pc_res_in: fx.Int64,
+            pc_res_out: fx.Int64, pc_out_fp8: fx.Int64, pc_out_scale: fx.Int64,
+        ):
+            stage1_body(out, x, w, scale_x, scale_w, out_scale, addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx,
+                addr_in_wts, addr_parity, addr_expected, i32_rank, None,
+                (pc_gain, pc_eps, pc_res_in, pc_res_out, pc_out_fp8, pc_out_scale))
+
+        @flyc.jit
+        def launch_pc(
+            out: fx.Tensor, x: fx.Tensor, w: fx.Tensor, scale_x: fx.Tensor, scale_w: fx.Tensor,
+            out_scale: fx.Tensor, addr_disp: fx.Int64, i32_cur_tok: fx.Int32, addr_in_tok: fx.Int64,
+            addr_in_idx: fx.Int64, addr_in_wts: fx.Int64, addr_parity: fx.Int64, addr_expected: fx.Int64,
+            i32_rank: fx.Int32, pc_gain: fx.Int64, pc_eps: fx.Float32, pc_res_in: fx.Int64,
+            pc_res_out: fx.Int64, pc_out_fp8: fx.Int64, pc_out_scale: fx.Int64, stream: fx.Stream,
+        ):
+            kernel_pc(
+                out, x, w, scale_x, scale_w, out_scale, addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx,
+                addr_in_wts, addr_parity, addr_expected, i32_rank, pc_gain, pc_eps, pc_res_in, pc_res_out,
+                pc_out_fp8, pc_out_scale, value_attrs=value_attrs,
+            ).launch(grid=(launch_grid_x, 1, 1), block=(TOTAL_THREADS, 1, 1), stream=stream)
+
+        return launch_pc
 
     @flyc.kernel(name=kernel_name, known_block_size=[TOTAL_THREADS, 1, 1])
     def kernel(
@@ -3286,7 +3582,10 @@ class SmallMRuntime:
         max_tok_per_rank: int, swiglu_limit: float = 0.0, act: str = "silu", payload_arena=None,
         s1_output_arena=None, combine_input=None, bf16_wire: bool = False,
         device: int | None = None, m31_full_a4w4: bool = False, m31_rank_xor: tuple[int, ...] = (),
-        situ_beta: float = 1.0, situ_linear_beta: float = 1.0):
+        situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
+        post_combine_rmsnorm: bool = False, post_combine_rms_zero_centered: bool = False,
+        post_combine_add_residual: bool = False, post_combine_quant_fp8: bool = False,
+        post_combine_buffers=None):
     # fmt: on
         """``bf16_wire``: every token bucket sends BF16 combine rows, whatever its tuned config says.
 
@@ -3300,6 +3599,21 @@ class SmallMRuntime:
         ``payload_arena`` / ``s1_output_arena`` / ``combine_input``: storage shared by
         the routes of one MegaMoEV2 (see GroupMajorPayloadArena, stage1_output_buffers and
         FlyDSLDispatchCombineIntraNodeOp); None allocates."""
+        self.post_combine_rmsnorm = bool(post_combine_rmsnorm)
+        self.post_combine_rms_zero_centered = bool(post_combine_rms_zero_centered)
+        self.post_combine_add_residual = bool(post_combine_add_residual)
+        self.post_combine_quant_fp8 = bool(post_combine_quant_fp8)
+        if not self.post_combine_rmsnorm and (
+            self.post_combine_rms_zero_centered
+            or self.post_combine_add_residual
+            or self.post_combine_quant_fp8
+        ):
+            raise ValueError(
+                "post_combine_rms_zero_centered, post_combine_add_residual and post_combine_quant_fp8 "
+                "require post_combine_rmsnorm=True"
+            )
+        if self.post_combine_rmsnorm and model_dim % 512 != 0:
+            raise ValueError(f"post_combine_rmsnorm requires model_dim divisible by 512, got {model_dim}")
         if quant not in FUSED_QUANTS:
             raise ValueError(f"SmallMRuntime supports quant in {FUSED_QUANTS}")
         if experts % world_size != 0:
@@ -3439,6 +3753,18 @@ class SmallMRuntime:
         self._weight_spec = weight_spec(self._construction_weights)
         self.w2 = w2
         self.w2_scale = w2_scale
+        self._post_combine_fp8 = None
+        self._post_combine_scale = None
+        if self.post_combine_quant_fp8:
+            if post_combine_buffers is None:
+                self._post_combine_fp8 = torch.empty(
+                    (self.mtpr, self.model_dim), dtype=torch.float8_e4m3fn, device=self.dev
+                )
+                self._post_combine_scale = torch.empty(
+                    (self.mtpr, self.model_dim // 32), dtype=torch.uint8, device=self.dev
+                )
+            else:
+                self._post_combine_fp8, self._post_combine_scale = post_combine_buffers
         self._build(w1, w1_scale)
 
     def _build(self, w1, w1_scale):
@@ -3668,7 +3994,11 @@ class SmallMRuntime:
                 (v41_shared and config.fused_stage1.shared_dispatch_cu) or stage1.num_dispatch_cu),
             waves_per_eu_hint=stage1.waves_per_eu_hint, b_nt=stage1.b_nt, swiglu_limit=self.swiglu_limit,
             a_dtype=self._a_dtype, act=self.act, **self._situ_kw, **_kernel_knobs(config),
-            **(self._shared_knobs(config, v41_shared, tuple(v41_shared_tile)) if v41_shared else {}))
+            **(self._shared_knobs(config, v41_shared, tuple(v41_shared_tile)) if v41_shared else {}),
+            **({"post_combine_norm": True,
+                "post_combine_zero_centered": self.post_combine_rms_zero_centered,
+                "post_combine_add_residual": self.post_combine_add_residual,
+                "post_combine_quant_fp8": self.post_combine_quant_fp8} if self.post_combine_rmsnorm else {}))
         # fmt: on
         self._launchers[key] = launch
         return launch
@@ -3745,7 +4075,7 @@ class SmallMRuntime:
         return rows.data_ptr()
 
     def _launch(self, config: MegaMoEConfig, run_tokens, x_bf16, topk_ids, wts, stream, *, preload=False,
-        shared=None, v41_shared=0, v41_shared_tile=()):
+        shared=None, v41_shared=0, v41_shared_tile=(), pc_args=()):
         # preload: compile and load without dispatching (AOT bundles). shared / v41_shared / v41_shared_tile:
         # shared_in's tensors (None: placeholders, preload only), the kernel's GEMM1 K split and tile.
         if self._m31_full_a4w4 and not preload and run_tokens != config.fused_stage1.m31_rows:
@@ -3760,13 +4090,15 @@ class SmallMRuntime:
             else:
                 sh_args = tuple(fx.Int64(t.data_ptr()) for t in (shared.x_fp8, shared.x_scale, shared.gate_up,
                     shared.gate_up_scale, shared.down, shared.down_scale))
+        if self.post_combine_rmsnorm and not pc_args:
+            pc_args = (fx.Int64(0), fx.Float32(1e-6), fx.Int64(0), fx.Int64(0), fx.Int64(0), fx.Int64(0))
         # fmt: off
         (_preload_compiled if preload else _run_compiled)(
             self._launcher(config, v41_shared, v41_shared_tile), self._s1_out, self._s1_rx, self._s1_w1,
             self._s1_scale_i32, self._s1_w1_scale, self._s1_osd, fx.Int64(self._s1_disp.data_ptr()), fx.Int32(run_tokens),
             fx.Int64(x_ptr), fx.Int64(topk_ids.data_ptr()), fx.Int64(wts.data_ptr()),
             fx.Int64(self._s1_epoch_parity.data_ptr()), fx.Int64(self._s1_epoch_expected.data_ptr()),
-            fx.Int32(self.rank), *sh_args, stream)
+            fx.Int32(self.rank), *sh_args, *pc_args, stream)
         # fmt: on
 
     def preload_aot_bundle(self):
@@ -3822,12 +4154,70 @@ class SmallMRuntime:
             return 0
         return 1 if self._shared_oai else dense_gate_up_ksplit(tokens, self.model_dim, self.inter_dim)
 
-    def forward(self, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, shared_in=None):
+    def forward(self, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, shared_in=None,
+        post_combine_norm=None, post_combine_rms_weight=None, post_combine_rms_eps=1e-6, residual=None,
+        residual_out=None, out_fp8=None, out_scale=None):
         """``shared_in``: a weights.SharedExpertInput this call computes in its kernel (``shared_in_ready`` must
         hold); the output is then ``routed + shared`` (the combine buffer, as without it)."""
         run_tokens = check_forward_inputs(
             x_bf16, wts, topk_ids, max_rows=self.mtpr, model_dim=self.model_dim, topk=self.topk, device=self.dev
         )
+        out_buf = self.comb_op.combine_output(self.mtpr)
+        if post_combine_norm is not None:
+            weight_t, eps_val, res_t, res_out_t, out_fp8_use, out_scale_use = post_combine_norm
+            norm = check_post_combine_norm_inputs(
+                enabled=self.post_combine_rmsnorm,
+                add_residual=self.post_combine_add_residual,
+                quant_fp8=self.post_combine_quant_fp8,
+                weight=weight_t,
+                eps=eps_val,
+                residual=res_t,
+                residual_out=res_out_t,
+                out_fp8=out_fp8_use,
+                out_scale=out_scale_use,
+                run_tokens=run_tokens,
+                capacity=self.mtpr,
+                model_dim=self.model_dim,
+                device=self.dev,
+                slice_output=slice_output,
+                inp=x_bf16,
+                out_bf16=out_buf[:run_tokens],
+            )
+        else:
+            out_fp8_use = out_fp8
+            out_scale_use = out_scale
+            if self.post_combine_quant_fp8 and out_fp8_use is None and out_scale_use is None:
+                out_fp8_use = self._post_combine_fp8[:run_tokens] if slice_output else self._post_combine_fp8
+                out_scale_use = self._post_combine_scale[:run_tokens] if slice_output else self._post_combine_scale
+            norm = check_post_combine_norm_inputs(
+                enabled=self.post_combine_rmsnorm,
+                add_residual=self.post_combine_add_residual,
+                quant_fp8=self.post_combine_quant_fp8,
+                weight=post_combine_rms_weight,
+                eps=post_combine_rms_eps,
+                residual=residual,
+                residual_out=residual_out,
+                out_fp8=out_fp8_use,
+                out_scale=out_scale_use,
+                run_tokens=run_tokens,
+                capacity=self.mtpr,
+                model_dim=self.model_dim,
+                device=self.dev,
+                slice_output=slice_output,
+                inp=x_bf16,
+                out_bf16=out_buf[:run_tokens],
+            )
+        pc_args = ()
+        if norm is not None:
+            weight_t, eps_val, res_t, res_out_t, fp8_t, scale_t = norm
+            pc_args = (
+                fx.Int64(weight_t.data_ptr()),
+                fx.Float32(eps_val),
+                fx.Int64(res_t.data_ptr() if (res_t is not None and run_tokens) else 0),
+                fx.Int64(res_out_t.data_ptr() if (res_out_t is not None and run_tokens) else 0),
+                fx.Int64(fp8_t.data_ptr() if (fp8_t is not None and run_tokens) else 0),
+                fx.Int64(scale_t.data_ptr() if (scale_t is not None and run_tokens) else 0),
+            )
         v41_shared = 0
         if shared_in is not None:
             v41_shared = self.shared_in_ready(run_tokens, shared_in)
@@ -3850,8 +4240,10 @@ class SmallMRuntime:
         else:
             config = self._select_config(max(run_tokens, 1))
         self._launch(config, run_tokens, x_bf16, topk_ids, wts, stream, shared=shared_in, v41_shared=v41_shared,
-            v41_shared_tile=self._shared_tile(config, run_tokens) if v41_shared else ())
-        out_tok = self.comb_op.combine_output(self.mtpr)
-        return out_tok[:run_tokens] if slice_output else out_tok
+            v41_shared_tile=self._shared_tile(config, run_tokens) if v41_shared else (), pc_args=pc_args)
+        out_tok = out_buf[:run_tokens] if slice_output else out_buf
+        if self.post_combine_quant_fp8:
+            return out_tok, out_fp8_use, out_scale_use
+        return out_tok
 
     __call__ = forward
