@@ -4931,7 +4931,25 @@ def mla_reduce_v1(
 
     Writes ``final_output`` (and ``final_lse`` when given) in place and
     returns None.
+
+    On gfx942, 16 heads x 512 decode calls listed in
+    ``hsa/gfx942/mla_reduce_ps16/mla_reduce_ps16.csv`` run a prebuilt kernel
+    with bit-identical output; ``AITER_MLA_REDUCE_PS16=0`` turns it off.
     """
+    from aiter.ops.asm.mla_reduce_ps16 import try_mla_reduce_ps16
+
+    if try_mla_reduce_ps16(
+        partial_output,
+        partial_lse,
+        reduce_indptr,
+        reduce_final_map,
+        reduce_partial_map,
+        max_seqlen_q,
+        num_kv_splits,
+        final_output,
+        final_lse,
+    ):
+        return
     _mla_reduce_v1_binding(
         partial_output,
         partial_lse,

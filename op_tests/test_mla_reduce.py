@@ -27,6 +27,7 @@ Tensor layout (see reduce.cu / mla.py):
 import argparse
 import itertools
 import math
+import os
 import re
 
 import pandas as pd
@@ -495,6 +496,94 @@ LAYOUT_CASES = [
 ]
 
 
+PS16_CASES = [
+    ("B1 1K", [63], 64, 1024, True),
+    ("B1 2K", [128], 64, 1024, True),
+    ("B1 8K", [256], 64, 1024, True),
+    ("B1 32K", [293], 64, 1024, True),
+    ("B1 few splits", [8], 16, 1024, True),
+    ("B2 4K", [128, 257], 16, 1024, True),
+    ("B1 wave edges", [64, 65, 257], 4, 1024, False),
+    ("B16 8K", [19] * 16, 1, 1024, False),
+    ("B64 8K", [5] * 64, 1, 1024, False),
+    ("B64 mixed", [2, 3, 4, 5, 6, 7, 8, 9] * 8, 1, 1024, False),
+    ("B256 2K", [4] * 256, 1, 1024, False),
+    ("B16 split edge", [31, 32, 33] * 5 + [300], 1, 1024, False),
+    ("64 tiles x 128 splits", [128] * 64, 1, 1024, False),
+    ("B1 2K unpadded (wide kernel)", [128], 4, 1, False),
+]
+
+
+def run_ps16_case(name, splits, seeds, num_tiles, expect_used):
+    """AITER_MLA_REDUCE_PS16=1 vs =0 through aiter.mla_reduce_v1, bit for bit,
+    over several random seeds; dropping each tile's last split must change the
+    output (the comparison can see a difference)."""
+    from aiter.ops.asm.mla_reduce_ps16 import try_mla_reduce_ps16
+
+    pad = num_tiles - len(splits)
+    saved = os.environ.get("AITER_MLA_REDUCE_PS16")
+    nd_o = nd_l = nd_bad = 0
+    taken = None
+    for seed in range(seeds):
+        torch.manual_seed(seed)
+        p = build_reduce_problem(splits, 16, 512, dtypes.bf16)
+        fmap = torch.cat(
+            [p["reduce_final_map"], torch.zeros(pad, 2, dtype=torch.int32)]
+        )
+        ip, pm = p["reduce_indptr"].tolist(), p["reduce_partial_map"].tolist()
+        bad_ip, bad_pm = [0], []
+        for t in range(len(splits)):
+            seg = pm[ip[t] : ip[t + 1]]
+            seg = seg[:-1] if len(seg) > 1 else seg
+            bad_pm += seg
+            bad_ip.append(bad_ip[-1] + len(seg))
+        as_i32 = lambda x: torch.tensor(x, dtype=torch.int32)
+
+        def args(indptr, pmap, out, lse):
+            indptr = torch.cat([indptr, indptr[-1:].repeat(pad)])
+            return (
+                p["partial_output"],
+                p["partial_lse"],
+                indptr,
+                fmap,
+                pmap,
+                1,
+                max(splits),
+                out,
+                lse,
+            )
+
+        def run(flag, indptr, pmap):
+            out = torch.full_like(p["final_output"], 7.0)
+            lse = torch.full_like(p["final_lse"], 7.0)
+            os.environ["AITER_MLA_REDUCE_PS16"] = flag
+            aiter.mla_reduce_v1(*args(indptr, pmap, out, lse))
+            torch.cuda.synchronize()
+            return out.view(torch.int16), lse.view(torch.int32)
+
+        ref_o, ref_l = run("0", p["reduce_indptr"], p["reduce_partial_map"])
+        new_o, new_l = run("1", p["reduce_indptr"], p["reduce_partial_map"])
+        bad_o, _ = run("1", as_i32(bad_ip), as_i32(bad_pm))
+        if taken is None:
+            o, l = torch.empty_like(p["final_output"]), torch.empty_like(p["final_lse"])
+            taken = try_mla_reduce_ps16(
+                *args(p["reduce_indptr"], p["reduce_partial_map"], o, l)
+            )
+        nd_o += int((ref_o != new_o).sum())
+        nd_l += int((ref_l != new_l).sum())
+        nd_bad += int((ref_o != bad_o).sum())
+    if saved is None:
+        os.environ.pop("AITER_MLA_REDUCE_PS16")
+    else:
+        os.environ["AITER_MLA_REDUCE_PS16"] = saved
+    ok = nd_o == 0 and nd_l == 0 and nd_bad > 0 and taken == expect_used
+    print(
+        f"[ps16 {name}] prebuilt kernel {'used' if taken else 'not used'}, {seeds} seeds: output diff {nd_o}, "
+        f"lse diff {nd_l}, dropped-split diff {nd_bad}: {'pass' if ok else 'FAIL'}"
+    )
+    return ok
+
+
 def main():
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
@@ -622,6 +711,11 @@ def main():
                     use_fmap,
                     **kw,
                 )
+
+    if 512 in head_dims and dtypes.bf16 in out_dtypes:
+        if torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx942"):
+            for case in PS16_CASES:
+                all_ok &= run_ps16_case(*case)
 
     df = pd.DataFrame(df)
     df_md = df.to_markdown(index=False)
