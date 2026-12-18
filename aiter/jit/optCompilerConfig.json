@@ -2473,6 +2473,21 @@
         "torch_exclude": "True",
         "blob_gen_cmd": "''"
     },
+    "module_mla_decode_a16w8_qh16_gfx942": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/kernels/mla/mla_decode_a16w8_qh16_gfx942.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/mla/mla_decode_a16w8_qh16_gfx942.hpp'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [
+            "'-mllvm --amdgpu-mfma-vgpr-form'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
     "module_mla_decode_opus": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/kernels/mla/opus_mla_decode_fwd.cu'",
