@@ -224,33 +224,33 @@ def launch_gemm_a8w8_256x256(
         (128, 256, 128, 2, 2, 4),
         (128, 256, 128, 2, 2, 3),
     ), "only the tuned 2x2-wave profiles are supported"
-    assert not n_major or (split_k == 1 and not batched and persistent_n_tiles == 1), (
-        "n_major needs split_k 1, no batch and no persistent tiles"
-    )
+    assert not n_major or (
+        split_k == 1 and not batched and persistent_n_tiles == 1
+    ), "n_major needs split_k 1, no batch and no persistent tiles"
     assert 1 <= cluster_n < 16, f"cluster_n must be 1..15, got {cluster_n}"
     assert split_k in (1, 2, 4, 8), f"split_k must be 1/2/4/8, got {split_k}"
-    assert m_run_cap >= 1 and m_run_cap & (m_run_cap - 1) == 0, (
-        f"m_run_cap must be a power of two, got {m_run_cap}"
-    )
-    assert persistent_n_tiles >= 1, (
-        f"persistent_n_tiles must be >= 1, got {persistent_n_tiles}"
-    )
-    assert persistent_n_tiles == 1 or split_k == 1, (
-        "persistent_n_tiles>1 requires split_k=1"
-    )
+    assert (
+        m_run_cap >= 1 and m_run_cap & (m_run_cap - 1) == 0
+    ), f"m_run_cap must be a power of two, got {m_run_cap}"
+    assert (
+        persistent_n_tiles >= 1
+    ), f"persistent_n_tiles must be >= 1, got {persistent_n_tiles}"
+    assert (
+        persistent_n_tiles == 1 or split_k == 1
+    ), "persistent_n_tiles>1 requires split_k=1"
     assert xcd_swizzle >= 0, f"xcd_swizzle must be >= 0, got {xcd_swizzle}"
     # The launch checks that xcd_swizzle > 1 is a multiple of its cluster_m.
-    assert not xcd_swizzle or (split_k == 1 and not batched), (
-        f"xcd_swizzle needs split_k=1 and no batching, got {xcd_swizzle}"
-    )
+    assert not xcd_swizzle or (
+        split_k == 1 and not batched
+    ), f"xcd_swizzle needs split_k=1 and no batching, got {xcd_swizzle}"
     cluster_splitk = fused_splitk and split_k > 1
-    assert not fused_splitk or (split_k > 1 and tile_m % split_k == 0), (
-        "a fused split-K epilogue needs split_k > 1 dividing tile_m"
-    )
+    assert not fused_splitk or (
+        split_k > 1 and tile_m % split_k == 0
+    ), "a fused split-K epilogue needs split_k > 1 dividing tile_m"
     cluster_k = split_k if cluster_splitk else 1
-    assert use_cluster or cluster_n * cluster_k == 1, (
-        "a plain launch has no cluster_n or K splits"
-    )
+    assert (
+        use_cluster or cluster_n * cluster_k == 1
+    ), "a plain launch has no cluster_n or K splits"
     # Keep multicast peers together through the 6144-K loop and the
     # four-buffer short-K grid. The two-buffer persistent grid runs ahead.
     short_ring = iod_k == 1280 and num_buffers == 4 and persistent_n_tiles == 1
@@ -388,9 +388,9 @@ def launch_gemm_a8w8_256x256(
     # 32 columns, both staged in LDS. A 32-column group is two adjacent 16x16
     # tiles of one wave, so wmma_n_rep must be even.
     C8_ROW = tile_n + 16
-    assert not fuse_quant_out or (wmma_n_rep % 2 == 0 and tile_n % 32 == 0), (
-        "fuse_quant_out needs an even wmma_n_rep"
-    )
+    assert not fuse_quant_out or (
+        wmma_n_rep % 2 == 0 and tile_n % 32 == 0
+    ), "fuse_quant_out needs an even wmma_n_rep"
     # The e4m3 tile goes out through a TDM store, so after the input fence the
     # staged bytes sit at the arena tail and the head holds the per-wave flush
     # scratch: the layout gemm_a8w8_gfx1250.py uses for its staged C.
@@ -446,9 +446,9 @@ def launch_gemm_a8w8_256x256(
         and Q_END <= lds_cap
         and q_fits
     )
-    assert not rotate_n or c_relocate, (
-        "rotate_n needs persistent C relocation (single-stage A-scale, nb2/nb4 _ps)"
-    )
+    assert (
+        not rotate_n or c_relocate
+    ), "rotate_n needs persistent C relocation (single-stage A-scale, nb2/nb4 _ps)"
     if c_relocate:
         ARENA_B = max(ARENA_B, Q_END)
     # C goes LDS -> VGPR -> buffer_store, so the next tile's slot-1 refill waits
@@ -458,9 +458,7 @@ def launch_gemm_a8w8_256x256(
     C_VMEM = c_vmem_store
     assert not C_VMEM or (
         c_relocate and num_buffers == 2 and warp_tile_n == 128 and not batched
-    ), (
-        "c_vmem_store needs persistent nb2 C relocation (warp_tile_n=128) without batching"
-    )
+    ), "c_vmem_store needs persistent nb2 C relocation (warp_tile_n=128) without batching"
     short_drain = c_relocate and num_buffers == 2 and b_scale_32x32 and not batched
     C_STORE_TH_NT = 1  # keeps C from evicting the next tile's A/B in L2
     # Drain K-steps whose freed slot takes the next tile's matching K-step, and how
@@ -1673,23 +1671,23 @@ def launch_gemm_a8w8_256x256(
                 else ([], [])
             )
             n_q2 = n_slots - SLACK
-            assert len(early) - n_q2 <= n_slots - len(tail), (
-                "seed thunks overflow Q2 + Q3"
-            )
+            assert len(early) - n_q2 <= n_slots - len(
+                tail
+            ), "seed thunks overflow Q2 + Q3"
             q2 = {SLACK - 1: _wait_refill}
             q2.update({SLACK + i: t for i, t in enumerate(early[:n_q2])})
             q3 = {i: t for i, t in enumerate(early[n_q2:])}
             tail_base = len(q3) if const_expr(SEED_BANKS == 2) else n_slots - len(tail)
             tail_at = [tail_base + i for i in range_constexpr(len(tail))]
-            assert not (set(tail_at) & set(q3)), (
-                "tail seeds collide with the Q3 early seeds"
-            )
+            assert not (
+                set(tail_at) & set(q3)
+            ), "tail seeds collide with the Q3 early seeds"
             q3.update(dict(zip(tail_at, tail)))
 
             def _seq(thunks, start=0):
-                assert start + len(thunks) <= n_slots, (
-                    "producer thunks overflow the quadrant"
-                )
+                assert (
+                    start + len(thunks) <= n_slots
+                ), "producer thunks overflow the quadrant"
                 return {start + i: t for i, t in enumerate(thunks)}
 
             sched_fence = lambda: rocdl.sched_barrier(0)
