@@ -106,7 +106,7 @@ def _src_key(*fnames: str) -> str:
     """content hash of sibling source files: smallm.py's device functions are reached through
     kc at trace time, outside the JIT cache key's closure scan, so its kernel names carry it
     """
-    h = hashlib.sha1()
+    h = hashlib.sha1(usedforsecurity=False)
     for fname in fnames:
         with open(
             os.path.join(os.path.dirname(os.path.abspath(__file__)), fname), "rb"

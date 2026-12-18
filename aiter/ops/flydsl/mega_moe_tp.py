@@ -275,6 +275,9 @@ class MegaMoeTP:
                 f"MegaMoeTP: bigm_min_tokens {bmin} < {PAD * cfg.world_size} (the big-M "
                 f"kernel runs at least {PAD} local rows)"
             )
+        if self.bigm_m and cfg.act_dtype == "fp8":
+            # On fp8, the small engine has no LB schedule and stops at DYN_MAX global tokens.
+            self.bigm_m = min(self.bigm_m, fp8_small_cap + 1)
         # (ar with the MXFP8 second hop -- ar_gather "auto", quantized comm -- : the LB
         # schedule measured faster than big-M up to what the small engine holds, e.g. M3.1
         # tp4 8192 tokens 1498 vs 1549 us)
@@ -647,9 +650,9 @@ class MegaMoeTP:
         of these local token counts (tail / tail_bf16: their fused-tail variants). When the
         big-M path is reachable (max_local_tokens >= bigm_m) it is set up (SDMA queues, arena)
         and (warmup) every big-M kernel a batch up to max_local_tokens can launch is compiled
-        (or loaded from the disk cache) and run once: with tail / tail_bf16 its fused-tail
-        variant (what a fused caller launches), else the plain one. Then no big-M batch
-        compiles while serving (a compile stalls every rank) or inside CUDA graph capture.
+        (or loaded from the disk cache) and run once: always the plain variant and, with
+        tail / tail_bf16, its fused-tail variant too. Then no big-M batch compiles while
+        serving (a compile stalls every rank) or inside CUDA graph capture.
         """
         ts = [local_tokens] if isinstance(local_tokens, int) else list(local_tokens)
         ar = self.cfg.comm_mode == "ar"
@@ -668,7 +671,8 @@ class MegaMoeTP:
         rows = b.io_rows_per_kernel(self.bigm_m, hi)
         if hasattr(b, "prepare_chunks"):
             b.prepare_chunks([*ts, *rows, hi])
-        b.precompile(rows, b.tailq(btail, self.engine.tn_local, ar))
+        for use_tail in (False, True) if btail else (False,):
+            b.precompile(rows, b.tailq(use_tail, self.engine.tn_local, ar))
         cfg, dev = self.cfg, b.device
         for m in rows:
             m = m * cfg.world_size if ar else m  # (ar: the replicated batch)
@@ -689,13 +693,12 @@ class MegaMoeTP:
             tw = torch.full(
                 (m, cfg.topk), 1.0 / cfg.topk, dtype=torch.float32, device=dev
             )
+            self.forward(x, tw, ids)
+            if ar and m > 1 and hasattr(b, "prepare_chunks"):
+                self.forward(x[:-1], tw[:-1], ids[:-1])
             if btail:
                 res = torch.zeros_like(x)
                 self.forward(x, tw, ids, tail=(res, res, x[0]), bf16=tail_bf16)
-            else:
-                self.forward(x, tw, ids)
-                if ar and m > 1 and hasattr(b, "prepare_chunks"):
-                    self.forward(x[:-1], tw[:-1], ids[:-1])
             torch.cuda.synchronize()
 
     @property
