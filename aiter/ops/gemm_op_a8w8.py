@@ -6,6 +6,7 @@ import functools
 import math
 import operator
 import re
+import sys
 from pathlib import Path
 
 import pandas as pd
@@ -3146,8 +3147,8 @@ def _validate_mxfp8_tuned_config(
 ):
     """Check the saved launch before allocating partials; match the native guards."""
     splitk = _mxfp8_config_int(config["splitK"], "splitK")
-    if "_tap" in config["kernelName"]:
-        raise ValueError("TAP kernels require explicit TAP-repacked B/ScaleB")
+    if "_tap" in config["kernelName"] or "_iod" in config["kernelName"]:
+        raise ValueError("TAP/IOD kernels require explicit TAP-repacked B/ScaleB")
     asm_dir = get_mxfp8_asm_dir(gfx)
     kernel = _mxfp8_kernel_configs(asm_dir)[config["kernelName"]]
     if (
@@ -3171,6 +3172,29 @@ def _validate_mxfp8_tuned_config(
                 f"128x128 requires complete clusters: M%{m_align}==0, "
                 f"N%{n_align}==0 and K>={_MXFP8_128_MIN_K}"
             )
+    if "_pf3" in config["kernelName"]:
+        knl_name = config["kernelName"]
+        if (
+            splitk < 1
+            or K % splitk != 0
+            or M % (256 * cluster_y) != 0
+            or N % 1024 != 0
+            or (K // splitk) < 1024
+            or (K // splitk) % 512 != 0
+        ):
+            raise ValueError("shape does not satisfy _pf3 alignment requirements")
+        if cluster_y == 2:
+            exp_k = 16384
+            for tag, kval in (
+                ("_k7168_ps_pf3", 7168),
+                ("_k3072_ps_pf3", 3072),
+                ("_k1536_ps_pf3", 1536),
+            ):
+                if tag in knl_name:
+                    exp_k = kval
+                    break
+            if K != exp_k:
+                raise ValueError(f"4x2 _pf3 kernel requires K=={exp_k}, got K={K}")
     _validate_mxfp8_splitk(M, N, K, splitk, kernel)
     return dict(config, splitK=splitk)
 
@@ -3381,16 +3405,26 @@ def gemm_a8w8_mxfp8(
     kernelName, splitk = _resolve_mxfp8_gemm_config(
         M, N, K, a_preshuffle, dtype, kernelName, splitk
     )
-    if kernelName and "_tap" in kernelName:
+    if kernelName and ("_tap" in kernelName or "_iod" in kernelName):
         from aiter.ops.gemm_tap import is_tap_packed, verify_cluster_bijection
 
-        if not (is_tap_packed(B, "mxfp8") and is_tap_packed(ScaleB, "mxfp8")):
+        if not (
+            is_tap_packed(B, "mxfp8", role="B", N=N, K=K)
+            and is_tap_packed(ScaleB, "mxfp8", role="ScaleB", N=N, K=K)
+        ):
             raise ValueError(
-                f"{kernelName} requires TAP-repacked MXFP8 B and ScaleB from prepare_mxfp8_tap"
+                f"{kernelName} requires TAP-repacked MXFP8 B and ScaleB matching ({N}, {K}) from prepare_mxfp8_tap"
             )
         cy = 2 if "_4x2_" in kernelName else 4
         verify_cluster_bijection(
             A.device, (256 // (4 * cy)) * 4, cy, 4, cy, 1 if cy == 4 else 2
+        )
+    elif (_tap_mod := sys.modules.get("aiter.ops.gemm_tap")) is not None and (
+        int(B.data_ptr()) in _tap_mod._LIVE_TAP_ARENAS
+        or int(ScaleB.data_ptr()) in _tap_mod._LIVE_TAP_ARENAS
+    ):
+        raise ValueError(
+            "TAP-repacked B/ScaleB cannot be passed to a non-TAP/IOD MXFP8 kernel"
         )
     if splitk > 1:
         _mxfp8fp4_gemm_validate(

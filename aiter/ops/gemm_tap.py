@@ -282,7 +282,23 @@ extern "C" void tap_free_raw(void *raw) {
 _INIT_LOCK = threading.RLock()
 _LIB = None
 _VERIFIED_MAPS: set[tuple[int, int, int, int, int, int]] = set()
-_LIVE_TAP_ARENAS: dict[int, set[tuple[int, str]]] = {}
+_LIVE_TAP_ARENAS: dict[
+    int,
+    set[tuple[int, str, str | None, int | None, int | None, tuple[int, ...]]],
+] = {}
+_F4_TUNE_SNAPSHOT_READY = False
+_F4_TUNE_SNAPSHOT: str | None = None
+
+
+def snapshot_f4_tune_env() -> str | None:
+    """Snapshot AITER_F4GEMM_TUNE once on the first persistent MXFP4 launch, matching asm_f4gemm.cu."""
+    global _F4_TUNE_SNAPSHOT_READY, _F4_TUNE_SNAPSHOT
+    if not _F4_TUNE_SNAPSHOT_READY:
+        with _INIT_LOCK:
+            if not _F4_TUNE_SNAPSHOT_READY:
+                _F4_TUNE_SNAPSHOT = os.environ.get("AITER_F4GEMM_TUNE")
+                _F4_TUNE_SNAPSHOT_READY = True
+    return _F4_TUNE_SNAPSHOT
 
 
 def _free_tap_arena(lib, raw_ptr: int, arena_ptr: int) -> None:
@@ -290,14 +306,37 @@ def _free_tap_arena(lib, raw_ptr: int, arena_ptr: int) -> None:
     lib.tap_free_raw(ctypes.c_void_p(raw_ptr))
 
 
-def is_tap_packed(t: torch.Tensor, tap_format: str) -> bool:
-    """Check whether tensor t is backed by a live phase-0 TAP arena packed for tap_format."""
-    if not isinstance(t, torch.Tensor) or t.device.type != "cuda":
+def is_tap_packed(
+    t: torch.Tensor,
+    tap_format: str,
+    *,
+    role: str | None = None,
+    N: int | None = None,
+    K: int | None = None,
+) -> bool:
+    """Check whether tensor t is backed by a live phase-0 TAP arena matching shape and launch metadata."""
+    if (
+        not isinstance(t, torch.Tensor)
+        or t.device.type != "cuda"
+        or not t.is_contiguous()
+    ):
         return False
     tags = _LIVE_TAP_ARENAS.get(int(t.data_ptr()))
     if not tags:
         return False
-    return (t.numel() * t.element_size(), tap_format) in tags
+    log_bytes = t.numel() * t.element_size()
+    shape = tuple(int(d) for d in t.shape)
+    for t_bytes, t_fmt, t_role, t_n, t_k, t_shape in tags:
+        if t_bytes != log_bytes or t_fmt != tap_format or t_shape != shape:
+            continue
+        if role is not None and t_role != role:
+            continue
+        if N is not None and t_n != N:
+            continue
+        if K is not None and t_k != K:
+            continue
+        return True
+    return False
 
 
 def _resolve_device_index(device: torch.device | str | int) -> int:
@@ -495,16 +534,26 @@ class ContigTAPTensor(torch.Tensor):
         tap_format: str,
         backing_tensor: torch.Tensor,
         backing_bytes: int,
+        *,
+        role: str | None = None,
+        packed_n: int | None = None,
+        packed_k: int | None = None,
     ) -> ContigTAPTensor:
         out = t.as_subclass(ContigTAPTensor)
         out._tap_format = tap_format
         out._tap_backing_tensor = backing_tensor
         out._tap_backing_bytes = backing_bytes
+        out._tap_role = role
+        out._tap_packed_n = packed_n
+        out._tap_packed_k = packed_k
         if out.device.type == "cuda":
             ptr = int(out.data_ptr())
             logical_bytes = out.numel() * out.element_size()
+            shape = tuple(int(d) for d in out.shape)
             with _INIT_LOCK:
-                _LIVE_TAP_ARENAS.setdefault(ptr, set()).add((logical_bytes, tap_format))
+                _LIVE_TAP_ARENAS.setdefault(ptr, set()).add(
+                    (logical_bytes, tap_format, role, packed_n, packed_k, shape)
+                )
         return out
 
     @classmethod
@@ -526,6 +575,9 @@ class ContigTAPTensor(torch.Tensor):
         )
         log_bytes = self.numel() * self.element_size()
         tap_fmt = getattr(self, "_tap_format", None)
+        tap_role = getattr(self, "_tap_role", None)
+        tap_n = getattr(self, "_tap_packed_n", None)
+        tap_k = getattr(self, "_tap_packed_k", None)
 
         # Always allocate a fresh, strictly disjoint phase-0 arena per deepcopy
         # so run_perftest cold-L2 rotation never shares weights across iterations.
@@ -541,10 +593,16 @@ class ContigTAPTensor(torch.Tensor):
         out._tap_format = tap_fmt
         out._tap_backing_bytes = full_bytes
         out._tap_backing_tensor = buf
+        out._tap_role = tap_role
+        out._tap_packed_n = tap_n
+        out._tap_packed_k = tap_k
         if tap_fmt is not None and out.device.type == "cuda":
             ptr = int(out.data_ptr())
+            shape = tuple(int(d) for d in out.shape)
             with _INIT_LOCK:
-                _LIVE_TAP_ARENAS.setdefault(ptr, set()).add((log_bytes, tap_fmt))
+                _LIVE_TAP_ARENAS.setdefault(ptr, set()).add(
+                    (log_bytes, tap_fmt, tap_role, tap_n, tap_k, shape)
+                )
         memo[id(self)] = out
         return out
 
@@ -592,7 +650,13 @@ def pack_mxfp8_tap_into(
     bv_swapped = torch.where(par_b[:, :, None, None, None], bv.flip(dims=[3]), bv)
     b_arena.copy_(bv_swapped.reshape(-1))
 
-    qs_cnt = T // 16
+    qs_cnt = (T + 15) // 16
+    if T % 16:
+        padded = torch.full(
+            (outer, 2, 4, 8, qs_cnt * 16, 128), 0x7F, device=dev, dtype=torch.uint8
+        )
+        padded[..., :T, :].copy_(sb_pad.view(outer, 2, 4, 8, T, 128))
+        sb_pad = padded
     sv = (
         sb_pad.view(outer, 2, 4, 8, qs_cnt, 16, 128)
         .permute(0, 2, 4, 1, 5, 3, 6)
@@ -619,11 +683,22 @@ def prepare_mxfp8_tap(
     cluster_y: int = 4,
 ):
     """Repack preshuffled MXFP8 B and E8M0 sB into contiguous phase-0 TAP arenas."""
-    if M <= 0 or N <= 0 or N % 256 != 0 or K < 2048 or K % 2048 != 0:
+    tail4x2 = (
+        M == 512
+        and cluster_y == 2
+        and splitk == 1
+        and N > 0
+        and N % 1024 == 0
+        and K >= 1536
+        and K % 512 == 0
+    )
+    if not tail4x2 and (M <= 0 or N <= 0 or N % 256 != 0 or K < 2048 or K % 2048 != 0):
         raise ValueError(
             f"MXFP8 TAP requires M>0, N%256==0 and K%2048==0 (got {M}x{N}x{K})"
         )
-    if splitk < 1 or (splitk & (splitk - 1)) != 0 or (K // splitk) % 2048 != 0:
+    if not tail4x2 and (
+        splitk < 1 or (splitk & (splitk - 1)) != 0 or (K // splitk) % 2048 != 0
+    ):
         raise ValueError(
             f"MXFP8 TAP requires power-of-two splitk with (K//splitk)%2048==0 (got K={K}, splitk={splitk})"
         )
@@ -632,7 +707,7 @@ def prepare_mxfp8_tap(
 
     N_pad = ((N + 2047) // 2048) * 2048
     b_full = N_pad * K
-    sb_full = N_pad * (K // 32)
+    sb_full = N_pad * (((K + 2047) // 2048) * 64)
     if b_full > _MAX_PAYLOAD_BYTES or sb_full > _MAX_PAYLOAD_BYTES:
         raise ValueError(
             f"MXFP8 TAP requires arena <= {_MAX_PAYLOAD_BYTES} bytes (got B={b_full} for {M}x{N}x{K})"
@@ -654,12 +729,18 @@ def prepare_mxfp8_tap(
         "mxfp8",
         b_arena,
         b_full,
+        role="B",
+        packed_n=N,
+        packed_k=K,
     )
     sB_out = ContigTAPTensor.wrap(
         sb_arena[: N * (K // 32)].view(sB_shuf.dtype).view(sB_shuf.shape),
         "mxfp8",
         sb_arena,
         sb_full,
+        role="ScaleB",
+        packed_n=N,
+        packed_k=K,
     )
     return B_out, sB_out
 
@@ -697,13 +778,19 @@ def pack_mxfp4_tap_into(
     dst8.view(-1, U).index_copy_(0, idx, blocks.reshape(-1, U))
 
 
-def _resolve_f4_launch_geometry(M: int, N: int) -> tuple[int, int, int, int]:
+def _resolve_f4_launch_geometry(
+    M: int, N: int, *, use_snapshot: bool = False
+) -> tuple[int, int, int, int]:
     """Mirror asm_f4gemm.cu get_launch_geometry(M, N) to validate cluster_x=4, cluster_y in {2,4}, even grid_x."""
-    tune = os.environ.get("AITER_F4GEMM_TUNE")
+    tune = (
+        snapshot_f4_tune_env()
+        if use_snapshot
+        else os.environ.get("AITER_F4GEMM_TUNE")
+    )
     if tune is not None:
         parts = tune.split(",")
         if len(parts) != 3 or not all(
-            p.strip().isdigit() and int(p) > 0 for p in parts
+            p.isascii() and p.isdigit() and int(p) > 0 for p in parts
         ):
             raise ValueError(f"Invalid AITER_F4GEMM_TUNE={tune!r}")
         cx, cy, gy = (int(p) for p in parts)
@@ -711,6 +798,8 @@ def _resolve_f4_launch_geometry(M: int, N: int) -> tuple[int, int, int, int]:
             (cx & (cx - 1)) != 0
             or (cy & (cy - 1)) != 0
             or (gy & (gy - 1)) != 0
+            or cx > 8
+            or cy > 8
             or cx * cy < 2
             or cx * cy > 16
             or gy > 256 // (cx * cy)
@@ -746,7 +835,7 @@ def prepare_mxfp4_tap(
         raise ValueError(
             f"MXFP4 256x256 TAP requires M>0, N%1024==0 and K%256==0 (got {M}x{N}x{K})"
         )
-    gx, gy, cx, cy = _resolve_f4_launch_geometry(M, N)
+    gx, gy, cx, cy = _resolve_f4_launch_geometry(M, N, use_snapshot=True)
     if cx != 4 or cy not in (2, 4) or gx < 2 or gx % 2 != 0:
         raise ValueError(
             f"MXFP4 256x256 TAP requires launch cluster_x=4, cluster_y in {{2,4}}, even grid_x>=2 "
@@ -782,11 +871,17 @@ def prepare_mxfp4_tap(
         "mxfp4",
         b_arena,
         b_full,
+        role="B",
+        packed_n=N,
+        packed_k=K,
     )
     sB_out = ContigTAPTensor.wrap(
         sb_arena[:sb_log].view(sB_shuf.dtype).view(sB_shuf.shape),
         "mxfp4",
         sb_arena,
         sb_full,
+        role="ScaleB",
+        packed_n=N,
+        packed_k=K,
     )
     return B_out, sB_out

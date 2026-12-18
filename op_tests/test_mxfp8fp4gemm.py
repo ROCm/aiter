@@ -489,7 +489,13 @@ def test_gemm(
         )
 
     tap_unsup = None
-    if intype == "a8w8" and outtype == "bf16" and apre and knl and "_tap" in knl:
+    if (
+        intype == "a8w8"
+        and outtype == "bf16"
+        and apre
+        and knl
+        and ("_tap" in knl or "_iod" in knl)
+    ):
         from aiter.ops.gemm_tap import prepare_mxfp8_tap
 
         try:
@@ -627,9 +633,20 @@ def test_gemm(
         ret[f"{name} result"] = (
             "failed" if accuracy_error is not None else _verdict(err)
         )
-        if check_stock and knl and "_ps_tapE" in knl:
-            stock_knl = knl.replace("52f8gemm_", "48f8gemm_").replace(
-                "_ps_tapE", "_psE"
+        if (
+            check_stock
+            and knl
+            and any(tag in knl for tag in ("_ps_tapE", "_ps_iodE", "_ps_pf3E"))
+        ):
+            stock_knl = (
+                knl.replace("58f8gemm_", "48f8gemm_")
+                .replace("52f8gemm_", "48f8gemm_")
+                .replace("_k7168_ps_pf3E", "_psE")
+                .replace("_k3072_ps_pf3E", "_psE")
+                .replace("_k1536_ps_pf3E", "_psE")
+                .replace("_ps_tapE", "_psE")
+                .replace("_ps_iodE", "_psE")
+                .replace("_ps_pf3E", "_psE")
             )
             if no_reduce:
                 stock_out = torch.full_like(partials, float("nan"))

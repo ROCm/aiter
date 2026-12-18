@@ -31,6 +31,8 @@ def _physical_home(arena_off: int) -> int:
         (2048, 2048, 1),
         (7168, 4096, 2),
         (4096, 4096, 1),
+        (6144, 1536, 1),
+        (7168, 3072, 1),
     ],
 )
 def test_mxfp8_tap_pack_matches_shader_formula(N: int, K: int, splitk: int):
@@ -39,7 +41,7 @@ def test_mxfp8_tap_pack_matches_shader_formula(N: int, K: int, splitk: int):
     sB_shuf = torch.randint(0, 256, (N, K // 32), dtype=torch.uint8)
     N_pad = ((N + 2047) // 2048) * 2048
     b_arena = torch.empty(N_pad * K, dtype=torch.uint8)
-    sb_arena = torch.empty(N_pad * (K // 32), dtype=torch.uint8)
+    sb_arena = torch.empty(N_pad * (((K + 2047) // 2048) * 64), dtype=torch.uint8)
     pack_mxfp8_tap_into(B_shuf, sB_shuf, b_arena, sb_arena, N, K)
 
     T = K // 128
@@ -137,6 +139,14 @@ def test_f4_launch_geometry_resolution(monkeypatch):
     with pytest.raises(ValueError):
         _resolve_f4_launch_geometry(4096, 4096)
 
+    # Verify snapshot parity: changing env after first snapshot keeps original geometry
+    monkeypatch.setattr(tap_mod, "_F4_TUNE_SNAPSHOT_READY", False)
+    monkeypatch.setattr(tap_mod, "_F4_TUNE_SNAPSHOT", None)
+    monkeypatch.delenv("AITER_F4GEMM_TUNE", raising=False)
+    assert _resolve_f4_launch_geometry(1024, 2048, use_snapshot=True) == (16, 1, 4, 4)
+    monkeypatch.setenv("AITER_F4GEMM_TUNE", "4,1,1")
+    assert _resolve_f4_launch_geometry(1024, 2048, use_snapshot=True) == (16, 1, 4, 4)
+
 
 def test_contig_tap_tensor_torch_function_and_distinct_deepcopy():
     raw = torch.arange(16, dtype=torch.float32)
@@ -180,15 +190,28 @@ def test_gpu_tap_kernels_end_to_end():
     dev = torch.device("cuda:0")
     torch.manual_seed(42)
 
-    # 1. MXFP8 TAP 4x2 (M=512, N=7168, K=4096, splitk=2) & 4x4 (M=1024, N=2048, K=2048)
-    for M, N, K, sk, cy, knl_s, knl_t in [
+    # 1. MXFP8 4x2 (including short-K 1536) & 4x4 across _pf3, _iod, and _tap
+    for M, N, K, sk, cy, knl_s, knl_pf, knl_iod, knl_tap in [
         (
             512,
             7168,
-            4096,
+            16384,
             2,
             2,
             "_ZN5aiter48f8gemm_bf16_mxfp8fp8_ABpreShuffle_256x256_4x2_psE",
+            "_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_256x256_4x2_ps_pf3E",
+            "_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_256x256_4x2_ps_iodE",
+            "_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_256x256_4x2_ps_tapE",
+        ),
+        (
+            512,
+            8192,
+            1536,
+            1,
+            2,
+            "_ZN5aiter48f8gemm_bf16_mxfp8fp8_ABpreShuffle_256x256_4x2_psE",
+            "_ZN5aiter58f8gemm_bf16_mxfp8fp8_ABpreShuffle_256x256_4x2_k1536_ps_pf3E",
+            "_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_256x256_4x2_ps_iodE",
             "_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_256x256_4x2_ps_tapE",
         ),
         (
@@ -198,6 +221,8 @@ def test_gpu_tap_kernels_end_to_end():
             1,
             4,
             "_ZN5aiter48f8gemm_bf16_mxfp8fp8_ABpreShuffle_256x256_4x4_psE",
+            "_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_256x256_4x4_ps_pf3E",
+            "_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_256x256_4x4_ps_iodE",
             "_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_256x256_4x4_ps_tapE",
         ),
     ]:
@@ -226,7 +251,9 @@ def test_gpu_tap_kernels_end_to_end():
                 b_sh, sb_sh, M, N, K, splitk=sk, cluster_y=cy
             )
         except RuntimeError as exc:
-            pytest.skip(f"Contiguous phase-0 arena unavailable: {exc}")
+            if "tap_alloc_phase0 failed" in str(exc):
+                pytest.skip(f"Contiguous phase-0 arena unavailable: {exc}")
+            raise
         y_stock = aiter.gemm_a8w8_mxfp8(
             a_sh,
             b_sh,
@@ -237,6 +264,26 @@ def test_gpu_tap_kernels_end_to_end():
             kernelName=knl_s,
             splitk=sk,
         )
+        y_pf = aiter.gemm_a8w8_mxfp8(
+            a_sh,
+            b_sh,
+            sa_sh,
+            sb_sh,
+            dtype=dtypes.bf16,
+            a_preshuffle=True,
+            kernelName=knl_pf,
+            splitk=sk,
+        )
+        y_iod = aiter.gemm_a8w8_mxfp8(
+            a_sh,
+            b_tap,
+            sa_sh,
+            sb_tap,
+            dtype=dtypes.bf16,
+            a_preshuffle=True,
+            kernelName=knl_iod,
+            splitk=sk,
+        )
         y_tap = aiter.gemm_a8w8_mxfp8(
             a_sh,
             b_tap,
@@ -244,15 +291,68 @@ def test_gpu_tap_kernels_end_to_end():
             sb_tap,
             dtype=dtypes.bf16,
             a_preshuffle=True,
-            kernelName=knl_t,
+            kernelName=knl_tap,
             splitk=sk,
         )
+        assert torch.equal(y_stock.view(torch.uint16), y_pf.view(torch.uint16))
+        assert torch.equal(y_stock.view(torch.uint16), y_iod.view(torch.uint16))
         assert torch.equal(y_stock.view(torch.uint16), y_tap.view(torch.uint16))
 
-    # 2. MXFP4 TAP 4x2 (512x7168x2048) & 4x4 (1024x2048x2048) + GPU deepcopy distinctness
+        if (M, N, K) == (1024, 2048, 2048):
+            with pytest.raises(ValueError):
+                aiter.gemm_a8w8_mxfp8(
+                    torch.empty((M, 4096), dtype=dtypes.fp8, device=dev),
+                    b_tap.view(1024, 4096),
+                    torch.empty((M, 128), dtype=dtypes.fp8_e8m0, device=dev),
+                    sb_tap.view(1024, 128),
+                    dtype=dtypes.bf16,
+                    a_preshuffle=True,
+                    kernelName=knl_tap,
+                    splitk=1,
+                )
+            # Reverse gate: TAP-repacked B/ScaleB must be rejected by non-TAP/IOD kernels
+            with pytest.raises(ValueError):
+                aiter.gemm_a8w8_mxfp8(
+                    a_sh,
+                    b_tap,
+                    sa_sh,
+                    sb_tap,
+                    dtype=dtypes.bf16,
+                    a_preshuffle=True,
+                    kernelName=knl_pf,
+                    splitk=1,
+                )
+            # Split-K capacity gate on 4x2 _pf3 (512 work units > 256 persistent TG limit)
+            with pytest.raises((RuntimeError, ValueError)):
+                aiter.gemm_a8w8_mxfp8(
+                    torch.empty((1024, 16384), dtype=dtypes.fp8, device=dev),
+                    torch.empty((8192, 16384), dtype=dtypes.fp8, device=dev),
+                    torch.empty((1024, 512), dtype=dtypes.fp8_e8m0, device=dev),
+                    torch.empty((8192, 512), dtype=dtypes.fp8_e8m0, device=dev),
+                    dtype=dtypes.bf16,
+                    a_preshuffle=True,
+                    kernelName="_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_256x256_4x2_ps_pf3E",
+                    splitk=4,
+                )
+
+    # 2. MXFP4 4x2 (512x7168x2048) & 4x4 (1024x2048x2048) across _pf3, _iod, _tap + M=0 empty batch
     knl_f4_s = "_ZN5aiter45f4gemm_bf16_mxfp4_ABpreShuffle_256x256_4x4_psE"
+    knl_f4_iod = "_ZN5aiter49f4gemm_bf16_mxfp4_ABpreShuffle_256x256_4x4_ps_iodE"
     knl_f4_t = "_ZN5aiter49f4gemm_bf16_mxfp4_ABpreShuffle_256x256_4x4_ps_tapE"
-    for M, N, K in [(512, 7168, 2048), (1024, 2048, 2048)]:
+    for M, N, K, knl_f4_pf in [
+        (
+            512,
+            7168,
+            2048,
+            "_ZN5aiter49f4gemm_bf16_mxfp4_ABpreShuffle_256x256_4x2_ps_pf3E",
+        ),
+        (
+            1024,
+            2048,
+            2048,
+            "_ZN5aiter49f4gemm_bf16_mxfp4_ABpreShuffle_256x256_4x4_ps_pf3E",
+        ),
+    ]:
         a4 = shuffle_weight_f4(
             torch.randint(0, 256, (M, K // 2), dtype=torch.uint8, device=dev).view(
                 dtypes.fp4x2
@@ -275,9 +375,32 @@ def test_gpu_tap_kernels_end_to_end():
             ),
             7,
         )
-        b4_tap, sb4_tap = tap_mod.prepare_mxfp4_tap(b4, sb4, M, N, K)
+        try:
+            b4_tap, sb4_tap = tap_mod.prepare_mxfp4_tap(b4, sb4, M, N, K)
+        except RuntimeError as exc:
+            if "tap_alloc_phase0 failed" in str(exc):
+                pytest.skip(f"Contiguous phase-0 arena unavailable: {exc}")
+            raise
         y4_s = aiter.gemm_mxfp4_asm(
             a4, b4, sa4, sb4, dtype=dtypes.bf16, a_preshuffle=True, kernelName=knl_f4_s
+        )
+        y4_pf = aiter.gemm_mxfp4_asm(
+            a4,
+            b4,
+            sa4,
+            sb4,
+            dtype=dtypes.bf16,
+            a_preshuffle=True,
+            kernelName=knl_f4_pf,
+        )
+        y4_iod = aiter.gemm_mxfp4_asm(
+            a4,
+            b4_tap,
+            sa4,
+            sb4_tap,
+            dtype=dtypes.bf16,
+            a_preshuffle=True,
+            kernelName=knl_f4_iod,
         )
         y4_t = aiter.gemm_mxfp4_asm(
             a4,
@@ -288,9 +411,32 @@ def test_gpu_tap_kernels_end_to_end():
             a_preshuffle=True,
             kernelName=knl_f4_t,
         )
+        assert torch.equal(y4_s.view(torch.uint16), y4_pf.view(torch.uint16))
+        assert torch.equal(y4_s.view(torch.uint16), y4_iod.view(torch.uint16))
         assert torch.equal(y4_s.view(torch.uint16), y4_t.view(torch.uint16))
 
         if (M, N) == (1024, 2048):
+            with pytest.raises(ValueError):
+                aiter.gemm_mxfp4_asm(
+                    a4,
+                    b4_tap,
+                    sa4,
+                    sb4_tap,
+                    dtype=dtypes.bf16,
+                    a_preshuffle=True,
+                    kernelName=knl_f4_pf,
+                )
+            # Empty-batch M=0 path with ordinary B/ScaleB must return empty output without raising
+            empty_out = aiter.gemm_mxfp4_asm(
+                a4[:0],
+                b4,
+                sa4[:0],
+                sb4,
+                dtype=dtypes.bf16,
+                a_preshuffle=True,
+                kernelName=knl_f4_t,
+            )
+            assert empty_out.shape == (0, N)
             rot = [b4_tap, *(copy.deepcopy(b4_tap) for _ in range(8))]
             assert len({t.data_ptr() for t in rot}) == 9
 

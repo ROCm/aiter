@@ -101,17 +101,38 @@ static bool is_tuned_geometry(const mxfp8fp4gemmConfig& cfg)
 
 static bool splitk_is_valid(int M, int N, int K, const mxfp8fp4gemmConfig& cfg, int splitk)
 {
-    if(cfg.knl_name.find("_tap") != std::string::npos)
+    const bool is_iod_knl = (cfg.knl_name.find("_tap") != std::string::npos ||
+                             cfg.knl_name.find("_iod") != std::string::npos);
+    const bool is_pf3_knl = (cfg.knl_name.find("_pf3") != std::string::npos);
+    if(is_iod_knl)
     {
-        if(M <= 0 || N <= 0 || K < 2048 || N % 256 != 0 || K % 2048 != 0)
+        const bool tail_4x2 = (M == 512 && cfg.cluster_y == 2 && splitk == 1 &&
+                               N > 0 && N % 1024 == 0 && K >= 1536 && K % 512 == 0);
+        if(!tail_4x2 && (M <= 0 || N <= 0 || K < 2048 || N % 256 != 0 || K % 2048 != 0))
             return false;
+    }
+    if(is_pf3_knl)
+    {
+        if(M <= 0 || N <= 0 || splitk < 1 || K % splitk != 0 ||
+           M % (256 * cfg.cluster_y) != 0 || N % 1024 != 0 ||
+           (K / splitk) < 1024 || (K / splitk) % 512 != 0)
+            return false;
+        if(cfg.cluster_y == 2)
+        {
+            const int expected_k =
+                (cfg.knl_name.find("_k7168_ps_pf3") != std::string::npos) ? 7168 :
+                (cfg.knl_name.find("_k3072_ps_pf3") != std::string::npos) ? 3072 :
+                (cfg.knl_name.find("_k1536_ps_pf3") != std::string::npos) ? 1536 : 16384;
+            if(K != expected_k)
+                return false;
+        }
     }
     if(splitk == 1)
         return true;
     if(!supports_splitk(cfg) || splitk < 1 || (splitk & (splitk - 1)) != 0 ||
        M <= 0 || N <= 0 || K <= 0)
         return false;
-    if(cfg.knl_name.find("_tap") != std::string::npos && (K / splitk) % 2048 != 0)
+    if(is_iod_knl && (K / splitk) % 2048 != 0)
         return false;
     // Match the shaders' PF_TILES: six stages for 64x512 MXFP4, four for
     // the other Split-K kernels. K is measured in elements, including MXFP4.
@@ -161,7 +182,9 @@ static std::tuple<std::string, int> get_heuristic_kernel(int M,
         if(el.first.find(arch_id) != 0)
             continue;
         const auto& cfg = el.second;
-        if(cfg.knl_name.find("_tap") != std::string::npos)
+        if(cfg.knl_name.find("_tap") != std::string::npos ||
+           cfg.knl_name.find("_iod") != std::string::npos ||
+           cfg.knl_name.find("_pf3") != std::string::npos)
             continue;
         if(cfg.b_intype != b_intype || cfg.a_preshuffle != a_preshuffle)
             continue;

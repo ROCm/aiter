@@ -609,7 +609,7 @@ def test_gemm(
                 y=y,
             )
 
-        if not out_fp8 and apre and knl and "_tap" in knl:
+        if not out_fp8 and apre and knl and ("_tap" in knl or "_iod" in knl):
             from aiter.ops.gemm_tap import prepare_mxfp4_tap
 
             try:
