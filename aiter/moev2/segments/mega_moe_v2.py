@@ -8,7 +8,8 @@ MORI symmetric-heap buffers, bundle plan and routes) per structure, owned by the
 segment, which adopts it or creates it at `prepare`. A call takes one of the instance's
 routes (`MegaMoEBundlePlan.route_for` of the call's `max_tokens`, the rows on its
 largest rank): the staged route (fixed-slot or compact dispatch, then stage 1 and
-stage 2), a small-input runtime, or the large-input runtime. Structure: `dispatch`
+stage 2), a small-input runtime, or the large-input runtime (on a `fused_only` plan,
+EP8 Kimi-K3, never the staged route). Structure: `dispatch`
 (the staged route's), `capacity` (`max_tok_per_rank`, which sizes the heap),
 `p2p_quant` (the staged GEMM2's payload to the peers; fp8 is lossy), `small_m` (the
 small-input capacities built) and `large_m` (whether the large-input route is built);
@@ -424,7 +425,8 @@ class MegaMoEV2Segment(Segment):
     # `MegaMoEV2.forward` and `forward_prequant`, in their order.
 
     def route(self, run_tokens: int, max_tokens, small_m: bool = True) -> tuple:
-        """`(route, capacity)` of the call (`_route`; None: the staged route)."""
+        """`(route, capacity)` of the call (`_route`; None: the staged route, or on a
+        `fused_only` plan the instance capacity)."""
         return self.mega._route(run_tokens, max_tokens, small_m=small_m)
 
     def check_prequant(self, run_tokens: int) -> None:
