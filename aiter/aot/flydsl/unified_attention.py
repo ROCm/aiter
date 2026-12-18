@@ -18,7 +18,7 @@ these jobs cover them. The linear layout is enrolled dense and as vLLM's K|V-pac
 page (K and V as strided views of one ``[pages, Hkv, page, 2 * D]`` buffer). vLLM
 ROCM_AITER_FA's 16- and 32-token K|V-packed pages are enrolled causal (its prefill;
 its decode routes to Triton) for the (Hkv, group) pairs of _AOT_SUBPAGE_HEADS.
-bf16 output also enrolls the packed split-KV keys (``num_kv_splits`` 2, 4, 8). The
+bf16 output also enrolls the packed split-KV keys (``num_kv_splits`` 2, 3, 4, 6, 8). The
 router picks a split count from the grid's workgroups and the KV length, so each
 split job steers its shape (``_steer_split``) until the router's own
 ``_packed_kv_splits`` returns that count, within the same ``batch_chunks`` bucket,

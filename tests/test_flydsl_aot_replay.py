@@ -1998,7 +1998,7 @@ def test_unified_attention_split_jobs_are_what_run_only_serves():
     dense = (4, 8, 64, None, True)
     assert kernels._split_aot_built(*dense, 2, 4.0)
     assert not kernels._split_aot_built(*dense, 1, 4.0)
-    assert not kernels._split_aot_built(*dense, 3, 4.0)  # not a split choice
+    assert not kernels._split_aot_built(*dense, 5, 4.0)  # not a split choice
     assert not kernels._split_aot_built(*dense, 4, 6.0)  # past the short-KV cap
     assert kernels._split_aot_built(*dense, 2, 6.0)
     assert not kernels._split_aot_built(8, 8, 64, None, True, 2, 4.0)  # dense Hkv=8
@@ -2077,13 +2077,13 @@ def test_unified_attention_split_choice_is_the_same_in_jit_and_run_only(monkeypa
     of shapes spanning the single-pass boundary and every split count."""
     seen = set()
     for total_q, kv in itertools.product(
-        (256, 512, 1024, 2048, 4096), (4096, 4160, 8192, 16384, 32768)
+        (256, 512, 1024, 2048, 4096), (4096, 4160, 8192, 12288, 16384, 24576, 32768)
     ):
         job = _under_filled(total_q=total_q, max_seqlen_q=total_q, max_seqlen_k=kv)
         jit = _launched_splits(monkeypatch, job, run_only=False)
         assert _launched_splits(monkeypatch, job, run_only=True) == jit, (total_q, kv)
         seen.add(jit)
-    assert {1, 2, 4, 8} <= seen
+    assert {1, 2, 3, 4, 6, 8} <= seen
 
 
 def test_the_planner_s_jobs_follow_the_cu_count():

@@ -99,7 +99,7 @@ _SPLIT_MIN_TILES = 32
 _SPLIT_MAX = 16
 # Split counts the router may pick. A few values keep the key space (and the AOT list) finite:
 # every count is its own compiled kernel.
-_SPLIT_CHOICES = (1, 2, 4, 8)
+_SPLIT_CHOICES = (1, 2, 3, 4, 6, 8)
 
 
 def _packed_kv_splits(num_wgs: int, max_seqlen_k: int, slots: int) -> int:
