@@ -175,8 +175,8 @@ def a8w6_tiles(tile_m, tile_n, N, m_tiles, E, stage1, ncu):
         and N // 128 * E * -(-routed // E) > ncu
     ):
         # 128x256 on two 128-wide slabs: 0.75-0.94x the stage time of 128x128 unless the
-        # 128x128 grid fits one round. Balanced estimate E * ceil(routed / E): <= 160
-        # rows per expert, so each routed expert has its own tiles
+        # 128x128 grid fits one round. Balanced estimate E * ceil(routed / E): <= 128
+        # rows per expert (pick_bm), so each routed expert has its own tiles
         return 128, 256, 3, False
     if stage1 and (tile_m, tile_n) == (256, 128) and 2 * t128 <= ncu:
         # half tiles: a 256x128 grid filling at most half the CUs runs 128x128 tiles

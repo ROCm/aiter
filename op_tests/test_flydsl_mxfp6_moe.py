@@ -495,31 +495,6 @@ def _spy_gemm(calls, build=True):
     return mock.patch.object(mk, "_get_compiled_gemm", spy)
 
 
-def _asked(calls):
-    """(stage kernels, h layouts) of recorded stage launches, as the configs name
-    them."""
-    kernels = [
-        policy.Mxfp6StageConfig(
-            tile_m=32 * c["FM"],
-            tile_n=32 * c["FN"],
-            ring=c["NSTAGE"],
-            group_m=c["GM"],
-            nt_weights=bool(c["NT_WEIGHTS"]),
-            pad_rows=bool(c["PAD_A"]),
-            warm=c["WARM"],
-            half_tiles=bool(c["HALF_TILES"]),
-        )
-        for c in calls
-    ]
-    return kernels, [c["H_TILE_STEP"] for c in calls]
-
-
-def _names(config, afmt):
-    """(stage kernels, h layouts) the stage launches of the op ask for with config."""
-    step = int(q.FORMATS[afmt][3] == 6 and config.h_layout == "tile_step")
-    return [config.stage1, config.stage2], [step, step]
-
-
 @contextlib.contextmanager
 def _host_only(calls):
     """The launch wrappers with nothing compiled and nothing launched; the GEMM kernel
