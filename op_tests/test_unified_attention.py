@@ -1052,6 +1052,118 @@ def check_split_count_rule():
         assert got == want, f"_cap_splits_for_workspace{args} = {got}, expected {want}"
 
 
+# sha256 of the sorted, newline-joined D128 AOT job names at 4c5ef7180e (520 jobs, before
+# split-grid coverage and the D256 shapes). Existing artifacts are matched by name, so
+# these must not change.
+_D128_AOT_NAMES_SHA = "b35a75dc92bcb6d1aeaf3b92374581d83c24c5ced8c00aa0b278b722c435abf0"
+
+
+def check_aot_key_parity():
+    """CPU check that the AOT enrollment and the run-only gate agree: job names are
+    unique, the original D128 names are unchanged, every Qwen3.8 D256 shape is built
+    at every page, every split-KV key the router reaches is enrolled, and D128 groups
+    3 and 6 are not. No kernel launches."""
+    import hashlib
+
+    from aiter.aot.flydsl import unified_attention as aot
+    from aiter.ops.flydsl.kernels.flash_attn_func_fp8_gfx950 import (
+        _fp8_rescale_threshold,
+    )
+
+    kernels = _kernels()
+    jobs = aot.default_jobs(256)
+    names = [j["kernel_name"] for j in jobs]
+    assert len(names) == len(set(names)), "duplicate AOT job names"
+    # The original set is the two-length sample of the D128 shapes; D256 names carry _d256.
+    sample = sorted(
+        j["kernel_name"]
+        for j in aot.default_jobs(256, all_splits=False)
+        if j["head_dim"] == 128
+    )
+    assert len(sample) == 520
+    digest = hashlib.sha256("\n".join(sample).encode()).hexdigest()
+    assert digest == _D128_AOT_NAMES_SHA, "D128 AOT job names changed"
+    assert set(sample) <= set(names)
+    assert all("_d256" in j["kernel_name"] for j in jobs if j["head_dim"] == 256)
+
+    def strides_of(layout, hkv, page):
+        return None if layout == "dense" else kernels._packed_kv_strides(hkv, 256, page)
+
+    # Every enrolled D256 job is one the gate serves.
+    for j in jobs:
+        if j["head_dim"] == 256:
+            hkv, page = j["num_kv_heads"], j["page"]
+            strides = strides_of(j["kv_layout"], hkv, page)
+            assert kernels._aot_built(
+                256, hkv, j["group"], page, strides, True, False
+            ), j["kernel_name"]
+    # And every call of a Qwen3.8 shape the gate serves has jobs: each page and layout,
+    # decode included (it reuses the single-pass keys).
+    pages = [(64, "dense"), (64, "packed"), (32, "packed"), (16, "packed")]
+    for (hkv, group), (page, layout) in itertools.product(
+        kernels._AOT_D256_HEADS, pages
+    ):
+        strides = strides_of(layout, hkv, page)
+        for decode in (False, True):
+            assert kernels._aot_built(256, hkv, group, page, strides, True, decode)
+        assert not kernels._aot_built(256, hkv, group, page, strides, False, False)
+        assert any(
+            j["head_dim"] == 256
+            and (j["num_kv_heads"], j["group"], j["page"], j["kv_layout"])
+            == (hkv, group, page, layout)
+            for j in jobs
+        ), (hkv, group, page, layout)
+    assert not kernels._aot_built(256, 1, 6, 16, None, True, False)  # dense sub-page
+    assert not kernels._aot_built(
+        256, 8, 6, 64, None, True, False
+    )  # not a Qwen3.8 shape
+    # D128 groups 3 and 6 stay un-enrolled; the Qwen3-VL shapes stay served.
+    for hkv, group in itertools.product((1, 4), (3, 6)):
+        for strides in (None, kernels._packed_kv_strides(hkv, 128, 64)):
+            for decode in (False, True):
+                assert not kernels._aot_built(
+                    128, hkv, group, 64, strides, True, decode
+                )
+    assert kernels._aot_built(128, 4, 8, 64, None, True, True)
+    assert kernels._aot_built(
+        128, 1, 8, 16, kernels._packed_kv_strides(1, 128, 16), True, False
+    )
+
+    # Every split-KV key the router reaches (max_seqlen_k up to 262144, max_seqlen_q
+    # from 2 up) has a job of the same shape and bucket.
+    built = {
+        (
+            j["head_dim"],
+            j["num_kv_heads"],
+            j["group"],
+            j["batch_chunks"],
+            j["threshold"],
+            j["interleaved"],
+            j["s_cap"],
+        )
+        for j in jobs
+        if j["out_dtype_str"] == "bf16" and j["causal"]
+    }
+    shapes = [(256, h, g) for h, g in kernels._AOT_D256_HEADS]
+    shapes += [(128, 4, g) for g in kernels._AOT_D128_GROUPS]
+    shapes += [(128, h, g) for h, g in kernels._AOT_SUBPAGE_HEADS]
+    for hd, hkv, group in shapes:
+        for chunks in kernels._buckets_for(True):
+            reach = aot._reachable_splits(hkv, group, hd, True, chunks)
+            for (thr, il, s_cap), (mq, tq, kv) in reach.items():
+                assert kernels._split_plan(hkv, hkv * group, hd, tq, mq, kv)[1] == s_cap
+                assert _fp8_rescale_threshold(kv) == thr
+                assert (hd, hkv, group, chunks, thr, il, s_cap) in built, (
+                    hd,
+                    hkv,
+                    group,
+                    chunks,
+                    thr,
+                    il,
+                    s_cap,
+                )
+
+
 def check_auto_precheck(dtype):
     """Auto routing skips FlyDSL's entry point on another arch. A causal batch that
     may hold a length-1 query row runs FlyDSL, auto and forced."""
@@ -1495,6 +1607,7 @@ def main():
         aiter.logger.info(
             "%s summary (markdown):\n%s", name, df.to_markdown(index=False)
         )
+    check_aot_key_parity()
     for dtype in args.dtype:
         check_triton_only_arg_routing(dtype)
         check_noncausal_decline(dtype)

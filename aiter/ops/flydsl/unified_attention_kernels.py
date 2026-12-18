@@ -81,9 +81,15 @@ _FP8_DTYPE = torch.float8_e4m3fn
 # packing one head per group is a no-op, so it keeps the unpacked body.
 _PACKED_BN64_GROUPS = (3, 4, 6, 8, 16)
 
-# KV head count of the AOT-built keys (Qwen3-VL); aiter/aot/flydsl/unified_attention.py
-# enrolls GQA groups _PACKED_BN64_GROUPS at this count.
+# AOT enrollment tables (aiter/aot/flydsl/unified_attention.py enrolls exactly these and
+# _aot_built reads them, so the run-only gate cannot drift from the enrolled key set).
+# D128, Qwen3-VL: Hkv=4 at GQA groups 16/8/4, dense/K|V-packed/5D-shuffled at 64-token
+# pages, causal and non-causal. Groups 3 and 6 of _PACKED_BN64_GROUPS are not enrolled at D128.
 _AOT_NUM_KV_HEADS = 4
+_AOT_D128_GROUPS = (16, 8, 4)
+# D256, Qwen3.8 per-rank (Hkv, GQA group): causal, linear cache only; dense at 64-token pages,
+# K|V-packed at 64 and _SUBPAGE_SIZES (vLLM presents 16-token pages).
+_AOT_D256_HEADS = ((4, 6), (2, 6), (1, 6), (1, 3), (1, 16), (1, 8))
 
 # (Hkv, GQA group) of the causal K|V-packed sub-page keys AOT builds: vLLM
 # ROCM_AITER_FA's prefill for Qwen3-VL, Qwen3, Qwen3-Next and Qwen3.5 per GPU.
@@ -668,20 +674,30 @@ def _interleaved(num_kv_heads, causal, total_q, max_seqlen_q, num_seqs) -> bool:
     return num_kv_heads < 4 and causal and total_q == max_seqlen_q * num_seqs
 
 
-def _aot_built(num_kv_heads, group, page_size, kv_strides, causal, decode) -> bool:
+def _aot_built(
+    head_size, num_kv_heads, group, page_size, kv_strides, causal, decode
+) -> bool:
     """Whether AOT builds the key of a call that run-only must otherwise decline:
-    decode reuses the packed prefill keys, built at _AOT_NUM_KV_HEADS, and only
-    vLLM's K|V-packed strides have strided or sub-page keys. Other dense or
-    shuffled 64-token prefill shapes are not listed here; they raise on a miss."""
+    decode reuses the packed prefill keys (the single-pass ones), and only vLLM's
+    K|V-packed strides have strided or sub-page keys. D256 is exact against
+    _AOT_D256_HEADS. At D128 other dense or shuffled 64-token prefill shapes are
+    not listed here; they raise on a miss."""
+    if head_size == 256:
+        if not causal or (num_kv_heads, group) not in _AOT_D256_HEADS:
+            return False
+        # Dense (kv_strides None) is enrolled at 64-token pages only; sub-pages are K|V-packed.
+        if kv_strides is None:
+            return page_size == _PAGE_SIZE
+        return kv_strides == _packed_kv_strides(num_kv_heads, head_size, page_size)
     packed = group in _PACKED_BN64_GROUPS
-    # The packed body's groups 3 and 6 have no AOT keys at all.
-    if group in (3, 6):
+    # The packed body's groups outside _AOT_D128_GROUPS (3 and 6) have no D128 AOT keys.
+    if packed and group not in _AOT_D128_GROUPS:
         return False
     if decode and not (packed and num_kv_heads == _AOT_NUM_KV_HEADS):
         return False
     if kv_strides is None and page_size == _PAGE_SIZE:
         return True
-    if kv_strides != _packed_kv_strides(num_kv_heads, _HEAD_DIM, page_size):
+    if kv_strides != _packed_kv_strides(num_kv_heads, head_size, page_size):
         return False
     if page_size == _PAGE_SIZE:
         return packed and num_kv_heads == _AOT_NUM_KV_HEADS
@@ -989,7 +1005,13 @@ def flydsl_unified_attention(
     # has none; pa_decode has none either.
     run_only = _flydsl_runtime.run_only
     if run_only and not _aot_built(
-        num_kv_heads, group, page_size, kv_strides, causal, max_seqlen_q == 1
+        head_size,
+        num_kv_heads,
+        group,
+        page_size,
+        kv_strides,
+        causal,
+        max_seqlen_q == 1,
     ):
         return None
 
