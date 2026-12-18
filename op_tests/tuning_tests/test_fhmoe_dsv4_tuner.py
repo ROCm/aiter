@@ -299,6 +299,7 @@ class TestFhmoeKernelPairs(unittest.TestCase):
             base1 = kn1 if kn1 in s1_all else kn1[: -len("_fp8")]
             self.assertIn(base1, s1_all, kn1)
             self.assertEqual(s1_all[base1]["tile_m"], block_m)
+            self.assertEqual(shape["inter_dim"] % s1_all[base1]["tile_n"], 0, kn1)
             self.assertEqual(shape["model_dim"] % s1_all[base1].get("k_batch", 1), 0)
             self.assertIn(kn2, s2_all)
             p2 = s2_all[kn2]

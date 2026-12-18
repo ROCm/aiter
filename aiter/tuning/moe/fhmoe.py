@@ -388,7 +388,9 @@ class FhmoeTuner(TunerCommon):
                 s1_names = FhmoeTuner._mxfp8_stage1_names(s1_all, block_m, inter_dim)
                 s2_names = FhmoeTuner._mxfp8_stage2_names(s2_all, block_m, inter_dim)
             else:
-                s1_names = FhmoeTuner._stage1_names(s1_all, block_m, model_dim, a_dtype)
+                s1_names = FhmoeTuner._stage1_names(
+                    s1_all, block_m, model_dim, inter_dim, a_dtype
+                )
                 s2_names = FhmoeTuner._stage2_names(s2_all, block_m, inter_dim)
             for kn1 in s1_names:
                 for kn2 in s2_names:
@@ -400,10 +402,13 @@ class FhmoeTuner(TunerCommon):
         return pairs
 
     @staticmethod
-    def _stage1_names(s1_all, block_m, model_dim, a_dtype):
+    def _stage1_names(s1_all, block_m, model_dim, inter_dim, a_dtype):
         names = []
         for kname, kparams in s1_all.items():
             if kparams.get("tile_m") != block_m:
+                continue
+            # FlyDSL would run a smaller tile_n under this name (256 -> 128 at 384).
+            if a_dtype in ("bf16", "fp8") and inter_dim % kparams["tile_n"] != 0:
                 continue
             k_batch = kparams.get("k_batch", 1)
             k_wave = kparams.get("k_wave", 1)
