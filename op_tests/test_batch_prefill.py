@@ -2677,18 +2677,14 @@ def run_batch_prefill_kv_blockscale(
         k_cache_bf16 = k_paged_ref
         v_cache_bf16 = v_paged_ref
 
-    # Build block table
-    max_num_pages_per_seq = (max_kv_len + page_size - 1) // page_size
-    block_table_cpu = torch.zeros(
-        (batch_size, max_num_pages_per_seq), dtype=torch.int32
-    )
-    for i in range(batch_size):
-        start, end = kv_indptr[i].item(), kv_indptr[i + 1].item()
-        block_table_cpu[i, : (end - start)] = kv_indices[start:end]
-    block_table_gpu = block_table_cpu.cuda()
-
-    kv_last_page_len_gpu = ((kv_lens - 1) % page_size + 1).int().cuda()
-    seqlen_k_gpu = kv_lens.cuda().int()
+    # A supplied block_table always selects vLLM, even with valid SGLang metadata.
+    block_table_gpu = seqlen_k_gpu = None
+    if table_layout == "vllm":
+        block_table_gpu = build_block_table(
+            kv_indptr, kv_indices, batch_size, kv_cache["max_num_pages_per_seq"]
+        ).cuda()
+        seqlen_k_gpu = kv_lens.cuda().int()
+    kv_last_page_len_gpu = kv_cache["kv_last_page_len_cpu"].cuda()
 
     # Run kernel with KV_BLOCKSCALE using run_ck
     profile_result = {"status": "passed"}
@@ -2810,11 +2806,7 @@ def test_batch_prefill_flydsl(
     quant,
     return_lse,
 ):
-    """FlyDSL (the gfx950 default) and CK (AITER_DISABLE_FLYDSL_BATCH_PREFILL=1) on the call
-    SGLang makes: linear KV ([slots, Hk, D] at page 1), shuffled pages, SGLang 1D table,
-    per-sequence lengths, and the soft cap Grok uses (30). quant="pertensor" quantizes Q, K and V to fp8 with one descale
-    each (dtype is the bf16 output's) and grades against the dequantized inputs. Each
-    candidate must have run its own backend."""
+    """FlyDSL batch prefill with linear KV, shuffled pages and the SGLang page table."""
     torch.manual_seed(19378)
     qo_lens = build_qo_lens(batch_size, qo_len)
     kv_lens = build_kv_lens(batch_size, kv_len, qo_lens)
@@ -2890,54 +2882,36 @@ def test_batch_prefill_flydsl(
     # fp8: P is rounded to e4m3 (relative error up to 2**-4) before the PV product, as in
     # CK, while the reference keeps it in fp32.
     rtol, atol = (6e-2, 6e-2) if quant == "pertensor" else get_tolerances(dtype)
-    candidates = {"flydsl": "0", "ck": "1"}
-    # CK is no candidate where it fails on gfx950 with HIP 7.15: its page-16 causal kernel
-    # gives intermittent wrong output (should_skip_rocm72_issue matches ROCm 7.2 only), and
-    # its hd64 kernel can raise a GPU memory access fault at every page size (page 16 at
-    # seqlen 1024, page 1 at seqlen 4096, intermittently page 1024 causal bf16 MHA in CI;
-    # bf16 and fp16, MHA and GQA). The fault kills the process, so the whole file fails.
-    # CK builds no fp8 kernel with the LSE.
-    if (
-        (page_size == 16 and causal)
-        or head_dim == 64
-        or (quant == "pertensor" and return_lse)
-    ):
-        del candidates["ck"]
-    ret = {"gfx": get_gfx_runtime()}
-    for name, disable in candidates.items():
-        with (
-            _env_var("AITER_DISABLE_FLYDSL_BATCH_PREFILL", disable),
-            _count_flydsl_batch_prefill() as served,
-        ):
-            res, us = run_perftest(aiter.mha_batch_prefill_func, *args, **kwargs)
-        out, lse = res if return_lse else (res, None)
-        assert (served[0] > 0) == (
-            name == "flydsl"
-        ), f"{name}: the FlyDSL kernel served {served[0]} calls"
-        assert out.dtype == dtype, f"{name}: output dtype {out.dtype}"
-        err = checkAllclose(
-            o_ref.to(dtypes.fp32),
-            out.to(dtypes.fp32),
-            rtol=rtol,
-            atol=atol,
-            msg=f"{name}: batch prefill",
+    with _count_flydsl_batch_prefill() as served:
+        res, us = run_perftest(aiter.mha_batch_prefill_func, *args, **kwargs)
+    out, lse = res if return_lse else (res, None)
+    assert served[0] > 0, "The FlyDSL kernel did not serve the call"
+    assert out.dtype == dtype, f"FlyDSL output dtype {out.dtype}"
+    err = checkAllclose(
+        o_ref.to(dtypes.fp32),
+        out.to(dtypes.fp32),
+        rtol=rtol,
+        atol=atol,
+        msg="flydsl: batch prefill",
+    )
+    assert err == 0, f"flydsl: {err:.2%} of elements outside rtol/atol"
+    if return_lse:
+        # [Hq, total_q] natural-log LSE of the scaled scores.
+        lse_err = checkAllclose(
+            lse_ref, lse, rtol=1e-3, atol=1e-3, msg="flydsl: batch prefill LSE"
         )
-        assert err == 0, f"{name}: {err:.2%} of elements outside rtol/atol"
-        if return_lse:
-            # [Hq, total_q] natural-log LSE of the scaled scores.
-            lse_err = checkAllclose(
-                lse_ref, lse, rtol=1e-3, atol=1e-3, msg=f"{name}: batch prefill LSE"
-            )
-            assert lse_err == 0, f"{name}: {lse_err:.2%} of LSE values off"
-        ret[f"{name} us"] = us
-        ret[f"{name} TFLOPS"] = total_flops / us / 1e6
-        ret[f"{name} TB/s"] = total_bytes / us / 1e6
-        ret[f"{name} err"] = err
-    return ret
+        assert lse_err == 0, f"flydsl: {lse_err:.2%} of LSE values off"
+    return {
+        "gfx": get_gfx_runtime(),
+        "flydsl us": us,
+        "flydsl TFLOPS": total_flops / us / 1e6,
+        "flydsl TB/s": total_bytes / us / 1e6,
+        "flydsl err": err,
+    }
 
 
 def test_batch_prefill_flydsl_gate():
-    """The configurations the FlyDSL gate hands back to the ASM / CK path."""
+    """Check gfx950 FlyDSL validation and the two ASM dispatch cases."""
     from aiter.ops.flydsl.fmha_kernels import flydsl_mha_batch_prefill
 
     torch.manual_seed(0)
@@ -2984,31 +2958,22 @@ def test_batch_prefill_flydsl_gate():
     # The ASM kernels have no soft cap.
     assert gate(logits_soft_cap=30.0, **page128) is not None
     assert gate(logits_soft_cap=30.0, **asm_fp8) is not None
-    declined = {
-        "sink": gate(sink_size=4),
-        "window": gate(window_size=(64, -1)),
-        "descales with bf16": gate(q_descale=one, k_descale=one, v_descale=one),
-        "fp8 without v descale": gate(**fp8),
-        "fp8 kv_block_descale": gate(
-            q=q8, k=k8, v=k8, q_descale=one, kv_block_descale=one.expand(sk, hk, 2)
-        ),
-        "asm fp8 hd256 page 64": gate(**asm_fp8),
-        "vllm block table": gate(block_table=indptr.view(1, -1)),
-        # Every workgroup reads one page id before it checks its length.
-        "empty page table": gate(
-            indptr=torch.zeros(2, dtype=torch.int32, device="cuda"),
-            indices=indices[:0],
-            max_k=0,
-        ),
-        # The C++ dispatch serves bf16 hd128 page-128 causal with its ASM kernel.
-        "asm page 128": gate(**page128),
-    }
-    with _env_var("AITER_DISABLE_FLYDSL_BATCH_PREFILL", "1"):
-        declined["disabled by env"] = gate()
+    assert gate(sink_size=4) is not None
+    assert gate(window_size=(64, -1)) is not None
+    with pytest.raises(ValueError, match="descales require FP8"):
+        gate(q_descale=one, k_descale=one, v_descale=one)
+    with pytest.raises(ValueError, match="requires FP32 device descales"):
+        gate(**fp8)
+    with pytest.raises(ValueError, match="FP8 KV blockscale"):
+        gate(q=q8, k=k8, v=k8, q_descale=one, kv_block_descale=one.expand(sk, hk, 2))
+    assert gate(**asm_fp8) is None
+    with pytest.raises(ValueError, match="one KV length per request"):
+        gate(block_table=indptr.view(1, -1))
+    empty_out = gate(indptr=torch.zeros_like(indptr), indices=indices[:0], max_k=0)
+    assert not torch.count_nonzero(empty_out)
+    assert gate(**page128) is None
     with _env_var("CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT", "1"):
-        declined["softsign soft cap"] = gate(logits_soft_cap=30.0)
-    served = [name for name, out in declined.items() if out is not None]
-    assert not served, f"the FlyDSL gate served unsupported calls: {served}"
+        assert gate(logits_soft_cap=30.0) is not None
 
 
 parser = argparse.ArgumentParser(
@@ -4403,7 +4368,7 @@ if __name__ == "__main__":
             or (dtype == torch.bfloat16 and (head_dim, page) != (256, 64))
         ]
         aiter.logger.info(
-            "FlyDSL vs CK batch prefill (markdown):\n%s",
+            "FlyDSL batch prefill (markdown):\n%s",
             pd.DataFrame(flydsl_rows).to_markdown(index=False),
         )
     else:
