@@ -24,16 +24,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [linux-aiter-oci-mi300x-1] # TODO: add more runners
+        runner: [linux-aiter-oci-mi300x-1.no-dind-trial] # TODO: add more runners
     name: Operators tuning
     runs-on: ${{ matrix.runner }}
     needs: ci_config
-    env:
-      DOCKER_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    container:
+      image: ${{ needs.ci_config.outputs.pytorch_py312_image }} # zizmor: ignore[unpinned-images]
+      credentials:
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_PASSWORD }}
+      options: --user root --device=/dev/kfd --device=/dev/dri --ipc=host --group-add video --shm-size 16g --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
 
     steps:
       - name: Checkout aiter repo
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Sync submodules
         run: |
@@ -45,72 +54,49 @@ jobs:
         run: |
           ./.github/scripts/clean_up_rocm.sh
 
-      - name: Run the container
-        run: |
-          set -ex
-          echo "Starting container: operators_tuning_test"
-          docker run -dt \
-          --device=/dev/dri \
-          --device=/dev/kfd \
-          --shm-size=16G \
-          --group-add $(getent group render | cut -d: -f3) \
-          --group-add $(getent group video | cut -d: -f3) \
-          -v "${{ github.workspace }}:/workspace" \
-          -w /workspace \
-          --name operators_tuning_test \
-          $DOCKER_IMAGE
-
       - name: Setup Aiter and Triton
         run: |
           set -ex
           echo "Setting up Aiter and Triton..."
-          docker exec \
-          -w /workspace \
-          operators_tuning_test \
-          bash -c "BUILD_TRITON=0 ./.github/scripts/build_aiter_triton.sh"
+          BUILD_TRITON=0 ./.github/scripts/build_aiter_triton.sh
 
       - name: Show Computing Units
         run: |
           set -ex
           echo "Showing Computing Units..."
-          docker exec \
-          -w /workspace \
-          operators_tuning_test \
           rocminfo | grep -i 'Compute Unit'
-    
+
       - name: Test Performance before tuning
+        env:
+          SHAPES: ${{ github.event.inputs.shapes }}
         run: |
           set -ex
-          docker exec \
-          -w /workspace \
-          operators_tuning_test \
-          ./.github/scripts/op_tune.sh test "${{ github.event.inputs.shapes }}"
+          ./.github/scripts/op_tune.sh test "${SHAPES}"
 
       - name: Operators tuning Tests
+        env:
+          SHAPES: ${{ github.event.inputs.shapes }}
+          ARGUMENTS: ${{ github.event.inputs.arguments }}
         run: |
           set -ex
           echo "Running Operators tuning Tests..."
-          docker exec \
-          -w /workspace \
-          operators_tuning_test \
-          ./.github/scripts/op_tune.sh tune "${{ github.event.inputs.shapes }}" "${{ github.event.inputs.arguments }}"
-      
+          ./.github/scripts/op_tune.sh tune "${SHAPES}" "${ARGUMENTS}"
+
       - name: Show the difference after tuning
         run: |
           set -ex
           git diff --color-words --word-diff=porcelain
 
       - name: Test Performance after tuning
+        env:
+          SHAPES: ${{ github.event.inputs.shapes }}
         run: |
           set -ex
-          docker exec \
-          -w /workspace \
-          operators_tuning_test \
-          ./.github/scripts/op_tune.sh test "${{ github.event.inputs.shapes }}"
+          ./.github/scripts/op_tune.sh test "${SHAPES}"
 
       - name: Upload tuned CSVs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tuned-csvs
           path: |
@@ -118,13 +104,6 @@ jobs:
             aiter/configs/model_configs/*.csv
           retention-days: 7
       
-      - name: Cleanup
-        if: always()
-        run: |
-          set -ex
-          echo "Cleaning up..."
-          docker rm -f operators_tuning_test || true
-
       - name: Clean up Rocm processes
         if: always()
         run: |

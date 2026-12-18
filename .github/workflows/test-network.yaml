@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: 'Runner to use for the test, e.g. linux-aiter-mi355-1, linux-aiter-oci-mi300x-1, etc.'
+        description: 'Runner to use for the test, e.g. linux-aiter-mi355-1.'
         required: true
         default: 'linux-aiter-mi355-1'
 
@@ -17,7 +17,7 @@ jobs:
     runs-on: linux-aiter-mi355-1
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Run the container
         run: |
