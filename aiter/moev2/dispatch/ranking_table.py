@@ -393,8 +393,8 @@ RANKING = (
     ),
     # The same with Swiglu: CK-Tile for gate/up interleaved; the FlyDSL fallback (gate
     # and up separated, w1 tagged `gate_up_interleave=False`); else CK-Tile split-K, or
-    # CK-Tile with a split-K of 2 or more (`cktile_default_kernels` tells them apart),
-    # then FlyDSL for the clamp CK-Tile does not apply (a Swiglu limit other than 7.0).
+    # CK-Tile with a split-K of 2 or more (`cktile_default_kernels` tells them apart).
+    # FlyDSL there only for the clamps CK-Tile does not apply (a limit other than 7.0).
     Entry(
         "a8w4_swiglu",
         match(
@@ -409,8 +409,16 @@ RANKING = (
                 when(cktile_interleaved_swiglu=False, flydsl_mxfp4=True),
                 prefer=[FLYDSL_2STAGE],
             ),
+            Region(
+                when(
+                    cktile_interleaved_swiglu=False,
+                    flydsl_mxfp4=False,
+                    swiglu_other_clamp=True,
+                ),
+                prefer=[FLYDSL_2STAGE],
+            ),
         ],
-        otherwise=[CKTILE_2STAGE, FLYDSL_2STAGE],
+        otherwise=[CKTILE_2STAGE],
     ),
     # get_2stage_cfgs without a tuned row, mxfp8 activations and weights: the heuristic
     # FlyDSL fallback (gate/up interleaved, or w1 tagged `gate_up_interleave=False`);

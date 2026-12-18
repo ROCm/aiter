@@ -31,6 +31,9 @@ class Known:
     holds: Callable  # (problem) -> bool
     why: str
     triage: str = "pending"
+    # Holds only where the path has a plan for the problem at Swiglu's built-in 7.0: its
+    # clamp alone leaves none (`_feasible_at_7`).
+    clamp_only: bool = False
 
 
 def _padded(problem):
@@ -287,6 +290,7 @@ KNOWN = (
         "shapes its default config runs (`whole_graph.flydsl_applies_swiglu`); no "
         "untuned kernel does elsewhere",
         triage="legacy bug",
+        clamp_only=True,
     ),
     Known(
         "MXFP4 weights not preshuffled off the CK shapes (5.158)",
@@ -362,6 +366,22 @@ def find(path_name, problem, reason):
             path_name in known.paths
             and re.search(known.reason, reason)
             and known.holds(problem)
+            and (not known.clamp_only or _feasible_at_7(path_name, problem))
         ):
             return known
     return None
+
+
+def _feasible_at_7(path_name, problem):
+    import dataclasses
+
+    from aiter.moev2 import paths
+    from aiter.moev2.dispatch.resolver import feasible_plans
+    from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT
+
+    activation = dataclasses.replace(
+        problem.activation, swiglu_limit=SWIGLU_DEFAULT_LIMIT
+    )
+    at_7 = dataclasses.replace(problem, activation=activation)
+    plans, _ = feasible_plans(at_7, paths.registered()[path_name].segments)
+    return bool(plans)

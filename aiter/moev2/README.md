@@ -56,6 +56,11 @@ next to the legacy code (`aiter/fused_moe.py`, `aiter/fhmoe.py`,
 - `AITER_MOEV2` selects the paths: unset runs the graduated paths, `off` none, `on`
   every registered path, and `a8w8_pt,a4w4` exactly the listed ones. No path is
   graduated, so by default every call runs the legacy code.
+- Weight tags. v2 reads the tags AITER's shuffle sets on `w1` and `w2`
+  (`is_shuffled`, `gate_up_interleave`), as legacy does, and preshuffled weights must
+  keep them: a tensor copy or a `Parameter` rewrap drops them, and untagged weights are
+  read row-major. E.g. an MXFP4 call on such weights loses its tuned FlyDSL row to the
+  default heuristics, whose CK kernels then give wrong output. Re-tag after a copy.
 - `aiter/moev2` never imports the legacy MoE modules; the legacy modules may import from
   it (`tests/test_moev2_imports.py` enforces this).
 - Helpers that both sides need are moved here verbatim and imported back into
@@ -90,6 +95,12 @@ with fp8 activations), `a8w8_blockscale` (fp8 in 1x128 / 128x128 blocks), `a4w4`
 `a16wi4` (bf16 activations into int4 weights), `a8w4` (mxfp8 activations into MXFP4
 weights), `mxfp8` (mxfp8 activations and weights) and `fhmoe` (FHMoE: the shared expert
 as the last routed row, at the `fhmoe_` entry).
+
+Checked on the CPU only, with no gfx942 GPU run: the gfx942 FlyDSL whole graph for a
+Swiglu clamp other than 7.0 (`whole_graph.flydsl_applies_swiglu`: a finite limit, and
+inf, which reaches the kernels as `float('inf')`), including its per_1x128 prefill
+pipeline at small token counts and `doweight_stage1`. Graduating `a8w8_pt`,
+`a8w8_ptok` or `a8w8_blockscale` on gfx942 needs a GPU accuracy run of these first.
 
 ## How a call flows
 

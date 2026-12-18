@@ -266,8 +266,9 @@ def mxfp4_row_rejection(p, row) -> RowRejection | None:
     ):
         return RowRejection(
             f"[fused_moe] discarding FlyDSL tuned config for {p.log_keys()}: its "
-            "kernels read preshuffled weights (is_shuffled=True); using default "
-            "heuristics"
+            "kernels read preshuffled weights, and w1/w2 are not tagged "
+            "is_shuffled=True (weights preshuffled but untagged, e.g. after a tensor "
+            "copy, are read as row-major: re-tag them); using default heuristics"
         )
     return None
 

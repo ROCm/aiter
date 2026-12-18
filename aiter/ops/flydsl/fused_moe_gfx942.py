@@ -304,6 +304,16 @@ class Config:
             and self.BLOCK_M * problem.inter_dim % 4096 != 0
         ):
             return "FP8 default Down requires BLOCK_M*inter_dim divisible by 4096"
+        if (
+            self.use_prefill
+            and self.default_down
+            and problem.quant_type != "no"
+            # The 16-row block-scale tile may loop K outside its columns
+            # (gemm2 `k_outer`), holding one 128-wide K block at a time.
+            and not (self.BLOCK_M == 16 and problem.quant_type == "per_1x128")
+            and self.BLOCK_M * problem.inter_dim > 64 * 1024
+        ):
+            return "FP8 default Down exceeds the 64 KiB LDS capacity"
         if self.use_prefill and problem.gateup_dim % self.BLOCK_N != 0:
             return (
                 f"gateup_dim={problem.gateup_dim} is not divisible by "

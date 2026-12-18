@@ -41,6 +41,7 @@ False)`) are `FmoeTuner.e2e_tune`'s, on gfx942 and gfx950, where its kernels run
 import argparse
 import collections
 import contextlib
+import dataclasses
 import functools
 import pathlib
 import sys
@@ -1024,7 +1025,13 @@ def check_arch(arch, tuner):
             return
         clamp = problem.activation.swiglu_limit
         if call and raised is None and clamp != key_problem.activation.swiglu_limit:
-            at_key_clamp, _ = v2_candidates(family.segments, key_problem)
+            # The call's problem but for its clamp: a candidate it lacks is one the
+            # clamp alone rules out.
+            activation = dataclasses.replace(
+                problem.activation, swiglu_limit=key_problem.activation.swiglu_limit
+            )
+            unclamped = dataclasses.replace(problem, activation=activation)
+            at_key_clamp, _ = v2_candidates(family.segments, unclamped)
             if legacy - v2 <= at_key_clamp:
                 limit = call[1].get("swiglu_limit")
                 known[f"{name}: candidates that cannot apply swiglu_limit={limit}"] += 1
