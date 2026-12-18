@@ -13,6 +13,7 @@ import flydsl.expr as fx
 import torch
 from flydsl.runtime.device import get_rocm_arch
 
+from aiter.jit.utils.chip_info import get_cdna4_num_xcds
 from aiter.utility import dtypes
 
 from ..tensor_shim import fx_to_torch_dtype, torch_to_fx_dtype
@@ -292,6 +293,7 @@ class PaDecodeCacheKey(NamedTuple):
     two_per_cu: bool
     stream_busy: bool
     split_major: bool
+    xcd_query_remap: int
     nhd_layout: bool
     NHD_V_BUFS: int
     D256_PIPE: bool
@@ -797,6 +799,29 @@ class PaDecodeSchedule:
             )
         ):
             split_major = False
+        # gfx950 deals workgroups round-robin over its XCDs. On a busy
+        # slot-major grid, split k of a task follows split 0 on the same XCD
+        # one launch wave later, after that XCD's L2 has dropped the task's
+        # K/V. The tile then renumbers its CTAs so that a task's splits sit
+        # next to each other in one XCD's dispatch order and share its L2
+        # (the XCD count, 0 for the launch order). Two-way splits of rows
+        # below D512 ran 0.95-0.99x with it.
+        xcd_query_remap = 0
+        if (
+            is_gfx950
+            and busy_grid
+            and query_splits > 1
+            and not split_major
+            and not direct_output
+            and (query_splits >= 3 or head_dim >= 512)
+        ):
+            try:
+                xcd_query_remap = get_cdna4_num_xcds(num_compute_units)
+            except ValueError:
+                # A CU count that is not whole XCDs (e.g. a CU mask).
+                pass
+            if xcd_query_remap < 2:
+                xcd_query_remap = 0
         cache_key = PaDecodeCacheKey(
             head_dim=head_dim,
             query_group_size=query_group_size,
@@ -824,6 +849,7 @@ class PaDecodeSchedule:
             two_per_cu=two_per_cu,
             stream_busy=stream_busy,
             split_major=split_major,
+            xcd_query_remap=xcd_query_remap,
             nhd_layout=nhd_layout,
             NHD_V_BUFS=NHD_V_BUFS,
             D256_PIPE=D256_PIPE,
@@ -905,6 +931,7 @@ class PaDecodeTraits:
     GFX942_Q_EARLY: bool
     PAGES_EARLY: bool
     SPLIT_MAJOR: bool
+    XCD_QUERY_REMAP: int
     REUSE_KV_PAGES: bool
     SCALES_BEFORE_CURRENT_V: bool
     M1_SCALE_BEFORE_MASK: bool
@@ -1563,6 +1590,7 @@ class PaDecodeTraits:
                 )
             ),
             SPLIT_MAJOR=SPLIT_MAJOR,
+            XCD_QUERY_REMAP=cache_key.xcd_query_remap,
             GFX942_Q_EARLY=(
                 not is_gfx950 and kv_dtype != MXFP4_KV_DTYPE and not STREAM_KV
             ),

@@ -81,7 +81,7 @@ from flydsl.expr.typing import T
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
-from .pa_decode.context import PaDecodeContext
+from .pa_decode.context import PaDecodeContext, xcd_query_ids
 from .pa_decode.op_merge import (
     MERGE_HEAD_DIM,
     MERGE_PARTITIONS,
@@ -652,7 +652,12 @@ def compile_pa_decode_tile(
 
         # Skip cleared padding records: no scratch writes or Q loads.
         # This CTA-uniform guard keeps every task barrier convergent.
-        slot = fx.Int32(gpu.block_id("y" if traits.SPLIT_MAJOR else "x"))
+        remap = xcd_query_ids(traits)
+        slot = (
+            fx.Int32(gpu.block_id("y" if traits.SPLIT_MAJOR else "x"))
+            if remap is None
+            else remap[0]
+        )
         work = fx.recast_iter(fx.Int32, work_info_ptr)
         if const_expr(traits.DIRECT and traits.kv_dtype != MXFP4_KV_DTYPE):
             # One-partition plan, capacity == batch: slot s runs packed task s
