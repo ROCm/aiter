@@ -241,7 +241,39 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     the e4m3 C and ``y_scale_out`` its row-major ``[M, Out.stride(0) // 32]``
     e8m0 scale.
     """
+    from .iod_gemm import PlacedWeight
+
     compute_bound = is_compute_wmma_kernel_name(kernel_name)
+    iod = ()
+    if isinstance(WQ, PlacedWeight):
+        n, k = WQ.shape
+        if (not compute_bound or not w_scale_32x32 or scale_block != 32 or batch != 1
+                or split_k != 1 or tile_n != 256 or tile_k != 128 or WQ.unit != 128
+                or n_major or l2_prefetch or a_preshuffle or a_scale_preshuffled
+                or y_scale_out is not None or WQ.storage.device != XQ.device
+                or WQ.stripe % (tile_n * cluster_n)
+                or n % (tile_n * cluster_n * persistent_n_tiles)
+                or n % (2 * WQ.stripe * persistent_n_tiles) and persistent_n_tiles > 1):
+            raise ValueError("incompatible block IOD launch")
+        iod = (n // (tile_n * cluster_n * persistent_n_tiles), WQ.phases, k)
+        if compute_bound:
+            iod += (cluster_m,)
+            if WQ.unit:
+                rows = (
+                    (XQ.shape[0] + tile_m - 1) // tile_m + cluster_m - 1
+                ) // cluster_m
+                run = WQ.order if WQ.order > 0 and rows % WQ.order == 0 else 1
+                iod += (WQ.unit, WQ.high, WQ.stripe, rows, run)
+                # A single M cluster spans the grid; launch the two unmatched
+                # N clusters before the six complete octets of the 3x2 grid.
+                if (
+                    (XQ.shape[0], n, k) == (768, 25600, 6144)
+                    and (tile_m, cluster_m, cluster_n) == (256, 3, 2)
+                    and num_buffers == 4
+                    and persistent_n_tiles == 1
+                ):
+                    iod += (True,)
+        WQ = WQ.storage[: n * k].view(n, k)
     fuse_quant = y_scale_out is not None
     # Constexpr launch arguments: the AOT cache compares them by value, where
     # False and 0 differ.
@@ -616,6 +648,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             bool(split_fence),
             int(wave_order),
             bool(n_major),
+            *iod,
             specialization_key=specialization
             + (
                 fuse_quant,
@@ -624,7 +657,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
                 bool(split_fence),
                 int(wave_order),
                 bool(n_major),
-            ),
+            ) + iod,
         )
     else:
         rank0_splitk = fused and not small_native
