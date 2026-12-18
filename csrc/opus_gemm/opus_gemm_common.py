@@ -484,9 +484,6 @@ class OpusGemmInstance:
     @property
     def m_align(self) -> int:
         """M multiple enforced by the generated launcher (1 means tail-safe)."""
-        if self.kernel_tag == "a8w8_blockscale_mxscale_gemm_bpreshuffle":
-            entry = self.bpreshuffle_co or self.bpreshuffle_entry or {}
-            return entry.get("m_align", 64 if self.pad_m else self.B_M)
         mult = _BMM_M_ALIGN_TILES.get(self.kernel_tag)
         if mult is not None:
             return self.B_M * mult if mult else 1
@@ -3044,7 +3041,19 @@ GFX950_CO_KERNELS_JSON = os.path.join(
     "gen_co",
     "co_kernels_gfx950_a8w8_blockscale_bpreshuffle.json",
 )
+# MXFP8 NT / NN / TT / TN with plain (not shuffled) A and B: the a8w8_blockscale_mxfp8
+# family, with its own CO manifest, kid space and image directory.
+GFX950_MXFP8_CO_KERNELS_JSON = os.path.join(
+    os.path.dirname(__file__), "gen_co", "co_kernels_gfx950_a8w8_blockscale.json"
+)
+_MXFP8_TAG = "a8w8_blockscale_mxfp8"
+# Manifest -> image directory under gen_co/gfx950/.
+_GFX950_CO_IMAGE_DIRS = {
+    GFX950_CO_KERNELS_JSON: "a8w8_blockscale_bpreshuffle",
+    GFX950_MXFP8_CO_KERNELS_JSON: "a8w8_blockscale_mxfp8",
+}
 a8w8_blockscale_mxscale_gemm_bpreshuffle_kernels_list = {}
+a8w8_blockscale_mxfp8_kernels_list = {}
 
 
 # Shared metadata and names
@@ -3052,7 +3061,7 @@ a8w8_blockscale_mxscale_gemm_bpreshuffle_kernels_list = {}
 
 def _bpreshuffle_name(config_name):
     # Omit only these default tail fields; keep geometry and nondefault policies.
-    defaults = {"sn0", "sl0", "sched0", "compact0", "aheadauto", "out0"}
+    defaults = {"sl0", "sched0", "compact0", "aheadauto", "out0"}
     return "_".join(part for part in config_name.split("_") if part not in defaults)
 
 
@@ -3108,6 +3117,7 @@ def _bpreshuffle_instance(
     max_k=None,
     max_m=None,
     name_suffix=None,
+    tag=_TAG,
 ):
     """Build a JIT or CO instance with the shared bpreshuffle geometry."""
     instance = OpusGemmInstance(
@@ -3126,20 +3136,19 @@ def _bpreshuffle_instance(
         1,
         128,
         128,
-        _TAG,
+        tag,
         ["bf16_t"],
         WG_PER_CU=wg,
         cachectl_a=ca if co is None else -1,
         cachectl_b=cb if co is None else -1,
         arch_prefix="gfx950",
         direct_only=split == 1,
-        pad_m=co.get("pad_m", True) if co is not None else True,
-        has_oob=co.get("pad_m", True) if co is not None else True,
+        pad_m=True,
+        has_oob=True,
         max_k=co.get("max_k", 16384) if co is not None else max_k,
         max_m=max_m,
-        max_tensor_bytes=(
-            _INT32_MAX if co is not None and not co.get("wide_output") else 2**63 - 1
-        ),
+        # Every pipeline offsets Y per tile, so the whole Y has no 32-bit bound.
+        max_tensor_bytes=2**63 - 1,
         splitk_workspace_dtype="fp32_t" if split > 1 else None,
         bpreshuffle_co=co,
         bpreshuffle_entry=entry,
@@ -3171,9 +3180,22 @@ def _bpreshuffle_instance(
 # CO metadata
 
 
-def _gfx950_co_image_path(path, entry):
-    root = os.environ.get("OPUS_GEN_CO_DIR") or os.path.dirname(path)
-    return os.path.join(root, "gfx950", "a8w8_blockscale_bpreshuffle", entry["image"])
+def _gfx950_co_image_path(entry):
+    root = os.environ.get("OPUS_GEN_CO_DIR") or os.path.dirname(GFX950_CO_KERNELS_JSON)
+    return os.path.join(root, "gfx950", entry["image_dir"], entry["image"])
+
+
+_MXFP8_DIRECTION_PIPELINES = {
+    "mxfp8_nt": "NT",
+    "mxfp8_nn": "NN",
+    "mxfp8_tt": "TT",
+    "mxfp8_tn": "TN",
+}
+
+
+def mxfp8_direction(entry):
+    """Direction ("NT" / "NN" / "TT" / "TN") of an a8w8_blockscale_mxfp8 CO manifest entry."""
+    return _MXFP8_DIRECTION_PIPELINES.get((entry or {}).get("pipeline"))
 
 
 def _load_gfx950_co_kernels(path, require_image=True):
@@ -3182,7 +3204,7 @@ def _load_gfx950_co_kernels(path, require_image=True):
     defaults = document.get("defaults", {})
     entries = {}
     for record in document["gfx950"]:
-        entry = {**defaults, **record}
+        entry = {**defaults, **record, "image_dir": _GFX950_CO_IMAGE_DIRS[path]}
         kid = entry["kid"]
         if kid in entries:
             raise ValueError(f"Duplicate gfx950 CO kid {kid} in {path}")
@@ -3191,17 +3213,16 @@ def _load_gfx950_co_kernels(path, require_image=True):
         )
         entry.setdefault("launch_bounds", [entry["block_size"], 1])
         entry["device_flags"] = list(entry["device_flags"])
-        if "launches" in entry:
-            entry["supported_shapes"] = sorted(
-                list(map(int, shape.split(","))) for shape in entry["launches"]
-            )
         entries[kid] = entry
     image_configs = {}
     families = {
         "pin_agpr": "4wave_pin_agpr_co",
         "prefetch_b_vgpr": "b_vgpr_co",
         "prefetch_b_vgpr_overlap": "b_vgpr_overlap_co",
-        "pingpong_lds": "m_repeat_co",
+        "mxfp8_nt": "mxfp8_nt_4wave_co",
+        "mxfp8_nn": "mxfp8_nn_4wave_co",
+        "mxfp8_tt": "mxfp8_tt_4wave_co",
+        "mxfp8_tn": "mxfp8_tn_4wave_co",
     }
     for entry in entries.values():
         fields = (
@@ -3235,7 +3256,7 @@ def _load_gfx950_co_kernels(path, require_image=True):
     return {
         kid: entry
         for kid, entry in entries.items()
-        if not require_image or os.path.isfile(_gfx950_co_image_path(path, entry))
+        if not require_image or os.path.isfile(_gfx950_co_image_path(entry))
     }
 
 
@@ -3402,7 +3423,6 @@ def _bpreshuffle_b_jit_instance(bk, config, publish=None):
         entry["traits_header"] = (
             "gfx950/opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_b_vgpr_gfx950.cuh"
         )
-    entry["m_align"] = 16
     return _bpreshuffle_instance(bm, bn, bk, 1, wn, wg, ca, cb, entry=entry)
 
 
@@ -3728,11 +3748,6 @@ def _direct_b_jit_instances():
         entry = {
             "traits": _bpreshuffle_cpp_traits(_B_PREFIX + "direct_b_traits", args),
             "pipeline": "direct_b",
-            "m_align": (
-                16
-                if vec == 4 and (cb == 2 or (bm >= 96 and (ca, cb) == (17, 1)))
-                else max(4, vec)
-            ),
             "pad_n": False,
             "split_k": split,
         }
@@ -3849,7 +3864,6 @@ def _staged_b_jit_instances():
         entry = {
             "traits": _bpreshuffle_cpp_traits(_B_PREFIX + "staged_b_traits", values),
             "pipeline": "staged_b",
-            "m_align": 1,
             "pad_n": False,
             "split_k": split,
         }
@@ -3999,7 +4013,6 @@ def _bpreshuffle_jit_instances():
                 f"sp{panel}_gm{gm}_gn{gn}_ca{ca}cb{cb}_frag{int(fragments)}_bound{int(bounded)}",
             ),
             "grid_layout": "n_m",
-            "m_align": 16,
         }
         yield kid, _bpreshuffle_instance(
             bm, bn, 128, wm, 2, ca=ca, cb=cb, entry=entry, max_k=panel * 128
@@ -4011,6 +4024,9 @@ def _bpreshuffle_jit_instances():
 
 gfx950_co_kernels_declared = _load_gfx950_co_kernels(
     GFX950_CO_KERNELS_JSON, require_image=False
+)
+gfx950_mxfp8_co_kernels_declared = _load_gfx950_co_kernels(
+    GFX950_MXFP8_CO_KERNELS_JSON, require_image=False
 )
 
 
@@ -4036,6 +4052,12 @@ for _kid, _entry in gfx950_co_kernels_declared.items():
     a8w8_blockscale_mxscale_gemm_bpreshuffle_kernels_list[_kid] = _bpreshuffle_instance(
         _bm, _bn, _bk, _wm, _wn, wg=2, co=_entry
     )
+for _kid, _entry in gfx950_mxfp8_co_kernels_declared.items():
+    _bm, _bn, _bk = _entry["tile"]
+    _wm, _wn = _entry["wave_layout"]
+    a8w8_blockscale_mxfp8_kernels_list[_kid] = _bpreshuffle_instance(
+        _bm, _bn, _bk, _wm, _wn, wg=2, co=_entry, tag=_MXFP8_TAG
+    )
 
 
 # Shape support
@@ -4046,13 +4068,65 @@ def bpreshuffle_workspace_bytes(instance, m, n, k):
     return 4 * split * m * n if split > 1 else 0
 
 
-def a8w8_mxscale_bpreshuffle_supports_shape(instance, m, n, k):
+# Every buffer view of an any_shape MXFP8 CO stays below this many bytes (VIEW_MAX in
+# the pipeline; the generated launcher checks the same extents). It is also the bound
+# of M, N and K themselves: INT32_MAX - 255, so that rounding one up to its tile stays
+# in 32 bits.
+MXFP8_VIEW_MAX = 0x7FFFFF00
+
+
+def mxfp8_view_extents(instance, m, n, k, stride_a=None, stride_b=None, stride_c=None):
+    """What an any_shape MXFP8 CO addresses or counts in 32 bits; each must stay at or
+    below MXFP8_VIEW_MAX (the generated launcher checks the same list).
+
+    A, B and C are addressed from 64-bit bases through 32-bit views, so only those
+    views are limited and A, B and C may each be 4 GiB or larger. stride_a / stride_b
+    are the row pitch of a K-contiguous operand ([M, K] / [N, K], default K) or the
+    K-row pitch of one stored [K, M] / [K, N] (default M / N); stride_c is the row
+    pitch of the output (default N).
+
+    * M, N and K.
+    * A / B: a K-contiguous operand is one view per tile (B_M rows of A, B_N rows of
+      B: the half and the K tile ride in the offset), one stored [K, M] / [K, N] a
+      view of one K tile (B_K K rows).
+    * scaleA [M, ceil(K / 128)] and scaleB [ceil(N / 128), ceil(K / 128)], one view
+      each.
+    * C: one view per half tile, in BF16 bytes.
+    * The tiles of the grid (the GroupM raster numbers them).
+    """
+    a, b = mxfp8_direction(instance.bpreshuffle_co)
+    if stride_a is None:
+        stride_a = k if a == "N" else m
+    if stride_b is None:
+        stride_b = k if b == "T" else n
+    if stride_c is None:
+        stride_c = n
+    k_groups, n_groups = -(-k // 128), -(-n // 128)
+    return [
+        max(m, n, k),
+        (instance.B_M if a == "N" else instance.B_K) * stride_a + 256,
+        (instance.B_N if b == "T" else instance.B_K) * stride_b + 256,
+        m * k_groups,
+        n_groups * k_groups,
+        2 * ((instance.B_M - 1) * stride_c + instance.B_N),
+        -(-m // instance.B_M) * -(-n // instance.B_N),
+    ]
+
+
+def a8w8_mxscale_bpreshuffle_supports_shape(
+    instance, m, n, k, stride_a=None, stride_b=None, stride_c=None
+):
+    """Whether the kid runs (m, n, k). The strides only matter to an any_shape MXFP8 CO
+    (see mxfp8_view_extents), which takes every positive M, N and K."""
     entry = instance.bpreshuffle_entry or {}
     split = entry.get("split_k", 1)
-    if instance.bpreshuffle_co is not None:
-        shapes = instance.bpreshuffle_co.get("supported_shapes")
-        if shapes is not None:
-            return [m, n, k] in shapes
+    if instance.bpreshuffle_co is not None and instance.bpreshuffle_co.get("any_shape"):
+        return min(m, n, k) > 0 and all(
+            extent <= MXFP8_VIEW_MAX
+            for extent in mxfp8_view_extents(
+                instance, m, n, k, stride_a, stride_b, stride_c
+            )
+        )
     if (
         min(m, n, k) <= 0
         or m % instance.m_align
@@ -4072,7 +4146,6 @@ def a8w8_mxscale_bpreshuffle_supports_shape(instance, m, n, k):
         return False
     if (
         instance.bpreshuffle_co is not None
-        and instance.bpreshuffle_co.get("wide_output")
         and 2 * ((min(m, instance.B_M) - 1) * n + instance.B_N) > _INT32_MAX
     ):
         return False
@@ -4145,6 +4218,7 @@ KERNEL_REGISTRY = {
         "gfx942": {cu: dict(gfx942_a8w8_kernels_list) for cu in (80, 228, 304)},
         "gfx950": {cu: dict(sorted(a8w8_blockscale_mxscale_gemm_bpreshuffle_kernels_list.items())) for cu in (128, 256)},
     },
+    "a8w8_blockscale_mxfp8": {"gfx950": {cu: dict(sorted(a8w8_blockscale_mxfp8_kernels_list.items())) for cu in (128, 256)}},
 }
 
 
@@ -4161,6 +4235,7 @@ for _cat in (
     gfx942_kernels_list,
     gfx1250_a16w16_kernels_list,
     a8w8_blockscale_mxscale_gemm_bpreshuffle_kernels_list,
+    a8w8_blockscale_mxfp8_kernels_list,
 ):
     for _kid, _inst in _cat.items():
         _sig = repr(asdict(_inst))
@@ -4231,14 +4306,15 @@ def get_registry(family: str, gfx: str, cu_num: int) -> dict[int, object]:
             if instance.kernel_tag not in _A16W16_4WAVE_GFX950_TAGS
             or _a16w16_4wave_images_present(instance)
         }
-    if family == "a8w8_blockscale_bpreshuffle" and gfx == "gfx950":
+    if (
+        family in ("a8w8_blockscale_bpreshuffle", "a8w8_blockscale_mxfp8")
+        and gfx == "gfx950"
+    ):
         return {
             kid: instance
             for kid, instance in records.items()
             if instance.bpreshuffle_co is None
-            or os.path.isfile(
-                _gfx950_co_image_path(GFX950_CO_KERNELS_JSON, instance.bpreshuffle_co)
-            )
+            or os.path.isfile(_gfx950_co_image_path(instance.bpreshuffle_co))
         }
     return records
 
@@ -4481,6 +4557,7 @@ OPUS_KERNEL_TAGS_BY_ARCH_FAMILY = {
         "a8w8_blockscale_bpreshuffle": frozenset(
             {"a8w8_blockscale_mxscale_gemm_bpreshuffle"}
         ),
+        "a8w8_blockscale_mxfp8": frozenset({"a8w8_blockscale_mxfp8"}),
     },
     "gfx942": {
         "a16w16": frozenset(
@@ -4504,6 +4581,7 @@ OPUS_KERNEL_TAGS_BY_ARCH_FAMILY = {
         "a8w8_blockscale_bpreshuffle": frozenset(
             {"a8w8_blockscale_bpreshuffle_singlebuf"}
         ),
+        "a8w8_blockscale_mxfp8": frozenset(),
     },
     "gfx1250": {
         "a16w16": frozenset(
@@ -4520,6 +4598,7 @@ OPUS_KERNEL_TAGS_BY_ARCH_FAMILY = {
         "a8w8_blockscale": frozenset(),
         "a8w8_mxscale_bmm": frozenset(),
         "a8w8_blockscale_bpreshuffle": frozenset(),
+        "a8w8_blockscale_mxfp8": frozenset(),
     },
 }
 
@@ -4612,12 +4691,10 @@ def get_kernel_instance(
     ):
         return None
     if (
-        family == "a8w8_blockscale_bpreshuffle"
+        family in ("a8w8_blockscale_bpreshuffle", "a8w8_blockscale_mxfp8")
         and arch == "gfx950"
         and instance.bpreshuffle_co is not None
-        and not os.path.isfile(
-            _gfx950_co_image_path(GFX950_CO_KERNELS_JSON, instance.bpreshuffle_co)
-        )
+        and not os.path.isfile(_gfx950_co_image_path(instance.bpreshuffle_co))
     ):
         return None
     return instance
