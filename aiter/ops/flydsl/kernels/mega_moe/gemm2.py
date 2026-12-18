@@ -31,6 +31,67 @@ from ..tensor_shim import buf_copy_load, ptr_buf_tensor
 from .gemm_util import MfmaScaleGU, wait_lds_barrier
 
 
+def _expert_bq_base(
+    arg_bq,
+    e,
+    n_block_idx,
+    wave,
+    *,
+    BN,
+    NW,
+    num_acc_n,
+    n_out,
+    k_elems,
+    row_stride_dw,
+    is_f8_w,
+):
+    """Return ``(bq_buffer, bq_base_dw)`` for expert ``e``; FP8 shifts the 64-bit buffer base per expert."""
+    if const_expr(is_f8_w):
+        e_u = fx.Int32(rocdl.readfirstlane(T.i32, e))
+        bq_e_addr = fx.Int64(
+            wave_uniform_i64(
+                fx.Int64(arg_bq) + fx.Int64(e_u) * fx.Int64(n_out) * fx.Int64(k_elems)
+            )
+        )
+        bq_buffer = ptr_buf_tensor(bq_e_addr, fx.Int32, unit_elems=4)
+        row0 = n_block_idx * BN + wave * (BN // NW)
+    else:
+        bq_buffer = ptr_buf_tensor(arg_bq, fx.Int32, unit_elems=4)
+        row0 = e * fx.Int32(n_out) + n_block_idx * BN + wave * (BN // NW)
+    bq_base_dw = [
+        rocdl.readfirstlane(T.i32, (row0 + j * 16) * row_stride_dw)
+        for j in range_constexpr(num_acc_n)
+    ]
+    return bq_buffer, bq_base_dw
+
+
+def _load_bq_pack(bq_buffer, off_dw, is_f8_w, cm, load_mask=None):
+    """Load one 128-K B pack (4 i32s for FP4, 8 i32s via two 128b loads for FP8), optionally masked."""
+
+    def _chunk(delta_dw):
+        off = off_dw + fx.Int32(delta_dw) if delta_dw else off_dw
+        safe = load_mask.select(off, fx.Int32(0)) if load_mask is not None else off
+        return buf_copy_load(
+            bq_buffer, safe // fx.Int32(4), fx.Int32, unit_elems=4, cache_modifier=cm
+        )
+
+    lo = _chunk(0)
+    if const_expr(is_f8_w):
+        hi = _chunk(256)
+        elems = [lo[i] for i in range_constexpr(4)] + [
+            hi[i] for i in range_constexpr(4)
+        ]
+        if load_mask is not None:
+            elems = [load_mask.select(v, fx.Int32(0)) for v in elems]
+        return Vec.from_elements(elems, fx.Int32)
+    if load_mask is not None:
+        return Vec.from_elements(
+            [load_mask.select(lo[i], fx.Int32(0)) for i in range_constexpr(4)],
+            fx.Int32,
+        )
+    return Vec(lo)
+
+
 def scale_view(
     arg_scale, base_dw, K_TILES_TOTAL, k0_stride_dw=64, num_records_bytes=None
 ):
@@ -468,30 +529,19 @@ def gemm2_compute_v2(
         return out
 
     # Stream B weights and scales through registers so use_nt reaches the ISA cache policy.
-    if const_expr(is_f8_w):
-        e_u = fx.Int32(rocdl.readfirstlane(T.i32, e))
-        bq_e_addr = fx.Int64(
-            wave_uniform_i64(
-                fx.Int64(arg_bq) + fx.Int64(e_u) * fx.Int64(N_OUT_rt) * fx.Int64(K_rt)
-            )
-        )
-        bq_buffer = ptr_buf_tensor(bq_e_addr, fx.Int32, unit_elems=4)
-        bq_base_dw = [
-            rocdl.readfirstlane(
-                T.i32,
-                (n_block_idx * BN + wave * (BN // NW) + j * 16) * KH4,
-            )
-            for j in range_constexpr(numAccN)
-        ]
-    else:
-        bq_buffer = ptr_buf_tensor(arg_bq, fx.Int32, unit_elems=4)
-        bq_base_dw = [
-            rocdl.readfirstlane(
-                T.i32,
-                (e * N_OUT_rt + n_block_idx * BN + wave * (BN // NW) + j * 16) * KH4,
-            )
-            for j in range_constexpr(numAccN)
-        ]
+    bq_buffer, bq_base_dw = _expert_bq_base(
+        arg_bq,
+        e,
+        n_block_idx,
+        wave,
+        BN=BN,
+        NW=NW,
+        num_acc_n=numAccN,
+        n_out=N_OUT_rt,
+        k_elems=K_rt,
+        row_stride_dw=KH4,
+        is_f8_w=is_f8_w,
+    )
 
     mni_base = n_block_idx * (BN // 16 // 2) + wave * (BN // (16 * NW) // 2)
     bscale_views = [
@@ -525,50 +575,11 @@ def gemm2_compute_v2(
                     load_mask = (col < N_real) & (
                         kt_rt * fx.Int32(kHalves) + fx.Int32(half) < halves_real
                     )
-                safe_bq_off_dw = (
-                    load_mask.select(bq_off_dw, fx.Int32(0))
-                    if load_mask is not None
-                    else bq_off_dw
+                bqf[j][half].store(
+                    _load_bq_pack(
+                        bq_buffer, bq_off_dw, is_f8_w, 2 if use_nt else 0, load_mask
+                    )
                 )
-                loaded_bq = buf_copy_load(
-                    bq_buffer,
-                    safe_bq_off_dw // fx.Int32(4),
-                    fx.Int32,
-                    unit_elems=4,
-                    cache_modifier=2 if use_nt else 0,
-                )
-                if const_expr(is_f8_w):
-                    safe_bq_off_dw_hi = (
-                        load_mask.select(bq_off_dw + fx.Int32(256), fx.Int32(0))
-                        if load_mask is not None
-                        else bq_off_dw + fx.Int32(256)
-                    )
-                    loaded_bq_hi = buf_copy_load(
-                        bq_buffer,
-                        safe_bq_off_dw_hi // fx.Int32(4),
-                        fx.Int32,
-                        unit_elems=4,
-                        cache_modifier=2 if use_nt else 0,
-                    )
-                    elems = [loaded_bq[i] for i in range_constexpr(4)] + [
-                        loaded_bq_hi[i] for i in range_constexpr(4)
-                    ]
-                    if load_mask is not None:
-                        elems = [load_mask.select(v, fx.Int32(0)) for v in elems]
-                    bq_vec = fx.Vector.from_elements(elems, fx.Int32)
-                else:
-                    bq_vec = (
-                        fx.Vector.from_elements(
-                            [
-                                load_mask.select(loaded_bq[i], fx.Int32(0))
-                                for i in range_constexpr(4)
-                            ],
-                            fx.Int32,
-                        )
-                        if load_mask is not None
-                        else loaded_bq
-                    )
-                bqf[j][half].store(Vec(bq_vec))
         chunk_kt = (
             kt_rt
             if const_expr(tilesPerScaleChunk == 1)
@@ -936,51 +947,32 @@ def _u128_b_loaders(arg_bq, arg_bscale, e, n_block_idx, lane, wave, *, BN, NW, I
     kc = INTER // 256
     lane_div_16 = lane // 16
     lane_mod_16 = lane % 16
-    if const_expr(is_f8_w):
-        e_u = fx.Int32(rocdl.readfirstlane(T.i32, e))
-        bq_e_addr = fx.Int64(
-            wave_uniform_i64(
-                fx.Int64(arg_bq) + fx.Int64(e_u) * fx.Int64(N_OUT * INTER)
-            )
-        )
-        bq_buffer = ptr_buf_tensor(bq_e_addr, fx.Int32, unit_elems=4)
-        bq_base_dw = [
-            rocdl.readfirstlane(
-                T.i32,
-                (n_block_idx * BN + wave * (BN // NW) + j * 16) * fx.Int32(INTER // 4),
-            )
-            for j in range_constexpr(NACC)
-        ]
-    else:
-        bq_buffer = ptr_buf_tensor(arg_bq, fx.Int32, unit_elems=4)
-        bq_base_dw = [
-            rocdl.readfirstlane(T.i32,
-                (e * fx.Int32(N_OUT) + n_block_idx * BN + wave * (BN // NW) + j * 16) * fx.Int32(INTER // 8))
-            for j in range_constexpr(NACC)
-        ]
+    bq_buffer, bq_base_dw = _expert_bq_base(
+        arg_bq,
+        e,
+        n_block_idx,
+        wave,
+        BN=BN,
+        NW=NW,
+        num_acc_n=NACC,
+        n_out=N_OUT,
+        k_elems=INTER,
+        row_stride_dw=fx.Int32(INTER // 4 if is_f8_w else INTER // 8),
+        is_f8_w=is_f8_w,
+    )
 
     cm = 2 if use_nt else 0
 
     def load_pack(ni, kt, half):
-        if const_expr(is_f8_w):
-            off_dw = (
-                bq_base_dw[ni]
-                + lane_div_16 * fx.Int32(64)
-                + lane_mod_16 * fx.Int32(4)
-                + kt * fx.Int32(1024)
-                + fx.Int32(half * 512)
-            )
-            lo = buf_copy_load(bq_buffer, off_dw // fx.Int32(4), fx.Int32, unit_elems=4, cache_modifier=cm)
-            hi = buf_copy_load(
-                bq_buffer, (off_dw + fx.Int32(256)) // fx.Int32(4), fx.Int32, unit_elems=4, cache_modifier=cm
-            )
-            return Vec.from_elements(
-                [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]], fx.Int32
-            )
-        off_dw = (bq_base_dw[ni] + lane_div_16 * fx.Int32(64) + lane_mod_16 * fx.Int32(4)
-            + kt * fx.Int32(512) + fx.Int32(half * 256))
-        return Vec(buf_copy_load(bq_buffer, off_dw // fx.Int32(4), fx.Int32, unit_elems=4,
-            cache_modifier=cm))
+        half_dw = 512 if is_f8_w else 256
+        off_dw = (
+            bq_base_dw[ni]
+            + lane_div_16 * fx.Int32(64)
+            + lane_mod_16 * fx.Int32(4)
+            + kt * fx.Int32(2 * half_dw)
+            + fx.Int32(half * half_dw)
+        )
+        return _load_bq_pack(bq_buffer, off_dw, is_f8_w, cm)
 
     def load_ni(ni, kt):
         return [load_pack(ni, kt, half) for half in range_constexpr(2)]

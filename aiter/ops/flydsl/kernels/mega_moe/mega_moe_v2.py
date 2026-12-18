@@ -48,6 +48,7 @@ from .weights import (
     check_bindable,
     check_forward_inputs,
     contiguous_weights,
+    validate_weights,
     weight_spec,
 )
 
@@ -152,31 +153,14 @@ class MegaMoEV2:
         # device: the CUDA device index of the launches and buffers; None: rank (one process per GPU, in rank
         # order). Construct the instance with it current: the symmetric buffers go to the current device.
         self.dev = torch.device("cuda", rank if device is None else device)
-        if self._w_dtype == "fp8":
-            weight_dtypes = (torch.float8_e4m3fn, torch.uint8)
-            scale_dtypes = (torch.uint8, dtypes.fp8_e8m0)
-            for name, tensor, allowed, need, exact in (
-                ("w1", w1, weight_dtypes, self.epr * 2 * self.inter_dim * self.model_dim, True),
-                ("w1_scale", w1_scale, scale_dtypes, self.epr * 2 * self.inter_dim * (self.model_dim // 32), False),
-                ("w2", w2, weight_dtypes, self.epr * self.model_dim * self.inter_dim, True),
-                ("w2_scale", w2_scale, scale_dtypes, self.epr * self.model_dim * (self.inter_dim // 32), False),
-            ):
-                if not isinstance(tensor, torch.Tensor):
-                    raise TypeError(f"quant='a8w8': {name} must be a torch.Tensor")
-                if tensor.dtype not in allowed:
-                    raise ValueError(
-                        f"quant='a8w8': {name} must have dtype in {allowed}, got {tensor.dtype}"
-                    )
-                if tensor.device != self.dev:
-                    raise ValueError(
-                        f"quant='a8w8': {name} is on {tensor.device}; expected {self.dev}"
-                    )
-                got = tensor.numel() * tensor.element_size()
-                if got != need if exact else got < need:
-                    raise ValueError(
-                        f"quant='a8w8': {name} has {got} bytes, expected "
-                        f"{'' if exact else 'at least '}{need} (MXFP8)"
-                    )
+        validate_weights(
+            (w1, w1_scale, w2, w2_scale),
+            w_dtype=self._w_dtype,
+            epr=self.epr,
+            model_dim=self.model_dim,
+            inter_dim=self.inter_dim,
+            device=self.dev,
+        )
         # routed=True: the caller passes forward(max_tokens=...), so the fused routes this layout supports are
         # built and the plan picks one route per call (see MegaMoEBundlePlan.route_for). Without it the instance
         # holds the staged route only, the memory of a caller that never routes. small_m_mtprs pins the
@@ -304,7 +288,7 @@ class MegaMoEV2:
         # them keeps their pointers even after another bind_weights() call.
         self._construction_weights = contiguous_weights((w1, w1_scale, w2, w2_scale))
         w1, w1_scale, w2, w2_scale = self._construction_weights
-        self._weight_spec = weight_spec(self._construction_weights)
+        self._weight_spec = weight_spec(self._construction_weights, w_dtype=self._w_dtype)
         self.w2 = w2
         self.w2_scale = w2_scale
         self._build_fused_stage1(w1, w1_scale)
@@ -540,7 +524,7 @@ class MegaMoEV2:
         # Everything that can refuse runs before any binding changes, so a refusal leaves the main,
         # small- and large-input paths on the previous weights together.
         self._check_w1_tags(w1, w1_scale)
-        check_bindable(weights, self._weight_spec)
+        check_bindable(weights, self._weight_spec, w_dtype=self._w_dtype)
         for runtime in self._small_m_runtimes:
             runtime.w2_dispatch_table(w2, w2_scale)
         # The setters bind the small- and large-input routes too.

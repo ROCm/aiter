@@ -35,6 +35,24 @@ _SLOT = 1024
 _G1_CM = 3
 
 
+def _weight_buf(w, expert, expert_bytes, w_fp8):
+    """Buffer tensor for weights; FP8 shifts the 64-bit base per expert to stay within u32 offsets."""
+    if w_fp8:
+        w_e_addr = fx.Int64(
+            wave_uniform_i64(
+                buf_base_i64(w) + fx.Int64(expert) * fx.Int64(expert_bytes)
+            )
+        )
+        return ptr_buf_tensor(w_e_addr, fx.Int32, unit_elems=4)
+    return ptr_buf_tensor(w, fx.Int32, unit_elems=4)
+
+
+def _cat_fp8_pair(chunks):
+    return Vec.from_elements(
+        [chunks[s][i] for s in range(2) for i in range(4)], fx.Int32
+    )
+
+
 def _load_w(buf, unit, soff_dw, cm, width=4):
     frag = fx.make_rmem_tensor(width, fx.Int32)
     if width == 1:
@@ -304,16 +322,7 @@ def make_ring_gemm1(
         lane, l16, q16, wave = _lane_ids(unit_zero)
         x_view = _dma_view(x, x_bytes)
         sx_view = _dma_view(sx, x_bytes)
-        if w_fp8:
-            w_e_addr = fx.Int64(
-                wave_uniform_i64(
-                    buf_base_i64(w)
-                    + fx.Int64(expert) * fx.Int64(2 * inter_dim * model_dim)
-                )
-            )
-            wbuf = ptr_buf_tensor(w_e_addr, fx.Int32, unit_elems=4)
-        else:
-            wbuf = ptr_buf_tensor(w, fx.Int32, unit_elems=4)
+        wbuf = _weight_buf(w, expert, 2 * inter_dim * model_dim, w_fp8)
         swbuf = ptr_buf_tensor(sw, fx.Int32)
 
         a_rows = []
@@ -378,54 +387,22 @@ def make_ring_gemm1(
             ]
 
         def load_w(k):
-            if w_fp8:
-                lo_box = [[None] * 2 for _ in range(ni)]
-                hi_box = [[None] * 2 for _ in range(ni)]
-                pieces = []
-                for j in range(ni):
-                    for gu in range(2):
+            steps = (2 * k, 2 * k + 1) if w_fp8 else (k,)
+            box = [[[None] * len(steps) for _ in range(2)] for _ in range(ni)]
+            pieces = []
+            for j in range(ni):
+                for gu in range(2):
+                    for s, ks in enumerate(steps):
 
-                        def piece_lo(j=j, gu=gu):
+                        def piece(j=j, gu=gu, s=s, ks=ks):
                             if w_soff:
-                                lo_box[j][gu] = _load_w(
-                                    wbuf,
-                                    lane,
-                                    w_blk[j][gu] + fx.Int32((2 * k) * 256),
-                                    w_cm,
+                                box[j][gu][s] = _load_w(
+                                    wbuf, lane, w_blk[j][gu] + fx.Int32(ks * 256), w_cm
                                 )
                             else:
-                                lo_box[j][gu] = _load_w(
-                                    wbuf, w_unit[j][gu], (2 * k) * 256, w_cm
+                                box[j][gu][s] = _load_w(
+                                    wbuf, w_unit[j][gu], ks * 256, w_cm
                                 )
-
-                        def piece_hi(j=j, gu=gu):
-                            if w_soff:
-                                hi_box[j][gu] = _load_w(
-                                    wbuf,
-                                    lane,
-                                    w_blk[j][gu] + fx.Int32((2 * k + 1) * 256),
-                                    w_cm,
-                                )
-                            else:
-                                hi_box[j][gu] = _load_w(
-                                    wbuf, w_unit[j][gu], (2 * k + 1) * 256, w_cm
-                                )
-
-                        pieces.append(piece_lo)
-                        pieces.append(piece_hi)
-            else:
-                box = [[None] * 2 for _ in range(ni)]
-                pieces = []
-                for j in range(ni):
-                    for gu in range(2):
-
-                        def piece(j=j, gu=gu):
-                            if w_soff:
-                                box[j][gu] = _load_w(
-                                    wbuf, lane, w_blk[j][gu] + fx.Int32(k * 256), w_cm
-                                )
-                            else:
-                                box[j][gu] = _load_w(wbuf, w_unit[j][gu], k * 256, w_cm)
 
                         pieces.append(piece)
             if k % 2 == 0:
@@ -449,19 +426,13 @@ def make_ring_gemm1(
                     ]
 
                 pieces.append(scales)
-            if w_fp8:
-                return pieces, lambda: [
-                    [
-                        Vec.from_elements(
-                            [lo_box[j][gu][i] for i in range(4)]
-                            + [hi_box[j][gu][i] for i in range(4)],
-                            fx.Int32,
-                        )
-                        for gu in range(2)
-                    ]
-                    for j in range(ni)
+            return pieces, lambda: [
+                [
+                    _cat_fp8_pair(box[j][gu]) if w_fp8 else box[j][gu][0]
+                    for gu in range(2)
                 ]
-            return pieces, lambda: box
+                for j in range(ni)
+            ]
 
         w_ring = [load_all(load_w(k)) for k in range(pf)]
         a_src = [
@@ -658,15 +629,7 @@ def make_ring_gemm2(
 
     def start(*, expert, n_block, unit_zero, w, sw, w_cm):
         lane, l16, q16, wave = _lane_ids(unit_zero)
-        if w_fp8:
-            w_e_addr = fx.Int64(
-                wave_uniform_i64(
-                    buf_base_i64(w) + fx.Int64(expert) * fx.Int64(model_dim * inter_dim)
-                )
-            )
-            wbuf = ptr_buf_tensor(w_e_addr, fx.Int32, unit_elems=4)
-        else:
-            wbuf = ptr_buf_tensor(w, fx.Int32, unit_elems=4)
+        wbuf = _weight_buf(w, expert, model_dim * inter_dim, w_fp8)
         swbuf = ptr_buf_tensor(sw, fx.Int32)
         blk0_local = n_block * fx.Int32(bn // 16) + wave * fx.Int32(ni)
         blk0 = expert * fx.Int32(model_dim // 16) + blk0_local
@@ -684,27 +647,14 @@ def make_ring_gemm2(
         sw_pairs = _w_scale_pairs(ring.kt)
 
         def load_w(k, cm, pairs):
-            if w_fp8:
-                lo_box = [None] * ni
-                hi_box = [None] * ni
-                pieces = []
-                for j in range(ni):
+            steps = (2 * k, 2 * k + 1) if w_fp8 else (k,)
+            box = [[None] * len(steps) for _ in range(ni)]
+            pieces = []
+            for j in range(ni):
+                for s, ks in enumerate(steps):
 
-                    def piece_lo(j=j):
-                        lo_box[j] = _load_w(wbuf, w_unit[j], (2 * k) * 256, cm)
-
-                    def piece_hi(j=j):
-                        hi_box[j] = _load_w(wbuf, w_unit[j], (2 * k + 1) * 256, cm)
-
-                    pieces.append(piece_lo)
-                    pieces.append(piece_hi)
-            else:
-                box = [None] * ni
-                pieces = []
-                for j in range(ni):
-
-                    def piece(j=j):
-                        box[j] = _load_w(wbuf, w_unit[j], k * 256, cm)
+                    def piece(j=j, s=s, ks=ks):
+                        box[j][s] = _load_w(wbuf, w_unit[j], ks * 256, cm)
 
                     pieces.append(piece)
             if k % 2 == 0:
@@ -716,16 +666,9 @@ def make_ring_gemm2(
                     ]
 
                 pieces.append(scales)
-            if w_fp8:
-                return pieces, lambda: [
-                    Vec.from_elements(
-                        [lo_box[j][i] for i in range(4)]
-                        + [hi_box[j][i] for i in range(4)],
-                        fx.Int32,
-                    )
-                    for j in range(ni)
-                ]
-            return pieces, lambda: box
+            return pieces, lambda: [
+                _cat_fp8_pair(box[j]) if w_fp8 else box[j][0] for j in range(ni)
+            ]
 
         w_ring = [load_all(load_w(k, w_cm, sw_pairs)) for k in range(pf)]
         return (lane, l16, q16, wave, load_w, sw_pairs), w_ring
