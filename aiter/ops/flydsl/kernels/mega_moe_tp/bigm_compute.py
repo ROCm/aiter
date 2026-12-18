@@ -14,7 +14,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 import torch.distributed as dist
-from flydsl.expr import gpu, range_constexpr, rocdl
+from flydsl.expr import gpu, range_constexpr
 from flydsl.utils import env as fenv
 
 from aiter.jit.core import AITER_CONFIGS
@@ -30,8 +30,6 @@ from ..tensor_shim import (
 )
 from .common import (
     AUX_SYS,
-    MAX_TP,
-    alive,
     before,
     device_key,
     g_add_agent,
@@ -39,7 +37,7 @@ from .common import (
     g_st_sys,
     i32,
     nearest,
-    now,
+    poll_sys_ge,
     tuned_rows,
     uni64,
     wait_vm,
@@ -111,18 +109,9 @@ def _compile_gather_rows_kernel(H: int, tp: int, nb: int, dev: int):
         bases_buf = ptr_buf_tensor(pbases, elem=fx.Int64, n=tp)
         peer_bases = [uni64(bases_buf[i32(p)]) for p in range(tp)]
 
-        def poll_flag(addr, target):
-            cur = g_ld_sys(addr)
-            t0 = now()
-            while before(cur, target) & alive(t0):
-                rocdl.s_sleep(2)
-                cur = g_ld_sys(addr)
-            return cur
-
         own_base = peer_bases[0]
-        for p in range_constexpr(1, MAX_TP):
-            if i32(p) < i32(tp):
-                own_base = (rank == i32(p)).select(peer_bases[p], own_base)
+        for p in range_constexpr(1, tp):
+            own_base = (rank == i32(p)).select(peer_bases[p], own_base)
 
         # Entry barrier: ensure every peer entered epoch ep before overwriting brows.
         if tid == i32(0):
@@ -137,7 +126,7 @@ def _compile_gather_rows_kernel(H: int, tp: int, nb: int, dev: int):
                 bad = i32(0)
                 for p in range_constexpr(tp):
                     if i32(p) != rank:
-                        cur = poll_flag(
+                        cur = poll_sys_ge(
                             own_base + bflag_off + fx.Int64(i32(p * 64)), ep
                         )
                         bad = bad | before(cur, ep).select(i32(1), i32(0))
@@ -145,7 +134,7 @@ def _compile_gather_rows_kernel(H: int, tp: int, nb: int, dev: int):
                     g_st_sys(ca(i32(C_ERR)), i32(1))
                 g_st_sys(ca(i32(C_BIGM_GR_GO)), ep)
             else:
-                poll_flag(ca(i32(C_BIGM_GR_GO)), ep)
+                poll_sys_ge(ca(i32(C_BIGM_GR_GO)), ep)
         gpu.barrier()
 
         total_vecs = m * i32(HV)
@@ -196,13 +185,15 @@ def _compile_gather_rows_kernel(H: int, tp: int, nb: int, dev: int):
                 bad = i32(0)
                 for p in range_constexpr(tp):
                     if i32(p) != rank:
-                        cur = poll_flag(own_base + data_off + fx.Int64(i32(p * 64)), ep)
+                        cur = poll_sys_ge(
+                            own_base + data_off + fx.Int64(i32(p * 64)), ep
+                        )
                         bad = bad | before(cur, ep).select(i32(1), i32(0))
                 if bad != i32(0):
                     g_st_sys(ca(i32(C_ERR)), i32(1))
                 g_st_sys(ca(i32(C_BIGM_GR_RDY)), ep)
             else:
-                poll_flag(ca(i32(C_BIGM_GR_RDY)), ep)
+                poll_sys_ge(ca(i32(C_BIGM_GR_RDY)), ep)
             g_st_sys(ca(i32(C_BIGM_GR_EPB) + bid), ep)
         gpu.barrier()
         fence_acquire(fx.rocdl.SyncScope.OneAs)
@@ -223,6 +214,42 @@ def _compile_gather_rows_kernel(H: int, tp: int, nb: int, dev: int):
         )
 
     return launch
+
+
+def bigm_nab(H: int, I: int, a8: bool = False) -> tuple[int, int]:
+    """Unit row count and A ring depth (dividing the GEMM1 chunk count) whose LDS
+    (+ the kernel's persistent scratch, < 2 KiB; the plan scratch may reuse the unit's)
+    fits a CU: 4, else the deepest (below 4 nothing is in flight at the chunk wait).
+    """
+    kch = H // (128 if a8 else 256)
+    for rg in (UNIT_ROWS, UNIT_ROWS // 2):
+        for n in (4, 7, 6, 5, 3, 2):
+            if kch % n == 0 and bigm_lds(rg, n, I, a8=a8)["BYTES"] + 2048 <= LDS_LIMIT:
+                return rg, n
+    raise ValueError(f"MegaMoeTP big-M: no A ring depth fits hidden {H} / inter {I}")
+
+
+def bigm_region_sizes(
+    H: int, T: int, K1: int, tp: int, *, rb: int, ygather: bool, a8: bool
+) -> dict[str, int]:
+    """SdmaComm arena region byte sizes reserved by MegaMoeTPBigM.__init__."""
+    return {
+        "xq": T * (H if a8 else H // 2),
+        "xs": T * H // 32,
+        "ids": T * K1 * 4,
+        "tw": T * K1 * 4,
+        "eq": T * rb,
+        "erecv": T * rb,
+        "q": T * H * (2 if ygather else 1),
+        "qs": T * 4,
+        "brows": T * H * 2,
+        "bflag": 2 * tp * 64,
+    }
+
+
+def bigm_uslots(tp: int, m: int, K1: int, NE: int, rg: int) -> int:
+    """Initial unit-slot table capacity allocated by MegaMoeTPBigM.__init__."""
+    return 2 * (-(-tp * m * K1 // rg) // 8) + CMAX * (-(-NE // 8) + UQ + 2)
 
 
 class MegaMoeTPBigM:
@@ -300,16 +327,7 @@ class MegaMoeTPBigM:
                 raise ValueError(
                     f"MegaMoeTP big-M: {what} of {T} tokens exceed 32-bit offsets"
                 )
-        sizes = {
-            "xq": T * (H if self.a8 else H // 2),
-            "xs": T * H // 32,
-            "ids": T * K1 * 4,
-            "tw": T * K1 * 4,
-            "eq": T * RB,
-            "erecv": T * RB,
-            "q": T * H * (2 if self.ygather else 1),
-            "qs": T * 4,
-        }
+        sizes = bigm_region_sizes(H, T, K1, tp, rb=RB, ygather=self.ygather, a8=self.a8)
         # (ar, YG8: the y gather as int8 rows) every rank's dequantized rows land here
         self.yg8 = self.ygather and dict(self.opts).get("AITER_BIGM_YG8") == "1"
         self.ydc = (
@@ -324,18 +342,9 @@ class MegaMoeTPBigM:
             if self.yg8
             else None
         )
-        self._ygb = (
-            torch.empty((T, H), dtype=torch.bfloat16, device=sd.device)
-            if self.ydc
-            else None
-        )
-        for r_ in self.REGIONS:
-            sd.reserve(r_, sizes[r_])
-        # gather_rows: every rank's bf16 tail rows (not a kernel region)
-        sd.reserve("brows", 2 * T * H * 2)
-        sd.reserve(
-            "bflag", 2 * tp * 64
-        )  # per-rank entry + data epoch flags (gather_rows)
+        self._ygb = None
+        for r_, nbytes in sizes.items():
+            sd.reserve(r_, nbytes)
         sd.commit()
         dev = self.device = sd.device
         self.offs = torch.tensor(
@@ -362,9 +371,7 @@ class MegaMoeTPBigM:
         self.rg, self.nab = self._nab()
         # unit slots of every chunk ([C][8][ucap of the batch]); _chunks grows it if a plan
         # needs more
-        self.uslots = 2 * (-(-tp * m * K1 // self.rg) // 8) + CMAX * (
-            -(-self.NE // 8) + UQ + 2
-        )
+        self.uslots = bigm_uslots(tp, m, K1, self.NE, self.rg)
         self.utab = torch.zeros(8 * self.uslots * 4, dtype=torch.int32, device=dev)
         self.ctrl = torch.zeros(BIGM_CTRL_TOTAL, dtype=torch.int32, device=dev)
         self.chunks_t = {}
@@ -377,37 +384,33 @@ class MegaMoeTPBigM:
             torch.empty((T, H), dtype=torch.uint8, device=dev),
             torch.empty((T,), dtype=torch.float32, device=dev),
         )
-        self._pad_dirty = 0  # rows below may hold an earlier call's tokens / routes
         self._ready = set()
 
     def _nab(self):
-        """the unit row count and A ring depth (dividing the GEMM1 chunk count) whose LDS
-        (+ the kernel's persistent scratch, < 2 KiB; the plan scratch may reuse the unit's)
-        fits a CU: 4, else the deepest (below 4 nothing is in flight at the chunk wait)
-        """
-        kch = self.H // (128 if self.a8 else 256)
-        for rg in (UNIT_ROWS, UNIT_ROWS // 2):
-            for n in (4, 7, 6, 5, 3, 2):
-                if (
-                    kch % n == 0
-                    and bigm_lds(rg, n, self.I, a8=self.a8)["BYTES"] + 2048 <= LDS_LIMIT
-                ):
-                    return rg, n
-        raise ValueError(
-            f"MegaMoeTP big-M: no A ring depth fits hidden {self.H} / inter {self.I}"
-        )
+        return bigm_nab(self.H, self.I, a8=self.a8)
 
     def gather_rows(self, rows, local=False):
         """Collective: every rank's rows [m, H] bf16 -> [tp * m, H] (rank r's at r * m), a
         view of the arena valid until the next call. local: this rank's rows only (placed
         at rank * m; no peer writes). Graph-capturable: uses device-resident monotonic
         epoch barriers and direct shader stores over hipIpc-mapped buffers."""
+        if rows.dim() != 2:
+            raise ValueError(
+                f"MegaMoeTP big-M: gather_rows needs 2D [m, {self.H}] rows; got "
+                f"{tuple(rows.shape)}"
+            )
         m, H = rows.shape
         T = m * self.tp
-        if T > self.Tmax or rows.dtype != torch.bfloat16 or H != self.H:
+        if (
+            T > self.Tmax
+            or rows.dtype != torch.bfloat16
+            or H != self.H
+            or rows.device != self.sd.storage.device
+        ):
             raise ValueError(
-                f"MegaMoeTP big-M: gather_rows needs bf16 [m, {self.H}] rows, m * tp <= "
-                f"{self.Tmax}; got {rows.dtype} {tuple(rows.shape)}"
+                f"MegaMoeTP big-M: gather_rows needs bf16 [m, {self.H}] rows on "
+                f"{self.sd.storage.device}, m * tp <= {self.Tmax}; got {rows.dtype} "
+                f"{tuple(rows.shape)} on {rows.device}"
             )
         if m == 0:
             return self._brows_out[:0]
@@ -713,26 +716,13 @@ class MegaMoeTPBigM:
                 return ya if out is None else out
             return self._moe(x, topk_weights, topk_ids, out, tail, local)
         # one set of padded buffers (allocated at init, the largest padded size), sliced to mp:
-        # rows m.. of x / tw / ids / res must be zero / no route; rows below _pad_dirty may hold
-        # an earlier call's tokens
+        # rows m..mp of x / tw / ids / res must be zero / no route on every eager or captured launch
         xp, twp, idp, rp, qc, qsc = self._pads
-        if torch.cuda.is_current_stream_capturing():
-            xp[m:mp].zero_()
-            twp[m:mp].zero_()
-            idp[m:mp].fill_(-1)
-            if tail is not None:
-                rp[m:mp].zero_()
-        else:
-            hi_ = min(self._pad_dirty, mp)
-            if (
-                hi_ > m
-            ):  # rows m .. mp of this call: clear what an earlier call left there
-                xp[m:hi_].zero_()
-                twp[m:hi_].zero_()
-                idp[m:hi_].fill_(-1)
-                rp[m:hi_].zero_()
-        # dirty from now on: this call's rows (< m), plus an earlier call's beyond mp
-        self._pad_dirty = self._pad_dirty if self._pad_dirty > mp else m
+        xp[m:mp].zero_()
+        twp[m:mp].zero_()
+        idp[m:mp].fill_(-1)
+        if tail is not None:
+            rp[m:mp].zero_()
         xp, twp, idp, rp = xp[:mp], twp[:mp], idp[:mp], rp[:mp]
         qc, qsc = qc[: self.tp * m], qsc[: self.tp * m]
         xp[:m].copy_(x)
@@ -828,6 +818,11 @@ class MegaMoeTPBigM:
     def ygout_bf16(self, T):
         """(YDC, no caller output) an internal [T, H] bf16 output"""
         if getattr(self, "_ygb", None) is None or self._ygb.shape[0] < T:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "MegaMoeTP big-M: internal ar output buffer not prepared before "
+                    "CUDA graph capture; pass out= or run eagerly first"
+                )
             self._ygb = torch.empty(
                 (T, self.H), dtype=torch.bfloat16, device=self.device
             )
