@@ -8,7 +8,7 @@ The single-kernel counterpart of the staged compact path (plan, quant,
 dispatch, GEMM1, GEMM2 + EP scatter, combine sync, reduce: seven launches),
 after the gfx950 small-M MegaMoE (ROCm/aiter#6881). Two layouts share one
 protocol: slots (fixed per-expert slots, for small steps) and compact (the
-staged compact layout, up to 16k tokens per rank). Every CTA of an
+staged compact layout, with bounds in config.compact_variants). Every CTA of an
 all-resident grid of 4-wave CTAs runs the same phases:
 
 1. DISPATCH, slots. One wave per local route (token, k) reserves a slot of the
@@ -47,10 +47,24 @@ sources in rank order), so its rows, m-tiles and GEMMs are the staged path's:
 1c. SEND. One wave per token quantizes its row and stores it, with its rowmap
     pair, at each route's row.
 
-Forward progress: dispatch waits only on the peers' tallies (compact); the
-plan waits only on dispatch; GEMM1 waits on nothing else; GEMM2 waits only on
-GEMM1 items already claimed; the reduce waits on the peers' closes. No other
-kernel may hold CUs while it runs; a wait traps after ``TIMEOUT_S``.
+DSV4.1 Flash EP4 (384 routed experts, top-6, SiLU, A4W4, BF16 combine)
+can stay on compact through 32768 tokens/rank, including ordinary unplaced
+weights. Placed decode can reserve a whole local expert run with one remote
+atomic. Compact STREAM uses the smaller GEMM body for half-full tiles and
+passes packed activations directly to GEMM2. With the 128-row tile, all
+ranks use X1 to agree on moving a suffix of one hot expert to a helper if
+the projected peak of the pair drops by at least 16 tiles. A placement
+mismatch vetoes that move. The helper keeps its original route and return
+indices and waits for both projections' weights, scales and placement data.
+This is per-launch work redistribution, not a persistent expert remapping.
+
+Forward progress: dispatch waits only on the peers' tallies (compact);
+the plan waits only on dispatch. Helper copies use producers with no
+static GEMM assignment. The EP4 interleaved queues give every GEMM2
+item strictly earlier GEMM1 tickets and wait for their actual completion.
+The reduce waits for the required peer closes; a rank with no live routes
+still joins the reuse fence. No other kernel may hold CUs while this one
+runs; a wait traps after ``TIMEOUT_S`` unless ``AITER_DMK_NOTRAP`` is set.
 
 Cross-launch reuse: rank s writes rank d's rows, rowmap and counters in launch
 L+1 only after its launch L ended, which needed d's close of L, which comes

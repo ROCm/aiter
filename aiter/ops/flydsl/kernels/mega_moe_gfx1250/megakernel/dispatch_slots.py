@@ -8,8 +8,9 @@ reserved signal (EARLY) and the W1 prefetch."""
 from __future__ import annotations
 
 import flydsl.expr as fx
+from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import arith, const_expr, range_constexpr, rocdl
-from flydsl.expr.rocdl import ds_bpermute, readlane
+from flydsl.expr.rocdl import ballot, ds_bpermute, readlane
 from flydsl.expr.typing import T
 
 from aiter.ops.flydsl.kernels import communication_ops_utils as comm_ops
@@ -29,9 +30,11 @@ from ..config import _WAVE_SIZE as WAVE
 from ..config import route_weight_bits
 from ..s1f_stage1 import (
     _OOB,
+    SCOPE_DEV,
     SCOPE_SYS,
     _buffer_atomic_add_ret,
     _now,
+    _rawbar,
     _store_i64_sys,
     _uniform,
 )
@@ -40,12 +43,117 @@ from .protocol import (
     CTL_ERR,
     CTL_TALLY,
     FLAG_STRIDE,
+    GATE_STRIDE,
     PREF_DEPTH,
     RT_N,
     RUN_STRIDE,
+    _load_i32_dev,
+    _popc_i32,
     device_fn,
+    launch_rotation,
     vdst_fence,
 )
+
+
+@device_fn
+def reserve_grouped(kc, n_routes):
+    """Decode: one CTA reserves all nonempty local expert runs.
+
+    Wave d issues the three 32-expert groups for peer d before consuming
+    any base. A hot expert now sees at most four remote atomic additions
+    over the whole job, not one for each token. The other CTAs quantize
+    while the reservations are in flight. The slot path doesn't use the
+    compact send gates: use the first 256 lines for visibility, then one
+    word per route. Keep the two peer signals (reserved vs. delivered).
+    """
+    bid, tid, lane, wave = kc.bid, kc.tid, kc.lane, kc.wave
+    ar, par, gen, rank = kc.ar, kc.par, kc.gen, kc.rank
+    ctl, peer_va, ctrl = kc.rsrc_ctl, kc.peer_va, kc.off_ctl
+    gate, rounds = kc.GATE_S, (kc.DEST_STRIDE + 127) // 128
+    if bid == fx.Int32(1):
+        bases = ar + fx.Int32(384 * 4)
+        ids = create_buffer_resource_from_addr(
+            kc.addr_ids, num_records_bytes=kc.DEST_STRIDE * 4
+        )
+        # Load the ids before clearing the histogram; a missing last
+        # element uses the bounded OOB mask and never reserves a row.
+        values = []
+        for j in range_constexpr(rounds):
+            r = tid + fx.Int32(j * 128)
+            idx = fx.Int32((r < n_routes).select(r, fx.Int32(0)))
+            v = fx.Int32(
+                buffer_load(ids, idx, vec_width=1, dtype=T.i32, mask=r < n_routes)
+            )
+            values.append(v)
+        for j in range_constexpr(3):
+            comm_ops.store_i32_lds(
+                fx.Int64(ar + (tid + fx.Int32(128 * j)) * fx.Int32(4)), 0
+            )
+        _rawbar()
+        positions = []
+        for j in range_constexpr(rounds):
+            r = tid + fx.Int32(j * 128)
+            v = values[j]
+            live = (r < n_routes) & (v >= fx.Int32(0)) & (v < fx.Int32(384))
+            e = fx.Int32(live.select(v, fx.Int32(0)))
+            local = fx.Int32(
+                comm_ops.atomic_add_lds(
+                    fx.Int64(ar + e * fx.Int32(4)),
+                    fx.Int32(live.select(fx.Int32(1), fx.Int32(0))),
+                )
+            )
+            positions.append((e, local))
+        _rawbar()
+        remote = create_buffer_resource_from_addr(
+            peer_va(wave, ctrl), num_records_bytes=kc.SRC_OFF
+        )
+        pending = []
+        for j in range_constexpr(3):
+            le = lane + fx.Int32(32 * j)
+            e = wave * fx.Int32(96) + le
+            n = fx.Int32(comm_ops.load_i32_lds(fx.Int64(ar + e * fx.Int32(4))))
+            addr = (par * fx.Int32(kc.EPR_PAD) + le) * fx.Int32(RUN_STRIDE * 4)
+            pending.append(
+                _buffer_atomic_add_ret(
+                    remote,
+                    fx.Int32((n != fx.Int32(0)).select(addr, fx.Int32(_OOB))),
+                    n,
+                    SCOPE_SYS,
+                )
+            )
+        for j in range_constexpr(3):
+            e = wave * fx.Int32(96) + lane + fx.Int32(32 * j)
+            comm_ops.store_i32_lds(fx.Int64(bases + e * fx.Int32(4)), pending[j])
+        _rawbar()
+        # The remote atomics have returned. CTA 0 of each destination
+        # can compute its plan while we publish the local per-route bases.
+        if tid < fx.Int32(4):
+            comm_ops.store_i32_global_system_monotonic(
+                peer_va(tid, ctrl + kc.RS_OFF + rank * FLAG_STRIDE), gen
+            )
+        for j in range_constexpr(rounds):
+            e, local = positions[j]
+            base = fx.Int32(comm_ops.load_i32_lds(fx.Int64(bases + e * fx.Int32(4))))
+            r = tid + fx.Int32(j * 128)
+            buffer_store(
+                base + local,
+                ctl,
+                fx.Int32(gate + 256 * GATE_STRIDE) + r,
+                mask=r < n_routes,
+                cache_modifier=SCOPE_DEV,
+            )
+        rocdl.s_wait_storecnt(0)
+        _rawbar()
+        for j in range_constexpr(2):
+            block = tid + fx.Int32(128 * j)
+            buffer_store(
+                gen,
+                ctl,
+                fx.Int32(gate) + block * fx.Int32(GATE_STRIDE),
+                mask=block < fx.Int32(2 + (kc.DEST_STRIDE + 3) // 4),
+                cache_modifier=SCOPE_DEV,
+            )
+        rocdl.s_wait_storecnt(0)
 
 
 @device_fn
@@ -85,21 +193,15 @@ def produce(kc, n_mine):
     # parallel. Its lane 0 reserves the destination slot first; the
     # atomic is in flight across the quant.
     n_routes = tok * fx.Int32(K)
-    for r in range(wave_gid, n_routes, G * 4):
-        n_mine = n_mine + fx.Int32(1)
-        t = r // fx.Int32(K)
-        gid = fx.Int32(
-            buffer_load(rsrc_ids, r, vec_width=1, dtype=T.i32, is_scalar=True)
+    if const_expr(kc.GROUP_RESERVE):
+        # The lead and histogram CTAs have no payload work. Every other
+        # active wave owns at most one route and waits only after quant.
+        wave_gid = fx.Int32(
+            (wave_gid >= fx.Int32(8)).select(wave_gid - fx.Int32(8), n_routes)
         )
-        w_bits = route_weight_bits(
-            buffer_load(rsrc_wts, r, vec_width=1, dtype=T.i32, is_scalar=True)
-        )
-        valid = (gid >= fx.Int32(0)) & (gid < fx.Int32(E))
-        gid_s = fx.Int32(valid.select(gid, fx.Int32(0)))
-        dst = gid_s // fx.Int32(EPR)
-        le = gid_s - dst * fx.Int32(EPR)
-        live0 = valid & (lane == fx.Int32(0))
-        # The row loads go out before the slot atomic: loads retire in
+
+    def load_token(t):
+        # The row depends only on the token, not the route id: loads retire in
         # issue order, so behind the remote round trip the quant could
         # not start until the atomic returned.
         raws = []
@@ -114,32 +216,55 @@ def produce(kc, n_mine):
                         dtype=T.i32,
                     )
                 )
-        rsrc_run = create_buffer_resource_from_addr(
-            peer_va(dst, off_ctl), num_records_bytes=SRC_OFF
+        return raws
+
+    for r in range(wave_gid, n_routes, G * 4):
+        n_mine = n_mine + fx.Int32(1)
+        t = r // fx.Int32(K)
+        if const_expr(kc.PEER_CLOSE):
+            raws = load_token(t)
+        gid = fx.Int32(
+            buffer_load(rsrc_ids, r, vec_width=1, dtype=T.i32, is_scalar=True)
         )
-        if const_expr(TRACE):
-            t_issue = _now()
-        # Branch-free buffer atomic: idle lanes address past the resource
-        # and touch no memory; the return is waited on only at its first use.
-        off_l = _buffer_atomic_add_ret(
-            rsrc_run,
-            fx.Int32(
-                live0.select(
-                    (par * fx.Int32(EPR_PAD) + le) * fx.Int32(RUN_STRIDE * 4),
-                    fx.Int32(_OOB),
-                )
-            ),
-            1,
-            SCOPE_SYS,
+        w_bits = route_weight_bits(
+            buffer_load(rsrc_wts, r, vec_width=1, dtype=T.i32, is_scalar=True)
         )
-        if const_expr(TRACE):
-            rocdl.s_wait_loadcnt(0)
-            t_back = _now()
-            if (lane == fx.Int32(0)) & (r < fx.Int32(RT_N)):
-                rt_va = addr_ctl + fx.Int64(RT_BASE * 4) + fx.Int64(r * fx.Int32(32))
-                _store_i64_sys(rt_va, t_issue)
-                _store_i64_sys(rt_va + fx.Int64(8), t_back)
-                _store_i64_sys(rt_va + fx.Int64(24), fx.Int64(dst))
+        valid = (gid >= fx.Int32(0)) & (gid < fx.Int32(E))
+        gid_s = fx.Int32(valid.select(gid, fx.Int32(0)))
+        dst = gid_s // fx.Int32(EPR)
+        le = gid_s - dst * fx.Int32(EPR)
+        live0 = valid & (lane == fx.Int32(0))
+        if const_expr(not kc.PEER_CLOSE):
+            raws = load_token(t)
+        if const_expr(not kc.GROUP_RESERVE):
+            rsrc_run = create_buffer_resource_from_addr(
+                peer_va(dst, off_ctl), num_records_bytes=SRC_OFF
+            )
+            if const_expr(TRACE):
+                t_issue = _now()
+            # Branch-free buffer atomic: idle lanes address past the resource
+            # and touch no memory; the return is waited on only at its first use.
+            off_l = _buffer_atomic_add_ret(
+                rsrc_run,
+                fx.Int32(
+                    live0.select(
+                        (par * fx.Int32(EPR_PAD) + le) * fx.Int32(RUN_STRIDE * 4),
+                        fx.Int32(_OOB),
+                    )
+                ),
+                1,
+                SCOPE_SYS,
+            )
+            if const_expr(TRACE):
+                rocdl.s_wait_loadcnt(0)
+                t_back = _now()
+                if (lane == fx.Int32(0)) & (r < fx.Int32(RT_N)):
+                    rt_va = (
+                        addr_ctl + fx.Int64(RT_BASE * 4) + fx.Int64(r * fx.Int32(32))
+                    )
+                    _store_i64_sys(rt_va, t_issue)
+                    _store_i64_sys(rt_va + fx.Int64(8), t_back)
+                    _store_i64_sys(rt_va + fx.Int64(24), fx.Int64(dst))
         # Lane l owns 32-column groups l + 32 * jj: 64 B of bf16 in,
         # 16 B of fp4 and one e8m0 byte out (compact_plan._wire_quant).
         packed = []
@@ -182,6 +307,12 @@ def produce(kc, n_mine):
                     fx.Int32(ds_bpermute(T.i32, src, scales[jj])) << fx.Int32(8 * b)
                 )
             sc_dw.append(w_)
+        if const_expr(kc.GROUP_RESERVE):
+            wait_gate = kc.wait_gate
+            wait_gate(kc.GATE_S, GATE_STRIDE, 1)
+            off_l = _load_i32_dev(
+                kc.rsrc_ctl, fx.Int32(kc.GATE_S + 256 * GATE_STRIDE) + r
+            )
         off = _uniform(readlane(T.i32, arith.unwrap(off_l), 0))
         if const_expr(TRACE):
             stamp(8)
@@ -263,6 +394,133 @@ def signal_reserved(kc, n_mine, n_routes):
             peer_va(lane, off_ctl) + fx.Int64(RS_OFF + rank * FLAG_STRIDE),
             gen,
         )
+
+
+def _warm_expert(ids, rank, n_routes, lane, rounds, ordinal):
+    """Select the ordinal-th distinct local destination of this source, or 96.
+
+    This is a lower bound on the active set, not a plan: other sources and
+    multi-tile experts can change when a weight is used, never its address.
+    """
+    # Top-6 gives whole pairs. Redirect a short final round to the first
+    # live pair; duplicate ids make no difference to a presence bitmap.
+    pairs = []
+    for j in range(rounds):
+        r = lane * fx.Int32(2) + fx.Int32(j * 64)
+        idx = fx.Int32((r + fx.Int32(1) < n_routes).select(r, fx.Int32(0)))
+        pairs.append(fx.Vector(buffer_load(ids, idx, vec_width=2, dtype=T.i32)))
+    masks = [fx.Int32(0) for _ in range(3)]
+    for pair in pairs:
+        for i in range(2):
+            gid = fx.Int32(pair[i])
+            bit = fx.Int32(1) << (gid & fx.Int32(31))
+            # Only groups 0..11 can match: negative and >=384 ids drop out.
+            for j in range(3):
+                hit = (gid >> fx.Int32(5)) == fx.Int32(rank * 3 + j)
+                masks[j] = masks[j] | fx.Int32(hit.select(bit, fx.Int32(0)))
+    for shift in range(5):
+        src = (lane ^ fx.Int32(1 << shift)) * fx.Int32(4)
+        for j in range(3):
+            masks[j] = masks[j] | fx.Int32(ds_bpermute(T.i32, src, masks[j]))
+    # Popcount through lane l; the first prefix > ordinal owns the slice.
+    expert, prior = fx.Int32(0), fx.Int32(0)
+    for mask in masks:
+        end = prior + _popc_i32(mask << (fx.Int32(31) - lane))
+        expert = expert + _popc_i32(fx.Int32(ballot(T.i32, end <= ordinal)))
+        prior = prior + _popc_i32(mask)
+    return _uniform(expert)
+
+
+def _warm_iod_slice(w1, sf, table, expert, col, owner, lane, stages, first_pair):
+    """Use the native 512x128 step masks for both slot reader ratios.
+
+    The phase row is the same one the placed GEMM reads. The two
+    16 KiB owners need not have the same home bit.
+    """
+    word = (expert * fx.Int32(9) + col) * fx.Int32(4)
+    phase = fx.Vector(buffer_load(table, word, vec_width=4, dtype=T.i32))
+    left, right, sbits, origins = [_uniform(fx.Int32(phase[i])) for i in range(4)]
+    bbits = fx.Int32((owner == fx.Int32(0)).select(left, right))
+    bbase, sbase = origins & fx.Int32(65535), origins >> fx.Int32(16)
+    for p in range(stages // 2):
+        pair = first_pair + fx.Int32(p)
+        bbit = (bbits >> pair) & fx.Int32(1)
+        sbit = (sbits >> pair) & fx.Int32(1)
+        # Two K128 steps share the scale granule. Lanes 0:16 read
+        # the first step, 16:32 the second, one dword per cache line.
+        stage = sbase + pair * fx.Int32(2)
+        scale = (
+            (stage >> fx.Int32(3)) * fx.Int32(8192)
+            + sbit * fx.Int32(4096)
+            + (stage & fx.Int32(7)) * fx.Int32(512)
+            + owner * fx.Int32(256)
+            + (lane >> fx.Int32(4)) * fx.Int32(512)
+            + (lane & fx.Int32(15)) * fx.Int32(16)
+        )
+        reads = [fx.Int32(buffer_load(sf, scale, vec_width=1, dtype=T.i32))]
+        unit = bbase + pair * fx.Int32(4) + owner * fx.Int32(2)
+        for k in range(2):
+            idx = (unit + fx.Int32(k)) * fx.Int32(2) + bbit
+            base = idx * fx.Int32(16384 // 4) + lane * fx.Int32(16)
+            for j in range(8):
+                off = base + fx.Int32(j * WAVE * 16)
+                reads.append(fx.Int32(buffer_load(w1, off, vec_width=1, dtype=T.i32)))
+        # FlyDSL has no keep-alive for speculative cache reads.
+        _llvm.InlineAsmOp(
+            res=None,
+            operands_=[arith.unwrap(v) for v in reads],
+            asm_string="",
+            constraints=",".join(["v"] * len(reads)),
+            has_side_effects=True,
+            is_align_stack=False,
+        )
+
+
+@device_fn
+def prefetch_iod_w1(kc, n_routes, stages):
+    """Only idle waves on CTAs 224..511; the last payload CTA is 193."""
+    bid, wave, lane = kc.bid, kc.wave, kc.lane
+    first = kc.G - 16 * 18
+    if (bid >= fx.Int32(first)) & (wave >= fx.Int32(2)) & (n_routes >= fx.Int32(2)):
+        xr = (bid + _uniform(launch_rotation())) & fx.Int32(7)
+        dom = xr >> fx.Int32(2)
+        ticket = ((bid - fx.Int32(first)) >> fx.Int32(3)) * fx.Int32(4) + (
+            xr & fx.Int32(3)
+        )
+        ordinal = ticket // fx.Int32(9)
+        slot = ticket - ordinal * fx.Int32(9)
+        ids = create_buffer_resource_from_addr(
+            kc.addr_ids, num_records_bytes=kc.DEST_STRIDE * 4
+        )
+        expert = _warm_expert(
+            ids, kc.rank, n_routes, lane, (kc.DEST_STRIDE + 63) // 64, ordinal
+        )
+        # Four regular columns per domain, two CTAs per column. The
+        # ninth N512 is paired across experts; only its home IOD issues.
+        if (expert < fx.Int32(kc.EPR)) & (
+            (slot != fx.Int32(8)) | ((expert & fx.Int32(1)) == dom)
+        ):
+            regular = fx.Int32(1) - (slot >> fx.Int32(3))
+            col = (
+                (slot & fx.Int32(-4))
+                + ((slot >> fx.Int32(1)) & fx.Int32(1))
+                + regular * dom * fx.Int32(2)
+            )
+            first_pair = (slot & fx.Int32(1)) * fx.Int32(stages // 2)
+            table = create_buffer_resource_from_addr(
+                kc.phase1, num_records_bytes=kc.EPR * 9 * 16
+            )
+            w1 = create_buffer_resource_from_addr(
+                fx.Int64(fx.ptrtoint(kc.arg_w1)),
+                num_records_bytes=kc.EPR * kc.N1 * kc.H // 2,
+            )
+            sf = create_buffer_resource_from_addr(
+                fx.Int64(fx.ptrtoint(kc.arg_w1_scale)),
+                num_records_bytes=kc.EPR * kc.N1 * kc.H // 32,
+            )
+            _warm_iod_slice(
+                w1, sf, table, expert, col, wave - fx.Int32(2), lane, stages, first_pair
+            )
 
 
 @device_fn
