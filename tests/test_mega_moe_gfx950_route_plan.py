@@ -1196,6 +1196,8 @@ _LATE_KNOBS = (
     "sh_shard",
     "sh_g1_map",
     "shared_in_only",
+    "m31_rows",
+    "m31_prepacked",
 )
 
 
@@ -1319,6 +1321,98 @@ def test_m31_fused_configs_unchanged():
                     )
     digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
     assert digest == _M31_FUSED_DIGEST, table
+
+
+@pytest.mark.parametrize("rows", (64, 128, 192, 256, 320, 384, 512))
+def test_m31_full_a4w4_schedules(rows):
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        M31_A4_CAPACITY,
+        m31_a4_config,
+    )
+
+    cap = 256 if rows <= 256 else 512
+    assert M31_A4_CAPACITY[rows] == cap
+    base = select_fused_config(
+        rows, cap, world_size=8, experts_per_rank=16, model_dim=6144, inter_dim=3072
+    )
+    for packed in (False, True):
+        cfg = m31_a4_config(base, rows, prepacked=packed)
+        k = cfg.fused_stage1
+        assert (k.m31_rows, k.m31_prepacked) == (rows, packed)
+        assert k.arrive and k.bf16_rows_always and k.tok_counters and k.w_reuse
+        assert not (k.tok_done or k.bf16_head_tokens or cfg.fused_stage2.wide_fp8)
+        if rows < 192:
+            assert (cfg.stage1.sort_block_m, cfg.stage2.block_n) == (64, 256)
+        else:
+            assert (cfg.stage1.sort_block_m, cfg.stage2.block_n) == (128, 128)
+            assert k.sh_g1_map == 2 and k.sh_g2_pre and not cfg.fused_stage2.early_k
+            assert k.shared_dispatch_cu == (96 if rows == 512 else 128)
+    assert not base.fused_stage1.m31_rows
+    with pytest.raises(ValueError):
+        m31_a4_config(base, rows + 1)
+
+
+def test_m31_expert_placement():
+    from aiter.ops.flydsl.kernels.mega_moe.weights import m31_ep8_expert_order
+
+    assert m31_ep8_expert_order((0, 0)) == tuple(range(128))
+    order = m31_ep8_expert_order((0x76543210, 0x01234567))
+    for e in range(128):
+        offset = e % 16 if e % 16 < 8 else 15 - e % 16
+        assert order[e] == (e ^ (offset << 4)) and order[order[e]] == e
+    for bad in ((-1, 0), (0, 8), (0, 1 << 32), (1,), (0, 0, 0)):
+        with pytest.raises(ValueError):
+            m31_ep8_expert_order(bad)
+
+
+def test_m31_full_a4w4_never_falls_back():
+    from types import SimpleNamespace
+
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    op = MegaMoEV2.__new__(MegaMoEV2)
+    op._m31_full_a4w4 = True
+    op.post_gemm2_rmsnorm = False
+    op._route = lambda rows, bound: (ROUTE_SMALL_M, 512)
+    for rows, bound in ((384, 512), (384, None), (383, 383), (384, 384)):
+        with pytest.raises(ValueError, match="full M3.1 A4W4"):
+            op.forward(
+                SimpleNamespace(shape=(rows, 6144)), None, None, max_tokens=bound
+            )
+    with pytest.raises(ValueError, match="forward_prequant"):
+        op.forward_prequant(None, None, None, None)
+
+
+def test_m31_prepacked_input_contract():
+    from types import SimpleNamespace
+
+    import torch
+
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import SmallMRuntime
+
+    rt = SimpleNamespace(_m31_full_a4w4=True, dev=torch.device("cpu"))
+    cfg = SimpleNamespace(fused_stage1=SimpleNamespace(m31_prepacked=True))
+    data = torch.empty(64, 3264, dtype=torch.uint8, device="cpu")
+
+    def ptr(rows):
+        return SmallMRuntime._routed_fp4_ptr(
+            rt, cfg, 64, SimpleNamespace(routed_fp4=rows), 1, False
+        )
+
+    assert ptr(data) == data.data_ptr()
+    misaligned = data.new_empty(data.numel() + 1)[1:].view_as(data)
+    for bad in (
+        None,
+        data[:63],
+        data[:, :-1].contiguous(),
+        data.to(torch.int8),
+        misaligned,
+        data[:1].expand_as(data),
+    ):
+        with pytest.raises(ValueError, match="routed_fp4"):
+            ptr(bad)
+    cfg.fused_stage1.m31_prepacked = False
+    assert ptr(None) is None
 
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
@@ -2427,6 +2521,7 @@ def _norm_stub(mtpr=2048, topk=8, model_dim=64):
 
     moe = object.__new__(MegaMoEV2)
     moe.post_gemm2_rmsnorm, moe.post_gemm2_rms_zero_centered = True, True
+    moe._m31_full_a4w4 = False
     moe.mtpr, moe.topk, moe.model_dim = mtpr, topk, model_dim
     moe.dev = torch.device("cpu")
     moe._unit_wts = torch.ones(mtpr, topk)

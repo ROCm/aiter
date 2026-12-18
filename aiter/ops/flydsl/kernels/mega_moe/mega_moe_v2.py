@@ -26,6 +26,8 @@ from .dispatch import DISPATCH_TABLE_SIZE, DispatchSlot
 from .mega_moe_config import (
     INDEXED_PAYLOAD_MIN_MTPR,
     LARGE_M_ONLY_LAYOUTS,
+    M31_A4_CAPACITY,
+    M31_EP8_FUSED_LAYOUT,
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
     ROUTE_STAGED,
@@ -49,6 +51,7 @@ from .weights import (
     check_bindable,
     check_forward_inputs,
     contiguous_weights,
+    m31_ep8_expert_order,
     weight_spec,
 )
 
@@ -79,7 +82,8 @@ class MegaMoEV2:
         act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
         large_m_state_slots: int = 1, small_m_mtprs: tuple[int, ...] | None = None, routed: bool = False,
         combine_wire: str = "auto", device: int | None = None, post_gemm2_rmsnorm: bool = False,
-        post_gemm2_rms_zero_centered: bool = False, w1_gate_up: str = "interleaved"):
+        post_gemm2_rms_zero_centered: bool = False, w1_gate_up: str = "interleaved",
+        m31_full_a4w4: bool = False, m31_rank_xor: tuple[int, ...] = ()):
     # fmt: on
         """``post_gemm2_rmsnorm``: forward() returns ``sum_k w_k * rms_norm(weight * y_k)``, each expert
         output ``y_k`` scaled by the bf16 ``post_gemm2_rms_weight`` the call passes (by ``1 + weight`` with
@@ -90,9 +94,26 @@ class MegaMoEV2:
         "separated" (all gate stripes then all up stripes, AITER's 16x16 ``shuffle_weight`` of the
         ``[gate; up]`` rows, as the staged MoE kernels hold them). The small-input route reads
         "interleaved" only. ``w1_scale`` is always ``shuffle_scale_a16w4(..., gate_up=True)``; see
-        ``_check_w1_tags``."""
+        ``_check_w1_tags``.
+
+        ``m31_full_a4w4`` opts M3.1 EP8 into MXFP4 for both routed GEMMs,
+        including the intermediate activation. The shared expert stays MXFP8.
+        ``m31_rank_xor`` optionally sets a fixed placement: load both routed
+        matrices and scales in ``weights.m31_ep8_expert_order`` order, but
+        keep the router IDs logical. The default placement is identity."""
         if quant not in ("a4w4", "a8w4"):
             raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
+        self._m31_full_a4w4 = bool(m31_full_a4w4)
+        if self._m31_full_a4w4:
+            if not (quant == "a4w4" and routed and combine_wire in ("auto", "bf16")
+                    and (world_size, model_dim, inter_dim, experts, topk) == M31_EP8_FUSED_LAYOUT
+                    and not post_gemm2_rmsnorm and w1_gate_up == "interleaved"):
+                raise ValueError("m31_full_a4w4 requires routed M3.1 EP8 A4W4 with interleaved W1 and BF16 returns")
+            combine_wire = "bf16"
+            m31_rank_xor = tuple(m31_rank_xor) or (0, 0)
+            m31_ep8_expert_order(m31_rank_xor)
+        elif m31_rank_xor:
+            raise ValueError("m31_rank_xor requires m31_full_a4w4")
         # combine_wire="bf16": every route this instance builds sends its combine rows as BF16; a route that
         # cannot is not built. "auto": each route's own choice (stage2_p2p_quant, the tuned configs). "fp8": as
         # "auto", and the caller accepts FP8 combine rows where only the large-input kernel (FP8 combine only) can
@@ -184,6 +205,10 @@ class MegaMoEV2:
             fanout_masks=self._initial_fanout_masks,
         )
         num_cu = torch.cuda.get_device_properties(self.dev).multi_processor_count
+        if self._m31_full_a4w4 and not (
+            fused and num_cu == 256 and small_m_mtprs and set(small_m_mtprs) <= {256, 512}
+        ):
+            raise ValueError("full M3.1 A4W4 requires gfx950, 256 CUs and 256/512-token runtimes")
         large_m = (
             fused
             and routed
@@ -332,6 +357,8 @@ class MegaMoEV2:
                     combine_input=self._combine_input if m in self._small_m_shared else None,
                     bf16_wire=combine_wire == "bf16",
                     device=self.dev.index,
+                    m31_full_a4w4=self._m31_full_a4w4,
+                    m31_rank_xor=m31_rank_xor,
                 )
                 for m in self._bundle_plan.small_m_mtprs
             ]
@@ -522,8 +549,9 @@ class MegaMoEV2:
 
         Building an instance never preloads; without this call each kernel loads
         at its first launch."""
-        self.preload_stage1_bundle()
-        self.preload_stage2_bundle()
+        if not self._m31_full_a4w4:
+            self.preload_stage1_bundle()
+            self.preload_stage2_bundle()
         for runtime in self._small_m_runtimes:
             runtime.preload_aot_bundle()
         if self._large_m is not None:
@@ -543,8 +571,8 @@ class MegaMoEV2:
         of any route, into its peers. The small-input runtimes also keep their
         own combine input, whose rows their combine leaves poisoned
         (bf16_head_tokens). The GEMM1 output is rank-local, so it stays shared,
-        sized for each route's output dtype (the fused routes write FP8 for
-        A4W4 too, the staged route packed FP4).
+        sized for each route's output dtype. Full M3.1 A4W4 writes packed
+        FP4 like the staged A4W4 route; other fused routes write FP8.
         """
         self._payload_arena = None
         self._s1_output_arena = None
@@ -596,11 +624,11 @@ class MegaMoEV2:
             self._small_m_shared = tuple(
                 m
                 for m in plan.small_m_mtprs
-                if SmallMRuntime.ends_all_ranks(max_tok_per_rank=m, **fused)
+                if self._m31_full_a4w4 or SmallMRuntime.ends_all_ranks(max_tok_per_rank=m, **fused)
             )
             for m in plan.small_m_mtprs:
                 capacity = SmallMRuntime.payload_capacity(max_tok_per_rank=m, **fused)
-                route_outputs.append((capacity[0], "fp8"))
+                route_outputs.append((capacity[0], "fp4" if self._m31_full_a4w4 else "fp8"))
                 if m in self._small_m_shared:
                     capacities.append(capacity)
         self._payload_arena = GroupMajorPayloadArena(capacities)
@@ -1304,10 +1332,31 @@ class MegaMoEV2:
         small-input kernel uses unsplit SwiGLU-OAI tiles, so rounding can
         differ from the dense fallback. Ranks without rows skip the shared expert.
 
+        Full M3.1 A4W4 requires the same MXFP8 shared input and equal rows
+        on all ranks (64, 128, 192, 256, 320, 384 or 512). Pass that count as
+        ``max_tokens``. Optionally set ``shared_in.routed_fp4`` using
+        ``weights.pack_m31_routed_fp4``; otherwise dispatch quantizes the BF16
+        rows. The source weights BF16 returns in FP32 and adds shared before rounding.
+
         ``post_gemm2_rms_weight`` / ``post_gemm2_rms_eps``: this layer's post-GEMM2 RMSNorm weight
         (bf16 ``[model_dim]``, required with ``post_gemm2_rmsnorm``) and epsilon.
         """
         post_norm = self._post_norm(post_gemm2_rms_weight, post_gemm2_rms_eps)
+        if self._m31_full_a4w4:
+            # A staged or dense fallback would change precision and could
+            # silently read physically placed weights as logical experts.
+            rows = int(x_bf16.shape[0])
+            if rows not in M31_A4_CAPACITY or max_tokens != rows:
+                raise ValueError("full M3.1 A4W4 requires equal supported rows per rank and max_tokens")
+            route = self._route(rows, max_tokens)
+            if route != (ROUTE_SMALL_M, M31_A4_CAPACITY[rows]):
+                raise ValueError(f"full M3.1 A4W4 cannot use route {route} for {rows} rows")
+            if shared_in is None or not v41_shared_enabled():
+                raise ValueError("full M3.1 A4W4 requires a fused MXFP8 shared expert")
+            with torch.cuda.stream(torch_stream(stream)):
+                return self._small_m_runtime(route[1]).forward(
+                    x_bf16, wts, topk_ids, slice_output=slice_output, shared_in=shared_in
+                )
         out = self._moev2(
             False, x_bf16, None, wts, topk_ids, stream, slice_output,
             mask_invalid_slots, max_tokens, shared_in,
@@ -1453,6 +1502,8 @@ class MegaMoEV2:
         serve, forward() and forward_prequant() take different routes (and every
         rank must use the same entry for a call).
         """
+        if self._m31_full_a4w4:
+            raise ValueError("full M3.1 A4W4 uses forward(shared_in=...), not staged forward_prequant")
         post_norm = self._post_norm(post_gemm2_rms_weight, post_gemm2_rms_eps)
         out = self._moev2(
             True, x_q, scales, wts, topk_ids, stream, slice_output,

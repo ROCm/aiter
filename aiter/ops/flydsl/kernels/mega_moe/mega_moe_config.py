@@ -709,6 +709,10 @@ class FusedStage1Knobs:
     # head_uniform and tile16 hold on this config's shared_in launches only (the kernel that computes the shared
     # expert too); its launches without shared_in run without them.
     shared_in_only: bool = False
+    # Nonzero only for the balanced M3.1 EP8 MXFP4 protocol. All ranks
+    # agree on the row count and whether dispatch reads packed FP4 rows.
+    m31_rows: int = 0
+    m31_prepacked: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -3426,6 +3430,45 @@ def _tune_m31_a8w4_small(
     if (bucket, mtpr) == (256, 256):
         fused_stage1 = replace(fused_stage1, sh_g1_map=_M31_SH_G1_MAP[layout])
     return replace(config, fused_stage1=fused_stage1)
+
+
+# Actual input rows per rank -> required small-input capacity.
+M31_A4_CAPACITY = {64: 256, 128: 256, 192: 256, 256: 256, 320: 512, 384: 512, 512: 512}
+
+
+def m31_a4_config(base: MegaMoEConfig, rows: int, *, prepacked=False) -> MegaMoEConfig:
+    """Full MXFP4 routed GEMMs on the M3.1 EP8 arrival schedule, with MXFP8 shared."""
+    if rows not in M31_A4_CAPACITY:
+        raise ValueError(f"unsupported M3.1 EP8 A4W4 rows per rank: {rows}")
+    k = base.fused_stage1
+    if not (k.arrive and k.bf16_rows_always and k.tok_counters and not k.tok_done):
+        raise ValueError("M3.1 EP8 A4W4 requires the BF16-return arrival protocol")
+    # Every return is BF16 and there is no early consumer of the head rows.
+    k = replace(k, m31_rows=rows, m31_prepacked=prepacked, bf16_head_tokens=0)
+    if rows < 192:
+        return replace(base, fused_stage1=k)
+
+    # Wider M tiles reuse the same expert's weight stripe across more rows.
+    # Halve GEMM2 N to keep two workgroups resident per CU.
+    return replace(
+        base,
+        stage1=replace(base.stage1, sort_block_m=128),
+        stage2=replace(base.stage2, block_m=128, block_n=128),
+        fused_stage1=replace(
+            k,
+            shared_dispatch_cu=96 if rows == 512 else 128,
+            shared_dispatch_xcd=True,
+            shared_tile=(128, 64, 128),
+            g1_cache_follow=True,
+            w_reuse=True,
+            routed_ring=(),
+            half_trim=False,
+            en_order=0,
+            sh_g2_pre=True,
+            sh_g1_map=2,
+        ),
+        fused_stage2=replace(base.fused_stage2, early_k=0, early_p=0),
+    )
 
 
 # Per-bucket small-input knobs of EP8 DeepSeek-R1 / V3 (A8W4 and A4W4) on top of the EP8 V4.1-Flash tune it takes

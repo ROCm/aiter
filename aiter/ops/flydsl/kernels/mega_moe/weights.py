@@ -70,6 +70,43 @@ def check_forward_inputs(x_bf16, wts, topk_ids, *, max_rows, model_dim, topk, de
     return rows
 
 
+def pack_m31_routed_fp4(x_bf16: torch.Tensor) -> torch.Tensor:
+    """Pack each M3.1 input row as 3072 E2M1 bytes then 192 E8M0 bytes.
+
+    Keep this tensor and the independent MXFP8 shared input live and update
+    both in place when replaying a captured graph with new inputs.
+    """
+    from .quant import per_1x32_mx_quant
+
+    if (
+        not isinstance(x_bf16, torch.Tensor)
+        or x_bf16.ndim != 2
+        or not x_bf16.shape[0]
+        or x_bf16.shape[1] != 6144
+        or x_bf16.dtype != torch.bfloat16
+        or not x_bf16.is_cuda
+    ):
+        raise ValueError("expected nonempty BF16 GPU input [rows, 6144]")
+    with torch.cuda.device(x_bf16.device):
+        q, scales = per_1x32_mx_quant(x_bf16, quant_mode="fp4")
+        return torch.cat((q.view(torch.uint8), scales.view(torch.uint8)), dim=1)
+
+
+def m31_ep8_expert_order(rank_xor: tuple[int, int]) -> tuple[int, ...]:
+    """Logical expert IDs in physical storage order, for both routed weights and scales.
+
+    Each local slot has a 3-bit rank XOR stored in a nibble. Only the rank
+    changes, so the same permutation maps logical router IDs to physical IDs.
+    """
+    if len(rank_xor) != 2 or any(
+        type(w) is not int or not 0 <= w < 2**32 or w & 0x88888888 for w in rank_xor
+    ):
+        raise ValueError("m31_rank_xor must be two words of eight 3-bit rank offsets")
+    return tuple(
+        e ^ (((rank_xor[(e // 8) % 2] >> (4 * (e % 8))) & 7) << 4) for e in range(128)
+    )
+
+
 def block_major_shared_scales(scale: torch.Tensor) -> torch.Tensor:
     """A shared expert's 1x32 weight scales (row-major E8M0 ``[N, K / 32]``) in the order the MegaMoE kernels' SwiGLU-OAI
     tiles read them (SharedExpertInput ``w_scale_1x32``): block-major, the four K-group bytes of weight row ``16 b + r`` and
@@ -91,7 +128,8 @@ class SharedExpertInput:
     model_dim / 32]`` (``w_scale_1x32``, the SwiGLU-OAI tiles': 1x32 ``[2 inter, model_dim / 32]`` in
     block_major_shared_scales' order); ``down`` / ``down_scale``: the same for ``[model_dim, inter]``. ``dense()``
     returns the shared expert's BF16 rows the usual way; a call that does not compute it in a MegaMoE kernel runs it
-    (``used_dense`` then tells the caller).
+    (``used_dense`` then tells the caller). For M3.1 EP8 full A4W4, optional ``routed_fp4`` is
+    ``pack_m31_routed_fp4`` of the same BF16 rows. It never replaces the shared expert's MXFP8 input.
     """
 
     def __init__(
@@ -104,11 +142,14 @@ class SharedExpertInput:
         down_scale,
         dense,
         w_scale_1x32=False,
+        *,
+        routed_fp4=None,
     ):
         self.x_fp8, self.x_scale = x_fp8, x_scale
         self.gate_up, self.gate_up_scale = gate_up, gate_up_scale
         self.down, self.down_scale = down, down_scale
         self.w_scale_1x32 = bool(w_scale_1x32)
+        self.routed_fp4 = routed_fp4
         self._dense = dense
         self.used_dense = False
 
