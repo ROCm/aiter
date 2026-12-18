@@ -209,7 +209,12 @@ def moe_smoothquant_fwd(
     scale in ``y_scale``. Served by the HIP kernel of
     ``smooth_per_token_scaled_quant``, which spreads the output rows over the
     GPU; ``moe_smooth_per_token_scaled_quant_v1`` writes the same bytes but
-    walks the slots of a token one after the other."""
+    walks the slots of a token one after the other.
+
+    An id in ``topk_ids`` is a row of ``x_scale`` and must be below its row
+    count; a negative id skips its output row and scale. The ids are not
+    checked (that would wait for the GPU on every call): any other id makes
+    the kernel read past ``x_scale``."""
     operands = _smoothquant_operands(
         "moe_smoothquant_fwd", out, input, x_scale, y_scale, topk_ids
     )
