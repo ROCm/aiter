@@ -9,26 +9,17 @@ workgroups. Times are CUDA-graph replays, as the server runs decode.
 
     python op_tests/op_benchmarks/hip/bench_topk_ballot.py
 
-The kernel is csrc/kernels/topk_ballot_kernels.cu, which no aiter module
-builds; build_so() compiles it with hipcc, once per source version.
+Both paths use AITER's normal JIT. The baseline explicitly excludes ballot
+so that a newly routed shape cannot accidentally be compared with itself.
 """
 
 import argparse
-import ctypes
-import hashlib
-import os
-import subprocess
-import tempfile
 
 import torch
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.topk import top_k_per_row_decode
+from aiter.ops import topk
 
-REPO = os.path.dirname(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-)
-SOURCE = os.path.join(REPO, "csrc", "kernels", "topk_ballot_kernels.cu")
 K = 512
 
 
@@ -38,95 +29,12 @@ def check_ballot_arch():
         raise SystemExit(f"Ballot top-k requires gfx942 or gfx950, got {arch}")
 
 
-def build_so(source=SOURCE):
-    """Path to topk_ballot_kernels.cu built for this GPU, compiling it if the
-    source or the GPU differ from the last build."""
-    arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
-    with open(source, "rb") as f:
-        digest = hashlib.sha1(f.read() + arch.encode()).hexdigest()[:12]
-    out = os.path.join(tempfile.gettempdir(), f"topk_ballot_{arch}_{digest}.so")
-    if not os.path.exists(out):
-        tmp = f"{out}.{os.getpid()}"
-        subprocess.run(
-            ["hipcc", "-O3", f"--offload-arch={arch}", "-std=c++17", "-shared", "-fPIC",
-             "-o", tmp, source],
-            check=True,
-        )  # fmt: skip
-        os.replace(tmp, out)
-    return out
-
-
-def load(path):
-    lib = ctypes.CDLL(path)
-    fn = lib.topk_ballot_launch
-    fn.restype = ctypes.c_int
-    fn.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
-    return fn
-
-
-class Split:
-    """topk_ballot_split_launch with a cached, zeroed workspace per shape."""
-
-    def __init__(self, path):
-        lib = ctypes.CDLL(path)
-        self.launch = lib.topk_ballot_split_launch
-        self.launch.restype = ctypes.c_int
-        self.launch.argtypes = (
-            [ctypes.c_void_p] * 4 + [ctypes.c_int] * 5 + [ctypes.c_void_p] * 2
-        )
-        self.parts_for = lib.topk_ballot_parts
-        self.parts_for.restype = ctypes.c_int
-        self.parts_for.argtypes = [ctypes.c_int, ctypes.c_int]
-        self.bytes_for = lib.topk_ballot_workspace_bytes
-        self.bytes_for.restype = ctypes.c_longlong
-        self.bytes_for.argtypes = [ctypes.c_int, ctypes.c_int]
-        self.ws = {}
-
-    def __call__(self, logits, lens, idx, vals, next_n=1, parts=0):
-        rows, stride = logits.shape[0], logits.stride(0)
-        if parts <= 0:
-            parts = self.parts_for(rows, stride)
-        key = (rows, parts)
-        if key not in self.ws:
-            self.ws[key] = torch.zeros(
-                max(self.bytes_for(rows, parts), 1), dtype=torch.uint8, device="cuda"
-            )
-        rc = self.launch(
-            logits.data_ptr(),
-            lens.data_ptr(),
-            idx.data_ptr(),
-            0 if vals is None else vals.data_ptr(),
-            rows,
-            stride,
-            next_n,
-            idx.shape[1],
-            parts,
-            self.ws[key].data_ptr(),
-            torch.cuda.current_stream().cuda_stream,
-        )
-        if rc:
-            raise RuntimeError(f"topk_ballot_split_launch returned {rc}")
-        return parts
-
-
-def ballot_call(fn, logits, lens, idx, vals, next_n=1):
-    rc = fn(
-        logits.data_ptr(),
-        lens.data_ptr(),
-        idx.data_ptr(),
-        0 if vals is None else vals.data_ptr(),
-        logits.shape[0],
-        logits.stride(0),
-        next_n,
-        idx.shape[1],
-        torch.cuda.current_stream().cuda_stream,
-    )
-    if rc:
-        raise RuntimeError(f"topk_ballot_launch returned {rc}")
+def ballot_call(logits, lens, idx, vals, next_n=1, parts=None):
+    topk._ballot_decode(logits, next_n, lens, idx, vals, parts=parts)
 
 
 def aiter_call(logits, lens, idx, vals, next_n=1):
-    top_k_per_row_decode(
+    topk._decode_plane(
         logits,
         next_n,
         lens,
@@ -137,6 +45,8 @@ def aiter_call(logits, lens, idx, vals, next_n=1):
         k=idx.shape[1],
         stable=True,
         values=vals,
+        max_row_len=None,
+        allow_ballot=False,
     )
 
 
@@ -192,7 +102,7 @@ def make(dist, rows, n, gen):
     raise ValueError(dist)
 
 
-def check(fn, split, dist, rows, n, lens_kind, next_n, with_values, gen):
+def check(dist, rows, n, lens_kind, next_n, with_values, gen):
     logits = make(dist, rows, n, gen)
     seqs = rows // next_n
     if lens_kind == "full":
@@ -215,10 +125,7 @@ def check(fn, split, dist, rows, n, lens_kind, next_n, with_values, gen):
         got_i.fill_(-7)
         if got_v is not None:
             got_v.zero_()
-        if parts == 1:
-            ballot_call(fn, logits, lens, got_i, got_v, next_n)
-        else:
-            split(logits, lens, got_i, got_v, next_n, parts)
+        ballot_call(logits, lens, got_i, got_v, next_n, parts)
         torch.cuda.synchronize()
         same = torch.equal(ref_i, got_i)
         if with_values:
@@ -257,17 +164,11 @@ def graph_us(fn, iters=200):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument(
-        "--so", default=None, help="a prebuilt topk_ballot.so; built if absent"
-    )
     ap.add_argument("--skip-check", action="store_true")
     ap.add_argument("--widths", default="16384,50000,100000")
     ap.add_argument("--dists", default="zeros,indexer,randn,one_exp,ties8,recent_hot")
     args = ap.parse_args()
     check_ballot_arch()
-    so = args.so or build_so()
-    fn = load(so)
-    split = Split(so)
     gen = torch.Generator(device="cuda")
     gen.manual_seed(0)
     widths = [int(w) for w in args.widths.split(",")]
@@ -296,9 +197,7 @@ def main():
                     (8, "ragged", 2, True),
                 ):
                     n_all += 1
-                    n_ok += check(
-                        fn, split, dist, rows, n, lens_kind, next_n, vals, gen
-                    )
+                    n_ok += check(dist, rows, n, lens_kind, next_n, vals, gen)
         print(
             f"bit-exact against aiter stable top-k, unsplit and 2/4/8 parts: {n_ok}/{n_all}"
         )
@@ -318,10 +217,10 @@ def main():
                 i2 = torch.empty_like(i0)
                 a = graph_us(lambda x=logits, n=lens, i=i0: aiter_call(x, n, i, None))
                 b = graph_us(
-                    lambda x=logits, n=lens, i=i1: ballot_call(fn, x, n, i, None)
+                    lambda x=logits, n=lens, i=i1: ballot_call(x, n, i, None, parts=1)
                 )
-                parts = split(logits, lens, i2, None)
-                c = graph_us(lambda x=logits, n=lens, i=i2: split(x, n, i, None))
+                parts = topk._ballot_parts(rows, n, logits.device.index)
+                c = graph_us(lambda x=logits, n=lens, i=i2: ballot_call(x, n, i, None))
                 if not torch.equal(i0, i1) or not torch.equal(i0, i2):
                     raise SystemExit(f"Graph mismatch: {dist} width={n} rows={rows}")
                 print(

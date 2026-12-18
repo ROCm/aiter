@@ -13,11 +13,10 @@ and together. No checkpoint required.
 --index-cache empty (the default) zeroes the cache so that all scores tie.
 Use --index-cache random for realistic logits: it fills the cache with FP8 keys
 and positive scales, so the logits are real relu-weighted scores.
---topk ballot swaps top_k_per_row_decode for the ballot top-k in
-csrc/kernels/topk_ballot_kernels.cu, which returns the same indices; it splits
-a long row over several workgroups when that is faster.
+--topk auto runs the public dispatch. Use aiter to measure the non-ballot
+baseline or ballot to force the JIT kernel for all three widths.
 
-    python op_tests/op_benchmarks/hip/v41_decode_microbench.py --topk ballot --index-cache random
+    python op_tests/op_benchmarks/hip/v41_decode_microbench.py --topk auto --index-cache random
 """
 
 import argparse
@@ -25,12 +24,13 @@ import argparse
 import torch
 
 from aiter import dtypes
+from aiter.ops.topk import top_k_per_row_decode
 from aiter.ops.triton.attention.pa_mqa_logits import deepgemm_fp8_paged_mqa_logits
 
 if __package__:
-    from .bench_topk_ballot import K, Split, aiter_call, build_so, check_ballot_arch
+    from .bench_topk_ballot import K, aiter_call, ballot_call, check_ballot_arch
 else:
-    from bench_topk_ballot import K, Split, aiter_call, build_so, check_ballot_arch
+    from bench_topk_ballot import K, aiter_call, ballot_call, check_ballot_arch
 
 DEVICE = "cuda"
 INDEX_HEADS = 32
@@ -128,8 +128,14 @@ def make_indexer(batch, n_keys, index_cache, topk):
         )
 
     def topk_only():
-        # Warmup populates the split workspace cache before graph capture.
-        topk(logits, lens, selected, None)
+        if topk == "auto":
+            top_k_per_row_decode(
+                logits, 1, lens, selected, batch, *logits.stride(), k=K, stable=True
+            )
+        elif topk == "ballot":
+            ballot_call(logits, lens, selected, None)
+        else:
+            aiter_call(logits, lens, selected, None)
 
     def both():
         logits_only()
@@ -144,17 +150,12 @@ def us(value):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--topk", choices=("aiter", "ballot"), default="aiter")
+    ap.add_argument("--topk", choices=("auto", "aiter", "ballot"), default="auto")
     ap.add_argument("--index-cache", choices=("empty", "random"), default="empty")
-    ap.add_argument(
-        "--ballot-so", default=None, help="a prebuilt topk_ballot.so; built if absent"
-    )
     args = ap.parse_args()
     torch.manual_seed(0)
-    topk = aiter_call
     if args.topk == "ballot":
         check_ballot_arch()
-        topk = Split(args.ballot_so or build_so())
 
     props = torch.cuda.get_device_properties(0)
     arch = props.gcnArchName.split(":")[0]
@@ -173,7 +174,7 @@ def main():
     for batch in CONCURRENCY:
         for name, n_keys, layers in INDEX_CASES:
             both, logits_only, topk_only = make_indexer(
-                batch, n_keys, args.index_cache, topk
+                batch, n_keys, args.index_cache, args.topk
             )
             for label, fn in (
                 (name, both),

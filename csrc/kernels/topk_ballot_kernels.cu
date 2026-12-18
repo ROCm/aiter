@@ -33,47 +33,20 @@
 // each round is paid once per wave. Fewer, register-heavier waves keep that
 // cost down.
 //
-// Standalone: no aiter module builds this file. Build it with
-//   hipcc -O3 --offload-arch=gfx942 -std=c++17 -shared -fPIC -o topk_ballot.so
-//   topk_ballot_kernels.cu
-// and call the extern "C" launchers at the end of the file.
+// Built on demand by module_top_k_per_row_ballot.
 // op_tests/op_benchmarks/hip/bench_topk_ballot.py checks and times it.
 
+#include "aiter_stream.h"
+#include "topk_fp32_key.h"
+#include "topk_per_row.h"
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <type_traits>
 
-#ifdef TOPK_TRACE
-// Phase stamps from thread 0 of workgroup 0, in 100 MHz ticks.
-__device__ long long g_trace[32];
-#define STAMP(i)                                           \
-    do                                                     \
-    {                                                      \
-        if(blockIdx.x == 0 && threadIdx.x == 0)            \
-            g_trace[i] = __builtin_amdgcn_s_memrealtime(); \
-    } while(0)
-#define NOTE(i, v)                              \
-    do                                          \
-    {                                           \
-        if(blockIdx.x == 0 && threadIdx.x == 0) \
-            g_trace[i] = (v);                   \
-    } while(0)
-
-extern "C" int topk_trace_read(long long* host)
-{
-    return static_cast<int>(hipMemcpyFromSymbol(host, HIP_SYMBOL(g_trace), sizeof(g_trace)));
-}
-extern "C" int topk_trace_clear()
-{
-    long long z[32] = {};
-    return static_cast<int>(hipMemcpyToSymbol(HIP_SYMBOL(g_trace), z, sizeof(z)));
-}
-#else
-#define STAMP(i)
-#define NOTE(i, v)
-#endif
+namespace {
 
 constexpr int kWave      = 64;
 constexpr int kGroup     = 4 * kWave; // floats one float4 load covers across a wave
@@ -82,16 +55,9 @@ constexpr int kSub       = 4;         // sub-maxima per lane for the bound
 constexpr int kBoundBits = 10;        // bits of the bound resolved below its known prefix
 constexpr int kFinish    = 4 * kWave; // undecided keys wave 0 takes over
 
-// fp32_to_sortable_bits from topk_fp32_key.h: a larger float is a larger key,
-// and a NaN ranks by its sign. Key 0 marks an empty slot; it is the key of the
-// one NaN 0xffffffff, which is therefore never selected. Every other value,
-// that NaN's neighbours included, ranks as top_k_per_row_decode ranks it.
+// Key zero doubles as padding. search_and_emit recovers real occurrences
+// of this lowest-ranked negative NaN when the kth key is zero.
 constexpr unsigned kEmptyBits = 0xffffffffu;
-
-__device__ __forceinline__ unsigned key_of_bits(unsigned u)
-{
-    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
-}
 
 __device__ __forceinline__ int lane_id() { return threadIdx.x & (kWave - 1); }
 
@@ -264,9 +230,7 @@ __device__ __forceinline__ unsigned wave_rank_floor(const unsigned (&v)[N], int 
     return t;
 }
 
-constexpr int kMaxParts = 8;     // workgroups one row may be split across
-constexpr int kMinParts = 4;     // fewer save less than the merge costs
-constexpr int kSplitMin = 75000; // a shorter row is faster unsplit
+constexpr int kMaxParts = 8; // workgroups one row may be split across
 
 // A workgroup's staged keys: one region per wave, each followed by one load's
 // worth of slack so a store past the region lands there and not in the next.
@@ -307,14 +271,11 @@ __device__ __forceinline__ WaveSlots<Waves> slot_of(Lds l, int id)
     return {l.slot + 16 * id};
 }
 
-// What the slices of one split row share while they run. All zero between
-// launches; the merging workgroup clears it.
+// Only these counters need initialization before a split launch.
 struct RowState
 {
-    int done;              // slices finished
-    unsigned floor_k;      // the best floor_k published so far
-    unsigned not_part_min; // ~(smallest floor_part published), so zero means none
-    int published;         // slices that have published their floors
+    int done;         // slices finished
+    unsigned floor_k; // the best floor_k published so far
 };
 
 // What one slice of a split row hands the merge.
@@ -347,6 +308,29 @@ __device__ __forceinline__ void search_and_emit(Lds l,
     const int lane = lane_id();
     const int wave = wave_id();
     int lo_n       = staged;
+
+    // The only real key omitted at the minimum bound is zero. If fewer than k
+    // nonzero keys exist, take all of them plus the first k-staged gaps in
+    // their sorted indices. Output p is p until the gaps run out, then the
+    // (p - gaps)-th nonzero index. Short rows have already returned.
+    if(staged < k)
+    {
+        const int p = threadIdx.x;
+        int rank    = p - (k - staged);
+        int i       = p;
+        for(int w = 0; rank >= 0 && w < Waves; ++w)
+        {
+            const int count = slot_of<Waves>(l, kNSlot).slot[w];
+            if(rank < count)
+            {
+                i = max(p, l.idx[w * R::Stride + rank]);
+                break;
+            }
+            rank -= count;
+        }
+        sink(p, i);
+        return;
+    }
 
     // This wave's staged keys: slot e of lane l is region entry e * 64 + l, so
     // slot, lane is index order. Entries past the wave's count hold 0, which
@@ -390,7 +374,6 @@ __device__ __forceinline__ void search_and_emit(Lds l,
             hi_n = total;
         }
     }
-    STAMP(4);
 
     if(b >= 0 && lo_n != k)
     {
@@ -453,7 +436,6 @@ __device__ __forceinline__ void search_and_emit(Lds l,
         __syncthreads();
         t = uniform(*l.t);
     }
-    STAMP(5);
 
     // Write the staged keys > t, then the earliest == t until k are out. A t
     // below the bound means exactly k keys are staged, all of them winners;
@@ -492,7 +474,6 @@ __device__ __forceinline__ void search_and_emit(Lds l,
         gt_base += __popcll(mg);
         eq_base += __popcll(me);
     }
-    STAMP(6);
 }
 
 // Steps 1 and 2 for keys [s0, s1) of the row. Unsplit, the selection then
@@ -522,7 +503,6 @@ __device__ __forceinline__ void select_slice(const float* __restrict__ rowp,
     const WaveSlots<Waves> n_slot    = slot_of<Waves>(l, kNSlot);
     const WaveSlots<Waves> part_slot = slot_of<Waves>(l, kPartSlot);
 
-    STAMP(0);
     // Wave w owns [s0 + w * chunk, s0 + w * chunk + chunk), a multiple of 4
     // wide so float4 loads stay aligned; lane l reads float4 j at
     // s0 + w * chunk + j * kGroup + 4 * l. The slice's last (s1 - s0) % 4 floats
@@ -550,13 +530,16 @@ __device__ __forceinline__ void select_slice(const float* __restrict__ rowp,
         uint4 v     = make_uint4(kEmptyBits, kEmptyBits, kEmptyBits, kEmptyBits);
         if(i < end)
             v = *reinterpret_cast<const uint4*>(rowp + i);
-        key[j] = {key_of_bits(v.x), key_of_bits(v.y), key_of_bits(v.z), key_of_bits(v.w)};
+        key[j] = {fp32_to_sortable_bits(v.x),
+                  fp32_to_sortable_bits(v.y),
+                  fp32_to_sortable_bits(v.z),
+                  fp32_to_sortable_bits(v.w)};
     }
     {
         unsigned v = kEmptyBits;
         if(tail >= 0)
             v = __float_as_uint(rowp[tail]);
-        key[Vec] = {key_of_bits(v), 0u, 0u, 0u};
+        key[Vec] = {fp32_to_sortable_bits(v), 0u, 0u, 0u};
     }
 
     {
@@ -576,24 +559,17 @@ __device__ __forceinline__ void select_slice(const float* __restrict__ rowp,
             part_slot.put(static_cast<int>(wave_rank_floor(sub, r)));
         }
     }
-    STAMP(1);
     __syncthreads();
-    STAMP(2);
-    // A real key is never 0, so a bound of 0 is no bound and 1 is the same one.
+    // Stage nonzero keys only; see the zero-threshold case in search_and_emit.
     unsigned bound            = max(lo_slot.min(), 1u);
     const unsigned hi         = hi_slot.max();
     const unsigned floor_part = Split ? part_slot.min() : 0u;
     if constexpr(Split)
     {
-        // Publish the floors now, so the other slices can filter by them
-        // before they write. Only a bound above 1 is known to have k keys.
-        if(threadIdx.x == 0)
-        {
-            if(bound > 1u)
-                atomicMax(&rs->floor_k, bound);
-            atomicMax(&rs->not_part_min, ~floor_part);
-            atomicAdd(&rs->published, 1);
-        }
+        // Each floor_k alone is safe. The minimum of floor_part is safe
+        // only after *all* slices have published, so use it only at merge.
+        if(threadIdx.x == 0 && bound > 1u)
+            atomicMax(&rs->floor_k, bound);
     }
 
     // The kth key is in [bound, hi]. t carries the bits above b; lo_n keys
@@ -692,8 +668,6 @@ __device__ __forceinline__ void select_slice(const float* __restrict__ rowp,
             break;       // b < 0: t is the kth key
         __syncthreads(); // n_slot is read before it is rewritten
     }
-    STAMP(3);
-    NOTE(20, staged);
 
     if(overflow)
     {
@@ -710,9 +684,7 @@ __device__ __forceinline__ void select_slice(const float* __restrict__ rowp,
         const int gt = wave_sum(gl), eq = wave_sum(el);
         gt_slot.put(gt);
         eq_slot.put(eq);
-        STAMP(7);
         __syncthreads();
-        STAMP(8);
         int gt_base = gt_slot.sum_before(), eq_base = eq_slot.sum_before();
         const int need    = k - gt_slot.sum();
         const int gt_end  = gt_base + gt;
@@ -770,7 +742,6 @@ __device__ __forceinline__ void select_slice(const float* __restrict__ rowp,
             for(int c = 0; c < 4; ++c)
                 gt_base += __popcll(mg[c]), eq_base += __popcll(me[c]);
         }
-        STAMP(9);
         if constexpr(Split)
         {
             if(threadIdx.x == 0)
@@ -781,20 +752,11 @@ __device__ __forceinline__ void select_slice(const float* __restrict__ rowp,
 
     if constexpr(Split)
     {
-        // Hand the merge the staged keys at or above the best floor the row
-        // has published: every slice's floor_k is a floor for the row, and so
-        // is the smallest floor_part once every slice has published one. The
-        // merge recomputes both from the heads, at least as high as this.
+        // A stale floor_k only stages extra keys. The merge recomputes the
+        // strongest safe bound from all the heads.
         if(threadIdx.x == 0)
         {
-            // Independent loads, so they are in flight together.
-            const unsigned fk =
-                __hip_atomic_load(&rs->floor_k, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            const unsigned np =
-                __hip_atomic_load(&rs->not_part_min, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            const int published =
-                __hip_atomic_load(&rs->published, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            *l.t = published == parts ? max(fk, ~np) : fk;
+            *l.t = __hip_atomic_load(&rs->floor_k, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
         __syncthreads();
         const unsigned keep = opaque(max(*l.t, bound));
@@ -1095,8 +1057,7 @@ __global__ void __launch_bounds__(Threads, 1) topk_ballot_kernel(const float* __
 }
 
 // `parts` workgroups per row, each on one slice; the last of a row to finish
-// merges them, so no workgroup waits for another. states[row] is back to zero
-// when the kernel ends.
+// merges them, so no workgroup waits for another.
 template <int Threads, int Vec, bool WriteValues>
 __global__ void __launch_bounds__(Threads, 1)
     topk_ballot_split_kernel(const float* __restrict__ logits,
@@ -1162,8 +1123,6 @@ __global__ void __launch_bounds__(Threads, 1)
     if(!s_last)
         return;
     merge_slices<Threads, WriteValues>(row_heads, row_ent, parts, k, lds, rowp, out, vout);
-    if(threadIdx.x == 0)
-        *rs = {0, 0u, 0u, 0};
 }
 
 constexpr int kThreads       = 512;
@@ -1190,108 +1149,83 @@ static bool dispatch_vec(int width, Launch&& launch)
         launch(std::integral_constant<int, 16>{});
     else if(vec <= 25)
         launch(std::integral_constant<int, 25>{});
-    else if(MaxVec >= 49 && vec <= 49)
-        launch(std::integral_constant < int, MaxVec >= 49 ? 49 : 25 > {});
+    else if(MaxVec == 49 && vec <= MaxVec)
+        launch(std::integral_constant<int, MaxVec>{});
     else
         return false;
     return true;
 }
 
-static int check_shape(const float* logits, int stride, int k)
-{
-    if(k < 1 || (k + kWavesPerGroup - 1) / kWavesPerGroup > kSub * kWave || k > kCap)
-        return 1;
-    if(stride % 4 || reinterpret_cast<uintptr_t>(logits) % 16)
-        return 2;
-    return 0;
-}
-
 static size_t align256(size_t n) { return (n + 255) & ~static_cast<size_t>(255); }
 
-// Return codes for both launchers: 0 on launch; 1 for k; 2 for a row pitch
-// that is not a multiple of 4 floats; 3 for a row or slice too wide to hold in
-// registers; 4 for parts or a missing workspace.
-extern "C" int topk_ballot_launch(const float* logits,
-                                  const int* seq_lens,
-                                  int* indices,
-                                  float* values,
-                                  int rows,
-                                  int stride,
-                                  int next_n,
-                                  int k,
-                                  hipStream_t stream)
+} // namespace
+
+int64_t topk_ballot_workspace_size(int64_t rows, int64_t parts)
 {
-    if(const int rc = check_shape(logits, stride, k))
-        return rc;
-    const bool ok = dispatch_vec<49>(stride, [&](auto vec) {
-        constexpr int Vec = decltype(vec)::value;
-        if(values)
-            topk_ballot_kernel<kThreads, Vec, true><<<rows, kThreads, 0, stream>>>(
-                logits, seq_lens, indices, values, stride, next_n, k);
-        else
-            topk_ballot_kernel<kThreads, Vec, false><<<rows, kThreads, 0, stream>>>(
-                logits, seq_lens, indices, values, stride, next_n, k);
-    });
-    if(!ok)
-        return 3;
-    return static_cast<int>(hipGetLastError());
+    aiter_detail::AiterThrowGuard throw_guard;
+    AITER_CHECK(rows > 0 && rows <= INT_MAX / kMaxParts, "ballot: invalid row count");
+    AITER_CHECK(parts == 1 || parts == 2 || parts == 4 || parts == 8, "ballot: invalid parts");
+    if(parts == 1)
+        return 0;
+    return align256(sizeof(RowState) * rows) + align256(sizeof(SliceHead) * rows * parts) +
+           sizeof(uint2) * rows * parts * kCap;
 }
 
-// Workgroups per row for the split launcher; 1 means the unsplit launcher is
-// the faster one. The merge costs about as much as an unsplit row of 50k keys,
-// so only rows of kSplitMin keys or more split. A split workgroup takes a CU
-// to itself (its LDS does), so rows * parts stays within the CUs: past them,
-// the second round of workgroups waits for the first.
-// Measured on MI308X, k = 512, at 1 to 16 rows.
-extern "C" int topk_ballot_parts(int rows, int stride)
+void top_k_per_row_decode_ballot(const aiter_tensor_t& scores,
+                                 int64_t next_n,
+                                 const aiter_tensor_t& lengths,
+                                 aiter_tensor_t& output,
+                                 std::optional<aiter_tensor_t> vals,
+                                 int64_t parts,
+                                 std::optional<aiter_tensor_t> workspace)
 {
-    static const int cus = [] {
-        int dev = 0, n = 0;
-        (void)hipGetDevice(&dev);
-        (void)hipDeviceGetAttribute(&n, hipDeviceAttributeMultiprocessorCount, dev);
-        return n > 0 ? n : 1;
-    }();
-    if(stride < kSplitMin)
-        return 1;
-    int parts = kMaxParts;
-    while(parts >= kMinParts && rows * parts > cus)
-        parts /= 2;
-    return parts >= kMinParts ? parts : 1;
-}
-
-// Bytes of workspace the split launcher needs for `rows` rows of `parts`
-// slices. Zero it once before first use; each launch leaves it ready for the
-// next. Launches that may run at the same time need separate workspaces.
-extern "C" long long topk_ballot_workspace_bytes(int rows, int parts)
-{
-    return static_cast<long long>(align256(sizeof(RowState) * rows) +
-                                  align256(sizeof(SliceHead) * rows * parts) +
-                                  sizeof(uint2) * static_cast<size_t>(rows) * parts * kCap);
-}
-
-// The same selection with each row split over `parts` workgroups. parts <= 1
-// runs the unsplit kernel and needs no workspace.
-extern "C" int topk_ballot_split_launch(const float* logits,
-                                        const int* seq_lens,
-                                        int* indices,
-                                        float* values,
-                                        int rows,
-                                        int stride,
-                                        int next_n,
-                                        int k,
-                                        int parts,
-                                        void* workspace,
-                                        hipStream_t stream)
-{
-    if(parts <= 1)
-        return topk_ballot_launch(
-            logits, seq_lens, indices, values, rows, stride, next_n, k, stream);
-    if(parts > kMaxParts || !workspace)
-        return 4;
-    if(const int rc = check_shape(logits, stride, k))
-        return rc;
-    char* ws         = static_cast<char*>(workspace);
+    aiter_detail::AiterThrowGuard throw_guard;
+    constexpr int k = kThreads;
+    AITER_CHECK(scores.is_gpu() && scores.dtype() == AITER_DTYPE_fp32 && scores.dim() == 2 &&
+                    scores.is_contiguous() && scores.size(1) > 0 && scores.size(1) <= 100352 &&
+                    scores.size(1) % 4 == 0 && reinterpret_cast<uintptr_t>(scores.ptr) % 16 == 0,
+                "ballot: expected aligned contiguous FP32 scores");
+    const size_t bytes = topk_ballot_workspace_size(scores.size(0), parts);
+    const int rows     = scores.size(0);
+    const int stride   = scores.size(1);
+    auto valid         = [&](const aiter_tensor_t& t, AiterDtype dtype) {
+        return t.device_id == scores.device_id && t.dtype() == dtype && t.is_contiguous();
+    };
+    AITER_CHECK(next_n > 0 && rows % next_n == 0 && valid(lengths, AITER_DTYPE_i32) &&
+                    lengths.numel() == static_cast<size_t>(rows / next_n),
+                "ballot: invalid sequence lengths");
+    auto valid_output = [&](const aiter_tensor_t& t, AiterDtype dtype) {
+        return valid(t, dtype) && t.dim() == 2 && t.size(0) == rows && t.size(1) == k;
+    };
+    AITER_CHECK(valid_output(output, AITER_DTYPE_i32) &&
+                    (!vals || valid_output(*vals, AITER_DTYPE_fp32)),
+                "ballot: expected [rows, 512] int32 indices and optional FP32 values");
+    const float* logits      = static_cast<const float*>(scores.ptr);
+    const int* seq_lens      = static_cast<const int*>(lengths.ptr);
+    int* indices             = static_cast<int*>(output.ptr);
+    float* values            = vals ? static_cast<float*>(vals->ptr) : nullptr;
+    const hipStream_t stream = aiter::getCurrentHIPStream();
+    if(parts == 1)
+    {
+        const bool ok = dispatch_vec<49>(stride, [&](auto vec) {
+            constexpr int Vec = decltype(vec)::value;
+            if(values)
+                topk_ballot_kernel<kThreads, Vec, true><<<rows, kThreads, 0, stream>>>(
+                    logits, seq_lens, indices, values, stride, next_n, k);
+            else
+                topk_ballot_kernel<kThreads, Vec, false><<<rows, kThreads, 0, stream>>>(
+                    logits, seq_lens, indices, values, stride, next_n, k);
+        });
+        AITER_CHECK(ok, "ballot: row exceeds register capacity");
+        HIP_CALL_LAUNCH(hipGetLastError());
+        return;
+    }
+    AITER_CHECK(workspace && valid(*workspace, AITER_DTYPE_u8) && workspace->numel() >= bytes &&
+                    reinterpret_cast<uintptr_t>(workspace->ptr) % 16 == 0,
+                "ballot: invalid split workspace");
+    char* ws         = static_cast<char*>(workspace->ptr);
     RowState* states = reinterpret_cast<RowState*>(ws);
+    HIP_CALL(hipMemsetAsync(states, 0, sizeof(RowState) * rows, stream));
     ws += align256(sizeof(RowState) * rows);
     SliceHead* heads = reinterpret_cast<SliceHead*>(ws);
     ws += align256(sizeof(SliceHead) * rows * parts);
@@ -1327,7 +1261,6 @@ extern "C" int topk_ballot_split_launch(const float* logits,
                                                         heads,
                                                         entries);
     });
-    if(!ok)
-        return 3;
-    return static_cast<int>(hipGetLastError());
+    AITER_CHECK(ok, "ballot: slice exceeds register capacity");
+    HIP_CALL_LAUNCH(hipGetLastError());
 }
