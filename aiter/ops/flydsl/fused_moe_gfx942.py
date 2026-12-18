@@ -23,6 +23,7 @@ from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.common import (
     UNREAD_SCALE,
     launch_compiled,
 )
+from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.gemm2 import uses_k_outer
 from aiter.ops.flydsl.kernels.tensor_shim import current_stream_arg
 
 
@@ -308,10 +309,17 @@ class Config:
             self.use_prefill
             and self.default_down
             and problem.quant_type != "no"
-            # The 16-row block-scale tile may loop K outside its columns
-            # (gemm2 `k_outer`), holding one 128-wide K block at a time.
-            and not (self.BLOCK_M == 16 and problem.quant_type == "per_1x128")
-            and self.BLOCK_M * problem.inter_dim > 64 * 1024
+            # The Down's LDS holds BLOCK_M rows of the whole K (or its bf16 output
+            # staging if larger), except where `k_outer` holds one 128-wide K block.
+            and not uses_k_outer(
+                "prefill_1x4",
+                self.BLOCK_M,
+                problem.quant_type,
+                problem.inter_dim,
+                problem.model_dim,
+                _down_n_split(self, problem),
+            )
+            and max(self.BLOCK_M * problem.inter_dim, 4 * self.BLOCK_M * 64) > 64 * 1024
         ):
             return "FP8 default Down exceeds the 64 KiB LDS capacity"
         if self.use_prefill and problem.gateup_dim % self.BLOCK_N != 0:
