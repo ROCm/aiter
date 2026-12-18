@@ -17,6 +17,7 @@ compiles them up front so the runtime JIT path hits the cache.
 | `qkv_front.py` | gfx950 MiniMax-M3.1 TP4 QKV front (one-launch and split-K tiers), by replaying `qkv_chain_insert` over 1-128 rows |
 | `unified_attention.py` | gfx950 FP8 unified-attention (prefill and decode, Hkv=4 GQA 4/8/16), by replaying `unified_attention(..., backend="flydsl")` per router key |
 | `pa_decode_plan.py` | PA decode planner, every batch bucket, block size and window mode up to each arch's LDS limit, by replaying `plan_pa_decode` (see below) |
+| `unified_attention_bf16.py` | gfx950 BF16 unified attention (ping-pong, planner, query map, reducers, optimized varlen), by replaying `unified_attention_flydsl` per KV-cache shape in `DEFAULT_SHAPES` and for 128/256 CUs (see below); intentionally manual (`sources.MANUAL_REPLAY_MODULES`): no build or first-launch warm-up runs it, because its model-specific grid is too large to build there |
 | `mxfp4_moe.py` | Not part of the AOT build; the MXFP4 tuner's `--fast-scan` precompiles its candidates with it |
 | `common.py` | Job collection, the deadlock-free fork pool, `run_aot` (what `setup.py` runs: only the replays asked for by `AITER_FLYDSL_AOT_PREBUILD_*`), and cache-hit checking logic |
 | `replay.py` | The shared driver of the replaying modules other than MoE/MegaMoE: per-arch processes, worker batches, size scans and bisection, `--check` |
@@ -294,6 +295,26 @@ window are passed at launch, and `max_batch_size` only bounds the batch.
 python -m aiter.aot.flydsl.pa_decode_plan
 # one arch
 GPU_ARCHS=gfx950 python -m aiter.aot.flydsl.pa_decode_plan
+```
+
+BF16 unified attention specializes its reducer on the partition count:
+`max_seqlen_k` in 256-token steps, capped at the device's CU count, kept exact
+up to 64 and rounded up to a power of two above (66 variants on 256 CUs). Its
+planner and query map specialize on power-of-two batch buckets, and its
+ping-pong kernel on the query length and pairing. `unified_attention_bf16`
+replays the router over query lengths 1 to 8, batches and every reachable
+reducer partition count for each `DEFAULT_SHAPES` entry
+(`page:kv_heads[:window[:sink]]`) on the 128-CU MI350P and 256-CU
+MI350X/MI355X; `--cu-num` builds other counts, such as compute-partitioned
+parts. With `AITER_UNIFIED_ATTN_FLYDSL_TUNING` pointing at a rung file such as
+`aiter/ops/flydsl/configs/unified_attention/bf16_gfx950_pow2.json`, set the
+same way at build and serve time, counts up to 64 round up to its rungs
+(1, 2, 4, ..., 64), leaving 9 reducer variants on 256 CUs.
+
+```bash
+python -m aiter.aot.flydsl.unified_attention_bf16
+python -m aiter.aot.flydsl.unified_attention_bf16 --shape 64:1:127:f32
+python -m aiter.aot.flydsl.unified_attention_bf16 --cu-num 128
 ```
 
 The gfx1250 MoE build imports aiter, so it needs aiter's C++ core module. An

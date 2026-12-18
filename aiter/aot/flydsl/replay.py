@@ -219,8 +219,10 @@ def requested_kernels(*, stop: bool = False, memo: dict | None = None) -> Iterat
         finally:
             depth -= 1
             # A launch that failed between its trace and its key memoizes
-            # nothing.
-            pending = None
+            # nothing. A launch inside a trace (inlined) runs before that
+            # trace's key, so it leaves the identity pending.
+            if not depth:
+                pending = None
         # A launch inside another one's trace is inlined and derives no key.
         if not depth and derived == before:
             raise ReplayHookBroken(
@@ -413,12 +415,12 @@ def _scan_sizes(module: Any, job: dict, low: int) -> Iterator[int]:
     yield from scan_sizes(job, low) if scan_sizes else range(low, job["m"])
 
 
-def _scan(module: Any, job: dict, low: int, built: frozenset) -> list[dict]:
+def _scan(module: Any, job: dict, low: int, built: set) -> list[dict]:
     """Identify the sizes from ``low`` up to the job's own (those
     ``module.scan_sizes(job, low)`` names, else every one), and replay one
     size per set of kernels ``built`` lacks, and one per kind of failure (which
-    :func:`replay_job` then reports as it reports any probe)."""
-    built = set(built)
+    :func:`replay_job` then reports as it reports any probe). Adds what the
+    replays build to ``built``."""
     probes = []
     sizes = _scan_sizes(module, job, low)
     for outcome, size in _kernel_sets(module, job, sizes).items():
@@ -577,6 +579,9 @@ def _replay_batch(
     built yet is built (:func:`_entries_below`)."""
     module = importlib.import_module(module_name)
     results, probes = [], []
+    # Kernels this batch's replays built (their cache keys hold the target):
+    # a scan does not replay a size for kernels a neighbouring job built.
+    built: set = set()
     for job in jobs:
         low_m = job.get("m_low")
         if job.get("probe_only"):
@@ -598,7 +603,8 @@ def _replay_batch(
             result["unreached"] = not reached and not high
             continue
         if _scans(module, job_arch(job, _default_arch(module))):
-            probes += _scan(module, job, low_m, high)
+            built |= high
+            probes += _scan(module, job, low_m, built)
             continue
         low_result, low = replay_job(module, {**job, "m": low_m}, probe=True)
         probes.append(low_result)

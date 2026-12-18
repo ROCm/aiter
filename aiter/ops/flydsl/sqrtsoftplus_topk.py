@@ -18,12 +18,11 @@ from dataclasses import dataclass
 import torch
 
 from ...jit.utils.chip_info import get_gfx_runtime
-from .kernels.tensor_shim import _run_compiled, current_stream_arg
+from .kernels.tensor_shim import _launcher_on, _run_compiled, current_stream_arg
 from .kernels.topk.sqrtsoftplus_topk import (
     SQRTSOFTPLUS_TOPK_SHAPES,
     build_sqrtsoftplus_topk_module,
 )
-from .kernels.topk.topk_launch import _launcher_on
 
 
 def _plain_tensors(tensors) -> bool:

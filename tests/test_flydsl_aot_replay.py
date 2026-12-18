@@ -576,7 +576,7 @@ def test_a_scan_identifies_only_the_sizes_the_module_names():
     module = _module(lambda job: seen.append(job["m"]))
     module.scan_sizes = lambda job, low: [low, 7, job["m"] - 1]
     with mock.patch.object(replay, "replay_job") as replayed:
-        replay._scan(module, {**_JOB, "m": 16}, 3, frozenset())
+        replay._scan(module, {**_JOB, "m": 16}, 3, set())
     assert seen == [3, 7, 15]
     # No size requested a kernel the row's replay lacks: none is replayed.
     replayed.assert_not_called()
@@ -2016,9 +2016,14 @@ def test_a_cache_s_first_miss_warms_its_module_up(monkeypatch):
 def test_every_replay_module_is_built_by_a_build_or_a_warm_up():
     """``sources.WARM_UP_MODULES`` is all that says what warms up: each
     module there is a replay no build runs, with the table it replays by
-    default and caches that exist."""
+    default and caches that exist. ``sources.MANUAL_REPLAY_MODULES`` are the
+    other replays, which only a user runs."""
     from aiter.aot.flydsl import aot_cache, common
-    from aiter.aot.flydsl.sources import AOT_CACHES, WARM_UP_MODULES
+    from aiter.aot.flydsl.sources import (
+        AOT_CACHES,
+        MANUAL_REPLAY_MODULES,
+        WARM_UP_MODULES,
+    )
     from aiter.jit.core import AITER_CONFIGS
 
     here = pathlib.Path(common.__file__).parent
@@ -2029,10 +2034,11 @@ def test_every_replay_module_is_built_by_a_build_or_a_warm_up():
     # GEMM tables); a build runs the latter only when asked to.
     shapes = {name.rsplit(".", 1)[-1] for name in common.GEMM_MODULES}
     built = {name.rsplit(".", 1)[-1] for name in common.AOT_MODULES}
+    manual = set(MANUAL_REPLAY_MODULES)
     assert built <= shapes
-    assert replays == shapes | set(WARM_UP_MODULES) and not shapes & set(
-        WARM_UP_MODULES
-    )
+    assert replays == shapes | set(WARM_UP_MODULES) | manual
+    assert not shapes & set(WARM_UP_MODULES)
+    assert not manual & (shapes | set(WARM_UP_MODULES))
     caches = [cache for spec in WARM_UP_MODULES.values() for cache in spec["caches"]]
     assert len(caches) == len(set(caches)) and set(caches) <= set(AOT_CACHES)
     assert aot_cache._WARM_UP_OF_CACHE["conv3d_implicit_gfx950"] == "conv"

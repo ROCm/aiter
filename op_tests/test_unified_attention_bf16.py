@@ -1,0 +1,1242 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""Public unified-attention routing: FlyDSL BF16 MiMo route and its fallbacks."""
+
+from pathlib import Path
+
+import pytest
+import torch
+
+from aiter.jit.utils.chip_info import get_gfx_runtime
+
+pytest.importorskip("flydsl")
+
+import aiter.ops.flydsl.kernels.pa_decode_pingpong as pingpong
+import aiter.ops.triton.attention.unified_attention as triton_ua
+from aiter.ops.flydsl import unified_attention_bf16 as flydsl_ua
+from aiter.ops.flydsl import unified_attention_varlen
+from aiter.ops.flydsl.kernels.pa_decode_pingpong import compile_pa_decode_pingpong
+from aiter.ops.flydsl.kernels.pa_decode_plan import (
+    build_query_block_map,
+    compile_query_block_map,
+)
+from aiter.ops.unified_attention import release_flydsl_resources, unified_attention
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or get_gfx_runtime() != "gfx950",
+    reason="the FlyDSL unified-attention route requires gfx950",
+)
+
+QLEN, HQ, HKV, D, DV = 8, 16, 1, 192, 128
+SKEWED = (54000, 8, 9, 63, 64, 65, 127, 128, 129, 255, 257, 2049, 4097, 8191, 16383)
+WINDOW = (127, 0)
+
+
+def _inputs(lengths, page, *, qlen=QLEN, hkv=HKV, shared_page=False, seed=0):
+    torch.manual_seed(seed)
+    dev = "cuda"
+    batch = len(lengths)
+    pages_per_seq = max(1, -(-max(lengths) // page))
+    num_pages = batch * pages_per_seq + 1
+    k = torch.randn(num_pages, page, hkv, D, device=dev).bfloat16()
+    v = torch.randn(num_pages, page, hkv, DV, device=dev).bfloat16()
+    # Permuted physical pages; page 0 is never referenced by a live token.
+    table = (1 + torch.randperm(num_pages - 1, device=dev, dtype=torch.int32)).reshape(
+        batch, pages_per_seq
+    )
+    if shared_page and batch > 1:
+        # Two sequences read the same physical first page (prefix sharing).
+        table[1, 0] = table[0, 0]
+    q = torch.randn(batch * qlen, HQ * hkv, D, device=dev).bfloat16()
+    seqused_k = torch.tensor(lengths, dtype=torch.int32, device=dev)
+    cu_seqlens_q = torch.arange(batch + 1, dtype=torch.int32, device=dev) * qlen
+    out = torch.full(
+        (batch * qlen, q.shape[1], DV), float("nan"), device=dev, dtype=torch.bfloat16
+    )
+    return q, k, v, out, cu_seqlens_q, seqused_k, table
+
+
+def _call(
+    q,
+    k,
+    v,
+    out,
+    cu,
+    seqused_k,
+    table,
+    *,
+    qlen=QLEN,
+    max_k=None,
+    backend=None,
+    **kw,
+):
+    options = {
+        "softmax_scale": D**-0.5,
+        "causal": True,
+        "window_size": (-1, -1),
+        "softcap": 0,
+        "q_descale": None,
+        "k_descale": None,
+        "v_descale": None,
+    }
+    options.update(kw)
+    return unified_attention(
+        q,
+        k,
+        v,
+        out,
+        cu,
+        qlen,
+        seqused_k,
+        int(seqused_k.max().item()) if max_k is None else max_k,
+        options.pop("softmax_scale"),
+        options.pop("causal"),
+        options.pop("window_size"),
+        table,
+        options.pop("softcap"),
+        options.pop("q_descale"),
+        options.pop("k_descale"),
+        options.pop("v_descale"),
+        backend=backend,
+        **options,
+    )
+
+
+def _fake_inputs():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        q = torch.empty((QLEN, HQ, D), device="cuda", dtype=torch.bfloat16)
+        k = torch.empty((6, 64, HKV, D), device="cuda", dtype=torch.bfloat16)
+        v = torch.empty((6, 64, HKV, DV), device="cuda", dtype=torch.bfloat16)
+        out = torch.empty((QLEN, HQ, DV), device="cuda", dtype=torch.bfloat16)
+        cu = torch.empty((2,), device="cuda", dtype=torch.int32)
+        used = torch.empty((1,), device="cuda", dtype=torch.int32)
+        table = torch.empty((1, 5), device="cuda", dtype=torch.int32)
+    return q, k, v, out, cu, used, table
+
+
+def _ragged_inputs(query_lengths, lengths, page, *, hkv=HKV, seed=0):
+    """Sequences of varying query lengths; table and caches as in ``_inputs``."""
+    q, k, v, _, _, seqused_k, table = _inputs(lengths, page, qlen=1, hkv=hkv, seed=seed)
+    cu = torch.tensor(query_lengths, dtype=torch.int32).cumsum(0)
+    cu_seqlens_q = torch.cat((torch.zeros(1, dtype=torch.int32), cu.int())).cuda()
+    tokens = int(cu[-1])
+    q = torch.randn(tokens, HQ * hkv, D, device="cuda").bfloat16()
+    out = torch.full((tokens, HQ * hkv, DV), float("nan"), device="cuda").bfloat16()
+    return q, k, v, out, cu_seqlens_q, seqused_k, table
+
+
+def _reference(
+    q, k, v, seqused_k, table, qlen=QLEN, cu_seqlens_q=None, window=0, sinks=None
+):
+    """FP32 attention; ``window`` keys per query including its own (0: all), and
+    ``sinks`` one extra logit per query head that only joins the denominator."""
+    page, hkv = k.shape[1], k.shape[2]
+    group = q.shape[1] // hkv
+    out = torch.zeros(q.shape[0], q.shape[1], DV, device=q.device)
+    if cu_seqlens_q is None:
+        cu_seqlens_q = torch.arange(seqused_k.numel() + 1) * qlen
+    starts = cu_seqlens_q.tolist()
+    for b, ctx in enumerate(seqused_k.tolist()):
+        first, last = starts[b], starts[b + 1]
+        if first == last:
+            continue
+        tokens = torch.arange(ctx, device=q.device)
+        phys = table[b, tokens // page].long()
+        keys = k[phys, tokens % page].float().repeat_interleave(group, 1)
+        values = v[phys, tokens % page].float().repeat_interleave(group, 1)
+        # Query chunks bound the [heads, queries, ctx] scores of long prefills.
+        for lo in range(first, last, 1024):
+            hi = min(lo + 1024, last)
+            rows = q[lo:hi].float()
+            pos = (
+                ctx
+                - (last - first)
+                + (lo - first)
+                + torch.arange(hi - lo, device=q.device)
+            )
+            scores = torch.einsum("qhd,khd->hqk", rows, keys) * D**-0.5
+            mask = tokens[None] > pos[:, None]
+            if window:
+                mask |= tokens[None] <= pos[:, None] - window
+            scores = scores.masked_fill(mask, float("-inf"))
+            if sinks is not None:
+                sink = sinks.float()[:, None, None].expand(-1, hi - lo, 1)
+                scores = torch.cat((scores, sink), -1)
+            prob = torch.softmax(scores, dim=-1).nan_to_num(0.0)
+            if sinks is not None:
+                prob = prob[..., :-1]
+            out[lo:hi] = torch.einsum("hqk,khd->qhd", prob, values)
+    return out
+
+
+def _check(out, ref, atol=1e-2, rtol=1e-2, seqused_k=None, cu_seqlens_q=None):
+    """With ``seqused_k`` and ``cu_seqlens_q``, rows that see 8192+ keys get
+    atol 2e-3: their outputs are small, and one omitted 256-key partition
+    shifts them by about 7e-3, inside the default tolerance."""
+    if seqused_k is None:
+        torch.testing.assert_close(out.float(), ref, atol=atol, rtol=rtol)
+        return
+    cu = cu_seqlens_q.to(seqused_k.device).long()
+    counts = cu.diff()
+    row = torch.arange(out.shape[0], device=cu.device)
+    # Causal bottom-right: row i of a sequence sees ctx - queries + i + 1 keys.
+    keys = (
+        torch.repeat_interleave(
+            seqused_k - counts - cu[:-1], counts, output_size=row.numel()
+        )
+        + row
+        + 1
+    )
+    long = keys >= 8192
+    torch.testing.assert_close(out[~long].float(), ref[~long], atol=atol, rtol=rtol)
+    torch.testing.assert_close(out[long].float(), ref[long], atol=2e-3, rtol=rtol)
+
+
+@pytest.fixture
+def route_spy(monkeypatch):
+    """Record which FlyDSL route or the Triton op ran; ``uniform_varlen`` is a
+    uniform batch sent to the varlen launch."""
+    calls = []
+    for module, name, tag in (
+        (flydsl_ua, "_unified_attention_varlen", "varlen"),
+        (flydsl_ua, "_unified_attention_uniform", "uniform"),
+        (flydsl_ua, "_unified_attention_window", "window"),
+        (flydsl_ua, "_unified_attention_varlen_optimized", "optimized"),
+        (triton_ua, "unified_attention", "triton"),
+    ):
+        original = getattr(module, name)
+
+        def spy(*a, _original=original, _tag=tag, **kw):
+            calls.append("uniform_varlen" if kw.get("uniform") else _tag)
+            return _original(*a, **kw)
+
+        monkeypatch.setattr(module, name, spy)
+    return calls
+
+
+@pytest.mark.parametrize("page", [64, 128])
+@pytest.mark.parametrize(
+    "lengths",
+    [
+        pytest.param((4096,), id="b1-4k"),
+        pytest.param((16384,) * 8, id="b8-16k"),
+        pytest.param((54000,) * 16, id="b16-54k"),
+        pytest.param(SKEWED, id="b15-skewed"),
+        pytest.param(SKEWED + (16384,), id="b16-skewed"),
+    ],
+)
+def test_flydsl_mimo_matches_reference(page, lengths, route_spy):
+    q, k, v, out, cu, used, table = _inputs(lengths, page, shared_page=True)
+    result = _call(q, k, v, out, cu, used, table, backend="flydsl")
+    assert result is out and route_spy == ["uniform"]
+    ref = _reference(q, k, v, used, table)
+    if min(lengths) >= 54000:
+        # One omitted partition differs by about 9e-3 here; the kernel's
+        # measured error is below 2e-3.
+        _check(out, ref, atol=2e-3, rtol=2e-3)
+    else:
+        _check(out, ref, seqused_k=used, cu_seqlens_q=cu)
+
+
+@pytest.mark.parametrize("page", [64, 128])
+def test_auto_selects_flydsl_and_matches_triton(page, route_spy):
+    q, k, v, out, cu, used, table = _inputs(SKEWED[:8], page)
+    _call(q, k, v, out, cu, used, table)
+    assert route_spy == ["uniform"]
+    triton_out = torch.full_like(out, float("nan"))
+    _call(q, k, v, triton_out, cu, used, table, backend="triton")
+    assert route_spy == ["uniform", "triton"]
+    ref = _reference(q, k, v, used, table)
+    _check(out, ref)
+    _check(triton_out, ref)
+
+
+@pytest.mark.parametrize(
+    "hkv, max_k, auto_route",
+    [(2, 3072, "uniform"), (2, 3071, "triton"), (1, 3072, "triton")],
+)
+def test_auto_leaves_small_uniform_decode_to_triton(hkv, max_k, auto_route, route_spy):
+    # 8 query tokens x 2 KV heads x 3072 is the cutoff.
+    assert flydsl_ua._MIN_AUTO_UNIFORM_WORK == 8 * 2 * 3072
+    q, k, v, out, cu, used, table = _inputs((3071, 129), 64, qlen=4, hkv=hkv)
+    _call(q, k, v, out, cu, used, table, qlen=4, max_k=max_k)
+    assert route_spy == [auto_route]
+    ref = _reference(q, k, v, used, table, 4)
+    _check(out, ref)
+    out.fill_(float("nan"))
+    _call(q, k, v, out, cu, used, table, qlen=4, max_k=max_k, backend="flydsl")
+    assert route_spy == [auto_route, "uniform"]
+    _check(out, ref)
+
+
+@pytest.mark.parametrize("qlen", [1, 2, 3, 4])
+def test_flydsl_shorter_query_lengths(qlen, route_spy):
+    q, k, v, out, cu, used, table = _inputs((4097, 129, 64), 128, qlen=qlen)
+    _call(q, k, v, out, cu, used, table, qlen=qlen, backend="flydsl")
+    assert route_spy == ["uniform"]
+    _check(out, _reference(q, k, v, used, table, qlen))
+
+
+@pytest.mark.parametrize("qlen", [1, 2, 8])
+def test_flydsl_two_kv_heads(qlen, route_spy):
+    q, k, v, out, cu, used, table = _inputs((4097, 129, 300, 64), 64, qlen=qlen, hkv=2)
+    _call(q, k, v, out, cu, used, table, qlen=qlen, backend="flydsl")
+    assert route_spy == ["uniform"]
+    _check(out, _reference(q, k, v, used, table, qlen))
+
+
+@pytest.mark.parametrize("qlen", [1, 8])
+def test_flydsl_decode_batches_above_512(qlen, route_spy):
+    lengths = tuple(
+        int(x)
+        for x in torch.randint(
+            1, 700, (600,), generator=torch.Generator().manual_seed(1)
+        )
+    )
+    q, k, v, out, cu, used, table = _inputs(lengths, 64, qlen=qlen)
+    _call(q, k, v, out, cu, used, table, qlen=qlen, backend="flydsl")
+    assert route_spy == ["uniform_varlen"]
+    _check(out, _reference(q, k, v, used, table, qlen))
+
+
+def test_shrinking_batch_reuses_workspace(monkeypatch, route_spy):
+    """A planned uniform batch, then a smaller one that reuses its workspace."""
+    # On 128 CUs the first batch would take the varlen launch instead.
+    monkeypatch.setattr(flydsl_ua, "_num_cu", lambda _device: 256)
+    release_flydsl_resources()
+    for batch in (300, 64):
+        lengths = (4097, 129, 64) * (batch // 3) + (300,) * (batch % 3)
+        q, k, v, out, cu, used, table = _inputs(lengths, 128, qlen=1)
+        _call(q, k, v, out, cu, used, table, qlen=1, backend="flydsl")
+        _check(out, _reference(q, k, v, used, table, 1))
+    assert route_spy == ["uniform", "uniform"]
+
+
+def test_release_frees_workspaces_and_kernels(route_spy):
+    q, k, v, out, cu, used, table = _inputs((4097, 129, 300), 64, qlen=1)
+    release_flydsl_resources()
+    torch.cuda.synchronize()
+    baseline = torch.cuda.memory_allocated()
+    _call(q, k, v, out, cu, used, table, qlen=1, backend="flydsl")
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_allocated() > baseline
+    # Launch handles: an AOT cache hit never calls the factory itself.
+    assert compile_pa_decode_pingpong.lazy.cache_info().currsize > 0
+    release_flydsl_resources()
+    assert torch.cuda.memory_allocated() == baseline
+    assert flydsl_ua._WORKSPACES == {}
+    assert compile_pa_decode_pingpong.lazy.cache_info().currsize == 0
+    assert compile_pa_decode_pingpong.cache_info().currsize == 0
+    assert compile_query_block_map.lazy.cache_info().currsize == 0
+    out.zero_()
+    _call(q, k, v, out, cu, used, table, qlen=1, backend="flydsl")
+    _check(out, _reference(q, k, v, used, table, 1))
+    assert route_spy == ["uniform", "uniform"]
+
+
+@pytest.mark.parametrize("page", [64, 128])
+@pytest.mark.parametrize(
+    "sinks",
+    [None, torch.float32, torch.bfloat16, torch.float16],
+    ids=["no-sinks", "sinks-fp32", "sinks-bf16", "sinks-fp16"],
+)
+@pytest.mark.parametrize(
+    "query_lengths,lengths",
+    [
+        pytest.param((1,) * 4, (300, 129, 4097, 64), id="uniform-q1"),
+        pytest.param((8,) * 4, (300, 129, 4097, 64), id="uniform-q8"),
+        pytest.param((40, 1, 300, 7), (16384, 4097, 300, 2048), id="ragged"),
+        # Empty query blocks on q's only row.
+        pytest.param((1, 0), (300, 129), id="one-token"),
+    ],
+)
+def test_sliding_window_matches_reference(
+    page, sinks, query_lengths, lengths, route_spy
+):
+    q, k, v, out, cu, used, table = _ragged_inputs(query_lengths, lengths, page)
+    sink = None if sinks is None else (torch.randn(HQ, device="cuda") * 2).to(sinks)
+    _call(
+        q,
+        k,
+        v,
+        out,
+        cu,
+        used,
+        table,
+        qlen=max(query_lengths),
+        backend="flydsl",
+        window_size=WINDOW,
+        sinks=sink,
+    )
+    assert route_spy == ["window"]
+    ref = _reference(
+        q, k, v, used, table, cu_seqlens_q=cu.cpu(), window=WINDOW[0] + 1, sinks=sink
+    )
+    _check(out, ref)
+
+
+@pytest.mark.parametrize(
+    "qlen,batch", [(8, 64), (4, 128), (3, 128)], ids=["q8", "q4", "q3"]
+)
+def test_sliding_window_shares_ctas_across_queries(qlen, batch, monkeypatch, route_spy):
+    # More sequences x queries than CUs: each CTA takes several of a sequence's
+    # queries, padding its row block at qlen 3.
+    ctas = []
+    compile_launch = pingpong.compile_pa_decode_pingpong
+
+    def spy(**kw):
+        ctas.append(kw["query_length"])
+        return compile_launch.lazy(**kw)
+
+    spy.lazy = spy
+    monkeypatch.setattr(pingpong, "compile_pa_decode_pingpong", spy)
+    lengths = (300, 129, 4097, 64) * (batch // 4)
+    q, k, v, out, cu, used, table = _inputs(lengths, 64, qlen=qlen)
+    _call(
+        q, k, v, out, cu, used, table, qlen=qlen, backend="flydsl", window_size=WINDOW
+    )
+    assert route_spy == ["window"] and len(ctas) == 1 and ctas[0] > 1
+    _check(out, _reference(q, k, v, used, table, qlen, window=WINDOW[0] + 1))
+
+
+@pytest.mark.parametrize(
+    "sinks",
+    [torch.float32, torch.bfloat16, torch.float16],
+    ids=["fp32", "bf16", "fp16"],
+)
+@pytest.mark.parametrize("hkv", [1, 4])
+@pytest.mark.parametrize("qlen", [1, 8])
+@pytest.mark.parametrize(
+    "lengths",
+    [
+        pytest.param((523, 37, 2011), id="three-seqs"),
+        pytest.param((300, 129, 4097, 64) * 16, id="partitioned"),
+    ],
+)
+def test_full_attention_sinks_matches_reference(sinks, hkv, qlen, lengths, route_spy):
+    q, k, v, out, cu, used, table = _ragged_inputs(
+        (qlen,) * len(lengths), lengths, 64, hkv=hkv
+    )
+    sink = (torch.randn(HQ * hkv, device="cuda") * 2).to(sinks)
+    _call(q, k, v, out, cu, used, table, qlen=qlen, backend="flydsl", sinks=sink)
+    assert route_spy == ["uniform"]
+    _check(out, _reference(q, k, v, used, table, cu_seqlens_q=cu.cpu(), sinks=sink))
+
+
+def test_sliding_window_two_kv_heads(route_spy):
+    query_lengths, lengths = (40, 1, 300, 7), (16384, 4097, 300, 2048)
+    q, k, v, out, cu, used, table = _ragged_inputs(query_lengths, lengths, 64, hkv=2)
+    _call(q, k, v, out, cu, used, table, qlen=300, backend="flydsl", window_size=WINDOW)
+    assert route_spy == ["window"]
+    _check(
+        out,
+        _reference(q, k, v, used, table, cu_seqlens_q=cu.cpu(), window=WINDOW[0] + 1),
+    )
+
+
+def _unsupported_cases():
+    def page16(args):
+        q, k, v, out, cu, used, table = args
+        split = k.shape[1] // 16
+        k = k.reshape(-1, 16, *k.shape[2:])
+        v = v.reshape(-1, 16, *v.shape[2:])
+        table = (
+            table[:, :, None] * split + torch.arange(split, device=table.device)
+        ).reshape(table.shape[0], -1)
+        return (q, k, v, out, cu, used, table.int().contiguous()), {}, "page size"
+
+    def window(args):
+        return args, {"window_size": (127, 5)}, "causal left window"
+
+    def softcap(args):
+        return args, {"softcap": 30.0}, "softcap"
+
+    def zero_scale(args):
+        return args, {"softmax_scale": 0.0}, "softmax_scale"
+
+    def negative_scale(args):
+        return args, {"softmax_scale": -(D**-0.5)}, "positive softmax_scale"
+
+    def ragged_sinks(args):
+        q, k, v, out, cu, used, table = args
+        sinks = torch.zeros(q.shape[1], device=q.device)
+        return (q[:-1], k, v, out[:-1], cu, used, table), {"sinks": sinks}, "sinks"
+
+    def cu_seqlens_int64(args):
+        q, k, v, out, cu, used, table = args
+        return (q, k, v, out, cu.long(), used, table), {}, "cu_seqlens_q"
+
+    def float16(args):
+        return tuple(t.half() for t in args[:4]) + args[4:], {}, "bfloat16"
+
+    def descales(args):
+        scale = torch.ones(1, device=args[0].device)
+        return args, {"k_descale": scale, "v_descale": scale}, "descales"
+
+    def not_causal(args):
+        return args, {"causal": False}, "requires causal attention"
+
+    def gqa(args):
+        q, k, v, out, cu, used, table = args
+        q, out = q.repeat(1, 2, 1), out.repeat(1, 2, 1)
+        return (q, k, v, out, cu, used, table), {}, "query heads per KV head"
+
+    def strided_kv(args):
+        q, k, v, out, cu, used, table = args
+        k = k.transpose(0, 1).contiguous().transpose(0, 1)
+        return (q, k, v, out, cu, used, table), {}, "k, v and out must be contiguous"
+
+    def too_many_seqs(args):
+        return _inputs((1,) * 4097, 64, qlen=1), {"qlen": 1}, r"1\.\.4096 sequences"
+
+    def past_block_table(args):
+        page, blocks = args[1].shape[1], args[6].shape[1]
+        return args, {"max_k": page * blocks + 1}, "block-table capacity"
+
+    return [
+        page16,
+        window,
+        softcap,
+        zero_scale,
+        negative_scale,
+        ragged_sinks,
+        cu_seqlens_int64,
+        float16,
+        descales,
+        not_causal,
+        gqa,
+        strided_kv,
+        too_many_seqs,
+        past_block_table,
+    ]
+
+
+@pytest.mark.parametrize("mutate", _unsupported_cases(), ids=lambda f: f.__name__)
+def test_unsupported_falls_back_or_raises(mutate, route_spy):
+    args = _inputs((300, 129, 64), 64)
+    args, kw, match = mutate(args)
+    with pytest.raises(RuntimeError, match=match):
+        _call(*args, backend="flydsl", **kw)
+    assert route_spy == []
+    if match not in ("page size", "softcap", "softmax_scale"):
+        # The other inputs are invalid for the call itself or need arguments
+        # this test does not give Triton; only the decline is checked.
+        return
+    _call(*args, **kw)
+    assert route_spy == ["triton"]
+
+
+def test_sliding_window_disabled_by_environment(monkeypatch, route_spy):
+    monkeypatch.setenv("AITER_UNIFIED_ATTN_FLYDSL_SWA", "0")
+    q, k, v, out, cu, used, table = _inputs((300, 129), 64)
+    with pytest.raises(RuntimeError, match="AITER_UNIFIED_ATTN_FLYDSL_SWA=0"):
+        _call(q, k, v, out, cu, used, table, backend="flydsl", window_size=WINDOW)
+    _call(q, k, v, out, cu, used, table, window_size=WINDOW)
+    assert route_spy == ["triton"]
+
+
+def test_varlen_declines_past_planner_capacity(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    # 650000 tokens need 40625 query blocks, past the planner's 40000.
+    tokens = 650000
+    with FakeTensorMode():
+        q = torch.empty((tokens, HQ, D), device="cuda", dtype=torch.bfloat16)
+        k = torch.empty((6, 64, HKV, D), device="cuda", dtype=torch.bfloat16)
+        v = torch.empty((6, 64, HKV, DV), device="cuda", dtype=torch.bfloat16)
+        out = torch.empty((tokens, HQ, DV), device="cuda", dtype=torch.bfloat16)
+        cu = torch.empty((2,), device="cuda", dtype=torch.int32)
+        used = torch.empty((1,), device="cuda", dtype=torch.int32)
+        table = torch.empty((1, 5), device="cuda", dtype=torch.int32)
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    common = (D**-0.5, True, (-1, -1), table, 0, None, None, None)
+    reason = flydsl_ua.flydsl_decline_reason(
+        q, k, v, out, cu, tokens, used, 300, *common
+    )
+    assert reason is not None and "exceed the varlen planner" in reason
+
+
+def test_uniform_route_requires_cu_seqlens_q():
+    q, k, v, out, _, used, table = _inputs((300, 129, 64), 64)
+    common = (8, used, 300, D**-0.5, True)
+    tail = (table, 0, None, None, None)
+    for window in ((-1, -1), WINDOW):
+        reason = flydsl_ua.flydsl_decline_reason(
+            q, k, v, out, None, *common, window, *tail
+        )
+        assert reason is not None and "cu_seqlens_q" in reason
+
+
+@pytest.mark.parametrize("window", [(-1, -1), WINDOW], ids=["full", "window"])
+@pytest.mark.parametrize("sinks", [False, True], ids=["no-sinks", "sinks"])
+@pytest.mark.parametrize(
+    "query_lengths,lengths",
+    [
+        pytest.param((1, 2), (300, 129), id="short-first"),
+        pytest.param((3, 1, 4, 2), (300, 129, 4097, 64), id="ragged"),
+        pytest.param((2, 1, 0), (300, 129, 0), id="trailing-empty"),
+        # 64 sequences of up to 8 queries split each window over CTAs.
+        pytest.param((8, 5, 7, 1) * 16, (300, 129, 4097, 64) * 16, id="split"),
+    ],
+)
+def test_padded_uniform_shape_follows_cu_seqlens_q(
+    window, sinks, query_lengths, lengths, route_spy
+):
+    # q padded to num_seqs * max_seqlen_q rows looks uniform to the router.
+    q, k, v, _, cu, used, table = _ragged_inputs(query_lengths, lengths, 64)
+    qlen = max(query_lengths)
+    rows = len(query_lengths) * qlen
+    pad = torch.randn(rows - q.shape[0], *q.shape[1:], device="cuda").bfloat16()
+    padded = torch.cat((q, pad))
+    out = torch.full((rows, HQ, DV), float("nan"), device="cuda").bfloat16()
+    sink = torch.randn(HQ, device="cuda") * 2 if sinks else None
+    _call(
+        padded,
+        k,
+        v,
+        out,
+        cu,
+        used,
+        table,
+        qlen=qlen,
+        backend="flydsl",
+        window_size=window,
+        sinks=sink,
+    )
+    assert route_spy == ["uniform" if window == (-1, -1) else "window"]
+    ref = _reference(
+        q,
+        k,
+        v,
+        used,
+        table,
+        cu_seqlens_q=cu.cpu(),
+        window=0 if window == (-1, -1) else window[0] + 1,
+        sinks=sink,
+    )
+    _check(out[: q.shape[0]], ref)
+
+
+# (query lengths, KV lengths): prefill chunks on prefixes, MTP-style queries
+# that are not uniform, queries longer than 8 mixed with decodes, an empty
+# sequence, and a fresh prompt that is not a multiple of 8.
+RAGGED = {
+    "prefill-chunks": ((700, 1300), (2000, 1300)),
+    "mixed-decode": ((1, 517, 1, 3, 64), (54000, 4000, 9, 129, 64)),
+    "ragged-mtp": ((1, 8, 3, 5, 2), (300, 8191, 64, 65, 2049)),
+    "empty-seq": ((0, 9, 1), (100, 9, 1)),
+    "fresh-odd": ((1999,), (1999,)),
+}
+
+
+@pytest.mark.parametrize("page", [64, 128])
+@pytest.mark.parametrize("case", list(RAGGED), ids=list(RAGGED))
+def test_flydsl_ragged_matches_reference(page, case, route_spy):
+    query_lengths, lengths = RAGGED[case]
+    q, k, v, out, cu, used, table = _ragged_inputs(query_lengths, lengths, page)
+    result = _call(
+        q, k, v, out, cu, used, table, qlen=max(query_lengths), backend="flydsl"
+    )
+    assert result is out and route_spy == ["varlen"]
+    _check(out, _reference(q, k, v, used, table, cu_seqlens_q=cu.cpu()))
+
+
+@pytest.mark.parametrize(
+    "page,query_lengths",
+    # A slot per 16-query block, so each writes out directly: page 64 is never
+    # optimized, and page 128 contexts below 4096 are not either.
+    [(64, (8192,)), (128, (1024,) * 8)],
+    ids=["p64-prefill-8k", "p128-8x1k"],
+)
+def test_flydsl_varlen_direct_output_matches_reference(page, query_lengths, route_spy):
+    release_flydsl_resources()
+    q, k, v, out, cu, used, table = _ragged_inputs(query_lengths, query_lengths, page)
+    _call(q, k, v, out, cu, used, table, qlen=max(query_lengths), backend="flydsl")
+    assert route_spy == ["varlen"]
+    assert [key[2] for key in flydsl_ua._WORKSPACES] == ["varlen_direct"]
+    _check(
+        out,
+        _reference(q, k, v, used, table, cu_seqlens_q=cu.cpu()),
+        seqused_k=used,
+        cu_seqlens_q=cu,
+    )
+
+
+def test_tuning_file_rounds_reducer_partitions(tmp_path, monkeypatch, route_spy):
+    import json
+
+    from aiter.ops.flydsl import pa_decode
+
+    path = (
+        Path(flydsl_ua.__file__).parent
+        / "configs/unified_attention/bf16_gfx950_pow2.json"
+    )
+    monkeypatch.setenv("AITER_UNIFIED_ATTN_FLYDSL_TUNING", str(path))
+    partitions = []
+    launch_reduce = pa_decode.launch_pa_decode_ps_reduce
+
+    def spy(*a, **kw):
+        partitions.append(kw["max_partitions"])
+        return launch_reduce(*a, **kw)
+
+    monkeypatch.setattr(pa_decode, "launch_pa_decode_ps_reduce", spy)
+    # max_seqlen_k 4097 bounds both reducers at 17 partitions: rung 32.
+    assert 32 in json.loads(path.read_text())["reduce_partitions"]
+    q, k, v, out, cu, used, table = _inputs((4097, 129, 300), 64, qlen=2)
+    _call(q, k, v, out, cu, used, table, qlen=2, backend="flydsl")
+    _check(out, _reference(q, k, v, used, table, 2))
+    q, k, v, out, cu, used, table = _ragged_inputs((40, 1, 7), (4097, 300, 2048), 64)
+    _call(q, k, v, out, cu, used, table, qlen=40, backend="flydsl")
+    _check(out, _reference(q, k, v, used, table, cu_seqlens_q=cu.cpu()))
+    assert route_spy == ["uniform", "varlen"] and partitions == [32, 32]
+
+    # min_uniform_work 0 sends even the smallest uniform decode to FlyDSL.
+    work = tmp_path / "work.json"
+    work.write_text(json.dumps({"min_uniform_work": 0}))
+    monkeypatch.setenv("AITER_UNIFIED_ATTN_FLYDSL_TUNING", str(work))
+    q, k, v, out, cu, used, table = _inputs((300, 129), 64, qlen=1)
+    _call(q, k, v, out, cu, used, table, qlen=1)
+    assert route_spy[-1] == "uniform"
+
+    for bad in ({"reduce_partitions": []}, {"min_uniform_work": -1}, {"rungs": [1]}):
+        work.write_text(json.dumps(bad))
+        flydsl_ua._tuning.cache_clear()
+        with pytest.raises(ValueError):
+            flydsl_ua._tuning(str(work))
+    flydsl_ua._tuning.cache_clear()
+
+
+def test_ragged_disabled_by_environment(monkeypatch, route_spy):
+    monkeypatch.setenv("AITER_UNIFIED_ATTN_FLYDSL_VARLEN", "0")
+    q, k, v, out, cu, used, table = _ragged_inputs((1, 30), (300, 129), 64)
+    _call(q, k, v, out, cu, used, table, qlen=30)
+    assert route_spy == ["triton"]
+
+
+def _query_map_reference(
+    cu_seqlens_q, seqused_k, num_tokens, capacity, query_block, longest_first
+):
+    """(query_map, contexts) of build_query_block_map, in torch."""
+    dev = cu_seqlens_q.device
+    query_lengths = (cu_seqlens_q[1:] - cu_seqlens_q[:-1]).long()
+    rows_in_q = cu_seqlens_q.long().clamp(max=num_tokens).diff()
+    blocks = (rows_in_q + (query_block - 1)) // query_block
+    block_ends = torch.cumsum(blocks, 0)
+    pseudo = torch.arange(capacity, device=dev)
+    seq = torch.searchsorted(block_ends, pseudo, right=True)
+    live = seq < blocks.numel()
+    seq = seq.clamp_(max=blocks.numel() - 1)
+    first = (pseudo - (block_ends[seq] - blocks[seq])) * query_block
+    row = cu_seqlens_q[seq].long() + first
+    valid = torch.minimum(query_lengths[seq] - first, num_tokens - row)
+    valid = torch.where(live, valid.clamp(0, query_block), 0)
+    context = torch.where(
+        live, seqused_k[seq].long() - query_lengths[seq] + first + valid, 0
+    ).clamp_(min=0)
+    rows = torch.stack(
+        (row.clamp(0, max(num_tokens - 1, 0)), seq, valid, torch.zeros_like(seq)), 1
+    )
+    if longest_first:
+        order = torch.argsort(context, descending=True, stable=True)
+        rows, context = rows[order], context[order]
+    return rows.int(), context.int()
+
+
+@pytest.mark.parametrize("truncated", [False, True], ids=["full", "truncated"])
+@pytest.mark.parametrize("longest_first", [True, False], ids=["sorted", "in-order"])
+@pytest.mark.parametrize(
+    "batch,max_query,query_block",
+    [
+        (1, 9000, 16),
+        (64, 1, 1),
+        (600, 1, 1),
+        (1024, 8, 8),
+        (300, 200, 16),
+        (4096, 40, 16),
+    ],
+)
+def test_query_block_map_matches_torch(
+    batch, max_query, query_block, longest_first, truncated
+):
+    gen = torch.Generator().manual_seed(batch)
+    query_lengths = torch.randint(0, max_query + 1, (batch,), generator=gen)
+    query_lengths[0] = max_query
+    contexts = query_lengths + torch.randint(0, 5000, (batch,), generator=gen)
+    cu = (
+        torch.cat((torch.zeros(1, dtype=torch.long), query_lengths.cumsum(0)))
+        .int()
+        .cuda()
+    )
+    used = contexts.int().cuda()
+    # q may hold fewer rows than cu_seqlens_q describes: rows past it get no blocks.
+    tokens = int(cu[-1]) * 2 // 3 + 1 if truncated else int(cu[-1])
+    capacity = -(-tokens // query_block) + batch
+    query_map = torch.full((capacity, 4), -7, dtype=torch.int32, device="cuda")
+    ctx = torch.full((capacity,), -7, dtype=torch.int32, device="cuda")
+    build_query_block_map(cu, used, tokens, query_block, query_map, ctx, longest_first)
+    ref_map, ref_ctx = _query_map_reference(
+        cu, used, tokens, capacity, query_block, longest_first
+    )
+    torch.testing.assert_close(query_map, ref_map, rtol=0, atol=0)
+    torch.testing.assert_close(ctx, ref_ctx, rtol=0, atol=0)
+
+
+def test_varlen_optimized_route_is_narrow(monkeypatch):
+    q = torch.empty((8192, HQ, D), dtype=torch.bfloat16)
+    k = torch.empty((1, 128, 1, D), dtype=torch.bfloat16)
+    out = torch.empty((8192, HQ, DV), dtype=torch.bfloat16)
+    eligible = flydsl_ua._varlen_optimized_spec
+
+    assert eligible(q, k, out, 1, 8192, 256)
+    assert not eligible(q, k[:, :64], out, 1, 8192, 256)
+    assert not eligible(q, k.expand(1, 128, 2, D), out, 1, 8192, 256)
+    assert not eligible(q, k, out, 1, 4095, 256)
+    assert not eligible(q[:16], k, out[:16], 1, 8192, 256)
+    assert not eligible(q, k, out, 1, 8192, 255)
+
+    monkeypatch.setenv("AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED", "0")
+    assert not eligible(q, k, out, 1, 8192, 256)
+
+
+def test_varlen_optimized_workspace_covers_tail_plan():
+    spec = unified_attention_varlen.workspace_requirements(8192, 1, 256)
+    assert spec is not None
+    need, pseudo, capacity, tail_lo = spec
+    assert capacity > pseudo
+    assert 0 <= tail_lo < pseudo
+    assert need["ticket"] == (1, torch.int32)
+    assert need["work_info"] == (capacity * 4, torch.int32)
+    assert need["reduce_info"] == (pseudo * 2, torch.int32)
+    assert need["tail_max_logits"][1] == torch.float32
+    assert need["tail_exp_sums"][1] == torch.float32
+    assert need["tail_output"][1] == torch.float32
+
+
+def test_varlen_optimized_dispatch_cu_count_and_kill_switch(monkeypatch):
+    qlen = 8192
+    args = _inputs((qlen,), 128, qlen=qlen)
+    calls = []
+
+    def optimized(*call_args, **kwargs):
+        calls.append("optimized")
+        return call_args[3]
+
+    def baseline(*call_args, **kwargs):
+        calls.append("baseline")
+        return call_args[3]
+
+    monkeypatch.setattr(flydsl_ua, "_unified_attention_varlen_optimized", optimized)
+    monkeypatch.setattr(flydsl_ua, "_unified_attention_varlen", baseline)
+    monkeypatch.setattr(flydsl_ua, "_num_cu", lambda _device: 256)
+    _call(*args, qlen=qlen, backend="flydsl")
+    assert calls == ["optimized"]
+
+    calls.clear()
+    monkeypatch.setattr(flydsl_ua, "_num_cu", lambda _device: 128)
+    _call(*args, qlen=qlen, backend="flydsl")
+    assert calls == ["baseline"]
+
+    calls.clear()
+    monkeypatch.setenv("AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED", "0")
+    _call(*args, qlen=qlen, backend="flydsl")
+    assert calls == ["baseline"]
+
+
+@pytest.mark.parametrize(
+    "query_lengths,lengths",
+    [
+        pytest.param((8192,), (8192,), id="prefill-8k"),
+        # Prefill chunks on 2k prefixes beside decodes: the shortest blocks split.
+        pytest.param((2048,) * 8 + (1,) * 56, (4096,) * 8 + (6000,) * 56, id="mixed"),
+    ],
+)
+def test_varlen_optimized_matches_reference(query_lengths, lengths, route_spy):
+    if torch.cuda.get_device_properties(0).multi_processor_count != 256:
+        pytest.skip("the optimized varlen kernel runs on 256-CU parts")
+    q, k, v, out, cu, used, table = _ragged_inputs(query_lengths, lengths, 128)
+    _call(q, k, v, out, cu, used, table, qlen=max(query_lengths), backend="flydsl")
+    assert route_spy == ["optimized"]
+    _check(out, _reference(q, k, v, used, table, cu_seqlens_q=cu.cpu()))
+
+
+@pytest.mark.parametrize(
+    "prefix,parts",
+    # One 8192-query prefill: its shortest blocks (the tail) see prefix + 16..2048
+    # keys, which is 24..31 plan tiles (3 tasks each) or 33..40 (4, the cap).
+    [pytest.param(23 * 256, 3, id="3-way"), pytest.param(32 * 256, 4, id="4-way")],
+)
+def test_varlen_optimized_tail_reduction_matches_reference(prefix, parts, route_spy):
+    if torch.cuda.get_device_properties(0).multi_processor_count != 256:
+        pytest.skip("the optimized varlen kernel runs on 256-CU parts")
+    qlen = 8192
+    q, k, v, out, cu, used, table = _ragged_inputs((qlen,), (prefix + qlen,), 128)
+    release_flydsl_resources()
+    _call(q, k, v, out, cu, used, table, qlen=qlen, backend="flydsl")
+    assert route_spy == ["optimized"]
+
+    # The plan's per-block task counts, longest block first.
+    (workspace,) = [
+        state["current"]
+        for key, state in flydsl_ua._WORKSPACES.items()
+        if key[2] == "varlen_optimized"
+    ]
+    blocks = qlen // unified_attention_varlen._QUERY_BLOCK
+    counts = workspace["reduce_info"][: 2 * blocks].view(blocks, 2)[:, 1].tolist()
+    uav = unified_attention_varlen
+    tail = uav.TAIL_ROWS
+    keys = [prefix + uav._QUERY_BLOCK * (i + 1) for i in range(blocks)]
+    tiles = sorted((-(-n // 256) for n in keys), reverse=True)
+    expected = [1] * (blocks - tail) + [
+        max(1, min(t // uav.TAIL_MIN_PIECE, uav.TAIL_SPLIT)) for t in tiles[-tail:]
+    ]
+    assert counts == expected
+    assert set(counts[-tail:]) == {parts}
+    _check(out, _reference(q, k, v, used, table, cu_seqlens_q=cu.cpu()))
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+@pytest.mark.parametrize("set_current", [True, False], ids=["current", "cuda0-current"])
+def test_routes_run_on_each_device_in_turn(set_current, route_spy):
+    # The same geometries on cuda:0 then cuda:1 reuse each launcher, whether or
+    # not the caller made the tensors' device current.
+    cases = [
+        ("uniform", lambda: _inputs((300, 4097), 64), {}),
+        ("window", lambda: _inputs((300, 4097), 64), {"window_size": WINDOW}),
+        ("varlen", lambda: _ragged_inputs((40, 1, 7), (16384, 4097, 2048), 64), {}),
+    ]
+    if all(
+        torch.cuda.get_device_properties(i).multi_processor_count == 256
+        for i in range(2)
+    ):
+        cases.append(("optimized", lambda: _ragged_inputs((8192,), (8192,), 128), {}))
+    torch.cuda.set_device(0)
+    for device in range(2):
+        for route, make, kw in cases:
+            route_spy.clear()
+            with torch.cuda.device(device):
+                q, k, v, out, cu, used, table = make()
+            qlen = int((cu[1:] - cu[:-1]).max())
+            with torch.cuda.device(device if set_current else 0):
+                _call(q, k, v, out, cu, used, table, qlen=qlen, backend="flydsl", **kw)
+            torch.cuda.synchronize(device)
+            assert route_spy == [route]
+            window = WINDOW[0] + 1 if "window_size" in kw else 0
+            with torch.cuda.device(device):
+                ref = _reference(
+                    q, k, v, used, table, cu_seqlens_q=cu.cpu(), window=window
+                )
+            _check(out, ref)
+
+
+def test_triton_only_arguments_route_to_triton(route_spy):
+    q, k, v, out, cu, used, table = _inputs((300, 129), 64)
+    _call(q, k, v, out, cu, used, table, force_fp8_pv_on_fp4_kv_cache=True)
+    assert route_spy == ["triton"]
+    _check(out, _reference(q, k, v, used, table))
+    with pytest.raises(RuntimeError, match="force_fp8_pv_on_fp4_kv_cache"):
+        _call(
+            q,
+            k,
+            v,
+            out,
+            cu,
+            used,
+            table,
+            backend="flydsl",
+            force_fp8_pv_on_fp4_kv_cache=True,
+        )
+
+
+def test_fake_tensors_decline_execution_but_remain_available_to_aot(
+    monkeypatch,
+):
+    args = _fake_inputs()
+    fallback_calls = []
+
+    def fallback(*call_args, **_kwargs):
+        fallback_calls.append(call_args)
+        return call_args[3]
+
+    monkeypatch.setattr(triton_ua, "unified_attention", fallback)
+    assert _call(*args, max_k=300) is args[3]
+    assert len(fallback_calls) == 1
+    with pytest.raises(RuntimeError, match="FakeTensor.*AOT compile-only"):
+        _call(*args, max_k=300, backend="flydsl")
+
+    monkeypatch.setenv("COMPILE_ONLY", "1")
+    assert (
+        flydsl_ua.flydsl_decline_reason(
+            *args[:5],
+            QLEN,
+            args[5],
+            300,
+            D**-0.5,
+            True,
+            (-1, -1),
+            args[6],
+            0,
+            None,
+            None,
+            None,
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("cu_num", [32, 128, 256])
+def test_aot_contexts_cover_each_reducer_variant(cu_num):
+    from aiter.aot.flydsl import unified_attention_bf16 as aot
+
+    # The launcher compiles exact counts up to 64, then powers of two up to the CUs.
+    rounded = [*range(1, min(cu_num, 64) + 1), *(p for p in (128, 256) if p <= cu_num)]
+    first = {128: 65, 256: 129}
+    assert aot._partition_contexts(cu_num) == (
+        *(256 * first.get(p, p) for p in rounded),
+        4095,
+        262144,
+    )
+
+
+def test_aot_jobs_keep_cu_specific_route_inputs():
+    import argparse
+
+    from aiter.aot.flydsl import unified_attention_bf16 as aot
+
+    jobs = [
+        job
+        for cu in (64, 256)
+        for job in aot.jobs_for_shape(128, 1, 127, "f32", D**-0.5, 32, cu_num=cu)
+    ]
+    assert {job["cu_num"] for job in jobs} == {64, 256}
+    for job in jobs:
+        assert f"_cu{job['cu_num']}_" in job["kernel_name"]
+    parser = argparse.ArgumentParser()
+    aot.configure(parser)
+    assert parser.parse_args(["--cu-num", "32"]).cu_num == [32]
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--cu-num", "0"])
+
+
+def test_disabled_by_environment(monkeypatch, route_spy):
+    monkeypatch.setenv("AITER_UNIFIED_ATTN_FLYDSL", "0")
+    q, k, v, out, cu, used, table = _inputs((300, 129), 64)
+    _call(q, k, v, out, cu, used, table)
+    assert route_spy == ["triton"]
+
+
+@pytest.mark.parametrize("page", [64, 128])
+def test_graph_replay_follows_new_lengths(page):
+    capacity = (16384, 4097, 129, 8)
+    q, k, v, out, cu, used, table = _inputs(capacity, page)
+    max_k = max(capacity)
+    stream = torch.cuda.Stream()
+
+    def call():
+        _call(q, k, v, out, cu, used, table, max_k=max_k, backend="flydsl")
+
+    with torch.cuda.stream(stream):
+        call()  # Uncaptured warmup allocates the workspace on this stream.
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        call()
+    for lengths in ((16384, 4097, 129, 8), (8, 16384, 300, 2048), (12000,) * 4):
+        used.copy_(torch.tensor(lengths, dtype=torch.int32))
+        q.normal_()
+        out.fill_(float("nan"))
+        allocated = torch.cuda.memory_allocated()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_allocated() == allocated
+        _check(out, _reference(q, k, v, used, table), seqused_k=used, cu_seqlens_q=cu)
+
+
+@pytest.mark.parametrize(
+    "hkv,qlen,lengths",
+    [
+        # 512 slots and up to 512 live tasks: twice the CUs.
+        pytest.param(1, 4, (16384, 4097, 129, 8) * 16, id="hkv1"),
+        # 171 slots per KV head: the last CTA's second slot is past the plan.
+        pytest.param(3, 2, (8192, 300, 4097, 64, 2049) * 8, id="hkv3-odd"),
+    ],
+)
+def test_paired_graph_replay_follows_new_lengths(
+    hkv, qlen, lengths, monkeypatch, route_spy
+):
+    if torch.cuda.get_device_properties(0).multi_processor_count != 256:
+        pytest.skip("the task estimate is sized for 256 CUs")
+    capacity = flydsl_ua._plan_capacity(len(lengths), hkv, 256)
+    assert capacity % 2 == (hkv == 3)
+    paired = []
+    compile_launch = pingpong.compile_pa_decode_pingpong
+
+    def spy(**kw):
+        paired.append(kw.get("pair_ctas", False))
+        return compile_launch.lazy(**kw)
+
+    spy.lazy = spy
+
+    monkeypatch.setattr(pingpong, "compile_pa_decode_pingpong", spy)
+    q, k, v, out, cu, used, table = _inputs(lengths, 128, qlen=qlen, hkv=hkv)
+    max_k = max(lengths)
+    stream = torch.cuda.Stream()
+
+    def call():
+        _call(q, k, v, out, cu, used, table, qlen=qlen, max_k=max_k, backend="flydsl")
+
+    with torch.cuda.stream(stream):
+        call()
+    stream.synchronize()
+    _check(out, _reference(q, k, v, used, table, qlen))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        call()
+    assert route_spy == ["uniform", "uniform"] and paired == [True, True]
+    # Mixed slots, then every adjacent pair fused, then none.
+    for replay in (lengths[::-1], (max_k,) * len(lengths), (8,) * len(lengths)):
+        used.copy_(torch.tensor(replay, dtype=torch.int32))
+        q.normal_()
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        _check(out, _reference(q, k, v, used, table, qlen))
+
+
+def test_cold_capture_raises_for_explicit_flydsl():
+    release_flydsl_resources()
+    q, k, v, out, cu, used, table = _inputs((300, 129), 64)
+    stream = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    with (
+        pytest.raises(RuntimeError, match="uncaptured warmup"),
+        torch.cuda.graph(graph, stream=stream),
+    ):
+        _call(q, k, v, out, cu, used, table, max_k=300, backend="flydsl")
+
+
+@pytest.mark.parametrize("route", ["uniform", "window", "varlen"])
+def test_cold_auto_capture_falls_back_to_warmed_triton(route, route_spy):
+    release_flydsl_resources()
+    # The uniform window route has no workspace, so it captures cold.
+    query_lengths = (QLEN, QLEN) if route == "uniform" else (40, 1)
+    q, k, v, out, cu, used, table = _ragged_inputs(query_lengths, (4097, 300), 64)
+    kw = {"qlen": max(query_lengths), "max_k": 4097}
+    if route == "window":
+        kw["window_size"] = WINDOW
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        # Warm only the fallback: FlyDSL must decline allocation in capture.
+        _call(q, k, v, out, cu, used, table, backend="triton", **kw)
+        out.fill_(float("nan"))
+    stream.synchronize()
+    route_spy.clear()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        _call(q, k, v, out, cu, used, table, **kw)
+    assert route_spy == [route, "triton"]
+    graph.replay()
+    torch.cuda.synchronize()
+    window = WINDOW[0] + 1 if route == "window" else 0
+    ref = _reference(q, k, v, used, table, cu_seqlens_q=cu.cpu(), window=window)
+    _check(out, ref)
+
+
+def test_workspace_growth_pins_earlier_graph_buffers():
+    release_flydsl_resources()
+    small = _inputs((4097, 300, 129), 64, qlen=1)
+    large = _inputs((4097, 300, 129, 64) * 16, 64, qlen=1)
+    stream = torch.cuda.Stream()
+
+    with torch.cuda.stream(stream):
+        _call(*small, qlen=1, max_k=4097, backend="flydsl")
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        _call(*small, qlen=1, max_k=4097, backend="flydsl")
+    with torch.cuda.stream(stream):
+        _call(*large, qlen=1, max_k=4097, backend="flydsl")
+    stream.synchronize()
+
+    (state,) = [
+        state for key, state in flydsl_ua._WORKSPACES.items() if key[2] == "uniform_1"
+    ]
+    assert len(state["pinned"]) == 1
+    small[3].fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    _check(small[3], _reference(small[0], small[1], small[2], small[5], small[6], 1))
+
+
+@pytest.mark.parametrize("page", [64, 128])
+def test_ragged_graph_replay_follows_new_offsets(page):
+    query_lengths, lengths = (40, 1, 300, 7), (16384, 4097, 300, 2048)
+    q, k, v, out, cu, used, table = _ragged_inputs(query_lengths, lengths, page)
+    max_k = max(lengths)
+    stream = torch.cuda.Stream()
+
+    def call():
+        _call(q, k, v, out, cu, used, table, qlen=300, max_k=max_k, backend="flydsl")
+
+    with torch.cuda.stream(stream):
+        call()  # Uncaptured warmup allocates the workspace on this stream.
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        call()
+    # Same token count, new split and lengths; each length covers its queries.
+    for split, kv in (
+        ((40, 1, 300, 7), (16384, 4097, 300, 2048)),
+        ((1, 1, 1, 345), (8, 16384, 300, 2048)),
+        ((100, 100, 100, 48), (12000, 100, 5000, 48)),
+    ):
+        offsets = torch.tensor((0, *split), dtype=torch.int32).cumsum(0)
+        cu.copy_(offsets.int())
+        used.copy_(torch.tensor(kv, dtype=torch.int32))
+        q.normal_()
+        out.fill_(float("nan"))
+        allocated = torch.cuda.memory_allocated()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_allocated() == allocated
+        _check(
+            out,
+            _reference(q, k, v, used, table, cu_seqlens_q=offsets),
+            seqused_k=used,
+            cu_seqlens_q=offsets,
+        )
+
+
+def test_varlen_optimized_graph_replay_follows_new_lengths(route_spy):
+    if torch.cuda.get_device_properties(0).multi_processor_count != 256:
+        pytest.skip("the optimized varlen kernel runs on 256-CU parts")
+    qlen = 8192
+    # The block table holds 2 * qlen tokens.
+    q, k, v, out, cu, used, table = _inputs((2 * qlen,), 128, qlen=qlen)
+    stream = torch.cuda.Stream()
+
+    def call():
+        _call(
+            q, k, v, out, cu, used, table, qlen=qlen, max_k=2 * qlen, backend="flydsl"
+        )
+
+    with torch.cuda.stream(stream):
+        call()  # An 8192-key prefix: every tail block splits four ways.
+    stream.synchronize()
+    _check(out, _reference(q, k, v, used, table, qlen))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        call()
+    assert route_spy == ["optimized", "optimized"]
+    for context in (2 * qlen, qlen, qlen + 4000):
+        used.fill_(context)
+        q.normal_()
+        out.fill_(float("nan"))
+        allocated = torch.cuda.memory_allocated()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_allocated() == allocated
+        _check(out, _reference(q, k, v, used, table, qlen))

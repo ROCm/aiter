@@ -54,7 +54,7 @@ from .kernels.pa_decode_reduce import (
     REGISTER_PARTITIONS,
     SPLIT_GROUPS,
     SPLIT_PARTITIONS,
-    compile_pa_decode_ps_reduce,
+    pa_decode_ps_reduce_launcher,
 )
 from .kernels.tensor_shim import (
     _run_compiled,
@@ -230,17 +230,26 @@ def launch_pa_decode_ps_reduce(
     max_partitions: int,
     stream: torch.cuda.Stream,
     reduce_info: torch.Tensor,
+    query_map: torch.Tensor | None = None,
     quantized_output: torch.Tensor | None = None,
     output_scale: torch.Tensor | None = None,
     store_output: bool = True,
+    cu_seqlens_q: torch.Tensor | None = None,
 ) -> None:
     """Reduce packed partials; every sequence has at most ``max_partitions``.
 
+    ``query_map`` (int32 [batch, 4]) places each sequence's query rows;
+    ``cu_seqlens_q`` (int32 [batch + 1]) instead puts sequence b's valid
+    queries at rows [cu_seqlens_q[b], cu_seqlens_q[b + 1]).
     ``quantized_output`` / ``output_scale`` (contiguous, the former with
     ``output``'s strides) also take the MXFP8 output of the reduced rows
     (``kernels.pa_decode.op_mxfp8``); ``store_output=False`` then skips the
     BF16/FP16 store."""
     quant_mx = quantized_output is not None
+    if cu_seqlens_q is not None:
+        if query_map is not None:
+            raise ValueError("pass query_map or cu_seqlens_q, not both")
+        query_map = cu_seqlens_q
     props = torch.cuda.get_device_properties(output.device)
     if max_partitions > props.multi_processor_count:
         raise ImportError(
@@ -326,7 +335,7 @@ def launch_pa_decode_ps_reduce(
         # run of CTAs a XCD keeps a token's CTAs in one L2.
         num_xcds = get_num_xcds()
     num_xcds = num_xcds if num_xcds > 1 else 0
-    compiled = compile_pa_decode_ps_reduce(
+    launch = pa_decode_ps_reduce_launcher.lazy(
         architecture=arch,
         max_context_partition_num=partitions,
         head_size=head_size,
@@ -337,9 +346,11 @@ def launch_pa_decode_ps_reduce(
         ),
         use_sinks=sink_token is not None,
         query_group_size=query_group_size,
-        pairs=pairs,
+        pairs=bool(pairs),
         parallel_groups=groups,
         num_xcds=num_xcds,
+        query_map=query_map is not None,
+        **({"query_offsets": True} if cu_seqlens_q is not None else {}),
         **({"quant_dtype": "mxfp8", "store_output": store_output} if quant_mx else {}),
     )
     sink_ptr = (
@@ -348,7 +359,7 @@ def launch_pa_decode_ps_reduce(
         else ptr_arg(sink_token, torch_to_fx_dtype(sink_token.dtype))
     )
     _run_compiled(
-        compiled["launch"],
+        launch,
         ptr_arg(output, torch_to_fx_dtype(output.dtype)),
         ptr_arg(exp_sums, fx.Float32),
         ptr_arg(max_logits, fx.Float32),
@@ -369,6 +380,7 @@ def launch_pa_decode_ps_reduce(
         ptr_arg(reduce_info, fx.Int32),
         -(-(1 << 30) // rows),
         -(-(1 << 30) // (rows * kv_heads)),
+        *(() if query_map is None else (ptr_arg(query_map, fx.Int32),)),
         *(
             (ptr_arg(quantized_output, fx.Uint8), ptr_arg(output_scale, fx.Uint8))
             if quant_mx

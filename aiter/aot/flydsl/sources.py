@@ -18,6 +18,7 @@ cache.
 GEMM and MoE ones, whose calls the runtime warms up one by one), with the caches
 each fills: the first launch that finds no entry of one on disk runs that
 replay for the device (``aiter/aot/flydsl/aot_warm_up.py``).
+``MANUAL_REPLAY_MODULES`` are the replay modules only a user runs.
 
 A file or a variable that is missing here invalidates nothing. A prebuild and
 ``tests/test_flydsl_aot_launch.py`` raise for the omissions they can see: a
@@ -79,6 +80,13 @@ ENV_NOT_CODE = frozenset(
         "AITER_MXFP4_TUNE_SWIGLU_LIMIT",
         # A host-side argument audit of the GDN wrapper.
         "AITER_K5_OPT_CHECK",
+        # Route switches and tuning file of unified_attention_bf16.py: they
+        # pick the route, and tuned values reach kernels as factory arguments.
+        "AITER_UNIFIED_ATTN_FLYDSL",
+        "AITER_UNIFIED_ATTN_FLYDSL_SWA",
+        "AITER_UNIFIED_ATTN_FLYDSL_TUNING",
+        "AITER_UNIFIED_ATTN_FLYDSL_VARLEN",
+        "AITER_UNIFIED_ATTN_FLYDSL_VARLEN_OPTIMIZED",
         # MegaMoEV2.forward(shared_in=)'s dispatch: whether V4.1-Flash's shared
         # expert runs in the MegaMoE kernels; a shared_in variant is keyed by
         # its own factory arguments (v41_shared, its tile, shared_add).
@@ -150,6 +158,12 @@ _QKV_FRONT = (
 _GFX942_MOE_ENV = (
     "AITER_FLYDSL_MOE_BF16_RTA_SIMPLIFIED",
     "AITER_FLYDSL_MOE_BF16_RTE_SIMPLIFIED",
+)
+# The optimized varlen BF16 unified attention: its kernels take the geometry
+# constants (head dims, GQA, query block) of unified_attention_bf16.py.
+_UA_VARLEN = (
+    "kernels/utils.py",
+    "unified_attention_bf16.py",
 )
 
 # Cache name -> {"sources": (...), "env": (...)}; either may be left out.
@@ -450,6 +464,35 @@ AOT_CACHES = {
     "layernorm_add_smoothquant": {"sources": _LAYERNORM},
     # Attention, GDN, conv3d
     "pa_decode_plan": {},
+    "pa_decode_query_block_map": {},
+    "pa_decode_ps_reduce": {
+        "sources": (
+            "kernels/dpp_utils.py",
+            "kernels/utils.py",
+            "kernels/pa_decode/op_mxfp8.py",
+            "kernels/quant_utils.py",
+        ),
+    },
+    "pa_decode_pingpong": {
+        "sources": (
+            "kernels/pa_decode/op_lds.py",
+            "kernels/pa_decode/traits.py",
+            "kernels/utils.py",
+            "kernels/dpp_utils.py",
+            "kernels/mxfp4_gemm_common.py",
+            "kernels/act.py",
+            "kernels/layout_utils.py",
+        ),
+    },
+    "unified_attention_varlen_tile": {
+        "sources": _UA_VARLEN,
+    },
+    "unified_attention_varlen_plan": {
+        "sources": _UA_VARLEN,
+    },
+    "unified_attention_varlen_tail_reduce": {
+        "sources": _UA_VARLEN,
+    },
     "chunk_gated_delta_h": {
         "sources": (
             "kernels/gdr_prefill/chunk_gated_delta_h.py",
@@ -635,3 +678,9 @@ WARM_UP_MODULES = {
     },
     "unified_attention": {"caches": (), "jit": True, "archs": ("gfx950",)},
 }
+
+# The replay modules that neither a build nor a warm-up runs: only a user who
+# asks for them (``python -m aiter.aot.flydsl.<module>``). The gfx950 BF16
+# unified attention replays a grid of model-specific KV-cache shapes and CU
+# counts too large to build at a first launch.
+MANUAL_REPLAY_MODULES = ("unified_attention_bf16",)
