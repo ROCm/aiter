@@ -4161,6 +4161,7 @@ def _flash_attn_varlen_forward(
     out: torch.Tensor | None = None,
     zero_tensors: bool = False,
     sink_ptr: Tensor | None = None,
+    is_grad: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     _, nhead_q, hdim_q = q.shape
     batch_size = cu_seqlens_q.numel() - 1
@@ -4545,7 +4546,11 @@ def _flash_attn_varlen_forward(
             _validate("cu_seqlens_q_padded", cu_seqlens_q_padded)
         if cu_seqlens_k_padded is not None:
             _validate("cu_seqlens_k_padded", cu_seqlens_k_padded)
-        fallback = _gfx950_varlen_fwd if _FMHA_ARCH == "gfx950" else mha_varlen_fwd
+        fallback = (
+            _gfx950_varlen_fwd
+            if _FMHA_ARCH == "gfx950" and not is_grad
+            else mha_varlen_fwd
+        )
         if (
             fallback is _gfx950_varlen_fwd
             and type(q) is torch.Tensor
@@ -4937,13 +4942,14 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             pad_v = 8 - head_size_v_og % 8
             v = torch.nn.functional.pad(v, [0, pad_v])
             if (
-                _FMHA_ARCH == "gfx950"
+                not is_grad
+                and _FMHA_ARCH == "gfx950"
                 and q.dtype in (dtypes.bf16, dtypes.fp16, dtypes.fp8)
                 and out is not None
                 and out.size(-1) == head_size_v_og
             ):
-                # Use a padded destination for the kernel and saved backward
-                # tensor. Preserve untouched rows when Q is physically padded.
+                # Use a padded destination for the kernel.
+                # Preserve untouched rows when Q is physically padded.
                 original_out = out
                 out = (
                     torch.nn.functional.pad(out, [0, pad_v])
@@ -4979,6 +4985,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             block_table=block_table,
             out=out,
             sink_ptr=sink_ptr,
+            is_grad=is_grad,
         )
         if is_grad:
             assert return_lse
@@ -5244,7 +5251,7 @@ def flash_attn_varlen_func(
     On gfx950, BF16, FP16 and FP8 inference tries OPUS, mha_v4 THD and
     ASM v3 before FlyDSL. E4M3 inputs produce BF16 outputs. Use three FP32
     descales, each scalar or shaped (batch, nheads_k), or omit all three
-    for unit scales. Training on gfx950 uses Triton for both passes.
+    for unit scales. Training keeps the CK dispatch when ENABLE_CK is set.
     The gfx950 Triton fallback does not support paged KV, logit soft caps
     or sink tokens. Its default implementation also rejects a zero left window.
 
@@ -5394,14 +5401,15 @@ def flash_attn_varlen_func(
                 v_descale,
             )
 
-    gfx950_varlen = _FMHA_ARCH == "gfx950" and q.dtype in (
+    gfx950_inference = _FMHA_ARCH == "gfx950" and not is_grad
+    gfx950_varlen = gfx950_inference and q.dtype in (
         dtypes.bf16,
         dtypes.fp16,
         dtypes.fp8,
     )
     if gfx950_varlen:
         # All packed launchers read flat int32 arrays. Normalize once before
-        # dispatch so the backward sees the same offsets and THD keeps aliases.
+        # dispatch while preserving shared offsets for THD.
         if cu_seqlens_k is None:
             raise ValueError("cu_seqlens_k is required for gfx950 varlen attention")
         same_cu = cu_seqlens_q is cu_seqlens_k
@@ -5409,7 +5417,6 @@ def flash_attn_varlen_func(
         cu_seqlens_k = cu_seqlens_q if same_cu else cu_seqlens_k.contiguous()
         cu_seqlens_q_padded = maybe_contiguous(cu_seqlens_q_padded)
         cu_seqlens_k_padded = maybe_contiguous(cu_seqlens_k_padded)
-        # The backward reads the saved slopes with unit head stride.
         alibi_slopes = maybe_contiguous(alibi_slopes)
 
     # gfx950 always tries its specialized kernels before FlyDSL.
@@ -5450,9 +5457,8 @@ def flash_attn_varlen_func(
         if _flydsl_result is not None:
             return _flydsl_result
 
-    # gfx950 training needs Triton's paired forward and backward.
-    if _FMHA_ARCH == "gfx950":
-        use_triton = is_grad or not _FLYDSL_AVAILABLE or not gfx950_varlen
+    if gfx950_inference:
+        use_triton = not _FLYDSL_AVAILABLE or not gfx950_varlen
     else:
         use_triton = not ENABLE_CK
     if use_triton:
@@ -5464,7 +5470,7 @@ def flash_attn_varlen_func(
             flash_attn_varlen_func as flash_attn_varlen_func_triton,
         )
 
-        if _FMHA_ARCH == "gfx950":
+        if gfx950_inference:
             from .triton.attention.mha import _resolve_implementation
 
             _check_triton_varlen_options(logits_soft_cap, window_size)
@@ -5510,7 +5516,7 @@ def flash_attn_varlen_func(
                 q, k, v = (t.to(out_dtype) for t in (q, k, v))
             q, k, v = _align_triton_varlen_heads(q, k, v, dao_ai)
 
-        # Triton only reads logical offsets. Pack padded training inputs
+        # Triton only reads logical offsets. Pack padded inputs
         # and restore Q's physical layout on return.
         q_index = None
         if gfx950_varlen and cu_seqlens_q_padded is not None:
@@ -5539,10 +5545,10 @@ def flash_attn_varlen_func(
             return_lse=return_lse,
             return_attn_probs=return_attn_probs,
             block_table=block_table,
-            out=None if _FMHA_ARCH == "gfx950" else out,
+            out=None if gfx950_inference else out,
             sink=sink_ptr,
         )
-        if _FMHA_ARCH != "gfx950":
+        if not gfx950_inference:
             return result
         values = list(result) if isinstance(result, tuple) else [result]
         y = values[0]
@@ -5555,7 +5561,6 @@ def flash_attn_varlen_func(
             y = torch.where(valid[:, None, None], y, 0 if out is None else out)
         values[0] = y if out is None else out.copy_(y)
         if return_lse:
-            # Preserve the original layout saved for Triton's backward.
             lse = values[1] if dao_ai else values[1].transpose(0, 1)
             if q_index is not None:
                 lse = lse.index_select(1, q_index).masked_fill(

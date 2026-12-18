@@ -181,12 +181,10 @@ def run_ck(
         _, seqlen_q, _, d = q.shape
         _, seqlen_k, _, d = k.shape
         S_dmask = outputs[-1]
-        # Triton already returns signed scores in [batch, heads, q, k].
-        if S_dmask.ndim == 3:
-            S_dmask = ck_randval_to_dropout_mask(S_dmask, dropout_p)
-            S_dmask = pad_rearrange_dropout_mask_hts_to_bhss(
-                S_dmask, cu_seqlens_q, seqlen_q, seqlen_k
-            )
+        S_dmask = ck_randval_to_dropout_mask(S_dmask, dropout_p)
+        S_dmask = pad_rearrange_dropout_mask_hts_to_bhss(
+            S_dmask, cu_seqlens_q, seqlen_q, seqlen_k
+        )
         S_dmask_converted = convert_flash_attn_S_to_softmax(
             S_dmask,
             seqlen_q,
@@ -1428,28 +1426,25 @@ def test_flash_attn_varlen_func_thd_hd256(gqa_ratio, causal, kv_splits):
     ) = generate_qkv(q, k, v, padding_mask, padding_mask, qkvpacked=True)
     assert cu_seqlens_k is cu_seqlens_q
 
-    def forward():
-        return aiter.flash_attn_varlen_func(
-            q_unpad,
-            k_unpad,
-            v_unpad,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            max_seqlen_q,
-            max_seqlen_k,
-            causal=causal,
-            return_lse=True,
-        )
-
     saved_splits = os.environ.get(_THD_KV_SPLITS_ENV)
     if kv_splits is None:
         os.environ.pop(_THD_KV_SPLITS_ENV, None)
     else:
         os.environ[_THD_KV_SPLITS_ENV] = str(kv_splits)
     try:
-        with torch.no_grad():
-            forward()  # Warm up the THD and optional merge kernels before profiling.
-            (out_unpad, _), kernels = _launched_gpu_kernels(forward)
+        (out_unpad, _), kernels = _launched_gpu_kernels(
+            lambda: aiter.flash_attn_varlen_func(
+                q_unpad,
+                k_unpad,
+                v_unpad,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                max_seqlen_q,
+                max_seqlen_k,
+                causal=causal,
+                return_lse=True,
+            )
+        )
     finally:
         if saved_splits is None:
             os.environ.pop(_THD_KV_SPLITS_ENV, None)
@@ -1469,10 +1464,8 @@ def test_flash_attn_varlen_func_thd_hd256(gqa_ratio, causal, kv_splits):
 
     out = output_pad_fn(out_unpad)
     dout = torch.randn_like(out)
-    # THD is the inference path. Check training gradients on the same inputs.
-    train_out, _ = forward()
     dq_unpad, dk_unpad, dv_unpad = torch.autograd.grad(
-        output_pad_fn(train_out), (q_unpad, k_unpad, v_unpad), dout
+        out, (q_unpad, k_unpad, v_unpad), dout
     )
     dq, dk, dv = dq_pad_fn(dq_unpad), dk_pad_fn(dk_unpad), dk_pad_fn(dv_unpad)
 
