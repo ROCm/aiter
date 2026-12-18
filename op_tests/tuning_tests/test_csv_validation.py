@@ -318,17 +318,17 @@ class TestCSVValidation(unittest.TestCase):
                 self.assertTrue(os.path.exists(path), f"Missing: {f}")
 
     def test_fhmoe_untuned_tokens_are_serving_buckets(self):
-        # FhmoeTuner times a row at its raw token but publishes it under
-        # get_padded_M(token): below 32768 that is the next power of two.
+        # FhmoeTuner publishes under get_padded_M(token). Its first fixed
+        # lookup tier, 32768, is itself a valid HY4 bucket.
         path = os.path.join(CONFIGS_DIR, "untuned_fhmoe.csv")
         if not os.path.exists(path):
             self.skipTest("untuned_fhmoe.csv not found")
         tokens = pd.read_csv(path)["token"].astype(int)
-        bad = tokens[(tokens < 1) | (tokens >= 32768) | (tokens & (tokens - 1) != 0)]
+        bad = tokens[(tokens < 1) | (tokens > 32768) | (tokens & (tokens - 1) != 0)]
         self.assertEqual(
             len(bad),
             0,
-            f"untuned_fhmoe.csv tokens must be powers of two below 32768: {bad.tolist()}",
+            f"untuned_fhmoe.csv tokens must be powers of two up to 32768: {bad.tolist()}",
         )
 
     def test_all_csvs_parseable_with_consistent_columns(self):
