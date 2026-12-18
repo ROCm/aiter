@@ -114,6 +114,11 @@ class Stage2ScatterContext:
     # signature of ``flydsl_grouped_gemm_a8w4_masked``; it runs the fused
     # dispatch + GEMM1 stage-1 kernel instead. None keeps the default GEMM1.
     stage1_gemm1: object = None
+    # Prepared local FP8 shared FFNs: gate/up in S1F, down beside GEMM2.
+    shared_experts: object = None
+    # The swiglu_limit (0: unclamped) the fused shared gate/up applies
+    # (recipe.compute.shared_gate_up()); its activation follows the recipe.
+    shared_swiglu_limit: float = 0.0
 
     def __post_init__(self):
         if self.combine_quant_bits not in (0, 8, 4):

@@ -849,8 +849,8 @@ def test_engine_matches_legacy(h, monkeypatch, name):
         legacy_args = {
             **args,
             **side,
-            "recv_token_bound": template.recv_token_bound.get(bucket),
-            "next_recv_token_bound": template.recv_token_bound.get(bucket),
+            "recv_token_bound": template._recv_bound(bucket),
+            "next_recv_token_bound": template._recv_bound(bucket),
             "combine_wire": template._combine_wire(bucket),
             "post_gemm2_rms_eps": template.post_gemm2_rms_eps,
             **hint_values,
@@ -916,7 +916,11 @@ def test_engine_capture_warms_the_compact_plans(h, monkeypatch, bound):
         engine.capture()
     captured = sorted(engine.captured)
     if bound is None:
-        assert warmed == [(None, t) for t in range(1, max(captured) + 1)]
+        # Unbound buckets warm the busiest rank's bound: world x the largest count.
+        assert sorted(warmed) == sorted(
+            (template._recv_bound(b), None) for b in captured
+        )
+        assert all(b <= template.world_size * MAXT for b, _ in warmed)
     else:
         assert warmed == [(bound, None)] * len(captured)
 

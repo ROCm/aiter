@@ -184,6 +184,9 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     w_scale_32x32: bool = False,
     batch: int = 1,
     y_scale_out: Tensor | None = None,
+    gate_up: bool = False,
+    swiglu_limit: float = 0.0,
+    swiglu_oai: bool = False,
     m_run_cap: int = 32,
     c_vmem_store: bool = False,
     xcd_swizzle: int = 0,
@@ -208,10 +211,17 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     ``[M, batch, K]`` XQ / x_scale, ``[batch, N, K]`` WQ / w_scale and
     ``[M, batch, N]`` Out.
 
-    ``y_scale_out`` (compute mxfp8_32, split_k 1, no persistent tiles): the
+    ``y_scale_out`` (mxfp8_32, split_k 1, no persistent tiles): the
     epilogue quantizes C to group-32 MXFP8 instead of writing bf16. Out is then
     the e4m3 C and ``y_scale_out`` its row-major ``[M, Out.stride(0) // 32]``
-    e8m0 scale.
+    e8m0 scale. ``gate_up=True`` additionally fuses SiLU(gate) * up for
+    interleaved gate/up rows, producing ``[M, N//2]`` FP8 output. This needs
+    the generic non-batched kernel with tile_n divisible by 64. A positive
+    ``swiglu_limit`` upper-clamps gate and clamps up to [-limit, limit]
+    before SiLU; zero disables clamping. The limit is a compile-time constant.
+    ``swiglu_oai=True`` (needs a positive limit) swaps the SiLU for SwiGLU-OAI,
+    ``gate * sigmoid(1.702 * gate) * (up + 1)``, after the same clamp -- the
+    activation of MiniMax-M3.1 and gpt-oss.
 
     ``m_run_cap`` (compute kernels, kernelName ``_mr<n>``): the most M tiles
     one launch-grid row spans; 32 by default.
@@ -229,6 +239,20 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     """
     compute_bound = is_compute_wmma_kernel_name(kernel_name)
     fuse_quant = y_scale_out is not None
+    gate_up = bool(gate_up)
+    swiglu_limit = float(swiglu_limit)
+    swiglu_oai = bool(swiglu_oai)
+    if not swiglu_limit >= 0 or (swiglu_limit > 0 and not gate_up):
+        raise ValueError(
+            "swiglu_limit must be nonnegative and needs gate_up when positive"
+        )
+    if swiglu_oai and not (gate_up and swiglu_limit > 0):
+        raise ValueError("swiglu_oai needs gate_up and a positive swiglu_limit")
+    if gate_up and (not fuse_quant or compute_bound or batch != 1 or tile_n % 64):
+        raise ValueError(
+            "gate_up needs y_scale_out, a generic non-batched kernel, "
+            "and tile_n divisible by 64"
+        )
     # Constexpr launch arguments: the AOT cache compares them by value, where
     # False and 0 differ.
     a_preshuffle = bool(a_preshuffle)
@@ -307,7 +331,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             "with split_k=1 and row-major A and A scale"
         )
     if fuse_quant and not (
-        compute_bound
+        (compute_bound or gate_up)
         and mx32
         and int(split_k) == 1
         and int(persistent_n_tiles) == 1
@@ -315,7 +339,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
         and not a_scale_preshuffled
     ):
         raise RuntimeError(
-            "[FlyDSL gfx1250 mxfp8] y_scale_out needs a compute mxfp8_32 kernel "
+            "[FlyDSL gfx1250 mxfp8] y_scale_out needs a compute or gate_up mxfp8_32 kernel "
             "with split_k=1, no persistent tiles and row-major A and A scale"
         )
 
@@ -330,14 +354,15 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     a_rows, K = XQ.shape
     M = Out.shape[0] if a_preshuffle else a_rows
     N = WQ.shape[0]
-    if Out.shape != (M, N) or Out.device != XQ.device:
+    out_n = N // 2 if gate_up else N
+    if Out.shape != (M, out_n) or Out.device != XQ.device:
         raise ValueError(
-            f"[FlyDSL gfx1250 mxfp8] expected Out ({M}, {N}) on {XQ.device}, "
+            f"[FlyDSL gfx1250 mxfp8] expected Out ({M}, {out_n}) on {XQ.device}, "
             f"got {tuple(Out.shape)} on {Out.device}"
         )
     # A one-row view may have an arbitrary unused row stride.
     ldc = N if M == batch == 1 and not fuse_quant else Out.stride(0)
-    if Out.stride(1) != 1 or not N <= ldc < 1 << 31:
+    if Out.stride(1) != 1 or not out_n <= ldc < 1 << 31:
         raise ValueError(
             f"[FlyDSL gfx1250 mxfp8] Out needs non-overlapping contiguous rows "
             f"and an int32 row stride, got strides={Out.stride()}"
@@ -391,6 +416,22 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
         )
 
     out_dtype = "bf16" if fuse_quant else _OUT_DTYPE_NAME.get(Out.dtype)
+    if gate_up and (
+        not XQ.is_cuda
+        or XQ.dtype != torch.float8_e4m3fn
+        or WQ.dtype != torch.float8_e4m3fn
+        or XQ.stride(1) != 1
+        or not WQ.is_contiguous()
+        or Out.shape != (M, N // 2)
+        or Out.dtype != torch.float8_e4m3fn
+        or not Out.is_contiguous()
+        or y_scale_out.shape != (M, N // 64)
+        or any(t.device != XQ.device for t in (WQ, x_scale, w_scale, Out, y_scale_out))
+    ):
+        raise ValueError(
+            "gate_up needs FP8 A with unit column stride, contiguous FP8 B "
+            "and Out[M,N//2], and scales[M,N//64] on the input GPU"
+        )
     if fuse_quant and (
         Out.element_size() != 1
         or ldc % 32
@@ -631,6 +672,11 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             a_preshuffle,
             a_scale_preshuffled,
             w_scale_32x32,
+            False,  # k_tail
+            fuse_quant,
+            gate_up,
+            swiglu_limit,
+            swiglu_oai,
         )
         _run_compiled(
             gemm_a8w8_launcher.lazy(),
@@ -644,8 +690,12 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             a_scale_preshuffled,
             w_scale_32x32,  # b_scale_32x32
             False,  # k_tail
-            _ptr_arg(Out),  # arg_scale_out
-            specialization_key=specialization,
+            _ptr_arg(y_scale_out) if fuse_quant else _ptr_arg(Out),
+            fuse_quant,
+            gate_up,
+            swiglu_limit,
+            swiglu_oai,
+            specialization_key=specialization + (XQ.device,),
         )
     if partials is not None and not fused:
         dense = ldc == N
@@ -862,6 +912,9 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
     w_scale_32x32: bool = False,
     batch: int = 1,
     y_scale_out: Tensor | None = None,
+    gate_up: bool = False,
+    swiglu_limit: float = 0.0,
+    swiglu_oai: bool = False,
 ) -> Tensor:
     """Decode a tuned mxfp8_32 kernelName and run it.
 
@@ -869,7 +922,8 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
     ``a_scale_preshuffled=True`` and an ``_aspre`` kernelName suffix.
     w_scale is 32x4 shuffled, or row-major 32x32 blocks with
     ``w_scale_32x32``; WQ is 16x16 preshuffled. ``batch`` and
-    ``y_scale_out``: see ``_run_mxfp8_bpreshuffle_gemm_a8_gfx1250``.
+    ``y_scale_out``, ``gate_up``, ``swiglu_limit`` and ``swiglu_oai``: see
+    ``_run_mxfp8_bpreshuffle_gemm_a8_gfx1250``.
     """
     cfg = dict(_resolved_wmma_config(kernel_name, Out.shape[0], True, True))
     if cfg["a_preshuffle"]:
@@ -905,4 +959,7 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
         w_scale_32x32=w_scale_32x32,
         batch=batch,
         y_scale_out=y_scale_out,
+        gate_up=gate_up,
+        swiglu_limit=swiglu_limit,
+        swiglu_oai=swiglu_oai,
     )

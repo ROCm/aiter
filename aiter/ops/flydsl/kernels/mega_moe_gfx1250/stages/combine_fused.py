@@ -142,65 +142,49 @@ class _FusedScatterCombine:
         self._cross_device_flag = torch.ones(
             1, dtype=torch.int64, device=res.total_recv.device
         )
-        # Keep the cross-device barrier in its own 1-block kernel so the reduce
-        # grid is unconstrained. Both wires stage through LDS, so the block is
-        # sized to the lane tile (T*C*256/16 lanes) -- which differs per wire,
-        # hence one build per width rather than one shared spec.
-        # Keyed (bits, add_shared): the second variant also adds the shared
-        # expert's output in the same pass (see ``finish``).
         self._reduces = {}
-        # The bf16 wire has no scale plane to stage, so it skips LDS and reduces
-        # straight from global memory (see ``_make_combine_direct_reduce``).
-        for bits, (toks, chunks) in self._tiles.items():
-            lanes = toks * chunks * _COMBINE_CHUNK_ELEMS // 16
-            for add_shared in (False, True):
-                if bits == 0:
-                    self._reduces[bits, add_shared] = _make_combine_direct_reduce(
-                        experts_per_token=config.topk,
-                        hidden_dim=config.hidden_dim,
-                        slot_stride_nbytes=config.combine_slot_stride_for(bits),
-                        add_shared=add_shared,
-                    )
-                    continue
-                self._reduces[bits, add_shared] = _make_combine_fused_reduce(
-                    experts_per_token=config.topk,
-                    hidden_dim=config.hidden_dim,
-                    block_num=512,
-                    warp_num_per_block=lanes // _WAVE_SIZE,
-                    slot_stride_nbytes=config.combine_slot_stride_for(bits),
-                    quant_bits=bits,
-                    tokens_per_block=toks,
-                    chunks_per_iter=chunks,
-                    add_shared=add_shared,
-                )
         if self._post_norm:
             self._norm_slots = torch.empty(
                 (config.max_tokens_per_rank * config.topk, config.hidden_dim),
                 dtype=torch.bfloat16,
                 device=res.total_recv.device,
             )
-            toks, chunks = self._tiles[0]
-            lanes = toks * chunks * _COMBINE_CHUNK_ELEMS // 16
-            self._norm_reduces = {
-                add_shared: _make_combine_fused_reduce(
-                    experts_per_token=config.topk,
-                    hidden_dim=config.hidden_dim,
-                    block_num=512,
-                    warp_num_per_block=lanes // _WAVE_SIZE,
-                    slot_stride_nbytes=config.hidden_dim * 2,
-                    quant_bits=0,
-                    tokens_per_block=toks,
-                    chunks_per_iter=chunks,
-                    apply_route_weight=True,
-                    add_shared=add_shared,
-                )
-                for add_shared in (False, True)
-            }
         self._sync = _make_combine_fused_sync(
             rank=config.rank,
             npes=config.world_size,
             off_xdb_mem=res.arena.offset("cross_device_barrier"),
         )
+
+    def _reduce(self, bits: int, shared_count: int, *, post_norm: bool = False):
+        """Cache a reducer per wire and number of local shared experts."""
+        key = (bits, shared_count, post_norm)
+        if key not in self._reduces:
+            config = self.config
+            common = {
+                "experts_per_token": config.topk,
+                "hidden_dim": config.hidden_dim,
+                "slot_stride_nbytes": (
+                    config.hidden_dim * 2
+                    if post_norm
+                    else config.combine_slot_stride_for(bits)
+                ),
+                "add_shared": shared_count,
+            }
+            if bits == 0 and not post_norm:
+                self._reduces[key] = _make_combine_direct_reduce(**common)
+            else:
+                toks, chunks = self._tiles[bits]
+                lanes = toks * chunks * _COMBINE_CHUNK_ELEMS // 16
+                self._reduces[key] = _make_combine_fused_reduce(
+                    **common,
+                    block_num=512,
+                    warp_num_per_block=lanes // _WAVE_SIZE,
+                    quant_bits=bits,
+                    tokens_per_block=toks,
+                    chunks_per_iter=chunks,
+                    apply_route_weight=post_norm,
+                )
+        return self._reduces[key]
 
     def prepare(self, batch: _DispatchBatch, quant_bits: int) -> _ComputeTarget:
         config, arena = self.config, self.res.arena
@@ -233,11 +217,13 @@ class _FusedScatterCombine:
 
         ``shared_add``: a bf16 ``[>= token_count, hidden]`` tensor added to each
         token's sum in the reduce itself, bit-identical to adding it afterwards.
+        A contiguous [E, token_count, hidden] (E >= 1) stack adds each expert in order.
 
         ``post_norm``: ``(weight, eps, topk_weights)``. Required when the recipe
         enables ``post_expert_norm``.
         """
         res = self.res
+        shared_count = 0
         if (post_norm is not None) != self._post_norm:
             raise ValueError(
                 "post_norm must be given exactly when the recipe enables "
@@ -245,16 +231,23 @@ class _FusedScatterCombine:
             )
         if shared_add is not None:
             count = routing.token_count
+            shared_count = shared_add.shape[0] if shared_add.dim() == 3 else 1
+            valid_shape = (shared_add.dim() == 2 and shared_add.shape[0] >= count) or (
+                shared_add.dim() == 3
+                and shared_count >= 1
+                and shared_add.shape[1] == count
+            )
             if (
                 shared_add.dtype != torch.bfloat16
                 or not shared_add.is_contiguous()
-                or shared_add.dim() != 2
-                or shared_add.shape[1] != self.config.hidden_dim
-                or shared_add.shape[0] < count
+                or not valid_shape
+                or shared_add.shape[-1] != self.config.hidden_dim
+                or shared_add.device != res.combine_output.device
             ):
                 raise ValueError(
                     f"shared_add must be a contiguous bf16 [>={count}, "
-                    f"{self.config.hidden_dim}] tensor, got "
+                    f"{self.config.hidden_dim}] or [E >= 1, {count}, "
+                    f"{self.config.hidden_dim}] on the combine device, got "
                     f"{tuple(shared_add.shape)} {shared_add.dtype}"
                 )
         stream = fx.Stream(torch.cuda.current_stream())
@@ -271,7 +264,7 @@ class _FusedScatterCombine:
         if post_norm is not None:
             self._normalize_slots(routing.token_count, quant_bits, post_norm)
             _run_compiled(
-                self._norm_reduces[shared_add is not None],
+                self._reduce(0, shared_count, post_norm=True),
                 self._norm_slots.data_ptr(),
                 res.combine_output.data_ptr(),
                 post_norm[2].data_ptr(),
@@ -282,7 +275,7 @@ class _FusedScatterCombine:
             return res.output(routing.token_count)
         if quant_bits == 0:
             _run_compiled(
-                self._reduces[0, shared_add is not None],
+                self._reduce(0, shared_count),
                 res.arena.local_ptr("comb_inp"),
                 res.combine_output.data_ptr(),
                 routing.token_count,
@@ -294,7 +287,7 @@ class _FusedScatterCombine:
             )
         else:
             _run_compiled(
-                self._reduces[quant_bits, shared_add is not None],
+                self._reduce(quant_bits, shared_count),
                 res.arena.local_ptr("comb_inp"),
                 res.combine_output.data_ptr(),
                 0,  # GEMM2 already applied the route weights
