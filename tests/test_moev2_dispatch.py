@@ -5633,7 +5633,8 @@ def _fhmoe_segments():
     )
 
 
-_HY4 = ((6144, 256, 257, 9), dtypes.fp8)
+# _fhmoe_key models gfx950 even when pytest collects the module on gfx942.
+_HY4 = ((6144, 256, 257, 9), torch.float8_e4m3fn)
 _DSV4 = ((7168, 384, 385, 7), dtypes.fp4x2)
 
 
