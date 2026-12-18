@@ -453,6 +453,7 @@ def _moe_sorting_impl(
     accumulate=True,
     output_aux=False,
     output=None,
+    shared_expert_ids: torch.Tensor | None = None,
 ):
     device = topk_ids.device
     M, topk = topk_ids.shape
@@ -554,6 +555,7 @@ def _moe_sorting_impl(
             local_topk_ids,
             aux_m_indices,
             aux_reverse_sorted,
+            shared_expert_ids,
         )
     else:
         aiter.moe_sorting_fwd(
@@ -700,6 +702,16 @@ def _flydsl_moe_sorting_onewg(topk_ids, topk_weights, num_experts, block_size):
     return sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids
 
 
+def _materialize_shared_ids(
+    topk_ids: torch.Tensor, shared_expert_ids: torch.Tensor
+) -> torch.Tensor:
+    if not 0 < shared_expert_ids.size(1) <= topk_ids.size(1):
+        raise ValueError("expected shared columns within topk")
+    return torch.cat(
+        (topk_ids[:, : -shared_expert_ids.size(1)], shared_expert_ids), dim=1
+    )
+
+
 def moe_sorting(
     topk_ids,
     topk_weights,
@@ -717,8 +729,15 @@ def moe_sorting(
     output=None,
     unordered=False,
     impl=None,
+    shared_expert_ids: torch.Tensor | None = None,
 ):
     """Sort ``topk_ids`` into the padded per-expert layout the MoE GEMMs consume.
+
+    ``shared_expert_ids`` replaces the last S slots of gathered ids with this
+    rank's int32 [M, S] view. These slots correspond in order to the final S
+    experts, including the last (masked) sentinel. Both inputs use only routed
+    ids in the prefix and either the slot's expert or the sentinel in the tail.
+    Weights always come from the gathered tensor. Opus reads the view in place.
 
     ``impl``: called in place of this module's ``_moe_sorting_impl`` (None: that one).
 
@@ -727,6 +746,17 @@ def moe_sorting(
     run (callers must give every (token, slot) pair its own output row), and every id must be in ``[0, E)``.
     """
     asm_mode = AsmMoeMode(flat)
+    if shared_expert_ids is not None:
+        if expert_mask is None:
+            raise ValueError("shared_expert_ids requires an EP expert mask")
+        if (
+            _USE_CK_MOE_SORTING
+            or _USE_FLYDSL_MOE_SORTING
+            or not asm_mode.requires_host_sort
+            or impl is not None
+        ):
+            topk_ids = _materialize_shared_ids(topk_ids, shared_expert_ids)
+            shared_expert_ids = None
     if (
         unordered
         and not accumulate
@@ -795,6 +825,11 @@ def moe_sorting(
             accumulate=accumulate,
             output_aux=output_aux,
             output=output,
+            **(
+                {"shared_expert_ids": shared_expert_ids}
+                if shared_expert_ids is not None
+                else {}
+            ),
         )
     except Exception as e:
         logger.error(f"Error in moe_sorting: {e}")

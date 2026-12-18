@@ -36,6 +36,7 @@ def moe_sorting_opus_fwd(
     local_topk_ids: torch.Tensor | None = None,
     m_indices: torch.Tensor | None = None,
     reverse_sorted: torch.Tensor | None = None,
+    shared_expert_ids: torch.Tensor | None = None,
 ) -> None: ...
 
 
