@@ -35,6 +35,9 @@ SEARCH_SPACE = {
     "num_ctas": [1, 2, 4, 8, 16],
     "CTAS_M": [1, 2, 4],
     "CTAS_N": [1, 2, 4],
+    # gfx1250 gluon batched_gemm_a16w16 compute_bound: one TDM store per CTA tile, batch on grid axis 0
+    "FUSED_STORE": [False, True],
+    "BATCH_FIRST": [True, False],
     "LOOP_UNROLL_FACTOR": [1, 2],
     "B_SCALE_TDM": [True, False],
     "kpack": [1, 2],
