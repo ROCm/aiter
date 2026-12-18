@@ -49,11 +49,11 @@
     },
     "M_LEQ_128": {
         "BLOCK_M": 64,
-        "BLOCK_N": 32,
-        "BLOCK_K": 512,
-        "NUM_BUFFERS": 3,
-        "num_warps": 4,
-        "kernel_type": "bandwidth_bound"
+        "BLOCK_N": 64,
+        "BLOCK_K": 128,
+        "NUM_KSPLIT": 8,
+        "M_PEERS": 2,
+        "kernel_type": "cluster_splitk"
     },
     "M_LEQ_256": {
         "BLOCK_M": 64,
