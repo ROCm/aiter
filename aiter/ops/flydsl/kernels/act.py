@@ -80,6 +80,23 @@ def tanh_via_sigmoid_f32(x):
     return two * sigmoid_f32(two * x) - fx.Float32(1.0)
 
 
+# 2*sqrt(2/pi) and 2*sqrt(2/pi)*0.044715: the tanh argument doubled, so the
+# identity 0.5*x*(1 + tanh(u)) == x*sigmoid(2u) folds the 2 into the constants.
+GELU_TANH_C1 = 1.5957691216057308
+GELU_TANH_C3 = 0.07135481627464154
+
+
+def gelu_tanh_batch(xs):
+    """Tanh-approximate GELU as x*sigmoid(2u), one exp2 and one rcp per lane."""
+    c1, c3 = fx.Float32(GELU_TANH_C1), fx.Float32(GELU_TANH_C3)
+    sig = sigmoid_batch([x * (c1 + c3 * x * x) for x in xs])
+    return [xs[i] * sig[i] for i in range(len(xs))]
+
+
+def gelu_tanh_f32(x):
+    return gelu_tanh_batch([x])[0]
+
+
 def situ_mul(g, u, beta, beta_rcp, lbeta, lbeta_rcp, *, tanh=tanh_f32):
     gate = beta * tanh(g * beta_rcp) * sigmoid_f32(g)
     up = lbeta * tanh(u * lbeta_rcp)
