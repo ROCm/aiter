@@ -2320,6 +2320,19 @@ struct Fp8QkSource64 : PackedDecodeSource64<true, KvLayout>
             const int offset = DirectK ? direct_offset(j) : row * RawPitch + d;
             auto bits = PrefetchV ? raw[int(j)]
                                   : *reinterpret_cast<OPUS_LDS_ADDR const Raw*>(bytes + offset);
+            if constexpr(EarlyV)
+            {
+                // Reverse the two eight-value groups before conversion. Both use
+                // the same scale. The LDS destination order stays unchanged.
+                const auto x = __builtin_bit_cast(opus::vector_t<uint64_t, 2>, bits);
+                auto y = x;
+                if(lane & 4)
+                {
+                    y[0] = x[1];
+                    y[1] = x[0];
+                }
+                bits = __builtin_bit_cast(Raw, y);
+            }
             float scale;
             if constexpr(CacheScales)
                 scale =
@@ -2342,11 +2355,12 @@ struct Fp8QkSource64 : PackedDecodeSource64<true, KvLayout>
             const auto hi = opus::slice(values, opus::number<8>{}, opus::number<16>{});
             // The two lane groups write opposite halves first to reduce LDS bank
             // overlap. Both stores retain exactly the original BF16 V layout.
-            const bool flip = (lane & 4) != 0;
+            const bool flip           = (lane & 4) != 0;
+            const bool swap_converted = !EarlyV && flip;
             *reinterpret_cast<OPUS_LDS_ADDR opus::vector_t<bf16_t, 8>*>(dst + (flip ? 8 : 0)) =
-                flip ? hi : lo;
+                swap_converted ? hi : lo;
             *reinterpret_cast<OPUS_LDS_ADDR opus::vector_t<bf16_t, 8>*>(dst + (flip ? 0 : 8)) =
-                flip ? lo : hi;
+                swap_converted ? lo : hi;
         });
     }
 };
@@ -2639,7 +2653,7 @@ __device__ void fp8_qk_decode_accum64(const Source& source,
     // builtin moved 128 O accumulators to/from AGPRs on each iteration with
     // ROCm 7.2.4.
     // Operand order matches mfma_adaptor_swap_ab: V is A and P is B.
-    auto pv_vgpr = [](const auto& p, const auto& v, auto o) {
+    auto pv_vgpr = [](const auto& p, const auto& v, auto o, auto... refill) {
         static_assert(sizeof(p) == 16 && sizeof(v) == 32 && sizeof(o) == 32);
         auto pw = __builtin_bit_cast(vector_t<uint32_t, 4>, p);
         static_for<2>([&](auto n) {
@@ -2648,6 +2662,7 @@ __device__ void fp8_qk_decode_accum64(const Source& source,
             auto acc = slice(o, number<int(n) * 4>{}, number<int(n) * 4 + 4>{});
             asm volatile("v_mfma_f32_16x16x32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(vw), "v"(pw));
             set_slice(o, acc, number<int(n) * 4>{}, number<int(n) * 4 + 4>{});
+            (refill(n), ...);
         });
         return o;
     };
@@ -2656,8 +2671,32 @@ __device__ void fp8_qk_decode_accum64(const Source& source,
     auto compute_pv = [&](const auto& p, auto& v, auto& o, int kv_tile_idx) {
         static_for<T::NUM_D_SLICES - 3>([&](auto i) {
             constexpr int idx = int(i), slot = idx % 3;
-            o[idx]  = pv_vgpr(p, v[slot], o[idx]);
-            v[slot] = tr_load<T::VEC_TR_V>(s_kv, u_rv + skv_slice(number<idx + 3>{}));
+            constexpr auto next = skv_slice(number<idx + 3>{});
+            if constexpr(EarlyV)
+            {
+                // Each MFMA consumes half of the slice. Refill that half while the
+                // other MFMA is still pending. Keep four DS reads per slice so the
+                // existing three-slot wait counts and drain remain valid.
+                static_assert(T::v_ds_read_insts == 4 && T::VEC_TR_V == 4);
+                const int base = layout_to_offsets<T::VEC_TR_V>(u_rv)[0] * sizeof(D_ATTN);
+                auto refill   = [&](auto half) {
+                    static_for<2>([&](auto j) {
+                        constexpr int n = int(half) * 2 + int(j);
+                        constexpr int offset =
+                            layout_imm_offsets_v<decltype(u_rv), T::VEC_TR_V>[n] + int(next);
+                        constexpr int bytes = offset * sizeof(D_ATTN);
+                        static_assert(bytes >= 0 && bytes <= 0xffff);
+                        auto data = s_kv.template _tr_load<T::VEC_TR_V, bytes>(base);
+                        set_slice(v[slot], data, number<n * 4>{}, number<n * 4 + 4>{});
+                    });
+                };
+                o[idx] = pv_vgpr(p, v[slot], o[idx], refill);
+            }
+            else
+            {
+                o[idx]  = pv_vgpr(p, v[slot], o[idx]);
+                v[slot] = tr_load<T::VEC_TR_V>(s_kv, u_rv + next);
+            }
             s_waitcnt_lgkmcnt(number<(3 - 1) * T::v_ds_read_insts>{});
             __builtin_amdgcn_sched_barrier(VALU_MASK);
         });
