@@ -14,7 +14,12 @@ from ..jit.core import (
     AITER_LOG_TUNED_CONFIG,
     compile_ops,
 )
-from ..jit.utils.chip_info import get_cu_num
+from ..jit.utils.chip_info import (
+    find_tuned_cu_row,
+    get_cu_num,
+    get_cu_num_device,
+    get_tuned_cu_nums,
+)
 from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
 from ..utility import dtypes
 
@@ -49,13 +54,24 @@ def compute_batched_gemm_SplitK(
     return splitK
 
 
-@functools.lru_cache(maxsize=1024)
 def get_CKBatchedGEMM_config(
     B: int,
     M: int,
     N: int,
     K: int,
+    device: int | None = None,
 ):
+    """Tuned row of the shape.
+
+    device is a torch device index and defaults to the current device.
+    """
+    # Without a device, the cache key has the tuned CU counts of the current one.
+    cu_nums = None if device is not None else get_tuned_cu_nums(get_cu_num())
+    return _ck_batched_gemm_config(B, M, N, K, device, cu_nums)
+
+
+@functools.lru_cache(maxsize=1024)
+def _ck_batched_gemm_config(B, M, N, K, device, cu_nums):
     if not hasattr(get_CKBatchedGEMM_config, "ck_batched_gemm_dict"):
         ck_batched_gemm_dict = pd.read_csv(
             AITER_CONFIGS.AITER_CONFIG_BF16_BATCHED_GEMM_FILE
@@ -81,13 +97,19 @@ def get_CKBatchedGEMM_config(
             )
             get_CKBatchedGEMM_config.has_gfx = False
     gfx = get_gfx()
-    cu_num = get_cu_num()
-    key = (
-        (gfx, cu_num, B, M, N, K)
-        if get_CKBatchedGEMM_config.has_gfx
-        else (cu_num, B, M, N, K)
-    )
-    config = get_CKBatchedGEMM_config.ck_batched_gemm_dict.get(key, None)
+    cu_num = get_cu_num() if device is None else get_cu_num_device(device)
+    tuned = get_CKBatchedGEMM_config.ck_batched_gemm_dict
+    if get_CKBatchedGEMM_config.has_gfx:
+        config = find_tuned_cu_row(
+            tuned,
+            lambda cu: (gfx, cu, B, M, N, K),
+            gfx,
+            cu_num,
+            AITER_CONFIGS.AITER_CONFIG_BF16_BATCHED_GEMM_FILE,
+            device,
+        )
+    else:
+        config = tuned.get((cu_num, B, M, N, K), None)
     if config is not None:
         if AITER_LOG_TUNED_CONFIG:
             logger.info(
@@ -102,6 +124,9 @@ def get_CKBatchedGEMM_config(
             f"shape is B:{B}, M:{M}, N:{N}, K:{K} dtype is bf16, not found tuned config in CKGEMM, will use default config!"
         )
     return config
+
+
+get_CKBatchedGEMM_config.cache_clear = _ck_batched_gemm_config.cache_clear
 
 
 def batched_gemm_bf16_CK(
@@ -126,7 +151,7 @@ def batched_gemm_bf16_CK(
         # runs to stay in its group's collectives. Answer before the tuned
         # lookup and the kernel launch below.
         return Y
-    ck_config = get_CKBatchedGEMM_config(b, m, n, k)
+    ck_config = get_CKBatchedGEMM_config(b, m, n, k, XQ.device.index)
     if splitK is None:
         if ck_config is not None:
             splitK = ck_config["splitK"]
