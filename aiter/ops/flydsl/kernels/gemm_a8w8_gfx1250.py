@@ -15,10 +15,12 @@ from flydsl.runtime.device import get_rocm_arch
 
 from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
+    INST_PREFETCH,
     flush_lds_store,
     get_flush_lds_size,
     make_lds_copy_ops,
     pipeline_fence,
+    prefetch_kernel_code,
     workgroup_barrier,
 )
 from aiter.ops.flydsl.kernels.gfx1250_cluster import compute_mcast_masks
@@ -271,6 +273,7 @@ def launch_gemm_a8w8(
             f"[FlyDSL gfx1250] k_pipe={k_pipe} needs the mxscale row path and "
             f"at most tile_k/128={K_WS} K steps"
         )
+    use_ipf = INST_PREFETCH and use_cluster
     scale_tag = "mx32" if mx32 else ("mx128" if mx128 else "ptpc")
     kernel_name = format_kernel_name(
         f"{'batched_' if batched else ''}gemm_a8w8_{scale_tag}"
@@ -286,6 +289,7 @@ def launch_gemm_a8w8(
         + ("_fsk" if cluster_splitk else "")
         + (f"_pd{k_pipe}" if k_pipe else "")
         + ("_bnt" if b_nt else "")
+        + ("_ipf" if use_ipf else "")
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
@@ -304,6 +308,8 @@ def launch_gemm_a8w8(
         arg_scale_out_k: fx.Pointer,
         arg_out_k: fx.Pointer,
     ):
+        if const_expr(use_ipf):
+            prefetch_kernel_code(num_waves)
         if const_expr(k_tail):
             # The ragged last tile needs no separate extent: every view spans
             # the whole K and boundary_check drops what lies past it.

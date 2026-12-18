@@ -62,6 +62,7 @@ _COMPUTE_PROFILES = (
     (192, 192, 128, 2, 2, 2),
     (128, 128, 128, 2, 2, 2),
     (256, 128, 128, 2, 2, 4),
+    (192, 128, 128, 2, 2, 3),
 )
 # (4,1)/(2,1): let 256x256 serve N that are multiples of 256 but not of
 # 512/1024 (e.g. gemm-request N=1792), instead of falling back to 128x128.
