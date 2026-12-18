@@ -14,6 +14,7 @@
     "flydsl": {
         "head_dims": [
             64,
+            96,
             128
         ],
         "min_seq": 16,

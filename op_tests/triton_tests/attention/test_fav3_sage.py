@@ -1979,23 +1979,36 @@ def test_gfx1201_sage_wrapper_accuracy(monkeypatch):
 
 @pytest.mark.skipif(arch_info.get_arch() != "gfx1201", reason="gfx1201 only")
 @pytest.mark.parametrize(
-    "length, dim, causal", [(32, 64, True), (1000, 128, False), (256, 256, False)]
+    "length, dim, causal",
+    [
+        (32, 64, True),
+        (257, 96, True),
+        (1000, 96, False),
+        (1000, 128, False),
+        (256, 256, False),
+    ],
 )
 def test_gfx1201_sage_prequantized(monkeypatch, length, dim, causal):
     """Check existing scale blocks, including a head size outside FlyDSL's range."""
     pytest.importorskip("flydsl")
     q, k, v = _gfx1201_inputs(length, 8, 4, dim)
     config = get_sage_fwd_configs()
+    # sage_quant requires a power-of-two width. Zero columns leave the
+    # block maxima unchanged. Use the real head size for the softmax scale.
+    inputs = (q, k, v)
+    if dim == 96:
+        inputs = tuple(torch.nn.functional.pad(x, (0, 32)) for x in inputs)
     q8, qs, k8, ks, v8, vs = sage_quant(
-        q,
-        k,
-        v,
+        *inputs,
         torch.float8_e4m3fn,
         torch.finfo(torch.float8_e4m3fn).max,
+        sm_scale=dim**-0.5,
         BLKQ=config["BLOCK_M"],
         BLKK=config["BLOCK_N"],
         layout="bshd",
     )
+    if dim == 96:
+        q8, k8, v8, vs = (x[..., :dim].contiguous() for x in (q8, k8, v8, vs))
     ref = torch.nn.functional.scaled_dot_product_attention(
         *(t.transpose(1, 2).float() for t in (q, k, v)), is_causal=causal
     ).transpose(1, 2)
