@@ -267,7 +267,7 @@ def _minmax_group(value, group, lane, count, low, high, nan):
     for _, x, live in _slots(value, group, lane, count):
         low = _minnum(low, live.select(x, fx.Float32(float("inf"))))
         high = _maxnum(high, live.select(x, fx.Float32(float("-inf"))))
-        is_nan = x != x  # noqa: PLR0124 -- IEEE NaN predicate on GPU SSA.
+        is_nan = fx.isnan(x)
         nan = nan | (live & is_nan).select(fx.Int32(1), fx.Int32(0))
     return low, high, nan
 
