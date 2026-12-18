@@ -429,6 +429,18 @@ def _fp4_shape_unsupported(p) -> bool:
     )
 
 
+def _fp4_shape_rejection(p, name) -> RowRejection | None:
+    """A tuned CK row at a shape `_fp4_shape_unsupported` (its default params decline
+    it too)."""
+    if not _fp4_shape_unsupported(p):
+        return None
+    return RowRejection(
+        f"[fused_moe] discarding tuned config {name!r} for {p.log_keys()}: the CK "
+        "fp4 x fp4 instances on weights not preshuffled need model_dim and inter_dim "
+        "multiples of 256; using default heuristics"
+    )
+
+
 class CkGemm1(Stage1):
     name = "ck.gemm1"
     prefixes = (kernel_names.CK2STAGES,)
@@ -475,6 +487,9 @@ class CkGemm1(Stage1):
 
     def check_row(self, p, row, kernel_name1=""):
         name = str(row.get("kernelName1", "") or "")
+        rejection = _fp4_shape_rejection(p, name)
+        if rejection is not None:
+            return rejection
         reason = _silu_clamp_unsupported(p, name, int(row.get("ksplit", 0) or 0))
         if reason is None:
             return None
@@ -537,6 +552,9 @@ class CkGemm2(Stage2):
 
     def default_params(self, p):
         return None if _fp4_shape_unsupported(p) else Params(kernel="")
+
+    def check_row(self, p, row, kernel_name1=""):
+        return _fp4_shape_rejection(p, str(row.get("kernelName2", "") or ""))
 
     def build(self, p, params):
         return functools.partial(

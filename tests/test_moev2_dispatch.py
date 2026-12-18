@@ -3946,6 +3946,8 @@ def test_post_reduction_rows_discarded_for_other_layouts(monkeypatch):
 
 
 def test_mxfp4_flydsl_rows_discarded_on_weights_not_preshuffled(monkeypatch):
+    from aiter.moev2.segments.ck import CkGemm1, CkGemm2
+
     row = {
         "block_m": 32,
         "ksplit": 0,
@@ -3966,11 +3968,33 @@ def test_mxfp4_flydsl_rows_discarded_on_weights_not_preshuffled(monkeypatch):
     res = _a4w4_resolve(monkeypatch, p, row)
     assert res.metadata.stage1.keywords["kernelName"] == row["kernelName1"]
     assert not any("discarding" in m for _, m in res.logs)
-    # Off 256-multiple dims the CK fp4 instances cannot launch on such weights.
+    # Off 256-multiple dims the CK fp4 instances cannot launch on such weights,
+    # from a tuned CK row too.
     p = _a4w4_problem(token=16, shape=(3072, 384, 256, 8), is_shuffled=False)
     res = _a4w4_resolve(monkeypatch, p)
     assert res.plan is None
     assert "ck.gemm1, ck.gemm2: no default params" in res.declined
+    ck = "moe_ck2stages_gemm{}_256x32x128x128_1x4_MulABScale{}_v3_Nswizzle0_Quant3_"
+    ck_row = {
+        "block_m": 32,
+        "ksplit": 0,
+        "run_1stage": 0,
+        "kernelName1": ck.format(1, "") + "MulRoutedWeight0_silu_FP4X2_FP4X2_B16",
+        "kernelName2": ck.format(2, "ExpertWeight")
+        + "MulRoutedWeight1_FP4X2_FP4X2_B16",
+    }
+    res = _a4w4_resolve(monkeypatch, p, ck_row)
+    assert res.plan is None
+    assert "ck.gemm1, ck.gemm2: no default params" in res.declined
+    for segment, name in ((CkGemm1(), "kernelName1"), (CkGemm2(), "kernelName2")):
+        assert segment.check_row(p, ck_row).warning == (
+            f"[fused_moe] discarding tuned config {ck_row[name]!r} for "
+            f"{p.log_keys()}: the CK fp4 x fp4 instances on weights not preshuffled "
+            "need model_dim and inter_dim multiples of 256; using default heuristics"
+        )
+    p = _a4w4_problem(token=16, shape=(3072, 512, 256, 8), is_shuffled=False)
+    res = _a4w4_resolve(monkeypatch, p, ck_row)
+    assert res.metadata.stage1.keywords["kernelName"] == ck_row["kernelName1"]
 
 
 def test_situv2_asm_rows_discarded_on_preshuffled_weights(monkeypatch):
