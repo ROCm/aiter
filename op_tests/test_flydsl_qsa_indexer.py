@@ -723,6 +723,88 @@ def test_yarn_prefill_decode_verify(mode, axes, device):
     helpers.check_decode(source, out, q=q, expected=expected)
 
 
+_SHARED_CACHE_INPUTS = (
+    "qk",
+    "positions",
+    "state_slots",
+    "cos_sin_cache",
+    "axis_map",
+    "q_weight",
+    "k_weight",
+)
+CACHE_INPUT_ALIASES = tuple(
+    (mode, name)
+    for mode, extra in (
+        ("prefill", ("member_rows", "write_locs", "rope_matrix", "token_slot_table")),
+        (
+            "decode",
+            (
+                "group_locs",
+                "write_locs",
+                "page_table",
+                "lengths",
+                "logical_positions",
+                "seq_lens",
+            ),
+        ),
+        (
+            "verify",
+            (
+                "group_locs",
+                "write_locs",
+                "page_table",
+                "lengths",
+                "logical_positions",
+                "seq_lens",
+            ),
+        ),
+    )
+    for name in (*_SHARED_CACHE_INPUTS, *extra)
+)
+
+
+@pytest.mark.parametrize("mode,name", CACHE_INPUT_ALIASES)
+def test_cache_input_overlap_rejected_before_writes(mode, name, device, monkeypatch):
+    """Shared storage must be rejected before the first state-writing kernel."""
+    if mode == "prefill":
+        source = helpers.synthetic((4,), (4,), device)
+    elif mode == "decode":
+        source = helpers.decode_case((64,) * 4, device, context=64)
+    else:
+        source = helpers.decode_case((61,), device, window=4, context=64)
+    inputs = dict(source.inputs)
+    tensor = inputs[name]
+    offset = 0 if name == "qk" else 8
+    nbytes = (offset + tensor.numel()) * tensor.element_size()
+    slots = max(inputs["key_state"].shape[0], -(-nbytes // (128 * 2)))
+    key_state = torch.full((slots, 1, 128), -0.25, dtype=torch.bfloat16, device=device)
+    alias = key_state.view(tensor.dtype).view(-1)[offset : offset + tensor.numel()]
+    alias = alias.view(tensor.shape)
+    alias.copy_(tensor)
+    inputs["key_state"] = key_state
+    inputs["rope_state"] = torch.zeros((slots, 3), dtype=torch.int64, device=device)
+    inputs[name] = alias
+    if mode == "prefill" and name == "qk":
+        # Slot 9 starts at element 1152, exactly row 1's raw-K start in QK.
+        assert key_state.shape == (20, 1, 128)
+        inputs["state_slots"] = torch.arange(9, 13, dtype=torch.int64, device=device)
+    before = {key: inputs[key].clone() for key in helpers.STATE_NAMES}
+
+    class NoStateWrites:
+        def __getitem__(self, grid):
+            pytest.fail("Cache alias validation must finish before launching prep")
+
+    monkeypatch.setattr(prep, "_indexer_q_prep", NoStateWrites())
+    monkeypatch.setattr(prep, "_indexer_decode_prep", NoStateWrites())
+    with pytest.raises(ValueError, match="overlap"):
+        if mode == "prefill":
+            helpers.run_prefill(**inputs)
+        else:
+            helpers.run_decode(**inputs, verify=mode == "verify")
+    for key in helpers.STATE_NAMES:
+        assert torch.equal(inputs[key].view(torch.uint8), before[key].view(torch.uint8))
+
+
 def test_prefill_rejects_alias(device):
     source = helpers.synthetic((2177,), (1,), device)
     before = helpers.clone_state(source.state)
@@ -1146,6 +1228,9 @@ def main():
     args = parser.parse_args()
     device = helpers._gpu()
     test_prefill_write_plan_validation(device)
+    for mode, name in CACHE_INPUT_ALIASES:
+        with pytest.MonkeyPatch.context() as patch:
+            test_cache_input_overlap_rejected_before_writes(mode, name, device, patch)
     with pytest.MonkeyPatch.context() as patch:
         test_decode_short_warmup_then_long_capture(device, patch)
     for row_range in ((3, 100), (0, 0)):

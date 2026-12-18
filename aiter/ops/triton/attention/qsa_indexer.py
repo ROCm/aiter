@@ -142,9 +142,7 @@ def _check_shared(
         _check(q_out, "q_out", torch.bfloat16, (rows, 4, 128))
         outputs += (q_out,)
     _same_device(qk.device, (*inputs, *outputs))
-    _no_overlap(outputs, ())
-    if q_out is not None:
-        _no_overlap((q_out,), inputs)
+    _no_overlap(outputs, inputs)
 
 
 def qsa_indexer_prefill_prep(
@@ -200,8 +198,7 @@ def qsa_indexer_prefill_prep(
         tensors += (stats_out,)
     _same_device(qk.device, tensors)
     outputs = (key_state, rope_state, compressed) + (() if q_out is None else (q_out,))
-    if q_out is not None:
-        _no_overlap((q_out,), (member_rows, write_locs, rope_matrix))
+    _no_overlap(outputs, (member_rows, write_locs, rope_matrix))
     if stats_out is not None:
         _no_overlap(
             (stats_out,),
@@ -331,8 +328,7 @@ def qsa_indexer_decode_prep(
         tensors += (stats_out,)
     _same_device(qk.device, tensors)
     outputs = (key_state, rope_state, compressed) + (() if q_out is None else (q_out,))
-    if q_out is not None:
-        _no_overlap((q_out,), (group_locs, write_locs))
+    _no_overlap(outputs, (group_locs, write_locs))
     if stats_out is not None:
         _no_overlap(
             (stats_out,),

@@ -148,6 +148,7 @@ def qsa_prefill_indexer(
                 *(() if q_out is None else (q_out,)),
             ),
         )
+    _no_overlap((key_state, rope_state, compressed), metadata)
     if q_out is not None:
         _no_overlap((q_out,), metadata)
     with torch.cuda.device(qk.device):
@@ -269,6 +270,7 @@ def qsa_decode_indexer(
         )
         extra += (logits_out,)
     _same_device(qk.device, extra)
+    _no_overlap((key_state, rope_state, compressed), extra)
     if q_out is not None:
         _no_overlap((q_out,), extra)
     with torch.cuda.device(qk.device):
