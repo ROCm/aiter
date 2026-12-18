@@ -1212,12 +1212,14 @@ def rows_within(actual, expected, bound) -> bool:
 
 
 def row_miss(actual, expected) -> float:
-    """The largest fraction of one row of this rank's actual outside _rank_miss's
-    tolerances (rtol 0.1, atol 0.1 x expected's RMS)."""
-    e = expected.float()
+    """The largest fraction of one row of this rank's actual that checkAllclose finds
+    outside _rank_miss's tolerances (rtol 0.1, atol 0.1 x expected's RMS)."""
+    e = expected.float().reshape(-1, expected.shape[-1])
     atol = 0.1 * float(e.pow(2).mean().sqrt())
-    close = torch.isclose(e, actual.float(), rtol=0.1, atol=atol)
-    return float((~close).float().mean(dim=-1).max())
+    rows = zip(e, actual.float().reshape(-1, actual.shape[-1]))
+    return max(
+        float(checkAllclose(r, y, rtol=0.1, atol=atol, printLog=False)) for r, y in rows
+    )
 
 
 def _late_want(step, late, word, ok, limits) -> str:
