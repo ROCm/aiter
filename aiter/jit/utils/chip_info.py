@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+from typing import NamedTuple
 
 # The siblings below are imported as top-level modules, which only resolves once
 # this directory is on sys.path. aiter.jit.core adds it, but chip_info is also
@@ -403,6 +404,68 @@ def get_cu_num_device(device_index: int) -> int:
     )
     cu_num = int(os.getenv("CU_NUM", "0"))
     return min(cu_num, physical) if cu_num > 0 else physical
+
+
+class PartitionInfo(NamedTuple):
+    """Compute partition and CU counts of one GPU.
+
+    The partition fields are None when the driver does not report them.
+    """
+
+    gfx: str
+    cu_num: int
+    full_chip_cu_num: int | None
+    compute_partition: str | None
+    num_partitions: int | None
+
+
+_SYSFS_PCI_DEVICES = "/sys/bus/pci/devices"
+_PARTITION_COUNTS = {"SPX": 1, "DPX": 2, "TPX": 3, "QPX": 4}
+
+
+def get_partition_info(device: int | None = None) -> PartitionInfo:
+    """Compute partition and CU counts of a GPU, from torch and amdgpu sysfs.
+
+    device is a torch device index and defaults to the current device. cu_num
+    is get_cu_num_device(device), so CU_NUM can lower it. The mode is the
+    current_compute_partition of the PCI device, and each partition has an
+    equal share of the CUs of the chip. In CPX, each XCC is one partition.
+    When the driver does not report the mode (for example, on an SR-IOV VF
+    guest), AITER_FULL_CHIP_CU_NUM gives the CU count of the full chip.
+    """
+    import torch
+
+    if device is None:
+        device = torch.cuda.current_device()
+    props = torch.cuda.get_device_properties(device)
+    physical = torch_processor_count_to_cu(
+        props.gcnArchName, props.multi_processor_count
+    )
+    pci = os.path.join(
+        _SYSFS_PCI_DEVICES,
+        f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:"
+        f"{props.pci_device_id:02x}.0",
+    )
+    try:
+        with open(os.path.join(pci, "current_compute_partition")) as f:
+            mode = f.read().strip() or None
+    except OSError:
+        mode = None
+    if mode == "CPX":
+        num_partitions = len(glob.glob(os.path.join(pci, "ip_discovery/die/*/GC/*")))
+    else:
+        num_partitions = _PARTITION_COUNTS.get(mode)
+    if not num_partitions:
+        full_chip_cu_num = int(os.getenv("AITER_FULL_CHIP_CU_NUM", "0"))
+        if full_chip_cu_num >= physical and full_chip_cu_num % physical == 0:
+            num_partitions = full_chip_cu_num // physical
+    return PartitionInfo(
+        gfx=get_gfx_runtime_for_device(device),
+        cu_num=get_cu_num_device(device),
+        full_chip_cu_num=physical * num_partitions if num_partitions else None,
+        compute_partition=mode,
+        num_partitions=num_partitions or None,
+    )
 
 
 def get_build_targets() -> list[tuple[str, int]]:

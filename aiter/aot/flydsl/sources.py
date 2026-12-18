@@ -64,6 +64,7 @@ ENV_NOT_CODE = frozenset(
         "GPU_ARCHS",
         "AITER_GPU_ARCHS",
         "CU_NUM",
+        "AITER_FULL_CHIP_CU_NUM",
         "AITER_AOT_REPLAY",
         # chip_info.get_num_xcds' replay override, read through chip_info.py
         # (a common source). A kernel that sizes itself by the XCD count takes
