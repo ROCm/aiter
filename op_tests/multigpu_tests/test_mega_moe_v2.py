@@ -46,8 +46,10 @@ staged route once through forward(); no other call takes the staged route (--sui
     torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite routes --network v41_flash --check-time-acc
     torchrun --nproc-per-node 2 test_mega_moe_v2.py --suite routes --network v41_flash --check-time-acc
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network v41_flash --quant a4w4
-    # Kimi-K3 EP8 (112 experts a rank, top-16, SiTUv2):
+    # Kimi-K3 EP8 (112 experts a rank, top-16, SiTUv2), and with opt-in INT4 large-input combine wire:
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network kimi_k3_route --mtpr 16384
+    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network kimi_k3_route --mtpr 4096 \
+        --combine-wire int4 --check-time-acc --time-bs 1024,2048,4096
     # ... at MTPR 32768 (the large-input route at 32768 rows a rank), timed and checked against the staged route:
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network kimi_k3_route --quant a4w4 \
         --mtpr 32768 --check-time-acc --time-bs 16384,16385,32768
@@ -2381,6 +2383,16 @@ def _run_routes(args, rank, world, device):
             )
         if bad:
             ctx.failures.append("combine wire")
+    elif moe.combine_wire == "int4" and ctx.large_m:
+        large_quant = moe._large_m.launch_config(moe.mtpr).p2p_quant
+        ok_wire = large_quant == "int4_blockwise_1x16"
+        if rank == 0:
+            print(
+                f"[WIRE] large_m p2p_quant={large_quant} {'PASS' if ok_wire else 'FAIL'}",
+                flush=True,
+            )
+        if not ok_wire:
+            ctx.failures.append("combine wire")
     if args.redundant and not args.time_only:
         _routes_replicas(ctx, args)
     if _shared_in_applies(args):
@@ -2749,9 +2761,12 @@ def _ci_draft(ctx, args):
         for c in runtime._configs.values()
     }
     large = (
-        args.combine_wire == "fp8"
+        args.combine_wire in ("fp8", "int4")
         and args.quant == "a4w4"
         and args.max_tok_per_rank > 1024
+    )
+    expect_quant = (
+        "int4_blockwise_1x16" if args.combine_wire == "int4" else "fp8_blockwise_1x32"
     )
     large_quant = (
         moe._large_m.launch_config(max(CI_LARGE_ROWS)).p2p_quant if large else None
@@ -2762,7 +2777,7 @@ def _ci_draft(ctx, args):
         and staged_quant == {"none"}
         and not aligned
         and bool(ctx.large_m) == large
-        and (not large or large_quant == "fp8_blockwise_1x32")
+        and (not large or large_quant == expect_quant)
         and small_rows == {True},
         f"bf16_return layout={layout} staged_p2p_quant={sorted(staged_quant)} aligned_pair={aligned} "
         f"large_m={ctx.large_m} large_m_p2p_quant={large_quant} small_m_bf16_rows_always={sorted(small_rows)}",
@@ -2962,6 +2977,7 @@ def _run_sizes(args, rank, world, device):
                 # Pin the plan: the staged route unless --expect-large-m.
                 routed=args.expect_large_m,
                 small_m_mtprs=(),
+                combine_wire=args.combine_wire,
                 **{k: v for k, v in network.items() if k != "logical_experts"},
             )
         moe = shared_moe
@@ -3105,10 +3121,10 @@ def main():
     )
     routes.add_argument(
         "--combine-wire",
-        choices=("auto", "bf16", "fp8"),
+        choices=("auto", "bf16", "fp8", "int4"),
         default="auto",
         help="MegaMoEV2(combine_wire=...); bf16 also checks no built route sends a non-BF16 combine row; fp8 opts "
-        "the DSpark draft into its large-input route",
+        "the DSpark draft into its large-input route; int4 compresses large-input combine rows to ~0.57 B/elem INT4",
     )
     routes.add_argument("--alt-steps", type=int, default=600)
     routes.add_argument("--graph-layers", type=int, default=8)
@@ -3176,7 +3192,11 @@ def main():
             )
         args.seed = 7 if args.seed is None else args.seed
         if args.rtol is None:
-            args.rtol = 0.25 if args.quant == "a4w4" else 0.08
+            args.rtol = (
+                0.25
+                if args.quant == "a4w4"
+                else (0.12 if args.combine_wire == "int4" else 0.08)
+            )
         if args.max_tok_per_rank is None:
             args.max_tok_per_rank = 8192
         if args.large_m_state_slots is None:
@@ -3188,7 +3208,11 @@ def main():
             return
         args.seed = 11 if args.seed is None else args.seed
         if args.rtol is None:
-            args.rtol = 0.25 if args.quant == "a4w4" else 0.10
+            args.rtol = (
+                0.25
+                if args.quant == "a4w4"
+                else (0.12 if args.combine_wire == "int4" else 0.10)
+            )
         if args.max_tok_per_rank is None:
             args.max_tok_per_rank = 2048
         if args.large_m_state_slots is None:
@@ -3211,7 +3235,11 @@ def main():
         ):
             raise ValueError("fanout adversarial flags are mutually exclusive")
         if args.rtol is None:
-            args.rtol = 0.25 if args.quant == "a4w4" else 0.10
+            args.rtol = (
+                0.25
+                if args.quant == "a4w4"
+                else (0.12 if args.combine_wire == "int4" else 0.10)
+            )
         batch_sizes = [int(value) for value in args.bs_list.split(",")]
         if not batch_sizes or min(batch_sizes) <= 0:
             raise ValueError("--bs-list must contain positive integers")

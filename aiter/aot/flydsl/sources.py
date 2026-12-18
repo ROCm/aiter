@@ -533,6 +533,7 @@ AOT_CACHES = {
             "kernels/mega_moe/quant.py",
             "kernels/mega_moe/v41_shared_expert.py",
             "kernels/mega_moe/weights.py",
+            "kernels/mega_moe/wire_int4.py",
         ),
         "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR",),
     },
@@ -558,6 +559,7 @@ AOT_CACHES = {
             "kernels/mega_moe/quant.py",
             "kernels/mega_moe/v41_shared_expert.py",
             "kernels/mega_moe/weights.py",
+            "kernels/mega_moe/wire_int4.py",
         ),
         "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR",),
     },
@@ -570,6 +572,7 @@ AOT_CACHES = {
             "kernels/mxfp4_gemm_common.py",
             "kernels/mega_moe/gemm2.py",
             "kernels/mega_moe/gemm_util.py",
+            "kernels/mega_moe/wire_int4.py",
         ),
     },
     "mega_moe_stage2_aligned_pair": {
@@ -582,6 +585,7 @@ AOT_CACHES = {
             "kernels/mega_moe/gemm2.py",
             "kernels/mega_moe/gemm_util.py",
             "kernels/mega_moe/mega_moe_stage2.py",
+            "kernels/mega_moe/wire_int4.py",
         ),
     },
     "mega_moe_mx_quant": {
