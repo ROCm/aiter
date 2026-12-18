@@ -21,6 +21,7 @@ from torch import Tensor
 
 from aiter.aot.flydsl.aot_launch import aot_factory
 
+from .iod_gemm import PlacedWeight
 from .kernels.gemm_common_gfx1250 import compute_kernel_k_pair
 
 _run_compiled = None
@@ -160,7 +161,7 @@ def _can_store_c_vmem(
 
 def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     XQ: Tensor,
-    WQ: Tensor,
+    WQ: Tensor | PlacedWeight,
     x_scale: Tensor,
     w_scale: Tensor,
     Out: Tensor,
@@ -228,6 +229,38 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     row starts its persistent N strip at a different tile.
     """
     compute_bound = is_compute_wmma_kernel_name(kernel_name)
+    iod = ()
+    if isinstance(WQ, PlacedWeight):
+        n, k = WQ.shape
+        if (
+            scale_block != 32
+            or batch != 1
+            or w_scale_32x32
+            or a_preshuffle
+            or a_scale_preshuffled
+            or y_scale_out is not None
+            or (k == 16384 and tile_m == 256 and split_k != 1)
+            or tile_n not in (32, 64, 128, 256)
+            or 1024 % (tile_n * cluster_n)
+            or n % (tile_n * cluster_n * persistent_n_tiles)
+            or (
+                persistent_n_tiles > 1
+                and n % (2048 * persistent_n_tiles)
+                and not (
+                    n == 8192
+                    and persistent_n_tiles == 8
+                    and tile_n == 256
+                    and cluster_n == 2
+                    and not rotate_n
+                )
+            )
+            or WQ.storage.device != XQ.device
+        ):
+            raise ValueError("incompatible IOD launch")
+        iod = (n // (tile_n * cluster_n * persistent_n_tiles), WQ.phases, k)
+        if compute_bound:
+            iod += (cluster_m,)
+        WQ = WQ.storage[: n * k].view(n, k)
     fuse_quant = y_scale_out is not None
     # Constexpr launch arguments: the AOT cache compares them by value, where
     # False and 0 differ.
@@ -611,7 +644,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             w_scale_32x32,
             batch > 1,
         )
-        tail = (fuse_quant, m_run_cap, c_vmem_store, xcd_swizzle, rotate_n)
+        tail = (fuse_quant, m_run_cap, c_vmem_store, xcd_swizzle, rotate_n, *iod)
         _run_compiled(
             _gemm_a8w8_compute_bound_launcher.lazy(),
             *runtime_args,
@@ -645,7 +678,8 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             w_scale_32x32,  # b_scale_32x32
             False,  # k_tail
             _ptr_arg(Out),  # arg_scale_out
-            specialization_key=specialization,
+            *((False, *iod) if iod else ()),
+            specialization_key=specialization + iod,
         )
     if partials is not None and not fused:
         dense = ldc == N
@@ -853,7 +887,7 @@ def run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
 
 def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
     XQ: Tensor,
-    WQ: Tensor,
+    WQ: Tensor | PlacedWeight,
     x_scale: Tensor,
     w_scale: Tensor,
     Out: Tensor,
@@ -868,7 +902,8 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
     x_scale is row-major by default, or 32x4 shuffled with
     ``a_scale_preshuffled=True`` and an ``_aspre`` kernelName suffix.
     w_scale is 32x4 shuffled, or row-major 32x32 blocks with
-    ``w_scale_32x32``; WQ is 16x16 preshuffled. ``batch`` and
+    ``w_scale_32x32``; WQ is 16x16 preshuffled or a single-copy
+    ``iod_gemm.place`` weight with its ``iod_gemm.kernel_for`` name. ``batch`` and
     ``y_scale_out``: see ``_run_mxfp8_bpreshuffle_gemm_a8_gfx1250``.
     """
     cfg = dict(_resolved_wmma_config(kernel_name, Out.shape[0], True, True))
