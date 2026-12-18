@@ -141,7 +141,7 @@ def small_m_config_error(m: int, n: int, k: int, arch: str, config: dict) -> str
         return f"small-M policies compile an exact M in [1, {SMALL_M_MAX_M}]"
     if n <= 0 or k <= 0:
         return "N and K must be positive"
-    error = small_m_name_error(config, arch)
+    error = small_m_shape_error(m, n, k) or small_m_name_error(config, arch)
     if error is not None:
         return error
     if config["policy"] == SMALL_M_WAVE_POLICY:
@@ -159,9 +159,27 @@ def small_m_config_error(m: int, n: int, k: int, arch: str, config: dict) -> str
     return None
 
 
-# B is addressed with 32-bit element offsets (row * row stride + column): from 2**31 elements a load would wrap and
-# read the wrong row with no error.
-SMALL_M_MAX_B_ELEMENTS = 2**31
+# A, B and C are addressed with signed 32-bit element offsets (row * row stride + column): an operand whose last
+# element is 2**31 or more elements from its first would wrap and read or write the wrong row with no error.
+SMALL_M_MAX_ELEMENTS = 2**31
+# smbm forms its column coordinates as signed 32-bit values that run up to two tiles past N (a workgroup's first
+# column, then its last turn's), so N stays far enough below 2**31 that they cannot wrap.
+SMALL_M_MAX_N = 2**30
+
+
+def small_m_shape_error(
+    m: int, n: int, k: int, a_row_stride: int | None = None
+) -> str | None:
+    """Why the 32-bit offsets of the small-M kernels cannot address ``(M, N, K)``, or None.
+
+    ``a_row_stride`` is A's row stride in elements (K when A is packed)."""
+    a_span = (m - 1) * (k if a_row_stride is None else a_row_stride) + k
+    for what, elements in (("A", a_span), ("B", n * k), ("C", m * n)):
+        if elements >= SMALL_M_MAX_ELEMENTS:
+            return f"{what} spans {elements} elements; 32-bit offsets need fewer than 2**31"
+    if n > SMALL_M_MAX_N:
+        return f"N={n} is above 2**30, where the 32-bit column coordinates could wrap"
+    return None
 
 
 def small_m_layout_supported(
@@ -173,8 +191,8 @@ def small_m_layout_supported(
     """Whether the operands' layouts are ones the small-M kernels accept.
 
     A row-major with a unit column stride (any row stride of at least K), B and
-    ``out`` packed and B below ``SMALL_M_MAX_B_ELEMENTS``, bias contiguous and
-    of A's dtype. A tuned row is chosen
+    ``out`` packed, every operand within the 32-bit offsets
+    (``small_m_shape_error``), bias contiguous and of A's dtype. A tuned row is chosen
     from shape and dtype alone, so a caller uses this to fall back instead of
     raising on other layouts.
     """
@@ -183,7 +201,9 @@ def small_m_layout_supported(
     m, k = a.shape
     if a.stride(1) != 1 or (m > 1 and a.stride(0) < k):
         return False
-    if b.stride() != (k, 1) or b.numel() >= SMALL_M_MAX_B_ELEMENTS:
+    if b.stride() != (k, 1):
+        return False
+    if small_m_shape_error(m, b.shape[0], k, a.stride(0)) is not None:
         return False
     if bias is not None and (not bias.is_contiguous() or bias.dtype != a.dtype):
         return False
@@ -1023,11 +1043,9 @@ def _validate(a, b, c, bias) -> tuple[int, int, int]:
         bias.shape != (n,) or bias.dtype != a.dtype or bias.device != a.device
     ):
         raise ValueError(f"`bias` must be a ({n},) tensor of A's dtype and device")
-    if b.numel() >= SMALL_M_MAX_B_ELEMENTS:
-        raise ValueError(
-            f"small-M GEMM addresses B with 32-bit offsets: N x K = {n} x {k} "
-            f"must be below 2**31 elements"
-        )
+    error = small_m_shape_error(m, n, k, a.stride(0))
+    if error is not None:
+        raise ValueError(f"small-M GEMM cannot address M={m}, N={n}, K={k}: {error}")
     if not small_m_layout_supported(a, b, bias, c):
         raise ValueError(
             "small-M GEMM needs A row-major with a unit column stride and a row "

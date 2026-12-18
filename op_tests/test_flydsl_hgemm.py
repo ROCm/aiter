@@ -557,22 +557,40 @@ def check_small_m_rejects():
 
 
 def check_small_m_large_b():
-    """B is addressed with 32-bit element offsets: the wrapper raises from 2**31 elements, the dispatcher's layout check
-    falls back there and the catalog offers no small-M config; below it, the Kimi-K3 lm_head (N 163840, K 7168,
-    2.19 GiB, a byte offset above 2**31) runs and matches the reference."""
+    """A, B and C are addressed with 32-bit element offsets: from 2**31 elements of B the wrapper raises, the
+    dispatcher's layout check falls back and the catalog offers no small-M config; an A row slice reaching past
+    2**31 elements and a C of 2**31 elements or more are refused the same way, and so is N above 2**30 (smbm's column
+    coordinates). Below the limit the Kimi-K3 lm_head (N 163840, K 7168, 2.19 GiB, a byte offset above 2**31) runs
+    and matches the reference."""
     from aiter.ops.flydsl.gemm_a16w16_policy import get_flydsl_small_m_configs
     from aiter.ops.flydsl.kernels.gemm_a16w16_small_m import (
-        SMALL_M_MAX_B_ELEMENTS,
+        SMALL_M_MAX_ELEMENTS,
+        SMALL_M_MAX_N,
         small_m_layout_supported,
+        small_m_shape_error,
     )
 
+    limit = SMALL_M_MAX_ELEMENTS
+    # The limits on shapes alone (no memory needed): A's span with its row stride, C = M x N, and N.
+    assert small_m_shape_error(2, 512, 1024, limit - 1024) is not None, "A span 2**31"
+    assert small_m_shape_error(2, 512, 1024, limit - 1025) is None, "A span 2**31 - 1"
+    assert small_m_shape_error(3, limit // 3 + 1, 2) is not None, "C of 2**31 elements"
+    assert small_m_shape_error(1, SMALL_M_MAX_N + 1, 1) is not None, "N above 2**30"
+    assert small_m_shape_error(1, SMALL_M_MAX_N, 1) is None, "N = 2**30"
+    assert not get_flydsl_small_m_configs(3, limit // 3 + 1, 2)
+    # The layout check sees A's row stride: a row slice reaching past 2**31 elements falls back (meta tensors).
+    meta = torch.empty(limit, dtype=dtypes.bf16, device="meta")
+    w = torch.empty((512, 1024), dtype=dtypes.bf16, device="meta")
+    far = meta.as_strided((2, 1024), (limit - 1024, 1))
+    assert not small_m_layout_supported(
+        far, w
+    ), "an A reaching 2**31 elements must fall back"
+    assert small_m_layout_supported(meta.as_strided((2, 1024), (limit - 1025, 1)), w)
     m, _, _, name = _small_m_cases()[0]
     torch.manual_seed(SEED)
     k = 1024
     a = torch.empty((m, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
-    big = torch.empty(
-        (SMALL_M_MAX_B_ELEMENTS // k, k), dtype=dtypes.bf16, device="cuda"
-    )
+    big = torch.empty((limit // k, k), dtype=dtypes.bf16, device="cuda")
     assert not small_m_layout_supported(a, big), "a 2**31-element B must fall back"
     try:
         _small_m_call(name, a, big)
@@ -580,7 +598,7 @@ def check_small_m_large_b():
     except ValueError:
         pass
     del big
-    assert not get_flydsl_small_m_configs(1, SMALL_M_MAX_B_ELEMENTS // k, k)
+    assert not get_flydsl_small_m_configs(1, limit // k, k)
     n, k = 163840, 7168
     a = torch.empty((m, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
     w = torch.empty((n, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
@@ -595,7 +613,9 @@ def check_small_m_large_b():
     )
     assert err == 0, f"lm_head shape: {err:.2%} of elements outside tolerance"
     aiter.logger.info(
-        "small-M large B: 2**31 elements rejected; lm_head %d x %d runs", n, k
+        "small-M 32-bit limits: A, B, C and N past them rejected; lm_head %d x %d runs",
+        n,
+        k,
     )
 
 

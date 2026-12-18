@@ -29,11 +29,11 @@ from .kernels.gemm_a16w16_small_m import (
     SMALL_M_ARCHS,
     SMALL_M_BLOCK_MFMA_POLICY,
     SMALL_M_FIELDS,
-    SMALL_M_MAX_B_ELEMENTS,
     SMALL_M_MAX_M,
     SMALL_M_STAGES,
     SMALL_M_WAVE_POLICY,
     small_m_config_error,
+    small_m_shape_error,
 )
 
 __all__ = ["GemmConfigPruner", "get_flydsl_a16w16_configs"]
@@ -398,7 +398,7 @@ def get_flydsl_small_m_configs(m: int, n: int, k: int) -> list[dict]:
     if (
         not 1 <= m <= SMALL_M_MAX_M
         or arch not in SMALL_M_ARCHS
-        or n * k >= SMALL_M_MAX_B_ELEMENTS
+        or small_m_shape_error(m, n, k) is not None
     ):
         return []
     configs = []
