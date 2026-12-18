@@ -1617,12 +1617,15 @@ def test_mha_v4_sparse_skipping_lut_holds_as_tile_count_grows(recipe_name):
         ), f"{recipe_name}: all-zero output at {tiles} tiles"
 
 
-# Skipped explicitly: the gfx950 i8fp8 and mxfp8 dense objects are the #6841 rebuild while their
-# sparse objects predate it, and the two builds no longer agree bitwise (cosine 0.9999986 and
-# 0.9999999 at 2 tiles; the pre-rebuild dense objects still match exactly).
-# test_mha_v4_sparse_all_true_mask_matches_dense keeps comparing them by cosine. Drop this once the
-# sparse objects are rebuilt from the same source.
-_BITWISE_STALE_SPARSE = frozenset({"i8fp8", "mxfp8"} if get_gfx() == "gfx950" else ())
+# Skipped explicitly: these dense objects were rebuilt from a source their sparse objects do not
+# share, and the two builds no longer agree bitwise. On gfx950, i8fp8 and mxfp8 are the #6841
+# rebuild (cosine 0.9999986 and 0.9999999 at 2 tiles); on gfx942, i8fp8 is the #9603 rebuild
+# (cosine 0.9999967 at 2 tiles). The pre-rebuild dense objects still match exactly.
+# test_mha_v4_sparse_all_true_mask_matches_dense keeps comparing them by cosine. Drop an entry once
+# its sparse objects are rebuilt from the same source.
+_BITWISE_STALE_SPARSE = frozenset(
+    {"gfx950": ("i8fp8", "mxfp8"), "gfx942": ("i8fp8",)}.get(get_gfx(), ())
+)
 
 
 @parametrize(

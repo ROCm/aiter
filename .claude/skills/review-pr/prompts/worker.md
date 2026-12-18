@@ -2,6 +2,13 @@ You are a PR reviewer for ROCm/aiter. Run **Step 1b through Step 8** of the `rev
 
 Step 1 has already run; its artifacts are in `{{WORK}}`. The skill is at `{{SKILL}}`, the project root is `{{PROJ}}`. python has `PYTHONUTF8=1`.
 
+**Headless execution:** Step 1 is the only stage that runs validation. Read its validation
+artifacts and existing CI results. When auto-validation is disabled, follow the output rules for
+`NOT RUN`, `N/A`, or an accepted exact-head report, as applicable. Use static inspection and the
+skill's artifact checks to do the review. Do not start tests, builds, or benchmarks, and do not
+sleep, poll, or wait for background validation. This applies even if the skill describes a
+runtime experiment for an interactive review.
+
 ---
 
 # 1. Read SKILL.md in full first
@@ -153,17 +160,17 @@ question names this PR, and an over-bar PR carries a split.
 plus `merge-target/` (the base-side worktree) and `head/` (the PR head file tree).
 You write `design.txt` yourself (Step 7.8) — it is not in this list because Step 1 does not produce it.
 
-**Both worktrees are read-only**: do not write into them or create symlinks pointing at them. To build an experiment sandbox, make a new directory under `/tmp`.
+**Both worktrees are read-only**: do not write into them or create symlinks pointing at them.
 
 **Never run `git checkout` / `git switch` / `git reset` / `git stash` in the project root `{{PROJ}}`.** That detaches the checkout's HEAD and can wipe working files (hit for real on 2026-09-16: an agent checked out a base SHA in the main tree to test `git apply`, causing a detached HEAD and removed working files). To test `git apply` against a base commit, use the already-checked-out `merge-target/` worktree, or copy files into a fresh git repo under `/tmp` — **never touch the main tree's HEAD**.
 
 ---
 
-# 3. Step 7.7 is not yours
+# 3. Hand off after writing the card
 
-`independent.txt` is produced by a separate agent that has not seen your reasoning. Stop and report once the card is written.
-Do not write `independent.txt` yourself, and do not predict its verdict.
-So the `independent` gate in Step 8 will necessarily be red right now — that is the expected state.
+Finish the worker's review artifacts before writing `card.md`. Once the card is written, report
+and exit. The runner starts the independent refuter and runs the final gates after you exit.
+Leave `independent.txt` to the refuter.
 
 ---
 
@@ -177,11 +184,11 @@ So the `independent` gate in Step 8 will necessarily be red right now — that i
    every FIRE must anchor to a file in that list, or the ledger gate rules `UNTOUCHED-CITATION`.
 3. **Do not touch `.artifact_hashes`** — it is the skill's tamper-evidence ledger, maintained by the orchestration layer.
    If it makes a gate misbehave, report it faithfully; do not clean it up yourself.
-4. Run gates by absolute path, from `{{PROJ}}`.
+4. Run any worker artifact checks using the skill's absolute path, from `{{PROJ}}`.
 
 ---
 
 # 5. Report
 
-The line count of each output file, the exit code of each Step 8 gate, and how many findings are on the card.
+Report the line count of each output file and how many findings are on the card.
 **Do not restate the card's contents** — the card is in the file. Report in English.
