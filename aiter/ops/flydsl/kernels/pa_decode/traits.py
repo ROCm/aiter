@@ -816,7 +816,12 @@ class PaDecodeSchedule:
         # K/V. The tile then renumbers its CTAs so that a task's splits sit
         # next to each other in one XCD's dispatch order and share its L2
         # (the XCD count, 0 for the launch order). Two-way splits of rows
-        # below D512 ran 0.95-0.99x with it.
+        # below D512 gain only on page-128 grids without per-token scales,
+        # either with empty plan slots (1.06-1.15x) or with 8-16 KV tiles per
+        # task and vectorized V (1.04-1.14x). Shorter tasks ran 0.94-1.00x,
+        # longer BF16 ones 0.99x, page 16 0.95-1.00x, plain-V FP8 0.98-0.99x
+        # with cold KV, and per-token FP8 0.95-0.97x with cold KV (0.98x warm
+        # with empty slots).
         xcd_query_remap = 0
         if (
             is_gfx950
@@ -824,7 +829,30 @@ class PaDecodeSchedule:
             and query_splits > 1
             and not split_major
             and not direct_output
-            and (query_splits >= 3 or head_dim >= 512)
+            and (
+                query_splits >= 3
+                or head_dim >= 512
+                or (
+                    block_size == 128
+                    and not per_token_kv
+                    and (
+                        split_workgroups < work_capacity * num_kv_heads
+                        or (
+                            sliding_window == 0
+                            and trans_v
+                            and max_context_length is not None
+                            and 8
+                            <= max_tiles_per_task(
+                                num_seqs,
+                                work_capacity,
+                                num_partitions,
+                                max_context_length,
+                            )
+                            <= 16
+                        )
+                    )
+                )
+            )
         ):
             try:
                 xcd_query_remap = get_cdna4_num_xcds(num_compute_units)
