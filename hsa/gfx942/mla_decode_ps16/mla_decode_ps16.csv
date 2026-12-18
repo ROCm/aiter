@@ -1,0 +1,2 @@
+heads,qk_dim,v_dim,knl_name,co_name
+16,576,512,kmwk0,mla_decode_ps16.co
