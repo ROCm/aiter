@@ -14,7 +14,7 @@ from functools import lru_cache
 import torch
 
 from aiter.jit.utils.chip_info import get_gfx_runtime, get_lds_capacity_bytes
-from aiter.ops.flydsl.fmha_kernels import _GFX1201_BUFFER_MAX_BYTES, _storage_overlaps
+from aiter.ops.flydsl.fmha_utils import GFX1201_BUFFER_MAX_BYTES, storage_overlaps
 from aiter.ops.flydsl.kernels.fmha_gfx1201.sage_attn import (
     build_sage_attn_module,
     get_sage_attn_lds_bytes,
@@ -28,7 +28,7 @@ _OUT_DTYPES = {torch.bfloat16: "bf16", torch.float16: "f16"}
 def _check_buffer_size(name: str, nbytes: int) -> None:
     # The descriptor covers the entire contiguous tensor. Even a 64-bit
     # address calculation ends in a 32-bit byte offset in the buffer op.
-    if nbytes >= _GFX1201_BUFFER_MAX_BYTES:
+    if nbytes >= GFX1201_BUFFER_MAX_BYTES:
         raise ValueError(f"{name} must span less than 2^32 bytes on gfx1201")
 
 
@@ -238,9 +238,11 @@ def flydsl_sage_attn_gfx1201(
     if causal and cross_attn:
         raise ValueError("causal cross-attention is not supported")
     tail_mask = seq_k % block_n != 0
-    if get_sage_attn_lds_bytes(head_dim, block_n) > get_lds_capacity_bytes("gfx1201"):
+    lds_capacity = get_lds_capacity_bytes("gfx1201")
+    if get_sage_attn_lds_bytes(head_dim, block_n) > lds_capacity:
         raise ValueError(
-            f"block_n {block_n} with head_dim {head_dim} exceeds the 64 KiB LDS"
+            f"block_n {block_n} with head_dim {head_dim} exceeds "
+            f"the LDS capacity of {lds_capacity} bytes"
         )
     # Q/O share a layout. FP16 and BF16 take two bytes per element.
     # The FP32 LSE has one element per row, so O also bounds LSE.
@@ -253,7 +255,7 @@ def flydsl_sage_attn_gfx1201(
         or not out.is_contiguous()
     ):
         raise ValueError("out must be a contiguous tensor of q's shape and out_dtype")
-    elif any(_storage_overlaps(out, tensor) for _, tensor in inputs):
+    elif any(storage_overlaps(out, tensor) for _, tensor in inputs):
         raise ValueError("out must not overlap any input")
     if return_lse:
         lse_shape = (batch, heads, seq_q)
@@ -265,8 +267,8 @@ def flydsl_sage_attn_gfx1201(
             or not lse.is_contiguous()
         ):
             raise ValueError(f"lse must be a contiguous fp32 tensor of {lse_shape}")
-        elif _storage_overlaps(lse, out) or any(
-            _storage_overlaps(lse, tensor) for _, tensor in inputs
+        elif storage_overlaps(lse, out) or any(
+            storage_overlaps(lse, tensor) for _, tensor in inputs
         ):
             raise ValueError("lse must not overlap out or any input")
 

@@ -155,6 +155,9 @@ CASES = [
     pytest.param(
         1, 2048, 2048, 8, 8, 64, False, "bshd", torch.bfloat16, id="head-dim-64"
     ),
+    pytest.param(
+        1, 777, 777, 4, 4, 96, False, "bshd", torch.bfloat16, id="head-dim-96"
+    ),
 ]
 
 
@@ -177,9 +180,22 @@ def test_matches_triton_kernel_and_reference(
     v_transposed,
 ):
     q, k, v = _inputs(batch, seq_q, seq_k, heads, kv_heads, head_dim, layout)
+    # The Triton quantizer on this branch needs a power-of-two width.
+    # Pad only for quantization. Both attention kernels see the real D.
+    inputs = (q, k, v)
+    if head_dim == 96:
+        inputs = tuple(F.pad(x, (0, 32)) for x in inputs)
     q8, qs, k8, ks, v8, vs = sage_quant(
-        q, k, v, FP8, torch.finfo(FP8).max, BLKQ=BLOCK_M, BLKK=block_n, layout=layout
+        *inputs,
+        FP8,
+        torch.finfo(FP8).max,
+        BLKQ=BLOCK_M,
+        BLKK=block_n,
+        sm_scale=head_dim**-0.5,
+        layout=layout,
     )
+    if head_dim == 96:
+        q8, k8, v8, vs = (x[..., :head_dim].contiguous() for x in (q8, k8, v8, vs))
     ref_q, _ = _dequantized_reference(
         q8, qs, k8, ks, v8, vs, causal, layout, BLOCK_M, block_n
     )
@@ -356,19 +372,25 @@ def test_rejects_bad_inputs(which, mutate, message):
 def test_buffer_limit():
     _check_buffer_size("out", ((1 << 31) - 1) * 2)
     for name, nbytes in [("out", 8 * 65536 * 32 * 128 * 2), ("v", 2**32 + 16)]:
-        with pytest.raises(ValueError, match=name):
+        with pytest.raises(
+            ValueError, match=rf"^{name} must span less than 2\^32 bytes on gfx1201$"
+        ):
             _check_buffer_size(name, nbytes)
 
 
-def test_output_wrap_rejected_before_allocation(monkeypatch):
-    from torch._subclasses.fake_tensor import FakeTensorMode
-
+@pytest.fixture
+def no_kernel(monkeypatch):
     from aiter.ops.flydsl import sage_attn_gfx1201 as sage
 
-    def no_kernel(*args):
-        pytest.fail("oversized output reached the kernel")
+    def fail_launch(*args, **kwargs):
+        pytest.fail("invalid inputs reached kernel compilation")
 
-    monkeypatch.setattr(sage, "_get_kernel", no_kernel)
+    monkeypatch.setattr(sage, "_get_kernel", fail_launch)
+
+
+def test_output_wrap_rejected_before_allocation(no_kernel):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
     # 2 GiB of INT8 Q would produce exactly 4 GiB of BF16 O.
     with FakeTensorMode():
         q = torch.empty((8, 65536, 32, 128), dtype=torch.int8, device="cuda")
@@ -380,24 +402,33 @@ def test_output_wrap_rejected_before_allocation(monkeypatch):
             flydsl_sage_attn_gfx1201(q, qs, q, ks, v, vs)
 
 
-def test_launch_guards():
-    q, k, v = _inputs(1, 256, 256, 4, 4, 128, "bshd")
-    q8, qs, k8, ks, v8, vs = sage_quant(
-        q, k, v, FP8, torch.finfo(FP8).max, BLKQ=256, BLKK=64
-    )
+def test_launch_guards(no_kernel):
+    # Only metadata and real storage addresses matter for validation.
+    q8 = torch.empty((1, 256, 4, 128), device="cuda", dtype=torch.int8)
+    k8 = torch.empty_like(q8)
+    v8 = torch.empty_like(q8, dtype=FP8)
+    qs = torch.empty((1, 4, 1), device=q8.device)
+    ks = torch.empty((1, 4, 4), device=q8.device)
+    vs = torch.empty((1, 4, 128), device=q8.device)
     args = (q8, qs, k8, ks, v8, vs)
+    with pytest.raises(ValueError, match="head_dim must be 64, 96 or 128, got 80"):
+        flydsl_sage_attn_gfx1201(
+            q8[..., :80], qs, k8[..., :80], ks, v8[..., :80], vs[..., :80]
+        )
     with pytest.raises(ValueError, match="cross-attention"):
         flydsl_sage_attn_gfx1201(q8[:, :128], *args[1:], causal=True)
     with pytest.raises(ValueError, match="k_scale"):
         flydsl_sage_attn_gfx1201(*args, block_n=32)
     with pytest.raises(ValueError, match="multiple"):
         flydsl_sage_attn_gfx1201(*args, block_n=16)
+    with pytest.raises(ValueError, match="exceeds the LDS capacity"):
+        flydsl_sage_attn_gfx1201(q8, qs, k8, qs, v8, vs, block_n=512)
     with pytest.raises(ValueError, match="powers of two"):
         flydsl_sage_attn_gfx1201(*args, block_m=288)
     with pytest.raises(ValueError, match="requires return_lse"):
         flydsl_sage_attn_gfx1201(*args, lse=qs)
-    out = torch.empty_like(q)
-    aliased_q = out.view(torch.int8).flatten()[: q.numel()].view_as(q8)
+    out = torch.empty_like(q8, dtype=torch.bfloat16)
+    aliased_q = out.view(torch.int8).flatten()[: q8.numel()].view_as(q8)
     with pytest.raises(ValueError, match="overlap"):
         flydsl_sage_attn_gfx1201(aliased_q, *args[1:], out=out)
     with pytest.raises(ValueError, match="overlap"):
