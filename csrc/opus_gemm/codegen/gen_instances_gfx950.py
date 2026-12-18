@@ -3344,19 +3344,7 @@ def gen_mxscale_bpreshuffle_instance(
         if any_shape:
             grid_setup = ""
         else:
-            grid_setup = f'AITER_CHECK(m % {k.m_align} == 0 && n % {k.B_N} == 0 && k % {k.B_K} == 0, "shape is unsupported by this CO");\n'
-        # Some COs bake shape-dependent strides into the device code. Enforce
-        # their manifest contract here, including for direct exact-kid callers.
-        supported_shapes = entry.get("supported_shapes")
-        if supported_shapes is not None:
-            allowed_shapes = (
-                " || ".join(
-                    f"(m == {sm} && n == {sn} && k == {sk})"
-                    for sm, sn, sk in supported_shapes
-                )
-                or "false"
-            )
-            grid_setup += f'    AITER_CHECK({allowed_shapes}, "shape is not declared for this CO");\n'
+            grid_setup = f'AITER_CHECK(n % {k.B_N} == 0 && k % {k.B_K} == 0, "shape is unsupported by this CO");\n'
         if entry.get("grid_layout") in ("xcd", "linear"):
             grid_x = (
                 "((tiles + 7) / 8) * 8" if entry["grid_layout"] == "xcd" else "tiles"
@@ -3368,8 +3356,7 @@ def gen_mxscale_bpreshuffle_instance(
         elif any_shape:
             grid_setup += f"    const dim3 grid((n + {k.B_N - 1}) / {k.B_N}, (m + {k.B_M - 1}) / {k.B_M}), block({k.BLOCK_SIZE});\n"
         else:
-            rounded_m = f"(m + {k.B_M - 1})" if k.pad_m else "m"
-            grid_setup += f"    const dim3 grid(n / {k.B_N}, {rounded_m} / {k.B_M}), block({k.BLOCK_SIZE});\n"
+            grid_setup += f"    const dim3 grid(n / {k.B_N}, (m + {k.B_M - 1}) / {k.B_M}), block({k.BLOCK_SIZE});\n"
         grid_setup += "    const unsigned dynamic_lds = 0;"
         limit = min(2147483647, k.max_tensor_bytes)
         if any_shape:
@@ -3395,18 +3382,9 @@ def gen_mxscale_bpreshuffle_instance(
             conditions.append(f"2 * m * n <= {k.max_tensor_bytes}")
         if k.max_k is not None:
             conditions.append(f"k <= {k.max_k}")
-        if any_shape:
-            pass
-        elif entry.get("wide_output"):
+        if not any_shape:
             conditions.append(
                 f"2 * (((m < {k.B_M} ? m : {k.B_M}) - 1) * n + {k.B_N}) <= {limit}"
-            )
-        elif not k.pad_m:
-            conditions.extend(
-                (
-                    f"m * n <= {limit}",
-                    f"2 * (({k.B_M - 1}) * n + {k.B_N}) <= {limit}",
-                )
             )
         grid_setup += (
             "\n    AITER_CHECK("
@@ -3438,7 +3416,6 @@ def gen_mxscale_bpreshuffle_instance(
             "traits_header", header.replace("_pipeline_", "_traits_", 1)
         )
         checks = [
-            f"m % {k.m_align} == 0",
             "n % 128 == 0",
             f"k % {split_k * k.B_K} == 0",
             f"n % {k.B_N} == 0",
