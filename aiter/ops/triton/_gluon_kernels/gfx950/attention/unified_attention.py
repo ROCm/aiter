@@ -1323,6 +1323,7 @@ class AttentionProgram:
         output_stride_1,
         split_idx=0,
         NUM_SPLITS: gl.constexpr = 1,
+        segm_tiles_ptr=None,
     ):
         num_tiles = (max_seq_prefix_len + cfg.TILE_SIZE - 1) // cfg.TILE_SIZE
         tile_start = 0
@@ -1373,7 +1374,10 @@ class AttentionProgram:
         # block of a sequence agrees on the split boundaries
         if NUM_SPLITS > 1:
             seq_len = context_len + cur_batch_query_len
-            if cfg.SLIDING_WINDOW > 0:
+            if segm_tiles_ptr is not None:
+                tiles_per_split = gl.load(segm_tiles_ptr)
+                split_start = split_idx * tiles_per_split
+            elif cfg.SLIDING_WINDOW > 0:
                 # only the window's tiles: no row sees a key before row 0's first
                 kv_lo = gl.maximum(context_len - cfg.SLIDING_WINDOW + 1, 0)
                 tile_lo = kv_lo // cfg.TILE_SIZE
@@ -1633,7 +1637,7 @@ class AttentionProgram:
         offs_m = gl.arange(0, cfg.BLOCK_M, layout=gl.SliceLayout(1, layout))
         offs_d = gl.arange(0, cfg.HEAD_SIZE, layout=gl.SliceLayout(0, layout))
         query_pos = q_block_local_idx * cfg.BLOCK_Q + offs_m // cfg.NUM_QUERIES_PER_KV
-        query_offset_0 = cur_batch_in_all_start_index + query_pos
+        query_offset_0 = (cur_batch_in_all_start_index + query_pos).to(gl.int64)
         query_offset_1 = (
             kv_head_idx * cfg.NUM_QUERIES_PER_KV + offs_m % cfg.NUM_QUERIES_PER_KV
         )
@@ -1646,7 +1650,7 @@ class AttentionProgram:
         acc_stride_1: gl.constexpr = NUM_SPLITS * cfg.HEAD_SIZE
         acc_offs = (
             query_offset_0[:, None] * acc_stride_0
-            + query_offset_1[:, None] * acc_stride_1
+            + query_offset_1[:, None].to(gl.int64) * acc_stride_1
             + split_idx * cfg.HEAD_SIZE
             + offs_d[None, :]
         )
@@ -1655,7 +1659,11 @@ class AttentionProgram:
         )
 
         ml_stride_0: gl.constexpr = cfg.NUM_QUERY_HEADS * NUM_SPLITS
-        ml_offs = query_offset_0 * ml_stride_0 + query_offset_1 * NUM_SPLITS + split_idx
+        ml_offs = (
+            query_offset_0 * ml_stride_0
+            + query_offset_1.to(gl.int64) * NUM_SPLITS
+            + split_idx
+        )
         gl.store(partial_m_ptr + ml_offs, M, mask=row_mask)
         gl.store(partial_l_ptr + ml_offs, L, mask=row_mask)
 
@@ -1954,6 +1962,7 @@ def _unified_attention_gluon_kernel(
     partial_m_ptr=None,  # [num_tokens, num_query_heads, NUM_SPLITS]
     partial_l_ptr=None,  # [num_tokens, num_query_heads, NUM_SPLITS]
     partial_acc_ptr=None,  # [num_tokens, num_query_heads, NUM_SPLITS, head_size]
+    segm_tiles_ptr=None,
     PRELOAD_PAGES: gl.constexpr = 0,
     PRELOAD_TABLE_STRIDE: gl.constexpr = 0,
     USE_EXPLICIT_FMA: gl.constexpr = False,
@@ -2107,6 +2116,7 @@ def _unified_attention_gluon_kernel(
         output_stride_1,
         split_idx,
         NUM_SPLITS,
+        segm_tiles_ptr,
     )
 
     if NUM_SPLITS > 1 and pgm.tile_start >= pgm.tile_end:

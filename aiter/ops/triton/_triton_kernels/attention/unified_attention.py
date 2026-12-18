@@ -1547,6 +1547,7 @@ def unified_attention_3d_split_rebalance_kernel(
     MIN_TILES: tl.constexpr,
     MAX_TILES: tl.constexpr,
     BLOCK: tl.constexpr,
+    NUM_SEGMENTS: tl.constexpr = 0,
 ):
     """The gfx1250 split rebalance's tiles per segment, in one program.
 
@@ -1560,13 +1561,21 @@ def unified_attention_3d_split_rebalance_kernel(
     promotes.
     """
     acc = tl.zeros([BLOCK], dtype=tl.int64)
+    max_t = tl.zeros([BLOCK], dtype=tl.int64)
     for start in range(0, num_seqs, BLOCK):
         offs = start + tl.arange(0, BLOCK)
         s = tl.load(
             seqused_k_ptr + offs * stride_seqused_k, mask=offs < num_seqs, other=0
         )
-        acc += _floor_div_pos(s + (TILE_SIZE - 1), TILE_SIZE).to(tl.int64)
+        t = _floor_div_pos(s + (TILE_SIZE - 1), TILE_SIZE).to(tl.int64)
+        acc += t
+        max_t = tl.maximum(max_t, t)
     want = tl.sum(acc, axis=0) * num_kv_heads
     want = _floor_div_pos(want + (PROGRAMS - 1), PROGRAMS)
     want = tl.minimum(tl.maximum(want, MIN_TILES), MAX_TILES)
+    if NUM_SEGMENTS > 0:
+        min_safe = _floor_div_pos(
+            tl.max(max_t, axis=0) + (NUM_SEGMENTS - 1), NUM_SEGMENTS
+        )
+        want = tl.maximum(want, min_safe)
     tl.store(segm_tiles_ptr, want.to(tl.int32))

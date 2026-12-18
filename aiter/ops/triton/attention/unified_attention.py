@@ -386,7 +386,10 @@ def gfx950_gluon_supported(
         and triton.next_power_of_2(head_size) == head_size
         and head_size_v == head_size
         and q_dtype in (e4m3_dtype, torch.bfloat16)
-        and q_dtype == kv_cache_dtype
+        and (
+            q_dtype == kv_cache_dtype
+            or (q_dtype == torch.bfloat16 and kv_cache_dtype == e4m3_dtype)
+        )
     )
 
 
@@ -619,6 +622,38 @@ def _gfx12_split_rebalance_tiles(
         num_warps=4,
     )
     return segm_tiles
+
+
+_GFX950_UA_SPLIT_REBALANCE_ENABLED = (
+    os.environ.get("AITER_GFX950_UA_SPLIT_REBALANCE", "1") == "1"
+)
+_GFX950_UA_SPLIT_REBALANCE_PROGRAMS = int(
+    os.environ.get("AITER_GFX950_UA_SPLIT_REBALANCE_PROGRAMS", "1024")
+)
+_GFX950_UA_SPLIT_REBALANCE_MIN_TILES = 16
+_GFX950_UA_SPLIT_REBALANCE_MAX_TILES = 256
+_GFX950_UA_SPLIT_REBALANCE_NUM_SEGMENTS = 128
+
+
+def _gfx950_split_rebalance(params: _UAParams, tile_size: int):
+    num_segments = _GFX950_UA_SPLIT_REBALANCE_NUM_SEGMENTS
+    segm_tiles = torch.empty(1, dtype=torch.int32, device=params.seqused_k.device)
+    num_seqs = params.seqused_k.shape[0]
+    unified_attention_3d_split_rebalance_kernel[(1,)](
+        params.seqused_k,
+        segm_tiles,
+        num_seqs,
+        params.seqused_k.stride(0),
+        params.num_kv_heads,
+        TILE_SIZE=tile_size,
+        PROGRAMS=_GFX950_UA_SPLIT_REBALANCE_PROGRAMS,
+        MIN_TILES=_GFX950_UA_SPLIT_REBALANCE_MIN_TILES,
+        MAX_TILES=_GFX950_UA_SPLIT_REBALANCE_MAX_TILES,
+        BLOCK=min(1024, max(64, triton.next_power_of_2(num_seqs))),
+        NUM_SEGMENTS=num_segments,
+        num_warps=4,
+    )
+    return num_segments, segm_tiles
 
 
 def _gfx12_split_rebalance(params: _UAParams, tile_size: int):
@@ -1119,8 +1154,25 @@ def unified_attention(
             # and a sequence's split boundaries follow the split count.
             NUM_SEGMENTS = 1
         segm_tiles = None
-        if use_gluon_3d and IS_DEVICE_ARCH_GFX12:
+        if (
+            use_gluon_3d
+            and IS_DEVICE_ARCH_GFX12
+            and not deterministic
+            and not skip_reduce
+        ):
             NUM_SEGMENTS, segm_tiles = _gfx12_split_rebalance(params, TILE_SIZE)
+        elif (
+            use_gluon_3d
+            and DEVICE_ARCH == "gfx950"
+            and not deterministic
+            and not skip_reduce
+            and _GFX950_UA_SPLIT_REBALANCE_ENABLED
+            and params.sliding_window <= 0
+            and params.max_seqlen_q <= 16
+            and params.num_seqs >= 4
+            and params.max_seqlen_k > _GFX950_UA_SPLIT_REBALANCE_MIN_TILES * TILE_SIZE
+        ):
+            NUM_SEGMENTS, segm_tiles = _gfx950_split_rebalance(params, TILE_SIZE)
 
         if NUM_SEGMENTS > 1:
             segm_output = torch.empty(
@@ -1169,6 +1221,7 @@ def unified_attention(
                     segm_expsum,
                     NUM_SEGMENTS,
                     TILE_SIZE,
+                    segm_tiles=segm_tiles,
                 )
             else:
                 assert False, f"No gluon subwrapper for {DEVICE_ARCH}"
@@ -2070,6 +2123,7 @@ def _unified_attention_gfx950(
     partial_acc=None,
     partial_m=None,
     partial_l=None,
+    segm_tiles=None,
 ):
     """Single launch site for the gfx950 gluon kernel.
 
@@ -2180,6 +2234,7 @@ def _unified_attention_gfx950(
         partial_m_ptr=partial_m,
         partial_l_ptr=partial_l,
         partial_acc_ptr=partial_acc,
+        segm_tiles_ptr=segm_tiles,
         enable_fp_fusion=True,
     )
 
@@ -2205,6 +2260,7 @@ def _unified_attention_3d_gfx950(
     segm_expsum,
     NUM_SEGMENTS,
     TILE_SIZE,
+    segm_tiles=None,
 ):
     """Decode and split batches: one program per (query block, kv head[, KV split]).
 
@@ -2240,4 +2296,5 @@ def _unified_attention_3d_gfx950(
         partial_acc=segm_output if split else None,
         partial_m=segm_max if split else None,
         partial_l=segm_expsum if split else None,
+        segm_tiles=segm_tiles if split else None,
     )
