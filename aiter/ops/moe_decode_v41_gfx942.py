@@ -20,7 +20,7 @@ MOE_BATCH1_GFX942_SHAPE = (385, 7, 5120, 576)
 
 
 @compile_ops(
-    "module_moe_batch1_gfx942", fc_name="moe_batch1_gfx942_gateup", develop=True
+    "module_moe_decode_v41_gfx942", fc_name="moe_batch1_gfx942_gateup", develop=True
 )
 def _gateup(
     act: Tensor,
@@ -34,7 +34,9 @@ def _gateup(
 ) -> None: ...
 
 
-@compile_ops("module_moe_batch1_gfx942", fc_name="moe_batch1_gfx942_down", develop=True)
+@compile_ops(
+    "module_moe_decode_v41_gfx942", fc_name="moe_batch1_gfx942_down", develop=True
+)
 def _down(
     out: Tensor,
     act: Tensor,

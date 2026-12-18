@@ -12,7 +12,7 @@ import torch
 
 from aiter import ActivationType, QuantType, dtypes, get_gfx
 from aiter.ops.flydsl import fused_moe_gfx942
-from aiter.ops.moe_batch1_gfx942 import (
+from aiter.ops.moe_decode_v41_gfx942 import (
     MOE_BATCH1_GFX942_SHAPE,
     _gateup,
     moe_batch1_gfx942,
