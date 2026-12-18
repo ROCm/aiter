@@ -10,6 +10,8 @@ node.
 |---|---|
 | `one_shot_allreduce.py` | The exact one-shot kernel, and its plain epilogue. |
 | `one_shot_allreduce_rmsnorm.py` | The one-shot's residual-add + RMSNorm epilogue, its row geometry (`fused_*`) and the split-row exchange. |
+| `one_shot_allreduce_sconv.py` | The one-shot's decode short-convolution epilogue (Inkling-2), which the exact two-shot also builds with. |
+| `two_shot_exact_allreduce.py` | The exact Lamport **two-shot** kernel: the one-shot's epilogues on a reduce-scatter + all-gather schedule. |
 | `quick_allreduce_mesh.py` | The quantized two-shot **mesh** kernel. |
 | `quick_allreduce_ring.py` | The quantized two-shot **ring** kernel. |
 | `quick_allreduce_hier.py` | The quantized **hierarchical** kernel, for ranks that split into two groups (the CPU sockets of a PCIe host): a reduce-scatter in each group, an exchange between partner ranks, an all-gather in each group. Each local lap runs the mesh or the ring. |
@@ -26,6 +28,8 @@ The host classes are in `aiter/ops/flydsl/`:
 | File | Contents |
 |---|---|
 | `one_shot_allreduce.py` | `OneShotAllReduce` and `OneShotAllReduceRMSNorm`, the host classes for the one-shot kernel. |
+| `two_shot_exact_allreduce.py` | `TwoShotExactAllReduce`, the host class for the plain exact two-shot, and the two-shot's tuning ladder. |
+| `allreduce_sconv.py` | `OneShotAllReduceSconv`, `TwoShotAllReduceSconv` and `AllReduceSconv`, the all-reduce fused with the short convolution. |
 | `quick_allreduce.py` | `FlyQuickAllReduce` and `FlyQuickAllReduceRMSNorm`, the host classes for the mesh and the ring (and, fused only, the pull). |
 | `pull_allreduce_rmsnorm.py` | `PullAllReduceRMSNorm`, the engine behind `FlyQuickAllReduceRMSNorm(algorithm="pull")`. |
 | `allreduce_policy.py` | The limits and the values each kernel can build, the policy records, and the tables: the payload-size boundaries between the three kernels and the tuning ladders, for the plain and the fused all-reduce. |
@@ -46,6 +50,7 @@ The dispatchers are in `aiter/dist/device_communicators/`:
 | Kernel | Hops | Wire bytes for each rank | Accuracy | Use |
 |---|---|---|---|---|
 | One-shot | 1 | `(N-1)*S` | Exact: fp32 accumulate, one bf16 rounding | Small payloads (decode) |
+| Exact two-shot | 2 | `2(N-1)/N*S` (bf16 in) | Exact: the one-shot's bits | Decode payloads above the one-shot's window; the fused short convolution |
 | Mesh | 2 | `2(N-1)/N*S` | INT4, INT5, INT6 or FP16 on the wire | Medium and large payloads |
 | Ring | `2(N-1)` | `2(N-1)/N*S` | INT4, INT6 or FP16 on the wire, per lap | Large payloads, mostly on PCIe |
 | Hierarchical | 3 (mesh laps) to `2G-1` (ring laps) | `2(G-1)/G*S` inside the group, `S/G` to the partner | INT4, INT5, INT6 or FP16 on the wire, per lap | Medium and large payloads on a two-socket PCIe host |
@@ -56,6 +61,18 @@ Each rank pushes its full payload into the inbox of each peer. Each rank then
 reduces the `N` copies. The kernel has no flags. An inbox slot holds a NaN
 sentinel until the data of a peer arrives. The reader polls its slot until no
 16-bit word is the sentinel.
+
+### Exact two-shot
+
+A reduce-scatter, then an all-gather, both Lamport-handshaked like the
+one-shot, with no LDS staging and no workgroup barrier in the loop. Each
+wave of a workgroup belongs to one owner rank. A non-owner wave pushes its
+16 B atoms to the owner. The owner wave sums all `N` contributions in rank
+order in fp32, rounds the sum to bf16 once and pushes that to every peer. The
+result is the one-shot's bits on every rank. The reduce-scatter carries the
+input dtype (bf16, or fp32 for the fused short convolution's MoE site), the
+all-gather bf16. It runs the one-shot's epilogues: the plain store or the
+short convolution.
 
 ### Mesh
 
@@ -638,7 +655,7 @@ If the `AITER_CUSTOM_AR_*` window and the one-shot window do not overlap,
 
 ## Tests and benchmarks
 
-Two multi-GPU tests check and time the kernels. The `--scenario` option selects
+The multi-GPU tests check and time the kernels. The `--scenario` option selects
 what a test does:
 
 - `verify` is the default. It checks correctness and times the FlyDSL kernels.
@@ -649,6 +666,8 @@ what a test does:
 |---|---|---|
 | `op_tests/multigpu_tests/test_flydsl_one_shot_allreduce.py` | One-shot | `cdr` and `cdr_naive`, the `CustomAllreduce` kernels with `use_new` on and off, and `rccl` |
 | `op_tests/multigpu_tests/test_flydsl_quick_allreduce.py` | Mesh and ring | `hip`, the HIP `QuickAllReduce` kernel at the INT4 regime |
+| `op_tests/multigpu_tests/test_flydsl_two_shot_exact_allreduce.py` | Exact two-shot (also `--scenario stress`) | `cdr`, and the FlyDSL one-shot |
+| `op_tests/multigpu_tests/test_flydsl_allreduce_sconv.py` | One-shot and exact two-shot fused with the short convolution (also `--scenario stress`) | `cdr` and the FlyDSL one-shot, unfused |
 
 A test fails if the arch is not supported, or if a world size that you name
 with `--tp` needs more GPUs than the node has. By default a test runs one world

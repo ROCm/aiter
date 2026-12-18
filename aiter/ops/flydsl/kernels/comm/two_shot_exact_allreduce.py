@@ -16,8 +16,9 @@ The one-shot (``one_shot_allreduce``) pushes the whole payload to every peer,
 2. **All-gather.** The owner rounds the sum to bf16 once and pushes that to
    every peer; a non-owner wave polls the owner's push.
 3. **Epilogue.** Every wave hands its atoms, now the bf16-rounded sum on every
-   rank, to the one-shot's decode short-convolution epilogue
-   (``OneShotSconvEpilogue``), the only build so far.
+   rank, to a one-shot epilogue: the plain one (``fusion="none"``), which
+   stores them, or the decode short convolution (``fusion="sconv"``,
+   ``OneShotSconvEpilogue``).
 
 Exactness: only the owner sums a column, in rank order, and every rank receives
 its rounded bits, so the result is the one-shot's (and ``cross_device_reduce``'s)
@@ -25,10 +26,11 @@ bf16 bit for bit, and identical on every rank by construction. The epilogue
 sees ``float(bf16(sum))`` instead of the fp32 sum; every epilogue built on this
 schedule rounds the sum to bf16 first, so it computes the same bits.
 
-The reduce-scatter carries the input dtype (``wire`` ``"bf16"`` or ``"f32"``);
-the all-gather always carries bf16, 16 B per atom on a bf16 wire and 8 B on an
-fp32 one. Per rank that is ``(N-1)/N * S`` out on each lap, against the
-one-shot's ``(N-1) * S``, for a second fabric traversal.
+The reduce-scatter carries the input dtype (``wire`` ``"bf16"``, or ``"f32"``
+for the sconv build's MoE site); the all-gather always carries bf16, 16 B per
+atom on a bf16 wire and 8 B on an fp32 one. Per rank that is ``(N-1)/N * S``
+out on each lap, against the one-shot's ``(N-1) * S``, for a second fabric
+traversal.
 
 Roles are per wave, never per lane: every wave is wholly an owner or wholly a
 non-owner, so no wave serializes the two roles' spins. Wave ``w`` of a block
@@ -61,6 +63,7 @@ from .one_shot_allreduce import (
     SENTINEL_FILL_BYTE,
     _canonicalize,
     _has_sentinel,
+    _PlainEpilogue,
 )
 from .one_shot_allreduce_sconv import WIRES, OneShotSconvEpilogue
 from .quick_allreduce_fusions import make_row_io
@@ -83,6 +86,9 @@ from .transport import (
 )
 
 assert N_AUX == 7
+
+# Epilogues this schedule builds with.
+FUSIONS = ("none", "sconv")
 
 
 def _store_peer(addr_i64, data, policy, align):
@@ -118,14 +124,16 @@ def make_two_shot_exact_allreduce_kernel(
     rank: int,
     waves_per_owner: int = 1,
     wire: str = "bf16",
-    fusion: str = "sconv",
+    fusion: str = "none",
     hidden: int | None = None,
     width: int | None = None,
     residual: bool = False,
 ):
-    """Build the exact two-shot all-reduce fused with the decode short
-    convolution (``fusion="sconv"``, see ``one_shot_allreduce_sconv``). The
-    kernel signature is the one-shot's."""
+    """Build the exact two-shot all-reduce, plain (``fusion="none"``) or fused
+    with the decode short convolution (``fusion="sconv"``, see
+    ``one_shot_allreduce_sconv``). ``wire="f32"`` (sconv with ``residual``
+    only) reduces fp32 inputs; ``hidden``, ``width`` and ``residual`` are the
+    sconv build's. The kernel signature is the one-shot's."""
     if world_size not in SUPPORTED_WORLDS:
         raise ValueError(
             f"world_size must be one of {SUPPORTED_WORLDS}, got {world_size}"
@@ -149,20 +157,25 @@ def make_two_shot_exact_allreduce_kernel(
             f"world_size={world_size} x waves_per_owner={waves_per_owner} waves "
             f"make a {block}-thread block; supported: {SUPPORTED_BLOCKS}"
         )
-    if fusion != "sconv":
-        raise ValueError(
-            f"the exact two-shot is built with fusion='sconv' only, got {fusion!r}"
+    if fusion not in FUSIONS:
+        raise ValueError(f"fusion must be one of {FUSIONS}, got {fusion!r}")
+    if fusion == "none":
+        if hidden is not None or width is not None or residual:
+            raise ValueError("hidden, width and residual are only meaningful for sconv")
+        if wire != "bf16":
+            raise ValueError("fusion='none' takes a bf16 wire only")
+        epilogue = _PlainEpilogue(block=block, atoms=atoms)
+    else:
+        if hidden is None or width is None:
+            raise ValueError("fusion='sconv' requires hidden and width")
+        epilogue = OneShotSconvEpilogue(
+            hidden=hidden,
+            width=width,
+            wire=wire,
+            residual=residual,
+            block=block,
+            atoms=atoms,
         )
-    if hidden is None or width is None:
-        raise ValueError("fusion='sconv' requires hidden and width")
-    epilogue = OneShotSconvEpilogue(
-        hidden=hidden,
-        width=width,
-        wire=wire,
-        residual=residual,
-        block=block,
-        atoms=atoms,
-    )
 
     policy = _INBOX_POLICY[inbox_memory]
     payload_policy = policy["payload"]

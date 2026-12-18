@@ -48,19 +48,15 @@ from .kernels.comm.one_shot_allreduce import N_AUX, make_one_shot_allreduce_kern
 from .kernels.comm.one_shot_allreduce_sconv import sconv_hidden_supported
 from .kernels.comm.two_shot_exact_allreduce import make_two_shot_exact_allreduce_kernel
 from .kernels.tensor_shim import _run_compiled
+from .two_shot_exact_allreduce import (
+    TWO_SHOT_DEFAULT_LADDER,
+    TWO_SHOT_LADDERS,
+    two_shot_ladder,
+)
 
 logger = logging.getLogger("aiter")
 
 SITES = ("attn", "moe")
-
-# The two-shot's rungs per world size: (min_bytes, atoms, grid_cap,
-# waves_per_owner), by ascending payload.
-TWO_SHOT_LADDERS: dict[int, tuple[tuple[int, int, int, int], ...]] = {
-    4: ((0, 1, 64, 1), (256 * 1024, 1, 256, 1)),
-    8: ((0, 1, 64, 1), (512 * 1024, 1, 128, 1), (1024 * 1024, 1, 256, 1)),
-}
-# World sizes without a measured ladder.
-TWO_SHOT_DEFAULT_LADDER: tuple[tuple[int, int, int, int], ...] = ((0, 1, 128, 1),)
 
 # Payloads (bytes) from which AllReduceSconv runs the two-shot, per
 # (world_size, site).
@@ -505,16 +501,14 @@ class OneShotAllReduceSconv(_SconvEngines):
 
 class TwoShotAllReduceSconv(_SconvEngines):
     """The fused exact two-shot. *ladder* is ``(min_bytes, atoms, grid_cap,
-    waves_per_owner)`` rungs by ascending payload (default: the world size's
-    ``TWO_SHOT_LADDERS`` entry)."""
+    waves_per_owner)`` rungs by ascending payload (default: the plain
+    two-shot's, ``two_shot_ladder``): the epilogue does not change the wire."""
 
     owner = "TwoShotAllReduceSconv"
 
     def __init__(self, *, ladder=None, **kw):
         if ladder is None:
-            ladder = TWO_SHOT_LADDERS.get(
-                int(kw["world_size"]), TWO_SHOT_DEFAULT_LADDER
-            )
+            ladder = two_shot_ladder(kw["world_size"])
         self._ladder = tuple(ladder)
         if not self._ladder:
             raise ValueError("ladder must have at least one rung")
