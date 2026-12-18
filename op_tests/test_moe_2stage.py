@@ -2663,11 +2663,11 @@ def test_bm16_tiled_scale_boundary():
             os.environ["AITER_BF16_FP8_MOE_BOUND"] = old_moe_bound
 
 
-# Tuned gfx950 A8W4 rows whose stage 2 reads every column of the padded intermediate,
-# each with an intermediate_pad at which a stage 1 given the full pad leaves columns
-# unwritten that stage 2 reads (#6565); get_2stage_cfgs gives it pad 0:
-# (model_dim, inter_dim, intermediate_pad, row). Each runs as a call of
-# _PADDED_STAGE1_CALL (token, E, topk).
+# gfx950 A8W4 rows, each with an intermediate_pad at which a stage 1 given the full
+# pad leaves columns unwritten that its stage 2 reads (#6565); get_2stage_cfgs
+# gives it only the columns stage 2 skips (_stage1_inter_dim_pad, and for an Opus
+# stage 1 _opus_stage1_inter_dim_pad): (model_dim, inter_dim, intermediate_pad, row).
+# Each runs as a call of _PADDED_STAGE1_CALL (token, E, topk).
 _PADDED_STAGE1_CALL = (2, 16, 4)
 _PADDED_STAGE1_CASES = (
     # #6565's pair, dsv41_fp8_tuned_fmoe.csv: a tile_n 64 FlyDSL stage 1, which with
@@ -2695,6 +2695,51 @@ _PADDED_STAGE1_CASES = (
             "ksplit": 0,
             "kernelName1": "opus_moe1_afp8_wfp4_bf16_t64x384_gs_qgb3_aff32_p2_fp8",
             "kernelName2": "flydsl_moe2_layout_afp8_wfp4_bf16_t64x256x128_atomic_sbm64",
+            "run_1stage": False,
+        },
+    ),
+    # The pairing of a dsv4_fp8fp4_tuned_fmoe.csv row (there at inter_dim 2048): a
+    # tile_n 64 FlyDSL stage 1 before CK-Tile, whose a8w4 pipeline takes no
+    # k_pad_zeros and reads all 768 columns. With pad 192 stage 1 writes 608, with
+    # 128 640; it gets 0.
+    (
+        4096,
+        768,
+        192,
+        {
+            "block_m": 32,
+            "ksplit": 0,
+            "kernelName1": "flydsl_moe1_afp8_wfp4_bf16_t32x64x256_w4_gui_kw2_fp8",
+            "kernelName2": "cktile_a8w4_bm32",
+            "run_1stage": False,
+        },
+    ),
+    # An Opus stage 1 of 192-column tiles, which no tuned table pairs this way, before
+    # CK-Tile: with pad 192 it writes 576 of the 768 columns CK-Tile reads; it gets 0.
+    (
+        4096,
+        768,
+        192,
+        {
+            "block_m": 32,
+            "ksplit": 0,
+            "kernelName1": "opus_moe1_afp8_wfp4_bf16_t32x384_gs_qgb6_stream_fp8",
+            "kernelName2": "cktile_a8w4_bm32",
+            "run_1stage": False,
+        },
+    ),
+    # The same Opus stage 1 before a v1 FlyDSL stage 2, which skips one 128-column
+    # block and reads 640 columns: with pad 192 it writes 576, and its host check
+    # rejects 128 (640 is no whole number of tiles); it gets 0 and writes all 768.
+    (
+        4096,
+        768,
+        192,
+        {
+            "block_m": 32,
+            "ksplit": 0,
+            "kernelName1": "opus_moe1_afp8_wfp4_bf16_t32x384_gs_qgb6_stream_fp8",
+            "kernelName2": "flydsl_moe2_afp8_wfp4_bf16_t32x128x128_atomic",
             "run_1stage": False,
         },
     ),

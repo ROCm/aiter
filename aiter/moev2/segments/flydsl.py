@@ -51,10 +51,12 @@ def _stage1_inter_dim_pad(kernelName2, inter_dim, intermediate_pad, has_stage2_b
     Stage 1 leaves its uninitialized output unwritten in those columns, so it gets only
     the columns its stage 2 skips: the Opus stage 2 reads the unpadded width, the v1
     FlyDSL one skips whole 128-column blocks of the last K tile it runs with
-    (resolve_flydsl_stage2_tile_k), CK-Tile whole 128-column blocks, and the v2 layout,
-    CK, bf16-activation v1 FlyDSL (a16w-mix) and biased v1 FlyDSL
-    (_get_padding_for_flydsl) ones read every column. Stage 1 computes the others: zero
-    from w1's zero padding, times w2's zero padding.
+    (resolve_flydsl_stage2_tile_k), and the v2 layout, CK, bf16-activation v1 FlyDSL
+    (a16w-mix) and biased v1 FlyDSL (_get_padding_for_flydsl) ones read every column.
+    CK-Tile gets 0 too: its fp8-activation (a8w4) pipeline takes no k_pad_zeros, and its
+    bf16-activation one skips them only in the tail of an even number of K loops. Stage
+    1 computes the columns it is not given: zero from w1's zero padding, times w2's zero
+    padding.
     """
     if not intermediate_pad:
         return 0
@@ -75,8 +77,6 @@ def _stage1_inter_dim_pad(kernelName2, inter_dim, intermediate_pad, has_stage2_b
             inter_dim, params2["tile_k"], warn=False
         )
         return min(tile_k2, intermediate_pad // 128 * 128)
-    if kernelName2.startswith("cktile_"):
-        return intermediate_pad // 128 * 128
     return 0
 
 

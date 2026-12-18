@@ -266,8 +266,11 @@ _OPUS_GS384_STAGE1 = "opus_moe1_afp8_wfp4_bf16_t32x384_gs_qgb6_stream_fp8"
             64,
             0,
         ),
-        # Stage 2s that skip whole 128-column blocks: at most tile_k for v1 FlyDSL.
-        (dtypes.fp8, 512, _FP8_STAGE1, "cktile_a8w4_bm32", 192, 128),
+        # CK-Tile's a8w4 pipeline takes no k_pad_zeros: it reads every column, with
+        # an even (512) or odd (768) number of 256-column K loops.
+        (dtypes.fp8, 512, _FP8_STAGE1, "cktile_a8w4_bm32", 192, 0),
+        (dtypes.fp8, 768, _FP8_STAGE1, "cktile_a8w4_bm32", 192, 0),
+        # The v1 FlyDSL stage 2 skips whole 128-column blocks, at most its tile_k.
         (
             dtypes.fp4x2,
             INTER_DIM,
@@ -314,9 +317,10 @@ _OPUS_GS384_STAGE1 = "opus_moe1_afp8_wfp4_bf16_t32x384_gs_qgb6_stream_fp8"
                 reason="the Opus stage 2 runs only on gfx950",
             ),
         ),
+        # An Opus stage 1 before CK-Tile gets 0 too.
+        (dtypes.fp8, 768, _OPUS_GS384_STAGE1, "cktile_a8w4_bm32", 192, 0),
         # An Opus stage 1 writes whole tiles: 192 columns for t*x384_gs, so not
         # 768 - 128 = 640 but all 768; 128 for t*x256_gs, so 640.
-        (dtypes.fp8, 768, _OPUS_GS384_STAGE1, "cktile_a8w4_bm32", 192, 0),
         (
             dtypes.fp8,
             768,
@@ -329,7 +333,7 @@ _OPUS_GS384_STAGE1 = "opus_moe1_afp8_wfp4_bf16_t32x384_gs_qgb6_stream_fp8"
             dtypes.fp8,
             768,
             "opus_moe1_afp8_wfp4_bf16_t32x256_gs_qgb4_fp8",
-            "cktile_a8w4_bm32",
+            "flydsl_moe2_afp8_wfp4_bf16_t32x128x128_atomic",
             192,
             128,
         ),
