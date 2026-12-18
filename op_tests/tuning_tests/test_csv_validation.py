@@ -170,6 +170,8 @@ class TestCSVValidation(unittest.TestCase):
                 continue
             with open(path, newline="") as f:
                 for row in csv.DictReader(f):
+                    # scaleAB and bpreshuffle are part of the tuned-config key: a scaled or
+                    # preshuffled M=3 row must not stand in for a plain one
                     shape = (
                         int(row["M"]),
                         int(row["N"]),
@@ -177,6 +179,8 @@ class TestCSVValidation(unittest.TestCase):
                         row["bias"],
                         row["dtype"],
                         row["outdtype"],
+                        row["scaleAB"],
+                        row["bpreshuffle"],
                     )
                     if "untuned" in name:
                         untuned.add(shape)
