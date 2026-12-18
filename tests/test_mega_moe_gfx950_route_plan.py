@@ -2791,18 +2791,14 @@ def test_kimi_k3_fused_layout():
     assert not fused_layout_supported(**KIMI_K26, act="situv2")
 
 
-def test_a8w8_fused_only_plan_and_specs(dry):
-    """quant='a8w8' (MXFP8 x MXFP8) is fused-only on gfx950: builds small- and large-input routes,
-    refuses non-routed / unsupported / bf16-wire large instances and staged calls, carries
-    ('w_dtype', 'fp8') in large_m_kernel_specs, and leaves a8w4/a4w4 specs unchanged."""
-    import torch
-
+def test_a8w8_plan_and_large_m_specs():
+    """quant='a8w8' plans fused-only routes, adds ('w_dtype', 'fp8') and khalf_pipe on large_m,
+    and leaves a8w4/a4w4 specs unchanged."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import fused_quant
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
         LargeMRuntime,
         large_m_kernel_specs,
     )
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
 
     assert fused_quant("fp8") == "a8w4"
     assert fused_quant("fp4") == "a4w4"
@@ -2810,7 +2806,6 @@ def test_a8w8_fused_only_plan_and_specs(dry):
     with pytest.raises(ValueError, match="unsupported fused quant"):
         fused_quant("fp4", "fp8")
 
-    # Plan: fused_only=True for a8w8, refuses staged-only plan.
     plan = build_mega_moe_bundle_plan(
         2048,
         a_dtype="fp8",
@@ -2828,7 +2823,6 @@ def test_a8w8_fused_only_plan_and_specs(dry):
             2048, a_dtype="fp8", w_dtype="fp8", **V41_FLASH_EP4_SHAPE
         )
 
-    # Specs: a8w8 adds ('w_dtype', 'fp8') and enables khalf_pipe for single-buffered FP8 B; a8w4/a4w4 omit 'w_dtype'.
     cfg_a8w4 = select_fused_config(2048, 2048, quant="a8w4", **V41_FLASH_EP4_SHAPE)
     cfg_a8w8 = select_fused_config(2048, 2048, quant="a8w8", **V41_FLASH_EP4_SHAPE)
     assert cfg_a8w8 == replace(
@@ -2860,52 +2854,98 @@ def test_a8w8_fused_only_plan_and_specs(dry):
     assert dict(s2_fp8)["g1_khalf"] == 1
     assert c_fp8 == c_fp4
 
-    # Dry-run MegaMoEV2 construction for EP4 V4.1-Flash (interleaved + separated) and EP8 Kimi-K3.
-    for layout_name, w1_gate_up, mtpr in (
-        ("v41_flash_ep4", "interleaved", 2048),
-        ("v41_flash_ep4", "separated", 2048),
-        ("v41_flash_ep8", "interleaved", 2048),
-        ("kimi_k3_ep8", "interleaved", 2048),
-    ):
-        shape = _ROUTED_LAYOUTS[layout_name]
-        inst = _routed_instance_kw(layout_name)
-        job = {
-            "quant": "a8w8",
-            "experts_per_rank": shape["experts_per_rank"],
-            "model_dim": shape["model_dim"],
-            "inter_dim": shape["inter_dim"],
-            "w1_gate_up": w1_gate_up,
-        }
-        weights = aot._weights(job, dry)
-        assert weights["w1"].dtype == torch.float8_e4m3fn
-        assert weights["w2"].dtype == torch.float8_e4m3fn
-        moe = MegaMoEV2(
-            rank=0,
-            world_size=shape["world_size"],
-            model_dim=shape["model_dim"],
-            inter_dim=shape["inter_dim"],
-            experts=shape["world_size"] * shape["experts_per_rank"],
-            quant="a8w8",
-            max_tok_per_rank=mtpr,
-            routed=True,
-            w1_gate_up=w1_gate_up,
-            **inst,
-            **weights,
-        )
-        assert moe._w_dtype == "fp8" and moe._a_dtype == "fp8"
-        assert moe._bundle_plan.fused_only
-        assert moe.comb_op is None and moe._s1_op is None
-        assert moe._large_m is not None and moe._large_m._w_dtype == "fp8"
-        if w1_gate_up == "separated":
-            assert moe._small_m_runtimes == []
-        else:
-            assert moe._small_m_runtimes and all(
-                rt._w_dtype == "fp8" for rt in moe._small_m_runtimes
-            )
-        with pytest.raises(ValueError, match="fused-only"):
-            moe._staged_route()
 
-    # Refusals: routed=False, unsupported layout, bf16 combine wire at large mtpr, wrong weight bytes.
+@pytest.mark.parametrize(
+    "layout_name, w1_gate_up",
+    [
+        ("v41_flash_ep4", "interleaved"),
+        ("v41_flash_ep4", "separated"),
+        ("v41_flash_ep8", "interleaved"),
+        ("kimi_k3_ep8", "interleaved"),
+    ],
+)
+def test_a8w8_dry_run_construction_and_shared_in_disabled(dry, layout_name, w1_gate_up):
+    """Dry-run MegaMoEV2 a8w8 builds fused-only runtimes, refuses staged calls, and disables
+    fused v41_shared on both SmallMRuntime and LargeMRuntime (clean dense fallback)."""
+    import torch
+
+    from aiter.aot.flydsl import mega_moe as aot
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+    from aiter.ops.flydsl.kernels.mega_moe.weights import SharedExpertInput
+
+    shape = _ROUTED_LAYOUTS[layout_name]
+    job = {
+        "quant": "a8w8",
+        "experts_per_rank": shape["experts_per_rank"],
+        "model_dim": shape["model_dim"],
+        "inter_dim": shape["inter_dim"],
+        "w1_gate_up": w1_gate_up,
+    }
+    weights = aot._weights(job, dry)
+    assert weights["w1"].dtype == torch.float8_e4m3fn
+    assert weights["w2"].dtype == torch.float8_e4m3fn
+    moe = MegaMoEV2(
+        rank=0,
+        world_size=shape["world_size"],
+        model_dim=shape["model_dim"],
+        inter_dim=shape["inter_dim"],
+        experts=shape["world_size"] * shape["experts_per_rank"],
+        quant="a8w8",
+        max_tok_per_rank=2048,
+        routed=True,
+        w1_gate_up=w1_gate_up,
+        **_routed_instance_kw(layout_name),
+        **weights,
+    )
+    assert moe._w_dtype == "fp8" and moe._a_dtype == "fp8"
+    assert moe._bundle_plan.fused_only and moe.comb_op is None and moe._s1_op is None
+    assert moe._large_m is not None and moe._large_m._w_dtype == "fp8"
+    if w1_gate_up == "separated":
+        assert moe._small_m_runtimes == []
+    else:
+        assert moe._small_m_runtimes and all(
+            rt._w_dtype == "fp8" for rt in moe._small_m_runtimes
+        )
+    with pytest.raises(ValueError, match="fused-only"):
+        moe._staged_route()
+    # shared_in_ready() must be False/0 on a8w8 (even on V4.1-Flash with fitting tensors).
+    md, idim = shape["model_dim"], shape["inter_dim"]
+    shared = SharedExpertInput(
+        torch.empty((64, md), dtype=torch.uint8, device=dry),
+        torch.empty((64, md // 32), dtype=torch.uint8, device=dry),
+        torch.empty((2 * idim, md), dtype=torch.uint8, device=dry),
+        torch.empty((2 * idim // 32, md // 32), dtype=torch.uint8, device=dry),
+        torch.empty((md, idim), dtype=torch.uint8, device=dry),
+        torch.empty((md // 32, idim // 32), dtype=torch.uint8, device=dry),
+        lambda: None,
+    )
+    assert shared.fits(64, md, idim, dry)
+    assert not moe._large_m.shared_in_ready(64, shared)
+    for rt in moe._small_m_runtimes:
+        assert not rt.shared_in_ready(64, shared)
+
+
+def _misaligned_view(tensor):
+    """Contiguous slice of the same shape/dtype/device at storage_offset=1 (non-16B-aligned)."""
+    import torch
+
+    buf = torch.empty(tensor.numel() + 16, dtype=tensor.dtype, device=tensor.device)
+    view = buf[1 : 1 + tensor.numel()].view(tensor.shape)
+    assert view.is_contiguous() and view.data_ptr() % 16 != 0
+    return view
+
+
+def test_a8w8_weight_validation_and_rebinding(dry):
+    """Mode-aware a8w8 weight validation, 16-byte alignment, direct runtime checks, and
+    bind_weights alias/rejection behavior."""
+    import torch
+
+    from aiter.aot.flydsl import mega_moe as aot
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import LargeMRuntime
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import SmallMRuntime
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+    from aiter.utility import dtypes
+
     ep4_job = {
         "quant": "a8w8",
         "experts_per_rank": 96,
@@ -2914,6 +2954,7 @@ def test_a8w8_fused_only_plan_and_specs(dry):
         "w1_gate_up": "interleaved",
     }
     ep4_w = aot._weights(ep4_job, dry)
+    fp4_w = aot._weights({**ep4_job, "quant": "a8w4"}, dry)
     base_kw = {
         "rank": 0,
         "world_size": 4,
@@ -2925,62 +2966,80 @@ def test_a8w8_fused_only_plan_and_specs(dry):
         "max_tok_per_rank": 2048,
         "swiglu_limit": 10.0,
     }
+
+    def build(w_overrides=None, **kw_overrides):
+        return MegaMoEV2(
+            **{**base_kw, "routed": True, **kw_overrides},
+            **{**ep4_w, **(w_overrides or {})},
+        )
+
+    # Route / layout refusals.
     with pytest.raises(ValueError, match="fused-only"):
-        MegaMoEV2(**base_kw, routed=False, **ep4_w)
+        build(routed=False)
     with pytest.raises(ValueError, match="fused-only"):
-        MegaMoEV2(**{**base_kw, "swiglu_limit": 0.0}, routed=True, **ep4_w)
+        build(swiglu_limit=0.0)
     with pytest.raises(ValueError, match="takes no staged route"):
-        MegaMoEV2(**base_kw, routed=True, combine_wire="bf16", **ep4_w)
-    fp4_w = aot._weights({**ep4_job, "quant": "a8w4"}, dry)
+        build(combine_wire="bf16")
+
+    # Construction validation: non-tensor, dtypes, byte extents, device, and 16B alignment.
+    with pytest.raises(TypeError, match="w1 must be a torch.Tensor"):
+        build({"w1": None})
     with pytest.raises(ValueError, match="must have dtype in"):
-        MegaMoEV2(**base_kw, routed=True, **fp4_w)
-    # Reject incompatible FP8 weight encodings (e.g. fnuz / e5m2) and non-scale dtypes.
+        build(fp4_w)
     for bad_w_dtype in (torch.float8_e4m3fnuz, torch.float8_e5m2):
-        with pytest.raises(ValueError, match="w1 must have dtype in"):
-            MegaMoEV2(
-                **base_kw,
-                routed=True,
-                **{**ep4_w, "w1": ep4_w["w1"].view(bad_w_dtype)},
-            )
-        with pytest.raises(ValueError, match="w2 must have dtype in"):
-            MegaMoEV2(
-                **base_kw,
-                routed=True,
-                **{**ep4_w, "w2": ep4_w["w2"].view(bad_w_dtype)},
-            )
-    for scale_key in ("w1_scale", "w2_scale"):
-        with pytest.raises(ValueError, match=f"{scale_key} must have dtype in"):
-            MegaMoEV2(
-                **base_kw,
-                routed=True,
-                **{**ep4_w, scale_key: ep4_w[scale_key].view(torch.float8_e4m3fn)},
-            )
-    # Reject truncated weights (exact bytes) and truncated scales (minimum bytes); accept padded scales and uint8 views.
-    with pytest.raises(ValueError, match=r"w1 has .* expected .* \(MXFP8\)"):
-        MegaMoEV2(
-            **base_kw,
-            routed=True,
-            **{**ep4_w, "w1": torch.empty((1,), dtype=torch.float8_e4m3fn, device=dry)},
-        )
-    with pytest.raises(ValueError, match=r"w2 has .* expected .* \(MXFP8\)"):
-        MegaMoEV2(
-            **base_kw,
-            routed=True,
-            **{**ep4_w, "w2": torch.empty((1,), dtype=torch.float8_e4m3fn, device=dry)},
-        )
-    for scale_key in ("w1_scale", "w2_scale"):
+        for key in ("w1", "w2"):
+            with pytest.raises(ValueError, match=f"{key} must have dtype in"):
+                build({key: ep4_w[key].view(bad_w_dtype)})
+    for key in ("w1_scale", "w2_scale"):
+        with pytest.raises(ValueError, match=f"{key} must have dtype in"):
+            build({key: ep4_w[key].view(torch.float8_e4m3fn)})
+    for key in ("w1", "w2"):
+        with pytest.raises(ValueError, match=rf"{key} has .* expected .* \(MXFP8\)"):
+            build({key: torch.empty((1,), dtype=torch.float8_e4m3fn, device=dry)})
+    for key in ("w1_scale", "w2_scale"):
         with pytest.raises(
-            ValueError, match=rf"{scale_key} has .* expected at least .* \(MXFP8\)"
+            ValueError, match=rf"{key} has .* expected at least .* \(MXFP8\)"
         ):
-            MegaMoEV2(
-                **base_kw,
-                routed=True,
-                **{
+            build({key: torch.empty((1,), dtype=torch.uint8, device=dry)})
+    for key in ("w1", "w1_scale", "w2", "w2_scale"):
+        cpu_t = torch.empty(ep4_w[key].shape, dtype=ep4_w[key].dtype, device="cpu")
+        with pytest.raises(ValueError, match=f"{key} is on cpu; expected {dry}"):
+            build({key: cpu_t})
+        with pytest.raises(ValueError, match=f"{key} must be 16-byte aligned"):
+            build({key: _misaligned_view(ep4_w[key])})
+
+    # Direct SmallMRuntime and LargeMRuntime validation (bypasses MegaMoEV2.__init__).
+    for cls, mtpr in ((SmallMRuntime, 256), (LargeMRuntime, 2048)):
+        rt_kw = {**base_kw, "max_tok_per_rank": mtpr}
+        for bad_w, match in (
+            (fp4_w, "must have dtype in"),
+            (
+                {**ep4_w, "w1": ep4_w["w1"].view(torch.float8_e5m2)},
+                "must have dtype in",
+            ),
+            (
+                {
                     **ep4_w,
-                    scale_key: torch.empty((1,), dtype=torch.uint8, device=dry),
+                    "w2": torch.empty(
+                        ep4_w["w2"].shape, dtype=ep4_w["w2"].dtype, device="cpu"
+                    ),
                 },
-            )
-    padded_and_u8 = {
+                "is on cpu",
+            ),
+            (
+                {
+                    **ep4_w,
+                    "w1": torch.empty((1,), dtype=torch.float8_e4m3fn, device=dry),
+                },
+                r"expected .* \(MXFP8\)",
+            ),
+            ({**ep4_w, "w1": _misaligned_view(ep4_w["w1"])}, "16-byte aligned"),
+        ):
+            with pytest.raises(ValueError, match=match):
+                cls(**rt_kw, **bad_w)
+
+    # Valid uint8 construction + padded scales, alias rebinding, and FP4/misaligned rebind refusals.
+    u8_w = {
         "w1": ep4_w["w1"].view(torch.uint8),
         "w1_scale": torch.empty(
             (ep4_w["w1_scale"].numel() + 256,), dtype=torch.uint8, device=dry
@@ -2990,12 +3049,37 @@ def test_a8w8_fused_only_plan_and_specs(dry):
             (ep4_w["w2_scale"].numel() + 256,), dtype=torch.uint8, device=dry
         ),
     }
-    MegaMoEV2(**base_kw, routed=True, **padded_and_u8)
-    # Reject tensors on the wrong device (e.g. CPU) before constructing runtimes.
-    for key in ("w1", "w1_scale", "w2", "w2_scale"):
-        cpu_tensor = torch.empty(ep4_w[key].shape, dtype=ep4_w[key].dtype, device="cpu")
-        with pytest.raises(ValueError, match=f"{key} is on cpu; expected {dry}"):
-            MegaMoEV2(**base_kw, routed=True, **{**ep4_w, key: cpu_tensor})
+    moe_u8 = build(u8_w)
+    # fp4x2 of the same shape must NOT rebind onto a uint8-built a8w8 instance or its runtimes.
+    fp4_same_shape = {
+        **u8_w,
+        "w1": u8_w["w1"].view(dtypes.fp4x2),
+        "w2": u8_w["w2"].view(dtypes.fp4x2),
+    }
+    for target in (moe_u8, moe_u8._large_m, moe_u8._small_m_runtimes[0]):
+        with pytest.raises(ValueError, match="bind_weights: w1"):
+            target.bind_weights(**fp4_same_shape)
+    # Valid float8_e4m3fn <-> uint8 alias rebinding in both directions.
+    fp8_same_scales = {
+        **u8_w,
+        "w1": u8_w["w1"].view(torch.float8_e4m3fn),
+        "w2": u8_w["w2"].view(torch.float8_e4m3fn),
+    }
+    moe_u8.bind_weights(**fp8_same_scales)
+    moe_fp8 = build()
+    moe_fp8.bind_weights(
+        ep4_w["w1"].view(torch.uint8),
+        ep4_w["w1_scale"].view(torch.uint8),
+        ep4_w["w2"].view(torch.uint8),
+        ep4_w["w2_scale"].view(torch.uint8),
+    )
+    # Refused bind_weights (misaligned or wrong FP8 encoding) must not mutate bound state.
+    prev = (moe_fp8._s1_w1, moe_fp8._s1_w1_scale, moe_fp8.w2, moe_fp8.w2_scale)
+    with pytest.raises(ValueError, match="bind_weights: w1 must be 16-byte aligned"):
+        moe_fp8.bind_weights(**{**ep4_w, "w1": _misaligned_view(ep4_w["w1"])})
+    with pytest.raises(ValueError, match="bind_weights: w2"):
+        moe_fp8.bind_weights(**{**ep4_w, "w2": ep4_w["w2"].view(torch.float8_e5m2)})
+    assert (moe_fp8._s1_w1, moe_fp8._s1_w1_scale, moe_fp8.w2, moe_fp8.w2_scale) == prev
 
 
 def test_a8w8_aot_production_jobs_all_supported(dry):

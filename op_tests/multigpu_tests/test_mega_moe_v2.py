@@ -928,27 +928,7 @@ def _run_size(moe, x, weights, ids, ref_weights, args, rank, world, device):
     def end_to_end():
         state["output"] = _fwd(moe, x, weights, ids)
 
-    if moe._w_dtype == "fp8":
-        e2e_ms = _time_graph(end_to_end, device, args.iters)
-        graph_output = state["output"][:tokens]
-        graph_replay_exact = torch.tensor(
-            int(torch.equal(graph_output, eager_output)),
-            dtype=torch.int32,
-            device=device,
-        )
-        dist.all_reduce(graph_replay_exact, op=dist.ReduceOp.MIN)
-        if not int(graph_replay_exact.item()):
-            raise AssertionError(f"bs={tokens} CUDA Graph replay changed the output")
-        route_name, route_cap = moe._bundle_plan.route_for_call(moe.mtpr)
-        if rank == 0:
-            print(
-                f"[MEGA-V2] bs={tokens} relL2={rel_l2:.6f} "
-                f"route={route_name}:{route_cap} "
-                f"graph_replay=PASS "
-                f"e2e={e2e_ms[0]:.4f}/{e2e_ms[1]:.4f}ms mean/max",
-                flush=True,
-            )
-    else:
+    if moe._w_dtype != "fp8":
         x_q, scale = moe.quantize(x)
 
         def stage1():
@@ -961,30 +941,33 @@ def _run_size(moe, x, weights, ids, ref_weights, args, rank, world, device):
         stage1()
         _barrier()
         stage2_ms = _time_graph(stage2, device, args.iters)
-        e2e_ms = _time_graph(end_to_end, device, args.iters)
-        graph_output = state["output"][:tokens]
-        graph_replay_exact = torch.tensor(
-            int(torch.equal(graph_output, eager_output)),
-            dtype=torch.int32,
-            device=device,
-        )
-        dist.all_reduce(graph_replay_exact, op=dist.ReduceOp.MIN)
-        if not int(graph_replay_exact.item()):
-            raise AssertionError(f"bs={tokens} CUDA Graph replay changed the output")
-        sbm = int(moe._s1_active_tile_m)
-        gemm2_bm = int(moe._g2_active_block_m)
-        p2p_quant = moe._active_config.p2p_quant
-        if rank == 0:
-            print(
-                f"[MEGA-V2] bs={tokens} relL2={rel_l2:.6f} "
+    e2e_ms = _time_graph(end_to_end, device, args.iters)
+    graph_output = state["output"][:tokens]
+    graph_replay_exact = torch.tensor(
+        int(torch.equal(graph_output, eager_output)),
+        dtype=torch.int32,
+        device=device,
+    )
+    dist.all_reduce(graph_replay_exact, op=dist.ReduceOp.MIN)
+    if not int(graph_replay_exact.item()):
+        raise AssertionError(f"bs={tokens} CUDA Graph replay changed the output")
+    if rank == 0:
+        if moe._w_dtype == "fp8":
+            route_name, route_cap = moe._bundle_plan.route_for_call(moe.mtpr)
+            detail = f"route={route_name}:{route_cap} graph_replay=PASS"
+        else:
+            detail = (
                 f"path={'fixed' if moe._s1_fixed_slot else 'compact'} "
-                f"graph_replay=PASS "
-                f"p2p_quant={p2p_quant} SBM={sbm} G2_BM={gemm2_bm} "
+                f"graph_replay=PASS p2p_quant={moe._active_config.p2p_quant} "
+                f"SBM={int(moe._s1_active_tile_m)} G2_BM={int(moe._g2_active_block_m)} "
                 f"stage1={stage1_ms[0]:.4f}/{stage1_ms[1]:.4f}ms "
-                f"stage2={stage2_ms[0]:.4f}/{stage2_ms[1]:.4f}ms "
-                f"e2e={e2e_ms[0]:.4f}/{e2e_ms[1]:.4f}ms mean/max",
-                flush=True,
+                f"stage2={stage2_ms[0]:.4f}/{stage2_ms[1]:.4f}ms"
             )
+        print(
+            f"[MEGA-V2] bs={tokens} relL2={rel_l2:.6f} {detail} "
+            f"e2e={e2e_ms[0]:.4f}/{e2e_ms[1]:.4f}ms mean/max",
+            flush=True,
+        )
     if args.pad_tail_rows:
         _check_pad_tail(moe, x, weights, ids, ref_weights, args, rank, device)
 
@@ -1165,18 +1148,22 @@ def _check_large_m_edges(
             else ("a4w4" if moe._a_dtype == "fp4" else "a8w4")
         ),
         "swiglu_limit": moe.swiglu_limit,
+        "act": moe.act,
     }
+    bad_act = "silu" if moe.act != "silu" else "situv2"
     if not fused_layout_supported(**layout) or fused_layout_supported(
-        act="situv2", **layout
+        **{**layout, "act": bad_act}
     ):
-        raise AssertionError("the large/small-input paths must be gated to SiLU")
+        raise AssertionError(
+            f"the large/small-input paths must be gated to act={moe.act!r}"
+        )
     # The small-input kernel shards its work over 8 XCDs: a 4-XCD (128-CU) part is not eligible.
     if not small_m_cu_supported(256) or small_m_cu_supported(128):
         raise AssertionError("the small-input path must be gated to 8-XCD parts")
     if rank == 0:
         print(
             f"[LARGE-M] bs={tokens} explicit_stream=PASS "
-            f"rank_local_mask={'PASS' if check_mask else 'SKIP'} silu_gate=PASS "
+            f"rank_local_mask={'PASS' if check_mask else 'SKIP'} act_gate=PASS "
             f"strided_weights=PASS xcd_gate=PASS slot_refusal={slot_refusal} "
             "scale_dtype=PASS null_stream=PASS",
             flush=True,
@@ -3137,24 +3124,22 @@ def _run_sizes(args, rank, world, device):
             _install_config_policy(moe, config_tokens, args.unify_fields)
         if rank_tokens:
             if moe._w_dtype == "fp8":
-                route_name, route_cap = moe._bundle_plan.route_for_call(moe.mtpr)
-                configs = [None] * world
-                dist.all_gather_object(
-                    configs, (rank, local_batch_size, route_name, route_cap)
+                entry = (
+                    rank,
+                    local_batch_size,
+                    *moe._bundle_plan.route_for_call(moe.mtpr),
                 )
             else:
                 selected = moe._select_config(local_batch_size)
-                configs = [None] * world
-                dist.all_gather_object(
-                    configs,
-                    (
-                        rank,
-                        local_batch_size,
-                        selected.stage1,
-                        selected.stage2,
-                        selected.p2p_quant,
-                    ),
+                entry = (
+                    rank,
+                    local_batch_size,
+                    selected.stage1,
+                    selected.stage2,
+                    selected.p2p_quant,
                 )
+            configs = [None] * world
+            dist.all_gather_object(configs, entry)
             if rank == 0:
                 for config in configs:
                     print(f"[CONFIG] {config}", flush=True)

@@ -95,6 +95,7 @@ from .weights import (
     check_bindable,
     check_forward_inputs,
     contiguous_weights,
+    validate_weights,
     weight_spec,
 )
 
@@ -3350,6 +3351,14 @@ class SmallMRuntime:
             if not (quant == "a4w4" and self.mtpr in (256, 512)
                     and (self.world_size, self.epr, self.model_dim, self.inter_dim) == M31_EP8_LAYOUT):
                 raise ValueError("m31_full_a4w4 requires M3.1 EP8 A4W4 and capacity 256 or 512")
+        validate_weights(
+            (w1, w1_scale, w2, w2_scale),
+            w_dtype=self._w_dtype,
+            epr=self.epr,
+            model_dim=self.model_dim,
+            inter_dim=self.inter_dim,
+            device=self.dev,
+        )
         # Built directly, the runtime checks the layout MegaMoEV2 gates it to (the kernel splits its
         # work over 8 XCDs and bakes in the FUSED_LAYOUTS shapes), instead of failing at compile.
         if not (
@@ -3388,15 +3397,21 @@ class SmallMRuntime:
         tok_done_block_n = {config.stage2.block_n for config in self._configs.values() if config.fused_stage1.tok_done}
         assert len(tok_done_block_n) <= 1, f"tok_done buckets disagree on the GEMM2 block_n: {tok_done_block_n}"
         self._protocol = self._configs[1].fused_stage1
-        # shared_in (V4.1-Flash main-model layouts; the SwiGLU-OAI shared_in layouts with FP8 payload rows): the
-        # kernel variants that compute the shared expert too.
+        # shared_in (V4.1-Flash main-model layouts; the SwiGLU-OAI shared_in layouts with FP8 payload rows;
+        # a8w8 falls back to shared_in.dense()): the kernel variants that compute the shared expert too.
         layout = (self.world_size, self.epr, self.model_dim, self.inter_dim)
         # (m31_full_a4w4: the shared expert stays MXFP8 next to the FP4 routed rows.)
         self._shared_oai = (
-            self.act == "swigluoai" and (self._a_dtype == "fp8" or self._m31_full_a4w4)
+            self._w_dtype != "fp8"
+            and self.act == "swigluoai"
+            and (self._a_dtype == "fp8" or self._m31_full_a4w4)
             and swigluoai_shared_in_layout(*layout)
         )
-        self._v41_shared = self.swiglu_limit > 0 and (v41_shared_in_layout(*layout) or self._shared_oai)
+        self._v41_shared = (
+            self._w_dtype != "fp8"
+            and self.swiglu_limit > 0
+            and (v41_shared_in_layout(*layout) or self._shared_oai)
+        )
         # The SH_SYNC area holds one GEMM1 count and ready word per 32-row m-tile of SMALL_M_MAX_MTPR rows.
         assert not self._v41_shared or self.mtpr <= SMALL_M_MAX_MTPR, "shared_in: SH_SYNC sized for SMALL_M_MAX_MTPR"
         if self._m31_full_a4w4:
@@ -3448,7 +3463,7 @@ class SmallMRuntime:
         # them keeps their pointers even after another bind_weights() call.
         self._construction_weights = contiguous_weights((w1, w1_scale, w2, w2_scale))
         w1, w1_scale, w2, w2_scale = self._construction_weights
-        self._weight_spec = weight_spec(self._construction_weights)
+        self._weight_spec = weight_spec(self._construction_weights, w_dtype=self._w_dtype)
         self.w2 = w2
         self.w2_scale = w2_scale
         self._build(w1, w1_scale)
@@ -3631,7 +3646,7 @@ class SmallMRuntime:
         reused afterwards, including inside captured graphs. A refused binding
         leaves the previous one in place.
         """
-        check_bindable((w1, w1_scale, w2, w2_scale), self._weight_spec)
+        check_bindable((w1, w1_scale, w2, w2_scale), self._weight_spec, w_dtype=self._w_dtype)
         w1_bytes, w1_scale_bytes = w1.view(torch.uint8), w1_scale.view(torch.uint8)
         disp = self.w2_dispatch_table(w2, w2_scale)
         self._s1_w1 = w1_bytes

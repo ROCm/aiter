@@ -113,6 +113,7 @@ from .weights import (
     check_bindable,
     check_forward_inputs,
     contiguous_weights,
+    validate_weights,
     weight_spec,
 )
 
@@ -6471,15 +6472,25 @@ class LargeMRuntime:
         if self.swiglu_limit < 0:
             raise ValueError("swiglu_limit must be non-negative")
         self.post_gemm2_rmsnorm = bool(post_gemm2_rmsnorm)
-        # shared_in (V4.1-Flash main-model layouts only): the combine adds the routed sum to the shared expert.
+        # shared_in (V4.1-Flash main-model layouts only; a8w8 falls back to shared_in.dense()):
+        # the combine adds the routed sum to the shared expert.
         # The shared_in combine has no post-GEMM2 RMSNorm: a norm instance runs shared_in dense.
         self._v41_shared = (
-            self.swiglu_limit > 0
+            self._w_dtype != "fp8"
+            and self.swiglu_limit > 0
             and not self.post_gemm2_rmsnorm
             and v41_shared_in_layout(self.world_size, self.epr, self.model_dim, self.inter_dim)
         )
         self.post_gemm2_rms_zero_centered = bool(post_gemm2_rms_zero_centered)
         self.dev = torch.device("cuda", rank if device is None else device)
+        validate_weights(
+            (w1, w1_scale, w2, w2_scale),
+            w_dtype=self._w_dtype,
+            epr=self.epr,
+            model_dim=self.model_dim,
+            inter_dim=self.inter_dim,
+            device=self.dev,
+        )
         self.max_recv = self.world_size * self.mtpr
         self._s1_scale_dim = self.model_dim // 32
         # fmt: off
@@ -6504,7 +6515,7 @@ class LargeMRuntime:
         # them keeps their pointers even after another bind_weights() call.
         self._construction_weights = contiguous_weights((w1, w1_scale, w2, w2_scale))
         w1, w1_scale, w2, w2_scale = self._construction_weights
-        self._weight_spec = weight_spec(self._construction_weights)
+        self._weight_spec = weight_spec(self._construction_weights, w_dtype=self._w_dtype)
         # (MegaMoEConfig, layer slot, W1 / W1 scale / W2 / W2 scale pointers) -> bound persistent-kernel
         # launch (_bind_fused_launch). MegaMoEV2 rebinds weights by assigning the weight attributes, not
         # through bind_weights(), so the key carries the pointers the cached launch captured.
@@ -6742,7 +6753,7 @@ class LargeMRuntime:
 
     def bind_weights(self, w1, w1_scale, w2, w2_scale) -> None:
         """Bind layer weights; launch arguments capture these exact pointers."""
-        check_bindable((w1, w1_scale, w2, w2_scale), self._weight_spec)
+        check_bindable((w1, w1_scale, w2, w2_scale), self._weight_spec, w_dtype=self._w_dtype)
         # Cached launches captured the previous weight pointers.
         self._launch_cache.clear()
         w1_bytes, w1_scale_bytes = w1.view(torch.uint8), w1_scale.view(torch.uint8)
