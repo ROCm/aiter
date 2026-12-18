@@ -590,6 +590,7 @@ def opus_moe_stage2_a8w4_fwd(
     token_num: int | None = None,
     topk: int | None = None,
     route_out_dtype: str | None = None,
+    scatter_intermediate: dict | None = None,
 ) -> Tensor:
     """Run Stage2 and fold route-output reduction into one shared path."""
 
@@ -639,6 +640,14 @@ def opus_moe_stage2_a8w4_fwd(
         token_num=token_num,
         topk=topk,
     )
+    if scatter_intermediate is not None and route_output.dtype == torch.uint8:
+        scatter_intermediate.update(
+            route_out=route_output,
+            topk=int(topk),
+            M=int(token_num),
+            model_dim=w2.shape[1],
+        )
+        return out
     return opus_moe_stage2_reduce_token_slot_route_output_fwd(
         route_output,
         out=out,
@@ -669,9 +678,15 @@ def opus_a8w4_stage2_wrapper(
     topk_ids=None,
     stage2_fp8_enabled: bool = True,
     block_m: int = _DEFAULT_SORT_BLOCK_M,
+    scatter_intermediate: dict | None = None,
     **_kwargs,
 ):
+    """``scatter_intermediate``: as in ``_flydsl_v2_stage2_wrapper``. With an
+    MXFP8 route output, gets ``route_out`` (uint8 per-slot rows), ``topk``, ``M``
+    and ``model_dim`` instead of ``out``; otherwise stays empty."""
     del w1, model_dim_pad, block_m, _kwargs
+    if scatter_intermediate is not None:
+        scatter_intermediate.clear()
     named_instance = opus_a8w4_stage2_instance_from_name(kernelName)
     if named_instance is None:
         raise ValueError(f"Invalid Opus A8W4 stage2 kernel name: {kernelName}")
@@ -727,6 +742,7 @@ def opus_a8w4_stage2_wrapper(
             token_num=int(token_num),
             topk=int(topk),
             route_out_dtype=route_out_dtype,
+            scatter_intermediate=scatter_intermediate,
         )
 
     if launch.route_out_fp8:
