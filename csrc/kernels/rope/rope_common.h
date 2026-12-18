@@ -570,8 +570,14 @@ __device__ __forceinline__ void load_cos_sin_uncached_vec(float (&cos_0)[VecPair
     if constexpr(RotateStyle == ROTATE_STYLE_NEOX)
     {
         auto v_f0 = g_freqs.template _load<VecPairs>(byte_offset_f + did * elem_bytes);
+#if __clang_major__ < 20
+        opus::static_for<VecPairs>([&](auto i) {
+            sincosf(opus::scalar_to_fp32(v_f0[i.value]), &sin_0[i.value], &cos_0[i.value]);
+        });
+#else
         opus::static_for<VecPairs>(
             [&](auto i) { sincosf(float(v_f0[i.value]), &sin_0[i.value], &cos_0[i.value]); });
+#endif
 
         if constexpr(ReuseFreqsFrontPart)
         {
@@ -587,12 +593,20 @@ __device__ __forceinline__ void load_cos_sin_uncached_vec(float (&cos_0)[VecPair
             opus::static_for<VecPairs>([&](auto i) {
                 if constexpr(IsForward)
                 {
+#if __clang_major__ < 20
+                    sincosf(opus::scalar_to_fp32(v_f1[i.value]), &sin_1[i.value], &cos_1[i.value]);
+#else
                     sincosf(float(v_f1[i.value]), &sin_1[i.value], &cos_1[i.value]);
+#endif
                 }
                 else
                 {
                     sin_1[i.value] = sin_0[i.value]; // save sin(f0) from first loop
+#if __clang_major__ < 20
+                    sincosf(opus::scalar_to_fp32(v_f1[i.value]), &sin_0[i.value], &cos_1[i.value]);
+#else
                     sincosf(float(v_f1[i.value]), &sin_0[i.value], &cos_1[i.value]);
+#endif
                 }
             });
         }
@@ -603,7 +617,11 @@ __device__ __forceinline__ void load_cos_sin_uncached_vec(float (&cos_0)[VecPair
         {
             auto v_f = g_freqs.template _load<VecPairs>(byte_offset_f + did * elem_bytes);
             opus::static_for<VecPairs>([&](auto i) {
+#if __clang_major__ < 20
+                sincosf(opus::scalar_to_fp32(v_f[i.value]), &sin_0[i.value], &cos_0[i.value]);
+#else
                 sincosf(float(v_f[i.value]), &sin_0[i.value], &cos_0[i.value]);
+#endif
                 cos_1[i.value] = cos_0[i.value];
                 sin_1[i.value] = sin_0[i.value];
             });
@@ -615,7 +633,11 @@ __device__ __forceinline__ void load_cos_sin_uncached_vec(float (&cos_0)[VecPair
             {
                 auto v0  = g_freqs.template _load<1>(byte_offset_f + (did * 2) * elem_bytes);
                 auto v1  = g_freqs.template _load<1>(byte_offset_f + (did * 2 + 1) * elem_bytes);
+#if __clang_major__ < 20
+                float f0 = opus::scalar_to_fp32(v0[0]), f1 = opus::scalar_to_fp32(v1[0]);
+#else
                 float f0 = float(v0[0]), f1 = float(v1[0]);
+#endif
                 if constexpr(IsForward)
                 {
                     sincosf(f0, &sin_0[0], &cos_0[0]);
@@ -639,13 +661,23 @@ __device__ __forceinline__ void load_cos_sin_uncached_vec(float (&cos_0)[VecPair
                     float f0, f1;
                     if constexpr(idx0 < VecPairs)
                     {
+#if __clang_major__ < 20
+                        f0 = opus::scalar_to_fp32(v_lo[idx0]);
+                        f1 = opus::scalar_to_fp32(v_lo[idx1]);
+#else
                         f0 = float(v_lo[idx0]);
                         f1 = float(v_lo[idx1]);
+#endif
                     }
                     else
                     {
+#if __clang_major__ < 20
+                        f0 = opus::scalar_to_fp32(v_hi[idx0 - VecPairs]);
+                        f1 = opus::scalar_to_fp32(v_hi[idx1 - VecPairs]);
+#else
                         f0 = float(v_hi[idx0 - VecPairs]);
                         f1 = float(v_hi[idx1 - VecPairs]);
+#endif
                     }
                     if constexpr(IsForward)
                     {
@@ -692,8 +724,13 @@ __device__ __forceinline__ void load_cos_sin_cached_vec(float (&cos_0)[VecPairs]
         if constexpr(ReuseFreqsFrontPart)
         {
             opus::static_for<VecPairs>([&](auto i) {
+#if __clang_major__ < 20
+                cos_0[i.value] = opus::scalar_to_fp32(v_c0[i.value]);
+                sin_0[i.value] = opus::scalar_to_fp32(v_s0[i.value]);
+#else
                 cos_0[i.value] = float(v_c0[i.value]);
                 sin_0[i.value] = float(v_s0[i.value]);
+#endif
                 cos_1[i.value] = cos_0[i.value];
                 sin_1[i.value] = sin_0[i.value];
             });
@@ -707,17 +744,31 @@ __device__ __forceinline__ void load_cos_sin_cached_vec(float (&cos_0)[VecPairs]
             opus::static_for<VecPairs>([&](auto i) {
                 if constexpr(IsForward)
                 {
+#if __clang_major__ < 20
+                    cos_0[i.value] = opus::scalar_to_fp32(v_c0[i.value]);
+                    sin_0[i.value] = opus::scalar_to_fp32(v_s0[i.value]);
+                    cos_1[i.value] = opus::scalar_to_fp32(v_c1[i.value]);
+                    sin_1[i.value] = opus::scalar_to_fp32(v_s1[i.value]);
+#else
                     cos_0[i.value] = float(v_c0[i.value]);
                     sin_0[i.value] = float(v_s0[i.value]);
                     cos_1[i.value] = float(v_c1[i.value]);
                     sin_1[i.value] = float(v_s1[i.value]);
+#endif
                 }
                 else
                 {
+#if __clang_major__ < 20
+                    cos_0[i.value] = opus::scalar_to_fp32(v_c0[i.value]);
+                    sin_0[i.value] = opus::scalar_to_fp32(v_s1[i.value]);
+                    cos_1[i.value] = opus::scalar_to_fp32(v_c1[i.value]);
+                    sin_1[i.value] = opus::scalar_to_fp32(v_s0[i.value]);
+#else
                     cos_0[i.value] = float(v_c0[i.value]);
                     sin_0[i.value] = float(v_s1[i.value]);
                     cos_1[i.value] = float(v_c1[i.value]);
                     sin_1[i.value] = float(v_s0[i.value]);
+#endif
                 }
             });
         }
@@ -729,8 +780,13 @@ __device__ __forceinline__ void load_cos_sin_cached_vec(float (&cos_0)[VecPairs]
             auto v_c = g_cos.template _load<VecPairs>(byte_offset_f + did * elem_bytes);
             auto v_s = g_sin.template _load<VecPairs>(byte_offset_f + did * elem_bytes);
             opus::static_for<VecPairs>([&](auto i) {
+#if __clang_major__ < 20
+                cos_0[i.value] = opus::scalar_to_fp32(v_c[i.value]);
+                sin_0[i.value] = opus::scalar_to_fp32(v_s[i.value]);
+#else
                 cos_0[i.value] = float(v_c[i.value]);
                 sin_0[i.value] = float(v_s[i.value]);
+#endif
                 cos_1[i.value] = cos_0[i.value];
                 sin_1[i.value] = sin_0[i.value];
             });
@@ -744,8 +800,13 @@ __device__ __forceinline__ void load_cos_sin_cached_vec(float (&cos_0)[VecPairs]
                 auto v_c1 = g_cos.template _load<1>(byte_offset_f + (did * 2 + 1) * elem_bytes);
                 auto v_s0 = g_sin.template _load<1>(byte_offset_f + (did * 2) * elem_bytes);
                 auto v_s1 = g_sin.template _load<1>(byte_offset_f + (did * 2 + 1) * elem_bytes);
+#if __clang_major__ < 20
+                float c0 = opus::scalar_to_fp32(v_c0[0]), c1 = opus::scalar_to_fp32(v_c1[0]);
+                float s0 = opus::scalar_to_fp32(v_s0[0]), s1 = opus::scalar_to_fp32(v_s1[0]);
+#else
                 float c0 = float(v_c0[0]), c1 = float(v_c1[0]);
                 float s0 = float(v_s0[0]), s1 = float(v_s1[0]);
+#endif
                 if constexpr(IsForward)
                 {
                     cos_0[0] = c0;
@@ -777,17 +838,31 @@ __device__ __forceinline__ void load_cos_sin_cached_vec(float (&cos_0)[VecPairs]
                     float c0, c1, s0, s1;
                     if constexpr(idx0 < VecPairs)
                     {
+#if __clang_major__ < 20
+                        c0 = opus::scalar_to_fp32(v_c_lo[idx0]);
+                        c1 = opus::scalar_to_fp32(v_c_lo[idx1]);
+                        s0 = opus::scalar_to_fp32(v_s_lo[idx0]);
+                        s1 = opus::scalar_to_fp32(v_s_lo[idx1]);
+#else
                         c0 = float(v_c_lo[idx0]);
                         c1 = float(v_c_lo[idx1]);
                         s0 = float(v_s_lo[idx0]);
                         s1 = float(v_s_lo[idx1]);
+#endif
                     }
                     else
                     {
+#if __clang_major__ < 20
+                        c0 = opus::scalar_to_fp32(v_c_hi[idx0 - VecPairs]);
+                        c1 = opus::scalar_to_fp32(v_c_hi[idx1 - VecPairs]);
+                        s0 = opus::scalar_to_fp32(v_s_hi[idx0 - VecPairs]);
+                        s1 = opus::scalar_to_fp32(v_s_hi[idx1 - VecPairs]);
+#else
                         c0 = float(v_c_hi[idx0 - VecPairs]);
                         c1 = float(v_c_hi[idx1 - VecPairs]);
                         s0 = float(v_s_hi[idx0 - VecPairs]);
                         s1 = float(v_s_hi[idx1 - VecPairs]);
+#endif
                     }
                     if constexpr(IsForward)
                     {
@@ -832,8 +907,13 @@ load_payload_vec(o_scalar_t (&data_0)[VecPairs],
         auto v1 =
             g_buffer.template _load<VecPairs>(byte_offset_base + (did + size_half_r) * elem_bytes);
         opus::static_for<VecPairs>([&](auto i) {
+#if __clang_major__ < 20
+            data_0[i.value] = opus::scalar_cast<o_scalar_t>(v0[i.value]);
+            data_1[i.value] = opus::scalar_cast<o_scalar_t>(v1[i.value]);
+#else
             data_0[i.value] = o_scalar_t(v0[i.value]);
             data_1[i.value] = o_scalar_t(v1[i.value]);
+#endif
         });
     }
     else if constexpr(RotateStyle == ROTATE_STYLE_GPTJ)
@@ -845,8 +925,13 @@ load_payload_vec(o_scalar_t (&data_0)[VecPairs],
         {
             auto v0   = g_buffer.template _load<1>(byte_offset_base + phys * elem_bytes);
             auto v1   = g_buffer.template _load<1>(byte_offset_base + (phys + 1) * elem_bytes);
+#if __clang_major__ < 20
+            data_0[0] = opus::scalar_cast<o_scalar_t>(v0[0]);
+            data_1[0] = opus::scalar_cast<o_scalar_t>(v1[0]);
+#else
             data_0[0] = o_scalar_t(v0[0]);
             data_1[0] = o_scalar_t(v1[0]);
+#endif
         }
         else
         {
@@ -858,13 +943,23 @@ load_payload_vec(o_scalar_t (&data_0)[VecPairs],
                 constexpr int idx1 = i.value * 2 + 1;
                 if constexpr(idx0 < VecPairs)
                 {
+#if __clang_major__ < 20
+                    data_0[i.value] = opus::scalar_cast<o_scalar_t>(v_lo[idx0]);
+                    data_1[i.value] = opus::scalar_cast<o_scalar_t>(v_lo[idx1]);
+#else
                     data_0[i.value] = o_scalar_t(v_lo[idx0]);
                     data_1[i.value] = o_scalar_t(v_lo[idx1]);
+#endif
                 }
                 else
                 {
+#if __clang_major__ < 20
+                    data_0[i.value] = opus::scalar_cast<o_scalar_t>(v_hi[idx0 - VecPairs]);
+                    data_1[i.value] = opus::scalar_cast<o_scalar_t>(v_hi[idx1 - VecPairs]);
+#else
                     data_0[i.value] = o_scalar_t(v_hi[idx0 - VecPairs]);
                     data_1[i.value] = o_scalar_t(v_hi[idx1 - VecPairs]);
+#endif
                 }
             });
         }
@@ -893,8 +988,13 @@ store_payload_vec(gmem_t& g_buffer,
         const int32_t did = did_pair + did_start;
         opus::vector_t<store_scalar_t, VecPairs> v0, v1;
         opus::static_for<VecPairs>([&](auto i) {
+#if __clang_major__ < 20
+            v0[i.value] = opus::scalar_cast<store_scalar_t>(data_0[i.value]);
+            v1[i.value] = opus::scalar_cast<store_scalar_t>(data_1[i.value]);
+#else
             v0[i.value] = store_scalar_t(data_0[i.value]);
             v1[i.value] = store_scalar_t(data_1[i.value]);
+#endif
         });
         g_buffer.template _store<VecPairs>(v0, byte_offset_base + did * elem_bytes);
         g_buffer.template _store<VecPairs>(v1, byte_offset_base + (did + size_half_r) * elem_bytes);
@@ -905,8 +1005,13 @@ store_payload_vec(gmem_t& g_buffer,
         if constexpr(VecPairs == 1)
         {
             opus::vector_t<store_scalar_t, 1> v_lo, v_hi;
+#if __clang_major__ < 20
+            v_lo[0] = opus::scalar_cast<store_scalar_t>(data_0[0]);
+            v_hi[0] = opus::scalar_cast<store_scalar_t>(data_1[0]);
+#else
             v_lo[0] = store_scalar_t(data_0[0]);
             v_hi[0] = store_scalar_t(data_1[0]);
+#endif
             g_buffer.template _store<1>(v_lo, byte_offset_base + phys * elem_bytes);
             g_buffer.template _store<1>(v_hi, byte_offset_base + (phys + 1) * elem_bytes);
         }
@@ -918,13 +1023,23 @@ store_payload_vec(gmem_t& g_buffer,
                 constexpr int idx1 = i.value * 2 + 1;
                 if constexpr(idx0 < VecPairs)
                 {
+#if __clang_major__ < 20
+                    v_lo[idx0] = opus::scalar_cast<store_scalar_t>(data_0[i.value]);
+                    v_lo[idx1] = opus::scalar_cast<store_scalar_t>(data_1[i.value]);
+#else
                     v_lo[idx0] = store_scalar_t(data_0[i.value]);
                     v_lo[idx1] = store_scalar_t(data_1[i.value]);
+#endif
                 }
                 else
                 {
+#if __clang_major__ < 20
+                    v_hi[idx0 - VecPairs] = opus::scalar_cast<store_scalar_t>(data_0[i.value]);
+                    v_hi[idx1 - VecPairs] = opus::scalar_cast<store_scalar_t>(data_1[i.value]);
+#else
                     v_hi[idx0 - VecPairs] = store_scalar_t(data_0[i.value]);
                     v_hi[idx1 - VecPairs] = store_scalar_t(data_1[i.value]);
+#endif
                 }
             });
             g_buffer.template _store<VecPairs>(v_lo, byte_offset_base + phys * elem_bytes);

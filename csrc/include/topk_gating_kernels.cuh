@@ -1174,7 +1174,11 @@ void topk_gating_kernel_prefill(
         for(int j = 0; j < ELTS_PER_LDG; ++j)
         {
             int elt             = ldg * ELTS_PER_LDG + j;
+#if __clang_major__ < 20
+            float score = compute_score<SCORE_FUNC>(opus::scalar_to_fp32(vec[j]));
+#else
             float score         = compute_score<SCORE_FUNC>(static_cast<float>(vec[j]));
+#endif
             row_orig[elt]       = score;
             row_chunk[elt]      = score;
             // Softmax adds bias AFTER normalization (see block below), matching
@@ -1393,7 +1397,11 @@ __global__ void topk_gating_kernel(
 #pragma unroll
         for(size_t i = 0; i < vec_size; i++)
         {
+#if __clang_major__ < 20
+            gating[i] = compute_score<SCORE_FUNC>(opus::scalar_to_fp32(tmp[i]));
+#else
             gating[i] = compute_score<SCORE_FUNC>(static_cast<float>(tmp[i]));
+#endif
             if constexpr(SCORE_FUNC != SCORE_SOFTMAX)
             {
                 if(correction_bias != nullptr)
@@ -1610,7 +1618,11 @@ __global__ void topk_gating_kernel_smem_n(
 #pragma unroll
         for(int i = 0; i < vec_size; i++)
         {
+#if __clang_major__ < 20
+            gating[i] = compute_score<SCORE_FUNC>(opus::scalar_to_fp32(tmp[i]));
+#else
             gating[i] = compute_score<SCORE_FUNC>(static_cast<float>(tmp[i]));
+#endif
             if constexpr(SCORE_FUNC != SCORE_SOFTMAX)
             {
                 if(correction_bias != nullptr)

@@ -981,7 +981,11 @@ __global__ void inverse_rope_group_quant_kernel(
 #pragma unroll
         for(int i = 0; i < THREAD_DATA_SIZE; ++i)
         {
+#if __clang_major__ < 20
+            vals[i] = opus::scalar_to_fp32(in_vec[k][i]);
+#else
             vals[i] = static_cast<float>(in_vec[k][i]);
+#endif
         }
 
         // First level of the amax tree, folded into the rotation: a pair is
@@ -1001,8 +1005,13 @@ __global__ void inverse_rope_group_quant_kernel(
 #pragma unroll
             for(int i = 0; i < NCOS; ++i)
             {
+#if __clang_major__ < 20
+                const float c  = opus::scalar_to_fp32(cbuf[i]);
+                const float sn = opus::scalar_to_fp32(sbuf[i]);
+#else
                 const float c = static_cast<float>(cbuf[i]);
                 const float sn = static_cast<float>(sbuf[i]);
+#endif
                 const float even = vals[2 * i];
                 const float odd = vals[2 * i + 1];
                 using f32x2 = float __attribute__((ext_vector_type(2)));
@@ -1039,8 +1048,13 @@ __global__ void inverse_rope_group_quant_kernel(
                     if(hd >= ROPE_START)
                     {
                         const int cos_i = (hd - ROPE_START) >> 1;
+#if __clang_major__ < 20
+                        const float c  = opus::scalar_to_fp32(cos_row[cos_i]);
+                        const float sn = opus::scalar_to_fp32(sin_row[cos_i]);
+#else
                         const float c = static_cast<float>(cos_row[cos_i]);
                         const float sn = static_cast<float>(sin_row[cos_i]);
+#endif
                         const float even = vals[2 * i];
                         const float odd = vals[2 * i + 1];
                         vals[2 * i] = even * c + odd * sn;

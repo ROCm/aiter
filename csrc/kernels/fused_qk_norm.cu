@@ -136,8 +136,13 @@ __global__ void fused_qk_rmsnorm_kernel(
         for(int i = 0; i < thread_data_size / 2; i++)
         {
             vec2_f& thread_data_weight_float2 = rcp;
+#if __clang_major__ < 20
+            thread_data_weight_float2[0] = opus::scalar_to_fp32(thread_data_weight[2 * i]);
+            thread_data_weight_float2[1] = opus::scalar_to_fp32(thread_data_weight[2 * i + 1]);
+#else
             thread_data_weight_float2[0] = static_cast<float>(thread_data_weight[2 * i]);
             thread_data_weight_float2[1] = static_cast<float>(thread_data_weight[2 * i + 1]);
+#endif
 #if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || \
     defined(__gfx940__) || defined(__gfx941__) || defined(__gfx942__) || \
     defined(__gfx950__)

@@ -2772,7 +2772,14 @@ __global__ void __launch_bounds__(1024, 1)
             P res = *reinterpret_cast<P*>(residual_inp + idx);
 #pragma unroll
             for(int v = 0; v < pack_size; ++v)
+#if __clang_major__ < 20
+                if constexpr(std::is_same_v<T, opus::bf16_t>)
+                    vec[v] = opus::scalar_from_fp32<T>(upcast_s(vec[v]) + upcast_s(res[v]));
+                else
+                    vec[v] += res[v];
+#else
                 vec[v] += res[v];
+#endif
             *reinterpret_cast<P*>(residual_out + idx) = vec;
 #pragma unroll
             for(int v = 0; v < pack_size; ++v)
@@ -2894,11 +2901,20 @@ apply_neox_rope_pack_shuffle(
         const int dim = access_id_in_head + i;
         if(dim < rotary_dim)
         {
+#if __clang_major__ < 20
+            const float self = opus::scalar_to_fp32(x[i]);
+#else
             const float self = static_cast<float>(x[i]);
+#endif
             const float peer_xor = __shfl_xor(self, partner_delta, 32);
             const float peer_up = __shfl_up(self, partner_delta, 32);
+#if __clang_major__ < 20
+            const float c = opus::scalar_to_fp32(cos_vec[i]);
+            const float s = opus::scalar_to_fp32(sin_vec[i]);
+#else
             const float c = static_cast<float>(cos_vec[i]);
             const float s = static_cast<float>(sin_vec[i]);
+#endif
             y[i] = dim < embed_dim ? downcast_s<T>(self * c - peer_xor * s)
                                    : downcast_s<T>(self * c + peer_up * s);
         }
@@ -3044,7 +3060,11 @@ __global__ void __launch_bounds__(1024, 1)
             float denom = rsqrtf(smem[0] / ngpus + eps);
 #pragma unroll
             for(int v = 0; v < pack_size; ++v)
+#if __clang_major__ < 20
+                vec[v] = downcast_s<T>(acc[v] * denom * upcast_s(weight_p[v]));
+#else
                 vec[v] = downcast_s<T>(acc[v] * denom * weight_p[v]);
+#endif
             if constexpr (FUSE_ROPE) {
                 const int access_id_in_head = access_id_in_token % head_dim;
                 vec = apply_neox_rope_pack_shuffle<T, pack_size>(
@@ -3062,7 +3082,11 @@ __global__ void __launch_bounds__(1024, 1)
             float denom = rsqrtf(smem[1] / ngpus + eps);
 #pragma unroll
             for(int v = 0; v < pack_size; ++v)
+#if __clang_major__ < 20
+                vec[v] = downcast_s<T>(acc[v] * denom * upcast_s(weight_p[v]));
+#else
                 vec[v] = downcast_s<T>(acc[v] * denom * weight_p[v]);
+#endif
             if constexpr (FUSE_ROPE) {
                 const int access_id_in_head = k_access % head_dim;
                 vec = apply_neox_rope_pack_shuffle<T, pack_size>(
@@ -3384,7 +3408,14 @@ __global__ void __launch_bounds__(1024, 1)
         P res = *reinterpret_cast<P*>(residual_inp + idx);
 #pragma unroll
         for(int v = 0; v < pack_size; ++v)
+#if __clang_major__ < 20
+            if constexpr(std::is_same_v<T, opus::bf16_t>)
+                vec[v] = opus::scalar_from_fp32<T>(upcast_s(vec[v]) + upcast_s(res[v]));
+            else
+                vec[v] += res[v];
+#else
             vec[v] += res[v];
+#endif
         *reinterpret_cast<P*>(residual_out + idx) = vec;
 #pragma unroll
         for(int v = 0; v < pack_size; ++v)
@@ -3453,7 +3484,14 @@ __global__ void __launch_bounds__(1024, 1)
 #pragma unroll
         for(int v = 0; v < pack_size; ++v)
         {
+#if __clang_major__ < 20
+            if constexpr(std::is_same_v<T, opus::bf16_t>)
+                vec[v] = opus::scalar_from_fp32<T>(upcast_s(vec[v]) + upcast_s(res[v]));
+            else
+                vec[v] += res[v];
+#else
             vec[v] += res[v];
+#endif
         }
         *reinterpret_cast<P*>(residual_out + idx) = vec;
 #pragma unroll
@@ -3499,7 +3537,14 @@ __global__ void __launch_bounds__(1024, 1)
         P res = *reinterpret_cast<P*>(residual_inp + idx);
 #pragma unroll
         for(int v = 0; v < pack_size; ++v)
+#if __clang_major__ < 20
+            if constexpr(std::is_same_v<T, opus::bf16_t>)
+                vec[v] = opus::scalar_from_fp32<T>(upcast_s(vec[v]) + upcast_s(res[v]));
+            else
+                vec[v] += res[v];
+#else
             vec[v] += res[v];
+#endif
         *reinterpret_cast<P*>(residual_out + idx) = vec;
 #pragma unroll
         for(int v = 0; v < pack_size; ++v)
