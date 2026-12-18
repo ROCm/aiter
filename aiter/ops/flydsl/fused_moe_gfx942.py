@@ -24,7 +24,10 @@ from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.common import (
     launch_compiled,
 )
 from aiter.ops.flydsl.kernels.tensor_shim import current_stream_arg
-from aiter.ops.moe_batch1_gfx942 import moe_batch1_gfx942, moe_batch1_gfx942_supported
+from aiter.ops.moe_decode_v41_gfx942 import (
+    moe_batch1_gfx942,
+    moe_batch1_gfx942_supported,
+)
 
 
 def _decimal(text: str) -> bool:

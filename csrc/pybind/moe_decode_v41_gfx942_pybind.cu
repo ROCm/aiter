@@ -4,7 +4,7 @@
 #include "rocm_ops.hpp"
 
 #include "aiter_stream.h"
-#include "moe_batch1_gfx942.h"
+#include "moe_decode_v41_gfx942.h"
 
 PYBIND11_MODULE(AITER_EXTENSION_NAME, m)
 {

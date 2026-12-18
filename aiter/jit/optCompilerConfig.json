@@ -1322,10 +1322,10 @@
         "torch_exclude": "True",
         "blob_gen_cmd": "''"
     },
-    "module_moe_batch1_gfx942": {
+    "module_moe_decode_v41_gfx942": {
         "srcs": [
-            "f'{AITER_CSRC_DIR}/pybind/moe_batch1_gfx942_pybind.cu'",
-            "f'{AITER_CSRC_DIR}/kernels/moe_batch1_gfx942.cu'"
+            "f'{AITER_CSRC_DIR}/pybind/moe_decode_v41_gfx942_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/moe_decode_v41_gfx942.cu'"
         ],
         "flags_extra_cc": [],
         "flags_extra_hip": [],

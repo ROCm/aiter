@@ -19,7 +19,7 @@
 #include "aiter_hip_common.h"
 #include "aiter_stream.h"
 #include "gemm_dispatch_utils.h"
-#include "moe_batch1_gfx942.h"
+#include "moe_decode_v41_gfx942.h"
 
 #include <cstdint>
 
