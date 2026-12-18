@@ -365,10 +365,13 @@ def compile_pa_decode_ps_reduce(
                     [acc.to(output_dtype)], [offset], lane_masks(GROUP // elems), wave
                 )
 
-        def _lane_stats(chunk):
-            # Lane l owns partition l + wave * chunk; part_count <= NP.
+        def _lane_stats(chunk, publisher=None):
+            # Lane l owns partition l + wave * chunk; part_count <= NP. Waves
+            # other than the publisher read one shared line and mask it.
             part = lane + fx.Int32(chunk * wave)
             live = part < part_count
+            if fx.const_expr(publisher is not None):
+                live = live & publisher
             offset = (
                 stats_seq_offset
                 + kv_head_idx * stride_exp_sums_head
@@ -542,12 +545,14 @@ def compile_pa_decode_ps_reduce(
                 _store(acc, unit)
         else:
 
-            def _publish_weights(weights):
+            def _publish_weights(weights, stats=None):
                 # Every thread reaches each barrier; the count is CTA-uniform.
                 if worker == zero_i:
                     sums, maxes = [], []
                     for chunk in fx.range_constexpr(weight_chunks):
-                        part_sum, part_max = _lane_stats(chunk)
+                        part_sum, part_max = (
+                            _lane_stats(chunk) if stats is None else stats[chunk]
+                        )
                         sums.append(part_sum)
                         maxes.append(part_max)
                     chunk_weights = _softmax_weights(
@@ -623,13 +628,26 @@ def compile_pa_decode_ps_reduce(
                 # Group loads overlap the statistics loads that the weight
                 # barrier waits for.
                 begin = partition_group * fx.Int32(rung)
+                stats = None
+                if fx.const_expr(architecture == "gfx950"):
+                    # The publishing wave issues its statistics first; loads
+                    # return in issue order, so its weights wait on them alone.
+                    stats = [
+                        _lane_stats(chunk, worker == zero_i)
+                        for chunk in fx.range_constexpr(weight_chunks)
+                    ]
                 values = [
                     _load_logits(begin + fx.Int32(local), unit)
                     for local in fx.range_constexpr(rung)
                 ]
+                if fx.const_expr(architecture == "gfx950"):
+                    # LLVM otherwise sinks every load past the publishing
+                    # wave's branch: that wave then issued its chunk only
+                    # after its statistics round trip and weight math.
+                    fx.rocdl.sched_barrier(0)
                 weights = storage.weights
                 partials = _partials(storage)
-                _publish_weights(weights)
+                _publish_weights(weights, stats)
                 return _combine(_group_sum(rung, unit, weights, values), partials)
 
             if part_count <= fx.Int32(DUAL_REGISTER_PARTITIONS):
