@@ -17,7 +17,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import mori.shmem as ms
 import torch
-from flydsl.expr import const_expr, range_constexpr, rocdl
+from flydsl.expr import const_expr, ktrace, range_constexpr, rocdl
 from flydsl.expr.rocdl import cvt_pk_f32_fp8
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
@@ -982,6 +982,7 @@ def compile_mega_moe_stage1(
     n_major_halves: bool = False, comb_hot_reducers: int = 0, sh_prod_xcd: bool = False, g2_steal: bool = False,
     comb_flag_first: bool = False, g2_spread: bool = False, prod_cnt_first: bool = False, epi_tight: int = 0, g1_pair_first: bool = False,
     sh_slice_w: int = 0, g1_cache_follow: bool = False,
+    local_gemms: bool = False, local_overlap: bool = False,
 ):
     arch = get_gfx_runtime()
     if arch != "gfx950":
@@ -1212,6 +1213,11 @@ def compile_mega_moe_stage1(
         f"{f'_v41sh{v41_shared}m{sh_bm}n{sh_g1_cols}x{sh_g2_cols}' if v41_shared else ''}"
     )
 
+    if local_gemms:
+        # Single-GPU timing with fixed, pre-dispatched routes and local scatter destinations.
+        assert not (v41_shared or tok_counters or tok_done or G2_EARLY_K or G1_PAIR)
+        kernel_name += "_local_gemms_overlap" if local_overlap else "_local_gemms"
+
     @flyc.jit
     def stage1_body(
         out: fx.Tensor, x: fx.Tensor, w: fx.Tensor, scale_x: fx.Tensor, scale_w: fx.Tensor, out_scale: fx.Tensor,
@@ -1303,6 +1309,9 @@ def compile_mega_moe_stage1(
                         buf_copy_store(ptr_buf_tensor(_disp_ptr(DispatchSlot.SH_SYNC), fx.Int32), fx.Int32(head),
                             fx.Int32(0), cache_modifier=_SC0_SC1_CACHE)
 
+        if const_expr(local_gemms):
+            producer = False
+            owner = False
         if producer:
             prefetch_args = dict(  # noqa: C408
                 fz_k=fz_k, fz_epr=fz_epr, fz_total_experts=fz_total_experts, fz_dim=model_dim,
@@ -1565,11 +1574,12 @@ def compile_mega_moe_stage1(
             # counts are final once the sources are done; they are read past L2 (the last WG of the launch
             # that used them before zeroed them). Returns the plan word's low half.
             lane = tid & fx.Int32(63)
-            a_done = _disp_ptr(DispatchSlot.COUNT_DONE)
-            for source in range(lane, fz_npes, 64):
-                done_index = payload_parity * fx.Int32(fz_npes) + source
-                comm_ops.wait_i32_until_equals(a_done + fx.Int64(done_index) * fx.Int64(4), payload_expected)
-            comm_ops.invalidate_l1()
+            if const_expr(not local_gemms):
+                a_done = _disp_ptr(DispatchSlot.COUNT_DONE)
+                for source in range(lane, fz_npes, 64):
+                    done_index = payload_parity * fx.Int32(fz_npes) + source
+                    comm_ops.wait_i32_until_equals(a_done + fx.Int64(done_index) * fx.Int64(4), payload_expected)
+                comm_ops.invalidate_l1()
             a_running = _disp_ptr(DispatchSlot.RUNNING)
             if const_expr(tok_counters):
                 a_running = a_running + fx.Int64(running_half) * fx.Int64(half_counts * 4)
@@ -1607,6 +1617,7 @@ def compile_mega_moe_stage1(
         scale_token = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(token_offsets[1] // fx.Int64(16))))
         cached_w = (plan_low >> fx.Int32(_PLAN_CACHED_W_BIT)) & fx.Int32(1)
         num_m_tiles = ceildiv(num_valid, fx.Int32(sort_block_m))
+        ktrace.mark("p2_plan")
         # The GEMM1 unit space: N_TILES units per m-tile.
         total_work = num_m_tiles * fx.Int32(N_TILES)
 
@@ -1842,16 +1853,20 @@ def compile_mega_moe_stage1(
                 paired = fx.Int32(0)
                 work2 = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.ptr_load(work2_ptr).ir_value()))
                 if has_work != fx.Int32(0):
+                    ktrace.range_push("g1_unit")
                     paired = _run_tile(work, work2 == work + fx.Int32(N_TILES), g1_cached)
                     fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
                     fx.barrier()
+                    ktrace.range_pop()
                 pend_m2 = (paired != fx.Int32(0)).select(work // fx.Int32(N_TILES) + fx.Int32(1), fx.Int32(-1))
                 carry = ((has_work != fx.Int32(0)) & (paired == fx.Int32(0))).select(work2, fx.Int32(-1))
             else:
                 if has_work != fx.Int32(0):
+                    ktrace.range_push("g1_unit")
                     _run_tile(work, use_cached=g1_cached)
                     fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
                     fx.barrier()
+                    ktrace.range_pop()
             pend_m = (has_work != fx.Int32(0)).select(work // fx.Int32(N_TILES), fx.Int32(-1))
             consumer_active = has_work != fx.Int32(0)
             g1_fetch = fx.Int32(1)
@@ -1859,6 +1874,16 @@ def compile_mega_moe_stage1(
                 g1_leave = ((has_work != fx.Int32(0)) & (work - shard_base >= early_thr)).select(
                     fx.Int32(1), fx.Int32(0))
 
+        ktrace.mark("p3_g1_done")
+        if const_expr(local_gemms and not local_overlap):
+            # The last G1 fetch already gave each CTA its first G2 unit. Hold
+            # those units until all CTAs finish G1 so the timed spans are disjoint.
+            if tid == fx.Int32(0):
+                arrived = _disp_ptr(DispatchSlot.FC_CNT)
+                comm_ops.atomic_add_agent(arrived, fx.Int32(1))
+                comm_ops.spin_until_eq_i32(arrived, launch_epoch * fx.Int32(launch_grid_x))
+            fx.barrier()
+        ktrace.mark("p4_plan_nv")
         if tid < fx.Int32(fz_npes):
             g2_peer_base = ptr_buf_tensor(_disp_ptr(DispatchSlot.G2_P2P_COMB_INP), fx.Int64)[tid]
             fx.ptr_store(g2_peer_base, lds_typed_ptr(fx.Int32(g2_lay["peer"]) + tid * fx.Int32(8), T.i64, align=8))
@@ -1947,6 +1972,7 @@ def compile_mega_moe_stage1(
                 if (tid == fx.Int32(0)) & (stolen != fx.Int32(0)):
                     comm_ops.fence_agent_acquire()
             fx.barrier()
+            ktrace.mark("g2_go")
             # As in GEMM1, a rank that receives many rows reads W2 through the cache.
             def run_full():
                 if g2_cw != fx.Int32(0):
@@ -1963,8 +1989,9 @@ def compile_mega_moe_stage1(
                 run_full()
 
         # GEMM2 waits for the plan CTA's flag (its first unit drops the L1 after its ready wait).
-        if tid == fx.Int32(0):
-            comm_ops.spin_until_shifted_eq_i64(_disp_ptr(DispatchSlot.PLAN_NV), launch_epoch, shift=32)
+        if const_expr(not local_gemms):
+            if tid == fx.Int32(0):
+                comm_ops.spin_until_shifted_eq_i64(_disp_ptr(DispatchSlot.PLAN_NV), launch_epoch, shift=32)
         def _g2_slice(shard):
             # (first unit, units, claim word, claim base) of XCD ``shard``'s GEMM2 slice (see g2_base above).
             lo = ((shard * total_work) // fx.Int32(8)) & fx.Int32(-cut_tiles)
@@ -2038,9 +2065,22 @@ def compile_mega_moe_stage1(
                     if const_expr(en_order & 4):
                         g2_cw = cached_w | (g2_grp >= fx.Int32(2)).select(fx.Int32(1), fx.Int32(0))
                 g2_m = g2_u // fx.Int32(g2_n_blocks)
+                ktrace.range_push("g2_unit")
                 _run_g2(g2_m, g2_u - g2_m * fx.Int32(g2_n_blocks), g2_cw, u_stolen)
+                ktrace.range_pop()
             g2_active = u_local < u_units
             g2_fetch = fx.Int32(1)
+
+        ktrace.mark("p5_g2_done")
+        if const_expr(local_gemms):
+            # Reuse the normal last-CTA cleanup for graph replay, without combine.
+            if tid == fx.Int32(0):
+                ticket = comm_ops.atomic_add_agent(_disp_ptr(DispatchSlot.GROUP_DONE), fx.Int32(1))
+                fx.ptr_store(fx.Int32(ticket), nv_ptr)
+            fx.barrier()
+            if fx.ptr_load(nv_ptr) == fx.Int32(launch_grid_x - 1):
+                _retire(tid)
+            return
 
         def reset_running_addr():
             a_running = _disp_ptr(DispatchSlot.RUNNING)

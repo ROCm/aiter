@@ -129,7 +129,8 @@ def _store_global_128(address, value):
 
 
 @functools.cache
-def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, producers, reducers, swiglu_limit):
+def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, producers, reducers, swiglu_limit,
+                         local_gemms=False):
     """Return the ``@flyc.jit`` launcher for one configuration."""
     D, I = model_dim, inter_dim
     E = npes * epr  # global experts
@@ -159,6 +160,8 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
         word: fx.Array[fx.Int32, 4, 16]  # one value for the whole workgroup
 
     name = f"naive_mega_moe_e{epr}x{npes}_k{topk}_d{D}_i{I}_t{mtpr}_g{grid}_r{reducers}"
+    if local_gemms:
+        name += "_local_gemms"
 
     @flyc.kernel(name=name, known_block_size=[BLOCK, 1, 1])
     def kernel(
@@ -207,6 +210,8 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
         # This launch's epoch: the last launch's, which its last workgroup wrote, + 1 (same on every rank).
         epoch = _uniform(buf_copy_load(state_t, ST_EPOCH, cache_modifier=BYPASS)) + 1
         half = epoch & 1  # the expert counters come in two halves, used on alternate epochs
+        if const_expr(local_gemms):
+            half = fx.Int32(0)  # one prefilled set of route counts, reused by every replay
 
         def tile_rows(m_tile, a_is_a2, a_rows, route, route_wt):
             """The expert of M tile m_tile; fill the LDS tables a_rows / route / route_wt for its 64 rows.
@@ -327,9 +332,10 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
             # and builds in LDS: rows[e], before[e][s] (rows of e from ranks < s) and incl[e], the M tiles
             # of experts 0..e. M tiles go by expert: expert e owns [incl[e] - tiles(e), incl[e]).
             if wave == 0:
-                if lane < npes:
-                    comm.spin_until_eq_i32(addr(disp_flag) + fx.Int64(lane) * 4, epoch)
-                comm.invalidate_l1()
+                if const_expr(not local_gemms):
+                    if lane < npes:
+                        comm.spin_until_eq_i32(addr(disp_flag) + fx.Int64(lane) * 4, epoch)
+                    comm.invalidate_l1()
                 ktrace.mark("p2a_flags")
                 e_ok = lane < epr
                 e = e_ok.select(lane, 0)
@@ -524,12 +530,18 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                 ktrace.mark("p9_end")
 
         # FlyDSL emits these stages into one kernel.
-        dispatch()
+        if const_expr(not local_gemms):
+            dispatch()
         num_tiles = plan(rows, incl, before, word)
         run_gemm(num_tiles, False, a_rows, route, route_wt, a2, a2s, comb_inp)
         wait_for_gemm1()
         run_gemm(num_tiles, True, a_rows, route, route_wt, a2, a2s, comb_inp)
-        combine(comb_inp, word)
+        if const_expr(local_gemms):
+            # The grid barrier above ensures every workgroup has read the old epoch.
+            if (bid == 0) & (tid == 0):
+                buf_copy_store(state_t, ST_EPOCH, epoch, cache_modifier=BYPASS)
+        else:
+            combine(comb_inp, word)
 
     value_attrs = {"rocdl.waves_per_eu": 2, "rocdl.flat_work_group_size": f"{BLOCK},{BLOCK}"}
 
