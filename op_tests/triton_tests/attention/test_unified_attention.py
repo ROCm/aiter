@@ -1231,7 +1231,9 @@ def test_triton_unified_attn(
     use_out_scale: bool,
     shuffled_kv_cache: bool,
     backend: str,  # "triton" | "gluon"
+    v_head_size: int | None = None,
 ) -> None:
+    v_head_size = head_size if v_head_size is None else v_head_size
     if backend == "gluon" and not _is_gluon_available():
         pytest.skip(f"skip gluon backend, not available on {DEVICE_ARCH}")
     use_gluon_2d = is_2d_gluon_available(
@@ -1243,7 +1245,7 @@ def test_triton_unified_attn(
             use_qq_bias=False,
             use_alibi_slopes=False,
             head_size=head_size,
-            head_size_v=head_size,
+            head_size_v=v_head_size,
             shuffled_kv_cache=shuffled_kv_cache,
             block_size=block_size,
             k_width=16 // kv_dtype.itemsize,
@@ -1309,6 +1311,7 @@ def test_triton_unified_attn(
         num_blocks=num_blocks,
         block_size=block_size,
         head_size=head_size,
+        v_head_size=v_head_size,
         num_heads=num_heads,
         sliding_window=sliding_window,
         q_dtype=q_dtype,
@@ -3822,3 +3825,42 @@ def test_use_2d_kernel_gfx1201_config_boundaries(
         assert ua_mod.use_2d_kernel(params, backend="triton") is expected_2d
     finally:
         uau._get_unified_attention_config_cached.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "seq_lens, v_head_size, dtype",
+    [
+        # decode, 3D split-KV
+        ([(1, 2049), (1, 517)], 128, torch.bfloat16),
+        # spec-decode verify, 3D split-KV, next to a decode row; 4 * 8200 KV rows
+        # reach the KV_GEQ_32768 entries. Also fp16 and V head 192 (= Q/K head).
+        ([(8, 8200), (8, 517), (1, 8193), (8, 64)], 128, torch.bfloat16),
+        ([(8, 8200), (8, 517), (1, 8193), (8, 64)], 128, torch.float16),
+        ([(8, 8200), (8, 517), (1, 8193), (8, 64)], None, torch.bfloat16),
+        # a long prefill chunk, 2D
+        ([(2048, 2048)], 128, torch.bfloat16),
+    ],
+)
+def test_triton_unified_attn_split_head(seq_lens, v_head_size, dtype):
+    # head 192 on page-1 16-bit caches reaches the gfx950 configs that set
+    # HEAD_SIZE_LO / HEAD_SIZE_HI; fp16 shares bf16's config tag. Only the pages
+    # the block table needs: test_triton_unified_attn skips queries over 1024
+    # tokens with more than 2048 pages.
+    test_triton_unified_attn(
+        seq_lens=seq_lens,
+        num_heads=(16, 1),
+        head_size=192,
+        sliding_window=None,
+        block_size=1,
+        soft_cap=None,
+        num_blocks=len(seq_lens) * max(kv_len for _, kv_len in seq_lens),
+        q_dtype=dtype,
+        kv_dtype=dtype,
+        out_dtype=dtype,
+        use_q_descale=False,
+        use_kv_descale=False,
+        use_out_scale=False,
+        shuffled_kv_cache=False,
+        backend="triton",
+        v_head_size=v_head_size,
+    )
