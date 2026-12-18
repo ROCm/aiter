@@ -879,11 +879,18 @@ def get_flydsl_stage1_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
     return kernels
 
 
-def get_flydsl_stage2_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
+def get_flydsl_stage2_kernels_a16w16(
+    out_dtype: str, modes: tuple[str, ...] = ("atomic",)
+) -> dict[str, dict]:
     """Return {kernelName: params} for a16w16 (bf16 A x bf16 W) stage2 configs.
 
     Names look like ``flydsl_moe2_abf16_wbf16_bf16_t32x128x128_atomic``.
     ``f16`` is rejected: gemm2 stores through a ``T.bf16`` pointer.
+
+    The default lists the atomic names only, which the tuner and moev2 search.
+    ``"reduce"`` in ``modes`` adds the names ``fused_moe(deterministic=True)``
+    pins: unique [token*topk+slot, N] rows summed by moe_reduce, for tile_m
+    16/32/64 and tile_k 128 only.
     """
     if out_dtype != "bf16":
         return {}
@@ -893,14 +900,13 @@ def get_flydsl_stage2_kernels_a16w16(out_dtype: str) -> dict[str, dict]:
     tile_ks = [128, 256]
     tile_ms = [16, 32, 64, 128]
     tile_ns = [128]
-    # bf16 stage2 has no reduce epilogue (int4 only). A "reduce" name still
-    # atomic-scatters into an unzeroed buffer. See ROCm/aiter#6724.
-    modes = ["atomic"]
 
     for tm in tile_ms:
         for tn in tile_ns:
             for tk in tile_ks:
                 for mode in modes:
+                    if mode == "reduce" and (tm > 64 or tk != 128):
+                        continue
                     base_name = flydsl_kernel_name(
                         2, a_dtype, b_dtype, out_dtype, tm, tn, tk, mode
                     )
@@ -940,7 +946,9 @@ def _register_all_configs():
     # a16w16: bf16 output only. Do not copy the a16w4/a16wi4 f16 loop —
     # compile_flydsl_moe_stage{1,2} never pass out_dtype into the a16w-mix port.
     _KERNEL_PARAMS.update(get_flydsl_stage1_kernels_a16w16("bf16"))
-    _KERNEL_PARAMS.update(get_flydsl_stage2_kernels_a16w16("bf16"))
+    _KERNEL_PARAMS.update(
+        get_flydsl_stage2_kernels_a16w16("bf16", modes=("atomic", "reduce"))
+    )
 
 
 _register_all_configs()
@@ -2514,8 +2522,7 @@ def _flydsl_moe_stage2_impl(
     if a_dtype == "bf16" and b_dtype in ("fp4", "int4", "bf16"):
         # a16w-mix down-proj (a16w4 mxfp4 / a16wi4 int4 / a16w16 bf16). Default
         # atomic-scatters into the caller's moe_sorting-zeroed `out`. Explicit
-        # mode=reduce writes unique [M*topk,H] rows then moe_reduce for fp4 and
-        # int4. bf16 stage2 has no reduce epilogue, so it stays atomic. Tiles
+        # mode=reduce writes unique [M*topk,H] rows then moe_reduce. Tiles
         # come from the kernelName (like
         # a4w4/a8w4). a16wi4 W2 uses the OLD-kernel int4 layout
         # (pack_int8_to_packed_int4(shuffle_weight(w,(16,16)))) + (E,G//2,N,2) bf16 scale.
@@ -2546,7 +2553,7 @@ def _flydsl_moe_stage2_impl(
         )
         _epilog = "atomic"
         gemm2_out = out
-        if mode == "reduce" and b_dtype != "bf16":
+        if mode == "reduce":
             _epilog = "reduce"
             gemm2_out = torch.empty(
                 (M_logical * int(topk), model_dim),
