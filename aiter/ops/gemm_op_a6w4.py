@@ -17,7 +17,7 @@ from torch import Tensor
 from aiter import logger
 
 from ..jit.core import AITER_CONFIGS, AITER_LOG_TUNED_CONFIG, compile_ops
-from ..jit.utils.chip_info import get_cu_num
+from ..jit.utils.chip_info import get_cu_num, get_tuned_cu_nums
 from ..jit.utils.chip_info import get_gfx_runtime as get_gfx
 from ..utility.mx_types import MX_DEFAULT_ROUND_MODE
 from .gemm_op_a6w6 import (
@@ -35,6 +35,7 @@ from .gemm_op_mixed_mxfp import (
     _find_mixed_mxfp_config,
     _get_device_gfx_cu,
     _load_mixed_mxfp_configs,
+    _tuned_rows_snapshot,
 )
 from .quant import quant_mxfp4_hip
 
@@ -146,6 +147,8 @@ def _get_GEMM_A6W4_config_cached(
     tuned_file: str,
     gfx: str,
     cu_num: int,
+    device_index: int | None = None,
+    cu_nums: tuple[int, ...] = (),
 ) -> dict[str, object] | None:
     configs = _load_mixed_mxfp_configs(tuned_file, "A6W4")
     padM, padN, padK = _ceil(M, _TILE), _ceil(N, _TILE), _ceil(K, _K_TILE)
@@ -159,6 +162,7 @@ def _get_GEMM_A6W4_config_cached(
         padM,
         padN,
         padK,
+        device_index,
     )
     if match is not None:
         config, match_kind, matched_shape = match
@@ -199,9 +203,12 @@ def get_GEMM_A6W4_config(
     tuned_file = os.path.abspath(
         tuned_file or AITER_CONFIGS.AITER_CONFIG_GEMM_A6W4_ASM_FILE
     )
+    device_index, cu_nums = None, ()
     try:
         if device is None:
             gfx, cu_num = get_gfx(), get_cu_num()
+            # These follow the current device, so they are part of the cache key.
+            cu_nums = get_tuned_cu_nums(cu_num)
         else:
             device_index = (
                 torch.cuda.current_device() if device.index is None else device.index
@@ -209,7 +216,9 @@ def get_GEMM_A6W4_config(
             gfx, cu_num = _get_device_gfx_cu(device_index)
     except (AssertionError, IndexError, KeyError, RuntimeError):
         return None
-    return _get_GEMM_A6W4_config_cached(M, N, K, tuned_file, gfx, cu_num)
+    return _get_GEMM_A6W4_config_cached(
+        M, N, K, tuned_file, gfx, cu_num, device_index, cu_nums
+    )
 
 
 def clear_gemm_a6w4_config_cache() -> None:
@@ -230,11 +239,7 @@ def _compiled_gemm_a6w4_configs(
         gfx, cu_num = _get_device_gfx_cu(device_index)
     except (AssertionError, IndexError, KeyError, RuntimeError):
         return ()
-    return tuple(
-        (M, N, K, str(config["kernelName"]))
-        for (config_gfx, config_cu, M, N, K), config in configs.items()
-        if config_gfx == gfx and config_cu == cu_num
-    )
+    return _tuned_rows_snapshot(configs, gfx, cu_num, device_index)
 
 
 def _select_gemm_a6w4_kernel(
