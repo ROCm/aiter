@@ -774,6 +774,22 @@ fp8_qk_decode_64_step(FusedNormRopeAttnRopeCastArgs a, int4 item, int4 range = {
     int q_scales[4];
     opus::vector_t<float, 8> o[16];
     opus::static_for<16>([&](auto chunk) { opus::clear(o[int(chunk)]); });
+    constexpr int Ahead = PrefetchV == VPrefetch::BeforeLastQK ? 12 : 0;
+    auto q_offset = [&](int step, int part) {
+        return step * 128 + (group / 2) * 32 + (group % 2) * 16 + part * 64;
+    };
+    auto read_q = [&](int i) {
+        const int d = q_offset(i / 4, (i / 2) % 2) + (i % 2) * 8;
+        return *reinterpret_cast<const B8*>(a.q + (int64_t(t) * a.heads + hload) * 512 + d);
+    };
+    B8 loaded[Ahead > 0 ? Ahead : 1];
+    if constexpr(Ahead > 0)
+    {
+        opus::static_for<Ahead>([&](auto i) {
+            loaded[int(i)] = read_q(int(i));
+        });
+        __builtin_amdgcn_sched_barrier(0);
+    }
     // Each lane reads the two 16-byte pieces consumed by scaled MFMA.
     // Only two scalar group maxima and one scale code cross lanes per step.
     opus::static_for<4>([&](auto step) {
@@ -781,11 +797,15 @@ fp8_qk_decode_64_step(FusedNormRopeAttnRopeCastArgs a, int4 item, int4 range = {
             int codes[2];
             opus::static_for<2>([&](auto part) {
                 const int d =
-                    int(step) * 128 + (group / 2) * 32 + (group % 2) * 16 + int(part) * 64;
+                    q_offset(int(step), int(part));
                 opus::vector_t<float, 16> values;
                 opus::static_for<2>([&](auto sub) {
-                    B8 x = *reinterpret_cast<const B8*>(a.q + (int64_t(t) * a.heads + hload) * 512 +
-                                                        d + int(sub) * 8);
+                    constexpr int index = int(step) * 4 + int(part) * 2 + int(sub);
+                    B8 x;
+                    if constexpr(index < Ahead)
+                        x = loaded[index];
+                    else
+                        x = read_q(index);
                     if constexpr(QNorm)
                         fused_q_norm::apply(x, q_inv);
                     if constexpr(RotateQ && int(step) == 3 && int(part) == 1)
@@ -801,7 +821,18 @@ fp8_qk_decode_64_step(FusedNormRopeAttnRopeCastArgs a, int4 item, int4 range = {
                         [&](auto j) { values[int(sub) * 8 + int(j)] = f32(x[int(j)]); });
                 });
                 float amax = 1e-30f;
-                opus::static_for<16>([&](auto j) { amax = fmaxf(amax, fabsf(values[int(j)])); });
+                if constexpr(PrefetchV == VPrefetch::BeforeLastQK)
+                {
+                    float partial[4];
+                    opus::static_for<4>([&](auto k) { partial[int(k)] = amax; });
+                    opus::static_for<16>([&](auto j) {
+                        constexpr int k = int(j) % 4;
+                        partial[k] = fmaxf(partial[k], fabsf(values[int(j)]));
+                    });
+                    opus::static_for<4>([&](auto k) { amax = fmaxf(amax, partial[int(k)]); });
+                }
+                else
+                    opus::static_for<16>([&](auto j) { amax = fmaxf(amax, fabsf(values[int(j)])); });
                 const uint32_t other =
                     __builtin_amdgcn_ds_bpermute((lane ^ 16) * 4, __float_as_uint(amax));
                 amax                = fmaxf(amax, __uint_as_float(other));
