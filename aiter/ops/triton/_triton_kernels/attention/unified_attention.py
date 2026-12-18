@@ -176,6 +176,7 @@ class AttentionConfig:
         NUM_SEGMENTS_PER_SEQ,
         stride_k_cache_3,
         stride_v_cache_3,
+        CG_KV_LOADS=False,
     ):
         self.NUM_QUERY_HEADS = tl.constexpr(NUM_QUERY_HEADS)
         self.NUM_QUERIES_PER_KV = tl.constexpr(NUM_QUERIES_PER_KV)
@@ -201,7 +202,9 @@ class AttentionConfig:
         self.NUM_SEGMENTS_PER_SEQ = tl.constexpr(NUM_SEGMENTS_PER_SEQ)
         # needed to use exp2 (exp2 -> exp conversion)
         self.RCP_LN2 = tl.constexpr(1.4426950408889634)
-        self.KV_CACHE_MODIFIER = tl.constexpr(".cg" if ALL_DECODE else "")
+        self.KV_CACHE_MODIFIER = tl.constexpr(
+            ".cg" if ALL_DECODE or CG_KV_LOADS else ""
+        )
         self.stride_k_cache_3 = tl.constexpr(stride_k_cache_3)
         self.stride_v_cache_3 = tl.constexpr(stride_v_cache_3)
 
@@ -1013,6 +1016,7 @@ def kernel_unified_attention(
     num_stages: tl.constexpr = 2,  # int
     IS_Q_FP8: tl.constexpr = False,  # bool
     IS_KV_FP8: tl.constexpr = False,  # bool
+    CG_KV_LOADS: tl.constexpr = False,  # bool, decode's .cg KV loads for q > 1
 ):
     """Paged causal attention, one program per (query block, kv head[, segment]).
 
@@ -1070,6 +1074,7 @@ def kernel_unified_attention(
         NUM_SEGMENTS_PER_SEQ,
         stride_k_cache_3,
         stride_v_cache_3,
+        CG_KV_LOADS,
     )
 
     if ALL_DECODE:

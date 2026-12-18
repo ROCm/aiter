@@ -599,6 +599,23 @@ def _gfx12_prefill_fill(params: _UAParams, prgms: int, block_q: int):
     )
 
 
+# Short queries (a speculative-decoding verify: 1 + num_speculative_tokens rows
+# per request) on hd512 take the 3D split-KV launch, as decode does. Unsplit,
+# the 2D launch walks each request's whole context in one program per
+# (query block, KV head): 15 ms against 3 ms of decode for 35 requests over
+# 1.8M tokens of context on MI300X.
+_HD512_SHORT_QUERY_MAX_SEQLEN_Q = 8
+
+
+def _hd512_short_query(params: _UAParams) -> bool:
+    return (
+        params.head_size >= 512
+        and not params.all_decode
+        and params.sliding_window <= 0
+        and params.max_seqlen_q <= _HD512_SHORT_QUERY_MAX_SEQLEN_Q
+    )
+
+
 def use_2d_kernel(params: _UAParams, backend: str = "triton"):
     # if IS_DEVICE_ARCH_GFX12, use 3D for decode, and for short (spec-decode verify)
     # queries while their rows are too few to fill the 2D grid; 2D otherwise, unless
@@ -666,7 +683,12 @@ def use_2d_kernel(params: _UAParams, backend: str = "triton"):
         and params.num_2d_prgms <= wide_split_max
     ):
         return False
-    if params.head_size >= 512 and not get_arch().is_rdna and not params.all_decode:
+    if (
+        params.head_size >= 512
+        and not get_arch().is_rdna
+        and not params.all_decode
+        and not _hd512_short_query(params)
+    ):
         return True
 
     route = get_unified_attention_config("kv_split", params, backend=backend)
@@ -1476,6 +1498,7 @@ def _unified_attention_3d_triton(
         IS_Q_FP8=(params.q_dtype == e4m3_dtype),
         IS_KV_FP8=(params.kv_cache_dtype == e4m3_dtype),
         TILE_SIZE=TILE_SIZE,
+        CG_KV_LOADS=_hd512_short_query(params),
         **config,
         enable_fp_fusion=True,
     )
