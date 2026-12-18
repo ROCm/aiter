@@ -5,22 +5,24 @@
 A token's output must be bitwise the same whatever the batch it is in and from
 run to run, including across the token counts where the deterministic tile
 height grows (where the experts average 16 and 32 rows) and where the default
-switches kernels, and it must be as accurate as the default. The
-default adds the top-k partials with atomics (CK, or the FlyDSL a16w16 kernels
-when a SiLU clamp is set), so the same checks fail with deterministic=False.
-SiLU with and without a clamp, and SwiGLU, are covered.
+switches kernels, and every element must be within rounding of a reference
+that rounds where the kernels round (``_oracle``). The default adds the top-k
+partials with atomics (CK without a clamp, the FlyDSL a16w16 kernels with one),
+so the batch check finds differences with deterministic=False. SiLU without a
+clamp and with two clamps, and SwiGLU with its default clamp, another clamp and
+none, are covered.
 
 Run (the checks, then a latency sweep of the default and the deterministic
 path that ends in a markdown table):
     python3 op_tests/test_moe_bf16_deterministic.py
-    python3 op_tests/test_moe_bf16_deterministic.py -t 1 256 -s 2048,768,128,8 -l 0 7
+    python3 op_tests/test_moe_bf16_deterministic.py -t 1 256 1024 16384 -l 0 7
     pytest op_tests/test_moe_bf16_deterministic.py -q
 """
 
 import argparse
 import itertools
-import statistics
 import sys
+import types
 
 import pandas as pd
 import pytest
@@ -34,13 +36,12 @@ from aiter.fused_moe import (
     _flydsl_stage1_wrapper,
     ck_moe_stage1,
     fused_moe,
-    fused_topk,
     get_2stage_cfgs,
 )
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.shuffle import shuffle_weight
-from aiter.test_common import benchmark, run_perftest
+from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 SUPPORTED_GFX = ["gfx942"]
 
@@ -61,21 +62,22 @@ _PREFIXES = (
     2048, 2049,
 )  # fmt: skip
 _M = 2304
-# Largest |out - ref| over largest |ref|, as the a16w16 server-shape clamp test
-# in test_moe_a16w16_default_dispatch.py allows.
-_MAX_ERR = 2e-2
+_INF = float("inf")
+# One bf16 ulp, relative to the value it is next to.
+_ULP = 2.0**-7
+# See _oracle.
+_FLIP_SIGMAS = 1.0
 
 
-def _cos_diff(x, y):
-    x, y = x.double(), y.double()
-    denom = (x * x + y * y).sum()
-    return float(1 - 2 * (x * y).sum() / denom)
-
-
-def _problem(M, model_dim, inter_dim, E, topk, seed=0):
+def _problem(M, model_dim, inter_dim, E, topk, seed=0, row_scale=None):
+    """Inputs, weights and routes: topk distinct experts per token with fp32
+    weights summing to one."""
     torch.manual_seed(seed)
     torch.cuda.manual_seed(seed)
-    inp = torch.randn((M, model_dim), dtype=dtypes.bf16, device="cuda")
+    inp = torch.randn((M, model_dim), device="cuda")
+    if row_scale is not None:
+        inp = inp * row_scale[:, None]
+    inp = inp.to(dtypes.bf16)
     # Gate/up projections of about 4 standard deviations, so clamps at 7 and 10
     # bind on a few percent of the elements.
     w1 = (
@@ -85,16 +87,16 @@ def _problem(M, model_dim, inter_dim, E, topk, seed=0):
     w2 = (torch.randn((E, model_dim, inter_dim), device="cuda") / inter_dim**0.5).to(
         dtypes.bf16
     )
-    score = torch.randn((M, E), dtype=dtypes.bf16, device="cuda")
-    topk_weights, topk_ids = fused_topk(inp, score, topk, True)
+    topk_ids = torch.rand((M, E), device="cuda").argsort(dim=1)[:, :topk]
+    topk_weights = torch.rand((M, topk), device="cuda") + 0.1
     return {
         "inp": inp,
         "w1_raw": w1,
         "w2_raw": w2,
         "w1": shuffle_weight(w1),
         "w2": shuffle_weight(w2),
-        "topk_weights": topk_weights,
-        "topk_ids": topk_ids,
+        "topk_weights": topk_weights / topk_weights.sum(dim=1, keepdim=True),
+        "topk_ids": topk_ids.to(dtypes.i32),
     }
 
 
@@ -112,73 +114,143 @@ def _run(p, rows, deterministic, activation=ActivationType.Silu, **kwargs):
     )
 
 
+def _bits(out, rows, model_dim):
+    """The bits of a result, once it is checked to be a contiguous bf16
+    [rows, model_dim] tensor (torch.equal on values would take -0 for +0)."""
+    assert out.dtype == dtypes.bf16, f"result dtype {out.dtype}"
+    assert tuple(out.shape) == (rows, model_dim), f"result shape {tuple(out.shape)}"
+    assert out.is_contiguous(), "result not contiguous"
+    return out.view(torch.int16)
+
+
 def _act_limit(activation, limit):
-    """The clamp a call asks for: None for an unclamped SiLU."""
+    """The clamp a call asks for: None for an unclamped SiLU or SwiGLU."""
     if activation == ActivationType.Swiglu:
-        return 7.0 if not limit else (None if limit == float("inf") else limit)
-    return None if not limit or limit == float("inf") else limit
+        return 7.0 if not limit else (None if limit == _INF else limit)
+    return None if not limit or limit == _INF else limit
 
 
-def _reference(p, activation, limit):
-    """fp32 MoE over every token and expert, with the clamp the call asks for."""
+def _activation(gate, up, activation, limit):
+    if limit is not None:
+        gate = gate.clamp(max=limit)
+        up = up.clamp(min=-limit, max=limit)
+    if activation == ActivationType.Swiglu:
+        return gate * torch.sigmoid(1.702 * gate) * (up + 1.0)
+    return F.silu(gate) * up
+
+
+def _oracle(p, activation, limit):
+    """fp32 MoE rounded to bf16 where the kernels round, and a tolerance for each
+    element; also the unrounded fp32 result.
+
+    The kernels accumulate both GEMMs in fp32 and round three times: the
+    activation h, each route's weighted output r_k = w_k * (h_k @ W2^T), and
+    the sum of the routes, added in slot order in fp32. ``staged`` rounds at the
+    same points, so it and the kernel differ only where their fp32 values
+    (accumulated in another order, or with another exp) land on different
+    sides of a rounding boundary, by one ulp, at most 2**-7 of the value:
+
+    * the sum, and each r_k: 2**-7 * (|out| + sum_k |r_k|);
+    * h: the elements that round the other way are few and their signs are
+      independent, so each output element moves by a few times
+      2**-7 * sum_k w_k * sqrt(sum_j (h_kj * W2_ij)**2), the standard
+      deviation of a one-ulp move of every h element; _FLIP_SIGMAS of them.
+
+    On MI300X over this file's shapes the kernel stays within 0.37 of this
+    tolerance (0.68 without the h term), while a row 3% off exceeds it
+    somewhere in every row (by 1.27x at least; with 4 sigmas no row does).
+
+    A dropped route (id -1) contributes zero.
+    """
     limit = _act_limit(activation, limit)
     inp, w1, w2 = p["inp"], p["w1_raw"], p["w2_raw"]
     ids, weights = p["topk_ids"], p["topk_weights"]
-    out = torch.zeros(inp.shape, device=inp.device, dtype=torch.float32)
+    M, model_dim = inp.shape
+    topk = ids.shape[1]
+    routes = torch.zeros((M, topk, model_dim), device=inp.device)
+    flip = torch.zeros((M, model_dim), device=inp.device)
+    ref = torch.zeros((M, model_dim), device=inp.device)
     for expert in range(w1.shape[0]):
         rows, slots = torch.where(ids == expert)
         if rows.numel() == 0:
             continue
         gate, up = F.linear(inp[rows].float(), w1[expert].float()).chunk(2, dim=-1)
-        if limit is not None:
-            gate = gate.clamp(max=limit)
-            up = up.clamp(min=-limit, max=limit)
-        if activation == ActivationType.Swiglu:
-            hidden = gate * torch.sigmoid(1.702 * gate) * (up + 1.0)
-        else:
-            hidden = F.silu(gate) * up
-        y = F.linear(hidden, w2[expert].float())
-        out.index_add_(0, rows, y * weights[rows, slots, None].float())
-    return out
+        hidden = _activation(gate, up, activation, limit)
+        w = weights[rows, slots, None].float()
+        down = w2[expert].float()
+        ref.index_add_(0, rows, F.linear(hidden, down) * w)
+        hidden = hidden.to(dtypes.bf16).float()
+        routes[rows, slots] = (F.linear(hidden, down) * w).to(dtypes.bf16).float()
+        flip.index_add_(0, rows, F.linear(hidden * hidden, down * down).sqrt() * w)
+    staged = torch.zeros((M, model_dim), device=inp.device)
+    for k in range(topk):
+        staged = staged + routes[:, k]
+    staged = staged.to(dtypes.bf16).float()
+    tol = _ULP * (staged.abs() + routes.abs().sum(dim=1) + _FLIP_SIGMAS * flip)
+    return {"staged": staged, "tol": tol, "ref": ref}
 
 
-def _max_err(ref, out):
-    return (out.float() - ref).abs().max().item() / ref.abs().max().item()
+def _beyond_rounding(out, oracle):
+    """Elements of ``out`` outside the oracle's tolerance (NaN included)."""
+    return ~((out.float() - oracle["staged"]).abs() <= oracle["tol"])
 
 
-def _check_batch_invariant(p, out, deterministic, alone=1000, **kwargs):
-    for _ in range(2):
-        assert torch.equal(
-            _run(p, slice(None), deterministic, **kwargs), out
-        ), "differs from run to run"
-    for k in _PREFIXES:
-        assert torch.equal(
-            _run(p, slice(0, k), deterministic, **kwargs), out[:k]
-        ), f"first {k} tokens differ from the same tokens in the full batch"
-    assert torch.equal(
-        _run(p, slice(alone, alone + 1), deterministic, **kwargs),
-        out[alone : alone + 1],
-    ), "a token alone differs from the same token in the full batch"
+def _assert_within_rounding(out, oracle, what=""):
+    bad = _beyond_rounding(out, oracle)
+    n = int(bad.sum())
+    if n:
+        r, c = bad.nonzero()[0].tolist()
+        raise AssertionError(
+            f"{what}{n} elements beyond rounding of the reference; first [{r}, {c}]: "
+            f"{out[r, c].item()} vs {oracle['staged'][r, c].item()} "
+            f"(tolerance {oracle['tol'][r, c].item():.3e})"
+        )
 
 
 def _check_accuracy(p, out, activation, limit):
-    """As accurate as the default, and the clamp is applied."""
-    ref = _reference(p, activation, limit)
-    default = _run(p, slice(None), False, activation=activation, swiglu_limit=limit)
-    err = _max_err(ref, out)
-    assert err <= _MAX_ERR, f"max error {err:.3e} of the largest reference value"
-    ld = _cos_diff(ref, out.float())
-    ld_default = _cos_diff(ref, default.float())
-    assert (
-        ld <= ld_default * 1.05 + 1e-7
-    ), f"cos/logits_diff vs the fp32 reference {ld:.3e}, default {ld_default:.3e}"
+    """Within rounding of the reference with the clamp the call asks for, and
+    not of the unclamped one when there is a clamp."""
+    _assert_within_rounding(out, _oracle(p, activation, limit))
     if _act_limit(activation, limit) is not None:
-        unclamped = _reference(p, activation, float("inf"))
-        err_u = _max_err(unclamped, out)
-        assert err_u > 4 * err, (
-            f"clamp not applied: error {err:.3e} vs the clamped reference, "
-            f"{err_u:.3e} vs the unclamped one"
-        )
+        n = int(_beyond_rounding(out, _oracle(p, activation, _INF)).sum())
+        assert n >= 100, f"clamp not applied: {n} elements differ from no clamp"
+
+
+def _mismatches(p, out, deterministic, prefixes=_PREFIXES, alone=(1000,), **kw):
+    """The calls whose bits differ from ``out``, the full batch's result:
+    "repeat" for repeats of the full batch, "batch" for leading slices of it
+    and tokens alone."""
+    M, model_dim = out.shape
+    want = _bits(out, M, model_dim)
+    found = {"repeat": [], "batch": []}
+    for i in range(2):
+        got = _bits(_run(p, slice(None), deterministic, **kw), M, model_dim)
+        if not torch.equal(got, want):
+            found["repeat"].append(f"call {i + 2}")
+    for k in prefixes:
+        got = _bits(_run(p, slice(0, k), deterministic, **kw), k, model_dim)
+        if not torch.equal(got, want[:k]):
+            found["batch"].append(f"first {k} tokens")
+    for i in alone:
+        got = _bits(_run(p, slice(i, i + 1), deterministic, **kw), 1, model_dim)
+        if not torch.equal(got, want[i : i + 1]):
+            found["batch"].append(f"token {i} alone")
+    return found
+
+
+_NONE_FOUND = {"repeat": [], "batch": []}
+
+
+@pytest.fixture
+def untuned(monkeypatch):
+    """The default's untuned dispatch (test_default_dispatch_unchanged): CK
+    without a clamp, the atomic a16w16 kernels with one."""
+    monkeypatch.setenv("AITER_BYPASS_TUNE_CONFIG", "1")
+    get_2stage_cfgs.cache_clear()
+    fused_moe_module._staged_2stage_cfgs.cache_clear()
+    yield
+    get_2stage_cfgs.cache_clear()
+    fused_moe_module._staged_2stage_cfgs.cache_clear()
 
 
 @_SKIP
@@ -193,43 +265,53 @@ def test_deterministic_silu(model_dim, inter_dim, E, topk, limit):
     p = _problem(_M, model_dim, inter_dim, E, topk)
     kw = {"swiglu_limit": limit}
     out = _run(p, slice(None), True, **kw)
-    assert not out.isnan().any().item(), "deterministic output contains NaN"
     _check_accuracy(p, out, ActivationType.Silu, limit)
-    _check_batch_invariant(p, out, True, **kw)
+    assert _mismatches(p, out, True, **kw) == _NONE_FOUND
 
 
 @_SKIP
-@pytest.mark.parametrize("limit", [None, 7.0])
+@pytest.mark.parametrize("limit", [None, 10.0, _INF])
 def test_deterministic_swiglu(limit):
-    """SwiGLU: None clamps at its default, 7.0."""
+    """SwiGLU: None clamps at its default, 7; inf does not clamp."""
     p = _problem(_M, *_SHAPE)
     kw = {"activation": ActivationType.Swiglu, "swiglu_limit": limit}
     out = _run(p, slice(None), True, **kw)
-    assert not out.isnan().any().item(), "deterministic output contains NaN"
     _check_accuracy(p, out, ActivationType.Swiglu, limit)
-    _check_batch_invariant(p, out, True, **kw)
+    assert _mismatches(p, out, True, **kw) == _NONE_FOUND
 
 
 @_SKIP
 def test_deterministic_silu_sentinels_do_not_clamp():
     """None, 0 and inf are the same unclamped SiLU, bitwise."""
     p = _problem(64, *_SHAPE)
-    out = _run(p, slice(None), True)
-    for limit in (0.0, float("inf")):
-        assert torch.equal(_run(p, slice(None), True, swiglu_limit=limit), out)
-    assert not torch.equal(_run(p, slice(None), True, swiglu_limit=7.0), out)
+    want = _bits(_run(p, slice(None), True), 64, _SHAPE[0])
+    for limit in (0.0, _INF):
+        got = _run(p, slice(None), True, swiglu_limit=limit)
+        assert torch.equal(_bits(got, 64, _SHAPE[0]), want), f"limit {limit}"
+    got = _bits(_run(p, slice(None), True, swiglu_limit=7.0), 64, _SHAPE[0])
+    assert not torch.equal(got, want), "a clamp at 7 changes nothing"
 
 
 @_SKIP
-@pytest.mark.parametrize("limit", [None, 7.0])
-def test_default_is_not_batch_invariant(limit):
-    """Negative control: the same check fails with deterministic=False, on CK
-    (no clamp) and on the a16w16 FlyDSL kernels (clamp)."""
+@pytest.mark.parametrize(
+    "activation,limit",
+    [
+        (ActivationType.Silu, None),
+        (ActivationType.Silu, 7.0),
+        (ActivationType.Silu, 10.0),
+        (ActivationType.Swiglu, None),
+        (ActivationType.Swiglu, 10.0),
+    ],
+)
+def test_default_is_not_batch_invariant(untuned, activation, limit):
+    """Negative control: with deterministic=False the batch check finds tokens
+    whose bits depend on the batch, for each clamp the deterministic tests use
+    on the main shape."""
     p = _problem(_M, *_SHAPE)
-    kw = {"swiglu_limit": limit}
+    kw = {"activation": activation, "swiglu_limit": limit}
     out = _run(p, slice(None), False, **kw)
-    with pytest.raises(AssertionError):
-        _check_batch_invariant(p, out, False, **kw)
+    found = _mismatches(p, out, False, **kw)
+    assert found["batch"], f"no batch dependence found; repeats: {found['repeat']}"
 
 
 @_SKIP
@@ -241,9 +323,10 @@ def test_deterministic_repeatable_at_each_tile(M, tile_m):
     assert fused_moe_module._deterministic_bf16_block_m(M, topk, E) == tile_m
     p = _problem(M, *_SHAPE)
     kw = {"swiglu_limit": 7.0}
-    out = _run(p, slice(None), True, **kw)
+    want = _bits(_run(p, slice(None), True, **kw), M, _SHAPE[0])
     for i in range(9):
-        assert torch.equal(_run(p, slice(None), True, **kw), out), f"call {i + 2}"
+        got = _bits(_run(p, slice(None), True, **kw), M, _SHAPE[0])
+        assert torch.equal(got, want), f"call {i + 2}"
 
 
 @_SKIP
@@ -254,64 +337,172 @@ def test_deterministic_across_16384_tokens():
     p = _problem(M, *_SHAPE)
     kw = {"swiglu_limit": 7.0}
     out = _run(p, slice(None), True, **kw)
-    assert not out.isnan().any().item(), "deterministic output contains NaN"
-    assert torch.equal(_run(p, slice(None), True, **kw), out), "differs run to run"
-    for k in (4096, 16383, 16384, 16385):
-        assert torch.equal(
-            _run(p, slice(0, k), True, **kw), out[:k]
-        ), f"first {k} tokens differ from the same tokens in the full batch"
-    for i in (0, 16390):
-        assert torch.equal(
-            _run(p, slice(i, i + 1), True, **kw), out[i : i + 1]
-        ), f"token {i} alone differs from the same token in the full batch"
+    _check_accuracy(p, out, ActivationType.Silu, 7.0)
+    found = _mismatches(
+        p, out, True, prefixes=(4096, 16383, 16384, 16385), alone=(0, 16390), **kw
+    )
+    assert found == _NONE_FOUND
 
 
 @_SKIP
 @pytest.mark.parametrize("M", [1, 8, 64, 300])
-def test_deterministic_zero_routing_weights(M):
+def test_deterministic_zero_and_dropped_routes(M):
     """Routes with zero weight must not change a token's result: half the tokens
-    keep only their first route. Accuracy as with nonzero weights, and a token
-    alone matches the same token in the batch. Dropped routes (topk_ids -1)
-    give the same result as zero-weight ones, also when the token's kept route
-    is expert 0."""
+    keep only their first route, which goes to expert 0. Dropped routes
+    (topk_ids -1) give the same bits as zero-weight ones whatever their weight,
+    and a token whose routes are all dropped gives zeros."""
     p = _problem(M, *_SHAPE)
-    E = _SHAPE[2]
-    # Every token's first route goes to expert 0; the shift keeps a token's
-    # experts distinct.
+    model_dim, _, E, _ = _SHAPE
+    # The shift keeps a token's experts distinct.
     p["topk_ids"] = (p["topk_ids"] - p["topk_ids"][:, :1]) % E
     p["topk_weights"][::2, 1:] = 0
     kw = {"swiglu_limit": 7.0}
     out = _run(p, slice(None), True, **kw)
-    ref = _reference(p, ActivationType.Silu, 7.0)
-    err = _max_err(ref, out)
-    assert err <= _MAX_ERR, f"max error {err:.3e} with zero routing weights, M={M}"
-    for i in range(min(M, 4)):
-        alone = _run(p, slice(i, i + 1), True, **kw)
-        assert torch.equal(alone, out[i : i + 1]), f"token {i} alone differs"
+    _check_accuracy(p, out, ActivationType.Silu, 7.0)
+    want = _bits(out, M, model_dim)
+    assert _mismatches(p, out, True, prefixes=(), alone=range(min(M, 4)), **kw) == (
+        _NONE_FOUND
+    )
     p["topk_ids"][::2, 1:] = -1
-    for _ in range(2):
-        dropped = _run(p, slice(None), True, **kw)
-        assert torch.equal(
-            dropped, out
-        ), "dropped routes differ from zero-weight routes"
+    got = _bits(_run(p, slice(None), True, **kw), M, model_dim)
+    assert torch.equal(got, want), "dropped routes differ from zero-weight routes"
+    p["topk_weights"][::2, 1:] = 0.5
+    got = _bits(_run(p, slice(None), True, **kw), M, model_dim)
+    assert torch.equal(got, want), "a dropped route's weight changes the result"
+    p["topk_ids"][-1] = -1
+    got = _bits(_run(p, slice(None), True, **kw), M, model_dim)
+    assert torch.equal(got[:-1], want[:-1]), "dropping a token changes others"
+    assert not got[-1].any().item(), "a token with every route dropped is not 0"
 
 
 @_SKIP
-@pytest.mark.parametrize("capacity,local", [(2, 1), (8, 3), (300, 129)])
+@pytest.mark.parametrize("capacity,local", [(2, 1), (8, 3), (8, 0), (300, 129)])
 def test_deterministic_num_local_tokens(capacity, local):
     """With num_local_tokens below the batch capacity, the local tokens match the
-    same tokens run alone."""
+    same tokens run alone and the rest of the output is +0, whatever the memory
+    the call is given held before."""
+    model_dim, _, _, topk = _SHAPE
     p = _problem(capacity, *_SHAPE)
     n_local = torch.tensor([local], dtype=dtypes.i32, device="cuda")
-    out = _run(p, slice(None), True, num_local_tokens=n_local)
-    alone = _run(p, slice(0, local), True)
-    assert torch.equal(out[:local], alone), "local tokens differ"
+    alone = _run(p, slice(0, local), True) if local else None
+    for _ in range(2):
+        # Leave NaN in the memory the call's allocations will reuse.
+        torch.full(
+            (8 * capacity * topk * model_dim,),
+            torch.nan,
+            dtype=dtypes.bf16,
+            device="cuda",
+        )
+        got = _bits(
+            _run(p, slice(None), True, num_local_tokens=n_local), capacity, model_dim
+        )
+        if local:
+            assert torch.equal(got[:local], _bits(alone, local, model_dim))
+        assert not got[local:].any().item(), "rows past the local tokens are not +0"
+
+
+@_SKIP
+def test_deterministic_output_buffer_and_strided_input():
+    """An output buffer the caller gives is returned and every element of it
+    written; a strided input gives the same bits as a contiguous one."""
+    M, model_dim = 300, _SHAPE[0]
+    p = _problem(M, *_SHAPE)
+    kw = {"swiglu_limit": 7.0}
+    want = _bits(_run(p, slice(None), True, **kw), M, model_dim)
+    buf = torch.full((M, model_dim), torch.nan, dtype=dtypes.bf16, device="cuda")
+    got = _run(p, slice(None), True, output=buf, **kw)
+    assert got is buf, "the output buffer is not returned"
+    assert torch.equal(_bits(buf, M, model_dim), want)
+    wide = torch.zeros((M, 2 * model_dim), dtype=dtypes.bf16, device="cuda")
+    wide[:, :model_dim] = p["inp"]
+    p["inp"] = wide[:, :model_dim]
+    assert not p["inp"].is_contiguous()
+    got = _bits(_run(p, slice(None), True, **kw), M, model_dim)
+    assert torch.equal(got, want), "a strided input changes the result"
+
+
+@_SKIP
+@pytest.mark.parametrize("limit", [None, 7.0])
+def test_deterministic_mixed_amplitude_rows(limit):
+    """Rows whose inputs span four orders of magnitude are each within rounding
+    of the reference, not only relative to the largest."""
+    torch.manual_seed(1)
+    scale = 10 ** torch.linspace(-3, 1, _M, device="cuda")[torch.randperm(_M)]
+    p = _problem(_M, *_SHAPE, row_scale=scale)
+    kw = {"swiglu_limit": limit}
+    out = _run(p, slice(None), True, **kw)
+    _check_accuracy(p, out, ActivationType.Silu, limit)
+    assert _mismatches(p, out, True, prefixes=(1, 300), **kw) == _NONE_FOUND
+
+
+@_SKIP
+def test_deterministic_cancelling_routes():
+    """Routes that nearly cancel: experts come in pairs with the same W1 and
+    opposite W2, and a token takes both experts of a pair with weights 1.5%
+    apart, so its output is small next to each route."""
+    _, _, E, topk = _SHAPE
+    p = _problem(_M, *_SHAPE)
+    w1, w2 = p["w1_raw"].clone(), p["w2_raw"].clone()
+    w1[1::2] = w1[0::2]
+    w2[1::2] = -w2[0::2]
+    pairs = torch.rand((_M, E // 2), device="cuda").argsort(dim=1)[:, : topk // 2]
+    ids = torch.stack([2 * pairs, 2 * pairs + 1], dim=2).flatten(1)
+    weights = (torch.rand((_M, topk // 2), device="cuda") + 0.5)[:, :, None]
+    weights = torch.cat([weights, weights * (1 - 2**-6)], dim=2).flatten(1)
+    p.update(
+        w1_raw=w1,
+        w2_raw=w2,
+        w1=shuffle_weight(w1),
+        w2=shuffle_weight(w2),
+        topk_ids=ids.to(dtypes.i32),
+        topk_weights=weights,
+    )
+    kw = {"swiglu_limit": 7.0}
+    out = _run(p, slice(None), True, **kw)
+    # The output is a small remainder of large routes, so the clamp's effect on
+    # it is within their rounding; the other tests check the clamp.
+    _assert_within_rounding(out, _oracle(p, ActivationType.Silu, 7.0))
+    assert _mismatches(p, out, True, **kw) == _NONE_FOUND
+
+
+@_SKIP
+def test_deterministic_topk_above_128():
+    """Route slots 128 and above (the sorted ids keep the slot in 8 bits), with
+    and without num_local_tokens, whose sort padding carries slot topk."""
+    model_dim, inter_dim, E, topk = 128, 128, 256, 130
+    M, local = 5, 3
+    p = _problem(M, model_dim, inter_dim, E, topk)
+    out = _run(p, slice(None), True)
+    _check_accuracy(p, out, ActivationType.Silu, None)
+    assert _mismatches(p, out, True, prefixes=(1, 3), alone=range(M)) == _NONE_FOUND
+    n_local = torch.tensor([local], dtype=dtypes.i32, device="cuda")
+    got = _bits(_run(p, slice(None), True, num_local_tokens=n_local), M, model_dim)
+    assert torch.equal(got[:local], _bits(out, M, model_dim)[:local])
+    assert not got[local:].any().item(), "rows past the local tokens are not +0"
+
+
+@_SKIP
+def test_oracle_catches_small_errors():
+    """The accuracy check fails an output whose lowest-amplitude row is zeroed,
+    or is 3% too large, which a tolerance relative to the batch's largest
+    value would pass."""
+    torch.manual_seed(2)
+    scale = 10 ** torch.linspace(-2, 0, 256, device="cuda")
+    p = _problem(256, *_SHAPE, row_scale=scale)
+    oracle = _oracle(p, ActivationType.Silu, 7.0)
+    good = oracle["staged"].to(dtypes.bf16)
+    _assert_within_rounding(good, oracle)
+    for bad_row in (torch.zeros_like(good[0]), good[0].float() * 1.03):
+        bad = good.clone()
+        bad[0] = bad_row
+        assert _beyond_rounding(bad, oracle)[0].any().item()
+        assert not _beyond_rounding(bad, oracle)[1:].any().item()
 
 
 @_SKIP
 def test_deterministic_rejects_unsupported(monkeypatch):
     """Configurations the deterministic path cannot run raise instead of running a
-    path whose results would depend on the batch."""
+    path whose results would depend on the batch or be wrong."""
     E, model_dim, inter_dim = 4, 256, 128
     p = _problem(8, model_dim, inter_dim, E, 2)
 
@@ -343,6 +534,12 @@ def test_deterministic_rejects_unsupported(monkeypatch):
     rejects("SwiGLU or SiLU only", activation=ActivationType.Gelu)
     rejects("separated only", gate_mode=GateMode.INTERLEAVE.value)
     rejects("not both preshuffled", w2=p["w2_raw"])
+    layout = r"not shuffled with shuffle_weight\(w, layout=\(16, 16\)\)"
+    rejects(layout, w2=shuffle_weight(p["w2_raw"], layout=(32, 16)))
+    rejects(
+        layout,
+        w1=shuffle_weight(p["w1_raw"], is_guinterleave=True, gate_up=True),
+    )
     rejects("non-g1u1", w1=shuffle_weight(p["w1_raw"][:, :inter_dim].contiguous()))
     rejects("doweight_stage1", doweight_stage1=True)
     rejects(
@@ -363,6 +560,117 @@ def test_deterministic_rejects_unsupported(monkeypatch):
     rejects("hidden size 192", inp=q["inp"], w1=q["w1"], w2=q["w2"])
     monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx950")
     rejects("gfx942 only")
+
+
+def test_deterministic_bf16_guard_limits(monkeypatch):
+    """The guard's bounds, without a GPU: top-k at most 255 (the sorted ids keep
+    the slot in 8 bits), the input and the sorted intermediate under 2**31
+    bytes and the per-route output under 2**32 (32-bit offsets), and weights in
+    the (16, 16) layout unpadded."""
+    monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx942")
+    check = fused_moe_module._check_deterministic_bf16_supported
+    weight = types.SimpleNamespace(
+        is_shuffled=True,
+        aiter_shuffle_layout=(16, 16),
+        aiter_shuffle_is_guinterleave=False,
+    )
+    base = {
+        "dtype": dtypes.bf16,
+        "input_dtype": dtypes.bf16,
+        "q_dtype_w": dtypes.bf16,
+        "q_dtype_a": None,
+        "q_dtype_a2": None,
+        "activation": ActivationType.Silu,
+        "gate_mode": GateMode.SEPARATED,
+        "w1": weight,
+        "w2": weight,
+        "is_g1u1": True,
+        "doweight_stage1": False,
+        "expert_mask": None,
+        "stage2_scatter": None,
+        "a1_scale": None,
+        "a2_scale": None,
+        "block_size_M": None,
+        "tokens": 16,
+        "topk": 8,
+        "experts": 128,
+        "model_dim": 2048,
+        "inter_dim": 768,
+        "hidden_pad": 0,
+        "intermediate_pad": 0,
+        "has_bias": False,
+    }
+
+    def rejects(match, **kw):
+        with pytest.raises(NotImplementedError, match=match):
+            check(**{**base, **kw})
+
+    check(**base)
+    # Untagged (legacy) shuffled weights are taken to be (16, 16).
+    check(**{**base, "w1": types.SimpleNamespace(is_shuffled=True)})
+    check(**{**base, "experts": 256, "topk": 255})
+    rejects(r"top-k 256 \(at most 255\)", experts=512, topk=256)
+    # Per-route output: tokens * 8 * 2048 * 2 bytes reaches 2**32 at 131,072.
+    check(**{**base, "tokens": 131071})
+    rejects(r"per-route output 4294967296 bytes", tokens=131072)
+    # Sorted intermediate: 64-row tiles, ceil((tokens*8 + 128*64 - 8) / 64) * 64
+    # rows of 4,096 bf16; 31,737 tokens fill 262,080 rows, 31,738 need 262,144
+    # (2**31 bytes).
+    big = {"model_dim": 128, "inter_dim": 4096}
+    assert fused_moe_module._deterministic_bf16_block_m(31737, 8, 128) == 64
+    check(**{**base, **big, "tokens": 31737})
+    rejects(r"sorted intermediate 2147483648 bytes", **big, tokens=31738)
+    # Input: tokens * 8192 * 2 bytes reaches 2**31 at 131,072 (binding at top-k 1).
+    wide = {"model_dim": 8192, "topk": 1}
+    check(**{**base, **wide, "tokens": 131071})
+    rejects(r"input 2147483648 bytes", **wide, tokens=131072)
+    for attrs in (
+        {"aiter_shuffle_layout": (32, 16)},
+        {"aiter_shuffle_is_guinterleave": True},
+        {"gate_up_interleave": True},
+        {"aiter_original_k": 2000, "aiter_padded_k": 2048},
+    ):
+        w = types.SimpleNamespace(**{**vars(weight), **attrs})
+        rejects("not shuffled with shuffle_weight", w2=w)
+    # pad_k_to that pads nothing keeps the layout.
+    w = types.SimpleNamespace(
+        **vars(weight), aiter_original_k=2048, aiter_padded_k=2048
+    )
+    check(**{**base, "w1": w})
+
+
+def test_stage2_compile_helper_builds_bf16_reduce(monkeypatch):
+    """compile_flydsl_moe_stage2 builds the reduce epilogue a registered bf16
+    reduce name asks for, as the runtime path does."""
+    from flydsl.runtime import device
+
+    from aiter.ops.flydsl import moe_kernels
+    from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import gemm2
+
+    calls = []
+    monkeypatch.setattr(
+        gemm2, "compile_gemm2_a16w4_port", lambda **kw: calls.append(kw)
+    )
+    monkeypatch.setattr(device, "get_rocm_arch", lambda: "gfx942")
+    for mode in ("reduce", "atomic"):
+        moe_kernels.compile_flydsl_moe_stage2(
+            model_dim=2048,
+            inter_dim=768,
+            experts=128,
+            topk=8,
+            tile_m=16,
+            tile_n=128,
+            tile_k=128,
+            doweight_stage2=False,
+            a_dtype="bf16",
+            b_dtype="bf16",
+            out_dtype="bf16",
+            mode=mode,
+        )
+    assert [(c["epilog"], c["topk"], c["w_dtype"]) for c in calls] == [
+        ("reduce", 8, "bf16"),
+        ("atomic", 8, "bf16"),
+    ]
 
 
 def test_reduce_names_registered_but_not_searched():
@@ -428,39 +736,58 @@ def test_default_dispatch_unchanged(monkeypatch, limit, stage1):
 
 
 @benchmark()
-def test_fused_moe_bf16(token, model_dim, inter_dim, E, topk, limit, repeat):
-    """Latency of the default and the deterministic path (SiLU), each checked
-    against the fp32 reference. The median of ``repeat`` measurements, each the
-    mean of run_perftest's iterations, and their spread."""
+def test_fused_moe_bf16(token, model_dim, inter_dim, E, topk, limit):
+    """The default and the deterministic path (SiLU).
+
+    ``us`` is run_perftest's warmed GPU time: the kernels' summed durations
+    for one call, from the profiler, averaged over its iterations after the
+    first and outliers are left out; host dispatch and compilation are not in
+    it. TFLOPS and TB/s are useful work over that time (the two GEMMs; the
+    weights of the experts the tokens use, the input and the output), not
+    measured traffic: sorting, the sorted intermediate and the deterministic
+    path's per-route output are not counted. ``err`` is checkAllclose's
+    mismatch fraction against the unrounded fp32 reference, reported only: bf16
+    summation-order noise alone puts the default path near 5%. Both paths must
+    be finite with logits_diff (1 - cosine-like similarity, as in
+    test_moe_2stage) at most 1e-3; the deterministic path must also be within
+    rounding of the staged reference.
+    """
     p = _problem(token, model_dim, inter_dim, E, topk)
     kw = {"swiglu_limit": limit}
-    ref = _reference(p, ActivationType.Silu, limit)
+    oracle = _oracle(p, ActivationType.Silu, limit)
+    candidates = {"default": False, "deterministic": True}
 
-    # gate/up and down projections; bf16 weights of the experts the tokens use,
-    # bf16 activations in and out.
     flops = 2 * token * topk * 3 * model_dim * inter_dim
     used = p["topk_ids"].unique().numel()
     nbytes = used * 3 * model_dim * inter_dim * 2 + 2 * (2 * token * model_dim)
 
     ret = {"gfx": get_gfx_runtime()}
-    for name, deterministic in (("default", False), ("deterministic", True)):
-        times = []
-        for _ in range(repeat):
-            # One copy of the arguments: rotating copies of every expert's
-            # weights would not fit, and the weights exceed the caches anyway.
-            out, us = run_perftest(
-                _run, p, slice(None), deterministic, num_rotate_args=1, **kw
-            )
-            times.append(us)
-        us = statistics.median(times)
+    for name, deterministic in candidates.items():
+        # One copy of the arguments: rotating copies of every expert's weights
+        # would not fit in memory.
+        out, us = run_perftest(
+            _run, p, slice(None), deterministic, num_rotate_args=1, **kw
+        )
+        _bits(out, token, model_dim)
+        if deterministic:
+            _assert_within_rounding(out, oracle, f"{name}, token={token}: ")
+        err = checkAllclose(
+            oracle["ref"],
+            out.to(dtypes.fp32),
+            rtol=1e-2,
+            atol=1e-2,
+            msg=f"{name} token={token}: ",
+            printLog=False,
+        )
+        x, y = oracle["ref"].double(), out.double()
+        logits_diff = (1 - 2 * (x * y).sum() / (x * x + y * y).sum()).item()
+        assert out.isfinite().all().item(), f"{name}, token={token}: not finite"
+        assert logits_diff <= 1e-3, f"{name}, token={token}: {logits_diff=:.2e}"
         ret[f"{name} us"] = us
-        ret[f"{name} spread %"] = 100 * (max(times) - min(times)) / us
         ret[f"{name} TFLOPS"] = flops / us / 1e6
         ret[f"{name} TB/s"] = nbytes / us / 1e6
-        err = _max_err(ref, out)
-        assert err <= _MAX_ERR, f"{name}, token={token}: max error {err:.3e}"
         ret[f"{name} err"] = err
-    ret["deterministic / default"] = ret["deterministic us"] / ret["default us"]
+        ret[f"{name} logits_diff"] = logits_diff
     return ret
 
 
@@ -508,38 +835,23 @@ def main():
     runs the default on the FlyDSL a16w16 kernels.
     e.g.: -l 0 7""",
     )
-    parser.add_argument(
-        "-r",
-        "--repeat",
-        type=int,
-        default=3,
-        help="Latency measurements per point; the table has their median.",
-    )
-    parser.add_argument(
-        "--skip-checks", action="store_true", help="Run only the latency sweep."
-    )
     args = parser.parse_args()
 
-    if not args.skip_checks:
-        aiter.logger.info("fused_moe deterministic bf16: running correctness checks...")
-        status = pytest.main([__file__, "-q", "-p", "no:cacheprovider"])
-        if status != pytest.ExitCode.OK:
-            aiter.logger.error(
-                "fused_moe deterministic bf16: checks failed (pytest exit %s); "
-                "skipping perf sweep",
-                int(status),
-            )
-            return 1
+    aiter.logger.info("fused_moe deterministic bf16: running correctness checks...")
+    status = pytest.main([__file__, "-q", "-p", "no:cacheprovider"])
+    if status != pytest.ExitCode.OK:
+        aiter.logger.error(
+            "fused_moe deterministic bf16: checks failed (pytest exit %s); "
+            "skipping perf sweep",
+            int(status),
+        )
+        return 1
 
     df = []
     for (model_dim, inter_dim, E, topk), limit, token in itertools.product(
         args.shape, args.limit, args.token
     ):
-        df.append(
-            test_fused_moe_bf16(
-                token, model_dim, inter_dim, E, topk, limit, args.repeat
-            )
-        )
+        df.append(test_fused_moe_bf16(token, model_dim, inter_dim, E, topk, limit))
     df = pd.DataFrame(df)
     aiter.logger.info(
         "fused_moe deterministic bf16 summary (markdown):\n%s",

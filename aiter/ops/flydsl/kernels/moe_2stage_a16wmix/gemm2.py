@@ -235,7 +235,8 @@ def _reduce_bf16_epilog(
     for mr in range_constexpr(M_REPS):
         row_in_block = fx.Int32(mr * 8) + m_lane
         token_id = packed[mr] & fx.Int32(0x00FFFFFF)
-        slot = packed[mr] >> fx.Int32(24)
+        # Unsigned: an arithmetic shift makes slots 128..255 negative.
+        slot = (packed[mr] >> fx.Int32(24)) & fx.Int32(0xFF)
         if (token_id < i32_M) & (slot < fx.Int32(TOPK)):
             row_base_addr = (
                 (token_id * fx.Int32(TOPK) + slot) * fx.Int32(N_OUT)

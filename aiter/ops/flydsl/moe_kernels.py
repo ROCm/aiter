@@ -1105,7 +1105,11 @@ def compile_flydsl_moe_stage2(
             # The kernel derives its gfx942 fallbacks (K=16 MFMA split, bf16 pack,
             # fp4 byte-LUT decode, atomic epilogue) from this arch string.
             rocm_arch=str(get_rocm_arch()),
-            epilog=("reduce" if b_dtype == "int4" and mode == "reduce" else "atomic"),
+            epilog=(
+                "reduce"
+                if b_dtype in ("int4", "bf16") and mode == "reduce"
+                else "atomic"
+            ),
             topk=topk,
         )
     if b_dtype in ("fp4", "fp8"):
@@ -2608,6 +2612,12 @@ def _flydsl_moe_stage2_impl(
                 topk_ids,
                 skip_dropped=skip_dropped_routes,
             )
+            if use_valid_token_count:
+                # The sort leaves out the tokens past the local count
+                # (num_valid_ids[1]), so the GEMM writes none of their routes and
+                # the reduction summed unwritten rows for them.
+                rows = torch.arange(M_logical, device=out.device)
+                out[:M_logical].masked_fill_((rows >= num_valid_ids[1])[:, None], 0)
         return out
 
     if inter_states.ndim != 3:
@@ -2884,8 +2894,9 @@ def flydsl_moe_stage2(
 
     skip_dropped_routes: with mode="reduce", leave out slots whose topk_ids are
         negative (dropped routes), whose per-slot rows the GEMM never writes.
-    use_valid_token_count: atomic a16w-mix only; bound scatter rows by
-        num_valid_ids[1] (the sort's real token count) when out is padded.
+    use_valid_token_count: a16w-mix only; the atomic epilog bounds scatter rows
+        by num_valid_ids[1] (the sort's real token count) when out is padded,
+        and mode="reduce" zeroes the rows of out from that count on.
 
     force_reduce, stage2_fp8, requires_reduce: as `resolve_flydsl_stage2_mode`
         takes them; None reads AITER_FLYDSL_FORCE_REDUCE and AITER_FLYDSL_STAGE2_FP8

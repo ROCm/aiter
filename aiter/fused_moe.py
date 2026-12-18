@@ -436,10 +436,14 @@ def fused_moe(
       which would make a token's result depend on its batch, the caller chooses
       one activation dtype with ``quant_dtype_a``, which is required here: today
       ``dtypes.fp8`` (MXFP8, the precision the default uses from 256 tokens).
-    * bf16 weights (``QuantType.No``, preshuffled, separated gate/up, no bias or
-      padding, hidden and intermediate sizes multiples of 128) on gfx942. The
-      activations stay bf16 at every token count, so ``quant_dtype_a`` is None
-      or ``dtypes.bf16``.
+    * bf16 weights (``QuantType.No``, preshuffled with ``shuffle_weight``'s
+      default ``(16, 16)`` layout and K not padded, separated gate/up, no
+      bias or padding, hidden and intermediate sizes multiples of 128, top-k at
+      most 255, the input and the sorted intermediate under 2 GiB and the
+      per-route output under 4 GiB) on
+      gfx942. The activations stay bf16 at every token count, so
+      ``quant_dtype_a`` is None or ``dtypes.bf16``. With ``num_local_tokens``
+      the rows past the local count are zero.
 
     Supplying any shared tensor (or ``shared_expert_id``) requires all four
     shared weight/scale tensors and dispatches through the gfx950 FHMoE path.
@@ -1351,8 +1355,8 @@ def _fused_moe_impl(
             q_dtype_a2=quant_dtype_a2,
             activation=activation,
             gate_mode=gate_mode,
-            is_shuffled=getattr(w1, "is_shuffled", False)
-            and getattr(w2, "is_shuffled", False),
+            w1=w1,
+            w2=w2,
             is_g1u1=isG1U1,
             doweight_stage1=doweight_stage1,
             expert_mask=expert_mask,
@@ -3657,7 +3661,8 @@ def _check_deterministic_bf16_supported(
     q_dtype_a2,
     activation,
     gate_mode,
-    is_shuffled,
+    w1,
+    w2,
     is_g1u1,
     doweight_stage1,
     expert_mask,
@@ -3677,6 +3682,23 @@ def _check_deterministic_bf16_supported(
     """Raise NotImplementedError naming what fused_moe(deterministic=True) cannot
     run with unquantized (QuantType.No) weights."""
     block_m = _deterministic_bf16_block_m(tokens, topk, experts)
+    # The moe_sorting capacity: every route plus one partial tile per expert.
+    sorted_rows = -(-(tokens * topk + experts * block_m - topk) // block_m) * block_m
+    # Byte limits of the buffers the kernels address with 32-bit offsets.
+    # Stage 1's masked stores to the sorted intermediate go to byte 0x7FFFFFFF,
+    # inside it once it reaches 2**31 bytes; stage 1 offsets input rows in Int32
+    # bytes (see moe_2stage_a16wmix/gemm1.py); the per-route output is indexed in
+    # Int32 bf16 elements through a 4 GiB buffer.
+    buffer_limits = (
+        ("sorted intermediate", sorted_rows * inter_dim * 2, (1 << 31) - 1),
+        ("input", tokens * model_dim * 2, (1 << 31) - 1),
+        ("per-route output", tokens * topk * model_dim * 2, (1 << 32) - 1),
+    )
+    over = [
+        f"{name} {nbytes} bytes (at most {limit})"
+        for name, nbytes, limit in buffer_limits
+        if nbytes > limit
+    ]
     unsupported = [
         why
         for bad, why in (
@@ -3699,7 +3721,29 @@ def _check_deterministic_bf16_supported(
                 gate_mode != GateMode.SEPARATED,
                 f"gate_mode={gate_mode.value!r} (separated only)",
             ),
-            (not is_shuffled, "w1 and w2 not both preshuffled"),
+            (
+                not (
+                    getattr(w1, "is_shuffled", False)
+                    and getattr(w2, "is_shuffled", False)
+                ),
+                "w1 and w2 not both preshuffled",
+            ),
+            (
+                # The a16w16 kernels read shuffle_weight's default (16, 16)
+                # layout; an untagged shuffled tensor is taken to have it.
+                not all(
+                    getattr(w, "aiter_shuffle_layout", (16, 16)) == (16, 16)
+                    and not getattr(w, "gate_up_interleave", False)
+                    and not getattr(w, "aiter_shuffle_is_guinterleave", False)
+                    and getattr(w, "aiter_original_k", None)
+                    == getattr(w, "aiter_padded_k", None)
+                    for w in (w1, w2)
+                ),
+                (
+                    "w1 or w2 not shuffled with shuffle_weight(w, layout=(16, 16)) "
+                    "unpadded"
+                ),
+            ),
             (
                 not (is_g1u1 and not doweight_stage1),
                 "non-g1u1 weights or doweight_stage1=True",
@@ -3727,6 +3771,16 @@ def _check_deterministic_bf16_supported(
                 "hidden or intermediate padding",
             ),
             (has_bias, "per-expert bias"),
+            (
+                # The sorted ids keep the slot in 8 bits, and the sort's padding
+                # entries carry slot topk, which aliases slot 0 at 256.
+                topk > 255,
+                f"top-k {topk} (at most 255)",
+            ),
+            (
+                bool(over),
+                f"{tokens} tokens: {', '.join(over)} (32-bit addressing)",
+            ),
             (
                 get_gfx_runtime() != "gfx942",
                 f"gfx={get_gfx_runtime()!r} (gfx942 only for bf16 weights)",
