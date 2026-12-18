@@ -31,6 +31,7 @@ from ..s1f_stage1 import (
     _buffer_atomic_add_ret,
     _i32_lo,
     _now,
+    _rawbar,
     _store_i64_sys,
     _trap,
     _uniform,
@@ -68,6 +69,13 @@ XQ_PAR = 256
 #: IOD-placed weights (LOC): domain 1's GEMM2 head, past domain 0's
 #: (CTL_QHEAD), + 32 * parity.
 CTL_QHEAD1 = CTL_QHEAD + 512
+# EP4: parity-separated producer votes in the gap before CTL_ERR.
+CTL_SENT = 4736
+# Replicated system-scope tags in the 64 KiB gap before src_off(96):
+# [0,32768) holds the two slots counter planes, or compact's X1.
+SENT_OFFSET = 32768
+PEER_OFFSET = 49152
+PEER_LINES = 64
 #: Per m-tile: g1_cnt at word 0 and g1_ready at word 32, each on its own
 #: 128 B line, so the ready polls do not queue the completion atomics.
 CTL_G1 = 6144
@@ -241,6 +249,11 @@ def ctl_words(**kw) -> int:
     return ctl_layout(**kw)["words"]
 
 
+def _vote_word(base, index):
+    """One local line per wave lane; word 0 is QDONE, word 1 is CLOSE."""
+    return fx.Int32(base) + (index & fx.Int32(WAVE - 1)) * fx.Int32(GATE_STRIDE)
+
+
 def _load_i32_sys(rsrc, word, *, volatile=True):
     return fx.Int32(
         buffer_load(
@@ -365,10 +378,12 @@ def start(kc):
             fx.Int64(bc), _i32_lo(l64 % fx.Int64(GEN_MOD)) + fx.Int32(1)
         )
         comm_ops.store_i32_lds(fx.Int64(bc + fx.Int32(4)), _i32_lo(l64) & fx.Int32(1))
-        # X1 tag: 16 bits, never 0, differs from the previous launch's.
+        # EP4 uses the top bit for a placement veto. Keep the same tag
+        # modulus even across layers with different placements/shared FFNs.
+        # The nonzero tag always differs from the previous launch's.
         comm_ops.store_i32_lds(
             fx.Int64(bc + fx.Int32(16)),
-            _i32_lo(l64 % fx.Int64(65535)) + fx.Int32(1),
+            _i32_lo(l64 % fx.Int64(32767 if kc.EP4_RING else 65535)) + fx.Int32(1),
         )
     rocdl.s_wait_dscnt(0)
     rocdl.s_barrier_signal(-1)
@@ -406,7 +421,8 @@ def start(kc):
                 + other * fx.Int32(32),
                 cache_modifier=SCOPE_DEV,
             )
-        if const_expr(STREAM and kc.XQ):  # noqa: SIM102 - preserve DSL staging
+        reset_xq = STREAM and (kc.XQ or kc.EP4_RING)
+        if const_expr(reset_xq):  # noqa: SIM102 - preserve DSL staging
             if lane < fx.Int32(kc.NXCC):
                 buffer_store(
                     fx.Int32(0),
@@ -425,7 +441,15 @@ def start(kc):
                     fx.Int32(CTL_QHEAD1) + other * fx.Int32(32),
                     cache_modifier=SCOPE_DEV,
                 )
-        if const_expr(STREAM):  # noqa: SIM102 - preserve DSL staging
+        if const_expr(STREAM):
+            if const_expr(kc.EP4_RING):  # noqa: SIM102 - preserve DSL staging
+                if lane == fx.Int32(0):
+                    buffer_store(
+                        fx.Int32(0),
+                        rsrc_ctl,
+                        fx.Int32(CTL_SENT) + other * fx.Int32(32),
+                        cache_modifier=SCOPE_DEV,
+                    )
             if lane < fx.Int32(2):
                 buffer_store(
                     fx.Int32(0),
@@ -448,6 +472,9 @@ def bind_protocol(kc):
     TM, alive, bc, bid, gen, lane = kc.TM, kc.alive, kc.bc, kc.bid, kc.gen, kc.lane
     lds_cnt, lds_end, lds_rows, npes = kc.lds_cnt, kc.lds_end, kc.lds_rows, kc.npes
     PACK = kc.STREAM
+    PLAN_EPR, SPLIT, SHORT = kc.PLAN_EPR, kc.SPLIT, kc.SHORT
+    # Above 65535 possible rows per expert retain full 32-bit counts.
+    N_REPS = 64 if SHORT else PLAN_REPS
     rsrc_actl, rsrc_ctl, spin_end = kc.rsrc_actl, kc.rsrc_ctl, kc.spin_end
     spin_fail, stamp, wave = kc.spin_fail, kc.stamp, kc.wave
 
@@ -491,7 +518,7 @@ def bind_protocol(kc):
             spin_fail(site)
 
     def lead_plan_lds(cnts):
-        """CTA 0, wave 0: its own LDS plan from the per-expert counts,
+        """CTA 0's planning wave: its own LDS plan from the per-expert counts,
         and the counts for the replicas: compact's one per dword
         (dword e = cnt(e)), slots' packed two per dword (dword w =
         cnt(2w) | cnt(2w + 1) << 16, built by bpermute)."""
@@ -535,9 +562,13 @@ def bind_protocol(kc):
                     )
                 )
             )
-        for c in range_constexpr(PLAN_REPS // 4):
+        if const_expr(SHORT):
+            # Each lane already owns the two counts it packs. Keep the
+            # original replica stride and release gate; only halve the data.
+            pk = [pk[0] | (pk[1] << fx.Int32(16)), pk[2] | (pk[3] << fx.Int32(16))]
+        for c in range_constexpr(N_REPS // 4):
             slot_w = fx.Int32(PLAN_W) + (
-                wave * fx.Int32(PLAN_REPS // 4) + fx.Int32(c)
+                wave * fx.Int32(N_REPS // 4) + fx.Int32(c)
             ) * fx.Int32(PLAN_SLOT)
             for j2 in range_constexpr(len(pk)):
                 if const_expr(PLAN_TAG):
@@ -577,9 +608,7 @@ def bind_protocol(kc):
     def follower_plan(gate_w, site):
         """Wave 0 of every other CTA: once its gate opens, its LDS plan
         from its replica."""
-        slot_w = fx.Int32(PLAN_W) + (bid & fx.Int32(PLAN_REPS - 1)) * fx.Int32(
-            PLAN_SLOT
-        )
+        slot_w = fx.Int32(PLAN_W) + (bid & fx.Int32(N_REPS - 1)) * fx.Int32(PLAN_SLOT)
         if const_expr(PLAN_TAG):
             _, ok = load_tagged_replica(slot_w)
             bad = fx.Int32(ballot(T.i32, ok == fx.Int32(0)))
@@ -598,13 +627,22 @@ def bind_protocol(kc):
             wait_gate(gate_w, GATE_STRIDE, site)
             stamp(9)
             pkw = []
-            for j2 in range_constexpr(REP_W):
-                pkw.append(_load_i32_dev(rsrc_ctl, slot_w + fx.Int32(j2 * WAVE) + lane))
+            for j2 in range_constexpr(2 if SHORT else REP_W):
+                raw = _load_i32_dev(rsrc_ctl, slot_w + fx.Int32(j2 * WAVE) + lane)
+                if const_expr(SHORT):
+                    pkw.append(raw & fx.Int32(65535))
+                    pkw.append((raw >> fx.Int32(16)) & fx.Int32(65535))
+                else:
+                    pkw.append(raw)
         if const_expr(COMPACT):
-            # One count per dword: expert e = lane + 32 j is dword e.
+            # After unpacking, expert e = lane + 32 j is entry e.
+            if const_expr(SPLIT):  # noqa: SIM102 - preserve DSL staging
+                if lane == fx.Int32(1):
+                    # Word 97 follows the 96 native counts and the shard.
+                    comm_ops.store_i32_lds(fx.Int64(bc + fx.Int32(24)), pkw[3])
             cnts = [
                 fx.Int32(
-                    (lane + fx.Int32(j * WAVE) < fx.Int32(EPR)).select(
+                    (lane + fx.Int32(j * WAVE) < fx.Int32(PLAN_EPR)).select(
                         pkw[j], fx.Int32(0)
                     )
                 )
@@ -630,7 +668,7 @@ def bind_protocol(kc):
         plan_from_counts(cnts)
 
     def plan_from_counts(cnts):
-        """Wave 0: lay the m-tiles out from the per-expert row counts
+        """One wave: lay the m-tiles out from the per-expert row counts
         (lane l, chunk j: expert l + 32 j) into the LDS plan."""
         carry = fx.Int32(0)
         for j in range_constexpr(EPR_CH):
@@ -764,6 +802,78 @@ def plan(kc):
     return n_mt
 
 
+def _xcc_lane(bid, rotation):
+    """Number the eight queues in (XCC within IOD, IOD) order."""
+    physical = (bid + rotation) & fx.Int32(7)
+    return ((physical & fx.Int32(3)) << fx.Int32(1)) | (physical >> fx.Int32(2))
+
+
+def _xcc_mixed(step, queue, prologue, u1):
+    """Large Zipf: pair FC2 strip j with FC1 strip j+3, 76 claims/XCC.
+
+    Each IOD has 9 FC1 columns, 10 FC2. Give every XCC two whole
+    16-M FC1 columns and rotate the ninth. The owner takes 48:28 items,
+    the others 32:44; each XCC gets 144:160 over four pairs. This moves
+    splits from the 20-step W1 slices to the cheaper 9-step W2 slices.
+    """
+    j = step // fx.Int32(76)
+    t = step - j * fx.Int32(76)
+    x = queue >> fx.Int32(1)
+    owner = j & fx.Int32(3)
+    role = x ^ owner
+    # Four periods of 19; phase offsets 0,6,12,18 keep both phases
+    # represented at every step. The offset never consumes a claim.
+    rate = fx.Int32((role == fx.Int32(0)).select(fx.Int32(7), fx.Int32(11)))
+    acc = t * rate + role * fx.Int32(6)
+    b = acc // fx.Int32(19)
+    take2 = acc - b * fx.Int32(19) >= fx.Int32(19) - rate
+    a = t - b
+    # In-domain, M-fast positions. Only the owner can reach a >= 32.
+    col1 = fx.Int32((a < fx.Int32(32)).select(x * fx.Int32(32), fx.Int32(128)))
+    idx1 = col1 + (a & fx.Int32(31))
+    shorter = fx.Int32((x > owner).select(fx.Int32(16), fx.Int32(0)))
+    idx2 = x * fx.Int32(44) - shorter + b
+    p1 = prologue + j * fx.Int32(288) + idx1 * fx.Int32(2)
+    p2 = u1 + j * fx.Int32(320) + idx2 * fx.Int32(2)
+    return fx.Int32(take2.select(p2, p1)) + (queue & fx.Int32(1))
+
+
+@device_fn
+def _xcc_order(w, n_mt, nt, queue, paired):
+    """Decode a phase position without deriving the physical XCC from it."""
+    base = (w // fx.Int32(16 * nt)) * fx.Int32(16)
+    r = w - base * fx.Int32(nt)
+    # Mixed positions already encode the in-domain ordinal. Full prologue
+    # and drain strips give the four physical XCCs equal contiguous runs,
+    # even when subtracting U1 shifted r's low three bits in the drain.
+    cyclic = (queue >> fx.Int32(1)) * fx.Int32(2 * nt) + (r >> fx.Int32(3))
+    local = fx.Int32(paired.select(r >> fx.Int32(1), cyclic))
+    col = local >> fx.Int32(4)
+    m = base + (local & fx.Int32(15))
+    size = n_mt - base
+    if size < fx.Int32(16):
+        # Partial strips are never mixed. All boundaries are even, so
+        # r&1 is still the IOD. Rank the four queues by *arrival in this
+        # strip* to give the remainder to exactly those with an extra item.
+        count = size * fx.Int32(nt // 2)
+        rank = (r >> fx.Int32(1)) & fx.Int32(3)
+        rem = count & fx.Int32(3)
+        start = rank * (count >> fx.Int32(2)) + fx.Int32((rank < rem).select(rank, rem))
+        pos = start + (r >> fx.Int32(3))
+        col = pos // size
+        m = base + pos - col * size
+    # The native layout groups four N256s per IOD. W13's last two
+    # subcolumns form one odd N512 (the home alternates by expert); W2's
+    # last four split two per IOD. Keep each row's columns bijective.
+    domain = queue & fx.Int32(1)
+    regular = (col >> 2) * 8 + domain * 4 + (col & 3)
+    if const_expr(nt == 18):
+        tail = fx.Int32(16) + domain
+    else:
+        tail = fx.Int32(16) + domain * 2 + (col & 1)
+    return m, fx.Int32((col < fx.Int32(8)).select(regular, tail))
+
+
 @device_fn
 def gemm_queue(kc, n_mt):
     """3./4. the GEMM1 then GEMM2 items; returns (this CTA's GEMM2 units,
@@ -778,6 +888,7 @@ def gemm_queue(kc, n_mt):
     arg_w2_scale, bc, bid = kc.arg_w2_scale, kc.bc, kc.bid
     loc1, loc2 = kc.loc1, kc.loc2
     f32_swiglu_limit, g1_task, g2_task = kc.f32_swiglu_limit, kc.g1_task, kc.g2_task
+    g1h_task, g2h_task = kc.g1h_task, kc.g2h_task
     f32_situ_beta, f32_situ_linear_beta = kc.f32_situ_beta, kc.f32_situ_linear_beta
     gen, i32_rows, is_t0, lane = kc.gen, kc.i32_rows, kc.is_t0, kc.lane
     lds_end, lds_rows, meta1_holder = kc.lds_end, kc.lds_rows, kc.meta1_holder
@@ -787,6 +898,26 @@ def gemm_queue(kc, n_mt):
     ready2_holder, rsrc_ctl, spin_end = kc.ready2_holder, kc.rsrc_ctl, kc.spin_end
     spin_fail, stamp, wait_gate = kc.spin_fail, kc.stamp, kc.wait_gate
     STREAM, npes = kc.STREAM, kc.npes
+    SPLIT, HALF = kc.SPLIT, kc.HALF
+    CERTIFY = 4 if HALF else 0
+    rsrc_actl = kc.rsrc_actl
+    SLOT_DECODE = bool(kc.PEER_CLOSE and not COMPACT)
+    if const_expr(SLOT_DECODE):
+        # Three register lookups cover all 96 local experts. A count is
+        # bounded by 4 * 128 and the endpoint by 96 * 16.
+        slot_ends = []
+        for j in range_constexpr(3):
+            p = (lane + fx.Int32(j * WAVE)) * fx.Int32(4)
+            end = fx.Int32(comm_ops.load_i32_lds(fx.Int64(lds_end + p)))
+            count = fx.Int32(comm_ops.load_i32_lds(fx.Int64(lds_rows + p)))
+            slot_ends.append((end << fx.Int32(10)) | count)
+    if const_expr(HALF):
+        # Four invariant packed endpoints per lane, including the helper
+        # at 96. No plan location changes while a CTA executes the queue.
+        ends = []
+        for j in range_constexpr(4):
+            p = lds_end + (lane + fx.Int32(j * WAVE)) * fx.Int32(4)
+            ends.append(fx.Int32(comm_ops.load_i32_lds(fx.Int64(p))))
     if const_expr(STREAM):
         P, SUB, TILE_CAP = kc.P, kc.SUB, kc.TILE_CAP
         is_prod, peer_va, rank = kc.is_prod, kc.peer_va, kc.rank
@@ -800,6 +931,12 @@ def gemm_queue(kc, n_mt):
         f_sub = lane // fx.Int32(npes)
         f_src = lane - f_sub * fx.Int32(npes)
         f_on = lane < fx.Int32(SUB * npes)
+        if const_expr(SPLIT):
+            split_va = peer_va(rank, kc.SPLIT_SPEC["base"])
+            split_rsrc = create_buffer_resource_from_addr(
+                split_va, num_records_bytes=256
+            )
+            split_offsets = kc.SPLIT_SPEC["offsets"]
     else:
         P = 0
 
@@ -854,6 +991,49 @@ def gemm_queue(kc, n_mt):
         """(expert, GEMM m-tile index, valid rows) of plan m-tile i: the
         expert is the number of inclusive m-tile ends <= i."""
         e_ = fx.Int32(0)
+        if const_expr(SLOT_DECODE):
+            for j in range_constexpr(3):
+                passed = (slot_ends[j] >> fx.Int32(10)) <= i
+                e_ = e_ + _popc_i32(fx.Int32(ballot(T.i32, passed)))
+            e_ = _uniform(e_)
+            low = fx.Int32((e_ < fx.Int32(32)).select(slot_ends[0], slot_ends[1]))
+            word = fx.Int32((e_ < fx.Int32(64)).select(low, slot_ends[2]))
+            pk = fx.Int32(
+                readlane(T.i32, arith.unwrap(word), arith.unwrap(e_ & fx.Int32(31)))
+            )
+            count = pk & fx.Int32(1023)
+            end = pk >> fx.Int32(10)
+            num = (count + fx.Int32(TM - 1)) // fx.Int32(TM)
+            tile = e_ * fx.Int32(MT_PER_E) + i + num - end
+            last = i + fx.Int32(1) == end
+            rows = fx.Int32(
+                last.select(
+                    ((count - fx.Int32(1)) & fx.Int32(TM - 1)) + fx.Int32(1),
+                    fx.Int32(TM),
+                )
+            )
+            return e_, tile, rows
+        if const_expr(HALF):
+            # Count only the 96 native ends. If all are <= i, the helper
+            # owns i. Read its last-row count from the fourth chunk.
+            for j in range_constexpr(3):
+                passed = (ends[j] >> fx.Int32(8)) <= i
+                e_ = e_ + _popc_i32(fx.Int32(ballot(T.i32, passed)))
+            e_ = _uniform(e_)
+            low = fx.Int32((e_ < fx.Int32(32)).select(ends[0], ends[1]))
+            high = fx.Int32((e_ < fx.Int32(96)).select(ends[2], ends[3]))
+            packed = fx.Int32((e_ < fx.Int32(64)).select(low, high))
+            pk = fx.Int32(
+                readlane(T.i32, arith.unwrap(packed), arith.unwrap(e_ & fx.Int32(31)))
+            )
+            last = i == ((pk >> fx.Int32(8)) - fx.Int32(1))
+            return (
+                e_,
+                i,
+                fx.Int32(
+                    last.select((pk & fx.Int32(TM - 1)) + fx.Int32(1), fx.Int32(TM))
+                ),
+            )
         for j in range_constexpr(EPR_CH):
             e_j = lane + fx.Int32(j * WAVE)
             end_j = fx.Int32(
@@ -888,6 +1068,51 @@ def gemm_queue(kc, n_mt):
         # m-tile i; slots: expert e's tiles start at e * MT_PER_E.
         gidx = i if COMPACT else e_ * fx.Int32(MT_PER_E) + jt
         return e_, gidx, rows
+
+    def item_weights(expert, weights, scales, index):
+        phase = fx.Int64(0)
+        if const_expr(kc.PHASE):
+            table, width = (kc.phase1, 9) if index == 0 else (kc.phase2, 10)
+            phase = table + fx.Int64(expert) * fx.Int64(width * 16)
+        if const_expr(SPLIT and kc.COPY_OK):
+            # For a plan tile past the 96 native experts, decode_mtile
+            # returns 96. Resolve that physical slot before either GEMM
+            # builder computes an offset: the scratch holds one expert at 0.
+            shard = expert == fx.Int32(EPR)
+            if shard:
+                flag = _uniform(_load_i32_sys(split_rsrc, fx.Int32(0)))
+                deadline = spin_end()
+                live = fx.Int32(1)
+                while (flag != gen) & (live != fx.Int32(0)):
+                    fx.rocdl.s_sleep(POLL_SL)
+                    flag = _uniform(_load_i32_sys(split_rsrc, fx.Int32(0)))
+                    live = alive(deadline)
+                if flag != gen:
+                    spin_fail(2)
+            pt = fx.PointerType.get(fx.Uint8.ir_type, fx.AddressSpace.Global, 16)
+            w = fx.Int64(
+                shard.select(
+                    split_va + fx.Int64(split_offsets[index]),
+                    fx.Int64(fx.ptrtoint(weights)),
+                )
+            )
+            s = fx.Int64(
+                shard.select(
+                    split_va + fx.Int64(split_offsets[index + 1]),
+                    fx.Int64(fx.ptrtoint(scales)),
+                )
+            )
+            if const_expr(kc.PHASE):
+                phase = fx.Int64(
+                    shard.select(split_va + fx.Int64(64 if index == 0 else 224), phase)
+                )
+            return (
+                fx.Int32(shard.select(fx.Int32(0), expert)),
+                fx.inttoptr(pt, w),
+                fx.inttoptr(pt, s),
+                phase,
+            )
+        return expert, weights, scales, phase
 
     def set_meta1(meta, ready_fn=None):
         meta1_holder[0] = meta
@@ -964,6 +1189,24 @@ def gemm_queue(kc, n_mt):
     SHQ = bool(NSH) and not XQ and not (kc.SLOC and not STREAM)
     if const_expr(SHQ):
         SQ = SQ - NSH
+    if const_expr(SPLIT):
+        # XCC x owns tickets x, x+8, ... . Static items and later claims
+        # use exactly the same permutation. Each pair of 16-m-tile strips
+        # has 288 GEMM1 and 320 GEMM2 tickets. Issue GEMM1 three strips
+        # ahead and never mix the partial tail into the steady state.
+        if const_expr(kc.PHASE):
+            band_x = _xcc_lane(bid, _uniform(launch_rotation()))
+        else:
+            band_x = bid & fx.Int32(7)
+        q_head = (
+            fx.Int32(CTL_XQ * 4) + par * fx.Int32(XQ_PAR * 4) + band_x * fx.Int32(128)
+        )
+        whole_m = n_mt & fx.Int32(-16)
+        mix_m = whole_m - fx.Int32(48)
+        mix_m = fx.Int32((mix_m > fx.Int32(0)).select(mix_m, fx.Int32(0)))
+        band_p = (whole_m - mix_m) * fx.Int32(NT1)
+        band_e = band_p + mix_m * fx.Int32(NT1 + NT2)
+        band_skip = mix_m * fx.Int32(NT2)
     if const_expr(XQ):
         # GEMM1 by XCC: XCC x runs n-tiles x, x + NXCC, ... of every m-tile,
         # so the m-tiles of one expert read each W1 slice through one L2.
@@ -1059,14 +1302,15 @@ def gemm_queue(kc, n_mt):
     CLOC = bool(getattr(kc, "CLOC", 0)) and STREAM and not XQ
     if const_expr(STREAM and not XQ and not CLOC):
         u = fx.Int32((bid == fx.Int32(0)).select(fx.Int32(0), bid - fx.Int32(P)))
+        if const_expr(SPLIT):
+            # Permute the static prefix exactly like the later SQ+8*c+x
+            # claims. Every adjacent ticket pair has one item per IOD.
+            u = (u & fx.Int32(-8)) + band_x
         if is_prod:
             if is_t0:
-                old_q = _buffer_atomic_add_ret(
-                    rsrc_ctl,
-                    fx.Int32(CTL_QHEAD * 4) + par * fx.Int32(128),
-                    1,
-                    SCOPE_DEV,
-                )
+                old_q = _buffer_atomic_add_ret(rsrc_ctl, q_head, 1, SCOPE_DEV)
+                if const_expr(SPLIT):
+                    old_q = old_q * fx.Int32(8) + band_x
                 comm_ops.store_i32_lds(bc_next, fx.Int32(SQ) + old_q)
             rocdl.s_wait_dscnt(0)
             rocdl.s_barrier_signal(-1)
@@ -1214,6 +1458,7 @@ def gemm_queue(kc, n_mt):
 
     n2_done = fx.Int32(0)
     n_items = fx.Int32(0)
+    landed = fx.Int32(0)
     while u < U:
         # SLOC: the item's unified index ue (GEMM1 m * NT1 + n, GEMM2
         # U1 + m * NT2 + n) from its domain code u; else ue = u.
@@ -1298,8 +1543,45 @@ def gemm_queue(kc, n_mt):
                     )
                 )
             s_steal = fx.Int32((s_d != s_dom).select(fx.Int32(1), fx.Int32(0)))
+        if const_expr(SPLIT):
+            # Every dependency of GEMM2 ticket j has a smaller ticket on
+            # its own monotone queue. A wait cannot form a cycle, even
+            # if another XCC is lagging behind or still moving a shard.
+            delta = ue - band_p
+            s8 = fx.Int32((ue >= band_p).select(delta, fx.Int32(0))) >> fx.Int32(3)
+            mixed = _xcc_mixed(s8, band_x, band_p, U1)
+            tail = fx.Int32(
+                ((ue >= band_e) & (ue < U1 + band_skip)).select(ue - band_skip, ue)
+            )
+            paired = (ue >= band_p) & (ue < band_e)
+            ue = fx.Int32(paired.select(mixed, tail))
         n_items = n_items + fx.Int32(1)
         stamp(TR_LAST_ITEM)
+        if const_expr(CERTIFY):  # noqa: SIM102 - preserve DSL staging
+            # One opportunistic read, never a global spin. A wave can drop
+            # the per-item dispatch polls only if ALL four source ranks have
+            # retired this generation's wire and rowmap stores. Otherwise
+            # it keeps the original per-tile protocol. G1_READY and the
+            # independent in-flight expert copy remain mandatory.
+            if (n_items >= fx.Int32(CERTIFY)) & (landed == fx.Int32(0)):
+                sent_word = fx.Int32(SENT_OFFSET // 4) + (
+                    bid & fx.Int32(127)
+                ) * fx.Int32(32)
+                sent = fx.Vector(
+                    buffer_load(
+                        rsrc_actl,
+                        sent_word,
+                        vec_width=4,
+                        dtype=T.i32,
+                        cache_modifier=SCOPE_SYS | (1 << 31),
+                    )
+                )
+                ok = fx.Int32(1)
+                for s in range_constexpr(4):
+                    ok = ok & fx.Int32(
+                        (fx.Int32(sent[s]) == gen).select(fx.Int32(1), fx.Int32(0))
+                    )
+                landed = _uniform(ok)
         # go2 = 1: this GEMM1 item is the early CTA's last; its claim takes
         # the next item from the GEMM2 head instead of the group's GEMM1 one.
         go2 = fx.Int32(0)
@@ -1332,44 +1614,63 @@ def gemm_queue(kc, n_mt):
             SCOPE_DEV,
         )
         if ue < U1:
+            if const_expr(SLOT_DECODE and SLOC):  # noqa: SIM102 - preserve DSL staging
+                # A cross-domain steal can return to W1 after W2. The
+                # four-stage W1 prologue can reach the live C tile.
+                if n2_done != fx.Int32(0):
+                    tdm_ops.tensor_wait(0)
+                    _rawbar()
             if const_expr(G2E):
                 n1_mine = n1_mine + fx.Int32(1)
-            if const_expr(CLOC):
+            if const_expr(SPLIT):
+                i, n = _xcc_order(ue, n_mt, NT1, band_x, paired)
+            elif const_expr(CLOC):
                 i, n = c_i1, c_n1
             else:
                 i, n = order_x(u) if XQ else order(ue, NT1, kc.GM1 if STREAM else 1)
             i = rot(i)
             e_, mt_idx, rows = decode_mtile(i)
+            e_, w1, sc1, phase1 = item_weights(e_, arg_w1, arg_w1_scale, 0)
             if const_expr(STREAM):
                 first_item = n_items == fx.Int32(1)
 
-                def a_ready1(i=i, first=first_item):
+                def a_ready1(i=i, first=first_item, done=landed):
                     # The m-tile's rows have landed: only A owners wait,
                     # the W1 prologue streams meanwhile.
-                    wait_tiles(i)
+                    if const_expr(CERTIFY):
+                        if done == fx.Int32(0):
+                            wait_tiles(i)
+                    else:
+                        wait_tiles(i)
                     if const_expr(TRACE):  # noqa: SIM102 - preserve DSL staging
                         if first:
                             stamp(8)
                     stamp(11)
 
-                set_meta1((e_, rows), a_ready1)
+                set_meta1((e_, rows, phase1), a_ready1)
             elif const_expr(COMPACT or EARLY):
 
-                def a_ready1():
+                def a_ready1(item=n_items):
                     # The rows of every rank have landed (CTA 0 saw
                     # every src_done): only A owners wait, the W1
                     # prologue streams meanwhile.
-                    wait_gate(GATE_P if COMPACT else GATE_R, GATE_STRIDE, 7)
+                    if const_expr(SLOT_DECODE):
+                        # Each item has the same A owners. A first
+                        # item of W2 waits on this gate on every wave.
+                        if item == fx.Int32(1):
+                            wait_gate(GATE_R, GATE_STRIDE, 7)
+                    else:
+                        wait_gate(GATE_P if COMPACT else GATE_R, GATE_STRIDE, 7)
 
-                set_meta1((e_, rows), a_ready1)
+                set_meta1((e_, rows, phase1), a_ready1)
             else:
-                set_meta1((e_, rows))
-            g1_task(
+                set_meta1((e_, rows, phase1))
+            args1 = (
                 arg_a2,
                 arg_disp,
-                arg_w1,
+                w1,
                 arg_disp_scale,
-                arg_w1_scale,
+                sc1,
                 arg_disp,
                 arg_disp,
                 arg_a2_scale,
@@ -1380,9 +1681,14 @@ def gemm_queue(kc, n_mt):
                 f32_swiglu_limit,
                 f32_situ_beta,
                 f32_situ_linear_beta,
-                mt_idx,
-                n,
             )
+            if const_expr(HALF):
+                if rows <= fx.Int32(TM // 2):
+                    g1h_task(*args1, mt_idx * fx.Int32(2), n)
+                else:
+                    g1_task(*args1, mt_idx, n)
+            else:
+                g1_task(*args1, mt_idx, n)
             # Every wave waited its C / e8m0 stores (SCOPE_DEV) before
             # the body's closing barrier: count the item.
             if is_t0:
@@ -1406,7 +1712,9 @@ def gemm_queue(kc, n_mt):
                     stamp(TR_FIRST_G2)
             n2_done = n2_done + fx.Int32(1)
             v = ue - U1
-            if const_expr(XQ and kc.LOC):
+            if const_expr(SPLIT):
+                i, n = _xcc_order(v, n_mt, NT2, band_x, paired)
+            elif const_expr(XQ and kc.LOC):
                 i, kk = order(v, NT2D, kc.GM2)
                 n = loc_n(dom, kk, kc.R2, NT2 // kc.R2)
             elif const_expr(CLOC):
@@ -1415,11 +1723,21 @@ def gemm_queue(kc, n_mt):
                 i, n = order(v, NT2, kc.GM2 if STREAM else 1)
             i = rot(i)
             e_, mt_idx, rows = decode_mtile(i)
+            e_, w2, sc2, phase2 = item_weights(e_, arg_w2, arg_w2_scale, 2)
             if const_expr(STREAM):
                 # GEMM2's epilogue loads its rows' rowmap pairs before
                 # a_ready: every wave waits for the m-tile's flags first
                 # (set long since, but by another CTA's GEMM1 item).
-                wait_tiles(i)
+                if const_expr(CERTIFY):
+                    if landed == fx.Int32(0):
+                        wait_tiles(i)
+                else:
+                    wait_tiles(i)
+            elif const_expr(SLOT_DECODE):
+                # Every wave observes the rows-landed generation before
+                # its first rowmap load. G1_READY is still per logical tile.
+                if n2_done == fx.Int32(1):
+                    wait_gate(GATE_R, GATE_STRIDE, 7)
             elif const_expr(COMPACT or EARLY):
                 # GEMM2's epilogue loads its rows' rowmap pairs before
                 # a_ready, and compact / EARLY start the queue before
@@ -1441,13 +1759,13 @@ def gemm_queue(kc, n_mt):
                     spin_fail(4)
                 stamp(13)
 
-            set_meta2((e_, rows), a_ready)
-            g2_task(
+            set_meta2((e_, rows, phase2), a_ready)
+            args2 = (
                 arg_disp,
                 arg_a2,
-                arg_w2,
+                w2,
                 arg_a2_scale,
-                arg_w2_scale,
+                sc2,
                 arg_disp,
                 arg_disp,
                 arg_disp,
@@ -1458,9 +1776,14 @@ def gemm_queue(kc, n_mt):
                 f32_swiglu_limit,
                 fx.Float32(1.0),
                 fx.Float32(1.0),
-                mt_idx,
-                n,
             )
+            if const_expr(HALF):
+                if rows <= fx.Int32(TM // 2):
+                    g2h_task(*args2, mt_idx * fx.Int32(2), n)
+                else:
+                    g2_task(*args2, mt_idx, n)
+            else:
+                g2_task(*args2, mt_idx, n)
         if is_t0:
             if const_expr(XQ):
                 nxq = U1 + claim
@@ -1482,6 +1805,10 @@ def gemm_queue(kc, n_mt):
                     s_od = fx.Int32(1) - s_dom
                     s_nx = fx.Int32((s_w2 < s_ll(s_od)).select(s_off(s_od) + s_w2, U))
                 comm_ops.store_i32_lds(bc_next, s_nx)
+            elif const_expr(SPLIT):
+                comm_ops.store_i32_lds(
+                    bc_next, fx.Int32(SQ) + claim * fx.Int32(8) + band_x
+                )
             else:
                 comm_ops.store_i32_lds(bc_next, fx.Int32(SQ) + claim)
         rocdl.s_wait_dscnt(0)
@@ -1499,15 +1826,36 @@ def gemm_queue(kc, n_mt):
     return n2_done, total_units
 
 
+def _close_stripe(addr_ctl, base, bid, units):
+    """Return the stripe's exact unit sum to its last CTA, zero to the rest.
+
+    Every CTA votes once after its drain, including CTAs with zero units.
+    In a 512-CTA grid each stripe has 16 voters. The returned *old* low
+    nibble never wrapped, so the 16th voter adds its units to the old high
+    bits, ignoring the carry in the now spent word. Even all 6240 * 20 + 1
+    units in one stripe fit. CTA 0 clears this word before opening GATE_S.
+    """
+    word = _vote_word(base + 1, bid)
+    old = fx.Int32(
+        comm_ops.atomic_add_agent(
+            addr_ctl + fx.Int64(word) * fx.Int64(4),
+            (units << fx.Int32(4)) + fx.Int32(1),
+        )
+    )
+    last = (old & fx.Int32(15)) == fx.Int32(15)
+    return fx.Int32(last.select((old >> fx.Int32(4)) + units, fx.Int32(0)))
+
+
 @device_fn
 def close(kc, n2_done, total_units):
     """4. CLOSE: count this CTA's units; the last tells every peer."""
     CF_OFF, addr_ctl, bid, gen, lane = kc.CF_OFF, kc.addr_ctl, kc.bid, kc.gen, kc.lane
     npes, off_ctl, par, peer_va, rank = kc.npes, kc.off_ctl, kc.par, kc.peer_va, kc.rank
     stamp, wave = kc.stamp, kc.wave
+    VOTE_W, is_t0 = kc.VOTE_W, kc.is_t0
 
     def close_units(n_units):
-        """Wave 0: count this CTA's closed units. The count completing
+        """Wave 0: count this CTA's or stripe's closed units. The count completing
         ``total_units`` (every unit's scatter retired, SCOPE_SYS, before
         it was counted) tells every peer this rank's rows are in its
         comb_inp."""
@@ -1520,7 +1868,18 @@ def close(kc, n2_done, total_units):
                 )
             )
         old = _uniform(readlane(T.i32, arith.unwrap(old), 0))
-        if (old + n_units == total_units) & (lane < fx.Int32(npes)):
+        if const_expr(kc.PEER_CLOSE):
+            # Only after every local scatter retired. Every reader has a
+            # separate line per small group of CTAs, not a single hot word.
+            if old + n_units == total_units:
+                for pe in range_constexpr(4):
+                    dst = peer_va(pe, off_ctl + PEER_OFFSET + rank * 4)
+                    for j in range_constexpr(PEER_LINES // WAVE):
+                        line = lane + fx.Int32(j * WAVE)
+                        comm_ops.store_i32_global_system_monotonic(
+                            dst + fx.Int64(line) * fx.Int64(128), gen
+                        )
+        elif (old + n_units == total_units) & (lane < fx.Int32(npes)):
             comm_ops.store_i32_global_system_monotonic(
                 peer_va(lane, off_ctl) + fx.Int64(CF_OFF + rank * FLAG_STRIDE),
                 gen,
@@ -1528,9 +1887,112 @@ def close(kc, n2_done, total_units):
 
     # CTA 0's counter reset (its stores retired above) is one unit.
     n2_done = n2_done + fx.Int32((bid == fx.Int32(0)).select(fx.Int32(1), fx.Int32(0)))
+    if const_expr(VOTE_W):
+        subtotal = fx.Int32(0)
+        if is_t0:
+            subtotal = _close_stripe(addr_ctl, VOTE_W, bid, n2_done)
+        n2_done = _uniform(subtotal)
     if (wave == fx.Int32(0)) & (n2_done > fx.Int32(0)):
         close_units(n2_done)
     stamp(5)
+
+
+@device_fn
+def wait_close(kc, peer, need):
+    """One lane per live slot (or per rank for a remapped expert)."""
+    alive, spin_end, spin_fail = kc.alive, kc.spin_end, kc.spin_fail
+    gen, src = kc.gen, kc.rsrc_actl
+    rep = kc.bid & fx.Int32(PEER_LINES - 1)
+    word = fx.Int32(PEER_OFFSET // 4) + rep * fx.Int32(32) + peer
+    cur = _load_i32_sys(src, word)
+    pending = fx.Int32(ballot(T.i32, need & (cur != gen)))
+    deadline = spin_end()
+    live = fx.Int32(1)
+    while (pending != fx.Int32(0)) & (live != fx.Int32(0)):
+        fx.rocdl.s_sleep(16)
+        cur = _load_i32_sys(src, word)
+        pending = fx.Int32(ballot(T.i32, need & (cur != gen)))
+        live = alive(deadline)
+    if pending != fx.Int32(0):
+        spin_fail(5)
+
+
+@device_fn
+def reduce_rows(kc, comb_base):
+    """EP4: share one six-lane validity check over the chunks of a token.
+
+    A work item is one of R waves on that token. R divides its ten 512-wide
+    chunks. All K slots keep the original FP32 addition order and one final
+    bf16 conversion. Invalid IDs use hardware zero-fill on a bounded resource.
+    """
+    R, H, K, E = kc.RED_GROUP, kc.H, kc.K, kc.E
+    lane, wave_gid, tok, ids = kc.lane, kc.wave_gid, kc.tok, kc.rsrc_ids
+    stride = int(kc.comb_slot_stride)
+    wide = kc.RED_B64
+    if const_expr(not wide):
+        comb_all = create_buffer_resource_from_addr(
+            comb_base, num_records_bytes=kc.DEST_STRIDE * stride
+        )
+    out = create_buffer_resource_from_addr(kc.addr_out)
+    block = kc.G * 4
+    chunks = kc.RED_CH // R
+
+    def one(t, ch, mask, comb, token_base):
+        col = ch * fx.Int32(RED_ELEMS // 2) + lane * fx.Int32(4)
+        base = token_base + col
+        loads = []
+        for k in range_constexpr(K):
+            keep = (mask & fx.Int32(1 << k)) != fx.Int32(0)
+            for j in range_constexpr(2):
+                loads.append(
+                    buffer_load(
+                        comb,
+                        base + fx.Int32(k * (stride // 4) + j * WAVE * 4),
+                        vec_width=4,
+                        dtype=T.i32,
+                        mask=keep,
+                        cache_modifier=SCOPE_SYS,
+                    )
+                )
+        accum = [fx.full(8, 0.0, fx.Float32) for _ in range_constexpr(2)]
+        for k in range_constexpr(K):
+            for j in range_constexpr(2):
+                v = fx.Vector(loads[k * 2 + j]).bitcast(fx.BFloat16).to(fx.Float32)
+                accum[j] = accum[j] + v
+        for j in range_constexpr(2):
+            buffer_store(
+                accum[j].to(fx.BFloat16).bitcast(fx.Int32),
+                out,
+                t * fx.Int32(H // 2) + col + fx.Int32(j * WAVE * 4),
+            )
+
+    for job in range(wave_gid, tok * fx.Int32(R), block):
+        t = job // fx.Int32(R)
+        first = job - t * fx.Int32(R)
+        if const_expr(wide):
+            # A masked lane addresses 0x7fffffff. For a combine allocation
+            # >= 2 GiB use a bounded per-token resource on a 64-bit base.
+            comb = create_buffer_resource_from_addr(
+                comb_base + fx.Int64(t) * fx.Int64(K * stride),
+                num_records_bytes=K * stride,
+            )
+            token_base = fx.Int32(0)
+        else:
+            comb = comb_all
+            token_base = t * fx.Int32(K * stride // 4)
+        use = lane < fx.Int32(K)
+        idx = t * fx.Int32(K) + fx.Int32(use.select(lane, fx.Int32(0)))
+        expert = fx.Int32(buffer_load(ids, idx, vec_width=1, dtype=T.i32))
+        routed = use & (expert >= fx.Int32(0)) & (expert < fx.Int32(E))
+        valid = fx.Int32(ballot(T.i32, routed))
+        if const_expr(kc.PEER_CLOSE == 1):
+            pe = fx.Int32(routed.select(expert, fx.Int32(0))) // fx.Int32(96)
+            wait_close(kc, pe, routed)
+        if const_expr(chunks == 1):
+            one(t, first, valid, comb, token_base)
+        else:
+            for chunk in range(chunks):
+                one(t, first + chunk * fx.Int32(R), valid, comb, token_base)
 
 
 @device_fn
@@ -1550,6 +2012,26 @@ def reduce(kc):
             fx.Int64(fx.ptrtoint(fx.recast_iter(fx.Int8, kc.sh_args[8])))
         )
     # ======================== 5. REDUCE ========================
+    if const_expr(kc.PEER_CLOSE):
+        # A shard can execute on a helper. All four tags are then required,
+        # but a CTA can consume them without a lead CTA and a second gate.
+        if const_expr(kc.PEER_CLOSE == 2):
+            if wave == fx.Int32(0):
+                wait_close(kc, lane & fx.Int32(3), lane < fx.Int32(4))
+            rocdl.s_wait_dscnt(0)
+            rocdl.s_barrier_signal(-1)
+            rocdl.s_barrier_wait(-1)
+        stamp(6)
+        reduce_rows(kc, peer_va(rank, off_comb_inp))
+        if const_expr(kc.PEER_CLOSE == 1):  # noqa: SIM102 - preserve DSL staging
+            # A rank with zero output, or no token addressed to a slow
+            # peer, still joins the reuse fence. Other waves have already
+            # started their reductions. This wait cannot block a claim:
+            # each CTA called close() before entering reduce().
+            if (bid == fx.Int32(0)) & (wave == fx.Int32(0)):
+                wait_close(kc, lane & fx.Int32(3), lane < fx.Int32(4))
+        stamp(7)
+        return
     # CTA 0 alone polls the peers' comb_flag (and the shared experts' last
     # down tile), then opens the gates.
     if (bid == fx.Int32(0)) & (wave == fx.Int32(0)):

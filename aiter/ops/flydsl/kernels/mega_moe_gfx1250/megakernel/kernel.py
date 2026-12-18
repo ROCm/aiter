@@ -19,7 +19,12 @@ from flydsl.expr.typing import T
 from aiter.ops.flydsl.kernels.buffer_ops import (
     create_buffer_resource_from_addr,
 )
+from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
+    INST_PREFETCH,
+    prefetch_kernel_code,
+)
 from aiter.ops.flydsl.kernels.mxfp4_preshuffle_gfx1250_tdm import (
+    PLANAR_LDS,
     build_gemm_a8w4_tdm_task,
     launch_gemm_a8w4_tdm,
 )
@@ -111,6 +116,9 @@ def make_megakernel(
     weight_th=None,
     shared_experts=(),
     seg_cols=4,
+    ep4=None,
+    ep4_predecoded=False,
+    ctl_capacity=0,
 ):
     """Build a megakernel; returns a ``@flyc.jit`` launcher.
 
@@ -156,6 +164,11 @@ def make_megakernel(
 
     ``seg_cols`` (STREAM): columns of the segment table, 4 or 3 (the row
     count and segment packed into one word, config.stream_seg_cols).
+
+    ``ep4``: DSV4.1 Flash's EP4 schedule ("iod" or "plain"). The receive
+    bound and geometry select the schedule, not a rank's local placement.
+    ``ep4_predecoded`` is local: both weights have the appended IOD tables.
+    ``ctl_capacity`` bounds its optional helper scratch after the STREAM flags.
 
     ``weight_th``: the weight TDM loads' (GEMM1, GEMM2) temporal hint; None
     takes config.WEIGHT_TDM_TH's by shape (config.slots_tile sets it per step
@@ -423,6 +436,102 @@ def make_megakernel(
         and G % 8 == 0
         and G // 8 > (st_kw["P"] + 8) // 8
     )
+    # Config selects this protocol collectively. A shared FFN keeps its
+    # existing queue and close barrier; a placement miss on one rank is
+    # communicated in X1 and suppresses only the cross-rank weight move.
+    from .config import EP4_MAX_TOKENS, EP4_PREFILL_TOKENS, EP4_SLOTS_TOKENS
+
+    EP4 = bool(ep4 and not SE)
+    if ep4 and (
+        ep4 not in ("iod", "plain")
+        or (npes, H, I, E, EPR, K, EPR_PAD) != (4, 5120, 2304, 384, 96, 6, 128)
+        or stage1_act != 1
+        or int(max_tok_per_rank) > EP4_MAX_TOKENS
+        or int(comb_slot_stride) < H * 2
+        or int(comb_slot_stride) % 16
+        or (
+            COMPACT
+            and (
+                not STREAM
+                or st_kw["XQ"]
+                or st_kw["P"] not in (64, 128)
+                or TM not in (64, 128)
+                or (NT1, NT2, SEG_COLS) != (18, 20, 4)
+            )
+        )
+        or (
+            not COMPACT
+            and (TM not in (16, 32) or int(max_tok_per_rank) > EP4_SLOTS_TOKENS)
+        )
+    ):
+        raise ValueError("unexpected DSV4.1 EP4 geometry")
+    GROUP_RESERVE = EP4 and not COMPACT and TM == 32 and G > 256
+    if GROUP_RESERVE and (
+        2 + (DEST_STRIDE + 3) // 4 > min(256, G)
+        or GATE_S + 256 * protocol.GATE_STRIDE + DEST_STRIDE > GATE_R
+    ):
+        raise ValueError("EP4 reservations exceed the unused slots send gates")
+    PHASE = bool(
+        EP4
+        and ep4_predecoded
+        and b_placed1
+        and b_placed2
+        and loc_group1 == loc_group2 == 2
+    )
+    HALF = EP4 and STREAM
+    SPLIT = EP4 and STREAM and TM == 128
+    # No rank may hand a plain plane to a placed reader or vice versa.
+    # In particular a failed placement on just one rank must not change
+    # the scratch layout or cause different ranks to take different cuts.
+    COPY_OK = PHASE if ep4 == "iod" else not (b_placed1 or b_placed2)
+    HANDOFF = (
+        SPLIT
+        and not PLANAR_LDS
+        and not lds_interleave2
+        and num_buffers == num_buffers2 == 3
+        and tile_k == tile_k2 == 256
+    )
+    DEFER_SC = int(DEFER_SC or HANDOFF)
+    SHORT = EP4 and STREAM and npes * int(max_tok_per_rank) <= 65535
+    SEND_PREFIX = 128 if EP4 and STREAM and max_tok_per_rank <= 2048 else 0
+    if SEND_PREFIX and (
+        CAP >= 65536 or MAXR >= 32768 or MAXR > SEND_PREFIX * TALLY_CHUNK
+    ):
+        raise ValueError("EP4 compact segment fields overflow")
+    # Up to 511 writers vote before dispatch, then 512 CTAs close.
+    # STREAM opens GATE_R only for the first P (64 or 128) producers.
+    # Use the last 32 local lines for (writer votes, packed close votes).
+    # Select on the shared maximum, never on a rank's tokens or COPY_OK.
+    VOTE_W = (
+        GATE_R + (G - WAVE) * protocol.GATE_STRIDE
+        if SPLIT and G == 512 and st_kw["P"] < G - WAVE
+        else 0
+    )
+    if EP4 and STREAM:
+        st_kw.update(
+            RBK=8 if max_tok_per_rank >= EP4_PREFILL_TOKENS else 4, GM1=16, GM2=16
+        )
+    shard = None
+    if SPLIT:
+        from .config import ep4_shard
+
+        # Spare plan entry 96 holds the helper's m-tiles, entry 97 the
+        # copy command. They fit the four existing 32-lane plan chunks.
+        if PLAN_SLOT < 128 or CAP >= 1 << 24 or G <= st_kw["P"]:
+            raise ValueError("EP4 helper plan does not fit")
+        shard = ep4_shard(ep4)
+        extra = st_kw["FLAG_OFF"] + st_kw["TILE_CAP"] * protocol.FLAG_STRIDE
+        if extra % 256 or extra + shard["size"] > off_ctl + ctl_capacity:
+            raise ValueError("EP4 helper scratch exceeds the compact control region")
+        shard["base"] = extra
+        # The helper runs last. Eight monotone queues own BOTH GEMMs.
+        st_kw["SF"] = 0
+        CLOC = 0
+    if EP4 and (
+        protocol.PEER_OFFSET + protocol.PEER_LINES * 128 > SRC_OFF
+        or protocol.SENT_OFFSET + 128 * 128 > protocol.PEER_OFFSET
+    ):
+        raise ValueError("EP4 completion flags overlap the peer control region")
     # slots: while the plan is pending, a step of at least PREF_MIN_TOK tokens
     # (SLOTS_PREFETCH_MIN_TOK) has every CTA but 0 read the first 256 KB of
     # the W1 slice its first item most likely needs.
@@ -465,6 +574,10 @@ def make_megakernel(
             ("bp", b_placed1 * 10 + b_placed2, 0),
             ("lc", st_kw["LOC"] if STREAM else 0, 0),
             ("ds", DEFER_SC, 1),
+            ("ep4", int(max_tok_per_rank) if EP4 else 0, 0),
+            ("fan", WAVE if VOTE_W else 0, 0),
+            ("plain", int(ep4 == "plain"), 0),
+            ("veto", int(SPLIT and not COPY_OK), 0),
             ("ge", G2E * 1000 + G2E_AFTER if G2E else 0, 0),
             ("sl", SLOC, 0),
             ("cl", CLOC, 0),
@@ -480,6 +593,19 @@ def make_megakernel(
 
     # The kernel's build constants, for the protocol and the dispatch phases.
     static = KCtx(
+        GROUP_RESERVE=GROUP_RESERVE,
+        PHASE=PHASE,
+        HALF=HALF,
+        SHORT=SHORT,
+        EP4_RING=bool(ep4 and STREAM),
+        SEND_PREFIX=SEND_PREFIX,
+        VOTE_W=VOTE_W,
+        COPY_OK=COPY_OK,
+        SPLIT=SPLIT,
+        SPLIT_SPEC=shard,
+        PLAN_EPR=EPR + int(SPLIT),
+        PEER_CLOSE=(2 if SPLIT else 1) if EP4 else 0,
+        RED_GROUP=2 if COMPACT else 10,
         CAP=CAP,
         CF_OFF=CF_OFF,
         COMPACT=COMPACT,
@@ -614,70 +740,99 @@ def make_megakernel(
             defer_c_wait=False,
             tdm_snop=True,
         )
-        g1_task, block, g1_name, _, lay1 = build_gemm_a8w4_tdm_task(
-            K=H,
-            tile_m=TM,
-            tile_n=tile_n,
-            tile_k=tile_k,
-            num_buffers=min(num_buffers, max(1, H // tile_k)),
-            stage1_act=stage1_act,
-            stage1_quant_out=1,
-            quant_wmma_rep=rep2,
-            enable_ep_scatter=0,
-            ep_arena_handle=0,
-            ep_combine_input_offset=0,
-            ep_slot_stride_bytes=0,
-            ep_destination_stride=0,
-            ep_world_size=0,
-            ep_quant_bits=0,
-            row_major_ascale=1,
-            a_row_stride_bytes=ROW,
-            a_scale_row_stride_bytes=ROW,
-            tile_meta=meta1_holder,
-            a_ready=ready1_holder if (COMPACT or EARLY) else None,
-            a_cache_modifier=0,
-            c_cache_modifier=SCOPE_DEV,
-            **_placed_kw(b_placed1, loc_group1),
-            **dict(common, tdm_b_th=TH1, mma_m_groups=MV1),
-        )
-        g2_task, block2, g2_name, _, lay2 = build_gemm_a8w4_tdm_task(
-            K=I,
-            tile_m=TM,
-            tile_n=tile_n2,
-            tile_k=tile_k2,
-            num_buffers=min(num_buffers2, max(1, I // tile_k2)),
-            stage1_act=0,
-            stage1_quant_out=0,
-            quant_wmma_rep=1,
-            enable_ep_scatter=1,
-            ep_arena_handle=arena_handle,
-            ep_combine_input_offset=off_comb_inp,
-            ep_slot_stride_bytes=comb_slot_stride,
-            ep_destination_stride=DEST_STRIDE,
-            ep_world_size=npes,
-            ep_quant_bits=0,
-            row_major_ascale=0,
-            a_row_stride_bytes=0,
-            a_scale_row_stride_bytes=0,
-            tile_meta=meta2_holder,
-            a_ready=ready2_holder,
-            # A at the default policy: only the m-tile's own GEMM2 units read
-            # its a2 rows, after g1_ready, and the launch started with no line
-            # of them cached.
-            a_cache_modifier=0,
-            scatter_cache_policy=SCOPE_SYS,
-            defer_ep_wait=DEFER_SC,
-            **_placed_kw(b_placed2, loc_group2),
-            **dict(
-                common,
-                lds_soa_load_interleave=int(lds_interleave2),
-                tdm_b_th=TH2,
-                mma_m_groups=MV2,
-            ),
+
+        def pair(height, rep, mv1, mv2):
+            # Both projections use the same height decision, hence the same
+            # packed M16 intermediate and scale layout on every n-tile.
+            first = build_gemm_a8w4_tdm_task(
+                K=H,
+                tile_m=height,
+                tile_n=tile_n,
+                tile_k=tile_k,
+                num_buffers=min(num_buffers, max(1, H // tile_k)),
+                stage1_act=stage1_act,
+                stage1_quant_out=1,
+                quant_wmma_rep=rep,
+                enable_ep_scatter=0,
+                ep_arena_handle=0,
+                ep_combine_input_offset=0,
+                ep_slot_stride_bytes=0,
+                ep_destination_stride=0,
+                ep_world_size=0,
+                ep_quant_bits=0,
+                row_major_ascale=1,
+                a_row_stride_bytes=ROW,
+                a_scale_row_stride_bytes=ROW,
+                tile_meta=meta1_holder,
+                a_ready=ready1_holder if (COMPACT or EARLY) else None,
+                a_cache_modifier=0,
+                c_cache_modifier=SCOPE_DEV,
+                **_placed_kw(b_placed1, loc_group1),
+                ep4_phase=2 if PHASE and SPLIT else int(PHASE),
+                out_preshuffled=int(HALF),
+                **dict(common, tdm_b_th=TH1, mma_m_groups=mv1),
+            )
+            second = build_gemm_a8w4_tdm_task(
+                K=I,
+                tile_m=height,
+                tile_n=tile_n2,
+                tile_k=tile_k2,
+                num_buffers=min(num_buffers2, max(1, I // tile_k2)),
+                stage1_act=0,
+                stage1_quant_out=0,
+                quant_wmma_rep=1,
+                enable_ep_scatter=1,
+                ep_arena_handle=arena_handle,
+                ep_combine_input_offset=off_comb_inp,
+                ep_slot_stride_bytes=comb_slot_stride,
+                ep_destination_stride=DEST_STRIDE,
+                ep_world_size=npes,
+                ep_quant_bits=0,
+                row_major_ascale=0,
+                a_row_stride_bytes=0,
+                a_scale_row_stride_bytes=0,
+                tile_meta=meta2_holder,
+                a_ready=ready2_holder,
+                # A at the default policy: only the m-tile's own GEMM2 units read
+                # its a2 rows, after g1_ready, and the launch started with no line
+                # of them cached.
+                a_cache_modifier=0,
+                scatter_cache_policy=SCOPE_SYS,
+                defer_ep_wait=DEFER_SC,
+                ep4_handoff=HANDOFF,
+                ep4_phase=2 if PHASE and SPLIT else int(PHASE),
+                **_placed_kw(b_placed2, loc_group2),
+                **dict(
+                    common,
+                    lds_soa_load_interleave=int(lds_interleave2),
+                    tdm_b_th=TH2,
+                    mma_m_groups=mv2,
+                    a_preshuffled=int(HALF),
+                ),
+            )
+            return first, second
+
+        (g1_task, block, g1_name, _, lay1), (g2_task, block2, g2_name, _, lay2) = pair(
+            TM, rep2, MV1, MV2
         )
         if block != 4 * WAVE or block2 != block:
             raise ValueError(f"expected 4-wave GEMM blocks, got {block}/{block2}")
         ARENA = max(int(lay1["arena"]), int(lay2["arena"]))
+        g1h_task = g2h_task = None
+        if HALF:
+            rep_h = get_wmma_m_rep(TM // 2, int(tile_n2), 1, 4, "gemm2")
+            (g1h_task, bh1, _, _, lh1), (g2h_task, bh2, _, _, lh2) = pair(
+                TM // 2, rep_h, 0, 0
+            )
+            if bh1 != block or bh2 != block:
+                raise ValueError("EP4 half-height GEMMs need the same CTA")
+            ARENA = max(ARENA, lh1["arena"], lh2["arena"])
+            if HANDOFF:
+                for lay in (lay1, lay2, lh1, lh2):
+                    if lay["prologue_stages"] != 2 or 2 * lay["pitch"] > 108544:
+                        raise ValueError("GEMM prologue overlaps the live EP scatter")
+                if lay2["c_ep_off"] + 32 * 528 < 108544 or lh2["c_ep_off"] < 108544:
+                    raise ValueError("EP scatter hand-off starts below the prologue")
         # LDS beyond the GEMM arena: broadcast words, then per expert the
         # plan's inclusive m-tile end, CTA 0's replica counts and the plan's
         # row count, a dword each.
@@ -691,6 +846,8 @@ def make_megakernel(
         # STREAM: a producer's ring, mailboxes and segment table share the
         # GEMM arena, which grows to hold them.
         ARENA_LDS = max(ARENA, PROD_LDS) if STREAM else ARENA
+        if SPLIT:
+            ARENA_LDS = max(ARENA_LDS, shard["lds"])
         sh_up = sh_down = None
         sh_sfx = ""
         if SE:
@@ -723,6 +880,8 @@ def make_megakernel(
             static,
             g1_task=g1_task,
             g2_task=g2_task,
+            g1h_task=g1h_task,
+            g2h_task=g2h_task,
             meta1_holder=meta1_holder,
             ready1_holder=ready1_holder,
             meta2_holder=meta2_holder,
@@ -772,6 +931,11 @@ def make_megakernel(
             bid = fx.Int32(fx.block_idx.x)
             is_t0 = tid == fx.Int32(0)
 
+            if const_expr(EP4):
+                # The inlined persistent GEMMs skip their own entry prefetch.
+                if const_expr(INST_PREFETCH):
+                    prefetch_kernel_code(block // WAVE)
+                fx.rocdl.disable_xdl_arb_stall()
             smem = fx.SharedAllocator(static=False)
             arena_ptr = smem.allocate(ARENA_LDS, 128)._ptr
             lds_holder[0] = arena_ptr
@@ -852,6 +1016,11 @@ def make_megakernel(
                     arg_sh_out,
                 ),
             )
+            if const_expr(PHASE):
+                # Skip the ordinary table. The two compact tables following
+                # it have one 16-byte entry per layout column and expert.
+                kc.phase1 = fx.Int64(fx.ptrtoint(arg_loc1)) + fx.Int64(EPR * 9 * 32)
+                kc.phase2 = fx.Int64(fx.ptrtoint(arg_loc2)) + fx.Int64(EPR * 10 * 32)
             protocol.bind_base(kc)
             peer_va, stamp = kc.peer_va, kc.stamp
 
@@ -888,9 +1057,11 @@ def make_megakernel(
             if const_expr(COMPACT):
                 n_mine = dispatch_compact.produce(kc, n_mine, n_routes)
             else:
+                if const_expr(GROUP_RESERVE):
+                    dispatch_slots.reserve_grouped(kc, n_routes)
                 n_mine, n_routes = dispatch_slots.produce(kc, n_mine)
             stamp(10)
-            if const_expr(EARLY):
+            if const_expr(EARLY and not GROUP_RESERVE):
                 dispatch_slots.signal_reserved(kc, n_mine, n_routes)
             if const_expr(not STREAM):
                 protocol.publish_produced(kc, n_mine, n_routes)
@@ -910,9 +1081,13 @@ def make_megakernel(
                     if bid != fx.Int32(0):
                         planned = sh_work(True)
                 kc.sh_planned = planned
-            if const_expr(PREF_B):
+            if const_expr(GROUP_RESERVE and PHASE and G == 512):
+                dispatch_slots.prefetch_iod_w1(kc, n_routes, 2)
+            elif const_expr(PREF_B):
                 dispatch_slots.prefetch_w1(kc)
             n_mt = protocol.plan(kc)
+            if const_expr(SPLIT and COPY_OK):
+                dispatch_compact.copy_shard(kc)
             n2_done, total_units = protocol.gemm_queue(kc, n_mt)
             protocol.close(kc, n2_done, total_units)
             if const_expr(SE):
