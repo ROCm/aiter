@@ -173,9 +173,19 @@ def _find_grouped_config(
     # The tuner rewrites its frame through ``astype(str)``, so a blank cell can
     # come back as the literal "nan"; read those as unset (wildcard) instead of
     # as a value that matches nothing.
+    # The AITER_CONFIGS merge goes through pandas, so int columns come back as
+    # "0.0" / "256.0"; read them as the "0" / "256" the keys use.
     def _cell(row, k):
         value = str(row.get(k) or "").strip()
-        return "" if value.lower() in ("nan", "none") else value
+        if value.lower() in ("nan", "none"):
+            return ""
+        try:
+            f = float(value)
+            if f == int(f):
+                return str(int(f))
+        except (ValueError, OverflowError):
+            pass
+        return value
 
     def _matches(row, *, require_cu_num: bool):
         for k, v in keys.items():
