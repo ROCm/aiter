@@ -109,6 +109,7 @@ from .shared_expert import (
     dense_gate_up_ksplit,
     make_shared_gemm1,
     make_shared_gemm2,
+    shared_ksplits,
     shared_lds_bytes,
 )
 from .weights import (
@@ -119,9 +120,10 @@ from .weights import (
     weight_spec,
 )
 
-# GEMM1 K splits of the large-input kernel's shared expert (its preload builds each): the dense tuned gate_up kernels'
-# splits the tiles reproduce (the K-wave decode GEMM's 4 at a few hundred rows too); another runs unsplit.
-LARGE_SHARED_KSPLITS = (1, 2, 4)
+# GEMM1 K splits of the large-input kernel's shared expert (its preload builds each a model_dim takes, shared_ksplits):
+# the dense tuned gate_up kernels' splits the tiles reproduce (the decode split-K GEMM's 2, 4 and 5 up to 512 rows
+# too); another runs unsplit.
+LARGE_SHARED_KSPLITS = (1, 2, 4, 5)
 
 
 class DispatchSlot(IntEnum):
@@ -7147,7 +7149,7 @@ class LargeMRuntime:
                 # The shared_in calls' kernel (shared_add), and with shared_fused its variants of each K split.
                 self._run_fused(x_q, wts, scales, topk_ids, stream, config, preload=True, comb_out=x_bf16)
                 if config.gemm1_knobs.shared_fused:
-                    for sh_split in LARGE_SHARED_KSPLITS:
+                    for sh_split in shared_ksplits(self.model_dim, LARGE_SHARED_KSPLITS):
                         self._run_fused(x_q, wts, scales, topk_ids, stream, config, preload=True,
                             comb_out=x_bf16, shared=(sh_split, None, 0))
 

@@ -14,7 +14,7 @@ order, and their relL2 against an FP32 reference stays within the dense chain's 
 The row counts cover every V4.1-Flash tuned M bucket of the gate_up (N 4608, K 5120) and down (N 5120, K 2304)
 GEMMs up to 512 (the small-input route's rows a rank, where the kernel computes the shared expert) on both sides
 of each boundary, and a few past it. Also: a shape without 32x32 tuned rows (7168 x 3072), and a V4.1-Flash row
-count whose tuned split-K 2 gate_up kernel is taken as one the tiles do not reproduce (they run unsplit).
+count whose tuned split-K gate_up kernel is taken as one the tiles do not reproduce (they run unsplit).
 """
 
 import argparse
@@ -47,7 +47,7 @@ _F8, _E8 = torch.float8_e4m3fn, dtypes.fp8_e8m0
 _launchers = {}
 _weights = {}
 UNTUNED_ROWS = [1, 48, 200, 512]
-# A V4.1-Flash row count whose tuned gate_up kernel is split-K 2: forced to one the tiles do not reproduce.
+# A V4.1-Flash row count whose tuned gate_up kernel is split-K: forced to one the tiles do not reproduce.
 FORCED_ROWS = [48]
 # The tiles' relL2 against FP32 at most this times the dense chain's (plus an absolute floor).
 FP32_RTOL, FP32_ATOL = 1.25, 1e-3

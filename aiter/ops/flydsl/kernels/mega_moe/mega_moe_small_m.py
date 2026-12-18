@@ -83,6 +83,7 @@ from .shared_expert import (
     dense_gate_up_ksplit,
     make_shared_gemm1,
     make_shared_gemm2,
+    shared_ksplits,
     shared_lds_bytes,
     shared_units,
     shared_variants,
@@ -2747,10 +2748,10 @@ class SmallMRuntime:
             if self._shared_ready:
                 # Buckets that share a config may still take different shared_in tiles (by their rows).
                 sh_config = self._shared_config(config)
-                sh_variants = shared_variants(bucket, self.mtpr)
+                sh_variants = shared_variants(bucket, self.mtpr, self.model_dim)
                 tile = tuple(config.gemm1_knobs.shared_tile)
                 if tile and self._shared_tile_fits(config, tile):
-                    sh_variants += [(split, tile) for split in SHARED_KSPLITS]
+                    sh_variants += [(split, tile) for split in shared_ksplits(self.model_dim)]
                 variants += [(sh_config, split, sh_tile) for split, sh_tile in sh_variants]
             for launch_config, shared_ksplit, tile in variants:
                 key = (launch_config.gemm1, launch_config.gemm2, launch_config.gemm1_knobs,

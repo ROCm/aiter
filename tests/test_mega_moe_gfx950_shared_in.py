@@ -156,7 +156,7 @@ def test_input_contract():
 
 @pytest.mark.parametrize(
     "gate_up, expected",
-    [(1, 1), (2, 2), (4, 4), (3, 1), (8, 1), (0, 1)],
+    [(1, 1), (2, 2), (4, 4), (5, 5), (3, 1), (8, 1), (0, 1)],
 )
 def test_dense_split_follows_the_tuned_table(monkeypatch, gate_up, expected):
     def split(rows, n, k):
@@ -169,6 +169,18 @@ def test_dense_split_follows_the_tuned_table(monkeypatch, gate_up, expected):
     assert (
         shared_expert.dense_gate_up_ksplit(48, MODEL_DIM, INTER_DIM, (1, 2)) == narrow
     )
+
+
+@pytest.mark.parametrize("model_dim, splits", [(5120, (1, 2, 4, 5)), (7168, (1, 2, 4))])
+def test_ksplits_divide_the_k_steps(monkeypatch, model_dim, splits):
+    """The tiles run a K split whose slices are whole 128-K steps (V4-Pro's 56 take no 5); the preload builds those."""
+    assert shared_expert.shared_ksplits(model_dim) == splits
+    for dense in (*shared_expert.SHARED_KSPLITS, 3):
+        monkeypatch.setattr(shared_expert, "dense_kernel_ksplit", lambda *a, d=dense: d)
+        expected = dense if dense in splits else 1
+        assert shared_expert.dense_gate_up_ksplit(48, model_dim, INTER_DIM) == expected
+    variants = shared_expert.shared_variants(64, 512, model_dim)
+    assert {split for split, _ in variants} == set(splits)
 
 
 @pytest.mark.parametrize(
@@ -190,6 +202,12 @@ def test_dense_split_follows_the_tuned_table(monkeypatch, gate_up, expected):
         ("flydsl_mxfp8_kw_48x96_kw4_d3_F8_F8_B16", 4),
         ("flydsl_mxfp8_kw_96x96_kw2_d2_F8_F8_B16", 2),
         ("flydsl_mxfp8_kw_48x96_kw4_d3_F8_F8_F32", 0),  # not a K-wave name
+        # The decode split-K kernel: its workgroups' slices, summed in split order; 8 splits the tiles do not run.
+        ("flydsl_mxfp8_decsk_t64x128x128_w1x4_sk4_bd2", 4),
+        ("flydsl_mxfp8_decsk_t80x128x128_w1x4_sk2_bd2", 2),
+        ("flydsl_mxfp8_decsk_t48x192x128_w1x4_sk5_bd2", 5),
+        ("flydsl_mxfp8_decsk_t48x192x128_w1x4_sk8_bd2", 0),
+        ("flydsl_mxfp8_decsk_t64x128x256_w1x4_sk4_bd2", 0),  # not a decsk name
         # A family the tiles are not checked against.
         ("flydsl_newfamily_t16x32x128_sk1", 0),
         ("some_kernel_without_a_split", 0),
@@ -267,7 +285,7 @@ def test_tiles_fit_two_workgroups_a_cu():
 def test_preloaded_variants_cover_the_calls():
     seen = set()
     for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= 512):
-        variants = shared_expert.shared_variants(bucket, 512)
+        variants = shared_expert.shared_variants(bucket, 512, MODEL_DIM)
         for rows in range(1, 513):
             if nearest_token_bucket(rows, FUSED_TOKEN_BUCKETS) == bucket:
                 tile = shared_expert.default_shared_tile(rows)
