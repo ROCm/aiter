@@ -130,74 +130,6 @@ def _router_launcher(
     )
 
 
-# AITER_MOE_ROUTER_WIDE (default 0): decode batches of 9..32 rows, and 8 rows without MXFP4 rows (where the 8-row
-# layout does not apply) (split_k 8, top-k <= 4, a bias, MXFP4 rows or none, no group counts) take the LDS-staged router (``kernels/moe_router32_gfx1250.py``: the split-k kernel's bytes
-# and grid, x staged once per workgroup, all K steps of the weights in flight, quantized rows written while staging),
-# reading the router weight from a copy in WMMA-fragment order (coalesced loads; one copy per weight tensor, made at
-# its first such call outside graph capture -- ATOM's capture warms each size eagerly first; a call under capture
-# without the copy reads the weight row-major). "on" None: read the env once; module switches for A/B runs.
-ROUTER32 = {"on": None, "wfrag": True}
-_ROUTER32_GATE = {"gdpp": True, "gpk": False}
-_ROUTER32_WF = {}
-
-
-def _router32_enabled() -> bool:
-    if ROUTER32["on"] is None:
-        ROUTER32["on"] = os.environ.get("AITER_MOE_ROUTER_WIDE", "0") in ("1", "true", "True")
-    return bool(ROUTER32["on"])
-
-
-@functools.lru_cache(maxsize=64)
-def _router32_launcher(k, topk, need_renorm, scale, quant, wfrag):
-    from aiter.ops.flydsl.kernels.moe_router32_gfx1250 import build_router32_module
-
-    return build_router32_module(
-        K=k,
-        topk=topk,
-        need_renorm=need_renorm,
-        routed_scaling_factor=scale,
-        quant=quant,
-        wfrag=wfrag,
-        **_ROUTER32_GATE,
-    )
-
-
-def _router32_weight(w: torch.Tensor) -> torch.Tensor | None:
-    """``w`` in WMMA-fragment order (``router32_weight_frag``), cached per weight tensor (pinned; rebuilt if written
-    in place). None (read ``w`` row-major) when off or when the copy would have to be made under graph capture."""
-    if not ROUTER32["wfrag"]:
-        return None
-    key = (w.data_ptr(), w.device.index)
-    hit = _ROUTER32_WF.get(key)
-    if hit is not None and hit[1] == w._version:
-        return hit[2]
-    if torch.cuda.is_current_stream_capturing():
-        return None
-    from aiter.ops.flydsl.kernels.moe_router32_gfx1250 import router32_weight_frag
-
-    frag = router32_weight_frag(w)
-    _ROUTER32_WF[key] = (w, w._version, frag)
-    return frag
-
-
-def _router32_takes(m, k, split_k, topk, has_bias, quant_mode, with_counts) -> bool:
-    """Whether the LDS-staged layout (``kernels/moe_router32_gfx1250.py``) serves this call (AITER_MOE_ROUTER_WIDE):
-    9..32 rows, or 8 without MXFP4 rows (with them the 8-row layout serves); split_k 8, top-k <= 4, a bias, MXFP4
-    rows or none, no group counts."""
-    from aiter.ops.flydsl.kernels.moe_router32_gfx1250 import MAX_ROWS
-
-    return (
-        _router32_enabled()
-        and (8 < m <= MAX_ROWS or (m == 8 and quant_mode == 0))
-        and split_k == 8
-        and 1 <= topk <= 4
-        and k % 256 == 0
-        and has_bias
-        and quant_mode in (0, 1)
-        and not with_counts
-    )
-
-
 @functools.lru_cache(maxsize=64)
 def _router8_launcher(k, topk, need_renorm, scale):
     from aiter.ops.flydsl.kernels.moe_router8_gfx1250 import build_router8_module
@@ -310,26 +242,6 @@ def flydsl_moe_router_topk(
         q_ptrs = tuple(ptr_arg(t) for t in bufs)
     elif quant_rows8 is not None:
         raise ValueError("quant_rows8 needs quant_rows")
-    if _router32_takes(m, k, split_k, topk, has_bias, quant_mode, with_counts):
-        wf = _router32_weight(w)
-        _run_compiled(
-            _router32_launcher(
-                k, topk, need_renorm, float(routed_scaling_factor), quant_mode, wf is not None
-            ),
-            ptr_arg(x),
-            ptr_arg(w if wf is None else wf),
-            ptr_arg(correction_bias),
-            ptr_arg(num_valid_rows if num_valid_rows is not None else ws),
-            ptr_arg(ws),
-            ptr_arg(topk_weights),
-            ptr_arg(topk_ids),
-            m,
-            x.stride(0),
-            int(num_valid_rows is not None),
-            *(q_ptrs[:2] if quant_mode else (ptr_arg(ws), ptr_arg(ws))),
-            current_stream_arg(),
-        )
-        return topk_weights, topk_ids
     if _router8_takes(m, k, split_k, topk, has_bias, quant_mode, with_counts):
         _run_compiled(
             _router8_launcher(k, topk, need_renorm, float(routed_scaling_factor)),

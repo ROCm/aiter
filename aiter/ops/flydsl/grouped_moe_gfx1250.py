@@ -327,13 +327,6 @@ def _router_rows_min_tokens() -> int | None:
 # The tp_gather GEMM1's wave-level route (``tp_lite``) for decode batches of at
 # most 16 tokens; a module switch for A/B runs (read at call / capture time).
 TP_ROUTE_LITE = {"on": True, "gemm2": False}  # gemm2: one-trip tile map, unvalidated on GPU
-# AITER_MOE_PSUM_ONE_TRIP=1: the grouped GEMMs that find their expert by scanning
-# psum (no direct expert map: the decode TP route paths) read it in one global
-# round trip instead of three dependent ones; same values, bit-exact. A module
-# switch (read at call / capture time) so a benchmark can A/B it in one process.
-PSUM_ONE_TRIP = {
-    "on": os.environ.get("AITER_MOE_PSUM_ONE_TRIP", "0").strip() in ("1", "true", "True")
-}
 
 
 def _tp_route_lite(token_num: int, topk: int, experts: int, align: int, tile_m: int) -> int:
@@ -2260,11 +2253,6 @@ def _grouped_a8w4_tdm_moe(
             **_situ_kw,
             **_fold_kw1,
             **({"tp_gather": _tp_gather, **_p1_kw1} if _tp_gather is not None else {}),
-            **(
-                {"psum_one_trip": 1}
-                if PSUM_ONE_TRIP["on"] and _stage1_gemm1 is None and _tp_gather is None
-                else {}
-            ),
         )
     else:
         # Raw GEMM1 writes both gate/up columns when activation moves to quant.
@@ -2377,11 +2365,7 @@ def _grouped_a8w4_tdm_moe(
         **_ep_gemm2_kwargs,
         **_fold_kw2,
         # decode TP route: GEMM2 reads its tile map in one round trip
-        **(
-            {"psum_one_trip": 1}
-            if (_tp_gather is not None and TP_ROUTE_LITE["gemm2"]) or PSUM_ONE_TRIP["on"]
-            else {}
-        ),
+        **({"psum_one_trip": 1} if _tp_gather is not None and TP_ROUTE_LITE["gemm2"] else {}),
     )
     # A registered deferred-tail launch (moe_deferred_tail.register_tail_launch)
     # may run GEMM2 inside the all-reduce that takes this call's deferred tail;
