@@ -62,17 +62,52 @@ KIMI_K26_EXPERTS_PER_RANK = 48
 K26_MODEL_DIM, K26_INTER_DIM = 7168, 2048
 K26_FUSED_LAYOUT = (8, K26_MODEL_DIM, K26_INTER_DIM, 8 * KIMI_K26_EXPERTS_PER_RANK, 8)
 K26_EP8_LAYOUT = (8, KIMI_K26_EXPERTS_PER_RANK, K26_MODEL_DIM, K26_INTER_DIM)
+# DeepSeek-R1 (A4W4) / DeepSeek-V3 (A8W4): 256 experts (32 per rank at EP8), top-8, 7168x2048, SiLU without a SwiGLU
+# clamp.
+R1_FUSED_LAYOUT = (8, R1_MODEL_DIM, R1_INTER_DIM, 8 * R1_EXPERTS_PER_RANK, 8)
+R1_EP8_LAYOUT = (8, R1_EXPERTS_PER_RANK, R1_MODEL_DIM, R1_INTER_DIM)
 # EP8 DeepSeek-V4-Pro, the default fused layout.
 V4_PRO_EP8_LAYOUT = (8, REFERENCE_EXPERTS_PER_RANK, V4_MODEL_DIM, V4_INTER_DIM)
+# EP8 / EP4 Muse Spark: 256 experts, top-8, 4096x4096, unclamped SiLU (large-input kernel only).
+MUSE_SPARK_EXPERTS = 256
+MUSE_SPARK_MODEL_DIM, MUSE_SPARK_INTER_DIM = 4096, 4096
+MUSE_SPARK_FUSED_LAYOUT = (
+    8,
+    MUSE_SPARK_MODEL_DIM,
+    MUSE_SPARK_INTER_DIM,
+    MUSE_SPARK_EXPERTS,
+    8,
+)
+MUSE_SPARK_EP8_LAYOUT = (
+    8,
+    MUSE_SPARK_EXPERTS // 8,
+    MUSE_SPARK_MODEL_DIM,
+    MUSE_SPARK_INTER_DIM,
+)
+MUSE_SPARK_EP4_FUSED_LAYOUT = (
+    4,
+    MUSE_SPARK_MODEL_DIM,
+    MUSE_SPARK_INTER_DIM,
+    MUSE_SPARK_EXPERTS,
+    8,
+)
+MUSE_SPARK_EP4_LAYOUT = (
+    4,
+    MUSE_SPARK_EXPERTS // 4,
+    MUSE_SPARK_MODEL_DIM,
+    MUSE_SPARK_INTER_DIM,
+)
 # DeepSeek-V4.1-Flash DSpark draft MoE (the shared expert computed apart): 128 routed experts, topk 3, the target
 # model's dims.
 V41_FLASH_DRAFT_EXPERTS = 128
 V41_FLASH_DRAFT_TOPK = 3
-# Its EP8 layout, 16 experts a rank: a fused layout of the small-input kernel only (SMALL_M_ONLY_LAYOUTS), up to
-# 1024 rows a rank (SMALL_M_LAYOUT_MAX_MTPR); larger calls keep the staged route.
+# Its EP8 layout, 16 experts a rank: the small-input kernel takes every call up to 1024 rows a rank
+# (SMALL_M_LAYOUT_MAX_MTPR), larger calls the staged route. Only an instance that asks for FP8 combine rows,
+# combine_wire="fp8", with A4W4 at a capacity from 2048 (LARGE_M_FP8_OPT_IN_LAYOUTS, LARGE_M_LAYOUT_QUANTS) also
+# builds the large-input kernel, with the EP8 V4.1-Flash tune (_DRAFT_LARGE_TUNE_LAYOUTS), for the calls above 1024.
 V41_FLASH_EP8_DRAFT_LAYOUT = (8, V41_FLASH_DRAFT_EXPERTS // 8, 5120, 2304)
 # The draft MoE on every expert-parallel width (1, 2, 4 or 8 ranks); the EP1 / EP2 / EP4 ones take the staged
-# route only. Every route of each returns BF16 rows (BF16_RETURN_LAYOUTS).
+# route only. Every route of each returns BF16 rows by default (BF16_RETURN_LAYOUTS).
 V41_FLASH_DRAFT_LAYOUTS = frozenset(
     (world, V41_FLASH_DRAFT_EXPERTS // world, 5120, 2304) for world in (1, 2, 4, 8)
 )
@@ -86,13 +121,14 @@ V41_FLASH_FUSED_REDUNDANT = {
 # EP4 MiniMax-M3.1: (world_size, experts_per_rank, model_dim, inter_dim), top-4, SwiGLU-OAI clamped at 7.
 M31_EP4_LAYOUT = (4, 32, 6144, 3072)
 M31_FUSED_LAYOUT = (4, 6144, 3072, 4 * 32, 4)
-# (world_size, model_dim, inter_dim, experts, topk) of the layouts the fused (small- and large-input) kernels
-# serve: EP8 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash (with V41_FLASH_FUSED_REDUNDANT), EP8 Kimi-K2.6
-# and EP4 MiniMax-M3.1.
+# (world_size, model_dim, inter_dim, experts, topk) of the layouts the fused kernels serve.
 FUSED_LAYOUTS = frozenset(
     {
         (8, V4_MODEL_DIM, V4_INTER_DIM, 8 * REFERENCE_EXPERTS_PER_RANK, 6),
         K26_FUSED_LAYOUT,
+        R1_FUSED_LAYOUT,
+        MUSE_SPARK_FUSED_LAYOUT,
+        MUSE_SPARK_EP4_FUSED_LAYOUT,
         *(
             (layout[0], *layout[2:], 384 + redundant, 6)
             for layout, redundants in V41_FLASH_FUSED_REDUNDANT.items()
@@ -110,14 +146,26 @@ FUSED_LAYOUTS = frozenset(
 # Quant modes of the fused routes (small- and large-input kernels alike). A4W4 starts from a layout's A8W4 tune and
 # takes its own changes on top (_tune_a4w4_small / _tune_a4w4_large).
 FUSED_QUANTS = ("a8w4", "a4w4")
-# (world_size, experts_per_rank, model_dim, inter_dim) of the FUSED_LAYOUTS layouts without a large-input kernel
-# (M3.1: its epilogue is SiLU only, its combine wire FP8 only): a call the small-input route cannot take goes staged.
-SMALL_M_ONLY_LAYOUTS = frozenset({V41_FLASH_EP8_DRAFT_LAYOUT, M31_EP4_LAYOUT})
+# M3.1 has no large-input kernel: a call it cannot take goes staged.
+SMALL_M_ONLY_LAYOUTS = frozenset({M31_EP4_LAYOUT})
+# Muse Spark has no small-input kernel.
+LARGE_M_ONLY_LAYOUTS = frozenset({MUSE_SPARK_EP8_LAYOUT, MUSE_SPARK_EP4_LAYOUT})
+# (world_size, experts_per_rank, model_dim, inter_dim) -> the FUSED_QUANTS whose large-input kernel is built (every
+# FUSED_QUANTS quant elsewhere). The EP8 DSpark draft MoE's large-input route was measured with A4W4, its deployed
+# quant; A8W4 keeps the small-input route up to 1024 rows a rank and the staged route above, under every wire.
+LARGE_M_LAYOUT_QUANTS = {V41_FLASH_EP8_DRAFT_LAYOUT: ("a4w4",)}
+# (world_size, experts_per_rank, model_dim, inter_dim) of the layouts whose large-input kernel is opt-in: their
+# routes return BF16 rows by default (BF16_RETURN_LAYOUTS) and the large-input kernel sends FP8 combine rows only,
+# so it is built only for an instance that asks for FP8 combine rows (combine_wire="fp8", large_m_layout_mtpr). By
+# default ("auto", or "bf16") the calls it would take go staged, as before.
+LARGE_M_FP8_OPT_IN_LAYOUTS = frozenset({V41_FLASH_EP8_DRAFT_LAYOUT})
 # (world_size, experts_per_rank, model_dim, inter_dim) of the layouts whose expert outputs go back to their source
-# rank as BF16 rows on every route: the staged route's p2p_quant "auto" resolves to "none" at every MTPR, and the
-# small-input kernel sends BF16 rows on every rank (bf16_rows_always). The DSpark draft MoE's precision is that of
-# the default (non-mega) MoE backend, whose MoRI combine returns BF16: every V4.1-Flash draft layout, whatever its
-# expert-parallel width.
+# rank as BF16 rows on every route by default: the staged route's p2p_quant "auto" resolves to "none" at every MTPR,
+# and the small-input kernel sends BF16 rows on every rank (bf16_rows_always). The DSpark draft MoE's precision is
+# that of the default (non-mega) MoE backend, whose MoRI combine returns BF16: every V4.1-Flash draft layout,
+# whatever its expert-parallel width. The large-input kernel sends FP8 combine rows only (its output is BF16 all the
+# same), so it is opt-in there (LARGE_M_FP8_OPT_IN_LAYOUTS): only under combine_wire="fp8" do the EP8 draft's A4W4
+# calls above 1024 rows a rank (capacities from 2048) take it, with FP8 rows.
 BF16_RETURN_LAYOUTS = V41_FLASH_DRAFT_LAYOUTS
 K3_MODEL_DIM, K3_INTER_DIM = 3584, 3072
 # EPLB redundant-expert profiles (r32 / r64) share V4-Pro's shape and FP4
@@ -138,14 +186,21 @@ ROUTE_LARGE_M = "large_m"
 # Single-kernel small-input runtimes: power-of-two capacities up to this bound.
 SMALL_M_MAX_MTPR = 512
 DEFAULT_SMALL_M_MTPRS = (256, 512)
-# (layout, instance capacity) whose large-input kernel is faster than the small-input one from fewer than
-# SMALL_M_MAX_MTPR rows a rank: the small-input route's last max_tokens there (measured on gfx950).
+# (layout, instance capacity) whose large-input kernel is faster than the small-input one from fewer rows a rank
+# than the layout's small_m_max_mtpr: the small-input route's last max_tokens there (measured on gfx950). Elsewhere
+# the small-input route takes every call its runtimes can.
 SMALL_M_ROUTE_MAX_TOKENS: dict = {(V41_FLASH_EP8_LAYOUT, 1024): 408}
 # Small-input capacities past SMALL_M_MAX_MTPR, per (world_size, experts_per_rank, model_dim, inter_dim). The EP8
-# DSpark draft MoE (16 experts a rank, topk 3) returns BF16 rows, which the large-input kernel cannot send (FP8
-# combine only, SMALL_M_ONLY_LAYOUTS): its 1024-token small-input runtime keeps the 513..1024-row calls (a DEP8
-# decode step of ~86..170 rows x 6 MTP tokens) off the staged route. The SH_SYNC area of the shared_in kernels is
-# sized for SMALL_M_MAX_MTPR; the draft layout has no shared_in.
+# DSpark draft MoE (16 experts a rank, topk 3): its 1024-token small-input runtime keeps the 513..1024-row calls (a
+# DEP8 decode step of ~86..170 rows x 6 MTP tokens) off the staged route, and a capacity it reaches builds no
+# large-input kernel (large_m_layout_mtpr). The DEP8 decode instance (MTPR 1024) therefore keeps BF16 rows on every
+# call: with A4W4 the large-input kernel was faster from ~640 rows in the microbenchmark (uniform routing, 1008 rows
+# 237 vs 211 us a layer) and cut a long-context (47K / 189K) pure-decode D step by 1.1% / 0.9%, but on a short-context
+# closed-loop decode (GSM8K, ~166 requests a rank) the D step was 0.7% slower with it, acceptance unchanged. At the
+# larger capacities its small-input runtime keeps every call up to 1024 rows (MTPR 16384: 768 rows 211 vs 219, 896
+# 212 vs 248); the larger ones go staged, or, under combine_wire="fp8", to the large-input kernel (2048 rows 327 us,
+# staged 525; 4096 480, staged 924).
+# The SH_SYNC area of the shared_in kernels is sized for SMALL_M_MAX_MTPR; the draft layout has no shared_in.
 SMALL_M_LAYOUT_MAX_MTPR = {V41_FLASH_EP8_DRAFT_LAYOUT: 1024}
 
 
@@ -192,9 +247,21 @@ def instance_small_m_mtprs(
 # the symmetric heap. 65536 is out of reach: the tagged count words hold 16-bit counts.
 LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
 # SwiGLU clamp, quants and act each FUSED_LAYOUTS layout is served with (10.0, FUSED_QUANTS and SiLU unless
-# listed): EP8 Kimi-K2.6 runs SiLU without a clamp, A8W4 only; EP4 MiniMax-M3.1 runs SwiGLU-OAI clamped at 7.
-_FUSED_SWIGLU_LIMITS = {K26_FUSED_LAYOUT: 0.0, M31_FUSED_LAYOUT: 7.0}
-_FUSED_LAYOUT_QUANTS = {K26_FUSED_LAYOUT: ("a8w4",)}
+# listed): EP8 Kimi-K2.6 runs SiLU without a clamp, A8W4 only; EP4 MiniMax-M3.1 runs SwiGLU-OAI clamped at 7;
+# EP8 DeepSeek-R1 / V3 SiLU without a clamp, A4W4 (R1) and A8W4 (V3); EP8 / EP4 Muse Spark SiLU without a
+# clamp, A4W4 only.
+_FUSED_SWIGLU_LIMITS = {
+    K26_FUSED_LAYOUT: 0.0,
+    M31_FUSED_LAYOUT: 7.0,
+    R1_FUSED_LAYOUT: 0.0,
+    MUSE_SPARK_FUSED_LAYOUT: 0.0,
+    MUSE_SPARK_EP4_FUSED_LAYOUT: 0.0,
+}
+_FUSED_LAYOUT_QUANTS = {
+    K26_FUSED_LAYOUT: ("a8w4",),
+    MUSE_SPARK_FUSED_LAYOUT: ("a4w4",),
+    MUSE_SPARK_EP4_FUSED_LAYOUT: ("a4w4",),
+}
 _FUSED_ACTS = {M31_FUSED_LAYOUT: "swigluoai"}
 # The fused kernels have no 2-token variant: 2 tokens take the 1-token config.
 FUSED_TOKEN_BUCKETS = tuple(b for b in TOKEN_BUCKETS if b != 2)
@@ -360,6 +427,10 @@ class FusedStage1Knobs:
     # Small-input fused kernel (with n_major and early_k): a rank that takes the cached-weight bodies claims two
     # GEMM1 units at a time; the same column of two consecutive m-tiles of one expert runs as one 2 x 64-row unit.
     g1_pair: bool = False
+    # Small-input fused kernel: a CTA whose XCD has no GEMM2 unit left takes the next unclaimed unit of another
+    # XCD's slice instead of leaving for the combine. It waits on the unit's m-tile ready epoch as the owner's CTAs
+    # do and reads the GEMM1 output past its own XCD's L2 (an agent-scope acquire). Only the unit order changes.
+    g2_steal: bool = False
     # With g1_pair, in the kernel with the shared expert: such a rank's CTAs claim their first units in pairs too.
     g1_pair_first: bool = False
     # Small-input fused kernel (shared_dispatch_xcd): on a rank without a hot expert an XCD that runs the shared
@@ -500,6 +571,9 @@ class FusedStage1Knobs:
     # Bit 4: the quantize pass with |x| operands, a folded quad max and no zero seed for the FP8 pack.
     epi_lean: int = 0
     xcd_n: bool = False
+    # With xcd_n (12 GEMM1 n-tiles): each XCD claims its n-tile for 16-m-tile groups and one of n-tiles 8..11 for
+    # half of each group, so every W1 tile an XCD streams serves 8 or 16 of its m-tiles. Only the order changes.
+    xcd_n2: bool = False
     pair_k: bool = False
     # Large-input GEMM1: the full tile's K-steps read each A operand from LDS one MFMA group ahead of its use.
     a_look: bool = False
@@ -516,6 +590,10 @@ class FusedStage1Knobs:
     # words, reads the tile's counters, row base and experts in one batch and the srcmap words that pick the tile
     # kind in a second, and the waves read the unit and its kind after one barrier instead of two.
     claim_batch: bool = False
+    # Large-input GEMM1 with claim_batch and xcd_n: thread 0 takes a tile's next claim (and its tile-order lookup)
+    # at the tile's end, before the loop head's drain of the tile's stores, so the claim's round trips overlap the
+    # drain; the stripe's publication still follows the drain. Same claims, same tiles: outputs unchanged bit for bit.
+    claim_pre: bool = False
     # Large-input GEMM1 with dedup_rows and a_async_lds: a tile's first K-step W1 / W1-scale loads go out ahead of
     # the prologue's last barrier. 1: before its row wait (the srcmap and row-stamp reads then return behind them);
     # 2 (with ascale_wide): after the A-scale loads are issued, under their wait, the LDS writes and the barrier.
@@ -533,6 +611,9 @@ class FusedStage1Knobs:
     # 5th, 6th or 7th 16-row group runs a body whose K-steps skip the A reads and MFMAs of the groups that hold
     # only padding (three more tile bodies; the claim reads three more srcmap words).
     trim_groups: bool = False
+    # Large-input GEMM1 (pipe_weights): each K-step runs every row group of its first K-half, then of its second
+    # (MfmaScaleGU.call_pipe_km), so it needs no second B buffer. Outputs unchanged bit for bit.
+    khalf_pipe: bool = False
     team: bool = False
     # Large-input parallel plan: an expert's per-tile entries are written by all lanes of its wave, several tiles of
     # each expert per step, instead of one tile per step on the expert's lane (the slowest rank's plan gates every
@@ -676,6 +757,11 @@ class FusedStage2Knobs:
     # least skew_min_tiles m-tiles) walks m-tiles with 128-row units; every other rank's GEMM2 claims walk m-blocks
     # as with unit128 0 (uniform routing: the 128-row unit of a partly filled m-tile ends the launch later).
     unit128_gate: bool = False
+    # With unit128 1: a unit's close takes the next claim ahead and, when that m-tile's GEMM1 is complete, issues
+    # the next unit's prologue loads (A scales and first A step into LDS; first W2 / W2-scale step, route rows and
+    # peer bases into registers carried to the next unit), which then skips its GEMM1 wait. Outputs unchanged bit
+    # for bit.
+    unit128_pre: bool = False
     # Large-input fused kernel (scale_stage, epi_lean, route_i8, comb_tok_wait; top-k <= 6): the first ret_merge
     # routes (in slot order) of a token to one remote rank return as one row (0: off). Each such route's GEMM2 rows
     # are staged rank-locally as BF16; per n-block, the route whose unit lands last sums the staged rows, quantizes
@@ -811,9 +897,9 @@ def fused_layout_supported(
     served with (FUSED_QUANTS, 10.0 and SiLU unless _FUSED_LAYOUT_QUANTS / _FUSED_SWIGLU_LIMITS / _FUSED_ACTS list
     it), on gfx950.
 
-    The small-input kernel serves every such layout up to small_m_max_mtpr(layout)
-    rows a rank on 256-CU parts, the large-input kernel the capacities in LARGE_M_MTPRS
-    of the layouts outside SMALL_M_ONLY_LAYOUTS.
+    The small-input kernel serves every such layout but the LARGE_M_ONLY_LAYOUTS ones up to
+    small_m_max_mtpr(layout) rows a rank on 256-CU parts, the large-input kernel the capacities and quants
+    large_m_layout_mtpr() admits.
     """
     layout = (world_size, model_dim, inter_dim, experts, topk)
     return (
@@ -827,13 +913,32 @@ def fused_layout_supported(
 
 
 def large_m_layout_mtpr(
-    mtpr: int, *, world_size: int, experts_per_rank: int, model_dim: int, inter_dim: int
+    mtpr: int,
+    *,
+    world_size: int,
+    experts_per_rank: int,
+    model_dim: int,
+    inter_dim: int,
+    quant: str,
+    combine_wire: str = "auto",
 ) -> bool:
-    """Whether the large-input kernel is built at capacity ``mtpr`` for a FUSED_LAYOUTS layout: every LARGE_M_MTPRS
-    capacity, except on a SMALL_M_ONLY_LAYOUTS layout (none)."""
-    if (world_size, experts_per_rank, model_dim, inter_dim) in SMALL_M_ONLY_LAYOUTS:
+    """Whether the large-input kernel is built at capacity ``mtpr`` for a FUSED_LAYOUTS layout, FUSED_QUANTS
+    ``quant`` and an instance's ``combine_wire`` (MegaMoEV2's): every LARGE_M_MTPRS capacity above the layout's
+    small_m_max_mtpr (a capacity its small-input runtimes reach keeps them for every call), except on a
+    SMALL_M_ONLY_LAYOUTS layout (none), for a quant LARGE_M_LAYOUT_QUANTS leaves out, and on a
+    LARGE_M_FP8_OPT_IN_LAYOUTS layout unless combine_wire="fp8": by default the EP8 draft builds none (small-input
+    route up to its runtimes, staged above, BF16 rows). The other layouts' "bf16" drop is MegaMoEV2's
+    (large_m_dropped). The one decision site: MegaMoEV2, MegaV2Spec, LargeMRuntime (the FP8 wire) and
+    select_fused_config all ask it.
+    """
+    layout = (world_size, experts_per_rank, model_dim, inter_dim)
+    if layout in SMALL_M_ONLY_LAYOUTS:
         return False
-    return mtpr in LARGE_M_MTPRS
+    if layout in LARGE_M_FP8_OPT_IN_LAYOUTS and combine_wire != "fp8":
+        return False
+    if quant not in LARGE_M_LAYOUT_QUANTS.get(layout, FUSED_QUANTS):
+        return False
+    return mtpr in LARGE_M_MTPRS and mtpr > small_m_max_mtpr(*layout)
 
 
 def large_m_buckets(mtpr: int) -> tuple[int, ...]:
@@ -843,6 +948,14 @@ def large_m_buckets(mtpr: int) -> tuple[int, ...]:
     """
     first = nearest_token_bucket(LARGE_M_MIN_TOKENS, FUSED_TOKEN_BUCKETS)
     return tuple(b for b in FUSED_TOKEN_BUCKETS if first <= b <= mtpr)
+
+
+def post_norm_supported(config: "MegaMoEConfig") -> bool:
+    """Whether a large-input config takes the post-GEMM2 RMSNorm. The norm takes each route's RMS over its whole
+    unweighted row: a column-split Combine (comb_split > 1) sees part of the row, and ret_merge returns several
+    routes already weighted and summed into one."""
+    k2 = config.fused_stage2
+    return k2.comb_split <= 1 and not k2.ret_merge
 
 
 def large_m_runtime_knobs(config: "MegaMoEConfig") -> tuple:
@@ -868,7 +981,7 @@ def small_m_cu_supported(num_cu: int) -> bool:
 def small_m_route_max_tokens(mtpr: int, layout: tuple, a_dtype: str) -> int:
     """Largest max_tokens a routed instance gives the small-input route; more rows launch the large-input kernel."""
     layout = v41_flash_base_layout(*layout) or tuple(layout)
-    return SMALL_M_ROUTE_MAX_TOKENS.get((layout, mtpr), SMALL_M_MAX_MTPR)
+    return SMALL_M_ROUTE_MAX_TOKENS.get((layout, mtpr), small_m_max_mtpr(*layout))
 
 
 def small_m_mtprs_for(
@@ -2258,10 +2371,14 @@ def _tune_v41_flash_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConf
 
 
 def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoEConfig:
-    """EP8 Kimi-K2.6 (top-8) and DeepSeek-V4-Pro (top-6) large-input kernel (48 experts per rank, hidden 7168).
+    """EP8 hidden-7168 large-input kernel: Kimi-K2.6 (top-8) and DeepSeek-V4-Pro (top-6) with 48 experts per rank,
+    DeepSeek-R1 / V3 (top-8) with 32.
 
-    K2.6 runs it at every LARGE_M_MTPRS capacity, V4-Pro A8W4 below MAX_MTPR_CLASS. The knobs are the EP8
-    V4.1-Flash tune's that fit the hidden-7168 LDS budget, plus 32-row GEMM1 short tails.
+    K2.6, R1 / V3 and V4-Pro A8W4 run it at every LARGE_M_MTPRS capacity. The knobs are the EP8 V4.1-Flash tune's
+    plus 32-row GEMM1 short tails, the EP4 V4.1-Flash large-input xcd_n schedule (16-row GEMM1 tail folds; xcd_n with
+    ordered_rows, which only gain together; early GEMM2 CTAs by XCD), the EP8 V4.1-Flash prefill set but its mixed
+    GEMM2 units, and 128-row GEMM2 units only (unit128 1). Their claims walk m-tiles, so skip_pad's class bytes fit
+    the top-8 routes (K2.6, R1 / V3) at MTPR 32768 too.
     """
     # comb_tok_wait lets a rank finish before its peers, so the runtime keeps its own payload arena.
     return replace(
@@ -2292,6 +2409,20 @@ def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoECo
             early_clear=True,
             peer_hoist=True,
             short_tail_rows=32,
+            fold_tail=16,
+            xcd_n=True,
+            ordered_rows=True,
+            skew_gate=True,
+            big_tokens=3072,
+            plan_spread=True,
+            hist_wave_groups=True,
+            a_look=True,
+            final_a_align=True,
+            srcmap_uniform=True,
+            rows_batch=2,
+            ascale_wide=True,
+            claim_batch=True,
+            w_early=2,
         ),
         fused_stage2=replace(
             config.fused_stage2,
@@ -2303,6 +2434,14 @@ def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoECo
             ascale_lds=True,
             route_i8=True,
             comb_tok_wait=True,
+            xcd_chunk=32,
+            m_group=16,
+            early_k=2,
+            early_p=7,
+            early_p_base=16,
+            early_xcd=True,
+            unit128=1,
+            unit128_a_look=1,
         ),
     )
 
@@ -2310,7 +2449,7 @@ def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoECo
 # Per-bucket small-input knobs of EP8 DeepSeek-V4.1-Flash (48 experts a rank) on top of _tune_v41_flash_ep8_small
 # (A8W4): bucket -> group -> field -> value; the buckets not listed keep that tune. None of them changes what the
 # ranks and launches exchange or what a tile computes (grid, producer CTAs, unit order), so the outputs are those of
-# the tune without them, bit for bit (op_tests/multigpu_tests/test_mega_moe_v41.py --check tables). Measured on
+# the tune without them, bit for bit (tests/test_mega_moe_v41_small_knobs.py keeps them to such knobs). Measured on
 # gfx950, 8 ranks, with decode routes of a DeepSeek-V4.1-Flash DEP8 service and uniform / Zipf / hot-expert routes
 # (CUDA-graph replays against the tune without the table in the same process): one CTA a CU at 8 and 16 tokens,
 # where a launch has few m-tiles; en_order 7 from 16 tokens (an expert's m-tiles read each weight tile together);
@@ -2342,6 +2481,61 @@ _V41_FLASH_EP4_SMALL_KNOBS = {
     128: {
         "stage1": {"num_dispatch_cu": 96},
         "fused_stage1": {"head_uniform": True, "en_order": 7},
+    },
+}
+
+
+# The V4.1-Flash hot-expert knobs (with en_order 7) EP8 V4-Pro, Kimi-K2.6 A8W4 and R1 / V3 take at 256 and 512
+# tokens.
+_EP8_SMALL_HOT = {
+    "fused_stage1": {"en_order": 7, "n_major": 2},
+    "fused_stage2": {"comb_fp8_flat": True, "wide_fp8": True},
+}
+# Per-bucket small-input knobs of EP8 DeepSeek-V4-Pro A8W4 (48 experts a rank, top-6) on top of the EP8 V4.1-Flash
+# tune (whose BF16 head rows change the outputs of zipf and hot-expert routes from 64 tokens: fewer FP8 rounding
+# steps): bucket -> group -> field -> value. en_order 7 from 16 tokens (an expert's m-tiles read
+# each weight tile together); GEMM2 work stealing (g2_steal) at 1, 4, 32 and 512 tokens, so an XCD with more GEMM2
+# units than CTAs does not run them in a second round; at 512 tokens also g1_pair over n_major halves, which needs
+# early GEMM2 CTAs (early_k 2 / early_p 12).
+_V4_PRO_EP8_SMALL_KNOBS = {
+    1: {"fused_stage1": {"g2_steal": True}},
+    4: {"stage1": {"num_dispatch_cu": 96}, "fused_stage1": {"g2_steal": True}},
+    **{bucket: {"fused_stage1": {"en_order": 7}} for bucket in (16, 64, 128)},
+    32: {"fused_stage1": {"en_order": 7, "g2_steal": True}},
+    256: _EP8_SMALL_HOT,
+    512: {
+        "fused_stage1": {
+            **_EP8_SMALL_HOT["fused_stage1"],
+            "g1_pair": True,
+            "n_major_halves": True,
+            "g2_steal": True,
+        },
+        "fused_stage2": {
+            **_EP8_SMALL_HOT["fused_stage2"],
+            "comb_hot_reducers": 512,
+            "early_k": 2,
+            "early_p": 12,
+        },
+    },
+}
+
+
+# Per-bucket small-input knobs of EP8 Kimi-K2.6 A8W4 (48 experts a rank, top-8) on top of the EP8 V4.1-Flash tune it
+# takes (_tune_v41_flash_ep8_small, without that layout's table): bucket -> group -> field -> value. Every knob is
+# rank-local (unit order, store and reducer schedule, early GEMM2 exit), so the outputs are those of the tune without
+# the table, bit for bit, and ranks of a launch may pick different buckets. 512 tokens run no early GEMM2 CTAs
+# (V4-Pro's 512 bucket keeps them for g1_pair).
+_K26_EP8_SMALL_KNOBS = {
+    **{bucket: {"fused_stage1": {"en_order": 7}} for bucket in (16, 32, 64, 128)},
+    256: _EP8_SMALL_HOT,
+    512: {
+        "fused_stage1": _EP8_SMALL_HOT["fused_stage1"],
+        "fused_stage2": {
+            **_EP8_SMALL_HOT["fused_stage2"],
+            "comb_hot_reducers": 512,
+            "early_k": 0,
+            "early_p": 8,
+        },
     },
 }
 
@@ -2724,8 +2918,11 @@ def _tune_v41_flash_ep8_a4w4_large(
             unit128=2,
             unit128_a_look=1,
             unit128_gate=True,
-            # FP4 GEMM1 units are short: the early workgroups leave GEMM1 after 3/16 of it there.
-            early_p=3 if free else 5,
+            # FP4 GEMM1 units are short: at the decode capacity the early workgroups leave GEMM1 after 4/16 of it,
+            # also on a launch the gate leaves on the base schedule (measured on recorded DEP8 decode routing, R=8,
+            # shared_in: 372.4 -> 365.8 us a layer at 1008 rows a rank, -1.8%; -1.9% at 720, -0.9% at 780 uniform).
+            early_p=4 if free else 5,
+            early_p_base=4 if free else config.fused_stage2.early_p_base,
             unit_fresh=True,
         ),
     )
@@ -2741,6 +2938,8 @@ def _tune_v41_flash_ep8_a8w4_large(
     """
     if bucket >= EP8_PREFILL_MIN_BUCKET:
         return config
+    # The A4W4 decode capacity's early_p_base is not measured with A8W4: keep the A8W4 base schedule's.
+    early_p_base = config.fused_stage2.early_p_base
     config = _tune_v41_flash_ep8_a4w4_large(config, bucket, mtpr)
     senders = _ep8_decode_senders(mtpr, 48)
     # FP8 A operands take twice the registers: the GEMM1 epilogue's staging addresses stay out of the spill slots
@@ -2772,7 +2971,7 @@ def _tune_v41_flash_ep8_a8w4_large(
             ),
             shared_fused_skew=(0, 0) if mtpr <= 1024 else (),
         ),
-        fused_stage2=replace(config.fused_stage2, early_p=5),
+        fused_stage2=replace(config.fused_stage2, early_p=5, early_p_base=early_p_base),
     )
 
 
@@ -2896,14 +3095,42 @@ def _tune_a4w4_large(
         return _tune_v4_pro_large(config, bucket)
     if layout == V41_FLASH_EP8_LAYOUT:
         return _tune_v41_flash_ep8_a4w4_large(config, bucket, mtpr)
+    if layout in (MUSE_SPARK_EP8_LAYOUT, MUSE_SPARK_EP4_LAYOUT):
+        return _tune_muse_spark_large(config, bucket)
     return config
+
+
+def _with_v4_pro_a8w4_gemm_pipe(config: MegaMoEConfig) -> MegaMoEConfig:
+    """EP8 DeepSeek-V4-Pro A8W4 large-input knobs on top of _tune_ep8_h7168_large (outputs unchanged bit for bit)."""
+    return replace(
+        config,
+        fused_stage1=replace(
+            config.fused_stage1, khalf_pipe=True, xcd_n2=True, claim_pre=True
+        ),
+        fused_stage2=replace(config.fused_stage2, unit128_pre=True),
+    )
+
+
+def _tune_muse_spark_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
+    """A4W4 EP8 / EP4 Muse Spark: V4-Pro's large-input knobs without the per-token combine wait, plus the
+    GEMM1 fold_tail V4-Pro's hidden 7168 cannot fit in LDS.
+    xcd_n stays off: it needs 8..15 GEMM1 n-tiles and GEMM2 n-blocks, and Muse has 16 of each.
+    EP4 takes the EP8 knobs; of them, only the GEMM1 fold_tail was measured at EP4.
+    """
+    # Measured (norm instance): GEMM1 fold_tail gains 2-9% (8 and 4 ranks); GEMM2 fold_tail does not fit the LDS.
+    config = _tune_v4_pro_large(config, bucket)
+    return replace(
+        config,
+        fused_stage1=replace(config.fused_stage1, fold_tail=16, mid_tail_rows=64),
+        fused_stage2=replace(config.fused_stage2, comb_tok_wait=False),
+    )
 
 
 def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     """EP8 DeepSeek-V4-Pro large-input kernel, measured for A4W4 on gfx950 (8 ranks, MTPR 16384, routes suite). A8W4
-    takes it at MTPR 32768 only, for its indexed payload."""
-    # The EP4 V4.1-Flash knob set without what V4-Pro's dims cannot take: GEMM1 fold_tail (with mid_tail_rows)
-    # overflows LDS at 128 x 512 tiles, and GEMM2 fold_tail (with nt_single, early_p_mid) and ascale_lds need
+    takes _tune_ep8_h7168_large."""
+    # The EP4 V4.1-Flash knob set without GEMM1 fold_tail (with mid_tail_rows; A8W4 takes it with the xcd_n schedule)
+    # and what V4-Pro's dims cannot take: GEMM2 fold_tail (with nt_single, early_p_mid) and ascale_lds need
     # A-scale LDS rounds a 3072 inter dim does not give. Cached W1 (b_nt 0): each expert's m-tiles reread its slab.
     config = _tune_v41_flash_ep4_large_base(config)
     config = replace(
@@ -2928,6 +3155,17 @@ def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     return config
 
 
+# skip_pad's claim bytes must fit the A-scale LDS; top-8 layouts overflow it above these MTPRs.
+_SKIP_PAD_MAX_MTPR = {MUSE_SPARK_EP8_LAYOUT: 16384}
+
+
+def _fit_skip_pad(config: MegaMoEConfig, layout, mtpr: int) -> MegaMoEConfig:
+    """``config`` without skip_pad above its layout's _SKIP_PAD_MAX_MTPR."""
+    if mtpr <= _SKIP_PAD_MAX_MTPR.get(layout, mtpr):
+        return config
+    return replace(config, fused_stage2=replace(config.fused_stage2, skip_pad=False))
+
+
 def _tune_m31_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     """EP4 MiniMax-M3.1 small-input kernel (32 experts per rank, top-4), measured on gfx950 with captured routing:
     the EP4 DeepSeek-V4.1-Flash tune (_tune_v41_flash_ep4_small), both quants, with a BF16 combine wire at any
@@ -2948,6 +3186,55 @@ def _tune_m31_ep4_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     return config
 
 
+# Per-bucket small-input knobs of EP8 DeepSeek-R1 / V3 (A8W4 and A4W4) on top of the EP8 V4.1-Flash tune it takes
+# (_tune_v41_flash_ep8_small): bucket -> group -> field -> value. Every knob is rank-local (unit order, store and
+# reducer schedule, GEMM1 pair units, GEMM2 stealing), so the outputs are those of the tune without the table, bit
+# for bit, and ranks of a launch may pick different buckets.
+#   - en_order 7 from 16 tokens: an expert's m-tiles read each weight tile together.
+#   - 256 / 512 tokens: the hot-expert knobs (_EP8_SMALL_HOT).
+#   - 512 tokens: GEMM1 pair units with column halves (on the tune's early GEMM2 CTAs), GEMM2 stealing across XCDs
+#     and 512 hot-combine reducers.
+_R1_EP8_SMALL_KNOBS = {
+    **{bucket: {"fused_stage1": {"en_order": 7}} for bucket in (16, 32, 64, 128)},
+    256: _EP8_SMALL_HOT,
+    512: {
+        "fused_stage1": {
+            **_EP8_SMALL_HOT["fused_stage1"],
+            "g1_pair": True,
+            "n_major_halves": True,
+            "g2_steal": True,
+        },
+        "fused_stage2": {**_EP8_SMALL_HOT["fused_stage2"], "comb_hot_reducers": 512},
+    },
+}
+
+
+def _tune_r1_ep8_small(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
+    """EP8 DeepSeek-R1 / V3 small-input kernel (32 experts a rank, top-8, 7168x2048), A8W4 and A4W4: the EP8
+    V4.1-Flash tune (one 64-expert wave) with _R1_EP8_SMALL_KNOBS."""
+    config = _tune_v41_flash_ep8_small(config, bucket)
+    return _with_bucket_knobs(config, _R1_EP8_SMALL_KNOBS.get(bucket))
+
+
+def _tune_r1_ep8_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoEConfig:
+    """EP8 DeepSeek-R1 / V3 large-input kernel (32 experts a rank, top-8, 7168x2048), A8W4 and A4W4, every
+    capacity: the EP8 hidden-7168 tune with K-half-major GEMM1 K-steps (khalf_pipe), the leaner GEMM1 quantize pass
+    and the GEMM2 epilogue's per-unit row decode (_epi_tight); the outputs are those of the tune without them, bit
+    for bit.
+    """
+    config = _tune_ep8_h7168_large(config, expert_waves)
+    config = replace(config, fused_stage1=replace(config.fused_stage1, khalf_pipe=True))
+    return _epi_tight(config, True)
+
+
+# Large-input kernel of a V4.1-Flash DSpark draft layout: the tune of the V4.1-Flash layout of the same width and
+# dims, at every capacity it is built for (A4W4 from 2048 under combine_wire="fp8", large_m_layout_mtpr; the call
+# has no shared expert, so the tune's in-kernel shared expert plan stays off). Measured on gfx950 for the EP8 draft
+# (A4W4, 8 ranks, uniform routing, a layer alone, 1008 rows a rank at a 1024 capacity): 190 us with this tune, 307
+# us with the untuned _large_m_config.
+_DRAFT_LARGE_TUNE_LAYOUTS = {V41_FLASH_EP8_DRAFT_LAYOUT: V41_FLASH_EP8_LAYOUT}
+
+
 @cache
 def _fused_config(
     bucket: int,
@@ -2966,28 +3253,24 @@ def _fused_config(
         world_size, experts_per_rank, model_dim, inter_dim
     ):
         config = _large_m_config(expert_waves)
+        layout = _DRAFT_LARGE_TUNE_LAYOUTS.get(layout, layout)
         if layout == V41_FLASH_EP4_LAYOUT:
             config = _tune_v41_flash_ep4_large(config, bucket)
         elif layout == V41_FLASH_EP2_LAYOUT:
             config = _tune_v41_flash_ep2_large(config, bucket)
         elif layout == V41_FLASH_EP8_LAYOUT:
             config = _tune_v41_flash_ep8_large(config, bucket)
+        elif layout == R1_EP8_LAYOUT:
+            config = _tune_r1_ep8_large(config, expert_waves)
         if quant == "a4w4":
-            return _tune_a4w4_large(config, layout, bucket, mtpr)
-        if layout == K26_EP8_LAYOUT or (
-            layout == V4_PRO_EP8_LAYOUT and mtpr < MAX_MTPR_CLASS
-        ):
+            return _fit_skip_pad(
+                _tune_a4w4_large(config, layout, bucket, mtpr), layout, mtpr
+            )
+        if layout in (K26_EP8_LAYOUT, V4_PRO_EP8_LAYOUT):
             config = _tune_ep8_h7168_large(config, expert_waves)
-            if layout == K26_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
-                # skip_pad keeps one byte a GEMM2 m-block in the A-scale LDS bytes; top-8 routes at MTPR 32768
-                # give more m-blocks than those bytes hold.
-                config = replace(
-                    config,
-                    fused_stage2=replace(config.fused_stage2, skip_pad=False),
-                )
+            if layout == V4_PRO_EP8_LAYOUT:
+                config = _with_v4_pro_a8w4_gemm_pipe(config)
             return config
-        if layout == V4_PRO_EP8_LAYOUT and mtpr == MAX_MTPR_CLASS:
-            return _tune_v4_pro_large(config, bucket)
         if layout == V41_FLASH_EP8_LAYOUT:
             return _tune_v41_flash_ep8_a8w4_large(config, bucket, mtpr)
         return config
@@ -3010,6 +3293,15 @@ def _fused_config(
         config = _tune_v41_flash_ep8_small(config, bucket)
         if quant == "a8w4" and layout == V41_FLASH_EP8_LAYOUT:
             config = _with_bucket_knobs(config, _V41_FLASH_EP8_SMALL_KNOBS.get(bucket))
+        elif layout == K26_EP8_LAYOUT:
+            config = _with_bucket_knobs(config, _K26_EP8_SMALL_KNOBS.get(bucket))
+    elif layout == V4_PRO_EP8_LAYOUT and quant == "a8w4":
+        config = _with_bucket_knobs(
+            _tune_v41_flash_ep8_small(config, bucket),
+            _V4_PRO_EP8_SMALL_KNOBS.get(bucket),
+        )
+    elif layout == R1_EP8_LAYOUT:
+        config = _tune_r1_ep8_small(config, bucket)
     elif layout == V41_FLASH_EP8_DRAFT_LAYOUT:
         config = _tune_v41_flash_ep8_draft_small(config, bucket)
     elif layout in BF16_RETURN_LAYOUTS:
@@ -3044,13 +3336,16 @@ def select_fused_config(
     model_dim: int = V4_MODEL_DIM,
     inter_dim: int = V4_INTER_DIM,
     quant: str = "a8w4",
+    combine_wire: str = "auto",
 ) -> MegaMoEConfig:
     """Small-input (MTPR <= small_m_max_mtpr(layout)) or large-input (MTPR in LARGE_M_MTPRS)
     config of a fused_layout_supported() layout (default: EP8 DeepSeek-V4-Pro) and
     FUSED_QUANTS quant for ``tokens`` rows on a rank; an idle rank takes the 1-token
     config. The large-input route passes the call's EP-wide max_tokens, at least
     LARGE_M_MIN_TOKENS (or the capacity), so every rank of a launch selects the
-    same config."""
+    same config. ``combine_wire`` is the instance's: a LARGE_M_FP8_OPT_IN_LAYOUTS
+    layout has large-input configs only under "fp8" (LargeMRuntime, which sends FP8
+    combine rows, asks with it); see large_m_layout_mtpr."""
     if quant not in FUSED_QUANTS:
         raise ValueError(f"quant={quant!r} must be one of {FUSED_QUANTS}")
     if mtpr <= 0 or mtpr & (mtpr - 1):
@@ -3063,8 +3358,17 @@ def select_fused_config(
         experts_per_rank=experts_per_rank,
         model_dim=model_dim,
         inter_dim=inter_dim,
+        quant=quant,
+        combine_wire=combine_wire,
     ):
         raise ValueError(f"no small- or large-input config for mtpr={mtpr}")
+    if (
+        mtpr <= SMALL_M_MAX_MTPR
+        and (world_size, experts_per_rank, model_dim, inter_dim) in LARGE_M_ONLY_LAYOUTS
+    ):
+        raise ValueError(
+            f"no small-input config for mtpr={mtpr}: a large-input-only layout"
+        )
     if not 0 <= tokens <= mtpr:
         raise ValueError(f"tokens={tokens} must be in [0, {mtpr}]")
     if not 0 < experts_per_rank <= 256:

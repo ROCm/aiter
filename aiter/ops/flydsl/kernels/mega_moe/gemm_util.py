@@ -388,7 +388,16 @@ class AS2RLoader:
 class BWeightLoader:
     """Per-K-step fp4 gate&up weights VMEM->reg (i32x8, 128b widened). shuffle_weight_w4 N-major layout."""
 
-    def __init__(self, *, w_rsrc, num_acc_n, model_dim, cache_modifier=0):
+    def __init__(
+        self,
+        *,
+        w_rsrc,
+        num_acc_n,
+        model_dim,
+        cache_modifier=0,
+        inter_dim=None,
+        w1_gate_up_separated=False,
+    ):
         self._w_rsrc = w_rsrc
         self._num_acc_n = num_acc_n
         self._cache_modifier = int(cache_modifier)
@@ -397,11 +406,33 @@ class BWeightLoader:
         self._stride_klane = 256
         self._stride_k0 = 1024
         self._stride_n0 = model_dim * 8
+        self._separated_inter = inter_dim if w1_gate_up_separated else None
 
-    def _load_pack(self, row_base_i32, ni, kstep_i32, ksub):
+    def _stripe(self, row_base_i32, ni):
+        """The 16-row stripe holding row stripe ``ni`` of the tile at ``row_base``.
+
+        The tiles read W1 as gate/up stripes interleaved (g0, u0, g1, u1, ...). With
+        ``w1_gate_up_separated``, W1 is AITER's 16x16 ``shuffle_weight`` of the
+        loaded ``[gate; up]`` rows instead (the staged MoE kernels' layout): the same
+        stripes, with gate stripe j at j and up stripe j at inter_dim // 16 + j.
+        """
+        n_blk = (row_base_i32 // fx.Int32(16)) + fx.Int32(ni)
+        if const_expr(self._separated_inter is None):
+            return n_blk
+        per_expert = 2 * self._separated_inter // 16
+        expert = n_blk // fx.Int32(per_expert)
+        local = n_blk - expert * fx.Int32(per_expert)
+        return (
+            expert * fx.Int32(per_expert)
+            + (local % fx.Int32(2)) * fx.Int32(self._separated_inter // 16)
+            + local // fx.Int32(2)
+        )
+
+    def load_pack(self, row_base_i32, ni, kstep_i32, ksub):
+        """One N-group's fp4 pack of one K-half (ksub) of this K-step."""
         lane_row = fx.Int32(self._lane % 16)
         lane_k = fx.Int32(self._lane // 16)
-        n_blk = (row_base_i32 // fx.Int32(16)) + fx.Int32(ni)
+        n_blk = self._stripe(row_base_i32, ni)
         k0 = kstep_i32 * fx.Int32(2) + fx.Int32(ksub)
         byte = (
             n_blk * fx.Int32(self._stride_n0)
@@ -427,7 +458,7 @@ class BWeightLoader:
     def load_ni(self, row_base_i32, ni, kstep_i32):
         """One N-group's [ksub0, ksub1] fp4 packs (per-ni so the pipe can interleave one next-tile B load)."""
         return [
-            self._load_pack(row_base_i32, ni, kstep_i32, ks)
+            self.load_pack(row_base_i32, ni, kstep_i32, ks)
             for ks in range_constexpr(_PACK)
         ]
 
@@ -881,6 +912,40 @@ class MfmaScaleGU:
         while nb < nn:
             b_next[nb] = load_next(nb)
             nb += 1
+        return acc, b_next
+
+    def call_pipe_km(self, a_load, b_prev, acc, sa, sb, load_next_k):
+        """K-half-major pipe: every row group of K-half 0, then every row group of K-half 1.
+
+        A K-half's B is dead after its last row group, so ``load_next_k(ni, ksub)`` loads its next step into the same
+        registers there: no second B buffer (and no loop-carried copy waiting at every step's top) as in the A-major
+        pipe. Every accumulator still adds K-half 0 before K-half 1: the results are call_pipe_am's bit for bit.
+        """
+        nn = self._num_acc_n
+        b_next = [[None] * _PACK for _ in range(nn)]
+        order = [(ksub, mi) for ksub in range(_PACK) for mi in range(self._m_repeat)]
+        a_nxt = a_load(order[0][1], order[0][0])
+        for oi in range_constexpr(len(order)):
+            ksub, mi = order[oi]
+            ia = mi % _PACK
+            sa_v = sa[mi // _PACK]
+            a_op = a_nxt
+            if const_expr(oi + 1 < len(order)):
+                a_nxt = a_load(order[oi + 1][1], order[oi + 1][0])
+            for ni in range_constexpr(nn):
+                aidx = self.idx(mi, ni)
+                acc[aidx] = self._mfma(
+                    a_op,
+                    b_prev[ni][ksub],
+                    acc[aidx],
+                    sa_v,
+                    sb[ni // _PACK],
+                    ksub,
+                    ia,
+                    ni % _PACK,
+                )
+                if const_expr(mi == self._m_repeat - 1):
+                    b_next[ni][ksub] = load_next_k(ni, ksub)
         return acc, b_next
 
     def call_pipe_am_final(self, a_load, b_prev, acc, sa, sb, groups=None):

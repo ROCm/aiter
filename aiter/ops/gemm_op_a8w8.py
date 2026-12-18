@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import dataclasses
 import functools
 import math
 import operator
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -13,6 +15,7 @@ from torch import Tensor
 from torch.library import Library
 
 from aiter import logger
+from aiter.aot.flydsl.call_warm_up import GEMM_REPLAY, replayed_entry
 
 from ..jit.core import (
     AITER_CONFIGS,
@@ -28,7 +31,6 @@ from ..ops.gemm_op_common import (
     find_padded_m_row,
     get_padded_m,
     mxscale_w_scale_block,
-    warm_up_tuned_shape,
     with_mxscale_w_scale_block,
 )
 from ..plugin import route as _route
@@ -110,6 +112,7 @@ def gen_gemm_a8w8_bpreshuffle_ck_fake_tensors(
     "module_gemm_a8w8_bpreshuffle",
     fc_name="gemm_a8w8_bpreshuffle",
     gen_fake=gen_gemm_a8w8_bpreshuffle_ck_fake_tensors,
+    direct_eager=True,
 )
 def gemm_a8w8_bpreshuffle_ck(
     XQ: torch.Tensor,
@@ -118,7 +121,10 @@ def gemm_a8w8_bpreshuffle_ck(
     w_scale: torch.Tensor,
     Out: torch.Tensor,
     splitK: int = 0,
-) -> torch.Tensor: ...
+) -> torch.Tensor:
+    """Tensors must be dense (strided) and carry no neg or conj bit: a plain
+    eager call runs this op's body without the torch.ops dispatch, and nothing
+    on that path checks either."""
 
 
 def gen_gemm_a8w8_bpreshuffle_cktile_fake_tensors(
@@ -136,6 +142,7 @@ def gen_gemm_a8w8_bpreshuffle_cktile_fake_tensors(
     "module_gemm_a8w8_bpreshuffle_cktile",
     fc_name="gemm_a8w8_bpreshuffle_cktile",
     gen_fake=gen_gemm_a8w8_bpreshuffle_cktile_fake_tensors,
+    direct_eager=True,
 )
 def gemm_a8w8_bpreshuffle_cktile(
     XQ: Tensor,
@@ -144,7 +151,10 @@ def gemm_a8w8_bpreshuffle_cktile(
     w_scale: Tensor,
     out: Tensor,
     splitK: int = 0,
-) -> Tensor: ...
+) -> Tensor:
+    """Tensors must be dense (strided) and carry no neg or conj bit: a plain
+    eager call runs this op's body without the torch.ops dispatch, and nothing
+    on that path checks either."""
 
 
 def _ck_bpreshuffle_output_fits(m: int, n: int, out_elem_bytes: int) -> bool:
@@ -178,6 +188,18 @@ def _parse_flydsl_kernel_name(kernel_name: str):
     return (tm, tn, tk, acp, wpe, xcd_swizzle, lds_stage, scheduler, k_split)
 
 
+@functools.cache
+def _four_wave():
+    from .flydsl import gemm_a8w8_bpreshuffle_4wave
+
+    return gemm_a8w8_bpreshuffle_4wave
+
+
+@functools.cache
+def _is_4wave_kernel_name(name: str) -> bool:
+    return _four_wave().is_4wave_kernel_name(name)
+
+
 def gemm_a8w8_bpreshuffle_flydsl(
     XQ: Tensor,
     WQ: Tensor,
@@ -185,8 +207,15 @@ def gemm_a8w8_bpreshuffle_flydsl(
     w_scale: Tensor,
     Out: Tensor,
     config: dict,
+    bias: Tensor | None,
 ) -> Tensor:
     kernel_name = str(config.get("kernelName", ""))
+    # Only the 4-wave INT8 epilogue adds a bias; the INT8 dispatch routes every biased
+    # call to it.
+    if bias is not None and not _is_4wave_kernel_name(kernel_name):
+        raise ValueError(
+            f"gemm_a8w8_bpreshuffle: bias needs a 4-wave INT8 kernel, got {kernel_name!r}"
+        )
     # gfx1250 runs the WMMA ptpc backend; other archs use the MFMA preshuffle path.
     if is_gfx1250_family(get_gfx()):
         from .flydsl.bpreshuffle_gemm_gfx1250 import run_gemm_a8w8_bpreshuffle_gfx1250
@@ -195,13 +224,13 @@ def gemm_a8w8_bpreshuffle_flydsl(
             XQ, WQ, x_scale, w_scale, Out, kernel_name
         )
 
-    if kernel_name.startswith("flydsl_bpreshuffle_4w_"):
+    if _is_4wave_kernel_name(kernel_name):
         from .flydsl.gemm_a8w8_bpreshuffle_4wave import (
             run_gemm_a8w8_bpreshuffle_4wave,
         )
 
         return run_gemm_a8w8_bpreshuffle_4wave(
-            XQ, WQ, x_scale, w_scale, Out, kernel_name
+            XQ, WQ, x_scale, w_scale, Out, kernel_name, bias
         )
 
     if kernel_name.startswith("flydsl_bpreshuffle_8w_"):
@@ -268,24 +297,37 @@ def gemm_a8w8_blockscale_flydsl(
     isBpreshuffled: bool = False,
 ) -> Tensor:
     # A tuned FlyDSL row must execute FlyDSL, never silently select another backend.
-    gfx = get_gfx()
-    assert gfx == "gfx950", f"FlyDSL blockscale only supports gfx950, got {gfx}"
-    assert Out.dtype in (
-        dtypes.bf16,
-        dtypes.fp16,
-    ), f"FlyDSL blockscale only supports BF16/FP16 output, got {Out.dtype}"
-    assert x_scale.dtype == dtypes.fp32 and w_scale.dtype == dtypes.fp32, (
-        "FlyDSL blockscale requires FP32 scales, "
-        f"got x_scale={x_scale.dtype}, w_scale={w_scale.dtype}"
-    )
+    kernel_name = str(config.get("kernelName", ""))
     try:
         from .flydsl.gemm_a8w8_blockscale import (
             is_supported,
             run_gemm_a8w8_blockscale,
         )
+        from .flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
+            kernels_by_name,
+        )
 
-        assert is_supported(XQ, WQ, Out, isBpreshuffled), (
-            "Unsupported shape, dtype or device for FlyDSL blockscale: "
+        ki = kernels_by_name.get(kernel_name)
+        if ki is None:
+            raise ValueError(f"Unknown FlyDSL blockscale kernel: {kernel_name!r}")
+        if ki.preshuffle_b != isBpreshuffled:
+            raise ValueError("FlyDSL blockscale kernelName does not match the B layout")
+        # The named kernel's arch must be the device's: IDs 0/1 are the gfx950
+        # kernel, IDs 2/3 the gfx942 one.
+        gfx = get_gfx()
+        assert (
+            gfx == ki.gfx
+        ), f"FlyDSL blockscale kernel {kernel_name} runs on {ki.gfx}, got {gfx}"
+        assert Out.dtype in (
+            dtypes.bf16,
+            dtypes.fp16,
+        ), f"FlyDSL blockscale only supports BF16/FP16 output, got {Out.dtype}"
+        assert x_scale.dtype == dtypes.fp32 and w_scale.dtype == dtypes.fp32, (
+            "FlyDSL blockscale requires FP32 scales, "
+            f"got x_scale={x_scale.dtype}, w_scale={w_scale.dtype}"
+        )
+        assert is_supported(XQ, WQ, Out, isBpreshuffled, kernel_name), (
+            f"Unsupported shape, dtype or device for FlyDSL blockscale {kernel_name}: "
             f"XQ={tuple(XQ.shape)}/{XQ.dtype}/{XQ.device}, "
             f"WQ={tuple(WQ.shape)}/{WQ.dtype}/{WQ.device}, "
             f"Out={tuple(Out.shape)}/{Out.dtype}/{Out.device}, "
@@ -297,7 +339,7 @@ def gemm_a8w8_blockscale_flydsl(
             x_scale,
             w_scale,
             Out,
-            str(config.get("kernelName", "")),
+            kernel_name,
             isBpreshuffled,
         )
     except ImportError as exc:
@@ -595,7 +637,6 @@ def get_CKGEMM_config(
 ):
     if tuned_file is None:
         tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_FILE
-    warm_up_tuned_shape(tuned_file, N, K, gfx, cu_num)
     if tuned_file not in _CKGEMM_CONFIG_CACHE:
         ckgemm_dict = pd.read_csv(f"{tuned_file}").drop_duplicates()
         # Use (gfx, cu_num, M, N, K) key when the CSV has a gfx column (new schema).
@@ -658,7 +699,6 @@ def get_GEMM_config_with_quant_type(
 ):
     if tuned_file is None:
         tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE
-    warm_up_tuned_shape(tuned_file, N, K, q_dtype_w=q_dtype_w)
     # Load file if not cached
     if tuned_file not in _GEMM_QUANT_TYPE_CACHE:
         asmGemmDictDf = pd.read_csv(tuned_file).drop_duplicates()
@@ -945,9 +985,7 @@ def _check_int8_bpreshuffle_contract(
     if len({tensor.device for tensor in tensors}) != 1:
         raise ValueError("gemm_a8w8_bpreshuffle INT8 operands must share one device")
     if bias is not None:
-        raise ValueError(
-            "gemm_a8w8_bpreshuffle INT8 does not fuse bias; add it after the GEMM"
-        )
+        _four_wave().check_bias(bias, N, XQ.device)
 
 
 def _int8_row_runs_on_flydsl(config: dict, m: int, k: int) -> bool:
@@ -960,7 +998,7 @@ def _int8_row_runs_on_flydsl(config: dict, m: int, k: int) -> bool:
     if str(config["libtype"]) != "flydsl":
         return False
     kernel_name = str(config.get("kernelName", ""))
-    if kernel_name.startswith("flydsl_bpreshuffle_4w_"):
+    if _is_4wave_kernel_name(kernel_name):
         return True
     from .flydsl.gemm_kernels import PRESHUFFLE_M_MAX
 
@@ -982,11 +1020,22 @@ def _warn_untuned_int8_fallback(
     )
 
 
+@functools.cache
+def _warn_bias_overrides_tuned_row(
+    gfx: str, m: int, n: int, k: int, tuned: str, kernel_name: str
+) -> None:
+    logger.warning(
+        f"[{gfx}] gemm_a8w8_bpreshuffle INT8 M={m}, N={n}, K={k} with a bias: the "
+        f"tuned '{tuned}' fuses no bias, so the call runs '{kernel_name}'. "
+        "(logged once per shape)"
+    )
+
+
 # Routed on the public entry: it takes no backend pin, and the CK, FlyDSL and
 # INT8 choices are made beneath it. The torch_compile_guard sits outside the
 # route, as on fused_moe_ and mhc_pre, so a compiling caller still sees one
 # opaque op and the route runs inside it.
-@torch_compile_guard(gen_fake=gemm_a8w8_bpreshuffle_fake)
+@torch_compile_guard(gen_fake=gemm_a8w8_bpreshuffle_fake, direct_eager=True)
 @_route(op="gemm_a8w8_bpreshuffle")
 def gemm_a8w8_bpreshuffle(
     XQ: Tensor,
@@ -1012,17 +1061,24 @@ def gemm_a8w8_bpreshuffle(
             zero-padded K, which a provider reads as ``K_w`` with XQ padded.
         x_scale: fp32 per-token ``[M, 1]`` scale, or a per-tensor ``[1]``.
         w_scale: fp32 per-channel ``[N, 1]`` scale, or a per-tensor ``[1]``.
-        bias: must be ``None`` (both paths reject a bias).
+        bias: INT8 only, ``N`` elements (``[N]`` or ``[1, N]``), FP32, BF16 or FP16.
+            FP8 rejects a bias.
         dtype: output dtype; ``bf16`` or ``fp16``.
         check: AITER's own debug flag; a provider may ignore it.
+
+    Tensors must be dense (strided) and carry no neg or conj bit: a plain
+    eager call runs this op's body without the torch.ops dispatch, and nothing
+    on that path checks either.
 
     The gfx950 INT8 path uses the 4-wave FlyDSL kernel with INT32
     accumulation, FP32 row/column scales, and BF16 output. Untuned supported
     shapes use the same kernel through a conservative persistent/non-persistent
     fallback policy.
 
-    INT8 requires ``bias=None``. A bias tensor is rejected before dispatch;
-    callers add bias to the BF16 output after the GEMM.
+    An INT8 bias is fused into the 4-wave kernel's epilogue and added in FP32 before
+    the BF16 rounding: ``bf16(acc * x_scale * w_scale + bias)``, one rounding as in
+    the unbiased path. Every biased call runs a 4-wave kernel: the tuned row when it
+    names one, otherwise the default 4-wave variant for the shape.
 
     INT8 requires contiguous ``XQ[M,K]`` and ``WQ[N,K_w]`` tensors, with WQ
     produced by ``shuffle_weight(..., layout=(16, 16))``. K and K_w are
@@ -1047,7 +1103,11 @@ def gemm_a8w8_bpreshuffle(
         ], f"Output {dtype=} is currently not supported in gemm_a8w8"
         assert WQ.dtype == dtypes.fp8, "gemm_a8w8_bpreshuffle only supports fp8"
         assert XQ.dtype == WQ.dtype, "activation and weight dtypes must match"
-        assert bias is None, "gemm_a8w8_bpreshuffle does not support FP8 bias"
+        if bias is not None:
+            raise ValueError(
+                "gemm_a8w8_bpreshuffle fuses a bias only for INT8; add an FP8 GEMM's "
+                "bias after it"
+            )
 
     m = XQ.shape[0]
     n = WQ.shape[0]
@@ -1068,11 +1128,12 @@ def gemm_a8w8_bpreshuffle(
     #     if res is not None:
     #         return res
     Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
-    return _gemm_a8w8_bpreshuffle_into(XQ, WQ, x_scale, w_scale, Y)
+    return _gemm_a8w8_bpreshuffle_into(XQ, WQ, x_scale, w_scale, Y, bias)
 
 
 def _bpreshuffle_config(XQ: Tensor, WQ: Tensor) -> dict | None:
-    """The tuned row _gemm_a8w8_bpreshuffle_into dispatches on, or None."""
+    """The tuned row _gemm_a8w8_bpreshuffle_into dispatches on without a bias,
+    or None."""
     m, n, k, w_k = XQ.shape[0], WQ.shape[0], XQ.shape[-1], WQ.shape[-1]
     is_int8 = XQ.dtype == dtypes.i8
     q_dtype = dtypes.i8 if is_int8 else dtypes.fp8
@@ -1100,12 +1161,18 @@ def _bpreshuffle_config(XQ: Tensor, WQ: Tensor) -> dict | None:
     return config
 
 
+@replayed_entry("gemm_a8w8_bpreshuffle", tokens=("XQ", "x_scale", "Y"), **GEMM_REPLAY)
 def _gemm_a8w8_bpreshuffle_into(
-    XQ: Tensor, WQ: Tensor, x_scale: Tensor, w_scale: Tensor, Y: Tensor
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    Y: Tensor,
+    bias: Tensor | None,
 ) -> Tensor:
     """Run the tuned (or default) bpreshuffle kernel into the dense [M, N] ``Y``.
     Shared by gemm_a8w8_bpreshuffle and gemm_a8w8_bpreshuffle_out so both pick
-    the same kernel."""
+    the same kernel. Only an INT8 call takes a ``bias``, and the _out op is FP8."""
     m = XQ.shape[0]
     n = WQ.shape[0]
     k = XQ.shape[-1]
@@ -1120,6 +1187,12 @@ def _gemm_a8w8_bpreshuffle_into(
     is_int8 = XQ.dtype == dtypes.i8
 
     config = _bpreshuffle_config(XQ, WQ)
+    # A tuned row that is not a 4-wave kernel cannot fuse the bias.
+    overridden = None
+    if bias is not None and config is not None:
+        tuned = str(config.get("kernelName", ""))
+        if not _is_4wave_kernel_name(tuned):
+            overridden, config = tuned, None
     # A K-padded WQ is preshuffled in blocks laid out over K_w, and every
     # kernel takes a single K for both operands, so run all of them at K_w
     # with XQ zero-padded to match.
@@ -1133,7 +1206,9 @@ def _gemm_a8w8_bpreshuffle_into(
         elif libtype == "cktile":
             return gemm_a8w8_bpreshuffle_cktile(XQ, WQ, x_scale, w_scale, Y, splitK)
         elif libtype == "flydsl":
-            return gemm_a8w8_bpreshuffle_flydsl(XQ, WQ, x_scale, w_scale, Y, config)
+            return gemm_a8w8_bpreshuffle_flydsl(
+                XQ, WQ, x_scale, w_scale, Y, config, bias
+            )
 
     if is_int8:
         from .flydsl.gemm_a8w8_bpreshuffle_4wave import (
@@ -1141,7 +1216,12 @@ def _gemm_a8w8_bpreshuffle_into(
         )
 
         kernel_name = default_4wave_kernel_name(m, n, w_k)
-        _warn_untuned_int8_fallback(get_gfx(), m, n, w_k, kernel_name)
+        if overridden is not None:
+            _warn_bias_overrides_tuned_row(
+                get_gfx(), m, n, w_k, overridden, kernel_name
+            )
+        else:
+            _warn_untuned_int8_fallback(get_gfx(), m, n, w_k, kernel_name)
         return gemm_a8w8_bpreshuffle_flydsl(
             XQ,
             WQ,
@@ -1149,6 +1229,7 @@ def _gemm_a8w8_bpreshuffle_into(
             w_scale,
             Y,
             {"kernelName": kernel_name},
+            bias,
         )
 
     if is_gfx1250_family(get_gfx()):
@@ -1168,7 +1249,7 @@ def _gemm_a8w8_bpreshuffle_into(
                 f"falling back to flydsl kernel '{ki.name}'."
             )
             return gemm_a8w8_bpreshuffle_flydsl(
-                XQ, WQ, x_scale, w_scale, Y, {"kernelName": ki.name}
+                XQ, WQ, x_scale, w_scale, Y, {"kernelName": ki.name}, None
             )
     try:
         if w_k > k:
@@ -1251,6 +1332,9 @@ def _splitk_deferrable(XQ: Tensor, WQ: Tensor, dtype, max_m: int):
     return name, cfg["split_k"]
 
 
+@replayed_entry(
+    "gemm_a8w8_bpreshuffle_splitk_deferred", tokens=("XQ", "x_scale"), **GEMM_REPLAY
+)
 def gemm_a8w8_bpreshuffle_splitk_deferred(
     XQ: Tensor,
     WQ: Tensor,
@@ -1478,10 +1562,10 @@ def gemm_a8w8_bpreshuffle_out(
             raise ValueError(f"out must not overlap {name}")
     # The launchers use the current device's stream.
     if XQ.device.index == torch.cuda.current_device():
-        _gemm_a8w8_bpreshuffle_into(XQ, WQ, x_scale, w_scale, out)
+        _gemm_a8w8_bpreshuffle_into(XQ, WQ, x_scale, w_scale, out, None)
     else:
         with torch.cuda.device(XQ.device):
-            _gemm_a8w8_bpreshuffle_into(XQ, WQ, x_scale, w_scale, out)
+            _gemm_a8w8_bpreshuffle_into(XQ, WQ, x_scale, w_scale, out, None)
 
 
 # M at or above which the triton kernel beats the untuned CK fallback, which
@@ -1636,12 +1720,6 @@ def get_mxscale_bpreshuffle_config(m: int, n: int, k: int, w_scale_block: str):
     """Tuned row of an e8m0 block-scale GEMM on preshuffled weights, at M or a
     padded M; None when untuned. Cached per shape; a miss is reported once per
     (N, K, w_scale_block)."""
-    warm_up_tuned_shape(
-        AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE_FILE,
-        n,
-        k,
-        w_scale_block=w_scale_block,
-    )
     gfx, cu_num = get_gfx(), get_cu_num()
     # A0 bring-up: reuse gfx1250 family tuned rows when strict has none.
     if base_gfx_arch(gfx) != gfx and gfx not in {
@@ -1710,8 +1788,8 @@ def mxscale_bpreshuffle_8wave_kernel(m: int, n: int, k: int) -> str | None:
     """The tuned kernel name ``gemm_a8w8_blockscale_bpreshuffle`` runs for a
     1x32 E8M0 GEMM of these shapes with a bf16 output when that kernel is
     gfx950's unsplit 8-wave mxfp8 GEMM, else None: a bmm or mxpsh row, no tuned
-    row, a tail-split (``_ns``) 8-wave row, or an M x N x K past the 8-wave
-    kernel's 32-bit indexing.
+    row, or a tail-split (``_ns``) 8-wave row. The 8-wave kernel addresses its
+    operands in 64 bits, so the shape bounds nothing here.
 
     That kernel also reads both scales pre-shuffled, faster than row-major: the
     layout ``aiter.ops.shuffle.shuffle_scale`` writes (rows padded to 256, K a
@@ -1729,14 +1807,11 @@ def mxscale_bpreshuffle_8wave_kernel(m: int, n: int, k: int) -> str | None:
     config = get_mxscale_bpreshuffle_config(m, n, k, "1x32")
     if not _mxfp8_8wave_row(config) or config["libtype"] != "flydsl":
         return None
-    from .flydsl.gemm_a8w8_mxfp8_8wave import (
-        fits_shape,
-        parse_mxfp8_8wave_kernel_name,
-    )
+    from .flydsl.gemm_a8w8_mxfp8_8wave import parse_mxfp8_8wave_kernel_name
 
     name = str(config["kernelName"])
     parsed = parse_mxfp8_8wave_kernel_name(name)
-    if parsed is None or parsed["n_split"] > 1 or not fits_shape(m, n, k):
+    if parsed is None or parsed["n_split"] > 1:
         return None
     return name
 
@@ -1802,8 +1877,9 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
     """E8M0 block-scale GEMM on (16, 16)-preshuffled weights, scales raw (as
     quantized): a 128-wide x_scale has column-major bytes (blockscale), a
     32-wide one is row-major (group32/MX). A tuned row's kernelId names the
-    backend: "mxfp8" is gfx950's mxpsh / 8-wave GEMM (run_gemm_a8w8_mxfp8_gfx950),
-    "bmm" the flydsl batched GEMM (flydsl.batched_gemm_a8w8) run with B = 1.
+    backend: "mxfp8" is gfx950's FlyDSL MXFP8 dispatcher (run_gemm_a8w8_mxfp8_gfx950),
+    which runs the row's mxpsh, 8-wave, 4-wave or K-wave kernelName; "bmm" the flydsl
+    batched GEMM (flydsl.batched_gemm_a8w8) run with B = 1.
     Both are tuned with the x_scale block that goes with the w_scale's (1x128
     with 128x128, else 1x32); untuned shapes and other x_scale blocks run bmm
     under its heuristic."""
@@ -1849,13 +1925,6 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
             )
         # A padded-M lookup can select a kernel that does not support the original M.
         config = None
-    if _mxfp8_8wave_row(config):
-        from .flydsl.gemm_a8w8_mxfp8_8wave import fits_shape
-
-        # A padded-M lookup (any M above 8192 can take the 8192 row) can hand an
-        # 8-wave row an M past its 32-bit bound: run bmm's heuristic, as untuned.
-        if not fits_shape(m, n, k):
-            config = None
     backend = None if config is None else str(config["kernelId"])
     if config is not None and (
         config["libtype"] != "flydsl" or backend not in _MXSCALE_RAW_KERNEL_IDS
@@ -1895,6 +1964,7 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
     return Y
 
 
+@replayed_entry("gemm_a8w8_blockscale", tokens=("XQ", "x_scale"), **GEMM_REPLAY)
 def _gemm_a8w8_blockscale_native(
     XQ: Tensor,
     WQ: Tensor,
@@ -2080,37 +2150,68 @@ def _flydsl_mxfp8_fallback_kernel(
     tile_n must be a multiple of 32.
     """
     from ..ops.flydsl.gemm_tune.flydsl_gemm_mxfp8_128_bpreshuffle_wmma_common import (
-        is_compute_kernel,
+        FALLBACK_COMPUTE,
+        FALLBACK_GENERIC,
+        compute_grid_ctas,
         kernel_fits_shape,
-        kernels_list,
     )
+    from .flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import compute_kernel_k_tiles_class
 
     # A-preshuffle packs adjacent row pairs, so an odd M has no valid pairing.
     if a_preshuffle and m % 2:
         return None
-    fits = [
-        ki
-        for ki in kernels_list.values()
-        if kernel_fits_shape(ki, m, n, k)
-        and not (mx32 and (ki.a_preshuffle or ki.tile_n % 32))
-    ]
-    if not fits:
-        return None
     want_tm = min(256, max(16, 1 << (m - 1).bit_length()))
-    compute = [ki for ki in fits if is_compute_kernel(ki)]
+    compute = [ki for ki in FALLBACK_COMPUTE if kernel_fits_shape(ki, m, n, k)]
     if compute:
-        return min(
-            compute,
-            key=lambda x: (
+        cu = get_cu_num()
+
+        def key(x):
+            # Runs ~waves * sqrt(tile area): a grid short of a wave favours the
+            # smaller tile so CUs stay full.
+            ctas = -(-m // x.tile_m) * (n // x.tile_n)
+            cost = (-(-ctas // cu)) ** 2 * x.tile_m * x.tile_n
+            return (
+                cost,
                 abs(x.tile_m - want_tm),
                 -(x.cluster_m * x.cluster_n),
-                x.split_k,
-                x.persistent_n_tiles,
                 -x.tile_n,
-                -x.num_buffers,
-            ),
-        )
-    return min(fits, key=lambda x: (abs(x.tile_m - want_tm), -x.tile_n, -x.tile_k))
+                # mx32 prefers fewer LDS buffers, mx128 more.
+                x.num_buffers if mx32 else -x.num_buffers,
+            )
+
+        best = min(compute, key=key)
+        if not mx32 or best.num_buffers != 2:
+            return best
+
+        # Short-K mx32 nb2: four tiles per CTA overlap the C store with the next
+        # tile's loads while the grid still fills every CU.
+        k_tiles = k // best.tile_k
+        if compute_kernel_k_tiles_class(k_tiles) == 0:
+            ps4 = dataclasses.replace(best, persistent_n_tiles=4)
+            if (
+                kernel_fits_shape(ps4, m, n, k)
+                and compute_grid_ctas(ps4, m, n) >= 2 * cu
+            ):
+                if best.tile_n // best.n_warp == 128:
+                    return dataclasses.replace(ps4, m_run_cap=4, c_vmem_store=True)
+                return ps4
+        # Long-K mx32: four one-K-tile slots hide more TDM latency than two
+        # two-K-tile slots once there are >= 4 tiles per CU to amortize them.
+        elif best.tile_n == 256 and k_tiles >= 32:
+            nb4 = dataclasses.replace(best, num_buffers=4)
+            if nb4 in compute and compute_grid_ctas(nb4, m, n) >= 4 * cu:
+                return nb4
+        return best
+    return min(
+        (
+            ki
+            for ki in FALLBACK_GENERIC
+            if not (mx32 and (ki.a_preshuffle or ki.tile_n % 32))
+            and kernel_fits_shape(ki, m, n, k)
+        ),
+        key=lambda x: (abs(x.tile_m - want_tm), -x.tile_n, -x.tile_k),
+        default=None,
+    )
 
 
 def gemm_a8w8_blockscale_bpreshuffle_fake(
@@ -2150,6 +2251,9 @@ def _warn_blockscale_asm_row_not_bf16(n: int, k: int, dtype: torch.dtype):
 # independent: gemm_a8w8_blockscale with isBpreshuffled delegates to this one's
 # E8M0 route. Whether they should converge is #7150's question, not this one's;
 # routing them as they are keeps this pilot out of a public API change.
+@replayed_entry(
+    "gemm_a8w8_blockscale_bpreshuffle", tokens=("XQ", "x_scale", "out"), **GEMM_REPLAY
+)
 def _gemm_a8w8_blockscale_bpreshuffle_native(
     XQ: Tensor,
     WQ: Tensor,
@@ -2200,12 +2304,15 @@ def _gemm_a8w8_blockscale_bpreshuffle_native(
     # per-step input copy). The ck/cktile/asm/opus/flydsl paths below take Y
     # positionally and write into it, so honoring `out` there is free. The
     # triton-fallback branches self-allocate their output and CANNOT honor `out`
-    # -> assert loud rather than silently returning a different address.
+    # -> raise rather than silently returning a different address.
     if out is not None:
-        assert out.shape == (m, n) and out.dtype == dtype and out.device == XQ.device, (
-            f"gemm_a8w8_blockscale_bpreshuffle: out buffer {tuple(out.shape)}/"
-            f"{out.dtype} != expected ({m},{n})/{dtype}"
-        )
+        # a ValueError, not an assert: the backends write [m, n] through a raw
+        # address, and python -O would drop the assert
+        if out.shape != (m, n) or out.dtype != dtype or out.device != XQ.device:
+            raise ValueError(
+                f"gemm_a8w8_blockscale_bpreshuffle: out buffer {tuple(out.shape)}/"
+                f"{out.dtype} != expected ({m},{n})/{dtype}"
+            )
         Y = out
     else:
         Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
@@ -2602,9 +2709,10 @@ def _abpreshuffle_config_from_bpreshuffle(m: int, n: int, k: int, w_scale) -> di
     """Fall back to the bpreshuffle winner for a shape with no A-preshuffle row.
 
     The two kernel families differ only by an ``_apre`` marker, which sits before
-    any ``_ps<n>`` persistent-tile suffix. Those bpreshuffle rows are the e8m0
-    2D-GEMM rows of the mxscale table -- the very ones the non-A-preshuffled
-    gfx1250 path reads -- not the fp32 blockscale-bpreshuffle table.
+    any ``_ps<n>`` persistent-tile, ``_mr<n>`` M-run, ``_xcd<n>``, ``_cv`` and
+    ``_rn`` suffix. Those bpreshuffle rows are the e8m0 2D-GEMM rows of the mxscale
+    table -- the very ones the non-A-preshuffled gfx1250 path reads -- not the
+    fp32 blockscale-bpreshuffle table.
     """
     from .flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import is_compute_wmma_kernel_name
 
@@ -2613,9 +2721,13 @@ def _abpreshuffle_config_from_bpreshuffle(m: int, n: int, k: int, w_scale) -> di
     )
     borrowed = None
     if config is not None and config.get("libtype") == "flydsl":
-        name = str(config["kernelName"])
-        head, sep, tail = name.partition("_ps")
-        borrowed = dict(config, kernelName=head + "_apre" + sep + tail)
+        name = re.sub(
+            r"((?:_ps\d+)?(?:_mr\d+)?(?:_xcd\d+)?(?:_cv)?(?:_rn)?(?:_aspre)?)$",
+            r"_apre\1",
+            str(config["kernelName"]),
+            count=1,
+        )
+        borrowed = dict(config, kernelName=name)
         if is_compute_wmma_kernel_name(borrowed["kernelName"]):
             return borrowed
     ki = _flydsl_mxfp8_fallback_kernel(m, n, k, a_preshuffle=True)
@@ -2655,6 +2767,13 @@ def gemm_a8w8_blockscale_abpreshuffle_fake(
 
 
 @torch_compile_guard(gen_fake=gemm_a8w8_blockscale_abpreshuffle_fake)
+# (shuffle_mxfp8fp4_a packs adjacent row pairs: XQ has M rounded up to 2 rows.)
+@replayed_entry(
+    "gemm_a8w8_blockscale_abpreshuffle",
+    tokens=("x_scale", "XQ", "out"),
+    pads=(("XQ", 2),),
+    **GEMM_REPLAY,
+)
 def gemm_a8w8_blockscale_abpreshuffle(
     XQ: Tensor,
     WQ: Tensor,
@@ -2944,16 +3063,15 @@ def _reduce_mxfp8_partials(partials: Tensor, out: Tensor | None = None) -> Tenso
     """
     import flydsl.expr as fx
 
-    from .flydsl.kernels.gemm_a8w8_splitk_reduce_gfx1250 import (
-        compile_gemm_a8w8_splitk_reduce,
-    )
     from .flydsl.kernels.tensor_shim import _run_compiled, ptr_arg
+    from .flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import splitk_reduce_launcher
 
     splitk, M, N = partials.shape
     if out is None:
         out = torch.empty((M, N), dtype=partials.dtype, device=partials.device)
     _run_compiled(
-        compile_gemm_a8w8_splitk_reduce(split_k=splitk, out_dtype_str="bf16"),
+        # Through the AOT cache, as the FlyDSL GEMMs' own reduce is.
+        splitk_reduce_launcher.lazy(splitk, "bf16", "bf16"),
         ptr_arg(partials),
         ptr_arg(out),
         M * N,
@@ -3441,12 +3559,11 @@ def _get_mxfp8_bpreshuffle_config(
 
     A FlyDSL tuned row wins (exact M, else a padded M, the walk
     get_CKGEMM_config makes); an untuned shape uses the FlyDSL heuristic.
-    gfx950 rows are FlyDSL mxpsh / 8-wave kernels, or (kernelId "bmm") the
+    gfx950 rows are FlyDSL mxpsh, 8-wave, 4-wave or K-wave kernels, or (kernelId "bmm") the
     batched GEMM at B = 1; an untuned gfx950 shape runs the mxpsh heuristic
     tile.
     """
     tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_MXFP8_BPRESHUFFLE_FILE
-    warm_up_tuned_shape(tuned_file, N, K, w_scale_block=w_scale_block)
     gfx, cu_num = get_gfx(), get_cu_num()
     # A0 bring-up: reuse gfx1250 family tuned rows when strict has none.
     if base_gfx_arch(gfx) != gfx and gfx not in {
@@ -3507,6 +3624,9 @@ def gemm_a8w8_mxfp8_bpreshuffle_fake(
 
 
 @torch_compile_guard(gen_fake=gemm_a8w8_mxfp8_bpreshuffle_fake)
+@replayed_entry(
+    "gemm_a8w8_mxfp8_bpreshuffle", tokens=("XQ", "x_scale", "out"), **GEMM_REPLAY
+)
 def gemm_a8w8_mxfp8_bpreshuffle(
     XQ: Tensor,
     WQ: Tensor,
@@ -3536,6 +3656,13 @@ def gemm_a8w8_mxfp8_bpreshuffle(
     gfx = get_gfx()
     if a_scale_preshuffled and not is_gfx1250_family(gfx):
         raise ValueError("a_scale_preshuffled is supported only on gfx1250")
+    if out is not None and (tuple(out.shape) != (M, N) or out.device != XQ.device):
+        # every backend writes [M, N] through a raw address: a smaller or foreign
+        # buffer would take stores outside it
+        raise ValueError(
+            f"gemm_a8w8_mxfp8_bpreshuffle: out {tuple(out.shape)} on {out.device}, "
+            f"expected ({M}, {N}) on {XQ.device}"
+        )
     Y = torch.empty(M, N, dtype=dtype, device=XQ.device) if out is None else out
     if M == 0:
         return Y
