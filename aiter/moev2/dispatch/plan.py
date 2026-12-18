@@ -14,9 +14,9 @@ from .buf import Buf
 
 # Where a plan comes from: "tuned", the call's exact tuned row; "default", the
 # default ranking (no tuned row), or a path's only plan; "override", the ranking
-# while AITER_BYPASS_TUNE_CONFIG ignores a tuned row; "profile" and "online" are
-# reserved (nothing produces them yet).
-SOURCES = ("override", "tuned", "profile", "online", "default")
+# while AITER_BYPASS_TUNE_CONFIG ignores a tuned row; "online" is reserved (nothing
+# produces it yet).
+SOURCES = ("override", "tuned", "online", "default")
 
 
 @dataclass(frozen=True)
@@ -60,6 +60,8 @@ class MoePlan:
         for b in self.boundaries + sum(self.side_outputs, ()):
             if not isinstance(b, Buf):
                 raise TypeError(f"boundary {b!r} is not a Buf")
+            if not b.concrete:
+                raise ValueError(f"boundary {b} has an open field")
         if self.side_outputs and len(self.side_outputs) != len(self.boundaries):
             raise ValueError("side outputs are not one tuple per boundary")
 
