@@ -138,6 +138,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
 )
 from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
 from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight, shuffle_weight_a16w4
+from aiter.test_common import checkAllclose
 from aiter.utility import fp4_utils
 
 # Replica choices whose ret_merge rows regroup differ by rounding only: measured 3.5e-3 - 5.7e-3 relL2.
@@ -1572,7 +1573,7 @@ def _check_epoch_wrap_and_zero_rows(moe, bind, case, large_case, device):
     return int(total.item())
 
 
-def _routes_instance(args, rank, world, device):
+def _routes_instance(args, rank, world, device, *, extra_kw=None):
     """The instance with every route its layout supports, and two layers of weights."""
     net = _network(args, world)
     epr = net["experts"] // world
@@ -1602,6 +1603,7 @@ def _routes_instance(args, rank, world, device):
         routed=True,
         combine_wire=args.combine_wire,
         m31_full_a4w4=_m31_full_a4w4(args),
+        **(extra_kw or {}),
         **{k: v for k, v in net.items() if k != "logical_experts"},
     )
     if moe.small_m_mtpr != max(args.small_m_mtprs):
@@ -2559,451 +2561,305 @@ def _norm_instance(args, rank, world, device):
 
 def _ref_post_combine_norm(moe_out, residual, gain, eps, *, zero_centered: bool):
     """Independent FP32 RMSNorm / Add+RMSNorm reference."""
-    h = moe_out.float()
-    if residual is not None:
-        h = h + residual.float()
+    h = moe_out.float() + (residual.float() if residual is not None else 0.0)
     res_bf16 = h.to(torch.bfloat16) if residual is not None else None
     g = gain.float() + (1.0 if zero_centered else 0.0)
     inv_rms = torch.rsqrt(h.square().mean(dim=-1, keepdim=True) + float(eps))
-    y_bf16 = (h * inv_rms * g).to(torch.bfloat16)
-    return y_bf16, res_bf16
+    return (h * inv_rms * g).to(torch.bfloat16), res_bf16
 
 
 def _dequant_mxfp8(q_fp8, scale_u8):
-    """Dequantize 1x32 MXFP8 (E8M0 round-up scale) to FP32."""
-    rows, dim = q_fp8.shape
-    scale_f32 = (scale_u8.to(torch.int32) << 23).view(torch.float32)
-    return (q_fp8.float().view(rows, dim // 32, 32) * scale_f32[..., None]).view(
-        rows, dim
-    )
+    r, d = q_fp8.shape
+    sc = (scale_u8.to(torch.int32) << 23).view(torch.float32)
+    return (q_fp8.float().view(r, d // 32, 32) * sc[..., None]).view(r, d)
 
 
-def _run_post_combine_norm(args, rank, world, device):
-    """Post-combine RMSNorm / Add+RMSNorm (+ zero-centered, residual writeback, MXFP8 quant) across small_m and large_m."""
-    net = NETWORKS[args.network]
-    packed = _quantize_weights(
-        net["model_dim"],
-        net["inter_dim"],
-        net["experts"] // world,
-        rank,
-        args.seed,
-        device,
-    )
-    w1, w1_scale, w2, w2_scale = packed[:4]
-    ref_w = packed[4:]
-    mtpr = args.max_tok_per_rank
+def _pc_kw(g, eps, r=None, ro=None, f=None, s=None):
+    kw = {"post_combine_rms_weight": g, "post_combine_rms_eps": eps}
+    if r is not None:
+        kw["residual"], kw["residual_out"] = r, ro
+    if f is not None:
+        kw["out_fp8"], kw["out_scale"] = f, s
+    return kw
 
-    common_kw = dict(
-        rank=rank,
-        world_size=world,
-        quant=args.quant,
-        w1=w1,
-        w1_scale=w1_scale,
-        w2=w2,
-        w2_scale=w2_scale,
-        max_tok_per_rank=mtpr,
-        large_m_state_slots=args.large_m_state_slots,
-        routed=True,
-        device=device.index,
-        **net,
-    )
-    moe_plain = MegaMoEV2(**common_kw)
-    assert moe_plain._large_m is not None and moe_plain._small_m_runtimes
 
-    generator = torch.Generator(device=device).manual_seed(args.seed + 50 + rank)
-    x_all, w_all, ids_all = _make_inputs(
-        mtpr,
-        net["model_dim"],
-        net["experts"],
-        net["topk"],
-        rank,
-        args.seed,
-        device,
-        force_fanout_boundary=False,
-        inject_invalid_route=False,
-        force_padding_boundary=False,
-    )
-    res_all = (
-        0.5
-        * torch.randn(
-            (mtpr, net["model_dim"]),
-            dtype=torch.float32,
-            device=device,
-            generator=generator,
+def _grade_pc(
+    y, oy, rtol, dev, *, uy=None, ro=None, ur=None, ores=None, q=None, cols=False
+):
+    def _ok_close(a, b):
+        e = (
+            float(checkAllclose(a.float(), b.float(), 2e-2, 2e-2, 1e-2, printLog=False))
+            if a.numel()
+            else 0.0
         )
-    ).to(torch.bfloat16)
-    g_gen = torch.Generator(device="cpu").manual_seed(args.seed + 99)
-    gain_a = (
-        0.25 * torch.randn(net["model_dim"], dtype=torch.float32, generator=g_gen)
-    ).to(device=device, dtype=torch.bfloat16)
-    gain_b = (
-        1.0 + 0.25 * torch.randn(net["model_dim"], dtype=torch.float32, generator=g_gen)
-    ).to(device=device, dtype=torch.bfloat16)
+        m = _reduce_float(e, dev, dist.ReduceOp.MAX)
+        return m < 1e-2, m
+
+    rel_o = _rel_l2(y, oy)
+    ok = _all_ranks(torch.isfinite(y).all(), dev) and 0.0 <= rel_o < rtol
+    ok = ok and not _mismatched_rows(y, oy)
+    parts = [f"rel_o={rel_o:.5f}"]
+    if uy is not None:
+        yc, ye = _ok_close(y, uy)
+        ru, br = _rel_l2(y, uy), _mismatched_rows(y, uy, frac=0.05)
+        bc = _mismatched_cols(y, uy, frac=0.05) if cols else 0
+        ok = ok and yc and 0.0 <= ru < 1e-2 and not br and not bc
+        parts.append(f"rel_u={ru:.5f} err={ye:.4f} br={br} bc={bc}")
+    if ro is not None:
+        ok = ok and _all_ranks(torch.isfinite(ro).all(), dev)
+        if ur is not None:
+            rc, re_ = _ok_close(ro, ur)
+            ok = ok and rc and not _mismatched_rows(ro, ur, frac=0.05)
+            parts.append(f"r_err={re_:.4f}")
+        elif ores is not None:
+            rr = _rel_l2(ro, ores)
+            ok = ok and 0.0 <= rr < rtol and not _mismatched_rows(ro, ores)
+            parts.append(f"r_rel={rr:.5f}")
+    if q is not None:
+        qf, qs = q
+        if y.shape[0]:
+            rf, rs = per_1x32_mx_quant(y, quant_mode="fp8")
+            fe = torch.equal(qf.view(torch.uint8), rf.view(torch.uint8))
+            se, dq = torch.equal(qs, rs), _dequant_mxfp8(qf, qs)
+        else:
+            fe, se = True, True
+            dq = torch.empty((0, y.shape[1]), dtype=torch.float32, device=dev)
+        fa, sa, dr = _all_ranks(fe, dev), _all_ranks(se, dev), _rel_l2(dq, oy)
+        ok = ok and fa and sa and 0.0 <= dr < rtol
+        parts.append(f"fp8={fa} sc={sa} dq={dr:.5f}")
+    return ok, " ".join(parts)
+
+
+def _check_pc_graph(moe, x, w, ids, res, g0, g1, n, dev):
+    d = x.shape[1]
+    gx, gw, gi = x[:n].clone(), w[:n].clone(), ids[:n].clone()
+    gr, gro, gg = res[:n].clone(), torch.empty_like(res[:n]), g0.clone()
+    gf = torch.empty((n, d), dtype=torch.float8_e4m3fn, device=dev)
+    gs = torch.empty((n, d // 32), dtype=torch.uint8, device=dev)
+    kw = {"max_tokens": n, **_pc_kw(gg, 1e-5, gr, gro, gf, gs)}
+    _barrier()
+    moe.forward(gx, gw, gi, **kw)
+    _barrier()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=torch.cuda.Stream()):
+        gy_ref = moe.forward(gx, gw, gi, **kw)[0]
+    _barrier()
+    gx.copy_(torch.flip(x[:n], dims=[0]))
+    gr.copy_(torch.flip(res[:n], dims=[0]) * 0.75)
+    gg.copy_(g1)
+    g.replay()
+    _barrier()
+    got = (gy_ref.clone(), gro.clone(), gf.clone().view(torch.uint8), gs.clone())
+    ero, ef0, es0 = torch.empty_like(gr), torch.empty_like(gf), torch.empty_like(gs)
+    ekw = _pc_kw(gg, 1e-5, gr, ero, ef0, es0)
+    ey, ef, es = moe.forward(gx, gw, gi, max_tokens=n, **ekw)
+    _barrier()
+    pairs = zip(got, (ey, ero, ef.view(torch.uint8), es))
+    eq = [_all_ranks(torch.equal(a, b), dev) for a, b in pairs]
+    return all(eq), f"y={eq[0]} res={eq[1]} fp8={eq[2]} sc={eq[3]}"
+
+
+def _run_post_combine_norm(args, rank, world, dev):
+    """Post-combine RMSNorm / Add+RMSNorm (+ zero-centered, MXFP8) on small_m & large_m."""
+    net, mtpr = NETWORKS[args.network], args.max_tok_per_rank
+    d, epr = net["model_dim"], net["experts"] // world
+    pk = _quantize_weights(d, net["inter_dim"], epr, rank, args.seed, dev)
+    w1, w1s, w2, w2s, ref_w = *pk[:4], pk[4:]
+    base = {
+        "rank": rank,
+        "world_size": world,
+        "quant": args.quant,
+        "w1": w1,
+        "w1_scale": w1s,
+        "w2": w2,
+        "w2_scale": w2s,
+        "max_tok_per_rank": mtpr,
+        "routed": True,
+        "large_m_state_slots": args.large_m_state_slots,
+        "device": dev.index,
+        **net,
+    }
+    moe_p = MegaMoEV2(**base)
+    assert moe_p._large_m is not None and moe_p._small_m_runtimes
+
+    gen = torch.Generator(device=dev).manual_seed(args.seed + 50 + rank)
+    mk_kw = {
+        "force_fanout_boundary": False,
+        "inject_invalid_route": False,
+        "force_padding_boundary": False,
+    }
+    xa, wa, ia = _make_inputs(
+        mtpr, d, net["experts"], net["topk"], rank, args.seed, dev, **mk_kw
+    )
+    ra_all = (0.5 * torch.randn((mtpr, d), device=dev, generator=gen)).to(
+        torch.bfloat16
+    )
+    gg = torch.Generator(device="cpu").manual_seed(args.seed + 99)
+    ga = (0.25 * torch.randn(d, generator=gg)).to(device=dev, dtype=torch.bfloat16)
+    gb = (1.0 + 0.25 * torch.randn(d, generator=gg)).to(
+        device=dev, dtype=torch.bfloat16
+    )
+
+    def _tile(pat):
+        return (pat * ((world + len(pat) - 1) // len(pat)))[:world]
 
     cases = [
         ("sm16", [16] * world, ROUTE_SMALL_M, False),
         ("sm128", [128] * world, ROUTE_SMALL_M, False),
-        ("sm_uneven_m", [128, 0, 17, 64][:world], ROUTE_SMALL_M, True),
+        ("sm_uneven_m", _tile([128, 0, 4, 17]), ROUTE_SMALL_M, True),
         ("lg1024", [1024] * world, ROUTE_LARGE_M, False),
-        ("lg_uneven_m", [1024, 0, 513, 768][:world], ROUTE_LARGE_M, True),
+        ("lg_uneven_m", _tile([1024, 0, 513, 768]), ROUTE_LARGE_M, True),
     ]
-    plain_cache = {}
-    ref_cache = {}
-    for cname, tpr, expected_route, masked in cases:
-        max_tokens = max(tpr)
-        xi, wi, ii, real = _rank_case(tpr, rank, x_all, w_all, ids_all, net["experts"])
-        if masked and real:
-            ii[::2, -1] = -1
-            wi[::2, -1] = 0.0
-        assert moe_plain._route(xi.shape[0], max_tokens)[0] == expected_route
-        p_out = _routed(moe_plain, xi, wi, ii, max_tokens, expected_route)[
-            :real
-        ].clone()
+    plain = {}
+    for cn, tpr, er, msk in cases:
+        n, mt = tpr[rank], max(tpr)
+        xi, wi, ii = xa[:n].clone(), wa[:n].clone(), ia[:n].clone()
+        if msk and n:
+            ii[::2, -1], wi[::2, -1] = -1, 0.0
+        assert moe_p._route(n, mt)[0] == er
+        po = _routed(moe_p, xi, wi, ii, mt, er).clone()
         _barrier()
-        plain_cache[cname] = (xi, wi, ii, real, max_tokens, p_out)
-        ref_cache[cname] = _moe_reference(
-            moe_plain, xi[:real], wi[:real], ii[:real], ref_w
-        )
+        plain[cn] = (xi, wi, ii, n, mt, po, _moe_reference(moe_p, xi, wi, ii, ref_w))
 
-    failures = []
+    fails = []
 
-    def _record(ok, tag, msg):
+    def _rec(ok, tag, msg):
         if rank == 0:
             print(f"[POST_COMB] {tag} {msg} {'PASS' if ok else 'FAIL'}", flush=True)
         if not ok:
-            failures.append(tag)
+            fails.append(tag)
 
-    def _check_mode(
-        moe_fused,
-        *,
-        mode_name: str,
-        add_residual: bool,
-        zero_centered: bool,
-        quant_fp8: bool,
-        gain: torch.Tensor,
-        eps: float,
-    ):
-        for cname, tpr, expected_route, masked in cases:
-            xi, wi, ii, real, max_tokens, p_out = plain_cache[cname]
-            ref_moe = ref_cache[cname]
-            res_in = res_all[: xi.shape[0]].clone() if add_residual else None
-            res_orig = res_in.clone() if add_residual else None
+    def _chk(tag, ret, po, ref, ri, spec, ro=None, cols=False, n=None, extra=True):
+        g, eps, zc, qf8 = spec
+        y, q = (
+            (ret[0].clone(), (ret[1].clone(), ret[2].clone()))
+            if qf8
+            else (ret.clone(), None)
+        )
+        if n is not None:
+            y, q = y[:n], ((q[0][:n], q[1][:n]) if q else None)
+        uy, ur = _ref_post_combine_norm(po, ri, g, eps, zero_centered=zc)
+        oy, _ = _ref_post_combine_norm(ref, ri, g, eps, zero_centered=zc)
+        ok, msg = _grade_pc(y, oy, args.rtol, dev, uy=uy, ro=ro, ur=ur, q=q, cols=cols)
+        _rec(ok and extra, tag, msg)
 
-            res_modes = (
-                ("out_of_place", "in_place", "no_writeback")
-                if add_residual
-                else ("no_res",)
-            )
-            for rmode in res_modes:
-                if rmode == "out_of_place":
-                    r_arg = res_in
-                    r_out_arg = torch.empty_like(res_in)
-                elif rmode == "in_place":
-                    r_arg = res_in.clone()
-                    r_out_arg = r_arg
-                elif rmode == "no_writeback":
-                    r_arg = res_in
-                    r_out_arg = None
-                else:
-                    r_arg = None
-                    r_out_arg = None
-
-                kw = {
-                    "post_combine_rms_weight": gain,
-                    "post_combine_rms_eps": eps,
-                }
-                if add_residual:
-                    kw["residual"] = r_arg
-                    kw["residual_out"] = r_out_arg
-
-                assert moe_fused._route(xi.shape[0], max_tokens)[0] == expected_route
-                ret = moe_fused.forward(xi, wi, ii, max_tokens=max_tokens, **kw)
+    moe_f = None
+    full_spec = (ga, 1e-5, True, True)
+    modes = (
+        ("rmsnorm_only", False, (gb, 1e-5, False, False)),
+        ("add_rmsnorm", True, (gb, 1e-6, False, False)),
+        ("add_zc_fp8", True, full_spec),
+    )
+    for mn, ar, sp in modes:
+        g, eps, zc, qf8 = sp
+        mkw = {
+            "post_combine_rmsnorm": True,
+            "post_combine_add_residual": ar,
+            "post_combine_rms_zero_centered": zc,
+            "post_combine_quant_fp8": qf8,
+        }
+        mf = MegaMoEV2(**base, **mkw)
+        for cn, tpr, er, _ in cases:
+            xi, wi, ii, n, mt, po, ref = plain[cn]
+            r0 = ra_all[:n].clone() if ar else None
+            rms = ("out_of_place", "in_place", "no_writeback") if ar else ("no_res",)
+            for rm in rms:
+                ra = r0.clone() if ar else None
+                ro = (
+                    torch.empty_like(ra)
+                    if rm == "out_of_place"
+                    else (ra if rm == "in_place" else None)
+                )
+                assert mf._route(n, mt)[0] == er
+                ret = mf.forward(xi, wi, ii, max_tokens=mt, **_pc_kw(g, eps, ra, ro))
                 _barrier()
-                if quant_fp8:
-                    y, q_fp8, q_scale = ret
-                    y = y[:real].clone()
-                    q_fp8 = q_fp8[:real].clone()
-                    q_scale = q_scale[:real].clone()
-                else:
-                    y = ret[:real].clone()
-
-                # Independent FP32 norms on unfused BF16 output & on FP32 MoE oracle.
-                res_real = res_orig[:real] if add_residual else None
-                unfused_y, unfused_res = _ref_post_combine_norm(
-                    p_out, res_real, gain, eps, zero_centered=zero_centered
+                unm = rm == "in_place" or not ar or _all_ranks(torch.equal(ra, r0), dev)
+                cro = ro if rm in ("out_of_place", "in_place") else None
+                _chk(
+                    f"{mn}/{cn}/{rm}",
+                    ret,
+                    po,
+                    ref,
+                    r0,
+                    sp,
+                    cro,
+                    sum(tpr) >= 128,
+                    extra=unm,
                 )
-                oracle_y, _ = _ref_post_combine_norm(
-                    ref_moe, res_real, gain, eps, zero_centered=zero_centered
-                )
+        if mn == "add_zc_fp8":
+            moe_f = mf
+        else:
+            del mf
+            torch.cuda.empty_cache()
 
-                finite = _all_ranks(torch.isfinite(y).all(), device)
-                rel_unfused = _rel_l2(y, unfused_y)
-                rel_oracle = _rel_l2(y, oracle_y)
-                max_abs_unfused = _reduce_float(
-                    (
-                        float((y.float() - unfused_y.float()).abs().max().item())
-                        if real
-                        else 0.0
-                    ),
-                    device,
-                    dist.ReduceOp.MAX,
-                )
-                bad_rows = _mismatched_rows(y, unfused_y)
-                bad_cols = _mismatched_cols(y, unfused_y) if sum(tpr) >= 128 else 0
-                ok = (
-                    finite
-                    and 0.0 <= rel_unfused < 1e-2
-                    and 0.0 <= rel_oracle < args.rtol
-                    and not bad_rows
-                    and not bad_cols
-                )
-                extra = ""
-                if rmode in ("out_of_place", "in_place"):
-                    res_chk = r_out_arg[:real]
-                    res_rel = _rel_l2(res_chk, unfused_res)
-                    res_bad = _mismatched_rows(res_chk, unfused_res)
-                    ok = ok and 0.0 <= res_rel < 1e-2 and not res_bad
-                    extra += f" res_rel={res_rel:.6f}"
-                    if rmode == "out_of_place":
-                        unmodified = _all_ranks(torch.equal(r_arg, res_orig), device)
-                        ok = ok and unmodified
-                elif rmode == "no_writeback":
-                    unmodified = _all_ranks(torch.equal(r_arg, res_orig), device)
-                    ok = ok and unmodified
-
-                if quant_fp8:
-                    if real:
-                        ref_fp8, ref_scale = per_1x32_mx_quant(y, quant_mode="fp8")
-                        s_match = torch.equal(q_scale, ref_scale)
-                        f_match = torch.equal(
-                            q_fp8.view(torch.uint8), ref_fp8.view(torch.uint8)
-                        )
-                        dq = _dequant_mxfp8(q_fp8, q_scale)
-                    else:
-                        s_match = True
-                        f_match = True
-                        dq = torch.empty(
-                            (0, net["model_dim"]), dtype=torch.float32, device=device
-                        )
-                    scale_eq = _all_ranks(s_match, device)
-                    fp8_eq = _all_ranks(f_match, device)
-                    dq_rel = _rel_l2(dq, oracle_y)
-                    ok = ok and scale_eq and fp8_eq and 0.0 <= dq_rel < args.rtol
-                    extra += f" fp8_exact={fp8_eq} scale_exact={scale_eq} dq_rel={dq_rel:.6f}"
-
-                _record(
-                    ok,
-                    f"{mode_name}/{cname}/{rmode}",
-                    f"rel_unfused={rel_unfused:.6f} max_abs={max_abs_unfused:.4f} "
-                    f"rel_oracle={rel_oracle:.6f} bad_rows={bad_rows}{extra}",
-                )
-
-    # 1) rmsnorm only
-    moe_rms = MegaMoEV2(**common_kw, post_combine_rmsnorm=True)
-    _check_mode(
-        moe_rms,
-        mode_name="rmsnorm_only",
-        add_residual=False,
-        zero_centered=False,
-        quant_fp8=False,
-        gain=gain_b,
-        eps=1e-5,
+    # slice_output=False (small_m) and forward_prequant (large_m).
+    xi, wi, ii, n, mt, po, ref = plain["sm16"]
+    rs, cap = ra_all[:n].clone(), moe_f._route(n, mt)[1]
+    ret = moe_f.forward(
+        xi, wi, ii, max_tokens=mt, slice_output=False, **_pc_kw(ga, 1e-5, rs)
     )
-    del moe_rms
-    torch.cuda.empty_cache()
+    _barrier()
+    sh_ok = [tuple(t.shape) for t in ret] == [(cap, d), (cap, d), (cap, d // 32)]
+    _chk("slice_output_false/sm16", ret, po, ref, rs, full_spec, n=n, extra=sh_ok)
 
-    # 2) add_rmsnorm (regular gain, no quant)
-    moe_add = MegaMoEV2(
-        **common_kw, post_combine_rmsnorm=True, post_combine_add_residual=True
+    xi, wi, ii, n, mt, po, ref = plain["lg1024"]
+    xq, xs = moe_f._large_m.quantize(xi)
+    rl, rlo = ra_all[:n].clone(), torch.empty_like(ra_all[:n])
+    ret = moe_f.forward_prequant(
+        xq, xs, wi, ii, max_tokens=mt, **_pc_kw(ga, 1e-5, rl, rlo)
     )
-    _check_mode(
-        moe_add,
-        mode_name="add_rmsnorm",
-        add_residual=True,
-        zero_centered=False,
-        quant_fp8=False,
-        gain=gain_b,
-        eps=1e-6,
-    )
-    del moe_add
-    torch.cuda.empty_cache()
+    _barrier()
+    _chk("forward_prequant/lg1024", ret, po, ref, rl, full_spec, rlo, cols=True)
 
-    # 3) add_rmsnorm + zero_centered + quant_fp8 (+ mutated CUDAGraph capture & replay!)
-    moe_full = MegaMoEV2(
-        **common_kw,
-        post_combine_rmsnorm=True,
-        post_combine_add_residual=True,
-        post_combine_rms_zero_centered=True,
-        post_combine_quant_fp8=True,
-    )
-    _check_mode(
-        moe_full,
-        mode_name="add_zc_fp8",
-        add_residual=True,
-        zero_centered=True,
-        quant_fp8=True,
-        gain=gain_a,
-        eps=1e-5,
-    )
-
-    # Shared expert + post-combine add_rmsnorm (+ zero_centered + quant_fp8) on small_m and large_m.
+    # Uneven shared_in: empty (0), tok_done (4), fused (16), ksplit=0 (128); uneven large_m.
     if _shared_in_applies(args):
-        shared_in_fn = _shared_in_expert(device, args.seed + 5)
+        sh_fn = _shared_in_expert(dev, args.seed + 5)
+        sh_cases = (
+            ("sm_uneven", _tile([128, 0, 4, 16]), ROUTE_SMALL_M),
+            ("lg_uneven", _tile([1024, 0, 513, 768]), ROUTE_LARGE_M),
+        )
         with _env("AITER_FLYDSL_AOT_WARM_UP", "0"):
-            for cname in ("sm16", "lg1024"):
-                xi, wi, ii, real, max_tokens, p_out = plain_cache[cname]
-                expected_route = ROUTE_SMALL_M if cname == "sm16" else ROUTE_LARGE_M
-                s_ref, s_in = shared_in_fn(xi), shared_in_fn(xi)
-                s_dense = s_ref.dense()[:real]
-                res_in = res_all[: xi.shape[0]].clone()
-                res_out = torch.empty_like(res_in)
-                assert moe_full._route(xi.shape[0], max_tokens)[0] == expected_route
-                y, q_fp8, q_scale = moe_full.forward(
-                    xi,
-                    wi,
-                    ii,
-                    max_tokens=max_tokens,
-                    shared_in=s_in,
-                    post_combine_rms_weight=gain_a,
-                    post_combine_rms_eps=1e-5,
-                    residual=res_in,
-                    residual_out=res_out,
+            for sn, tpr, er in sh_cases:
+                n, mt = tpr[rank], max(tpr)
+                xi, wi, ii = xa[:n].clone(), wa[:n].clone(), ia[:n].clone()
+                po = _routed(moe_p, xi, wi, ii, mt, er).clone()
+                _barrier()
+                ref = _moe_reference(moe_p, xi, wi, ii, ref_w)
+                sr, si = sh_fn(xi), sh_fn(xi)
+                sd = (
+                    sr.dense()
+                    if n
+                    else torch.empty((0, d), dtype=torch.bfloat16, device=dev)
+                )
+                ri, ro = ra_all[:n].clone(), torch.empty_like(ra_all[:n])
+                ret = moe_f.forward(
+                    xi, wi, ii, max_tokens=mt, shared_in=si, **_pc_kw(ga, 1e-5, ri, ro)
                 )
                 _barrier()
-                y = y[:real]
-                res_out = res_out[:real]
-                q_fp8 = q_fp8[:real]
-                q_scale = q_scale[:real]
-                unfused_y, unfused_res = _ref_post_combine_norm(
-                    p_out.float() + s_dense.float(),
-                    res_in[:real],
-                    gain_a,
-                    1e-5,
-                    zero_centered=True,
-                )
-                rel_unfused = _rel_l2(y, unfused_y)
-                res_rel = _rel_l2(res_out, unfused_res)
-                ref_fp8, ref_scale = per_1x32_mx_quant(y, quant_mode="fp8")
-                scale_eq = _all_ranks(torch.equal(q_scale, ref_scale), device)
-                fp8_eq = _all_ranks(
-                    torch.equal(q_fp8.view(torch.uint8), ref_fp8.view(torch.uint8)),
-                    device,
-                )
-                bad_rows = _mismatched_rows(y, unfused_y)
-                ok = (
-                    0.0 <= rel_unfused < 1e-2
-                    and 0.0 <= res_rel < 1e-2
-                    and not bad_rows
-                    and scale_eq
-                    and fp8_eq
-                )
-                _record(
-                    ok,
-                    f"shared_in/{cname}",
-                    f"rel_unfused={rel_unfused:.6f} res_rel={res_rel:.6f} "
-                    f"fp8_exact={fp8_eq} scale_exact={scale_eq} bad_rows={bad_rows} "
-                    f"used_dense={s_in.used_dense}",
+                _chk(
+                    f"shared_in/{sn}",
+                    ret,
+                    po.float() + sd.float(),
+                    ref.float() + sd.float(),
+                    ri,
+                    full_spec,
+                    ro,
+                    cols=True,
                 )
 
-    # Mutated CUDAGraph capture & replay across small_m (128) and large_m (1024).
-    for gname, gn, expected_route in (
+    for gn, n, er in (
         ("graph_sm128", 128, ROUTE_SMALL_M),
         ("graph_lg1024", 1024, ROUTE_LARGE_M),
     ):
-        gx = x_all[:gn].clone()
-        gw = w_all[:gn].clone()
-        gi = ids_all[:gn].clone()
-        gres = res_all[:gn].clone()
-        gres_out = torch.empty_like(gres)
-        gfp8 = torch.empty(
-            (gn, net["model_dim"]), dtype=torch.float8_e4m3fn, device=device
-        )
-        gscale = torch.empty(
-            (gn, net["model_dim"] // 32), dtype=torch.uint8, device=device
-        )
-        ggain = gain_a.clone()
+        assert moe_f._route(n, n)[0] == er
+        ok, msg = _check_pc_graph(moe_f, xa, wa, ia, ra_all, ga, gb, n, dev)
+        _rec(ok, f"cudagraph/{gn}", msg)
 
-        def _capture_call(
-            moe_arg=moe_full,
-            gx=gx,
-            gw=gw,
-            gi=gi,
-            gn=gn,
-            ggain=ggain,
-            gres=gres,
-            gres_out=gres_out,
-            gfp8=gfp8,
-            gscale=gscale,
-        ):
-            y, _, _ = moe_arg.forward(
-                gx,
-                gw,
-                gi,
-                max_tokens=gn,
-                post_combine_rms_weight=ggain,
-                post_combine_rms_eps=1e-5,
-                residual=gres,
-                residual_out=gres_out,
-                out_fp8=gfp8,
-                out_scale=gscale,
-            )
-            return y
-
-        assert moe_full._route(gn, gn)[0] == expected_route
-        _barrier()
-        _capture_call()
-        _barrier()
-        graph = torch.cuda.CUDAGraph()
-        cap_stream = torch.cuda.Stream()
-        captured = {}
-        with torch.cuda.graph(graph, stream=cap_stream):
-            captured["y"] = _capture_call()
-        _barrier()
-
-        # Mutate ALL inputs in-place and replay!
-        gx.copy_(torch.flip(x_all[:gn], dims=[0]))
-        gres.copy_(torch.flip(res_all[:gn], dims=[0]) * 0.75)
-        ggain.copy_(gain_b)
-        graph.replay()
-        torch.cuda.synchronize()
-        _barrier()
-        gy = captured["y"].clone()
-        gro = gres_out.clone()
-        gqf = gfp8.clone()
-        gqs = gscale.clone()
-
-        ero = torch.empty_like(gres)
-        ey, eqf, eqs = moe_full.forward(
-            gx,
-            gw,
-            gi,
-            max_tokens=gn,
-            post_combine_rms_weight=ggain,
-            post_combine_rms_eps=1e-5,
-            residual=gres,
-            residual_out=ero,
-            out_fp8=torch.empty_like(gfp8),
-            out_scale=torch.empty_like(gscale),
-        )
-        _barrier()
-        y_eq = _all_ranks(torch.equal(gy, ey), device)
-        r_eq = _all_ranks(torch.equal(gro, ero), device)
-        f_eq = _all_ranks(
-            torch.equal(gqf.view(torch.uint8), eqf.view(torch.uint8)), device
-        )
-        s_eq = _all_ranks(torch.equal(gqs, eqs), device)
-        _record(
-            y_eq and r_eq and f_eq and s_eq,
-            f"cudagraph/{gname}",
-            f"y_eq={y_eq} res_out_eq={r_eq} fp8_eq={f_eq} scale_eq={s_eq}",
-        )
-
-    del moe_full
-    del moe_plain
+    del moe_f, moe_p
     torch.cuda.empty_cache()
     _barrier()
-    if failures:
-        raise AssertionError("FAILED: " + ", ".join(failures))
+    if fails:
+        raise AssertionError("FAILED: " + ", ".join(fails))
     if rank == 0:
         print("[RESULT] ALL PASS", flush=True)
 
@@ -3354,6 +3210,63 @@ def _norm_ci_instance(args, rank, world, device):
     )
 
 
+def _ci_v41_flash_post_combine(ctx, args):
+    """V4.1-Flash A4W4 fused post-combine Add+RMSNorm (zero-centered) + 1x32 MXFP8."""
+    moe, rank, dev, dim = ctx.moe, ctx.rank, ctx.device, ctx.net["model_dim"]
+    gg = torch.Generator(device="cpu").manual_seed(args.seed + 31)
+    gain = (0.25 * torch.randn(dim, generator=gg)).to(device=dev, dtype=torch.bfloat16)
+    rg = torch.Generator(device=dev).manual_seed(args.seed + 41 + rank)
+    ci_cases = (
+        (
+            ROUTE_SMALL_M,
+            CI_SMALL_ROWS,
+            ROUTE_SMALL_M,
+            args.seed + 3,
+            False,
+            True,
+            False,
+        ),
+        (
+            ROUTE_LARGE_M,
+            CI_LARGE_ROWS,
+            ROUTE_LARGE_M,
+            args.seed + 4,
+            False,
+            False,
+            True,
+        ),
+        (
+            f"{ROUTE_SMALL_M} hot",
+            CI_HOT_ROWS,
+            ROUTE_SMALL_M,
+            args.seed + 8,
+            True,
+            False,
+            False,
+        ),
+    )
+    for label, rows, route, seed, hot, inv, ip in ci_cases:
+        x, w, ids = _ci_inputs(ctx, rows, seed, hot=hot, invalid=inv)
+        res = (0.5 * torch.randn(x.shape, device=dev, generator=rg)).to(torch.bfloat16)
+        ra = res.clone()
+        ro = ra if ip else torch.empty_like(res)
+        assert moe._route(x.shape[0], max(rows))[0] == route
+        y, qf, qs = moe.forward(
+            x, w, ids, max_tokens=max(rows), **_pc_kw(gain, 1e-5, ra, ro)
+        )
+        y, qf, qs = y.clone(), qf.clone(), qs.clone()
+        _barrier()
+        ref = _moe_reference(moe, x, w, ids, ctx.refw[0])
+        oy, ores = _ref_post_combine_norm(ref, res, gain, 1e-5, zero_centered=True)
+        ok, msg = _grade_pc(y, oy, args.rtol, dev, ro=ro, ores=ores, q=(qf, qs))
+        if not ip:
+            ok = ok and _all_ranks(torch.equal(ra, res), dev)
+        if hot:
+            fp8_p = _fp8_peers(moe, dev)
+            ok, msg = ok and fp8_p > 0, f"{msg} fp8_peers={fp8_p}"
+        _ci_report(ctx, ok, f"{label} post_combine rows={list(rows)} {msg}")
+
+
 def _run_ci(args, rank, world, device):
     if world != 8:
         raise ValueError(f"--suite ci runs on 8 ranks, got {world}")
@@ -3361,7 +3274,7 @@ def _run_ci(args, rank, world, device):
     for network, quant, mtpr, wire, check in (
         ("v4_pro", "a8w4", 8192, "auto", _ci_v4_pro),
         ("v41_flash", "a8w4", 8192, "auto", _ci_v41_flash),
-        ("v41_flash", "a4w4", 8192, "auto", _ci_v41_flash),
+        ("v41_flash", "a4w4", 8192, "auto", _ci_v41_flash_post_combine),
         ("v41_flash_draft", "a8w4", 1024, "auto", _ci_draft),
         # The draft's large-input route is opt-in: combine_wire="fp8".
         ("v41_flash_draft", "a4w4", 8192, "fp8", _ci_draft),
@@ -3386,8 +3299,21 @@ def _run_ci(args, rank, world, device):
                 "graph_bs": max(CI_SMALL_ROWS),
             }
         )
-        build = _norm_ci_instance if check is _ci_muse_spark else _routes_instance
-        ctx = build(iargs, rank, world, device)
+        pc_kw = (
+            {
+                "post_combine_rmsnorm": True,
+                "post_combine_add_residual": True,
+                "post_combine_rms_zero_centered": True,
+                "post_combine_quant_fp8": True,
+            }
+            if check is _ci_v41_flash_post_combine
+            else None
+        )
+        ctx = (
+            _norm_ci_instance(iargs, rank, world, device)
+            if check is _ci_muse_spark
+            else _routes_instance(iargs, rank, world, device, extra_kw=pc_kw)
+        )
         ctx.label = f"{network}/{quant}/mtpr{mtpr}" + (
             "" if wire == "auto" else f"/{wire}"
         )

@@ -53,7 +53,6 @@ from .combine_norm import (
     add_residual_and_sq,
     inv_rms_from_total_sq,
     store_normed_chunk,
-    wave_inv_rms,
     wave_uniform_row_addr,
 )
 from .dispatch import _increment_i32, _wave_inclusive_scan_i32, _wave_reduce_max_i32
@@ -118,8 +117,10 @@ from .v41_shared_expert import (
 from .weights import (
     check_bindable,
     check_forward_inputs,
-    check_post_combine_norm_inputs,
     contiguous_weights,
+    resolve_post_combine_norm,
+    shared_read_tensors,
+    validate_post_combine_flags,
     weight_spec,
 )
 
@@ -3450,10 +3451,6 @@ def large_m_kernel_specs(
     if k2.route_i8:
         c_spec += (("route_i8", True),)
     c_split = int(k2.comb_split)
-    if post_combine_norm and not post_combine_quant_fp8 and c_split == 1:
-        c_n_i32 = int(model_dim) // 4
-        if c_n_i32 % 128 == 0 and any((c_n_i32 // 128) % u == 0 for u in (5, 4, 2)):
-            c_split = 2
     if c_split > 1:
         c_spec += (("split", c_split),)
     if post_norm:
@@ -3868,8 +3865,11 @@ def compile_mega_moe_stage1(
     C_OUT_BYTES = int(_c["combine_token_bytes"])
     if int(_c["model_dim"]) != model_dim or model_dim % 256:
         raise ValueError("fused Combine model_dim must match Stage1 and tile by 256")
-    # One i32 (4 FP8 values) per lane step.
-    C_N_I32 = model_dim // 4
+    # One i32 (4 FP8 values, 2 BF16 words) per lane step; C_VEC_WORDS parameterizes the
+    # post-combine norm chunk width (2 for FP8/i8 wire, 4 for 8-elem/lane wire codecs).
+    C_VEC_WORDS = 2
+    C_ELEMS_PER_LANE = C_VEC_WORDS * 2
+    C_N_I32 = model_dim // C_ELEMS_PER_LANE
     C_LOAD_CACHE = 19
     C_STORE_CACHE = 2
     # Reduce unroll: 4 i32 sub-steps per lane step when the row tiles by 256 i32.
@@ -6104,6 +6104,52 @@ def compile_mega_moe_stage1(
                 valid = first
             return rsrcs, srsrcs, valid, out_rsrc
 
+        def _c_norm_accum(tok):
+            c_rsrcs, c_srsrcs, c_valid, c_out_rsrc = _c_load_token_setup(tok)
+            has_res_out = c_res_out != fx.Int64(0)
+            res_in_row = wave_uniform_row_addr(c_res_in, tok, C_OUT_BYTES) if const_expr(C_COMBINE_ADD_RESIDUAL) else fx.Int64(0)
+            res_out_row = wave_uniform_row_addr(c_res_out, tok, C_OUT_BYTES) if const_expr(C_COMBINE_ADD_RESIDUAL) else fx.Int64(0)
+            h_vecs, sq_sum = [], fx.Float32(0.0)
+            # Cap sub-step batch under C_SPLIT > 1 so live loads + FP32 h_pack stay within VGPR budget.
+            norm_u = min(C_U, 2) if C_SPLIT > 1 else C_U
+            for step_base in range_constexpr(0, C_SPAN, 64 * norm_u):
+                batch_u = min(norm_u, (C_SPAN - step_base) // 64)
+                res_ws = (
+                    [load_at(AddrBuffer(res_in_row), (c_col0 + c_lane + fx.Int32(step_base + u * 64)) * fx.Int32(C_VEC_WORDS),
+                             fx.Int32, C_VEC_WORDS, cache_modifier=0) for u in range_constexpr(batch_u)]
+                    if const_expr(C_COMBINE_ADD_RESIDUAL) else [None] * batch_u
+                )
+                accs = _c_accum_vals(c_col0 + c_lane + fx.Int32(step_base), batch_u, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid)
+                for u in range_constexpr(batch_u):
+                    col_i32 = (c_col0 + c_lane + fx.Int32(step_base + u * 64)) * fx.Int32(C_VEC_WORDS)
+                    h_u, sq_sum = add_residual_and_sq(
+                        accs[u], col_i32, sq_sum, res_in_row, res_out_row, has_res_out,
+                        vec_words=C_VEC_WORDS, add_residual=C_COMBINE_ADD_RESIDUAL, res_words=res_ws[u],
+                    )
+                    h_vecs.append(h_u)
+            return h_vecs, fx.Float32(fx.coop.warp_sum(fx.Float32(sq_sum)))
+
+        def _c_norm_store(tok, h_vecs, inv_rms):
+            c_gain_u = fx.Int64(comm_ops.wave_uniform_i64(c_norm_gain))
+            out_row = wave_uniform_row_addr(c_comb_out, tok, C_OUT_BYTES)
+            out_fp8_row = wave_uniform_row_addr(c_out_fp8, tok, model_dim) if const_expr(C_COMBINE_QUANT_FP8) else fx.Int64(0)
+            out_scale_row = wave_uniform_row_addr(c_out_scale, tok, model_dim // 32) if const_expr(C_COMBINE_QUANT_FP8) else fx.Int64(0)
+            for step_idx in range_constexpr(0, len(h_vecs), C_U):
+                batch_n = min(C_U, len(h_vecs) - step_idx)
+                gains = [
+                    load_at(AddrBuffer(c_gain_u), (c_col0 + c_lane + fx.Int32((step_idx + u) * 64)) * fx.Int32(C_VEC_WORDS),
+                            fx.Int32, C_VEC_WORDS, cache_modifier=0)
+                    for u in range_constexpr(batch_n)
+                ]
+                for u in range_constexpr(batch_n):
+                    idx = step_idx + u
+                    col_i32 = (c_col0 + c_lane + fx.Int32(idx * 64)) * fx.Int32(C_VEC_WORDS)
+                    store_normed_chunk(
+                        h_vecs[idx], inv_rms, col_i32, c_lane, c_gain_u, out_row, out_fp8_row, out_scale_row,
+                        vec_words=C_VEC_WORDS, zero_centered=C_COMBINE_ZERO_CENTERED,
+                        quant_fp8=C_COMBINE_QUANT_FP8, out_store_cm=C_STORE_CACHE, gain_words=gains[u],
+                    )
+
         c_active = fx.Int32(1) == fx.Int32(1)
         while c_active:
             fx.barrier()
@@ -6115,96 +6161,42 @@ def compile_mega_moe_stage1(
             c_tok = c_claim_b * fx.Int32(NUM_WAVES) + c_wave
             if const_expr(C_SPLIT > 1):
                 c_tok = c_claim_b * fx.Int32(C_TOK_PER_BLOCK) + c_wave // fx.Int32(C_SPLIT)
-            if const_expr(C_COMBINE_NORM and C_SPLIT > 1):
+            if const_expr(C_COMBINE_NORM):
                 steps_per_wave = C_SPAN // 64
-                if c_claim_b < c_blocks:
-                    h_pack = Vec.filled(steps_per_wave * 2, 0, fx.Int32)
-                    my_sq = fx.Float32(0.0)
-                    if c_tok < c_cur_tok:
-                        c_rsrcs, c_srsrcs, c_valid, c_out_rsrc = _c_load_token_setup(c_tok)
-                        has_res_out = c_res_out != fx.Int64(0)
-                        res_in_row = (
-                            wave_uniform_row_addr(c_res_in, c_tok, C_OUT_BYTES)
-                            if const_expr(C_COMBINE_ADD_RESIDUAL)
-                            else fx.Int64(0)
-                        )
-                        res_out_row = (
-                            wave_uniform_row_addr(c_res_out, c_tok, C_OUT_BYTES)
-                            if const_expr(C_COMBINE_ADD_RESIDUAL)
-                            else fx.Int64(0)
-                        )
-                        h_words = []
-                        sq_sum = fx.Float32(0.0)
-                        for step_base in range_constexpr(0, C_MAIN_END, 64 * C_U):
-                            accs = _c_accum_vals(
-                                c_col0 + c_lane + fx.Int32(step_base),
-                                C_U,
-                                c_lane,
-                                c_rsrcs,
-                                c_srsrcs,
-                                c_out_rsrc,
-                                c_valid,
+                if const_expr(C_SPLIT > 1):
+                    if c_claim_b < c_blocks:
+                        h_pack = Vec.filled(steps_per_wave * C_ELEMS_PER_LANE, 0.0, fx.Float32)
+                        my_sq = fx.Float32(0.0)
+                        if c_tok < c_cur_tok:
+                            h_vecs, my_sq = _c_norm_accum(c_tok)
+                            h_pack = Vec.from_elements(
+                                [fx.Float32(h_vecs[s][e]) for s in range_constexpr(steps_per_wave)
+                                 for e in range_constexpr(C_ELEMS_PER_LANE)],
+                                fx.Float32,
                             )
-                            for u in range_constexpr(C_U):
-                                col_i32 = (c_col0 + c_lane + fx.Int32(step_base + u * 64)) * fx.Int32(2)
-                                h_i32, sq_sum = add_residual_and_sq(
-                                    accs[u],
-                                    col_i32,
-                                    sq_sum,
-                                    res_in_row,
-                                    res_out_row,
-                                    has_res_out,
-                                    vec_words=2,
-                                    add_residual=C_COMBINE_ADD_RESIDUAL,
+                            if c_lane == fx.Int32(0):
+                                fx.ptr_store(my_sq, c_lds_sq + c_wave)
+                        fx.barrier()
+                        if c_tok < c_cur_tok:
+                            if const_expr(C_SPLIT == 2):
+                                total_sq = my_sq + fx.Float32(fx.ptr_load(c_lds_sq + (c_wave ^ fx.Int32(1))))
+                            else:
+                                group_base = (c_wave // fx.Int32(C_SPLIT)) * fx.Int32(C_SPLIT)
+                                total_sq = fx.Float32(0.0)
+                                for s in range_constexpr(C_SPLIT):
+                                    total_sq = total_sq + fx.Float32(fx.ptr_load(c_lds_sq + group_base + fx.Int32(s)))
+                            h_unpacked = [
+                                Vec.from_elements(
+                                    [fx.Float32(h_pack[s * C_ELEMS_PER_LANE + e])
+                                     for e in range_constexpr(C_ELEMS_PER_LANE)],
+                                    fx.Float32,
                                 )
-                                h_words.append(fx.Int32(h_i32[0]))
-                                h_words.append(fx.Int32(h_i32[1]))
-                        h_pack = Vec.from_elements(h_words, fx.Int32)
-                        my_sq = fx.Float32(fx.coop.warp_sum(fx.Float32(sq_sum)))
-                        if c_lane == fx.Int32(0):
-                            fx.ptr_store(my_sq, c_lds_sq + c_wave)
-                    fx.barrier()
-                    if c_tok < c_cur_tok:
-                        if const_expr(C_SPLIT == 2):
-                            total_sq = my_sq + fx.Float32(fx.ptr_load(c_lds_sq + (c_wave ^ fx.Int32(1))))
-                        else:
-                            group_base = (c_wave // fx.Int32(C_SPLIT)) * fx.Int32(C_SPLIT)
-                            total_sq = fx.Float32(0.0)
-                            for s in range_constexpr(C_SPLIT):
-                                total_sq = total_sq + fx.Float32(fx.ptr_load(c_lds_sq + group_base + fx.Int32(s)))
-                        inv_rms = inv_rms_from_total_sq(total_sq, model_dim, c_norm_eps)
-                        c_gain_u = fx.Int64(comm_ops.wave_uniform_i64(c_norm_gain))
-                        out_row = wave_uniform_row_addr(c_comb_out, c_tok, C_OUT_BYTES)
-                        out_fp8_row = (
-                            wave_uniform_row_addr(c_out_fp8, c_tok, model_dim)
-                            if const_expr(C_COMBINE_QUANT_FP8)
-                            else fx.Int64(0)
-                        )
-                        out_scale_row = (
-                            wave_uniform_row_addr(c_out_scale, c_tok, model_dim // 32)
-                            if const_expr(C_COMBINE_QUANT_FP8)
-                            else fx.Int64(0)
-                        )
-                        for idx in range_constexpr(steps_per_wave):
-                            col_i32 = (c_col0 + c_lane + fx.Int32(idx * 64)) * fx.Int32(2)
-                            h_slot = Vec.from_elements(
-                                [fx.Int32(h_pack[idx * 2]), fx.Int32(h_pack[idx * 2 + 1])],
-                                fx.Int32,
-                            )
-                            store_normed_chunk(
-                                h_slot,
-                                inv_rms,
-                                col_i32,
-                                c_lane,
-                                c_gain_u,
-                                out_row,
-                                out_fp8_row,
-                                out_scale_row,
-                                vec_words=2,
-                                zero_centered=C_COMBINE_ZERO_CENTERED,
-                                quant_fp8=C_COMBINE_QUANT_FP8,
-                                out_store_cm=C_STORE_CACHE,
-                            )
+                                for s in range_constexpr(steps_per_wave)
+                            ]
+                            _c_norm_store(c_tok, h_unpacked, inv_rms_from_total_sq(total_sq, model_dim, c_norm_eps))
+                elif (c_claim_b < c_blocks) & (c_tok < c_cur_tok):
+                    h_vecs, my_sq = _c_norm_accum(c_tok)
+                    _c_norm_store(c_tok, h_vecs, inv_rms_from_total_sq(my_sq, model_dim, c_norm_eps))
             elif (c_claim_b < c_blocks) & (c_tok < c_cur_tok):
                 c_rsrcs, c_srsrcs, c_valid, c_out_rsrc = _c_load_token_setup(c_tok)
                 c_coefs = None
@@ -6214,113 +6206,7 @@ def compile_mega_moe_stage1(
                     c_coefs = _c_norm_coefs(
                         c_tok, c_lane, c_rsrcs, c_srsrcs, c_valid, c_gain_rsrc, addr_in_wts, c_norm_eps
                     )
-                if const_expr(C_COMBINE_NORM):
-                    has_res_out = c_res_out != fx.Int64(0)
-                    c_gain_u = fx.Int64(comm_ops.wave_uniform_i64(c_norm_gain))
-                    out_row = wave_uniform_row_addr(c_comb_out, c_tok, C_OUT_BYTES)
-                    res_in_row = (
-                        wave_uniform_row_addr(c_res_in, c_tok, C_OUT_BYTES)
-                        if const_expr(C_COMBINE_ADD_RESIDUAL)
-                        else fx.Int64(0)
-                    )
-                    res_out_row = (
-                        wave_uniform_row_addr(c_res_out, c_tok, C_OUT_BYTES)
-                        if const_expr(C_COMBINE_ADD_RESIDUAL)
-                        else fx.Int64(0)
-                    )
-                    out_fp8_row = (
-                        wave_uniform_row_addr(c_out_fp8, c_tok, model_dim)
-                        if const_expr(C_COMBINE_QUANT_FP8)
-                        else fx.Int64(0)
-                    )
-                    out_scale_row = (
-                        wave_uniform_row_addr(c_out_scale, c_tok, model_dim // 32)
-                        if const_expr(C_COMBINE_QUANT_FP8)
-                        else fx.Int64(0)
-                    )
-                    h_vecs = []
-                    sq_sum = fx.Float32(0.0)
-                    for step_base in range_constexpr(0, C_MAIN_END, 64 * C_U):
-                        res_ws = (
-                            [
-                                load_at(
-                                    AddrBuffer(res_in_row),
-                                    (c_lane + fx.Int32(step_base + u * 64)) * fx.Int32(2),
-                                    fx.Int32,
-                                    2,
-                                    cache_modifier=0,
-                                )
-                                for u in range_constexpr(C_U)
-                            ]
-                            if const_expr(C_COMBINE_ADD_RESIDUAL)
-                            else [None] * C_U
-                        )
-                        accs = _c_accum_vals(
-                            c_lane + fx.Int32(step_base), C_U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid
-                        )
-                        for u in range_constexpr(C_U):
-                            col_i32 = (c_lane + fx.Int32(step_base + u * 64)) * fx.Int32(2)
-                            h_u, sq_sum = add_residual_and_sq(
-                                accs[u],
-                                col_i32,
-                                sq_sum,
-                                res_in_row,
-                                res_out_row,
-                                has_res_out,
-                                vec_words=2,
-                                add_residual=C_COMBINE_ADD_RESIDUAL,
-                                res_words=res_ws[u],
-                            )
-                            h_vecs.append(h_u)
-                    if const_expr(C_MAIN_END < C_N_I32):
-                        for step_base in range_constexpr(C_MAIN_END, C_N_I32, 64):
-                            accs = _c_accum_vals(
-                                c_lane + fx.Int32(step_base), 1, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid
-                            )
-                            col_i32 = (c_lane + fx.Int32(step_base)) * fx.Int32(2)
-                            h_u, sq_sum = add_residual_and_sq(
-                                accs[0],
-                                col_i32,
-                                sq_sum,
-                                res_in_row,
-                                res_out_row,
-                                has_res_out,
-                                vec_words=2,
-                                add_residual=C_COMBINE_ADD_RESIDUAL,
-                            )
-                            h_vecs.append(h_u)
-                    inv_rms = wave_inv_rms(sq_sum, model_dim, c_norm_eps)
-                    for step_idx in range_constexpr(0, len(h_vecs), C_U):
-                        batch_n = min(C_U, len(h_vecs) - step_idx)
-                        gains = [
-                            load_at(
-                                AddrBuffer(c_gain_u),
-                                (c_lane + fx.Int32((step_idx + u) * 64)) * fx.Int32(2),
-                                fx.Int32,
-                                2,
-                                cache_modifier=0,
-                            )
-                            for u in range_constexpr(batch_n)
-                        ]
-                        for u in range_constexpr(batch_n):
-                            idx = step_idx + u
-                            col_i32 = (c_lane + fx.Int32(idx * 64)) * fx.Int32(2)
-                            store_normed_chunk(
-                                h_vecs[idx],
-                                inv_rms,
-                                col_i32,
-                                c_lane,
-                                c_gain_u,
-                                out_row,
-                                out_fp8_row,
-                                out_scale_row,
-                                vec_words=2,
-                                zero_centered=C_COMBINE_ZERO_CENTERED,
-                                quant_fp8=C_COMBINE_QUANT_FP8,
-                                out_store_cm=C_STORE_CACHE,
-                                gain_words=gains[u],
-                            )
-                elif const_expr(C_SPLIT > 1):
+                if const_expr(C_SPLIT > 1):
                     for c_ec in range(c_col0 + c_lane, c_col0 + fx.Int32(C_SPAN), 64 * C_U):
                         _c_accum_step(c_ec, C_U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid)
                 else:
@@ -6363,27 +6249,26 @@ def compile_mega_moe_stage1(
             sorted_token_ids: fx.Tensor, expert_ids: fx.Tensor, num_valid_ids: fx.Tensor, out_scale: fx.Tensor,
             tokens: fx.Int32, addr_disp: fx.Int64, i32_cur_tok: fx.Int32, addr_in_tok: fx.Int64,
             addr_in_idx: fx.Int64, addr_in_wts: fx.Int64, addr_in_sc: fx.Int64, addr_parity: fx.Int64,
-            addr_expected: fx.Int64, addr_mtile_ctr: fx.Int64,
-            s2_aq: fx.Int64, s2_ascale: fx.Int64, s2_bq: fx.Int64, s2_bscale: fx.Int64, s2_eids: fx.Int64,
-            s2_cumsum: fx.Int64, s2_max_expert_tiles: fx.Int64, s2_stids: fx.Int64, s2_sweights: fx.Int64,
-            s2_trb: fx.Int64, s2_p2p_comb_inp: fx.Int64, s2_close_ctr: fx.Int64, s2_p2p_tok_ready: fx.Int64,
-            c_comb_inp: fx.Int64, c_comb_out: fx.Int64, c_tok_ready: fx.Int64, c_comb_ctr: fx.Int64,
-            s2_scale_stage: fx.Int64, c_cur_tok: fx.Int32, c_row_nbytes: fx.Int32, i32_rank: fx.Int32,
-            addr_sh_x: fx.Int64, addr_sh_xs: fx.Int64, addr_sh_gu: fx.Int64, addr_sh_gus: fx.Int64,
-            addr_sh_dn: fx.Int64, addr_sh_dns: fx.Int64, addr_sh_sync: fx.Int64, addr_sh_act: fx.Int64,
-            addr_sh_act_scale: fx.Int64, sh_rows: fx.Int32,
-            c_norm_gain: fx.Int64, c_norm_eps: fx.Float32, c_res_in: fx.Int64, c_res_out: fx.Int64,
-            c_out_fp8: fx.Int64, c_out_scale: fx.Int64,
+            addr_expected: fx.Int64, addr_mtile_ctr: fx.Int64, s2_aq: fx.Int64, s2_ascale: fx.Int64,
+            s2_bq: fx.Int64, s2_bscale: fx.Int64, s2_eids: fx.Int64, s2_cumsum: fx.Int64,
+            s2_max_expert_tiles: fx.Int64, s2_stids: fx.Int64, s2_sweights: fx.Int64, s2_trb: fx.Int64,
+            s2_p2p_comb_inp: fx.Int64, s2_close_ctr: fx.Int64, s2_p2p_tok_ready: fx.Int64, c_comb_inp: fx.Int64,
+            c_comb_out: fx.Int64, c_tok_ready: fx.Int64, c_comb_ctr: fx.Int64, s2_scale_stage: fx.Int64,
+            c_cur_tok: fx.Int32, c_row_nbytes: fx.Int32, i32_rank: fx.Int32, addr_sh_x: fx.Int64,
+            addr_sh_xs: fx.Int64, addr_sh_gu: fx.Int64, addr_sh_gus: fx.Int64, addr_sh_dn: fx.Int64,
+            addr_sh_dns: fx.Int64, addr_sh_sync: fx.Int64, addr_sh_act: fx.Int64, addr_sh_act_scale: fx.Int64,
+            sh_rows: fx.Int32, c_norm_gain: fx.Int64, c_norm_eps: fx.Float32, c_res_in: fx.Int64,
+            c_res_out: fx.Int64, c_out_fp8: fx.Int64, c_out_scale: fx.Int64,
         ):
             stage1_body(
                 out, x, w, scale_x, scale_w, sorted_token_ids, expert_ids, num_valid_ids, out_scale, tokens,
                 addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx, addr_in_wts, addr_in_sc, addr_parity, addr_expected,
                 addr_mtile_ctr, s2_aq, s2_ascale, s2_bq, s2_bscale, s2_eids, s2_cumsum, s2_max_expert_tiles,
-                s2_stids, s2_sweights, s2_trb, s2_p2p_comb_inp, s2_close_ctr, s2_p2p_tok_ready,
-                c_comb_inp, c_comb_out, c_tok_ready, c_comb_ctr, s2_scale_stage, c_cur_tok, c_row_nbytes, i32_rank,
+                s2_stids, s2_sweights, s2_trb, s2_p2p_comb_inp, s2_close_ctr, s2_p2p_tok_ready, c_comb_inp,
+                c_comb_out, c_tok_ready, c_comb_ctr, s2_scale_stage, c_cur_tok, c_row_nbytes, i32_rank,
                 (addr_sh_x, addr_sh_xs, addr_sh_gu, addr_sh_gus, addr_sh_dn, addr_sh_dns, addr_sh_sync, addr_sh_act,
-                addr_sh_act_scale, sh_rows), c_norm_gain, c_norm_eps,
-                (c_res_in, c_res_out, c_out_fp8, c_out_scale),
+                 addr_sh_act_scale, sh_rows),
+                c_norm_gain, c_norm_eps, (c_res_in, c_res_out, c_out_fp8, c_out_scale),
             )
 
         @flyc.jit
@@ -6392,25 +6277,24 @@ def compile_mega_moe_stage1(
             sorted_token_ids: fx.Tensor, expert_ids: fx.Tensor, num_valid_ids: fx.Tensor, out_scale: fx.Tensor,
             tokens: fx.Int32, addr_disp: fx.Int64, i32_cur_tok: fx.Int32, addr_in_tok: fx.Int64,
             addr_in_idx: fx.Int64, addr_in_wts: fx.Int64, addr_in_sc: fx.Int64, addr_parity: fx.Int64,
-            addr_expected: fx.Int64, addr_mtile_ctr: fx.Int64,
-            s2_aq: fx.Int64, s2_ascale: fx.Int64, s2_bq: fx.Int64, s2_bscale: fx.Int64, s2_eids: fx.Int64,
-            s2_cumsum: fx.Int64, s2_max_expert_tiles: fx.Int64, s2_stids: fx.Int64, s2_sweights: fx.Int64,
-            s2_trb: fx.Int64, s2_p2p_comb_inp: fx.Int64, s2_close_ctr: fx.Int64, s2_p2p_tok_ready: fx.Int64,
-            c_comb_inp: fx.Int64, c_comb_out: fx.Int64, c_tok_ready: fx.Int64, c_comb_ctr: fx.Int64,
-            s2_scale_stage: fx.Int64, c_cur_tok: fx.Int32, c_row_nbytes: fx.Int32, i32_rank: fx.Int32,
-            addr_sh_x: fx.Int64, addr_sh_xs: fx.Int64, addr_sh_gu: fx.Int64, addr_sh_gus: fx.Int64,
-            addr_sh_dn: fx.Int64, addr_sh_dns: fx.Int64, addr_sh_sync: fx.Int64, addr_sh_act: fx.Int64,
-            addr_sh_act_scale: fx.Int64, sh_rows: fx.Int32, c_norm_gain: fx.Int64, c_norm_eps: fx.Float32,
-            c_res_in: fx.Int64, c_res_out: fx.Int64, c_out_fp8: fx.Int64, c_out_scale: fx.Int64,
-            stream: fx.Stream,
+            addr_expected: fx.Int64, addr_mtile_ctr: fx.Int64, s2_aq: fx.Int64, s2_ascale: fx.Int64,
+            s2_bq: fx.Int64, s2_bscale: fx.Int64, s2_eids: fx.Int64, s2_cumsum: fx.Int64,
+            s2_max_expert_tiles: fx.Int64, s2_stids: fx.Int64, s2_sweights: fx.Int64, s2_trb: fx.Int64,
+            s2_p2p_comb_inp: fx.Int64, s2_close_ctr: fx.Int64, s2_p2p_tok_ready: fx.Int64, c_comb_inp: fx.Int64,
+            c_comb_out: fx.Int64, c_tok_ready: fx.Int64, c_comb_ctr: fx.Int64, s2_scale_stage: fx.Int64,
+            c_cur_tok: fx.Int32, c_row_nbytes: fx.Int32, i32_rank: fx.Int32, addr_sh_x: fx.Int64,
+            addr_sh_xs: fx.Int64, addr_sh_gu: fx.Int64, addr_sh_gus: fx.Int64, addr_sh_dn: fx.Int64,
+            addr_sh_dns: fx.Int64, addr_sh_sync: fx.Int64, addr_sh_act: fx.Int64, addr_sh_act_scale: fx.Int64,
+            sh_rows: fx.Int32, c_norm_gain: fx.Int64, c_norm_eps: fx.Float32, c_res_in: fx.Int64,
+            c_res_out: fx.Int64, c_out_fp8: fx.Int64, c_out_scale: fx.Int64, stream: fx.Stream,
         ):
             kernel_sh_pc(
                 out, x, w, scale_x, scale_w, sorted_token_ids, expert_ids, num_valid_ids, out_scale, tokens,
                 addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx, addr_in_wts, addr_in_sc, addr_parity, addr_expected,
                 addr_mtile_ctr, s2_aq, s2_ascale, s2_bq, s2_bscale, s2_eids, s2_cumsum, s2_max_expert_tiles,
-                s2_stids, s2_sweights, s2_trb, s2_p2p_comb_inp, s2_close_ctr, s2_p2p_tok_ready,
-                c_comb_inp, c_comb_out, c_tok_ready, c_comb_ctr, s2_scale_stage, c_cur_tok, c_row_nbytes, i32_rank,
-                addr_sh_x, addr_sh_xs, addr_sh_gu, addr_sh_gus, addr_sh_dn, addr_sh_dns, addr_sh_sync, addr_sh_act,
+                s2_stids, s2_sweights, s2_trb, s2_p2p_comb_inp, s2_close_ctr, s2_p2p_tok_ready, c_comb_inp,
+                c_comb_out, c_tok_ready, c_comb_ctr, s2_scale_stage, c_cur_tok, c_row_nbytes, i32_rank, addr_sh_x,
+                addr_sh_xs, addr_sh_gu, addr_sh_gus, addr_sh_dn, addr_sh_dns, addr_sh_sync, addr_sh_act,
                 addr_sh_act_scale, sh_rows, c_norm_gain, c_norm_eps, c_res_in, c_res_out, c_out_fp8, c_out_scale,
                 value_attrs=value_attrs,
             ).launch(grid=(launch_grid_x, 1, 1), block=(TOTAL_THREADS, 1, 1), stream=stream)
@@ -6485,21 +6369,21 @@ def compile_mega_moe_stage1(
             sorted_token_ids: fx.Tensor, expert_ids: fx.Tensor, num_valid_ids: fx.Tensor, out_scale: fx.Tensor,
             tokens: fx.Int32, addr_disp: fx.Int64, i32_cur_tok: fx.Int32, addr_in_tok: fx.Int64,
             addr_in_idx: fx.Int64, addr_in_wts: fx.Int64, addr_in_sc: fx.Int64, addr_parity: fx.Int64,
-            addr_expected: fx.Int64, addr_mtile_ctr: fx.Int64,
-            s2_aq: fx.Int64, s2_ascale: fx.Int64, s2_bq: fx.Int64, s2_bscale: fx.Int64, s2_eids: fx.Int64,
-            s2_cumsum: fx.Int64, s2_max_expert_tiles: fx.Int64, s2_stids: fx.Int64, s2_sweights: fx.Int64,
-            s2_trb: fx.Int64, s2_p2p_comb_inp: fx.Int64, s2_close_ctr: fx.Int64, s2_p2p_tok_ready: fx.Int64,
-            c_comb_inp: fx.Int64, c_comb_out: fx.Int64, c_tok_ready: fx.Int64, c_comb_ctr: fx.Int64,
-            s2_scale_stage: fx.Int64, c_cur_tok: fx.Int32, c_row_nbytes: fx.Int32, i32_rank: fx.Int32,
-            c_norm_gain: fx.Int64, c_norm_eps: fx.Float32, c_res_in: fx.Int64, c_res_out: fx.Int64,
-            c_out_fp8: fx.Int64, c_out_scale: fx.Int64,
+            addr_expected: fx.Int64, addr_mtile_ctr: fx.Int64, s2_aq: fx.Int64, s2_ascale: fx.Int64,
+            s2_bq: fx.Int64, s2_bscale: fx.Int64, s2_eids: fx.Int64, s2_cumsum: fx.Int64,
+            s2_max_expert_tiles: fx.Int64, s2_stids: fx.Int64, s2_sweights: fx.Int64, s2_trb: fx.Int64,
+            s2_p2p_comb_inp: fx.Int64, s2_close_ctr: fx.Int64, s2_p2p_tok_ready: fx.Int64, c_comb_inp: fx.Int64,
+            c_comb_out: fx.Int64, c_tok_ready: fx.Int64, c_comb_ctr: fx.Int64, s2_scale_stage: fx.Int64,
+            c_cur_tok: fx.Int32, c_row_nbytes: fx.Int32, i32_rank: fx.Int32, c_norm_gain: fx.Int64,
+            c_norm_eps: fx.Float32, c_res_in: fx.Int64, c_res_out: fx.Int64, c_out_fp8: fx.Int64,
+            c_out_scale: fx.Int64,
         ):
             stage1_body(
                 out, x, w, scale_x, scale_w, sorted_token_ids, expert_ids, num_valid_ids, out_scale, tokens,
                 addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx, addr_in_wts, addr_in_sc, addr_parity, addr_expected,
                 addr_mtile_ctr, s2_aq, s2_ascale, s2_bq, s2_bscale, s2_eids, s2_cumsum, s2_max_expert_tiles,
-                s2_stids, s2_sweights, s2_trb, s2_p2p_comb_inp, s2_close_ctr, s2_p2p_tok_ready,
-                c_comb_inp, c_comb_out, c_tok_ready, c_comb_ctr, s2_scale_stage, c_cur_tok, c_row_nbytes, i32_rank,
+                s2_stids, s2_sweights, s2_trb, s2_p2p_comb_inp, s2_close_ctr, s2_p2p_tok_ready, c_comb_inp,
+                c_comb_out, c_tok_ready, c_comb_ctr, s2_scale_stage, c_cur_tok, c_row_nbytes, i32_rank,
                 None, c_norm_gain, c_norm_eps, (c_res_in, c_res_out, c_out_fp8, c_out_scale),
             )
 
@@ -6509,22 +6393,22 @@ def compile_mega_moe_stage1(
             sorted_token_ids: fx.Tensor, expert_ids: fx.Tensor, num_valid_ids: fx.Tensor, out_scale: fx.Tensor,
             tokens: fx.Int32, addr_disp: fx.Int64, i32_cur_tok: fx.Int32, addr_in_tok: fx.Int64,
             addr_in_idx: fx.Int64, addr_in_wts: fx.Int64, addr_in_sc: fx.Int64, addr_parity: fx.Int64,
-            addr_expected: fx.Int64, addr_mtile_ctr: fx.Int64,
-            s2_aq: fx.Int64, s2_ascale: fx.Int64, s2_bq: fx.Int64, s2_bscale: fx.Int64, s2_eids: fx.Int64,
-            s2_cumsum: fx.Int64, s2_max_expert_tiles: fx.Int64, s2_stids: fx.Int64, s2_sweights: fx.Int64,
-            s2_trb: fx.Int64, s2_p2p_comb_inp: fx.Int64, s2_close_ctr: fx.Int64, s2_p2p_tok_ready: fx.Int64,
-            c_comb_inp: fx.Int64, c_comb_out: fx.Int64, c_tok_ready: fx.Int64, c_comb_ctr: fx.Int64,
-            s2_scale_stage: fx.Int64, c_cur_tok: fx.Int32, c_row_nbytes: fx.Int32, i32_rank: fx.Int32,
-            c_norm_gain: fx.Int64, c_norm_eps: fx.Float32, c_res_in: fx.Int64, c_res_out: fx.Int64,
-            c_out_fp8: fx.Int64, c_out_scale: fx.Int64, stream: fx.Stream,
+            addr_expected: fx.Int64, addr_mtile_ctr: fx.Int64, s2_aq: fx.Int64, s2_ascale: fx.Int64,
+            s2_bq: fx.Int64, s2_bscale: fx.Int64, s2_eids: fx.Int64, s2_cumsum: fx.Int64,
+            s2_max_expert_tiles: fx.Int64, s2_stids: fx.Int64, s2_sweights: fx.Int64, s2_trb: fx.Int64,
+            s2_p2p_comb_inp: fx.Int64, s2_close_ctr: fx.Int64, s2_p2p_tok_ready: fx.Int64, c_comb_inp: fx.Int64,
+            c_comb_out: fx.Int64, c_tok_ready: fx.Int64, c_comb_ctr: fx.Int64, s2_scale_stage: fx.Int64,
+            c_cur_tok: fx.Int32, c_row_nbytes: fx.Int32, i32_rank: fx.Int32, c_norm_gain: fx.Int64,
+            c_norm_eps: fx.Float32, c_res_in: fx.Int64, c_res_out: fx.Int64, c_out_fp8: fx.Int64,
+            c_out_scale: fx.Int64, stream: fx.Stream,
         ):
             kernel_pc(
                 out, x, w, scale_x, scale_w, sorted_token_ids, expert_ids, num_valid_ids, out_scale, tokens,
                 addr_disp, i32_cur_tok, addr_in_tok, addr_in_idx, addr_in_wts, addr_in_sc, addr_parity, addr_expected,
                 addr_mtile_ctr, s2_aq, s2_ascale, s2_bq, s2_bscale, s2_eids, s2_cumsum, s2_max_expert_tiles,
-                s2_stids, s2_sweights, s2_trb, s2_p2p_comb_inp, s2_close_ctr, s2_p2p_tok_ready,
-                c_comb_inp, c_comb_out, c_tok_ready, c_comb_ctr, s2_scale_stage, c_cur_tok, c_row_nbytes, i32_rank,
-                c_norm_gain, c_norm_eps, c_res_in, c_res_out, c_out_fp8, c_out_scale, value_attrs=value_attrs,
+                s2_stids, s2_sweights, s2_trb, s2_p2p_comb_inp, s2_close_ctr, s2_p2p_tok_ready, c_comb_inp,
+                c_comb_out, c_tok_ready, c_comb_ctr, s2_scale_stage, c_cur_tok, c_row_nbytes, i32_rank, c_norm_gain,
+                c_norm_eps, c_res_in, c_res_out, c_out_fp8, c_out_scale, value_attrs=value_attrs,
             ).launch(grid=(launch_grid_x, 1, 1), block=(TOTAL_THREADS, 1, 1), stream=stream)
 
         return launch_pc
@@ -6763,23 +6647,11 @@ class LargeMRuntime:
         (weight, eps) each forward() passes as ``post_norm``; GEMM2 rows travel unweighted.
 
         ``w1_gate_up_separated``: ``w1`` holds each expert's gate rows then its up rows (see BWeightLoader._stripe)."""
-        self.post_combine_rmsnorm = bool(post_combine_rmsnorm)
-        self.post_combine_rms_zero_centered = bool(post_combine_rms_zero_centered)
-        self.post_combine_add_residual = bool(post_combine_add_residual)
-        self.post_combine_quant_fp8 = bool(post_combine_quant_fp8)
-        if not self.post_combine_rmsnorm and (
-            self.post_combine_rms_zero_centered
-            or self.post_combine_add_residual
-            or self.post_combine_quant_fp8
-        ):
-            raise ValueError(
-                "post_combine_rms_zero_centered, post_combine_add_residual and post_combine_quant_fp8 "
-                "require post_combine_rmsnorm=True"
-            )
-        if bool(post_gemm2_rmsnorm) and self.post_combine_rmsnorm:
-            raise ValueError("post_combine_rmsnorm cannot be combined with post_gemm2_rmsnorm")
-        if self.post_combine_rmsnorm and model_dim % 512 != 0:
-            raise ValueError(f"post_combine_rmsnorm requires model_dim divisible by 512, got {model_dim}")
+        (self.post_combine_rmsnorm, self.post_combine_rms_zero_centered, self.post_combine_add_residual,
+         self.post_combine_quant_fp8) = validate_post_combine_flags(
+            post_combine_rmsnorm, post_combine_rms_zero_centered, post_combine_add_residual,
+            post_combine_quant_fp8, model_dim=model_dim, post_gemm2_rmsnorm=post_gemm2_rmsnorm,
+        )
         if quant not in FUSED_QUANTS:
             raise ValueError(f"LargeMRuntime supports quant in {FUSED_QUANTS}")
         if experts % world_size != 0:
@@ -6894,18 +6766,18 @@ class LargeMRuntime:
         self._quant_x, self._quant_scale = quant_buffers
         # per_1x32_mx_quant writes FP4 rows as bytes.
         self._quant_x = self._quant_x.view(self._quant_dtype)
-        self._post_combine_fp8 = None
-        self._post_combine_scale = None
-        if self.post_combine_quant_fp8:
-            if post_combine_buffers is None:
-                self._post_combine_fp8 = torch.empty(
-                    (self.mtpr, self.model_dim), dtype=torch.float8_e4m3fn, device=self.dev
+        self._post_combine_fp8, self._post_combine_scale = (
+            (
+                post_combine_buffers
+                if post_combine_buffers is not None
+                else (
+                    torch.empty((self.mtpr, self.model_dim), dtype=torch.float8_e4m3fn, device=self.dev),
+                    torch.empty((self.mtpr, self.model_dim // 32), dtype=torch.uint8, device=self.dev),
                 )
-                self._post_combine_scale = torch.empty(
-                    (self.mtpr, self.model_dim // 32), dtype=torch.uint8, device=self.dev
-                )
-            else:
-                self._post_combine_fp8, self._post_combine_scale = post_combine_buffers
+            )
+            if self.post_combine_quant_fp8
+            else (None, None)
+        )
         self._build_stage2_invariants()
         self._allocate_fused_counters()
         self.select_layer_state(0)
@@ -7208,17 +7080,11 @@ class LargeMRuntime:
             norm_args = (weight.data_ptr(), float(eps))
         elif self.post_combine_rmsnorm:
             if preload:
-                norm_args = (0, 0.0)
-                pc_args = (fx.Int64(0), fx.Int64(0), fx.Int64(0), fx.Int64(0))
+                pc_args = (fx.Int64(0),) * 4
             else:
-                weight, eps, res_t, res_out_t, fp8_t, scale_t = post_norm
-                norm_args = (weight.data_ptr(), float(eps))
-                pc_args = (
-                    fx.Int64(res_t.data_ptr() if (res_t is not None and cur_tok) else 0),
-                    fx.Int64(res_out_t.data_ptr() if (res_out_t is not None and cur_tok) else 0),
-                    fx.Int64(fp8_t.data_ptr() if (fp8_t is not None and cur_tok) else 0),
-                    fx.Int64(scale_t.data_ptr() if (scale_t is not None and cur_tok) else 0),
-                )
+                wt, eps, *ptrs = post_norm
+                norm_args = (wt.data_ptr(), float(eps))
+                pc_args = tuple(fx.Int64(t.data_ptr() if (t is not None and cur_tok) else 0) for t in ptrs)
         if not preload and self._s1_mega is run_mega_moe_stage1:
             # Launch fast path: the launcher and every argument but the inputs and the token count are fixed
             # for a (config, layer slot, weight pointers). Weights may have been reassigned since the last call
@@ -7321,52 +7187,6 @@ class LargeMRuntime:
             )
         return per_1x32_mx_quant(x_bf16, quant_mode=self._a_dtype)
 
-    def _resolve_post_combine_norm(
-        self,
-        *,
-        run_tokens: int,
-        slice_output: bool,
-        inp,
-        out_bf16,
-        post_combine_norm=None,
-        post_combine_rms_weight=None,
-        post_combine_rms_eps=1e-6,
-        residual=None,
-        residual_out=None,
-        out_fp8=None,
-        out_scale=None,
-    ):
-        if post_combine_norm is not None:
-            weight_t, eps_val, res_t, res_out_t, fp8_t, scale_t = post_combine_norm
-        else:
-            weight_t = post_combine_rms_weight
-            eps_val = post_combine_rms_eps
-            res_t = residual
-            res_out_t = residual_out
-            fp8_t = out_fp8
-            scale_t = out_scale
-        if self.post_combine_quant_fp8 and fp8_t is None and scale_t is None:
-            fp8_t = self._post_combine_fp8[:run_tokens] if slice_output else self._post_combine_fp8
-            scale_t = self._post_combine_scale[:run_tokens] if slice_output else self._post_combine_scale
-        return check_post_combine_norm_inputs(
-            enabled=self.post_combine_rmsnorm,
-            add_residual=self.post_combine_add_residual,
-            quant_fp8=self.post_combine_quant_fp8,
-            weight=weight_t,
-            eps=eps_val,
-            residual=res_t,
-            residual_out=res_out_t,
-            out_fp8=fp8_t,
-            out_scale=scale_t,
-            run_tokens=run_tokens,
-            capacity=self.mtpr,
-            model_dim=self.model_dim,
-            device=self.dev,
-            slice_output=slice_output,
-            inp=inp,
-            out_bf16=out_bf16,
-        )
-
     def _run_joint(self, x, scales, wts, topk_ids, run_tokens, stream, slice_output, max_tokens, comb_out=None,
         shared=None, post_norm=None):
         if not 0 <= run_tokens <= self.mtpr:
@@ -7392,11 +7212,8 @@ class LargeMRuntime:
         self._run_fused_stage1(
             x, wts, scales, topk_ids, stream, config, comb_out=comb_out, shared=shared, post_norm=post_norm
         )
-        if comb_out is not None:
-            out_tok = comb_out
-        else:
-            raw_out = self.comb_op.combine_output(self.mtpr)
-            out_tok = raw_out[:run_tokens] if slice_output else raw_out
+        raw_out = comb_out if comb_out is not None else self.comb_op.combine_output(self.mtpr)
+        out_tok = raw_out[:run_tokens] if slice_output else raw_out
         if self.post_combine_quant_fp8:
             return out_tok, post_norm[4], post_norm[5]
         return out_tok
@@ -7538,8 +7355,8 @@ class LargeMRuntime:
                             comb_out=x_bf16, shared=(sh_split, None, 0))
 
     def forward(self, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, max_tokens=None, shared_in=None,
-        post_norm=None, post_combine_norm=None, post_combine_rms_weight=None, post_combine_rms_eps=1e-6,
-        residual=None, residual_out=None, out_fp8=None, out_scale=None):
+        shared_dense=None, post_norm=None, post_combine_norm=None, post_combine_rms_weight=None,
+        post_combine_rms_eps=1e-6, residual=None, residual_out=None, out_fp8=None, out_scale=None):
         """``max_tokens``: the call's row count on its largest EP rank, identical on every rank; it selects the
         launch config (None: the capacity's). ``post_norm``: the post-GEMM2 RMSNorm's (bf16 weight, eps).
 
@@ -7549,22 +7366,21 @@ class LargeMRuntime:
         FusedStage1Knobs.shared_fused the persistent kernel computes them itself (_shared_fused_split), and its
         combine adds the routed sum. With an FP8 route the kernel reads ``shared_in``'s MXFP8 rows of x (the same
         bits as its own quant) instead of quantizing x again."""
+        if shared_in is not None and shared_dense is not None:
+            raise ValueError("shared_in and shared_dense are mutually exclusive")
         run_tokens = check_forward_inputs(
             x_bf16, wts, topk_ids, max_rows=self.mtpr, model_dim=self.model_dim, topk=self.topk, device=self.dev
         )
         out_buf = self.comb_op.combine_output(self.mtpr)
-        pc_norm = self._resolve_post_combine_norm(
-            run_tokens=run_tokens,
-            slice_output=True if shared_in is not None else slice_output,
-            inp=x_bf16,
+        pc_norm = resolve_post_combine_norm(
+            (self.post_combine_rmsnorm, self.post_combine_add_residual, self.post_combine_quant_fp8),
+            post_combine_norm, weight=post_combine_rms_weight, eps=post_combine_rms_eps, residual=residual,
+            residual_out=residual_out, out_fp8=out_fp8, out_scale=out_scale,
+            default_buffers=(self._post_combine_fp8, self._post_combine_scale) if self.post_combine_quant_fp8 else None,
+            run_tokens=run_tokens, capacity=self.mtpr, model_dim=self.model_dim, device=self.dev,
+            slice_output=True if shared_in is not None else slice_output, inp=x_bf16,
             out_bf16=None if shared_in is not None else out_buf[:run_tokens],
-            post_combine_norm=post_combine_norm,
-            post_combine_rms_weight=post_combine_rms_weight,
-            post_combine_rms_eps=post_combine_rms_eps,
-            residual=residual,
-            residual_out=residual_out,
-            out_fp8=out_fp8,
-            out_scale=out_scale,
+            read_tensors=(("wts", wts), ("topk_ids", topk_ids), *shared_read_tensors(shared_in)),
         )
         active_norm = pc_norm if self.post_combine_rmsnorm else post_norm
         if shared_in is not None:
@@ -7575,13 +7391,20 @@ class LargeMRuntime:
                     x_q = shared_in.x_fp8.view(torch.float8_e4m3fn).view(run_tokens, self.model_dim)
                     scales = shared_in.x_scale.view(torch.uint8).view(run_tokens, self._s1_scale_dim)
                 else:
-                    x_q = self._quant_x[:run_tokens]
-                    scales = self._quant_scale[:run_tokens]
+                    x_q, scales = self._quant_x[:run_tokens], self._quant_scale[:run_tokens]
                     per_1x32_mx_quant(x_bf16, quant_mode=self._a_dtype, out=(x_q, scales))
             return self._run_joint(
                 x_q, scales, wts, topk_ids, run_tokens, stream, True, max_tokens, shared=shared_in,
                 post_norm=active_norm,
             )
+        comb_out = None
+        if shared_dense is not None and run_tokens:
+            if not (isinstance(shared_dense, torch.Tensor) and shared_dense.dtype == torch.bfloat16
+                    and tuple(shared_dense.shape) == (run_tokens, self.model_dim) and shared_dense.device == self.dev):
+                raise ValueError(f"shared_dense must be bfloat16 ({run_tokens}, {self.model_dim}) on {self.dev}")
+            with torch.cuda.stream(torch_stream(stream)):
+                out_buf[:run_tokens].copy_(shared_dense)
+            comb_out = out_buf
         # The quant kernel runs on the launch stream, ahead of the persistent kernel
         # that reads its output, into the runtime's own buffers (no allocation).
         x_q = self._quant_x[:run_tokens]
@@ -7590,7 +7413,7 @@ class LargeMRuntime:
             with torch.cuda.stream(torch_stream(stream)):
                 per_1x32_mx_quant(x_bf16, quant_mode=self._a_dtype, out=(x_q, scales))
         return self._run_joint(x_q, scales, wts, topk_ids, run_tokens, stream, slice_output, max_tokens,
-            post_norm=active_norm)
+            comb_out=comb_out, post_norm=active_norm)
 
     def shared_in_ready(self, tokens: int, shared) -> bool:
         """Whether a ``tokens``-row call takes ``shared`` (a weights.SharedExpertInput) in its combine: a V4.1-Flash
@@ -7664,18 +7487,14 @@ class LargeMRuntime:
         if run_tokens > self.mtpr:
             raise ValueError(f"run_tokens={run_tokens} > max_tok_per_rank={self.mtpr}")
         out_buf = self.comb_op.combine_output(self.mtpr)
-        pc_norm = self._resolve_post_combine_norm(
-            run_tokens=run_tokens,
-            slice_output=slice_output,
-            inp=x_q,
-            out_bf16=out_buf[:run_tokens],
-            post_combine_norm=post_combine_norm,
-            post_combine_rms_weight=post_combine_rms_weight,
-            post_combine_rms_eps=post_combine_rms_eps,
-            residual=residual,
-            residual_out=residual_out,
-            out_fp8=out_fp8,
-            out_scale=out_scale,
+        pc_norm = resolve_post_combine_norm(
+            (self.post_combine_rmsnorm, self.post_combine_add_residual, self.post_combine_quant_fp8),
+            post_combine_norm, weight=post_combine_rms_weight, eps=post_combine_rms_eps, residual=residual,
+            residual_out=residual_out, out_fp8=out_fp8, out_scale=out_scale,
+            default_buffers=(self._post_combine_fp8, self._post_combine_scale) if self.post_combine_quant_fp8 else None,
+            run_tokens=run_tokens, capacity=self.mtpr, model_dim=self.model_dim, device=self.dev,
+            slice_output=slice_output, inp=x_q, out_bf16=out_buf[:run_tokens],
+            read_tensors=(("scales", scales), ("wts", wts), ("topk_ids", topk_ids)),
         )
         return self._run_joint(x_q, scales, wts, topk_ids, run_tokens, stream, slice_output, max_tokens,
             post_norm=pc_norm if self.post_combine_rmsnorm else post_norm)
