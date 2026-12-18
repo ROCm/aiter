@@ -797,7 +797,10 @@ def run_moe(
     seed: int = 0,
     data_init: str = "uniform",
     scale_init: str = "auto",
-    check_aot_cache: bool = True,
+    # Off by default: the unit tests run toy shapes that no tuned table holds,
+    # so run_aot() never builds their kernels (#7536). The CLI passes it
+    # explicitly and keeps the run-only check for its tuned rows.
+    check_aot_cache: bool = False,
     post_gemm2_rmsnorm: bool = False,
     post_gemm2_rms_eps: float = 1e-6,
     post_gemm2_rms_zero_centered: bool = False,
@@ -1024,6 +1027,9 @@ def test_grouped_skips_pad_rows_routed_to_minus_one(data_format, compact, monkey
         return original(*args, **kwargs)
 
     monkeypatch.setattr(moe_kernels, getter, counted)
+    if data_format == "a8w4":
+        # fused_moe takes the a8w4 path on gfx1250 only with this set.
+        monkeypatch.setenv("AITER_FORCE_A8W4", "1")
     if compact:
         # The compact-scale variant otherwise starts at 1024+ tokens.
         monkeypatch.setenv("AITER_FLYDSL_COMPACT_SCALE_MIN_TOKENS", "64")
@@ -1075,9 +1081,13 @@ def test_grouped_a4w4_situv2_matches_torch_ref():
     )
 
 
-def test_grouped_a8w4_situv2_matches_torch_ref():
+def test_grouped_a8w4_situv2_matches_torch_ref(monkeypatch):
     # a8w4 takes the fused stage1 quant epilogue (batched activation), which is
     # a separate code path from a4w4's bf16 intermediate (element-wise).
+    # fused_moe takes the a8w4 path on gfx1250 only with AITER_FORCE_A8W4=1.
+    # Without it the kernel quantizes activations to MXFP4 while the reference
+    # uses MXFP8.
+    monkeypatch.setenv("AITER_FORCE_A8W4", "1")
     run_moe(
         "a8w4",
         activation=ActivationType.Situv2,

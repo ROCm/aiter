@@ -93,8 +93,10 @@ def _stage2_runtime_uses_route_reduce(
     *,
     force_reduce: bool | None = None,
     stage2_fp8: bool | None = None,
+    requires_reduce: bool | None = None,
 ) -> bool:
-    """Return the effective route-output mode used by stage2 at runtime."""
+    """Return the effective route-output mode used by stage2 at runtime
+    (`resolve_flydsl_stage2_mode`'s arguments)."""
     if stage2_uses_route_reduce(stage2):
         return True
     if not _stage2_honors_runtime_reduce_override(stage2):
@@ -111,6 +113,7 @@ def _stage2_runtime_uses_route_reduce(
         False,
         force_reduce=force_reduce,
         stage2_fp8=stage2_fp8,
+        requires_reduce=requires_reduce,
     )
     return mode == "reduce"
 
@@ -134,11 +137,16 @@ def _stage2_uses_fp8_route_output(
     return parsed.get("b_dtype") in ("fp4", "fp8")
 
 
-def _flydsl_v2_stage2_fp8_route_out(cfg: dict | None) -> bool:
-    """Return whether a parsed v2 GEMM2 name writes FP8 route rows."""
+def _flydsl_v2_stage2_fp8_route_out(
+    cfg: dict | None, stage2_fp8: bool | None = None
+) -> bool:
+    """Return whether a parsed v2 GEMM2 name writes FP8 route rows; `stage2_fp8`
+    (None: AITER_FLYDSL_STAGE2_FP8) selects them for every reduce name."""
     if cfg is None or cfg["epilog"] != "reduce":
         return False
-    return cfg["out_dtype"] == "fp8" or _flydsl_stage2_fp8_enabled()
+    if stage2_fp8 is None:
+        stage2_fp8 = _flydsl_stage2_fp8_enabled()
+    return cfg["out_dtype"] == "fp8" or stage2_fp8
 
 
 def _flydsl_route_output_nbytes(
@@ -321,6 +329,9 @@ def _flydsl_stage2_wrapper(
     fused_shared_w2=None,
     fused_shared_w2_scale=None,
     shared_inter_bf16=None,
+    force_reduce=None,
+    stage2_fp8=None,
+    requires_reduce=None,
     **_kwargs,
 ):
     inter_dim_pad, model_dim_pad = _get_padding_for_flydsl(
@@ -386,6 +397,9 @@ def _flydsl_stage2_wrapper(
         fused_shared_w2_scale=fused_shared_w2_scale,
         shared_inter_bf16=shared_inter_bf16,
         shared_tile=moe_kernels.a16w4_shared_tile_from_params(parsed),
+        force_reduce=force_reduce,
+        stage2_fp8=stage2_fp8,
+        requires_reduce=requires_reduce,
     )
 
 
@@ -514,6 +528,8 @@ def _flydsl_v2_stage2_wrapper(
     use_valid_token_count=False,
     per_slot_out=None,
     scatter_intermediate=None,
+    stage2_fp8=None,
+    mxfp4_intermediate=None,
     **_kwargs,
 ):
     """``scatter_intermediate``: None (the default) or a dict. With a dict and the
@@ -532,7 +548,13 @@ def _flydsl_v2_stage2_wrapper(
     With another epilogue, the dict is empty and ``out`` is complete. The wrapper
     clears the dict first, so a caller can use one dict for all calls.
     ``per_slot_out`` gives weighted per-(token, slot) rows of the ``reduce``
-    epilogue instead; do not give both."""
+    epilogue instead; do not give both. ``stage2_fp8``, ``mxfp4_intermediate``:
+    AITER_FLYDSL_STAGE2_FP8 and AITER_MXFP4_INTERMEDIATE as the caller read them;
+    None reads them here."""
+    if stage2_fp8 is None:
+        stage2_fp8 = _flydsl_stage2_fp8_enabled()
+    if mxfp4_intermediate is None:
+        mxfp4_intermediate = _mxfp4_intermediate_enabled()
     if scatter_intermediate is not None:
         if per_slot_out is not None:
             raise ValueError("give per_slot_out or scatter_intermediate, not both")
@@ -598,7 +620,9 @@ def _flydsl_v2_stage2_wrapper(
             f"FlyDSL v2 GEMM2 {kernelName}: out_dtype must be bf16, or fp8 "
             "with epilog='reduce'"
         )
-    _s2_fp8_inter = _flydsl_v2_stage2_fp8_route_out(cfg) and sorted_weights is not None
+    _s2_fp8_inter = (
+        _flydsl_v2_stage2_fp8_route_out(cfg, stage2_fp8) and sorted_weights is not None
+    )
     if _s2_fp8_inter and topk_weights is None:
         if cfg["out_dtype"] == "fp8":
             raise ValueError(
@@ -610,7 +634,7 @@ def _flydsl_v2_stage2_wrapper(
     _s2_fp4_inter = (
         not _s2_fp8_inter
         and epilog == "reduce"
-        and _mxfp4_intermediate_enabled()
+        and mxfp4_intermediate
         and sorted_weights is not None
         and topk_weights is not None
         and model_dim_runtime % 32 == 0
@@ -622,7 +646,7 @@ def _flydsl_v2_stage2_wrapper(
         epilog == "scatter"
         and bn in (128, 256)
         and bias2 is None
-        and _mxfp4_intermediate_enabled()
+        and mxfp4_intermediate
     )
     target_scale = None
     if epilog == "scatter":

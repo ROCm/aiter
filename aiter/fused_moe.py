@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import contextvars
 import functools
 import math
 import os
@@ -23,6 +24,12 @@ from aiter import (
     mxfp4_moe_sort_fwd,
 )
 from aiter import get_hip_quant as get_quant
+from aiter.aot.flydsl.call_warm_up import (
+    MOE_REPLAY,
+    ORDINARY_STAGE2,
+    nested_frame_needed,
+    replayed_entry,
+)
 from aiter.fhmoe_contract import (  # noqa: F401
     FHMOE_BUFFER_MAX_BYTES,
     fhmoe_reduce_output_nbytes,
@@ -135,11 +142,13 @@ from aiter.moev2.segments.mxmoe import (  # noqa: F401
     _mxfp4_inline_sort_unsupported,
     _mxmoe_gemm2_sort_block_m,
     _padded_scale_cols,
+    mxmoe_inter_scale_shape,
 )
 from aiter.moev2.segments.opus import _opus_stage2_fp8_enabled
 
 # Re-exported for existing imports. Tests and benchmarks that override the sort flags or
-# helpers must patch aiter.moev2.segments.sort, which every caller below reads.
+# helpers must patch aiter.moev2.segments.sort, which every caller below reads (except a
+# rebinding of `_moe_sorting_impl` here, see `moe_sorting`).
 from aiter.moev2.segments.sort import (  # noqa: F401
     _FUSED_DECODE_SORT_QUANT_MAX_M,
     _FUSED_DECODE_SORT_QUANT_ROUTES,
@@ -157,7 +166,6 @@ from aiter.moev2.segments.sort import (  # noqa: F401
     _moe_prepare_unsorted_input,
     _moe_sorting_impl,
     _mxfp4_aux_instance_supported,
-    moe_sorting,
 )
 from aiter.moev2.shapes import (  # noqa: F401
     _PADDED_M_TIERS,
@@ -206,11 +214,49 @@ from aiter.presorted_moe import (  # noqa: F401  register_presorted_moe is publi
 
 _SILU_VALUE = int(ActivationType.Silu)
 
+_SORT_IMPL = _moe_sorting_impl
+
+
+def moe_sorting(*args, **kwargs):
+    """`aiter.moev2.segments.sort.moe_sorting`. Code written before the sort moved there
+    rebinds `aiter.fused_moe._moe_sorting_impl`; that still takes effect, with a warning,
+    for the legacy callers of this function where the sort runs on the host with the Opus
+    or CK sort: not inside a v2 call, with AITER_USE_FLYDSL_MOE_SORTING=1, the
+    one-workgroup sort or the FLAT ASM layouts (#9070). It is not a supported API."""
+    if _moe_sorting_impl is not _SORT_IMPL and not moev2_hooks.on_v2():
+        _warn_sort_impl_rebound()
+        kwargs["impl"] = _moe_sorting_impl
+    return moev2_sort.moe_sorting(*args, **kwargs)
+
+
+@functools.cache
+def _warn_sort_impl_rebound():
+    logger.warning(
+        "aiter.fused_moe._moe_sorting_impl is rebound. This is not a supported API: it "
+        "takes effect only where the legacy MoE path sorts on the host with the Opus or "
+        "CK sort (not with AITER_MOEV2, AITER_USE_FLYDSL_MOE_SORTING=1, the one-workgroup "
+        "sort or the FLAT ASM layouts) and will be removed when aiter.moev2 replaces "
+        "that path. See "
+        "https://github.com/ROCm/aiter/issues/9070 for the supported alternative."
+    )
+
 
 def swiglu_limit_tag(swiglu_limit):
     """`_tag` value of tuned fmoe rows that were tuned with this swiglu_limit."""
     swiglu_limit = normalize_swiglu_limit(swiglu_limit)
     return f"swiglu_limit={float(swiglu_limit):g}" if swiglu_limit else ""
+
+
+FLYDSL_FALLBACK_TAG = "flydsl_fallback"
+
+
+def flydsl_fallback_tag(tag=""):
+    """`_tag` of a tuned row that a FlyDSL row replaced and keeps next to it in
+    its table: `flydsl_fallback`, which the runtime's table reads, the AOT
+    prebuild and the tuner skip; in a table whose rows carry a tag of their own
+    (the swiglu_limit table) that tag and `;flydsl_fallback`, so the replaced
+    rows of one limit stay apart from another's."""
+    return f"{tag};{FLYDSL_FALLBACK_TAG}" if tag else FLYDSL_FALLBACK_TAG
 
 
 _MOE_A8W4_BYPASS_QUANT = os.environ.get("AITER_MOE_A8W4_BYPASS_QUANT", "0") == "1"
@@ -311,6 +357,13 @@ def get_topk_valid_mask(
     return expert_mask[topk_ids]
 
 
+@replayed_entry(
+    "fused_moe",
+    tokens=("hidden_states", "topk_weight", "topk_ids"),
+    maybe_tokens=("output", "a1_scale", "a2_scale"),
+    opaque_when_set=("stage2_scatter",),
+    **MOE_REPLAY,
+)
 @drop_presort_after
 def fused_moe(
     hidden_states,
@@ -384,6 +437,21 @@ def fused_moe(
     Supplying any shared tensor (or ``shared_expert_id``) requires all four
     shared weight/scale tensors and dispatches through the gfx950 FHMoE path.
     Inputs must satisfy the contracts documented in :mod:`aiter.fhmoe`.
+
+    ``swiglu_limit`` clamps the activation's inputs (the gate from above, the up
+    projection on both sides). How it reads depends on the activation:
+
+    * SiLU: a positive finite value clamps at that value; None, 0 and inf do not
+      clamp.
+    * Swiglu: None and 0 clamp at its default, 7.0 (the GPT-OSS clamp); inf does not
+      clamp; any other positive value clamps at that value.
+    * Any other activation, and a g1u0 (ungated) call, has no clamp and ignores it.
+
+    A negative or NaN value raises for SiLU and Swiglu.
+    ``aiter.ops.moe_limits.activation_clamp`` gives the clamp a call asks for. Until
+    aiter.moev2 serves every call, the legacy code does not follow this everywhere:
+    its CK and ASM kernels clamp a Swiglu at 7.0 whatever the limit, and it accepts a
+    negative Swiglu limit.
 
     ``clamp_shared`` is an FHMoE model-semantic input. The default ``True``
     applies the configured SiLU clamp to routed and shared experts. ``False``
@@ -574,6 +642,49 @@ def fused_moe(
         w1_global_scale=w1_global_scale,
         w2_global_scale=w2_global_scale,
     )
+
+
+def _resolve_quant_dtypes(
+    M,
+    hidden_states,
+    w1,
+    quant_type,
+    activation,
+    gate_mode,
+    a1_scale,
+    dtype,
+):
+    """Pick the activation/weight quant dtypes for a 2-stage MoE launch.
+
+    Thin wrapper over :func:`resolve_activation_dtype` that also settles the
+    output dtype and the remapped quant type. Shared by ``fused_moe_`` and
+    ``fused_moe_router`` so both agree on the dtype that sizes the sorted
+    buffers and keys the tuned config lookup.
+
+    Returns:
+        ``(dtype, quant_type, q_dtype_a, q_dtype_w)`` -- the resolved output
+        dtype, the remapped quant type, and the activation/weight quant
+        dtypes.
+    """
+    dtype = hidden_states.dtype if dtype is None else dtype
+    assert dtype in [
+        dtypes.fp16,
+        dtypes.bf16,
+    ], f"Fused_moe unsupported out dtype: {dtype}"
+    quant_type = quant_remap.get(quant_type, quant_type)
+    q_dtype_w = w1.dtype
+    q_dtype_a = resolve_activation_dtype(
+        quant_type,
+        q_dtype_w,
+        activation=activation,
+        gate_mode=gate_mode,
+        M=M,
+        hidden_dtype=hidden_states.dtype,
+        has_a1_scale=a1_scale is not None,
+        gfx=get_gfx_runtime(),
+        gate_up_interleave=getattr(w1, "gate_up_interleave", None),
+    )
+    return dtype, quant_type, q_dtype_a, q_dtype_w
 
 
 def fused_moe_fake(
@@ -796,6 +907,17 @@ def _can_use_bf16_g1u1_small_m_direct(
 # Version 3: adds the post_gemm2_rms_* arguments; a v2 provider would skip
 # the post-GEMM2 RMSNorm, so v2 is not superseded either.
 @torch_compile_guard(gen_fake=fused_moe_fake)
+# The entry of this op's real execution: under torch.compile it is all of a
+# fused_moe call that runs (the public wrapper is traced away), and a caller
+# of the op itself has no other. Inside the fused_moe entry it notes nothing.
+@replayed_entry(
+    "fused_moe_op",
+    tokens=("hidden_states", "topk_weight", "topk_ids"),
+    maybe_tokens=("output", "a1_scale", "a2_scale"),
+    opaque_when_set=("ep_source_token_map",),
+    outermost=True,
+    **MOE_REPLAY,
+)
 @_route(op="fused_moe", version=3)
 def fused_moe_(
     hidden_states: torch.Tensor,
@@ -884,8 +1006,11 @@ def fused_moe_(
       reads it here only to keep its gfx1201 small-M kernel off split calls,
       and it moves no more than the order of the K sums, so a provider may
       ignore it.
-    * ``swiglu_limit`` of None, 0 (vLLM's spelling) or inf is no clamp for
-      SiLU.
+    * ``swiglu_limit`` reads as the public ``fused_moe`` says
+      (``aiter.ops.moe_limits.activation_clamp``): for SiLU, None, 0 (vLLM's
+      spelling) and inf are no clamp; for Swiglu, None and 0 are the default clamp
+      7.0 and inf is no clamp; other activations and g1u0 calls ignore it. A
+      provider must apply exactly that clamp or decline the call.
     * ``deterministic=True`` asks for a result bitwise independent of the
       batch and of the run (see the public ``fused_moe``). A provider whose
       reduction order is not fixed must decline it.
@@ -911,14 +1036,14 @@ def fused_moe_(
     # _fused_moe_impl; DECLINED hands it back.
     if moev2_paths.any_active("op"):
         call = dict(locals())
-        v2_path = moev2_paths.route_to_v2(call, "op")
-        if v2_path is not None:
-            with moev2_hooks.legacy_globals(
-                kernel_bench_callable, _fused_decode_sort_quant_disabled
-            ):
-                out = v2_path.run(call)
-            if out is not moev2_paths.DECLINED:
-                return out
+        # The call-cache key reads the legacy globals too.
+        with moev2_hooks.legacy_globals(
+            kernel_bench_callable, _fused_decode_sort_quant_disabled
+        ):
+            v2_path = moev2_paths.route_to_v2(call, "op")
+            out = moev2_paths.DECLINED if v2_path is None else v2_path.run(call)
+        if out is not moev2_paths.DECLINED:
+            return out
     stage2_scatter = None
     if ep_source_token_map is not None:
         stage2_scatter = Stage2ScatterContext(
@@ -930,7 +1055,15 @@ def fused_moe_(
             source_token_map=ep_source_token_map,
             combine_quant_bits=int(ep_combine_quant),
         )
-    return _fused_moe_impl(
+    # Inside fused_moe or fused_moe_op (or with the warm-up off) the entry
+    # wrapper is skipped.
+    # getattr: a test may monkeypatch _fused_moe_impl with a plain function.
+    impl = (
+        _fused_moe_impl
+        if nested_frame_needed()
+        else getattr(_fused_moe_impl, "__wrapped__", _fused_moe_impl)
+    )
+    return impl(
         hidden_states=hidden_states,
         w1=w1,
         w2=w2,
@@ -973,11 +1106,45 @@ def fused_moe_(
     )
 
 
+# Tuned rows of the gfx942 FP8 block-scale FlyDSL whole-MoE backend
+# (aiter.ops.flydsl.fused_moe_fp8_blockscale_gfx942).
+_FLYDSL_BLOCKSCALE_KERNEL_PREFIX = "impl__flydsl_gfx942_fp8_blockscale__"
+_FLYDSL_BLOCKSCALE_MODULE = "aiter.ops.flydsl.fused_moe_fp8_blockscale_gfx942"
+
+
+def _is_flydsl_blockscale_metadata(metadata) -> bool:
+    implementation = getattr(metadata.full_impl, "implementation", None)
+    return getattr(implementation, "__module__", None) == _FLYDSL_BLOCKSCALE_MODULE
+
+
+@functools.cache
+def _warn_flydsl_blockscale_fallback(reason: str) -> None:
+    logger.warning(
+        "[fused_moe] the tuned gfx942 FlyDSL FP8 block-scale MoE cannot run this "
+        f"call ({reason}); using default heuristics"
+    )
+
+
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic: the
-# validation and derived values, the get_2stage_cfgs key and the launches, in
-# aiter/moev2/execute/executor.py (prologue, run_two_stage, run_whole_graph) and
-# aiter/moev2/api.py (dispatch_key). Mirror changes there or coordinate with the moev2
-# owners (@qli88), then run the tests/moe_dispatch checks in aiter/moev2/README.md.
+# validation and derived values and the get_2stage_cfgs key in
+# aiter/moev2/execute/executor.py (prologue) and aiter/moev2/api.py (dispatch_key), the
+# rest in its segments (`execute`, `check_call`). Mirror changes there or coordinate
+# with the moev2 owners (@qli88), then run the tests/moe_dispatch checks in
+# aiter/moev2/README.md.
+@replayed_entry(
+    "fused_moe_impl",
+    tokens=("hidden_states", "topk_weight", "topk_ids"),
+    maybe_tokens=("output", "a1_scale", "a2_scale"),
+    opaque_when_set=("stage2_scatter",),
+    # Its one caller, fused_moe_prepare_stage2, captures stage 2 instead of
+    # running it, and the caller runs it later through fused_moe_run_stage2,
+    # outside this entry: the replay runs the ordinary stage 2 in its place,
+    # which builds the sorting, stage 1 and the default stage 2. The per-slot
+    # and replaced-operand stage 2 variants are not warmed up.
+    stand_ins=(("_stage2_override", ORDINARY_STAGE2),),
+    scaled=(("_config_shape", 0),),  # (topk * M, 1)
+    **MOE_REPLAY,
+)
 def _fused_moe_impl(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -1109,11 +1276,17 @@ def _fused_moe_impl(
     global_E = E
     if expert_mask is not None:
         global_E = expert_mask.numel()
-    dtype = hidden_states.dtype if dtype is None else dtype
-    assert dtype in [
-        dtypes.fp16,
-        dtypes.bf16,
-    ], f"Fused_moe unsupported out dtype: {dtype}"
+    if (w1_global_scale is not None or w2_global_scale is not None) and (
+        w1.dtype != dtypes.fp4x2 or gate_mode != GateMode.SEPARATED
+    ):
+        raise ValueError(
+            "w1_global_scale / w2_global_scale (NVFP4 MoE) need fp4x2 weights and"
+            f" gate_mode={GateMode.SEPARATED.value!r}, got {w1.dtype} and"
+            f" {gate_mode.value!r}"
+        )
+    dtype, quant_type, q_dtype_a, q_dtype_w = _resolve_quant_dtypes(
+        config_M, hidden_states, w1, quant_type, activation, gate_mode, a1_scale, dtype
+    )
     if post_gemm2_rms_weight is not None:
         # route weights cannot be applied in stage1 or during scatter before normalization
         # if enabled
@@ -1155,28 +1328,6 @@ def _fused_moe_impl(
         output, (M, model_dim), dtype, hidden_states.device
     )
     _validate_output_buffer_no_overlap(output, hidden_states)
-    quant_type = quant_remap.get(quant_type, quant_type)
-    q_dtype_w = w1.dtype
-    if (w1_global_scale is not None or w2_global_scale is not None) and (
-        q_dtype_w != dtypes.fp4x2 or gate_mode != GateMode.SEPARATED
-    ):
-        raise ValueError(
-            "w1_global_scale / w2_global_scale (NVFP4 MoE) need fp4x2 weights and"
-            f" gate_mode={GateMode.SEPARATED.value!r}, got {q_dtype_w} and"
-            f" {gate_mode.value!r}"
-        )
-    q_dtype_a = resolve_activation_dtype(
-        quant_type,
-        q_dtype_w,
-        activation=activation,
-        gate_mode=gate_mode,
-        M=config_M,
-        hidden_dtype=hidden_states.dtype,
-        has_a1_scale=a1_scale is not None,
-        gfx=get_gfx_runtime(),
-        gate_up_interleave=getattr(w1, "gate_up_interleave", None),
-    )
-
     if quant_dtype_a is not None:
         q_dtype_a = quant_dtype_a
     elif _q_dtype_a is not None:
@@ -1387,8 +1538,13 @@ def _fused_moe_impl(
         activation, beta, linear_beta, swiglu_limit
     )
 
-    def _resolve_metadata(disable_inline_sort=False, exclude_mxmoe=False):
-        metadata = get_2stage_cfgs(
+    def _lookup_metadata(
+        disable_inline_sort=False,
+        exclude_mxmoe=False,
+        resolve=None,
+        exclude_flydsl_blockscale=False,
+    ):
+        return (resolve or get_2stage_cfgs)(
             get_padded_M(config_M),
             model_dim,
             inter_dim,
@@ -1417,6 +1573,7 @@ def _fused_moe_impl(
             config_file=_metadata_config_file,
             _disable_inline_sort=disable_inline_sort,
             _exclude_mxmoe=exclude_mxmoe,
+            _exclude_flydsl_blockscale=exclude_flydsl_blockscale,
             q_dtype_a2=quant_dtype_a2,
             input_dtype=hidden_states.dtype,
             has_stage2_scatter=stage2_scatter is not None,
@@ -1426,6 +1583,29 @@ def _fused_moe_impl(
             has_global_scale=w1_global_scale is not None or w2_global_scale is not None,
             block_size_M=block_size_M,
         )
+
+    def _resolve_metadata(
+        disable_inline_sort=False,
+        exclude_mxmoe=False,
+        resolve=None,
+        exclude_flydsl_blockscale=False,
+    ):
+        metadata = _lookup_metadata(
+            disable_inline_sort, exclude_mxmoe, resolve, exclude_flydsl_blockscale
+        )
+        if (
+            _stage2_override is not None
+            and metadata.full_impl is not None
+            and resolve is None
+        ):
+            # A staged call cannot run a whole-MoE row: ask for the two-stage
+            # config such a row gives it, if it has one.
+            metadata = _lookup_metadata(
+                disable_inline_sort,
+                exclude_mxmoe,
+                _staged_2stage_cfgs,
+                exclude_flydsl_blockscale,
+            )
         return (
             metadata if _metadata_transform is None else _metadata_transform(metadata)
         )
@@ -1468,6 +1648,33 @@ def _fused_moe_impl(
                 raise NotImplementedError(
                     f"No fallback backend supports block_size_M={block_size_M}; "
                     f"resolved backend requires block_m={metadata.block_m}"
+                )
+        if _is_flydsl_blockscale_metadata(metadata):
+            # The tuned row covers a token bucket; this call's own sizes and
+            # layouts may still be out of the backend's reach.
+            from aiter.ops.flydsl.fused_moe_fp8_blockscale_gfx942 import (
+                call_unsupported_reason,
+            )
+
+            # The copy the launch takes below anyway, so a strided input keeps the row.
+            hidden_states = hidden_states.contiguous()
+            reason = call_unsupported_reason(
+                hidden_states,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                a1_scale,
+                topk_ids,
+                num_local_tokens,
+                block_size_M,
+                activation,
+            )
+            if reason is not None:
+                _warn_flydsl_blockscale_fallback(reason)
+                metadata = _resolve_metadata(
+                    disable_inline_sort=bool(herd_topk),
+                    exclude_flydsl_blockscale=True,
                 )
         if herd_topk and (
             metadata.flat or metadata.output_aux or metadata.full_impl is not None
@@ -1565,6 +1772,14 @@ def _fused_moe_impl(
         presorted_moe_ignored("the selected MoE pipeline takes no BM=16 aux sort")
     asm_mode = AsmMoeMode(metadata.flat)
     if metadata.full_impl is not None:
+        if M == 0:
+            # No tokens (an idle data-parallel rank's dummy step): the lookup
+            # rounds 0 up to the 1-token row, whose whole-graph kernels plan
+            # for at least one token, so answer here as fused_moe_2stages does.
+            return _return_output(
+                torch.empty((0, model_dim), dtype=dtype, device=hidden_states.device),
+                output,
+            )
         request = FusedMoeRequest(
             hidden_states=hidden_states,
             w1=w1,
@@ -1596,6 +1811,7 @@ def _fused_moe_impl(
             q_dtype_w=q_dtype_w,
             w1_global_scale=w1_global_scale,
             w2_global_scale=w2_global_scale,
+            output=output,
         )
         full_call = functools.partial(metadata.full_impl, request)
         # NOTE: aiter.moev2 is under active development (MoE v2 migration, not
@@ -1755,6 +1971,35 @@ def _fused_moe_impl(
                     moe_buf.zero_()
             else:
                 moe_buf = torch.empty((0, 0), dtype=dtype, device=topk_ids.device)
+            local_topk_ids = None
+        elif (
+            stage1_func is _mxfp4_a4w4_stage1_fw
+            and _parse_mxfp4_g1_kname(metadata.stage1.keywords["kernelName1"])[
+                "unsorted"
+            ]
+            # Both GEMM grids are sized for at most one block per expert.
+            and M * topk <= global_E
+            and _atomic
+            and not _is_opus
+            and not runtime_stage2_reduce
+            and expert_mask is None
+            and num_local_tokens is None
+            and topk_ids.dtype == dtypes.i32
+            and topk_weight.dtype == dtypes.fp32
+            and topk_ids.is_contiguous()
+            and topk_weight.is_contiguous()
+        ):
+            # No sort launch: GEMM1 takes the routes unsorted, one block per
+            # route, and writes the sort outputs and the zeroed moe_buf.
+            sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, moe_buf = (
+                moev2_sort.unsorted_routes(topk_ids, model_dim, dtype, output)
+            )
+            sort_m_indices = sorted_ids  # not read; non-None hands GEMM1 moe_buf
+            _stage1_extra_args = {
+                **(_stage1_extra_args or {}),
+                "topk_weights": topk_weight,
+                "sorted_weights_out": sorted_weights,
+            }
             local_topk_ids = None
         else:
             # BM16's adaptive sort already emits routes and zeroes the output
@@ -1939,6 +2184,540 @@ def _fused_moe_impl(
         return _return_output(ret, output)
 
 
+# Token count above which routing is not fused. Fusing wins at decode shapes,
+# where the four-kernel preamble is a large part of MoE latency; above that the
+# GEMMs dominate. Also bounds LDS: the entry TORCH_CHECKs a layout growing as
+# ~16 * M * (topk + n_shared); the worst supported corner breaches gfx950's
+# 160 KB at M=154, so raising this past ~153 needs that check mirrored here.
+FUSED_MOE_ROUTER_MAX_TOKENS = 128
+
+# Mirror csrc/kernels/fused_moe_router.cu. Phase 1 selects within one wave and the
+# shared rows take the lanes just past topk, so both must fit kWaveSize. The
+# pair scan gives each of BlockSize threads two expert slots.
+FUSED_MOE_ROUTER_MAX_TOPK = 64  # kWaveSize
+FUSED_MOE_ROUTER_MAX_EXPERTS = 512  # 2 * BlockSize
+
+
+def _cfg_topk(topk: int, n_shared: int, expert_mask: torch.Tensor | None) -> int:
+    """Tuned-config topk key: the width the unfused path would look up.
+
+    The unfused path keys the lookup on the `topk_ids` width the caller
+    allocates: routed plus shared slots, plus one sentinel slot under EP with
+    shared fusion.
+    """
+    return topk + n_shared + int(expert_mask is not None and n_shared > 0)
+
+
+def _fused_moe_router_buffers(
+    M: int,
+    topk_total: int,
+    E_tot: int,
+    block_size_M: int,
+    model_dim: int,
+    group_size: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, ...]:
+    """Output buffers of ``fused_moe_router_impl``, in its argument order.
+
+    The sorted map is sized as _moe_sorting_impl does, but over the full slot
+    count: every emitted id (shared and sentinel included) gets its own padded
+    block. The row count is whole blocks because stage1 walks block_size_M rows
+    per sorted_expert_ids entry, while the kernel's tail fill stops at
+    sorted_ids.numel().
+    """
+    max_num_tokens_padded = M * topk_total + E_tot * block_size_M - topk_total
+    max_num_m_blocks = (max_num_tokens_padded + block_size_M - 1) // block_size_M
+    max_num_tokens_padded = max_num_m_blocks * block_size_M
+    topk_ids = torch.empty((M, topk_total), dtype=dtypes.i32, device=device)
+    topk_weights = torch.empty((M, topk_total), dtype=dtypes.fp32, device=device)
+    sorted_ids = torch.empty(max_num_tokens_padded, dtype=dtypes.i32, device=device)
+    sorted_weights = torch.empty(
+        max_num_tokens_padded, dtype=dtypes.fp32, device=device
+    )
+    sorted_expert_ids = torch.empty(max_num_m_blocks, dtype=dtypes.i32, device=device)
+    num_valid_ids = torch.empty(2, dtype=dtypes.i32, device=device)
+    # Quantized stage1 input, sized as fused_dynamic_mx_quant_moe_sort does.
+    scaleN_pad = ((model_dim // group_size) + 7) // 8 * 8
+    a1 = torch.empty(M, model_dim // 2, dtype=dtypes.fp4x2, device=device)
+    a1_scale_sorted = torch.empty(
+        (max_num_tokens_padded + 31) // 32 * 32,
+        scaleN_pad,
+        dtype=dtypes.fp8_e8m0,
+        device=device,
+    )
+    return (
+        topk_ids,
+        topk_weights,
+        sorted_ids,
+        sorted_weights,
+        sorted_expert_ids,
+        num_valid_ids,
+        a1,
+        a1_scale_sorted,
+    )
+
+
+def fused_moe_router_arch_supported() -> bool:
+    """Whether this GPU can run :func:`fused_moe_router` at all.
+
+    Split out of :func:`fused_moe_router_supported` so callers can check it
+    before any tensor exists, e.g. when choosing a backend at startup.
+
+    Widening this list needs the LDS note on FUSED_MOE_ROUTER_MAX_TOKENS
+    re-checked: it assumes gfx950's 160 KB.
+    """
+    return get_gfx_runtime() == "gfx950"
+
+
+def _fused_moe_router_tuned_cfg_supported(
+    metadata: "MOEMetadata", is_shuffled: bool
+) -> bool:
+    """Whether the tuned stage1/stage2 can take the router's prequantized A.
+
+    ``fused_moe_router`` passes ``_metadata`` and ``prequantized_a1``, which bypasses
+    ``fused_moe_2stages``' own A-preparation, so admit only stage1 kernels that
+    consume sorted MXFP4 A with the swizzled e8m0 scale layout: no 1-stage or
+    FLAT path, no output_aux sort (needs m_indices / reverse_sorted), no
+    inline-quant a4w4 GEMM1 (block_m 16 reads bf16 A), and no shuffled ksplit
+    path (stock feeds it bf16 A).
+    """
+    stage1 = getattr(metadata.stage1, "func", metadata.stage1)
+    return (
+        not metadata.run_1stage
+        and not metadata.flat
+        and not metadata.output_aux
+        and metadata.prequant
+        and not (metadata.ksplit > 1 and is_shuffled)
+        and not (stage1 is _mxfp4_a4w4_stage1_fw and int(metadata.block_m) == 16)
+    )
+
+
+def fused_moe_router_config_supported(
+    hidden_dim: int,
+    hidden_dtype: torch.dtype,
+    w1_dtype: torch.dtype,
+    quant_type: int = QuantType.No.value,
+    activation: int = ActivationType.Silu.value,
+    gate_mode: str = GateMode.SEPARATED.value,
+    num_fused_shared_experts: int = 0,
+) -> bool:
+    """Whether the shapes and dtypes of a config are fusable.
+
+    Takes scalars, not tensors, so it can be answered before the first
+    forward. Leaves out the per-call limits (token count, expert grouping),
+    which only :func:`fused_moe_router_supported` can check.
+    """
+    return (
+        fused_moe_router_arch_supported()
+        and QuantType(quant_type) == QuantType.per_1x32
+        and ActivationType(activation) == ActivationType.Silu
+        and GateMode(gate_mode) == GateMode.SEPARATED
+        and w1_dtype == dtypes.fp4x2
+        and hidden_dtype == dtypes.bf16
+        and hidden_dim == 4096
+        # Phase 1 parks the shared rows on the lanes just past topk, within
+        # the one wave top-k selects in.
+        and 0 <= num_fused_shared_experts <= 1
+    )
+
+
+def fused_moe_router_supported(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    topk: int,
+    quant_type: int = QuantType.No.value,
+    activation: int = ActivationType.Silu.value,
+    num_expert_group: int = 1,
+    topk_group: int = 1,
+    gate_mode: str = GateMode.SEPARATED.value,
+    doweight_stage1: bool = False,
+    hidden_pad: int = 0,
+    intermediate_pad: int = 0,
+    a1_scale: torch.Tensor | None = None,
+    dtype: torch.dtype | None = None,
+    expert_mask: torch.Tensor | None = None,
+    num_fused_shared_experts: int = 0,
+    global_num_experts: int | None = None,
+    swiglu_limit: float | None = None,
+) -> bool:
+    """Whether :func:`fused_moe_router` can serve this call.
+
+    Callers should check this and fall back to ``fused_moe_`` otherwise;
+    ``fused_moe_router`` asserts rather than silently mis-routing. It adds the
+    token cap, the expert-group limit and the tuned-config check on top of
+    :func:`fused_moe_router_config_supported`, so it depends on the actual
+    call and has to be re-checked on every forward.
+
+    Args:
+        global_num_experts: the gating width. Pass it with `expert_mask`; if
+            omitted, it is derived assuming the mask holds
+            global_expert + num_fused_shared_experts + 1 entries.
+        swiglu_limit: the caller's SiLU clamp; any clamp declines.
+    """
+    # global_E is the gating row stride. The shape fallbacks below are exact
+    # only while num_redundant_experts == 0. The mask spans every emitted id --
+    # routed, then shared, then the sentinel, which callers allocate whether or
+    # not shared fusion is on -- so drop those. No mask means no EP, and w1
+    # holds routed plus shared.
+    n_shared = num_fused_shared_experts
+    local_E = w1.shape[0]
+    if global_num_experts is not None:
+        global_E = global_num_experts
+    elif expert_mask is not None:
+        global_E = expert_mask.numel() - n_shared - 1
+    else:
+        global_E = local_E - n_shared
+    if not (
+        fused_moe_router_config_supported(
+            hidden_states.shape[-1],
+            hidden_states.dtype,
+            w1.dtype,
+            quant_type=quant_type,
+            activation=activation,
+            gate_mode=gate_mode,
+            num_fused_shared_experts=n_shared,
+        )
+        and hidden_states.shape[0] <= FUSED_MOE_ROUTER_MAX_TOKENS
+        # The kernel has no expert-group stage. 1/1 means "one group holding
+        # every expert", which is the same as no grouping at all.
+        and num_expert_group == 1
+        and topk_group == 1
+        and not doweight_stage1
+        # GEMM1 here is picked and launched without the SiLU clamp.
+        and normalize_swiglu_limit(swiglu_limit) is None
+        and 1 <= topk
+        and topk + n_shared <= FUSED_MOE_ROUTER_MAX_TOPK
+        # Mirror the entry's expert-count checks. topk is global, so it goes
+        # against global_E; only the shared rows live in this rank's w1.
+        and global_E <= FUSED_MOE_ROUTER_MAX_EXPERTS
+        and topk <= global_E
+        and local_E >= n_shared
+    ):
+        return False
+
+    # The tuned config picks 1-stage or FLAT for some shapes, and the fused
+    # router only implements the 2-stage non-FLAT path. Derived exactly as
+    # `fused_moe_router` does, so `get_2stage_cfgs` is an lru_cache hit there.
+    activation = ActivationType(activation)
+    quant_type = QuantType(quant_type)
+    gate_mode = GateMode(gate_mode)
+    M = hidden_states.shape[0]
+    E, model_dim, inter_dim = get_inter_dim(w1.shape, w2.shape)
+    dtype, quant_type, q_dtype_a, q_dtype_w = _resolve_quant_dtypes(
+        M, hidden_states, w1, quant_type, activation, gate_mode, a1_scale, dtype
+    )
+    # dtype overrides hidden_states.dtype and sizes moe_buf, which the kernel
+    # zero-fills as bf16.
+    if dtype != dtypes.bf16:
+        return False
+    metadata = get_2stage_cfgs(
+        get_padded_M(M),
+        model_dim,
+        inter_dim,
+        E,
+        _cfg_topk(topk, n_shared, expert_mask),
+        dtype,
+        q_dtype_a,
+        q_dtype_w,
+        quant_type,
+        inter_dim != w1.shape[1],
+        activation,
+        doweight_stage1,
+        hidden_pad,
+        intermediate_pad,
+        getattr(w1, "is_shuffled", False) or getattr(w2, "is_shuffled", False),
+        gate_mode,
+        is_ep=expert_mask is not None,
+        opus_weights_shuffled=getattr(w1, "is_shuffled", False)
+        and getattr(w2, "is_shuffled", False),
+        gate_up_interleave=getattr(w1, "gate_up_interleave", None),
+    )
+    return _fused_moe_router_tuned_cfg_supported(
+        metadata, getattr(w1, "is_shuffled", False) or getattr(w2, "is_shuffled", False)
+    )
+
+
+@replayed_entry(
+    "fused_moe_router",
+    tokens=("hidden_states", "gating_output"),
+    maybe_tokens=("a1_scale", "a2_scale"),
+    **MOE_REPLAY,
+)
+def fused_moe_router(
+    hidden_states: torch.Tensor,
+    gating_output: torch.Tensor,  # [M, global_expert] router logits
+    correction_bias: torch.Tensor,  # [global_expert] e_score_correction_bias
+    w1: torch.Tensor,  # [expert(local_expert:EP), inter_dim*2, dim] N,K
+    w2: torch.Tensor,  # [expert(local_expert:EP), dim, inter_dim]
+    topk: int,
+    num_expert_group: int = 1,
+    topk_group: int = 1,
+    need_renorm: bool = True,
+    routed_scaling_factor: float = 1.0,
+    expert_mask: torch.Tensor | None = None,  # EP
+    activation: int = ActivationType.Silu.value,
+    quant_type: int = QuantType.No.value,
+    doweight_stage1: bool = False,
+    w1_scale: torch.Tensor | None = None,
+    w2_scale: torch.Tensor | None = None,
+    a1_scale: torch.Tensor | None = None,
+    a2_scale: torch.Tensor | None = None,
+    num_local_tokens: torch.Tensor | None = None,
+    dtype: torch.dtype | None = None,
+    hidden_pad: int = 0,
+    intermediate_pad: int = 0,
+    bias1: torch.Tensor | None = None,
+    bias2: torch.Tensor | None = None,
+    gate_mode: str = GateMode.SEPARATED.value,
+    num_fused_shared_experts: int = 0,
+    shared_expert_weight: float = 1.0,
+    ep_rank: int = 0,
+    ep_size: int = 1,
+    swiglu_limit: float | None = None,
+) -> torch.Tensor:
+    """MoE forward that routes internally, replacing the 4-kernel preamble.
+
+    Same result as ``biased_grouped_topk`` -> ``fused_moe_``, but topk, the
+    sort and the MXFP4 activation quant run in one kernel
+    (``fused_moe_router_impl``). It takes ``gating_output`` instead of
+    ``topk_ids`` because the sorted buffers are sized from ``block_size_M``,
+    which comes from the tuned-config lookup here and is not known to callers.
+
+    Only the MXFP4 2-stage decode path is supported -- check
+    :func:`fused_moe_router_supported` first; anything else asserts.
+
+    Args:
+        hidden_states: ``[M, model_dim]`` bf16 activations.
+        gating_output: ``[M, global_expert]`` bf16 router logits.
+        correction_bias: ``[global_expert]`` bf16 sigmoid score correction.
+        w1: stage1 weights, ``[local_expert, inter_dim*2, model_dim]``.
+        w2: stage2 weights, ``[local_expert, model_dim, inter_dim]``.
+        topk: experts per token.
+        num_expert_group: expert-group count; only 1 is supported.
+        topk_group: groups kept per token; only 1 is supported.
+        need_renorm: renormalize the topk weights.
+        routed_scaling_factor: post-renorm weight scale.
+        expert_mask: ``[>= global_expert]`` int32, nonzero iff this rank owns
+            the expert. ``None`` for the non-EP config. Under shared fusion it
+            must also cover the shared slots and the trailing sentinel, i.e.
+            vLLM's ``global_expert + num_fused_shared_experts + 1`` layout.
+        num_fused_shared_experts: shared experts to append to each token's
+            picks, taking weight rows ``global_expert ..``. 0 disables.
+        shared_expert_weight: weight every token gives each shared expert.
+        ep_rank: this rank's index; only read under shared fusion.
+        ep_size: EP world size. Shared weights are replicated per rank, so
+            token ownership round-robins over it to keep the post-MoE
+            all-reduce from summing ``ep_size`` copies of the shared output.
+        swiglu_limit: SiLU clamp; only None, 0 or inf (no clamp) is supported.
+
+    Returns:
+        ``[M, model_dim]`` output in ``dtype`` (default ``hidden_states``').
+    """
+    from aiter.ops.fused_moe_router import (
+        fused_moe_router_impl,
+        get_fused_moe_router_workspace,
+    )
+
+    activation = ActivationType(activation)
+    quant_type = QuantType(quant_type)
+    gate_mode = GateMode(gate_mode)
+
+    device = hidden_states.device
+    M = hidden_states.shape[0]
+    E, model_dim, inter_dim = get_inter_dim(w1.shape, w2.shape)
+    isG1U1 = inter_dim != w1.shape[1]
+    isShuffled = getattr(w1, "is_shuffled", False) or getattr(w2, "is_shuffled", False)
+    # The routed-expert count is the gating width, NOT expert_mask.numel(). vLLM
+    # sizes the mask as global_num_experts + num_fused_shared_experts + 1
+    # (expert_map_manager.py:98) -- the trailing entries are the always-masked
+    # sentinel and any fused shared expert, neither of which is routed. E from
+    # get_inter_dim is the *local* count under EP, so it cannot be used either.
+    # global_E is the gating row stride in the kernel (gating + token * E), so
+    # taking it from the mask would read past the end of every row.
+    global_E = gating_output.shape[1]
+    # Stage 2 writes hidden_states.shape[0] rows; any it has no routing for
+    # would silently get no MoE contribution.
+    assert gating_output.shape[0] == M, (
+        f"fused_moe_router: gating_output has {gating_output.shape[0]} tokens, "
+        f"hidden_states has {M}"
+    )
+    assert correction_bias is not None, "fused_moe_router: correction_bias is required"
+    # Every expert id the router can emit: routed, then the fused shared slots,
+    # then -- under EP -- the always-masked sentinel non-owner ranks park their
+    # shared row on. This is what sizes the sorted buffers and the histogram.
+    n_shared = num_fused_shared_experts
+    E_tot = global_E + n_shared + (1 if (expert_mask is not None and n_shared) else 0)
+    topk_total = topk + n_shared
+
+    dtype, quant_type, q_dtype_a, q_dtype_w = _resolve_quant_dtypes(
+        M, hidden_states, w1, quant_type, activation, gate_mode, a1_scale, dtype
+    )
+
+    metadata = get_2stage_cfgs(
+        get_padded_M(M),
+        model_dim,
+        inter_dim,
+        E,
+        _cfg_topk(topk, n_shared, expert_mask),
+        dtype,
+        q_dtype_a,
+        q_dtype_w,
+        quant_type,
+        isG1U1,
+        activation,
+        doweight_stage1,
+        hidden_pad,
+        intermediate_pad,
+        isShuffled,
+        gate_mode,
+        is_ep=expert_mask is not None,
+        opus_weights_shuffled=getattr(w1, "is_shuffled", False)
+        and getattr(w2, "is_shuffled", False),
+        gate_up_interleave=getattr(w1, "gate_up_interleave", None),
+    )
+    block_size_M = int(metadata.block_m)
+
+    # The fused kernel hardcodes what it fuses: biased sigmoid topk over a
+    # single expert group, and an MXFP4 stage1 quant. Every other path needs
+    # the unfused preamble, so refuse instead of producing wrong numbers.
+    assert _fused_moe_router_tuned_cfg_supported(metadata, isShuffled), (
+        "fused_moe_router: the tuned config cannot take prequantized MXFP4 A "
+        f"(run_1stage={metadata.run_1stage}, flat={metadata.flat}, "
+        f"output_aux={metadata.output_aux}, prequant={metadata.prequant}, "
+        f"ksplit={metadata.ksplit}, block_m={metadata.block_m}); "
+        "gate on fused_moe_router_supported and call fused_moe_ otherwise"
+    )
+    assert q_dtype_a == dtypes.fp4x2 and quant_type == QuantType.per_1x32, (
+        f"fused_moe_router: fused quant is MXFP4 only, got {q_dtype_a=} "
+        f"{quant_type=}"
+    )
+    assert (
+        num_expert_group == 1 and topk_group == 1
+    ), f"fused_moe_router: {num_expert_group=} {topk_group=}, only 1/1 is fused"
+    assert not doweight_stage1, "fused_moe_router: doweight_stage1 is not fused"
+    # The kernel routes all M rows and reports num_valid_ids[1] = M, so a
+    # device-side valid-row count would leave the padding rows routed.
+    assert num_local_tokens is None, "fused_moe_router: num_local_tokens is not honored"
+    # Mirrors the entry's routed-expert check; assert here so the failure names
+    # the gating width rather than surfacing from C++.
+    assert global_E <= FUSED_MOE_ROUTER_MAX_EXPERTS, (
+        f"fused_moe_router: num_experts must be <= "
+        f"{FUSED_MOE_ROUTER_MAX_EXPERTS}, got {global_E}"
+    )
+    assert (
+        0 <= n_shared <= 1
+    ), f"fused_moe_router: num_fused_shared_experts must be 0 or 1, got {n_shared}"
+    # The shared experts get their own weight rows, appended after the local
+    # routed ones (matching vLLM's expert_map). Without them stage1 would index
+    # past the last expert for every shared row.
+    assert n_shared == 0 or E >= n_shared, (
+        f"fused_moe_router: {n_shared} fused shared experts need weight rows, "
+        f"but w1 has only {E}"
+    )
+    assert n_shared == 0 or expert_mask is not None or E == global_E + n_shared, (
+        f"fused_moe_router: non-EP shared fusion needs w1 to hold "
+        f"{global_E + n_shared} experts, got {E}"
+    )
+    assert (
+        dtype == dtypes.bf16
+    ), f"fused_moe_router: moe_buf is zero-filled as bf16, got out {dtype=}"
+    assert bias1 is None and bias2 is None, "fused_moe_router: swiglu bias is not fused"
+    assert (
+        normalize_swiglu_limit(swiglu_limit) is None
+    ), f"fused_moe_router: {swiglu_limit=} is not applied"
+    # The mask spans every id the router can emit; shorter is a real bug.
+    assert expert_mask is None or expert_mask.numel() >= E_tot, (
+        f"fused_moe_router: expert_mask has {expert_mask.numel()} entries, "
+        f"need at least {E_tot}"
+    )
+    assert correction_bias.numel() >= global_E, (
+        f"fused_moe_router: correction_bias has {correction_bias.numel()} "
+        f"entries, need at least {global_E}"
+    )
+
+    group_size = 32
+    (
+        topk_ids,
+        topk_weights,
+        sorted_ids,
+        sorted_weights,
+        sorted_expert_ids,
+        num_valid_ids,
+        a1,
+        a1_scale_sorted,
+    ) = _fused_moe_router_buffers(
+        M, topk_total, E_tot, block_size_M, model_dim, group_size, device
+    )
+    # stage2 atomically accumulates into moe_buf, so it must start zeroed.
+    # The fused routing kernel now does that clear itself (passed as moe_buf
+    # below), which removes a separate ~4.6us torch FillFunctor launch per MoE
+    # block -- the launch the fusion exists to avoid. empty() is therefore
+    # correct here: the kernel writes every element before stage2 runs, which
+    # test_moe_buf_zero_fill pins with a poisoned buffer.
+    moe_buf = torch.empty((M, model_dim), dtype=dtype, device=device)
+
+    fused_moe_router_impl(
+        gating_output,
+        correction_bias,
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        sorted_ids,
+        sorted_weights,
+        sorted_expert_ids,
+        num_valid_ids,
+        a1,
+        a1_scale_sorted,
+        global_E,
+        topk,
+        block_size_M,
+        group_size,
+        need_renorm,
+        routed_scaling_factor,
+        get_fused_moe_router_workspace(device, FUSED_MOE_ROUTER_MAX_TOKENS),
+        expert_mask=expert_mask,
+        moe_buf=moe_buf,
+        num_fused_shared_experts=n_shared,
+        shared_expert_weight=shared_expert_weight,
+        ep_rank=ep_rank,
+        ep_size=ep_size,
+    )
+
+    return fused_moe_2stages(
+        hidden_states,
+        w1,
+        w2,
+        topk_total,
+        sorted_ids,
+        sorted_weights,
+        sorted_expert_ids,
+        num_valid_ids,
+        moe_buf,
+        isG1U1,
+        block_size_M,
+        activation=activation,
+        quant_type=quant_type,
+        doweight_stage1=doweight_stage1,
+        q_dtype_a=q_dtype_a,
+        q_dtype_w=q_dtype_w,
+        w1_scale=w1_scale,
+        w2_scale=w2_scale,
+        a1_scale=a1_scale,
+        a2_scale=a2_scale,
+        num_local_tokens=num_local_tokens,
+        hidden_pad=hidden_pad,
+        intermediate_pad=intermediate_pad,
+        topk_ids=topk_ids,
+        topk_weights=topk_weights,
+        gate_mode=gate_mode,
+        expert_mask=expert_mask,
+        prequantized_a1=a1,
+        prequantized_a1_scale=a1_scale_sorted,
+        _metadata=metadata,
+    )
+
+
 @dataclass
 class MoeStage2Inputs:
     """Returned by ``fused_moe_prepare_stage2`` for ``fused_moe_run_stage2``.
@@ -1957,46 +2736,77 @@ class MoeStage2Inputs:
 
 
 def _stage2_override_kind(stage2: Callable) -> str | None:
-    """Return "v1" or "v2" if ``stage2`` is a FlyDSL MXFP4 kernel that
-    supports per-slot output and replaced operands, else None."""
+    """Return "v1", "v2" or "mxmoe_v2" if ``stage2`` is a FlyDSL MXFP4 kernel
+    that supports per-slot output and replaced operands, else None.
+    "mxmoe_v2" is the MXMOE front-end with a FlyDSL v2 GEMM2 behind it."""
     func = getattr(stage2, "func", stage2)
-    kernel_name = getattr(stage2, "keywords", {}).get("kernelName", "")
+    keywords = getattr(stage2, "keywords", {})
     if func is _flydsl_stage2_wrapper:
-        params = _get_flydsl_moe_kernels().get_flydsl_kernel_params(kernel_name)
+        params = _get_flydsl_moe_kernels().get_flydsl_kernel_params(
+            keywords.get("kernelName", "")
+        )
         fp4 = params is not None and params["a_dtype"] == params["b_dtype"] == "fp4"
         return "v1" if fp4 else None
-    if func is _flydsl_v2_stage2_wrapper:
-        cfg = parse_flydsl_v2_gemm2_kernel(kernel_name)
+    if func is _flydsl_v2_stage2_wrapper or func is _mxfp4_a4w4_stage2_fw:
+        mxmoe = func is _mxfp4_a4w4_stage2_fw
+        cfg = parse_flydsl_v2_gemm2_kernel(
+            keywords.get("kernelName2" if mxmoe else "kernelName", "")
+        )
         fp4 = cfg is not None and cfg["a_dtype"] == cfg["b_dtype"] == "fp4"
-        return "v2" if fp4 and cfg["epilog"] != "scatter" else None
+        if not fp4 or cfg["epilog"] == "scatter":
+            return None
+        return "mxmoe_v2" if mxmoe else "v2"
     return None
 
 
-def supports_stage2_overrides(metadata: "MOEMetadata") -> bool:
+def supports_stage2_overrides(
+    metadata: "MOEMetadata | MoeStage2Inputs",
+) -> bool:
     """Whether ``fused_moe_run_stage2`` supports ``per_slot`` and replaced
-    operands for ``metadata`` (from ``get_2stage_cfgs``). Nothing is run."""
+    operands for ``metadata`` (from ``get_2stage_cfgs``) or for the inputs
+    from ``fused_moe_prepare_stage2``. Nothing is run.
+
+    False for an MXMOE row sorted in blocks of 16: ``moe_sorting`` can sort
+    its routes with the fused aux sort, in no fixed order from one prepare to
+    the next (``_mxmoe_sort_order_varies``), so an ``a2`` from another prepare
+    (e.g. gathered across ranks) would not match its rows."""
+    if isinstance(metadata, MoeStage2Inputs):
+        return _captured_stage2_supports_overrides(metadata)
     if (
         metadata.run_1stage
         or metadata.full_impl is not None
         or metadata.stage2 is None
-        or metadata.output_aux
         or metadata.stage2_has_bias
         # Split-K stage1 leaves the intermediate unquantized.
         or metadata.ksplit > 1
     ):
         return False
-    return _stage2_override_kind(metadata.stage2) is not None
+    kind = _stage2_override_kind(metadata.stage2)
+    # The MXMOE front-end always sorts with the aux outputs; only the scatter
+    # epilogue, which no kind takes, reads them.
+    if metadata.output_aux and kind != "mxmoe_v2":
+        return False
+    if kind == "mxmoe_v2" and _mxmoe_sort_order_varies(
+        metadata.stage2, metadata.block_m
+    ):
+        return False
+    return kind is not None
 
 
 def _captured_stage2_supports_overrides(inputs: "MoeStage2Inputs") -> bool:
     """``supports_stage2_overrides`` for a captured stage2: split-K leaves
     ``a2_scale`` None, and a stage2 bias or the aux sort is in the kwargs."""
     kwargs = inputs._kwargs
+    kind = _stage2_override_kind(inputs._stage2)
     return (
-        _stage2_override_kind(inputs._stage2) is not None
+        kind is not None
         and inputs.a2_scale is not None
         and kwargs.get("bias2") is None
-        and kwargs.get("reverse_sorted") is None
+        and (kwargs.get("reverse_sorted") is None or kind == "mxmoe_v2")
+        and not (
+            kind == "mxmoe_v2"
+            and _mxmoe_sort_order_varies(inputs._stage2, kwargs.get("block_m"))
+        )
     )
 
 
@@ -2009,6 +2819,41 @@ def _scaled_dim(dim: int, cols: int, ref_cols: int) -> int:
             f"({ref_cols} hold {dim})"
         )
     return dim * cols // ref_cols
+
+
+def _mxmoe_sort_order_varies(stage2: Callable, block_m: int | None) -> bool:
+    """Whether an MXMOE stage2's routes can come sorted in another order from
+    one prepare to the next. Its rows are sorted by ``moe_sorting`` before
+    GEMM1, with the Opus aux sort, whose order is fixed, or the fused one
+    (``_adaptive_moe_sort``), whose order is not: whatever ``_aux_uses_opus``
+    does not send to Opus for the sort block (the GEMM2's ``_sbm``, else the
+    call's ``block_m``). Without a token count that is a block of 16. (Every
+    "mxmoe_v2" stage2 has an FP4 intermediate.)"""
+    sort_block_m = _mxmoe_gemm2_sort_block_m(stage2.keywords["kernelName2"], block_m)
+    return not _aux_uses_opus(AUX_SORT_OPUS, sort_block_m)
+
+
+def _mxmoe_a2_scale_shape(
+    inputs: "MoeStage2Inputs", a2: torch.Tensor
+) -> tuple[int, int] | None:
+    """The a2_scale shape the MXMOE GEMM1 writes for an ``a2`` of this width
+    (its rows follow the width, not only a2's rows), or None off the MXMOE
+    front-end or where the captured a2_scale is not that layout."""
+    stage2 = inputs._stage2
+    if _stage2_override_kind(stage2) != "mxmoe_v2" or inputs.a2_scale is None:
+        return None
+    kernel_name2 = stage2.keywords["kernelName2"]
+    block_m = _mxmoe_gemm2_sort_block_m(kernel_name2, inputs._kwargs.get("block_m"))
+    if not block_m:
+        return None
+    out_dtype = "fp8" if inputs.a2.dtype == dtypes.fp8 else "fp4"
+    native = native_scale_layout_for(block_m, out_dtype, kernel_name2)
+    max_sorted, inter = inputs.a2.shape[0], inputs._args[0].shape[1] // 2
+    shape = mxmoe_inter_scale_shape(max_sorted, inter, block_m, native)
+    if shape != tuple(inputs.a2_scale.shape):
+        return None
+    inter = _scaled_dim(inter, a2.shape[-1], inputs.a2.shape[-1])
+    return mxmoe_inter_scale_shape(max_sorted, inter, block_m, native)
 
 
 def _check_stage2_operands(
@@ -2084,13 +2929,25 @@ def _check_stage2_operands(
                 f"w2_scale has {scale_rows} rows, w2 needs at least "
                 f"{new_w2.shape[0] * new_w2.shape[1]}"
             )
-    if a2_scale is not None and (
-        old_a2_scale is None or a2_scale.shape[0] != old_a2_scale.shape[0]
-    ):
-        fail(
-            f"a2_scale has {a2_scale.shape[0]} rows, stage1 produced "
-            f"{None if old_a2_scale is None else old_a2_scale.shape[0]}"
-        )
+    if a2_scale is not None:
+        rows = None if old_a2_scale is None else old_a2_scale.shape[0]
+        mxmoe = _mxmoe_a2_scale_shape(inputs, new_a2)
+        if mxmoe is not None:
+            rows, cols = mxmoe
+            if a2_scale.shape[-1] != cols:
+                fail(
+                    f"a2_scale has {a2_scale.shape[-1]} columns, the MXMOE "
+                    f"GEMM1 writes {cols} for this a2"
+                )
+            # A scale gathered band by band from narrower shards keeps their
+            # row count, which is at least the wider stage 1's.
+            if a2_scale.shape[0] < rows:
+                fail(
+                    f"a2_scale has {a2_scale.shape[0]} rows, the MXMOE GEMM1 "
+                    f"writes {rows} for this a2"
+                )
+        elif a2_scale.shape[0] != rows:
+            fail(f"a2_scale has {a2_scale.shape[0]} rows, stage1 produces {rows}")
     # One E8M0 scale per 32 FP4 values (2 per byte) of K.
     groups = -(-new_a2.shape[-1] * 2 // 32)
     for name, new in (("w2_scale", w2_scale), ("a2_scale", a2_scale)):
@@ -2227,13 +3084,21 @@ def fused_moe_run_stage2(
     ``NotImplementedError``):
 
     * ``per_slot``: write each route's weighted output to its own row of
-      ``out[token_num, topk, model_dim]`` instead of summing. Under EP, rows
-      of masked experts are zero if ``out`` is allocated here, and untouched
-      in a caller's ``out``.
+      ``out[token_num, topk, model_dim]`` instead of summing. Under EP the
+      rows of masked experts, and with ``num_local_tokens`` the rows of the
+      tokens past it, are zero if ``out`` is allocated here, and untouched in
+      a caller's ``out``.
     * ``w2`` / ``w2_scale``: use these down weights (same layout and experts,
       any ``model_dim``).
     * ``a2`` / ``a2_scale``: use this intermediate (same layout and rows, any
-      width), e.g. ``inputs.a2`` gathered across ranks.
+      width), e.g. ``inputs.a2`` gathered across ranks. A gathered ``a2_scale``
+      is the one stage 1 writes for the gathered width: the ranks' shuffled
+      scales join band by band only where each rank's scale groups are a
+      multiple of 8 (256 intermediate columns); else drop each rank's pad
+      groups first (unshuffle, join, ``aiter.ops.shuffle.shuffle_scale``).
+      Its check is of the shape only: a band-by-band join that happens to have
+      the gathered width's columns (5 to 7 scale groups a rank at TP2) passes
+      with its pad groups misplaced.
 
     Replacing operands must be contiguous, on the same device, of the same
     dtype, with matching K for ``w2`` and ``a2``, E8M0 scales with enough
@@ -2260,13 +3125,18 @@ def fused_moe_run_stage2(
         _check_stage2_operands(inputs, w2, w2_scale, a2, a2_scale)
         if w2_scale is not None:
             kwargs["w2_scale"] = w2_scale.view(dtypes.fp8_e8m0)
-        # v2 takes the GEMM shape from its config, v1 from the operands.
+        # v2 takes the GEMM shape from its config, v1 from the operands, the
+        # MXMOE front-end from w2 and (the intermediate width) w1.
         config = getattr(stage2, "keywords", {})
         if w2 is not None and "model_dim" in config:
             kwargs["model_dim"] = w2.shape[1]
         if a2 is not None and "inter_dim" in config:
             kwargs["inter_dim"] = _scaled_dim(
                 config["inter_dim"], a2.shape[-1], inputs.a2.shape[-1]
+            )
+        elif a2 is not None and _stage2_override_kind(stage2) == "mxmoe_v2":
+            kwargs["inter_dim"] = _scaled_dim(
+                w1.shape[1] // 2, a2.shape[-1], inputs.a2.shape[-1]
             )
     token_num, dtype, device = moe_buf.shape[0], moe_buf.dtype, moe_buf.device
     model_dim = w2_.shape[1]
@@ -2739,6 +3609,26 @@ def _deterministic_metadata(
     )
 
 
+def _limit_row_clamps_silu(cfg, gfx, q_type, q_dtype_w) -> bool:
+    """Whether the kernels a swiglu_limit table row names apply the runtime SiLU
+    clamp: CK's non-split 2-stage SiLU stage 1, or a gfx942 FlyDSL whole-graph
+    row whose pipeline clamps (``runs_clamped_silu``). Any other kernel would
+    run the call unclamped, so such a row is rejected rather than used."""
+    name1 = str(cfg.get("kernelName1", ""))
+    if name1.startswith("impl__flydsl_gfx942__"):
+        if gfx != "gfx942" or q_dtype_w != dtypes.fp8:
+            return False
+        from aiter.ops.flydsl.fused_moe_gfx942 import runs_clamped_silu
+
+        return runs_clamped_silu(name1, q_type)
+    return not (
+        cfg.get("run_1stage", False)
+        or int(cfg.get("ksplit", 0) or 0) > 1
+        or "_silu_" not in name1
+        or "Splitk" in name1
+    )
+
+
 def _swiglu_limit_is_active(swiglu_limit) -> bool:
     """True only when the caller asked for a finite positive clamp bound.
 
@@ -2835,6 +3725,59 @@ def _warn_untuned_flydsl(keys, fallback: str) -> None:
     )
 
 
+# Set while a staged call (fused_moe_prepare_stage2, i.e. a stage-2 override)
+# resolves its config on a row that names a whole-MoE implementation. It is
+# not an argument of get_2stage_cfgs: aiter.moev2 mirrors that argument list
+# and never sees a staged call. _staged_2stage_cfgs is its only writer and has
+# its own cache, so the cache of get_2stage_cfgs never holds a staged result.
+_staged_lookup = contextvars.ContextVar("aiter_moe_staged_lookup", default=False)
+
+
+@functools.lru_cache(maxsize=256)
+def _staged_2stage_cfgs(*args, **kwargs):
+    """get_2stage_cfgs for a staged call. A whole-MoE implementation has no
+    separate stage 2: a gfx942 per_1x128 row gives the call its CK block-scale
+    pair, and every other such row resolves as in get_2stage_cfgs."""
+    token = _staged_lookup.set(True)
+    try:
+        return _get_2stage_cfgs_uncached(*args, **kwargs)
+    finally:
+        _staged_lookup.reset(token)
+
+
+def _gfx942_blockscale_ck_cfg(cfg, model_dim, inter_dim, activation, doweight_stage1):
+    """The CK block-scale 2-stage pair for a gfx942 per_1x128 call that its tuned
+    FlyDSL row cannot run, as a tuned config: the CK kernels of these shapes'
+    tuned rows before they named FlyDSL (16-row blocks where the K-256 tile
+    divides model_dim and inter_dim, else 64-row blocks), not the untuned
+    default (64-row blocks from 33 tokens up). None when CK has no instance for
+    the call."""
+    act = {ActivationType.Silu: "silu", ActivationType.Gelu: "gelu"}.get(activation)
+    if act is None or model_dim % 128 != 0 or inter_dim % 128 != 0:
+        return None
+    if model_dim % 256 == 0 and inter_dim % 256 == 0:
+        tile, block_m = "256x16x128x256_1x4_MulABScaleExpertWeightA8W8blkscale_v1", 16
+    else:
+        tile, block_m = "256x64x128x128_1x4_MulABScaleExpertWeightA8W8blkscale_v3", 64
+    weight1 = int(bool(doweight_stage1))
+    stem = f"{tile}_Nswizzle0_Quant4_MulRoutedWeight"
+    return dict(
+        cfg,
+        kernelName1=f"moe_ck2stages_gemm1_{stem}{weight1}_{act}_F8_F8_B16",
+        kernelName2=f"moe_ck2stages_gemm2_{stem}{1 - weight1}_F8_F8_B16",
+        block_m=block_m,
+        ksplit=0,
+        run_1stage=False,
+    )
+
+
+def _blockscale_fallback_name(ck_cfg):
+    """What a log line says a call gets in place of its FlyDSL block-scale row."""
+    if ck_cfg is None:
+        return "default heuristics"
+    return f"the CK block-scale pair (block_m={ck_cfg['block_m']})"
+
+
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic for
 # the kernel families its paths cover (listed in aiter/moev2/README.md): the tuned
 # lookup, row checks and log lines in aiter/moev2/dispatch/resolver.py, each default
@@ -2876,6 +3819,7 @@ def get_2stage_cfgs(
     _exclude_mxmoe=False,
     _has_input_activation_scales=False,
     has_global_scale=False,
+    _exclude_flydsl_blockscale=False,
     block_size_M=None,
 ):
     gate_mode = GateMode(gate_mode)
@@ -2927,7 +3871,11 @@ def get_2stage_cfgs(
                 f"separated weight layout; gate_mode={gate_mode.value!r} "
                 "is not supported."
             )
-        _RELU2_SUPPORTED_QUANT_TYPES = (QuantType.No, QuantType.per_1x32)
+        _RELU2_SUPPORTED_QUANT_TYPES = (
+            QuantType.No,
+            QuantType.per_1x32,
+            QuantType.per_Tensor,
+        )
         if q_type not in _RELU2_SUPPORTED_QUANT_TYPES:
             raise NotImplementedError(
                 "ActivationType.Relu2 only supports q_type in "
@@ -2965,6 +3913,21 @@ def get_2stage_cfgs(
                     "q_dtype_w=fp4x2) has no validated kernel instance for this "
                     f"configuration: {', '.join(_unsupported_reasons)}."
                 )
+        elif q_type == QuantType.per_Tensor:
+            _gfx = get_gfx_runtime()
+            if _gfx != "gfx950":
+                raise NotImplementedError(
+                    "ActivationType.Relu2 CK-Tile path (q_type=per_Tensor) is "
+                    f"only validated on gfx950; current arch={_gfx!r} has no "
+                    "validated ReLU2 per-tensor FP8 kernel instance."
+                )
+            if q_dtype_a != dtypes.fp8 or q_dtype_w != dtypes.fp8:
+                raise NotImplementedError(
+                    "ActivationType.Relu2 CK-Tile path (q_type=per_Tensor) only "
+                    f"supports FP8 activations and weights; q_dtype_a={q_dtype_a!r}, "
+                    f"q_dtype_w={q_dtype_w!r} has no validated ReLU2 per-tensor "
+                    "kernel instance (e.g. INT8 is not covered)."
+                )
     # Configs are keyed on (gfx, cu_num, ...) so archs that share a cu_num
     # (e.g. gfx950 vs gfx1250, both report 256 CU) don't collide. Legacy CSVs
     # without a `gfx` column are backfilled from cu_num at load time via
@@ -2993,7 +3956,7 @@ def get_2stage_cfgs(
     # NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
     # Please do not modify this code without coordinating with the moev2 owners
     # (@qli88). See aiter/moev2/README.md.
-    # Tuned tables are read by aiter.moev2.dispatch.tuned, shared with aiter.moev2.
+    # Tuned tables are read with aiter.moev2.dispatch.tuned's reader.
     def get_cfg_2stages(tune_file, tag=None):
         return moev2_tuned.read_table(
             tune_file, _INDEX_COLS, config_file is not None, tag
@@ -3063,7 +4026,7 @@ def get_2stage_cfgs(
                 f"\n{token},{model_dim},{inter_dim},{expert},{topk},{activation},{dtype},{q_dtype_a},{q_dtype_ws},{q_type},{int(use_g1u1)},{int(doweight_stage1)}"
             )
         logger.info("\033[34m Start tuning fmoe")
-        os.system(
+        os.system(  # nosec B605
             f"{PY} {AITER_CSRC_DIR}/ck_gemm_moe_2stages_codegen/gemm_moe_tune.py -i {untune_file} -o {tune_file} -o2 {profile_file} --last"
         )
 
@@ -3101,6 +4064,8 @@ def get_2stage_cfgs(
         return result, tier
 
     cfg, cfg_tier = _lookup_cfg(active_cfg_2stages)
+    # The table the row comes from: the swiglu_limit table when it has one.
+    cfg_tables = active_cfg_2stages
     limit_tag = (
         swiglu_limit_tag(swiglu_limit)
         if config_file is None
@@ -3115,26 +4080,58 @@ def get_2stage_cfgs(
         if limit_cfgs is None:
             limit_cfgs = get_cfg_2stages(limit_tune_file, tag=limit_tag)
             cfg_2stages_by_limit_tag[(limit_tune_file, limit_tag)] = limit_cfgs
-        limit_cfg, _ = _lookup_cfg(limit_cfgs)
+        limit_cfg, limit_tier = _lookup_cfg(limit_cfgs)
         if limit_cfg is not None:
-            if (
-                limit_cfg.get("run_1stage", False)
-                or int(limit_cfg.get("ksplit", 0) or 0) > 1
-                or "_silu_" not in str(limit_cfg.get("kernelName1", ""))
-                or "Splitk" in str(limit_cfg.get("kernelName1", ""))
-            ):
+            if not _limit_row_clamps_silu(limit_cfg, gfx, q_type, q_dtype_w):
                 raise ValueError(
-                    "Incompatible runtime SiLU limit tuning row; retune with "
-                    "non-split CK SiLU instances"
+                    "Incompatible runtime SiLU limit tuning row "
+                    f"{limit_cfg.get('kernelName1')!r}: its kernels do not apply "
+                    "swiglu_limit; retune with non-split CK SiLU instances or a "
+                    "gfx942 FlyDSL config whose pipeline clamps"
                 )
-            cfg = limit_cfg
+            cfg, cfg_tier, cfg_tables = limit_cfg, limit_tier, limit_cfgs
         else:
             logger.info(
                 f"[fused_moe] no row for {keys} with {limit_tag}; using default config"
             )
-    if config_file is None and not limit_tag and _flydsl_stage2_fp8_enabled():
-        # Rows that are fastest when stage 2 writes FP8 route rows, e.g. a
-        # FlyDSL `reduce` row for a shape whose main row is a one-stage kernel.
+
+    def _replaced_ck_row():
+        """The tuned CK two-stage row that the row of this call replaced, kept
+        in the row's table under flydsl_fallback_tag (at the row's tier), or
+        None when the table keeps none."""
+        from_limit_table = cfg_tables is not active_cfg_2stages
+        table_file = limit_tune_file if from_limit_table else tune_file
+        tag = flydsl_fallback_tag(limit_tag if from_limit_table else "")
+        replaced_tables = cfg_2stages_by_limit_tag.get((table_file, tag))
+        if replaced_tables is None:
+            replaced_tables = get_cfg_2stages(table_file, tag=tag)
+            cfg_2stages_by_limit_tag[(table_file, tag)] = replaced_tables
+        row, tier = _lookup_cfg(replaced_tables)
+        if (
+            row is None
+            or tier != cfg_tier
+            or not str(row.get("kernelName1", "")).startswith("moe_ck2stages")
+        ):
+            return None
+        return dict(row)
+
+    def tuned_for_activation(tables):
+        """Whether ``tables`` hold the row under the call's own activation:
+        a row found only through the act_type-agnostic table is not."""
+        return bool(tables) and (
+            keys[:2] + (cfg_tier,) + keys[3:7] + (str(activation),) + keys[8:]
+            in tables[0]
+        )
+
+    # FP8 wins when both are set, as in _flydsl_v2_stage2_wrapper.
+    route_rows_switch = None
+    if _flydsl_stage2_fp8_enabled():
+        route_rows_switch = "AITER_FLYDSL_STAGE2_FP8=1"
+    elif _mxfp4_intermediate_enabled():
+        route_rows_switch = "AITER_MXFP4_INTERMEDIATE=1"
+    if config_file is None and not limit_tag and route_rows_switch:
+        # Rows that are fastest when stage 2 writes FP8 or MXFP4 route rows, e.g.
+        # a FlyDSL `reduce` row for a shape whose main row is a one-stage kernel.
         if cfg_2stages_stage2_fp8 is None:
             # Exact act_type only: through the act_type-agnostic dict, a Silu row
             # would replace the main row of another activation.
@@ -3146,7 +4143,7 @@ def get_2stage_cfgs(
         # A row of a smaller token tier does not replace a row of this tier.
         if fp8_cfg is not None and (cfg is None or fp8_tier >= cfg_tier):
             logger.info(
-                f"[fused_moe] AITER_FLYDSL_STAGE2_FP8=1: using the stage2 FP8 row for {keys}"
+                f"[fused_moe] {route_rows_switch}: using the stage2 FP8 row for {keys}"
             )
             cfg = fp8_cfg
     if (
@@ -3507,12 +4504,102 @@ def get_2stage_cfgs(
         and q_type in RUNTIME_SILU_LIMIT_QUANT_TYPES
         and activation == ActivationType.Silu
     )
+    bypass_tuned_config = int(os.environ.get("AITER_BYPASS_TUNE_CONFIG", "0"))
+    cfg_name1 = str(cfg.get("kernelName1", "")) if cfg is not None else ""
+    # Every block-scaled FlyDSL pipeline clamps a SiLU (runs_clamped_silu), so
+    # swiglu_limit alone never moves such a row to CK; only the prefill ones run
+    # SwiGLU.
+    blockscale_prefill_row = False
+    # The CK block-scale pair a gfx942 per_1x128 FlyDSL row falls back to, as a
+    # tuned row, for a call its kernels cannot run.
+    blockscale_ck_cfg = None
+    blockscale_impl_row = (
+        gfx == "gfx942"
+        and q_type == QuantType.per_1x128
+        and q_dtype_w == dtypes.fp8
+        and cfg_name1.startswith("impl__flydsl_gfx942__")
+        and not bypass_tuned_config
+    )
+    if blockscale_impl_row and not tuned_for_activation(cfg_tables):
+        # A row of another activation, found through the act_type-agnostic
+        # table. The CK rows these rows replace were never in that table (a CK
+        # kernel name carries its activation), so such a call had no tuned row:
+        # it keeps the default heuristics.
+        logger.info(
+            f"[fused_moe] FlyDSL block-scale config {cfg_name1!r} is tuned for "
+            f"another activation than {keys}; using default heuristics"
+        )
+        cfg = None
+        cfg_name1 = ""
+        blockscale_impl_row = False
+    if blockscale_impl_row:
+        from aiter.ops.flydsl.fused_moe_gfx942 import (
+            BLOCK_SCALE_SORTED_CONFIG,
+            config_runs,
+            row_config,
+        )
+
+        blockscale_prefill_row = row_config(cfg_name1).use_prefill
+        # The CK row this row replaced when its table keeps it (the cu_num=304
+        # rows), else the CK pair these shapes were tuned to (the 80-CU rows).
+        blockscale_ck_cfg = _replaced_ck_row() or _gfx942_blockscale_ck_cfg(
+            cfg, model_dim, inter_dim, activation, doweight_stage1
+        )
+        if (
+            has_num_local_tokens
+            and blockscale_prefill_row
+            and blockscale_ck_cfg is not None
+            and row_config(cfg_name1).BLOCK_M > blockscale_ck_cfg["block_m"] == 16
+            and model_dim % 512 == 0
+            # The 16-row pipeline has its own shape limits (e.g. inter_dim
+            # divisible by 256): keep the row where it cannot run the call.
+            and config_runs(
+                BLOCK_SCALE_SORTED_CONFIG,
+                token,
+                model_dim,
+                inter_dim,
+                expert,
+                topk,
+                QuantType.per_1x128,
+            )
+        ):
+            # The row's tile was tuned for its token count, but the count of
+            # live rows is a device value the host cannot read: with few of
+            # them a 32/64-row block pads every expert more than the CK pair's
+            # 16-row block and loses to it. The 16-row pipeline does not, at
+            # any count, so a call with a row count runs that one.
+            kn1 = make_fused_moe_impl_kernel_name(
+                "flydsl_gfx942", BLOCK_SCALE_SORTED_CONFIG
+            )
+            cfg = dict(cfg, kernelName1=kn1, block_m=16)
+            cfg_name1 = kn1
+        # What only these rows cannot run; the whole-graph checks below send
+        # every other unsupported call to the same pair.
+        row_unsupported = None
+        if activation == ActivationType.Swiglu and not blockscale_prefill_row:
+            row_unsupported = "SwiGLU (the batch-1 kernels have no SwiGLU)"
+        elif _staged_lookup.get():
+            # fused_moe_prepare_stage2 / fused_moe_run_stage2 need a separate
+            # stage 2, which a whole-graph implementation does not have.
+            row_unsupported = "a staged call (separate stage 2)"
+        if row_unsupported is not None:
+            logger.warning(
+                f"[fused_moe] FlyDSL block-scale config {cfg_name1!r} for {keys} "
+                f"does not run {row_unsupported}; using "
+                + _blockscale_fallback_name(blockscale_ck_cfg)
+            )
+            cfg, blockscale_ck_cfg = blockscale_ck_cfg, None
+            cfg_name1 = ""
+            if cfg is not None:
+                kn1, kn2 = cfg["kernelName1"], cfg["kernelName2"]
+                cfg_name1 = kn1
+            blockscale_prefill_row = False
+    # The gfx942 FlyDSL per-token and block-scale pipelines all clamp a SiLU.
     flydsl_gfx942_row = (
         gfx == "gfx942"
-        and q_type == QuantType.per_Token
         and q_dtype_w == dtypes.fp8
-        and cfg is not None
-        and str(cfg.get("kernelName1", "")).startswith("impl__flydsl_gfx942__")
+        and cfg_name1.startswith("impl__flydsl_gfx942__")
+        and q_type in (QuantType.per_Token, QuantType.per_1x128)
     )
     if clamp_silu_limit and cfg is not None and not flydsl_gfx942_row:
         cfg_ksplit = int(cfg.get("ksplit", 0) or 0)
@@ -3529,7 +4616,6 @@ def get_2stage_cfgs(
             )
             cfg = None
 
-    bypass_tuned_config = int(os.environ.get("AITER_BYPASS_TUNE_CONFIG", "0"))
     kernel_name1 = kn1 if cfg is not None else ""
     weights_shuffled = (
         is_shuffled if opus_weights_shuffled is None else opus_weights_shuffled
@@ -3542,20 +4628,83 @@ def get_2stage_cfgs(
         logger.warning(f"[fused_moe] {error}; using default heuristics.")
         cfg = None
         full_impl = None
-    # Only the clamped SiLU takes num_local_tokens on a FlyDSL row; the other
-    # rows keep the default heuristics for it.
+    # A SiLU the caller clamps at run time, for the gfx942 FlyDSL default below.
     clamped_silu = (
         gfx == "gfx942"
         and _swiglu_limit_is_active(swiglu_limit)
         and activation == ActivationType.Silu
     )
-    if full_impl is not None and kernel_name1.startswith("impl__flydsl_"):
+    # The FP8 block-scale backend also takes EP, and FP8 input with its
+    # a1_scale, which the other whole-graph rows decline.
+    flydsl_blockscale_row = full_impl is not None and kernel_name1.startswith(
+        _FLYDSL_BLOCKSCALE_KERNEL_PREFIX
+    )
+    if flydsl_blockscale_row:
+        from aiter.ops.flydsl.fused_moe_fp8_blockscale_gfx942 import (
+            dispatch_unsupported_reason,
+        )
+
+        if _exclude_flydsl_blockscale:
+            unsupported = "excluded for this invocation"
+        else:
+            unsupported = dispatch_unsupported_reason(
+                gfx=gfx,
+                model_dim=model_dim,
+                inter_dim=inter_dim,
+                expert=expert,
+                topk=topk,
+                dtype=dtype,
+                q_dtype_a=q_dtype_a,
+                q_dtype_w=q_dtype_w,
+                q_type=q_type,
+                use_g1u1=use_g1u1,
+                activation=activation,
+                doweight_stage1=doweight_stage1,
+                weights_shuffled=weights_shuffled,
+                has_bias=has_stage1_bias or has_stage2_bias,
+                input_dtype=input_dtype,
+                has_stage2_scatter=has_stage2_scatter,
+                has_a1_scale=_has_input_activation_scales,
+                has_a2_scale=has_activation_scales and not _has_input_activation_scales,
+                hidden_pad=hidden_pad,
+                intermediate_pad=intermediate_pad,
+                gate_mode_is_separated=gate_mode is GateMode.SEPARATED
+                and gate_up_interleave is not True,
+                swiglu_limit_active=_swiglu_limit_is_active(swiglu_limit),
+            )
+        if unsupported is not None:
+            cfg = None
+        elif _staged_lookup.get():
+            # fused_moe_prepare_stage2 / fused_moe_run_stage2 need a separate
+            # stage 2, which this whole-MoE backend does not have: the call
+            # takes the CK block-scale pair, as on the gfx942 FlyDSL rows above.
+            unsupported = "a staged call (separate stage 2)"
+            cfg = _replaced_ck_row() or _gfx942_blockscale_ck_cfg(
+                cfg, model_dim, inter_dim, activation, doweight_stage1
+            )
+        if unsupported is not None:
+            full_impl = None
+            flydsl_blockscale_row = False
+            logger.warning(
+                f"[fused_moe] discarding FlyDSL FP8 block-scale config for {keys}: "
+                f"unsupported {unsupported}; using " + _blockscale_fallback_name(cfg)
+            )
+    elif full_impl is not None and kernel_name1.startswith("impl__flydsl_"):
+        # The gfx942 backend also runs num_local_tokens and doweight_stage1, and
+        # GELU on a row tuned for it: a row of another activation, found through
+        # the act_type-agnostic table, keeps the default heuristics.
+        gfx942_impl = kernel_name1.startswith("impl__flydsl_gfx942__")
+        gfx942_gelu_row = (
+            gfx942_impl
+            and activation == ActivationType.Gelu
+            and tuned_for_activation(active_cfg_2stages)
+        )
         unsupported = None
         if not weights_shuffled:
             unsupported = "both w1 and w2 must be marked is_shuffled=True"
         elif has_stage1_bias or has_stage2_bias:
             unsupported = "per-expert bias"
-        elif doweight_stage1:
+        elif doweight_stage1 and not gfx942_impl:
             unsupported = "doweight_stage1=True"
         elif input_dtype is not None and input_dtype != dtypes.bf16:
             unsupported = f"activation dtype {input_dtype}"
@@ -3563,20 +4712,23 @@ def get_2stage_cfgs(
             unsupported = "stage2_scatter"
         elif has_activation_scales:
             unsupported = "prequantized activations"
-        elif has_num_local_tokens and not clamped_silu:
+        elif has_num_local_tokens and not gfx942_impl:
             unsupported = "num_local_tokens"
         elif hidden_pad or intermediate_pad:
             unsupported = "hidden/intermediate padding"
         elif gate_mode is not GateMode.SEPARATED:
             unsupported = f"gate mode {gate_mode.value!r}"
-        elif activation not in (ActivationType.Silu, ActivationType.Swiglu):
+        elif (
+            activation not in (ActivationType.Silu, ActivationType.Swiglu)
+            and not gfx942_gelu_row
+        ):
             unsupported = f"activation {activation}"
         if unsupported is not None:
-            cfg = None
+            cfg = blockscale_ck_cfg
             full_impl = None
             logger.warning(
                 f"[fused_moe] discarding FlyDSL whole-graph config for {keys}: "
-                f"unsupported {unsupported}; using default heuristics"
+                f"unsupported {unsupported}; using " + _blockscale_fallback_name(cfg)
             )
     # Calls CK's runtime-limit stage-1 can clamp stay on it: the whole-graph
     # default clamps the BF16 activations it reads and reports stage1=None.
@@ -3610,8 +4762,8 @@ def get_2stage_cfgs(
         kernel_name1 = make_fused_moe_impl_kernel_name("flydsl_gfx942", flydsl_config)
         full_impl = resolve_fused_moe_impl(kernel_name1)
         cfg = {"block_m": int(flydsl_config.split("_", 1)[0]), "ksplit": 0}
-    if is_ep and full_impl is not None:
-        cfg = None
+    if is_ep and full_impl is not None and not flydsl_blockscale_row:
+        cfg = blockscale_ck_cfg
         full_impl = None
     if full_impl is not None:
         block_m = int(cfg.get("block_m", BLOCK_SIZE_M))
@@ -4377,10 +5529,12 @@ def get_2stage_cfgs(
         _min_split_k = 2 if swiglu_mxfp4_bf16_cktile else 1
         _split_k = max(int(ksplit), _min_split_k)
         _cktile_block_m = 16 if token < 2048 else 32 if token < 16384 else 64
+        # CK-Tile skips the last n_pad_zeros rows of w1: only up's pad on "standard"
+        _n_pad_halves = 2 if use_g1u1 and not swiglu_mxfp4_bf16_cktile else 1
         return MOEMetadata(
             functools.partial(
                 cktile_moe_stage1,
-                n_pad_zeros=intermediate_pad // 64 * 64 * (2 if use_g1u1 else 1),
+                n_pad_zeros=intermediate_pad // 64 * 64 * _n_pad_halves,
                 k_pad_zeros=hidden_pad // 128 * 128,
                 activation=activation,
                 split_k=_split_k,
@@ -4544,47 +5698,14 @@ def get_2stage_cfgs(
     )
 
 
-# NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
-# Please do not modify this code without coordinating with the moev2 owners
-# (@qli88). See aiter/moev2/README.md.
-# aiter.moev2 reads the same default and stage2 FP8 tuned tables (share_default_table,
-# share_stage2_fp8_table) and caches the same decisions, so get_2stage_cfgs.cache_clear
-# clears both.
-def _default_cfg_2stages():
-    global cfg_2stages
-    if cfg_2stages is None:
-        cfg_2stages = moev2_tuned.read_table(
-            AITER_CONFIGS.AITER_CONFIG_FMOE_FILE,
-            moev2_tuned.index_columns(False),
-            False,
-        )
-    return cfg_2stages
-
-
-moev2_tuned.share_default_table(_default_cfg_2stages)
-
-
-def _stage2_fp8_cfg_2stages():
-    global cfg_2stages_stage2_fp8
-    if cfg_2stages_stage2_fp8 is None:
-        cfg_2stages_stage2_fp8 = (
-            moev2_tuned.read_table(
-                AITER_CONFIGS.AITER_CONFIG_FMOE_STAGE2_FP8_FILE,
-                moev2_tuned.index_columns(False),
-                False,
-            )[0],
-            {},
-        )
-    return cfg_2stages_stage2_fp8
-
-
-moev2_tuned.share_stage2_fp8_table(_stage2_fp8_cfg_2stages)
 _get_2stage_cfgs_cache_clear = get_2stage_cfgs.cache_clear
+_get_2stage_cfgs_uncached = get_2stage_cfgs.__wrapped__
 
 
 def _clear_dispatch_caches():
     # aiter.moev2 caches the same decisions for the calls it runs.
     _get_2stage_cfgs_cache_clear()
+    _staged_2stage_cfgs.cache_clear()
     moev2_tuned.clear_cache()
 
 
@@ -4592,7 +5713,8 @@ get_2stage_cfgs.cache_clear = _clear_dispatch_caches
 
 
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic in
-# aiter/moev2/execute/executor.py (run_two_stage). Mirror changes there or coordinate
+# its segments (`execute`: aiter/moev2/segments/stage.py, sort.py, quant.py and each
+# stage family's `stage1_args` / `stage2_args`). Mirror changes there or coordinate
 # with the moev2 owners (@qli88), then run the tests/moe_dispatch checks in
 # aiter/moev2/README.md.
 def fused_moe_2stages(
@@ -4642,6 +5764,8 @@ def fused_moe_2stages(
     prequantized_a1: torch.Tensor | None = None,
     prequantized_a1_scale: torch.Tensor | None = None,
     deterministic: bool = False,
+    # Final config from a caller that already looked it up.
+    _metadata: MOEMetadata | None = None,
 ):
     quant_func = get_quant(quant_type)
     gate_mode = GateMode(gate_mode)
@@ -4658,59 +5782,99 @@ def fused_moe_2stages(
             if output is not None
             else torch.empty((token_num, model_dim), dtype=dtype, device=device)
         )
+    if token_num == 0:
+        # No tokens to route -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup (get_2stage_cfgs) below.
+        return moe_out
     is_shuffled = getattr(w1, "is_shuffled", False) or getattr(w2, "is_shuffled", False)
     config_situ_beta, config_situ_linear_beta, normalized_swiglu_limit = (
         _normalize_mxfp4_activation_params(activation, beta, linear_beta, swiglu_limit)
     )
-    metadata = get_2stage_cfgs(
-        get_padded_M(token_num),  # consider token_num > 1024 as prefill
-        model_dim,
-        inter_dim,
-        E,
-        topk,
-        dtype,
-        q_dtype_a,
-        q_dtype_w,
-        quant_type,
-        isG1U1,
-        activation,
-        doweight_stage1,
-        hidden_pad,
-        intermediate_pad,
-        is_shuffled,
-        gate_mode,
-        is_ep=expert_mask is not None,
-        has_stage1_bias=bias1 is not None,
-        has_stage2_bias=bias2 is not None,
-        situ_beta=config_situ_beta,
-        situ_linear_beta=config_situ_linear_beta,
-        swiglu_limit=swiglu_limit,
-        opus_weights_shuffled=getattr(w1, "is_shuffled", False)
-        and getattr(w2, "is_shuffled", False),
-        gate_up_interleave=getattr(w1, "gate_up_interleave", None),
-        config_file=_metadata_config_file,
-        input_dtype=hidden_states.dtype,
-        _has_input_activation_scales=a1_scale is not None,
-        block_size_M=block_size_M,
-    )
-    if _metadata_transform is not None:
-        metadata = _metadata_transform(metadata)
-    if (
-        getattr(metadata.stage1, "func", metadata.stage1) is _mxfp4_a4w4_stage1_fw
-        and metadata.output_aux == AUX_SORT_OPUS
-        # Prequant is a property of GEMM1, not of the sort: block_m 16 is the
-        # only inline-quant ("_f16in") a4w4 variant, and that kernel reads raw
-        # bf16 hidden_states and ignores the A buffers entirely. Handing it a
-        # prequantized fp4 A plus scales faults with an illegal address. Keep
-        # this keyed on block_m rather than on _aux_uses_opus, which now sends
-        # block_m 16 to Opus for the sort alone.
-        and int(metadata.block_m) != 16
-        and _parse_mxfp4_g1_kname(metadata.stage1.keywords["kernelName1"])["a_dtype"]
-        == "fp4"
-    ):
-        # Main's fused prequant already writes the E8M0 scale layout consumed by
-        # replacement GEMM1 on the default Opus auxiliary path.
-        metadata = replace(metadata, prequant=True)
+    # _metadata is already final, so a transform would be silently dropped.
+    assert (
+        _metadata is None or _metadata_transform is None
+    ), "fused_moe_2stages: _metadata and _metadata_transform are exclusive"
+    if w2.dtype != w1.dtype:
+        # get_2stage_cfgs keys its stage 2 kernel module choice on q_dtype_w
+        # (derived from w1.dtype) for every quant type and activation
+        # (see #9818). per_1x32 is included too: cktile_moe_gemm2's fp8-XQ
+        # branch (moe_cktile2stages.cu:519-531) has no catch-all -- a
+        # mismatched WQ.dtype there silently returns Y untouched, no
+        # TORCH_CHECK reached (aiter-bot finding on #9818).
+        raise NotImplementedError(
+            "requires w2.dtype == w1.dtype; got "
+            f"w1.dtype={w1.dtype!r}, w2.dtype={w2.dtype!r} (stage 2's "
+            "kernel module is chosen from w1.dtype, so w2 would be read "
+            "as w1's dtype)."
+        )
+    if _metadata is not None:
+        metadata = _metadata
+    else:
+        metadata = get_2stage_cfgs(
+            get_padded_M(token_num),  # consider token_num > 1024 as prefill
+            model_dim,
+            inter_dim,
+            E,
+            topk,
+            dtype,
+            q_dtype_a,
+            q_dtype_w,
+            quant_type,
+            isG1U1,
+            activation,
+            doweight_stage1,
+            hidden_pad,
+            intermediate_pad,
+            is_shuffled,
+            gate_mode,
+            is_ep=expert_mask is not None,
+            has_stage1_bias=bias1 is not None,
+            has_stage2_bias=bias2 is not None,
+            situ_beta=config_situ_beta,
+            situ_linear_beta=config_situ_linear_beta,
+            swiglu_limit=swiglu_limit,
+            opus_weights_shuffled=getattr(w1, "is_shuffled", False)
+            and getattr(w2, "is_shuffled", False),
+            gate_up_interleave=getattr(w1, "gate_up_interleave", None),
+            config_file=_metadata_config_file,
+            input_dtype=hidden_states.dtype,
+            _has_input_activation_scales=a1_scale is not None,
+            block_size_M=block_size_M,
+        )
+        if _metadata_transform is not None:
+            metadata = _metadata_transform(metadata)
+        if (
+            getattr(metadata.stage1, "func", metadata.stage1) is _mxfp4_a4w4_stage1_fw
+            and metadata.output_aux == AUX_SORT_OPUS
+            # Prequant is a property of GEMM1, not of the sort: block_m 16 is the
+            # only inline-quant ("_f16in") a4w4 variant, and that kernel reads raw
+            # bf16 hidden_states and ignores the A buffers entirely. Handing it a
+            # prequantized fp4 A plus scales faults with an illegal address. Keep
+            # this keyed on block_m rather than on _aux_uses_opus, which now sends
+            # block_m 16 to Opus for the sort alone.
+            and int(metadata.block_m) != 16
+            and _parse_mxfp4_g1_kname(metadata.stage1.keywords["kernelName1"])[
+                "a_dtype"
+            ]
+            == "fp4"
+        ):
+            # Main's fused prequant already writes the E8M0 scale layout consumed by
+            # replacement GEMM1 on the default Opus auxiliary path.
+            metadata = replace(metadata, prequant=True)
+    if metadata.run_1stage:
+        # A run_1stage metadata.stage1 is a complete single-call kernel (e.g.
+        # fused_moe_1stage), not stage 1 of a pipeline: it takes different
+        # arguments, may need the raw top-k routing instead of host-sorted ids
+        # (FLAT asm modes), and returns the final output. Only
+        # _fused_moe_impl knows how to sort for and dispatch it, so refuse
+        # here rather than crash on an argument mismatch or feed stage2 a
+        # finished result. Reachable when a direct caller's shape resolves to
+        # a 1-stage config, through _metadata_transform, or through _metadata.
+        raise NotImplementedError(
+            "fused_moe_2stages cannot run a 1-stage MoE kernel "
+            "(metadata.run_1stage=True); call fused_moe / _fused_moe_impl instead."
+        )
     # gfx942 a8w4 (fp8 A x mxfp4 W, `_g942` stage-1 names): stage 1 is
     # compile_gemm1_a8w4_gfx942 (moe_2stage_a16wmix), which also returns its own
     # sorted bf16 intermediate, consumed by the a16w4 stage 2 as is -- no out buffer,
@@ -4895,7 +6059,7 @@ def fused_moe_2stages(
     need_bias_support = _needs_swiglu_bias_support(dtype, quant_type)
     stage1_func = getattr(metadata.stage1, "func", metadata.stage1)
     stage2_func = getattr(metadata.stage2, "func", metadata.stage2)
-    if not metadata.run_1stage and need_bias_support:
+    if need_bias_support:
         if metadata.has_bias:
             extra_stage1_args["bias1"] = _normalize_bias_for_kernel(bias1)
             if stage1_func in (_flydsl_stage1_wrapper, cktile_moe_stage1):
