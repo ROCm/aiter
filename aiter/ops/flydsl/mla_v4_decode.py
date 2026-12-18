@@ -19,7 +19,7 @@ from functools import cache
 import flydsl.expr as fx
 import torch
 
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from .kernels.mla_v4_decode_gfx950 import (
     DV,
@@ -31,7 +31,12 @@ from .kernels.mla_v4_decode_gfx950 import (
     V4Cfg,
     build_mla_v4_decode,
 )
-from .kernels.tensor_shim import _run_compiled, ptr_arg
+from .kernels.tensor_shim import (
+    _run_compiled,
+    current_raw_stream,
+    current_stream_arg,
+    ptr_arg,
+)
 from .mla_v4_grouped import GROUPED_MAX_MSQ
 
 __all__ = [
@@ -122,7 +127,7 @@ def flydsl_mla_v4_decode_supported(
     """True if the FlyDSL v4 decode covers (num_heads, max_seqlen_q) on this GPU;
     grouped: with q_kv_bounds (H = 16, max_seqlen_q <= 8)."""
     try:
-        if get_gfx() != "gfx950":
+        if get_gfx_runtime() != "gfx950":
             return False
     except Exception:  # noqa: BLE001
         return False
@@ -495,8 +500,7 @@ def _zeroed_hdr(device):
 
 
 def _workspace(device) -> _Workspace:
-    stream = torch.cuda.current_stream(device)
-    key = (device.index, stream.cuda_stream)
+    key = (device.index, current_raw_stream(device))
     ws = _WORKSPACES.get(key)
     if ws is None:
         ws = _WORKSPACES[key] = _Workspace(device)
@@ -523,51 +527,69 @@ def _launch(
     bounds=None,
 ):
     device = q.device
-    dmy = _DUMMY.get(device.index)
-    if dmy is None:
-        dmy = _DUMMY[device.index] = torch.zeros(64, dtype=torch.int64, device=device)
-    groups, nbytes = cfg.ws_need(B)
-    if groups:
-        ws = _workspace(device).ensure(nbytes)
-        hdr, wsb = ws.hdr, ws.buf
-    else:
-        hdr = wsb = dmy
-    if cfg not in _COMPILED and torch.cuda.is_current_stream_capturing():
-        raise RuntimeError(
-            f"flydsl_mla_v4_decode: variant {cfg} not compiled; run this batch size "
-            "once eagerly before graph capture"
+    T, H = q.shape[:2]
+    # The kernel gets addresses only: the caller's tensors are on q's GPU, dense (out:
+    # its strides are arguments) and cover T q rows, H heads and B + 1 offsets.
+    assert device.type == "cuda" and out.device == device, (out.device, device)
+    dense = (q, q_rope, kv, kv_rope, qo_indptr, kv_indptr, kv_indices, sink)
+    for t in dense + (positions, freqs, bounds):
+        ok = t is None or (t.device == device and t.is_contiguous())
+        assert ok, (t.device, t.stride())
+    assert sink.numel() == H and kv_indptr.numel() > B, (sink.shape, kv_indptr.shape)
+    # without q offsets, sequence b is q row b
+    assert qo_indptr is not None or B <= T, (B, T)
+    for t in (q_rope, out, positions):
+        assert t is None or t.shape[0] >= T, (t.shape, T)
+    key = (device.index, cfg)
+    # A launch runs on the current device, which also keys the launcher
+    # (per_device_cache): build, load and launch under the tensors' device.
+    with torch.cuda.device(device):
+        dmy = _DUMMY.get(device.index)
+        if dmy is None:
+            dmy = _DUMMY[device.index] = torch.zeros(
+                64, dtype=torch.int64, device=device
+            )
+        groups, nbytes = cfg.ws_need(B)
+        if groups:
+            ws = _workspace(device).ensure(nbytes)
+            hdr, wsb = ws.hdr, ws.buf
+        else:
+            hdr = wsb = dmy
+        if key not in _COMPILED and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"flydsl_mla_v4_decode: variant {cfg} not compiled; run this batch "
+                "size once eagerly before graph capture"
+            )
+        epi = cfg.EPI == "invrope_mxfp8"
+        _run_compiled(
+            build_mla_v4_decode(cfg),
+            ptr_arg(q, fx.Uint8),
+            ptr_arg(q_rope, fx.BFloat16),
+            ptr_arg(kv, fx.Uint8),
+            ptr_arg(kv_rope, fx.BFloat16),
+            ptr_arg(dmy if qo_indptr is None else qo_indptr, fx.Int32),
+            ptr_arg(kv_indptr, fx.Int32),
+            ptr_arg(kv_indices, fx.Int32),
+            ptr_arg(sink, fx.Float32),
+            ptr_arg(out, fx.Uint8 if epi else fx.BFloat16),
+            ptr_arg(dmy if xs is None else xs, fx.Uint8),
+            ptr_arg(dmy if positions is None else positions, fx.Int64),
+            ptr_arg(dmy if freqs is None else freqs, fx.Float32),
+            ptr_arg(wsb, fx.Int32),
+            ptr_arg(dmy if bounds is None else bounds, fx.Int32),
+            ptr_arg(hdr, fx.Int32),
+            B,
+            kv.shape[0],
+            out_s0,
+            out_s1,
+            current_stream_arg(device),
         )
-    u8 = torch.uint8
-    epi = cfg.EPI == "invrope_mxfp8"
-    _run_compiled(
-        build_mla_v4_decode(cfg),
-        ptr_arg(q.view(u8), fx.Uint8),
-        ptr_arg(q_rope, fx.BFloat16),
-        ptr_arg(kv.view(u8), fx.Uint8),
-        ptr_arg(kv_rope, fx.BFloat16),
-        ptr_arg(dmy if qo_indptr is None else qo_indptr, fx.Int32),
-        ptr_arg(kv_indptr, fx.Int32),
-        ptr_arg(kv_indices, fx.Int32),
-        ptr_arg(sink, fx.Float32),
-        ptr_arg(out.view(u8) if epi else out, fx.Uint8 if epi else fx.BFloat16),
-        ptr_arg(dmy if xs is None else xs.view(u8), fx.Uint8),
-        ptr_arg(dmy if positions is None else positions, fx.Int64),
-        ptr_arg(dmy if freqs is None else freqs, fx.Float32),
-        ptr_arg(wsb, fx.Int32),
-        ptr_arg(dmy if bounds is None else bounds, fx.Int32),
-        ptr_arg(hdr, fx.Int32),
-        B,
-        kv.shape[0],
-        out_s0,
-        out_s1,
-        fx.Stream(torch.cuda.current_stream(device)),
-    )
-    _COMPILED.add(cfg)
+    _COMPILED.add(key)
 
 
 def _check_bounds(q_kv_bounds, total_q):
     if q_kv_bounds is not None:
-        assert q_kv_bounds.dtype == torch.int32 and q_kv_bounds.is_contiguous()
+        assert q_kv_bounds.dtype == torch.int32
         assert q_kv_bounds.dim() == 2 and q_kv_bounds.shape[1] == 4
         assert q_kv_bounds.shape[0] >= total_q, (q_kv_bounds.shape, total_q)
 
@@ -605,14 +627,13 @@ def flydsl_mla_decode_fwd_v4_nm(
     B = qo_indptr.numel() - 1
     assert q.dim() == 3 and q.shape[2] == ROWB and q.element_size() == 1, q.shape
     assert qrope.shape[1:] == (H, ROPE) and qrope.dtype == torch.bfloat16
-    assert q.is_contiguous() and qrope.is_contiguous()
     assert kv_buffer.element_size() == 1 and kvrope.dtype == torch.bfloat16
     kv = kv_buffer.reshape(-1, ROWB)
     kv_rope = kvrope.reshape(-1, ROPE)
     assert kv.shape[0] == kv_rope.shape[0]
-    assert sink.dtype == torch.float32 and sink.is_contiguous() and sink.numel() == H
+    assert sink.dtype == torch.float32
     for t in (qo_indptr, kv_indptr, kv_page_indices):
-        assert t.dtype == torch.int32 and t.is_contiguous(), t.dtype
+        assert t.dtype == torch.int32, t.dtype
     assert output.dtype == torch.bfloat16 and output.shape[1:] == (H, DV)
     assert output.stride(2) == 1
     _check_bounds(q_kv_bounds, q.shape[0])
@@ -676,11 +697,10 @@ def flydsl_mla_v4_decode_fused(
     else:
         B = T
     assert q.shape[2] == ROWB and q_rope.shape[1:] == (H, ROPE)
-    assert q.is_contiguous() and q_rope.is_contiguous() and q.element_size() == 1
+    assert q.element_size() == kv.element_size() == 1
     assert q_rope.dtype == kv_rope.dtype == torch.bfloat16
     assert kv_indptr.dtype == kv_indices.dtype == torch.int32
     assert sink.dtype == freqs.dtype == torch.float32 and positions.dtype == torch.int64
-    assert sink.is_contiguous() and freqs.is_contiguous() and kv.element_size() == 1
     assert freqs.shape[-1] == ROPE
     kv = kv.reshape(-1, ROWB)
     kv_rope = kv_rope.reshape(-1, ROPE)

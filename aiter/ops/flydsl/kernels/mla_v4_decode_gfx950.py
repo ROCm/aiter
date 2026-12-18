@@ -36,9 +36,6 @@ for one that has not started.
 """
 
 import collections
-import functools
-import hashlib
-import os
 import types
 from dataclasses import dataclass, replace
 
@@ -51,9 +48,9 @@ from flydsl.expr import arith as _arith
 from flydsl.expr import math as fly_math
 from flydsl.expr.typing import T
 
-from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels import communication_ops_utils as cu
-from aiter.ops.flydsl.kernels.kernels_common import LOG2E
+from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
+from aiter.ops.flydsl.kernels.kernels_common import LOG2E, per_device_cache
 from aiter.ops.flydsl.kernels.mla_v4_decode_common import (
     butterfly_i32,
     exp2,
@@ -82,6 +79,7 @@ from aiter.ops.flydsl.kernels.mla_v4_decode_common import (
     urem,
     xcc_id,
 )
+from aiter.ops.flydsl.kernels.tensor_shim import buf_load_scalar, ptr_rsrc
 
 WAVE = 64
 NWAVES = 4
@@ -276,26 +274,20 @@ def xcd_ranks(indptr_ptr, nseq, x, lane, nmax):
     n = ok.select(n, fx.Int32(-1))
     rk = fx.Int32(0)
     for m in range(nmax):
-        nm = fx.Int32(fx.rocdl.readlane(T.i32, n.ir_value(), fx.Int32(m).ir_value()))
+        nm = _readlane(n, fx.Int32(m))
         first = (nm > n) | ((nm == n) & (lane > fx.Int32(m)))
         rk = rk + first.select(fx.Int32(1), fx.Int32(0))
     return j, ok, rk
 
 
 def _sload(ptr, i):
-    return fx.Int32(
-        buffer_ops.buffer_load(
-            buffer_ops.create_buffer_resource_from_addr(
-                fx.Int64(fx.ptrtoint(ptr)).ir_value()
-            ),
-            i,
-            vec_width=1,
-            is_scalar=True,
-        )
-    )
+    # Legacy s.buffer.load (tensor_shim), not fx.rocdl.s_buffer_load: that one saves a
+    # vmcnt wait these loads do not have and adds long branches to H128 IDLE kernels.
+    return fx.Int32(buf_load_scalar(ptr_rsrc(ptr), i, dwords=1))
 
 
 # one opaque SGPR use of all xs: loads issued before a branch stay one round trip
+# (raw asm: FlyDSL 0.6.0 has no stable opaque value)
 def _pin_s(xs):
     vs = [x.ir_value() for x in xs]
     n = len(vs)
@@ -310,6 +302,58 @@ def _pin_s(xs):
         type(x)(_llvm_d.extractvalue(v.type, r, [i]))
         for i, (x, v) in enumerate(zip(xs, vs))
     ]
+
+
+def _readlane(x, lane):
+    # Raw rocdl op: FlyDSL 0.6.0 has no stable lane read with a scalar result
+    # (fx.shuffle_idx is a gpu.shuffle, one value per lane).
+    return fx.Int32(fx.rocdl.readlane(T.i32, x.ir_value(), lane.ir_value()))
+
+
+def _any_lane(pred):
+    # Raw rocdl op: FlyDSL 0.6.0 has no stable ballot (fx.gpu and fx.coop expose
+    # none); the result feeds a scalar branch.
+    return fx.Int64(fx.rocdl.ballot(T.i64, pred.ir_value())) != fx.Int64(0)
+
+
+def _pk_fp8(a, b, old, hi):
+    # Raw rocdl op, not Vector.to(fx.Float8E4M3FN): that starts each word from undef
+    # and trades the zeroing v_mov for s_nops in the mxfp8 epilogue.
+    return fx.rocdl.cvt_pk_fp8_f32(T.i32, a, b, old, hi)
+
+
+def _fp8_bf16x2(word, scl, sel):
+    # Raw rocdl op: FlyDSL 0.6.0 has no stable fp8 -> bf16 conversion with a scale
+    # operand (v_cvt_scalef32_pk_bf16_fp8); .to() is an arith.extf.
+    return fx.Vector(
+        fx.rocdl.cvt_scalef32_pk_bf16_fp8(
+            fx.Vector.make_type(2, fx.BFloat16),
+            fx.Int32(word).ir_value(),
+            scl.ir_value(),
+            bool(sel),
+        )
+    )
+
+
+def _acc_pin(z):
+    # Raw asm: FlyDSL 0.6.0 has no stable register-class placement; this holds z in
+    # the AGPR class.
+    v = fx.as_ir_value(z)
+    return _llvm_d.InlineAsmOp(v.type, [v], "; acc $0", "=a,0").res
+
+
+def _lane_asm():
+    # Raw asm: FlyDSL 0.6.0 has no stable opaque value; with side effects, the lane
+    # id is recomputed where this is called.
+    return fx.Int32(
+        _llvm_d.InlineAsmOp(
+            T.i32,
+            [],
+            "v_mbcnt_lo_u32_b32 $0, -1, 0\n v_mbcnt_hi_u32_b32 $0, -1, $0",
+            "=v",
+            has_side_effects=True,
+        ).res
+    )
 
 
 def _tail_map(bid, nseq, units, per):
@@ -526,7 +570,6 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
         v4f32 = fx.Vector.make_type(4, fx.Float32)
         v8bf16 = fx.Vector.make_type(8, fx.BFloat16)
         v4bf16 = fx.Vector.make_type(4, fx.BFloat16)
-        v2bf16 = fx.Vector.make_type(2, fx.BFloat16)
         zero_i = fx.Int32(0)
         true_ = zero_i == fx.Int32(0)
         false_ = zero_i != fx.Int32(0)
@@ -549,7 +592,8 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
         psc_base = lse_base + ngroups * fx.Int64(ROWS * SP * 4)
 
         if fx.const_expr(Q16):
-            # two waves per SIMD: pin the AGPR budget to the PV accumulators
+            # two waves per SIMD: pin the AGPR budget to the PV accumulators (raw asm:
+            # FlyDSL 0.6.0 has no stable API for a kernel's AGPR budget)
             _llvm_d.InlineAsmOp(
                 None, [], "; q16 agpr budget", "~{a127}", has_side_effects=True
             )
@@ -567,6 +611,11 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
 
         def lds_ldf(ptr, idx):
             return fx.Float32(fx.ptr_load(ptr + idx))
+
+        def fence():
+            # Raw rocdl op: sched_barrier is not in fx.rocdl.__all__; the stable sched_*
+            # helpers are sched_group_barriers, not a fence.
+            fx.rocdl.sched_barrier(0)
 
         seq_c = (seq < nseq).select(seq, zero_i)
         kv_md = None
@@ -702,7 +751,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
             rb_qrow, rb_h0, rb_ok = [], [], []
             NRBW = 1 if RQ else (ROWS // 32 if RD else RB)
             if fx.const_expr(RQ or RD):
-                wv = fx.Int32(fx.rocdl.readfirstlane(T.i32, wave.ir_value()))
+                wv = cu.wave_uniform_i32(wave)
             for rb in fx.range_constexpr(NRBW):
                 if fx.const_expr(RQ):
                     rq_row = (jb0 + wv * fx.Int32(2)) * fx.Int32(16) + (
@@ -904,12 +953,8 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                         nexp = fx.Int32(127) - ex
                         for k, q_, y in ys:
                             qv = [fp8_scaled(fx.Float32(y[i]), nexp) for i in range(4)]
-                            pkq = fx.rocdl.cvt_pk_fp8_f32(
-                                T.i32, qv[0], qv[1], fx.Int32(0), False
-                            )
-                            pkq = fx.rocdl.cvt_pk_fp8_f32(
-                                T.i32, qv[2], qv[3], pkq, True
-                            )
+                            pkq = _pk_fp8(qv[0], qv[1], fx.Int32(0), False)
+                            pkq = _pk_fp8(qv[2], qv[3], pkq, True)
                             pkq = empty_r.select(fx.Int32(0x7F7F7F7F), fx.Int32(pkq))
                             fx.ptr_store(
                                 fx.Vector.from_elements([pkq], fx.Int32).bitcast(
@@ -987,6 +1032,8 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                 def merge_own(j, own):
                     rc = wv * fx.Int32(32) + n32
                     qrl, hdl, okl = row_meta(rc)
+                    # Raw asm: FlyDSL 0.6.0 has no stable opaque value; pin_i32 of
+                    # kernels_common is a pure i32 asm, this f32 one has side effects.
                     ipm = fx.Float32(
                         _llvm_d.InlineAsmOp(
                             T.f32,
@@ -1067,6 +1114,8 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                 v16f32 = fx.Vector.make_type(16, fx.Float32)
                 hq = lane // fx.Int32(32)
                 r32 = lane % fx.Int32(32)
+                # Raw alias scope of the LDS DMA (no stable FlyDSL 0.6.0 op takes one):
+                # LDS accesses made with later tiles' DMA in flight are noalias to it.
                 _dom = '#llvm.alias_scope_domain<id = distinct[0]<>, description = "rqlds">'
                 _dma_scope = _ir.Attribute.parse(
                     f"#llvm.alias_scope<id = distinct[1]<>, domain = {_dom}>"
@@ -1075,9 +1124,6 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                 KPD = 2
                 PVD = 3
 
-                def fence():
-                    fx.rocdl.sched_barrier(0)
-
                 def early_tickets():
                     tkv = zero_i
                     if wave == zero_i:
@@ -1085,6 +1131,8 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                     return tkv
 
                 def lds_barrier():
+                    # Raw asm, not fx.gpu.barrier: with that the backend also waits on
+                    # vmcnt, i.e. on the DMA in flight for later tiles.
                     _llvm_d.InlineAsmOp(
                         None,
                         [],
@@ -1094,6 +1142,8 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                     )
 
                 def anchor(x, cls):
+                    # Raw asm: FlyDSL 0.6.0 has no stable identity in a chosen register
+                    # class.
                     return fx.Vector(
                         _llvm_d.InlineAsmOp(
                             x.ir_value().type,
@@ -1104,6 +1154,8 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                     )
 
                 def lds_rd(off, ty, align):
+                    # Raw llvm.load: fx.generic_load and fx.ptr_load cannot attach the
+                    # alias scope.
                     return fx.Vector(
                         _llvm_d.LoadOp(
                             ty,
@@ -1116,30 +1168,42 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                 def lds_rd16(off):
                     return lds_rd(off, v4i32, 16)
 
-                def lds_wr16(off, val):
+                def lds_wr(val, off, align, scopes=None):
+                    # Raw llvm.store: fx.generic_store takes its alignment from the
+                    # pointer type and, like fx.ptr_store, cannot attach an alias scope.
                     _llvm_d.StoreOp(
-                        _arith.unwrap(val),
+                        fx.as_ir_value(val),
                         fx.to_llvm_ptr(p_rq + off),
-                        alignment=16,
-                        noalias_scopes=DMA_AS,
+                        alignment=align,
+                        noalias_scopes=scopes,
                     )
 
+                def lds_wr16(off, val):
+                    lds_wr(val, off, 16, DMA_AS)
+
                 def lds_tr(off):
+                    # Raw rocdl op, not the cdna4.LDSReadTrans16_64b copy atom: that
+                    # cannot attach the alias scope.
                     return fx.Vector(
                         fx.rocdl.ds_read_tr16_b64(
                             v4bf16, fx.to_llvm_ptr(p_rq + off), noalias_scopes=DMA_AS
                         ).result
                     )
 
-                def dma16(gaddr, off, nt=False):
+                def dma(gptr, off, size, nt=False):
+                    # Raw rocdl op, not a cdna4.GlobalLoadAsyncLDS atom: no alias scope,
+                    # no cache policy, and completion by wait_asyncmark, not vmcnt.
                     _rocdl_d.global_load_lds(
-                        fx.to_llvm_ptr(cu._to_ptr_global(gaddr)),
+                        gptr,
                         fx.to_llvm_ptr(p_rq + off),
-                        16,
+                        size,
                         0,
                         aux=_ir.IntegerAttr.get(T.i32, CPOL_NT) if nt else None,
                         alias_scopes=DMA_AS,
                     )
+
+                def dma16(gaddr, off, nt=False):
+                    dma(fx.to_llvm_ptr(cu._to_ptr_global(gaddr)), off, 16, nt)
 
                 def kslot(c, k):
                     return fx.Int32(16) * (
@@ -1183,9 +1247,10 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                         f()
                         fence()
 
-                # inline asm keeps the accumulator in AGPRs and the operands in VGPRs. The backend's
-                # hazard recognizer does not see it: `fresh` (operand just written by VALU) needs 2
-                # wait states, `last` the MFMA -> VALU read of the accumulator
+                # Raw asm MFMA, not an fx.rocdl.MFMA atom with fx.gemm: it keeps the
+                # accumulator in AGPRs and the operands in VGPRs. The backend's hazard
+                # recognizer does not see it: `fresh` (operand just written by VALU)
+                # needs 2 wait states, `last` the MFMA -> VALU read of the accumulator
                 def pv_mfma(va, pb, acc, last, fresh=False):
                     tail = "\n s_nop 7\n s_nop 7\n s_nop 3" if last else ""
                     return fx.Vector(
@@ -1240,19 +1305,12 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                             kidx = t * fx.Int32(KTL) + kk
                             ok = (kidx < kvlen) & (t < t1)
                             ga = ibase + fx.Int64(ok.select(kidx, zero_i)) * fx.Int64(4)
-                            _rocdl_d.global_load_lds(
+                            dma(
                                 fx.to_llvm_ptr(cu._to_ptr_global(ga)),
-                                fx.to_llvm_ptr(
-                                    p_rq
-                                    + (
-                                        ix_off(t, rq_vw[p])
-                                        + fx.Int32(256 * u)
-                                        + lane * fx.Int32(4)
-                                    )
-                                ),
+                                ix_off(t, rq_vw[p])
+                                + fx.Int32(256 * u)
+                                + lane * fx.Int32(4),
                                 4,
-                                0,
-                                alias_scopes=DMA_AS,
                             )
 
                 def idx_lds(t):
@@ -1394,14 +1452,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                             wds = []
                             for wd in fx.range_constexpr(2):
                                 for sel in fx.range_constexpr(2):
-                                    pr = fx.Vector(
-                                        fx.rocdl.cvt_scalef32_pk_bf16_fp8(
-                                            v2bf16,
-                                            fx.Int32(src[ri][wd]).ir_value(),
-                                            scl.ir_value(),
-                                            bool(sel),
-                                        )
-                                    )
+                                    pr = _fp8_bf16x2(src[ri][wd], scl, sel)
                                     wds.append(pr.bitcast(fx.Int32)[0])
                             lds_wr16(
                                 st_["vb"] + dq_dst[ri],
@@ -1424,6 +1475,8 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                     ).bitcast(fx.BFloat16)
 
                 def qk_mfma(st, op, ksc, sc):
+                    # Raw MFMA, not cdna4.MFMA_Scale / MFMA with fx.gemm: gemm takes
+                    # register fragments, these are SSA vectors.
                     if fx.const_expr(st < 7):
                         return fx.Vector(
                             fx.rocdl.mfma_scale_f32_32x32x64_f8f6f4(
@@ -1506,10 +1559,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                             inside = ((la0 <= zero_i) & (a1 - kb >= fx.Int32(28))) | (
                                 (lb0 <= zero_i) & (b1 - kb >= fx.Int32(28))
                             )
-                            nmask = fx.Int64(
-                                fx.rocdl.ballot(T.i64, (inside == false_).ir_value())
-                            )
-                            if nmask != fx.Int64(0):
+                            if _any_lane(inside == false_):
                                 ss = bmask()
                         st_["ss"] = ss
 
@@ -1613,6 +1663,8 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                     return [step(n) for n in range(32)]
 
                 def rescale_all(accs, alpha):
+                    # Raw asm, not accs[j] * alpha: FlyDSL 0.6.0 has no stable AGPR
+                    # placement; each element is scaled in its AGPR through one VGPR.
                     out = []
                     for j in fx.range_constexpr(NACC):
                         els = []
@@ -1636,9 +1688,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
 
                 def rescale(accs, alpha, m_run):
                     ne = (alpha != fx.Float32(1.0)) & (m_run != ninf)
-                    need = fx.Int64(fx.rocdl.ballot(T.i64, ne.ir_value())) != fx.Int64(
-                        0
-                    )
+                    need = _any_lane(ne)
                     if need:
                         accs = rescale_all(accs, alpha)
                     return accs
@@ -1652,12 +1702,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                     slot, myx, tk_lane = protocol_entry()
                 NACC = 16
                 acc0 = fx.Vector.filled(16, 0.0, fx.Float32)
-                acc0s = [
-                    _llvm_d.InlineAsmOp(
-                        v16f32, [acc0.ir_value()], "; acc $0", "=a,0"
-                    ).res
-                    for _ in range(NACC)
-                ]
+                acc0s = [_acc_pin(acc0) for _ in range(NACC)]
                 nits = t1 - t0
                 if fx.const_expr(NVB_RQ == 1):
                     fx.rocdl.s_waitcnt(vmcnt=VG * (DD - 1))
@@ -1843,15 +1888,10 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                         kidx = t * fx.Int32(KTL) + kk
                         ok = (kidx < kvlen) & (t < t1)
                         ga = ibase + fx.Int64(ok.select(kidx, zero_i)) * fx.Int64(4)
-                        _rocdl_d.global_load_lds(
+                        dma(
                             fx.to_llvm_ptr(cu._to_ptr_global(ga)),
-                            fx.to_llvm_ptr(
-                                p_rq
-                                + (ix_off(t) + fx.Int32(256 * u) + lane * fx.Int32(4))
-                            ),
+                            ix_off(t) + fx.Int32(256 * u) + lane * fx.Int32(4),
                             4,
-                            0,
-                            alias_scopes=DMA_AS,
                         )
 
                 def idx_lds(t):
@@ -1957,14 +1997,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                             wds = []
                             for wd in fx.range_constexpr(2):
                                 for sel in fx.range_constexpr(2):
-                                    pr = fx.Vector(
-                                        fx.rocdl.cvt_scalef32_pk_bf16_fp8(
-                                            v2bf16,
-                                            fx.Int32(src[r][wd]).ir_value(),
-                                            scl.ir_value(),
-                                            bool(sel),
-                                        )
-                                    )
+                                    pr = _fp8_bf16x2(src[r][wd], scl, sel)
                                     wds.append(pr.bitcast(fx.Int32)[0])
                             lds_wr16(
                                 st_["vb"] + dqa_dst + fx.Int32(4096 * r),
@@ -2180,6 +2213,8 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                                 ops = st_["ops"]
                                 if fx.const_expr(st + KPD < 11):
                                     ops.append(k_op(st_["kfb"], st_["krb"], st + KPD))
+                                # Raw MFMA, not cdna4.MFMA_Scale / MFMA with fx.gemm:
+                                # gemm takes register fragments, these are SSA vectors.
                                 if fx.const_expr(st < 7):
                                     st_["sc"] = fx.Vector(
                                         fx.rocdl.mfma_scale_f32_32x32x64_f8f6f4(
@@ -2231,14 +2266,11 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                             pb = fx.Vector.from_elements(
                                 pf[4 * j : 4 * j + 4], fx.Float32
                             ).to(fx.BFloat16)
-                            _llvm_d.StoreOp(
-                                _arith.unwrap(pb.bitcast(fx.Int32)),
-                                fx.to_llvm_ptr(
-                                    p_rq
-                                    + (p_off(sm_row, fx.Int32(j)) + hq * fx.Int32(8))
-                                ),
-                                alignment=8,
-                                noalias_scopes=DMA_AS,
+                            lds_wr(
+                                pb.bitcast(fx.Int32),
+                                p_off(sm_row, fx.Int32(j)) + hq * fx.Int32(8),
+                                8,
+                                DMA_AS,
                             )
 
                     def softmax_steps(t, sc, m_run, l_run, masked, out):
@@ -2287,14 +2319,11 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                                 fx.Float32(1.0), st_["alpha"]
                             )
                             if sm_first:
-                                _llvm_d.StoreOp(
-                                    _arith.unwrap(a_acc),
-                                    fx.to_llvm_ptr(
-                                        p_rq
-                                        + (fx.Int32(RD_A_OFF) + sm_row * fx.Int32(4))
-                                    ),
-                                    alignment=4,
-                                    noalias_scopes=DMA_AS,
+                                lds_wr(
+                                    a_acc,
+                                    fx.Int32(RD_A_OFF) + sm_row * fx.Int32(4),
+                                    4,
+                                    DMA_AS,
                                 )
                             out.extend([st_["mn"], l_run * st_["alpha"] + ps])
 
@@ -2405,9 +2434,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                     ne = al[0] != fx.Float32(1.0)
                     for rb in fx.range_constexpr(1, NPB):
                         ne = ne | (al[rb] != fx.Float32(1.0))
-                    need = fx.Int64(fx.rocdl.ballot(T.i64, ne.ir_value())) != fx.Int64(
-                        0
-                    )
+                    need = _any_lane(ne)
                     if need:
                         accs = [
                             rescale_blk(accs[ai], al[ai % NPB]) for ai in range(NACC)
@@ -2415,6 +2442,8 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                     return accs
 
                 def rescale_blk(a, alpha, n=16):
+                    # Raw asm, not a * alpha: FlyDSL 0.6.0 has no stable AGPR placement;
+                    # each element is scaled in its AGPR through one VGPR.
                     st2 = _llvm_d.StructType.get_literal([T.f32, T.f32])
                     els = []
                     for i in fx.range_constexpr(n):
@@ -2499,6 +2528,8 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                             if fx.const_expr(n + KPF < len(QK_ORDER)):
                                 ops[n + KPF] = k_op(ph, *QK_ORDER[n + KPF])
                             kb, st = QK_ORDER[n]
+                            # Raw MFMA, not cdna4.MFMA_Scale / MFMA with fx.gemm:
+                            # gemm takes register fragments, these are SSA vectors.
                             if fx.const_expr(st < 4):
                                 sc[kb] = fx.Vector(
                                     fx.rocdl.mfma_scale_f32_16x16x128_f8f6f4(
@@ -2577,21 +2608,18 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                             pbv = fx.Vector.from_elements(
                                 pf[4 * kb : 4 * kb + 4], fx.Float32
                             ).to(fx.BFloat16)
-                            _llvm_d.StoreOp(
-                                _arith.unwrap(pbv.bitcast(fx.Int32)),
-                                fx.to_llvm_ptr(
-                                    p_rq
-                                    + at(
-                                        pw_b,
-                                        (
-                                            pb_ + 32 * kb
-                                            if isinstance(pb_, int)
-                                            else pb_ + fx.Int32(32 * kb)
-                                        ),
-                                    )
+                            lds_wr(
+                                pbv.bitcast(fx.Int32),
+                                at(
+                                    pw_b,
+                                    (
+                                        pb_ + 32 * kb
+                                        if isinstance(pb_, int)
+                                        else pb_ + fx.Int32(32 * kb)
+                                    ),
                                 ),
-                                alignment=8,
-                                noalias_scopes=DMA_AS,
+                                8,
+                                DMA_AS,
                             )
                         ps = pf[0]
                         for r in fx.range_constexpr(1, 8):
@@ -2599,12 +2627,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                         ps = plswap_f(plswap_f(ps, 16, _fadd), 32, _fadd)
                         a_acc = (m_run == ninf).select(fx.Float32(1.0), alpha)
                         if sm_first:
-                            _llvm_d.StoreOp(
-                                _arith.unwrap(a_acc),
-                                fx.to_llvm_ptr(p_rq + at(aw_b, ro(ph, 2, ABUF))),
-                                alignment=4,
-                                noalias_scopes=DMA_AS,
-                            )
+                            lds_wr(a_acc, at(aw_b, ro(ph, 2, ABUF)), 4, DMA_AS)
                         return mn, l_run * alpha + ps
 
                     def qk_step(q16, ph, m_run, l_run, lim, tt, bnd):
@@ -2677,15 +2700,8 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                                 wds = []
                                 for wd in fx.range_constexpr(2):
                                     for sel in fx.range_constexpr(2):
-                                        pr = fx.Vector(
-                                            fx.rocdl.cvt_scalef32_pk_bf16_fp8(
-                                                v2bf16,
-                                                fx.Int32(
-                                                    st_["src"][j][2 * e + wd]
-                                                ).ir_value(),
-                                                scl.ir_value(),
-                                                bool(sel),
-                                            )
+                                        pr = _fp8_bf16x2(
+                                            st_["src"][j][2 * e + wd], scl, sel
                                         )
                                         wds.append(pr.bitcast(fx.Int32)[0])
                                 c = (2 * j + e) & 3
@@ -2822,9 +2838,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                         ne = al[0] != fx.Float32(1.0)
                         for rb in fx.range_constexpr(1, NPB):
                             ne = ne | (al[rb] != fx.Float32(1.0))
-                        need = fx.Int64(
-                            fx.rocdl.ballot(T.i64, ne.ir_value())
-                        ) != fx.Int64(0)
+                        need = _any_lane(ne)
                         if need:
                             accs = [
                                 rescale_blk(accs[ai], al[ai % NPB])
@@ -2875,6 +2889,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                         PV16_SEQ = [(blk, rb) for blk in range(8) for rb in range(RB)]
 
                         def pv16_mfma(va, pb, acc):
+                            # Raw asm MFMA, as pv_mfma: the accumulator stays in AGPRs.
                             return fx.Vector(
                                 _llvm_d.InlineAsmOp(
                                     v4f32,
@@ -2990,9 +3005,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                             ne = al[0] != fx.Float32(1.0)
                             for rb in fx.range_constexpr(1, RB):
                                 ne = ne | (al[rb] != fx.Float32(1.0))
-                            need = fx.Int64(
-                                fx.rocdl.ballot(T.i64, ne.ir_value())
-                            ) != fx.Int64(0)
+                            need = _any_lane(ne)
                             if need:
                                 accs = [
                                     rescale_blk(accs[ai], al[ai % RB], 4)
@@ -3018,18 +3031,13 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                     def dma_ix(q, ph):
                         for u, kk in enumerate(kd_list):
                             ga = ibase + fx.Int64(ix_clamp(ptile(q), kk)) * fx.Int64(4)
-                            _rocdl_d.global_load_lds(
+                            dma(
                                 fx.to_llvm_ptr(cu._to_ptr_global(ga)),
-                                fx.to_llvm_ptr(
-                                    p_rq
-                                    + at(
-                                        wv * fx.Int32(512),
-                                        ro(ph, NIX, 2048, RQ_IX_OFF + 256 * u),
-                                    )
+                                at(
+                                    wv * fx.Int32(512),
+                                    ro(ph, NIX, 2048, RQ_IX_OFF + 256 * u),
                                 ),
                                 4,
-                                0,
-                                alias_scopes=DMA_AS,
                             )
 
                     def dma_kv(rows, ph):
@@ -3156,34 +3164,17 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                             )
                         if sm_first:
                             if fx.const_expr(Q16_OSC):
-                                _llvm_d.StoreOp(
-                                    _arith.unwrap(osc),
-                                    fx.to_llvm_ptr(
-                                        p_rq
-                                        + (
-                                            fx.Int32(RD_ML_OFF + 8 * ROWS)
-                                            + sm_row * fx.Int32(4)
-                                        )
-                                    ),
-                                    alignment=4,
+                                lds_wr(
+                                    osc,
+                                    fx.Int32(RD_ML_OFF + 8 * ROWS)
+                                    + sm_row * fx.Int32(4),
+                                    4,
                                 )
-                            _llvm_d.StoreOp(
-                                _arith.unwrap(m_l),
-                                fx.to_llvm_ptr(
-                                    p_rq + (fx.Int32(RD_ML_OFF) + sm_row * fx.Int32(4))
-                                ),
-                                alignment=4,
-                            )
-                            _llvm_d.StoreOp(
-                                _arith.unwrap(l_l),
-                                fx.to_llvm_ptr(
-                                    p_rq
-                                    + (
-                                        fx.Int32(RD_ML_OFF + 4 * ROWS)
-                                        + sm_row * fx.Int32(4)
-                                    )
-                                ),
-                                alignment=4,
+                            lds_wr(m_l, fx.Int32(RD_ML_OFF) + sm_row * fx.Int32(4), 4)
+                            lds_wr(
+                                l_l,
+                                fx.Int32(RD_ML_OFF + 4 * ROWS) + sm_row * fx.Int32(4),
+                                4,
                             )
                         lds_barrier()
                         lds_barrier()
@@ -3193,11 +3184,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                             m_l,
                             l_l,
                             [
-                                fx.Vector(
-                                    _llvm_d.InlineAsmOp(
-                                        v16f32, [acc0z.ir_value()], "; acc $0", "=a,0"
-                                    ).res
-                                )
+                                fx.Vector(_acc_pin(acc0z))
                                 for _ in range(0 if PV16R else NACC)
                             ],
                         )
@@ -3237,17 +3224,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                     def pv_body(v16):
                         nacc = 8 * RB if v16 else NACC
                         az = fx.Vector.filled(4 if v16 else 16, 0.0, fx.Float32)
-                        acc_c = [
-                            fx.Vector(
-                                _llvm_d.InlineAsmOp(
-                                    v4f32 if v16 else v16f32,
-                                    [az.ir_value()],
-                                    "; acc $0",
-                                    "=a,0",
-                                ).res
-                            )
-                            for _ in range(nacc)
-                        ]
+                        acc_c = [fx.Vector(_acc_pin(az)) for _ in range(nacc)]
                         nva = (nits > zero_i).select(nits, zero_i)
                         nv = (nva > fx.Int32(DD)).select(nva - fx.Int32(DD), zero_i)
                         ngv = nv >> fx.Int32(2)
@@ -3274,10 +3251,11 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                                 acc_l = acc_r
                         if nits <= zero_i:
                             lds_barrier()
-                        # drain the PV role's DMAs before the epilogue reuses the tile rings; the s_nops
-                        # cover the inline-asm MFMA -> VALU accumulator read
+                        # drain the PV role's DMAs before the epilogue reuses the rings
                         fx.rocdl.s_waitcnt(vmcnt=0)
                         lds_barrier()
+                        # Raw asm (FlyDSL 0.6.0 has no stable s_nop): wait states for
+                        # the inline-asm MFMA -> VALU accumulator read
                         _llvm_d.InlineAsmOp(
                             None,
                             [],
@@ -3288,16 +3266,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                         return acc_l
 
                     def q16_store(acc_l, v16):
-                        ln_ = fx.Int32(
-                            _llvm_d.InlineAsmOp(
-                                T.i32,
-                                [],
-                                "v_mbcnt_lo_u32_b32 $0, -1, 0\n"
-                                " v_mbcnt_hi_u32_b32 $0, -1, $0",
-                                "=v",
-                                has_side_effects=True,
-                            ).res
-                        )
+                        ln_ = _lane_asm()
                         m_ = ln_ & fx.Int32(15)
                         g_ = ln_ >> fx.Int32(4)
                         hq_ = ln_ >> fx.Int32(5)
@@ -3306,6 +3275,8 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                         qo_wb = wv * fx.Int32(ROWS * Q_OBP)
 
                         def acc_rd(a, i):
+                            # Raw asm: FlyDSL 0.6.0 has no stable opaque value; with
+                            # side effects the AGPR read stays after pv_body's s_nops.
                             return fx.Float32(
                                 _llvm_d.InlineAsmOp(
                                     T.f32,
@@ -3330,7 +3301,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                                 )[0]
                             )
                             for nt in fx.range_constexpr(8 if v16 else 16):
-                                fx.rocdl.sched_barrier(0)
+                                fence()
                                 if fx.const_expr(v16):
                                     a = acc_l[nt * RB + rb]
                                     av = [acc_rd(a, i) for i in range(4)]
@@ -3344,12 +3315,10 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                                 v_ = (fx.Vector.from_elements(av, fx.Float32) * osc).to(
                                     fx.BFloat16
                                 )
-                                _llvm_d.StoreOp(
-                                    _arith.unwrap(v_.bitcast(fx.Int32)),
-                                    fx.to_llvm_ptr(
-                                        p_rq + (qo_wb + row * fx.Int32(Q_OBP) + col)
-                                    ),
-                                    alignment=8,
+                                lds_wr(
+                                    v_.bitcast(fx.Int32),
+                                    qo_wb + row * fx.Int32(Q_OBP) + col,
+                                    8,
                                 )
                         for k in fx.range_constexpr(ROWS // 4):
                             qo_rr = fx.Int32(4 * k) + g_
@@ -3379,16 +3348,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                         m_l, l_l, acc_l = qk_role()
                     else:
                         m_l, l_l, acc_l = pv_role()
-                    lane_x = fx.Int32(
-                        _llvm_d.InlineAsmOp(
-                            T.i32,
-                            [],
-                            "v_mbcnt_lo_u32_b32 $0, -1, 0\n"
-                            " v_mbcnt_hi_u32_b32 $0, -1, $0",
-                            "=v",
-                            has_side_effects=True,
-                        ).res
-                    )
+                    lane_x = _lane_asm()
                     tid = wv * fx.Int32(WAVE) + lane_x
                     wave = tid >> fx.Int32(6)
                     lane = tid & fx.Int32(WAVE - 1)
@@ -3397,7 +3357,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                     gsh = g * fx.Int32(8)
                     hq = lane >> fx.Int32(5)
                     r32 = lane & fx.Int32(31)
-                    wv = fx.Int32(fx.rocdl.readfirstlane(T.i32, wave.ir_value()))
+                    wv = cu.wave_uniform_i32(wave)
                     if fx.const_expr(MERGED):
                         tk_lane = ticket_lane(slot, lane)
                 else:
@@ -3418,12 +3378,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                     sc0l = []
                     run_gen(qk_steps(t0, sc0l))
                     acc0 = fx.Vector.filled(16, 0.0, fx.Float32)
-                    acc0s = [
-                        _llvm_d.InlineAsmOp(
-                            v16f32, [acc0.ir_value()], "; acc $0", "=a,0"
-                        ).res
-                        for _ in range(NACC)
-                    ]
+                    acc0s = [_acc_pin(acc0) for _ in range(NACC)]
                     NSCV = len(sc0l)
                     init = [ninf.ir_value(), fx.Float32(0.0).ir_value()]
                     init += [x.ir_value() for x in sc0l]
@@ -3508,20 +3463,9 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                 if fx.const_expr(Q16):
                     pass
                 elif qk_wave & sm_first:
-                    _llvm_d.StoreOp(
-                        _arith.unwrap(m_l),
-                        fx.to_llvm_ptr(
-                            p_rq + (fx.Int32(RD_ML_OFF) + sm_row * fx.Int32(4))
-                        ),
-                        alignment=4,
-                    )
-                    _llvm_d.StoreOp(
-                        _arith.unwrap(l_l),
-                        fx.to_llvm_ptr(
-                            p_rq
-                            + (fx.Int32(RD_ML_OFF + 4 * ROWS) + sm_row * fx.Int32(4))
-                        ),
-                        alignment=4,
+                    lds_wr(m_l, fx.Int32(RD_ML_OFF) + sm_row * fx.Int32(4), 4)
+                    lds_wr(
+                        l_l, fx.Int32(RD_ML_OFF + 4 * ROWS) + sm_row * fx.Int32(4), 4
                     )
                 if fx.const_expr(not Q16):
                     lds_barrier()
@@ -3640,17 +3584,13 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                     a, b = raw[0:4], raw[4:8]
 
                     def mix(own, oth, bank_mask):
+                        # DPP move with a bank mask and `own` as the old value:
+                        # fx.shuffle_xor takes neither.
                         return fx.Vector.from_elements(
                             [
                                 fx.Int32(
-                                    fx.rocdl.update_dpp(
-                                        T.i32,
-                                        fx.Int32(own[i]).ir_value(),
-                                        fx.Int32(oth[i]).ir_value(),
-                                        0x128,
-                                        0xF,
-                                        bank_mask,
-                                        False,
+                                    update_dpp_i32(
+                                        own[i], oth[i], 0x128, 0xF, bank_mask, False
                                     )
                                 )
                                 for i in range(4)
@@ -3667,7 +3607,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                 rows_pf = [idx_row(t0 + fx.Int32(j)) for j in range(2)]
 
                 qfr, qscl, qrf = load_q()
-                fx.rocdl.sched_barrier(0)
+                fence()
                 kv_pf = load_kv(rows_pf[0])
 
                 if fx.const_expr(MERGED):
@@ -3686,6 +3626,8 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                     scs = []
                     for rb in fx.range_constexpr(RB):
                         sc = fx.Vector.filled(4, 0.0, fx.Float32)
+                        # Raw MFMAs (both loops), not cdna4.MFMA_Scale / MFMA with
+                        # fx.gemm: gemm takes register fragments, these are SSA vectors.
                         for cc in fx.range_constexpr(4):
                             sc = fx.Vector(
                                 fx.rocdl.mfma_scale_f32_16x16x128_f8f6f4(
@@ -3721,14 +3663,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                             parts = []
                             for wd in fx.range_constexpr(4):
                                 for sel in fx.range_constexpr(2):
-                                    pr = fx.Vector(
-                                        fx.rocdl.cvt_scalef32_pk_bf16_fp8(
-                                            v2bf16,
-                                            fx.Int32(src[wd]).ir_value(),
-                                            scl.ir_value(),
-                                            bool(sel),
-                                        )
-                                    )
+                                    pr = _fp8_bf16x2(src[wd], scl, sel)
                                     parts += [pr[0], pr[1]]
                             vv = fx.Vector.from_elements(parts, fx.BFloat16)
                             fx.ptr_store(
@@ -3753,9 +3688,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                                 ((a0_ <= tbase) & (a1_ >= tend))
                                 | ((b0_ <= tbase) & (b1_ >= tend))
                             )
-                    kpart = fx.Int64(
-                        fx.rocdl.ballot(T.i64, (kfull == false_).ir_value())
-                    ) != fx.Int64(0)
+                    kpart = _any_lane(kfull == false_)
                     if kpart:
                         kval = []
                         for i in fx.range_constexpr(4):
@@ -3848,9 +3781,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                     ne = alpha[0] != fx.Float32(1.0)
                     for rb in fx.range_constexpr(1, RB):
                         ne = ne | (alpha[rb] != fx.Float32(1.0))
-                    need = fx.Int64(fx.rocdl.ballot(T.i64, ne.ir_value())) != fx.Int64(
-                        0
-                    )
+                    need = _any_lane(ne)
                     accs = [
                         [fx.Vector(accs[rb][nt]) for nt in range(8)] for rb in range(RB)
                     ]
@@ -3873,6 +3804,8 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                                     + dvb
                                     + (m % fx.Int32(4)) * fx.Int32(4)
                                 )
+                                # Raw rocdl op, not a cdna4.LDSReadTrans16_64b atom:
+                                # that copies tensor slices, this is one SSA read.
                                 halves.append(
                                     fx.Vector(
                                         fx.rocdl.ds_read_tr16_b64(
@@ -3885,6 +3818,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                                 + [halves[1][i] for i in range(4)],
                                 fx.BFloat16,
                             )
+                            # Raw MFMA, as for QK above: SSA vectors, not fragments.
                             for rb in fx.range_constexpr(RB):
                                 a[rb] = fx.Vector(
                                     fx.rocdl.mfma_f32_16x16x32_bf16(
@@ -4037,23 +3971,15 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                         if wv < fx.Int32(4):
                             for nt in fx.range_constexpr(NACCW):
                                 if fx.const_expr(nt % 2 == 0 or MERGED):
-                                    fx.rocdl.sched_barrier(0)
+                                    fence()
                                 v_ = (acc_fin[rb][nt] * osc).to(fx.BFloat16)
-                                _llvm_d.StoreOp(
-                                    _arith.unwrap(v_.bitcast(fx.Int32)),
-                                    fx.to_llvm_ptr(
-                                        p_rq
-                                        + (
-                                            qo_wb
-                                            + (fx.Int32(32 * rb) + r32)
-                                            * fx.Int32(Q_OBP)
-                                            + fx.Int32(
-                                                2 * (32 * (nt // 4) + 8 * (nt % 4))
-                                            )
-                                            + hq * fx.Int32(8)
-                                        )
-                                    ),
-                                    alignment=8,
+                                lds_wr(
+                                    v_.bitcast(fx.Int32),
+                                    qo_wb
+                                    + (fx.Int32(32 * rb) + r32) * fx.Int32(Q_OBP)
+                                    + fx.Int32(2 * (32 * (nt // 4) + 8 * (nt % 4)))
+                                    + hq * fx.Int32(8),
+                                    8,
                                 )
                             # all LDS reads ahead of the (asm) stores: one wait
                             qo_rows = [
@@ -4138,12 +4064,8 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                                 qv = [
                                     fp8_scaled(fx.Float32(y[i]), nexp) for i in range(4)
                                 ]
-                                pk = fx.rocdl.cvt_pk_fp8_f32(
-                                    T.i32, qv[0], qv[1], fx.Int32(0), False
-                                )
-                                pk = fx.rocdl.cvt_pk_fp8_f32(
-                                    T.i32, qv[2], qv[3], pk, True
-                                )
+                                pk = _pk_fp8(qv[0], qv[1], fx.Int32(0), False)
+                                pk = _pk_fp8(qv[2], qv[3], pk, True)
                                 pk = empty_r.select(fx.Int32(0x7F7F7F7F), fx.Int32(pk))
                                 pkb = fx.Vector.from_elements([pk], fx.Int32).bitcast(
                                     fx.Uint8
@@ -4321,11 +4243,9 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                         ex = empty_r.select(fx.Int32(255), mxfp8_exp(amb))
                         nexp = fx.Int32(127) - ex
                         qv = [fp8_scaled(fx.Float32(y[i]), nexp) for i in range(EPT)]
-                        pk = fx.rocdl.cvt_pk_fp8_f32(
-                            T.i32, qv[0], qv[1], fx.Int32(0), False
-                        )
+                        pk = _pk_fp8(qv[0], qv[1], fx.Int32(0), False)
                         if fx.const_expr(EPT == 4):
-                            pk = fx.rocdl.cvt_pk_fp8_f32(T.i32, qv[2], qv[3], pk, True)
+                            pk = _pk_fp8(qv[2], qv[3], pk, True)
                         pk = empty_r.select(fx.Int32(0x7F7F7F7F), fx.Int32(pk))
                         xqrow = (q0 + qpos) if QROW_EPI else seq
                         act_x = (act & (qpos < qlen)) if QROW_EPI else act
@@ -4394,7 +4314,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                     for r in rounds:
                         snk = fx.Float32(gload(rs[r].sa, 1))
                         first[r] = (snk, pass_loads(r, zero_i, SKP0))
-                    fx.rocdl.sched_barrier(0)
+                    fence()
                     zv = fx.Vector.filled(EPT, 0.0, fx.Float32)
                     fin = {}
                     for r in rounds:
@@ -4410,7 +4330,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                         for pp, state in range(zero_i, npass, fx.Int32(1), init=init):
                             sb = fx.Int32(pp) * fx.Int32(4) + fx.Int32(SKP0)
                             ld = {r: pass_loads(r, sb, 4) for r in rounds}
-                            fx.rocdl.sched_barrier(0)
+                            fence()
                             nxt = []
                             for ir, r in enumerate(rounds):
                                 st = (
@@ -4472,7 +4392,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                             pvs = [fx.Vector(pld(pa[sidx], EPT)) for sidx in range(S)]
                         snk = fx.Float32(gload(sa, 1))
                         loaded[r] = (lsc, pvs, snk, pscl)
-                    fx.rocdl.sched_barrier(0)
+                    fence()
                     for r in rounds:
                         lsc, pvs, snk, pscl = loaded[r]
                         snk = snk * fx.Float32(LOG2E)
@@ -4529,18 +4449,13 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                                 for jj in fx.range_constexpr(4):
                                     for qq in fx.range_constexpr(4):
                                         nt = 4 * (4 * qd + jj) + qq
-                                        _llvm_d.StoreOp(
-                                            _arith.unwrap(acc_fin[rb][nt] * inv_l),
-                                            fx.to_llvm_ptr(
-                                                p_rq
-                                                + (
-                                                    pq_wb
-                                                    + r32 * fx.Int32(PQ_P)
-                                                    + fx.Int32(4 * (32 * jj + 8 * qq))
-                                                    + hq * fx.Int32(16)
-                                                )
-                                            ),
-                                            alignment=16,
+                                        lds_wr(
+                                            acc_fin[rb][nt] * inv_l,
+                                            pq_wb
+                                            + r32 * fx.Int32(PQ_P)
+                                            + fx.Int32(4 * (32 * jj + 8 * qq))
+                                            + hq * fx.Int32(16),
+                                            16,
                                         )
                                 for pq_i2 in fx.range_constexpr(16):
                                     pq_rr = fx.Int32(2 * pq_i2) + hq
@@ -4564,13 +4479,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                                         16,
                                     )
                                 if fx.const_expr(qd < 3):
-                                    _llvm_d.InlineAsmOp(
-                                        None,
-                                        [],
-                                        "s_waitcnt lgkmcnt(0)",
-                                        "~{memory}",
-                                        has_side_effects=True,
-                                    )
+                                    fx.rocdl.s_waitcnt(lgkmcnt=0)
                         elif fx.const_expr(Q16):
                             Q_PQP = 528
                             qp_wb = wv * fx.Int32(ROWS * Q_PQP)
@@ -4616,22 +4525,15 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                                         4,
                                     )
                                 for nt in fx.range_constexpr(NACCW):
-                                    fx.rocdl.sched_barrier(0)
+                                    fence()
                                     v_ = (pv_[nt] * sdn).to(fx.Float16)
-                                    _llvm_d.StoreOp(
-                                        _arith.unwrap(v_.bitcast(fx.Int32)),
-                                        fx.to_llvm_ptr(
-                                            p_rq
-                                            + (
-                                                qp_wb
-                                                + rloc * fx.Int32(Q_PQP)
-                                                + fx.Int32(
-                                                    2 * (32 * (nt // 4) + 8 * (nt % 4))
-                                                )
-                                                + hq * fx.Int32(8)
-                                            )
-                                        ),
-                                        alignment=8,
+                                    lds_wr(
+                                        v_.bitcast(fx.Int32),
+                                        qp_wb
+                                        + rloc * fx.Int32(Q_PQP)
+                                        + fx.Int32(2 * (32 * (nt // 4) + 8 * (nt % 4)))
+                                        + hq * fx.Int32(8),
+                                        8,
                                     )
                                 if fx.const_expr(rb == NRBE - 1):
                                     for qp_k in fx.range_constexpr(ROWS // 4):
@@ -4723,6 +4625,8 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                         bit = fx.Int64(1) << fx.Int64(split)
                         inc = bit + stay.select(bit << fx.Int64(32), fx.Int64(0))
                         av = rmw_add64_agent(slot + fx.Int64(A_OFF), inc) + inc
+                    # Raw rocdl op: FlyDSL 0.6.0 has no stable readfirstlane, and
+                    # cu.wave_uniform_i64 is two i32 reads; this is one i64 read.
                     av = fx.Int64(
                         fx.rocdl.readfirstlane(T.i64, fx.Int64(av).ir_value())
                     )
@@ -4805,21 +4709,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
     )
 
 
-# the traced bodies live in helpers the compile cache does not see: key on their source
-# (needs the .py files, which aiter installs)
-def _source_key():
-    h = hashlib.sha256()
-    d = os.path.dirname(os.path.abspath(__file__))
-    for f in ("mla_v4_decode_gfx950.py", "mla_v4_decode_common.py"):
-        with open(os.path.join(d, f), "rb") as fh:
-            h.update(fh.read())
-    return h.hexdigest()[:16]
-
-
-_SRC_KEY = _source_key()
-
-
-@functools.cache
+@per_device_cache
 def build_mla_v4_decode(cfg: V4Cfg):
     main = _emitter(cfg)
     IDLE = cfg.IDLE
@@ -4869,8 +4759,6 @@ def build_mla_v4_decode(cfg: V4Cfg):
             fields["one"] = one.Smem
         Smem = fx.union(type("Smem", (), {"__annotations__": fields}))
 
-    CFG_KEY = repr(cfg) + _SRC_KEY
-
     @flyc.kernel(name=name, known_block_size=[NT, 1, 1])
     def kernel(
         nseq: fx.Int32,
@@ -4893,9 +4781,6 @@ def build_mla_v4_decode(cfg: V4Cfg):
         hdr_ptr: fx.Pointer,
         bnd_ptr: fx.Pointer,
     ):
-        # flydsl's compile cache keys on the source and closure values only: reading
-        # CFG_KEY gives every variant (and source revision) its own binary
-        _variant = CFG_KEY
         args = (
             nseq,
             num_rows,
@@ -5091,9 +4976,9 @@ def build_mla_v4_decode(cfg: V4Cfg):
                 j, ok, rk = xcd_ranks(indptr_ptr, nseq, xcd, tl_lane, IDLE[0] // NRG)
                 hit = ok & (rk == _div_const(_div_const(k, NRG), S - 1))
                 j1 = butterfly_i32(hit.select(j + fx.Int32(1), zero), WAVE, _fadd)
-                j1 = fx.Int32(fx.rocdl.readfirstlane(T.i32, j1.ir_value()))
+                j1 = cu.wave_uniform_i32(j1)
                 seq = (j1 == zero).select(nseq, j1 - fx.Int32(1))
-            seq = fx.Int32(fx.rocdl.readfirstlane(T.i32, seq.ir_value()))
+            seq = cu.wave_uniform_i32(seq)
             seq_c = (seq < nseq).select(seq, zero)
             ptrs = (indptr_ptr,) if QSEQ else (qo_ptr, indptr_ptr)
             md = [_sload(p, seq_c + fx.Int32(i)) for p in ptrs for i in (0, 1)]
@@ -5109,11 +4994,7 @@ def build_mla_v4_decode(cfg: V4Cfg):
             )
             if two:
                 _, _, rk = xcd_ranks(indptr_ptr, nseq, xcd, tl_lane, IDLE[0] // NRG)
-                rk = fx.Int32(
-                    fx.rocdl.readlane(
-                        T.i32, rk.ir_value(), (seq >> fx.Int32(3)).ir_value()
-                    )
-                )
+                rk = _readlane(rk, seq >> fx.Int32(3))
                 pos = gpx + (rk + fx.Int32(1)) * fx.Int32(NRG * (S - 1))
                 two = (pos <= fx.Int32(IDLE[0])) | (
                     (pos <= fx.Int32(IDLE[0] + IDLE[1])) & (nt > fx.Int32(IDLE[3]))
@@ -5149,11 +5030,7 @@ def build_mla_v4_decode(cfg: V4Cfg):
             kvm = (md[0], kvlen)
             if fx.const_expr(not QSEQ):
                 kvm = kvm + (md[2], md[3] - md[2])
-            wv = fx.Int32(
-                fx.rocdl.readfirstlane(
-                    T.i32, (fx.Int32(fx.thread_idx.x) >> fx.Int32(6)).ir_value()
-                )
-            )
+            wv = cu.wave_uniform_i32(fx.Int32(fx.thread_idx.x) >> fx.Int32(6))
 
             def run(emit_b, lds_b, s_b, cps_b, w_b):
                 if c < fx.Int32(cps_b):

@@ -16,7 +16,7 @@ import torch
 import aiter
 import aiter.mla
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl import (
     flydsl_mla_decode_fwd_v4_nm,
     flydsl_mla_v4_decode_fused,
@@ -202,7 +202,7 @@ def test_mla_v4_decode(H, msq, batch, kv_len, ragged, hint=None):
     nkv = sum(kv_lens)
     nbytes = nkv * (ROW + ROPE * 2) + batch * msq * H * (ROW + ROPE * 2 + DV * 2)
     ret = {
-        "gfx": get_gfx(),
+        "gfx": get_gfx_runtime(),
         "layout": cfg.LAYOUT + ("q16" if cfg.Q16 else ""),
         "S": cfg.S,
     }
@@ -211,9 +211,9 @@ def test_mla_v4_decode(H, msq, batch, kv_len, ragged, hint=None):
         ret[f"{name} us"] = us
         ret[f"{name} TFLOPS"] = 4 * H * msq * nkv * DV / us / 1e6
         ret[f"{name} TB/s"] = nbytes / us / 1e6
-        ret[f"{name} err"] = checkAllclose(
-            ref[ok].float(), o[ok].float(), msg=f"{name}: vs fp64"
-        )
+        err = checkAllclose(ref[ok].float(), o[ok].float(), msg=f"{name}: vs fp64")
+        assert err == 0, f"{name}: {err:.2%} of elements outside rtol/atol"
+        ret[f"{name} err"] = err
         ret[f"{name} rel_l2"] = rel_l2(o[ok], ref[ok])
     base = out.clone()
     assert ret["flydsl rel_l2"] < 3e-3, ret
@@ -270,10 +270,11 @@ def test_mla_v4_decode_fused(T, H, compress_ratio, kv_len, ragged):
         candidates["asm+inverse_rope_group_quant"] = asm_chain
     hint = {4: "csa", 128: "hca"}.get(compress_ratio, "swa")
     cfg = fly_v4._plan(H, 1, T, "invrope_mxfp8", hint)
-    ret = {"gfx": get_gfx(), "layout": cfg.LAYOUT, "S": cfg.S}
+    ret = {"gfx": get_gfx_runtime(), "layout": cfg.LAYOUT, "S": cfg.S}
     for name, fn in candidates.items():
         (xq, xs), us = run_perftest(fn)
         err, rel = check_mxfp8(ref[ok], xq[ok], xs[ok], msg=f"{name}: vs fp64")
+        assert err == 0, f"{name}: {err:.2%} of elements outside rtol/atol"
         ret[f"{name} us"] = us
         ret[f"{name} err"] = err
         ret[f"{name} rel_l2"] = rel
@@ -390,7 +391,7 @@ def test_mla_v4_decode_grouped(kind, num_draft, requests, epi):
         H, num_draft, requests, epi, "hca" if kind == "hca" else "swa", grouped=True
     )
     ret = {
-        "gfx": get_gfx(),
+        "gfx": get_gfx_runtime(),
         "layout": cfg.LAYOUT + ("q16" if cfg.Q16 else ""),
         "S": cfg.S,
     }
@@ -412,9 +413,9 @@ def test_mla_v4_decode_grouped(kind, num_draft, requests, epi):
         for name, fn in candidates.items():
             o, us = run_perftest(fn)
             ret[f"{name} us"] = us
-            ret[f"{name} err"] = checkAllclose(
-                ref.float(), o.float(), msg=f"{name}: vs fp64"
-            )
+            err = checkAllclose(ref.float(), o.float(), msg=f"{name}: vs fp64")
+            assert err == 0, f"{name}: {err:.2%} of elements outside rtol/atol"
+            ret[f"{name} err"] = err
             ret[f"{name} rel_l2"] = rel_l2(o, ref)
             assert ret[f"{name} rel_l2"] < 3e-3, ret
         g0 = out_g.clone()
@@ -465,6 +466,7 @@ def test_mla_v4_decode_grouped(kind, num_draft, requests, epi):
     ):
         (xq, xs), us = run_perftest(fn)
         err, rel = check_mxfp8(ref_f, xq, xs, msg=f"{name}: vs fp64")
+        assert err == 0, f"{name}: {err:.2%} of elements outside rtol/atol"
         ret[f"{name} us"] = us
         ret[f"{name} err"] = err
         ret[f"{name} rel_l2"] = rel
@@ -556,9 +558,9 @@ def summarize(name, rows):
 
 
 def main():
-    if get_gfx() not in SUPPORTED_GFX:
+    if get_gfx_runtime() not in SUPPORTED_GFX:
         aiter.logger.warning(
-            "flydsl v4 MLA decode unsupported on %s; skipping", get_gfx()
+            "flydsl v4 MLA decode unsupported on %s; skipping", get_gfx_runtime()
         )
         return
     parser = argparse.ArgumentParser(
