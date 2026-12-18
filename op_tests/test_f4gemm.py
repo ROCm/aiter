@@ -67,7 +67,7 @@ _NOT_SUPPORTED_MARKERS = (
     "cannot get heuristic kernel",
     "kernel not in cfg_f4gemm",
     "no kernel registered for f4gemm",
-    "direct IOD requires",
+    "TAP requires",
 )
 _PS_KERNEL = "_ZN5aiter44f4gemm_bf16_mxfp4_BpreShuffle_256x256_4x4_psE"
 
@@ -577,7 +577,7 @@ def test_gemm(
 
     # Pass inputs as ARGS so run_perftest can rotate them (defeats the L2 hot-cache).
     y = torch.empty((M, N), dtype=out_dtype, device=inp["A"].device)
-    iod_unsup = None
+    tap_unsup = None
     if intype == "nvfp4":
 
         def run_asm(A, B, sA, sB, gA, gB, y):
@@ -609,14 +609,14 @@ def test_gemm(
                 y=y,
             )
 
-        if not out_fp8 and apre and knl and "_iod" in knl:
-            from aiter.ops.gemm_iod_locality import prepare_mxfp4_iod
+        if not out_fp8 and apre and knl and "_tap" in knl:
+            from aiter.ops.gemm_tap import prepare_mxfp4_tap
 
             try:
-                b_iod, sb_iod = prepare_mxfp4_iod(inp["B"], inp["sB"], M, N, K)
-                asm_args = (inp["A"], b_iod, inp["sA"], sb_iod, y)
+                b_tap, sb_tap = prepare_mxfp4_tap(inp["B"], inp["sB"], M, N, K)
+                asm_args = (inp["A"], b_tap, inp["sA"], sb_tap, y)
             except ValueError as exc:
-                iod_unsup = str(exc)
+                tap_unsup = str(exc)
                 asm_args = (inp["A"], inp["B"], inp["sA"], inp["sB"], y)
         else:
             asm_args = (inp["A"], inp["B"], inp["sA"], inp["sB"], y)
@@ -645,8 +645,8 @@ def test_gemm(
     # memory fault, shape assert, ...) must propagate, not show as a green cell.
     for name, (fn, fn_args) in candidates.items():
         try:
-            if iod_unsup is not None:
-                raise ValueError(iod_unsup)
+            if tap_unsup is not None:
+                raise ValueError(tap_unsup)
             out, us = run_perftest(
                 fn,
                 *fn_args,

@@ -1,38 +1,36 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Contiguous phase-zero IOD-local weight & scale placement for gfx1250 ASM F8/F4 GEMM."""
+"""Contiguous phase-zero TAP (Tile-Affinity Placement + GL2 Prefetch) helper for gfx1250 ASM GEMM."""
 
 from __future__ import annotations
 
 import ctypes
+import gc
 import hashlib
-import logging
-import math
 import os
 import pathlib
 import subprocess
-import time
+import threading
 import weakref
+
 import torch
 
 from aiter.jit.core import get_user_jit_dir
 
-_LOG = logging.getLogger("aiter")
-
-_MIN_COLD_POOL_BYTES = 512 * 1024 * 1024
-_MAX_CONTIG_POOL_BYTES = 8 * 1024 * 1024 * 1024
+_MAX_PAYLOAD_BYTES = (4 << 30) - 66 * (2 << 20)
 
 _PROBE_SRC = r"""
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <algorithm>
+#include <mutex>
 #include <vector>
 
-static constexpr size_t kIodPage = 2ULL << 20;
-static constexpr size_t kMaxPayloadBytes = (4ULL << 30) - 66 * kIodPage;
-static constexpr unsigned kIodVotes = 3;
-static inline unsigned iod_phase(unsigned page) { return ((page >> 2) ^ (page >> 5)) & 1; }
+static constexpr size_t kTapPage = 2ULL << 20;
+static constexpr size_t kMaxPayloadBytes = (4ULL << 30) - 66 * kTapPage;
+static constexpr unsigned kTapVotes = 3;
+static inline unsigned tap_phase(unsigned page) { return ((page >> 2) ^ (page >> 5)) & 1; }
 
 __global__ void drain_l2_ro(const uint32_t *buf, uint32_t *sink) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -40,11 +38,11 @@ __global__ void drain_l2_ro(const uint32_t *buf, uint32_t *sink) {
     if (v == 0xffffffffu) sink[0] = v;
 }
 
-__global__ void iod_page_phase_kern(const uint32_t *arena, unsigned vote, unsigned long long *t_out) {
+__global__ void tap_page_phase_kern(const uint32_t *arena, unsigned vote, unsigned long long *t_out) {
     unsigned src;
     asm volatile("s_sendmsg_rtn_b32 %0, 0x87\n\ts_wait_kmcnt 0" : "=s"(src) :: "memory");
     src = (src >> 18) & 1;
-    const uint32_t *page = arena + (size_t)blockIdx.x * (kIodPage / 4);
+    const uint32_t *page = arena + (size_t)blockIdx.x * (kTapPage / 4);
     unsigned long long t0 = 0, t1 = 0;
     uint32_t sink = 0;
     for (unsigned i = 0; i < 256; ++i) {
@@ -66,7 +64,7 @@ __global__ void iod_page_phase_kern(const uint32_t *arena, unsigned vote, unsign
 }
 
 __global__ __launch_bounds__(128)
-void iod_cluster_map_probe(uint32_t *out, int gx, int cx, int cy, int map_mode) {
+void tap_cluster_map_probe(uint32_t *out, int gx, int cx, int cy, int map_mode) {
     if (threadIdx.x == 0) {
         unsigned loc;
         asm volatile("s_sendmsg_rtn_b32 %0, 0x87\n\ts_wait_kmcnt 0" : "=s"(loc) :: "memory");
@@ -88,7 +86,7 @@ void iod_cluster_map_probe(uint32_t *out, int gx, int cx, int cy, int map_mode) 
     }
 }
 
-extern "C" int iod_verify_cluster_map(int dev_idx, int gdx, int gdy, int cx, int cy, int map_mode) {
+extern "C" int tap_verify_cluster_map(int dev_idx, int gdx, int gdy, int cx, int cy, int map_mode) {
     int prev_dev = 0;
     (void)hipGetDevice(&prev_dev);
     struct DevRestore {
@@ -108,7 +106,7 @@ extern "C" int iod_verify_cluster_map(int dev_idx, int gdx, int gdy, int cx, int
     if (hipMalloc(&d_out, 512 * sizeof(uint32_t)) != hipSuccess) return -3;
     (void)hipMemset(d_out, 0, 512 * sizeof(uint32_t));
     (void)hipFuncSetAttribute(
-        (const void *)iod_cluster_map_probe,
+        (const void *)tap_cluster_map_probe,
         hipFuncAttributeMaxDynamicSharedMemorySize,
         327680
     );
@@ -123,7 +121,7 @@ extern "C" int iod_verify_cluster_map(int dev_idx, int gdx, int gdy, int cx, int
     cfg.attrs = &attr;
     cfg.numAttrs = 1;
 
-    hipError_t st = hipLaunchKernelEx(&cfg, iod_cluster_map_probe, d_out, gx, cx, cy, map_mode);
+    hipError_t st = hipLaunchKernelEx(&cfg, tap_cluster_map_probe, d_out, gx, cx, cy, map_mode);
     if (st != hipSuccess || hipDeviceSynchronize() != hipSuccess) {
         (void)hipFree(d_out);
         return -4;
@@ -159,7 +157,7 @@ extern "C" int iod_verify_cluster_map(int dev_idx, int gdx, int gdy, int cx, int
     return 0;
 }
 
-extern "C" int iod_alloc_phase0(int dev_idx, size_t payload_bytes, void **out_raw, void **out_arena,
+extern "C" int tap_alloc_phase0(int dev_idx, size_t payload_bytes, void **out_raw, void **out_arena,
                                 int *out_shift, int *out_err, int *out_cnt) {
     int hip_ver = 0;
     if (hipRuntimeGetVersion(&hip_ver) != hipSuccess || hip_ver < 71726405) {
@@ -175,19 +173,19 @@ extern "C" int iod_alloc_phase0(int dev_idx, size_t payload_bytes, void **out_ra
     if (hipSetDevice(dev_idx) != hipSuccess) return -11;
     if (payload_bytes == 0 || payload_bytes > kMaxPayloadBytes) return -12;
 
-    const size_t pages = (payload_bytes + kIodPage - 1) / kIodPage + 65;
+    const size_t pages = (payload_bytes + kTapPage - 1) / kTapPage + 65;
     std::vector<void *> held;
     void *raw = nullptr;
     uint8_t *base = nullptr;
-    for (int try_idx = 0; try_idx < 4; ++try_idx) {
+    for (int try_idx = 0; try_idx < 64; ++try_idx) {
         void *cand = nullptr;
-        if (hipExtMallocWithFlags(&cand, pages * kIodPage, hipDeviceMallocContiguous) != hipSuccess || !cand) {
+        if (hipExtMallocWithFlags(&cand, pages * kTapPage, hipDeviceMallocContiguous) != hipSuccess || !cand) {
             for (void *p : held) (void)hipFree(p);
             return -1;
         }
-        uint8_t *b = (uint8_t *)(((uintptr_t)cand + kIodPage - 1) & ~(uintptr_t)(kIodPage - 1));
+        uint8_t *b = (uint8_t *)(((uintptr_t)cand + kTapPage - 1) & ~(uintptr_t)(kTapPage - 1));
         uintptr_t lo = (uintptr_t)b;
-        uintptr_t hi = lo + 64 * kIodPage + payload_bytes - 1;
+        uintptr_t hi = lo + 64 * kTapPage + payload_bytes - 1;
         if ((lo >> 32) == (hi >> 32)) {
             raw = cand;
             base = b;
@@ -198,26 +196,44 @@ extern "C" int iod_alloc_phase0(int dev_idx, size_t payload_bytes, void **out_ra
     for (void *p : held) (void)hipFree(p);
     if (!raw) return -2;
 
-    const size_t count = pages - 1;
+    static std::mutex g_tap_mu;
+    std::lock_guard<std::mutex> probe_lk(g_tap_mu);
+
+    const size_t count = std::min<size_t>(pages - 1, 64);
     const size_t drain_bytes = 384ULL << 20;
     uint32_t *drain_buf = nullptr, *drain_sink = nullptr;
-    if (hipMalloc(&drain_buf, drain_bytes) == hipSuccess && hipMalloc(&drain_sink, 64) == hipSuccess) {
-        (void)hipMemset(drain_buf, 0, drain_bytes);
-        drain_l2_ro<<<(drain_bytes / 4) / 256, 256>>>(drain_buf, drain_sink);
-        (void)hipDeviceSynchronize();
+    (void)hipGetLastError();
+    if (hipMalloc(&drain_buf, drain_bytes) != hipSuccess || hipMalloc(&drain_sink, 64) != hipSuccess) {
+        if (drain_buf) (void)hipFree(drain_buf);
+        if (drain_sink) (void)hipFree(drain_sink);
+        (void)hipFree(raw);
+        return -3;
     }
-    if (drain_buf) (void)hipFree(drain_buf);
-    if (drain_sink) (void)hipFree(drain_sink);
+    (void)hipMemset(drain_buf, 0, drain_bytes);
+    drain_l2_ro<<<(drain_bytes / 4) / 256, 256>>>(drain_buf, drain_sink);
+    bool drain_ok = (hipGetLastError() == hipSuccess && hipDeviceSynchronize() == hipSuccess);
+    (void)hipFree(drain_buf);
+    (void)hipFree(drain_sink);
+    if (!drain_ok) {
+        (void)hipFree(raw);
+        return -3;
+    }
 
     const size_t n = 2 * count;
     unsigned long long *d_t = nullptr;
-    if (hipMalloc(&d_t, kIodVotes * n * sizeof(unsigned long long)) != hipSuccess) {
+    if (hipMalloc(&d_t, kTapVotes * n * sizeof(unsigned long long)) != hipSuccess) {
         (void)hipFree(raw);
         return -4;
     }
-    for (unsigned v = 0; v < kIodVotes; ++v)
-        iod_page_phase_kern<<<count, 32>>>((const uint32_t *)base, v, d_t + v * n);
-    std::vector<unsigned long long> t(kIodVotes * n);
+    (void)hipMemset(d_t, 0, kTapVotes * n * sizeof(unsigned long long));
+    for (unsigned v = 0; v < kTapVotes; ++v)
+        tap_page_phase_kern<<<count, 32>>>((const uint32_t *)base, v, d_t + v * n);
+    if (hipGetLastError() != hipSuccess || hipDeviceSynchronize() != hipSuccess) {
+        (void)hipFree(d_t);
+        (void)hipFree(raw);
+        return -4;
+    }
+    std::vector<unsigned long long> t(kTapVotes * n);
     if (hipMemcpy(t.data(), d_t, t.size() * sizeof(t[0]), hipMemcpyDeviceToHost) != hipSuccess) {
         (void)hipFree(d_t);
         (void)hipFree(raw);
@@ -228,14 +244,14 @@ extern "C" int iod_alloc_phase0(int dev_idx, size_t payload_bytes, void **out_ra
     std::vector<uint8_t> phase(count);
     for (size_t pg = 0; pg < count; ++pg) {
         unsigned ones = 0;
-        for (unsigned v = 0; v < kIodVotes; ++v)
+        for (unsigned v = 0; v < kTapVotes; ++v)
             ones += t[v * n + 2 * pg + 1] < t[v * n + 2 * pg];
-        phase[pg] = 2 * ones > kIodVotes;
+        phase[pg] = 2 * ones > kTapVotes;
     }
     unsigned shift = 0, best = 65, second = 65;
     for (unsigned p = 0; p < 64; ++p) {
         unsigned err = 0;
-        for (unsigned i = 0; i < 64; ++i) err += phase[i] != iod_phase(p + i);
+        for (unsigned i = 0; i < 64; ++i) err += phase[i] != tap_phase(p + i);
         if (err < best) {
             second = best;
             best = err;
@@ -245,7 +261,7 @@ extern "C" int iod_alloc_phase0(int dev_idx, size_t payload_bytes, void **out_ra
         }
     }
     size_t total_err = best;
-    for (size_t i = 64; i < count; ++i) total_err += phase[i] != iod_phase(shift + i);
+    for (size_t i = 64; i < count; ++i) total_err += phase[i] != tap_phase(shift + i);
     *out_shift = (int)shift;
     *out_err = (int)total_err;
     *out_cnt = (int)count;
@@ -254,39 +270,42 @@ extern "C" int iod_alloc_phase0(int dev_idx, size_t payload_bytes, void **out_ra
         return -5;
     }
     *out_raw = raw;
-    *out_arena = base + ((64 - shift) & 63) * kIodPage;
+    *out_arena = base + ((64 - shift) & 63) * kTapPage;
     return 0;
 }
 
-extern "C" void iod_free_raw(void *raw) {
+extern "C" void tap_free_raw(void *raw) {
     if (raw) (void)hipFree(raw);
 }
 """
 
+_INIT_LOCK = threading.RLock()
 _LIB = None
 _VERIFIED_MAPS: set[tuple[int, int, int, int, int, int]] = set()
-_LIVE_IOD_ARENAS: dict[int, set[tuple[int, str]]] = {}
+_LIVE_TAP_ARENAS: dict[int, set[tuple[int, str]]] = {}
 
 
-def _free_iod_arena(lib, raw_ptr: int, arena_ptr: int) -> None:
-    _LIVE_IOD_ARENAS.pop(arena_ptr, None)
-    lib.iod_free_raw(ctypes.c_void_p(raw_ptr))
+def _free_tap_arena(lib, raw_ptr: int, arena_ptr: int) -> None:
+    _LIVE_TAP_ARENAS.pop(arena_ptr, None)
+    lib.tap_free_raw(ctypes.c_void_p(raw_ptr))
 
 
-def is_iod_packed(t: torch.Tensor, iod_format: str) -> bool:
-    """Check whether tensor t is backed by a live phase-0 IOD arena packed for iod_format."""
+def is_tap_packed(t: torch.Tensor, tap_format: str) -> bool:
+    """Check whether tensor t is backed by a live phase-0 TAP arena packed for tap_format."""
     if not isinstance(t, torch.Tensor) or t.device.type != "cuda":
         return False
-    tags = _LIVE_IOD_ARENAS.get(int(t.data_ptr()))
+    tags = _LIVE_TAP_ARENAS.get(int(t.data_ptr()))
     if not tags:
         return False
-    return (t.numel() * t.element_size(), iod_format) in tags
+    return (t.numel() * t.element_size(), tap_format) in tags
 
 
 def _resolve_device_index(device: torch.device | str | int) -> int:
     dev = torch.device(device)
     if dev.type != "cuda":
-        raise ValueError(f"IOD contiguous placement requires a CUDA/HIP device, got {dev}")
+        raise ValueError(
+            f"TAP contiguous placement requires a CUDA/HIP device, got {dev}"
+        )
     return torch.cuda.current_device() if dev.index is None else int(dev.index)
 
 
@@ -294,66 +313,74 @@ def _load_probe_lib():
     global _LIB
     if _LIB is not None:
         return _LIB
-    rocm_path = pathlib.Path(os.environ.get("ROCM_PATH", "/opt/rocm"))
-    key = f"{_PROBE_SRC}\n{rocm_path}\n{torch.version.hip}".encode("utf-8")
-    digest = hashlib.sha256(key).hexdigest()[:12]
-    jit_dir = pathlib.Path(get_user_jit_dir()) / "gemm_iod_phase"
-    jit_dir.mkdir(parents=True, exist_ok=True)
-    so_path = jit_dir / f"gemm_iod_phase_{digest}.so"
-    if not so_path.is_file():
-        cu_path = jit_dir / f"gemm_iod_phase_{digest}.cu"
-        tmp_so = jit_dir / f"gemm_iod_phase_{digest}.{os.getpid()}.so"
-        tmp_obj = jit_dir / f"gemm_iod_phase_{digest}.{os.getpid()}.o"
-        cu_path.write_text(_PROBE_SRC)
-        hipcc_cand = rocm_path / "bin" / "hipcc"
-        hipcc = str(hipcc_cand) if hipcc_cand.is_file() else "hipcc"
-        subprocess.check_call(
-            [
-                hipcc,
-                "--offload-arch=gfx1250",
-                "-O3",
-                "-fPIC",
-                "-c",
-                str(cu_path),
-                "-o",
-                str(tmp_obj),
-            ]
-        )
-        so_cand = rocm_path / "lib" / "libamdhip64.so.7"
-        hip_link = (
-            [str(so_cand)]
-            if so_cand.is_file()
-            else [f"-L{rocm_path / 'lib'}", "-lamdhip64"]
-        )
-        subprocess.check_call(
-            ["g++", "-shared", str(tmp_obj), *hip_link, "-o", str(tmp_so)]
-        )
-        tmp_obj.unlink(missing_ok=True)
-        tmp_so.replace(so_path)
-    lib = ctypes.CDLL(str(so_path))
-    lib.iod_alloc_phase0.argtypes = [
-        ctypes.c_int,
-        ctypes.c_size_t,
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(ctypes.c_int),
-    ]
-    lib.iod_alloc_phase0.restype = ctypes.c_int
-    lib.iod_verify_cluster_map.argtypes = [
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-    ]
-    lib.iod_verify_cluster_map.restype = ctypes.c_int
-    lib.iod_free_raw.argtypes = [ctypes.c_void_p]
-    lib.iod_free_raw.restype = None
-    _LIB = lib
-    return _LIB
+    with _INIT_LOCK:
+        if _LIB is not None:
+            return _LIB
+        rocm_path = pathlib.Path(os.environ.get("ROCM_PATH", "/opt/rocm"))
+        key = f"{_PROBE_SRC}\n{rocm_path}\n{torch.version.hip}".encode()
+        digest = hashlib.sha256(key).hexdigest()[:12]
+        jit_dir = pathlib.Path(get_user_jit_dir()) / "gemm_tap_phase"
+        jit_dir.mkdir(parents=True, exist_ok=True)
+        so_path = jit_dir / f"gemm_tap_phase_{digest}.so"
+        if not so_path.is_file():
+            tag = f"{os.getpid()}.{threading.get_ident()}"
+            cu_path = jit_dir / f"gemm_tap_phase_{digest}.{tag}.cu"
+            tmp_so = jit_dir / f"gemm_tap_phase_{digest}.{tag}.so"
+            tmp_obj = jit_dir / f"gemm_tap_phase_{digest}.{tag}.o"
+            try:
+                cu_path.write_text(_PROBE_SRC)
+                hipcc_cand = rocm_path / "bin" / "hipcc"
+                hipcc = str(hipcc_cand) if hipcc_cand.is_file() else "hipcc"
+                subprocess.check_call(
+                    [
+                        hipcc,
+                        "--offload-arch=gfx1250",
+                        "-O3",
+                        "-fPIC",
+                        "-c",
+                        str(cu_path),
+                        "-o",
+                        str(tmp_obj),
+                    ]
+                )
+                so_cand = rocm_path / "lib" / "libamdhip64.so.7"
+                hip_link = (
+                    [str(so_cand)]
+                    if so_cand.is_file()
+                    else [f"-L{rocm_path / 'lib'}", "-lamdhip64"]
+                )
+                subprocess.check_call(
+                    ["g++", "-shared", str(tmp_obj), *hip_link, "-o", str(tmp_so)]
+                )
+                tmp_so.replace(so_path)
+            finally:
+                cu_path.unlink(missing_ok=True)
+                tmp_obj.unlink(missing_ok=True)
+                tmp_so.unlink(missing_ok=True)
+        lib = ctypes.CDLL(str(so_path))
+        lib.tap_alloc_phase0.argtypes = [
+            ctypes.c_int,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        lib.tap_alloc_phase0.restype = ctypes.c_int
+        lib.tap_verify_cluster_map.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        lib.tap_verify_cluster_map.restype = ctypes.c_int
+        lib.tap_free_raw.argtypes = [ctypes.c_void_p]
+        lib.tap_free_raw.restype = None
+        _LIB = lib
+        return _LIB
 
 
 def verify_cluster_bijection(
@@ -364,19 +391,20 @@ def verify_cluster_bijection(
     cluster_y: int,
     map_mode: int,
 ) -> None:
-    """Verify once per launch geometry that the 0x87 static cluster map is a valid AID-local bijection."""
+    """Verify once per launch geometry that the 0x87 static cluster map is a valid bijection."""
     dev_idx = _resolve_device_index(device)
     key = (dev_idx, gdx, gdy, cluster_x, cluster_y, map_mode)
     if key in _VERIFIED_MAPS:
         return
     lib = _load_probe_lib()
-    rc = lib.iod_verify_cluster_map(dev_idx, gdx, gdy, cluster_x, cluster_y, map_mode)
+    rc = lib.tap_verify_cluster_map(dev_idx, gdx, gdy, cluster_x, cluster_y, map_mode)
     if rc != 0:
         raise RuntimeError(
-            f"IOD static cluster map preflight failed (rc={rc}) for grid=({gdx},{gdy}), "
+            f"TAP static cluster map preflight failed (rc={rc}) for grid=({gdx},{gdy}), "
             f"cluster=({cluster_x},{cluster_y}), map_mode={map_mode}; requires full 8-XCC SPX mode"
         )
-    _VERIFIED_MAPS.add(key)
+    with _INIT_LOCK:
+        _VERIFIED_MAPS.add(key)
 
 
 class _ArenaHolder:
@@ -399,49 +427,57 @@ def alloc_phase0_bytes(nbytes: int, device: torch.device | str | int) -> torch.T
     shift = ctypes.c_int()
     err = ctypes.c_int()
     cnt = ctypes.c_int()
-    rc = lib.iod_alloc_phase0(
-        ctypes.c_int(dev_idx),
-        ctypes.c_size_t(nbytes),
-        ctypes.byref(raw),
-        ctypes.byref(arena),
-        ctypes.byref(shift),
-        ctypes.byref(err),
-        ctypes.byref(cnt),
-    )
+    with torch.cuda.device(target_dev):
+        rc = lib.tap_alloc_phase0(
+            ctypes.c_int(dev_idx),
+            ctypes.c_size_t(nbytes),
+            ctypes.byref(raw),
+            ctypes.byref(arena),
+            ctypes.byref(shift),
+            ctypes.byref(err),
+            ctypes.byref(cnt),
+        )
+        if rc in (-1, -2):
+            gc.collect()
+            torch.cuda.empty_cache()
+            rc = lib.tap_alloc_phase0(
+                ctypes.c_int(dev_idx),
+                ctypes.c_size_t(nbytes),
+                ctypes.byref(raw),
+                ctypes.byref(arena),
+                ctypes.byref(shift),
+                ctypes.byref(err),
+                ctypes.byref(cnt),
+            )
     if rc != 0 or not arena.value:
         raise RuntimeError(
-            f"iod_alloc_phase0 failed (rc={rc}, shift={shift.value}, err={err.value}/{cnt.value})"
+            f"tap_alloc_phase0 failed (rc={rc}, shift={shift.value}, err={err.value}/{cnt.value})"
         )
     try:
         holder = _ArenaHolder(arena.value, nbytes)
         with torch.cuda.device(target_dev):
             t = torch.as_tensor(holder, device=target_dev)
         if t.data_ptr() != arena.value or t.numel() != nbytes or t.device != target_dev:
-            raise RuntimeError("iod_alloc_phase0 wrapped tensor pointer/device mismatch")
+            raise RuntimeError(
+                "tap_alloc_phase0 wrapped tensor pointer/device mismatch"
+            )
         arena_addr = int(arena.value)
         raw_addr = int(raw.value)
-        _LIVE_IOD_ARENAS.setdefault(arena_addr, set())
+        with _INIT_LOCK:
+            _LIVE_TAP_ARENAS.setdefault(arena_addr, set())
         fin = weakref.finalize(
-            t.untyped_storage(), _free_iod_arena, lib, raw_addr, arena_addr
+            t.untyped_storage(), _free_tap_arena, lib, raw_addr, arena_addr
         )
         fin.atexit = False
         raw = ctypes.c_void_p()
         return t
     finally:
         if raw.value:
-            lib.iod_free_raw(raw)
-
-
-class _PoolState:
-    def __init__(self):
-        self.pool: list[ContigIODTensor] = []
-        self.idx: int = 0
-        self.capped: bool = False
-        self.logged_cap: bool = False
+            lib.tap_free_raw(raw)
 
 
 def _unwrap_arg(x):
-    if isinstance(x, ContigIODTensor):
+    if isinstance(x, ContigTAPTensor):
         return x.as_subclass(torch.Tensor)
     if isinstance(x, tuple):
         return tuple(_unwrap_arg(v) for v in x)
@@ -450,24 +486,25 @@ def _unwrap_arg(x):
     return x
 
 
-class ContigIODTensor(torch.Tensor):
-    """Preserves contiguous phase-0 backing across run_perftest deepcopy rotation."""
+class ContigTAPTensor(torch.Tensor):
+    """Preserves distinct contiguous phase-0 backing on every run_perftest deepcopy rotation."""
 
     @staticmethod
     def wrap(
         t: torch.Tensor,
-        iod_format: str,
+        tap_format: str,
         backing_tensor: torch.Tensor,
         backing_bytes: int,
-    ) -> "ContigIODTensor":
-        out = t.as_subclass(ContigIODTensor)
-        out._iod_format = iod_format
-        out._iod_backing_tensor = backing_tensor
-        out._iod_backing_bytes = backing_bytes
-        out._iod_state = _PoolState()
-        _LIVE_IOD_ARENAS.setdefault(int(out.data_ptr()), set()).add(
-            (out.numel() * out.element_size(), iod_format)
-        )
+    ) -> ContigTAPTensor:
+        out = t.as_subclass(ContigTAPTensor)
+        out._tap_format = tap_format
+        out._tap_backing_tensor = backing_tensor
+        out._tap_backing_bytes = backing_bytes
+        if out.device.type == "cuda":
+            ptr = int(out.data_ptr())
+            logical_bytes = out.numel() * out.element_size()
+            with _INIT_LOCK:
+                _LIVE_TAP_ARENAS.setdefault(ptr, set()).add((logical_bytes, tap_format))
         return out
 
     @classmethod
@@ -481,74 +518,33 @@ class ContigIODTensor(torch.Tensor):
     def __deepcopy__(self, memo):
         if id(self) in memo:
             return memo[id(self)]
-        state = getattr(self, "_iod_state", None)
-        if state is None:
-            state = _PoolState()
-            self._iod_state = state
         full_bytes = int(
-            getattr(self, "_iod_backing_bytes", self.numel() * self.element_size())
+            getattr(self, "_tap_backing_bytes", self.numel() * self.element_size())
         )
         src_backing = getattr(
-            self, "_iod_backing_tensor", self.view(torch.uint8).reshape(-1)
+            self, "_tap_backing_tensor", self.view(torch.uint8).reshape(-1)
         )
         log_bytes = self.numel() * self.element_size()
-        iod_fmt = getattr(self, "_iod_format", None)
+        tap_fmt = getattr(self, "_tap_format", None)
 
-        min_clones = min(
-            16, max(1, math.ceil(_MIN_COLD_POOL_BYTES / max(full_bytes, 1)) - 1)
+        # Always allocate a fresh, strictly disjoint phase-0 arena per deepcopy
+        # so run_perftest cold-L2 rotation never shares weights across iterations.
+        buf = alloc_phase0_bytes(full_bytes, self.device)
+        buf.copy_(src_backing)
+        torch.cuda.synchronize(self.device)
+        out = (
+            buf[:log_bytes]
+            .view(self.dtype)
+            .view(self.shape)
+            .as_subclass(ContigTAPTensor)
         )
-        alloc_footprint = full_bytes + 130 * 1024 * 1024
-        max_clones = min(
-            16, max(min_clones, _MAX_CONTIG_POOL_BYTES // max(alloc_footprint, 1))
-        )
-
-        if not state.capped and len(state.pool) < max_clones:
-            try:
-                buf = alloc_phase0_bytes(full_bytes, self.device)
-                buf.copy_(src_backing)
-                torch.cuda.synchronize(self.device)
-                time.sleep(0.02)
-                clone = (
-                    buf[:log_bytes]
-                    .view(self.dtype)
-                    .view(self.shape)
-                    .as_subclass(ContigIODTensor)
-                )
-                clone._iod_format = iod_fmt
-                clone._iod_backing_bytes = full_bytes
-                clone._iod_backing_tensor = buf
-                if iod_fmt is not None:
-                    _LIVE_IOD_ARENAS.setdefault(int(clone.data_ptr()), set()).add(
-                        (log_bytes, iod_fmt)
-                    )
-                state.pool.append(clone)
-            except RuntimeError:
-                if len(state.pool) < min_clones:
-                    raise
-                state.capped = True
-                if not state.logged_cap:
-                    distinct = 1 + len(state.pool)
-                    mib = (distinct * full_bytes) / (1024 * 1024)
-                    _LOG.info(
-                        "ContigIODTensor rotation capped at %d distinct phase-0 arenas (%.1f MiB)",
-                        distinct,
-                        mib,
-                    )
-                    state.logged_cap = True
-        else:
-            state.capped = True
-            if not state.logged_cap:
-                distinct = 1 + len(state.pool)
-                mib = (distinct * full_bytes) / (1024 * 1024)
-                _LOG.info(
-                    "ContigIODTensor rotation cycling %d distinct phase-0 arenas (%.1f MiB)",
-                    distinct,
-                    mib,
-                )
-                state.logged_cap = True
-
-        out = state.pool[state.idx % len(state.pool)]
-        state.idx += 1
+        out._tap_format = tap_fmt
+        out._tap_backing_bytes = full_bytes
+        out._tap_backing_tensor = buf
+        if tap_fmt is not None and out.device.type == "cuda":
+            ptr = int(out.data_ptr())
+            with _INIT_LOCK:
+                _LIVE_TAP_ARENAS.setdefault(ptr, set()).add((log_bytes, tap_fmt))
         memo[id(self)] = out
         return out
 
@@ -559,7 +555,7 @@ def _popcount32(x: torch.Tensor) -> torch.Tensor:
     return (((x + (x >> 4)) & 0x0F0F0F0F) * 0x01010101) >> 24
 
 
-def pack_mxfp8_iod_into(
+def pack_mxfp8_tap_into(
     B_shuf: torch.Tensor,
     sB_shuf: torch.Tensor,
     b_arena: torch.Tensor,
@@ -567,7 +563,7 @@ def pack_mxfp8_iod_into(
     N: int,
     K: int,
 ) -> None:
-    """Device-agnostic MXFP8 direct-IOD repacking into preallocated [N_pad*K] and [N_pad*(K//32)] uint8 arenas."""
+    """Device-agnostic MXFP8 TAP repacking into preallocated [N_pad*K] and [N_pad*(K//32)] uint8 arenas."""
     dev = B_shuf.device
     T = K // 128
     N_pad = ((N + 2047) // 2048) * 2048
@@ -612,7 +608,7 @@ def pack_mxfp8_iod_into(
     sb_arena.copy_(sv_swapped.reshape(-1))
 
 
-def prepare_mxfp8_iod(
+def prepare_mxfp8_tap(
     B_shuf: torch.Tensor,
     sB_shuf: torch.Tensor,
     M: int,
@@ -622,18 +618,24 @@ def prepare_mxfp8_iod(
     splitk: int = 1,
     cluster_y: int = 4,
 ):
-    """Repack preshuffled MXFP8 B and E8M0 sB into contiguous phase-0 IOD arenas."""
+    """Repack preshuffled MXFP8 B and E8M0 sB into contiguous phase-0 TAP arenas."""
     if M <= 0 or N <= 0 or N % 256 != 0 or K < 2048 or K % 2048 != 0:
         raise ValueError(
-            f"MXFP8 direct IOD requires M>0, N%256==0 and K%2048==0 (got {M}x{N}x{K})"
+            f"MXFP8 TAP requires M>0, N%256==0 and K%2048==0 (got {M}x{N}x{K})"
         )
     if splitk < 1 or (splitk & (splitk - 1)) != 0 or (K // splitk) % 2048 != 0:
         raise ValueError(
-            f"MXFP8 direct IOD requires power-of-two splitk with (K//splitk)%2048==0 (got K={K}, splitk={splitk})"
+            f"MXFP8 TAP requires power-of-two splitk with (K//splitk)%2048==0 (got K={K}, splitk={splitk})"
         )
     if cluster_y not in (2, 4):
+        raise ValueError(f"MXFP8 TAP supports cluster_y in {{2, 4}}, got {cluster_y}")
+
+    N_pad = ((N + 2047) // 2048) * 2048
+    b_full = N_pad * K
+    sb_full = N_pad * (K // 32)
+    if b_full > _MAX_PAYLOAD_BYTES or sb_full > _MAX_PAYLOAD_BYTES:
         raise ValueError(
-            f"MXFP8 direct IOD supports cluster_y in {{2, 4}}, got {cluster_y}"
+            f"MXFP8 TAP requires arena <= {_MAX_PAYLOAD_BYTES} bytes (got B={b_full} for {M}x{N}x{K})"
         )
 
     dev = B_shuf.device
@@ -642,22 +644,18 @@ def prepare_mxfp8_iod(
     map_mode = 1 if cluster_y == 4 else 2
     verify_cluster_bijection(dev, gdx, gdy, 4, cluster_y, map_mode)
 
-    N_pad = ((N + 2047) // 2048) * 2048
-    b_full = N_pad * K
-    sb_full = N_pad * (K // 32)
     b_arena = alloc_phase0_bytes(b_full, dev)
     sb_arena = alloc_phase0_bytes(sb_full, dev)
-    pack_mxfp8_iod_into(B_shuf, sB_shuf, b_arena, sb_arena, N, K)
+    pack_mxfp8_tap_into(B_shuf, sB_shuf, b_arena, sb_arena, N, K)
     torch.cuda.synchronize(dev)
-    time.sleep(0.05)
 
-    B_out = ContigIODTensor.wrap(
+    B_out = ContigTAPTensor.wrap(
         b_arena[: N * K].view(B_shuf.dtype).view(B_shuf.shape),
         "mxfp8",
         b_arena,
         b_full,
     )
-    sB_out = ContigIODTensor.wrap(
+    sB_out = ContigTAPTensor.wrap(
         sb_arena[: N * (K // 32)].view(sB_shuf.dtype).view(sB_shuf.shape),
         "mxfp8",
         sb_arena,
@@ -666,10 +664,10 @@ def prepare_mxfp8_iod(
     return B_out, sB_out
 
 
-def pack_mxfp4_iod_into(
+def pack_mxfp4_tap_into(
     src: torch.Tensor, dst: torch.Tensor, N: int, K: int, scale: bool
 ) -> None:
-    """Device-agnostic MXFP4 direct-IOD repacking for B (scale=False) or ScaleB (scale=True)."""
+    """Device-agnostic MXFP4 TAP repacking for B (scale=False) or ScaleB (scale=True)."""
     tiles_n = N // 256
     T = K // 256
     qs_per_pair = (T + 7) // 8
@@ -740,48 +738,52 @@ def _resolve_f4_launch_geometry(M: int, N: int) -> tuple[int, int, int, int]:
     return gx, gy, cx, cy
 
 
-def prepare_mxfp4_iod(
+def prepare_mxfp4_tap(
     B_shuf: torch.Tensor, sB_shuf: torch.Tensor, M: int, N: int, K: int
 ):
-    """Repack preshuffled MXFP4 B and E8M0 sB into contiguous phase-0 IOD arenas."""
+    """Repack preshuffled MXFP4 B and E8M0 sB into contiguous phase-0 TAP arenas."""
     if M <= 0 or N <= 0 or N % 1024 != 0 or K < 256 or K % 256 != 0:
         raise ValueError(
-            f"MXFP4 256x256 direct IOD requires M>0, N%1024==0 and K%256==0 (got {M}x{N}x{K})"
+            f"MXFP4 256x256 TAP requires M>0, N%1024==0 and K%256==0 (got {M}x{N}x{K})"
         )
     gx, gy, cx, cy = _resolve_f4_launch_geometry(M, N)
     if cx != 4 or cy not in (2, 4) or gx < 2 or gx % 2 != 0:
         raise ValueError(
-            f"MXFP4 256x256 direct IOD requires launch cluster_x=4, cluster_y in {{2,4}}, even grid_x>=2 "
+            f"MXFP4 256x256 TAP requires launch cluster_x=4, cluster_y in {{2,4}}, even grid_x>=2 "
             f"(got cluster={cx}x{cy}, grid={gx}x{gy} for {M}x{N}x{K})"
         )
-
-    dev = B_shuf.device
-    verify_cluster_bijection(dev, gx * cx, gy * cy, cx, cy, 2)
 
     N_pad = ((N + 2047) // 2048) * 2048
     K_pad = ((K + 2047) // 2048) * 2048
     b_full = N_pad * (K // 2)
     sb_full = N_pad * (K_pad // 32)
+    if b_full > _MAX_PAYLOAD_BYTES or sb_full > _MAX_PAYLOAD_BYTES:
+        raise ValueError(
+            f"MXFP4 256x256 TAP requires arena <= {_MAX_PAYLOAD_BYTES} bytes (got B={b_full} for {M}x{N}x{K})"
+        )
+
+    dev = B_shuf.device
+    verify_cluster_bijection(dev, gx * cx, gy * cy, cx, cy, 2)
+
     b_arena = alloc_phase0_bytes(b_full, dev)
     sb_arena = alloc_phase0_bytes(sb_full, dev)
     if N_pad != N:
         b_arena.zero_()
     if N_pad != N or K_pad != K:
         sb_arena.fill_(0x7F)
-    pack_mxfp4_iod_into(B_shuf, b_arena, N, K, scale=False)
-    pack_mxfp4_iod_into(sB_shuf, sb_arena, N, K, scale=True)
+    pack_mxfp4_tap_into(B_shuf, b_arena, N, K, scale=False)
+    pack_mxfp4_tap_into(sB_shuf, sb_arena, N, K, scale=True)
     torch.cuda.synchronize(dev)
-    time.sleep(0.05)
 
     b_log = N * (K // 2)
     sb_log = N * (K // 32)
-    B_out = ContigIODTensor.wrap(
+    B_out = ContigTAPTensor.wrap(
         b_arena[:b_log].view(B_shuf.dtype).view(B_shuf.shape),
         "mxfp4",
         b_arena,
         b_full,
     )
-    sB_out = ContigIODTensor.wrap(
+    sB_out = ContigTAPTensor.wrap(
         sb_arena[:sb_log].view(sB_shuf.dtype).view(sB_shuf.shape),
         "mxfp4",
         sb_arena,

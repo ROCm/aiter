@@ -3146,8 +3146,8 @@ def _validate_mxfp8_tuned_config(
 ):
     """Check the saved launch before allocating partials; match the native guards."""
     splitk = _mxfp8_config_int(config["splitK"], "splitK")
-    if "_iod" in config["kernelName"]:
-        raise ValueError("IOD-placed kernels require explicit IOD-repacked B/ScaleB")
+    if "_tap" in config["kernelName"]:
+        raise ValueError("TAP kernels require explicit TAP-repacked B/ScaleB")
     asm_dir = get_mxfp8_asm_dir(gfx)
     kernel = _mxfp8_kernel_configs(asm_dir)[config["kernelName"]]
     if (
@@ -3381,15 +3381,17 @@ def gemm_a8w8_mxfp8(
     kernelName, splitk = _resolve_mxfp8_gemm_config(
         M, N, K, a_preshuffle, dtype, kernelName, splitk
     )
-    if kernelName and "_iod" in kernelName:
-        from aiter.ops.gemm_iod_locality import is_iod_packed, verify_cluster_bijection
+    if kernelName and "_tap" in kernelName:
+        from aiter.ops.gemm_tap import is_tap_packed, verify_cluster_bijection
 
-        if not (is_iod_packed(B, "mxfp8") and is_iod_packed(ScaleB, "mxfp8")):
+        if not (is_tap_packed(B, "mxfp8") and is_tap_packed(ScaleB, "mxfp8")):
             raise ValueError(
-                f"{kernelName} requires IOD-repacked MXFP8 B and ScaleB from prepare_mxfp8_iod"
+                f"{kernelName} requires TAP-repacked MXFP8 B and ScaleB from prepare_mxfp8_tap"
             )
         cy = 2 if "_4x2_" in kernelName else 4
-        verify_cluster_bijection(A.device, (256 // (4 * cy)) * 4, cy, 4, cy, 1 if cy == 4 else 2)
+        verify_cluster_bijection(
+            A.device, (256 // (4 * cy)) * 4, cy, 4, cy, 1 if cy == 4 else 2
+        )
     if splitk > 1:
         _mxfp8fp4_gemm_validate(
             A, B, kernelName or None, "mxfp8", int(bool(a_preshuffle)), splitk
