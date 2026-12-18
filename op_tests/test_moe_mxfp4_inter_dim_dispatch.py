@@ -146,27 +146,32 @@ def test_mxfp4_takeover_requires_both_weights_shuffled():
 
 
 @_SKIP
+@pytest.mark.parametrize("rows", [128, 1024])
 @pytest.mark.parametrize(
-    "overrides,exact_keys,custom,expected",
+    "overrides,exact_keys,custom,expected,allow_v2",
     [
-        ({}, "32/3/4,64/3/1", False, 64),
-        ({}, "", False, 64),
-        ({}, "32/3/4", False, 32),
-        ({}, "64/3/1", False, 32),
-        ({}, "32/3/4,64/3/1", True, 32),
-        ({"intermediate_pad": 0}, "", False, 32),
-        ({"is_ep": True}, "", False, 32),
-        ({"has_num_local_tokens": True}, "", False, 32),
-        ({"has_activation_scales": True}, "", False, 32),
-        ({"has_stage2_scatter": True}, "", False, 32),
-        ({"gate_up_interleave": False}, "", False, 32),
-        ({"opus_weights_shuffled": False}, "", False, 32),
+        ({}, "32/3/4,64/3/1", False, 64, True),
+        ({}, "", False, 64, False),
+        ({}, "32/3/4", False, 32, True),
+        ({}, "64/3/1", False, 32, False),
+        ({}, "32/3/4,64/3/1", True, 32, False),
+        ({"intermediate_pad": 0}, "32/3/4,64/3/1", False, 32, False),
+        ({"is_ep": True}, "32/3/4,64/3/1", False, 32, False),
+        ({"has_num_local_tokens": True}, "32/3/4,64/3/1", False, 32, False),
+        ({"has_activation_scales": True}, "32/3/4,64/3/1", False, 32, False),
+        ({"has_stage2_scatter": True}, "32/3/4,64/3/1", False, 32, False),
+        ({"gate_up_interleave": False}, "32/3/4,64/3/1", False, 32, False),
+        ({"opus_weights_shuffled": False}, "32/3/4,64/3/1", False, 32, False),
+        ({"q_dtype_a2": dtypes.bf16}, "32/3/4,64/3/1", False, 64, False),
     ],
 )
-def test_a8w4_prefill_tile_pair(monkeypatch, overrides, exact_keys, custom, expected):
+def test_a8w4_prefill_tile_pair(
+    monkeypatch, rows, overrides, exact_keys, custom, expected, allow_v2
+):
     fm = fused_moe_module
     monkeypatch.setattr(fm, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(fm, "get_cu_num", lambda: 256)
+    monkeypatch.setattr(fm, "_MOE_A8W4_BYPASS_QUANT", False)
     monkeypatch.setenv("AITER_MOE_SKIP_INTER_PAD", "1")
     monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
     monkeypatch.setenv("AITER_DEVB_S1FP8_EXACT", "1")
@@ -175,7 +180,7 @@ def test_a8w4_prefill_tile_pair(monkeypatch, overrides, exact_keys, custom, expe
     if custom:
         monkeypatch.setenv("AITER_CONFIG_FMOE", "custom.csv")
     monkeypatch.setattr(type(fm.AITER_CONFIGS), "AITER_CONFIG_FMOE_FILE", "stub.csv")
-    shape = (1024, 5120, 640, 385, 7)
+    shape = (rows, 5120, 640, 385, 7)
     key = (
         "gfx950",
         256,
@@ -194,6 +199,10 @@ def test_a8w4_prefill_tile_pair(monkeypatch, overrides, exact_keys, custom, expe
         "kernelName1": "flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w3_bnt0_gui_xcd4",
         "kernelName2": "flydsl_moe2_layout_afp8_wfp4_bf16_t32x256x128_reduce",
     }
+    if rows == 128:
+        row["kernelName1"] = "flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w3_gui_xcd4"
+        row["kernelName2"] = "flydsl_moe2_afp8_wfp4_bf16_t32x256x128_atomic_bnt2"
+    original = row.copy()
     monkeypatch.setattr(fm, "cfg_2stages", ({key: row}, {}))
     kwargs = dict(
         input_dtype=dtypes.bf16,
@@ -204,9 +213,14 @@ def test_a8w4_prefill_tile_pair(monkeypatch, overrides, exact_keys, custom, expe
     kwargs.update(overrides)
     get_2stage_cfgs.cache_clear()
     try:
-        # The two calls share a tuning key but not a sort layout. A BM64
-        # selection must not mutate the row or poison the ordinary cache.
-        for prefer, bm in [(False, 32), (True, expected), (False, 32)]:
+        # The overrides must not mutate a shared tuning row or its cached fallback.
+        for prefer, use_ab, bm in [
+            (False, False, 32),
+            (True, False, expected),
+            (True, True, expected),
+            (False, True, 32),
+            (True, False, expected),
+        ]:
             meta = get_2stage_cfgs(
                 *shape,
                 dtypes.bf16,
@@ -217,19 +231,77 @@ def test_a8w4_prefill_tile_pair(monkeypatch, overrides, exact_keys, custom, expe
                 ActivationType.Silu,
                 False,
                 0,
-                prefer_prefill_bm64=prefer,
+                prefer_prefill_bm64=prefer and rows == 1024,
+                prefer_prefill_lds_ab=use_ab,
+                prefer_prefill_v2_128=prefer and rows == 128,
                 **kwargs,
             )
+            assert row == original
+            if rows == 128:
+                # Only the BM32 key is required, since the tile never changes.
+                fused = prefer and allow_v2
+                assert meta.block_m == 32
+                assert not meta.stage1.keywords["skip_m_tail"]
+                assert meta.skip_inter_quant is fused
+                assert meta.stage1.keywords["stage2_skips_inter_pad"] is fused
+                assert meta.stage2.keywords.get("weighted_fp8_s8", False) is fused
+                if fused:
+                    assert meta.fuse_quant == meta.stage1.keywords["out_dtype"] == "fp8"
+                    assert meta.stage2.func is fm._flydsl_v2_stage2_wrapper
+                else:
+                    assert meta.stage2.keywords["kernelName"] == original["kernelName2"]
+                continue
             assert meta.block_m == bm
-            assert meta.stage1.keywords["skip_m_tail"] is (bm == 64)
-            assert f"_t{bm}x128x256_" in meta.stage1.keywords["kernelName"]
-            assert meta.stage1.keywords["kernelName"].endswith(
-                "_xcd1" if bm == 64 else "_xcd4"
-            )
+            ab_selected = use_ab and bm == 64
+            assert meta.stage1.keywords["skip_m_tail"] is (bm == 64 and not use_ab)
+            name = meta.stage1.keywords["kernelName"]
+            if ab_selected:
+                assert "_t64x256x128_" in name and name.endswith("_xcd1_ldsab")
+            else:
+                assert f"_t{bm}x128x256_" in name
+                assert name.endswith("_xcd1" if bm == 64 else "_xcd4")
             assert f"_t{bm}x256x128_" in meta.stage2.keywords["kernelName"]
-            assert row["block_m"] == 32
     finally:
         get_2stage_cfgs.cache_clear()
+
+
+@_SKIP
+@pytest.mark.parametrize("bm", [32, 64])
+def test_prefill_partial_m_compile_key(monkeypatch, bm):
+    pytest.importorskip("flydsl")
+    from aiter.ops.flydsl import moe_kernels
+    from aiter.ops.flydsl.kernels import mixed_moe_gemm_2stage
+
+    monkeypatch.setattr(mixed_moe_gemm_2stage, "compile_mixed_moe_gemm1", dict)
+    monkeypatch.setenv("AITER_MOE_PREFILL_S1_B_PF", "4,3")
+    compile_s1 = functools.partial(
+        moe_kernels.compile_flydsl_moe_stage1,
+        5120,
+        640,
+        385,
+        7,
+        bm,
+        128,
+        256,
+        False,
+        "fp8",
+        "fp4",
+        "fp8",
+    )
+    key = "AITER_MOE_PREFILL_S1_PARTIAL_M"
+    monkeypatch.delenv(key, raising=False)
+    for value in (None, "1", "0", "1"):
+        if value is not None:
+            monkeypatch.setenv(key, value)
+        cfg = compile_s1(skip_m_tail=True)
+        assert cfg["skip_m_tail"] is (bm == 64 and value != "0")
+        assert cfg["prefill_bm64"] is (bm == 64)
+        assert cfg["b_prefetch"] == ((4, 3) if bm == 64 else (2, 2))
+        assert not compile_s1(skip_m_tail=False)["skip_m_tail"]
+    if bm == 64:
+        monkeypatch.setenv(key, "invalid")
+        with pytest.raises(ValueError, match=key):
+            compile_s1(skip_m_tail=True)
 
 
 @_SKIP

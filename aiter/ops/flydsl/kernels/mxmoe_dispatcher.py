@@ -142,6 +142,7 @@ def compile_gemm2_a4w4_port(
     _output_n_range=None,
     use_valid_token_count=False,
     K_VALID=None,
+    weighted_fp8_s8=False,
 ):
     """Compile gemm2 a4w4 down-proj; K_VALID excludes zero padding."""
     SBM = _norm_sbm(SBM, BM)
@@ -195,9 +196,11 @@ def compile_gemm2_a4w4_port(
             f"out_dtype='fp4' supports only BN in (128, 256), got {BN}"
         )
     compact_route = _output_n_range is not None
-    if compact_route:
+    if compact_route or weighted_fp8_s8:
         if not route_out_fp8:
-            raise ValueError("weighted compact routes require FP8 reduce output")
+            raise ValueError("weighted scale-8 routes require FP8 reduce output")
+        if weighted_fp8_s8 and BN not in (128, 256):
+            raise ValueError("weighted FP8 scale-8 routes require BN=128 or 256")
         g2_defer_weight = False
         g2_out_pitch_align = 0
         g2_scale_blk = 8
@@ -319,6 +322,8 @@ def compile_gemm2_a4w4_port(
     sblk_tag = f"_sblk{g2_scale_blk}" if (route_out_fp8 and g2_scale_blk != 8) else ""
     out_tag = "_fp8out" if route_out_fp8 else ("_f4out" if scatter_out_fp4 else "")
     compact_tag = "_weighted_compact_s8" if compact_route else ""
+    if weighted_fp8_s8:
+        compact_tag += "_weighted_s8"
     route_guard_tag = "_routeguard" if use_reduce else ""
     valid_tokens_tag = "_valid_tokens" if use_valid_token_count else ""
     tile_tag = "" if (BN, BK) == (256, 256) else f"_bn{BN}_bk{BK}"
@@ -734,6 +739,7 @@ def get_g2(
     g2_prefetch_ids=False,
     use_valid_token_count=False,
     K_VALID=None,
+    weighted_fp8_s8=False,
 ):
     # Cache key uses compile-time buckets; runtime model_dim shares a launcher
     # within HIDDEN_MAX (INTER_MAX is the exact inter_dim: the K-loop is unrolled).
@@ -777,6 +783,7 @@ def get_g2(
         g2_prefetch_ids,
         use_valid_token_count,
         K_VALID,
+        weighted_fp8_s8,
     )
     launch = G2_CACHE.get(key)
     if launch is None:
@@ -803,6 +810,7 @@ def get_g2(
             g2_prefetch_ids=g2_prefetch_ids,
             use_valid_token_count=use_valid_token_count,
             K_VALID=K_VALID,
+            weighted_fp8_s8=weighted_fp8_s8,
         )
         G2_CACHE[key] = launch
     return launch
@@ -846,10 +854,13 @@ def mxfp4_moe_gemm2(
     out_scale=None,
     use_valid_token_count=False,
     D_INTER_VALID=None,
+    weighted_fp8_s8=False,
 ):
     """Stage-2 down-proj gemm for unpadded dimensions.
 
     D_INTER_VALID excludes zero-padded K columns from stage 2.
+    weighted_fp8_s8 applies routing weights before FP8 packing and writes
+    one scale per eight values, matching the legacy FlyDSL reduction.
 
     out_dtype='fp4' (epilog='scatter' only): ``out`` is uint8 [max_sorted, D_HIDDEN//2]
     packed fp4 and ``out_scale`` is uint8 [max_sorted, D_HIDDEN//32] e8m0, both unweighted.
@@ -912,6 +923,18 @@ def mxfp4_moe_gemm2(
             "FlyDSL v2 GEMM2 requires sorted_weights; "
             "doweight_stage1=True is not supported"
         )
+    if weighted_fp8_s8:
+        from .mxfp4_gemm_common import fp8out_row_bytes
+
+        row_bytes = fp8out_row_bytes(D_HIDDEN, scale_blk=8, pitch_align=0)
+        if (
+            out.dtype != torch.uint8
+            or not out.is_contiguous()
+            or tuple(out.shape) != (M_logical * topk, row_bytes)
+        ):
+            raise ValueError(
+                "weighted FP8 output needs contiguous uint8 rows of N + N/8 bytes"
+            )
     if epilog == "scatter":
         HIDDEN_MAX = D_HIDDEN
     if bias is not None:
@@ -949,6 +972,7 @@ def mxfp4_moe_gemm2(
         g2_prefetch_ids=g2_prefetch_ids,
         use_valid_token_count=use_valid_token_count,
         K_VALID=D_INTER_VALID,
+        weighted_fp8_s8=weighted_fp8_s8,
     )
     max_m_blocks = (max_sorted + BM - 1) // BM
     if persist:

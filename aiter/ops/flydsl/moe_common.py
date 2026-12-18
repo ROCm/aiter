@@ -10,6 +10,15 @@ import torch
 
 DEFAULT_SITUV2_BETA = 4.0
 DEFAULT_SITUV2_LINEAR_BETA = 25.0
+PREFILL_S1_LDS_AB = "flydsl_moe1_afp8_wfp4_bf16_t64x256x128_w3_bnt0_gui_xcd1_ldsab"
+
+
+def use_prefill_partial_m() -> bool:
+    """Enable the 32-row body of the BM64 register-B prefill kernel."""
+    value = os.getenv("AITER_MOE_PREFILL_S1_PARTIAL_M", "1")
+    if value not in ("0", "1"):
+        raise ValueError("AITER_MOE_PREFILL_S1_PARTIAL_M must be 0 or 1")
+    return value == "1"
 
 
 def use_exact_fp8_epilogue(tile_m, waves_per_eu, xcd_swizzle):

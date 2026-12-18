@@ -57,6 +57,8 @@ def compile_mixed_moe_gemm1(
     v2_output_layout: bool = False,
     stage2_skips_inter_pad: bool = False,
     skip_m_tail: bool = False,
+    prefill_bm64: bool = False,
+    b_prefetch: tuple[int, int] = (2, 2),
 ):
     """Compile an ordinary stage1 MoE kernel."""
     return compile_mixed_moe_gemm1_common(
@@ -88,6 +90,8 @@ def compile_mixed_moe_gemm1(
         v2_output_layout=v2_output_layout,
         stage2_skips_inter_pad=stage2_skips_inter_pad,
         skip_m_tail=skip_m_tail,
+        prefill_bm64=prefill_bm64,
+        b_prefetch=b_prefetch,
     )
 
 

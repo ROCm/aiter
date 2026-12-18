@@ -61,16 +61,37 @@ model with 640 real columns. The 128-row replay and smaller prefills keep
 their existing tile sizes. A custom ``AITER_CONFIG_FMOE``, an explicit block
 size or different FP8 rounding rules for the two tiles prevent the switch.
 
-On this path the stage-1 workgroup tests sorted row 32 (zero-based) before
+By default the BM64 stage-1 workgroup tests sorted row 32 (zero-based) before
 the K loop. If it is padding, the group processes only the first 32 rows.
 The sort and stage 2 still use a 64-row stride. Stage 1 remaps workgroups
 across eight XCDs within bands of 64 M tiles so long runs of full tiles do
-not all land on one XCD. The profiler suffix is ``_m32tail_xcd64m``.
+not all land on one XCD. The profiler name contains ``_m32tail_xcd64m``.
+
+The DSv4.1 register-B path prefetches three stages of FP4 weights and
+their scale operands in registers (``_bpf33``) with two activation buffers
+in LDS. Set ``AITER_MOE_PREFILL_S1_B_PF`` before graph capture to override
+the M32 and M64 depths independently, in that order. For example, ``4,3``
+uses four stages for short tiles and three for full tiles. Each depth must
+be 2, 3 or 4. Use ``2,2`` to restore the original schedule.
 
 This is a workload hint, not an online expert count. BM64 reduces repeated
 weight loads when many tokens share experts, but adds padded work for diffuse
 routing. Leave ``AITER_MOE_PREFILL_BM64`` unset for uniform routing, or to
 benchmark padding alone. Compare representative route captures before rollout.
+
+For exactly 128 rows on the same padded TP4 shape, the stock BM32 pair
+uses sorted MXFP8 output from stage 1 and a V2 down projection when padding
+skip, FP8 stage 2 and the exact FP8 epilogue for ``32/3/4`` are enabled.
+This is independent of ``AITER_MOE_PREFILL_BM64``. The fused path omits the
+fully padded gate/up tile and the separate intermediate quantization kernel.
+Set ``AITER_MOE_PREFILL_V2_128=0`` before worker startup or graph capture to
+restore the BF16 intermediate. Smaller inputs sharing the 128-row tuning
+entry retain their previous dispatch.
+
+``AITER_MOE_PREFILL_S1_PARTIAL_M=1`` (default) enables the 32-row shortcut
+only on the 1024-row BM64 register-B path. Set it to ``0`` before graph
+capture to always compute 64 rows. The 128-row V2 path always computes
+full BM32 tiles. Sorting, stage 2 and the cooperative LDS A+B path are unchanged.
 
 Batched GEMM
 ------------

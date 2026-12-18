@@ -44,6 +44,7 @@ from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
+    PREFILL_S1_LDS_AB,
     GateMode,
     get_flydsl_activation_name,
     use_exact_fp8_epilogue,
@@ -1686,6 +1687,18 @@ def _fused_moe_impl(
                 and _metadata_transform is None
                 and os.getenv("AITER_MOE_PREFILL_BM64") == "1"
             ),
+            prefer_prefill_lds_ab=(
+                M == 1024 and os.getenv("AITER_MOE_PREFILL_S1_LDS_AB") == "1"
+            ),
+            prefer_prefill_v2_128=(
+                M == 128
+                and intermediate_pad == 64
+                and block_size_M is None
+                and _metadata_transform is None
+                and _stage2_override is None
+                and not (_stage1_extra_args or _stage2_extra_args)
+                and os.getenv("AITER_MOE_PREFILL_V2_128", "1") == "1"
+            ),
         )
         return (
             metadata if _metadata_transform is None else _metadata_transform(metadata)
@@ -3122,6 +3135,7 @@ def _flydsl_v2_stage2_wrapper(
     reverse_sorted=None,
     use_valid_token_count=False,
     inter_dim_pad=0,
+    weighted_fp8_s8=False,
     **_kwargs,
 ):
     from aiter.ops.flydsl.kernels.mxmoe_dispatcher import (
@@ -3152,7 +3166,10 @@ def _flydsl_v2_stage2_wrapper(
     _s2_fp8_inter = epilog == "reduce" and _flydsl_stage2_fp8_enabled()
     if _s2_fp8_inter:
         _s2_fp8_inter = sorted_weights is not None and topk_weights is not None
-    _defer_w = _s2_fp8_inter
+    # Preserve the 128-row path's rounding order and route format. This is
+    # separate from the MXFP8 (group 32) intermediate consumed by GEMM2.
+    weighted_fp8_s8 = weighted_fp8_s8 and _s2_fp8_inter
+    _defer_w = _s2_fp8_inter and not weighted_fp8_s8
     _fp8_scale_blk = None
     _fp8_pitch_align = None
     _s2_fp4_scatter = (
@@ -3196,8 +3213,10 @@ def _flydsl_v2_stage2_wrapper(
                     "AITER_FLYDSL_STAGE2_FP8 requires model_dim to be divisible "
                     f"by {FP8OUT_SCALE_BLK_MIN}"
                 )
-            _fp8_scale_blk = fp8out_scale_blk(model_dim_runtime)
-            _fp8_pitch_align = FP8OUT_PITCH_ALIGN
+            _fp8_scale_blk = (
+                8 if weighted_fp8_s8 else fp8out_scale_blk(model_dim_runtime)
+            )
+            _fp8_pitch_align = 0 if weighted_fp8_s8 else FP8OUT_PITCH_ALIGN
 
             target = torch.empty(
                 (
@@ -3247,7 +3266,7 @@ def _flydsl_v2_stage2_wrapper(
         epilog=epilog,
         SBM=sbm,
         persist=cfg["persist"],
-        g2_bf16_lds=cfg["bf16_lds"],
+        g2_bf16_lds=True if weighted_fp8_s8 else cfg["bf16_lds"],
         g2_spart=cfg["spart"],
         out_dtype="fp8" if _s2_fp8_inter else ("fp4" if _s2_fp4_scatter else "bf16"),
         bias=bias2,
@@ -3255,6 +3274,7 @@ def _flydsl_v2_stage2_wrapper(
         out_scale=target_scale,
         use_valid_token_count=use_valid_token_count,
         D_INTER_VALID=inter_dim - inter_dim_pad // 32 * 32,
+        weighted_fp8_s8=weighted_fp8_s8,
     )
     if _s2_fp4_scatter:
         aiter.mxfp4_moe_scatter_reduce_q(
@@ -3418,6 +3438,8 @@ def get_2stage_cfgs(
     has_activation_scales=False,
     has_num_local_tokens=False,
     prefer_prefill_bm64=False,
+    prefer_prefill_lds_ab=False,
+    prefer_prefill_v2_128=False,
 ):
     gate_mode = GateMode(gate_mode)
     cktile_mxfp4_unsafe = q_dtype_w == dtypes.fp4x2 and inter_dim % 256 != 0
@@ -3868,6 +3890,7 @@ def get_2stage_cfgs(
 
     use_non_temporal_load = False
     skip_m_tail = False
+    weighted_fp8_s8 = False
     if cfg is None or bypass_tuned_config:
         ksplit = 0
         kernelName1 = ""
@@ -3938,12 +3961,13 @@ def get_2stage_cfgs(
         kernelName1 = cfg["kernelName1"]
         kernelName2 = cfg["kernelName2"]
         run_1stage = cfg.get("run_1stage", False)
-        # Concentrated TP4 routes reuse more weights with BM64. Uniform
-        # routing loses to padding, so this is a workload opt-in, not a
-        # device-count readback or a replacement of the shared CSV row.
-        if (
-            prefer_prefill_bm64
-            and token == 1024
+        # Exact-row prefill overrides must not change other calls sharing
+        # the same padded tuning bucket or alter a custom kernel pair.
+        prefill = (
+            (
+                (prefer_prefill_bm64 and token == 1024)
+                or (prefer_prefill_v2_128 and token == 128)
+            )
             and supports_a8w4_intermediate_pad(
                 token, model_dim, inter_dim, inter_dim - intermediate_pad, expert, topk
             )
@@ -3960,18 +3984,43 @@ def get_2stage_cfgs(
             and use_g1u1
             and not doweight_stage1
             and not (is_ep or has_stage1_bias or has_stage2_bias or hidden_pad)
-            and not (has_stage2_scatter or has_activation_scales or has_num_local_tokens)
+            and not (
+                has_stage2_scatter or has_activation_scales or has_num_local_tokens
+            )
             and not (run_1stage or ksplit)
             and _flydsl_stage2_fp8_enabled()
             and block_m == 32
+        )
+        if (
+            prefill
+            and token == 128
+            and not _MOE_A8W4_BYPASS_QUANT
+            and q_dtype_a2 in (None, dtypes.fp8)
+            and use_exact_fp8_epilogue(32, 3, 4)
+            and kernelName1 == "flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w3_gui_xcd4"
+            and kernelName2 == "flydsl_moe2_afp8_wfp4_bf16_t32x256x128_atomic_bnt2"
+        ):
+            # Keep the existing BM32 sort and GEMM1 tile. The layout consumer
+            # requests fused MXFP8 output and masks the 64-column K tail.
+            kernelName2 = "flydsl_moe2_layout_afp8_wfp4_bf16_t32x256x128_reduce"
+            weighted_fp8_s8 = True
+        elif (
+            prefill
+            and token == 1024
             and kernelName1 == "flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w3_bnt0_gui_xcd4"
             and kernelName2 == "flydsl_moe2_layout_afp8_wfp4_bf16_t32x256x128_reduce"
             # Changing the tile must not change the FP8 quantization rule.
             and use_exact_fp8_epilogue(32, 3, 4) == use_exact_fp8_epilogue(64, 3, 1)
         ):
             block_m = 64
-            skip_m_tail = True
-            kernelName1 = "flydsl_moe1_afp8_wfp4_bf16_t64x128x256_w3_bnt0_gui_xcd1"
+            # Both M wave groups participate in the cooperative A+B copies.
+            # Only the original four-wave kernel skips a padded upper half.
+            skip_m_tail = not prefer_prefill_lds_ab
+            kernelName1 = (
+                PREFILL_S1_LDS_AB
+                if prefer_prefill_lds_ab
+                else "flydsl_moe1_afp8_wfp4_bf16_t64x128x256_w3_bnt0_gui_xcd1"
+            )
             kernelName2 = "flydsl_moe2_layout_afp8_wfp4_bf16_t64x256x128_reduce"
         if not is_shuffled and not run_1stage:
             logger.warning(
@@ -4113,6 +4162,7 @@ def get_2stage_cfgs(
                 inter_dim=inter_dim,
                 num_experts=expert,
                 inter_dim_pad=intermediate_pad,
+                weighted_fp8_s8=weighted_fp8_s8,
             )
         elif is_flydsl2:
             stage2_func = functools.partial(

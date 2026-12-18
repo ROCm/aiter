@@ -333,6 +333,80 @@ def test_flydsl_v2_stage2_a8w4_full_tile(block_m, inter_dim, tile_k):
 
 
 @_SKIP_GFX950_FLYDSL
+def test_flydsl_v2_replay_weighted_fp8(monkeypatch):
+    """The sorted V2 handoff must not change route rounding or consume the K tail."""
+    from aiter.fused_moe import _flydsl_v2_stage2_wrapper
+    from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage2
+
+    monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
+    monkeypatch.setenv("AITER_MOE_SKIP_INTER_PAD", "1")
+    torch.manual_seed(128)
+    # Keep the replay's 128 x top-7 routes and 576/640 K tail. Two N tiles
+    # and eight experts suffice to test arbitrary sorted rows and weights.
+    m, topk, e, n, k = 128, 7, 8, 512, 640
+    x = torch.randn(m, topk, k, device="cuda", dtype=torch.bfloat16) / 4
+    w = torch.randn(e, n, k, device="cuda", dtype=torch.bfloat16) / 4
+    x[..., 576:] = 0
+    w[..., 576:] = 0
+    weights, ids = torch.rand(m, e, device="cuda").topk(topk)
+    weights = weights.softmax(-1)
+    sid, sw, se, valid, _ = moe_sorting(ids.int(), weights, e, n, dtypes.bf16, 32)
+    a, sa = per_1x32_f8_scale_f8_quant(
+        x, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
+    )
+    wq, ws = per_1x32_f4_quant(w, quant_dtype=dtypes.fp4x2)
+    sa = mxfp4_moe_sort_fwd(
+        sa, sorted_ids=sid, num_valid_ids=valid, token_num=m, cols=k
+    )
+    common = dict(
+        w2=shuffle_weight_a16w4(wq.view(e, n, k // 2), 16, False),
+        w2_scale=shuffle_scale_a16w4(ws, e, False),
+        sorted_token_ids=sid,
+        sorted_expert_ids=se,
+        num_valid_ids=valid,
+        sorted_weights=sw,
+        topk=topk,
+        inter_dim_pad=64,
+        a2_scale=sa,
+    )
+    ref = flydsl_moe_stage2(
+        inter_states=a.view(m, topk, k),
+        tile_m=32,
+        tile_n=256,
+        tile_k=128,
+        b_nt=2,
+        a_dtype="fp8",
+        b_dtype="fp4",
+        mode="reduce",
+        **common,
+    )
+    # Model the nine-tile producer: the 64 omitted columns are uninitialized.
+    sorted_a = torch.full((se.numel() * 32, k), 255, dtype=torch.uint8, device="cuda")
+    packed = sid[: int(valid[0])]
+    rows = torch.where((packed & 0xFFFFFF) < m)[0]
+    route = (packed[rows] & 0xFFFFFF) * topk + (packed[rows] >> 24)
+    sorted_a[rows, :576] = a.view(torch.uint8).view(-1, k)[route, :576]
+    out = torch.empty_like(ref)
+    for weighted in (False, True, False, True):
+        _flydsl_v2_stage2_wrapper(
+            inter_states=sorted_a.view(dtypes.fp8),
+            w1=None,
+            out=out,
+            kernelName="flydsl_moe2_layout_afp8_wfp4_bf16_t32x256x128_reduce",
+            model_dim=n,
+            inter_dim=k,
+            num_experts=e,
+            block_m=32,
+            weighted_fp8_s8=weighted,
+            topk_weights=weights,
+            **common,
+        )
+        assert torch.isfinite(out).all()
+        if weighted:
+            torch.testing.assert_close(out, ref, atol=0, rtol=0)
+
+
+@_SKIP_GFX950_FLYDSL
 def test_flydsl_stage2_fp8_ep_reduction():
     from aiter.ops.flydsl.kernels.mxfp4_gemm_common import fp8out_row_bytes
     from aiter.ops.flydsl.moe_kernels import _run_moe_reduction

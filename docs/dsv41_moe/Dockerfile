@@ -10,6 +10,7 @@ RUN cd /sgl-workspace/sglang && \
 COPY aiter/fused_moe.py /sgl-workspace/aiter/aiter/
 COPY aiter/ops/flydsl/moe_common.py aiter/ops/flydsl/moe_kernels.py /sgl-workspace/aiter/aiter/ops/flydsl/
 COPY aiter/ops/flydsl/kernels/mfma_preshuffle_pipeline.py \
+     aiter/ops/flydsl/kernels/moe_stage1_lds_ab.py \
      aiter/ops/flydsl/kernels/mixed_moe_gemm_2stage.py \
      aiter/ops/flydsl/kernels/mixed_moe_gemm_2stage_common.py \
      aiter/ops/flydsl/kernels/mxmoe_dispatcher.py \
