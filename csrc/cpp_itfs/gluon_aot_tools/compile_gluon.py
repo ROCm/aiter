@@ -333,7 +333,13 @@ def compile_gluon_kernel(args: CompileGluonArgs):
 
     hex_ = str(binascii.hexlify(asm))[2:-1]
 
-    ty_to_cpp = triton.runtime.driver.active.map_python_to_cpp_type
+    _triton_ty_to_cpp = triton.runtime.driver.active.map_python_to_cpp_type
+
+    def ty_to_cpp(ty):
+        # The kernel reads fp32 scalars as 4 bytes, but some Triton versions map
+        # fp32 to double (their own launchers convert it). The stub passes the
+        # argument's address directly, so it must be a float.
+        return "float" if ty == "fp32" else _triton_ty_to_cpp(ty)
 
     params = {
         "kernel_name": func_name,
