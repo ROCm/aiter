@@ -590,6 +590,45 @@ class AiterHeavyCiStatusSelftest(unittest.TestCase):
         )
         self.assertEqual(status.evaluate_status(failed, 5)[0], "failure")
 
+    def test_shared_split_helper_requires_triton_status(self) -> None:
+        api = RequestAPI(
+            {
+                "pulls/11": pull(),
+                "pulls/11/files": [{"filename": ".github/scripts/split_tests.sh"}],
+                **run_ci_auth(11),
+                "actions/runs?head_sha=head0000000&per_page=100": {
+                    "workflow_runs": [
+                        {
+                            "id": 701,
+                            "name": "Aiter Test",
+                            "event": "pull_request",
+                            "status": "completed",
+                            "html_url": "https://example/run/701",
+                            "created_at": "2026-01-01T00:00:01Z",
+                        }
+                    ]
+                },
+                "actions/runs/701/jobs?per_page=100&page=1": {
+                    "jobs": [
+                        {
+                            "name": "Aiter Test Gate",
+                            "status": "completed",
+                            "conclusion": "success",
+                        },
+                        {
+                            "name": "Standard Test Results",
+                            "status": "completed",
+                            "conclusion": "success",
+                        },
+                    ]
+                },
+            }
+        )
+        state, description, target_url, _ = status.evaluate_status(api, 11)
+        self.assertEqual(state, "pending")
+        self.assertEqual(description, "Waiting for Triton CI run")
+        self.assertEqual(target_url, "https://example/pr")
+
     def test_status_write_is_idempotent(self) -> None:
         api = RequestAPI(
             {
