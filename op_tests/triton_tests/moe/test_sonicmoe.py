@@ -14,6 +14,7 @@ from aiter.ops.triton.moe.sonicmoe import (
     sonicmoe_is_glu,
 )
 from aiter.ops.triton.utils._triton.arch_info import get_arch
+from op_tests.triton_tests.moe.moe_test_utils import make_pre_routed_moe_inputs
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 
@@ -107,29 +108,14 @@ def test_sonicmoe_topk_forward_backward(activation, dtype):
 
 @pytest.mark.parametrize("activation", _ACTIVATIONS, ids=lambda x: x.value)
 def test_sonicmoe_pre_routed_forward_backward(activation):
-    torch.manual_seed(11)
-    counts = [5, 0, 7]
-    tokens, experts, hidden, intermediate = sum(counts), len(counts), 32, 16
-    full_intermediate = intermediate * (2 if sonicmoe_is_glu(activation) else 1)
-    x = (
-        torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16) * 0.1
-    ).requires_grad_()
-    scores = torch.rand(tokens, device="cuda", dtype=torch.float32).requires_grad_()
-    w1 = (
-        torch.randn(
-            experts, hidden, full_intermediate, device="cuda", dtype=torch.bfloat16
-        )
-        * 0.02
-    ).requires_grad_()
-    w2 = (
-        torch.randn(experts, intermediate, hidden, device="cuda", dtype=torch.bfloat16)
-        * 0.02
-    ).requires_grad_()
+    x, scores, frequency, w1, w2, counts = make_pre_routed_moe_inputs(
+        activation, seed=11, requires_grad=True
+    )
 
     out, _ = moe_pre_routed_inputs(
         x,
         scores,
-        torch.tensor(counts, dtype=torch.int32, device="cuda"),
+        frequency,
         w1,
         None,
         w2,
@@ -156,6 +142,44 @@ def test_sonicmoe_pre_routed_forward_backward(activation):
     ref_grads = torch.autograd.grad(ref, (x, scores, w1, w2), grad)
     for actual, expected in zip(actual_grads, ref_grads):
         torch.testing.assert_close(actual, expected, rtol=7e-2, atol=7e-2)
+
+
+def test_sonicmoe_pre_routed_inputs_is_cuda_graph_capturable():
+    """Validation must not synchronize, or no caller can capture this path."""
+    # frequency is already on the device and int32, so the op's own conversion
+    # is a no-op: a host tensor would add a blocking copy on top of the sync.
+    x, scores, frequency, w1, w2, _ = make_pre_routed_moe_inputs(
+        SonicMoEActivationType.SWIGLU, seed=12
+    )
+
+    def run():
+        with torch.no_grad():
+            return moe_pre_routed_inputs(
+                x,
+                scores,
+                frequency,
+                w1,
+                None,
+                w2,
+                None,
+                torch.cuda.current_stream().cuda_stream,
+                SonicMoEActivationType.SWIGLU,
+            )[0]
+
+    expected = run()
+    torch.cuda.synchronize()
+
+    stream = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        run()
+        torch.cuda.synchronize()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = run()
+    torch.cuda.synchronize()
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(captured, expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(get_arch() != "gfx942", reason="fnuz blockwise FP8 is gfx942-only")

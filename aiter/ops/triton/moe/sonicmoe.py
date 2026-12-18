@@ -1491,6 +1491,12 @@ def moe_pre_routed_inputs(
     contain one count per expert whose sum equals ``x.size(0)``. One router
     score is required per token. Grouped weights use ``w1=[E,H,2I]`` and
     ``w2=[E,I,H]``; set ``grouped_weight_layout=False`` for legacy layouts.
+
+    The ``expert_frequency`` sum is not checked while a CUDA graph is
+    capturing, because reading it would synchronize. Callers are responsible
+    for preserving that invariant themselves during capture and on every
+    replay; an uncaptured warmup call does not establish it, since replay
+    reuses the tensor's address and not its values.
     """
     T = x.size(0)
     if router_scores.numel() != T:
@@ -1502,7 +1508,14 @@ def moe_pre_routed_inputs(
         router_scores = router_scores.float()
     if expert_frequency.dim() != 1:
         raise ValueError("expert_frequency must be one-dimensional")
-    if expert_frequency.sum().item() != T:
+    # .item() synchronizes, which is illegal inside a CUDA graph capture and
+    # would stall the dispatch path on every call. The sum is a host-side
+    # sanity check, so it is skipped while capturing and the caller owns the
+    # invariant from then on; see the docstring.
+    if (
+        not torch.cuda.is_current_stream_capturing()
+        and expert_frequency.sum().item() != T
+    ):
         raise ValueError("expert_frequency must sum to the number of input tokens")
 
     expert_frequency = expert_frequency.to(device=x.device, dtype=torch.int32)
