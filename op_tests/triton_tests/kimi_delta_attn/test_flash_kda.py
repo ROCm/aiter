@@ -703,6 +703,22 @@ def test_cases_reach_the_gluon_k2():
         assert not missed, f"never reached the Gluon pass C: {missed}"
 
 
+def test_gfx950_skips_packed_schedules(monkeypatch):
+    if _flash_kda.DEVICE_ARCH != "gfx950":
+        pytest.skip("only gfx950 uses this Gluon route")
+    monkeypatch.delenv("CHUNK_DELTA_ATTN_FLASH_KDA_SEG", raising=False)
+    published = _flash_kda._published_gluon_schedule
+
+    def lookup(name):
+        assert not name.endswith("_packed"), name
+        return published(name)
+
+    monkeypatch.setattr(_flash_kda, "_published_gluon_schedule", lookup)
+    _flash_kda._choose_chunks_per_seg(64, 1, 12, K_DIM, nchs=[64])
+    # Bypass the cache so that earlier tests cannot hide a pass A lookup.
+    _flash_kda._k2_gluon_schedule.__wrapped__(K_DIM, 4, 12)
+
+
 def test_segment_length_cap(monkeypatch):
     """A hard cap bounds every segment; the fallback's soft cap yields to the
     segment-count cap on long sequences."""
