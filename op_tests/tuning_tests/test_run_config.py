@@ -46,9 +46,9 @@ def _gpu_available():
 
 def _current_gfx():
     try:
-        from aiter.jit.utils.chip_info import get_gfx
+        from aiter.jit.utils.chip_info import get_gfx_runtime
 
-        return get_gfx()
+        return get_gfx_runtime()
     except Exception:  # noqa: BLE001
         return None
 

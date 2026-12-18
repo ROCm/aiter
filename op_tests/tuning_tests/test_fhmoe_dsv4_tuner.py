@@ -765,12 +765,21 @@ class TestFhmoeMainEnvironment(unittest.TestCase):
         args = SimpleNamespace(e2e_tune=False, run_config=run_config)
         with (
             mock.patch.dict(os.environ, env),
-            mock.patch.object(mod, "get_gfx", return_value="gfx950"),
+            mock.patch.object(mod, "get_gfx_runtime", return_value="gfx950"),
             mock.patch.object(mod.FhmoeTuner, "parse_args", return_value=args),
             mock.patch.object(mod.FhmoeTuner, "run") as run,
         ):
             mod.main()
         return run
+
+    def test_build_target_does_not_enable_an_unsupported_gpu(self):
+        mod = _tune_module()
+        with (
+            mock.patch.dict(os.environ, {"GPU_ARCHS": "gfx950"}),
+            mock.patch.object(mod, "get_gfx_runtime", return_value="gfx942"),
+            self.assertRaisesRegex(SystemExit, "only supported on gfx950"),
+        ):
+            mod.main()
 
     def test_reduce_overrides_stop_the_tuner(self):
         for name in self.OVERRIDES:

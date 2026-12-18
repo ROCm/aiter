@@ -55,9 +55,7 @@ def _get_platform_dtypes():
 
 def _is_gfx950():
     try:
-        from aiter.jit.utils.chip_info import get_gfx
-
-        return get_gfx() == "gfx950"
+        return _get_gfx_runtime() == "gfx950"
     except Exception:  # noqa: BLE001
         return False
 

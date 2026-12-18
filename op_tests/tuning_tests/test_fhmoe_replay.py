@@ -191,9 +191,9 @@ def _child_script(token):
 @unittest.skipUnless(_gpu_available(), "No GPU available")
 class TestFhmoeReplay(unittest.TestCase):
     def setUp(self):
-        from aiter.jit.utils.chip_info import get_gfx
+        from aiter.jit.utils.chip_info import get_gfx_runtime
 
-        if get_gfx() != "gfx950":
+        if get_gfx_runtime() != "gfx950":
             self.skipTest("FHMoE replay requires gfx950")
 
     def _run_public_op(self, csv_path, token=1, timeout=600):

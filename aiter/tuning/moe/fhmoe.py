@@ -23,7 +23,7 @@ from aiter.fused_moe import (
     get_padded_M,
 )
 from aiter.jit.core import AITER_CONFIG_FHMOE, AITER_ROOT_DIR
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.flydsl.moe_kernels import (
     get_flydsl_stage1_kernels,
@@ -1130,7 +1130,7 @@ def main():
         "kernelName1",
         "kernelName2",
     ]
-    if get_gfx() != "gfx950":
+    if get_gfx_runtime() != "gfx950":
         raise SystemExit("the FHMoE tuner is only supported on gfx950")
     tuner = FhmoeTuner("fhmoeTuner", key, resultList, "fhmoe tuner")
     args = tuner.parse_args()

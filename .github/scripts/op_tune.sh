@@ -50,7 +50,7 @@ for job in "${tune_jobs[@]}"; do
         fi
     fi
     if [ "$shape" = "fhmoe" ]; then
-        gfx=$(python3 -c "from aiter.jit.utils.chip_info import get_gfx; print(get_gfx())") || gfx=""
+        gfx=$(python3 -c "from aiter.jit.utils.chip_info import get_gfx_runtime; print(get_gfx_runtime())") || gfx=""
         if [ "$gfx" != "gfx950" ]; then
             echo "============================================================"
             echo "Skipping fhmoe: requires gfx950, got ${gfx:-unknown}"
