@@ -146,6 +146,15 @@ def bpermute(address, value):
     return fx.Int32(rocdl.ds_bpermute(fx.Int32.ir_type, address, value))
 
 
+def _inclusive_scan(value, lane):
+    """Inclusive int32 sum within one wave64."""
+    for offset in (1, 2, 4, 8, 16, 32):
+        source = ((lane - offset) & 63) * 4
+        other = bpermute(source, value)
+        value = (lane >= offset).select(value + other, value)
+    return value
+
+
 def perm_b32(high, low, selector):
     """v_perm_b32: bytes of (high, low) picked by selector."""
     return rocdl.perm_b32(high, low, selector)

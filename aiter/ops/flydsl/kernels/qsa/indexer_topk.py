@@ -28,13 +28,13 @@ from aiter.ops.flydsl.kernels.qsa.sparse_prefill_common import (
     _buffer_store_words,
     _buffer_word,
     _buffer_words,
+    _inclusive_scan,
     _lds_load,
     _lds_pointer,
     _lds_store,
     _min,
     _uniform,
     ballot,
-    bpermute,
     lanes_below,
     readlane,
 )
@@ -190,14 +190,6 @@ def _digit(x, low, scale):
 def _clear(bins, lane):
     for i in range(0, BINS + 1, 64):
         _lds_store(bins + (i + lane if i < BINS else i) * 4, 0)
-
-
-def _inclusive_scan(value, lane):
-    for offset in (1, 2, 4, 8, 16, 32):
-        source = ((lane - offset) & 63) * 4
-        other = bpermute(source, value)
-        value = (lane >= offset).select(value + other, value)
-    return value
 
 
 def _threshold(bins, need, lane):
