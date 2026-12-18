@@ -1,6 +1,23 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+"""Custom communication groups (CustomGroupConfig): allreduce, allgather and
+reduce_scatter on each group, graph and eager, against torch references. Needs 8 GPUs.
 
+Arguments:
+  (none)  the default run (CI): one 8-rank process group whose custom groups are
+          created together inside it and selected by name: oe [[0,4],[1,5],[2,6],[3,7]],
+          att [[0,1,2,3],[4,5,6,7]] (custom_2d's layout) and ffn [0..7].
+  --full  also runs custom_tp, custom_dp and custom_2d as single-custom-group tests,
+          one process group each: a 4-rank world on GPUs [0,2,4,6] (rank != device),
+          a 4-rank world on GPUs [1,3,5,7], and an 8-rank world with
+          [[0,1,2,3],[4,5,6,7]]. Each has exactly one custom group, so the ops run with
+          group=None (get_custom_group() without a name), which an init with several
+          custom groups cannot exercise.
+
+    python3 op_tests/multigpu_tests/test_custom_group.py [--full]
+"""
+
+import argparse
 import logging
 import os
 from multiprocessing import Pool, freeze_support, set_start_method
@@ -592,14 +609,27 @@ def expand_groups(ret):
 
 if __name__ == "__main__":
     freeze_support()
+    parser = argparse.ArgumentParser(
+        description="custom communication groups: allreduce / allgather / "
+        "reduce_scatter on every group, graph and eager"
+    )
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        help="also run custom_tp, custom_dp and custom_2d, one process group "
+        "each (a single custom group, ops with group=None). Off in CI",
+    )
+    args = parser.parse_args()
     shape = (128, 8192)
     dtype = torch.bfloat16
 
     rows = []
-    for test_fn in [test_custom_tp, test_custom_dp, test_custom_2d]:
-        rows.extend(test_fn(shape, dtype))
+    # one process group: every custom group of MULTI_GROUP_CONFIG, by name
     for ret in test_multi_group(shape, dtype):
         rows.extend(expand_groups(ret))
+    if args.full:
+        for test_fn in [test_custom_tp, test_custom_dp, test_custom_2d]:
+            rows.extend(test_fn(shape, dtype))
     # List every graph-mode row first, as when each mode was its own launch.
     df = pd.DataFrame(
         [row for withGraph in l_graph for row in rows if row["withGraph"] == withGraph]

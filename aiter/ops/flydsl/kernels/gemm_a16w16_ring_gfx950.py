@@ -32,7 +32,8 @@ from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from ..aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
+
 from . import buffer_ops
 
 LAYOUT_ROW, LAYOUT_RING, LAYOUT_AITER = 0, 1, 2  # weight layouts (``shuffled``)

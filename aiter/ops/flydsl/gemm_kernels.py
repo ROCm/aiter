@@ -12,10 +12,10 @@ import torch
 from torch import Tensor
 
 from aiter import logger
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
-from .aot_launch import aot_factory
 from .gemm_a16w16_band import band_stream_name_supported, gemm_a16w16_band
 from .gemm_a16w16_cat_x_ring import (
     gemm_a16w16_ring_splitk,
