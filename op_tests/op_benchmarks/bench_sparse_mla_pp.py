@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Measure the gfx950 H32/D512 sparse MLA ticket shapes."""
+"""Compare gfx950 sparse MLA kernels on identical synthetic H32/D512 inputs."""
 
 import argparse
 import importlib
@@ -35,15 +35,19 @@ def make_pool(slots):
     return kv
 
 
-def make_inputs(kv, queries, keys, masked, seed):
+def make_inputs(kv, queries, keys, mode, seed):
     gen = torch.Generator(device="cuda").manual_seed(seed + queries + len(kv))
     q = random_fp8((queries, 32, 512), gen)
     ids = torch.randint(
         len(kv), (queries, keys), device="cuda", dtype=torch.int32, generator=gen
     )
-    if masked:
+    if mode == "masked":
         ids = torch.nn.functional.pad(ids, (0, 2176 - keys), value=-1)
+    if mode in ("masked", "interleaved"):
         ids[:, ::7] = -1
+    elif mode == "tail":
+        # Match the valid ID count of the interleaved case without padding.
+        ids[:, -((keys + 6) // 7) :] = -1
     return q, ids
 
 
@@ -70,21 +74,24 @@ def capture(fn, out, rows, ref):
     return graph, error
 
 
-def measure(graphs, eviction, rounds, seed):
+def measure(graphs, eviction, rounds, seed, warm=False):
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
     rng = random.Random(seed)
     samples = {name: [] for name in graphs}
-    for i in range(rounds):
+    for i in range(rounds + 10):
         order = list(graphs)
         rng.shuffle(order)
         for name in order:
             eviction.fill_(i % 251)
+            if warm:
+                graphs[name].replay()
             start.record()
             graphs[name].replay()
             end.record()
             end.synchronize()
-            samples[name].append(start.elapsed_time(end) * 1000)
+            if i >= 10:
+                samples[name].append(start.elapsed_time(end) * 1000)
     return samples
 
 
@@ -150,6 +157,7 @@ def bench_case(args, kv, q, ids, masked, eviction, seed):
                         False,
                         SCALE,
                         split_count,
+                        decode=args.decode,
                     )
                     if result is None:
                         raise RuntimeError("Unsupported PP benchmark input")
@@ -182,7 +190,7 @@ def bench_case(args, kv, q, ids, masked, eviction, seed):
                 graph, error = capture(forward, out, rows, ref)
                 assert calls >= 2, f"{arm} did not select the expected kernel"
             graphs[arm], errors[arm], outputs[arm] = graph, error, out
-    samples = measure(graphs, eviction, args.rounds, seed)
+    samples = measure(graphs, eviction, args.rounds, seed, args.warm)
     return {
         name: {
             "median_us": median(times),
@@ -201,7 +209,26 @@ def main():
     )
     p.add_argument("--pools", nargs="+", choices=tuple(POOLS), default=list(POOLS))
     p.add_argument(
-        "--modes", nargs="+", choices=("valid", "masked"), default=["valid", "masked"]
+        "--modes",
+        nargs="+",
+        choices=("valid", "masked", "interleaved", "tail"),
+        default=["valid", "masked"],
+    )
+    p.add_argument(
+        "--decode",
+        action="store_true",
+        help="Use the PP decode policy without changing the inputs.",
+    )
+    p.add_argument(
+        "--keys",
+        type=int,
+        choices=(2048, 2051),
+        help="Override the pool's default number of IDs before padding.",
+    )
+    p.add_argument(
+        "--warm",
+        action="store_true",
+        help="Replay once after the 512 MiB write before the timed replay.",
     )
     p.add_argument("--gluon-splits", nargs="+", default=["default", "1", "16", "32"])
     p.add_argument(
@@ -218,25 +245,28 @@ def main():
         p.error("A gfx950 GPU is required")
     if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx950"):
         p.error("A gfx950 GPU is required")
-    if min(args.queries) < 1 or args.rounds < 1:
-        p.error("Use positive query counts and rounds")
+    if min(args.queries) < 1 or max(args.queries) > 1 << 17 or args.rounds < 1:
+        p.error("Use 1 to 131072 queries and a positive number of rounds")
     torch.set_num_threads(1)
     eviction = torch.empty(512 << 20, dtype=torch.uint8, device="cuda")
     results = []
     for pool in args.pools:
-        slots, keys = POOLS[pool]
+        slots, default_keys = POOLS[pool]
+        keys = args.keys or default_keys
         kv = make_pool(slots)
         for mode in args.modes:
             for queries in args.queries:
                 for seed in args.seeds:
-                    masked = mode == "masked"
-                    q, ids = make_inputs(kv, queries, keys, masked, seed)
-                    arms = bench_case(args, kv, q, ids, masked, eviction, seed)
+                    q, ids = make_inputs(kv, queries, keys, mode, seed)
+                    arms = bench_case(args, kv, q, ids, mode != "valid", eviction, seed)
                     if not arms:
                         continue
                     results.append(
                         {
                             "pool": pool,
+                            "decode": args.decode,
+                            "warm": args.warm,
+                            "ids_per_query": ids.shape[1],
                             "mode": mode,
                             "queries": queries,
                             "seed": seed,

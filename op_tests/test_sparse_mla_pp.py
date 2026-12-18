@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Test the gfx950 assembly path through the public sparse MLA wrapper."""
+"""Test the gfx950 sparse MLA code object and its ASM dispatch directly."""
 
 from itertools import accumulate
 
@@ -26,8 +26,22 @@ def gfx950():
 def pp(gfx950):
     from aiter.ops.asm.mla_pp import try_mla_pp
 
-    def run(q, kv, ptr, idx, qs, ks, *, out=None, return_lse=True, kv_splits=None):
-        result = try_mla_pp(q, kv, ptr, idx, qs, ks, out, return_lse, SCALE, kv_splits)
+    def run(
+        q,
+        kv,
+        ptr,
+        idx,
+        qs,
+        ks,
+        *,
+        out=None,
+        return_lse=True,
+        kv_splits=None,
+        decode=False,
+    ):
+        result = try_mla_pp(
+            q, kv, ptr, idx, qs, ks, out, return_lse, SCALE, kv_splits, decode=decode
+        )
         assert result is not None
         return result
 
@@ -54,7 +68,8 @@ def scales(q=1.0, kv=1.0):
 
 
 def assert_reference(q, kv, rows, qs, ks, out, lse, sample=None):
-    assert out.dtype == torch.bfloat16
+    assert out.dtype == torch.bfloat16 and out.shape == q.shape
+    assert lse.dtype == torch.float32 and lse.shape == q.shape[:2]
     assert torch.isfinite(out).all()
     for i in range(len(rows)) if sample is None else sample:
         ids = rows[i]
@@ -90,6 +105,91 @@ def test_pp_auto_splits():
         assert _auto_splits(n, n * 2048) == expected
         assert _auto_splits(n, 0) == 1
         assert _auto_splits(n, n * 512) == min(expected, 4)
+        assert _auto_splits(n, n * 2051, decode=True) == expected
+
+    for n, expected in (
+        (1, 16),
+        (6, 16),
+        (7, 8),
+        (20, 8),
+        (21, 4),
+        (56, 4),
+        (57, 2),
+        (112, 2),
+        (113, 1),
+        (512, 1),
+    ):
+        assert _auto_splits(n, n * 2048, decode=True) == expected
+        assert _auto_splits(n, n * 128, decode=True) == 1
+
+
+@pytest.mark.parametrize(
+    "n,decode,pairs",
+    [
+        (256, False, 0),
+        (256, True, 0),
+        (257, False, 1),
+        (257, True, 128),
+        (384, False, 128),
+        (384, True, 192),
+        (511, True, 255),
+        (512, False, 256),
+        (513, True, 256),
+        (769, False, 257),
+        (1023, False, 511),
+        (16384, False, 8192),
+    ],
+)
+def test_pp_query_ownership(pp, monkeypatch, n, decode, pairs):
+    # Exactly one valid key in each row. Its four stripes encode the row
+    # number, so a missed, duplicated or permuted output cannot pass.
+    from aiter.ops.asm import mla_pp
+
+    launch = mla_pp.launch_co
+    plans = []
+
+    def record(fn, grid, block, args):
+        plans.append((grid[0], args.pairs, args.singles))
+        launch(fn, grid, block, args)
+
+    monkeypatch.setattr(mla_pp, "launch_co", record)
+    rows = torch.arange(n, device="cuda", dtype=torch.int32)
+    q = torch.zeros((n, 32, 512), device="cuda", dtype=FP8)
+    values = torch.stack([1 + ((rows >> shift) & 15) for shift in (0, 4, 8, 12)], 1)
+    kv = values.float().repeat_interleave(128, dim=1).to(FP8)
+    ptr = torch.arange(n + 1, device="cuda", dtype=torch.int32) * 193
+    ids = torch.full((n, 193), -1, device="cuda", dtype=torch.int32)
+    ids[rows, (rows * 17) % 193] = rows
+    out = torch.full_like(q, float("nan"), dtype=torch.bfloat16)
+    actual, lse = pp(q, kv, ptr, ids.flatten(), *scales(), out=out, decode=decode)
+    assert plans == [(n - pairs, pairs, n - 2 * pairs)]
+    assert actual is out
+    assert torch.equal(out, kv.to(out.dtype)[:, None, :].expand_as(out))
+    assert torch.count_nonzero(lse) == 0
+
+
+@pytest.mark.parametrize("decode", [False, True])
+@pytest.mark.parametrize("mode", ["interleaved", "tail"])
+def test_pp_masked_pairs_and_single(pp, decode, mode):
+    # At 257 queries the same shape selects different grids. Both grids
+    # contain a pair and an unpaired tail. Keep 1755 valid IDs per full row.
+    gen = torch.Generator(device="cuda").manual_seed(257)
+    n, keys = 257, 2048
+    q = random_fp8((n, 32, 512), gen)
+    kv = random_fp8((4096, 512), gen)
+    ids = torch.randint(
+        len(kv), (n, keys), device="cuda", dtype=torch.int32, generator=gen
+    )
+    if mode == "interleaved":
+        ids[:, ::7] = -1
+    else:
+        ids[:, -293:] = -1
+    ids[1].fill_(torch.iinfo(torch.int32).max)
+    ids[-2].fill_(torch.iinfo(torch.int32).min)
+    ptr = torch.arange(n + 1, device="cuda", dtype=torch.int32) * keys
+    qs, ks = scales()
+    out, lse = pp(q, kv.view(torch.uint8), ptr, ids.flatten(), qs, ks, decode=decode)
+    assert_reference(q, kv, ids, qs, ks, out, lse, sample=(0, 1, 2, 127, 128, 255, 256))
 
 
 def test_pp_ragged_refills(pp):
@@ -142,9 +242,10 @@ def test_pp_handoff_duplicate_head_fragments(pp):
     assert torch.equal(lse[:, :16], lse[:, 16:])
 
 
-def test_pp_rollback_at_tail(pp):
+@pytest.mark.parametrize("batch", [256, BATCH])
+def test_pp_rollback_at_tail(pp, batch):
     gen = torch.Generator(device="cuda").manual_seed(1765)
-    q = torch.zeros((BATCH, 32, 512), dtype=torch.float32, device="cuda")
+    q = torch.zeros((batch, 32, 512), dtype=torch.float32, device="cuda")
     q[:, :16, 0] = 4
     q[:, 16:, 0] = 3
     q = q.to(FP8)
@@ -160,7 +261,7 @@ def test_pp_rollback_at_tail(pp):
         tail = torch.zeros(n, dtype=torch.int32, device="cuda")
         tail[-1] = 2
         rows.append(tail)
-    ptr, idx = csr(rows, BATCH)
+    ptr, idx = csr(rows, batch)
     qs, ks = scales()
     out, lse = pp(q, kv, ptr, idx, qs, ks)
     assert_reference(q, kv, rows, qs, ks, out, lse)
@@ -219,7 +320,8 @@ def test_pp_masked_rollback_v_columns(pp, kv_splits):
 
 
 @pytest.mark.parametrize("kv_splits", [2, 4, 8, 16, 32])
-def test_pp_split_ragged(pp, kv_splits):
+@pytest.mark.parametrize("decode", [False, True])
+def test_pp_split_ragged(pp, kv_splits, decode):
     gen = torch.Generator(device="cuda").manual_seed(1967)
     counts = [0, 1, 63, 64, 65, 191, 257, 2051]
     q = random_fp8((len(counts), 32, 512), gen)
@@ -237,7 +339,9 @@ def test_pp_split_ragged(pp, kv_splits):
     ptr, idx = csr(rows, len(rows))
     qs, ks = scales(0.75, 1.25)
     out = torch.full_like(q, float("nan"), dtype=torch.bfloat16)
-    actual, lse = pp(q, kv, ptr, idx, qs, ks, out=out, kv_splits=kv_splits)
+    actual, lse = pp(
+        q, kv, ptr, idx, qs, ks, out=out, kv_splits=kv_splits, decode=decode
+    )
     assert actual is out
     assert_reference(q, kv, rows, qs, ks, out, lse)
 
@@ -253,10 +357,61 @@ def test_pp_split_empty_list(pp):
     assert torch.isneginf(lse).all()
 
 
+@pytest.mark.parametrize("decode", [False, True])
+@pytest.mark.parametrize("kv_splits", [None, 1])
+def test_pp_4gib_boundary(pp, monkeypatch, decode, kv_splits):
+    """Read the last 512 bytes at 4 GiB and the first row beyond it."""
+    from aiter.ops.asm import mla_pp
+
+    if torch.cuda.mem_get_info()[0] < 5 << 30:
+        pytest.skip("4 GiB boundary test does not fit")
+    resolve = mla_pp.get_function
+    symbols = []
+
+    def record(path, symbol, device):
+        symbols.append(symbol)
+        return resolve(path, symbol, device)
+
+    monkeypatch.setattr(mla_pp, "get_function", record)
+    # Seven rows select 16 splits for prefill but only eight for decode.
+    n, keys = 7, 2048
+    q = torch.zeros((n, 32, 512), device="cuda", dtype=FP8)
+    ptr = torch.arange(n + 1, device="cuda", dtype=torch.int32) * keys
+    ids = torch.full((n, keys), -1, device="cuda", dtype=torch.int32)
+    pool = torch.empty(((1 << 23) + 1, 512), device="cuda", dtype=FP8)
+    pool.view(torch.uint8)[0].fill_(0x7F)
+    pool[-2:].copy_(
+        torch.arange(1024, device="cuda").remainder(7).view(2, 512).float().to(FP8)
+    )
+    for kv, width in ((pool[:-1], ""), (pool, "_wide")):
+        ids[:, -1] = len(kv) - 1
+        symbols.clear()
+        out, lse = pp(
+            q, kv, ptr, ids.flatten(), *scales(), kv_splits=kv_splits, decode=decode
+        )
+        name = ("pp_decode" if decode else "pp_prefill") + width
+        if kv_splits is None:
+            assert symbols == [
+                name + "_split",
+                "mla_pp_merge_8" if decode else "mla_pp_merge_16",
+            ]
+        else:
+            assert symbols == [name]
+        assert torch.equal(out, kv[-1].bfloat16().expand_as(out))
+        assert torch.count_nonzero(lse) == 0
+
+
 @pytest.mark.parametrize(
-    "stride,batch,kv_splits", [(512, BATCH, None), (528, 2049, None), (528, 5, 8)]
+    "stride,batch,kv_splits,keys",
+    [
+        (512, BATCH, None, 2048),
+        (528, 2049, None, 2304),
+        (528, 5, 8, 2176),
+        (512, 257, None, 2051),
+    ],
 )
-def test_pp_5gib_pool(pp, stride, batch, kv_splits):
+@pytest.mark.parametrize("decode", [False, True])
+def test_pp_5gib_pool(pp, stride, batch, kv_splits, keys, decode):
     if torch.cuda.mem_get_info()[0] < 6 << 30:
         pytest.skip("5 GiB KV pool does not fit")
     slots = (5 << 30) // stride
@@ -269,29 +424,33 @@ def test_pp_5gib_pool(pp, stride, batch, kv_splits):
     backing[near : near + 32, :512].copy_(values[:32])
     backing[far : far + 32, :512].copy_(values[32:])
     q = random_fp8((batch, 32, 512), gen)
-    # 2049 rows of 2304 entries select the wide mixed cache policy.
-    ids = torch.full((batch, 2304), -1, dtype=torch.int32, device="cuda")
+    # Check rows on both sides of 4 GiB in the same query. A truncated
+    # address can read the wrong row without a memory fault.
+    ids = torch.full((batch, keys), -1, dtype=torch.int32, device="cuda")
     for i in (0, batch - 1):
         take = torch.randint(
-            32, (2240,), device="cuda", dtype=torch.int32, generator=gen
+            32, (keys,), device="cuda", dtype=torch.int32, generator=gen
         )
         take[::2] += far
         take[1::2] += near
         take[2::7] = -1
         take[3::19] = len(kv)
-        ids[i, : take.numel()] = take
+        ids[i] = take
     ids[0, -128:] = -1
+    ids[-1, -1] = far
     ptr = torch.arange(batch + 1, device="cuda", dtype=torch.int32) * ids.shape[1]
     qs, ks = scales()
-    out, lse = pp(q, kv, ptr, ids.flatten(), qs, ks, kv_splits=kv_splits)
+    out, lse = pp(q, kv, ptr, ids.flatten(), qs, ks, kv_splits=kv_splits, decode=decode)
     assert_reference(q, kv, ids, qs, ks, out, lse, sample=(0, batch - 1))
     assert torch.count_nonzero(out[1:-1]) == 0
     assert torch.isneginf(lse[1:-1]).all()
 
 
-@pytest.mark.parametrize("kv_splits", [None, 8])
-def test_pp_graph_replay(pp, kv_splits):
-    batch = BATCH if kv_splits is None else 1
+@pytest.mark.parametrize(
+    "batch,kv_splits", [(1, 8), (256, None), (257, None), (BATCH, None)]
+)
+@pytest.mark.parametrize("decode", [False, True])
+def test_pp_graph_replay(pp, batch, kv_splits, decode):
     q = torch.zeros((batch, 32, 512), dtype=torch.float32, device="cuda").to(FP8)
     v = torch.arange(1, 5, dtype=torch.float32, device="cuda").repeat_interleave(128)
     kv = torch.stack((v, 2 * v)).to(FP8)
@@ -302,13 +461,17 @@ def test_pp_graph_replay(pp, kv_splits):
     qs, ks = scales()
     out = torch.empty_like(q, dtype=torch.bfloat16)
 
-    pp(q, kv, ptr, ids, qs, ks, out=out, return_lse=False, kv_splits=kv_splits)
+    options = {
+        "out": out,
+        "return_lse": False,
+        "kv_splits": kv_splits,
+        "decode": decode,
+    }
+    pp(q, kv, ptr, ids, qs, ks, **options)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        result, lse = pp(
-            q, kv, ptr, ids, qs, ks, out=out, return_lse=False, kv_splits=kv_splits
-        )
+        result, lse = pp(q, kv, ptr, ids, qs, ks, **options)
     assert result is out and lse is None
     graph.replay()
     expected = v.to(out.dtype).expand_as(out[0])
@@ -345,3 +508,68 @@ def test_pp_unaligned_storage(gfx950, tensor):
     ptr = torch.tensor([0, 64], device="cuda", dtype=torch.int32)
     idx = torch.arange(64, device="cuda", dtype=torch.int32)
     assert mla_pp.try_mla_pp(q, kv, ptr, idx, *scales(), out, False, SCALE, 1) is None
+
+
+@pytest.mark.parametrize("kv_splits", [1, 4])
+def test_pp_reject_output_alias(pp, kv_splits):
+    out = torch.empty((1, 32, 512), device="cuda", dtype=torch.bfloat16)
+    q = out.view(FP8).flatten()[: out.numel()].view(out.shape)
+    kv = torch.empty((64, 512), dtype=FP8, device="cuda")
+    ptr = torch.zeros(2, device="cuda", dtype=torch.int32)
+    with pytest.raises(ValueError, match="overlap"):
+        pp(q, kv, ptr, ptr[:0], *scales(), out=out, kv_splits=kv_splits)
+
+
+def test_pp_unsupported_inputs(gfx950, monkeypatch, tmp_path):
+    from aiter.ops.asm import mla_pp
+
+    def unexpected(*args):
+        pytest.fail("Unsupported input reached the code object")
+
+    monkeypatch.setattr(mla_pp, "get_function", unexpected)
+    q = torch.empty((513, 32, 512), device="cuda", dtype=FP8)
+    kv = torch.empty((64, 512), device="cuda", dtype=FP8)
+    ptr = torch.zeros(514, device="cuda", dtype=torch.int32)
+    ids = ptr[:0]
+    qs, ks = scales()
+    valid = {
+        "q": q,
+        "kv": kv,
+        "indptr": ptr,
+        "indices": ids,
+        "q_scale": qs,
+        "kv_scale": ks,
+        "out": None,
+        "return_lse": False,
+        "scale": SCALE,
+    }
+    for change in (
+        {"q": q[:, :16]},
+        {"q": q.bfloat16()},
+        {"kv": kv[:, :-1]},
+        {"q": q[:0]},
+        {"kv": kv[:1].expand_as(kv)},
+        {"indices": ptr[::2]},
+        {"q_scale": qs.cpu()},
+        {"indptr": ptr.long()},
+        {"indices": ids.long()},
+        {"kv_scale": None},
+        {"out": q},
+        {"scale": 0.0},
+        {"scale": float("nan")},
+        {"kv_splits": 3},
+        {"kv_splits": 2},
+        {"kv_splits": True},
+        {"decode": "false"},
+    ):
+        assert mla_pp.try_mla_pp(**(valid | change)) is None
+    with monkeypatch.context() as patch:
+        patch.setattr(mla_pp, "get_gfx_from_device", lambda device: "gfx942")
+        assert mla_pp.try_mla_pp(**valid) is None
+    monkeypatch.setattr(mla_pp, "_CODE_OBJECT", str(tmp_path / "missing.co"))
+    assert mla_pp.try_mla_pp(**valid) is None
+
+
+if __name__ == "__main__":
+    # The AITER CI runner executes top-level op tests as Python scripts.
+    raise SystemExit(pytest.main(["-q", __file__]))

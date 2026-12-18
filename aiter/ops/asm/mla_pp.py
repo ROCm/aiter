@@ -16,6 +16,7 @@ from aiter.jit.core import AITER_ASM_DIR
 from aiter.ops.asm.asm_utils import (
     device_guard,
     get_function,
+    get_gfx_from_device,
     launch_co,
     register_asm_custom_op,
 )
@@ -45,6 +46,14 @@ class _Kernarg(ctypes.Structure):
 assert ctypes.sizeof(_Kernarg) == 80
 
 
+class _HybridKernarg(ctypes.Structure):
+    _fields_: ClassVar = [
+        ("base", _Kernarg),
+        ("pairs", ctypes.c_uint32),
+        ("singles", ctypes.c_uint32),
+    ]
+
+
 class _SplitKernarg(ctypes.Structure):
     _fields_: ClassVar = [
         ("base", _Kernarg),
@@ -52,7 +61,18 @@ class _SplitKernarg(ctypes.Structure):
     ]
 
 
-assert ctypes.sizeof(_SplitKernarg) == 88
+assert ctypes.sizeof(_HybridKernarg) == ctypes.sizeof(_SplitKernarg) == 88
+
+
+def _paired_blocks(queries: int, decode: bool) -> int:
+    # A pair owns two adjacent CSR rows. One pair among 255 singles can
+    # determine the latency of a whole decode batch on the 256-CU MI355X.
+    if decode and 256 < queries <= 512:
+        return queries // 2
+    # Use 256 pairs per full round. Fill a partial round with singles
+    # first, then replace a single with a pair for each extra query.
+    rounds, tail = divmod(queries, 512)
+    return rounds * 256 + max(0, tail - 256)
 
 
 def _launch(
@@ -66,6 +86,7 @@ def _launch(
     lse: torch.Tensor | None,
     softmax_scale: float,
     num_splits: int = 1,
+    decode: bool = False,
 ) -> None:
     device = q.device.index
     with device_guard(device):
@@ -85,25 +106,21 @@ def _launch(
         )
         if (args.q | args.kv | args.out) & 15:
             raise ValueError("PP requires 16-byte aligned Q, KV and output")
-        # A caller can supply an output view into input storage.
-        out_end = args.out + out.numel() * out.element_size()
-        for inp in (q, kv, indices, indptr, q_scale, kv_scale):
-            if not inp.numel():
-                continue
-            start = inp.data_ptr()
-            span = (
-                1 + sum((n - 1) * stride for n, stride in zip(inp.shape, inp.stride()))
-            ) * inp.element_size()
-            if args.out < start + span and start < out_end:
-                raise ValueError("PP output must not overlap an input")
-        symbol = "mla_hd512_fp8_pp"
+        symbol = "pp_decode" if decode else "pp_prefill"
+        # The last row, not the number of selected IDs, bounds the byte span.
         if (args.kv_rows - 1) * args.kv_stride_bytes + 512 > 1 << 32:
             symbol += "_wide"
         if num_splits > 1:
             symbol += "_split"
             args = _SplitKernarg(args, num_splits.bit_length() - 1)
+            blocks = q.shape[0] * num_splits
+        else:
+            pairs = _paired_blocks(q.shape[0], decode)
+            singles = q.shape[0] - 2 * pairs
+            args = _HybridKernarg(args, pairs, singles)
+            blocks = pairs + singles
         func = get_function(_CODE_OBJECT, symbol, device)
-        launch_co(func, (q.shape[0] * num_splits, 1, 1), (512, 1, 1), args)
+        launch_co(func, (blocks, 1, 1), (512, 1, 1), args)
 
 
 _launch_op = register_asm_custom_op("sparse_mla_pp_out", _launch, ("out", "lse"))
@@ -152,41 +169,68 @@ def _decline(reason):
     logger.debug("Sparse MLA PP fallback: %s", reason)
 
 
-def _auto_splits(queries: int, entries: int) -> int:
-    # MI355X, ~2K IDs per query. Limit splits for short CSR rows without
-    # reading GPU offsets. Each pair of wave groups processes 128 IDs.
-    for limit, splits in ((8, 16), (16, 8), (64, 4), (128, 2)):
+def _auto_splits(queries: int, entries: int, decode: bool = False) -> int:
+    # MI355X crossovers include the ASM merge. Use only host shape metadata.
+    if decode and entries == queries * 2048:
+        limits = ((6, 16), (20, 8), (56, 4), (112, 2))
+    else:
+        limits = ((8, 16), (16, 8), (64, 4), (128, 2))
+    # Each pair of wave groups processes 128 IDs.
+    for limit, splits in limits:
         if queries <= limit and entries >= queries * splits * 128:
             return splits
     return 1
 
 
 def try_mla_pp(
-    q, kv, indptr, indices, q_scale, kv_scale, out, return_lse, scale, kv_splits=None
-):
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indptr: torch.Tensor,
+    indices: torch.Tensor,
+    q_scale: torch.Tensor,
+    kv_scale: torch.Tensor,
+    out: torch.Tensor | None,
+    return_lse: bool,
+    scale: float,
+    kv_splits: int | None = None,
+    *,
+    decode: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None] | None:
     """Return BF16 output and optional FP32 LSE, or None for unsupported inputs.
 
-    Both q_scale and kv_scale must be finite and strictly positive.
-    Supply valid CSR offsets into indices. Invalid KV IDs are masked.
+    Use decode=True for independent single-token requests. This selects
+    non-temporal KV loads and the decode workgroup policy. The default
+    assumes prefill, since a query count alone cannot identify decode.
+    Leave kv_splits=None for automatic selection. Set it to 1 to disable
+    split-KV across workgroups without disabling query pairs.
+
+    Supply valid int32 CSR offsets. Both q_scale and kv_scale must be
+    positive and finite. PP masks negative IDs and IDs at or above the
+    number of KV rows. Empty and fully masked rows produce zero output
+    and negative infinity for LSE.
+    A caller-provided output must not overlap any input.
     """
     if q.ndim != 3 or q.shape[1:] != (32, 512):
         return _decline("expected H32/D512 queries")
     n = q.shape[0]
-    if n > 0 and kv_splits is None:
-        num_splits = _auto_splits(n, indices.numel())
-    elif n > 512 and kv_splits == 1:
-        num_splits = 1
-    elif 1 <= n <= 512 and kv_splits in (1, 2, 4, 8, 16, 32):
-        num_splits = int(kv_splits)
+    if not 1 <= n <= 1 << 17 or not isinstance(decode, bool):
+        return _decline("unsupported query count or decode flag")
+    if kv_splits is None:
+        num_splits = _auto_splits(n, indices.numel(), decode)
+    elif (
+        isinstance(kv_splits, int)
+        and not isinstance(kv_splits, bool)
+        and kv_splits in (1, 2, 4, 8, 16, 32)
+        and (kv_splits == 1 or n <= 512)
+    ):
+        num_splits = kv_splits
     else:
         return _decline("unsupported batch size or split count")
     if not _has_code_object(_CODE_OBJECT):
         return _decline("missing PP code object")
     if not (
-        n <= 1 << 17
-        and q.is_cuda
-        and torch.cuda.get_device_properties(q.device).gcnArchName.split(":")[0]
-        == "gfx950"
+        q.is_cuda
+        and get_gfx_from_device(q.device) == "gfx950"
         and q.dtype == torch.float8_e4m3fn
         and kv.dtype in (torch.float8_e4m3fn, torch.uint8)
         and indptr.device == indices.device == q.device
@@ -225,21 +269,28 @@ def try_mla_pp(
         and out.data_ptr() % 16 == 0
     ):
         return _decline("unsupported output layout or alignment")
+    else:
+        # Check the caller's output before split-KV substitutes a scratch buffer.
+        out_start = out.data_ptr()
+        out_end = out_start + out.numel() * out.element_size()
+        for inp in (q, kv, indices, indptr, q_scale, kv_scale):
+            if not inp.numel():
+                continue
+            start = inp.data_ptr()
+            span = (
+                1 + sum((n - 1) * stride for n, stride in zip(inp.shape, inp.stride()))
+            ) * inp.element_size()
+            if out_start < start + span and start < out_end:
+                raise ValueError("PP output must not overlap an input")
     lse = (
         torch.empty(q.shape[:2], dtype=torch.float32, device=q.device)
         if return_lse
         else None
     )
-    if num_splits == 1:
-        _launch_op(q, kv, indptr, indices, q_scale, kv_scale, out, lse, float(scale))
-        return out, lse
-
-    partial_out = torch.empty(
-        (n * num_splits, *q.shape[1:]), dtype=out.dtype, device=q.device
-    )
-    partial_lse = torch.empty(
-        (n * num_splits, q.shape[1]), dtype=torch.float32, device=q.device
-    )
+    dst, stats = out, lse
+    if num_splits > 1:
+        dst = out.new_empty((n * num_splits, *q.shape[1:]))
+        stats = out.new_empty((n * num_splits, q.shape[1]), dtype=torch.float32)
     _launch_op(
         q,
         kv,
@@ -247,10 +298,12 @@ def try_mla_pp(
         indices,
         q_scale,
         kv_scale,
-        partial_out,
-        partial_lse,
+        dst,
+        stats,
         float(scale),
         num_splits,
+        decode,
     )
-    _merge_op(partial_out, partial_lse, out, lse, num_splits)
+    if num_splits > 1:
+        _merge_op(dst, stats, out, lse, num_splits)
     return out, lse
