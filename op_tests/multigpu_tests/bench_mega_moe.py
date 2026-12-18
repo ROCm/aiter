@@ -35,9 +35,15 @@ config, the bf16 weights and the per-layer routings):
     layers). Uses NO mori/cco/fused_moe kernel. This is the ground truth
     (mirrors test_moe_ep.py's torch_moe idea).
   * ``DeviceMoEPipeline`` -- the device path: cco Communicator + MegaMoEGfx1250.
-    The whole N-layer dispatch->gemm->combine chain is captured into a SINGLE
-    CUDA graph; perf is measured with torch.profiler over graph replays (not
-    cuda.Event). Contains no fp32-reference logic.
+    The whole N-layer chain is captured into one CUDA graph, and a second graph
+    captures only the first layer's MegaMoE forward on a fixed normalized input.
+    The MegaMoE-only graph is timed first, then the full chain, using host
+    wall-clock time with a GPU sync after each timed sample. MegaMoE-only samples
+    contain N replays; their upper median divided by N is reported as per-layer
+    time, using the same statistic as the full chain.
+    RMSNorm defaults to AITER HIP; ``--rmsnorm_backend torch`` selects the
+    original Torch device baseline. Contains no fp32-reference logic;
+    torch.profiler supplies the optional per-kernel breakdown.
 
 Launcher: torchrun (one process per rank / GPU), mirroring test_moe_layer_ep.py.
 
@@ -63,7 +69,7 @@ Launch (4x gfx1250; every env knob below is already the script's default):
 Env / CLI: --layers --logits_tol --acc_verify --dispatch_backend
            --stage1_fused --stage2_fused --dispatch_wire --combine --combine_quant
            -tpr -hd -id -e -k --fused_shared_experts --routing --zipf_s -q
-           --data-init --seed --warmup --iters --prof_replays
+           --data-init --seed --warmup --iters --prof_replays --rmsnorm_backend
 
 ``--data-init`` / ``--scale-init`` / ``--seed`` are the shared ubench knobs from
 ``aiter.benchmark_data_init.add_data_init_args``. ``--scale-init`` is accepted
@@ -93,6 +99,9 @@ from aiter import (
     dtypes,
     get_gfx,
     get_torch_quant,
+)
+from aiter import (
+    rms_norm as aiter_rms_norm,
 )
 from aiter.benchmark_data_init import add_data_init_args, fill, make_generator
 from aiter.benchmark_reporting import print_json_table
@@ -487,11 +496,10 @@ def routing_load_report(dist_ctx, routings, experts, n_shared):
 
 
 def _rmsnorm(x, eps=1e-6):
-    """RMSNorm (no learnable gain) on the last dim. Applied to each layer's MoE
-    input so activations stay unit-scale across the 61-layer residual chain --
-    without it the narrow activation quant (fp4/fp8) saturates and the chain
-    diverges to NaN after a few layers. Both device and reference use the SAME
-    normalization."""
+    """Torch RMSNorm (unit gain), kept for the fp32 reference and device baseline.
+    Normalize each layer's MoE input so narrow activation quant (fp4/fp8) stays
+    in range across the residual chain. The AITER HIP device path uses the same
+    formula with an all-ones weight."""
     xf = x.float()
     n = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
     return n.to(x.dtype)
@@ -657,8 +665,10 @@ class DeviceMoEPipeline:
     rank's routed experts followed by its copies of the fused shared ones, the
     layout ``routings`` (already in dispatch space) points into.
     Each layer recomputes its own routing inside dispatch (e2e-faithful), and the
-    whole N-layer chain is captured into ONE CUDA graph and timed with
-    torch.profiler. No fp32-reference logic here."""
+    whole N-layer chain is captured into ONE CUDA graph. A separate graph runs
+    just the first layer's MegaMoE forward, without RMSNorm or residual add.
+    Both graphs use the same replay timing mechanism. No fp32-reference logic
+    here."""
 
     def __init__(
         self,
@@ -678,7 +688,10 @@ class DeviceMoEPipeline:
         stage1_fused=False,
         stage2_fused=True,
         combine_quant="none",
+        rmsnorm_backend="hip",
     ):
+        if rmsnorm_backend not in ("hip", "torch"):
+            raise ValueError(f"unsupported RMSNorm backend: {rmsnorm_backend}")
         self.dist_ctx = dist_ctx
         self.E, self.hdim, self.idim, self.topk = E, hdim, idim, topk
         self.spec = spec
@@ -690,14 +703,19 @@ class DeviceMoEPipeline:
         self.stage1_fused = stage1_fused
         self.stage2_fused = stage2_fused
         self.combine_quant = combine_quant
+        self.rmsnorm_backend = rmsnorm_backend
+        self.rmsnorm_weight = None
         self.EPR = E // dist_ctx.world
         self.n_shared = 0 if sw1 is None else sw1.shape[0]
         self.dev = torch.device("cuda", dist_ctx.local_rank)
         self.comm = None
         self.mega = None
         self.graph = None
+        self.graph_megamoe = None
         self.x0_static = None
         self.out_static = None
+        self.xn_megamoe_static = None
+        self.out_megamoe_static = None
 
     # ---- initialization (grouped together) ---- #
     def setup(self, x0):
@@ -705,6 +723,11 @@ class DeviceMoEPipeline:
         # torch.cuda.set_device sets the process HIP current device (== driver
         # hipSetDevice) that cco keys off; Dist already set it, repeat for safety.
         torch.cuda.set_device(self.dist_ctx.local_rank)
+        if self.rmsnorm_backend == "hip":
+            # Unit gain preserves the Torch formula; allocate once before capture.
+            self.rmsnorm_weight = torch.ones(
+                self.hdim, dtype=x0.dtype, device=x0.device
+            )
         r = self.dist_ctx.rank
 
         # this rank's LOCAL expert weights (quant + layout shuffle), a8w4.
@@ -758,16 +781,15 @@ class DeviceMoEPipeline:
         self.mega = MegaMoEGfx1250.from_recipe(recipe, geometry, communicator=self.comm)
         self.comm.barrier()
 
-    # ---- one graph-capturable layer + full chain (calls grouped together) ---- #
-    def _layer_step(self, x, layer_idx):
+    # ---- graph-capturable MoE, layer and full chain ---- #
+    def _rmsnorm(self, x):
+        if self.rmsnorm_backend == "torch":
+            return _rmsnorm(x)
+        return aiter_rms_norm(x, self.rmsnorm_weight, 1e-6)
+
+    def _moe_step(self, xn, layer_idx, next_ids=None):
         ids, wts = self.routings[layer_idx]
-        xn = _rmsnorm(x)  # keep the quantized activations in range across 61 layers
-        next_ids = (
-            self.routings[layer_idx + 1][0]
-            if _PLAN_PREFETCH and layer_idx + 1 < self.n_layers
-            else None
-        )
-        y = self.mega(
+        return self.mega(
             xn,
             wts,
             ids,
@@ -780,6 +802,15 @@ class DeviceMoEPipeline:
             # reduce and running it are separate decisions now.
             combine_quant=self.combine_quant,
         )
+
+    def _layer_step(self, x, layer_idx):
+        xn = self._rmsnorm(x)  # keep quantized activations in range across 61 layers
+        next_ids = (
+            self.routings[layer_idx + 1][0]
+            if _PLAN_PREFETCH and layer_idx + 1 < self.n_layers
+            else None
+        )
+        y = self._moe_step(xn, layer_idx, next_ids)
         return x + y  # residual
 
     def _pipeline(self, x0):
@@ -815,6 +846,24 @@ class DeviceMoEPipeline:
         torch.cuda.synchronize()
         self.comm.barrier()
 
+    def capture_megamoe(self, x0):
+        """Capture one MoE call using layer 0's input/routing; normalize outside."""
+        self.xn_megamoe_static = self._rmsnorm(x0)
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            for _ in range(self._CAPTURE_WARMUP):
+                self._moe_step(self.xn_megamoe_static, 0)
+        torch.cuda.current_stream().wait_stream(s)
+        torch.cuda.synchronize()
+        self.comm.barrier()
+
+        self.graph_megamoe = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph_megamoe):
+            self.out_megamoe_static = self._moe_step(self.xn_megamoe_static, 0)
+        torch.cuda.synchronize()
+        self.comm.barrier()
+
     # ---- perf: graph-replay wall-clock + torch.profiler breakdown ---- #
     def bench(self, warmup=5, iters=10):
         """Time the ONE-graph N-layer dispatch->gemm->combine chain. The graph
@@ -827,23 +876,39 @@ class DeviceMoEPipeline:
         - min is the closest to an undisturbed replay, median to the steady state
           of a GPU held at full load; the two drifting apart is what a straggler
           rank or a throttled clock looks like, hence both are reported."""
-        assert iters >= 1, f"--iters must time at least one replay, got {iters}"
+        return self._bench_graph(self.graph, warmup, iters)
+
+    def bench_megamoe(self, warmup=5, iters=10):
+        """Time groups of N MegaMoE-only replays; returned stats are per group."""
+        return self._bench_graph(
+            self.graph_megamoe, warmup, iters, replays_per_sample=self.n_layers
+        )
+
+    def _bench_graph(self, graph, warmup, iters, replays_per_sample=1):
+        assert graph is not None, "capture the graph before benchmarking it"
+        assert iters >= 1, f"--iters must time at least one sample, got {iters}"
+        assert (
+            replays_per_sample >= 1
+        ), "each sample must replay the graph at least once"
 
         for _ in range(warmup):
-            self.graph.replay()
+            for _ in range(replays_per_sample):
+                graph.replay()
         torch.cuda.synchronize()
         self.comm.barrier()
 
-        # each full N-layer graph replay is one measurement.
+        # Synchronize once after each timed group of graph replays.
         samples = []
         for _ in range(iters):
             t0 = time.perf_counter()
-            self.graph.replay()
+            for _ in range(replays_per_sample):
+                graph.replay()
             torch.cuda.synchronize()
             samples.append((time.perf_counter() - t0) * 1e6)
         self.comm.barrier()
 
         samples.sort()
+        # Select the upper median when the timed sample count is even.
         return {
             "min": samples[0],
             "median": samples[len(samples) // 2],
@@ -890,6 +955,9 @@ class DeviceMoEPipeline:
         self.graph = None
         self.x0_static = None
         self.out_static = None
+        self.graph_megamoe = None
+        self.xn_megamoe_static = None
+        self.out_megamoe_static = None
         self._prof = None
         if self.mega is not None:
             self.mega.close()
@@ -1261,6 +1329,7 @@ def main():
             f"stage1_fused={args.stage1_fused} stage2_fused={args.stage2_fused} "
             f"dispatch_wire={spec['dispatch_wire']} "
             f"combine_quant={args.combine_quant} "
+            f"rmsnorm_backend={args.rmsnorm_backend} "
             f"force_a8w4={os.environ['AITER_FORCE_A8W4']} "
             f"gate={spec['gate_mode'].name} fused_shared_experts={n_shared} "
             f"routing={args.routing}"
@@ -1418,8 +1487,18 @@ def main():
             stage1_fused=stage1_fused,
             stage2_fused=stage2_fused,
             combine_quant=combine_quant,
+            rmsnorm_backend=args.rmsnorm_backend,
         )
         pipe.setup(x0)
+        if not profile_pass:
+            pipe.capture_megamoe(x0)
+            megamoe_stats = pipe.bench_megamoe(warmup=args.warmup, iters=args.iters)
+            megamoe_stats = {
+                k: dist_ctx.allreduce_avg_float(v) for k, v in megamoe_stats.items()
+            }
+            # Each sample contains n_layers standalone MegaMoE replays;
+            # use the same upper-median statistic as the full-chain timer.
+            per_layer_megamoe_us = megamoe_stats["median"] / n_layers
         pipe.capture(x0)
         if not profile_pass:
             stats = pipe.bench(warmup=args.warmup, iters=args.iters)
@@ -1500,6 +1579,7 @@ def main():
                     "stage1_fused": stage1_fused,
                     "stage2_fused": stage2_fused,
                     "combine_quant": combine_quant,
+                    "rmsnorm_backend": args.rmsnorm_backend,
                     "data_init": data_dist,
                     "seed": args.seed,
                     "world_size": dist_ctx.world,
@@ -1519,6 +1599,7 @@ def main():
                     "mean_us": stats["mean"],
                     "median_us": stats["median"],
                     "max_us": stats["max"],
+                    "per_layer_megamoe_us": per_layer_megamoe_us,
                     "per_layer_us": per_layer_us,
                     "prof_device_us": prof_us_by_mode.get(mode) or None,
                 }
@@ -1655,6 +1736,13 @@ def _parse_args():
         "zipf/zipf_rank; 0 is uniform",
     )
     p.add_argument("--layers", type=int, default=61, help="number of MoE layers")
+    p.add_argument(
+        "--rmsnorm_backend",
+        choices=("hip", "torch"),
+        default="hip",
+        help="device RMSNorm: hip (AITER) or torch (original baseline); "
+        "the fp32 reference always uses torch",
+    )
     # The shared ubench data-init knobs: --data-init, --scale-init and --seed.
     # default_dist=norm reproduces the historical N(0,1)*0.1 weights, which is
     # what the _ACC_TOL budget was calibrated against.
