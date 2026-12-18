@@ -3,19 +3,59 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import argparse
+import itertools
+import time
 
 import pandas as pd
 import torch
 import torch.nn.functional as F
+import torch.profiler as tpf
+from torch.autograd import DeviceType
 
 import aiter
-from aiter import dtypes
+from aiter import dtypes, logger
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.fused_qk_norm_rope_cache_quant import _FUSED_QK_FALLBACK_M
+from aiter.ops.rmsnorm import rmsnorm
 from aiter.ops.triton.quant.fused_fp8_quant import fused_rms_fp8_group_quant
 from aiter.ops.triton.quant.fused_mxfp4_quant import fused_rms_mxfp4_quant
-from aiter.test_common import benchmark, checkAllclose, perftest
+from aiter.test_common import (
+    benchmark,
+    checkAllclose,
+    perftest,
+    run_perftest,
+)
 from aiter.utility import fp4_utils
 
 MI308_BW_MAX_TBPS = 5.3
+
+
+def kernels_launched(fn, fresh=None, label="", pattern=""):
+    # fn's result and the kernels matching pattern it launched. The profiler now and then records no device kernel
+    # at all; then the call fresh() returns, the same op on new operands made outside the profile, is profiled again
+    # after a short pause, up to 3 times, with a warning each time. A profile with device kernels but not the
+    # expected one is taken as it is.
+    call = fn
+    for attempt in range(4):
+        if attempt:
+            logger.warning(
+                "profile recorded no device kernel, re-profiling %s (attempt %d/4)",
+                label,
+                attempt + 1,
+            )
+            call = fresh()
+            time.sleep(0.075)
+        torch.cuda.synchronize()
+        with tpf.profile(activities=[tpf.ProfilerActivity.CUDA]) as prof:
+            res = call()
+            torch.cuda.synchronize()
+        if attempt == 0:
+            out = res
+        events = prof.key_averages()
+        names = [e.key for e in events if pattern in e.key]
+        if fresh is None or any(e.device_type == DeviceType.CUDA for e in events):
+            break
+    return out, names
 
 
 def _rmsnorm_ref(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
@@ -768,6 +808,308 @@ def test_fused_qk_rmsnorm_group_quant(
     }
 
 
+# fused_qk_rmsnorm() runs qk_row_rmsnorm_kernel for bf16 q / k on these archs when both rows are whole 16-byte
+# chunks (n % 8 == 0), k_n <= 512 and q_n <= 4096 (8 chunks per lane of a 64-lane wave), with row strides that are
+# multiples of 8 elements and 16-byte aligned pointers; q takes ceil(q_n / 512) chunks per lane. On gfx942 it runs
+# only from QK_ROW_MIN_M_GFX942[chunks per lane - 1] rows on. Everything else runs fused_qk_rmsnorm_kernel. From
+# _FUSED_QK_FALLBACK_M rows on, the Python wrapper calls rmsnorm twice instead.
+# Must match fused_qk_rmsnorm() in csrc/kernels/fused_qk_norm.cu.
+QK_ROW_KERNEL_GFX = ("gfx950", "gfx942")
+QK_ROW_MIN_M_GFX942 = (1, 1, 1280, 1280, 1280, 1280, 1536, 1792)
+
+
+def qk_kernel_config(dtype, m, q_n, k_n, unaligned=None):
+    """What the no-quant q / k RMSNorm runs: ("split", None) for two rmsnorm launches, ("qk_row", (CQ, 1)) for
+    qk_row_rmsnorm_kernel<CQ, 1>, ("fused", None) for fused_qk_rmsnorm_kernel."""
+    if m >= _FUSED_QK_FALLBACK_M:
+        return "split", None
+    if (
+        dtype == dtypes.bf16
+        and get_gfx_runtime() in QK_ROW_KERNEL_GFX
+        and unaligned is None
+        and q_n % 8 == 0
+        and k_n % 8 == 0
+        and k_n <= 512
+        and q_n <= 4096
+        and (
+            get_gfx_runtime() != "gfx942"
+            or m >= QK_ROW_MIN_M_GFX942[-(-q_n // 512) - 1]
+        )
+    ):
+        return "qk_row", (-(-q_n // 512), 1)
+    return "fused", None
+
+
+def is_qk_kernel(names, kind, args):
+    """Whether the profiled kernel names (demangled or mangled) are the launches qk_kernel_config expects."""
+    if kind == "split":
+        return len(names) == 2 and not any("qk" in n for n in names)
+    if len(names) != 1:
+        return False
+    if kind == "fused":
+        return "fused_qk_rmsnorm_kernel" in names[0]
+    demangled = f"qk_row_rmsnorm_kernel<{', '.join(map(str, args))}>"
+    mangled = f"21qk_row_rmsnorm_kernelI{''.join(f'Li{a}E' for a in args)}E"
+    return demangled in names[0] or mangled in names[0]
+
+
+@benchmark()
+def test_fused_qk_rmsnorm_no_quant(dtype, m, q_n, k_n, layout="merged", unaligned=None):
+    """aiter.fused_qk_rmsnorm(quant_type=No) and two rmsnorm calls against torch in fp32, and the kernel the fused
+    call runs. layout "merged": q and k are column slices of one [m, q_n + k_n + 64 + q_n] row (3648 wide for
+    1536 / 512), as the model passes them; "qkv": of one [m, q_n + k_n + 64] row (2112 wide); "separate": q is its
+    own tensor and k the first columns of a [m, k_n + 64] tensor. unaligned breaks the row kernel's alignment gate:
+    "q stride" (rows q_n + 4 elements apart), "k offset" (k starts 8 bytes into its buffer) or "2 GiB" (the rows of q
+    are 2 GiB apart, so the last row's offset does not fit the row kernel's 31 bits)."""
+
+    def make_qk():
+        if layout == "separate":
+            q = torch.randn((m, q_n), dtype=dtype, device="cuda")
+            k = torch.randn((m, k_n + 64), dtype=dtype, device="cuda")[:, :k_n]
+        else:
+            width = q_n + k_n + 64 + (q_n if layout == "merged" else 0)
+            row = torch.randn((m, width), dtype=dtype, device="cuda")
+            q, k = row[:, :q_n], row[:, q_n : q_n + k_n]
+        if unaligned == "q stride":
+            q = torch.randn((m, q_n + 4), dtype=dtype, device="cuda")[:, :q_n]
+        if unaligned == "k offset":
+            k = torch.randn(m * k_n + 4, dtype=dtype, device="cuda")[4:].view(m, k_n)
+        if unaligned == "2 GiB":
+            wide = torch.empty((m, 2**30), dtype=dtype, device="cuda")
+            wide[:, :q_n] = torch.randn((m, q_n), dtype=dtype, device="cuda")
+            q = wide[:, :q_n]
+        return q, k
+
+    q, k = make_qk()
+    q_w = torch.randn(q_n, dtype=dtype, device="cuda")
+    k_w = torch.randn(k_n, dtype=dtype, device="cuda")
+    eps = 1e-6
+    ref = (
+        F.rms_norm(q.float(), (q_n,), q_w.float(), eps),
+        F.rms_norm(k.float(), (k_n,), k_w.float(), eps),
+    )
+    label = (
+        f"fused_qk_rmsnorm no quant {dtype} ({m}, {q_n} / {k_n}) {layout}"
+        f"{f' {unaligned}' if unaligned else ''}"
+    )
+
+    # NaN-filled outputs, as the model's preallocated buffers: an element a kernel leaves unwritten fails the check
+    def outputs():
+        return (
+            torch.full((m, q_n), float("nan"), dtype=dtype, device="cuda"),
+            torch.full((m, k_n), float("nan"), dtype=dtype, device="cuda"),
+        )
+
+    def fused(q, k, q_out, k_out):
+        aiter.fused_qk_rmsnorm(
+            q_out_quantized=q_out,
+            q=q,
+            q_weight=q_w,
+            q_epsilon=eps,
+            k_out=k_out,
+            k=k,
+            k_weight=k_w,
+            k_epsilon=eps,
+            quant_type=aiter.QuantType.No,
+        )
+        return q_out, k_out
+
+    def rmsnorm_x2(q, k, q_out, k_out):
+        rmsnorm(q_out, q, q_w, eps)
+        rmsnorm(k_out, k, k_w, eps)
+        return q_out, k_out
+
+    kind, args = qk_kernel_config(dtype, m, q_n, k_n, unaligned)
+    nbytes = (2 * m * (q_n + k_n) + q_n + k_n) * q.element_size()
+    ret = {
+        "gfx": get_gfx_runtime(),
+        "kernel": kind if args is None else f"qk_row {args[0]}",
+    }
+    for name, fn in {"fused": fused, "rmsnorm_x2": rmsnorm_x2}.items():
+        q_out, k_out = outputs()
+        # run_perftest times on copies of the arguments' whole storage; the 2 GiB case has 4 GiB of it
+        out, us = run_perftest(
+            fn, q, k, q_out, k_out, num_rotate_args=1 if unaligned == "2 GiB" else 0
+        )
+        err = max(
+            checkAllclose(r, o.float(), msg=f"{label} {name} {which}")
+            for r, o, which in zip(ref, out, "qk")
+        )
+        # checkAllclose only logs an out-of-tolerance result; every element must be within tolerance
+        assert err == 0, f"{label} {name}: {err:.2%} of the elements out of tolerance"
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = m * (4 * (q_n + k_n) + 6) / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = err
+
+    def fresh():
+        q2, k2 = make_qk()
+        return lambda: fused(q2, k2, *outputs())
+
+    _, names = kernels_launched(
+        lambda: fused(q, k, *outputs()), fresh, label=label, pattern="rmsnorm"
+    )
+    assert is_qk_kernel(
+        names, kind, args
+    ), f"{label}: expected {kind}{'' if args is None else list(args)}, got {names}"
+    return ret
+
+
+def test_fused_qk_rmsnorm_no_quant_inplace(dtype, m, q_n, k_n):
+    """q_out is q and k_out is k, both column slices of one [m, q_n + k_n + 64 + q_n] row. Every row is read whole
+    before it is written, so the call gives the out-of-place results bit for bit and leaves the rest of the row
+    untouched; it runs the same kernel as the out-of-place call."""
+    eps = 1e-6
+    q_w = torch.randn(q_n, dtype=dtype, device="cuda")
+    k_w = torch.randn(k_n, dtype=dtype, device="cuda")
+    label = f"fused_qk_rmsnorm no quant in place {dtype} ({m}, {q_n} / {k_n})"
+
+    def call(q, k, q_out, k_out):
+        aiter.fused_qk_rmsnorm(
+            q_out_quantized=q_out,
+            q=q,
+            q_weight=q_w,
+            q_epsilon=eps,
+            k_out=k_out,
+            k=k,
+            k_weight=k_w,
+            k_epsilon=eps,
+            quant_type=aiter.QuantType.No,
+        )
+
+    def make_row():
+        return torch.randn((m, q_n + k_n + 64 + q_n), dtype=dtype, device="cuda")
+
+    def slices(row):
+        return row[:, :q_n], row[:, q_n : q_n + k_n]
+
+    row = make_row()
+    before = row.clone()
+    q0, k0 = slices(before)
+    apart = (torch.empty_like(q0), torch.empty_like(k0))
+    call(q0, k0, *apart)
+
+    def fresh():
+        q2, k2 = slices(make_row())
+        return lambda: call(q2, k2, q2, k2)
+
+    q, k = slices(row)
+    _, names = kernels_launched(
+        lambda: call(q, k, q, k), fresh, label=label, pattern="rmsnorm"
+    )
+    kind, args = qk_kernel_config(dtype, m, q_n, k_n)
+    assert is_qk_kernel(
+        names, kind, args
+    ), f"{label}: expected {kind}{'' if args is None else list(args)}, got {names}"
+    for name, n, out, ref_in, w, sep in (
+        ("q", q_n, q, q0, q_w, apart[0]),
+        ("k", k_n, k, k0, k_w, apart[1]),
+    ):
+        ref = F.rms_norm(ref_in.float(), (n,), w.float(), eps)
+        err = checkAllclose(ref, out.float(), msg=f"{label} {name}")
+        assert err == 0, f"{label} {name}: {err:.2%} of the elements out of tolerance"
+        assert torch.equal(
+            out, sep
+        ), f"{label} {name}: differs from the out-of-place result"
+    assert torch.equal(
+        row[:, q_n + k_n :], before[:, q_n + k_n :]
+    ), f"{label}: the columns after k changed"
+
+
+def test_fused_qk_rmsnorm_no_quant_special(dtype, q_n=1536, k_n=512):
+    """Rows of zeros, with +inf, -inf or NaN, of the largest finite magnitudes, and of subnormals: the fused call
+    gives NaN and inf where the fp32 reference does and close values elsewhere. (A row with an inf gets NaN at the
+    inf and 0 elsewhere; a row whose squares overflow fp32 gets 0; subnormal inputs count as 0 in the kernels, which
+    is within the tolerance of what the reference gives.)"""
+    eps = 1e-6
+    fi = torch.finfo(dtype)
+
+    def rows(n):
+        x = torch.randn((8, n), dtype=dtype, device="cuda")
+        x[0] = 0
+        x[1, n // 3] = float("inf")
+        x[2, n - 1] = float("-inf")
+        x[3, 0] = float("nan")
+        x[4] = torch.where(x[4] > 0, 0.5 * fi.max, -0.5 * fi.max)
+        x[5] = torch.where(x[5] > 0, 0.5 * fi.tiny, -0.5 * fi.tiny)
+        return x
+
+    q, k = rows(q_n), rows(k_n)
+    # weights near 1: a row of the largest magnitudes times its weight must stay finite
+    q_w = (1 + 0.1 * torch.rand(q_n, device="cuda") - 0.2).to(dtype)
+    k_w = (1 + 0.1 * torch.rand(k_n, device="cuda") - 0.2).to(dtype)
+    q_out = torch.full_like(q, float("nan"))
+    k_out = torch.full_like(k, float("nan"))
+    aiter.fused_qk_rmsnorm(
+        q_out_quantized=q_out,
+        q=q,
+        q_weight=q_w,
+        q_epsilon=eps,
+        k_out=k_out,
+        k=k,
+        k_weight=k_w,
+        k_epsilon=eps,
+        quant_type=aiter.QuantType.No,
+    )
+    for name, x, w, out in (("q", q, q_w, q_out), ("k", k, k_w, k_out)):
+        n = x.shape[1]
+        ref = F.rms_norm(x.float(), (n,), w.float(), eps)
+        label = f"fused_qk_rmsnorm no quant special values {dtype} {name}"
+        for r in range(x.shape[0]):
+            o, e = out[r].float(), ref[r]
+            assert torch.equal(
+                torch.isnan(o), torch.isnan(e)
+            ), f"{label} row {r}: NaN in other places"
+            assert torch.equal(
+                torch.isinf(o), torch.isinf(e)
+            ), f"{label} row {r}: inf in other places"
+            ok = torch.isfinite(e)
+            assert torch.allclose(
+                o[ok], e[ok], rtol=1e-2, atol=1e-2
+            ), f"{label} row {r}: values differ"
+
+
+def test_fused_qk_rmsnorm_no_quant_repeat(dtype, m, q_n, k_n, runs=5):
+    """One large input, several runs into fresh NaN-filled outputs: every run gives the first run's result bit for
+    bit, and that result matches the fp32 reference. A kernel whose store data is overwritten before the store has
+    read it gives results that change from run to run at large m."""
+    eps = 1e-6
+    row = torch.randn((m, q_n + k_n + 64 + q_n), dtype=dtype, device="cuda")
+    q, k = row[:, :q_n], row[:, q_n : q_n + k_n]
+    q_w = torch.randn(q_n, dtype=dtype, device="cuda")
+    k_w = torch.randn(k_n, dtype=dtype, device="cuda")
+    label = f"fused_qk_rmsnorm no quant repeated {dtype} ({m}, {q_n} / {k_n})"
+    first = None
+    for run in range(runs):
+        q_out = torch.full((m, q_n), float("nan"), dtype=dtype, device="cuda")
+        k_out = torch.full((m, k_n), float("nan"), dtype=dtype, device="cuda")
+        aiter.fused_qk_rmsnorm(
+            q_out_quantized=q_out,
+            q=q,
+            q_weight=q_w,
+            q_epsilon=eps,
+            k_out=k_out,
+            k=k,
+            k_weight=k_w,
+            k_epsilon=eps,
+            quant_type=aiter.QuantType.No,
+        )
+        if first is None:
+            first = (q_out, k_out)
+            for name, x, w, out in (("q", q, q_w, q_out), ("k", k, k_w, k_out)):
+                ref = F.rms_norm(x.float(), (x.shape[1],), w.float(), eps)
+                err = checkAllclose(ref, out.float(), msg=f"{label} {name}")
+                assert (
+                    err == 0
+                ), f"{label} {name}: {err:.2%} of the elements out of tolerance"
+        else:
+            for name, a, b in (("q", first[0], q_out), ("k", first[1], k_out)):
+                bad = (a != b).any(dim=1).sum().item()
+                assert (
+                    bad == 0
+                ), f"{label} {name}: run {run} differs from run 0 in {bad} rows"
+
+
 if __name__ == "__main__":
     l_dtype = ["bf16"]
     l_quant_type = ["fp8"]
@@ -1006,3 +1348,66 @@ if __name__ == "__main__":
         "fused_qk_rmsnorm_group_quant summary (time/err/bw, markdown):\n%s",
         focus_df.to_markdown(index=False),
     )
+
+    # No-quant q / k RMSNorm (fused_qk_rmsnorm with quant_type=No): the model's sizes and layouts, the widest rows
+    # the row kernel serves, rows that are not whole 128-byte lines, and the calls that stay on the other kernels
+    # (fp16, k_n or q_n over the limit, an alignment the row kernel does not take, the wrapper's two-call range).
+    rows = [
+        test_fused_qk_rmsnorm_no_quant(dtype, m, q_n, k_n, layout)
+        for dtype, (q_n, k_n), m, layout in itertools.product(
+            (dtypes.bf16, dtypes.fp16),
+            ((1536, 512), (4096, 512), (512, 64), (1528, 504)),
+            (1, 16, 64, 256, 1024, 4096),
+            ("merged", "qkv", "separate"),
+        )
+        if layout == "merged" or (m in (1, 64, 1024) and (q_n, k_n) == (1536, 512))
+    ]
+    rows += [
+        test_fused_qk_rmsnorm_no_quant(dtypes.bf16, m, q_n, k_n)
+        for m, (q_n, k_n) in itertools.product(
+            (16, _FUSED_QK_FALLBACK_M - 1), ((1536, 520), (4104, 512))
+        )
+    ]
+    rows += [
+        test_fused_qk_rmsnorm_no_quant(dtypes.bf16, 16, 1536, 512, "separate", u)
+        for u in ("q stride", "k offset")
+    ]
+    if get_gfx_runtime() == "gfx942":
+        # gfx942 runs the row kernel only from a row count that depends on q's width: every width at the last row
+        # count below its bound (fused_qk_rmsnorm_kernel) and at the bound (the row kernel), widest row of each
+        # chunk count and its narrowest, with the widest and a narrow k
+        rows += [
+            test_fused_qk_rmsnorm_no_quant(dtypes.bf16, m, q_n, k_n)
+            for cq, bound in enumerate(QK_ROW_MIN_M_GFX942, 1)
+            if bound > 1
+            for m in (bound - 1, bound)
+            for q_n, k_n in ((512 * cq, 512), (512 * (cq - 1) + 8, 64))
+        ]
+    rows.append(
+        test_fused_qk_rmsnorm_no_quant(dtypes.bf16, 2, 1536, 512, "separate", "2 GiB")
+    )
+    rows += [
+        test_fused_qk_rmsnorm_no_quant(
+            dtypes.bf16, _FUSED_QK_FALLBACK_M + dm, 1536, 512
+        )
+        for dm in (-1, 0)
+    ]
+    aiter.logger.info(
+        "fused_qk_rmsnorm no-quant summary (markdown):\n%s",
+        pd.DataFrame(rows).to_markdown(index=False),
+    )
+    for dtype, m, (q_n, k_n) in itertools.product(
+        (dtypes.bf16, dtypes.fp16), (1, 64, 4096), ((1536, 512), (4096, 512))
+    ):
+        test_fused_qk_rmsnorm_no_quant_inplace(dtype, m, q_n, k_n)
+    for dtype in (dtypes.bf16, dtypes.fp16):
+        test_fused_qk_rmsnorm_no_quant_special(dtype)
+    if get_gfx_runtime() == "gfx942":
+        # the special rows above are 8 rows of 1536 / 512, which gfx942 gives to fused_qk_rmsnorm_kernel when 8 is
+        # below its bound for that width: the same rows at a width the row kernel takes at any row count
+        assert qk_kernel_config(dtypes.bf16, 8, 512, 512)[0] == "qk_row"
+        test_fused_qk_rmsnorm_no_quant_special(dtypes.bf16, 512, 512)
+    for dtype, (m, q_n, k_n) in itertools.product(
+        (dtypes.bf16, dtypes.fp16), ((8192, 1536, 512), (4096, 4096, 512))
+    ):
+        test_fused_qk_rmsnorm_no_quant_repeat(dtype, m, q_n, k_n)
