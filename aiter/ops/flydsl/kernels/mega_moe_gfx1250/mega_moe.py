@@ -544,8 +544,7 @@ class MegaMoEGfx1250:
             return
         if weight is None:
             raise ValueError(
-                "post_gemm2_rms_weight is required: the recipe enables "
-                "post_expert_norm"
+                "post_gemm2_rms_weight is required: the recipe enables post_expert_norm"
             )
         if weight.ndim != 1 or weight.numel() != self.model_dim:
             raise ValueError(
@@ -671,7 +670,10 @@ class MegaMoEGfx1250:
         topk_ids: torch.Tensor,
         recv_token_bound: int | None = None,
     ) -> None:
-        """Launch ``tdm_compact_plan`` into the current slot, in stream order.
+        """Launch the compact plan into the current slot, in stream order.
+
+        The plan is three kernels (arrive, sync, finish); only ``sync`` waits on
+        peers.
 
         The plan only needs ``topk_ids``, so the caller may issue it before the
         first layer's RMSNorm. A no-op off the compact path.
