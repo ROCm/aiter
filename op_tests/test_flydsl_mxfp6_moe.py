@@ -1083,6 +1083,20 @@ def test_contract(hidden, inter, experts, topk, tokens, afmt):
             got[f"config names of the {name} read back"] = (
                 policy.row_config(policy.row_results(config)) == config
             )
+        # the names are made with the config: torch.compile traces row_results, and
+        # torch 2.13's Dynamo cannot format a traced config's symbolic ints
+        names = policy.row_results(heuristic)
+
+        def unformattable(*args):
+            raise AssertionError("a kernel name formatted while reading a config")
+
+        with mock.patch.object(policy, "stage_kernel_name", unformattable):
+            try:
+                got["config names read without formatting"] = (
+                    policy.row_results(heuristic) == names
+                )
+            except AssertionError:
+                got["config names read without formatting"] = False
 
     bad = [k for k, v in got.items() if not v]
     assert not bad, f"op contract, {afmt}: {bad}"

@@ -87,6 +87,16 @@ class Mxfp6MoeConfig:
     stage2: Mxfp6StageConfig
     h_layout: str = "tile_step"
 
+    def __post_init__(self):
+        # the kernel names are made here, not while torch.compile traces a call: under
+        # dynamic=True the ints of a traced config are symbolic, and torch 2.13's Dynamo
+        # cannot format them into a string
+        names = (
+            stage_kernel_name(True, self.stage1),
+            stage_kernel_name(False, self.stage2),
+        )
+        object.__setattr__(self, "_names", names)
+
 
 def pick_bm(rows_per_expert: float) -> int:
     """Rows of the routing tile: 256-row tiles waste most of the work when experts get
@@ -377,12 +387,13 @@ def _int_cell(value) -> int:
 
 
 def row_results(config: Mxfp6MoeConfig) -> dict[str, int | str]:
-    """The four cells that name config."""
+    """The four cells that name config (the names made with it)."""
+    name1, name2 = config._names
     return {
         "block_m": config.route_m,
         "h_layout": config.h_layout,
-        "kernelName1": stage_kernel_name(True, config.stage1),
-        "kernelName2": stage_kernel_name(False, config.stage2),
+        "kernelName1": name1,
+        "kernelName2": name2,
     }
 
 
