@@ -14,7 +14,8 @@ void biased_grouped_topk(const aiter_tensor_t& gating_output,   // [num_tokens, 
                          int topk_group,
                          bool renormalize,
                          const float routed_scaling_factor            = 1.,
-                         std::optional<aiter_tensor_t> num_valid_rows = std::nullopt);
+                         std::optional<aiter_tensor_t> num_valid_rows = std::nullopt,
+                         std::optional<float> split_input_scale     = std::nullopt);
 
 void grouped_topk(const aiter_tensor_t& gating_output, // [num_tokens, num_experts]
                   const aiter_tensor_t& topk_weights,  // [num_tokens, topk]
