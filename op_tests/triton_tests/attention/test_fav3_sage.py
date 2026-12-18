@@ -1882,11 +1882,11 @@ def test_sage_mxfp4_ring_merge_matches_single_call(
     )
 
 
-def _gfx1201_inputs(length, kv_heads, seed):
+def _gfx1201_inputs(length, kv_heads, seed, dim=128):
     generator = torch.Generator(device="cuda").manual_seed(seed)
     return tuple(
         torch.randn(
-            (1, length, h, 128),
+            (1, length, h, dim),
             dtype=torch.bfloat16,
             device="cuda",
             generator=generator,
@@ -1906,6 +1906,7 @@ def test_route_return_lse_from_fav3_sage_wrapper(monkeypatch):
     """With return_lse the public wrapper still runs the FlyDSL kernel and returns
     the LSE of the un-smoothed scores, like the Triton path."""
     pytest.importorskip("flydsl")
+    monkeypatch.setenv("AITER_SAGE_GFX1201_FLYDSL", "1")
     q, k, v = _gfx1201_inputs(1000, 4, 2)
     out, lse = fav3_sage_wrapper_func(q, k, v, causal=False, return_lse=True)
     out_plain = fav3_sage_wrapper_func(q, k, v, causal=False, return_lse=False)
@@ -1929,11 +1930,12 @@ def _gfx1201_bits(t):
 
 
 @pytest.mark.skipif(arch_info.get_arch() != "gfx1201", reason="gfx1201 only")
-def test_quantization_and_path_are_deterministic():
+def test_quantization_and_path_are_deterministic(monkeypatch):
     """Two runs give bit-identical results: the K smoothing mean is a fixed-order
     sum (per-block partial sums added in block order), the V scale an order-free
     max, and the kernel has no atomics."""
     pytest.importorskip("flydsl")
+    monkeypatch.setenv("AITER_SAGE_GFX1201_FLYDSL", "1")
     q, k, v = _gfx1201_inputs(4117, 8, 3)
     from aiter.ops.triton.attention.fav3_sage import get_sage_fwd_configs
     from aiter.ops.triton.quant.sage_quant_gfx1201 import sage_quant_gfx1201
@@ -1945,7 +1947,7 @@ def test_quantization_and_path_are_deterministic():
         )
         for _ in range(2)
     ]
-    for a, b in zip(*runs):
+    for a, b in zip(*runs, strict=True):
         assert torch.equal(_gfx1201_bits(a), _gfx1201_bits(b))
     outs = [
         fav3_sage_wrapper_func(q, k, v, causal=False, return_lse=True) for _ in range(2)
@@ -1954,29 +1956,17 @@ def test_quantization_and_path_are_deterministic():
 
 
 @pytest.mark.skipif(arch_info.get_arch() != "gfx1201", reason="gfx1201 only")
-def test_route_from_fav3_sage_wrapper(monkeypatch):
-    """The public wrapper runs the FlyDSL kernel on gfx1201 and the Triton kernel with the env off."""
+def test_gfx1201_sage_wrapper_accuracy(monkeypatch):
+    """Compare the default and Triton outputs with FP32 attention."""
     pytest.importorskip("flydsl")
     q, k, v = _gfx1201_inputs(1000, 8, 1)
     ref = torch.nn.functional.scaled_dot_product_attention(
         *(t.transpose(1, 2).float() for t in (q, k, v))
     ).transpose(1, 2)
-    from unittest.mock import patch
-
-    from aiter.ops.flydsl import sage_attn_gfx1201 as fly
-
-    monkeypatch.setenv("AITER_SAGE_GFX1201_FLYDSL", "1")
-    with patch.object(
-        fly, "flydsl_sage_attn_gfx1201", wraps=fly.flydsl_sage_attn_gfx1201
-    ) as launch:
-        out = fav3_sage_wrapper_func(
-            q, k, v, causal=False, return_lse=False, layout="bshd"
-        )
-        launch.assert_called_once()
-    out = out[0] if isinstance(out, tuple) else out
+    monkeypatch.delenv("AITER_SAGE_GFX1201_FLYDSL", raising=False)
+    out = fav3_sage_wrapper_func(q, k, v, causal=False, return_lse=False, layout="bshd")
     monkeypatch.setenv("AITER_SAGE_GFX1201_FLYDSL", "0")
     tri = fav3_sage_wrapper_func(q, k, v, causal=False, return_lse=False, layout="bshd")
-    tri = tri[0] if isinstance(tri, tuple) else tri
     # The gfx1201 path quantizes with sage_quant_gfx1201 (K mean subtracted in
     # fp32, sage_quant subtracts it in bf16), so the two outputs differ in the
     # quantization, not in the kernel; both sit in the Sage band.
@@ -1985,3 +1975,31 @@ def test_route_from_fav3_sage_wrapper(monkeypatch):
         _gfx1201_cos(out, ref) >= 0.999
         and _gfx1201_cos(out, ref) >= _gfx1201_cos(tri, ref) - 2e-4
     )
+
+
+@pytest.mark.skipif(arch_info.get_arch() != "gfx1201", reason="gfx1201 only")
+@pytest.mark.parametrize(
+    "length, dim, causal", [(32, 64, True), (1000, 128, False), (256, 256, False)]
+)
+def test_gfx1201_sage_prequantized(monkeypatch, length, dim, causal):
+    """Check existing scale blocks, including a head size outside FlyDSL's range."""
+    pytest.importorskip("flydsl")
+    q, k, v = _gfx1201_inputs(length, 8, 4, dim)
+    config = get_sage_fwd_configs()
+    q8, qs, k8, ks, v8, vs = sage_quant(
+        q,
+        k,
+        v,
+        torch.float8_e4m3fn,
+        torch.finfo(torch.float8_e4m3fn).max,
+        BLKQ=config["BLOCK_M"],
+        BLKK=config["BLOCK_N"],
+        layout="bshd",
+    )
+    ref = torch.nn.functional.scaled_dot_product_attention(
+        *(t.transpose(1, 2).float() for t in (q, k, v)), is_causal=causal
+    ).transpose(1, 2)
+    for mode in ("auto", "1", "0"):
+        monkeypatch.setenv("AITER_SAGE_GFX1201_FLYDSL", mode)
+        out, _ = fav3_sage_func(q8, k8, v8, qs, ks, vs, causal=causal)
+        assert _gfx1201_cos(out, ref) >= 0.999

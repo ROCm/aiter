@@ -10,5 +10,13 @@
     "fwd_a3_tuned": {
         "num_warps": 4,
         "waves_per_eu": 2
+    },
+    "flydsl": {
+        "head_dims": [
+            64,
+            128
+        ],
+        "min_seq": 16,
+        "max_seq": 4096
     }
 }
