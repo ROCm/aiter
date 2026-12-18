@@ -32,6 +32,10 @@ from aiter.ops.flydsl.gemm_kernels import (
     flydsl_hgemm_kernel_name,
     get_flydsl_hgemm_kernel_params,
 )
+from aiter.ops.flydsl.kernels.gemm_a16w16_gfx950 import (
+    GEMM_A16W16_DTYPE_BF16,
+    split_k_workspace_supported,
+)
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import (
     benchmark,
@@ -105,6 +109,22 @@ _TUNED = [
     (312, 6288, 7168, 320, 192, 64, 2, 7, 4, 4, 1, 0, False),
     (386, 6288, 7168, 400, 128, 64, 2, 4, 5, 2, 1, 0, False),
     (322, 6288, 7168, 384, 192, 64, 2, 7, 8, 1, 1, 0, False),
+    # Additional workspace reduction cases.
+    (670, 3584, 7168, 256, 256, 64, 2, 4, 2, 4, 1, 0, True),
+    (320, 6288, 7168, 320, 192, 64, 2, 7, 4, 4, 1, 0, False),
+    (384, 6288, 7168, 384, 192, 64, 2, 7, 8, 1, 1, 0, False),
+    (264, 8448, 7168, 320, 192, 64, 2, 4, 4, 4, 1, 0, False),
+    (248, 8448, 7168, 256, 256, 64, 2, 7, 4, 2, 1, 0, False),
+    (255, 8448, 7168, 256, 256, 64, 2, 7, 2, 4, 1, 0, False),
+    (256, 8448, 7168, 256, 256, 64, 2, 7, 4, 2, 1, 0, False),
+    (706, 2880, 7168, 256, 256, 64, 2, 7, 4, 2, 1, 0, False),
+    (1152, 2112, 7168, 320, 192, 64, 2, 4, 4, 4, 1, 0, False),
+    (522, 8448, 7168, 320, 192, 64, 2, 2, 4, 4, 1, 0, False),
+    (1024, 3584, 7168, 256, 256, 64, 2, 4, 2, 4, 1, 16, True),
+    (640, 2272, 7168, 384, 128, 64, 2, 7, 2, 4, 1, 2, True),
+    (704, 6284, 7168, 384, 160, 64, 2, 3, 4, 2, 1, 0, False),
+    (544, 6284, 7168, 192, 320, 64, 2, 4, 2, 4, 1, 1, False),
+    (192, 6016, 7168, 192, 128, 64, 3, 5, 4, 2, 1, 0, False),
 ]
 _CONCURRENT_COPY_MNK = [(8192, 8192, 128)]
 # (block_m, block_n, m_waves, n_waves)
@@ -346,6 +366,38 @@ def _atol_rtol(k, split_k, k_waves, dtype):
     return 5e-2 * k_scale, 5e-2
 
 
+def _check_concurrent_graphs(a, w, out, launch, reference):
+    # Graphs captured on one stream can replay on different streams.
+    capture_stream = torch.cuda.Stream(device=a.device)
+    streams = [torch.cuda.Stream(device=a.device) for _ in range(2)]
+    graphs, slots = [], []
+    for sign in (1, -1):
+        x, weights, y = a * sign, w.clone(), torch.empty_like(out)
+        expected = reference(x, weights)
+        torch.cuda.synchronize(a.device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=capture_stream):
+            junk = torch.empty(4096, device=a.device)
+            junk.fill_(999)
+            del junk
+            launch(x, weights, y, capture_stream)
+        graphs.append(graph)
+        slots.append((x, weights, y, expected))
+    for _ in range(20):
+        for stream, graph in zip(streams, graphs):
+            with torch.cuda.stream(stream):
+                graph.replay()
+    torch.cuda.synchronize(a.device)
+    for stream, (x, weights, y, expected) in zip(streams, slots):
+        torch.testing.assert_close(y, expected, rtol=0, atol=0)
+        launch(x, weights, y, stream)
+    torch.cuda.synchronize(a.device)
+    for _, _, y, expected in slots:
+        torch.testing.assert_close(y, expected, rtol=0, atol=0)
+    for graph in graphs:
+        graph.reset()
+
+
 @benchmark()
 def test_hgemm(m, n, k, dtype, policy, split_k):
     tile = _tile_for(m, n, k, policy, split_k)
@@ -383,22 +435,58 @@ def test_hgemm(m, n, k, dtype, policy, split_k):
     def _run_flydsl():
         return flydsl_hgemm(a, w, out=out, **kwargs)
 
-    candidates = {"flydsl": _run_flydsl}
-    if policy == "sk":
-        # Decode GEMMs run inside a CUDA graph: capture one call and replay it.
+    def _graph_candidate(**extra):
         # The eager call first compiles the kernel outside the capture.
         out_graph = torch.randn((m, n), dtype=dtype, device="cuda")
-        flydsl_hgemm(a, w, out=out_graph, **kwargs)
+        flydsl_hgemm(a, w, out=out_graph, **kwargs, **extra)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            flydsl_hgemm(a, w, out=out_graph, **kwargs)
+            flydsl_hgemm(a, w, out=out_graph, **kwargs, **extra)
         out_graph.normal_()
 
         def _run_flydsl_graph():
             graph.replay()
             return out_graph
 
-        candidates["flydsl_graph"] = _run_flydsl_graph
+        return _run_flydsl_graph
+
+    candidates = {"flydsl": _run_flydsl}
+    if policy == "sk":
+        # Decode GEMMs run inside a CUDA graph: capture one call and replay it.
+        candidates["flydsl_graph"] = _graph_candidate()
+    if dtype is dtypes.bf16 and split_k_workspace_supported(
+        m, n, split_k, GEMM_A16W16_DTYPE_BF16, False
+    ):
+        candidates["flydsl_skws"] = lambda: flydsl_hgemm(
+            a, w, out=out, split_k_workspace=True, **kwargs
+        )
+        # The reduction is a second kernel: a replay must run both launches.
+        candidates["flydsl_skws_graph"] = _graph_candidate(split_k_workspace=True)
+        if (m, n, k) in ((670, 3584, 7168), (704, 6284, 7168)):
+            from aiter.ops.flydsl.kernels import tensor_shim
+
+            captured_workspaces = []
+            ptr_arg = tensor_shim.ptr_arg
+
+            def record_workspace(tensor):
+                if tensor.ndim == 1 and torch.cuda.is_current_stream_capturing():
+                    captured_workspaces.append(tensor.data_ptr())
+                return ptr_arg(tensor)
+
+            def workspace_launch(x, weights, y, stream=None):
+                return flydsl_hgemm(
+                    x, weights, out=y, stream=stream, split_k_workspace=True, **kwargs
+                )
+
+            with patch.object(tensor_shim, "ptr_arg", record_workspace):
+                _check_concurrent_graphs(
+                    a,
+                    w,
+                    out,
+                    workspace_launch,
+                    lambda x, w: workspace_launch(x, w, None),
+                )
+            assert len(captured_workspaces) == len(set(captured_workspaces)) == 2
 
     flops = 2 * m * n * k
     nbytes = (
@@ -417,6 +505,8 @@ def test_hgemm(m, n, k, dtype, policy, split_k):
         "waves": f"{tile['m_waves']}x{tile['n_waves']}x{tile['k_waves']}",
     }
     for name, fn in candidates.items():
+        if name == "flydsl_skws":
+            out.fill_(float("nan"))
         # Not `out`: `_run_flydsl` closes over the preallocated buffer.
         y, us = run_perftest(fn)
         if large_output:
@@ -1407,61 +1497,15 @@ def test_hgemm_tdm_fp32(m, n, k, dtype, has_bias):
             )
         graph.reset()
 
-    # Two captures originating on the same stream must own independent
-    # scratch when replayed concurrently on two streams.
-    capture_stream = torch.cuda.Stream()
-    graphs, slots = [], []
-    for idx in range(2):
-        aa = a.clone()
-        aa.mul_(-1 if idx else 1)
-        bb = weight.clone()
-        yy = torch.empty_like(out)
-        bias_i = None if bias is None else bias.clone()
-        expected = run_torch_tdm_fp32(aa, bb, bias_i, dtype)
-        torch.cuda.synchronize()
-        gr = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(gr, stream=capture_stream):
-            junk = torch.empty(4096, device="cuda")
-            junk.fill_(999)
-            del junk
-            flydsl_hgemm(aa, bb, out=yy, bias=bias_i, stream=capture_stream, **cfg)
-        graphs.append(gr)
-        slots.append((aa, bb, yy, bias_i, expected))
-    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
-    for _ in range(20):
-        for st, gr in zip(streams, graphs):
-            with torch.cuda.stream(st):
-                gr.replay()
-    torch.cuda.synchronize()
-    for st, slot in zip(streams, slots):
-        aa, bb, yy, bias_i, expected = slot
-        assert (
-            checkAllclose(
-                expected.float(),
-                yy.float(),
-                atol=0,
-                rtol=0,
-                tol_err_ratio=0,
-                msg="independent graph scratch",
-            )
-            == 0
-        )
-        flydsl_hgemm(aa, bb, out=yy, bias=bias_i, stream=st, **cfg)
-    torch.cuda.synchronize()
-    for _, _, yy, _, expected in slots:
-        assert (
-            checkAllclose(
-                expected.float(),
-                yy.float(),
-                atol=0,
-                rtol=0,
-                tol_err_ratio=0,
-                msg="explicit stream scratch",
-            )
-            == 0
-        )
-    for gr in graphs:
-        gr.reset()
+    _check_concurrent_graphs(
+        a,
+        weight,
+        out,
+        lambda x, w, y, stream: flydsl_hgemm(
+            x, w, out=y, bias=bias, stream=stream, **cfg
+        ),
+        lambda x, w: run_torch_tdm_fp32(x, w, bias, dtype).to(out.dtype),
+    )
     for backing, cols in ((a_store, k), (w_store, k), (o_store, n)):
         _assert_guards(backing, cols)
     return ret

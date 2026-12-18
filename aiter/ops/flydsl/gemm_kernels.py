@@ -24,8 +24,10 @@ from .gemm_a16w16_cat_x_ring import (
 from .gemm_a16w16_gfx1250 import gemm_a16w16 as gemm_a16w16_gfx1250
 from .gemm_a16w16_ring import gemm_a16w16_ring, ring_name_tiling
 from .kernels.gemm_a16w16_gfx950 import (
+    GEMM_A16W16_DTYPE_BF16,
     SPLIT_K_SEMAPHORE_MAX_LEN,
     gemm_a16w16,
+    validate_gemm_a16w16_candidate,
 )
 from .kernels.gemm_a16w16_skinny_gfx950 import gemm_a16w16_skinny
 from .kernels.tensor_shim import _run_compiled, current_stream_arg
@@ -47,7 +49,7 @@ _HGEMM_KERNEL_RE = re.compile(
     r"a(?P<dtype>bf16|fp16|f16)_w(?P=dtype)"
     r"_(?P<out_dtype>bf16|fp16|f16|fp32)_"
     r"t(?P<block_m>\d+)x(?P<block_n>\d+)x(?P<block_k>\d+)"
-    r"x(?P<stages>\d+)_ks(?P<split_k>\d+)_"
+    r"x(?P<stages>\d+)_ks(?P<split_k>\d+)(?P<split_k_workspace>ws)?_"
     r"w(?P<m_waves>\d+)x(?P<n_waves>\d+)x(?P<k_waves>\d+)_"
     r"bias(?P<has_bias>[01])_ktail(?P<has_k_tail>[01])_"
     r"gm(?P<group_m>\d+)(?:_stg(?P<k_stagger>\d+))?(?P<b_non_temporal>_bnt)?_p(?P<policy>ft|ht|hti|sk|bs|rg|rk|tdm|tdmi|tdma|tdmia)_"
@@ -127,18 +129,19 @@ def flydsl_hgemm_kernel_name(
         raise ValueError(f"config 'interleave' disagrees with policy {policy!r}")
     stagger_suffix = f"_stg{k_stagger}" if k_stagger else ""
     memory_suffix = "_bnt" if b_non_temporal else ""
+    # No marker means the atomic split-K reduction used by older tuned names.
+    workspace = "ws" if config.get("use_split_k_workspace") else ""
     name = (
         f"flydsl_hgemm_a{dtype_name}_w{dtype_name}_{out_dtype_name}_"
         f"t{config['block_m']}x{config['block_n']}x{config['block_k']}"
-        f"x{config['stages']}_ks{config['split_k']}_"
+        f"x{config['stages']}_ks{config['split_k']}{workspace}_"
         f"w{config['m_waves']}x{config['n_waves']}x{config['k_waves']}_"
         f"bias{int(has_bias)}_ktail0_gm{config['group_m']}{stagger_suffix}{memory_suffix}_p{policy}_"
         f"{gfx}"
     )
     if (
-        policy in ("bs", RING_POLICY, RING_SPLITK_POLICY, *TDM_POLICIES)
-        and get_flydsl_hgemm_kernel_params(name) is None
-    ):
+        workspace or policy in ("bs", RING_POLICY, RING_SPLITK_POLICY, *TDM_POLICIES)
+    ) and get_flydsl_hgemm_kernel_params(name) is None:
         raise ValueError("unsupported FlyDSL kernel configuration")
     return name
 
@@ -156,6 +159,17 @@ def get_flydsl_hgemm_kernel_params(name: str) -> dict | None:
         return None
     policy = match.group("policy")
     policy = _REMOVED_TDM_POLICIES.get(policy, policy)
+    split_k = int(match.group("split_k"))
+    has_bias = match.group("has_bias") == "1"
+    use_split_k_workspace = match.group("split_k_workspace") is not None
+    if use_split_k_workspace and (
+        match.group("target_gfx") != "gfx950"
+        or policy not in ("ft", "ht", "hti")
+        or split_k <= 1
+        or out_dtype != "bf16"
+        or has_bias
+    ):
+        return None
     k_stagger = int(match.group("k_stagger") or 0)
     b_non_temporal = match.group("b_non_temporal") is not None
     if (k_stagger or b_non_temporal) and (
@@ -180,7 +194,7 @@ def get_flydsl_hgemm_kernel_params(name: str) -> dict | None:
         "block_n": int(match.group("block_n")),
         "block_k": int(match.group("block_k")),
         "stages": int(match.group("stages")),
-        "split_k": int(match.group("split_k")),
+        "split_k": split_k,
         "m_waves": int(match.group("m_waves")),
         "n_waves": int(match.group("n_waves")),
         "k_waves": int(match.group("k_waves")),
@@ -189,7 +203,8 @@ def get_flydsl_hgemm_kernel_params(name: str) -> dict | None:
         "b_non_temporal": b_non_temporal,
         "use_half_tile_interleaved": policy in ("ht", "hti"),
         "policy": policy,
-        "has_bias": match.group("has_bias") == "1",
+        "use_split_k_workspace": use_split_k_workspace,
+        "has_bias": has_bias,
         "dtype": dtype,
         "out_dtype": out_dtype,
         "target_gfx": match.group("target_gfx"),
@@ -274,6 +289,19 @@ def flydsl_hgemm_policy_runs_on(policy: str, gfx: str) -> bool:
     return gfx in ("gfx950", "gfx1250", "gfx1250-strict")
 
 
+def flydsl_hgemm_workspace_shape_supported(params: dict, m: int, n: int, k: int):
+    """Check a parsed workspace name against the actual GEMM shape."""
+    config = {
+        key: value
+        for key, value in params.items()
+        if key not in ("dtype", "out_dtype", "policy", "target_gfx")
+    }
+    config.update(
+        in_dtype_id=GEMM_A16W16_DTYPE_BF16, out_dtype_id=GEMM_A16W16_DTYPE_BF16
+    )
+    return validate_gemm_a16w16_candidate(m, n, k, config) is not None
+
+
 def flydsl_hgemm(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -294,8 +322,12 @@ def flydsl_hgemm(
     k_stagger: int = 0,
     b_non_temporal: bool = False,
     bpreshuffle: bool = False,
+    split_k_workspace: bool = False,
 ) -> torch.Tensor:
     """Run the A16W16 kernel with AITER's ``B[N, K]`` convention.
+
+    ``split_k_workspace`` reduces BF16 split-K partials with a second kernel
+    instead of atomics (gfx950 only).
 
     On gfx950 ft/ht/hti, ``k_stagger`` rotates each workgroup's K traversal
     by ``(block_idx.x * k_stagger) % partition_k_tiles`` tiles, within its
@@ -349,6 +381,8 @@ def flydsl_hgemm(
         raise ValueError(f"`stream` must be on {a.device}, got {launch_stream.device}")
 
     gfx = get_gfx_runtime()
+    if split_k_workspace and (gfx != "gfx950" or policy not in ("ft", "ht", "hti")):
+        raise ValueError("FlyDSL split-K workspace requires gfx950 ft/ht/hti policy")
     if bpreshuffle and (
         gfx != "gfx950"
         or policy not in ("ft", "sk", RING_POLICY, RING_SPLITK_POLICY)
@@ -584,6 +618,7 @@ def flydsl_hgemm(
         "b_non_temporal": b_non_temporal,
         "bpreshuffle": bpreshuffle,
         "use_half_tile_interleaved": policy in ("ht", "hti"),
+        "use_split_k_workspace": split_k_workspace,
     }
     return gemm_a16w16(
         a,

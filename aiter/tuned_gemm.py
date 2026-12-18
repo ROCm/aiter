@@ -165,10 +165,9 @@ def get_GEMM_A16W16_tuned_config(
         )
         if config is not None:
             if config["libtype"] == "flydsl":
-                flydsl_config = (
-                    _get_flydsl_gemm_kernels().get_flydsl_hgemm_kernel_params(
-                        config["kernelName"]
-                    )
+                kernels = _get_flydsl_gemm_kernels()
+                flydsl_config = kernels.get_flydsl_hgemm_kernel_params(
+                    config["kernelName"]
                 )
                 # None means the tuned CSV names a kernel absent from this
                 # catalog version; it is unrelated to FlyDSL import availability.
@@ -192,13 +191,28 @@ def get_GEMM_A16W16_tuned_config(
                         "recognized by the current catalog; falling back to next candidate."
                     )
                     config = None
-                elif not _get_flydsl_gemm_kernels().flydsl_hgemm_policy_runs_on(
+                elif not kernels.flydsl_hgemm_policy_runs_on(
                     flydsl_config["policy"], runtime_gfx
                 ):
                     # e.g. a gfx1250-strict runtime borrowing a gfx1250 TDM row.
                     logger.warning(
                         f"FlyDSL kernel '{config['kernelName']}' from tuned config does not "
                         f"run on {runtime_gfx}; falling back to next candidate."
+                    )
+                    config = None
+                elif flydsl_config["use_split_k_workspace"] and (
+                    runtime_gfx != "gfx950"
+                    or bias
+                    or str(dtype) != str(dtypes.bf16)
+                    or str(otype) != str(dtypes.bf16)
+                    or not kernels.flydsl_hgemm_workspace_shape_supported(
+                        flydsl_config, M, N, K
+                    )
+                ):
+                    logger.warning(
+                        f"FlyDSL workspace kernel '{config['kernelName']}' does not "
+                        f"support shape ({M}, {N}, {K}) or the requested dtype, bias, "
+                        f"or device; falling back to next candidate."
                     )
                     config = None
             elif (
@@ -968,6 +982,7 @@ def flydsl_gemm(
         policy=policy,
         out_dtype=None if skinny else otype,
         bpreshuffle=bpreshuffle,
+        split_k_workspace=flydsl_config["use_split_k_workspace"],
     )
 
     if bias is not None and fused_bias is None:
