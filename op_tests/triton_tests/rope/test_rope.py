@@ -1005,6 +1005,141 @@ def test_rope_cached_thd_2c_bwd(
     torch.testing.assert_close(triton_out_y, torch_out_y, atol=1e-3, rtol=1e-1)
 
 
+# T=8000 with H=5 gives SPLIT_H_SIZE=2. The other cases give SPLIT_H_SIZE=1.
+@pytest.mark.parametrize("T", [4, 8000])
+@pytest.mark.parametrize("H", [5, 6])
+@pytest.mark.parametrize("rotate_style", [RotateStyle.NEOX, RotateStyle.GPTJ])
+@pytest.mark.parametrize("nope, nope_first", [(False, False), (True, True)])
+@pytest.mark.parametrize("inplace", [True, False])
+def test_rope_cached_thd_2c_fwd_should_not_change_v_when_heads_not_pow2(
+    T: int,
+    H: int,
+    rotate_style: RotateStyle,
+    nope: bool,
+    nope_first: bool,
+    inplace: bool,
+):
+    """Q and K are views of a packed QKV tensor with equal head counts (#8140)."""
+    D = 64
+    x, y, _gx, _gy, freqs, positions, _offsets, cos, sin = generate_rope_inputs(
+        1,
+        T,
+        H,
+        1,
+        D,
+        cached=True,
+        reuse_freqs_front_part=True,
+        nope=nope,
+        pos=True,
+        offs=False,
+        two_inputs=True,
+        layout="thd",
+        dtype=torch.bfloat16,
+    )
+    v = torch.randn((T, H, D), dtype=torch.bfloat16, device="cuda")
+    qkv = torch.cat((x, y, v), dim=1)
+    q, k, v = qkv[:, :H], qkv[:, H : 2 * H], qkv[:, 2 * H :]
+    v_ref = v.clone()
+
+    ref_freqs = freqs[positions].squeeze(-2)
+    torch_out_q = ref_rope_sbhd_fwd(
+        q.unsqueeze(0),
+        ref_freqs,
+        rotate_style=rotate_style,
+        reuse_freqs_front_part=True,
+        nope_first=nope_first,
+    ).squeeze(0)
+    torch_out_k = ref_rope_sbhd_fwd(
+        k.unsqueeze(0),
+        ref_freqs,
+        rotate_style=rotate_style,
+        reuse_freqs_front_part=True,
+        nope_first=nope_first,
+    ).squeeze(0)
+
+    rope_fn = (
+        rope_cached_thd_positions_2c_fwd_inplace
+        if inplace
+        else rope_cached_thd_positions_2c_fwd
+    )
+    triton_out_q, triton_out_k = rope_fn(
+        q,
+        k,
+        cos,
+        sin,
+        positions,
+        rotate_style=rotate_style,
+        reuse_freqs_front_part=True,
+        nope_first=nope_first,
+        transpose_output=False,
+    )
+
+    torch.testing.assert_close(triton_out_q, torch_out_q, atol=1e-3, rtol=1e-1)
+    torch.testing.assert_close(triton_out_k, torch_out_k, atol=1e-3, rtol=1e-1)
+    torch.testing.assert_close(v, v_ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("T", [4, 8000])
+@pytest.mark.parametrize("H", [5, 6])
+@pytest.mark.parametrize("rotate_style", [RotateStyle.NEOX, RotateStyle.GPTJ])
+def test_rope_cached_thd_2c_bwd_should_match_ref_when_heads_not_pow2(
+    T: int,
+    H: int,
+    rotate_style: RotateStyle,
+):
+    """Equal Q and K head counts that are not a power of two (#8140)."""
+    D = 64
+    x, y, gx, gy, freqs, positions, _offsets, cos, sin = generate_rope_inputs(
+        1,
+        T,
+        H,
+        1,
+        D,
+        cached=True,
+        reuse_freqs_front_part=True,
+        nope=False,
+        pos=True,
+        offs=False,
+        two_inputs=True,
+        layout="thd",
+        dtype=torch.bfloat16,
+        bwd=True,
+    )
+
+    triton_out_x, triton_out_y = rope_cached_thd_positions_2c_bwd(
+        gx,
+        gy,
+        cos,
+        sin,
+        positions,
+        rotate_style=rotate_style,
+        reuse_freqs_front_part=True,
+        nope_first=False,
+        transpose_output=False,
+    )
+
+    ref_freqs = freqs[positions].squeeze(-2)
+    torch_fwd_x = ref_rope_sbhd_fwd(
+        x.unsqueeze(0),
+        ref_freqs,
+        rotate_style=rotate_style,
+        reuse_freqs_front_part=True,
+        nope_first=False,
+    ).squeeze(0)
+    torch_fwd_y = ref_rope_sbhd_fwd(
+        y.unsqueeze(0),
+        ref_freqs,
+        rotate_style=rotate_style,
+        reuse_freqs_front_part=True,
+        nope_first=False,
+    ).squeeze(0)
+    torch_fwd_x.backward(gx)
+    torch_fwd_y.backward(gy)
+
+    torch.testing.assert_close(triton_out_x, x.grad, atol=1e-3, rtol=1e-1)
+    torch.testing.assert_close(triton_out_y, y.grad, atol=1e-3, rtol=1e-1)
+
+
 @pytest.mark.parametrize("B", [1, 16, 57])
 @pytest.mark.parametrize("H", [1])
 @pytest.mark.parametrize("D", [64])  # TODO 256 with height/width =64 is too slow.
