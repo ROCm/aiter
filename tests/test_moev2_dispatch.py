@@ -744,23 +744,49 @@ def test_claims_only_per_tensor_fp8(monkeypatch):
     assert a8w8_pt.claims(call) and a8w8_pt.why_not(call) is None
     for limit in (0, 0.0, float("inf"), 7.0):
         assert a8w8_pt.claims({**call, "swiglu_limit": limit}), limit
-    # A runtime limit clamps a SiLU only.
-    gelu = {**call, "activation": ActivationType.Gelu.value, "swiglu_limit": 7.0}
-    assert a8w8_pt.why_not(gelu) == "swiglu_limit=7.0 clamps"
+    # Any valid limit: the segments decline a clamp their kernels do not apply.
+    for activation, limit in (
+        (ActivationType.Gelu, 3.0),
+        (ActivationType.GeluTanh, -1.0),
+        (ActivationType.Swiglu, 7.0),
+        (ActivationType.Swiglu, 3.0),
+    ):
+        changed = {**call, "activation": activation.value, "swiglu_limit": limit}
+        assert a8w8_pt.why_not(changed) is None, activation
+    for activation in (ActivationType.Silu, ActivationType.Swiglu):
+        negative = {**call, "activation": activation.value, "swiglu_limit": -1.0}
+        assert a8w8_pt.why_not(negative) == "swiglu_limit=-1.0", activation
+    # Padding is ignored: the padded weights are zero.
+    assert a8w8_pt.claims({**call, "hidden_pad": 64, "intermediate_pad": 64})
+    # Gate-only Relu2 runs on CK (#9185): gfx950, fp8, without doweight_stage1.
+    relu2 = {
+        **call,
+        "activation": ActivationType.Relu2.value,
+        "w1": torch.empty(4, 16, 64, dtype=dtypes.fp8),
+    }
+    assert a8w8_pt.why_not(relu2) is None
+    for change in (
+        {"doweight_stage1": True},
+        {
+            "w1": torch.empty(4, 16, 64, dtype=torch.int8),
+            "w2": torch.empty_like(call["w2"], dtype=torch.int8),
+        },
+    ):
+        assert a8w8_pt.why_not({**relu2, **change}) == (
+            "Relu2 off gfx950, with int8 weights or with doweight_stage1"
+        ), change
     for activation in (
         ActivationType.Gelu,
         ActivationType.Swiglu,
         ActivationType.GeluTanh,
     ):
         assert a8w8_pt.claims({**call, "activation": activation.value}), activation
+    assert a8w8_pt.claims({**call, "quant_dtype_a2": dtypes.fp8})
     for change in (
         {"quant_type": QuantType.per_Token.value},
         {"activation": ActivationType.Situv2.value},
-        {"activation": ActivationType.Relu2.value},
-        {"activation": ActivationType.Gelu.value, "swiglu_limit": 7.0},
+        {"activation": ActivationType.Relu2.value},  # g1u1
         {"bias1": torch.empty(1)},
-        {"hidden_pad": 64},
-        {"quant_dtype_a2": dtypes.fp8},
         {"w1": torch.empty(4, 32, 64, dtype=torch.int8)},
         {"w1": torch.empty(4, 16, 64, dtype=dtypes.fp8)},  # g1u0
         {"dtype": torch.float32},
@@ -783,6 +809,8 @@ def test_claims_only_per_tensor_fp8(monkeypatch):
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx1201")
     monkeypatch.delenv("AITER_ONLINE_TUNE")
     assert not a8w8_pt.claims(call)
+    monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx942")
+    assert a8w8_pt.claims(call) and not a8w8_pt.claims(relu2)
 
 
 def _a16w16_op_call(dtype=dtypes.bf16):
@@ -1086,8 +1114,11 @@ def test_claims_per_token_and_blockscale_fp8(monkeypatch):
             assert not owner.claims({**call, **change}), (quant, change)
         for limit in (0, 0.0, float("inf"), 7.0):
             assert owner.claims({**call, "swiglu_limit": limit}), (quant, limit)
-        gelu = {**call, "activation": ActivationType.Gelu.value, "swiglu_limit": 7.0}
-        assert owner.why_not(gelu) == "swiglu_limit=7.0 clamps", quant
+        gelu = {**call, "activation": ActivationType.Gelu.value, "swiglu_limit": 3.0}
+        assert owner.why_not(gelu) is None, quant
+        swiglu = {**gelu, "activation": ActivationType.Swiglu.value}
+        assert owner.why_not(swiglu) is None, quant
+        assert owner.claims({**call, "hidden_pad": 64}), quant
 
 
 @pytest.mark.parametrize(
@@ -1126,6 +1157,9 @@ def test_claims_and_takes_agree_on_key_fields(monkeypatch, base):
         {"swiglu_limit": 0.0},
         {"swiglu_limit": float("inf")},
         {"swiglu_limit": 7.0},
+        {"activation": ActivationType.Gelu.value, "swiglu_limit": 3.0},
+        {"activation": ActivationType.Swiglu.value, "swiglu_limit": 7.0},
+        {"activation": ActivationType.Swiglu.value, "swiglu_limit": 3.0},
     ):
         changed = {**call, **change}
         problem = api.build_problem(changed, arch="gfx950", cu_num=256)
@@ -1309,9 +1343,17 @@ def test_blockscale_defaults_take_the_legacy_block_m_and_ksplit(monkeypatch):
     assert (res.metadata.block_m, res.metadata.ksplit) == (64, 0)
 
 
+_FLYDSL_DEFAULT_STAGES = {
+    "flydsl.gemm1",
+    "flydsl.gemm2",
+    "flydsl_fhmoe.gemm1",
+    "flydsl_fhmoe.gemm2",
+}
+
+
 def test_only_ranked_segments_have_default_params():
     from aiter.moev2.migration import fhmoe
-    from aiter.moev2.segments import ck_tile
+    from aiter.moev2.segments import ck_tile, mxfp4
 
     problems = (
         _problem(),
@@ -1336,10 +1378,18 @@ def test_only_ranked_segments_have_default_params():
             elif segment.name == "cktile.gemm1":
                 branch = ck_tile.cktile_default_kernels(p)
                 assert (params is None) == (branch is None), p
+            elif segment.name in _FLYDSL_DEFAULT_STAGES:
+                if p.act_in.dtype == dtypes.bf16:
+                    runs = mxfp4.flydsl_a16w4_runs(p)
+                else:
+                    runs = mxfp4.flydsl_mxfp4_runs(p)
+                assert (params is None) == (not runs), (segment.name, p)
+                tried["flydsl", runs] += 1
             else:
                 assert params is not None, (segment.name, p)
     assert {"flydsl_fhmoe.gemm1", "flydsl_fhmoe.gemm2", "cktile.gemm1"} <= set(segments)
     assert tried["ranked", False] and tried["tuned", True]
+    assert tried["flydsl", True] and tried["flydsl", False]
 
 
 def test_a_default_plan_runs_its_stages_default_params(monkeypatch):
@@ -1363,12 +1413,14 @@ def test_a_default_plan_runs_its_stages_default_params(monkeypatch):
     assert "using heuristic FlyDSL fallback" in res.logs[-1][1]
 
 
-def test_a_ranked_structure_without_default_params_raises(monkeypatch):
+def test_a_ranked_structure_without_default_params_is_declined(monkeypatch):
     from aiter.moev2.segments import ck
 
     monkeypatch.setattr(ck.CkGemm2, "default_params", lambda self, p: None)
-    with pytest.raises(ValueError, match="ck.gemm2: no default params"):
-        _default_resolve(monkeypatch, 64, QuantType.per_Tensor)
+    res = _default_resolve(monkeypatch, 64, QuantType.per_Tensor)
+    assert res.plan is None
+    assert res.declined.startswith("ranking ")
+    assert ": ck.gemm2: no default params for " in res.declined
 
 
 _ROW_1STAGE = {
@@ -1482,7 +1534,7 @@ def test_a_1stage_row_of_the_twin_activation_is_retargeted(monkeypatch):
     assert f"(kernelName1={gelu!r}, " in res.logs[-1][1]
 
 
-def test_a_1stage_plan_with_a_silu_limit_goes_back_to_legacy(monkeypatch):
+def test_a_1stage_row_is_discarded_for_a_silu_clamp(monkeypatch):
     row = {
         "block_m": 16,
         "ksplit": 0,
@@ -1494,7 +1546,82 @@ def test_a_1stage_plan_with_a_silu_limit_goes_back_to_legacy(monkeypatch):
     res = _a4w4_resolve(monkeypatch, _a4w4_problem(token=1), row)
     assert res.plan.structure()[0] == ("sort.flat", "asm.fmoe_1stage")
     res = _a4w4_resolve(monkeypatch, _a4w4_problem(token=1, swiglu_limit=7.0), row)
-    assert res.declined == "1-stage plan with a SiLU limit (legacy raises)"
+    assert res.plan.source == "default"
+    assert res.plan.covering(ops.Op.GEMM1).segment.name.startswith("flydsl.")
+    discarded = [m for _, m in res.logs if "discarding tuned config" in m]
+    assert len(discarded) == 1
+    assert discarded[0].endswith(
+        "its kernels cannot run silu clamped at 7; using default heuristics"
+    )
+
+
+@pytest.mark.parametrize(
+    "kernel1, kept",
+    [
+        ("flydsl_moe1_afp4_wfp4_bf16_t32x32x256_w3_kb2_bnt0", False),
+        ("flydsl_moe1_afp4_wfp4_bf16_t32x32x256_w3", True),
+    ],
+)
+def test_a_split_k_flydsl_row_is_discarded_for_a_silu_clamp(monkeypatch, kernel1, kept):
+    row = {
+        "block_m": 32,
+        "ksplit": 0,
+        "run_1stage": 0,
+        "kernelName1": kernel1,
+        "kernelName2": "flydsl_moe2_afp4_wfp4_bf16_t32x128x256_atomic_bnt2",
+    }
+    res = _a4w4_resolve(monkeypatch, _a4w4_problem(token=16, is_shuffled=True), row)
+    assert res.plan.source == "tuned"
+    p = _a4w4_problem(token=16, is_shuffled=True, swiglu_limit=7.0)
+    res = _a4w4_resolve(monkeypatch, p, row)
+    discarded = [m for _, m in res.logs if "discarding tuned config" in m]
+    if kept:
+        assert res.plan.source == "tuned" and not discarded
+        return
+    assert res.plan.source == "default"
+    assert len(discarded) == 1
+    assert discarded[0].endswith(
+        "cannot run silu clamped at 7 (split-K); using default heuristics"
+    ), discarded
+
+
+@pytest.mark.parametrize(
+    "kernel1, q_dtype_a2, kept",
+    [
+        ("flydsl_moe1_afp4_wfp4_bf16_t32x32x256_w3_kb2_bnt0_fp4", None, True),
+        ("flydsl_moe1_afp4_wfp4_bf16_t32x32x256_w3_kb2_bnt0_fp4", "fp8", False),
+        ("flydsl_moe1_afp4_wfp4_bf16_t32x32x256_w3_kb2_bnt0", None, True),
+    ],
+)
+def test_a_split_k_layout_row_is_checked_with_the_output_it_launches(
+    monkeypatch, kernel1, q_dtype_a2, kept
+):
+    """A FlyDSL stage 1 before a layout GEMM2 writes what the GEMM2 reads, after an
+    fp8 GEMM2 input renames it: a split-K `_fp4` name then writes fp8 and activates
+    after the reduction, unclamped; a plain name writing fp4 clamps."""
+    row = {
+        "block_m": 32,
+        "ksplit": 0,
+        "run_1stage": 0,
+        "kernelName1": kernel1,
+        "kernelName2": "flydsl_moe2_layout_afp4_wfp4_bf16_t32x128x256_atomic_nt_sbm32",
+    }
+    kwargs = {} if q_dtype_a2 is None else {"q_dtype_a2": dtypes.fp8}
+    p = _a4w4_problem(token=16, is_shuffled=True, swiglu_limit=7.0, **kwargs)
+    res = _a4w4_resolve(monkeypatch, p, row)
+    discarded = [m for _, m in res.logs if "discarding tuned config" in m]
+    if kept:
+        assert res.plan.source == "tuned" and not discarded, (res.declined, discarded)
+        assert res.plan.structure()[0][-1] == "flydsl_layout.gemm2"
+        return
+    assert res.plan.source == "default"
+    assert len(discarded) == 1
+    assert discarded[0].endswith(
+        "cannot run silu clamped at 7 (split-K); using default heuristics"
+    ), discarded
+    p = _a4w4_problem(token=16, is_shuffled=True, **kwargs)
+    res = _a4w4_resolve(monkeypatch, p, row)
+    assert res.metadata.stage1.keywords["out_dtype"] == "fp8"
 
 
 def test_a_1stage_plan_skips_the_lookup_after_the_sort(monkeypatch):
@@ -1811,6 +1938,107 @@ def test_a_gfx950_bf16_flydsl_row_runs_on_the_flydsl_segments():
         legacy.get_2stage_cfgs.cache_clear()
         ref = legacy.get_2stage_cfgs(*args)
         assert res.metadata.block_m == ref.block_m
+
+
+def test_a_bf16_clamp_on_partly_shuffled_weights_has_no_flydsl_default():
+    """The a16w16 FlyDSL kernels read w1 and w2 both preshuffled, and neither launch
+    shuffles one left row-major: a clamp CK does not apply, on weights only partly
+    shuffled, is declined (legacy's a16wmix reroute also needs both)."""
+    from moe_dispatch import arch_sim
+
+    from aiter.moev2.migration import a16w16
+
+    args = (64, 2048, 256, 8, 2, dtypes.bf16, dtypes.bf16, dtypes.bf16, QuantType.No)
+    args += (True, ActivationType.Silu, False, 0, 0)
+    with arch_sim.simulated_arch("gfx950") as (gfx, cu_num):
+        for mixed in (False, True):
+            kwargs = {"is_shuffled": True, "swiglu_limit": 3.0}
+            if mixed:
+                kwargs["opus_weights_shuffled"] = False
+            p = MoeProblem.from_legacy_key(*args, **kwargs, arch=gfx, cu_num=cu_num)
+            assert p.any_shuffled and p.fully_shuffled is not mixed
+            res = resolver.resolve(p, a16w16.SEGMENTS)
+            if not mixed:
+                assert res.plan.structure()[0][2] == "flydsl.gemm1"
+                continue
+            assert res.plan is None
+            assert "flydsl.gemm1, flydsl.gemm2: no default params for " in res.declined
+
+
+@pytest.mark.parametrize("activation", [ActivationType.Silu, ActivationType.Swiglu])
+def test_a_bf16_clamp_ck_does_not_apply_runs_on_flydsl(activation):
+    """CK applies Swiglu's built-in 7.0 and no SiLU clamp, so a bf16 SiLU clamp or
+    another Swiglu one (inf: none) runs on FlyDSL: its untuned kernels of the token
+    tier (those of legacy's a16wmix reroute) in place of the CK default or a tuned CK
+    row, which is discarded with a warning; a FlyDSL row keeps its kernels."""
+    from moe_dispatch import arch_sim
+
+    from aiter.moev2.migration import a16w16
+
+    limits = (3.0, math.inf) if activation == ActivationType.Swiglu else (3.0,)
+    with arch_sim.simulated_arch("gfx950") as (gfx, cu_num):
+        # Untuned, a tuned CK row (Silu; untuned for Swiglu), a tuned FlyDSL row.
+        for shape, ck_row in (
+            ((8, 7168, 256, 256, 8), False),
+            ((64, 4096, 384, 128, 8), activation == ActivationType.Silu),
+            ((8, 2048, 512, 257, 9), False),
+        ):
+            args = (*shape, dtypes.bf16, dtypes.bf16, dtypes.bf16, QuantType.No, True)
+            args += (activation, False, 0, 0)
+            legacy.get_2stage_cfgs.cache_clear()
+            ref = legacy.get_2stage_cfgs(*args, swiglu_limit=3.0)
+            for limit in limits:
+                p = MoeProblem.from_legacy_key(
+                    *args, arch=gfx, cu_num=cu_num, swiglu_limit=limit
+                )
+                res = resolver.resolve(p, a16w16.SEGMENTS)
+                assert res.plan is not None, (shape, limit, res.declined)
+                names = [c.segment.name for c in res.plan.segments]
+                assert names[2] == "flydsl.gemm1", (shape, limit, names)
+                for got, want in (
+                    (res.metadata.stage1, ref.stage1),
+                    (res.metadata.stage2, ref.stage2),
+                ):
+                    assert got.keywords["kernelName"] == want.keywords["kernelName"]
+                assert res.metadata.block_m == ref.block_m, (shape, limit)
+                discarded = [m for _, m in res.logs if "discarding tuned config" in m]
+                assert bool(discarded) == ck_row, (shape, limit, discarded)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"doweight": True},
+        {"has_stage1_bias": True},
+        {"is_shuffled": False},
+        {"dtype": dtypes.fp16},
+        {"model_dim": 2176},
+    ],
+    ids=["doweight_stage1", "bias", "unshuffled", "fp16_output", "model_dim_2176"],
+)
+def test_an_unclamped_a16w4_swiglu_runs_no_flydsl_default_that_cannot_run_it(
+    monkeypatch, change
+):
+    """CK-Tile applies Swiglu's 7.0, so an unclamped a16w4 Swiglu falls back to the
+    FlyDSL a16w4 kernels, which apply neither stage-1 routing weights nor bias, read
+    preshuffled weights only, write bf16, and tile model_dim by 256 under their
+    default names: a call needing more is declined."""
+
+    def resolve(limit, doweight=False, dtype=dtypes.bf16, model_dim=2048, **kwargs):
+        args = (64, model_dim, 256, 8, 2, dtype, dtypes.bf16, dtypes.fp4x2)
+        args += (QuantType.per_1x32, True, ActivationType.Swiglu, doweight, 0, 0)
+        kwargs = {"is_shuffled": True, **kwargs}
+        p = MoeProblem.from_legacy_key(
+            *args, **kwargs, arch="gfx950", cu_num=256, swiglu_limit=limit
+        )
+        return _a16w4_resolve(monkeypatch, p)
+
+    res = resolve(math.inf)
+    assert res.plan.structure()[0][2] == "flydsl.gemm1"
+    assert resolve(None, **change).plan.structure()[0][2] == "cktile.gemm1"
+    res = resolve(math.inf, **change)
+    assert res.plan is None
+    assert "flydsl.gemm1, flydsl.gemm2: no default params for " in res.declined
 
 
 @pytest.mark.parametrize("quant", [QuantType.per_Tensor, QuantType.per_Token])
@@ -3014,7 +3242,7 @@ def test_claims_split_mxfp4_weights_by_activation_format(monkeypatch):
         ({"bias1": torch.empty(1), "bias2": torch.empty(1)}, True),
         ({"hidden_pad": 64, "intermediate_pad": 64}, True),
         ({"swiglu_limit": 7.0, "beta": 2.0, "linear_beta": 2.0}, True),
-        ({"quant_dtype_a2": dtypes.fp8}, False),
+        ({"quant_dtype_a2": dtypes.fp8}, True),
         ({"gate_mode": GateMode.INTERLEAVE.value}, False),
         ({"activation": ActivationType.Relu2.value, **fp4}, False),
     ):
@@ -3097,9 +3325,14 @@ def test_why_not_names_the_per_path_refusals(monkeypatch):
     plain = _a16w16_op_call()
     assert a16w16.why_not({**plain, "beta": 2.0}) == "beta is set"
     assert a16w16.why_not({**plain, "bias1": torch.empty(1)}) == "bias1 is set"
-    assert (
-        a16w16.why_not({**plain, "hidden_pad": 64}) == "hidden_pad / intermediate_pad"
-    )
+    assert a16w16.why_not({**plain, "hidden_pad": 64}) is None
+    # Any valid limit: the segments decline a clamp no kernel applies.
+    for activation in (ActivationType.Silu, ActivationType.Swiglu):
+        for limit in (3.0, 7.0, math.inf):
+            limited = {"activation": activation.value, "swiglu_limit": limit}
+            assert a16w16.why_not({**plain, **limited}) is None
+    gelu = {**plain, "activation": ActivationType.Gelu.value, "swiglu_limit": 3.0}
+    assert a16w16.why_not(gelu) is None
 
 
 def test_a4w4_tuned_rows_pick_the_mxmoe_and_layout_v2_segments(monkeypatch):
@@ -3638,8 +3871,8 @@ def test_swiglu_asm_rows_discarded_for_calls_they_cannot_run(monkeypatch):
     assert resolve(row, swiglu_limit=7.0) == flat_1stage
     tail = "; using default heuristics"
     assert resolve(row, has_stage1_bias=True) == "per-expert bias" + tail
-    limit0 = "swiglu_limit=0.0 (kernel uses 7.0)" + tail
-    assert resolve(row, swiglu_limit=0.0) == limit0
+    # Swiglu's 0 is its 7.0 (`moe_limits.activation_clamp`).
+    assert resolve(row, swiglu_limit=0.0) == flat_1stage
     flat2 = "flat=2 (FLAT kernels need flat=1)" + tail
     assert resolve({**row, "flat": 2}) == flat2
     empty = "empty kernelName1 (FLAT kernels need an explicit name)" + tail
@@ -3896,26 +4129,34 @@ def _clamped_case(case):
     return path, arch, args, kwargs, limit, main, env
 
 
+_DISCARD_SPLIT = "it cannot clamp SiLU at 7 (split-K); using default heuristics"
+_DISCARD_1STAGE = "its kernels cannot run silu clamped at 7; using default heuristics"
+
+
 @pytest.mark.parametrize(
-    "case, outcome",
+    "case, kernel, discarded",
     [
-        ("limit_row", "the limit row"),
-        ("split_limit_row", "ValueError: Incompatible runtime SiLU limit tuning row"),
-        ("limit_row_ksplit_1", "the limit row"),
-        ("no_limit_row", "discarding tuned config"),
-        ("ksplit_env", "run_1stage = False, xbf16 = False, ksplit = 4"),
-        ("blockscale_heuristic", "run_1stage = False"),
-        ("flydsl_default", "impl__flydsl_gfx942__"),
-        ("flydsl_default_ep", "NotImplementedError: fused_moe cannot apply"),
-        ("one_stage_heuristic", "run_1stage = True"),
-        ("per_tensor", "using 2stage default"),
+        ("limit_row", _CK_BLOCKSCALE[0], None),
+        ("split_limit_row", "", _DISCARD_SPLIT),
+        ("limit_row_ksplit_1", _CK_BLOCKSCALE[0], None),
+        ("no_limit_row", "", _DISCARD_1STAGE),
+        ("ksplit_env", "", None),
+        ("blockscale_heuristic", "", None),
+        ("flydsl_default", None, None),
+        ("flydsl_default_ep", None, None),
+        ("one_stage_heuristic", "", None),
+        ("per_tensor", "", None),
     ],
 )
-def test_clamped_silu_calls_run_as_legacy_runs_them(monkeypatch, case, outcome):
-    """A positive finite swiglu_limit on a SiLU call of the a8w8 paths: its
-    swiglu_limit table row (raising for one whose kernels do not clamp), else the main
-    row unless its kernels cannot clamp, the gfx942 FlyDSL whole graph where CK cannot
-    clamp, and otherwise 2-stage without split-K, against legacy."""
+def test_a_silu_clamp_runs_on_the_kernels_that_apply_it(
+    monkeypatch, case, kernel, discarded
+):
+    """A SiLU clamp (7.0) on the a8w8 paths runs on CK stage 1 without split-K, which
+    the segments' caps say clamps it: its swiglu_limit table row, a row whose kernels
+    cannot clamp it discarded with a warning (split-K, ASM 1-stage), else the CK
+    default; CK hands the clamp to its kernel. Where CK cannot clamp (inter_dim not a
+    multiple of 128) the call is declined: the gfx942 FlyDSL whole graph legacy runs
+    there is not ranked."""
     from moe_dispatch import arch_sim
 
     path, arch, args, kwargs, limit, main, env = _clamped_case(case)
@@ -3927,22 +4168,31 @@ def test_clamped_silu_calls_run_as_legacy_runs_them(monkeypatch, case, outcome):
         key = tuned.exact_key(p)
         _both_read(monkeypatch, ({key: main} if main else {}, {}))
         _both_read_limit(monkeypatch, "swiglu_limit=7", {key: limit} if limit else {})
-        legacy.get_2stage_cfgs.cache_clear()
-        want = _outcome(legacy.get_2stage_cfgs.__wrapped__, *args, **kwargs)
-        got = _outcome(path.LOCAL.dispatch_record, args, kwargs)
-    assert got == want
-    out, text = want[0], str(want)
-    assert outcome in text or (
-        outcome == "the limit row" and limit["kernelName1"] in text
-    )
-    if "error" not in out:
-        assert out["ksplit"] == 0 and not out.get("run_1stage")
+        out, logs = _outcome(path.LOCAL.dispatch_record, args, kwargs)
+        res = resolver.resolve(p, path.SEGMENTS)
+    discards = [m for _, m in logs if "discarding" in m]
+    if discarded is None:
+        assert not discards
+    else:
+        assert len(discards) == 1 and discards[0].endswith(discarded)
+    if kernel is None:
+        assert out is None
+        assert res.declined.startswith("ranking ")
+        assert ": ck.gemm1: no default params for " in res.declined
+        return
+    stage1 = out["stage1"]
+    assert stage1["fn"] == "fused_moe.ck_moe_stage1"
+    assert stage1["kw"]["kernelName"] == kernel
+    assert stage1["kw"]["swiglu_limit"] == 7.0
+    assert stage1["kw"]["splitk"] <= 1 and out["ksplit"] <= 1
+    assert not out.get("run_1stage")
 
 
-def test_the_shipped_swiglu_limit_rows_run_as_legacy_runs_them():
+def test_the_shipped_swiglu_limit_rows_run_their_kernels_clamped():
     """Every row of the shipped swiglu_limit tables under its limit, in the tuned-key
-    variants and with a row count: v2 dispatches it as legacy does (the plan, the log
-    lines, or the error)."""
+    variants and with a row count: v2 dispatches it as legacy does (the plan and the
+    log lines), and hands CK stage 1 the clamp in its plan (legacy, at the call; the
+    FlyDSL whole graph takes it at the call in both)."""
     import pandas as pd
     from moe_dispatch import arch_sim, keys
     from moe_dispatch.differential import as_v2_record
@@ -3983,6 +4233,8 @@ def test_the_shipped_swiglu_limit_rows_run_as_legacy_runs_them():
                     )
                     path = owners[combo[4]].LOCAL
                     out, logs = _outcome(path.dispatch_record, args, kwargs)
+                    if out.get("stage1"):
+                        assert out["stage1"]["kw"].pop("swiglu_limit") == limit
                     assert (out, logs) == (as_v2_record(want), want_logs), key.label()
                     checked[gfx, str(combo[4]), "error" in out] += 1
 
@@ -4060,20 +4312,43 @@ def test_main_legacy_rows_against_legacy(monkeypatch):
         assert (v2, v2_logs) == (ref, logs)
 
 
-def test_prologue_normalizes_a_silu_limit_as_legacy():
+def test_activation_clamp_reads_the_limit_per_activation():
+    from aiter.ops.moe_limits import activation_clamp, caller_swiglu_limit
+
+    silu, swiglu = ActivationType.Silu, ActivationType.Swiglu
+    limits = (None, 0, 3, 7, math.inf)
+    assert [activation_clamp(silu, v) for v in limits] == [None, None, 3, 7, None]
+    assert [activation_clamp(swiglu, v) for v in limits] == [7, 7, 3, 7, None]
+    for activation in (silu, swiglu):
+        assert activation_clamp(activation, 3.0, g1u1=False) is None
+        for bad in (-1.0, math.nan):
+            with pytest.raises(ValueError, match="swiglu_limit must be non-negative"):
+                activation_clamp(activation, bad)
+        for clamp in (None, 3.0, 7.0):
+            again = activation_clamp(activation, caller_swiglu_limit(activation, clamp))
+            assert again == clamp
+    assert activation_clamp(ActivationType.Gelu, -1.0) is None
+
+
+def test_prologue_hands_the_kernels_the_calls_clamp():
     from aiter.moev2.execute import executor
     from aiter.moev2.policy import quant_remap
 
     call = _a4w4_op_call()
-    limit = executor.prologue({**call, "swiglu_limit": 7}, quant_remap)["swiglu_limit"]
-    assert limit == 7.0 and type(limit) is float
-    for limit in (None, 0, float("inf")):
-        c = executor.prologue({**call, "swiglu_limit": limit}, quant_remap)
-        assert c["swiglu_limit"] is limit
-    gelu = {**call, "activation": ActivationType.Gelu.value, "swiglu_limit": -1.0}
-    assert executor.prologue(gelu, quant_remap)["swiglu_limit"] == -1.0
-    with pytest.raises(ValueError, match="swiglu_limit must be non-negative"):
-        executor.prologue({**call, "swiglu_limit": -1.0}, quant_remap)
+
+    def limit(**kwargs):
+        return executor.prologue({**call, **kwargs}, quant_remap)["swiglu_limit"]
+
+    assert limit(swiglu_limit=7) == 7.0 and type(limit(swiglu_limit=7)) is float
+    for value in (None, 0, math.inf):
+        assert limit(swiglu_limit=value) is None
+    swiglu = ActivationType.Swiglu.value
+    for value, want in ((None, 7.0), (0, 7.0), (3, 3.0), (math.inf, math.inf)):
+        assert limit(activation=swiglu, swiglu_limit=value) == want
+    assert limit(activation=ActivationType.Gelu.value, swiglu_limit=-1.0) is None
+    for activation in (ActivationType.Silu, ActivationType.Swiglu):
+        with pytest.raises(ValueError, match="swiglu_limit must be non-negative"):
+            limit(activation=activation.value, swiglu_limit=-1.0)
 
 
 def test_prologue_with_a_shared_derive_is_the_calls_own():

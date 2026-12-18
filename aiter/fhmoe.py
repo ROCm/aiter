@@ -10,7 +10,8 @@ weights.
 FHMoE requires gfx950, SiLU, per-1x32 quantization, contiguous preshuffled
 weights/scales, all four shared tensors, and a dummy final routed row identified
 by ``shared_expert_id == E - 1``. Expert bias and expert-mask dispatch are not
-supported.
+supported. ``swiglu_limit`` reads as in ``fused_moe``: for SiLU, a positive finite
+value clamps and None, 0 and inf do not.
 
 MXFP8/FP8 rows in ``tuned_fhmoe.csv`` are selected from request geometry,
 dtypes, padding, and gate layout; model identity is not inferred.
