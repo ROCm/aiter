@@ -361,6 +361,86 @@ def _combined_routing_fused(
         )
 
 
+_combined_routing_decode_repr = make_kernel_repr(
+    "_combined_routing_decode",
+    ["BLOCK_TOKENS", "BLOCK_EXPERT_TILES", "BLOCK_MAP"],
+)
+
+
+@triton.jit(repr=_combined_routing_decode_repr)
+def _combined_routing_decode(
+    GatherIndx,
+    ScatterIndx,
+    GateScal,
+    ExptScal,
+    ExptIndx,
+    Bitmatrix,
+    stride_bm,
+    stride_bn,
+    n_tokens,
+    ExpertHist,
+    TokenStart,
+    TileStart,
+    MDTileInfo,
+    max_num_tiles,
+    BLOCK_TOKENS: tl.constexpr,
+    BLOCK_EXPERT_TILES: tl.constexpr,
+    BLOCK_MAP: tl.constexpr,
+):
+    """Sort top4 gates for 128 experts without cross-program dependencies."""
+    expert_id = tl.program_id(0)
+    tokens = tl.arange(0, BLOCK_TOKENS)
+    all_gates = tl.arange(0, BLOCK_TOKENS * 4)
+    all_experts = tl.load(ExptIndx + all_gates, mask=all_gates < n_tokens * 4, other=0)
+    hist = tl.histogram(all_experts.to(tl.int32), 128, mask=all_gates < n_tokens * 4)
+    experts = tl.arange(0, 128)
+    tiles = (hist + 15) // 16
+    token_start = tl.sum(tl.where(experts < expert_id, hist, 0), 0)
+    tile_start = tl.sum(tl.where(experts < expert_id, tiles, 0), 0)
+    n_rows = tl.sum(tl.where(experts == expert_id, hist, 0), 0)
+    n_tiles = (n_rows + 15) // 16
+    tl.store(ExpertHist + expert_id, n_rows)
+    tl.store(TokenStart + expert_id, token_start)
+    tl.store(TileStart + expert_id, tile_start)
+
+    block_ids = tl.arange(0, BLOCK_EXPERT_TILES)
+    tl.store(
+        MDTileInfo + tile_start + block_ids,
+        (block_ids << 16) | expert_id,
+        mask=block_ids < n_tiles,
+    )
+    if expert_id == 0:
+        total_tiles = tl.sum(tiles, 0)
+        tl.store(TokenStart + 128, n_tokens * 4)
+        tl.store(TileStart + 128, total_tiles)
+        map_ids = tl.arange(0, BLOCK_MAP)
+        tl.store(
+            MDTileInfo + map_ids,
+            -1,
+            mask=(map_ids >= total_tiles) & (map_ids < max_num_tiles),
+        )
+
+    if n_rows == 0:
+        return
+    expert_bits = tl.load(
+        Bitmatrix + (expert_id // 32) * stride_bn + tokens * stride_bm,
+        mask=tokens < n_tokens,
+        other=0,
+    )
+    belongs = ((expert_bits >> (expert_id % 32)) & 1) != 0
+    # Each token selects an expert once. Its four ids are sorted by expert.
+    middle = tl.load(ExptIndx + tokens * 4 + 2, mask=belongs, other=0)
+    slot_base = tl.where(middle <= expert_id, 2, 0)
+    first = tl.load(ExptIndx + tokens * 4 + slot_base, mask=belongs, other=0)
+    gate_ids = tokens * 4 + slot_base + (first != expert_id).to(tl.int32)
+    rank = tl.cumsum(belongs.to(tl.int32), 0) - 1
+    sorted_ids = token_start + rank
+    weights = tl.load(ExptScal + gate_ids, mask=belongs, other=0)
+    tl.store(GatherIndx + sorted_ids, gate_ids, mask=belongs)
+    tl.store(ScatterIndx + gate_ids, sorted_ids, mask=belongs)
+    tl.store(GateScal + sorted_ids, weights, mask=belongs)
+
+
 # -----------------------------------------------------------------------------
 # expert-parallel sort: routing over ALREADY-DISPATCHED rows
 #
