@@ -1049,7 +1049,9 @@ def pa_decode_bf16(
         ``arange(B) * row_stride`` for a block table); otherwise ``kv_indptr``
         must be None and the persistent kernels run on ``metadata`` (built
         here on the host when None: a sync).
-      * ``window_left``: -1 (full attention) or the window (head_major only).
+      * ``window_left``: -1 (full attention) or the window (head_major only):
+        the persistent kernels (with ``metadata``, or ``mtp=0``) take -1 or
+        2047, the sliding-window kernels (``mtp=7``, no ``metadata``) 0..2047.
       * ``gate``/``gate_eps``: head_major's fused epilogue
         ``out = bf16(o * rsqrt(mean(o^2) + gate_eps) * sigmoid(gate))`` per
         64-wide head row (``gate`` bf16 ``[B * q_len, Hkv * 8 * 64]`` with a
@@ -1081,10 +1083,16 @@ def pa_decode_bf16(
         ``kv_indptr=None``) and the launch settings (``fuse_mode``,
         ``timeout_us``, ``check``, ``records``, ``use_q8``, ``use_h2``,
         ``cluster``: change them with ``dataclasses.replace``). Requests past
-        the metadata's batch (CUDA-graph padding) get no work. A metadata built
+        the metadata's batch (CUDA-graph padding) get no work; padding
+        requests must have length 0. A length in [1, q_len) is invalid: the
+        host generator raises, the GPU generator drops that request (its rows
+        are not written, the others are computed; status 6 in
+        :func:`pa_decode_bf16_metadata_info`, and ``check=True`` /
+        ``AITER_PA_DECODE_BF16_CHECK=1`` raise). A metadata built
         with ``window_left >= 0`` is valid only for launches with that window.
-        No allocation and no sync with ``metadata`` and ``out`` given and
-        by-value scales (CUDA-graph safe).
+        With checks disabled, no allocation and no sync with ``metadata`` and
+        ``out`` given and by-value scales (CUDA-graph safe). Check mode also
+        validates the scheduled page-table entries before launching.
       * scales: ``query_scale``/``key_scale``/``value_scale`` as Python floats
         (graph-safe) or 1-element tensors (read on the host: a GPU tensor
         syncs); None = 1. ``softmax_scale`` by value. Logit = softmax_scale *
@@ -1250,14 +1258,14 @@ def pa_decode_bf16_asm(
 # pa_decode_bf16, kv_layout="head_major" (gfx1250): decode (mtp=0, q_len 1) and
 # speculative verify (mtp=7, q_len 8) on a page-256 KV cache with contiguous KV heads,
 # optionally fusing out = head_RMSNorm(o) * sigmoid(gate) into the output stores.
-# Kernels: csv rows with head_major 1, selected by knl_name.
+# Kernels: csv rows with head_major 1, selected by variant.
 #   * Full attention: persistent kernels (main / q8 / h2) on metadata that gives each
 #     workgroup a list of work items (one request, all KV heads, a range of 64-token
 #     chunks); split requests are merged in the same launch. Metadata is built on the
 #     GPU (graph-capturable, once per step) or on the host (reference; the only one
 #     for the Hkv 2 pair-aware schedule). Cluster launch of 16 workgroups unless the
 #     stream is CU-masked or AITER_PA_DECODE_BF16_CLUSTER=0.
-#   * Sliding-window verify (window_left >= 0, no metadata): swa_rs / swa_rv / swa_plain.
+#   * Sliding-window verify (window_left >= 0, no metadata): swa_plain / swa_rs / swa_rv / swa_q4.
 # Wait mode assumes every workgroup is resident; if other streams hold CUs a merger
 # gives up after `timeout_us` and the group's completion merges instead (counted in
 # the status words; check=True / AITER_PA_DECODE_BF16_CHECK=1 warns).
@@ -1276,19 +1284,26 @@ _PA_HM_COUNTER_BYTES = 64  # per reduce group (<= one per request)
 _PA_HM_TIMEOUT_US = 2000
 _PA_HM_STATUS_WORDS = 4  # timed-out mergers, 3 fallback-merge counters
 _PA_HM_MODES = {"last": 0, "wait": 1, "off": 2}
+_PA_HM_MODE_NAMES = {v: k for k, v in _PA_HM_MODES.items()}
+# check=None reads this once at import (the eager launch path does no per-call environment lookups)
+_PA_HM_CHECK_ENV = _os.environ.get("AITER_PA_DECODE_BF16_CHECK", "0") not in ("", "0")
+# window_left of the persistent kernels and their metadata (full attention or the model's 2048-token window)
+_PA_HM_PERSISTENT_WINDOWS = (-1, 2047)
+# GPU metadata info words (pa_decode_bf16_ps_meta.h): status values and the dropped-request words
+_PA_HM_META_STATUS = {
+    0: "ok",
+    1: "bad lengths or arguments (empty schedule)",
+    2: "no feasible cap (empty schedule)",
+    3: "internal search miss (empty schedule)",
+    4: "work-item capacity exceeded (empty schedule)",
+    5: "request too long (empty schedule)",
+    6: "requests dropped (length in [1, q_len) or more pages than row_stride; their rows are "
+    "not written, the other requests are computed)",
+}
+_PA_HM_INFO_DROPPED = 18  # dropped requests; [19]: the first dropped request (-1: none)
 # KV cache [pages, 2, kv_heads, 16384]: one KV head's K (or V) block of a page
 _PA_HM_PAGE = 256
 _PA_HM_HEAD_BYTES = _PA_HM_PAGE * 64
-# Sliding-window objects plain / row split / row split 256 VGPRs (pa_decode_bf16_hm_swa_asm's codes
-# 0 / 1 / 2) by csv knl_name (kernelName of pa_decode_bf16_asm, pa_decode_bf16_swa_kernel).
-_PA_HM_SWA_KERNELS = tuple(
-    f"_ZN5aiter{len(stem)}{stem}E"
-    for stem in (
-        "pa_fp8_pertensorFp8_gqa8_blk256_hm_1tg_8w_qlen8_msk1_swa",
-        "pa_fp8_pertensorFp8_gqa8_blk256_hm_2tg_8w_qlen8_msk1_swa",
-        "pa_fp8_pertensorFp8_gqa8_blk256_hm_2tg_8w_qlen8_msk1_swa_v256",
-    )
-)
 _PA_HM_Q8_SLOTS = 6  # q8 ring slots (the validated value)
 _PA_HM_RECORD_DWORDS = 16  # q8 first-item record per grid worker (kernarg 0x78)
 _PA_HM_INFO_WORDS = 32  # info words at the end of the metadata buffer
@@ -1410,6 +1425,14 @@ def _pa_decode_bf16_hm_swa_asm(
 ) -> int: ...
 
 
+@compile_ops(
+    "module_pa_decode_bf16_asm",
+    fc_name="pa_decode_bf16_hm_swa_object",
+    ffi_type="ctypes",
+)
+def _pa_decode_bf16_hm_swa_object(batch: int, kv_heads: int, num_cu: int) -> int: ...
+
+
 def pa_decode_bf16_counters(
     device: torch.device | int | None = None, batch: int = 1, reset: bool = False
 ) -> torch.Tensor:
@@ -1468,7 +1491,7 @@ class PaDecodeBf16Metadata:
         in block-table mode), info [32] (status, split rows, items, groups, ...);
         counters (shared, zero between launches), split_o fp16 [rows, kv_heads * 8, 64],
         split_lse fp32 [rows, kv_heads * 8].
-    window_left: -1: items cover whole contexts (valid for any launch window); >= 0: only the
+    window_left: -1: items cover whole contexts (valid for any launch window); 2047: only the
         visible pages (valid only for launches with that window).
     Schedule: num_workers (auto_workers: re-picked by host updates, <= max_workers), pipe (-1:
         pipelined verify loop when the grid is <= CUs), ring_slots, use_q8, use_h2 (stall_pages:
@@ -1479,8 +1502,11 @@ class PaDecodeBf16Metadata:
             to "last" when the workers cannot all be resident), "last", or "off" (timing only).
         timeout_us: wait-mode poll limit per merger (default 2000); after it the group's completion
             merges the whole group (correct, slower; counted in `status`).
-        check: None = env AITER_PA_DECODE_BF16_CHECK; True: sync after the launch, warn about
-            timed-out mergers and non-zero counters (then zeroed); not CUDA-graph safe.
+        check: None = env AITER_PA_DECODE_BF16_CHECK (read at import); True: check table bounds and
+            physical page IDs for the scheduled chunks before launching, sync after the launch,
+            raise if the GPU generator's last update dropped requests or wrote an empty schedule
+            (info[0] != 0, see pa_decode_bf16_metadata_info), warn about timed-out mergers and
+            non-zero counters (then zeroed); not CUDA-graph safe.
     status: int32 [4] status words of this metadata's launches (see pa_decode_bf16_status).
     last_launch: {"mode", "q8", "h2", "cluster", "epilogue"} of the latest launch.
     """
@@ -1749,7 +1775,11 @@ def get_pa_decode_bf16_metadata(
 
     context_lens: [batch] KV lengths incl. the q_len new tokens (>= q_len): a list, a CPU int tensor
                   or a GPU tensor. None (GPU generator only): no lengths yet (an empty schedule;
-                  max_batch required), the schedule of long contexts.
+                  max_batch required), the schedule of long contexts. CUDA-graph padding requests
+                  must have length 0 (GPU generator: the first length <= 0 ends the batch). A length
+                  in [1, q_len) is invalid: the host generator raises; the GPU generator drops that
+                  request (no work, its output rows are not written; status 6, see
+                  pa_decode_bf16_metadata_info) and computes the others.
     q_len       : 1 (decode, mtp=0) or 8 (speculative verify, mtp=7).
     kv_heads    : 2 or 4 (KV heads of the layer, K.shape[1]).
     generator   : "gpu" (default when it applies): the tables are computed on the device by a
@@ -1764,11 +1794,12 @@ def get_pa_decode_bf16_metadata(
                   buffer + one async copy per update; a GPU context_lens is copied to the host: a
                   sync), every schedule. Both write the same tables bit for bit where both apply.
     window_left : -1 (default): items cover whole contexts (the metadata is valid for launches with
-                  any window). >= 0: items cover only the pages the query rows can see (from the first
-                  page of row 0's window); the default schedule counts those pages, and the metadata is
-                  valid only for launches with the same window_left (the launch checks it).
+                  any window). 2047 (the only window of the persistent kernels): items cover only the
+                  pages the query rows can see (from the first page of row 0's window); the default
+                  schedule counts those pages, and the metadata is valid only for launches with the
+                  same window_left (the launch checks it). Other values raise.
                   Sliding-window verify layers run without metadata (pa_decode_bf16 with
-                  window_left >= 0 and metadata=None).
+                  window_left in [0, 2047] and metadata=None).
     num_workers / pipe / ring_slots / item_pages: None = pa_decode_bf16_schedule defaults.
                   item_pages <= 0 gives aiter's get_pa_metadata_v1 split points (num_heads_k=1,
                   num_heads_per_head_k=8, kv_granularity=block_size=64) on the 64-token chunks.
@@ -1800,7 +1831,8 @@ def get_pa_decode_bf16_metadata(
                   launches take kv_indices = a [max_batch, row_stride] page-256 block table (flattened);
                   0 = kv_indices holds request b's pages at kv_indptr[b] / 4 = the cumsum of
                   ceil(len / 256). 4 max_batch row_stride must fit in int32; a request with more
-                  than row_stride pages makes the update write an empty schedule (status 1).
+                  than row_stride pages is dropped by the update (no work, rows not written,
+                  status 6).
     num_requests: GPU generator: optional device int32 [1] bounding the batch (CUDA-graph padding);
                   without it the first length <= 0 ends the batch.
     """
@@ -1810,8 +1842,11 @@ def get_pa_decode_bf16_metadata(
     if kv_heads not in (2, 4):
         raise ValueError(f"{fn}: kv_heads must be 2 or 4, got {kv_heads}")
     window_left = int(window_left)
-    if window_left < -1:
-        raise ValueError(f"{fn}: window_left must be >= -1, got {window_left}")
+    if window_left not in _PA_HM_PERSISTENT_WINDOWS:
+        raise ValueError(
+            f"{fn}: window_left must be -1 or 2047 (the persistent kernels' windows), got "
+            f"{window_left}; other windows run on the sliding-window kernels without metadata"
+        )
     if generator not in (None, "gpu", "host"):
         raise ValueError(f"{fn}: generator must be 'gpu' or 'host', got {generator}")
     if device is None:
@@ -2022,10 +2057,13 @@ def update_pa_decode_bf16_metadata_(
     (replay on the stream that ran the update, or order the streams; requests past the new batch get
     no work).
       GPU generator: context_lens = device int32 [<= max_batch] (the PA launches' context_lens
-        buffer; the first length <= 0 ends the batch, num_requests (device int32 [1]) bounds it too).
-        One kernel on the current stream, no host work and no sync: call it once per step before
-        the step's PA launches, or capture it in the step's graph. Lengths < q_len give an empty
-        schedule (info[0] != 0, pa_decode_bf16_metadata_info).
+        buffer; the first length <= 0 ends the batch, so CUDA-graph padding requests must have
+        length 0; num_requests (device int32 [1]) bounds it too). One kernel on the current stream,
+        no host work and no sync: call it once per step before the step's PA launches, or capture it
+        in the step's graph. A request with a length in [1, q_len) (or more pages than row_stride) is
+        dropped: no work, its output rows are not written, the other requests are computed; status 6
+        (pa_decode_bf16_metadata_info; check=True raises). Bad arguments / capacity give an empty
+        schedule (status 1 / 4, no row written).
       Host generator: context_lens = [batch <= max_batch], a list or a CPU int tensor (no device
         sync; a GPU tensor is copied: a sync). With the default schedule (num_workers None at build
         time) the worker count is re-picked for the new lengths (<= max_workers, the rest of the grid
@@ -2064,14 +2102,20 @@ def update_pa_decode_bf16_metadata_(
 
 
 def pa_decode_bf16_metadata_info(metadata: PaDecodeBf16Metadata) -> dict:
-    """The device info words of the last update (syncs the current stream): status (0 ok; the GPU
-    generator writes an empty schedule and 1 = bad lengths / arguments, 4 = capacity), split_rows,
-    items, groups, max_items (largest items per worker), balanced (the cost-aware fill was chosen).
+    """The device info words of the last update (syncs the current stream): status (0 ok; GPU
+    generator: 6 = requests dropped (length in [1, q_len) or more pages than row_stride: no work,
+    their rows are not written; the others are scheduled), 1 = bad lengths / arguments, 4 = capacity
+    (2 / 3 / 5 internal): an empty schedule, no row written), dropped (requests dropped),
+    first_dropped (the first dropped request, -1: none), split_rows, items, groups, max_items
+    (largest items per worker), balanced (the cost-aware fill was chosen). The host generator
+    raises instead of dropping (status 0, dropped 0).
     """
     torch.cuda.current_stream().synchronize()
-    w = metadata.info[:6].tolist()
+    w = metadata.info.tolist()
     return {
         "status": w[0],
+        "dropped": w[_PA_HM_INFO_DROPPED],
+        "first_dropped": w[_PA_HM_INFO_DROPPED + 1] if w[_PA_HM_INFO_DROPPED] else -1,
         "split_rows": w[1],
         "items": w[2],
         "groups": w[3],
@@ -2315,6 +2359,8 @@ def _pa_hm_scale(fn: str, name: str, x) -> float:
     a Python number or a 1-element tensor (read on the host)."""
     if x is None:
         return 0.0
+    if type(x) is float and 0.0 < x < math.inf:  # the by-value fast path
+        return x
     if isinstance(x, torch.Tensor):
         if x.numel() != 1:
             raise ValueError(f"{fn}: {name} must be a float or a 1-element tensor")
@@ -2362,28 +2408,67 @@ def _pa_decode_bf16_head_major_layout(
     return False
 
 
+@_functools.cache
+def _pa_hm_swa_kernels() -> tuple[str, ...]:
+    """Names for explicit pins and queries, in C++ object-code order, not CSV row order."""
+    from ..jit.core import AITER_ASM_DIR
+    from .asm.asm_utils import load_asm_cfg_csv
+
+    path = _os.path.join(
+        AITER_ASM_DIR, "gfx1250", "pa_decode_bf16", "pa_decode_bf16.csv"
+    )
+    rows = load_asm_cfg_csv(
+        path, frozenset({"qdtype", "kvdtype", "variant", "knl_name", "co_name"})
+    )
+    names = []
+    for variant in ("swa_plain", "swa_rs", "swa_rv", "swa_q4"):
+        matches = [
+            row["knl_name"]
+            for row in rows
+            if row["head_major"] == 1 and row["variant"] == variant
+        ]
+        if len(matches) != 1 or not matches[0] or matches[0] in names:
+            raise RuntimeError(f"{path}: expected a unique kernel for {variant}")
+        names.append(matches[0])
+    return tuple(names)
+
+
 def _pa_hm_swa_object(fn: str, kernel_name: str) -> int:
-    if kernel_name not in _PA_HM_SWA_KERNELS:
+    kernels = _pa_hm_swa_kernels()
+    if kernel_name not in kernels:
         raise ValueError(
-            f"{fn}: kernelName must be a sliding-window kernel {_PA_HM_SWA_KERNELS}, got {kernel_name!r}"
+            f"{fn}: kernelName must be a sliding-window kernel {kernels}, got {kernel_name!r}"
         )
-    return _PA_HM_SWA_KERNELS.index(kernel_name)
+    return kernels.index(kernel_name)
 
 
 def pa_decode_bf16_swa_kernel(
-    batch: int, kv_heads: int = 4, num_cu: int | None = None
+    batch: int,
+    kv_heads: int = 4,
+    num_cu: int | None = None,
+    device: torch.device | int | None = None,
 ) -> str:
     """knl_name of the sliding-window kernel pa_decode_bf16 (kv_layout="head_major",
     window_left >= 0, mtp=7, no metadata) runs for `batch` requests (N = batch * kv_heads, CUs):
-    the row-split kernel (..._2tg_8w_qlen8_msk1_swa: two workgroups per request and KV head, one
-    per CU) while 2 N <= CUs, the row-split 256-VGPR kernel (..._swa_v256: two workgroups per CU)
-    while 8 N <= 5 CUs, else the plain kernel (..._1tg_8w_qlen8_msk1_swa: one workgroup per request
-    and KV head). Hkv 4 on 256 CUs: B <= 32 row split, 33..40 v256, >= 41 plain. Every kernel gives
-    the same output bitwise; pass the name as pa_decode_bf16_asm(..., kernelName=...) to pin one.
+    the four-way row-split kernel (..._4tg_8w_qlen8_msk1_swa: four workgroups per request and KV
+    head, two query rows each, one per CU) while 4 N <= CUs, the row-split kernel
+    (..._2tg_8w_qlen8_msk1_swa: two workgroups, one per CU) while 2 N <= CUs, the row-split 256-VGPR
+    kernel (..._swa_v256: two workgroups per CU) while N < CUs, else the plain kernel
+    (..._1tg_8w_qlen8_msk1_swa: one workgroup per request and KV head). Hkv 4 on 256 CUs: B <= 16
+    q4, 17..32 row split, 33..63 v256, >= 64 plain. CUs: num_cu, else
+    those of `device` (None: the current device; the launch uses the query's device). The rule is
+    the launch's own (pa_decode_bf16_hm_swa_object). Every kernel gives the same output bitwise;
+    pass the name as pa_decode_bf16_asm(..., kernelName=...) to pin one.
     """
-    cus = num_cu or _pa_hm_cus(torch.device("cuda", torch.cuda.current_device()))
-    n = batch * kv_heads
-    return _PA_HM_SWA_KERNELS[1 if 2 * n <= cus else 2 if 8 * n <= 5 * cus else 0]
+    if num_cu is None:
+        if device is None or isinstance(device, int):
+            device = torch.device(
+                "cuda", torch.cuda.current_device() if device is None else device
+            )
+        num_cu = _pa_hm_cus(torch.device(device))
+    return _pa_hm_swa_kernels()[
+        _pa_decode_bf16_hm_swa_object(int(batch), int(kv_heads), int(num_cu))
+    ]
 
 
 def _pa_decode_bf16_head_major(
@@ -2393,7 +2478,6 @@ def _pa_decode_bf16_head_major(
 ) -> torch.Tensor:  # fmt: skip
     """pa_decode_bf16 with kv_layout="head_major" (see :func:`pa_decode_bf16`)."""
     fn = "pa_decode_bf16(kv_layout='head_major')"
-    require_gfx1250_asm("pa_decode_bf16_asm")
     if gqa != _PA_HM_GQA:
         raise ValueError(f"{fn}: gqa must be 8, got {gqa}")
     if any(
@@ -2441,6 +2525,10 @@ def _pa_decode_bf16_head_major(
     ]
     if metadata is None and window_left >= 0 and q_len == 8:
         # sliding-window verify: no metadata, the window from context_lens in the kernel
+        if window_left > 2047:
+            raise ValueError(
+                f"{fn}: the sliding-window kernels take window_left in [0, 2047], got {window_left}"
+            )
         if kv_indptr is None:
             raise ValueError(
                 f"{fn}: the sliding-window kernels need kv_indptr (in 256-token pages)"
@@ -2448,6 +2536,7 @@ def _pa_decode_bf16_head_major(
         if sink is not None:
             raise ValueError(f"{fn}: the sliding-window kernels take no sink")
         code = -1 if kernelName is None else _pa_hm_swa_object(fn, kernelName)
+        require_gfx1250_asm("pa_decode_bf16_asm")
         _pa_decode_bf16_hm_swa_asm(
             query, K, V, context_lens, kv_indptr, kv_indices, output, gate, q_len, kv_heads,
             window_left, code, *scales, eps,
@@ -2462,6 +2551,11 @@ def _pa_decode_bf16_head_major(
         raise ValueError(
             f"{fn}: kv_indptr must be None for the persistent kernels (the metadata holds the "
             "request starts in 64-token chunks)"
+        )
+    if window_left not in _PA_HM_PERSISTENT_WINDOWS:
+        raise ValueError(
+            f"{fn}: the persistent kernels take window_left -1 or 2047, got {window_left} "
+            "(other windows: the sliding-window kernels, mtp=7 without metadata)"
         )
     if metadata is None:  # tests / debugging: host metadata for this call (a sync)
         with torch.cuda.device(Q.device):
@@ -2492,8 +2586,11 @@ def _pa_decode_bf16_head_major(
         raise ValueError(f"{fn}: wait mode needs a merger in every group")
     check = metadata.check
     if check is None:
-        check = _os.environ.get("AITER_PA_DECODE_BF16_CHECK", "0") not in ("", "0")
+        check = _PA_HM_CHECK_ENV
+    if check:
+        _pa_hm_check_pages(metadata, kv_indices, K.size(0))
     before = metadata.status.tolist() if check and metadata.status is not None else None
+    require_gfx1250_asm("pa_decode_bf16_asm")
     code = _pa_decode_bf16_hm_asm(
         query,
         K,
@@ -2529,9 +2626,8 @@ def _pa_decode_bf16_head_major(
         *scales,
         eps,
     )
-    names = {v: k for k, v in _PA_HM_MODES.items()}
     metadata.last_launch = {
-        "mode": names[code & 3],
+        "mode": _PA_HM_MODE_NAMES[code & 3],
         "q8": bool(code & 4),
         "h2": bool(code & 8),
         "cluster": (code >> 8) & 31,
@@ -2569,7 +2665,42 @@ def pa_decode_bf16_status(metadata: PaDecodeBf16Metadata, reset: bool = False) -
     }
 
 
+def _pa_hm_check_pages(
+    metadata: PaDecodeBf16Metadata, kv_indices: torch.Tensor, num_pages: int
+) -> None:
+    """Check the scheduled chunk ranges, not unused block-table slots or padding."""
+    items = int(metadata.work_indptr[-1].item())
+    if not items:
+        return
+    chunks = _PA_HM_PAGE // _PA_HM_CHUNK
+    table = kv_indices.view(-1).cpu().numpy()
+    for start, stop in metadata.work_info[:items, 4:6].tolist():
+        if not 0 <= start < stop <= table.size * chunks:
+            raise ValueError(
+                f"pa_decode_bf16: scheduled chunks [{start}, {stop}) outside "
+                f"kv_indices ({table.size} pages)"
+            )
+        first = start // chunks
+        ids = table[first : (stop + chunks - 1) // chunks]
+        bad = _np.flatnonzero((ids < 0) | (ids >= num_pages))
+        if bad.size:
+            i = first + bad[0]
+            raise ValueError(
+                f"pa_decode_bf16: kv_indices[{i}] = {table[i]} outside KV cache [0, {num_pages})"
+            )
+
+
 def _pa_hm_check(metadata: PaDecodeBf16Metadata, before) -> None:
+    if metadata.generator == "gpu":
+        info = pa_decode_bf16_metadata_info(metadata)
+        if info["status"]:
+            what = _PA_HM_META_STATUS.get(info["status"], "unknown status")
+            raise RuntimeError(
+                f"pa_decode_bf16: the GPU metadata of this launch has status {info['status']}: "
+                f"{what}; {info['dropped']} request(s) dropped (first: {info['first_dropped']}). "
+                "CUDA-graph padding requests need length 0, every other length must be >= q_len "
+                "(and fit in row_stride pages)"
+            )
     st = pa_decode_bf16_status(metadata)
     timed_out = st["timed_out_mergers"] - (before[0] if before else 0)
     merges = [
