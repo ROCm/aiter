@@ -664,7 +664,10 @@ class PaDecodeKVLoader:
         )
         addr = base + fx.Int64(fx.Uint32(lane_bytes)) + fx.Int64(imm_bytes)
         w = fx.generic_load(
-            fx.Pointer(fx.inttoptr(ptr_ty, addr)), dtype=fx.Int32, count=4
+            fx.Pointer(fx.inttoptr(ptr_ty, addr)),
+            dtype=fx.Int32,
+            count=4,
+            nontemporal=self.traits.WIDE_KV_NT,
         ).bitcast(fx.Int64)
         return [w[0], w[1]]
 

@@ -1044,6 +1044,7 @@ class PaDecodeTraits:
     BUFFER_KV: bool
     WIDE_KV_PAGE_BASE: bool
     WIDE_KV_ILP_SCHED: bool
+    WIDE_KV_NT: bool
     PAGE16_VPIPE: bool
     PAGE16_PAGES_FIRST: bool
     PAGE16_EARLY_K: bool
@@ -1313,6 +1314,11 @@ class PaDecodeTraits:
         WIDE_KV_ILP_SCHED = (
             WIDE_KV_PAGE_BASE and query_length > 1 and head_dim in (512, 1024)
         )
+        # With one query split, a page-base tile is the only reader of its
+        # K/V lines, and a >= 2 GiB cache cannot stay in the caches between
+        # calls: load K and V nontemporally. Query-split tiles keep cached
+        # loads, as their sibling CTAs re-read the same lines from L2.
+        WIDE_KV_NT = WIDE_KV_PAGE_BASE and query_splits == 1
         # gfx950 FP8 single-M-tile page-128 decode reads every V byte once:
         # stream V nontemporally. K stays cached: streaming it too slowed the
         # short single-tile tasks, and on page 16 streaming fights the V pipe.
@@ -1736,6 +1742,7 @@ class PaDecodeTraits:
             BUFFER_KV=BUFFER_KV,
             WIDE_KV_PAGE_BASE=WIDE_KV_PAGE_BASE,
             WIDE_KV_ILP_SCHED=WIDE_KV_ILP_SCHED,
+            WIDE_KV_NT=WIDE_KV_NT,
             PAGE16_VPIPE=PAGE16_VPIPE,
             PAGE16_PAGES_FIRST=PAGE16_PAGES_FIRST,
             PAGE16_EARLY_K=PAGE16_EARLY_K,
