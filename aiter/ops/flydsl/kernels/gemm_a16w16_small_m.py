@@ -83,6 +83,7 @@ def smbm_turns(n: int, n_waves: int, block_n: int, num_cus: int) -> int:
 # definition of the small-M space, which the tuning catalog (gemm_a16w16_policy.py) walks.
 SMALL_M_FIELDS = {
     SMALL_M_WAVE_POLICY: {
+        "block_m": tuple(range(1, SMALL_M_MAX_M + 1)),
         "m_waves": (1,),
         "n_waves": (1,),
         "k_waves": (1,),
@@ -102,8 +103,12 @@ SMALL_M_FIELDS = {
         "block_k": (4, 8),
         "k_waves": (1, 2),
         "waves_per_eu": (0, 2),
+        "a_lds": (False, True),
+        "persistent_n": (False, True),
     },
 }
+# The fields above that are flags; every other one is an integer.
+SMALL_M_FLAGS = ("a_lds", "persistent_n")
 SMALL_M_STAGES = {
     (SMALL_M_WAVE_POLICY, "gfx950"): (0, 2),
     (SMALL_M_WAVE_POLICY, "gfx942"): (0,),
@@ -128,8 +133,12 @@ def small_m_name_error(config: dict, arch: str) -> str | None:
         "stages": SMALL_M_STAGES[policy, arch],
     }
     for field, values in allowed.items():
-        if config.get(field, False) not in values:
-            return f"{policy} {field}={config.get(field)!r} is not one of {values}"
+        if field not in config:
+            return f"{policy} config has no {field}"
+        value = config[field]
+        # bool is an int in Python (True == 1): a flag must be a bool and a size must not be one
+        if isinstance(value, bool) != (field in SMALL_M_FLAGS) or value not in values:
+            return f"{policy} {field}={value!r} is not one of {values}"
     if config.get("persistent_n") and not config.get("a_lds"):
         return "a persistent smbm reuses A over N, so it stages A in LDS"
     return None

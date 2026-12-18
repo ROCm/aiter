@@ -528,6 +528,33 @@ def check_small_m_shipped_rows():
     aiter.logger.info("small-M: %d shipped rows parse and are dispatched", len(rows))
 
 
+def check_small_m_config_validation():
+    """Malformed small-M configs get a reason, not an exception or a pass: smw block_m 0 (it divides M), a missing
+    field (not read as a valid zero), and a bool where a size goes or an int where a flag goes.
+    """
+    from aiter.ops.flydsl.kernels.gemm_a16w16_small_m import (
+        small_m_config_error,
+        small_m_name_error,
+    )
+
+    arch = get_gfx_runtime()
+    for m, n, k, name in _small_m_cases():
+        config = get_flydsl_hgemm_kernel_params(name)
+        assert small_m_config_error(m, n, k, arch, config) is None, name
+        bad = {"block_m": 0, "block_n": True}
+        if config["policy"] == "smbm":
+            bad["a_lds"] = int(config["a_lds"])
+        for field, value in bad.items():
+            error = small_m_config_error(m, n, k, arch, {**config, field: value})
+            assert error is not None, f"{name}: {field}={value!r} must be rejected"
+        for field in ("stages", "group_m", "waves_per_eu", "block_m"):
+            missing = {key: v for key, v in config.items() if key != field}
+            assert small_m_name_error(missing, arch) is not None, f"{name}: no {field}"
+    aiter.logger.info(
+        "small-M configs: zero block_m, missing fields and bool/int mix-ups rejected"
+    )
+
+
 def check_small_m_rejects():
     """The small-M wrapper raises, rather than writing out of bounds, on an output that overlaps an input and on a
     tile that does not divide the shape."""
@@ -2203,6 +2230,7 @@ def _run_small_m_checks(all_rows=False):
             [test_hgemm_small_m(*row) for row in _small_m_rows()],
         )
     check_small_m_shipped_rows()
+    check_small_m_config_validation()
     check_small_m_rejects()
     check_small_m_large_b()
     check_small_m_exact_m()
