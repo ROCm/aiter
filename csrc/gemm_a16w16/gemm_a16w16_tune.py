@@ -977,12 +977,13 @@ class GemmA16W16Tuner(GemmCommonTuner):
     # hipblaslt (delegates to gradlib)
     # -------------------------------------------------------------------
 
-    def _run_hipblaslt(self, ds, args):
+    def _run_hipblaslt(self, ds, args, run_kwargs):
         """Run hipblaslt tuning for a single shape via gradlib's Gemm class.
 
         Gradlib's Gemm uses the same info format:
             (shape_8tuple, solidx, splitK, kernelName, libtype, bpreshuffle)
         We just prepend (gfx, cu_num) to the shape tuple to match self.keys.
+        The accurate pass uses the same run_kwargs as the other libtypes.
         """
         if HipblasltGemm is None:
             logger.warning(
@@ -1006,7 +1007,8 @@ class GemmA16W16Tuner(GemmCommonTuner):
             mp=args.mp,
             err_ratio=args.errRatio,
             profile_file=args.profile_file,
-            num_warmup=10,
+            num_warmup=run_kwargs["num_warmup"],
+            num_iters=run_kwargs["num_iters"],
             timeout=args.timeout,
             verbose=args.verbose,
             rtol=rtol,
@@ -1107,7 +1109,7 @@ class GemmA16W16Tuner(GemmCommonTuner):
             tasks_data.append((shape_kernel_nums, ()))
 
             if with_hipblaslt and ("all" in libtype or "hipblaslt" in libtype):
-                hipblaslt_rets.extend(self._run_hipblaslt(ds, args))
+                hipblaslt_rets.extend(self._run_hipblaslt(ds, args, run_kwargs))
 
         if (
             opus_kids

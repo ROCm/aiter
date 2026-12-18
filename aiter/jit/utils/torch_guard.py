@@ -92,6 +92,7 @@ MANUAL_SCHEMA_OPS = [
     "fmha_v3_varlen_fwd",
     "mha_batch_prefill",
     "_hipb_findallsols",
+    "_hipb_heuristic_sol",
     "_rocb_findallsols",
     "_ActivationType",
     "_QuantType",
