@@ -16,7 +16,7 @@ tuned CSVs stay the kernels' own tables.
 
 The instance has one watchdog and one cross-rank state: the small segment, which every
 engine has (bucket 1 is below the switch), reports `health()` (legacy's
-`poll_errors()`, a sync, with `check_errors`' reasons) and runs `reset()` (legacy's
+`poll_errors()`, a sync, with a reason per flagged kernel) and runs `reset()` (legacy's
 `reset()`, collective) for both kernels; the big-M segment has neither. Neither frees the instance (`release`,
 `abort`): the caller's `close()` does.
 
@@ -161,8 +161,11 @@ class MegaMoeTPSmall(_MegaMoeTPSegment):
         return eng(x, topk_weights, topk_ids, out, tail=tail, bf16=bf16)
 
     def health(self) -> str | None:
-        """Legacy's `poll_errors()` (a sync) of the small engines and the big-M kernel;
-        each flagged kernel's reason is the one `check_errors()` raises with."""
+        """Legacy's `poll_errors()` (a sync) of the small engines and the big-M kernel,
+        one reason per kernel whose error word is set. The reasons are not the texts
+        `check_errors()` raises with: a small engine's reason names the code in its
+        word, which may be another rank's (a timeout stores its code into every rank's
+        word), where `check_errors()` names this rank's own timeouts."""
         mtp = self.mtp
         reasons = []
         if mtp._bigm is not None and mtp._bigm.poll_errors():

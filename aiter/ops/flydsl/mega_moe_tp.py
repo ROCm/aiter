@@ -112,6 +112,7 @@ all-reduce only (ar, from 64 tokens; fewer tokens all-reduce in one shot, bf16).
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 
 import torch
@@ -763,6 +764,16 @@ class MegaMoeTP:
         msgs += [m for m in (eng.error_message() for eng in self._engines()) if m]
         if msgs:
             raise RuntimeError("\n".join(msgs))
+
+    def clear_errors(self) -> None:
+        """Deprecated: warns and clears nothing. Only reset() (collective) clears the
+        error words."""
+        warnings.warn(
+            "MegaMoeTP.clear_errors() is deprecated and clears nothing; only reset() "
+            "(collective) clears the error words",
+            DeprecationWarning,
+            stacklevel=2,
+        )
 
     def reset(self) -> None:
         """Collective: restart the cross-rank state and clear the error words (after a
