@@ -20,6 +20,16 @@ from typing import Any, Optional
 from packaging.version import Version, parse
 
 this_dir = os.path.dirname(os.path.abspath(__file__))
+if __package__:
+    # The op modules import aiter.jit.utils.torch_guard and the imports below
+    # (chip_info's too) the top-level torch_guard: make both names one module,
+    # so its state (the switches, aiter_lib) exists once. That holds only when
+    # this file is aiter.jit.core: imported as jit.core with aiter/ on sys.path
+    # (setup.py and a few tools), the alias is jit.utils.torch_guard and the op
+    # modules still load their own copy (see aiter/aot/flydsl/dry_run.py).
+    from .utils import torch_guard as _torch_guard
+
+    sys.modules.setdefault("torch_guard", _torch_guard)
 sys.path.insert(0, f"{this_dir}/utils/")
 from build_targets import base_gfx_arch
 from chip_info import _detect_native, get_gfx, get_gfx_list, get_gfx_runtime
@@ -324,15 +334,17 @@ def _runtime_power_selection() -> bool:
 
 
 def model_config_files(tuned_file_name: str) -> list[str]:
-    """Per-model tuned CSVs merged with the default one when no env var is set."""
+    """Per-model tuned CSVs merged with the default one when no env var is set, in
+    name order: readers keep the first of a repeated key, and the merged columns
+    follow the files' order, so the filesystem's order must not decide them."""
     from pathlib import Path
 
     model_config_dir = Path(f"{AITER_ROOT_DIR}/aiter/configs/model_configs/")
-    return [
+    return sorted(
         str(p)
         for p in model_config_dir.glob(f"*{tuned_file_name}*.csv")
         if (p.is_file() and "untuned" not in p.name)
-    ]
+    )
 
 
 class AITER_CONFIG:
@@ -2441,6 +2453,7 @@ def compile_ops(
     ffi_type: str = "pybind",
     develop: bool = False,
     mutates_args: list[str] | str = "unknown",
+    direct_eager: bool = False,
 ):
     def decorator(func):
         loadName = fc_name if fc_name is not None else func.__name__
@@ -2453,7 +2466,10 @@ def compile_ops(
                 return ctypes_caller(*args, **kwargs)
 
             @torch_compile_guard(
-                device="cuda", calling_func_=func, mutates_args=mutates_args
+                device="cuda",
+                calling_func_=func,
+                mutates_args=mutates_args,
+                direct_eager=direct_eager,
             )
             def ctypes_custom_wrapper(*args, **kwargs):
                 return ctypes_wrapper(*args, **kwargs)
@@ -2474,112 +2490,114 @@ def compile_ops(
                     and not AITER_REBUILD
                     and AITER_LOG_MORE != 2
                     and __mds.get(_md_name) is bound[0]
+                    and (not develop or __mds.get("module_aiter_core") is bound[2])
                 ):
                     if not develop:
                         return bound[1](*args, **kwargs)
-                    if __mds.get("module_aiter_core") is bound[2]:
+                    (
+                        _mod,
+                        op,
+                        _core,
+                        set_stream,
+                        convert,
+                        tensor_cls,
+                        raw_stream,
+                        current_device,
+                    ) = bound
+                    args = [
                         (
-                            _mod,
-                            op,
-                            _core,
-                            set_stream,
-                            convert,
-                            tensor_cls,
-                            raw_stream,
-                            current_device,
-                        ) = bound
-                        args = [
-                            (
-                                convert(a)
-                                if type(a) is tensor_cls or isinstance(a, tensor_cls)
-                                else (
-                                    _develop_arg(a, convert, tensor_cls)
-                                    if isinstance(a, (list, tuple))
-                                    else a
-                                )
+                            convert(a)
+                            if type(a) is tensor_cls or isinstance(a, tensor_cls)
+                            else (
+                                _develop_arg(a, convert, tensor_cls)
+                                if isinstance(a, (list, tuple))
+                                else a
                             )
-                            for a in args
-                        ]
-                        if kwargs:
-                            kwargs = {
-                                k: _develop_arg(v, convert, tensor_cls)
-                                for k, v in kwargs.items()
-                            }
-                        set_stream(raw_stream(current_device()))
-                        return op(*args, **kwargs)
-
-                if custom_build_args is None:
-                    custom_build_args = {}
-                md_name = _md_name
-                try:
-                    module = None
-                    if gen_func is not None:
-                        custom_build_args.update(gen_func(*args, **kwargs))
-                    elif AITER_REBUILD and md_name not in rebuilded_list:
-                        rebuilded_list.append(md_name)
-                        raise ModuleNotFoundError("start rebuild")
-                    if module is None:
-                        md = custom_build_args.get("md_name", md_name)
-                        module = get_module(md)
-                except ModuleNotFoundError:
-                    d_args = get_args_of_build(md_name)
-                    d_args.update(custom_build_args)
-
-                    md_name = custom_build_args.get("md_name", md_name)
-
-                    srcs = d_args["srcs"]
-                    flags_extra_cc = d_args["flags_extra_cc"]
-                    flags_extra_hip = d_args["flags_extra_hip"]
-                    blob_gen_cmd = d_args["blob_gen_cmd"]
-                    extra_include = d_args["extra_include"]
-                    extra_ldflags = d_args["extra_ldflags"]
-                    verbose = d_args["verbose"]
-                    is_python_module = d_args["is_python_module"]
-                    is_standalone = d_args["is_standalone"]
-                    torch_exclude = d_args["torch_exclude"]
-                    hipify = d_args.get("hipify", False)
-                    hip_clang_path = d_args.get("hip_clang_path", None)
-                    third_party = d_args.get("third_party", [])
-                    prev_hip_clang_path = None
-                    if hip_clang_path is not None and os.path.exists(hip_clang_path):
-                        prev_hip_clang_path = os.environ.get("HIP_CLANG_PATH", None)
-                        os.environ["HIP_CLANG_PATH"] = hip_clang_path
-
-                    flags_extra_hip_per_source = d_args.get(
-                        "flags_extra_hip_per_source", {}
-                    )
-                    build_module(
-                        md_name,
-                        srcs,
-                        flags_extra_cc,
-                        flags_extra_hip,
-                        blob_gen_cmd,
-                        extra_include,
-                        extra_ldflags,
-                        verbose,
-                        is_python_module,
-                        is_standalone,
-                        torch_exclude,
-                        third_party,
-                        hipify,
-                        flags_extra_hip_per_source=flags_extra_hip_per_source,
-                    )
-
-                    if hip_clang_path is not None:
-                        if prev_hip_clang_path is not None:
-                            os.environ["HIP_CLANG_PATH"] = prev_hip_clang_path
-                        else:
-                            os.environ.pop("HIP_CLANG_PATH", None)
-
-                    if is_python_module:
-                        module = get_module(md_name)
-                    if md_name not in __mds:
-                        __mds[md_name] = module
-
-                if isinstance(module, types.ModuleType):
-                    op = getattr(module, loadName)
+                        )
+                        for a in args
+                    ]
+                    if kwargs:
+                        kwargs = {
+                            k: _develop_arg(v, convert, tensor_cls)
+                            for k, v in kwargs.items()
+                        }
+                    set_stream(raw_stream(current_device()))
+                    return op(*args, **kwargs)
                 else:
-                    return None
+                    if custom_build_args is None:
+                        custom_build_args = {}
+                    md_name = _md_name
+                    try:
+                        module = None
+                        if gen_func is not None:
+                            custom_build_args.update(gen_func(*args, **kwargs))
+                        elif AITER_REBUILD and md_name not in rebuilded_list:
+                            rebuilded_list.append(md_name)
+                            raise ModuleNotFoundError("start rebuild")
+                        if module is None:
+                            md = custom_build_args.get("md_name", md_name)
+                            module = get_module(md)
+                    except ModuleNotFoundError:
+                        d_args = get_args_of_build(md_name)
+                        d_args.update(custom_build_args)
+
+                        md_name = custom_build_args.get("md_name", md_name)
+
+                        srcs = d_args["srcs"]
+                        flags_extra_cc = d_args["flags_extra_cc"]
+                        flags_extra_hip = d_args["flags_extra_hip"]
+                        blob_gen_cmd = d_args["blob_gen_cmd"]
+                        extra_include = d_args["extra_include"]
+                        extra_ldflags = d_args["extra_ldflags"]
+                        verbose = d_args["verbose"]
+                        is_python_module = d_args["is_python_module"]
+                        is_standalone = d_args["is_standalone"]
+                        torch_exclude = d_args["torch_exclude"]
+                        hipify = d_args.get("hipify", False)
+                        hip_clang_path = d_args.get("hip_clang_path", None)
+                        third_party = d_args.get("third_party", [])
+                        prev_hip_clang_path = None
+                        if hip_clang_path is not None and os.path.exists(
+                            hip_clang_path
+                        ):
+                            prev_hip_clang_path = os.environ.get("HIP_CLANG_PATH", None)
+                            os.environ["HIP_CLANG_PATH"] = hip_clang_path
+
+                        flags_extra_hip_per_source = d_args.get(
+                            "flags_extra_hip_per_source", {}
+                        )
+                        build_module(
+                            md_name,
+                            srcs,
+                            flags_extra_cc,
+                            flags_extra_hip,
+                            blob_gen_cmd,
+                            extra_include,
+                            extra_ldflags,
+                            verbose,
+                            is_python_module,
+                            is_standalone,
+                            torch_exclude,
+                            third_party,
+                            hipify,
+                            flags_extra_hip_per_source=flags_extra_hip_per_source,
+                        )
+
+                        if hip_clang_path is not None:
+                            if prev_hip_clang_path is not None:
+                                os.environ["HIP_CLANG_PATH"] = prev_hip_clang_path
+                            else:
+                                os.environ.pop("HIP_CLANG_PATH", None)
+
+                        if is_python_module:
+                            module = get_module(md_name)
+                        if md_name not in __mds:
+                            __mds[md_name] = module
+
+                    if isinstance(module, types.ModuleType):
+                        op = getattr(module, loadName)
+                    else:
+                        return None
 
                 def check_args():
                     import inspect
@@ -2819,6 +2837,7 @@ def compile_ops(
                 gen_fake=gen_fake,
                 calling_func_=func,
                 mutates_args=mutates_args,
+                direct_eager=direct_eager,
             )
             def custom_wrapper(*args, **kwargs):
                 return wrapper(*args, **kwargs)
