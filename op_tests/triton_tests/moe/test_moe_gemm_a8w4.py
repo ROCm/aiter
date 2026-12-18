@@ -587,6 +587,42 @@ def test_ep_scatter_window_limit(y_rows, over, fused, monkeypatch):
     assert_close(ref_rows, out[dst_row.long()])
 
 
+@pytest.mark.parametrize(
+    "m, n, k, n_expts_tot, block_m",
+    [
+        (1024, 4096, 4096, 96, 64),
+        (4096, 4096, 4096, 32, 128),
+        (1024, 7168, 2048, 96, 64),
+    ],
+)
+def test_ep_scatter_prefill_tuned_entries(m, n, k, n_expts_tot, block_m, monkeypatch):
+    """The prefill entries that the gfx1250 96-CU tree retunes give the right rows."""
+    _skip_unless_supported("gluon", True)
+    from aiter.ops.triton.moe import moe_op_gemm_a8w4 as wrapper
+
+    configs = []
+    get_config = wrapper.get_kernel_config_gluon
+    monkeypatch.setattr(
+        wrapper,
+        "get_kernel_config_gluon",
+        lambda *a, **kw: configs.append(get_config(*a, **kw)) or configs[-1],
+    )
+    inputs = make_inputs(
+        m, n, k, True, True, True, True, n_expts_tot, 4, "mxfloat8_e4m3fn", True
+    )
+    maxtol, rmstol = inputs[15:17]
+    ref_rows = _ep_reference_rows(inputs)
+    rows = ref_rows.shape[0]
+    dst_row = torch.randperm(rows, device="cuda").to(torch.int32)
+    out = torch.zeros((rows, n), dtype=torch.bfloat16, device="cuda")
+    _run_ep_scatter(
+        inputs, "gluon", True, EpCombineScatter(out=out, dst_row=dst_row, fused=True)
+    )
+    # The case must stay on the entry that its label names.
+    assert [c["block_m"] for c in configs] == [block_m]
+    assert_close(ref_rows, out[dst_row.long()], maxtol=maxtol, rmstol=rmstol)
+
+
 @pytest.mark.skipif(
     "AITER_MOE_STRESS_ITERS" not in os.environ,
     reason="opt-in stress test: set AITER_MOE_STRESS_ITERS, e.g. to 2000000",
