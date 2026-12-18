@@ -102,9 +102,7 @@ _SPLIT_ROUND_BIAS = 0.35
 _SPLIT_S_MAX = 16
 
 
-def _packed_kv_splits(
-    num_wgs: int, max_seqlen_k: int, max_seqlen_q: int, total_q: int, num_seqs: int
-) -> int:
+def _packed_kv_splits(num_wgs: int, max_seqlen_k: int, max_seqlen_q: int) -> int:
     if max_seqlen_q == 1:
         return 1
     tiles = max_seqlen_k / _PAGE_SIZE
@@ -112,6 +110,7 @@ def _packed_kv_splits(
         min(_SPLIT_FILL_WGS / num_wgs, tiles / _SPLIT_MIN_TILES),
         tiles / _SPLIT_MAX_TILES,
     )
+    # Only fires at max_seqlen_k == 0 (tiles == 0); also keeps math.log2(0) from raising.
     if x <= 0:
         return 1
     s = 2 ** math.floor(math.log2(x) + _SPLIT_ROUND_BIAS)
@@ -637,7 +636,6 @@ def _split_plan(
     total_q,
     max_seqlen_q,
     max_seqlen_k,
-    num_seqs,
 ):
     """(splits, s_cap) of a packed bf16 prefill or extend call; splits == 1 is the
     single-pass key. The router and AOT both call this, so the enrolled key is the
@@ -645,7 +643,7 @@ def _split_plan(
     group = num_query_heads // num_kv_heads
     # Real q-blocks only: the grid's spare slots (one per sequence) exit at once.
     num_wgs = num_kv_heads * -(-total_q // (BN64_BLOCK_M // group))
-    splits = _packed_kv_splits(num_wgs, max_seqlen_k, max_seqlen_q, total_q, num_seqs)
+    splits = _packed_kv_splits(num_wgs, max_seqlen_k, max_seqlen_q)
     splits = _cap_splits_for_workspace(splits, total_q, num_query_heads, head_size)
     s_cap = splits
     if splits > 1:
@@ -1066,7 +1064,6 @@ def flydsl_unified_attention(
                 int(q.shape[0]),
                 int(max_seqlen_q),
                 int(max_seqlen_k),
-                num_seqs,
             )
             if splits > 1:
                 # Grid y is S_cap; host policy: every tile runs s splits (s_rt = s).

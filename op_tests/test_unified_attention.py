@@ -1020,23 +1020,23 @@ def check_split_count_rule():
     from the rule, not fitted: a change to its constants must update them deliberately.
     No kernel launches."""
     kernels = _kernels()
-    # (num_wgs, max_k, max_q, total_q, seqs, splits); decode rows are single-pass.
+    # (num_wgs, max_k, max_q, splits); decode rows are single-pass.
     for args, want in (
-        ((48, 50000, 1, 4, 4), 1),
+        ((48, 50000, 1), 1),
         # tiles 78.1: x = min(10.67, 6.51) = 6.51, log2 2.70 + 0.35 floors to 3
-        ((48, 5000, 512, 512, 1), 8),
+        ((48, 5000, 512), 8),
         # tiles 187.5: x = min(32, 15.6) = 15.6, log2 3.97 + 0.35 floors to 4
-        ((16, 12000, 2048, 2048, 1), 16),
+        ((16, 12000, 2048), 16),
         # tiles 750: x = min(5.33, 62.5) = 5.33 (fill target binds), floors to 2
-        ((96, 48000, 2048, 8192, 4), 4),
+        ((96, 48000, 2048), 4),
         # tiles 46.9: x = min(2.56, 3.91) = 2.56, log2 1.36 + 0.35 floors to 1
-        ((200, 3000, 1024, 2048, 2), 2),
+        ((200, 3000, 1024), 2),
         # tiles 1094: x = min(64, 91.1) = 64 -> 2**6, clamped to the S max
-        ((8, 70000, 8192, 8192, 1), 16),
+        ((8, 70000, 8192), 16),
         # tiles 31.25: x = min(1.28, 2.60) = 1.28, log2 0.36 + 0.35 floors to 0
-        ((400, 2000, 512, 512, 1), 1),
+        ((400, 2000, 512), 1),
         # prefill, tiles 78.1: x = min(4.27, 6.51) = 4.27, log2 2.09 + 0.35 floors to 2
-        ((120, 5000, 5000, 5000, 1), 4),
+        ((120, 5000, 5000), 4),
     ):
         got = kernels._packed_kv_splits(*args)
         assert got == want, f"_packed_kv_splits{args} = {got}, expected {want}"

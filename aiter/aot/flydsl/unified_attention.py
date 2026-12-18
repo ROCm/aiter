@@ -107,7 +107,6 @@ def _key_jobs(num_kv_heads, group, causal, layout, page, kv_lens, cu_num) -> lis
                             total_q,
                             _PREFILL_SEQLEN_Q,
                             kv_len,
-                            num_seqs,
                         )
                     key = (out_dtype, threshold, chunks, il, s_cap)
                     if key in seen:

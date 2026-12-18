@@ -260,7 +260,7 @@ class DualwaveFp8StoreHelper(DualwaveFp8KernelContext):
 
         l is the sum of P = exp2(scale * s + nsm), so -nsm (fp8 headroom included) is l's log2 reference and the
         combine's exp2(m_s - m_max) * l_s weights splits on one scale. An empty split leaves l = 0, which the
-        combine skips; its finite -nsm (-3e38) never wins the max. Live splits (< s_rt) also write s_rt into the
+        combine skips; its finite -nsm (-3e38) never wins the max (relies on nsm_init() == +3e38, op_softmax). Live splits (< s_rt) also write s_rt into the
         row's first pad dword, the marker combine reduces by; dead splits store nothing.
         """
         traits = self.traits

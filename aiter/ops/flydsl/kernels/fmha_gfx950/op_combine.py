@@ -229,6 +229,7 @@ class DualwaveSplitKCombineHelper(DualwaveSplitKCombineContext):
 
         @flyc.jit
         def _reduce(marker, acc0, den0):
+            # Same floor as an empty split's m (nsm_init() == +3e38): the first live split always wins the max.
             m_init = fx.Float32(-3e38)
             res = [m_init.ir_value(), acc0, den0]
             for i, carry in range(
@@ -283,6 +284,7 @@ class DualwaveSplitKCombineHelper(DualwaveSplitKCombineContext):
         return m_s, l_s
 
     def reduce_m_max(self, m_s):
+        # Empty splits carry m = -3e38 (nsm_init() == +3e38, see store_bn64_partial), so they never win this max.
         m_max = m_s[0]
         for i in range_constexpr(self.traits.NUM_KV_SPLITS - 1):
             m_max = fx.maxnumf(m_max, m_s[i + 1])

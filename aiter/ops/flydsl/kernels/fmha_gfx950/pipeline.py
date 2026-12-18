@@ -1639,6 +1639,9 @@ class DualwaveFp8KernelContext:
             max_num_tiles = (max_num_tiles < 4).select(4, max_num_tiles)
         self.max_num_tiles = max_num_tiles
         if const_expr(traits.SPLITK and _bn64_compact_grid(traits)):
+            # With _SPLIT_SCAP_FORCE = 0 production calls have S_cap == splits, so no split is dead; only the test
+            # hooks drive S_cap > s_rt today. The dead-split path is groundwork for a device-side per-tile split
+            # policy. The per-row l == 0 skip in the combine is load-bearing either way.
             # Even split of this q-block's tiles over the runtime count s_rt <= NUM_KV_SPLITS (grid y, S_cap);
             # bn64 takes any tile count, so splits past the end stay empty. Splits >= s_rt are dead: lo clamps to
             # the tile count, so their loop runs zero trips, and store_bn64_partial writes nothing.
