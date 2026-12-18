@@ -157,7 +157,9 @@ __device__ void groupnorm_kernel_down(uint32_t num_groups, uint32_t num_channels
     }
     __syncthreads();
     float mean = smem[0].mean / inner_size;
-    float var = smem[0].var / inner_size - mean * mean;
+    // Rounding in the sum of squares can make the one-pass variance negative
+    // for near-constant inputs; clamp it so rsqrt never sees var + epsilon < 0.
+    float var = fmaxf(smem[0].var / inner_size - mean * mean, 0.0f);
     float rstd = rsqrt(var + epsilon);
 
     if(align4) {
