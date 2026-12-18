@@ -770,14 +770,47 @@ def declines(call, label):
         raise AssertionError(f"{label}: forced flydsl call did not decline")
 
 
-@benchmark()
-def test_fp8_extend(heads, head_size, window, kind, page, layout, backend):
+def run_fp8_extend(heads, head_size, window, kind, page, layout, backend):
     query_lens, kv_lens = FP8_EXTEND_KINDS[kind]
     case, want = muse_case(
         query_lens, kv_lens, heads, page, head_size, window, layout=layout
     )
     call = partial(ua.unified_attention, **case, backend=backend)
     return measure({backend or "auto": call}, case, want, query_lens, kv_lens)
+
+
+@benchmark()
+def test_fp8_extend(heads, head_size, window, kind, page, layout, backend):
+    return run_fp8_extend(heads, head_size, window, kind, page, layout, backend)
+
+
+@benchmark()
+def test_fp8_extend_exp_free(heads, head_size, window, kind, page, layout, backend):
+    """Exp-free softmax variant against the same reference and tolerance. The env var
+    is read per call (gate and launch), so set it around the call; it also routes the
+    call off the AOT-enrolled path onto the JIT one."""
+    key = "AITER_FLYDSL_FP8_EXTEND_EXP_FREE"
+    saved = os.environ.get(key)
+    os.environ[key] = "1"
+    try:
+        return run_fp8_extend(heads, head_size, window, kind, page, layout, backend)
+    finally:
+        if saved is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = saved
+
+
+def fp8_extend_exp_free_sweep():
+    """D64 and D128, one prefill and one extend/mixed shape each, full and windowed."""
+    h = MUSE_HEADS[0]
+    return [
+        (h, 64, None, "prefill", 16, "packed", "flydsl"),
+        (h, 64, MUSE_WINDOW, "mixed", 16, "packed", "flydsl"),
+        (h, 64, None, "extend", 16, "packed", "flydsl"),
+        (h, 128, MUSE_WINDOW, "extend", 16, "packed", "flydsl"),
+        (h, 128, MUSE_WINDOW, "mixed", 64, "linear", "flydsl"),
+    ]
 
 
 def fp8_extend_sweep():
@@ -1700,6 +1733,11 @@ def main():
             ],
         ),
         ("fp8_extend", test_fp8_extend, fp8_extend_sweep()),
+        (
+            "fp8_extend exp-free",
+            test_fp8_extend_exp_free,
+            fp8_extend_exp_free_sweep(),
+        ),
         (
             "decode",
             test_decode,

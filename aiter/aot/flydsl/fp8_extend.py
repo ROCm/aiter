@@ -41,6 +41,9 @@ _PAGE = 16
 # Muse's per-tensor softmax scale: head_dim ** -0.5 times the model's scale factor.
 _SOFTMAX_SCALE = _HEAD_DIM**-0.5 * 5.4730064863875
 # Sliding layers' left window (2047, 0), i.e. 2048 keys; full layers are (-1, -1).
+# AOT scope is Muse only: enrolled keys are Muse shapes (logb bucket < 256 seqs, the
+# exact Muse softmax scale, exp_free=False). Other shapes decline in run-only mode and
+# fall back to the next backend; the run-only gate-parity test covers this.
 _WINDOW_SIZES = ((-1, -1), (2047, 0))
 # KV heads per rank: TEP4 (32 Q heads) and TP8 (16 Q heads).
 _NUM_KV_HEADS = (4, 2)

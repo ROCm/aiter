@@ -1130,6 +1130,11 @@ _VGPR_BUDGET = 512  # per SIMD lane
 _VGPR_GRANULE = 8
 # VGPRs of the launched variant (D64 exact 166, exp-free 126; D128 is bound by
 # waves_per_eu=2 at 256). A 4-wave WG puts one wave on each SIMD.
+# These are the compiled kernels' VGPR counts, used only for the split occupancy
+# estimate; a stale value costs performance, never correctness. FlyDSL 0.6.0 does not
+# expose the count on the compiled object, so refresh by dumping the ISA/hsaco of the
+# variant and reading `.vgpr_count` (code-object notes, `llvm-readobj --notes`) or
+# `amdhsa_next_free_vgpr` in the disassembly.
 _VARIANT_VGPRS = {
     (64, False): 166,
     (64, True): 126,
@@ -1221,18 +1226,22 @@ def _split_buffers(device, n_rows, n_words, stream=None):
     # `stream`: the caller's raw handle of the current stream on `device`.
     # Hit path first (small calls are host-bound): the entry exists and is big enough,
     # so only the capture mark below applies.
-    ent = _split_bufs.get((getattr(device, "index", None), stream))
-    if ent is not None and ent[0].numel() >= n_rows and ent[1].numel() >= n_words:
-        if torch.cuda.is_current_stream_capturing():
-            ent[3] = True
-        return ent[0], ent[1]
-    dev = torch.device(device)
-    idx = dev.index if dev.index is not None else torch.cuda.current_device()
-    dev = torch.device("cuda", idx)
+    # One key on both paths: the device index resolved the same way, so a device passed
+    # as "cuda" and as "cuda:N" share an entry.
+    idx = device.index if getattr(device, "index", None) is not None else None
+    if idx is None:
+        idx = torch.device(device).index
+    if idx is None:
+        idx = torch.cuda.current_device()
     if stream is None:
         stream = torch.cuda.current_stream(idx).cuda_stream
     key = (idx, stream)
     ent = _split_bufs.get(key)
+    if ent is not None and ent[0].numel() >= n_rows and ent[1].numel() >= n_words:
+        if torch.cuda.is_current_stream_capturing():
+            ent[3] = True
+        return ent[0], ent[1]
+    dev = torch.device("cuda", idx)
     if ent is None or ent[0].numel() < n_rows or ent[1].numel() < n_words:
         rows = _pow2(max(n_rows, 0 if ent is None else ent[0].numel()))
         words = _pow2(max(n_words, 0 if ent is None else ent[1].numel()))
@@ -1240,6 +1249,9 @@ def _split_buffers(device, n_rows, n_words, stream=None):
         if ent is None:
             ent = _split_bufs[key] = [cnt, ws, [], False]
         else:
+            # Growth is by _pow2, so pinned buffers per stream are bounded by the
+            # distinct power-of-two sizes captured (log2 of the max workspace). They
+            # cannot be freed: a captured graph still references them.
             if ent[3]:
                 ent[2].append((ent[0], ent[1]))
             ent[0], ent[1], ent[3] = cnt, ws, False
