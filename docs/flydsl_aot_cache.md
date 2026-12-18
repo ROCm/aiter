@@ -427,7 +427,9 @@ AOT_CACHES = {
     "gemm_a8w8_blockscale": {
         "sources": [
             "gemm_tune/flydsl_gemm_a8w8_blockscale_common.py",
-            "kernels/gemm_a8w8_blockscale_8wave.py",
+            "kernels/gemm_a8w8_blockscale_8wave_gfx942.py",
+            "kernels/gemm_a8w8_blockscale_8wave_gfx950.py",
+            "kernels/gemm_a8w8_blockscale_utils.py",
         ],
     },
     "moe_gfx942_gemm": {
@@ -756,7 +758,7 @@ Three launcher families, five caches:
 
 | Cache | Wrapper | Key |
 |---|---|---|
-| `mxscale_preshuffle_gemm`, `_fused`, `mxscale_preshuffle_splitk_reduce` | `mxscale_preshuffle_kernels.flydsl_mxscale_preshuffle_gemm` (also a4w4) | the launcher's constexprs; `(split_k, out_dtype, strided)` for the reduce |
+| `mxscale_preshuffle_gemm`, `_fused`, `mxscale_preshuffle_splitk_reduce` | `mxscale_preshuffle_kernels.flydsl_mxscale_preshuffle_gemm` (also a4w4) | the launcher's constexprs; `(split_k, tile_m, tile_n, out_dtype)` for the reduce |
 | `gemm_a8w8_mxfp8_8wave` | `gemm_a8w8_mxfp8_8wave` | `compile_mxfp8_8wave_gemm`'s arguments |
 | `bmm_a8w8_mxscale_gfx950` | `batched_gemm_a8w8_gfx950` | the launcher's constexprs |
 
