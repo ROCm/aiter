@@ -193,8 +193,9 @@ def tuned_token(M, *shape, config_file=None):
     tiers of every shape, so calls that share it share the token of any shape. A
     dedicated table (`config_file`) and the swiglu-limit and STAGE2_FP8 tables have no
     tiers, and none apply while `AITER_MOEV2_TUNED_TABLE` names a user's table (which
-    may lack the shipped tier row v2 would then key on). A prefill call pays one cache
-    hit (`_tiers`); a call of up to `EXTRA_TIER_MIN_TOKENS` rows, `get_padded_M` only.
+    may lack the shipped tier row v2 would then key on; `clear_cache()` re-reads it). A
+    prefill call pays cache hits only (two on a tier shape: `_shape_tiers`, `_tiers`); a
+    call of up to `EXTRA_TIER_MIN_TOKENS` rows, `get_padded_M` only.
     """
     padded = get_padded_M(M)
     if M <= EXTRA_TIER_MIN_TOKENS or config_file is not None:
