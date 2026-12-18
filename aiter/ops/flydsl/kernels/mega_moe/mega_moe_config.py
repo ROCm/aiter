@@ -2486,6 +2486,7 @@ def _default_fused_config(
     experts_per_rank: int,
     model_dim: int,
     inter_dim: int,
+    topk: int,
 ) -> MegaMoEConfig:
     """Config of a layout and route without a tune (_layout_fused_config), both quants, any layout within the
     kernels' limits.
@@ -2497,7 +2498,8 @@ def _default_fused_config(
     CTAs (the EP2 tunes'), so the consumers keep most of the grid. The kernel computes every shared_in row
     (_fused_config's _default_shared_fused).
     Small-input: the EP8 DeepSeek-V4.1-Flash tune on 8 ranks, the EP4 one on fewer (the draft MoE's choice, run on 8,
-    4, 2 and 1 ranks), and 96 producer CTAs past two expert waves (the EP2 tune's).
+    4, 2 and 1 ranks), 96 producer CTAs past two expert waves (the EP2 tune's), and tok_done only up to top-8 (past
+    it only Kimi-K3's own tune runs tok_done).
     """
     expert_waves = (experts_per_rank + 63) // 64
     if mtpr > small_m_max_mtpr(world_size, experts_per_rank, model_dim, inter_dim):
@@ -2516,6 +2518,10 @@ def _default_fused_config(
             _tune_v41_flash_ep8_small if world_size == 8 else _tune_v41_flash_ep4_small
         )
         config = tune(config, min(bucket, SMALL_M_MAX_MTPR))
+        if topk > 8:
+            config = replace(
+                config, gemm1_knobs=replace(config.gemm1_knobs, tok_done=False)
+            )
     if expert_waves > 2:
         config = replace(config, gemm1=replace(config.gemm1, num_dispatch_cu=96))
     return config
@@ -2596,7 +2602,7 @@ def _layout_fused_config(
         large and quant == "a4w4" and fused_layout in A4W4_LARGE_M_TUNED_LAYOUTS
     ):
         return _default_fused_config(
-            bucket, mtpr, world_size, experts_per_rank, model_dim, inter_dim
+            bucket, mtpr, world_size, experts_per_rank, model_dim, inter_dim, topk
         )
     layout = fused_base_layout(world_size, experts_per_rank, model_dim, inter_dim)
     expert_waves = (experts_per_rank + 63) // 64

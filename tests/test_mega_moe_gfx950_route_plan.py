@@ -2367,8 +2367,8 @@ def _small_fits(world, experts, topk, model_dim, inter_dim, quant):
 @pytest.mark.parametrize("layout", _UNTUNED_LAYOUTS, ids=str)
 def test_untuned_layouts_take_the_fused_routes(layout, quant):
     """A layout without a tune takes the fused routes at every power-of-two capacity on the default configs (its calls:
-    test_every_call_takes_a_built_route); the small-input configs keep one launch protocol, the large-input ones send a
-    token row to a destination once (dedup_rows: npes x mtpr payload rows at every capacity),
+    test_every_call_takes_a_built_route); the small-input configs keep one launch protocol and tok_done up to top-8, the
+    large-input ones send a token row to a destination once (dedup_rows: npes x mtpr payload rows at every capacity),
     without skip_pad or the top-k / expert-bound knobs, with token rows within the 32-bit buffer offsets; a capacity past
     them is refused naming the dispatched token rows. A capacity below LARGE_M_MTPRS past the small-input capacities
     whose payload fits builds the large-input kernel at its first capacity.
@@ -2415,6 +2415,7 @@ def test_untuned_layouts_take_the_fused_routes(layout, quant):
             assert len(protocols) == 1, (mtpr, capacity)
             for config in configs:
                 gemm1 = config.gemm1
+                assert topk <= 8 or not config.gemm1_knobs.tok_done
                 assert gemm1.num_dispatch_cu % world == 0
                 assert 0 < gemm1.num_dispatch_cu < 256 * gemm1.grid_mult - 1
         if not large:
