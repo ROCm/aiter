@@ -25,9 +25,8 @@ from .common import (
     bf16x8_to_f32,
     bld,
     bst,
-    deadline_in,
+    entry_error,
     f32_bits_add,
-    g_or_agent,
     g_st_sys,
     gptr,
     i8x4_pack,
@@ -35,15 +34,17 @@ from .common import (
     i32,
     lds_ld_i32,
     lds_st,
+    local_deadline,
     pack_bf16x8,
     peer_deadline,
     poll_sys_ge,
+    post_error,
     rsrc,
     sum_live,
     uni,
     wave_red,
 )
-from .mega_moe_tp import SymmetricArena, wait_timeout_ticks
+from .mega_moe_tp import WAIT_TIMEOUT_MS, SymmetricArena, wait_timeout_ticks
 
 __all__ = ["SpRsNorm"]
 
@@ -72,7 +73,7 @@ def compile_sp_rs_norm(
 ):
     NB = nb  # CTAs: one per CU
     ROWF = nrt * ZT  # ctrl: per-row flags (rows per rank <= nrt * ZT)
-    ERR = NB + ROWF + nrt * KS_MAX  # ctrl: sticky watchdog bit
+    ERR = MAX_TP * NB  # the f region: the error word after the per-(rank, CTA) flags
     RT = E > 0
     EPL = E // 64
     assert not RT or (E % 64 == 0 and EPL in (2, 4) and topk <= 64)
@@ -106,11 +107,17 @@ def compile_sp_rs_norm(
     def lds_stf(L, off, v):
         lds_st(L, off, fx.Float32(v).bitcast(fx.Int32))
 
+    def err_words(a):
+        """Every rank's error word as mapped here, and this rank's."""
+        off = fx.Int64(a["off_f"]) + fx.Int64(ERR * 4)
+        return [fx.Int64(a["peer"][p]) + off for p in range(tp)], a["mine"] + off
+
     @flyc.jit
     def wait_epoch(a, addr, end):
         cur = poll_sys_ge(addr, a["epoch"], end=end, nap=1)
         if before(cur, a["epoch"]):
-            g_or_agent(fx.Int64(a["ctrl"]) + fx.Int64(i32(ERR * 4)), i32(1))
+            words, own = err_words(a)
+            post_error(words, i32(1), own, a["skip"])
 
     def zflag(a, rt, ks):
         return fx.Int64(a["ctrl"]) + fx.Int64(
@@ -159,7 +166,7 @@ def compile_sp_rs_norm(
             if tid < i32(ZT):
                 r = rt * i32(ZT) + tid
                 addr = fx.Int64(a["ctrl"]) + fx.Int64((i32(NB) + r) * i32(4))
-                wait_epoch(a, addr, deadline_in(a["wait_ticks"]))
+                wait_epoch(a, addr, local_deadline(a))
             gpu.barrier()
 
             def step(acc, kc, bvs, row):
@@ -232,7 +239,7 @@ def compile_sp_rs_norm(
                 if lane == i32(0):
                     g_st_sys(zflag(a, rt, ks), a["epoch"])
                 if lane < KS:
-                    wait_epoch(a, zflag(a, rt, lane), deadline_in(a["wait_ticks"]))
+                    wait_epoch(a, zflag(a, rt, lane), local_deadline(a))
             gpu.barrier()
             for rl_ in range(ks + w * KS, i32(ZT), KS * i32(NTH // 64)):
                 router_row(a, lane, rt, i32(rl_), KS)
@@ -562,10 +569,17 @@ def compile_sp_rs_norm(
             "tw": tw,
             "zp": zp,
             "wait_ticks": wait_ticks,
-            "wait_end": peer_deadline(ctrl + fx.Int64(ERR * 4), wait_ticks),
         }
+        words, own = err_words(a)
+        err = entry_error(own)
+        a["skip"] = err != i32(0)
+        a["wait_end"] = peer_deadline(a["skip"], wait_ticks)
         if tid < i32(4):
             lds_st(L, tid * i32(4), i32(0))
+        # a launch after a timeout: the word again into every rank's, before this CTA
+        # sends anything (the barrier)
+        if a["skip"] & (tid == i32(0)):
+            post_error(words, err)
         gpu.barrier()
         send_rows(a, tid)
         post_flags(L, a, tid)
@@ -646,8 +660,9 @@ class SpRsNorm:
     tw)): wg bf16 [E, H], bias fp32 [E], ids int32 / tw fp32 [>= m, topk + 1] (the last
     column is the shared expert E). A collective like MegaMoeTP (see its contract): the
     waits on peer ranks give up wait_timeout_ms (the same on every rank) after a launch
-    starts, which sets error_flag(); later launches skip those waits until reset()
-    (collective) restarts the state.
+    starts, which sets every rank's error_flag(); launches that start while it is set
+    skip those waits (one already running still waits, up to the limit). Only reset()
+    (collective) clears it and restarts the state.
     """
 
     def __init__(
@@ -660,7 +675,7 @@ class SpRsNorm:
         router=None,
         gemma: bool = True,
         logit_bf16: bool = True,
-        wait_timeout_ms: int = 2000,
+        wait_timeout_ms: int = WAIT_TIMEOUT_MS,
     ):
         device = torch.device(device if device is not None else "cuda")
         if device.index is None:
@@ -693,11 +708,14 @@ class SpRsNorm:
         arena = SymmetricArena(group=group, device=device)
         self._x = arena.reserve("x", (2 * self._xbank,), torch.uint8)
         self._s = arena.reserve("s", (2 * self._xbank // 8,), torch.uint8)
-        self._f = arena.reserve("f", (MAX_TP * self.nb,), torch.int32)
+        # the per-(rank, CTA) flags, then the error word (written by every rank's timeouts)
+        self._f = arena.reserve("f", (MAX_TP * self.nb + 1,), torch.int32)
         arena.commit()
         self.arena = arena
-        self._err = self.nb + self.nrt * ZT + self.nrt * KS_MAX
-        self.ctrl = torch.zeros(self._err + 1, dtype=torch.int32, device=device)
+        self._err = self._f.local[MAX_TP * self.nb :]
+        self.ctrl = torch.zeros(
+            self.nb + self.nrt * (ZT + KS_MAX), dtype=torch.int32, device=device
+        )
         self._zp = torch.empty(
             (self.nrt * KS_MAX * ZT * max(E, 1),) if router else (1,),
             dtype=torch.float32,
@@ -837,18 +855,17 @@ class SpRsNorm:
         raise RuntimeError(f"SpRsNorm.warm: launches timed out ({errs})")
 
     def error_flag(self) -> torch.Tensor:
-        """Sticky watchdog bit (nonzero: a launch timed out) as a device tensor."""
-        return self.ctrl[self._err : self._err + 1]
+        """The error word (nonzero: a wait, on any rank, timed out) as a device tensor."""
+        return self._err
 
     def poll_errors(self) -> int:
-        return int(self.ctrl[self._err].item())
+        return int(self._err.item())
 
     def check_errors(self) -> None:
         if self.poll_errors():
-            self.ctrl[self._err] = 0
             raise RuntimeError(
-                f"SpRsNorm rank {self.rank}: a wait timed out; the output is invalid "
-                "(ranks out of step need reset())"
+                f"SpRsNorm rank {self.rank}: a wait timed out; the outputs are invalid "
+                "until reset() (collective)"
             )
 
     def reset(self) -> None:

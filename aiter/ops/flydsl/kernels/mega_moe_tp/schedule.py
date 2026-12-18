@@ -32,6 +32,7 @@ from .common import (
     lds_ld_i32,
     lds_st,
     lds_st_rel,
+    local_deadline,
     rsrc,
     spin0,
     spin_lds_ge,
@@ -124,6 +125,7 @@ def build_schedule(kc: KernelCtx) -> dict:
                 ctrl_at(a, i32(CTRL_XF) + x),
                 a["epoch"],
                 end=deadline_in(a["wait_ticks"]),
+                a=a,
             )
 
     def unit_tile(L, tid, a, expert, i0, icnt, r0, rows, sig):
@@ -287,7 +289,7 @@ def build_schedule(kc: KernelCtx) -> dict:
         spin_sys_ge(
             lb_lbr(a, bank, x),
             ceildiv(nblk - x, i32(N_XCD)),
-            end=deadline_in(a["wait_ticks"]),
+            end=local_deadline(a),
             a=a,
         )
 
@@ -724,7 +726,7 @@ def build_schedule(kc: KernelCtx) -> dict:
             spin_sys_ge(
                 lb_g1c(a, j, bank),
                 lb_pieces(L, j),
-                end=deadline_in(a["wait_ticks"]),
+                end=local_deadline(a),
                 a=a,
             )
         rocdl.sched_barrier(0)
@@ -815,7 +817,7 @@ def build_schedule(kc: KernelCtx) -> dict:
             spin_sys_ge(
                 lb_g1c(a, j, bank),
                 lb_pieces(L, j),
-                end=deadline_in(a["wait_ticks"]),
+                end=local_deadline(a),
                 a=a,
             )
         R = lb_routes(L, tid, a, ent)

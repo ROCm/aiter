@@ -28,6 +28,7 @@ from .mega_moe_tp_config import (
     ERR_FLAG,
     ERR_META,
     ERR_YAG,
+    FLAG_ERR,
     FLAG_INTS,
     MAX_TP,
     NCHLB_MAX,
@@ -252,6 +253,11 @@ class MegaMoeTPLDSError(ValueError):
 
 # s_memrealtime, the clock of the kernels' waits, runs at 100 MHz
 TICKS_PER_MS = 100_000
+
+# Default wait_timeout_ms of MegaMoeTPConfig and SpRsNorm. Basis: the value of the fixed
+# limit the kernels had before it became configurable (then applied per wait, now counted
+# from the launch's start). It is not a measured rank-to-rank delay.
+WAIT_TIMEOUT_MS = 2000
 
 
 def wait_timeout_ticks(wait_timeout_ms, group=None) -> int:
@@ -942,25 +948,22 @@ class MegaMoeTPEngine:
 
     __call__ = forward
 
-    def clear_errors(self) -> None:
-        self.ctrl[CTRL_ERR] = 0
-
     def poll_errors(self) -> int:
-        return int(self.ctrl[CTRL_ERR].item())
+        return int(self.error_flag().item())
 
     def error_flag(self) -> torch.Tensor:
-        """The sticky watchdog bits as a 1-element device tensor (no sync)."""
-        return self.ctrl[CTRL_ERR : CTRL_ERR + 1]
+        """The error word (nonzero: a wait, on any rank, timed out) as a 1-element device
+        tensor (no sync)."""
+        return self._flag.local[FLAG_ERR : FLAG_ERR + 1]
 
     def check_errors(self) -> None:
-        err = self.poll_errors()
-        if err:
-            self.clear_errors()
-            what = [n for b, n in _ERR_NAMES if err & b]
+        if self.poll_errors():
+            own = int(self.ctrl[CTRL_ERR].item())
+            what = "|".join(n for b, n in _ERR_NAMES if own & b) or "on another rank"
             raise RuntimeError(
                 f"MegaMoeTP rank {self.rank}: a wait inside the kernel timed out "
-                f"({'|'.join(what)}); the output is invalid. Ranks out of step "
-                "(different call counts or local token counts) need reset()."
+                f"({what}); the outputs are invalid until reset() (collective). Ranks "
+                "out of step (different call counts or local token counts) time out."
             )
 
     def reset(self) -> None:
