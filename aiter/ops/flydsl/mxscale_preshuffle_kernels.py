@@ -17,7 +17,7 @@ Operand convention (the weight is preshuffled caller-side):
 
 ``run_gemm_a8w8_mxfp8_gfx950`` is the entry point that gemm_a8w8_mxfp8_bpreshuffle,
 gemm_a8w8_blockscale_bpreshuffle's "mxfp8" rows and the tuner share: raw scales,
-a tuned kernelName (mxpsh, 8-wave, 4-wave or K-wave) or the heuristic.
+a tuned kernelName (mxpsh, 8-wave, 4-wave, K-wave or decsk) or the heuristic.
 """
 
 from __future__ import annotations
@@ -30,6 +30,8 @@ import torch
 
 from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
+
+from . import gemm_a8w8_mxfp8_decode as _decode
 
 # gemm_a8w8_mxfp8_bpreshuffle's gfx950 scales per w_scale block (row-major 1x32
 # x_scale; 1x32 or 32x32 w_scale), defined next to its tune pipelines;
@@ -597,12 +599,11 @@ def run_gemm_a8w8_mxfp8_gfx950(
     padding): the kernel stages them through LDS itself. w_scale is
     [N, K // 32] for a 1x32 ``w_scale_block`` or [N // 32, K // 32] for 32x32;
     None reads the block off its shape. ``kernel_name`` is a tuned
-    row's mxpsh, 8-wave, 4-wave or K-wave kernelName, else the heuristic picks an mxpsh tile.
+    row's mxpsh, 8-wave, 4-wave, K-wave or decsk kernelName, else the heuristic picks an mxpsh tile.
     """
     from ..gemm_op_common import mxscale_w_scale_block
     from .gemm_a8w8_mxfp8_4wave import NAME_PREFIX as MXFP8_4WAVE_PREFIX
     from .gemm_a8w8_mxfp8_8wave import NAME_PREFIX as MXFP8_8WAVE_PREFIX
-    from .gemm_a8w8_mxfp8_kwave import NAME_PREFIX as MXFP8_KWAVE_PREFIX
     from .gemm_tune.flydsl_gemm_mxscale_preshuffle_common import parse_kernel_name
 
     if w_scale_block is None:
@@ -616,14 +617,39 @@ def run_gemm_a8w8_mxfp8_gfx950(
             f"supported: {sorted(MXFP8_ROW_SCALES_BY_W_SCALE_BLOCK)}"
         )
 
+    # a tuned row whose backend declines this call runs the heuristic tile, untuned or not
+    tuned = kernel_name is not None
     warn_untuned = False
-    if kernel_name is not None and kernel_name.startswith(f"{MXFP8_KWAVE_PREFIX}_"):
-        from .gemm_a8w8_mxfp8_kwave import kwave_plan, run_gemm_a8w8_mxfp8_kwave
-
+    if kernel_name is not None and kernel_name.startswith(f"{_decode.DECSK_PREFIX}_"):
+        # The decode split-K kernel writes bf16 and reads 1x32 / 32x32 w_scales; a padded-M
+        # lookup can hand its row to an M it does not take: that call runs the heuristic tile.
+        # So does a CUDA-graph capture on torch < 2.10 whose stream ran no decsk call before:
+        # its counter set cannot be allocated inside the capture (``_decsk_counters``).
+        plan = _decode.decsk_plan(
+            kernel_name,
+            w_scale_block,
+            XQ.shape,
+            WQ.shape,
+            x_scale.shape,
+            w_scale.shape,
+            (XQ.dtype, WQ.dtype, x_scale.dtype, w_scale.dtype),
+        )
+        counters = None
+        if plan is not None and Out.dtype == torch.bfloat16:
+            dev = XQ.device
+            counters = _decode._decsk_counters(
+                dev.index, torch.cuda.current_stream(dev).cuda_stream
+            )
+        if counters is not None:
+            return _decode.run_gemm_a8w8_mxfp8_decsk(
+                XQ, WQ, x_scale, w_scale, Out, plan, w_scale_block, counters
+            )
+        kernel_name = None
+    if kernel_name is not None and kernel_name.startswith(f"{_decode.NAME_PREFIX}_"):
         # The K-wave kernel writes bf16 and reads 1x32 / 32x32 w_scales; a padded-M lookup
         # can hand its row to an M it does not take: that call runs the heuristic tile.
         # The (name, shape) check is cached, and the entry does not repeat it.
-        plan = kwave_plan(
+        plan = _decode.kwave_plan(
             kernel_name,
             w_scale_block,
             XQ.shape,
@@ -633,7 +659,7 @@ def run_gemm_a8w8_mxfp8_gfx950(
             (XQ.dtype, WQ.dtype, x_scale.dtype, w_scale.dtype),
         )
         if plan is not None and Out.dtype == torch.bfloat16:
-            return run_gemm_a8w8_mxfp8_kwave(
+            return _decode.run_gemm_a8w8_mxfp8_kwave(
                 XQ, WQ, x_scale, w_scale, Out, plan, w_scale_block
             )
         kernel_name = None
@@ -667,7 +693,7 @@ def run_gemm_a8w8_mxfp8_gfx950(
         # heuristic tile for this (tuned) shape instead.
         kernel_name = None
     else:
-        warn_untuned = kernel_name is None
+        warn_untuned = not tuned
 
     for name, t in (("XQ", XQ), ("WQ", WQ), ("Out", Out)):
         if not t.is_contiguous():
