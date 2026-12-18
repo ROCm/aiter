@@ -935,10 +935,13 @@ def compile_pa_decode_tile(
     if architecture == "gfx950":
         # The leading arguments preload into the free user SGPRs (14 dwords on
         # gfx950), so the task skips a kernarg round trip.
-        pa_decode_tile_launch.compile_hints["llvm_options"] = {
+        llvm_options = {
             "amdgpu-kernarg-preload": AITER_FLYDSL_KERNARG_PRELOAD,
             "amdgpu-kernarg-preload-count": min(16, AITER_FLYDSL_KERNARG_PRELOAD_COUNT),
         }
+        if traits.WIDE_KV_ILP_SCHED:
+            llvm_options["amdgpu-sched-strategy"] = "iterative-ilp"
+        pa_decode_tile_launch.compile_hints["llvm_options"] = llvm_options
     if traits.FP8_MTP4_LEAN or traits.WAVES_PER_EU_2:
         # Two CTAs per CU: hold the allocator to 256 registers per wave.
         pa_decode_tile_launch.compile_hints["waves_per_eu"] = 2

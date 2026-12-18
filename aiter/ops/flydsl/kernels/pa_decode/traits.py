@@ -1043,6 +1043,7 @@ class PaDecodeTraits:
     QK_AGROUP: int
     BUFFER_KV: bool
     WIDE_KV_PAGE_BASE: bool
+    WIDE_KV_ILP_SCHED: bool
     PAGE16_VPIPE: bool
     PAGE16_PAGES_FIRST: bool
     PAGE16_EARLY_K: bool
@@ -1300,6 +1301,17 @@ class PaDecodeTraits:
             and not nhd_layout
             and not BF16_DECODE_NT_KV
             and not BF16_MTP_FUSED
+        )
+        # Their head-512/1024 multi-query tiles hold 418-479 of the 512
+        # registers, and the default occupancy scheduler then issues a K load
+        # and waits for it at once (head 512: six vmcnt(1) waits in a row per
+        # tile). The iterative ILP scheduling strategy keeps more loads in
+        # flight (compile_pa_decode_tile picks it). Single-query tiles stream
+        # at their memory roof and keep the default, as do the other head
+        # sizes (head 128: iterative ILP 0.98x; the streamed head-256
+        # four-M-tile tile: max ILP 0.88x).
+        WIDE_KV_ILP_SCHED = (
+            WIDE_KV_PAGE_BASE and query_length > 1 and head_dim in (512, 1024)
         )
         # gfx950 FP8 single-M-tile page-128 decode reads every V byte once:
         # stream V nontemporally. K stays cached: streaming it too slowed the
@@ -1723,6 +1735,7 @@ class PaDecodeTraits:
             QK_AGROUP=QK_AGROUP,
             BUFFER_KV=BUFFER_KV,
             WIDE_KV_PAGE_BASE=WIDE_KV_PAGE_BASE,
+            WIDE_KV_ILP_SCHED=WIDE_KV_ILP_SCHED,
             PAGE16_VPIPE=PAGE16_VPIPE,
             PAGE16_PAGES_FIRST=PAGE16_PAGES_FIRST,
             PAGE16_EARLY_K=PAGE16_EARLY_K,
