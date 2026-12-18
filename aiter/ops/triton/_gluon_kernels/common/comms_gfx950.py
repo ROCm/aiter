@@ -301,6 +301,12 @@ def pack_bf16(lo, hi):
 
 
 @gluon.jit
+def tagged(tag, v):
+    """The tagged word (tag << 32) | v of the 32-bit value v."""
+    return (tag.to(gl.int64) << 32) | v.to(gl.uint32, bitcast=True).to(gl.int64)
+
+
+@gluon.jit
 def fp8_pack4(a, b, c, d):
     """Four fp32 values in range to one dword of 4 e4m3 (round to nearest even)."""
     return gl.inline_asm_elementwise(
