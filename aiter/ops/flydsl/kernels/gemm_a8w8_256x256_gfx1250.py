@@ -122,6 +122,7 @@ def _sa_panel_stages(
     kpair,
     tile_m=256,
     tile_n=256,
+    b_scale_32x32=False,
 ):
     """Row-major A-scale panel width in K-steps. Persistent nb2 (C relocation) keeps one
     stage; nb4 with one K-tile per slot takes 16 (a 1-stage panel is a 4-byte-wide TDM
@@ -139,7 +140,18 @@ def _sa_panel_stages(
         if tile_n == 384:
             return 4
         return 4 if k_tiles_class == 0 else 8
-    return 16 if kpair == 1 and k_tiles_class >= 1 else 1
+    if kpair == 1 and k_tiles_class >= 1:
+        if not b_scale_32x32 and tile_m == 192:
+            return 8
+        return 16
+    if (
+        not b_scale_32x32
+        and kpair == 1
+        and k_tiles_class == 0
+        and persistent_n_tiles == 1
+    ):
+        return 4
+    return 1
 
 
 @flyc.jit
@@ -341,20 +353,30 @@ def launch_gemm_a8w8_256x256(
     UNROLL = KPAIR * num_buffers
     SUPER_K = tile_k * KPAIR
     # Pins pay off for mx32 and the 128x128 mx128 tile; larger mx128 tiles gain nothing or lose.
+    # For 1x32: skip pinning on 128x128 nb2 (pinning at v[512] halves occupancy 2->1 wave/SIMD)
+    # and 192x256 (unpinned + 8-stage scale panels run 5-8% faster).
     _PIN_VGPR_ACTIVE = const_expr(
         _HAS_SCHED_VGPR
         and not wide
+        and not (
+            mx32
+            and not b_scale_32x32
+            and (
+                (tile_m == 128 and tile_n == 128 and num_buffers == 2)
+                or (tile_m == 192 and tile_n == 256)
+            )
+        )
         and (mx32 or (tile_m == tile_n == 128 and persistent_n_tiles == 1))
     )
-    base_32x32 = (
-        b_scale_32x32
+    base_mx32 = (
+        mx32
         and persistent_n_tiles == 1
         and split_k == 1
         and not (a_preshuffle or a_scale_preshuffled or out_is_f16)
     )
-    plain_32x32 = base_32x32 and not (batched or fuse_quant_out)
-    small_32x32 = base_32x32 and tile_m == tile_n == 128
-    square = plain_32x32 and tile_m == tile_n == 256
+    plain_mx32 = base_mx32 and not (batched or fuse_quant_out)
+    small_mx32 = base_mx32 and tile_m == tile_n == 128
+    square = plain_mx32 and tile_m == tile_n == 256
     SA_PANEL_STAGES = (
         _sa_panel_stages(
             num_buffers,
@@ -364,13 +386,14 @@ def launch_gemm_a8w8_256x256(
             KPAIR,
             tile_m,
             tile_n,
+            b_scale_32x32,
         )
         if mx32 and not a_scale_preshuffled
         else 1
     )
     # Mid-K 128x128 has four slots of two K-tiles. Read a whole
     # revolution of A and B scales (32 bytes per row) in one panel.
-    if small_32x32 and k_tiles_class == 1:
+    if small_mx32 and k_tiles_class == 1:
         SA_PANEL_STAGES = num_buffers
     elif square and num_buffers == 4 and k_tiles_class == -1:
         # Small grids and single-panel K lose throughput with 32-byte loads.
@@ -1346,7 +1369,7 @@ def launch_gemm_a8w8_256x256(
             k_tiles_class <= 0
             or (k_tiles_class == 1 and (num_buffers == 2 or cluster_n < 4))
         )
-        dual_small = small_32x32 and k_tiles_class <= 1
+        dual_small = small_mx32 and k_tiles_class <= 1
         SEED_BANKS = 2 if const_expr(rectangular or dual_square or dual_small) else 1
 
         def _seed_bank(count, width):
@@ -1427,11 +1450,11 @@ def launch_gemm_a8w8_256x256(
         # (i, 2p + 1) for i = 0..7 while B pair p + 1 loads into the registers pair
         # p - 1 left. Each fragment is read from LDS once per K-tile: 427 LDS bytes
         # per WMMA against 512 for the 128x128 wave tile, and 213 TDM bytes against 256.
-        # The previous stage seeds A 0..5, B pair 0 and the scales; a stage loads A 6
-        # and 7 itself. In the last pass A fragment i retires at WMMA 2i + 1 and the
-        # next stage's A i loads W_WAR WMMAs later, so no ds_load overwrites registers
-        # that an in-flight WMMA still reads.
-        W_SEED_A = wmma_m_rep - 2
+        # The previous stage seeds A 0..3, B pair 0 and the scales; a stage loads A 4..7
+        # itself so peak live VGPRs stay under 1024 with zero scratch spill on FlyDSL >= 0.5.5.
+        # In the last pass A fragment i retires at WMMA 2i + 1 and the next stage's A i
+        # loads W_WAR WMMAs later, so no ds_load overwrites registers an in-flight WMMA reads.
+        W_SEED_A = wmma_m_rep - 4
         W_PASS = 2 * wmma_m_rep
         W_PAIRS = wmma_n_rep // 2
         W_WAR = 3

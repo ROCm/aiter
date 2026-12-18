@@ -688,8 +688,8 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         return Out
 
     out_is_f16 = 1 if out_dtype == "f16" else 0
-    # One M tile reads every weight byte once: stream B past the caches.
-    b_nt = m <= cfg["tile_m"]
+    # One M tile reads every weight byte once: stream B past the caches (1x32 only).
+    b_nt = (not w_scale_32x32) and m <= cfg["tile_m"]
     bmm_spec = (
         cfg["tile_m"],
         tile_n,
