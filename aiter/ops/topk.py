@@ -1026,6 +1026,15 @@ _SAMPLED_MAX_K = 2048
 # short ran up to 2.5x slower at 96..128 rows and 3.5x from 256.
 _SAMPLED_PREFILL_MAX_ROWS = 64
 
+# Past that cap, a caller that knows how far its rows reach says so with
+# `min_row_len` (a floor on every row's visible keys), and the door opens again
+# from this share of the pitch, as (numerator, denominator). gfx950, against
+# the per-row kernels, rows 65..4096, widths 131072..1M, k 512..2048, every row
+# ending at the floor or a causal run from it (bench_topk_select_routing.py
+# --grid prefill_hint): from 3/4 of the pitch `sampled` ran 0.27x-0.96x of
+# them, geomean 0.57x; from 1/2 up to 1.11x, from 1/4 up to 1.42x.
+_SAMPLED_PREFILL_MIN_ROW_SHARE = (3, 4)
+
 # topk_select's doors, against the backend its other rules pick there, for
 # uniform rows only: rows ending far short of a preallocated pitch ran up to
 # 5.3x slower than the kernels that follow the live length (rows ending in
@@ -1035,10 +1044,28 @@ _SAMPLED_WORK_MIN_K = 768
 _SAMPLED_MIN_WORK = 1 << 28
 
 
+def _rows_reach_pitch(min_row_len: int | None, stride0: int) -> bool:
+    """Whether a caller's floor on its rows' visible keys reaches the share of
+    the pitch from which `sampled` serves past the prefill row cap."""
+    if min_row_len is None:
+        return False
+    num, den = _SAMPLED_PREFILL_MIN_ROW_SHARE
+    return min_row_len * den >= stride0 * num
+
+
 def _should_use_sampled_prefill(
-    numRows: int, stride0: int, stride1: int, k: int, stable: bool, device: int
+    numRows: int,
+    stride0: int,
+    stride1: int,
+    k: int,
+    stable: bool,
+    device: int,
+    min_row_len: int | None = None,
 ) -> bool:
     """Whether top_k_per_row_prefill hands this call to `sampled`.
+
+    Past _SAMPLED_PREFILL_MAX_ROWS rows only with a `min_row_len` that reaches
+    _SAMPLED_PREFILL_MIN_ROW_SHARE of the pitch (`_rows_reach_pitch`).
 
     stride1 is tested here because topk_sampled_supports() only takes
     (numRows, stride0, k) and cannot see it. The mb/ob path ignores stride1,
@@ -1056,7 +1083,9 @@ def _should_use_sampled_prefill(
     floor = _sampled_min_width(device)
     if floor is None or stride0 < floor:
         return False
-    if numRows > _SAMPLED_PREFILL_MAX_ROWS:
+    if numRows > _SAMPLED_PREFILL_MAX_ROWS and not _rows_reach_pitch(
+        min_row_len, stride0
+    ):
         return False
     # Last: the environment lookup costs more than every test above together.
     if os.environ.get("AITER_DISABLE_TOPK_SAMPLED", "0") == "1":
@@ -1104,6 +1133,62 @@ def _sampled_takes(
     return _sampled_supports_cached(rows, pitch, k, device)
 
 
+def top_k_per_row_prefill_uses_sampled(
+    numRows: int,
+    stride0: int,
+    k: int = 2048,
+    *,
+    stride1: int = 1,
+    stable: bool = False,
+    min_row_len: int | None = None,
+    device: int | torch.device | None = None,
+) -> bool:
+    """Whether top_k_per_row_prefill, given the same arguments, hands the call to
+    `sampled`: what a caller asks first to size the scratch it passes as
+    `workspace` (topk_sampled_workspace_size(numRows, stride0, k) bytes).
+    `device` is the logits' GPU, the current one when None."""
+    if isinstance(device, torch.device):
+        device = device.index
+    if device is None:
+        device = torch.cuda.current_device()
+    _check_min_row_len(min_row_len)
+    return _should_use_sampled_prefill(
+        numRows, stride0, stride1, k, stable, device, min_row_len
+    )
+
+
+def _check_min_row_len(min_row_len: int | None) -> None:
+    if min_row_len is not None and min_row_len < 0:
+        raise ValueError(f"min_row_len must be >= 0, got {min_row_len}")
+
+
+def _sampled_workspace_fits(
+    workspace: torch.Tensor | None,
+    logits: torch.Tensor,
+    numRows: int,
+    stride0: int,
+    k: int,
+) -> bool:
+    """Whether `sampled` can run on a caller's `workspace`: None (aiter's own
+    scratch) or a buffer at least its size. A smaller one is the explicit
+    fallback: the call takes the per-row paths, never an allocation of its own.
+    A buffer `sampled` could not take at any size raises."""
+    if workspace is None:
+        return True
+    if workspace.device != logits.device or not workspace.is_contiguous():
+        raise ValueError(
+            "top_k_per_row_prefill: workspace must be a contiguous tensor on "
+            f"{logits.device}"
+        )
+    if workspace.data_ptr() % 256 != 0:
+        raise ValueError(
+            "top_k_per_row_prefill: workspace must start 256-byte aligned, got "
+            f"data_ptr % 256 = {workspace.data_ptr() % 256}"
+        )
+    size = _sampled_workspace_size_cached(numRows, stride0, k)
+    return workspace.numel() * workspace.element_size() >= size
+
+
 def top_k_per_row_prefill(
     logits: torch.Tensor,
     rowStarts: torch.Tensor,
@@ -1115,6 +1200,9 @@ def top_k_per_row_prefill(
     stride1: int,
     k: int = 2048,
     stable: bool = False,
+    *,
+    min_row_len: int | None = None,
+    workspace: torch.Tensor | None = None,
 ) -> None:
     """Per-row top-k (prefill). Both the multi-block and one-block paths run on a
     caller-provided workspace allocated (and cached) on the Python side, so the
@@ -1129,15 +1217,28 @@ def top_k_per_row_prefill(
 
     Shapes _should_use_sampled_prefill accepts go to top_k_per_row_prefill_sampled
     instead. Set AITER_DISABLE_TOPK_SAMPLED=1 to keep every call on the paths
-    below."""
+    below.
+
+    `min_row_len` is the caller's floor on every row's visible keys
+    (rowEnds - rowStarts), which this entry cannot read without a device sync.
+    Past _SAMPLED_PREFILL_MAX_ROWS rows it lets `sampled` serve rows that reach
+    _SAMPLED_PREFILL_MIN_ROW_SHARE of the pitch, where it is faster; the rows'
+    real bounds still apply, so a floor set too high costs time, never results.
+
+    `workspace` is the caller's scratch for `sampled`, of at least
+    topk_sampled_workspace_size(numRows, stride0, k) bytes, 256-byte aligned.
+    With one too small the call takes the paths below instead of allocating;
+    top_k_per_row_prefill_uses_sampled says beforehand whether it would route
+    to `sampled`. The paths below keep their own workspaces."""
     # Ahead of the FlyDSL check: behind it this was unreachable, since FlyDSL
     # served every shape tested, M=4096 N=65536 included.
     # No layout check on this path: the paths below take the same raw data
     # pointers, rows of k and dense int32 bounds, so a malformed tensor reaches
     # the same memory either way. top_k_per_row_prefill_sampled validates.
+    _check_min_row_len(min_row_len)
     if _should_use_sampled_prefill(
-        numRows, stride0, stride1, k, stable, logits.get_device()
-    ):
+        numRows, stride0, stride1, k, stable, logits.get_device(), min_row_len
+    ) and _sampled_workspace_fits(workspace, logits, numRows, stride0, k):
         # Reached with the caller's own bounds, so the ragged kernels stay.
         return _sampled_run(
             logits,
@@ -1149,7 +1250,7 @@ def top_k_per_row_prefill(
             stride0,
             stride1,
             k,
-            None,
+            workspace,
             True,
             False,
         )
