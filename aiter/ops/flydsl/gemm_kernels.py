@@ -294,7 +294,11 @@ def flydsl_hgemm(
     k_stagger: int = 0,
     b_non_temporal: bool = False,
     bpreshuffle: bool = False,
-) -> torch.Tensor:
+    k_out: torch.Tensor | None = None,
+    v_out: torch.Tensor | None = None,
+    k_rope: torch.Tensor | None = None,
+    split_sizes: tuple[int, int] | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Run the A16W16 kernel with AITER's ``B[N, K]`` convention.
 
     On gfx950 ft/ht/hti, ``k_stagger`` rotates each workgroup's K traversal
@@ -329,6 +333,9 @@ def flydsl_hgemm(
     partials are summed in split order (deterministic).
     For both ring policies ``bpreshuffle=True`` reads AITER's
     ``shuffle_weight(w, (16, 16))`` layout in place; otherwise B is row-major.
+    On gfx1250 ft/ht/hti, ``split_sizes=(k_size, v_size)`` stores the output
+    into ``k_out`` and ``v_out`` heads, with ``k_rope`` in every K head's tail,
+    and returns ``(k_out, v_out)``; see ``gemm_a16w16_gfx1250.gemm_a16w16``.
     """
 
     if policy not in (
@@ -360,6 +367,10 @@ def flydsl_hgemm(
     _validate_b_non_temporal(b_non_temporal, gfx, policy)
     if not flydsl_hgemm_policy_runs_on(policy, gfx):
         raise RuntimeError(f"FlyDSL HGEMM policy {policy!r} has no kernel for {gfx}")
+    if split_sizes is not None and (
+        gfx not in ("gfx1250", "gfx1250-strict") or policy not in ("ft", "ht", "hti")
+    ):
+        raise ValueError("split-cat outputs require a gfx1250 FT/HT HGEMM policy")
     if policy in TDM_POLICIES:
         if k_waves != 1 or out_dtype not in (None, a.dtype):
             raise ValueError(
@@ -561,6 +572,10 @@ def flydsl_hgemm(
                 num_buffers=stages,
                 split_k=split_k,
                 main_loop_unroll=policy in ("ht", "hti"),
+                k_out=k_out,
+                v_out=v_out,
+                k_rope=k_rope,
+                split_sizes=split_sizes,
             )
 
     if not a.is_contiguous():
