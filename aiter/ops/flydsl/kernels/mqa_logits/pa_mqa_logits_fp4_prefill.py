@@ -797,7 +797,7 @@ def build_pa_mqa_logits_fp4_prefill_module(
             nt0_init_scalars = []
             for v in nt0_accs_init:
                 vv = fx.Vector(v)
-                for i in range(4):
+                for i in range_constexpr(4):
                     nt0_init_scalars.append(vv[i])
 
             # === Main loop: chunk_count - 1 iterations ===
@@ -837,7 +837,7 @@ def build_pa_mqa_logits_fp4_prefill_module(
                 nt0_next_scalars = []
                 for v in nt0_accs_next:
                     vv = fx.Vector(v)
-                    for i in range(4):
+                    for i in range_constexpr(4):
                         nt0_next_scalars.append(vv[i])
 
                 results = yield (
