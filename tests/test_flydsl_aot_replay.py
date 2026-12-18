@@ -399,7 +399,7 @@ def test_mx128_compute_row_replays_offset_scale_variant(tmp_path, monkeypatch):
 def test_mx128_partial_n_compute_row_replays_bf16_and_fp16_scale_variants(
     tmp_path, monkeypatch
 ):
-    """Partial-N MX128 compute rows replay BF16 and FP16 for both scale alignments."""
+    """Partial-N MX128 compute rows replay BF16/FP16 x aligned/offset x row-major/apre."""
     from aiter.aot.flydsl import gemm
     from aiter.ops import gemm_op_a8w8
 
@@ -418,7 +418,7 @@ def test_mx128_partial_n_compute_row_replays_bf16_and_fp16_scale_variants(
     with dry_run("gfx1250", 256, python_ops=True), replay.identified_kernels() as keys:
         for job in jobs:
             gemm.replay(job)
-    assert len(keys) == 4  # BF16/FP16 x aligned/1-byte-offset A-scale.
+    assert len(keys) == 8  # BF16/FP16 x aligned/offset x row-major/borrowed apre.
 
 
 @pytest.mark.parametrize("inst_prefetch", [True, False])

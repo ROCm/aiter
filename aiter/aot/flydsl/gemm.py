@@ -655,10 +655,19 @@ def _variants(table: Table, job: dict, flydsl: bool) -> list[dict]:
                     % (cfg["tile_n"] * cfg["cluster_n"] * cfg["persistent_n_tiles"])
                     != 0
                 ):
-                    variants.append({**dense, "outdtype": "float16"})
-                    variants.append(
-                        {**dense, "outdtype": "float16", "offset_scale": True}
-                    )
+                    for extra in (
+                        {"outdtype": "float16"},
+                        {"outdtype": "float16", "offset_scale": True},
+                        {"a_preshuffle": True},
+                        {"a_preshuffle": True, "offset_scale": True},
+                        {"a_preshuffle": True, "outdtype": "float16"},
+                        {
+                            "a_preshuffle": True,
+                            "outdtype": "float16",
+                            "offset_scale": True,
+                        },
+                    ):
+                        variants.append({**dense, **extra})
         if (rows, cols) == (1, 32) and _unsplit_8wave(job["kernel_name"]):
             variants.append({"x_block": 32, "scales_preshuffled": True})
         return variants

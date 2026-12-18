@@ -423,9 +423,18 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     a_rows, K = XQ.shape
     M = Out.shape[0] if a_preshuffle else a_rows
     N = WQ.shape[0]
-    if Out.shape != (M, N) or Out.device != XQ.device:
+    dev = XQ.device
+    if dev.type != "cuda" or any(
+        t.device != dev
+        for t in (WQ, x_scale, w_scale, Out)
+        + (() if y_scale_out is None else (y_scale_out,))
+    ):
         raise ValueError(
-            f"[FlyDSL gfx1250 mxfp8] expected Out ({M}, {N}) on {XQ.device}, "
+            "[FlyDSL gfx1250 mxfp8] inputs, scales and output must be on the same GPU"
+        )
+    if Out.shape != (M, N):
+        raise ValueError(
+            f"[FlyDSL gfx1250 mxfp8] expected Out ({M}, {N}) on {dev}, "
             f"got {tuple(Out.shape)} on {Out.device}"
         )
     # A one-row view may have an arbitrary unused row stride.

@@ -331,6 +331,22 @@ def test_gfx1250_specialization_keys_include_device_and_offset(monkeypatch):
             ptpc.run_preshuffle_gemm_a8_gfx1250(
                 x_pad, w_nc, sa, sb, out, 16, 64, 128, num_buffers=2, m_warp=1, n_warp=2
             )
+        with pytest.raises(ValueError, match="same GPU"):
+            ptpc.run_preshuffle_gemm_a8_gfx1250(
+                x_pad,
+                w_ok,
+                torch.empty((16,), dtype=torch.float32, device="cpu"),
+                sb,
+                out,
+                16,
+                64,
+                128,
+                num_buffers=2,
+                m_warp=1,
+                n_warp=2,
+                split_k=4,
+                fused_splitk=True,
+            )
 
         # Padded-row XQ keeps zero-copy stride(0) == 1024 and carries XQ.device in key.
         ptpc.run_preshuffle_gemm_a8_gfx1250(

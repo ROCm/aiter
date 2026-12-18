@@ -134,6 +134,15 @@ def run_preshuffle_gemm_a8_gfx1250(
     if XQ.element_size() != 1 or WQ.element_size() != 1:
         raise RuntimeError("[FlyDSL gfx1250] A/B must be 1-byte fp8 storage")
 
+    dev = XQ.device
+    if dev.type != "cuda" or any(
+        t.device != dev
+        for t in (WQ, x_scale, w_scale, Out) + (() if partials is None else (partials,))
+    ):
+        raise ValueError(
+            "[FlyDSL gfx1250] inputs, scales, output and partials must be on the same GPU"
+        )
+
     M, K = XQ.shape
     N = WQ.shape[0]
     if K != WQ.shape[1]:
