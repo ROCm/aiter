@@ -1020,7 +1020,8 @@ def silu_mul_f32(g, u, swiglu_limit=0.0, fast=False, afn=False):
 def situv2_mul_f32(g, u, situ_beta, situ_linear_beta):
     """SiTUv2 (Kimi-K3 hidden_act="situ") of gate g and up u, with compile-time beta / linear_beta:
     beta * tanh(g / beta) * sigmoid(g) * linear_beta * tanh(u / linear_beta). No hard clamp (tanh
-    self-saturates). The staged GEMM1 epilogue (SiluQuantEpilogue._act_mul) and the fused kernels share it.
+    self-saturates). The large-input GEMM1 epilogue (SiluQuantEpilogue._act_mul) and the ring GEMM1
+    (gated_act_f32) share it.
     """
     return situ_mul(
         g,

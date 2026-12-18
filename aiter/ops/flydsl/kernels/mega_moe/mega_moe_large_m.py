@@ -6302,7 +6302,7 @@ def bind_mega_moe_large_m(*, model_dim, inter_dim, experts_per_rank, fuse_npes,
         a_dtype=a_dtype, w1_gate_up_separated=bool(w1_gate_up_separated),
         **({"shared_add": True} if shared_add else {}),
         **({"shared_ksplit": int(shared_ksplit), "shared_plan": tuple(shared_plan)} if shared_ksplit else {}),
-        # (Passed only for SiTUv2: the SiLU kernels keep their cache keys.)
+        # (Passed for every act but SiLU: the SiLU kernels keep their cache keys.)
         **({"act": act, "situ_beta": float(situ_beta), "situ_linear_beta": float(situ_linear_beta)}
            if act != "silu" else {}),
     )
@@ -6471,7 +6471,7 @@ class LargeMRuntime:
                 "past the layout's small-input ones (mega_moe_config.large_m_layout_mtpr)"
             )
         # The GEMM1 epilogue's activation and SiTUv2's compile-time constants (bind_mega_moe_large_m passes them on
-        # for SiTUv2 only).
+        # for every act but SiLU).
         self._act_kw = {"act": act, "situ_beta": float(situ_beta), "situ_linear_beta": float(situ_linear_beta)}
         self.rank = int(rank)
         self.world_size = int(world_size)
