@@ -437,6 +437,21 @@ def fused_moe(
     shared weight/scale tensors and dispatches through the gfx950 FHMoE path.
     Inputs must satisfy the contracts documented in :mod:`aiter.fhmoe`.
 
+    ``swiglu_limit`` clamps the activation's inputs (the gate from above, the up
+    projection on both sides). How it reads depends on the activation:
+
+    * SiLU: a positive finite value clamps at that value; None, 0 and inf do not
+      clamp.
+    * Swiglu: None and 0 clamp at its default, 7.0 (the GPT-OSS clamp); inf does not
+      clamp; any other positive value clamps at that value.
+    * Any other activation, and a g1u0 (ungated) call, has no clamp and ignores it.
+
+    A negative or NaN value raises for SiLU and Swiglu.
+    ``aiter.ops.moe_limits.activation_clamp`` gives the clamp a call asks for. Until
+    aiter.moev2 serves every call, the legacy code does not follow this everywhere:
+    its CK and ASM kernels clamp a Swiglu at 7.0 whatever the limit, and it accepts a
+    negative Swiglu limit.
+
     ``clamp_shared`` is an FHMoE model-semantic input. The default ``True``
     applies the configured SiLU clamp to routed and shared experts. ``False``
     changes only the shared expert to unclamped SiLU; routed experts still use
@@ -990,8 +1005,11 @@ def fused_moe_(
       reads it here only to keep its gfx1201 small-M kernel off split calls,
       and it moves no more than the order of the K sums, so a provider may
       ignore it.
-    * ``swiglu_limit`` of None, 0 (vLLM's spelling) or inf is no clamp for
-      SiLU.
+    * ``swiglu_limit`` reads as the public ``fused_moe`` says
+      (``aiter.ops.moe_limits.activation_clamp``): for SiLU, None, 0 (vLLM's
+      spelling) and inf are no clamp; for Swiglu, None and 0 are the default clamp
+      7.0 and inf is no clamp; other activations and g1u0 calls ignore it. A
+      provider must apply exactly that clamp or decline the call.
     * ``deterministic=True`` asks for a result bitwise independent of the
       batch and of the run (see the public ``fused_moe``). A provider whose
       reduction order is not fixed must decline it.
