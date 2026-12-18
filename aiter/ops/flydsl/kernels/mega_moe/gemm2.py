@@ -27,7 +27,7 @@ from ..mxfp4_gemm_common import (
     lds_vec_load,
 )
 from ..tensor_shim import buf_copy_load, ptr_buf_tensor
-from .gemm_util import MfmaScaleGU, wait_lds_barrier
+from .gemm_util import MfmaScaleGU, wait_lds_barrier, wave_uniform_i64
 
 
 def scale_view(
@@ -48,13 +48,15 @@ def scale_view(
     return fx.rocdl.make_buffer_tensor(view, max_size=False)
 
 
-def scale_mma_atoms(a_dtype):
-    """16 (opselA,opselB) scaled-MFMA atoms; A elem is fp8/fp4, B is fp4."""
+def scale_mma_atoms(a_dtype, w_dtype="fp4"):
+    """16 (opselA,opselB) scaled-MFMA atoms; A elem is fp8/fp4, B is fp4/fp8."""
+    assert w_dtype in ("fp4", "fp8")
     elem_a = Float8E4M3FN if a_dtype == "fp8" else Float4E2M1FN
+    elem_b = Float8E4M3FN if w_dtype == "fp8" else Float4E2M1FN
     return {
         (osa, osb): fx.make_mma_atom(
             fx.rocdl.cdna4.MFMA_Scale(
-                16, 16, 128, elem_a, Float4E2M1FN, opsel_a=osa, opsel_b=osb
+                16, 16, 128, elem_a, elem_b, opsel_a=osa, opsel_b=osb
             )
         )
         for osa in range(4)
@@ -249,6 +251,7 @@ def gemm2_compute_v2(
     a_scale_lds=False,
     fold_rows=0,
     fold=None,
+    w_dtype="fp4",
 ):
     """Run GEMM2, optionally using an explicitly selected expert row/tile.
 
@@ -278,6 +281,9 @@ def gemm2_compute_v2(
     rg_off = 0
     kScaleSubBlocks = max(1, kMChunks // 2)
     is_f8_a = a_dtype == "fp8"  # only the A path differs
+    is_f8_w = w_dtype == "fp8"
+    assert is_f8_w or w_dtype == "fp4"
+    b_loads_per_half = 2 if is_f8_w else 1
     a_pack = 1 if is_f8_a else 2
     KH_TILE_A = BK // a_pack
     slot_rows = BM + fold_rows
@@ -293,7 +299,7 @@ def gemm2_compute_v2(
     N_OUT_rt = fx.Int32(i32_hidden)
     kbs_per_expert_dw = (N_OUT_rt // 32) * kBS_stride_n0_dw  # (N_OUT//16//2)*stride
     num_n_blocks = N_OUT_rt // fx.Int32(BN)
-    KH4 = K_rt // 8  # i32 col stride (= K_HALF//4)
+    KH4 = K_rt // (4 if is_f8_w else 8)  # i32 col stride (= K_BYTES_B // 4)
     K_SCALE_CHUNKS_MAX = INTER_MAX // 256
     kFenceEvery = (aStages - kStages) if g2_deep_a_pipeline else 1
     assert kFenceEvery >= 1
@@ -328,7 +334,7 @@ def gemm2_compute_v2(
     lane_mod_16 = lane % 16
 
     s_aq_base = lds_base_i32
-    mma_atoms = scale_mma_atoms(a_dtype)
+    mma_atoms = scale_mma_atoms(a_dtype, w_dtype)
 
     # A activation: global->LDS DMA (issue_a_load_lds), then LDS->reg ds-read (issue_a_ds_read).
     A_NDW = (
@@ -461,15 +467,28 @@ def gemm2_compute_v2(
         return out
 
     # Stream B weights and scales through registers so use_nt reaches the ISA cache policy.
-    bq_buffer = ptr_buf_tensor(arg_bq, fx.Int32, unit_elems=4)
-
-    bq_base_dw = [
-        rocdl.readfirstlane(
-            T.i32,
-            (e * N_OUT_rt + n_block_idx * BN + wave * (BN // NW) + j * 16) * KH4,
+    if const_expr(is_f8_w):
+        e_u = fx.Int32(rocdl.readfirstlane(T.i32, e))
+        bq_e_addr = wave_uniform_i64(
+            fx.Int64(arg_bq) + fx.Int64(e_u) * fx.Int64(N_OUT_rt) * fx.Int64(K_rt)
         )
-        for j in range_constexpr(numAccN)
-    ]
+        bq_buffer = ptr_buf_tensor(bq_e_addr, fx.Int32, unit_elems=4)
+        bq_base_dw = [
+            rocdl.readfirstlane(
+                T.i32,
+                (n_block_idx * BN + wave * (BN // NW) + j * 16) * KH4,
+            )
+            for j in range_constexpr(numAccN)
+        ]
+    else:
+        bq_buffer = ptr_buf_tensor(arg_bq, fx.Int32, unit_elems=4)
+        bq_base_dw = [
+            rocdl.readfirstlane(
+                T.i32,
+                (e * N_OUT_rt + n_block_idx * BN + wave * (BN // NW) + j * 16) * KH4,
+            )
+            for j in range_constexpr(numAccN)
+        ]
 
     mni_base = n_block_idx * (BN // 16 // 2) + wave * (BN // (16 * NW) // 2)
     bscale_views = [
@@ -482,19 +501,20 @@ def gemm2_compute_v2(
         for mw in range_constexpr(nPairs)
     ]
 
-    frag_tmpl = fx.make_rmem_tensor(4, Int32)
+    frag_tmpl = fx.make_rmem_tensor(8 if is_f8_w else 4, Int32)
     # B-scale word template shares the A-scale layout (sc_frag_tmpl).
 
     def issue_b_load_into(bqf, bsf, kt_rt):
         # Issue B-weight + B-scale vmem loads for K-tile kt_rt into the given (per-stage) fragments.
+        half_stride_dw = 512 if is_f8_w else 256
         for j in range_constexpr(numAccN):
             for half in range_constexpr(kHalves):
                 bq_off_dw = (
                     bq_base_dw[j]
                     + lane_div_16 * fx.Int32(64)
                     + lane_mod_16 * fx.Int32(4)
-                    + kt_rt * fx.Int32(kHalves * 256)
-                    + fx.Int32(half * 256)
+                    + kt_rt * fx.Int32(kHalves * half_stride_dw)
+                    + fx.Int32(half * half_stride_dw)
                 )
                 load_mask = None
                 if const_expr(has_pad):
@@ -514,17 +534,37 @@ def gemm2_compute_v2(
                     unit_elems=4,
                     cache_modifier=2 if use_nt else 0,
                 )
-                bq_vec = (
-                    fx.Vector.from_elements(
-                        [
-                            load_mask.select(loaded_bq[i], fx.Int32(0))
-                            for i in range_constexpr(4)
-                        ],
-                        fx.Int32,
+                if const_expr(is_f8_w):
+                    safe_bq_off_dw_hi = (
+                        load_mask.select(bq_off_dw + fx.Int32(256), fx.Int32(0))
+                        if load_mask is not None
+                        else bq_off_dw + fx.Int32(256)
                     )
-                    if load_mask is not None
-                    else loaded_bq
-                )
+                    loaded_bq_hi = buf_copy_load(
+                        bq_buffer,
+                        safe_bq_off_dw_hi // fx.Int32(4),
+                        fx.Int32,
+                        unit_elems=4,
+                        cache_modifier=2 if use_nt else 0,
+                    )
+                    elems = [loaded_bq[i] for i in range_constexpr(4)] + [
+                        loaded_bq_hi[i] for i in range_constexpr(4)
+                    ]
+                    if load_mask is not None:
+                        elems = [load_mask.select(v, fx.Int32(0)) for v in elems]
+                    bq_vec = fx.Vector.from_elements(elems, fx.Int32)
+                else:
+                    bq_vec = (
+                        fx.Vector.from_elements(
+                            [
+                                load_mask.select(loaded_bq[i], fx.Int32(0))
+                                for i in range_constexpr(4)
+                            ],
+                            fx.Int32,
+                        )
+                        if load_mask is not None
+                        else loaded_bq
+                    )
                 bqf[j][half].store(Vec(bq_vec))
         chunk_kt = (
             kt_rt
@@ -645,8 +685,12 @@ def gemm2_compute_v2(
             if const_expr(a_scale_lds):
                 # Step 0: the A-scale copy (older than the A preload) is done once only this step's B loads and
                 # the newest A copy are in flight; later steps have nothing older in flight (no wait).
-                fx.rocdl.s_waitcnt(vmcnt=numAccN * kHalves + nPairs + BM // NW // (64 // (KH_TILE_A // 16))
-                    + (1 if const_expr(fold_rows) else 0))
+                fx.rocdl.s_waitcnt(
+                    vmcnt=numAccN * kHalves * b_loads_per_half
+                    + nPairs
+                    + BM // NW // (64 // (KH_TILE_A // 16))
+                    + (1 if const_expr(fold_rows) else 0)
+                )
             gpu.barrier()
             if const_expr(a_scale_lds):
                 # Scale reads ahead of the A reads (LDS returns in order, so the first MFMA's lgkmcnt only
@@ -880,28 +924,88 @@ def _u128_pipe(mfma, a_load, acc, b_prev, sa, sb, base, load_next, m_rep, nacc, 
     return acc, b_next
 
 
-def _u128_b_loaders(arg_bq, arg_bscale, e, n_block_idx, lane, wave, *, BN, NW, INTER, N_OUT, use_nt):
-    """gemm2_compute_u128's weight loads of expert e and n-block n_block_idx: (load_ni(ni, kt), load_sb(kt))."""
+def _u128_pipe_km(mfma, a_load, acc, b_prev, sa, sb, base, load_next_k, m_rep, nacc):
+    """K-half-major pipe for gemm2_compute_u128 (used by FP8 weights so B stays single-buffered)."""
+    b_next = [[None, None] for _ in range(nacc)]
+    order = [(ksub, mi) for ksub in range(2) for mi in range(m_rep)]
+    a_nxt = a_load(order[0][1], order[0][0], base)
+    for oi in range_constexpr(len(order)):
+        ksub, mi = order[oi]
+        a_op = a_nxt
+        if const_expr(oi + 1 < len(order)):
+            a_nxt = a_load(order[oi + 1][1], order[oi + 1][0], base)
+        for ni in range_constexpr(nacc):
+            aidx = mi * nacc + ni
+            acc[aidx] = mfma._mfma(
+                a_op,
+                b_prev[ni][ksub],
+                acc[aidx],
+                sa[mi // 2],
+                sb[ni // 2],
+                ksub,
+                mi % 2,
+                ni % 2,
+            )
+            if const_expr(load_next_k is not None and mi == m_rep - 1):
+                b_next[ni][ksub] = load_next_k(ni, ksub)
+    return acc, b_next
+
+
+def _u128_b_loaders(arg_bq, arg_bscale, e, n_block_idx, lane, wave, *, BN, NW, INTER, N_OUT, use_nt, w_dtype="fp4"):
+    """gemm2_compute_u128's weight loads of expert e and n-block n_block_idx: (load_ni, load_pack, load_sb)."""
+    is_f8_w = w_dtype == "fp8"
+    assert is_f8_w or w_dtype == "fp4"
     NACC = (BN // NW) // 16
     NB_SC = NACC // 2
     kc = INTER // 256
     lane_div_16 = lane // 16
     lane_mod_16 = lane % 16
-    bq_buffer = ptr_buf_tensor(arg_bq, fx.Int32, unit_elems=4)
-    bq_base_dw = [
-        rocdl.readfirstlane(T.i32,
-            (e * fx.Int32(N_OUT) + n_block_idx * BN + wave * (BN // NW) + j * 16) * fx.Int32(INTER // 8))
-        for j in range_constexpr(NACC)
-    ]
+    if const_expr(is_f8_w):
+        e_u = fx.Int32(rocdl.readfirstlane(T.i32, e))
+        bq_e_addr = wave_uniform_i64(
+            fx.Int64(arg_bq) + fx.Int64(e_u) * fx.Int64(N_OUT * INTER)
+        )
+        bq_buffer = ptr_buf_tensor(bq_e_addr, fx.Int32, unit_elems=4)
+        bq_base_dw = [
+            rocdl.readfirstlane(
+                T.i32,
+                (n_block_idx * BN + wave * (BN // NW) + j * 16) * fx.Int32(INTER // 4),
+            )
+            for j in range_constexpr(NACC)
+        ]
+    else:
+        bq_buffer = ptr_buf_tensor(arg_bq, fx.Int32, unit_elems=4)
+        bq_base_dw = [
+            rocdl.readfirstlane(T.i32,
+                (e * fx.Int32(N_OUT) + n_block_idx * BN + wave * (BN // NW) + j * 16) * fx.Int32(INTER // 8))
+            for j in range_constexpr(NACC)
+        ]
+
+    cm = 2 if use_nt else 0
+
+    def load_pack(ni, kt, half):
+        if const_expr(is_f8_w):
+            off_dw = (
+                bq_base_dw[ni]
+                + lane_div_16 * fx.Int32(64)
+                + lane_mod_16 * fx.Int32(4)
+                + kt * fx.Int32(1024)
+                + fx.Int32(half * 512)
+            )
+            lo = buf_copy_load(bq_buffer, off_dw // fx.Int32(4), fx.Int32, unit_elems=4, cache_modifier=cm)
+            hi = buf_copy_load(
+                bq_buffer, (off_dw + fx.Int32(256)) // fx.Int32(4), fx.Int32, unit_elems=4, cache_modifier=cm
+            )
+            return Vec.from_elements(
+                [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]], fx.Int32
+            )
+        off_dw = (bq_base_dw[ni] + lane_div_16 * fx.Int32(64) + lane_mod_16 * fx.Int32(4)
+            + kt * fx.Int32(512) + fx.Int32(half * 256))
+        return Vec(buf_copy_load(bq_buffer, off_dw // fx.Int32(4), fx.Int32, unit_elems=4,
+            cache_modifier=cm))
 
     def load_ni(ni, kt):
-        out = []
-        for half in range_constexpr(2):
-            off_dw = (bq_base_dw[ni] + lane_div_16 * fx.Int32(64) + lane_mod_16 * fx.Int32(4)
-                + kt * fx.Int32(512) + fx.Int32(half * 256))
-            out.append(Vec(buf_copy_load(bq_buffer, off_dw // fx.Int32(4), fx.Int32, unit_elems=4,
-                cache_modifier=2 if use_nt else 0)))
-        return out
+        return [load_pack(ni, kt, half) for half in range_constexpr(2)]
 
     kbs_stride = kc * 64
     mni_base = n_block_idx * (BN // 16 // 2) + wave * (BN // (16 * NW) // 2)
@@ -921,29 +1025,32 @@ def _u128_b_loaders(arg_bq, arg_bscale, e, n_block_idx, lane, wave, *, BN, NW, I
             out.append(Vec(f.load())[0])
         return out
 
-    return load_ni, load_sb
+    return load_ni, load_pack, load_sb
 
 
-def u128_pf_words(BN, NW):
+def u128_pf_words(BN, NW, w_dtype="fp4"):
     """i32 words of a gemm2_compute_u128 prefetch: the first step's weight halves, its weight-scale words and the
     raw expert id."""
+    assert w_dtype in ("fp4", "fp8")
     nacc = (BN // NW) // 16
-    return nacc * 2 * 4 + nacc // 2 + 1
+    b_ndw = 8 if w_dtype == "fp8" else 4
+    return nacc * 2 * b_ndw + nacc // 2 + 1
 
 
-def _u128_pf_flat(b0, sb0, e_raw):
+def _u128_pf_flat(b0, sb0, e_raw, b_ndw=4):
     out = []
     for ni_list in b0:
         for h in ni_list:
-            out += [h[i] for i in range_constexpr(4)]
+            out += [h[i] for i in range_constexpr(b_ndw)]
     return out + list(sb0) + [e_raw]
 
 
 def gemm2_u128_prefetch(lds_base_i32, arg_bq, arg_bscale, arg_aq, arg_ascale, m_tile, n_block_idx, e_raw, lane, wave,
-    *, ROWS, BN, NW, INTER, N_OUT, use_nt, experts_per_rank, as_lds_off):
+    *, ROWS, BN, NW, INTER, N_OUT, use_nt, experts_per_rank, as_lds_off, w_dtype="fp4"):
     """What gemm2_compute_u128 issues ahead of its first K-step, for a later call with ``pre`` set: the m-tile's A
     scales and first A step (LDS copies), and the first step's weights and weight scales of expert ``e_raw``
-    (% experts_per_rank) and n-block ``n_block_idx`` (returned as u128_pf_words(BN, NW) i32 words)."""
+    (% experts_per_rank) and n-block ``n_block_idx`` (returned as u128_pf_words(BN, NW, w_dtype) i32 words)."""
+    b_ndw = 8 if w_dtype == "fp8" else 4
     NACC = (BN // NW) // 16
     m_row = m_tile * fx.Int32(ROWS)
     a_atom = fx.make_copy_atom(fx.rocdl.cdna4.BufferLoadAsyncLDS128b(), 128)
@@ -952,16 +1059,17 @@ def gemm2_u128_prefetch(lds_base_i32, arg_bq, arg_bscale, arg_aq, arg_ascale, m_
     issue_a_load_lds_dt(arg_aq, lds_base_i32, 0, fx.Int32(0), m_row, wave, lane, True, 256, fx.Int32(INTER),
         BM=ROWS, NW=NW, slot_rows=ROWS, atom=a_atom)
     e = e_raw % fx.Int32(experts_per_rank) if experts_per_rank != 0 else e_raw
-    load_ni, load_sb = _u128_b_loaders(arg_bq, arg_bscale, e, n_block_idx, lane, wave, BN=BN, NW=NW, INTER=INTER,
-        N_OUT=N_OUT, use_nt=use_nt)
+    load_ni, _load_pack, load_sb = _u128_b_loaders(arg_bq, arg_bscale, e, n_block_idx, lane, wave, BN=BN, NW=NW, INTER=INTER,
+        N_OUT=N_OUT, use_nt=use_nt, w_dtype=w_dtype)
     b0 = [load_ni(ni, fx.Int32(0)) for ni in range_constexpr(NACC)]
-    return _u128_pf_flat(b0, load_sb(fx.Int32(0)), e_raw)
+    return _u128_pf_flat(b0, load_sb(fx.Int32(0)), e_raw, b_ndw=b_ndw)
 
 
 # fmt: off
 @flyc.jit
 def gemm2_compute_u128(lds_base_i32, arg_bq, arg_bscale, arg_eids, arg_aq, arg_ascale, m_tile, n_block_idx, lane,
-    wave, *, ROWS, BN, NW, INTER, N_OUT, use_nt, experts_per_rank, as_lds_off, a_look=0, w_groups=0, pre=None):
+    wave, *, ROWS, BN, NW, INTER, N_OUT, use_nt, experts_per_rank, as_lds_off, a_look=0, w_groups=0, pre=None,
+    w_dtype="fp4"):
 # fmt: on
     """GEMM2 of one ``ROWS``-row m-tile x one n-block with GEMM1's K-loop structure (gemm1.do_tile, async A copy).
 
@@ -974,6 +1082,10 @@ def gemm2_compute_u128(lds_base_i32, arg_bq, arg_bscale, arg_eids, arg_aq, arg_a
     flag is set, gemm2_u128_prefetch issued them already and ``words`` (a Vec, its first u128_pf_words) is what it
     returned. Returns the accumulators as ``[row group][column group]``.
     """
+    is_f8_w = w_dtype == "fp8"
+    assert is_f8_w or w_dtype == "fp4"
+    b_ndw = 8 if is_f8_w else 4
+    b_loads_per_half = 2 if is_f8_w else 1
     M_REP = ROWS // 16
     NACC = (BN // NW) // 16
     assert M_REP % 2 == 0 and NACC % 2 == 0 and INTER % 256 == 0
@@ -991,14 +1103,14 @@ def gemm2_compute_u128(lds_base_i32, arg_bq, arg_bscale, arg_eids, arg_aq, arg_a
     if const_expr(pre is None):
         e = fx.Int32(rocdl.readfirstlane(T.i32, global_typed_ptr(arg_eids, T.i32)[m_tile]))
     else:
-        PF_N = u128_pf_words(BN, NW)
+        PF_N = u128_pf_words(BN, NW, w_dtype=w_dtype)
         e = fx.Int32(rocdl.readfirstlane(T.i32, pre[1][PF_N - 1]))
         if pre[0] == fx.Int32(0):
             e = fx.Int32(rocdl.readfirstlane(T.i32, global_typed_ptr(arg_eids, T.i32)[m_tile]))
         e_raw = e
     if const_expr(experts_per_rank != 0):
         e = e % fx.Int32(experts_per_rank)
-    mfma = MfmaScaleGU(m_repeat=M_REP, num_acc_n=NACC, a_dtype="fp8")
+    mfma = MfmaScaleGU(m_repeat=M_REP, num_acc_n=NACC, a_dtype="fp8", w_dtype=w_dtype)
     a_atom = fx.make_copy_atom(fx.rocdl.cdna4.BufferLoadAsyncLDS128b(), 128)
 
     def issue_a(slot, kt):
@@ -1019,10 +1131,12 @@ def gemm2_compute_u128(lds_base_i32, arg_bq, arg_bscale, arg_eids, arg_aq, arg_a
         return [fx.Int32(lds_vec_load(lds_base_i32, addr0 + fx.Int32(kc * 256 * c), T.i32, T.i32))
             for c in range_constexpr(NA_SC)]
 
-    load_ni, load_sb = _u128_b_loaders(arg_bq, arg_bscale, e, n_block_idx, lane, wave, BN=BN, NW=NW, INTER=INTER,
-        N_OUT=N_OUT, use_nt=use_nt)
+    load_ni, load_pack, load_sb = _u128_b_loaders(arg_bq, arg_bscale, e, n_block_idx, lane, wave, BN=BN, NW=NW, INTER=INTER,
+        N_OUT=N_OUT, use_nt=use_nt, w_dtype=w_dtype)
 
     def pipe(acc, b_prev, sa, sb, base, load_next):
+        if const_expr(is_f8_w):
+            return _u128_pipe_km(mfma, a_load, acc, b_prev, sa, sb, base, load_next, M_REP, NACC)
         return _u128_pipe(mfma, a_load, acc, b_prev, sa, sb, base, load_next, M_REP, NACC, a_look, w_groups)
 
     # Prologue: the A scales and the first A step; every wave's copies land before the first LDS read.
@@ -1030,6 +1144,12 @@ def gemm2_compute_u128(lds_base_i32, arg_bq, arg_bscale, arg_eids, arg_aq, arg_a
         issue_a_scale_lds_u128(arg_ascale, lds_base_i32, as_lds_off, m_row, wave, lane, INTER=INTER, NW=NW,
             rows=ROWS, atom=a_atom)
         issue_a(0, fx.Int32(0))
+        if const_expr(is_f8_w):
+            b0 = [[None, None] for _ in range(NACC)]
+            for ks in range_constexpr(2):
+                for ni in range_constexpr(NACC):
+                    b0[ni][ks] = load_pack(ni, fx.Int32(0), ks)
+            return b0, load_sb(fx.Int32(0))
         return [load_ni(ni, fx.Int32(0)) for ni in range_constexpr(NACC)], load_sb(fx.Int32(0))
 
     if const_expr(pre is None):
@@ -1037,10 +1157,10 @@ def gemm2_compute_u128(lds_base_i32, arg_bq, arg_bscale, arg_eids, arg_aq, arg_a
     else:
         pf = Vec.from_elements([fx.Int32(pre[1][i]) for i in range_constexpr(PF_N)], fx.Int32)
         if pre[0] == fx.Int32(0):
-            pf = Vec.from_elements(_u128_pf_flat(*prologue(), e_raw), fx.Int32)
-        b0 = [[Vec.from_elements([fx.Int32(pf[(ni * 2 + h) * 4 + i]) for i in range_constexpr(4)], fx.Int32)
+            pf = Vec.from_elements(_u128_pf_flat(*prologue(), e_raw, b_ndw=b_ndw), fx.Int32)
+        b0 = [[Vec.from_elements([fx.Int32(pf[(ni * 2 + h) * b_ndw + i]) for i in range_constexpr(b_ndw)], fx.Int32)
             for h in range_constexpr(2)] for ni in range_constexpr(NACC)]
-        sb0 = [fx.Int32(pf[NACC * 8 + g]) for g in range_constexpr(NB_SC)]
+        sb0 = [fx.Int32(pf[NACC * 2 * b_ndw + g]) for g in range_constexpr(NB_SC)]
     # A full drain: leaving the weight loads in flight here (vmcnt NACC * 2 + NB_SC) gave wrong rows (the copies were
     # not all older than them in the emitted order).
     wait_lds_barrier(0)
@@ -1063,12 +1183,19 @@ def gemm2_compute_u128(lds_base_i32, arg_bq, arg_bscale, arg_eids, arg_aq, arg_a
         sb_next = load_sb(spn)
         sa_next = load_sa(spn)
 
-        def load_next(ni, _kn=spn):
-            return load_ni(ni, _kn)
+        if const_expr(is_f8_w):
+
+            def load_next(ni, ks, _kn=spn):
+                return load_pack(ni, _kn, ks)
+
+        else:
+
+            def load_next(ni, _kn=spn):
+                return load_ni(ni, _kn)
 
         acc, b_next = pipe(acc, b_prev, sa, sb, cur_off, load_next)
         # The next step's weight / weight-scale loads stay in flight; the A copies, issued before them, landed.
-        wait_lds_barrier(NACC * 2 + NB_SC)
+        wait_lds_barrier(NACC * 2 * b_loads_per_half + NB_SC)
         return list(acc) + [h for ni_list in b_next for h in ni_list] + sb_next + sa_next
 
     for sp_i, state in range(0, K_ITERS - 1, 1, init=init):

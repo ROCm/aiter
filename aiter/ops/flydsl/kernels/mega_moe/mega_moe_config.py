@@ -149,8 +149,9 @@ FUSED_LAYOUTS = frozenset(
     }
 )
 # Quant modes of the fused routes (small- and large-input kernels alike). A4W4 starts from a layout's A8W4 tune and
-# takes its own changes on top (_tune_a4w4_small / _tune_a4w4_large).
-FUSED_QUANTS = ("a8w4", "a4w4")
+# takes its own changes on top (_tune_a4w4_small / _tune_a4w4_large); A8W8 (MXFP8 x MXFP8) runs fused-only with the
+# FP8-activation tune.
+FUSED_QUANTS = ("a8w4", "a4w4", "a8w8")
 # M3.1 has no large-input kernel: a call it cannot take goes staged.
 SMALL_M_ONLY_LAYOUTS = frozenset({M31_EP4_LAYOUT})
 # Muse Spark has no small-input kernel.
@@ -285,14 +286,27 @@ SUPPORTED_P2P_QUANT_MODES = (P2P_QUANT_NONE, P2P_QUANT_FP8_BLOCKWISE)
 ACTIVATION_FP4 = "fp4"
 ACTIVATION_FP8 = "fp8"
 SUPPORTED_ACTIVATION_DTYPES = (ACTIVATION_FP4, ACTIVATION_FP8)
+WEIGHT_FP4 = "fp4"
+WEIGHT_FP8 = "fp8"
+SUPPORTED_WEIGHT_DTYPES = (WEIGHT_FP4, WEIGHT_FP8)
 
 
-def fused_quant(a_dtype: str) -> str:
-    """The FUSED_QUANTS quant of a fused route's activation dtype (packed FP4 rows: A4W4, FP8 rows: A8W4)."""
+def fused_quant(a_dtype: str, w_dtype: str = WEIGHT_FP4) -> str:
+    """The FUSED_QUANTS quant of a fused route's activation and weight dtypes."""
     if a_dtype not in SUPPORTED_ACTIVATION_DTYPES:
         raise ValueError(
             f"a_dtype={a_dtype!r} must be one of {SUPPORTED_ACTIVATION_DTYPES}"
         )
+    if w_dtype not in SUPPORTED_WEIGHT_DTYPES:
+        raise ValueError(
+            f"w_dtype={w_dtype!r} must be one of {SUPPORTED_WEIGHT_DTYPES}"
+        )
+    if w_dtype == WEIGHT_FP8:
+        if a_dtype != ACTIVATION_FP8:
+            raise ValueError(
+                f"unsupported fused quant combination a_dtype={a_dtype!r}, w_dtype={w_dtype!r}"
+            )
+        return "a8w8"
     return "a4w4" if a_dtype == ACTIVATION_FP4 else "a8w4"
 
 
@@ -1922,6 +1936,7 @@ def build_mega_moe_bundle_plan(
     mtpr: int,
     *,
     a_dtype: str = ACTIVATION_FP8,
+    w_dtype: str = WEIGHT_FP4,
     p2p_quant: str = P2P_QUANT_AUTO,
     experts_per_rank: int = REFERENCE_EXPERTS_PER_RANK,
     model_dim: int = 7168,
@@ -1935,6 +1950,14 @@ def build_mega_moe_bundle_plan(
     ``small_m_mtprs`` / ``large_m`` add the fused routes; the caller has checked
     the layout supports them (:func:`fused_layout_supported`).
     """
+    if w_dtype not in SUPPORTED_WEIGHT_DTYPES:
+        raise ValueError(
+            f"w_dtype={w_dtype!r} must be one of {SUPPORTED_WEIGHT_DTYPES}"
+        )
+    if w_dtype == WEIGHT_FP8 and a_dtype != ACTIVATION_FP8:
+        raise ValueError(
+            f"w_dtype='fp8' requires a_dtype='fp8', got a_dtype={a_dtype!r}"
+        )
     if mtpr <= 0 or mtpr & (mtpr - 1):
         raise ValueError(f"mtpr={mtpr} must be a positive power of two")
     if large_m and mtpr not in LARGE_M_MTPRS:
@@ -1992,11 +2015,17 @@ def build_mega_moe_bundle_plan(
         if small_m_mtprs
         else ()
     )
-    fused_only = layout in FUSED_ONLY_LAYOUTS and bool(large_m or small)
+    w_fp8 = w_dtype == WEIGHT_FP8
+    fused_only = (layout in FUSED_ONLY_LAYOUTS or w_fp8) and bool(large_m or small)
+    if w_fp8 and not fused_only:
+        raise ValueError(
+            "quant='a8w8' is fused-only (no staged route): build with routed=True or small_m_mtprs on a fused layout"
+        )
     if fused_only and not large_m and small[-1] < mtpr:
         # Calls above the small-input capacities would have no route.
+        why = "quant='a8w8'" if w_fp8 else "FUSED_ONLY_LAYOUTS"
         raise ValueError(
-            f"an instance of capacity {mtpr} of this layout takes no staged route (FUSED_ONLY_LAYOUTS): it needs "
+            f"an instance of capacity {mtpr} of this layout takes no staged route ({why}): it needs "
             f"the large-input route (a capacity of {LARGE_M_MTPRS} above {small_m_max_mtpr(*layout)}, an FP8 "
             f"combine wire) or a small-input capacity of at least {mtpr}, not {small}"
         )
@@ -2756,7 +2785,7 @@ def _tune_v41_flash_ep8_small_512(
     )
     if bucket not in (256, 512):
         return config
-    if quant == "a8w4":
+    if quant != "a4w4":
         config = replace(
             config,
             fused_stage2=replace(
@@ -3358,9 +3387,17 @@ def _fused_config(
             config = _tune_ep8_h7168_large(config, expert_waves)
             if layout == V4_PRO_EP8_LAYOUT:
                 config = _with_v4_pro_a8w4_gemm_pipe(config)
-            return config
-        if layout == V41_FLASH_EP8_LAYOUT:
-            return _tune_v41_flash_ep8_a8w4_large(config, bucket, mtpr)
+        elif layout == V41_FLASH_EP8_LAYOUT:
+            config = _tune_v41_flash_ep8_a8w4_large(config, bucket, mtpr)
+        if (
+            quant == "a8w8"
+            and config.stage1.pipe_weights
+            and not config.fused_stage1.pair_k
+        ):
+            # FP8 B packs 2x VGPRs: single-buffered K-half-major GEMM1 pipe avoids hot-loop B spills.
+            config = replace(
+                config, fused_stage1=replace(config.fused_stage1, khalf_pipe=True)
+            )
         return config
     block_m = _small_m_block_m(bucket, world_size)
     config = MegaMoEConfig(
@@ -3370,20 +3407,20 @@ def _fused_config(
     )
     if layout == V41_FLASH_EP4_LAYOUT:
         config = _tune_v41_flash_ep4_small(config, bucket)
-        if quant == "a8w4":
+        if quant != "a4w4":
             config = _with_bucket_knobs(config, _V41_FLASH_EP4_SMALL_KNOBS.get(bucket))
     elif layout == V41_FLASH_EP2_LAYOUT:
         config = _tune_v41_flash_ep2_small(config, bucket)
     elif layout == V41_FLASH_EP8_LAYOUT or (
-        quant == "a8w4" and layout == K26_EP8_LAYOUT
+        quant != "a4w4" and layout == K26_EP8_LAYOUT
     ):
         # EP8 Kimi-K2.6 A8W4 takes the EP8 V4.1-Flash tune: the same 8 x 48-expert layout and launch protocol.
         config = _tune_v41_flash_ep8_small(config, bucket)
-        if quant == "a8w4" and layout == V41_FLASH_EP8_LAYOUT:
+        if quant != "a4w4" and layout == V41_FLASH_EP8_LAYOUT:
             config = _with_bucket_knobs(config, _V41_FLASH_EP8_SMALL_KNOBS.get(bucket))
         elif layout == K26_EP8_LAYOUT:
             config = _with_bucket_knobs(config, _K26_EP8_SMALL_KNOBS.get(bucket))
-    elif layout == V4_PRO_EP8_LAYOUT and quant == "a8w4":
+    elif layout == V4_PRO_EP8_LAYOUT and quant != "a4w4":
         config = _with_bucket_knobs(
             _tune_v41_flash_ep8_small(config, bucket),
             _V4_PRO_EP8_SMALL_KNOBS.get(bucket),

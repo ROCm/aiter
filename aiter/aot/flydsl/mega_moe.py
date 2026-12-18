@@ -386,9 +386,12 @@ def _weights(job: dict, device) -> dict:
     def empty(*shape, dtype):
         return torch.empty(shape, dtype=dtype, device=device)
 
-    w1 = empty(experts, 2 * inter_dim, model_dim // 2, dtype=dtypes.fp4x2)
+    w_fp8 = job.get("quant") == "a8w8"
+    w_dtype = torch.float8_e4m3fn if w_fp8 else dtypes.fp4x2
+    w_pack = 1 if w_fp8 else 2
+    w1 = empty(experts, 2 * inter_dim, model_dim // w_pack, dtype=w_dtype)
     w1_scale = empty(experts * 2 * inter_dim, model_dim // 32, dtype=dtypes.fp8_e8m0)
-    w2 = empty(experts, model_dim, inter_dim // 2, dtype=dtypes.fp4x2)
+    w2 = empty(experts, model_dim, inter_dim // w_pack, dtype=w_dtype)
     w2_scale = empty(experts * model_dim, inter_dim // 32, dtype=dtypes.fp8_e8m0)
     if job["w1_gate_up"] == "separated":
         # The staged MoE's W1: AITER's 16x16 shuffle of the [gate; up] rows.
@@ -496,7 +499,7 @@ def main():
     parser.add_argument(
         "--quant",
         nargs="+",
-        choices=DEFAULT_QUANTS,
+        choices=("a8w4", "a4w4", "a8w8"),
         default=list(DEFAULT_QUANTS),
     )
     parser.add_argument(

@@ -193,9 +193,10 @@ def test_fused_layout_gate():
     assert not fused_layout_supported(**{**V41_FLASH_EP4, "inter_dim": 3072})
     assert not fused_layout_supported(**{**V41_FLASH_EP8, "inter_dim": 3072})
     assert not fused_layout_supported(**{**V41_FLASH_EP8, "model_dim": 7168})
-    # A4W4 takes both fused kernels (small- and large-input) on every layout, like A8W4.
+    # A4W4 and A8W8 take both fused kernels (small- and large-input) on every layout, like A8W4.
     for layout in (V4_PRO, V41_FLASH_EP4, V41_FLASH_EP2, V41_FLASH_EP8):
         assert fused_layout_supported(**{**layout, "quant": "a4w4"})
+        assert fused_layout_supported(**{**layout, "quant": "a8w8"})
     for field, value in (
         ("arch", "gfx942"),
         ("world_size", 4),
@@ -203,7 +204,7 @@ def test_fused_layout_gate():
         ("inter_dim", 2048),
         ("experts", 416),
         ("topk", 8),
-        ("quant", "a8w8"),
+        ("quant", "a16w4"),
         ("swiglu_limit", 0.0),
     ):
         assert not fused_layout_supported(**{**V4_PRO, field: value}), field
@@ -2643,8 +2644,8 @@ KIMI_K3 = dict(
 
 
 def test_kimi_k3_fused_layout():
-    """EP8 Kimi-K3 takes the fused routes with A8W4 and A4W4, SiTUv2 and no SwiGLU clamp only."""
-    for quant in ("a8w4", "a4w4"):
+    """EP8 Kimi-K3 takes the fused routes with A8W4, A4W4 and A8W8, SiTUv2 and no SwiGLU clamp only."""
+    for quant in ("a8w4", "a4w4", "a8w8"):
         assert fused_layout_supported(**dict(KIMI_K3, quant=quant), act="situv2")
         assert not fused_layout_supported(**dict(KIMI_K3, quant=quant))
         assert not fused_layout_supported(
@@ -2653,3 +2654,148 @@ def test_kimi_k3_fused_layout():
     assert not fused_layout_supported(**dict(KIMI_K3, topk=8), act="situv2")
     assert not fused_layout_supported(**dict(KIMI_K3, world_size=4), act="situv2")
     assert not fused_layout_supported(**KIMI_K26, act="situv2")
+
+
+def test_a8w8_fused_only_plan_and_specs(dry):
+    """quant='a8w8' (MXFP8 x MXFP8) is fused-only on gfx950: builds small- and large-input routes,
+    refuses non-routed / unsupported / bf16-wire large instances and staged calls, carries
+    ('w_dtype', 'fp8') in large_m_kernel_specs, and leaves a8w4/a4w4 specs unchanged."""
+    import torch
+
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import fused_quant
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
+        LargeMRuntime,
+        large_m_kernel_specs,
+    )
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    assert fused_quant("fp8") == "a8w4"
+    assert fused_quant("fp4") == "a4w4"
+    assert fused_quant("fp8", "fp8") == "a8w8"
+    with pytest.raises(ValueError, match="unsupported fused quant"):
+        fused_quant("fp4", "fp8")
+
+    # Plan: fused_only=True for a8w8, refuses staged-only plan.
+    plan = build_mega_moe_bundle_plan(
+        2048,
+        a_dtype="fp8",
+        w_dtype="fp8",
+        small_m_mtprs=DEFAULT_SMALL_M_MTPRS,
+        large_m=True,
+        **V41_FLASH_EP4_SHAPE,
+    )
+    assert plan.fused_only
+    assert plan.route_for_call(None) == (ROUTE_LARGE_M, 2048)
+    assert plan.route_for_call(128) == (ROUTE_SMALL_M, 256)
+    assert plan.route_for_call(1024) == (ROUTE_LARGE_M, 2048)
+    with pytest.raises(ValueError, match="fused-only"):
+        build_mega_moe_bundle_plan(
+            2048, a_dtype="fp8", w_dtype="fp8", **V41_FLASH_EP4_SHAPE
+        )
+
+    # Specs: a8w8 adds ('w_dtype', 'fp8') and enables khalf_pipe for single-buffered FP8 B; a8w4/a4w4 omit 'w_dtype'.
+    cfg_a8w4 = select_fused_config(2048, 2048, quant="a8w4", **V41_FLASH_EP4_SHAPE)
+    cfg_a8w8 = select_fused_config(2048, 2048, quant="a8w8", **V41_FLASH_EP4_SHAPE)
+    assert cfg_a8w8 == replace(
+        cfg_a8w4, fused_stage1=replace(cfg_a8w4.fused_stage1, khalf_pipe=True)
+    )
+    nvm = LargeMRuntime.payload_capacity(
+        world_size=4,
+        model_dim=5120,
+        inter_dim=2304,
+        experts=384,
+        topk=6,
+        max_tok_per_rank=2048,
+        a_dtype="fp8",
+        w_dtype="fp8",
+    )[0]
+    spec_kw = {
+        "model_dim": 5120,
+        "inter_dim": 2304,
+        "topk": 6,
+        "npes": 4,
+        "mtpr": 2048,
+        "experts_per_rank": 96,
+        "num_valid_max": nvm,
+    }
+    s2_fp4, c_fp4 = large_m_kernel_specs(cfg_a8w4, **spec_kw)
+    s2_fp8, c_fp8 = large_m_kernel_specs(cfg_a8w8, **spec_kw, w_dtype="fp8")
+    assert "w_dtype" not in dict(s2_fp4)
+    assert dict(s2_fp8)["w_dtype"] == "fp8"
+    assert dict(s2_fp8)["g1_khalf"] == 1
+    assert c_fp8 == c_fp4
+
+    # Dry-run MegaMoEV2 construction for EP4 V4.1-Flash (interleaved + separated) and EP8 Kimi-K3.
+    for layout_name, w1_gate_up, mtpr in (
+        ("v41_flash_ep4", "interleaved", 2048),
+        ("v41_flash_ep4", "separated", 2048),
+        ("v41_flash_ep8", "interleaved", 2048),
+        ("kimi_k3_ep8", "interleaved", 2048),
+    ):
+        shape = _ROUTED_LAYOUTS[layout_name]
+        inst = _routed_instance_kw(layout_name)
+        job = {
+            "quant": "a8w8",
+            "experts_per_rank": shape["experts_per_rank"],
+            "model_dim": shape["model_dim"],
+            "inter_dim": shape["inter_dim"],
+            "w1_gate_up": w1_gate_up,
+        }
+        weights = aot._weights(job, dry)
+        assert weights["w1"].dtype == torch.float8_e4m3fn
+        assert weights["w2"].dtype == torch.float8_e4m3fn
+        moe = MegaMoEV2(
+            rank=0,
+            world_size=shape["world_size"],
+            model_dim=shape["model_dim"],
+            inter_dim=shape["inter_dim"],
+            experts=shape["world_size"] * shape["experts_per_rank"],
+            quant="a8w8",
+            max_tok_per_rank=mtpr,
+            routed=True,
+            w1_gate_up=w1_gate_up,
+            **inst,
+            **weights,
+        )
+        assert moe._w_dtype == "fp8" and moe._a_dtype == "fp8"
+        assert moe._bundle_plan.fused_only
+        assert moe.comb_op is None and moe._s1_op is None
+        assert moe._large_m is not None and moe._large_m._w_dtype == "fp8"
+        if w1_gate_up == "separated":
+            assert moe._small_m_runtimes == []
+        else:
+            assert moe._small_m_runtimes and all(
+                rt._w_dtype == "fp8" for rt in moe._small_m_runtimes
+            )
+        with pytest.raises(ValueError, match="fused-only"):
+            moe._staged_route()
+
+    # Refusals: routed=False, unsupported layout, bf16 combine wire at large mtpr, wrong weight bytes.
+    ep4_job = {
+        "quant": "a8w8",
+        "experts_per_rank": 96,
+        "model_dim": 5120,
+        "inter_dim": 2304,
+        "w1_gate_up": "interleaved",
+    }
+    ep4_w = aot._weights(ep4_job, dry)
+    base_kw = {
+        "rank": 0,
+        "world_size": 4,
+        "model_dim": 5120,
+        "inter_dim": 2304,
+        "experts": 384,
+        "topk": 6,
+        "quant": "a8w8",
+        "max_tok_per_rank": 2048,
+        "swiglu_limit": 10.0,
+    }
+    with pytest.raises(ValueError, match="fused-only"):
+        MegaMoEV2(**base_kw, routed=False, **ep4_w)
+    with pytest.raises(ValueError, match="fused-only"):
+        MegaMoEV2(**{**base_kw, "swiglu_limit": 0.0}, routed=True, **ep4_w)
+    with pytest.raises(ValueError, match="takes no staged route"):
+        MegaMoEV2(**base_kw, routed=True, combine_wire="bf16", **ep4_w)
+    fp4_w = aot._weights({**ep4_job, "quant": "a8w4"}, dry)
+    with pytest.raises(ValueError, match="expected .* MXFP8"):
+        MegaMoEV2(**base_kw, routed=True, **fp4_w)
