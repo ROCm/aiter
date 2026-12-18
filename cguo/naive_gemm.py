@@ -10,7 +10,7 @@ and which weight rows each wave owns (``w_rows``).
 
 Three LDS stages hold activation tiles and E8M0 scales. The prologue issues
 two tiles, the main loop refills the released stage, and the epilogue drains
-the ring. Two sets of VGPR fragments alternate between K steps. GMEM weights
+the ring. VGPR slots alternate between 128-K steps within a tile. GMEM weights
 and scales keep their plain row-major layouts [N, K/2] and [N, K/32].
 
 MFMA: v_mfma_scale_f32_16x16x128_f8f6f4 with the weights as operand A (FP4) and
@@ -128,8 +128,19 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k):
         rocdl.s_waitcnt(lgkmcnt=0)
         fx.barrier()
 
-    def load_a(slot, kt, ks):
-        a_frag, a_scales, _, _ = slot
+    def load_step(slot, kt, ks, newer_tiles=None):
+        """Load one MFMA step into VGPRs from GMEM (W) and the LDS ring (A)."""
+        a_frag, a_scales, w_frag, w_scales = slot
+        step = kt * K_STEPS + ks
+        for j in range_constexpr(len(w_rows)):
+            row = w_rows[j] + row16
+            w_frag[j].store(buf_copy_load(w_t, row * (k // 32) + step * 4 + g, unit_elems=4))
+            dword = ws_t[row * (k // MFMA_K) + step]
+            w_scales[j].store(fx.Vector.from_elements([dword], fx.Int32))
+
+        # Issue the independent GMEM weight loads before waiting on the tile's A DMA.
+        if const_expr(newer_tiles is not None):
+            wait_oldest(newer_tiles)
         base = (kt % LDS_STAGES) * STAGE_BYTES + ks * STEP_BYTES
         for m in range_constexpr(M_BLOCKS):
             off = base + 2 * m * WAVE_COPY_BYTES + lane * 16
@@ -137,47 +148,32 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k):
             row = m * 16 + row16
             a_scales[m].store(ld32(stage, base + SCALE_OFFSET + row * 4))
 
-    def load_w(slot, step):
-        _, _, w_frag, w_scales = slot
-        for j in range_constexpr(len(w_rows)):
-            row = w_rows[j] + row16
-            w_frag[j].store(buf_copy_load(w_t, row * (k // 32) + step * 4 + g, unit_elems=4))
-            dword = ws_t[row * (k // MFMA_K) + step]
-            w_scales[j].store(fx.Vector.from_elements([dword], fx.Int32))
-
     def scale_of(fragment):
         return (fx.Vector(fragment.load())[0] >> (g * 8)) & 0xFF
 
-    def compute(kt, next_newer):
-        for ks in range_constexpr(K_STEPS):
-            current = slots[ks % 2]
-            following = slots[(ks + 1) % 2]
-            last = ks + 1 == K_STEPS
-            if const_expr(not last):
-                load_w(following, kt * K_STEPS + ks + 1)
+    def mma_step(slot):
+        a_frag, a_scales, w_frag, w_scales = slot
+        for m in range_constexpr(M_BLOCKS):
+            for j in range_constexpr(len(w_rows)):
+                fx.gemm(
+                    mma, acc[j][m], w_frag[j], a_frag[m], acc[j][m],
+                    scale_a=scale_of(w_scales[j]), scale_b=scale_of(a_scales[m]),
+                )  # fmt: skip
 
-            a_frag, a_scales, w_frag, w_scales = current
-            for m in range_constexpr(M_BLOCKS):
-                if const_expr(m + 1 == M_BLOCKS and not last):
-                    load_a(following, kt, ks + 1)
-                for j in range_constexpr(len(w_rows)):
-                    fx.gemm(
-                        mma, acc[j][m], w_frag[j], a_frag[m], acc[j][m],
-                        scale_a=scale_of(w_scales[j]), scale_b=scale_of(a_scales[m]),
-                    )  # fmt: skip
-        if const_expr(next_newer is not None):
-            # The last MFMA has consumed this tile's operands. Start the
-            # next tile in slot zero regardless of the number of K steps.
-            load_w(slots[0], (kt + 1) * K_STEPS)
-            wait_oldest(next_newer)
-            load_a(slots[0], kt + 1, 0)
+    def compute(kt, next_newer):
+        """Consume tile kt and prime slot 0 for the next tile, if any."""
+        for ks in range_constexpr(K_STEPS):
+            last = ks + 1 == K_STEPS
+            mma_step(slots[ks % 2])
+            if const_expr(not last):
+                load_step(slots[(ks + 1) % 2], kt, ks + 1)
+            if const_expr(last and next_newer is not None):
+                load_step(slots[0], kt + 1, 0, next_newer)
 
     # Prologue: fill the first LDS stages and prepare the first MFMA operands.
     for t in range_constexpr(AHEAD):
         issue(t, t)
-    load_w(slots[0], 0)
-    wait_oldest(AHEAD - 1)
-    load_a(slots[0], 0, 0)
+    load_step(slots[0], 0, 0, AHEAD - 1)
 
     # Steady state: refill the released LDS stage and compute one K tile.
     for kt in range(STEADY):
