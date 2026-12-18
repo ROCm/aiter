@@ -352,6 +352,7 @@ def test_gemm(
     num_iters=None,
     test_graph=False,
     num_rotate=0,
+    check_stock=False,
 ):
     explicit_splitk = splitk is not None
     if explicit_splitk:
@@ -487,7 +488,32 @@ def test_gemm(
             splitk=splitk if knl_name == "auto" else requested_splitk,
         )
 
-    asm_args = (inp["A"], inp["B"], inp["sA"], inp["sB"])
+    tap_unsup = None
+    if (
+        intype == "a8w8"
+        and outtype == "bf16"
+        and apre
+        and knl
+        and ("_tap" in knl or "_iod" in knl)
+    ):
+        from aiter.ops.gemm_tap import prepare_mxfp8_tap
+
+        try:
+            b_tap, sb_tap = prepare_mxfp8_tap(
+                inp["B"],
+                inp["sB"],
+                M,
+                N,
+                K,
+                splitk=splitk,
+                cluster_y=geometry[3] if geometry else 4,
+            )
+            asm_args = (inp["A"], b_tap, inp["sA"], sb_tap)
+        except ValueError as exc:
+            tap_unsup = str(exc)
+            asm_args = (inp["A"], inp["B"], inp["sA"], inp["sB"])
+    else:
+        asm_args = (inp["A"], inp["B"], inp["sA"], inp["sB"])
     candidates = {"asm": (run_asm, asm_args)}
 
     flops = 2 * M * N * K
@@ -519,13 +545,17 @@ def test_gemm(
     # skipped. Other failures (OOM, memory faults, ...) must propagate.
     # An explicit --knl-name that isn't in the cfg is a real error (typo / missing
     # build). A name resolved from the CSV is still a default selection.
-    _NOT_SUPPORTED_MARKERS = ("cannot get heuristic kernel",)
+    if check_stock:
+        ret["stock bitmatch"] = "not checked"
+    _NOT_SUPPORTED_MARKERS = ("cannot get heuristic kernel", "TAP requires")
     if not knl_name:
         _NOT_SUPPORTED_MARKERS += ("kernel not in cfg_mxfp8fp4gemm",)
     if explicit_splitk:
         _NOT_SUPPORTED_MARKERS += ("invalid splitk=",)
     for name, (cand, cand_args) in candidates.items():
         try:
+            if tap_unsup is not None:
+                raise ValueError(tap_unsup)
             out, us = run_perftest(
                 cand,
                 *cand_args,
@@ -603,6 +633,47 @@ def test_gemm(
         ret[f"{name} result"] = (
             "failed" if accuracy_error is not None else _verdict(err)
         )
+        if (
+            check_stock
+            and knl
+            and any(tag in knl for tag in ("_ps_tapE", "_ps_iodE", "_ps_pf3E"))
+        ):
+            stock_knl = (
+                knl.replace("52f8gemm_", "48f8gemm_")
+                .replace("_ps_tapE", "_psE")
+                .replace("_ps_iodE", "_psE")
+                .replace("_ps_pf3E", "_psE")
+            )
+            if no_reduce:
+                stock_out = torch.full_like(partials, float("nan"))
+                raw_kern(
+                    inp["A"],
+                    inp["B"],
+                    inp["sA"],
+                    inp["sB"],
+                    stock_out,
+                    stock_knl,
+                    int(apre),
+                    splitk,
+                )
+            else:
+                stock_out = kern(
+                    inp["A"],
+                    inp["B"],
+                    inp["sA"],
+                    inp["sB"],
+                    dtype=out_dtype,
+                    a_preshuffle=bool(apre),
+                    kernelName=stock_knl,
+                    splitk=splitk,
+                )
+            mismatches = int(
+                (out.view(torch.uint16) != stock_out.view(torch.uint16)).sum().item()
+            )
+            ret["stock_bit_mismatches"] = mismatches
+            ret["stock bitmatch"] = (
+                "pass" if mismatches == 0 else f"failed ({mismatches})"
+            )
         if needTrace:
             ret[f"{name} trace"] = f"./aiter_logs/gpu_id_{torch.cuda.current_device()}"
     return ret
@@ -755,6 +826,12 @@ def main():
         action="store_true",
         help="Measure ASM GEMM only and compare each BF16 split-K plane independently (a8w8/a8w4)",
     )
+    parser.add_argument(
+        "--check-stock",
+        action="store_true",
+        help="compare _tap ASM output bit-for-bit against the corresponding stock ASM "
+        "kernel on the same inputs (outside timing); exits nonzero on any mismatch or unchecked row",
+    )
     args = parser.parse_args()
 
     # DATA and SCALE init are paired position-wise (NOT crossed). Mode-aware
@@ -814,6 +891,7 @@ def main():
             num_iters=args.iters,
             test_graph=args.graph,
             num_rotate=args.rotate,
+            check_stock=args.check_stock,
         )
         for apre, (di, si), intype, outtype in itertools.product(
             apre_list, init_pairs, args.intype, args.outtype
@@ -853,6 +931,8 @@ def main():
         aiter.logger.info("profiler traces written under ./aiter_logs/")
     if any(row.get("asm result") == "failed" for row in rows):
         raise RuntimeError("F8GEMM correctness failed; see the summary above")
+    if args.check_stock and any(row.get("stock bitmatch") != "pass" for row in rows):
+        raise RuntimeError("F8GEMM stock bitmatch failed; see the summary above")
 
 
 if __name__ == "__main__":
