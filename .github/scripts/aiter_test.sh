@@ -83,7 +83,7 @@ skip_tests=(
     "op_tests/multigpu_tests/test_fused_ar_rms.py"
     "op_tests/multigpu_tests/triton_test/test_reduce_scatter_all_gather.py"
     "op_tests/multigpu_tests/triton_test/test_fused_rs_rmsnorm_quant_ag.py"
-    "op_tests/multigpu_tests/flydsl_allreduce_bench.py"
+    "op_tests/multigpu_tests/flydsl_collectives_bench.py"
     "op_tests/multigpu_tests/bench_fused_ar_rms_gemma.py"
     # Correctness tests of process-group and capture control logic: each scenario needs a
     # fresh process group, so they start many (capture_registration 29, graph_buffer_reuse
@@ -341,7 +341,7 @@ for file in "${sharded_files[@]}"; do
                 _ "$file"
             )
             ;;
-        op_tests/test_flydsl_pa_decode.py|op_tests/flydsl_tests/test_flydsl_allreduce_policy.py|op_tests/flydsl_tests/test_flydsl_allreduce_rank_agreement.py|op_tests/flydsl_tests/test_flydsl_quick_allreduce_codec.py|op_tests/flydsl_tests/test_flydsl_gemm_a16w16_ring.py|op_tests/flydsl_tests/test_flydsl_gemm_a16w16_cat_x_ring.py)
+        op_tests/test_flydsl_pa_decode.py|op_tests/flydsl_tests/test_flydsl_allreduce_policy.py|op_tests/flydsl_tests/test_flydsl_allreduce_rank_agreement.py|op_tests/flydsl_tests/test_flydsl_shared_codec.py|op_tests/flydsl_tests/test_flydsl_gemm_a16w16_ring.py|op_tests/flydsl_tests/test_flydsl_gemm_a16w16_cat_x_ring.py)
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
             ;;
         op_tests/test_f4gemm.py)

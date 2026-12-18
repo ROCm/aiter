@@ -6,7 +6,7 @@ share.
 
 An unwritten inbox dword holds the sentinel (``LAMPORT_SENTINEL``, the inbox
 starts filled with ``LAMPORT_FILL_BYTE``), and a producer keeps its packets off
-that value (``quick_allreduce_codec.lamport_safe_plane_words``). Hence, a dword
+that value (``shared_codec.lamport_safe_plane_words``). Hence, a dword
 that is not the sentinel has landed.
 
 **Receive.** A thread reads every dword it decodes from a set of packets
@@ -44,7 +44,7 @@ from flydsl.compiler.ast_rewriter import ASTRewriter
 from flydsl.expr import const_expr, range_constexpr, rocdl
 
 from ...allreduce_policy import HANDSHAKES
-from .quick_allreduce_codec import lamport_slots, split_lamport_packet
+from .shared_codec import lamport_slots, split_lamport_packet
 from .transport import (
     _CM_NT,
     _CM_SC0,

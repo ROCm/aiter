@@ -38,19 +38,6 @@ from ...allreduce_policy import (
     RS_CODECS,
     SUPPORTED_WORLDS,
 )
-from .quick_allreduce_codec import (
-    SCALE_CODEC_TAG,
-    _clamp_fp16_overflow,
-    _codec_dequant,
-    _codec_load,
-    _codec_quant,
-    _scale_from_word,
-    codecs_for_block,
-    is_scale_leader,
-    lamport_safe_plane_words,
-    scale_slot_of,
-    thread_lane,
-)
 from .quick_allreduce_epilogue import QuickReducePlainEpilogue
 from .quick_allreduce_fusions import check_fusion_args
 from .quick_allreduce_lamport import (
@@ -65,6 +52,19 @@ from .quick_allreduce_lamport import (
     lamport_rearm_span,
 )
 from .quick_allreduce_rmsnorm import RingRMSNormEpilogue
+from .shared_codec import (
+    SCALE_CODEC_TAG,
+    _clamp_fp16_overflow,
+    _codec_dequant,
+    _codec_load,
+    _codec_quant,
+    _scale_from_word,
+    codecs_for_block,
+    is_scale_leader,
+    lamport_safe_plane_words,
+    scale_slot_of,
+    thread_lane,
+)
 from .transport import (
     _INBOX_POLICY,
     _RECV_POLICY,
