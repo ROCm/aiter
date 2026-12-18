@@ -1046,6 +1046,7 @@ def validate_and_update_archs():
     # List of allowed architectures
     allowed_archs = [
         "native",
+        "gfx908",
         "gfx90a",
         "gfx940",
         "gfx941",
