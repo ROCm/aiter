@@ -1960,6 +1960,9 @@ def test_a_gfx950_bf16_flydsl_row_runs_on_the_flydsl_segments():
         (64, {"block_size_M": 16}, "16_128_64_False:default:0"),
         # It converts no output dtype.
         (64, {"dtype": "fp16"}, None),
+        # It reads gate and up separated.
+        (64, {"gate_up_interleave": True}, None),
+        (64, {"gate_up_interleave": False}, "16_128_64_False:default:0"),
     ],
 )
 def test_a_per_token_clamp_ck_cannot_apply_runs_legacys_default_whole_graph(
@@ -2102,15 +2105,11 @@ def test_a_gfx942_fp8_swiglu_clamp_runs_on_the_whole_graph(monkeypatch, quant):
     path = {QuantType.per_1x128: a8w8_blockscale, QuantType.per_Tensor: a8w8_pt}
     fnuz = torch.float8_e4m3fnuz
 
-    def resolve(token, limit, model_dim=7168, doweight=False, block_size_M=None):
+    def resolve(token, limit, model_dim=7168, doweight=False, **kwargs):
         args = (token, model_dim, 256, 256, 8, dtypes.bf16, fnuz, fnuz, quant, True)
         args += (ActivationType.Swiglu, doweight, 0, 0)
         p = MoeProblem.from_legacy_key(
-            *args,
-            arch=gfx,
-            cu_num=cu_num,
-            swiglu_limit=limit,
-            block_size_M=block_size_M,
+            *args, arch=gfx, cu_num=cu_num, swiglu_limit=limit, **kwargs
         )
         return resolver.resolve(p, path.get(quant, a8w8_ptok).SEGMENTS)
 
@@ -2144,6 +2143,11 @@ def test_a_gfx942_fp8_swiglu_clamp_runs_on_the_whole_graph(monkeypatch, quant):
             assert ": impl.whole_graph: no default params for " in res.declined
             res = resolve(64, 3.0, block_size_M=16)
             assert [c.segment.name for c in res.plan.segments] == ["impl.whole_graph"]
+        # It reads gate and up separated: not w1 tagged interleaved.
+        res = resolve(512, 3.0, model_dim=4096, gate_up_interleave=True)
+        assert res.plan is None, res.plan.structure()
+        res = resolve(512, 3.0, model_dim=4096, gate_up_interleave=False)
+        assert [c.segment.name for c in res.plan.segments] == ["impl.whole_graph"]
 
 
 @pytest.mark.parametrize(

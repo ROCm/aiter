@@ -85,13 +85,14 @@ _FP8_QUANT_NAMES = {
 
 def _gfx942_default_layout(p) -> bool:
     """A gfx942 g1u1 call the default FlyDSL whole graph runs: preshuffled weights,
-    gate and up separated, bf16 input, and no bias, prequantized activations, scatter,
-    padding or EP."""
+    gate and up separated (`gate_mode`, and w1 not tagged `gate_up_interleave=True`),
+    bf16 input, and no bias, prequantized activations, scatter, padding or EP."""
     return (
         p.arch == "gfx942"
         and p.is_g1u1
         and p.fully_shuffled
         and p.gate_mode is GateMode.SEPARATED
+        and p.layout.gate_up_interleave is not True
         and p.in_dtype in (None, dtypes.bf16)
         and not p.features & {"bias1", "bias2", "act_scales", "scatter"}
         and not (p.layout.hidden_pad or p.layout.intermediate_pad)
