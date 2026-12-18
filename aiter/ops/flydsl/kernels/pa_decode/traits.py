@@ -49,6 +49,11 @@ STREAM_KV_MTILES_ROW_BYTES = 1024
 STREAM_K_GROUPS = 4
 STREAM_K_DEPTH = 2
 STREAM_V_DEPTH = 4
+# gfx950 tiles of three or more M-tiles issue the next tile's page ids ahead of
+# V (PaDecodeTraits.PAGES_EARLY) from this host bound on a task's KV tiles
+# (max_tiles_per_task). With a bound of 8 or less (large-batch short varlen)
+# FP8 per-tensor rows ran up to 5% slower; from 9, 0.99-1.38x (most 1.02x+).
+PAGES_EARLY_MIN_TILES = 9
 # BF16_STREAM_Q_LDS tiles load K in two-group pieces and V two head chunks
 # deep: four-group pieces or deeper V spill their two D1024 M-tiles.
 STREAM_Q_LDS_K_GROUPS = 2
@@ -313,6 +318,7 @@ class PaDecodeCacheKey(NamedTuple):
     stream_busy: bool
     split_major: bool
     xcd_query_remap: int
+    pages_early: bool
     nhd_layout: bool
     NHD_V_BUFS: int
     D256_PIPE: bool
@@ -940,6 +946,33 @@ class PaDecodeSchedule:
                 pass
             if xcd_query_remap < 2:
                 xcd_query_remap = 0
+        # gfx950 per-tensor FP8 and BF16 tiles of three or more M-tiles load V
+        # at the tile start; once a task can own many KV tiles they issue the
+        # next tile's page ids ahead of that V (PaDecodeTraits.PAGES_EARLY).
+        # BF16 head-128 page-128 rows run the fused MTP tile instead.
+        pages_early = False
+        if (
+            is_gfx950
+            and M_TILES > 2
+            and block_size != 16
+            and not per_token_kv
+            and kv_dtype in (FP8_KV_DTYPES + (fx.BFloat16,))
+            and not (kv_dtype == fx.BFloat16 and head_dim == 128 and block_size == 128)
+            and not D256_PIPE
+            and not single_tile_plan
+            and max_context_length is not None
+        ):
+            task_context = (
+                min(max_context_length, window_tiles * KV_COMPUTE_BLOCK)
+                if sliding_window > 0
+                else max_context_length
+            )
+            pages_early = (
+                max_tiles_per_task(
+                    num_seqs, work_capacity, num_partitions, task_context
+                )
+                >= PAGES_EARLY_MIN_TILES
+            )
         cache_key = PaDecodeCacheKey(
             head_dim=head_dim,
             query_group_size=query_group_size,
@@ -968,6 +1001,7 @@ class PaDecodeSchedule:
             stream_busy=stream_busy,
             split_major=split_major,
             xcd_query_remap=xcd_query_remap,
+            pages_early=pages_early,
             nhd_layout=nhd_layout,
             NHD_V_BUFS=NHD_V_BUFS,
             D256_PIPE=D256_PIPE,
@@ -1754,23 +1788,33 @@ class PaDecodeTraits:
             # gfx942 tiles that load V at the tile start (V prefetch, MTP
             # M-tiles) issue the next tile's page-table read before those V
             # loads: FP8 per-tensor single M-tiles and MTP except BF16 with
-            # two M-tiles, which measured slower.
+            # two M-tiles, which measured slower. gfx950 does so on the
+            # unstreamed long-task tiles the host marks (cache_key.pages_early).
             PAGES_EARLY=(
-                not is_gfx950
-                and kv_dtype != MXFP4_KV_DTYPE
-                and not D256_PIPE
-                and not single_tile_plan
-                and not STREAM_KV
-                and not MTP4_FUSED
-                and (
-                    (
-                        prefetch_v
-                        and M_TILES == 1
-                        and kv_dtype in FP8_KV_DTYPES
-                        and not per_token_kv
+                (
+                    not is_gfx950
+                    and kv_dtype != MXFP4_KV_DTYPE
+                    and not D256_PIPE
+                    and not single_tile_plan
+                    and not STREAM_KV
+                    and not MTP4_FUSED
+                    and (
+                        (
+                            prefetch_v
+                            and M_TILES == 1
+                            and kv_dtype in FP8_KV_DTYPES
+                            and not per_token_kv
+                        )
+                        or M_TILES > 2
+                        or (M_TILES == 2 and kv_dtype in FP8_KV_DTYPES)
                     )
-                    or M_TILES > 2
-                    or (M_TILES == 2 and kv_dtype in FP8_KV_DTYPES)
+                )
+                or (
+                    is_gfx950
+                    and cache_key.pages_early
+                    and not STREAM_KV
+                    and not MTP4_FUSED
+                    and not BF16_MTP_FUSED
                 )
             ),
             SPLIT_MAJOR=SPLIT_MAJOR,
