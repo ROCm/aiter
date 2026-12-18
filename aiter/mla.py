@@ -739,7 +739,7 @@ def _use_mla_decode_a16w8_qh16_gfx942(
 ):
     """gfx942 bf16-Q / fp8-KV 16-head qlen-1 decode: the HIP stage 1, bit-identical to
     the asm one. AITER_MLA_DECODE_GFX942_HIP=0 keeps the asm kernel. Batches of 13 to
-    num_workers / 16 requests keep the asm kernel, which is as fast there."""
+    num_workers / 16 requests keep the asm kernel."""
     items = 16 * q.shape[0]
     return (
         not 192 < items <= work_indptr.numel() - 1
