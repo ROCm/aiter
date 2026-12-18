@@ -17,6 +17,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.attention.sparse_mla_fp8 import (
 )
 from aiter.ops.triton.attention.pa_decode_sparse import (
     _PREFILL_MIN_ROWS,
+    _TRITON_GE_38,
     _as_int32_contiguous_1d,
     _check_epilogue,
     _launch_splits,
@@ -530,6 +531,7 @@ def _sparse_mla_fwd_gfx950_fp8(
     out,
     *,
     kv_splits,
+    has_invalid,
     attn_sink,
     return_lse,
     extra_kv,
@@ -676,6 +678,17 @@ def _sparse_mla_fwd_gfx950_fp8(
         EXTRA_BLOCK_LOG2=extra[2],
         HEAD_BLOCKS=head_blocks,
         NUM_XCDS=xcds,
+        num_slots=cache.shape[0] * block_size,
+        extra_slots=(
+            None
+            if not has_invalid
+            else (
+                extra_kv.shape[0] * extra_kv.shape[1]
+                if extra_kv is not None
+                else cache.shape[0] * block_size
+            )
+        ),
+        MASK_KEYS=has_invalid,
         **epilogue,
         # the RoPE tile needs key waves: 64 heads take 8 waves there
         num_warps=8 if (rope and block_h == 64) else 4,
@@ -789,15 +802,17 @@ def sparse_mla_fwd(
             the QK contraction becomes a single dot over kv_lora_rank.
         kv_buffer: the KV pool, one of the formats in the table above.
         kv_indptr: [C + 1] int32 prefix sum of per-query index counts.
-        kv_indices: flat int32 GLOBAL slot ids into the pool.
+        kv_indices: flat int32 or int64 GLOBAL slot ids into the pool.
         softmax_scale: the layer's softmax scale.
         kv_scale: f32 cache scale, shape per the table; the packed formats
             carry their own scales and take None.
         kv_splits: split-K override; default follows the occupancy policy.
         skip_reduce: with split-K active, return (part_acc, part_m, part_l)
             instead of launching the combine.
-        has_invalid: index stream carries -1 sentinels (masked out). Default
-            False.
+        has_invalid: index stream carries masked slot ids. Default False.
+            Negative ids and ids outside each segment's pool are masked.
+            Addressable flat, paged, and two-cache fp8_scalar layouts can use
+            the fast path with FP8 dots on gfx950 and Triton >= 3.8.
         attn_sink: optional [H] f32 per-head sink: exp(sink) joins the softmax
             denominator (and the LSE) as a virtual key. None means no sink,
             which is not the same as a zero sink.
@@ -909,6 +924,20 @@ def sparse_mla_fwd(
         _check_index_stream(
             extra_indptr, extra_indices, num_queries, q.device, what="extra_"
         )
+    if has_invalid:
+        # Clamp wide ids before narrowing, so invalid ids cannot wrap to valid rows.
+        if kv_indices.dtype == torch.int64:
+            slots = kv_buffer.shape[0]
+            if kv_buffer.ndim == 3:
+                slots *= kv_buffer.shape[1]
+            kv_indices = torch.where(
+                (kv_indices >= 0) & (kv_indices < slots), kv_indices, -1
+            )
+        if has_extra and extra_indices.dtype == torch.int64:
+            slots = extra_kv.shape[0] * extra_kv.shape[1]
+            extra_indices = torch.where(
+                (extra_indices >= 0) & (extra_indices < slots), extra_indices, -1
+            )
     if fmt in ("fp8_dsv4_mla", "fp8_g64") or (has_extra and fmt != "fp8_scalar"):
         return _forward_paged(
             q,
@@ -978,17 +1007,14 @@ def sparse_mla_fwd(
         attn_sink = torch.empty(1, device=q.device, dtype=torch.float32)
 
     epilogue = inv_rope_positions is not None or out_mxfp8 is not None
-    # gfx950's fp8 kernel, where it can address the caches. -1 sentinels and
-    # skip_reduce run the generic one, and the epilogue needs the rope inside the
-    # row.
-
-    # Custom kernel for better performance
+    # The FP8 kernel accepts masked IDs for addressable flat, paged, and
+    # two-cache layouts. skip_reduce still uses the generic kernel.
     if (
         arch == "gfx950"
+        and _TRITON_GE_38
         and fmt == "fp8_scalar"
         and fp8_dots
         and not skip_reduce
-        and not has_invalid
         and kv_lora_rank == 512
         and qk_rope_head_dim in (0, 64)
         and num_heads in (8, 16, 32, 64, 128)
@@ -1006,6 +1032,7 @@ def sparse_mla_fwd(
             softmax_scale,
             out,
             kv_splits=kv_splits,
+            has_invalid=has_invalid,
             attn_sink=attn_sink if has_sink else None,
             return_lse=return_lse,
             extra_kv=extra_kv,
