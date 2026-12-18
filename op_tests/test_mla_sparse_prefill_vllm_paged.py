@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import os
 import sys
 
 import numpy as np
@@ -220,27 +219,230 @@ def _c(**kw) -> CaseSpec:
 CASES: dict[str, CaseSpec] = {
     c.name: c
     for c in [
-        _c(name="c2_8k", N=8192, H=64, topk=512, window=128, bs_pre=64, bs_ext=128, splits=(1, 0)),
-        _c(name="swa_only", N=8192, H=64, topk=0, window=128, bs_pre=64, bs_ext=128, splits=(1, 0)),
-        _c(name="c2_8k_at_128k", N=8192, H=64, topk=512, window=128, bs_pre=64, bs_ext=128, splits=(1, 0), ctx0=122880),
-        _c(name="swa_only_at_128k", N=8192, H=64, topk=0, window=128, bs_pre=64, bs_ext=128, splits=(1, 0), ctx0=122880),
-        _c(name="dsv4_h128", N=256, H=128, topk=512, window=128, bs_pre=64, bs_ext=128, splits=(1, 4)),
-        _c(name="h96_split", N=192, H=96, topk=256, window=128, bs_pre=64, bs_ext=128, splits=(1, 4)),
-        _c(name="tp4_h32", N=2048, H=32, topk=512, window=128, bs_pre=64, bs_ext=128, splits=(1, 0), full_check=False),
-        _c(name="tp8_h16", N=1024, H=16, topk=256, window=64, bs_pre=64, bs_ext=128, splits=(1, 4)),
-        _c(name="h24_nonpow2", N=128, H=24, topk=65, window=33, bs_pre=16, bs_ext=64, splits=(1,)),
-        _c(name="h8_edges", N=64, H=8, topk=31, window=1, bs_pre=1, bs_ext=1, splits=(1,)),
-        _c(name="prefix_only", N=65, H=64, topk=65, window=0, bs_pre=64, bs_ext=128, splits=(1, 4)),
-        _c(name="prefix_only_h32", N=65, H=32, topk=65, window=0, bs_pre=64, bs_ext=128, splits=(1, 4)),
-        _c(name="empty_kv", N=65, H=64, topk=0, window=0, bs_pre=64, bs_ext=128, splits=(1, 4)),
-        _c(name="no_sink", N=65, H=64, topk=65, window=33, bs_pre=64, bs_ext=128, splits=(1, 4), no_sink=True),
-        _c(name="neg_logits", N=65, H=32, topk=65, window=33, bs_pre=64, bs_ext=128, splits=(1, 4), no_sink=True, neg_bias=True),
-        _c(name="scale_hi", N=65, H=64, topk=65, window=33, bs_pre=64, bs_ext=128, splits=(1,), amp_exp=(6, 12)),
-        _c(name="vscale_ramp_h32", N=65, H=32, topk=65, window=33, bs_pre=64, bs_ext=128, splits=(1,), amp_ramp=True, amp_exp=(0, 6)),
-        _c(name="vscale_ramp_h64", N=65, H=64, topk=65, window=33, bs_pre=64, bs_ext=128, splits=(1,), amp_ramp=True, amp_exp=(0, 6)),
-        _c(name="byte7_sentinel", N=65, H=64, topk=65, window=33, bs_pre=64, bs_ext=128, splits=(1,), byte7=0xFF),
-        _c(name="pool_gt_4gib", N=64, H=64, topk=128, window=64, bs_pre=64, bs_ext=128, splits=(1,), pool_blocks=120000),
-        _c(name="pool_gt_4gib_h32", N=64, H=32, topk=128, window=64, bs_pre=64, bs_ext=128, splits=(1,), pool_blocks=120000),
+        _c(
+            name="c2_8k",
+            N=8192,
+            H=64,
+            topk=512,
+            window=128,
+            bs_pre=64,
+            bs_ext=128,
+            splits=(1, 0),
+        ),
+        _c(
+            name="swa_only",
+            N=8192,
+            H=64,
+            topk=0,
+            window=128,
+            bs_pre=64,
+            bs_ext=128,
+            splits=(1, 0),
+        ),
+        _c(
+            name="c2_8k_at_128k",
+            N=8192,
+            H=64,
+            topk=512,
+            window=128,
+            bs_pre=64,
+            bs_ext=128,
+            splits=(1, 0),
+            ctx0=122880,
+        ),
+        _c(
+            name="swa_only_at_128k",
+            N=8192,
+            H=64,
+            topk=0,
+            window=128,
+            bs_pre=64,
+            bs_ext=128,
+            splits=(1, 0),
+            ctx0=122880,
+        ),
+        _c(
+            name="dsv4_h128",
+            N=256,
+            H=128,
+            topk=512,
+            window=128,
+            bs_pre=64,
+            bs_ext=128,
+            splits=(1, 4),
+        ),
+        _c(
+            name="h96_split",
+            N=192,
+            H=96,
+            topk=256,
+            window=128,
+            bs_pre=64,
+            bs_ext=128,
+            splits=(1, 4),
+        ),
+        _c(
+            name="tp4_h32",
+            N=2048,
+            H=32,
+            topk=512,
+            window=128,
+            bs_pre=64,
+            bs_ext=128,
+            splits=(1, 0),
+            full_check=False,
+        ),
+        _c(
+            name="tp8_h16",
+            N=1024,
+            H=16,
+            topk=256,
+            window=64,
+            bs_pre=64,
+            bs_ext=128,
+            splits=(1, 4),
+        ),
+        _c(
+            name="h24_nonpow2",
+            N=128,
+            H=24,
+            topk=65,
+            window=33,
+            bs_pre=16,
+            bs_ext=64,
+            splits=(1,),
+        ),
+        _c(
+            name="h8_edges",
+            N=64,
+            H=8,
+            topk=31,
+            window=1,
+            bs_pre=1,
+            bs_ext=1,
+            splits=(1,),
+        ),
+        _c(
+            name="prefix_only",
+            N=65,
+            H=64,
+            topk=65,
+            window=0,
+            bs_pre=64,
+            bs_ext=128,
+            splits=(1, 4),
+        ),
+        _c(
+            name="prefix_only_h32",
+            N=65,
+            H=32,
+            topk=65,
+            window=0,
+            bs_pre=64,
+            bs_ext=128,
+            splits=(1, 4),
+        ),
+        _c(
+            name="empty_kv",
+            N=65,
+            H=64,
+            topk=0,
+            window=0,
+            bs_pre=64,
+            bs_ext=128,
+            splits=(1, 4),
+        ),
+        _c(
+            name="no_sink",
+            N=65,
+            H=64,
+            topk=65,
+            window=33,
+            bs_pre=64,
+            bs_ext=128,
+            splits=(1, 4),
+            no_sink=True,
+        ),
+        _c(
+            name="neg_logits",
+            N=65,
+            H=32,
+            topk=65,
+            window=33,
+            bs_pre=64,
+            bs_ext=128,
+            splits=(1, 4),
+            no_sink=True,
+            neg_bias=True,
+        ),
+        _c(
+            name="scale_hi",
+            N=65,
+            H=64,
+            topk=65,
+            window=33,
+            bs_pre=64,
+            bs_ext=128,
+            splits=(1,),
+            amp_exp=(6, 12),
+        ),
+        _c(
+            name="vscale_ramp_h32",
+            N=65,
+            H=32,
+            topk=65,
+            window=33,
+            bs_pre=64,
+            bs_ext=128,
+            splits=(1,),
+            amp_ramp=True,
+            amp_exp=(0, 6),
+        ),
+        _c(
+            name="vscale_ramp_h64",
+            N=65,
+            H=64,
+            topk=65,
+            window=33,
+            bs_pre=64,
+            bs_ext=128,
+            splits=(1,),
+            amp_ramp=True,
+            amp_exp=(0, 6),
+        ),
+        _c(
+            name="byte7_sentinel",
+            N=65,
+            H=64,
+            topk=65,
+            window=33,
+            bs_pre=64,
+            bs_ext=128,
+            splits=(1,),
+            byte7=0xFF,
+        ),
+        _c(
+            name="pool_gt_4gib",
+            N=64,
+            H=64,
+            topk=128,
+            window=64,
+            bs_pre=64,
+            bs_ext=128,
+            splits=(1,),
+            pool_blocks=120000,
+        ),
+        _c(
+            name="pool_gt_4gib_h32",
+            N=64,
+            H=32,
+            topk=128,
+            window=64,
+            bs_pre=64,
+            bs_ext=128,
+            splits=(1,),
+            pool_blocks=120000,
+        ),
     ]
 }
 
@@ -283,9 +485,13 @@ def _rows(
     ramp: bool = False,
 ) -> np.ndarray:
     base = rng.normal(0.0, 0.5, size=(n, D)).astype(np.float32)
-    amp = np.exp2(rng.integers(amp_exp[0], amp_exp[1] + 1, size=(n, N_GROUPS)).astype(np.float32))
+    amp = np.exp2(
+        rng.integers(amp_exp[0], amp_exp[1] + 1, size=(n, N_GROUPS)).astype(np.float32)
+    )
     if ramp:
-        amp = np.broadcast_to(np.exp2(np.arange(N_GROUPS, dtype=np.float32)), (n, N_GROUPS))
+        amp = np.broadcast_to(
+            np.exp2(np.arange(N_GROUPS, dtype=np.float32)), (n, N_GROUPS)
+        )
     base[:, :D_NOPE] *= np.repeat(amp, GROUP, axis=1)
     return base + np.float32(bias)
 
@@ -304,16 +510,27 @@ def make_case(spec: CaseSpec, seed: int = 20261216) -> Case:
     swa_rp = np.zeros(N + 1, dtype=np.int32)
     swa_ri = np.zeros(0, dtype=np.int32)
     if spec.window > 0:
-        first_pos = (spec.ctx0 - (spec.window - 1)) // spec.bs_ext * spec.bs_ext if spec.ctx0 > 0 else 0
+        first_pos = (
+            (spec.ctx0 - (spec.window - 1)) // spec.bs_ext * spec.bs_ext
+            if spec.ctx0 > 0
+            else 0
+        )
         pre = spec.ctx0 - first_pos
         n_rows = N + pre
         nb = -(-n_rows // spec.bs_ext)
         n_phys = max(nb, spec.pool_blocks)
         stride_ext = spec.bs_ext * TOKEN_BYTES
         swa_cache = np.full((n_phys, stride_ext), 0xFF, dtype=np.uint8)
-        perm = rng.permutation(n_phys)[:nb] if spec.pool_blocks == 0 else _high_blocks(rng, n_phys, nb)
+        perm = (
+            rng.permutation(n_phys)[:nb]
+            if spec.pool_blocks == 0
+            else _high_blocks(rng, n_phys, nb)
+        )
         logical = np.arange(n_rows)
-        gslots = perm[logical // spec.bs_ext].astype(np.int64) * spec.bs_ext + logical % spec.bs_ext
+        gslots = (
+            perm[logical // spec.bs_ext].astype(np.int64) * spec.bs_ext
+            + logical % spec.bs_ext
+        )
         write_cache_rows(
             swa_cache,
             spec.bs_ext,
@@ -326,7 +543,9 @@ def make_case(spec: CaseSpec, seed: int = 20261216) -> Case:
             lo = max(0, spec.ctx0 + t - spec.window + 1 - first_pos)
             hi = spec.ctx0 + t - first_pos
             lists.append(gslots[lo : hi + 1])
-        swa_rp = np.concatenate([[0], np.cumsum([len(x) for x in lists])]).astype(np.int32)
+        swa_rp = np.concatenate([[0], np.cumsum([len(x) for x in lists])]).astype(
+            np.int32
+        )
         swa_ri = np.concatenate(lists).astype(np.int32) if lists else swa_ri
 
     comp_cache, stride_pre = None, 0
@@ -338,9 +557,16 @@ def make_case(spec: CaseSpec, seed: int = 20261216) -> Case:
         n_phys = max(nb, spec.pool_blocks)
         stride_pre = spec.bs_pre * TOKEN_BYTES
         comp_cache = np.full((n_phys, stride_pre), 0xFF, dtype=np.uint8)
-        perm = rng.permutation(n_phys)[:nb] if spec.pool_blocks == 0 else _high_blocks(rng, n_phys, nb)
+        perm = (
+            rng.permutation(n_phys)[:nb]
+            if spec.pool_blocks == 0
+            else _high_blocks(rng, n_phys, nb)
+        )
         logical = np.arange(n_comp)
-        gslots = perm[logical // spec.bs_pre].astype(np.int64) * spec.bs_pre + logical % spec.bs_pre
+        gslots = (
+            perm[logical // spec.bs_pre].astype(np.int64) * spec.bs_pre
+            + logical % spec.bs_pre
+        )
         write_cache_rows(
             comp_cache,
             spec.bs_pre,
@@ -352,8 +578,14 @@ def make_case(spec: CaseSpec, seed: int = 20261216) -> Case:
         for t in range(N):
             avail = min(n_comp, (spec.ctx0 + t + 1) // spec.ratio)
             k = min(spec.topk, avail)
-            lists.append(gslots[_sample_unique(rng, avail, k)] if k > 0 else np.zeros(0, np.int64))
-        tk_rp = np.concatenate([[0], np.cumsum([len(x) for x in lists])]).astype(np.int32)
+            lists.append(
+                gslots[_sample_unique(rng, avail, k)]
+                if k > 0
+                else np.zeros(0, np.int64)
+            )
+        tk_rp = np.concatenate([[0], np.cumsum([len(x) for x in lists])]).astype(
+            np.int32
+        )
         tk_ri = np.concatenate(lists).astype(np.int32) if lists else tk_ri
 
     return Case(
@@ -382,11 +614,34 @@ def check_rows(spec: CaseSpec) -> np.ndarray:
     if spec.full_check or N <= 1024:
         return np.arange(N)
     fixed = [
-        0, 1, 2, 31, 32, 63, 64, 126, 127, 128, 129, 130, 255, 256,
-        4095, 4096, N - 130, N - 129, N - 128, N - 127, N - 3, N - 2, N - 1,
+        0,
+        1,
+        2,
+        31,
+        32,
+        63,
+        64,
+        126,
+        127,
+        128,
+        129,
+        130,
+        255,
+        256,
+        4095,
+        4096,
+        N - 130,
+        N - 129,
+        N - 128,
+        N - 127,
+        N - 3,
+        N - 2,
+        N - 1,
     ]
     spread = np.linspace(0, N - 1, 64).astype(np.int64)
-    return np.unique(np.concatenate([np.array([r for r in fixed if 0 <= r < N]), spread]))
+    return np.unique(
+        np.concatenate([np.array([r for r in fixed if 0 <= r < N]), spread])
+    )
 
 
 def quant_q_fp8_mixed(q_bf16_bits: np.ndarray) -> np.ndarray:
@@ -398,12 +653,16 @@ def quant_q_fp8_mixed(q_bf16_bits: np.ndarray) -> np.ndarray:
     q_nope = qf[..., :D_NOPE].reshape(*qf.shape[:-1], 14, 32)
     q_rope = qf[..., D_NOPE:]
     amax = np.abs(q_nope).max(axis=-1)
-    ratio = np.maximum((amax * np.float32(1.0 / 448.0)).astype(np.float32), np.float32(1e-4))
+    ratio = np.maximum(
+        (amax * np.float32(1.0 / 448.0)).astype(np.float32), np.float32(1e-4)
+    )
     bits = ratio.view(np.uint32)
     e = np.clip(((bits.astype(np.uint64) + 0x7FFFFF) >> 23).astype(np.int64), 1, 254)
     sc = (e.astype(np.uint32) << 23).view(np.float32)
     q_fp8 = fp8_e4m3fn_encode(q_nope / sc[..., None])
-    q_deq_nope = (fp8_e4m3fn_decode(q_fp8) * sc[..., None]).reshape(*qf.shape[:-1], D_NOPE)
+    q_deq_nope = (fp8_e4m3fn_decode(q_fp8) * sc[..., None]).reshape(
+        *qf.shape[:-1], D_NOPE
+    )
     return np.concatenate([q_deq_nope, q_rope], axis=-1)
 
 
@@ -423,8 +682,14 @@ def _reference_rows(case: Case, rows: np.ndarray, *, quantize_q: bool) -> np.nda
         if not parts:
             continue
         kv = np.concatenate(parts, axis=0)
-        qf = quant_q_fp8_mixed(case.q_bf16[t]) if quantize_q else bf16_bits_to_f32(case.q_bf16[t])
-        scores = np.einsum("hd,kd->hk", qf, kv, optimize=True) * np.float32(case.softmax_scale)
+        qf = (
+            quant_q_fp8_mixed(case.q_bf16[t])
+            if quantize_q
+            else bf16_bits_to_f32(case.q_bf16[t])
+        )
+        scores = np.einsum("hd,kd->hk", qf, kv, optimize=True) * np.float32(
+            case.softmax_scale
+        )
         m = np.maximum(scores.max(axis=-1, keepdims=True), sink[:, None])
         p = np.exp(scores - m)
         denom = p.sum(axis=-1, keepdims=True) + np.exp(sink[:, None] - m)
@@ -456,10 +721,18 @@ def score_against_ref(
     g = got.reshape(-1).astype(np.float64)
     r = ref_rows.reshape(-1).astype(np.float64)
     rn = float(np.linalg.norm(r))
-    cos = float(g @ r / (np.linalg.norm(g) * rn + 1e-30)) if rn > 0.0 else float(np.linalg.norm(g) == 0.0)
+    cos = (
+        float(g @ r / (np.linalg.norm(g) * rn + 1e-30))
+        if rn > 0.0
+        else float(np.linalg.norm(g) == 0.0)
+    )
     max_abs = float(np.nanmax(diff)) if diff.size else 0.0
     mismatch = float(bad.mean()) if bad.size else 0.0
-    ok = finite_all and mismatch <= tol["max_mismatch_ratio"] and cos >= tol["min_cosine"]
+    ok = (
+        finite_all
+        and mismatch <= tol["max_mismatch_ratio"]
+        and cos >= tol["min_cosine"]
+    )
     if "max_abs" in tol:
         ok = ok and max_abs <= tol["max_abs"]
     return ok, {
@@ -485,7 +758,9 @@ def _require_gfx950():
     props = torch.cuda.get_device_properties(0)
     arch = getattr(props, "gcnArchName", "").split(":")[0]
     if arch != "gfx950":
-        pytest.skip(f"pa_sparse_prefill_fp8_opus_vllm_paged requires gfx950, found {arch!r}")
+        pytest.skip(
+            f"pa_sparse_prefill_fp8_opus_vllm_paged requires gfx950, found {arch!r}"
+        )
     return torch
 
 
@@ -496,7 +771,9 @@ def _view_cache_tensor(torch, raw: np.ndarray | None, bs: int):
     if t.shape[1] % 16 != 0:
         aligned = ((t.shape[1] + 15) // 16) * 16
         padded = torch.nn.functional.pad(t, (0, aligned - t.shape[1]))
-        return padded.as_strided((t.shape[0], bs, TOKEN_BYTES), (aligned, TOKEN_BYTES, 1))
+        return padded.as_strided(
+            (t.shape[0], bs, TOKEN_BYTES), (aligned, TOKEN_BYTES, 1)
+        )
     return t.view(t.shape[0], bs, TOKEN_BYTES)
 
 
@@ -655,7 +932,9 @@ def test_pa_sparse_prefill_fp8_opus_vllm_paged_stress_r2(case_name: str, splits:
 _FLT_MIN = np.float32(1.1754943508222875e-38)
 
 
-def _mxfp8_epilogue_np(out_bf16_bits: np.ndarray, cos_sin: np.ndarray | None, positions: np.ndarray | None):
+def _mxfp8_epilogue_np(
+    out_bf16_bits: np.ndarray, cos_sin: np.ndarray | None, positions: np.ndarray | None
+):
     """Reference epilogue on a bf16 [N, H, 512] output -> (codes u8 [N, H * 512], scale bytes u8 [N, H * 16])."""
     n, h, _ = out_bf16_bits.shape
     x = bf16_bits_to_f32(out_bf16_bits).astype(np.float32)
@@ -677,7 +956,9 @@ def _mxfp8_epilogue_np(out_bf16_bits: np.ndarray, cos_sin: np.ndarray | None, po
 def _mxfp8_dequant_np(codes: np.ndarray, scale: np.ndarray) -> np.ndarray:
     n = codes.shape[0]
     dq = np.ldexp(1.0, scale.astype(np.int64) - 127)
-    return (fp8_e4m3fn_decode(codes).reshape(n, -1, 32).astype(np.float64) * dq[..., None]).reshape(n, -1)
+    return (
+        fp8_e4m3fn_decode(codes).reshape(n, -1, 32).astype(np.float64) * dq[..., None]
+    ).reshape(n, -1)
 
 
 def _rope_tables(n: int, seed: int = 3):
@@ -689,7 +970,9 @@ def _rope_tables(n: int, seed: int = 3):
     return cs, pos
 
 
-def _run_mxfp8_on_gpu(case: Case, splits: int, *, rope: bool = True, pos_dtype: str = "int64"):
+def _run_mxfp8_on_gpu(
+    case: Case, splits: int, *, rope: bool = True, pos_dtype: str = "int64"
+):
     """Runs the bf16 kernel and the fused MXFP8 kernel on the same inputs.
 
     Returns (bf16 bits [N, H, 512], codes u8 [N, H * 512], scale u8 [N, H * 16], cos_sin, positions).
@@ -715,8 +998,14 @@ def _run_mxfp8_on_gpu(case: Case, splits: int, *, rope: bool = True, pos_dtype: 
     bits = out.cpu().view(torch.uint16).numpy()
 
     n, h = sp.N, sp.H
-    data = torch.empty((n, h * D), dtype=torch.uint8, device="cuda").fill_(0xA5).view(torch.float8_e4m3fn)
-    scale = torch.empty((n, h * (D // 32)), dtype=torch.uint8, device="cuda").fill_(0xA5)
+    data = (
+        torch.empty((n, h * D), dtype=torch.uint8, device="cuda")
+        .fill_(0xA5)
+        .view(torch.float8_e4m3fn)
+    )
+    scale = torch.empty((n, h * (D // 32)), dtype=torch.uint8, device="cuda").fill_(
+        0xA5
+    )
     cs_np = pos_np = None
     kw = {}
     if rope:
@@ -726,17 +1015,27 @@ def _run_mxfp8_on_gpu(case: Case, splits: int, *, rope: bool = True, pos_dtype: 
             "positions": pos.to(torch.int32) if pos_dtype == "int32" else pos,
             "cos_sin_cache": torch.from_numpy(cs_np).to("cuda"),
         }
-    ret = pa_sparse_prefill_fp8_opus_vllm_paged(*args, num_kv_splits=num_kv_splits, out_mxfp8=(data, scale), **kw)
+    ret = pa_sparse_prefill_fp8_opus_vllm_paged(
+        *args, num_kv_splits=num_kv_splits, out_mxfp8=(data, scale), **kw
+    )
     torch.cuda.synchronize()
     assert ret.data_ptr() == data.data_ptr()
-    return bits, data.view(torch.uint8).cpu().numpy(), scale.cpu().numpy(), cs_np, pos_np
+    return (
+        bits,
+        data.view(torch.uint8).cpu().numpy(),
+        scale.cpu().numpy(),
+        cs_np,
+        pos_np,
+    )
 
 
 def _check_fused_mxfp8(case: Case, bits, codes, scale, cs_np, pos_np, *, splits: int):
     ref_codes, ref_scale = _mxfp8_epilogue_np(bits, cs_np, pos_np)
     assert not np.any(scale == 0xFF), "E8M0 NaN scale byte written"
     bad = np.abs(scale.astype(np.int64) - ref_scale.astype(np.int64))
-    assert bad.max() <= 1, f"scale byte differs by more than 1 from the bf16+epilogue reference: {bad.max()}"
+    assert (
+        bad.max() <= 1
+    ), f"scale byte differs by more than 1 from the bf16+epilogue reference: {bad.max()}"
     exact = float((bad == 0).mean())
     assert exact >= 0.99, f"scale exact-match rate {exact:.4f} < 0.99"
     got = _mxfp8_dequant_np(codes, scale)
@@ -745,7 +1044,9 @@ def _check_fused_mxfp8(case: Case, bits, codes, scale, cs_np, pos_np, *, splits:
     if nref > 0.0:
         rel_l2 = float(np.linalg.norm(got - ref) / nref)
         cos = float((got * ref).sum() / (np.linalg.norm(got) * nref + 1e-30))
-        assert rel_l2 <= 0.02 and cos >= 0.9995, f"fused vs bf16+epilogue: rel_l2={rel_l2:.5f} cos={cos:.6f}"
+        assert (
+            rel_l2 <= 0.02 and cos >= 0.9995
+        ), f"fused vs bf16+epilogue: rel_l2={rel_l2:.5f} cos={cos:.6f}"
     else:
         assert not got.any(), "reference is all zero but the fused output is not"
     # Against the fp32 R1 oracle (independent quantization): the unfused MXFP8 tolerances.
@@ -753,16 +1054,26 @@ def _check_fused_mxfp8(case: Case, bits, codes, scale, cs_np, pos_np, *, splits:
     rows = check_rows(sp)
     # Normal-amplitude cases use the unrequantized R1 oracle; the extreme synthetic stress units diverge from R1 by
     # intrinsic FP8-Q quantization (scale_hi cosine 0.978 against R1), so they use the mixed-precision R2 oracle.
-    r1 = reference_rows_r2(case, rows) if (sp.name, splits) in STRESS_R2_UNITS else reference_rows_r1(case, rows)
+    r1 = (
+        reference_rows_r2(case, rows)
+        if (sp.name, splits) in STRESS_R2_UNITS
+        else reference_rows_r1(case, rows)
+    )
     r1_bits = f32_to_bf16_bits(r1)
-    o_codes, o_scale = _mxfp8_epilogue_np(r1_bits, cs_np, None if pos_np is None else pos_np[rows])
+    o_codes, o_scale = _mxfp8_epilogue_np(
+        r1_bits, cs_np, None if pos_np is None else pos_np[rows]
+    )
     oracle = _mxfp8_dequant_np(o_codes, o_scale)
     got_rows = got[rows]
     norm = float(np.linalg.norm(oracle))
     if norm > 0.0:
         rel = float(np.linalg.norm(got_rows - oracle) / norm)
-        cos = float((got_rows * oracle).sum() / (np.linalg.norm(got_rows) * norm + 1e-30))
-        assert rel <= 0.05 and cos >= 0.9985, f"fused vs R1 oracle: rel_l2={rel:.5f} cos={cos:.6f}"
+        cos = float(
+            (got_rows * oracle).sum() / (np.linalg.norm(got_rows) * norm + 1e-30)
+        )
+        assert (
+            rel <= 0.05 and cos >= 0.9985
+        ), f"fused vs R1 oracle: rel_l2={rel:.5f} cos={cos:.6f}"
 
 
 MXFP8_PARAMS = [
@@ -804,24 +1115,32 @@ def test_pa_sparse_prefill_fp8_opus_vllm_paged_fused_mxfp8(case_name: str, split
         pytest.param("h96_split", 4, False, "int64", id="h96_split-s4-quant-only"),
     ],
 )
-def test_pa_sparse_prefill_fp8_opus_vllm_paged_fused_mxfp8_variants(case_name, splits, rope, pos_dtype):
+def test_pa_sparse_prefill_fp8_opus_vllm_paged_fused_mxfp8_variants(
+    case_name, splits, rope, pos_dtype
+):
     _require_gfx950()
     case = make_case(CASES[case_name])
-    _check_fused_mxfp8(case, *_run_mxfp8_on_gpu(case, splits, rope=rope, pos_dtype=pos_dtype), splits=splits)
+    _check_fused_mxfp8(
+        case,
+        *_run_mxfp8_on_gpu(case, splits, rope=rope, pos_dtype=pos_dtype),
+        splits=splits,
+    )
 
 
 def test_mxfp8_reference_exponent_zero_groups_keep_their_values():
     """A nonzero group whose amax / 448 is below the smallest normal gets byte 0 (= 2^-127) and still decodes to
-    its values: the byte scales by 2^(byte - 127) exactly, with no clamp of the exponent to 1."""
+    its values: the byte scales by 2^(byte - 127) exactly, with no clamp of the exponent to 1.
+    """
     x = np.zeros((1, 1, D), dtype=np.float32)
     x[..., :32] = np.linspace(-1e-36, 1e-36, 32, dtype=np.float32)
     bits = f32_to_bf16_bits(x)
     codes, scale = _mxfp8_epilogue_np(bits, None, None)
-    assert scale[0, 0] == 0 and scale[0, 1] == 0  # both the tiny group and the all-zero group
+    assert (
+        scale[0, 0] == 0 and scale[0, 1] == 0
+    )  # both the tiny group and the all-zero group
     got = _mxfp8_dequant_np(codes, scale)[0, :32]
     ref = bf16_bits_to_f32(bits)[0, 0, :32].astype(np.float64)
     assert np.abs(got - ref).max() <= 0.07 * np.abs(ref).max()
-
 
 
 def test_pa_sparse_prefill_fp8_opus_vllm_paged_fused_mxfp8_rejects_bad_arguments():
@@ -833,28 +1152,58 @@ def test_pa_sparse_prefill_fp8_opus_vllm_paged_fused_mxfp8_rejects_bad_arguments
     q = torch.from_numpy(case.q_bf16.view(np.uint16)).view(torch.bfloat16).to("cuda")
     comp = _view_cache_tensor(torch, case.comp_cache, spec.bs_pre)
     swa = _view_cache_tensor(torch, case.swa_cache, spec.bs_ext)
-    t = lambda a: torch.from_numpy(a).to("cuda")  # noqa: E731
-    args = (q, comp, t(case.tk_ri), t(case.tk_rp), swa, t(case.swa_ri), t(case.swa_rp), None, case.softmax_scale)
-    data = torch.empty((spec.N, spec.H * D), dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
+    t = lambda a: torch.from_numpy(a).to("cuda")
+    args = (
+        q,
+        comp,
+        t(case.tk_ri),
+        t(case.tk_rp),
+        swa,
+        t(case.swa_ri),
+        t(case.swa_rp),
+        None,
+        case.softmax_scale,
+    )
+    data = torch.empty((spec.N, spec.H * D), dtype=torch.uint8, device="cuda").view(
+        torch.float8_e4m3fn
+    )
     scale = torch.empty((spec.N, spec.H * (D // 32)), dtype=torch.uint8, device="cuda")
-    with pytest.raises(ValueError):  # bf16 out and the MXFP8 pair are mutually exclusive
-        pa_sparse_prefill_fp8_opus_vllm_paged(*args, out=torch.empty_like(q), out_mxfp8=(data, scale))
+    with pytest.raises(
+        ValueError
+    ):  # bf16 out and the MXFP8 pair are mutually exclusive
+        pa_sparse_prefill_fp8_opus_vllm_paged(
+            *args, out=torch.empty_like(q), out_mxfp8=(data, scale)
+        )
     with pytest.raises(ValueError):  # positions without cos_sin_cache
         pa_sparse_prefill_fp8_opus_vllm_paged(
-            *args, out_mxfp8=(data, scale), positions=torch.zeros(spec.N, dtype=torch.int64, device="cuda")
+            *args,
+            out_mxfp8=(data, scale),
+            positions=torch.zeros(spec.N, dtype=torch.int64, device="cuda"),
         )
     with pytest.raises(ValueError):  # rotary inputs without a MXFP8 output
         pa_sparse_prefill_fp8_opus_vllm_paged(
-            *args, positions=torch.zeros(spec.N, dtype=torch.int64, device="cuda"),
+            *args,
+            positions=torch.zeros(spec.N, dtype=torch.int64, device="cuda"),
             cos_sin_cache=torch.zeros((spec.N, 64), dtype=torch.float32, device="cuda"),
         )
 
 
 def _cli(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Verify pa_sparse_prefill_fp8_opus_vllm_paged.")
-    ap.add_argument("--cpu-only", action="store_true", help="Run CPU layout/reference checks only.")
-    ap.add_argument("--case", nargs="*", choices=sorted(CASES), help="Subset of oracle cases to run on GPU.")
-    ap.add_argument("--splits", type=int, default=None, help="Override split count (0 = auto).")
+    ap = argparse.ArgumentParser(
+        description="Verify pa_sparse_prefill_fp8_opus_vllm_paged."
+    )
+    ap.add_argument(
+        "--cpu-only", action="store_true", help="Run CPU layout/reference checks only."
+    )
+    ap.add_argument(
+        "--case",
+        nargs="*",
+        choices=sorted(CASES),
+        help="Subset of oracle cases to run on GPU.",
+    )
+    ap.add_argument(
+        "--splits", type=int, default=None, help="Override split count (0 = auto)."
+    )
     args = ap.parse_args(argv)
 
     test_e4m3fn_and_bf16_roundtrip()

@@ -285,8 +285,12 @@ _KV_SPLIT_FIT = {
     ("gfx950", "v4_a16w16_16mx1_16nx4"): _SplitFit(
         16, 64, 2, _ANY_COUNT, 130, 0.030, 1.5
     ),
-    ("gfx950", "v4_a8w8_vllm_16mx1_16nx4"): _SplitFit(16, 64, 2, _ANY_COUNT, 30, 0.030, 1.1),
-    ("gfx950", "v4_a8w8_vllm_32mx4_32nx1"): _SplitFit(128, 32, 1, _ANY_COUNT, 180, 0.014),
+    ("gfx950", "v4_a8w8_vllm_16mx1_16nx4"): _SplitFit(
+        16, 64, 2, _ANY_COUNT, 30, 0.030, 1.1
+    ),
+    ("gfx950", "v4_a8w8_vllm_32mx4_32nx1"): _SplitFit(
+        128, 32, 1, _ANY_COUNT, 180, 0.014
+    ),
     ("gfx950", "v4_a16w16_32mx4_32nx1"): _SplitFit(128, 32, 1, _ANY_COUNT, 170, 0.018),
     ("gfx950", "v4_a8w8_16mx1_16nx4"): _SplitFit(16, 64, 2, _ANY_COUNT, 30, 0.030, 1.1),
     ("gfx950", "v4_a8w8_32mx4_32nx1"): _SplitFit(128, 32, 1, _ANY_COUNT, 180, 0.014),
@@ -500,7 +504,9 @@ def pa_sparse_prefill_fp8_opus_vllm_paged(
         if out is not None:
             raise ValueError("out and out_mxfp8 are mutually exclusive")
         if (positions is None) != (cos_sin_cache is None):
-            raise ValueError("positions and cos_sin_cache are given together or not at all")
+            raise ValueError(
+                "positions and cos_sin_cache are given together or not at all"
+            )
         out_data, out_scale = out_mxfp8
         n, h, _ = q.shape
         nnz = kv_indices_prefix.numel() + kv_indices_extend.numel()
@@ -555,6 +561,7 @@ def pa_sparse_prefill_fp8_opus_vllm_paged(
 
 
 mla_sparse_prefill_v4_vllm = pa_sparse_prefill_fp8_opus_vllm_paged
+
 
 def _opus_sparse_prefill_v4(
     q_nope,
