@@ -5,6 +5,7 @@ import math
 import multiprocessing as mp
 import os
 import time
+from contextlib import ExitStack
 from multiprocessing import TimeoutError as MPTimeoutError
 from queue import Empty
 from typing import Any, NamedTuple
@@ -474,6 +475,7 @@ def work_group(
                 ref_noused,
                 *rest,
             ) = group_task[i]
+            resources = ExitStack()
             try:
                 # either gen_data func or inpur data
                 data = ensure_data(gen_data, gen_args)
@@ -502,9 +504,15 @@ def work_group(
                         torch.cuda.synchronize()
                         cached_ref = ref
                         cached_ref_key = _cur_key
+                # Prepare once in the worker, outside warmup, timing and retries.
+                if "_candidate_context" in kwargs:
+                    kwargs = kwargs.copy()
+                    prepare = kwargs.pop("_candidate_context")
+                    kwargs.update(resources.enter_context(prepare()))
             except Exception as e:  # noqa: BLE001 - a fault is re-raised below
                 import traceback
 
+                resources.close()
                 _raise_if_gpu_fault(e)
                 print(f"Critical error in work_group: {e!r}")
                 traceback.print_exc()
@@ -553,7 +561,8 @@ def work_group(
             )
 
             # Run worker with explicit GPU ID
-            record(worker(*work_args))
+            with resources:
+                record(worker(*work_args))
         return rets
     finally:
         data = None

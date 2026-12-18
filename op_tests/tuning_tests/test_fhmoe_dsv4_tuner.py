@@ -408,7 +408,7 @@ class TestFhmoeSwigluLimit(unittest.TestCase):
                 self.subTest(q_dtype_w=q_dtype_w),
                 mock.patch.object(mod, "_fused_moe_impl") as launch,
             ):
-                mod.FhmoeTuner._run_fhmoe(self._shape(q_dtype_w), data, "k1", "k2", 32)
+                mod.FhmoeTuner._run_fhmoe(self._shape(q_dtype_w), data, 32, "test.csv")
                 kwargs = launch.call_args.kwargs
                 self.assertEqual(kwargs["swiglu_limit"], 10.0)
                 stage1 = kwargs["_stage1_extra_args"]
@@ -574,29 +574,65 @@ class TestFhmoeResultToCsv(unittest.TestCase):
 
 
 class TestFhmoeRunFhmoe(unittest.TestCase):
-    def test_temp_candidate_csv_is_removed_when_the_write_fails(self):
+    def test_candidate_csv_is_reused_then_removed_even_on_failure(self):
+        from aiter.fused_moe import cfg_2stages_by_file
+        from aiter.utility.mp_tuner import work_group
+
         mod = _tune_module()
-        real_mkstemp = tempfile.mkstemp
-        created = []
+        cls = mod.FhmoeTuner
+        pairs = [(32, "k1", "k2a"), (32, "k1", "k2b")]
+        data = {
+            key: SimpleNamespace()
+            for key in cls._FHMOE_MP_DATA_KEYS + cls._FHMOE_REF_DATA_KEYS
+        }
+        paths = []
 
-        def tracking_mkstemp(*args, **kwargs):
-            fd, path = real_mkstemp(*args, **kwargs)
-            created.append(path)
-            return fd, path
+        def launch(**kwargs):
+            path = kwargs["_metadata_config_file"]
+            paths.append(path)
+            cfg_2stages_by_file[path] = {}
+            with open(path) as handle:
+                return next(csv.DictReader(handle))["kernelName2"]
 
-        data = {"w1": SimpleNamespace(), "w2": SimpleNamespace()}
+        def measure(func, *args, num_warmup, num_iters, **kwargs):
+            for _ in range(num_warmup + num_iters):
+                name = func(*args, **kwargs)
+            if name == "k2a":
+                raise RuntimeError("measurement failed")
+            return name, 1.0
+
         with (
-            mock.patch.object(tempfile, "mkstemp", side_effect=tracking_mkstemp),
-            mock.patch.object(
-                mod.FhmoeTuner,
-                "_write_candidate_csv",
-                side_effect=RuntimeError("disk full"),
-            ),
-            self.assertRaisesRegex(RuntimeError, "disk full"),
+            mock.patch.object(cls, "_kernel_pairs", return_value=pairs),
+            mock.patch.object(cls, "run_torch_fhmoe_refs", return_value=None),
+            mock.patch.object(mod, "_fused_moe_impl", side_effect=launch),
+            mock.patch("aiter.test_common.run_perftest", side_effect=measure),
+            mock.patch.object(torch.cuda, "set_device"),
+            mock.patch.object(torch.cuda, "synchronize"),
+            mock.patch.object(torch.cuda, "empty_cache"),
+            _quiet(),
         ):
-            mod.FhmoeTuner._run_fhmoe(_shape(), data, "k1", "k2", 32)
-        self.assertEqual(len(created), 1)
-        self.assertFalse(os.path.exists(created[0]), "temp candidate CSV leaked")
+            tasks, _ = _tuner()._fhmoe_tune_tasks(_catalogue().iloc[:1], _tune_args())
+            results = work_group({os.getpid(): 0}, True, 0.05, (2, data), tasks)
+        self.assertEqual([r[1] for r in results], [-1, 1.0])
+        self.assertEqual(len(paths), 4)
+        self.assertEqual(paths[0], paths[1])
+        self.assertEqual(paths[2], paths[3])
+        self.assertNotEqual(paths[0], paths[2])
+        for path in paths:
+            self.assertFalse(os.path.exists(path))
+            self.assertNotIn(path, cfg_2stages_by_file)
+
+    def test_temp_candidate_csv_is_removed_when_the_write_fails(self):
+        cls = _tune_module().FhmoeTuner
+        with (
+            mock.patch.object(
+                cls, "_write_candidate_csv", side_effect=RuntimeError("disk full")
+            ) as write,
+            self.assertRaisesRegex(RuntimeError, "disk full"),
+            cls._candidate_csv(_shape(), 32, "k1", "k2"),
+        ):
+            self.fail("measurement started after a failed write")
+        self.assertFalse(os.path.exists(write.call_args.args[0]))
 
 
 class TestFhmoeUntunedTargetGuard(unittest.TestCase):

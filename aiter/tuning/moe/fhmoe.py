@@ -7,6 +7,7 @@ import functools
 import os
 import re
 import tempfile
+from contextlib import contextmanager
 from typing import Any, ClassVar
 
 import pandas as pd
@@ -529,7 +530,19 @@ class FhmoeTuner(TunerCommon):
         return shape["q_dtype_w"] != dtypes.fp8
 
     @staticmethod
-    def _run_fhmoe(shape, data, kn1, kn2, block_m):
+    @contextmanager
+    def _candidate_csv(shape, block_m, kn1, kn2):
+        import aiter.fused_moe as fmoe_mod
+
+        with tempfile.NamedTemporaryFile(suffix="_fhmoe_tune.csv") as cfg:
+            FhmoeTuner._write_candidate_csv(cfg.name, shape, block_m, kn1, kn2)
+            try:
+                yield {"cfg_path": cfg.name}
+            finally:
+                fmoe_mod.cfg_2stages_by_file.pop(cfg.name, None)
+
+    @staticmethod
+    def _run_fhmoe(shape, data, block_m, cfg_path):
         gate_mode = shape["gate_mode"]
         if not isinstance(gate_mode, str):
             gate_mode = gate_mode.value
@@ -541,48 +554,39 @@ class FhmoeTuner(TunerCommon):
         w2 = to_dev(data["w2"])
         w1.is_shuffled = True
         w2.is_shuffled = True
-        import aiter.fused_moe as fmoe_mod
-
-        cfg_fd, cfg_path = tempfile.mkstemp(suffix="_fhmoe_tune.csv")
-        os.close(cfg_fd)
-        try:
-            FhmoeTuner._write_candidate_csv(cfg_path, shape, block_m, kn1, kn2)
-            return _fused_moe_impl(
-                hidden_states=to_dev(data["hidden"]),
-                w1=w1,
-                w2=w2,
-                topk_weight=to_dev(data["topk_weights"]),
-                topk_ids=to_dev(data["topk_ids"]),
-                activation=shape["act_type"].value,
-                quant_type=shape["q_type"].value,
-                doweight_stage1=bool(shape["doweight_stage1"]),
-                w1_scale=to_dev(data["w1_scale"]),
-                w2_scale=to_dev(data["w2_scale"]),
-                block_size_M=block_m,
-                dtype=shape["dtype"],
-                hidden_pad=shape["hidden_pad"],
-                intermediate_pad=shape["intermediate_pad"],
-                swiglu_limit=swiglu_limit,
-                gate_mode=gate_mode,
-                _q_dtype_a=q_dtype_a,
-                _metadata_transform=_use_fhmoe_wrappers,
-                _metadata_config_file=cfg_path,
-                _stage1_extra_args={
-                    "shared_w1": to_dev(data["shared_w1"]),
-                    "shared_w1_scale": to_dev(data["shared_w1_scale"]),
-                    "shared_expert_id": data["shared_expert_id"],
-                    "swiglu_limit": swiglu_limit,
-                    "clamp_shared": FhmoeTuner._clamp_shared(shape),
-                },
-                _stage2_extra_args={
-                    "shared_w2": to_dev(data["shared_w2"]),
-                    "shared_w2_scale": to_dev(data["shared_w2_scale"]),
-                    "shared_expert_id": data["shared_expert_id"],
-                },
-            )
-        finally:
-            fmoe_mod.cfg_2stages_by_file.pop(cfg_path, None)
-            os.unlink(cfg_path)
+        return _fused_moe_impl(
+            hidden_states=to_dev(data["hidden"]),
+            w1=w1,
+            w2=w2,
+            topk_weight=to_dev(data["topk_weights"]),
+            topk_ids=to_dev(data["topk_ids"]),
+            activation=shape["act_type"].value,
+            quant_type=shape["q_type"].value,
+            doweight_stage1=bool(shape["doweight_stage1"]),
+            w1_scale=to_dev(data["w1_scale"]),
+            w2_scale=to_dev(data["w2_scale"]),
+            block_size_M=block_m,
+            dtype=shape["dtype"],
+            hidden_pad=shape["hidden_pad"],
+            intermediate_pad=shape["intermediate_pad"],
+            swiglu_limit=swiglu_limit,
+            gate_mode=gate_mode,
+            _q_dtype_a=q_dtype_a,
+            _metadata_transform=_use_fhmoe_wrappers,
+            _metadata_config_file=cfg_path,
+            _stage1_extra_args={
+                "shared_w1": to_dev(data["shared_w1"]),
+                "shared_w1_scale": to_dev(data["shared_w1_scale"]),
+                "shared_expert_id": data["shared_expert_id"],
+                "swiglu_limit": swiglu_limit,
+                "clamp_shared": FhmoeTuner._clamp_shared(shape),
+            },
+            _stage2_extra_args={
+                "shared_w2": to_dev(data["shared_w2"]),
+                "shared_w2_scale": to_dev(data["shared_w2_scale"]),
+                "shared_expert_id": data["shared_expert_id"],
+            },
+        )
 
     _FHMOE_MP_DATA_KEYS = (
         "hidden",
@@ -625,9 +629,8 @@ class FhmoeTuner(TunerCommon):
         shared_w1_scale,
         shared_w2_scale,
         shape,
-        kn1,
-        kn2,
         block_m,
+        cfg_path,
     ):
         return FhmoeTuner._run_fhmoe(
             shape,
@@ -645,9 +648,8 @@ class FhmoeTuner(TunerCommon):
                 "shared_w2_scale": shared_w2_scale,
                 "shared_expert_id": shape["shared_expert_id"],
             },
-            kn1,
-            kn2,
             block_m,
+            cfg_path,
         )
 
     @staticmethod
@@ -845,8 +847,13 @@ class FhmoeTuner(TunerCommon):
                         FhmoeTuner.generate_fhmoe_data,
                         (shape,),
                         FhmoeTuner._run_fhmoe_mp,
-                        (list(self._FHMOE_MP_DATA_KEYS), shape, kn1, kn2, block_m),
-                        measure_kwargs,
+                        (list(self._FHMOE_MP_DATA_KEYS), shape, block_m),
+                        {
+                            **measure_kwargs,
+                            "_candidate_context": functools.partial(
+                                FhmoeTuner._candidate_csv, shape, block_m, kn1, kn2
+                            ),
+                        },
                         FhmoeTuner.run_torch_fhmoe_refs,
                         (list(self._FHMOE_REF_DATA_KEYS), shape),
                         {},
