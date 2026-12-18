@@ -59,7 +59,8 @@ def compile_gemm_a8w8_splitk_reduce(
         vec_out = T.vec(vec, elem.ir_type)
         tid = gpu.thread_id("x")
         tile, run = gpu.block_id("x"), gpu.block_id("y")
-        input_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), input_elem)
+        # Every partial is read exactly once: non-temporal loads (th=1).
+        input_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(1), input_elem)
         output_atom = fx.make_copy_atom(
             fx.rocdl.BufferCopy64b() if input_bytes == 4 else fx.rocdl.BufferCopy128b(),
             elem,

@@ -87,6 +87,7 @@ class TestFusedQuantTunedKernel(unittest.TestCase):
             base + "_apre",
             base + "_aspre",
             base + "_xcd4",
+            base + "_nm",
             base.replace("mxfp8_32", "mxfp8_128"),
             base.replace("_compute_wmma", "_wmma"),
             base + "_unknown",
@@ -114,6 +115,67 @@ class TestFusedQuantTunedKernel(unittest.TestCase):
         self.assertIsNone(
             self._select({"libtype": "opus", "kernelName": self._COMPUTE_512})
         )
+
+
+class TestMx32ParsingAndGuards(unittest.TestCase):
+    def test_bmm_suffix_parsing(self):
+        from aiter.ops.flydsl.batched_gemm_a8w8_gfx1250 import (
+            parse_bmm_mx32_kernel_name,
+        )
+
+        cfg = parse_bmm_mx32_kernel_name(
+            "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn4_pd2_bnt"
+        )
+        self.assertIsNotNone(cfg)
+        self.assertEqual(
+            (cfg["cluster_m"], cfg["cluster_n"], cfg["k_pipe"], cfg["b_nt"]),
+            (1, 4, 2, 1),
+        )
+        self.assertIsNone(
+            parse_bmm_mx32_kernel_name(
+                "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn4_bnt_pd2"
+            )
+        )
+
+    def test_bmm_cluster_guards(self):
+        import torch
+
+        from aiter.ops.flydsl.batched_gemm_a8w8_gfx1250 import (
+            fused_quant_kernel_ok,
+            run_bmm_a8w8_mxfp8_32_gfx1250,
+        )
+        from aiter.utility import dtypes
+
+        bx = torch.empty((128, 1, 512), dtype=dtypes.fp8)
+        bw = torch.empty((1, 256, 512), dtype=dtypes.fp8)
+        bxs = torch.empty((128, 1, 16), dtype=dtypes.fp8_e8m0)
+        bws = torch.empty((1, 8, 16), dtype=dtypes.fp8_e8m0)
+        bo = torch.empty((128, 1, 256), dtype=dtypes.bf16)
+        with patch(
+            "aiter.ops.flydsl.batched_gemm_a8w8_gfx1250.get_gfx",
+            return_value="gfx1250",
+        ):
+            for bad_cluster in ("cm4_cn5", "cm16_cn1", "cm1_cn16", "cm0_cn1"):
+                name = (
+                    "flydsl_bmm_mxfp8_32_wmma_t64x64x128_mw2_nw2_nb2_sk1_" + bad_cluster
+                )
+                with self.subTest(bad_cluster=bad_cluster):
+                    self.assertFalse(fused_quant_kernel_ok(name))
+                    with self.assertRaisesRegex(ValueError, "invalid cluster"):
+                        run_bmm_a8w8_mxfp8_32_gfx1250(
+                            bx, bw, bxs, bws, bo, kernel_name=name, w_scale_32x32=True
+                        )
+        for bad_bmm in (
+            "flydsl_bmm_mxfp8_32_wmma_t64x64x128_mw2_nw2_nb2_sk2_cm1_cn1",
+            "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn4_pd5",
+            "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw0_nw2_nb4_sk1_cm1_cn4_pd2",
+            "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw0_nb4_sk1_cm1_cn4_pd2",
+            "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw2_nb3_sk1_cm1_cn16",
+            "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw2_nb3_sk1_cm4_cn5",
+            "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw2_nb3_sk1_cm0_cn1",
+        ):
+            with self.subTest(bad_bmm=bad_bmm):
+                self.assertFalse(fused_quant_kernel_ok(bad_bmm))
 
 
 if __name__ == "__main__":

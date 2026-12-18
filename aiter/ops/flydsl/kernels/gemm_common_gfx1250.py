@@ -499,13 +499,53 @@ def batched_silu_swiglu(pairs, *, swiglu, limit_f32, neg_limit_f32, range_conste
     return results
 
 
-def compute_kernel_k_pair(num_buffers: int, tile_n: int, tile_m: int) -> int:
+def compute_kernel_k_pair(num_buffers: int, tile_n: int, tile_m: int = 0) -> int:
     """K-tiles the compute-bound kernel stages per TDM super."""
-    return 1 if num_buffers == 4 and (tile_m == 256 or tile_n == 256) else 2
+    return (
+        1
+        if (num_buffers == 4 and (tile_m == 256 or tile_n in (192, 256)))
+        or tile_n == 384
+        else 2
+    )
+
+
+# Schedule barrier mask allowing VALU/SALU/VMEM/DS overlap while locking WMMA
+# issue order (bits 0x1 ALL_ALU and 0x8 MFMA/WMMA cleared).
+SCHED_BARRIER_LOCK_WMMA = 0x3F6
+
+
+def k_zigzag_quad_schedule(
+    n_m: int, n_n: int, n_fast: bool, k_group: int = 2
+) -> list[tuple[int, int, int]]:
+    """Return ``(local_k, i, j)`` WMMA issue order for one quadrant.
+
+    ``k_group == 1`` emits raster order; ``k_group > 1`` pairs consecutive
+    K-steps on each accumulator (d1 Source C Reuse) with K-zigzag serpentine
+    traversal across the inner axis to preserve A/B operand reuse while keeping
+    each outer index contiguous for safe rolling fragment overwrite.
+    """
+    if k_group == 1:
+        return [
+            ((0, pos // n_n, pos % n_n) if n_fast else (0, pos % n_m, pos // n_m))
+            for pos in range(n_m * n_n)
+        ]
+    n_outer, n_inner = (n_m, n_n) if n_fast else (n_n, n_m)
+    sched: list[tuple[int, int, int]] = []
+    tile_pos = 0
+    for outer in range(n_outer):
+        inners = range(n_inner) if outer % 2 == 0 else range(n_inner - 1, -1, -1)
+        for inner in inners:
+            i, j = (outer, inner) if n_fast else (inner, outer)
+            ks = range(k_group) if tile_pos % 2 == 0 else range(k_group - 1, -1, -1)
+            for lk in ks:
+                sched.append((lk, i, j))
+            tile_pos += 1
+    return sched
 
 
 __all__ = [
     "LOG2E",
+    "SCHED_BARRIER_LOCK_WMMA",
     "SituV2Consts",
     "batched_silu_swiglu",
     "batched_situv2",
@@ -514,6 +554,7 @@ __all__ = [
     "fmin_f32",
     "fused_silu_swiglu_elem",
     "fused_situv2_elem",
+    "k_zigzag_quad_schedule",
     "lds_load_b32_raw",
     "lds_load_b128_raw",
     "lds_store_b128_raw",
