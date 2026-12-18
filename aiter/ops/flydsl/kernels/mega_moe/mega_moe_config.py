@@ -772,14 +772,18 @@ class FusedStage2Knobs:
     # peer bases into registers carried to the next unit), which then skips its GEMM1 wait. Outputs unchanged bit
     # for bit.
     unit128_pre: bool = False
-    # Large-input fused kernel (scale_stage, epi_lean, route_i8, comb_tok_wait; top-k <= 6): the first ret_merge
-    # routes (in slot order) of a token to one remote rank return as one row (0: off). Each such route's GEMM2 rows
-    # are staged rank-locally as BF16; per n-block, the route whose unit lands last sums the staged rows, quantizes
-    # the sum and stores it to the lowest of the routes' slots, and the last of their m-blocks to close sends the
-    # row's scales and the routes' arrival. The sources mark such routes in the route ids and the combine reads one
-    # row for them. The rank-local arena holds ret_merge BF16 rows a (remote rank, token). Changes what the ranks
-    # exchange: every rank of a launch must agree. Outputs differ from the per-route return in rounding only.
+    # Large-input fused kernel (scale_stage, epi_lean, comb_tok_wait, batch_rows; top-k <= 16, 2..5 rows): the first
+    # ret_merge routes (in slot order) of a token to one remote rank return as one row (0: off). Each such route's
+    # GEMM2 rows are staged rank-locally (BF16, or 1x32 FP8/i8 with ret_merge_i8); per n-block, the route whose unit
+    # lands last sums the staged rows in ascending slot order, quantizes the sum and stores it to the lowest of the
+    # routes' slots, and the last of their m-blocks to close sends the row's scales and the routes' arrival. The
+    # sources mark such routes in bits 24..31 of the route ids and the combine reads one row for them. The rank-local
+    # arena holds ret_merge staged rows a (remote rank, token). Changes what the ranks exchange: every rank of a
+    # launch must agree. Outputs differ from the per-route return in rounding only.
     ret_merge: int = 0
+    # With ret_merge: stage merged return rows rank-locally as 1x32 FP8/route_i8 instead of BF16 (~1.94x smaller
+    # staging arena and half the local staging bandwidth, with one extra 1x32 quant step on merged routes).
+    ret_merge_i8: bool = False
     # Large-input fused kernel: this many waves (1, 2 or 4) share a Combine token, each reducing its own part of the
     # row, and a Combine block is 8 / comb_split tokens: the tokens whose rows arrive last are reduced that much
     # sooner (their reduce is one wave's serial load chain). With 8-wave workgroups keep tokens * comb_split / 8 at
@@ -3307,7 +3311,8 @@ def _tune_kimi_k3_ep8_large(
     capacity: _tune_ep8_h7168_large (the EP8 K2.6 / V4-Pro tune, with its expert_waves) with the two-column xcd_n
     schedule (xcd_n2: K3's GEMM1 has 12 n-tiles). At MAX_MTPR_CLASS the GEMM2 skip_pad class bytes of the top-16
     m-tiles do not fit the LDS next to the 3584-wide A scales: that capacity runs without skip_pad and the 128-row
-    GEMM2 units that need it.
+    GEMM2 units that need it. ret_merge stays off on EP8: across 7 xGMI peer links GEMM2 (I=3072) already hides
+    return-row traffic, so local staging costs 2-9% on both A4W4 and A8W4 (whereas link-bound EP4/EP2 gain 11-54%).
     """
     config = _tune_ep8_h7168_large(config, expert_waves)
     config = replace(config, fused_stage1=replace(config.fused_stage1, xcd_n2=True))
