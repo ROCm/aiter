@@ -1958,6 +1958,8 @@ def test_a_gfx950_bf16_flydsl_row_runs_on_the_flydsl_segments():
         (512, {"model_dim": 2176}, None),
         (64, {"block_size_M": 64}, None),
         (64, {"block_size_M": 16}, "16_128_64_False:default:0"),
+        # It converts no output dtype.
+        (64, {"dtype": "fp16"}, None),
     ],
 )
 def test_a_per_token_clamp_ck_cannot_apply_runs_legacys_default_whole_graph(
@@ -1976,8 +1978,10 @@ def test_a_per_token_clamp_ck_cannot_apply_runs_legacys_default_whole_graph(
     inter_dim = change.pop("inter_dim", 192)
     model_dim = change.pop("model_dim", 4096)
     doweight = change.pop("doweight", False)
+    dtype = change.pop("dtype", "bf16")
     with arch_sim.simulated_arch(arch) as (gfx, cu_num):
-        args = (m, model_dim, inter_dim, 64, 8, dtypes.bf16, dtypes.fp8, dtypes.fp8)
+        dtype = getattr(dtypes, dtype)
+        args = (m, model_dim, inter_dim, 64, 8, dtype, dtypes.fp8, dtypes.fp8)
         args += (QuantType.per_Token, True, ActivationType.Silu, doweight, 0, 0)
         kwargs = {"is_shuffled": True, "swiglu_limit": 3.0, **change}
         p = MoeProblem.from_legacy_key(*args, **kwargs, arch=gfx, cu_num=cu_num)

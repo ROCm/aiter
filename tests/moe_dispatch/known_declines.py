@@ -257,8 +257,8 @@ KNOWN = (
         "the gfx942 FlyDSL whole graph legacy runs for a per-token SiLU clamp CK stage "
         "1 cannot apply takes the token count's default config, unchecked: its kernels "
         "tile model_dim by 256 (and the decode ones inter_dim by 64), and the backend "
-        "runs only the config's block size; elsewhere it raises at launch (a legacy "
-        "bug)",
+        "runs only the config's block size and a bf16 output; elsewhere it raises at "
+        "launch (a legacy bug)",
         triage="legacy bug",
     ),
     Known(

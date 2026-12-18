@@ -139,11 +139,14 @@ def _decode_cannot_run(shape) -> bool:
 
 def _default_config(p, prefill=False):
     """`fused_moe_gfx942.default_config` for the call's token count (the prefill
-    pipeline at any with `prefill`); None where the backend would refuse the call: a
-    shape the config does not run, or a caller's `block_size_M` other than its BLOCK_M
-    (but for per_1x128, whose row block is internal to the backend)."""
+    pipeline at any with `prefill`); None where the backend would refuse the call: an
+    output other than the bf16 input (it converts no dtype), a shape the config does not
+    run, or a caller's `block_size_M` other than its BLOCK_M (but for per_1x128, whose
+    row block is internal to the backend)."""
     from aiter.ops.flydsl.fused_moe_gfx942 import Config, config_runs, default_config
 
+    if p.out_dtype != dtypes.bf16:
+        return None
     s = p.shape
     config = default_config(s.m, prefill=prefill)
     parsed = Config.from_string(config)
