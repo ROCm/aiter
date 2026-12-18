@@ -16,6 +16,7 @@ from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
 
 from . import tdm_ops_gfx1250 as tdm_ops
 from .gemm_common_gfx1250 import (
+    COMPUTE_A8W8_PROFILES,
     SCHED_BARRIER_LOCK_WMMA,
     compute_kernel_k_pair,
     flush_lds_store,
@@ -202,15 +203,14 @@ def launch_gemm_a8w8_256x256(
     gives mid-K nb2 persistent kernels the single-stage A-scale panel that C
     relocation needs."""
 
-    assert (tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers) in (
-        (256, 256, 128, 2, 2, 4),
-        (256, 256, 128, 2, 2, 2),
-        (256, 128, 128, 2, 2, 4),
-        (192, 128, 128, 2, 2, 3),
-        (128, 128, 128, 2, 2, 4),
-        (128, 256, 128, 2, 2, 4),
-        (128, 256, 128, 2, 2, 3),
-    ), "only the tuned 2x2-wave profiles are supported"
+    assert (
+        tile_m,
+        tile_n,
+        tile_k,
+        m_warp,
+        n_warp,
+        num_buffers,
+    ) in COMPUTE_A8W8_PROFILES, "only the tuned 2x2-wave profiles are supported"
     assert not n_major or (
         split_k == 1 and not batched and persistent_n_tiles == 1
     ), "n_major needs split_k 1, no batch and no persistent tiles"
@@ -278,12 +278,12 @@ def launch_gemm_a8w8_256x256(
     KPAIR = compute_kernel_k_pair(num_buffers, tile_n, tile_m)
     UNROLL = KPAIR * num_buffers
     SUPER_K = tile_k * KPAIR
-    # 4-half stall-free KPAIR=2 Source C Reuse (192x128 nb3 and mid/long-K
-    # 128x128 nb4 on 32x32 block-scaled GEMMs).
+    # 4-half stall-free KPAIR=2 Source C Reuse (192x128 nb3 and selected
+    # 128x128 nb4 tiles on 32x32 block-scaled GEMMs).
     _QUAD_SRC_C = const_expr(
         KPAIR == 2
         and b_scale_32x32
-        and (n_acc == 24 or (n_acc == 16 and k_tiles_class != 0))
+        and (n_acc == 24 or (n_acc == 16 and k_tiles_class in (-2, 1, 2)))
     )
     # Pins pay off for mx32 and the 128x128 mx128 tile; larger mx128 tiles gain nothing or lose.
     _PIN_VGPR_ACTIVE = const_expr(
@@ -2443,7 +2443,6 @@ def launch_gemm_a8w8_256x256(
 
 launch_gemm_a8w8_256x256.compile_hints["llvm_options"] = {
     "amdgpu-expert-scheduling-mode": True,
-    "amdgpu-enable-delay-alu": False,
     "amdgpu-kernarg-preload": AITER_FLYDSL_KERNARG_PRELOAD,
     "amdgpu-kernarg-preload-count": AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
 }

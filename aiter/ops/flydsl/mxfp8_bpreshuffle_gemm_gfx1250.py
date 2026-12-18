@@ -13,6 +13,7 @@ mxfp8_32: A scales are row-major ``(M, K//32)`` by default, optionally
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import re
 
@@ -26,6 +27,8 @@ from .kernels.gemm_common_gfx1250 import compute_kernel_k_pair
 _run_compiled = None
 _ptr_arg = None
 _fx = None
+_CompilationContext = None
+_no_delay_alu_hints = None
 
 BLOCK_K = 128
 MX32_BLOCK_K = 32
@@ -85,17 +88,31 @@ def splitk_reduce_launcher(split_k: int, out_dtype_str: str, partial_dtype_str: 
 
 
 def _lazy_import():
-    global _run_compiled, _ptr_arg, _fx
+    global _run_compiled, _ptr_arg, _fx, _CompilationContext, _no_delay_alu_hints
     if _run_compiled is not None:
         return
     import flydsl.expr as fx_mod
+    from flydsl.compiler.kernel_function import CompilationContext
 
+    from .kernels.tensor_shim import (
+        AITER_FLYDSL_KERNARG_PRELOAD,
+        AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
+        ptr_arg,
+    )
     from .kernels.tensor_shim import _run_compiled as run_compiled
-    from .kernels.tensor_shim import ptr_arg
 
     _run_compiled = run_compiled
     _ptr_arg = ptr_arg
     _fx = fx_mod
+    _CompilationContext = CompilationContext
+    _no_delay_alu_hints = {
+        "llvm_options": {
+            "amdgpu-expert-scheduling-mode": True,
+            "amdgpu-enable-delay-alu": False,
+            "amdgpu-kernarg-preload": AITER_FLYDSL_KERNARG_PRELOAD,
+            "amdgpu-kernarg-preload-count": AITER_FLYDSL_KERNARG_PRELOAD_COUNT,
+        }
+    }
 
 
 def _require_e8m0_scale(scale: Tensor, shape: tuple[int, int], name: str) -> Tensor:
@@ -598,7 +615,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     if compute_bound:
         # A launch of one workgroup is no cluster: it runs the plain kernel.
         use_cluster = cluster_m * cluster_n * (split_k if fused else 1) > 1
-        # Split short K only for the 256x256 four-buffer scale panel.
+        # Specialize two short-K cases in the existing constexpr cache key.
         if (
             w_scale_32x32
             and tile_m == tile_n == 256
@@ -609,6 +626,17 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             and ((M + tile_m - 1) // tile_m) * (N // tile_n) >= 256
         ):
             k_tiles_class = -1
+        elif (
+            w_scale_32x32
+            and tile_m == tile_n == tile_k == 128
+            and nb == 4
+            and cluster_n == 2
+            and batch == split_k == persistent_n_tiles == 1
+            and not (a_preshuffle or a_scale_preshuffled or out_is_f16 or fuse_quant)
+            and not (n_major or xcd_swizzle)
+            and num_k_tiles == 16
+        ):
+            k_tiles_class = -2
         specialization = (*constexpr_args[:7], use_cluster, *constexpr_args[8:]) + (
             scale_block,
             split_k,
@@ -628,16 +656,29 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             rotate_n,
             n_major,
         )
-        _run_compiled(
-            _gemm_a8w8_compute_bound_launcher.lazy(),
-            *runtime_args,
-            _ptr_arg(y_scale_out) if fuse_quant else _ptr_arg(Out),
-            cluster_m,
-            *specialization,
-            batch,
-            *tail,
-            specialization_key=specialization + tail,
+        quad_src_c = w_scale_32x32 and (
+            (tile_m, tile_n, tile_k, m_warp, n_warp, nb) == (192, 128, 128, 2, 2, 3)
+            or (
+                (tile_m, tile_n, tile_k, m_warp, n_warp, nb) == (128, 128, 128, 2, 2, 4)
+                and k_tiles_class in (-2, 1, 2)
+            )
         )
+        hints_ctx = (
+            _CompilationContext.compile_hints(_no_delay_alu_hints)
+            if quad_src_c
+            else contextlib.nullcontext()
+        )
+        with hints_ctx:
+            _run_compiled(
+                _gemm_a8w8_compute_bound_launcher.lazy(),
+                *runtime_args,
+                _ptr_arg(y_scale_out) if fuse_quant else _ptr_arg(Out),
+                cluster_m,
+                *specialization,
+                batch,
+                *tail,
+                specialization_key=specialization + tail,
+            )
     else:
         specialization = constexpr_args + (
             scale_block,

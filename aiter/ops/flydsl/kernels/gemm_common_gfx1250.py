@@ -504,6 +504,19 @@ def compute_kernel_k_pair(num_buffers: int, tile_n: int, tile_m: int) -> int:
     return 1 if num_buffers == 4 and (tile_m == 256 or tile_n == 256) else 2
 
 
+COMPUTE_A8W8_PROFILES = (
+    (256, 256, 128, 2, 2, 4),
+    (256, 256, 128, 2, 2, 2),
+    (256, 128, 128, 2, 2, 4),
+    (192, 256, 128, 2, 2, 4),
+    (192, 256, 128, 2, 2, 2),
+    (192, 128, 128, 2, 2, 3),
+    (128, 128, 128, 2, 2, 4),
+    (128, 256, 128, 2, 2, 4),
+    (128, 256, 128, 2, 2, 3),
+)
+
+
 # Schedule barrier mask allowing VALU/SALU/VMEM/DS overlap while locking WMMA
 # issue order (bits 0x1 ALL_ALU and 0x8 MFMA/WMMA cleared).
 SCHED_BARRIER_LOCK_WMMA = 0x3F6
@@ -539,6 +552,7 @@ def k_zigzag_quad_schedule(
 
 
 __all__ = [
+    "COMPUTE_A8W8_PROFILES",
     "LOG2E",
     "SCHED_BARRIER_LOCK_WMMA",
     "SituV2Consts",

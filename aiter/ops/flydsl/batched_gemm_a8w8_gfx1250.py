@@ -36,7 +36,7 @@ from torch import Tensor
 
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_lds_capacity_bytes
 
-from .kernels.gemm_common_gfx1250 import compute_kernel_k_pair
+from .kernels.gemm_common_gfx1250 import COMPUTE_A8W8_PROFILES, compute_kernel_k_pair
 from .mxfp8_bpreshuffle_gemm_gfx1250 import (
     BASE_NAME_SUFFIX_RE,
     MX32_COMPUTE_WMMA_NAME_PREFIX,
@@ -503,7 +503,7 @@ def _cluster_valid(cm: int, cn: int) -> bool:
     return 1 <= cm < 16 and 1 <= cn < 16 and cm * cn <= 16
 
 
-def _bmm_mx32_cfg_valid(cfg: dict | None) -> bool:
+def _bmm_mx32_cfg_valid(cfg: dict | None, n: int | None = None) -> bool:
     if cfg is None or cfg["split_k"] != 1:
         return False
     if not _cluster_valid(cfg["cluster_m"], cfg["cluster_n"]):
@@ -517,6 +517,14 @@ def _bmm_mx32_cfg_valid(cfg: dict | None) -> bool:
             cfg["n_warp"],
         )
         <= 0
+        or cfg["tile_m"] % (cfg["m_warp"] * 16) != 0
+        or cfg["tile_n"] % (cfg["n_warp"] * 16) != 0
+    ):
+        return False
+    if n is not None and (
+        n % cfg["tile_n"] != 0
+        or cfg["tile_n"] % 32 != 0
+        or (n // cfg["tile_n"]) % cfg["cluster_n"] != 0
     ):
         return False
     if cfg["k_pipe"]:
@@ -528,7 +536,7 @@ def _bmm_mx32_cfg_valid(cfg: dict | None) -> bool:
     return True
 
 
-def fused_quant_kernel_ok(name: str) -> bool:
+def fused_quant_kernel_ok(name: str, n: int | None = None) -> bool:
     """Whether :func:`run_bmm_a8w8_mxfp8_32_gfx1250` can run ``name`` with
     the fused quant (``y_scale_out``): a batched mxfp8_32 kernel, or an
     mxfp8_32 compute kernel with one K split, no persistent tiles and no A /
@@ -537,15 +545,31 @@ def fused_quant_kernel_ok(name: str) -> bool:
         cfg = parse_mxfp8_32_wmma_kernel_name(name)
         return (
             cfg is not None
+            and (
+                cfg["tile_m"],
+                cfg["tile_n"],
+                cfg["tile_k"],
+                cfg["m_warp"],
+                cfg["n_warp"],
+                cfg["num_buffers"],
+            )
+            in COMPUTE_A8W8_PROFILES
             and cfg["split_k"] == 1
             and _cluster_valid(cfg["cluster_m"], cfg["cluster_n"])
+            and (
+                n is None
+                or (
+                    n % cfg["tile_n"] == 0
+                    and (n // cfg["tile_n"]) % cfg["cluster_n"] == 0
+                )
+            )
             and cfg["persistent_n_tiles"] == 1
             and not cfg["a_preshuffle"]
             and not cfg["a_scale_preshuffled"]
             and not cfg["xcd_swizzle"]
             and not cfg["n_major"]
         )
-    return _bmm_mx32_cfg_valid(parse_bmm_mx32_kernel_name(name))
+    return _bmm_mx32_cfg_valid(parse_bmm_mx32_kernel_name(name), n=n)
 
 
 def run_bmm_a8w8_mxfp8_32_gfx1250(
@@ -636,6 +660,16 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
             f"batched path, got {name!r}"
         )
     tile_m, tile_n, tile_k = cfg["tile_m"], cfg["tile_n"], cfg["tile_k"]
+    m_warp, n_warp = cfg["m_warp"], cfg["n_warp"]
+    if (
+        min(tile_m, tile_n, tile_k, m_warp, n_warp) <= 0
+        or tile_m % (m_warp * 16) != 0
+        or tile_n % (n_warp * 16) != 0
+    ):
+        raise ValueError(
+            f"[FlyDSL gfx1250 bmm] invalid tile/warp ({tile_m}x{tile_n}x{tile_k}, "
+            f"mw={m_warp}, nw={n_warp}) in {name!r}"
+        )
     cm, cn = cfg["cluster_m"], cfg["cluster_n"]
     if not _cluster_valid(cm, cn):
         raise ValueError(
