@@ -62,6 +62,7 @@ class GemmA16W16Gfx950Param:
     a_is_transposed: fx.Constexpr[bool]
     b_is_transposed: fx.Constexpr[bool]
     has_bias: fx.Constexpr[bool]
+    swiglu: fx.Constexpr[bool]
     mma_m: fx.Constexpr[int]
     mma_n: fx.Constexpr[int]
     mma_k: fx.Constexpr[int]
@@ -125,6 +126,7 @@ def make_gemm_a16w16_gfx950_param(
     k_stagger: int = 0,
     b_non_temporal: bool = False,
     bpreshuffle: bool = False,
+    swiglu: bool = False,
 ) -> GemmA16W16Gfx950Param:
     if bpreshuffle and (not b_is_transposed or in_dtype_id != GEMM_A16W16_DTYPE_BF16):
         raise ValueError("AITER preshuffle requires transposed BF16 B")
@@ -154,6 +156,20 @@ def make_gemm_a16w16_gfx950_param(
         raise TypeError("b_non_temporal must be a bool")
     if group_m < 0:
         raise ValueError("group_m must be non-negative")
+    if swiglu:
+        unmet = [
+            need
+            for need, met in (
+                ("the half-tile interleaved kernel", use_half_tile_interleaved),
+                ("split_k=1", split_k == 1),
+                ("no bias", not has_bias),
+                ("an output in the input dtype", out_dtype_id == in_dtype_id),
+                ("a transposed B (the [N, K] weight)", b_is_transposed),
+            )
+            if not met
+        ]
+        if unmet:
+            raise ValueError(f"swiglu needs {', '.join(unmet)}")
     in_dbytes = 2
     # Shared C uses the output dtype: fp32 output is never rounded to 16 bits.
     out_dbytes = 4 if out_dtype_id == GEMM_A16W16_DTYPE_FP32 else 2
@@ -306,6 +322,7 @@ def make_gemm_a16w16_gfx950_param(
         a_is_transposed=a_is_transposed,
         b_is_transposed=b_is_transposed,
         has_bias=has_bias,
+        swiglu=swiglu,
         async_load_bytes=GFX950_DMA_BYTES,
         in_data_bytes=in_dbytes,
         out_data_bytes=out_dbytes,
@@ -340,6 +357,8 @@ def make_gemm_a16w16_gfx950_kernel_name(param: GemmA16W16Gfx950Param):
     b_layout = "t" if param.b_is_transposed else "n"
     name += f"_l{a_layout}{b_layout}"
     name += "_phti" if param.use_half_tile_interleaved else "_pft"
+    if param.swiglu:
+        name += "_swiglu"
     return name
 
 
@@ -1014,6 +1033,14 @@ def gemm_a16w16_hti_gfx950_kernel(
         k_start = (fx.block_idx.x * param.k_stagger) % k_tiles
     block_m_offset = bid_m * block_m
     block_n_offset = bid_n * block_n
+    if const_expr(param.swiglu):
+        # SwiGLU epilogue: B's N columns are [gate | up], n / 2 each. This
+        # workgroup computes output columns [bid_n * half_block_n, +half_block_n)
+        # of the n / 2 wide output: its N half 0 loads those gate rows of B and
+        # its N half 1 the up rows n / 2 further, so each lane holds the gate and
+        # up accumulators of the same output elements.
+        n_out = n // 2
+        out_col_offset = bid_n * half_block_n
 
     @fx.struct
     class SharedABStorage:
@@ -1106,6 +1133,13 @@ def gemm_a16w16_hti_gfx950_kernel(
             is_k_major=param.a_is_transposed,
         )
 
+    def b_rows_offset(n_part):
+        if const_expr(param.swiglu):
+            if const_expr(n_part == 1):
+                return n_out + out_col_offset
+            return out_col_offset
+        return block_n_offset + n_part * half_block_n
+
     def async_load_b_to_lds(n_part, k_tile, stage):
         if const_expr(param.k_stagger > 0):
             shifted = k_tile + k_start
@@ -1119,7 +1153,7 @@ def gemm_a16w16_hti_gfx950_kernel(
                 lds_layout=b_lds_layout,
                 outer_tile_size=half_block_n,
                 outer_bound=n,
-                global_outer_offset=block_n_offset + n_part * half_block_n,
+                global_outer_offset=b_rows_offset(n_part),
                 leading_stride=b_leading_stride,
                 k_tile=k_tile,
             ),
@@ -1129,6 +1163,11 @@ def gemm_a16w16_hti_gfx950_kernel(
         )
 
     def make_gC(m_part, n_part):
+        if const_expr(param.swiglu):
+            # The output is n / 2 wide: both N halves map to this tile's columns.
+            return fx.flat_divide(out_buf, (half_block_m, half_block_n))[
+                None, None, bid_m * 2 + m_part, bid_n
+            ]
         return fx.flat_divide(out_buf, (half_block_m, half_block_n))[
             None, None, bid_m * 2 + m_part, bid_n * 2 + n_part
         ]
@@ -1233,6 +1272,67 @@ def gemm_a16w16_hti_gfx950_kernel(
                         c_vec,
                         is_split_k,
                         param.out_dtype_id == GEMM_A16W16_DTYPE_FP32,
+                    )
+
+    def store_swiglu_half_tile_to_lds(m_part, frag_gate, frag_up):
+        # silu(gate) * up on the fp32 accumulators, then one rounding to the
+        # output dtype. silu(g) = g / (1 + exp(-g)), without fast-math flags.
+        sC = fx.make_view(half_c_base(m_part, 0), c_lds_layout)
+        n_vals = fx.size(frag_gate.shape).unpack()
+        gate_vec = fx.Vector(frag_gate.load())
+        up_vec = fx.Vector(frag_up.load())
+        one = fx.Float32(1.0)
+        zero = fx.Float32(0.0)
+        h_vec = fx.Vector.from_elements(
+            [
+                gate_vec[i] / (one + fx.exp(zero - gate_vec[i])) * up_vec[i]
+                for i in range_constexpr(n_vals)
+            ],
+            fx.Float32,
+        )
+        frag_H_out = fx.make_fragment_like(frag_gate, global_output_dtype)
+        frag_H_out.store(h_vec.to(global_output_dtype))
+        for i in range_constexpr(n_vals):
+            row = fx.get_scalar(thr_mma_cRow[i])
+            col = fx.get_scalar(thr_mma_cCol[i])
+            sC[row, col] = frag_H_out[i]
+
+    def store_swiglu_half_tile_to_global(m_part):
+        # As store_half_tile_to_global, on the one n / 2 wide output tile: a group
+        # stores only the rows that its own waves wrote to LDS.
+        sC_base = half_c_base(m_part, 0)
+        cshuffle_r2g_x_threads = half_block_n // cshuffle_r2g_vec_size
+        group_threads = block_threads // param.m_waves
+        group = tid // group_threads
+        cshuffle_vectors = (
+            half_block_m // param.m_waves * half_block_n // cshuffle_r2g_vec_size
+        )
+        cshuffle_iters = (cshuffle_vectors + group_threads - 1) // group_threads
+        for i in range_constexpr(cshuffle_iters):
+            vector_idx = group_threads * i + tid % group_threads
+            if vector_idx < cshuffle_vectors:
+                group_row = vector_idx // cshuffle_r2g_x_threads
+                local_row = (
+                    group_row // param.mma_m * param.m_waves + group
+                ) * param.mma_m + group_row % param.mma_m
+                local_col = vector_idx % cshuffle_r2g_x_threads * cshuffle_r2g_vec_size
+                global_row = block_m_offset + m_part * half_block_m + local_row
+                global_col = out_col_offset + local_col
+                if (global_row < m) and (global_col < n_out):
+                    c_vec = fx.ptr_load(
+                        sC_base + local_row * half_block_n + local_col,
+                        result_type=fx.Vector.make_type(
+                            cshuffle_r2g_vec_size, global_output_dtype
+                        ),
+                    )
+                    global_offset = fx.Int64(global_row) * n_out + global_col
+                    write_cshuffle_vec_to_global(
+                        out,
+                        out_buf,
+                        global_offset,
+                        c_vec,
+                        False,
+                        False,
                     )
 
     c00 = make_c_fragment(0, 0)
@@ -1373,12 +1473,16 @@ def gemm_a16w16_hti_gfx950_kernel(
     a1 = load_a_fragment(1, 1)
     rocdl.s_barrier()
     rocdl.sched_barrier(0)
-    store_half_tile_to_lds(0, 0, c00)
+    if const_expr(param.swiglu):
+        store_swiglu_half_tile_to_lds(0, c00, c01)
+    else:
+        store_half_tile_to_lds(0, 0, c00)
     consume(c10, a1, b0, False)
     rocdl.sched_barrier(0)
     rocdl.s_barrier()
     rocdl.sched_barrier(0)
-    store_half_tile_to_lds(0, 1, c01)
+    if const_expr(not param.swiglu):
+        store_half_tile_to_lds(0, 1, c01)
     consume(c11, a1, b1, False)
     rocdl.sched_barrier(0)
     if const_expr(is_split_k):
@@ -1393,15 +1497,27 @@ def gemm_a16w16_hti_gfx950_kernel(
         store_half_tile_to_global(1, 0)
         store_half_tile_to_global(1, 1)
     else:
+        if const_expr(param.swiglu):
+            # s_barrier does not wait for LDS writes, and the other waves of the
+            # group read these rows back: wait for this wave's writes first.
+            rocdl.s_waitcnt(lgkmcnt=0)
         wait_vmcnt_and_barrier(0)
-        store_half_tile_to_global(0, 0)
-        store_half_tile_to_global(0, 1)
-        wait_vmcnt_and_barrier(0)
-        store_half_tile_to_lds(1, 0, c10)
-        store_half_tile_to_lds(1, 1, c11)
-        wait_vmcnt_and_barrier(0)
-        store_half_tile_to_global(1, 0)
-        store_half_tile_to_global(1, 1)
+        if const_expr(param.swiglu):
+            store_swiglu_half_tile_to_global(0)
+            wait_vmcnt_and_barrier(0)
+            store_swiglu_half_tile_to_lds(1, c10, c11)
+            rocdl.s_waitcnt(lgkmcnt=0)
+            wait_vmcnt_and_barrier(0)
+            store_swiglu_half_tile_to_global(1)
+        else:
+            store_half_tile_to_global(0, 0)
+            store_half_tile_to_global(0, 1)
+            wait_vmcnt_and_barrier(0)
+            store_half_tile_to_lds(1, 0, c10)
+            store_half_tile_to_lds(1, 1, c11)
+            wait_vmcnt_and_barrier(0)
+            store_half_tile_to_global(1, 0)
+            store_half_tile_to_global(1, 1)
 
 
 @flyc.jit
@@ -1515,6 +1631,10 @@ def _gemm_a16w16_gfx950_param_for(items):
 
 
 def make_gemm_a16w16_param_and_validate(m, n, k, kwargs):
+    if "swiglu" in kwargs:
+        # The epilogue is selected with gemm_a16w16's swiglu argument, which adds
+        # the key after this filter; a swiglu key in kwargs fails as unknown keys do.
+        return None
     result = None
     try:
         result = _gemm_a16w16_gfx950_param_for(tuple(sorted(kwargs.items())))
@@ -1634,6 +1754,7 @@ def gemm_a16w16(
     stream: torch.cuda.Stream | None = None,
     layout: str = "nt",
     out_dtype: torch.dtype | None = None,
+    swiglu: bool = False,
 ) -> torch.Tensor:
     """Compute C[M, N] = A[M, K] @ B[K, N].
 
@@ -1643,7 +1764,16 @@ def gemm_a16w16(
     Set ``user_kwargs["split_k"]`` above 1 to atomically reduce K partitions.
     Set ``user_kwargs["k_waves"]`` above 1 for full-tile workgroup-local slice-K.
     ``out_dtype`` may be the input dtype or ``torch.float32``.
+    ``swiglu=True`` returns silu(C[:, :N/2]) * C[:, N/2:], [M, N/2] in the
+    input dtype: the epilogue of the half-tile interleaved kernel applies it to
+    the fp32 accumulators and rounds once (transposed B, split_k=1, no bias, no
+    preshuffle, N/2 a multiple of the output store vector). The checks of the
+    call without ``swiglu`` run first and fail the same way, except that ``out``
+    must hold [M, N/2]; then a call the epilogue does not support raises a
+    ``ValueError``, before launch.
     """
+    if not isinstance(swiglu, bool):
+        raise TypeError("swiglu must be a bool")
     if stream is None:
         stream = torch.cuda.current_stream()
     layout = layout.lower()
@@ -1659,6 +1789,7 @@ def gemm_a16w16(
     m, k = a.shape
     assert b.shape[0] == k
     n = b.shape[1]
+    out_n = n // 2 if swiglu else n
     assert a.dtype == b.dtype
     assert a.dtype in (torch.float16, torch.bfloat16)
     if a_is_transposed:
@@ -1719,13 +1850,15 @@ def gemm_a16w16(
             f"unsupported output dtype {out_dtype}; expected {a.dtype} or torch.float32"
         )
     if out is None:
-        out = torch.empty((m, n), dtype=out_dtype, device=a.device)
+        out = torch.empty((m, out_n), dtype=out_dtype, device=a.device)
     else:
         assert out.dtype == out_dtype
         assert out.device == device
         assert out.is_contiguous()
-    out = out.view(-1, n)
-    assert out.shape[0] == m
+    if not swiglu or n == 0:
+        # At N=0 this view raises, with swiglu as without it.
+        out = out.view(-1, n)
+        assert out.shape[0] == m
     assert out.dtype == out_dtype
 
     if bias is not None and not bias.is_contiguous():
@@ -1763,6 +1896,23 @@ def gemm_a16w16(
 
     param = make_gemm_a16w16_param_and_validate(m, n, k, kwargs)
     assert param is not None, "unsupported gemm_a16w16_gfx950 shape/config"
+    if swiglu:
+        # The checks above judged the call as one without swiglu, apart from the
+        # output's shape: a call they reject fails as it does without swiglu. The
+        # epilogue's own limits follow, each a ValueError that names the reason.
+        if out.numel() != m * out_n:
+            raise ValueError(
+                f"swiglu writes [M, N/2] = [{m}, {out_n}], got out of shape "
+                f"{tuple(out.shape)}"
+            )
+        out = out.view(-1, out_n)
+        kwargs["swiglu"] = True
+        param = _gemm_a16w16_gfx950_param_for(tuple(sorted(kwargs.items())))
+        if out_n % param.cshuffle_r2g_vec_size:
+            raise ValueError(
+                "swiglu needs N/2 to be a multiple of "
+                f"{param.cshuffle_r2g_vec_size}, got N={n}"
+            )
     semaphore, signal = get_split_k_buffers(stream, device, split_k)
     a_arg = _dynamic_tensor_arg(a, 0 if a_is_transposed else 1)
     b_arg = _dynamic_tensor_arg(b, 0 if b_is_transposed else 1)
