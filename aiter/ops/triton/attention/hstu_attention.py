@@ -14,6 +14,10 @@
 # limitations under the License.
 
 
+import functools
+import math
+import os
+
 import torch
 
 # @manual=//triton:triton
@@ -25,6 +29,7 @@ from aiter.ops.triton._triton_kernels.attention.hstu_attention import (
     _hstu_attn_bwd,
     _hstu_attn_fwd,
 )
+from aiter.ops.triton.utils._triton.arch_info import get_arch
 
 # @manual=//triton:triton
 from aiter.ops.triton.utils.common_utils import (
@@ -34,6 +39,70 @@ from aiter.ops.triton.utils.common_utils import (
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 _LOGGER = AiterTritonLogger()
+
+
+def _use_gluon_fwd(q, k, v, config) -> bool:
+    # gfx1250 always uses Gluon for supported inputs; AITER_HSTU_FWD_GLUON=0 opts out.
+    # No Gluon config is shipped for gfx1250-strict. data_ptr() cannot be traced, so
+    # compiled graphs use Triton.
+    if config is not None or os.environ.get("AITER_HSTU_FWD_GLUON") == "0":
+        return False
+    if get_arch() != "gfx1250" or torch.compiler.is_compiling():
+        return False
+    dq, dv = q.shape[-1], v.shape[-1]
+    # TDM needs 16B-aligned K/V bases, row pitches and head pitches.
+    return (
+        q.dtype in (torch.bfloat16, torch.float16)
+        and q.dtype == k.dtype == v.dtype
+        and dq % 32 == 0
+        and dv % 16 == 0
+        and dq <= 512
+        and dv <= 512
+        and (dq & (dq - 1)) == 0
+        and (dv & (dv - 1)) == 0
+        and q.stride(-1) == k.stride(-1) == v.stride(-1) == 1
+        and all(
+            t.data_ptr() % 16 == 0
+            and (t.stride(0) * t.element_size()) % 16 == 0
+            and (t.stride(1) * t.element_size()) % 16 == 0
+            for t in (k, v)
+        )
+    )
+
+
+@functools.cache
+def _gluon_fwd_layouts(BLOCK_M, BLOCK_N, DimQ, DimV, num_warps):
+    import triton.experimental.gluon.language as gl
+
+    tiles_per_warp = BLOCK_M // num_warps // 16
+    assert tiles_per_warp > 0
+    reg_bases = [[1 << i, 0] for i in range(int(math.log2(tiles_per_warp)))]
+    base = tiles_per_warp
+    warp_bases = []
+    for _ in range(int(math.log2(num_warps))):
+        warp_bases.append([base, 0])
+        base *= 2
+    wmma = gl.amd.AMDWMMALayout(
+        3,
+        transposed=True,
+        warp_bases=warp_bases,
+        reg_bases=reg_bases,
+        instr_shape=[16, 16, 32],
+    )
+    return {
+        "QK_LAYOUT": wmma,
+        "PV_LAYOUT": wmma,
+        "SMEM_K": gl.PaddedSharedLayout.with_identity_for(
+            [[DimQ, 8]], [BLOCK_N, DimQ], [1, 0]
+        ),
+        "SMEM_V": gl.PaddedSharedLayout.with_identity_for(
+            [[DimV, 16]], [BLOCK_N, DimV], [1, 0]
+        ),
+        "Q_DOT": gl.DotOperandLayout(0, wmma, 8),
+        "K_DOT": gl.DotOperandLayout(1, wmma, 8),
+        "P_DOT": gl.DotOperandLayout(0, wmma, 8),
+        "V_DOT": gl.DotOperandLayout(1, wmma, 8),
+    }
 
 
 def triton_hstu_attention_fwd(
@@ -91,6 +160,51 @@ def triton_hstu_attention_fwd(
     has_max_attn_len = max_attn_len > 0
     has_sort_by_length_indices = sort_by_length_indices is not None
     if L == 0:
+        return out
+
+    if _use_gluon_fwd(q, k, v, config):
+        from aiter.ops.triton._gluon_kernels.gfx1250.attention.hstu_attention import (
+            _get_gluon_fwd_config,
+            _hstu_attn_fwd_gluon,
+        )
+
+        cfg = _get_gluon_fwd_config()
+        _hstu_attn_fwd_gluon[(triton.cdiv(N, cfg["BLOCK_M"]), Z * H)](
+            Q=q,
+            K=k,
+            V=v,
+            sort_by_length_indices=sort_by_length_indices,
+            seq_offsets=seq_offsets,
+            num_targets=num_targets,
+            Out=out,
+            stride_qm=q.stride(0),
+            stride_qh=q.stride(1),
+            stride_kn=k.stride(0),
+            stride_kh=k.stride(1),
+            stride_vn=v.stride(0),
+            stride_vh=v.stride(1),
+            stride_om=out.stride(0),
+            stride_oh=out.stride(1),
+            alpha=alpha,
+            H=H,
+            MAX_SEQ_LEN=N,
+            contextual_seq_len=contextual_seq_len,
+            max_attn_len=max_attn_len,
+            CAUSAL=causal,
+            HAS_MULTIPLE_TARGETS=has_multiple_targets,
+            HAS_CONTEXTUAL_SEQ_LEN=has_contextual_seq_len,
+            HAS_MAX_ATTN_LEN=has_max_attn_len,
+            HAS_SORT_BY_LENGTH_INDICES=has_sort_by_length_indices,
+            BLOCK_D_Q=DimQ,
+            BLOCK_D_V=DimV,
+            BLOCK_M=cfg["BLOCK_M"],
+            BLOCK_N=cfg["BLOCK_N"],
+            **_gluon_fwd_layouts(
+                cfg["BLOCK_M"], cfg["BLOCK_N"], DimQ, DimV, cfg["num_warps"]
+            ),
+            num_warps=cfg["num_warps"],
+            waves_per_eu=cfg.get("waves_per_eu", 0),
+        )
         return out
 
     DeltaSize = 0
