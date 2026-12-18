@@ -53,12 +53,16 @@ class _Stage2Args(ctypes.Structure):
     ]
 
 
+_FAST = os.environ.get("AITER_FP8_BS_M1_FAST", "0") == "1"
+
+
 @functools.cache
-def _rows(model_dim, inter_dim, topk):
+def _rows(model_dim, inter_dim, topk, fast):
     d = os.path.join(AITER_ASM_DIR, "gfx942", "fmoe_m1")
+    csv = "fmoe_fp8_bs_m1_fast.csv" if fast else "fmoe_fp8_bs_m1.csv"
     rows = {
         r["stage"]: r
-        for r in load_asm_cfg_csv(os.path.join(d, "fmoe_fp8_bs_m1.csv"))
+        for r in load_asm_cfg_csv(os.path.join(d, csv))
         if (r["model_dim"], r["inter_dim"], r["topk"]) == (model_dim, inter_dim, topk)
     }
     return tuple((os.path.join(d, rows[s]["co_name"]), rows[s]) for s in (1, 2))
@@ -78,7 +82,7 @@ def fmoe_fp8_bs_m1(
     tick_ws,
     dbg_flags=0,
 ):
-    (co1, r1), (co2, r2) = _rows(x.shape[1], w2.shape[2], topk_ids.numel())
+    (co1, r1), (co2, r2) = _rows(x.shape[1], w2.shape[2], topk_ids.numel(), _FAST)
     dev = x.device.index
     part = part_ws.data_ptr()
     part_n = r1["topk"] * 16 * r1["split_k"] * 32

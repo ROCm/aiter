@@ -6,6 +6,7 @@ import torch
 
 import aiter
 import aiter.fused_moe as fused_moe_mod
+import aiter.ops.asm.fmoe_fp8_bs_m1 as fmoe_m1_mod
 from aiter import ActivationType, QuantType, dtypes, get_hip_quant
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.shuffle import shuffle_weight
@@ -135,4 +136,20 @@ def test_bitwise_run_to_run_and_accuracy(weights, seed, monkeypatch):
     err = (ours[0][0].double() - truth).abs().max().item()
     base = [_run(weights, x, ids, w, False, monkeypatch) for _ in range(8)]
     base_err = max((b[0].double() - truth).abs().max().item() for b in base)
+    assert err <= base_err, (err, base_err)
+
+
+def test_fast_run_to_run_and_accuracy(weights, monkeypatch):
+    monkeypatch.setattr(fmoe_m1_mod, "_FAST", True)
+    err, base_err = 0.0, 0.0
+    for seed in range(11, 27):
+        x, ids, w = _inputs(seed)
+        ours = [_run(weights, x, ids, w, True, monkeypatch).clone() for _ in range(4)]
+        for o in ours[1:]:
+            assert torch.equal(o.view(torch.int16), ours[0].view(torch.int16))
+        truth = _truth(weights, x, ids, w)
+        err = max(err, (ours[0][0].double() - truth).abs().max().item())
+        for _ in range(8):
+            b = _run(weights, x, ids, w, False, monkeypatch)
+            base_err = max(base_err, (b[0].double() - truth).abs().max().item())
     assert err <= base_err, (err, base_err)
