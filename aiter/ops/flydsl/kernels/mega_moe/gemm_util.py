@@ -16,6 +16,14 @@ from ..tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
 _PACK = 2  # fp4 micro-scale pack (per-32 E8M0): pack_M = pack_N = pack_K = 2
 
 
+def wave_uniform_i64(addr):
+    """Hoist a wave-uniform 64-bit address into SGPRs without sign-extending the low dword."""
+    v = fx.Uint64(addr)
+    lo = fx.Uint32(fx.Int32(rocdl.readfirstlane(T.i32, fx.Uint32(v))))
+    hi = fx.Uint32(fx.Int32(rocdl.readfirstlane(T.i32, fx.Uint32(v >> 32))))
+    return fx.Int64((fx.Uint64(hi) << 32) | fx.Uint64(lo))
+
+
 @flyc.jit
 def _load_row_map_subgroup(row_map_rsrc, row_index, lane, subgroup_width):
     """Load and broadcast one source row per K-step copy subgroup."""
@@ -386,7 +394,7 @@ class AS2RLoader:
 
 
 class BWeightLoader:
-    """Per-K-step fp4 gate&up weights VMEM->reg (i32x8, 128b widened). shuffle_weight_w4 N-major layout."""
+    """Per-K-step fp4 (i32x4) or fp8 (i32x8) gate&up weights VMEM->reg (128b loads). (16, 16) preshuffle layout."""
 
     def __init__(
         self,
@@ -397,16 +405,53 @@ class BWeightLoader:
         cache_modifier=0,
         inter_dim=None,
         w1_gate_up_separated=False,
+        w_dtype="fp4",
+        w_base=None,
+        _expert_local=False,
     ):
+        assert w_dtype in ("fp4", "fp8")
         self._w_rsrc = w_rsrc
+        self._w_base = w_base
+        self._w_dtype = w_dtype
+        self._w_fp8 = w_dtype == "fp8"
         self._num_acc_n = num_acc_n
+        self._model_dim = model_dim
+        self._inter_dim = inter_dim
         self._cache_modifier = int(cache_modifier)
         self._lane = fx.thread_idx.x % 64
         self._stride_nlane = 16
         self._stride_klane = 256
-        self._stride_k0 = 1024
-        self._stride_n0 = model_dim * 8
+        self._stride_k0 = 2048 if self._w_fp8 else 1024
+        self._stride_n0 = model_dim * (16 if self._w_fp8 else 8)
+        self._w1_gate_up_separated = bool(w1_gate_up_separated)
         self._separated_inter = inter_dim if w1_gate_up_separated else None
+        self._expert_local = bool(_expert_local)
+        # FP8 W1 exceeds 2 GiB on EP4/K3 and 4 GiB on EP2, so narrow the buffer descriptor to the tile's
+        # expert in 64-bit once per tile ahead of the K-loop.
+        self.expert_relative = self._w_fp8 and w_base is not None
+        assert not self.expert_relative or inter_dim is not None
+        self.loads_per_pack = 2 if self._w_fp8 else 1
+
+    def for_expert(self, expert_i32):
+        """Return an expert-local loader whose buffer descriptor starts at ``expert_i32``'s W1 slab."""
+        assert self.expert_relative
+        e_u = fx.Int32(rocdl.readfirstlane(T.i32, expert_i32))
+        e_addr = wave_uniform_i64(
+            fx.Int64(self._w_base)
+            + fx.Int64(e_u) * fx.Int64(2 * self._inter_dim * self._model_dim)
+        )
+        e_rsrc = ptr_buf_tensor(e_addr, fx.Int32, unit_elems=4)
+        return BWeightLoader(
+            w_rsrc=e_rsrc,
+            num_acc_n=self._num_acc_n,
+            model_dim=self._model_dim,
+            cache_modifier=self._cache_modifier,
+            inter_dim=self._inter_dim,
+            w1_gate_up_separated=self._w1_gate_up_separated,
+            w_dtype=self._w_dtype,
+            w_base=None,
+            _expert_local=True,
+        )
 
     def _stripe(self, row_base_i32, ni):
         """The 16-row stripe holding row stripe ``ni`` of the tile at ``row_base``.
@@ -419,6 +464,10 @@ class BWeightLoader:
         n_blk = (row_base_i32 // fx.Int32(16)) + fx.Int32(ni)
         if const_expr(self._separated_inter is None):
             return n_blk
+        if const_expr(self._expert_local):
+            return (n_blk % fx.Int32(2)) * fx.Int32(
+                self._separated_inter // 16
+            ) + n_blk // fx.Int32(2)
         per_expert = 2 * self._separated_inter // 16
         expert = n_blk // fx.Int32(per_expert)
         local = n_blk - expert * fx.Int32(per_expert)
@@ -429,11 +478,36 @@ class BWeightLoader:
         )
 
     def load_pack(self, row_base_i32, ni, kstep_i32, ksub):
-        """One N-group's fp4 pack of one K-half (ksub) of this K-step."""
+        """One N-group's fp4 (i32x4) or fp8 (i32x8) pack of one K-half (ksub) of this K-step."""
         lane_row = fx.Int32(self._lane % 16)
         lane_k = fx.Int32(self._lane // 16)
         n_blk = self._stripe(row_base_i32, ni)
         k0 = kstep_i32 * fx.Int32(2) + fx.Int32(ksub)
+        if const_expr(self._w_fp8):
+            # 16-byte unit index directly: each 128-K half is two 1024-byte (64-unit) 16x64 blocks.
+            unit = (
+                n_blk * fx.Int32(self._model_dim)
+                + k0 * fx.Int32(128)
+                + lane_k * fx.Int32(16)
+                + lane_row
+            )
+            lo = buf_copy_load(
+                self._w_rsrc,
+                unit,
+                fx.Int32,
+                unit_elems=4,
+                cache_modifier=self._cache_modifier,
+            )
+            hi = buf_copy_load(
+                self._w_rsrc,
+                unit + fx.Int32(64),
+                fx.Int32,
+                unit_elems=4,
+                cache_modifier=self._cache_modifier,
+            )
+            return Vec.from_elements(
+                [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]], fx.Int32
+            )
         byte = (
             n_blk * fx.Int32(self._stride_n0)
             + k0 * fx.Int32(self._stride_k0)
@@ -778,9 +852,11 @@ class AScaleLoader:
 
 
 class MfmaScaleGU:
-    """Gate/up scaled-MFMA atoms for FP8/FP4 A x FP4 B."""
+    """Gate/up scaled-MFMA atoms for FP8/FP4 A x FP4/FP8 B."""
 
-    def __init__(self, *, m_repeat, num_acc_n, a_dtype="fp8", a_look=False):
+    def __init__(
+        self, *, m_repeat, num_acc_n, a_dtype="fp8", w_dtype="fp4", a_look=False
+    ):
         # a_look: the A-major K-steps read each A operand one MFMA group ahead of its use (two operands live), so
         # its LDS latency passes under the previous group's MFMAs instead of in front of its own.
         self._a_look = bool(a_look)
@@ -788,11 +864,14 @@ class MfmaScaleGU:
         self._num_acc_n = num_acc_n
         self._is_fp4 = a_dtype == "fp4"
         assert self._is_fp4 or a_dtype == "fp8"
+        self._w_fp8 = w_dtype == "fp8"
+        assert self._w_fp8 or w_dtype == "fp4"
         elem_a = fx.Float4E2M1FN if self._is_fp4 else fx.Float8E4M3FN
+        elem_b = fx.Float8E4M3FN if self._w_fp8 else fx.Float4E2M1FN
         self._atoms = {
             (osa, osb): fx.make_mma_atom(
                 fx.rocdl.cdna4.MFMA_Scale(
-                    16, 16, 128, elem_a, fx.Float4E2M1FN, opsel_a=osa, opsel_b=osb
+                    16, 16, 128, elem_a, elem_b, opsel_a=osa, opsel_b=osb
                 )
             )
             for osa in range(4)
@@ -807,7 +886,7 @@ class MfmaScaleGU:
         opsel_a = ksub * _PACK + ia
         opsel_b = ksub * _PACK + jb
         a_frag = fx.make_rmem_tensor(4 if self._is_fp4 else 8, fx.Int32)
-        b_frag = fx.make_rmem_tensor(4, fx.Int32)
+        b_frag = fx.make_rmem_tensor(8 if self._w_fp8 else 4, fx.Int32)
         c_frag = fx.make_rmem_tensor(4, fx.Float32)
         a_frag.store(Vec(a_op))
         b_frag.store(Vec(b_op))

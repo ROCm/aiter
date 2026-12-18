@@ -32,7 +32,7 @@ from ..tensor_shim import (
     buf_copy_store,
     ptr_buf_tensor,
 )
-from .gemm_util import _e8m0_scale, _group_absmax, gated_act_f32
+from .gemm_util import _e8m0_scale, _group_absmax, gated_act_f32, wave_uniform_i64
 
 _STEP_K = 128
 _SLOT = 1024
@@ -83,7 +83,7 @@ def _lds_i32(lds_base, off, n):
 
 
 def _mfma(atom, acc, w, a, sw, sa):
-    wf = fx.make_rmem_tensor(4, fx.Int32)
+    wf = fx.make_rmem_tensor(len(w), fx.Int32)
     af = fx.make_rmem_tensor(len(a), fx.Int32)
     cf = fx.make_rmem_tensor(4, fx.Float32)
     wf.store(w)
@@ -316,6 +316,7 @@ def make_ring_gemm1(
     map_cm=None,
     q_fp4=False,
     situ=(1.0, 1.0),
+    w_fp8=False,
 ):
     """GEMM1 + ``act`` (gated_act_f32; ``situ``: SiTUv2's (beta, linear_beta)) + MXFP8 quant of one unit
     (``bm`` rows x ``tile_n // 2`` intermediate columns), traced in the kernel by the returned ``tile``; its
@@ -368,11 +369,10 @@ def make_ring_gemm1(
         not act_rows and ring.mr == 8 and sc_chunks == 12 and sc_row % 64 == 0
     )
     a_type = fx.Float4E2M1FN if a_fp4 else fx.Float8E4M3FN
+    w_type = fx.Float8E4M3FN if w_fp8 else fx.Float4E2M1FN
     atoms = [
         fx.make_mma_atom(
-            fx.rocdl.cdna4.MFMA_Scale(
-                16, 16, 128, fx.Float4E2M1FN, a_type, opsel_a=o, opsel_b=0
-            )
+            fx.rocdl.cdna4.MFMA_Scale(16, 16, 128, w_type, a_type, opsel_a=o, opsel_b=0)
         )
         for o in range(4)
     ]
@@ -420,7 +420,13 @@ def make_ring_gemm1(
         lane, l16, q16, wave = _lane_ids(unit_zero)
         x_view = _dma_view(x, x_bytes)
         sx_view = _dma_view(sx, x_bytes)
-        wbuf = ptr_buf_tensor(w, fx.Int32, unit_elems=4)
+        if w_fp8:
+            w_e_addr = wave_uniform_i64(
+                buf_base_i64(w) + fx.Int64(expert) * fx.Int64(2 * inter_dim * model_dim)
+            )
+            wbuf = ptr_buf_tensor(w_e_addr, fx.Int32, unit_elems=4)
+        else:
+            wbuf = ptr_buf_tensor(w, fx.Int32, unit_elems=4)
         swbuf = ptr_buf_tensor(sw, fx.Int32)
 
         a_rows = []
@@ -460,14 +466,13 @@ def make_ring_gemm1(
         if pre_rows is None:
             words = slot_words()
 
-        blk0 = (
-            expert * fx.Int32(2 * inter_dim // 16)
-            + n_tile * fx.Int32(tile_n // 16)
-            + wave * fx.Int32(n_wave // 16)
-        )
+        blk0_local = n_tile * fx.Int32(tile_n // 16) + wave * fx.Int32(n_wave // 16)
+        blk0 = expert * fx.Int32(2 * inter_dim // 16) + blk0_local
+        w_blk0 = blk0_local if w_fp8 else blk0
         w_unit = [
             [
-                (blk0 + fx.Int32(2 * j + gu)) * fx.Int32(model_dim // 2)
+                (w_blk0 + fx.Int32(2 * j + gu))
+                * fx.Int32(model_dim if w_fp8 else model_dim // 2)
                 + q16 * 16
                 + l16
                 for gu in range(2)
@@ -485,7 +490,8 @@ def make_ring_gemm1(
         if w_soff:
             w_blk = [
                 [
-                    (blk0 + fx.Int32(2 * j + gu)) * fx.Int32(model_dim * 2)
+                    (w_blk0 + fx.Int32(2 * j + gu))
+                    * fx.Int32(model_dim * (4 if w_fp8 else 2))
                     for gu in range(2)
                 ]
                 for j in range(ni)
@@ -496,20 +502,56 @@ def make_ring_gemm1(
             ]
 
         def load_w(k):
-            box = [[None] * 2 for _ in range(ni)]
-            pieces = []
-            for j in range(ni):
-                for gu in range(2):
+            if w_fp8:
+                lo_box = [[None] * 2 for _ in range(ni)]
+                hi_box = [[None] * 2 for _ in range(ni)]
+                pieces = []
+                for j in range(ni):
+                    for gu in range(2):
 
-                    def piece(j=j, gu=gu):
-                        if w_soff:
-                            box[j][gu] = _load_w(
-                                wbuf, lane, w_blk[j][gu] + fx.Int32(k * 256), w_cm
-                            )
-                        else:
-                            box[j][gu] = _load_w(wbuf, w_unit[j][gu], k * 256, w_cm)
+                        def piece_lo(j=j, gu=gu):
+                            if w_soff:
+                                lo_box[j][gu] = _load_w(
+                                    wbuf,
+                                    lane,
+                                    w_blk[j][gu] + fx.Int32((2 * k) * 256),
+                                    w_cm,
+                                )
+                            else:
+                                lo_box[j][gu] = _load_w(
+                                    wbuf, w_unit[j][gu], (2 * k) * 256, w_cm
+                                )
 
-                    pieces.append(piece)
+                        def piece_hi(j=j, gu=gu):
+                            if w_soff:
+                                hi_box[j][gu] = _load_w(
+                                    wbuf,
+                                    lane,
+                                    w_blk[j][gu] + fx.Int32((2 * k + 1) * 256),
+                                    w_cm,
+                                )
+                            else:
+                                hi_box[j][gu] = _load_w(
+                                    wbuf, w_unit[j][gu], (2 * k + 1) * 256, w_cm
+                                )
+
+                        pieces.append(piece_lo)
+                        pieces.append(piece_hi)
+            else:
+                box = [[None] * 2 for _ in range(ni)]
+                pieces = []
+                for j in range(ni):
+                    for gu in range(2):
+
+                        def piece(j=j, gu=gu):
+                            if w_soff:
+                                box[j][gu] = _load_w(
+                                    wbuf, lane, w_blk[j][gu] + fx.Int32(k * 256), w_cm
+                                )
+                            else:
+                                box[j][gu] = _load_w(wbuf, w_unit[j][gu], k * 256, w_cm)
+
+                        pieces.append(piece)
             if k % 2 == 0:
 
                 def scales():
@@ -531,6 +573,18 @@ def make_ring_gemm1(
                     ]
 
                 pieces.append(scales)
+            if w_fp8:
+                return pieces, lambda: [
+                    [
+                        Vec.from_elements(
+                            [lo_box[j][gu][i] for i in range(4)]
+                            + [hi_box[j][gu][i] for i in range(4)],
+                            fx.Int32,
+                        )
+                        for gu in range(2)
+                    ]
+                    for j in range(ni)
+                ]
             return pieces, lambda: box
 
         w_ring = [load_all(load_w(k)) for k in range(pf)]
@@ -812,6 +866,7 @@ def make_ring_gemm2(
     lean2=False,
     act_rows=None,
     a_fp4=False,
+    w_fp8=False,
 ):
     """GEMM2 of one unit (``bm`` rows x ``bn`` hidden columns of an m-tile of
     ``tile_rows``, default ``bm``), traced in the kernel.
@@ -855,10 +910,11 @@ def make_ring_gemm2(
     sc_rounds = _rounds(sc_bytes, nw)
     sc_base = nbuf * ring.pitch
     a_type = fx.Float4E2M1FN if a_fp4 else fx.Float8E4M3FN
+    w_type = fx.Float8E4M3FN if w_fp8 else fx.Float4E2M1FN
     atoms = [
         fx.make_mma_atom(
             fx.rocdl.cdna4.MFMA_Scale(
-                16, 16, 128, fx.Float4E2M1FN, a_type, opsel_a=o, opsel_b=0
+                16, 16, 128, w_type, a_type, opsel_a=o, opsel_b=0
             )
         )
         for o in range(4)
@@ -868,15 +924,21 @@ def make_ring_gemm2(
 
     def start(*, expert, n_block, unit_zero, w, sw, w_cm):
         lane, l16, q16, wave = _lane_ids(unit_zero)
-        wbuf = ptr_buf_tensor(w, fx.Int32, unit_elems=4)
+        if w_fp8:
+            w_e_addr = wave_uniform_i64(
+                buf_base_i64(w) + fx.Int64(expert) * fx.Int64(model_dim * inter_dim)
+            )
+            wbuf = ptr_buf_tensor(w_e_addr, fx.Int32, unit_elems=4)
+        else:
+            wbuf = ptr_buf_tensor(w, fx.Int32, unit_elems=4)
         swbuf = ptr_buf_tensor(sw, fx.Int32)
-        blk0 = (
-            expert * fx.Int32(model_dim // 16)
-            + n_block * fx.Int32(bn // 16)
-            + wave * fx.Int32(ni)
-        )
+        blk0_local = n_block * fx.Int32(bn // 16) + wave * fx.Int32(ni)
+        blk0 = expert * fx.Int32(model_dim // 16) + blk0_local
+        w_blk0 = blk0_local if w_fp8 else blk0
         w_unit = [
-            (blk0 + fx.Int32(j)) * fx.Int32(inter_dim // 2) + q16 * 16 + l16
+            (w_blk0 + fx.Int32(j)) * fx.Int32(inter_dim if w_fp8 else inter_dim // 2)
+            + q16 * 16
+            + l16
             for j in range(ni)
         ]
         sw_unit = [
@@ -887,24 +949,54 @@ def make_ring_gemm2(
         if lean2:
             # The block's (wave-uniform) offset goes in the load's scalar offset and every load indexes by
             # the lane (= q16 * 16 + l16).
-            w_blk = [(blk0 + fx.Int32(j)) * fx.Int32(inter_dim * 2) for j in range(ni)]
+            w_blk = [
+                (w_blk0 + fx.Int32(j)) * fx.Int32(inter_dim * (4 if w_fp8 else 2))
+                for j in range(ni)
+            ]
             sw_blk = [
                 ((blk0 >> fx.Int32(1)) + fx.Int32(p)) * fx.Int32(kc * 64)
                 for p in range(ni // 2)
             ]
 
         def load_w(k, cm, pairs):
-            box = [None] * ni
-            pieces = []
-            for j in range(ni):
+            if w_fp8:
+                lo_box = [None] * ni
+                hi_box = [None] * ni
+                pieces = []
+                for j in range(ni):
 
-                def piece(j=j):
-                    if lean2:
-                        box[j] = _load_w(wbuf, lane, w_blk[j] + fx.Int32(k * 256), cm)
-                    else:
-                        box[j] = _load_w(wbuf, w_unit[j], k * 256, cm)
+                    def piece_lo(j=j):
+                        if lean2:
+                            lo_box[j] = _load_w(
+                                wbuf, lane, w_blk[j] + fx.Int32((2 * k) * 256), cm
+                            )
+                        else:
+                            lo_box[j] = _load_w(wbuf, w_unit[j], (2 * k) * 256, cm)
 
-                pieces.append(piece)
+                    def piece_hi(j=j):
+                        if lean2:
+                            hi_box[j] = _load_w(
+                                wbuf, lane, w_blk[j] + fx.Int32((2 * k + 1) * 256), cm
+                            )
+                        else:
+                            hi_box[j] = _load_w(wbuf, w_unit[j], (2 * k + 1) * 256, cm)
+
+                    pieces.append(piece_lo)
+                    pieces.append(piece_hi)
+            else:
+                box = [None] * ni
+                pieces = []
+                for j in range(ni):
+
+                    def piece(j=j):
+                        if lean2:
+                            box[j] = _load_w(
+                                wbuf, lane, w_blk[j] + fx.Int32(k * 256), cm
+                            )
+                        else:
+                            box[j] = _load_w(wbuf, w_unit[j], k * 256, cm)
+
+                    pieces.append(piece)
             if k % 2 == 0:
 
                 def scales():
@@ -922,6 +1014,15 @@ def make_ring_gemm2(
                         ]
 
                 pieces.append(scales)
+            if w_fp8:
+                return pieces, lambda: [
+                    Vec.from_elements(
+                        [lo_box[j][i] for i in range(4)]
+                        + [hi_box[j][i] for i in range(4)],
+                        fx.Int32,
+                    )
+                    for j in range(ni)
+                ]
             return pieces, lambda: box
 
         w_ring = [load_all(load_w(k, w_cm, sw_pairs)) for k in range(pf)]

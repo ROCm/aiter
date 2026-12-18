@@ -10,7 +10,7 @@ import torch
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import Vector as Vec
 
-from ..tensor_shim import _run_compiled, ptr_buf_tensor
+from ..tensor_shim import _run_compiled, buf_base_i64, ptr_buf_tensor
 from .gemm_util import (
     _PACK,
     AS2RLoader,
@@ -55,6 +55,12 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
     if const_expr(indirect_input):
         tile_input_base = tib_rsrc[m_tile]
     b_row = sched.gate_base_row(expert) + n_tile_base
+    w_row = n_tile_base if const_expr(b_loader.expert_relative) else b_row
+    b_tile_loader = (
+        b_loader.for_expert(expert)
+        if const_expr(b_loader.expert_relative)
+        else b_loader
+    )
     w_first = []
 
     def load_b0():
@@ -63,9 +69,9 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
             b0 = [[None] * _PACK for _ in range(NUM_ACC_N)]
             for ks in range_constexpr(_PACK):
                 for ni in range_constexpr(NUM_ACC_N):
-                    b0[ni][ks] = b_loader.load_pack(b_row, ni, fx.Int32(0), ks)
+                    b0[ni][ks] = b_tile_loader.load_pack(w_row, ni, fx.Int32(0), ks)
             return b0
-        return b_loader.load_step(b_row, fx.Int32(0))
+        return b_tile_loader.load_step(w_row, fx.Int32(0))
 
     def issue_w_first():
         w_first.append(load_b0())
@@ -177,7 +183,7 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
                 )
 
             def load_next(ni, _kn=spn):
-                return b_loader.load_ni(b_row, ni, _kn)
+                return b_tile_loader.load_ni(w_row, ni, _kn)
 
             call_pipe = (
                 mfma.call_pipe_am
@@ -189,7 +195,7 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
             elif const_expr(khalf):
 
                 def load_next_k(ni, ks, _kn=spn):
-                    return b_loader.load_pack(b_row, ni, _kn, ks)
+                    return b_tile_loader.load_pack(w_row, ni, _kn, ks)
 
                 acc, b_next = mfma.call_pipe_km(a_load, b_prev, acc, sa, sb, load_next_k)
             else:
@@ -203,7 +209,7 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
                 )
             if const_expr(async_a_copy):
                 wait_lds_barrier(
-                    NUM_ACC_N * _PACK
+                    NUM_ACC_N * _PACK * b_tile_loader.loads_per_pack
                     + NUM_B_SCALE
                 )
             else:
@@ -315,7 +321,7 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
             def a_load(mi, ks, _base=cur_off):
                 return a_s2r.load_operand(a_buf, mi, ks, _base)
 
-            b = b_loader.load_step(b_row, sp)
+            b = b_tile_loader.load_step(w_row, sp)
             sa = a_scale.load_step(a_scale_lds, sp)
             sb = b_scale.load_step(b_row, sp)
             if const_expr(async_a_copy):
@@ -362,7 +368,7 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
     act="silu", situ_beta=1.0, situ_linear_beta=1.0, narrow_final_a=False,
     out_cache_modifier=0, tile_zero=False, fused_v8=False, epi_lean=0, row_map=None, short_rows=0, fold_rows=0,
     a_async_lds=False, ascale_packed=False, a_look=False, w_early=False, ascale_wide=False, m_groups=0,
-    w1_gate_up_separated=False, khalf=False, fresh=False, under=None):
+    w1_gate_up_separated=False, khalf=False, fresh=False, under=None, w_dtype="fp4", w_base=None):
     # fmt: on
     """Build the GEMM1 atoms and return its expert resolver and tile runner.
 
@@ -402,6 +408,8 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
         cache_modifier=b_cache_modifier,
         inter_dim=inter_dim,
         w1_gate_up_separated=w1_gate_up_separated,
+        w_dtype=w_dtype,
+        w_base=w_base,
     )
     b_scale = BScaleLoader(scale_rsrc=sw_rsrc, num_acc_n=num_acc_n, model_dim=model_dim)
     a_scale = AScaleLoader(
@@ -415,7 +423,9 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
         packed=ascale_packed,
         wide=ascale_wide,
     )
-    mfma = MfmaScaleGU(m_repeat=m_repeat, num_acc_n=num_acc_n, a_dtype=a_dtype, a_look=a_look)
+    mfma = MfmaScaleGU(
+        m_repeat=m_repeat, num_acc_n=num_acc_n, a_dtype=a_dtype, w_dtype=w_dtype, a_look=a_look
+    )
 
     def make_epilogue(e_repeat, tile_rows=None):
         # fmt: off
@@ -470,7 +480,7 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
     a_scale_s = AScaleLoader(scale_rsrc=sx_rsrc, m_repeat=s_repeat, model_dim=model_dim, sort_block_m=short_rows,
         total_threads=total_threads, packed=ascale_packed, wide=ascale_wide)
     # fmt: on
-    mfma_s = MfmaScaleGU(m_repeat=s_repeat, num_acc_n=num_acc_n, a_dtype=a_dtype)
+    mfma_s = MfmaScaleGU(m_repeat=s_repeat, num_acc_n=num_acc_n, a_dtype=a_dtype, w_dtype=w_dtype)
     epi_s = make_epilogue(s_repeat, short_rows)
 
     def do_short_tile(flat):
@@ -498,7 +508,7 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
     a_scale_f = AScaleLoader(scale_rsrc=sx_rsrc, m_repeat=f_rows // 16, model_dim=model_dim, sort_block_m=f_rows,
         total_threads=total_threads, packed=ascale_packed, wide=ascale_wide)
     # fmt: on
-    mfma_f = MfmaScaleGU(m_repeat=f_repeat, num_acc_n=num_acc_n, a_dtype=a_dtype)
+    mfma_f = MfmaScaleGU(m_repeat=f_repeat, num_acc_n=num_acc_n, a_dtype=a_dtype, w_dtype=w_dtype)
     epi_t = epi_s if fold_rows == short_rows else make_epilogue(fold_rows // 16, fold_rows)
     epi_f = _FoldEpilogue(epi, epi_t, m_repeat * num_acc_n, sort_block_m)
 
@@ -540,7 +550,7 @@ def compile_gemm1(
     use_tile_resource: bool = True, waves_per_eu_hint: int = 2, b_cache_modifier: int = 0,
     a_dtype: str = "fp8", out_dtype: str = "fp8", swiglu_limit: float = 0.0,
     act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
-    w1_gate_up_separated: bool = False,
+    w1_gate_up_separated: bool = False, w_dtype: str = "fp4",
 ):
     # fmt: on
     """Compile standalone group GEMM1 from the fused Stage1 compute body."""
@@ -551,6 +561,7 @@ def compile_gemm1(
     assert (2 * inter_dim) % tile_n == 0
     assert tile_k == 256 and model_dim % tile_k == 0
     assert a_dtype in ("fp4", "fp8")
+    assert w_dtype in ("fp4", "fp8")
     assert out_dtype in ("fp4", "fp8")
 
     n_per_wave = tile_n // num_waves
@@ -623,6 +634,7 @@ def compile_gemm1(
             swiglu_limit=swiglu_limit, evec=8 if use_tile_resource else 2,
             act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
             w1_gate_up_separated=w1_gate_up_separated,
+            w_dtype=w_dtype, w_base=buf_base_i64(w) if w_dtype == "fp8" else None,
         )
         total_work = (num_valid // fx.Int32(sort_block_m)) * fx.Int32(n_tiles)
         for flat in range(fx.block_idx.x, total_work, grid_x):
@@ -654,7 +666,7 @@ def gemm1_kernel(
     async_a_copy: bool = False, use_tile_resource: bool = True, waves_per_eu_hint: int = 2,
     num_cu: int = 256, b_cache_modifier: int = 0, a_dtype: str = "fp8", out_dtype: str = "fp8",
     swiglu_limit: float = 0.0, act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
-    w1_gate_up_separated: bool = False,
+    w1_gate_up_separated: bool = False, w_dtype: str = "fp4",
 ):
     # fmt: on
     """Run standalone MegaMoEV2 group GEMM1 and return ``(out, out_scale)``."""
@@ -674,7 +686,7 @@ def gemm1_kernel(
         waves_per_eu_hint=waves_per_eu_hint, b_cache_modifier=b_cache_modifier,
         a_dtype=a_dtype, out_dtype=out_dtype,
         swiglu_limit=swiglu_limit, act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
-        w1_gate_up_separated=w1_gate_up_separated,
+        w1_gate_up_separated=w1_gate_up_separated, w_dtype=w_dtype,
     )
     _run_compiled(
         launch, out, x, w.view(torch.uint8), scale_x, scale_w.view(torch.uint8),

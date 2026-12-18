@@ -1343,7 +1343,7 @@ def compile_mega_moe_stage1(
     w_reuse: bool = False, half_trim: bool = False, tile16: bool = False, xcd_seam: bool = False,
     sh_shard: bool = False, sh_g1_map: int = 0, m31_rows: int = 0, m31_prepacked: bool = False,
     m31_rank_xor: tuple = (),
-    situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
+    situ_beta: float = 1.0, situ_linear_beta: float = 1.0, w_dtype: str = "fp4",
 ):
     # act "situv2" (Kimi-K3): SiTUv2 with compile-time situ_beta / situ_linear_beta (passed only then, so the
     # kernels of the other activations keep their cache keys).
@@ -1374,7 +1374,10 @@ def compile_mega_moe_stage1(
     assert launch_grid_x <= num_cu * 33 + 1
 
     assert a_dtype in ("fp8", "fp4")
+    assert w_dtype in ("fp4", "fp8")
     a_fp4 = a_dtype == "fp4"
+    w_fp8 = w_dtype == "fp8"
+    assert not (w_fp8 and a_fp4), "a4w8 is not supported"
     # m31_rows (FusedStage1Knobs; SmallMRuntime m31_full_a4w4): the EP8 MiniMax-M3.1 A4W4 kernel of exactly that many
     # rows a rank, on the A8W4 schedules. The producers send MXFP4 rows (quantized from the BF16 rows, or the caller's
     # with m31_prepacked), every routed GEMM1 body writes MXFP4 output (gemm_ring q_fp4) that every routed GEMM2 body
@@ -1496,8 +1499,13 @@ def compile_mega_moe_stage1(
     assert fz_cap // fz_tile_m < 1 << 15, "the rows word keeps the m-tile count in its high half"
     # GEMM1 units and GEMM2 tiles run the gemm_ring cores: their weights pf 128-K steps ahead and their activation
     # rows through an nbuf-stage LDS DMA ring; each wave owns the m-tile's rows x 32 intermediate (GEMM1) or 64 hidden
-    # (GEMM2) columns. At V4-Pro's model dim the GEMM2 weights go one step ahead (two spill).
-    ring_pf1, ring_nb1, ring_pf2, ring_nb2 = 2, 4, (2 if model_dim <= 5120 else 1), 6
+    # (GEMM2) columns. At V4-Pro's model dim, or with FP8 weights (2x B VGPRs), weights go one step ahead (two spill).
+    ring_pf1, ring_nb1, ring_pf2, ring_nb2 = (
+        (1 if w_fp8 else 2),
+        4,
+        (1 if (w_fp8 or model_dim > 5120) else 2),
+        6,
+    )
     # The knobs below (FusedStage1Knobs) are those of the arrive kernels with FP8 payload rows and BF16 combine rows.
     ARRIVE = bool(arrive)
     ARRIVE_BF16 = ARRIVE and bf16_rows_always and A8_OPT and not tok_done and not g1_pair
@@ -1770,7 +1778,7 @@ def compile_mega_moe_stage1(
         f"{'_stw' if stream_w else ''}"
         f"{f'_nm{n_major}' if n_major else ''}{'_cff' if comb_fp8_flat else ''}{'_lc' if local_counts else ''}{'_gp' if g1_pair else ''}{'_gpf' if g1_pair_first else ''}{f'_sw{sh_slice_w}' if sh_slice_w else ''}{'_gcf' if g1_cache_follow else ''}{'_wf8' if g2_wide_fp8 else ''}{'_nh' if n_major_halves else ''}"
         f"{f'_hr{comb_hot_reducers}' if comb_hot_reducers else ''}{'_gst' if g2_steal else ''}"
-        f"{'_afp4' if a_fp4 else ''}{'_m31a4_srcw' if FA4 else ''}"
+        f"{'_afp4' if a_fp4 else ''}{'_wfp8' if w_fp8 else ''}{'_m31a4_srcw' if FA4 else ''}"
         f"{'_px' if sh_prod_xcd else ''}{'_ff' if comb_flag_first else ''}{'_gs' if g2_spread else ''}"
         f"{'_pc' if PROD_CNT_FIRST else ''}{f'_et{epi_tight}' if epi_tight else ''}"
         f"{f'_v41sh{v41_shared}m{sh_bm}n{sh_g1_cols}x{sh_g2_cols}' if v41_shared else ''}"
@@ -2091,22 +2099,22 @@ def compile_mega_moe_stage1(
         ring_g1 = {cm: make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=sort_block_m, pf=ring_pfd if DUAL128 else ring_pf1,
             nbuf=ring_nbd if DUAL128 else ring_nb1, w_cm=cm, swiglu_limit=swiglu_limit,
-            act=act, tight=G1_TIGHT, situ=situ, **_g1_cm(cm), **G1_MAP, **G1_Q4)
+            act=act, tight=G1_TIGHT, situ=situ, w_fp8=w_fp8, **_g1_cm(cm), **G1_MAP, **G1_Q4)
             for cm in {b_cache_modifier, 0}}
         # An m-tile of at most half the rows is its expert's only one: its half-height bodies stream the weights.
         ring_g1_half = make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=half_rows, pf=ring_pf1, nbuf=ring_nb1, w_cm=b_cache_modifier,
             swiglu_limit=swiglu_limit, act=act, tile_rows=sort_block_m, tight=G1_TIGHT, situ=situ,
-            **_g1_cm(b_cache_modifier), **G1_MAP, **G1_Q4) if half_rows else None
+            w_fp8=w_fp8, **_g1_cm(b_cache_modifier), **G1_MAP, **G1_Q4) if half_rows else None
         # DUAL128: the quarter-height body of an m-tile of at most 32 rows.
         ring_g1_q = make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=half_rows // 2, pf=ring_pf1, nbuf=ring_nb1, w_cm=b_cache_modifier,
             swiglu_limit=swiglu_limit, act=act, tile_rows=sort_block_m, tight=G1_TIGHT, situ=situ,
-            **_g1_cm(b_cache_modifier), **G1_MAP, **G1_Q4) if DUAL128 else None
+            w_fp8=w_fp8, **_g1_cm(b_cache_modifier), **G1_MAP, **G1_Q4) if DUAL128 else None
         # tile16: the 32-row body's unit with one active row tile, for each weight policy of the 32-row body.
         ring_g1_t16 = {cm: make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=sort_block_m, pf=ring_pf1, nbuf=ring_nb1, w_cm=cm, swiglu_limit=swiglu_limit,
-            act=act, tight=G1_TIGHT, act_rows=16, situ=situ, **_g1_cm(cm), **G1_MAP, **G1_Q4)
+            act=act, tight=G1_TIGHT, act_rows=16, situ=situ, w_fp8=w_fp8, **_g1_cm(cm), **G1_MAP, **G1_Q4)
             for cm in {b_cache_modifier, 0}} if TILE16 else None
         # M31_WIDE: the 96-row unit, for each weight policy of the 128-row body.
         ring_g1_b96 = {cm: make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
@@ -2115,17 +2123,17 @@ def compile_mega_moe_stage1(
             for cm in {b_cache_modifier, 0}} if M31_WIDE else None
         ring_g1_pair = make_ring_gemm1(a_fp4=a_fp4, model_dim=model_dim, inter_dim=inter_dim, tile_n=tile_n,
             nw=NUM_WAVES, bm=2 * sort_block_m, pf=ring_pfp, nbuf=ring_nbp, w_cm=0, swiglu_limit=swiglu_limit,
-            act=act, tile_rows=sort_block_m, tight=G1_TIGHT, situ=situ, **_g1_cm(0), **G1_Q4) if G1_PAIR else None
+            act=act, tile_rows=sort_block_m, tight=G1_TIGHT, situ=situ, w_fp8=w_fp8, **_g1_cm(0), **G1_Q4) if G1_PAIR else None
         ring_g2_start, ring_g2_run = make_ring_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=sort_block_m,
-            bn=g2_bn, nw=NUM_WAVES, pf=g2_pf, nbuf=g2_nb_tall,
+            bn=g2_bn, nw=NUM_WAVES, pf=g2_pf, nbuf=g2_nb_tall, w_fp8=w_fp8,
             **({"lean2": True} if DUAL128 else {}), **G2_A4)
         ring_g2_run_half = make_ring_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=half_rows, bn=g2_bn,
-            nw=NUM_WAVES, pf=g2_pf, nbuf=g2_nb_short, tile_rows=sort_block_m, **G2_A4)[1] if half_rows else None
+            nw=NUM_WAVES, pf=g2_pf, nbuf=g2_nb_short, tile_rows=sort_block_m, w_fp8=w_fp8, **G2_A4)[1] if half_rows else None
         ring_g2_run_q = make_ring_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=half_rows // 2, bn=g2_bn,
-            nw=NUM_WAVES, pf=g2_pf, nbuf=g2_nb_short, tile_rows=sort_block_m, **G2_A4)[1] if DUAL128 else None
+            nw=NUM_WAVES, pf=g2_pf, nbuf=g2_nb_short, tile_rows=sort_block_m, w_fp8=w_fp8, **G2_A4)[1] if DUAL128 else None
         # tile16: continues the 32-row instance's start (the same weight lead), its ring and stages.
         ring_g2_run_t16 = make_ring_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=sort_block_m, bn=g2_bn,
-            nw=NUM_WAVES, pf=g2_pf, nbuf=g2_nb_short, act_rows=16, **G2_A4)[1] if TILE16 else None
+            nw=NUM_WAVES, pf=g2_pf, nbuf=g2_nb_short, act_rows=16, w_fp8=w_fp8, **G2_A4)[1] if TILE16 else None
         # M31_WIDE: the 96-row body continues the 128-row instance's start (the same weight lead) over its ring stages.
         ring_g2_run_b96 = make_ring_gemm2(model_dim=model_dim, inter_dim=inter_dim, bm=96, bn=g2_bn, nw=NUM_WAVES,
             pf=g2_pf, nbuf=g2_nb_tall, tile_rows=sort_block_m, lean2=True, **G2_A4)[1] if M31_WIDE else None
@@ -3217,6 +3225,7 @@ class SmallMRuntime:
     # Group-major dispatch layout of the fused kernel: fixed slots of 64 rows (the kernel's m-tile).
     GM_UNIT_SIZE = 64
     GM_COMPACT = False
+    _w_dtype = "fp4"
 
     @classmethod
     def payload_capacity(
@@ -3229,6 +3238,7 @@ class SmallMRuntime:
         topk,
         max_tok_per_rank,
         a_dtype="fp8",
+        w_dtype="fp4",
     ):
         """group_major_capacity() of this runtime's dispatch, for a shared payload arena.
 
@@ -3259,6 +3269,7 @@ class SmallMRuntime:
         topk,
         max_tok_per_rank,
         a_dtype="fp8",
+        w_dtype="fp4",
     ):
         """Whether every launch ends only once every peer's grid finished (its combine waits for every peer's flag).
 
@@ -3274,7 +3285,7 @@ class SmallMRuntime:
                 experts_per_rank=experts // world_size,
                 model_dim=model_dim,
                 inter_dim=inter_dim,
-                quant=fused_quant(a_dtype),
+                quant=fused_quant(a_dtype, w_dtype),
             ).fused_stage1.tok_done
             for bucket in FUSED_TOKEN_BUCKETS
             if bucket <= max_tok_per_rank
@@ -3326,6 +3337,7 @@ class SmallMRuntime:
             {"situ_beta": float(situ_beta), "situ_linear_beta": float(situ_linear_beta)} if act == "situv2" else {}
         )
         self._a_dtype = "fp4" if quant == "a4w4" else "fp8"
+        self._w_dtype = "fp8" if quant == "a8w8" else "fp4"
         self.dev = torch.device("cuda", rank if device is None else device)
         self._m31_full_a4w4 = bool(m31_full_a4w4)
         if m31_rank_xor and not self._m31_full_a4w4:
@@ -3668,6 +3680,7 @@ class SmallMRuntime:
                 (v41_shared and config.fused_stage1.shared_dispatch_cu) or stage1.num_dispatch_cu),
             waves_per_eu_hint=stage1.waves_per_eu_hint, b_nt=stage1.b_nt, swiglu_limit=self.swiglu_limit,
             a_dtype=self._a_dtype, act=self.act, **self._situ_kw, **_kernel_knobs(config),
+            **({"w_dtype": self._w_dtype} if self._w_dtype != "fp4" else {}),
             **(self._shared_knobs(config, v41_shared, tuple(v41_shared_tile)) if v41_shared else {}))
         # fmt: on
         self._launchers[key] = launch

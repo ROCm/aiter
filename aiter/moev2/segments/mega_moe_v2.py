@@ -126,6 +126,7 @@ class MegaV2Spec:
                 inter_dim=self.inter_dim,
                 quant=self.quant,
             ),
+            **({"w_dtype": "fp8"} if self.quant == "a8w8" else {}),
         )
 
 

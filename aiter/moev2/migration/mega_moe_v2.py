@@ -260,10 +260,11 @@ class MegaMoEV2Template(PlanSource):
         w = self.weights
         down = self.model_dim * self.inter_dim
         gate_up = 2 * down
+        w_pack = 1 if self.quant == "a8w8" else 2
         sizes = (
-            ("w1", w.w1, local * gate_up // 2, True),
+            ("w1", w.w1, local * gate_up // w_pack, True),
             ("w1_scale", w.w1_scale, local * gate_up // 32, False),
-            ("w2", w.w2, local * down // 2, True),
+            ("w2", w.w2, local * down // w_pack, True),
             ("w2_scale", w.w2_scale, local * down // 32, False),
         )
         experts = f"{local} local experts"

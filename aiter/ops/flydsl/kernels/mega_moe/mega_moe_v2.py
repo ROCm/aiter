@@ -72,6 +72,7 @@ class MegaMoEV2:
 
     # forward(mask_invalid_slots=...) is accepted: combine can skip -1 top-k slots.
     supports_combine_mask = True
+    _w_dtype = "fp4"
 
     # fmt: off
     def __init__(self, *, rank: int, world_size: int, model_dim: int, inter_dim: int, experts: int, topk: int,
@@ -100,8 +101,8 @@ class MegaMoEV2:
         ``m31_rank_xor`` optionally sets a fixed placement: load both routed
         matrices and scales in ``weights.m31_ep8_expert_order`` order, but
         keep the router IDs logical. The default placement is identity."""
-        if quant not in ("a4w4", "a8w4"):
-            raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
+        if quant not in ("a4w4", "a8w4", "a8w8"):
+            raise ValueError("MegaMoEV2 quant must be 'a4w4', 'a8w4' or 'a8w8'")
         self._m31_full_a4w4 = bool(m31_full_a4w4)
         if self._m31_full_a4w4:
             if not (quant == "a4w4" and routed and combine_wire in ("auto", "bf16")
@@ -144,6 +145,17 @@ class MegaMoEV2:
             raise ValueError(f"MegaMoEV2 topk must be in [1, 16], got {self.topk}")
         self.mtpr = int(max_tok_per_rank)
         self._a_dtype = "fp4" if quant == "a4w4" else "fp8"
+        self._w_dtype = "fp8" if quant == "a8w8" else "fp4"
+        if self._w_dtype == "fp8":
+            for name, tensor, need in (
+                ("w1", w1, self.epr * 2 * self.inter_dim * self.model_dim),
+                ("w2", w2, self.epr * self.model_dim * self.inter_dim),
+            ):
+                got = tensor.numel() * tensor.element_size()
+                if got != need:
+                    raise ValueError(
+                        f"quant='a8w8': {name} has {got} bytes, expected {need} (1 byte/elem MXFP8)"
+                    )
         self._a_torch_dtype = (
             torch.float4_e2m1fn_x2
             if self._a_dtype == "fp4"
@@ -240,6 +252,15 @@ class MegaMoEV2:
                         f"comb_split={k2.comb_split}, ret_merge={k2.ret_merge}, which "
                         "the post-GEMM2 RMSNorm excludes (it needs each route's whole unweighted row)"
                     )
+        if self._w_dtype == "fp8":
+            if not fused:
+                raise ValueError(
+                    "MegaMoEV2 quant='a8w8' is fused-only and requires a fused-supported layout on gfx950"
+                )
+            if not routed and not small_m_mtprs:
+                raise ValueError(
+                    "MegaMoEV2 quant='a8w8' is fused-only: pass routed=True or small_m_mtprs"
+                )
         self._bundle_plan = build_mega_moe_bundle_plan(
             self.mtpr,
             a_dtype=self._a_dtype,
@@ -257,6 +278,7 @@ class MegaMoEV2:
                 else ()
             ),
             large_m=large_m and not self.large_m_dropped,
+            **({"w_dtype": self._w_dtype} if self._w_dtype != "fp4" else {}),
         )
         self._active_bundle_entry = None
         self.max_recv = self.world_size * self.mtpr
@@ -616,6 +638,7 @@ class MegaMoEV2:
             "experts": self.experts,
             "topk": self.topk,
             "a_dtype": self._a_dtype,
+            **({"w_dtype": self._w_dtype} if self._w_dtype != "fp4" else {}),
         }
         # capacities: the routes sharing the payload arena; route_outputs: (GEMM1 output rows, dtype) of every route.
         route_outputs = [(capacities[0][0], self._a_dtype)]
@@ -708,6 +731,8 @@ class MegaMoEV2:
         with storage of their own)."""
         if self._s1_op is not None:
             return
+        if self._w_dtype == "fp8":
+            raise ValueError("MegaMoEV2 quant='a8w8' is fused-only (no staged route)")
         arena = self._s1_output_arena
         if self._bundle_plan.fused_only:
             if torch.cuda.is_current_stream_capturing():
