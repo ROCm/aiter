@@ -2860,7 +2860,8 @@ namespace py = pybind11;
           py::arg("residual_out"),           \
           py::arg("weight"),                 \
           py::arg("epsilon"),                \
-          py::arg("gemma_norm") = false);    \
+          py::arg("gemma_norm") = false,     \
+          py::arg("model_sensitive") = false); \
     m.def("rmsnorm_quant",                   \
           &aiter::rmsnorm_quant,             \
           py::arg("out"),                    \
@@ -2878,7 +2879,8 @@ namespace py = pybind11;
           py::arg("input"),                  \
           py::arg("weight"),                 \
           py::arg("epsilon"),                \
-          py::arg("gemma_norm") = false);    \
+          py::arg("gemma_norm") = false,     \
+          py::arg("model_sensitive") = false); \
     m.def("qkv_a_rmsnorm_fp4",               \
           &aiter::qkv_a_rmsnorm_fp4,         \
           py::arg("q_out"),                  \
