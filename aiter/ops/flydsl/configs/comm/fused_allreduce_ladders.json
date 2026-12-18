@@ -260,9 +260,10 @@
             "atoms_per_row": 4,
             "rungs": [
               {"min_bytes": 0, "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 1},
-              {"min_bytes": "2 MiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 2},
-              {"min_bytes": "4097 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 4},
-              {"min_bytes": "6 MiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full"}
+              {"min_bytes": "2 MiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 1},
+              {"min_bytes": "8 MiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 2},
+              {"min_bytes": "48 MiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 256, "tile_atoms": 4},
+              {"min_bytes": "64 MiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 2}
             ]
           },
           "3072": {
@@ -271,7 +272,11 @@
               {"min_bytes": 0, "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 128, "tile_atoms": 3},
               {"min_bytes": "1537 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 256, "tile_atoms": 3},
               {"min_bytes": "3073 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 3},
-              {"min_bytes": "6 MiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full"}
+              {"min_bytes": "6 MiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full"},
+              {"min_bytes": "6145 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 3},
+              {"min_bytes": "8196 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 3},
+              {"min_bytes": "10242 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 3},
+              {"min_bytes": "131076 KiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full"}
             ],
             "_comment": "retuned 2026-12-16 (fp32 split exchange, split rows on by default): fitted rungs below 6 MiB, the shipped ladder's rungs above (measured crossover, or the top of the sweep)"
           },
@@ -280,9 +285,11 @@
             "rungs": [
               {"min_bytes": 0, "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 1},
               {"min_bytes": "2049 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 2},
-              {"min_bytes": "4097 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 4},
-              {"min_bytes": "6 MiB", "super_tile": 1, "grid_cap": 256, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full;fanout=peer;lds_bufs=2;prio=1"},
-              {"min_bytes": "64 MiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full;fanout=peer;poll_sleep=1;lds_bufs=2;prio=1"}
+              {"min_bytes": "3 MiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 1},
+              {"min_bytes": "4097 KiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 1},
+              {"min_bytes": "8 MiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 2},
+              {"min_bytes": "48 MiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 256, "tile_atoms": 4},
+              {"min_bytes": "64 MiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 2}
             ],
             "atoms_per_row": 2
           },
@@ -292,7 +299,15 @@
               {"min_bytes": 0, "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 128, "tile_atoms": 5},
               {"min_bytes": "2561 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 256, "tile_atoms": 5},
               {"min_bytes": "5121 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 5},
-              {"min_bytes": "10 MiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full"}
+              {"min_bytes": "6150 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 5},
+              {"min_bytes": "8200 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 5},
+              {"min_bytes": "10 MiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full"},
+              {"min_bytes": "12290 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 5},
+              {"min_bytes": "16390 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 5},
+              {"min_bytes": "24580 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 256, "tile_atoms": 5},
+              {"min_bytes": "49160 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 5},
+              {"min_bytes": "65540 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 256, "tile_atoms": 5},
+              {"min_bytes": "98310 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 5}
             ],
             "_comment": "retuned 2026-12-16 (fp32 split exchange, split rows on by default): fitted rungs below 5 MiB, the shipped ladder's rungs above (measured crossover, or the top of the sweep)"
           },
@@ -301,17 +316,25 @@
             "rungs": [
               {"min_bytes": 0, "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 256, "tile_atoms": 3},
               {"min_bytes": "3073 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 3},
-              {"min_bytes": "6 MiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full"}
+              {"min_bytes": "4104 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 3},
+              {"min_bytes": "6 MiB", "super_tile": 8, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 3},
+              {"min_bytes": "8196 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 3},
+              {"min_bytes": "12 MiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 3},
+              {"min_bytes": "96 MiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 3}
             ]
           },
           "7168": {
             "atoms_per_row": null,
             "rungs": [
-              {"min_bytes": 0, "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "block": 128},
+              {"min_bytes": 0, "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 128, "tile_atoms": 7},
+              {"min_bytes": "2058 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "block": 128},
               {"min_bytes": "3585 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 7},
-              {"min_bytes": "6146 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 7},
-              {"min_bytes": "10248 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "block": 256},
-              {"min_bytes": "29 MiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;poll_sleep=1;lds_bufs=2;prio=1"}
+              {"min_bytes": "6146 KiB", "super_tile": 4, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;recv_order=per_source;lds_bufs=2", "block": 256, "tile_atoms": 7},
+              {"min_bytes": "8204 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 7},
+              {"min_bytes": "12292 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 256, "tile_atoms": 7},
+              {"min_bytes": "16394 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 7},
+              {"min_bytes": "65548 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 7},
+              {"min_bytes": "98308 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 7}
             ],
             "_comment": "retuned 2026-12-16 (fp32 split exchange, split rows on by default): fitted rungs below 29 MiB, the shipped ladder's rungs above (measured crossover, or the top of the sweep)"
           },
@@ -320,7 +343,9 @@
             "rungs": [
               {"min_bytes": 0, "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 2},
               {"min_bytes": "4097 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 4},
-              {"min_bytes": "6 MiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full;fanout=peer;poll_sleep=1;lds_bufs=2;prio=2"}
+              {"min_bytes": "6 MiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 2},
+              {"min_bytes": "48 MiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 256, "tile_atoms": 4},
+              {"min_bytes": "64 MiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 2}
             ],
             "atoms_per_row": 4
           }
@@ -412,11 +437,13 @@
           "2048": {
             "atoms_per_row": 1,
             "rungs": [
-              {"min_bytes": 0, "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 1},
-              {"min_bytes": "2049 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer;lds_bufs=2", "block": 128},
-              {"min_bytes": "3 MiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 2},
-              {"min_bytes": "4097 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 4},
-              {"min_bytes": "8193 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport"}
+              {"min_bytes": 0, "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 2},
+              {"min_bytes": "4097 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 4},
+              {"min_bytes": "8 MiB", "super_tile": 4, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;recv_order=per_source;lds_bufs=2", "block": 512, "tile_atoms": 2},
+              {"min_bytes": "12 MiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 2},
+              {"min_bytes": "24 MiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 4},
+              {"min_bytes": "32 MiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 2},
+              {"min_bytes": "48 MiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport"}
             ]
           },
           "3072": {
@@ -424,9 +451,14 @@
             "rungs": [
               {"min_bytes": 0, "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 256, "tile_atoms": 3},
               {"min_bytes": "3073 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 3},
-              {"min_bytes": "6145 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 6},
-              {"min_bytes": "10242 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "block": 256},
-              {"min_bytes": "12 MiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full"}
+              {"min_bytes": "4098 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 3},
+              {"min_bytes": "6 MiB", "super_tile": 4, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;recv_order=per_source;lds_bufs=2", "block": 256, "tile_atoms": 3},
+              {"min_bytes": "8196 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 6},
+              {"min_bytes": "12 MiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 3},
+              {"min_bytes": "24 MiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 3},
+              {"min_bytes": "32772 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 3},
+              {"min_bytes": "48 MiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 3},
+              {"min_bytes": "131076 KiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full"}
             ],
             "_comment": "retuned 2026-12-16 (fp32 split exchange, split rows on by default): fitted rungs below 12 MiB, the shipped ladder's rungs above (measured crossover, or the top of the sweep)"
           },
@@ -435,8 +467,15 @@
             "rungs": [
               {"min_bytes": 0, "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 256, "tile_atoms": 2},
               {"min_bytes": "2049 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 2},
-              {"min_bytes": "4097 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 4},
-              {"min_bytes": "6 MiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "fanout=peer;lds_bufs=2;prio=1"}
+              {"min_bytes": "3 MiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 2},
+              {"min_bytes": "4097 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 4},
+              {"min_bytes": "5632 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 1},
+              {"min_bytes": "7 MiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 2},
+              {"min_bytes": "9 MiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "fanout=peer;lds_bufs=2;prio=1"},
+              {"min_bytes": "11 MiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 2},
+              {"min_bytes": "12 MiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 2},
+              {"min_bytes": "24 MiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 4},
+              {"min_bytes": "32 MiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "fanout=peer;lds_bufs=2;prio=1"}
             ],
             "atoms_per_row": 2
           },
@@ -446,9 +485,13 @@
               {"min_bytes": 0, "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 128, "tile_atoms": 5},
               {"min_bytes": "2560 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 256, "tile_atoms": 5},
               {"min_bytes": "5121 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 5},
-              {"min_bytes": "10241 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "block": 256},
-              {"min_bytes": "15 MiB", "super_tile": 8, "grid_cap": 256, "handshake": "lamport"},
-              {"min_bytes": "21 MiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full"}
+              {"min_bytes": "6150 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 5},
+              {"min_bytes": "10241 KiB", "super_tile": 4, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;recv_order=per_source;lds_bufs=2", "block": 256, "tile_atoms": 5},
+              {"min_bytes": "16390 KiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 5},
+              {"min_bytes": "24580 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 5},
+              {"min_bytes": "49160 KiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 5},
+              {"min_bytes": "65540 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 5},
+              {"min_bytes": "98310 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 5}
             ],
             "_comment": "retuned 2026-12-16 (fp32 split exchange, split rows on by default): fitted rungs below 21 MiB, the shipped ladder's rungs above (measured crossover, or the top of the sweep)"
           },
@@ -457,8 +500,14 @@
             "rungs": [
               {"min_bytes": 0, "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 256, "tile_atoms": 3},
               {"min_bytes": "3073 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 3},
-              {"min_bytes": "6145 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 6},
-              {"min_bytes": "10248 KiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full"}
+              {"min_bytes": "4104 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 3},
+              {"min_bytes": "6 MiB", "super_tile": 8, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 3},
+              {"min_bytes": "8196 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 6},
+              {"min_bytes": "12 MiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 3},
+              {"min_bytes": "24 MiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 3},
+              {"min_bytes": "32772 KiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 3},
+              {"min_bytes": "48 MiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 512, "tile_atoms": 3},
+              {"min_bytes": "131076 KiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full"}
             ],
             "_comment": "retuned 2026-12-16 (fp32 split exchange, split rows on by default): fitted rungs below 9 MiB, the shipped ladder's rungs above (measured crossover, or the top of the sweep)"
           },
@@ -469,18 +518,18 @@
               {"min_bytes": "2562 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "block": 256},
               {"min_bytes": "3585 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=peer", "block": 256, "tile_atoms": 7},
               {"min_bytes": "7169 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "block": 256},
-              {"min_bytes": "29 MiB", "super_tile": 8, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;poll_sleep=1;recv_order=per_source;lds_bufs=2"},
-              {"min_bytes": "32760 KiB", "super_tile": 8, "grid_cap": 192, "handshake": "lamport", "knobs": "stripe=full;recv_order=per_source;lds_bufs=2"},
-              {"min_bytes": "65534 KiB", "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;fanout=sector;recv_order=per_source;lds_bufs=2"}
+              {"min_bytes": "8204 KiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 7}
             ],
             "_comment": "retuned 2026-12-16 (fp32 split exchange, split rows on by default): fitted rungs below 29 MiB, the shipped ladder's rungs above (measured crossover, or the top of the sweep)"
           },
           "8192": {
             "_comment": "search-tuned (tune_fused.py, window [2 MiB, inf): 0.976x the previous ladder)",
             "rungs": [
-              {"min_bytes": 0, "super_tile": 1, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 2},
-              {"min_bytes": "4097 KiB", "super_tile": 1, "grid_cap": 512, "handshake": "lamport", "knobs": "stripe=full;lds_bufs=2"},
-              {"min_bytes": "8 MiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full;lds_bufs=2"},
+              {"min_bytes": 0, "super_tile": 4, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;recv_order=per_source;lds_bufs=2", "block": 512, "tile_atoms": 2},
+              {"min_bytes": "6 MiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full", "block": 256, "tile_atoms": 4},
+              {"min_bytes": "8 MiB", "super_tile": 4, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full;recv_order=per_source;lds_bufs=2", "block": 512, "tile_atoms": 2},
+              {"min_bytes": "12 MiB", "super_tile": 2, "grid_cap": 256, "handshake": "lamport", "knobs": "stripe=full", "block": 512, "tile_atoms": 2},
+              {"min_bytes": "32 MiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full;lds_bufs=2"},
               {"min_bytes": "64 MiB", "super_tile": 1, "grid_cap": 512, "low_latency": true, "handshake": "lamport", "knobs": "stripe=full;fanout=peer;poll_sleep=1;lds_bufs=2;prio=2"}
             ],
             "atoms_per_row": 4
