@@ -1,0 +1,145 @@
+# MI355X MegaMoE GEMM1 优化结论
+
+在单卡 BALANCE 测试中，优化版 GEMM1 从 **282.24 µs 降到 145.26 µs**，加速 **1.94 倍**。同批线上 `small_m` barrier 版为 **139.39 µs**。主要收益来自预排 FP4 权重 W1 和 E8M0 scale，建议先改这两处，保留现有工作分配。
+
+基线为 `cguo/mega355` 的 `91121019a`。下文的 `pair32asc` 等名称对应实验副本，优化尚未合入 [naive_gemm.py](naive_gemm.py)。[原始 README](README.md) 记录的是早期八卡端到端测试，两组时间不能直接比较。
+
+## 单卡实测
+
+[单卡测试](test_mega_moe_gemm.py) 用一张 MI355X 模拟 EP8 的 rank 0，按 `test_moe_2stage.py` 的 BALANCE 规则预先生成路由。每 rank 224 个 token，384 个专家，top-6，D = 5120，I = 2304，激活为 MXFP8，权重为 MXFP4。
+
+每个本地专家分到 28 行，共 48 个 M tile。每个工作单元计算一个 (M, N) tile。GEMM1 有 48 × 18 = 864 个单元，GEMM2 有 48 × 20 = 960 个单元，均由 512 个工作组执行。
+
+| 版本 | GEMM1 µs | GEMM2 µs | 两段总跨度 µs |
+|---|---:|---:|---:|
+| `base`，naive BM64 | 282.24 | 96.23 | 380.66 |
+| `pair32`，预排 W1 和 scale、加 cache hint、两步复用 scale、按需 BM32 | 148.34 | 81.99 | 235.12 |
+| `pair32asc`，再把 A scale 批量预载进 LDS | **145.26** | 82.18 | **233.82** |
+| `prod`，线上 small_m barrier 版 | 139.39 | 53.15 | 195.60 |
+
+这批实验在 GPU 4 上预热后随机交替跑 12 轮。每轮重放一张含 6 次调用的图，丢掉第一次，对后 5 次取中位数，表中再取 12 轮中位数。两段输出均通过逐路相对 L2 检查，阈值为 0.05。优化版整体相对 L2 分别约为 0.00070 和 0.00180。
+
+- GEMM1 取所有 CTA 的 `max(p3_g1_done) - min(p2_plan)`，GEMM2 取 `max(p5_g2_done) - min(g2_go)`。总跨度从最早的 `p2_plan` 到最晚的 `p5_g2_done`，包括两段之间的交接。
+- 两版均关闭 GEMM1 与 GEMM2 的重叠。每个 CTA 在打完 `p3_g1_done` 后才进入跨 CTA 轮询，因此没有把交接轮询的时间计入该 CTA 的 GEMM1。K 循环内的 `s_barrier` 则计入 GEMM1。
+- 权重预排在计时外完成。测试跳过 dispatch 和 combine，GEMM2 向本卡写 BF16。八卡通信、跨 rank 写回和线上正常重叠时的性能仍需单独验证。
+
+## 最大收益来自 W1 和 scale 的排布
+
+额外打点显示，naive 和线上每个 GEMM1 单元平均用时分别为 119.15 和 53.45 µs，其中 K 循环分别为 113.38 和 49.64 µs。**约 97% 的单元时间差出现在 K 循环。**
+
+下面固定 BM64，保持 A 的预取、K 循环结构和 cache hint 不变。阶段时间来自独立的 `verify` 批次，取两次图重放各自中位数的均值。其余列来自 GPU 2 的 ATT，按一个 wave 执行一个稳态 K 步统计，每步 K = 128。
+
+| 改动 | GEMM1 µs | W1 load | W1 scale load | 总指令数 | Stall cycles |
+|---|---:|---:|---:|---:|---:|
+| `base`，原始行主序 | 277.665 | 4 | 4 | 103.75 | 5822 |
+| `w64`，仅预排 FP4 W1 | 230.085 | 4 | 4 | 104.75 | 4081 |
+| `s64`，仅预排 W1 scale | 208.760 | 4 | 2 | 101.75 | 4011 |
+| `wson64`，两者均预排 | **165.675** | **4** | **2** | **101.75** | **3121** |
+
+指令数是跨 wave 的平均值。A scale 只由一个 wave 搬运，因此均值可以有小数。统计时把 ATT 对同一次 `s_barrier` 记录的两个事件计作一条指令。
+
+同批线上为 140.175 µs。两者一起预排节省 111.990 µs，消除了原始差距的 **81.5%**。两个单项的收益不能直接相加。
+
+### FP4 W1 读取次数不变，地址更连续
+
+[naive 的 load_step](naive_gemm.py#L131) 已经用 `buffer_load_dwordx4` 让每个 lane 读 16 B。以一个 16 行权重块为例，省略块起始地址后，字节偏移如下。
+
+```python
+row16, g = lane % 16, lane // 16
+raw_offset = row16 * 2560 + step * 64 + g * 16
+shuffled_offset = step * 1024 + lane * 16
+```
+
+原始布局的 64 个 lane 分散在 16 个行段，每段 64 B，相邻行起点相隔 2560 B。预排后整个 wave 连读 1024 B。每个 K 步仍执行 4 条 W1 load 和 16 条 MFMA，地址计算指令数相同，编译器还多插入了一条 `s_nop`。W1 load 上记录的 stall 从 **1126 降到 574 cycles**。这些数据支持优先改善访存连续性，实际 HBM 事务数和 L2 命中率还需要硬件计数器验证。
+
+### W1 scale 可以减少读取次数
+
+参考 [权重预处理](../op_tests/multigpu_tests/test_mega_moe_v2.py#L396) 和 [线上 GEMM1](../aiter/ops/flydsl/kernels/mega_moe/gemm_ring.py#L339)，在绑定权重时一次性执行 `shuffle_weight_a16w4(w1_q, 16, True)` 和 `shuffle_scale_a16w4(w1_scale, local_experts, True)`。一个 scale dword 的四个字节依次对应以下组合。
+
+| 字节 | 0 | 1 | 2 | 3 |
+|---|---|---|---|---|
+| 含义 | 偶数 K 步 gate | 偶数 K 步 up | 奇数 K 步 gate | 奇数 K 步 up |
+
+GEMM1 共 40 个 K 步。原始版本每个 wave 读 160 次 W1 scale。预排后，同一步的 gate/up 共用 dword，降到 80 次。再展开相邻两个 K 步，只在偶数步加载，降到 **40 次**。W1 是 MFMA 的第一个操作数，用 `opsel_a = 2 * (step % 2) + gu` 选字节，其中 gate 的 `gu = 0`，up 的 `gu = 1`。
+
+## 后续改动各自贡献了多少
+
+| 同批对照 | GEMM1 变化 µs | 观察 |
+|---|---:|---|
+| 预排后对 W1 和 scale 加 `sc0 nt`，`wson64 → ws64nt` | 165.675 → 156.925 | 节省 8.75 µs。原始行主序 BM32 单独加 hint 曾从 273.465 增至 367.620 µs |
+| BM64 展开两个 K 步，`ws64nt → unroll64` | 156.925 → 153.880 | 仍然每步读 scale，软件移位选字节 |
+| BM64 跨步复用 scale 并用 MFMA 选字节，`unroll64 → pair64` | 153.880 → 152.950 | BM32 上同项对照为 151.840 → 148.600 µs |
+| 按有效行数选择 BM32，`pair64 → pair32` | 152.950 → 148.600 | 逻辑行距仍为 64。每个 wave 的 MFMA 从 640 降至 320，A DMA 从 80 降至 40 |
+| BM32 序言预载 A scale，`pair32 → pair32asc` | 148.34 → 145.26 | 每个 wave 平均从 10 条 scale DMA 降至 2 条，A 数据预取保持不变 |
+
+前四行来自 `verify`，最后一行来自 12 轮 `repeat`。BM32 需要配合访存与 K 步调度评估。单独应用 [BM32/BM64 patch](gemm_bm32_bm64.patch) 时，原始版本只从 278.435 降到 273.465 µs。
+
+## ATT 与 occupancy
+
+关闭 ktrace，用 rocprofv3 抓第 5 次目标 kernel。naive 在 GPU 2，线上在 GPU 3，各采 4 个 SE 的 CU 1，共 32 个 wave。从首次批量读取输入到最后一条 MFMA，分别得到 56 和 52 个完整的 GEMM1 单元样本。下表按每个 wave 每个单元统计，包含序言和收尾，单位为 cycles。
+
+| 指标 | naive BM64 | 线上 small_m BM32 |
+|---|---:|---:|
+| VMEM load 的 stall | 125255 | 59329 |
+| K 段内 `s_barrier` 的 stall | 71546 | 10662 |
+| `vmcnt(0)` 的 Idle / Stall | 0 / 281 | 0 / 736 |
+| `vmcnt(n > 0)` 的 stall | 25711 | 28250 |
+| 动态 `stall = 0` 事件的发射时间 / 指令前空隙 | 11834 / 718 | 3812 / 293 |
+
+基线和线上都只在 K 段收尾执行一次 `vmcnt(0)`。ATT 把这段等待记在 Stall 列。对动态 `stall = 0` 事件，发射时间包含正常发射成本，无法全部归为拥堵。VMEM 和 barrier 的等待会相互影响，各 wave 的时间也会重叠，不能把这些数相加换算成阶段加速。
+
+| 单卡无打点版本 | VGPR / 线程 | 静态 LDS / WG | WG / CU | Wave / CU |
+|---|---:|---:|---:|---:|
+| `base` | 212 | 69,904 B | 2 | 8 |
+| `pair32asc` | 228 | 69,904 B | 2 | 8 |
+| `prod` | 251 | 67,728 B | 2 | 8 |
+
+MI355X 每个 CU 有 160 KiB LDS，最多容纳 32 个 wave。每个 WG 有 256 个线程，即 4 个 wave。HIP 驻留查询和 ATT 的同时驻留记录均为 **2 WG/CU，理论 occupancy 25%**。完整 EP8 编译产物中，优化版与线上分别用 227 和 254 个 VGPR，驻留上限仍相同。
+
+## XCD 调度没有稳定收益
+
+在 `pair32asc` 上叠加 [XCD patch](gemm1_xcd.patch) 的调度逻辑。用 ktrace 的 `xcc_id` 验证，同一个 M tile 的 18 个 N tile 从分布在 8 个 XCD 变成集中在 1 个 XCD。每个 XCD 仍处理 108 个单元。动态和静态方案各自独立跑 12 轮，只与同批基线配对。
+
+| 方案 | 同批基线 µs | 方案中位数 µs | 逐轮配对差值的中位数 µs | 快于基线的轮数 |
+|---|---:|---:|---:|---:|
+| 完成后再从 XCD 队列领取任务 | 140.215 | 152.010 | +11.550 | 0/12 |
+| 当前 tile 计算前提前领取下一份 | 140.215 | 142.810 | +2.225 | 2/12 |
+| 每个 CTA 只在 plan 领取一次 | 140.215 | 145.430 | +4.580 | 0/12 |
+| 无原子队列，静态重排工作编号 | 141.360 | 141.195 | −0.040 | 6/12 |
+
+提前领取时，集中到同一 XCD 比使用同一队列但分散到 8 个 XCD 的对照快 5.72 µs，仍未超过默认调度。静态重排的收益也不稳定。两批的线上中位数分别为 139.385 和 140.210 µs，基线只差 0.83 和 1.15 µs。首批的 5.87 µs 差距随批次波动。
+
+## 建议实施顺序
+
+1. 先在 [bind_weights](naive_mega_moe.py#L618) 和 `load_step` 接入预排的 W1 和 scale。分开验证地址与数值，再对预排路径启用 cache hint。
+2. 两步复用 scale，验证奇数 K 步收尾。再接入 BM32/BM64 选择和 A scale 预载，检查逻辑行距、寄存器用量与驻留数。保留默认工作分配。
+3. 要继续缩短两段总时长，优先测 W2。单独预排 W2 和 scale 并调整 cache hint，GEMM2 从 95.655 降到 68.420 µs。下一步在组合版本和八卡跨 rank 写回下复核。
+
+## 复现和原始数据
+
+从仓库根目录开始。`test_mega_moe_gemm.py --impl both` 可直接对照基线和线上 barrier 版。复测实验副本需要挂载归档目录。示例使用 GPU 4，可换成空闲卡。
+
+```bash
+set -eo pipefail
+export ROCR_VISIBLE_DEVICES=4
+export AITER_REPO="$PWD"
+export PYTHONPATH="$AITER_REPO:$AITER_REPO/cguo:${PYTHONPATH:-}"
+export AITER_FLYDSL_AOT_CACHE=0
+python3 cguo/test_mega_moe_gemm.py --impl both
+
+archive=/workspace/cguo/experiments/2026-12-18-megamoe
+run=$(mktemp -d "$archive/run-XXXXXXXX")
+cp -a "$archive/replay/benchmark/." "$run/"
+cd "$run"
+python3 bench.py base s64 w64 wson64 ws64nt unroll64 pair64 unroll32 pair32 prod |& tee verify.log
+python3 repeat.py |& tee repeat.log
+python3 repeat_xcd.py |& tee xcd.log
+python3 static_xcd.py |& tee static.log
+```
+
+归档目录下可按以下路径核对数据。
+
+- `results/mi355x-gemm-ablation.csv` 按批次保存计时。XCD 对照见同目录的 `mi355x-xcd-timing.csv` 和 `mi355x-static-timing.csv`。
+- `results/mi355x-b-preshuffle-steady.csv` 和 `results/mi355x-b-preshuffle-opcodes.csv` 保存稳态指令统计。
+- 在 `replay/analysis/` 运行 `bsteady.py` 和 `btraffic.py` 可从 ATT 重新汇总数据。`occupancy.log` 保存 HIP 查询结果。
+- `raw/mega355-isa.AZoRmr/` 保存原始 trace、ISA 和完整日志。
