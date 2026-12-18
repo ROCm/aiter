@@ -570,18 +570,6 @@ class PeerTopology:
     def is_hierarchical(self) -> bool:
         return len(self.groups) >= 2
 
-    def group_of(self, rank: int) -> int:
-        return next(gi for gi, g in enumerate(self.groups) if int(rank) in g)
-
-    def local_index(self, rank: int) -> int:
-        return self.groups[self.group_of(rank)].index(int(rank))
-
-    def partner(self, rank: int) -> int:
-        """The rank at the same local index in the other group (two groups)."""
-        if len(self.groups) != 2:
-            raise ValueError(f"partner needs exactly two groups, got {self.groups}")
-        return self.groups[1 - self.group_of(rank)][self.local_index(rank)]
-
 
 def probe_peer_topology(
     group, *, rank: int, world_size: int, device_index: int

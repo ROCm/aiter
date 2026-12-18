@@ -12,7 +12,7 @@ node.
 | `one_shot_allreduce_rmsnorm.py` | The one-shot's residual-add + RMSNorm epilogue, its row geometry (`fused_*`) and the split-row exchange. |
 | `quick_allreduce_mesh.py` | The quantized two-shot **mesh** kernel. |
 | `quick_allreduce_ring.py` | The quantized two-shot **ring** kernel. |
-| `quick_allreduce_hier.py` | The quantized **hierarchical** kernel, for ranks that split into two groups (the CPU sockets of a PCIe host): a reduce-scatter in each group, an exchange between partner ranks, an all-gather in each group. Each local lap runs the mesh or the ring. |
+| `quick_allreduce_hier.py` | The quantized **hierarchical** kernel, for ranks that split into two groups (the CPU sockets of a PCIe host): a reduce-scatter in each group, an exchange between partner ranks, an all-gather in each group. The local reduce-scatter is a mesh; the all-gather runs the mesh or the ring. |
 | `quick_allreduce_epilogue.py` | The plain epilogue of the mesh and the ring, and the hooks every mesh or ring epilogue implements. |
 | `quick_allreduce_rmsnorm.py` | The residual-add + RMSNorm epilogues of the mesh and the ring. |
 | `quick_allreduce_codec.py` | The INT4, INT5, INT6 and FP16 wire codecs. The mesh and the ring use them. |
@@ -48,7 +48,7 @@ The dispatchers are in `aiter/dist/device_communicators/`:
 | One-shot | 1 | `(N-1)*S` | Exact: fp32 accumulate, one bf16 rounding | Small payloads (decode) |
 | Mesh | 2 | `2(N-1)/N*S` | INT4, INT5, INT6 or FP16 on the wire | Medium and large payloads |
 | Ring | `2(N-1)` | `2(N-1)/N*S` | INT4, INT6 or FP16 on the wire, per lap | Large payloads, mostly on PCIe |
-| Hierarchical | 3 (mesh laps) to `2G-1` (ring laps) | `2(G-1)/G*S` inside the group, `S/G` to the partner | INT4, INT5, INT6 or FP16 on the wire, per lap | Medium and large payloads on a two-socket PCIe host |
+| Hierarchical | 3 (mesh laps) to `G+1` (ring all-gather) | `2(G-1)/G*S` inside the group, `S/G` to the partner | INT4, INT5, INT6 or FP16 on the wire, per lap | Medium and large payloads on a two-socket PCIe host |
 
 ### One-shot
 
@@ -83,15 +83,13 @@ its bytes over one crossing stream. The default codecs are INT4, INT6 for the
 exchange, and INT4: INT4 on the exchange too costs about 1.8 dB, which puts it
 under the mesh.
 
-Each local lap runs one of two schedules inside the group, picked per rung of
-`HIER_ST_LADDER` (`HierRung.local_rs`, `HierRung.local_ag`), or pinned with
-`FlyQuickAllReduce(local_rs=..., local_ag=...)`:
+The local reduce-scatter is a mesh. The local all-gather runs one of two
+schedules inside the group, picked per rung of `HIER_ST_LADDER`
+(`HierRung.local_ag`), or pinned with `FlyQuickAllReduce(local_ag=...)`:
 
 * `mesh`: one hop to all `G-1` other ranks of the group.
 * `ring`: `G-1` hops to the next rank of the group, each one contiguous run
-  into one inbox. The reduce-scatter quantizes the running partial sum again
-  at each hop, so a ring reduce-scatter left to its default codec runs INT6,
-  as a TP`G` ring does. The all-gather forwards the bytes it received.
+  into one inbox. It forwards the bytes it received.
 
 On a host that splits GPUs into two socket groups, `hier` takes the quantized
 payloads from its window's floor (28 MiB on PCIe TP8) and the mesh runs below.
@@ -160,15 +158,16 @@ by super-tile group parity (2x).
 
 On a fine-grained (cacheable) inbox a push can reach the reader by eviction
 before the writer's release writes the line back, and a sentinel put back at
-once could be overwritten by the same stale line. There the mesh and the ring
-re-arm a round late instead (`lamport_defers_rearm`): whole slots, once the
-reader holds a later packet from every writer of them, which left after that
-writer's release. It costs one more inbox buffer: four on the mesh (2x the flag
-inbox), three per hop on the ring (3x). The uncached inbox of xGMI keeps the
-re-arm right after the poll. The fused builds take the same handshake
-(`FusedTwoShotRung.handshake`, an optional `"handshake"` key on a rung of the
-ladder file); their epilogue hooks are unchanged. gfx950 runs Lamport on
-xGMI and PCIe, plain and fused; gfx942 runs flag.
+once could be overwritten by the same stale line. There the mesh re-arms a
+round late instead (`lamport_defers_rearm`): whole slots, once the reader holds
+a later packet from every writer of them, which left after that writer's
+release. It costs one more inbox buffer: four on the mesh (2x the flag inbox).
+The uncached inbox of xGMI keeps the re-arm right after the poll. The ring has
+no late re-arm: it runs the Lamport handshake on an uncached inbox only, and
+its kernel build rejects a fine-grained one. The fused builds take the same
+handshake (`FusedTwoShotRung.handshake`, an optional `"handshake"` key on a
+rung of the ladder file); their epilogue hooks are unchanged. gfx950 runs
+Lamport on xGMI and PCIe, plain and fused; gfx942 runs flag.
 
 The hierarchical kernel runs the Lamport handshake only, on all three laps
 (`HierRung` is a `TwoShotRung` whose `handshake` must be `"lamport"`; it takes

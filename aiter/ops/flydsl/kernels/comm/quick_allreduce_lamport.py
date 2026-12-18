@@ -31,8 +31,9 @@ re-arm is off the critical path:
   at once could be overwritten by the same stale bytes. So a reader re-arms a
   writer's slot only once it holds a later packet from that writer, which
   left after the writer's release (``lamport_defers_rearm``). The
-  hierarchical kernel always does this; the mesh and the ring do it on a
-  cacheable inbox, and need one more inbox buffer for it.
+  hierarchical kernel always does this; the mesh does it on a cacheable inbox,
+  and needs one more inbox buffer for it. The ring does not build it: it runs
+  the Lamport handshake on an uncached inbox only.
 
 **Send.** No drain and no flag: the packet words are their own flag. After its
 pushes each wave writes them back out of L2 on a cacheable inbox
@@ -80,7 +81,7 @@ def lamport_rearm_modifier(inbox_memory: str) -> int:
 
 
 def lamport_defers_rearm(inbox_memory: str) -> bool:
-    """Whether the mesh and the ring re-arm a round late on *inbox_memory*
+    """Whether the mesh re-arms a round late on *inbox_memory*
     (``lamport_rearm_span``) rather than right after the poll
     (``lamport_rearm_dwords``)"""
     return _INBOX_POLICY[inbox_memory]["release"] is not None

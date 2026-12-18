@@ -18,16 +18,16 @@ two groups are *partners*. One super-tile group of tiles takes three laps:
    chunk from that packet, and the group passes the packets around. All ``N``
    ranks decode the same packets, so they end with the same bits.
 
-Each local lap runs one of two schedules inside the group (``local_rs``,
-``local_ag``):
+The local reduce-scatter is a mesh: one hop, in which each rank pushes every
+chunk it does not own straight to its owner. Every value is quantized once on
+the lap. The local all-gather (``local_ag``) runs one of two schedules inside
+the group:
 
-* ``"mesh"``: one hop. Each rank pushes every chunk it does not own straight
-  to its owner (reduce-scatter), or its own chunk to every other rank of the
-  group (all-gather). Every value is quantized once on the lap.
+* ``"mesh"``: one hop. Each rank pushes its own chunk to every other rank of
+  the group. Every value is quantized once on the lap.
 * ``"ring"``: ``G - 1`` hops to the next rank of the group, each a single
-  contiguous run into one inbox, as in the ring kernel. The reduce-scatter
-  requantizes the running partial at every hop; the all-gather forwards the
-  bytes it received untouched, so it adds one quantization, as the mesh does.
+  contiguous run into one inbox, as in the ring kernel. It forwards the bytes
+  it received untouched, so it adds one quantization, as the mesh does.
 
 Only lap 2 crosses between groups: ``1/G`` of a tile per rank, on ``G``
 concurrent pair streams, instead of the mesh's fanout to every remote peer or
@@ -42,8 +42,8 @@ holds the sentinel (the inbox starts filled with ``LAMPORT_FILL_BYTE``), every
 packet goes through ``lamport_safe_plane_words`` before it is staged, and a
 reader polls the dwords it reads, one sub-tile at a time, until none is the
 sentinel. On a cacheable inbox each wave writes its pushes back out of L2 with
-a release after every lap (every hop on the ring); there is no drain barrier
-and no flag round trip.
+a release after every lap (every hop of the ring all-gather); there is no
+drain barrier and no flag round trip.
 
 A slot is **re-armed one super-tile group late**. On a fine-grained inbox a
 push can reach the reader by eviction before the writer's release writes the
@@ -53,8 +53,8 @@ re-arms a writer's slots only once it holds a later packet from that writer,
 which left after the writer's release:
 
 * Local slots of group ``i - 1``, after group ``i``'s reduce-scatter has
-  landed: every local rank's contribution to it, directly on the mesh or
-  through the ring, left after that rank had finished ``i - 1``.
+  landed: every local rank's contribution to it left after that rank had
+  finished ``i - 1``.
 * The partner's cross slot of ``i - 1``, after its packet of ``i`` has landed.
 
 Whole slots are re-armed with 16 B write-through stores
@@ -198,16 +198,15 @@ def hier_lds_bytes(
     rs_codec,
     x_codec,
     ag_codec,
-    local_rs: str = "mesh",
     local_ag: str = "mesh",
 ) -> int:
     """LDS of one workgroup: the largest of the laps' staging, ``ATOMS / G``
-    rank-tiles per destination. A mesh lap stages ``G - 1`` destinations, a
-    ring hop and the cross lap one."""
+    rank-tiles per destination. The reduce-scatter and a mesh all-gather stage
+    ``G - 1`` destinations, a ring hop and the cross lap one."""
     cs = codecs_for_block(int(block))
     rank_atoms = ATOMS // int(group_size)
     widest = max(
-        _local_rows(local_rs, group_size) * cs[rs_codec].rank_tile_i32,
+        _local_rows("mesh", group_size) * cs[rs_codec].rank_tile_i32,
         cs[x_codec].rank_tile_i32,
         _local_rows(local_ag, group_size) * cs[ag_codec].rank_tile_i32,
     )
@@ -226,7 +225,6 @@ def make_quick_allreduce_hier_kernel(
     x_codec: str,
     ag_codec: str,
     block: int,
-    local_rs: str = "mesh",
     local_ag: str = "mesh",
     handshake: str = "lamport",
 ):
@@ -234,10 +232,10 @@ def make_quick_allreduce_hier_kernel(
 
     *groups* is two tuples of ranks; partners sit at the same position of the
     sorted groups. The rank, its group, its local peers and its partner are
-    all trace-time constants, so this is one binary per rank. *local_rs* and
-    *local_ag* pick the schedule of the two local laps, ``"mesh"`` or
-    ``"ring"``. *handshake* must be ``"lamport"``, the only one the kernel
-    has.
+    all trace-time constants, so this is one binary per rank. *local_ag* picks
+    the schedule of the local all-gather, ``"mesh"`` or ``"ring"``; the local
+    reduce-scatter is a mesh. *handshake* must be ``"lamport"``, the only one
+    the kernel has.
     """
     if not check_handshake(handshake):
         raise ValueError(
@@ -262,9 +260,7 @@ def make_quick_allreduce_hier_kernel(
         )
     if grid < 1:
         raise ValueError(f"grid must be positive, got {grid}")
-    check_local_schedule("local_rs", local_rs)
     check_local_schedule("local_ag", local_ag)
-    rs_ring = local_rs == "ring"
     ag_ring = local_ag == "ring"
 
     epilogue = QuickReducePlainEpilogue(block=block, world_size=len(groups[0]))
@@ -278,7 +274,7 @@ def make_quick_allreduce_hier_kernel(
     G = len(local)
     li = local.index(self_rank)
     partner = groups[1 - my_group][li]
-    # The ring successor inside the group, for the local laps that run the ring.
+    # The ring successor inside the group, for a local all-gather on the ring.
     nxt = local[(li + 1) % G]
     # Local peers in local-index order; every per-destination structure of a
     # local lap -- pack rows, fanout quads -- is indexed by
@@ -288,9 +284,7 @@ def make_quick_allreduce_hier_kernel(
     n_push = len(push_ranks)
     rank_atoms = ATOMS // G
 
-    mesh_codecs = [
-        c for c, ring in ((rs_codec, rs_ring), (ag_codec, ag_ring)) if not ring
-    ]
+    mesh_codecs = [rs_codec] if ag_ring else [rs_codec, ag_codec]
     have, need = hier_fanout_quads(block, G, mesh_codecs)
     if have < need:
         raise ValueError(
@@ -318,7 +312,7 @@ def make_quick_allreduce_hier_kernel(
     ag_payload, ag_slot = _slot(ag)
     # A local lap's slots per block: on the mesh one per source local index,
     # on the ring one per hop, each written only by the ring predecessor.
-    rs_n = G - 1 if rs_ring else G
+    rs_n = G
     ag_n = G - 1 if ag_ring else G
     local_buffers = _LAMPORT_LOCAL_BUFFERS
     x_buffers = _LAMPORT_X_BUFFERS
@@ -337,9 +331,7 @@ def make_quick_allreduce_hier_kernel(
         )
     rearm_cm = lamport_rearm_modifier(inbox_memory)
 
-    lds_bytes = hier_lds_bytes(
-        block, G, rs_codec, x_codec, ag_codec, local_rs, local_ag
-    )
+    lds_bytes = hier_lds_bytes(block, G, rs_codec, x_codec, ag_codec, local_ag)
     PackStorage = make_pack_storage(lds_bytes // 4)
 
     @flyc.kernel(known_block_size=[block, 1, 1])
@@ -551,60 +543,21 @@ def make_quick_allreduce_hier_kernel(
                 _fanout_local(rs, _rs_slot(fx.Int32(li), s, buf))
             lamport_pushed(release_scope)
 
-        def _rs_ring(i, n_this, buf):
-            """Lap 1 on the ring: hops ``1 .. G-1``. Hop ``h`` adds our share
-            of chunk ``li - h`` to the partial that came in on hop ``h - 1``
-            (hop 1 starts from our share alone) and sends it into slot
-            ``h - 1`` of the successor. The last hop into us carries the
-            partial of our own chunk, which lap 2 completes. Each sub-tile of
-            hop ``h`` starts as soon as the same sub-tile of hop ``h - 1``
-            lands."""
-            for _h in range_constexpr(G - 1):
-                h = _h + 1
-                chunk = (li - h) % G
-                for s in range(fx.Int32(0), n_this, fx.Int32(1)):
-                    tile = bid + (i + s) * n_blocks
-                    if const_expr(h >= 2):
-                        packets = _incoming(rs, _rs_slot, [h - 2], s, buf)
-                    else:
-                        pass  # hop 1 is a pure send
-                    _lds_free()
-                    for k in range_constexpr(rank_atoms):
-                        acc = _load_atom(tile, chunk * rank_atoms + k)
-                        if const_expr(h >= 2):
-                            words, word = packets[(h - 2, k)]
-                            acc = _codec_dequant(rs, words, _scale(rs, word), tid, acc)
-                        else:
-                            pass
-                        words, scale, is_leader = _codec_quant(rs, acc, lane, tid)
-                        words = lamport_safe_plane_words(rs, words, tid)
-                        _lds_write_packet(rs, fx.Int32(k), words, scale, is_leader)
-                    gpu.barrier()
-                    _store_rows(rs, next_base, _rs_slot(fx.Int32(h - 1), s, buf))
-                lamport_pushed(release_scope)
-
         def _group_partial(tile, k, packets):
             """Our group's partial sum of atom *k* of our own chunk, from the
             reduce-scatter packets *packets* (``_incoming``) of its sub-tile."""
-            if const_expr(rs_ring):
-                # The ring's last hop: the other G - 1 contributions, plus ours.
-                words, word = packets[(G - 2, k)]
-                acc = _codec_dequant(
-                    rs, words, _scale(rs, word), tid, _own_share(tile, k)
-                )
-            else:
-                # In local-index order.
-                acc = None
-                for m in range_constexpr(G):
-                    if const_expr(m == li):
-                        own = _own_share(tile, k)
-                        if const_expr(acc is None):
-                            acc = own
-                        else:
-                            acc = add_f16(own, acc)
+            # In local-index order.
+            acc = None
+            for m in range_constexpr(G):
+                if const_expr(m == li):
+                    own = _own_share(tile, k)
+                    if const_expr(acc is None):
+                        acc = own
                     else:
-                        words, word = packets[(m, k)]
-                        acc = _codec_dequant(rs, words, _scale(rs, word), tid, acc)
+                        acc = add_f16(own, acc)
+                else:
+                    words, word = packets[(m, k)]
+                    acc = _codec_dequant(rs, words, _scale(rs, word), tid, acc)
             return acc
 
         def _ag_mesh(i, n_this, buf):
@@ -676,19 +629,14 @@ def make_quick_allreduce_hier_kernel(
             xbuf = color % fx.Int32(_LAMPORT_X_BUFFERS)
 
             # Lap 1: local reduce-scatter.
-            if const_expr(rs_ring):
-                _rs_ring(i, n_this, lbuf)
-            else:
-                _rs_mesh(i, n_this, lbuf)
+            _rs_mesh(i, n_this, lbuf)
 
             # Lap 2: each sub-tile's group partial of our own chunk as soon as
             # its reduce-scatter packets land, to the partner and to our own
             # cross slot.
             for s in range(fx.Int32(0), n_this, fx.Int32(1)):
                 tile = bid + (i + s) * n_blocks
-                packets = _incoming(
-                    rs, _rs_slot, [G - 2] if rs_ring else push_locals, s, lbuf
-                )
+                packets = _incoming(rs, _rs_slot, push_locals, s, lbuf)
                 _lds_free()
                 for k in range_constexpr(rank_atoms):
                     acc = _group_partial(tile, k, packets)
@@ -811,7 +759,7 @@ def make_quick_allreduce_hier_kernel(
     tag = (
         f"{SCALE_CODEC_TAG}_ws{world_size}_g{gtag}_r{self_rank}_st{super_tile}"
         f"_g{grid}_{inbox_memory}_{rs_codec}_{x_codec}_{ag_codec}_b{block}"
-        f"_{local_rs}_{local_ag}"
+        f"_{local_ag}"
     )
     # The handshake, which once had a flag alternative; kept in the name.
     tag += "_lamport"
@@ -840,7 +788,6 @@ def make_quick_allreduce_hier_kernel(
         "rs_codec": rs_codec,
         "x_codec": x_codec,
         "ag_codec": ag_codec,
-        "local_rs": local_rs,
         "local_ag": local_ag,
         "payload_policy": payload_policy,
         "release_scope": release_scope,

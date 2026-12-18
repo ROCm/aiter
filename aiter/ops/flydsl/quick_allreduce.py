@@ -48,6 +48,7 @@ from .allreduce_policy import (
     HIER_SUPER_TILES,
     HIER_X_CODEC,
     INBOX_MEMORY_MODES,
+    LAMPORT_SUPER_TILES,
     MESH_CODECS,
     MIN_BATCH_BLOCKS,
     PAD_MASK_MAX_BYTES,
@@ -129,21 +130,44 @@ from .kernels.tensor_shim import _run_compiled
 logger = logging.getLogger("aiter")
 
 
+LAMPORT_ONLY_SUPER_TILES = tuple(
+    st for st in LAMPORT_SUPER_TILES if st not in SUPER_TILES
+)
+
+
 def _pin_handshake(rung, handshake):
     """*rung* on *handshake*, in the plain and the fused engine alike.
 
-    The mesh knobs need the Lamport handshake, so pinning another one resets a
-    tuned rung to the default knobs, and says so.
+    The mesh knobs and the mesh's Lamport-only super-tiles
+    (``LAMPORT_SUPER_TILES`` minus ``SUPER_TILES``: 2 and 4, which no other
+    schedule has) need the Lamport handshake. Pinning another one resets a
+    tuned rung to the default knobs and a super-tile it cannot build to 1, and
+    says so.
     """
-    if handshake == "lamport" or rung.knobs.is_default():
+    if handshake == "lamport":
         return dataclasses.replace(rung, handshake=handshake)
-    logger.info(
-        "handshake=%r drops the mesh knobs %s of the rung from %d B",
-        handshake,
-        rung.knobs,
-        rung.min_bytes,
+    super_tile = rung.super_tile
+    if super_tile in LAMPORT_ONLY_SUPER_TILES:
+        logger.info(
+            "handshake=%r resets super_tile=%d of the rung from %d B to 1",
+            handshake,
+            super_tile,
+            rung.min_bytes,
+        )
+        super_tile = 1
+    if not rung.knobs.is_default():
+        logger.info(
+            "handshake=%r drops the mesh knobs %s of the rung from %d B",
+            handshake,
+            rung.knobs,
+            rung.min_bytes,
+        )
+    return dataclasses.replace(
+        rung,
+        handshake=handshake,
+        super_tile=super_tile,
+        knobs=DEFAULT_MESH_KNOBS,
     )
-    return dataclasses.replace(rung, handshake=handshake, knobs=DEFAULT_MESH_KNOBS)
 
 
 # The sum is restored in fp16 before the bf16 store, by scaling each group's
@@ -207,7 +231,7 @@ class _Algorithm:
     has_knobs: bool = False
     # Whether the schedule needs the host split into socket groups (the
     # hierarchical one): its build then takes ``groups``, ``x_codec``,
-    # ``local_rs`` and ``local_ag``, and its ladder holds ``HierRung``s.
+    # ``local_ag``, and its ladder holds ``HierRung``s.
     hierarchical: bool = False
 
 
@@ -349,11 +373,11 @@ def _resolve_codecs(algo, world_size, rs_codec, ag_codec):
     return resolved_rs, resolved_ag
 
 
-def _as_hier_rung(rung: TwoShotRung, local_rs, local_ag) -> HierRung:
+def _as_hier_rung(rung: TwoShotRung, local_ag) -> HierRung:
     """*rung* as a ``HierRung``. A plain ``TwoShotRung`` runs the mesh on both
     local laps at the default codecs, on the Lamport handshake, the only one
-    the hierarchical kernel has; *local_rs* and *local_ag*, when not None,
-    replace the rung's schedules."""
+    the hierarchical kernel has; *local_ag*, when not None, replaces the
+    rung's all-gather schedule."""
     if not isinstance(rung, HierRung):
         rung = HierRung(
             min_bytes=rung.min_bytes,
@@ -362,11 +386,7 @@ def _as_hier_rung(rung: TwoShotRung, local_rs, local_ag) -> HierRung:
             block=rung.block,
             knobs=rung.knobs,
         )
-    return dataclasses.replace(
-        rung,
-        local_rs=local_rs or rung.local_rs,
-        local_ag=local_ag or rung.local_ag,
-    )
+    return dataclasses.replace(rung, local_ag=local_ag or rung.local_ag)
 
 
 def _engine_sort_key(key: tuple) -> tuple:
@@ -383,7 +403,7 @@ def _hier_codecs(requested, rung: HierRung, group_size: int):
     (``HierRung``)."""
     rs, x, ag = requested
     return (
-        rs or rung.rs_codec or default_codecs(rung.local_rs, group_size)[0],
+        rs or rung.rs_codec or default_codecs("mesh", group_size)[0],
         x or rung.x_codec or HIER_X_CODEC,
         ag or rung.ag_codec or default_codecs(rung.local_ag, group_size)[1],
     )
@@ -437,8 +457,8 @@ class FlyQuickAllReduce:
       ``groups`` gives the split; by default it is detected from the KFD
       topology (``probe_peer_topology``), and a host that does not split
       raises. ``x_codec`` is the wire format of the exchange. Each rung of
-      the ladder (``HierRung``) picks the mesh or the ring for each local
-      lap, and its codecs; ``local_rs`` and ``local_ag`` pin one schedule,
+      the ladder (``HierRung``) picks the mesh or the ring for the local
+      all-gather, and its codecs; ``local_ag`` pins the all-gather's schedule,
       and ``rs_codec``, ``x_codec`` and ``ag_codec`` one codec, on every
       rung. It runs the Lamport handshake only.
 
@@ -497,7 +517,6 @@ class FlyQuickAllReduce:
         handshake: str | None = None,
         x_codec: str | None = None,
         groups=None,
-        local_rs: str | None = None,
         local_ag: str | None = None,
         payload_range: tuple[int, int] | None = None,
     ):
@@ -521,16 +540,15 @@ class FlyQuickAllReduce:
         requested_codecs = (rs_codec, x_codec, ag_codec)
         rs_codec, ag_codec = _resolve_codecs(algo, int(world_size), rs_codec, ag_codec)
         if not algo.hierarchical and any(
-            v is not None for v in (x_codec, groups, local_rs, local_ag)
+            v is not None for v in (x_codec, groups, local_ag)
         ):
             raise ValueError(
-                "x_codec, groups, local_rs and local_ag are for algorithm='hier' only"
+                "x_codec, groups and local_ag are for algorithm='hier' only"
             )
-        for label, sched in (("local_rs", local_rs), ("local_ag", local_ag)):
-            if sched is not None and sched not in HIER_LOCAL_SCHEDULES:
-                raise ValueError(
-                    f"{label} must be one of {HIER_LOCAL_SCHEDULES}, got {sched!r}"
-                )
+        if local_ag is not None and local_ag not in HIER_LOCAL_SCHEDULES:
+            raise ValueError(
+                f"local_ag must be one of {HIER_LOCAL_SCHEDULES}, got {local_ag!r}"
+            )
         _validate_ipc_process_group(
             group, rank=int(rank), world_size=world_size, owner="FlyQuickAllReduce"
         )
@@ -540,7 +558,7 @@ class FlyQuickAllReduce:
         build_kw = {}
         self.x_codec = None
         self.groups = None
-        self.local_rs = self.local_ag = None
+        self.local_ag = None
         if algo.hierarchical:
             if x_codec is not None and x_codec not in HIER_CODECS:
                 raise ValueError(
@@ -588,7 +606,7 @@ class FlyQuickAllReduce:
                         f"got {str(r.knobs)!r}"
                     )
         if algo.hierarchical:
-            ladder = tuple(_as_hier_rung(r, local_rs, local_ag) for r in ladder)
+            ladder = tuple(_as_hier_rung(r, local_ag) for r in ladder)
         inbox_flags, resolved_inbox = resolve_inbox_flags(
             inbox_memory, world_size, link
         )
@@ -680,11 +698,7 @@ class FlyQuickAllReduce:
                         eng_rs, eng_x, eng_ag = _hier_codecs(
                             requested_codecs, rung, len(self.groups[0])
                         )
-                        build_kw.update(
-                            local_rs=rung.local_rs,
-                            local_ag=rung.local_ag,
-                            x_codec=eng_x,
-                        )
+                        build_kw.update(local_ag=rung.local_ag, x_codec=eng_x)
                     # A persistent kernel deadlocks if it launches more workgroups
                     # than fit, and the ranks have to agree on the number: take the
                     # minimum across the group so a heterogeneous node converges.
@@ -711,7 +725,6 @@ class FlyQuickAllReduce:
                             eng_rs,
                             eng_x,
                             eng_ag,
-                            rung.local_rs,
                             rung.local_ag,
                         )
                         grid = min(grid, max(1, lds_capacity // wg_lds) * cu_count)
@@ -764,7 +777,7 @@ class FlyQuickAllReduce:
             self.rs_codec = primary.spec["rs_codec"]
             self.x_codec = primary.spec["x_codec"]
             self.ag_codec = primary.spec["ag_codec"]
-            self.local_rs, self.local_ag = first.local_rs, first.local_ag
+            self.local_ag = first.local_ag
         self.buf_bytes = primary.buf_bytes
         self.lds_bytes = primary.lds_bytes
         self.tile_bytes = primary.tile_bytes
@@ -1597,8 +1610,8 @@ class FlyQuickAllReduceRMSNorm:
         """``(rungs, grid cap per super-tile)`` at *hidden*: the policy's
         ladder for this width, or its default ladder, with the pins applied.
 
-        ST=1 is always built: it is the fallback when a payload has fewer
-        tiles than the chosen super-tile.
+        Each knob set with an ST>1 rung also gets an ST=1 engine: it is the
+        fallback when a payload has fewer tiles than the chosen super-tile.
         """
         hidden = int(hidden)
         got = self._ladders.get(hidden)
@@ -1609,7 +1622,9 @@ class FlyQuickAllReduceRMSNorm:
                 arch=self.arch,
                 hidden=hidden,
             )
-            if "handshake" in self._pins and "knobs" not in self._pins:
+            # Before the other pins: a pinned ``tuning`` then replaces the
+            # default knobs this leaves, and still has to suit the handshake.
+            if "handshake" in self._pins:
                 rungs = [_pin_handshake(r, self._pins["handshake"]) for r in rungs]
             rungs = tuple(dataclasses.replace(r, **self._pins) for r in rungs)
             named = {r.handshake for r in rungs}
@@ -1621,9 +1636,10 @@ class FlyQuickAllReduceRMSNorm:
             by_cap = {}
             for r in rungs:
                 by_cap.setdefault((r.super_tile, r.low_latency, r.knobs), r.grid_cap)
-            # The ST=1 fallback of each knob set: a tuned rung falls back to its
-            # own tuned kernel.
-            for kn in {k for _st, _ll, k in list(by_cap)}:
+            # The ST=1 fallback of each knob set that has an ST>1 rung: a tuned
+            # rung falls back to its own tuned kernel. A knob set on ST=1 rungs
+            # only never falls back, so it builds no engine of its own.
+            for kn in {k for st, _ll, k in list(by_cap) if st > 1}:
                 by_cap.setdefault(
                     (1, False, kn),
                     min(c for (_st, _ll, k), c in by_cap.items() if k == kn),
@@ -1718,14 +1734,14 @@ class FlyQuickAllReduceRMSNorm:
         the build is not padded.
         """
 
-        # An ST=1 engine without low latency is always built (see the
-        # constructor); the tile does not depend on the knobs.
+        # The tile does not depend on the super-tile, the knobs or low latency,
+        # so any engine built for this width has it.
         def _find():
             return next(
                 (
                     v[1]["hbm_tile_bytes"]
                     for k, v in self._by_cfg.items()
-                    if k[:4] == (int(hidden), 1, False, False)
+                    if k[0] == int(hidden)
                 ),
                 None,
             )
