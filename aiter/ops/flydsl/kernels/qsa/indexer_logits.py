@@ -20,19 +20,17 @@ from flydsl._mlir import ir
 from flydsl.expr import gpu, rocdl
 
 from aiter.ops.flydsl.kernels.qsa.indexer_topk import (
-    _load as _lds_load_word,
-)
-from aiter.ops.flydsl.kernels.qsa.indexer_topk import (
-    _store as _lds_store_word,
-)
-from aiter.ops.flydsl.kernels.qsa.indexer_topk import (
     _umax,
     _umin,
 )
 from aiter.ops.flydsl.kernels.qsa.sparse_prefill_common import (
+    _DROP,
     _buffer,
     _buffer_store_words,
+    _buffer_word,
     _buffer_words,
+    _lds_load,
+    _lds_store,
     _min,
     _uniform,
 )
@@ -40,12 +38,6 @@ from aiter.ops.flydsl.kernels.qsa.sparse_prefill_common import (
 HEADS, DIM, BLOCK, ITEM = 4, 128, 32, 6
 # Keys per item at most, and the LDS bytes of one key block.
 ITEM_KEYS, BLOCK_BYTES = 512, BLOCK * DIM * 2
-# Byte offset that fails every per-wave range check.
-_DROP = 0x40000000
-
-
-def _buffer_word(resource, offset):
-    return _buffer_words(resource, fx.Int32(offset), words=1)[0]
 
 
 def _load_slots(slots, start, end, tid):
@@ -58,7 +50,7 @@ def _load_slots(slots, start, end, tid):
 def _stage_slots(offsets, tid, raw):
     # Byte offsets of the keys in the compressed pool (compressed slot = raw slot / 4).
     for i, slot in enumerate(raw):
-        _lds_store_word(offsets + (tid + 256 * i) * 4, (slot >> 2) * (DIM * 2))
+        _lds_store(offsets + (tid + 256 * i) * 4, (slot >> 2) * (DIM * 2))
 
 
 def _lds(address):
@@ -68,11 +60,11 @@ def _lds(address):
     )
 
 
-def _lds_load(address):
+def _lds_load4(address):
     return fx.Vector(fx.generic_load(_lds(address), count=4))
 
 
-def _lds_store(address, value):
+def _lds_store4(address, value):
     fx.generic_store(_lds(address), fx.Vector(value))
 
 
@@ -247,11 +239,11 @@ def _kernel(
     _stage_slots(offsets, tid, raw_slots)
     gpu.barrier()
 
-    source = _lds_load_word(offsets + copy_key * 4) + copy_chunk * 16
-    upcoming = _lds_load_word(offsets + (BLOCK + copy_key) * 4)
+    source = _lds_load(offsets + copy_key * 4) + copy_chunk * 16
+    upcoming = _lds_load(offsets + (BLOCK + copy_key) * 4)
     staged0, staged1 = _buffer_words(keys, source), _buffer_words(keys, source + 16)
-    _lds_store(shared + stage0, staged0)
-    _lds_store(shared + stage1, staged1)
+    _lds_store4(shared + stage0, staged0)
+    _lds_store4(shared + stage1, staged1)
     low, high = fx.Int32(-1), fx.Int32(0)
     gpu.barrier()
     buffer = fx.Int32(0)
@@ -264,12 +256,12 @@ def _kernel(
                 keys, source + 16
             )
             # The slot of the block after next; past the item it is never used.
-            upcoming = _lds_load_word(
+            upcoming = _lds_load(
                 offsets
                 + _min(current + 2 * BLOCK - start + copy_key, ITEM_KEYS - 1) * 4
             )
         base = shared + buffer * (BLOCK * 256)
-        key = [_lds_load(base + address) for address in read]
+        key = [_lds_load4(base + address) for address in read]
         low, high = _store(
             _scores(key, query),
             output,
@@ -285,8 +277,8 @@ def _kernel(
         )
         if more:
             base = shared + (buffer ^ 1) * (BLOCK * 256)
-            _lds_store(base + stage0, staged0)
-            _lds_store(base + stage1, staged1)
+            _lds_store4(base + stage0, staged0)
+            _lds_store4(base + stage1, staged1)
         gpu.barrier()
         buffer = buffer ^ 1
     # The row's (min bits, ~max bits) fold with unsigned min; both lane halves hold the row.

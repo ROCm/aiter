@@ -24,14 +24,20 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr import gpu, rocdl
 
 from aiter.ops.flydsl.kernels.qsa.sparse_prefill_common import (
+    _DROP,
     _buffer,
     _buffer_store_words,
+    _buffer_word,
     _buffer_words,
     _lds_load,
     _lds_pointer,
     _lds_store,
     _min,
     _uniform,
+    ballot,
+    bpermute,
+    lanes_below,
+    readlane,
 )
 
 WAVES, TOPK, RATIO = 4, 512, 4
@@ -49,18 +55,6 @@ SCRATCH = 1040
 HIST = (BINS + 1) * 4
 KEYS, IDS = 0, 64 * 4
 SIGN = -(1 << 31)
-
-
-def _lds(address):
-    return _lds_pointer(address, fx.Int32)
-
-
-def _load(address):
-    return _lds_load(address)
-
-
-def _store(address, value):
-    _lds_store(address, value)
 
 
 def _load16(address):
@@ -93,17 +87,19 @@ def _kernel_bytes(wide, split):
 
 def _store_id(ids, index, value):
     if ids.wide:
-        _store(ids.base + index * 4, value)
+        _lds_store(ids.base + index * 4, value)
     else:
         _store16(ids.base + index * 2, value)
 
 
 def _load_id(ids, index):
-    return _load(ids.base + index * 4) if ids.wide else _load16(ids.base + index * 2)
+    return (
+        _lds_load(ids.base + index * 4) if ids.wide else _load16(ids.base + index * 2)
+    )
 
 
 def _add(address):
-    fx.atomic_add(_lds(address), fx.Int32(1), syncscope="wavefront")
+    fx.atomic_add(_lds_pointer(address, fx.Int32), fx.Int32(1), syncscope="wavefront")
 
 
 def _put(output, index, value):
@@ -126,29 +122,8 @@ def _intrinsic(name, dtype, *args):
     )
 
 
-def _ballot(predicate):
-    return fx.Int64(rocdl.ballot(fx.Int64.ir_type, predicate.ir_value()))
-
-
-def _below(mask):
-    low = rocdl.mbcnt_lo(
-        fx.Int32.ir_type, fx.Int32(mask).ir_value(), fx.Int32(0).ir_value()
-    )
-    return fx.Int32(
-        rocdl.mbcnt_hi(fx.Int32.ir_type, fx.Int32(mask >> 32).ir_value(), low)
-    )
-
-
 def _popcount(mask):
     return fx.Int32(_intrinsic("llvm.ctpop.i64", fx.Int64, mask))
-
-
-def _readlane(value, lane):
-    return fx.Int32(
-        rocdl.readlane(
-            fx.Int32.ir_type, fx.Int32(value).ir_value(), fx.Int32(lane).ir_value()
-        )
-    )
 
 
 def _minnum(a, b):
@@ -195,9 +170,7 @@ def _group(logits, base, group, lane):
     offset = base + group * logits.step + lane * 4
     return fx.Vector.from_elements(
         [
-            _buffer_words(logits.resource, offset + i * 256, words=1)[0].bitcast(
-                fx.Float32
-            )
+            _buffer_word(logits.resource, offset + i * 256).bitcast(fx.Float32)
             for i in range(UNROLL)
         ],
         fx.Float32,
@@ -221,15 +194,13 @@ def _digit(x, low, scale):
 
 def _clear(bins, lane):
     for i in range(0, BINS + 1, 64):
-        _store(bins + (i + lane if i < BINS else i) * 4, 0)
+        _lds_store(bins + (i + lane if i < BINS else i) * 4, 0)
 
 
 def _inclusive_scan(value, lane):
     for offset in (1, 2, 4, 8, 16, 32):
         source = ((lane - offset) & 63) * 4
-        other = fx.Int32(
-            rocdl.ds_bpermute(fx.Int32.ir_type, source.ir_value(), value.ir_value())
-        )
+        other = bpermute(source, value)
         value = (lane >= offset).select(value + other, value)
     return value
 
@@ -237,7 +208,7 @@ def _inclusive_scan(value, lane):
 def _threshold(bins, need, lane):
     """(bin, count above it, its size) for the bin holding the need-th largest element."""
     return _threshold_owned(
-        [_load(bins + (lane * (BINS // 64) + i) * 4) for i in range(BINS // 64)],
+        [_lds_load(bins + (lane * (BINS // 64) + i) * 4) for i in range(BINS // 64)],
         need,
         lane,
     )
@@ -245,7 +216,7 @@ def _threshold(bins, need, lane):
 
 def _threshold_owned(owned, need, lane):
     inclusive = _inclusive_scan(owned[0] + owned[1] + owned[2] + owned[3], lane)
-    higher = _readlane(inclusive, 63) - inclusive
+    higher = readlane(inclusive, 63) - inclusive
     found, found_above, found_size = fx.Int32(-1), fx.Int32(0), fx.Int32(0)
     for i in reversed(range(BINS // 64)):
         hit = (higher < need) & (higher + owned[i] >= need)
@@ -254,12 +225,12 @@ def _threshold_owned(owned, need, lane):
         found_size = hit.select(owned[i], found_size)
         higher = higher + owned[i]
     source = fx.Int32(
-        _intrinsic("llvm.cttz.i64", fx.Int64, _ballot(found >= 0), fx.Boolean(False))
+        _intrinsic("llvm.cttz.i64", fx.Int64, ballot(found >= 0), fx.Boolean(False))
     )
     return (
-        _readlane(found, source),
-        _readlane(found_above, source),
-        _readlane(found_size, source),
+        readlane(found, source),
+        readlane(found_above, source),
+        readlane(found_size, source),
     )
 
 
@@ -273,32 +244,51 @@ def _minmax_group(value, group, lane, count, low, high, nan):
 
 
 @flyc.jit
-def _sweep_minmax(logits, base, count, lane, first, last):
-    low, high, nan = fx.Float32(float("inf")), fx.Float32(float("-inf")), fx.Int32(0)
+def _sweep(logits, base, count, lane, first, last, update, args, state):
+    """Prefetch the next slot group before applying a phase's loop-carried update."""
+    state = tuple(state)
     following = _group(logits, base, _min(first, last - 1), lane)
     for index in range(first, last, fx.Int32(1)):
         group = fx.Int32(index)
         value = following
         if group + 1 < last:
             following = _group(logits, base, group + 1, lane)
-        low, high, nan = _minmax_group(value, group, lane, count, low, high, nan)
-    return low, high, nan
+        state = tuple(update(value, group, lane, count, *args, *state))
+    return state
+
+
+def _sweep_minmax(logits, base, count, lane, first, last):
+    return _sweep(
+        logits,
+        base,
+        count,
+        lane,
+        first,
+        last,
+        _minmax_group,
+        (),
+        (fx.Float32(float("inf")), fx.Float32(float("-inf")), fx.Int32(0)),
+    )
 
 
 def _hist_group(value, group, lane, count, bins, low, scale):
     for _, x, live in _slots(value, group, lane, count):
         _add(bins + live.select(_digit(x, low, scale), fx.Int32(BINS)) * 4)
+    return ()
 
 
-@flyc.jit
 def _sweep_hist(logits, base, count, lane, bins, low, scale, first, last):
-    following = _group(logits, base, _min(first, last - 1), lane)
-    for index in range(first, last, fx.Int32(1)):
-        group = fx.Int32(index)
-        value = following
-        if group + 1 < last:
-            following = _group(logits, base, group + 1, lane)
-        _hist_group(value, group, lane, count, bins, low, scale)
+    return _sweep(
+        logits,
+        base,
+        count,
+        lane,
+        first,
+        last,
+        _hist_group,
+        (bins, low, scale),
+        (),
+    )
 
 
 def _gather_group(
@@ -307,7 +297,7 @@ def _gather_group(
     for j, x, live in _slots(value, group, lane, count):
         digit = live.select(_digit(x, low, scale), fx.Int32(-1))
         over, inside = digit > bin, digit == bin
-        over_mask, inside_mask = _ballot(over), _ballot(inside)
+        over_mask, inside_mask = ballot(over), ballot(inside)
         _keep(over, chosen, kept, over_mask, j)
         _collect(inside, bins, gathered, inside_mask, x, j)
         kept = kept + _popcount(over_mask)
@@ -318,26 +308,25 @@ def _gather_group(
 @flyc.jit
 def _keep(condition, chosen, base, mask, j):
     if condition:
-        _store_id(chosen, base + _below(mask), j)
+        _store_id(chosen, base + lanes_below(mask), j)
 
 
 @flyc.jit
 def _collect(condition, bins, base, mask, x, j):
     if condition:
-        slot = base + _below(mask)
-        _store(bins + KEYS + slot * 4, _order_key(x))
-        _store(bins + IDS + slot * 4, j)
+        slot = base + lanes_below(mask)
+        _lds_store(bins + KEYS + slot * 4, _order_key(x))
+        _lds_store(bins + IDS + slot * 4, j)
 
 
 @flyc.jit
 def _keep_tie(condition, chosen, tied_base, ties, mask, need, j):
     if condition:
-        rank = ties + _below(mask)
+        rank = ties + lanes_below(mask)
         if rank < need:
             _store_id(chosen, tied_base + rank, j)
 
 
-@flyc.jit
 def _sweep_gather(
     logits,
     base,
@@ -353,38 +342,39 @@ def _sweep_gather(
     kept,
     gathered,
 ):
-    following = _group(logits, base, _min(first, last - 1), lane)
-    for index in range(first, last, fx.Int32(1)):
-        group = fx.Int32(index)
-        value = following
-        if group + 1 < last:
-            following = _group(logits, base, group + 1, lane)
-        kept, gathered = _gather_group(
-            value, group, lane, count, bins, chosen, low, scale, bin, kept, gathered
-        )
-    return kept, gathered
+    return _sweep(
+        logits,
+        base,
+        count,
+        lane,
+        first,
+        last,
+        _gather_group,
+        (bins, chosen, low, scale, bin),
+        (kept, gathered),
+    )
 
 
 @flyc.jit
 def _rank(bins, chosen, lane, size, above):
     # Candidates are in ascending id order: rank by key, ties by lower id.
-    key = _load(bins + KEYS + lane * 4)
+    key = _lds_load(bins + KEYS + lane * 4)
     rank = fx.Int32(0)
     for index in range(fx.Int32(0), size, fx.Int32(1)):
         m = fx.Int32(index)
-        other = _load(bins + KEYS + m * 4)
+        other = _lds_load(bins + KEYS + m * 4)
         rank = rank + (_ugt(other, key) | ((other == key) & (m < lane))).select(
             fx.Int32(1), fx.Int32(0)
         )
     rank = (lane < size).select(rank, fx.Int32(CANDIDATES))
     picked = rank < TOPK - above
-    _keep_id(picked, chosen, above, _ballot(picked), bins + IDS + lane * 4)
+    _keep_id(picked, chosen, above, ballot(picked), bins + IDS + lane * 4)
 
 
 @flyc.jit
 def _keep_id(condition, chosen, base, mask, source):
     if condition:
-        _store_id(chosen, base + _below(mask), _load(source))
+        _store_id(chosen, base + lanes_below(mask), _lds_load(source))
 
 
 def _keys_group(value, group, lane, count, high_key, low_key):
@@ -395,17 +385,18 @@ def _keys_group(value, group, lane, count, high_key, low_key):
     return high_key, low_key
 
 
-@flyc.jit
 def _sweep_keys(logits, base, count, lane, first, last):
-    high_key, low_key = fx.Int32(0), fx.Int32(-1)
-    following = _group(logits, base, _min(first, last - 1), lane)
-    for index in range(first, last, fx.Int32(1)):
-        group = fx.Int32(index)
-        value = following
-        if group + 1 < last:
-            following = _group(logits, base, group + 1, lane)
-        high_key, low_key = _keys_group(value, group, lane, count, high_key, low_key)
-    return high_key, low_key
+    return _sweep(
+        logits,
+        base,
+        count,
+        lane,
+        first,
+        last,
+        _keys_group,
+        (),
+        (fx.Int32(0), fx.Int32(-1)),
+    )
 
 
 def _radix_group(value, group, lane, count, bins, prefix, prefix_mask, shift, width):
@@ -417,19 +408,23 @@ def _radix_group(value, group, lane, count, bins, prefix, prefix_mask, shift, wi
             + hit.select((key >> shift) & ((fx.Int32(1) << width) - 1), fx.Int32(BINS))
             * 4
         )
+    return ()
 
 
-@flyc.jit
 def _sweep_radix(
     logits, base, count, lane, bins, prefix, prefix_mask, shift, width, first, last
 ):
-    following = _group(logits, base, _min(first, last - 1), lane)
-    for index in range(first, last, fx.Int32(1)):
-        group = fx.Int32(index)
-        value = following
-        if group + 1 < last:
-            following = _group(logits, base, group + 1, lane)
-        _radix_group(value, group, lane, count, bins, prefix, prefix_mask, shift, width)
+    return _sweep(
+        logits,
+        base,
+        count,
+        lane,
+        first,
+        last,
+        _radix_group,
+        (bins, prefix, prefix_mask, shift, width),
+        (),
+    )
 
 
 def _select_group(
@@ -442,7 +437,7 @@ def _select_group(
             _uge(key & prefix_mask, prefix), _ugt(key, prefix)
         )
         tie = (whole == 0) & live & (key == prefix)
-        over_mask, tie_mask = _ballot(over), _ballot(tie)
+        over_mask, tie_mask = ballot(over), ballot(tie)
         _keep(over, chosen, kept, over_mask, j)
         _keep_tie(tie, chosen, tied_base, ties, tie_mask, need, j)
         kept = kept + _popcount(over_mask)
@@ -450,7 +445,6 @@ def _select_group(
     return kept, ties
 
 
-@flyc.jit
 def _sweep_select(
     logits,
     base,
@@ -466,25 +460,17 @@ def _sweep_select(
     kept,
     ties,
 ):
-    following = _group(logits, base, _min(first, last - 1), lane)
-    for index in range(first, last, fx.Int32(1)):
-        group = fx.Int32(index)
-        value = following
-        if group + 1 < last:
-            following = _group(logits, base, group + 1, lane)
-        kept, ties = _select_group(
-            value,
-            group,
-            lane,
-            count,
-            chosen,
-            prefix,
-            prefix_mask,
-            whole,
-            need,
-            kept,
-            ties,
-        )
+    return _sweep(
+        logits,
+        base,
+        count,
+        lane,
+        first,
+        last,
+        _select_group,
+        (chosen, prefix, prefix_mask, whole, need),
+        (kept, ties),
+    )
 
 
 def _key_range(high_key, low_key):
@@ -547,10 +533,10 @@ def _span(row, count):
 def _exchange(row, values):
     """Per-wave values of every wave of the row (after one CTA barrier)."""
     for slot, value in enumerate(values):
-        _store(row.red + row.wave * 16 + slot * 4, value)
+        _lds_store(row.red + row.wave * 16 + slot * 4, value)
     _cta_sync()
     result = [
-        [_load(row.red + w * 16 + slot * 4) for w in range(row.waves)]
+        [_lds_load(row.red + w * 16 + slot * 4) for w in range(row.waves)]
         for slot in range(len(values))
     ]
     _cta_sync()
@@ -575,7 +561,7 @@ def _bases(row, above, inside):
 def _row_minmax(row, low, high, nan):
     """Row (min, max, any NaN) from this wave's partial sweep."""
     low, high = _reduce(low, _minnum), _reduce(high, _maxnum)
-    nan = (_ballot(nan != 0) != 0).select(fx.Int32(1), fx.Int32(0))
+    nan = (ballot(nan != 0) != 0).select(fx.Int32(1), fx.Int32(0))
     if row.waves == 1:
         return low, high, nan
     lows, highs, nans = _exchange(
@@ -612,7 +598,7 @@ def _row_threshold(row, need):
     for i in range(BINS // 64):
         total = fx.Int32(0)
         for w in range(row.waves):
-            total = total + _load(
+            total = total + _lds_load(
                 row.hist_base + w * HIST + (row.lane * (BINS // 64) + i) * 4
             )
         owned.append(total)
@@ -624,8 +610,10 @@ def _split(row, bin):
     above = fx.Int32(0)
     for i in range(BINS // 64):
         index = row.lane * (BINS // 64) + i
-        above = above + (index > bin).select(_load(row.hist + index * 4), fx.Int32(0))
-    return _reduce(above, lambda a, b: a + b), _load(row.hist + bin * 4)
+        above = above + (index > bin).select(
+            _lds_load(row.hist + index * 4), fx.Int32(0)
+        )
+    return _reduce(above, lambda a, b: a + b), _lds_load(row.hist + bin * 4)
 
 
 def _gather_bases(row, bin):
@@ -1027,18 +1015,12 @@ MAX_PARTS = 32
 G_WAVE = TOPK * 4 + 2 * CANDIDATES * 4
 G_RED = DECODE_WAVES * G_WAVE
 G_WORDS = G_RED + DECODE_WAVES * 16
-# Byte offset that fails every buffer range check.
-_DROP = 0x40000000
 
 
 def _cta_sync():
     fx.memory_fence(syncscope="workgroup")
     gpu.barrier()
     fx.memory_fence(syncscope="workgroup")
-
-
-def _word(resource, offset):
-    return _buffer_words(resource, fx.Int32(offset), words=1)[0]
 
 
 def _row_view(TENSOR, row, size):
@@ -1098,7 +1080,7 @@ def _long_row(LENGTHS, STATS, stride, row, lane):
 def _suffix_counts(owned, lane):
     """Keys with digit >= b for the bins b = 4 * lane + i, from their counts."""
     inclusive = _inclusive_scan(owned[0] + owned[1] + owned[2] + owned[3], lane)
-    running = _readlane(inclusive, 63) - inclusive
+    running = readlane(inclusive, 63) - inclusive
     suffix = []
     for value in reversed(owned):
         running = running + value
@@ -1112,7 +1094,7 @@ def _cta_counts(shared, lane):
     for i in range(BINS // 64):
         total = fx.Int32(0)
         for w in range(DECODE_WAVES):
-            total = total + _load(shared + w * HIST + (lane * (BINS // 64) + i) * 4)
+            total = total + _lds_load(shared + w * HIST + (lane * (BINS // 64) + i) * 4)
         owned.append(total)
     return owned
 
@@ -1135,10 +1117,10 @@ def _suffix_threshold(suffix, need, lane):
     for value in suffix:
         hits = hits + (value >= need).select(fx.Int32(1), fx.Int32(0))
     bin = _uniform(_reduce(hits, _sum) - 1)
-    at = _readlane(_pick(suffix, bin & 3), bin >> 2)
+    at = readlane(_pick(suffix, bin & 3), bin >> 2)
     after = bin + 1
     beyond = (after < BINS).select(
-        _readlane(_pick(suffix, after & 3), _min(after, fx.Int32(BINS - 1)) >> 2),
+        readlane(_pick(suffix, after & 3), _min(after, fx.Int32(BINS - 1)) >> 2),
         fx.Int32(0),
     )
     return bin, beyond, at - beyond
@@ -1173,8 +1155,8 @@ def _part_bases(SUFFIX, row, parts, part, bin, lane):
     source = _row_view(SUFFIX, row, parts * BINS)
     offset = (lane * BINS + bin) * 4
     mine = lane < part
-    at = _word(source, mine.select(offset, fx.Int32(_DROP)))
-    beyond = _word(
+    at = _buffer_word(source, mine.select(offset, fx.Int32(_DROP)))
+    beyond = _buffer_word(
         source, (mine & (bin + 1 < BINS)).select(offset + 4, fx.Int32(_DROP))
     )
     return _reduce(beyond, _sum), _reduce(at - beyond, _sum)
@@ -1285,12 +1267,12 @@ def _part_gather(
         )
         kept_before, cand_before = _part_bases(SUFFIX, row, parts, part, found, lane)
         if lane == 0:
-            _store(words, found)
-            _store(words + 4, found_size)
-            _store(words + 8, kept_before)
-            _store(words + 12, cand_before)
+            _lds_store(words, found)
+            _lds_store(words + 4, found_size)
+            _lds_store(words + 8, kept_before)
+            _lds_store(words + 12, cand_before)
     _cta_sync()
-    bin, size = _load(words), _load(words + 4)
+    bin, size = _lds_load(words), _lds_load(words + 4)
     if size <= CANDIDATES:
         logits = SimpleNamespace(
             resource=_buffer(LOGITS, fx.Int32(0x7FFFFFF0)),
@@ -1318,16 +1300,20 @@ def _part_gather(
             SimpleNamespace(red=shared + G_RED, wave=wave, waves=DECODE_WAVES),
             [kept, gathered],
         )
-        kept_base = _load(words + 8) + _below_wave(keeps, wave)
-        cand_base = _load(words + 12) + _below_wave(gathers, wave)
+        kept_base = _lds_load(words + 8) + _below_wave(keeps, wave)
+        cand_base = _lds_load(words + 12) + _below_wave(gathers, wave)
         kept_out = _row_view(KEPT, row, TOPK)
         for index in range(lane, kept, fx.Int32(64)):
             i = fx.Int32(index)
-            _put(kept_out, kept_base + i, _load(own + i * 4))
+            _put(kept_out, kept_base + i, _lds_load(own + i * 4))
         if lane < gathered:
             cand_out = _row_view(CAND, row, 2 * CANDIDATES)
-            _put(cand_out, cand_base + lane, _load(cand + KEYS + lane * 4))
-            _put(cand_out, CANDIDATES + cand_base + lane, _load(cand + IDS + lane * 4))
+            _put(cand_out, cand_base + lane, _lds_load(cand + KEYS + lane * 4))
+            _put(
+                cand_out,
+                CANDIDATES + cand_base + lane,
+                _lds_load(cand + IDS + lane * 4),
+            )
 
 
 @flyc.kernel(
@@ -1389,20 +1375,22 @@ def _select_long(logits, base, count, row, low, high, nan, long, index):
                 row.lane,
             )
             if row.lane == 0:
-                _store(row.red, found_above)
-                _store(row.red + 4, found_size)
+                _lds_store(row.red, found_above)
+                _lds_store(row.red + 4, found_size)
         _cta_sync()
-        above, size = _load(row.red), _load(row.red + 4)
+        above, size = _lds_load(row.red), _lds_load(row.red + 4)
         if size <= CANDIDATES:
             kept = _row_view(long.KEPT, index, TOPK)
             for i in range(row.thread, above, fx.Int32(row.threads)):
-                _store_id(row.chosen, fx.Int32(i), _word(kept, fx.Int32(i) * 4))
+                _store_id(row.chosen, fx.Int32(i), _buffer_word(kept, fx.Int32(i) * 4))
             if row.thread < size:
                 cand = _row_view(long.CAND, index, 2 * CANDIDATES)
-                _store(row.cand + KEYS + row.thread * 4, _word(cand, row.thread * 4))
-                _store(
+                _lds_store(
+                    row.cand + KEYS + row.thread * 4, _buffer_word(cand, row.thread * 4)
+                )
+                _lds_store(
                     row.cand + IDS + row.thread * 4,
-                    _word(cand, (CANDIDATES + row.thread) * 4),
+                    _buffer_word(cand, (CANDIDATES + row.thread) * 4),
                 )
             _cta_sync()
             _rank_row(row, size, above)

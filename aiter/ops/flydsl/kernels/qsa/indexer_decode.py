@@ -22,77 +22,54 @@ stats slots with unsigned atomic min.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir import ir
-from flydsl.expr import rocdl
 
 from aiter.ops.flydsl.kernels.qsa.indexer_logits import (
-    _buffer_word,
     _fold,
-    _lds_load,
-    _lds_store,
+    _lds_load4,
+    _lds_store4,
+    _relu,
+    _step,
 )
 from aiter.ops.flydsl.kernels.qsa.indexer_topk import (
     STAT_SLOTS,
-    _readlane,
     _reduce,
     _sync,
     _umax,
     _umin,
 )
 from aiter.ops.flydsl.kernels.qsa.sparse_prefill_common import (
+    _DROP,
     _buffer,
     _buffer_store_words,
+    _buffer_word,
     _buffer_words,
+    _mfma,
     _uniform,
+    readlane,
 )
 
 HEADS, DIM, PAGE, WAVES = 4, 128, 16, 4
 PAGE_BYTES = PAGE * DIM * 2
 # CTAs per graph launch before splitting a row further stops paying (8 per CU on 80 CUs).
 CTAS_PER_CU = 8
-# Byte offset that fails every buffer range check.
-_DROP = 0x40000000
 
 
 def _page(keys, page, lane, valid):
-    # An invalid (past-the-chunk) prefetch is range-dropped instead of reading a stray page.
+    # Past-the-chunk prefetches use the masked offset; their values are never consumed.
     offset = valid.select(page * PAGE_BYTES + 16 * lane, fx.Int32(_DROP))
     return [_buffer_words(keys, offset + 1024 * m) for m in range(4)]
 
 
 def _stage(region, write, words):
     for address, value in zip(write, words):
-        _lds_store(region + address, value)
-
-
-def _step(words, s):
-    chunk = words[s // 2]
-    pair = (chunk[2], chunk[3]) if s & 1 else (chunk[0], chunk[1])
-    return fx.Vector.from_elements(list(pair), fx.Int32).bitcast(fx.Int16)
+        _lds_store4(region + address, value)
 
 
 def _logit(query, key, scale):
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
     for s in range(8):
-        # Preserve the packed SSA fragment ABI used by the pipelined scorer.
-        acc = fx.Vector(
-            rocdl.mfma_f32_16x16x16bf16_1k(
-                ir.VectorType.get([4], fx.Float32.ir_type),
-                [
-                    _step(query, s).ir_value(),
-                    _step(key, s).ir_value(),
-                    acc.ir_value(),
-                    0,
-                    0,
-                    0,
-                ],
-            )
-        )
-    # Signed-integer max on the FP32 bits: -0 and negatives become +0.
-    bits, zero = acc.bitcast(fx.Int32), fx.Int32(0)
-    relu = fx.Vector.from_elements(
-        [(bits[i] > zero).select(bits[i], zero) for i in range(4)], fx.Int32
-    ).bitcast(fx.Float32)
+        acc = _mfma(_step(query[s // 2], s), _step(key[s // 2], s), acc)
+    relu = _relu(acc)
     return (((relu[0] + relu[1]) + relu[2]) + relu[3]) * scale
 
 
@@ -173,19 +150,19 @@ def _kernel(
             ids = _buffer_word(table, (begin + lane * step) * 4)
             count = (pages - begin + step - 1) // step
             count = (count < 64).select(count, fx.Int32(64))
-            w0, w1, w2, w3 = _page(keys, _readlane(ids, 0), lane, count > 0)
+            w0, w1, w2, w3 = _page(keys, readlane(ids, 0), lane, count > 0)
             for iteration in range(count):
                 k = fx.Int32(iteration)
                 index = begin + k * step
                 # Page k + 1 is in flight while page k is transposed and scored.
                 n0, n1, n2, n3 = _page(
-                    keys, _readlane(ids, (k + 1) & 63), lane, k + 1 < count
+                    keys, readlane(ids, (k + 1) & 63), lane, k + 1 < count
                 )
                 _sync()
                 _stage(region, write, (w0, w1, w2, w3))
                 _sync()
                 value = _logit(
-                    query, [_lds_load(region + address) for address in read], scale
+                    query, [_lds_load4(region + address) for address in read], scale
                 )
                 live = index * PAGE + column < length
                 value = live.select(value, fx.Float32(float("-inf")))
