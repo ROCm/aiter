@@ -99,9 +99,10 @@ class Mxfp6MoeConfig:
 
 
 def pick_bm(rows_per_expert: float) -> int:
-    """Rows of the routing tile: 256-row tiles waste most of the work when experts get
-    ~100 rows (many experts / few tokens)."""
-    return 128 if rows_per_expert <= 160 else 256
+    """Rows of the routing tile: 128 while an expert's rows fit one 128-row tile (256-row
+    tiles would waste most of their work), else 256, which takes the rows of 129 to 256
+    in one tile instead of two."""
+    return 128 if rows_per_expert <= 128 else 256
 
 
 def stage_bn(N: int, a_fmt: str) -> int:

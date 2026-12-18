@@ -1083,6 +1083,10 @@ def test_contract(hidden, inter, experts, topk, tokens, afmt):
             got[f"config names of the {name} read back"] = (
                 policy.row_config(policy.row_results(config)) == config
             )
+        # 129 to 256 rows per expert take one 256-row tile instead of two 128-row ones
+        got["routing tile: 128 up to 128 rows per expert, then 256"] = [
+            policy.pick_bm(r) for r in (1, 128, 128.5, 129, 160, 4096)
+        ] == [128, 128, 256, 256, 256, 256]
         # the names are made with the config: torch.compile traces row_results, and
         # torch 2.13's Dynamo cannot format a traced config's symbolic ints
         names = policy.row_results(heuristic)
