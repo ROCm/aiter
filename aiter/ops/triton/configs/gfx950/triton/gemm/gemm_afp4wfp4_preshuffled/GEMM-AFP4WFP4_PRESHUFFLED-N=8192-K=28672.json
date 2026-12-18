@@ -11,7 +11,7 @@
     "cache_modifier": ".cg",
     "NUM_KSPLIT": 7
   },
-  "M_LEQ_31": {
+  "M_LEQ_16": {
     "BLOCK_SIZE_M": 16,
     "BLOCK_SIZE_N": 64,
     "BLOCK_SIZE_K": 512,
@@ -23,14 +23,26 @@
     "cache_modifier": ".cg",
     "NUM_KSPLIT": 4
   },
+  "M_LEQ_31": {
+    "BLOCK_SIZE_M": 16,
+    "BLOCK_SIZE_N": 32,
+    "BLOCK_SIZE_K": 1024,
+    "GROUP_SIZE_M": 8,
+    "num_warps": 2,
+    "num_stages": 2,
+    "waves_per_eu": 2,
+    "matrix_instr_nonkdim": 16,
+    "cache_modifier": ".cg",
+    "NUM_KSPLIT": 1
+  },
   "M_LEQ_32": {
-    "BLOCK_SIZE_M": 64,
+    "BLOCK_SIZE_M": 32,
     "BLOCK_SIZE_N": 64,
     "BLOCK_SIZE_K": 512,
     "GROUP_SIZE_M": 1,
     "num_warps": 4,
     "num_stages": 2,
-    "waves_per_eu": 6,
+    "waves_per_eu": 4,
     "matrix_instr_nonkdim": 16,
     "cache_modifier": ".cg",
     "NUM_KSPLIT": 4
@@ -42,7 +54,7 @@
     "GROUP_SIZE_M": 1,
     "num_warps": 4,
     "num_stages": 2,
-    "waves_per_eu": 6,
+    "waves_per_eu": 2,
     "matrix_instr_nonkdim": 16,
     "cache_modifier": ".cg",
     "NUM_KSPLIT": 4
