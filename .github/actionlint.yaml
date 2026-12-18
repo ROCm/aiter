@@ -5,6 +5,7 @@ self-hosted-runner:
     - aiter-di-ci-spur-login
     - aiter-di-ci-spur-login-vllm
     - aiter-gfx1100
+    - linux-gfx1151-gpu-rocm
     - build-only-aiter
     - windows-gfx1201-gpu-rocm
     - linux-aiter-build-mi250
