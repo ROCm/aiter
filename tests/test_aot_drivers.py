@@ -165,10 +165,11 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
         # V4.1-Flash EP4 / EP2 / EP8 (4 MTPRs x 2 quants each), their DSpark
         # draft layers (3 MTPRs x 2 quants each), Kimi-K2.6 (3 MTPRs, a8w4) and
         # V4.1-Flash EP4 R=64 / EP2 R=32 (3 prefill MTPRs x 2 quants each),
-        # M3.1 EP4 (2 x 2), DeepSeek-R1 / V3 (3 MTPRs x 2 quants) and Muse Spark
-        # EP8 / EP4 (6 MTPRs each, a4w4); one job serves every rank.
+        # M3.1 EP4 (2 x 2), DeepSeek-R1 / V3 (3 MTPRs x 2 quants), Muse Spark
+        # EP8 / EP4 (6 MTPRs each, a4w4) and D=4608 EP8 / EP4 (3 MTPRs x 2 quants each);
+        # one job serves every rank.
         self.assertEqual(
-            len(jobs), 18 + 6 + 3 * 8 + 3 * 6 + 3 + 2 * 6 + 4 + 3 * 2 + 2 * 6
+            len(jobs), 18 + 6 + 3 * 8 + 3 * 6 + 3 + 2 * 6 + 4 + 3 * 2 + 2 * 6 + 2 * 6
         )
         self.assertEqual(
             sorted((job["quant"], job["mtpr"]) for job in ep4),
@@ -319,6 +320,48 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
                     model_dim=7168,
                     inter_dim=2048,
                     experts=256,
+                    topk=8,
+                    quant=job["quant"],
+                    swiglu_limit=job["swiglu_limit"],
+                    act=job["act"],
+                )
+            )
+
+    def test_h4608_profiles(self):
+        from aiter.aot.flydsl import mega_moe
+        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+            fused_layout_supported,
+        )
+
+        jobs = [job for job in mega_moe.production_jobs() if job["model_dim"] == 4608]
+        self.assertEqual(
+            sorted((job["world_size"], job["quant"], job["mtpr"]) for job in jobs),
+            sorted(
+                (w, q, m)
+                for w in (4, 8)
+                for q in ("a8w4", "a4w4")
+                for m in (8192, 16384, 32768)
+            ),
+        )
+        for job in jobs:
+            self.assertEqual(
+                (
+                    job["experts_per_rank"],
+                    job["inter_dim"],
+                    job["topk"],
+                    job["act"],
+                    job["swiglu_limit"],
+                    job["combine_wire"],
+                ),
+                (384 // job["world_size"], 2304, 8, "situv2", 0.0, "auto"),
+            )
+            self.assertTrue(
+                fused_layout_supported(
+                    arch="gfx950",
+                    world_size=job["world_size"],
+                    model_dim=4608,
+                    inter_dim=2304,
+                    experts=384,
                     topk=8,
                     quant=job["quant"],
                     swiglu_limit=job["swiglu_limit"],
