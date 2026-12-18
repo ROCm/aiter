@@ -40,8 +40,8 @@ import torch
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
-from . import mxfp6_moe_quant as q
-from .mxfp6_moe_kernels import (
+from . import quant as q
+from .kernels import (
     MAX_EXPERTS,
     MAX_GATHER_TOPK,
     flydsl_mxfp6_moe_combine,
@@ -50,7 +50,7 @@ from .mxfp6_moe_kernels import (
     flydsl_mxfp6_moe_stage1,
     flydsl_mxfp6_moe_stage2,
 )
-from .mxfp6_moe_policy import (
+from .policy import (
     Mxfp6MoeConfig,
     check_config,
     default_config,
@@ -252,7 +252,7 @@ def prepare_mxfp6_moe_packed_weights(
     Args:
         w1: uint8 [E, 2I, H * 3 / 4], gate rows first: the 6-bit codes of a row, four
             to three bytes, element j of the four at bits [6j, 6j + 6) of the 24
-            (little-endian; mxfp6_moe_quant.pack6, and how amd-quark packs fp6_e2m3 /
+            (little-endian; mxfp6_moe.quant.pack6, and how amd-quark packs fp6_e2m3 /
             fp6_e3m2).
         w1_scale: uint8 [E, 2I, H / 32]: the E8M0 scale (biased 127) of each 32
             elements of a row.
@@ -400,7 +400,7 @@ def flydsl_mxfp6_moe(
         topk_ids: contiguous int32 or int64 [T, topk] expert ids, topk 1 to 32
             (MAX_GATHER_TOPK); a slot of an id outside [0, E), such as -1, adds
             nothing to its token.
-        config: the kernels to run (mxfp6_moe_policy); None = the heuristic's
+        config: the kernels to run (mxfp6_moe.policy); None = the heuristic's
             (default_config).
 
     Returns:
@@ -414,7 +414,7 @@ def flydsl_mxfp6_moe(
             contiguous; an output of 4 GiB or more; a layer of more than 1024 experts
             (MAX_EXPERTS); a config whose stages do not run on its routing tiles, or
             that the kernels cannot run with the layer's activations
-            (mxfp6_moe_policy.check_config); from the stage wrappers
+            (mxfp6_moe.policy.check_config); from the stage wrappers
             (flydsl_mxfp6_moe_stage1), a config that does not fit the prepared
             weights, token / routed rows of 4 GiB - 4 KiB or more, or more than
             65,535 routing tiles.
@@ -538,7 +538,7 @@ def flydsl_mxfp6_moe_(
 ) -> torch.Tensor:
     """flydsl_mxfp6_moe as the aiter custom op torch.compile records: the layer as
     its four tensors and formats, the config as the four cells that name it
-    (mxfp6_moe_policy.row_results; route_m 0 = None)."""
+    (mxfp6_moe.policy.row_results; route_m 0 = None)."""
     config = None
     if route_m:
         config = row_config(

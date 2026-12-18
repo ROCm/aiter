@@ -18,12 +18,12 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 
-from .kernels import mxfp6_moe_aux as _aux
-from .kernels import mxfp6_moe_gemm as _gemm
-from .kernels.moe_gather_reduce import MAX_GATHER_TOPK, build_moe_gather_reduce_module
-from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
-from .mxfp6_moe_policy import H_LAYOUTS, Mxfp6StageConfig, route_tiles
-from .mxfp6_moe_quant import FORMATS, kq
+from ..kernels.moe_gather_reduce import MAX_GATHER_TOPK, build_moe_gather_reduce_module
+from ..kernels.mxfp6_moe import gemm as _gemm
+from ..kernels.mxfp6_moe import quant_route as _aux
+from ..kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+from .policy import H_LAYOUTS, Mxfp6StageConfig, route_tiles
+from .quant import FORMATS, kq
 
 # entries (tokens x top-k) above which the router runs multi-block (histogram / scan /
 # scatter): one block has the fewest launches, multi-block is ~5x faster at 128k
@@ -112,7 +112,7 @@ def _get_compiled_gemm(
 
 def flydsl_mxfp6_moe_quant_rows(x: torch.Tensor, fmt: str):
     """x [R, K] bf16 -> ("A" rows [R, K * bits / 8] uint8 in MFMA K order, scales
-    [R, KQ, 4] int32), MX `fmt` with numerics = mxfp6_moe_quant.quant_mx."""
+    [R, KQ, 4] int32), MX `fmt` with numerics = mxfp6_moe.quant.quant_mx."""
     R, K = x.shape
     if x.dtype != torch.bfloat16 or not x.is_contiguous() or K % 128:
         raise ValueError(
@@ -292,7 +292,7 @@ def _launch_gemm(
         )
     bits = FORMATS[a_fmt][3]
     # weights are prepared N-block-major in slabs of bns columns
-    # (mxfp6_moe_policy.stage_bn); the tile must cover whole slabs, else it reads the
+    # (mxfp6_moe.policy.stage_bn); the tile must cover whole slabs, else it reads the
     # wrong fragments
     bns = 16 * b_frags.shape[3] if b_frags.dim() == 5 else 0
     if (
@@ -400,7 +400,7 @@ def flydsl_mxfp6_moe_stage1(
     texp: the router's ([m_tiles * route_m], [m_tiles + 1], flydsl_mxfp6_moe_route).
     w1_frags [E][2I/BN][H/128][BN/16][1536] uint8 and w1_scales [E][2I/16][KQ][64]
     int32: prepared weights, gate / up fragments interleaved
-    (mxfp6_moe_quant.preshuffle_b). h_rows: [>= m_tiles * route_m rows][I * bits / 8]
+    (mxfp6_moe.quant.preshuffle_b). h_rows: [>= m_tiles * route_m rows][I * bits / 8]
     uint8, h_scales: [same rows][KQ(I)][4] int32; every tile of the grid is written
     whole.
 

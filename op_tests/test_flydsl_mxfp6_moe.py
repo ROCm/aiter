@@ -74,13 +74,13 @@ from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl import (
     Mxfp6MoeWeights,
     flydsl_mxfp6_moe,
-    mxfp6_moe,
     prepare_mxfp6_moe_packed_weights,
     prepare_mxfp6_moe_weights,
 )
-from aiter.ops.flydsl import mxfp6_moe_kernels as mk
-from aiter.ops.flydsl import mxfp6_moe_policy as policy
-from aiter.ops.flydsl import mxfp6_moe_quant as q
+from aiter.ops.flydsl.mxfp6_moe import kernels as mk
+from aiter.ops.flydsl.mxfp6_moe import op as mxfp6_moe
+from aiter.ops.flydsl.mxfp6_moe import policy
+from aiter.ops.flydsl.mxfp6_moe import quant as q
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 SUPPORTED_GFX = list(mxfp6_moe.SUPPORTED_GFX)
@@ -134,7 +134,7 @@ MX_GRIDS = {"e2m3": (7.5, 3, 0), "e3m2": (28.0, 2, -2), "e4m3": (448.0, 3, -6)}
 
 def ref_quant_dequant(x, fmt):
     """OCP MX: E8M0 scale 2^ceil(log2(amax / max)) per 32, round-half-even onto the
-    fmt grid, clamp. Apart from mxfp6_moe_quant: test_quant_rows checks its
+    fmt grid, clamp. Apart from mxfp6_moe.quant: test_quant_rows checks its
     quant_mx / dequant_mx against this bit for bit."""
     top, mbits, emin = MX_GRIDS[fmt]
     b = x.float().reshape(*x.shape[:-1], x.shape[-1] // 32, 32)
@@ -153,7 +153,7 @@ def _qd(x, fmt):
 
 
 def _dequant_mx(codes, sexp, fmt):
-    """Inverse of mxfp6_moe_quant.quant_mx: codes [..., K] and E8M0 scale exponents
+    """Inverse of mxfp6_moe.quant.quant_mx: codes [..., K] and E8M0 scale exponents
     [..., K/32] -> fp32."""
     _, mbits, bias, nbits = q.FORMATS[fmt]
     c = codes.to(torch.int32)

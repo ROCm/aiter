@@ -9,7 +9,7 @@ tiles. The per-stage choices change the schedule of the two grouped GEMMs, no ou
 bit. The rules were measured on gfx950 on 88 (layer, token count) points, 8 alternating
 rounds each.
 
-Host code only: no kernel is built here (aiter.ops.flydsl.mxfp6_moe_kernels).
+Host code only: no kernel is built here (aiter.ops.flydsl.mxfp6_moe.kernels).
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ import math
 import re
 from dataclasses import dataclass
 
-from .mxfp6_moe_quant import FORMATS
+from .quant import FORMATS
 
 H_LAYOUTS = ("tile_step", "rows")
 

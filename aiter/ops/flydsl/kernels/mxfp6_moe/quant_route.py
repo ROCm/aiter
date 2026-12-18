@@ -3,12 +3,12 @@
 
 """FlyDSL helper kernels of the MXFP6 MoE (gfx950): MX row quantization and routing
 (one-block and multi-block counting sort). The launch wrappers are in
-aiter.ops.flydsl.mxfp6_moe_kernels.
+aiter.ops.flydsl.mxfp6_moe.kernels.
 
-Row quantizer: bf16 [R, K] -> "A" rows (mxfp6_moe_quant storage, MFMA K order) and
+Row quantizer: bf16 [R, K] -> "A" rows (mxfp6_moe.quant storage, MFMA K order) and
 [R, KQ, 4] int32 scales. One thread per 32-block, one wave per (row, 64 blocks); row
 bases are 64-bit (rebased descriptors), so R * K may exceed 2^31 bytes. Numerics =
-mxfp6_moe_quant.quant_mx (scale 2^ceil(log2(amax/max)), RNE onto the grid, clamp): codes
+mxfp6_moe.quant.quant_mx (scale 2^ceil(log2(amax/max)), RNE onto the grid, clamp): codes
 by the gfx950 hardware convert, by bit arithmetic for a block holding inf / NaN
 (mx6_quant_store_hw / mx6_quant_store_exact, which the GEMM's stage-1 epilogue also
 uses for h).
@@ -23,7 +23,7 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
-from .tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
+from ..tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
 
 # fmt: (max, mbits, min normal exponent, max code magnitude, bits)
 QFMT = {
@@ -111,7 +111,7 @@ def mx6_quant_store_hw(
     words, fmt, y_base, y_row_off, kb, s_base, s_row_off, y_dw, y_dw_t
 ):
     """One 32-element block held as 32 bf16 in 16 dwords (element 2k in the low half of
-    word k), MX-quantized as mxfp6_moe_quant.quant_mx: scale byte 2^ceil(log2(amax /
+    word k), MX-quantized as mxfp6_moe.quant.quant_mx: scale byte 2^ceil(log2(amax /
     vmax)), clamped, and codes by the gfx950 hardware convert (divides by 2^e, RNE,
     saturating) for a block without inf / NaN (mx6_nonfinite). An exactly -0.0 element
     keeps the sign bit (quant_mx gives it the +0 code). 8-bit codes go to the row at byte
@@ -170,7 +170,7 @@ def mx6_quant_store_exact(
     words, fmt, y_base, y_row_off, kb, s_base, s_row_off, y_dw, y_dw_t
 ):
     """mx6_quant_store_hw's block by per-element bit arithmetic (the numerics of
-    mxfp6_moe_quant.quant_mx), for blocks holding inf or NaN: there 2^-e is 0 (e clamps
+    mxfp6_moe.quant.quant_mx), for blocks holding inf or NaN: there 2^-e is 0 (e clamps
     at 127), so finite elements get code 0 and inf / NaN the max code, at scale byte 254
     (inf) / 0 (NaN); the hardware convert keeps inf / NaN (fp8 NaN codes) instead."""
     vmax, mbits, minexp, cmax, bits = QFMT[fmt]

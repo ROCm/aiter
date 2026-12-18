@@ -7,9 +7,9 @@ V_MFMA_SCALE_F32_16X16X128_F8F6F4.
 
     C[m, n] = sum_k A[row(m), k] * B[e(tile(m)), n, k]
 
-Storage formats are produced by aiter.ops.flydsl.mxfp6_moe_quant (packed 6-bit weights
+Storage formats are produced by aiter.ops.flydsl.mxfp6_moe.quant (packed 6-bit weights
 preshuffled into MFMA fragments; activation rows in MFMA K order; scales packed 4
-K-steps per dword) and by the row quantizer of mxfp6_moe_aux. The op runs two of these
+K-steps per dword) and by the row quantizer of quant_route. The op runs two of these
 GEMMs: stage 1, epilogue "swiglu_q" (gathered x rows @ W1^T, SwiGLU, h MX-quantized
 into stage 2's A layout; B N-fragments gate/up interleaved), and stage 2, epilogue
 "store" (h @ W2^T to bf16 rows).
@@ -33,8 +33,8 @@ at the end the staged output tile over them. Step s+NSTAGE-1's DMAs are issued w
 step s computes; a step waits only for its own stage. Per-expert and per-tile bases are
 64-bit (rebased buffer descriptors): the weights and outputs may exceed 4 GiB, the A
 rows and one expert's weights may not (the launch wrapper in
-aiter.ops.flydsl.mxfp6_moe_kernels refuses). The tile, ring and order of each call are
-picked on the host by aiter.ops.flydsl.mxfp6_moe_policy.
+aiter.ops.flydsl.mxfp6_moe.kernels refuses). The tile, ring and order of each call are
+picked on the host by aiter.ops.flydsl.mxfp6_moe.policy.
 
 Measured operand contract of the scaled MFMA (lane l: row = l % 16, g = l // 16):
   FP6 / FP4: lane holds K[32g, 32g+32) contiguous (element j at bits [6j, 6j+6) /
@@ -52,15 +52,15 @@ from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
-from .act import sigmoid_batch
-from .mxfp4_gemm_common import _lds_ptr3
-from .mxfp6_moe_aux import (
+from ..act import sigmoid_batch
+from ..mxfp4_gemm_common import _lds_ptr3
+from ..tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
+from .quant_route import (
     _i64,
     mx6_nonfinite,
     mx6_quant_store_exact,
     mx6_quant_store_hw,
 )
-from .tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
 
 FMT_ELEM = {"e4m3": fx.Float8E4M3FN, "e2m3": fx.Float6E2M3FN, "e3m2": fx.Float6E3M2FN}
 BITS = {"e4m3": 8, "e2m3": 6, "e3m2": 6}
@@ -117,7 +117,7 @@ def _pin_agpr(v, k):
     pin (ISA); the stable API alone ran the op at 0.92x (A6W6) / 0.72x (A8W6). Those
     kernels use 252-253 arch VGPRs: no headroom left.
     A FlyDSL without the pin or the option raises (_agpr_form_mfma, and the launch
-    wrapper in mxfp6_moe_kernels). A FlyDSL that has both but gives them no effect
+    wrapper in mxfp6_moe.kernels). A FlyDSL that has both but gives them no effect
     compiles the slow form silently: FlyDSL 0.5.0 lets a kernel read neither its
     compiled register counts nor its scratch size, so only test_agpr_form in
     op_tests/test_flydsl_mxfp6_moe.py (compile only, no GPU) catches that."""
@@ -153,7 +153,7 @@ def _nt_aux():
     """aux = 2 (non-temporal) for the raw async buffer->LDS DMA. Raw flydsl._mlir.ir
     attribute: the op takes its aux only so (an int raises TypeError), and the stable
     copy atoms hard-code aux 0. Plain weight loads lose 3-7% where the layer does not
-    fit the MALL (mxfp6_moe_policy.nt_weights)."""
+    fit the MALL (mxfp6_moe.policy.nt_weights)."""
     return {"aux": _ir.IntegerAttr.get(_ir.IntegerType.get_signless(32), 2)}
 
 
@@ -198,14 +198,14 @@ def compile_mxfp6_moe_gemm(
 ):
     """One grouped-GEMM kernel and its launcher. Block tile BM x BN = 16*FM*WGM x
     16*FN*WGN on WGM x WGN waves, an NSTAGE-deep LDS ring, GM m-tiles per tile group.
-    The host policy (mxfp6_moe_policy) picks the rest: NT_WEIGHTS non-temporal weight
+    The host policy (mxfp6_moe.policy) picks the rest: NT_WEIGHTS non-temporal weight
     loads; H_TILE_STEP the 6-bit h tile-step-major (written by "swiglu_q", read by a
     gather=False "store"); PAD_A gathered 6-bit A rows padded to 128 B per K step (by
     compile_mxfp6_moe_pad_rows' kernel); WARM > 0: the store epilogue warms the first
     1 / WARM of the next tile group's h rows in L2; BN_SLAB the weight slab width
     (default BN); HALF_TILES 128-row tiles over 256-row routing tiles.
 
-    Not cached here: mxfp6_moe_kernels keeps one launcher per argument set and
+    Not cached here: mxfp6_moe.kernels keeps one launcher per argument set and
     device."""
     BM_, BN_ = 16 * FM * WGM, 16 * FN * WGN
     # B is preshuffled N-block-major [E][N/BN_SLAB][KS][BN_SLAB/16][1536] (BN_SLAB: the
@@ -329,7 +329,7 @@ def compile_mxfp6_moe_gemm(
             "160 KiB; whole 1-KB DMA pieces per wave)"
         )
     # swiglu_q: h is quantized in the epilogue to MX a_fmt (stage-2 "A" layout, see
-    # aiter.ops.flydsl.mxfp6_moe_quant)
+    # aiter.ops.flydsl.mxfp6_moe.quant)
     q_row_bytes = n_out * abits // 8
     KQ2 = (n_out // 128 + 3) // 4
 
@@ -433,7 +433,7 @@ def compile_mxfp6_moe_gemm(
     )
     GX = N // BN_
     # the expert weight stream is read once per call: non-temporal B and B-scale DMAs
-    # (mxfp6_moe_policy.nt_weights)
+    # (mxfp6_moe.policy.nt_weights)
     nt_aux = _nt_aux if NT_WEIGHTS else dict
 
     @fx.struct
