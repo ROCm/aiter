@@ -41,13 +41,13 @@ import torch
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32, T
 
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.jit.utils.chip_info import (
     get_cu_num,
     get_gfx_runtime,
     get_lds_capacity_bytes,
 )
 
-from ..aot_launch import aot_factory
 from .tensor_shim import _run_compiled
 
 SMALL_M_WAVE_POLICY = "smw"
