@@ -32,6 +32,14 @@ from .protocol import (
 #: receives, so a cap measured at one world size holds at another (a per-rank
 #: cap tuned at EP4 would double the rows slots serves at EP8).
 SLOTS_RECV = 2048
+#: SLOTS_RECV by (hidden, inter, world) where a world size moves the crossover.
+#: DSV4.1 Flash at real 2-node EP8 (48 experts a rank, uniform routing, 61
+#: layers, us a layer as the bench prints it), slots 64-row tile / compact
+#: 128-row tile: 320 tokens per rank 139.3 / 156.8, 384 147.6 / 160.7, 448
+#: 167.0 / 162.3, 512 177.2 / 173.3: 384 tokens per rank (3072).
+SLOTS_RECV_BY_SHAPE = {
+    (5120, 2304, 8): 3072,  # DSV4.1 Flash, EP8
+}
 #: With IOD-placed weights (AITER_MOE_LOC) slots runs steps whose receive
 #: bound is at most this, by (hidden, inter): placed, slots claims by IOD
 #: domain, and compact's 128-row tile is faster past it. Where it crosses
@@ -179,9 +187,13 @@ SLOTS_TILE_M32_TOKENS = {
     (5120, 2304, 4): 128,  # DSV4.1 Flash, EP4
     None: 64,
 }
+#: DSV4.1 Flash at real 2-node EP8 (48 a rank, with SLOTS_WEIGHT_TDM_TOKENS),
+#: 16 / 32 / 64 rows: 64 tokens per rank 114.0 / 115.4 / -, 128 - / 120.3 /
+#: 125.3, 192 - / 127.2 / 128.9, 256 - / 148.4 / 133.7.
 SLOTS_TILE_M64_TOKENS = {
     (6144, 3072): 192,  # MiniMax-M3.1
     (5120, 2304, 2): 512,  # DSV4.1 Flash, EP2
+    (5120, 2304, 8): 192,  # DSV4.1 Flash, EP8
     None: 256,
 }
 #: The same switch by rows an expert at the receive cap (tokens per rank x
@@ -225,6 +237,7 @@ SLOTS_TILE_STEPS = {
     (6144, 3072): ((13, 16), (23, 32), (None, 64)),  # MiniMax-M3.1
     (5120, 2304, 2): ((8, 16), (16, 32), (None, 64)),  # DSV4.1 Flash, EP2
     (5120, 2304, 4): ((4, 16), (8, 16), (16, 32), (None, 64)),  # DSV4.1, EP4
+    (5120, 2304, 8): ((8, 16), (24, 32), (None, 64)),  # DSV4.1 Flash, EP8
     None: (),
 }
 #: SLOTS_TILE_STEPS with IOD-placed weights (by_shape; a shape without a row
@@ -289,6 +302,9 @@ SLOTS_TILE_M64 = {
     # Kimi-K3, EP8 simulated (max_tpr 2t): 192 tokens per rank 124.3 -> 120.8
     # (512 x 128 b4 -> 512 x 256 b2); flat within noise at 256 and 512.
     (3584, 3072): dict(tile_k2=256, num_buffers2=2),  # noqa: C408
+    # DSV4.1 Flash, real 2-node EP8: 512 x 128 b3 -> 512 x 256 b2 192 tokens
+    # per rank 130.3 -> 128.9, 256 135.4 -> 133.7, 448 168.8 -> 167.0.
+    (5120, 2304, 8): dict(tile_k2=256, num_buffers2=2),  # noqa: C408
     None: {},
 }
 #: Tokens per rank up to which slots streams its weight TDM loads (WEIGHT_TDM_TH
@@ -307,6 +323,10 @@ SLOTS_WEIGHT_TDM_TOKENS = {
     (6144, 3072): 384,  # MiniMax-M3.1
     (5120, 2304, 2): 512,  # DSV4.1 Flash, EP2
     (5120, 2304, 4): 512,  # DSV4.1 Flash, EP4
+    # Real 2-node EP8, (0, 0) -> (1, 1): 16 tokens per rank 111.4 -> 109.5,
+    # 32 116.6 -> 113.1, 64 119.8 -> 115.9, 128 124.6 -> 120.1, 256 (64-row
+    # tile) 136.6 -> 133.4, 384 148.9 -> 146.1.
+    (5120, 2304, 8): 384,  # DSV4.1 Flash, EP8
     None: 0,
 }
 #: The fewest tokens in a step for slots' W1 prefetch while the plan is
@@ -328,6 +348,9 @@ SLOTS_PREFETCH_MIN_TOK = {
     (3584, 3072): 224,  # Kimi-K3
     (5120, 2304, 2): 1 << 30,  # DSV4.1 Flash, EP2
     (5120, 2304, 4): 0,  # DSV4.1 Flash, EP4
+    # Real 2-node EP8 never prefetches (with weight TDM streaming): 32 tokens
+    # per rank 113.5 -> 111.3, 64 115.9 -> 114.0; flat at 16 and 128.
+    (5120, 2304, 8): 1 << 30,  # DSV4.1 Flash, EP8
     None: 32,
 }
 #: The most rows an expert (tokens per rank x world x topk / experts, shared
@@ -510,7 +533,7 @@ def _compact_tiles(config):
         return ((512, EP4_COMPACT_SMALL, 3), COMPACT_TILES[-1])
     shape = (config.hidden_dim, config.geometry.inter_dim)
     rows = COMPACT_TILES
-    if shape in COMPACT_LARGE_ONLY:
+    if shape in COMPACT_LARGE_ONLY or (*shape, config.world_size) in COMPACT_LARGE_ONLY:
         rows = tuple(r for r in rows if r[0] is None)
     small = COMPACT_SMALL_ROWS_MAX.get(
         (*shape, config.experts_per_rank), COMPACT_SMALL_ROWS_MAX[None]
@@ -584,7 +607,10 @@ def slots_tokens(config) -> int:
     if _dsv_ep4(config) and iod_placement_reason() is not None:
         return min(EP4_SLOTS_TOKENS, int(config.geometry.max_tokens_per_rank))
     if iod_placement_reason() is None:
-        recv = SLOTS_RECV
+        recv = SLOTS_RECV_BY_SHAPE.get(
+            (config.hidden_dim, config.geometry.inter_dim, config.world_size),
+            SLOTS_RECV,
+        )
     else:
         recv = SLOTS_RECV_PLACED.get(
             (config.hidden_dim, config.geometry.inter_dim), SLOTS_RECV_PLACED[None]
@@ -704,7 +730,15 @@ assert len(COMPACT_TILES) <= COMPACT_MAX_KERNELS
 #: routed shared replica 163.0 -> 155.9 / 175.6 -> 160.7 and 180.5 -> 168.6 /
 #: 192.6 -> 171.6; FP8 shared (a 64 x 128 shared tile beside the small one)
 #: 166.7 -> 162.4 / 180.6 -> 168.4.
-COMPACT_LARGE_ONLY = frozenset({(6144, 3072)})  # MiniMax-M3.1
+#: Also by (hidden, inter, world): DSV4.1 Flash at real 2-node EP8 (48
+#: experts a rank), us a layer, small -> large tile: 512 tokens per rank
+#: 189.8 -> 173.3 (slots serves up to 384, SLOTS_RECV_BY_SHAPE).
+COMPACT_LARGE_ONLY = frozenset(
+    {
+        (6144, 3072),  # MiniMax-M3.1
+        (5120, 2304, 8),  # DSV4.1 Flash, EP8
+    }
+)
 #: The most rows an expert the small compact tile serves, by (hidden, inter,
 #: experts per rank); the steps past it run the large tile. Kimi-K3 at real
 #: 2-node EP8 (see SLOTS_ROWS_MAX), small / large, us a layer: routed only:
@@ -848,6 +882,10 @@ STREAM_RUN_ROWS = 8
 #: 250.6.
 STREAM_TILES = {
     (5120, 2304): dict(num_buffers=3, num_buffers2=3),  # noqa: C408
+    # DSV4.1 Flash at real 2-node EP8, 128 -> 64 producers: 768 tokens per
+    # rank 201.5 -> 195.7 (200.9 -> 196.6 in another session); 1024-6144
+    # within noise.
+    (5120, 2304, 8): dict(num_buffers=3, num_buffers2=3, producers=64),  # noqa: C408
     (3584, 3072): dict(  # noqa: C408
         num_buffers=3,
         producers=48,
