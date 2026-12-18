@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import functools
+import hashlib
 import importlib
 import json
 import logging
@@ -1215,6 +1216,19 @@ def rename_cpp_to_cu(els, dst, hipify, recursive=False):
     return ret
 
 
+def _short_source(path, dst, max_name=128):
+    # ROCm 10.3's clang-linker-wrapper names its temporary files after the
+    # source, which fails past the 255-byte file name limit.
+    name = os.path.basename(path)
+    if len(name) <= max_name:
+        return path
+    stem, ext = os.path.splitext(name)
+    digest = hashlib.sha256(name.encode()).hexdigest()[:12]
+    short = os.path.join(dst, f"{stem[:100]}_{digest}{ext}")
+    shutil.copy(path, short)
+    return short
+
+
 def _stage_blob_sources(
     blob_gen_cmd, op_dir, src_dir, sources, hipify, seed_files=None
 ):
@@ -1230,7 +1244,10 @@ def _stage_blob_sources(
     )
     if staging_dir is None:
         return sources, None, None
-    generated_sources = rename_cpp_to_cu([staging_dir], src_dir, hipify, recursive=True)
+    generated_sources = [
+        _short_source(path, src_dir)
+        for path in rename_cpp_to_cu([staging_dir], src_dir, hipify, recursive=True)
+    ]
     require_blob_generation(staging_dir, token)
     return sources + generated_sources, staging_dir, token
 
