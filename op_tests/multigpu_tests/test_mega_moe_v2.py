@@ -137,8 +137,10 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
 from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight, shuffle_weight_a16w4
 from aiter.utility import fp4_utils
 
-# Replica choices whose ret_merge rows regroup differ by rounding only: measured 3.5e-3 - 5.7e-3 relL2.
+# Replica choices whose ret_merge rows regroup differ by rounding only: measured 3.5e-3 - 5.7e-3 relL2 (FP8),
+# ~0.064 relL2 under INT4 (~22.2 dB SQNR: Q_int4(y0 + y1) vs Q_int4(y0) + Q_int4(y1)).
 _REPLICA_RTOL = 1e-2
+_REPLICA_INT4_RTOL = 0.12
 
 NETWORKS = {
     # swiglu_limit 0.0 exercises the operator's default, unclamped SwiGLU.
@@ -601,10 +603,11 @@ def _check_replica_swap(
         rels = [_rel_l2(out, reference) for out in outputs]
     same = [_all_ranks(torch.equal(outputs[0], out), x.device) for out in outputs[1:]]
     pair_rels = [_rel_l2(outputs[i], outputs[j]) for i, j in ((0, 1), (0, 2), (1, 2))]
+    replica_rtol = _REPLICA_INT4_RTOL if moe.combine_wire == "int4" else _REPLICA_RTOL
     ok = (
         all(rel < args.rtol for rel in rels)
         and (all(same) or not exact)
-        and not (regrouped and max(pair_rels) >= _REPLICA_RTOL)
+        and not (regrouped and max(pair_rels) >= replica_rtol)
     )
     if moe.rank == 0:
         print(
@@ -1212,6 +1215,7 @@ def _run_layer_slot_stress(moe, x, weights, ids, slots, cycles, rank, rtol):
         config.fused_stage1 == FusedStage1Knobs()
         and config.fused_stage2 == FusedStage2Knobs()
         and moe._a_dtype == "fp8"
+        and config.p2p_quant != "int4_blockwise_1x16"
     )
     checked_slots = {0, 1, slots - 1}
     checked = 0
@@ -3129,19 +3133,19 @@ def main():
         default=0,
         help="EPLB redundant experts R: experts + R physical experts, replicas placed as ATOM's from_trivial",
     )
+    parser.add_argument(
+        "--combine-wire",
+        choices=("auto", "bf16", "fp8", "int4"),
+        default="auto",
+        help="MegaMoEV2(combine_wire=...); bf16 also checks no built route sends a non-BF16 combine row; fp8 opts "
+        "the DSpark draft into its large-input route; int4 compresses large-input combine rows to ~0.57 B/elem INT4",
+    )
     routes = parser.add_argument_group("routes suite")
     routes.add_argument(
         "--small-m-mtprs",
         type=_int_list,
         default=[256, 512],
         help="small-input runtime MTPRs",
-    )
-    routes.add_argument(
-        "--combine-wire",
-        choices=("auto", "bf16", "fp8", "int4"),
-        default="auto",
-        help="MegaMoEV2(combine_wire=...); bf16 also checks no built route sends a non-BF16 combine row; fp8 opts "
-        "the DSpark draft into its large-input route; int4 compresses large-input combine rows to ~0.57 B/elem INT4",
     )
     routes.add_argument("--alt-steps", type=int, default=600)
     routes.add_argument("--graph-layers", type=int, default=8)
@@ -3255,7 +3259,11 @@ def main():
             args.rtol = (
                 0.25
                 if args.quant == "a4w4"
-                else (0.12 if args.combine_wire == "int4" else 0.10)
+                else (
+                    0.12
+                    if (args.combine_wire == "int4" and args.expect_large_m)
+                    else 0.10
+                )
             )
         batch_sizes = [int(value) for value in args.bs_list.split(",")]
         if not batch_sizes or min(batch_sizes) <= 0:

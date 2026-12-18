@@ -98,7 +98,8 @@ class MegaMoEV2:
         # layout whose routes return BF16 rows by default builds it too (the EP8 DSpark draft with A4W4 above a
         # 1024 capacity, LARGE_M_FP8_OPT_IN_LAYOUTS); its staged and small-input routes are unchanged. "int4": as
         # "fp8", and the large-input kernel compresses its combine wire to ~0.57 B/elem INT4 (int4_blockwise_1x16,
-        # wave-shared exponent + per-16 signed 7-bit log-step); small-input and staged routes keep their normal wires.
+        # wave-shared exponent + per-16 signed 7-bit log-step; uses 48 B vs 16 B per (m_block, n_block, row) in
+        # rank-local scale_stage when scale_stage=True); small-input and staged routes keep their normal wires.
         if combine_wire not in ("auto", "bf16", "fp8", "int4"):
             raise ValueError(f"combine_wire must be 'auto', 'bf16', 'fp8' or 'int4', got {combine_wire!r}")
         self.combine_wire = combine_wire
@@ -693,7 +694,11 @@ class MegaMoEV2:
             gm_payload_arena=None if self._bundle_plan.fused_only else self._payload_arena,
             combine_input=(
                 None
-                if (self._bundle_plan.fused_only and self.combine_wire == "int4")
+                if (
+                    self._bundle_plan.fused_only
+                    and self._bundle_plan.large_m
+                    and self.combine_wire == "int4"
+                )
                 else self._combine_input
             ),
         )

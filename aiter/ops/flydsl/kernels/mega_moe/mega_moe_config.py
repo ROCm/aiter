@@ -3487,5 +3487,10 @@ def select_fused_config(
     if combine_wire == "int4" and mtpr > small_m_max_mtpr(
         world_size, experts_per_rank, model_dim, inter_dim
     ):
+        if model_dim <= 0 or model_dim % 512 != 0 or model_dim > 8192:
+            raise ValueError(
+                "combine_wire='int4' requires model_dim to be a positive multiple of 512 "
+                f"up to 8192, got {model_dim}"
+            )
         return replace(config, p2p_quant=P2P_QUANT_INT4_BLOCKWISE)
     return config
