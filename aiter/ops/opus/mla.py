@@ -72,6 +72,51 @@ def opus_mla_decode_supported(fp8: bool, nhead: int, max_seqlen_q: int) -> int:
     """1 if :func:`opus_mla_decode_fwd` has a build for ``nhead`` x ``max_seqlen_q``."""
 
 
+# Flat-row decode; aiter/ops/opus/mla_flat.py drives both.
+
+
+@compile_ops(DECODE_MD_NAME, ffi_type="ctypes")
+def opus_mla_decode_flat_plan(
+    kv_indptr: torch.Tensor,  # [B+1] int32, host, rank-local
+    qo_indptr: torch.Tensor | None,  # [B+1] int32, host; None for a uniform q_len batch
+    q_len: int,  # ignored when qo_indptr is given
+    num_heads: int,
+    num_workers: int,
+    balance: bool,
+    bucketed: bool,  # ragged: group an XCD's requests by chunk depth
+    num_xcd: int,
+    item_cap: int,
+    max_units: int,
+    plan: torch.Tensor,  # int32, host: [num_workers+1 | item_cap*8 | max_units*4]
+    stats: torch.Tensor,  # int32 [2], host: work items, merge units
+) -> None: ...
+
+
+@compile_ops(DECODE_MD_NAME, ffi_type="ctypes")
+def opus_mla_decode_flat_fwd(
+    q: torch.Tensor,  # [total_q, H, 576] fp8
+    kv: torch.Tensor,  # [total_tokens, 576] fp8, page_size == 1
+    qo_indptr: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    kv_indices: torch.Tensor,
+    work_indptr: torch.Tensor,  # plan sections, on the GPU
+    work_info: torch.Tensor,
+    unit_info: torch.Tensor,
+    o_accum: torch.Tensor,  # [item_cap * 128, 512] bf16
+    lse_accum: torch.Tensor,  # [item_cap * 128] fp32
+    out: torch.Tensor,  # [total_q, H, 512] bf16
+    lse: torch.Tensor,  # [total_q, H] fp32
+    q_scale: torch.Tensor,  # float[1] per-tensor descale
+    kv_scale: torch.Tensor,  # float[1] per-tensor descale
+    softmax_scale: float,
+    causal: bool,
+    g_kv_indptr: torch.Tensor | None,  # round-robin CP: GLOBAL kv_indptr
+    cp_world_size: int,
+    cp_rank: int,
+    deep_reduce: bool,
+) -> None: ...
+
+
 # ---------------------------------------------------------------------------
 # Sparse prefill
 # ---------------------------------------------------------------------------
@@ -161,6 +206,50 @@ def opus_mla_v4_prefill_a8w8_gfx1250_fwd(
 
 @compile_ops(PREFILL_MD_NAME, ffi_type="ctypes")
 def opus_mla_v41_prefill_a8w8_gfx950_fwd(
+    q: torch.Tensor,
+    q_scale: torch.Tensor,
+    unified_kv: torch.Tensor,
+    unified_kv_scale: torch.Tensor,
+    kv_indices_prefix: torch.Tensor,
+    kv_indptr_prefix: torch.Tensor,
+    kv: torch.Tensor,
+    kv_scale: torch.Tensor,
+    kv_indices_extend: torch.Tensor,
+    kv_indptr_extend: torch.Tensor,
+    attn_sink: torch.Tensor | None,  # [H] fp32
+    out: torch.Tensor,
+    softmax_scale: float,
+    num_splits: int = 1,
+    partial_o: torch.Tensor | None = None,  # [N, num_splits, H, 512] fp32
+    partial_max: torch.Tensor | None = None,  # [N, num_splits, H] fp32
+    partial_sum: torch.Tensor | None = None,  # [N, num_splits, H] fp32
+) -> None: ...
+
+
+@compile_ops(PREFILL_MD_NAME, ffi_type="ctypes")
+def opus_mla_v41_prefill_a8w4_gfx950_fwd(
+    q: torch.Tensor,
+    q_scale: torch.Tensor,
+    unified_kv: torch.Tensor,
+    unified_kv_scale: torch.Tensor,
+    kv_indices_prefix: torch.Tensor,
+    kv_indptr_prefix: torch.Tensor,
+    kv: torch.Tensor,
+    kv_scale: torch.Tensor,
+    kv_indices_extend: torch.Tensor,
+    kv_indptr_extend: torch.Tensor,
+    attn_sink: torch.Tensor | None,  # [H] fp32
+    out: torch.Tensor,
+    softmax_scale: float,
+    num_splits: int = 1,
+    partial_o: torch.Tensor | None = None,  # [N, num_splits, H, 512] fp32
+    partial_max: torch.Tensor | None = None,  # [N, num_splits, H] fp32
+    partial_sum: torch.Tensor | None = None,  # [N, num_splits, H] fp32
+) -> None: ...
+
+
+@compile_ops(PREFILL_MD_NAME, ffi_type="ctypes")
+def opus_mla_v41_prefill_a8w8_gfx1250_fwd(
     q: torch.Tensor,
     q_scale: torch.Tensor,
     unified_kv: torch.Tensor,

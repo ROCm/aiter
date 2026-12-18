@@ -1,5 +1,24 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+"""tensor_model_parallel_reduce_scatter on every scatter dim against an analytic
+reference, in three suites: custom (the custom kernel's branches), nccl
+(use_custom=False: GroupCoordinator's movedim + PyNccl, and its torch.compile
+trace) and fallback (AITER_CUSTOM_RS_MAX_SIZE=0: the pynccl fallback inside
+CudaCommunicator.reduce_scatter).
+
+Arguments:
+  (none)          the default run (CI): one world size (the largest of 2/4/8 that
+                  fits, 8 on gfx9, 4 on gfx1250), bf16, and one process group running
+                  the custom and nccl suites (use_custom is a per-call switch).
+  --full          every world size that fits, every dtype, and the fallback suite,
+                  which needs a process group of its own: its environment variable is
+                  read when the group's CustomAllreduce is built.
+  -t/--tp_size N [N ...], -d/--dtype bf16   explicit world sizes / dtypes
+  -s/--suite {custom,fallback,nccl,all}     only that suite (all: the three)
+  -c/--case LABEL                           only that case
+
+    python3 op_tests/multigpu_tests/test_reduce_scatter.py [--full]
+"""
 
 import argparse
 import logging
@@ -10,7 +29,6 @@ import pandas as pd
 import torch
 import torch.distributed as dist
 
-from aiter import dtypes
 from aiter.dist.communication_op import tensor_model_parallel_reduce_scatter
 from aiter.dist.parallel_state import (
     destroy_distributed_environment,
@@ -21,7 +39,7 @@ from aiter.dist.parallel_state import (
     set_custom_all_reduce,
 )
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
-from aiter.test_common import perftest
+from aiter.test_common import add_multigpu_args, perftest, resolve_multigpu_args
 
 logger = logging.getLogger("aiter")
 
@@ -67,13 +85,35 @@ def _ref_output(input_tensor, dim, rank, tp_size):
     return out.to(input_tensor.dtype)
 
 
-def _run_reduce_scatter_case(rankID, tp_size, case_idx, shape, dim, dtype):
+class _TorchDistributedReduceScatters:
+    """Counts the torch.distributed reduce-scatters issued inside the block."""
+
+    def __enter__(self):
+        self.count = 0
+        self._reduce_scatter_tensor = dist.reduce_scatter_tensor
+
+        def counted(*args, **kwargs):
+            self.count += 1
+            return self._reduce_scatter_tensor(*args, **kwargs)
+
+        dist.reduce_scatter_tensor = counted
+        return self
+
+    def __exit__(self, *exc):
+        dist.reduce_scatter_tensor = self._reduce_scatter_tensor
+
+
+def _run_reduce_scatter_case(rankID, tp_size, case_idx, shape, dim, dtype, use_custom):
     """Run one reduce_scatter case on an initialized rank and compare its
     output against the analytic reference.
 
     Every rank draws the same ``rand_seed`` from the ``case_idx`` seed, so
     each builds the identical input and its own reference slice locally;
-    only the error scalars and latency go back to the parent."""
+    only the error scalars and latency go back to the parent.
+
+    Without use_custom the case also compiles the call with fullgraph=True:
+    dynamo traces torch.distributed's reduce-scatter, not PyNccl's ctypes
+    call, so the group has to keep torch.distributed while it traces."""
     gen = torch.Generator(device="cuda").manual_seed(case_idx)
     rand_seed = torch.randint(
         1, 16, (tp_size,), dtype=dtype, device="cuda", generator=gen
@@ -81,37 +121,49 @@ def _run_reduce_scatter_case(rankID, tp_size, case_idx, shape, dim, dtype):
     x = _build_input(shape, dtype, tp_size, rand_seed)
     ref = _ref_output(x, dim, rankID, tp_size)
 
+    def reduce_scatter(x):
+        return tensor_model_parallel_reduce_scatter(x, use_custom=use_custom, dim=dim)
+
     @perftest()
     def run_ca(x):
-        return tensor_model_parallel_reduce_scatter(x, use_custom=True, dim=dim)
+        return reduce_scatter(x)
 
-    out, us = run_ca(x)
+    with _TorchDistributedReduceScatters() as reduce_scatters:
+        out, us = run_ca(x)
     diff = (out.float() - ref.float()).abs()
-    return {
+    result = {
         "us": us,
         "max_abs_err": diff.max().item(),
         "mean_abs_err": diff.mean().item(),
+        "torch_distributed": reduce_scatters.count > 0,
     }
+    if not use_custom:
+        torch._dynamo.reset()
+        compiled = torch.compile(reduce_scatter, fullgraph=True, backend="eager")
+        result["compiled_equal"] = torch.equal(compiled(x), out)
+    return result
 
 
 def reduce_scatter_sweep(
     tp_size,
     pp_size,
     rankID,
-    cases,
+    suites,
     dtype,
     distributed_init_method: str | None = None,
     force_fallback=False,
 ):
-    """Per-rank worker. Runs every ``(label, shape, dim)`` case inside a
-    single distributed init and returns one result dict per case.
+    """Per-rank worker. Runs every suite ``(cases, use_custom)``, each a list of
+    ``(label, shape, dim)`` cases, inside a single distributed init and returns
+    per suite one result dict per case.
 
     Setting up the TP group dominates a single case (seconds vs. microseconds
-    of kernel time), so the group is created and torn down once. Results are
+    of kernel time), so the group is created and torn down once. use_custom is
+    a per-call switch, so the custom and nccl suites share it. Results are
     returned rather than asserted here: every rank must walk the full case
     list so the collectives stay aligned across ranks.
 
-    force_fallback: set AITER_CUSTOM_AR_MAX_SIZE=0 so the custom kernel is
+    force_fallback: set AITER_CUSTOM_RS_MAX_SIZE=0 so the custom kernel is
     disabled and every reduce_scatter takes the pynccl fallback path in
     CudaCommunicator.reduce_scatter. This exercises the non-zero-dim fallback
     that used to mis-lay-out its result (movedim direction + discarded
@@ -120,7 +172,7 @@ def reduce_scatter_sweep(
     device = torch.device(f"cuda:{rankID}")
     torch.cuda.set_device(device)
     if force_fallback:
-        os.environ["AITER_CUSTOM_AR_MAX_SIZE"] = "0"
+        os.environ["AITER_CUSTOM_RS_MAX_SIZE"] = "0"
     logger.info(f"RANK: {rankID} {tp_size} init_process_group...")
     set_custom_all_reduce(True)
     init_distributed_environment(
@@ -136,8 +188,13 @@ def reduce_scatter_sweep(
     torch.cuda.synchronize()
 
     results = [
-        _run_reduce_scatter_case(rankID, tp_size, case_idx, shape, dim, dtype)
-        for case_idx, (_label, shape, dim) in enumerate(cases)
+        [
+            _run_reduce_scatter_case(
+                rankID, tp_size, case_idx, shape, dim, dtype, use_custom
+            )
+            for case_idx, (_label, shape, dim) in enumerate(cases)
+        ]
+        for cases, use_custom in suites
     ]
 
     if dist.is_initialized():
@@ -148,13 +205,15 @@ def reduce_scatter_sweep(
     return results
 
 
-def run_suite(cases, dtype, tp_size, force_fallback=False):
-    """End-to-end one suite: spawn tp_size processes that share one TP group
-    and run every case, then fold the per-rank accuracy against the analytic
-    PyTorch reference and the latency into one summary row per case.
+def run_suites(suites, dtype, tp_size, force_fallback=False):
+    """End-to-end: spawn tp_size processes that share one TP group and run
+    every suite ``(cases, use_custom)`` in it, then fold the per-rank accuracy
+    against the analytic PyTorch reference and the latency into one summary
+    row per case; one row list per suite.
 
     force_fallback routes every reduce_scatter through the pynccl fallback
-    (custom AR disabled) instead of the custom kernel.
+    (custom AR disabled) instead of the custom kernel. use_custom=False takes
+    GroupCoordinator's NCCL path, which runs on the TP group's PyNccl.
 
     No external-library comparison — other libs (torch.distributed /
     pynccl) don't support scatter on non-zero dims, so latency-vs-them
@@ -166,31 +225,51 @@ def run_suite(cases, dtype, tp_size, force_fallback=False):
         rets = [
             pool.apply_async(
                 reduce_scatter_sweep,
-                args=(tp_size, 1, rank, cases, dtype, init_method, force_fallback),
+                args=(
+                    tp_size,
+                    1,
+                    rank,
+                    suites,
+                    dtype,
+                    init_method,
+                    force_fallback,
+                ),
             )
             for rank in range(tp_size)
         ]
         per_rank = [el.get() for el in rets]
 
-    rows = []
-    for i, (label, shape, dim) in enumerate(cases):
-        rank_results = [results[i] for results in per_rank]
-        custom_us = [r["us"] for r in rank_results]
-        rows.append(
-            {
-                "case": label,
-                "path": "fallback" if force_fallback else "custom",
-                "shape": str(tuple(shape)),
-                "dim": dim,
-                "dtype": str(dtype).split(".")[-1],
-                "max_abs_err": max(r["max_abs_err"] for r in rank_results),
-                # Use max-over-ranks for mean too, so a single bad rank shows up.
-                "mean_abs_err": max(r["mean_abs_err"] for r in rank_results),
-                "min_us": min(custom_us),
-                "max_us": max(custom_us),
-            }
-        )
-    return rows
+    out = []
+    for s, (cases, use_custom) in enumerate(suites):
+        path = "fallback" if force_fallback else "custom" if use_custom else "nccl"
+        rows = []
+        for i, (label, shape, dim) in enumerate(cases):
+            rank_results = [results[s][i] for results in per_rank]
+            custom_us = [r["us"] for r in rank_results]
+            rows.append(
+                {
+                    "case": label,
+                    "path": path,
+                    "shape": str(tuple(shape)),
+                    "dim": dim,
+                    "dtype": str(dtype).split(".")[-1],
+                    "max_abs_err": max(r["max_abs_err"] for r in rank_results),
+                    # Use max-over-ranks for mean too, so a single bad rank shows up.
+                    "mean_abs_err": max(r["mean_abs_err"] for r in rank_results),
+                    "min_us": min(custom_us),
+                    "max_us": max(custom_us),
+                    "torch_distributed": any(
+                        r["torch_distributed"] for r in rank_results
+                    ),
+                    "compiled_equal": (
+                        None
+                        if use_custom
+                        else all(r["compiled_equal"] for r in rank_results)
+                    ),
+                }
+            )
+        out.append(rows)
+    return out
 
 
 def build_cases(tp_size, dtype):
@@ -257,7 +336,9 @@ def build_fallback_cases(tp_size, dtype):
     results, so it returned a transposed (garbage) tensor for non-zero dims.
 
     Only the requirement shape[dim] % tp_size == 0 matters here (no pack/vec
-    alignment gates on the fallback), so keep the shapes small."""
+    alignment gates on the fallback), so keep the shapes small. The nccl suite
+    (use_custom=False) scatters the same shapes through GroupCoordinator's
+    own movedim and PyNccl call."""
     return [
         ("fallback_dim0", (4 * tp_size, 8, 6), 0),
         ("fallback_dim1_mid", (5, 4 * tp_size, 6), 1),
@@ -268,13 +349,12 @@ def build_fallback_cases(tp_size, dtype):
 l_dtype = ["bf16"]
 
 parser = argparse.ArgumentParser(description="reduce_scatter accuracy + latency test")
-parser.add_argument(
-    "-d",
-    "--dtype",
-    type=str,
-    choices=l_dtype,
-    default=None,
-    help="data type",
+add_multigpu_args(
+    parser,
+    tp_choices=(2, 4, 8),
+    dtypes=tuple(l_dtype),
+    tp_flags=("-t", "--tp_size"),
+    dtype_flags=("-d", "--dtype"),
 )
 parser.add_argument(
     "-c",
@@ -284,79 +364,97 @@ parser.add_argument(
     help="run only one case by label, e.g. mid_dim_naive",
 )
 parser.add_argument(
-    "-t",
-    "--tp_size",
-    type=int,
-    choices=[2, 4, 8],
-    default=8,
-    help="tensor-parallel world size (default: 8)",
-)
-parser.add_argument(
     "-s",
     "--suite",
     type=str,
-    choices=["custom", "fallback", "all"],
-    default="all",
-    help="which kernel path to test: custom kernel, pynccl fallback, or both",
+    choices=["custom", "fallback", "nccl", "all"],
+    default=None,
+    help="which kernel path to test: custom kernel, pynccl fallback, "
+    "use_custom=False (nccl), or all. Default: custom and nccl, in one process "
+    "group; with --full, all (fallback in a group of its own)",
 )
 
-# The fallback path uses int-valued bf16 inputs whose reduced sum is exact, so a
-# correct result matches the reference to the bit; any nonzero error means the
-# non-zero-dim fallback mis-laid-out its output (the bug this guards against).
+# The fallback and nccl paths use int-valued bf16 inputs whose reduced sum is
+# exact, so a correct result matches the reference to the bit; any nonzero error
+# means the non-zero-dim path mis-laid-out its output (the bug this guards
+# against).
 FALLBACK_TOL = 1e-6
+
+
+def report_suite(cases, suite_rows, dtype, tp_size, rows, failures):
+    """Print one suite's rows, append them to ``rows`` and its failures to
+    ``failures``."""
+    for (label, shape, dim), row in zip(cases, suite_rows):
+        print(
+            f"\n=== [{row['path']}] {label}  shape={shape}  dim={dim}  "
+            f"dtype={dtype}  tp={tp_size} ==="
+        )
+        print(
+            f"  max_abs_err={row['max_abs_err']:.4g}  "
+            f"mean_abs_err={row['mean_abs_err']:.4g}  "
+            f"latency={row['min_us']:.2f}-{row['max_us']:.2f}us"
+        )
+        rows.append(row)
+        # Fallback and nccl cases have an exact reference -> any error
+        # is a bug.
+        if row["path"] != "custom" and row["max_abs_err"] > FALLBACK_TOL:
+            failures.append(
+                f"[{row['path']}] {label} (dim={dim}): "
+                f"max_abs_err={row['max_abs_err']:.4g}"
+            )
+        # The NCCL path runs on PyNccl, except while dynamo traces.
+        if row["path"] == "nccl" and (
+            row["torch_distributed"] or not row["compiled_equal"]
+        ):
+            failures.append(
+                f"[nccl] {label} (dim={dim}): went through "
+                f"torch.distributed={row['torch_distributed']}, "
+                f"compiled result equal={row['compiled_equal']}"
+            )
 
 
 if __name__ == "__main__":
     freeze_support()
     args = parser.parse_args()
-    if args.dtype is None:
-        dtypes_to_run = [dtypes.d_dtypes[k] for k in l_dtype]
-    else:
-        dtypes_to_run = [dtypes.d_dtypes[args.dtype]]
+    tps, dts = resolve_multigpu_args(args)
+    if not tps:
+        print(f"skip: no world size fits {torch.cuda.device_count()} GPU(s)")
+        raise SystemExit(0)
 
-    tp_size = args.tp_size
+    def selected(cases):
+        if args.case is None:
+            return cases
+        return [c for c in cases if c[0] == args.case]
 
     rows = []
     failures = []
-    for dtype in dtypes_to_run:
-        # (case-list, force_fallback) per selected suite; one TP group each.
-        suites = []
-        if args.suite in ("custom", "all"):
-            suites.append((build_cases(tp_size, dtype), False))
-        if args.suite in ("fallback", "all"):
-            suites.append((build_fallback_cases(tp_size, dtype), True))
-
-        for all_cases, force_fallback in suites:
-            if args.case is None:
-                cases_to_run = all_cases
-            else:
-                cases_to_run = [c for c in all_cases if c[0] == args.case]
-            if not cases_to_run:
-                continue
-            path = "fallback" if force_fallback else "custom"
-            suite_rows = run_suite(cases_to_run, dtype, tp_size, force_fallback)
-            for (label, shape, dim), row in zip(cases_to_run, suite_rows):
-                print(
-                    f"\n=== [{path}] {label}  shape={shape}  dim={dim}  "
-                    f"dtype={dtype}  tp={tp_size} ==="
+    for tp_size in tps:
+        for dtype in dts:
+            # The custom and nccl suites share one TP group (use_custom is a
+            # per-call switch); the fallback suite needs its own.
+            shared = []
+            if args.suite in (None, "custom", "all"):
+                shared.append((selected(build_cases(tp_size, dtype)), True))
+            if args.suite in (None, "nccl", "all"):
+                shared.append((selected(build_fallback_cases(tp_size, dtype)), False))
+            shared = [(cases, use_custom) for cases, use_custom in shared if cases]
+            if shared:
+                per_suite = run_suites(shared, dtype, tp_size, force_fallback=False)
+                for (cases, _), suite_rows in zip(shared, per_suite):
+                    report_suite(cases, suite_rows, dtype, tp_size, rows, failures)
+            # AITER_CUSTOM_RS_MAX_SIZE=0 is read when the group is built: a
+            # group of its own, under --full (or -s fallback / all).
+            fallback = selected(build_fallback_cases(tp_size, dtype))
+            if fallback and (
+                (args.full and args.suite is None) or args.suite in ("fallback", "all")
+            ):
+                (suite_rows,) = run_suites(
+                    [(fallback, True)], dtype, tp_size, force_fallback=True
                 )
-                print(
-                    f"  max_abs_err={row['max_abs_err']:.4g}  "
-                    f"mean_abs_err={row['mean_abs_err']:.4g}  "
-                    f"latency={row['min_us']:.2f}-{row['max_us']:.2f}us"
-                )
-                rows.append(row)
-                # Fallback cases have an exact reference -> any error is a bug.
-                if force_fallback and row["max_abs_err"] > FALLBACK_TOL:
-                    failures.append(
-                        f"{label} (dim={dim}): max_abs_err={row['max_abs_err']:.4g}"
-                    )
+                report_suite(fallback, suite_rows, dtype, tp_size, rows, failures)
 
     df = pd.DataFrame(rows)
     print("\n=== reduce_scatter summary ===")
     print(df.to_markdown(index=False, floatfmt=".4g"))
 
-    assert not failures, (
-        "reduce_scatter fallback produced wrong results (non-zero-dim layout bug):\n  "
-        + "\n  ".join(failures)
-    )
+    assert not failures, "reduce_scatter failed:\n  " + "\n  ".join(failures)

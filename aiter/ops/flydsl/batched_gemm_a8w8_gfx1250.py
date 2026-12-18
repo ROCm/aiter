@@ -36,7 +36,16 @@ from torch import Tensor
 
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_lds_capacity_bytes
 
-from .mxfp8_bpreshuffle_gemm_gfx1250 import BASE_NAME_SUFFIX_RE
+from .kernels.gemm_common_gfx1250 import compute_kernel_k_pair
+from .mxfp8_bpreshuffle_gemm_gfx1250 import (
+    BASE_NAME_SUFFIX_RE,
+    MX32_COMPUTE_WMMA_NAME_PREFIX,
+    compute_kernel_k_tiles_class,
+    gemm_a8w8_launcher,
+    is_compute_wmma_kernel_name,
+    parse_mxfp8_32_wmma_kernel_name,
+    run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250,
+)
 
 BLOCK_K = 128
 BLOCK_N = 128
@@ -58,7 +67,6 @@ _BMM_MX32_KERNEL_NAME_RE = re.compile(
     rf"^{re.escape(BMM_MX32_WMMA_NAME_PREFIX)}_{_SUFFIX_RE}$"
 )
 
-_launch_gemm_a8w8 = None
 _run_compiled = None
 _ptr_arg = None
 _check_e8m0 = None
@@ -66,16 +74,14 @@ _fx = None
 
 
 def _lazy_import():
-    global _launch_gemm_a8w8, _run_compiled, _ptr_arg, _check_e8m0, _fx
-    if _launch_gemm_a8w8 is not None:
+    global _run_compiled, _ptr_arg, _check_e8m0, _fx
+    if _run_compiled is not None:
         return
     import flydsl.expr as fx_mod
 
-    from .kernels.gemm_a8w8_gfx1250 import launch_gemm_a8w8
     from .kernels.tensor_shim import _run_compiled as run_compiled
     from .kernels.tensor_shim import check_e8m0, ptr_arg
 
-    _launch_gemm_a8w8 = launch_gemm_a8w8
     _run_compiled = run_compiled
     _ptr_arg = ptr_arg
     _check_e8m0 = check_e8m0
@@ -363,12 +369,78 @@ def _pick_bmm_mx32_cache_clear() -> None:
 
 pick_bmm_mx32_kernel_name.cache_clear = _pick_bmm_mx32_cache_clear
 
+# Untuned prefill-sized M runs the compute-bound 256x256 kernel: it fills the
+# GPU with 256-row tiles, while decode-sized M keeps the generic batched kernel
+# and its tuned rows. N%1024==0 keeps the nb2 cm1_cn4 default; narrower N only
+# switches to the compute kernel outside the short-K class if the grid fills two
+# waves or an exact single wave (ctas >= 2*num_cu or ctas % num_cu == 0).
+_BMM_MX32_COMPUTE_MIN_M = 1024  # exclusive
+_BMM_MX32_COMPUTE_TILE_M = 256
+_BMM_MX32_COMPUTE_TILE_N, _BMM_MX32_COMPUTE_TILE_K = 256, 128
+_BMM_MX32_COMPUTE_NB, _BMM_MX32_COMPUTE_CN = 2, 4
+_BMM_MX32_COMPUTE_CM = 4
+_BMM_MX32_COMPUTE_NAME = (
+    f"{MX32_COMPUTE_WMMA_NAME_PREFIX}_t{_BMM_MX32_COMPUTE_TILE_M}"
+    f"x{_BMM_MX32_COMPUTE_TILE_N}x{_BMM_MX32_COMPUTE_TILE_K}"
+    f"_mw2_nw2_nb{_BMM_MX32_COMPUTE_NB}_sk1_cm1_cn{_BMM_MX32_COMPUTE_CN}"
+)
+
+
+def _bmm_mx32_compute_name(nb: int, cn: int) -> str:
+    return (
+        f"{MX32_COMPUTE_WMMA_NAME_PREFIX}_t{_BMM_MX32_COMPUTE_TILE_M}"
+        f"x{_BMM_MX32_COMPUTE_TILE_N}x{_BMM_MX32_COMPUTE_TILE_K}"
+        f"_mw2_nw2_nb{nb}_sk1_cm{_BMM_MX32_COMPUTE_CM}_cn{cn}"
+    )
+
+
+def _bmm_grid_wave_ok(ctas: int, num_cu: int) -> bool:
+    """Whether ``ctas`` fills at least two waves or an exact single wave."""
+    return ctas >= 2 * num_cu or (ctas >= num_cu and ctas % num_cu == 0)
+
+
+@functools.lru_cache(maxsize=1024)
+def pick_bmm_mx32_compute_kernel_name(b: int, m: int, n: int, k: int) -> str | None:
+    """Compute-bound kernelName for an untuned prefill-sized batched mxfp8_32
+    shape, or None: M <= ``_BMM_MX32_COMPUTE_MIN_M`` (decode) and shapes the
+    kernel cannot take keep the generic batched kernel."""
+    if b < 1 or m <= _BMM_MX32_COMPUTE_MIN_M:
+        return None
+    tm, tn, tk = (
+        _BMM_MX32_COMPUTE_TILE_M,
+        _BMM_MX32_COMPUTE_TILE_N,
+        _BMM_MX32_COMPUTE_TILE_K,
+    )
+    if n % tn or k % tk or k < 512:
+        return None
+    k_tiles = k // tk
+    if n % (tn * _BMM_MX32_COMPUTE_CN) == 0:
+        nb = _BMM_MX32_COMPUTE_NB
+        if k_tiles < nb or k_tiles % compute_kernel_k_pair(nb, tn, tm):
+            return None
+        return _BMM_MX32_COMPUTE_NAME
+    if compute_kernel_k_tiles_class(k_tiles) == 0:
+        return None
+    num_cu = get_cu_num() or 256
+    if not _bmm_grid_wave_ok(b * -(-m // tm) * (n // tn), num_cu):
+        return None
+    nb = 4
+    if k_tiles < nb or k_tiles % compute_kernel_k_pair(nb, tn, tm):
+        return None
+    cn = next((c for c in (4, 2, 1) if n % (tn * c) == 0), 0)
+    return _bmm_mx32_compute_name(nb, cn) if cn else None
+
 
 def _check_bmm_operands(
-    tag: str, XQ: Tensor, WQ: Tensor, Out: Tensor
+    tag: str, XQ: Tensor, WQ: Tensor, Out: Tensor, fused_fp8_out: bool = False
 ) -> tuple[int, int, int, int, str]:
-    """Shared operand checks of the batched runners; returns (m, b, n, k, out)."""
-    if get_gfx() != "gfx1250":
+    """Shared operand checks of the batched runners; returns (m, b, n, k, out).
+
+    ``fused_fp8_out``: the GEMM quantizes its C tile to e4m3 in the epilogue, so
+    ``Out`` is a 1-byte fp8 buffer. The C staging is still bf16 (what the quant
+    reads), so the returned out name stays ``bf16``.
+    """
+    if get_gfx() not in ("gfx1250", "gfx1250-strict"):
         raise RuntimeError(
             f"[FlyDSL gfx1250 bmm] batched {tag} requires gfx1250, got {get_gfx()}"
         )
@@ -391,12 +463,20 @@ def _check_bmm_operands(
         )
     if XQ.element_size() != 1 or WQ.element_size() != 1:
         raise RuntimeError("[FlyDSL gfx1250 bmm] XQ/WQ must be 1-byte fp8 storage")
-    out_dtype = _OUT_DTYPE_NAME.get(Out.dtype)
-    if out_dtype is None:
-        raise RuntimeError(
-            f"[FlyDSL gfx1250 bmm] unsupported out dtype {Out.dtype}; expected "
-            "bf16/fp16"
-        )
+    if fused_fp8_out:
+        if Out.element_size() != 1:
+            raise RuntimeError(
+                "[FlyDSL gfx1250 bmm] fused fp8 Out must be 1-byte e4m3 storage, "
+                f"got {Out.dtype}"
+            )
+        out_dtype = "bf16"  # C staging dtype; the epilogue quantizes it to e4m3
+    else:
+        out_dtype = _OUT_DTYPE_NAME.get(Out.dtype)
+        if out_dtype is None:
+            raise RuntimeError(
+                f"[FlyDSL gfx1250 bmm] unsupported out dtype {Out.dtype}; expected "
+                "bf16/fp16"
+            )
     if XQ.stride() != (b * k, k, 1):
         raise RuntimeError(
             f"[FlyDSL gfx1250 bmm] XQ must be contiguous [M,B,K], got strides "
@@ -412,6 +492,24 @@ def _check_bmm_operands(
     return m, b, n, k, out_dtype
 
 
+def fused_quant_kernel_ok(name: str) -> bool:
+    """Whether :func:`run_bmm_a8w8_mxfp8_32_gfx1250` can run ``name`` with
+    the fused quant (``y_scale_out``): a batched mxfp8_32 kernel, or an
+    mxfp8_32 compute kernel with one K split, no persistent tiles and no A /
+    A-scale preshuffle."""
+    if is_compute_wmma_kernel_name(name):
+        cfg = parse_mxfp8_32_wmma_kernel_name(name)
+        return (
+            cfg is not None
+            and cfg["split_k"] == 1
+            and cfg["persistent_n_tiles"] == 1
+            and not cfg["a_preshuffle"]
+            and not cfg["a_scale_preshuffled"]
+            and not cfg["xcd_swizzle"]
+        )
+    return parse_bmm_mx32_kernel_name(name) is not None
+
+
 def run_bmm_a8w8_mxfp8_32_gfx1250(
     XQ: Tensor,
     WQ: Tensor,
@@ -420,13 +518,33 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
     Out: Tensor,
     kernel_name: str | None = None,
     w_scale_32x32: bool = False,
+    y_scale_out: Tensor | None = None,
 ) -> Tensor:
     """Run the batched mxfp8_32 GEMM; writes into ``Out`` and returns it.
 
     ``w_scale_32x32`` selects the raw ``[B, N//32, K//32]`` block scale; else
     w_scale is the n32k4-shuffled 1x32 ``[B, N, K//32]`` (see module doc).
+
+    ``y_scale_out``: when given, the GEMM quantizes its bf16 C tile to e4m3 in
+    the epilogue instead of writing bf16 -- ``Out`` is then the e4m3 ``[M,B,N]``
+    buffer and ``y_scale_out`` the row-major ``[M, (B*N)//32]`` e8m0 scale, the
+    ``(x, x_scale)`` pair a downstream native-quant GEMM reads. Bit-matches a
+    standalone ATOM ``quantize_fp8`` of the bf16 output.
+
+    Without ``kernel_name``, a prefill-sized M runs the compute-bound kernel
+    (``pick_bmm_mx32_compute_kernel_name``), fused quant included.
     """
-    m, b, n, k, out_dtype = _check_bmm_operands("mxfp8_32", XQ, WQ, Out)
+    fused = y_scale_out is not None
+    m, b, n, k, out_dtype = _check_bmm_operands(
+        "mxfp8_32", XQ, WQ, Out, fused_fp8_out=fused
+    )
+    if fused:
+        gn32 = b * n // 32
+        if y_scale_out.element_size() != 1 or y_scale_out.numel() != m * gn32:
+            raise RuntimeError(
+                f"[FlyDSL gfx1250 bmm] y_scale_out must be {m * gn32} e8m0 bytes "
+                f"([M, (B*N)//32]), got {tuple(y_scale_out.shape)} {y_scale_out.dtype}"
+            )
     _lazy_import()
     if n % 32 or k % MX32_BLOCK_K:
         raise RuntimeError(
@@ -444,7 +562,33 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
     w_shape = (b, n // 32, k_blocks) if w_scale_32x32 else (b, n, k_blocks)
     _check_e8m0(w_scale, "w_scale", "FlyDSL gfx1250 bmm", w_shape)
 
-    name = kernel_name or pick_bmm_mx32_kernel_name(b, m, n, k, w_scale_32x32)
+    name = (
+        kernel_name
+        or pick_bmm_mx32_compute_kernel_name(b, m, n, k)
+        or pick_bmm_mx32_kernel_name(b, m, n, k, w_scale_32x32)
+    )
+    if is_compute_wmma_kernel_name(name):
+        if fused and not fused_quant_kernel_ok(name):
+            raise ValueError(
+                f"[FlyDSL gfx1250 bmm] compute kernel {name!r} has no fused quant "
+                "epilogue (it needs split_k 1, no persistent tiles and row-major "
+                "A); drop y_scale_out or pick another kernel"
+            )
+        if m:
+            from aiter.utility import dtypes
+
+            run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
+                XQ[:, 0],
+                WQ[0],
+                x_scale[:, 0].view(dtypes.fp8_e8m0),
+                w_scale[0].view(dtypes.fp8_e8m0),
+                Out[:, 0],
+                name,
+                w_scale_32x32=w_scale_32x32,
+                batch=b,
+                y_scale_out=y_scale_out,
+            )
+        return Out
     cfg = parse_bmm_mx32_kernel_name(name)
     if cfg is None:
         raise ValueError(f"[FlyDSL gfx1250 bmm] unrecognised kernelName: {name!r}")
@@ -489,10 +633,11 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         False,  # a_scale_preshuffled
         bool(w_scale_32x32),
         k_tail,
+        fused,  # fuse_quant_out
     )
     # Cached CompiledFunction per constexpr set; see _run_compiled.
     _run_compiled(
-        _launch_gemm_a8w8,
+        gemm_a8w8_launcher.lazy(),
         _ptr_arg(Out),
         _ptr_arg(XQ),
         _ptr_arg(WQ),
@@ -524,6 +669,8 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         False,  # a_scale_preshuffled
         bool(w_scale_32x32),
         k_tail,
+        _ptr_arg(y_scale_out) if fused else _ptr_arg(Out),  # arg_scale_out
+        fused,  # fuse_quant_out
         specialization_key=bmm_spec,
     )
     return Out
@@ -598,7 +745,7 @@ def run_bmm_a8w8_mxfp8_128_gfx1250(
     )
     # Cached CompiledFunction per constexpr set; see _run_compiled.
     _run_compiled(
-        _launch_gemm_a8w8,
+        gemm_a8w8_launcher.lazy(),
         _ptr_arg(Out),
         _ptr_arg(XQ),
         _ptr_arg(WQ),
@@ -626,6 +773,11 @@ def run_bmm_a8w8_mxfp8_128_gfx1250(
         True,  # batched
         preload_ks,
         b,
+        False,  # a_preshuffle
+        False,  # a_scale_preshuffled
+        False,  # b_scale_32x32
+        False,  # k_tail
+        _ptr_arg(Out),  # arg_scale_out
         specialization_key=bmm_spec,
     )
     return Out

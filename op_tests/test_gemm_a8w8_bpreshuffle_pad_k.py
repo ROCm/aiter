@@ -3,6 +3,7 @@
 
 import argparse
 import itertools
+import sys
 
 import pandas as pd
 import pytest
@@ -38,6 +39,119 @@ def test_preshuffle_flat_buffers_stay_below_4gib():
         _check_preshuffle_flat_buffer_capacity(65536, 16, 65536, 1, 1, 2)
     with pytest.raises(RuntimeError, match="B buffer.*fewer than 4 GiB"):
         _check_preshuffle_flat_buffer_capacity(16, 65536, 65536, 1, 1, 2)
+
+
+@pytest.mark.parametrize(
+    "m, n, k, kernel_name, backend",
+    [
+        # Kimi-K3's 6144x7168 M=8192 row, which padded-M lookup returns for
+        # every M > 8192.
+        (65536, 6144, 7168, "128x256x128_F8_F8_B16_1x2x4x2_default", "flydsl"),
+        (65537, 6144, 7168, "128x256x128_F8_F8_B16_1x2x4x2_default", "ck"),
+        # Past M=174592 the bf16 output, padded to 256 rows, reaches 2 GiB and
+        # CK writes wrong rows, so the FlyDSL launcher raises instead.
+        (174592, 6144, 7168, "128x256x128_F8_F8_B16_1x2x4x2_default", "ck"),
+        (174593, 6144, 7168, "128x256x128_F8_F8_B16_1x2x4x2_default", "flydsl"),
+        # The 57344x8192 M=8192 row on main: the output is past 2 GiB here.
+        (65537, 57344, 8192, "256x128x128_F8_F8_B16_1x2x0x2_default", "flydsl"),
+    ],
+)
+@pytest.mark.parametrize("stride", [1, 2], ids=["dense", "strided"])
+def test_flydsl_bpreshuffle_row_falls_back_to_ck_above_m_max(
+    monkeypatch, m, n, k, kernel_name, backend, stride
+):
+    from aiter.ops.flydsl import gemm_kernels
+
+    row = {
+        "libtype": "flydsl",
+        "splitK": 0,
+        "kernelName": f"flydsl_bpreshuflle_{kernel_name}",
+    }
+    # Meta tensors stand in for activations and outputs of several GiB. A
+    # K-strided XQ (a view of every other column) and row-strided scale views
+    # must reach CK made contiguous.
+    xq = torch.empty((m, k * stride), device="meta", dtype=dtypes.fp8)[:, ::stride]
+    wq = torch.empty((n, k), device="meta", dtype=dtypes.fp8)
+    x_scale, w_scale = (
+        torch.empty((rows, stride), device="meta", dtype=torch.float32)[:, :1]
+        for rows in (m, n)
+    )
+    out = torch.empty((m, n), device="meta", dtype=torch.bfloat16)
+    seen = []
+
+    def fake_flydsl(*args, **kwargs):
+        seen.append("flydsl")
+
+    def fake_ck(XQ, WQ, x_scale, w_scale, Y, splitK=0):
+        assert all(t.is_contiguous() for t in (XQ, WQ, x_scale, w_scale))
+        seen.append("ck")
+        return Y
+
+    # gfx1250 routes every kernel name to its WMMA backend before the M-limit check.
+    monkeypatch.setattr(gemm_mod, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(gemm_kernels, "flydsl_preshuffle_gemm_a8", fake_flydsl)
+    monkeypatch.setattr(gemm_mod, "gemm_a8w8_bpreshuffle_ck", fake_ck)
+
+    got = gemm_mod.gemm_a8w8_bpreshuffle_flydsl(
+        xq, wq, x_scale, w_scale, out, row, None
+    )
+
+    assert gemm_kernels.PRESHUFFLE_M_MAX == 65536
+    assert seen == [backend]
+    assert got is out
+
+
+@pytest.mark.parametrize(
+    "m, n, k, kernel_name, backend",
+    [
+        # Kimi-K3's 2112x7168 M=1 row; 7168 = 7 * 1024 but 8192 is not.
+        (1, 2112, 7168, "16x64x512_F8_F8_B16_1x2x0x2_default_ks7", "flydsl"),
+        (1, 2112, 8192, "16x64x512_F8_F8_B16_1x2x0x2_default_ks7", "ck"),
+        # K/split_k must also stay a multiple of tile_k.
+        (1, 2112, 7040, "16x64x512_F8_F8_B16_1x2x0x2_default_ks2", "ck"),
+        (1, 2112, 8192, "16x64x512_F8_F8_B16_1x2x0x2_default_ks4", "flydsl"),
+        # Oversized M with an incompatible padded K must not reach CK, whose
+        # output is wrong past 2 GiB: the FlyDSL error is raised instead.
+        (175000, 6144, 7232, "128x256x128_F8_F8_B16_1x2x4x2_default", "flydsl"),
+        (65537, 6144, 7232, "128x256x128_F8_F8_B16_1x2x4x2_default", "ck"),
+    ],
+)
+@pytest.mark.parametrize("stride", [1, 2], ids=["dense", "strided"])
+def test_flydsl_bpreshuffle_split_k_falls_back_to_ck_when_k_not_divisible(
+    monkeypatch, m, n, k, kernel_name, backend, stride
+):
+    from aiter.ops.flydsl import gemm_kernels
+
+    row = {"kernelName": f"flydsl_bpreshuflle_{kernel_name}"}
+    xq = torch.empty((m, k), device="meta", dtype=dtypes.fp8)
+    wq = torch.empty((n, k), device="meta", dtype=dtypes.fp8)
+    # Row-strided scale views, e.g. backing[:, :1], must reach CK made contiguous.
+    x_scale, w_scale = (
+        torch.empty((rows, stride), device="meta", dtype=torch.float32)[:, :1]
+        for rows in (m, n)
+    )
+    out = torch.empty((m, n), device="meta", dtype=torch.bfloat16)
+    seen = []
+
+    def fake_ck(XQ, WQ, x_scale, w_scale, Y, splitK=0):
+        assert x_scale.is_contiguous() and w_scale.is_contiguous()
+        seen.append("ck")
+        return Y
+
+    monkeypatch.setattr(gemm_mod, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(
+        gemm_kernels,
+        "flydsl_preshuffle_gemm_a8",
+        lambda *args, **kwargs: seen.append("flydsl"),
+    )
+    monkeypatch.setattr(gemm_mod, "gemm_a8w8_bpreshuffle_ck", fake_ck)
+
+    got = gemm_mod.gemm_a8w8_bpreshuffle_flydsl(
+        xq, wq, x_scale, w_scale, out, row, None
+    )
+
+    assert seen == [backend]
+    assert got is out
 
 
 def test_two_wave_vgpr_estimate_uses_128_threads():
@@ -198,7 +312,7 @@ def test_gemm_a8w8_bpreshuffle_pads_activation_for_flydsl(monkeypatch):
         seen["config_shape"] = (m, n, k)
         return {"libtype": "flydsl", "splitK": 0, "kernelName": "fake"}
 
-    def fake_flydsl(XQ, WQ, x_scale, w_scale, Y, config):
+    def fake_flydsl(XQ, WQ, x_scale, w_scale, Y, config, bias):
         seen["x_shape"] = tuple(XQ.shape)
         seen["tail_is_zero"] = bool((XQ[:, 96:].to(torch.float32) == 0).all())
         return Y
@@ -223,6 +337,98 @@ def test_gemm_a8w8_bpreshuffle_rejects_short_weight_k():
 
     with pytest.raises(RuntimeError, match="WQ K >= XQ K"):
         gemm_mod.gemm_a8w8_bpreshuffle(xq, wq, x_scale, w_scale, dtype=torch.bfloat16)
+
+
+def _fp8_operands(m, n, k):
+    torch.manual_seed(0)
+    xq, x_scale = aiter.pertoken_quant(
+        torch.randn((m, k), dtype=dtypes.bf16), quant_dtype=dtypes.fp8
+    )
+    wq, w_scale = aiter.pertoken_quant(
+        torch.randn((n, k), dtype=dtypes.bf16), quant_dtype=dtypes.fp8
+    )
+    return xq, x_scale, wq, w_scale
+
+
+@pytest.mark.parametrize("k", [352, 704])
+def test_cktile_rejects_k_off_warp_tile(k):
+    """The untuned CKTile kernel (warp tile 16x16x64) misread the preshuffled
+    weight at K % 64 == 32 (K=352: 99% of C wrong); it must refuse that K.
+    K=704 is exact for this 64-wide default only: a warp-tile-128 instance
+    must refuse it (see test_cktile_tune_needs_k_multiple_of_warp_tile_128)."""
+    if get_gfx() not in SUPPORTED_GFX:
+        pytest.skip(f"CKTile bpreshuffle is not built for {get_gfx()}")
+    m, n = 32, 4096
+    xq, x_scale, wq, w_scale = _fp8_operands(m, n, k)
+    wq_shuffled = shuffle_weight(wq, layout=(16, 16))
+    out = torch.empty((m, n), dtype=dtypes.bf16)
+    if k % 64:
+        with pytest.raises(RuntimeError, match="multiple of its warp-tile K"):
+            aiter.gemm_a8w8_bpreshuffle_cktile(
+                xq, wq_shuffled, x_scale, w_scale, out, 0
+            )
+        return
+    aiter.gemm_a8w8_bpreshuffle_cktile(xq, wq_shuffled, x_scale, w_scale, out, 0)
+    ref = run_torch(xq, x_scale, wq, w_scale)
+    err = checkAllclose(ref.float(), out.float(), rtol=1e-2, atol=1e-2)
+    assert err == 0, err
+
+
+@pytest.mark.parametrize("pad_k_to", [32, 128])
+def test_cktile_pad_k_to_off_warp_tile(monkeypatch, pad_k_to):
+    """The public route to the bug: gemm_a8w8_bpreshuffle runs an untuned
+    weight from shuffle_weight(..., pad_k_to=P) on the default CKTile kernel
+    (warp-tile K 64) at the padded K. P=32 turns K=340 into K=352, where that
+    kernel returned 87-99% of C wrong; it must raise. P=128 gives K=384 and
+    must match the reference over the logical K."""
+    if get_gfx() not in SUPPORTED_GFX:
+        pytest.skip(f"CKTile bpreshuffle is not built for {get_gfx()}")
+    # A tuned row for this shape would move it off the default CKTile kernel.
+    monkeypatch.setattr(
+        gemm_mod, "get_GEMM_config_with_quant_type", lambda *args, **kwargs: None
+    )
+    m, n, k = 32, 4096, 340
+    xq, x_scale, wq, w_scale = _fp8_operands(m, n, k)
+    wq_padded = shuffle_weight(wq, layout=(16, 16), pad_k_to=pad_k_to)
+    if wq_padded.shape[-1] % 64:
+        with pytest.raises(RuntimeError, match="multiple of its warp-tile K"):
+            gemm_mod.gemm_a8w8_bpreshuffle(
+                xq, wq_padded, x_scale, w_scale, dtype=dtypes.bf16
+            )
+        return
+    out = gemm_mod.gemm_a8w8_bpreshuffle(
+        xq, wq_padded, x_scale, w_scale, dtype=dtypes.bf16
+    )
+    ref = run_torch(xq, x_scale, wq, w_scale)
+    err = checkAllclose(ref.float(), out.float(), rtol=1e-2, atol=1e-2)
+    assert err == 0, err
+
+
+@pytest.mark.parametrize("k", [704, 768])
+def test_cktile_tune_needs_k_multiple_of_warp_tile_128(k):
+    """The gfx950 tune candidates and tuned CKTile rows use warp-tile K 128.
+    Tune kernel 0 (128x128x128, warp tile 16x16x128) returned wrong output at
+    K=704, which the 64-wide default runs exact; it must refuse that K.
+    K=768 is exact. The CI selection in __main__ leaves this test out,
+    because it JIT-builds the full CKTile tune module."""
+    if get_gfx() != "gfx950":
+        pytest.skip("tune kernel 0 has warp-tile K 128 only on gfx950")
+    m, n = 32, 4096
+    xq, x_scale, wq, w_scale = _fp8_operands(m, n, k)
+    wq_shuffled = shuffle_weight(wq, layout=(16, 16))
+    out = torch.empty((m, n), dtype=dtypes.bf16)
+    if k % 128:
+        with pytest.raises(RuntimeError, match=r"warp-tile K \(128\)"):
+            aiter.gemm_a8w8_bpreshuffle_cktile_tune(
+                xq, wq_shuffled, x_scale, w_scale, out, 0, 0
+            )
+        return
+    aiter.gemm_a8w8_bpreshuffle_cktile_tune(
+        xq, wq_shuffled, x_scale, w_scale, out, 0, 0
+    )
+    ref = run_torch(xq, x_scale, wq, w_scale)
+    err = checkAllclose(ref.float(), out.float(), rtol=1e-2, atol=1e-2)
+    assert err == 0, err
 
 
 def _padded_k_backend(m, n, k, w_k):
@@ -357,6 +563,125 @@ def test_gemm_a8w8_bpreshuffle_padded_k_matches_reference(device, backend, mnk):
     assert ret["a8w8_bpreshuffle err"] <= TOL_ERR_RATIO, ret
 
 
+# (case id, tuned FlyDSL kernelName, (m, n, k, w_k)) per (gfx, cu_num) table: Kimi-K3
+# FlyDSL rows the launcher rejects, so gemm_a8w8_bpreshuffle_flydsl hands them to CK.
+_FLYDSL_CK_FALLBACK_CASES = {
+    ("gfx950", 256): [
+        # M=65537 > PRESHUFFLE_M_MAX takes the M=8192 row through padded-M lookup.
+        (
+            "m-above-max",
+            "flydsl_bpreshuflle_128x256x128_F8_F8_B16_1x2x4x2_default",
+            (65537, 6144, 7168, 7168),
+        ),
+        # The logical-K _ks7 row on a weight padded to K=8192, which 7 does not divide.
+        (
+            "padded-k-split-k",
+            "flydsl_bpreshuflle_16x64x512_F8_F8_B16_1x2x0x2_default_ks7",
+            (1, 2112, 7168, 8192),
+        ),
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    "device,kernel_name,mnk",
+    [(dev, *c[1:]) for dev, cases in _FLYDSL_CK_FALLBACK_CASES.items() for c in cases],
+    ids=[
+        f"{gfx}-cu{cu}-{c[0]}"
+        for (gfx, cu), cases in _FLYDSL_CK_FALLBACK_CASES.items()
+        for c in cases
+    ],
+)
+def test_gemm_a8w8_bpreshuffle_flydsl_ck_fallback_matches_reference(
+    monkeypatch, device, kernel_name, mnk
+):
+    if (get_gfx(), get_cu_num()) != device:
+        pytest.skip(f"rows are picked from the {device[0]} cu_num={device[1]} table")
+    from aiter.ops.flydsl import gemm_kernels
+
+    m, n, k, w_k = mnk
+    config = gemm_mod.get_GEMM_config_with_quant_type(
+        m, n, k, dtypes.fp8, AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE
+    )
+    assert (
+        config is not None and config["kernelName"] == kernel_name
+    ), f"M={m} N={n} K={k} no longer selects {kernel_name}; pick another row"
+
+    seen = []
+    ck, flydsl = (
+        gemm_mod.gemm_a8w8_bpreshuffle_ck,
+        gemm_kernels.flydsl_preshuffle_gemm_a8,
+    )
+
+    def record_ck(*args, **kwargs):
+        seen.append("ck")
+        return ck(*args, **kwargs)
+
+    def record_flydsl(*args, **kwargs):
+        seen.append("flydsl")
+        return flydsl(*args, **kwargs)
+
+    monkeypatch.setattr(gemm_mod, "gemm_a8w8_bpreshuffle_ck", record_ck)
+    monkeypatch.setattr(gemm_kernels, "flydsl_preshuffle_gemm_a8", record_flydsl)
+
+    ret = test_gemm_a8w8_bpreshuffle_pad_k(m, n, k, w_k, dtypes.bf16)
+
+    assert set(seen) == {"ck"}, seen
+    assert ret["a8w8_bpreshuffle err"] <= TOL_ERR_RATIO, ret
+
+
+@pytest.mark.parametrize(
+    "device,kernel_name,mnk",
+    [(dev, *c[1:]) for dev, cases in _FLYDSL_CK_FALLBACK_CASES.items() for c in cases],
+    ids=[
+        f"{gfx}-cu{cu}-{c[0]}"
+        for (gfx, cu), cases in _FLYDSL_CK_FALLBACK_CASES.items()
+        for c in cases
+    ],
+)
+def test_gemm_a8w8_bpreshuffle_flydsl_ck_fallback_strided_scales(
+    device, kernel_name, mnk
+):
+    """Row-strided scale views through the CK fallback match contiguous scales.
+
+    CK reads the scales through raw pointers, so a view such as backing[:, :1]
+    gave wrongly scaled rows unless the fallback makes it contiguous.
+    """
+    if (get_gfx(), get_cu_num()) != device:
+        pytest.skip(f"rows are picked from the {device[0]} cu_num={device[1]} table")
+    m, n, k, w_k = mnk
+    config = gemm_mod.get_GEMM_config_with_quant_type(
+        m, n, k, dtypes.fp8, AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BPRESHUFFLE_FILE
+    )
+    assert (
+        config is not None and config["kernelName"] == kernel_name
+    ), f"M={m} N={n} K={k} no longer selects {kernel_name}; pick another row"
+    torch.manual_seed(0)
+    xq = torch.randn((m, k), dtype=dtypes.bf16).to(dtypes.fp8)
+    wq = shuffle_weight(
+        torch.randn((n, k), dtype=dtypes.bf16).to(dtypes.fp8),
+        layout=(16, 16),
+        pad_k_to=w_k,
+    )
+    x_scale = (torch.rand((m, 2), dtype=torch.float32) + 0.5)[:, :1]
+    w_scale = (torch.rand((n, 2), dtype=torch.float32) + 0.5)[:, :1]
+
+    got = gemm_mod.gemm_a8w8_bpreshuffle(xq, wq, x_scale, w_scale, dtype=dtypes.bf16)
+    want = gemm_mod.gemm_a8w8_bpreshuffle(
+        xq, wq, x_scale.contiguous(), w_scale.contiguous(), dtype=dtypes.bf16
+    )
+    # Same kernel on the same values: the outputs must match bit for bit.
+    err = checkAllclose(
+        want.to(dtypes.fp32),
+        got.to(dtypes.fp32),
+        rtol=0,
+        atol=0,
+        tol_err_ratio=0,
+        msg=f"strided scales: M={m} N={n} K={k}->{w_k} ",
+    )
+    assert err == 0, err
+
+
 def main():
     if get_gfx() not in SUPPORTED_GFX:
         aiter.logger.warning(
@@ -383,7 +708,9 @@ def main():
         type=dtypes.str2tuple,
         nargs="*",
         default=[
-            c[2] for c in _PADDED_K_CASES.get((get_gfx(), get_cu_num()), _UNTUNED_CASES)
+            c[2]
+            for c in _PADDED_K_CASES.get((get_gfx(), get_cu_num()), _UNTUNED_CASES)
+            + _FLYDSL_CK_FALLBACK_CASES.get((get_gfx(), get_cu_num()), [])
         ],
         help="""Shape m,n,k,w_k: k is the activation K, w_k the padded weight K.
     e.g.: -s 37,1280,448,512""",
@@ -404,3 +731,10 @@ def main():
 
 if __name__ == "__main__":
     main()
+    # CI runs this file with python3, which skips its pytest functions; run the
+    # FlyDSL-to-CK fallback and CKTile K checks here so CI exercises them.
+    sys.exit(
+        pytest.main(
+            [__file__, "-q", "-k", "falls_back or ck_fallback or off_warp_tile"]
+        )
+    )

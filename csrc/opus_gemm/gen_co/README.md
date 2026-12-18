@@ -98,8 +98,22 @@ is retained as historical context in [NAMED_REG_VALIDATION.md](NAMED_REG_VALIDAT
 
 ```
 gen_co/
-├── co_kernels.json        # THE source of truth (see below)
+├── co_kernels_gfx1250.json # gfx1250 source of truth (see below)
+├── co_kernels_gfx950_a8w8_blockscale_bpreshuffle.json
+├── co_kernels_gfx950_a8w8_blockscale.json   # gfx950 MXFP8 plain-B NT / NN / TT / TN
+├── co_kernels_gfx950_a16w16.json
 ├── build_co.py            # the producer
+├── gfx950/
+│   ├── a8w8_blockscale_bpreshuffle/
+│   │   ├── <launcher_name>.co
+│   │   ├── build_info.json
+│   │   └── asm/           # debug listings, .gitignored
+│   ├── a8w8_blockscale_mxfp8/   # same layout
+│   └── a16w16/
+│       ├── <kid_name>_<nt|nn|tt|tn>.co
+│       ├── <kid_name>_tn_f32_acc.co   # direct kids: TN, fp32 C +=
+│       ├── build_info.json
+│       └── asm/           # debug listings, .gitignored
 └── gfx1250/
     ├── <launcher_name>.co  # bare amdhsa ELF, one kernel each   (tracked)
     ├── build_info.json     # compiler + flags + per-kernel metrics (tracked)
@@ -108,6 +122,27 @@ gen_co/
         ├── <launcher_name>.s    # compiler -S output
         └── <launcher_name>.dis  # llvm-objdump of the .co itself
 ```
+
+The gfx950 blockscale MXFP8 bpreshuffle manifest is
+`gen_co/co_kernels_gfx950_a8w8_blockscale_bpreshuffle.json`. Its images and
+`build_info.json` use the `gfx950/a8w8_blockscale_bpreshuffle/` directory.
+The default output of `build_co.py --arch gfx950` uses this layout.
+`OPUS_GEN_CO_DIR` points to the `gen_co/` root; Python registration and the C++
+host launcher append
+`gfx950/a8w8_blockscale_bpreshuffle/<launcher_name>.co`.
+The small-shape `direct_b` and `staged_b` families are generated through the JIT.
+
+gfx950 has a second CO family, `a8w8_blockscale_mxfp8`: the MXFP8 1x128 blockscale
+GEMM on plain (not shuffled) A and B in the NT / NN / TT / TN layouts. It has its own
+manifest (`gen_co/co_kernels_gfx950_a8w8_blockscale.json`), its own kid space (0-31:
+NT 0-7, NN 8-15, TT 16-23, TN 24-31) and its own image directory
+(`gfx950/a8w8_blockscale_mxfp8/`). `build_co.py --arch gfx950 --family` selects the family
+the build and its `--kids` refer to: `a8w8_blockscale_bpreshuffle` (the default) or
+`a8w8_blockscale_mxfp8`. See [Rebuilding](#rebuilding) for the exact command.
+
+The gfx950 a16w16 4-wave manifest is `gen_co/co_kernels_gfx950_a16w16.json`: one
+image per (kid, layout NT/NN/TT/TN) in `gfx950/a16w16/`, built with
+`build_co.py --arch gfx950 --family a16w16`.
 
 `<launcher_name>` is the same string three times over — the `.co` filename, the
 `extern "C"` kernel symbol inside it, and the host launcher symbol — because all
@@ -228,6 +263,36 @@ The reference for the 1024-VGPR entry is **`va_vdst0` = 21 and `wmma_dst_hi` =
 is deliberately no threshold on VGPR count any more — with several budgets in
 the table there is no single number that means "the pin worked".
 
+### gfx950 `a8w8_blockscale_mxfp8`
+
+The 32 images and `build_info.json` in `gfx950/a8w8_blockscale_mxfp8/` are what this
+command writes, from the repository root:
+
+```sh
+python3 csrc/opus_gemm/gen_co/build_co.py --arch gfx950 --family a8w8_blockscale_mxfp8 \
+    --llvm-bin /path/to/llvm/build/bin \
+    --out-dir csrc/opus_gemm/gen_co/gfx950/a8w8_blockscale_mxfp8 --fail-on-spill
+```
+
+`--llvm-bin` is a build of
+[`yuyzhang512/llvm-project`](https://github.com/yuyzhang512/llvm-project) with the
+AGPR pin attributes; the commit that built the tracked images is recorded as
+`device_clang` in `build_info.json`. Add `--kids 0,9` to rebuild a subset (into
+another `--out-dir`: a subset build writes a `build_info.json` of that subset only).
+
+The build is reproducible bit for bit: the manifest gives every entry
+`-fuse-cuid=none`, without which clang derives the compilation-unit id from the
+path of the generated source, a temporary directory. The same compiler therefore
+reproduces each `co_sha256` of `build_info.json`, from any checkout path, and
+`op_tests/test_opus_co_integration.py::test_gfx950_mxfp8_shipped_co_images_match_build_info`
+checks the tracked images against those hashes. `--fail-on-spill` keeps the family at
+zero VGPR / SGPR spills and no scratch, which the same test asserts; the builder also
+checks that every MFMA A / B operand is an AGPR range filled by an LDS read (the
+entries' `pin_mask`).
+
+To try rebuilt images without replacing the tracked ones, build into
+`<root>/gfx950/a8w8_blockscale_mxfp8/` and run with `OPUS_GEN_CO_DIR=<root>`.
+
 ## Regular and A0 strict roots
 
 All 221 regular images under `gfx1250/` are rebuilt with the hybrid compiler.
@@ -237,23 +302,58 @@ previous explicit-candidate path. The additional 221 A0 images are separate:
 | runtime image root | compiler target | ELF processor |
 |---|---|---|
 | `gen_co/` or `gen_co/named_reg/` | `gfx1250` | `0x49` |
-| `gen_co/gfx1250-a0/` | `gfx1250-strict` | `0xeb` |
+| `gen_co/gfx1250-strict/` | `gfx1250-strict` | `0xeb` |
 
-The runtime architecture remains `gfx1250`; strict is a distinct compiler CPU,
-not a runtime architecture name or a relabelled regular object. Both profiles retain
-exactly the same manifest kids, symbols and 64-byte ABI.
+The A0 profile is compiled with `--offload-arch=gfx1250-strict` and stored under
+`gfx1250-strict/`. The runtime id may still be reported as `gfx1250` by older
+`rocm_agent_enumerator` builds, or as `gfx1250-strict` by newer ROCr stacks; the
+loader accepts both and keeps one logical CO set. Both profiles retain exactly
+the same manifest kids, symbols and 64-byte ABI.
 
 The default loader now selects per **current HIP device** using its ASIC
 Revision (the same HSA field printed by `rocminfo`, not PCI/chip revision):
-`0x0` selects `gen_co/gfx1250-a0/`; `0x1` and later select
+`0x0` selects `gen_co/gfx1250-strict/`; `0x1` and later select
 `gen_co/gfx1250/`. No stepping-specific kid or manual environment setting is
 needed. The lookup uses HIP device ordinals, so visibility remapping and mixed
 A0/B0 nodes do not use a node-wide minimum.
 
-`OPUS_GEN_CO_DIR` can name a combined root containing `gfx1250-a0/` and
-`gfx1250/`, or a direct profile leaf such as `gen_co/gfx1250-a0/`. A direct leaf
+`OPUS_GEN_CO_DIR` can name a combined root containing `gfx1250-strict/` and
+`gfx1250/`, or a direct profile leaf such as `gen_co/gfx1250-strict/`. A direct leaf
 is read without adding another subdirectory, but its ELF processor must match the detected
 stepping. Missing/wrong A0 images fail clearly rather than falling back to B0.
+
+If the strict image exists but the installed HIP runtime is too old to load it
+(`hipErrorNoBinaryForGpu` / `invalid device function`, HIP `< 7.16.26385`), the
+loader falls back once per process to the regular `gfx1250/` image of the same
+symbol and prints a warning. This keeps old A0 nodes running; the regular
+schedule is not the A0-tuned one, so upgrade to ROCm 10.1.0 release (HIP
+`>= 7.16.26385`) to get the strict kernels. On that runtime strict stays the
+first choice and no fallback occurs. A missing file or a wrong ELF profile is
+still a hard error and never silently selects another profile.
+
+### `gfx1250-strict` runtime id at the OPUS CO call
+
+During the strict-ISA reporting transition the same A0 device can be named
+`gfx1250` (`rocm_agent_enumerator`, used by current HIP builds and aiter CI) or
+`gfx1250-strict` (`rocminfo`/HIP device properties on stacks with native strict
+reporting). Arch probes keep reporting the real id; only the CO call itself
+ignores the distinction, because the CO images are the same logical `gfx1250`
+set:
+
+- the CO loader (`select_image`, `select_regular_fallback`) accepts both ids,
+  selects the profile from the ASIC Revision, and still falls back to the
+  regular image on old runtimes;
+- OPUS A16W16 launch planning resolves **CO kids only** through the base
+  `gfx1250` family when the real id is `gfx1250-strict`; non-CO kids and all
+  other OPUS kernels keep the real id.
+
+Nothing outside the CO call changes: arch detection, shared JIT probes,
+`GPU_ARCHS`/build targets, registry keys, tuned-CSV lookup and the JIT codegen
+path keep their existing behaviour. For JIT builds during the transition, keep
+setting `GPU_ARCHS=gfx1250`. One CO set serves both runtime ids; do not create
+per-runtime-id CO directories, and keep
+`build_co.py --offload-arch=gfx1250-strict` as the way A0-tuned images are
+produced.
 
 ```sh
 # Default automatic selection; do not set a stepping-specific root.
@@ -262,7 +362,7 @@ python3 -m pytest -q op_tests/test_opus_co_integration.py
 # Optional explicit combined root; selection remains device-aware:
 export OPUS_GEN_CO_DIR="$PWD/csrc/opus_gemm/gen_co"
 
-# Rebuild A0 separately; the default output is gen_co/gfx1250-a0/:
+# Rebuild A0 separately; the default output is gen_co/gfx1250-strict/:
 python3 csrc/opus_gemm/gen_co/build_co.py --llvm-bin /path/to/hybrid/bin \
     --offload-arch=gfx1250-strict --fail-on-spill
 ```
@@ -293,7 +393,7 @@ candidate/A0 `asm/` directories are excluded from wheels as well.
 ## Runtime
 
 [`opus_co_launch_gfx1250.cuh`](../include/gfx1250/opus_co_launch_gfx1250.cuh)
-selects `$OPUS_GEN_CO_DIR/gfx1250-a0/<name>.co` for current-device ASIC
+selects `$OPUS_GEN_CO_DIR/gfx1250-strict/<name>.co` for current-device ASIC
 Revision 0, or `$OPUS_GEN_CO_DIR/gfx1250/<name>.co` for Revision 1 and later
 (direct-profile overrides are validated too). It registers once per device and
 resolved path, then launches via `AiterAsmKernelFast` + `hipDrvLaunchKernelEx`.

@@ -16,8 +16,10 @@
 #include "ck_tile/core.hpp"
 #endif
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <hip/hip_runtime.h>
 #include <iostream>
@@ -26,9 +28,21 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #ifdef AITER_EMBEDDED_HSA_HEADER
 #include AITER_EMBEDDED_HSA_HEADER
+#endif
+
+// ROCm 6.x HIP headers do not declare __syncwarp(); ROCm 7 does. Same lowering as the
+// ROCm 7 version: wavefront-scope release fence, wave barrier, acquire fence.
+#if defined(__HIPCC__) && defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR < 7
+__device__ __forceinline__ void __syncwarp()
+{
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+}
 #endif
 
 namespace aiter_detail {
@@ -209,7 +223,8 @@ extern "C" void __hipRegisterFunction(void* module,
 // ---- gfx1250 asm B0-only gate ------------------------------------------------
 // Gates the shipped asm code objects only; the OPUS .co path is not gated.
 
-// Soft (non-aborting): false only when a gfx1250 A0 (asicRevision 0) is seen.
+// Soft (non-aborting): false when gfx1250-strict or a legacy gfx1250 A0
+// (asicRevision 0) is seen.
 // Undeterminable arch -> true (the load-site gate is the hard stop). Callers
 // also use it to pick a fallback path (e.g. fmha_v3_bwd -> CK).
 //
@@ -217,9 +232,20 @@ extern "C" void __hipRegisterFunction(void* module,
 // aiter/jit/utils/chip_info.py: every visible device is scanned and the lowest
 // stepping wins, so the answer does not depend on which device is current when
 // a kernel happens to be loaded (asm kernels are cached process-wide by name).
+static inline bool gfx1250_a0_asm_allowed()
+{
+    static const bool allowed = [] {
+        const char* e = std::getenv("AITER_GFX1250_A0_ALLOW_ASM");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return allowed;
+}
+
 static inline bool is_gfx1250_asm_supported()
 {
     static const bool supported = [] {
+        if(gfx1250_a0_asm_allowed())
+            return true;
         int count = 0;
         if(hipGetDeviceCount(&count) != hipSuccess)
             return true; // cannot tell -> do not over-block
@@ -232,6 +258,8 @@ static inline bool is_gfx1250_asm_supported()
             size_t colon_pos = arch.find(':');
             if(colon_pos != std::string::npos)
                 arch = arch.substr(0, colon_pos);
+            if(arch == "gfx1250-strict")
+                return false; // strict is the compiler/runtime identity for A0
             if(arch != "gfx1250")
                 continue;
             if(prop.asicRevision < 1) // gfx1250: shipped asm is B0+ only
@@ -272,7 +300,7 @@ static inline bool is_gfx1250_asm_a0_ok(const char* kernel_name)
     if(is_gfx1250_asm_supported() || is_gfx1250_asm_a0_ok(kernel_name))
         return;
     std::string msg = std::string(kernel_name ? kernel_name : "<unknown>") +
-                      " asm code object targets gfx1250 B0+; running device is gfx1250 A0.";
+                      " asm code object targets gfx1250 B0+; running device is MI450 A0 (gfx1250-strict, or gfx1250 asicRevision 0).";
     std::cerr << "[AITER] " << msg << std::endl;
     throw std::runtime_error(std::move(msg));
 }
@@ -586,14 +614,12 @@ static const std::string get_gpu_arch()
 
     std::string arch_full = dev_prop.gcnArchName;
     size_t colon_pos      = arch_full.find(':');
-    if(colon_pos != std::string::npos)
-    {
-        return arch_full.substr(0, colon_pos);
-    }
-    else
-    {
-        return arch_full;
-    }
+    std::string arch =
+        colon_pos != std::string::npos ? arch_full.substr(0, colon_pos) : arch_full;
+    // With the A0 opt-in, gfx1250-strict loads the gfx1250 asm code objects.
+    if(arch == "gfx1250-strict" && gfx1250_a0_asm_allowed())
+        return "gfx1250";
+    return arch;
 }
 
 static inline bool is_fp8_ocp_arch()
@@ -644,13 +670,71 @@ struct WarpSizeValue
 // it will take the host-pass fallback path and cause a compile error.
 inline constexpr WarpSizeValue WARP_SIZE{};
 
+#if HIP_VERSION_MAJOR < 7
+// hipDeviceAttributePciChipId only exists from ROCm 7.0. Before that, take the
+// PCI device id that KFD reports for the GPU node at the same PCI location (the
+// node ROCr reads for the attribute). Returns 0 if no readable node matches.
+static inline int get_pci_chip_id_from_kfd_topology(int domain, int bus, int device)
+{
+    // location_id[15:0] is the PCI BDF (bus << 8 | device << 3 | function);
+    // partitioned (CPX/DPX/QPX) nodes also set the partition id in [31:28].
+    const long location = (static_cast<long>(bus) << 8) | (device << 3);
+    std::error_code ec;
+    for(std::filesystem::directory_iterator it("/sys/class/kfd/kfd/topology/nodes", ec), end;
+        !ec && it != end;
+        it.increment(ec))
+    {
+        // Skip unreadable nodes and malformed lines instead of misparsing them.
+        std::ifstream props(it->path() / "properties");
+        std::string line;
+        long node_domain = -1, node_location = -1, node_device_id = 0;
+        while(std::getline(props, line))
+        {
+            std::istringstream fields(line);
+            std::string key, value, extra;
+            if(!(fields >> key >> value) || (fields >> extra))
+                continue;
+            // Parse only the keys used here: others (unique_id) overflow long.
+            long* target = key == "domain"        ? &node_domain
+                           : key == "location_id" ? &node_location
+                           : key == "device_id"   ? &node_device_id
+                                                  : nullptr;
+            if(target == nullptr)
+                continue;
+            char* parsed_end  = nullptr;
+            errno             = 0;
+            const long parsed = std::strtol(value.c_str(), &parsed_end, 10);
+            if(errno == 0 && *parsed_end == '\0' && parsed >= 0)
+                *target = parsed;
+        }
+        // CPU nodes report device_id 0. Older kernels do not export domain.
+        if(node_device_id != 0 && node_location >= 0 && (node_location & 0xFFF8L) == location &&
+           (node_domain < 0 || node_domain == domain))
+            return static_cast<int>(node_device_id);
+    }
+    return 0;
+}
+#endif
+
 static int get_pci_chip_id()
 {
     static const int chip_id = []() {
         hipDevice_t dev;
         int id = 0;
         HIP_CALL(hipGetDevice(&dev));
+#if HIP_VERSION_MAJOR >= 7
         HIP_CALL(hipDeviceGetAttribute(&id, hipDeviceAttributePciChipId, dev));
+#else
+        // PciDeviceId is the BDF device (slot) number, not the 0x74xx PCI device id.
+        int domain = 0, bus = 0, device = 0;
+        HIP_CALL(hipDeviceGetAttribute(&domain, hipDeviceAttributePciDomainID, dev));
+        HIP_CALL(hipDeviceGetAttribute(&bus, hipDeviceAttributePciBusId, dev));
+        HIP_CALL(hipDeviceGetAttribute(&device, hipDeviceAttributePciDeviceId, dev));
+        id = get_pci_chip_id_from_kfd_topology(domain, bus, device);
+        // Do not throw: this runs in a static initializer shared by every op.
+        if(id == 0)
+            AITER_LOG_WARNING("pciChipId: device " << dev << " not found in the KFD topology");
+#endif
         AITER_LOG_INFO("pciChipId: 0x" << std::hex << id << std::dec
                                        << ", CU count: " << get_num_cu_func());
         return id;
@@ -661,6 +745,9 @@ static int get_pci_chip_id()
 static bool is_mi308_device()
 {
     int chip_id = get_pci_chip_id();
+    // Chip id unknown (ROCm 6.x without a matching KFD node): MI308X has 80 CUs.
+    if(chip_id == 0)
+        return get_num_cu_func() == 80;
     return chip_id == 0x74a2 || chip_id == 0x74a8 || chip_id == 0x74b6 || chip_id == 0x74bc;
 }
 

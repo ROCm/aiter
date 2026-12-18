@@ -355,6 +355,12 @@ TUNER_FAMILIES = {
         # 12 DSV4 rows, distinct FlyDSL pairs. 600s died after token=512 OK.
         "timeout": 1800,
     },
+    "mqa_logits": {
+        "script": "csrc/mqa_logits/mqa_logits_tune.py",
+        "csv_pattern": "tuned_mqa_logits",
+        "exclude_patterns": ["untuned"],
+        "config_property": "AITER_CONFIG_MQA_LOGITS_FILE",
+    },
     "gradlib_bf16": {
         "script": "gradlib/gradlib/gemm_tuner.py",
         "csv_pattern": "bf16_tuned_gemm",
@@ -373,6 +379,12 @@ TUNER_FAMILIES = {
         "exclude_patterns": ["untuned"],
         "timeout": 1800,
         "config_property": "AITER_CONFIG_GDN_K5_OPT_FILE",
+    },
+    "paged_mqa_logits": {
+        "script": "csrc/paged_mqa_logits/paged_mqa_logits_tune.py",
+        "csv_pattern": "paged_mqa_logits_tuned",
+        "exclude_patterns": ["untuned"],
+        "config_property": "AITER_CONFIG_PAGED_MQA_LOGITS_FILE",
     },
 }
 
@@ -476,6 +488,9 @@ class TestRunConfig(unittest.TestCase):
     def test_fhmoe_dsv4(self):
         self._test_family("fhmoe_dsv4")
 
+    def test_mqa_logits(self):
+        self._test_family("mqa_logits")
+
     def test_gradlib_bf16(self):
         self._test_family("gradlib_bf16")
 
@@ -484,6 +499,9 @@ class TestRunConfig(unittest.TestCase):
 
     def test_gdn_k5_opt(self):
         self._test_family("gdn_k5_opt")
+
+    def test_paged_mqa_logits(self):
+        self._test_family("paged_mqa_logits")
 
 
 @unittest.skipUnless(_gpu_available(), "No GPU available")
