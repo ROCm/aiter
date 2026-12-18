@@ -289,25 +289,34 @@ def _build(profile_name, rows, heads, K, prep_name, gemm, hadamard):
     def check(label):
         results = call()
         torch.cuda.synchronize()
-        for r in range(3):
-            _exact(mono.projection(r), outs[r], f"{label} {'QKV'[r]} projection")
         factors = [None, None]
-        if row_factor is not None:
-            for r in range(2):
-                factors[r] = mono.factors(r).clone()
-                # The kernel adds the heads' partials in order.
-                total = torch.zeros(rows, device=device)
-                for h in range(heads):
-                    total = total + parts[r][0, :, h]
-                expected = row_factor.reference_finish(total, R)
-                err = checkAllclose(
-                    expected,
-                    factors[r],
-                    rtol=1e-6,
-                    atol=0,
-                    msg=f"{label} {'QK'[r]} factors: ",
-                )
-                assert err == 0, f"{label} {'QK'[r]} row factors differ from PyTorch"
+        failure = None
+        try:
+            for r in range(3):
+                _exact(mono.projection(r), outs[r], f"{label} {'QKV'[r]} projection")
+            if row_factor is not None:
+                for r in range(2):
+                    factors[r] = mono.factors(r).clone()
+                    # The kernel adds the heads' partials in order.
+                    total = torch.zeros(rows, device=device)
+                    for h in range(heads):
+                        total = total + parts[r][0, :, h]
+                    expected = row_factor.reference_finish(total, R)
+                    err = checkAllclose(
+                        expected,
+                        factors[r],
+                        rtol=1e-6,
+                        atol=0,
+                        msg=f"{label} {'QK'[r]} factors: ",
+                    )
+                    assert (
+                        err == 0
+                    ), f"{label} {'QK'[r]} row factors differ from PyTorch"
+        except Exception as exc:  # noqa: BLE001
+            failure = exc
+            traceback.print_exc()
+        # The reference push waits on every peer: no rank starts it alone.
+        agree(failure, f"{label} checks")
         inputs = []
         for r in range(3):
             value = outs[r].view(rows, R)
