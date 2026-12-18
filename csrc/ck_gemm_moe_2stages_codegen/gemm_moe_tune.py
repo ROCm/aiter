@@ -4468,7 +4468,7 @@ class FmoeTuner(TunerCommon):
             b_dtype_str = "bf16"
             # The a16w-mix port has no f16 output. AOT replay
             # (aiter.aot.flydsl.moe._caller_inputs) only has a QuantType.No
-            # bf16×bf16 recipe; f16 names would break PREBUILD_KERNELS=1.
+            # bf16xbf16 recipe; f16 names would break PREBUILD_KERNELS=1.
             out_dtype_str = "bf16"
             # The runtime wrapper passes waves_per_eu=None for registry entries
             # without the key; run_flydsl_stage1_out would otherwise time wpe=3.
@@ -9066,7 +9066,7 @@ class Mxfp4FlydslTuner(FmoeTuner):
             a_dtype=cfg["a_dtype"],
             out_dtype=cfg["out_dtype"],
             native_scale_layout=bm == 16,
-            act=cfg["act"],
+            act=cfg.get("gemm1_epilogue", cfg["act"]),
             situ_beta=situ_beta,
             situ_linear_beta=situ_linear_beta,
             swiglu_limit=runtime_swiglu_limit(swiglu_limit, cfg["act"]),
