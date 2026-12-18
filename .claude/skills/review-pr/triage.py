@@ -5,7 +5,8 @@ Replaces Step 3's self-applied prose checklist. Emits only the matching rules so
 the model reads ~12 instead of all of them.  Conservative: when a type cannot be decided
 structurally it is INCLUDED, never dropped.
 """
-import ast, difflib, re, sys, pathlib, collections
+import ast, difflib, json, re, sys, pathlib, collections
+import subprocess
 from collections import OrderedDict
 
 TIER = ("aiter/jit/core.py", "aiter/__init__.py", "aiter/fused_moe.py",
@@ -1054,13 +1055,19 @@ def derive(files, title="", raw_diff=""):
     INFRA = (".github/", "docs/", "3rdparty/", "third_party/", ".gitignore",
              "requirements", "README", "CONTRIBUTING", ".gitmodules",
              "setup.py", "conftest.py", "pyproject.toml", "hsa/")
+    # 3rdparty/ is INFRA, so a repin has to be seen before either shortcut below: otherwise a
+    # standalone repin, or one that only touches docs alongside, returns NONE and HK20 never runs.
+    repin = any(p.startswith("3rdparty/") and any(l.startswith("Subproject commit") for l in f["add"])
+                for p, f in files.items())
+    if repin:
+        hit("submodule-repin", "HK20")
     if paths and all(p.startswith(INFRA) or p.endswith((".md", ".txt", ".cfg", ".toml"))
                      or "/docs/" in p for p in paths):
-        return [("infra-only", "NONE")]
+        return t or [("infra-only", "NONE")]
     # Pure submodule / version-pointer bump: subproject commit lines and nothing else
     if add and all(re.match(r"^(Subproject commit|[0-9a-f]{40}$|.*version.*=)", l.strip())
                    for l in add.splitlines() if l.strip()):
-        return [("version-bump", "NONE")]
+        return t or [("version-bump", "NONE")]
 
     if any(f["new"] and (p.startswith("csrc/kernels/") or "/triton/" in p or "_gluon_kernels/" in p)
            for p, f in files.items()):
@@ -1070,14 +1077,14 @@ def derive(files, title="", raw_diff=""):
         return p.endswith((".cu", ".cuh", ".hip", ".h", ".hpp")) or \
                (p.endswith(".py") and any(k in p for k in KERNEL_PY))
     if any(not f["new"] and is_kernel(p) and (f["add"] or f["del"]) for p, f in files.items()):
-        hit("modified-kernel", "A1 B2 D1 D8 P6")   # D9 is scanner-backed, not read as prose
+        hit("modified-kernel", "A1 A4 B2 D1 D8 P6")   # D9 is scanner-backed, not read as prose
     if re.search(r"tl\.constexpr", add) or re.search(r"['\"]gfx\d+['\"]", add):
-        hit("new-routing-value", "B4 C4")
+        hit("new-routing-value", "A4 B4 C4")
     if any(p.endswith((".csv", ".yaml", ".yml")) or
            (p.endswith(".json") and ("config" in p or "tuned" in p)) for p in paths):
         hit("tuning-config", "D3 HK4")
-    if re.search(r"^\s*(el)?if .*(dtype|arch|layout|quant|backend)", add, re.M):
-        hit("dispatch-change", "B1 B3 B4 A3")
+    if re.search(r"^\s*(el)?if .*(dtype|arch|layout|quant|backend|activation)", add, re.M):
+        hit("dispatch-change", "A4 B1 B3 B4 A3")
     # Tier-1 proper: break it and `import aiter` is dead, which earns a full Step 4
     if any(p in ("aiter/__init__.py", "aiter/jit/core.py") for p in paths):
         hit("tier1-import-chain", "STEP4 E5 C5")
@@ -1102,7 +1109,7 @@ def derive(files, title="", raw_diff=""):
     if re.search(r"cuda\.Stream|stream=|wait_stream", add):
         hit("async-stream", "G1 G1b")
     if any("flydsl" in p.lower() for p in paths):
-        hit("flydsl", "D10 D10b D12 C5")
+        hit("flydsl", "D10 D10b D12 D13 D14 C5")
     # KERNEL_PY lists the triton and gluon paths and stops there, so a FlyDSL kernel was a
     # kernel to `flydsl` (D10, D10b -- compile-result handling) and to nothing else: 95 of
     # 600 open PRs edit aiter/ops/flydsl/kernels/*.py and derive neither kernel family, so
@@ -1111,7 +1118,7 @@ def derive(files, title="", raw_diff=""):
     # `tl.load`/`tl.store` without a mask, and there is no tl in FlyDSL.
     if any("aiter/ops/flydsl/kernels/" in p and p.endswith(".py") and (f["add"] or f["del"])
            for p, f in files.items()):
-        hit("flydsl-kernel", "A1 B8 D1 D8 D12 P6 C5")
+        hit("flydsl-kernel", "A1 A4 B8 D1 D8 D12 D13 D14 P6 C5")
     if any(d in p for p in paths for d in DOWNSTREAM):
         hit("downstream-op", "E4 E5 A2")   # A2 is the same shared-path condition
     if any("codegen" in p or p.startswith("csrc/cpp_itfs/") or p.endswith("Makefile")
@@ -1195,6 +1202,12 @@ def derive(files, title="", raw_diff=""):
         hit("nth-variant", "HK5")
     if uncollectable_test_file(raw_diff):
         hit("uncollectable-test", "HK12b")
+    # A multi-GPU test added or changed: its default run (what CI runs) must start one
+    # process group, and the PR description must carry its --full result. multigpu_test_
+    # evidence writes mgpu_tests.txt; see MGPU_DIR for why these two rules exist.
+    if any(p.startswith(MGPU_DIR) and p.endswith(".py") and not p.endswith("__init__.py")
+           and f["add"] for p, f in files.items()):
+        hit("multigpu-test", "M1 M2")
 
     if any(p.startswith(("aiter/ops/triton/",)) or "/triton/" in p or
            "_triton_kernels/" in p or "_gluon_kernels/" in p or "/gluon/" in p
@@ -1220,9 +1233,10 @@ UNREACHABLE_BY_DESIGN = {
     "D11": "evidence-backed: triage.py structabi writes struct_abi.txt in Step 1b",
 }
 
-ALL_RULES = ("A1 A2 A3 B1 B2 B3 B4 B5 B6 B7 C1 C2 C3 C4 C5 D1 D1b D2 D3 D4 D5 D6 D7 D8 "
-             "D10 D10b E1 E2 E3 E4 E5 F1 G1 G1b P1 P2 P3 P4 P5 P6 HK1 HK2 HK3 "
-             "T1 T2 T3 T4 T5 T6 T8 D11 HK12 HK12b STEP4")
+ALL_RULES = ("A1 A2 A3 A4 B1 B2 B3 B4 B5 B6 B7 B8 C1 C2 C3 C4 C5 D1 D1b D2 D3 D4 D5 D6 D7 "
+             "D8 D10 D10b D13 D14 E1 E2 E3 E4 E5 F1 G1 G1b P1 P2 P3 P4 P5 P6 HK1 HK2 HK3 "
+             "T1 T2 T3 T4 T5 T6 T8 D11 D12 HK12 HK12b HK20 HK10 HK11 HK4 HK5 HK6 HK7 HK8 "
+             "HK9 M1 M2 STEP4")
 
 GUARD_NOISE = frozenset("""not is None True False and or in if else self len int float
 str bool tuple list dict set all any isinstance type return raise sizeof static_assert
@@ -1928,6 +1942,240 @@ def uncovered_test_paths(diff_text, root):
 
 
 
+# --------------------------------------------------------------- multi-GPU tests
+# M1 / M2. CI runs op_tests/multigpu_tests/ one file after another in a single 8-GPU job
+# with a 120-minute step timeout, and the job timed out on every run of 2026-12-07 and
+# 2026-12-08 (13 of 13 hit 120.2 min). The time went into process groups: aiter#5799's test
+# starts 29 of them and aiter#5461's 27, one per world size, dtype or scenario, where the
+# default run needs one. A launch inside a loop is a property of the head file's call graph
+# (the loop is in main, the Pool three functions down), not of any `+` line, so this reads
+# the head image and joins it back to the diff by line number.
+MGPU_DIR = "op_tests/multigpu_tests/"
+MGPU_HELPER = ("add_multigpu_args", "resolve_multigpu_args")
+MGPU_INIT = re.compile(r"\b(init_dist_env|init_distributed_environment|init_process_group)\s*\(")
+MGPU_LAUNCH = frozenset(("Pool", "spawn", "start_processes", "Process", "ProcessPoolExecutor"))
+
+
+def _mgpu_name(call):
+    f = call.func
+    return f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
+
+
+def _mgpu_is_full(test):
+    """An `if` whose test reads a `full` flag: what it guards runs under --full only."""
+    return any((isinstance(n, ast.Attribute) and n.attr == "full")
+               or (isinstance(n, ast.Name) and n.id == "full") for n in ast.walk(test))
+
+
+def mgpu_launches(src):
+    """Process launches reachable from a multi-GPU test's entry points.
+
+    Returns [(entry, line, kind, loops, full_only, chain)], loops being [(line, header)] from
+    the entry point inward and chain the functions called on the way, or None when the file does not parse. The entry points are the
+    `if __name__ == "__main__":` block, or each `test_*` function when there is none, and a
+    `pytest.mark.parametrize` on it counts as a loop. A `Process(...)` in a loop of its own
+    function starts one rank per iteration, not one group, so that innermost loop is dropped.
+    A loop or launch under `if args.full:` is marked full_only: it is not in the default run.
+    """
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return None
+    funcs = {}
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            funcs.setdefault(n.name, n)
+
+    def refs(node):
+        out = set()
+        for c in ast.walk(node):
+            if isinstance(c, ast.Call):
+                out.add(_mgpu_name(c))
+                for a in list(c.args) + [k.value for k in c.keywords]:
+                    if isinstance(a, ast.Name):
+                        out.add(a.id)
+        out.discard(None)
+        return out
+
+    memo = {}
+
+    def reaches(name, stack=()):
+        if name in memo:
+            return memo[name]
+        if name not in funcs or name in stack:
+            return False
+        f = funcs[name]
+        hit = any(isinstance(c, ast.Call) and _mgpu_name(c) in MGPU_LAUNCH for c in ast.walk(f)) \
+            or any(reaches(n, stack + (name,)) for n in refs(f) if n != name)
+        memo[name] = hit
+        return hit
+
+    found = []
+
+    def scan(node, loops, fn, entry, seen, full, chain):
+        for c in ast.walk(node):
+            if isinstance(c, ast.Call) and _mgpu_name(c) in MGPU_LAUNCH:
+                lp = list(loops)
+                if _mgpu_name(c) == "Process" and lp and lp[-1][0] == fn:
+                    lp = lp[:-1]
+                found.append((entry, c.lineno, _mgpu_name(c), [(l, h) for _, l, h in lp], full,
+                              chain))
+        for n in sorted(refs(node)):
+            if n in funcs and n not in seen and reaches(n):
+                walk(funcs[n].body, loops, n, entry, seen | {n}, full, chain + (n,))
+
+    def walk(stmts, loops, fn, entry, seen, full, chain=()):
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
+                head = ("while " + ast.unparse(st.test)) if isinstance(st, ast.While) else \
+                    f"for {ast.unparse(st.target)} in {ast.unparse(st.iter)}"
+                scan(st.iter if not isinstance(st, ast.While) else st.test,
+                     loops, fn, entry, seen, full, chain)
+                walk(st.body, loops + [(fn, st.lineno, head[:70])], fn, entry, seen, full, chain)
+                walk(st.orelse, loops, fn, entry, seen, full, chain)
+            elif isinstance(st, ast.If):
+                scan(st.test, loops, fn, entry, seen, full, chain)
+                walk(st.body, loops, fn, entry, seen, full or _mgpu_is_full(st.test), chain)
+                walk(st.orelse, loops, fn, entry, seen, full, chain)
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                for item in st.items:
+                    scan(item.context_expr, loops, fn, entry, seen, full, chain)
+                walk(st.body, loops, fn, entry, seen, full, chain)
+            elif isinstance(st, ast.Try):
+                for block in [st.body, st.orelse, st.finalbody] + [h.body for h in st.handlers]:
+                    walk(block, loops, fn, entry, seen, full, chain)
+            else:
+                scan(st, loops, fn, entry, seen, full, chain)
+
+    mains = [n for n in tree.body if isinstance(n, ast.If) and "__main__" in ast.unparse(n.test)]
+    if mains:
+        walk(mains[0].body, [], "<main>", "__main__", frozenset(), False)
+    else:
+        for name, f in funcs.items():
+            if not name.startswith("test_") or not reaches(name):
+                continue
+            par = [(d.lineno, "pytest.mark.parametrize") for d in f.decorator_list
+                   if "parametrize" in ast.unparse(d)]
+            walk(f.body, [(name, l, h) for l, h in par], name, name, frozenset({name}), False)
+    return found
+
+
+def _mgpu_one_item_names(src):
+    """Names bound from resolve_multigpu_args(...): a loop over one of them has one item in
+    the default run."""
+    names = set()
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return names
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call) \
+                and _mgpu_name(n.value) == "resolve_multigpu_args":
+            for t in n.targets:
+                for e in (t.elts if isinstance(t, ast.Tuple) else [t]):
+                    if isinstance(e, ast.Name):
+                        names.add(e.id)
+    return names
+
+
+def multigpu_test_evidence(diff_text, head_root, body):
+    """The M1 / M2 evidence, as text: per changed multi-GPU test file, the argument helper,
+    the dist-init call sites and every process launch of the default run with the loops
+    around it; then the `--full` lines of the PR description and the CI-script lines this
+    diff adds for multi-GPU tests."""
+    files = parse(diff_text)
+    added = added_line_numbers(diff_text)
+    paths = [p for p, f in files.items() if p.startswith(MGPU_DIR) and p.endswith(".py")
+             and not p.endswith("__init__.py") and f["add"]]
+    if not paths:
+        return "no multi-GPU test file (op_tests/multigpu_tests/*.py) is added or changed; " \
+               "M1 and M2 do not apply\n"
+    out, need_full = [], []
+    for p in paths:
+        head = pathlib.Path(head_root) / p
+        out.append(f"{p} ({'added' if files[p]['new'] else 'changed'})")
+        if not head.is_file():
+            out.append("  SKIPPED: no head image of this file; not checked")
+            continue
+        src = head.read_text(errors="replace")
+        mine = added.get(p, set())
+        out.append("  argument helper: " + (
+            "uses " + "/".join(h for h in MGPU_HELPER if h in src) if any(h in src for h in MGPU_HELPER)
+            else "NOT USED -- no add_multigpu_args / resolve_multigpu_args (aiter/test_common.py)"))
+        if any(h in src for h in MGPU_HELPER):
+            out.append("  full mode: `--full` (add_multigpu_args) -- M2 applies")
+            need_full.append(p)
+        elif re.search(r"""["']--full["']""", src):
+            out.append("  full mode: `--full`, defined by the test itself -- M2 applies")
+            need_full.append(p)
+        else:
+            out.append("  full mode: none -- the default run is this test's only run, so CI "
+                       "runs its whole sweep; M2 does not apply to this file")
+        inits = [i for i, l in enumerate(src.splitlines(), 1)
+                 if MGPU_INIT.search(l) and not l.lstrip().startswith("#")]
+        out.append(f"  dist-init call sites: {len(inits)}"
+                   + (" (L" + ", L".join(map(str, inits[:8])) + (", ..." if len(inits) > 8 else "") + ")"
+                      if inits else ""))
+        launches = mgpu_launches(src)
+        if launches is None:
+            out.append("  SKIPPED: the head file does not parse; launches not checked")
+            continue
+        one = _mgpu_one_item_names(src)
+        default = [x for x in launches if not x[4]]
+        if not launches:
+            out.append("  no process launch reachable from the entry points (torchrun, or a "
+                       "launcher this does not recognise): count the groups by hand")
+            continue
+        looped = 0
+        out.append(f"  launches in the default run: {len(default)}"
+                   + (f" (+{len(launches) - len(default)} under --full only)"
+                      if len(default) < len(launches) else ""))
+        for k, (entry, line, kind, loops, full, chain) in enumerate(launches):
+            tags, unbounded = [], False
+            for l, h in loops:
+                one_item = any(re.search(rf"\b{re.escape(n)}\b", h) for n in one)
+                tags.append(f"in loop L{l} `{h}`" + (" (resolve_multigpu_args: one item by default)"
+                                                     if one_item else ""))
+                unbounded = unbounded or not one_item
+            looped += unbounded and not full
+            if k >= 12:
+                continue
+            new = "+" if line in mine or any(l in mine for l, _ in loops) else "pre-existing"
+            via = " > ".join(chain[:3]) + (" > ..." if len(chain) > 3 else "")
+            out.append(f"    L{line} {kind} from {entry}" + (f" via {via}" if via else "")
+                       + (" [--full only]" if full else "")
+                       + ("; " + "; ".join(tags) if tags else "") + f"  [{new}]")
+        if len(launches) > 12:
+            out.append(f"    ... {len(launches) - 12} more launch(es) not listed")
+        if len(default) > 1 or looped:
+            out.append(f"  -> the default run starts more than one process group: {len(default)} "
+                       f"launch(es), {looped} of them inside a loop over more than one item")
+        else:
+            out.append("  -> the default run starts one process group")
+    hits = [l.strip() for l in (body or "").splitlines() if "--full" in l]
+    if not need_full:
+        out.append("PR description: not checked -- no changed multi-GPU test has a --full "
+                   "mode, so M2 does not apply")
+    elif hits:
+        out.append(f"PR description: `--full` appears on {len(hits)} line(s); check that one "
+                   "of them carries the full run's result, not only the command:")
+        out.extend("  | " + h[:140] for h in hits[:6])
+    else:
+        out.append("PR description: never mentions `--full` -- no full-run result for "
+                   + ", ".join(need_full))
+    ci = [l for l in files.get(".github/scripts/aiter_test.sh", {}).get("add", [])
+          if "multigpu" in l or "--full" in l or re.search(r"\s-[tw]\s+\d+\s+\d+", l)]
+    if ci:
+        out.append("CI script: .github/scripts/aiter_test.sh adds multi-GPU lines; the CI run "
+                   "must stay the default run:")
+        out.extend("  | " + l.strip()[:140] for l in ci[:8])
+    else:
+        out.append("CI script: this diff adds no multi-GPU line to .github/scripts/aiter_test.sh")
+    return "\n".join(out) + "\n"
+
+
 # --------------------------------------------------------------- perf claims
 PERF_NUM = re.compile(r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*"
                       r"(x\b|%|\bus\b|\b[mu]s\b|TFLOPS?\b|GB/s|tok/s)", re.I)
@@ -2267,7 +2515,7 @@ def audit_core_files(text, diff_text, root=None):
 # ----------------------------------------------------------------- card gate
 FINDING = re.compile(r"^\s*(\U0001F534|\u26A0\uFE0F?|\U0001F4DD)\s*(.+)$")
 VALUE = re.compile(r"\b\d+\b|fp8|fp16|bf16|fp4|int8|int32|int64|e4m3|e5m2|gfx\d+|"
-                   r"nullptr|None\b|2\^\d+", re.I)
+                   r"nullptr|None\b|2\^\d+|\b[0-9a-f]{7,40}\b", re.I)
 IDENT = re.compile(r"\b[a-z]+_[a-z_0-9]{2,}\b|\b[A-Z][A-Z0-9_]{3,}\b")
 
 
@@ -2380,6 +2628,11 @@ def audit_card(card_text, verdicts_text, diagnostic_text, answers_text, diff_tex
             # The files this verdict cited, so a card that obeys the no-rule-codes rule
             # can still be matched to the FIRE it is reporting.
             fire_paths[m.group(1)] = [pp for pp, _ in CITATION.findall(m.group(2))]
+            # CITATION needs an extension, so a submodule (3rdparty/composable_kernel) is
+            # never a citation and an HK20 FIRE could not be matched to its own finding.
+            fire_paths[m.group(1)] += [p for p in touched if "." not in p.rsplit("/", 1)[-1]
+                                       and re.search(rf"(?<![\w/]){re.escape(p)}(?![\w/])",
+                                                     m.group(2))]
     backing = _fold_punct((verdicts_text or "") + "\n" + (diagnostic_text or "")
                           + "\n" + (answers_text or ""))
     problems = []
@@ -2481,15 +2734,285 @@ def audit_card(card_text, verdicts_text, diagnostic_text, answers_text, diff_tex
     return findings, problems
 
 
+# ---------------------------------------------------------------- design routing
+
+# The reviewability bar: a human still reads a PR of this size in one pass, and past it a
+# review degrades from reading to sampling. 1000 lines / 15 files, from vLLM's review data.
+SIZE_BAR_LINES = 1000
+SIZE_BAR_FILES = 15
+
+DESIGN_CARD = re.compile(r"^Design \(advisory\):\s*(.*)$", re.M)
+HUMAN_CARD = re.compile(r"^Human:\s*(.*)$", re.M)
+SIZE_CARD = re.compile(r"^Size:\s*(.*)$", re.M)
+DESIGN_TXT = re.compile(r"^DESIGN:\s*(.*)$", re.M)
+HUMAN_TXT = re.compile(r"^HUMAN:\s*(.*)$", re.M)
+RECOMMEND = re.compile(r"^recommend\s+(.+?)\s+review\s+(.+)$", re.I)
+# `--` (design.txt's house style, like refutations.txt) and the em-dash the card's header
+# block uses everywhere else (Validation/Perf) must both read: a worker following the card
+# template to the letter wrote `NONE — <reason>` and the gate reded DESIGN-DISAGREES on a
+# card that said exactly what design.txt said.
+DASH = r"(?:--|—|–)"
+NONE_REASON = re.compile(r"^NONE\s+" + DASH + r"\s*(.*)$", re.I)
+NA_REASON = re.compile(r"^N/A\s+" + DASH + r"\s*(.*)$", re.I)
+
+
+def size_stats(meta):
+    """(lines, files) this PR changes, from the same metadata the PR page shows."""
+    files = meta.get("files") or []
+    try:
+        lines = sum(int(f.get("additions") or 0) + int(f.get("deletions") or 0)
+                    for f in files)
+    except (TypeError, ValueError):
+        lines = 0
+    return lines, len(files)
+
+
+def _reviewer_identity(person):
+    return " ".join((person or "").strip().lstrip("@").split()).casefold()
+
+
+def _author_ids(meta):
+    """GitHub login and profile name, which may appear in Git history."""
+    author = meta.get("author") or {}
+    identities = ((author.get("login"), author.get("name"))
+                  if isinstance(author, dict) else (str(author),))
+    return {_reviewer_identity(identity) for identity in identities if identity}
+
+
+def reviewer_roster(meta, worktree):
+    author_ids = _author_ids(meta)
+    seen, roster = set(), []
+
+    def add(person):
+        name = (person or "").strip().lstrip("@")
+        identity = _reviewer_identity(name)
+        # Design questions need an independent human reviewer.
+        if (not identity or identity in author_ids or identity in seen
+                or identity in ("ghost", "invalid-email-address")
+                or "copilot" in identity or "bot" in identity or len(roster) >= 30):
+            return
+        seen.add(identity)
+        roster.append(name)
+
+    for review in meta.get("reviews") or []:
+        reviewer = review.get("author")
+        add(reviewer.get("login") if isinstance(reviewer, dict) else str(reviewer or ""))
+
+    def add_path_authors(paths):
+        log = subprocess.run(
+            ["git", "-C", str(worktree), "log", "--format=%an|%ae", "-n", "200", "--", *paths],
+            capture_output=True, encoding="utf-8", errors="replace", check=False,
+        )
+        for line in log.stdout.splitlines():
+            name, _, email = line.partition("|")
+            handle = re.fullmatch(
+                r"(?:\d+\+)?([A-Za-z0-9-]+)@users\.noreply\.github\.com", email.strip()
+            )
+            # Check the Git name even when the commit email also provides a handle.
+            if _reviewer_identity(name) not in author_ids:
+                add(handle.group(1) if handle else name)
+
+    paths = [f["path"] for f in meta.get("files") or [] if f.get("path")]
+    if worktree.is_dir() and paths:
+        add_path_authors(paths)
+        if not roster:
+            # New files and paths owned solely by the PR author have no eligible
+            # contributors in their own history. Look for peers in their parent directories.
+            parents = sorted({
+                str(pathlib.PurePosixPath(path).parent) for path in paths if "/" in path
+            })
+            if parents:
+                add_path_authors(parents)
+    return roster
+
+
+def _person_on_roster(person, reviewers_text):
+    """Is the recommended person one of the people who worked on these paths?
+
+    A roster line carries a handle, a name or an email; the recommendation may spell any
+    of them. Every token of the recommendation must appear in one roster line -- `Guanbao
+    Yu` matches `Guanbao Yu (git-log, ...)`, and so does the email on that same line.
+    """
+    toks = [t.lower() for t in person.split() if len(t) >= 3]
+    pl = person.lower().strip(" .@-")
+    if not toks and not pl:
+        return False
+    for ln in (reviewers_text or "").splitlines():
+        s = ln.strip()
+        if not s or s.startswith("#"):
+            continue
+        ll = s.lower()
+        if pl and pl in ll:
+            return True
+        if toks and all(t in ll for t in toks):
+            return True
+    return False
+
+
+def _names_pr_token(q, diff_text, title):
+    """Does the routed question name something from this PR?
+
+    A question about nothing in the diff routes a judgment about some other PR.
+    """
+    hay = (diff_text or "") + "\n" + (title or "")
+    return any(w in hay for w in re.findall(r"[A-Za-z_][\w./-]{3,}", q))
+
+
+def audit_design(design_text, card_text, reviewers_text, meta, diff_text):
+    """Step 7.8: the design judgment is routed, not made. Check the routing happened.
+
+    What is checkable, and only this: the two lines exist in design.txt and on the card;
+    the Size line states the PR's real size against the reviewability bar; a recommended
+    person is on the roster of people who have worked on these paths and is not the PR's
+    own author; a PR over the bar carries a split. Whether the decision itself is right is
+    not checkable here -- that is what the routed human is for, and the card names them.
+    """
+    problems = []
+    title = meta.get("title") or ""
+    lines_n, files_n = size_stats(meta)
+    over = lines_n > SIZE_BAR_LINES or files_n > SIZE_BAR_FILES
+    author_ids = _author_ids(meta)
+    eligible_roster = "\n".join(
+        line for line in (reviewers_text or "").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+        and _reviewer_identity(line.partition(" (git-log")[0]) not in author_ids
+    )
+
+    d_txt = DESIGN_TXT.search(design_text or "")
+    h_txt = HUMAN_TXT.search(design_text or "")
+    if not (design_text or "").strip():
+        problems.append(("DESIGN MISSING", "design.txt",
+                         "Step 7.8 writes its two lines there before the card; not writing "
+                         "them was the cheapest way past this gate"))
+    else:
+        if d_txt is None:
+            problems.append(("UNANSWERED", "design.txt",
+                             "no `DESIGN:` line -- the decision, or `NONE -- <the existing "
+                             "pattern this change sits inside>`"))
+        if h_txt is None:
+            problems.append(("UNANSWERED", "design.txt",
+                             "no `HUMAN:` line -- `recommend <person> review <question>`, "
+                             "or `N/A -- <reason>` when the design is NONE"))
+
+    d_card = DESIGN_CARD.search(card_text or "")
+    h_card = HUMAN_CARD.search(card_text or "")
+    s_card = SIZE_CARD.search(card_text or "")
+    if d_card is None:
+        problems.append(("UNREPORTED-DESIGN", "card",
+                         "no `Design (advisory):` line -- the routed human reads the card, "
+                         "not design.txt"))
+    if h_card is None:
+        problems.append(("UNREPORTED-DESIGN", "card",
+                         "no `Human:` line -- a review that routed a judgment and one that "
+                         "did not are different objects, and a reader cannot tell them "
+                         "apart unless it is written down"))
+    if s_card is None:
+        problems.append(("UNREPORTED-SIZE", "card",
+                         "no `Size:` line -- the reader's only signal for whether this PR "
+                         "still fits in one human pass"))
+    else:
+        m = re.match(r"(\d+)\s*lines? / (\d+)\s*files?\b(.*)", s_card.group(1).strip())
+        if not m:
+            problems.append(("MALFORMED", s_card.group(1)[:60],
+                             "expected `Size: <n> lines / <m> files`"))
+        else:
+            if (int(m.group(1)), int(m.group(2))) != (lines_n, files_n):
+                problems.append(("SIZE-MISMATCH", s_card.group(1)[:60],
+                                 f"the PR changes {lines_n} lines / {files_n} files"))
+            says_over = "over the review bar" in s_card.group(1).lower()
+            if over and not says_over:
+                problems.append(("BAR-UNMARKED", s_card.group(1)[:60],
+                                 f"{lines_n} lines / {files_n} files is over the review bar "
+                                 f"({SIZE_BAR_LINES}/{SIZE_BAR_FILES}) and the line must say so"))
+            if not over and says_over:
+                problems.append(("BAR-OVERSTATED", s_card.group(1)[:60],
+                                 f"{lines_n} lines / {files_n} files is within the bar"))
+
+    # NONE-ness must agree between the work record and the card, and a NONE needs its reason.
+    d_none = NONE_REASON.match(d_txt.group(1).strip()) if d_txt else None
+    c_none = NONE_REASON.match(d_card.group(1).strip()) if d_card else None
+    if d_txt and d_card and bool(d_none) != bool(c_none):
+        problems.append(("DESIGN-DISAGREES", (c_none or d_card).group(1)[:60],
+                         "design.txt and the card disagree on whether there is a design "
+                         "decision at all"))
+    for label, m in (("design.txt", d_none), ("card", c_none)):
+        if m and len(m.group(1).strip()) < 15:
+            problems.append(("NO-SUBSTANCE", f"{label}: {m.group(1)[:50]}",
+                             "`NONE -- <reason>` names the existing pattern this change "
+                             "sits inside; a bare NONE is a skipped step"))
+    if d_txt and not d_none and len(d_txt.group(1).strip()) < 15:
+        problems.append(("NO-SUBSTANCE", f"design.txt: {d_txt.group(1)[:50]}",
+                         "a one-word decision is a category, not a decision -- name what "
+                         "was decided"))
+
+    # A real decision routes; a NONE design does not.
+    if h_card and d_card:
+        na = NA_REASON.match(h_card.group(1).strip())
+        if c_none:
+            if not na:
+                problems.append(("UNROUTED-NONE", h_card.group(1)[:60],
+                                 "a NONE design takes `Human: N/A -- <reason>`, not a routing"))
+        elif na:
+            if eligible_roster:
+                problems.append(("UNROUTED-DESIGN", h_card.group(1)[:60],
+                                 "reviewers.txt has people who worked on these paths -- "
+                                 "route the decision, or record the design as NONE with its reason"))
+            elif len(na.group(1).strip()) < 15:
+                problems.append(("NO-SUBSTANCE", na.group(1)[:50],
+                                 "say why nobody could be routed"))
+        else:
+            m = RECOMMEND.match(h_card.group(1).strip())
+            if not m:
+                problems.append(("MALFORMED", h_card.group(1)[:60],
+                                 "expected `Human: recommend <person> review <question>`"))
+            else:
+                person, question = m.group(1).strip(), m.group(2).strip()
+                if _reviewer_identity(person.partition(" (git-log")[0]) in author_ids:
+                    problems.append(("SELF-ROUTED", person,
+                                     "the PR author is not the independent judge "
+                                     "of their own design decision"))
+                elif not _person_on_roster(person, eligible_roster):
+                    problems.append(("OFF-ROSTER", person,
+                                     "not in reviewers.txt -- pick someone who has actually "
+                                     "worked on these paths, or `N/A -- <reason>` if the "
+                                     "roster is empty"))
+                if len(question) < 20:
+                    problems.append(("NO-SUBSTANCE", question[:50],
+                                     "the routed question names the decision only they can answer"))
+                elif not _names_pr_token(question, diff_text, title):
+                    problems.append(("UNANCHORED", question[:60],
+                                     "names nothing from this PR -- a question about nothing "
+                                     "in the diff routes a judgment about some other PR"))
+
+    # Over the bar, the split is not a judgment to weigh -- the bar already decided it. The
+    # design line must carry SPLIT and its seams; the worker's only judgment is where the
+    # seams fall. ghstack makes a stacked split cheap, so the recommendation is actionable
+    # rather than a complaint.
+    if over and d_card:
+        if c_none:
+            problems.append(("UNSPLIT", c_none.group(1)[:60],
+                             f"{lines_n} lines / {files_n} files is over the review bar "
+                             f"({SIZE_BAR_LINES}/{SIZE_BAR_FILES}) -- the split is not a "
+                             "judgment to weigh over the bar: `SPLIT -- <the natural seams>`, "
+                             "not NONE"))
+        else:
+            rest = d_card.group(1).strip()
+            if not rest.upper().startswith("SPLIT") or len(rest) < 25:
+                problems.append(("UNSPLIT", rest[:60],
+                                 "over the review bar -- `SPLIT -- <the natural seams>`; "
+                                 "ghstack makes a stacked split cheap"))
+    return problems
+
+
 
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     if mode not in ("rules", "evidence", "symbols", "ledger", "expand", "answers",
                         "mapping", "diagnostic", "testquality", "flydslbounds", "aotpair",
-                        "twins", "citest", "perfclaims",
+                        "twins", "citest", "perfclaims", "mgputest",
                         "structabi", "commentonly", "card", "corefiles",
                         "kerneltest", "siblings", "guards", "refutations",
-                        "independent"):
+                        "independent", "design", "reviewers"):
         print("usage: triage.py rules <diff> [title]\n"
               "       triage.py evidence <diff> <head-file>...\n"
               "       triage.py symbols <diff> <merge-target-root>\n"
@@ -2504,6 +3027,7 @@ if __name__ == "__main__":
               "       triage.py twins <diff> <root>\n"
               "       triage.py citest <diff> <root>\n"
               "       triage.py perfclaims <pr_meta.json>\n"
+              "       triage.py mgputest <diff> <head-root> <pr_meta.json>\n"
               "       triage.py structabi <diff> <root>\n"
               "       triage.py commentonly <diff>\n"
               "       triage.py corefiles <core_files.txt> <diff> [root]\n"
@@ -2512,6 +3036,8 @@ if __name__ == "__main__":
               "       triage.py guards <diff>\n"
               "       triage.py refutations <refutations.txt> <diff> <card.md>\n"
               "       triage.py independent <independent.txt> <card.md>\n"
+              "       triage.py reviewers <pr_meta.json> <merge-target-root>\n"
+              "       triage.py design <design.txt> <card.md> <reviewers.txt> <pr_meta.json> [diff]\n"
               "       triage.py card <card.md> <verdicts> <diagnostic> <answers> <diff> [late_findings]", file=sys.stderr)
         raise SystemExit(2)
 
@@ -2527,6 +3053,50 @@ if __name__ == "__main__":
         print("\n".join(out))
         sys.exit(0 if out[0].startswith(("INDEPENDENTLY REFUTED",
                                          "INDEPENDENT REFUTATION:")) else 1)
+    if mode == "reviewers":
+        meta = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+        for person in reviewer_roster(meta, pathlib.Path(sys.argv[3])):
+            print(person)
+        raise SystemExit(0)
+    if mode == "design":
+        # Fail closed on the inputs, like corefiles: a missing design.txt is a Step 7.8
+        # that did not run, and a missing card is one that was never written.
+        d_path = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else None
+        if d_path is None or not d_path.is_file():
+            print("DESIGN MISSING: %s. Step 7.8 writes design.txt before the card; not "
+                  "writing it was the cheapest way past this gate"
+                  % d_path, file=sys.stderr)
+            raise SystemExit(1)
+        card_path = pathlib.Path(sys.argv[3]) if len(sys.argv) > 3 else None
+        if card_path is None or not card_path.is_file():
+            print("CARD MISSING: %s. Write the card first; this gate checks it against "
+                  "the design routing and cannot do that without it" % card_path,
+                  file=sys.stderr)
+            raise SystemExit(1)
+        reviewers = pathlib.Path(sys.argv[4]).read_text(errors="replace") \
+            if len(sys.argv) > 4 and pathlib.Path(sys.argv[4]).is_file() else ""
+        meta = {}
+        if len(sys.argv) > 5 and pathlib.Path(sys.argv[5]).is_file():
+            try:
+                meta = json.loads(pathlib.Path(sys.argv[5]).read_text(errors="replace"))
+            except ValueError:
+                meta = {}
+        diff_text = pathlib.Path(sys.argv[6]).read_text(errors="replace") \
+            if len(sys.argv) > 6 and pathlib.Path(sys.argv[6]).is_file() else ""
+        problems = audit_design(d_path.read_text(errors="replace"),
+                                card_path.read_text(errors="replace"),
+                                reviewers, meta, diff_text)
+        for kind, what, why in problems:
+            print(f"{kind}: {what}")
+            print(f"  {why}")
+        if problems:
+            print(f"DESIGN ROUTING INCOMPLETE: {len(problems)} problem(s)", file=sys.stderr)
+            raise SystemExit(1)
+        lines_n, files_n = size_stats(meta)
+        print(f"DESIGN ROUTED: size {lines_n} lines / {files_n} files"
+              + (" -- over the review bar" if lines_n > SIZE_BAR_LINES
+                 or files_n > SIZE_BAR_FILES else ""))
+        raise SystemExit(0)
     if mode == "refutations":
         # A missing card is not an empty card. Both this gate and `independent` decide
         # "did every reported finding get attacked" by counting the findings ON the card;
@@ -2669,6 +3239,16 @@ if __name__ == "__main__":
         except Exception:
             body = ""
         sys.stdout.write(render_perf_claims(perf_claims(body)))
+        raise SystemExit(0)
+
+    if mode == "mgputest":
+        import json as _json
+        try:
+            body = _json.load(open(sys.argv[4])).get("body") or ""
+        except Exception:
+            body = ""
+        sys.stdout.write(multigpu_test_evidence(open(sys.argv[2], errors="replace").read(),
+                                                sys.argv[3], body))
         raise SystemExit(0)
 
     if mode == "citest":

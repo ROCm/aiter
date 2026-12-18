@@ -24,10 +24,14 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from aiter import dtypes, gemm_a16w16_asm, hipb_create_extension, hipb_mm, logger
+from aiter.aot.flydsl.call_warm_up import GEMM_REPLAY, replayed_entry
 from aiter.jit.core import AITER_CONFIGS, AITER_LOG_TUNED_CONFIG
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+from aiter.jit.utils.build_targets import base_gfx_arch
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
+from aiter.ops.gemm_op_a16w16 import gemm_a16w16_asm_has_kernel
 from aiter.ops.gemm_op_common import get_padded_m
+from aiter.plugin import route as _route
 
 try:
     from aiter.ops.opus import opus_gemm as _opus_launch
@@ -129,7 +133,18 @@ def get_GEMM_A16W16_tuned_config(
     cu_num = get_cu_num() if cu_num is None else cu_num
     padded_M = M
     config = None
-    gfx = get_gfx() if gfx is None else gfx
+    if gfx is None:
+        gfx = get_gfx_runtime()
+    runtime_gfx = gfx
+    # A0 bring-up: a gfx1250-strict build has no tuned rows of its own; reuse
+    # the gfx1250 family rows for coverage (perf parity is a later follow-up).
+    # An exact strict row still wins when one exists; the guard keeps the scan
+    # off the normal (non-strict) runtime path entirely.
+    borrowed_rows = base_gfx_arch(gfx) != gfx and gfx not in {
+        k[0] for k in cfg if isinstance(k, tuple) and k
+    }
+    if borrowed_rows:
+        gfx = base_gfx_arch(gfx)
     warned_invalid_opus = set()
     for gl in [None, 0, 1]:
         padded_M = M if gl is None else get_padded_m(M, N, K, gl)
@@ -157,13 +172,54 @@ def get_GEMM_A16W16_tuned_config(
                 )
                 # None means the tuned CSV names a kernel absent from this
                 # catalog version; it is unrelated to FlyDSL import availability.
-                if flydsl_config is None:
+                if flydsl_config is None or (
+                    bpreshuffle
+                    and (
+                        flydsl_config["policy"] not in ("ft", "sk", "rg", "rk")
+                        or (
+                            flydsl_config["policy"] == "ft"
+                            and (
+                                flydsl_config["split_k"] != 1
+                                or flydsl_config["k_waves"] != 1
+                            )
+                        )
+                        or gfx != "gfx950"
+                        or str(dtype) != str(dtypes.bf16)
+                    )
+                ):
                     logger.warning(
                         f"FlyDSL kernel '{config['kernelName']}' from tuned config is not "
                         "recognized by the current catalog; falling back to next candidate."
                     )
                     config = None
+                elif not _get_flydsl_gemm_kernels().flydsl_hgemm_policy_runs_on(
+                    flydsl_config["policy"], runtime_gfx
+                ):
+                    # e.g. a gfx1250-strict runtime borrowing a gfx1250 TDM row.
+                    logger.warning(
+                        f"FlyDSL kernel '{config['kernelName']}' from tuned config does not "
+                        f"run on {runtime_gfx}; falling back to next candidate."
+                    )
+                    config = None
+            elif (
+                config["libtype"] == "asm"
+                and gemm_a16w16_asm_has_kernel(N, bpreshuffle, bias) != 1
+            ):
+                # The asm module's kernel table holds only the arches it was
+                # built for (GPU_ARCHS): without the running one, launching this
+                # row raises, so treat it as missing and let the default decide.
+                logger.warning(
+                    f"asm kernel '{config['kernelName']}' from tuned config has no "
+                    f"bf16gemm kernel table for {runtime_gfx} in this build; "
+                    "falling back to next candidate."
+                )
+                config = None
             if config is None:
+                continue
+            # OPUS resolves kernel ids for the exact arch, so a borrowed gfx1250
+            # OPUS row cannot launch on gfx1250-strict; fall through to the default.
+            if borrowed_rows and config["libtype"] == "opus":
+                config = None
                 continue
             if config["libtype"] == "opus":
                 resolved = None
@@ -174,17 +230,19 @@ def get_GEMM_A16W16_tuned_config(
                         parse_integer,
                     )
 
+                    # OPUS dispatch resolves the kid under the device's exact
+                    # arch, not the gfx1250 row key a strict device reuses.
                     try:
                         kid = parse_integer(config["solidx"], name="saved kernel id")
                         instance = get_kernel_instance(
-                            gfx, "a16w16", kid, cu_num=cu_num
+                            runtime_gfx, "a16w16", kid, cu_num=cu_num
                         )
                         name = str(config.get("kernelName", ""))
                         if instance is not None and (
                             name in ("", "nan", "None") or name == instance.name
                         ):
                             resolved = resolve_a16w16_tuned_candidate(
-                                arch=gfx,
+                                arch=runtime_gfx,
                                 M=M,
                                 N=N,
                                 K=K,
@@ -211,7 +269,7 @@ def get_GEMM_A16W16_tuned_config(
                             "Ignoring invalid OPUS tuned row for gfx=%s, "
                             "shape=(%d,%d,%d), kid=%r, splitK=%r; trying "
                             "the next padded row or default backend",
-                            gfx,
+                            runtime_gfx,
                             padded_M,
                             N,
                             K,
@@ -234,6 +292,108 @@ def get_GEMM_A16W16_tuned_config(
     return None
 
 
+# FlyDSL HGEMM kernels that read a preshuffled B on gfx950, in order of
+# preference; the first one whose own validator accepts (M, N, K) is used.
+# The skinny (psk) kernels run M <= block_m and K % 256 == 0 without a bias and
+# are the fastest there. The full-tile (pft) kernels run any M but need stages - 1 K tiles: the
+# 4-stage one K >= 192, the 2-stage one K >= 64, so together they serve every
+# K % 64 == 0. Only the fallback for a missing asm kernel uses these.
+_FLYDSL_BPRESHUFFLE_FALLBACK = (
+    "flydsl_hgemm_abf16_wbf16_bf16_t8x16x64x3_ks1_w1x1x4_bias0_ktail0_gm0_psk_gfx950",
+    "flydsl_hgemm_abf16_wbf16_bf16_t16x16x64x3_ks1_w1x1x4_bias0_ktail0_gm0_psk_gfx950",
+    "flydsl_hgemm_abf16_wbf16_bf16_t32x16x64x3_ks1_w1x1x4_bias0_ktail0_gm0_psk_gfx950",
+    "flydsl_hgemm_abf16_wbf16_bf16_t128x128x64x4_ks1_w4x4x1_bias0_ktail0_gm0_pft_gfx950",
+    "flydsl_hgemm_abf16_wbf16_bf16_t128x128x64x2_ks1_w4x4x1_bias0_ktail0_gm0_pft_gfx950",
+)
+
+
+def _flydsl_bpreshuffle_kernel_fits(
+    kernels, params: dict, M: int, N: int, K: int, bias: bool
+) -> bool:
+    """Whether a parsed preshuffled-B FlyDSL kernel runs (M, N, K), asked of the
+    same validator its launch asserts with."""
+    if params["policy"] == kernels.SKINNY_POLICY:
+        # A skinny kernel writes bf16 and `flydsl_gemm` adds the bias after that
+        # rounding, unlike asm and the full-tile kernel, which add it to the fp32
+        # accumulator: where the bias cancels most of the product the result
+        # loses everything below the product's bf16 step (bf16(257) - 256 = 0,
+        # not 1). FlyDSL's own tuner offers no skinny config with a bias either.
+        if bias:
+            return False
+        from aiter.ops.flydsl.kernels.gemm_a16w16_skinny_gfx950 import (
+            skinny_config_error,
+        )
+
+        return (
+            1 <= M <= params["block_m"]
+            and skinny_config_error(
+                N,
+                K,
+                params["block_m"],
+                params["block_n"],
+                params["block_k"],
+                params["stages"],
+                params["k_waves"],
+            )
+            is None
+        )
+    from aiter.ops.flydsl.kernels.gemm_a16w16_gfx950 import (
+        GEMM_A16W16_DTYPE_BF16,
+        make_gemm_a16w16_param_and_validate,
+    )
+
+    validation_config = {
+        name: params[name]
+        for name in (
+            "block_m",
+            "block_n",
+            "block_k",
+            "stages",
+            "split_k",
+            "m_waves",
+            "n_waves",
+            "k_waves",
+            "group_m",
+            "use_half_tile_interleaved",
+        )
+    }
+    validation_config.update(
+        in_dtype_id=GEMM_A16W16_DTYPE_BF16,
+        out_dtype_id=GEMM_A16W16_DTYPE_BF16,
+        a_is_transposed=False,
+        b_is_transposed=True,
+        has_bias=bool(bias),
+        bpreshuffle=True,
+    )
+    return make_gemm_a16w16_param_and_validate(M, N, K, validation_config) is not None
+
+
+def _flydsl_bpreshuffle_fallback_kernel(
+    M: int, N: int, K: int, gfx: str, dtype: str, otype: str, bias: bool
+) -> str | None:
+    """A FlyDSL kernel for a bf16 GEMM with a preshuffled B, or None.
+
+    Serves gfx950 bf16 -> bf16 with N % 64 == 0 and K % 64 == 0 (the kernels'
+    block_k, no K tail): the first `_FLYDSL_BPRESHUFFLE_FALLBACK` entry whose
+    validator accepts the shape. None when none does or FlyDSL is not importable.
+    """
+    if gfx != "gfx950" or N % 64 != 0 or K % 64 != 0:
+        return None
+    if eval(dtype) != dtypes.bf16 or eval(otype) != dtypes.bf16:
+        return None
+    try:
+        kernels = _get_flydsl_gemm_kernels()
+        for name in _FLYDSL_BPRESHUFFLE_FALLBACK:
+            params = kernels.get_flydsl_hgemm_kernel_params(name)
+            if params is not None and _flydsl_bpreshuffle_kernel_fits(
+                kernels, params, M, N, K, bias
+            ):
+                return name
+    except ImportError:
+        return None
+    return None
+
+
 @functools.lru_cache(maxsize=4096)
 def get_GEMM_A16W16_config(
     M: int,
@@ -248,7 +408,8 @@ def get_GEMM_A16W16_config(
     cu_num: int | None = None,
 ):
     cu_num = get_cu_num() if cu_num is None else cu_num
-    gfx = get_gfx() if gfx is None else gfx
+    if gfx is None:
+        gfx = get_gfx_runtime()
     config = get_GEMM_A16W16_tuned_config(
         M, N, K, bias, dtype, otype, scaleAB, bpreshuffle, gfx, cu_num
     )
@@ -266,10 +427,34 @@ def get_GEMM_A16W16_config(
                 and K % 64 == 0
                 and (eval(otype) == dtypes.bf16 or eval(otype) == dtypes.fp32)
             ):
-                default_config["libtype"] = "asm"
-                default_config["solidx"] = 0
-                default_config["splitK"] = None
-                default_config["kernelName"] = None
+                if gemm_a16w16_asm_has_kernel(N, True, bias) == 1:
+                    default_config["libtype"] = "asm"
+                    default_config["solidx"] = 0
+                    default_config["splitK"] = None
+                    default_config["kernelName"] = None
+                else:
+                    # The asm heuristic would select nothing and its launch would
+                    # raise -- under CUDA-graph capture that takes the server down.
+                    # A preshuffled B cannot go to torch, so fall back to FlyDSL.
+                    fly_name = _flydsl_bpreshuffle_fallback_kernel(
+                        M, N, K, gfx, dtype, otype, bias
+                    )
+                    assert fly_name is not None, (
+                        f"no solution for {M=} {N=} {K=} {dtype=} {otype=} {bias=}, "
+                        f"{bpreshuffle=}: the gemm_a16w16_asm module has no bf16gemm "
+                        f"kernel for {gfx} (built without it in GPU_ARCHS?) and no "
+                        "FlyDSL fallback serves this shape"
+                    )
+                    logger.warning(
+                        f"gemm_a16w16_asm has no bf16gemm kernel for {gfx} at "
+                        f"N={N} bpreshuffle=True bias={bias}; the module was likely "
+                        f"built without {gfx} in GPU_ARCHS (GPU_ARCHS="
+                        f"{os.environ.get('GPU_ARCHS', 'native')!r} now). Falling back "
+                        f"to FlyDSL {fly_name} for M={M} K={K}."
+                    )
+                    default_config["libtype"] = "flydsl"
+                    default_config["solidx"] = 0
+                    default_config["kernelName"] = fly_name
             else:
                 assert (
                     False
@@ -295,7 +480,7 @@ def get_GEMM_A16W16_config(
             # for unscaled bf16/fp16 GEMMs; explicit tuned CSV entries still win
             # since they are matched before this fallback is reached.
             if (
-                gfx == "gfx1250"
+                gfx in ("gfx1250", "gfx1250-strict")
                 and not scaleAB
                 and eval(dtype) in (dtypes.bf16, dtypes.fp16)
             ):
@@ -388,9 +573,23 @@ def gemm_a16w16_out(
 ) -> None:
     """`gemm_a16w16` written into ``out`` -- the [M, N] tensor of ``otype`` --
     for a caller whose consumer reads one fixed address."""
-    _gemm_a16w16(A, B, bias, otype, scale_a, scale_b, scale_c, out)
+    result = _gemm_a16w16(A, B, bias, otype, scale_a, scale_b, scale_c, out)
+    # The return value is dropped here, so a provider that answers in a tensor
+    # of its own would leave `out` unwritten; the native path asserts the same.
+    if result.data_ptr() != out.data_ptr():
+        raise RuntimeError("gemm_a16w16_out: the result was not written into out=")
 
 
+def _opus_reads_layout(operand: Tensor, k: int) -> bool:
+    """Whether the OPUS launcher accepts this 2D operand: K-contiguous rows
+    with an optional padded leading dimension. It raises on any other layout."""
+    return operand.stride(-1) == 1 and operand.stride(0) >= k
+
+
+# Routed here, beneath both guarded spellings and `tgemm.mm`, for the reason
+# `rmsnorm` is: every one of them arrives here, so this is where the op begins.
+@_route(op="gemm_a16w16", version=1)
+@replayed_entry("gemm_a16w16", tokens=("A", "out"), flat=("A", "out"), **GEMM_REPLAY)
 def _gemm_a16w16(
     A: Tensor,
     B: Tensor,
@@ -401,6 +600,32 @@ def _gemm_a16w16(
     scale_c: Tensor | None = None,
     out: Tensor | None = None,
 ) -> Tensor:
+    """Dense GEMM ``A @ B.T + bias`` in ``otype``, by the tuned backend.
+
+    Returns the ``[*A.shape[:-1], N]`` result. Without ``out`` it is a newly
+    allocated tensor and nothing is written through the arguments. With
+    ``out`` the result is written into ``out`` and ``out`` is returned, viewed
+    to that shape: a provider serving this contract must write it there, since
+    `gemm_a16w16_out` drops the return value and reads only the buffer.
+
+    Args:
+        A: ``[..., K]`` activations, bf16 or fp16 (fp8 with the scales below);
+            the leading dims are the ``M`` rows.
+        B: ``[N, K]`` weights. ``B.is_shuffled`` True says ``B`` holds the
+            preshuffled layout the asm kernels read, not row-major bytes.
+        bias: ``[N]``, added to every row, or None.
+        otype: output dtype; None is ``A``'s dtype.
+        scale_a, scale_b, scale_c: per-tensor scales of a scaled GEMM (``A``
+            and ``B`` dequant, output); all None for a plain 16-bit GEMM.
+        out: ``[M, N]`` buffer of ``otype``, or one shaped like the result;
+            None allocates the result.
+
+    An ``M == 0`` input (e.g. an idle data-parallel rank's dummy step) answers
+    immediately with the empty ``[*A.shape[:-1], N]`` result, before the tuned
+    backend is looked up; it never reaches a kernel. ``K == 0`` is unrelated
+    to that path: it still reaches the normal tuned dispatch, so it is only as
+    well-defined as the selected backend's handling of a zero contraction.
+    """
     bpreshuffle = False
     if hasattr(B, "is_shuffled") and B.is_shuffled is True:
         bpreshuffle = True
@@ -409,7 +634,10 @@ def _gemm_a16w16(
             inp_view = A.view(-1, A.size(-1))
             batched = True
         except RuntimeError:
-            return _into(out, F.linear(A, B, bias))
+            if not bpreshuffle:
+                return _into(out, F.linear(A, B, bias))
+            inp_view = A.reshape(-1, A.size(-1))
+            batched = True
     else:
         inp_view = A
         batched = False
@@ -419,23 +647,51 @@ def _gemm_a16w16(
     otype = otype if otype is not None else inp_view.dtype
     if out is not None and out.dtype != otype:
         raise ValueError(f"gemm_a16w16: out is {out.dtype} but otype is {otype}")
+    if m == 0:
+        # No rows to compute -- e.g. the dummy step an idle data-parallel rank
+        # runs to stay in its group's collectives. Answer before the tuned
+        # lookup: backends reject a zero dimension (the gfx1250 FlyDSL TDM
+        # validator raises on it), and an M=0 shape is not worth recording.
+        shape = (*A.shape[:-1], n)
+        if out is not None:
+            return out.view(shape)
+        return torch.empty(shape, dtype=otype, device=A.device)
     from aiter.ops.opus._arch import SUPPORTED_OPUS_ARCHES, _device_arch_and_cu
 
-    gfx, cu_num = _device_arch_and_cu(inp_view.device)
-    if gfx not in SUPPORTED_OPUS_ARCHES:
-        gfx, cu_num = get_gfx(), get_cu_num()
-    config = get_GEMM_A16W16_config(
-        M=m,
-        N=n,
-        K=k,
-        bias=use_bias,
-        dtype=str(inp_view.dtype),
-        otype=str(otype),
-        scaleAB=scale_a is not None or scale_b is not None,
-        bpreshuffle=bpreshuffle,
-        gfx=gfx,
-        cu_num=cu_num,
-    )
+    try:
+        gfx, cu_num = _device_arch_and_cu(inp_view.device)
+    except RuntimeError:
+        # The arch lookup rejects non-GPU tensors; those keep the Torch fallback.
+        if inp_view.is_cuda:
+            raise
+        config = {"libtype": "torch", "solidx": 0}
+    else:
+        if gfx not in SUPPORTED_OPUS_ARCHES:
+            gfx = get_gfx_runtime()
+            cu_num = get_cu_num()
+        config = get_GEMM_A16W16_config(
+            M=m,
+            N=n,
+            K=k,
+            bias=use_bias,
+            dtype=str(inp_view.dtype),
+            otype=str(otype),
+            scaleAB=scale_a is not None or scale_b is not None,
+            bpreshuffle=bpreshuffle,
+            gfx=gfx,
+            cu_num=cu_num,
+        )
+        if config["libtype"] == "opus" and not (
+            _opus_reads_layout(inp_view, k) and _opus_reads_layout(B, k)
+        ):
+            # Both backends read arbitrary strides, and an OPUS row implies no
+            # scales and no bpreshuffle, which is all Triton requires.
+            config = {
+                "libtype": (
+                    "triton" if gfx in ("gfx1250", "gfx1250-strict") else "torch"
+                ),
+                "solidx": 0,
+            }
     libtype = config["libtype"]
     solution_idx = config["solidx"]
     solfunc = solMap[libtype]
@@ -615,7 +871,12 @@ def torch_gemm(
         # `out_dtype` writes the accumulator instead, which is what the tuned
         # ASM (`bf16gemm_fp32bf16_*`) and OPUS kernels do -- an untuned shape
         # must not disagree with them about what `otype` means.
-        result = torch.mm(inp, weights.t(), out_dtype=otype, out=out)
+        if inp.is_cuda:
+            result = torch.mm(inp, weights.t(), out_dtype=otype, out=out)
+        else:
+            # out_dtype is CUDA-only; CPU matmul needs FP32 operands to retain
+            # the accumulator precision requested by the caller.
+            result = torch.mm(inp.to(otype), weights.t().to(otype), out=out)
         return result if bias is None else result.add_(bias)
     if out is not None and out.dtype == inp.dtype:
         # F.linear's own form, bias added in the accumulator.
@@ -671,13 +932,23 @@ def flydsl_gemm(
     ), "FlyDSL hgemm does not support scaling yet."
     flydsl_gemm_kernels = _get_flydsl_gemm_kernels()
     flydsl_config = _flydsl_hgemm_kernel_params(config["kernelName"])
+    skinny = flydsl_config["policy"] in (
+        flydsl_gemm_kernels.SKINNY_POLICY,
+        flydsl_gemm_kernels.RING_POLICY,
+        flydsl_gemm_kernels.RING_SPLITK_POLICY,
+    )  # no bias fusion, input-dtype output
     fused_bias = None
     if (
-        bias is not None
+        not skinny
+        and bias is not None
         and (otype is None or otype == inp.dtype)
         and bias.dtype == inp.dtype
     ):
         fused_bias = bias
+    if skinny or flydsl_config["policy"] in ("bs", *flydsl_gemm_kernels.TDM_POLICIES):
+        policy = flydsl_config["policy"]
+    else:
+        policy = "ht" if flydsl_config["use_half_tile_interleaved"] else "ft"
     result = flydsl_gemm_kernels.flydsl_hgemm(
         inp,
         weights,
@@ -692,8 +963,11 @@ def flydsl_gemm(
         k_waves=flydsl_config["k_waves"],
         stages=flydsl_config["stages"],
         group_m=flydsl_config["group_m"],
-        policy=("ht" if flydsl_config["use_half_tile_interleaved"] else "ft"),
-        out_dtype=otype,
+        k_stagger=flydsl_config["k_stagger"],
+        b_non_temporal=flydsl_config["b_non_temporal"],
+        policy=policy,
+        out_dtype=None if skinny else otype,
+        bpreshuffle=bpreshuffle,
     )
 
     if bias is not None and fused_bias is None:

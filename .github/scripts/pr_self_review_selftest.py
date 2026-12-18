@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import re
 import sys
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).with_name("pr_self_review.py")
 WORKFLOWS = SCRIPT.parent.parent / "workflows"
@@ -74,6 +77,16 @@ class PRSelfReviewSelftest(unittest.TestCase):
         self.assertNotRegex(
             signal, r"(?m)^\s+(?:issues|pull-requests|statuses): write$"
         )
+
+    def test_workflow_gates_drafts_and_passes_event_context(self) -> None:
+        privileged = (WORKFLOWS / "pr-self-review.yml").read_text()
+        # Draft pull requests stay silent except for the one converted_to_draft
+        # run that grays out a stale verdict.
+        self.assertIn("github.event.action == 'converted_to_draft'", privileged)
+        self.assertIn("github.event.pull_request.draft == false", privileged)
+        # The gray-out branch needs the pull-request action to detect the
+        # conversion.
+        self.assertIn("PR_EVENT_ACTION: ${{ github.event.action }}", privileged)
 
     def test_sections_stop_at_next_parent_heading(self) -> None:
         issues, answers = gate.validate_author_answers(
@@ -254,7 +267,167 @@ class PRSelfReviewSelftest(unittest.TestCase):
         result = gate.evaluate(api, 10, "shadow")
         self.assertEqual(result.ci["Aiter Test Gate"], "missing")
         self.assertTrue(result.ci_pending)
-        self.assertTrue(gate.render(result).startswith("# NOT READY FOR HUMAN REVIEW"))
+        self.assertTrue(gate.render(result).startswith("# CI IN PROGRESS"))
+        # No event may turn incomplete evidence into a verdict; only a manual
+        # refresh writes the neutral progress report.
+        self.assertFalse(gate.should_write("pull_request_target", result))
+        self.assertFalse(gate.should_write("workflow_run", result))
+        self.assertTrue(gate.should_write("workflow_dispatch", result))
+
+    def test_titles_separate_author_input_ci_progress_and_verdict(self) -> None:
+        common = {
+            "head_sha": "a" * 40,
+            "pr_url": "https://example/pr/1",
+            "draft": False,
+            "mode": "enforce",
+            "question": "Why?",
+        }
+        passed = {name: "passed" for name in gate.REQUIRED_CHECKS}
+
+        waiting = gate.Result(
+            **common, author_issues=["missing `### Reviewed revision`"], ci=passed
+        )
+        self.assertTrue(gate.render(waiting).startswith("# WAITING ON AUTHOR"))
+
+        in_progress = gate.Result(**common, ci={**passed, "Aiter Test Gate": "missing"})
+        self.assertTrue(gate.render(in_progress).startswith("# CI IN PROGRESS"))
+
+        ready = gate.Result(**common, ci=passed)
+        self.assertTrue(gate.render(ready).startswith("# READY FOR HUMAN REVIEW"))
+
+        failed = gate.Result(**common, ci={**passed, "Ruff": "failed"})
+        self.assertTrue(gate.render(failed).startswith("# NOT READY FOR HUMAN REVIEW"))
+
+        incomplete = gate.Result(
+            **common, ci={**passed, "Ruff": "failed", "Aiter Test Gate": "missing"}
+        )
+        self.assertTrue(gate.render(incomplete).startswith("# CI IN PROGRESS"))
+
+    def test_pending_ci_refreshes_a_stale_author_warning_in_place(self) -> None:
+        result = gate.Result(
+            head_sha="a" * 40,
+            pr_url="https://example/pr/1",
+            draft=False,
+            mode="enforce",
+            question="Why?",
+            ci={"Black": "missing"},
+        )
+        warning = f"# WAITING ON AUTHOR\n\n{gate.MARKER}"
+        verdict = f"# READY FOR HUMAN REVIEW\n\n{gate.MARKER}"
+        progress = gate.render(result)
+        url = "https://example/comment"
+        cases = (
+            ("stale warning", "aiter-bot", warning, True, True),
+            ("status retry", "aiter-bot", progress, False, True),
+            ("author comment", "contributor", warning, False, False),
+            ("existing verdict", "aiter-bot", verdict, False, False),
+            ("no comment", "", "", False, False),
+        )
+        env = {
+            "PR_NUMBER": "1",
+            "GITHUB_EVENT_NAME": "pull_request_target",
+            "PR_EVENT_ACTION": "edited",
+            "SELF_REVIEW_MODE": "enforce",
+        }
+        for label, login, body, patch_comment, post_status in cases:
+            with self.subTest(label=label):
+                api = RequestAPI(
+                    {
+                        "issues/1/comments": (
+                            [
+                                {
+                                    "id": 10,
+                                    "body": body,
+                                    "html_url": url,
+                                    "user": {"login": login},
+                                }
+                            ]
+                            if login
+                            else []
+                        ),
+                        "issues/comments/10": {"html_url": url},
+                        f"commits/{result.head_sha}/statuses?per_page=100": [],
+                        "graphql": {"viewer": {"login": "aiter-bot"}},
+                    }
+                )
+                with (
+                    patch.dict(gate.os.environ, env),
+                    patch.object(gate, "GitHub", return_value=api),
+                    patch.object(gate, "evaluate", return_value=result),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    self.assertEqual(gate.main(["--apply"]), 0)
+
+                writes = [request for request in api.requests if request[1] != "GET"]
+                expected = []
+                if patch_comment:
+                    expected.append(("issues/comments/10", "PATCH", {"body": progress}))
+                if post_status:
+                    expected.append(
+                        (
+                            f"statuses/{result.head_sha}",
+                            "POST",
+                            {
+                                "state": "pending",
+                                "context": gate.STATUS_CONTEXT,
+                                "description": "waiting for required CI",
+                                "target_url": url,
+                            },
+                        )
+                    )
+                self.assertEqual(writes, expected)
+
+    def test_drafts_stay_silent_except_the_conversion_gray_out(self) -> None:
+        note = gate.render_draft_note("b" * 40, "shadow")
+        self.assertIn("# DRAFT — evaluation paused", note)
+        self.assertIn("no verdict applies", note)
+        self.assertIn(gate.MARKER, note)
+
+        common = {
+            "head_sha": "a" * 40,
+            "pr_url": "https://example/pr/1",
+            "mode": "shadow",
+            "question": "Why?",
+            "ci": {name: "passed" for name in gate.REQUIRED_CHECKS},
+        }
+        draft = gate.Result(**common, draft=True)
+        for event in ("pull_request_target", "workflow_run", "workflow_dispatch"):
+            self.assertFalse(gate.should_write(event, draft))
+
+    def test_author_facing_findings_post_before_ci_completes(self) -> None:
+        common = {
+            "head_sha": "a" * 40,
+            "pr_url": "https://example/pr/1",
+            "draft": False,
+            "mode": "shadow",
+            "question": "Why?",
+            "ci": {
+                "Black": "passed",
+                "Ruff": "passed",
+                "Repository dependency": "passed",
+                "Aiter Test Gate": "missing",
+            },
+        }
+        missing_answers = gate.Result(
+            **common, author_issues=["`Behavior and intent` has no substantive answer"]
+        )
+        self.assertTrue(gate.render(missing_answers).startswith("# WAITING ON AUTHOR"))
+        self.assertTrue(gate.should_write("pull_request_target", missing_answers))
+
+        dirty_diff = gate.Result(
+            **common,
+            hygiene_issues=["generated/debug artifact is committed: `x.pyc`"],
+        )
+        self.assertTrue(gate.should_write("pull_request_target", dirty_diff))
+
+        # Once the evidence is complete, any event may carry the verdict: an
+        # author who fixes their answers after CI finished must not wait for a
+        # workflow completion that will never come.
+        complete = gate.Result(
+            **{**common, "ci": {name: "passed" for name in gate.REQUIRED_CHECKS}}
+        )
+        self.assertTrue(gate.should_write("pull_request_target", complete))
+        self.assertTrue(gate.should_write("workflow_run", complete))
 
     def test_fork_workflow_run_resolves_by_head_identity(self) -> None:
         api = RequestAPI({})

@@ -28,6 +28,7 @@ from flydsl.expr.typing import Vector as Vec
 from aiter.ops.flydsl.gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
     _DTYPE_SHORT,
     ROW_SCALE_CHUNK,
+    _max_lds_bytes,
     make_kernel_name,
     row_scale_panel,
 )
@@ -42,6 +43,7 @@ from aiter.ops.flydsl.kernels.kernels_common import set_slp_vectorize_once_used
 # written through to the level every XCD shares, since a tile's splits run on
 # different XCDs, whose L2s are not coherent with each other.
 _SC1 = 16
+_L1_BYPASS = 17
 
 
 def _load_partial(base_i64, dword_off):
@@ -152,6 +154,10 @@ def _launch_gemm_impl(
     a_scale_layout: Constexpr[str] = "mfma_tile",
     b_scale_layout: Constexpr[str] = "mfma_tile",
     fused_split_k: Constexpr[bool] = False,
+    prefetch: Constexpr[int] = 1,
+    b_nt: Constexpr[bool] = False,
+    l2_reduce: Constexpr[bool] = False,
+    scale_prefetch: Constexpr[bool] = False,
 ):
     BM, BN, BK = tile_m, tile_n, tile_k
     assert a_scale_block in ("1x32", "1x128"), f"a_scale_block {a_scale_block}"
@@ -209,6 +215,8 @@ def _launch_gemm_impl(
         and c_batch_stride < 0
     )
     splitk_fused = splitk_fused or fused_f32
+    fused_l2 = fused_f32 and l2_reduce
+    tile_major_f32 = k_batch > 1 and (fused_f32 or not splitk_fused)
     if const_expr(out_dtype == "bf16"):
         out_elem = BFloat16
     else:
@@ -275,8 +283,18 @@ def _launch_gemm_impl(
         f"({a_copy_granularity}B)"
     )
     n_coop = A_LDS_B // a_copy_granularity  # 16B cooperative loads per thread
-    n_pairs = max(1, num_acc_n // 2)
-    m_pairs = max(1, m_chunks // 2)
+    # A scale word packs two 16-row (16-col) chunks; an odd count's last pair
+    # holds one (tile_m 48, 80, ..., or 48 columns a wave). Only the row-layout
+    # panels read such a half pair (_sc_pairs); the shuffled and column-major
+    # scale loads index whole 32-row pairs.
+    n_pairs = -(-num_acc_n // 2)
+    m_pairs = -(-m_chunks // 2)
+    assert (
+        m_chunks == 1 or m_chunks % 2 == 0 or _pa
+    ), f"tile_m {BM}: an odd 16-row chunk count needs row-layout 1x32 A scales"
+    assert (
+        num_acc_n == 1 or num_acc_n % 2 == 0 or _pb
+    ), f"tile_n {BN}: an odd 16-col chunk count a wave needs row-layout B scales"
     _row_any = _row_a or _row_b
     if const_expr(_row_any):
         # Row-major scales: a scale row's bytes for one K-tile are BK//32 apart from
@@ -310,6 +328,29 @@ def _launch_gemm_impl(
         SC_COL_PASS = -(-SC_COL_SLOTS // num_threads) if _rc_a else 0
         SC_COL_B = SC_COL_PASS * num_threads * 4  # a byte per dword slot
 
+    PF = int(prefetch)
+    _pf = PF > 1
+    assert _pf or not b_nt, "b_nt: the prefetch pipeline's B loads only"
+    assert _pf or not scale_prefetch, "scale_prefetch: the prefetch pipeline only"
+    if const_expr(_pf):
+        assert _pa and _pb, "prefetch: row-layout 1x32 A and 1x32 / 32x32 B scales"
+        assert (a_dtype, b_dtype) == ("fp8", "fp8") and batch == 1, "prefetch: a8w8"
+        assert not splitk_fused or fused_f32, "prefetch: no BF16 small-M fused path"
+        # Chunk c's slices are issued while chunk c - SC_D is read; its last one
+        # retires P - 1 iterations later, before chunk c's first tile, when
+        # SC_D * SC_C >= SC_C + P - 1.
+        SC_D = 1 + -(-(PF - 1) // SC_C)
+        SC_NB = SC_D + 1
+        # Loads in flight at an iteration's end: PF - 1 iterations' scale slices,
+        # B (lo, hi per 128-K step and N subtile) and A DMA. vmcnt counts to 63.
+        PF_LOADS = SC_PASS_A + SC_PASS_B + num_acc_n * k_halves * 2 + n_coop
+        assert (PF - 1) * PF_LOADS <= 63, f"prefetch {PF}: vmcnt {(PF - 1) * PF_LOADS}"
+        # SharedA below: an explicit P past prefetch_depth's LDS bound would
+        # otherwise compile and fault at launch.
+        PF_LDS_B = A_LDS_B * (PF + 1) + SC_LDS_B * SC_NB
+        lds_cap = _max_lds_bytes()
+        assert PF_LDS_B <= lds_cap, f"prefetch {PF}: LDS {PF_LDS_B}B > {lds_cap}B"
+
     # Scheduler counts per loop iter: MFMAs, A LDS reads/thread (fp6/fp8 2 per (mi,kh)), gmem loads.
     sched_mfma_total = k_halves * m_chunks * num_acc_n
     if const_expr(a_dtype == "fp4"):
@@ -337,7 +378,16 @@ def _launch_gemm_impl(
             + (1 - n_pairs if _rc_b else 0)
         )
 
-    if const_expr(_panel_any and _rc_a):
+    if const_expr(_pf):
+
+        @fx.struct
+        class SharedA:
+            # One array each (an unreferenced field gets no LDS): the A ring of
+            # P + 1 tiles A_LDS_B apart, the SC_NB scale panels SC_LDS_B apart.
+            a0: fx.Array[Int8, A_LDS_B * (PF + 1), 16]
+            s0: fx.Array[Int8, SC_LDS_B * SC_NB, 16]
+
+    elif const_expr(_panel_any and _rc_a):
 
         @fx.struct
         class SharedA:
@@ -400,6 +450,14 @@ def _launch_gemm_impl(
         _kname += "_wb128x128"
     if _b32:
         _kname += "_wb32x32"
+    if _pf:
+        _kname += f"_pf{PF}"
+    if b_nt:
+        _kname += "_nt"
+    if scale_prefetch:
+        _kname += "_sp"
+    if fused_l2:
+        _kname += "_l2"
 
     def _kernel_body(
         arg_c: fx.Int64,
@@ -411,11 +469,40 @@ def _launch_gemm_impl(
         arg_semaphore: fx.Int64,
         i32_m: fx.Int32,
         i32_n: fx.Int32,
+        bids=None,
     ):
         scale_atoms = _scale_mma_atoms(a_dtype, b_dtype)
 
         tid = fx.Int32(fx.thread_idx.x)
-        bid_x, bid_y, bid_z = fx.block_idx
+        # (M tile, N tile, batch * k_batch + split); the fp32 fused split-K
+        # grid is 1-D and passes them decoded (see kernel_gemm).
+        bid_x, bid_y, bid_z = fx.block_idx if bids is None else bids
+        if const_expr(xcd_swizzle == 1 and bids is None):
+            # xcd_swizzle 1: the M tiles of one (N tile, batch / split) share an XCD, so
+            # the B block they all read comes from HBM once (into that XCD's L2) instead
+            # of once per XCD they would land on. Workgroups go round-robin over the 8
+            # XCDs in dispatch order (x fastest): dispatch slot L = x + gx (y + gy z) runs
+            # on XCD L % 8. Group g = (y, z); groups are dealt 8 at a time, a group's gx
+            # tiles at slots with one residue; a tail of fewer than 8 groups runs as is.
+            _gx = (fx.Int32(i32_m) + fx.Int32(BM - 1)) // fx.Int32(BM)
+            _gy = N // BN
+            _groups = _gy * (batch * k_batch)
+            _full = _groups // 8 * 8
+            _L = fx.Int32(bid_x) + _gx * (
+                fx.Int32(bid_y) + fx.Int32(_gy) * fx.Int32(bid_z)
+            )
+            _in_full = _L < _gx * fx.Int32(_full)
+            _q = _L // fx.Int32(8)
+            _m_f = _q % _gx
+            _g_f = _q // _gx * fx.Int32(8) + _L % fx.Int32(8)
+            _r = _L - _gx * fx.Int32(_full)
+            _m_t = _r % _gx
+            _g_t = fx.Int32(_full) + _r // _gx
+            _m = _in_full.select(_m_f, _m_t)
+            _g = _in_full.select(_g_f, _g_t)
+            bid_x = _m
+            bid_y = _g % fx.Int32(_gy)
+            bid_z = _g // fx.Int32(_gy)
         # split-K: grid.z = batch*k_batch, bid_z = bz_batch*k_batch + ks. ks (=bid_z%k_batch)
         # selects this split's K range [kt0, kt0+k_tiles_local); bz_batch is the real batch
         # index. When k_batch==1, kt0 folds to 0 and bz_batch==bid_z (no-split codegen).
@@ -429,8 +516,9 @@ def _launch_gemm_impl(
         lane = tid % 64
         lane_div_16 = lane // 16
         lane_mod_16 = lane % 16
-        # XCD swizzle: remap (bid_x, bid_y) for L2-cache reuse (no-op when xcd_swizzle<=0).
-        if const_expr(xcd_swizzle > 0):
+        # XCD swizzle: remap (bid_x, bid_y) for L2-cache reuse (xcd_swizzle > 1; 1 is the
+        # M-tile co-location above, 0 none).
+        if const_expr(xcd_swizzle > 1):
             from ..mfma_preshuffle_pipeline import xcd_remap_bx_by
 
             _bx, _by = xcd_remap_bx_by(
@@ -447,6 +535,13 @@ def _launch_gemm_impl(
         else:
             bx_m = bid_x * BM
             by_n = bid_y * BN
+
+        def _f32_tile_base(rows):
+            return (
+                fx.Int64(bz_batch) * fx.Int64(k_batch) * fx.Int64(i32_m) * N
+                + fx.Int64(bx_m) * N * k_batch
+                + fx.Int64(rows) * fx.Int64(by_n) * k_batch
+            )
 
         # Strided-batched: shift each base to batch bid_z (A/scale_a via explicit strides or
         # the contiguous default; B/scale_b stay batch-contiguous). batch==1 emits no batch math.
@@ -498,12 +593,17 @@ def _launch_gemm_impl(
         lds = fx.SharedAllocator().allocate(SharedA).peek()
         # A-LDS modeled as i32 (16B = 4 i32): fx.copy is dtype-agnostic, only the MMA cares.
         sA0_i32 = fx.recast_iter(Int32, lds.a0.ptr)
-        lds_db = fx.Int32(fx.ptrtoint(lds.a1.ptr)) - fx.Int32(
-            fx.ptrtoint(lds.a0.ptr)
-        )  # ping/pong byte stride
+        if const_expr(_pf):
+            lds_db = fx.Int32(A_LDS_B)  # ring slot byte stride
+        else:
+            lds_db = fx.Int32(fx.ptrtoint(lds.a1.ptr)) - fx.Int32(
+                fx.ptrtoint(lds.a0.ptr)
+            )  # ping/pong byte stride
         lds_db_i32 = lds_db // 4
         lds_copy = fx.make_copy_atom(fx.UniversalCopy128b(), Int32)
-        dma_atom = fx.make_copy_atom(fx.rocdl.BufferCopyLDS128b(), 128)
+        # The prefetch pipeline's LDS DMAs are async: they retire by asyncmark
+        # group, so an LDS read is not held behind every copy in flight.
+        dma_atom = fx.make_copy_atom(fx.rocdl.cdna4.BufferLoadAsyncLDS128b(), 128)
         _i8s = fx.PointerType.get(Int8.ir_type, fx.AddressSpace.Shared, 512)
         sA0_i8 = fx.recast_iter(_i8s, lds.a0.ptr)
 
@@ -637,7 +737,9 @@ def _launch_gemm_impl(
             _bq_view(arg_b, n_col_base + ni * 16, KH4, K_TILES, k_halves, B_BLK_PER_MMA)
             for ni in range_constexpr(num_acc_n)
         ]
-        b_copy = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), 32)
+        # b_nt (_nt): B streamed non-temporal (cache policy bit 1),
+        # kernels: a shape with a single M tile reads each B tile once.
+        b_copy = fx.make_copy_atom(fx.rocdl.BufferCopy128b(2 if b_nt else 0), 32)
         bs_copy = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), 32)
 
         # e8m0 scale buffers bounded to real size (OOB rows read 0); scale_a to the last 32-row chunk.
@@ -716,7 +818,7 @@ def _launch_gemm_impl(
                     sc_panels.append(
                         (sb_row, by_n, SC_RS_B, SC_PASS_B, SC_PANEL_A, b_rows_per)
                     )
-                sc_dma = fx.make_copy_atom(fx.rocdl.BufferCopyLDS32b(), 32)
+                sc_dma = fx.make_copy_atom(fx.rocdl.cdna4.BufferLoadAsyncLDS32b(), 32)
                 sc_row_copy = fx.make_copy_atom(
                     {
                         1: fx.UniversalCopy32b,
@@ -727,14 +829,21 @@ def _launch_gemm_impl(
                 )
                 sS0_i8 = fx.recast_iter(_i8s, lds.s0.ptr)
                 sS0_i32 = fx.recast_iter(Int32, lds.s0.ptr)
-                sc_db = fx.Int32(fx.ptrtoint(lds.s1.ptr)) - fx.Int32(
-                    fx.ptrtoint(lds.s0.ptr)
-                )
+                if const_expr(_pf):
+                    sc_db = fx.Int32(SC_LDS_B)  # panel buffer byte stride
+                else:
+                    sc_db = fx.Int32(fx.ptrtoint(lds.s1.ptr)) - fx.Int32(
+                        fx.ptrtoint(lds.s0.ptr)
+                    )
                 sc_db_dw = sc_db // 4
                 b_wave_n = wave * (BN // num_waves)
                 # v_perm pool = {hi:lo}; selector byte b+4 picks hi.byte(b), b picks
                 # lo.byte(b), 0x0C gives 0. Lane l reads 32-K group b = l // 16.
                 sc_sel = 0x0C0C0000 + lane_div_16 * 256 + lane_div_16 + 4
+
+                # CROW_B // 4 (dwords per panel row) is tile_k // 32: a power of two.
+                _SC_DW_SHIFT = (CROW_B // 4).bit_length() - 1
+                assert 1 << _SC_DW_SHIFT == CROW_B // 4
 
                 def dma_scale_slice(kt_c, j, buf):
                     """Slice j of the chunk starting at K-tile kt_c into buffer buf."""
@@ -742,16 +851,22 @@ def _launch_gemm_impl(
                         for i in range_constexpr(passes):
                             # Lane l of a wave lands at the wave-uniform base + l * 4.
                             q = i * num_threads + tid
-                            row = j * rs + q // (CROW_B // 4)
-                            g_row = row0 + row
-                            if const_expr(rows_per > 1):
-                                # 32x32: the 32 N-rows of a block share one scale row.
-                                g_row = g_row // rows_per
-                            gbyte = (
-                                g_row * sc_row_g
-                                + kt_c * SC_ROW_B
-                                + (q % (CROW_B // 4)) * 4
-                            )
+                            if const_expr(_pf):
+                                # Non-negative operands and power-of-two divisors:
+                                # shifts and masks, not signed division fix-ups.
+                                row = j * rs + (q >> _SC_DW_SHIFT)
+                                g_row = row0 + row
+                                if const_expr(rows_per > 1):
+                                    g_row = g_row >> (rows_per.bit_length() - 1)
+                                col_dw = q & (CROW_B // 4 - 1)
+                            else:
+                                row = j * rs + q // (CROW_B // 4)
+                                g_row = row0 + row
+                                if const_expr(rows_per > 1):
+                                    # 32x32: the 32 N-rows of a block share one scale row.
+                                    g_row = g_row // rows_per
+                                col_dw = q % (CROW_B // 4)
+                            gbyte = g_row * sc_row_g + kt_c * SC_ROW_B + col_dw * 4
                             lds_off = rocdl.readfirstlane(
                                 T.i32,
                                 buf * sc_db
@@ -801,7 +916,7 @@ def _launch_gemm_impl(
                 def _sc_pairs(buf, j, lrow, n_tiles, base):
                     # SC_NW words per pair, pair-major (compute's sa_v[mp * SC_NW + w]).
                     words = []
-                    for p_ in range_constexpr(max(1, n_tiles // 2)):
+                    for p_ in range_constexpr(-(-n_tiles // 2)):
                         r0 = _sc_row(buf, j, lrow, p_ * 32, base)
                         r1 = r0
                         if const_expr(2 * p_ + 1 < n_tiles):
@@ -809,6 +924,32 @@ def _launch_gemm_impl(
                         for w_ in range_constexpr(SC_NW):
                             words.append(_sc_pack(r0, r1, w_))
                     return words
+
+                def _sc_raw(buf, j, lrow, n_tiles, base):
+                    # the LDS reads of _sc_pairs only: [(r0, r1)] per pair
+                    raw = []
+                    for p_ in range_constexpr(-(-n_tiles // 2)):
+                        r0 = _sc_row(buf, j, lrow, p_ * 32, base)
+                        r1 = r0
+                        if const_expr(2 * p_ + 1 < n_tiles):
+                            r1 = _sc_row(buf, j, lrow, p_ * 32 + 16, base)
+                        raw.append((r0, r1))
+                    return raw
+
+                def load_sc_row_raw(buf, j):
+                    # (raw sa, raw sb) of the row operands: LDS reads, packed later
+                    return (
+                        _sc_raw(buf, j, lane_mod_16, m_chunks, 0),
+                        _sc_raw(buf, j, b_wave_n + lane_mod_16, num_acc_n, SC_PANEL_A),
+                    )
+
+                def pack_sc_raw(raw):
+                    return [
+                        _sc_pack(r0, r1, w_)
+                        for part in raw
+                        for (r0, r1) in part
+                        for w_ in range_constexpr(SC_NW)
+                    ]
 
                 def load_sc_row(buf, j):
                     # (sa, sb) of the row operands from LDS; None for a mfma_tile one.
@@ -824,16 +965,6 @@ def _launch_gemm_impl(
             k128 = K // 128  # coarse scale bytes per K row
 
             if const_expr(_rc_a):
-                # 1x128 x_scale, column-major [K//128, M]: K-tile kt's column c holds
-                # rows bx_m.. at (kt * k_halves + c) * M + bx_m. Its LDS panel holds
-                # that tile's scales a byte per lane in a dword slot of its own (as
-                # bmm's byte-copied panels): the column offsets c * M are not dword
-                # aligned, and a dword copy ending past the tensor would read zero
-                # whole, valid bytes too. A byte copy is free to gather, so the slots
-                # are word-major: slot ((p * SC_NW + w) * 16 + l) * E + j holds row
-                # 32p + l (+16 for odd j) of MFMA step 2w + j // 2 -- the E bytes a
-                # lane packs into pair p's word w, read with one ds_read. Spare lanes
-                # clamp to the last pair and land in the panel tail.
                 sa_rsrc = create_buffer_resource_from_addr(
                     fx.Int64(arg_scale_a),
                     num_records_bytes=fx.Int64(i32_m) * fx.Int64(k128),
@@ -1116,89 +1247,222 @@ def _launch_gemm_impl(
             fx.full(4, 0.0, Float32).ir_value() for _ in range_constexpr(n_acc)
         ]
 
-        # Double-buffered LDS-A: prefetch tile iv+1 into the other buffer while MFMAs compute
-        # tile iv. K-tile indices are ABSOLUTE (kt0-based) so split-K addresses its own K
-        # range; the loop trips k_tiles_local times and the ping-pong parity tracks the local
-        # iteration (iv), not the absolute tile.
-        dma_a_to_lds(kt0, fx.Int32(0))
-        if const_expr(_panel_any):
-            for j in range_constexpr(SC_C):
-                dma_scale_slice(kt0, fx.Int32(j), fx.Int32(0))
-        if const_expr(_rc_a):
-            dma_sa_col(kt0, fx.Int32(0))
-        rocdl.s_waitcnt(0)
-        gpu.barrier()
-        for iv, state in range(
-            fx.Index(0), fx.Index(k_tiles_local), fx.Index(1), init=accs_init
-        ):
-            accs = list(state)
-            ivi = fx.Int32(iv)
-            cur = ivi % 2
-            nxt = (ivi + 1) % 2
-            kt = kt0 + ivi  # absolute K-tile for A/B/scale addressing
-            nkt = ivi + 1
-            # clamp last-iter prefetch to the local last tile, then rebase to absolute
-            pf_kt = kt0 + (nkt - nkt // k_tiles_local)
-            chunk_kt = kt if tiles_per_chunk == 1 else kt // tiles_per_chunk
-            scale_shift = None
-            if const_expr(tiles_per_chunk > 1 and not (_row_a and _row_b)):
-                scale_shift = (kt % tiles_per_chunk) * 16
-            if const_expr(_panel_any):
-                # Next chunk's slice first (its scattered rows are the slowest load
-                # the end-of-iteration drain waits for), then this tile's scale reads
-                # ahead of A's: LDS returns in order.
+        def pf_main_loop():
+            """The prefetch pipeline (see PF above): returns the accumulators."""
+            k_loc = k_tiles_local
+            steady = max(0, k_loc - PF)  # iterations that fetch tile + PF
+            acc_t = [fx.make_rmem_tensor(4, Float32) for _ in range_constexpr(n_acc)]
+            for t in acc_t:
+                t.store(fx.full(4, 0.0, Float32))
+            # B register set s holds the tiles kt0 + s (mod PF); static indices
+            # keep each set in its registers across the unrolled loop.
+            b_regs = [
+                [
+                    fx.make_rmem_tensor(B_NDW, Int32)
+                    for _ in range_constexpr(num_acc_n * k_halves)
+                ]
+                for _ in range_constexpr(PF)
+            ]
+
+            def prefetch_b(kt_abs, s):
+                for d, o in zip(b_regs[s], load_b(kt_abs)):
+                    d.store(o.load())
+
+            # asyncmark group k holds tile k's LDS copies, here and in the loop
+            # (steady iteration i fetches tile i + PF). A prologue chunk c joins
+            # the group of tile min(c * SC_C, n_pro - 1) (one tile earlier under
+            # scale prefetch, below): it lands before its first tile is read.
+            # Only tile 0's group is waited for here.
+            n_pro = min(PF, k_loc)
+            # scale prefetch (below) reads chunk c one tile early, at the top of step
+            # c * SC_C - 1: a prologue chunk then joins that tile's group
+            _scpf = scale_prefetch and SC_D * SC_C >= SC_C + PF and SC_D >= 2
+            _sc_lead = 1 if _scpf else 0
+            for t in range_constexpr(n_pro):
+                dma_a_to_lds(kt0 + t, fx.Int32(t))
+                prefetch_b(kt0 + t, t)
+                for c in range_constexpr(SC_D):
+                    if const_expr(
+                        c * SC_C < k_loc
+                        and max(0, min(c * SC_C - _sc_lead, n_pro - 1)) == t
+                    ):
+                        for j in range_constexpr(SC_C):
+                            dma_scale_slice(kt0 + c * SC_C, fx.Int32(j), fx.Int32(c))
+                rocdl.asyncmark()
+            rocdl.wait_asyncmark(n_pro - 1)
+            gpu.barrier()
+            # scale prefetch: tile t + 1's scale panel is read at the top of step t; it
+            # must have landed by the end of step t - 1 (groups <= t complete) and its
+            # buffer must not be the one step t's DMA fills
+            # (otherwise each step reads its own scales, as before)
+            if const_expr(_scpf):
+                sa0, sb0 = load_sc_row(0, 0)
+                n_sa = len(sa0)
+                sc_t_len = n_sa + len(sb0)
+                sc_t = fx.make_rmem_tensor(sc_t_len, Int32)
+                sc_t.store(
+                    Vec.from_elements(
+                        [fx.Int32(w_) for w_ in list(sa0) + list(sb0)], Int32
+                    )
+                )
+
+            def step(ivi, ph, fetch, pending, has_next=True):
+                """Local K tile ivi, B set ph (static). fetch issues tile
+                ivi + PF; pending is how many iterations' LDS copies (asyncmark
+                groups) may stay in flight at its end. has_next: read tile
+                ivi + 1's row scales here (scale prefetch)."""
+                has_next = has_next and _scpf
+                kt = kt0 + ivi
                 c_idx = ivi // SC_C
                 c_j = ivi % SC_C
-                dma_scale_slice(kt0 + (c_idx + 1) * SC_C, c_j, (c_idx + 1) % 2)
-                sa_r, sb_r = load_sc_row(c_idx % 2, c_j)
+                # Every LDS read of this tile before this iteration's DMAs: an LDS
+                # read issued behind an in-flight LDS DMA waits for it.
+                if const_expr(_scpf):
+                    _sc_vec = sc_t.load()
+                    sc_cur = [_sc_vec[i_] for i_ in range_constexpr(sc_t_len)]
+                    sa_v, sb_v = sc_cur[:n_sa], sc_cur[n_sa:]
+                else:
+                    sa_v, sb_v = load_sc_row(c_idx % SC_NB, c_j)
+                av = read_a(ivi % (PF + 1))
+                if const_expr(has_next):
+                    nx = ivi + 1
+                    raw_nx = load_sc_row_raw((nx // SC_C) % SC_NB, nx % SC_C)
+                rocdl.sched_barrier(0)
+                if const_expr(fetch):
+                    dma_scale_slice(
+                        kt0 + (c_idx + SC_D) * SC_C, c_j, (c_idx + SC_D) % SC_NB
+                    )
+                    dma_a_to_lds(kt + PF, (ivi + PF) % (PF + 1))
+                    rocdl.asyncmark()
+                    rocdl.sched_barrier(0)
+                # The MFMAs read B set ph in place (a copy would wait for its
+                # loads); the set is refilled with tile + PF once they have.
+                accs = compute(
+                    [t.load().ir_value() for t in acc_t], av, b_regs[ph], sa_v, sb_v
+                )
+                for t, v in zip(acc_t, accs):
+                    t.store(Vec(v))
+                if const_expr(fetch):
+                    prefetch_b(kt + PF, ph)
+                if const_expr(has_next):
+                    rocdl.sched_barrier(0)
+                    sc_t.store(
+                        Vec.from_elements(
+                            [fx.Int32(w_) for w_ in pack_sc_raw(raw_nx)], Int32
+                        )
+                    )
+                # Tile ivi + 1's copies have landed (B registers are waited for at
+                # their MFMAs by the backend), and this tile's LDS reads are done
+                # before the barrier lets a copy overwrite its slot.
+                rocdl.wait_asyncmark(pending)
+                rocdl.s_waitcnt(lgkmcnt=0)
+                gpu.barrier()
+
+            for g in range(steady // PF):
+                for ph in range_constexpr(PF):
+                    step(fx.Int32(g) * PF + ph, ph, True, PF - 1)
+            for t in range_constexpr(steady - steady % PF, steady):
+                step(fx.Int32(t), t % PF, True, PF - 1)
+            for t in range_constexpr(steady, k_loc):
+                # Groups are tiles: tile t + 1's has landed, the later ones may
+                # stay in flight.
+                step(fx.Int32(t), t % PF, False, max(0, k_loc - t - 2), t + 1 < k_loc)
+            return [t.load().ir_value() for t in acc_t]
+
+        if const_expr(_pf):
+            accs = pf_main_loop()
+        else:
+            # Double-buffered LDS-A: prefetch tile iv+1 into the other buffer while MFMAs compute
+            # tile iv. K-tile indices are ABSOLUTE (kt0-based) so split-K addresses its own K
+            # range; the loop trips k_tiles_local times and the ping-pong parity tracks the local
+            # iteration (iv), not the absolute tile.
+            dma_a_to_lds(kt0, fx.Int32(0))
+            if const_expr(_panel_any):
+                for j in range_constexpr(SC_C):
+                    dma_scale_slice(kt0, fx.Int32(j), fx.Int32(0))
             if const_expr(_rc_a):
-                sa_col_raw = load_sa_col(cur)
-            if const_expr(_rc_b):
-                sb_r = load_sb_raw(kt)
-            av = read_a(cur)
-            bv = load_b(kt)
-            if const_expr(_rc_a):
-                sa_r = pack_sa_col(sa_col_raw)
-            if const_expr(_row_a and _row_b):
-                sa_v, sb_v = sa_r, sb_r
-            elif const_expr(_row_any):
-                sa_v, sb_v = load_sc(chunk_kt, not _row_a, not _row_b)
-                sa_v = sa_r if _row_a else sa_v
-                sb_v = sb_r if _row_b else sb_v
-            else:
-                sa_v, sb_v = load_sc(chunk_kt)
-            dma_a_to_lds(pf_kt, nxt)  # A DMA after B/scale loads -> overlaps the MFMAs
-            if const_expr(_rc_a):
-                dma_sa_col(pf_kt, nxt)
-            accs = compute(accs, av, bv, sa_v, sb_v, scale_shift)
-            hot_loop_scheduler()
-            rocdl.s_waitcnt(0)  # drain the A DMA before the barrier
+                dma_sa_col(kt0, fx.Int32(0))
+            rocdl.s_waitcnt(0)
             gpu.barrier()
-            results = yield accs
-        # A single loop-carried accumulator is returned directly rather than as
-        # a one-element tuple by the SCF builder.
-        accs = [results] if n_acc == 1 else results
+            for iv, state in range(
+                fx.Index(0), fx.Index(k_tiles_local), fx.Index(1), init=accs_init
+            ):
+                accs = list(state)
+                ivi = fx.Int32(iv)
+                cur = ivi % 2
+                nxt = (ivi + 1) % 2
+                kt = kt0 + ivi  # absolute K-tile for A/B/scale addressing
+                nkt = ivi + 1
+                # clamp last-iter prefetch to the local last tile, then rebase to absolute
+                pf_kt = kt0 + (nkt - nkt // k_tiles_local)
+                chunk_kt = kt if tiles_per_chunk == 1 else kt // tiles_per_chunk
+                scale_shift = None
+                if const_expr(tiles_per_chunk > 1 and not (_row_a and _row_b)):
+                    scale_shift = (kt % tiles_per_chunk) * 16
+                if const_expr(_panel_any):
+                    # Next chunk's slice first (its scattered rows are the slowest load
+                    # the end-of-iteration drain waits for), then this tile's scale reads
+                    # ahead of A's: LDS returns in order.
+                    c_idx = ivi // SC_C
+                    c_j = ivi % SC_C
+                    dma_scale_slice(kt0 + (c_idx + 1) * SC_C, c_j, (c_idx + 1) % 2)
+                    sa_r, sb_r = load_sc_row(c_idx % 2, c_j)
+                if const_expr(_rc_a):
+                    sa_col_raw = load_sa_col(cur)
+                if const_expr(_rc_b):
+                    sb_r = load_sb_raw(kt)
+                av = read_a(cur)
+                bv = load_b(kt)
+                if const_expr(_rc_a):
+                    sa_r = pack_sa_col(sa_col_raw)
+                if const_expr(_row_a and _row_b):
+                    sa_v, sb_v = sa_r, sb_r
+                elif const_expr(_row_any):
+                    sa_v, sb_v = load_sc(chunk_kt, not _row_a, not _row_b)
+                    sa_v = sa_r if _row_a else sa_v
+                    sb_v = sb_r if _row_b else sb_v
+                else:
+                    sa_v, sb_v = load_sc(chunk_kt)
+                dma_a_to_lds(
+                    pf_kt, nxt
+                )  # A DMA after B/scale loads -> overlaps the MFMAs
+                if const_expr(_rc_a):
+                    dma_sa_col(pf_kt, nxt)
+                accs = compute(accs, av, bv, sa_v, sb_v, scale_shift)
+                hot_loop_scheduler()
+                rocdl.s_waitcnt(0)  # drain the A DMA before the barrier
+                gpu.barrier()
+                results = yield accs
+            # A single loop-carried accumulator is returned directly rather than as
+            # a one-element tuple by the SCF builder.
+            accs = [results] if n_acc == 1 else results
 
         # Epilogue via fx.copy: a lane owns 4 rows per (mi,ni) accm (row
         # m*16+(l//16)*4+ii, col base+l%16), c_stride apart. The single-row
         # specialization packs adjacent lanes; multi-row tiles use masked scalar
         # stores. The dynamically last block for each output tile reduces all slabs.
         c_stride = N if c_row_stride < 0 else c_row_stride
-        # Regular split-K writes fp32 partial slabs. The small-M fused path writes
-        # BF16 partials; no-split writes directly to the requested output type.
+        # FP32 split-K writes tile-major partials. The small-M fused path writes
+        # BF16 slabs; no-split writes directly to the requested output.
+        _rows_rem = fx.Index(i32_m) - fx.Index(bx_m)
+        _rows_wg = (_rows_rem < fx.Index(BM)).select(_rows_rem, fx.Index(BM))
         if const_expr(splitk_fused and not fused_f32):
             store_elem = BFloat16
             _ebytes = 2
             c_addr = arg_c + fx.Int64(bid_z) * fx.Int64(i32_m) * fx.Int64(N) * fx.Int64(
                 _ebytes
             )
-        elif const_expr(k_batch > 1):
+        elif const_expr(tile_major_f32):
             store_elem = Float32
             _ebytes = 4
-            # arg_c is tmp[batch*k_batch, M, N] fp32; this WG's slab index == bid_z.
-            c_addr = arg_c + fx.Int64(bid_z) * fx.Int64(i32_m) * fx.Int64(N) * fx.Int64(
-                _ebytes
-            )
+            # Compact BMM-style workspace:
+            # [batch][M-tile][N-tile][split][valid rows][valid cols].
+            # One descriptor covers this WG's split tile; its reducer rebases
+            # once to the enclosing all-splits tile.
+            split = bid_z % k_batch
+            c_addr = arg_c + (
+                _f32_tile_base(_rows_wg) + fx.Int64(split) * fx.Int64(_rows_wg) * BN
+            ) * fx.Int64(_ebytes)
         else:
             store_elem = out_elem
             _ebytes = 2
@@ -1215,10 +1479,17 @@ def _launch_gemm_impl(
         # rows) into the C buffer resource's i64 BASE, keep every store offset
         # relative to the WG row-tile (row_local*c_stride+col, always i32), and bound
         # num_records to this WG's own rows (also masks ragged-M OOB rows).
-        c_tile_addr = c_addr + fx.Int64(bx_m) * fx.Int64(c_stride) * fx.Int64(_ebytes)
-        _rows_rem = fx.Index(i32_m) - fx.Index(bx_m)
-        _rows_wg = (_rows_rem < fx.Index(BM)).select(_rows_rem, fx.Index(BM))
-        c_nrec = fx.Int64(_rows_wg) * fx.Int64(c_stride) * fx.Int64(_ebytes)
+        if const_expr(tile_major_f32):
+            c_stride = fx.Int32(BN)
+            c_tile_addr = c_addr
+            c_nrec = fx.Int64(_rows_wg) * BN * fx.Int64(_ebytes)
+            c_col0 = fx.Int32(0)
+        else:
+            c_tile_addr = c_addr + fx.Int64(bx_m) * fx.Int64(c_stride) * fx.Int64(
+                _ebytes
+            )
+            c_nrec = fx.Int64(_rows_wg) * fx.Int64(c_stride) * fx.Int64(_ebytes)
+            c_col0 = by_n
         c_ptr_ty = fx.PointerType.get(
             store_elem.ir_type,
             address_space=fx.AddressSpace.Global,
@@ -1240,15 +1511,17 @@ def _launch_gemm_impl(
             (k_batch > 1 and (fused_f32 or not splitk_fused))
             or (small_m_bf16 and not multi_row_tile)
         ):
+            # The fp32 fused partials stay in the L2 their tile's splits share.
             c_copy = fx.make_copy_atom(
-                fx.rocdl.BufferCopy32b(_SC1 if splitk_fused else 0), store_elem
+                fx.rocdl.BufferCopy32b(_SC1 if splitk_fused and not fused_l2 else 0),
+                store_elem,
             )
         else:
             c_copy = fx.make_copy_atom(
                 fx.rocdl.BufferCopy16b(_SC1 if splitk_fused else 0), store_elem
             )
         c_rstride = fx.Int32(c_stride)
-        col_w = by_n + wave * (BN // num_waves) + lane_mod_16
+        col_w = c_col0 + wave * (BN // num_waves) + lane_mod_16
         if const_expr(small_m_bf16 and not multi_row_tile):
             # Avoid issuing the other 15 rows' masked stores (and their lane
             # exchanges) for the latency-critical single-row specialization.
@@ -1294,7 +1567,8 @@ def _launch_gemm_impl(
             # reads them device-scope: a tile's splits land on different XCDs,
             # whose L2s are not coherent, so neither side may stop at its own
             # L2. Per-access scope avoids a release fence's whole-L2 writeback
-            # and an acquire fence's invalidation of unrelated cache.
+            # and an acquire fence's invalidation of unrelated cache. The
+            # l2_reduce grid keeps a tile's splits on one XCD: they stay in L2.
             rocdl.s_waitcnt(0)
             gpu.barrier()
             arrival = fx.Int32(-1)
@@ -1352,8 +1626,10 @@ def _launch_gemm_impl(
                 if const_expr(fused_f32):
                     # This tile's rows only (a ragged last M tile has fewer). A
                     # thread sums 4 adjacent outputs' fp32 partials in split
-                    # order, as launch_splitk_reduce does, one SC1 (device-scope)
-                    # 128-bit load per split: other XCDs wrote them.
+                    # order, as launch_splitk_reduce does, one 128-bit load per
+                    # split: device-scope (SC1), as other XCDs wrote them, or
+                    # with l2_reduce past this CU's L1 only, from the L2 the
+                    # tile's splits share (kernel_gemm's 1-D grid).
                     quad = 4
                     quad_l = fx.make_layout(quad, 1)
 
@@ -1371,37 +1647,46 @@ def _launch_gemm_impl(
                         )
                         return fx.logical_divide(buf, quad_l)
 
-                    mn = fx.Int64(i32_m) * fx.Int64(N)
-                    part_q = _quads(arg_c, Float32, mn * fx.Int64(4 * k_batch))
-                    out_q = _quads(arg_out, BFloat16, mn * 2)
+                    tile_elems = fx.Int64(_rows_wg) * BN
+                    part_q = _quads(
+                        arg_c + _f32_tile_base(_rows_wg) * 4,
+                        Float32,
+                        tile_elems * fx.Int64(4 * k_batch),
+                    )
+                    out_span = fx.Int64(_rows_wg - 1) * N + BN
+                    out_q = _quads(
+                        arg_out + (fx.Int64(bx_m) * N + fx.Int64(by_n)) * 2,
+                        BFloat16,
+                        out_span * 2,
+                    )
                     part_copy = fx.make_copy_atom(
-                        fx.rocdl.BufferCopy128b(_SC1), Float32
+                        fx.rocdl.BufferCopy128b(_L1_BYPASS if fused_l2 else _SC1),
+                        Float32,
                     )
                     out_copy = fx.make_copy_atom(fx.rocdl.BufferCopy64b(), BFloat16)
                     quads_per_row = BN // quad
-                    slab_quads = i32_m * fx.Int32(N // quad)
                     reduce_quads = fx.Int32(_rows_wg) * fx.Int32(quads_per_row)
                     for q_idx in range(tid, reduce_quads, fx.Int32(num_threads)):
-                        q_off = (
-                            (bx_m + q_idx // fx.Int32(quads_per_row))
-                            * fx.Int32(N // quad)
-                            + by_n // fx.Int32(quad)
-                            + q_idx % fx.Int32(quads_per_row)
-                        )
+                        out_q_off = q_idx // fx.Int32(quads_per_row) * fx.Int32(
+                            N // quad
+                        ) + q_idx % fx.Int32(quads_per_row)
                         reduced = fx.full(quad, 0.0, Float32)
                         for sk in range_constexpr(k_batch):
                             frag = fx.make_rmem_tensor(quad_l, Float32)
                             fx.copy_atom_call(
                                 part_copy,
                                 fx.slice(
-                                    part_q, (None, q_off + fx.Int32(sk) * slab_quads)
+                                    part_q,
+                                    (None, q_idx + fx.Int32(sk) * reduce_quads),
                                 ),
                                 frag,
                             )
                             reduced = reduced + frag.load()
                         res = fx.make_rmem_tensor(quad_l, BFloat16)
                         res.store(reduced.to(BFloat16))
-                        fx.copy_atom_call(out_copy, res, fx.slice(out_q, (None, q_off)))
+                        fx.copy_atom_call(
+                            out_copy, res, fx.slice(out_q, (None, out_q_off))
+                        )
                 elif const_expr(multi_row_tile):
                     pairs_per_row = BN // reduce_vec
                     reduce_pairs = i32_m * fx.Int32(pairs_per_row)
@@ -1478,17 +1763,28 @@ def _launch_gemm_impl(
             i32_m: fx.Int32,
             i32_n: fx.Int32,
         ):
-            _kernel_body(
-                arg_c,
-                arg_a,
-                arg_b,
-                arg_scale_a,
-                arg_scale_b,
-                arg_out,
-                arg_semaphore,
-                i32_m,
-                i32_n,
-            )
+            args = (arg_c, arg_a, arg_b, arg_scale_a, arg_scale_b, arg_out)
+            args += (arg_semaphore, i32_m, i32_n)
+            if const_expr(fused_l2):
+                # bmm's 1-D split-K grid: pid % 8 picks the XCD, and the k_batch
+                # splits of a tile are 8 pids apart, so they share its L2. Whole
+                # groups of 8 tiles; the pids past the last tile have no work.
+                pid, _, _ = fx.block_idx
+                pid = fx.Int32(pid)
+                tile = pid // (8 * k_batch) * 8 + pid % 8
+                split = pid // 8 % k_batch
+                m_tiles = (i32_m + (BM - 1)) // BM
+                per_batch = m_tiles * (N // BN)
+                rest = tile % per_batch
+                bids = (rest % m_tiles, rest // m_tiles)
+                bids += (tile // per_batch * k_batch + split,)
+                if const_expr((N // BN * batch) % 8 != 0):
+                    if tile < per_batch * batch:
+                        _kernel_body(*args, bids=bids)
+                else:
+                    _kernel_body(*args, bids=bids)
+            else:
+                _kernel_body(*args)
 
     else:
 
@@ -1540,7 +1836,15 @@ def _launch_gemm_impl(
             i32_m,
             i32_n,
             value_attrs={"rocdl.waves_per_eu": wpe},
-        ).launch(grid=(gx, gy, gz), block=(num_threads, 1, 1), stream=stream)
+        ).launch(
+            grid=(
+                ((gx * gy * batch + 7) // 8 * 8 * k_batch, 1, 1)
+                if fused_l2
+                else (gx, gy, gz)
+            ),
+            block=(num_threads, 1, 1),
+            stream=stream,
+        )
     else:
         kernel_gemm(
             c_addr,
@@ -1588,6 +1892,10 @@ def launch_gemm(
     a_scale_layout: Constexpr[str] = "mfma_tile",
     b_scale_layout: Constexpr[str] = "mfma_tile",
     fused_split_k: Constexpr[bool] = False,
+    prefetch: Constexpr[int] = 1,
+    b_nt: Constexpr[bool] = False,
+    l2_reduce: Constexpr[bool] = False,
+    scale_prefetch: Constexpr[bool] = False,
 ):
     """Launch the established non-fused GEMM ABI used by existing configs."""
     _launch_gemm_impl(
@@ -1625,6 +1933,10 @@ def launch_gemm(
         a_scale_layout,
         b_scale_layout,
         fused_split_k,
+        prefetch,
+        b_nt,
+        l2_reduce,
+        scale_prefetch,
     )
 
 
@@ -1664,6 +1976,10 @@ def launch_gemm_fused(
     a_scale_layout: Constexpr[str] = "mfma_tile",
     b_scale_layout: Constexpr[str] = "mfma_tile",
     fused_split_k: Constexpr[bool] = False,
+    prefetch: Constexpr[int] = 1,
+    b_nt: Constexpr[bool] = False,
+    l2_reduce: Constexpr[bool] = False,
+    scale_prefetch: Constexpr[bool] = False,
 ):
     """Launch the M<=16 split-K GEMM with its fused reduction arguments."""
     _launch_gemm_impl(
@@ -1701,33 +2017,44 @@ def launch_gemm_fused(
         a_scale_layout,
         b_scale_layout,
         fused_split_k,
+        prefetch,
+        b_nt,
+        l2_reduce,
+        scale_prefetch,
     )
 
 
 # ── split-K reduce ────────────────────────────────────────────────────────────
-# The split-K path above writes fp32 partial slabs tmp[k_batch, M, N]; this kernel
-# sums the k_batch slabs elementwise in fp32 and casts to bf16/fp16 out in a single
-# fused pass (load slabs -> fp32 add -> cast -> store).
+# The split-K producers pack each output tile's fp32 partials next to one another:
+# [M-tile][N-tile][split][valid rows][valid cols]. This kernel sums those splits
+# in fp32 and casts to bf16/fp16 in one pass.
 
 _REDUCE_BLOCK = 256
-_REDUCE_VEC = 2  # out elems per thread == one dword (2 fp32 in per slab)
+_REDUCE_VEC = 2  # one output dword per thread
 
 
 @flyc.jit
 def launch_splitk_reduce(
     arg_tmp: fx.Pointer,
     arg_out: fx.Pointer,
-    n_out_dw: fx.Int32,  # output dwords = M*N // 2 (2 out elems per dword)
-    slab_stride_dw: fx.Int32,  # dwords per split slab = M*N (fp32: 1 dword/elem)
+    m: fx.Int32,
+    n: fx.Int32,
+    ldc: fx.Int32,
     stream: fx.Stream,
     split_k: Constexpr[int],
+    tile_m: Constexpr[int],
+    tile_n: Constexpr[int],
     out_dtype: Constexpr[str],
 ):
-    """Sum ``split_k`` fp32 slabs of ``arg_tmp`` -> bf16/fp16 ``arg_out``.
+    """Reduce a compact tile-major fp32 split workspace into ``arg_out``.
 
-    arg_tmp: (split_k, M, N) fp32 contiguous. arg_out: (M, N) out_dtype. One output
-    dword (= 2 out elems = 2 fp32 inputs per slab) per thread; grid.x covers all.
+    The storage has exactly ``split_k * M * N`` fp32 elements, but each valid
+    ``tile_m x tile_n`` output tile stores all of its splits contiguously. A
+    reducer workgroup rebases one descriptor to that all-splits tile, so every
+    BufferCopy offset is local even when the complete workspace exceeds 4 GiB.
+    ``arg_out`` may have a larger row stride (the 8-wave tail-split path).
     """
+    assert tile_n % _REDUCE_VEC == 0
     if const_expr(out_dtype == "bf16"):
         out_elem = BFloat16
     else:
@@ -1735,61 +2062,110 @@ def launch_splitk_reduce(
 
     # Same reason as the GEMM kernel: keep the split-K reduce distinguishable per
     # config in a profile instead of a bare "reduce_kernel_<id>".
-    _kname = f"flydsl_mxpsh_skreduce_sk{split_k}_{_DTYPE_SHORT[out_dtype]}"
+    _kname = (
+        f"flydsl_mxpsh_skreduce_{tile_m}x{tile_n}_"
+        f"sk{split_k}_{_DTYPE_SHORT[out_dtype]}"
+    )
+    chunk_elems = _REDUCE_BLOCK * _REDUCE_VEC
 
-    @flyc.kernel(name=_kname)
+    @flyc.kernel(name=_kname, known_block_size=[_REDUCE_BLOCK, 1, 1])
     def reduce_kernel(
         tmp: fx.Pointer,
         out: fx.Pointer,
-        n_out_dw_i: fx.Int32,
-        slab_dw_i: fx.Int32,
+        m_i: fx.Int32,
+        n_i: fx.Int32,
+        ldc_i: fx.Int32,
     ):
         frag_layout = fx.make_layout(_REDUCE_VEC, 1)
-        vt = fx.Int32(fx.block_idx.x) * fx.Int32(_REDUCE_BLOCK) + fx.Int32(
-            fx.thread_idx.x
-        )
-        slab_frags = slab_dw_i // fx.Int32(_REDUCE_VEC)
+        tid = fx.Int32(fx.thread_idx.x)
+        tile_m_idx = fx.Int32(fx.block_idx.z)
+        tile_n_idx = fx.Int32(fx.block_idx.y)
+        chunk = fx.Int32(fx.block_idx.x)
+        row0 = tile_m_idx * tile_m
+        col0 = tile_n_idx * tile_n
+        rows_rem = m_i - row0
+        rows = (rows_rem < tile_m).select(rows_rem, fx.Int32(tile_m))
+        tile_elems = rows * tile_n
+        local_dw = chunk * _REDUCE_BLOCK + tid
+        elem0 = local_dw * _REDUCE_VEC
 
-        def _tiled(ptr, elem, num_records_bytes):
+        def _tiled(addr_i64, elem, layout_elems, num_records_bytes):
             typed = fx.PointerType.get(
                 elem.ir_type,
                 address_space=fx.AddressSpace.Global,
                 alignment=_REDUCE_VEC * elem.width // 8,
             )
-            buf = fx.rocdl.make_buffer_tensor(
-                fx.Tensor(
-                    fx.make_view(
-                        fx.inttoptr(typed, fx.Int64(fx.ptrtoint(ptr))),
-                        fx.make_layout(1 << 30, 1),
-                    )
-                ),
-                max_size=False,
-                num_records_bytes=num_records_bytes,
+            view = fx.Tensor(
+                fx.make_view(
+                    fx.inttoptr(typed, fx.Int64(addr_i64)),
+                    fx.make_layout(layout_elems, 1),
+                )
             )
-            return fx.logical_divide(buf, frag_layout)
+            return fx.logical_divide(
+                fx.rocdl.make_buffer_tensor(
+                    view,
+                    max_size=False,
+                    num_records_bytes=fx.Int64(num_records_bytes),
+                ),
+                frag_layout,
+            )
 
-        in_t = _tiled(tmp, Float32, fx.Int64(slab_dw_i) * fx.Int64(split_k) * 4)
-        out_t = _tiled(out, out_elem, fx.Int64(n_out_dw_i) * 4)
+        tmp_addr = fx.Int64(fx.ptrtoint(tmp))
+        out_addr = fx.Int64(fx.ptrtoint(out))
+        tile_base = (
+            fx.Int64(row0) * fx.Int64(n_i) * split_k
+            + fx.Int64(rows) * fx.Int64(col0) * split_k
+        )
+        all_splits = _tiled(
+            tmp_addr + tile_base * 4,
+            Float32,
+            split_k * tile_m * tile_n,
+            fx.Int64(split_k) * fx.Int64(tile_elems) * 4,
+        )
+        out_tile = _tiled(
+            out_addr + (fx.Int64(row0) * fx.Int64(ldc_i) + fx.Int64(col0)) * 2,
+            out_elem,
+            1 << 30,
+            (fx.Int64(rows - 1) * fx.Int64(ldc_i) + tile_n) * 2,
+        )
         in_copy = fx.make_copy_atom(fx.rocdl.BufferCopy64b(), Float32)  # 2 x f32
         out_copy = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), out_elem)  # 2 x 16b
 
-        if vt < n_out_dw_i:
+        if elem0 < tile_elems:
             acc = fx.full(_REDUCE_VEC, 0.0, Float32)
             for sk in range_constexpr(split_k):
                 frag = fx.make_rmem_tensor(frag_layout, Float32)
                 fx.copy_atom_call(
                     in_copy,
-                    fx.slice(in_t, (None, vt + fx.Int32(sk) * slab_frags)),
+                    fx.slice(
+                        all_splits,
+                        (None, fx.Int32(sk) * (tile_elems // _REDUCE_VEC) + local_dw),
+                    ),
                     frag,
                 )
-                acc = acc + frag.load()
+                acc = acc + Vec(frag.load())
+            out_vec = acc.to(out_elem)
+            row = elem0 // tile_n
+            col = elem0 % tile_n
             out_frag = fx.make_rmem_tensor(frag_layout, out_elem)
-            out_frag.store(acc.to(out_elem))
-            fx.copy_atom_call(out_copy, out_frag, fx.slice(out_t, (None, vt)))
+            out_frag.store(out_vec)
+            fx.copy_atom_call(
+                out_copy,
+                out_frag,
+                fx.slice(
+                    out_tile,
+                    (None, row * (ldc_i // _REDUCE_VEC) + col // _REDUCE_VEC),
+                ),
+            )
 
-    gx = (n_out_dw + (_REDUCE_BLOCK - 1)) // _REDUCE_BLOCK
-    reduce_kernel(arg_tmp, arg_out, n_out_dw, slab_stride_dw).launch(
-        grid=(gx, 1, 1), block=(_REDUCE_BLOCK, 1, 1), stream=stream
+    m_tiles = (m + (tile_m - 1)) // tile_m
+    n_tiles = (n + (tile_n - 1)) // tile_n
+    active_rows = (m < tile_m).select(m, fx.Int32(tile_m))
+    chunks = (active_rows * tile_n + (chunk_elems - 1)) // chunk_elems
+    reduce_kernel(arg_tmp, arg_out, m, n, ldc).launch(
+        grid=(chunks, n_tiles, m_tiles),
+        block=(_REDUCE_BLOCK, 1, 1),
+        stream=stream,
     )
 
 
