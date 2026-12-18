@@ -407,6 +407,10 @@ def test_launch_guards():
             return_lse=True,
             lse=out.view(torch.float32).flatten()[:1024].view(1, 4, 256),
         )
+    # Keep out separate and offset LSE within Q so their data pointers differ.
+    lse_in_q = q8.view(torch.float32).flatten()[1024:2048].view(1, 4, 256)
+    with pytest.raises(ValueError, match="lse must not overlap"):
+        flydsl_sage_attn_gfx1201(*args, out=out, return_lse=True, lse=lse_in_q)
 
 
 @benchmark()
