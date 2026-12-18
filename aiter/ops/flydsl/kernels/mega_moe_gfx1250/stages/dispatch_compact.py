@@ -905,6 +905,52 @@ class _CompactDispatch(_Dispatch):
         bufs.update(self.fusion.extra_bufs(slot))
         return bufs
 
+    def _plan_route_cap(self, blocks: int, align_m: int, plan_s1f: bool) -> int | None:
+        """The route cap a compact-plan launch of ``blocks`` workgroups is built
+        with (``config.compact_plan_route_cap``), or None.
+
+        None where the cap binds nothing (``max_routes`` already sizes the
+        table), and where the LDS route table and send list it adds would put
+        the plan past the device's LDS (``compact_plan_lds_bytes``, with the
+        tables this launch compiles): that launch keeps the global route path,
+        as a build without a cap does. The step's tile was chosen for the plan
+        without a cap (``_s1f_plan_lds_tile``), so the cap never costs a tile.
+        """
+        from ..compact_plan import (
+            compact_hist_layout,
+            compact_plan_lds_bytes,
+            compact_plan_lds_limit,
+        )
+        from ..config import compact_plan_route_cap
+
+        config, geo = self.config, self.compact
+        route_cap = compact_plan_route_cap(blocks)
+        if route_cap is None or route_cap >= geo.max_routes:
+            return None
+        tile_m = int(align_m)
+        if plan_s1f:
+            from ..s1f_stage1 import s1f_flag_m
+
+            tile_m = s1f_flag_m(tile_m)
+        _, _, use_sparse = compact_hist_layout(
+            npes=config.world_size,
+            experts_per_rank=config.experts_per_rank,
+            max_routes=geo.max_routes,
+        )
+        need = compact_plan_lds_bytes(
+            npes=config.world_size,
+            experts_per_rank=config.experts_per_rank,
+            compact_cap=geo.cap,
+            max_routes=geo.max_routes,
+            tile_m=tile_m,
+            plan_blocks=blocks,
+            emit_runs=plan_s1f,  # as compile_tdm_compact_plan: s1f implies it
+            s1f=plan_s1f,
+            use_sparse=use_sparse,
+            route_cap=route_cap,
+        )
+        return route_cap if need <= compact_plan_lds_limit() else None
+
     def _plan_for(
         self,
         align_m: int,
@@ -944,9 +990,19 @@ class _CompactDispatch(_Dispatch):
                 else int(token_count) * int(self.config.topk)
             )
             blocks = compact_plan_blocks(routes)
-            key = (align_m, slot, waves, blocks, write_tok_map, plan_s1f, qb)
+            # A launch of b < _PLAN_MAX_BLOCKS blocks carries at most
+            # b * _LDS_ROUTE_CAP routes, so each block's routes and send list
+            # stay in LDS even when the arena was sized for far more (decode at
+            # max_tokens_per_rank 32768: max_routes 131072).
+            route_cap = self._plan_route_cap(blocks, align_m, plan_s1f)
+            if route_cap is not None and routes > route_cap:
+                raise RuntimeError(
+                    f"compact plan: {routes} routes in a launch built for at "
+                    f"most {route_cap} (blocks={blocks})"
+                )
+            key = (align_m, slot, waves, blocks, write_tok_map, plan_s1f, qb, route_cap)
         else:
-            waves, blocks = None, None
+            waves, blocks, route_cap = None, None, None
             key = (align_m, slot)
         launch = self._plan_launches.get(key)
         if launch is None:
@@ -972,6 +1028,8 @@ class _CompactDispatch(_Dispatch):
                 }
                 if plan_s1f:
                     extra.update(s1f=True, write_tok_map=write_tok_map, align_m=align_m)
+                if route_cap is not None:
+                    extra["route_cap"] = route_cap
             # Stage-1: runs and tile_info per producer flag tile; experts are
             # still padded to the step's GEMM1 tile (align_m).
             tile_m = align_m
