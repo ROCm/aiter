@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
-import unittest.mock as mock
+from unittest import mock
 
 
 def proc_state(pid):
