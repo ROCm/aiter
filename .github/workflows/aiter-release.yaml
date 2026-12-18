@@ -291,6 +291,10 @@ jobs:
           -w /workspace \
           aiter_build_${{ matrix.python_version }} \
           pip install --timeout=60 --retries=10 -r requirements.txt
+          docker exec \
+          -w /workspace \
+          aiter_build_${{ matrix.python_version }} \
+          pip install --timeout=60 --retries=10 --upgrade "pybind11>=3.0.1"
 
       - name: Pin setuptools_scm (legacy)
         if: ${{ matrix.build_enabled && env.USE_MANYLINUX != 'true' }}
@@ -422,6 +426,7 @@ jobs:
                 --extra-index-url https://rocm.frameworks-devreleases.amd.com/whl-staging/gfx942-gfx950/ \
                 -r requirements.txt
               ${PYBIN}/pip install --timeout=60 --retries=10 "setuptools_scm<10" ninja auditwheel patchelf
+              ${PYBIN}/pip install --timeout=60 --retries=10 --upgrade "pybind11>=3.0.1"
             '
 
       - name: Build Aiter (manylinux)
