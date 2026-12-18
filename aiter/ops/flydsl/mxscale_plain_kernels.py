@@ -209,7 +209,7 @@ def _span(t):
     """[first, last + 1) byte addresses of a strided tensor's elements."""
     if t.numel() == 0:
         return t.data_ptr(), t.data_ptr()
-    last = sum((n - 1) * st for n, st in zip(t.shape, t.stride()) if n > 0)
+    last = sum((n - 1) * st for n, st in zip(t.shape, t.stride(), strict=True) if n > 0)
     return t.data_ptr(), t.data_ptr() + (last + 1) * t.element_size()
 
 

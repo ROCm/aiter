@@ -557,6 +557,13 @@ def gemm_a8w4_mxfp8(
     M % 16 (fp8 A) / M % 32 (fp4 A); its ``kernelName`` is a
     ``flydsl_mxplain_*`` name.
 
+    Precision: both B forms run v_mfma_scale_f32_16x16x128_f8f6f4. Measured on
+    gfx950, it sums each 8 products of a 128-K step with the bits below 2^(E -
+    13) dropped toward zero, E the largest exponent of those 8 products, so a
+    large fp8 code next to small ones, with widely spread scales, can differ from
+    an fp64 reference by more than checkAllclose's default tolerance;
+    gemm_a8w8_mxfp8_bpreshuffle gives the same result on the same values.
+
     ``a_scale_preshuffled`` defaults to True (ScaleA already shuffle_scale'd, as
     gfx1250's asm has always taken it), the opposite of the same-named argument
     of gemm_a8w8_mxfp8_bpreshuffle, whose default reads a plain scale. A plain

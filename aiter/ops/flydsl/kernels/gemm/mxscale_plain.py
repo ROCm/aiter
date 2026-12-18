@@ -21,8 +21,10 @@ The compute is the preshuffle GEMM's: v_mfma_scale_f32_16x16x128_f8f6f4, lane
 (fp8 as K [16 g, 16 g + 16) and [64 + 16 g, ..), fp4 as K [32 g, 32 g + 32)), and
 the scale byte of that group.
 
-256 threads, four waves side by side along N. One LDS buffer per operand; the
-next K tile's global loads are issued before the current tile's MFMAs.
+256 threads, the four waves laid 1 x 4, 2 x 2 or 4 x 1 over the tile. One LDS
+buffer per operand with the next K tile's global loads issued before the current
+tile's MFMAs, or two (``stages`` 2), the next tile written to the other while
+this one computes.
 """
 
 import functools
