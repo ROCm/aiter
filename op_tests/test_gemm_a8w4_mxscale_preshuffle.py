@@ -43,7 +43,7 @@ import torch
 import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.quant import per_1x32_mx_quant_hip, per_group_quant_hip
+from aiter.ops.quant import per_group_quant_hip
 from aiter.ops.shuffle import shuffle_scale, shuffle_weight
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 from aiter.utility import fp4_utils
@@ -95,13 +95,6 @@ PLAIN_VARIANTS = {
     "db_s2": (1, 2, False, True),
     "dab": (2, 1, True, True),
 }
-# quant_prepare_*_weight: weight layouts (nt / tt read W as [N, K], nn / tn as
-# [K, N]), input kinds, the shape of the special-value input, and the GEMM M of
-# its bitwise check.
-QP_LAYOUTS = ["nt", "nn"]
-QP_INPUTS = ["randn", "specials"]
-QP_SPECIALS_NK = [(256, 512)]
-QP_GEMM_M = 32
 
 # DeepSeek-V4.1-Flash (dim 5120) dense FP8xFP4 shapes as (N, K): the shared expert
 # gate_up (4608, 5120) and down (5120, 2304); small shapes cover one or two tiles.
@@ -1191,85 +1184,6 @@ def test_compiled_out_alias(combo, backend, m=32, n=32, k=256, scales="uint8"):
     return {"gfx": get_gfx_runtime(), "result": y[0, 0].item(), "same storage": True}
 
 
-def qp_weight(n, k, inputs):
-    """A bf16 [N, K] weight: 0.02 * randn, or for ``specials`` that with groups of
-    zeros, tiny and huge values, bf16's largest finite value, an Inf and a NaN."""
-    torch.manual_seed(SEED)
-    w = torch.randn(n, k) * 0.02
-    if inputs == "specials":
-        w[0, :32] = 0.0
-        w[1, :32] = 1e-30
-        w[2, :32] *= 1e30
-        w[3, 5] = torch.finfo(torch.bfloat16).max
-        w[4, 7] = -torch.finfo(torch.bfloat16).max
-        w[5, 9] = float("inf")
-        w[6, 33] = float("-inf")
-        w[7, 40] = float("nan")
-        w[8, 64:96] = -6.0
-    return w.to(dtypes.bf16)
-
-
-def qp_reference(w_nk, combo):
-    """The existing path: per-1x32 quant of the [N, K] weight, then prepare_*_weight."""
-    from aiter.ops import gemm_op_a8w4 as op
-
-    if combo == "a8w4":
-        q, s = per_1x32_mx_quant_hip(w_nk, quant_dtype=dtypes.fp4x2)
-        return op.prepare_a8w4_weight(q, s, "nt")
-    q, s = per_group_quant_hip(
-        w_nk, quant_dtype=dtypes.fp8, group_size=32, scale_type=dtypes.fp8_e8m0
-    )
-    return op.prepare_a4w8_weight(q, s, "nt")
-
-
-@benchmark()
-def test_quant_prepare_weight(n, k, combo, layout, inputs):
-    """quant_prepare_{a8w4,a4w8}_weight from a bf16 weight ([N, K] for nt, [K, N] for
-    nn) against the existing quant + prepare_*_weight of the same weight: B and
-    ScaleB (pad included) byte for byte, and a GEMM through each bitwise equal. Both
-    paths are timed per weight; the existing one's nn time includes the transpose to
-    [N, K] its quant needs."""
-    from aiter.ops import gemm_op_a8w4 as op
-
-    a_fp4 = combo == "a4w8"
-    fused = op.quant_prepare_a4w8_weight if a_fp4 else op.quant_prepare_a8w4_weight
-    w_nk = qp_weight(n, k, inputs)
-    kn = layout[1] == "n"
-    w_in = w_nk.t().contiguous() if kn else w_nk
-    (b, b_scale), fused_us = run_perftest(fused, w_in, layout)
-    if kn:
-        (ref_b, ref_scale), ref_us = run_perftest(
-            lambda: qp_reference(w_in.t().contiguous(), combo)
-        )
-    else:
-        (ref_b, ref_scale), ref_us = run_perftest(qp_reference, w_nk, combo)
-    msg = f"{combo} {layout} {inputs} N={n} K={k}"
-    assert b.dtype == ref_b.dtype and b.shape == ref_b.shape, msg
-    assert b_scale.dtype == ref_scale.dtype and b_scale.shape == ref_scale.shape, msg
-    b_diff = (b.view(torch.uint8) != ref_b.view(torch.uint8)).sum().item()
-    s_diff = (b_scale.view(torch.uint8) != ref_scale.view(torch.uint8)).sum().item()
-    assert (
-        b_diff == 0 and s_diff == 0
-    ), f"{msg}: {b_diff} B bytes and {s_diff} scale bytes differ from quant + prepare"
-    gemm = op.gemm_a4w8_mxfp8 if a_fp4 else op.gemm_a8w4_mxfp8
-    xq, x_scale, _, _ = OPERANDS[combo](QP_GEMM_M, n, k)
-    a_scale = shuffle_scale(x_scale.view(dtypes.fp8_e8m0))
-    if inputs == "randn":
-        got = gemm(xq, b, a_scale, b_scale, a_scale_preshuffled=True)
-        want = gemm(xq, ref_b, a_scale, ref_scale, a_scale_preshuffled=True)
-        assert torch.equal(got, want), f"{msg}: GEMM output differs"
-    codes = n * k // (2 if combo == "a8w4" else 1)
-    nbytes = 2 * n * k + codes + b_scale.numel()
-    return {
-        "gfx": get_gfx_runtime(),
-        "fused us": round(fused_us, 2),
-        "fused TB/s": round(nbytes / fused_us / 1e6, 2),
-        "fused err": (b_diff + s_diff) / (b.numel() + b_scale.numel()),
-        "quant+prepare us": round(ref_us, 2),
-        "quant+prepare TB/s": round(nbytes / ref_us / 1e6, 2),
-    }
-
-
 def dsv41_shapes():
     """The public op's default shapes: DSV41_DENSE_NK x DSV41_M (66)."""
     return [(m, n, k) for (n, k), m in itertools.product(DSV41_DENSE_NK, DSV41_M)]
@@ -1374,20 +1288,6 @@ def main():
         default=SCALE_LAYOUTS,
         help="Activation-scale layouts of the layout check",
     )
-    parser.add_argument(
-        "--qp_layouts",
-        choices=LAYOUTS,
-        nargs="*",
-        default=QP_LAYOUTS,
-        help="Weight layouts of the quant_prepare_*_weight check",
-    )
-    parser.add_argument(
-        "--qp_inputs",
-        choices=QP_INPUTS,
-        nargs="*",
-        default=QP_INPUTS,
-        help="Weight inputs of the quant_prepare_*_weight check",
-    )
     args = parser.parse_args()
     shape_sets = {"dsv41": dsv41_shapes, "tuned": tuned_shapes}
     op_shapes = args.mnk_op or [
@@ -1472,15 +1372,6 @@ def main():
         "bandwidth (markdown):\n%s",
         _markdown(df),
     )
-    qp_cases = [
-        (n, k, combo, layout, inputs)
-        for inputs, combo, layout in itertools.product(
-            args.qp_inputs, args.combos, args.qp_layouts
-        )
-        for n, k in (DSV41_DENSE_NK if inputs == "randn" else QP_SPECIALS_NK)
-    ]
-    df = pd.DataFrame([test_quant_prepare_weight(*case) for case in qp_cases])
-    aiter.logger.info("quant_prepare_*_weight summary (markdown):\n%s", _markdown(df))
     with pinned_tuned_tables():
         df = pd.DataFrame([test_tuned_dispatch(*case) for case in TUNED_DISPATCH_CASES])
     aiter.logger.info("tuned dispatch summary (markdown):\n%s", _markdown(df))

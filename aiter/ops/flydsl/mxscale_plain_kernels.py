@@ -44,6 +44,41 @@ _TILE_N = (64, 128, 256)
 _MAX_WAVE_ACC = 64
 # An operand read straight from memory keeps a 16-byte LDS placeholder.
 _LDS_PLACEHOLDER = 16
+# Per-wave VGPR estimate (_wave_regs) a tile may take: every kernel of the
+# 732-kernel gfx950 compile sweep above it spilled, none at or below.
+_MAX_WAVE_REGS = 464
+
+
+def _wave_regs(
+    tile_m, tile_n, tile_k, a_fp4, b_fp4, layout, wave_m, stages, a_direct, b_direct
+):
+    """Rough VGPRs a wave holds: accumulators, a direct operand's two K tiles in
+    flight or an LDS operand's staged loads, the scale words and the MFMA
+    operands of one step."""
+    m_chunks = tile_m // wave_m // 16
+    n_chunks = tile_n // (NUM_WAVES // wave_m) // 16
+    k_steps = tile_k // 128
+    a_dw, b_dw = (4 if a_fp4 else 8), (4 if b_fp4 else 8)
+
+    def staged(rows, fp4, kmajor):
+        row_b = (
+            (tile_k // 2 if fp4 else tile_k) if kmajor else (rows // 2 if fp4 else rows)
+        )
+        return row_b // 16 * (rows if kmajor else tile_k) // 256 * 4
+
+    regs = 4 * m_chunks * n_chunks
+    regs += (
+        2 * k_steps * m_chunks * a_dw
+        if a_direct
+        else staged(tile_m, a_fp4, layout[0] == "n")
+    )
+    regs += (
+        2 * k_steps * n_chunks * b_dw
+        if b_direct
+        else staged(tile_n, b_fp4, layout[1] == "t")
+    )
+    regs += (m_chunks + n_chunks) * k_steps * stages
+    return regs + n_chunks * b_dw + a_dw
 
 
 def logical_n(B, layout, b_fp4):
@@ -89,6 +124,22 @@ def _tile_ok(
         return False
     if (tile_m // wave_m // 16) * (tile_n // wave_n // 16) > _MAX_WAVE_ACC:
         return False
+    if (
+        _wave_regs(
+            tile_m,
+            tile_n,
+            tile_k,
+            a_dtype == "fp4",
+            b_dtype == "fp4",
+            layout,
+            wave_m,
+            stages,
+            a_direct,
+            b_direct,
+        )
+        > _MAX_WAVE_REGS
+    ):
+        return False
     a_lds = tile_lds_bytes(tile_m, tile_k, a_dtype == "fp4", layout[0] == "n")
     b_lds = tile_lds_bytes(tile_n, tile_k, b_dtype == "fp4", layout[1] == "t")
     lds = (_LDS_PLACEHOLDER if a_direct else a_lds * stages) + (
@@ -112,15 +163,26 @@ def _tile_ok(
     return True
 
 
+# The fastest tile of each combo in every layout of the training GEMMs (gfx950,
+# interleaved same-GPU retest of the candidate sweep, f89c2cd): (tile_m, tile_n,
+# tile_k, wave_m, stages).
+_PREFERRED = {"a8w4": (128, 256, 128, 1, 1), "a4w8": (256, 128, 128, 2, 1)}
+
+
 def pick_plain_tile(tag, layout, M, N, K):
-    """(tile_m, tile_n, tile_k) for a plain GEMM of M x N x K, or None."""
+    """(tile_m, tile_n, tile_k, wave_m, stages) for a plain GEMM of M x N x K, or
+    None: the combo's preferred tile when M fills one, else the largest legal
+    1 x 4 single-stage tile."""
+    pref = _PREFERRED[tag]
+    if M >= pref[0] and _tile_ok(tag, layout, *pref[:3], M, N, K, *pref[3:]):
+        return pref
     a_dtype = _COMBOS[tag][0]
     bms = [128, 64] if M > 32 or a_dtype == "fp4" else [32, 64, 128]
     for tile_k in (256, 128):
         for tile_n in (128, 64):
             for tile_m in bms:
                 if _tile_ok(tag, layout, tile_m, tile_n, tile_k, M, N, K):
-                    return tile_m, tile_n, tile_k
+                    return tile_m, tile_n, tile_k, 1, 1
     return None
 
 
@@ -300,8 +362,8 @@ def run_plain_gemm_gfx950(
             raise NotImplementedError(
                 f"[FlyDSL gfx950 {tag} plain] no tile for M={M}, N={N}, K={K}"
             )
-        tile_m, tile_n, tile_k = tile
-        wave_m, stages, a_direct, b_direct = 1, 1, False, False
+        tile_m, tile_n, tile_k, wave_m, stages = tile
+        a_direct, b_direct = False, False
     lda = int(A.shape[1])
     exe = build_plain_gemm(
         N,

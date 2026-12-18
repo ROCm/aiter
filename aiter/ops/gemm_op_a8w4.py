@@ -220,88 +220,6 @@ def prepare_a4w8_weight(
     return _prepare_weight(B, ScaleB, layout, False, w_scale_preshuffled)
 
 
-def _quant_prepare_weight(W, layout, b_fp4):
-    from .flydsl.kernels.mx_quant_preshuffle_weight import (
-        build_mx_quant_preshuffle_weight,
-    )
-    from .flydsl.kernels.tensor_shim import (
-        _run_compiled,
-        current_stream_arg,
-        ptr_arg,
-    )
-
-    tag = "a8w4" if b_fp4 else "a4w8"
-    _check_layout(layout)
-    gfx = get_gfx_runtime()
-    if gfx != "gfx950":
-        raise NotImplementedError(
-            f"quant_prepare_{tag}_weight runs on gfx950, got {gfx}"
-        )
-    if W.device.type != "cuda":
-        raise ValueError(
-            f"quant_prepare_{tag}_weight: W must be on a GPU, got {W.device}"
-        )
-    if W.dtype != dtypes.bf16 or W.dim() != 2 or not W.is_contiguous():
-        raise ValueError(
-            f"quant_prepare_{tag}_weight: W must be a contiguous 2D bf16 tensor, got "
-            f"{W.dtype} shape {tuple(W.shape)} stride {tuple(W.stride())}"
-        )
-    kn = layout[1] == "n"
-    K, N = W.shape if kn else W.shape[::-1]
-    # shuffle_weight's 16-row x 32-byte tiles; a 16-row tile of fp4 codes is K / 2 bytes.
-    if N % 16 or K % 64:
-        raise NotImplementedError(
-            f"quant_prepare_{tag}_weight needs N % 16 == 0 and K % 64 == 0, got N={N}, K={K}"
-        )
-    if 2 * N * K >= 1 << 31:  # 32-bit buffer offsets
-        raise NotImplementedError(f"quant_prepare_{tag}_weight: {N}x{K} is too large")
-    kg_pad = (K // 32 + 7) // 8 * 8
-    n_pad = (N + 255) // 256 * 256
-    # One block a 32-row x 8-group scale tile: gfx9 launches at most 65536 along y.
-    if kg_pad // 8 > 1 << 16:
-        raise NotImplementedError(
-            f"quant_prepare_{tag}_weight: K={K} needs {kg_pad // 8} blocks along the "
-            f"launch grid's y, past its 65536"
-        )
-    B = torch.empty(
-        (N, K // 2 if b_fp4 else K),
-        dtype=torch.uint8 if b_fp4 else dtypes.fp8,
-        device=W.device,
-    )
-    ScaleB = torch.empty((n_pad, kg_pad), dtype=torch.uint8, device=W.device)
-    if N and K:  # an empty weight launches no (zero-block) grid
-        with torch.cuda.device(W.device):
-            _run_compiled(
-                build_mx_quant_preshuffle_weight(b_fp4, kn),
-                ptr_arg(W),
-                ptr_arg(B),
-                ptr_arg(ScaleB),
-                N,
-                K,
-                n_pad // 32,
-                kg_pad // 8,
-                current_stream_arg(W.device),
-            )
-    return B, ScaleB.view(dtypes.fp8_e8m0)
-
-
-def quant_prepare_a8w4_weight(W: Tensor, layout: str = "nt") -> tuple[Tensor, Tensor]:
-    """gemm_a8w4_mxfp8's B and ScaleB from a bf16 weight in one gfx950 FlyDSL pass,
-    for weights re-prepared every training step: byte for byte
-    ``prepare_a8w4_weight(*per_1x32_mx_quant_hip(W_nk, quant_dtype=fp4x2), "nt")``,
-    with W_nk the logical [N, K] weight. ``layout`` ``nt`` / ``tt`` takes W as
-    [N, K], ``nn`` / ``tn`` as [K, N] (read in place, no transposed copy).
-    N % 16 == 0 and K % 64 == 0; the GEMM itself also needs N % 32 and K % 128."""
-    return _quant_prepare_weight(W, layout, True)
-
-
-def quant_prepare_a4w8_weight(W: Tensor, layout: str = "nt") -> tuple[Tensor, Tensor]:
-    """``quant_prepare_a8w4_weight`` for gemm_a4w8_mxfp8's fp8 weight: byte for byte
-    ``prepare_a4w8_weight(*per_group_quant_hip(W_nk, quant_dtype=fp8, group_size=32,
-    scale_type=fp8_e8m0), "nt")``."""
-    return _quant_prepare_weight(W, layout, False)
-
-
 def _check_operand_dtypes(tag, A, B, ScaleA, ScaleB, a_fp4):
     """The gfx950 kernels read raw bytes: an operand of another dtype (an int8 A,
     say) would be read as fp8 / fp4 codes without an error."""
@@ -624,8 +542,8 @@ def gemm_a8w4_mxfp8(
     runs the nt kernel at the nt cost.
 
     Two uses, two B forms. Inference (the default ``b_preshuffled=True``): B and
-    ScaleB come from ``prepare_*_weight`` (or ``quant_prepare_*_weight``) once at
-    load, the fastest path; its timings here, and the prepared-B layout cases of
+    ScaleB come from ``prepare_*_weight`` once at load, the fastest path; its
+    timings here, and the prepared-B layout cases of
     op_tests/test_gemm_a8w4_mxscale_preshuffle.py, exclude that preparation.
     Training (``b_preshuffled=False``, gfx950): A and B are the quantized operands
     of ``layout`` as a quantizer writes them (A [M, K] or [K, M], B [N, K] or [K,
