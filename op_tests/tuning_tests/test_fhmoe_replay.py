@@ -12,7 +12,6 @@ A planted row is not the producer contract.
 from __future__ import annotations
 
 import csv
-import glob
 import os
 import subprocess
 import sys
@@ -125,22 +124,6 @@ def _write_untuned_rows(path, tokens):
             )
 
 
-def _cleanup_stale_lock_files():
-    build_dir = os.path.join(AITER_ROOT, "aiter", "jit", "build")
-    if not os.path.isdir(build_dir):
-        return
-    for pattern in (
-        os.path.join(build_dir, "lock_*"),
-        os.path.join(build_dir, "*", "build", "lock"),
-        os.path.join(build_dir, "lock_3rdparty_*"),
-    ):
-        for lock_file in glob.glob(pattern):
-            try:
-                os.remove(lock_file)
-            except OSError:
-                pass
-
-
 def _child_script(token):
     return textwrap.dedent(f"""\
         import torch
@@ -234,7 +217,6 @@ class TestFhmoeReplay(unittest.TestCase):
         )
 
     def _run_fhmoe_tuner(self, untuned_path, tuned_path, timeout=1800):
-        _cleanup_stale_lock_files()
         env = os.environ.copy()
         script_dir = os.path.dirname(_TUNE_SCRIPT)
         env["PYTHONPATH"] = script_dir + os.pathsep + env.get("PYTHONPATH", "")
@@ -250,19 +232,15 @@ class TestFhmoeReplay(unittest.TestCase):
             "--mp",
             "1",
         ]
-        try:
-            return subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                cwd=AITER_ROOT,
-                env=env,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            _cleanup_stale_lock_files()
-            raise
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd=AITER_ROOT,
+            env=env,
+            check=False,
+        )
 
     def test_uncovered_token_raises_in_fresh_process(self):
         with tempfile.TemporaryDirectory() as tmp:
