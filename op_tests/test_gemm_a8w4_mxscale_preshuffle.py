@@ -82,6 +82,19 @@ LAYOUT_MNK = [(64, 512, 1024), (130, 4608, 5120)]
 # Plain-layout kernel shapes: a t layout's A needs M % 16 (fp8) / M % 32 (fp4).
 PLAIN_MNK = [(32, 512, 1024), (96, 512, 1024), (320, 4608, 5120)]
 PLAIN_SCALES = ["rowmajor", "transposed"]
+# Short K (one 128-K tile; three, an odd count for the double-buffered stage) and
+# ragged M tails (1 and 65 for a K-major A; a t layout's A takes M % 16 / % 32).
+PLAIN_EDGE_MNK = [(1, 64, 128), (65, 192, 384), (96, 64, 128), (160, 128, 384)]
+# Kernel knobs on a 64 x 64 x 128 tile: (wave_m, stages, a_direct, b_direct).
+PLAIN_VARIANTS = {
+    "default": None,
+    "w2x2_s2": (2, 2, False, False),
+    "w4x1_s1": (4, 1, False, False),
+    "w1x4_s2": (1, 2, False, False),
+    "da": (1, 1, True, False),
+    "db_s2": (1, 2, False, True),
+    "dab": (2, 1, True, True),
+}
 # quant_prepare_*_weight: weight layouts (nt / tt read W as [N, K], nn / tn as
 # [K, N]), input kinds, the shape of the special-value input, and the GEMM M of
 # its bitwise check.
@@ -539,6 +552,55 @@ def test_gemm_mxscale_plain(m, n, k, combo, layout, scales):
         "err": err,
         "vs prepared nt": "bitwise" if torch.equal(out, nt) else "differs",
     }
+
+
+def plain_variant_ok(combo, layout, m, variant):
+    """Whether a PLAIN_VARIANTS entry applies: a direct operand must be K-major,
+    and a t layout's A needs M % 16 (fp8) / M % 32 (fp4)."""
+    if layout[0] == "t" and m % (32 if combo == "a4w8" else 16):
+        return False
+    knobs = PLAIN_VARIANTS[variant]
+    if knobs is None:
+        return True
+    _, _, a_direct, b_direct = knobs
+    return (not a_direct or layout[0] == "n") and (not b_direct or layout[1] == "t")
+
+
+@benchmark()
+def test_gemm_mxscale_plain_edges(m, n, k, combo, layout, variant):
+    """Plain operands at short K and ragged M, through the default kernel choice
+    and an explicit 64 x 64 x 128 kernel per knob (wave layout, double-buffered
+    stage, operands read straight from memory), graded as test_gemm_mxscale_plain:
+    the fp32 reference into a NaN-filled out."""
+    from aiter.ops import gemm_op_a8w4 as op
+    from aiter.ops.flydsl.mxscale_plain_kernels import plain_kernel_name
+
+    torch.manual_seed(SEED)
+    xq, x_scale, wq, w_scale = OPERANDS[combo](m, n, k)
+    ref = run_torch(xq, x_scale, wq, w_scale)
+    A, B, sa, sb = plain_operands(combo, layout, xq, x_scale, wq, w_scale, "rowmajor")
+    gemm = op.gemm_a4w8_mxfp8 if combo == "a4w8" else op.gemm_a8w4_mxfp8
+    knobs = PLAIN_VARIANTS[variant]
+    name = ""
+    if knobs is not None:
+        a_dtype, b_dtype = COMBO_DTYPES[combo]
+        name = plain_kernel_name(64, 64, 128, a_dtype, b_dtype, layout, "bf16", *knobs)
+    out = torch.full((m, n), float("nan"), dtype=dtypes.bf16)
+    gemm(
+        A,
+        B,
+        sa,
+        sb,
+        kernelName=name,
+        out=out,
+        layout=layout,
+        a_scale_preshuffled=False,
+        b_preshuffled=False,
+    )
+    msg = f"plain edge {combo} {layout} {variant} M={m} N={n} K={k}"
+    err = checkAllclose(ref, out.float(), msg=f"{msg}: ")
+    assert err == 0, f"{msg}: {err:.2%} off the fp32 reference"
+    return {"gfx": get_gfx_runtime(), "kernel": name or "default", "err": err}
 
 
 # Item 9's training GEMMs of a linear layer (M, N, K): forward Y = X W^T (nt), dgrad
@@ -1382,6 +1444,19 @@ def main():
     )
     aiter.logger.info(
         "plain layout summary, plain B and scales read in place (markdown):\n%s",
+        _markdown(df),
+    )
+    df = pd.DataFrame(
+        [
+            test_gemm_mxscale_plain_edges(m, n, k, combo, layout, variant)
+            for (m, n, k), combo, layout, variant in itertools.product(
+                PLAIN_EDGE_MNK, args.combos, args.layouts, PLAIN_VARIANTS
+            )
+            if plain_variant_ok(combo, layout, m, variant)
+        ]
+    )
+    aiter.logger.info(
+        "plain layout short K / ragged M / kernel knob summary (markdown):\n%s",
         _markdown(df),
     )
     df = pd.DataFrame(

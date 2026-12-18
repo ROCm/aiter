@@ -468,7 +468,8 @@ def build_plain_gemm(
             a_items1 = a_items0 if a_direct else fetch_a(kt1)
             b_items1 = b_items0 if b_direct else fetch_b(kt1)
             sc0 = load_scales(fx.Int32(0))
-            gpu.barrier()
+            if const_expr(not no_lds):
+                gpu.barrier()
             init = acc0 + _ir(a_items1 + b_items1)
             init += [fx.Int32(v).ir_value() for v in sc0]
             for kt, state in range(0, k_tiles, 1, init=init):

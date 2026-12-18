@@ -37,6 +37,13 @@ _GRID_YZ = 1 << 16
 TILE_K = 128  # K granularity; a tile is 128 or 256 K
 # A tile's 16-byte loads come in whole rounds of the block's 256 threads.
 _BM_ALIGN = {"fp8": 32, "fp4": 64}
+# Tile sizes the kernel is built for; a wave holds at most 64 16x16 accumulators
+# (256 VGPRs), and every MFMA of a K step is unrolled.
+_TILE_M = (32, 64, 128, 256)
+_TILE_N = (64, 128, 256)
+_MAX_WAVE_ACC = 64
+# An operand read straight from memory keeps a 16-byte LDS placeholder.
+_LDS_PLACEHOLDER = 16
 
 
 def logical_n(B, layout, b_fp4):
@@ -62,8 +69,13 @@ def _tile_ok(
     b_direct=False,
 ):
     a_dtype, b_dtype = _COMBOS[tag]
-    # Only a K-major operand is read straight into the MFMA registers.
+    if tile_m not in _TILE_M or tile_n not in _TILE_N:
+        return False
+    # Only a K-major operand is read straight into the MFMA registers, and with
+    # both read so there is no LDS for a second stage to double-buffer.
     if (a_direct and layout[0] != "n") or (b_direct and layout[1] != "t"):
+        return False
+    if a_direct and b_direct and stages != 1:
         return False
     if tile_k not in (128, 256) or K % tile_k or tile_m <= 0 or tile_n <= 0:
         return False
@@ -75,12 +87,14 @@ def _tile_ok(
         return False
     if tile_m % _BM_ALIGN[a_dtype] or tile_n % 64:
         return False
-    lds = 0
-    if not a_direct:
-        lds += tile_lds_bytes(tile_m, tile_k, a_dtype == "fp4", layout[0] == "n")
-    if not b_direct:
-        lds += tile_lds_bytes(tile_n, tile_k, b_dtype == "fp4", layout[1] == "t")
-    if lds * stages > _LDS_BYTES:
+    if (tile_m // wave_m // 16) * (tile_n // wave_n // 16) > _MAX_WAVE_ACC:
+        return False
+    a_lds = tile_lds_bytes(tile_m, tile_k, a_dtype == "fp4", layout[0] == "n")
+    b_lds = tile_lds_bytes(tile_n, tile_k, b_dtype == "fp4", layout[1] == "t")
+    lds = (_LDS_PLACEHOLDER if a_direct else a_lds * stages) + (
+        _LDS_PLACEHOLDER if b_direct else b_lds * stages
+    )
+    if lds > _LDS_BYTES:
         return False
     # Launch grid (gx is ceil(M / tile_m) in 32-bit arithmetic), and C rows
     # behind one buffer descriptor (32-bit offsets).
