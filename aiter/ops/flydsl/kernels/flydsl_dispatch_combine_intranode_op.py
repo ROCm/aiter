@@ -313,6 +313,14 @@ class FlyDSLDispatchCombineConfig:
             raise ValueError("quant_type conflicts with combine_quant_type")
         self.combine_quant_type = self.combine_quant_type or self.quant_type or "none"
         self.quant_type = self.combine_quant_type
+        if self.combine_input_row_bytes < 0:
+            raise ValueError(
+                f"combine_input_row_bytes must be non-negative, got {self.combine_input_row_bytes}"
+            )
+        if self.combine_input_row_bytes > 0 and self.enable_std_moe:
+            raise ValueError(
+                "combine_input_row_bytes is not supported with enable_std_moe"
+            )
 
     @property
     def is_fp4(self):
@@ -940,6 +948,14 @@ class FlyDSLDispatchCombineIntraNodeOp:
         if cfg.max_token_type_size < 0:
             raise ValueError(
                 f"max_token_type_size must be non-negative, got {cfg.max_token_type_size}"
+            )
+        if cfg.combine_input_row_bytes < 0:
+            raise ValueError(
+                f"combine_input_row_bytes must be non-negative, got {cfg.combine_input_row_bytes}"
+            )
+        if cfg.combine_input_row_bytes > 0 and cfg.enable_std_moe:
+            raise ValueError(
+                "combine_input_row_bytes is not supported with enable_std_moe"
             )
         # k <= 64: ballot only covers 64 warp lanes.
         if cfg.num_experts_per_token > 64:

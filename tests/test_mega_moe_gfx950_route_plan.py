@@ -2153,11 +2153,34 @@ def test_combine_wire_int4_specs_and_heap_sizing():
     )
     from aiter.ops.flydsl.kernels.mega_moe.wire_int4 import (
         INT4_STAGE_UNIT_BYTES,
+        int4_ew_nbytes,
+        int4_gb_nbytes,
+        int4_payload_nbytes,
         int4_row_nbytes,
     )
 
     with pytest.raises(ValueError, match="combine_wire"):
         select_fused_config(1, 2048, combine_wire="int2", **V41_FLASH_EP4_SHAPE)
+    # model_dim validation: must be positive multiple of 512 and <= 8192 (nb <= 16), BN == 512.
+    for bad_dim in (0, 2880, 8704):
+        with pytest.raises(ValueError, match="512|8192"):
+            select_fused_config(
+                1024,
+                2048,
+                combine_wire="int4",
+                **dict(V41_FLASH_EP4_SHAPE, model_dim=bad_dim),
+            )
+        for fn in (
+            int4_payload_nbytes,
+            int4_gb_nbytes,
+            int4_ew_nbytes,
+            int4_row_nbytes,
+        ):
+            with pytest.raises(ValueError):
+                fn(bad_dim)
+    with pytest.raises(ValueError, match="BN=512"):
+        int4_ew_nbytes(4096, bn=256)
+    assert int4_row_nbytes(8192) == 4096 + 512 + 16
     # Staged route rejects int4_blockwise_1x16.
     with pytest.raises(ValueError, match="unsupported p2p_quant"):
         select_mega_moe_config(
@@ -2191,22 +2214,17 @@ def test_combine_wire_int4_specs_and_heap_sizing():
         for quant in ("a8w4", "a4w4"):
             a_dtype = "fp4" if quant == "a4w4" else "fp8"
             for mtpr in LARGE_M_MTPRS:
-                c_auto = select_fused_config(
-                    mtpr, mtpr, quant=quant, combine_wire="auto", **shape
+                cfgs = {
+                    w: select_fused_config(
+                        mtpr, mtpr, quant=quant, combine_wire=w, **shape
+                    )
+                    for w in ("auto", "fp8", "bf16", "int4")
+                }
+                assert cfgs["auto"] == cfgs["fp8"] == cfgs["bf16"]
+                assert cfgs["auto"].p2p_quant == P2P_QUANT_FP8_BLOCKWISE
+                assert cfgs["int4"] == replace(
+                    cfgs["auto"], p2p_quant=P2P_QUANT_INT4_BLOCKWISE
                 )
-                c_fp8 = select_fused_config(
-                    mtpr, mtpr, quant=quant, combine_wire="fp8", **shape
-                )
-                c_bf16 = select_fused_config(
-                    mtpr, mtpr, quant=quant, combine_wire="bf16", **shape
-                )
-                c_int4 = select_fused_config(
-                    mtpr, mtpr, quant=quant, combine_wire="int4", **shape
-                )
-                assert c_auto == c_fp8 == c_bf16
-                assert c_auto.p2p_quant == P2P_QUANT_FP8_BLOCKWISE
-                assert c_int4 == replace(c_auto, p2p_quant=P2P_QUANT_INT4_BLOCKWISE)
-
                 nvm = LargeMRuntime.payload_capacity(
                     world_size=world,
                     model_dim=model_dim,
@@ -2225,19 +2243,18 @@ def test_combine_wire_int4_specs_and_heap_sizing():
                     "experts_per_rank": epr,
                     "num_valid_max": nvm,
                 }
-                s2_fp8, c_fp8_spec = large_m_kernel_specs(c_fp8, **kw)
-                s2_auto, c_auto_spec = large_m_kernel_specs(c_auto, **kw)
-                assert (s2_fp8, c_fp8_spec) == (s2_auto, c_auto_spec)
-                s2_i4, c_i4_spec = large_m_kernel_specs(c_int4, **kw)
-                s2_fp8_d, s2_i4_d = dict(s2_fp8), dict(s2_i4)
-                c_i4_d = dict(c_i4_spec)
+                s2_fp8, c_fp8_spec = large_m_kernel_specs(cfgs["fp8"], **kw)
+                assert (s2_fp8, c_fp8_spec) == large_m_kernel_specs(cfgs["auto"], **kw)
+                s2_i4, c_i4_spec = large_m_kernel_specs(cfgs["int4"], **kw)
+                s2_fp8_d, s2_i4_d, c_i4_d = dict(s2_fp8), dict(s2_i4), dict(c_i4_spec)
                 assert s2_i4_d["p2p_quant_type"] == P2P_QUANT_INT4_BLOCKWISE
                 assert "route_i8" not in s2_i4_d and "route_i8" not in c_i4_d
-                assert c_i4_d["wire_int4"] is True
-                assert "wire_int4" not in dict(c_fp8_spec)
+                assert c_i4_d["wire_int4"] is True and "wire_int4" not in dict(
+                    c_fp8_spec
+                )
                 assert s2_i4_d["comb_inp_nbytes"] < s2_fp8_d["comb_inp_nbytes"] * 0.60
                 assert s2_i4_d["comb_inp_nbytes"] < 1 << 31
-                if c_int4.fused_stage2.scale_stage:
+                if cfgs["int4"].fused_stage2.scale_stage:
                     stage_bytes = (
                         s2_i4_d["max_g2_m_blocks"]
                         * (model_dim // s2_i4_d["BN"])
@@ -2254,12 +2271,11 @@ def test_combine_wire_int4_specs_and_heap_sizing():
                             bn=s2_i4_d["BN"],
                             int4=True,
                         )
-                        assert stage_bytes <= mg.off_done
-                        assert mg.pscale_bytes < 1 << 31
+                        assert stage_bytes <= mg.off_done and mg.pscale_bytes < 1 << 31
                 checked += 1
     assert checked
 
-    # Symmetric combine-input heap sizing shrinks with combine_input_row_bytes.
+    # Symmetric combine-input heap sizing and config validation.
     base_cfg = FlyDSLDispatchCombineConfig(
         rank=0,
         world_size=8,
@@ -2269,86 +2285,72 @@ def test_combine_wire_int4_specs_and_heap_sizing():
         num_experts_per_token=16,
         combine_dtype=torch.bfloat16,
     )
+    for bad_kw in (
+        {"combine_input_row_bytes": -1},
+        {"combine_input_row_bytes": 2048, "enable_std_moe": True},
+    ):
+        with pytest.raises(ValueError, match="combine_input_row_bytes"):
+            replace(base_cfg, **bad_kw)
     i4_row = (int4_row_nbytes(3584) + 127) // 128 * 128
     assert i4_row == 2048
     bf16_numel, _ = FlyDSLDispatchCombineIntraNodeOp.combine_input_numel(base_cfg)
     i4_numel, _ = FlyDSLDispatchCombineIntraNodeOp.combine_input_numel(
         replace(base_cfg, combine_input_row_bytes=i4_row)
     )
-    assert i4_numel * 2 == 16384 * 16 * 2048
-    assert i4_numel < bf16_numel * 0.30
+    assert i4_numel * 2 == 16384 * 16 * 2048 and i4_numel < bf16_numel * 0.30
 
-    # Fused-only Kimi-K3 MegaMoEV2(combine_wire="int4") shrinks _combine_input on dry_run.
+    # Fused-only vs mixed-route MegaMoEV2(combine_wire="int4") _combine_input sizing on dry_run.
     device = torch.device("cuda", 0)
-    inst = _routed_instance_kw("kimi_k3_ep8")
-    job = {
-        "experts_per_rank": 112,
-        "model_dim": 3584,
-        "inter_dim": 3072,
-        "w1_gate_up": "interleaved",
-    }
     with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(device):
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
 
-        w = aot._weights(job, device)
-        moe_fp8 = MegaMoEV2(
-            rank=0,
-            world_size=8,
-            model_dim=3584,
-            inter_dim=3072,
-            experts=896,
-            quant="a8w4",
-            max_tok_per_rank=16384,
-            routed=True,
-            combine_wire="fp8",
-            **inst,
-            **w,
-        )
-        moe_i4 = MegaMoEV2(
-            rank=0,
-            world_size=8,
-            model_dim=3584,
-            inter_dim=3072,
-            experts=896,
-            quant="a8w4",
-            max_tok_per_rank=16384,
-            routed=True,
-            combine_wire="int4",
-            **inst,
-            **w,
-        )
+        def _build(layout_name, mtpr, wire):
+            sh = _ROUTED_LAYOUTS[layout_name]
+            inst = _routed_instance_kw(layout_name)
+            w = aot._weights(
+                {
+                    "experts_per_rank": sh["experts_per_rank"],
+                    "model_dim": sh["model_dim"],
+                    "inter_dim": sh["inter_dim"],
+                    "w1_gate_up": "interleaved",
+                },
+                device,
+            )
+            return MegaMoEV2(
+                rank=0,
+                world_size=sh["world_size"],
+                model_dim=sh["model_dim"],
+                inter_dim=sh["inter_dim"],
+                experts=sh["world_size"] * sh["experts_per_rank"],
+                quant="a8w4",
+                max_tok_per_rank=mtpr,
+                routed=True,
+                combine_wire=wire,
+                **inst,
+                **w,
+            )
+
+        moe_fp8 = _build("kimi_k3_ep8", 16384, "fp8")
+        moe_i4 = _build("kimi_k3_ep8", 16384, "int4")
         assert (
             moe_i4._large_m.launch_config(16384).p2p_quant == P2P_QUANT_INT4_BLOCKWISE
-        )
-        assert (
-            moe_fp8._large_m.launch_config(16384).p2p_quant == P2P_QUANT_FP8_BLOCKWISE
+            and moe_fp8._large_m.launch_config(16384).p2p_quant
+            == P2P_QUANT_FP8_BLOCKWISE
         )
         assert moe_i4._combine_input[0].numel() * 2 == 16384 * 16 * 2048
         assert moe_i4._combine_input[0].numel() < moe_fp8._combine_input[0].numel()
 
-        # Mixed-route (non-fused-only) MegaMoEV2 keeps its shared _combine_input BF16-sized for
-        # the staged route, while LargeMRuntime slices a smaller INT4 view and _comb_inp_nbytes.
-        ep4_job = {
-            "experts_per_rank": 96,
-            "model_dim": 5120,
-            "inter_dim": 2304,
-            "w1_gate_up": "interleaved",
-        }
-        ep4_w = aot._weights(ep4_job, device)
-        ep4_i4 = MegaMoEV2(
-            rank=0,
-            world_size=4,
-            model_dim=5120,
-            inter_dim=2304,
-            experts=384,
-            topk=6,
-            quant="a8w4",
-            max_tok_per_rank=4096,
-            swiglu_limit=10.0,
-            routed=True,
-            combine_wire="int4",
-            **ep4_w,
+        # Fused-only with mtpr<=512 (no large_m) keeps BF16-sized _combine_input and shares it in _staged_comb_op.
+        k3_small = _build("kimi_k3_ep8", 512, "int4")
+        assert k3_small._bundle_plan.fused_only and not k3_small._bundle_plan.large_m
+        assert k3_small._combine_input[0].numel() * 2 == 512 * 16 * (2 * 3584)
+        assert (
+            k3_small._staged_comb_op().shmem_comb_inp_tok.data_ptr()
+            == k3_small._combine_input[0].data_ptr()
         )
+
+        # Mixed-route keeps shared _combine_input BF16-sized; LargeMRuntime slices the smaller INT4 view.
+        ep4_i4 = _build("v41_flash_ep4", 4096, "int4")
         assert not ep4_i4._bundle_plan.fused_only
         assert ep4_i4._combine_input[0].numel() * 2 == 4096 * 6 * (2 * 5120)
         assert ep4_i4._large_m.comb_op.shmem_comb_inp_tok.numel() * 2 == 4096 * 6 * 2944

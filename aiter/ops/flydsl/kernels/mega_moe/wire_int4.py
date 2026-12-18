@@ -2,7 +2,8 @@
 # Copyright (c) 2025-2026 FlyDSL Project Contributors
 """INT4 combine wire codec (``int4_blockwise_1x16``) for CDNA4 (gfx950) MegaMoE.
 
-Row layout for ``model_dim`` elements (``nb = model_dim // 512`` blocks of 512 columns, ``nb <= 16``):
+Row layout for ``model_dim`` elements (``nb = model_dim // 512`` blocks of 512 columns, ``1 <= nb <= 16``,
+so ``model_dim`` is a multiple of 512 up to 8192):
   - ``[0, model_dim // 2)``: packed offset-8 uint4 nibbles (256 B per 512-col block, 8 nibbles / i32).
   - ``[model_dim // 2, model_dim // 2 + model_dim // 16)``: per-16 group bytes ``gb`` (32 B per 512-col block):
     bit 7 encodes the extreme-value sign (maps the largest magnitude onto signed -8 for 8/7 extra range),
@@ -11,6 +12,13 @@ Row layout for ``model_dim`` elements (``nb = model_dim // 512`` blocks of 512 c
     (1 byte per 512-col block, padded to 16 B).
 
 At ``row_align=128`` this occupies ~0.57 B/elem (2048 B at D=3584, 2944 B at D=5120, 4096 B at D=7168).
+
+Dynamic-range and non-finite contract:
+  - ``decode_step16d_f32`` clamps the reconstructed exponent/mantissa word ``pk`` to ``0x7F7``, capping
+    decoded magnitudes at ``~1.595e38`` (values with ``|x| >= 2^127`` clip).
+  - Because ``ew`` is clamped to ``[19, 254]`` and CDNA4 ``v_med3_f32(NaN, 0.0, 15.0) = 0.0``, an
+    upstream ``NaN`` or ``Inf`` pins the 512-column block's ``ew = 254`` (zeroing sibling elements
+    with ``|x| < 2^109``) and saturates to finite ``±1.595e38`` rather than propagating ``NaN``/``Inf``.
 """
 
 import flydsl.expr as fx
@@ -23,6 +31,9 @@ from ..mxfp4_gemm_common import _fabs_f32 as fabs_f32
 
 INT4_EW_MIN = 19
 INT4_EW_MAX = 254
+INT4_BLOCK_COLS = 512
+INT4_MAX_BLOCKS = 16
+INT4_MAX_MODEL_DIM = INT4_BLOCK_COLS * INT4_MAX_BLOCKS
 # Rank-local scale-stage bytes per (m_block, n_block, row): 32 B gb (dwords 0..7) + 4 B ew (dword 8),
 # padded to 48 B (3 x 16 B groups) so p2p_scatter_epilog writes both in one dword store and
 # _send_staged_scales reads both in one dwordx4 load (disjoint cache lines per n_block).
@@ -32,22 +43,43 @@ INT4_STAGE_UNIT_I32 = INT4_STAGE_UNIT_BYTES // 4
 INT4_STAGE_UNIT_GROUPS = INT4_STAGE_UNIT_BYTES // 16
 
 
+def validate_int4_model_dim(model_dim: int, bn: int = INT4_BLOCK_COLS) -> int:
+    """Validate ``model_dim`` and ``bn`` for ``int4_blockwise_1x16`` and return ``nb = model_dim // 512``."""
+    n = int(model_dim)
+    bn_i = int(bn)
+    if bn_i != INT4_BLOCK_COLS:
+        raise ValueError(
+            f"int4_blockwise_1x16 requires BN={INT4_BLOCK_COLS}, got {bn_i}"
+        )
+    if n <= 0 or n % INT4_BLOCK_COLS != 0:
+        raise ValueError(
+            f"int4_blockwise_1x16 requires positive model_dim divisible by {INT4_BLOCK_COLS}, got {n}"
+        )
+    nb = n // INT4_BLOCK_COLS
+    if nb > INT4_MAX_BLOCKS:
+        raise ValueError(
+            f"int4_blockwise_1x16 supports at most {INT4_MAX_BLOCKS} blocks "
+            f"(model_dim <= {INT4_MAX_MODEL_DIM}), got model_dim={n} ({nb} blocks)"
+        )
+    return nb
+
+
 def int4_payload_nbytes(model_dim: int) -> int:
     """Byte length of the packed INT4 nibble payload for one row."""
-    n = int(model_dim)
-    if n % 512 != 0:
-        raise ValueError(f"int4_blockwise_1x16 requires model_dim % 512 == 0, got {n}")
-    return n // 2
+    validate_int4_model_dim(model_dim)
+    return int(model_dim) // 2
 
 
 def int4_gb_nbytes(model_dim: int) -> int:
     """Byte length of the per-16 group-scale bytes for one row."""
+    validate_int4_model_dim(model_dim)
     return int(model_dim) // 16
 
 
-def int4_ew_nbytes(model_dim: int, bn: int = 512) -> int:
+def int4_ew_nbytes(model_dim: int, bn: int = INT4_BLOCK_COLS) -> int:
     """16-byte-padded byte length of the per-block wave-shared exponents for one row."""
-    return ceildiv(int(model_dim) // int(bn), 16) * 16
+    nb = validate_int4_model_dim(model_dim, bn)
+    return ceildiv(nb, 16) * 16
 
 
 def int4_row_nbytes(model_dim: int) -> int:
