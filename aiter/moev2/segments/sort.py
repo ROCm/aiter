@@ -43,7 +43,7 @@ from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..execute.metadata import AsmMoeMode
 from ..problem import scale_spec
-from .base import Cap, Segment
+from .base import Cap, Params, Segment
 from .defaults import BLOCK_SIZE_M
 
 _USE_CK_MOE_SORTING = os.environ.get("AITER_USE_CK_MOE_SORTING", "0") == "1"
@@ -406,6 +406,38 @@ def _mxfp4_aux_instance_supported(experts, topk, hidden, block_m, zero_init):
     )
 
 
+@functools.cache
+def _flydsl_env():
+    try:
+        from flydsl.utils import env
+    except ImportError:
+        return None
+    return env
+
+
+@functools.lru_cache(maxsize=4096)
+def _kept_opus_workspace_bytes(tokens, num_experts, topk, dispatch_policy, device):
+    return aiter.moe_sorting_opus_get_workspace_size(
+        tokens, num_experts, topk, dispatch_policy, device
+    )
+
+
+def _opus_workspace_bytes(tokens, num_experts, topk, dispatch_policy, device):
+    """The Opus sort's workspace size, asked once per shape and device. An AOT
+    dry run answers this query itself (0: it launches no sort), so under
+    FlyDSL's COMPILE_ONLY the size is neither kept nor read from what a real
+    call kept: a kept dry-run answer would leave a real sort without its
+    workspace."""
+    env = _flydsl_env()
+    if env is not None and env.compile.compile_only:
+        return aiter.moe_sorting_opus_get_workspace_size(
+            tokens, num_experts, topk, dispatch_policy, device
+        )
+    return _kept_opus_workspace_bytes(
+        tokens, num_experts, topk, dispatch_policy, device
+    )
+
+
 def _moe_sorting_impl(
     topk_ids,
     topk_weights,
@@ -497,7 +529,7 @@ def _moe_sorting_impl(
         aux_reverse_sorted = torch.empty(M * topk, dtype=dtypes.i32, device=device)
 
     if use_opus:
-        ws_size = aiter.moe_sorting_opus_get_workspace_size(
+        ws_size = _opus_workspace_bytes(
             M, num_experts, topk, dispatch_policy, topk_ids.get_device()
         )
         workspace = (
@@ -862,6 +894,10 @@ class Sort(Segment):
     def produces(self, p, params):
         return Buf("sorted", None, block_m=params.get("block_m"))
 
+    def default_params(self, p):
+        """No params of its own: it sorts at the plan's `block_m`, which the stage 1 sets."""
+        return Params() if self.reach == "ranked" else None
+
     def run(
         self,
         topk_ids,
@@ -932,7 +968,7 @@ class SortAux(Sort):
     name = "sort.aux"
 
     def produces(self, p, params):
-        return Buf("sorted", None, "aux_sorted", block_m=params.get("block_m"))
+        return Buf("sorted", None, rows="aux_sorted", block_m=params.get("block_m"))
 
     def run(
         self,
@@ -1029,7 +1065,7 @@ class SortFlat(Sort):
     flat = True
 
     def produces(self, p, params):
-        return Buf("sorted", None, "unsorted", block_m=params.get("block_m"))
+        return Buf("sorted", None, rows="flat", block_m=params.get("block_m"))
 
     def run(
         self,

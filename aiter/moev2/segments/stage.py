@@ -49,15 +49,29 @@ def _e8m0_view(w, scale):
 
 
 class ActivationArgs(NamedTuple):
-    """The activation parameters of a `per_1x32` call, for `Stage1.stage1_args`:
-    `situ_beta`, `situ_linear_beta` and `swiglu_limit` as the MXFP4 kernels configure
-    them (`_normalize_mxfp4_activation_params`); `silu_limit`: the finite SiLU limit
-    of a Silu call, or None."""
+    """The activation parameters of a call, for `Stage1.stage1_args`: `situ_beta`,
+    `situ_linear_beta` and `swiglu_limit` as the MXFP4 kernels configure them
+    (`_normalize_mxfp4_activation_params`); `silu_limit`: the finite SiLU limit of a
+    Silu call, or None."""
 
     situ_beta: float | None
     situ_linear_beta: float | None
     swiglu_limit: float | None
     silu_limit: float | None
+
+
+def _activation_args(c) -> ActivationArgs:
+    activation, swiglu_limit = c.activation, c["swiglu_limit"]
+    return ActivationArgs(
+        *_normalize_mxfp4_activation_params(
+            activation, c["beta"], c["linear_beta"], swiglu_limit
+        ),
+        (
+            normalize_swiglu_limit(swiglu_limit)
+            if swiglu_limit and activation == ActivationType.Silu
+            else None
+        ),
+    )
 
 
 class Stage1(Segment):
@@ -68,8 +82,9 @@ class Stage1(Segment):
     whole buffer)."""
 
     def stage1_args(self, run, activation: ActivationArgs) -> dict:
-        """For `per_1x32`: the arguments this family's kernel takes beyond the standard
-        ones, `call_args` and the bias."""
+        """The arguments this family's kernel takes beyond the standard ones (for
+        `per_1x32`, beyond `call_args` and the bias too), passed last, as legacy
+        `fused_moe_2stages` passes its `extra_stage1_args`."""
         return {}
 
     def routing_args(self, run) -> dict:
@@ -121,6 +136,7 @@ class Stage1(Segment):
             a1_scale=a1_scale,
             w1_scale=_e8m0_view(w1, c["w1_scale"]),
             sorted_weights=routing.weights if c["doweight_stage1"] else None,
+            **self.stage1_args(run, _activation_args(c)),
         )
         hooks.record_kernel("stage1", _stage1_call)
         run.held.append(_stage1_call)
@@ -137,17 +153,7 @@ class Stage1(Segment):
         metadata, q_dtype_a = run.metadata, run.q_dtype_a
         w1 = c["w1"]
         dtype, topk, inter_dim = run.dtype, c.topk, c.inter_dim
-        activation, swiglu_limit = c.activation, c["swiglu_limit"]
-        activation_args = ActivationArgs(
-            *_normalize_mxfp4_activation_params(
-                activation, c["beta"], c["linear_beta"], swiglu_limit
-            ),
-            (
-                normalize_swiglu_limit(swiglu_limit)
-                if swiglu_limit and activation == ActivationType.Silu
-                else None
-            ),
-        )
+        activation_args = _activation_args(c)
         routing = run.values["sorted"]
         if self.covers[0] <= Op.QUANT_A1:
             # It quantizes the caller's activations itself.

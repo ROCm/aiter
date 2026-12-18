@@ -10,6 +10,9 @@ it, for each path that takes it:
   the path's segments), each split by whether legacy runs the key or raises;
 - fails on a raise, or on a gap `known_declines.py` does not list, where legacy runs
   the key;
+- fails on a key legacy runs that no path takes, unless `known_unclaimed.py` lists it,
+  and prints the count and triage per entry (legacy is deleted only once every entry
+  left is a legacy bug); when every arch runs, also on an entry no key matches;
 - reports the tuned rows that do not run (discarded or declined, by reason), one key per
   row (the `tuned` and `fhmoe` keys of the `base` variant);
 - fails on a segment whose `reach` does not hold (`coverage.segment_errors`); whether a
@@ -51,26 +54,26 @@ def _legacy_runs(golden, key, fhmoe):
 
 
 def check_arch(arch, served, verbose=False):
-    """`(errors, report lines, used)` for one simulated arch; `used`: the names of the
-    segments in the plan of some tuned row that some call runs."""
+    """`(errors, report lines, used, unclaimed)` for one simulated arch; `used`: the
+    names of the segments in the plan of some tuned row that some call runs;
+    `unclaimed`: the keys no path takes per `known_unclaimed` entry name."""
     from dataclasses import replace
 
     from aiter.moev2 import api
-    from aiter.moev2.dispatch import coverage, tuned
+    from aiter.moev2.dispatch import coverage, tuned_table
     from aiter.moev2.dispatch.ops import chain
-    from moe_dispatch import arch_sim, known_declines, snapshot
+    from moe_dispatch import arch_sim, known_declines, known_unclaimed, snapshot
     from moe_dispatch.differential import captured_logs
 
     golden = snapshot.read(arch)
     errors, lines, used = [], [], set()
     matrix = defaultdict(Counter)
-    known = Counter()
+    known, unclaimed = Counter(), Counter()
     rows, bad_rows = Counter(), Counter()
     seen = set()
     checked = set()
     variants = {path.name: coverage.fact_variants(path.segments) for path in served}
     with arch_sim.simulated_arch(arch) as (gfx, cu_num), captured_logs():
-        tuned._default_table()
         for key in snapshot.dispatch_keys(gfx, cu_num):
             if key.label() in seen:  # a row repeated in the tuned table
                 continue
@@ -126,8 +129,17 @@ def check_arch(arch, served, verbose=False):
                         f"{label} [{path.name}]: gap where legacy runs the key "
                         f"({resolution.declined})"
                     )
-                if is_row and not taken and tuned.lookup(problem) is not None:
+                if taken:
+                    continue
+                if is_row and tuned_table.lookup(problem).cells is not None:
                     rows["no path"] += 1
+                if not _legacy_runs(golden, key, fhmoe):
+                    continue
+                entry = known_unclaimed.find(problem)
+                if entry is None:
+                    errors.append(f"{label}: legacy runs the key and no path takes it")
+                else:
+                    unclaimed[entry.name] += 1
     for name in sorted(matrix):
         counts = matrix[name]
         parts = []
@@ -151,7 +163,11 @@ def check_arch(arch, served, verbose=False):
         lines.append(f"    {n:5d} {reason}")
     for name, n in sorted(known.items()):
         lines.append(f"  known gaps: {name}: {n}")
-    return errors, lines, used
+    lines.append(f"  unclaimed where legacy runs: {sum(unclaimed.values())}")
+    triage = {u.name: u.triage for u in known_unclaimed.KNOWN}
+    for name, n in unclaimed.most_common():
+        lines.append(f"    {n:6d} {name} [{triage[name]}]")
+    return errors, lines, used, unclaimed
 
 
 def _tuned_segments(resolution) -> set:
@@ -190,18 +206,27 @@ def main(argv=None):
 
     snapshot._setup()
     from aiter.moev2.dispatch import coverage
-    from moe_dispatch import arch_sim
+    from moe_dispatch import arch_sim, known_unclaimed
     from moe_dispatch.ranking_checks import ranked_paths
 
     served = ranked_paths()
-    errors, used = [], set()
+    errors, used, unclaimed = [], set(), set()
     for arch in args.arch or list(arch_sim.ARCHS):
-        arch_errors, lines, arch_used = check_arch(arch, served, args.verbose)
+        arch_errors, lines, arch_used, arch_unclaimed = check_arch(
+            arch, served, args.verbose
+        )
         print(f"{arch}: {len(arch_errors)} problems")
         for line in lines:
             print(line)
         errors += arch_errors
         used |= arch_used
+        unclaimed |= set(arch_unclaimed)
+    if not args.arch:
+        errors += [
+            f"known_unclaimed: no key matches {u.name!r}; remove it"
+            for u in known_unclaimed.KNOWN
+            if u.name not in unclaimed
+        ]
     tested, test_errors = _hibernating_tests()
     segment_errors = test_errors + coverage.segment_errors(
         served, used=None if args.arch else used, tested=tested
