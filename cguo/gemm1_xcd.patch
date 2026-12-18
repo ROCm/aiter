@@ -1,0 +1,157 @@
+diff --git a/cguo/naive_mega_moe.py b/cguo/naive_mega_moe.py
+index a0ba4a3a2fd971b827d05f8d31d0e26a4f67e622..76128da7db98580895980949027c16176f381a2f 100644
+--- a/cguo/naive_mega_moe.py
++++ b/cguo/naive_mega_moe.py
+@@ -12,8 +12,8 @@ combine -- in the phases of small_m::
+               fixed slots, last producer flags ranks
+     plan      every workgroup waits for the ranks'     same
+               done flags, builds the plan in LDS
+-    GEMM1     864 units (48 M tiles x 18 N tiles),     864 units, workgroup c takes
+-              per-XCD queues, prefetch + LDS DMA ring   c, c + grid, ...; naive_gemm.gemm
++    GEMM1     864 units (48 M tiles x 18 N tiles),     whole M tiles assigned to XCDs,
++              per-XCD queues, prefetch + LDS DMA ring   per-XCD queues of N tiles
+     1 -> 2    one ready count per M tile               one grid barrier
+     GEMM2     960 units (48 x 20), the epilogue        960 units, naive_gemm.gemm,
+               writes rows back to their source ranks    same epilogue
+@@ -50,6 +50,7 @@ from flydsl.expr.typing import T
+ from flydsl.expr.typing import Vector as Vec
+ from mori.shmem import mori_shmem_create_tensor
+ 
++from aiter.jit.utils.chip_info import get_cdna4_num_xcds
+ from aiter.ops.flydsl.kernels import communication_ops_utils as comm
+ from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import make_lds_copy_ops
+ from aiter.ops.flydsl.kernels.quant_utils import emit_mx_e8m0_scale
+@@ -73,13 +74,14 @@ G2_COLS = 256  # hidden columns of one GEMM2 unit
+ BYPASS = 17  # sc0 | sc1: the buffer access skips L1 and L2 (small_m's _SC0_SC1_CACHE)
+ LOG2E = 1.4426950408889634
+ 
+-# Words of the per-rank state array. All but EPOCH only ever grow; a launch
+-# derives its targets from the epoch, so nothing is reset between launches.
++# The launch counters use epoch-based targets. The last combine ticket resets
++# the GEMM1 work queues after all workgroups have finished claiming units.
+ ST_EPOCH = 0  # the last finished launch; its last workgroup writes it
+ ST_PRODUCED = 1  # producer workgroups whose sends have landed
+ ST_G1_DONE = 2  # workgroups done with GEMM1 (the grid barrier)
+ ST_TICKET = 3  # combine tickets
+-STATE_WORDS = 16
++HEAD_STRIDE = 16  # int32 words, one 64-byte line per XCD
++ST_G1_HEAD = HEAD_STRIDE
+ 
+ 
+ def _uniform(v):
+@@ -132,6 +134,7 @@ def _store_global_128(address, value):
+ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, producers, reducers, swiglu_limit):
+     """Return the ``@flyc.jit`` launcher for one configuration."""
+     D, I = model_dim, inter_dim
++    XCDS = get_cdna4_num_xcds(grid // 2)
+     E = npes * epr  # global experts
+     CAP = npes * mtpr  # slots of one local expert: source rank s owns [s * mtpr, (s + 1) * mtpr)
+     N1 = I // G1_COLS  # GEMM1 N tiles (V4.1-Flash: 18)
+@@ -156,7 +159,7 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
+         rows: fx.Array[fx.Int32, WAVE, 16]  # plan: rows of local expert e
+         incl: fx.Array[fx.Int32, WAVE, 16]  # plan: M tiles of local experts 0..e
+         before: fx.Array[fx.Int32, WAVE * npes, 16]  # plan: rows of expert e from source ranks < s
+-        word: fx.Array[fx.Int32, 4, 16]  # one value for the whole workgroup
++        word: fx.Array[fx.Int32, 4, 16]  # M tile count, combine ticket, GEMM1 local unit
+ 
+     name = f"naive_mega_moe_e{epr}x{npes}_k{topk}_d{D}_i{I}_t{mtpr}_g{grid}_r{reducers}"
+ 
+@@ -179,7 +182,7 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
+         disp_flag: fx.Pointer,  # sym [npes] int32: epoch of src rank's landed dispatch
+         comb_inp: fx.Pointer,  # sym [mtpr * topk, D] bf16: GEMM2 rows, row = token * topk + k
+         comb_flag: fx.Pointer,  # sym [npes] int32: epoch of src rank's landed GEMM2 rows
+-        state: fx.Pointer,  # [STATE_WORDS] int32
++        state: fx.Pointer,  # per-rank counters and one GEMM1 work head per XCD
+         send_cnt: fx.Pointer,  # [E] int32: this rank's routes to each global expert
+         a2: fx.Pointer,  # [M tiles * 64, I] FP8: GEMM2's A
+         a2s: fx.Pointer,  # [M tiles * 64, I/32] E8M0
+@@ -322,7 +325,17 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
+                             comm.store_i32_system(addr(disp_flag) + delta_t[lane], rank, epoch)
+             ktrace.mark("p1_sent")
+ 
++        xcd = comm.hw_xcc_id() % XCDS
++        g1_head = addr(state) + fx.Int64(ST_G1_HEAD + xcd * HEAD_STRIDE) * 4
++
++        def claim_g1(word):
++            # The caller's next barrier broadcasts the claim to all four waves.
++            if tid == 0:
++                word[2] = fx.Int32(comm.atomic_add_agent(g1_head, fx.Int32(1)))
++
+         def plan(rows, incl, before, word):
++            # The local unit index is independent of the pending route counts.
++            claim_g1(word)
+             # Wave 0 waits for every source rank's flag, reads counts[half][e][s] (lane e: local expert e)
+             # and builds in LDS: rows[e], before[e][s] (rows of e from ranks < s) and incl[e], the M tiles
+             # of experts 0..e. M tiles go by expert: expert e owns [incl[e] - tiles(e), incl[e]).
+@@ -401,16 +414,21 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
+                     _store_global_128(dst, bf8.bitcast(fx.Int32))
+ 
+         def run_gemm(num_tiles, use_a2, a_rows, route, route_wt, a2, a2s, comb_inp):
+-            # Each workgroup takes the same round-robin walk over (M tile, N tile).
+-            # Specialize the inputs and epilogue for the two GEMM stages.
++            unit = bid
+             if const_expr(use_a2):
+                 n_tiles = N2
++                end = num_tiles * N2
+                 k = I
+                 a, a_scale = addr(a2), addr(a2s)
+                 weights, scales = addr(w2), addr(w2s)
+                 weight_rows = D
+             else:
+                 n_tiles = N1
++                # Partition M before expanding to N, so all columns of one M
++                # tile run on the same physical XCD even for uneven splits.
++                first = (num_tiles * xcd // XCDS) * N1
++                end = (num_tiles * (xcd + 1) // XCDS) * N1
++                unit = first + _uniform(word[2])
+                 k = D
+                 a, a_scale = addr(tok_rows), addr(tok_scales)
+                 weights, scales = addr(w1), addr(w1s)
+@@ -418,12 +436,12 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
+                 a2_t = ptr_buf_tensor(a2, fx.Int32, unit_elems=4)
+                 a2s_t = ptr_buf_tensor(a2s, fx.Int8)
+ 
+-            for unit in range(bid, num_tiles * n_tiles, fx.Int32(grid)):
++            while unit < end:
+                 if const_expr(use_a2):
+                     ktrace.range_push("g2_unit")
+                     ktrace.mark("g2_go")
+                 else:
+-                    ktrace.range_push("g1_unit")
++                    ktrace.range_push("g1_unit", unit)
+ 
+                 m_tile = _uniform(unit // n_tiles)
+                 n_tile = _uniform(unit % n_tiles)
+@@ -444,8 +462,13 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
+                     scatter_bf16(acc, n_tile, route, route_wt, comb_inp)
+                 else:
+                     store_a2_mxfp8(acc, m_tile, n_tile, a2_t, a2s_t)
++                    claim_g1(word)
+                 fx.barrier()
+                 ktrace.range_pop()
++                if const_expr(use_a2):
++                    unit = unit + grid
++                else:
++                    unit = first + _uniform(word[2])
+ 
+             if const_expr(use_a2):
+                 ktrace.mark("p5_g2_done")
+@@ -484,6 +507,8 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
+                     comm.fence_system_release()
+                     comm.store_i32_system(addr(comb_flag) + delta_t[tid], rank, epoch)
+                 # Every workgroup of this rank has read the plan and the epoch.
++                if tid < XCDS:
++                    buf_copy_store(state_t, ST_G1_HEAD + tid * HEAD_STRIDE, fx.Int32(0), cache_modifier=BYPASS)
+                 for i in range_constexpr((epr * npes + BLOCK - 1) // BLOCK):
+                     idx = tid + i * BLOCK
+                     if idx < epr * npes:
+@@ -592,7 +617,8 @@ class NaiveMegaMoE:
+                 assert ms.shmem_ptr_p2p(t.data_ptr(), rank, p) - t.data_ptr() == delta[p], "heap offsets differ"
+         self.peer_delta = torch.tensor(delta, dtype=torch.int64, device=self.device)
+         # Local
+-        self.state = torch.zeros(STATE_WORDS, dtype=torch.int32, device=self.device)
++        state_words = ST_G1_HEAD + get_cdna4_num_xcds(num_cu) * HEAD_STRIDE
++        self.state = torch.zeros(state_words, dtype=torch.int32, device=self.device)
+         self.send_cnt = torch.zeros(npes * epr, dtype=torch.int32, device=self.device)
+         self.a2 = torch.zeros((max_tiles * TILE_M, I), dtype=torch.uint8, device=self.device)
+         self.a2s = torch.zeros((max_tiles * TILE_M, I // 32), dtype=torch.uint8, device=self.device)
