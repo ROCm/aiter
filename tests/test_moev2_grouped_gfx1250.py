@@ -16,7 +16,7 @@ import dataclasses
 import pytest
 import torch
 from moe_dispatch.arch_sim import simulated_arch
-from moe_dispatch.differential import captured_logs, moev2_mode
+from moe_dispatch.differential import captured_logs, grouped_entry_kwargs, moev2_mode
 
 import aiter.fused_moe as fm
 from aiter import ActivationType, QuantType, dtypes
@@ -67,7 +67,7 @@ def rec(monkeypatch):
     r = _Recorder()
 
     def tdm(*args, **kwargs):
-        r.tdm.append((args, kwargs))
+        r.tdm.append((args, grouped_entry_kwargs(kwargs)))
         return torch.full(
             (args[0].shape[0], kwargs["model_dim"]), 0.5, dtype=kwargs["dtype"]
         )
