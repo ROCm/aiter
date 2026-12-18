@@ -2998,7 +2998,7 @@ def _verify_ci(args, tps, dts, link) -> None:
     """The default run (what CI runs): one process group per world size, one
     timed CUDA-graph case per kernel production dispatches -- one payload per
     rung of the shipped plain ladder, and every shipped fused one-shot instance
-    with split off, as production runs it -- graded by
+    on the shipped ladder, as production runs it -- graded by
     ``test_one_shot_allreduce`` and ``test_one_shot_allreduce_rmsnorm_shipped``.
     Everything else is in --full."""
     for tp in tps:
@@ -3022,12 +3022,12 @@ def _verify_ci(args, tps, dts, link) -> None:
                 )
         if pairs:
             gathered = ranks[0][1][0]
-            _BATCH_CACHE[(tp, "fused", None, "shipped", False)] = _index_by_shape(
+            _BATCH_CACHE[(tp, "fused", None, "shipped")] = _index_by_shape(
                 gathered, pairs
             )
             _summarize(
                 f"fused allreduce + rmsnorm tp={tp}",
-                [test_one_shot_allreduce_rmsnorm_shipped(tp, False)],
+                [test_one_shot_allreduce_rmsnorm_shipped(tp)],
             )
             _summarize(
                 f"fused allreduce + rmsnorm shipped instances tp={tp} (timed)",

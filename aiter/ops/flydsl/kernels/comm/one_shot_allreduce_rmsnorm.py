@@ -320,6 +320,7 @@ class OneShotRMSNormEpilogue:
         w_ptr,
         eps,
         xchg_ptr,
+        **_unused,
     ):
         return _BoundOneShotRMSNorm(
             self,

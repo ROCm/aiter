@@ -46,7 +46,7 @@ from .comm_collectives_host_shared import (
     require_arch,
     resolve_inbox_flags,
 )
-from .kernels.comm.one_shot_allreduce import make_one_shot_allreduce_kernel
+from .kernels.comm.one_shot_allreduce import N_AUX, make_one_shot_allreduce_kernel
 from .kernels.comm.one_shot_allreduce_rmsnorm import (
     fused_block_options,
     fused_padded_block_options,
@@ -240,6 +240,7 @@ class OneShotAllReduce:
             Int64(0),
             Float32(0.0),
             Int64(0),
+            *(Int64(0) for _ in range(N_AUX)),
             stream,
         )
 
@@ -715,6 +716,7 @@ class OneShotAllReduceRMSNorm:
             Int64(w_ptr),
             Float32(float(eps)),
             Int64(int(eng._xchg)),
+            *(Int64(0) for _ in range(N_AUX)),
             stream,
         )
 

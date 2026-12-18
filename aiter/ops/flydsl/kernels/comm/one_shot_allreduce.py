@@ -3,12 +3,13 @@
 
 """gfx942/gfx950 TP∈{2,4,8} exact one-shot (1-stage) all-reduce.
 
-Decode-regime kernel: bf16 in, fp32 accumulate, bf16 out, no codec. One
+Decode-regime kernel: bf16 in (fp32 too for the sconv fusion, ``wire="f32"``),
+fp32 accumulate, bf16 out, no codec. One
 communication round, no grid-wide barrier and no flags -- each rank pushes its
 whole tile into every peer's inbox, and the payload is its own flag (a Lamport
 scheme). Inbox slots hold a sentinel value until a peer's data lands. The receiver
-polls its 16 B per source until no half-word is the sentinel, reduces the N
-copies, and re-arms the slot two rounds ahead.
+polls its 16 B per source until no half-word (fp32 wire: dword) is the sentinel,
+reduces the N copies, and re-arms the slot two rounds ahead.
 
 This kernel trades wire volume for round trips:
 (N-1)*S pushed rather than (N-1)*S read, but one serialized fabric traversal.
@@ -41,6 +42,7 @@ from ...allreduce_policy import (
     SUPPORTED_WORLDS,
 )
 from .one_shot_allreduce_rmsnorm import OneShotRMSNormEpilogue
+from .one_shot_allreduce_sconv import WIRES, OneShotSconvEpilogue
 from .quick_allreduce_fusions import check_fusion_args, make_row_io
 from .transport import (
     _CM_SC0,
@@ -80,6 +82,22 @@ INBOX_BUFFERS = 3
 SENTINEL_FILL_BYTE = 0xFF
 # Bit 15 of both half-words of an i32, as a signed i32.
 _HALF_SIGN_BITS = -0x7FFF8000  # 0x80008000
+# The fp32 wire's sentinel is the whole dword ``0xFFFFFFFF``, an fp32 NaN; a
+# payload dword equal to it is sent as ``0x7FFFFFFF``, also NaN. The half-word
+# test cannot be used there: ``0xFFFF`` is a legal low half of an fp32.
+_SIGN_BIT = -0x80000000  # 0x80000000
+# Generic epilogue operands after the named ones (see the kernel signature).
+N_AUX = 7
+
+
+def _sentinel_mask_f32(atom_i32):
+    """Bit 31 of every dword of *atom_i32* that is the sentinel ``0xFFFFFFFF``.
+
+    ``_sentinel_mask``'s zero test on the complement, over the whole dword.
+    """
+    x = atom_i32 ^ -1
+    nonzero = ((x & 0x7FFFFFFF) + 0x7FFFFFFF) | x
+    return (nonzero & _SIGN_BIT) ^ _SIGN_BIT
 
 
 def _sentinel_mask(atom_i32):
@@ -95,14 +113,17 @@ def _sentinel_mask(atom_i32):
     return (nonzero & _HALF_SIGN_BITS) ^ _HALF_SIGN_BITS
 
 
-def _canonicalize(atom_i32):
-    """*atom_i32* with every sentinel half-word ``0xFFFF`` turned into ``0x7FFF``."""
-    return atom_i32 ^ _sentinel_mask(atom_i32)
+def _canonicalize(atom_i32, wire="bf16"):
+    """*atom_i32* with every sentinel half-word ``0xFFFF`` turned into ``0x7FFF``
+    (fp32 wire: every sentinel dword into ``0x7FFFFFFF``)."""
+    mask_of = _sentinel_mask_f32 if wire == "f32" else _sentinel_mask
+    return atom_i32 ^ mask_of(atom_i32)
 
 
-def _has_sentinel(vec_i32):
-    """Whether any half-word of the i32 vector *vec_i32* is still the sentinel."""
-    mask = _sentinel_mask(vec_i32)
+def _has_sentinel(vec_i32, wire="bf16"):
+    """Whether any half-word (fp32 wire: dword) of the i32 vector *vec_i32* is
+    still the sentinel."""
+    mask = (_sentinel_mask_f32 if wire == "f32" else _sentinel_mask)(vec_i32)
     acc = mask[0]
     for i in range(1, vec_i32.numel):
         acc = acc | mask[i]
@@ -189,13 +210,32 @@ def make_one_shot_allreduce_kernel(
     hidden: int | None = None,
     h_pad: int | None = None,
     split: int = 1,
+    wire: str = "bf16",
+    width: int | None = None,
+    residual: bool = False,
 ):
-    """Build the one-shot all-reduce, plain or fused with residual-add + RMSNorm.
+    """Build the one-shot all-reduce, plain or fused with residual-add + RMSNorm
+    (``fusion="rmsnorm"``) or with a decode short convolution
+    (``fusion="sconv"``, see ``one_shot_allreduce_sconv``).
 
-    ``split`` (fused only) spreads each token row over that many workgroups;
-    see ``one_shot_allreduce_rmsnorm``.
+    ``split`` (RMSNorm only) spreads each token row over that many workgroups;
+    see ``one_shot_allreduce_rmsnorm``. ``wire="f32"`` (sconv with
+    ``residual`` only) reduces fp32 inputs. ``width`` and ``residual`` are the
+    sconv build's conv width and site.
     """
-    check_fusion_args(fusion, hidden, h_pad)
+    if wire not in WIRES:
+        raise ValueError(f"wire must be one of {WIRES}, got {wire!r}")
+    if fusion == "sconv":
+        if hidden is None or width is None:
+            raise ValueError("fusion='sconv' requires hidden and width")
+        if h_pad is not None and int(h_pad) != int(hidden):
+            raise ValueError("a sconv build is never padded")
+    else:
+        check_fusion_args(fusion, hidden, h_pad)
+        if width is not None or residual:
+            raise ValueError("width and residual are only meaningful for sconv")
+        if wire != "bf16":
+            raise ValueError(f"fusion={fusion!r} takes a bf16 wire only")
     split = int(split)
     if split not in SUPPORTED_SPLITS:
         raise ValueError(f"split must be one of {SUPPORTED_SPLITS}, got {split!r}")
@@ -224,6 +264,15 @@ def make_one_shot_allreduce_kernel(
 
     if fusion == "none":
         epilogue = _PlainEpilogue(block=block, atoms=atoms)
+    elif fusion == "sconv":
+        epilogue = OneShotSconvEpilogue(
+            hidden=hidden,
+            width=width,
+            wire=wire,
+            residual=residual,
+            block=block,
+            atoms=atoms,
+        )
     else:
         epilogue = OneShotRMSNormEpilogue(
             hidden=hidden,
@@ -259,11 +308,13 @@ def make_one_shot_allreduce_kernel(
     else:
         fanout_pairs = [(p, a) for a in range(atoms) for p in push_peers]
 
-    # One signature for both modes. The fused-only arguments are present (and
+    # One signature for every mode. The fused-only arguments are present (and
     # passed as zeros) in a plain build rather than being appended to a second
-    # kernel; a plain epilogue never reads them, so only five unused kernargs
-    # remain in a plain build. ``xchg_ptr`` is the split build's exchange
-    # state, and 0 (never read) in every other build.
+    # kernel; a plain epilogue never reads them, and an unread kernarg is never
+    # loaded. ``xchg_ptr`` is the split build's exchange state, and 0 (never
+    # read) in every other RMSNorm build. ``aux0 .. aux6`` are generic operands
+    # of the epilogues that need more (the sconv build names its own use of
+    # every one of these in ``one_shot_allreduce_sconv``).
     @flyc.kernel(known_block_size=[block, 1, 1])
     def one_shot_allreduce(
         rank: fx.Int32,
@@ -279,6 +330,13 @@ def make_one_shot_allreduce_kernel(
         w_ptr: fx.Int64,
         eps: fx.Float32,
         xchg_ptr: fx.Int64,
+        aux0: fx.Int64,
+        aux1: fx.Int64,
+        aux2: fx.Int64,
+        aux3: fx.Int64,
+        aux4: fx.Int64,
+        aux5: fx.Int64,
+        aux6: fx.Int64,
     ):
         tid = fx.Int32(gpu.thread_id("x"))
         bid = fx.Int32(gpu.block_id("x"))
@@ -326,6 +384,9 @@ def make_one_shot_allreduce_kernel(
             w_ptr=w_ptr,
             eps=eps,
             xchg_ptr=xchg_ptr,
+            nbytes=nbytes,
+            out_ptr=out_ptr,
+            aux=(aux0, aux1, aux2, aux3, aux4, aux5, aux6),
         )
         # Bare names, not ``ep.<hook>(...)``: the rewriter takes a method call
         # inside a runtime loop or branch as a possible mutation of its base
@@ -418,7 +479,7 @@ def make_one_shot_allreduce_kernel(
                 )
 
             got = _pack([_load_recv(buf, src, atom) for src, atom in keys])
-            while _has_sentinel(got):
+            while _has_sentinel(got, wire):
                 got = _pack([_poll_v4i32(addr) for addr in addrs])
             return {
                 key: fx.Vector.from_elements(
@@ -470,7 +531,10 @@ def make_one_shot_allreduce_kernel(
                         raw = my_atoms[atom]
                     else:
                         raw = polled[(src, atom)]
-                    v = atom_bf16_to_f32(raw)
+                    if const_expr(wire == "f32"):
+                        v = fx.Vector(raw).bitcast(fx.Float32)
+                    else:
+                        v = atom_bf16_to_f32(raw)
                     acc = v if acc is None else acc + v
                 outs.append(acc)
             return outs
@@ -482,7 +546,7 @@ def make_one_shot_allreduce_kernel(
             buffer index itself, kept in [0, 3), so it never wraps out of step
             with the rotation.
             """
-            my_atoms = [_canonicalize(v) for v in raw_atoms]
+            my_atoms = [_canonicalize(v, wire) for v in raw_atoms]
             _fanout(color, my_atoms)
             polled = _poll(color)
             state = _finish(
@@ -514,10 +578,19 @@ def make_one_shot_allreduce_kernel(
             step = _round(tile, color, _load_tile(tile), _prefetch(tile), state)
             color = step[0]
             state = step[1]
+        # Every wave reads the colour at its start, and nothing else orders those
+        # reads before this store: the schedule itself has no workgroup barrier (the
+        # RMSNorm epilogue's block reduce and the split builds' _xchg_join add
+        # one, the plain schedule does not). A wave that is starved of issue
+        # slots until thread 0 has finished would read the next colour, push
+        # into the next round's buffer and spin on it, while its peers spin
+        # waiting for its push to this round's: a hang on every rank. The
+        # barrier holds _store_color and _persist until every wave has finished
+        # its rounds.
+        gpu.barrier()
         if tid == 0:
             _store_color(color)
             _persist(color, state)
-        gpu.barrier()
 
     flat_wg = f"{block},{block}"
 
@@ -536,6 +609,13 @@ def make_one_shot_allreduce_kernel(
         w_ptr: fx.Int64,
         eps: fx.Float32,
         xchg_ptr: fx.Int64,
+        aux0: fx.Int64,
+        aux1: fx.Int64,
+        aux2: fx.Int64,
+        aux3: fx.Int64,
+        aux4: fx.Int64,
+        aux5: fx.Int64,
+        aux6: fx.Int64,
         stream: fx.Stream = fx.Stream(None),  # noqa: B008
     ):
         one_shot_allreduce(
@@ -552,12 +632,21 @@ def make_one_shot_allreduce_kernel(
             w_ptr,
             eps,
             xchg_ptr,
+            aux0,
+            aux1,
+            aux2,
+            aux3,
+            aux4,
+            aux5,
+            aux6,
             value_attrs={"rocdl.flat_work_group_size": flat_wg},
         ).launch(grid=(grid_x, 1, 1), block=(block, 1, 1), stream=stream)
 
     tag = f"ws{world_size}_r{self_rank}_a{atoms}_g{grid}_{inbox_memory}_b{block}"
     if atoms > 1:
         tag += f"_{fanout}"
+    if wire != "bf16":
+        tag += f"_{wire}"
     tag += epilogue.tag
     launch_one_shot_allreduce.func.__name__ = f"launch_one_shot_allreduce_{tag}"
     try:
@@ -588,5 +677,6 @@ def make_one_shot_allreduce_kernel(
         "inbox_fill": SENTINEL_FILL_BYTE,
         "grid": grid,
         "block": block,
+        "wire": wire,
         **epilogue.spec(),
     }
