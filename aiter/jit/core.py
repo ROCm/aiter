@@ -1333,8 +1333,10 @@ def _raise_on_pybind11_abi_split(md_name, so_path, core_so_path, has_tensor_arg)
     # only bites when an aiter_tensor_t has to cross, and a develop op called
     # with none would otherwise still work.
     keys = _pybind11_abi_keys(md_name, so_path, core_so_path)
-    if keys is None or not has_tensor_arg():
-        return
+    if keys is None:
+        return True
+    if not has_tensor_arg():
+        return False
     mod_key, core_key = keys
     raise RuntimeError(
         f"[{md_name}] was built against a different pybind11 ABI than "
@@ -2770,7 +2772,7 @@ def compile_ops(
                     # tensor-argument sweep is passed as a thunk so it only runs
                     # on the broken path.
                     core_mod = __mds.get("module_aiter_core")
-                    if core_mod is not None:
+                    abi_ok = (
                         _raise_on_pybind11_abi_split(
                             md_name,
                             getattr(module, "__file__", "") or "",
@@ -2780,6 +2782,9 @@ def compile_ops(
                                 for a in (*args, *kwargs.values())
                             ),
                         )
+                        if core_mod is not None
+                        else False
+                    )
 
                     args = tuple(_develop_arg(a, convert, tensor_cls) for a in args)
                     if kwargs:
@@ -2789,7 +2794,12 @@ def compile_ops(
                         }
 
                     module._set_current_hip_stream(raw_stream(current_device()))
-                    if cacheable and not custom_build_args and func.arg_checked:
+                    if (
+                        cacheable
+                        and not custom_build_args
+                        and func.arg_checked
+                        and abi_ok
+                    ):
                         bound = (
                             module,
                             op,

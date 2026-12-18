@@ -1349,7 +1349,7 @@ def test_compile_ops_bound_cache_invalidation(monkeypatch):
     monkeypatch.setitem(mds, md_name, mod1)
     monkeypatch.setitem(mds, "module_aiter_core", core1)
     get_mod = mock.Mock(side_effect=lambda name: mds[name])
-    abi_chk = mock.Mock()
+    abi_chk = mock.Mock(return_value=True)
     monkeypatch.setattr(jit_core, "get_module", get_mod)
     monkeypatch.setattr(jit_core, "_pybind_develop_hooks", lambda: hooks)
     monkeypatch.setattr(jit_core, "_raise_on_pybind11_abi_split", abi_chk)
@@ -1376,6 +1376,30 @@ def test_compile_ops_bound_cache_invalidation(monkeypatch):
 
     assert _test_dev_op(t, 5, custom_build_args={"verbose": False}) == ("m2", 5)
     assert get_mod.call_count == 4
+
+    # Mismatched pybind11 ABI must not cache on a None-only call: the next
+    # tensor call must still hit _raise_on_pybind11_abi_split and raise.
+    monkeypatch.undo()
+    monkeypatch.setitem(mds, md_name, mod1)
+    monkeypatch.setitem(mds, "module_aiter_core", core1)
+    monkeypatch.setattr(jit_core, "get_module", lambda name: mds[name])
+    monkeypatch.setattr(jit_core, "_pybind_develop_hooks", lambda: hooks)
+    monkeypatch.setattr(
+        jit_core, "_pybind11_abi_keys", lambda *_: ("abi_mod", "abi_core")
+    )
+    monkeypatch.setattr(jit_core, "AITER_REBUILD", False)
+    monkeypatch.setattr(
+        torch_guard,
+        "NONE_WRAPPED_OP",
+        [*torch_guard.NONE_WRAPPED_OP, "_test_abi_split_op"],
+    )
+
+    @jit_core.compile_ops(md_name, fc_name="op", develop=True)
+    def _test_abi_split_op(x: torch.Tensor | None, k: int) -> int: ...
+
+    assert _test_abi_split_op(None, 1) == (None, 1)
+    with pytest.raises(RuntimeError, match="different pybind11 ABI"):
+        _test_abi_split_op(t, 2)
 
 
 def _capture_shape_driven_opus_launch(monkeypatch, *, arch, tuned_config):
