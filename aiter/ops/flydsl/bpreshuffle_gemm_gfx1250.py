@@ -147,6 +147,10 @@ def run_preshuffle_gemm_a8_gfx1250(
     N = WQ.shape[0]
     if K != WQ.shape[1]:
         raise RuntimeError(f"[FlyDSL gfx1250] K mismatch: A.K={K} vs B.K={WQ.shape[1]}")
+    if Out.shape != (M, N):
+        raise ValueError(
+            f"[FlyDSL gfx1250] expected Out ({M}, {N}), got {tuple(Out.shape)}"
+        )
     xq_s0, xq_s1 = XQ.stride()
     lda = K if M == 1 else xq_s0
     if xq_s1 != 1 or not K <= lda < 1 << 31:
@@ -343,6 +347,8 @@ def reduce_splitk_partials_gfx1250(partials: Tensor, Out: Tensor) -> Tensor:
     ``(split_k, M, N)`` partials into the dense ``(M, N)`` bf16/f16 ``Out`` with
     the same kernel the GEMM would have launched."""
     _lazy_import()
+    if Out.device.type != "cuda" or partials.device != Out.device:
+        raise ValueError("[FlyDSL gfx1250] partials and Out must be on the same GPU")
     out_dtype = _OUT_DTYPE_NAME.get(Out.dtype)
     if (
         out_dtype is None
@@ -397,6 +403,8 @@ def run_gemm_a8w8_bpreshuffle_gfx1250(
         if partials is not None:
             raise RuntimeError("[FlyDSL gfx1250] partials needs split_k > 1")
         tile_m, waves, sweep = K512_SWEEPS[kernel_name]
+        if XQ.dim() != 2 or WQ.dim() != 2:
+            raise ValueError(f"Invalid shape for {kernel_name}")
         m, k = XQ.shape
         n = WQ.shape[0]
         if (
@@ -435,9 +443,9 @@ def run_gemm_a8w8_bpreshuffle_gfx1250(
     if cfg is None:
         raise ValueError(f"[FlyDSL gfx1250] unrecognised kernelName: {kernel_name!r}")
     cluster_m = cfg["cluster_m"]
-    if cfg["fused_splitk"]:
+    if cfg["fused_splitk"] and XQ.dim() == 2:
         cluster_m = (
-            resolve_cluster_m(Out.shape[0], cfg["tile_m"], cluster_m) or cluster_m
+            resolve_cluster_m(XQ.shape[0], cfg["tile_m"], cluster_m) or cluster_m
         )
     return run_preshuffle_gemm_a8_gfx1250(
         XQ,
