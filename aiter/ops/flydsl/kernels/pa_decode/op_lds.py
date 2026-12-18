@@ -640,6 +640,120 @@ class PaDecodeKVLoader:
                 self.traits.KV_EXTENT,
             )
 
+    # ---- gfx950 BF16 page-64/128 tiles on a >= 2 GiB cache (WIDE_KV_PAGE_BASE).
+    # One i64 element offset per load lets LLVM regroup the cache base with
+    # each load's loop-invariant in-page offset and hoist one 64-bit pointer
+    # per load out of the tile loop, which spills. Instead each load is a
+    # 64-bit page base plus a 32-bit in-page byte offset plus an immediate,
+    # with the per-load steps in the 32-bit offset or the immediate. K's 16
+    # tokens per load share one page, so its base is wave-uniform (SGPRs) and
+    # the load takes the SGPR-base + 32-bit VGPR-offset global form; V lanes
+    # span pages and keep a per-lane 64-bit base.
+
+    def _wide_cache_base(self, cache_ptr, phys, page_elems, elems):
+        # cache + (phys * page_elems + elems) BF16 elements, as i64 bytes.
+        return buf_base_i64(cache_ptr) + (
+            fx.Int64(phys) * fx.Int64(page_elems) + fx.Int64(elems)
+        ) * fx.Int64(2)
+
+    def _wide_load(self, base, lane_bytes, imm_bytes):
+        ptr_ty = fx.PointerType.get(
+            fx.Int32.ir_type,
+            address_space=fx.AddressSpace.Global,
+            alignment=16,
+        )
+        addr = base + fx.Int64(fx.Uint32(lane_bytes)) + fx.Int64(imm_bytes)
+        w = fx.generic_load(
+            fx.Pointer(fx.inttoptr(ptr_ty, addr)), dtype=fx.Int32, count=4
+        ).bitcast(fx.Int64)
+        return [w[0], w[1]]
+
+    def load_k_chunk_wide(self, phys, a, qkhe_lo, qkhe_hi):
+        """load_k_chunk's BF16 K loads with a wave-uniform page base.
+
+        In-page element offset ((kv_h*D/8 + he8)*bs + tok)*8 splits into a
+        uniform part (kv_h, the warp's page row), a lane part (rgroup, lane16)
+        and constants (qkhe, qkr, a); within_page_tok does not wrap because
+        bs >= TOK_PER_WARP.
+        """
+        t = self.traits
+        bs = t.block_size
+        page_elems = self.ctx.n_kv * t.head_dim * bs
+        uniform = fx.Int32(
+            fx.rocdl.readfirstlane(
+                T.i32,
+                (
+                    self.ctx.kv_h * (t.head_dim // 8) * bs
+                    + (self.ctx.warp * t.TOK_PER_WARP) % bs
+                )
+                * 8,
+            )
+        )
+        page = fx.Int32(fx.rocdl.readfirstlane(T.i32, phys))
+        # Empty asm, as no FlyDSL op keeps a loop-invariant value in the loop:
+        # LICM would hoist its zero extension, and instruction selection, one
+        # block at a time, then misses the SGPR-base form (D512 tile: every K
+        # load on 64-bit VGPR addresses, +16 VGPRs).
+        lane = fx.Int32(
+            llvm_d.inline_asm(
+                T.i32,
+                [fx.as_ir_value((self.ctx.rgroup * (2 * bs) + self.ctx.lane16) * 16)],
+                "",
+                "=v,0",
+            )
+        )
+        # One SGPR base per chunk; the per-qkhe steps go in the VGPR offset
+        # (per-qkhe SGPR bases ran the same and spilled SGPRs at D1024).
+        base = fx.Int64(
+            fx.rocdl.readfirstlane(
+                T.i64,
+                self._wide_cache_base(
+                    self.ctx.key_cache_ptr, page, page_elems, uniform
+                ),
+            )
+        )
+        ops = []
+        for qkhe in range_constexpr(qkhe_lo, qkhe_hi):
+            lane_q = lane + qkhe * t.RGROUP_QUARTERS * 2 * bs * 16
+            for qkr in range_constexpr(2):
+                ops.extend(
+                    self._wide_load(base, lane_q, (qkr * bs + a * MFMA_MNK) * 16)
+                )
+        return ops
+
+    def load_v_wide(self, phys_row, vh):
+        """load_v's trans-V BF16 loads with a per-lane page base.
+
+        In-page element offset ((kv_h*SPP + page_step)*D + head_element)*VEC
+        splits into the per-lane base part (kv_h, warp, rgroup's page row,
+        lane16) and constants (vh, step).
+        """
+        t = self.traits
+        vec = t.KV_VECTOR_WIDTH
+        page_elems = self.ctx.n_kv * (t.STEPS_PER_PAGE * t.head_dim * vec)
+        in_page = (
+            self.ctx.kv_h * t.STEPS_PER_PAGE * t.head_dim
+            + (((self.ctx.rgroup * t.TOK_PER_WARP) % t.block_size) // vec) * t.head_dim
+            + self.ctx.warp * 16
+            + self.ctx.lane16
+        ) * vec
+        ops = []
+        for sub in range_constexpr(t.PAGES_PER_CHUNK):
+            base = self._wide_cache_base(
+                self.ctx.value_cache_ptr, phys_row[sub], page_elems, in_page
+            )
+            for step in range_constexpr(t.STEPS_PER_CHUNK):
+                ops.extend(
+                    self._wide_load(
+                        base,
+                        fx.Int32(0),
+                        (step * t.head_dim + ((vh * t.VHE_SIZE) // 16) * 16) * vec * 2,
+                    )
+                )
+        if const_expr(t.head_dim == 64):
+            fx.rocdl.sched_vmem(len(ops) // 2)
+        return ops
+
     def kv_address(self, phys, page_elems, rest):
         if const_expr(self.traits.BUFFER_KV):
             return fx.Uint32(phys) * fx.Uint32(page_elems) + fx.Uint32(rest)
@@ -945,6 +1059,8 @@ class PaDecodeKVLoader:
         ops = []
         if qkhe_hi is None:
             qkhe_hi = self.traits.QKHE_LOOP
+        if const_expr(self.traits.WIDE_KV_PAGE_BASE):
+            return self.load_k_chunk_wide(phys, a, qkhe_lo, qkhe_hi)
         for qkhe in range_constexpr(qkhe_lo, qkhe_hi):
             he_idx = qkhe * self.traits.RGROUP_QUARTERS + self.ctx.rgroup
             if const_expr(self.traits.kv_dtype == fx.BFloat16):
@@ -1197,6 +1313,8 @@ class PaDecodeKVLoader:
         return self.load_k_from_pages(phys_vec), phys_vec
 
     def load_v(self, phys_row, vh):
+        if const_expr(self.traits.WIDE_KV_PAGE_BASE):
+            return self.load_v_wide(phys_row, vh)
         head_group = ((vh * self.traits.VHE_SIZE) // 16) + self.ctx.warp
         head_element = head_group * 16 + self.ctx.lane16
         ops = []

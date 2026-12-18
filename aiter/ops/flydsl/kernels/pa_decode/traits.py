@@ -1042,6 +1042,7 @@ class PaDecodeTraits:
     Q_ROW_BYTES: int
     QK_AGROUP: int
     BUFFER_KV: bool
+    WIDE_KV_PAGE_BASE: bool
     PAGE16_VPIPE: bool
     PAGE16_PAGES_FIRST: bool
     PAGE16_EARLY_K: bool
@@ -1281,6 +1282,24 @@ class PaDecodeTraits:
             and M_TILES == 1
             and sliding_window == 0
             and not BUFFER_KV
+        )
+        # gfx950 BF16 page-64/128 tiles on a >= 2 GiB cache address K/V as a
+        # 64-bit page base plus a 32-bit in-page offset instead of one 64-bit
+        # element offset per load (one hoisted 64-bit pointer per load made
+        # the D512/D1024 tiles spill). A K load's 16 tokens lie in one page,
+        # so its base is wave-uniform (SGPRs) and the load takes the
+        # SGPR-base, 32-bit VGPR-offset global form; V lanes span pages and
+        # keep a per-lane base. See PaDecodeKVLoader.load_k_chunk_wide.
+        WIDE_KV_PAGE_BASE = (
+            is_gfx950
+            and (kv_dtype == fx.BFloat16)
+            and trans_v
+            and block_size >= 64
+            and wide_kv_addressing
+            and not BUFFER_KV
+            and not nhd_layout
+            and not BF16_DECODE_NT_KV
+            and not BF16_MTP_FUSED
         )
         # gfx950 FP8 single-M-tile page-128 decode reads every V byte once:
         # stream V nontemporally. K stays cached: streaming it too slowed the
@@ -1703,6 +1722,7 @@ class PaDecodeTraits:
             Q_ROW_BYTES=Q_ROW_BYTES,
             QK_AGROUP=QK_AGROUP,
             BUFFER_KV=BUFFER_KV,
+            WIDE_KV_PAGE_BASE=WIDE_KV_PAGE_BASE,
             PAGE16_VPIPE=PAGE16_VPIPE,
             PAGE16_PAGES_FIRST=PAGE16_PAGES_FIRST,
             PAGE16_EARLY_K=PAGE16_EARLY_K,
