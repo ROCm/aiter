@@ -750,7 +750,6 @@ def _use_mla_decode_a16w8_qh16_gfx942(
         and nhead == 16
         and max_seqlen_q == 1
         and page_size == 1
-        and q_scale is None
         and isinstance(kv_scale, torch.Tensor)
         and cp_world_size <= 1
         and q.shape[-1] == 576
