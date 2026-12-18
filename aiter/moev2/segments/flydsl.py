@@ -620,14 +620,13 @@ def _flydsl_v2_stage2_wrapper(
             f"FlyDSL v2 GEMM2 {kernelName}: out_dtype must be bf16, or fp8 "
             "with epilog='reduce'"
         )
-    _s2_fp8_inter = (
-        _flydsl_v2_stage2_fp8_route_out(cfg, stage2_fp8) and sorted_weights is not None
-    )
-    if _s2_fp8_inter and topk_weights is None:
+    _s2_fp8_inter = _flydsl_v2_stage2_fp8_route_out(cfg, stage2_fp8)
+    if _s2_fp8_inter and (sorted_weights is None or topk_weights is None):
         if cfg["out_dtype"] == "fp8":
             raise ValueError(
                 f"FlyDSL v2 GEMM2 {kernelName} applies the route weights in the "
-                "reduction and requires topk_weights"
+                "reduction and requires sorted_weights and topk_weights "
+                "(doweight_stage1=0)"
             )
         _s2_fp8_inter = False
     # AITER_MXFP4_INTERMEDIATE: the same deferred-weight route rows, values in MXFP4.

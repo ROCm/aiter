@@ -396,7 +396,7 @@ def test_flydsl_v2_stage2_fp8_route_out_name(monkeypatch):
     topk_weights = torch.rand((block_m, 1), dtype=torch.float32, device="cuda") + 0.5
     d = _generate_v2_stage2_data(block_m, model_dim, inter_dim, topk_weights)
 
-    def run(out_dtype):
+    def run(out_dtype, sorted_weights=d["sorted_weights"]):
         out = torch.empty((d["token"], model_dim), dtype=torch.bfloat16, device="cuda")
         return _flydsl_v2_stage2_wrapper(
             d["a2_sorted"],
@@ -416,12 +416,15 @@ def test_flydsl_v2_stage2_fp8_route_out_name(monkeypatch):
             num_experts=d["E"],
             w2_scale=d["w2_scale_shuffled"],
             a2_scale=d["a2_scale_sorted"],
-            sorted_weights=d["sorted_weights"],
+            sorted_weights=sorted_weights,
             block_m=block_m,
             topk_weights=d["topk_weights"],
         )
 
     monkeypatch.delenv("AITER_FLYDSL_STAGE2_FP8", raising=False)
+    # doweight_stage1 rows reach stage 2 without sorted_weights.
+    with pytest.raises(ValueError, match="requires sorted_weights and topk_weights"):
+        run("fp8", sorted_weights=None)
     out_bf16 = run("bf16")
     out_named = run("fp8")
     monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")

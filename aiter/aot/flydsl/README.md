@@ -340,6 +340,13 @@ Set the same output switches before tuning, AOT and production:
 BN128/BN256 without bias. With both enabled, reduce uses FP8 and scatter uses
 FP4. Bias scatter retains BF16. Each switch is enabled only by the value `1`.
 
+A tuned row can also select FP8 route output by its stage 2 name, without the
+switch: a v1 reduce name ending in `_fp8` (`..._reduce_fp8`,
+`..._reduce_fp8_sbm64`) or a v2 reduce name with `fp8` in the output field
+(`flydsl_moe2_layout_afp8_wfp4_fp8_..._reduce_...`). Tuning (`--flydsl-stage2-fp8`),
+AOT and production all read it from the name. `AITER_FLYDSL_STAGE2_FP8=1` remains
+a global override that turns FP8 route output on for every other reduce row.
+
 ```bash
 # Standalone compilation of a separately tuned limit-5, both-switches CSV.
 AITER_FLYDSL_STAGE2_FP8=1 AITER_MXFP4_INTERMEDIATE=1 \
@@ -353,7 +360,8 @@ passing only CSVs compatible with that activation limit.
 
 Production receives `swiglu_limit=5` through its explicit API and the same
 stage2 environment. The caller associates each winner CSV with those settings:
-CSV shape keys and names do not encode the limit or switches. A limit-5 tuning
+CSV shape keys and names do not encode the limit or switches (only FP8 route
+output can be named, as above). A limit-5 tuning
 run can silently skip a same-key default-limit row without `--all`, or replace
 that row with a valid retuned winner under `--all`; switch changes have the
 same collision. Use the intended configuration's separate winner file.
