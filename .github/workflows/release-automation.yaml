@@ -81,7 +81,7 @@ jobs:
           INPUT_RELEASE_REF: ${{ github.event.inputs.release_ref || 'main' }}
           CREATE_MISSING_REFS: ${{ github.event.inputs.create_missing_refs || true }}
           FORCE_REBUILD: ${{ github.event.inputs.force_rebuild || false }}
-          EXPECTED_WHEEL_COUNT: '8'
+          EXPECTED_WHEEL_COUNT: '10'
         run: |
           set -euo pipefail
 
@@ -267,12 +267,24 @@ jobs:
           - rocm_version: '10.1'
             torch_index_url: 'https://stable.repo.amd.com/rocm/whl-next/'
             torch_pin: '2.13.0+rocm10.1.0'
+          # torch 2.14 ships no cp310 wheel.
+          - rocm_version: '10.2'
+            py310: false
+            torch_index_url: 'https://stable.repo.amd.com/rocm/whl-next/'
+            torch_pin: '2.14.0+rocm10.2.0'
+          # No manylinux2_28-builder:rocm10.3 yet; the 10.2 builder supplies the
+          # toolchain and the pip SDK supplies ROCm.
+          - rocm_version: '10.3'
+            builder_rocm: '10.2'
+            py310: false
+            torch_index_url: 'https://rc.repo.amd.com/rocm/whl-next/'
+            torch_pin: '2.14.0+rocm10.3.0rc0'
     uses: ./.github/workflows/aiter-release.yaml
     with:
       release_type: none
-      docker_image_py310: pytorch/manylinux2_28-builder:rocm${{ matrix.rocm_version }}
-      docker_image_py312: pytorch/manylinux2_28-builder:rocm${{ matrix.rocm_version }}
-      build_py310: true
+      docker_image_py310: pytorch/manylinux2_28-builder:rocm${{ matrix.builder_rocm || matrix.rocm_version }}
+      docker_image_py312: pytorch/manylinux2_28-builder:rocm${{ matrix.builder_rocm || matrix.rocm_version }}
+      build_py310: ${{ matrix.py310 != false }}
       build_py312: true
       gpu_archs: 'gfx942;gfx950'
       runner: build-only-aiter
@@ -283,6 +295,7 @@ jobs:
       artifact_suffix: rocm${{ matrix.rocm_version }}
       torch_index_url: ${{ matrix.torch_index_url }}
       torch_pin: ${{ matrix.torch_pin }}
+      rocm_label: rocm${{ matrix.rocm_version }}
     permissions:
       id-token: write
       contents: read
@@ -327,14 +340,13 @@ jobs:
             exit 1
           fi
 
-          for rocm in rocm7.2 rocm7.14 rocm10.0 rocm10.1; do
-            for py in cp310 cp312; do
-              count="$(find release-wheels -type f -name "*${RELEASE_VERSION}+${rocm}.manylinux.2.28-*${py}-${py}-*.whl" | wc -l | tr -d ' ')"
-              if [ "${count}" -ne 1 ]; then
-                echo "Expected one ${rocm}/${py} wheel for ${RELEASE_VERSION}, found ${count}."
-                exit 1
-              fi
-            done
+          for combo in rocm{7.2,7.14,10.0,10.1}/cp{310,312} rocm{10.2,10.3}/cp312; do
+            rocm="${combo%/*}"; py="${combo#*/}"
+            count="$(find release-wheels -type f -name "*${RELEASE_VERSION}+${rocm}.manylinux.2.28-*${py}-${py}-*.whl" | wc -l | tr -d ' ')"
+            if [ "${count}" -ne 1 ]; then
+              echo "Expected one ${rocm}/${py} wheel for ${RELEASE_VERSION}, found ${count}."
+              exit 1
+            fi
           done
 
       - name: Generate changelog
@@ -365,7 +377,7 @@ jobs:
             echo "## Wheels"
             echo
             echo "Prebuilt manylinux_2_28 wheels, \`GPU_ARCHS=gfx942;gfx950\`:"
-            echo "- ROCm 7.2 / 7.14 / 10.0 / 10.1 x cp310 / cp312 (${EXPECTED_WHEEL_COUNT} wheels)"
+            echo "- ROCm 7.2 / 7.14 / 10.0 / 10.1 x cp310 / cp312, 10.2 / 10.3 x cp312 (${EXPECTED_WHEEL_COUNT} wheels)"
             echo
             echo "Wheel assets are uploaded after the release page is created."
             echo
@@ -443,7 +455,7 @@ jobs:
               (rocm, py)
               for rocm in ("7.2", "7.14", "10.0", "10.1")
               for py in ("cp310", "cp312")
-          }
+          } | {("10.2", "cp312"), ("10.3", "cp312")}
           missing = expected - seen
           if missing:
               raise SystemExit(f"Missing wheel assets: {sorted(missing)}")
