@@ -78,8 +78,16 @@ def launch_gemm_a8w8(
     iod_width: Constexpr[int] = 0,
     phases: Constexpr[int] = 0,
     iod_k: Constexpr[int] = 0,
+    unit: Constexpr[int] = 256,
+    high: Constexpr[int] = 0,
+    fast: Constexpr[int] = 0,
+    iod_stripe: Constexpr[int] = 0,
+    iod_rows: Constexpr[int] = 0,
+    iod_run: Constexpr[int] = 1,
 ):
-    if iod_width and not (tile_k == 256 or (tile_n <= 64 and tile_k in (512, 1024))):
+    if iod_width and not (
+        tile_k == unit or (unit == 256 and tile_n <= 64 and tile_k in (512, 1024))
+    ):
         raise ValueError("unsupported IOD decode tile")
     # fuse_quant_out: the bf16 C tile is group-32 MXFP8-quantized in the
     # epilogue instead of written as bf16. arg_c carries the e4m3 [M,B,N]
@@ -160,7 +168,36 @@ def launch_gemm_a8w8(
         and not use_cluster
         and (tile_m == 16 or iod_width * tile_n == 8192)
     )
-    full_prefetch = short_decode and tile_k == 512 and num_buffers == 3
+    # Four M tiles in two-row runs: overlap the next row's LDS reads
+    # with the current WMMA and use TDM for the 128-column output.
+    row_panel = (
+        iod_k == 8192
+        and unit == 256
+        and iod_stripe == 512
+        and iod_rows == 4
+        and iod_run == 2
+        and tile_m == 64
+        and tile_n == 128
+        and tile_k == 256
+        and m_warp == n_warp == 2
+        and num_buffers == 4
+    )
+    short_decode = short_decode or (fast and unit != 128 and not row_panel)
+    small_panel = (
+        iod_k == 5120
+        and iod_rows == 8
+        and iod_run in (2, 4, 8)
+        and num_buffers in (3, 4)
+        and short_decode
+        and tile_m == 32
+        and tile_n == 64
+        and tile_k in (512, 1024)
+        and m_warp == 2
+        and n_warp == 2
+    )
+    full_prefetch = (
+        short_decode and iod_k == 1536 and tile_k == 512 and num_buffers == 3
+    )
     WMMA_M = WMMA_N = 16
     WMMA_K = 128
     WAVE = 32
@@ -249,6 +286,8 @@ def launch_gemm_a8w8(
             f"limit is {lds_cap} bytes"
         )
     use_quadrant = (wmma_m_rep % 2 == 0) and (wmma_n_rep % 2 == 0) and (n_acc >= 8)
+    if row_panel:
+        use_quadrant = False
     scale_tag = "mx32" if mx32 else ("mx128" if mx128 else "ptpc")
     kernel_name = format_kernel_name(
         f"{'batched_' if batched else ''}gemm_a8w8_{scale_tag}"
@@ -279,7 +318,7 @@ def launch_gemm_a8w8(
         i32_ldc: fx.Int32,
         arg_scale_out_k: fx.Pointer,
     ):
-        if const_expr(short_decode):
+        if const_expr(short_decode or (iod_k == 1280 and fast >= 2) or row_panel):
             i32_k = fx.Int32(iod_k)
         if const_expr(k_tail):
             # The ragged last tile needs no separate extent: every view spans
@@ -295,7 +334,19 @@ def launch_gemm_a8w8(
         bid_x, bid_y, bid_z = fx.block_idx
         if const_expr(iod_width):
             bid_x, bid_y, bid_z = iod.remap(
-                bid_x, bid_y, bid_z, cluster_m, cluster_n, 1, tile_n, iod_width
+                bid_x,
+                bid_y,
+                bid_z,
+                cluster_m,
+                cluster_n,
+                1,
+                tile_n,
+                iod_width,
+                0,
+                (fast & 1) and unit == 128 and iod_stripe == 1024,
+                iod_stripe or 1024,
+                iod_rows,
+                iod_run,
             )
         kt_base = fx.Int64(bid_z) * fx.Int64(K_TILES) if split_k > 1 else None
         kt_base_i32 = fx.Int32(bid_z) * fx.Int32(K_TILES) if split_k > 1 else None
@@ -510,18 +561,33 @@ def launch_gemm_a8w8(
             _tcopy(W_A, atomA, blkA, pa, A_TILE, A_BOX_STRIDE, STAGE_A, ktb)
             if const_expr(iod_width):
                 col = fx.Int32(blk_n)
-                q = iod.pair_index(col, iod_k) + ktb * (tile_k // 256 * 8)
-                base = (
-                    (q << 15)
-                    + iod.half_offset(q, col >> 10, fx.Int64(phases))
-                    + (col % 64) * 256
+                step = 8 if unit == 256 else 2
+                q = iod.extra_q(col, iod_k, unit, iod_stripe) + ktb * (
+                    tile_k // unit * step
                 )
-                if const_expr(tile_k > 256):
-                    box, pitch = (tile_k // 256, tile_n * 256), iod.PITCH
-                elif const_expr(tile_n >= 128):
-                    box, pitch = (tile_n // 64, iod.GRAN), 32768
+                domain = col // (iod_stripe or 1024)
+                if const_expr(iod_rows and iod_k == 8192 and unit == 256):
+                    # 512 columns per domain: four pages per panel, with
+                    # the same q[2] bit across all 32 K steps.
+                    q0 = iod.extra_q(col, iod_k, unit, iod_stripe)
+                    bits = fx.Int32(phases) >> (q0 >> 6)
+                    bits = bits ^ (fx.Int32(0) - ((domain ^ (q0 >> 2)) & 1))
+                    k_panel = ktb * (tile_k // unit)
+                    half = ((bits >> (k_panel >> 3)) ^ (k_panel >> 2)) & 1
                 else:
-                    box, pitch = (2, tile_n * 128), tile_n * 128
+                    phase = fx.Int32(fx.Int64(phases) >> fx.Int64((q >> 6) & 63))
+                    if const_expr(iod_k == 6144):
+                        phase = (q >= 4096).select(
+                            fx.Int32(high) >> ((q >> 6) & 31), phase
+                        )
+                    half = (domain ^ phase ^ (q >> 2) ^ (q >> 5)) & 1
+                base = (q << 15) + (half << 14) + (col % (16384 // unit)) * unit
+                if const_expr(tile_k > unit):
+                    box, pitch = (tile_k // 256, tile_n * 256), iod.PITCH
+                elif const_expr(tile_n * unit >= 32768):
+                    box, pitch = (tile_n * unit // 16384, iod.GRAN), 32768
+                else:
+                    box, pitch = (2, tile_n * unit // 2), tile_n * unit // 2
                 view = _gv(gB_base, fx.Int64(base), box, (fx.Int64(pitch), 1))
                 atom, blk = _tdm1(view, box, box[1], b_mask)
                 _tcopy_2d(W_B, atom, blk, fx.add_offset(pa, STAGE_A), box, fx.Int32(0))
@@ -591,7 +657,7 @@ def launch_gemm_a8w8(
 
         def load_b(buf, wn, ks):
             nbl = wnb // 16 + wn
-            if const_expr(iod_width and tile_k > 256):
+            if const_expr(iod_width and tile_k > unit):
                 off = (ks // 2) * (tile_n * 256) + nbl * 4096 + (ks % 2) * 2048
                 return _load_frag16(
                     buf, fx.Int64(STAGE_A + off + kgrp * 256 + lane16 * 16), 512
@@ -768,6 +834,8 @@ def launch_gemm_a8w8(
         ROW_PREFETCH_EARLY = bmm_32x32 and wmma_m_rep == 1 and n_acc <= 2
         # Short K with two accumulators favors an explicit LDS wait.
         ROW_OVERLAP_LDS = ROW_PREFETCH_EARLY and (n_acc == 1 or K_WS >= 8)
+        if const_expr(small_panel):
+            ROW_OVERLAP_LDS = True
 
         def _kstep(buf, sbuf, ks, state, nxt_ks, prefetch_kt=None):
             wt, sb_k, sa_k = state
@@ -1041,7 +1109,7 @@ def launch_gemm_a8w8(
                     accs[idx] = accs[idx] * sb[wn] * sa[wm]
             return accs
 
-        if const_expr(ROW_SEED_PIPE or n_acc >= 24):
+        if const_expr(ROW_SEED_PIPE or n_acc >= 24 or small_panel):
             rocdl.disable_xdl_arb_stall()
         if const_expr(preload):
             preload_scales()
@@ -1060,6 +1128,20 @@ def launch_gemm_a8w8(
                 pbuf = _buf_ptr(j)
                 pipeline_fence(outstanding=2 - j, use_cluster=False)
                 compute_ktile(_bidx(pbuf), _scale_buf(pbuf, fx.Int32(j)), None)
+        elif const_expr(small_panel):
+            # Gather existing 256-K panels and fold ring indices at compile time.
+            steps = iod_k // tile_k
+            for j in range_constexpr(steps):
+                pbuf = _buf_ptr(j % num_buffers)
+                pipeline_fence(
+                    outstanding=min(num_buffers - 2, steps - 1 - j), use_cluster=False
+                )
+                refill = (
+                    j + num_buffers - 1
+                    if const_expr(j + num_buffers - 1 < steps)
+                    else None
+                )
+                compute_ktile(_bidx(pbuf), _scale_buf(pbuf, fx.Int32(j)), refill)
         elif const_expr(ROW_SEED_PIPE):
             pbuf0 = _buf_ptr(0)
             pipeline_fence(outstanding=(num_buffers - 2), use_cluster=False)

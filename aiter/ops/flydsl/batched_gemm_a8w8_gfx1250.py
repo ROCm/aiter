@@ -534,6 +534,16 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
     Without ``kernel_name``, a prefill-sized M runs the compute-bound kernel
     (``pick_bmm_mx32_compute_kernel_name``), fused quant included.
     """
+    from .iod_gemm import BLOCK_LAYOUTS, PlacedWeight
+
+    placed = WQ if isinstance(WQ, PlacedWeight) else None
+    if placed is not None:
+        n, k = placed.shape
+        if BLOCK_LAYOUTS.get((n, k)) != (placed.unit, placed.stripe):
+            raise ValueError("incompatible 32x32 IOD weight layout")
+        if not w_scale_32x32 or y_scale_out is not None:
+            raise ValueError("IOD BMM requires 32x32 block scales and unfused output")
+        WQ = placed.storage[: n * k].view(1, n, k).view(XQ.dtype)
     fused = y_scale_out is not None
     m, b, n, k, out_dtype = _check_bmm_operands(
         "mxfp8_32", XQ, WQ, Out, fused_fp8_out=fused
@@ -562,6 +572,11 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
     w_shape = (b, n // 32, k_blocks) if w_scale_32x32 else (b, n, k_blocks)
     _check_e8m0(w_scale, "w_scale", "FlyDSL gfx1250 bmm", w_shape)
 
+    if placed is not None and not kernel_name and out_dtype != "f16" and m:
+        from .iod_gemm import block_profile
+
+        kernel_name, placed = block_profile(m, placed)
+
     name = (
         kernel_name
         or pick_bmm_mx32_compute_kernel_name(b, m, n, k)
@@ -579,7 +594,7 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
 
             run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
                 XQ[:, 0],
-                WQ[0],
+                placed if placed is not None else WQ[0],
                 x_scale[:, 0].view(dtypes.fp8_e8m0),
                 w_scale[0].view(dtypes.fp8_e8m0),
                 Out[:, 0],
@@ -614,6 +629,34 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         return Out
 
     out_is_f16 = 1 if out_dtype == "f16" else 0
+    extra = ()
+    if placed is not None:
+        if (
+            b != 1
+            or k_tail
+            or not (
+                (placed.unit == 128 and tile_k == 128 and tile_n in (128, 256))
+                or (placed.unit == 256 and tile_k == 256 and tile_n in (64, 128, 256))
+                or (placed.unit == 256 and tile_k in (512, 1024) and tile_n in (32, 64))
+            )
+        ):
+            raise ValueError(f"incompatible IOD BMM tile: {name!r}")
+        if placed.stripe < tile_n or n < 2 * placed.stripe:
+            raise ValueError("IOD stripe must contain at least one tile per domain")
+        extra = (
+            n // tile_n,
+            placed.phases,
+            k,
+            placed.unit,
+            placed.high,
+            placed.fast,
+            placed.stripe,
+        )
+        if placed.order > 1:
+            rows = (m + cfg["tile_m"] - 1) // cfg["tile_m"]
+            if rows % placed.order:
+                raise ValueError("BMM IOD run must divide the number of M tiles")
+            extra += (rows, placed.order)
     bmm_spec = (
         cfg["tile_m"],
         tile_n,
@@ -671,7 +714,8 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         k_tail,
         _ptr_arg(y_scale_out) if fused else _ptr_arg(Out),  # arg_scale_out
         fused,  # fuse_quant_out
-        specialization_key=bmm_spec,
+        *extra,
+        specialization_key=bmm_spec + extra,
     )
     return Out
 
