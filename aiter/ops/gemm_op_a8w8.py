@@ -3173,9 +3173,9 @@ def _validate_mxfp8_tuned_config(
                 f"N%{n_align}==0 and K>={_MXFP8_128_MIN_K}"
             )
     if "_pf3" in config["kernelName"]:
-        knl_name = config["kernelName"]
         if (
             splitk < 1
+            or K > (1 << 24)
             or K % splitk != 0
             or M % (256 * cluster_y) != 0
             or N % 1024 != 0
@@ -3183,18 +3183,6 @@ def _validate_mxfp8_tuned_config(
             or (K // splitk) % 512 != 0
         ):
             raise ValueError("shape does not satisfy _pf3 alignment requirements")
-        if cluster_y == 2:
-            exp_k = 16384
-            for tag, kval in (
-                ("_k7168_ps_pf3", 7168),
-                ("_k3072_ps_pf3", 3072),
-                ("_k1536_ps_pf3", 1536),
-            ):
-                if tag in knl_name:
-                    exp_k = kval
-                    break
-            if K != exp_k:
-                raise ValueError(f"4x2 _pf3 kernel requires K=={exp_k}, got K={K}")
     _validate_mxfp8_splitk(M, N, K, splitk, kernel)
     return dict(config, splitK=splitk)
 

@@ -639,11 +639,7 @@ def test_gemm(
             and any(tag in knl for tag in ("_ps_tapE", "_ps_iodE", "_ps_pf3E"))
         ):
             stock_knl = (
-                knl.replace("58f8gemm_", "48f8gemm_")
-                .replace("52f8gemm_", "48f8gemm_")
-                .replace("_k7168_ps_pf3E", "_psE")
-                .replace("_k3072_ps_pf3E", "_psE")
-                .replace("_k1536_ps_pf3E", "_psE")
+                knl.replace("52f8gemm_", "48f8gemm_")
                 .replace("_ps_tapE", "_psE")
                 .replace("_ps_iodE", "_psE")
                 .replace("_ps_pf3E", "_psE")

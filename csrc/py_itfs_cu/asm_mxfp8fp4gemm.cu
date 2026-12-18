@@ -113,19 +113,10 @@ static bool splitk_is_valid(int M, int N, int K, const mxfp8fp4gemmConfig& cfg, 
     }
     if(is_pf3_knl)
     {
-        if(M <= 0 || N <= 0 || splitk < 1 || K % splitk != 0 ||
+        if(M <= 0 || N <= 0 || splitk < 1 || K > (1 << 24) || K % splitk != 0 ||
            M % (256 * cfg.cluster_y) != 0 || N % 1024 != 0 ||
            (K / splitk) < 1024 || (K / splitk) % 512 != 0)
             return false;
-        if(cfg.cluster_y == 2)
-        {
-            const int expected_k =
-                (cfg.knl_name.find("_k7168_ps_pf3") != std::string::npos) ? 7168 :
-                (cfg.knl_name.find("_k3072_ps_pf3") != std::string::npos) ? 3072 :
-                (cfg.knl_name.find("_k1536_ps_pf3") != std::string::npos) ? 1536 : 16384;
-            if(K != expected_k)
-                return false;
-        }
     }
     if(splitk == 1)
         return true;

@@ -210,7 +210,7 @@ def test_gpu_tap_kernels_end_to_end():
             1,
             2,
             "_ZN5aiter48f8gemm_bf16_mxfp8fp8_ABpreShuffle_256x256_4x2_psE",
-            "_ZN5aiter58f8gemm_bf16_mxfp8fp8_ABpreShuffle_256x256_4x2_k1536_ps_pf3E",
+            "_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_256x256_4x2_ps_pf3E",
             "_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_256x256_4x2_ps_iodE",
             "_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_256x256_4x2_ps_tapE",
         ),
@@ -439,6 +439,102 @@ def test_gpu_tap_kernels_end_to_end():
             assert empty_out.shape == (0, N)
             rot = [b4_tap, *(copy.deepcopy(b4_tap) for _ in range(8))]
             assert len({t.data_ptr() for t in rot}) == 9
+
+    # 3. Dynamic M/N/K/splitk coverage on 4x2 & 4x4 _pf3 (arbitrary K, multi-wave M)
+    knl_f8_4x2_s = "_ZN5aiter48f8gemm_bf16_mxfp8fp8_ABpreShuffle_256x256_4x2_psE"
+    knl_f8_4x2_pf = "_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_256x256_4x2_ps_pf3E"
+    for M, N, K, sk in [
+        (512, 4096, 4096, 1),
+        (1536, 4096, 2560, 1),
+        (1536, 16384, 2048, 1),
+        (512, 4096, 8192, 2),
+    ]:
+        a_sh = shuffle_mxfp8fp4_a(
+            torch.randint(0, 120, (M, K), dtype=torch.uint8, device=dev).view(
+                dtypes.fp8
+            )
+        )
+        b_sh = shuffle_mxfp8fp4_b(
+            torch.randint(0, 120, (N, K), dtype=torch.uint8, device=dev).view(
+                dtypes.fp8
+            )
+        )
+        sa_sh = shuffle_mxfp8fp4_scale(
+            torch.randint(124, 130, (M, K // 32), dtype=torch.uint8, device=dev).view(
+                dtypes.fp8_e8m0
+            )
+        )
+        sb_sh = shuffle_mxfp8fp4_scale(
+            torch.randint(124, 130, (N, K // 32), dtype=torch.uint8, device=dev).view(
+                dtypes.fp8_e8m0
+            )
+        )
+        y_ref = aiter.gemm_a8w8_mxfp8(
+            a_sh,
+            b_sh,
+            sa_sh,
+            sb_sh,
+            dtype=dtypes.bf16,
+            a_preshuffle=True,
+            kernelName=knl_f8_4x2_s,
+            splitk=sk,
+        )
+        y_got = aiter.gemm_a8w8_mxfp8(
+            a_sh,
+            b_sh,
+            sa_sh,
+            sb_sh,
+            dtype=dtypes.bf16,
+            a_preshuffle=True,
+            kernelName=knl_f8_4x2_pf,
+            splitk=sk,
+        )
+        assert torch.equal(y_ref.view(torch.uint16), y_got.view(torch.uint16))
+
+    knl_f4_4x2_pf = "_ZN5aiter49f4gemm_bf16_mxfp4_ABpreShuffle_256x256_4x2_ps_pf3E"
+    knl_f4_4x4_pf = "_ZN5aiter49f4gemm_bf16_mxfp4_ABpreShuffle_256x256_4x4_ps_pf3E"
+    for M, N, K, knl_f4_pf in [
+        (1536, 4096, 2304, knl_f4_4x2_pf),
+        (2560, 3072, 3072, knl_f4_4x2_pf),
+        (1024, 4096, 2560, knl_f4_4x2_pf),
+        (512, 40960, 2048, knl_f4_4x2_pf),
+        (1024, 2048, 2304, knl_f4_4x4_pf),
+    ]:
+        a4 = shuffle_weight_f4(
+            torch.randint(0, 256, (M, K // 2), dtype=torch.uint8, device=dev).view(
+                dtypes.fp4x2
+            )
+        )
+        b4 = shuffle_weight_f4(
+            torch.randint(0, 256, (N, K // 2), dtype=torch.uint8, device=dev).view(
+                dtypes.fp4x2
+            )
+        )
+        sa4 = shuffle_scale_f4(
+            torch.randint(124, 130, (M, K // 32), dtype=torch.uint8, device=dev).view(
+                dtypes.fp8_e8m0
+            ),
+            7,
+        )
+        sb4 = shuffle_scale_f4(
+            torch.randint(124, 130, (N, K // 32), dtype=torch.uint8, device=dev).view(
+                dtypes.fp8_e8m0
+            ),
+            7,
+        )
+        y4_ref = aiter.gemm_mxfp4_asm(
+            a4, b4, sa4, sb4, dtype=dtypes.bf16, a_preshuffle=True, kernelName=knl_f4_s
+        )
+        y4_got = aiter.gemm_mxfp4_asm(
+            a4,
+            b4,
+            sa4,
+            sb4,
+            dtype=dtypes.bf16,
+            a_preshuffle=True,
+            kernelName=knl_f4_pf,
+        )
+        assert torch.equal(y4_ref.view(torch.uint16), y4_got.view(torch.uint16))
 
 
 if __name__ == "__main__":
