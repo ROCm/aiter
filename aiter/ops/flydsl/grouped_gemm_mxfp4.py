@@ -473,6 +473,9 @@ def flydsl_grouped_gemm_a8w4_masked(
         and not m_align
         and not enable_ep_scatter
         and tp_gather is None
+        and m_expert_tile_map is None
+        and shared_fold is None
+        and (stage2_scatter is None or stage2_scatter.shared_experts is None)
     )
     layout_spec = (
         int(row_major_ascale),
@@ -598,6 +601,9 @@ def flydsl_grouped_gemm_a8w4_masked(
         shared_spec,
         *shared_args,
         fx.Int32(shared.x.shape[0] if shared is not None else 0),
+        # psum_one_trip rides a trailing constexpr only when on, so the default
+        # launch keeps its arguments and AOT key.
+        *((one_trip,) if one_trip else ()),
         specialization_key=(
             gemm_spec,
             route_spec,
@@ -607,7 +613,8 @@ def flydsl_grouped_gemm_a8w4_masked(
             layout_spec,
             moe_spec,
             shared_spec,
-        ),
+        )
+        + ((("psum_one_trip", one_trip),) if one_trip else ()),
     )
     return out
 

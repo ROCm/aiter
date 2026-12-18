@@ -273,6 +273,7 @@ def build_gemm_a8w4_tdm_task(
     tp_gather=0,
     tp_max_tokens=64,
     tp_align=16,
+    psum_one_trip=0,
 ):
     """Build the grouped contiguous-M a8w4 TDM GEMM tile body (``gemm_task``).
 
@@ -865,6 +866,16 @@ def build_gemm_a8w4_tdm_task(
         "_deferstorewait" if persistent_workers and defer_output_store_wait else ""
     )
     _direct_expert_map = f"_demap{expert_tile_m}" if direct_expert_map else ""
+    # psum_one_trip (AITER_MOE_PSUM_ONE_TRIP): the psum-scan expert lookup in
+    # one global round trip; only that lookup (no tile_meta, tp_gather, direct
+    # expert map or m_align) takes it.
+    psum_one_trip = int(
+        bool(psum_one_trip)
+        and tile_meta is None
+        and not tp_gather
+        and not direct_expert_map
+        and not m_align
+    )
     _malign += "_dcw" if (defer_c_wait and enable_ep_scatter) else ""
     _cpol = (
         f"_cp{a_cache_modifier}x{c_cache_modifier}x{scatter_cache_policy}"
@@ -890,6 +901,7 @@ def build_gemm_a8w4_tdm_task(
         f"{'_dew' if defer_ep_wait else ''}"
         f"{'_ipf' if INST_PREFETCH else ''}"
         f"{f'_tpg{tp_max_tokens}a{tp_align}' if tp_gather else ''}"
+        f"{'_1trip' if psum_one_trip else ''}"
     )
 
     # Compile the static path directly, preserving its launch ABI and the
@@ -1024,6 +1036,44 @@ def build_gemm_a8w4_tdm_task(
             # Set by the route below (psum is this launch's output).
             has_work = blk_m < 0
             expert = blk_m * 0 + n_experts
+        elif const_expr(psum_one_trip):
+            # One round trip: every lane loads its strided slice of the sorted
+            # psum (expert row ends) and the three values the plain path reads
+            # one after another come out of those registers: the valid-row bound
+            # (the largest end, psum[E-1]), the owning expert (the count of ends
+            # at or below blk_m) and that expert's end (the least end above
+            # blk_m, psum[expert]). Same values on every path: a padding tile
+            # counts all E ends (the sentinel expert E) and keeps psum[E-1].
+            # Names are this branch's own: the traced plain path below assigns
+            # its scan variables inside a dynamic if.
+            ot_hits = fx.Int32(0)
+            ot_least = fx.Int32(0x7FFFFFFF)
+            ot_most = fx.Int32(0)
+            for ot_i in range_constexpr(ceildiv(n_experts, WAVE)):
+                ot_idx = lane + ot_i * WAVE
+                if const_expr((ot_i + 1) * WAVE <= n_experts):
+                    ot_end = tile_map[ot_idx]
+                    ot_hit = ot_end <= blk_m
+                else:
+                    ot_ok = ot_idx < n_experts
+                    ot_end = tile_map[ot_ok.select(ot_idx, n_experts - 1)]
+                    ot_hit = ot_ok & (ot_end <= blk_m)
+                ot_hits = ot_hits + ot_hit.select(1, 0)
+                ot_least = (ot_hit | (ot_end >= ot_least)).select(ot_least, ot_end)
+                ot_most = (ot_end > ot_most).select(ot_end, ot_most)
+            for ot_sh in range_constexpr(int.bit_length(WAVE) - 1):
+                ot_lane = fx.Int32(1 << ot_sh)
+                ot_hits = ot_hits + ot_hits.shuffle_xor(ot_lane, fx.Int32(WAVE))
+                ot_o_least = ot_least.shuffle_xor(ot_lane, fx.Int32(WAVE))
+                ot_least = (ot_o_least < ot_least).select(ot_o_least, ot_least)
+                ot_o_most = ot_most.shuffle_xor(ot_lane, fx.Int32(WAVE))
+                ot_most = (ot_o_most > ot_most).select(ot_o_most, ot_most)
+            expert = fx.Int32(rocdl.readfirstlane(T.i32, ot_hits))
+            valid_rows = fx.Int32(rocdl.readfirstlane(T.i32, ot_most))
+            has_work = blk_m < valid_rows
+            expert_end = has_work.select(
+                fx.Int32(rocdl.readfirstlane(T.i32, ot_least)), valid_rows
+            )
         else:
             valid_rows = tile_map[n_experts - 1]
             has_work = blk_m < valid_rows
@@ -1113,6 +1163,8 @@ def build_gemm_a8w4_tdm_task(
         elif const_expr(tp_gather):
             mn_oob = blk_m * 0  # set by the route below
         elif const_expr(direct_expert_map and packed_expert_map):
+            mn_oob = expert_end - blk_m
+        elif const_expr(psum_one_trip):
             mn_oob = expert_end - blk_m
         else:
             mn_oob = (
@@ -3639,6 +3691,7 @@ def launch_gemm_a8w4_tdm(
     arg_shared_sa: fx.Pointer = _NULL_SHARED_PTR,
     arg_shared_sb: fx.Pointer = _NULL_SHARED_PTR,
     shared_rows: fx.Int32 = 0,
+    psum_one_trip: Constexpr[int] = 0,
 ):
     """Launch the grouped contiguous-M a8w4 MoE GEMM for gfx1250.
 
@@ -3735,6 +3788,7 @@ def launch_gemm_a8w4_tdm(
         defer_output_store_wait=defer_output_store_wait,
         ds_first_n=ds_first_n,
         mma_prio=mma_prio,
+        psum_one_trip=psum_one_trip,
     )
     defer_output_store_wait_on = persistent_workers and defer_output_store_wait
 
