@@ -11,6 +11,7 @@ from torch import Tensor
 
 from aiter import dtypes
 from aiter.jit.core import compile_ops
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.triton._triton_kernels.quant.sage_attention_quant import (
     mha_v4_per_tensor_amax_kernel,
     mha_v4_per_tensor_quant_kernel,
@@ -306,6 +307,19 @@ _K_SMOOTH_CHUNK_PASSES = 16
 _K_SMOOTH_PASS_ELEMENTS = 2048
 
 
+def _k_smooth_mean_chunks(sequence: int, sample_rows: int, head_dim: int) -> int:
+    """How many chunks k_smooth_mean sums the sample of one (batch, head) in."""
+    chunk_rows = _K_SMOOTH_CHUNK_PASSES * _K_SMOOTH_PASS_ELEMENTS // head_dim
+    return -(-min(sequence, sample_rows) // chunk_rows)
+
+
+def _k_smooth_mean_partial(k: Tensor, sample_rows: int) -> Tensor:
+    """The chunk workspace of k_smooth_mean for BSHD `k`."""
+    batch, sequence, heads, head_dim = k.shape
+    chunks = _k_smooth_mean_chunks(sequence, sample_rows, head_dim)
+    return k.new_empty((batch * heads, chunks, head_dim + 1), dtype=torch.float32)
+
+
 @compile_ops("module_mha_v4_quant", develop=True)
 def _k_smooth_mean_hip(
     out: Tensor,
@@ -343,9 +357,7 @@ def k_smooth_mean(k: Tensor, sample_rows: int, min_common: float) -> Tensor:
     mean = k.new_empty((batch, heads, head_dim), dtype=torch.float32)
     if sequence == 0 or batch * heads == 0:
         return mean.zero_()
-    chunk_rows = _K_SMOOTH_CHUNK_PASSES * _K_SMOOTH_PASS_ELEMENTS // head_dim
-    chunks = -(-min(sequence, sample_rows) // chunk_rows)
-    partial = k.new_empty((batch * heads, chunks, head_dim + 1), dtype=torch.float32)
+    partial = _k_smooth_mean_partial(k, sample_rows)
     # The develop bridge passes the current device's stream; make that K's device.
     with torch.cuda.device(k.device):
         _k_smooth_mean_hip(mean, partial, k, sample_rows, min_common)
@@ -394,12 +406,28 @@ def block_scale_storage(
     logical sequence. Keep those reads inside mapped, zeroed memory without
     changing the tensor's logical shape or strides.
     """
+    storage, elements = _block_scale_buffer(
+        input, batch, sequence, heads, blocks, tile_rows, lookahead_rows, extra
+    )
+    storage[elements:].zero_()
+    return storage[:elements].view(batch, sequence, heads, blocks)
+
+
+def _block_scale_buffer(
+    input: Tensor,
+    batch: int,
+    sequence: int,
+    heads: int,
+    blocks: int,
+    tile_rows: int,
+    lookahead_rows: int = 0,
+    extra: int = 0,
+) -> tuple[Tensor, int]:
+    """block_scale_storage's uninitialised buffer and its count of logical scale bytes."""
     elements = batch * sequence * heads * blocks
     padded = -(-sequence // tile_rows) * tile_rows + lookahead_rows
     slack = (padded - sequence) * heads * blocks + extra
-    storage = input.new_empty((elements + slack,), dtype=torch.uint8)
-    storage[elements:].zero_()
-    return storage[:elements].view(batch, sequence, heads, blocks)
+    return input.new_empty((elements + slack,), dtype=torch.uint8), elements
 
 
 def query_block_scale(
@@ -456,6 +484,163 @@ def _quantize_mxfp8_k_fake(
     input: Tensor, mean: Optional[Tensor] = None  # noqa: UP045
 ) -> tuple[Tensor, Tensor]:
     return input.new_empty(input.shape, dtype=dtypes.fp8), _plain_block_scale(input)
+
+
+@compile_ops("module_mha_v4_quant", develop=True)
+def _mxfp8_quant_chain_hip(
+    q_out: Tensor,
+    q_scale: Tensor,
+    k_out: Tensor,
+    k_scale: Tensor,
+    v_out: Tensor,
+    v_scale: Tensor,
+    k_mean: Tensor,
+    k_partial: Tensor,
+    v_partial: Tensor,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    multiplier: float,
+    sample_rows: int,
+    min_common: float,
+    dtype_max: float,
+) -> None:
+    """Write MHA v4's MXFP8 hd128 operands and K mean in three launches."""
+
+
+# The chain's launches: blocks of 256 threads, and Q and K rotated 32 rows per block
+# (kChainThreads and kChainRotRows in mha_v4_quant.cu).
+_MXFP8_CHAIN_THREADS = 256
+_MXFP8_CHAIN_ROTATE_ROWS = 32
+
+
+def _mxfp8_quant_chain_grid_fits(bh: int, sequence: int, sample_rows: int) -> bool:
+    """Whether each of the chain's three launches stays within HSA's 32-bit count of work-items.
+
+    The chain outgrows it at sizes where every stock launch still fits: from 16.3 million rows
+    at sequence 1, where the gate launch adds a block per (batch, head) to Q's rotate blocks, to
+    358 million at long sequences, where the kv launch is V's blocks plus K's rotate blocks.
+    So it also keeps the rows below the launcher's limit of 2^31.
+    """
+    rows = bh * sequence
+    chunks = _k_smooth_mean_chunks(sequence, sample_rows, 128)
+    v_blocks = -(-rows * 128 // MHA_V4_PER_TENSOR_BLOCK_SIZE)
+    rotate_blocks = -(-rows // _MXFP8_CHAIN_ROTATE_ROWS)
+    blocks = max(
+        bh * chunks + v_blocks, bh + 1 + rotate_blocks, v_blocks + rotate_blocks
+    )
+    return blocks * _MXFP8_CHAIN_THREADS < 2**32
+
+
+def mxfp8_quant_chain_applies(
+    q: Tensor, k: Tensor, v: Tensor, sample_rows: int
+) -> bool:
+    """Whether quantize_mxfp8_qkv takes these operands: contiguous BSHD hd128 Q, K and V of one
+    shape, 16-bit dtype and GPU, on gfx950, at a size whose launches fit the grid."""
+    return (
+        q.dim() == 4
+        and q.shape[-1] == 128
+        and q.shape == k.shape == v.shape
+        and q.numel() > 0
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and q.dtype == k.dtype == v.dtype
+        and q.is_cuda
+        and q.device == k.device == v.device
+        and q.is_contiguous()
+        and k.is_contiguous()
+        and v.is_contiguous()
+        and sample_rows > 0
+        # The launcher's arch check aborts the process rather than raising.
+        and get_gfx_runtime() == "gfx950"
+        and _mxfp8_quant_chain_grid_fits(
+            q.shape[0] * q.shape[2], q.shape[1], sample_rows
+        )
+    )
+
+
+@torch.library.custom_op("aiter::mha_v4_quantize_mxfp8_qkv", mutates_args=())
+def quantize_mxfp8_qkv(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    multiplier: float,
+    sample_rows: int,
+    min_common: float,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """MXFP8 hd128 operands for MHA v4 in three launches: what k_smooth_mean(k), quantize_fp8(v),
+    quantize_mxfp8_q(q) and quantize_mxfp8_k(k, mean) return in seven or eight.
+
+    Returns (q, q_scale, k, k_scale, v, v_scale, k_mean), bit for bit those calls' results for
+    finite inputs whose largest |v| is above about 5.4e-33. Below that, quantize_fp8's Triton
+    kernels keep subnormal V values and scales, which these kernels flush, so bytes can differ.
+    Raises ValueError for what mxfp8_quant_chain_applies refuses.
+    """
+    if not mxfp8_quant_chain_applies(q, k, v, sample_rows):
+        raise ValueError(
+            "quantize_mxfp8_qkv takes contiguous hd128 BSHD bf16 or fp16 Q, K and V of one "
+            "shape on one gfx950 GPU, at a size whose launches fit the grid"
+        )
+    if v.data_ptr() % 16:
+        # The fused V blocks load 16 bytes at a time; an unaligned view takes the stock calls.
+        k_mean = k_smooth_mean(k, sample_rows, min_common)
+        v_out, v_scale = quantize_fp8(v)
+        q_out, q_scale = quantize_mxfp8_q(q, multiplier)
+        k_out, k_scale = quantize_mxfp8_k(k, k_mean)
+        return q_out, q_scale, k_out, k_scale, v_out, v_scale, k_mean
+    batch, sequence, heads, head_dim = q.shape
+    blocks = head_dim // 32
+    q_storage, elements = _block_scale_buffer(
+        q, batch, sequence, heads, blocks, MHA_V4_QUERY_TILE_ROWS
+    )
+    q_out = q.new_empty(q.shape, dtype=dtypes.fp8)
+    k_out = k.new_empty(k.shape, dtype=dtypes.fp8)
+    v_out = v.new_empty(v.shape, dtype=dtypes.fp8)
+    k_scale = _plain_block_scale(k)
+    v_scale = v.new_empty((1,), dtype=torch.float32)
+    k_mean = k.new_empty((batch, heads, head_dim), dtype=torch.float32)
+    v_partial = v.new_empty(
+        (triton.cdiv(v.numel(), MHA_V4_PER_TENSOR_BLOCK_SIZE),), dtype=torch.float32
+    )
+    # The develop bridge passes the current device's stream; make that the operands' device.
+    with torch.cuda.device(q.device):
+        _mxfp8_quant_chain_hip(
+            q_out,
+            q_storage,
+            k_out,
+            k_scale,
+            v_out,
+            v_scale,
+            k_mean,
+            _k_smooth_mean_partial(k, sample_rows),
+            v_partial,
+            q,
+            k,
+            v,
+            multiplier,
+            sample_rows,
+            min_common,
+            torch.finfo(dtypes.fp8).max,
+        )
+    q_scale = q_storage[:elements].view(batch, sequence, heads, blocks)
+    return q_out, q_scale, k_out, k_scale, v_out, v_scale, k_mean
+
+
+@quantize_mxfp8_qkv.register_fake
+def _quantize_mxfp8_qkv_fake(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    multiplier: float,
+    sample_rows: int,
+    min_common: float,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    del multiplier, sample_rows, min_common
+    return (
+        *_quantize_mxfp8_q_fake(q, 1.0),
+        *_quantize_mxfp8_k_fake(k),
+        *_quantize_fp8_fake(v),
+        _k_smooth_mean_fake(k, 1, 0.0),
+    )
 
 
 @torch.library.custom_op("aiter::mha_v4_quantize_mxfp4", mutates_args=())

@@ -20,6 +20,7 @@ import torch._dynamo.testing
 
 import aiter
 import aiter.ops.mha_v4 as mha_v4_module
+import aiter.ops.mha_v4_quant as mha_v4_quant_module
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.mha_v4 import (
@@ -54,12 +55,14 @@ from aiter.ops.mha_v4_quant import (
     MHA_V4_MXFP8_HD256_K_DATA_BYTES,
     MHA_V4_MXFP8_HD256_K_TILE_BYTES,
     MHA_V4_QUERY_TILE_ROWS,
+    _mxfp8_quant_chain_grid_fits,
     k_smooth_mean,
     mha_v4_q_multiplier,
     mxfp4_k_view,
     mxfp4_v_view,
     mxfp6_k_view,
     mxfp8_k_view_hd256,
+    mxfp8_quant_chain_applies,
     quantize_fp8,
     quantize_fp8_rotated,
     quantize_int8,
@@ -70,6 +73,7 @@ from aiter.ops.mha_v4_quant import (
     quantize_mxfp8_k,
     quantize_mxfp8_k_hd256,
     quantize_mxfp8_q,
+    quantize_mxfp8_qkv,
     quantize_v_fp8,
     quantize_v_mxfp4_fp6_p,
     quantize_v_mxfp6,
@@ -1082,6 +1086,231 @@ def test_mha_v4_per_tensor_quantization_handles_zero(quantize):
 
     assert torch.count_nonzero(actual) == 0
     assert torch.equal(scale, torch.ones_like(scale))
+
+
+def _stock_mxfp8_operands(q, k, v, multiplier):
+    """mha_v4's MXFP8 hd128 quantize calls without the fused chain, in its order."""
+    k_mean = k_smooth_mean(k, _K_SMOOTH_SAMPLE_ROWS, _K_SMOOTH_MIN_COMMON)
+    v_quantized, v_scale = quantize_fp8(v)
+    q_quantized, q_scale = quantize_mxfp8_q(q, multiplier)
+    k_quantized, k_scale = quantize_mxfp8_k(k, k_mean)
+    return q_quantized, q_scale, k_quantized, k_scale, v_quantized, v_scale, k_mean
+
+
+def _storage_bytes(tensor):
+    """Every byte of a tensor's storage: for the Q scales, the zeroed gather slack too."""
+    return torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(
+        tensor.untyped_storage()
+    )
+
+
+def _mxfp8_chain_inputs(case, batch, sequence, heads, dtype):
+    shape = (batch, sequence, heads, 128)
+    q = torch.randn(shape, device="cuda", dtype=dtype)
+    k = torch.randn(shape, device="cuda", dtype=dtype)
+    v = torch.randn(shape, device="cuda", dtype=dtype)
+    if case == "outliers":
+        q[..., 7] *= 4
+        k[..., 3] *= 4
+        v[..., 11] *= 20
+        # V also holds +0 and -0 among its normal values.
+        v.view(-1)[::7] = 0.0
+        v.view(-1)[::11] = -0.0
+    elif case in ("shared", "near_gate"):
+        # A per-(head, channel) offset shared by every key opens the K-mean gate; at noise
+        # 0.62 the sample sits near its 0.85 threshold, on either side per head.
+        noise = 0.3 if case == "shared" else 0.62
+        offset = torch.randn((1, 1, heads, 128), device="cuda", dtype=torch.float32)
+        k = (k.float() * noise + offset).to(dtype)
+    elif case == "zero_k":
+        k.zero_()
+    elif case == "tiny_k":
+        # Keys of order 1e-6: on fp16 some rotated values underflow to -0, which main's fp16
+        # kernel writes as +0 codes.
+        k = (k.float() * 1e-6).to(dtype)
+    elif case == "zero_v":
+        v.zero_()
+    elif case == "v_midpoints":
+        # Every normal value of the dtype up to 448 * 7/256, each with both signs, largest first,
+        # so the V scale is 7/256 at every shape. Some products land next to fp8 rounding
+        # midpoints, where the hardware reciprocal of 7/256 rounds otherwise than IEEE 1 / scale.
+        ends = torch.tensor([448 * 7 / 256, torch.finfo(dtype).tiny], dtype=dtype)
+        top, tiny = ends.view(torch.int16).tolist()
+        magnitudes = torch.arange(top, tiny - 1, -1, dtype=torch.int16).view(dtype)
+        values = torch.stack([magnitudes, -magnitudes], dim=1).flatten()
+        tiles = -(-v.numel() // values.numel())
+        v = values.repeat(tiles)[: v.numel()].reshape(shape).to("cuda")
+    elif case in ("misaligned_k", "misaligned_v"):
+        # A contiguous view 4 bytes into its buffer: K takes the moments kernel's scalar loads,
+        # V the stock calls, inside the same op.
+        source = k if case == "misaligned_k" else v
+        buffer = torch.empty(source.numel() + 2, device="cuda", dtype=dtype)
+        view = buffer[2:].view(shape)
+        view.copy_(source)
+        if case == "misaligned_k":
+            k = view
+        else:
+            v = view
+    return q, k, v
+
+
+_MXFP8_CHAIN_CASES = (
+    "gauss",
+    "outliers",
+    "shared",
+    "near_gate",
+    "zero_k",
+    "tiny_k",
+    "zero_v",
+    "v_midpoints",
+    "misaligned_k",
+    "misaligned_v",
+)
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 MXFP8 quantization")
+@parametrize("case", _MXFP8_CHAIN_CASES)
+@parametrize(
+    "batch,sequence,heads,dtype",
+    [
+        # Two attention shapes of FLUX.3 [klein] at 2048x2048 in xDiT under Ulysses 4: each rank
+        # holds 6 of its 24 heads, and the SDMA all-to-all runs them in 2 groups of 3.
+        (1, 16464, 3, torch.bfloat16),
+        (1, 16384, 3, torch.bfloat16),
+        # Q-scale slack of 0, 1020 and 4 bytes per head at 256, 257 and 255 rows; every K row
+        # in the sample (S <= 4095) or one in 2 (S = 4096..6143); and one to 8 chunks.
+        (1, 255, 2, torch.bfloat16),
+        (1, 256, 2, torch.bfloat16),
+        (1, 257, 2, torch.bfloat16),
+        (1, 4095, 1, torch.bfloat16),
+        (1, 4096, 1, torch.bfloat16),
+        (2, 1000, 24, torch.bfloat16),
+        (1, 333, 1, torch.bfloat16),
+        (3, 700, 5, torch.bfloat16),
+        (1, 1, 1, torch.bfloat16),
+        (1, 15, 1, torch.bfloat16),
+        (1, 16464, 3, torch.float16),
+        (3, 700, 5, torch.float16),
+    ],
+)
+def test_mha_v4_mxfp8_quant_chain_matches_stock(case, batch, sequence, heads, dtype):
+    """The fused chain writes every byte the stock calls write, the Q-scale slack included."""
+    torch.manual_seed(batch * 1009 + sequence * 31 + heads)
+    q, k, v = _mxfp8_chain_inputs(case, batch, sequence, heads, dtype)
+    multiplier = mha_v4_q_multiplier(128**-0.5)
+    assert mxfp8_quant_chain_applies(q, k, v, _K_SMOOTH_SAMPLE_ROWS)
+
+    expected = _stock_mxfp8_operands(q, k, v, multiplier)
+    actual = quantize_mxfp8_qkv(
+        q, k, v, multiplier, _K_SMOOTH_SAMPLE_ROWS, _K_SMOOTH_MIN_COMMON
+    )
+
+    names = ("q", "q_scale", "k", "k_scale", "v", "v_scale", "k_mean")
+    for name, want, got in zip(names, expected, actual):
+        assert got.shape == want.shape and got.dtype == want.dtype, name
+        assert torch.equal(got.view(torch.uint8), want.view(torch.uint8)), name
+    assert torch.equal(
+        _storage_bytes(actual[1]), _storage_bytes(expected[1])
+    ), "Q slack"
+    if case in ("shared", "gauss") and sequence > 1:
+        # The gate opens on the shared offset and stays shut on noise; a one-row sample is its
+        # own mean, which opens the gate on any K.
+        assert bool(actual[6].any()) == (case == "shared")
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 MXFP8 validation")
+@parametrize("head_dim,fused", [(128, True), (256, False)])
+def test_mha_v4_mxfp8_takes_the_quant_chain(head_dim, fused):
+    """mha_v4's MXFP8 hd128 call runs the fused chain, hd256 the stock calls; both give the
+    output and LSE they give without it."""
+    torch.manual_seed(37)
+    q = torch.randn((1, 512, 4, head_dim), device="cuda", dtype=torch.bfloat16)
+    k = (torch.randn_like(q).float() * 0.3 + 1.0).to(torch.bfloat16)
+    v = torch.randn_like(q)
+    formats, modes = _mx_recipe_args("mxfp8")
+
+    def run():
+        return mha_v4(q, k, v, *formats, return_lse=True, **modes)
+
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CUDA]
+    ) as profile:
+        out, lse = run()
+        torch.cuda.synchronize()
+    launched = any(
+        "mxfp8_quant_chain_kv_kernel" in event.name for event in profile.events()
+    )
+    assert launched == fused
+
+    with patched_attr(mha_v4_module, "mxfp8_quant_chain_applies", lambda *_: False):
+        stock_out, stock_lse = run()
+    assert torch.equal(out, stock_out)
+    assert torch.equal(lse, stock_lse)
+
+
+# One case per condition of mxfp8_quant_chain_applies: each input fails that condition alone.
+_MXFP8_CHAIN_REFUSED = (
+    "not_4d",
+    "head_dim_64",
+    "shapes_differ",
+    "zero_rows",
+    "fp32",
+    "mixed_dtype",
+    "cpu",
+    "k_on_cpu",
+    "strided_q",
+    "strided_k",
+    "strided_v",
+    "no_sample",
+    "gfx942",
+    "grid",
+)
+
+
+@parametrize("case", _MXFP8_CHAIN_REFUSED)
+def test_mha_v4_mxfp8_quant_chain_refuses_with_value_error(case):
+    """quantize_mxfp8_qkv raises ValueError for what mxfp8_quant_chain_applies refuses, where its
+    launcher's checks would abort the process. Off gfx950 (a stub of the live arch here) and past
+    the grid bound (a stub of the bound) it refuses operands it otherwise takes."""
+    shape = {
+        "not_4d": (64, 2, 128),
+        "head_dim_64": (1, 64, 2, 64),
+        "zero_rows": (1, 0, 2, 128),
+    }.get(case, (1, 64, 2, 128))
+    dtype = torch.float32 if case == "fp32" else torch.bfloat16
+    device = "cpu" if case == "cpu" else "cuda"
+    q, k, v = (torch.randn(shape, device=device, dtype=dtype) for _ in range(3))
+    if case == "shapes_differ":
+        k = torch.randn((1, 32, 2, 128), device=device, dtype=dtype)
+    elif case == "mixed_dtype":
+        k = k.half()
+    elif case == "k_on_cpu":
+        k = k.cpu()
+    elif case.startswith("strided_"):
+        operands = {"strided_q": q, "strided_k": k, "strided_v": v}
+        strided = operands[case].transpose(1, 2).contiguous().transpose(1, 2)
+        q, k, v = (strided if role == case else t for role, t in operands.items())
+    sample_rows = 0 if case == "no_sample" else _K_SMOOTH_SAMPLE_ROWS
+    name, value = {
+        "gfx942": ("get_gfx_runtime", lambda: "gfx942"),
+        "grid": ("_mxfp8_quant_chain_grid_fits", lambda *_: False),
+    }.get(case, ("get_gfx_runtime", mha_v4_quant_module.get_gfx_runtime))
+    with patched_attr(mha_v4_quant_module, name, value):
+        assert not mxfp8_quant_chain_applies(q, k, v, sample_rows)
+        with expect_raises(ValueError, match="quantize_mxfp8_qkv takes"):
+            quantize_mxfp8_qkv(q, k, v, 1.0, sample_rows, _K_SMOOTH_MIN_COMMON)
+
+
+@parametrize(
+    "sequence,first_too_large",
+    [(1, 16_268_814), (4, 14_913_080), (16, 11_184_810), (4096, 87_382)],
+)
+def test_mha_v4_mxfp8_quant_chain_grid_bound(sequence, first_too_large):
+    """Past a size, a chain launch outgrows HSA's 32-bit work-item count (the gate launch at
+    short sequences, the kv launch at long ones); the predicate refuses that size."""
+    rows = _K_SMOOTH_SAMPLE_ROWS
+    assert _mxfp8_quant_chain_grid_fits(first_too_large - 1, sequence, rows)
+    assert not _mxfp8_quant_chain_grid_fits(first_too_large, sequence, rows)
 
 
 def test_mha_v4_raw_buffer_sizes_are_stable():
@@ -3569,12 +3798,15 @@ def test_mha_v4_raw_mxfp8_compile_parity():
         k_scale_mode=scale_modes[1],
         v_scale_mode=scale_modes[2],
     )
+    churn = torch.empty((16 * 1024 * 1024,), device="cuda", dtype=torch.uint8)
+    consumed = compiled.contiguous()
     torch.cuda.synchronize()
 
     assert eager.data_ptr() == eager_out.data_ptr()
     assert compiled.data_ptr() == compiled_out.data_ptr()
     assert torch.equal(eager, compiled)
-    assert torch.isfinite(compiled).all()
+    assert torch.isfinite(consumed).all()
+    assert churn.numel() == 16 * 1024 * 1024
 
 
 @skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX validation")
@@ -3861,6 +4093,48 @@ def benchmark_mha_v4(
     return ret
 
 
+@benchmark()
+def benchmark_mxfp8_quant_chain(batch, sequence, heads, dtype):
+    """MHA v4's MXFP8 hd128 operands from the stock calls and from the fused chain.
+
+    Both write the same bytes; `err` is the largest fraction of any output's bytes that differ
+    from the stock calls'. A quantizer does next to no arithmetic per byte, so only TB/s is given.
+    """
+    torch.manual_seed(batch + sequence + heads)
+    shape = (batch, sequence, heads, 128)
+    q = torch.randn(shape, device="cuda", dtype=dtype)
+    k = torch.randn(shape, device="cuda", dtype=dtype)
+    v = torch.randn(shape, device="cuda", dtype=dtype)
+    multiplier = mha_v4_q_multiplier(128**-0.5)
+    candidates = {
+        "stock": lambda: _stock_mxfp8_operands(q, k, v, multiplier),
+        "chain": lambda: quantize_mxfp8_qkv(
+            q, k, v, multiplier, _K_SMOOTH_SAMPLE_ROWS, _K_SMOOTH_MIN_COMMON
+        ),
+    }
+    expected = _stock_mxfp8_operands(q, k, v, multiplier)
+    # Q, K and V read once, V twice (max, then codes), FP8 codes and E8M0 scales written.
+    elements = q.numel()
+    nbytes = 4 * elements * q.element_size() + 3 * elements + 2 * elements // 32
+    ret = {"gfx": get_gfx()}
+    for name, candidate in candidates.items():
+        outputs, us = run_perftest(candidate)
+        err = max(
+            checkAllclose(
+                want.view(torch.uint8).to(dtypes.fp32),
+                got.view(torch.uint8).to(dtypes.fp32),
+                rtol=0,
+                atol=0,
+                msg=f"{name}: MXFP8 quantize chain",
+            )
+            for want, got in zip(expected, outputs)
+        )
+        ret[f"{name} us"] = us
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = err
+    return ret
+
+
 def main():
     if get_gfx() != "gfx950":
         aiter.logger.warning(
@@ -3941,6 +4215,21 @@ def main():
             "MHA v4 dense summary (markdown):\n%s",
             frame.to_markdown(index=False),
         )
+
+    chain_rows = [
+        benchmark_mxfp8_quant_chain(batch, sequence, heads, dtype)
+        for batch, sequence, heads, dtype in itertools.product(
+            args.batch, args.sequence_k, args.heads, args.dtype
+        )
+        if 128 in args.head_dim
+    ]
+    if chain_rows:
+        aiter.logger.info(
+            "MHA v4 MXFP8 quantize chain summary (markdown):\n%s",
+            pd.DataFrame(chain_rows).to_markdown(index=False),
+        )
+        if any(row["chain err"] for row in chain_rows):
+            raise RuntimeError("the MXFP8 quantize chain differs from the stock calls")
 
     # Raised after the table so every recipe is reported, not just the first bad one.
     failed = sorted(
