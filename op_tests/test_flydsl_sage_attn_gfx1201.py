@@ -18,16 +18,17 @@ from aiter.ops.triton.attention.fav3_sage import (
     get_sage_fwd_configs,
 )
 from aiter.ops.triton.quant.sage_attention_quant_wrappers import sage_quant
+from aiter.test_common import benchmark, checkAllclose, run_perftest
 
-if get_gfx_runtime() != "gfx1201":
-    pytest.skip(
-        "the FlyDSL Sage attention kernel is gfx1201 only", allow_module_level=True
+# CI executes this file directly on other architectures as well.
+_SUPPORTED = get_gfx_runtime() == "gfx1201"
+pytestmark = pytest.mark.skipif(not _SUPPORTED, reason="requires gfx1201")
+if _SUPPORTED:
+    from aiter.ops.flydsl.sage_attn_gfx1201 import (
+        _check_buffer_size,
+        flydsl_sage_attn_gfx1201,
+        sage_v_transposed,
     )
-
-from aiter.ops.flydsl.sage_attn_gfx1201 import (
-    flydsl_sage_attn_gfx1201,
-    sage_v_transposed,
-)
 
 FP8 = aiter.dtypes.fp8
 BLOCK_M, BLOCK_N = 256, 32
@@ -89,22 +90,39 @@ def _triton_kernel(q8, k8, v8, qs, ks, vs, causal, layout, return_lse=False):
     return (out, lse) if return_lse else out
 
 
-def _reference_lse(q8, qs, k8, ks, causal, layout):
-    """Exact log-sum-exp (natural log) of the dequantized scores the kernels see:
-    Q carries softmax_scale * log2 e, so the scores are in log2 units."""
+def _dequantized_reference(q8, qs, k8, ks, v8, vs, causal, layout, block_m, block_n):
+    """FP32 reference from the same quantized inputs, in bounded query chunks."""
     if layout == "bshd":
-        q8, k8 = q8.transpose(1, 2), k8.transpose(1, 2)
+        q8, k8, v8 = (x.transpose(1, 2) for x in (q8, k8, v8))
     group = q8.shape[1] // k8.shape[1]
+    q = q8.float() * qs.repeat_interleave(block_m, dim=-1)[..., : q8.shape[2], None]
+    k = k8.float() * ks.repeat_interleave(block_n, dim=-1)[..., : k8.shape[2], None]
+    v = v8.float() * vs.unsqueeze(2)
     if group > 1:
-        k8 = k8.repeat_interleave(group, dim=1)
-        ks = ks.repeat_interleave(group, dim=1)
-    q = q8.float() * qs.repeat_interleave(BLOCK_M, dim=-1)[..., : q8.shape[2], None]
-    k = k8.float() * ks.repeat_interleave(BLOCK_N, dim=-1)[..., : k8.shape[2], None]
-    scores = (q @ k.transpose(-1, -2)) * math.log(2.0)
-    if causal:
-        mask = torch.ones(scores.shape[-2:], dtype=torch.bool, device=q.device).tril()
-        scores = scores.masked_fill(~mask, float("-inf"))
-    return torch.logsumexp(scores, dim=-1)
+        k = k.repeat_interleave(group, dim=1)
+        v = v.repeat_interleave(group, dim=1)
+    out, lse = [], []
+    for start in range(0, q.size(2), 512):
+        chunk = q[:, :, start : start + 512]
+        scores = (chunk @ k.transpose(-1, -2)) * math.log(2.0)
+        if causal:
+            mask = torch.ones(
+                scores.shape[-2:], dtype=torch.bool, device=q.device
+            ).triu(start + 1)
+            scores.masked_fill_(mask, float("-inf"))
+        out.append(scores.softmax(dim=-1) @ v)
+        lse.append(torch.logsumexp(scores, dim=-1))
+    out = torch.cat(out, dim=2)
+    return (out.transpose(1, 2) if layout == "bshd" else out), torch.cat(lse, dim=-1)
+
+
+def _check_rows(out, ref):
+    # FP8 rounding of the probabilities affects the value sum and normalization.
+    # Test the worst row across all heads, including short tails and GQA groups.
+    error = torch.linalg.vector_norm(out.float() - ref, dim=-1)
+    scale = torch.linalg.vector_norm(ref, dim=-1).clamp_min(1e-6)
+    worst = (error / scale).max().item()
+    assert worst < 0.06, f"max per-row relative L2 error: {worst}"
 
 
 CASES = [
@@ -143,31 +161,52 @@ CASES = [
 @pytest.mark.parametrize(
     "batch, seq_q, seq_k, heads, kv_heads, head_dim, causal, layout, out_dtype", CASES
 )
+@pytest.mark.parametrize("block_n", [32, 64])
+@pytest.mark.parametrize("v_transposed", [False, True])
 def test_matches_triton_kernel_and_reference(
-    batch, seq_q, seq_k, heads, kv_heads, head_dim, causal, layout, out_dtype
+    batch,
+    seq_q,
+    seq_k,
+    heads,
+    kv_heads,
+    head_dim,
+    causal,
+    layout,
+    out_dtype,
+    block_n,
+    v_transposed,
 ):
     q, k, v = _inputs(batch, seq_q, seq_k, heads, kv_heads, head_dim, layout)
-    ref = _reference(q, k, v, causal, layout)
     q8, qs, k8, ks, v8, vs = sage_quant(
-        q, k, v, FP8, torch.finfo(FP8).max, BLKQ=BLOCK_M, BLKK=BLOCK_N, layout=layout
+        q, k, v, FP8, torch.finfo(FP8).max, BLKQ=BLOCK_M, BLKK=block_n, layout=layout
     )
+    ref_q, _ = _dequantized_reference(
+        q8, qs, k8, ks, v8, vs, causal, layout, BLOCK_M, block_n
+    )
+    value = sage_v_transposed(v8, block_n, layout) if v_transposed else v8
+    buffer = torch.full_like(q, float("nan"), dtype=out_dtype)
+    # Leave both tile arguments unset for the wrapper's default 256x64.
+    tiles = {} if block_n == 64 else {"block_n": block_n}
     out = flydsl_sage_attn_gfx1201(
         q8,
         qs,
         k8,
         ks,
-        sage_v_transposed(v8, BLOCK_N, layout),
+        value,
         vs,
         causal=causal,
-        block_m=BLOCK_M,
-        block_n=BLOCK_N,
-        v_transposed=True,
+        v_transposed=v_transposed,
         layout=layout,
         out_dtype=out_dtype,
+        out=buffer,
+        **tiles,
     )
-    torch.cuda.synchronize()
-    assert out.dtype == out_dtype and out.shape == q.shape
-    assert not torch.isnan(out).any()
+    assert out is buffer
+    _check_rows(out, ref_q)
+    # Keep the original comparison at the Triton baseline's 256x32 tiles.
+    if block_n != BLOCK_N or not v_transposed:
+        return
+    ref = _reference(q, k, v, causal, layout)
     tri = _triton_kernel(q8, k8, v8, qs, ks, vs, causal, layout)
     # Same quantized inputs, same scheme: the two kernels agree to fp8 / fp32
     # ordering noise; both sit at the Sage accuracy band against fp32 attention.
@@ -210,7 +249,9 @@ def test_return_lse(batch, seq_q, seq_k, heads, kv_heads, head_dim, causal, layo
     assert lse.shape == (batch, heads, seq_q) and lse.dtype == torch.float32
     torch.testing.assert_close(out, out_plain, atol=0, rtol=0)
     _, tri_lse = _triton_kernel(q8, k8, v8, qs, ks, vs, causal, layout, True)
-    ref_lse = _reference_lse(q8, qs, k8, ks, causal, layout)
+    _, ref_lse = _dequantized_reference(
+        q8, qs, k8, ks, v8, vs, causal, layout, BLOCK_M, BLOCK_N
+    )
     # l sums the fp8-rounded probabilities, the ones P V consumes, so out and
     # lse stay consistent (a ring merge of two shards reproduces the one-pass
     # result); the LSE therefore carries the fp8 rounding of P: 6e-3 on these
@@ -220,17 +261,30 @@ def test_return_lse(batch, seq_q, seq_k, heads, kv_heads, head_dim, causal, layo
     torch.testing.assert_close(lse, tri_lse, atol=5e-2, rtol=0)
 
 
-def test_bshd_v_path_matches_transposed():
-    q, k, v = _inputs(1, 1024, 1024, 4, 4, 128, "bshd")
-    q8, qs, k8, ks, v8, vs = sage_quant(
-        q, k, v, FP8, torch.finfo(FP8).max, BLKQ=BLOCK_M, BLKK=BLOCK_N, layout="bshd"
+@pytest.mark.parametrize("seq", [128, 137])
+@pytest.mark.parametrize("row_groups", [1, 2])
+@pytest.mark.parametrize("dim", [96, 128])
+def test_causal_query_tile_inside_kv_tile(seq, row_groups, dim):
+    # Identical scores give the prefix mean. Any future token or duplicated
+    # tile moves it, even when a whole-output cosine check would miss it.
+    q = torch.ones((1, seq, 1, dim), device="cuda", dtype=torch.int8)
+    v = (
+        torch.arange(seq, device="cuda", dtype=torch.float32)
+        .view(1, seq, 1, 1)
+        .expand_as(q)
+        .contiguous()
+        .to(FP8)
     )
-    common = {"block_m": BLOCK_M, "block_n": BLOCK_N}
-    a = flydsl_sage_attn_gfx1201(q8, qs, k8, ks, v8, vs, **common)
-    b = flydsl_sage_attn_gfx1201(
-        q8, qs, k8, ks, sage_v_transposed(v8, BLOCK_N), vs, v_transposed=True, **common
+    qs = torch.ones((1, 1, (seq + 31) // 32), device=q.device)
+    ks = torch.ones((1, 1, (seq + 63) // 64), device=q.device)
+    vs = torch.ones((1, 1, dim), device=q.device)
+    out = flydsl_sage_attn_gfx1201(
+        q, qs, q, ks, v, vs, causal=True, block_m=32, block_n=64, row_groups=row_groups
     )
-    torch.testing.assert_close(a, b, atol=0, rtol=0)
+    ref = v.float().cumsum(1) / torch.arange(1, seq + 1, device=q.device).view(
+        1, seq, 1, 1
+    )
+    torch.testing.assert_close(out.float(), ref, atol=0.25, rtol=0)
 
 
 def test_row_groups_agree():
@@ -297,3 +351,123 @@ def test_rejects_bad_inputs(which, mutate, message):
             return_lse=which == "lse",
             lse=tensors["lse"] if which == "lse" else None,
         )
+
+
+def test_buffer_limit():
+    _check_buffer_size("out", ((1 << 31) - 1) * 2)
+    for name, nbytes in [("out", 8 * 65536 * 32 * 128 * 2), ("v", 2**32 + 16)]:
+        with pytest.raises(ValueError, match=name):
+            _check_buffer_size(name, nbytes)
+
+
+def test_output_wrap_rejected_before_allocation(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from aiter.ops.flydsl import sage_attn_gfx1201 as sage
+
+    def no_kernel(*args):
+        pytest.fail("oversized output reached the kernel")
+
+    monkeypatch.setattr(sage, "_get_kernel", no_kernel)
+    # 2 GiB of INT8 Q would produce exactly 4 GiB of BF16 O.
+    with FakeTensorMode():
+        q = torch.empty((8, 65536, 32, 128), dtype=torch.int8, device="cuda")
+        qs = torch.empty((8, 32, 256), device=q.device)
+        ks = torch.empty((8, 32, 1024), device=q.device)
+        vs = torch.empty((8, 32, 128), device=q.device)
+        v = torch.empty_like(q, dtype=FP8)
+        with pytest.raises(ValueError, match="out must span"):
+            flydsl_sage_attn_gfx1201(q, qs, q, ks, v, vs)
+
+
+def test_launch_guards():
+    q, k, v = _inputs(1, 256, 256, 4, 4, 128, "bshd")
+    q8, qs, k8, ks, v8, vs = sage_quant(
+        q, k, v, FP8, torch.finfo(FP8).max, BLKQ=256, BLKK=64
+    )
+    args = (q8, qs, k8, ks, v8, vs)
+    with pytest.raises(ValueError, match="cross-attention"):
+        flydsl_sage_attn_gfx1201(q8[:, :128], *args[1:], causal=True)
+    with pytest.raises(ValueError, match="k_scale"):
+        flydsl_sage_attn_gfx1201(*args, block_n=32)
+    with pytest.raises(ValueError, match="multiple"):
+        flydsl_sage_attn_gfx1201(*args, block_n=16)
+    with pytest.raises(ValueError, match="powers of two"):
+        flydsl_sage_attn_gfx1201(*args, block_m=288)
+    with pytest.raises(ValueError, match="requires return_lse"):
+        flydsl_sage_attn_gfx1201(*args, lse=qs)
+    out = torch.empty_like(q)
+    aliased_q = out.view(torch.int8).flatten()[: q.numel()].view_as(q8)
+    with pytest.raises(ValueError, match="overlap"):
+        flydsl_sage_attn_gfx1201(aliased_q, *args[1:], out=out)
+    with pytest.raises(ValueError, match="overlap"):
+        flydsl_sage_attn_gfx1201(
+            *args,
+            out=out,
+            return_lse=True,
+            lse=out.view(torch.float32).flatten()[:1024].view(1, 4, 256),
+        )
+    # Keep out separate and offset LSE within Q so their data pointers differ.
+    lse_in_q = q8.view(torch.float32).flatten()[1024:2048].view(1, 4, 256)
+    with pytest.raises(ValueError, match="lse must not overlap"):
+        flydsl_sage_attn_gfx1201(*args, out=out, return_lse=True, lse=lse_in_q)
+
+
+@benchmark()
+def _bench_forward(batch, seq, heads):
+    """Compare the two V layouts on identical prequantized inputs."""
+    q, k, v = _inputs(batch, seq, seq, heads, heads, 128, "bshd")
+    q8, qs, k8, ks, v8, vs = sage_quant(
+        q, k, v, FP8, torch.finfo(FP8).max, BLKQ=BLOCK_M, BLKK=BLOCK_N
+    )
+    ref, _ = _dequantized_reference(
+        q8, qs, k8, ks, v8, vs, False, "bshd", BLOCK_M, BLOCK_N
+    )
+    out = torch.full_like(q, float("nan"))
+    candidates = {"bshd": v8, "pretransposed": sage_v_transposed(v8, BLOCK_N)}
+    ret = {"gfx": get_gfx_runtime()}
+    for name, value in candidates.items():
+        out.fill_(float("nan"))
+        result, us = run_perftest(
+            flydsl_sage_attn_gfx1201,
+            q8,
+            qs,
+            k8,
+            ks,
+            value,
+            vs,
+            block_n=BLOCK_N,
+            v_transposed=name == "pretransposed",
+            out=out,
+            num_iters=21,
+            use_cuda_event=True,
+        )
+        _check_rows(result, ref)
+        err = checkAllclose(ref, result.float(), rtol=0.05, atol=0.02, msg=name)
+        assert err == 0
+        nbytes = sum(x.nbytes for x in (q8, qs, k8, ks, value, vs, result))
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = 4 * batch * heads * seq**2 * 128 / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = err
+    return ret
+
+
+def main():
+    status = pytest.main([__file__, "-q"])
+    if status == 0 and get_gfx_runtime() == "gfx1201":
+        import pandas as pd
+
+        rows = [
+            _bench_forward(*shape)
+            for shape in ((1, 4096, 24), (1, 1000, 8), (2, 2048, 8))
+        ]
+        aiter.logger.info(
+            "Sage forward (V preparation excluded)\n%s",
+            pd.DataFrame(rows).to_markdown(index=False),
+        )
+    return status
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

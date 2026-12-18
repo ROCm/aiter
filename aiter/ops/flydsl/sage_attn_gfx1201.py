@@ -13,7 +13,8 @@ from functools import lru_cache
 
 import torch
 
-from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.chip_info import get_gfx_runtime, get_lds_capacity_bytes
+from aiter.ops.flydsl.fmha_kernels import _GFX1201_BUFFER_MAX_BYTES, _storage_overlaps
 from aiter.ops.flydsl.kernels.fmha_gfx1201.sage_attn import (
     build_sage_attn_module,
     get_sage_attn_lds_bytes,
@@ -22,7 +23,13 @@ from aiter.ops.flydsl.kernels.tensor_shim import current_stream_arg
 
 _FP8_DTYPES = (torch.float8_e4m3fn,)
 _OUT_DTYPES = {torch.bfloat16: "bf16", torch.float16: "f16"}
-_GFX1201_LDS_BYTES = 64 * 1024
+
+
+def _check_buffer_size(name: str, nbytes: int) -> None:
+    # The descriptor covers the entire contiguous tensor. Even a 64-bit
+    # address calculation ends in a 32-bit byte offset in the buffer op.
+    if nbytes >= _GFX1201_BUFFER_MAX_BYTES:
+        raise ValueError(f"{name} must span less than 2^32 bytes on gfx1201")
 
 
 @lru_cache(maxsize=64)
@@ -71,6 +78,8 @@ def sage_v_transposed(
     multiple of ``block_n``, the padding is zero."""
     if block_n <= 0:
         raise ValueError("block_n must be positive")
+    if layout not in ("bshd", "bhsd"):
+        raise ValueError(f"invalid layout {layout}")
     if layout == "bshd":
         batch, seq, heads, head_dim = v.shape
         src = v.permute(0, 2, 3, 1)
@@ -78,6 +87,9 @@ def sage_v_transposed(
         batch, heads, seq, head_dim = v.shape
         src = v.transpose(2, 3)
     seq_pad = (seq + block_n - 1) // block_n * block_n
+    _check_buffer_size(
+        "transposed v", batch * heads * head_dim * seq_pad * v.element_size()
+    )
     out = torch.zeros((batch, heads, head_dim, seq_pad), dtype=v.dtype, device=v.device)
     out[..., :seq].copy_(src)
     return out
@@ -105,6 +117,9 @@ def flydsl_sage_attn_gfx1201(
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Sage attention forward on gfx1201 for pre-quantized inputs.
 
+    All buffers must be smaller than 4 GiB. Supported head dimensions are
+    64, 96 and 128. Both quantization blocks must be powers of two.
+
     Args:
         q, k: int8 ``[batch, seq, heads, head_dim]`` from ``sage_quant`` (K
             smoothed, ``softmax_scale * log2(e)`` folded into Q). K may have
@@ -120,7 +135,7 @@ def flydsl_sage_attn_gfx1201(
         block_m, block_n: kernel tiles; they must equal the ``BLKQ`` /
             ``BLKK`` the scales were produced with.
         row_groups: 16-row groups per wave (1 or 2).
-        v_transposed: V is given as ``[batch, kv_heads, head_dim, seq_k]``.
+        v_transposed: V is given as ``[batch, kv_heads, head_dim, seq_pad]`` with zero padding.
         layout: "bshd" (default) or "bhsd" for q, k and the output; with
             "bhsd" the shapes above read ``[batch, heads, seq, head_dim]``.
         out_dtype: bf16 or f16 output.
@@ -146,6 +161,10 @@ def flydsl_sage_attn_gfx1201(
         raise ValueError("q and k must have the same batch size")
     if block_m <= 0 or block_n <= 0:
         raise ValueError("block_m and block_n must be positive")
+    if block_m & (block_m - 1) or block_n & (block_n - 1):
+        raise ValueError("block_m and block_n must be powers of two as in sage_quant")
+    if lse is not None and not return_lse:
+        raise ValueError("lse requires return_lse=True")
     if get_gfx_runtime() != "gfx1201":
         raise ValueError("FlyDSL Sage attention requires gfx1201")
     if not q.is_cuda or any(
@@ -177,8 +196,8 @@ def flydsl_sage_attn_gfx1201(
             f"must be {v_expected}: q={tuple(q.shape)} k={tuple(k.shape)} "
             f"v={tuple(v.shape)}"
         )
-    if head_dim % 32 != 0 or head_dim < 64:
-        raise ValueError(f"head_dim must be >= 64 and a multiple of 32, got {head_dim}")
+    if head_dim not in (64, 96, 128):
+        raise ValueError(f"head_dim must be 64, 96 or 128, got {head_dim}")
     if v_transposed and (v.shape[-1] < seq_k or v.shape[-1] % block_n != 0):
         raise ValueError(
             f"transposed v rows must hold seq_k ({seq_k}) tokens padded to a "
@@ -189,6 +208,8 @@ def flydsl_sage_attn_gfx1201(
             f"block_m must be a multiple of {16 * row_groups} and block_n of 32, "
             f"got {block_m} / {block_n}"
         )
+    if block_m * 2 // row_groups > 1024:
+        raise ValueError("block_m requires more than 1024 threads per workgroup")
     num_q_blocks = (seq_q + block_m - 1) // block_m
     num_k_blocks = (seq_k + block_n - 1) // block_n
     expected = {
@@ -201,24 +222,29 @@ def flydsl_sage_attn_gfx1201(
             raise ValueError(
                 f"{name} must be fp32 {shape}, got {t.dtype} {tuple(t.shape)}"
             )
-    for name, t in (
+    inputs = (
         ("q", q),
         ("k", k),
         ("v", v),
         ("q_scale", q_scale),
         ("k_scale", k_scale),
         ("v_scale", v_scale),
-    ):
+    )
+    for name, t in inputs:
+        _check_buffer_size(name, t.nbytes)
         if not t.is_contiguous():
             raise ValueError(f"{name} must be contiguous")
     cross_attn = seq_k != seq_q
     if causal and cross_attn:
         raise ValueError("causal cross-attention is not supported")
     tail_mask = seq_k % block_n != 0
-    if get_sage_attn_lds_bytes(head_dim, block_n) > _GFX1201_LDS_BYTES:
+    if get_sage_attn_lds_bytes(head_dim, block_n) > get_lds_capacity_bytes("gfx1201"):
         raise ValueError(
             f"block_n {block_n} with head_dim {head_dim} exceeds the 64 KiB LDS"
         )
+    # Q/O share a layout. FP16 and BF16 take two bytes per element.
+    # The FP32 LSE has one element per row, so O also bounds LSE.
+    _check_buffer_size("out", q.numel() * 2)
     if out is None:
         out = torch.empty(q.shape, dtype=out_dtype, device=q.device)
     elif (
@@ -227,6 +253,8 @@ def flydsl_sage_attn_gfx1201(
         or not out.is_contiguous()
     ):
         raise ValueError("out must be a contiguous tensor of q's shape and out_dtype")
+    elif any(_storage_overlaps(out, tensor) for _, tensor in inputs):
+        raise ValueError("out must not overlap any input")
     if return_lse:
         lse_shape = (batch, heads, seq_q)
         if lse is None:
@@ -237,6 +265,10 @@ def flydsl_sage_attn_gfx1201(
             or not lse.is_contiguous()
         ):
             raise ValueError(f"lse must be a contiguous fp32 tensor of {lse_shape}")
+        elif _storage_overlaps(lse, out) or any(
+            _storage_overlaps(lse, tensor) for _, tensor in inputs
+        ):
+            raise ValueError("lse must not overlap out or any input")
 
     with torch.cuda.device(q.device):
         exe = _get_kernel(
