@@ -433,6 +433,16 @@ def fused_moe(
     (``QuantType.per_1x32``, preshuffled gate/up-interleaved) with SwiGLU or SiLU, bf16
     output, without expert parallelism.
 
+    On gfx942 it is also supported for FP8 weights with one scale per 128x128
+    block (``QuantType.per_128x128`` / ``per_1x128``) or per output channel
+    (``QuantType.per_Token``, PTPC), preshuffled and separated, with SiLU or
+    SwiGLU and any ``swiglu_limit``, bf16 input and output, without expert
+    parallelism. Every token count runs the gfx942 FlyDSL prefill pipeline:
+    each route's result is rounded to bf16 into a row of its own, and a token's
+    top-k rows are added in slot order in fp32 and rounded to bf16 once, in
+    place of the BF16 atomic adds of the default pipelines. The activations
+    are FP8 at every token count, so ``quant_dtype_a`` may be left unset there.
+
     Supplying any shared tensor (or ``shared_expert_id``) requires all four
     shared weight/scale tensors and dispatches through the gfx950 FHMoE path.
     Inputs must satisfy the contracts documented in :mod:`aiter.fhmoe`.
@@ -1332,7 +1342,42 @@ def _fused_moe_impl(
     elif _q_dtype_a is not None:
         q_dtype_a = _q_dtype_a
 
-    if deterministic:
+    deterministic_fp8 = (
+        deterministic
+        and q_dtype_w == dtypes.fp8
+        and quant_type in (QuantType.per_1x128, QuantType.per_Token)
+    )
+    if deterministic_fp8:
+        # FP8 weights with one scale per 128x128 block or per output channel:
+        # the activations are FP8 at every token count, so the caller has no
+        # activation dtype to choose (quant_dtype_a may be left unset).
+        _check_deterministic_fp8_supported(
+            dtype=dtype,
+            input_dtype=hidden_states.dtype,
+            quant_type=quant_type,
+            q_dtype_a=quant_dtype_a,
+            q_dtype_a2=quant_dtype_a2,
+            activation=activation,
+            gate_mode=gate_mode,
+            is_shuffled=getattr(w1, "is_shuffled", False)
+            and getattr(w2, "is_shuffled", False),
+            is_g1u1=isG1U1,
+            doweight_stage1=doweight_stage1,
+            expert_mask=expert_mask,
+            stage2_scatter=stage2_scatter,
+            a1_scale=a1_scale,
+            a2_scale=a2_scale,
+            block_size_M=block_size_M,
+            topk=topk,
+            experts=E,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+            hidden_pad=hidden_pad,
+            intermediate_pad=intermediate_pad,
+            has_bias=bias1 is not None or bias2 is not None,
+        )
+        q_dtype_a = dtypes.fp8
+    elif deterministic:
         # The default picks the activation dtype by token count (bf16, then fp4
         # or fp8 above a bound), which would make results depend on the batch.
         # The caller fixes one dtype for every token count; it is quantized per
@@ -1609,7 +1654,11 @@ def _fused_moe_impl(
             metadata if _metadata_transform is None else _metadata_transform(metadata)
         )
 
-    if deterministic:
+    if deterministic_fp8:
+        metadata = _deterministic_fp8_metadata(
+            model_dim, inter_dim, E, topk, quant_type
+        )
+    elif deterministic:
         metadata = _deterministic_metadata(
             M, activation, dtype, quant_type, hidden_pad, intermediate_pad
         )
@@ -3605,6 +3654,163 @@ def _deterministic_metadata(
         False,
         has_bias=enable_bias,
         stage2_has_bias=enable_bias,
+    )
+
+
+# Row-block heights of the gfx942 FlyDSL prefill pipeline, in the order the
+# deterministic FP8 mode tries them; the first that runs a layer's shape serves
+# every token count of that layer.
+_DETERMINISTIC_FP8_BLOCK_M = (64, 32)
+
+
+@functools.lru_cache(maxsize=64)
+def _deterministic_fp8_config(model_dim, inter_dim, experts, topk, quant_type):
+    """The gfx942 FlyDSL whole-graph config fused_moe(deterministic=True) runs
+    for FP8 weights of this shape, or None when no candidate runs it.
+
+    It is chosen from the shape alone: the token count is not an input, so
+    every batch of a layer runs the same kernels.
+    """
+    from aiter.ops.flydsl.fused_moe_gfx942 import Config, config_runs
+
+    for block_m in _DETERMINISTIC_FP8_BLOCK_M:
+        config = Config(block_m, 128, 128, True).to_string()
+        # Whether a prefill config runs a shape does not depend on the batch.
+        if config_runs(config, 1, model_dim, inter_dim, experts, topk, quant_type):
+            return config
+    return None
+
+
+def _check_deterministic_fp8_supported(
+    *,
+    dtype,
+    input_dtype,
+    quant_type,
+    q_dtype_a,
+    q_dtype_a2,
+    activation,
+    gate_mode,
+    is_shuffled,
+    is_g1u1,
+    doweight_stage1,
+    expert_mask,
+    stage2_scatter,
+    a1_scale,
+    a2_scale,
+    block_size_M,
+    topk,
+    experts,
+    model_dim,
+    inter_dim,
+    hidden_pad,
+    intermediate_pad,
+    has_bias,
+):
+    """Raise NotImplementedError naming what fused_moe(deterministic=True) cannot
+    run with FP8 weights (QuantType.per_1x128 or per_Token)."""
+    gfx = get_gfx_runtime()
+    # Asked only on gfx942, where the backend that answers it runs.
+    config = (
+        _deterministic_fp8_config(model_dim, inter_dim, experts, topk, quant_type)
+        if gfx == "gfx942"
+        else None
+    )
+    block_m = None if config is None else int(config.split("_", 1)[0])
+    unsupported = [
+        why
+        for bad, why in (
+            (
+                input_dtype != dtypes.bf16 or dtype != dtypes.bf16,
+                f"input dtype {input_dtype} / output dtype {dtype} (bf16 only)",
+            ),
+            (
+                # Both stages quantize their activations to FP8, with the scale
+                # granularity of the weights, at every token count.
+                q_dtype_a not in (None, dtypes.fp8),
+                f"activation dtype {q_dtype_a} (FP8 only)",
+            ),
+            (
+                q_dtype_a2 not in (None, dtypes.fp8),
+                f"stage-2 activation dtype {q_dtype_a2} (FP8 only)",
+            ),
+            (
+                activation not in (ActivationType.Silu, ActivationType.Swiglu),
+                f"activation {activation!s} (SiLU or SwiGLU only)",
+            ),
+            (
+                gate_mode != GateMode.SEPARATED,
+                f"gate_mode={gate_mode.value!r} (separated only)",
+            ),
+            (not is_shuffled, "w1 and w2 not both preshuffled"),
+            (
+                # The pipeline runs the routing weight in stage 1, but that
+                # has not been validated in this mode.
+                not (is_g1u1 and not doweight_stage1),
+                "non-g1u1 weights or doweight_stage1=True",
+            ),
+            (expert_mask is not None, "expert-parallel masking"),
+            (stage2_scatter is not None, "stage2_scatter"),
+            (
+                a1_scale is not None or a2_scale is not None,
+                "prequantized activations",
+            ),
+            (has_bias, "per-expert bias"),
+            (
+                hidden_pad > 0 or intermediate_pad > 0,
+                "hidden / intermediate padding",
+            ),
+            (
+                block_m is not None
+                and block_size_M is not None
+                and int(block_size_M) != block_m,
+                f"block_size_M={block_size_M} (uses {block_m})",
+            ),
+            (
+                gfx == "gfx942" and config is None,
+                (
+                    f"hidden size {model_dim} / intermediate size {inter_dim} with "
+                    f"{experts} experts and top-k {topk} (no tile of the gfx942 "
+                    f"FlyDSL prefill pipeline runs this shape with {quant_type!s})"
+                ),
+            ),
+            (gfx != "gfx942", f"FP8 weights on gfx={gfx!r} (gfx942 only)"),
+        )
+        if bad
+    ]
+    if unsupported:
+        raise NotImplementedError(
+            "fused_moe(deterministic=True) does not support: " + "; ".join(unsupported)
+        )
+
+
+def _deterministic_fp8_metadata(model_dim, inter_dim, experts, topk, quant_type):
+    """The gfx942 FlyDSL prefill pipeline with the default Down, at every token count.
+
+    The default changes the pipeline with the token count and the swiglu_limit
+    (CK two-stage with or without split-K, the one-stage asm kernels, FlyDSL
+    whole-graph rows with an atomic Down), and the ones it selects add a
+    token's top-k routes into the output with BF16 atomics, in the order the
+    workgroups happen to finish; CK split-K also adds its K parts in stage 1
+    with fp32 atomics. This pipeline sorts the routes by expert,
+    quantizes each activation row on its own, runs both GEMMs per route row
+    with one K order, rounds each route's result to bf16 into a row of its own,
+    and adds a token's rows in slot order in fp32 with one more rounding to
+    bf16. A token's result is then a function of its own row, its routing and
+    the weights only, whatever the batch.
+
+    No tuned row and no CK or asm kernel is consulted, so the token count
+    cannot change the kernels and the default's tile choices do not apply.
+    """
+    config = _deterministic_fp8_config(model_dim, inter_dim, experts, topk, quant_type)
+    full_impl = resolve_fused_moe_impl(
+        make_fused_moe_impl_kernel_name("flydsl_gfx942", config)
+    )
+    return MOEMetadata(
+        None,
+        None,
+        int(config.split("_", 1)[0]),
+        0,  # no split-K
+        full_impl=full_impl,
     )
 
 
