@@ -936,6 +936,10 @@ def build_qsa_sparse_gqa_module(
             fx.rocdl.sched_barrier("vmem_read")
         phys0 = load_page(tok0)
         phys1 = load_page(tok1) if const_expr(decode_tr_pv) else None
+        if const_expr(decode_tr_pv):
+            # Keep phys0/phys1 ahead of the Q LDS stores so the page-table
+            # round trip overlaps with ds_write_b128 and s_barrier.
+            fx.rocdl.sched_barrier(0)
 
         # The 16-row Q tile is exactly the BN16 KV tile, (step, lane)-major so
         # every write and read is one conflict-free 16-byte lane vector. The
@@ -954,27 +958,9 @@ def build_qsa_sparse_gqa_module(
             gpu.barrier()
 
         q_regs = []
-        for ks in range_constexpr(qk_steps):
-            if const_expr(decode_tr_pv):
-                q_ld = fx.make_rmem_tensor(q_lds_layout, BFloat16)
-                fx.copy(
-                    lds_copy,
-                    fx.make_view(
-                        k_arr.ptr + (Int32(ks * 64) + lane) * Int32(qk_vec),
-                        q_lds_layout,
-                    ),
-                    q_ld,
-                )
-                q_vec = fx.Vector(fx.memref_load_vec(q_ld))
-            else:
+        if const_expr(not decode_tr_pv):
+            for ks in range_constexpr(qk_steps):
                 q_vec = fx.Vector(fx.memref_load_vec(q_frags[ks]))
-            if const_expr(decode_tr_pv):
-                # Packed cndmask. The per-element f32 round-trip packed with
-                # v_perm, so out-of-range heads are zeroed here.
-                q_regs.append(
-                    q_live.select(q_vec, fx.Vector.filled(qk_vec, 0.0, BFloat16))
-                )
-            else:
                 q_regs.append(
                     fx.Vector.from_elements(
                         [
@@ -1503,12 +1489,31 @@ def build_qsa_sparse_gqa_module(
         carry_off = out_chunks + 2
         n_tiles = tile_end - tile_start
         n_tiles = (tile_end > tile_start).select(n_tiles, zero)
+        if const_expr(decode_tr_pv):
+            loop_carry = decode_prologue()
+            # Keep tile 0's K/V global loads ahead of the Q LDS reads so the
+            # k_cache/v_cache s_load lgkmcnt wait does not also drain 8
+            # ds_read_b128s; the LDS reads then hide behind the K/V gather.
+            # q_group's bounded descriptor already hardware-zeros padding rows.
+            fx.rocdl.sched_barrier(0)
+            for ks in range_constexpr(qk_steps):
+                q_ld = fx.make_rmem_tensor(q_lds_layout, BFloat16)
+                fx.copy(
+                    lds_copy,
+                    fx.make_view(
+                        k_arr.ptr + (Int32(ks * 64) + lane) * Int32(qk_vec),
+                        q_lds_layout,
+                    ),
+                    q_ld,
+                )
+                q_regs.append(fx.Vector(fx.memref_load_vec(q_ld)))
+        else:
+            loop_carry = [tok0, tok1, phys0]
         for tile64, state in range(
             0,
             n_tiles,
             1,
-            init=init_acc
-            + (decode_prologue() if const_expr(decode_tr_pv) else [tok0, tok1, phys0]),
+            init=init_acc + loop_carry,
         ):
             t = Int32(tile64)
             if const_expr(decode_tr_pv):
