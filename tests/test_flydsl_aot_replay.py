@@ -7,6 +7,7 @@ These run on CPU: each launch happens inside ``dry_run`` and compiles nothing.
 
 import contextlib
 import csv
+import functools
 import importlib
 import itertools
 import os
@@ -1857,7 +1858,10 @@ def test_a_module_without_a_table_makes_its_jobs_for_the_cu_count(name):
     jobs = module.collect_jobs([], args)
     assert jobs and {job["cu_num"] for job in jobs} == {80}
     largest = module.collect_jobs([], None)
-    assert len(largest) == len(jobs)
+    # Unified attention's split keys depend on the CU count (the resident round
+    # the router splits against): the key count may differ per device.
+    if name != "unified_attention":
+        assert len(largest) == len(jobs)
     assert {job["cu_num"] for job in largest} == {module._CU_NUM}
 
 
@@ -1909,6 +1913,177 @@ def test_fp8_extend_run_only_gate_serves_enrolled_keys_only(monkeypatch):
     )
     monkeypatch.setenv("AITER_FLYDSL_FP8_EXTEND_EXP_FREE", "1")
     assert not call(job)
+
+
+@functools.cache
+def _ua_jobs():
+    """default_jobs() steers every split job (~10 s): once per test run."""
+    from aiter.aot.flydsl import unified_attention
+
+    return tuple(unified_attention.default_jobs(256))
+
+
+def _split_jobs():
+    return [job for job in _ua_jobs() if job["num_kv_splits"] > 1]
+
+
+def _job_splits(job, cu_num=256):
+    from aiter.ops.flydsl import unified_attention_kernels as kernels
+
+    group, heads = job["group"], job["num_kv_heads"]
+    wgs = kernels._packed_q_block_wgs(heads, group, job["total_q"])
+    return kernels._packed_kv_splits(wgs, job["max_seqlen_k"], 3 * cu_num)
+
+
+def test_unified_attention_split_jobs_steer_the_router_to_their_split_count():
+    """Each split job is only a key if the router's own heuristic picks its
+    count at the job's shape, in the job's batch_chunks bucket and at its
+    rescale threshold."""
+    from aiter.ops.flydsl.kernels.flash_attn_func_fp8_gfx950 import (
+        _fp8_rescale_threshold,
+    )
+    from aiter.ops.flydsl.unified_attention_kernels import (
+        _SCAN_LANES,
+        _SPLIT_CHOICES,
+        _bucket_batch_chunks,
+    )
+
+    jobs = _split_jobs()
+    assert jobs
+    for job in jobs:
+        assert job["out_dtype_str"] == "bf16"
+        assert job["num_kv_splits"] in _SPLIT_CHOICES[1:]
+        assert _job_splits(job) == job["num_kv_splits"], job["kernel_name"]
+        assert job["kernel_name"].endswith(f"_s{job['num_kv_splits']}")
+        # A causal split call has more rows than sequences (the no-decode proof).
+        assert job["total_q"] >= job["num_seqs"] + job["causal"]
+        assert job["max_seqlen_q"] > 1
+        chunks = _bucket_batch_chunks(job["num_seqs"], job["causal"])
+        assert f"_bc{chunks}_" in job["kernel_name"]
+        assert f"_thr{_fp8_rescale_threshold(job['max_seqlen_k']):g}_" in (
+            job["kernel_name"]
+        )
+        assert job["num_seqs"] < chunks * _SCAN_LANES
+    # Every split job is bf16: f16 keeps the single-pass body.
+    assert all(
+        job["num_kv_splits"] == 1 for job in _ua_jobs() if job["out_dtype_str"] == "f16"
+    )
+    names = [job["kernel_name"] for job in _ua_jobs()]
+    assert len(names) == len(set(names))
+
+
+def test_unified_attention_split_jobs_are_what_run_only_serves():
+    from aiter.ops.flydsl import unified_attention_kernels as kernels
+    from aiter.ops.flydsl.kernels.flash_attn_func_fp8_gfx950 import (
+        _fp8_rescale_threshold,
+    )
+
+    for job in _split_jobs():
+        heads, group, page = job["num_kv_heads"], job["group"], job["page"]
+        strides = (
+            kernels._packed_kv_strides(heads, 128, page)
+            if job["kv_layout"] == "packed"
+            else None
+        )
+        assert kernels._split_aot_built(
+            heads,
+            group,
+            page,
+            strides,
+            job["causal"],
+            job["num_kv_splits"],
+            _fp8_rescale_threshold(job["max_seqlen_k"]),
+        ), job["kernel_name"]
+
+    dense = (4, 8, 64, None, True)
+    assert kernels._split_aot_built(*dense, 2, 4.0)
+    assert not kernels._split_aot_built(*dense, 1, 4.0)
+    assert not kernels._split_aot_built(*dense, 3, 4.0)  # not a split choice
+    assert not kernels._split_aot_built(*dense, 4, 6.0)  # past the short-KV cap
+    assert kernels._split_aot_built(*dense, 2, 6.0)
+    assert not kernels._split_aot_built(8, 8, 64, None, True, 2, 4.0)  # dense Hkv=8
+    # A sub-page key is enrolled only for the (Hkv, group) pairs of _AOT_SUBPAGE_HEADS,
+    # and only causal.
+    sub = kernels._packed_kv_strides(4, 128, 16)
+    assert kernels._split_aot_built(4, 8, 16, sub, True, 2, 4.0)
+    assert not kernels._split_aot_built(4, 8, 16, sub, False, 2, 4.0)
+    assert not kernels._split_aot_built(
+        2, 8, 16, kernels._packed_kv_strides(2, 128, 16), True, 2, 4.0
+    )
+    # Strides other than vLLM's K|V-packed page have no split key.
+    assert not kernels._split_aot_built(4, 8, 64, (1, 2, 3), True, 2, 4.0)
+    # A group the packed body does not take.
+    assert not kernels._split_aot_built(4, 1, 64, None, True, 2, 4.0)
+
+
+def _launched_splits(monkeypatch, job, run_only):
+    """num_kv_splits of the launcher the router asks for at ``job``'s shape.
+    Nothing runs: the launcher is replaced, and the call is a dry run."""
+    from aiter.aot.flydsl import unified_attention
+    from aiter.ops.flydsl import unified_attention_kernels as kernels
+
+    keys = []
+
+    def capture(*key, **variant):
+        keys.append(variant.get("num_kv_splits", 1))
+        return lambda *args, **kwargs: None
+
+    monkeypatch.setattr(kernels, "_kernel", capture)
+    monkeypatch.setattr(kernels._flydsl_runtime, "run_only", run_only)
+    with dry_run(job["gfx"], job["cu_num"], python_ops=True):
+        unified_attention.replay(job)
+    assert len(keys) == 1, "the router declined the call"
+    return keys[0]
+
+
+def _under_filled(layout="dense", num_kv_heads=4, **overrides):
+    base = next(
+        job
+        for job in _ua_jobs()
+        if job["group"] == 8
+        and job["causal"]
+        and job["kv_layout"] == layout
+        and job["page"] == 64
+        and job["out_dtype_str"] == "bf16"
+        and job["num_kv_splits"] == 1
+        and job["uniform"]
+    )
+    # One sequence of 2048 query rows over 32768 keys: a grid far below one resident round.
+    return {
+        **base,
+        "num_kv_heads": num_kv_heads,
+        "num_seqs": 1,
+        "total_q": 2048,
+        "max_seqlen_q": 2048,
+        "max_seqlen_k": 32768,
+        "uniform": True,
+        **overrides,
+    }
+
+
+def test_unified_attention_run_only_serves_enrolled_split_shapes(monkeypatch):
+    """Run-only keeps the split of an enrolled under-filled shape, and runs a shape
+    whose split key no job builds single-pass (not declined)."""
+    job = _under_filled()
+    assert _launched_splits(monkeypatch, job, run_only=True) > 1
+    # Dense Hkv=8: its single-pass key is served, its split keys are not built.
+    other = _under_filled(num_kv_heads=8, total_q=1024)
+    assert _launched_splits(monkeypatch, other, run_only=False) > 1
+    assert _launched_splits(monkeypatch, other, run_only=True) == 1
+
+
+def test_unified_attention_split_choice_is_the_same_in_jit_and_run_only(monkeypatch):
+    """On the enrolled keys the two modes pick the same split count, over a grid
+    of shapes spanning the single-pass boundary and every split count."""
+    seen = set()
+    for total_q, kv in itertools.product(
+        (256, 512, 1024, 2048, 4096), (4096, 4160, 8192, 16384, 32768)
+    ):
+        job = _under_filled(total_q=total_q, max_seqlen_q=total_q, max_seqlen_k=kv)
+        jit = _launched_splits(monkeypatch, job, run_only=False)
+        assert _launched_splits(monkeypatch, job, run_only=True) == jit, (total_q, kv)
+        seen.add(jit)
+    assert {1, 2, 4, 8} <= seen
 
 
 def test_the_planner_s_jobs_follow_the_cu_count():

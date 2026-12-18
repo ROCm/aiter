@@ -24,6 +24,7 @@ from aiter import logger
 from aiter.ops.unified_attention import _device_of, _pa_decode_env
 
 from .kernels.flash_attn_func_fp8_gfx950 import (
+    _FP8_LONG_SEQ,
     _FP8_MAX_FLAT_ELEMS,
     _fp8_auto_block_m,
     _fp8_rescale_threshold,
@@ -96,6 +97,9 @@ _AOT_SUBPAGE_HEADS = ((8, 4), (4, 8), (4, 16), (1, 8))
 _SPLIT_COST = 0.01
 _SPLIT_MIN_TILES = 32
 _SPLIT_MAX = 16
+# Split counts the router may pick. A few values keep the key space (and the AOT list) finite:
+# every count is its own compiled kernel.
+_SPLIT_CHOICES = (1, 2, 4, 8)
 
 
 def _packed_kv_splits(num_wgs: int, max_seqlen_k: int, slots: int) -> int:
@@ -104,9 +108,15 @@ def _packed_kv_splits(num_wgs: int, max_seqlen_k: int, slots: int) -> int:
     tiles = -(-max_seqlen_k // _PAGE_SIZE)
     cap = max(1, min(_SPLIT_MAX, tiles // _SPLIT_MIN_TILES))
     return min(
-        range(1, cap + 1),
+        [s for s in _SPLIT_CHOICES if s <= cap],
         key=lambda s: -(-num_wgs * s // slots) / s + _SPLIT_COST * s,
     )
+
+
+def _packed_q_block_wgs(num_kv_heads: int, group: int, total_q: int) -> int:
+    """Real q-blocks of a packed BN64 launch (the grid's spare slots, one per
+    sequence, exit at once). The AOT split jobs steer their shapes with it."""
+    return num_kv_heads * -(-total_q // (BN64_BLOCK_M // group))
 
 
 # Lanes per wave in packed BN64's cu_seqlens_q scan.
@@ -173,9 +183,10 @@ def _kernel(*key, **variant):
     return _get_kernel(*key, **variant)
 
 
-# Packed BN64 adds batch_chunks and interleaved to the key, so it is several times
-# the base config space; a thrash would retrace (~75 ms per flyc.compile).
-@lru_cache(maxsize=512)
+# Packed BN64 adds batch_chunks, interleaved and the split count to the key, so it is
+# several times the base config space (the AOT jobs alone are ~1000 keys); a thrash
+# would retrace (~75 ms per flyc.compile).
+@lru_cache(maxsize=2048)
 def _get_kernel(
     num_heads: int,
     num_kv_heads: int,
@@ -596,6 +607,17 @@ def _packed_kv_strides(num_kv_heads, head_size, page_size):
     )
 
 
+def _aot_strided_enrolled(num_kv_heads, group, page_size, kv_strides, causal) -> bool:
+    """Whether AOT enrolls this strided or sub-page key: only vLLM's K|V-packed
+    strides, at _AOT_NUM_KV_HEADS for 64-token pages and at _AOT_SUBPAGE_HEADS
+    (causal) below."""
+    if kv_strides != _packed_kv_strides(num_kv_heads, _HEAD_DIM, page_size):
+        return False
+    if page_size == _PAGE_SIZE:
+        return group in _PACKED_BN64_GROUPS and num_kv_heads == _AOT_NUM_KV_HEADS
+    return causal and (num_kv_heads, group) in _AOT_SUBPAGE_HEADS
+
+
 def _aot_built(num_kv_heads, group, page_size, kv_strides, causal, decode) -> bool:
     """Whether AOT builds the key of a call that run-only must otherwise decline:
     decode reuses the packed prefill keys, built at _AOT_NUM_KV_HEADS, and only
@@ -606,11 +628,30 @@ def _aot_built(num_kv_heads, group, page_size, kv_strides, causal, decode) -> bo
         return False
     if kv_strides is None and page_size == _PAGE_SIZE:
         return True
-    if kv_strides != _packed_kv_strides(num_kv_heads, _HEAD_DIM, page_size):
+    return _aot_strided_enrolled(num_kv_heads, group, page_size, kv_strides, causal)
+
+
+def _split_aot_built(
+    num_kv_heads,
+    group,
+    page_size,
+    kv_strides,
+    causal,
+    splits,
+    rescale_threshold,
+) -> bool:
+    """Whether AOT builds the split-KV key of a packed BN64 bf16 call. Unlike the
+    single-pass key, the dense and shuffled 64-token layouts are enrolled at
+    _AOT_NUM_KV_HEADS only. At the short-KV threshold the split cap
+    (_SPLIT_MIN_TILES tiles per split) leaves only two splits, so no other count
+    has a key there."""
+    if splits not in _SPLIT_CHOICES[1:] or group not in _PACKED_BN64_GROUPS:
         return False
-    if page_size == _PAGE_SIZE:
-        return packed and num_kv_heads == _AOT_NUM_KV_HEADS
-    return causal and (num_kv_heads, group) in _AOT_SUBPAGE_HEADS
+    if rescale_threshold == _fp8_rescale_threshold(_FP8_LONG_SEQ) and splits != 2:
+        return False
+    if kv_strides is None and page_size == _PAGE_SIZE:
+        return num_kv_heads == _AOT_NUM_KV_HEADS
+    return _aot_strided_enrolled(num_kv_heads, group, page_size, kv_strides, causal)
 
 
 def _page_view(t, kv_strides):
@@ -1392,17 +1433,28 @@ def flydsl_unified_attention(
             "interleaved": bool(causal) and q.shape[0] == int(max_seqlen_q) * num_seqs,
         }
         bn64_args = {"total_q": int(q.shape[0])}
-        # AOT builds only the single-pass keys.
-        if (
-            out_dtype_str == "bf16"
-            and max_seqlen_q > 1
-            and not _flydsl_runtime.run_only
-        ):
+        if out_dtype_str == "bf16" and max_seqlen_q > 1:
             # Real q-blocks only: the grid's spare slots (one per sequence) exit at once.
-            num_wgs = num_kv_heads * -(-int(q.shape[0]) // (128 // group))
+            num_wgs = _packed_q_block_wgs(num_kv_heads, group, int(q.shape[0]))
             # Resident WGs per CU: 3 (waves_per_eu in the builder).
             slots = 3 * target_num_prgms
             splits = _packed_kv_splits(num_wgs, int(max_seqlen_k), slots)
+            # Run-only serves AOT keys only: a split count without one falls back
+            # to the single-pass key, which the gate above has already cleared.
+            if (
+                splits > 1
+                and run_only
+                and not _split_aot_built(
+                    num_kv_heads,
+                    group,
+                    page_size,
+                    kv_strides,
+                    bool(causal),
+                    splits,
+                    _fp8_rescale_threshold(max_seqlen_k),
+                )
+            ):
+                splits = 1
             if splits > 1:
                 bn64_key["num_kv_splits"] = splits
                 bn64_args["workspace"] = torch.empty(
