@@ -14,6 +14,7 @@ from flydsl.expr.typing import Vector as Vec
 from flydsl.runtime.device import get_rocm_arch
 
 from aiter.jit.utils.lds_capacity import get_lds_capacity_bytes
+from aiter.ops.flydsl import iod_gemm as iod
 from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
     INST_PREFETCH,
     flush_lds_store,
@@ -77,6 +78,15 @@ def launch_gemm_a8w8(
     fuse_quant_out: Constexpr[bool] = False,
     k_pipe: Constexpr[int] = 0,
     b_nt: Constexpr[bool] = False,
+    iod_width: Constexpr[int] = 0,
+    phases: Constexpr[int] = 0,
+    iod_k: Constexpr[int] = 0,
+    unit: Constexpr[int] = 256,
+    high: Constexpr[int] = 0,
+    fast: Constexpr[int] = 0,
+    iod_stripe: Constexpr[int] = 0,
+    iod_rows: Constexpr[int] = 0,
+    iod_run: Constexpr[int] = 1,
 ):
     # fuse_quant_out: the bf16 C tile is group-32 MXFP8-quantized in the
     # epilogue instead of written as bf16. arg_c carries the e4m3 [M,B,N]
@@ -151,6 +161,58 @@ def launch_gemm_a8w8(
             f"cluster={cluster_m}x{cluster_n}"
         )
     use_cluster = cluster_m > 1 or cluster_n > 1
+    # Four M tiles in two-row runs: use the row pipeline and TDM stores.
+    row_panel = (
+        iod_k == 8192
+        and unit == 256
+        and iod_stripe == 512
+        and iod_rows == 4
+        and iod_run == 2
+        and tile_m == 64
+        and tile_n == 128
+        and (tile_k, m_warp, n_warp, num_buffers) in ((256, 2, 2, 4), (512, 1, 4, 3))
+    )
+    paired_panel = row_panel and tile_k == 512
+    # Medium-M profiles keep the TDM epilogue. Fold the short K ring only
+    # when its full expansion fits in ten stages.
+    mid_panel = fast == 2 and unit == 256
+    short_decode = fast == 1 and unit != 128 and not row_panel
+    small_panel = (
+        iod_k == 5120
+        and iod_rows == 8
+        and iod_run in (2, 4, 8)
+        and num_buffers in (3, 4)
+        and short_decode
+        and tile_m == 32
+        and tile_n == 64
+        and tile_k in (512, 1024)
+        and m_warp == 2
+        and n_warp == 2
+    )
+    # On 128-K panels mode 2 specializes K, mode 4 also unrolls the ring.
+    unroll_ring = (
+        small_panel
+        or paired_panel
+        or (
+            (mid_panel or (unit == 128 and fast == 4))
+            and iod_k // tile_k <= 10
+            and split_k == 1
+        )
+    )
+    # The two-wave decode tile has eight WMMA steps and little other
+    # work to hide LDS latency. Wider tiles need a shallower register queue.
+    if paired_panel or mid_panel:
+        k_pipe = 2
+    elif short_decode and unit == 256 and iod_k in (5120, 8192):
+        if (tile_m, tile_n, tile_k, m_warp, n_warp) == (16, 32, 1024, 1, 2):
+            k_pipe = 6
+        elif (tile_m, tile_n, tile_k, m_warp, n_warp) in (
+            (16, 64, 1024, 1, 4),
+            (32, 64, 1024, 2, 2),
+            (32, 64, 512, 2, 2),
+            (64, 64, 512, 2, 2),
+        ):
+            k_pipe = 4 if iod_k == 5120 and tile_k == 1024 else 2
     WMMA_M = WMMA_N = 16
     WMMA_K = 128
     WAVE = 32
@@ -239,6 +301,10 @@ def launch_gemm_a8w8(
             f"limit is {lds_cap} bytes"
         )
     use_quadrant = (wmma_m_rep % 2 == 0) and (wmma_n_rep % 2 == 0) and (n_acc >= 8)
+    if row_panel or mid_panel:
+        use_quadrant = False
+    # k_pipe: the row path issues every K step's LDS loads k_pipe steps ahead and
+    # waits only for the oldest; the WMMA order (and the output) is unchanged.
     if k_pipe and (use_quadrant or not is_mxscale or k_pipe > K_WS):
         raise ValueError(
             f"[FlyDSL gfx1250] k_pipe={k_pipe} needs the mxscale row path and "
@@ -260,6 +326,7 @@ def launch_gemm_a8w8(
         + (f"_pd{k_pipe}" if k_pipe else "")
         + ("_bnt" if b_nt else "")
         + ("_ipf" if use_ipf else "")
+        + ("_iod" if iod_width else "")
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
@@ -279,6 +346,8 @@ def launch_gemm_a8w8(
     ):
         if const_expr(use_ipf):
             prefetch_kernel_code(num_waves)
+        if const_expr(short_decode or (iod_k == 1280 and fast >= 2) or row_panel):
+            i32_k = fx.Int32(iod_k)
         if const_expr(k_tail):
             # The ragged last tile needs no separate extent: every view spans
             # the whole K and boundary_check drops what lies past it.
@@ -291,6 +360,22 @@ def launch_gemm_a8w8(
 
         tid = fx.Int32(fx.thread_idx.x)
         bid_x, bid_y, bid_z = fx.block_idx
+        if const_expr(iod_width):
+            bid_x, bid_y, bid_z = iod.remap(
+                bid_x,
+                bid_y,
+                bid_z,
+                cluster_m,
+                cluster_n,
+                1,
+                tile_n,
+                iod_width,
+                0,
+                (fast & 1) and unit == 128 and iod_stripe == 1024,
+                iod_stripe or 1024,
+                iod_rows,
+                iod_run,
+            )
         kt_base = fx.Int64(bid_z) * fx.Int64(K_TILES) if split_k > 1 else None
         kt_base_i32 = fx.Int32(bid_z) * fx.Int32(K_TILES) if split_k > 1 else None
         bz64 = fx.Int64(bid_z) if const_expr(batched) else None
@@ -398,7 +483,7 @@ def launch_gemm_a8w8(
         W_SA = W_SB = gSA = atomSA = gSB = atomSB = blkSA = blkSB = None
         if const_expr(is_mxscale):
 
-            def _tdm1(gt, tile, lds_row, mask=0, k_outer=False):
+            def _tdm1(gt, tile, lds_row, mask=0, k_outer=False, nt=False):
                 """Single-warp 2-D scale atom, clamped by its own view.
 
                 ``gt`` spans the whole K, not one k-tile: the rest index the
@@ -412,7 +497,7 @@ def launch_gemm_a8w8(
                 outer axis; its rest has to come from that axis instead.
                 """
                 atom, coord = fx.rocdl.cdna5.make_tiled_tdm_atom(
-                    fx.rocdl.TensorLoad(),
+                    fx.rocdl.TensorLoad(cache_modifier=1 if nt else 0),
                     gt,
                     fx.make_layout(tile, (lds_row, 1)),
                     tile,
@@ -502,7 +587,68 @@ def launch_gemm_a8w8(
             pa = _buf_ptr(s)
             ktb = fx.Int32(kt) if kt_base is None else fx.Int32(kt) + kt_base_i32
             _tcopy(W_A, atomA, blkA, pa, A_TILE, A_BOX_STRIDE, STAGE_A, ktb)
-            _tcopy_2d(W_B, atomB, blkB, fx.add_offset(pa, STAGE_A), B_TILE, ktb)
+            if const_expr(iod_width):
+                col = fx.Int32(blk_n)
+                step = 8 if unit == 256 else 2
+                q = iod.extra_q(col, iod_k, unit, iod_stripe) + ktb * (
+                    tile_k // unit * step
+                )
+                domain = col // (iod_stripe or 1024)
+                if const_expr(iod_rows and iod_k == 8192 and unit == 256):
+                    # 512 columns per domain: four pages per panel, with
+                    # the same q[2] bit across all 32 K steps.
+                    q0 = iod.extra_q(col, iod_k, unit, iod_stripe)
+                    bits = fx.Int32(phases) >> (q0 >> 6)
+                    bits = bits ^ (fx.Int32(0) - ((domain ^ (q0 >> 2)) & 1))
+                    k_panel = ktb * (tile_k // unit)
+                    half = ((bits >> (k_panel >> 3)) ^ (k_panel >> 2)) & 1
+                else:
+                    phase = fx.Int32(fx.Int64(phases) >> fx.Int64((q >> 6) & 63))
+                    if const_expr(iod_k == 6144):
+                        phase = (q >= 4096).select(
+                            fx.Int32(high) >> ((q >> 6) & 31), phase
+                        )
+                    half = (domain ^ phase ^ (q >> 2) ^ (q >> 5)) & 1
+                base = (q << 15) + (half << 14) + (col % (16384 // unit)) * unit
+                if const_expr(tile_k == 512 and tile_n == 128):
+                    # Two 64-column granules per 256-K panel, two panels per
+                    # stage. Keep both physical strides in a single TDM load.
+                    tile = (2, (2, iod.GRAN))
+                    stride = (2 * iod.GRAN, (iod.GRAN, 1))
+                    view = _gv(gB_base, fx.Int64(base), tile, (iod.PITCH, (32768, 1)))
+                    atom, coord = fx.rocdl.cdna5.make_tiled_tdm_atom(
+                        fx.rocdl.TensorLoad(cache_modifier=1 if b_nt else 0),
+                        view,
+                        fx.make_layout(tile, stride),
+                        tile,
+                        num_warps=1,
+                    )
+                    atom = fx.atom_set_value(atom, "workgroup_mask", b_mask)
+                    blk = fx.zipped_divide(coord, tile)[None, (0, None)]
+                    _tcopy(
+                        W_B,
+                        atom,
+                        blk,
+                        fx.add_offset(pa, STAGE_A),
+                        tile,
+                        stride,
+                        STAGE_B,
+                        fx.Int32(0),
+                    )
+                else:
+                    if const_expr(tile_k > unit):
+                        box, pitch = (tile_k // 256, tile_n * 256), iod.PITCH
+                    elif const_expr(tile_n * unit >= 32768):
+                        box, pitch = (tile_n * unit // 16384, iod.GRAN), 32768
+                    else:
+                        box, pitch = (2, tile_n * unit // 2), tile_n * unit // 2
+                    view = _gv(gB_base, fx.Int64(base), box, (fx.Int64(pitch), 1))
+                    atom, blk = _tdm1(view, box, box[1], b_mask, nt=b_nt)
+                    _tcopy_2d(
+                        W_B, atom, blk, fx.add_offset(pa, STAGE_A), box, fx.Int32(0)
+                    )
+            else:
+                _tcopy_2d(W_B, atomB, blkB, fx.add_offset(pa, STAGE_A), B_TILE, ktb)
             if const_expr(is_mxscale and not preload):
                 _tcopy_2d(W_SA, atomSA, blkSA, fx.add_offset(pa, SA_OFF), SA_SHAPE, ktb)
                 _tcopy_2d(W_SB, atomSB, blkSB, fx.add_offset(pa, SB_OFF), SB_SHAPE, ktb)
@@ -567,9 +713,11 @@ def launch_gemm_a8w8(
 
         def load_b(buf, wn, ks):
             nbl = wnb // 16 + wn
-            b0 = fx.Int64(
-                STAGE_A + nbl * B_LDS_ROW + ks * 2048 + kgrp * 256 + lane16 * 16
-            )
+            if const_expr(iod_width and tile_k > unit):
+                off = (ks // 2) * (tile_n * 256) + nbl * 4096 + (ks % 2) * 2048
+            else:
+                off = nbl * B_LDS_ROW + ks * 2048
+            b0 = fx.Int64(STAGE_A + off + kgrp * 256 + lane16 * 16)
             return _load_frag16(buf, b0, 512)
 
         def _scale_ready(w):
@@ -1054,8 +1202,26 @@ def launch_gemm_a8w8(
             issue(i, i)
         n_steady = K_TILES - (num_buffers - 1)
         scale_regs = None
+        if const_expr(unroll_ring):
+            # Gather existing 256-K panels and fold ring indices at compile time.
+            steps = iod_k // tile_k
+            for j in range_constexpr(steps):
+                pbuf = _buf_ptr(j % num_buffers)
+                pipeline_fence(
+                    outstanding=min(num_buffers - 2, steps - 1 - j), use_cluster=False
+                )
+                refill = (
+                    j + num_buffers - 1
+                    if const_expr(j + num_buffers - 1 < steps)
+                    else None
+                )
+                compute_ktile(_bidx(pbuf), _scale_buf(pbuf, fx.Int32(j)), refill)
+                if const_expr(
+                    use_cluster and refill is not None and (j + 1) % num_buffers == 0
+                ):
+                    cluster.cluster_barrier()
 
-        if const_expr(ROW_SEED_PIPE):
+        elif const_expr(ROW_SEED_PIPE):
             pbuf0 = _buf_ptr(0)
             pipeline_fence(outstanding=(num_buffers - 2), use_cluster=False)
             _seed_row(_bidx(pbuf0), _scale_buf(pbuf0, fx.Int32(0)), 0, 0)
@@ -1111,6 +1277,19 @@ def launch_gemm_a8w8(
         accs = None
         if const_expr(is_mxscale):
             accs = [c_frags[idx].load() for idx in range_constexpr(n_acc)]
+        if const_expr(short_decode):
+            # Each lane owns eight consecutive output values on the same row.
+            for wm in range_constexpr(wmma_m_rep):
+                row = wmb + wm * 16 + lane16
+                if row < mn_oob:
+                    base = (blk_m64 + fx.Int64(row)) * ldc64 + blk_n64
+                    for wn in range_constexpr(wmma_n_rep):
+                        col = wnb + wn * 16 + kgrp * 8
+                        fx.ptr_store(
+                            accs[wm * wmma_n_rep + wn].to(out_cls),
+                            fx.add_offset(gC_base, base + fx.Int64(col)),
+                        )
+            return
         pipeline_fence(outstanding=0, use_cluster=use_cluster)
         if const_expr(not is_mxscale):
             accs = epilogue_apply_ptpc_scale(scale_regs)

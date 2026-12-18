@@ -1,0 +1,274 @@
+# SPDX-License-Identifier: MIT
+"""Single-copy MXFP8 32x32 B placement for gfx1250 SPX + NPS1.
+
+Use place() on preshuffled weights for benchmarks or iod_linear for in-place
+checkpoint loading. Probe and pack before graph capture. All M values share
+one physical layout per (N,K); only launch parameters change with M.
+"""
+
+import csv
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+import torch
+
+GRAN = 16384
+PAGE = 2 << 20
+PITCH = 256 << 10
+
+
+def _profiles():
+    root = Path(__file__).resolve().parents[2] / "configs"
+    layouts, profiles = {}, {}
+    for kind in ("layouts", "profiles"):
+        with (root / f"gfx1250_mxfp8_32x32_iod_{kind}.csv").open() as f:
+            for row in csv.DictReader(f):
+                nk = int(row["N"]), int(row["K"])
+                if row["iod_layout"] != "v1":
+                    raise ValueError(f"unsupported IOD layout for {nk}")
+                if kind == "layouts":
+                    if nk in layouts:
+                        raise ValueError(f"duplicate IOD layout for {nk}")
+                    layouts[nk] = int(row["iod_unit_k"]), int(row["iod_stripe"])
+                else:
+                    key = (int(row["M"]), *nk)
+                    if nk not in layouts or key in profiles:
+                        raise ValueError(f"invalid IOD profile for {key}")
+                    profiles[key] = (
+                        row["kernelName"],
+                        int(row["iod_order"]),
+                        int(row["iod_fast"]),
+                    )
+    return layouts, profiles
+
+
+BLOCK_LAYOUTS, _BLOCK_PROFILES = _profiles()
+
+
+@dataclass(frozen=True)
+class PlacedWeight:
+    storage: torch.Tensor
+    shape: tuple
+    phases: int
+    unit: int = 0
+    high: int = 0
+    fast: int = 0
+    stripe: int = 0
+    order: int = 0
+
+
+def block_profile(m, weight):
+    """Untuned M uses a nonpersistent grid with no divisibility constraint."""
+    n, k = weight.shape
+    if m <= 0 or BLOCK_LAYOUTS.get((n, k)) != (weight.unit, weight.stripe):
+        raise ValueError("incompatible IOD weight or M")
+    profile = _BLOCK_PROFILES.get((m, n, k))
+    if profile is not None:
+        name, order, fast = profile
+    elif weight.unit == 256 and k < 4096:
+        # The decode tile below needs four complete 1024-K stages.
+        name = "flydsl_bmm_mxfp8_32_wmma_t64x128x256_mw2_nw2_nb3_sk1_cm1_cn1"
+        order, fast = 1, 2
+    elif weight.unit == 256:
+        name = "flydsl_bmm_mxfp8_32_wmma_t16x32x1024_mw1_nw2_nb4_sk1_cm1_cn1"
+        order, fast = 1, 1
+    elif m < 256:
+        name = "flydsl_bmm_mxfp8_32_wmma_t16x128x128_mw1_nw4_nb3_sk1_cm1_cn1"
+        order, fast = 1, 0
+    elif (n, k) == (8192, 1280):
+        name = "flydsl_bmm_mxfp8_32_wmma_t64x256x128_mw1_nw4_nb4_sk1_cm1_cn1"
+        order, fast = 1, 2
+    else:
+        name = "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm1_cn2"
+        order, fast = 1, 3 if k == 1280 else 1
+    return name, replace(weight, order=order, fast=fast)
+
+
+def extra_q(col, k, unit, stripe):
+    local = col // (2 * stripe) * stripe + col % stripe
+    group = 512 if unit == 256 else 256
+    return local // group * (group * k // GRAN) + local % group // (GRAN // unit)
+
+
+def storage_size(n, k, stripe):
+    slab = max(1024, 2 * stripe)
+    return (((n + slab - 1) // slab) * slab * k + PAGE - 1) // PAGE * PAGE
+
+
+def probe_layout(storage, shape, unit, stripe):
+    from .kernels.iod.probe import probe_pages
+
+    n, k = shape
+    pages = range(storage.numel() // PAGE)
+    phases = probe_pages(storage.data_ptr(), pages, storage.device)
+    if phases is None:
+        phases = probe_pages(storage.data_ptr(), pages, storage.device)
+    if phases is None:
+        raise RuntimeError("unstable IOD phase probe; cannot place B")
+    mask = sum(int(bit) << i for i, bit in enumerate(phases))
+    high = mask >> 64
+    mask = (mask + (1 << 63)) % (1 << 64) - (1 << 63)
+    with torch.device("cpu"):
+        width = GRAN // unit
+        col = torch.arange(n // width)[:, None] * width
+        q = extra_q(col, k, unit, stripe) + torch.arange(k // unit) * (
+            8 if unit == 256 else 2
+        )
+        half = (
+            (col // stripe) ^ (q >> 2) ^ (q >> 5) ^ torch.as_tensor(phases)[q >> 6]
+        ) & 1
+        idx = (2 * q + half).flatten()
+    if idx.unique().numel() != idx.numel() or idx.max() >= storage.numel() // GRAN:
+        raise ValueError("invalid IOD placement")
+    return mask, high, idx
+
+
+def place(shuffled, unit=None, *, stripe=0, page_offset=0):
+    """Pack once before graph capture, after the standard (16,16) shuffle."""
+    shape = tuple(shuffled.shape)
+    layout = BLOCK_LAYOUTS.get(shape)
+    if layout is None or unit not in (None, layout[0]) or stripe not in (0, layout[1]):
+        raise ValueError(f"expected fixed (unit, stripe)={layout} for IOD B {shape}")
+    unit, stripe = layout
+    if (
+        not shuffled.is_cuda
+        or not shuffled.is_contiguous()
+        or shuffled.element_size() != 1
+    ):
+        raise ValueError("expected a contiguous DSv4 FP8 matrix on gfx1250")
+    n, k = shuffled.shape
+    size = storage_size(n, k, stripe)
+    device = shuffled.device
+    with torch.cuda.device(device):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("pack B before graph capture")
+        if not torch.cuda.get_device_properties(device).gcnArchName.startswith(
+            "gfx1250"
+        ):
+            raise ValueError("requires gfx1250")
+        # HIP 7.16 contiguous allocations are uncached. Measure the phase
+        # of every page of this ordinary, cacheable allocation instead.
+        if not 0 <= page_offset <= 16:
+            raise ValueError("page_offset must be between 0 and 16")
+        buf = torch.empty(
+            size + PAGE * (1 + page_offset), dtype=torch.uint8, device=device
+        )
+        off = -buf.data_ptr() % PAGE + page_offset * PAGE
+        storage = buf[off : off + size]
+        storage.zero_()
+        mask, high, idx = probe_layout(storage, shape, unit, stripe)
+        width = GRAN // unit
+        idx = idx.to(device)
+        panels = shuffled.view(torch.uint8).view(
+            n // width, width // 16, k // unit, unit * 16
+        )
+        storage.view(-1, GRAN)[idx] = panels.transpose(1, 2).reshape(-1, GRAN)
+        return PlacedWeight(storage, (n, k), mask, unit, high, stripe=stripe)
+
+
+def coords(cid, count, width, group, rotation, select, run=1):
+    """Permute complete octets of clusters, keeping the unpaired slab intact."""
+    paired = width // (2 * group) * (2 * group)
+    end = count * paired
+    # Group the last (odd) slab after all full slabs in the flattened grid.
+    phase = (cid + rotation) & 7
+    if width == 28 and group == 4 and run > 1 and count % 2 == 0:
+        # Keep one B column per stripe on each XCD across all M rows.
+        # In the unpaired stripe the two domains share a column, not a row.
+        octet = cid >> 3
+        block = octet // run
+        row = select(
+            cid < end,
+            (block // 3) * run + octet % run,
+            (octet - count * 3) * 2 + (phase >> 2),
+        )
+        col = select(cid < end, (block % 3) * 8 + phase, 24 + (phase & 3))
+        return row, col
+    rank = (cid & -8) + ((phase & 3) << 1) + (phase >> 2)
+    if paired % 8:
+        rank = select(cid < (end & -8), rank, cid)
+    if run > 1:
+        # Visit `run` M clusters before moving on to the next pair of B tiles.
+        row = rank // (paired * run) * run + ((rank >> 1) % run)
+        col = rank // (run * 2) % (paired // 2) * 2 + (rank & 1)
+    else:
+        row = rank // paired
+        col = rank % paired
+    col = col // (2 * group) * (2 * group) + ((col >> 1) % group) + (col & 1) * group
+    if width != paired:
+        tail = width - paired
+        row = select(cid < end, row, (cid - end) // tail)
+        col = select(cid < end, col, paired + (cid - end) % tail)
+    return row, col
+
+
+def tail_first_col(cid, rotation, select):
+    """Launch the unpaired columns first, then six domain-aligned octets."""
+    col = select(cid < 2, 48 + cid, ((cid - 2) & -8) + ((cid + rotation) & 7))
+    # Swap adjacent columns in the second domain to stagger the two B reads.
+    return col ^ ((col >> 2) & 1)
+
+
+def remap(
+    x,
+    y,
+    z,
+    cm,
+    cn,
+    ck,
+    tn,
+    ny,
+    xcd=0,
+    m_first=False,
+    stripe=1024,
+    rows=0,
+    run=1,
+    tail_first=False,
+):
+    import flydsl.expr as fx
+
+    from .kernels.iod.device import launch_rotation
+
+    nx = fx.Int32(fx.grid_dim.x) // cm
+    nz = fx.Int32(fx.grid_dim.z) // ck
+    cid = (fx.Int32(z) // ck * ny + fx.Int32(y) // cn) * nx + fx.Int32(x) // cm
+    rot = launch_rotation()
+    if tail_first:
+        assert rows == 1 and ny == 50 and stripe == 4 * tn * cn
+        col = tail_first_col(fx.Int32(y) // cn, rot, lambda c, a, b: c.select(a, b))
+        return x, col * cn + fx.Int32(y) % cn, z
+    if rows:
+        row, col = coords(
+            cid, rows, ny, stripe // (tn * cn), rot, lambda c, a, b: c.select(a, b), run
+        )
+        # Flatten the grid's M chunks; split-K and batch are both one.
+        return row * cm + fx.Int32(x) % cm, col * cn + fx.Int32(y) % cn, fx.Int32(0)
+    if m_first and ny % (2 * (1024 // tn)) == 0:
+        phase = (cid + rot) & 7
+        rank = (cid & -8) + ((phase & 3) << 1) + (phase >> 2)
+        rank = (cid < ((nx * ny) & -8)).select(rank, cid)
+        group = 1024 // tn
+        pair = (rank >> 1) // nx
+        col = (pair // group) * (2 * group) + (rank & 1) * group + pair % group
+        return (rank >> 1) % nx, col, z
+    row, col = coords(
+        cid, nx * nz, ny, stripe // (tn * cn), rot, lambda c, a, b: c.select(a, b)
+    )
+    if xcd and ny == 2:
+        # Keep consecutive M rows on each XCD within its assigned domain.
+        rows = nx * nz
+        lane = (cid + rot) & 3
+        mapped = lane * (rows >> 2) + (cid >> 3)
+        row = ((rows & 3) == 0).select(mapped, row)
+    return (
+        (row % nx) * cm + fx.Int32(x) % cm,
+        col * cn + fx.Int32(y) % cn,
+        (row // nx) * ck + fx.Int32(z) % ck,
+    )
+
+
+def half_offset(q, domain, phases):
+    import flydsl.expr as fx
+
+    phase = fx.Int32(phases >> fx.Int64(q >> 6))
+    return ((phase ^ domain ^ (q >> 2) ^ (q >> 5)) & 1) << 14

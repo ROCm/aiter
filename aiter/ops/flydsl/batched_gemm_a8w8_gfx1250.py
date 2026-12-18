@@ -465,8 +465,7 @@ def _check_bmm_operands(
         )
     if tuple(Out.shape) != (m, b, n):
         raise RuntimeError(
-            f"[FlyDSL gfx1250 bmm] Out must be [{m}, {b}, {n}], "
-            f"got {tuple(Out.shape)}"
+            f"[FlyDSL gfx1250 bmm] Out must be [{m}, {b}, {n}], got {tuple(Out.shape)}"
         )
     if XQ.element_size() != 1 or WQ.element_size() != 1:
         raise RuntimeError("[FlyDSL gfx1250 bmm] XQ/WQ must be 1-byte fp8 storage")
@@ -572,6 +571,16 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
     Without ``kernel_name``, a prefill-sized M runs the compute-bound kernel
     (``pick_bmm_mx32_compute_kernel_name``), fused quant included.
     """
+    from .iod_gemm import BLOCK_LAYOUTS, PlacedWeight
+
+    placed = WQ if isinstance(WQ, PlacedWeight) else None
+    if placed is not None:
+        n, k = placed.shape
+        if BLOCK_LAYOUTS.get((n, k)) != (placed.unit, placed.stripe):
+            raise ValueError("incompatible 32x32 IOD weight layout")
+        if not w_scale_32x32 or y_scale_out is not None:
+            raise ValueError("IOD BMM requires 32x32 block scales and unfused output")
+        WQ = placed.storage[: n * k].view(1, n, k).view(XQ.dtype)
     fused = y_scale_out is not None
     m, b, n, k, out_dtype = _check_bmm_operands(
         "mxfp8_32", XQ, WQ, Out, fused_fp8_out=fused
@@ -600,11 +609,20 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
     w_shape = (b, n // 32, k_blocks) if w_scale_32x32 else (b, n, k_blocks)
     _check_e8m0(w_scale, "w_scale", "FlyDSL gfx1250 bmm", w_shape)
 
+    if placed is not None and not kernel_name and out_dtype != "f16" and m:
+        from .iod_gemm import block_profile
+
+        kernel_name, placed = block_profile(m, placed)
+
     name = (
         kernel_name
         or pick_bmm_mx32_compute_kernel_name(b, m, n, k)
         or pick_bmm_mx32_kernel_name(b, m, n, k, w_scale_32x32)
     )
+    if placed is not None and not (
+        is_compute_wmma_kernel_name(name) or parse_bmm_mx32_kernel_name(name)
+    ):
+        raise ValueError("unsupported IOD kernel")
     if is_compute_wmma_kernel_name(name):
         if fused and not fused_quant_kernel_ok(name):
             raise ValueError(
@@ -617,7 +635,7 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
 
             run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
                 XQ[:, 0],
-                WQ[0],
+                placed if placed is not None else WQ[0],
                 x_scale[:, 0].view(dtypes.fp8_e8m0),
                 w_scale[0].view(dtypes.fp8_e8m0),
                 Out[:, 0],
@@ -665,6 +683,35 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
     k_pipe = cfg["k_pipe"]
     b_nt = bool(cfg["b_nt"])
     out_is_f16 = 1 if out_dtype == "f16" else 0
+    extra = ()
+    if placed is not None:
+        if (
+            b != 1
+            or k_tail
+            or not (
+                (placed.unit == 128 and tile_k == 128 and tile_n in (128, 256))
+                or (placed.unit == 256 and tile_k == 256 and tile_n in (64, 128, 256))
+                or (placed.unit == 256 and tile_k in (512, 1024) and tile_n in (32, 64))
+                or (placed.unit == 256 and tile_k == 512 and tile_n == 128)
+            )
+        ):
+            raise ValueError(f"incompatible IOD BMM tile: {name!r}")
+        if placed.stripe % (tile_n * cn) or n < 2 * placed.stripe:
+            raise ValueError("IOD stripes must contain whole N clusters")
+        extra = (
+            n // (tile_n * cn),
+            placed.phases,
+            k,
+            placed.unit,
+            placed.high,
+            placed.fast,
+            placed.stripe,
+        )
+        if placed.order > 1:
+            rows = (m + tile_m * cm - 1) // (tile_m * cm)
+            if rows % placed.order:
+                raise ValueError("BMM IOD run must divide the number of M tiles")
+            extra += (rows, placed.order)
     bmm_spec = (
         tile_m,
         tile_n,
@@ -726,7 +773,8 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         fused,  # fuse_quant_out
         k_pipe,
         b_nt,
-        specialization_key=bmm_spec,
+        *extra,
+        specialization_key=bmm_spec + extra,
     )
     return Out
 

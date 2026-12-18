@@ -228,7 +228,66 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     ``rotate_n`` (kernelName ``_rn``; compute, ``_ps``, batch 1): each cluster
     row starts its persistent N strip at a different tile.
     """
+    from .iod_gemm import PlacedWeight
+
     compute_bound = is_compute_wmma_kernel_name(kernel_name)
+    iod = ()
+    if isinstance(WQ, PlacedWeight):
+        n, k = WQ.shape
+        from .iod_gemm import BLOCK_LAYOUTS
+
+        pair = compute_kernel_k_pair(num_buffers, tile_n, tile_m) == 2
+        paired = (
+            pair
+            and persistent_n_tiles == 1
+            and (
+                (WQ.unit == 256 and n == 5120 and tile_n in (128, 256))
+                or (WQ.unit == 128 and k == 1280 and tile_n == 128)
+            )
+        )
+        split_panel = (
+            (n, k, split_k, tile_n) == (5120, 8192, 2, 256) and fused_splitk and paired
+        )
+        if (
+            not compute_bound
+            or not w_scale_32x32
+            or scale_block != 32
+            or batch != 1
+            or BLOCK_LAYOUTS.get((n, k)) != (WQ.unit, WQ.stripe)
+            or (split_k != 1 and not split_panel)
+            or tile_k != 128
+            or not (paired or (tile_n == 256 and WQ.unit == 128))
+            or xcd_swizzle
+            or rotate_n
+            or a_preshuffle
+            or a_scale_preshuffled
+            or y_scale_out is not None
+            or WQ.storage.device != XQ.device
+            or (not n_major and WQ.stripe % (tile_n * cluster_n))
+            or n % (tile_n * cluster_n * persistent_n_tiles)
+            or n % (2 * WQ.stripe * persistent_n_tiles)
+            and persistent_n_tiles > 1
+        ):
+            raise ValueError("incompatible block IOD launch")
+        iod = (n // (tile_n * cluster_n * persistent_n_tiles), WQ.phases, k)
+        if compute_bound:
+            iod += (cluster_m,)
+            if WQ.unit:
+                rows = (
+                    (XQ.shape[0] + tile_m - 1) // tile_m + cluster_m - 1
+                ) // cluster_m
+                run = WQ.order if WQ.order > 0 and rows % WQ.order == 0 else 1
+                iod += (WQ.unit, WQ.high, WQ.stripe, rows, run)
+                # A single M cluster spans the grid; launch the two unmatched
+                # N clusters before the six complete octets of the 3x2 grid.
+                if (
+                    (XQ.shape[0], n, k) == (768, 25600, 6144)
+                    and (tile_m, cluster_m, cluster_n) == (256, 3, 2)
+                    and num_buffers == 4
+                    and persistent_n_tiles == 1
+                ):
+                    iod += (True,)
+        WQ = WQ.storage[: n * k].view(n, k)
     fuse_quant = y_scale_out is not None
     # Constexpr launch arguments: the AOT cache compares them by value, where
     # False and 0 differ.
@@ -636,7 +695,8 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             *specialization,
             batch,
             *tail,
-            specialization_key=specialization + tail,
+            *iod,
+            specialization_key=specialization + tail + iod,
         )
     else:
         specialization = constexpr_args + (
