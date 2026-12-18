@@ -311,25 +311,28 @@ def test_ergo_large_m_bf16_rows_specs(inter_dim):
         assert len({large_m_runtime_knobs(c) for c in configs}) == 1, mtpr
         for config in configs:
             assert config.fused_stage1.dedup_rows, (mtpr, config)
-            # Four combine waves a token: only the per-expert norm adds their parts' sums of squares.
-            assert config.fused_stage2.comb_split == 4, (mtpr, config)
+            # Four combine waves a token under the per-expert norm alone: only its waves add their parts' sums of
+            # squares, so the plain post-norm keeps one.
+            assert config.fused_stage2.comb_split == 1, (mtpr, config)
+            assert config.fused_stage2.comb_split_pe == 4, (mtpr, config)
             assert config.fused_stage1.khalf_pipe, (mtpr, config)
             assert post_norm_supported(config, per_expert=True)
-            assert not post_norm_supported(config)
-            _, c_spec = large_m_kernel_specs(
-                config,
-                model_dim=8192,
-                inter_dim=inter_dim,
-                topk=8,
-                npes=8,
-                mtpr=mtpr,
-                experts_per_rank=32,
-                num_valid_max=num_valid_max,
-                post_norm=True,
-                post_norm_per_expert=True,
-                bf16_rows=True,
-            )
-            assert dict(c_spec)["split"] == 4
+            assert post_norm_supported(config)
+            for per_expert, split in ((True, 4), (False, None)):
+                _, c_spec = large_m_kernel_specs(
+                    config,
+                    model_dim=8192,
+                    inter_dim=inter_dim,
+                    topk=8,
+                    npes=8,
+                    mtpr=mtpr,
+                    experts_per_rank=32,
+                    num_valid_max=num_valid_max,
+                    post_norm=True,
+                    post_norm_per_expert=per_expert,
+                    bf16_rows=True,
+                )
+                assert dict(c_spec).get("split") == split, (mtpr, per_expert)
 
 
 def _w1_scale_kinds():
@@ -1272,6 +1275,7 @@ _LATE_KNOBS = (
     "epi_tight",
     "khalf_pipe",
     "xcd_n2",
+    "comb_split_pe",
 )
 
 

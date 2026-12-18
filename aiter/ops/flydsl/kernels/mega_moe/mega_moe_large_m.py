@@ -71,6 +71,7 @@ from .mega_moe_config import (
     LARGE_M_MIN_TOKENS,
     LARGE_M_MTPRS,
     MegaMoEConfig,
+    combine_split,
     fused_layout_supported,
     fused_quant,
     large_m_buckets,
@@ -3443,8 +3444,9 @@ def large_m_kernel_specs(
         c_spec += (("tok_wait", True),)
     if k2.route_i8:
         c_spec += (("route_i8", True),)
-    if k2.comb_split > 1:
-        c_spec += (("split", int(k2.comb_split)),)
+    split = combine_split(config, post_norm_per_expert)
+    if split > 1:
+        c_spec += (("split", int(split)),)
     if post_norm:
         c_spec += (("post_norm", True),)
         if post_norm_zero_centered:

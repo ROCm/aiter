@@ -807,6 +807,9 @@ class FusedStage2Knobs:
     # or below the workgroup count, so every block is claimed by a workgroup that left GEMM2. With the per-expert
     # post-norm a token's waves add their parts' sums of squares (one workgroup barrier a block).
     comb_split: int = 1
+    # comb_split under the per-expert post-norm (0: comb_split). The plain post-norm refuses a split, so a tune that
+    # splits only here keeps it.
+    comb_split_pe: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -1002,6 +1005,12 @@ def large_m_buckets(mtpr: int) -> tuple[int, ...]:
     """
     first = nearest_token_bucket(LARGE_M_MIN_TOKENS, FUSED_TOKEN_BUCKETS)
     return tuple(b for b in FUSED_TOKEN_BUCKETS if first <= b <= mtpr)
+
+
+def combine_split(config: "MegaMoEConfig", per_expert: bool = False) -> int:
+    """The waves a large-input Combine token takes (per_expert: under the per-expert post-norm)."""
+    k2 = config.fused_stage2
+    return k2.comb_split_pe if per_expert and k2.comb_split_pe else k2.comb_split
 
 
 def post_norm_supported(config: "MegaMoEConfig", per_expert: bool = False) -> bool:
@@ -2516,9 +2525,9 @@ def _tune_ergo_ep8_large(config: MegaMoEConfig) -> MegaMoEConfig:
     1024 (uniform routing); 713 -> 481 at 128, 1029 -> 688 at 512, 1628 -> 1016 at 1024 (Zipf 0.3). Every bucket
     takes it: streamed W1 (b_nt 3), more or fewer producer CTAs and other early-GEMM2 exits measured within noise
     or slower.
-    Four waves a combine token (each a quarter of the row's norm sums and reduce): a token's per-expert norm reads
-    its 8 routes twice, one wave's serial chain; on Ergo serving routes 426 -> 374 us a layer at 128 rows a rank
-    (-12%), -10% at 256, -7% at 512, -2% at 1024.
+    Four waves a combine token under the per-expert norm (each a quarter of the row's norm sums and reduce; the
+    plain post-norm keeps one): a token's per-expert norm reads its 8 routes twice, one wave's serial chain; on Ergo
+    serving routes 426 -> 374 us a layer at 128 rows a rank (-12%), -10% at 256, -7% at 512, -2% at 1024.
     K-half-major GEMM1 steps (no second W1 buffer: 33 instead of 57 spilled VGPRs, no W1 drain at the K-loop head):
     -2.5% at 128 rows, -1.2% at 256, -0.7% at 512, -0.6% at 1024.
     """
@@ -2533,7 +2542,7 @@ def _tune_ergo_ep8_large(config: MegaMoEConfig) -> MegaMoEConfig:
             route_i8=False,
             unit128=0,
             unit128_a_look=0,
-            comb_split=4,
+            comb_split_pe=4,
         ),
     )
 
