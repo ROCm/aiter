@@ -448,7 +448,10 @@ def _build(num_heads, max_seqlen_q, causal, write_final_lse):
                 # three aligned 16-byte chunks. Six waves cover all 32 tokens.
                 gather_tid = _defer_to_use(tid) if ROW_TILES >= 7 else tid
                 if wave < GATHER_WAVES:
-                    (token, column_group) = fx.idx2crd(gather_tid, fx.make_layout((KV_TILE_SIZE, GATHER_LANES), (GATHER_LANES, 1)))
+                    token, column_group = fx.idx2crd(
+                        gather_tid,
+                        fx.make_layout((KV_TILE_SIZE, GATHER_LANES), (GATHER_LANES, 1)),
+                    )
 
                     page_base = (
                         fx.inttoptr(kv.type, page_addresses_lds[token])
@@ -459,7 +462,10 @@ def _build(num_heads, max_seqlen_q, causal, write_final_lse):
                     # groups. All eight 16B bank slots occur once per lane octet.
                     swap = (fx.get_scalar(column_group) // 4) % 2
                     for chunk in range_constexpr(GATHER_CHUNKS):
-                        byte_offset = fx.get_scalar(column_group) * GATHER_BYTES + chunk * VECTOR_BYTES
+                        byte_offset = (
+                            fx.get_scalar(column_group) * GATHER_BYTES
+                            + chunk * VECTOR_BYTES
+                        )
                         # Keep 64-bit addressing for production pools >4 GiB.
                         packed = (
                             loop_state["prefetch"][chunk]
@@ -715,9 +721,7 @@ def _build(num_heads, max_seqlen_q, causal, write_final_lse):
 
                     if partial_row >= 0:
                         # Split request: FP32 slot in the reduce's partial buffer.
-                        out_row = (
-                            fx.Int64(partial_row) * num_heads + row
-                        )
+                        out_row = fx.Int64(partial_row) * num_heads + row
                         partial_values = fx.make_fragment_like(row_output)
                         partial_values.store(normalized)
                         fx.copy(
