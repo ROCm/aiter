@@ -26,7 +26,7 @@ The host classes are in `aiter/ops/flydsl/`:
 | `one_shot_allreduce.py` | `OneShotAllReduce` and `OneShotAllReduceRMSNorm`, the host classes for the one-shot kernel. |
 | `quick_allreduce.py` | `FlyQuickAllReduce` and `FlyQuickAllReduceRMSNorm`, the host classes for the mesh and the ring (and, fused only, the pull). |
 | `pull_allreduce_rmsnorm.py` | `PullAllReduceRMSNorm`, the engine behind `FlyQuickAllReduceRMSNorm(algorithm="pull")`. |
-| `allreduce_policy.py` | The limits and the values each kernel can build, the policy records, and the tables: the payload-size boundaries between the three kernels and the tuning ladders, for the plain and the fused all-reduce. |
+| `allreduce_policy.py` | The limits and the values each kernel can build, the policy records, and the tables: the payload-size boundaries between the three kernels and the tuning ladders, for the plain and the fused all-reduce, and the payload windows of the INT4 sequence-parallel collectives. |
 | `comm_collectives_host_shared.py` | IPC inbox setup, link detection and other host helpers. |
 
 The dispatchers are in `aiter/dist/device_communicators/`:
@@ -36,6 +36,7 @@ The dispatchers are in `aiter/dist/device_communicators/`:
 | `custom_all_reduce.py` | `CustomAllreduce`. It owns the exact one-shot, plain and fused. |
 | `quick_all_reduce.py` | `QuickAllReduce`. It owns the quantized mesh and ring, plain and fused. |
 | `flydsl_backends.py` | `FlyDSLAllReduceRMSNorm`, the fused backend. `CustomAllreduce` and `QuickAllReduce` each own one instance. |
+| `sp_collectives.py` | `SequenceParallelCollectives`, the INT4 sequence-parallel reduce-scatter and all-gather router (`create_sp_collectives`). |
 
 ## Kernels
 
@@ -92,6 +93,35 @@ device order. The single-phase modes, and the all-reduce sizes that the ladder
 gives the same `super_tile=1` engine, share that engine's colors and inbox
 slots. Calls on independent streams therefore need an event dependency; one
 order for all launches holds for every ladder.
+
+A sequence-parallel caller that also has an exact collective for the same layout
+does not call these modes itself. `aiter/dist/device_communicators/sp_collectives.py`
+chooses, by payload size:
+
+- `aiter.dist.device_communicators.sp_collectives.create_sp_collectives(quick)`
+  is the supported entry point. It is a collective (every rank calls it,
+  outside graph capture). The ranks compare their windows first. It returns a
+  `SequenceParallelCollectives`, or `None` if FlyDSL is unavailable, a rank has
+  no window in `SP_INT4_WINDOWS`, the windows differ, or `compile_sp` fails, in
+  which case every rank gets `None`.
+- `reduce_scatter(inp)` and `all_gather(inp)` return a tensor when the bytes of
+  the full tensor (the reduce-scatter input, the all-gather output) are inside
+  the window, and `None` otherwise. They also return `None` for another dtype,
+  a tensor that is not 2-D, or (reduce-scatter) a `T` that does not divide by
+  the group size. So does a padded tensor of 4 GiB or more, or of more than
+  twice the full tensor's bytes (`MAX_PADDING_RATIO`).
+- `None` means the caller continues with its exact collective. The decision
+  depends on the shape, dtype, window and platform only, so every rank decides
+  alike.
+- The router pads each rank's block with zero rows to a whole number of 32 KiB
+  tiles (for hidden 2560: a multiple of 16, 8 or 4 rows at TP 2, 4 or 8),
+  copies a misaligned or non-contiguous input, and returns the unpadded
+  result. It zeroes only the padding rows. The window does not count the
+  padding, so a block of a few rows is never served because its padding fills
+  whole tiles.
+
+`SP_INT4_WINDOWS` has one row: gfx950, xGMI, TP2, from 8 MiB up. There is no
+environment override.
 
 ### Ring
 
@@ -168,6 +198,10 @@ levels:
    maximum of `None` means no upper limit. A missing or empty window disables
    the algorithm. A payload that is in no window goes to `cross_device_reduce`
    or RCCL. `FamilyPolicy.select()` gives the algorithm for a payload size.
+
+   The sequence-parallel INT4 collectives have their own table,
+   `SP_INT4_WINDOWS`, with one `Window` for each arch, link type and world
+   size (see the mesh section above).
 
    The mesh and the ring run only with the INT4 quantization regime, and their
    windows do not overlap. The one-shot is exact and runs in both modes. With
@@ -550,6 +584,19 @@ default run is one process group at TP2 that runs every check except the
 slow-reader test. `--full` runs every world size that fits, one process group
 each, and the slow-reader test. `--tp` names the world sizes, and `-s` adds the
 timed sweep.
+
+`op_tests/multigpu_tests/test_flydsl_sp_collectives.py` checks the router:
+
+- Default run: one process group at TP2, with the factory and the platform
+  window, payloads below the window, and CUDA graph replay.
+- `--full` adds TP4, a router built over an engine with a window that admits
+  every size. In each group it also times the router, the engine on an input
+  padded by the test and RCCL, with a markdown summary.
+- Both world sizes check accuracy against the exact result, bit identity with
+  the engine on an input padded by the test, and zero padding rows.
+- `--tp` names the world sizes.
+
+`tests/test_sp_collectives.py` checks the routing and padding rules on the CPU.
 
 ## Notes
 
