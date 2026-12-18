@@ -549,7 +549,14 @@ def test_unit_fresh_buckets(layout, quant):
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 @pytest.mark.parametrize(
     "layout",
-    ("v4_pro_ep8", "v41_flash_ep8", "v41_flash_ep4", "v41_flash_ep2", "kimi_k3_ep8"),
+    (
+        "v4_pro_ep8",
+        "v41_flash_ep8",
+        "v41_flash_ep4",
+        "v41_flash_ep2",
+        "r1_v3_ep8",
+        "kimi_k3_ep8",
+    ),
 )
 def test_large_m_capacities_share_one_tune(layout, quant):
     """Every layout builds the large-input kernel at every LARGE_M_MTPRS capacity, each launching at a token bucket
@@ -733,7 +740,8 @@ def test_large_m_capacities_share_one_tune(layout, quant):
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 @pytest.mark.parametrize(
-    "layout", ("v4_pro_ep8", "v41_flash_ep8", "v41_flash_ep4", "v41_flash_ep2")
+    "layout",
+    ("v4_pro_ep8", "v41_flash_ep8", "v41_flash_ep4", "v41_flash_ep2", "r1_v3_ep8"),
 )
 def test_large_m_small_calls_take_the_min_tokens_config(layout, quant):
     """A large-input call of fewer than LARGE_M_MIN_TOKENS rows launches the config of LARGE_M_MIN_TOKENS, one the
@@ -1629,6 +1637,7 @@ _ROUTED_LAYOUTS = {
         for world, redundants in V41_FLASH_REDUNDANT.items()
         for redundant in redundants
     },
+    "r1_v3_ep8": R1_V3_SHAPE,
     # EP8 Kimi-K3: 896 experts (112 a rank), top-16, 3584x3072 (_ROUTED_INSTANCE_KW: SiTUv2).
     "kimi_k3_ep8": {
         "world_size": 8,
@@ -1639,8 +1648,13 @@ _ROUTED_LAYOUTS = {
     },
 }
 # The MegaMoEV2 arguments besides the shape a routed layout's instance takes: top-6 with SwiGLU clamped at 10 unless
-# listed; EP8 Kimi-K3 runs top-16 with SiTUv2 (the K3 checkpoint's constants) without a clamp.
+# listed; EP8 DeepSeek-R1 / V3 runs top-8 without a clamp, EP8 Kimi-K3 top-16 with SiTUv2 (the K3 checkpoint's
+# constants) without a clamp.
 _ROUTED_INSTANCE_KW = {
+    "r1_v3_ep8": {
+        "topk": R1_V3_SHAPE["topk"],
+        "swiglu_limit": KIMI_K26["swiglu_limit"],
+    },
     "kimi_k3_ep8": {
         "topk": 16,
         "swiglu_limit": 0.0,
@@ -2127,7 +2141,7 @@ _ROUTED_FUSED_DIGESTS = {
 
 
 def _fused_digest_table(layout, quant):
-    shape = {**_ROUTED_LAYOUTS, "r1_v3_ep8": R1_V3_SHAPE}[layout]
+    shape = _ROUTED_LAYOUTS[layout]
     table = {}
     for mtpr in (256, 512):
         for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
@@ -2154,6 +2168,23 @@ def test_r1_v3_quants_take_one_tune():
     assert _fused_digest_table("r1_v3_ep8", "a8w4") == _fused_digest_table(
         "r1_v3_ep8", "a4w4"
     )
+
+
+@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
+def test_r1_v3_large_m_configs(quant):
+    """EP8 R1 / V3 large-input kernels (both quants) send a token row to a destination once and take the 128-row
+    GEMM2 units, K-half-major GEMM1 K-steps (khalf_pipe) and the leaner epilogues (epi_lean bit 4, epi_vec) at every
+    capacity (32768 included: with unit128 GEMM2 skip_pad fits there).
+    """
+    for mtpr in LARGE_M_MTPRS:
+        for bucket in large_m_buckets(mtpr):
+            config = select_fused_config(bucket, mtpr, quant=quant, **R1_V3_SHAPE)
+            k1, k2 = config.gemm1_knobs, config.gemm2_knobs
+            assert k1.dedup_rows, (mtpr, bucket)
+            assert k2.skip_pad and k2.unit128 == 1, (mtpr, bucket)
+            assert k2.unit128_a_look == 1, (mtpr, bucket)
+            assert k1.khalf_pipe, (mtpr, bucket)
+            assert k1.epi_lean & 16 and k2.epi_vec, (mtpr, bucket)
 
 
 # Muse Spark's large-input A4W4 configs at every capacity and bucket.
@@ -2679,8 +2710,15 @@ def test_large_m_cu_fit():
     keys = ("world_size", "experts_per_rank", "model_dim", "inter_dim", "topk", "quant")
     layouts = {tuple(job[k] for k in keys) for job in aot.production_jobs()}
     layouts |= {
-        (s["world_size"], s["experts_per_rank"], s["model_dim"], s["inter_dim"], 6, q)
-        for s in _ROUTED_LAYOUTS.values()
+        (
+            s["world_size"],
+            s["experts_per_rank"],
+            s["model_dim"],
+            s["inter_dim"],
+            _routed_instance_kw(name)["topk"],
+            q,
+        )
+        for name, s in _ROUTED_LAYOUTS.items()
         for q in FUSED_QUANTS
     }
     for layout in sorted(layouts):
