@@ -28,6 +28,8 @@ import pathlib
 import sys
 import types
 
+import pytest
+
 # Every aiter.moev2 call cache hit is also decided afresh, and a difference raises
 # (aiter/moev2/dispatch/call_cache.py).
 os.environ.setdefault("AITER_MOEV2_CALL_CACHE", "check")
@@ -70,3 +72,25 @@ def requires_built_aiter() -> None:
     package = sys.modules.get("aiter")
     if package is None or getattr(package, "__aiter_stub__", False):
         pytest.skip("needs a built AITER", allow_module_level=True)
+
+
+@pytest.fixture
+def exact_tuned_cu_lookup(monkeypatch):
+    """Tuned lookups use only the CU count of the GPU, as on a full chip.
+
+    On a compute partition, legacy falls back to the rows of the full chip and
+    MoE v2 declines the call. Tests that compare the two on the live GPU pin
+    this, so that they give the same result on any partition mode.
+    """
+    from aiter import fused_moe
+    from aiter.jit.utils import chip_info
+
+    def clear():
+        chip_info._tuned_cu_nums_of_device.cache_clear()
+        chip_info._shared_tuned_cu_nums.cache_clear()
+        fused_moe.get_2stage_cfgs.cache_clear()
+
+    monkeypatch.setenv("AITER_TUNED_CU_FALLBACK", "0")
+    clear()
+    yield
+    clear()

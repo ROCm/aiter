@@ -26,6 +26,8 @@ from aiter.moev2.segments import comm_fused as stage2_rs
 from aiter.moev2.segments.base import MemoryNeed, Params, Segment
 from aiter.ops.comm_fused_moe_runtime import CommFusedMoeRuntime
 
+pytestmark = pytest.mark.usefixtures("exact_tuned_cu_lookup")
+
 MODEL_DIM, TOPK, TP = 8, 2, 4
 
 

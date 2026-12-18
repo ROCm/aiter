@@ -24,7 +24,7 @@ import os
 from dataclasses import dataclass, field, replace
 
 from aiter import ActivationType, QuantType, dtypes, logger, presorted_moe
-from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime, get_tuned_cu_nums
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.moe_limits import activation_clamp
 
@@ -131,6 +131,12 @@ def presort_registered() -> bool:
     return getattr(presorted_moe._PRESORTED_MOE, "aux", None) is not None
 
 
+def partition_cu_fallback() -> bool:
+    """The legacy tuned lookup falls back to the full chip's rows on this compute
+    partition (AITER_TUNED_CU_FALLBACK); v2's lookup does not."""
+    return len(get_tuned_cu_nums(get_cu_num())) > 1
+
+
 def gfx942_a8w4_layout(call) -> bool:
     """`w1` or `w1_scale` is relaid for the gfx942 MXFP8 x MXFP4 kernels, the 1-stage
     ASM kernel and the `_g942` FlyDSL stage 1 (tagged `a8w4_gfx942_layout`). Legacy
@@ -160,7 +166,8 @@ def why_not(
     Cheap checks on the arguments; `run` may still decline a claimed call. Claimed: a
     quant type in `quant_types` (and the same `quant_type_a`, if given), an activation
     in `activations` and a gate mode in `gate_modes`, no global scales, scatter, HERD
-    routing, deterministic mode or registered presort, outside AITER_ONLINE_TUNE, on
+    routing, deterministic mode or registered presort, outside AITER_ONLINE_TUNE and a
+    compute partition whose tuned lookup falls back to the full chip, on
     `archs`, with 3D `w1`/`w2` of one of `weight_dtypes`, not relaid for the gfx942
     a8w4 kernel, and, unless `g1u0`, `w1` holding gate and up (g1u1); int8 weights only
     without doweight_stage1. A caller-chosen `quant_dtype_a`, bias tensors,
@@ -179,6 +186,8 @@ def why_not(
         return "deterministic=True"
     if presort_registered():
         return "a registered presort"
+    if partition_cu_fallback():
+        return "a compute partition whose tuned lookup falls back to the full chip"
     quant_type = QuantType(call["quant_type"])
     if quant_type not in quant_types:
         return f"quant_type {quant_type}"

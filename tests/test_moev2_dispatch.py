@@ -58,6 +58,8 @@ from aiter.moev2.segments.base import Cap, Params, Segment, UntunedFallback
 from aiter.ops.flydsl.moe_common import DEFAULT_SITUV2_BETA, DEFAULT_SITUV2_LINEAR_BETA
 from aiter.presorted_moe import register_presorted_moe
 
+pytestmark = pytest.mark.usefixtures("exact_tuned_cu_lookup")
+
 _HERE = pathlib.Path(__file__).resolve().parent
 _REPO = _HERE.parent
 sys.path.insert(0, str(_HERE))
@@ -5205,6 +5207,59 @@ def test_fhmoe_leaves_calls_with_a_registered_presort_to_legacy(monkeypatch):
     monkeypatch.delenv("AITER_ONLINE_TUNE")
     monkeypatch.setattr(fhmoe, "get_gfx_runtime", lambda: "gfx942")
     assert fhmoe.why_not(call) == "arch gfx942"
+
+
+def test_paths_leave_calls_on_a_partition_with_the_full_chip_fallback_to_legacy(
+    monkeypatch,
+):
+    from aiter.moev2.migration import a8w8_pt, fhmoe, local
+
+    monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
+    call, fhmoe_call = _per_tensor_op_call(), _fhmoe_claims_call(monkeypatch)
+    reason = "a compute partition whose tuned lookup falls back to the full chip"
+    monkeypatch.setattr(local, "get_tuned_cu_nums", lambda cu_num: (80, 320))
+    assert a8w8_pt.why_not(call) == reason
+    assert fhmoe.why_not(fhmoe_call) == reason
+    monkeypatch.setattr(local, "get_tuned_cu_nums", lambda cu_num: (80,))
+    assert a8w8_pt.why_not(call) is None
+    assert fhmoe.why_not(fhmoe_call) is None
+
+
+def test_v2_runs_no_other_row_than_legacy_on_a_partition(monkeypatch):
+    """On a partition with the full-chip fallback, legacy runs a row of the full chip.
+    v2 runs the same row or declines the call, also after it cached the call without
+    the fallback."""
+    from moe_dispatch import arch_sim, record
+    from moe_dispatch.differential import moev2_mode
+
+    from aiter.moev2 import paths
+    from aiter.moev2.migration import local
+    from aiter.moev2.policy import quant_remap
+
+    ran = []
+    monkeypatch.setattr(
+        local.executor, "run", lambda c, metadata, *a, **k: ran.append(metadata)
+    )
+
+    def runs(*tuned_cu_nums):
+        """Legacy's and v2's metadata for the call; v2's is None where it declines."""
+        for module in (legacy, local):
+            monkeypatch.setattr(module, "get_tuned_cu_nums", lambda _: tuned_cu_nums)
+        call = _per_tensor_op_call()
+        path = paths.route_to_v2(call, "op")
+        v2 = None if path is None or path.run(call) is paths.DECLINED else ran.pop()
+        ref = legacy.get_2stage_cfgs(*args, **kwargs)
+        return record.normalize(ref), record.normalize(v2)
+
+    with arch_sim.simulated_arch("gfx950_cu128") as (gfx, cu_num), moev2_mode("on"):
+        c = local.executor.prologue(_per_tensor_op_call(), quant_remap, prepare=False)
+        args, kwargs, _ = api.dispatch_key(c)
+        full_chip = MoeProblem.from_legacy_key(*args, **kwargs, arch=gfx, cu_num=256)
+        _both_read(monkeypatch, ({tuned.exact_key(full_chip): _CK_ROW}, {}))
+        exact, v2 = runs(cu_num)
+        assert v2 == exact
+        full, v2 = runs(cu_num, 256)
+        assert full != exact and v2 in (None, full)
 
 
 def test_a_whole_graph_request_carries_the_output_buffer_like_legacy(monkeypatch):

@@ -90,6 +90,8 @@ def why_not(call):
         return "AITER_ONLINE_TUNE=1"
     if local.presort_registered():
         return "a registered presort"
+    if local.partition_cu_fallback():
+        return "a compute partition whose tuned lookup falls back to the full chip"
     arch = get_gfx_runtime()
     if arch not in ARCHS:
         return f"arch {arch}"
