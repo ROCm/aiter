@@ -14,8 +14,11 @@ decode-size GEMM and leaves the fp32 partials to the kernel that reads the outpu
   itself, and returns a tensor that already holds its values as it is.
 * check_handoff_table (every arch, host only; both FlyDSL launchers stubbed):
   claim once, a leading row slice claims, any other view of a deferred output
-  raises, the oldest unclaimed output is reduced when the table is full, and off
-  gfx1250 the deferred GEMM returns gemm_a8w8_bpreshuffle's output.
+  raises, the oldest unclaimed output is reduced when the table is full, a fused
+  split-K row (_fsk) is not deferred, and off gfx1250 the deferred GEMM returns
+  gemm_a8w8_bpreshuffle's output.
+* check_final_row (gfx1250): fused split-K and single-split N-sweep rows return
+  their final output, with no separate reduction or deferred partials.
 """
 
 import argparse
@@ -129,6 +132,41 @@ def check_claim(m, n, k):
     assert splitk_reduce(base) is base  # holds its values already
 
 
+def check_final_row(m, n, k, kernel_name):
+    """Rows that produce final output bypass the deferred handoff."""
+    args, _ = gemm_inputs(m, n, k)
+    row = {
+        "libtype": "flydsl",
+        "splitK": 0,
+        "kernelName": kernel_name,
+    }
+    reduce_launcher = bpreshuffle_gemm_gfx1250.splitk_reduce_launcher
+    with mock.patch.object(gemm_op_a8w8, "_bpreshuffle_config", return_value=row):
+        base = aiter.gemm_a8w8_bpreshuffle(*args)
+        with mock.patch.object(
+            reduce_launcher, "lazy", wraps=reduce_launcher.lazy
+        ) as reduce:
+            y = deferred_gemm(*args, max_m=MAX_M)
+    assert reduce.call_count == 0, kernel_name
+    assert splitk_partials(y) is None, kernel_name
+    assert bitwise_equal(y, base)
+
+
+def check_explicit_fused_partials():
+    """An explicit partials buffer overrides the fused row and leaves Out untouched."""
+    m, n, k, split_k = 16, 2560, 6144, 4
+    name = "flydsl_bpreshuffle_wmma_t32x64x256_mw1_nw4_nb3_sk4_cm1_cn1"
+    args, _ = gemm_inputs(m, n, k)
+    out = torch.full((m, n), float("nan"), dtype=dtypes.bf16)
+    partials = torch.full((split_k, m, n), float("nan"), dtype=torch.float32)
+    run = bpreshuffle_gemm_gfx1250.run_gemm_a8w8_bpreshuffle_gfx1250
+    base = run(*args, torch.empty_like(out), name)
+    run(*args, out, name + "_fsk", partials=partials)
+    assert out.isnan().all() and partials.isfinite().all()
+    bpreshuffle_gemm_gfx1250.reduce_splitk_partials_gfx1250(partials, out)
+    assert bitwise_equal(out, base)
+
+
 def check_handoff_table():
     """The hand-off table on the host: the GEMM stub writes partials s + 1 and the
     reduce stub sums them, so a finished [m, n] output holds split_k * (split_k + 1) / 2.
@@ -191,6 +229,13 @@ def check_handoff_table():
         assert ys[0].eq(done).all(), "evicted output left unreduced"
         assert splitk_partials(ys[0]) is None
         assert all(splitk_partials(y) is not None for y in ys[1:])
+        # A fused split-K row reduces in the kernel: its output is final.
+        row["kernelName"] += "_fsk"
+        fused = torch.zeros(m, n, dtype=dtypes.bf16, device="cpu")
+        with mock.patch.object(
+            gemm_op_a8w8, "gemm_a8w8_bpreshuffle", return_value=fused
+        ):
+            assert deferred() is fused and not gemm_op_a8w8._SPLITK_DEFERRED
         plain = torch.zeros(m, n, dtype=dtypes.bf16, device="cpu")
         stack.enter_context(
             mock.patch.object(gemm_op_a8w8, "get_gfx", return_value="gfx950")
@@ -228,6 +273,16 @@ def main():
         "gemm_a8w8_bpreshuffle_splitk_deferred summary (markdown):\n%s",
         df.to_markdown(index=False),
     )
+    check_final_row(
+        16, 2560, 6144, "flydsl_bpreshuffle_wmma_t32x64x256_mw1_nw4_nb3_sk4_cm1_cn1_fsk"
+    )
+    check_final_row(
+        16,
+        24576,
+        512,
+        "flydsl_bpreshuffle_wmma_t32x128x512_mw1_nw1_nb2_sk1_cm1_cn1_ps1",
+    )
+    check_explicit_fused_partials()
     # A split_k 1 row compares gemm_a8w8_bpreshuffle with itself: when some M can
     # defer, the tuned rows must still split K somewhere, and the claim check
     # runs on the first shape that does.

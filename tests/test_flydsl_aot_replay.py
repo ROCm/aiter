@@ -321,6 +321,143 @@ def test_a4w4_csv_rows_reach_flydsl_through_public_replay(monkeypatch):
         get_GEMM_config.cache_clear()
 
 
+def test_k128_sweep_row_replays_all_output_variants(tmp_path, monkeypatch):
+    from aiter.aot.flydsl import gemm
+    from aiter.ops import gemm_op_a8w8
+    from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import K128_SWEEP_NAME
+
+    path = tmp_path / "a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv"
+    path.write_text(
+        "gfx,cu_num,M,N,K,w_scale_block,libtype,kernelName\n"
+        f"gfx1250,256,65,1664,128,128x128,flydsl,{K128_SWEEP_NAME}\n"
+    )
+    row = {"libtype": "flydsl", "kernelName": K128_SWEEP_NAME}
+    monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *_: row)
+    jobs = gemm.parse_csv(str(path))
+    with dry_run("gfx1250", 256, python_ops=True), replay.identified_kernels() as keys:
+        for job in jobs:
+            gemm.replay(job)
+    # Dense BF16 sweep, generic FP16, row-strided BF16, and both A-preshuffle dtypes.
+    assert len(keys) == 5
+
+
+@pytest.mark.parametrize(
+    ("m", "n", "geometry"),
+    [
+        (16384, 24576, (256, 4, 16)),
+        (16384, 16384, (256, 4, 32)),
+        (16384, 24576, (256, 4, 48)),
+        (315, 16384, (256, 8, 1)),
+        (80, 24576, (64, 2, 2)),
+    ],
+)
+def test_k512_sweep_row_replays_bf16_and_fp16(tmp_path, monkeypatch, m, n, geometry):
+    from aiter.aot.flydsl import gemm
+    from aiter.ops import gemm_op_a8w8
+    from aiter.ops.flydsl.bpreshuffle_gemm_gfx1250 import K512_SWEEPS
+
+    name = next(name for name, cfg in K512_SWEEPS.items() if cfg == geometry)
+    path = tmp_path / "a8w8_bpreshuffle_tuned_gemm.csv"
+    path.write_text(
+        "gfx,cu_num,M,N,K,q_dtype_w,libtype,kernelName\n"
+        f"gfx1250,256,{m},{n},512,torch.float8_e4m3fn,flydsl,{name}\n"
+    )
+    row = {"libtype": "flydsl", "splitK": 0, "kernelName": name}
+    # The AOT worker sets the target FP8 dtype before importing aiter.
+    monkeypatch.setattr(gemm_op_a8w8.dtypes, "fp8", torch.float8_e4m3fn)
+    monkeypatch.setattr(gemm_op_a8w8, "_bpreshuffle_config", lambda *_: row)
+    jobs = gemm.parse_csv(str(path))
+    with dry_run("gfx1250", 256, python_ops=True), replay.identified_kernels() as keys:
+        for job in jobs:
+            gemm.replay(job)
+    assert len(keys) == 3  # BF16 sweep, generic BF16 layout fallback and FP16.
+
+
+def test_mx128_compute_row_replays_offset_scale_variant(tmp_path, monkeypatch):
+    """MX128 compute rows replay both aligned and 1-byte-offset A-scale entries."""
+    from aiter.aot.flydsl import gemm
+    from aiter.ops import gemm_op_a8w8
+
+    name = (
+        "flydsl_mxfp8_128_bpreshuffle_compute_wmma_"
+        "t256x256x128_mw2_nw2_nb4_sk1_cm1_cn2"
+    )
+    path = tmp_path / "a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv"
+    path.write_text(
+        "gfx,cu_num,M,N,K,w_scale_block,libtype,kernelName\n"
+        f"gfx1250,256,256,1024,1024,128x128,flydsl,{name}\n"
+    )
+    row = {"libtype": "flydsl", "kernelName": name}
+    monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *_: row)
+    jobs = gemm.parse_csv(str(path))
+    with dry_run("gfx1250", 256, python_ops=True), replay.identified_kernels() as keys:
+        for job in jobs:
+            gemm.replay(job)
+    assert len(keys) == 2  # aligned A-scale and 1-byte-offset A-scale.
+
+
+def test_mx128_partial_n_compute_row_replays_bf16_and_fp16_scale_variants(
+    tmp_path, monkeypatch
+):
+    """Partial-N MX128 compute rows replay BF16/FP16 x aligned/offset x row-major/apre."""
+    from aiter.aot.flydsl import gemm
+    from aiter.ops import gemm_op_a8w8
+
+    name = (
+        "flydsl_mxfp8_128_bpreshuffle_compute_wmma_"
+        "t256x256x128_mw2_nw2_nb4_sk1_cm1_cn4"
+    )
+    path = tmp_path / "a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv"
+    path.write_text(
+        "gfx,cu_num,M,N,K,w_scale_block,libtype,kernelName\n"
+        f"gfx1250,256,8192,2176,7168,128x128,flydsl,{name}\n"
+    )
+    row = {"libtype": "flydsl", "kernelName": name}
+    monkeypatch.setattr(gemm_op_a8w8, "get_mxscale_bpreshuffle_config", lambda *_: row)
+    jobs = gemm.parse_csv(str(path))
+    with dry_run("gfx1250", 256, python_ops=True), replay.identified_kernels() as keys:
+        for job in jobs:
+            gemm.replay(job)
+    assert len(keys) == 8  # BF16/FP16 x aligned/offset x row-major/borrowed apre.
+
+
+@pytest.mark.parametrize("inst_prefetch", [True, False])
+def test_generic_a8w8_prefetches_its_code_only_with_inst_prefetch(
+    tmp_path, monkeypatch, inst_prefetch
+):
+    """AITER_FLYDSL_INST_PREFETCH=0 switches off the generic a8w8 kernel's code
+    prefetch, as it does the other gfx1250 kernels'."""
+    from aiter.aot.flydsl import gemm
+    from aiter.ops import gemm_op_a8w8
+    from aiter.ops.flydsl.kernels import gemm_a8w8_gfx1250
+
+    name = "flydsl_bpreshuffle_wmma_t16x64x1024_mw1_nw4_nb3_sk1_cm1_cn1"
+    path = tmp_path / "a8w8_bpreshuffle_tuned_gemm.csv"
+    path.write_text(
+        "gfx,cu_num,M,N,K,q_dtype_w,libtype,kernelName\n"
+        f"gfx1250,256,16,2112,7168,torch.float8_e4m3fn,flydsl,{name}\n"
+    )
+    row = {"libtype": "flydsl", "splitK": 0, "kernelName": name}
+    # The AOT worker sets the target FP8 dtype before importing aiter.
+    monkeypatch.setattr(gemm_op_a8w8.dtypes, "fp8", torch.float8_e4m3fn)
+    monkeypatch.setattr(gemm_op_a8w8, "_bpreshuffle_config", lambda *_: row)
+    # Read at trace time, so the replay below traces the kernel under each setting.
+    monkeypatch.setattr(gemm_a8w8_gfx1250, "INST_PREFETCH", inst_prefetch)
+    prefetches = []
+    prefetch = gemm_a8w8_gfx1250.prefetch_kernel_code
+    monkeypatch.setattr(
+        gemm_a8w8_gfx1250,
+        "prefetch_kernel_code",
+        lambda *args, **kwargs: (prefetches.append(args), prefetch(*args, **kwargs))[1],
+    )
+    jobs = gemm.parse_csv(str(path))
+    with dry_run("gfx1250", 256, python_ops=True), replay.identified_kernels() as keys:
+        for job in jobs:
+            gemm.replay(job)
+    assert keys  # The generic kernel was launched, so it was traced under this setting.
+    assert bool(prefetches) == inst_prefetch
+
+
 def _blocked_jobs():
     from aiter.aot.flydsl import chunk_gdn_blocked
     from aiter.aot.flydsl.common import collect_aot_jobs
