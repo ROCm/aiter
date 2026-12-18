@@ -753,12 +753,15 @@ class PaDecodeSchedule:
                 TUNED_PER_TOKEN and QUERIES_PER_CTA == 1 and 8 <= query_group_size <= 16
             )
             or (TUNED_SCALAR and TOTAL_ROWS <= MFMA_MNK)
+            # Past D256 the prefetched V gather fills the 512-entry VGPR+AGPR
+            # pool (from D384 it spills to scratch); D320 gains nothing from it.
             or (
                 is_gfx950
                 and (kv_dtype == fx.BFloat16)
                 and block_size == 16
                 and QUERIES_PER_CTA == 1
                 and TOTAL_ROWS <= MFMA_MNK
+                and head_dim <= 256
             )
             # gfx942: issuing a single M-tile's V loads at the tile start hides
             # them behind QK and softmax (FP8 to D256, BF16 page16 D128). FP8
