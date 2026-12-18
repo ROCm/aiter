@@ -432,6 +432,13 @@ def flydsl_hgemm(
     _validate_b_non_temporal(b_non_temporal, gfx, policy)
     if not flydsl_hgemm_policy_runs_on(policy, gfx):
         raise RuntimeError(f"FlyDSL HGEMM policy {policy!r} has no kernel for {gfx}")
+    if policy not in SMALL_M_POLICIES and (
+        waves_per_eu is not None or a_lds or persistent_n
+    ):
+        # only the small-M kernels read these; another policy would ignore them silently
+        raise ValueError(
+            f"waves_per_eu, a_lds and persistent_n are small-M options; policy {policy!r} takes none of them"
+        )
     if policy in SMALL_M_POLICIES:
         if bpreshuffle or out_dtype not in (None, a.dtype):
             raise ValueError(

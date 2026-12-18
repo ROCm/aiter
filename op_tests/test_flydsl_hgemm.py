@@ -557,7 +557,8 @@ def check_small_m_config_validation():
 
 def check_small_m_rejects():
     """The small-M wrapper raises, rather than writing out of bounds, on an output that overlaps an input and on a
-    tile that does not divide the shape."""
+    tile that does not divide the shape; another policy raises on a small-M option instead of ignoring it.
+    """
     m, n, k, name = _small_m_cases()[0]
     torch.manual_seed(SEED)
     a = torch.empty((m, k), dtype=dtypes.bf16, device="cuda").uniform_(-1, 1)
@@ -581,6 +582,14 @@ def check_small_m_rejects():
             rejected.append(what)
     assert len(rejected) == 3, f"small-M rejected only: {rejected}"
     aiter.logger.info("small-M rejects: %s", ", ".join(rejected))
+    # the small-M options are refused, not ignored, by every other policy
+    for option in ({"waves_per_eu": 2}, {"a_lds": True}, {"persistent_n": True}):
+        try:
+            flydsl_hgemm(a, w, policy="ft", **option)
+            raise AssertionError(f"policy ft must reject {option}")
+        except ValueError:
+            pass
+    aiter.logger.info("small-M options rejected by policy ft")
 
 
 def check_small_m_large_b():
