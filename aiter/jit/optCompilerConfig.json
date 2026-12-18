@@ -2157,6 +2157,19 @@
         "torch_exclude": "True",
         "blob_gen_cmd": "''"
     },
+    "module_top_k_per_row_ballot": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/kernels/topk_ballot_kernels.cu'",
+            "f'{AITER_CSRC_DIR}/pybind/topk_ballot_pybind.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
     "module_top_k_per_row_sampled": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/kernels/topk_per_row_sampled_kernels.cu'",

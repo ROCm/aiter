@@ -9,7 +9,7 @@ import os
 import torch
 
 from ..jit.core import compile_ops
-from ..jit.utils.chip_info import get_gfx, get_gfx_runtime
+from ..jit.utils.chip_info import get_cu_num_device, get_gfx, get_gfx_runtime
 from ..plugin import route as _route
 from ..utility import dtypes
 from ..utility.graph_alloc import capture_scoped_cache, persistent_alloc
@@ -1538,6 +1538,78 @@ def _top_k_per_row_decode(
 ) -> None: ...
 
 
+BACKEND_BALLOT = "ballot"
+
+# Stable, indices-only decode shapes measured on MI308X and MI355X. Keep
+# other CU counts and unmeasured widths on the existing decode paths.
+_BALLOT_WIDTHS = {
+    ("gfx942", 80): (16_384, 50_000, 100_000),
+    ("gfx950", 256): (50_000, 100_000),
+}
+
+
+@compile_ops("module_top_k_per_row_ballot")
+def topk_ballot_workspace_size(rows: int, parts: int) -> int: ...
+
+
+@compile_ops(
+    "module_top_k_per_row_ballot", fc_name="top_k_per_row_decode_ballot", develop=True
+)
+def _top_k_per_row_decode_ballot(
+    logits: torch.Tensor,
+    next_n: int,
+    seq_lens: torch.Tensor,
+    indices: torch.Tensor,
+    values: torch.Tensor | None,
+    parts: int,
+    workspace: torch.Tensor | None,
+) -> None: ...
+
+
+@functools.lru_cache(maxsize=128)
+def _ballot_workspace_size(rows: int, parts: int) -> int:
+    return topk_ballot_workspace_size(rows, parts)
+
+
+def _ballot_parts(rows: int, width: int, device: int) -> int:
+    # Splitting shorter rows costs more in the merge than it saves in selection.
+    if width >= 75_000:
+        cus = get_cu_num_device(device)
+        for parts in (8, 4):
+            if rows * parts <= cus:
+                return parts
+    return 1
+
+
+def _ballot_decode(
+    logits: torch.Tensor,
+    next_n: int,
+    seq_lens: torch.Tensor,
+    indices: torch.Tensor,
+    values: torch.Tensor | None = None,
+    *,
+    parts: int | None = None,
+) -> None:
+    """Launch stable top-512. Benchmarks can force a split for cross-checks."""
+    device = logits.device
+    if not logits.is_cuda or _device_arch(device.index) not in ("gfx942", "gfx950"):
+        raise ValueError("ballot decode requires gfx942 or gfx950")
+    rows, width = logits.shape
+    if parts is None:
+        parts = _ballot_parts(rows, width, device.index)
+    # develop=True takes the stream of the current device. Allocate scratch
+    # there too, so each stream/graph owns its counters until the merge ends.
+    with torch.cuda.device(device):
+        workspace = None
+        if parts != 1:
+            workspace = get_topk_scratch_workspace(
+                device, _ballot_workspace_size(rows, parts)
+            )
+        _top_k_per_row_decode_ballot(
+            logits, next_n, seq_lens, indices, values, parts, workspace
+        )
+
+
 def decode_backend_for_call(
     logits: torch.Tensor,
     next_n: int,
@@ -1552,12 +1624,44 @@ def decode_backend_for_call(
     max_row_len: int | None = None,
     *,
     width: int | None = None,
+    allow_ballot: bool = True,
 ) -> str:
     """The backend this call should run, shape rule and tensor contract together.
 
     `width` is the plane width packed rows stand for, and defaults to the
     logits' own.
     """
+    # Packed calls pass width, and a live-length bound opts into adaptive
+    # selection. Never replace either path based on the physical pitch.
+    if (
+        allow_ballot
+        and stable
+        and k == 512
+        and next_n == 1
+        and values is None
+        and width is None
+        and max_row_len is None
+        and 1 <= num_rows <= 8
+        and stride1 == 1
+        and isinstance(logits, torch.Tensor)
+        and logits.is_cuda
+        and logits.dtype == torch.float32
+        and logits.shape == (num_rows, stride0)
+        and logits.stride() == (stride0, 1)
+        and seq_lens is not None
+        and seq_lens.device == logits.device
+        and seq_lens.dtype == torch.int32
+        and seq_lens.shape == (num_rows,)
+        and seq_lens.is_contiguous()
+        and indices.device == logits.device
+        and indices.dtype == torch.int32
+        and indices.shape == (num_rows, k)
+        and indices.is_contiguous()
+    ):
+        device = logits.device.index
+        card = (_device_arch(device), get_cu_num_device(device))
+        if stride0 in _BALLOT_WIDTHS.get(card, ()) and logits.data_ptr() % 16 == 0:
+            return BACKEND_BALLOT
     backend = decode_backend_for_shape(
         logits, seq_lens, num_rows, k, stable, values, max_row_len, width=width
     )
@@ -1634,8 +1738,9 @@ def top_k_per_row_decode(
     row_starts: torch.Tensor | None = None,
     plane_width: int | None = None,
 ) -> None:
-    """Per-row top-k (decode). `decode_backend_for_call` picks the kernel: the
-    one-block kernel, or a FlyDSL kernel on shapes where it is measured faster.
+    """Per-row top-k (decode). `decode_backend_for_call` picks HIP ballot
+    for measured stable top-512 indexer shapes, or the existing one-block
+    or FlyDSL paths for other calls.
     Scratch is allocated and cached on the Python side and passed in, so the C++
     side never allocates device scratch.
 
@@ -1660,14 +1765,34 @@ def top_k_per_row_decode(
 
     Packed rows: ``logits`` is a flat buffer, row r's scores at element
     ``row_starts[r]`` [numRows] i32 (``stride0`` / ``stride1`` unused), the
-    indices relative to that start. ``plane_width`` is the width of the plane
-    the rows stand for: it bounds every row and picks the kernel exactly as
-    that plane would, so a packed call runs what its plane call runs."""
+    indices relative to that start. ``plane_width`` bounds every row and
+    selects the FlyDSL kernel. HIP ballot only accepts dense rows."""
     if row_starts is not None:
         return _top_k_per_row_decode_packed(
             logits, next_n, seqLens, indices, numRows, k, stable, values,
             row_starts, plane_width, max_row_len,
         )  # fmt: skip
+    return _decode_plane(
+        logits, next_n, seqLens, indices, numRows, stride0, stride1, k, stable,
+        values, max_row_len,
+    )  # fmt: skip
+
+
+def _decode_plane(
+    logits: torch.Tensor,
+    next_n: int,
+    seqLens: torch.Tensor,
+    indices: torch.Tensor,
+    numRows: int,
+    stride0: int,
+    stride1: int,
+    k: int,
+    stable: bool,
+    values: torch.Tensor | None,
+    max_row_len: int | None,
+    *,
+    allow_ballot: bool = True,
+) -> None:
     backend = decode_backend_for_call(
         logits,
         next_n,
@@ -1680,7 +1805,10 @@ def top_k_per_row_decode(
         stable,
         values,
         max_row_len=max_row_len,
+        allow_ballot=allow_ballot,
     )
+    if backend == BACKEND_BALLOT:
+        return _ballot_decode(logits, next_n, seqLens, indices)
     if backend != BACKEND_DEFAULT:
         from .flydsl.topk.topk_per_row import _decode_with_backend
 
