@@ -135,17 +135,37 @@ jobs:
             // its code only.
             const code = files.filter(f => !isDoc(f));
 
-            // ---- compute canonical tags from the diff, priority order ----
-            const tags = [];
-            if (code.some(isTriton))           tags.push('Triton/Gluon');
-            if (code.some(isAsm))              tags.push('ASM');
-            if (code.some(isHip))              tags.push('HIP');
-            if (code.some(isCk))               tags.push('CK');
-            if (code.some(isOpus))             tags.push('OPUS');
-            if (code.some(isFlyDsl))           tags.push('FlyDSL');
-            if (code.some(isCi))               tags.push('CI');
-            if (code.some(isJit))              tags.push('JIT');
-            if (code.some(isBuild))            tags.push('Build');
+            // ---- compute canonical tags from the diff ----
+            // A tag is present if any changed file matches it. Within each
+            // group, tags are ordered by how many lines the PR changes in that
+            // component, so the first tag is the component the PR is mostly
+            // about: a HIP kernel PR that also adds a small Triton dispatch
+            // hook reads [HIP] [Triton/Gluon], not [Triton/Gluon] [HIP].
+            // Ties keep the priority order below. Kernel-backend tags still
+            // come before the CI/JIT/Build group, so a second backend tag is
+            // never pushed out of the title by the cap.
+            const linesOf = new Map(changedFiles.map(f => [f.filename, Math.max(f.changes || 0, 1)]));
+            const weigh = pred => code.filter(pred).reduce((n, f) => n + linesOf.get(f), 0);
+            const byWeight = group => group
+              .map(([tag, pred], i) => ({ tag, i, w: weigh(pred) }))
+              .filter(t => t.w > 0)
+              .sort((a, b) => b.w - a.w || a.i - b.i)
+              .map(t => t.tag);
+            const tags = [
+              ...byWeight([
+                ['Triton/Gluon', isTriton],
+                ['ASM',          isAsm],
+                ['HIP',          isHip],
+                ['CK',           isCk],
+                ['OPUS',         isOpus],
+                ['FlyDSL',       isFlyDsl],
+              ]),
+              ...byWeight([
+                ['CI',           isCi],
+                ['JIT',          isJit],
+                ['Build',        isBuild],
+              ]),
+            ];
             if (code.length && code.every(isConfig)) tags.push('Config');
             if (files.length && files.every(isDoc))  tags.push('Docs');
             const MAX_TAGS = 3;
