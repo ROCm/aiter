@@ -557,7 +557,9 @@ def main():
         elif res["rows"]:
             checked.append(tp)
         cases += _case_rows(ranks, tp)
-        if len({len(r["bench"]) for r in ranks}) == 1:  # else _failures reports it
+        # Each rank has one "bench" entry per "rows" entry (none without --full),
+        # so unequal lengths here mean unequal "rows", which _failures reports.
+        if len({len(r["bench"]) for r in ranks}) == 1:
             bench += [
                 _bench_row(cells, tp, arch)
                 for cells in zip(*(r["bench"] for r in ranks))
