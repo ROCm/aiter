@@ -385,6 +385,9 @@ def _generate_pool_inputs(
 
     # -- routing + layer-1 activations --
     x = torch.randn((batch, dim1), dtype=torch.bfloat16, device=dev)
+    # A kernel module load with the weight setup still in flight can wait
+    # without end on gfx1250, so finish that work first.
+    torch.cuda.synchronize(dev)
     logits = gemm_a16w16(x, wg.T, bg)
     if routed_experts is not None:
         logits, _ = pin_routed_experts(logits, routed_experts, n_expts_act)
