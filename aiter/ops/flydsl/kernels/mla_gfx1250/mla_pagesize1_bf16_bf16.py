@@ -1232,11 +1232,9 @@ def launch_mla_pagesize1_bf16_bf16(
                     (q_global - cp_rank) // cp_world_size + fx.Int32(1),
                     fx.Int32(0),
                 )
-                # Work items address KV relative to kv_indptr[0], as the planner does.
-                local_kv_begin = fx.Int32(
-                    rocdl.readfirstlane(T.i32, kv_indptr[batch])
-                ) - fx.Int32(rocdl.readfirstlane(T.i32, kv_indptr[0]))
-                cut_end = local_kv_begin + visible
+                # Work items carry absolute KV ranges, matching kv_indptr.
+                kv_begin = fx.Int32(rocdl.readfirstlane(T.i32, kv_indptr[batch]))
+                cut_end = kv_begin + visible
                 attention_end = (cut_end < kv_end).select(cut_end, kv_end)
             elif const_expr(causal):
                 causal_offset = qpos_from_last - kv_offset
