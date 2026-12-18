@@ -23,6 +23,8 @@ from torch import Tensor
 from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
+from .kernels.gemm_common_gfx1250 import compute_kernel_k_pair
+
 _run_compiled = None
 _ptr_arg = None
 _fx = None
@@ -183,6 +185,17 @@ def check_persistent_n_tiles(
         )
 
 
+def _can_store_c_vmem(
+    data_ptr: int, ldc: int, wave_rows: int, element_size: int
+) -> bool:
+    # Vector stores require 16-byte base and row alignment; the buffer descriptor
+    # holds a u32 byte count.
+    row_bytes = ldc * element_size
+    return (
+        data_ptr % 16 == 0 and row_bytes % 16 == 0 and wave_rows * row_bytes < 1 << 32
+    )
+
+
 def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     XQ: Tensor,
     WQ: Tensor,
@@ -216,6 +229,10 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     split_fence: bool = False,
     wave_order: int = 0,
     n_major: bool = False,
+    m_run_cap: int = 32,
+    c_vmem_store: bool = False,
+    xcd_swizzle: int = 0,
+    rotate_n: bool = False,
 ) -> Tensor:
     """Run the gfx1250 WMMA mxfp8_128 / mxfp8_32 bpreshuffle GEMM.
 
@@ -240,6 +257,20 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     epilogue quantizes C to group-32 MXFP8 instead of writing bf16. Out is then
     the e4m3 C and ``y_scale_out`` its row-major ``[M, Out.stride(0) // 32]``
     e8m0 scale.
+
+    ``m_run_cap`` (compute kernels, kernelName ``_mr<n>``): the most M tiles
+    one launch-grid row spans; 32 by default.
+
+    ``c_vmem_store`` (kernelName ``_cv``; compute, nb2, ``_ps``, batch 1): the
+    persistent C store goes through VMEM instead of TDM.
+
+    ``xcd_swizzle`` (kernelName ``_xcd<n>``; compute, split_k 1, batch 1):
+    remap launch tiles onto XCDs in contiguous blocks. ``n==1`` is that order
+    only; ``n>=cluster_m`` (multiple of ``cluster_m``) also M-major-groups by
+    ``n``.
+
+    ``rotate_n`` (kernelName ``_rn``; compute, ``_ps``, batch 1): each cluster
+    row starts its persistent N strip at a different tile.
     """
     compute_bound = is_compute_wmma_kernel_name(kernel_name)
     fuse_quant = y_scale_out is not None
@@ -250,6 +281,56 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     w_scale_32x32 = bool(w_scale_32x32)
     persistent_n_tiles = int(persistent_n_tiles)
     small_native = is_small_wmma_kernel_name(kernel_name)
+    m_run_cap = int(m_run_cap)
+    c_vmem_store = bool(c_vmem_store)
+    xcd_swizzle = int(xcd_swizzle)
+    rotate_n = bool(rotate_n)
+    if m_run_cap < 1 or m_run_cap & (m_run_cap - 1):
+        raise RuntimeError(
+            f"[FlyDSL gfx1250 mxfp8] m_run_cap (_mr) must be a power of two, "
+            f"got {m_run_cap}"
+        )
+    if m_run_cap != 32 and not compute_bound:
+        raise RuntimeError(
+            "[FlyDSL gfx1250 mxfp8] m_run_cap (_mr) needs a compute-bound kernel"
+        )
+    if c_vmem_store and not (
+        compute_bound
+        and int(num_buffers) == 2
+        and persistent_n_tiles > 1
+        and int(split_k) == 1
+        and batch == 1
+        and tile_n // n_warp == 128
+    ):
+        raise RuntimeError(
+            "[FlyDSL gfx1250 mxfp8] c_vmem_store (_cv) needs a compute-bound nb2 "
+            "persistent (_ps) split_k=1 batch-1 kernel with warp_tile_n=128"
+        )
+    if xcd_swizzle and not (
+        compute_bound
+        and int(split_k) == 1
+        and batch == 1
+        and (
+            xcd_swizzle == 1
+            or (xcd_swizzle >= int(cluster_m) and xcd_swizzle % int(cluster_m) == 0)
+        )
+    ):
+        raise RuntimeError(
+            "[FlyDSL gfx1250 mxfp8] xcd_swizzle (_xcd) needs a compute-bound "
+            f"split_k=1 batch-1 kernel and either 1 or a multiple of "
+            f"cluster_m={cluster_m}"
+        )
+    if rotate_n and not (
+        compute_bound
+        and int(num_buffers) in (2, 4)
+        and persistent_n_tiles > 1
+        and int(split_k) == 1
+        and batch == 1
+    ):
+        raise RuntimeError(
+            "[FlyDSL gfx1250 mxfp8] rotate_n (_rn) needs a compute-bound nb2/nb4 "
+            "persistent (_ps) split_k=1 batch-1 kernel"
+        )
     mx32 = scale_block == MX32_BLOCK_K
     if not mx32 and scale_block != BLOCK_K:
         raise RuntimeError(
@@ -324,6 +405,18 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     a_rows, K = XQ.shape
     M = Out.shape[0] if a_preshuffle else a_rows
     N = WQ.shape[0]
+    if Out.shape != (M, N) or Out.device != XQ.device:
+        raise ValueError(
+            f"[FlyDSL gfx1250 mxfp8] expected Out ({M}, {N}) on {XQ.device}, "
+            f"got {tuple(Out.shape)} on {Out.device}"
+        )
+    # A one-row view may have an arbitrary unused row stride.
+    ldc = N if M == batch == 1 and not fuse_quant else Out.stride(0)
+    if Out.stride(1) != 1 or not N <= ldc < 1 << 31:
+        raise ValueError(
+            f"[FlyDSL gfx1250 mxfp8] Out needs non-overlapping contiguous rows "
+            f"and an int32 row stride, got strides={Out.stride()}"
+        )
     if K != WQ.shape[1]:
         raise RuntimeError(
             f"[FlyDSL gfx1250 mxfp8] K mismatch: A.K={K} vs B.K={WQ.shape[1]}"
@@ -359,7 +452,18 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
         persistent_n_tiles,
         compute_bound and mx32 and not w_scale_32x32 and batch == 1 and not fuse_quant,
     )
-    if N % (tile_n * cluster_n) != 0 and not ragged_n:
+    if (
+        N % (tile_n * cluster_n) != 0
+        and not ragged_n
+        and not cluster_n_pads(
+            N,
+            tile_n,
+            cluster_n,
+            split_k,
+            persistent_n_tiles,
+            compute_bound and w_scale_32x32,
+        )
+    ):
         raise RuntimeError(
             f"[FlyDSL gfx1250 mxfp8] N={N} must be a multiple of "
             f"tile_n*cluster_n={tile_n}*{cluster_n}={tile_n * cluster_n}"
@@ -377,25 +481,22 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
         )
 
     out_dtype = "bf16" if fuse_quant else _OUT_DTYPE_NAME.get(Out.dtype)
-    if fuse_quant:
-        ldc_q = Out.stride(0)
-        if (
-            Out.element_size() != 1
-            or Out.stride(1) != 1
-            or ldc_q % 32
-            or y_scale_out.element_size() != 1
-            or not y_scale_out.is_contiguous()
-            or y_scale_out.numel() != M * (ldc_q // 32)
-            or y_scale_out.data_ptr() % 8
-        ):
-            raise RuntimeError(
-                "[FlyDSL gfx1250 mxfp8] the fused-quant Out must be 1-byte e4m3 "
-                "with unit column stride and a row stride divisible by 32, and "
-                f"y_scale_out {M * (ldc_q // 32)} contiguous 8-byte-aligned e8m0 "
-                f"bytes; got Out {tuple(Out.shape)} {Out.dtype} "
-                f"stride={tuple(Out.stride())}, y_scale_out "
-                f"{tuple(y_scale_out.shape)} {y_scale_out.dtype}"
-            )
+    if fuse_quant and (
+        Out.element_size() != 1
+        or ldc % 32
+        or y_scale_out.element_size() != 1
+        or not y_scale_out.is_contiguous()
+        or y_scale_out.numel() != M * (ldc // 32)
+        or y_scale_out.data_ptr() % 8
+    ):
+        raise RuntimeError(
+            "[FlyDSL gfx1250 mxfp8] the fused-quant Out must be 1-byte e4m3 "
+            "with unit column stride and a row stride divisible by 32, and "
+            f"y_scale_out {M * (ldc // 32)} contiguous 8-byte-aligned e8m0 "
+            f"bytes; got Out {tuple(Out.shape)} {Out.dtype} "
+            f"stride={tuple(Out.stride())}, y_scale_out "
+            f"{tuple(y_scale_out.shape)} {y_scale_out.dtype}"
+        )
     if out_dtype is None:
         raise RuntimeError(
             f"[FlyDSL gfx1250 mxfp8] unsupported out dtype {Out.dtype}; "
@@ -429,27 +530,42 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             f"K-tiles per split-k chunk, got {num_k_tiles}"
         )
     if compute_bound:
-        k_pair = compute_kernel_k_pair(nb, tile_n)
+        k_pair = compute_kernel_k_pair(nb, tile_n, tile_m)
         if K // split_k < 512 or num_k_tiles % k_pair != 0:
             raise RuntimeError(
                 f"[FlyDSL gfx1250 mxfp8 compute] each split needs at least "
                 f"512 K elements and a whole K-pair; got K={K}, split_k={split_k}, "
                 f"tile_k={tile_k}, K-pair={k_pair}"
             )
-    if split_k > 1:
-        if Out.stride(1) != 1:
+        k_tiles_class = compute_kernel_k_tiles_class(num_k_tiles)
+        sa_panel_one = (
+            not mx32
+            or a_scale_preshuffled
+            or (nb == 2 and (k_tiles_class == 0 or (k_tiles_class == 1 and rotate_n)))
+            or (nb == 4 and (k_pair != 1 or k_tiles_class == 0))
+        )
+        if c_vmem_store and not sa_panel_one:
             raise RuntimeError(
-                "[FlyDSL gfx1250 mxfp8] split_k>1 needs contiguous Out rows, "
-                f"got strides={tuple(Out.stride())} for {M}x{N}"
+                "[FlyDSL gfx1250 mxfp8] c_vmem_store (_cv) needs single-stage A-scale "
+                f"relocation (got K={K}, k_tiles_class={k_tiles_class}, rotate_n={rotate_n})"
             )
-        # A padded row stride is reduced row-by-row, so each row start must keep
-        # the 16B alignment the vectorised copy needs.
-        if Out.stride(0) != N and (Out.stride(0) & 7 or N & 7):
+        if rotate_n and not sa_panel_one:
             raise RuntimeError(
-                f"[FlyDSL gfx1250 mxfp8] split_k>1 with padded Out rows needs "
-                f"N and stride(0) to be multiples of 8, got N={N}, "
-                f"stride(0)={Out.stride(0)}"
+                "[FlyDSL gfx1250 mxfp8] rotate_n (_rn) needs single-stage A-scale "
+                f"relocation (got nb={nb}, K={K}, k_tiles_class={k_tiles_class})"
             )
+    # Both tuned and fallback kernels can request _cv. Use TDM for other layouts.
+    if c_vmem_store:
+        c_vmem_store = _can_store_c_vmem(
+            Out.data_ptr(), ldc, tile_m // m_warp, Out.element_size()
+        )
+    # The row-wise split-K reduction uses 16-byte vector copies.
+    if split_k > 1 and ldc != N and (ldc & 7 or N & 7):
+        raise RuntimeError(
+            f"[FlyDSL gfx1250 mxfp8] split_k>1 with padded Out rows needs "
+            f"N and stride(0) to be multiples of 8, got N={N}, "
+            f"stride(0)={ldc}"
+        )
 
     check_persistent_n_tiles(
         persistent_n_tiles, N, tile_n, cluster_n, split_k, compute_bound
@@ -505,7 +621,6 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
         )
 
     lda = XQ.stride(0)
-    ldc = Out.stride(0)
     _lazy_import()
     torch_stream = torch.cuda.current_stream(device=XQ.device)
     stream = _fx.Stream(torch_stream)
@@ -590,6 +705,17 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     if compute_bound:
         # A launch of one workgroup is no cluster: it runs the plain kernel.
         use_cluster = cluster_m * cluster_n * (split_k if fused else 1) > 1
+        # Split short K only for the 256x256 four-buffer scale panel.
+        if (
+            w_scale_32x32
+            and tile_m == tile_n == 256
+            and nb == 4
+            and batch == split_k == persistent_n_tiles == 1
+            and not (a_preshuffle or a_scale_preshuffled or out_is_f16 or fuse_quant)
+            and 8 < num_k_tiles <= 16
+            and ((M + tile_m - 1) // tile_m) * (N // tile_n) >= 256
+        ):
+            k_tiles_class = -1
         specialization = (*constexpr_args[:7], use_cluster, *constexpr_args[8:]) + (
             scale_block,
             split_k,
@@ -599,9 +725,21 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             early_b,
             fused,
             a_scale_preshuffled,
-            compute_kernel_k_tiles_class(num_k_tiles),
+            k_tiles_class,
             w_scale_32x32,
             batch > 1,
+        )
+        tail = (
+            fuse_quant,
+            ragged_n,
+            int(l2_prefetch),
+            bool(split_fence),
+            int(wave_order),
+            bool(n_major),
+            m_run_cap,
+            c_vmem_store,
+            xcd_swizzle,
+            rotate_n,
         )
         _run_compiled(
             _gemm_a8w8_compute_bound_launcher.lazy(),
@@ -610,21 +748,8 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             cluster_m,
             *specialization,
             batch,
-            fuse_quant,
-            ragged_n,
-            int(l2_prefetch),
-            bool(split_fence),
-            int(wave_order),
-            bool(n_major),
-            specialization_key=specialization
-            + (
-                fuse_quant,
-                ragged_n,
-                int(l2_prefetch),
-                bool(split_fence),
-                int(wave_order),
-                bool(n_major),
-            ),
+            *tail,
+            specialization_key=specialization + tail,
         )
     else:
         rank0_splitk = fused and not small_native
@@ -696,6 +821,10 @@ NAME_SUFFIX_RE = (
     r"(?P<split_fence>_sf)?"
     r"(?:_wo(?P<wave_order>[12]))?"
     r"(?P<n_major>_nm)?"
+    r"(?:_mr(?P<m_run_cap>\d+))?"
+    r"(?:_xcd(?P<xcd_swizzle>\d+))?"
+    r"(?P<c_vmem_store>_cv)?"
+    r"(?P<rotate_n>_rn)?"
 )
 MX32_NAME_SUFFIX_RE = (
     NAME_SUFFIX_RE + r"(?P<a_scale_preshuffled>_aspre)?" + r"(?:_pd(?P<k_pipe>\d+))?"
@@ -729,6 +858,10 @@ def _parse_name(match):
     wave_order = groups.pop("wave_order", None)
     n_major = groups.pop("n_major", None) is not None
     k_pipe = groups.pop("k_pipe", None)
+    c_vmem_store = groups.pop("c_vmem_store", None) is not None
+    rotate_n = groups.pop("rotate_n", None) is not None
+    m_run_cap = groups.pop("m_run_cap", None)
+    xcd_swizzle = groups.pop("xcd_swizzle", None)
     cfg = {key: int(value) for key, value in groups.items()}
     cfg["k_pipe"] = int(k_pipe) if k_pipe else 0
     cfg["a_preshuffle"] = a_preshuffle
@@ -741,6 +874,10 @@ def _parse_name(match):
     cfg["split_fence"] = split_fence
     cfg["wave_order"] = int(wave_order) if wave_order else 0
     cfg["n_major"] = n_major
+    cfg["m_run_cap"] = int(m_run_cap) if m_run_cap else 32
+    cfg["xcd_swizzle"] = int(xcd_swizzle) if xcd_swizzle else 0
+    cfg["c_vmem_store"] = c_vmem_store
+    cfg["rotate_n"] = rotate_n
     return cfg
 
 
@@ -820,6 +957,7 @@ def mxfp8_32_kernel_launchable(kernel_name: str, M: int, N: int, K: int) -> bool
                     "cluster_m", "cluster_n", "m_warp", "n_warp",
                     "persistent_n_tiles", "early_a", "early_b", "fused_splitk",
                     "l2_prefetch", "split_fence", "wave_order", "n_major",
+                    "m_run_cap", "c_vmem_store", "xcd_swizzle", "rotate_n",
                 )
             },
             name_prefix=prefix,
@@ -856,11 +994,6 @@ def ragged_n_ok(
     )
 
 
-def compute_kernel_k_pair(num_buffers: int, tile_n: int) -> int:
-    """K-tiles the compute-bound kernel stages per TDM super."""
-    return 1 if (num_buffers == 4 and tile_n in (192, 256)) or tile_n == 384 else 2
-
-
 def compute_kernel_k_tiles_class(num_k_tiles: int) -> int:
     """K-loop length bucket of the compute-bound kernel: 0 for <= 16 K-tiles
     per split, 1 for <= 64, 2 above."""
@@ -873,6 +1006,25 @@ def cluster_m_grid_ok(M: int, tile_m: int, cluster_m: int) -> bool:
         return False
     m_blocks = (M + tile_m - 1) // tile_m
     return m_blocks % cluster_m == 0
+
+
+def cluster_n_pads(
+    N: int,
+    tile_n: int,
+    cluster_n: int,
+    split_k: int,
+    persistent_n_tiles: int,
+    can_pad: bool,
+) -> bool:
+    """Whether grid.y is padded to whole cluster columns; padded workgroups
+    multicast their A, load zero B and store nothing (TDM clamps)."""
+    return (
+        can_pad
+        and split_k == 1
+        and persistent_n_tiles == 1
+        and cluster_n > 1
+        and N % tile_n == 0
+    )
 
 
 def resolve_cluster_m(M: int, tile_m: int, cluster_m: int) -> int | None:
@@ -968,6 +1120,10 @@ def run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
         split_fence=cfg["split_fence"],
         wave_order=cfg["wave_order"],
         n_major=cfg["n_major"],
+        m_run_cap=cfg["m_run_cap"],
+        c_vmem_store=cfg["c_vmem_store"],
+        xcd_swizzle=cfg["xcd_swizzle"],
+        rotate_n=cfg["rotate_n"],
     )
 
 
@@ -1023,6 +1179,10 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
         wave_order=cfg["wave_order"],
         n_major=cfg["n_major"],
         k_pipe=cfg["k_pipe"],
+        m_run_cap=cfg["m_run_cap"],
+        c_vmem_store=cfg["c_vmem_store"],
+        xcd_swizzle=cfg["xcd_swizzle"],
+        rotate_n=cfg["rotate_n"],
         scale_block=MX32_BLOCK_K,
         a_scale_preshuffled=a_scale_preshuffled,
         w_scale_32x32=w_scale_32x32,
