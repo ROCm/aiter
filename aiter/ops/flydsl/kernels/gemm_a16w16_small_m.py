@@ -1095,10 +1095,11 @@ def _small_m_launcher(m, n, k, arch, config_items, has_bias, strided_a, num_cus)
     variant = (has_bias, strided_a, name)
     if config["policy"] == SMALL_M_WAVE_POLICY:
         fields = (config.get(f, False) for f in _WAVE_ARGS)
-        return compile_small_m_wave(m, n, k, arch, *fields, *variant), name
+        # .lazy: on an AOT cache hit the factory body (the trace) does not run at all
+        return compile_small_m_wave.lazy(m, n, k, arch, *fields, *variant), name
     fields = (config.get(f, False) for f in _BLOCK_ARGS)
     pn = config["persistent_n"]
-    launcher = compile_small_m_block_mfma(
+    launcher = compile_small_m_block_mfma.lazy(
         m, n, k, arch, *fields, pn, num_cus if pn else 0, *variant
     )
     return launcher, name
