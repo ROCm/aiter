@@ -32,7 +32,7 @@ WMMA 16x16x16 register layout (wave32): A/B operands are two i32 registers with
 8 packed 8-bit values per lane (lane16 = row, klane*8 = k offset); the result is
 8 accumulator values per lane, element si = C[klane*8+si][lane16].
 
-Requires head_dim % 32 == 0 and head_dim >= 64; Q heads a multiple of K/V heads.
+Supports head_dim 64, 96 or 128; Q heads a multiple of K/V heads.
 """
 
 import math
@@ -44,9 +44,9 @@ from flydsl.expr import (
     gpu,
     range_constexpr,
 )
-from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
-from flydsl.expr.utils.arith import _to_raw as _raw
+
+from aiter.jit.utils.chip_info import get_lds_capacity_bytes
 
 from ..layout_utils import crd2idx, idx2crd
 from ..tensor_shim import (
@@ -55,72 +55,21 @@ from ..tensor_shim import (
     buf_copy_store,
     ptr_buf_tensor,
 )
-from .flash_attn_func_common import flatten_scores, mask_scores
+from .flash_attn_func_common import flatten_scores, kv_load_schedule, mask_scores
+from .flash_attn_func_fp8 import (
+    _FP8_PROBABILITY_LOG2_SCALE,
+    _fadd_scalar,
+    _fmax,
+    _fmul_scalar,
+    _fmul_vec,
+    _fsub_scalar,
+    _pack_probabilities_fp8,
+    _wave32_peer,
+)
 
-# E4M3FN tops out at 448, so 2**8 = 256 is the largest exact power-of-two lift
-# that keeps the maximum scaled softmax probability in range.
-_FP8_PROBABILITY_LOG2_SCALE = 8.0
 _LN2 = math.log(2.0)
 LDS_BUFFERS = 2
 LDS_PAD_BYTES = 8  # row strides stay multiples of 8 bytes (one WMMA fragment)
-
-
-def _fmul_scalar(a, b):
-    """Typed scalar FP math; launch compile hints carry the fast-math policy."""
-    return fx.Float32(a) * fx.Float32(b)
-
-
-def _fadd_scalar(a, b):
-    return fx.Float32(a) + fx.Float32(b)
-
-
-def _fsub_scalar(a, b):
-    return fx.Float32(a) - fx.Float32(b)
-
-
-def _fmax(a, b):
-    return fx.maxnumf(a, b)
-
-
-def _fmul_vec(a, b):
-    return (Vec(a) * Vec(b)).ir_value()
-
-
-def _wave32_peer(value):
-    return fx.Float32(value).shuffle_xor(16, 32)
-
-
-def _pack_probabilities_fp8(probabilities, quantized_sum):
-    """Pack eight probabilities and add their quantized values to the sum."""
-    i32_ty = fx.Int32.ir_type
-    zero_i32 = fx.Int32(0).ir_value()
-    packed0 = fx.rocdl.cvt_pk_fp8_f32(
-        i32_ty, probabilities[0], probabilities[1], zero_i32, 0
-    )
-    packed0 = fx.rocdl.cvt_pk_fp8_f32(
-        i32_ty, probabilities[2], probabilities[3], packed0, 1
-    )
-    packed1 = fx.rocdl.cvt_pk_fp8_f32(
-        i32_ty, probabilities[4], probabilities[5], zero_i32, 0
-    )
-    packed1 = fx.rocdl.cvt_pk_fp8_f32(
-        i32_ty, probabilities[6], probabilities[7], packed1, 1
-    )
-
-    packed_ones = fx.Int32(0x38383838).ir_value()  # Four E4M3 1.0 values.
-    quantized_sum = fx.rocdl.dot4_f32_fp8_fp8_(
-        T.f32,
-        packed0,
-        packed_ones,
-        quantized_sum,
-    )
-    quantized_sum = fx.rocdl.dot4_f32_fp8_fp8_(
-        T.f32,
-        packed1,
-        packed_ones,
-        quantized_sum,
-    )
-    return [packed0, packed1], quantized_sum
 
 
 def _update_online_softmax(
@@ -154,13 +103,18 @@ def _update_online_softmax(
     neg_m_lifted = _fadd_scalar(_fsub_scalar(c_zero_f, m_new), probability_log2_scale)
 
     packed_probabilities = []
-    local_sum = _raw(c_zero_f)
+    local_sum = c_zero_f.ir_value()
     for pack_idx in range_constexpr(num_scores // 8):
         base = pack_idx * 8
         probabilities = []
         for idx in range(8):
-            arg = fx.math.fma(raw_scores[base + idx], _raw(score_scale), neg_m_lifted)
+            arg = fx.math.fma(
+                raw_scores[base + idx], score_scale.ir_value(), neg_m_lifted
+            )
             probabilities.append(fx.exp2(arg, fastmath="fast"))
+        # FlyDSL 0.5.5 has no typed packed E4M3 pair conversion or FP8
+        # dot4 reduction. The shared helper emits v_cvt_pk_fp8_f32 and
+        # v_dot4_f32_fp8_fp8 on gfx1201.
         packed, local_sum = _pack_probabilities_fp8(probabilities, local_sum)
         packed_probabilities.append(packed)
 
@@ -208,7 +162,7 @@ def build_sage_attn_module(
             they are also the Q and K scale blocks.
         row_groups: 16-row groups per wave (1 or 2); 2 halves the LDS reads
             per WMMA at twice the accumulator registers.
-        v_transposed: V arrives as ``[batch, kv_heads, head_dim, seq]``.
+        v_transposed: V arrives as ``[batch, kv_heads, head_dim, seq_pad]`` with zero padding to a multiple of block_n.
         qkv_layout: "bshd" or "bhsd" for Q, K and O (V follows v_transposed).
         tail_mask: the KV length may not be a multiple of block_n; K/V rows
             past it read the last real row and their scores are masked.
@@ -234,7 +188,7 @@ def build_sage_attn_module(
     assert (
         BLOCK_M % ROWS_PER_WAVE == 0
     ), f"BLOCK_M ({BLOCK_M}) must be a multiple of {ROWS_PER_WAVE}"
-    assert head_dim % 32 == 0 and head_dim >= 64
+    assert head_dim in (64, 96, 128)
     assert dtype_str in ("f16", "bf16")
     NUM_KV_HEADS = num_heads if num_kv_heads is None else int(num_kv_heads)
     assert num_heads % NUM_KV_HEADS == 0, (num_heads, NUM_KV_HEADS)
@@ -262,9 +216,6 @@ def build_sage_attn_module(
     V_TRANSPOSED = v_transposed
     assert qkv_layout in ("bshd", "bhsd"), qkv_layout
     BHSD = qkv_layout == "bhsd"
-    STRIDE_TOKEN_Q = NUM_HEADS * HEAD_DIM
-    STRIDE_TOKEN_KV = NUM_KV_HEADS * HEAD_DIM
-
     _name_flags = (
         f"{'_causal' if causal else ''}"
         f"{'_cross' if cross_attn else ''}"
@@ -290,23 +241,17 @@ def build_sage_attn_module(
     LDS_V_TILE_BYTES = HEAD_DIM * V_T_STRIDE
     V_BYTE_BASE = LDS_BUFFERS * LDS_K_TILE_BYTES
     LDS_TOTAL_BYTES = LDS_BUFFERS * (LDS_K_TILE_BYTES + LDS_V_TILE_BYTES)
-    assert LDS_TOTAL_BYTES <= 64 * 1024, LDS_TOTAL_BYTES
+    assert LDS_TOTAL_BYTES <= get_lds_capacity_bytes("gfx1201"), LDS_TOTAL_BYTES
 
     # Cooperative 16-byte loads: K rows (BLOCK_N x HEAD_DIM / 16 chunks) and V
     # (BSHD: the same chunking; transposed input: HEAD_DIM rows of BLOCK_N / 16).
     VEC_WIDTH = 16
-    K_THREADS_PER_ROW = HEAD_DIM // VEC_WIDTH
+    K_THREADS_PER_ROW, K_BATCHES, K_GUARD = kv_load_schedule(
+        BLOCK_SIZE, HEAD_DIM, BLOCK_N, VEC_WIDTH
+    )
     K_ITEMS = BLOCK_N * K_THREADS_PER_ROW
-    K_BATCHES = (K_ITEMS + BLOCK_SIZE - 1) // BLOCK_SIZE
-    K_GUARD = K_BATCHES * BLOCK_SIZE != K_ITEMS
-    if V_TRANSPOSED:
-        V_CHUNKS_PER_ROW = BLOCK_N // VEC_WIDTH
-        V_ITEMS = HEAD_DIM * V_CHUNKS_PER_ROW
-    else:
-        V_CHUNKS_PER_ROW = K_THREADS_PER_ROW
-        V_ITEMS = K_ITEMS
-    V_BATCHES = (V_ITEMS + BLOCK_SIZE - 1) // BLOCK_SIZE
-    V_GUARD = V_BATCHES * BLOCK_SIZE != V_ITEMS
+    V_CHUNKS_PER_ROW = BLOCK_N // VEC_WIDTH if V_TRANSPOSED else K_THREADS_PER_ROW
+    V_ITEMS, V_BATCHES, V_GUARD = K_ITEMS, K_BATCHES, K_GUARD
 
     @fx.struct
     class SharedStorage:
@@ -315,13 +260,14 @@ def build_sage_attn_module(
     _NUMERIC_MAP = {"f16": fx.Float16, "bf16": fx.BFloat16}
     elem_numeric_cls = _NUMERIC_MAP[dtype_str]
 
-    @flyc.kernel(known_block_size=[BLOCK_SIZE, 1, 1])
+    @flyc.kernel(name=KERNEL_NAME, known_block_size=[BLOCK_SIZE, 1, 1])
     def sage_attn_kernel(
         Q: fx.Tensor,
         K: fx.Tensor,
         V: fx.Tensor,
         O: fx.Tensor,
         LSE: fx.Tensor,
+        batch_size: fx.Int32,
         seq_len: fx.Int32,
         seq_len_kv_real: fx.Int32,
         seq_len_kv: fx.Int32,
@@ -392,8 +338,6 @@ def build_sage_attn_module(
         lane = tid % WARP_SIZE
         lane16 = lane % 16
         klane = lane // 16
-        lane16_i32 = fx.Int32(lane16)
-        klane_i32 = fx.Int32(klane)
 
         head_idx = block_id % NUM_HEADS
         kv_head_idx = head_idx // GROUP if const_expr(GROUP > 1) else head_idx
@@ -404,31 +348,28 @@ def build_sage_attn_module(
         q_start = q_tile_idx * BLOCK_M
         wave_q_offset = wave_id * ROWS_PER_WAVE
 
-        def q_global_idx(token_idx, col):
-            if const_expr(BHSD):
-                row = (batch_idx * NUM_HEADS + head_idx) * seq_len_v + token_idx
-                return row * HEAD_DIM + col
-            token = batch_idx * seq_len_v + token_idx
-            return token * STRIDE_TOKEN_Q + head_idx * HEAD_DIM + col
+        # All global coordinates use (batch, token, head, channel).
+        # Only the strides differ for BHSD and the padded, transposed V.
+        def global_layout(seq, heads, transposed):
+            span = seq * HEAD_DIM
+            if const_expr(transposed):
+                strides = (span * heads, 1, span, seq)
+            elif const_expr(BHSD):
+                strides = (span * heads, HEAD_DIM, span, 1)
+            else:
+                strides = (span * heads, heads * HEAD_DIM, HEAD_DIM, 1)
+            return fx.make_layout((batch_size, seq, heads, HEAD_DIM), strides)
 
-        def kv_global_idx(token_idx, col):
-            if const_expr(BHSD):
-                row = (
-                    batch_idx * NUM_KV_HEADS + kv_head_idx
-                ) * seq_len_kv_v + token_idx
-                return row * HEAD_DIM + col
-            token = batch_idx * seq_len_kv_v + token_idx
-            return token * STRIDE_TOKEN_KV + kv_head_idx * HEAD_DIM + col
+        q_layout = global_layout(seq_len_v, NUM_HEADS, False)
+        k_layout = global_layout(seq_len_kv_v, NUM_KV_HEADS, False)
+        v_layout = global_layout(fx.Uint64(v_t_row_len), NUM_KV_HEADS, V_TRANSPOSED)
 
-        # Transposed V rows hold v_t_row_len tokens: a multiple of BLOCK_N (so
-        # every tile chunk stays inside its row and rows are 16-byte aligned)
-        # with zeros past the KV length.
-        v_t_row_len_v = fx.Uint64(v_t_row_len)
-
-        def vt_global_idx(d_row, token_idx):
-            # V as [batch, kv_heads, head_dim, v_t_row_len]
-            row = (batch_idx * NUM_KV_HEADS + kv_head_idx) * HEAD_DIM + d_row
-            return row * v_t_row_len_v + token_idx
+        def offset(layout, token, head, channel):
+            return fx.Uint64(
+                fx.get_scalar(
+                    fx.crd2idx(fx.make_coord(batch_idx, token, head, channel), layout)
+                )
+            )
 
         def kv_row_safe(row_idx):
             """Rows past the KV length read the last real row (finite data;
@@ -472,7 +413,9 @@ def build_sage_attn_module(
                     row_u = row_u % fx.Uint64(BLOCK_N)
                 row_idx = kv_row_safe(tile_start + row_u)
                 col = fx.Uint64(chunk) * VEC_WIDTH
-                vecs.append(_load_global_16b(k_buf, kv_global_idx(row_idx, col)))
+                vecs.append(
+                    _load_global_16b(k_buf, offset(k_layout, row_idx, kv_head_idx, col))
+                )
             return vecs
 
         def commit_k_tile(vecs, buf):
@@ -505,13 +448,21 @@ def build_sage_attn_module(
                     if const_expr(V_GUARD):
                         row_u = row_u % fx.Uint64(HEAD_DIM)
                     tok = tile_start + fx.Uint64(chunk) * VEC_WIDTH
-                    vecs.append(_load_global_16b(v_buf, vt_global_idx(row_u, tok)))
+                    vecs.append(
+                        _load_global_16b(
+                            v_buf, offset(v_layout, tok, kv_head_idx, row_u)
+                        )
+                    )
                 else:
                     if const_expr(V_GUARD):
                         row_u = row_u % fx.Uint64(BLOCK_N)
                     row_idx = kv_row_safe(tile_start + row_u)
                     col = fx.Uint64(chunk) * VEC_WIDTH
-                    vecs.append(_load_global_16b(v_buf, kv_global_idx(row_idx, col)))
+                    vecs.append(
+                        _load_global_16b(
+                            v_buf, offset(v_layout, row_idx, kv_head_idx, col)
+                        )
+                    )
             return vecs
 
         def commit_v_tile(vecs, buf):
@@ -566,12 +517,14 @@ def build_sage_attn_module(
                 q_col = fx.Uint64(ks * K_STEP_QK) + klane * fx.Uint64(WMMA_LANE_K)
                 raw = buf_copy_load(
                     q_buf,
-                    fx.Int32(q_global_idx(q_row_safe, q_col) // fx.Uint64(4)),
+                    fx.Int32(
+                        offset(q_layout, q_row_safe, head_idx, q_col) // fx.Uint64(4)
+                    ),
                     elem=fx.Int32,
                     unit_elems=2,
                 ).ir_value()
                 raw_safe = in_bounds.select(raw, c_zero_v2i32)
-                packs.append([_raw(Vec(raw_safe)[0]), _raw(Vec(raw_safe)[1])])
+                packs.append([Vec(raw_safe)[0].ir_value(), Vec(raw_safe)[1].ir_value()])
             q_rows.append(q_row)
             q_ok.append(in_bounds)
             q_b_packs.append(packs)
@@ -591,9 +544,12 @@ def build_sage_attn_module(
         k_scale_base = scale_row_kv * num_kv_blocks
 
         # Per-lane fragment bases in 8-byte LDS units (buffer 0).
-        k_frag_base = lane16_i32 * K_STRIDE_I64 + klane_i32
-        v_frag_base = (
-            fx.Int32(V_BYTE_BASE // 8) + lane16_i32 * V_T_STRIDE_I64 + klane_i32
+        lane_coord = (fx.Index(lane16), fx.Index(klane))
+        k_frag_layout = fx.make_layout((WMMA_M, 2), (K_STRIDE_I64, 1))
+        v_frag_layout = fx.make_layout((WMMA_N, 2), (V_T_STRIDE_I64, 1))
+        k_frag_base = fx.Int32(crd2idx(lane_coord, k_frag_layout))
+        v_frag_base = fx.Int32(V_BYTE_BASE // 8) + fx.Int32(
+            crd2idx(lane_coord, v_frag_layout)
         )
 
         _q_end = q_start + BLOCK_M
@@ -613,9 +569,9 @@ def build_sage_attn_module(
 
         init_args = []
         for rg in range_constexpr(ROW_GROUPS):
-            init_args += [_raw(c_neg_inf), _raw(c_zero_f)]
+            init_args += [c_neg_inf.ir_value(), c_zero_f.ir_value()]
             for _ in range_constexpr(D_CHUNKS):
-                init_args.append(_raw(c_zero_v8f32))
+                init_args.append(c_zero_v8f32.ir_value())
         for b in range_constexpr(K_BATCHES):
             init_args.append(k_pref[b])
         for b in range_constexpr(V_BATCHES):
@@ -662,7 +618,7 @@ def build_sage_attn_module(
 
             # ==== GEMM1: S^T = K Q^T on the IU8 WMMA, K fragments shared ====
             s_accs = [
-                [_raw(c_zero_v8i32) for _ in range(NUM_S_ACCS)]
+                [c_zero_v8i32.ir_value() for _ in range(NUM_S_ACCS)]
                 for _ in range_constexpr(ROW_GROUPS)
             ]
             for ks in range_constexpr(K_STEPS_QK):
@@ -756,7 +712,9 @@ def build_sage_attn_module(
         if const_expr(not HAS_MASKED):
             full_upper = kv_upper
         elif const_expr(CAUSAL):
-            full_upper = (q_start < full_tiles_end).select(q_start, full_tiles_end)
+            # Only complete KV tiles before the first query are unmasked.
+            # Both loops must start on a KV boundary for the LDS ring and K scales.
+            full_upper = (q_start // fx.Uint64(BLOCK_N)) * fx.Uint64(BLOCK_N)
         else:
             full_upper = full_tiles_end
         loop_results = init_args
@@ -800,7 +758,7 @@ def build_sage_attn_module(
                     o_out = Vec(o_norm).to(elem_dtype).ir_value()
                     buf_copy_store(
                         o_buf,
-                        fx.Int32(q_global_idx(q_rows[rg], d_col)),
+                        fx.Int32(offset(q_layout, q_rows[rg], head_idx, d_col)),
                         o_out,
                         elem=elem_dtype,
                         unit_elems=8,
@@ -811,9 +769,7 @@ def build_sage_attn_module(
                     # P. Both lane halves hold the row's m and l; lanes 0-15
                     # store.
                     m_final = fx.Float32(loop_results[rg * PER_RG])
-                    log2_l = fx.Float32(
-                        fx.rocdl.log(T.f32, fx.Float32(l_final).ir_value())
-                    )
+                    log2_l = fx.math.log2(fx.Float32(l_final), fastmath="fast")
                     lse_val = (m_final + log2_l - c_lift) * c_ln2
                     lse_idx = fx.Int32(scale_row_q * seq_len_v + q_rows[rg])
                     if klane == fx.Uint64(0):
@@ -841,7 +797,6 @@ def build_sage_attn_module(
         num_q_tiles = (seq_len_u64 + BLOCK_M - 1) // BLOCK_M
         grid_x = batch_size_u64 * num_q_tiles * NUM_HEADS
 
-        sage_attn_kernel._func.__name__ = KERNEL_NAME
         passthrough_entries = (
             [
                 ["denormal-fp-math-f32", "preserve-sign,preserve-sign"],
@@ -862,6 +817,7 @@ def build_sage_attn_module(
             V,
             O,
             LSE,
+            batch_size,
             seq_len,
             seq_len_kv_real,
             seq_len_kv,
