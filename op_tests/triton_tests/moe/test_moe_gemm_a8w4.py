@@ -1,6 +1,7 @@
 # adapted from triton_kernels package
 # original code https://github.com/triton-lang/triton/blob/main/python/triton_kernels/tests/test_matmul.py
 
+import os
 from dataclasses import dataclass, fields
 
 import pytest
@@ -22,6 +23,7 @@ from aiter.ops.triton.moe.quant_moe import (
     downcast_to_mxfp,
     downcast_to_static_fp8,
 )
+from aiter.ops.triton.moe.reduce import EpCombineScatter
 
 # target-specific utilities
 from aiter.ops.triton.utils._triton.arch_info import get_arch
@@ -110,6 +112,106 @@ def init_compute_data(
 
 def dtype_str_to_torch(dtype_str: str) -> torch.dtype:
     return torch.uint8 if dtype_str == "float4_e2m1" else getattr(torch, dtype_str)
+
+
+def make_inputs(
+    m,
+    n,
+    k,
+    do_gather,
+    do_scatter,
+    has_y_gammas,
+    preshuffled,
+    n_expts_tot,
+    n_expts_act,
+    act_dtype_str,
+    hbm_swizzling,
+    device="cuda",
+):
+    """Kernel operands, routing, and the dequantized reference operands."""
+    torch.manual_seed(0)
+
+    weight_dtype_str = "mxfloat4_e2m1"
+    weight_mxfp = weight_dtype_str.startswith("mx")
+    if weight_mxfp:
+        weight_dtype_str = weight_dtype_str[2:]
+    act_mxfp8 = act_dtype_str.startswith("mx")
+    if act_mxfp8:
+        act_dtype_str = act_dtype_str[2:]
+
+    weight_dtype = dtype_str_to_torch(weight_dtype_str)
+    act_dtype = dtype_str_to_torch(act_dtype_str)
+    m, rdata, gindx, sindx = init_routing_data(
+        m, n_expts_tot, n_expts_act, do_gather, do_scatter, device=device
+    )
+    x_tri, w_tri, bias_tri, gammas = init_compute_data(
+        m,
+        n,
+        k,
+        gindx,
+        sindx,
+        n_expts_tot,
+        n_expts_act,
+        torch.bfloat16 if act_mxfp8 else act_dtype,
+        torch.bfloat16,
+        has_y_gammas,
+        device=device,
+    )
+    x_ref, w_ref, bias_ref = x_tri.clone(), w_tri.clone(), bias_tri.clone()
+
+    # downcast to mxfp
+    w_tri, w_scale_tri = downcast_to_mxfp(w_tri, weight_dtype, axis=1)
+    w_ref = upcast_from_mxfp(w_tri, w_scale_tri, torch.bfloat16, axis=1)
+    if preshuffled:
+        w_tri = preshuffle_moe_weight(w_tri)
+    if hbm_swizzling:
+        if get_arch() in ("gfx1250", "gfx1250-strict"):
+            swizzle_mx_scale = "GFX1250_SCALE"
+            w_scale_tri = preshuffle_moe_wscale(w_scale_tri)
+        else:
+            assert get_arch() == "gfx950"
+            w_scale_tri, swizzle_mx_scale = shuffle_scale_moe(
+                w_scale_tri,
+                arch="gfx950",
+                preshuffle_factor=32,
+                scale_kwidth=8,
+                return_layout=True,
+            )
+    else:
+        swizzle_mx_scale = None
+
+    if act_mxfp8:
+        x_tri, x_mx_scales_tri = downcast_to_mxfp(x_tri, act_dtype, axis=-1)
+        x_ref = upcast_from_mxfp(x_tri, x_mx_scales_tri, torch.bfloat16, axis=-1)
+        x_static_scale = None
+        maxtol = None
+        rmstol = None
+    else:
+        x_mx_scales_tri = None
+        x_static_scale = x_tri.abs().max().float() / 448.0
+        x_tri = downcast_to_static_fp8(x_tri, x_static_scale)
+        maxtol = 4e-1
+        rmstol = 4e-2
+
+    return (
+        x_tri,
+        w_tri,
+        x_mx_scales_tri,
+        w_scale_tri,
+        x_static_scale,
+        bias_tri,
+        rdata,
+        gindx,
+        sindx,
+        gammas,
+        swizzle_mx_scale,
+        x_ref,
+        w_ref,
+        bias_ref,
+        act_mxfp8,
+        maxtol,
+        rmstol,
+    )
 
 
 # ---------------
@@ -240,70 +342,38 @@ def test_op(
                 f"Shape {m}x{n}x{k} is not supported for scale swizzling on gfx1250."
             )
 
-    torch.manual_seed(0)
-
-    weight_dtype_str = "mxfloat4_e2m1"
-    weight_mxfp = weight_dtype_str.startswith("mx")
-    if weight_mxfp:
-        weight_dtype_str = weight_dtype_str[2:]
-    act_mxfp8 = act_dtype_str.startswith("mx")
-    if act_mxfp8:
-        act_dtype_str = act_dtype_str[2:]
-
-    weight_dtype = dtype_str_to_torch(weight_dtype_str)
-    act_dtype = dtype_str_to_torch(act_dtype_str)
-    m, rdata, gindx, sindx = init_routing_data(
-        m, n_expts_tot, n_expts_act, do_gather, do_scatter, device=device
-    )
-    x_tri, w_tri, bias_tri, gammas = init_compute_data(
+    (
+        x_tri,
+        w_tri,
+        x_mx_scales_tri,
+        w_scale_tri,
+        x_static_scale,
+        bias_tri,
+        rdata,
+        gindx,
+        sindx,
+        gammas,
+        swizzle_mx_scale,
+        x_ref,
+        w_ref,
+        bias_ref,
+        act_mxfp8,
+        maxtol,
+        rmstol,
+    ) = make_inputs(
         m,
         n,
         k,
-        gindx,
-        sindx,
+        do_gather,
+        do_scatter,
+        has_y_gammas,
+        preshuffled,
         n_expts_tot,
         n_expts_act,
-        torch.bfloat16 if act_mxfp8 else act_dtype,
-        torch.bfloat16,
-        has_y_gammas,
-        device=device,
+        act_dtype_str,
+        hbm_swizzling,
+        device,
     )
-    x_ref, w_ref, bias_ref = x_tri.clone(), w_tri.clone(), bias_tri.clone()
-
-    # downcast to mxfp
-    w_tri, w_scale_tri = downcast_to_mxfp(w_tri, weight_dtype, axis=1)
-    w_ref = upcast_from_mxfp(w_tri, w_scale_tri, torch.bfloat16, axis=1)
-    if preshuffled:
-        w_tri = preshuffle_moe_weight(w_tri)
-    if hbm_swizzling:
-        if get_arch() in ("gfx1250", "gfx1250-strict"):
-            swizzle_mx_scale = "GFX1250_SCALE"
-            w_scale_tri = preshuffle_moe_wscale(w_scale_tri)
-        else:
-            assert get_arch() == "gfx950"
-            w_scale_tri, swizzle_mx_scale = shuffle_scale_moe(
-                w_scale_tri,
-                arch="gfx950",
-                preshuffle_factor=32,
-                scale_kwidth=8,
-                return_layout=True,
-            )
-    else:
-        swizzle_mx_scale = None
-
-    if act_mxfp8:
-        x_tri, x_mx_scales_tri = downcast_to_mxfp(x_tri, act_dtype, axis=-1)
-        x_ref = upcast_from_mxfp(x_tri, x_mx_scales_tri, torch.bfloat16, axis=-1)
-        x_static_scale = None
-        maxtol = None
-        rmstol = None
-    else:
-        x_mx_scales_tri = None
-        x_static_scale = x_tri.abs().max().float() / 448.0
-        x_tri = downcast_to_static_fp8(x_tri, x_static_scale)
-        maxtol = 4e-1
-        rmstol = 4e-2
-
     ref_y = moe_gemm_torch(
         x_ref, w_ref, bias_ref, rdata, gindx, sindx, gammas, apply_swiglu
     )
@@ -345,3 +415,242 @@ def test_op(
     elif not act_mxfp8 and fused_quant:
         tri_y = (tri_y.float() * quant_static_scale).to(ref_y.dtype)
     assert_close(ref_y, tri_y, maxtol=maxtol, rmstol=rmstol)
+
+
+def _skip_unless_supported(backend, preshuffled):
+    if get_arch() not in ("gfx950", "gfx1250", "gfx1250-strict"):
+        pytest.skip("Kernel not supported on this GPU.")
+    if (backend == "gluon" or preshuffled) and get_arch() not in (
+        "gfx1250",
+        "gfx1250-strict",
+    ):
+        pytest.skip(f"Gluon backend and preshuffle require gfx1250, got {get_arch()}.")
+
+
+def _run_ep_scatter(inputs, backend, preshuffled, ep_scatter):
+    x, w, x_scales, w_scales, x_static, bias, rdata, gindx, sindx, gammas = inputs[:10]
+    return moe_gemm_a8w4(
+        x,
+        w,
+        x_scales,
+        w_scales,
+        x_static,
+        None,
+        bias,
+        rdata,
+        gindx,
+        sindx,
+        gammas,
+        inputs[10],
+        torch.bfloat16,
+        False,
+        preshuffled=preshuffled,
+        backend=backend,
+        ep_scatter=ep_scatter,
+    )
+
+
+def _ep_reference_rows(inputs):
+    """The sorted, route-weighted rows before the reduce."""
+    rdata, gindx, gammas = inputs[6], inputs[7], inputs[9]
+    x_ref, w_ref, bias_ref = inputs[11:14]
+    return moe_gemm_torch(x_ref, w_ref, bias_ref, rdata, gindx, None, gammas, False)
+
+
+_EP_SENTINEL = 4096.0
+
+
+@pytest.mark.parametrize(
+    "m, n, k, act_dtype_str, n_expts_tot, n_expts_act, preshuffled, persistent",
+    [
+        (16, 1024, 1024, "mxfloat8_e4m3fn", 128, 4, True, False),  # decode
+        (1024, 1024, 1024, "mxfloat8_e4m3fn", 128, 4, True, False),  # prefill
+        # prefill, static scale
+        (4096, 3072, 3072, "float8_e4m3fn", 128, 4, True, False),
+        # partial M and N tiles
+        (300, 704, 800, "mxfloat8_e4m3fn", 8, 2, False, False),
+        # persistent decode: it has no fused epilogue, so fused=True also runs
+        # the standalone scatter
+        (256, 7168, 768, "mxfloat8_e4m3fn", 384, 6, True, True),
+    ],
+)
+@pytest.mark.parametrize("row_pad", [0, 64])
+@pytest.mark.parametrize("backend", ["gluon", "triton"])
+def test_ep_scatter(
+    m,
+    n,
+    k,
+    act_dtype_str,
+    n_expts_tot,
+    n_expts_act,
+    preshuffled,
+    persistent,
+    row_pad,
+    backend,
+    monkeypatch,
+):
+    """Fused and standalone EP delivery put each row at ``out[dst_row[m]]``."""
+    if preshuffled and backend == "triton":
+        preshuffled = False
+    _skip_unless_supported(backend, preshuffled)
+    from aiter.ops.triton.moe import moe_op_gemm_a8w4 as wrapper
+
+    configs = []
+    get_config = wrapper.get_kernel_config_gluon
+    monkeypatch.setattr(
+        wrapper,
+        "get_kernel_config_gluon",
+        lambda *a, **kw: configs.append(get_config(*a, **kw)) or configs[-1],
+    )
+    inputs = make_inputs(
+        m, n, k, True, True, True, preshuffled, n_expts_tot, n_expts_act,
+        act_dtype_str, preshuffled,
+    )  # fmt: skip
+    maxtol, rmstol = inputs[15:17]
+    ref_rows = _ep_reference_rows(inputs)
+    rows = ref_rows.shape[0]
+    # Each kept row has its own destination; every fifth row is not delivered,
+    # and some destination rows get nothing.
+    y_rows = rows + 37
+    dst_row = torch.randperm(y_rows, device="cuda")[:rows].to(torch.int32)
+    dst_row[::5] = -1
+    keep = dst_row >= 0
+    kept_dst = dst_row[keep].long()
+
+    outs = {}
+    for fused in (True, False):
+        store = torch.full(
+            (y_rows, n + row_pad), _EP_SENTINEL, dtype=torch.bfloat16, device="cuda"
+        )
+        out = store[:, :n]
+        got = _run_ep_scatter(
+            inputs,
+            backend,
+            preshuffled,
+            EpCombineScatter(out=out, dst_row=dst_row, fused=fused),
+        )
+        assert got.data_ptr() == out.data_ptr() and got.shape == out.shape
+        assert_close(ref_rows[keep], out[kept_dst], maxtol=maxtol, rmstol=rmstol)
+        untouched = torch.ones(y_rows, dtype=torch.bool, device="cuda")
+        untouched[kept_dst] = False
+        assert bool((store[untouched] == _EP_SENTINEL).all())
+        assert bool((store[:, n:] == _EP_SENTINEL).all())
+        outs[fused] = store
+    assert torch.equal(outs[True], outs[False])
+    if backend == "gluon":
+        # The case must stay on the kernel that its label names.
+        assert [c["persistent_iters"] > 1 for c in configs] == [persistent] * 2
+
+
+@pytest.mark.parametrize("y_rows, over", [(1024, False), (1025, True)])
+@pytest.mark.parametrize("fused", [True, False])
+def test_ep_scatter_window_limit(y_rows, over, fused, monkeypatch):
+    """The fused store has a 32-bit byte offset; the standalone scatter has not.
+
+    The window has 1 MiB elements between rows, so row 1024 starts at byte 2**31.
+    """
+    from aiter.ops.triton.moe import moe_op_gemm_a8w4 as wrapper
+
+    _skip_unless_supported("gluon", True)
+    m, n, k, n_expts_act = 256, 1024, 1024, 4
+    inputs = make_inputs(
+        m, n, k, True, True, False, True, 128, n_expts_act, "mxfloat8_e4m3fn", True
+    )
+    ref_rows = _ep_reference_rows(inputs)
+    rows = ref_rows.shape[0]
+    assert rows == 1024
+    pitch = 1 << 20
+    store = torch.zeros((y_rows - 1) * pitch + n, dtype=torch.bfloat16, device="cuda")
+    out = store.as_strided((y_rows, n), (pitch, 1))
+    # The last sorted row goes to the last row of the window.
+    dst_row = torch.arange(rows, dtype=torch.int32, device="cuda") + (y_rows - rows)
+
+    standalone = []
+    scatter_grouped = wrapper.scatter_grouped
+
+    def counted(*args, **kwargs):
+        standalone.append(1)
+        return scatter_grouped(*args, **kwargs)
+
+    monkeypatch.setattr(wrapper, "scatter_grouped", counted)
+    scatter = EpCombineScatter(out=out, dst_row=dst_row, fused=fused)
+    try:
+        _run_ep_scatter(inputs, "gluon", True, scatter)
+    except AssertionError as exc:
+        # Only the fused epilogue has the limit, and only past it.
+        assert fused and over and "32-bit" in str(exc)
+        assert not standalone
+        return
+    # A window past the limit must go through the standalone scatter.
+    assert not over or standalone
+    assert bool(standalone) or fused
+    assert_close(ref_rows, out[dst_row.long()])
+
+
+@pytest.mark.parametrize(
+    "m, n, k, n_expts_tot, block_m",
+    [
+        (1024, 4096, 4096, 96, 64),
+        (4096, 4096, 4096, 32, 128),
+        (1024, 7168, 2048, 96, 64),
+    ],
+)
+def test_ep_scatter_prefill_tuned_entries(m, n, k, n_expts_tot, block_m, monkeypatch):
+    """The prefill entries that the gfx1250 96-CU tree retunes give the right rows."""
+    _skip_unless_supported("gluon", True)
+    from aiter.ops.triton.moe import moe_op_gemm_a8w4 as wrapper
+
+    configs = []
+    get_config = wrapper.get_kernel_config_gluon
+    monkeypatch.setattr(
+        wrapper,
+        "get_kernel_config_gluon",
+        lambda *a, **kw: configs.append(get_config(*a, **kw)) or configs[-1],
+    )
+    inputs = make_inputs(
+        m, n, k, True, True, True, True, n_expts_tot, 4, "mxfloat8_e4m3fn", True
+    )
+    maxtol, rmstol = inputs[15:17]
+    ref_rows = _ep_reference_rows(inputs)
+    rows = ref_rows.shape[0]
+    dst_row = torch.randperm(rows, device="cuda").to(torch.int32)
+    out = torch.zeros((rows, n), dtype=torch.bfloat16, device="cuda")
+    _run_ep_scatter(
+        inputs, "gluon", True, EpCombineScatter(out=out, dst_row=dst_row, fused=True)
+    )
+    # The case must stay on the entry that its label names.
+    assert [c["block_m"] for c in configs] == [block_m]
+    assert_close(ref_rows, out[dst_row.long()], maxtol=maxtol, rmstol=rmstol)
+
+
+@pytest.mark.skipif(
+    "AITER_MOE_STRESS_ITERS" not in os.environ,
+    reason="opt-in stress test: set AITER_MOE_STRESS_ITERS, e.g. to 2000000",
+)
+def test_ep_scatter_is_repeatable_under_load():
+    """Replay one fused EP-scatter call; each output must equal the first bit for bit."""
+    _skip_unless_supported("gluon", True)
+    iters = int(os.environ["AITER_MOE_STRESS_ITERS"])
+    # The TDM scatter from LDS gave a wrong row in about 1 of 250000 calls here.
+    n = 4096
+    inputs = make_inputs(
+        512, n, 4096, True, True, True, True, 256, 8, "mxfloat8_e4m3fn", True
+    )
+    maxtol, rmstol = inputs[15:17]
+    ref_rows = _ep_reference_rows(inputs)
+    rows = ref_rows.shape[0]
+    dst_row = torch.randperm(rows, device="cuda").to(torch.int32)
+    out = torch.zeros((rows, n), dtype=torch.bfloat16, device="cuda")
+    scatter = EpCombineScatter(out=out, dst_row=dst_row, fused=True)
+
+    _run_ep_scatter(inputs, "gluon", True, scatter)
+    assert_close(ref_rows, out[dst_row.long()], maxtol=maxtol, rmstol=rmstol)
+    # Compare bits, so that equal NaNs are not a mismatch. Count on the GPU: a
+    # host sync for each call removes the load that shows the fault.
+    out_bits = out.view(torch.int16)
+    first_bits = out_bits.clone()
+    bad = torch.zeros((), dtype=torch.int64, device="cuda")
+    for _ in range(iters):
+        _run_ep_scatter(inputs, "gluon", True, scatter)
+        bad += (out_bits != first_bits).any()
+    assert bad.item() == 0, f"{bad.item()} of {iters} calls gave a different output"
