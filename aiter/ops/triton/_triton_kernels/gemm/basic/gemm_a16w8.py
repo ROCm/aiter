@@ -27,6 +27,7 @@ _gemm_a16w8_repr = make_kernel_repr(
         "PER_CHANNEL",
         "GROUP_K",
         "ADD_BIAS",
+        "SKIP_REDUCE",
     ],
 )
 
@@ -60,6 +61,7 @@ def _gemm_a16w8_kernel(
     GROUP_K: tl.constexpr,
     PER_CHANNEL: tl.constexpr,
     ADD_BIAS: tl.constexpr,
+    SKIP_REDUCE: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
@@ -114,9 +116,9 @@ def _gemm_a16w8_kernel(
         num_k_iter = tl.cdiv(SPLITK_BLOCK_SIZE, BLOCK_SIZE_K)
 
         offs_k = tl.arange(0, BLOCK_SIZE_K)
-        offs_k_split = pid_k * SPLITK_BLOCK_SIZE + offs_k
-        offs_am = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
-        offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
+        offs_k_split = (pid_k * SPLITK_BLOCK_SIZE + offs_k).to(tl.int64)
+        offs_am = ((pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M).to(tl.int64)
+        offs_bn = ((pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N).to(tl.int64)
 
         a_ptrs = a_ptr + (
             offs_am[:, None] * stride_am + offs_k_split[None, :] * stride_ak
@@ -148,12 +150,12 @@ def _gemm_a16w8_kernel(
                         cache_modifier=cache_modifier,
                     )
                 accumulator += tl.dot(a, b.to(a_dtype))
-                a_ptrs += BLOCK_SIZE_K * stride_ak
-                b_ptrs += BLOCK_SIZE_K * stride_bk
+                a_ptrs += tl.cast(BLOCK_SIZE_K, tl.int64) * stride_ak
+                b_ptrs += tl.cast(BLOCK_SIZE_K, tl.int64) * stride_bk
             b_scale = tl.load(b_scale_ptr + offs_bn * stride_bscale_n).to(tl.float32)
             accumulator = accumulator * b_scale[None, :]
         else:
-            if GROUP_K >= BLOCK_SIZE_K:
+            if GROUP_K >= BLOCK_SIZE_K and GROUP_K % BLOCK_SIZE_K == 0:
                 for k in range(k_start, k_end):
                     if EVEN_K:
                         a = tl.load(a_ptrs)
@@ -167,22 +169,22 @@ def _gemm_a16w8_kernel(
                             other=0,
                             cache_modifier=cache_modifier,
                         )
-                    k_group = (k * BLOCK_SIZE_K) // GROUP_K
+                    k_group = tl.cast((k * BLOCK_SIZE_K) // GROUP_K, tl.int64)
                     b_scale = tl.load(
                         b_scale_ptr
                         + k_group * stride_bscale_k
                         + offs_bn * stride_bscale_n
                     ).to(tl.float32)
                     accumulator += tl.dot(a, b.to(a_dtype)) * b_scale[None, :]
-                    a_ptrs += BLOCK_SIZE_K * stride_ak
-                    b_ptrs += BLOCK_SIZE_K * stride_bk
+                    a_ptrs += tl.cast(BLOCK_SIZE_K, tl.int64) * stride_ak
+                    b_ptrs += tl.cast(BLOCK_SIZE_K, tl.int64) * stride_bk
             else:
                 for k in range(k_start, k_end):
                     k_offs = k * BLOCK_SIZE_K + offs_k
                     if EVEN_K:
                         a = tl.load(a_ptrs)
                         b = tl.load(b_ptrs, cache_modifier=cache_modifier)
-                        k_group = k_offs // GROUP_K
+                        k_group = (k_offs // GROUP_K).to(tl.int64)
                         b_scale = tl.load(
                             b_scale_ptr
                             + k_group[:, None] * stride_bscale_k
@@ -197,7 +199,7 @@ def _gemm_a16w8_kernel(
                             other=0,
                             cache_modifier=cache_modifier,
                         )
-                        k_group = tl.minimum(k_offs, K - 1) // GROUP_K
+                        k_group = (tl.minimum(k_offs, K - 1) // GROUP_K).to(tl.int64)
                         b_scale = tl.load(
                             b_scale_ptr
                             + k_group[:, None] * stride_bscale_k
@@ -205,12 +207,14 @@ def _gemm_a16w8_kernel(
                             mask=k_mask[:, None],
                             other=0.0,
                         )
-                    b_deq = (b.to(tl.float32) * b_scale.to(tl.float32)).to(a_dtype)
-                    accumulator += tl.dot(a, b_deq)
-                    a_ptrs += BLOCK_SIZE_K * stride_ak
-                    b_ptrs += BLOCK_SIZE_K * stride_bk
+                    # Apply group scales in FP32 to prevent intermediate overflow
+                    # when dequantized weights exceed FP16 range.
+                    b_deq = b.to(tl.float32) * b_scale.to(tl.float32)
+                    accumulator += tl.dot(a.to(tl.float32), b_deq)
+                    a_ptrs += tl.cast(BLOCK_SIZE_K, tl.int64) * stride_ak
+                    b_ptrs += tl.cast(BLOCK_SIZE_K, tl.int64) * stride_bk
 
-        if ADD_BIAS and NUM_KSPLIT == 1:
+        if ADD_BIAS and (NUM_KSPLIT == 1 or (SKIP_REDUCE and pid_k == 0)):
             bias = tl.load(bias_ptr + offs_bn).to(tl.float32)
             accumulator = accumulator + bias[None, :]
 

@@ -104,12 +104,13 @@ def gemm_a16w8(
             bias.ndim == 1 and bias.shape[0] == N
         ), f"bias must have shape ({N},), got {tuple(bias.shape)}"
 
-    if M == 0:
-        if y is None:
-            return torch.empty((0, N), dtype=dtype, device=x.device)
-        return y
-
-    w_t = w.T
+    if y is not None:
+        assert (
+            y.ndim == 2 and y.shape == (M, N)
+        ), f"y must have shape ({M}, {N}), got {tuple(y.shape)}"
+        assert (
+            y.device == x.device
+        ), f"y.device ({y.device}) must match x.device ({x.device})"
 
     if config is None:
         config, _ = _get_config(M, N, K)
@@ -119,6 +120,20 @@ def gemm_a16w8(
     compute_splitk_params(config, K)
 
     return_y_pp = config["NUM_KSPLIT"] > 1 and bool(skip_reduce)
+
+    if M == 0:
+        if return_y_pp:
+            return torch.empty(
+                (config["NUM_KSPLIT"], 0, N), dtype=torch.float32, device=x.device
+            )
+        if y is None:
+            return torch.empty((0, N), dtype=dtype, device=x.device)
+        return y
+
+    if bias is not None:
+        bias = bias.contiguous()
+
+    w_t = w.T
 
     if config["NUM_KSPLIT"] > 1:
         y_pp = torch.empty(
@@ -159,6 +174,7 @@ def gemm_a16w8(
         GROUP_K=group_k,
         PER_CHANNEL=per_channel,
         ADD_BIAS=bias is not None,
+        SKIP_REDUCE=bool(skip_reduce),
         **config,
     )
 
