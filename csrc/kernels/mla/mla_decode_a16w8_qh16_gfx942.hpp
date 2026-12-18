@@ -872,6 +872,265 @@ __global__ __launch_bounds__(256, 2) void mla_decode_a16w8_qh16_gfx942_kernel_2(
     }
 }
 
+
+__device__ __forceinline__ void store_lines(float* __restrict__ split_out, int loc, const uint8_t* s_v, int t, int tid)
+{
+#pragma unroll
+    for(int kk = 0; kk < 2; ++kk)
+    {
+        const int cidx = 256 * kk + tid;
+        const int ln = cidx >> 2, part = cidx & 3;
+        const f32x4 x = *reinterpret_cast<const f32x4*>(s_v + 80 * ln + 16 * part);
+        const int hc = (ln >> 1) & 15, gg = ln >> 5, ty = ln & 1;
+        *reinterpret_cast<f32x4*>(split_out + (size_t(loc) * 16 + hc) * 512 + 64 * (2 * gg + (t >> 1)) + 16 * (t & 1) + 32 * ty + 4 * part) = x;
+    }
+}
+
+__global__ __launch_bounds__(256, 4) void mla_decode_a16w8_qh16_gfx942_kernel_3(
+    const uint8_t* __restrict__ kv,
+    const int* __restrict__ kv_indices,
+    const short* __restrict__ q,
+    const int* __restrict__ work_indptr,
+    const int* __restrict__ work_info,
+    float* __restrict__ split_out,
+    float* __restrict__ split_lse,
+    short* __restrict__ out,
+    float scalar,
+    const float* __restrict__ kv_scale,
+    int num_workers)
+{
+#pragma clang fp contract(off)
+    __shared__ __attribute__((aligned(16))) uint8_t s_v[16 * kRS];
+    __shared__ __attribute__((aligned(16))) u32x2 s_P[64];
+    __shared__ __attribute__((aligned(16))) float s_sc[64], s_sum[64], s_mn[64];
+    const int lane = threadIdx.x & 63;
+    const int tid  = threadIdx.x;
+    const int w    = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
+    const int g = lane >> 4, c16 = lane & 15;
+
+    const float L2E  = __builtin_bit_cast(float, 0x3fb8aa3bu);
+    const float kvs  = kv_scale[0];
+    const float c    = (scalar * L2E) * kvs;
+    const float s64  = scalar * kvs;
+    const float s63  = __builtin_amdgcn_rcpf(L2E);
+    const float NEGM = __builtin_bit_cast(float, 0xff7fffffu);
+    const float NINF = __builtin_bit_cast(float, 0xff800000u);
+
+    const int nit = __builtin_amdgcn_readfirstlane(work_indptr[num_workers]);
+    if(const int k = blockIdx.x; k < nit)
+    {
+        const int* wi  = work_info + size_t(k) * 8;
+        const int loc  = __builtin_amdgcn_readfirstlane(wi[1]);
+        const int qrow = __builtin_amdgcn_readfirstlane(wi[2]);
+        const int ks   = __builtin_amdgcn_readfirstlane(wi[4]);
+        const int len  = __builtin_amdgcn_readfirstlane(wi[5]) - ks;
+        const int nr   = (len + 15) / 16;
+        if(nr <= 0)
+            return;
+        if(w == 0)
+        {
+            bf16x4 qr[36];
+            {
+                const short* qb = q + (size_t(qrow) * 16 + c16) * kRow;
+#pragma unroll
+                for(int j = 0; j < 9; ++j)
+#pragma unroll
+                    for(int a = 0; a < 4; ++a)
+                        qr[4 * j + a] = *reinterpret_cast<const bf16x4*>(qb + 64 * j + 32 * (a >> 1) + 4 * (a & 1) + 8 * g);
+            }
+            float mq           = NEGM;
+            const uint8_t* krw = s_v + 576 * c16 + 16 * (c16 >> 2) + 16 * g;
+            u32x4 kn           = {0u, 0u, 0u, 0u};
+            for(int r = 0; r < nr; ++r)
+            {
+                bar_lds();
+                f32x4 sv = {0.f, 0.f, 0.f, 0.f};
+                kn       = *reinterpret_cast<const u32x4*>(krw);
+#pragma unroll
+                for(int j = 0; j < 9; ++j)
+                {
+                    const u32x4 kq = kn;
+                    if(j < 8)
+                        kn = *reinterpret_cast<const u32x4*>(krw + 64 * (j + 1));
+#pragma unroll
+                    for(int t = 0; t < 4; ++t)
+                        sv = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(fp8x4_to_bf16x4(kq[t]), qr[4 * j + t], sv, 0, 0, 0);
+                }
+#pragma unroll
+                for(int t = 0; t < 4; ++t)
+                    if(16 * r + 4 * g + t >= len)
+                        sv[t] = NINF;
+                float bm = fmaxf(fmaxf(sv[0], sv[1]), fmaxf(sv[2], sv[3]));
+                bm       = fmaxf(bm, __shfl_xor(bm, 16));
+                bm       = fmaxf(bm, __shfl_xor(bm, 32));
+                const bool end = r + 1 == nr;
+                const float mp = mq;
+                const float mn = fmaxf(bm, mq);
+                mq             = end ? NEGM : mn;
+                const float d  = (__builtin_bit_cast(uint32_t, mp) == 0xff7fffffu) ? 0.f : mp - mn;
+                const float sc = __builtin_amdgcn_exp2f(c * d);
+                const float mc = c * mn;
+                float pv[4];
+#pragma unroll
+                for(int t = 0; t < 4; ++t)
+                    pv[t] = __builtin_amdgcn_exp2f(__builtin_fmaf(sv[t], c, -mc));
+                float sum = pv[1] + pv[0];
+                sum       = pv[2] + sum;
+                sum       = pv[3] + sum;
+                bf16x4 pa;
+#pragma unroll
+                for(int t = 0; t < 4; ++t)
+                    pa[t] = f32_to_bf16(pv[t]);
+                s_P[lane]   = __builtin_bit_cast(u32x2, pa);
+                s_sc[lane]  = sc;
+                s_sum[lane] = sum;
+                s_mn[lane]  = mn;
+                bar_lds();
+            }
+            if(loc >= 0)
+            {
+#pragma unroll
+                for(int t = 0; t < 4; ++t)
+                {
+                    bar_lds();
+                    store_lines(split_out, loc, s_v, t, tid);
+                    bar_lds();
+                }
+            }
+        }
+        else
+        {
+            const int ng = w == 3 ? 2 : 3;
+            f32x4 o[3][4];
+#pragma unroll
+            for(int i = 0; i < 3; ++i)
+#pragma unroll
+                for(int b = 0; b < 4; ++b)
+                    o[i][b] = f32x4{0.f, 0.f, 0.f, 0.f};
+            float l = 0.f;
+            uint32_t xr[3][4];
+#pragma unroll
+            for(int i = 0; i < 3; ++i)
+#pragma unroll
+                for(int t = 0; t < 4; ++t)
+                    xr[i][t] = 0u;
+            bf16x4 pa = {0, 0, 0, 0};
+            float sc = 1.f, sum = 0.f, mn = 0.f;
+            auto pvstep = [&]() {
+#pragma clang fp contract(off)
+                const float lsc = sc * l;
+                l               = sum + lsc;
+#pragma unroll
+                for(int i = 0; i < 3; ++i)
+                    if(i < ng)
+                    {
+                        bf16x4 v4[4];
+                        cvt4x4(xr[i][0], xr[i][1], xr[i][2], xr[i][3], v4);
+#pragma unroll
+                        for(int b = 0; b < 4; ++b)
+                            o[i][b] = o[i][b] * sc;
+#pragma unroll
+                        for(int b = 0; b < 4; ++b)
+                            o[i][b] = __builtin_amdgcn_mfma_f32_16x16x16bf16_1k(v4[b], pa, o[i][b], 0, 0, 0);
+                    }
+            };
+            uint8_t* wlo       = s_v + 576 * c16 + 16 * (c16 >> 2) + 192 * (w - 1) + 8 * (g < 2 ? 4 * g : 4 * g - 7);
+            uint8_t* whi       = s_v + 576 * c16 + 16 * (c16 >> 2) + 192 * (w - 1) + 8 * (g < 2 ? 4 * g + 2 : 4 * g - 5);
+            const uint8_t* vb2 = s_v + (4 * 576 + 16) * g + 64 * (c16 >> 1) + 32 * (c16 & 1) + 12 * (w - 1);
+            const int goff     = 192 * (w - 1) + 16 * g;
+            auto pgl           = [&](int r) -> int {
+                const int ti = 16 * (r < nr ? r : nr - 1) + c16;
+                return kv_indices[ks + (ti < len ? ti : len - 1)];
+            };
+            u32x4 d[3];
+            int pgn = pgl(0);
+            {
+                const uint8_t* row = kv + size_t(pgn) * kRow + goff;
+#pragma unroll
+                for(int j = 0; j < 3; ++j)
+                    d[j] = *reinterpret_cast<const u32x4*>(row + 64 * j);
+            }
+            pgn = pgl(1);
+            for(int r = 0; r < nr; ++r)
+            {
+#pragma unroll
+                for(int j = 0; j < 3; ++j)
+                {
+                    *reinterpret_cast<u32x2*>(wlo + 64 * j) = u32x2{d[j][0], d[j][1]};
+                    *reinterpret_cast<u32x2*>(whi + 64 * j) = u32x2{d[j][2], d[j][3]};
+                }
+                bar_lds();
+                if(r + 1 < nr)
+                {
+                    const uint8_t* row = kv + size_t(pgn) * kRow + goff;
+#pragma unroll
+                    for(int j = 0; j < 3; ++j)
+                        d[j] = *reinterpret_cast<const u32x4*>(row + 64 * j);
+                    pgn = pgl(r + 2);
+                }
+                if(r > 0)
+                    pvstep();
+#pragma unroll
+                for(int i = 0; i < 3; ++i)
+                    if(i < ng)
+                    {
+#pragma unroll
+                        for(int t = 0; t < 4; ++t)
+                            xr[i][t] = *reinterpret_cast<const uint32_t*>(vb2 + 576 * t + 4 * i);
+                    }
+                bar_lds();
+                pa  = __builtin_bit_cast(bf16x4, s_P[lane]);
+                sc  = s_sc[lane];
+                sum = s_sum[lane];
+                mn  = s_mn[lane];
+            }
+            pvstep();
+            float L = 0.f;
+#pragma unroll
+            for(int gg = 0; gg < 4; ++gg)
+                L = __shfl(l, c16 + 16 * gg) + L;
+            const float rinv = __builtin_amdgcn_rcpf(L == 0.f ? 1.f : L);
+            if(loc >= 0)
+            {
+                uint8_t* Fb = s_v + 80 * (2 * (16 * g + c16));
+#pragma unroll
+                for(int t = 0; t < 4; ++t)
+                {
+#pragma unroll
+                    for(int i = 0; i < 3; ++i)
+                        if(i < ng)
+                        {
+                            const int gid = 3 * (w - 1) + i;
+                            const int qq = (gid >> 2) & 1, wd = gid & 3;
+                            *reinterpret_cast<f32x4*>(Fb + 80 * (wd >> 1) + 32 * qq + 16 * (wd & 1)) =
+                                f32x4{o[i][0][t] * rinv * kvs, o[i][1][t] * rinv * kvs, o[i][2][t] * rinv * kvs, o[i][3][t] * rinv * kvs};
+                        }
+                    bar_lds();
+                    store_lines(split_out, loc, s_v, t, tid);
+                    bar_lds();
+                }
+                if(w == 1 && g == 0)
+                    split_lse[size_t(loc) * 16 + c16] = __builtin_fmaf(__builtin_amdgcn_logf(L), s63, mn * s64);
+            }
+            else
+            {
+                short* ob = out + (size_t(qrow) * 16 + c16) * 512;
+#pragma unroll
+                for(int i = 0; i < 3; ++i)
+                    if(i < ng)
+                    {
+                        const int gid = 3 * (w - 1) + i;
+#pragma unroll
+                        for(int b = 0; b < 4; ++b)
+#pragma unroll
+                            for(int t = 0; t < 4; ++t)
+                                ob[pv_dim(4 * g + t, 4 * gid + b)] = f32_to_bf16(o[i][b][t] * rinv * kvs);
+                    }
+            }
+        }
+    }
+}
+
 inline hipError_t launch(const void* kv,
                          const int* kv_indices,
                          const void* q,
@@ -884,7 +1143,8 @@ inline hipError_t launch(const void* kv,
                          const float* kv_scale,
                          int num_workers,
                          int batch,
-                         hipStream_t stream)
+                         hipStream_t stream,
+                         int max_items)
 {
     const bool one = 16 * int64_t(batch) <= num_workers;
     if(one)
@@ -904,8 +1164,8 @@ inline hipError_t launch(const void* kv,
                            softmax_scale,
                            kv_scale);
     else
-        hipLaunchKernelGGL(mla_decode_a16w8_qh16_gfx942_kernel_2,
-                           dim3(2 * num_workers),
+        hipLaunchKernelGGL(mla_decode_a16w8_qh16_gfx942_kernel_3,
+                           dim3(max_items),
                            dim3(256),
                            0,
                            stream,
@@ -918,7 +1178,8 @@ inline hipError_t launch(const void* kv,
                            split_lse,
                            static_cast<short*>(out),
                            softmax_scale,
-                           kv_scale);
+                           kv_scale,
+                           num_workers);
     return hipGetLastError();
 }
 

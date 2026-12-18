@@ -88,5 +88,6 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(mla_decode_a16w8_qh16_gfx942_fwd,
                                                  static_cast<const float*>(kv_scale->data_ptr()),
                                                  num_workers,
                                                  static_cast<int>(q->size(0)),
-                                                 stream));
+                                                 stream,
+                                                 static_cast<int>(work_info_set->size(0))));
 }

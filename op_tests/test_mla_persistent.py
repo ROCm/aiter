@@ -1999,7 +1999,7 @@ def check_fp8_gqa16_multi_tile_batch(
 def check_gfx942_bf16_fp8_hip_stage1():
     """gfx942 bf16-Q / fp8-KV 16-head decode: the HIP stage 1 must give the same bits
     as the asm stage 1 (AITER_MLA_DECODE_GFX942_HIP=0) in the final output; qlen > 1
-    and batches of 13 to num_workers / 16 requests must stay on the asm kernel."""
+    must stay on the asm kernel."""
     if get_gfx() != "gfx942":
         return
     nhead, qk_head_dim, kv_lora_rank, num_kv = 16, 576, 512, 1 << 20
@@ -2072,12 +2072,7 @@ def check_gfx942_bf16_fp8_hip_stage1():
                     **meta,
                 )
                 torch.cuda.synchronize()
-                items = 16 * batch_size
-                expect = int(
-                    hip == "1"
-                    and decode_qlen == 1
-                    and not 192 < items <= meta["work_indptr"].numel() - 1
-                )
+                expect = int(hip == "1" and decode_qlen == 1)
                 assert calls[0] == expect, (kv_lens[:4], decode_qlen, hip, calls[0])
                 outs.append(out.view(torch.int16))
             num_diff = int((outs[0] != outs[1]).sum())
