@@ -54,8 +54,7 @@ def _stage1_inter_dim_pad(kernelName2, inter_dim, intermediate_pad, has_stage2_b
     (resolve_flydsl_stage2_tile_k), CK-Tile whole 128-column blocks, and the v2 layout,
     CK, bf16-activation v1 FlyDSL (a16w-mix) and biased v1 FlyDSL
     (_get_padding_for_flydsl) ones read every column. Stage 1 computes the others: zero
-    from w1's zero padding, times w2's zero padding. For the v2 layout this stands until
-    its stage 2 skips the padding (#7917).
+    from w1's zero padding, times w2's zero padding.
     """
     if not intermediate_pad:
         return 0
