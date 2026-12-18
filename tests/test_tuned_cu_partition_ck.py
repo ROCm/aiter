@@ -162,8 +162,11 @@ def test_quant_type_lookup(device, tmp_path, gpu, expected):
     assert (config and config["kernelName"]) == expected
 
 
-@pytest.mark.parametrize("gpu, expected", [(MI300X_DPX, 304), (MI308X, None)])
-def test_batched_lookup(device, monkeypatch, gpu, expected):
+@pytest.mark.parametrize("gpu, expected", [(MI300X_DPX, None), (MI300X, 304)])
+def test_batched_a8w8_lookup_keeps_the_exact_cu_count(
+    device, monkeypatch, gpu, expected
+):
+    """On a real MI300X DPX partition, the full-chip rows of this table are slower."""
     device(gpu, batched_gemm_op_a8w8)
     lookup = batched_gemm_op_a8w8.get_CKBatchedGEMM_config
     row = {"kernelName": "a8w8_batched_ck_1x64x64x128", "splitK": 0}
@@ -263,10 +266,9 @@ def test_quant_type_lookup_per_device(spx_and_dpx, tmp_path):
     assert names == ["full_chip", "own_128"]
 
 
-@pytest.mark.parametrize("module", [batched_gemm_op_a8w8, batched_gemm_op_bf16])
-def test_batched_lookup_per_device(spx_and_dpx, monkeypatch, module):
-    spx_and_dpx(module)
-    lookup = module.get_CKBatchedGEMM_config
+def test_batched_lookup_per_device(spx_and_dpx, monkeypatch):
+    spx_and_dpx(batched_gemm_op_bf16)
+    lookup = batched_gemm_op_bf16.get_CKBatchedGEMM_config
     tuned = {
         ("gfx950", cu, 2, 64, 64, 128): {
             "kernelName": f"x_x_1x{cu}x64x128_1x{cu}x64x128",
@@ -292,7 +294,7 @@ def current_gpu(monkeypatch):
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
     monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
-    for module in (gemm_op_a8w8, batched_gemm_op_a8w8, batched_gemm_op_bf16):
+    for module in (gemm_op_a8w8, batched_gemm_op_bf16):
         monkeypatch.setattr(module, "get_gfx", lambda: "gfx950")
         monkeypatch.setattr(module, "get_cu_num", lambda: 128)
     return current
@@ -317,11 +319,10 @@ def test_lookups_without_a_device_follow_the_current_gpu(current_gpu, tmp_path):
         assert lookup() is None
 
 
-@pytest.mark.parametrize("module", [batched_gemm_op_a8w8, batched_gemm_op_bf16])
 def test_batched_lookup_without_a_device_follows_the_current_gpu(
-    current_gpu, monkeypatch, module
+    current_gpu, monkeypatch
 ):
-    lookup = module.get_CKBatchedGEMM_config
+    lookup = batched_gemm_op_bf16.get_CKBatchedGEMM_config
     row = {"kernelName": "x_x_1x256x64x128_1x256x64x128", "splitK": 0}
     tuned = {("gfx950", 256, 2, 64, 64, 128): row}
     monkeypatch.setattr(lookup, "ck_batched_gemm_dict", tuned, False)

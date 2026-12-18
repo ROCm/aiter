@@ -1397,7 +1397,6 @@ def _needs_arch_rebuild(md_name):
 # Modules whose C++ dispatch reads the tuned CSV and has set_tuned_cu_fallback.
 _TUNED_CU_FALLBACK_MODULES = frozenset(
     {
-        "module_batched_gemm_a8w8",
         "module_batched_gemm_bf16",
         "module_gemm_a8w8",
         "module_gemm_a8w8_bpreshuffle",
