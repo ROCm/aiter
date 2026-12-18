@@ -499,6 +499,21 @@ def _check_bmm_operands(
     return m, b, n, k, out_dtype
 
 
+def _bmm_mx32_cfg_valid(cfg: dict | None) -> bool:
+    if cfg is None or cfg["split_k"] != 1:
+        return False
+    cm, cn = cfg["cluster_m"], cfg["cluster_n"]
+    if not (1 <= cm < 16 and 1 <= cn < 16 and cm * cn <= 16):
+        return False
+    if cfg["k_pipe"]:
+        wm = cfg["tile_m"] // (cfg["m_warp"] * 16)
+        wn = cfg["tile_n"] // (cfg["n_warp"] * 16)
+        use_quadrant = (wm % 2 == 0) and (wn % 2 == 0) and (wm * wn >= 8)
+        if use_quadrant or cfg["k_pipe"] > cfg["tile_k"] // 128:
+            return False
+    return True
+
+
 def fused_quant_kernel_ok(name: str) -> bool:
     """Whether :func:`run_bmm_a8w8_mxfp8_32_gfx1250` can run ``name`` with
     the fused quant (``y_scale_out``): a batched mxfp8_32 kernel, or an
@@ -515,7 +530,7 @@ def fused_quant_kernel_ok(name: str) -> bool:
             and not cfg["xcd_swizzle"]
             and not cfg["n_major"]
         )
-    return parse_bmm_mx32_kernel_name(name) is not None
+    return _bmm_mx32_cfg_valid(parse_bmm_mx32_kernel_name(name))
 
 
 def run_bmm_a8w8_mxfp8_32_gfx1250(

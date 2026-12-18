@@ -141,6 +141,7 @@ class TestMx32ParsingAndGuards(unittest.TestCase):
         import torch
 
         from aiter.ops.flydsl.batched_gemm_a8w8_gfx1250 import (
+            fused_quant_kernel_ok,
             run_bmm_a8w8_mxfp8_32_gfx1250,
         )
         from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
@@ -193,14 +194,26 @@ class TestMx32ParsingAndGuards(unittest.TestCase):
         bxs = xs.view(128, 1, 16)
         bws = ws.view(1, 8, 16)
         bo = out.view(128, 1, 256)
-        for bad_cluster in ("cm4_cn5", "cm16_cn1", "cm1_cn16"):
-            name = "flydsl_bmm_mxfp8_32_wmma_t64x64x128_mw2_nw2_nb2_sk1_" + bad_cluster
-            with self.subTest(bad_cluster=bad_cluster), self.assertRaisesRegex(
-                ValueError, "invalid cluster"
-            ):
-                run_bmm_a8w8_mxfp8_32_gfx1250(
-                    bx, bw, bxs, bws, bo, kernel_name=name, w_scale_32x32=True
+        with patch(
+            "aiter.ops.flydsl.batched_gemm_a8w8_gfx1250.get_gfx",
+            return_value="gfx1250",
+        ):
+            for bad_cluster in ("cm4_cn5", "cm16_cn1", "cm1_cn16", "cm0_cn1"):
+                name = (
+                    "flydsl_bmm_mxfp8_32_wmma_t64x64x128_mw2_nw2_nb2_sk1_" + bad_cluster
                 )
+                with self.subTest(bad_cluster=bad_cluster):
+                    self.assertFalse(fused_quant_kernel_ok(name))
+                    with self.assertRaisesRegex(ValueError, "invalid cluster"):
+                        run_bmm_a8w8_mxfp8_32_gfx1250(
+                            bx, bw, bxs, bws, bo, kernel_name=name, w_scale_32x32=True
+                        )
+        for bad_bmm in (
+            "flydsl_bmm_mxfp8_32_wmma_t64x64x128_mw2_nw2_nb2_sk2_cm1_cn1",
+            "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn4_pd5",
+        ):
+            with self.subTest(bad_bmm=bad_bmm):
+                self.assertFalse(fused_quant_kernel_ok(bad_bmm))
 
 
 if __name__ == "__main__":

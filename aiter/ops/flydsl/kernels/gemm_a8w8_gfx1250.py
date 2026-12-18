@@ -161,9 +161,8 @@ def launch_gemm_a8w8(
     wmma_n_rep = warp_tile_n // WMMA_N
     sa_opsel = mx32 and not a_scale_preshuffled and wmma_m_rep % 2 == 0
     sb_opsel = False  # B-scale is always n32k4 shuffled on gfx1250.
-    sb_dedup = mx32 and b_scale_32x32 and wmma_n_rep % 2 == 0 and warp_tile_n % 32 == 0
     sa_loads = wmma_m_rep // 2 if sa_opsel else wmma_m_rep
-    sb_loads = wmma_n_rep // 2 if (sb_opsel or sb_dedup) else wmma_n_rep
+    sb_loads = wmma_n_rep // 2 if sb_opsel else wmma_n_rep
     n_acc = wmma_m_rep * wmma_n_rep
     num_waves = m_warp * n_warp
     block = num_waves * WAVE
@@ -245,6 +244,7 @@ def launch_gemm_a8w8(
             f"[FlyDSL gfx1250] k_pipe={k_pipe} needs the mxscale row path and "
             f"at most tile_k/128={K_WS} K steps"
         )
+    use_ipf = INST_PREFETCH and use_cluster
     scale_tag = "mx32" if mx32 else ("mx128" if mx128 else "ptpc")
     kernel_name = format_kernel_name(
         f"{'batched_' if batched else ''}gemm_a8w8_{scale_tag}"
@@ -259,7 +259,7 @@ def launch_gemm_a8w8(
         + ("_ktail" if k_tail else "")
         + (f"_pd{k_pipe}" if k_pipe else "")
         + ("_bnt" if b_nt else "")
-        + ("_ipf" if INST_PREFETCH else "")
+        + ("_ipf" if use_ipf else "")
     )
 
     @flyc.kernel(name=kernel_name, known_block_size=[block, 1, 1])
@@ -277,7 +277,7 @@ def launch_gemm_a8w8(
         i32_ldc: fx.Int32,
         arg_scale_out_k: fx.Pointer,
     ):
-        if const_expr(INST_PREFETCH):
+        if const_expr(use_ipf):
             prefetch_kernel_code(num_waves)
         if const_expr(k_tail):
             # The ragged last tile needs no separate extent: every view spans
@@ -601,7 +601,7 @@ def launch_gemm_a8w8(
 
         def load_sb_raw(buf, sbuf, wn, ks):
             if const_expr(mx32):
-                col = wnb + wn * (32 if const_expr(sb_dedup) else 16) + lane16
+                col = wnb + wn * 16 + lane16
                 if const_expr(b_scale_32x32):
                     word = (col // 32) * (tile_k // 128) + ks
                 else:
@@ -696,7 +696,7 @@ def launch_gemm_a8w8(
                 return None, None
             return (
                 sa_k[wm // 2 if sa_opsel else wm],
-                sb_k[wn // 2 if (sb_opsel or sb_dedup) else wn],
+                sb_k[wn // 2 if sb_opsel else wn],
             )
 
         def _mma_rows(wm_list, act, wt, sa_k, sb_k):

@@ -278,11 +278,9 @@ def launch_gemm_a8w8_256x256(
     KPAIR = compute_kernel_k_pair(num_buffers, tile_n, tile_m)
     UNROLL = KPAIR * num_buffers
     SUPER_K = tile_k * KPAIR
-    # 4-half stall-free KPAIR=2 Source C Reuse (128x256 nb3 globally, plus
-    # 192x128 nb3 and 128x128 nb4 on 32x32 block-scaled GEMMs).
-    _QUAD_SRC_C = const_expr(
-        KPAIR == 2 and (n_acc == 32 or (b_scale_32x32 and n_acc in (16, 24)))
-    )
+    # 4-half stall-free KPAIR=2 Source C Reuse (192x128 nb3 and 128x128 nb4 on
+    # 32x32 block-scaled GEMMs).
+    _QUAD_SRC_C = const_expr(KPAIR == 2 and b_scale_32x32 and n_acc in (16, 24))
     # Pins pay off for mx32 and the 128x128 mx128 tile; larger mx128 tiles gain nothing or lose.
     _PIN_VGPR_ACTIVE = const_expr(
         _HAS_SCHED_VGPR
