@@ -14,6 +14,11 @@ with swiglu_limit unset and set, and it must stay close to a float64
 reference. The same checks fail with deterministic=False (the negative
 control).
 
+The mode runs one pipeline and lets the token count choose the height of its
+row blocks (tiles of 16, 32 or 64 rows). That is batch invariant only if a
+token has the same bits on every tile, which is asserted here for every tile
+that runs a shape.
+
 The reference is float64 on the CPU: the two GEMMs, the clamp, the activation
 and the routing sum are exact, and the activations are quantized where aiter's
 own FP8 quantizer puts them (the kernels read its output, so a reference with
@@ -21,7 +26,7 @@ another tie-breaking would grade the quantizer and not the MoE). The error is
 the relative L2 error of each token's row, and its maximum over the rows is
 what is asserted and reported.
 
-Run (the checks, then a latency sweep of the default and the deterministic
+Run (the checks, then a GPU-time sweep of the default and the deterministic
 path that ends in a markdown table):
     python3 op_tests/test_moe_fp8_deterministic.py
     python3 op_tests/test_moe_fp8_deterministic.py -t 1 64 -q per_Token -l 7
@@ -69,10 +74,14 @@ _M = 2304
 # these weights: split-K in stage 1 up to 4 tokens (block scales, no limit),
 # the one-stage asm kernels from 17 (PTPC) and 33 (block scales), and with a
 # limit the FlyDSL rows at 1, 17 to 32 and from 513, plus the power-of-two
-# buckets of the tuned tables.
-_PREFIXES = (1, 2, 3, 4, 8, 16, 17, 32, 33, 64, 65, 128, 256, 257, 512, 513)
-_PREFIXES += (1024, 1025, 2048, 2049)
+# buckets of the tuned tables. They are also on both sides of where the mode
+# changes its tile at this shape (160 and 512 tokens) and of the 128 and 256
+# tokens a schedule by powers of two would use.
+_PREFIXES = (1, 2, 3, 4, 8, 16, 17, 32, 33, 64, 65, 128, 129, 160, 161, 256, 257)
+_PREFIXES += (512, 513, 1024, 1025, 2048, 2049)
 _ALONE = (0, 1, 31, 1000, 2303)
+# Rows _stress_rows rewrites, and that the tile comparison runs alone as well.
+_STRESS = tuple(range(40, 50)) + (60, 61, 62, 63)
 # Rows graded against the float64 reference.
 _REF_ROWS = 256
 # Largest relative L2 error of a token's row. FP8 activations and the bf16
@@ -394,29 +403,195 @@ def test_deterministic_swiglu(quant, limit):
     _check_batch_invariant(p, out, True, **kw)
 
 
+def _q_type(quant):
+    return QuantType.per_1x128 if _is_block(quant) else QuantType.per_Token
+
+
+def _stress_rows(p):
+    """Rewrite the rows _STRESS of a problem to what the activation quantizers
+    and the routing sum round differently if anything does: zero, one nonzero
+    element, tiny and large magnitudes, constants, alternating signs, an
+    outlier, half a row of zeros, and routes with zero weight or no expert.
+
+    The large values stay moderate. The default's block-scale path reads device
+    memory it did not write, and values of 1e9 left behind by these rows raised
+    the row error of later default calls, which other tests grade, from 2% to
+    as much as 9%; the deterministic path is not affected by what memory holds.
+    """
+    x, weights, ids = p["x"], p["weights"], p["ids"]
+    model_dim, topk = x.shape[1], ids.shape[1]
+    r = _STRESS[0]
+    x[r] = 0
+    x[r + 1] = 0
+    x[r + 1, 5] = 1.0
+    x[r + 2] *= 1e-6
+    x[r + 3] *= 1e-20
+    x[r + 4] *= 32.0
+    x[r + 5] = 1.0
+    x[r + 6] = -1.0
+    x[r + 7, 100] = 300.0
+    x[r + 8] = torch.where(torch.arange(model_dim, device=_CUDA) % 2 == 0, 0.5, -0.5)
+    x[r + 9, : model_dim // 2] = 0
+    weights[60, 1:] = 0
+    ids[61, 1:] = -1
+    weights[62] = 1.0 / topk
+    weights[63] = 0
+
+
+def _run_on_tile(monkeypatch, block_m):
+    """Make the mode try one tile height only, whatever the token count, and
+    return the list that receives the config of every call from then on."""
+    ran = []
+    metadata = fused_moe_module._deterministic_fp8_metadata
+
+    def recorded(*args):
+        result = metadata(*args)
+        ran.append(result.full_impl.config)
+        return result
+
+    monkeypatch.setattr(
+        fused_moe_module, "_deterministic_fp8_tile_order", lambda *args: (block_m,)
+    )
+    monkeypatch.setattr(fused_moe_module, "_deterministic_fp8_metadata", recorded)
+    return ran
+
+
+@_SKIP
+@pytest.mark.parametrize("limit", [0.0, 7.0])
+@pytest.mark.parametrize(
+    "quant,model_dim,inter_dim,E,topk,tiles",
+    [
+        # North Mini Code, and its intermediate width per GPU at TP2 and TP6.
+        ("per_128x128", 2048, 768, 128, 8, (16, 32, 64)),
+        ("per_Token", 2048, 768, 128, 8, (16, 32, 64)),
+        ("per_128x128", 2048, 384, 128, 8, (32, 64)),
+        ("per_Token", 2048, 384, 128, 8, (32, 64)),
+        ("per_128x128", 2048, 128, 128, 8, (32, 64)),
+        ("per_Token", 2048, 128, 128, 8, (32, 64)),
+        # A wide intermediate does not fit the 64-row tile.
+        ("per_128x128", 2048, 1536, 16, 4, (16, 32)),
+        ("per_Token", 2048, 1536, 16, 4, (16, 32)),
+        # Other hidden sizes and expert counts.
+        ("per_128x128", 1024, 256, 8, 2, (16, 32, 64)),
+        ("per_Token", 4096, 768, 32, 8, (16, 32, 64)),
+    ],
+)
+def test_deterministic_tiles_same_bits(
+    quant, model_dim, inter_dim, E, topk, tiles, limit, monkeypatch
+):
+    """The token count chooses the tile, so batch invariance rests on this: the
+    same token has the same bits on every tile that runs its shape, in the full
+    batch, in batches of every size around the tile heights and the schedule's
+    bounds, alone, and in another order; rows of extreme values included."""
+    shape = (model_dim, inter_dim, E, topk)
+    assert tuple(fused_moe_module._deterministic_fp8_tiles(*shape, _q_type(quant))) == (
+        tiles
+    ), "the tiles that run this shape changed"
+    p = _rows(_problem(quant, *shape), slice(None))
+    _stress_rows(p)
+    kw = {"swiglu_limit": limit}
+    # The tile the schedule picks for the whole batch.
+    out = _run(p, slice(None), True, **kw)
+    batches = (1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 160, 161)
+    batches += (255, 256, 257, 512, 513, 1025)
+    order = torch.randperm(_M, generator=torch.Generator().manual_seed(1))[:777]
+    order = order.to(_CUDA)
+    for block_m in tiles:
+        with monkeypatch.context() as patch:
+            ran = _run_on_tile(patch, block_m)
+            assert _same_bits(
+                _run(p, slice(None), True, **kw), out
+            ), f"the {block_m}-row tile differs on the full batch"
+            for k in batches:
+                assert _same_bits(
+                    _run(p, slice(0, k), True, **kw), out[:k]
+                ), f"the {block_m}-row tile differs on the first {k} tokens"
+            for r in _ALONE + _STRESS:
+                assert _same_bits(
+                    _run(p, slice(r, r + 1), True, **kw), out[r : r + 1]
+                ), f"the {block_m}-row tile differs on token {r} alone"
+            assert _same_bits(
+                _run(p, order, True, **kw), out[order]
+            ), f"the {block_m}-row tile differs on a shuffled part of the batch"
+        nk = 256 if block_m == 16 else 128
+        assert set(ran) == {f"{block_m}_{nk}_{nk}_True:default:0"}, set(ran)
+
+
 @_SKIP
 @pytest.mark.parametrize(
-    "quant,model_dim,inter_dim,E,topk,block_m",
+    "quant,shape,expected",
+    [
+        # North Mini Code: 16 rows while an expert has at most 10 routes on
+        # average (160 tokens), 32 rows up to 4096 routes (512 tokens), then 64.
+        (
+            "per_128x128",
+            (2048, 768, 128, 8),
+            {1: 16, 128: 16, 160: 16, 161: 32, 256: 32, 512: 32, 513: 64, 16400: 64},
+        ),
+        (
+            "per_Token",
+            (2048, 768, 128, 8),
+            {1: 16, 128: 16, 160: 16, 161: 32, 256: 32, 512: 32, 513: 64, 16400: 64},
+        ),
+        # Its widths under tensor parallelism have no 16-row tile (they are not
+        # a multiple of 256): the next tile that runs the shape takes over.
+        ("per_128x128", (2048, 384, 128, 8), {1: 32, 160: 32, 512: 32, 513: 64}),
+        ("per_Token", (2048, 128, 128, 8), {1: 32, 160: 32, 512: 32, 513: 64}),
+        ("per_Token", (2048, 192, 128, 8), {1: 64, 161: 64, 8192: 64}),
+        # Fewer experts and routes: the bounds follow the routes, not the tokens.
+        ("per_Token", (2048, 768, 32, 8), {40: 16, 41: 32, 512: 32, 513: 64}),
+        ("per_Token", (2048, 768, 128, 4), {320: 16, 321: 32, 1024: 32, 1025: 64}),
+        # No 64-row tile: large batches stay on the 32-row one.
+        ("per_128x128", (2048, 1536, 16, 4), {1: 16, 40: 16, 41: 32, 8192: 32}),
+        # The 16-row tile alone.
+        ("per_Token", (1024, 2304, 8, 2), {1: 16, 41: 16, 8192: 16}),
+    ],
+)
+def test_deterministic_tile_schedule(quant, shape, expected):
+    """The tile at each token count, and its fallback where a tile does not run
+    the shape."""
+    for tokens, block_m in expected.items():
+        config = fused_moe_module._deterministic_fp8_config(
+            tokens, *shape, _q_type(quant)
+        )
+        assert (
+            config is not None and int(config.split("_")[0]) == block_m
+        ), f"{tokens} tokens: {config}, expected the {block_m}-row tile"
+        metadata = fused_moe_module._deterministic_fp8_metadata(
+            tokens, *shape, _q_type(quant)
+        )
+        assert metadata.block_m == block_m and metadata.full_impl.config == config
+
+
+@_SKIP
+@pytest.mark.parametrize(
+    "quant,model_dim,inter_dim,E,topk,tiles",
     [
         # North Mini Code's intermediate width per GPU at TP2, TP4 (PTPC only:
         # block scales need a multiple of 128) and TP6.
-        ("per_128x128", 2048, 384, 128, 8, 64),
-        ("per_Token", 2048, 384, 128, 8, 64),
-        ("per_Token", 2048, 192, 128, 8, 64),
-        ("per_128x128", 2048, 128, 128, 8, 64),
-        ("per_Token", 2048, 128, 128, 8, 64),
-        # A wide intermediate does not fit the 64-row tile and runs the 32-row one.
-        ("per_128x128", 2048, 1536, 16, 4, 32),
-        ("per_Token", 2048, 1536, 16, 4, 32),
+        ("per_128x128", 2048, 384, 128, 8, (32, 64)),
+        ("per_Token", 2048, 384, 128, 8, (32, 64)),
+        ("per_Token", 2048, 192, 128, 8, (64,)),
+        ("per_128x128", 2048, 128, 128, 8, (32, 64)),
+        ("per_Token", 2048, 128, 128, 8, (32, 64)),
+        # A wide intermediate does not fit the 64-row tile, a wider one only
+        # the 16-row tile.
+        ("per_128x128", 2048, 1536, 16, 4, (16, 32)),
+        ("per_Token", 2048, 1536, 16, 4, (16, 32)),
+        ("per_128x128", 1024, 2304, 8, 2, (16,)),
+        ("per_Token", 1024, 2304, 8, 2, (16,)),
     ],
 )
-def test_deterministic_other_shapes(quant, model_dim, inter_dim, E, topk, block_m):
+def test_deterministic_other_shapes(quant, model_dim, inter_dim, E, topk, tiles):
+    """Shapes whose tiles differ from North Mini Code's: every token has the
+    same bits alone and in every prefix, across the bounds where the tile
+    changes, and stays close to the reference."""
     p = _problem(quant, model_dim, inter_dim, E, topk)
-    q_type = QuantType.per_1x128 if _is_block(quant) else QuantType.per_Token
-    config = fused_moe_module._deterministic_fp8_config(
-        model_dim, inter_dim, E, topk, q_type
-    )
-    assert config == f"{block_m}_128_128_True:default:0"
+    assert tuple(
+        fused_moe_module._deterministic_fp8_tiles(
+            model_dim, inter_dim, E, topk, _q_type(quant)
+        )
+    ) == (tiles)
     kw = {"swiglu_limit": 7.0}
     out = _run(p, slice(None), True, **kw)
     err = _row_err(_reference(p, **kw), out)
@@ -515,18 +690,20 @@ def test_deterministic_scale_rank(quant):
 @pytest.mark.parametrize("quant", _QUANTS)
 def test_deterministic_runs_one_pipeline(quant, limit, monkeypatch):
     """The mode asks no tuned table and launches the same FlyDSL kernels at
-    every token count: no CK kernel (the stage-2 tiles of #9633 among them) and
-    no asm kernel (the stage-1 kernels of #9338 among them)."""
+    every token count, on each of its tiles: no CK kernel (the stage-2 tiles of
+    #9633 among them) and no asm kernel (the stage-1 kernels of #9338 among
+    them)."""
     p = _problem(quant, *_SHAPE)
-    model_dim, inter_dim, E, topk = _SHAPE
-    q_type = QuantType.per_1x128 if _is_block(quant) else QuantType.per_Token
-    metadata = fused_moe_module._deterministic_fp8_metadata(
-        model_dim, inter_dim, E, topk, q_type
-    )
-    assert metadata.stage1 is None and metadata.stage2 is None
-    assert not metadata.run_1stage and metadata.ksplit == 0
-    assert metadata.block_m == 64
-    assert metadata.full_impl.config == "64_128_128_True:default:0"
+    tiles = {1: 16, 160: 16, 161: 32, 512: 32, 513: 64, _M: 64}
+    for token, block_m in tiles.items():
+        metadata = fused_moe_module._deterministic_fp8_metadata(
+            token, *_SHAPE, _q_type(quant)
+        )
+        assert metadata.stage1 is None and metadata.stage2 is None
+        assert not metadata.run_1stage and metadata.ksplit == 0
+        assert metadata.block_m == block_m
+        nk = 256 if block_m == 16 else 128
+        assert metadata.full_impl.config == f"{block_m}_{nk}_{nk}_True:default:0"
 
     kw = {"swiglu_limit": limit}
     out = _run(p, slice(None), True, **kw)
@@ -539,8 +716,11 @@ def test_deterministic_runs_one_pipeline(quant, limit, monkeypatch):
     with pytest.raises(AssertionError, match="tuned dispatch"):
         _run(p, slice(0, 8), False, **kw)
 
+    # The first profile of a process has been seen without a call's first
+    # launches (the sort, the quantizer and Gate/Up); this one is not read.
+    _launched_kernels(functools.partial(_run, p, slice(0, 1), True, **kw))
     pipelines = set()
-    for token in (1, 3, 16, 17, 33, 64, 257, 1024, _M):
+    for token in (1, 3, 16, 17, 33, 64, 160, 161, 257, 512, 513, 1024, _M):
         result, names = _launched_kernels(
             functools.partial(_run, p, slice(0, token), True, **kw)
         )
@@ -573,6 +753,8 @@ def test_default_does_not_reach_deterministic_code(quant, monkeypatch):
         "_check_deterministic_fp8_supported",
         "_deterministic_fp8_metadata",
         "_deterministic_fp8_config",
+        "_deterministic_fp8_tiles",
+        "_deterministic_fp8_tile_order",
     ):
         monkeypatch.setattr(fused_moe_module, name, unreachable)
     for token, limit in itertools.product((1, 17, 64, 600), (0.0, 7.0)):
@@ -617,16 +799,25 @@ def test_deterministic_rejects_unsupported(monkeypatch):
             {"bias2": torch.zeros((E, 1024), dtype=dtypes.fp32, device=_CUDA)},
         ),
         ("padding", {"hidden_pad": 128}),
-        (r"block_size_M=32 \(uses 64\)", {"block_size_M": 32}),
-        # One scale per tensor is not one of the two schemes.
-        (
-            "weights other than MXFP4",
-            {"quant": "per_Tensor", "quant_dtype_a": dtypes.fp8},
-        ),
+        # 8 tokens of this shape run the 16-row tile.
+        (r"block_size_M=32 \(uses 16 at 8 tokens", {"block_size_M": 32}),
     )
     for match, kw in cases:
         with pytest.raises(NotImplementedError, match=match):
             call(**kw)
+    assert _same_bits(call(block_size_M=16), call())
+
+    # One scale per tensor is not one of the two FP8 schemes: the message names
+    # them, with or without an activation dtype, and no MXFP4 requirement.
+    for kw in ({}, {"quant_dtype_a": dtypes.fp8}):
+        with pytest.raises(NotImplementedError) as refused:
+            call(quant="per_Tensor", **kw)
+        message = str(refused.value)
+        assert "QuantType.per_Tensor" in message, message
+        assert "FP8 weights with QuantType.per_1x128 (per_128x128) or" in message
+        assert "QuantType.per_Token on gfx942" in message, message
+        for mxfp4_only in ("interleaved", "quant_dtype_a", "gfx=", "MXFP8"):
+            assert mxfp4_only not in message, message
 
     # A hidden size the prefill tiles cannot split.
     q = _rows(_problem("per_Token", 1152, 256, E, topk), slice(0, 8))
@@ -634,27 +825,53 @@ def test_deterministic_rejects_unsupported(monkeypatch):
         _run(q, slice(None), True)
 
     monkeypatch.setattr(fused_moe_module, "get_gfx_runtime", lambda: "gfx950")
-    with pytest.raises(NotImplementedError, match="gfx942 only"):
+    with pytest.raises(NotImplementedError, match=r"FP8 weights on .* \(gfx942 only"):
         call()
 
 
-def _wall_us(fn, calls):
-    """Wall time of a call, over `calls` calls."""
-    torch.cuda.synchronize()
-    start = time.perf_counter()
-    for _ in range(calls):
+# Replays of a captured call in one timed round, and rounds.
+_REPLAYS = 20
+_ROUNDS = 5
+
+
+def _capture(fn):
+    """One call of fn captured in a CUDA graph (after the calls that compile
+    and cache its kernels), and the tensor each replay writes its result to."""
+    for _ in range(3):
         fn()
     torch.cuda.synchronize()
-    return (time.perf_counter() - start) / calls * 1e6
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = fn()
+    return graph, out
+
+
+def _replay_us(graph):
+    """Time of one replay of a captured call: _REPLAYS replays between two
+    synchronizes, so the host waits for the device once."""
+    torch.cuda.synchronize()
+    start = time.perf_counter()
+    for _ in range(_REPLAYS):
+        graph.replay()
+    torch.cuda.synchronize()
+    return (time.perf_counter() - start) / _REPLAYS * 1e6
 
 
 @benchmark()
 def test_fused_moe_fp8(token, model_dim, inter_dim, E, topk, quant, swiglu_limit):
-    """Latency of the default and the deterministic path (SiLU), each graded
-    against the float64 reference. `us` is run_perftest's time on the device;
-    `wall us` is the time of a call as the caller sees it, which at small
-    token counts is mostly the launches: the median of seven rounds, taken in
-    turns so that load on the host meets both paths alike."""
+    """GPU time of the default and the deterministic path (SiLU), each graded
+    against the float64 reference.
+
+    `us` is the time of one replay of the call captured in a CUDA graph: what
+    the GPU spends on the call's kernels, from the first launch to the last
+    result, without the Python and launch time of the call, which a server
+    that replays a graph does not pay either and which is most of a single
+    call's wall time at small token counts. It is the median of _ROUNDS
+    rounds of _REPLAYS replays; the two paths take turns, so that load on the
+    host and the device meets both alike. `kernels us` is run_perftest's
+    profiler time on the device, the kernels alone, without the gaps between
+    them.
+    """
     full = _problem(quant, model_dim, inter_dim, E, topk)
     p = _rows(full, torch.arange(token, device=_CUDA) % _M)
     ref = _reference(full, min(token, _REF_ROWS), swiglu_limit=swiglu_limit)
@@ -666,18 +883,22 @@ def test_fused_moe_fp8(token, model_dim, inter_dim, E, topk, quant, swiglu_limit
     used = p["ids"].unique().numel()
     nbytes = used * 3 * model_dim * inter_dim + 2 * (2 * token * model_dim)
 
-    calls = max(3, min(200, 4096 // token))
-    wall = {name: [] for name in candidates}
-    for _ in range(7):
-        for name, deterministic in candidates.items():
-            call = functools.partial(_run, p, slice(None), deterministic, swiglu_limit)
-            wall[name].append(_wall_us(call, calls))
+    graphs = {
+        name: _capture(
+            functools.partial(_run, p, slice(None), deterministic, swiglu_limit)
+        )
+        for name, deterministic in candidates.items()
+    }
+    replay = {name: [] for name in candidates}
+    for _ in range(_ROUNDS):
+        for name, (graph, _) in graphs.items():
+            replay[name].append(_replay_us(graph))
 
     ret = {"gfx": get_gfx_runtime()}
     for name, deterministic in candidates.items():
         # One copy of the arguments: rotating copies of every expert's weights
         # would not fit, and the weights exceed the caches anyway.
-        out, us = run_perftest(
+        out, kernels_us = run_perftest(
             _run,
             p,
             slice(None),
@@ -685,13 +906,18 @@ def test_fused_moe_fp8(token, model_dim, inter_dim, E, topk, quant, swiglu_limit
             swiglu_limit,
             num_rotate_args=1,
         )
+        us = statistics.median(replay[name])
         ret[f"{name} us"] = us
-        ret[f"{name} wall us"] = statistics.median(wall[name])
+        ret[f"{name} kernels us"] = kernels_us
         ret[f"{name} TFLOPS"] = flops / us / 1e6
         ret[f"{name} TB/s"] = nbytes / us / 1e6
-        err = _row_err(ref, out)
         # The default's one-stage asm kernels reach 3.7% on MI300X.
         bound = _ROW_ERR_MAX if deterministic else 6e-2
+        replayed = graphs[name][1]
+        if deterministic:
+            assert _same_bits(replayed, out), f"{name}, token={token}: replay differs"
+        # Both the call and the replay of its graph are graded.
+        err = max(_row_err(ref, out), _row_err(ref, replayed))
         assert err <= bound, f"{name}, token={token}: row error {err:.3%}"
         ret[f"{name} err"] = err
     return ret
@@ -718,7 +944,7 @@ def main():
         "--token",
         type=int,
         nargs="*",
-        default=[1, 8, 32, 128, 1024, 8192],
+        default=[1, 8, 128, 256, 1024, 8192],
         help="""Tokens.
     e.g.: -t 1 256""",
     )
