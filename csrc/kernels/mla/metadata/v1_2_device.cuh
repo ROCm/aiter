@@ -1394,7 +1394,7 @@ void get_mla_metadata_v1_2_device(const aiter_tensor_t& seqlens_qo_indptr, // [b
         __func__,
         ": only supports #heads in [16, 64, 128], or (#head, uni_seqlen_qo) = (16*N, 1) where "
         "N is in [2, 8), or (#head, max_seqlen_qo) = (8, 4) where q and kv are fp8, "
-        "or q and kv are bf16 on gfx950");
+        "or #heads is a multiple of 16 where q and kv are bf16 on gfx950");
 
     int32_t num_splits = max_split_per_batch < 0
                              ? num_clusters

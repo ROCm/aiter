@@ -10,6 +10,7 @@ import torch
 
 import aiter
 from aiter import dtypes
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops import attention
 from aiter.ops.attention import (
     _MLA_ASM_STATUSES,
@@ -73,14 +74,128 @@ def test_planner_verdict():
     assert [_fold("gfx950", "fp8", n) for n in (48, 64, 96, 128)] == [3, 1, 1, 1]
     assert _fold("gfx950", "fp8", 96, 6) == 1 and _fold("gfx950", "fp8", 96, 7) == 6
     assert _fold("gfx950", "fp8", 24) is None
-    assert [_fold("gfx950", "bf16", n) for n in (40, 48, 144)] == [1, 1, 1]
+    # gfx950 persistent bf16/bf16 ASM kernels require 16-head-aligned head counts
+    # in [16, 128]; non-multiples of 16 are rejected, and >128 multiples of 16
+    # fold to 16-head pseudo-batches.
+    assert [_fold("gfx950", "bf16", n) for n in (8, 12, 24, 40)] == [
+        None,
+        None,
+        None,
+        None,
+    ]
+    assert [_fold("gfx950", "bf16", n) for n in (16, 32, 48, 64, 80, 96, 112, 128)] == [
+        1
+    ] * 8
+    assert [_fold("gfx950", "bf16", n) for n in (144, 256)] == [9, 16]
     # gfx942 native qh64 fp8 (PR #3188) is only valid at page_size=64; page_size=1
     # folds to the qh16 kernel (otherwise the native kernel OOB-faults).
     assert _fold("gfx942", "fp8", 64, page_size=64) == 1
     assert _fold("gfx942", "fp8", 64, page_size=1) == 4
     assert _fold("gfx942", "fp8", 64, 2) == 4
+    assert _fold("gfx942", "bf16", 8, 2) == 1
+    assert _fold("gfx942", "bf16", 8, 8) is None
+    assert _fold("gfx942", "bf16", 12, 8) is None
     assert _fold("gfx942", "bf16", 128) == 8
     assert _fold("gfx1250", "fp8", 64) == 4
+
+
+def test_gfx950_bf16_persistent_head_alignment(monkeypatch):
+    bf16 = torch.bfloat16
+    built = _asm_status("gfx950", 16, 1, False) is not MlaAsmStatus.ARCH_NOT_BUILT
+
+    # Low heads (< 16) and non-16-aligned heads (> 16) must be rejected by both
+    # the planner and the direct ASM remap, including shapes whose H * q >= 64
+    # (e.g. H=8 q=8, H=12 q=8, H=24 q=2/5) that previously routed into qh64/qh32.
+    for heads, qlen, causal in itertools.product(
+        (4, 8, 12, 20, 24, 40), (1, 2, 4, 5, 6, 8, 12, 16), (True, False)
+    ):
+        s = get_mla_decode_shape_support(
+            heads,
+            qlen,
+            bf16,
+            bf16,
+            causal=causal,
+            arch="gfx950",
+            enable_experimental=False,
+            flydsl_ps1=False,
+        )
+        assert s.planner_accepts is False, (heads, qlen, causal, s)
+        assert s.supported is False, (heads, qlen, causal, s)
+        if built:
+            code, _, _, _ = mla_decode_asm_query(
+                "gfx950", "bf16", "bf16", heads, 1, qlen, True, causal, False, False
+            )
+            assert _MLA_ASM_STATUSES.get(code) is MlaAsmStatus.NO_KERNEL, (
+                heads,
+                qlen,
+                causal,
+                code,
+            )
+
+    # All 16-aligned counts in [16, 128] stay native; > 128 folds to 16 heads
+    # (and unfolded direct ASM queries for > 128 must reject with NO_KERNEL).
+    for heads, qlen, causal in itertools.product(
+        (16, 32, 48, 64, 80, 96, 112, 128), (1, 2, 4, 8), (True, False)
+    ):
+        s = get_mla_decode_shape_support(
+            heads,
+            qlen,
+            bf16,
+            bf16,
+            causal=causal,
+            arch="gfx950",
+            enable_experimental=False,
+            flydsl_ps1=False,
+        )
+        assert s.planner_accepts and s.native and s.fold_factor == 1, (
+            heads,
+            qlen,
+            causal,
+            s,
+        )
+        if built:
+            assert s.supported is True, (heads, qlen, causal, s.reasons)
+
+    for qlen in (1, 4, 8):
+        s = get_mla_decode_shape_support(
+            144,
+            qlen,
+            bf16,
+            bf16,
+            arch="gfx950",
+            enable_experimental=False,
+            flydsl_ps1=False,
+        )
+        assert (s.planner_accepts, s.native, s.fold_factor, s.kernel_num_heads) == (
+            True,
+            False,
+            9,
+            16,
+        ), (qlen, s)
+        if built:
+            assert s.supported is True, (qlen, s.reasons)
+            code, _, _, _ = mla_decode_asm_query(
+                "gfx950", "bf16", "bf16", 144, 1, qlen, True, True, False, False
+            )
+            assert _MLA_ASM_STATUSES.get(code) is MlaAsmStatus.NO_KERNEL, (qlen, code)
+
+    # Legacy tile estimator must not treat non-16-aligned or >128 heads as native.
+    monkeypatch.setattr(attention, "get_gfx", lambda: "gfx950")
+    assert (
+        attention._mla_legacy_max_qo_tiles_per_batch(8, 8, bf16, bf16, False, True) == 4
+    )
+    assert (
+        attention._mla_legacy_max_qo_tiles_per_batch(8, 12, bf16, bf16, False, True)
+        == 6
+    )
+    assert (
+        attention._mla_legacy_max_qo_tiles_per_batch(5, 24, bf16, bf16, False, True)
+        == 8
+    )
+    assert (
+        attention._mla_legacy_max_qo_tiles_per_batch(1, 144, bf16, bf16, False, True)
+        == 9
+    )
 
 
 @pytest.mark.parametrize("batch_size,qlen", [(1, 1), (64, 1), (64, 2)])
@@ -485,7 +600,7 @@ def _run_planner(bs, msq, n, q, kv):
 @requires_gpu
 def test_planner_fold_agreement():
     for n, msq, d in itertools.product(
-        (16, 48, 64, 96, 128), (1, 2, 7), ("fp8", "bf16")
+        (16, 48, 64, 96, 128, 144), (1, 2, 7), ("fp8", "bf16")
     ):
         s = get_mla_decode_shape_support(n, msq, _dtype(d), _dtype(d))
         if not s.planner_accepts:
@@ -543,6 +658,120 @@ def test_decode_agreement():
         if ok != s.supported:
             bad.append((n, msq, d, lse, s.backend.value, s.supported))
     assert not bad, bad
+
+
+@requires_gpu
+def test_gfx950_bf16_head_guard_gpu():
+    if get_gfx_runtime() != "gfx950":
+        pytest.skip("gfx950-only bf16 persistent ASM guard test")
+    bf16 = torch.bfloat16
+    dim = KV_LORA_RANK + QK_ROPE
+    sm_scale = 1.0 / dim**0.5
+
+    # Unsupported low/non-16-aligned head counts must be rejected before launch
+    # by mla_decode_fwd (planner plan == UNSUPPORTED) and by direct stage-1 ASM
+    # dispatch (no heuristic kernel).
+    for heads, qlen in ((8, 8), (12, 8), (24, 2), (24, 5)):
+        qo, kv_indptr, last = _indptrs(1, qlen)
+        total_kv = int(kv_indptr[-1].item())
+        qt = torch.zeros(qlen, heads, dim, dtype=bf16, device="cuda")
+        kvb = torch.zeros(total_kv, 1, 1, dim, dtype=bf16, device="cuda")
+        kv_indices = torch.arange(total_kv, dtype=torch.int32, device="cuda")
+        o = torch.empty(qlen, heads, KV_LORA_RANK, dtype=bf16, device="cuda")
+        dummy = torch.zeros(2, dtype=torch.int32, device="cuda")
+        wmd = torch.zeros(2, dtype=torch.uint64, device="cuda")
+        winfo = torch.zeros((2, 8), dtype=torch.int32, device="cuda")
+        rfm = torch.zeros((2, 2), dtype=torch.int32, device="cuda")
+        with pytest.raises(AssertionError, match="not supported"):
+            aiter.mla.mla_decode_fwd(
+                *(qt, kvb, o, qo, kv_indptr, kv_indices, last, qlen),
+                page_size=1,
+                nhead_kv=1,
+                sm_scale=sm_scale,
+                return_lse=False,
+                causal=True,
+                work_meta_data=wmd,
+                work_info_set=winfo,
+                work_indptr=dummy,
+                reduce_indptr=dummy,
+                reduce_final_map=rfm,
+                reduce_partial_map=dummy,
+            )
+        logits = torch.empty(
+            (qlen, 1, heads, KV_LORA_RANK), dtype=torch.float32, device="cuda"
+        )
+        attn_lse = torch.empty((qlen, 1, heads, 1), dtype=torch.float32, device="cuda")
+        with pytest.raises(RuntimeError, match="cannot get heuristic kernel"):
+            aiter.mla_decode_stage1_asm_fwd(
+                qt,
+                kvb,
+                qo,
+                kv_indptr,
+                kv_indices,
+                last,
+                None,
+                wmd,
+                dummy,
+                winfo,
+                qlen,
+                1,
+                1,
+                sm_scale,
+                logits,
+                attn_lse,
+                o,
+                None,
+                None,
+                None,
+                None,
+                1,
+                0,
+                None,
+                0,
+                1,
+            )
+
+    # Folded H=144 (9x16) runs end-to-end and matches an independent fp32 oracle.
+    bs, qlen, heads = 2, 4, 144
+    qo, kv_indptr, last = _indptrs(bs, qlen)
+    total_q, total_kv = bs * qlen, int(kv_indptr[-1].item())
+    g = torch.Generator().manual_seed(4321)
+    qt = torch.randn(total_q, heads, dim, generator=g).to("cuda", bf16)
+    kvb = torch.randn(total_kv, 1, 1, dim, generator=g).to("cuda", bf16)
+    kv_indices = torch.randperm(total_kv, generator=g).to(torch.int32).to("cuda")
+    o = torch.full(
+        (total_q, heads, KV_LORA_RANK), float("nan"), dtype=bf16, device="cuda"
+    )
+    _, _, meta = _run_planner(bs, qlen, heads, bf16, bf16)
+    names = ("work_meta_data", "work_info_set", "work_indptr")
+    names += ("reduce_indptr", "reduce_final_map", "reduce_partial_map")
+    aiter.mla.mla_decode_fwd(
+        *(qt, kvb, o, qo, kv_indptr, kv_indices, last, qlen),
+        page_size=1,
+        nhead_kv=1,
+        sm_scale=sm_scale,
+        return_lse=False,
+        causal=True,
+        **dict(zip(names, meta)),
+    )
+    torch.cuda.synchronize()
+    refs = []
+    for b in range(bs):
+        q0, q1 = int(qo[b]), int(qo[b + 1])
+        k0, k1 = int(kv_indptr[b]), int(kv_indptr[b + 1])
+        qb = qt[q0:q1].float()
+        kb = kvb[kv_indices[k0:k1].long(), 0, 0].float()
+        w = torch.einsum("qhd,kd->hqk", qb, kb) * sm_scale
+        mask = torch.ones(qlen, kb.shape[0], dtype=torch.bool, device="cuda").tril(
+            diagonal=kb.shape[0] - qlen
+        )
+        w = w.masked_fill(~mask, float("-inf"))
+        refs.append(
+            torch.einsum("hqk,kd->qhd", torch.softmax(w, dim=-1), kb[:, :KV_LORA_RANK])
+        )
+    ref = torch.cat(refs, dim=0)
+    assert torch.isfinite(o).all()
+    assert (o.float() - ref).abs().max().item() < 0.02
 
 
 def _dim_rejected(s):
