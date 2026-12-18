@@ -512,11 +512,11 @@ def _zero_weight_routing(topk):
 
 def _launch_quant_sort(x, sorted_ids, sorted_w, num_valid, topk, quant_dtype, bound):
     """Both launchers, outputs pre-filled with a sentinel so unwritten bytes show."""
-    rows = x.shape[0]
-    out_cols = _ZW_COLS // 2 if quant_dtype == dtypes.fp4x2 else _ZW_COLS
+    rows, cols = x.shape
+    out_cols = cols // 2 if quant_dtype == dtypes.fp4x2 else cols
     out = torch.full((rows, out_cols), _SENTINEL, dtype=torch.uint8)
     scale = torch.full(
-        ((sorted_ids.shape[0] + 31) // 32 * 32, _ZW_COLS // 32), _SENTINEL,
+        ((sorted_ids.shape[0] + 31) // 32 * 32, cols // 32), _SENTINEL,
         dtype=torch.uint8,
     )  # fmt: skip
     args = (out.view(quant_dtype), scale.view(dtypes.fp8_e8m0), x, sorted_ids,
@@ -528,27 +528,25 @@ def _launch_quant_sort(x, sorted_ids, sorted_w, num_valid, topk, quant_dtype, bo
     return out, scale
 
 
-def _check_zero_weight_routes(quant_dtype, topk, stage, bound):
+def _check_zero_weight_routes(quant_dtype, topk, stage, bound, cols):
     weights, ids = _zero_weight_routing(topk)
     sorted_ids, sorted_w, _, num_valid, _ = moe_sorting(
-        ids, weights, _ZW_EXPERTS, _ZW_COLS, torch.bfloat16, _ZW_BLOCK
+        ids, weights, _ZW_EXPERTS, cols, torch.bfloat16, _ZW_BLOCK
     )
     rows = _ZW_TOKENS * (topk if stage == "stage2" else 1)
     torch.manual_seed(8)
-    x = torch.randn(rows, _ZW_COLS, dtype=torch.bfloat16)
+    x = torch.randn(rows, cols, dtype=torch.bfloat16)
     route_zero = (weights == 0).view(-1)
     owns_row = rows == _ZW_TOKENS * topk
     # Garbage in the rows a zeroed route owns must not survive the zeroing.
-    x.view(-1, _ZW_COLS)[route_zero if owns_row else (weights == 0).all(1)] = float(
-        "nan"
-    )
+    x.view(-1, cols)[route_zero if owns_row else (weights == 0).all(1)] = float("nan")
     # The weight-blind reference; finite where a route owns its row, so every
     # scale the zeroing must clear is nonzero in it.
     ref_out, ref_scale = _launch_quant_sort(
         x.nan_to_num(nan=1.0) if owns_row else x,
         sorted_ids, None, num_valid, topk, quant_dtype, bound,
     )  # fmt: skip
-    tag = f"{quant_dtype} topk={topk} {stage} bound={bound}"
+    tag = f"{quant_dtype} topk={topk} {stage} bound={bound} cols={cols}"
     for _ in range(_ZW_LAUNCHES):
         out, scale = _launch_quant_sort(
             x, sorted_ids, sorted_w, num_valid, topk, quant_dtype, bound
@@ -564,19 +562,24 @@ def _check_zero_weight_routes(quant_dtype, topk, stage, bound):
         assert torch.equal(out[live], ref_out[live]), f"{tag}: a live row changed"
         changed = scale != ref_scale
         assert (scale[changed] == 0).all(), f"{tag}: a scale changed to nonzero"
-        assert int(changed.sum()) == int(route_zero.sum()) * (_ZW_COLS // 32), (
+        assert int(changed.sum()) == int(route_zero.sum()) * (cols // 32), (
             f"{tag}: zeroed {int(changed.sum())} scale bytes, expected "
-            f"{int(route_zero.sum()) * (_ZW_COLS // 32)}"
+            f"{int(route_zero.sum()) * (cols // 32)}"
         )
     aiter.logger.info("zero-weight routes OK: %s", tag)
 
 
-for _qd, _topk, _stage, _bound in itertools.product(
-    (dtypes.fp8, dtypes.fp4x2), (6, 1), ("stage1", "stage2"), (False, True)
+# 9216 and 16384 columns: rows past 8192 columns, on the widest fused launch.
+for _qd, _topk, _stage, _bound, _cols in itertools.product(
+    (dtypes.fp8, dtypes.fp4x2),
+    (6, 1),
+    ("stage1", "stage2"),
+    (False, True),
+    (_ZW_COLS, 9216, 16384),
 ):
     if _topk == 1 and _stage == "stage2":
         continue  # top-1 has one row per route at either stage
-    _check_zero_weight_routes(_qd, _topk, _stage, _bound)
+    _check_zero_weight_routes(_qd, _topk, _stage, _bound, _cols)
 
 
 # ---------------------------------------------------------------------------
