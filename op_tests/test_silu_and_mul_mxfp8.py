@@ -47,18 +47,19 @@ ROWS = [
     12288,
     16384,
 ]
-DIMS = [2304, 32, 512, 1536, 4096]
+DIMS = [2304, 32, 320, 512, 576, 1152, 1536, 4096, 4608]
 LIMITS = [10.0, 0.0]
 
 
-def _gfx950() -> bool:
+def _supported_arch() -> bool:
     if not torch.cuda.is_available():
         return False
-    return "gfx950" in torch.cuda.get_device_properties(0).gcnArchName
+    arch = torch.cuda.get_device_properties(0).gcnArchName
+    return "gfx950" in arch or "gfx1250" in arch
 
 
 pytestmark = pytest.mark.skipif(
-    not _gfx950(), reason="silu_and_mul_mxfp8 is gfx950 only"
+    not _supported_arch(), reason="silu_and_mul_mxfp8 requires gfx950 or gfx1250"
 )
 
 
@@ -172,8 +173,8 @@ if __name__ == "__main__":
     ap.add_argument("-d", type=int, nargs="*", default=DIMS)
     ap.add_argument("-m", type=int, nargs="*", default=ROWS)
     args = ap.parse_args()
-    if not _gfx950():
-        print("silu_and_mul_mxfp8 is gfx950 only, skipped")
+    if not _supported_arch():
+        print("silu_and_mul_mxfp8 requires gfx950 or gfx1250, skipped")
         sys.exit(0)
     test_silu_and_mul_mxfp8_leading_dims_and_out()
     test_silu_and_mul_mxfp8_rejects_bad_width()

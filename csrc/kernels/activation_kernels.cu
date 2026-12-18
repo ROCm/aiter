@@ -63,7 +63,7 @@ struct ActAndMulStore
 // argument (a plain pointer, not a struct, so the kernel arguments stay
 // preloaded). Bit for bit the default BF16 store followed by a group-32 MXFP8
 // quant of that BF16 tensor. A lane quad owns one group, so VEC_SIZE_I is 8,
-// blockDim.x a multiple of 4 and d of 32. gfx950 only (store_mxfp8_group32).
+// blockDim.x a multiple of 4 and d of 32. gfx950 and gfx1250 (store_mxfp8_group32).
 template <typename DTYPE_O, int32_t VEC_SIZE_I>
 struct ActAndMulMxfp8Store
 {
@@ -1556,8 +1556,11 @@ void silu_and_mul_mxfp8(const aiter_tensor_t& out,   // [..., d] fp8 e4m3
 {
     aiter_detail::AiterThrowGuard throw_guard;
     // Cached: get_gpu_arch() re-queries the driver on every call.
-    static const bool is_gfx950 = get_gpu_arch() == "gfx950";
-    AITER_CHECK(is_gfx950, "silu_and_mul_mxfp8 requires gfx950");
+    static const bool is_supported_arch = []() {
+        const std::string arch = get_gpu_arch();
+        return arch == "gfx950" || arch == "gfx1250" || arch == "gfx1250-strict";
+    }();
+    AITER_CHECK(is_supported_arch, "silu_and_mul_mxfp8 requires gfx950 or gfx1250");
     AITER_CHECK(limit >= 0.0f, "silu_and_mul_mxfp8: limit must be >= 0");
     AITER_CHECK(input.is_gpu() && out.is_gpu() && scale.is_gpu(),
                 "silu_and_mul_mxfp8: all tensors must be on a GPU");
