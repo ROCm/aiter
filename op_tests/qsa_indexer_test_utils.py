@@ -238,13 +238,11 @@ def synthetic(
                 (
                     (starts[request] + block * RATIO) // RATIO,
                     row_start + block * RATIO - prefix,
-                    request,
-                    block * RATIO + RATIO - 1,
                 )
             )
         row_start += extend
     capacity = rows // RATIO + batch
-    groups.extend([(0, 0, 0, RATIO - 1)] * (capacity - len(groups)))
+    groups.extend([(0, 0)] * (capacity - len(groups)))
     plan = torch.tensor(groups, dtype=torch.int64, device=device)
     logical = torch.tensor(logical_host, dtype=torch.int64, device=device)
     positions = (
@@ -262,12 +260,9 @@ def synthetic(
         ).to(torch.bfloat16),
         heads=HEADS,
         positions=positions,
-        logical_positions=logical,
         state_slots=torch.tensor(slots_host, dtype=torch.int64, device=device),
         write_locs=plan[:, 0].to(torch.int32).contiguous(),
         member_rows=plan[:, 1].clone(),
-        group_sequences=plan[:, 2].clone(),
-        group_ends=plan[:, 3].clone(),
         rope_matrix=_rope_matrix(positions),
         token_slot_table=table,
         seq_lens=seq_lens,
@@ -285,6 +280,8 @@ def synthetic(
     return SimpleNamespace(
         name=f"synthetic_s{'-'.join(map(str, seq_lens))}_e{'-'.join(map(str, extend_lens))}",
         inputs=inputs,
+        # Reference-only positions, independent of the production layout planner.
+        logical_positions=logical,
         state=state,
         rows=rows,
         seq_lens=seq_lens,
@@ -604,14 +601,13 @@ def check(source, *, actual=None, q=None, packed=None, expected=None):
 @torch.no_grad()
 def check_prefill_selection(source, actual, expected):
     """Validate selection alone against independent Q and logical compressed keys."""
-    inputs = source.inputs
     report = {"different_token_sets": 0, "worst_relative_boundary_violation": 0.0}
     row_base, key_base = 0, 0
     for length, extend in zip(source.seq_lens, source.extend_lens):
         key_count = length // RATIO
         for offset in range(0, extend, 64):
             first, last = row_base + offset, row_base + min(offset + 64, extend)
-            positions = inputs["logical_positions"][first:last]
+            positions = source.logical_positions[first:last]
             sequences = torch.full_like(positions, length)
             counts = _counts(positions, sequences)
             visible_keys = min(

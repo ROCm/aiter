@@ -5,12 +5,10 @@
 """Public QSA indexer correctness with synthetic inputs and independent references."""
 
 import argparse
-import inspect
 import itertools
 import sys
 import weakref
 from collections import OrderedDict
-from copy import copy
 from pathlib import Path
 
 import pandas as pd
@@ -98,108 +96,12 @@ def _addresses(source):
     }
 
 
-def test_original_public_signatures():
-    """SGLang's original keyword dictionaries need no field-name adapter."""
-    from aiter.ops.qsa import qsa_decode_indexer, qsa_prefill_indexer
-
-    prefill = [
-        "qk",
-        "heads",
-        "positions",
-        "logical_positions",
-        "state_slots",
-        "key_state",
-        "rope_state",
-        "write_locs",
-        "member_rows",
-        "group_sequences",
-        "group_ends",
-        "rope_matrix",
-        "compressed",
-        "token_slot_table",
-        "cos_sin_cache",
-        "axis_map",
-        "q_weight",
-        "k_weight",
-        "q_eps",
-        "k_eps",
-        "seq_lens",
-        "extend_lens",
-        "q_out",
-        "row_range",
-        "out",
-    ]
-    decode = [
-        "qk",
-        "positions",
-        "logical_positions",
-        "state_slots",
-        "key_state",
-        "rope_state",
-        "write_locs",
-        "group_locs",
-        "compressed",
-        "page_table",
-        "lengths",
-        "cos_sin_cache",
-        "axis_map",
-        "q_weight",
-        "k_weight",
-        "q_eps",
-        "k_eps",
-        "seq_lens",
-        "verify",
-        "q_out",
-        "logits_out",
-    ]
-    for op, names, defaults in (
-        (qsa_prefill_indexer, prefill, {"q_out": None, "row_range": None, "out": None}),
-        (
-            qsa_decode_indexer,
-            decode,
-            {"verify": False, "q_out": None, "logits_out": None},
-        ),
-    ):
-        params = inspect.signature(op).parameters
-        assert list(params) == names
-        for name, param in params.items():
-            assert param.kind == (
-                inspect.Parameter.POSITIONAL_OR_KEYWORD
-                if name == "qk"
-                else inspect.Parameter.KEYWORD_ONLY
-            )
-            assert param.default == defaults.get(name, inspect.Parameter.empty)
-
-
-PREFILL_PLAN_ERRORS = (
-    "heads",
-    "group_sequences_dtype",
-    "group_ends_shape",
-    "group_sequences_cpu",
-    "group_ends_cpu",
-    "group_sequences_alias",
-    "group_ends_alias",
-)
-
-
-@pytest.mark.parametrize("case", PREFILL_PLAN_ERRORS)
-def test_prefill_write_plan_validation(case, device):
+def test_prefill_write_plan_validation(device):
     source = helpers.synthetic((2177,), (129,), device)
     inputs = dict(source.inputs)
     before = helpers.clone_state(source.state)
-    if case == "heads":
-        inputs["heads"] = 8
-    elif case == "group_sequences_dtype":
-        inputs["group_sequences"] = inputs["group_sequences"].int()
-    elif case == "group_ends_shape":
-        inputs["group_ends"] = inputs["group_ends"][:-1]
-    elif case.endswith("_cpu"):
-        name = case.removesuffix("_cpu")
-        inputs[name] = torch.empty(inputs[name].shape, dtype=torch.int64, device="cpu")
-    else:
-        name = case.removesuffix("_alias")
-        inputs[name] = inputs["rope_state"].view(-1)[: inputs[name].numel()]
-    with pytest.raises(ValueError):
+    inputs["heads"] = 8
+    with pytest.raises(ValueError, match="heads=4"):
         helpers.run_prefill(**inputs)
     for name in helpers.STATE_NAMES:
         assert torch.equal(inputs[name], before[name])
@@ -248,10 +150,11 @@ def _assert_permuted_page_frame(source, decode):
         torch.testing.assert_close(inputs["write_locs"], expected.int(), rtol=0, atol=0)
     else:
         live = inputs["write_locs"] != 0
-        expected = (
-            table[inputs["group_sequences"][live], inputs["group_ends"][live]]
-            // helpers.RATIO
-        )
+        members = inputs["member_rows"][live]
+        row_ends = torch.tensor(source.extend_lens, device=table.device).cumsum(0)
+        requests = torch.searchsorted(row_ends, members, right=True)
+        ends = source.logical_positions[members] + helpers.RATIO - 1
+        expected = table[requests, ends] // helpers.RATIO
         torch.testing.assert_close(inputs["write_locs"][live], expected, rtol=0, atol=0)
 
 
@@ -439,58 +342,6 @@ def test_prefill_frame_and_output_ownership(device):
     helpers.assert_exact(
         output, saved, "a later call must not overwrite an earlier result"
     )
-
-
-def test_prefill_host_logical_positions(device):
-    """Host lengths define prefill positions, including after graph input updates."""
-    source = helpers.synthetic((2177, 17), (129, 13), device)
-    oracle = copy(source)
-    # The reference uses host-derived positions, never the supplied compatibility tensor.
-    oracle.inputs = dict(
-        source.inputs,
-        logical_positions=torch.cat(
-            [
-                torch.arange(s - e, s, dtype=torch.int64, device=device)
-                for s, e in zip(source.seq_lens, source.extend_lens)
-            ]
-        ),
-    )
-    expected = helpers.reference_prep(oracle.inputs, oracle.state)
-    q = torch.full_like(expected.q, float("nan"))
-    out = torch.full(
-        (source.rows, helpers.WIDTH), -777, dtype=torch.int32, device=device
-    )
-    addresses = _addresses(source)
-    stream = torch.cuda.Stream(device=device)
-    stream.wait_stream(torch.cuda.current_stream(device))
-    graph = None
-    try:
-        with torch.cuda.stream(stream):
-            helpers.run_prefill(**source.inputs, q_out=q, out=out)
-            helpers.check(oracle, actual=out, q=q, expected=expected)
-            helpers.reset_state(source)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
-                helpers.run_prefill(**source.inputs, q_out=q, out=out)
-            for replay, value in itertools.product((False, True), (-1, 1 << 40)):
-                source.inputs["logical_positions"].fill_(value)
-                helpers.reset_state(source)
-                q.fill_(float("nan"))
-                out.fill_(-777)
-                if replay:
-                    graph.replay()
-                else:
-                    helpers.run_prefill(**source.inputs, q_out=q, out=out)
-                helpers.check(oracle, actual=out, q=q, expected=expected)
-                assert _addresses(source) == addresses
-        torch.cuda.current_stream(device).wait_stream(stream)
-    finally:
-        with torch.cuda.device(device):
-            torch.cuda.synchronize(device)
-            if graph is not None:
-                graph.reset()
-                graph = None
-            selection.clear_prefill_layout_cache(stream=stream)
 
 
 def test_prep_kernels_compile_once(device):
@@ -1246,9 +1097,7 @@ def main():
     parser.add_argument("--contexts", nargs="+", type=int, default=[12000])
     args = parser.parse_args()
     device = helpers._gpu()
-    test_original_public_signatures()
-    for case in PREFILL_PLAN_ERRORS:
-        test_prefill_write_plan_validation(case, device)
+    test_prefill_write_plan_validation(device)
     for row_range in ((3, 100), (0, 0)):
         test_prefill_row_range_without_out(row_range, device)
     for seq, ext in PREFILL_CASES:
@@ -1274,7 +1123,6 @@ def main():
             test_prefill_row_ranges(seq, ext, device, patch)
     for test in (
         test_prefill_frame_and_output_ownership,
-        test_prefill_host_logical_positions,
         test_prep_kernels_compile_once,
         test_decode_graph_replay,
         test_verify_graph_replay,

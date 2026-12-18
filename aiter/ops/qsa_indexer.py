@@ -31,14 +31,11 @@ def qsa_prefill_indexer(
     *,
     heads: int,
     positions: torch.Tensor,
-    logical_positions: torch.Tensor,
     state_slots: torch.Tensor,
     key_state: torch.Tensor,
     rope_state: torch.Tensor,
     write_locs: torch.Tensor,
     member_rows: torch.Tensor,
-    group_sequences: torch.Tensor,
-    group_ends: torch.Tensor,
     rope_matrix: torch.Tensor,
     compressed: torch.Tensor,
     token_slot_table: torch.Tensor,
@@ -60,11 +57,6 @@ def qsa_prefill_indexer(
     of D128. Host seq_lens/extend_lens describe packed requests; each prefix
     (seq_len - extend_len) must be a multiple of four. Selection uses
     prefix+i from this host layout for request-local extend row i.
-    logical_positions is retained for call compatibility: its shape, dtype
-    and device are checked, but its contents are neither read nor compared
-    with the host layout. The caller is responsible for metadata contents.
-    group_sequences/group_ends retain the original extend write-plan
-    contract and are checked but not read by the kernels.
     member_rows identifies each complete four-row group in the current QK;
     write_locs holds its compressed slot (zero is inert). token_slot_table
     maps logical tokens to physical slots; key j is at table[request,4*j]//4.
@@ -107,10 +99,6 @@ def qsa_prefill_indexer(
             f"QSA prefill supports at most {MAX_COMPRESSED_KEYS} compressed keys"
         )
     _check(qk, "qk", torch.bfloat16, (rows, 640))
-    _check(logical_positions, "logical_positions", torch.int64, (rows,))
-    groups = write_locs.numel()
-    _check(group_sequences, "group_sequences", torch.int64, (groups,))
-    _check(group_ends, "group_ends", torch.int64, (groups,))
     if token_slot_table.ndim != 2 or token_slot_table.shape[1] < max(seq_lens):
         raise ValueError("token_slot_table must cover each request's full context")
     _check(
@@ -122,7 +110,7 @@ def qsa_prefill_indexer(
     )
     if token_slot_table.stride(1) != 1:
         raise ValueError("token_slot_table must have unit column stride")
-    metadata = (logical_positions, token_slot_table, group_sequences, group_ends)
+    metadata = (token_slot_table,)
     _same_device(qk.device, metadata)
     if row_range is not None:
         row_range = tuple(row_range)
@@ -144,14 +132,11 @@ def qsa_prefill_indexer(
             (
                 qk,
                 positions,
-                logical_positions,
                 state_slots,
                 key_state,
                 rope_state,
                 member_rows,
                 write_locs,
-                group_sequences,
-                group_ends,
                 rope_matrix,
                 compressed,
                 token_slot_table,
