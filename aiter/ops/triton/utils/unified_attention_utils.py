@@ -43,6 +43,7 @@ and the SPLIT_MIN_* floors; see compute_segment_params.
 import copy
 import functools
 import itertools
+import os
 
 import torch
 import triton
@@ -342,6 +343,16 @@ def _programs_per_cu(params) -> int:
     return triton.next_power_of_2(triton.cdiv(params.num_2d_prgms, params.num_sms))
 
 
+def _unified_attention_config_filename(arch: str, backend: str) -> str:
+    """Optional gfx942 profile; empty selection keeps the original table."""
+    profile = os.environ.get("AITER_UNIFIED_ATTENTION_PROFILE", "")
+    if profile not in ("", "gemma4_muse"):
+        raise ValueError("AITER_UNIFIED_ATTENTION_PROFILE must be empty or gemma4_muse")
+    if profile == "gemma4_muse" and arch == "gfx942" and backend == "triton":
+        return "GEMMA4_MUSE.json"
+    return "DEFAULT.json"
+
+
 def _load(op: str, backend, arch: str | None) -> tuple:
     """Return ``(table, axes, cfg_dir)`` for one op."""
     if arch is None:
@@ -349,10 +360,11 @@ def _load(op: str, backend, arch: str | None) -> tuple:
     cfg_dir = resolve_config_dir(
         "attention", _CONFIG_NAME, backend=backend, arch=_ARCH_ALIAS.get(arch, arch)
     )
-    config = load_config_json(f"{cfg_dir}/DEFAULT.json", required=False)
+    filename = _unified_attention_config_filename(arch, backend)
+    config = load_config_json(f"{cfg_dir}/{filename}", required=False)
     if config is None:
         raise AssertionError(
-            f"Required config file doesn't exist: {cfg_dir}/DEFAULT.json"
+            f"Required config file doesn't exist: {cfg_dir}/{filename}"
         )
 
     if op not in config:
