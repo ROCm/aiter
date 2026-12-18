@@ -581,7 +581,7 @@ def _fused_quant_tuned_kernel(
         return name
     from .flydsl.batched_gemm_a8w8_gfx1250 import fused_quant_kernel_ok
 
-    return name if fused_quant_kernel_ok(name) else None
+    return name if fused_quant_kernel_ok(name, n=n) else None
 
 
 def batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant_supported(

@@ -208,17 +208,37 @@ class TestMx32ParsingAndGuards(unittest.TestCase):
                         run_bmm_a8w8_mxfp8_32_gfx1250(
                             bx, bw, bxs, bws, bo, kernel_name=name, w_scale_32x32=True
                         )
+            for bad_tile in (
+                "t80x64x512_mw2_nw2_nb3_sk1_cm1_cn4",
+                "t64x80x512_mw2_nw2_nb3_sk1_cm1_cn4",
+                "t64x64x512_mw0_nw2_nb3_sk1_cm1_cn4",
+            ):
+                name = "flydsl_bmm_mxfp8_32_wmma_" + bad_tile
+                with self.subTest(bad_tile=bad_tile):
+                    self.assertFalse(fused_quant_kernel_ok(name))
+                    with self.assertRaisesRegex(ValueError, "invalid tile/warp"):
+                        run_bmm_a8w8_mxfp8_32_gfx1250(
+                            bx, bw, bxs, bws, bo, kernel_name=name, w_scale_32x32=True
+                        )
         for bad_bmm in (
             "flydsl_bmm_mxfp8_32_wmma_t64x64x128_mw2_nw2_nb2_sk2_cm1_cn1",
             "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn4_pd5",
             "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw0_nw2_nb4_sk1_cm1_cn4_pd2",
             "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw0_nb4_sk1_cm1_cn4_pd2",
+            "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw0_nw2_nb3_sk1_cm3_cn4",
+            "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw0_nb3_sk1_cm3_cn4",
             "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw2_nb3_sk1_cm1_cn16",
             "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw2_nb3_sk1_cm4_cn5",
             "flydsl_mxfp8_32_bpreshuffle_compute_wmma_t192x128x128_mw2_nw2_nb3_sk1_cm0_cn1",
         ):
             with self.subTest(bad_bmm=bad_bmm):
                 self.assertFalse(fused_quant_kernel_ok(bad_bmm))
+        self.assertFalse(
+            fused_quant_kernel_ok(
+                "flydsl_bmm_mxfp8_32_wmma_t64x64x512_mw2_nw2_nb4_sk1_cm1_cn3_pd2",
+                n=1024,
+            )
+        )
 
 
 if __name__ == "__main__":
