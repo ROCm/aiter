@@ -2,6 +2,7 @@
 # original code https://github.com/triton-lang/triton/blob/main/python/triton_kernels/triton_kernels/matmul_ogs.py
 
 import itertools
+import math
 
 import torch
 import triton
@@ -339,6 +340,16 @@ def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
 # -----------------------------------------------------------------------------
 # Triton Implementation
 # -----------------------------------------------------------------------------
+
+
+def _row_divisor(n, element_size):
+    """The largest power-of-two divisor of n elements, up to 16 bytes: given the
+    gcd of the row stride and the row width, the widest vector a row store can
+    use."""
+    div = 16 // element_size
+    while div > 1 and n % div:
+        div //= 2
+    return div
 
 
 def moe_gemm_a8w4(
@@ -774,6 +785,9 @@ def moe_gemm_a8w4(
             DstRow=dst_row,
             EP_SCATTER=fused_ep_scatter,
             Y_ROWS=(ep_scatter.out.shape[0] if fused_ep_scatter else 0),
+            Y_ROW_DIV=_row_divisor(
+                math.gcd(stride_y_m, N // reduction_n_matmul), y_ptr.element_size()
+            ),
             **layouts,
         )
     else:

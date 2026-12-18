@@ -132,6 +132,57 @@ def unshuffle_weight_gfx1250(w_buffer_slice, BLOCK_N, NATIVE_BLOCK_K_W):
     return w
 
 
+@gluon.jit
+def _store_tile_from_registers(
+    out,
+    Y,
+    start_m,
+    block_id,
+    pid_n,
+    M,
+    yN,
+    stride_y_m,
+    stride_y_n,
+    BLOCK_M: gl.constexpr,
+    OUT_BLOCK_N: gl.constexpr,
+    STORE_LAYOUT: gl.constexpr,
+    index_type: gl.constexpr,
+    ROW_DIV: gl.constexpr,
+):
+    """Store one output tile with masked buffer stores, in STORE_LAYOUT.
+
+    The tile used to go registers -> LDS (ds_store) -> TDM store; on gfx1250 that
+    TDM store can read stale LDS (16-byte chunks of the weight tile last loaded
+    into the aliased w_buffer slot) despite s_wait_dscnt 0 + s_barrier before it,
+    when 3-4 of these workgroups share a WGP. Under load that put garbage (up to
+    ~1e38, or NaN) into a few MoE rows per million calls.
+
+    buffer_store voffset is 32-bit bytes, so the tile origin goes into the
+    index_type pointer and the offsets cover only this tile's rows and columns;
+    the wrapper rejects a tile whose span does not fit.
+
+    ROW_DIV is a known divisor of both stride_y_m and yN, in elements. Without
+    it, a row width that is not a multiple of 16 (360 FP8 columns, say) leaves
+    the compiler unable to prove that rows are aligned or that the column mask
+    is uniform over a vector, and it stores one element at a time.
+    """
+    if ROW_DIV > 1:
+        # Rebuilt as products, so that the compiler sees the divisor; the values
+        # do not change. (multiple_of cannot mark a kernel argument.)
+        stride_y_m = (stride_y_m // ROW_DIV) * ROW_DIV
+        yN = (yN // ROW_DIV) * ROW_DIV
+    out = gl.convert_layout(out, STORE_LAYOUT)
+    tile_m = block_id * BLOCK_M
+    tile_n = pid_n * OUT_BLOCK_N
+    Y += (start_m.to(index_type) + tile_m.to(index_type)) * stride_y_m
+    Y += tile_n.to(index_type) * stride_y_n
+    in_m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, STORE_LAYOUT))
+    in_n = gl.arange(0, OUT_BLOCK_N, layout=gl.SliceLayout(0, STORE_LAYOUT))
+    mask_y = ((tile_m + in_m) < M)[:, None] & ((tile_n + in_n) < yN)[None, :]
+    offs_y = in_m[:, None] * stride_y_m + in_n[None, :] * stride_y_n
+    gl.amd.gfx1250.buffer_store(out, Y, offs_y, mask=mask_y)
+
+
 @gluon.jit(
     launch_metadata=matmul_launch_metadata,
     do_not_specialize=["num_tokens"],
@@ -1722,24 +1773,23 @@ def _moe_gemm_a8w4_decode(
         gl.amd.gfx1250.tdm.async_scatter(y_desc, dst, y_buffer)
         gl.amd.gfx1250.tdm.async_wait(0)
     else:
-        # Store the accumulator straight from registers. The tile used to go
-        # registers -> LDS (ds_store) -> TDM store; on gfx1250 that TDM store
-        # can read stale LDS (16-byte chunks of the weight tile last loaded into
-        # the aliased w_buffer slot) despite s_wait_dscnt 0 + s_barrier before
-        # it, when 3-4 of these workgroups share a WGP. Under decode load that
-        # put garbage (up to ~1e38) into a few MoE rows per million calls.
-        # buffer_store voffset is 32-bit bytes; the tile origin stays in the
-        # index_type pointer. The offset is only this tile's rows and columns.
-        OUT_LAYOUT: gl.constexpr = out.type.layout
-        tile_m = block_id * BLOCK_M
-        tile_n = pid_n * OUT_BLOCK_N
-        Y += (start_m.to(index_type) + tile_m.to(index_type)) * stride_y_m
-        Y += tile_n.to(index_type) * stride_y_n
-        in_m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, OUT_LAYOUT))
-        in_n = gl.arange(0, OUT_BLOCK_N, layout=gl.SliceLayout(0, OUT_LAYOUT))
-        mask_y = ((tile_m + in_m) < M)[:, None] & ((tile_n + in_n) < yN)[None, :]
-        offs_y = in_m[:, None] * stride_y_m + in_n[None, :] * stride_y_n
-        gl.amd.gfx1250.buffer_store(out, Y, offs_y, mask=mask_y)
+        # Store straight from registers, in the accumulator's layout.
+        _store_tile_from_registers(
+            out,
+            Y,
+            start_m,
+            block_id,
+            pid_n,
+            M,
+            yN,
+            stride_y_m,
+            stride_y_n,
+            BLOCK_M,
+            OUT_BLOCK_N,
+            out.type.layout,
+            index_type,
+            1,
+        )
 
 
 def _gather_idx_dtype(gather_indx):
@@ -2052,6 +2102,9 @@ def _moe_gemm_a8w4_prefill(
     EP_SCATTER: gl.constexpr = False,
     # Row extent of the combine window, so an out-of-range index is droppable.
     Y_ROWS=0,
+    # A known divisor of stride_y_m and of the output width, in elements, for
+    # the register store.
+    Y_ROW_DIV: gl.constexpr = 1,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
@@ -2548,6 +2601,15 @@ def _moe_gemm_a8w4_prefill(
             cur_x, 0, "e4m3", cur_w, cur_w_scales, "e2m1", acc
         )
 
+    # Every wave must be done reading the last tile from the pipeline buffers
+    # before any wave writes LDS again: the epilogue's LDS (y_buffer, and the
+    # scratch of its layout conversions) can overlap those buffers, and the
+    # compiler inserts no barrier for it.
+    # Without this, faster waves overwrite the start of the last weight tile
+    # while slower waves still read it, and the first 32 output columns of each
+    # tile come out wrong (test_op, SwiGLU, 8192 x 3072 x 3072).
+    gl.barrier()
+
     # scalar fp8 scale
     if X_static_scale is not None:
         acc = acc * gl.load(X_static_scale)
@@ -2667,12 +2729,13 @@ def _moe_gemm_a8w4_prefill(
         gl.amd.gfx1250.tdm.async_scatter(y_desc, dst, y_buffer)
         gl.amd.gfx1250.tdm.async_wait(0)
     else:
-        # Store straight from registers: a TDM store here can read stale LDS on
-        # gfx1250 (see the same epilogue in _moe_gemm_a8w4_decode).
-        # buffer_store voffset is 32-bit bytes; the tile origin stays in the
-        # index_type pointer. The offset is only this tile's rows and columns.
-        # Convert to a row-contiguous layout first, so that each store instruction
-        # writes whole cache lines of one row instead of 32 bytes of 16 rows.
+        # Store from registers, not with a TDM store from LDS: that TDM store can
+        # read stale LDS on gfx1250 (see _store_tile_from_registers). Go through
+        # LDS in the padded layout the TDM store used, and read the tile back
+        # row-contiguous, so that each store instruction writes whole cache lines
+        # of one row instead of 32 bytes of 16 rows. The waves read this LDS
+        # themselves, after a barrier. A plain convert_layout here was up to 7%
+        # slower on small-K shapes.
         STORE_TPW_N: gl.constexpr = min(32, OUT_BLOCK_N // 8)
         OUT_LAYOUT: gl.constexpr = gl.BlockedLayout(
             size_per_thread=[1, 8],
@@ -2680,13 +2743,27 @@ def _moe_gemm_a8w4_prefill(
             warps_per_cta=[gl.num_warps(), 1],
             order=[1, 0],
         )
-        out = gl.convert_layout(out, OUT_LAYOUT)
-        tile_m = block_id * BLOCK_M
-        tile_n = pid_n * OUT_BLOCK_N
-        Y += (start_m.to(index_type) + tile_m.to(index_type)) * stride_y_m
-        Y += tile_n.to(index_type) * stride_y_n
-        in_m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, OUT_LAYOUT))
-        in_n = gl.arange(0, OUT_BLOCK_N, layout=gl.SliceLayout(0, OUT_LAYOUT))
-        mask_y = ((tile_m + in_m) < M)[:, None] & ((tile_n + in_n) < yN)[None, :]
-        offs_y = in_m[:, None] * stride_y_m + in_n[None, :] * stride_y_n
-        gl.amd.gfx1250.buffer_store(out, Y, offs_y, mask=mask_y)
+        y_buffer = gl.allocate_shared_memory(
+            Y.type.element_ty,
+            shape=[BLOCK_M, OUT_BLOCK_N],
+            layout=SHARED_LAYOUT_Y,
+        )
+        y_buffer.store(out)
+        gl.barrier()
+        out = y_buffer.load(layout=OUT_LAYOUT)
+        _store_tile_from_registers(
+            out,
+            Y,
+            start_m,
+            block_id,
+            pid_n,
+            M,
+            yN,
+            stride_y_m,
+            stride_y_n,
+            BLOCK_M,
+            OUT_BLOCK_N,
+            OUT_LAYOUT,
+            index_type,
+            Y_ROW_DIV,
+        )
