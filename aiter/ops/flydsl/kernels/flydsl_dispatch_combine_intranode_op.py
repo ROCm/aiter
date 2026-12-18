@@ -280,6 +280,9 @@ class FlyDSLDispatchCombineConfig:
     combine_dtype: torch.dtype | None = None
     combine_quant_type: str | None = None
     stage2_p2p_quant: str = "none"
+    # Optional byte stride override for shmem_comb_inp_tok when the combine wire is narrower than combine_dtype
+    # (e.g., MegaMoE large_m INT4 wire); 0 sizes by combine_token_bytes.
+    combine_input_row_bytes: int = 0
     enable_group_major: bool = False
     gm_unit_size: int = 0
     gm_scheme: str = "fixedslot"
@@ -808,7 +811,11 @@ class FlyDSLDispatchCombineIntraNodeOp:
         mr_worst = cfg.max_recv
         # Size combine input for both sender-major and fused dest_lid*topk layouts.
         mr_worst_inp = max(mr_worst, cfg.max_num_inp_token_per_rank * k)
-        comb_tb = max(cfg.combine_token_bytes, cls._legacy_token_bytes(cfg))
+        comb_tb = (
+            cfg.combine_input_row_bytes
+            if cfg.combine_input_row_bytes > 0
+            else max(cfg.combine_token_bytes, cls._legacy_token_bytes(cfg))
+        )
         return (mr_worst_inp * comb_tb + 1) // 2, mr_worst * k
 
     @classmethod
