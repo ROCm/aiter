@@ -462,10 +462,7 @@ def _build(num_heads, max_seqlen_q, causal, write_final_lse):
                     # groups. All eight 16B bank slots occur once per lane octet.
                     swap = (column_group // 4) % 2
                     for chunk in range_constexpr(GATHER_CHUNKS):
-                        byte_offset = (
-                            column_group * GATHER_BYTES
-                            + chunk * VECTOR_BYTES
-                        )
+                        byte_offset = column_group * GATHER_BYTES + chunk * VECTOR_BYTES
                         # Keep 64-bit addressing for production pools >4 GiB.
                         packed = (
                             loop_state["prefetch"][chunk]
