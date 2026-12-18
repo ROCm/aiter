@@ -1,0 +1,14 @@
+{
+    "neox": {
+        "BLOCK_S": 32,
+        "BLOCK_H": 1,
+        "num_warps": 4,
+        "waves_per_eu": 0
+    },
+    "gptj": {
+        "BLOCK_S": 32,
+        "BLOCK_H": 1,
+        "num_warps": 4,
+        "waves_per_eu": 0
+    }
+}
