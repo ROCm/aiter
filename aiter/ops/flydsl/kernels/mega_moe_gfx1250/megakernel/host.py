@@ -193,7 +193,8 @@ class MegaKernel:
     def _placement(self, w1, w1_scale, w2, w2_scale):
         """The IOD phase tables of W1 / W2 and the builder's placed-B
         constants (``b_placed1``, ``loc_group1``, ``b_placed2``,
-        ``loc_group2``): zeros for a weight left unplaced."""
+        ``loc_group2``): zeros for a weight left unplaced. The EP4 launcher
+        also keys on whether both tables have predecoded helper rows."""
         try:
             from aiter.ops.flydsl.iod_locality import lookup
         except ImportError:
@@ -202,7 +203,13 @@ class MegaKernel:
         h, i = self.config.hidden_dim, geo.inter_dim
         tab1, bp1, g1 = lookup(w1, w1_scale, 2 * i, h, t["tile_n"], t["tile_k"])
         tab2, bp2, g2 = lookup(w2, w2_scale, h, i, t["tile_n2"], t["tile_k2"])
-        return (tab1, tab2), (bp1, g1 or 1, bp2, g2 or 1)
+        placed = (bp1, g1 or 1, bp2, g2 or 1)
+        if t.get("ep4") == "iod" and bp1 and bp2:
+            # A model loaded before enabling the megakernel can still use
+            # the native placed reader. X1 vetoes a move from/to such a rank.
+            ready = tab1.numel() == 96 * 9 * 16 and tab2.numel() == 96 * 10 * 16
+            placed = (*placed, ready)
+        return (tab1, tab2), placed
 
     def _launcher(self, stage1_act, placed=(0, 1, 0, 1), shared=()):
         """``shared``: the shared experts' (experts, inter_dim, swiglu_limit,
@@ -243,6 +250,7 @@ class MegaKernel:
             off_disp=arena.offset(self.regions[0]),
             off_rowmap=arena.offset(self.regions[1]),
             off_ctl=arena.offset(self.regions[2]),
+            ctl_capacity=arena.size(self.regions[2]) if self.tile.get("ep4") else 0,
             off_comb_inp=arena.offset("comb_inp"),
             comb_slot_stride=config.combine_slot_stride_for(0),
             arena_handle=arena.handle,
@@ -256,6 +264,7 @@ class MegaKernel:
             loc_group1=placed[1],
             b_placed2=placed[2],
             loc_group2=placed[3],
+            ep4_predecoded=len(placed) == 5 and placed[4],
             shared_experts=shared,
             seg_cols=stream_seg_cols(config) if self.stream else 4,
             **dict({"producers": STREAM_PRODUCERS}, **self.pipeline_tile()),
@@ -336,9 +345,7 @@ class MegaKernel:
                 _preload_compiled(launch, *args)
                 break
             except ValueError as err:
-                if "do not fit one CU" not in str(err) or self._rung + 1 >= len(
-                    ladder
-                ):
+                if "do not fit one CU" not in str(err) or self._rung + 1 >= len(ladder):
                     raise
                 t, nxt = ladder[self._rung], ladder[self._rung + 1]
                 warnings.warn(

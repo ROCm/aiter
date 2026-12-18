@@ -19,7 +19,7 @@ from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
 from aiter.ops.flydsl.aot_launch import bind_aot
 from aiter.utility.mx_types import MxDtypeInt as MxDtype
 
-from .buffer_ops import buffer_store, create_buffer_resource_from_addr
+from .buffer_ops import buffer_load, buffer_store, create_buffer_resource_from_addr
 from .gemm_common_gfx1250 import (
     INST_PREFETCH,
     batched_silu_swiglu,
@@ -271,6 +271,8 @@ def build_gemm_a8w4_tdm_task(
     inline_task=False,
     b_placed=0,
     loc_group=1,
+    ep4_phase=0,
+    ep4_handoff=False,
 ):
     """Build the grouped contiguous-M a8w4 TDM GEMM tile body (``gemm_task``).
 
@@ -349,10 +351,19 @@ def build_gemm_a8w4_tdm_task(
       pair, row] tensor. ``arg_loc_phase`` is a pointer argument of an
       inlined task (any pointer when unplaced) and a constexpr placeholder
       of the static kernel, whose ABI it leaves unchanged.
+    - ``ep4_phase``: tile_meta[0][2] is this expert's predecoded row
+      (iod_locality._ep4_phase_rows); 1 for immutable local rows, 2 when a
+      helper could see a new row in peer scratch on every launch.
+    - ``ep4_handoff``: overlap BF16 scatter with the next explicit tile,
+      which can belong to either GEMM. Both use the same LDS boundary.
     """
     task_inline = bool(persistent_workers or inline_task)
     if b_placed:
         assert task_inline, "IOD-placed B reads its phase table in an inlined task"
+    if ep4_phase:
+        assert explicit_tile and tile_meta is not None and n_experts == 96
+        assert ep4_phase in (1, 2) and loc_group == 2 and tile_n * b_placed == 512
+        assert tile_k == 128 * b_placed and K in (5120, 2304)
     # gfx1250-strict (MI450 A0 errata) has no wmma-f4-insts, so the fp4 body's
     # v_wmma_scale_f32_32x16x128_f4 is illegal there: LLVM only prints
     # "requires target feature" and drops the matmul (NaN output,
@@ -781,11 +792,23 @@ def build_gemm_a8w4_tdm_task(
     if defer_ep_wait:
         assert enable_ep_scatter and persistent_workers and not ep_quant_bits
         assert not defer_c_wait, "defer_ep_wait and defer_c_wait both stage C"
-        # The scatter outlives the next tile's whole mainloop, so its C stage
-        # must clear every input stage, not just the prologue's: grow the
-        # arena until the tail (C_OFF) starts past them.
-        ARENA_B = max(ARENA_B, ceildiv(INPUT_LDS_B, 128) * 128 + C_STORE_B)
-        C_OFF = ARENA_B - C_STORE_B
+        if ep4_handoff:
+            # The first gather on each wave covers rows 0..31 together.
+            # Those retire before the closing CTA barrier; rows 32..127
+            # start past both input stages of the next tile. Its first
+            # pipeline_fence retires them before it reuses stage 2.
+            assert tile_m in (64, 128) and tile_n == tile_k == 256
+            assert explicit_tile and raw_drain and tile_meta is not None
+            assert not (planar_lds_on or tdm_as_in_prologue or next_stage_on)
+            assert k_waves == 1 and num_waves == 4 and num_buffers == 3
+            assert _lds_row_bytes == 528 and scatter_passes == tile_m // 32
+            C_OFF = 108544 - (32 * _lds_row_bytes if tile_m == 128 else 0)
+            ARENA_B = max(ARENA_B, C_OFF + C_STORE_B)
+        else:
+            # The scatter outlives the next tile's whole mainloop, so its C
+            # stage must clear every input stage, not just the prologue's.
+            ARENA_B = max(ARENA_B, ceildiv(INPUT_LDS_B, 128) * 128 + C_STORE_B)
+            C_OFF = ARENA_B - C_STORE_B
         GROUP_ARENA_B = ceildiv(max(ARENA_B, K_PARTIAL_B), 512) * 512
 
     # Quant epilogue compile-time constants.
@@ -877,6 +900,7 @@ def build_gemm_a8w4_tdm_task(
         f"{'_dew' if defer_ep_wait else ''}"
         f"{'_ipf' if INST_PREFETCH else ''}"
         f"{f'_bp{b_placed}g{loc_group}' if b_placed else ''}"
+        f"{f'_ep4p{ep4_phase}' if ep4_phase else ''}{'_ep4h' if ep4_handoff else ''}"
     )
 
     # Compile the static path directly, preserving its launch ABI and the
@@ -1235,7 +1259,47 @@ def build_gemm_a8w4_tdm_task(
         a_off0 = blk_m64 * A_GROW
         b_off0 = b_outer_row * Kp16
         sb_off0 = (blk_n64 // 32) * SB_OUTER_STRIDE + sb_batch_off
-        if const_expr(b_placed):
+        if const_expr(ep4_phase):
+            loc_nt = blk_n // tile_n
+            loc_sub = loc_nt & (b_placed - 1)
+            loc_nt = loc_nt >> (b_placed - 1)
+            phase_buf = create_buffer_resource_from_addr(
+                tile_meta[0][2], num_records_bytes=(9 if K == 5120 else 10) * 16
+            )
+            # A copied phase table is published by another rank in this
+            # launch. The sys-scope volatile load must follow its ready flag.
+            phase_entry = fx.Vector(
+                buffer_load(
+                    phase_buf,
+                    loc_nt * 4,
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=((3 << 3) | (1 << 31)) if ep4_phase == 2 else 0,
+                )
+            )
+
+            def phase_word(i):
+                return fx.Int32(
+                    rocdl.readfirstlane(T.i32, _raw(fx.Int32(phase_entry[i])))
+                )
+
+            mb0, mb1, ms, origins = [phase_word(i) for i in range_constexpr(4)]
+
+            def loc_addr(j):
+                j = fx.Int32(j)
+                mask = ((j & 2) == 0).select(mb0, mb1)
+                bit = (mask >> (j >> 2)) & 1
+                return (fx.Int64((origins & 65535) + j) << 15) + (fx.Int64(bit) << 14)
+
+            def loc_scale(lm):
+                lm = fx.Int32(lm)
+                stage = (origins >> 16) + lm
+                bit = (ms >> (lm >> 1)) & 1
+                return fx.Int64(
+                    ((stage >> 3) << 15) + (bit << 14) + ((stage & 7) << 11)
+                )
+
+        elif const_expr(b_placed):
             loc_nt = blk_n // tile_n
             loc_sub = loc_nt & (b_placed - 1)
             loc_nt = loc_nt >> (b_placed - 1)
@@ -3347,7 +3411,14 @@ def build_gemm_a8w4_tdm_task(
                         issue_scatter_group(group, scatter_vector, vector_pass)
                 # defer_c_wait: the next tile's first fence (or the drain after the
                 # persistent loop) retires the gather-stores, which complete in order.
-                if const_expr(not defer_ep_wait and not defer_c_wait):
+                if const_expr(ep4_handoff and tile_m == 128):
+                    # A partial tile can issue empty gather descriptors,
+                    # so only count in-flight stores for full tiles.
+                    if mn_oob == fx.Int32(128):
+                        tdm_ops.tensor_wait(3)
+                    else:
+                        tdm_ops.tensor_wait(0)
+                elif const_expr(not defer_ep_wait and not defer_c_wait):
                     tdm_ops.tensor_wait(0)
             else:
 

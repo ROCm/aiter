@@ -197,6 +197,41 @@ def _gather(units, order):
     return out.view(2, -1, GRAN)
 
 
+def _ep4_phase_rows(table, lu, nt, kt):
+    """Local and helper indices for DSV4.1's 9/10 placed columns.
+
+    The ordinary phase table stays at offset zero (other kernels read it).
+    Each extra entry is four dwords: two B masks, a scale mask and the two
+    16-bit origins, in B pairs and local scale stages. Even for a 64 KiB
+    aligned, but not 128 KiB aligned, allocation the two *halves* of a B
+    quartet can have different home phases. Only adjacent pairs share a bit.
+    """
+    masks = table.view(np.uint32)
+    rows = np.zeros((len(lu), 4), dtype=np.uint32)
+    stages = lu * kt
+    for k in range(kt // 2):
+        word = k // 8 if k < 16 else 4
+        quartet = masks[:, word] >> (4 * (k % 8))
+        for half in (0, 1):
+            rows[:, half] |= ((quartet >> (2 * half)) & 1) << k
+        scale_bit = ((stages & 7) + 2 * k) >> 3
+        rows[:, 2] |= ((masks[:, 2] >> scale_bit.astype(np.uint32)) & 1) << k
+    rows[:, 3] = (2 * stages) | (stages << 16)
+    # The helper receives only this expert, not the sibling's first
+    # four W13 units. W2 retains the sub-granule offset of its first scale.
+    n = np.arange(len(lu)) % nt
+    local = np.minimum((n // 4) * 2 + (n & 1), 4) * kt
+    moved = rows.copy()
+    moved[:, 3] = (2 * local) | ((local + ((stages - local) & 7)) << 16)
+    return np.concatenate(
+        (
+            table,
+            rows.view(np.int32).reshape(-1, TAB_WORDS),
+            moved.view(np.int32).reshape(-1, TAB_WORDS),
+        )
+    )
+
+
 def _place(w, w_scales, E, N, K, tile_n, tile_k, group):
     """Re-lay ``w`` / ``w_scales`` (contiguous uint8) in place; their phase table, or None."""
     nt, kt = N // tile_n, K // tile_k
@@ -239,6 +274,15 @@ def _place(w, w_scales, E, N, K, tile_n, tile_k, group):
         ],
         1,
     ).view(np.int32)
+    if (
+        (E, tile_n, tile_k, group) == (96, 512, 128, 2)
+        and (nt, kt) in ((9, 40), (10, 18))
+        and os.environ.get("AITER_MEGAKERNEL", "0").strip() in ("1", "true", "True")
+        and os.environ.get("AITER_MOE_LOC", "0").strip() == "1"
+    ):
+        # Reuse the existing upload and lifetime: no second probe, weight
+        # allocation, graph-time packing or per-launch host operation.
+        table = _ep4_phase_rows(table, lu, nt, kt)
     torch.cuda.synchronize()
     logger.info(
         "[iod_locality] placed weight %s in place for %dx%d tiles: %d + %d pages, "

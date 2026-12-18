@@ -24,7 +24,8 @@ from .protocol import (
 
 #: AITER_MEGAKERNEL=1 runs steps whose receive bound is at most SLOTS_RECV
 #: tokens on slots and larger steps below COMPACT_MAX_TOKENS per rank on
-#: compact; larger steps run the staged path. A step's size is its receive
+#: compact; larger steps run the staged path except for DSV4.1 EP4 below.
+#: A step's size is its receive
 #: bound per rank (``recv_token_bound``, else ``world * max_tokens_per_rank``),
 #: the same on every rank, so every rank picks the same path. The caps are
 #: receive bounds, not tokens per rank: slots' cost follows the rows a rank
@@ -54,6 +55,91 @@ SLOTS_RECV_PLACED = {
     None: 1024,
 }
 COMPACT_MAX_TOKENS = 8192
+
+# DSV4.1 Flash EP4 (routed SiLU, no shared replicas). Keep the predicates
+# collective: a layer can fail to place one of its weights on just one rank.
+# The compact X1 exchange, not a host-side lookup, decides whether that
+# layer may move work to another rank. Plain weights retain the stock
+# selection below the staged cutoff. A placed W1/W2 pair can also use the
+# slots and three-CTA compact schedules tuned for skewed decode steps.
+EP4_MAX_TOKENS = 32768
+EP4_SLOTS_TOKENS = 128
+EP4_PREFILL_TOKENS = 8192
+EP4_COMPACT_SMALL = dict(  # noqa: C408 - the builder's keyword names
+    tile_m=64,
+    tile_n=256,
+    tile_k=256,
+    num_buffers=2,
+    tile_n2=256,
+    tile_k2=256,
+    num_buffers2=2,
+)
+
+
+def _dsv_ep4(config) -> bool:
+    """Eligibility at collective construction, before per-layer weights exist."""
+    geo = config.geometry
+    loc = os.environ.get("AITER_MOE_LOC", "0").strip() or "0"
+    if (
+        (config.world_size, config.hidden_dim, geo.inter_dim, geo.experts, config.topk)
+        != (4, 5120, 2304, 384, 6)
+        or not 32 <= geo.max_tokens_per_rank <= EP4_MAX_TOKENS
+        or not read_megakernel()
+        or not STREAM
+        or loc not in ("0", "1")
+        or (loc == "0" and geo.max_tokens_per_rank < EP4_PREFILL_TOKENS)
+    ):
+        return False
+    from aiter import ActivationType
+
+    from ..s1f_ctl import iod_placement_reason
+
+    return (
+        config.recipe.compute.activation == ActivationType.Silu
+        and config.combine_quant == "none"
+        and _mega_reason(config, EP4_COMPACT_SMALL) is None
+        and (
+            loc == "0"
+            or (
+                iod_placement_reason() is not None
+                and _reads_placed(EP4_COMPACT_SMALL, config)
+            )
+        )
+    )
+
+
+def ep4_shard(layout):
+    """One helper expert, in the existing unplaced or 512 x 128 layout.
+
+    W13 has four paired units plus the ninth column's pair. W2 has five
+    pairs; its 90 local scale stages can start 0, 2, 4 or 6 stages into
+    the first pair. Twelve 32 KiB pairs cover them even at the last expert.
+    The header holds the generation and two rebased phase rows.
+    """
+    if layout == "plain":
+        # Each projection is contiguous by expert. 30 CTAs, four waves,
+        # four rounds. One wave can hold all four pieces in LDS together.
+        n = 5120 * 2304
+        sizes = (n, n // 16, n // 2, n // 32)
+        chunks = tuple(s // 480 for s in sizes)
+        return {
+            "sizes": sizes,
+            "chunks": chunks,
+            "positions": tuple(sum(chunks[:i]) for i in range(4)),
+            "offsets": tuple(256 + sum(sizes[:i]) for i in range(4)),
+            "size": 256 + sum(sizes),
+            "lds": 4 * sum(chunks),
+        }
+    if layout != "iod":
+        raise ValueError(f"unknown EP4 helper layout: {layout}")
+    lengths = (800, 50, 360, 24)  # 16 KiB granules, payload / scales per GEMM
+    return {
+        "granules": sum(lengths),
+        "offsets": tuple(1024 + (sum(lengths[:i]) << 14) for i in range(4)),
+        "size": 1024 + (sum(lengths) << 14),
+        "lds": 4 * 2 * 16384,
+    }
+
 
 #: slots' GEMM tiles: the a4w4 CSV's decode row for this shape family. The
 #: staged optimum (t16x512x128 b2 GEMM1) is slower here: its m-tiles finish
@@ -336,6 +422,11 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
             )
     if max_tokens_per_rank <= by_shape(SLOTS_WEIGHT_TDM_TOKENS, *wshape):
         tile["weight_th"] = (1, 1)
+    if _dsv_ep4(config) and config.geometry.max_tokens_per_rank <= EP4_SLOTS_TOKENS:
+        tile["ep4"] = "iod"
+        if max_tokens_per_rank > 64:
+            # Let long runs share one W1 slice over two M16 groups.
+            tile["tile_m"] = 32
     return tile
 
 
@@ -413,6 +504,10 @@ def _compact_tiles(config):
     bounded row: the next row serves their steps."""
     from ..s1f_ctl import iod_placement_reason
 
+    if _dsv_ep4(config) and iod_placement_reason() is not None:
+        # The generic small tile cannot read the placed layout. Two K256
+        # stages of both GEMMs fit beside the producer at three CTAs/CU.
+        return ((512, EP4_COMPACT_SMALL, 3), COMPACT_TILES[-1])
     shape = (config.hidden_dim, config.geometry.inter_dim)
     rows = COMPACT_TILES
     if shape in COMPACT_LARGE_ONLY:
@@ -486,6 +581,8 @@ def slots_tokens(config) -> int:
     rows an expert and the instance's ``max_tokens_per_rank``."""
     from ..s1f_ctl import iod_placement_reason
 
+    if _dsv_ep4(config) and iod_placement_reason() is not None:
+        return min(EP4_SLOTS_TOKENS, int(config.geometry.max_tokens_per_rank))
     if iod_placement_reason() is None:
         recv = SLOTS_RECV
     else:
@@ -622,14 +719,19 @@ COMPACT_SMALL_ROWS_MAX = {
     (3584, 3072, 114): 64,  # Kimi-K3, EP8 with 2 shared replicas a rank
     None: 0,
 }
+
+
 def compact_variants(config) -> list:
     """(recv_lo, recv_hi, tile, CTAs per CU) of each compact kernel: the rows
     of COMPACT_TILES cut to the receive bounds compact serves, from past
-    slots' (or 0) to below COMPACT_MAX_TOKENS per rank, at most the
-    instance's. A step runs the kernel whose (recv_lo, recv_hi] holds its
-    bound."""
+    slots' (or 0) to below COMPACT_MAX_TOKENS per rank, or through
+    EP4_MAX_TOKENS for eligible DSV4.1 instances. A step runs the kernel
+    whose (recv_lo, recv_hi] holds its bound."""
     lo = slots_recv_cap(config) if slots_reason(config) is None else 0
     top = min(config.max_recv, config.world_size * COMPACT_MAX_TOKENS - 1)
+    ep4 = _dsv_ep4(config)
+    if ep4:
+        top = config.max_recv
     out = []
     for upto, tile, ctas in _compact_tiles(config):
         if lo >= top:
@@ -653,6 +755,19 @@ def compact_variants(config) -> list:
                 config.world_size,
             )
         )
+    if ep4:
+        from ..s1f_ctl import iod_placement_reason
+
+        layout = "plain" if iod_placement_reason() is None else "iod"
+        for _, _, tile, ctas in out:
+            if stream_reason(config, tile, ctas) is None:
+                tile["ep4"] = layout
+                if (
+                    tile["tile_m"] == 128
+                    and config.geometry.max_tokens_per_rank >= EP4_PREFILL_TOKENS
+                ):
+                    # Leave more consumers on the initial GEMM1 wave.
+                    tile["producers"] = 64
     return _split_g2_early(config, out)
 
 
@@ -989,6 +1104,8 @@ def compact_regions(config) -> dict:
             ) + 256 * stream_tile_cap(
                 compact_caps(config, hi, t["tile_m"]), t["tile_m"]
             )
+            if t.get("ep4") and t["tile_m"] == 128:
+                nb += ep4_shard(t["ep4"])["size"]
         regions[compact_ctl_region(i)] = nb
     return regions
 
