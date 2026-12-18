@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Contiguous phase-zero TAP (Tile-Affinity Placement + GL2 Prefetch) helper for gfx1250 ASM GEMM."""
+"""Contiguous phase-zero TAP (Topology-Aware Prefetching) helper for gfx1250 ASM GEMM."""
 
 from __future__ import annotations
 
