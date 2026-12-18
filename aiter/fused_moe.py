@@ -173,6 +173,7 @@ from aiter.moev2.shapes import (  # noqa: F401
     get_padded_M,
     nextPow2,
 )
+from aiter.ops.asm import moe_expert_chain as _fp8_expert_chain
 from aiter.ops.asm import moe_sort_quant as _fp8_sort_quant
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
 from aiter.ops.flydsl.moe_common import (
@@ -6192,6 +6193,40 @@ def fused_moe_2stages(
         extra_stage1_args["m_indices"] = m_indices
         extra_stage1_args["moe_buf"] = _sort_moe_buf
         extra_stage2_args["reverse_sorted"] = reverse_sorted
+    fp8_chain_cfg = None
+    if (
+        _fp8_expert_chain.enabled()
+        and get_gfx() == "gfx942"
+        and quant_type == QuantType.per_1x128
+        and q_dtype_a == dtypes.fp8
+        and dtype == dtypes.bf16
+        and activation == ActivationType.Silu
+        and stage1_func is ck_moe_stage1
+        and stage2_func is aiter.ck_moe_stage2_fwd
+        and _stage2_override is None
+        and not extra_stage1_args
+        and not doweight_stage1
+        and active_silu_limit is None
+        and all(
+            x is None for x in (bias1, bias2, expert_mask, num_local_tokens, m_indices)
+        )
+        and not hidden_pad
+        and not intermediate_pad
+        and not metadata.skip_inter_quant
+        and not metadata.fuse_quant
+        and topk_ids is not None
+        and topk_weights is not None
+    ):
+        fp8_chain_cfg = _fp8_expert_chain.find_cfg(
+            a1,
+            a1_scale,
+            topk_ids,
+            w1,
+            w1_scale,
+            w2,
+            w2_scale,
+            int(metadata.stage1.keywords.get("splitk", 0)),
+        )
     _stage1_call = functools.partial(
         metadata.stage1,
         a1,
@@ -6215,11 +6250,26 @@ def fused_moe_2stages(
         sorted_weights=sorted_weights if doweight_stage1 else None,
         **extra_stage1_args,
     )
+    if fp8_chain_cfg is not None:
+        # split-K gate/up GEMM + silu_and_mul + a2 quant, bit-exact with the CK path
+        _stage1_call = functools.partial(
+            _fp8_expert_chain.stage1,
+            fp8_chain_cfg,
+            a1,
+            a1_scale,
+            topk_ids,
+            w1,
+            w1_scale,
+            w2,
+            w2_scale,
+            int(metadata.stage1.keywords["splitk"]),
+        )
     if kernel_bench_callable is not None:
         kernel_bench_callable.append(("stage1", _stage1_call))
     a2 = _stage1_call()
     if isinstance(a2, tuple) and (
-        stage1_func is _mxfp4_a4w4_stage1_fw
+        fp8_chain_cfg is not None
+        or stage1_func is _mxfp4_a4w4_stage1_fw
         or metadata.skip_inter_quant
         or m_indices is not None
     ):
@@ -6345,7 +6395,20 @@ def fused_moe_2stages(
         sorted_weights=stage2_sorted_weights,
         **extra_stage2_args,
     )
-    if _stage2_override is None:
+    if fp8_chain_cfg is not None and fp8_chain_cfg["spw"] > 0:
+        # fixed route order: same per-route values as the CK atomic stage2
+        _stage2_call = functools.partial(
+            _fp8_expert_chain.stage2,
+            fp8_chain_cfg,
+            a2,
+            a2_scale,
+            topk_ids,
+            topk_weights,
+            w2,
+            w2_scale,
+            moe_out,
+        )
+    elif _stage2_override is None:
         _stage2_call = functools.partial(
             metadata.stage2,
             *stage2_args,

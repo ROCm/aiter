@@ -1,0 +1,164 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# gfx942 fp8 per_1x128 MoE expert chain for Qwen3.5 MoE decode; AITER_MOE_FP8_EXPERT_CHAIN=0 keeps the CK stages.
+
+import ctypes
+import functools
+import os
+
+import torch
+
+from aiter import dtypes
+from aiter.jit.core import AITER_ASM_DIR
+from aiter.ops.asm.asm_utils import (
+    DEFAULT_ASM_CSV_STR_COLS,
+    get_function,
+    launch_co,
+    load_asm_cfg_csv,
+)
+
+_DIR = os.path.join(AITER_ASM_DIR, "gfx942", "moe_expert_chain")
+_CSV = os.path.join(_DIR, "moe_expert_chain.csv")
+_STR_COLS = DEFAULT_ASM_CSV_STR_COLS | {"knl_epi", "co_epi", "knl_st2", "co_st2"}
+_bad_s1 = 0
+_bad_s2 = 0
+
+
+class _S1Args(ctypes.Structure):
+    _pack_ = 4
+    _fields_ = [
+        (n, ctypes.c_void_p)
+        for n in ("a1", "a1_scale", "topk_ids", "w1", "w1_scale", "ws", "cnt")
+        + ("out", "q", "s", "tmp")
+    ] + [(n, ctypes.c_int) for n in ("rows", "nsp", "mode", "gsz", "mp", "xl", "pre")]
+
+
+class _S1EpiArgs(ctypes.Structure):
+    _pack_ = 4
+    _fields_ = [(n, ctypes.c_void_p) for n in ("ws", "q", "s")] + [
+        (n, ctypes.c_int) for n in ("rows", "bad")
+    ]
+
+
+class _S2Args(ctypes.Structure):
+    _pack_ = 4
+    _fields_ = [
+        (n, ctypes.c_void_p)
+        for n in ("q", "s", "topk_ids", "topk_weights", "w2", "w2_scale", "out")
+    ] + [("bad", ctypes.c_int)]
+
+
+def enabled() -> bool:
+    return os.environ.get("AITER_MOE_FP8_EXPERT_CHAIN", "1") != "0"
+
+
+@functools.cache
+def _cfgs():
+    return tuple(load_asm_cfg_csv(_CSV, _STR_COLS)) if os.path.isfile(_CSV) else ()
+
+
+def _row_ok(cfg, a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale, splitk):
+    M, topk = topk_ids.shape
+    E, H, inter = cfg["E"], cfg["hidden"], cfg["inter"]
+    dev = topk_ids.device
+    ts = (a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale)
+    return (
+        all(isinstance(t, torch.Tensor) for t in ts)
+        and all(t.is_cuda and t.device == dev and t.is_contiguous() for t in ts)
+        and (a1.dtype, a1_scale.dtype, topk_ids.dtype)
+        == (dtypes.fp8, dtypes.fp32, dtypes.i32)
+        and (w1.dtype, w1_scale.dtype, w2.dtype, w2_scale.dtype)
+        == (dtypes.fp8, dtypes.fp32, dtypes.fp8, dtypes.fp32)
+        and M == cfg["m"]
+        and topk == cfg["topk"]
+        and a1.shape == (M, H)
+        and a1_scale.shape == (M, H // 128)
+        and w1.shape == (E, 2 * inter, H)
+        and w1_scale.numel() == E * (2 * inter // 128) * (H // 128)
+        and w2.shape == (E, H, inter)
+        and w2_scale.numel() == E * (H // 128)
+        and min(int(splitk), 8) in (2, 4, 8)
+    )
+
+
+def find_cfg(a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale, splitk):
+    for cfg in _cfgs():
+        if _row_ok(cfg, a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale, splitk):
+            return cfg
+    return None
+
+
+@functools.cache
+def _cnt(device):
+    return torch.zeros(4096, dtype=dtypes.i32, device=device)
+
+
+def stage1(cfg, a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale, splitk):
+    if not _row_ok(cfg, a1, a1_scale, topk_ids, w1, w1_scale, w2, w2_scale, splitk):
+        raise ValueError("moe_expert_chain.stage1: inputs do not match the kernel row")
+    M, topk = topk_ids.shape
+    rows, inter, dev = M * topk, cfg["inter"], a1.device
+    nsp = min(int(splitk), 8)
+    gsz = cfg["G"]
+    spw = 32 // nsp // 4
+    G = min(gsz, 16 // spw)
+    ws = torch.empty(rows * nsp * 2 * inter, dtype=dtypes.fp32, device=dev)
+    q = torch.empty((M, topk, inter), dtype=dtypes.fp8, device=dev)
+    s = torch.empty((M, topk, 1), dtype=dtypes.fp32, device=dev)
+    p = [t.data_ptr() for t in (a1, a1_scale, topk_ids, w1, w1_scale, ws)]
+    args = _S1Args(*p, _cnt(dev).data_ptr(), 0, q.data_ptr(), s.data_ptr(), 0)
+    args.rows, args.nsp, args.mode, args.gsz, args.mp, args.xl, args.pre = (
+        rows,
+        nsp,
+        10,
+        gsz,
+        0,
+        0,
+        1,
+    )
+    co = os.path.join(_DIR, cfg["co_name"])
+    launch_co(
+        get_function(co, cfg["knl_name"]),
+        (rows * (8 // G) * nsp, 1, 1),
+        (64 * G * spw, 1, 1),
+        args,
+    )
+    epi = _S1EpiArgs(ws.data_ptr(), q.data_ptr(), s.data_ptr(), rows, _bad_s1)
+    launch_co(
+        get_function(os.path.join(_DIR, cfg["co_epi"]), f"{cfg['knl_epi']}{nsp}"),
+        (rows, 1, 1),
+        (64, 1, 1),
+        epi,
+    )
+    return q, s
+
+
+def stage2(cfg, a2, a2_scale, topk_ids, topk_weights, w2, w2_scale, out):
+    M, topk = topk_ids.shape
+    ts = (a2, a2_scale, topk_ids, topk_weights, w2, w2_scale, out)
+    if not (
+        cfg["spw"] > 0
+        and all(
+            isinstance(t, torch.Tensor) and t.is_cuda and t.is_contiguous() for t in ts
+        )
+        and M == cfg["m"]
+        and topk == cfg["topk"]
+        and (a2.dtype, a2_scale.dtype, topk_ids.dtype, topk_weights.dtype, out.dtype)
+        == (dtypes.fp8, dtypes.fp32, dtypes.i32, dtypes.fp32, dtypes.bf16)
+        and a2.numel() == M * topk * cfg["inter"]
+        and a2_scale.numel() == M * topk
+        and topk_weights.shape == topk_ids.shape
+        and out.shape == (M, cfg["hidden"])
+        and w2.shape == (cfg["E"], cfg["hidden"], cfg["inter"])
+    ):
+        raise ValueError("moe_expert_chain.stage2: inputs do not match the kernel row")
+    args = _S2Args(*[t.data_ptr() for t in ts], _bad_s2)
+    co = os.path.join(_DIR, cfg["co_st2"])
+    waves = (topk + cfg["spw"] - 1) // cfg["spw"]
+    launch_co(
+        get_function(co, cfg["knl_st2"]),
+        (M * (cfg["hidden"] // 16), 1, 1),
+        (64 * waves, 1, 1),
+        args,
+    )
+    return out
