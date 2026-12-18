@@ -95,8 +95,13 @@ from aiter.tuning.moe.backends.opus import (
     run_opus_stage1_out,
     run_opus_stage2_out,
 )
-from aiter.tuning.moe.flydsl_gfx942 import tune_flydsl_gfx942
+from aiter.tuning.moe.flydsl_gfx942 import (
+    _flydsl_blockscale_e2e_candidates,
+    _flydsl_gfx942_e2e_candidates,
+    tune_flydsl_gfx942,
+)
 from aiter.tuning.moe.inputs import (
+    _ep_route,
     _ep_route_stats,
     _is_a8w4_g942,
     generate_asm_stage1,
@@ -117,6 +122,7 @@ from aiter.tuning.moe.reference import (
 from aiter.utility import fp4_utils
 from aiter.utility.base_tuner import TunerCommon
 from aiter.utility.mp_tuner import mp_tuner
+from aiter.utility.tune_result import row_tag
 
 
 def _candidate_dump_tag(
@@ -177,21 +183,25 @@ def _numeric_column(frame, name, default=float("nan")):
     return pd.to_numeric(frame[name], errors="coerce")
 
 
+def _text_column(frame, name):
+    if name not in frame.columns:
+        return pd.Series("", index=frame.index, dtype="object")
+    return frame[name].fillna("").astype(str)
+
+
 def _frame_keeping_watts(columns, results):
     """Build the tuned frame without dropping a power measurement.
 
     ``DataFrame(..., columns=self.columns)`` keeps only the latency schema.
-    Grouped and MXFP4 winners carry ``watts`` on the dict, and dropping it
-    made the following stamp publish ``select=power`` with a null reading.
+    Grouped and MXFP4 winners carry ``watts`` (and ``power_sample``) on the
+    dict, and dropping it made the following stamp publish ``select=power``
+    with a null reading.
     """
     kept = list(columns)
-    if (
-        results
-        and isinstance(results[0], dict)
-        and "watts" in results[0]
-        and "watts" not in kept
-    ):
-        kept.append("watts")
+    if results and isinstance(results[0], dict):
+        for name in ("watts", "power_sample"):
+            if name in results[0] and name not in kept:
+                kept.append(name)
     return pd.DataFrame(results, columns=kept)
 
 
@@ -217,6 +227,13 @@ def rank_moe_pairs(profile_df, policy):
         for a, b, c, d in zip(us1, watts1, us2, watts2, strict=True)
     ]
     frame["energy"] = pd.Series(energy, index=frame.index).round(1)
+    # A pair ranks with eager readings when either stage that ran was eager.
+    sample1 = _text_column(frame, "power_sample1")
+    sample2 = _text_column(frame, "power_sample2").where(us2 > 0, "")
+    frame["power_sample"] = [
+        "eager" if "eager" in (a, b) else ("graph" if "graph" in (a, b) else "")
+        for a, b in zip(sample1, sample2, strict=True)
+    ]
     us = _numeric_column(frame, "us")
     if us.isna().all() and "us1" in frame.columns:
         us = us1
@@ -317,7 +334,10 @@ class FmoeTuner(TunerCommon):
             "amd_moe_bench_share/bench_moe.py, and only rank 0's local routes "
             "are computed, laid out as op_tests/test_moe_ep.py --ep-mode real "
             "does. Tunes flydslv2 only, or with --mxfp4-flydsl MXMOE GEMM1 "
-            "with atomic/reduce layout GEMM2. 0 (default) keeps the dense data.",
+            "with atomic/reduce layout GEMM2, or with --e2e_tune times the "
+            "whole fused_moe call (expert_mask, num_local_tokens) of the "
+            "baseline and of the whole-graph rows. 0 (default) keeps the "
+            "dense data.",
         )
         self.parser.add_argument(
             "--ep-seed",
@@ -326,6 +346,14 @@ class FmoeTuner(TunerCommon):
             help="With --ep-size: routing seed, as bench_moe.py --seed. With "
             "the same seed, global expert count, topk and token, the routes "
             "equal the bench's when the global expert count is a multiple of topk.",
+        )
+        self.parser.add_argument(
+            "--e2e_max_calc_diff",
+            type=float,
+            default=1e-3,
+            help="With --e2e_tune: largest calc_diff (1 - cosine similarity, the "
+            "logits_diff of run_config) of a candidate's output against the "
+            "torch reference; candidates above it are not written.",
         )
 
     def parse_args(self) -> argparse.Namespace:
@@ -361,10 +389,10 @@ class FmoeTuner(TunerCommon):
             self.parser.error("--ep-size must be >= 0")
         if args.ep_seed and not args.ep_size:
             self.parser.error("--ep-seed requires --ep-size")
-        if args.ep_size and (args.grouped_gemm or args.e2e_tune):
+        if args.ep_size and args.grouped_gemm:
             self.parser.error(
-                "--ep-size applies to the default fmoe tuner and --mxfp4-flydsl "
-                "only, not --grouped-gemm / --e2e_tune"
+                "--ep-size applies to the default fmoe tuner, --mxfp4-flydsl "
+                "and --e2e_tune only, not --grouped-gemm"
             )
         if getattr(args, "fast_scan", False) and not self.SUPPORTS_FAST_SCAN:
             self.parser.error("--fast-scan requires --mxfp4-flydsl")
@@ -445,6 +473,8 @@ class FmoeTuner(TunerCommon):
     torch_moe_tkw1 = staticmethod(torch_moe_tkw1)
     torch_moe_2stages = staticmethod(torch_moe_2stages)
     torch_moe_blockscale = staticmethod(torch_moe_blockscale)
+    _flydsl_gfx942_e2e_candidates = staticmethod(_flydsl_gfx942_e2e_candidates)
+    _flydsl_blockscale_e2e_candidates = staticmethod(_flydsl_blockscale_e2e_candidates)
 
     def gen_2stages_task(self, key, blockMs):
         # Not an alias: every call has to use this tuner's swiglu_limit.
@@ -533,6 +563,8 @@ class FmoeTuner(TunerCommon):
 
         if target_fused_moe is None:
             target_fused_moe = fused_moe
+        # Only the e2e tuner times the EP call; the other benchmarks keep dense data.
+        ep_size = getattr(args, "ep_size", 0) if getattr(args, "e2e_tune", False) else 0
         untunedf = self.untunedf
         results = []
         for i in range(len(untunedf)):
@@ -731,8 +763,17 @@ class FmoeTuner(TunerCommon):
                 w1_qt_fmoe.is_shuffled = True
                 w2_qt_fmoe.is_shuffled = True
 
-                score = torch.randn((token, expert), dtype=dtype, device="cuda")
-                topk_weights, topk_ids = fused_topk(hidden, score, topk, True)
+                # e2e tuning with --ep-size times rank 0 of the EP call; rows past
+                # num_local_tokens are unspecified and not compared.
+                ep_kwargs, ref_topk_ids, valid_rows = {}, None, token
+                if ep_size:
+                    route = _ep_route(hidden, expert, topk, ep_size, args.ep_seed)
+                    topk_weights, topk_ids, ref_topk_ids, expert_mask, local = route
+                    ep_kwargs = {"expert_mask": expert_mask, "num_local_tokens": local}
+                    valid_rows = int(local.item())
+                else:
+                    score = torch.randn((token, expert), dtype=dtype, device="cuda")
+                    topk_weights, topk_ids = fused_topk(hidden, score, topk, True)
                 if q_type == QuantType.per_1x128:
                     a1_qt, a1_scale = aiter.pertoken_quant(
                         hidden.view(token, -1, 128), quant_dtype=q_dtype_a
@@ -795,6 +836,7 @@ class FmoeTuner(TunerCommon):
                     w1_scale=w1_scale_fmoe,
                     w2_scale=w2_scale_fmoe,
                     dtype=dtype,
+                    **ep_kwargs,
                     num_warmup=args.warmup,
                     num_iters=args.iters,
                 )
@@ -811,7 +853,7 @@ class FmoeTuner(TunerCommon):
                     w1_qt_ref,
                     w2_qt_ref,
                     topk_weights,
-                    topk_ids,
+                    topk_ids if ref_topk_ids is None else ref_topk_ids,
                     a1_scale=a1_scale,
                     w1_scale=w1_scale,
                     w2_scale=w2_scale,
@@ -821,6 +863,8 @@ class FmoeTuner(TunerCommon):
                     doweight_stage1=doweight_stage1,
                     swiglu_limit=swiglu_limit,
                 )
+                out, ref = out[:valid_rows], ref[:valid_rows]
+                logits_diff = float("nan")
                 if not _all_finite(out) or not _all_finite(ref):
                     diag = tensor_compare_diagnostics(ref, out)
                     status = f"error:nonfinite output or reference; {diag}"
@@ -866,6 +910,7 @@ class FmoeTuner(TunerCommon):
                         "kernel_us": kernel_us,
                         "status": status,
                         "err_ratio": err_ratio,
+                        "calc_diff": logits_diff,
                     }
                 )
             except AssertionError as e:
@@ -1165,7 +1210,7 @@ class FmoeTuner(TunerCommon):
         if self.swiglu_limit_tag:
             # Rows tuned for another swiglu_limit share the keys; keep them as is.
             old_tags = (
-                old_tunedf["_tag"].fillna("").astype(str)
+                old_tunedf["_tag"].map(row_tag)
                 if "_tag" in old_tunedf.columns
                 else pd.Series("", index=old_tunedf.index)
             )
@@ -1214,6 +1259,27 @@ class FmoeTuner(TunerCommon):
         ordered_cols += [c for c in resultdf.columns if c not in ordered_cols]
         resultdf = resultdf[ordered_cols]
         resultdf.to_csv(file, index=False)
+        self._write_v2_power_copy(file)
+
+    def _write_v2_power_copy(self, file):
+        """After a power tune into aiter/configs/power_configs/, convert the power
+        tables there for aiter.moev2, which reads that copy under AITER_SELECT=power."""
+        from aiter import logger
+        from aiter.moev2.dispatch import power
+
+        if not self.policy.measures_power:
+            return
+        if Path(file).resolve().parent != power.POWER:
+            return
+        try:
+            power.convert()
+        except (ValueError, RuntimeError, OSError) as error:
+            # The legacy table is written; without the copy, v2 hands its calls back.
+            logger.warning(
+                f"select=power: the aiter.moev2 copy of {power.POWER} was not written "
+                f"({error}); until {power.COMMAND} succeeds, the calls aiter.moev2 "
+                "takes run on the legacy code under AITER_SELECT=power"
+            )
 
     @staticmethod
     def _pair_nt_agnostic(profileDF, kernel_col):
@@ -1248,7 +1314,13 @@ class FmoeTuner(TunerCommon):
         for el in results:
             info, us, max_err_ratio = el
             grouped_rets[tuple(info[0])].append(
-                (info[1:], us, max_err_ratio, getattr(el, "watts", float("nan")))
+                (
+                    info[1:],
+                    us,
+                    max_err_ratio,
+                    getattr(el, "watts", float("nan")),
+                    getattr(el, "power_sample", ""),
+                )
             )
         grouped_results = grouped_rets.items()
         for key, rets in grouped_results:
@@ -1272,7 +1344,7 @@ class FmoeTuner(TunerCommon):
             import re
 
             profileDF = []
-            for tail, us, err, watts in rets:
+            for tail, us, err, watts, power_sample in rets:
                 stage = tail[0]
                 kernelName = tail[1]
                 block_m = tail[2]
@@ -1313,6 +1385,7 @@ class FmoeTuner(TunerCommon):
                         v2_flag,
                         nt_flag,
                         watts,
+                        power_sample,
                     ]
                 )
 
@@ -1333,12 +1406,13 @@ class FmoeTuner(TunerCommon):
                     "v2",
                     "nt",
                     "watts",
+                    "power_sample",
                 ],
             )
             # Stage watts are a power-tune column; the latency profile files
             # keep main's schema.
             if not policy.measures_power:
-                profileDF = profileDF.drop(columns="watts")
+                profileDF = profileDF.drop(columns=["watts", "power_sample"])
             prorfiles.append(profileDF)
 
             dump_tag = _candidate_dump_tag(
@@ -1411,6 +1485,7 @@ class FmoeTuner(TunerCommon):
                     "tflops": "tflops1",
                     "bw": "bw1",
                     "watts": "watts1",
+                    "power_sample": "power_sample1",
                 }
             )
             stage1_profileDF = self._pair_nt_agnostic(stage1_profileDF, "kernelName1")
@@ -1425,6 +1500,7 @@ class FmoeTuner(TunerCommon):
                     "tflops": "tflops2",
                     "bw": "bw2",
                     "watts": "watts2",
+                    "power_sample": "power_sample2",
                 }
             )
             stage2_profileDF = self._pair_nt_agnostic(stage2_profileDF, "kernelName2")
@@ -1450,6 +1526,7 @@ class FmoeTuner(TunerCommon):
                     "tflops": "tflops1",
                     "bw": "bw1",
                     "watts": "watts1",
+                    "power_sample": "power_sample1",
                 }
             )
             empty_1stage_profileDF = pd.DataFrame(index=asm_1stage_profileDF.index)
@@ -1461,6 +1538,7 @@ class FmoeTuner(TunerCommon):
             empty_1stage_profileDF["bw2"] = 0
             if "watts1" in asm_1stage_profileDF.columns:
                 empty_1stage_profileDF["watts2"] = float("nan")
+                empty_1stage_profileDF["power_sample2"] = ""
             asm_1stage_profileDF = pd.concat(
                 [asm_1stage_profileDF, empty_1stage_profileDF], axis=1
             )

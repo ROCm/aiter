@@ -80,8 +80,13 @@ def shape(token):
     }
 
 
-def result(e2e_us, status="ok", err_ratio=0.0):
-    return {"e2e_us": e2e_us, "status": status, "err_ratio": err_ratio}
+def result(e2e_us, status="ok", err_ratio=0.0, calc_diff=0.0):
+    return {
+        "e2e_us": e2e_us,
+        "status": status,
+        "err_ratio": err_ratio,
+        "calc_diff": calc_diff,
+    }
 
 
 @unittest.skipUnless(
@@ -94,11 +99,13 @@ class TestFmoeE2eTune(unittest.TestCase):
 
         from aiter.fused_moe_registry import make_fused_moe_impl_kernel_name
         from aiter.ops.flydsl import fused_moe_gfx942
+        from aiter.tuning.moe import flydsl_gfx942
         from aiter.tuning.moe.fused_moe import FmoeTuner
 
         cls.pd = pd
         cls.kernel_name = staticmethod(make_fused_moe_impl_kernel_name)
         cls.fused_moe_gfx942 = fused_moe_gfx942
+        cls.flydsl_gfx942 = flydsl_gfx942
         cls.FmoeTuner = FmoeTuner
 
     def setUp(self):
@@ -108,17 +115,17 @@ class TestFmoeE2eTune(unittest.TestCase):
         self.untuned = self.pd.DataFrame([shape(1), shape(4)])
         self.tuner.untunedf = self.untuned.copy()
         self.tried = []
-
-    def run_config(self, args, target_fused_moe=None, config_string=""):
-        tokens = list(self.tuner.untunedf["token"])
-        self.tried.append((config_string, tokens))
-        times = {
+        self.times = {
             (ANY, 1): result(12.0),
             (ANY, 4): result(15.0),
             (NOT_BATCH1, 4): result(1.0, status="mismatch", err_ratio=1.0),
             (DIRECT, 4): result(9.0),
         }
-        return [times[(config_string, token)] for token in tokens]
+
+    def run_config(self, args, target_fused_moe=None, config_string=""):
+        tokens = list(self.tuner.untunedf["token"])
+        self.tried.append((config_string, tokens))
+        return [self.times[(config_string, token)] for token in tokens]
 
     def e2e_tune(self, existing_rows):
         with tempfile.TemporaryDirectory() as root:
@@ -132,6 +139,10 @@ class TestFmoeE2eTune(unittest.TestCase):
                     self.fused_moe_gfx942,
                     "get_tune_space",
                     return_value=[ANY, NOT_BATCH1, DIRECT],
+                ),
+                # The FP8 block-scale candidates read the real GPU.
+                mock.patch.object(
+                    self.flydsl_gfx942, "get_gfx_runtime", return_value="gfx950"
                 ),
                 mock.patch.object(
                     self.tuner, "_run_config_for_shapes", return_value=baseline
@@ -159,6 +170,29 @@ class TestFmoeE2eTune(unittest.TestCase):
         self.assertEqual(row["block_m"], 16)
         self.assertEqual(row["run_1stage"], 0)
         self.assertEqual(row["nt"], 0)
+
+    def test_calc_diff_above_the_limit_is_not_written(self):
+        # On token 4, DIRECT (9 us) replaces ANY (15 us) only if its calc_diff
+        # passes --e2e_max_calc_diff.
+        self.assertEqual(self.args.e2e_max_calc_diff, 1e-3)
+        missing = result(9.0)
+        del missing["calc_diff"]
+        cases = {
+            "at the limit": (result(9.0, calc_diff=1e-3), 1e-3, DIRECT),
+            "above the limit": (result(9.0, calc_diff=2e-3), 1e-3, ANY),
+            "raised limit": (result(9.0, calc_diff=2e-3), 5e-3, DIRECT),
+            "nan": (result(9.0, calc_diff=float("nan")), 1e-3, ANY),
+            "missing": (missing, 1e-3, ANY),
+        }
+        for name, (direct, limit, winner) in cases.items():
+            with self.subTest(name):
+                self.times[(DIRECT, 4)] = direct
+                self.args.e2e_max_calc_diff = limit
+                tuned = self.e2e_tune([])
+                self.assertEqual(
+                    dict(zip(tuned["token"], tuned["kernelName1"])),
+                    {4: self.kernel_name("flydsl_gfx942", winner)},
+                )
 
     def test_metrics_are_for_the_whole_moe(self):
         with mock.patch.object(

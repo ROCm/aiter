@@ -181,14 +181,14 @@ def _v2_build_inputs_ep(d, model_dim, inter_dim, BM_S1):
     torch.cuda.synchronize()
     max_sorted = sti.shape[0]
     inter_cols = inter_dim if d["stage2_adtype"] == "fp8" else inter_dim // 2
-    isq = torch.zeros((max_sorted, inter_cols), dtype=torch.uint8)
+    isq = torch.zeros((max_sorted, inter_cols), dtype=torch.uint8, device=sti.device)
     isc_cols = inter_dim // 32
     isr = (
         (((max_sorted * ((2 * inter_dim) // 64) * 4) + isc_cols - 1) // isc_cols + 31)
         // 32
         * 32
     )
-    iss = torch.zeros((isr, isc_cols), dtype=torch.uint8)
+    iss = torch.zeros((isr, isc_cols), dtype=torch.uint8, device=sti.device)
     return {
         "w2u8": _v2u._u8v(d["base"]["w2_qt_shuf"]),
         "w2sc": _v2u._u8v(d["base"]["w2_scale_shuf"]),
@@ -355,38 +355,39 @@ def generate_v2_stage2_data(
     ep_seed=0,
     device="cuda",
 ):
-    if ep:
-        d = _v2_gen_ep(
-            token,
-            model_dim,
-            inter_dim,
-            expert,
-            topk,
-            ep,
-            ep_seed,
-            adtype=adtype,
-            b_dtype=b_dtype,
-            activation=act_type,
-            situ_beta=DEFAULT_SITUV2_BETA,
-            situ_linear_beta=DEFAULT_SITUV2_LINEAR_BETA,
-        )
-        v = _v2_build_inputs_ep(d, model_dim, inter_dim, blockM)
-    else:
-        d = _v2_gen(
-            token,
-            model_dim,
-            inter_dim,
-            expert,
-            topk,
-            blockM,
-            adtype=adtype,
-            b_dtype=b_dtype,
-            activation=act_type,
-            situ_beta=DEFAULT_SITUV2_BETA,
-            situ_linear_beta=DEFAULT_SITUV2_LINEAR_BETA,
-        )
-        v = _v2_build_inputs(d, token, model_dim, inter_dim, expert, topk, blockM)
-    _v2_populate_stage2(d, v, token, topk, blockM)
+    with torch.device(device):
+        if ep:
+            d = _v2_gen_ep(
+                token,
+                model_dim,
+                inter_dim,
+                expert,
+                topk,
+                ep,
+                ep_seed,
+                adtype=adtype,
+                b_dtype=b_dtype,
+                activation=act_type,
+                situ_beta=DEFAULT_SITUV2_BETA,
+                situ_linear_beta=DEFAULT_SITUV2_LINEAR_BETA,
+            )
+            v = _v2_build_inputs_ep(d, model_dim, inter_dim, blockM)
+        else:
+            d = _v2_gen(
+                token,
+                model_dim,
+                inter_dim,
+                expert,
+                topk,
+                blockM,
+                adtype=adtype,
+                b_dtype=b_dtype,
+                activation=act_type,
+                situ_beta=DEFAULT_SITUV2_BETA,
+                situ_linear_beta=DEFAULT_SITUV2_LINEAR_BETA,
+            )
+            v = _v2_build_inputs(d, token, model_dim, inter_dim, expert, topk, blockM)
+        _v2_populate_stage2(d, v, token, topk, blockM)
     return {
         "isq": v["isq"],
         "iss": v["iss"],

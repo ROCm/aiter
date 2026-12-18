@@ -9,7 +9,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
-from aiter.ops.flydsl.aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels.act import (
     clamp_gate_up,
@@ -789,6 +789,12 @@ def compile_gemm1_a16w4_port(
             arg_out,
             value_attrs={"rocdl.waves_per_eu": waves_per_eu} if waves_per_eu else None,
         ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
+
+    # FlyDSL >= 0.5.5 (new LLVM) regresses this kernel ~6%; the reverse local
+    # assignment order in the greedy allocator recovers it.
+    launch_gemm1.compile_hints = {
+        "llvm_options": {"greedy-reverse-local-assignment": True},
+    }
 
     if shared_tile_n is None:
         return launch_gemm1
