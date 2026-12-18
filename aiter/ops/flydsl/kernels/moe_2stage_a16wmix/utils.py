@@ -26,6 +26,7 @@ from aiter.ops.flydsl.kernels import buffer_ops
 from aiter.ops.flydsl.kernels.layout_utils import crd2idx
 from aiter.ops.flydsl.kernels.mxfp4_gemm_common import (
     _e8m0_byte_to_f32,
+    _expert_i32_buffer_tiles,
     _global_i32_buffer_tiles,
     _global_i32_buffer_view,
     global_typed_ptr,
@@ -43,6 +44,41 @@ def _udiv(a, c):
 
 def _umod(a, c):
     return fx.Int32(fx.Uint32(a) % fx.Uint32(c))
+
+
+# XCDs per die on gfx942 / gfx950 (MI300 / MI350 class); the stage-1 tile map below
+# round-robins over them.
+NUM_XCD = 8
+
+
+def gemm1_grid(BM, *, INTER, TILE_N, max_m_blocks):
+    """Flattened stage-1 grid: (m-blocks) x (INTER / TILE_N) n-blocks."""
+    return int(max_m_blocks) * (INTER // TILE_N)
+
+
+def xcd_tile_map(bound, total_m_blocks, num_n_blocks, swizzle):
+    """``pid -> tile`` over the ``bound`` valid tiles of a flattened (m-block,
+    n-block) stage-1 grid: a bijective round-robin over the XCDs to balance
+    per-XCD / HBM weight-load traffic, then an M-group swizzle of ``swizzle``
+    m-blocks for per-XCD L2 locality. The divisions of ``bound`` happen here, where
+    the caller builds the map, as they did inline."""
+    xq = _udiv(bound, NUM_XCD)
+    xr = _umod(bound, NUM_XCD)
+
+    def tile(pid):
+        xc = _umod(pid, NUM_XCD)
+        wgid = xc * xq + fx.min(xc, xr) + _udiv(pid, NUM_XCD)
+        ng = fx.Int32(swizzle * num_n_blocks)
+        group_id = wgid // ng
+        first_pid_m = group_id * fx.Int32(swizzle)
+        remaining_m = total_m_blocks - first_pid_m
+        group_size_m = fx.min(remaining_m, fx.Int32(swizzle))
+        wig = wgid % ng
+        m_block = first_pid_m + (wig % group_size_m)
+        n_block = wig // group_size_m
+        return m_block * fx.Int32(num_n_blocks) + n_block
+
+    return tile
 
 
 def _global_i32_at(addr_i64, idx):
@@ -203,6 +239,11 @@ class _ALoader(NamedTuple):
 
     load: Callable  # load(mi, ku, slot=0) -> v8bf16 A MMA fragment
     store_tile: Callable  # store_tile(base_k, slot=0): global -> A-LDS, one K tile
+    # gfx942 VGPR staging split in two so a pipelined caller can keep several
+    # A tiles in flight: issue_tile(base_k) -> gmem->VGPR loads,
+    # commit_tile(regs, slot=0) -> VGPR->LDS writes of those registers.
+    issue_tile: Callable | None = None
+    commit_tile: Callable | None = None
 
 
 def make_a_loader(
@@ -354,7 +395,49 @@ def make_a_loader(
         )
         return fx.memref_load_vec(r).bitcast(fx.BFloat16)  # v8bf16
 
-    return _ALoader(load=lds_load_a, store_tile=store_a_tile)
+    def issue_a_tile(base_k):
+        assert dma_via_vgpr, "issue_tile is the gfx942 VGPR staging path"
+        base_k_div4 = (base_k * fx.Int32(elem_bytes)) // fx.Int32(4)
+        regs = []
+        for i in range_constexpr(num_x_loads):
+            col_bytes = x_col_dw[i] * fx.Int32(4)
+            col_sw = _a16w4_swizzle_xor16(
+                x_row_local[i], col_bytes, fx.Int32(k_blocks16), enable=swizzle
+            )
+            row_k_dw = x_row_base_div4[i] + base_k_div4
+            global_byte = row_k_dw * fx.Int32(4) + col_sw
+            r = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
+            fx.copy(
+                x_dma_atom,
+                fx.slice(x_dma_tiles4, (None, global_byte // fx.Int32(16))),
+                r,
+            )
+            regs.append(r)
+        return regs
+
+    def commit_a_tile(regs, slot=0):
+        if k_grp_base_bytes is None:
+            slot_byte = None
+        else:
+            slot_byte = k_grp_base_bytes + fx.Int32(slot * A_SLOT_BYTES)
+        for i in range_constexpr(num_x_loads):
+            col_bytes = x_col_dw[i] * fx.Int32(4)
+            if const_expr(slot_byte is None):
+                lds_byte = x_row_local[i] * fx.Int32(KH_TILE_BYTES) + col_bytes
+            else:
+                lds_byte = (
+                    slot_byte + x_row_local[i] * fx.Int32(KH_TILE_BYTES) + col_bytes
+                )
+            fx.copy(
+                lds_atom, regs[i], fx.slice(tiles, (None, lds_byte // fx.Int32(16)))
+            )
+
+    return _ALoader(
+        load=lds_load_a,
+        store_tile=store_a_tile,
+        issue_tile=issue_a_tile,
+        commit_tile=commit_a_tile,
+    )
 
 
 class _BCol(NamedTuple):
@@ -383,6 +466,13 @@ class _BLoader(NamedTuple):
     load_raw: Callable  # load_raw(base_k, col) -> per-K-step raw fragments
     load_scale: Callable  # load_scale(base_k, col) -> per-K-step f32 scales
     upconvert: Callable  # upconvert(raw, ku, scale) -> v8bf16 MMA operand
+    # mxfp4 deferred scales: load_scale_raw(base_k, col) issues only the e8m0
+    # dword loads; convert_scale(base_k, col, raw) later decodes them into the
+    # same per-K-step f32 scales that load_scale returns.
+    load_scale_raw: Callable | None = None
+    convert_scale: Callable | None = None
+    # W resource starts at expert ``e`` (indices are within the expert).
+    w_per_expert_base: bool = False
 
 
 # gfx942 MXFP4: E2M1 mag 0..7 as E4M3FNUZ fp8 bytes for one v_perm_b32.
@@ -390,33 +480,38 @@ class _BLoader(NamedTuple):
 _FP4_E2M1_FP8_LUT_LO = 0x44403800  # mag 0..3
 _FP4_E2M1_FP8_LUT_HI = 0x54504C48  # mag 4..7
 
+# gfx942 MXFP4: E2M1 mag 0..7 as negative E4M3FNUZ fp8 bytes for one v_perm_b32.
+# byte[i] = {0x00, 0xB8, 0xC0, 0xC4, 0xC8, 0xCC, 0xD0, 0xD4}[mag.byte(i)]; mag 0 has no
+# sign bit, so E2M1 -0.0 decodes to 0x00 and never to FNUZ NaN (0x80).
+_FP4_E2M1_FP8_NEG_LUT_LO = 0xC4C0B800  # mag 0..3
+_FP4_E2M1_FP8_NEG_LUT_HI = 0xD4D0CCC8  # mag 4..7
+# v_perm_b32(hi, lo, sel) bytes 2,3 of lo then 2,3 of hi: (lo >> 16) | (hi & 0xFFFF0000).
+_PERM_SEL_BF16_HI_PAIR = 0x07060302
 
-def _fp4x4_e2m1_to_f32x4(nib_i32):
-    """4 E2M1 nibbles (low nibble of each byte) -> 4 unscaled f32.
 
-    One ``v_perm_b32`` gathers E4M3FNUZ fp8 codes, then ``cvt_pk_f32_fp8``.
-    Sign is forced off when mag==0 so E2M1 -0.0 does not become FNUZ NaN (0x80).
+def _fp4x4_e2m1_to_fp8x4(nib_i32):
+    """4 E2M1 nibbles (low nibble of each byte) -> 4 E4M3FNUZ fp8 bytes in one i32.
+
+    One ``v_perm_b32`` gathers the negative codes; the sign is then cleared for
+    positive nibbles by an AND with ``0x7F | (sign << 7)`` per byte.
     """
     mag = nib_i32 & fx.Int32(0x07070707)
-    magbyte = fx.Int32(
+    neg = fx.Int32(
         rocdl.perm_b32(
-            _raw(fx.Int32(_FP4_E2M1_FP8_LUT_HI)),
-            _raw(fx.Int32(_FP4_E2M1_FP8_LUT_LO)),
+            _raw(fx.Int32(_FP4_E2M1_FP8_NEG_LUT_HI)),
+            _raw(fx.Int32(_FP4_E2M1_FP8_NEG_LUT_LO)),
             _raw(mag),
         )
     )
-    nz = ((mag + fx.Int32(0x7F7F7F7F)).shrui(fx.Int32(7))) & fx.Int32(0x01010101)
-    signbit = (nib_i32 & fx.Int32(0x08080808)) << fx.Int32(4)
-    signmask = nz << fx.Int32(7)
-    fp8_i32 = magbyte | (signbit & signmask)
+    # Nibbles are < 16, so the shift never carries into the next byte.
+    return neg & ((nib_i32 << fx.Int32(4)) | fx.Int32(0x7F7F7F7F))
+
+
+def _fp8x4_to_f32x2_pair(fp8_i32):
+    """4 E4M3FNUZ fp8 -> (f32x2 of bytes 0,1, f32x2 of bytes 2,3) via cvt_pk_f32_fp8."""
     lo = fx.Vector(rocdl.cvt_pk_f32_fp8(T.f32x2, _raw(fp8_i32), False))
     hi = fx.Vector(rocdl.cvt_pk_f32_fp8(T.f32x2, _raw(fp8_i32), True))
-    return (
-        fx.Float32(lo[0]),
-        fx.Float32(lo[1]),
-        fx.Float32(hi[0]),
-        fx.Float32(hi[1]),
-    )
+    return lo, hi
 
 
 def _fp4_nibble_to_bf16x8(raw_i32, scale_f32):
@@ -424,26 +519,27 @@ def _fp4_nibble_to_bf16x8(raw_i32, scale_f32):
 
     gfx942 substitute for ``v_cvt_scalef32_pk_bf16_fp4``. Nibble i is bits
     ``[4*i : 4*i+4)``, matching gfx950 cvt sel order (sel 0 = byte0 = K0,K1).
-    E8M0 is a power of two; scale is applied on f32, then packed with the same
-    lshr-16 used by gfx942 int4.
+    E8M0 is a power of two; scale is applied on the f32x2 pairs (``v_pk_mul_f32``),
+    then each bf16 pair is packed with one ``v_perm_b32``.
     """
     packed = fx.Int32(raw_i32)
     even = packed & 0x0F0F0F0F  # K0,K2,K4,K6
     odd = packed.shrui(fx.Int32(4)) & 0x0F0F0F0F  # K1,K3,K5,K7
-    fe = _fp4x4_e2m1_to_f32x4(even)
-    fo = _fp4x4_e2m1_to_f32x4(odd)
     scale = fx.Float32(scale_f32)
+    e_lo, e_hi = _fp8x4_to_f32x2_pair(_fp4x4_e2m1_to_fp8x4(even))
+    o_lo, o_hi = _fp8x4_to_f32x2_pair(_fp4x4_e2m1_to_fp8x4(odd))
+    e_lo, e_hi, o_lo, o_hi = (v * scale for v in (e_lo, e_hi, o_lo, o_hi))
     f32s = []
-    for i in range_constexpr(4):
-        f32s.append(fe[i] * scale)
-        f32s.append(fo[i] * scale)
-    c16 = fx.Int32(16)
-    hi16 = fx.Int32(0xFFFF0000)
+    for ev, od in ((e_lo, o_lo), (e_hi, o_hi)):
+        for j in range_constexpr(2):
+            f32s.append(fx.Float32(ev[j]))
+            f32s.append(fx.Float32(od[j]))
+    sel = fx.Int32(_PERM_SEL_BF16_HI_PAIR)
     i32s = []
     for i in range_constexpr(4):
         b0 = f32s[2 * i].bitcast(fx.Int32)
         b1 = f32s[2 * i + 1].bitcast(fx.Int32)
-        i32s.append(b0.shrui(c16) | (b1 & hi16))
+        i32s.append(fx.Int32(rocdl.perm_b32(_raw(b1), _raw(b0), _raw(sel))))
     v4i32 = fx.Vector.from_elements([_raw(x) for x in i32s], fx.Int32)
     return v4i32.bitcast(fx.BFloat16)
 
@@ -476,6 +572,10 @@ def make_b_loader(
       ``"int4"`` OLD-kernel packed int4 W + (E, G//2, N, 2) bf16 groupwise scale
       ``"bf16"`` raw bf16 W (no scale, no upconvert; ``load_scale`` yields all-None and
                  ``upconvert`` returns the loaded fragment unchanged)
+      ``"fp8"``  MXFP8: fp8 e4m3 W in the ``shuffle_weight`` (16, 16) layout + the
+                 mxfp4 e8m0 per-1x32 scale layout (``shuffle_scale``); gfx950 only.
+                 ``upconvert`` scales the codes to bf16 exactly (e4m3 x 2^k fits bf16),
+                 so the MMA operand equals the bf16 upcast of the weight.
 
     ``expert_off``/``inter``-style N arithmetic stays with the caller: it hands ``col``
     the 16-wide N block base and gets back everything the loaders need.
@@ -490,7 +590,16 @@ def make_b_loader(
     """
     _is_int4 = w_dtype == "int4"
     _is_bf16 = w_dtype == "bf16"
+    _is_fp8 = w_dtype == "fp8"
+    _is_fp4 = w_dtype == "fp4"
     _is_gfx942 = str(rocm_arch).startswith("gfx942")
+    assert not (_is_fp8 and _is_gfx942), "fp8 (MXFP8) W needs gfx950 cvt_scalef32"
+    assert not _is_fp8 or TILE_K % 128 == 0, "fp8 W needs TILE_K % 128 == 0"
+    # 4-bit W bytes: one 32-bit buffer over them mis-addresses experts past 4 GiB.
+    _w_bytes = NE * N_OUT * (K // 2)
+    assert not (_is_int4 and _w_bytes > 0xFFFFFFFF), "int4 W past 4 GiB: not re-based"
+    # W tensors whose per-expert base is folded into the buffer resource address.
+    _w_per_expert_base = _is_bf16 or _is_fp8 or (_is_fp4 and _w_bytes > 0xFFFFFFFF)
     # Emitted before the layouts/resources below: this is where the stages used to
     # compute it, and the ISA is sensitive to the order operands are materialized in.
     expert_off = e * fx.Int32(N_OUT)
@@ -533,6 +642,16 @@ def make_b_loader(
         (N_OUT // 16, bfl_k0, 4, 16, 8),
         (bfl_stride_n0, bfl_stride_k0, bfl_stride_klane, 8, 1),
     )
+    # W (fp8 e4m3) preshuffle layout (N-major == shuffle_weight (16,16) on 1-byte
+    # elements), byte units: shape (N_OUT/16, K/32, 2, 16, 16). A 32-K group of a
+    # 16-row block is [K half][row][16 codes], so a lane's 32 codes of the group are
+    # two dwordx4 loads 256 B apart, and every load instruction of a wave reads four
+    # contiguous 256 B runs (whole cache lines), as the bf16 layout does.
+    if const_expr(_is_fp8):
+        f8l_k0 = K // 32
+        layout_b_fp8 = fx.make_layout(
+            (N_OUT // 16, f8l_k0, 2, 16, 16), (f8l_k0 * 512, 512, 256, 16, 1)
+        )
     # B-scale preshuffle layout (make_preshuffle_scale_layout, e8m0 u8, per-1x32):
     #   K padded to 256 mult. shape (N_OUT/32, c_k1, 4, 16), strides below.
     scale_k_padded = ((K + 255) // 256) * 256
@@ -546,16 +665,15 @@ def make_b_loader(
     # ---- buffer resources -----------------------------------------------------
     # bf16 W [E, N_OUT, K] whole-tensor extent overflows the 32-bit num_records/i32
     # byte-offset at large E (E896: 6.6GB): fold the per-expert base into the i64
-    # resource addr and index within the expert. mxfp4/int4 keep the whole-tensor path.
-    if const_expr(_is_bf16):
-        _w_per_expert_bytes = N_OUT * (K * 2)
-        w_base_i64 = fx.Int64(arg_bq) + fx.Int64(e) * fx.Int64(_w_per_expert_bytes)
-        w_tiles = _global_i32_buffer_tiles(
-            w_base_i64, min(_w_per_expert_bytes, 0xFFFFFFFF), 4
+    # resource addr and index within the expert (fp8 W too; mxfp4 past 4 GiB, e.g.
+    # E896 at TP1: 9.9GB). int4 and smaller mxfp4 keep the whole-tensor path.
+    if const_expr(_w_per_expert_base):
+        _w_per_expert_bytes = N_OUT * (
+            K_HALF if _is_fp4 else K * (2 if _is_bf16 else 1)
         )
+        w_tiles = _expert_i32_buffer_tiles(arg_bq, e, _w_per_expert_bytes, 4)
     else:
-        _w_bytes = NE * N_OUT * K_HALF
-        w_tiles = _global_i32_buffer_tiles(arg_bq, min(_w_bytes, 0xFFFFFFFF), 4)
+        w_tiles = _global_i32_buffer_tiles(arg_bq, _w_bytes, 4)
     # W dwordx4 load via BufferCopy128b atom (cache modifier in the aux field).
     w_copy_atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(b_cache_mod), fx.Int32)
     w_reg_lay = fx.make_layout(4, 1)
@@ -564,7 +682,7 @@ def make_b_loader(
         # port MFMA-K32 block is two such slots 128 B apart (see load_b_raw_int4).
         w_copy_atom64 = fx.make_copy_atom(fx.rocdl.BufferCopy64b(b_cache_mod), fx.Int32)
         w_reg_lay2 = fx.make_layout(2, 1)
-        w_tiles8 = _global_i32_buffer_tiles(arg_bq, min(_w_bytes, 0xFFFFFFFF), 2)
+        w_tiles8 = _global_i32_buffer_tiles(arg_bq, _w_bytes, 2)
     if _is_int4:
         # int4 groupwise scale buffer (E, G//2, N_OUT, 2) bf16 -> G//2 dwords per N.
         _sw_bytes = NE * N_OUT * _g_half * 4
@@ -618,8 +736,8 @@ def make_b_loader(
     def col(*n_terms):
         """Address one 16-wide N block; this lane owns row ``sum(n_terms) + lane``."""
         col_g = _sum(n_terms[0], n_terms[1:]) + lane_mod_16
-        # bf16 W folds the expert into the resource base (above); mxfp4/int4 index it.
-        _row_expert_off = fx.Int32(0) if const_expr(_is_bf16) else expert_off
+        # A per-expert W resource (above) already starts at the expert; else index it.
+        _row_expert_off = fx.Int32(0) if const_expr(_w_per_expert_base) else expert_off
         row = _row_expert_off + col_g
         n_blk = row // fx.Int32(16)
         n_intra = row % fx.Int32(16)
@@ -629,7 +747,7 @@ def make_b_loader(
     def col_pair(*n_terms, shift):
         """Address a gate|up pair: one block, and the one ``shift`` further along N."""
         col_g = _sum(n_terms[0], n_terms[1:]) + lane_mod_16
-        _row_expert_off = fx.Int32(0) if const_expr(_is_bf16) else expert_off
+        _row_expert_off = fx.Int32(0) if const_expr(_w_per_expert_base) else expert_off
         row_g = _row_expert_off + col_g
         row_u = row_g + shift
         blk_g, intra_g = row_g // fx.Int32(16), row_g % fx.Int32(16)
@@ -728,6 +846,35 @@ def make_b_loader(
             raw.append(fx.Vector(fx.memref_load_vec(r)).bitcast(fx.BFloat16))  # v8bf16
         return raw
 
+    def load_b_raw_fp8(base_k, n_blk, n_intra):
+        # fp8 W: raw[k0][2*j + {0, 1}] = the 8 codes (2 i32, K order) of K micro-step
+        # k0*4 + j. This lane's 32 codes of 128-K block k0 sit in 32-K group
+        # base_k//32 + k0*4 + lane_div_16 (the bf16 K map), K halves h = 0, 1.
+        raw = []
+        for k0i in range_constexpr(_k0_count):
+            kb32 = (base_k + fx.Int32(k0i * 128)) // fx.Int32(32) + lane_div_16
+            codes = []
+            for h in range_constexpr(2):
+                idx = fx.Int32(
+                    crd2idx(
+                        [
+                            fx.Int64(n_blk),
+                            fx.Int64(kb32),
+                            fx.Int64(h),
+                            fx.Int64(n_intra),
+                            fx.Int64(0),
+                        ],
+                        layout_b_fp8,
+                    )
+                )
+                # idx is a byte offset; dwordx4 tile index = idx/16.
+                r = fx.make_rmem_tensor(w_reg_lay, fx.Int32)
+                fx.copy(w_copy_atom, fx.slice(w_tiles, (None, idx // 16)), r)
+                v4 = fx.Vector(fx.memref_load_vec(r))
+                codes.extend(v4[j] for j in range(4))
+            raw.append(codes)
+        return raw
+
     def load_b_scale(base_k, mni, n_pack):
         # aiter _get_scale_f32: adj_ku = base_k//32 + (ku//4)*4 + lane_div_16. Per-lane
         # scalar e8m0 load on buffer_ops (no layout form, dict-cached across ku).
@@ -777,6 +924,20 @@ def make_b_loader(
         if const_expr(_is_bf16):
             # raw[ku] is already the v8bf16 MMA operand (no scale, no upconvert).
             return raw[ku]
+        if const_expr(_is_fp8):
+            # 8 e4m3 codes (2 i32, low byte = lowest K) -> 4 scaled pk converts (low /
+            # high code pair of each i32) -> v8bf16. Raw rocdl: FlyDSL has no typed
+            # scaled fp8 -> bf16 convert. A power-of-two scale makes it exact.
+            j = ku % 4
+            s_raw = _raw(scale_f32)
+            i32s = []
+            for w in range_constexpr(2):
+                src = _raw(raw[ku // 4][2 * j + w])
+                for hi in (False, True):
+                    p = rocdl.cvt_scalef32_pk_bf16_fp8(vec2_bf16, src, s_raw, hi)
+                    i32s.append(fx.Vector(p).bitcast(fx.Int32)[0])
+            v4i32 = fx.Vector.from_elements([_raw(x) for x in i32s], fx.Int32)
+            return v4i32.bitcast(fx.BFloat16)  # v8bf16
         i32_val = _raw(raw[ku // 4][ku % 4])
         if const_expr(_is_int4):
             return _int4_nibble_to_bf16x8(
@@ -797,6 +958,8 @@ def make_b_loader(
     # ---- dtype-selected surface: the stages only ever see these ----------------
     if const_expr(_is_bf16):
         _load_raw = load_b_raw_bf16
+    elif const_expr(_is_fp8):
+        _load_raw = load_b_raw_fp8
     elif const_expr(_is_int4):
         _load_raw = load_b_raw_int4
     else:
@@ -813,10 +976,52 @@ def make_b_loader(
             return load_b_scale_int4(base_k, col.sc_n)
         return load_b_scale(base_k, col.sc_blk, col.sc_pack)
 
+    def load_b_scale_raw(base_k, mni):
+        # load_b_scale's dword gathers only (one per 128-K block), no decode.
+        raws = {}
+        for ku in range_constexpr(k_unroll):
+            _k0_blk = ku // 4
+            if _k0_blk not in raws:
+                adj_ku = base_k // fx.Int32(32) + fx.Int32(_k0_blk * 4) + lane_div_16
+                s_ku = adj_ku // fx.Int32(8)
+                idx = (
+                    mni * fx.Int32(sc_stride_n0)
+                    + s_ku * fx.Int32(sc_stride_k0)
+                    + lane_div_16 * fx.Int32(sc_stride_klane)
+                    + lane_mod_16
+                )
+                raws[_k0_blk] = _buffer_i32_scalar_read(sw_tiles, idx, sw_read_atom)
+        return raws
+
+    def convert_b_scale(base_k, n_pack, raws):
+        # load_b_scale's decode of the gathered dwords, same arithmetic per ku.
+        scales = []
+        for ku in range_constexpr(k_unroll):
+            _k0_blk = ku // 4
+            adj_ku = base_k // fx.Int32(32) + fx.Int32(_k0_blk * 4) + lane_div_16
+            k_pack_sub = (adj_ku // fx.Int32(4)) % fx.Int32(2)
+            packed = raws[_k0_blk]
+            byte_even = k_pack_sub * fx.Int32(2)
+            byte_odd = byte_even + fx.Int32(1)
+            se = _e8m0_byte_to_f32(packed, byte_even)
+            so = _e8m0_byte_to_f32(packed, byte_odd)
+            scales.append((n_pack == fx.Int32(0)).select(se, so))
+        return scales
+
+    def load_scale_raw(base_k, col):
+        assert not _is_int4 and not _is_bf16, "deferred scales are mxfp4-only"
+        return load_b_scale_raw(base_k, col.sc_blk)
+
+    def convert_scale(base_k, col, raws):
+        return convert_b_scale(base_k, col.sc_pack, raws)
+
     return _BLoader(
         col=col,
         col_pair=col_pair,
         load_raw=load_raw,
         load_scale=load_scale,
         upconvert=upconvert_b,
+        load_scale_raw=load_scale_raw,
+        convert_scale=convert_scale,
+        w_per_expert_base=_w_per_expert_base,
     )

@@ -14,7 +14,7 @@ MHA_PATH = Path(__file__).resolve().parents[1] / "aiter" / "ops" / "mha.py"
 
 def _top_level_node(name, node_type):
     tree = ast.parse(MHA_PATH.read_text(encoding="utf-8"), filename=str(MHA_PATH))
-    return next(
+    node = next(
         node
         for node in tree.body
         if isinstance(node, node_type)
@@ -27,6 +27,12 @@ def _top_level_node(name, node_type):
             )
         )
     )
+    # The tests compile the bare function into their own namespace; its
+    # decorators (a plugin route, say) would be evaluated there and need names
+    # that namespace does not have, and they are not what these tests check.
+    if isinstance(node, ast.FunctionDef):
+        node.decorator_list = []
+    return node
 
 
 def _flydsl_available(find_spec):
@@ -70,8 +76,11 @@ def _dispatcher(name, *, available, flydsl=None, triton=None):
         "Generator": Any,
         "dtypes": SimpleNamespace(bf16="bf16", fp8="fp8"),
         "get_gfx": lambda: "gfx1151",
+        "_FMHA_ARCH": "gfx1151",
         "is_gfx1250_asm_supported": lambda: False,
         "_IS_GFX1250_ASM_DEVICE": False,
+        "_reject_sink_autograd": lambda *_args: None,
+        "_supports_dense_flydsl": lambda q, v: False,
     }
     node = _top_level_node(name, ast.FunctionDef)
     exec(  # noqa: S102 - compiles one function parsed from this local module
@@ -120,6 +129,10 @@ def test_absent_flydsl_uses_triton_without_import(name):
     assert function(*_args(name, q, k, v)) is result
     assert all(module != "flydsl.fmha_kernels" for module, _level in imports)
     assert triton_calls
+    if name == "flash_attn_varlen_func":
+        q.dtype = k.dtype = v.dtype = "fp8"
+        with pytest.raises(RuntimeError, match="Triton varlen fallback"):
+            function(*_args(name, q, k, v), q_descale=1, k_descale=1, v_descale=1)
 
 
 @pytest.mark.parametrize("name", ["flash_attn_func", "flash_attn_varlen_func"])

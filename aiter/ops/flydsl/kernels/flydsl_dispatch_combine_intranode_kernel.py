@@ -10,6 +10,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 from flydsl.expr import T, const_expr, range_constexpr
+from flydsl.expr import math as fmath
 from flydsl.expr.rocdl import (
     ballot,
     cvt_pk_f32_fp8,
@@ -89,6 +90,7 @@ def make_dispatch_kernel(
     scale_n_i32 = (scale_bytes + 3) // 4 if scale_bytes > 0 else 0
     enable_scales = scale_bytes > 0
     max_tokens_per_expert = npes * max_tok_per_rank
+    num_experts = npes * experts_per_rank
 
     @flyc.kernel(known_block_size=[warp_num_per_block * 64, 1, 1])
     def ep_dispatch_intranode(
@@ -151,13 +153,19 @@ def make_dispatch_kernel(
                 vec_width=1,
                 dtype=T.i32,
             )
-            dest_pe = dest_expert // experts_per_rank
+            # A negative or out-of-range expert id (padding / masked slot) is
+            # not dispatched and does not count as an earlier slot's rank (as
+            # mori): it takes the duplicate drop path below.
+            # Unsigned compare: 0 <= id < num_experts.
+            vld = fx.Uint32(dest_expert) < fx.Uint32(num_experts)
+            lane_vld = fx.Uint32(lane_expert) < fx.Uint32(num_experts)
+            dest_pe = vld.select(dest_expert // experts_per_rank, 0)
             lane_dest_pe = lane_expert // experts_per_rank
             # Drop lanes whose destPE duplicates an earlier k_slot (sentinel 64).
-            dup_per_lane = (lane_dest_pe == dest_pe).select(
-                (lane < k_slot).select(lane, 64), 64
-            )
-            dup_ballot = ballot(T.i64, dup_per_lane < 64)
+            dup_per_lane = (
+                lane_vld & (lane_dest_pe == dest_pe) & (lane < k_slot)
+            ).select(lane, 64)
+            dup_ballot = vld.select(ballot(T.i64, dup_per_lane < 64), fx.Int64(1))
             is_dup = dup_ballot != 0
 
             dest_tok_lane0 = fx.Int32(0)
@@ -409,7 +417,6 @@ def make_dispatch_kernel(
 
 def make_combine_kernel(
     *,
-    rank: int,
     npes: int,
     experts_per_token: int,
     hidden_dim: int,
@@ -426,6 +433,8 @@ def make_combine_kernel(
     blockwise_fp8_transport: bool = False,
     max_recv: int | None = None,
     mask_topk_ids: bool = False,
+    post_norm: bool = False,
+    post_norm_zero_centered: bool = False,
 ):
     """Build the intranode combine ``@flyc.kernel``.
 
@@ -440,7 +449,20 @@ def make_combine_kernel(
     since upstream 16B writes drop under fabric contention. ``max_recv`` is the
     receive-side slot count for sentinel/Stage-3 addressing (defaults to
     ``npes * max_tok_per_rank``; tighter when max_total_recv_tokens set).
+
+    ``post_norm`` (fused-upstream Stage 3 only) RMS-normalizes each unweighted
+    route partial ``y_k`` scaled by a per-channel gain before the weighted sum:
+    ``out = sum_k w_k * rms_norm(g * y_k)``, with ``w`` the owner's f32
+    ``[cur_tok, k]`` route weights at ``addr_route_wts``, ``g`` the bf16
+    ``[hidden_dim]`` weight at ``addr_norm_gain`` (``1 + weight`` with
+    ``post_norm_zero_centered``) and the epsilon ``norm_eps``.
     """
+    if post_norm and (not skip_stage1 or zero_copy):
+        raise ValueError("post_norm requires skip_stage1=True without zero_copy")
+    if post_norm and data_type != torch.bfloat16:
+        raise ValueError("post_norm requires external bf16")
+    if post_norm and fp8_direct_cast:
+        raise ValueError("post_norm excludes fp8_direct_cast")
     # Contract (op-layer _check_config): fp8_direct_cast => data_type==bf16 and
     # not enable_std_moe. skip_stage1 and zero_copy are independent switches.
     if blockwise_fp8_transport and (not skip_stage1 or data_type != torch.bfloat16):
@@ -468,6 +490,8 @@ def make_combine_kernel(
     else:
         n_i32 = (hidden_dim * hidden_elem_size) // 4
         nbytes = hidden_dim * hidden_elem_size
+    if post_norm and n_i32 % 64:
+        raise ValueError(f"post_norm needs a multiple of 64 words; got {n_i32}")
 
     # Stage 1/3 strides diverge only under ``fp8_direct_cast``: external
     # bf16 reads/writes vs fp8 staging. Other modes keep transport == external.
@@ -643,6 +667,11 @@ def make_combine_kernel(
         addr_inp_disp_tok_map: fx.Int64,  # dispTokToEpSlotMap (i64[max_recv * top_k])
         addr_inp_disp_wts: fx.Int64,  # dispatch output weights (f32[max_recv * top_k])
         cur_rank_num_token: fx.Int32,  # local token count m_local; Stage-3 loop bound
+        i32_rank: fx.Int32,
+        # Last, so the other arguments keep their offsets in kernels without the norm.
+        addr_route_wts: fx.Int64,  # post_norm route weights (f32[cur_tok * k])
+        addr_norm_gain: fx.Int64,  # post_norm weight (bf16[hidden_dim])
+        norm_eps: fx.Float32,  # post_norm epsilon
     ):
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
@@ -722,7 +751,7 @@ def make_combine_kernel(
                         dest_lid = dest_tok_enc % max_tok_per_rank
                     wt_pe_base = fx.memref_load(_lds_p2p_wt_bases, dest_pe)
                     wt_dest_off = (
-                        fx.Int64(rank * max_tok_per_rank + dest_lid) * weight_bytes
+                        fx.Int64(i32_rank * max_tok_per_rank + dest_lid) * weight_bytes
                     )
                     wt_dest_addr = wt_pe_base + wt_dest_off
                     wt_src_addr = addr_inp_wts + fx.Int64(recv_tok_id) * weight_bytes
@@ -757,7 +786,7 @@ def make_combine_kernel(
                 else:
                     peer_base = fx.memref_load(_lds_p2p_bases, dest_pe)
                     dest_byte_off = (
-                        fx.Int64(rank * max_tok_per_rank + dest_lid) * nbytes
+                        fx.Int64(i32_rank * max_tok_per_rank + dest_lid) * nbytes
                     )
                     dest_tok_addr = peer_base + dest_byte_off
                 rsrc_dst = create_buffer_resource_from_addr(dest_tok_addr)
@@ -809,7 +838,8 @@ def make_combine_kernel(
                     else:
                         wt_pe_base = fx.memref_load(_lds_p2p_wt_bases, dest_pe)
                         wt_dest_off = (
-                            fx.Int64(rank * max_tok_per_rank + dest_lid) * weight_bytes
+                            fx.Int64(i32_rank * max_tok_per_rank + dest_lid)
+                            * weight_bytes
                         )
                         wt_dest_addr = wt_pe_base + wt_dest_off
                     wt_src_addr = addr_inp_wts + fx.Int64(recv_tok_id) * weight_bytes
@@ -835,7 +865,7 @@ def make_combine_kernel(
                     dest_pe = dest_tok_enc // max_tok_per_rank
                     dest_lid = dest_tok_enc % max_tok_per_rank
                 peer_base = fx.memref_load(_lds_p2p_bases, dest_pe)
-                dest_off = fx.Int64(rank * max_tok_per_rank + dest_lid) * nbytes
+                dest_off = fx.Int64(i32_rank * max_tok_per_rank + dest_lid) * nbytes
                 dest_tok_addr = peer_base + dest_off
                 src_tok_addr = (
                     addr_inp_tok + fx.Int64(recv_tok_id) * inp_nbytes
@@ -874,7 +904,7 @@ def make_combine_kernel(
                 if const_expr(enable_weights):
                     wt_pe_base = fx.memref_load(_lds_p2p_wt_bases, dest_pe)
                     wt_dest_off = (
-                        fx.Int64(rank * max_tok_per_rank + dest_lid) * weight_bytes
+                        fx.Int64(i32_rank * max_tok_per_rank + dest_lid) * weight_bytes
                     )
                     wt_dest_addr = wt_pe_base + wt_dest_off
                     wt_src_addr = addr_inp_wts + fx.Int64(recv_tok_id) * weight_bytes
@@ -900,7 +930,7 @@ def make_combine_kernel(
             buffer_store(fx.Int32(0), _r_comb_bar, 0)
             xdb_remote_addr = (
                 buffer_load(_r_p2p_xdb, grid_thread_id, vec_width=1, dtype=T.i64)
-                + fx.Int64(rank) * 8
+                + fx.Int64(i32_rank) * 8
             )
             store_i64_global_system(xdb_remote_addr, xdb_cur_flag)
 
@@ -927,6 +957,10 @@ def make_combine_kernel(
         # Clamp denom to 1 when cur_rank_num_token == 0 (loop won't execute anyway).
         safe_token_count = (cur_rank_num_token == 0).select(1, cur_rank_num_token)
         warps_per_tok = (global_warp_num + safe_token_count - 1) // safe_token_count
+        if const_expr(post_norm):
+            # The route norms need whole rows; one warp per token reads them
+            # once for the norms and once to accumulate.
+            warps_per_tok = fx.Int32(1)
         if const_expr(blockwise_fp8_transport):
             # Align warp partitions to the 32-value blockwise FP8 scale.
             scale_blocks = n_elems // 8
@@ -937,6 +971,89 @@ def make_combine_kernel(
         else:
             hdim_per_warp = (n_elems + warps_per_tok - 1) // warps_per_tok
         s3_total_work = cur_rank_num_token * warps_per_tok
+
+        elems_per_i32 = 4 if blockwise_fp8_transport else 2
+        if const_expr(post_norm):
+            rsrc_gain = create_buffer_resource_from_addr(addr_norm_gain)
+            rsrc_route_wts = create_buffer_resource_from_addr(addr_route_wts)
+
+        def _gain(ec):
+            # The elems_per_i32 bf16 weights of word ec, two an i32.
+            if const_expr(elems_per_i32 == 2):
+                words = Vec.from_elements(
+                    [buffer_load(rsrc_gain, ec, vec_width=1, dtype=T.i32)], fx.Int32
+                )
+            else:
+                words = Vec(buffer_load(rsrc_gain, ec * 2, vec_width=2, dtype=T.i32))
+            g = words.bitcast(fx.BFloat16).to(fx.Float32)
+            if const_expr(post_norm_zero_centered):
+                g = g + fx.full(elems_per_i32, 1.0, fx.Float32)
+            return g
+
+        def _route_coefs(tok_id, expert_rsrcs, expert_scale_rsrcs, expert_vlds):
+            """w_k * rsqrt(mean((g * y_k)^2) + eps) for each route slot k (0 for
+            a masked slot, whatever its weight)."""
+            sumsq = [_zero_accum() for _ in range(experts_per_token)]
+            for j in range_constexpr(n_elems // 64):
+                ec = lane + j * 64
+                g = _gain(ec)
+                # Cached reads: the accumulate pass rereads these rows from L2.
+                words = []
+                scale_raws = []
+                for k_slot in range_constexpr(experts_per_token):
+                    words.append(
+                        _maybe_load(
+                            expert_rsrcs[k_slot],
+                            ec,
+                            expert_vlds[k_slot],
+                            vec_width=1,
+                            dtype=T.i32,
+                        )
+                    )
+                    if const_expr(blockwise_fp8_transport):
+                        sc_i32 = fx.Int32(0)
+                        if (lane & 7) == 0:
+                            sc_raw = _maybe_load(
+                                expert_scale_rsrcs[k_slot],
+                                ec // 8,
+                                expert_vlds[k_slot],
+                                vec_width=1,
+                                dtype=T.i8,
+                            )
+                            sc_i32 = fx.Uint8(sc_raw).to(fx.Uint32).bitcast(fx.Int32)
+                        scale_raws.append(sc_i32)
+                for k_slot in range_constexpr(experts_per_token):
+                    v = _to_accum(words[k_slot])
+                    if const_expr(blockwise_fp8_transport):
+                        sc_i32 = fx.Int32(
+                            ds_bpermute(
+                                T.i32,
+                                (lane & fx.Int32(~7)) * fx.Int32(4),
+                                scale_raws[k_slot],
+                            )
+                        )
+                        v = v * (sc_i32 << 23).bitcast(fx.Float32)
+                    z = v * g
+                    sumsq[k_slot] = sumsq[k_slot] + z * z
+            coefs = []
+            for k_slot in range_constexpr(experts_per_token):
+                s = sumsq[k_slot][0]
+                for e in range_constexpr(1, elems_per_i32):
+                    s = s + sumsq[k_slot][e]
+                for sh in range_constexpr(6):
+                    s = s + s.shuffle_xor(32 >> sh, 64)
+                w = buffer_load(
+                    rsrc_route_wts,
+                    tok_id * experts_per_token + k_slot,
+                    vec_width=1,
+                    dtype=T.f32,
+                )
+                coef = fx.Float32(w) * fmath.rsqrt(
+                    s * fx.Float32(1.0 / (n_elems * elems_per_i32)) + norm_eps
+                )
+                # A masked slot's weight may be NaN / Inf: 0 * NaN would poison the token.
+                coefs.append(expert_vlds[k_slot].select(coef, fx.Float32(0.0)))
+            return coefs
 
         for s3_work_idx in range(global_warp_id, s3_total_work, global_warp_num):
             tok_id = s3_work_idx // warps_per_tok
@@ -987,7 +1104,7 @@ def make_combine_kernel(
                     else:
                         dest_pe_k = enc_k // max_recv
                     vld_k = dest_pe_k < npes  # sentinel = npes
-                    safe_pe = vld_k.select(dest_pe_k, rank)
+                    safe_pe = vld_k.select(dest_pe_k, i32_rank)
                     if const_expr(zero_copy):
                         dtok_global = enc_k % max_recv
                         safe_dtok = vld_k.select(dtok_global, 0)
@@ -1007,6 +1124,12 @@ def make_combine_kernel(
                     )
                     expert_vlds.append(vld_k)
 
+            coefs = None
+            if const_expr(post_norm):
+                coefs = _route_coefs(
+                    tok_id, expert_rsrcs, expert_scale_rsrcs, expert_vlds
+                )
+
             # Bind the per-iteration resources as defaults so each definition
             # captures its own iteration's values (also silences B023).
             def _accum_step(
@@ -1016,6 +1139,7 @@ def make_combine_kernel(
                 expert_scale_rsrcs=expert_scale_rsrcs,
                 expert_vlds=expert_vlds,
                 tok_id=tok_id,
+                coefs=coefs,
             ):
                 vals = [[] for _ in range(U)]
                 scales = [[] for _ in range(U)]
@@ -1070,7 +1194,15 @@ def make_combine_kernel(
                     out_step = 256
 
                 for u in range_constexpr(U):
-                    if const_expr(blockwise_fp8_transport):
+                    if const_expr(post_norm):
+                        fp32_acc = _zero_accum()
+                        for k_slot in range_constexpr(experts_per_token):
+                            v = _to_accum(vals[u][k_slot])
+                            if const_expr(blockwise_fp8_transport):
+                                v = v * scales[u][k_slot]
+                            fp32_acc = fp32_acc + v * coefs[k_slot]
+                        acc = _from_accum(fp32_acc * _gain(ec_abs + u * 64))
+                    elif const_expr(blockwise_fp8_transport):
                         fp32_acc = _zero_accum()
                         for k_slot in range_constexpr(experts_per_token):
                             fp32_acc = (
@@ -1135,7 +1267,7 @@ def make_combine_kernel(
                         else:
                             wt_pe = wt_enc // max_recv
                         wt_vld = wt_pe < npes
-                        wt_safe_pe = wt_vld.select(wt_pe, rank)
+                        wt_safe_pe = wt_vld.select(wt_pe, i32_rank)
                         if const_expr(zero_copy):
                             wt_dtok = wt_enc % max_recv
                             wt_safe_dtok = wt_vld.select(wt_dtok, 0)
@@ -1267,7 +1399,6 @@ def make_dispatch_jit(
 
 def make_combine_jit(
     *,
-    rank,
     npes,
     experts_per_token,
     hidden_dim,
@@ -1283,6 +1414,8 @@ def make_combine_jit(
     blockwise_fp8_transport: bool = False,
     max_recv=None,
     mask_topk_ids: bool = False,
+    post_norm: bool = False,
+    post_norm_zero_centered: bool = False,
 ):
     """Build the JIT launcher for ``make_combine_kernel``. ``data_type`` is the
     external dtype (symmetric I/O); ``fp8_direct_cast`` enables bf16-external /
@@ -1291,7 +1424,6 @@ def make_combine_jit(
     _transport_dtype = torch.float8_e4m3fn if fp8_direct_cast else data_type
     hidden_elem_size = torch.tensor([], dtype=_transport_dtype).element_size()
     kernel = make_combine_kernel(
-        rank=rank,
         npes=npes,
         experts_per_token=experts_per_token,
         hidden_dim=hidden_dim,
@@ -1308,6 +1440,8 @@ def make_combine_jit(
         blockwise_fp8_transport=blockwise_fp8_transport,
         max_recv=max_recv,
         mask_topk_ids=mask_topk_ids,
+        post_norm=post_norm,
+        post_norm_zero_centered=post_norm_zero_centered,
     )
 
     @flyc.jit
@@ -1331,6 +1465,10 @@ def make_combine_jit(
         addr_inp_disp_tok_map: fx.Int64,
         addr_inp_disp_wts: fx.Int64,
         cur_rank_num_token: fx.Int32,
+        i32_rank: fx.Int32,
+        addr_route_wts: fx.Int64,
+        addr_norm_gain: fx.Int64,
+        norm_eps: fx.Float32,
         stream: Stream = Stream(None),  # noqa: B008
     ):
         kernel(
@@ -1353,6 +1491,10 @@ def make_combine_jit(
             addr_inp_disp_tok_map,
             addr_inp_disp_wts,
             cur_rank_num_token,
+            i32_rank,
+            addr_route_wts,
+            addr_norm_gain,
+            norm_eps,
         ).launch(
             grid=(block_num, 1, 1),
             block=(warp_num_per_block * 64, 1, 1),
