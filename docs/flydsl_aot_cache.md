@@ -1057,11 +1057,29 @@ FlyDSL kernels those rows reach launch through these caches:
 |---|---|---|
 | `grouped_gemm_a8w4_tdm_gfx1250` | `launch_gemm_a8w4_tdm`, the grouped GEMM (`grouped_gemm_mxfp4`) | `bind_aot` in the kernel file under key `()`; the launch already passes every constexpr in `specialization_key` |
 | `moe_fused_quant_preshuffle_route_ksplit` | `build_moe_fused_quant_preshuffle_route_ksplit_module`, the route-indexed quant and scale preshuffle | `aot_factory` on the builder |
+| `iod_pack_gfx1250` | `iod_locality.pack` and the gfx1250 MXFP4 MoE replay | `build_pack.lazy()`, device key in memory only. Addresses, E, column and K-block counts, and gate interleaving are runtime arguments. |
 | `moe_gather_reduce` | `build_moe_gather_reduce_module` | `aot_factory` on the builder |
 | `moe_token_multidest_quant`, `moe_token_multidest_compact_quant` | the multi-destination quant builders of `kernels/moe_fused_route_quant_scatter.py` | `aot_factory` on the builder |
 | `moe_topids_to_rows`, `_lds` | the routing builders of `kernels/moe_route_maps.py` | `aot_factory` on the builder |
 | `moe_contiguous_psum_remap`, `moe_route_psum_fused` | `kernels/moe_contiguous_psum.py` | `aot_factory` on the builder |
 | `moe_scatter_copy_preshuffle_scale`, `moe_apre_quant`, `moe_apre_scatter` | the scale-scatter and pre-shuffled quant builders | `aot_factory` on the builder |
+
+The gfx1250 MXFP4 MoE replay also builds the IOD weight packer. Its
+placeholder arguments are used only for compilation. To build just this
+entry in a configured gfx1250 build environment, run the following command
+with the same cache directory and compiler settings as the serving process.
+
+```bash
+COMPILE_ONLY=1 AITER_FLYDSL_AOT_CACHE=1 python -c '
+import torch
+from aiter.ops.flydsl.kernels.iod.pack import preload_iod_pack
+preload_iod_pack(torch.device("cuda"))'
+```
+
+The first pack in a new process loads the object. To move that load
+before weight preparation, call `preload_iod_pack` with the indexed
+device of the destination tensor outside graph capture. The disk entry
+is shared across devices with the same fingerprint.
 
 The other helper builders stay on the JIT path: no replay reaches them. They
 run only on the non-compact EP path (`moe_g2l_lut`, the g2l routing,
