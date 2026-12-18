@@ -2,15 +2,21 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """FlyDSL MoE xcd_swizzle regression on gfx950.
 
-Lives in ``tests/`` because CI runs ``python3 -m pytest -q tests`` on pull requests to
-main, while ``op_tests/flydsl_tests`` is not part of the sharded op-test plan.
 Its data generator and tolerance check are the a8w4 op test's.
 """
+
+import os
+import sys
 
 import pytest
 import torch
 
 from aiter.jit.utils.chip_info import get_gfx_runtime
+
+# Direct execution adds op_tests/ to sys.path; shared helpers need its parent,
+# ahead of any other op_tests on sys.path (an editable aiter install can add one).
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 from op_tests.flydsl_tests.test_flydsl_moe import (
     _check_close,
     _generate_a8w4_gui_data,
@@ -77,3 +83,7 @@ def test_flydsl_moe_xcd_swizzle_uneven_grid():
     torch.cuda.synchronize()
     _check_close(data["ref_stage1"], stage1_out, "xcd4_uneven_grid_stage1")
     _check_close(data["ref_stage2"], out, "xcd4_uneven_grid_stage2")
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
