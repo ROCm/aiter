@@ -2463,13 +2463,13 @@ def _tune_kimi_k3_ep8_large(
 ) -> MegaMoEConfig:
     """EP8 Kimi-K3 large-input kernel (112 experts a rank, top-16, 3584x3072, SiTUv2), A8W4 and A4W4, every
     capacity: _tune_ep8_h7168_large (the EP8 K2.6 / V4-Pro tune, with its expert_waves) with the two-column xcd_n
-    schedule (xcd_n2: K3's GEMM1 has 12 n-tiles). At MAX_MTPR_CLASS the GEMM2 skip_pad class bytes of the top-16
+    schedule (xcd_n2: K3's GEMM1 has 12 n-tiles). At 32768 the GEMM2 skip_pad class bytes of the top-16
     m-tiles do not fit the LDS next to the 3584-wide A scales: that capacity runs without skip_pad and the 128-row
     GEMM2 units that need it.
     """
     config = _tune_ep8_h7168_large(config, expert_waves)
     config = replace(config, gemm1_knobs=replace(config.gemm1_knobs, xcd_n2=True))
-    if mtpr < MAX_MTPR_CLASS:
+    if mtpr < LARGE_M_MTPRS[-1]:
         return config
     return replace(
         config,
@@ -2486,20 +2486,18 @@ def _default_fused_config(
     experts_per_rank: int,
     model_dim: int,
     inter_dim: int,
-    topk: int,
 ) -> MegaMoEConfig:
     """Config of a layout and route without a tune (_layout_fused_config), both quants, any layout within the
     kernels' limits.
 
-    Large-input: the EP8 DeepSeek-V4-Pro tune (_tune_v4_pro_large; Kimi-K3, MiniMax-M3.1 and EP4 / EP2 V4-Pro run it
-    too): one payload row a token and destination (dedup_rows) at every capacity, so the payload is npes x mtpr rows
+    Large-input: the EP8 DeepSeek-V4-Pro tune (_tune_v4_pro_large; MiniMax-M3.1 and EP4 / EP2 V4-Pro run it too):
+    one payload row a token and destination (dedup_rows) at every capacity, so the payload is npes x mtpr rows
     and fits the symmetric heap at 32768; no knob bound to a top-k or expert count (ret_merge, early_counts), and no
     skip_pad (its class bytes hold the m-blocks of few routes a rank). More than two 64-expert waves take 96 producer
     CTAs (the EP2 tunes'), so the consumers keep most of the grid. The kernel computes every shared_in row
     (_fused_config's _default_shared_fused).
     Small-input: the EP8 DeepSeek-V4.1-Flash tune on 8 ranks, the EP4 one on fewer (the draft MoE's choice, run on 8,
-    4, 2 and 1 ranks), 96 producer CTAs past two expert waves (the EP2 tune's), and tok_done only up to top-8 (its
-    lane-fed peer bases decode at most 8 slots).
+    4, 2 and 1 ranks), and 96 producer CTAs past two expert waves (the EP2 tune's).
     """
     expert_waves = (experts_per_rank + 63) // 64
     if mtpr > small_m_max_mtpr(world_size, experts_per_rank, model_dim, inter_dim):
@@ -2518,10 +2516,6 @@ def _default_fused_config(
             _tune_v41_flash_ep8_small if world_size == 8 else _tune_v41_flash_ep4_small
         )
         config = tune(config, min(bucket, SMALL_M_MAX_MTPR))
-        if topk > 8:
-            config = replace(
-                config, gemm1_knobs=replace(config.gemm1_knobs, tok_done=False)
-            )
     if expert_waves > 2:
         config = replace(config, gemm1=replace(config.gemm1, num_dispatch_cu=96))
     return config
@@ -2602,7 +2596,7 @@ def _layout_fused_config(
         large and quant == "a4w4" and fused_layout in A4W4_LARGE_M_TUNED_LAYOUTS
     ):
         return _default_fused_config(
-            bucket, mtpr, world_size, experts_per_rank, model_dim, inter_dim, topk
+            bucket, mtpr, world_size, experts_per_rank, model_dim, inter_dim
         )
     layout = fused_base_layout(world_size, experts_per_rank, model_dim, inter_dim)
     expert_waves = (experts_per_rank + 63) // 64

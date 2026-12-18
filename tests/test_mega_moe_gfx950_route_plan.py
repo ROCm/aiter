@@ -563,7 +563,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
     the config the capacity of 16384 launches there (its tunes measured at 8192 / 16384 carry over unchanged). At
     32768 every config sends a token row to a destination once (dedup_rows): a route-major payload would not fit
     the symmetric heap. EP8 Kimi-K3 (both quants) takes _tune_ep8_h7168_large with xcd_n2 (A4W4 also khalf_pipe);
-    at MAX_MTPR_CLASS it runs without GEMM2 skip_pad and the 128-row GEMM2 units (LargeMRuntime checks the runtime
+    at 32768 it runs without GEMM2 skip_pad and the 128-row GEMM2 units (LargeMRuntime checks the runtime
     knobs; the digests pin the rest).
     """
     shape = _ROUTED_LAYOUTS[layout]
@@ -725,7 +725,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
                 k1, k2 = config.gemm1_knobs, config.gemm2_knobs
                 assert k1.dedup_rows and k1.xcd_n and k1.xcd_n2
                 assert k1.khalf_pipe == (quant == "a4w4")
-                if mtpr == MAX_MTPR_CLASS:
+                if mtpr == LARGE_M_MTPRS[-1]:
                     assert not k2.skip_pad and not k2.unit128, bucket
                     config = replace(config, gemm2_knobs=reference.gemm2_knobs)
                 else:
@@ -830,7 +830,7 @@ def test_large_m_buffers_fit_32bit_offsets(layout, quant):
         )
         spec = dict(g2_spec)
         assert spec["comb_inp_nbytes"] < 1 << 31, (layout, mtpr)
-        if layout == "k3" and mtpr == MAX_MTPR_CLASS:
+        if layout == "k3" and mtpr == LARGE_M_MTPRS[-1]:
             # The closest to the ABI of any layout (derive_gemm2_unit_constants).
             assert spec["comb_inp_nbytes"] == 1_946_157_056
         assert world_size * mtpr <= 1 << 24, (layout, mtpr)
@@ -2129,10 +2129,10 @@ _A4W4_FUSED_DIGESTS = {
     "v41_flash_ep4": "aebc1fe88b47564327ea3e1d2178506121f2c86ede0a336ebf62d1f40df23867",
     "v41_flash_ep2": "5ff6e8072612a3581f794586e5f8b7b5e2c6b22cc4182c6558ee0b4fb7db1042",
     "r1_v3_ep8": "18125f3340b8904159fbc9b50168a3cc92ff1175e1339444e608e710b645f9dc",
-    "kimi_k3_ep8": "f4b2fa2386fdde8e86dfe760c38a6f11a88a6beacf9682bef97cfbae318ddf88",
+    "kimi_k3_ep8": "af86d264ad8dc04a31d7d697ec2545f1aaa84c83a4804fa378b1948be077eec2",
 }
 _A8W4_FUSED_DIGESTS = {
-    "kimi_k3_ep8": "4b90aa6488619c09acfff62548a3b428a69af96961627a48883fa56577b4da3a",
+    "kimi_k3_ep8": "a752d62a2ae2e467d252fccfd2449fb6e2a53731523c60cee7e038a4c89ebeca",
 }
 _ROUTED_FUSED_DIGESTS = {
     **{(layout, "a4w4"): d for layout, d in _A4W4_FUSED_DIGESTS.items()},
@@ -2285,7 +2285,7 @@ KIMI_K3 = dict(
 def test_kimi_k3_fused_layout():
     """EP8 Kimi-K3 takes the fused routes on its tune with A8W4 and A4W4 (SiTUv2 without a clamp): the large-input
     route at every capacity past the small-input ones, one payload row a token and destination (dedup_rows), and
-    GEMM2 without skip_pad at MAX_MTPR_CLASS only, where the class bytes of its top-16 m-tiles do not fit.
+    GEMM2 without skip_pad at 32768 only, where the class bytes of its top-16 m-tiles do not fit.
     """
     for quant in ("a8w4", "a4w4"):
         assert fused_layout_supported(**dict(KIMI_K3, quant=quant), act="situv2")
@@ -2304,7 +2304,7 @@ def test_kimi_k3_fused_layout():
                     bucket, mtpr, **shape, topk=16, quant=quant
                 )
                 assert config.gemm1_knobs.dedup_rows
-                assert config.gemm2_knobs.skip_pad == (mtpr < MAX_MTPR_CLASS)
+                assert config.gemm2_knobs.skip_pad == (mtpr < LARGE_M_MTPRS[-1])
 
 
 # Layouts without a tune (world_size, experts, topk, model_dim, inter_dim): one a world size, top-1 .. top-16, model
@@ -2367,8 +2367,8 @@ def _small_fits(world, experts, topk, model_dim, inter_dim, quant):
 @pytest.mark.parametrize("layout", _UNTUNED_LAYOUTS, ids=str)
 def test_untuned_layouts_take_the_fused_routes(layout, quant):
     """A layout without a tune takes the fused routes at every power-of-two capacity on the default configs (its calls:
-    test_every_call_takes_a_built_route); the small-input configs keep one launch protocol and tok_done up to top-8, the
-    large-input ones send a token row to a destination once (dedup_rows: npes x mtpr payload rows at every capacity),
+    test_every_call_takes_a_built_route); the small-input configs keep one launch protocol, the large-input ones send a
+    token row to a destination once (dedup_rows: npes x mtpr payload rows at every capacity),
     without skip_pad or the top-k / expert-bound knobs, with token rows within the 32-bit buffer offsets; a capacity past
     them is refused naming the dispatched token rows. A capacity below LARGE_M_MTPRS past the small-input capacities
     whose payload fits builds the large-input kernel at its first capacity.
@@ -2415,7 +2415,6 @@ def test_untuned_layouts_take_the_fused_routes(layout, quant):
             assert len(protocols) == 1, (mtpr, capacity)
             for config in configs:
                 gemm1 = config.gemm1
-                assert topk <= 8 or not config.gemm1_knobs.tok_done
                 assert gemm1.num_dispatch_cu % world == 0
                 assert 0 < gemm1.num_dispatch_cu < 256 * gemm1.grid_mult - 1
         if not large:
