@@ -46,6 +46,71 @@ def test_decode_preparation(mode, stats_enabled):
         assert bool((stats == -1).all())
 
 
+@pytest.mark.parametrize("mode", ("prefill", "decode", "verify"))
+@pytest.mark.parametrize("capture", (False, True), ids=("eager", "graph"))
+def test_prep_rotating_pool(mode, capture):
+    from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
+        RotatingBufferBench,
+    )
+
+    device = helpers._gpu()
+    source, rotating, fixed = helpers.make_prep_pool_generators(
+        mode, 8 if mode == "prefill" else 3, 64, 3, device
+    )
+    bencher = RotatingBufferBench.from_dict(
+        {"min_pool_len": 3, "max_pool_len": 3, "target_rot_pool_sz_mb": 1}
+    )
+    pool = bencher.build_pool([rotating], [["inputs"]], [fixed], [["fixed"]])
+    stores = pool[0]["fixed"]
+    assert len(pool) == 3
+    for entry in pool:
+        assert entry["fixed"] is stores
+        assert not set(entry["inputs"]) & set(stores)
+        assert all(name in stores for name in (*helpers.STATE_NAMES, "cos_sin_cache"))
+    slots = torch.cat([entry["inputs"]["state_slots"] for entry in pool])
+    live = slots[slots >= helpers.RING]
+    assert live.unique().numel() == live.numel()
+    assert not torch.equal(
+        pool[0]["inputs"]["positions"], pool[1]["inputs"]["positions"]
+    )
+    op = qsa_indexer_prefill_prep if mode == "prefill" else qsa_indexer_decode_prep
+
+    def call():
+        for entry in pool:
+            op(**entry["fixed"], **entry["inputs"])
+
+    graph = None
+    if capture:
+        call()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            call()
+    for replay in range(2):
+        for index, entry in enumerate(pool):
+            entry["inputs"]["qk"].mul_(0.75 + (index + replay) / 8)
+            entry["inputs"]["q_out"].fill_(float("nan"))
+        state = helpers.clone_state(
+            {name: stores[name] for name in helpers.STATE_NAMES}
+        )
+        expected = []
+        for entry in pool:
+            result = helpers.reference_prep(
+                {**source.inputs, **stores, **entry["inputs"]},
+                state,
+                decode=mode != "prefill",
+            )
+            expected.append(result.q)
+            state = result.state
+        graph.replay() if graph is not None else call()
+        for entry, wanted in zip(pool, expected):
+            torch.testing.assert_close(entry["inputs"]["q_out"], wanted, rtol=0, atol=0)
+        for name in helpers.STATE_NAMES:
+            first = 1 if name == "compressed" else helpers.RING
+            torch.testing.assert_close(
+                stores[name][first:], state[name][first:], rtol=0, atol=0
+            )
+
+
 def test_prep_rejects_cpu_metadata_before_state_writes():
     device = helpers._gpu()
     source, inputs = helpers.make_prep_inputs("decode", 2, 12, device)

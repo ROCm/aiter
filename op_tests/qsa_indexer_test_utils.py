@@ -9,6 +9,7 @@ independent initial-state snapshot. Projection, fixture planning and references
 are outside the operator boundary. No model, backend, pool object or hook is used.
 """
 
+import itertools
 import math
 import os
 from types import SimpleNamespace
@@ -792,6 +793,79 @@ def make_prep_inputs(mode, rows, context, device=None):
     if mode != "prefill":
         inputs["verify"] = mode == "verify"
     return source, inputs
+
+
+def make_prep_pool_generators(mode, rows, context, capacity, device=None):
+    """Fixed cache stores and rotating active inputs for RotatingBufferBench.
+
+    Each entry owns a ring bank. The extra bank serves build_pool's sizing call.
+    Positions and compressed destinations move together in complete groups.
+    """
+    source, template = make_prep_inputs(mode, rows, context, device)
+    fixed_names = (
+        *STATE_NAMES,
+        "cos_sin_cache",
+        "axis_map",
+        "q_weight",
+        "k_weight",
+        "q_eps",
+        "k_eps",
+    )
+    fixed = {name: template[name] for name in fixed_names}
+    bank_rows = template["key_state"].shape[0] - RING
+    for name in ("key_state", "rope_state"):
+        state = template[name]
+        copies = (capacity + 1,) + (1,) * (state.ndim - 1)
+        fixed[name] = torch.cat((state[:RING], state[RING:].repeat(copies)))
+    shifts = (
+        (context - rows) // RATIO + 1
+        if mode == "prefill"
+        else max(1, context // RATIO - 1)
+    )
+    counter = itertools.count()
+
+    def make_fixed():
+        return (fixed,)
+
+    def make_rotating():
+        index = next(counter)
+        if index > capacity:
+            raise ValueError("QSA prep pool exhausted its independent ring banks")
+        shift = -RATIO * (index % shifts)
+        bank = index * bank_rows
+        inputs = {
+            name: value.clone() if isinstance(value, torch.Tensor) else value
+            for name, value in template.items()
+            if name not in fixed_names
+        }
+        inputs["positions"].add_(shift)
+        slots = inputs["state_slots"]
+        moved = slots // RING * RING + (slots + shift) % RING
+        inputs["state_slots"] = torch.where(slots >= RING, moved + bank, moved)
+        writes = inputs["write_locs"]
+        inputs["write_locs"] = torch.where(writes != 0, writes + shift // RATIO, 0)
+        if mode == "prefill":
+            inputs["rope_matrix"].add_(shift)
+        else:
+            groups = inputs["group_locs"]
+            inputs["group_locs"] = (
+                groups // RING * RING + (groups + shift) % RING + bank
+            )
+        for name in ("key_state", "rope_state"):
+            state = template[name][RING:]
+            shaped = state.reshape(-1, RING, *state.shape[1:])
+            moved = shaped.roll(shift % RING, dims=1).reshape_as(state)
+            if name == "rope_state":
+                moved = moved + shift
+            fixed[name][RING + bank : RING + bank + bank_rows].copy_(moved)
+        inputs["q_out"] = torch.empty(
+            (inputs["qk"].shape[0], HEADS, DIM),
+            dtype=torch.bfloat16,
+            device=inputs["qk"].device,
+        )
+        return (inputs,)
+
+    return source, make_rotating, make_fixed
 
 
 @torch.no_grad()

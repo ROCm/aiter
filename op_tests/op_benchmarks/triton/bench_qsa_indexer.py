@@ -2,8 +2,6 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """Rotating-buffer performance of QSA prep, excluding logits/top-k and projection."""
 
-import functools
-
 import pandas as pd
 import torch
 
@@ -21,15 +19,7 @@ from op_tests.op_benchmarks.triton.utils.argparse import (
 from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
     RotatingBufferBench,
 )
-from op_tests.qsa_indexer_test_utils import make_prep_inputs
-
-
-def make_pool_input(mode, rows, context):
-    _, inputs = make_prep_inputs(mode, rows, context)
-    inputs["q_out"] = torch.empty(
-        (inputs["qk"].shape[0], 4, 128), dtype=torch.bfloat16, device="cuda"
-    )
-    return (inputs,)
+from op_tests.qsa_indexer_test_utils import make_prep_pool_generators
 
 
 def main():
@@ -55,24 +45,42 @@ def main():
             else ((1, 12000), (32, 12000))
         )
         for rows, context in shapes:
-            bencher.build_pool(
-                [functools.partial(make_pool_input, mode, rows, context)], [["inputs"]]
+            capacity = max(bencher.min_pool_len, bencher.max_pool_len)
+            source, rotating, fixed = make_prep_pool_generators(
+                mode, rows, context, capacity
             )
+            del source
+            pool = bencher.build_pool([rotating], [["inputs"]], [fixed], [["fixed"]])
             op = (
                 qsa_indexer_prefill_prep
                 if mode == "prefill"
                 else qsa_indexer_decode_prep
             )
 
-            def call(inputs, op=op):
-                return op(**inputs)
+            def call(inputs, fixed, op=op):
+                return op(**fixed, **inputs)
 
             ms = bencher.bench(call)
+            # Active tensors have separate, compact storage. Fixed caches do not
+            # count toward this target, even when their accesses vary by entry.
+            rotating_mib = (
+                len(pool)
+                * sum(
+                    value.numel() * value.element_size()
+                    for value in pool[0]["inputs"].values()
+                    if isinstance(value, torch.Tensor)
+                )
+                / 2**20
+            )
             data.append(
                 {
                     "mode": mode,
                     "rows_or_requests": rows,
                     "context": context,
+                    "pool_entries": len(pool),
+                    "rotating_MiB": rotating_mib,
+                    "target_MiB": bencher.target_rot_pool_sz_mb,
+                    "target_met": rotating_mib >= bencher.target_rot_pool_sz_mb,
                     "us": ms * 1000,
                 }
             )
