@@ -557,12 +557,15 @@ def gemm_a8w4_mxfp8(
     M % 16 (fp8 A) / M % 32 (fp4 A); its ``kernelName`` is a
     ``flydsl_mxplain_*`` name.
 
-    Precision: both B forms run v_mfma_scale_f32_16x16x128_f8f6f4. Measured on
-    gfx950, it sums each 8 products of a 128-K step with the bits below 2^(E -
-    13) dropped toward zero, E the largest exponent of those 8 products, so a
-    large fp8 code next to small ones, with widely spread scales, can differ from
-    an fp64 reference by more than checkAllclose's default tolerance;
-    gemm_a8w8_mxfp8_bpreshuffle gives the same result on the same values.
+    Precision: both B forms run v_mfma_scale_f32_16x16x128_f8f6f4, which can
+    drop the low bits of a small product summed with large ones in the same 128-K
+    step, also with unit scales. Measured on gfx950, through these kernels and
+    through one bare instruction alike: A = +256, -256 and 3/64, B all 1, scales
+    1, give 1/32 with 3/64 in the same group of eight K as the +-256, and 3/64
+    with it in the next group. Where large and small fp8 codes
+    meet (a8w4's A, a4w8's B), results can differ from an fp64 reference by more
+    than checkAllclose's default tolerance; gemm_a8w8_mxfp8_bpreshuffle gives the
+    same result on the same values.
 
     ``a_scale_preshuffled`` defaults to True (ScaleA already shuffle_scale'd, as
     gfx1250's asm has always taken it), the opposite of the same-named argument
