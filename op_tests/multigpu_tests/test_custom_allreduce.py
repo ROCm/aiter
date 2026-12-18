@@ -1071,7 +1071,7 @@ def check_kernel_cases(rows):
 # run only at the sizes the one-shot fits, "upcast12" and "float+ar" on both
 # capture paths. _LAMPORT_AR_UPCAST_MAX_BYTES of custom_all_reduce.py lists, for
 # each (arch, tp) it has an entry for, the largest size up to which "upcast us"
-# was below "float+ar us" at every size this sweep timed, on both capture paths.
+# was below "upcast12 us" at every size this sweep timed, on both capture paths.
 # Up to it custom_all_reduce(x, out_dtype=torch.float32) runs the one-shot;
 # above it, and for every pair the table does not list, the 1-/2-stage kernels.
 #
@@ -1084,8 +1084,8 @@ def check_kernel_cases(rows):
 # unless AITER_LOG_LEVEL is set.
 # ---------------------------------------------------------------------------
 LAMPORT_TPS = (2, 4, 8)
-# 4608 as well as 7168 and 8192: its rows set _LAMPORT_AR_UPCAST_MAX_BYTES's TP8
-# entry, so --full times every entry of the table
+# 4608 as well as 7168 and 8192: its rows set _LAMPORT_AR_UPCAST_MAX_BYTES's TP4
+# and TP8 entries, so --full times every entry of the table
 LAMPORT_N = [4608, 7168, 8192]
 LAMPORT_TIMEOUT_S = 1800
 DISABLE_LAMPORT_ENV = "AITER_CUSTOM_AR_DISABLE_LAMPORT"
@@ -1274,8 +1274,8 @@ def testLamportAllReduce(
         if fitsKernel(1, tp, nbytes):
             candidates["upcast"] = lambda: forceKernel(ca, x, 1, dtypes.fp32)
     # where the one-shot fits, on both paths: "upcast12", which runs above
-    # _LAMPORT_AR_UPCAST_MAX_BYTES, and the cast and fp32 all-reduce both
-    # replace, which the table compares "upcast" with
+    # _LAMPORT_AR_UPCAST_MAX_BYTES and which the table compares "upcast" with,
+    # and the cast and fp32 all-reduce both replace
     if fitsKernel(1, tp, nbytes):
         candidates["upcast12"] = lambda: upcast12(ca, x)
         candidates["float+ar"] = lambda: tensor_model_parallel_all_reduce(x.float())

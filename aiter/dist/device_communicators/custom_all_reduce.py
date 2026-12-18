@@ -388,23 +388,26 @@ _AR_RESIDUAL_MAX_BYTES = {
 }
 
 # Max input bytes custom_all_reduce(..., out_dtype=torch.float32) runs on the
-# lamport one-shot with an fp32 output, per (arch, TP). An entry is the largest
-# size up to which that kernel was faster than the cast and fp32 all-reduce it
-# replaces at every size timed, in CUDA graphs on both capture paths (the
-# "upcast us" and "float+ar us" columns of the lamport suite of
-# op_tests/multigpu_tests/test_custom_allreduce.py --full). Larger inputs and
-# pairs not listed run all_reduce's 1-/2-stage kernels into fp32, or the cast
-# where custom_all_reduce's docstring says; a pair is added only from a run of
-# that suite on it.
+# lamport one-shot with an fp32 output, per (arch, TP). Larger inputs and pairs
+# not listed run all_reduce's 1-/2-stage kernels into fp32, or the cast where
+# custom_all_reduce's docstring says. An entry is the largest size up to which
+# the one-shot was faster than those kernels at every size timed, in CUDA
+# graphs on both capture paths (the "upcast us" and "upcast12 us" columns of
+# the lamport suite of op_tests/multigpu_tests/test_custom_allreduce.py
+# --full); a pair is added only from a run of that suite on it. The gfx942
+# entry was timed against the cast and fp32 all-reduce ("float+ar us"), before
+# those kernels.
 _LAMPORT_AR_UPCAST_MAX_BYTES: dict[tuple[str, int], int] = {
     # bf16 and fp16 at hidden sizes 4608, 7168 and 8192, from 1 row up to 576 KiB
     # (64 rows of 4608)
     ("gfx942", 2): 576 * 1024,
     ("gfx950", 2): 576 * 1024,
-    ("gfx950", 4): 576 * 1024,
-    # up to 144 KiB (16 rows of 4608); at 224 KiB (16 rows of 7168) the cast and
-    # fp32 all-reduce is faster on the registered path
-    ("gfx950", 8): 144 * 1024,
+    # up to 144 KiB (16 rows of 4608); from 224 KiB (16 rows of 7168) the
+    # kernels into fp32 are faster on the registered path
+    ("gfx950", 4): 144 * 1024,
+    # up to 72 KiB (8 rows of 4608); from 112 KiB (8 rows of 7168) the kernels
+    # into fp32 are faster on the registered path
+    ("gfx950", 8): 72 * 1024,
 }
 
 
