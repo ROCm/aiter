@@ -27,6 +27,15 @@ from hip_runtime import (
 )
 from torch_guard import torch_compile_guard
 
+# These utilities are also imported by build tools without PyTorch installed.
+try:
+    from torch.compiler import assume_constant_result
+except ImportError:
+
+    def assume_constant_result(fn):
+        return fn
+
+
 logger = logging.getLogger("aiter")
 
 IS_WINDOWS = sys.platform == "win32"
@@ -113,7 +122,9 @@ def get_lds_capacity_bytes(gfx: str | None = None) -> int:
     return _lds_capacity.get_lds_capacity_bytes(gfx or get_gfx())
 
 
+# The live architecture is process-cached; specialize on it without tracing the probe.
 @functools.lru_cache(maxsize=1)
+@assume_constant_result
 def get_gfx_runtime() -> str:
     """Return the live GPU arch, using Torch if Windows hipinfo is unavailable.
 
@@ -125,6 +136,12 @@ def get_gfx_runtime() -> str:
     The exception is an AOT replay process (AITER_AOT_REPLAY=1, started by
     aiter.aot.flydsl.common.replay_env): it runs the runtime without a GPU for
     the one arch GPU_ARCHS names, which stands in for the live GPU there.
+
+    During tracing, Torch inserts this result as a constant without an
+    architecture guard, so later cache_clear() calls or architecture changes
+    do not update existing compiled code.
+    Dynamo can emit a one-time warning about the lru_cache wrapper during
+    tracing; this warning is expected.
     """
     if os.getenv("AITER_AOT_REPLAY") == "1":
         targets = _parse_gpu_archs_env(os.getenv("GPU_ARCHS", ""))
@@ -852,7 +869,13 @@ def get_num_xcds(default: int | None = 8) -> int:
     failure logged once; pass default=None to raise instead, as any caller whose
     correctness or identity depends on the count must. A HIP runtime that lacks
     the attribute (before 7.0) also returns the default, or raises without one.
+
+    ``AITER_NUM_XCDS`` overrides the query. Only an AOT replay sets it, to
+    compile for a part other than the build host (as it sets ``CU_NUM``).
     """
+    faked = os.getenv("AITER_NUM_XCDS")
+    if faked:
+        return int(faked)
     try:
         device_id = get_current_hip_device()
         if device_id is None:
