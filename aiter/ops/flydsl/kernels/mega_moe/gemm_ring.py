@@ -22,6 +22,7 @@ from flydsl.expr import rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from ..communication_ops_utils import wave_uniform_i64
 from ..dpp_utils import swap_max_f32
 from ..kernels_common import ceildiv
 from ..mxfp4_gemm_common import lds_vec_load
@@ -32,7 +33,7 @@ from ..tensor_shim import (
     buf_copy_store,
     ptr_buf_tensor,
 )
-from .gemm_util import _e8m0_scale, _group_absmax, gated_act_f32, wave_uniform_i64
+from .gemm_util import _e8m0_scale, _group_absmax, gated_act_f32
 
 _STEP_K = 128
 _SLOT = 1024
@@ -421,8 +422,11 @@ def make_ring_gemm1(
         x_view = _dma_view(x, x_bytes)
         sx_view = _dma_view(sx, x_bytes)
         if w_fp8:
-            w_e_addr = wave_uniform_i64(
-                buf_base_i64(w) + fx.Int64(expert) * fx.Int64(2 * inter_dim * model_dim)
+            w_e_addr = fx.Int64(
+                wave_uniform_i64(
+                    buf_base_i64(w)
+                    + fx.Int64(expert) * fx.Int64(2 * inter_dim * model_dim)
+                )
             )
             wbuf = ptr_buf_tensor(w_e_addr, fx.Int32, unit_elems=4)
         else:
@@ -925,8 +929,10 @@ def make_ring_gemm2(
     def start(*, expert, n_block, unit_zero, w, sw, w_cm):
         lane, l16, q16, wave = _lane_ids(unit_zero)
         if w_fp8:
-            w_e_addr = wave_uniform_i64(
-                buf_base_i64(w) + fx.Int64(expert) * fx.Int64(model_dim * inter_dim)
+            w_e_addr = fx.Int64(
+                wave_uniform_i64(
+                    buf_base_i64(w) + fx.Int64(expert) * fx.Int64(model_dim * inter_dim)
+                )
             )
             wbuf = ptr_buf_tensor(w_e_addr, fx.Int32, unit_elems=4)
         else:

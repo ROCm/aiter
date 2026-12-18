@@ -814,6 +814,10 @@ def _run_size(moe, x, weights, ids, ref_weights, args, rank, world, device):
     tokens = x.shape[0]
     main_output = None
     if args.compare_main:
+        if moe._w_dtype == "fp8":
+            raise ValueError(
+                "--compare-main is not supported for quant='a8w8' (fused-only)"
+            )
         if not args.expect_large_m:
             raise ValueError("--compare-main requires --expect-large-m")
         # Without max_tokens the call takes main's staged route.
@@ -919,44 +923,68 @@ def _run_size(moe, x, weights, ids, ref_weights, args, rank, world, device):
             )
         return
 
-    x_q, scale = moe.quantize(x)
     state = {}
-
-    def stage1():
-        moe._run_fused_stage1(x_q, weights, scale, ids)
-
-    def stage2():
-        state["output"] = moe._run_stage2(tokens, None, True, moe._active_config)
 
     def end_to_end():
         state["output"] = _fwd(moe, x, weights, ids)
 
-    stage1_ms = _time_graph(stage1, device, args.iters)
-    stage1()
-    _barrier()
-    stage2_ms = _time_graph(stage2, device, args.iters)
-    e2e_ms = _time_graph(end_to_end, device, args.iters)
-    graph_output = state["output"][:tokens]
-    graph_replay_exact = torch.tensor(
-        int(torch.equal(graph_output, eager_output)), dtype=torch.int32, device=device
-    )
-    dist.all_reduce(graph_replay_exact, op=dist.ReduceOp.MIN)
-    if not int(graph_replay_exact.item()):
-        raise AssertionError(f"bs={tokens} CUDA Graph replay changed the output")
-    sbm = int(moe._s1_active_tile_m)
-    gemm2_bm = int(moe._g2_active_block_m)
-    p2p_quant = moe._active_config.p2p_quant
-    if rank == 0:
-        print(
-            f"[MEGA-V2] bs={tokens} relL2={rel_l2:.6f} "
-            f"path={'fixed' if moe._s1_fixed_slot else 'compact'} "
-            f"graph_replay=PASS "
-            f"p2p_quant={p2p_quant} SBM={sbm} G2_BM={gemm2_bm} "
-            f"stage1={stage1_ms[0]:.4f}/{stage1_ms[1]:.4f}ms "
-            f"stage2={stage2_ms[0]:.4f}/{stage2_ms[1]:.4f}ms "
-            f"e2e={e2e_ms[0]:.4f}/{e2e_ms[1]:.4f}ms mean/max",
-            flush=True,
+    if moe._w_dtype == "fp8":
+        e2e_ms = _time_graph(end_to_end, device, args.iters)
+        graph_output = state["output"][:tokens]
+        graph_replay_exact = torch.tensor(
+            int(torch.equal(graph_output, eager_output)),
+            dtype=torch.int32,
+            device=device,
         )
+        dist.all_reduce(graph_replay_exact, op=dist.ReduceOp.MIN)
+        if not int(graph_replay_exact.item()):
+            raise AssertionError(f"bs={tokens} CUDA Graph replay changed the output")
+        route_name, route_cap = moe._bundle_plan.route_for_call(moe.mtpr)
+        if rank == 0:
+            print(
+                f"[MEGA-V2] bs={tokens} relL2={rel_l2:.6f} "
+                f"route={route_name}:{route_cap} "
+                f"graph_replay=PASS "
+                f"e2e={e2e_ms[0]:.4f}/{e2e_ms[1]:.4f}ms mean/max",
+                flush=True,
+            )
+    else:
+        x_q, scale = moe.quantize(x)
+
+        def stage1():
+            moe._run_fused_stage1(x_q, weights, scale, ids)
+
+        def stage2():
+            state["output"] = moe._run_stage2(tokens, None, True, moe._active_config)
+
+        stage1_ms = _time_graph(stage1, device, args.iters)
+        stage1()
+        _barrier()
+        stage2_ms = _time_graph(stage2, device, args.iters)
+        e2e_ms = _time_graph(end_to_end, device, args.iters)
+        graph_output = state["output"][:tokens]
+        graph_replay_exact = torch.tensor(
+            int(torch.equal(graph_output, eager_output)),
+            dtype=torch.int32,
+            device=device,
+        )
+        dist.all_reduce(graph_replay_exact, op=dist.ReduceOp.MIN)
+        if not int(graph_replay_exact.item()):
+            raise AssertionError(f"bs={tokens} CUDA Graph replay changed the output")
+        sbm = int(moe._s1_active_tile_m)
+        gemm2_bm = int(moe._g2_active_block_m)
+        p2p_quant = moe._active_config.p2p_quant
+        if rank == 0:
+            print(
+                f"[MEGA-V2] bs={tokens} relL2={rel_l2:.6f} "
+                f"path={'fixed' if moe._s1_fixed_slot else 'compact'} "
+                f"graph_replay=PASS "
+                f"p2p_quant={p2p_quant} SBM={sbm} G2_BM={gemm2_bm} "
+                f"stage1={stage1_ms[0]:.4f}/{stage1_ms[1]:.4f}ms "
+                f"stage2={stage2_ms[0]:.4f}/{stage2_ms[1]:.4f}ms "
+                f"e2e={e2e_ms[0]:.4f}/{e2e_ms[1]:.4f}ms mean/max",
+                flush=True,
+            )
     if args.pad_tail_rows:
         _check_pad_tail(moe, x, weights, ids, ref_weights, args, rank, device)
 
@@ -1107,10 +1135,15 @@ def _check_large_m_edges(
         raise AssertionError(f"bs={tokens} the null stream changed the output")
     # Stage1 reads scales as E8M0 bytes: another 1-byte dtype is refused before any launch.
     x_q, x_scale = moe.quantize(x)
-    for label, stage1 in (
-        ("main", lambda s: moe._run_fused_stage1(x_q, weights, s, ids)),
-        ("large", lambda s: moe._large_m.forward_prequant(x_q, s, weights, ids)),
-    ):
+    stage1_checks = (
+        (("large", lambda s: moe._large_m.forward_prequant(x_q, s, weights, ids)),)
+        if moe._w_dtype == "fp8"
+        else (
+            ("main", lambda s: moe._run_fused_stage1(x_q, weights, s, ids)),
+            ("large", lambda s: moe._large_m.forward_prequant(x_q, s, weights, ids)),
+        )
+    )
+    for label, stage1 in stage1_checks:
         try:
             stage1(x_scale.view(torch.float8_e4m3fn))
         except ValueError:
@@ -2956,7 +2989,7 @@ def _run_ci(args, rank, world, device):
         raise ValueError(f"--suite ci runs on 8 ranks, got {world}")
     failures = []
     for network, quant, mtpr, wire, check in (
-        ("v4_pro", "a8w4", 8192, "auto", _ci_v4_pro),
+        ("v4_pro", "a8w8", 8192, "auto", _ci_v4_pro),
         ("v41_flash", "a8w4", 8192, "auto", _ci_v41_flash),
         ("v41_flash", "a4w4", 8192, "auto", _ci_v41_flash),
         ("v41_flash_draft", "a8w4", 1024, "auto", _ci_draft),
@@ -3074,6 +3107,7 @@ def _run_sizes(args, rank, world, device):
                     if args.force_padding_boundary
                     else (pair_mask,) * world
                 )
+            is_a8w8 = args.quant == "a8w8"
             shared_moe = MegaMoEV2(
                 rank=rank,
                 world_size=world,
@@ -3086,26 +3120,41 @@ def _run_sizes(args, rank, world, device):
                 fanout_masks=fanout_masks,
                 stage2_p2p_quant=args.stage2_p2p_quant,
                 large_m_state_slots=args.large_m_state_slots,
-                # Pin the plan: the staged route unless --expect-large-m.
-                routed=args.expect_large_m,
-                small_m_mtprs=(),
+                # Pin the plan: fused-only for a8w8 (small_m + large_m unless --expect-large-m);
+                # staged route otherwise unless --expect-large-m.
+                routed=True if is_a8w8 else args.expect_large_m,
+                small_m_mtprs=() if (args.expect_large_m or not is_a8w8) else None,
                 **{k: v for k, v in network.items() if k != "logical_experts"},
             )
         moe = shared_moe
-        _install_config_policy(moe, config_tokens, args.unify_fields)
+        if moe._w_dtype == "fp8":
+            if args.config_tokens or args.unify_fields:
+                raise ValueError(
+                    "--config-tokens/--unify-fields apply to the staged route only "
+                    "(not supported for fused-only quant='a8w8')"
+                )
+        else:
+            _install_config_policy(moe, config_tokens, args.unify_fields)
         if rank_tokens:
-            selected = moe._select_config(local_batch_size)
-            configs = [None] * world
-            dist.all_gather_object(
-                configs,
-                (
-                    rank,
-                    local_batch_size,
-                    selected.stage1,
-                    selected.stage2,
-                    selected.p2p_quant,
-                ),
-            )
+            if moe._w_dtype == "fp8":
+                route_name, route_cap = moe._bundle_plan.route_for_call(moe.mtpr)
+                configs = [None] * world
+                dist.all_gather_object(
+                    configs, (rank, local_batch_size, route_name, route_cap)
+                )
+            else:
+                selected = moe._select_config(local_batch_size)
+                configs = [None] * world
+                dist.all_gather_object(
+                    configs,
+                    (
+                        rank,
+                        local_batch_size,
+                        selected.stage1,
+                        selected.stage2,
+                        selected.p2p_quant,
+                    ),
+                )
             if rank == 0:
                 for config in configs:
                     print(f"[CONFIG] {config}", flush=True)
