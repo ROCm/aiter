@@ -516,7 +516,7 @@ def _span(row, count):
 
 
 def _exchange(row, values):
-    """Per-wave values of every wave of the row (after one CTA barrier)."""
+    """Exchange per-wave values; synchronize before reads and before LDS reuse."""
     for slot, value in enumerate(values):
         _lds_store(row.red + row.wave * 16 + slot * 4, value)
     _cta_sync()
