@@ -471,14 +471,25 @@ class PaDecodeSchedule:
                 and kv_dtype != MXFP4_KV_DTYPE
                 and query_length * query_group_size > MFMA_MNK
                 and (kv_dtype == fx.BFloat16 or head_dim <= 128)
-                # gfx950 per-token FP8 keeps its fused MTP tiles. gfx950 MTP
-                # plans hold capacity to one or two slots per CU whatever the
-                # load, so its FP8 split also bounds the tiles (eight per CU).
+                # gfx950 per-token FP8 keeps its fused MTP tiles (G16 q3/q4)
+                # and its tuned two-M-tile splits above; wider per-token
+                # tiles (MTP8 G8: four M-tiles in one CTA) split like FP8
+                # per-tensor ones. gfx950 MTP plans hold capacity to one or
+                # two slots per CU whatever the load, so its FP8 split also
+                # bounds the tiles (eight per CU).
                 and (
                     not is_gfx950
                     or kv_dtype == fx.BFloat16
                     or (
-                        not per_token_kv
+                        (
+                            not per_token_kv
+                            or (
+                                query_length * query_group_size >= 4 * MFMA_MNK
+                                and not (
+                                    query_length in (3, 4) and query_group_size == 16
+                                )
+                            )
+                        )
                         and tile_demand is not None
                         and tile_demand <= 8 * num_compute_units
                     )
