@@ -2741,13 +2741,36 @@ def _ci_v4_pro(ctx, args):
     _routes_graph(ctx, args)
 
 
+def _ci_shared_in_rows(moe, rows):
+    """``rows`` with two ranks at the most and fewest rows whose shared expert a forward(max_tokens=max(rows))
+    computes in the kernel (_shared_in_expected_fused, from the live dense tuned table): a retune that moves the
+    other row counts to kernels the tiles do not reproduce leaves the check on the kernel path. ``rows`` as given
+    when no row count reaches it.
+    """
+    max_tokens = max(rows)
+    fused = [
+        n
+        for n in range(1, max_tokens + 1)
+        if _shared_in_expected_fused(moe, n, max_tokens)
+    ]
+    if not fused:
+        return rows
+    out = list(rows)
+    out[4], out[6] = fused[-1], fused[0]
+    return tuple(out)
+
+
 def _ci_v41_flash(ctx, args):
     """The small-input route (uniform, then hot-expert) and the large-input one; on the FP8 route also
     forward(shared_in=) == forward() + shared_in.dense() bit for bit on the small-input route, in the kernel on
-    every rank _shared_in_expected_fused names.
+    every rank _shared_in_expected_fused names (the small-input rows from _ci_shared_in_rows).
     """
     moe, rank, device = ctx.moe, ctx.rank, ctx.device
-    rows = CI_SMALL_ROWS
+    rows = (
+        _ci_shared_in_rows(moe, CI_SMALL_ROWS)
+        if _shared_in_applies(args)
+        else CI_SMALL_ROWS
+    )
     x, w, ids, out = _ci_call(ctx, args, rows, ROUTE_SMALL_M, args.seed + 3)
     if _shared_in_applies(args):
         shared_in = _shared_in_expert(device, args.seed + 5)
