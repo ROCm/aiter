@@ -278,9 +278,13 @@ def launch_gemm_a8w8_256x256(
     KPAIR = compute_kernel_k_pair(num_buffers, tile_n, tile_m)
     UNROLL = KPAIR * num_buffers
     SUPER_K = tile_k * KPAIR
-    # 4-half stall-free KPAIR=2 Source C Reuse (192x128 nb3 and 128x128 nb4 on
-    # 32x32 block-scaled GEMMs).
-    _QUAD_SRC_C = const_expr(KPAIR == 2 and b_scale_32x32 and n_acc in (16, 24))
+    # 4-half stall-free KPAIR=2 Source C Reuse (192x128 nb3 and mid/long-K
+    # 128x128 nb4 on 32x32 block-scaled GEMMs).
+    _QUAD_SRC_C = const_expr(
+        KPAIR == 2
+        and b_scale_32x32
+        and (n_acc == 24 or (n_acc == 16 and k_tiles_class != 0))
+    )
     # Pins pay off for mx32 and the 128x128 mx128 tile; larger mx128 tiles gain nothing or lose.
     _PIN_VGPR_ACTIVE = const_expr(
         _HAS_SCHED_VGPR
@@ -806,7 +810,6 @@ def launch_gemm_a8w8_256x256(
         dgroup0, dgroup1, tdm_lds_step, tdm_global_step, tdm_tile_shift = tdm_regs
 
         tdm_desc = tdm_ops.TDMDescriptor2D(as_ir_value(dgroup0), as_ir_value(dgroup1))
-        _issue_tdm_load = tdm_ops.tensor_load_2d
         tdm_base_lds, tdm_base_lo, tdm_base_hi = (
             dgroup0[1],
             dgroup0[2],
@@ -1020,7 +1023,6 @@ def launch_gemm_a8w8_256x256(
         ASM_PIPE_ACTIVE = const_expr(
             mx32
             and k_tiles_class > 0
-            and tile_m >= 128
             and not ((tile_m == 128 or tile_n == 128) and k_tiles_class == 1)
         )
         # Mid-K: consecutive DS parking + 1×b128 producers (best on 25600×6144).
@@ -1421,12 +1423,12 @@ def launch_gemm_a8w8_256x256(
                         first_hook()
                     if const_expr(refill and prefetch and pref_gate is not None):
                         if pref_gate == 1:
-                            _issue_tdm_load(prep_box[0])
+                            tdm_ops.tensor_load_2d(prep_box[0])
                     elif const_expr(refill and prefetch):
                         if has_next_tile:
-                            _issue_tdm_load(prep_box[0])
+                            tdm_ops.tensor_load_2d(prep_box[0])
                     elif const_expr(refill):
-                        _issue_tdm_load(prep_box[0])
+                        tdm_ops.tensor_load_2d(prep_box[0])
                 rocdl.sched_barrier(0)
 
             if const_expr(WAR_SCHED):
@@ -1680,10 +1682,10 @@ def launch_gemm_a8w8_256x256(
                         if tile_idx > 0:
                             cluster.cluster_signal_once_per_wg()
                             cluster.cluster_wait()
-                    _issue_tdm_load(_prepare_tdm(i, seed_delta))
+                    tdm_ops.tensor_load_2d(_prepare_tdm(i, seed_delta))
             elif const_expr(BB_OK):
                 if defer == 0:
-                    _issue_tdm_load(_prepare_tdm(i, seed_delta))
+                    tdm_ops.tensor_load_2d(_prepare_tdm(i, seed_delta))
             elif const_expr(SA_PANEL_STAGES > 1):
                 sa_seed = (
                     (fx.Int32(i * SA_PANEL_STAGES) < SUPERS).select(
@@ -1692,9 +1694,11 @@ def launch_gemm_a8w8_256x256(
                     if const_expr(i < SA_RING)
                     else fx.Int32(0)
                 )
-                _issue_tdm_load(_prepare_tdm(i, seed_delta, fx.Int32(i), sa_seed))
+                tdm_ops.tensor_load_2d(
+                    _prepare_tdm(i, seed_delta, fx.Int32(i), sa_seed)
+                )
             else:
-                _issue_tdm_load(_prepare_tdm(i, seed_delta))
+                tdm_ops.tensor_load_2d(_prepare_tdm(i, seed_delta))
             if const_expr(ZERO_IN_PROLOGUE and i == max(num_buffers - 2, 0)):
                 rocdl.sched_barrier(0)
                 _zero_accs()
@@ -1713,9 +1717,9 @@ def launch_gemm_a8w8_256x256(
             tdm_ops.tensor_wait(0)
             workgroup_barrier(use_cluster=use_cluster)
             if fx.Int32(wave) == 0:
-                _issue_tdm_load(_prepare_tdm(BB_SLOT, _seed_delta(BB_SLOT)))
+                tdm_ops.tensor_load_2d(_prepare_tdm(BB_SLOT, _seed_delta(BB_SLOT)))
             for s in range_constexpr(BB_SLOT + 1, num_buffers):
-                _issue_tdm_load(_prepare_tdm(s, _seed_delta(s)))
+                tdm_ops.tensor_load_2d(_prepare_tdm(s, _seed_delta(s)))
             rocdl.sched_barrier(0)
 
         if const_expr(_QUAD_SRC_C):
@@ -1835,12 +1839,12 @@ def launch_gemm_a8w8_256x256(
                             first_hook()
                         if const_expr(refill and prefetch and pref_gate is not None):
                             if pref_gate == 1:
-                                _issue_tdm_load(prep)
+                                tdm_ops.tensor_load_2d(prep)
                         elif const_expr(refill and prefetch):
                             if has_next_tile:
-                                _issue_tdm_load(prep)
+                                tdm_ops.tensor_load_2d(prep)
                         elif const_expr(refill):
-                            _issue_tdm_load(prep)
+                            tdm_ops.tensor_load_2d(prep)
                         if const_expr(has_next):
                             _load_pair_scales(next_kslot, _sa_next(sa_super, 1))
                     rocdl.sched_barrier(0)
@@ -1914,34 +1918,45 @@ def launch_gemm_a8w8_256x256(
                     if const_expr(has_next)
                     else []
                 )
-                if is_p0:
-                    q0_prod = _spread_odd(a1_th, _Q_SHORT)
-                    q1_prod = _spread_odd(b1_th, _Q_HEAD)
-                    q2_prod = (
-                        _spread_odd(nb_th, _Q2_SLOTS) if const_expr(has_next) else {}
+                q_spec = (
+                    (
+                        (
+                            a1_th,
+                            _Q_SHORT,
+                            b1_th,
+                            _Q_HEAD,
+                            nb_th,
+                            _Q2_SLOTS,
+                            na_th,
+                            _Q_SHORT,
+                        ),
+                        ((half_m, 0, a1, r_b), (0, half_n, r_a, b1)),
                     )
-                    q2_prod[_WAIT_SLOT] = [_wait_refill]
-                    q3_prod = (
-                        _spread_odd(na_th, _Q_SHORT) if const_expr(has_next) else {}
+                    if is_p0
+                    else (
+                        (
+                            b1_th,
+                            _Q_HEAD,
+                            a1_th,
+                            _Q_SHORT,
+                            na_th,
+                            _Q2_SHORT,
+                            nb_th,
+                            _Q_HEAD,
+                        ),
+                        ((0, half_n, r_a, b1), (half_m, 0, a1, r_b)),
                     )
-                    _run_q(0, 0, r_a, r_b, q0_prod, True)
-                    _run_q(half_m, 0, a1, r_b, q1_prod, False)
-                    _run_q(0, half_n, r_a, b1, q2_prod, True, _sig)
-                    _run_q(half_m, half_n, a1, b1, q3_prod, False)
-                else:
-                    q0_prod = _spread_odd(b1_th, _Q_HEAD)
-                    q1_prod = _spread_odd(a1_th, _Q_SHORT)
-                    q2_prod = (
-                        _spread_odd(na_th, _Q2_SHORT) if const_expr(has_next) else {}
-                    )
-                    q2_prod[_WAIT_SLOT] = [_wait_refill]
-                    q3_prod = (
-                        _spread_odd(nb_th, _Q_HEAD) if const_expr(has_next) else {}
-                    )
-                    _run_q(0, 0, r_a, r_b, q0_prod, False)
-                    _run_q(0, half_n, r_a, b1, q1_prod, True)
-                    _run_q(half_m, 0, a1, r_b, q2_prod, False, _sig)
-                    _run_q(half_m, half_n, a1, b1, q3_prod, True)
+                )
+                (t0, s0_q, t1, s1_q, t2, s2_q, t3, s3_q), (q1_op, q2_op) = q_spec
+                q0_prod = _spread_odd(t0, s0_q)
+                q1_prod = _spread_odd(t1, s1_q)
+                q2_prod = _spread_odd(t2, s2_q) if const_expr(has_next) else {}
+                q2_prod[_WAIT_SLOT] = [_wait_refill]
+                q3_prod = _spread_odd(t3, s3_q) if const_expr(has_next) else {}
+                _run_q(0, 0, r_a, r_b, q0_prod, is_p0)
+                _run_q(*q1_op, q1_prod, not is_p0)
+                _run_q(*q2_op, q2_prod, is_p0, _sig)
+                _run_q(half_m, half_n, a1, b1, q3_prod, not is_p0)
 
             _load_pair_scales(0, (fx.Int32(0), 0))
             for lk, stg in ((0, 0), (1, 1)):
@@ -2256,12 +2271,15 @@ def launch_gemm_a8w8_256x256(
                                 fx.Int64(S8_OFF + row_rel * GN) + gcol // 32,
                             ),
                         )
+            # The staged bytes go out with a TDM store; flush the DS stores
+            # first, as gemm_a8w8_gfx1250.py does before its TDM stores.
             flush_lds_store(fx.Int32(fx.ptrtoint(base_ptr)) + fx.Int32(wave) * 4)
             workgroup_barrier(use_cluster=False)
-            # Issue TDM 2D store for e4m3 FIRST so scale global stores
-            # overlap with the in-flight TDM store before tensor_wait(0).
             gtC8 = _gv(gC8_base, c8_off, (c_rows, tile_n), (ldc64, 1))
-            _tdm_store(gtC8, lambda: lds8, (tile_m, C8_ROW), num_waves, wave)
+            if const_expr(_QUAD_SRC_C):
+                _tdm_store(gtC8, lambda: lds8, (tile_m, C8_ROW), num_waves, wave)
+            # One row's GN scale bytes per thread: contiguous in the row-major
+            # scale, so each row is a single small store.
             for rr in range_constexpr((tile_m + block - 1) // block):
                 srow_rel = fx.Int32(tid) + rr * block
                 if (srow_rel < tile_m) and (srow_rel < c_rows):
@@ -2275,6 +2293,8 @@ def launch_gemm_a8w8_256x256(
                             s8, (blk_m64 + fx.Int64(srow_rel)) * srow + sbase_blk
                         ),
                     )
+            if const_expr(not _QUAD_SRC_C):
+                _tdm_store(gtC8, lambda: lds8, (tile_m, C8_ROW), num_waves, wave)
             tdm_ops.tensor_wait(0)
         else:
             for wm in range_constexpr(wmma_m_rep):

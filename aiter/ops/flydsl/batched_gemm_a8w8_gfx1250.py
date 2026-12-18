@@ -499,11 +499,25 @@ def _check_bmm_operands(
     return m, b, n, k, out_dtype
 
 
+def _cluster_valid(cm: int, cn: int) -> bool:
+    return 1 <= cm < 16 and 1 <= cn < 16 and cm * cn <= 16
+
+
 def _bmm_mx32_cfg_valid(cfg: dict | None) -> bool:
     if cfg is None or cfg["split_k"] != 1:
         return False
-    cm, cn = cfg["cluster_m"], cfg["cluster_n"]
-    if not (1 <= cm < 16 and 1 <= cn < 16 and cm * cn <= 16):
+    if not _cluster_valid(cfg["cluster_m"], cfg["cluster_n"]):
+        return False
+    if (
+        min(
+            cfg["tile_m"],
+            cfg["tile_n"],
+            cfg["tile_k"],
+            cfg["m_warp"],
+            cfg["n_warp"],
+        )
+        <= 0
+    ):
         return False
     if cfg["k_pipe"]:
         wm = cfg["tile_m"] // (cfg["m_warp"] * 16)
@@ -524,6 +538,7 @@ def fused_quant_kernel_ok(name: str) -> bool:
         return (
             cfg is not None
             and cfg["split_k"] == 1
+            and _cluster_valid(cfg["cluster_m"], cfg["cluster_n"])
             and cfg["persistent_n_tiles"] == 1
             and not cfg["a_preshuffle"]
             and not cfg["a_scale_preshuffled"]
@@ -622,7 +637,7 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         )
     tile_m, tile_n, tile_k = cfg["tile_m"], cfg["tile_n"], cfg["tile_k"]
     cm, cn = cfg["cluster_m"], cfg["cluster_n"]
-    if not (1 <= cm < 16 and 1 <= cn < 16 and cm * cn <= 16):
+    if not _cluster_valid(cm, cn):
         raise ValueError(
             f"[FlyDSL gfx1250 bmm] invalid cluster ({cm}x{cn}) in {name!r}"
         )
