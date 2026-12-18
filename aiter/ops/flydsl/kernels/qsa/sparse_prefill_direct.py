@@ -799,7 +799,15 @@ def _bound(inputs, prepared, out, stream):
         with torch.cuda.device(inputs.q.device), torch.cuda.stream(stream):
             if key not in _COMPILED:
                 _COMPILED[key] = packed.compile_launch(inputs, prepared, out, stream)
-            compiled = _COMPILED[(*key, prepared.wide)] = flyc.compile(
+            # gfx950: two raw direct waves per SIMD (at most 256 VGPRs and AGPRs
+            # per wave); unhinted, FlyDSL 0.6.0 allocates more (257-258 in the
+            # builds measured), one 4-wave CTA per CU. gfx942 stays unhinted: on an
+            # MI325X the hint moved the routes the op picks by under 2 % and
+            # slowed a forced 1024-CTA grid by 9 %.
+            compile_ = flyc.compile
+            if get_gfx_runtime() == "gfx950":
+                compile_ = flyc.compile[{"waves_per_eu": 2}]
+            compiled = _COMPILED[(*key, prepared.wide)] = compile_(
                 _launch, *args[:18], 0, *args[19:]
             )
     if prepared.packed_key is not None:
