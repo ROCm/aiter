@@ -1615,6 +1615,127 @@ def test_gfx1250_cluster_merge_matches_reduce(
 
 
 @pytest.mark.parametrize(
+    "programs, max_context_length, expected",
+    [
+        # Two CTAs per CU, not a power of two: 512 // 3.
+        (3, 225280, 170),
+        (8, 131072, 64),
+        # 8 tiles per split: wave pairs and the rows kernel are even.
+        (8, 65536, 64),
+        # Fewer than 8 tiles per split: the rows kernel is faster.
+        (3, 131072, 0),
+        (3, 65536, 0),
+        (3, 8192, 0),
+    ],
+)
+def test_gfx1250_wave_pair_splits(monkeypatch, programs, max_context_length, expected):
+    """Check the wave-pair split counts on a GPU with 256 compute units."""
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda *a, **k: SimpleNamespace(multi_processor_count=256),
+    )
+    splits = pa_decode_gluon_module._gfx1250_wave_pair_splits(
+        programs, max_context_length
+    )
+    assert splits == expected
+
+
+@pytest.mark.parametrize(
+    "lengths",
+    [
+        # 16 splits: the cluster merge.
+        [16384, 16384 - 5, 9000, 1] + [16384] * 28,
+        # 64 splits: the PS reduce.
+        [65536, 65536 - 77, 40000, 129] + [65536] * 4,
+    ],
+    ids=["cluster", "reduce"],
+)
+def test_gfx1250_wave_pairs_match_rows_kernel(monkeypatch, lengths):
+    """FP8 MTP verify in wave pairs gives the result of the rows kernel.
+
+    Q, K and V are FP8 with per-token scales: 4 query tokens x 16 heads, one
+    KV head, page 128. The cache slots past each context hold FP8 NaN.
+    """
+    if arch_info.get_arch() != "gfx1250":
+        pytest.skip("gfx1250 wave pairs")
+    flags = []
+    kernel = pa_decode_gluon_module._pa_decode_gluon_gfx1250
+    real_getitem = type(kernel).__getitem__
+
+    def spy(self, grid):
+        launch = real_getitem(self, grid)
+
+        def run(*args, **kwargs):
+            flags.append(kwargs["WAVE_PAIRS"])
+            return launch(*args, **kwargs)
+
+        return run
+
+    monkeypatch.setattr(type(kernel), "__getitem__", spy)
+    torch.manual_seed(0)
+    query_length, group, head_size, page, x = 4, 16, 128, 128, 16
+    num_seqs = len(lengths)
+    max_pages = triton.cdiv(max(lengths), page)
+    pages = num_seqs * max_pages
+
+    def quant(t):
+        scale = t.abs().amax(-1, keepdim=True).clamp_min(1e-6) / 240.0
+        return (t / scale).to(dtypes.fp8), scale
+
+    def uniform(*shape):
+        return torch.empty(shape, dtype=torch.float32, device="cuda").uniform_(-1, 1)
+
+    query, query_scale = quant(uniform(num_seqs * query_length, group, head_size))
+    k_tok, key_scale = quant(uniform(pages, 1, page, head_size))
+    v_tok, value_scale = quant(uniform(pages, 1, page, head_size))
+    block_tables = torch.randperm(pages, device="cuda").to(torch.int32)
+    block_tables = block_tables.view(num_seqs, max_pages)
+    for seq, length in enumerate(lengths):
+        # FP8 NaN (0x7F) in the slots past the context.
+        last = block_tables[seq, (length - 1) // page]
+        tail = length % page
+        if tail:
+            k_tok.view(torch.uint8)[last, :, tail:] = 0x7F
+            v_tok.view(torch.uint8)[last, :, tail:] = 0x7F
+    key_cache = k_tok.view(pages, 1, page, head_size // x, x).permute(0, 1, 3, 2, 4)
+    value_cache = v_tok.view(pages, 1, page // x, x, head_size).permute(0, 1, 2, 4, 3)
+    inputs = (
+        query,
+        key_cache.contiguous(),
+        value_cache.contiguous(),
+        torch.tensor(lengths, dtype=torch.int32, device="cuda"),
+        block_tables,
+    )
+    outputs = []
+    for wave_pairs in (True, False):
+        monkeypatch.setattr(pa_decode_gluon_module, "_GFX1250_WAVE_PAIRS", wave_pairs)
+        output = torch.zeros(
+            num_seqs * query_length,
+            group,
+            head_size,
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        pa_decode_gluon(
+            output,
+            *inputs,
+            softmax_scale=head_size**-0.5,
+            query_length=query_length,
+            max_context_partition_num=16,
+            compute_type=dtypes.fp8,
+            query_scale=query_scale,
+            key_scale=key_scale,
+            value_scale=value_scale,
+            ps=True,
+        )
+        outputs.append(output)
+    assert flags == [True, False]
+    assert not outputs[0].isnan().any()
+    torch.testing.assert_close(outputs[0], outputs[1], atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
     "case_set_name",
     [
         "normal_accuracy",

@@ -17,6 +17,8 @@ Supports:
   - One-shot output, or split partials for the PS reduce kernel
   - Merge of up to 16 split partials in a workgroup cluster (CLUSTER > 1),
     without the reduce kernel
+  - FP8 64-row programs with per-token KV scales in wave pairs (WAVE_PAIRS):
+    each warp owns 32 rows and half of each tile's tokens
 """
 
 from triton.experimental import gluon
@@ -33,6 +35,8 @@ _pa_decode_gfx1250_repr = make_kernel_repr(
         "KV_BLOCK_SIZE",
         "TILE_SIZE",
         "ONE_SHOT",
+        # The cluster launch hook expects CLUSTER_<n> at the end of the name.
+        "WAVE_PAIRS",
         "CLUSTER",
     ],
 )
@@ -553,6 +557,180 @@ def _process_tile(
     return m_new, l_acc, acc
 
 
+@gluon.jit
+def _process_pair_tile(
+    tile_idx,
+    buf,
+    q_dot,
+    q_scale,
+    m_i,
+    l_i,
+    acc,
+    v_factor,
+    k_smem,
+    v_smem,
+    ks_smem,
+    vs_smem,
+    context_length,
+    qk_scale,
+    row_valid,
+    row_pos,
+    query_seq_len,
+    HEAD_SIZE_POW2: gl.constexpr,
+    VALUE_HEAD_SIZE_POW2: gl.constexpr,
+    TILE_SIZE: gl.constexpr,
+    K_X: gl.constexpr,
+    V_X: gl.constexpr,
+    FP8_MAX_VALUE: gl.constexpr,
+    IS_CAUSAL: gl.constexpr,
+    MASK_V: gl.constexpr,
+    QK3: gl.constexpr,
+    PV3: gl.constexpr,
+    DOT_K3: gl.constexpr,
+    DOT_P3: gl.constexpr,
+    DOT_V3: gl.constexpr,
+):
+    # Wave pairs: axis 0 is the token half. Each half has its own softmax
+    # state, so the row reductions stay inside a warp.
+    HALF: gl.constexpr = TILE_SIZE // 2
+    COL3: gl.constexpr = gl.SliceLayout(1, QK3)
+    tile_start = tile_idx * TILE_SIZE
+
+    if MASK_V:  # noqa: SIM102 (constexpr, then a runtime branch)
+        if tile_start + TILE_SIZE > context_length:
+            # Slots past the context can hold NaN, and 0 * NaN is NaN. Zero
+            # them in LDS: a select on the FP8 operand costs many VGPRs.
+            VB: gl.constexpr = gl.BlockedLayout(
+                [1, 1, V_X], [1, 32, 1], [1, 4, 1], [2, 1, 0]
+            )
+            v_all = v_smem.index(buf).reshape(
+                [TILE_SIZE // V_X, VALUE_HEAD_SIZE_POW2, V_X]
+            )
+            tok = (
+                tile_start
+                + gl.arange(
+                    0, TILE_SIZE // V_X, layout=gl.SliceLayout(1, gl.SliceLayout(2, VB))
+                )[:, None, None]
+                * V_X
+                + gl.arange(0, V_X, layout=gl.SliceLayout(0, gl.SliceLayout(1, VB)))[
+                    None, None, :
+                ]
+            )
+            v_all.store(gl.where(tok < context_length, v_all.load(VB), 0.0))
+
+    # LDS K: [D/x, TILE * x] -> [2, D, HALF]
+    k_tile = (
+        k_smem.index(buf)
+        .reshape([HEAD_SIZE_POW2 // K_X, 2, HALF, K_X])
+        .permute([1, 0, 3, 2])
+        .reshape([2, HEAD_SIZE_POW2, HALF])
+        .load(DOT_K3)
+    )
+    scores = gl.amd.gfx1250.wmma(
+        q_dot, k_tile, gl.zeros([2, q_dot.shape[1], HALF], gl.float32, QK3)
+    )
+
+    # Each lane reads the scales of its own token columns from LDS.
+    cols = (
+        tile_start
+        + gl.arange(0, 2, layout=gl.SliceLayout(1, COL3))[:, None] * HALF
+        + gl.arange(0, HALF, layout=gl.SliceLayout(0, COL3))[None, :]
+    )
+    col_valid = cols < context_length
+    k_scales = gl.where(
+        col_valid, ks_smem.index(buf).reshape([2, HALF]).load(COL3), 0.0
+    )
+    v_scales = gl.where(
+        col_valid, vs_smem.index(buf).reshape([2, HALF]).load(COL3), 0.0
+    )
+    scores = scores * (k_scales * qk_scale)[:, None, :]
+    if tile_start + TILE_SIZE + query_seq_len - 1 > context_length:
+        mask = row_valid[:, :, None] & col_valid[:, None, :]
+        if IS_CAUSAL:
+            causal_ext = query_seq_len - 1 - row_pos
+            mask = mask & ((causal_ext[:, :, None] + cols[:, None, :]) < context_length)
+        scores = gl.where(mask, scores, float("-inf"))
+
+    tile_max = gl.max(scores, axis=2) * q_scale
+    m_new = gl.maximum(m_i, tile_max)
+    m_safe = gl.where(m_new == float("-inf"), 0.0, m_new)
+    alpha = gl.exp2(m_i - m_safe)
+    p = gl.exp2(scores * q_scale[:, :, None] - m_safe[:, :, None])
+    l_i = l_i * alpha + gl.sum(p, axis=2)
+
+    # One V factor per half and tile. acc holds the output divided by it.
+    # A half without valid tokens keeps the previous factor.
+    v_max = gl.max(v_scales, axis=1)
+    new_factor = gl.where(v_max > 0.0, v_max * (1.0 / FP8_MAX_VALUE), v_factor)
+    p = p * (v_scales * (1.0 / new_factor)[:, None])[:, None, :]
+
+    # LDS V: [TILE / x, Dv, x] -> [2, HALF, Dv]
+    v_tile = (
+        v_smem.index(buf)
+        .reshape([2, HALF // V_X, VALUE_HEAD_SIZE_POW2, V_X])
+        .permute([0, 1, 3, 2])
+        .reshape([2, HALF, VALUE_HEAD_SIZE_POW2])
+        .load(DOT_V3)
+    )
+    ratio = gl.convert_layout(
+        v_factor / new_factor, gl.SliceLayout(1, gl.SliceLayout(2, QK3))
+    )
+    corr = gl.convert_layout(alpha * ratio[:, None], gl.SliceLayout(2, PV3))
+    p_dot = gl.convert_layout(p.to(q_dot.dtype), DOT_P3)
+    # Rescale acc first and pass it as the WMMA accumulator.
+    acc = gl.amd.gfx1250.wmma(p_dot, v_tile, acc * corr[:, :, None])
+    return m_new, l_i, acc, new_factor
+
+
+@gluon.jit
+def _merge_pairs(
+    m_i,
+    l_i,
+    acc,
+    v_factor,
+    BLOCK_M: gl.constexpr,
+    VALUE_HEAD_SIZE_POW2: gl.constexpr,
+    ROW_LAYOUT: gl.constexpr,
+    OUT_LAYOUT: gl.constexpr,
+    PV3: gl.constexpr,
+):
+    # Merge the two token halves once. Both halves write (acc * factor, m, l)
+    # to LDS, then the warps read their rows of both halves.
+    factor = gl.convert_layout(v_factor, gl.SliceLayout(1, gl.SliceLayout(2, PV3)))
+    flat: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0])
+    acc_smem = gl.allocate_shared_memory(
+        gl.float32,
+        [2 * BLOCK_M, VALUE_HEAD_SIZE_POW2],
+        flat,
+        gl.reshape(acc * factor[:, None, None], [2 * BLOCK_M, VALUE_HEAD_SIZE_POW2]),
+    )
+    vec: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[0])
+    m_smem = gl.allocate_shared_memory(
+        gl.float32, [2 * BLOCK_M], vec, gl.reshape(m_i, [2 * BLOCK_M])
+    )
+    l_smem = gl.allocate_shared_memory(
+        gl.float32, [2 * BLOCK_M], vec, gl.reshape(l_i, [2 * BLOCK_M])
+    )
+    m0 = m_smem.slice(0, BLOCK_M).load(ROW_LAYOUT)
+    m1 = m_smem.slice(BLOCK_M, BLOCK_M).load(ROW_LAYOUT)
+    m_all = gl.maximum(m0, m1)
+    m_safe = gl.where(m_all == float("-inf"), 0.0, m_all)
+    w0 = gl.exp2(m0 - m_safe)
+    w1 = gl.exp2(m1 - m_safe)
+    l_all = (
+        l_smem.slice(0, BLOCK_M).load(ROW_LAYOUT) * w0
+        + l_smem.slice(BLOCK_M, BLOCK_M).load(ROW_LAYOUT) * w1
+    )
+    OUT_ROW: gl.constexpr = gl.SliceLayout(1, OUT_LAYOUT)
+    out = (
+        acc_smem.slice(0, BLOCK_M).load(OUT_LAYOUT)
+        * gl.convert_layout(w0, OUT_ROW)[:, None]
+        + acc_smem.slice(BLOCK_M, BLOCK_M).load(OUT_LAYOUT)
+        * gl.convert_layout(w1, OUT_ROW)[:, None]
+    )
+    return m_all, l_all, out
+
+
 @gluon.jit(repr=_pa_decode_gfx1250_repr)
 def _pa_decode_gluon_gfx1250(
     exp_sums_ptr,  # [num_seqs, num_kv_heads, max_parts, query_length * group_size]
@@ -620,6 +798,7 @@ def _pa_decode_gluon_gfx1250(
     TILE_SIZE: gl.constexpr,
     NUM_BUFFERS: gl.constexpr,
     CLUSTER: gl.constexpr,
+    WAVE_PAIRS: gl.constexpr = False,
 ):
     NUM_WARPS: gl.constexpr = 4
     WARP_SIZE: gl.constexpr = 32
@@ -678,6 +857,36 @@ def _pa_decode_gluon_gfx1250(
     )
     ROW_QK: gl.constexpr = gl.SliceLayout(1, QK_LAYOUT)
     ROW_PV: gl.constexpr = gl.SliceLayout(1, PV_LAYOUT)
+    if WAVE_PAIRS:
+        # FP8 64-row programs in wave pairs, as FlyDSL: warp 2 g + p owns rows
+        # [32 g, 32 g + 32) and tokens [64 p, 64 p + 64) of each tile. Each
+        # K/V read from LDS feeds two WMMAs, and each lane reads 32 scales.
+        gl.static_assert(IS_FP8 and KV_QUANT_MODE == 1 and BLOCK_M == 64)
+        gl.static_assert(TILE_SIZE == 128 and TILE_SIZE <= KV_BLOCK_SIZE)
+        gl.static_assert(VALUE_TRANSPOSED and SLIDING_WINDOW == 0)
+        gl.static_assert(HEAD_SIZE == 128 and VALUE_HEAD_SIZE == 128)
+        # Axis 0 is the token half. Registers: M tile + 1, then the N tiles.
+        QK3: gl.constexpr = gl.amd.AMDWMMALayout(
+            version=3,
+            transposed=True,
+            warp_bases=[[1, 0, 0], [0, 2, 0]],
+            reg_bases=[[0, 1, 0], [0, 0, 1], [0, 0, 2]],
+            instr_shape=[16, 16, 128],
+            rank=3,
+        )
+        PV3: gl.constexpr = gl.amd.AMDWMMALayout(
+            version=3,
+            transposed=True,
+            warp_bases=[[1, 0, 0], [0, 2, 0]],
+            reg_bases=[[0, 1, 0], [0, 0, 1], [0, 0, 2], [0, 0, 4]],
+            instr_shape=[16, 16, 64],
+            rank=3,
+        )
+        DOT_Q3: gl.constexpr = gl.DotOperandLayout(0, QK3, K_WIDTH)
+        DOT_K3: gl.constexpr = gl.DotOperandLayout(1, QK3, K_WIDTH)
+        DOT_P3: gl.constexpr = gl.DotOperandLayout(0, PV3, K_WIDTH)
+        DOT_V3: gl.constexpr = gl.DotOperandLayout(1, PV3, K_WIDTH)
+        ROW3: gl.constexpr = gl.SliceLayout(2, QK3)
 
     K_SMEM_LAYOUT: gl.constexpr = gl.SwizzledSharedLayout(
         vec=1, per_phase=1, max_phase=1, order=[2, 1, 0]
@@ -744,11 +953,40 @@ def _pa_decode_gluon_gfx1250(
         + q_head[:, None] * stride_query_group_size
         + q_cols[None, :]
     )
-    q = gl.load(
-        query_ptr + q_offsets,
-        mask=q_row_valid[:, None] & (q_cols[None, :] < head_size),
-        other=0.0,
-    )
+    if WAVE_PAIRS:
+        # Load Q once for each token half, [2, M, D], so that it needs no
+        # 2D -> 3D conversion.
+        Q3_LAYOUT: gl.constexpr = gl.BlockedLayout(
+            [1, 1, 16], [1, 4, 8], [2, 2, 1], [2, 1, 0]
+        )
+        q_half = gl.arange(0, 2, layout=gl.SliceLayout(1, gl.SliceLayout(2, Q3_LAYOUT)))
+        q_rows3 = gl.arange(
+            0, BLOCK_M, layout=gl.SliceLayout(0, gl.SliceLayout(2, Q3_LAYOUT))
+        )
+        q_cols3 = gl.arange(
+            0, HEAD_SIZE_POW2, layout=gl.SliceLayout(0, gl.SliceLayout(1, Q3_LAYOUT))
+        )
+        q_pos3 = query_begin + q_rows3 // ONE_QUERY_GROUP_SIZE_POW2
+        q_head3 = q_rows3 % ONE_QUERY_GROUP_SIZE_POW2
+        q_ok3 = (q_pos3 < query_end) & (q_head3 < query_group_size)
+        q = gl.load(
+            query_ptr
+            + sequence_idx.to(gl.int64) * stride_query_bs
+            + kv_head_idx * stride_query_kv_head
+            + (q_pos3 * stride_query_qlen + q_head3 * stride_query_group_size)[
+                None, :, None
+            ]
+            + q_cols3[None, None, :]
+            + 0 * q_half[:, None, None],
+            mask=q_ok3[None, :, None],
+            other=0.0,
+        )
+    else:
+        q = gl.load(
+            query_ptr + q_offsets,
+            mask=q_row_valid[:, None] & (q_cols[None, :] < head_size),
+            other=0.0,
+        )
 
     qk_scale = softmax_scale * LOG2E
     if QUERY_QUANT_MODE == 0:
@@ -778,6 +1016,32 @@ def _pa_decode_gluon_gfx1250(
     else:
         l_acc = gl.full([BLOCK_M], 0.0, dtype=gl.float32, layout=ROW_QK)
     acc = gl.zeros([BLOCK_M, VALUE_HEAD_SIZE_POW2], dtype=gl.float32, layout=PV_LAYOUT)
+    if WAVE_PAIRS:
+        # State per (token half, row); the halves merge after the loop.
+        m3 = gl.full([2, BLOCK_M], float("-inf"), gl.float32, ROW3)
+        l3 = gl.zeros([2, BLOCK_M], gl.float32, ROW3)
+        acc3 = gl.zeros([2, BLOCK_M, VALUE_HEAD_SIZE_POW2], gl.float32, PV3)
+        v_factor3 = gl.full(
+            [2], 1.0, gl.float32, gl.SliceLayout(1, gl.SliceLayout(1, QK3))
+        )
+        # Rows of both halves, computed in ROW3: no layout conversion.
+        rows3 = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(0, ROW3))[None, :] + 0 * (
+            gl.arange(0, 2, layout=gl.SliceLayout(1, ROW3))[:, None]
+        )
+        row_pos3 = query_begin + rows3 // ONE_QUERY_GROUP_SIZE_POW2
+        row_head3 = rows3 % ONE_QUERY_GROUP_SIZE_POW2
+        row_valid3 = (row_pos3 < query_end) & (row_head3 < query_group_size)
+        q_scale3 = gl.full([2, BLOCK_M], 1.0, gl.float32, ROW3)
+        if QUERY_QUANT_MODE == 1:
+            q_scale3 = gl.load(
+                query_scale
+                + sequence_idx * stride_query_scale_bs
+                + row_pos3 * stride_query_scale_qlen
+                + kv_head_idx * stride_query_scale_kv_head
+                + row_head3,
+                mask=row_valid3,
+                other=1.0,
+            ).to(gl.float32)
     if DEFER_ROW_SUM:
         # Per-warp partial row maxima (and V scale maxima) for the exchange.
         if KV_QUANT_MODE == 1 and IS_FP8:
@@ -796,7 +1060,7 @@ def _pa_decode_gluon_gfx1250(
             )
     else:
         stats_smem = None
-    if KV_QUANT_MODE == 1:
+    if KV_QUANT_MODE == 1 and not WAVE_PAIRS:
         # K and V per-token scales of one tile, for the layout exchange.
         scale_smem = gl.allocate_shared_memory(
             gl.float32,
@@ -894,10 +1158,11 @@ def _pa_decode_gluon_gfx1250(
                     V_SMEM_LAYOUT,
                 )
 
-        # Per-token KV scales with warps on columns (up to 32 rows): TDM loads
-        # into LDS next to K and V, which removes the register path and its
-        # LDS exchange. With warps on rows, the register path is faster.
-        SCALE_TDM: gl.constexpr = KV_QUANT_MODE == 1 and DEFER_ROW_SUM
+        # Per-token KV scales with warps on columns (up to 32 rows) or in wave
+        # pairs: TDM loads into LDS next to K and V, which removes the register
+        # path and its LDS exchange. With warps on rows only, the register path
+        # is faster.
+        SCALE_TDM: gl.constexpr = KV_QUANT_MODE == 1 and (DEFER_ROW_SUM or WAVE_PAIRS)
         SCALE_REG_MODE: gl.constexpr = -1 if SCALE_TDM else KV_QUANT_MODE
         ks_desc = k_desc
         vs_desc = v_desc
@@ -945,7 +1210,11 @@ def _pa_decode_gluon_gfx1250(
                 )  # fmt: skip
         # Q was loaded before the KV TDM loads: convert it now, so that its
         # load and the first KV loads are in flight together.
-        q_dot = gl.convert_layout(q.to(COMPUTE_TYPE), DOT_Q_LAYOUT)
+        if WAVE_PAIRS:
+            # Both token halves use all rows of Q: [M, D] -> [2, M, D].
+            q_dot = gl.convert_layout(q.to(COMPUTE_TYPE), DOT_Q3)
+        else:
+            q_dot = gl.convert_layout(q.to(COMPUTE_TYPE), DOT_Q_LAYOUT)
         # Per-token scales: page ids two tiles ahead, scale loads one tile
         # ahead, conversion when the tile is processed.
         scale_pages = _load_scale_pages(
@@ -1006,28 +1275,38 @@ def _pa_decode_gluon_gfx1250(
                 TILE_SIZE,
             )
             gl.amd.gfx1250.tdm.async_wait(TDM_OPS * (NUM_BUFFERS - 1))
-            if SCALE_TDM:
-                k_scales, v_scales = _read_tile_scales(
-                    ks_smem,
-                    vs_smem,
-                    i % NUM_BUFFERS,
-                    tile_idx,
-                    context_length,
-                    TILE_SIZE,
-                    QK_LAYOUT,
-                )
-            m_i, l_acc, acc = _process_tile(
-                tile_idx, i % NUM_BUFFERS, None, None, k_scales, v_scales, q_dot,
-                m_i, l_acc, acc, k_smem, v_smem, stats_smem, block_tables_base, last_page, context_length,
-                window_lo, qk_scale, row_valid, row_pos, per_token_q_scale,
-                key_scale_value, value_scale_value, kv_head_idx, query_seq_len,
-                COMPUTE_TYPE, BLOCK_M, HEAD_SIZE_POW2, VALUE_HEAD_SIZE_POW2,
-                KV_BLOCK_SIZE, TILE_SIZE, K_X, V_X, VALUE_TRANSPOSED,
-                QUERY_QUANT_MODE, KV_QUANT_MODE, IS_FP8, FP8_MAX_VALUE, IS_CAUSAL,
-                SLIDING_WINDOW, False, True, KV_GATHER,
-                QK_LAYOUT, PV_LAYOUT, DOT_K_LAYOUT, DOT_P_LAYOUT, DOT_V_LAYOUT,
-                DEFER_ROW_SUM,
-            )  # fmt: skip
+            if WAVE_PAIRS:
+                m3, l3, acc3, v_factor3 = _process_pair_tile(
+                    tile_idx, i % NUM_BUFFERS, q_dot, q_scale3, m3, l3, acc3,
+                    v_factor3, k_smem, v_smem, ks_smem, vs_smem, context_length,
+                    qk_scale, row_valid3, row_pos3, query_seq_len,
+                    HEAD_SIZE_POW2, VALUE_HEAD_SIZE_POW2, TILE_SIZE, K_X, V_X,
+                    FP8_MAX_VALUE, IS_CAUSAL, False,
+                    QK3, PV3, DOT_K3, DOT_P3, DOT_V3,
+                )  # fmt: skip
+            else:
+                if SCALE_TDM:
+                    k_scales, v_scales = _read_tile_scales(
+                        ks_smem,
+                        vs_smem,
+                        i % NUM_BUFFERS,
+                        tile_idx,
+                        context_length,
+                        TILE_SIZE,
+                        QK_LAYOUT,
+                    )
+                m_i, l_acc, acc = _process_tile(
+                    tile_idx, i % NUM_BUFFERS, None, None, k_scales, v_scales, q_dot,
+                    m_i, l_acc, acc, k_smem, v_smem, stats_smem, block_tables_base, last_page, context_length,
+                    window_lo, qk_scale, row_valid, row_pos, per_token_q_scale,
+                    key_scale_value, value_scale_value, kv_head_idx, query_seq_len,
+                    COMPUTE_TYPE, BLOCK_M, HEAD_SIZE_POW2, VALUE_HEAD_SIZE_POW2,
+                    KV_BLOCK_SIZE, TILE_SIZE, K_X, V_X, VALUE_TRANSPOSED,
+                    QUERY_QUANT_MODE, KV_QUANT_MODE, IS_FP8, FP8_MAX_VALUE, IS_CAUSAL,
+                    SLIDING_WINDOW, False, True, KV_GATHER,
+                    QK_LAYOUT, PV_LAYOUT, DOT_K_LAYOUT, DOT_P_LAYOUT, DOT_V_LAYOUT,
+                    DEFER_ROW_SUM,
+                )  # fmt: skip
             if i + NUM_BUFFERS < num_tiles:
                 _issue_tile_load(
                     tile_idx + NUM_BUFFERS, i % NUM_BUFFERS, k_desc, v_desc, k_smem,
@@ -1065,31 +1344,43 @@ def _pa_decode_gluon_gfx1250(
                     TILE_SIZE,
                 )
                 gl.amd.gfx1250.tdm.async_wait(TDM_OPS * (NUM_BUFFERS - 2 - j))
-                if SCALE_TDM:
-                    k_scales, v_scales = _read_tile_scales(
-                        ks_smem,
-                        vs_smem,
-                        i % NUM_BUFFERS,
-                        split_tile_start + i,
-                        context_length,
-                        TILE_SIZE,
-                        QK_LAYOUT,
-                    )
-                # The last tile can hold slots past the context: mask V.
-                m_i, l_acc, acc = _process_tile(
-                    split_tile_start + i, i % NUM_BUFFERS, None, None, k_scales,
-                    v_scales, q_dot, m_i, l_acc, acc, k_smem, v_smem, stats_smem, block_tables_base, last_page, context_length,
-                window_lo, qk_scale, row_valid, row_pos, per_token_q_scale,
-                key_scale_value, value_scale_value, kv_head_idx, query_seq_len,
-                COMPUTE_TYPE, BLOCK_M, HEAD_SIZE_POW2, VALUE_HEAD_SIZE_POW2,
-                KV_BLOCK_SIZE, TILE_SIZE, K_X, V_X, VALUE_TRANSPOSED,
-                QUERY_QUANT_MODE, KV_QUANT_MODE, IS_FP8, FP8_MAX_VALUE, IS_CAUSAL,
-                SLIDING_WINDOW,
-                    j == NUM_BUFFERS - 2, True, KV_GATHER,
-                    QK_LAYOUT, PV_LAYOUT, DOT_K_LAYOUT, DOT_P_LAYOUT, DOT_V_LAYOUT,
-                DEFER_ROW_SUM,
-                )  # fmt: skip
-    elif num_tiles > 0:
+                if WAVE_PAIRS:
+                    # The last tile can hold slots past the context: mask V.
+                    m3, l3, acc3, v_factor3 = _process_pair_tile(
+                        split_tile_start + i, i % NUM_BUFFERS, q_dot, q_scale3, m3,
+                        l3, acc3, v_factor3, k_smem, v_smem, ks_smem, vs_smem,
+                        context_length, qk_scale, row_valid3, row_pos3,
+                        query_seq_len, HEAD_SIZE_POW2, VALUE_HEAD_SIZE_POW2,
+                        TILE_SIZE, K_X, V_X, FP8_MAX_VALUE, IS_CAUSAL,
+                        j == NUM_BUFFERS - 2,
+                        QK3, PV3, DOT_K3, DOT_P3, DOT_V3,
+                    )  # fmt: skip
+                else:
+                    if SCALE_TDM:
+                        k_scales, v_scales = _read_tile_scales(
+                            ks_smem,
+                            vs_smem,
+                            i % NUM_BUFFERS,
+                            split_tile_start + i,
+                            context_length,
+                            TILE_SIZE,
+                            QK_LAYOUT,
+                        )
+                    # The last tile can hold slots past the context: mask V.
+                    m_i, l_acc, acc = _process_tile(
+                        split_tile_start + i, i % NUM_BUFFERS, None, None, k_scales,
+                        v_scales, q_dot, m_i, l_acc, acc, k_smem, v_smem, stats_smem, block_tables_base, last_page, context_length,
+                    window_lo, qk_scale, row_valid, row_pos, per_token_q_scale,
+                    key_scale_value, value_scale_value, kv_head_idx, query_seq_len,
+                    COMPUTE_TYPE, BLOCK_M, HEAD_SIZE_POW2, VALUE_HEAD_SIZE_POW2,
+                    KV_BLOCK_SIZE, TILE_SIZE, K_X, V_X, VALUE_TRANSPOSED,
+                    QUERY_QUANT_MODE, KV_QUANT_MODE, IS_FP8, FP8_MAX_VALUE, IS_CAUSAL,
+                    SLIDING_WINDOW,
+                        j == NUM_BUFFERS - 2, True, KV_GATHER,
+                        QK_LAYOUT, PV_LAYOUT, DOT_K_LAYOUT, DOT_P_LAYOUT, DOT_V_LAYOUT,
+                    DEFER_ROW_SUM,
+                    )  # fmt: skip
+    elif not USE_TDM and num_tiles > 0:
         q_dot = gl.convert_layout(q.to(COMPUTE_TYPE), DOT_Q_LAYOUT)
         # ==================== Small pages: register gather ====================
         # Issue the loads of tile i+1 before the math of tile i.
@@ -1179,6 +1470,11 @@ def _pa_decode_gluon_gfx1250(
                 DEFER_ROW_SUM,
             )  # fmt: skip
 
+    if WAVE_PAIRS:
+        m_i, l_acc, acc = _merge_pairs(
+            m3, l3, acc3, v_factor3, BLOCK_M, VALUE_HEAD_SIZE_POW2, ROW_QK,
+            PV_LAYOUT, PV3,
+        )  # fmt: skip
     if DEFER_ROW_SUM:
         l_i = gl.sum(l_acc, axis=1)
     else:

@@ -146,6 +146,40 @@ _GFX1250_CLUSTER = (
     and _install_gfx1250_cluster_hook()
 )
 _GFX1250_MAX_CLUSTER = 16
+# Run FP8 64-row programs in wave pairs. Set AITER_PA_GFX1250_WAVE_PAIRS=0 to
+# use the kernel with warps on rows.
+_GFX1250_WAVE_PAIRS = os.environ.get("AITER_PA_GFX1250_WAVE_PAIRS", "1") != "0"
+
+
+def _gfx1250_wave_pairs(
+    fp8,
+    per_token_kv,
+    rows_per_program,
+    kv_block_size,
+    value_transposed,
+    sliding_window,
+    head_size,
+    value_head_size,
+):
+    """Whether the gfx1250 kernel runs this call in wave pairs.
+
+    Wave pairs take FP8 Q/K/V with per-token KV scales, 64 rows per program,
+    pages of 128 tokens or more, a 5D V cache, no sliding window and head
+    sizes of 128. They use about 500 VGPRs, so two CTAs fit on a CU. The
+    split count decides if they are used: see _gfx1250_wave_pair_splits.
+    """
+    return (
+        _IS_GFX1250
+        and _GFX1250_WAVE_PAIRS
+        and fp8
+        and per_token_kv
+        and rows_per_program == 64
+        and kv_block_size >= 128
+        and value_transposed
+        and sliding_window == 0
+        and head_size == 128
+        and value_head_size == 128
+    )
 
 
 def pa_decode_gluon_supports_arch() -> bool:
@@ -193,6 +227,21 @@ def _gfx1250_recommended_splits(
         longer = _pow2_floor(max(1, max_context_length // min_tokens))
         if splits > longer and programs * longer * 2 >= num_cu:
             splits = longer
+    return splits
+
+
+def _gfx1250_wave_pair_splits(programs, max_context_length):
+    """Split count for wave pairs, or 0 when the warps-on-rows kernel is faster.
+
+    The target is two CTAs per CU, not rounded to a power of two. Wave pairs
+    are faster from about 8 tiles of 128 tokens per split. MiniMax-M3 MTP
+    verify sweeps (graph time, reduce included): bs3 64K +11%, bs3 128K and
+    bs8 64K even, bs8 128K -14%, bs3 220K -18%.
+    """
+    num_cu = torch.cuda.get_device_properties().multi_processor_count
+    splits = max(1, min(256, 2 * num_cu // programs))
+    if triton.cdiv(max_context_length, 128) < 8 * splits:
+        return 0
     return splits
 
 
@@ -4703,6 +4752,7 @@ def _paged_attention_decode_v2_with_dot_kernel_reshape_wrapper(
     CDNA_VERSION,
     final_output=None,
     CLUSTER=1,
+    WAVE_PAIRS=False,
 ):
     """
     Wrapper function for paged attention decode kernel with dynamic kernel selection.
@@ -4762,6 +4812,8 @@ def _paged_attention_decode_v2_with_dot_kernel_reshape_wrapper(
                 if ctas >= 2 * num_cu and split_tokens <= 256:
                     TILE_SIZE = 64
         value_x = 16 // value_cache_ptr.dtype.itemsize if VALUE_TRANSPOSED else 1
+        # pa_decode_gluon selects wave pairs together with the split count.
+        assert not WAVE_PAIRS or (BLOCK_M == 64 and TILE_SIZE == 128)
         if CLUSTER > 1:
             # The splits are the CTAs of a cluster. The launcher multiplies x
             # by the cluster size.
@@ -4838,6 +4890,7 @@ def _paged_attention_decode_v2_with_dot_kernel_reshape_wrapper(
             # Three LDS stages measured slower than two on gfx1250.
             NUM_BUFFERS=2,
             CLUSTER=CLUSTER,
+            WAVE_PAIRS=WAVE_PAIRS,
             num_warps=4,
         )
         return
@@ -5469,6 +5522,7 @@ def pa_decode_gluon(
                 "temporary_output must have stride 1 in its last dimension"
             )
 
+    wave_pairs = False
     if _IS_GFX1250 and not one_shot:
         # gfx1250 chooses its own split count; the caller's count is tuned for
         # CDNA (at most 32). A caller count of 1 (one-shot) is kept. The
@@ -5504,6 +5558,22 @@ def pa_decode_gluon(
                 **split_kwargs,
             ),
         )
+        if _gfx1250_wave_pairs(
+            compute_type == aiter.dtypes.fp8,
+            key_scale is not None and key_scale.numel() > 1,
+            rows_per_program,
+            kv_block_size,
+            value_cache.dim() == 5,
+            sliding_window,
+            head_size,
+            value_head_size,
+        ):
+            pair_splits = _gfx1250_wave_pair_splits(
+                batch_size * num_kv_heads * row_groups, max_context_length
+            )
+            if pair_splits:
+                wave_pairs = True
+                splits = pair_splits
         if sliding_window > 0:
             # The window spans at most this many 128-token tiles.
             splits = min(splits, triton.cdiv(sliding_window + query_length, 128) + 1)
@@ -5746,6 +5816,7 @@ def pa_decode_gluon(
         CDNA_VERSION=cdna_version,
         final_output=output_5d,
         CLUSTER=cluster,
+        WAVE_PAIRS=wave_pairs,
     )
     # output is already reshaped via output_5d view
     if not one_shot and cluster == 1:
