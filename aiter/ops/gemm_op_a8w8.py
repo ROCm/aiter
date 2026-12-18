@@ -112,6 +112,7 @@ def gen_gemm_a8w8_bpreshuffle_ck_fake_tensors(
     "module_gemm_a8w8_bpreshuffle",
     fc_name="gemm_a8w8_bpreshuffle",
     gen_fake=gen_gemm_a8w8_bpreshuffle_ck_fake_tensors,
+    direct_eager=True,
 )
 def gemm_a8w8_bpreshuffle_ck(
     XQ: torch.Tensor,
@@ -120,7 +121,10 @@ def gemm_a8w8_bpreshuffle_ck(
     w_scale: torch.Tensor,
     Out: torch.Tensor,
     splitK: int = 0,
-) -> torch.Tensor: ...
+) -> torch.Tensor:
+    """Tensors must be dense (strided) and carry no neg or conj bit: a plain
+    eager call runs this op's body without the torch.ops dispatch, and nothing
+    on that path checks either."""
 
 
 def gen_gemm_a8w8_bpreshuffle_cktile_fake_tensors(
@@ -138,6 +142,7 @@ def gen_gemm_a8w8_bpreshuffle_cktile_fake_tensors(
     "module_gemm_a8w8_bpreshuffle_cktile",
     fc_name="gemm_a8w8_bpreshuffle_cktile",
     gen_fake=gen_gemm_a8w8_bpreshuffle_cktile_fake_tensors,
+    direct_eager=True,
 )
 def gemm_a8w8_bpreshuffle_cktile(
     XQ: Tensor,
@@ -146,7 +151,10 @@ def gemm_a8w8_bpreshuffle_cktile(
     w_scale: Tensor,
     out: Tensor,
     splitK: int = 0,
-) -> Tensor: ...
+) -> Tensor:
+    """Tensors must be dense (strided) and carry no neg or conj bit: a plain
+    eager call runs this op's body without the torch.ops dispatch, and nothing
+    on that path checks either."""
 
 
 def _ck_bpreshuffle_output_fits(m: int, n: int, out_elem_bytes: int) -> bool:
@@ -289,24 +297,37 @@ def gemm_a8w8_blockscale_flydsl(
     isBpreshuffled: bool = False,
 ) -> Tensor:
     # A tuned FlyDSL row must execute FlyDSL, never silently select another backend.
-    gfx = get_gfx()
-    assert gfx == "gfx950", f"FlyDSL blockscale only supports gfx950, got {gfx}"
-    assert Out.dtype in (
-        dtypes.bf16,
-        dtypes.fp16,
-    ), f"FlyDSL blockscale only supports BF16/FP16 output, got {Out.dtype}"
-    assert x_scale.dtype == dtypes.fp32 and w_scale.dtype == dtypes.fp32, (
-        "FlyDSL blockscale requires FP32 scales, "
-        f"got x_scale={x_scale.dtype}, w_scale={w_scale.dtype}"
-    )
+    kernel_name = str(config.get("kernelName", ""))
     try:
         from .flydsl.gemm_a8w8_blockscale import (
             is_supported,
             run_gemm_a8w8_blockscale,
         )
+        from .flydsl.gemm_tune.flydsl_gemm_a8w8_blockscale_common import (
+            kernels_by_name,
+        )
 
-        assert is_supported(XQ, WQ, Out, isBpreshuffled), (
-            "Unsupported shape, dtype or device for FlyDSL blockscale: "
+        ki = kernels_by_name.get(kernel_name)
+        if ki is None:
+            raise ValueError(f"Unknown FlyDSL blockscale kernel: {kernel_name!r}")
+        if ki.preshuffle_b != isBpreshuffled:
+            raise ValueError("FlyDSL blockscale kernelName does not match the B layout")
+        # The named kernel's arch must be the device's: IDs 0/1 are the gfx950
+        # kernel, IDs 2/3 the gfx942 one.
+        gfx = get_gfx()
+        assert (
+            gfx == ki.gfx
+        ), f"FlyDSL blockscale kernel {kernel_name} runs on {ki.gfx}, got {gfx}"
+        assert Out.dtype in (
+            dtypes.bf16,
+            dtypes.fp16,
+        ), f"FlyDSL blockscale only supports BF16/FP16 output, got {Out.dtype}"
+        assert x_scale.dtype == dtypes.fp32 and w_scale.dtype == dtypes.fp32, (
+            "FlyDSL blockscale requires FP32 scales, "
+            f"got x_scale={x_scale.dtype}, w_scale={w_scale.dtype}"
+        )
+        assert is_supported(XQ, WQ, Out, isBpreshuffled, kernel_name), (
+            f"Unsupported shape, dtype or device for FlyDSL blockscale {kernel_name}: "
             f"XQ={tuple(XQ.shape)}/{XQ.dtype}/{XQ.device}, "
             f"WQ={tuple(WQ.shape)}/{WQ.dtype}/{WQ.device}, "
             f"Out={tuple(Out.shape)}/{Out.dtype}/{Out.device}, "
@@ -318,7 +339,7 @@ def gemm_a8w8_blockscale_flydsl(
             x_scale,
             w_scale,
             Out,
-            str(config.get("kernelName", "")),
+            kernel_name,
             isBpreshuffled,
         )
     except ImportError as exc:
@@ -1027,7 +1048,7 @@ def _warn_bias_overrides_tuned_row(
 # INT8 choices are made beneath it. The torch_compile_guard sits outside the
 # route, as on fused_moe_ and mhc_pre, so a compiling caller still sees one
 # opaque op and the route runs inside it.
-@torch_compile_guard(gen_fake=gemm_a8w8_bpreshuffle_fake)
+@torch_compile_guard(gen_fake=gemm_a8w8_bpreshuffle_fake, direct_eager=True)
 @_route(op="gemm_a8w8_bpreshuffle")
 def gemm_a8w8_bpreshuffle(
     XQ: Tensor,
@@ -1057,6 +1078,10 @@ def gemm_a8w8_bpreshuffle(
             FP8 rejects a bias.
         dtype: output dtype; ``bf16`` or ``fp16``.
         check: AITER's own debug flag; a provider may ignore it.
+
+    Tensors must be dense (strided) and carry no neg or conj bit: a plain
+    eager call runs this op's body without the torch.ops dispatch, and nothing
+    on that path checks either.
 
     The gfx950 INT8 path uses the 4-wave FlyDSL kernel with INT32
     accumulation, FP32 row/column scales, and BF16 output. Untuned supported
