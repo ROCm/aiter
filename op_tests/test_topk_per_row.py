@@ -3185,12 +3185,170 @@ def test_sampled_stable_contract():
     print("[sampled_stable] PASS")
 
 
+def test_flydsl_single_pass_rows():
+    """gfx950 single-pass sampled-bound top-k (kernels/topk/radix_topk_single_pass.py).
+
+    The one-block entry takes the single-pass kernel for gfx950 unpacked
+    unstable indices-only calls with 4096 < width <= 262144 and
+    k <= single_pass_max_k(width).  Check it exactly on standard-normal rows,
+    -inf masks, heavy ties, a constant row, a sparse row, sorted rows, a
+    NaN/inf mix, full and causal lengths, the gate edges and NaN/+-0 ordering.
+    """
+    if get_gfx_runtime() != "gfx950":
+        print("[flydsl_single_pass_rows] gfx950 only; skip")
+        return
+    torch.set_default_device("cuda:0")
+    cases = [
+        ("prefill", 4, 4097, 512, "randn", "full"),
+        ("prefill", 4, 8192, 2048, "randn", "causal"),
+        ("prefill", 8, 32768, 512, "mask", "full"),
+        ("prefill", 8, 32768, 2048, "ties", "full"),
+        ("prefill", 4, 142016, 512, "const", "causal"),
+        ("prefill", 4, 142016, 2048, "randn", "full"),
+        ("prefill", 4, 142016, 3072, "randn", "full"),
+        ("decode", 8, 16384, 512, "randn", "full"),
+        ("decode", 8, 142016, 2048, "mask", "causal"),
+        ("decode", 4, 142016, 2048, "ties", "full"),
+        ("decode", 4, 142016, 512, "ties16", "causal"),
+        ("decode", 4, 142016, 512, "neginf99", "causal"),
+        ("decode", 4, 142016, 512, "sorted", "full"),
+        ("decode", 4, 142016, 512, "sorted", "full"),
+        ("decode", 4, 142016, 512, "nanmix", "causal"),
+        ("decode", 4, 16384, 512, "sparse", "full"),
+        ("decode", 4, 142016, 512, "few_large", "full"),
+        ("prefill", 4, 8192, 512, "special", "causal"),
+        ("prefill", 4, 4096, 512, "randn", "full"),
+    ]
+    rows = []
+    for index, (mode, num_rows, width, top_k, data, lens) in enumerate(cases):
+        gen = torch.Generator(device="cuda").manual_seed(width + top_k + num_rows)
+        if data == "randn":
+            logits = torch.randn(num_rows, width, generator=gen)
+        elif data == "mask":
+            logits = torch.randn(num_rows, width, generator=gen).masked_fill(
+                torch.rand(num_rows, width, generator=gen) < 0.875, float("-inf")
+            )
+        elif data == "ties":
+            logits = torch.randint(0, 64, (num_rows, width), generator=gen).float()
+        elif data == "ties16":
+            logits = torch.randint(0, 16, (num_rows, width), generator=gen).float()
+        elif data == "const":
+            logits = torch.full((num_rows, width), 1.5)
+        elif data == "neginf99":
+            logits = torch.randn(num_rows, width, generator=gen).masked_fill(
+                torch.rand(num_rows, width, generator=gen) < 0.99, float("-inf")
+            )
+        elif data == "sorted":
+            logits = torch.randn(1, width, generator=gen).expand(num_rows, width)
+            logits = torch.sort(logits, dim=1, descending=index % 2 == 0).values
+            logits = logits.contiguous()
+        elif data == "nanmix":
+            logits = torch.randn(num_rows, width, generator=gen)
+            draw = torch.rand(num_rows, width, generator=gen)
+            logits = logits.masked_fill(draw < 0.3, float("nan"))
+            logits = logits.masked_fill((draw >= 0.3) & (draw < 0.5), float("inf"))
+            logits = logits.masked_fill((draw >= 0.5) & (draw < 0.7), float("-inf"))
+        elif data == "sparse":
+            logits = torch.zeros(num_rows, width)
+            for chunk in range(4):
+                logits[:, chunk * 512 : chunk * 512 + 64] = 1.0
+        elif data == "few_large":
+            logits = torch.zeros(num_rows, width)
+            logits[:, :100] = 100.0
+        else:
+            logits = torch.randn(num_rows, width, generator=gen)
+            logits[:, 7] = float("nan")
+            logits[:, 13] = -float("nan")
+            logits[:, 2000] = float("inf")
+            logits[:, 2001] = float("-inf")
+            logits[:, 2002] = 0.0
+            logits[:, 2003] = -0.0
+            logits[:, width - 1] = float("nan")
+        row_lens = (
+            torch.linspace(1, width, num_rows).round().to(torch.int32)
+            if lens == "causal"
+            else torch.full((num_rows,), width, dtype=torch.int32)
+        )
+        indices = torch.empty((num_rows, top_k), dtype=torch.int32)
+        if mode == "prefill":
+            starts = torch.zeros(num_rows, dtype=torch.int32)
+            aiter.flydsl_radix_topk_one_block_prefill(
+                logits,
+                starts,
+                row_lens,
+                indices,
+                None,
+                num_rows,
+                width,
+                1,
+                top_k,
+                False,
+            )
+        else:
+            aiter.flydsl_radix_topk_one_block_decode(
+                logits, 1, row_lens, indices, num_rows, width, 1, top_k, False, None
+            )
+        rows.append(
+            {
+                "mode": mode,
+                "rows": num_rows,
+                "width": width,
+                "k": top_k,
+                "data": data,
+                "lens": lens,
+                "all_close": _single_pass_selection_ok(
+                    logits, row_lens, indices, top_k
+                ),
+            }
+        )
+    df = pd.DataFrame(rows)
+    df_md = df.to_markdown(index=False)
+    aiter.logger.info("flydsl single-pass summary (markdown):\n%s", df_md)
+    assert df["all_close"].all(), f"flydsl single-pass mismatch:\n{df_md}"
+    print("[flydsl_single_pass_rows] PASS")
+
+
+def _single_pass_keys(x):
+    """The kernel's order: larger key is larger value, every NaN above +inf,
+    -0.0 below +0.0."""
+    bits = x.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    ords = bits ^ ((bits >> 31) * 0x7FFFFFFF)
+    keys = ords ^ 0x80000000
+    return torch.where((bits & 0x7FFFFFFF) > 0x7F800000, 0xFFFFFFFF, keys)
+
+
+def _single_pass_selection_ok(logits, row_lens, indices, top_k):
+    """Exact key multiset and distinct in-row columns; -1 past min(k, len)."""
+    width = logits.shape[1]
+    past = torch.arange(width)[None] >= row_lens[:, None]
+    keys = _single_pass_keys(logits).masked_fill(past, -1)
+    ref = torch.sort(keys, dim=1, descending=True)[1][:, :top_k]
+    valid = torch.arange(top_k)[None] < row_lens.clamp(max=top_k)[:, None]
+    got = indices.long()
+    if not bool(((got >= 0) & (got < row_lens[:, None]) | ~valid).all()):
+        return False
+    cols = torch.sort(got.masked_fill(~valid, -1), dim=1)[0]
+    if bool(((cols[:, 1:] == cols[:, :-1]) & (cols[:, 1:] >= 0)).any()):
+        return False
+    safe = got.clamp(0, width - 1)
+    got_keys = keys.gather(1, safe).masked_fill(~valid, -1)
+    ref_keys = keys.gather(1, ref).masked_fill(~valid, -1)
+    return bool(
+        torch.equal(
+            torch.sort(got_keys, dim=1, descending=True)[0],
+            torch.sort(ref_keys, dim=1, descending=True)[0],
+        )
+        and bool((got[~valid] == -1).all())
+    )
+
+
 _REGRESSIONS = {
     "mb-workspace-reuse": test_mb_workspace_reuse,
     "flydsl-decode-split-reuse": test_flydsl_decode_split_reuse,
     "flydsl-decode-gates": test_flydsl_decode_gates,
     "flydsl-decode-stable-launch-forms": test_flydsl_decode_stable_launch_forms,
     "flydsl-one-block-long-rows": test_flydsl_one_block_long_rows,
+    "flydsl-single-pass": test_flydsl_single_pass_rows,
     "sampled-routing": test_prefill_sampled_routing,
     "sampled-layout": test_sampled_layout_contract,
     "sampled-nan": test_sampled_nan_order,

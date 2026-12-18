@@ -26,6 +26,11 @@ from ..kernels.topk.radix_topk_one_block import (
     _row_cache_enabled,
     build_radix_topk_one_block_module,
 )
+from ..kernels.topk.radix_topk_single_pass import (
+    build_single_pass_topk_module,
+    single_pass_max_k,
+    single_pass_max_width,
+)
 from ..kernels.topk.topk_launch import _launcher_on, run_topk_launcher
 from ..kernels.topk.topk_per_row_decode import (
     clear_topk_per_row_decode_workspace_cache as _clear_split_workspace_cache,
@@ -811,6 +816,32 @@ def flydsl_radix_topk_one_block(
     width = logits.shape[1] if plane_width is None else plane_width
     wave_size = get_warp_size(arch)
     stream = torch.cuda.current_stream(logits.device)
+    if (
+        arch == "gfx950"
+        and wave_size == 64
+        and plane_width is None
+        and not stable
+        and values is None
+        and next_n == 1
+        and not packed_rows
+        and 0 < k <= single_pass_max_k(width)
+        and _COMPACT_CAPACITY < width <= single_pass_max_width()
+    ):
+        launcher = build_single_pass_topk_module(
+            k, is_decode=is_decode, wave_size=wave_size
+        )
+        run_topk_launcher(
+            launcher,
+            logits,
+            row_starts,
+            row_ends,
+            indices,
+            width,
+            num_rows,
+            stream,
+        )
+        return
+
     short_rows = width <= _COMPACT_CAPACITY
     sampled_bound = True
     if short_rows:
