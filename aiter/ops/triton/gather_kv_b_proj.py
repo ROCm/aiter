@@ -115,8 +115,8 @@ def gather_kv_b_proj(
     padded_v = _next_pow2(v_head_dim)
 
     num_stages = 3
-    # To avoid out of LDS limit for gfx942
-    if arch_info.get_arch() in ("gfx942",) and ChunkK > 64:
+    # To avoid out of LDS limit for gfx942 and gfx12
+    if arch_info.get_arch() in ("gfx942", "gfx1200", "gfx1201") and ChunkK > 64:
         num_stages = 1
 
     max_kv_chunks = max(1, (total_kv_k + ChunkK - 1) // ChunkK)
