@@ -751,17 +751,13 @@ def test_large_m_capacities_share_one_tune(layout, quant):
             if layout == "kimi_k3_ep8":
                 k1, k2 = config.fused_stage1, config.fused_stage2
                 assert k1.dedup_rows and k1.xcd_n and k1.xcd_n2
-                assert k1.khalf_pipe and k1.gate_ordered and k1.ordered_senders == 63
+                assert k1.gate_ordered and k1.ordered_par_claim and k1.skew_den == 16
+                assert k1.khalf_pipe == (quant == "a4w4")
                 if mtpr == MAX_MTPR_CLASS:
-                    assert (
-                        not k2.skip_pad and not k2.unit128 and not k2.unit128_pre
-                    ), bucket
+                    assert not k2.skip_pad and not k2.unit128, bucket
                     config = replace(config, fused_stage2=reference.fused_stage2)
                 else:
-                    assert k2.skip_pad and k2.unit128 == 1 and k2.unit128_pre, (
-                        mtpr,
-                        bucket,
-                    )
+                    assert k2.skip_pad and k2.unit128 == 1, (mtpr, bucket)
             # unit_fresh is per bucket (test_unit_fresh_buckets): the 32768 bucket does not take the 16384 one's.
             assert _no_fresh(config) == _no_fresh(reference), (mtpr, bucket)
     with pytest.raises(ValueError):
@@ -2177,12 +2173,12 @@ _A4W4_FUSED_DIGESTS = {
     "v41_flash_ep4": "0b70fb3eb45b2b8ae707240bfe37fb630ddccdb79d135c998ef39ca7af8f8130",
     "v41_flash_ep2": "33f3d469fa5c059ce6cffc285e4a2adf967fc55e05c737fc4111a78fd84f90da",
     "r1_v3_ep8": "abf931f945aa3b4d89b6c998026505d25b342da3eb70f7ae9fa408718a09bc95",
-    "kimi_k3_ep8": "c78de95d1605d1d5f19a5fdfbfb553e181a277ef1f4daefcdaa8c35ffd860f45",
+    "kimi_k3_ep8": "53fd797f8ab56a248c0bc4da4f3ff052aa6563650607c2457339d5c346ee49c1",
     "h4608_ep8": "d79c6aa36b363617b4ec33340e21191ee24e617a652197cce8091e631b7b80f5",
     "h4608_ep4": "b01e61ec38a9ad8f3d5011f30682b77acb2aed7dededf819eaadf1cc2e36664e",
 }
 _A8W4_FUSED_DIGESTS = {
-    "kimi_k3_ep8": "f61405c3b75b52ba2c82f7637ba6f94d76842e0c07a8d9ccc042a389ce1dcde2",
+    "kimi_k3_ep8": "a95d2e57c08730dd943dd2d463cae776c5908e86b7e8d7db228d4c647acc2834",
     "h4608_ep8": "6320e33c441c343a4a786550eaa2c09f6ab8004775d029e763603dd6208af42c",
     "h4608_ep4": "27c24405e70feff44bff992fcfdd140ca2bedfbcfaa9e834615f1001a7876abf",
 }
@@ -2703,8 +2699,17 @@ H4608 = dict(
 
 
 @pytest.mark.parametrize("world", (8, 4))
-def test_h4608_fused_layout(world):
+def test_h4608_fused_layout(world, monkeypatch):
     """D=4608, I=2304, E=384, k=8 takes the fused routes on EP8 and EP4 with A8W4/A4W4 and SiTUv2 only."""
+    import inspect
+
+    import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
+
+    assert tuple(inspect.signature(cfg._tune_h4608_large).parameters) == (
+        "config",
+        "world_size",
+        "bucket",
+    )
     layout = dict(H4608, world_size=world)
     for quant in ("a8w4", "a4w4"):
         assert fused_layout_supported(**dict(layout, quant=quant), act="situv2")
@@ -2739,6 +2744,29 @@ def test_h4608_fused_layout(world):
                 )
     assert not fused_layout_supported(**dict(layout, topk=6), act="situv2")
     assert not fused_layout_supported(**dict(H4608, world_size=2), act="situv2")
+    # Post-layout A4W4 pass (_fit_skip_pad) is not bypassed by an early return.
+    seen = []
+    orig_fit = cfg._fit_skip_pad
+
+    def _spy(config, lay, mtpr):
+        seen.append((lay, mtpr))
+        return orig_fit(config, lay, mtpr)
+
+    monkeypatch.setattr(cfg, "_fit_skip_pad", _spy)
+    cfg._fused_config.cache_clear()
+    try:
+        select_fused_config(
+            2048,
+            2048,
+            world_size=world,
+            experts_per_rank=384 // world,
+            model_dim=4608,
+            inter_dim=2304,
+            quant="a4w4",
+        )
+    finally:
+        cfg._fused_config.cache_clear()
+    assert seen == [((world, 384 // world, 4608, 2304), 2048)]
 
 
 def test_gate_ordered_spec():
