@@ -3132,6 +3132,31 @@ def test_pa_decode_gfx950_trimmed_grid(
 
 
 @pytest.mark.parametrize(
+    "head_dim, kv_dtype, remap_trimmed",
+    [
+        # A trimmed slot-major grid already keeps a task's splits on its
+        # slot's XCD; below D512 the remap of four-way splits only cost time.
+        pytest.param(128, torch.float8_e4m3fn, False, id="fp8-d128"),
+        pytest.param(1024, torch.bfloat16, True, id="bf16-d1024"),
+    ],
+)
+def test_pa_decode_gfx950_xcd_query_remap_trimmed(
+    monkeypatch, head_dim, kv_dtype, remap_trimmed
+):
+    options = {
+        "head_dim": head_dim,
+        "kv_dtype": kv_dtype,
+        "trans_v": True,
+        "work_capacity": 256,
+        "max_context_length": 32768,
+    }
+    key, _ = _gfx950_select(monkeypatch, **options)
+    trimmed_key, traits = _gfx950_select(monkeypatch, **options, grid_slots=128)
+    assert traits.query_splits >= 3 and key.xcd_query_remap == 8
+    assert bool(trimmed_key.xcd_query_remap) == remap_trimmed
+
+
+@pytest.mark.parametrize(
     "head_dim, kv_dtype, block_size, stream",
     [
         # Busy grids stream single M-tiles from 512 B K rows; BF16 D192's

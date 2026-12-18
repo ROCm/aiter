@@ -849,13 +849,14 @@ class PaDecodeSchedule:
         # for split-major to skip; split-major would only spread a task's
         # splits and heads over the XCDs (MTP, 2 KV heads, batch 1 x 1K, cold
         # KV: split-major ran up to 5% slower).
-        if (
+        trimmed_grid = (
             is_gfx950
             and grid_slots is not None
             and gfx950_trims_grid(
                 grid_slots, work_capacity, num_kv_heads, query_splits, split_major
             )
-        ):
+        )
+        if trimmed_grid:
             split_major = False
         # gfx950 deals workgroups round-robin over its XCDs. On a busy
         # slot-major grid, split k of a task follows split 0 on the same XCD
@@ -868,7 +869,9 @@ class PaDecodeSchedule:
         # task and vectorized V (1.04-1.14x). Shorter tasks ran 0.94-1.00x,
         # longer BF16 ones 0.99x, page 16 0.95-1.00x, plain-V FP8 0.98-0.99x
         # with cold KV, and per-token FP8 0.95-0.97x with cold KV (0.98x warm
-        # with empty slots).
+        # with empty slots). A trimmed grid already keeps a task's splits on
+        # the XCD of its slot: below D512, three- and four-way splits ran
+        # 0.91-0.98x remapped there (two-way 1.06-1.12x).
         xcd_query_remap = 0
         if (
             is_gfx950
@@ -876,6 +879,7 @@ class PaDecodeSchedule:
             and query_splits > 1
             and not split_major
             and not direct_output
+            and (head_dim >= 512 or query_splits == 2 or not trimmed_grid)
             and (
                 query_splits >= 3
                 or head_dim >= 512
