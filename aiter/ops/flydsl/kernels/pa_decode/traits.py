@@ -32,6 +32,10 @@ MXFP4_V_BF16_CHUNK_BYTES = 16 * 16 * 16
 # Keeps the f32 O accumulator from overflowing; the epilogue undoes it.
 MXFP4_P_EXP_SHIFT = 20
 BF16_LDS_LIMIT_BYTES = 64 * 1024
+# gfx950 streamed BF16 tiles past that limit keep Q in LDS (BF16_STREAM_Q_LDS)
+# for at most two M-tiles: their O, P and score registers then fit without
+# spilling.
+BF16_Q_LDS_MAX_ROWS = 2 * MFMA_MNK
 MXFP4_LDS_LIMIT_BYTES = 160 * 1024
 PAGE_ID_STAGE_LIMIT = 4096  # i32 page ids, 16 KiB of LDS.
 LDS_BYTES_PER_CU = 160 * 1024  # gfx950; NHD runs only there.
@@ -45,6 +49,10 @@ STREAM_KV_MTILES_ROW_BYTES = 1024
 STREAM_K_GROUPS = 4
 STREAM_K_DEPTH = 2
 STREAM_V_DEPTH = 4
+# BF16_STREAM_Q_LDS tiles load K in two-group pieces and V two head chunks
+# deep: four-group pieces or deeper V spill their two D1024 M-tiles.
+STREAM_Q_LDS_K_GROUPS = 2
+STREAM_Q_LDS_V_DEPTH = 2
 D256_PIPE_MAX_ROWS = 2 * MFMA_MNK
 _NHD_V_BUF_BYTES = 4 * 64 * 256
 # KV cache formats as FlyDSL element types of the cache tensors' torch dtypes.
@@ -263,6 +271,17 @@ def resolve_causal(causal, query_length, kv_dtype):
     return causal and query_length > 1
 
 
+def _bf16_q_lds_bytes(head_dim, query_rows, block_size):
+    """Match the BF16_STREAM_Q_LDS layout: padded Q rows that stay, and a
+    private P, row-max and Lsum slot per M-tile."""
+    m_tiles = (query_rows + MFMA_MNK - 1) // MFMA_MNK
+    q_bytes = m_tiles * MFMA_MNK * (head_dim * 2 + 16)
+    p_bytes = m_tiles * MFMA_MNK * (KV_COMPUTE_BLOCK * 2 + 16)
+    max_sum_bytes = 2 * m_tiles * MFMA_MNK * 5 * 4
+    pages_per_chunk = (64 + block_size - 1) // block_size
+    return q_bytes + p_bytes + max_sum_bytes + 4 * pages_per_chunk * 4
+
+
 class PaDecodeCacheKey(NamedTuple):
     """Tile specialization key. ``select`` builds it by keyword and ``create``
     reads it by name, so a field one change adds and another misses fails
@@ -437,6 +456,19 @@ class PaDecodeSchedule:
                 num_partitions >= window_tiles
                 and work_capacity >= num_seqs * window_tiles
             )
+
+        def bf16_q_lds(splits):
+            """gfx950 streamed BF16 rows past the 64 KiB Q/P limit keep Q in
+            LDS (BF16_STREAM_Q_LDS) for up to two M-tiles."""
+            rows = (query_length // splits) * query_group_size
+            return (
+                is_gfx950
+                and kv_dtype == fx.BFloat16
+                and head_dim * 2 >= STREAM_KV_MTILES_ROW_BYTES
+                and rows <= BF16_Q_LDS_MAX_ROWS
+                and _bf16_q_lds_bytes(head_dim, rows, block_size) <= LDS_BYTES_PER_CU
+            )
+
         if query_splits is None:
             # Single-tile page128 MTP4 tolerates more split-query CTAs per CU.
             split_weight = (
@@ -562,14 +594,29 @@ class PaDecodeSchedule:
             if kv_dtype == fx.BFloat16:
                 # Native BF16 doubles Q's LDS footprint. Select the smallest
                 # split that fits, keeping the packed reducer rows unchanged.
+                # gfx950 keeps two M-tiles of Q in LDS instead
+                # (BF16_STREAM_Q_LDS) while the fewer split CTAs still cover
+                # every CU, so each task streams its K/V half as often (D1024
+                # MTP4: 1.35-1.60x). Idle grids keep the finer split's CTAs
+                # (0.80-0.94x). The context bound may be a padded table's
+                # width, so short live rows look busy: below eight sequences
+                # (times KV heads) they ran 0.82-0.95x.
+                q_lds_grid = tile_demand is not None and num_seqs * num_kv_heads >= 8
                 while query_splits <= query_length and (
                     query_length % query_splits
-                    or _bf16_lds_bytes(
-                        head_dim,
-                        (query_length // query_splits) * query_group_size,
-                        block_size,
+                    or (
+                        _bf16_lds_bytes(
+                            head_dim,
+                            (query_length // query_splits) * query_group_size,
+                            block_size,
+                        )
+                        > BF16_LDS_LIMIT_BYTES
+                        and not (
+                            q_lds_grid
+                            and split_workgroups * query_splits >= num_compute_units
+                            and bf16_q_lds(query_splits)
+                        )
                     )
-                    > BF16_LDS_LIMIT_BYTES
                 ):
                     query_splits += 1
                 if query_splits > query_length:
@@ -587,7 +634,7 @@ class PaDecodeSchedule:
             lds_bytes = _bf16_lds_bytes(
                 head_dim, (query_length // query_splits) * query_group_size, block_size
             )
-            if lds_bytes > BF16_LDS_LIMIT_BYTES:
+            if lds_bytes > BF16_LDS_LIMIT_BYTES and not bf16_q_lds(query_splits):
                 raise ValueError(
                     f"BF16 PA query_splits={query_splits} requires {lds_bytes} LDS "
                     "bytes, exceeding the 64 KiB limit; increase query_splits"
@@ -953,6 +1000,7 @@ class PaDecodeTraits:
     FP8_MTP4_Q_LDS: bool
     FP8_MTP4_PAGES_AHEAD: bool
     BF16_MTP_FUSED: bool
+    BF16_STREAM_Q_LDS: bool
     BF16_DECODE_NT_KV: bool
     FP8_DECODE_NT_V: bool
     DECODE_Q_EARLY: bool
@@ -1310,6 +1358,17 @@ class PaDecodeTraits:
                 )
             )
         )
+        # Two streamed BF16 M-tiles past the 64 KiB Q/P limit (gfx950 selects
+        # them only on loaded grids) keep Q in padded LDS rows and reread each
+        # K piece's Q operands there: as registers, two M-tiles of D1024 Q
+        # (256 VGPRs) spill. The CTA runs alone on its CU either way.
+        BF16_STREAM_Q_LDS = (
+            is_gfx950
+            and kv_dtype == fx.BFloat16
+            and STREAM_KV
+            and M_TILES > 1
+            and _bf16_lds_bytes(head_dim, CTA_ROWS, block_size) > BF16_LDS_LIMIT_BYTES
+        )
         # Multi-M-tile FP8 D128 needs 260-272 VGPRs, one wave per SIMD; capped
         # at 256 it spills about ten and runs two, which pays on busy grids.
         # A streamed single M-tile with a 512-byte K row (BF16 D256) fits 256
@@ -1428,13 +1487,13 @@ class PaDecodeTraits:
         f32 = 4
         # Tiles that reread Q every tile pad its rows like P's.
         Q_ROW_BYTES = head_dim * QP_ELEM_BYTES + (
-            16 if BF16_MTP_FUSED or FP8_MTP4_Q_LDS else 0
+            16 if BF16_MTP_FUSED or FP8_MTP4_Q_LDS or BF16_STREAM_Q_LDS else 0
         )
         sQ_bytes = ROWS_PADDED * Q_ROW_BYTES
         # First-QK's max barrier retires all sQ reads before P overwrites it.
         # Still-live Q scales stay outside the aliased, 16-byte-aligned Q/P regions.
         # Fused BF16 tiles keep Q live, so P follows it instead of aliasing it.
-        Q_STAYS = BF16_MTP_FUSED or FP8_MTP4_Q_LDS
+        Q_STAYS = BF16_MTP_FUSED or FP8_MTP4_Q_LDS or BF16_STREAM_Q_LDS
         sP_off = sQ_bytes if Q_STAYS else 0
         # Padding avoids 32-bank conflicts while preserving ds_read_b128 alignment.
         SP_ROW_BYTES = KV_COMPUTE_BLOCK * QP_ELEM_BYTES + 16
@@ -1465,6 +1524,9 @@ class PaDecodeTraits:
             NWARP_PAD * f32 if per_token_kv else 0
         )  # m-independent: one cross-warp slot
         total_bytes = sVScaleMax_off + sVScaleMax_bytes
+        assert not BF16_STREAM_Q_LDS or total_bytes == _bf16_q_lds_bytes(
+            head_dim, CTA_ROWS, block_size
+        ), "BF16_STREAM_Q_LDS LDS no longer matches select()'s byte rule"
         # gfx942/gfx950 one-partition decode tasks walk all of a sequence's
         # tiles in one CTA (sparse grids: at most one CTA per CU). Two
         # four-wave groups take alternate tiles, each with its own LDS copy,
@@ -1589,6 +1651,7 @@ class PaDecodeTraits:
             FP8_MTP4_Q_LDS=FP8_MTP4_Q_LDS,
             FP8_MTP4_PAGES_AHEAD=FP8_MTP4_PAGES_AHEAD,
             BF16_MTP_FUSED=BF16_MTP_FUSED,
+            BF16_STREAM_Q_LDS=BF16_STREAM_Q_LDS,
             BF16_DECODE_NT_KV=BF16_DECODE_NT_KV,
             FP8_DECODE_NT_V=FP8_DECODE_NT_V,
             DECODE_Q_EARLY=DECODE_Q_EARLY,

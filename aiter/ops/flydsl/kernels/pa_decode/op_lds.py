@@ -366,9 +366,23 @@ class PaDecodeQueryLoader:
                 q_scale,
             )
 
+    def stage_padded_bf16(self, q_row_off, units):
+        """BF16_STREAM_Q_LDS: this lane's Q chunk in its padded row."""
+        for u in range_constexpr(self.traits.N_QLOADS):
+            self.lds.store(
+                q_row_off
+                + self.ctx.qh_local * self.traits.Q_ROW_BYTES
+                + (self.ctx.lane16 * self.traits.QCHUNK + u * self.traits.QLOAD_UNIT)
+                * 2,
+                fx.BFloat16,
+                units[u],
+            )
+
     @flyc.jit
     def stage_row(self, m, q_row_off, q_units):
-        if const_expr(self.traits.kv_dtype == fx.BFloat16):
+        if const_expr(self.traits.BF16_STREAM_Q_LDS):
+            self.stage_padded_bf16(q_row_off, q_units)
+        elif const_expr(self.traits.kv_dtype == fx.BFloat16):
             for u in range_constexpr(self.traits.N_QLOADS):
                 elem_off = (
                     self.ctx.qh_local * self.traits.head_dim
@@ -418,7 +432,15 @@ class PaDecodeQueryLoader:
                     ),
                 )
             else:
-                if const_expr(self.traits.kv_dtype == fx.BFloat16):
+                if const_expr(self.traits.BF16_STREAM_Q_LDS):
+                    self.stage_padded_bf16(
+                        q_row_off,
+                        [
+                            fx.full(self.traits.QLOAD_UNIT, 0.0, fx.BFloat16)
+                            for _u in range_constexpr(self.traits.N_QLOADS)
+                        ],
+                    )
+                elif const_expr(self.traits.kv_dtype == fx.BFloat16):
                     for u in range_constexpr(self.traits.N_QLOADS):
                         elem_off = (
                             self.ctx.qh_local * self.traits.head_dim
@@ -490,6 +512,29 @@ class PaDecodeQueryLoader:
                 volatile=True,
             )
             ops.extend([chunk[0], chunk[1]])
+        return ops
+
+    def load_operands_groups(self, m, lo, hi):
+        """M-tile ``m``'s QK B operands of head groups [lo, hi) in
+        load_operands' order, reread from padded LDS rows (BF16_STREAM_Q_LDS).
+
+        Volatile, as in load_operands_m: the reread must stay in the tile loop.
+        """
+        ops = []
+        for qkhe in range_constexpr(lo, hi):
+            he_idx = qkhe * self.traits.RGROUP_QUARTERS + self.ctx.rgroup
+            chunk = fx.generic_load(
+                self.lds.pointer(
+                    (m * MFMA_MNK + self.ctx.lane16) * self.traits.Q_ROW_BYTES
+                    + he_idx * self.traits.QK_CHUNK_ELEMS * self.traits.QP_ELEM_BYTES,
+                    fx.Int64,
+                ),
+                dtype=fx.Int64,
+                count=4,
+                volatile=True,
+            )
+            for qkr in range_constexpr(4):
+                ops.append(chunk[qkr])
         return ops
 
     def _load_operands_mxfp4(self):

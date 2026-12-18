@@ -1745,6 +1745,18 @@ _BF16_CASES = _COMMON_CASES + [
             "max_partitions": 4,
         },
     ),
+    # gfx950 keeps two M-tiles of D1024 Q in LDS (BF16_STREAM_Q_LDS), the
+    # split it selects on loaded grids.
+    (
+        "head1024-mtp-split2-q-lds",
+        {
+            "query_length": 4,
+            "group_size": 16,
+            "head_dim": 1024,
+            "max_partitions": 4,
+            "query_splits": 2,
+        },
+    ),
     # Four 16-row query tiles at D64/D128 over page128 caches: on gfx1250, wave
     # pairs share two tiles and split every page, in each output mode. One
     # task per sequence runs window-masked, unmasked and causal pages in turn;
@@ -3021,6 +3033,34 @@ def test_pa_decode_gfx950_mtp_query_split(
 
 
 @pytest.mark.parametrize(
+    "num_seqs, capacity, context, splits",
+    [
+        # Two M-tiles of D1024 Q stay in LDS while the two split CTAs per task
+        # still cover the CUs.
+        pytest.param(16, 256, 32768, 2, id="loaded"),
+        pytest.param(16, 64, 32768, 4, id="idle"),
+        # A short-row padded table's bound looks just as busy: fewer than
+        # eight sequences keep four splits.
+        pytest.param(4, 256, 131072, 4, id="few-sequences"),
+    ],
+)
+def test_pa_decode_gfx950_bf16_q_lds_split(
+    monkeypatch, num_seqs, capacity, context, splits
+):
+    key, traits = _gfx950_select(
+        monkeypatch,
+        head_dim=1024,
+        kv_dtype=torch.bfloat16,
+        num_seqs=num_seqs,
+        work_capacity=capacity,
+        max_context_length=context,
+    )
+    assert key.query_splits == splits
+    assert traits.BF16_STREAM_Q_LDS == (splits == 2)
+    assert traits.M_TILES == 4 // splits
+
+
+@pytest.mark.parametrize(
     "capacity, per_token, context, split_major",
     [
         # Split CTAs launch split-major while the tasks fill a quarter of the
@@ -3433,6 +3473,8 @@ def _run_pa_decode_case(case, device, monkeypatch):
         and "invalid_input" not in case
     ):
         pytest.skip("BF16 KV requires packed V caches on gfx942/gfx950")
+    if case["kv_dtype"] == "bf16" and case["query_splits"] and arch != "gfx950":
+        pytest.skip("only gfx950 fits two M-tiles of D1024 BF16 Q in LDS")
     num_cu = torch.cuda.get_device_properties(device).multi_processor_count
     if case["max_partitions"] is not None and case["max_partitions"] > num_cu:
         pytest.skip(f"plan_pa_decode caps max_partitions at {num_cu} CUs")
