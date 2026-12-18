@@ -7,11 +7,13 @@ up must not depend on anything drawn before them. Every generator passes
 ``routing_seed`` down to the routing, and FlyDSL v2 gets the same routing as
 generate_data. The GPU ops after the routing (quant, top-k, sorting) are
 replaced: each check stops at the call that receives the router scores.
+``--bench-routings`` picks the routings ``run_config`` times the operator on.
 """
 
 import contextlib
 import importlib.util
 import inspect
+import io
 import os
 import sys
 import unittest
@@ -350,6 +352,46 @@ class TestGeneratorsPassRoutingSeed(unittest.TestCase):
 
     def test_second_routing_differs_from_the_first(self):
         self.assertFalse(self.torch.equal(self.scores(0)[0], self.scores(1)[0]))
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec("torch") is not None, "the fmoe tuner needs torch"
+)
+class TestBenchRoutingsOption(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from csrc.ck_gemm_moe_2stages_codegen import gemm_moe_tune
+
+        cls.gemm_moe_tune = gemm_moe_tune
+
+    def parse(self, *argv):
+        tuner = self.gemm_moe_tune.FmoeTuner("benchFmoe", ["token"], ["us"], "bench")
+        with mock.patch.object(sys, "argv", ["gemm_moe_tune.py", *argv]):
+            return tuner.parse_args()
+
+    def test_default_times_routing_0_only(self):
+        self.assertIsNone(self.parse("--run_config").bench_routings)
+
+    def test_routings_are_listed(self):
+        for argv in (
+            ("--run_config", "--bench-routings", "10,11,12"),
+            ("--compare", "--bench-routings", "10,11,12"),
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.parse(*argv).bench_routings, [10, 11, 12])
+
+    def test_bad_routings_are_rejected(self):
+        for argv in (
+            ("--run_config", "--bench-routings", "-1"),
+            ("--run_config", "--bench-routings", "10,x"),
+            ("--bench-routings", "10"),
+            ("--e2e_tune", "--ep-size", "8", "--bench-routings", "10,11"),
+        ):
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+                    self.parse(*argv)
+                self.assertIn("--bench-routings", err.getvalue())
 
 
 if __name__ == "__main__":

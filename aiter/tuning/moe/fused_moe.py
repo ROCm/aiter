@@ -125,7 +125,11 @@ from aiter.tuning.moe.retime import (
     plan,
     with_routing,
 )
-from aiter.tuning.moe.routing import TUNE_MOE_EXPERT_BALANCE, distinct_routings
+from aiter.tuning.moe.routing import (
+    TUNE_MOE_EXPERT_BALANCE,
+    distinct_routings,
+    routing_score,
+)
 from aiter.utility import fp4_utils
 from aiter.utility.base_tuner import TunerCommon
 from aiter.utility.mp_tuner import mp_tuner
@@ -196,6 +200,19 @@ def _mxfp4_search_mode(args):
     if mode:
         return mode
     return "prune" if getattr(args, "fast_scan", False) else "staged"
+
+
+def _routing_list(text):
+    """``--bench-routings`` value: comma-separated routing numbers >= 0."""
+    try:
+        routings = [int(part) for part in text.split(",")]
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"expected comma-separated integers, got {text!r}"
+        ) from None
+    if any(r < 0 for r in routings):
+        raise argparse.ArgumentTypeError(f"routings must be >= 0, got {text!r}")
+    return routings
 
 
 def _numeric_column(frame, name, default=float("nan")):
@@ -377,6 +394,15 @@ class FmoeTuner(TunerCommon):
             "torch reference; candidates above it are not written.",
         )
         self.parser.add_argument(
+            "--bench-routings",
+            type=_routing_list,
+            default=None,
+            help="Comma-separated routings --run_config / --compare time the "
+            "operator on; e2e_us is the mean. Default 0, the routing every "
+            "candidate is tuned on; the tuner retimes on 1 and 2, so 10 and up "
+            "are routings it never sees.",
+        )
+        self.parser.add_argument(
             "--retime-routings",
             type=int,
             default=None,
@@ -423,6 +449,18 @@ class FmoeTuner(TunerCommon):
             self.parser.error(
                 "--ep-size applies to the default fmoe tuner, --mxfp4-flydsl "
                 "and --e2e_tune only, not --grouped-gemm"
+            )
+        args.bench_routings = getattr(args, "bench_routings", None)
+        if args.bench_routings and not (
+            args.run_config or args.compare or args.e2e_tune
+        ):
+            self.parser.error(
+                "--bench-routings applies to --run_config / --compare / --e2e_tune"
+            )
+        if args.bench_routings and args.e2e_tune and args.ep_size:
+            self.parser.error(
+                "--bench-routings does not apply to --e2e_tune with --ep-size: "
+                "the EP call is timed on its --ep-seed routing"
             )
         args.retime_routings = getattr(args, "retime_routings", None)
         if args.retime_routings is not None:
@@ -607,6 +645,7 @@ class FmoeTuner(TunerCommon):
         # Only the e2e tuner times the EP call; the other benchmarks keep dense data.
         ep_size = getattr(args, "ep_size", 0) if getattr(args, "e2e_tune", False) else 0
         untunedf = self.untunedf
+        routing_seeds = getattr(args, "bench_routings", None) or [0]
         results = []
         for i in range(len(untunedf)):
             row = untunedf.iloc[i]
@@ -812,9 +851,6 @@ class FmoeTuner(TunerCommon):
                     topk_weights, topk_ids, ref_topk_ids, expert_mask, local = route
                     ep_kwargs = {"expert_mask": expert_mask, "num_local_tokens": local}
                     valid_rows = int(local.item())
-                else:
-                    score = torch.randn((token, expert), dtype=dtype, device="cuda")
-                    topk_weights, topk_ids = fused_topk(hidden, score, topk, True)
                 if q_type == QuantType.per_1x128:
                     a1_qt, a1_scale = aiter.pertoken_quant(
                         hidden.view(token, -1, 128), quant_dtype=q_dtype_a
@@ -849,109 +885,142 @@ class FmoeTuner(TunerCommon):
                     torch_quant = aiter.get_torch_quant(q_type)
                     a1_qt, a1_scale = torch_quant(hidden, quant_dtype=eff_q_dtype_a)
 
-                out, us = run_perftest(
-                    target_fused_moe,
-                    hidden,
-                    w1_qt_fmoe,
-                    w2_qt_fmoe,
-                    topk_weights,
-                    topk_ids,
-                    activation=act_type,
-                    quant_type=q_type,
-                    doweight_stage1=doweight_stage1,
-                    # The torch reference runs SiTUv2 with the model's betas;
-                    # fused_moe defaults to 1.0. Without this every Situv2 shape
-                    # reports logits_diff ~0.14 (out_norm/ref_norm ~0.61)
-                    # regardless of which kernel it dispatched.
-                    beta=(
-                        DEFAULT_SITUV2_BETA
-                        if act_type == ActivationType.Situv2
-                        else None
-                    ),
-                    linear_beta=(
-                        DEFAULT_SITUV2_LINEAR_BETA
-                        if act_type == ActivationType.Situv2
-                        else None
-                    ),
-                    swiglu_limit=swiglu_limit,
-                    w1_scale=w1_scale_fmoe,
-                    w2_scale=w2_scale_fmoe,
-                    dtype=dtype,
-                    **ep_kwargs,
-                    num_warmup=args.warmup,
-                    num_iters=args.iters,
+                score_0 = (
+                    None if ep_size else routing_score(token, expert, 0, dtype, "cuda")
                 )
-                # a16wi4: per_1x32_i4_quant stores int4 in an int8 container.
-                # The torch reference detects int4 weights by the i4x2 dtype, so
-                # pass an i4x2-reinterpreted view to the reference only (the kernel
-                # path above consumes the int8 w*_qt). Mirrors op_tests/test_moe_2stage.py.
-                w1_qt_ref, w2_qt_ref = w1_qt, w2_qt
-                if q_type == QuantType.per_1x32 and w1_qt.dtype == dtypes.i8:
-                    w1_qt_ref = w1_qt.view(dtypes.i4x2)
-                    w2_qt_ref = w2_qt.view(dtypes.i4x2)
-                ref = self.torch_moe_2stages(
-                    a1_qt,
-                    w1_qt_ref,
-                    w2_qt_ref,
-                    topk_weights,
-                    topk_ids if ref_topk_ids is None else ref_topk_ids,
-                    a1_scale=a1_scale,
-                    w1_scale=w1_scale,
-                    w2_scale=w2_scale,
-                    dtype=dtype,
-                    activation=act_type,
-                    quant_type=q_type,
-                    doweight_stage1=doweight_stage1,
-                    swiglu_limit=swiglu_limit,
-                )
-                out, ref = out[:valid_rows], ref[:valid_rows]
-                logits_diff = float("nan")
-                if not _all_finite(out) or not _all_finite(ref):
-                    diag = tensor_compare_diagnostics(ref, out)
-                    status = f"error:nonfinite output or reference; {diag}"
-                    err_ratio = 1.0
-                elif out.count_nonzero() == 0 and ref.count_nonzero() > 0:
-                    diag = tensor_compare_diagnostics(ref, out)
-                    status = (
-                        "error:output is all zeros (kernel produced no output); "
-                        f"{diag}"
+                routing_us, routing_errs, calc_diffs = [], [], []
+                for routing_seed in routing_seeds:
+                    if not ep_size:
+                        score = (
+                            routing_score(token, expert, routing_seed, dtype, "cuda")
+                            if routing_seed
+                            else score_0
+                        )
+                        topk_weights, topk_ids = fused_topk(hidden, score, topk, True)
+
+                    out, us = run_perftest(
+                        target_fused_moe,
+                        hidden,
+                        w1_qt_fmoe,
+                        w2_qt_fmoe,
+                        topk_weights,
+                        topk_ids,
+                        activation=act_type,
+                        quant_type=q_type,
+                        doweight_stage1=doweight_stage1,
+                        # The torch reference runs SiTUv2 with the model's betas;
+                        # fused_moe defaults to 1.0. Without this every Situv2 shape
+                        # reports logits_diff ~0.14 (out_norm/ref_norm ~0.61)
+                        # regardless of which kernel it dispatched.
+                        beta=(
+                            DEFAULT_SITUV2_BETA
+                            if act_type == ActivationType.Situv2
+                            else None
+                        ),
+                        linear_beta=(
+                            DEFAULT_SITUV2_LINEAR_BETA
+                            if act_type == ActivationType.Situv2
+                            else None
+                        ),
+                        swiglu_limit=swiglu_limit,
+                        w1_scale=w1_scale_fmoe,
+                        w2_scale=w2_scale_fmoe,
+                        dtype=dtype,
+                        **ep_kwargs,
+                        num_warmup=args.warmup,
+                        num_iters=args.iters,
                     )
-                    err_ratio = 1.0
-                else:
-                    err_ratio = checkAllclose(out, ref, msg=f"run_config {shape_str}")
-                    # Element-wise err_ratio (atol/rtol) is overly strict for lossy
-                    # fp4/fp8 MoE: even a correct kernel differs on most elements
-                    # vs the higher-precision reference. op_tests/test_moe_2stage.py
-                    # judges these paths by cosine similarity (logits_diff) instead,
-                    # so accept a shape if either metric passes. A genuinely wrong
-                    # (uncorrelated) kernel still has large logits_diff and fails.
-                    _x = out.to(dtypes.fp32)
-                    _y = ref.to(dtypes.fp32)
-                    _den = (_x * _x + _y * _y).sum()
-                    logits_diff = (
-                        float(1.0 - (2.0 * (_x * _y).sum() / _den).item())
-                        if _den.item() != 0
-                        else 0.0
+                    # a16wi4: per_1x32_i4_quant stores int4 in an int8 container.
+                    # The torch reference detects int4 weights by the i4x2 dtype, so
+                    # pass an i4x2-reinterpreted view to the reference only (the kernel
+                    # path above consumes the int8 w*_qt). Mirrors op_tests/test_moe_2stage.py.
+                    w1_qt_ref, w2_qt_ref = w1_qt, w2_qt
+                    if q_type == QuantType.per_1x32 and w1_qt.dtype == dtypes.i8:
+                        w1_qt_ref = w1_qt.view(dtypes.i4x2)
+                        w2_qt_ref = w2_qt.view(dtypes.i4x2)
+                    ref = self.torch_moe_2stages(
+                        a1_qt,
+                        w1_qt_ref,
+                        w2_qt_ref,
+                        topk_weights,
+                        topk_ids if ref_topk_ids is None else ref_topk_ids,
+                        a1_scale=a1_scale,
+                        w1_scale=w1_scale,
+                        w2_scale=w2_scale,
+                        dtype=dtype,
+                        activation=act_type,
+                        quant_type=q_type,
+                        doweight_stage1=doweight_stage1,
+                        swiglu_limit=swiglu_limit,
                     )
-                    cos_tol = float(os.environ.get("AITER_RUN_CONFIG_COS_TOL", "0.01"))
-                    if err_ratio <= allowed_err_ratio or logits_diff <= cos_tol:
-                        status = "ok"
-                    else:
+                    out, ref = out[:valid_rows], ref[:valid_rows]
+                    logits_diff = float("nan")
+                    if not _all_finite(out) or not _all_finite(ref):
+                        diag = tensor_compare_diagnostics(ref, out)
+                        status = f"error:nonfinite output or reference; {diag}"
+                        err_ratio = 1.0
+                    elif out.count_nonzero() == 0 and ref.count_nonzero() > 0:
                         diag = tensor_compare_diagnostics(ref, out)
                         status = (
-                            f"mismatch:err_ratio={err_ratio:.6g}"
-                            f"(>{allowed_err_ratio_desc}),"
-                            f"logits_diff={logits_diff:.6g}(>{cos_tol}),"
-                            f"diagnostics={diag}"
+                            "error:output is all zeros (kernel produced no output); "
+                            f"{diag}"
                         )
+                        err_ratio = 1.0
+                    else:
+                        err_ratio = checkAllclose(
+                            out, ref, msg=f"run_config {shape_str}"
+                        )
+                        # Element-wise err_ratio (atol/rtol) is overly strict for lossy
+                        # fp4/fp8 MoE: even a correct kernel differs on most elements
+                        # vs the higher-precision reference. op_tests/test_moe_2stage.py
+                        # judges these paths by cosine similarity (logits_diff) instead,
+                        # so accept a shape if either metric passes. A genuinely wrong
+                        # (uncorrelated) kernel still has large logits_diff and fails.
+                        _x = out.to(dtypes.fp32)
+                        _y = ref.to(dtypes.fp32)
+                        _den = (_x * _x + _y * _y).sum()
+                        logits_diff = (
+                            float(1.0 - (2.0 * (_x * _y).sum() / _den).item())
+                            if _den.item() != 0
+                            else 0.0
+                        )
+                        cos_tol = float(
+                            os.environ.get("AITER_RUN_CONFIG_COS_TOL", "0.01")
+                        )
+                        if err_ratio <= allowed_err_ratio or logits_diff <= cos_tol:
+                            status = "ok"
+                        else:
+                            diag = tensor_compare_diagnostics(ref, out)
+                            status = (
+                                f"mismatch:err_ratio={err_ratio:.6g}"
+                                f"(>{allowed_err_ratio_desc}),"
+                                f"logits_diff={logits_diff:.6g}(>{cos_tol}),"
+                                f"diagnostics={diag}"
+                            )
+                    routing_us.append(us)
+                    routing_errs.append(err_ratio)
+                    calc_diffs.append(logits_diff)
+                    if status != "ok":
+                        if len(routing_seeds) > 1:
+                            status = f"{status} (routing {routing_seed})"
+                        break
+                if len(routing_seeds) > 1:
+                    per_routing = ", ".join(
+                        f"{seed}: {t:.2f}" for seed, t in zip(routing_seeds, routing_us)
+                    )
+                    print(f"[run_config] {shape_str} us by routing: {per_routing}")
                 results.append(
                     {
                         "shape": shape_str,
-                        "e2e_us": us,
+                        "e2e_us": (
+                            sum(routing_us) / len(routing_us) if status == "ok" else us
+                        ),
                         "kernel_us": kernel_us,
                         "status": status,
-                        "err_ratio": err_ratio,
-                        "calc_diff": logits_diff,
+                        "err_ratio": max(routing_errs),
+                        "calc_diff": (
+                            max(calc_diffs) if status == "ok" else calc_diffs[-1]
+                        ),
                     }
                 )
             except AssertionError as e:
