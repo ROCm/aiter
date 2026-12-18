@@ -304,7 +304,11 @@ if _HAS_FLYDSL:
 
 def __getattr__(name):
     # Keep the other QSA operators importable without the FlyDSL indexer.
-    if name in ("qsa_prefill_indexer", "qsa_decode_indexer"):
+    if name in (
+        "qsa_prefill_indexer",
+        "qsa_decode_indexer",
+        "clear_prefill_layout_cache",
+    ):
         from aiter.ops import qsa_indexer
 
         op = getattr(qsa_indexer, name)

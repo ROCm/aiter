@@ -12,7 +12,7 @@ import torch
 
 from aiter.ops.flydsl import qsa_indexer as selection
 from aiter.ops.flydsl.kernels.qsa.indexer_topk import LONG_KEYS, STAT_SLOTS
-from aiter.ops.flydsl.qsa_indexer import _host_lengths
+from aiter.ops.flydsl.qsa_indexer import _host_lengths, clear_prefill_layout_cache
 from aiter.ops.triton.attention.qsa_indexer import (
     _check,
     _no_overlap,
@@ -72,7 +72,7 @@ def qsa_prefill_indexer(
     row_range require a matching graph or recapture; updating GPU metadata
     alone does not change the captured layout.
     After all their replays finish and their graphs are reset or destroyed,
-    call aiter.ops.flydsl.qsa_indexer.clear_prefill_layout_cache(stream=stream)
+    call aiter.ops.qsa.clear_prefill_layout_cache(stream=stream)
     with the warmup/capture stream to release those plans. Omit stream only
     after all QSA prefill graphs and in-flight calls have been retired.
     """
@@ -308,4 +308,9 @@ def qsa_decode_indexer(
         )
 
 
-__all__ = ["MAX_COMPRESSED_KEYS", "qsa_decode_indexer", "qsa_prefill_indexer"]
+__all__ = [
+    "MAX_COMPRESSED_KEYS",
+    "clear_prefill_layout_cache",
+    "qsa_decode_indexer",
+    "qsa_prefill_indexer",
+]

@@ -775,7 +775,9 @@ def test_prefill_capture_keeps_plan_after_eviction(device):
 
 
 def test_prefill_layout_cache_clear_stream_scope(device):
-    """Clearing one stream must preserve another stream's live graph."""
+    """The public release clears one stream while preserving another's live graph."""
+    from aiter.ops.qsa import clear_prefill_layout_cache
+
     current = torch.cuda.current_stream(device)
     streams = [torch.cuda.Stream(device=device) for _ in range(2)]
     sources = [helpers.synthetic((2177 + 4 * i,), (129,), device) for i in range(2)]
@@ -796,7 +798,7 @@ def test_prefill_layout_cache_clear_stream_scope(device):
         outputs.append(output)
     torch.cuda.synchronize(device)
     graphs[0].reset()
-    selection.clear_prefill_layout_cache(stream=streams[0])
+    clear_prefill_layout_cache(stream=streams[0])
     assert refs[0]() is None and refs[1]() is not None
     source = sources[1]
     helpers.reset_state(source)
@@ -806,10 +808,10 @@ def test_prefill_layout_cache_clear_stream_scope(device):
     helpers.check(source, actual=outputs[1], expected=expected)
     torch.cuda.synchronize(device)
     graphs[1].reset()
-    selection.clear_prefill_layout_cache()
+    clear_prefill_layout_cache()
     assert refs[1]() is None
     assert not selection._layouts and not selection._captured_layouts
-    selection.clear_prefill_layout_cache()  # Empty cleanup is valid.
+    clear_prefill_layout_cache()  # Empty cleanup is valid.
 
 
 def test_prefill_layout_cache_repeated_capture_release(device):
