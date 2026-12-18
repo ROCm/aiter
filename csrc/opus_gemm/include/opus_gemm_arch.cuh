@@ -9,6 +9,7 @@
 
 #include <string>
 #include <utility>
+#include <vector>
 
 enum class OpusGfxArch
 {
@@ -30,36 +31,62 @@ struct OpusArchInfo
 };
 }  // namespace opus_arch_detail
 
-// One-shot probe of the active CUDA device (one-device-per-process model).
+// Probe each device once; return the entry of the current device.
 inline const opus_arch_detail::OpusArchInfo &opus_get_arch_info()
 {
     using namespace opus_arch_detail;
-    static const OpusArchInfo info = []() {
-        int dev = -1;
-        AITER_CHECK(hipGetDevice(&dev) == hipSuccess, "opus_gemm: hipGetDevice failed");
-        hipDeviceProp_t prop{};
-        AITER_CHECK(hipGetDeviceProperties(&prop, dev) == hipSuccess,
-                    "opus_gemm: hipGetDeviceProperties failed");
-        std::string name(prop.gcnArchName);
-        OpusGfxArch a = OpusGfxArch::Unknown;
-        if (name.rfind("gfx950", 0) == 0)
+    static const std::vector<OpusArchInfo> infos = []() {
+        int count = 0;
+        AITER_CHECK(hipGetDeviceCount(&count) == hipSuccess,
+                    "opus_gemm: hipGetDeviceCount failed");
+        std::vector<OpusArchInfo> out;
+        for (int dev = 0; dev < count; ++dev)
         {
-            a = OpusGfxArch::Gfx950;
+            hipDeviceProp_t prop{};
+            AITER_CHECK(hipGetDeviceProperties(&prop, dev) == hipSuccess,
+                        "opus_gemm: hipGetDeviceProperties failed");
+            std::string name(prop.gcnArchName);
+            OpusGfxArch a = OpusGfxArch::Unknown;
+            if (name.rfind("gfx950", 0) == 0)
+            {
+                a = OpusGfxArch::Gfx950;
+            }
+            else if (name.rfind("gfx942", 0) == 0)
+            {
+                a = OpusGfxArch::Gfx942;
+            }
+            else if (name.rfind("gfx1250", 0) == 0)
+            {
+                a = OpusGfxArch::Gfx1250;
+            }
+            out.push_back({a, std::move(name), dev, prop.multiProcessorCount});
         }
-        else if (name.rfind("gfx942", 0) == 0)
-        {
-            a = OpusGfxArch::Gfx942;
-        }
-        else if (name.rfind("gfx1250", 0) == 0)
-        {
-            a = OpusGfxArch::Gfx1250;
-        }
-        return OpusArchInfo{a, std::move(name), dev, prop.multiProcessorCount};
+        return out;
     }();
-    return info;
+    int dev = -1;
+    AITER_CHECK(hipGetDevice(&dev) == hipSuccess, "opus_gemm: hipGetDevice failed");
+    AITER_CHECK(dev >= 0 && dev < static_cast<int>(infos.size()),
+                "opus_gemm: invalid device ", dev);
+    return infos[dev];
 }
 
 inline OpusGfxArch opus_get_gfx_arch()
 {
     return opus_get_arch_info().arch;
+}
+
+// Return the CU table that serves cu_num: its own table, else the largest one.
+// table_cus is OPUS_TABLE_CUS_<ARCH> from opus_build_archs.h. opus_namespace_cu
+// in opus_gemm_common.py applies the same rule to the same tables.
+template <size_t N>
+inline int opus_table_cu(int cu_num, const int (&table_cus)[N])
+{
+    for (int cu : table_cus)
+    {
+        if (cu == cu_num)
+        {
+            return cu_num;
+        }
+    }
+    return table_cus[N - 1];
 }

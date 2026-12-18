@@ -97,7 +97,8 @@ void opus_gemm_a8w8_mxscale_bmm_launch(
               "opus_gemm_a8w8_mxscale_bmm_launch is gfx950-only; "
               "current device ", arch_info.dev, " has gcnArchName='",
               arch_info.name, "'");
-  const auto key = std::make_pair(arch_info.cu_num, kid);
+  static constexpr int kTableCus[] = {OPUS_TABLE_CUS_GFX950};
+  const auto key = std::make_pair(opus_table_cu(arch_info.cu_num, kTableCus), kid);
   // Validate tensors against this kernel's scale groups before launch.
   const auto groups = opus_bmm_mxscale_kid_groups(key);
   opus_bmm_a8w8_common_checks(O, wo_a, Y, x_scale, w_scale,

@@ -26,6 +26,7 @@ from codegen.common import (
 )
 from opus_gemm_common import (
     KERNEL_REGISTRY,
+    OPUS_TABLE_CUS,
     KernelKey,
     OpusGemmInstance,
     a8w8_blockscale_mxfp8_kernels_list,
@@ -47,6 +48,7 @@ from opus_gemm_common import (
     gfx1250_clusterlaunch_kernels_list,
     gfx1250_kernels_list,
     gfx1250_splitk_fuse_kernels_list,
+    opus_namespace_cu,
 )
 from opus_gemm_grouped_common import (
     A4W4_GROUPED_CO_DIR,
@@ -64,6 +66,12 @@ def _registry_arch(gfx: str) -> str:
     from GPU_ARCHS.
     """
     return base_gfx_arch(gfx)
+
+
+def _table_key(key: KernelKey) -> KernelKey:
+    """Map a key with an unlisted CU count to the CU table that serves it."""
+    cu_num = opus_namespace_cu(key.family, key.gfx, key.cu_num)
+    return KernelKey(key.family, key.gfx, cu_num, key.kid)
 
 
 def _gfx950_num_xcd(targets: list[tuple[str, int]], targets_from_cli: bool) -> int:
@@ -94,9 +102,8 @@ def _build_targets_standalone(explicit_targets=()):
         targets = []
         for value in explicit_targets:
             gfx, cu = value.split("/")
-            targets.append(
-                (_registry_arch(gfx.split(":", 1)[0].strip().lower()), int(cu))
-            )
+            gfx = _registry_arch(gfx.split(":", 1)[0].strip().lower())
+            targets.append((gfx, opus_namespace_cu("a16w16", gfx, int(cu))))
         return sorted(set(targets))
     explicit_arches = [
         _registry_arch(gfx.strip().lower())
@@ -122,7 +129,10 @@ def _build_targets_standalone(explicit_targets=()):
     )
     mod = importlib.util.module_from_spec(mod_spec)
     mod_spec.loader.exec_module(mod)
-    targets = {(_registry_arch(gfx), cu) for gfx, cu in mod.get_build_targets()}
+    targets = {
+        (_registry_arch(gfx), opus_namespace_cu("a16w16", gfx, cu))
+        for gfx, cu in mod.get_build_targets()
+    }
     for gfx, _cu in tuple(targets):
         targets.update(
             (gfx, cu)
@@ -1459,7 +1469,9 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
     targets = _build_targets_standalone(args.targets)
-    requested_keys = {KernelKey.decode(value) for value in args.extra_kernel_keys}
+    requested_keys = {
+        _table_key(KernelKey.decode(value)) for value in args.extra_kernel_keys
+    }
     if args.tune_files is None and args.tune_file is not None:
         args.tune_files = args.tune_file
 
@@ -1553,7 +1565,9 @@ if __name__ == "__main__":
                         family = "a8w8_blockscale" if scale_ab else "a8w8"
                     else:
                         family = "a8w8_blockscale_bpreshuffle"
-                key = KernelKey(family, str(row["gfx"]), int(row["cu_num"]), int(value))
+                key = _table_key(
+                    KernelKey(family, str(row["gfx"]), int(row["cu_num"]), int(value))
+                )
             except (ValueError, KeyError, TypeError, OverflowError):
                 continue
             if (key.gfx, key.cu_num) not in targets:
@@ -1618,6 +1632,11 @@ if __name__ == "__main__":
         "#pragma once\n"
         + "".join(
             f"#define OPUS_BUILD_HAS_{gfx.upper()} 1\n" for gfx in sorted(target_arches)
+        )
+        + "".join(
+            f"#define OPUS_TABLE_CUS_{gfx.upper()} "
+            f"{', '.join(map(str, OPUS_TABLE_CUS[gfx]))}\n"
+            for gfx in sorted(target_arches & OPUS_TABLE_CUS.keys())
         ),
     )
     print(

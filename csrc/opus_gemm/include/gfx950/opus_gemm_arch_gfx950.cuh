@@ -67,7 +67,8 @@ struct OpusA8W8KidEntry
 template <typename Entry, size_t Size>
 inline const Entry* find_kid(const std::array<Entry, Size>& entries, int kid)
 {
-    const auto key = std::make_pair(opus_get_arch_info().cu_num, kid);
+    static constexpr int kTableCus[] = {OPUS_TABLE_CUS_GFX950};
+    const auto key = std::make_pair(opus_table_cu(opus_get_arch_info().cu_num, kTableCus), kid);
     const auto it = std::lower_bound(
         entries.begin(), entries.end(), key,
         [](const Entry& entry, std::pair<int, int> value) { return entry.kid < value; });
