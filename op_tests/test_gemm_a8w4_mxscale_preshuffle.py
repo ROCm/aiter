@@ -79,6 +79,9 @@ SCALE_LAYOUTS = ["preshuffled", "plain"]
 # Two shapes per (combo, layout, scale) case; M even, as an fp4 A in a t layout
 # packs two rows a byte.
 LAYOUT_MNK = [(64, 512, 1024), (130, 4608, 5120)]
+# Plain-layout kernel shapes: a t layout's A needs M % 16 (fp8) / M % 32 (fp4).
+PLAIN_MNK = [(32, 512, 1024), (96, 512, 1024), (320, 4608, 5120)]
+PLAIN_SCALES = ["rowmajor", "transposed"]
 # quant_prepare_*_weight: weight layouts (nt / tt read W as [N, K], nn / tn as
 # [K, N]), input kinds, the shape of the special-value input, and the GEMM M of
 # its bitwise check.
@@ -476,6 +479,143 @@ def test_gemm_mxscale_layout(m, n, k, combo, layout, scale):
         "TB/s": round(nbytes / us / 1e6, 2),
         "err": err,
     }
+
+
+def plain_operands(combo, layout, xq, x_scale, wq, w_scale, scales):
+    """A, B, ScaleA, ScaleB as a quantizer writes them for a layout, built here
+    independently of the op: A [M, K] (n) or [K, M] (t), B [N, K] (t) or [K, N]
+    (n), an fp4 operand packed two a byte along its last dim. The scales are
+    [rows, K/32] (``rowmajor``) or the transposed view of a [K/32, rows] tensor
+    (``transposed``)."""
+    a_fp4 = combo == "a4w8"
+    if layout[0] == "n":
+        A = xq
+    else:
+        A = fp4_transposed(xq) if a_fp4 else xq.t().contiguous()
+    if layout[1] == "t":
+        B = wq
+    else:
+        B = wq.t().contiguous() if a_fp4 else fp4_transposed(wq)
+    sa, sb = x_scale.view(dtypes.fp8_e8m0), w_scale.view(dtypes.fp8_e8m0)
+    if scales == "transposed":
+        sa, sb = sa.t().contiguous().t(), sb.t().contiguous().t()
+    return A, B, sa, sb
+
+
+@benchmark()
+def test_gemm_mxscale_plain(m, n, k, combo, layout, scales):
+    """The public op on plain quantized operands and scales (b_preshuffled=False),
+    read in place by the plain-layout kernel: graded against the fp32 reference
+    into a NaN-filled out, and the call without out against it. ``vs prepared nt``
+    says whether the bf16 result equals the prepared nt path's bit for bit."""
+    from aiter.ops import gemm_op_a8w4 as op
+
+    torch.manual_seed(SEED)
+    xq, x_scale, wq, w_scale = OPERANDS[combo](m, n, k)
+    ref = run_torch(xq, x_scale, wq, w_scale)
+    A, B, sa, sb = plain_operands(combo, layout, xq, x_scale, wq, w_scale, scales)
+    gemm = op.gemm_a4w8_mxfp8 if combo == "a4w8" else op.gemm_a8w4_mxfp8
+    kw = {"layout": layout, "a_scale_preshuffled": False, "b_preshuffled": False}
+    out = torch.full((m, n), float("nan"), dtype=dtypes.bf16)
+    got, us = run_perftest(gemm, A, B, sa, sb, out=out, **kw)
+    msg = f"plain {combo} {layout} {scales} M={m} N={n} K={k}"
+    assert got.data_ptr() == out.data_ptr(), f"{msg}: the result is not out"
+    err = checkAllclose(ref, out.float(), msg=f"{msg}: ")
+    assert err == 0, f"{msg}: {err:.2%} off the fp32 reference"
+    new = gemm(A, B, sa, sb, **kw)
+    assert torch.equal(new, out), f"{msg}: the call without out differs"
+    prepare = op.prepare_a4w8_weight if combo == "a4w8" else op.prepare_a8w4_weight
+    b_nt, sb_nt = prepare(wq, w_scale.view(dtypes.fp8_e8m0), "nt")
+    nt = gemm(xq, b_nt, shuffle_scale(x_scale.view(dtypes.fp8_e8m0)), sb_nt)
+    a_bytes, b_bytes = (m * k // 2, n * k) if combo == "a4w8" else (m * k, n * k // 2)
+    nbytes = a_bytes + b_bytes + m * n * out.element_size()
+    return {
+        "gfx": get_gfx_runtime(),
+        "us": round(us, 2),
+        "TFLOPS": round(2 * m * n * k / us / 1e6, 1),
+        "TB/s": round(nbytes / us / 1e6, 2),
+        "err": err,
+        "vs prepared nt": "bitwise" if torch.equal(out, nt) else "differs",
+    }
+
+
+# Item 9's training GEMMs of a linear layer (M, N, K): forward Y = X W^T (nt), dgrad
+# dX = dY W (nn), wgrad dW = dY^T X (tn), and tt.
+TRAINING_CASES = [
+    ("forward", "nt", (4096, 4608, 5120)),
+    ("dgrad", "nn", (4096, 5120, 4608)),
+    ("wgrad", "tn", (4608, 5120, 4096)),
+    ("tt", "tt", (4096, 4608, 5120)),
+]
+
+
+def gpu_kernel_count(fn):
+    """GPU kernels one call of ``fn`` launches."""
+    from torch.profiler import ProfilerActivity, profile
+
+    fn()
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        fn()
+        torch.cuda.synchronize()
+    return sum(
+        1
+        for e in prof.events()
+        if e.device_type == torch.autograd.DeviceType.CUDA
+        and not e.name.startswith("Memcpy")
+        and not e.name.startswith("Memset")
+    )
+
+
+@benchmark()
+def test_plain_training_cost(workload, layout, m, n, k, combo):
+    """Whole GPU cost a call from quantized operands, per item 9:
+
+    - ``prepared nt``: A [M, K], B and the scales prepared once outside the timing
+      (inference's static weight);
+    - ``convert``: from the plain operands and scales of ``layout``, every call
+      pays prepare_*_weight and the op's A transpose / ScaleA shuffle (the path
+      before the plain-layout kernel);
+    - ``plain``: the same plain operands read in place (b_preshuffled=False).
+
+    Quantization is outside all three. Each is graded against the fp32 reference."""
+    from aiter.ops import gemm_op_a8w4 as op
+
+    torch.manual_seed(SEED)
+    xq, x_scale, wq, w_scale = OPERANDS[combo](m, n, k)
+    ref = run_torch(xq, x_scale, wq, w_scale)
+    A, B, sa, sb = plain_operands(combo, layout, xq, x_scale, wq, w_scale, "rowmajor")
+    a_fp4 = combo == "a4w8"
+    gemm = op.gemm_a4w8_mxfp8 if a_fp4 else op.gemm_a8w4_mxfp8
+    prepare = op.prepare_a4w8_weight if a_fp4 else op.prepare_a8w4_weight
+    b_nt, sb_nt = prepare(wq, w_scale.view(dtypes.fp8_e8m0), "nt")
+    sa_nt = shuffle_scale(x_scale.view(dtypes.fp8_e8m0))
+
+    def convert():
+        b, b_scale = prepare(B, sb, layout)
+        return gemm(A, b, sa, b_scale, layout=layout, a_scale_preshuffled=False)
+
+    paths = {
+        "prepared nt": lambda: gemm(xq, b_nt, sa_nt, sb_nt),
+        "convert": convert,
+        "plain": lambda: gemm(
+            A, B, sa, sb, layout=layout, a_scale_preshuffled=False, b_preshuffled=False
+        ),
+    }
+    a_bytes, b_bytes = (m * k // 2, n * k) if a_fp4 else (m * k, n * k // 2)
+    nbytes = a_bytes + b_bytes + m * n * 2
+    ret = {"gfx": get_gfx_runtime()}
+    for name, fn in paths.items():
+        got, us = run_perftest(fn)
+        msg = f"{name} {combo} {workload} {layout} M={m} N={n} K={k}"
+        err = checkAllclose(ref, got.float(), msg=f"{msg}: ")
+        assert err == 0, f"{msg}: {err:.2%} off the fp32 reference"
+        ret[f"{name} us"] = round(us, 2)
+        ret[f"{name} TFLOPS"] = round(2 * m * n * k / us / 1e6, 1)
+        ret[f"{name} TB/s"] = round(nbytes / us / 1e6, 2)
+        ret[f"{name} kernels"] = gpu_kernel_count(fn)
+        ret[f"{name} err"] = err
+    return ret
 
 
 @contextlib.contextmanager
@@ -1225,6 +1365,29 @@ def main():
     aiter.logger.info(
         "layout summary, prepared B, ScaleA plain or preshuffled (markdown):\n%s",
         _markdown(df),
+    )
+    df = pd.DataFrame(
+        [
+            test_gemm_mxscale_plain(m, n, k, combo, layout, scales)
+            for (m, n, k), combo, layout, scales in itertools.product(
+                PLAIN_MNK, args.combos, args.layouts, PLAIN_SCALES
+            )
+        ]
+    )
+    aiter.logger.info(
+        "plain layout summary, plain B and scales read in place (markdown):\n%s",
+        _markdown(df),
+    )
+    df = pd.DataFrame(
+        [
+            test_plain_training_cost(workload, layout, m, n, k, combo)
+            for (workload, layout, (m, n, k)), combo in itertools.product(
+                TRAINING_CASES, args.combos
+            )
+        ]
+    )
+    aiter.logger.info(
+        "training GEMM cost from quantized operands (markdown):\n%s", _markdown(df)
     )
     qp_cases = [
         (n, k, combo, layout, inputs)

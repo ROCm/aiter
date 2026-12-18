@@ -332,6 +332,45 @@ def _mxscale_kernels():
     return mxscale_preshuffle_kernels
 
 
+@functools.cache
+def _plain_kernels():
+    from .flydsl import mxscale_plain_kernels
+
+    return mxscale_plain_kernels
+
+
+def _gemm_mxscale_plain_gfx950(
+    tag,
+    A,
+    B,
+    ScaleA,
+    ScaleB,
+    out,
+    dtype,
+    kernelName,
+    splitk,
+    layout,
+    a_scale_preshuffled,
+):
+    """gfx950 with ``b_preshuffled=False``: the FlyDSL GEMM on plain quantized
+    operands (A and B in the layout's orientation as a quantizer writes them) and
+    plain [M, K/32] / [N, K/32] e8m0 scales, read in place."""
+    if a_scale_preshuffled:
+        # Whether passed or left at its default, a True flag names a
+        # shuffle_scale'd ScaleA, which this path does not read.
+        raise ValueError(
+            f"gfx950 {tag} GEMM: a plain B (b_preshuffled=False) reads a plain "
+            f"[M, K/32] ScaleA: pass a_scale_preshuffled=False"
+        )
+    if splitk not in (None, 1):
+        raise NotImplementedError(
+            f"gfx950 {tag} GEMM: a plain B runs one split, got splitk={splitk}"
+        )
+    return _plain_kernels().run_plain_gemm_gfx950(
+        tag, A, B, ScaleA, ScaleB, out, layout, kernelName, dtype=dtype
+    )
+
+
 def _gemm_mxscale_gfx950(
     tag,
     A,
@@ -462,9 +501,11 @@ def _gemm_a8w4_mxfp8_new_fake(
     splitk: int | None = None,
     layout: str = "nt",
     a_scale_preshuffled: bool = True,
+    b_preshuffled: bool = True,
 ) -> Tensor:
     M = A.shape[0] if layout[0] == "n" else A.shape[1]
-    return torch.empty((M, B.shape[0]), dtype=dtype, device=A.device)
+    N = B.shape[0] if b_preshuffled or layout[1] == "t" else 2 * B.shape[1]
+    return torch.empty((M, N), dtype=dtype, device=A.device)
 
 
 # The custom ops behind the public wrappers: one returns a new tensor, the other
@@ -485,6 +526,7 @@ def gemm_a8w4_mxfp8(
     splitk: int | None = None,
     layout: str = "nt",
     a_scale_preshuffled: bool = True,
+    b_preshuffled: bool = True,
 ) -> Tensor:
     return _gemm_a8w4_impl(
         A,
@@ -498,6 +540,7 @@ def gemm_a8w4_mxfp8(
         None,
         layout,
         a_scale_preshuffled,
+        b_preshuffled,
     )
 
 
@@ -516,6 +559,7 @@ def _gemm_a8w4_mxfp8_out(
     splitk: int | None = None,
     layout: str = "nt",
     a_scale_preshuffled: bool = True,
+    b_preshuffled: bool = True,
 ) -> None:
     _gemm_a8w4_impl(
         A,
@@ -529,6 +573,7 @@ def _gemm_a8w4_mxfp8_out(
         out,
         layout,
         a_scale_preshuffled,
+        b_preshuffled,
     )
 
 
@@ -545,6 +590,7 @@ def gemm_a8w4_mxfp8(
     out: Tensor | None = None,
     layout: str = "nt",
     a_scale_preshuffled: bool = True,
+    b_preshuffled: bool = True,
 ) -> Tensor:
     """MXFP8 (activation) x MXFP4 (weight) GEMM (a8w4). D[M,N] = A @ B^T with
     e8m0 block scales; returns ``out`` (a contiguous [M, N]) or a new tensor of
@@ -560,7 +606,8 @@ def gemm_a8w4_mxfp8(
     An explicit ``splitk`` must agree with an explicit ``kernelName``; without
     one, tuned rows of another split count are skipped and the heuristic picks
     a tile of ``splitk`` splits, as gfx1250 skips CSV kernels incompatible with
-    it. ``out``, ``layout`` and ``a_scale_preshuffled`` are keyword-only.
+    it. ``out``, ``layout``, ``a_scale_preshuffled`` and ``b_preshuffled`` are
+    keyword-only.
 
     gfx950 also takes the DeepGEMM layouts (``layout``; the default ``nt`` is
     the above). The first letter is A's: ``t`` (``tn`` / ``tt``) passes A as [K,
@@ -570,14 +617,21 @@ def gemm_a8w4_mxfp8(
     ``prepare_a8w4_weight(B, ScaleB, layout)`` at load, after which every layout
     runs the nt kernel at the nt cost.
 
-    Scope: the layouts serve inference, whose static weights are prepared once
-    at load. Nothing reads a plain quantized B or a [K, N] B in place: a B that
-    changes every step, as in training (wgrad's B is the activation), pays
-    ``prepare_*_weight``'s full transpose / repack and shuffle on every call, and a
-    ``t`` layout's A its transpose. ``quant_prepare_*_weight`` removes that cost
-    only for a producer with a bf16 source. The timings quoted here, and the
-    layout cases of op_tests/test_gemm_a8w4_mxscale_preshuffle.py, exclude weight
-    preparation.
+    Two uses, two B forms. Inference (the default ``b_preshuffled=True``): B and
+    ScaleB come from ``prepare_*_weight`` (or ``quant_prepare_*_weight``) once at
+    load, the fastest path; its timings here, and the prepared-B layout cases of
+    op_tests/test_gemm_a8w4_mxscale_preshuffle.py, exclude that preparation.
+    Training (``b_preshuffled=False``, gfx950): A and B are the quantized operands
+    of ``layout`` as a quantizer writes them (A [M, K] or [K, M], B [N, K] or [K,
+    N], fp4 two codes a byte along the last dim) and the scales plain e8m0 [M,
+    K/32] / [N, K/32], any strides (the transpose of a [K/32, rows] tensor
+    included). A separate kernel reads them in place, a transposed operand
+    through LDS transposing reads, so no call transposes, repacks or shuffles an
+    operand or a scale: wgrad's B, the activation, changes every step. That path
+    takes ``a_scale_preshuffled=False`` (a True flag, passed or default, is
+    rejected rather than ignored), one split, N % 64 == 0, and a ``t`` layout's
+    M % 16 (fp8 A) / M % 32 (fp4 A); its ``kernelName`` is a
+    ``flydsl_mxplain_*`` name.
 
     ``a_scale_preshuffled`` defaults to True (ScaleA already shuffle_scale'd, as
     gfx1250's asm has always taken it), the opposite of the same-named argument
@@ -626,6 +680,7 @@ def gemm_a8w4_mxfp8(
             splitk,
             layout,
             a_scale_preshuffled,
+            b_preshuffled,
         )
     _gemm_a8w4_mxfp8_out(
         A,
@@ -638,6 +693,7 @@ def gemm_a8w4_mxfp8(
         splitk,
         layout,
         a_scale_preshuffled,
+        b_preshuffled,
     )
     return out
 
@@ -654,11 +710,12 @@ def _gemm_a8w4_impl(
     out,
     layout,
     a_scale_preshuffled,
+    b_preshuffled=True,
 ):
     require_gfx1250_asm("gemm_a8w4_mxfp8")
     _check_layout(layout)
     M, K = _logical_mk(A, layout, False)
-    N = B.shape[0]
+    N = B.shape[0] if b_preshuffled else _plain_kernels().logical_n(B, layout, True)
     if out is not None:
         _check_out(out, A, M, N, "a8w4 MXFP8xMXFP4 GEMM")
         dtype = out.dtype
@@ -693,6 +750,20 @@ def _gemm_a8w4_impl(
             raise NotImplementedError(
                 "gfx950 a8w4 MXFP8xMXFP4 GEMM reads a row-major A: pass a_preshuffle=False"
             )
+        if not b_preshuffled:
+            return _gemm_mxscale_plain_gfx950(
+                "a8w4",
+                A,
+                B,
+                ScaleA,
+                ScaleB,
+                out,
+                dtype,
+                kernelName,
+                splitk,
+                layout,
+                a_scale_preshuffled,
+            )
         return _gemm_mxscale_gfx950(
             "a8w4",
             A,
@@ -708,9 +779,10 @@ def _gemm_a8w4_impl(
             M,
             K,
         )
-    if layout != "nt" or not a_scale_preshuffled:
+    if layout != "nt" or not a_scale_preshuffled or not b_preshuffled:
         raise NotImplementedError(
-            "gfx1250 a8w4 MXFP8xMXFP4 GEMM: layout 'nt' with preshuffled scales only"
+            "gfx1250 a8w4 MXFP8xMXFP4 GEMM: layout 'nt' with preshuffled scales "
+            "and B only"
         )
     if dtype != dtypes.bf16:
         raise NotImplementedError(
@@ -770,9 +842,11 @@ def _gemm_a4w8_mxfp8_new_fake(
     splitk: int | None = None,
     layout: str = "nt",
     a_scale_preshuffled: bool = True,
+    b_preshuffled: bool = True,
 ) -> Tensor:
     M = A.shape[0] if layout[0] == "n" else 2 * A.shape[1]
-    return torch.empty((M, B.shape[0]), dtype=dtype, device=A.device)
+    N = B.shape[0] if b_preshuffled or layout[1] == "t" else B.shape[1]
+    return torch.empty((M, N), dtype=dtype, device=A.device)
 
 
 @mxfp8_compile_guard(mutates_args=[], gen_fake=_gemm_a4w8_mxfp8_new_fake)
@@ -786,6 +860,7 @@ def _gemm_a4w8_mxfp8_new(
     splitk: int | None = None,
     layout: str = "nt",
     a_scale_preshuffled: bool = True,
+    b_preshuffled: bool = True,
 ) -> Tensor:
     return _gemm_a4w8_impl(
         A,
@@ -798,6 +873,7 @@ def _gemm_a4w8_mxfp8_new(
         None,
         layout,
         a_scale_preshuffled,
+        b_preshuffled,
     )
 
 
@@ -812,6 +888,7 @@ def _gemm_a4w8_mxfp8_out(
     splitk: int | None = None,
     layout: str = "nt",
     a_scale_preshuffled: bool = True,
+    b_preshuffled: bool = True,
 ) -> None:
     _gemm_a4w8_impl(
         A,
@@ -824,6 +901,7 @@ def _gemm_a4w8_mxfp8_out(
         out,
         layout,
         a_scale_preshuffled,
+        b_preshuffled,
     )
 
 
@@ -839,6 +917,7 @@ def gemm_a4w8_mxfp8(
     out: Tensor | None = None,
     layout: str = "nt",
     a_scale_preshuffled: bool = True,
+    b_preshuffled: bool = True,
 ) -> Tensor:
     """MXFP4 (activation) x MXFP8 (weight) GEMM (a4w8), gfx950 only: D[M,N] = A @
     B^T with e8m0 block scales, the FlyDSL mxscale preshuffle GEMM on an fp4 A and
@@ -854,7 +933,10 @@ def gemm_a4w8_mxfp8(
     load. Arguments after ``dtype`` are keyword-only. ``splitk`` and
     ``a_scale_preshuffled`` behave as gemm_a8w4_mxfp8's on gfx950: in particular
     ``a_scale_preshuffled`` defaults to True, the opposite of
-    gemm_a8w8_mxfp8_bpreshuffle, and should always be passed explicitly."""
+    gemm_a8w8_mxfp8_bpreshuffle, and should always be passed explicitly.
+    ``b_preshuffled=False`` reads plain quantized operands and scales in place, as
+    gemm_a8w4_mxfp8's does: A's repack above and prepare_a4w8_weight then fall
+    away."""
     if out is None:
         return _gemm_a4w8_mxfp8_new(
             A,
@@ -866,6 +948,7 @@ def gemm_a4w8_mxfp8(
             splitk,
             layout,
             a_scale_preshuffled,
+            b_preshuffled,
         )
     _gemm_a4w8_mxfp8_out(
         A,
@@ -877,16 +960,27 @@ def gemm_a4w8_mxfp8(
         splitk,
         layout,
         a_scale_preshuffled,
+        b_preshuffled,
     )
     return out
 
 
 def _gemm_a4w8_impl(
-    A, B, ScaleA, ScaleB, dtype, kernelName, splitk, out, layout, a_scale_preshuffled
+    A,
+    B,
+    ScaleA,
+    ScaleB,
+    dtype,
+    kernelName,
+    splitk,
+    out,
+    layout,
+    a_scale_preshuffled,
+    b_preshuffled=True,
 ):
     _check_layout(layout)
     M, K = _logical_mk(A, layout, True)
-    N = B.shape[0]
+    N = B.shape[0] if b_preshuffled else _plain_kernels().logical_n(B, layout, False)
     if out is not None:
         _check_out(out, A, M, N, "a4w8 MXFP4xMXFP8 GEMM")
         dtype = out.dtype
@@ -909,6 +1003,20 @@ def _gemm_a4w8_impl(
     if gfx != "gfx950":
         raise NotImplementedError(
             f"a4w8 MXFP4xMXFP8 GEMM runs on gfx950 only, got {gfx}"
+        )
+    if not b_preshuffled:
+        return _gemm_mxscale_plain_gfx950(
+            "a4w8",
+            A,
+            B,
+            ScaleA,
+            ScaleB,
+            out,
+            dtype,
+            kernelName,
+            splitk,
+            layout,
+            a_scale_preshuffled,
         )
     return _gemm_mxscale_gfx950(
         "a4w8",
