@@ -27,7 +27,8 @@ _FP4 = frozenset({torch.uint8, dtypes.fp4x2})
 _E8M0 = frozenset({torch.uint8, dtypes.fp8_e8m0})
 _OUT = {torch.bfloat16: "bf16", torch.float16: "fp16"}
 _NAME_RE = re.compile(
-    r"^flydsl_mxplain_(\d+)x(\d+)x(\d+)_(F8|F4)_(F8|F4)_(nt|nn|tn|tt)_(B16|F16)$"
+    r"^flydsl_mxplain_(\d+)x(\d+)x(\d+)_(F8|F4)_(F8|F4)_(nt|nn|tn|tt)_(B16|F16)"
+    r"(?:_w(\d+)x(\d+)_s(\d+))?$"
 )
 _SHORT = {"F8": "fp8", "F4": "fp4"}
 _LDS_BYTES = 160 * 1024
@@ -46,15 +47,21 @@ def logical_n(B, layout, b_fp4):
     return int(B.shape[1]) * (2 if b_fp4 else 1)
 
 
-def _tile_ok(tag, layout, tile_m, tile_n, tile_k, M, N, K):
+def _tile_ok(tag, layout, tile_m, tile_n, tile_k, M, N, K, wave_m=1, stages=1):
     a_dtype, b_dtype = _COMBOS[tag]
     if tile_k not in (128, 256) or K % tile_k or tile_m <= 0 or tile_n <= 0:
         return False
-    if tile_m % _BM_ALIGN[a_dtype] or tile_n % (16 * NUM_WAVES) or N % tile_n:
+    if wave_m not in (1, 2, 4) or stages not in (1, 2):
+        return False
+    wave_n = NUM_WAVES // wave_m
+    # Each wave owns a whole number of 16 x 16 MFMA tiles.
+    if tile_m % (16 * wave_m) or tile_n % (16 * wave_n) or N % tile_n:
+        return False
+    if tile_m % _BM_ALIGN[a_dtype] or tile_n % 64:
         return False
     lds = tile_lds_bytes(tile_m, tile_k, a_dtype == "fp4", layout[0] == "n")
     lds += tile_lds_bytes(tile_n, tile_k, b_dtype == "fp4", layout[1] == "t")
-    if lds > _LDS_BYTES:
+    if lds * stages > _LDS_BYTES:
         return False
     # Launch grid (gx is ceil(M / tile_m) in 32-bit arithmetic), and C rows
     # behind one buffer descriptor (32-bit offsets).
@@ -85,11 +92,15 @@ def pick_plain_tile(tag, layout, M, N, K):
 
 
 def parse_plain_kernel_name(name):
-    """(tile_m, tile_n, tile_k, a_dtype, b_dtype, layout, out_dtype) or None."""
+    """(tile_m, tile_n, tile_k, a_dtype, b_dtype, layout, out_dtype, wave_m,
+    stages) or None. A name without ``_w{m}x{n}_s{stages}`` is 1 x 4, one stage."""
     m = _NAME_RE.match(name or "")
     if m is None:
         return None
-    bm, bn, bk, a, b, layout, out = m.groups()
+    bm, bn, bk, a, b, layout, out, wm, wn, st = m.groups()
+    wave_m, stages = (1, 1) if wm is None else (int(wm), int(st))
+    if wm is not None and int(wm) * int(wn) != NUM_WAVES:
+        return None
     return (
         int(bm),
         int(bn),
@@ -98,6 +109,8 @@ def parse_plain_kernel_name(name):
         _SHORT[b],
         layout,
         "bf16" if out == "B16" else "fp16",
+        wave_m,
+        stages,
     )
 
 
@@ -219,13 +232,14 @@ def run_plain_gemm_gfx950(
             )
     if kernel_name:
         parsed = parse_plain_kernel_name(kernel_name)
-        if parsed is None or parsed[3:] != (a_dtype, b_dtype, layout, out_dtype):
+        if parsed is None or parsed[3:7] != (a_dtype, b_dtype, layout, out_dtype):
             raise ValueError(
                 f"[FlyDSL gfx950 {tag} plain] {kernel_name!r} is not a "
                 f"flydsl_mxplain kernel of {tag} {layout} {out_dtype}"
             )
         tile_m, tile_n, tile_k = parsed[:3]
-        if not _tile_ok(tag, layout, tile_m, tile_n, tile_k, M, N, K):
+        wave_m, stages = parsed[7:]
+        if not _tile_ok(tag, layout, tile_m, tile_n, tile_k, M, N, K, wave_m, stages):
             raise ValueError(
                 f"[FlyDSL gfx950 {tag} plain] {kernel_name!r} cannot launch M={M}, "
                 f"N={N}, K={K} (tile, LDS, launch grid or C-row limits)"
@@ -237,9 +251,20 @@ def run_plain_gemm_gfx950(
                 f"[FlyDSL gfx950 {tag} plain] no tile for M={M}, N={N}, K={K}"
             )
         tile_m, tile_n, tile_k = tile
+        wave_m, stages = 1, 1
     lda = int(A.shape[1])
     exe = build_plain_gemm(
-        N, K, tile_m, tile_n, tile_k, a_dtype, b_dtype, layout, out_dtype
+        N,
+        K,
+        tile_m,
+        tile_n,
+        tile_k,
+        a_dtype,
+        b_dtype,
+        layout,
+        out_dtype,
+        wave_m,
+        stages,
     )
     if Out is not None and Out.numel():
         o0, o1 = _span(Out)

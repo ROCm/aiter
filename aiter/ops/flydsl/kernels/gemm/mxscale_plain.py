@@ -55,13 +55,19 @@ _ELEM = {"fp4": Float4E2M1FN, "fp8": Float8E4M3FN}
 _SHORT = {"fp4": "F4", "fp8": "F8"}
 
 
-def plain_kernel_name(tile_m, tile_n, tile_k, a_dtype, b_dtype, layout, out_dtype):
-    """``flydsl_mxplain_{BM}x{BN}x{BK}_{A}_{B}_{layout}_{B16|F16}``."""
+def plain_kernel_name(
+    tile_m, tile_n, tile_k, a_dtype, b_dtype, layout, out_dtype, wave_m=1, stages=1
+):
+    """``flydsl_mxplain_{BM}x{BN}x{BK}_{A}_{B}_{layout}_{B16|F16}``, then
+    ``_w{wave_m}x{wave_n}_s{stages}`` unless the waves sit 1 x 4 with one stage."""
     out = "B16" if out_dtype == "bf16" else "F16"
-    return (
+    name = (
         f"flydsl_mxplain_{tile_m}x{tile_n}x{tile_k}_{_SHORT[a_dtype]}_"
         f"{_SHORT[b_dtype]}_{layout}_{out}"
     )
+    if (wave_m, stages) != (1, 1):
+        name += f"_w{wave_m}x{NUM_WAVES // wave_m}_s{stages}"
+    return name
 
 
 def tile_lds_bytes(rows, tile_k, fp4, kmajor):
@@ -82,24 +88,34 @@ def build_plain_gemm(
     b_dtype: str,
     layout: str,
     out_dtype: str,
+    wave_m: int = 1,
+    stages: int = 1,
 ):
     """JIT launcher ``(c, a, b, sa, sb, M, lda, sa_rs, sa_ks, sa_nrec, sb_rs,
     sb_ks, sb_nrec, stream)``: ``lda`` is A's row stride in bytes, the scale
-    strides and record counts are in bytes."""
+    strides and record counts are in bytes.
+
+    The four waves sit ``wave_m`` x ``4 // wave_m`` over the tile. ``stages`` 1
+    stages one K tile at a time (two barriers a tile, the tile's scales read
+    before its MFMAs); 2 double-buffers LDS: the next tile is written to the
+    other buffer and the next tile's scales are read while this tile computes,
+    one barrier a tile."""
     BM, BN, BK = tile_m, tile_n, tile_k
     assert a_dtype in _ELEM and b_dtype in _ELEM
     assert layout in ("nt", "nn", "tn", "tt")
     assert BK in (128, 256) and K % BK == 0
-    assert BM % 16 == 0 and BN % (16 * NUM_WAVES) == 0 and N % BN == 0
+    assert wave_m in (1, 2, 4) and stages in (1, 2)
+    wave_n = NUM_WAVES // wave_m
+    sub_m, sub_n = BM // wave_m, BN // wave_n  # one wave's rows / columns
+    assert sub_m % 16 == 0 and sub_n % 16 == 0 and N % BN == 0
     a_km = layout[0] == "n"  # A [M, K]; else [K, M]
     b_km = layout[1] == "t"  # B [N, K]; else [K, N]
     a_fp4 = a_dtype == "fp4"
     b_fp4 = b_dtype == "fp4"
     k_steps = BK // 128
     k_tiles = K // BK
-    m_chunks = BM // 16
-    wave_n = BN // NUM_WAVES
-    n_chunks = wave_n // 16
+    m_chunks = sub_m // 16
+    n_chunks = sub_n // 16
     out_elem = BFloat16 if out_dtype == "bf16" else Float16
     a_lds = tile_lds_bytes(BM, BK, a_fp4, a_km)
     b_lds = tile_lds_bytes(BN, BK, b_fp4, b_km)
@@ -108,12 +124,14 @@ def build_plain_gemm(
         ldb = K // 2 if b_fp4 else K
     else:
         ldb = N // 2 if b_fp4 else N
-    kname = plain_kernel_name(BM, BN, BK, a_dtype, b_dtype, layout, out_dtype)
+    kname = plain_kernel_name(
+        BM, BN, BK, a_dtype, b_dtype, layout, out_dtype, wave_m, stages
+    )
 
     @fx.struct
     class _Lds:
-        a: fx.Array[Int32, a_lds // 4, 16]
-        b: fx.Array[Int32, b_lds // 4, 16]
+        a: fx.Array[Int32, a_lds * stages // 4, 16]
+        b: fx.Array[Int32, b_lds * stages // 4, 16]
 
     def _tile_geom(rows, fp4, kmajor):
         """(units per LDS row, staged rows, 16-byte units, LDS pitch) of a tile."""
@@ -151,6 +169,8 @@ def build_plain_gemm(
         bx_m = fx.Int32(fx.block_idx.x) * BM
         by_n = fx.Int32(fx.block_idx.y) * BN
         wave = rocdl.readfirstlane(T.i32, tid // 64)
+        wm = wave // wave_n
+        wn = wave % wave_n
         lane = tid % 64
         r = lane % 16
         g = lane // 16
@@ -207,11 +227,11 @@ def build_plain_gemm(
                 vals.append(buf_copy_load(t, idx, unit_elems=4))
             return vals
 
-        def store_tile(base, geom, vals):
+        def store_tile(base, geom, vals, buf_off=0):
             upr, _, _, pitch = geom
             for i in range_constexpr(len(vals)):
                 u = tid + i * NUM_THREADS
-                off = (u // upr) * pitch + (u % upr) * 16
+                off = buf_off + (u // upr) * pitch + (u % upr) * 16
                 fx.ptr_store(vals[i], _lds_ptr(base, off, 16))
 
         def _ld128(base, off):
@@ -230,10 +250,11 @@ def build_plain_gemm(
                 raw = rocdl.ds_read_tr8_b64(ty, ptr)
             return Vec(getattr(raw, "result", raw))
 
-        def read_operand(base, geom, row0, s, fp4, kmajor):
+        def read_operand(base, geom, row0, s, fp4, kmajor, buf_off=0):
             """The MFMA operand of rows row0 .. row0 + 15 (tile-relative) for 128-K
             step ``s``: i32[8] for fp8, i32[4] for fp4."""
             pitch = geom[3]
+            base = fx.add_offset(base, fx.make_int_tuple(buf_off))
             if const_expr(kmajor):
                 off = (row0 + r) * pitch
                 if const_expr(fp4):
@@ -278,60 +299,113 @@ def build_plain_gemm(
         # is never stored, and the offsets stay inside the scale's span.
         a_sc_rows = []
         for mi in range_constexpr(m_chunks):
-            row = bx_m + mi * 16 + r
+            row = bx_m + wm * sub_m + mi * 16 + r
             a_sc_rows.append((row < i32_m).select(row, i32_m - 1))
+        b_sc_rows = [
+            by_n + wn * sub_n + ni * 16 + r for ni in range_constexpr(n_chunks)
+        ]
         lda_units = lda // 16
         ldb_units = ldb // 16
         n_acc = m_chunks * n_chunks
+
+        def load_scales(kt):
+            """This lane's scale words of K tile ``kt``: A's then B's, by step."""
+            sa = [
+                load_scale(sa_t, sa_rs, sa_ks, a_sc_rows[mi], kt, s)
+                for s in range_constexpr(k_steps)
+                for mi in range_constexpr(m_chunks)
+            ]
+            sb = [
+                load_scale(sb_t, sb_rs, sb_ks, b_sc_rows[ni], kt, s)
+                for s in range_constexpr(k_steps)
+                for ni in range_constexpr(n_chunks)
+            ]
+            return sa + sb
+
+        def compute(accs, scales, a_off=0, b_off=0):
+            c_frags = [fx.make_rmem_tensor(4, Float32) for _ in range_constexpr(n_acc)]
+            for i in range_constexpr(n_acc):
+                c_frags[i].store(Vec(accs[i]))
+            n_sa = k_steps * m_chunks
+            for s in range_constexpr(k_steps):
+                bv = [
+                    read_operand(
+                        b_lds_u8, b_geom, wn * sub_n + ni * 16, s, b_fp4, b_km, b_off
+                    )
+                    for ni in range_constexpr(n_chunks)
+                ]
+                for mi in range_constexpr(m_chunks):
+                    av = read_operand(
+                        a_lds_u8, a_geom, wm * sub_m + mi * 16, s, a_fp4, a_km, a_off
+                    )
+                    for ni in range_constexpr(n_chunks):
+                        cf = c_frags[mi * n_chunks + ni]
+                        fx.gemm(
+                            atom,
+                            cf,
+                            av,
+                            bv[ni],
+                            cf,
+                            scale_a=scales[s * m_chunks + mi],
+                            scale_b=scales[n_sa + s * n_chunks + ni],
+                        )
+            return [c_frags[i].load().ir_value() for i in range_constexpr(n_acc)]
 
         acc0 = [Vec.filled(4, 0.0, Float32).ir_value() for _ in range_constexpr(n_acc)]
         a_regs0 = load_tile(a_t, a_geom, lda_units, fx.Int32(0), a_km)
         b_regs0 = load_tile(b_t, b_geom, ldb_units, fx.Int32(0), b_km)
         n_a = len(a_regs0)
-        init = acc0 + [v.ir_value() for v in a_regs0 + b_regs0]
+        n_b = len(b_regs0)
 
-        for kt, state in range(0, k_tiles, 1, init=init):
-            kt = fx.Int32(kt)
-            accs = list(state[:n_acc])
-            a_regs = [Vec(v) for v in state[n_acc : n_acc + n_a]]
-            b_regs = [Vec(v) for v in state[n_acc + n_a :]]
-            store_tile(a_lds_u8, a_geom, a_regs)
-            store_tile(b_lds_u8, b_geom, b_regs)
+        if const_expr(stages == 1):
+            init = acc0 + [v.ir_value() for v in a_regs0 + b_regs0]
+            for kt, state in range(0, k_tiles, 1, init=init):
+                kt = fx.Int32(kt)
+                accs = list(state[:n_acc])
+                a_regs = [Vec(v) for v in state[n_acc : n_acc + n_a]]
+                b_regs = [Vec(v) for v in state[n_acc + n_a :]]
+                store_tile(a_lds_u8, a_geom, a_regs)
+                store_tile(b_lds_u8, b_geom, b_regs)
+                gpu.barrier()
+                kt_next = (kt + 1 < k_tiles).select(kt + 1, kt)
+                a_next = load_tile(a_t, a_geom, lda_units, kt_next, a_km)
+                b_next = load_tile(b_t, b_geom, ldb_units, kt_next, b_km)
+                accs = compute(accs, load_scales(kt))
+                gpu.barrier()
+                results = yield accs + [v.ir_value() for v in a_next + b_next]
+        else:
+            # Tile 0 in buffer 0, tile 1 in registers, tile 0's scales loaded.
+            store_tile(a_lds_u8, a_geom, a_regs0)
+            store_tile(b_lds_u8, b_geom, b_regs0)
+            kt1 = fx.Int32(min(1, k_tiles - 1))
+            a_regs1 = load_tile(a_t, a_geom, lda_units, kt1, a_km)
+            b_regs1 = load_tile(b_t, b_geom, ldb_units, kt1, b_km)
+            sc0 = load_scales(fx.Int32(0))
             gpu.barrier()
-            kt_next = (kt + 1 < k_tiles).select(kt + 1, kt)
-            a_next = load_tile(a_t, a_geom, lda_units, kt_next, a_km)
-            b_next = load_tile(b_t, b_geom, ldb_units, kt_next, b_km)
-
-            c_frags = [fx.make_rmem_tensor(4, Float32) for _ in range_constexpr(n_acc)]
-            for i in range_constexpr(n_acc):
-                c_frags[i].store(Vec(accs[i]))
-            for s in range_constexpr(k_steps):
-                sa = [
-                    load_scale(sa_t, sa_rs, sa_ks, a_sc_rows[mi], kt, s)
-                    for mi in range_constexpr(m_chunks)
-                ]
-                sb = [
-                    load_scale(
-                        sb_t, sb_rs, sb_ks, by_n + wave * wave_n + ni * 16 + r, kt, s
-                    )
-                    for ni in range_constexpr(n_chunks)
-                ]
-                bv = [
-                    read_operand(
-                        b_lds_u8, b_geom, wave * wave_n + ni * 16, s, b_fp4, b_km
-                    )
-                    for ni in range_constexpr(n_chunks)
-                ]
-                for mi in range_constexpr(m_chunks):
-                    av = read_operand(a_lds_u8, a_geom, mi * 16, s, a_fp4, a_km)
-                    for ni in range_constexpr(n_chunks):
-                        cf = c_frags[mi * n_chunks + ni]
-                        fx.gemm(
-                            atom, cf, av, bv[ni], cf, scale_a=sa[mi], scale_b=sb[ni]
-                        )
-            gpu.barrier()
-            accs = [c_frags[i].load().ir_value() for i in range_constexpr(n_acc)]
-            results = yield accs + [v.ir_value() for v in a_next + b_next]
+            init = acc0 + [v.ir_value() for v in a_regs1 + b_regs1]
+            init += [fx.Int32(v).ir_value() for v in sc0]
+            for kt, state in range(0, k_tiles, 1, init=init):
+                kt = fx.Int32(kt)
+                accs = list(state[:n_acc])
+                a_regs = [Vec(v) for v in state[n_acc : n_acc + n_a]]
+                b_regs = [Vec(v) for v in state[n_acc + n_a : n_acc + n_a + n_b]]
+                scales = [fx.Int32(v) for v in state[n_acc + n_a + n_b :]]
+                cur = kt % 2
+                # The other buffer was last read before the previous barrier.
+                store_tile(a_lds_u8, a_geom, a_regs, (1 - cur) * a_lds)
+                store_tile(b_lds_u8, b_geom, b_regs, (1 - cur) * b_lds)
+                kt_n1 = (kt + 1 < k_tiles).select(kt + 1, kt)
+                kt_n2 = (kt + 2 < k_tiles).select(kt + 2, kt_n1)
+                a_next = load_tile(a_t, a_geom, lda_units, kt_n2, a_km)
+                b_next = load_tile(b_t, b_geom, ldb_units, kt_n2, b_km)
+                sc_next = load_scales(kt_n1)
+                accs = compute(accs, scales, cur * a_lds, cur * b_lds)
+                gpu.barrier()
+                results = yield (
+                    accs
+                    + [v.ir_value() for v in a_next + b_next]
+                    + [v.ir_value() for v in sc_next]
+                )
 
         accs = list(results[:n_acc])
 
@@ -344,12 +418,12 @@ def build_plain_gemm(
             elem=out_elem,
             num_records_bytes=fx.Int64(rows_wg) * fx.Int64(N * 2),
         )
-        col_w = by_n + wave * wave_n + r
+        col_w = by_n + wn * sub_n + r
         for mi in range_constexpr(m_chunks):
             for ni in range_constexpr(n_chunks):
                 acc = Vec(accs[mi * n_chunks + ni]).to(out_elem)
                 for ii in range_constexpr(4):
-                    row = mi * 16 + g * 4 + ii
+                    row = wm * sub_m + mi * 16 + g * 4 + ii
                     buf_copy_store(
                         c_t, row * N + col_w + ni * 16, acc[ii], elem=out_elem
                     )
