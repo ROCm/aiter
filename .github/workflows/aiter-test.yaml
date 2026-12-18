@@ -30,6 +30,9 @@ permissions:
 jobs:
   detect_aiter_test_scope:
     name: Detect Aiter Test Scope
+    if: >-
+      github.event.action != 'labeled' ||
+      contains(fromJSON('["run-ci", "ci:mi300x", "ci:multi-gpu"]'), github.event.label.name)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -168,6 +171,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   ci-gate:
+    if: >-
+      github.event.action != 'labeled' ||
+      contains(fromJSON('["run-ci", "ci:mi300x", "ci:multi-gpu"]'), github.event.label.name)
     uses: ./.github/workflows/heavy-ci-gate.yaml # zizmor: ignore[self-repository]
     permissions:
       contents: read
@@ -1260,7 +1266,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: linux-aiter-do-mi350x-8
+          - runner: linux-aiter-mi35x-8
             label: MI350X
     runs-on: ${{ matrix.runner }}
 
