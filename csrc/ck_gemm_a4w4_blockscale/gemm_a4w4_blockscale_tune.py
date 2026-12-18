@@ -382,8 +382,8 @@ class GemmA4W4BlockScaleTuner(GemmCommonTuner):
                                 split_k,
                             ),
                             {
-                                "num_warmup": args.warmup,
-                                "num_iters": args.iters,
+                                "num_warmup": 10,
+                                "num_iters": 101,
                             },
                             run_torch,
                             (ref_keys, dtypes.bf16),
