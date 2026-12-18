@@ -304,12 +304,21 @@ def run_flydsl(
 
 
 def test_splitk_deterministic(
-    m, n, k, splitK, backend, kernel_name, preshuffle_b=False, repeats=20
+    m,
+    n,
+    k,
+    splitK,
+    backend,
+    kernel_name,
+    preshuffle_b=False,
+    repeats=20,
+    ref_kernel_name=None,
 ):
     """A tuned split-K kernel gives the same bits on every call.
 
     With more than two K batches the partials are reduced in K order instead of
     added atomically into the output, whose result depends on arrival order.
+    `ref_kernel_name` (default: `kernel_name`) is the splitK=0 reference.
     """
     scale_n = (n + block_shape[0] - 1) // block_shape[0]
     scale_k = (k + block_shape[1] - 1) // block_shape[1]
@@ -322,20 +331,18 @@ def test_splitk_deterministic(
         weight = shuffle_weight(weight, layout=(16, 16))
         x_scale = x_scale.transpose(0, 1).contiguous().view(*x_scale.shape)
 
-    def run(split):
+    def run(split, name=kernel_name):
         out = torch.empty((m, n), dtype=dtypes.bf16, device="cuda")
         if backend == "cktile":
             return gemm_a8w8_blockscale_cktile(
-                x, weight, x_scale, w_scale, out, preshuffle_b, split, kernel_name
+                x, weight, x_scale, w_scale, out, preshuffle_b, split, name
             )
-        return gemm_a8w8_blockscale_ck(
-            x, weight, x_scale, w_scale, out, split, kernel_name
-        )
+        return gemm_a8w8_blockscale_ck(x, weight, x_scale, w_scale, out, split, name)
 
     first = run(splitK)
     mismatches = sum(not torch.equal(run(splitK), first) for _ in range(repeats))
     err = checkAllclose(
-        run(0),
+        run(0, ref_kernel_name or kernel_name),
         first,
         msg=f"{backend} splitK={splitK} vs splitK=0",
         rtol=1e-2,
@@ -747,6 +754,16 @@ if get_gfx() == "gfx950":
     # Preshuffled B: the CK-Tile K batches add into zeroed workspace slices.
     test_splitk_deterministic(16, 2048, 3072, 2, "cktile", _tile4w, True)
     test_splitk_concurrent_graphs(16, 34816, 5120, 2, _ck16x64)
+    # Slice-K kernels of tuned rows against a CK splitK=0 kernel.
+    for m, n, k, kernel_name in [
+        (1, 2048, 3072, "a8w8_blockscale_slicek_16x16x128_16w_u2_ks1"),
+        (40, 2048, 2048, "a8w8_blockscale_slicek_16x32x128_8w_u2_ks1"),
+        (80, 3072, 3072, "a8w8_blockscale_slicek_16x64x128_16w_u2_ks1"),
+        (72, 2048, 2048, "a8w8_blockscale_slicek_32x32x128_16w_u2_ks1"),
+    ]:
+        test_splitk_deterministic(
+            m, n, k, 0, "ck", kernel_name, repeats=100, ref_kernel_name=_ck16x64
+        )
 
 # Save results from benchmarks
 if args.output:

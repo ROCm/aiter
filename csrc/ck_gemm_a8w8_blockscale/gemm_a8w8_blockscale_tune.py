@@ -309,9 +309,8 @@ class GemmA8W8BlockScaleTuner(GemmCommonTuner):
         else:
             return None
 
-        if kernelId >= len(kernel_list) or kernelId < 0:
-            return None
-        return kernel_list[kernelId].name
+        kernel = kernel_list.get(kernelId)
+        return kernel.name if kernel is not None else None
 
     def get_asm_kernels(self, file, preshuffleB):
         if not os.path.exists(file):
@@ -423,7 +422,6 @@ class GemmA8W8BlockScaleTuner(GemmCommonTuner):
             if preshuffleB
             else candidate_kernels_dict
         )
-        kernels_num = len(kernel_list)
         gemm_keys = (
             ["x", "weight_shuffle", "x_scale_t", "w_scale", "out"]
             if preshuffleB
@@ -431,11 +429,10 @@ class GemmA8W8BlockScaleTuner(GemmCommonTuner):
         )
         ref_keys = ["x", "weight", "x_scale", "w_scale"]
         tasks_ck = []
-        for i in range(kernels_num):
-            kernel = kernel_list[i]
+        for i, kernel in kernel_list.items():
             maxsplitK = (
                 0
-                if preshuffleB
+                if preshuffleB or not getattr(kernel, "supports_splitk", True)
                 else (
                     aiter.compute_gemm_SplitK(
                         M,
