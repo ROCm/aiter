@@ -792,13 +792,15 @@ def compile_bigm_kernel(
     SCO = H
     YRB = RB if YG8 else 2 * H  # bytes of a gathered y row (ar)
     # int8 route rows, one f32 scale per 64 columns (tuned per plan): many routes per token
-    # (Kimi K3.1's 16) -- the topk sum reads ~half the bytes (TP8 16k: RQ -25%, total -6%)
+    # (Kimi K3.1's 16) -- the topk sum reads ~half the bytes (TP8 16k: RQ -25%, total -6%);
+    # the I8R topk sum uses one thread per 16 columns (H // 16 <= NT)
     I8R = (
-        int(_opt("AITER_BIGM_I8R", "0")) and not R8 and (NW * 64 + H // 16 <= NAB * 128)
+        int(_opt("AITER_BIGM_I8R", "0"))
+        and not R8
+        and (NW * 64 + H // 16 <= NAB * 128)
+        and H // 16 <= NT
     )
     assert not I8R or not (EB or E4)
-    # (the I8R topk sum: one thread per 16 columns, no column loop)
-    assert not I8R or H // 16 <= NT, H
     lay, unit_body = build_bigm_unit(
         H,
         I,
@@ -1203,7 +1205,8 @@ def compile_bigm_kernel(
             a["yl"] = ep
 
         def yflag_v():
-            return (a["yl"] & i32(0xFFFFFF)) | i32(0x5A000000)
+            # Bit 31 forced to 1 keeps 2**31 distinct non-zero YDS flags matching reset().
+            return (a["yl"] & i32(0x7FFFFFFF)) | i32(-(1 << 31))
 
         def wp(name):  # local window address of a region
             return wb + a["off_" + name]

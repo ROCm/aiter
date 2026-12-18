@@ -116,7 +116,7 @@ from aiter.jit.core import AITER_CONFIGS
 from aiter.moev2 import paths as moev2_paths
 
 from .kernels.mega_moe_tp import chain as _chain
-from .kernels.mega_moe_tp.bigm_compute import MegaMoeTPBigM, _kcopy
+from .kernels.mega_moe_tp.bigm_compute import MegaMoeTPBigM, _kcopy, bigm_fits
 from .kernels.mega_moe_tp.common import device_key, tuned_rows
 from .kernels.mega_moe_tp.mega_moe_tp import (
     COMM_MODES,
@@ -265,15 +265,17 @@ class MegaMoeTP:
             and 0 < cfg.experts - 1 < 1024
             and ZQ * cfg.topk <= 64
             and cfg.inter_dim % 128 == 0
+            and bigm_fits(cfg.model_dim, cfg.inter_dim, cfg.act_dtype == "fp8")
         )
         fp8_small_cap = DYN_MAX // cfg.world_size if cfg.act_dtype == "fp8" else 0
+        min_bigm_m = min(PAD, fp8_small_cap + 1) if cfg.act_dtype == "fp8" else PAD
         # local tokens from which forward runs the big-M kernel (0: never; set below for
         # the default threshold, from the small engine's capacity)
         self.bigm_m = -(-bmin // cfg.world_size) if bmin and big_ok else 0
-        if self.bigm_m and self.bigm_m < PAD:
+        if self.bigm_m and self.bigm_m < min_bigm_m:
             raise ValueError(
-                f"MegaMoeTP: bigm_min_tokens {bmin} < {PAD * cfg.world_size} (the big-M "
-                f"kernel runs at least {PAD} local rows)"
+                f"MegaMoeTP: bigm_min_tokens {bmin} < {min_bigm_m * cfg.world_size} "
+                f"(the big-M kernel runs at least {min_bigm_m} local rows)"
             )
         if self.bigm_m and cfg.act_dtype == "fp8":
             # On fp8, the small engine has no LB schedule and stops at DYN_MAX global tokens.
@@ -655,6 +657,12 @@ class MegaMoeTP:
         serving (a compile stalls every rank) or inside CUDA graph capture.
         """
         ts = [local_tokens] if isinstance(local_tokens, int) else list(local_tokens)
+        bad = [t for t in ts if int(t) > self.cfg.max_local_tokens]
+        if bad:
+            raise ValueError(
+                f"MegaMoeTP.prepare: local_tokens {bad} exceed "
+                f"max_local_tokens={self.cfg.max_local_tokens}"
+            )
         ar = self.cfg.comm_mode == "ar"
         btail = (tail or tail_bf16) and not ar  # (the ar big-M path has no tail)
         small = [t for t in ts if not self._big(t)]
@@ -662,20 +670,29 @@ class MegaMoeTP:
             mine = [t for t in small if self._eng(t) is eng]
             if mine:
                 eng.prepare(mine, tail, tail_bf16, warmup)
-        hi = max([self.cfg.max_local_tokens, *ts])
+        hi = self.cfg.max_local_tokens
         if not self._big(hi):
             return
         b = self.bigm()
         if not warmup:
             return
         rows = b.io_rows_per_kernel(self.bigm_m, hi)
-        if hasattr(b, "prepare_chunks"):
-            b.prepare_chunks([*ts, *rows, hi])
+        all_mps = range(
+            -(-max(self.bigm_m, 1) // PAD) * PAD, -(-hi // PAD) * PAD + 1, PAD
+        )
+        b.prepare_chunks(all_mps)
         for use_tail in (False, True) if btail else (False,):
             b.precompile(rows, b.tailq(use_tail, self.engine.tn_local, ar))
+        if ar:
+            xl_rows = [m for m in rows if m <= hi]
+            if xl_rows:
+                b.precompile(
+                    xl_rows, b.tailq(False, self.engine.tn_local, True), xl=True
+                )
         cfg, dev = self.cfg, b.device
-        for m in rows:
-            m = m * cfg.world_size if ar else m  # (ar: the replicated batch)
+        for m_rep in rows:
+            m_loc = min(m_rep, hi)
+            m = m_loc * cfg.world_size if ar else m_loc  # (ar: the replicated batch)
             x = torch.zeros((m, cfg.model_dim), dtype=torch.bfloat16, device=dev)
             # balanced routing: token i's slot j to expert (i (topk - 1) + j) % (experts - 1),
             # the shared expert (experts - 1) last
@@ -694,10 +711,12 @@ class MegaMoeTP:
                 (m, cfg.topk), 1.0 / cfg.topk, dtype=torch.float32, device=dev
             )
             self.forward(x, tw, ids)
-            if ar and m > 1 and hasattr(b, "prepare_chunks"):
+            if ar and cfg.world_size > 1 and m_loc % PAD == 0:
                 self.forward(x[:-1], tw[:-1], ids[:-1])
             if btail:
-                res = torch.zeros_like(x)
+                res = torch.zeros(
+                    (m_loc, cfg.model_dim), dtype=torch.bfloat16, device=dev
+                )
                 self.forward(x, tw, ids, tail=(res, res, x[0]), bf16=tail_bf16)
             torch.cuda.synchronize()
 

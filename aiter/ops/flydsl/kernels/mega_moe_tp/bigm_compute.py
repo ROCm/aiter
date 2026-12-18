@@ -14,7 +14,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 import torch.distributed as dist
-from flydsl.expr import gpu, range_constexpr
+from flydsl.expr import gpu, range_constexpr, rocdl
 from flydsl.utils import env as fenv
 
 from aiter.jit.core import AITER_CONFIGS
@@ -30,6 +30,7 @@ from ..tensor_shim import (
 )
 from .common import (
     AUX_SYS,
+    alive,
     before,
     device_key,
     g_add_agent,
@@ -37,6 +38,7 @@ from .common import (
     g_st_sys,
     i32,
     nearest,
+    now,
     poll_sys_ge,
     tuned_rows,
     uni64,
@@ -54,6 +56,7 @@ from .mega_moe_tp_config import (
     C_BIGM_GR_RDY,
     C_ERR,
     CMAX,
+    NCTA_MAX,
     NQ,
     PAD,
     UNIT_ROWS,
@@ -63,7 +66,9 @@ from .mega_moe_tp_config import (
 )
 from .mega_moe_tp_kernel import compile_bigm_kernel
 
-__all__ = ["MegaMoeTPBigM"]
+__all__ = ["MegaMoeTPBigM", "bigm_fits", "bigm_nab", "bigm_region_sizes", "bigm_uslots"]
+
+const_expr = fx.const_expr
 
 
 def _bigm_cached(launch, args):
@@ -105,7 +110,6 @@ def _compile_gather_rows_kernel(H: int, tp: int, nb: int, dev: int):
         def ca(idx):
             return ctrl + fx.Int64(idx * i32(4))
 
-        ep = g_ld_sys(ca(i32(C_BIGM_GR_EPB) + bid)) + i32(1)
         bases_buf = ptr_buf_tensor(pbases, elem=fx.Int64, n=tp)
         peer_bases = [uni64(bases_buf[i32(p)]) for p in range(tp)]
 
@@ -113,29 +117,44 @@ def _compile_gather_rows_kernel(H: int, tp: int, nb: int, dev: int):
         for p in range_constexpr(1, tp):
             own_base = (rank == i32(p)).select(peer_bases[p], own_base)
 
+        @flyc.jit
+        def barrier_peers(cnt_slot, rdy_slot, flag_off, release, store_ep):
+            if tid == i32(0):
+                ep = g_ld_sys(ca(i32(C_BIGM_GR_EPB) + bid)) + i32(1)
+                if g_add_agent(ca(i32(cnt_slot)), i32(1)) == i32(nb - 1):
+                    g_st_sys(ca(i32(cnt_slot)), i32(0))
+                    if const_expr(release):
+                        fence_release(fx.rocdl.SyncScope.OneAs)
+                    for p in range_constexpr(tp):
+                        if i32(p) != rank:
+                            g_st_sys(
+                                peer_bases[p] + flag_off + fx.Int64(rank * i32(64)),
+                                ep,
+                            )
+                    t0 = now()
+                    bad = i32(0)
+                    for p in range_constexpr(tp):
+                        if i32(p) != rank:
+                            addr = own_base + flag_off + fx.Int64(i32(p * 64))
+                            cur = g_ld_sys(addr)
+                            while before(cur, ep) & alive(t0):
+                                # FlyDSL has no typed sleep API; emits s_sleep in ISA.
+                                rocdl.s_sleep(2)
+                                cur = g_ld_sys(addr)
+                            bad = bad | before(cur, ep).select(i32(1), i32(0))
+                    if bad != i32(0):
+                        g_st_sys(ca(i32(C_ERR)), i32(1))
+                    g_st_sys(ca(i32(rdy_slot)), ep)
+                else:
+                    cur = poll_sys_ge(ca(i32(rdy_slot)), ep)
+                    if before(cur, ep):
+                        g_st_sys(ca(i32(C_ERR)), i32(1))
+                if const_expr(store_ep):
+                    g_st_sys(ca(i32(C_BIGM_GR_EPB) + bid), ep)
+            gpu.barrier()
+
         # Entry barrier: ensure every peer entered epoch ep before overwriting brows.
-        if tid == i32(0):
-            if g_add_agent(ca(i32(C_BIGM_GR_ENT)), i32(1)) == i32(nb - 1):
-                g_st_sys(ca(i32(C_BIGM_GR_ENT)), i32(0))
-                for p in range_constexpr(tp):
-                    if i32(p) != rank:
-                        g_st_sys(
-                            peer_bases[p] + bflag_off + fx.Int64(rank * i32(64)),
-                            ep,
-                        )
-                bad = i32(0)
-                for p in range_constexpr(tp):
-                    if i32(p) != rank:
-                        cur = poll_sys_ge(
-                            own_base + bflag_off + fx.Int64(i32(p * 64)), ep
-                        )
-                        bad = bad | before(cur, ep).select(i32(1), i32(0))
-                if bad != i32(0):
-                    g_st_sys(ca(i32(C_ERR)), i32(1))
-                g_st_sys(ca(i32(C_BIGM_GR_GO)), ep)
-            else:
-                poll_sys_ge(ca(i32(C_BIGM_GR_GO)), ep)
-        gpu.barrier()
+        barrier_peers(C_BIGM_GR_ENT, C_BIGM_GR_GO, bflag_off, False, False)
 
         total_vecs = m * i32(HV)
         src_buf = ptr_buf_tensor(
@@ -171,31 +190,13 @@ def _compile_gather_rows_kernel(H: int, tp: int, nb: int, dev: int):
         gpu.barrier()
 
         # Exit barrier: ensure this rank's stores are visible and all peers' rows landed.
-        if tid == i32(0):
-            if g_add_agent(ca(i32(C_BIGM_GR_EXT)), i32(1)) == i32(nb - 1):
-                g_st_sys(ca(i32(C_BIGM_GR_EXT)), i32(0))
-                fence_release(fx.rocdl.SyncScope.OneAs)
-                data_off = bflag_off + fx.Int64(i32(tp * 64))
-                for p in range_constexpr(tp):
-                    if i32(p) != rank:
-                        g_st_sys(
-                            peer_bases[p] + data_off + fx.Int64(rank * i32(64)),
-                            ep,
-                        )
-                bad = i32(0)
-                for p in range_constexpr(tp):
-                    if i32(p) != rank:
-                        cur = poll_sys_ge(
-                            own_base + data_off + fx.Int64(i32(p * 64)), ep
-                        )
-                        bad = bad | before(cur, ep).select(i32(1), i32(0))
-                if bad != i32(0):
-                    g_st_sys(ca(i32(C_ERR)), i32(1))
-                g_st_sys(ca(i32(C_BIGM_GR_RDY)), ep)
-            else:
-                poll_sys_ge(ca(i32(C_BIGM_GR_RDY)), ep)
-            g_st_sys(ca(i32(C_BIGM_GR_EPB) + bid), ep)
-        gpu.barrier()
+        barrier_peers(
+            C_BIGM_GR_EXT,
+            C_BIGM_GR_RDY,
+            bflag_off + fx.Int64(i32(tp * 64)),
+            True,
+            True,
+        )
         fence_acquire(fx.rocdl.SyncScope.OneAs)
 
     @flyc.jit
@@ -216,17 +217,23 @@ def _compile_gather_rows_kernel(H: int, tp: int, nb: int, dev: int):
     return launch
 
 
-def bigm_nab(H: int, I: int, a8: bool = False) -> tuple[int, int]:
+def bigm_nab(H: int, I: int, a8: bool = False) -> tuple[int, int] | None:
     """Unit row count and A ring depth (dividing the GEMM1 chunk count) whose LDS
     (+ the kernel's persistent scratch, < 2 KiB; the plan scratch may reuse the unit's)
-    fits a CU: 4, else the deepest (below 4 nothing is in flight at the chunk wait).
+    fits a CU: 4, else the deepest (below 4 nothing is in flight at the chunk wait);
+    None if no (RG, NAB) fits LDS_LIMIT.
     """
     kch = H // (128 if a8 else 256)
     for rg in (UNIT_ROWS, UNIT_ROWS // 2):
         for n in (4, 7, 6, 5, 3, 2):
             if kch % n == 0 and bigm_lds(rg, n, I, a8=a8)["BYTES"] + 2048 <= LDS_LIMIT:
                 return rg, n
-    raise ValueError(f"MegaMoeTP big-M: no A ring depth fits hidden {H} / inter {I}")
+    return None
+
+
+def bigm_fits(H: int, I: int, a8: bool = False) -> bool:
+    """Whether (H, I) fits BigM's LDS budget."""
+    return bigm_nab(H, I, a8=a8) is not None
 
 
 def bigm_region_sizes(
@@ -366,7 +373,11 @@ class MegaMoeTPBigM:
         self.routes = torch.empty(T * K1 * H, dtype=bf, device=dev)
         self.lrix = torch.empty(T * K1, dtype=torch.int32, device=dev)
         self.lwt = torch.empty(T * K1, dtype=torch.float32, device=dev)
-        self.cu = torch.cuda.get_device_properties(dev).multi_processor_count
+        self.cu = int(torch.cuda.get_device_properties(dev).multi_processor_count)
+        if self.cu > NCTA_MAX:
+            raise ValueError(
+                f"MegaMoeTP big-M: at most {NCTA_MAX} CUs (ctrl layout), got {self.cu}"
+            )
         self._gr_nb = min(self.cu, 64)
         self.rg, self.nab = self._nab()
         # unit slots of every chunk ([C][8][ucap of the batch]); _chunks grows it if a plan
@@ -387,7 +398,12 @@ class MegaMoeTPBigM:
         self._ready = set()
 
     def _nab(self):
-        return bigm_nab(self.H, self.I, a8=self.a8)
+        nab = bigm_nab(self.H, self.I, a8=self.a8)
+        if nab is None:
+            raise ValueError(
+                f"MegaMoeTP big-M: no A ring depth fits hidden {self.H} / inter {self.I}"
+            )
+        return nab
 
     def gather_rows(self, rows, local=False):
         """Collective: every rank's rows [m, H] bf16 -> [tp * m, H] (rank r's at r * m), a
@@ -419,8 +435,10 @@ class MegaMoeTPBigM:
             lo, hi = self.rank * m, (self.rank + 1) * m
             _kcopy(self._brows_out[lo:hi], src)
             return self._brows_out[:T]
+        if src.data_ptr() % 16 != 0:
+            src = src.clone()
         dev = (
-            torch.cuda.current_device()
+            self.sd.storage.device.index
             if self.device.index is None
             else self.device.index
         )
@@ -435,19 +453,13 @@ class MegaMoeTPBigM:
             m,
             torch.cuda.current_stream(),
         )
-        if launch not in self._ready or getattr(launch, "_cf", None) is None:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "MegaMoeTP big-M: gather_rows not prepared before CUDA graph "
-                    "capture; call prepare(local_tokens, tail_bf16=True) (or run it "
-                    "eagerly) first"
-                )
-            if launch not in self._ready:
-                _bigm_cached(launch, args)
-                torch.cuda.synchronize(self.device)
-                dist.barrier(group=self.sd.group)
-                self._ready.add(launch)
-        _run_compiled(launch, *args)
+        self._run(
+            launch,
+            args,
+            "MegaMoeTP big-M: gather_rows not prepared before CUDA graph "
+            "capture; call prepare(local_tokens, tail_bf16=True) (or run it "
+            "eagerly) first",
+        )
         return self._brows_out[:T]
 
     def poll_errors(self) -> int:
@@ -520,6 +532,13 @@ class MegaMoeTPBigM:
             if sfx:
                 tu = nearest(
                     tuned_rows(path, {**key, "mode": mode + sfx}, "tokens"),
+                    T,
+                    clamp=True,
+                )
+            if tu is None and self.a8 and not sfx:
+                # (a8 activations: prefer dedicated <mode>_a8 tuned rows before <mode>)
+                tu = nearest(
+                    tuned_rows(path, {**key, "mode": mode + "_a8"}, "tokens"),
                     T,
                     clamp=True,
                 )
@@ -623,8 +642,7 @@ class MegaMoeTPBigM:
 
     def prepare_chunks(self, local_tokens):
         """Pre-populate chunk metadata and size utab outside CUDA graph capture."""
-        for m in local_tokens:
-            mp = -(-int(m) // PAD) * PAD
+        for mp in sorted({-(-int(m) // PAD) * PAD for m in local_tokens}):
             if 0 < mp * self.tp <= self.Tmax:
                 self._chunks(mp * self.tp)
 
@@ -637,20 +655,20 @@ class MegaMoeTPBigM:
             self.rg,
         )
 
-    def _run(self, launch, args):
+    def _run(self, launch, args, msg=None):
         if launch not in self._ready or getattr(launch, "_cf", None) is None:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError(
-                    "MegaMoeTP big-M: kernel not prepared before CUDA graph capture; "
-                    "call prepare(local_tokens) (or run it eagerly) first"
+                    msg
+                    or "MegaMoeTP big-M: kernel not prepared before CUDA graph "
+                    "capture; call prepare(local_tokens) (or run it eagerly) first"
                 )
-            if launch not in self._ready:
-                # compile (or load) on every rank first: the kernel's waits on peers have a 2 s
-                # watchdog, a launch must not start while a peer is still compiling
-                _bigm_cached(launch, args)
-                torch.cuda.synchronize()
-                dist.barrier(group=self.sd.group)
-                self._ready.add(launch)
+            # compile (or load) on every rank first: the kernel's waits on peers have a 2 s
+            # watchdog, a launch must not start while a peer is still compiling
+            _bigm_cached(launch, args)
+            torch.cuda.synchronize(self.device)
+            dist.barrier(group=self.sd.group)
+            self._ready.add(launch)
         _run_compiled(launch, *args)
 
     def moe(
@@ -798,7 +816,7 @@ class MegaMoeTPBigM:
             reps.setdefault(self._io_launch(m, 0), m)
         return sorted(reps.values())
 
-    def precompile(self, rows, tailq):
+    def precompile(self, rows, tailq, xl=False):
         """Collective: the kernels of these local row counts (tailq: 0 - 3 as moe()) into
         the disk cache, split over the ranks -- rank r compiles every tp-th -- so a cold cache
         costs about one compile, not one per kernel; the moe() warm-ups then load them. No-op
@@ -807,7 +825,7 @@ class MegaMoeTPBigM:
             return
         mine = [m for i, m in enumerate(rows) if i % self.tp == self.rank]
         for m in mine:
-            launch = self._io_launch(m, tailq)
+            launch = self._io_launch(m, tailq, xl=xl)
             if launch in self._ready:
                 continue
             # (compile only: the argument values do not matter, their types are the launch's)
