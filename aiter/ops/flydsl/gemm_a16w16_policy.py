@@ -382,7 +382,10 @@ def get_flydsl_a16w16_configs(
 # B of at least this size is also tried with non-temporal loads (_bnt).
 _SMALL_M_NON_TEMPORAL_BYTES = 8 * 1024 * 1024
 # smbm (n_waves, block_n) tiles, from the measured 4/8/12/16-wave families.
-_SMBM_TILES = ((4, 1), (8, 1), (8, 2), (12, 1), (16, 1), (16, 2), (16, 4))
+# The default sweep leaves out smw block_k 4 and the smbm (16 waves, block_n 4) tile: neither won a shipped row
+# (0 of 26 smw and 0 of 71 smbm rows), and (16, 4) spills. Both stay valid names for an explicit config.
+_SMW_SWEEP_BLOCK_K = (2, 8)
+_SMBM_TILES = ((4, 1), (8, 1), (8, 2), (12, 1), (16, 1), (16, 2))
 
 
 def get_flydsl_small_m_configs(m: int, n: int, k: int) -> list[dict]:
@@ -426,7 +429,7 @@ def get_flydsl_small_m_configs(m: int, n: int, k: int) -> list[dict]:
     ]
     for block_m, block_k, block_n, stages, eu, bnt in itertools.product(
         [d for d in range(1, m + 1) if m % d == 0],
-        smw["block_k"],
+        _SMW_SWEEP_BLOCK_K,
         [d for d in smw["block_n"] if n % d == 0],
         wave_stages,
         smw["waves_per_eu"],
