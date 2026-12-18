@@ -5620,8 +5620,9 @@ class FmoeTuner(TunerCommon):
         ep_size = getattr(args, "ep_size", 0) if getattr(args, "e2e_tune", False) else 0
         untunedf = self.untunedf
         results = []
-        for i in range(len(untunedf)):
-            row = untunedf.iloc[i]
+
+        def run_row(row):
+            """Drop all row-local tensors before clearing the cache for the next shape."""
             token = int(row["token"])
             model_dim = int(row["model_dim"])
             inter_dim = int(row["inter_dim"])
@@ -5659,6 +5660,7 @@ class FmoeTuner(TunerCommon):
             allowed_err_ratio, allowed_err_ratio_desc = (
                 self._get_run_config_err_ratio_limit(row, args)
             )
+            us = -1
             kernel_us = None
             if "us" in row and pd.notna(row["us"]):
                 try:
@@ -5993,7 +5995,7 @@ class FmoeTuner(TunerCommon):
                         results.append(
                             {
                                 "shape": shape_str,
-                                "e2e_us": us if "us" in locals() else -1,
+                                "e2e_us": us,
                                 "kernel_us": kernel_us,
                                 "status": (
                                     f"mismatch:catastrophic err_ratio={err_ratio:.6g}"
@@ -6028,6 +6030,10 @@ class FmoeTuner(TunerCommon):
                         "status": f"error:{e}",
                     }
                 )
+
+        for i in range(len(untunedf)):
+            try:
+                run_row(untunedf.iloc[i])
             finally:
                 torch.cuda.empty_cache()
         return results
@@ -8896,10 +8902,12 @@ class Mxfp4FlydslTuner(FmoeTuner):
         # The small EP routing fields (expert_mask, ...) stay shared.
         inputs = self._PORT_E2E_INPUTS
         timed_inputs = tuple(data[key] for key in inputs)
-        weights = ("w1_a16", "w2_a16", "w1s_a16", "w2s_a16")
-        working_set = self._working_set(
-            data, timed_inputs, [data[key] for key in weights], ne
-        )
+        working_set = None
+        if not fast_scan:
+            weights = ("w1_a16", "w2_a16", "w1s_a16", "w2s_a16")
+            working_set = self._working_set(
+                data, timed_inputs, [data[key] for key in weights], ne
+            )
 
         def timed_pipeline(*tensors):
             return self._port_e2e(

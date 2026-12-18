@@ -7,6 +7,7 @@ Run: python3 -m unittest op_tests.tuning_tests.test_perftest_rotation -v
 """
 
 import copy
+import ctypes
 import gc
 import importlib
 import types
@@ -124,6 +125,19 @@ class TestUnrotatableWarning(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class TestInputSize(unittest.TestCase):
+    def test_nested_views_share_storage_and_repeated_tensors_count_once(self):
+        x = torch.ones(1024, device="cuda")
+        view = x[:16]
+        args = ([view, {"again": view}],)
+        kwargs = {"nested": (x[16:32], torch.ones(16))}
+        self.assertEqual(
+            test_common._device_tensor_bytes(args, kwargs), 2 * view.nbytes
+        )
+        self.assertEqual(test_common._device_storage_bytes(args, kwargs), x.nbytes)
+        self.assertEqual(
+            test_common._device_tensor_bytes(args, kwargs, x.device.index + 1), 0
+        )
+
     def test_kwargs_count_and_a_shared_tensor_counts_once(self):
         a = torch.ones(MiB // 4, device="cuda")
         b = torch.ones(MiB // 4, device="cuda")
@@ -273,6 +287,53 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
                 self.assertEqual(len(trace), warmup_calls + 6)
                 self.assertEqual(len(set(trace[:warmup_calls])), num)
 
+    def test_copy_oom_keeps_complete_slots_and_returns_the_callers_output(self):
+        x = torch.ones(16, device="cuda")
+        out = torch.full_like(x, float("nan"))
+        trace = []
+        attempts = 0
+
+        def limited_copy(source):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 3:
+                raise torch.cuda.OutOfMemoryError("private pool full")
+            return copy.deepcopy(source)
+
+        def candidate(x, out):
+            trace.append(out.data_ptr())
+            if len(trace) == 1:
+                return out.fill_(0)
+            out[:8].copy_(x[:8])
+            return out
+
+        with (
+            patch.object(test_common, "copy") as copier,
+            patch.object(test_common, "llc_bytes", return_value=MiB),
+            patch.object(test_common, "flush_llc", lambda _: trace.append("flush")),
+        ):
+            copier.deepcopy.side_effect = limited_copy
+            result, _ = perftest(num_iters=5)(candidate)(x, out)
+        warm = trace[1:4]
+        self.assertEqual(len(set(warm)), 3)
+        self.assertEqual(trace[4:], ["flush", *warm, *warm[:2]])
+        self.assertIs(result, out)
+        self.assertTrue(torch.equal(out[:8], x[:8]))
+        self.assertTrue(torch.isnan(out[8:]).all())
+        self.assertIn("fits 3 of 5 input copies", test_common.perftest_cold_fallback())
+
+    def test_explicit_rotation_does_not_shrink_on_oom(self):
+        with patch.object(test_common, "copy") as copier:
+            copier.deepcopy.side_effect = torch.cuda.OutOfMemoryError("copy failed")
+            with self.assertRaisesRegex(torch.cuda.OutOfMemoryError, "copy failed"):
+                self._trace(num_iters=4, num_rotate_args=3)
+
+    def test_other_copy_errors_propagate(self):
+        with patch.object(test_common, "copy") as copier:
+            copier.deepcopy.side_effect = RuntimeError("invalid copy")
+            with self.assertRaisesRegex(RuntimeError, "invalid copy"):
+                input_copies((), {}, 3, allow_partial=True)
+
     def test_copies_stop_at_twice_the_llc(self):
         trace = []
         x = torch.ones(16384, device="cuda")
@@ -317,7 +378,7 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
         out = torch.empty_like(x)
         func = lambda x, out: out.copy_(x)
         total = torch.cuda.mem_get_info()[1]
-        # 128 KiB passed against a 1 MiB LLC wants 16 copies; 512 KiB free fits 5.
+        # With no new reservation, the snapshot adds nothing to the budget.
         with (
             patch.object(test_common, "flush_llc"),
             patch.object(test_common, "llc_bytes", return_value=1 << 20),
@@ -329,12 +390,34 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
                 patch.object(
                     torch.cuda, "mem_get_info", return_value=(512 << 10, total)
                 ),
+                patch.object(torch.cuda, "memory_reserved", return_value=MiB),
                 self.assertLogs(test_common.logger, "WARNING") as logs,
             ):
                 perftest(num_iters=40)(func)(x, out)
                 perftest(num_iters=40)(func)(x, out)
         self.assertEqual(len(logs.output), 1)
-        self.assertIn("fits 5 of the 16 input copies", logs.output[0])
+        self.assertIn("fits 4 of the 16 input copies", logs.output[0])
+
+    def test_snapshot_credit_is_limited_to_newly_reserved_storage(self):
+        x = torch.ones(32 * 1024, device="cuda")
+        # 128 KiB snapshot; 512 KiB free after sizing. Round-up is not credit.
+        for growth_kib, slots in ((0, 4), (32, 4), (128, 5), (2048, 5)):
+            with (
+                self.subTest(growth_kib=growth_kib),
+                patch.object(
+                    torch.cuda, "mem_get_info", return_value=(512 << 10, 4 * MiB)
+                ),
+                patch.object(
+                    torch.cuda, "memory_reserved", side_effect=[0, growth_kib << 10]
+                ),
+                patch.object(
+                    test_common, "device_memory_profiling", return_value=(0, 0, 0, 0)
+                ),
+            ):
+                num, _ = test_common._size_rotation(
+                    torch.neg, (x,), {}, x.device.index, 16, 2 * MiB
+                )
+                self.assertEqual(num, slots)
 
     def test_one_slot_ring_takes_no_snapshot(self):
         x = torch.ones(16384, device="cuda")
@@ -355,6 +438,73 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
                     perftest(num_iters=40)(lambda x, out: out.copy_(x))(x, out)
                 top_level = [c for c in spy.call_args_list if len(c.args) == 1]
                 self.assertEqual(len(top_level), deepcopies)
+
+    def test_snapshot_oom_warms_untouched_nested_inputs_without_sizing(self):
+        x = torch.ones(16, device="cuda")
+        calls = []
+
+        def candidate(nested):
+            self.assertIs(nested[0], x)
+            calls.append(x.data_ptr())
+            return x.neg_()
+
+        with (
+            patch.object(test_common, "copy") as copier,
+            patch.object(test_common, "device_memory_profiling") as sizing,
+            patch.object(test_common, "llc_bytes", return_value=MiB),
+            patch.object(test_common, "flush_llc", lambda _: calls.append("flush")),
+        ):
+            copier.deepcopy.side_effect = torch.cuda.OutOfMemoryError("snapshot full")
+            result, _ = perftest(num_iters=4, num_warmup=1)(candidate)([x])
+            copier.deepcopy.assert_called_once()
+            sizing.assert_not_called()
+            self.assertIs(result, x)
+            self.assertEqual(calls, [x.data_ptr(), "flush"] + [x.data_ptr()] * 4)
+            self.assertTrue((x == -1).all())
+            self.assertIn(
+                "fits 1 of 4 input copies", test_common.perftest_cold_fallback()
+            )
+
+            copier.deepcopy.side_effect = RuntimeError("invalid snapshot")
+            with self.assertRaisesRegex(RuntimeError, "invalid snapshot"):
+                perftest(num_iters=4)(candidate)([x])
+
+    def test_repeated_inputs_keep_the_positional_cap_but_count_one_read(self):
+        x = torch.ones(48 * 1024, device="cuda")
+        calls = []
+
+        def candidate(a, b):
+            self.assertIs(a, b)
+            calls.append(a.data_ptr())
+            return a.neg_()
+
+        total = torch.cuda.mem_get_info()[1]
+        # The repeated tensor needs three slots for cold reads. The positional
+        # budget fits only one, two or all three depending on available memory.
+        for free_kib, slots in ((400, 1), (1024, 2), (2048, 3)):
+            with (
+                self.subTest(free_kib=free_kib),
+                patch.object(test_common, "llc_bytes", return_value=256 << 10),
+                patch.object(
+                    torch.cuda, "mem_get_info", return_value=(free_kib << 10, total)
+                ),
+                patch.object(test_common, "flush_llc"),
+                patch.object(test_common, "copy", wraps=copy) as copier,
+            ):
+                calls.clear()
+                x.fill_(1)
+                result, _ = perftest(num_iters=6, num_warmup=0)(candidate)(x, x)
+                self.assertIs(result, x)
+                self.assertEqual(len(set(calls[-6:])), slots)
+                self.assertEqual(copier.deepcopy.call_count, slots - 1)
+                reason = test_common.perftest_cold_fallback()
+                if slots < 3:
+                    self.assertIn(f"fits {slots} of 3 input copies", reason)
+                else:
+                    self.assertFalse(reason)
+                if slots == 1:
+                    self.assertEqual(calls, [x.data_ptr()] * 7)
+                    self.assertTrue((x == -1).all())
 
     def _size_with(self, fail):
         """Run perftest with a sizing call that raises `fail(held, args)`, `held` being
@@ -438,10 +588,8 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
         self.assertTrue(test_common.take_flush_buffer(lambda: None, device, held))
         buf = held[-1]
         buf.fill_(1)
-        benchmark_cache.flush_llc(buf)
-        self.assertEqual(
-            benchmark_cache._flush_partials(device).sum().item(), buf.numel()
-        )
+        partials = benchmark_cache.flush_llc(buf)
+        self.assertEqual(partials.sum().item(), buf.numel())
         self.assertEqual(buf.nbytes, 2 * benchmark_cache.llc_bytes(device))
 
     def test_flush_buffer_is_released_on_return_and_on_error(self):
@@ -469,9 +617,8 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
         self.assertEqual(taken.pop(), [])
 
     def test_snapshot_and_copies_are_budgeted_by_whole_storages(self):
-        # A 64 KiB view of a 256 KiB tensor plus a 64 KiB output: 128 KiB passed, but
-        # a deep copy clones 320 KiB. 512 KiB free fits two snapshots by view size and
-        # not even one pair by storage.
+        # The view and output pass 128 KiB but clone 320 KiB. Neither budget fits
+        # a pair of snapshots; only the larger one can reserve the entire flush.
         base = torch.ones(65536, device="cuda")
         x, out = base[:16384], torch.empty(16384, device="cuda")
         total = torch.cuda.mem_get_info()[1]
@@ -481,19 +628,25 @@ class TestPerftestWarmupAndFlush(unittest.TestCase):
             trace.append(out.data_ptr())
             return out.copy_(x)
 
-        with (
-            patch.object(test_common, "flush_llc"),
-            patch.object(test_common, "llc_bytes", return_value=256 << 10),
-            patch.object(torch.cuda, "mem_get_info", return_value=(512 << 10, total)),
-            patch.object(test_common, "restore_from_snapshot") as restore,
-        ):
-            perftest(num_iters=8)(func)(x, out)
-        restore.assert_not_called()
-        self.assertEqual(len(set(trace[-8:])), 2)
-        self.assertEqual(
-            test_common.perftest_cold_fallback(),
-            "free memory fits 2 of 4 input copies",
-        )
+        for free_kib, slots, flushes in ((480, 2, 0), (512, 1, 1)):
+            trace.clear()
+            with (
+                self.subTest(free_kib=free_kib),
+                patch.object(test_common, "flush_llc") as flush,
+                patch.object(test_common, "llc_bytes", return_value=256 << 10),
+                patch.object(
+                    torch.cuda, "mem_get_info", return_value=(free_kib << 10, total)
+                ),
+                patch.object(test_common, "restore_from_snapshot") as restore,
+            ):
+                perftest(num_iters=8)(func)(x, out)
+                restore.assert_not_called()
+                self.assertEqual(len(set(trace[-8:])), slots)
+                self.assertEqual(flush.call_count, flushes)
+                self.assertIn(
+                    f"free memory fits {slots} of 4 input copies",
+                    test_common.perftest_cold_fallback(),
+                )
 
 
 class TestColdFallbackStatus(unittest.TestCase):
@@ -537,6 +690,19 @@ class TestColdFallbackStatus(unittest.TestCase):
         result, _ = self._run(needs_workspace)
         self.assertEqual((result.us, result.status), (-1, "oom_runtime"))
 
+    def test_private_copy_oom_is_warm_even_when_flush_succeeds(self):
+        def limited_copy(source):
+            copier.deepcopy.side_effect = torch.cuda.OutOfMemoryError("pool full")
+            return copy.deepcopy(source)
+
+        with patch.object(test_common, "copy") as copier:
+            copier.deepcopy.side_effect = limited_copy
+            result, flush = self._run(lambda x, out: out.copy_(x))
+        flush.assert_called_once()
+        self.assertEqual(result.status, "ok_warm")
+        self.assertGreater(result.us, 0)
+        self.assertIn("fits 2 of", result.detail)
+
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class TestFlushBesideTheWorkspace(unittest.TestCase):
@@ -547,6 +713,76 @@ class TestFlushBesideTheWorkspace(unittest.TestCase):
     its workspace pushes the reservation over the budget. 16 MiB in and 16 MiB out; a
     32 MiB LLC makes a two-slot ring and a 64 MiB flush buffer.
     """
+
+    @unittest.skipUnless(torch.version.hip, "needs HIP")
+    def test_transient_hip_workspace_never_overlaps_flush(self):
+        hip = ctypes.CDLL("libamdhip64.so")
+        x = torch.ones(MiB // 4, device="cuda")
+        out = torch.empty_like(x)
+        gc.collect()
+        torch.cuda.empty_cache()
+        base = torch.cuda.memory_reserved()
+        total = torch.cuda.mem_get_info()[1]
+        trace = []
+
+        def free(*_):
+            return 128 * MiB - (torch.cuda.memory_reserved() - base), total
+
+        def candidate(x, out):
+            # Enforce the budget without filling the device or poisoning the HIP context.
+            self.assertGreaterEqual(free()[0], 64 * MiB)
+            ptr = ctypes.c_void_p()
+            self.assertEqual(
+                hip.hipMalloc(ctypes.byref(ptr), ctypes.c_size_t(64 * MiB)), 0
+            )
+            try:
+                trace.append(out.data_ptr())
+                return out.copy_(x)
+            finally:
+                self.assertEqual(hip.hipFree(ptr), 0)
+
+        def flush(buf):
+            trace.append("flush")
+            benchmark_cache.flush_llc(buf)
+
+        with (
+            patch.object(test_common, "llc_bytes", return_value=48 * MiB),
+            patch.object(torch.cuda, "mem_get_info", free),
+            patch.object(test_common, "flush_llc", flush),
+        ):
+            result, _ = perftest(num_iters=4)(candidate)(x, out)
+        self.assertEqual(trace[5:6], ["flush"])
+        self.assertEqual(trace[1:5], trace[6:])
+        self.assertEqual(len(set(trace[6:])), 4)
+        self.assertIs(result, out)
+        self.assertTrue(torch.equal(out, x))
+        self.assertFalse(test_common.perftest_cold_fallback())
+
+    def test_event_only_never_takes_a_flush_buffer(self):
+        x = torch.ones(16, device="cuda")
+        with patch.object(test_common, "take_flush_buffer", return_value=False) as take:
+            perftest(num_iters=4, use_cuda_event=True)(torch.neg)(x)
+        take.assert_not_called()
+
+    def test_flush_partials_oom_is_warm_but_other_errors_propagate(self):
+        x = torch.ones(16, device="cuda")
+        out = torch.empty_like(x)
+        run = perftest(num_iters=4)(lambda a, b: b.copy_(a))
+        with (
+            patch.object(test_common, "llc_bytes", return_value=MiB),
+            patch.object(benchmark_cache, "_flush_partials") as partials,
+        ):
+            partials.side_effect = torch.cuda.OutOfMemoryError("out of memory")
+            result, _ = run(x, out)
+            partials.assert_called_once()
+            self.assertIs(result, out)
+            self.assertTrue(torch.equal(out, x))
+            self.assertIn(
+                "flush buffer does not fit", test_common.perftest_cold_fallback()
+            )
+            partials.side_effect = RuntimeError("invalid argument")
+            with self.assertRaisesRegex(RuntimeError, "invalid argument"):
+                run(x, out)
 
     def _run(self, workspace_mib, budget_mib, llc_mib=32, inplace_mib=None):
         tuner = importlib.import_module("aiter.utility.mp_tuner")
@@ -796,6 +1032,57 @@ class TestMoeWorkingSet(unittest.TestCase):
         self.assertEqual(self.mod._sparse_working_set([x, w], [w], used, 8), 120)
         self.assertEqual(self.mod._routed_experts("ids", 8), 8)
         self.assertEqual(self.mod._sparse_working_set([x, "w"], ["w"], 2, 8), 100)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+    def test_run_config_releases_shuffled_weights_before_next_row(self):
+        import weakref
+
+        import pandas as pd
+
+        row = {
+            "token": 4,
+            "model_dim": 128,
+            "inter_dim": 128,
+            "expert": 8,
+            "topk": 2,
+            "act_type": "ActivationType.Silu",
+            "dtype": "dtypes.bf16",
+            "q_dtype_a": "dtypes.bf16",
+            "q_dtype_w": "dtypes.bf16",
+            "q_type": "QuantType.No",
+            "use_g1u1": False,
+            "doweight_stage1": False,
+        }
+        self.tuner.untunedf = pd.DataFrame([row] * 3)
+        self.tuner.weight_quant = lambda w, *a, **kw: (w, None)
+        self.tuner.torch_moe_2stages = lambda x, *a, **kw: x
+        refs = []
+
+        def begin_row(*args):
+            self.assertTrue(all(ref() is None for ref in refs))
+            return 0.1, ""
+
+        def measure(func, x, w1, w2, *args, **kwargs):
+            refs.extend((weakref.ref(w1), weakref.ref(w2)))
+            if len(refs) == 4:
+                raise RuntimeError("failed row")
+            return x, 1.0
+
+        def route(x, *args):
+            return x[:, :2], torch.zeros((4, 2), device=x.device, dtype=torch.int32)
+
+        self.tuner._get_run_config_err_ratio_limit = begin_row
+        with (
+            patch("aiter.fused_moe.fused_topk", route),
+            patch("aiter.get_torch_quant", lambda _: lambda x, **kw: (x, None)),
+            patch.object(test_common, "run_perftest", measure),
+        ):
+            results = self.tuner.run_config(types.SimpleNamespace(warmup=1, iters=2))
+        self.assertEqual(
+            [r["status"] for r in results], ["ok", "error:failed row", "ok"]
+        )
+        self.assertEqual(len(refs), 6)
+        self.assertTrue(all(ref() is None for ref in refs))
 
     def test_mxfp4_screening_passes_the_routed_bytes(self):
         from types import SimpleNamespace

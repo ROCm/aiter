@@ -71,18 +71,17 @@ def _flush_kernel(buf_ptr, out_ptr, n, BLOCK: tl.constexpr):
     tl.store(out_ptr + pid, tl.sum(acc))
 
 
-@functools.cache
 def _flush_partials(device: int) -> torch.Tensor:
     """One int64 sum per `_flush_kernel` workgroup, four workgroups per CU."""
     cus = torch.cuda.get_device_properties(device).multi_processor_count
     return torch.empty(4 * cus, dtype=torch.int64, device=device)
 
 
-def flush_llc(buf: torch.Tensor) -> None:
-    """Push every earlier input out of the L2s and the LLC by reading ``buf``, an int64
-    tensor of at least 2 x LLC bytes."""
+def flush_llc(buf: torch.Tensor) -> torch.Tensor:
+    """Read the entire eviction buffer and return the per-workgroup sums."""
     # Our own kernel rather than a torch reduction: on gfx942 torch's float sum of
     # this buffer leaves the inputs cached, so the load must not be torch's choice.
     # Workgroups go round-robin over the XCDs, so every XCD's L2 is swept.
     out = _flush_partials(buf.device.index)
     _flush_kernel[(out.numel(),)](buf, out, buf.numel(), BLOCK=1024)
+    return out
