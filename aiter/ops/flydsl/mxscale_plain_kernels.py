@@ -28,7 +28,7 @@ _E8M0 = frozenset({torch.uint8, dtypes.fp8_e8m0})
 _OUT = {torch.bfloat16: "bf16", torch.float16: "fp16"}
 _NAME_RE = re.compile(
     r"^flydsl_mxplain_(\d+)x(\d+)x(\d+)_(F8|F4)_(F8|F4)_(nt|nn|tn|tt)_(B16|F16)"
-    r"(?:_w(\d+)x(\d+)_s(\d+))?$"
+    r"(?:_w(\d+)x(\d+)_s(\d+))?(?:_d(a|b|ab))?$"
 )
 _SHORT = {"F8": "fp8", "F4": "fp4"}
 _LDS_BYTES = 160 * 1024
@@ -47,8 +47,24 @@ def logical_n(B, layout, b_fp4):
     return int(B.shape[1]) * (2 if b_fp4 else 1)
 
 
-def _tile_ok(tag, layout, tile_m, tile_n, tile_k, M, N, K, wave_m=1, stages=1):
+def _tile_ok(
+    tag,
+    layout,
+    tile_m,
+    tile_n,
+    tile_k,
+    M,
+    N,
+    K,
+    wave_m=1,
+    stages=1,
+    a_direct=False,
+    b_direct=False,
+):
     a_dtype, b_dtype = _COMBOS[tag]
+    # Only a K-major operand is read straight into the MFMA registers.
+    if (a_direct and layout[0] != "n") or (b_direct and layout[1] != "t"):
+        return False
     if tile_k not in (128, 256) or K % tile_k or tile_m <= 0 or tile_n <= 0:
         return False
     if wave_m not in (1, 2, 4) or stages not in (1, 2):
@@ -59,8 +75,11 @@ def _tile_ok(tag, layout, tile_m, tile_n, tile_k, M, N, K, wave_m=1, stages=1):
         return False
     if tile_m % _BM_ALIGN[a_dtype] or tile_n % 64:
         return False
-    lds = tile_lds_bytes(tile_m, tile_k, a_dtype == "fp4", layout[0] == "n")
-    lds += tile_lds_bytes(tile_n, tile_k, b_dtype == "fp4", layout[1] == "t")
+    lds = 0
+    if not a_direct:
+        lds += tile_lds_bytes(tile_m, tile_k, a_dtype == "fp4", layout[0] == "n")
+    if not b_direct:
+        lds += tile_lds_bytes(tile_n, tile_k, b_dtype == "fp4", layout[1] == "t")
     if lds * stages > _LDS_BYTES:
         return False
     # Launch grid (gx is ceil(M / tile_m) in 32-bit arithmetic), and C rows
@@ -93,11 +112,13 @@ def pick_plain_tile(tag, layout, M, N, K):
 
 def parse_plain_kernel_name(name):
     """(tile_m, tile_n, tile_k, a_dtype, b_dtype, layout, out_dtype, wave_m,
-    stages) or None. A name without ``_w{m}x{n}_s{stages}`` is 1 x 4, one stage."""
+    stages, a_direct, b_direct) or None. A name without ``_w{m}x{n}_s{stages}``
+    is 1 x 4, one stage; without ``_d...`` both operands go through LDS."""
     m = _NAME_RE.match(name or "")
     if m is None:
         return None
-    bm, bn, bk, a, b, layout, out, wm, wn, st = m.groups()
+    bm, bn, bk, a, b, layout, out, wm, wn, st, direct = m.groups()
+    direct = direct or ""
     wave_m, stages = (1, 1) if wm is None else (int(wm), int(st))
     if wm is not None and int(wm) * int(wn) != NUM_WAVES:
         return None
@@ -111,6 +132,8 @@ def parse_plain_kernel_name(name):
         "bf16" if out == "B16" else "fp16",
         wave_m,
         stages,
+        "a" in direct,
+        "b" in direct,
     )
 
 
@@ -238,8 +261,21 @@ def run_plain_gemm_gfx950(
                 f"flydsl_mxplain kernel of {tag} {layout} {out_dtype}"
             )
         tile_m, tile_n, tile_k = parsed[:3]
-        wave_m, stages = parsed[7:]
-        if not _tile_ok(tag, layout, tile_m, tile_n, tile_k, M, N, K, wave_m, stages):
+        wave_m, stages, a_direct, b_direct = parsed[7:]
+        if not _tile_ok(
+            tag,
+            layout,
+            tile_m,
+            tile_n,
+            tile_k,
+            M,
+            N,
+            K,
+            wave_m,
+            stages,
+            a_direct,
+            b_direct,
+        ):
             raise ValueError(
                 f"[FlyDSL gfx950 {tag} plain] {kernel_name!r} cannot launch M={M}, "
                 f"N={N}, K={K} (tile, LDS, launch grid or C-row limits)"
@@ -251,7 +287,7 @@ def run_plain_gemm_gfx950(
                 f"[FlyDSL gfx950 {tag} plain] no tile for M={M}, N={N}, K={K}"
             )
         tile_m, tile_n, tile_k = tile
-        wave_m, stages = 1, 1
+        wave_m, stages, a_direct, b_direct = 1, 1, False, False
     lda = int(A.shape[1])
     exe = build_plain_gemm(
         N,
@@ -265,6 +301,8 @@ def run_plain_gemm_gfx950(
         out_dtype,
         wave_m,
         stages,
+        a_direct,
+        b_direct,
     )
     if Out is not None and Out.numel():
         o0, o1 = _span(Out)

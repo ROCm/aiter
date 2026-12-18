@@ -56,10 +56,21 @@ _SHORT = {"fp4": "F4", "fp8": "F8"}
 
 
 def plain_kernel_name(
-    tile_m, tile_n, tile_k, a_dtype, b_dtype, layout, out_dtype, wave_m=1, stages=1
+    tile_m,
+    tile_n,
+    tile_k,
+    a_dtype,
+    b_dtype,
+    layout,
+    out_dtype,
+    wave_m=1,
+    stages=1,
+    a_direct=False,
+    b_direct=False,
 ):
     """``flydsl_mxplain_{BM}x{BN}x{BK}_{A}_{B}_{layout}_{B16|F16}``, then
-    ``_w{wave_m}x{wave_n}_s{stages}`` unless the waves sit 1 x 4 with one stage."""
+    ``_w{wave_m}x{wave_n}_s{stages}`` unless the waves sit 1 x 4 with one stage,
+    then ``_da`` / ``_db`` / ``_dab`` for operands read straight from memory."""
     out = "B16" if out_dtype == "bf16" else "F16"
     name = (
         f"flydsl_mxplain_{tile_m}x{tile_n}x{tile_k}_{_SHORT[a_dtype]}_"
@@ -67,6 +78,8 @@ def plain_kernel_name(
     )
     if (wave_m, stages) != (1, 1):
         name += f"_w{wave_m}x{NUM_WAVES // wave_m}_s{stages}"
+    if a_direct or b_direct:
+        name += "_d" + ("a" if a_direct else "") + ("b" if b_direct else "")
     return name
 
 
@@ -90,6 +103,8 @@ def build_plain_gemm(
     out_dtype: str,
     wave_m: int = 1,
     stages: int = 1,
+    a_direct: bool = False,
+    b_direct: bool = False,
 ):
     """JIT launcher ``(c, a, b, sa, sb, M, lda, sa_rs, sa_ks, sa_nrec, sb_rs,
     sb_ks, sb_nrec, stream)``: ``lda`` is A's row stride in bytes, the scale
@@ -99,12 +114,18 @@ def build_plain_gemm(
     stages one K tile at a time (two barriers a tile, the tile's scales read
     before its MFMAs); 2 double-buffers LDS: the next tile is written to the
     other buffer and the next tile's scales are read while this tile computes,
-    one barrier a tile."""
+    one barrier a tile.
+
+    ``a_direct`` / ``b_direct`` read a K-major operand straight from global memory
+    into its MFMA registers, a K tile ahead, instead of through LDS: each lane
+    loads its row's 16-byte K runs, whole cache lines a row across the wave."""
     BM, BN, BK = tile_m, tile_n, tile_k
     assert a_dtype in _ELEM and b_dtype in _ELEM
     assert layout in ("nt", "nn", "tn", "tt")
     assert BK in (128, 256) and K % BK == 0
     assert wave_m in (1, 2, 4) and stages in (1, 2)
+    assert not a_direct or layout[0] == "n", "a_direct reads a K-major A"
+    assert not b_direct or layout[1] == "t", "b_direct reads a K-major B"
     wave_n = NUM_WAVES // wave_m
     sub_m, sub_n = BM // wave_m, BN // wave_n  # one wave's rows / columns
     assert sub_m % 16 == 0 and sub_n % 16 == 0 and N % BN == 0
@@ -125,13 +146,23 @@ def build_plain_gemm(
     else:
         ldb = N // 2 if b_fp4 else N
     kname = plain_kernel_name(
-        BM, BN, BK, a_dtype, b_dtype, layout, out_dtype, wave_m, stages
+        BM,
+        BN,
+        BK,
+        a_dtype,
+        b_dtype,
+        layout,
+        out_dtype,
+        wave_m,
+        stages,
+        a_direct,
+        b_direct,
     )
 
     @fx.struct
     class _Lds:
-        a: fx.Array[Int32, a_lds * stages // 4, 16]
-        b: fx.Array[Int32, b_lds * stages // 4, 16]
+        a: fx.Array[Int32, 4 if a_direct else a_lds * stages // 4, 16]
+        b: fx.Array[Int32, 4 if b_direct else b_lds * stages // 4, 16]
 
     def _tile_geom(rows, fp4, kmajor):
         """(units per LDS row, staged rows, 16-byte units, LDS pitch) of a tile."""
@@ -322,22 +353,70 @@ def build_plain_gemm(
             ]
             return sa + sb
 
-        def compute(accs, scales, a_off=0, b_off=0):
+        def load_direct(t, ld_units, fp4, row0s, kt):
+            """This lane's MFMA operands of K tile ``kt`` straight from a K-major
+            operand: rows row0 + r of each chunk, by step then chunk."""
+            upr = (BK // 2 if fp4 else BK) // 16
+            step_units = 4 if fp4 else 8
+            vals = []
+            for s in range_constexpr(k_steps):
+                for row0 in row0s:
+                    idx = (row0 + r) * ld_units + kt * upr + s * step_units + g
+                    lo = buf_copy_load(t, idx, unit_elems=4)
+                    if const_expr(fp4):
+                        vals.append(lo)
+                    else:
+                        hi = buf_copy_load(t, idx + 4, unit_elems=4)
+                        vals.append(lo.shuffle(hi, list(range(8))))
+            return vals
+
+        a_row0s = [wm * sub_m + mi * 16 for mi in range_constexpr(m_chunks)]
+        b_row0s = [wn * sub_n + ni * 16 for ni in range_constexpr(n_chunks)]
+
+        def fetch_a(kt):
+            if const_expr(a_direct):
+                return load_direct(a_t, lda_units, a_fp4, a_row0s, kt)
+            return load_tile(a_t, a_geom, lda_units, kt, a_km)
+
+        def fetch_b(kt):
+            if const_expr(b_direct):
+                return load_direct(b_t, ldb_units, b_fp4, b_row0s, kt)
+            return load_tile(b_t, b_geom, ldb_units, kt, b_km)
+
+        def stage(lds_u8, geom, vals, direct, buf_off=0):
+            if const_expr(not direct):
+                store_tile(lds_u8, geom, vals, buf_off)
+
+        def _frag(v, fp4):
+            frag = fx.make_rmem_tensor(4 if fp4 else 8, Int32)
+            frag.store(v)
+            return frag
+
+        def compute(accs, scales, a_off=0, b_off=0, a_dir=None, b_dir=None):
             c_frags = [fx.make_rmem_tensor(4, Float32) for _ in range_constexpr(n_acc)]
             for i in range_constexpr(n_acc):
                 c_frags[i].store(Vec(accs[i]))
             n_sa = k_steps * m_chunks
             for s in range_constexpr(k_steps):
-                bv = [
-                    read_operand(
-                        b_lds_u8, b_geom, wn * sub_n + ni * 16, s, b_fp4, b_km, b_off
-                    )
-                    for ni in range_constexpr(n_chunks)
-                ]
+                if const_expr(b_direct):
+                    bv = [
+                        _frag(b_dir[s * n_chunks + ni], b_fp4)
+                        for ni in range_constexpr(n_chunks)
+                    ]
+                else:
+                    bv = [
+                        read_operand(
+                            b_lds_u8, b_geom, b_row0s[ni], s, b_fp4, b_km, b_off
+                        )
+                        for ni in range_constexpr(n_chunks)
+                    ]
                 for mi in range_constexpr(m_chunks):
-                    av = read_operand(
-                        a_lds_u8, a_geom, wm * sub_m + mi * 16, s, a_fp4, a_km, a_off
-                    )
+                    if const_expr(a_direct):
+                        av = _frag(a_dir[s * m_chunks + mi], a_fp4)
+                    else:
+                        av = read_operand(
+                            a_lds_u8, a_geom, a_row0s[mi], s, a_fp4, a_km, a_off
+                        )
                     for ni in range_constexpr(n_chunks):
                         cf = c_frags[mi * n_chunks + ni]
                         fx.gemm(
@@ -351,61 +430,66 @@ def build_plain_gemm(
                         )
             return [c_frags[i].load().ir_value() for i in range_constexpr(n_acc)]
 
+        def _ir(vals):
+            return [v.ir_value() for v in vals]
+
         acc0 = [Vec.filled(4, 0.0, Float32).ir_value() for _ in range_constexpr(n_acc)]
-        a_regs0 = load_tile(a_t, a_geom, lda_units, fx.Int32(0), a_km)
-        b_regs0 = load_tile(b_t, b_geom, ldb_units, fx.Int32(0), b_km)
-        n_a = len(a_regs0)
-        n_b = len(b_regs0)
+        a_items0 = fetch_a(fx.Int32(0))
+        b_items0 = fetch_b(fx.Int32(0))
+        n_a = len(a_items0)
+        n_b = len(b_items0)
+        no_lds = a_direct and b_direct
 
         if const_expr(stages == 1):
-            init = acc0 + [v.ir_value() for v in a_regs0 + b_regs0]
+            # State: tile kt's operand registers (LDS-staged or direct).
+            init = acc0 + _ir(a_items0 + b_items0)
             for kt, state in range(0, k_tiles, 1, init=init):
                 kt = fx.Int32(kt)
                 accs = list(state[:n_acc])
-                a_regs = [Vec(v) for v in state[n_acc : n_acc + n_a]]
-                b_regs = [Vec(v) for v in state[n_acc + n_a :]]
-                store_tile(a_lds_u8, a_geom, a_regs)
-                store_tile(b_lds_u8, b_geom, b_regs)
-                gpu.barrier()
+                a_items = [Vec(v) for v in state[n_acc : n_acc + n_a]]
+                b_items = [Vec(v) for v in state[n_acc + n_a :]]
+                stage(a_lds_u8, a_geom, a_items, a_direct)
+                stage(b_lds_u8, b_geom, b_items, b_direct)
+                if const_expr(not no_lds):
+                    gpu.barrier()
                 kt_next = (kt + 1 < k_tiles).select(kt + 1, kt)
-                a_next = load_tile(a_t, a_geom, lda_units, kt_next, a_km)
-                b_next = load_tile(b_t, b_geom, ldb_units, kt_next, b_km)
-                accs = compute(accs, load_scales(kt))
-                gpu.barrier()
-                results = yield accs + [v.ir_value() for v in a_next + b_next]
+                a_next = fetch_a(kt_next)
+                b_next = fetch_b(kt_next)
+                accs = compute(accs, load_scales(kt), a_dir=a_items, b_dir=b_items)
+                if const_expr(not no_lds):
+                    gpu.barrier()
+                results = yield accs + _ir(a_next + b_next)
         else:
-            # Tile 0 in buffer 0, tile 1 in registers, tile 0's scales loaded.
-            store_tile(a_lds_u8, a_geom, a_regs0)
-            store_tile(b_lds_u8, b_geom, b_regs0)
+            # State: an LDS operand's registers hold tile kt + 1 (tile kt is in
+            # buffer kt % 2), a direct operand's hold tile kt; tile kt's scales.
+            stage(a_lds_u8, a_geom, a_items0, a_direct)
+            stage(b_lds_u8, b_geom, b_items0, b_direct)
             kt1 = fx.Int32(min(1, k_tiles - 1))
-            a_regs1 = load_tile(a_t, a_geom, lda_units, kt1, a_km)
-            b_regs1 = load_tile(b_t, b_geom, ldb_units, kt1, b_km)
+            a_items1 = a_items0 if a_direct else fetch_a(kt1)
+            b_items1 = b_items0 if b_direct else fetch_b(kt1)
             sc0 = load_scales(fx.Int32(0))
             gpu.barrier()
-            init = acc0 + [v.ir_value() for v in a_regs1 + b_regs1]
+            init = acc0 + _ir(a_items1 + b_items1)
             init += [fx.Int32(v).ir_value() for v in sc0]
             for kt, state in range(0, k_tiles, 1, init=init):
                 kt = fx.Int32(kt)
                 accs = list(state[:n_acc])
-                a_regs = [Vec(v) for v in state[n_acc : n_acc + n_a]]
-                b_regs = [Vec(v) for v in state[n_acc + n_a : n_acc + n_a + n_b]]
+                a_items = [Vec(v) for v in state[n_acc : n_acc + n_a]]
+                b_items = [Vec(v) for v in state[n_acc + n_a : n_acc + n_a + n_b]]
                 scales = [fx.Int32(v) for v in state[n_acc + n_a + n_b :]]
                 cur = kt % 2
                 # The other buffer was last read before the previous barrier.
-                store_tile(a_lds_u8, a_geom, a_regs, (1 - cur) * a_lds)
-                store_tile(b_lds_u8, b_geom, b_regs, (1 - cur) * b_lds)
+                stage(a_lds_u8, a_geom, a_items, a_direct, (1 - cur) * a_lds)
+                stage(b_lds_u8, b_geom, b_items, b_direct, (1 - cur) * b_lds)
                 kt_n1 = (kt + 1 < k_tiles).select(kt + 1, kt)
                 kt_n2 = (kt + 2 < k_tiles).select(kt + 2, kt_n1)
-                a_next = load_tile(a_t, a_geom, lda_units, kt_n2, a_km)
-                b_next = load_tile(b_t, b_geom, ldb_units, kt_n2, b_km)
+                a_next = fetch_a(kt_n1 if a_direct else kt_n2)
+                b_next = fetch_b(kt_n1 if b_direct else kt_n2)
                 sc_next = load_scales(kt_n1)
-                accs = compute(accs, scales, cur * a_lds, cur * b_lds)
-                gpu.barrier()
-                results = yield (
-                    accs
-                    + [v.ir_value() for v in a_next + b_next]
-                    + [v.ir_value() for v in sc_next]
-                )
+                accs = compute(accs, scales, cur * a_lds, cur * b_lds, a_items, b_items)
+                if const_expr(not no_lds):
+                    gpu.barrier()
+                results = yield accs + _ir(a_next + b_next) + _ir(sc_next)
 
         accs = list(results[:n_acc])
 
