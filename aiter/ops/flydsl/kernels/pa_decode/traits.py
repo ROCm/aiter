@@ -607,7 +607,8 @@ class PaDecodeSchedule:
                     query_splits = 2
             # Split those rows in two on every grid; with the XCD remap below
             # both halves read K/V through one L2 (page 128 1.47-1.80x, page
-            # 64 1.03-1.07x; busy grids included). D192 does not spill, D512
+            # 64 1.03-1.07x; busy grids included). Head-256 four-M-tile CTAs
+            # stream K/V instead (STREAM_KV). D192 does not spill, D512
             # two-M-tile rows spill little: their split lost to the second K/V
             # read (0.53-0.94x).
             if bf16_d128_split and query_splits == 1:
@@ -1386,6 +1387,16 @@ class PaDecodeTraits:
                     M_TILES == 2
                     and stream_busy
                     and kv_row_bytes >= STREAM_KV_TWO_MTILE_ROW_BYTES
+                )
+                # gfx950 BF16 head-256 CTAs of four M-tiles spill unstreamed
+                # (186 VGPRs) and fit streamed (505 VGPRs, no spill), which
+                # beats splitting them in two (K/V read twice): 1.04-1.18x.
+                or (
+                    is_gfx950
+                    and kv_dtype == fx.BFloat16
+                    and head_dim == 256
+                    and M_TILES == 4
+                    and sliding_window == 0
                 )
             )
         )
