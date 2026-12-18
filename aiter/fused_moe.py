@@ -173,6 +173,7 @@ from aiter.moev2.shapes import (  # noqa: F401
     get_padded_M,
     nextPow2,
 )
+from aiter.ops.asm import moe_sort_quant as _fp8_sort_quant
 from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
 from aiter.ops.flydsl.moe_common import (
     DEFAULT_SITUV2_BETA,
@@ -1888,6 +1889,33 @@ def _fused_moe_impl(
     # refactored mixed_moe_gemm_2stage_common); keep the fused sort+quant on
     # the expanded-scale path only.
     fused_compact_scale = False
+    fp8_sort_quant_cfg = None
+    if (
+        not fused_sort_quant
+        and not herd_topk
+        and not metadata.output_aux
+        and metadata.prequant
+        and _fp8_sort_quant.enabled()
+        and get_gfx() == "gfx942"
+        and quant_type == QuantType.per_1x128
+        and q_dtype_a == dtypes.fp8
+        and dtype == dtypes.bf16
+        and all(x is None for x in (expert_mask, num_local_tokens))
+        and not hidden_pad
+        and not need_local_topk_ids
+        and not runtime_stage2_reduce
+        and asm_mode is AsmMoeMode.SORTED
+        and not moev2_sort._USE_CK_MOE_SORTING
+        and not moev2_sort._USE_FLYDSL_MOE_SORTING
+        and (
+            stage1_func is fused_moe_1stage
+            if metadata.run_1stage
+            else stage1_func in (ck_moe_stage1, asm_stage1)
+        )
+    ):
+        fp8_sort_quant_cfg = _fp8_sort_quant.find_cfg(
+            global_E, topk_ids, topk_weight, hidden_states, block_size_M
+        )
     if herd_topk:
         (
             sorted_ids,
@@ -2050,6 +2078,25 @@ def _fused_moe_impl(
             num_local_tokens=num_local_tokens,
         )
         local_topk_ids = None
+    elif fp8_sort_quant_cfg is not None:
+        (
+            sorted_ids,
+            sorted_weights,
+            sorted_expert_ids,
+            num_valid_ids,
+            moe_buf,
+            prequantized_a1,
+            prequantized_a1_scale,
+        ) = _fp8_sort_quant.moe_sort_quant_fp8(
+            fp8_sort_quant_cfg,
+            topk_ids,
+            topk_weight,
+            hidden_states,
+            block_size_M,
+            metadata.run_1stage or stage1_func is asm_stage1,
+            output=output,
+        )
+        local_topk_ids = None
     else:
         sort_output = output if asm_mode.requires_host_sort else None
         if asm_mode is AsmMoeMode.POST_REDUCE:
@@ -2102,7 +2149,7 @@ def _fused_moe_impl(
             )
         _stage1_call = functools.partial(
             metadata.stage1,
-            hidden_states,
+            hidden_states if fp8_sort_quant_cfg is None else prequantized_a1,
             w1,
             w2,
             topk,
@@ -2117,13 +2164,14 @@ def _fused_moe_impl(
             q_dtype_w=q_dtype_w,
             w1_scale=w1_scale,
             w2_scale=w2_scale,
-            a1_scale=a1_scale,
+            a1_scale=a1_scale if fp8_sort_quant_cfg is None else prequantized_a1_scale,
             a2_scale=a2_scale,
             num_local_tokens=num_local_tokens,
             M=M,
             device=topk_ids.device,
             doweight_stage1=doweight_stage1,
             expert_mask=expert_mask,
+            **({} if fp8_sort_quant_cfg is None else {"a1_scale_transposed": True}),
         )
         if kernel_bench_callable is not None:
             kernel_bench_callable.append(("stage1", _stage1_call))
@@ -5896,9 +5944,9 @@ def fused_moe_2stages(
         ),
     )
     if prequantized_a1 is not None:
-        if quant_type != QuantType.per_1x32:
+        if quant_type not in (QuantType.per_1x32, QuantType.per_1x128):
             raise ValueError(
-                "prequantized_a1 is only supported for QuantType.per_1x32, "
+                "prequantized_a1 is only supported for QuantType.per_1x32 / per_1x128, "
                 f"got {quant_type}"
             )
         if prequantized_a1_scale is None:
