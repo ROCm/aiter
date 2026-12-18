@@ -67,6 +67,8 @@ producer block-claim heads 64 KB away.
 
 from __future__ import annotations
 
+import os
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import mori.cco.device.flydsl as cco
@@ -234,6 +236,15 @@ def s1f_producers(tokens_per_rank: int) -> int:
 
 def s1f_block_runs(tokens_per_rank: int) -> int:
     """Runs per claimed block for this step's tokens per rank."""
+    env = os.environ.get("AITER_S1F_BLOCK_RUNS", "").strip()
+    if env:
+        runs = tuple(int(x) for x in env.split(","))
+        if len(runs) != len(S1F_BLOCK_RUNS):
+            raise ValueError(
+                f"AITER_S1F_BLOCK_RUNS must have {len(S1F_BLOCK_RUNS)} "
+                f"comma-separated ints, got {env!r}"
+            )
+        return runs[_tpr_bucket(tokens_per_rank)]
     return S1F_BLOCK_RUNS[_tpr_bucket(tokens_per_rank)]
 
 
@@ -594,7 +605,17 @@ def make_s1f_stage1(
         raise ValueError("a tile's flag slot holds one i32 per source")
     # One b128 covers 4 sources. npes>4 polls with one lane per source, and
     # the epilogue pre-check loads one b128 per 4 sources (up to 16).
-    POLL = 1 if npes <= 4 else 0
+    _poll_env = os.environ.get("AITER_S1F_POLL", "").strip().lower()
+    if _poll_env in ("", "auto"):
+        POLL = 1 if npes <= 4 else 0
+    elif _poll_env in ("0", "1"):
+        POLL = int(_poll_env)
+    else:
+        raise ValueError(
+            f"AITER_S1F_POLL must be '0', '1', or 'auto', got {_poll_env!r}"
+        )
+    _ps_env = os.environ.get("AITER_S1F_POLL_SLEEP", "").strip()
+    _POLL_SLEEP = min(127, max(0, int(_ps_env))) if _ps_env else POLL_SLEEP
     # npes<=8: srcmask[7:0] | expert[15:8] | rows[31:16].
     # npes>8:  srcmask[15:0] | expert[23:16] | rows[31:24].
     _SRC_MASK = 0xFFFF if int(npes) > 8 else 0xFF
@@ -830,7 +851,7 @@ def make_s1f_stage1(
                 f"{ctas_per_cu} CTAs of {ARENA_LDS + 256} B LDS do not fit one CU"
             )
         kname = (
-            f"s1f_stage1_p{P}_w{G}_gm{GM}_r{R}d{D}s{S}_ps{POLL_SLEEP}"
+            f"s1f_stage1_p{P}_w{G}_gm{GM}_r{R}d{D}s{S}_ps{_POLL_SLEEP}"
             + f"_mb{RBK}i{MB_ST_INFL}l{MB_LD_INFL}"
             + f"_poll{POLL}"
             + (f"_sf{SHARED_FIRST}" if SHARED_FIRST else "")
@@ -1883,7 +1904,7 @@ def make_s1f_stage1(
                         )
                     )
 
-                if const_expr(POLL):
+                if const_expr(int(npes) <= 4):
                     return _b128(base)
                 if const_expr(int(npes) <= 8):
                     lo = _b128(base)
@@ -2027,7 +2048,7 @@ def make_s1f_stage1(
                                 while (ok == fx.Int32(0)) & (
                                     spent < fx.Int32(SPIN_LIMIT)
                                 ):
-                                    fx.rocdl.s_sleep(POLL_SLEEP)
+                                    fx.rocdl.s_sleep(_POLL_SLEEP)
                                     ok = ready_sub(flag_load_sub(m), ts)
                                     spent = spent + fx.Int32(1)
                             elif const_expr(POLL):
@@ -2035,7 +2056,7 @@ def make_s1f_stage1(
                                 bits = ready_bits(flag_load(m), mask)
                                 spent = fx.Int32(0)
                                 while (bits != full) & (spent < fx.Int32(SPIN_LIMIT)):
-                                    fx.rocdl.s_sleep(POLL_SLEEP)
+                                    fx.rocdl.s_sleep(_POLL_SLEEP)
                                     bits = ready_bits(flag_load(m), mask)
                                     spent = spent + fx.Int32(1)
                             else:
@@ -2053,7 +2074,7 @@ def make_s1f_stage1(
                                     lane,
                                     fx.Int32(npes - 1),
                                     fx.Int32(SPIN_LIMIT),
-                                    POLL_SLEEP,
+                                    _POLL_SLEEP,
                                 )
                             if (spent & fx.Int32(0xFFFFFF)) >= fx.Int32(SPIN_LIMIT):
                                 _trap()

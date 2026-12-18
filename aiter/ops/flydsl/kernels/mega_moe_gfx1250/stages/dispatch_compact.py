@@ -354,8 +354,19 @@ class _CompactDispatch(_Dispatch):
             # still gets the mid-size route overlay from config.py.
             table = _compact_dispatch_schedule(config.world_size, config.topk)
             if table is _DISPATCH_COMPACT:
-                upto = _COMPACT_ROUTE_UPTO
-                rb, rw = _COMPACT_ROUTE_SPEC
+                _upto_env = os.environ.get("AITER_TDM_COMPACT_ROUTE_UPTO", "").strip()
+                upto = int(_upto_env) if _upto_env else _COMPACT_ROUTE_UPTO
+                _spec_env = os.environ.get("AITER_TDM_COMPACT_ROUTE_SPEC", "").strip()
+                if _spec_env:
+                    _spec_parts = tuple(int(x) for x in _spec_env.split(","))
+                    if len(_spec_parts) != 2:
+                        raise ValueError(
+                            "AITER_TDM_COMPACT_ROUTE_SPEC must be 'blocks,warps', "
+                            f"got {_spec_env!r}"
+                        )
+                    rb, rw = _spec_parts
+                else:
+                    rb, rw = _COMPACT_ROUTE_SPEC
                 head = tuple(
                     e for e in table if e[0] is not None and e[0] < min(upto, 512)
                 )
