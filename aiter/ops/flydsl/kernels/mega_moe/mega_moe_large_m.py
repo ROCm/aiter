@@ -2741,7 +2741,7 @@ class RetMerge(NamedTuple):
         assert pscale_bytes < _BUFFER_OFFSET_ABI_BYTES
         assert rows * row_bytes < _BUFFER_OFFSET_ABI_BYTES
         off_closed = off + pairs * nb * 4
-        off_pscale = off_closed + pairs * 4
+        off_pscale = ceildiv(off_closed + pairs * 4, 16) * 16
         off_stage = ceildiv(off_pscale + pscale_bytes, 4096) * 4096
         return cls(
             rows,
@@ -3320,7 +3320,15 @@ def large_m_kernel_specs(
     if k2.meta_batch:
         s2_spec += (("meta_batch", True),)
     if k2.ret_merge:
-        assert k2.scale_stage and k2.epi_lean and k2.comb_tok_wait and k1.batch_rows and topk <= 16
+        assert (
+            k2.scale_stage
+            and k2.epi_lean
+            and not k2.epi_vec
+            and k2.comb_tok_wait
+            and k1.batch_rows
+            and topk <= 16
+        )
+        assert npes >= 2 and (npes & (npes - 1)) == 0
         assert 2 <= int(k2.ret_merge) <= min(topk, RET_MERGE_MAX_ROWS)
         rm_spec = (ret_merge_offset(model_dim, s2_bn, num_valid_max), int(k2.ret_merge))
         if k2.ret_merge_i8:
@@ -3938,6 +3946,8 @@ def compile_mega_moe_stage1(
     C_NORM_ZERO_CENTERED = bool(_c.get("post_norm_zero_centered", False))
     if C_NORM and shared_add:
         raise ValueError("post_norm excludes shared_add")
+    if C_NORM and RET_MERGE:
+        raise ValueError("post_norm excludes ret_merge")
 
     fz_npes, fz_epr, fz_k = int(fuse_npes), int(experts_per_rank), int(fuse_topk)
     fz_cap, fz_mtpr = int(fuse_cap), int(fuse_mtpr)
@@ -4186,31 +4196,46 @@ def compile_mega_moe_stage1(
                 )
         for u in range_constexpr(U):
             c_acc = Vec.filled(4, 0.0, fx.Float32)
-            c_sc_sum = fx.Float32(0.0)
+            c_sc_sum = fx.Float32(0.0) if const_expr(C_ROUTE_I8) else None
             for c_k in range_constexpr(C_TOPK):
                 c_keep_k = (c_keep_bits & fx.Int32(1 << c_k)) != fx.Int32(0)
 
-                @flyc.jit
-                def _decode_k(acc_in, sc_sum_in):
-                    acc_out = acc_in
-                    sc_out = sc_sum_in
-                    if c_keep_k:
-                        sc_b = fx.Int32(ds_bpermute(T.i32, (c_lane & fx.Int32(~7)) * fx.Int32(4), sc_raw[u][c_k]))
-                        c_word = fx.Int32(vals[u][c_k])
-                        c_sc = (sc_b << fx.Int32(23)).bitcast(fx.Float32)
-                        if const_expr(C_ROUTE_I8):
-                            c_q = Vec.from_elements(
-                                [((c_word >> fx.Int32(8 * b)) & fx.Int32(0xFF)).to(fx.Float32)
-                                 for b in range_constexpr(4)], fx.Float32)
-                            acc_out = acc_in + c_q * c_sc
-                            sc_out = sc_sum_in + c_sc
-                        else:
-                            c_lo = cvt_pk_f32_fp8(res=T.vec(2, T.f32), src=c_word, word_sel=False)
-                            c_hi = cvt_pk_f32_fp8(res=T.vec(2, T.f32), src=c_word, word_sel=True)
-                            acc_out = acc_in + c_lo.shuffle(c_hi, [0, 1, 2, 3]) * c_sc
-                    return acc_out, sc_out
+                def _slot_f32():
+                    sc_b = fx.Int32(ds_bpermute(T.i32, (c_lane & fx.Int32(~7)) * fx.Int32(4), sc_raw[u][c_k]))
+                    c_word = fx.Int32(vals[u][c_k])
+                    c_sc = (sc_b << fx.Int32(23)).bitcast(fx.Float32)
+                    if const_expr(C_ROUTE_I8):
+                        c_q = Vec.from_elements(
+                            [((c_word >> fx.Int32(8 * b)) & fx.Int32(0xFF)).to(fx.Float32)
+                             for b in range_constexpr(4)], fx.Float32)
+                        return c_q * c_sc, c_sc
+                    c_lo = cvt_pk_f32_fp8(res=T.vec(2, T.f32), src=c_word, word_sel=False)
+                    c_hi = cvt_pk_f32_fp8(res=T.vec(2, T.f32), src=c_word, word_sel=True)
+                    return c_lo.shuffle(c_hi, [0, 1, 2, 3]) * c_sc, None
 
-                c_acc, c_sc_sum = _decode_k(c_acc, c_sc_sum)
+                if const_expr(C_ROUTE_I8):
+
+                    @flyc.jit
+                    def _decode_i8(acc_in, sc_sum_in):
+                        acc_out, sc_out = acc_in, sc_sum_in
+                        if c_keep_k:
+                            term, c_sc = _slot_f32()
+                            acc_out = acc_in + term
+                            sc_out = sc_sum_in + c_sc
+                        return acc_out, sc_out
+
+                    c_acc, c_sc_sum = _decode_i8(c_acc, c_sc_sum)
+                else:
+
+                    @flyc.jit
+                    def _decode_fp8(acc_in):
+                        acc_out = acc_in
+                        if c_keep_k:
+                            term, _ = _slot_f32()
+                            acc_out = acc_in + term
+                        return acc_out
+
+                    c_acc = _decode_fp8(c_acc)
             if const_expr(C_ROUTE_I8):
                 c_off = fx.Float32(128.0) * c_sc_sum
                 c_acc = Vec.from_elements([fx.Float32(c_acc[e]) - c_off for e in range_constexpr(4)], fx.Float32)
@@ -6170,16 +6195,7 @@ def compile_mega_moe_stage1(
                     c_eid_l = load_at(AddrBuffer(addr_in_idx), c_idx_off, fx.Int32, 1)
                     c_valid_l = c_in_k & (c_eid_l >= fx.Int32(0)) & (c_eid_l < fx.Int32(fz_total_experts))
                     c_valid_bits = fx.Int64(rocdl.ballot(T.i64, c_valid_l)).to(fx.Int32)
-                    if const_expr(C_TOK_WAIT):
-                        c_nvalid = fx.Int32(fmath.ctpop(c_valid_bits))
-                        if c_lane == fx.Int32(0):
-                            comm_ops.wait_i32_until_equals(c_tok_ready + fx.Int64(c_tok) * fx.Int64(4), c_nvalid)
-                            if const_expr(SH and SH_COMB_TILE):  # noqa: SIM102
-                                if c_tok < sh_rows:
-                                    comm_ops.wait_i32_until_equals(
-                                        _sh_word(fx.Int32(_sh_tile_done(fz_mtpr)) + c_tok // fx.Int32(SH_BM)),
-                                        fx.Int32(1),
-                                    )
+                    c_nvalid = fx.Int32(fmath.ctpop(c_valid_bits))
                     # The first RET_MERGE routes of a token to one remote rank came back as one row, in the
                     # lowest of their slots. mbcnt_lo counts earlier valid slots targeting the same peer.
                     c_dest_l = c_eid_l // fx.Int32(fz_epr)
@@ -6201,21 +6217,6 @@ def compile_mega_moe_stage1(
                     c_tok_i32 = ptr_buf_tensor(c_row0_u, fx.Int32, num_records_bytes=c_tok_bytes)
                     c_tok_i8 = ptr_buf_tensor(c_row0_u, fx.Int8, num_records_bytes=c_tok_bytes)
                     c_out_u2 = ptr_buf_tensor(c_out_base, fx.Int32, unit_elems=2)
-                    if const_expr(C_SPLIT > 1):
-                        for c_ec in range(c_col0 + c_lane, c_col0 + fx.Int32(C_SPAN), 64 * C_U):
-                            _c_accum_step_merged(
-                                c_ec, C_U, c_lane, c_tok_i32, c_tok_i8, c_row_nbytes, c_out_u2, c_keep_bits
-                            )
-                    else:
-                        for c_ec in range(c_lane, fx.Int32(C_MAIN_END), 64 * C_U):
-                            _c_accum_step_merged(
-                                c_ec, C_U, c_lane, c_tok_i32, c_tok_i8, c_row_nbytes, c_out_u2, c_keep_bits
-                            )
-                        if const_expr(C_MAIN_END < C_N_I32):
-                            for c_ec in range(c_lane + fx.Int32(C_MAIN_END), fx.Int32(C_N_I32), 64):
-                                _c_accum_step_merged(
-                                    c_ec, 1, c_lane, c_tok_i32, c_tok_i8, c_row_nbytes, c_out_u2, c_keep_bits
-                                )
                 else:
                     c_out_rsrc = create_buffer_resource_from_addr(c_out_base)
                     c_rsrcs = []
@@ -6233,38 +6234,46 @@ def compile_mega_moe_stage1(
                         c_nvalid = fx.Int32(0)
                         for c_k in range_constexpr(C_TOPK):
                             c_nvalid = c_nvalid + c_valid[c_k].select(fx.Int32(1), fx.Int32(0))
-                        if c_lane == fx.Int32(0):
-                            comm_ops.wait_i32_until_equals(c_tok_ready + fx.Int64(c_tok) * fx.Int64(4), c_nvalid)
-                            if const_expr(SH and SH_COMB_TILE):  # noqa: SIM102
-                                if c_tok < sh_rows:
-                                    comm_ops.wait_i32_until_equals(
-                                        _sh_word(fx.Int32(_sh_tile_done(fz_mtpr)) + c_tok // fx.Int32(SH_BM)),
-                                        fx.Int32(1),
-                                    )
-                    c_coefs = None
-                    c_gain_rsrc = None
-                    if const_expr(C_NORM):
-                        c_gain_rsrc = create_buffer_resource_from_addr(c_norm_gain)
-                        c_coefs = _c_norm_coefs(
-                            c_tok, c_lane, c_rsrcs, c_srsrcs, c_valid, c_gain_rsrc, addr_in_wts, c_norm_eps
-                        )
-                    # U-way unrolled reducer: each lane step issues U*topk independent i32
-                    # loads (U sub-steps 64 i32 apart via soffset) before any decode, so the
-                    # wave keeps U*topk VMEM requests in flight. Scales are loaded once per
-                    # 8-lane group (8 lanes x 4 FP8 = one 32-element block) and broadcast.
-                    if const_expr(C_SPLIT > 1):
-                        for c_ec in range(c_col0 + c_lane, c_col0 + fx.Int32(C_SPAN), 64 * C_U):
-                            _c_accum_step(c_ec, C_U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid)
-                    else:
-                        for c_ec in range(c_lane, fx.Int32(C_MAIN_END), 64 * C_U):
-                            _c_accum_step(
-                                c_ec, C_U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs, c_gain_rsrc
-                            )
-                        if const_expr(C_MAIN_END < C_N_I32):
-                            for c_ec in range(c_lane + fx.Int32(C_MAIN_END), fx.Int32(C_N_I32), 64):
-                                _c_accum_step(
-                                    c_ec, 1, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs, c_gain_rsrc
+                if const_expr(C_TOK_WAIT):  # noqa: SIM102
+                    if c_lane == fx.Int32(0):
+                        comm_ops.wait_i32_until_equals(c_tok_ready + fx.Int64(c_tok) * fx.Int64(4), c_nvalid)
+                        if const_expr(SH and SH_COMB_TILE):  # noqa: SIM102
+                            if c_tok < sh_rows:
+                                comm_ops.wait_i32_until_equals(
+                                    _sh_word(fx.Int32(_sh_tile_done(fz_mtpr)) + c_tok // fx.Int32(SH_BM)),
+                                    fx.Int32(1),
                                 )
+                c_coefs = None
+                c_gain_rsrc = None
+                if const_expr(C_NORM):
+                    c_gain_rsrc = create_buffer_resource_from_addr(c_norm_gain)
+                    c_coefs = _c_norm_coefs(
+                        c_tok, c_lane, c_rsrcs, c_srsrcs, c_valid, c_gain_rsrc, addr_in_wts, c_norm_eps
+                    )
+
+                def _emit_c_step(c_ec, U):
+                    if const_expr(RET_MERGE > 0):
+                        _c_accum_step_merged(
+                            c_ec, U, c_lane, c_tok_i32, c_tok_i8, c_row_nbytes, c_out_u2, c_keep_bits
+                        )
+                    else:
+                        _c_accum_step(
+                            c_ec, U, c_lane, c_rsrcs, c_srsrcs, c_out_rsrc, c_valid, c_coefs, c_gain_rsrc
+                        )
+
+                # U-way unrolled reducer: each lane step issues U*topk independent i32
+                # loads (U sub-steps 64 i32 apart via soffset) before any decode, so the
+                # wave keeps U*topk VMEM requests in flight. Scales are loaded once per
+                # 8-lane group (8 lanes x 4 FP8 = one 32-element block) and broadcast.
+                if const_expr(C_SPLIT > 1):
+                    for c_ec in range(c_col0 + c_lane, c_col0 + fx.Int32(C_SPAN), 64 * C_U):
+                        _emit_c_step(c_ec, C_U)
+                else:
+                    for c_ec in range(c_lane, fx.Int32(C_MAIN_END), 64 * C_U):
+                        _emit_c_step(c_ec, C_U)
+                    if const_expr(C_MAIN_END < C_N_I32):
+                        for c_ec in range(c_lane + fx.Int32(C_MAIN_END), fx.Int32(C_N_I32), 64):
+                            _emit_c_step(c_ec, 1)
             if const_expr(SH):  # noqa: SIM102
                 # Every workgroup ends on one claim past the blocks: the one that draws the last of them (every
                 # other workgroup made its last shared claim and combined) rewinds the shared heads and flags for
