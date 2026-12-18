@@ -9,19 +9,12 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from ..act import sigmoid_f32, situ_mul, swiglu_mul_batch, tanh_via_sigmoid_f32
+from ..communication_ops_utils import wave_uniform_i64
 from ..dpp_utils import dpp_xor_f32, quad_umax_f32
 from ..kernels_common import LOG2E
 from ..tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
 
 _PACK = 2  # fp4 micro-scale pack (per-32 E8M0): pack_M = pack_N = pack_K = 2
-
-
-def wave_uniform_i64(addr):
-    """Hoist a wave-uniform 64-bit address into SGPRs without sign-extending the low dword."""
-    v = fx.Uint64(addr)
-    lo = fx.Uint32(fx.Int32(rocdl.readfirstlane(T.i32, fx.Uint32(v))))
-    hi = fx.Uint32(fx.Int32(rocdl.readfirstlane(T.i32, fx.Uint32(v >> 32))))
-    return fx.Int64((fx.Uint64(hi) << 32) | fx.Uint64(lo))
 
 
 @flyc.jit
@@ -436,9 +429,11 @@ class BWeightLoader:
         """Return an expert-local loader whose buffer descriptor starts at ``expert_i32``'s W1 slab."""
         assert self.expert_relative
         e_u = fx.Int32(rocdl.readfirstlane(T.i32, expert_i32))
-        e_addr = wave_uniform_i64(
-            fx.Int64(self._w_base)
-            + fx.Int64(e_u) * fx.Int64(2 * self._inter_dim * self._model_dim)
+        e_addr = fx.Int64(
+            wave_uniform_i64(
+                fx.Int64(self._w_base)
+                + fx.Int64(e_u) * fx.Int64(2 * self._inter_dim * self._model_dim)
+            )
         )
         e_rsrc = ptr_buf_tensor(e_addr, fx.Int32, unit_elems=4)
         return BWeightLoader(
@@ -1023,7 +1018,7 @@ class MfmaScaleGU:
                     ia,
                     ni % _PACK,
                 )
-                if const_expr(mi == self._m_repeat - 1):
+                if const_expr(load_next_k is not None and mi == self._m_repeat - 1):
                     b_next[ni][ksub] = load_next_k(ni, ksub)
         return acc, b_next
 

@@ -3449,14 +3449,6 @@ def large_m_kernel_specs(
     return s2_spec, c_spec
 
 
-def _wave_uniform_i64(addr):
-    # Hoist a wave-uniform 64-bit address into SGPRs so buffer resources avoid a waterfall.
-    v = fx.Uint64(addr)
-    lo = fx.rocdl.readfirstlane(T.i32, fx.Uint32(v))
-    hi = fx.rocdl.readfirstlane(T.i32, fx.Uint32(v >> 32))
-    return (fx.Uint64(hi) << 32) | fx.Uint64(lo)
-
-
 # fmt: off
 @aot_factory("mega_moe_large_m_stage1")
 @functools.cache
@@ -4865,7 +4857,7 @@ def compile_mega_moe_stage1(
 
             g1_row_map = {
                 "srcmap": ptr_buf_tensor(
-                    _wave_uniform_i64(_disp_ptr(DispatchSlot.SRCMAP)) if G1_SRCMAP_UNI
+                    comm_ops.wave_uniform_i64(_disp_ptr(DispatchSlot.SRCMAP)) if G1_SRCMAP_UNI
                     else _disp_ptr(DispatchSlot.SRCMAP), fx.Int32),
                 "x_token": 0,
                 "x_bytes": fz_npes * fz_mtpr * fz_nbytes, "scale_token": 0, "rows": fz_npes * fz_mtpr,
@@ -6041,7 +6033,7 @@ def compile_mega_moe_stage1(
                 c_valid = []
                 c_eids = []
                 for c_k in range_constexpr(C_TOPK):
-                    c_base_k = _wave_uniform_i64(c_row0 + fx.Int64(c_k) * fx.Int64(c_row_nbytes))
+                    c_base_k = comm_ops.wave_uniform_i64(c_row0 + fx.Int64(c_k) * fx.Int64(c_row_nbytes))
                     c_rsrcs.append(create_buffer_resource_from_addr(c_base_k))
                     # Bounded: a masked buffer_load's offset 0x7FFFFFFF would read past the heap.
                     c_srsrcs.append(create_buffer_resource_from_addr(
@@ -6050,7 +6042,7 @@ def compile_mega_moe_stage1(
                     c_eids.append(c_eid)
                     c_valid.append((c_eid >= fx.Int32(0)) & (c_eid < fx.Int32(fz_total_experts)))
                 c_out_rsrc = create_buffer_resource_from_addr(
-                    _wave_uniform_i64(c_comb_out + fx.Int64(c_tok) * fx.Int64(C_OUT_BYTES))
+                    comm_ops.wave_uniform_i64(c_comb_out + fx.Int64(c_tok) * fx.Int64(C_OUT_BYTES))
                 )
                 if const_expr(C_TOK_WAIT):
                     c_nvalid = fx.Int32(0)

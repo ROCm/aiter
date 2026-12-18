@@ -14,6 +14,7 @@ from flydsl.expr.typing import (
 )
 from flydsl.expr.typing import Vector as Vec
 
+from ..communication_ops_utils import wave_uniform_i64
 from ..kernels_common import ceildiv
 from ..mxfp4_gemm_common import _lds_swizzle_mask as lds_swizzle_mask
 from ..mxfp4_gemm_common import (
@@ -27,7 +28,7 @@ from ..mxfp4_gemm_common import (
     lds_vec_load,
 )
 from ..tensor_shim import buf_copy_load, ptr_buf_tensor
-from .gemm_util import MfmaScaleGU, wait_lds_barrier, wave_uniform_i64
+from .gemm_util import MfmaScaleGU, wait_lds_barrier
 
 
 def scale_view(
@@ -469,8 +470,10 @@ def gemm2_compute_v2(
     # Stream B weights and scales through registers so use_nt reaches the ISA cache policy.
     if const_expr(is_f8_w):
         e_u = fx.Int32(rocdl.readfirstlane(T.i32, e))
-        bq_e_addr = wave_uniform_i64(
-            fx.Int64(arg_bq) + fx.Int64(e_u) * fx.Int64(N_OUT_rt) * fx.Int64(K_rt)
+        bq_e_addr = fx.Int64(
+            wave_uniform_i64(
+                fx.Int64(arg_bq) + fx.Int64(e_u) * fx.Int64(N_OUT_rt) * fx.Int64(K_rt)
+            )
         )
         bq_buffer = ptr_buf_tensor(bq_e_addr, fx.Int32, unit_elems=4)
         bq_base_dw = [
@@ -924,33 +927,6 @@ def _u128_pipe(mfma, a_load, acc, b_prev, sa, sb, base, load_next, m_rep, nacc, 
     return acc, b_next
 
 
-def _u128_pipe_km(mfma, a_load, acc, b_prev, sa, sb, base, load_next_k, m_rep, nacc):
-    """K-half-major pipe for gemm2_compute_u128 (used by FP8 weights so B stays single-buffered)."""
-    b_next = [[None, None] for _ in range(nacc)]
-    order = [(ksub, mi) for ksub in range(2) for mi in range(m_rep)]
-    a_nxt = a_load(order[0][1], order[0][0], base)
-    for oi in range_constexpr(len(order)):
-        ksub, mi = order[oi]
-        a_op = a_nxt
-        if const_expr(oi + 1 < len(order)):
-            a_nxt = a_load(order[oi + 1][1], order[oi + 1][0], base)
-        for ni in range_constexpr(nacc):
-            aidx = mi * nacc + ni
-            acc[aidx] = mfma._mfma(
-                a_op,
-                b_prev[ni][ksub],
-                acc[aidx],
-                sa[mi // 2],
-                sb[ni // 2],
-                ksub,
-                mi % 2,
-                ni % 2,
-            )
-            if const_expr(load_next_k is not None and mi == m_rep - 1):
-                b_next[ni][ksub] = load_next_k(ni, ksub)
-    return acc, b_next
-
-
 def _u128_b_loaders(arg_bq, arg_bscale, e, n_block_idx, lane, wave, *, BN, NW, INTER, N_OUT, use_nt, w_dtype="fp4"):
     """gemm2_compute_u128's weight loads of expert e and n-block n_block_idx: (load_ni, load_pack, load_sb)."""
     is_f8_w = w_dtype == "fp8"
@@ -962,8 +938,10 @@ def _u128_b_loaders(arg_bq, arg_bscale, e, n_block_idx, lane, wave, *, BN, NW, I
     lane_mod_16 = lane % 16
     if const_expr(is_f8_w):
         e_u = fx.Int32(rocdl.readfirstlane(T.i32, e))
-        bq_e_addr = wave_uniform_i64(
-            fx.Int64(arg_bq) + fx.Int64(e_u) * fx.Int64(N_OUT * INTER)
+        bq_e_addr = fx.Int64(
+            wave_uniform_i64(
+                fx.Int64(arg_bq) + fx.Int64(e_u) * fx.Int64(N_OUT * INTER)
+            )
         )
         bq_buffer = ptr_buf_tensor(bq_e_addr, fx.Int32, unit_elems=4)
         bq_base_dw = [
@@ -1136,7 +1114,14 @@ def gemm2_compute_u128(lds_base_i32, arg_bq, arg_bscale, arg_eids, arg_aq, arg_a
 
     def pipe(acc, b_prev, sa, sb, base, load_next):
         if const_expr(is_f8_w):
-            return _u128_pipe_km(mfma, a_load, acc, b_prev, sa, sb, base, load_next, M_REP, NACC)
+            return mfma.call_pipe_km(
+                lambda mi, ks, _b=base: a_load(mi, ks, _b),
+                b_prev,
+                acc,
+                sa,
+                sb,
+                load_next,
+            )
         return _u128_pipe(mfma, a_load, acc, b_prev, sa, sb, base, load_next, M_REP, NACC, a_look, w_groups)
 
     # Prologue: the A scales and the first A step; every wave's copies land before the first LDS read.

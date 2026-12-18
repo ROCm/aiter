@@ -2797,5 +2797,87 @@ def test_a8w8_fused_only_plan_and_specs(dry):
     with pytest.raises(ValueError, match="takes no staged route"):
         MegaMoEV2(**base_kw, routed=True, combine_wire="bf16", **ep4_w)
     fp4_w = aot._weights({**ep4_job, "quant": "a8w4"}, dry)
-    with pytest.raises(ValueError, match="expected .* MXFP8"):
+    with pytest.raises(ValueError, match="must have dtype in"):
         MegaMoEV2(**base_kw, routed=True, **fp4_w)
+    # Reject incompatible FP8 weight encodings (e.g. fnuz / e5m2) and non-scale dtypes.
+    for bad_w_dtype in (torch.float8_e4m3fnuz, torch.float8_e5m2):
+        with pytest.raises(ValueError, match="w1 must have dtype in"):
+            MegaMoEV2(
+                **base_kw,
+                routed=True,
+                **{**ep4_w, "w1": ep4_w["w1"].view(bad_w_dtype)},
+            )
+        with pytest.raises(ValueError, match="w2 must have dtype in"):
+            MegaMoEV2(
+                **base_kw,
+                routed=True,
+                **{**ep4_w, "w2": ep4_w["w2"].view(bad_w_dtype)},
+            )
+    for scale_key in ("w1_scale", "w2_scale"):
+        with pytest.raises(ValueError, match=f"{scale_key} must have dtype in"):
+            MegaMoEV2(
+                **base_kw,
+                routed=True,
+                **{**ep4_w, scale_key: ep4_w[scale_key].view(torch.float8_e4m3fn)},
+            )
+    # Reject truncated weights (exact bytes) and truncated scales (minimum bytes); accept padded scales and uint8 views.
+    with pytest.raises(ValueError, match=r"w1 has .* expected .* \(MXFP8\)"):
+        MegaMoEV2(
+            **base_kw,
+            routed=True,
+            **{**ep4_w, "w1": torch.empty((1,), dtype=torch.float8_e4m3fn, device=dry)},
+        )
+    with pytest.raises(ValueError, match=r"w2 has .* expected .* \(MXFP8\)"):
+        MegaMoEV2(
+            **base_kw,
+            routed=True,
+            **{**ep4_w, "w2": torch.empty((1,), dtype=torch.float8_e4m3fn, device=dry)},
+        )
+    for scale_key in ("w1_scale", "w2_scale"):
+        with pytest.raises(
+            ValueError, match=rf"{scale_key} has .* expected at least .* \(MXFP8\)"
+        ):
+            MegaMoEV2(
+                **base_kw,
+                routed=True,
+                **{
+                    **ep4_w,
+                    scale_key: torch.empty((1,), dtype=torch.uint8, device=dry),
+                },
+            )
+    padded_and_u8 = {
+        "w1": ep4_w["w1"].view(torch.uint8),
+        "w1_scale": torch.empty(
+            (ep4_w["w1_scale"].numel() + 256,), dtype=torch.uint8, device=dry
+        ),
+        "w2": ep4_w["w2"].view(torch.uint8),
+        "w2_scale": torch.empty(
+            (ep4_w["w2_scale"].numel() + 256,), dtype=torch.uint8, device=dry
+        ),
+    }
+    MegaMoEV2(**base_kw, routed=True, **padded_and_u8)
+    # Reject tensors on the wrong device (e.g. CPU) before constructing runtimes.
+    for key in ("w1", "w1_scale", "w2", "w2_scale"):
+        cpu_tensor = torch.empty(ep4_w[key].shape, dtype=ep4_w[key].dtype, device="cpu")
+        with pytest.raises(ValueError, match=f"{key} is on cpu; expected {dry}"):
+            MegaMoEV2(**base_kw, routed=True, **{**ep4_w, key: cpu_tensor})
+
+
+def test_a8w8_aot_production_jobs_all_supported(dry):
+    """aot.production_jobs(quants=('a8w8',)) emits only fused-capable full-coverage jobs,
+    every emitted job constructs MegaMoEV2 cleanly, and default a8w4/a4w4 jobs are unchanged.
+    """
+    from aiter.aot.flydsl import mega_moe as aot
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    a8w8_jobs = aot.production_jobs(quants=("a8w8",))
+    assert a8w8_jobs
+    for job in a8w8_jobs:
+        assert job["quant"] == "a8w8"
+        moe = MegaMoEV2(**aot._moe_kwargs(job), **aot._weights(job, dry))
+        assert moe._bundle_plan.fused_only
+    default_jobs = aot.production_jobs()
+    assert all(j["quant"] in ("a8w4", "a4w4") for j in default_jobs)
+    assert len(aot.production_jobs(quants=("a8w4", "a4w4", "a8w8"))) == (
+        len(default_jobs) + len(a8w8_jobs)
+    )
