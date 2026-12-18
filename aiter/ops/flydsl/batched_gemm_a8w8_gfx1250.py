@@ -44,6 +44,7 @@ from .mxfp8_bpreshuffle_gemm_gfx1250 import (
     gemm_a8w8_launcher,
     is_compute_wmma_kernel_name,
     parse_mxfp8_32_wmma_kernel_name,
+    resolve_cluster_m,
     run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250,
 )
 
@@ -64,7 +65,8 @@ _BMM_KERNEL_NAME_RE = re.compile(
 # mxfp8_32 has no whole-K scale preload: its scale panels are 4x (A) and 32x
 # (n32k4 B) the mxfp8_128 ones.
 _BMM_MX32_KERNEL_NAME_RE = re.compile(
-    rf"^{re.escape(BMM_MX32_WMMA_NAME_PREFIX)}_{_SUFFIX_RE}$"
+    rf"^{re.escape(BMM_MX32_WMMA_NAME_PREFIX)}_{_SUFFIX_RE}"
+    r"(?:_pd(?P<k_pipe>\d+))?(?P<b_nt>_bnt)?$"
 )
 
 _run_compiled = None
@@ -105,8 +107,13 @@ def _parse_bmm_mx32_kernel_name_cached(name: str) -> dict[str, int] | None:
     match = _BMM_MX32_KERNEL_NAME_RE.fullmatch(name)
     if match is None:
         return None
-    cfg = {key: int(value) for key, value in match.groupdict().items()}
+    groups = match.groupdict()
+    k_pipe = groups.pop("k_pipe")
+    b_nt = groups.pop("b_nt")
+    cfg = {key: int(value) for key, value in groups.items()}
     cfg["preload"] = 0
+    cfg["k_pipe"] = int(k_pipe) if k_pipe is not None else 0
+    cfg["b_nt"] = int(b_nt is not None)
     return cfg
 
 
@@ -506,6 +513,7 @@ def fused_quant_kernel_ok(name: str) -> bool:
             and not cfg["a_preshuffle"]
             and not cfg["a_scale_preshuffled"]
             and not cfg["xcd_swizzle"]
+            and not cfg["n_major"]
         )
     return parse_bmm_mx32_kernel_name(name) is not None
 
@@ -592,17 +600,28 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
     cfg = parse_bmm_mx32_kernel_name(name)
     if cfg is None:
         raise ValueError(f"[FlyDSL gfx1250 bmm] unrecognised kernelName: {name!r}")
-    if cfg["split_k"] != 1 or cfg["cluster_m"] != 1 or cfg["cluster_n"] != 1:
+    if cfg["split_k"] != 1:
         raise ValueError(
-            f"[FlyDSL gfx1250 bmm] split-K / clusters are not supported on the "
+            f"[FlyDSL gfx1250 bmm] split-K is not supported on the "
             f"batched path, got {name!r}"
         )
-    tile_n, tile_k = cfg["tile_n"], cfg["tile_k"]
+    tile_m, tile_n, tile_k = cfg["tile_m"], cfg["tile_n"], cfg["tile_k"]
+    cm, cn = cfg["cluster_m"], cfg["cluster_n"]
+    if not (1 <= cm < 16 and 1 <= cn < 16 and cm * cn <= 16):
+        raise ValueError(
+            f"[FlyDSL gfx1250 bmm] invalid cluster ({cm}x{cn}) in {name!r}"
+        )
+    if m > 0 and cm > 1:
+        cm = resolve_cluster_m(m, tile_m, cm) or 1
     k_tail = k % tile_k != 0
     if n % tile_n or tile_n % 32 or (k_tail and not w_scale_32x32):
         raise RuntimeError(
             f"[FlyDSL gfx1250 bmm] {name!r} needs N%{tile_n}==0, tile_n%32==0 and "
             f"K%{tile_k}==0 (or a 32x32 w_scale for a ragged K), got N={n}, K={k}"
+        )
+    if (n // tile_n) % cn != 0:
+        raise RuntimeError(
+            f"[FlyDSL gfx1250 bmm] {name!r} needs (N//{tile_n})%{cn}==0, got N={n}"
         )
     k_tiles = -(-k // tile_k)
     if k_tiles < cfg["num_buffers"]:
@@ -613,17 +632,19 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
     if m == 0:
         return Out
 
+    k_pipe = cfg["k_pipe"]
+    b_nt = bool(cfg["b_nt"])
     out_is_f16 = 1 if out_dtype == "f16" else 0
     bmm_spec = (
-        cfg["tile_m"],
+        tile_m,
         tile_n,
         tile_k,
         cfg["m_warp"],
         cfg["n_warp"],
         out_is_f16,
         cfg["num_buffers"],
-        1,  # cluster_m
-        1,  # cluster_n
+        cm,
+        cn,
         True,  # is_mxscale
         MX32_BLOCK_K,
         1,  # split_k
@@ -634,6 +655,8 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         bool(w_scale_32x32),
         k_tail,
         fused,  # fuse_quant_out
+        k_pipe,
+        b_nt,
     )
     # Cached CompiledFunction per constexpr set; see _run_compiled.
     _run_compiled(
@@ -650,15 +673,15 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         b * k_blocks,  # stride_ascale_k: x_scale row stride, [M, B, K//32]
         b * k,  # lda: XQ is [M, B, K]
         b * n,  # ldc: Out is [M, B, N]
-        cfg["tile_m"],
+        tile_m,
         tile_n,
         tile_k,
         cfg["m_warp"],
         cfg["n_warp"],
         out_is_f16,
         cfg["num_buffers"],
-        1,  # cluster_m
-        1,  # cluster_n
+        cm,
+        cn,
         True,  # is_mxscale
         MX32_BLOCK_K,
         1,  # split_k
@@ -671,6 +694,8 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
         k_tail,
         _ptr_arg(y_scale_out) if fused else _ptr_arg(Out),  # arg_scale_out
         fused,  # fuse_quant_out
+        k_pipe,
+        b_nt,
         specialization_key=bmm_spec,
     )
     return Out

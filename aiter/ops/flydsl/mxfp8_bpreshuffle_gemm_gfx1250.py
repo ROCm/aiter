@@ -188,6 +188,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     c_vmem_store: bool = False,
     xcd_swizzle: int = 0,
     rotate_n: bool = False,
+    n_major: bool = False,
 ) -> Tensor:
     """Run the gfx1250 WMMA mxfp8_128 / mxfp8_32 bpreshuffle GEMM.
 
@@ -239,6 +240,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     c_vmem_store = bool(c_vmem_store)
     xcd_swizzle = int(xcd_swizzle)
     rotate_n = bool(rotate_n)
+    n_major = bool(n_major)
     if m_run_cap < 1 or m_run_cap & (m_run_cap - 1):
         raise RuntimeError(
             f"[FlyDSL gfx1250 mxfp8] m_run_cap (_mr) must be a power of two, "
@@ -611,7 +613,14 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             w_scale_32x32,
             batch > 1,
         )
-        tail = (fuse_quant, m_run_cap, c_vmem_store, xcd_swizzle, rotate_n)
+        tail = (
+            fuse_quant,
+            m_run_cap,
+            c_vmem_store,
+            xcd_swizzle,
+            rotate_n,
+            n_major,
+        )
         _run_compiled(
             _gemm_a8w8_compute_bound_launcher.lazy(),
             *runtime_args,
@@ -676,6 +685,7 @@ NAME_SUFFIX_RE = (
     r"(?:_xcd(?P<xcd_swizzle>\d+))?"
     r"(?P<c_vmem_store>_cv)?"
     r"(?P<rotate_n>_rn)?"
+    r"(?P<n_major>_nm)?"
 )
 MX32_NAME_SUFFIX_RE = NAME_SUFFIX_RE + r"(?P<a_scale_preshuffled>_aspre)?"
 _KERNEL_NAME_RE = re.compile(rf"^{re.escape(WMMA_NAME_PREFIX)}_{NAME_SUFFIX_RE}")
@@ -699,6 +709,7 @@ def _parse_name(match):
     fused_splitk = groups.pop("fused_splitk", None) is not None
     c_vmem_store = groups.pop("c_vmem_store", None) is not None
     rotate_n = groups.pop("rotate_n", None) is not None
+    n_major = groups.pop("n_major", None) is not None
     persistent_n_tiles = groups.pop("persistent_n_tiles", None)
     m_run_cap = groups.pop("m_run_cap", None)
     xcd_swizzle = groups.pop("xcd_swizzle", None)
@@ -711,6 +722,7 @@ def _parse_name(match):
     cfg["xcd_swizzle"] = int(xcd_swizzle) if xcd_swizzle else 0
     cfg["c_vmem_store"] = c_vmem_store
     cfg["rotate_n"] = rotate_n
+    cfg["n_major"] = n_major
     return cfg
 
 
@@ -900,6 +912,7 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
         c_vmem_store=cfg["c_vmem_store"],
         xcd_swizzle=cfg["xcd_swizzle"],
         rotate_n=cfg["rotate_n"],
+        n_major=cfg["n_major"],
         scale_block=MX32_BLOCK_K,
         a_scale_preshuffled=a_scale_preshuffled,
         w_scale_32x32=w_scale_32x32,
