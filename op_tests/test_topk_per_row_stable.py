@@ -271,7 +271,7 @@ def main():
 
     ks = [args.k] if args.k else [512, 1024, 2048]
     card = (get_gfx_runtime(), get_cu_num_device(torch.cuda.current_device()))
-    adaptive_ks = topk._ADAPTIVE_BANDS.get(card, {}).get(True, {})
+    tuned = topk._load_tuned_table().get(card, {})
     all_ok = True
     for tie in ("none", "mild", "heavy"):
         for k in ks:
@@ -283,14 +283,16 @@ def main():
             all_ok &= check_decode(4, 4096, k, 1, tie)
             all_ok &= check_decode(4, 61440, k, 1, tie)
             # The stable check that reaches the adaptive kernel: 524288 at the
-            # fewest rows the card's band admits there; the assert catches a
-            # refit that moves it off the kernel.
-            bands = [
-                b for b in adaptive_ks.get(k, ()) if topk._in_bands((b,), 524288, b[2])
-            ]
-            backend = topk.BACKEND_ADAPTIVE if bands else None
+            # fewest rows whose tuned row picks it; the assert catches a re-tune
+            # that moves it off the kernel.
+            picks = sorted(
+                r
+                for (s, kk, w, r), order in tuned.items()
+                if s and kk == k and w == 524288 and order[0] == topk.BACKEND_ADAPTIVE
+            )
+            backend = topk.BACKEND_ADAPTIVE if picks else None
             all_ok &= check_decode(
-                bands[0][2] if bands else 1,
+                picks[0] if picks else 1,
                 524288,
                 k,
                 1,
