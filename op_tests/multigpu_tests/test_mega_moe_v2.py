@@ -96,6 +96,7 @@ The routes suite takes the flags of the former test_mega_moe_small_m.py; its
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 from itertools import pairwise
 from types import SimpleNamespace
@@ -2031,6 +2032,20 @@ def _shared_in_expert(device, seed, net):
     return shared_in, dense
 
 
+@contextlib.contextmanager
+def _env(name, value):
+    """``name`` set to ``value`` inside the block, restored (or unset) after it."""
+    prev = os.environ.get(name)
+    os.environ[name] = value
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = prev
+
+
 # forward(shared_in=) where the dense tuned gate_up kernel's K split is not one the tiles reproduce: the tiles' own
 # order, within the dense chain's rounding (relL2 of the shared expert alone, zero routing weights, against dense).
 _SHARED_IN_RTOL = 2e-2
@@ -2582,7 +2597,8 @@ def _ci_v4_pro(ctx, args):
 def _ci_v41_flash(ctx, args):
     """Concurrency 128 (small-input route) and 1024 (large-input route), each uniform and skewed. On A8W4 each
     uniform call again with shared_in: its output + dense(shared_in) bit for bit (on these rows the tiles reproduce
-    V4.1-Flash's dense kernels, _shared_in_exact), the shared add of the cross-rank combine.
+    V4.1-Flash's dense kernels, _shared_in_exact), the shared add of the cross-rank combine; dense(shared_in)
+    without the AOT call warm-up.
     """
     shared_in = dense = None
     if args.quant == "a8w4":
@@ -2596,7 +2612,10 @@ def _ci_v41_flash(ctx, args):
             continue
         s_in = shared_in(x)
         fused = _routed(ctx.moe, x, w, ids, max(rows), route, shared_in=s_in)
-        bad = _mismatches(fused, out + dense(s_in)) if rows[ctx.rank] else 0
+        # AITER_FLYDSL_AOT_WARM_UP=0: the dense reference builds the GEMM kernels of its own rows only, not the
+        # tuned table of each shape at every M (most of a minute cold).
+        with _env("AITER_FLYDSL_AOT_WARM_UP", "0"):
+            bad = _mismatches(fused, out + dense(s_in)) if rows[ctx.rank] else 0
         bad = int(_reduce_float(bad, ctx.device, dist.ReduceOp.SUM))
         _ci_report(
             ctx, bad == 0, f"{route} shared_in rows={list(rows)} bad_elements={bad}"
