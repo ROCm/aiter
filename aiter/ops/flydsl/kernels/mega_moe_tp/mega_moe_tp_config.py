@@ -561,11 +561,13 @@ C_XW = 28928
 BIGM_CTRL_INTS = C_XW + 3 * 8 * 1024
 C_ERR = BIGM_CTRL_INTS  # sticky watchdog word after the per-launch ctrl block (not zeroed per launch)
 # persistent device-resident state (not zeroed per launch; zeroed at init and reset())
-C_BIGM_GR_ENT = BIGM_CTRL_INTS + 1
-C_BIGM_GR_GO = BIGM_CTRL_INTS + 2
-C_BIGM_GR_EXT = BIGM_CTRL_INTS + 3
-C_BIGM_GR_RDY = BIGM_CTRL_INTS + 4
-C_BIGM_EPB = BIGM_CTRL_INTS + 32  # [NCTA_MAX] per-CTA monotonic epoch (big-M kernel)
+C_BIGM_GR_ENT = BIGM_CTRL_INTS + LRDY_STRIDE
+C_BIGM_GR_GO = BIGM_CTRL_INTS + 2 * LRDY_STRIDE
+C_BIGM_GR_EXT = BIGM_CTRL_INTS + 3 * LRDY_STRIDE
+C_BIGM_GR_RDY = BIGM_CTRL_INTS + 4 * LRDY_STRIDE
+C_BIGM_EPB = (
+    BIGM_CTRL_INTS + 5 * LRDY_STRIDE
+)  # [NCTA_MAX] per-CTA monotonic epoch (big-M kernel)
 C_BIGM_GR_EPB = (
     C_BIGM_EPB + NCTA_MAX
 )  # [NCTA_MAX] per-CTA monotonic epoch (gather_rows)

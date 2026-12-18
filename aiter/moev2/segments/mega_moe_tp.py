@@ -7,7 +7,8 @@ legacy fuses it.
 The kernels stay in `aiter.ops.flydsl.kernels.mega_moe_tp`. Both segments wrap one
 `MegaMoeTP` instance (`adopt`), which the caller builds and closes: `small` is its
 small-batch engine (`MegaMoeTPEngine`, graph-capturable), `bigm` its big-M kernel
-(`MegaMoeTPBigM`, chunked over SDMA, not capturable, set up on first use or by the
+(`MegaMoeTPBigM`, chunked over SDMA, capturable after `prepare()` though `MegaMoeTPTemplate`
+still keeps `graph_capturable=False` for BigM buckets, set up on first use or by the
 instance's `prepare`). A call runs the one legacy's switch picks (`serves`: the
 instance's `_big` of the call's local tokens). Structure: `comm_mode` (ag_rs or ar),
 `comm_dtype` (the wire, fp8 is lossy) and the capacity (`capacity`: the small engine's
@@ -284,7 +285,12 @@ def bigm_need(cfg) -> MemoryNeed:
     for n in regions:
         cursor = -(-cursor // align) * align + max(n, 1)
     m = T // tp
-    rg, _ = bc.bigm_nab(H, I, a8=a8)
+    nab = bc.bigm_nab(H, I, a8=a8)
+    if nab is None:
+        raise ValueError(
+            f"MegaMoeTP big-M: no A ring depth fits hidden {H} / inter {I}"
+        )
+    rg, _ = nab
     uslots = bc.bigm_uslots(tp, m, K1, NE, rg)
     device = (
         tp * 8  # bases

@@ -180,7 +180,10 @@ class _BigM:
     def tailq(self, tail, local, gather):
         return ("tailq", tail, local, gather)
 
-    def precompile(self, rows, tailq):
+    def prepare_chunks(self, local_tokens):
+        self.log.append(("prepare_chunks", tuple(local_tokens)))
+
+    def precompile(self, rows, tailq, xl=False):
         self.log.append(("precompile", tuple(rows), tailq))
 
 
@@ -554,7 +557,7 @@ def test_capture_prepares_the_instance_once(kw, flags):
     assert small == [("prepare", tuple(range(1, 33)), *flags, True)]
     # Big-M is reachable (max_local_tokens 64): legacy's prepare sets it up and warms it.
     names = [s[0] for s in mtp.log]
-    assert names[:3] == ["prepare", "bigm()", "precompile"]
+    assert names[:4] == ["prepare", "bigm()", "prepare_chunks", "precompile"]
     assert names[-1] == ("gather_rows" if flags[1] else "bigm")
 
 
@@ -838,22 +841,21 @@ def test_path_registration():
     assert registered.dispatch_record is None and not registered.segments
 
 
-def _fake_bigm_allocs(monkeypatch, cfg: legacy.MegaMoeTPConfig, ydc_env="1"):
-    """Instantiate MegaMoeTPBigM on CPU with a fake SdmaComm and measure allocations."""
+def _patch_bigm_cpu(monkeypatch, *, world_size=4, rank=0, cu=256):
+    """Patch legacy MegaMoeTP + SdmaComm so MegaMoeTP.bigm() runs on CPU."""
     from aiter.ops.flydsl.kernels.mega_moe_tp import bigm_compute as bc
 
     align = seg_mod._engine_module()._ALIGN
-    allocated = {}
 
     class _FakeSdma:
         def __init__(self, *, group=None, num_queues=8, device=None):
-            self.group = group
-            self.world = cfg.world_size
-            self.rank = cfg.rank
-            self.nq = num_queues
-            self.device = torch.device("cpu")
-            self._cursor = 0
-            self._slices = {}
+            self.group, self.world, self.rank, self.nq = (
+                group,
+                world_size,
+                rank,
+                num_queues,
+            )
+            self.device, self._cursor, self._slices = torch.device("cpu"), 0, {}
 
         def reserve(self, name: str, nbytes: int) -> None:
             off = -(-self._cursor // align) * align
@@ -865,8 +867,9 @@ def _fake_bigm_allocs(monkeypatch, cfg: legacy.MegaMoeTPConfig, ydc_env="1"):
             return self._slices[name].offset
 
         def commit(self):
-            total = -(-self._cursor // align) * align
-            self.storage = torch.empty(total, dtype=torch.uint8, device=self.device)
+            self.storage = torch.empty(
+                -(-self._cursor // align) * align, dtype=torch.uint8, device=self.device
+            )
             self.base = 0
             self.bases = torch.zeros(self.world, dtype=torch.int64, device=self.device)
             self.consumed = torch.zeros(
@@ -880,92 +883,89 @@ def _fake_bigm_allocs(monkeypatch, cfg: legacy.MegaMoeTPConfig, ydc_env="1"):
             n = torch.Size(shape).numel() * dtype.itemsize
             return self.storage[sl.offset : sl.offset + n].view(dtype).view(shape)
 
-    monkeypatch.setenv("AITER_BIGM_YDC", ydc_env)
+    def _fake_engine(**kw):
+        mmax = kw["max_local_tokens"]
+        tp, ar = kw["world_size"], kw["comm_mode"] == "ar"
+
+        def _local_tokens(x, tw, ids, limit=0, uneven=False):
+            m = -(-x.shape[0] // tp) if ar else x.shape[0]
+            if m > (limit or mmax):
+                raise ValueError(f"{m} > {limit or mmax}")
+            return m
+
+        return types.SimpleNamespace(
+            mmax=mmax,
+            tn_eps=1e-6,
+            tn_gemma=True,
+            tn_local=True,
+            swiglu_limit=7.0,
+            prepare=lambda *a: None,
+            _local_tokens=_local_tokens,
+            _check_out=lambda *a, **kw: None,
+            _check_tail=lambda *a, **kw: None,
+        )
+
+    monkeypatch.setattr(legacy, "mega_moe_tp_supported", lambda: True)
+    monkeypatch.setattr(legacy, "MegaMoeTPEngine", _fake_engine)
     monkeypatch.setattr(bc, "SdmaComm", _FakeSdma)
-    monkeypatch.setattr(bc.dist, "get_world_size", lambda g=None: cfg.world_size)
-    monkeypatch.setattr(bc.dist, "get_rank", lambda g=None: cfg.rank)
+    monkeypatch.setattr(bc.dist, "get_world_size", lambda g=None: world_size)
+    monkeypatch.setattr(bc.dist, "get_rank", lambda g=None: rank)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
-        lambda d=None: types.SimpleNamespace(multi_processor_count=256),
+        lambda d=None: types.SimpleNamespace(multi_processor_count=cu),
     )
-    opts = (
-        {
-            "AITER_BIGM_R8": "0",
-            "AITER_BIGM_I8R": "0",
-            "AITER_BIGM_EB": "1",
-            "AITER_BIGM_E4": "0",
-        }
-        if cfg.comm_dtype == "bf16"
-        else (
-            {"AITER_BIGM_EB": "0", "AITER_BIGM_YG8": "1"}
-            if cfg.comm_dtype == "int8"
-            else None
-        )
-    )
-    T = -(-cfg.max_local_tokens // bc.PAD) * bc.PAD * cfg.world_size
-    H, I = cfg.model_dim, cfg.inter_dim
-    E, K = cfg.experts - 1, cfg.topk - 1
-    bigm = bc.MegaMoeTPBigM(
-        hidden=H,
-        inter=I,
-        experts=E,
-        topk=K,
-        max_tokens=T,
-        eps=cfg.tail_eps,
-        gemma=cfg.tail_gemma,
-        swiglu_limit=7.0,
-        w1=torch.zeros(1, dtype=torch.uint8),
-        w1_scale=torch.zeros(1, dtype=torch.uint8),
-        w2=torch.zeros(1, dtype=torch.uint8),
-        w2_scale=torch.zeros(1, dtype=torch.uint8),
-        device=torch.device("cpu"),
-        opts=opts,
-        ygather=cfg.comm_mode == "ar",
-        a8=cfg.act_dtype == "fp8",
-    )
-    tensors = [
-        bigm.sd.bases,
-        bigm.sd.consumed,
-        bigm.offs,
-        bigm.normed,
-        bigm.resout,
-        bigm.ybuf,
-        bigm.routes,
-        bigm.lrix,
-        bigm.lwt,
-        bigm.utab,
-        bigm.ctrl,
-        *bigm._pads,
-    ]
-    if bigm.ygout is not None:
-        tensors.append(bigm.ygout)
-    if bigm._ygb is not None:
-        tensors.append(bigm._ygb)
-    allocated["need"] = MemoryNeed(
-        device=sum(t.nbytes for t in tensors), symmetric=bigm.sd.storage.nbytes
-    )
-    return bigm, allocated["need"]
+
+
+def _owned_device_bytes(bigm) -> int:
+    skip = {bigm.sd.storage.untyped_storage().data_ptr()}
+    for t in bigm.w + (bigm.wsh or ()):
+        skip.add(t.untyped_storage().data_ptr())
+    seen, total = set(), 0
+
+    def walk(obj):
+        nonlocal total
+        if isinstance(obj, torch.Tensor):
+            ptr = obj.untyped_storage().data_ptr()
+            if ptr not in skip and ptr not in seen:
+                seen.add(ptr)
+                total += obj.nbytes
+        elif isinstance(obj, (tuple, list)):
+            for item in obj:
+                walk(item)
+
+    for v in (*vars(bigm).values(), *vars(bigm.sd).values()):
+        walk(v)
+    return total
 
 
 @pytest.mark.parametrize(
-    "mode, comm_dtype, act_dtype, inter_dim, ydc_env, exp_rg",
+    "mode, comm_dtype, act_dtype, inter_dim, ydc_env, exp_rg, exp_ydc, exp_yg8",
     [
-        ("ag_rs", "fp8", "fp4", 512, "1", 128),
-        ("ag_rs", "bf16", "fp4", 512, "1", 128),
-        ("ag_rs", "fp8", "fp8", 512, "1", 128),
-        ("ag_rs", "fp8", "fp8", 1024, "1", 64),
-        ("ar", "fp8", "fp4", 512, "1", 128),
-        ("ar", "fp8", "fp4", 512, "0", 128),
-        ("ar", "bf16", "fp4", 512, "1", 128),
-        ("ar", "bf16", "fp4", 512, "0", 128),
-        ("ar", "int8", "fp4", 512, "1", 128),
-        ("ar", "int8", "fp8", 1024, "0", 64),
+        ("ag_rs", "fp8", "fp4", 512, "1", 128, False, False),
+        ("ag_rs", "bf16", "fp8", 512, "1", 128, False, False),
+        ("ag_rs", "fp8", "fp8", 1024, "1", 64, False, False),
+        ("ar", "fp8", "fp4", 512, "1", 128, True, False),
+        ("ar", "bf16", "fp4", 512, "0", 128, False, False),
+        ("ar", "int8", "fp8", 1024, "1", 64, False, True),
     ],
 )
 def test_bigm_need_matches_bigm_allocations(
-    monkeypatch, mode, comm_dtype, act_dtype, inter_dim, ydc_env, exp_rg
+    monkeypatch,
+    mode,
+    comm_dtype,
+    act_dtype,
+    inter_dim,
+    ydc_env,
+    exp_rg,
+    exp_ydc,
+    exp_yg8,
 ):
+    monkeypatch.setenv("AITER_BIGM_YDC", ydc_env)
+    _patch_bigm_cpu(monkeypatch)
     cfg = legacy.MegaMoeTPConfig(
         rank=0,
         world_size=4,
@@ -979,24 +979,58 @@ def test_bigm_need_matches_bigm_allocations(
         comm_dtype=comm_dtype,
         act_dtype=act_dtype,
     )
-    bigm, measured = _fake_bigm_allocs(monkeypatch, cfg, ydc_env=ydc_env)
-    assert bigm.rg == exp_rg
-    assert bigm._ygb is None
-    assert bigm_need(cfg) == measured
-
-
-def test_fp8_explicit_bigm_min_tokens_clamped(monkeypatch):
-    monkeypatch.setattr(legacy, "mega_moe_tp_supported", lambda: True)
-    monkeypatch.setattr(
-        legacy,
-        "MegaMoeTPEngine",
-        lambda **kw: types.SimpleNamespace(
-            mmax=kw["max_local_tokens"], tn_eps=1e-6, tn_gemma=True, swiglu_limit=7.0
-        ),
+    w = torch.zeros(1, dtype=torch.uint8)
+    bigm = legacy.MegaMoeTP(cfg, w1=w, w1_scale=w, w2=w, w2_scale=w).bigm()
+    assert (bigm.rg, bigm.ydc, bigm.yg8, bigm._ygb) == (exp_rg, exp_ydc, exp_yg8, None)
+    assert bigm_need(cfg) == MemoryNeed(
+        device=_owned_device_bytes(bigm), symmetric=bigm.sd.storage.nbytes
     )
+
+
+def test_bigm_fits_lds_and_cu_guard(monkeypatch):
+    from aiter.ops.flydsl.kernels.mega_moe_tp.bigm_compute import bigm_fits
+
+    assert not bigm_fits(6144, 3072, True)
+    assert bigm_fits(6144, 3072, False)
+    _patch_bigm_cpu(monkeypatch, world_size=2, cu=256)
     cfg = legacy.MegaMoeTPConfig(
         rank=0,
+        world_size=2,
+        model_dim=6144,
+        inter_dim=3072,
+        experts=33,
+        topk=5,
+        max_local_tokens=128,
+        activation=ActivationType.Swiglu,
+        act_dtype="fp8",
+        fit_max_local=True,
+    )
+    w = torch.zeros(1, dtype=torch.uint8)
+    assert legacy.MegaMoeTP(cfg, w1=w, w1_scale=w, w2=w, w2_scale=w).bigm_m == 0
+    _patch_bigm_cpu(monkeypatch, world_size=4, cu=304)
+    cfg_cu = legacy.MegaMoeTPConfig(
+        rank=0,
         world_size=4,
+        model_dim=512,
+        inter_dim=512,
+        experts=33,
+        topk=5,
+        max_local_tokens=128,
+        activation=ActivationType.Swiglu,
+    )
+    with pytest.raises(ValueError, match="at most 256 CUs"):
+        legacy.MegaMoeTP(cfg_cu, w1=w, w1_scale=w, w2=w, w2_scale=w).bigm()
+
+
+@pytest.mark.parametrize(
+    "tp, bmin, exp_bigm_m",
+    [(4, 1024, 65), (8, 257, 33), (8, 505, 33), (8, 256, None)],
+)
+def test_fp8_explicit_bigm_min_tokens(monkeypatch, tp, bmin, exp_bigm_m):
+    _patch_bigm_cpu(monkeypatch, world_size=tp)
+    cfg = legacy.MegaMoeTPConfig(
+        rank=0,
+        world_size=tp,
         model_dim=512,
         inter_dim=512,
         experts=33,
@@ -1004,17 +1038,76 @@ def test_fp8_explicit_bigm_min_tokens_clamped(monkeypatch):
         max_local_tokens=512,
         activation=ActivationType.Swiglu,
         act_dtype="fp8",
-        bigm_min_tokens=1024,
+        bigm_min_tokens=bmin,
+    )
+    w = torch.zeros(1, dtype=torch.uint8)
+    if exp_bigm_m is None:
+        with pytest.raises(ValueError, match="bigm_min_tokens"):
+            legacy.MegaMoeTP(cfg, w1=w, w1_scale=w, w2=w, w2_scale=w)
+    else:
+        mtp = legacy.MegaMoeTP(cfg, w1=w, w1_scale=w, w2=w, w2_scale=w)
+        assert mtp.bigm_m == exp_bigm_m and mtp.engine.mmax == exp_bigm_m - 1
+
+
+@pytest.mark.parametrize("mode", ["ag_rs", "ar"])
+def test_bigm_prepare_non_pad_and_chunks(monkeypatch, mode):
+    _patch_bigm_cpu(monkeypatch, world_size=4)
+    cfg = legacy.MegaMoeTPConfig(
+        rank=0,
+        world_size=4,
+        model_dim=512,
+        inter_dim=512,
+        experts=33,
+        topk=5,
+        max_local_tokens=65,
+        activation=ActivationType.Swiglu,
+        comm_mode=mode,
+        act_dtype="fp8",
     )
     w = torch.zeros(1, dtype=torch.uint8)
     mtp = legacy.MegaMoeTP(cfg, w1=w, w1_scale=w, w2=w, w2_scale=w)
-    assert mtp.bigm_m == 65
-    assert mtp.engine.mmax == 64
-    assert mtp._big(65)
-    assert not mtp._big(64)
+    bigm = mtp.bigm()
+    monkeypatch.setattr(bigm, "io_rows_per_kernel", lambda lo, hi: [128])
+    monkeypatch.setattr(bigm, "precompile", lambda *a, **kw: None)
+    seen = []
+    monkeypatch.setattr(
+        bigm,
+        "_moe",
+        lambda x, *a, **kw: seen.append((x.shape[0], kw.get("full") is not None))
+        or torch.zeros(
+            (x.shape[0] * (4 if mode == "ar" else 1), x.shape[1]), dtype=x.dtype
+        ),
+    )
+    with mock.patch("torch.cuda.synchronize"):
+        mtp.prepare([65])
+    assert 128 * 4 in bigm.chunks_t and seen == [(128, False)]
+    with pytest.raises(ValueError, match="exceed max_local_tokens=65"):
+        mtp.prepare([66])
+    cfg2 = legacy.MegaMoeTPConfig(
+        rank=0,
+        world_size=4,
+        model_dim=512,
+        inter_dim=512,
+        experts=33,
+        topk=5,
+        max_local_tokens=256,
+        activation=ActivationType.Swiglu,
+        act_dtype="fp8",
+    )
+    mtp2 = legacy.MegaMoeTP(cfg2, w1=w, w1_scale=w, w2=w, w2_scale=w)
+    b2 = mtp2.bigm()
+    monkeypatch.setattr(b2, "io_rows_per_kernel", lambda lo, hi: [128])
+    monkeypatch.setattr(b2, "precompile", lambda *a, **kw: None)
+    monkeypatch.setattr(b2, "_moe", lambda x, *a, **kw: torch.zeros_like(x))
+    with mock.patch("torch.cuda.synchronize"):
+        mtp2.prepare([65])
+    assert {128 * 4, 192 * 4, 256 * 4}.issubset(b2.chunks_t)
 
 
-def test_bigm_padding_always_cleared_and_gather_rows_checks_device(monkeypatch):
+def test_bigm_padding_cleared_and_gather_rows_checks(monkeypatch):
+    from aiter.ops.flydsl.kernels.mega_moe_tp import bigm_compute as bc
+
+    _patch_bigm_cpu(monkeypatch, world_size=4)
     cfg = legacy.MegaMoeTPConfig(
         rank=0,
         world_size=4,
@@ -1025,9 +1118,26 @@ def test_bigm_padding_always_cleared_and_gather_rows_checks_device(monkeypatch):
         max_local_tokens=128,
         activation=ActivationType.Swiglu,
     )
-    bigm, _ = _fake_bigm_allocs(monkeypatch, cfg)
+    w = torch.zeros(1, dtype=torch.uint8)
+    bigm = legacy.MegaMoeTP(cfg, w1=w, w1_scale=w, w2=w, w2_scale=w).bigm()
+    with pytest.raises(ValueError, match="2D"):
+        bigm.gather_rows(torch.zeros((4, 2, 256), dtype=torch.bfloat16))
     with pytest.raises(ValueError, match="cpu"):
         bigm.gather_rows(torch.zeros((4, 512), dtype=torch.bfloat16, device="meta"))
+
+    # Misaligned contiguous BF16 view must be copied to 16-byte-aligned storage before launch.
+    base = torch.zeros(4 * 512 + 1, dtype=torch.bfloat16)
+    misaligned = base[1:].view(4, 512)
+    assert misaligned.is_contiguous() and misaligned.data_ptr() % 16 != 0
+    seen_ptrs = []
+    monkeypatch.setattr(bc, "_compile_gather_rows_kernel", lambda *a: "gr_launch")
+    monkeypatch.setattr(
+        bigm,
+        "_run",
+        lambda launch, args, msg=None: seen_ptrs.append((launch, args[3])),
+    )
+    bigm.gather_rows(misaligned)
+    assert seen_ptrs and seen_ptrs[0][0] == "gr_launch" and seen_ptrs[0][1] % 16 == 0
 
     # Simulate stale tokens left in rows 65..127 (e.g. from a captured 100-row replay).
     xp, twp, idp, rp, _, _ = bigm._pads
@@ -1036,9 +1146,10 @@ def test_bigm_padding_always_cleared_and_gather_rows_checks_device(monkeypatch):
     idp[65:128].fill_(7)
     rp[65:128].fill_(5.0)
     seen = []
-
-    def fake_moe(x, tw, ids, out, tail, local, gather=False, full=None):
-        seen.append(
+    monkeypatch.setattr(
+        bigm,
+        "_moe",
+        lambda x, tw, ids, out, tail, *a, **kw: seen.append(
             (
                 float(x[65:].abs().max()),
                 float(tw[65:].abs().max()),
@@ -1047,17 +1158,17 @@ def test_bigm_padding_always_cleared_and_gather_rows_checks_device(monkeypatch):
                 float(tail[0][65:].abs().max()),
             )
         )
-        return (
+        or (
             torch.zeros_like(x),
             torch.zeros(bigm.Tmax, bigm.H, dtype=torch.uint8),
             torch.zeros(bigm.Tmax),
-        )
-
-    monkeypatch.setattr(bigm, "_moe", fake_moe)
+        ),
+    )
     x = torch.ones((65, 512), dtype=torch.bfloat16)
     tw = torch.ones((65, 5), dtype=torch.float32)
     ids = torch.zeros((65, 5), dtype=torch.int32)
     res = torch.ones((65, 512), dtype=torch.bfloat16)
-    nw = torch.ones((512,), dtype=torch.bfloat16)
-    bigm.moe(x, tw, ids, tail=(res, res.clone(), nw))
+    bigm.moe(
+        x, tw, ids, tail=(res, res.clone(), torch.ones((512,), dtype=torch.bfloat16))
+    )
     assert seen == [(0.0, 0.0, -1, -1, 0.0)]

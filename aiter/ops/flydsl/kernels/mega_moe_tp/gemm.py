@@ -1297,9 +1297,6 @@ def build_bigm_unit(
     # the A ring) and stored as whole 64 B / 224 B row segments
     SST = lay["LA"] + NW * RG * 64
     assert not i8r or SST + RG * (H // 16) <= lay["LA"] + NAB * RG * RBA
-    # (i8r stores only through the staged epilogue, STG below: else bf16 rows would be
-    # stored where the reader decodes int8)
-    assert not i8r or NAB * RBA >= NW * 64 + H // 16, (NAB, RBA)
     NST2 = MTE if i8r else 2 * MTE  # route stores per wave per group
 
     def _wait2(kk, BS2=BS2, NB2=NB2):
@@ -1392,24 +1389,18 @@ def build_bigm_unit(
             # only), instead of per-tile address registers (spilled under the register pressure)
             l16 = lane % i32(16)
             swz = l16 & i32(LPR - 1)
-            if const_expr(a8):
-                abase_lo = L + i32(LA) + l16 * i32(RBA) + (q4 ^ swz) * i32(16)
-                abase_hi = (
-                    L + i32(LA) + l16 * i32(RBA) + ((i32(4) + q4) ^ swz) * i32(16)
-                )
-            else:
-                abase = [
-                    L + i32(LA) + l16 * i32(RBA) + ((i32(k * 4) + q4) ^ swz) * i32(16)
-                    for k in range(KCK_U)
-                ]
+            abase = [
+                L + i32(LA) + l16 * i32(RBA) + ((i32(k * 4) + q4) ^ swz) * i32(16)
+                for k in range(2 if a8 else KCK_U)
+            ]
             sbase = L + i32(LAS) + l16 * i32(4) + q4
 
             def a_frag_m(buf, m, k):
                 off = buf * RG * RBA + m * 16 * RBA
                 if const_expr(a8):
                     return cat8(
-                        lds_ld(abase_lo, off, V4I, 16),
-                        lds_ld(abase_hi, off, V4I, 16),
+                        lds_ld(abase[0], off, V4I, 16),
+                        lds_ld(abase[1], off, V4I, 16),
                     )
                 return lds_ld(abase[k], off, V4I, 16)
 
@@ -1896,45 +1887,34 @@ def build_bigm_unit(
                     wait_vm(WAIT2_[kk])
                     bq = ring2[kk % BS2_]
                     sh0 = (i32(kk) & i32(1)) * i32(16)
-                    afs, sas = [], []
-                    for m in range_constexpr(MTE):
+
+                    def _af_m(m, kk=kk):
                         row = i32(m * 16) + lane % i32(16)
-                        if const_expr(a8):
-                            kb = (
-                                i32(LINT)
-                                + row * i32(SIS)
-                                + i32(kk * 128)
-                                + q4 * i32(16)
-                            )
-                            afs.append(
-                                cat8(
-                                    lds_ld(L, kb, V4I, 16),
-                                    lds_ld(L, kb + i32(64), V4I, 16),
-                                )
-                            )
-                        else:
-                            afs.append(
-                                lds_ld(
-                                    L,
-                                    i32(LINT)
-                                    + row * i32(SIS)
-                                    + i32(kk * 64)
-                                    + q4 * i32(16),
-                                    V4I,
-                                    16,
-                                )
-                            )
-                        sas.append(
-                            fx.Int32(
-                                lds_ld(
-                                    L,
-                                    i32(LINTS) + row * i32(ISS) + i32(kk * 4) + q4,
-                                    T.i8,
-                                    1,
-                                )
-                            )
-                            & i32(0xFF)
+                        kb = (
+                            i32(LINT)
+                            + row * i32(SIS)
+                            + i32(kk * (128 if a8 else 64))
+                            + q4 * i32(16)
                         )
+                        v0 = lds_ld(L, kb, V4I, 16)
+                        if const_expr(a8):
+                            return cat8(v0, lds_ld(L, kb + i32(64), V4I, 16))
+                        return v0
+
+                    def _sa_m(m, kk=kk):
+                        row = i32(m * 16) + lane % i32(16)
+                        return fx.Int32(
+                            lds_ld(
+                                L,
+                                i32(LINTS) + row * i32(ISS) + i32(kk * 4) + q4,
+                                T.i8,
+                                1,
+                            )
+                        ) & i32(0xFF)
+
+                    if const_expr(not a8):
+                        afs = [_af_m(m) for m in range(MTE)]
+                        sas = [_sa_m(m) for m in range(MTE)]
                     s0, s1 = bq[4], bq[5]
                     sb = [
                         (s0 >> sh0) & i32(0xFF),
@@ -1943,11 +1923,12 @@ def build_bigm_unit(
                         (s1 >> (sh0 + i32(8))) & i32(0xFF),
                     ]
                     for m in range_constexpr(MTE):
+                        # Stream A fragments per tile on FP8 (64 VGPRs -> 8) to avoid register spills.
+                        af = _af_m(m) if const_expr(a8) else afs[m]
+                        sa = _sa_m(m) if const_expr(a8) else sas[m]
                         for t in range_constexpr(4):
                             j = m * 4 + t
-                            acc[j] = mfma(
-                                bq[t], afs[m], acc[j], sb[t], sas[m], b8=a8, a8=W8
-                            )
+                            acc[j] = mfma(bq[t], af, acc[j], sb[t], sa, b8=a8, a8=W8)
                     sn = kk + BS2_
                     gn = gi + i32(sn // KS2)
                     gn = (gn < ghi).select(gn, ghi - i32(1))
