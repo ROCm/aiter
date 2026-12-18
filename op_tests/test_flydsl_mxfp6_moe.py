@@ -779,6 +779,17 @@ def test_h_layout(hidden, inter, experts, topk, tokens, afmt):
                 "out": _empty(rows, hidden, dtype=dtypes.bf16),
             }
             got[f"stage 2 in {tm}-row tiles refused"] = _refused(s2, **sized)
+        # one m-tile per grid.y block, at most MAX_GRID_Y; stage 1 reads the token rows,
+        # so with buffers of the tiles' rows only the grid is outside the contract
+        rows = (mk.MAX_GRID_Y + 1) * m
+        wide = {
+            **stage1,
+            "texp": _empty(mk.MAX_GRID_Y + 2, dtype=torch.int32),
+            "ridx": _empty(rows, dtype=torch.int32),
+            "h_rows": _empty(rows, stage1["h_rows"].shape[1]),
+            "h_scales": _empty(rows, *stage1["h_scales"].shape[1:], dtype=torch.int32),
+        }
+        got["stage 1 on 65,536 routing tiles refused"] = _refused(s1, **wide)
         # 32-bit buffer offsets: the rows must stay below 4 GiB - 4 KiB
         unpadded = {
             **stage1,
@@ -998,6 +1009,15 @@ def test_contract(hidden, inter, experts, topk, tokens, afmt):
             got[f"a layer with {name} refused"] = _refused(
                 dataclasses.replace, st, **fields
             )
+        # one row per grid.y block, at most MAX_GRID_Y per launch
+        rows = []
+        with mock.patch.object(mk, "_run_compiled", lambda exe, *a: rows.append(a[3])):
+            x = _empty(mk.MAX_GRID_Y + 2, hidden, dtype=dtypes.bf16)
+            mk.flydsl_mxfp6_moe_quant_rows(x, afmt)
+        got["65,537 rows quantized in launches of 65,535 and 2"] = rows == [
+            mk.MAX_GRID_Y,
+            2,
+        ]
         # the launchers read raw pointers: they refuse a view, not copy it
         got["strided ids refused by the router"] = _raises(
             ValueError,
@@ -1397,8 +1417,12 @@ def main():
     summarize(
         "quant_rows",
         [
-            test_quant_rows(77, k, f)
-            for k, f in itertools.product(args.quant_k, q.FORMATS)
+            *(
+                test_quant_rows(77, k, f)
+                for k, f in itertools.product(args.quant_k, q.FORMATS)
+            ),
+            # more rows than one launch's grid.y (MAX_GRID_Y)
+            test_quant_rows(mk.MAX_GRID_Y + 2, 640, "e2m3"),
         ],
     )
     summarize(

@@ -30,6 +30,8 @@ from .mxfp6_moe_quant import FORMATS, kq
 ROUTE_ONE_BLOCK_MAX = 32768
 # both routers give each expert one thread of a 1024-thread block
 MAX_EXPERTS = 1024
+# gfx950's grid.y (rocminfo); a HIP that checks it refuses a larger one
+MAX_GRID_Y = 65535
 
 
 def _device_index(t: torch.Tensor) -> int:
@@ -119,14 +121,16 @@ def flydsl_mxfp6_moe_quant_rows(x: torch.Tensor, fmt: str):
         )
     y = torch.empty(R, K * FORMATS[fmt][3] // 8, dtype=torch.uint8, device=x.device)
     s = torch.empty(R, kq(K), 4, dtype=torch.int32, device=x.device)
-    _run_compiled(
-        _get_compiled_quant_rows(K, fmt, _device_index(x)),
-        ptr_arg(x),
-        ptr_arg(y),
-        ptr_arg(s),
-        R,
-        current_stream_arg(x.device),
-    )
+    exe = _get_compiled_quant_rows(K, fmt, _device_index(x))
+    stream = current_stream_arg(x.device)
+    if R <= MAX_GRID_Y:
+        _run_compiled(exe, ptr_arg(x), ptr_arg(y), ptr_arg(s), R, stream)
+        return y, s
+    # one row per grid.y block: at most MAX_GRID_Y rows per launch
+    for r0 in range(0, R, MAX_GRID_Y):
+        r1 = min(R, r0 + MAX_GRID_Y)
+        rows = (ptr_arg(t[r0:r1]) for t in (x, y, s))
+        _run_compiled(exe, *rows, r1 - r0, stream)
     return y, s
 
 
@@ -280,6 +284,12 @@ def _launch_gemm(
             "256"
         )
     E, m_tiles = b_frags.shape[0], texp.numel() - 1
+    # one m-tile (half tile) per grid.y block
+    if m_tiles * (2 if config.half_tiles else 1) > MAX_GRID_Y:
+        raise ValueError(
+            f"{m_tiles} routing tiles of {config.route_m} rows: the grid takes at most "
+            f"{MAX_GRID_Y} m-tiles"
+        )
     bits = FORMATS[a_fmt][3]
     # weights are prepared N-block-major in slabs of bns columns
     # (mxfp6_moe_policy.stage_bn); the tile must cover whole slabs, else it reads the
@@ -399,8 +409,9 @@ def flydsl_mxfp6_moe_stage1(
 
     Raises ValueError, before anything is launched, for: an unknown h_layout; w1_frags
     not in the layout above with BN dividing config.tile_n; x rows or one expert's
-    weights of 4 GiB - 4 KiB or more (32-bit buffer offsets); h_rows or h_scales
-    smaller than the grid; a tile that does not fit the LDS."""
+    weights of 4 GiB - 4 KiB or more (32-bit buffer offsets); more than 65,535 routing
+    tiles (MAX_GRID_Y); h_rows or h_scales smaller than the grid; a tile that does not
+    fit the LDS."""
     _launch_gemm(
         x_rows,
         x_scales,

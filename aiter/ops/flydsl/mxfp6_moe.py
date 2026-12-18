@@ -416,7 +416,8 @@ def flydsl_mxfp6_moe(
             that the kernels cannot run with the layer's activations
             (mxfp6_moe_policy.check_config); from the stage wrappers
             (flydsl_mxfp6_moe_stage1), a config that does not fit the prepared
-            weights, or token / routed rows of 4 GiB - 4 KiB or more.
+            weights, token / routed rows of 4 GiB - 4 KiB or more, or more than
+            65,535 routing tiles.
     """
     if torch.compiler.is_compiling():
         # the host code below reads raw pointers
