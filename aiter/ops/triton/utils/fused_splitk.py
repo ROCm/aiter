@@ -35,14 +35,15 @@ def split_counters(device: torch.device) -> torch.Tensor | None:
     return _split_counters_keyed(device, stream_id)
 
 
-def fused_splitk_workspace(y, tiles, splits, block_m, block_n):
+def fused_splitk_workspace(y, tiles, splits, block_m, block_n, any_xcd=False):
     """(grid, partials, counters) for fused split-K, or None to run unfused.
 
     The grid puts all splits of a tile on one XCD, which gfx950 dispatch
-    guarantees. On other archs it returns None.
+    guarantees. With any_xcd, gfx1250 also runs fused: the kernel then passes
+    ANY_XCD to _sum_splits_on_xcd. On other archs it returns None.
     """
     assert tiles <= SPLIT_COUNTERS, "Too many output tiles for fused split-K"
-    if get_arch() != "gfx950":
+    if get_arch() != "gfx950" and not (any_xcd and get_arch() == "gfx1250"):
         return None
     counters = split_counters(y.device)
     if counters is None:

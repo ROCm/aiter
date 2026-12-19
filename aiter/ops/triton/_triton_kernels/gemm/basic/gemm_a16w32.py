@@ -36,6 +36,7 @@ _gemm_a16w32_bf16x3_repr = make_kernel_repr(
         "NUM_KSPLIT",
         "SPLITK_BLOCK_SIZE",
         "FUSED_SPLITS",
+        "ANY_XCD",
         "cache_modifier",
         "EVEN_K",
     ],
@@ -75,6 +76,7 @@ def _gemm_a16w32_bf16x3_kernel(
     NUM_KSPLIT: tl.constexpr,
     SPLITK_BLOCK_SIZE: tl.constexpr,
     FUSED_SPLITS: tl.constexpr,
+    ANY_XCD: tl.constexpr,
     cache_modifier: tl.constexpr,
     EVEN_K: tl.constexpr,
     NUM_XCDS: tl.constexpr,
@@ -197,6 +199,7 @@ def _gemm_a16w32_bf16x3_kernel(
             cnt_ptr + tile,
             pid_k,
             FUSED_SPLITS,
+            ANY_XCD,
         )
     else:
         tl.store(c_ptrs, accumulator, mask=c_mask)
