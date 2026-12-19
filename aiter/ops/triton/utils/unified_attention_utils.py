@@ -42,7 +42,6 @@ and the SPLIT_MIN_* floors; see compute_segment_params.
 
 import copy
 import functools
-import itertools
 
 import torch
 import triton
@@ -114,12 +113,18 @@ def _canonical(key: str, axes: tuple) -> tuple:
 
 @functools.lru_cache(maxsize=256)
 def _index(keys: tuple, axes: tuple) -> tuple:
-    """Build ``(slots -> key, components used per axis)``.
+    """Build a prefix tree of the configured keys and the components per axis.
 
     Cached on the key names, which is all it depends on.
     """
     parts = {a: set() for a in axes}
+    root = {}
     for key in keys:
+        node = root
+        *prefix, leaf = _canonical(key, axes)
+        for slot in prefix:
+            node = node.setdefault(slot, {})
+        node[leaf] = key
         if key != "any":
             for part in key.split(_SEP):
                 parts[_axis_of(part)].add(part)
@@ -131,7 +136,7 @@ def _index(keys: tuple, axes: tuple) -> tuple:
                 f"{_CONFIG_NAME}: {a} keys mix LEQ and GEQ "
                 f"({sorted(parts[a])}); use one direction"
             )
-    return {_canonical(k, axes): k for k in keys}, parts
+    return root, {a: _ordered_bounds(a, parts[a]) for a in axes}
 
 
 def _bound(component: str) -> int:
@@ -144,7 +149,28 @@ def _range_bounds(component: str) -> tuple[int, int]:
     return lo, hi
 
 
-def _candidates(axis: str, value, parts: set) -> list[str]:
+def _ordered_bounds(axis: str, parts: set) -> tuple:
+    """Parse and order the table bounds once, not for each new sequence length."""
+    if _AXIS_KIND[axis] not in ("num", "opt_num"):
+        return ()
+    eq = sorted(c for c in parts if c.startswith(f"{axis}_EQ_"))
+    ranges = sorted(
+        ((*_range_bounds(c), c) for c in parts if c.startswith(f"{axis}_RANGE_")),
+        key=lambda r: (r[1] - r[0], r[0], r[1]),
+    )
+    leq = sorted((c for c in parts if c.startswith(f"{axis}_LEQ_")), key=_bound)
+    geq = sorted(
+        (c for c in parts if c.startswith(f"{axis}_GEQ_")), key=_bound, reverse=True
+    )
+    return (
+        [(_bound(c), c) for c in eq],
+        ranges,
+        [(_bound(c), c) for c in leq],
+        [(_bound(c), c) for c in geq],
+    )
+
+
+def _candidates(axis: str, value, bounds: tuple) -> list[str]:
     """Components of `axis` matching `value`, most specific first."""
     kind = _AXIS_KIND[axis]
     if kind == "bool":
@@ -159,20 +185,12 @@ def _candidates(axis: str, value, parts: set) -> list[str]:
     if kind == "opt_num" and not value:
         return ["any"]
 
-    eq = sorted(c for c in parts if c.startswith(f"{axis}_EQ_"))
-    ranges = sorted(
-        (c for c in parts if c.startswith(f"{axis}_RANGE_")),
-        key=lambda c: (_range_bounds(c)[1] - _range_bounds(c)[0], _range_bounds(c)),
-    )
-    leq = sorted((c for c in parts if c.startswith(f"{axis}_LEQ_")), key=_bound)
-    geq = sorted(
-        (c for c in parts if c.startswith(f"{axis}_GEQ_")), key=_bound, reverse=True
-    )
+    eq, ranges, leq, geq = bounds
     return (
-        [c for c in eq if value == _bound(c)]
-        + [c for c in ranges if _range_bounds(c)[0] <= value <= _range_bounds(c)[1]]
-        + [c for c in leq if value <= _bound(c)]
-        + [c for c in geq if value >= _bound(c)]
+        [c for n, c in eq if value == n]
+        + [c for lo, hi, c in ranges if lo <= value <= hi]
+        + [c for n, c in leq if value <= n]
+        + [c for n, c in geq if value >= n]
         + ([axis] if kind == "opt_num" else [])
         + ["any"]
     )
@@ -182,12 +200,15 @@ def _lookup(table: dict, axes: tuple, values: dict) -> tuple:
     """Return ``(key, config)`` for this call."""
     if not axes:
         return None, dict(table)
-    index, parts = _index(tuple(table), axes)
-    per_axis = [_candidates(a, values[a], parts[a]) for a in axes]
-    for slots in itertools.product(*per_axis):
-        if slots in index:
-            key = index[slots]
-            return key, dict(table[key])
+    root, parts = _index(tuple(table), axes)
+    # Preserve schema priority, but never expand a prefix absent from the table.
+    matches = [root]
+    for axis in axes:
+        choices = _candidates(axis, values[axis], parts[axis])
+        matches = [node[c] for node in matches for c in choices if c in node]
+    if matches:
+        key = matches[0]
+        return key, dict(table[key])
     raise KeyError(
         "no entry for "
         + " ".join(f"{a}={values[a]!r}" for a in axes)

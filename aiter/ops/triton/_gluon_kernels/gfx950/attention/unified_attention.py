@@ -308,6 +308,7 @@ class AttentionConfig:
     USE_LOAD_BUFFER_OP: gl.constexpr
     USE_STORE_BUFFER_OP: gl.constexpr
     ALL_DECODE: gl.constexpr
+    MASK_V_COPY: gl.constexpr
 
     Q_FP8: gl.constexpr
     KV_FP8: gl.constexpr
@@ -393,6 +394,11 @@ class AttentionConfig:
         self.SHUFFLED_KV_CACHE = gl.constexpr(SHUFFLED_KV_CACHE)
         self.KV_SHUFFLE_WIDTH = gl.constexpr(KV_SHUFFLE_WIDTH)
         self.USE_SOFTCAP = gl.constexpr(USE_SOFTCAP)
+        # Avoid a second LDS read and write on FP8 decode. Other paths are
+        # faster with one tail check than with a mask on every prefetch.
+        self.MASK_V_COPY = gl.constexpr(
+            ALL_DECODE and KV_FP8 and SLIDING_WINDOW <= 0 and not SHUFFLED_KV_CACHE
+        )
         self.USE_EXPLICIT_FMA = gl.constexpr(USE_EXPLICIT_FMA)
         # CDNA4 shapes: bf16 32x32x16 / 16x16x32, fp8 32x32x64 / 16x16x128.
         if MFMA_DIM == 32:
@@ -665,19 +671,23 @@ class AsyncKVLoader:
         gl.amd.cdna4.async_copy.commit_group()
 
     @gluon.jit
-    def load_v_to_shared(self, v_offset, buffer_id=0):
+    def load_v_to_shared(self, v_offset, buffer_id=0, mask=None):
         # Async copy V tile from global to shared memory
         if self.cfg.USE_LOAD_BUFFER_OP:
             gl.amd.cdna4.async_copy.buffer_load_to_shared(
                 self.v_shared.index(buffer_id),
                 self.value_cache_ptr,
                 self.v_base_offset + v_offset,
+                mask=mask,
                 cache_modifier=self.cfg.KV_CACHE_MODIFIER,
             )
         else:
+            # A buffer load zero-fills masked lanes. A global load needs other.
             gl.amd.cdna4.async_copy.global_load_to_shared(
                 self.v_shared.index(buffer_id),
                 self.value_cache_ptr + self.v_base_offset + v_offset,
+                mask=mask,
+                other=0.0 if mask is not None else None,
                 cache_modifier=self.cfg.KV_CACHE_MODIFIER,
             )
         gl.amd.cdna4.async_copy.commit_group()
@@ -1106,19 +1116,22 @@ class AsyncGatherKVLoader:
         gl.amd.cdna4.async_copy.commit_group()
 
     @gluon.jit
-    def load_v_to_shared(self, v_offset, buffer_id=0):
+    def load_v_to_shared(self, v_offset, buffer_id=0, mask=None):
         v_offset_tensor = v_offset[1]
         if self.cfg.USE_LOAD_BUFFER_OP:
             gl.amd.cdna4.async_copy.buffer_load_to_shared(
                 self.v_shared.index(buffer_id),
                 self.value_cache_ptr,
                 v_offset_tensor,
+                mask=mask,
                 cache_modifier=self.cfg.KV_CACHE_MODIFIER,
             )
         else:
             gl.amd.cdna4.async_copy.global_load_to_shared(
                 self.v_shared.index(buffer_id),
                 self.value_cache_ptr + v_offset_tensor,
+                mask=mask,
+                other=0.0 if mask is not None else None,
                 cache_modifier=self.cfg.KV_CACHE_MODIFIER,
             )
         gl.amd.cdna4.async_copy.commit_group()
@@ -1437,6 +1450,60 @@ class AttentionProgram:
         )
 
     @gluon.jit
+    def stage_v(self, kv_loader, offset, buffer_id, j):
+        # j is the tile being copied, one ahead in the double-buffered loop.
+        mask = None
+        if self.cfg.MASK_V_COPY:
+            layout: gl.constexpr = kv_loader.kv_cfg.blocked_v
+            rows = gl.arange(0, self.cfg.TILE_SIZE, layout=gl.SliceLayout(1, layout))
+            mask = (rows < self.query_block_end - j * self.cfg.TILE_SIZE)[:, None]
+        kv_loader.load_v_to_shared(offset, buffer_id, mask=mask)
+
+    @gluon.jit
+    def mask_v_rows(self, v, limit):
+        # Mask before the PV dot. A zero probability does not suppress NaN.
+        rows = gl.arange(0, self.cfg.TILE_SIZE, layout=gl.SliceLayout(1, v.type.layout))
+        return gl.where((rows < limit)[:, None], v, gl.zeros_like(v))
+
+    @gluon.jit
+    def load_last_v(self, kv_loader, buffer_id):
+        cfg = self.cfg
+        if cfg.NUM_BUFFERS == 1 or cfg.NUM_WARPS == 1:
+            gl.amd.cdna4.async_copy.wait_group(0)
+        # With small BF16 operands, use registers to keep the page prefetch
+        # independent of the accumulator update. Wider layouts need too many VGPRs.
+        mask: gl.constexpr = not cfg.SHUFFLED_KV_CACHE and not cfg.MASK_V_COPY
+        in_regs: gl.constexpr = (
+            mask
+            and not cfg.ALL_DECODE
+            and cfg.SLIDING_WINDOW > 0
+            and cfg.MFMA_DIM == 16
+            and cfg.NUM_WARPS > 1
+            and cfg.BLOCK_SIZE == cfg.TILE_SIZE
+            and cfg.HEAD_SIZE == cfg.TILE_SIZE
+        )
+        # A split or a causal query block can end before the physical KV tail.
+        limit = self.query_block_end - (self.tile_end - 1) * cfg.TILE_SIZE
+        if mask and not in_regs and limit < cfg.TILE_SIZE:
+            tile = kv_loader.v_shared.index(buffer_id)
+            raw = tile.load(layout=kv_loader.kv_cfg.blocked_v)
+            tile.store(self.mask_v_rows(raw, limit))
+            if cfg.NUM_BUFFERS > 1 and cfg.NUM_WARPS > 1:
+                _barrier()
+        if cfg.NUM_BUFFERS == 1:
+            _barrier()
+        v = kv_loader.load_v_from_shared(
+            wait_count=0,
+            target_dtype=self.q.dtype,
+            buffer_id=buffer_id,
+            skip_wait=True,
+            RELAXED=cfg.NUM_BUFFERS > 1,
+        )
+        if in_regs and limit < cfg.TILE_SIZE:
+            v = self.mask_v_rows(v, limit)
+        return v
+
+    @gluon.jit
     def compute_qk(self, k):
         S = gl.zeros(
             [self.cfg.BLOCK_M, self.cfg.TILE_SIZE],
@@ -1716,7 +1783,7 @@ def attention_loop_single_buffer(pgm, kv_loader, q, M, L, acc):
     j = pgm.tile_end - 1
     blk = kv_loader.load_block_ids(j)
     kv_loader.load_k_to_shared(blk, buffer_id=0)
-    kv_loader.load_v_to_shared(blk, buffer_id=0)
+    pgm.stage_v(kv_loader, blk, 0, j)
     gl.amd.cdna4.async_copy.wait_group(1)
     _barrier()
     k = kv_loader.load_k_from_shared(
@@ -1727,11 +1794,7 @@ def attention_loop_single_buffer(pgm, kv_loader, q, M, L, acc):
     S = gl.convert_layout(S, pgm.cfg.pv_layout, assert_trivial=True)
     p, alpha, M = pgm.softmax_part0(S, M)
     p, L, acc = pgm.softmax_part1(p, L, acc, alpha, target_dtype=q.dtype)
-    gl.amd.cdna4.async_copy.wait_group(0)
-    _barrier()
-    v = kv_loader.load_v_from_shared(
-        wait_count=0, target_dtype=q.dtype, buffer_id=0, skip_wait=True
-    )
+    v = pgm.load_last_v(kv_loader, 0)
     acc = pgm.compute_pv(p, v, acc)
     return M, L, acc
 
@@ -1748,7 +1811,7 @@ def attention_loop_standard(pgm, kv_loader, q, M, L, acc):
 
     buffer_id: gl.int32 = 0
     kv_loader.load_k_to_shared(physical_block_idx, buffer_id=buffer_id)
-    kv_loader.load_v_to_shared(physical_block_idx, buffer_id=buffer_id)
+    pgm.stage_v(kv_loader, physical_block_idx, buffer_id, pgm.tile_start)
     # ---- Safe tiles (no mask) ----
     for j in range(pgm.tile_start, pgm.safe_tile_end):
         if pgm.cfg.NUM_WARPS == 1:
@@ -1772,7 +1835,7 @@ def attention_loop_standard(pgm, kv_loader, q, M, L, acc):
                 RELAXED=True,
             )
         kv_loader.load_k_to_shared(next_physical_block_idx, buffer_id=1 - buffer_id)
-        kv_loader.load_v_to_shared(next_physical_block_idx, buffer_id=1 - buffer_id)
+        pgm.stage_v(kv_loader, next_physical_block_idx, 1 - buffer_id, j + 1)
 
         S = pgm.compute_qk(k)
         if pgm.cfg.SLIDING_WINDOW > 0:
@@ -1857,18 +1920,7 @@ def attention_loop_standard(pgm, kv_loader, q, M, L, acc):
     S = gl.convert_layout(S, pgm.cfg.pv_layout, assert_trivial=True)
     p, alpha, M = pgm.softmax_part0(S, M)
     p, L, acc = pgm.softmax_part1(p, L, acc, alpha, target_dtype=k.dtype)
-    if pgm.cfg.NUM_WARPS == 1:
-        v = kv_loader.load_v_from_shared(
-            wait_count=0, target_dtype=q.dtype, buffer_id=buffer_id
-        )
-    else:
-        v = kv_loader.load_v_from_shared(
-            wait_count=0,
-            target_dtype=q.dtype,
-            buffer_id=buffer_id,
-            skip_wait=True,
-            RELAXED=True,
-        )
+    v = pgm.load_last_v(kv_loader, buffer_id)
     acc = pgm.compute_pv(p, v, acc)
 
     return M, L, acc
@@ -1957,6 +2009,7 @@ def _unified_attention_gluon_kernel(
     PRELOAD_PAGES: gl.constexpr = 0,
     PRELOAD_TABLE_STRIDE: gl.constexpr = 0,
     USE_EXPLICIT_FMA: gl.constexpr = False,
+    ONE_Q_BLOCK: gl.constexpr = False,
 ):
     NUM_WARPS: gl.constexpr = gl.num_warps()
     if ALL_DECODE:
@@ -2010,22 +2063,29 @@ def _unified_attention_gluon_kernel(
         output_stride_1 = output_stride_1.to(gl.int64)
 
     if not ALL_DECODE:
-        seq_idx = find_seq_idx(
-            query_start_len_ptr, q_block_global_idx, num_seqs, cfg.BLOCK_Q
-        )
+        if ONE_Q_BLOCK:
+            # Each sequence fits in one block. Its start and length can still vary.
+            seq_idx = q_block_global_idx
+        else:
+            seq_idx = find_seq_idx(
+                query_start_len_ptr, q_block_global_idx, num_seqs, cfg.BLOCK_Q
+            )
 
         cur_batch_in_all_start_index = gl.load(query_start_len_ptr + seq_idx).to(
             gl.int32
         )
-        q_block_start_idx = cur_batch_in_all_start_index // cfg.BLOCK_Q + seq_idx
-        q_block_local_idx = q_block_global_idx - q_block_start_idx
+        if ONE_Q_BLOCK:
+            q_block_local_idx: gl.int32 = 0
+        else:
+            q_block_start_idx = cur_batch_in_all_start_index // cfg.BLOCK_Q + seq_idx
+            q_block_local_idx = q_block_global_idx - q_block_start_idx
 
         cur_batch_in_all_stop_index = gl.load(query_start_len_ptr + seq_idx + 1).to(
             gl.int32
         )
         cur_batch_query_len = cur_batch_in_all_stop_index - cur_batch_in_all_start_index
 
-        # Not needed when num programs is computed precisely
+        # A sequence can be empty even on the one-block grid.
         if q_block_local_idx * cfg.BLOCK_Q >= cur_batch_query_len:
             return
     else:
