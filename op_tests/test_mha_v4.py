@@ -4090,7 +4090,7 @@ def _causal_borders(sequence_q, lengths, block):
     return ((position // block + 1) * block).clamp(min=0).minimum(lengths)
 
 
-def _causal_operands(borders, sequence_k, heads_q, heads_kv, seed):
+def _causal_operands(borders, sequence_k, heads_q, heads_kv, seed, head_dim=256):
     """Operands on which the mask decides every row's output.
 
     Each query is one key's K, so it attends to that key alone if it sees it and spreads over
@@ -4100,7 +4100,7 @@ def _causal_operands(borders, sequence_k, heads_q, heads_kv, seed):
     torch.manual_seed(seed)
     batch, sequence_q = borders.shape
     k = torch.randn(
-        (batch, sequence_k, heads_kv, 256), device="cuda", dtype=torch.bfloat16
+        (batch, sequence_k, heads_kv, head_dim), device="cuda", dtype=torch.bfloat16
     )
     v = torch.randn_like(k)
     target = (borders - 1 + torch.arange(sequence_q) % 2).clamp(0, sequence_k - 1)
@@ -4203,6 +4203,122 @@ def test_mha_v4_mx_hd256_causal_compile_parity(recipe):
     v = torch.randn_like(q)
     formats, scale_modes = _mx_recipe_args(recipe)
     kwargs = {"causal": True, "causal_block": 100, "return_lse": True, **scale_modes}
+
+    for kv_splits in (1, 2, "auto"):
+        eager = mha_v4(q, k, v, *formats, kv_splits=kv_splits, **kwargs)
+        compiled = torch.compile(mha_v4, fullgraph=True)(
+            q, k, v, *formats, kv_splits=kv_splits, **kwargs
+        )
+        torch.cuda.synchronize()
+
+        assert torch.equal(eager[0], compiled[0])
+        assert torch.equal(eager[1], compiled[1])
+
+
+# The gfx942 hd128 causal rows: (Q and K format, V format), and each one's bounds against FP32
+# attention, the error its dense row has on these operands with some margin.
+_HD128_CAUSAL_RECIPES = {
+    "bf16": (AttentionFormat.BF16, AttentionFormat.BF16),
+    "bf16fp8": (AttentionFormat.BF16, native_fp8_format()),
+    "fp8": (native_fp8_format(), native_fp8_format()),
+    "i8fp8": (AttentionFormat.INT8, native_fp8_format()),
+}
+_HD128_CAUSAL_BOUNDS = {
+    "bf16": (0.999, 0.01),
+    "bf16fp8": (0.99, 0.1),
+    "fp8": (0.99, 0.5),
+    "i8fp8": (0.99, 0.2),
+}
+
+
+def _hd128_causal_cases():
+    for recipe, (qk, v) in _HD128_CAUSAL_RECIPES.items():
+        for shape in _CAUSAL_SHAPES:
+            lengths = shape.values[0]
+            # gfx942's FP8/FP8 and INT8/FP8 rows do not read per-batch key lengths.
+            if len(set(lengths)) > 1 and qk != AttentionFormat.BF16:
+                continue
+            yield param(recipe, *shape.values, id=f"{recipe}-{shape.id}")
+
+
+@skipif(get_gfx() != "gfx942", reason="gfx942 hd128 causal")
+@parametrize(
+    ("recipe", "lengths", "sequence_q", "heads_q", "heads_kv"),
+    list(_hd128_causal_cases()),
+)
+@parametrize("block", [1, 100])
+# 8 slices leave the first Q tile's slices one KV tile each.
+@parametrize("kv_splits", [1, 3, 8, "auto"])
+def test_mha_v4_hd128_causal_matches_attention(
+    recipe, lengths, sequence_q, heads_q, heads_kv, block, kv_splits
+):
+    borders = _causal_borders(sequence_q, lengths, block)
+    q, k, v = _causal_operands(
+        borders, max(lengths), heads_q, heads_kv, seed=61, head_dim=128
+    )
+    qk_format, v_format = _HD128_CAUSAL_RECIPES[recipe]
+    seqlens_k = None
+    if len(set(lengths)) > 1:
+        seqlens_k = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+
+    out, lse = mha_v4(
+        q,
+        k,
+        v,
+        qk_format,
+        qk_format,
+        v_format,
+        causal=True,
+        causal_block=block,
+        kv_splits=kv_splits,
+        seqlens_k=seqlens_k,
+        return_lse=True,
+    )
+    torch.cuda.synchronize()
+
+    borders = borders.cuda()
+    reference, reference_lse = _causal_reference(q, k, v, borders)
+    blind = borders == 0
+    assert not out[blind].any(), "a query that sees no key must output 0"
+    assert torch.isneginf(lse.transpose(1, 2)[blind]).all()
+    min_cosine, max_lse = _HD128_CAUSAL_BOUNDS[recipe]
+    cosine = torch.nn.functional.cosine_similarity(out.float(), reference, dim=-1)
+    worst = cosine[~blind].min().item()
+    assert worst > min_cosine, f"worst row cosine {worst:.4f}"
+    error = (lse - reference_lse).transpose(1, 2)[~blind].abs().max().item()
+    assert error < max_lse, f"LSE off by {error:.3f} nats"
+
+
+@skipif(get_gfx() != "gfx942", reason="gfx942 hd128 causal")
+@parametrize("recipe", list(_HD128_CAUSAL_RECIPES))
+def test_mha_v4_hd128_causal_block_past_the_keys_is_dense(recipe):
+    """A block holding every key hides none, so the causal row must give the dense one's
+    answer: the two objects share every phase but the mask."""
+    torch.manual_seed(62)
+    q = torch.randn((2, 600, 4, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((2, 1000, 2, 128), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    qk_format, v_format = _HD128_CAUSAL_RECIPES[recipe]
+    formats = (qk_format, qk_format, v_format)
+
+    dense = mha_v4(q, k, v, *formats)
+    causal = mha_v4(q, k, v, *formats, causal=True, causal_block=1024)
+    torch.cuda.synchronize()
+
+    assert torch.equal(dense, causal)
+
+
+@skipif(get_gfx() != "gfx942", reason="gfx942 hd128 causal")
+@parametrize("recipe", list(_HD128_CAUSAL_RECIPES))
+def test_mha_v4_hd128_causal_compile_parity(recipe):
+    torch._dynamo.reset()
+    torch.manual_seed(63)
+    q = torch.randn((1, 1024, 2, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    qk_format, v_format = _HD128_CAUSAL_RECIPES[recipe]
+    formats = (qk_format, qk_format, v_format)
+    kwargs = {"causal": True, "causal_block": 100, "return_lse": True}
 
     for kv_splits in (1, 2, "auto"):
         eager = mha_v4(q, k, v, *formats, kv_splits=kv_splits, **kwargs)
@@ -4336,7 +4452,8 @@ def test_mha_v4_launcher_refuses_dense_slices_it_cannot_merge():
 
 
 @skipif(_llvm_objdump() is None, reason="llvm-objdump not available")
-def test_mha_v4_dense_causal_rows_load_the_mask_and_slice_kernargs(arch="gfx950"):
+@parametrize("arch", ["gfx942", "gfx950"])
+def test_mha_v4_dense_causal_rows_load_the_mask_and_slice_kernargs(arch):
     """The launcher hands a dense causal row its block size (0x1F0) and, when the row declares
     kv_range, a slice count (0x1E0) with a grid and outputs sized for it. An object that reads
     neither still answers plausibly: token-causal, and one slice's output per Q tile."""
@@ -4367,7 +4484,10 @@ def test_mha_v4_dense_causal_rows_load_the_mask_and_slice_kernargs(arch="gfx950"
         listing = re.sub(r"//.*", "", listing)
         slots = ["0x1f0"] + (["0x1e0"] if row[range_at] == "1" else [])
         for slot in slots:
-            if not re.search(rf"s_load_dword\s+s\d+, s\[0:1\], {slot}\b", listing):
+            if not re.search(
+                rf"s_load_dword(x\d)?\s+(s\d+|s\[\d+:\d+\]), s\[0:1\], {slot}\b",
+                listing,
+            ):
                 silent.append((row[co_at], slot))
     assert not silent, f"{arch} dense causal rows never load {silent}"
 
