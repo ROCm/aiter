@@ -106,7 +106,7 @@ def _src_key(*fnames: str) -> str:
     """content hash of sibling source files: smallm.py's device functions are reached through
     kc at trace time, outside the JIT cache key's closure scan, so its kernel names carry it
     """
-    h = hashlib.sha1()
+    h = hashlib.sha1(usedforsecurity=False)
     for fname in fnames:
         with open(
             os.path.join(os.path.dirname(os.path.abspath(__file__)), fname), "rb"
@@ -560,6 +560,18 @@ C_SBH = 18432  # [chunk][-, RB][head sub-block] done items, 8 apart
 C_XW = 28928
 BIGM_CTRL_INTS = C_XW + 3 * 8 * 1024
 C_ERR = BIGM_CTRL_INTS  # sticky watchdog word after the per-launch ctrl block (not zeroed per launch)
+# persistent device-resident state (not zeroed per launch; zeroed at init and reset())
+C_BIGM_GR_ENT = BIGM_CTRL_INTS + LRDY_STRIDE
+C_BIGM_GR_GO = BIGM_CTRL_INTS + 2 * LRDY_STRIDE
+C_BIGM_GR_EXT = BIGM_CTRL_INTS + 3 * LRDY_STRIDE
+C_BIGM_GR_RDY = BIGM_CTRL_INTS + 4 * LRDY_STRIDE
+C_BIGM_EPB = (
+    BIGM_CTRL_INTS + 5 * LRDY_STRIDE
+)  # [NCTA_MAX] per-CTA monotonic epoch (big-M kernel)
+C_BIGM_GR_EPB = (
+    C_BIGM_EPB + NCTA_MAX
+)  # [NCTA_MAX] per-CTA monotonic epoch (gather_rows)
+BIGM_CTRL_TOTAL = C_BIGM_GR_EPB + NCTA_MAX
 
 CMAX = 7  # chunks per launch (ctrl layout)
 PAD = 64  # the kernel's local rows (and chunk rows) are multiples of this (moe() pads)

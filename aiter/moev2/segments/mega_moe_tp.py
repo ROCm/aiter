@@ -7,7 +7,8 @@ legacy fuses it.
 The kernels stay in `aiter.ops.flydsl.kernels.mega_moe_tp`. Both segments wrap one
 `MegaMoeTP` instance (`adopt`), which the caller builds and closes: `small` is its
 small-batch engine (`MegaMoeTPEngine`, graph-capturable), `bigm` its big-M kernel
-(`MegaMoeTPBigM`, chunked over SDMA, not capturable, set up on first use or by the
+(`MegaMoeTPBigM`, chunked over SDMA, capturable after `prepare()` though `MegaMoeTPTemplate`
+still keeps `graph_capturable=False` for BigM buckets, set up on first use or by the
 instance's `prepare`). A call runs the one legacy's switch picks (`serves`: the
 instance's `_big` of the call's local tokens). Structure: `comm_mode` (ag_rs or ar),
 `comm_dtype` (the wire, fp8 is lossy) and the capacity (`capacity`: the small engine's
@@ -263,33 +264,34 @@ def bigm_need(cfg) -> MemoryNeed:
     """The bytes `MegaMoeTPBigM(...)` allocates for this `MegaMoeTPConfig`, as
     `MegaMoeTP.bigm()` builds it: its `SdmaComm` arena (`symmetric`) and the device
     buffers of its constructor and `SdmaComm.commit`."""
+    from aiter.ops.flydsl.kernels.mega_moe_tp import bigm_compute as bc
     from aiter.ops.flydsl.kernels.mega_moe_tp import mega_moe_tp_config as c
 
-    tp, H, K1, NE = cfg.world_size, cfg.model_dim, cfg.topk, cfg.experts
+    tp, H, I, K1, NE = (
+        cfg.world_size,
+        cfg.model_dim,
+        cfg.inter_dim,
+        cfg.topk,
+        cfg.experts,
+    )
     T = -(-cfg.max_local_tokens // c.PAD) * c.PAD * tp
     # the reduce-scatter rows: bf16 with comm_dtype "bf16" (AITER_BIGM_EB), else int8
     RB = 2 * H if cfg.comm_dtype == "bf16" else c.i8_row_bytes(H)
     ar = cfg.comm_mode == "ar"
-    regions = (
-        T * H // 2,
-        T * H // 32,
-        T * K1 * 4,
-        T * K1 * 4,
-        T * RB,
-        T * RB,
-        T * H * (2 if ar else 1),
-        T * 4,
-        2 * T * H * 2,
-        tp * 64,
-    )
+    a8 = cfg.act_dtype == "fp8"
+    regions = bc.bigm_region_sizes(H, T, K1, tp, rb=RB, ygather=ar, a8=a8).values()
     align = _engine_module()._ALIGN
     cursor = 0
     for n in regions:
         cursor = -(-cursor // align) * align + max(n, 1)
     m = T // tp
-    uslots = 2 * (-(-tp * m * K1 // c.UNIT_ROWS) // 8) + c.CMAX * (
-        -(-NE // 8) + c.UQ + 2
-    )
+    nab = bc.bigm_nab(H, I, a8=a8)
+    if nab is None:
+        raise ValueError(
+            f"MegaMoeTP big-M: no A ring depth fits hidden {H} / inter {I}"
+        )
+    rg, _ = nab
+    uslots = bc.bigm_uslots(tp, m, K1, NE, rg)
     device = (
         tp * 8  # bases
         + 2 * tp * c.NQ * 4  # consumed
@@ -297,7 +299,7 @@ def bigm_need(cfg) -> MemoryNeed:
         + 3 * m * H * 2  # normed, resout, ybuf
         + T * K1 * (H * 2 + 4 + 4)  # routes, lrix, lwt
         + 8 * uslots * 4 * 4  # utab
-        + (c.BIGM_CTRL_INTS + 32) * 4  # ctrl
+        + c.BIGM_CTRL_TOTAL * 4  # ctrl
         + m * H * 2
         + m * K1 * 4
         + m * K1 * 4

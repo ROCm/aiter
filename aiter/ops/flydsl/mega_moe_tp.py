@@ -30,14 +30,15 @@ Contract:
 * The symmetric memory uses hipIpc handles; in containers on the host network ROCm 7.1
   needs ``HSA_ENABLE_IPC_MODE_LEGACY=1``.
 
-Large batches (fp4 activations, from ``bigm_min_tokens`` global tokens; default: the
-batches the small-batch engine cannot hold, e.g. beyond 2048 local tokens on 256 CUs; 0
-disables) run the big-M kernel (chunked, SDMA, per-batch tuned configs from
-configs/mega_moe_tp_bigm_tuned.csv) behind the same ``forward``; it needs MORI v1.2.5+ with
-SDMA (importable, or its install directory in ``AITER_MORI_PATH``). ``max_local_tokens`` must
-then cover the largest batch (e.g. 8192 for 32768 tokens on tp4); the small-batch engine
-holds the batches below the threshold. ``prepare()`` sets the big-M path up (a collective:
-SDMA queues, buffers, kernel compiles); big-M batches are not graph-capturable.
+Large batches (fp4 or fp8 activations, from ``bigm_min_tokens`` global tokens; default:
+the batches the small-batch engine cannot hold, e.g. beyond 2048 local tokens on 256 CUs
+for fp4 or 256 global tokens for fp8; 0 disables) run the big-M kernel (chunked, SDMA,
+per-batch tuned configs from configs/mega_moe_tp_bigm_tuned.csv) behind the same
+``forward``; it needs MORI v1.2.5+ with SDMA (importable, or its install directory in
+``AITER_MORI_PATH``). ``max_local_tokens`` must then cover the largest batch (e.g. 8192
+for 32768 tokens on tp4); the small-batch engine holds the batches below the threshold.
+``prepare()`` sets the big-M path up (a collective: SDMA queues, buffers, kernel compiles
+and warm-ups) so big-M batches are CUDA-graph capturable as well.
 ``launch_config()`` is None for a big-M batch (``bigm_plan()``: its chunks and options);
 ``error_flag()`` carries ``ERR_BIGM`` for a big-M timeout; ``close()`` frees the IPC memory
 and the SDMA queues. In the ar mode each rank runs its 1 / tp of the replicated rows through
@@ -115,7 +116,7 @@ from aiter.jit.core import AITER_CONFIGS
 from aiter.moev2 import paths as moev2_paths
 
 from .kernels.mega_moe_tp import chain as _chain
-from .kernels.mega_moe_tp.bigm_compute import MegaMoeTPBigM, _kcopy
+from .kernels.mega_moe_tp.bigm_compute import MegaMoeTPBigM, _kcopy, bigm_fits
 from .kernels.mega_moe_tp.common import device_key, tuned_rows
 from .kernels.mega_moe_tp.mega_moe_tp import (
     COMM_MODES,
@@ -259,20 +260,26 @@ class MegaMoeTP:
         # counted apart), ZQ * topk <= 64 (topk <= 16: one wave ballot per topk-sum item),
         # inter % 128 (else the small engine)
         big_ok = (
-            cfg.act_dtype in ("fp4", "auto")
+            cfg.act_dtype in ("fp4", "fp8", "auto")
             and cfg.model_dim % 256 == 0
             and 0 < cfg.experts - 1 < 1024
             and ZQ * cfg.topk <= 64
             and cfg.inter_dim % 128 == 0
+            and bigm_fits(cfg.model_dim, cfg.inter_dim, cfg.act_dtype == "fp8")
         )
+        fp8_small_cap = DYN_MAX // cfg.world_size if cfg.act_dtype == "fp8" else 0
+        min_bigm_m = min(PAD, fp8_small_cap + 1) if cfg.act_dtype == "fp8" else PAD
         # local tokens from which forward runs the big-M kernel (0: never; set below for
         # the default threshold, from the small engine's capacity)
         self.bigm_m = -(-bmin // cfg.world_size) if bmin and big_ok else 0
-        if self.bigm_m and self.bigm_m < PAD:
+        if self.bigm_m and self.bigm_m < min_bigm_m:
             raise ValueError(
-                f"MegaMoeTP: bigm_min_tokens {bmin} < {PAD * cfg.world_size} (the big-M "
-                f"kernel runs at least {PAD} local rows)"
+                f"MegaMoeTP: bigm_min_tokens {bmin} < {min_bigm_m * cfg.world_size} "
+                f"(the big-M kernel runs at least {min_bigm_m} local rows)"
             )
+        if self.bigm_m and cfg.act_dtype == "fp8":
+            # On fp8, the small engine has no LB schedule and stops at DYN_MAX global tokens.
+            self.bigm_m = min(self.bigm_m, fp8_small_cap + 1)
         # (ar with the MXFP8 second hop -- ar_gather "auto", quantized comm -- : the LB
         # schedule measured faster than big-M up to what the small engine holds, e.g. M3.1
         # tp4 8192 tokens 1498 vs 1549 us)
@@ -281,13 +288,17 @@ class MegaMoeTP:
             and cfg.ar_gather == "auto"
             and cfg.comm_dtype != "bf16"
         )
-        if bmin is None and big_ok and not ag8:
-            # (default threshold) the smallest batch the big-M table holds a tuned row of,
-            # for this shape and mode: tuned there because big-M measured faster from it on
-            # (else, below: the batches the small engine cannot hold)
-            t0 = self._bigm_tuned_min(device)
-            if t0 and -(-t0 // cfg.world_size) >= PAD:
-                self.bigm_m = -(-t0 // cfg.world_size)
+        if bmin is None and big_ok:
+            if cfg.act_dtype == "fp8":
+                # On fp8, the small engine has no LB schedule and stops at DYN_MAX global tokens.
+                self.bigm_m = fp8_small_cap + 1
+            elif not ag8:
+                # (default threshold) the smallest batch the big-M table holds a tuned row of,
+                # for this shape and mode: tuned there because big-M measured faster from it on
+                # (else, below: the batches the small engine cannot hold)
+                t0 = self._bigm_tuned_min(device)
+                if t0 and -(-t0 // cfg.world_size) >= PAD:
+                    self.bigm_m = -(-t0 // cfg.world_size)
         self._pads: dict = {}  # _ar_pad buffers per batch size
         self._bigm = None
         self._bigm_args = {
@@ -552,8 +563,7 @@ class MegaMoeTP:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError(
                     "MegaMoeTP: the big-M path first used inside CUDA graph capture; "
-                    "call prepare(local_tokens) first (big-M batches are not "
-                    "graph-capturable)"
+                    "call prepare(local_tokens) (or run it eagerly) first"
                 )
 
             cfg, a = self.cfg, self._bigm_args
@@ -576,6 +586,7 @@ class MegaMoeTP:
                 act=cfg.activation.name.lower(),
                 ygather=cfg.comm_mode == "ar",
                 shared=self.shared,
+                a8=cfg.act_dtype == "fp8",
                 situ=(
                     cfg.beta if cfg.beta is not None else 1.0,
                     cfg.linear_beta if cfg.linear_beta is not None else 1.0,
@@ -641,11 +652,17 @@ class MegaMoeTP:
         of these local token counts (tail / tail_bf16: their fused-tail variants). When the
         big-M path is reachable (max_local_tokens >= bigm_m) it is set up (SDMA queues, arena)
         and (warmup) every big-M kernel a batch up to max_local_tokens can launch is compiled
-        (or loaded from the disk cache) and run once: with tail / tail_bf16 its fused-tail
-        variant (what a fused caller launches), else the plain one. Then no big-M batch
-        compiles while serving (a compile stalls every rank) or inside CUDA graph capture.
+        (or loaded from the disk cache) and run once: always the plain variant and, with
+        tail / tail_bf16, its fused-tail variant too. Then no big-M batch compiles while
+        serving (a compile stalls every rank) or inside CUDA graph capture.
         """
         ts = [local_tokens] if isinstance(local_tokens, int) else list(local_tokens)
+        bad = [t for t in ts if int(t) > self.cfg.max_local_tokens]
+        if bad:
+            raise ValueError(
+                f"MegaMoeTP.prepare: local_tokens {bad} exceed "
+                f"max_local_tokens={self.cfg.max_local_tokens}"
+            )
         ar = self.cfg.comm_mode == "ar"
         btail = (tail or tail_bf16) and not ar  # (the ar big-M path has no tail)
         small = [t for t in ts if not self._big(t)]
@@ -653,17 +670,29 @@ class MegaMoeTP:
             mine = [t for t in small if self._eng(t) is eng]
             if mine:
                 eng.prepare(mine, tail, tail_bf16, warmup)
-        hi = max([self.cfg.max_local_tokens, *ts])
+        hi = self.cfg.max_local_tokens
         if not self._big(hi):
             return
         b = self.bigm()
         if not warmup:
             return
         rows = b.io_rows_per_kernel(self.bigm_m, hi)
-        b.precompile(rows, b.tailq(btail, self.engine.tn_local, ar))
+        all_mps = range(
+            -(-max(self.bigm_m, 1) // PAD) * PAD, -(-hi // PAD) * PAD + 1, PAD
+        )
+        b.prepare_chunks(all_mps)
+        for use_tail in (False, True) if btail else (False,):
+            b.precompile(rows, b.tailq(use_tail, self.engine.tn_local, ar))
+        if ar:
+            xl_rows = [m for m in rows if m <= hi]
+            if xl_rows:
+                b.precompile(
+                    xl_rows, b.tailq(False, self.engine.tn_local, True), xl=True
+                )
         cfg, dev = self.cfg, b.device
-        for m in rows:
-            m = m * cfg.world_size if ar else m  # (ar: the replicated batch)
+        for m_rep in rows:
+            m_loc = min(m_rep, hi)
+            m = m_loc * cfg.world_size if ar else m_loc  # (ar: the replicated batch)
             x = torch.zeros((m, cfg.model_dim), dtype=torch.bfloat16, device=dev)
             # balanced routing: token i's slot j to expert (i (topk - 1) + j) % (experts - 1),
             # the shared expert (experts - 1) last
@@ -681,11 +710,14 @@ class MegaMoeTP:
             tw = torch.full(
                 (m, cfg.topk), 1.0 / cfg.topk, dtype=torch.float32, device=dev
             )
+            self.forward(x, tw, ids)
+            if ar and cfg.world_size > 1 and m_loc % PAD == 0:
+                self.forward(x[:-1], tw[:-1], ids[:-1])
             if btail:
-                res = torch.zeros_like(x)
+                res = torch.zeros(
+                    (m_loc, cfg.model_dim), dtype=torch.bfloat16, device=dev
+                )
                 self.forward(x, tw, ids, tail=(res, res, x[0]), bf16=tail_bf16)
-            else:
-                self.forward(x, tw, ids)
             torch.cuda.synchronize()
 
     @property
