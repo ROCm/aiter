@@ -2396,6 +2396,378 @@ def test_flydsl_one_block_long_rows():
     print("[flydsl_one_block_long_rows] PASS")
 
 
+def _finite_only_inputs(num_rows, width, top_k, is_decode=True):
+    """Scores with NaN, +inf and -inf mixed in, and a mix of row lengths.
+
+    Row 0 is all NaN, row 1 has no nonfinite value, row 2 is empty, rows 3 and
+    4 mix -FLT_MAX (the lowest finite bucket, right above -inf's bucket) with
+    bit-exact +/-inf and quiet/signalling +/-NaN patterns at finite counts k
+    and k - 1 to pin both sides of the finite_count < k boundary, every third
+    row from row 5 is mostly -inf so it keeps fewer than k finite columns inside
+    a long row, and a quarter of the rows are no longer than k. Columns 5..40
+    are rounded so the k-th score ties.
+    """
+    gen = torch.Generator(device="cuda").manual_seed(
+        top_k + num_rows + width + int(is_decode)
+    )
+    logits = torch.randn(num_rows, width, generator=gen)
+    row_lens = torch.randint(1, width + 1, (num_rows,), generator=gen)
+    short = num_rows // 4
+    row_lens[:short] = torch.randint(1, min(top_k, width) + 1, (short,), generator=gen)
+    row_lens = row_lens.to(torch.int32)
+    kind = torch.rand(num_rows, width, generator=gen)
+    logits[kind < 0.02] = float("nan")
+    logits[(kind >= 0.02) & (kind < 0.04)] = float("inf")
+    logits[(kind >= 0.04) & (kind < 0.06)] = float("-inf")
+    mostly_ninf = (torch.arange(num_rows) % 3 == 1) & (torch.arange(num_rows) >= 5)
+    ninf = torch.rand(num_rows, width, generator=gen) < max(
+        0.7, 1.0 - 0.5 * top_k / width
+    )
+    logits[ninf & mostly_ninf[:, None]] = float("-inf")
+    logits[:, 5:40] = torch.round(logits[:, 5:40] * 4) / 4
+    logits[0] = float("nan")
+    logits[1] = torch.randn(width, generator=gen)
+    row_lens[:2] = width
+    if num_rows > 2:
+        row_lens[2] = 0
+    if num_rows > 3:
+        # Rows 3 and 4: exact boundary between -FLT_MAX (bucket 4) and nonfinites
+        # (bucket 3) at finite counts k and k - 1, written through an int32 view
+        # so signalling NaNs reach the device unchanged.
+        nonfinite_bits = [
+            0xFF800000,  # -inf
+            0x7F800000,  # +inf
+            0xFFC00000,  # -qNaN
+            0x7FC00001,  # +qNaN with payload
+            0xFF800001,  # -sNaN
+            0x7F800001,  # +sNaN
+        ]
+
+        def _boundary_row(n_finite):
+            row_u32 = [0xFF7FFFFF] * n_finite + [
+                nonfinite_bits[i % len(nonfinite_bits)] for i in range(width - n_finite)
+            ]
+            row_i32 = [u - (1 << 32) if u >= (1 << 31) else u for u in row_u32]
+            return torch.tensor(row_i32, dtype=torch.int32).view(torch.float32)
+
+        n_finite = min(top_k, width)
+        logits[3] = _boundary_row(n_finite)
+        row_lens[3] = width
+        if num_rows > 4:
+            logits[4] = _boundary_row(max(0, n_finite - 1))
+            row_lens[4] = width
+    if is_decode:
+        return logits.contiguous(), None, row_lens
+    row_starts = torch.randint(0, max(1, width // 4), (num_rows,), generator=gen).to(
+        torch.int32
+    )
+    row_starts[:2] = 0
+    if num_rows > 3:
+        row_starts[3] = 0
+    if num_rows > 4:
+        row_starts[4] = 0
+    row_ends = (row_starts + row_lens).clamp(max=width)
+    if num_rows > 2:
+        row_ends[2] = row_starts[2]
+    return logits.contiguous(), row_starts, row_ends
+
+
+def _finite_only_matches(logits, row_starts, row_ends, top_k, stable, indices, values):
+    """finite_only contract against torch: no NaN or infinity is ever selected,
+    and a row with fewer than k finite values returns them in column order, then
+    -1. Stable rows must equal the reference index for index, in ascending
+    column order; unstable rows the same multiset of scores. A slot the kernel
+    never wrote still holds the caller's sentinel, so it fails."""
+    width = logits.shape[1]
+    cols = torch.arange(width)[None]
+    starts = torch.zeros_like(row_ends) if row_starts is None else row_starts
+    live = (
+        (cols >= starts[:, None]) & (cols < row_ends[:, None]) & torch.isfinite(logits)
+    )
+    keys = _ordered_keys(logits).masked_fill(~live, 1 << 32)
+    best = torch.sort(keys, dim=1, stable=True)[1][:, :top_k]
+    best = torch.nn.functional.pad(best, (0, top_k - best.shape[1]), value=width)
+    taken = live.sum(dim=1).clamp(max=top_k)
+    valid = torch.arange(top_k)[None] < taken[:, None]
+    ref = torch.sort(best.masked_fill(~valid, width), dim=1)[0]
+    ref = ref.masked_fill(~valid, -1)
+    got = indices.long()
+    safe = got.clamp(0, width - 1)
+    ok = bool((got[~valid] == -1).all())
+    ok = ok and bool(((got >= 0) & (got < width))[valid].all())
+    if stable:
+        ok = ok and torch.equal(got, ref)
+    else:
+        short = taken < top_k
+        picked = torch.sort(got.masked_fill(~valid, -1), dim=1)[0]
+        dup = (picked[:, 1:] == picked[:, :-1]) & (picked[:, 1:] >= 0)
+        key_sets = [
+            torch.sort(keys.gather(1, c).masked_fill(~valid, 1 << 32), dim=1)[0]
+            for c in (safe, ref.clamp(min=0))
+        ]
+        ok = ok and torch.equal(got[short], ref[short])
+        ok = ok and bool(live.gather(1, safe)[valid].all()) and not dup.any()
+        ok = ok and torch.equal(*key_sets)
+    if values is not None:
+        ok = ok and torch.equal(values[valid], logits.gather(1, safe)[valid])
+        ok = ok and bool((values[~valid] == float("-inf")).all())
+    return ok
+
+
+@benchmark()
+def test_flydsl_one_block_finite_only_rows(
+    num_rows, width, top_k, is_decode, stable, write_values
+):
+    """finite_only one-block radix top-k, decode and prefill modes, against torch."""
+    torch.set_default_device("cuda:0")
+    logits, row_starts, row_ends = _finite_only_inputs(
+        num_rows, width, top_k, is_decode=is_decode
+    )
+    # Sentinels: a slot the kernel skips cannot match the reference.
+    indices = torch.full((num_rows, top_k), -2, dtype=torch.int32)
+    values = torch.full((num_rows, top_k), float("nan")) if write_values else None
+
+    def run():
+        return flydsl_decode_host.flydsl_radix_topk_one_block(
+            logits,
+            row_starts,
+            row_ends,
+            indices,
+            values,
+            num_rows,
+            logits.stride(0),
+            logits.stride(1),
+            k=top_k,
+            stable=stable,
+            is_decode=is_decode,
+            finite_only=True,
+        )
+
+    _, us = run_perftest(run, num_iters=5, num_warmup=1)
+    row_lens = row_ends if row_starts is None else (row_ends - row_starts)
+    nbytes = int(row_lens.sum()) * 4 + num_rows * top_k * 4 * (2 if write_values else 1)
+    return {
+        "gfx": get_gfx_runtime(),
+        "us": us,
+        "TB/s": nbytes / us / 1e6,
+        "all_close": _finite_only_matches(
+            logits, row_starts, row_ends, top_k, stable, indices, values
+        ),
+    }
+
+
+def test_flydsl_one_block_finite_only():
+    """finite_only on the one-block radix: the QSA prefill selector's contract.
+
+    Covers both block sizes (1024 threads up to 256 rows, 256 past it), decode
+    and prefill modes, non-4-aligned widths, empty rows, rows shorter than k,
+    rows with fewer than k finite values, and rows wider than k.
+    """
+    if get_gfx_runtime() not in _FLYDSL_TOPK_ONE_BLOCK_ARCHES:
+        print("[flydsl_one_block_finite_only] one-block kernel not served here; skip")
+        return
+    torch.set_default_device("cuda:0")
+    capacity = flydsl_decode_host._COMPACT_CAPACITY
+    for err_rows, err_width, err_plane in (
+        (8, capacity + 1, None),
+        (0, capacity + 1, None),
+        (8, 512, capacity + 1),
+    ):
+        logits = torch.empty((err_rows, err_width), dtype=torch.float32)
+        row_lens = torch.zeros(err_rows, dtype=torch.int32)
+        out = torch.empty((err_rows, 512), dtype=torch.int32)
+        assert not flydsl_decode_host._is_flydsl_radix_topk_one_block_supported(
+            logits,
+            None,
+            row_lens,
+            out,
+            None,
+            err_rows,
+            logits.stride(0),
+            logits.stride(1),
+            512,
+            is_decode=True,
+            plane_width=err_plane,
+            finite_only=True,
+        ), (
+            f"_is_flydsl_radix_topk_one_block_supported accepted finite_only past "
+            f"compact capacity (rows={err_rows}, width={err_width}, plane_width={err_plane})"
+        )
+        try:
+            flydsl_decode_host.flydsl_radix_topk_one_block(
+                logits,
+                None,
+                row_lens,
+                out,
+                None,
+                err_rows,
+                logits.stride(0),
+                logits.stride(1),
+                k=512,
+                stable=True,
+                is_decode=True,
+                plane_width=err_plane,
+                finite_only=True,
+            )
+        except ValueError as err:
+            assert str(capacity) in str(err), f"unexpected message: {err}"
+        else:
+            raise AssertionError(
+                f"finite_only past compact capacity did not raise "
+                f"(rows={err_rows}, width={err_width}, plane_width={err_plane})"
+            )
+
+    # Packed decode rows: flat buffer exceeds _COMPACT_CAPACITY, while plane_width
+    # bounds each row within it.
+    p_rows, p_width, p_k = 64, 603, 512
+    p_logits, _, p_lens = _finite_only_inputs(p_rows, p_width, p_k, is_decode=True)
+    flat, p_starts = pack_rows(p_logits, p_lens)
+    assert flat.numel() > capacity
+    p_src = flat.as_strided((p_rows, flat.numel()), (0, 1))
+    p_out = torch.full((p_rows, p_k), -2, dtype=torch.int32)
+    p_vals = torch.full((p_rows, p_k), float("nan"))
+    assert flydsl_decode_host._is_flydsl_radix_topk_one_block_supported(
+        p_src,
+        p_starts,
+        p_lens,
+        p_out,
+        p_vals,
+        p_rows,
+        0,
+        1,
+        p_k,
+        is_decode=True,
+        plane_width=p_width,
+        finite_only=True,
+    )
+    assert not flydsl_decode_host._is_flydsl_radix_topk_one_block_supported(
+        p_src,
+        p_starts,
+        p_lens,
+        p_out,
+        p_vals,
+        p_rows,
+        0,
+        1,
+        p_k,
+        is_decode=True,
+        finite_only=True,
+    )
+    flydsl_decode_host.flydsl_radix_topk_one_block(
+        p_src,
+        p_starts,
+        p_lens,
+        p_out,
+        p_vals,
+        p_rows,
+        0,
+        1,
+        k=p_k,
+        stable=True,
+        is_decode=True,
+        plane_width=p_width,
+        packed_rows=True,
+        finite_only=True,
+    )
+    assert _finite_only_matches(
+        p_logits, None, p_lens, p_k, True, p_out, p_vals
+    ), "packed finite_only one-block mismatch"
+
+    # Decode with next_n > 1: slot s of request r ends at seq_lens[r] - next_n + s + 1.
+    # Reuses the (k=512, block_threads=1024, decode, stable, write_values) build.
+    n_rows, n_width, n_k, next_n = 64, 603, 512, 4
+    n_logits, _, _ = _finite_only_inputs(n_rows, n_width, n_k, is_decode=True)
+    n_seqs = n_rows // next_n
+    seq_lens = torch.linspace(2, n_width, n_seqs).round().to(torch.int32)
+    seq_lens[1] = n_k + 1
+    slot = torch.arange(n_rows, dtype=torch.int32) % next_n
+    eff_ends = (seq_lens.repeat_interleave(next_n) - next_n + slot + 1).clamp(
+        0, n_width
+    )
+    past = torch.arange(n_width)[None] >= eff_ends[:, None]
+    n_logits = n_logits.masked_fill(past, 1.0e9).contiguous()
+    n_out = torch.full((n_rows, n_k), -2, dtype=torch.int32)
+    n_vals = torch.full((n_rows, n_k), float("nan"))
+    assert flydsl_decode_host._is_flydsl_radix_topk_one_block_supported(
+        n_logits,
+        None,
+        seq_lens,
+        n_out,
+        n_vals,
+        n_rows,
+        n_logits.stride(0),
+        n_logits.stride(1),
+        n_k,
+        is_decode=True,
+        next_n=next_n,
+        finite_only=True,
+    )
+    flydsl_decode_host.flydsl_radix_topk_one_block(
+        n_logits,
+        None,
+        seq_lens,
+        n_out,
+        n_vals,
+        n_rows,
+        n_logits.stride(0),
+        n_logits.stride(1),
+        k=n_k,
+        stable=True,
+        is_decode=True,
+        next_n=next_n,
+        finite_only=True,
+    )
+    assert _finite_only_matches(
+        n_logits, None, eff_ends, n_k, True, n_out, n_vals
+    ), "next_n finite_only one-block mismatch"
+
+    # (rows, width, k): width == k keeps every row on the "no longer than k" path;
+    # width = 603 exercises non-4-aligned row tails.
+    cases = [
+        (64, 603, 512),
+        (64, 2048, 2048),
+        (300, 1024, 512),
+        (300, 4096, 2048),
+        (1024, 4096, 512),
+    ]
+    df = pd.DataFrame(
+        [
+            test_flydsl_one_block_finite_only_rows(
+                rows, width, k, is_decode, stable, values
+            )
+            for (rows, width, k), is_decode, stable, values in itertools.product(
+                cases, (True, False), (False, True), (False, True)
+            )
+        ]
+    )
+    df_md = df.to_markdown(index=False)
+    aiter.logger.info("flydsl one-block finite_only summary (markdown):\n%s", df_md)
+    assert df["all_close"].all(), f"flydsl one-block finite_only mismatch:\n{df_md}"
+
+    # Control: without finite_only the same inputs must fail the check, or the
+    # inputs prove nothing.
+    rows, width, k = 300, 1024, 512
+    logits, row_starts, row_ends = _finite_only_inputs(rows, width, k, is_decode=False)
+    out = torch.full((rows, k), -2, dtype=torch.int32)
+    flydsl_decode_host.flydsl_radix_topk_one_block(
+        logits,
+        row_starts,
+        row_ends,
+        out,
+        None,
+        rows,
+        logits.stride(0),
+        logits.stride(1),
+        k=k,
+        stable=True,
+        is_decode=False,
+    )
+    assert not _finite_only_matches(
+        logits, row_starts, row_ends, k, True, out, None
+    ), "the default build already satisfies finite_only; the inputs are too tame"
+    print("[flydsl_one_block_finite_only] PASS")
+
+
 def test_flydsl_decode_split_reuse():
     """Long rows split across CTAs and merge in the same launch.
 
@@ -3191,6 +3563,7 @@ _REGRESSIONS = {
     "flydsl-decode-gates": test_flydsl_decode_gates,
     "flydsl-decode-stable-launch-forms": test_flydsl_decode_stable_launch_forms,
     "flydsl-one-block-long-rows": test_flydsl_one_block_long_rows,
+    "flydsl-one-block-finite-only": test_flydsl_one_block_finite_only,
     "sampled-routing": test_prefill_sampled_routing,
     "sampled-layout": test_sampled_layout_contract,
     "sampled-nan": test_sampled_nan_order,
