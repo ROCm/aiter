@@ -4,21 +4,43 @@
 
 The fused shared expert (shared_in) takes its GEMM1 K split from MegaMoE's own table,
 aiter/ops/flydsl/kernels/mega_moe/shared_ksplit_table.py (shared_expert.shared_gate_up_ksplit),
-and reads nothing of the dense GEMMs to choose it. This dev-time script regenerates that table
-from AITER's dense tuned table (the group-32 MXFP8 GEMM on (16, 16)-preshuffled weights with
-32x32 E8M0 scales, gfx950): for each CU count with such rows, each tuned (N, K) whose
-(model_dim, inter_dim) = (K, N / 2) the fused kernels take, and every row count up to the largest
-capacity, the split of the gate_up kernel the dense lookup takes where the tiles reproduce its
-summation order (kernel_name_ksplit), else 1.
+and reads nothing of the dense GEMMs to choose it, nor the environment (OVERRIDES and GPU_ARCHS
+steer the dense lookup, not it). This dev-time script regenerates that table from AITER's dense
+tuned table (the group-32 MXFP8 GEMM on (16, 16)-preshuffled weights with 32x32 E8M0 scales,
+gfx950): for each CU count with such rows, each tuned (N, K) whose (model_dim, inter_dim) =
+(K, N / 2) the fused kernels take, and every row count up to the largest capacity, the split of
+the gate_up kernel the dense lookup takes where the tiles reproduce its summation order
+(kernel_name_ksplit), else 1. Its keys are every such (N, K): the model's other dense GEMMs too,
+where theirs form a layout the fused kernels take.
 
     python3 op_tests/sync_mega_moe_shared_ksplits.py [--write]
 
 The default check prints the report and exits 0 in sync, 1 when --write would change the table;
---write rewrites the table when its text differs. Exit 2, writing nothing: one of OVERRIDES set
-(the table mirrors the repo's own dense tables), aiter or the table imported from outside this
-checkout, a dense lookup or name parser that moved (update this script), or a failed name
-self-check (_NAME_CASES). It runs on a CPU-only host and builds nothing. Never run in CI: drift
-is reported, not failed, and MegaMoE keeps its committed table until the next sync.
+--write rewrites the table when its text differs. [split] and [coverage] lines change the table,
+[format] its text alone; [family] and [down] lines warn of rows that match the dense launches by
+tolerance only. Exit 2, writing nothing: one of OVERRIDES set (the table mirrors the repo's own
+dense tables), aiter or the table imported from outside this checkout, a dense lookup, listing or
+name parser that moved or that this script misreads (update it), or a failed name self-check
+(_NAME_CASES). It runs on a CPU-only host and builds nothing. Never run in CI: drift is reported,
+not failed, and MegaMoE keeps its committed table until the next sync.
+
+Run the check at every rebase of a MegaMoE branch on main, and whenever main changes the dense
+tuned table or the code that reads it (git log <the table's last commit>..origin/main -- these):
+aiter/configs/a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv,
+aiter/configs/model_configs/*a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv,
+aiter/ops/gemm_op_a8w8.py, aiter/ops/flydsl/gemm_a8w8_mxfp8*.py,
+aiter/ops/flydsl/mxscale_preshuffle_kernels.py. On exit 1:
+
+1. --write, and read the report.
+2. On a gfx950 GPU, op_tests/test_mega_moe_shared_expert.py --bitwise must pass: CI checks the
+   tiles against the dense launches by tolerance only. (So must every change to the tiles,
+   kernels/mega_moe/shared_expert.py and gemm_ring.py.)
+3. tests/test_mega_moe_gfx950_shared_in.py, ruff and black.
+4. A [split] change at the small-input route's rows (up to 1024) changes its AOT preload: compare
+   the launch keys, and time a cold multi-GPU EP --suite ci (at most 300 s; split-K kernels build
+   slower).
+5. Commit the table alone, with the report and main's SHA in the message. It is a source of both
+   MegaMoE AOT caches: each change to it rebuilds them.
 """
 
 import argparse
@@ -142,18 +164,25 @@ def kernel_name_ksplit(name):
     return int(m.group(1)) if m else 0
 
 
-def dense_kernel_ksplit(rows, n, k):
-    """The K split of the kernel AITER's dense group-32 MXFP8 GEMM on (16, 16)-preshuffled weights runs for
-    ``rows x k -> n`` (32x32 weight scales) on this process's chip: ``kernel_name_ksplit`` of the tuned row the
-    dense launch takes (aiter.ops.gemm_op_a8w8.get_mxscale_bpreshuffle_config). 0: no tuned row (a heuristic
-    kernel) or a kernel the tiles are not known to reproduce.
+def dense_kernel_name(rows, n, k):
+    """The kernel AITER's dense group-32 MXFP8 GEMM on (16, 16)-preshuffled weights runs for ``rows x k -> n``
+    (32x32 weight scales) on this process's chip: the kernelName of the tuned row the dense launch takes
+    (aiter.ops.gemm_op_a8w8.get_mxscale_bpreshuffle_config), None without one (a heuristic kernel).
     """
     from aiter.ops.gemm_op_a8w8 import get_mxscale_bpreshuffle_config
 
-    row = get_mxscale_bpreshuffle_config(int(rows), int(n), int(k), "32x32")
-    if row is None:
-        return 0
-    return kernel_name_ksplit(str(row.get("kernelName", "")))
+    row = get_mxscale_bpreshuffle_config(int(rows), int(n), int(k), W_SCALE_BLOCK)
+    # A tuned row without its kernelName is a dense change this script cannot read (KeyError: refused), not an
+    # untuned row.
+    return None if row is None else str(row["kernelName"])
+
+
+def dense_kernel_ksplit(rows, n, k):
+    """``kernel_name_ksplit`` of dense_kernel_name: the K split of the dense kernel for ``rows x k -> n``, 0 for a
+    heuristic kernel (no tuned row) or a kernel the tiles are not known to reproduce.
+    """
+    name = dense_kernel_name(rows, n, k)
+    return 0 if name is None else kernel_name_ksplit(name)
 
 
 def dense_gate_up_ksplit(rows, model_dim, inter_dim):
@@ -206,26 +235,25 @@ def _fused(model_dim, inter_dim):
 def _scan(model_dim, inter_dim, rows):
     """For each row count 1..rows on this process's chip: (GEMM1 split, the dense gate_up kernel's name, the
     dense down kernel's split, its name); a name is None where no row is tuned."""
-    from aiter.ops.gemm_op_a8w8 import get_mxscale_bpreshuffle_config
-
-    def name(r, n, k):
-        row = get_mxscale_bpreshuffle_config(r, n, k, W_SCALE_BLOCK)
-        return None if row is None else str(row.get("kernelName", ""))
-
     return [
         (
             dense_gate_up_ksplit(r, model_dim, inter_dim),
-            name(r, 2 * inter_dim, model_dim),
+            dense_kernel_name(r, 2 * inter_dim, model_dim),
             dense_kernel_ksplit(r, model_dim, inter_dim),
-            name(r, model_dim, inter_dim),
+            dense_kernel_name(r, model_dim, inter_dim),
         )
         for r in range(1, rows + 1)
     ]
 
 
-def generate():
+def generate(committed):
     """(GATE_UP_KSPLITS from the dense tuned table, {key: _scan of its rows}): every CU count with gfx950 32x32
-    rows, with each of its tuned (N, K) whose (K, N / 2) the fused kernels take."""
+    rows, with each of its tuned (N, K) whose (K, N / 2) the fused kernels take.
+
+    Refused where the dense table's list of tuned shapes and its lookup disagree, a dense change this script would
+    misread as untuned rows: a listed gate_up GEMM the lookup finds no row of, or one of a ``committed`` key (the
+    table as it is) the lookup finds rows of but the list leaves out.
+    """
     from aiter.aot.flydsl.dry_run import dry_run
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import LARGE_M_MTPRS
     from aiter.ops.flydsl.kernels.mega_moe.shared_expert import shared_ksplits
@@ -251,13 +279,30 @@ def generate():
             if (gfx, block, n % 2) == (ARCH, W_SCALE_BLOCK, 0) and _fused(*layout):
                 sections.setdefault(int(cu), set()).add(layout)
     table, scans = {}, {}
-    for cu in sorted(sections):
+    for cu in sorted(set(sections) | {key[0] for key in committed}):
+        listed = sections.get(cu, set())
+        unlisted = {key[1:] for key in committed if key[0] == cu} - listed
         with dry_run(ARCH, cu):
             # Its cache is keyed by the shape, not by the chip.
             get_mxscale_bpreshuffle_config.cache_clear()
-            for model_dim, inter_dim in sorted(sections[cu]):
+            for model_dim, inter_dim in sorted(unlisted):
+                if any(
+                    dense_kernel_name(r, 2 * inter_dim, model_dim) is not None
+                    for r in range(1, rows + 1)
+                ):
+                    raise Refused(
+                        f"the dense lookup has tuned rows of {(cu, model_dim, inter_dim)}'s gate_up GEMM (N "
+                        f"{2 * inter_dim}, K {model_dim}), which its list of tuned shapes leaves out: update this "
+                        "script"
+                    )
+            for model_dim, inter_dim in sorted(listed):
                 key = (cu, model_dim, inter_dim)
                 scans[key] = _scan(model_dim, inter_dim, rows)
+                if all(s[1] is None for s in scans[key]):
+                    raise Refused(
+                        f"the dense table lists {key}'s gate_up GEMM (N {2 * inter_dim}, K {model_dim}) as "
+                        f"tuned, but its lookup finds no row of it at 1..{rows} rows: update this script"
+                    )
                 runs = _runs([s[0] for s in scans[key]])
                 ranges = tuple(run for run in runs if run[2] > 1)
                 for (first, last, split), nxt in zip(ranges, ranges[1:] + (None,)):
@@ -284,8 +329,8 @@ def render(table):
 
 
 def report(old, new, scans):
-    """The report: [coverage] and [split] lines change the table; [family] and [down] lines warn of rows that
-    match the dense launches by tolerance only."""
+    """The report of ``new`` against ``old``: [coverage] and [split] lines change the table; [family] and [down]
+    lines warn of rows that match the dense launches by tolerance only."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import LARGE_M_MTPRS
 
     rows = LARGE_M_MTPRS[-1]
@@ -336,10 +381,13 @@ def _sync(write):
             raise Refused(
                 f"{module.__name__} is imported from {module.__file__}, not {REPO}"
             )
-    table, scans = generate()
+    old = shared_ksplit_table.GATE_UP_KSPLITS
+    table, scans = generate(old)
     text = render(table)
-    lines = report(shared_ksplit_table.GATE_UP_KSPLITS, table, scans)
+    lines = report(old, table, scans)
     changed = TABLE.read_text() != text
+    if changed and table == old:
+        lines.append("[format] the table's text is not the generator's; its splits are")
     if changed and write:
         TABLE.write_text(text)
         state = "written"
