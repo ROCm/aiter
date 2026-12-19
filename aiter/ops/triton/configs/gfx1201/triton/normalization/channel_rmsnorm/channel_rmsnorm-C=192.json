@@ -1,0 +1,9 @@
+{
+    "bf16": {
+        "any": {
+            "BLOCK_S": 128,
+            "BLOCK_C_MAX": 64,
+            "num_warps": 16
+        }
+    }
+}
