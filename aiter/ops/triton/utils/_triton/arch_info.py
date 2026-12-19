@@ -42,6 +42,11 @@ def is_sw_emulated_fp4_avail():
     return get_arch() in ("gfx1101", "gfx1150", "gfx1151")
 
 
+def is_sw_emulated_afp4wfp4_avail():
+    # gfx1201 has a config only for unshuffled Triton GEMM with two FP4 inputs.
+    return is_sw_emulated_fp4_avail() or get_arch() == "gfx1201"
+
+
 def is_any_fp4_avail():
     # FP4 through hardware or through software emulation.
     return is_fp4_avail() or is_sw_emulated_fp4_avail()
