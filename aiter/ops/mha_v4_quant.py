@@ -508,10 +508,10 @@ def _mxfp8_quant_chain_hip(
     """Write MHA v4's MXFP8 hd128 operands and K mean in three launches."""
 
 
-# The chain's launches: blocks of 256 threads, and Q and K rotated 32 rows per block
+# The quantize chains' launches: blocks of 256 threads, and Q and K rotated 32 rows per block
 # (kChainThreads and kChainRotRows in mha_v4_quant.cu).
-_MXFP8_CHAIN_THREADS = 256
-_MXFP8_CHAIN_ROTATE_ROWS = 32
+_QUANT_CHAIN_THREADS = 256
+_QUANT_CHAIN_ROTATE_ROWS = 32
 
 
 def _mxfp8_quant_chain_grid_fits(bh: int, sequence: int, sample_rows: int) -> bool:
@@ -525,18 +525,19 @@ def _mxfp8_quant_chain_grid_fits(bh: int, sequence: int, sample_rows: int) -> bo
     rows = bh * sequence
     chunks = _k_smooth_mean_chunks(sequence, sample_rows, 128)
     v_blocks = -(-rows * 128 // MHA_V4_PER_TENSOR_BLOCK_SIZE)
-    rotate_blocks = -(-rows // _MXFP8_CHAIN_ROTATE_ROWS)
+    rotate_blocks = -(-rows // _QUANT_CHAIN_ROTATE_ROWS)
     blocks = max(
         bh * chunks + v_blocks, bh + 1 + rotate_blocks, v_blocks + rotate_blocks
     )
-    return blocks * _MXFP8_CHAIN_THREADS < 2**32
+    return blocks * _QUANT_CHAIN_THREADS < 2**32
 
 
-def mxfp8_quant_chain_applies(
+def _quant_chain_operands_fit(
     q: Tensor, k: Tensor, v: Tensor, sample_rows: int
 ) -> bool:
-    """Whether quantize_mxfp8_qkv takes these operands: contiguous BSHD hd128 Q, K and V of one
-    shape, 16-bit dtype and GPU, on gfx950, at a size whose launches fit the grid."""
+    """The conditions both quantize chains put on their operands, the ones their launchers check
+    (check_quant_chain_operands in mha_v4_quant.cu), except the size of their launches.
+    """
     return (
         q.dim() == 4
         and q.shape[-1] == 128
@@ -552,10 +553,17 @@ def mxfp8_quant_chain_applies(
         and sample_rows > 0
         # The launcher's arch check aborts the process rather than raising.
         and get_gfx_runtime() == "gfx950"
-        and _mxfp8_quant_chain_grid_fits(
-            q.shape[0] * q.shape[2], q.shape[1], sample_rows
-        )
     )
+
+
+def mxfp8_quant_chain_applies(
+    q: Tensor, k: Tensor, v: Tensor, sample_rows: int
+) -> bool:
+    """Whether quantize_mxfp8_qkv takes these operands: contiguous BSHD hd128 Q, K and V of one
+    shape, 16-bit dtype and GPU, on gfx950, at a size whose launches fit the grid."""
+    return _quant_chain_operands_fit(
+        q, k, v, sample_rows
+    ) and _mxfp8_quant_chain_grid_fits(q.shape[0] * q.shape[2], q.shape[1], sample_rows)
 
 
 @torch.library.custom_op("aiter::mha_v4_quantize_mxfp8_qkv", mutates_args=())
@@ -935,29 +943,43 @@ def quantize_v_mxfp6(input: Tensor) -> tuple[Tensor, Tensor]:
     return pack_fp6_v_data_scale_views(input)
 
 
-@quantize_v_mxfp6.register_fake
-def _quantize_v_mxfp6_fake(input: Tensor) -> tuple[Tensor, Tensor]:
-    batch, sequence, heads, head_dim = input.shape
-    tiles = mxfp6_v_tiles(sequence)
-    head_stride = tiles * MHA_V4_MXFP6_V_TILE_BYTES
-    raw = input.new_empty(
-        (mxfp6_v_raw_buffer_size(batch, sequence, heads),), dtype=torch.uint8
-    )
-    quantized = torch.as_strided(
+def _mxfp6_v_view(
+    raw: Tensor, batch: int, sequence: int, heads: int, head_dim: int
+) -> Tensor:
+    """The logical [B, S, H, head_dim] view over a raw hd128 MXFP6 V buffer of 96-byte rows."""
+    head_stride = mxfp6_v_tiles(sequence) * MHA_V4_MXFP6_V_TILE_BYTES
+    return torch.as_strided(
         raw,
         (batch, sequence, heads, head_dim),
         (heads * head_stride, MHA_V4_MXFP6_V_PACKED_ROW_BYTES, head_stride, 1),
     )
-    return quantized, input.new_empty(
+
+
+@quantize_v_mxfp6.register_fake
+def _quantize_v_mxfp6_fake(input: Tensor) -> tuple[Tensor, Tensor]:
+    batch, sequence, heads, head_dim = input.shape
+    tiles = mxfp6_v_tiles(sequence)
+    raw = input.new_empty(
+        (mxfp6_v_raw_buffer_size(batch, sequence, heads),), dtype=torch.uint8
+    )
+    return _mxfp6_v_view(raw, batch, sequence, heads, head_dim), input.new_empty(
         (batch, heads, tiles * MHA_V4_MXFP6_V_SCALE_TILE_BYTES), dtype=torch.uint8
     )
 
 
-def _mxfp6_fp6_p_v_scale(input: Tensor, batch: int, heads: int, tiles: int) -> Tensor:
+def _mxfp6_fp6_p_v_scale_buffer(
+    input: Tensor, batch: int, heads: int, tiles: int
+) -> tuple[Tensor, int]:
+    """_mxfp6_fp6_p_v_scale's uninitialised storage and its count of logical scale bytes."""
     elements = batch * heads * tiles * MHA_V4_MXFP6_V_SCALE_TILE_BYTES
     storage = input.new_empty(
         (elements + MHA_V4_MXFP6_FP6_P_V_SCALE_SLACK_BYTES,), dtype=torch.uint8
     )
+    return storage, elements
+
+
+def _mxfp6_fp6_p_v_scale(input: Tensor, batch: int, heads: int, tiles: int) -> Tensor:
+    storage, elements = _mxfp6_fp6_p_v_scale_buffer(input, batch, heads, tiles)
     storage[elements:].zero_()
     return storage[:elements].view(
         batch, heads, tiles * MHA_V4_MXFP6_V_SCALE_TILE_BYTES
@@ -971,18 +993,12 @@ def quantize_v_mxfp6_fp6_p(input: Tensor) -> tuple[Tensor, Tensor]:
         input, "FP6-P MXFP6 V quantization"
     )
     tiles = mxfp6_v_tiles(sequence)
-    head_stride = tiles * MHA_V4_MXFP6_V_TILE_BYTES
     raw = input.new_empty(
         (mxfp6_v_raw_buffer_size(batch, sequence, heads),), dtype=torch.uint8
     )
     scale = _mxfp6_fp6_p_v_scale(input, batch, heads, tiles)
     _quantize_v_mxfp6_fp6_p_hip(raw, scale, input)
-    quantized = torch.as_strided(
-        raw,
-        (batch, sequence, heads, head_dim),
-        (heads * head_stride, MHA_V4_MXFP6_V_PACKED_ROW_BYTES, head_stride, 1),
-    )
-    return quantized, scale
+    return _mxfp6_v_view(raw, batch, sequence, heads, head_dim), scale
 
 
 @quantize_v_mxfp6_fp6_p.register_fake
@@ -990,6 +1006,170 @@ def _quantize_v_mxfp6_fp6_p_fake(input: Tensor) -> tuple[Tensor, Tensor]:
     batch, sequence, heads, _ = input.shape
     quantized, _ = _quantize_v_mxfp6_fake(input)
     return quantized, _mxfp6_fp6_p_v_scale(input, batch, heads, mxfp6_v_tiles(sequence))
+
+
+@compile_ops("module_mha_v4_quant", develop=True)
+def _mxfp6_quant_chain_hip(
+    q_out: Tensor,
+    q_scale: Tensor,
+    k_out: Tensor,
+    k_scale: Tensor,
+    v_out: Tensor,
+    v_scale: Tensor,
+    k_mean: Tensor,
+    k_partial: Tensor,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    multiplier: float,
+    sample_rows: int,
+    min_common: float,
+) -> None:
+    """Write MHA v4's MXFP6 hd128 operands and K mean in two launches."""
+
+
+# The chain's K blocks read their rows `heads` apart through one 32-bit buffer
+# (kMxfp6ChainMaxHeads), and it zeroes slack and pad tokens in at most 64 blocks
+# (kMxfp6ChainMaxFillBlocks).
+_MXFP6_CHAIN_MAX_HEADS = 2**20
+_MXFP6_CHAIN_MAX_FILL_BLOCKS = 64
+
+
+def _mxfp6_quant_chain_fits(
+    batch: int, sequence: int, heads: int, sample_rows: int
+) -> bool:
+    """Whether the MXFP6 chain's launcher takes this size: at most 2^20 heads, and each of its
+    two launches within HSA's 32-bit count of work-items.
+
+    The stats launch is the K moments, the fill blocks and V's 2 blocks per (batch, head, tile);
+    the kq launch is K's blocks of 32 tokens per (batch, head), then Q's blocks of 32 rows. The
+    bound also keeps the rows below the launcher's limit of 2^31.
+    """
+    bh = batch * heads
+    tiles = mxfp6_v_tiles(sequence)
+    q_slack_words = (
+        -(-sequence // MHA_V4_QUERY_TILE_ROWS) * MHA_V4_QUERY_TILE_ROWS - sequence
+    ) * heads
+    fill_items = (
+        q_slack_words
+        + MHA_V4_MXFP6_FP6_P_V_SCALE_SLACK_BYTES // 4
+        + bh * ((tiles * MHA_V4_MXFP6_V_TILE_TOKENS - sequence) * 4 + 1)
+    )
+    fill_blocks = min(
+        _MXFP6_CHAIN_MAX_FILL_BLOCKS, -(-fill_items // _QUANT_CHAIN_THREADS)
+    )
+    stats_blocks = (
+        bh * _k_smooth_mean_chunks(sequence, sample_rows, 128)
+        + fill_blocks
+        + bh * tiles * 4 * 128 // _QUANT_CHAIN_THREADS
+    )
+    kq_blocks = bh * -(-sequence // _QUANT_CHAIN_ROTATE_ROWS) + -(
+        -bh * sequence // _QUANT_CHAIN_ROTATE_ROWS
+    )
+    return (
+        heads <= _MXFP6_CHAIN_MAX_HEADS
+        and max(stats_blocks, kq_blocks) * _QUANT_CHAIN_THREADS < 2**32
+    )
+
+
+def mxfp6_quant_chain_applies(
+    q: Tensor, k: Tensor, v: Tensor, sample_rows: int
+) -> bool:
+    """Whether quantize_mxfp6_qkv takes these operands: contiguous BSHD hd128 Q, K and V of one
+    shape, 16-bit dtype and GPU, on gfx950, at a size its launcher takes."""
+    return _quant_chain_operands_fit(q, k, v, sample_rows) and _mxfp6_quant_chain_fits(
+        q.shape[0], q.shape[1], q.shape[2], sample_rows
+    )
+
+
+@torch.library.custom_op("aiter::mha_v4_quantize_mxfp6_qkv", mutates_args=())
+def quantize_mxfp6_qkv(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    multiplier: float,
+    sample_rows: int,
+    min_common: float,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """MXFP6 hd128 operands for MHA v4 in two launches: what k_smooth_mean(k),
+    quantize_mxfp6_q(q), quantize_mxfp6_k(k, mean) and quantize_v_mxfp6_fp6_p(v) return in six
+    or seven.
+
+    Returns (q, q_scale, k_raw, k_scale_raw, v, v_scale, k_mean) in those calls' forms. For
+    finite inputs every byte they write is bit for bit theirs, the zeroed slack of the Q and V
+    scales included; like them, it leaves each K record's 4096 reserved bytes and the trailing
+    slack of k_raw and k_scale_raw unwritten. Raises ValueError for what
+    mxfp6_quant_chain_applies refuses.
+    """
+    if not mxfp6_quant_chain_applies(q, k, v, sample_rows):
+        raise ValueError(
+            "quantize_mxfp6_qkv takes contiguous hd128 BSHD bf16 or fp16 Q, K and V of one "
+            "shape on one gfx950 GPU, at most 2^20 heads, at a size whose launches fit the grid"
+        )
+    batch, sequence, heads, head_dim = q.shape
+    blocks = head_dim // 32
+    tiles = mxfp6_v_tiles(sequence)
+    q_out = q.new_empty((batch, sequence, heads, blocks * 24), dtype=torch.uint8)
+    q_storage, q_elements = _block_scale_buffer(
+        q, batch, sequence, heads, blocks, MHA_V4_QUERY_TILE_ROWS
+    )
+    k_size, k_scale_size = fp6_k_raw_buffer_sizes(batch, sequence, heads)
+    k_raw = k.new_empty((k_size,), dtype=torch.uint8)
+    k_scale_raw = k.new_empty((k_scale_size,), dtype=torch.uint8)
+    v_raw = v.new_empty(
+        (mxfp6_v_raw_buffer_size(batch, sequence, heads),), dtype=torch.uint8
+    )
+    v_storage, v_elements = _mxfp6_fp6_p_v_scale_buffer(v, batch, heads, tiles)
+    k_mean = k.new_empty((batch, heads, head_dim), dtype=torch.float32)
+    # The develop bridge passes the current device's stream; make that the operands' device.
+    with torch.cuda.device(q.device):
+        _mxfp6_quant_chain_hip(
+            q_out,
+            q_storage,
+            k_raw,
+            k_scale_raw,
+            v_raw,
+            v_storage,
+            k_mean,
+            _k_smooth_mean_partial(k, sample_rows),
+            q,
+            k,
+            v,
+            multiplier,
+            sample_rows,
+            min_common,
+        )
+    q_scale = q_storage[:q_elements].view(batch, sequence, heads, blocks)
+    v_scale = v_storage[:v_elements].view(
+        batch, heads, tiles * MHA_V4_MXFP6_V_SCALE_TILE_BYTES
+    )
+    return (
+        q_out,
+        q_scale,
+        k_raw,
+        k_scale_raw,
+        _mxfp6_v_view(v_raw, batch, sequence, heads, head_dim),
+        v_scale,
+        k_mean,
+    )
+
+
+@quantize_mxfp6_qkv.register_fake
+def _quantize_mxfp6_qkv_fake(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    multiplier: float,
+    sample_rows: int,
+    min_common: float,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    del multiplier, sample_rows, min_common
+    return (
+        *_quantize_mxfp6_q_fake(q, 1.0),
+        *_quantize_mxfp6_k_raw_fake(k),
+        *_quantize_v_mxfp6_fp6_p_fake(v),
+        _k_smooth_mean_fake(k, 1, 0.0),
+    )
 
 
 def mxfp4_v_view(raw: Tensor, scale: Tensor, sequence: int) -> Tensor:
