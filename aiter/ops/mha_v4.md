@@ -18,7 +18,7 @@ as an MFMA. Please cite the paper when building on these kernels or their softma
   the launcher refuses longer sequences instead of overrunning a staged LUT.
 - Grouped-query ratios `1, 2, 4, 8, 16` (THD takes any `Hq % Hkv == 0`).
 - Dense attention accepts per-batch key lengths via `seqlens_k` on all GFX950 rows,
-  the BF16 Q/K rows on GFX942 and the all-BF16 row on GFX1201. Lengths clamp to the
+  the BF16 Q/K rows on GFX942 and GFX1201. Lengths clamp to the
   padded key extent. Sparse attention does not accept per-batch key lengths.
 - Log-sum-exp via `return_lse` wherever the selected manifest row declares `lse`. On GFX950 and
   GFX942 that is every row.
@@ -33,7 +33,7 @@ as an MFMA. Please cite the paper when building on these kernels or their softma
   and MXFP8 operands at head dimension 256 on GFX950, with `seqlens_k` and `return_lse`.
 - No backward, dropout, RNG state, or separate Q and K document lengths yet.
 
-### GFX1201 dense and block-sparse BF16 forward
+### GFX1201 dense and block-sparse forward with BF16 Q/K
 
 Pass contiguous BF16 Q, K and V in BSHD order. Dense attention supports
 head dimensions 128 and 256. Block-sparse attention and Sol-Attn require 128.
@@ -54,7 +54,17 @@ For `mha_v4_packed`, use the same formats and three `AttentionScaleMode.NONE`
 values. For dense BF16 BSHD at head dimension 256, pass `causal=True` for a
 bottom-right mask. Set `causal_block` to a positive number of tokens (default 1)
 to let queries see their entire block. Positions before the first valid key
-produce zero output and `-inf` LSE. Quantized recipes are unsupported on gfx1201.
+produce zero output and `-inf` LSE.
+
+At head dimension 128, `mha_v4` and `mha_v4_sol` accept `F.BF16, F.BF16,
+F.FP8_E4M3` for dense, block-sparse and Sol-Attn forward. Pass BF16 inputs
+as usual. AITER quantizes V once per tensor. The attention kernel loads FP8
+values by tile, converts them to BF16 for the PV dot product and applies the
+FP32 descale once to the result. The output stays BF16. V does not affect LSE.
+
+For `mha_v4_packed`, pass contiguous native E4M3 V, its single FP32 GPU descale,
+and scale modes `NONE, NONE, F32_PER_TENSOR`. For Sol-Attn, pool the stored V
+codes with `sol_prepare` so that `mean_v` shares V's dtype and scale.
 
 For BF16 attention with head dimension 256, `mha_v4` also accepts
 THD inputs. Concatenate whole documents into Q `[total, Hq, 256]` and K/V

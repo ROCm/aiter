@@ -25,7 +25,10 @@ def benchmark(
     causal=False,
     causal_block=1,
     kv_splits=1,
+    fp8_v=False,
 ):
+    v_format = AttentionFormat.FP8_E4M3 if fp8_v else AttentionFormat.BF16
+
     def inputs():
         if documents is not None:
             total = sum(documents)
@@ -57,11 +60,13 @@ def benchmark(
             q,
             k,
             v,
-            *([AttentionFormat.BF16] * 3),
+            AttentionFormat.BF16,
+            AttentionFormat.BF16,
+            v_format,
             seqlens_k=seqlens_k,
             causal=causal,
             kv_splits=kv_splits,
-            causal_block=causal_block
+            causal_block=causal_block,
         )
 
     bench = RotatingBufferBench()
@@ -73,7 +78,8 @@ def benchmark(
     bench.build_pool([inputs], [names])
     ms = bench.bench(forward, kernels_per_graph=16, num_replays=5)
     logger.info(
-        "MHA v4 BF16 S=%d H=%d D=%d seqlens_k=%s documents=%s causal=%s causal_block=%d kv_splits=%s time=%.3f ms",
+        "MHA v4 BF16 Q/K V=%s S=%d H=%d D=%d seqlens_k=%s documents=%s causal=%s causal_block=%d kv_splits=%s time=%.3f ms",
+        v_format.name,
         sum(documents) if documents is not None else seq,
         heads,
         head_dim,
@@ -106,7 +112,12 @@ if __name__ == "__main__":
     )
     parser.add_argument("--causal-block", type=int, default=1)
     parser.add_argument("--kv-splits", default="1", help="Positive split count or auto")
+    parser.add_argument(
+        "--fp8-v", action="store_true", help="Include per-tensor V quantization"
+    )
     args = parser.parse_args()
+    if args.fp8_v and args.head_dim != 128:
+        parser.error("--fp8-v requires D=128")
     if args.kv_splits != "auto" and (
         not args.kv_splits.isdecimal() or int(args.kv_splits) < 1
     ):
@@ -128,4 +139,5 @@ if __name__ == "__main__":
         args.causal,
         args.causal_block,
         "auto" if args.kv_splits == "auto" else int(args.kv_splits),
+        args.fp8_v,
     )

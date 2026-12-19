@@ -48,7 +48,7 @@ def _attention_step(
         v = tl.load(V + offsets, mask=n[:, None] < N, other=0.0)
     else:
         v = tl.load(V + offsets)
-    acc = tl.dot(p.to(tl.bfloat16), v, acc * alpha[:, None])
+    acc = tl.dot(p.to(tl.bfloat16), v.to(tl.bfloat16), acc * alpha[:, None])
     return acc, peak, denom
 
 
@@ -56,6 +56,7 @@ _repr = make_kernel_repr(
     "_mha_v4_bf16_fwd",
     [
         "D",
+        "FP8_V",
         "FULL_N",
         "HAS_LENGTHS",
         "THD",
@@ -81,6 +82,7 @@ def _mha_v4_bf16_fwd(
     Q,
     K,
     V,
+    VScale,
     Out,
     Lse,
     Lengths,
@@ -99,6 +101,7 @@ def _mha_v4_bf16_fwd(
     GROUP,
     softmax_scale,
     D: tl.constexpr,
+    FP8_V: tl.constexpr,
     FULL_N: tl.constexpr,
     HAS_LENGTHS: tl.constexpr,
     THD: tl.constexpr,
@@ -314,9 +317,13 @@ def _mha_v4_bf16_fwd(
             maximum = tl.where(empty, -float("inf"), maximum)
         elif HAS_LENGTHS or SPLITS > 1:
             denom = tl.where(length == 0, 1.0, denom)
+    # A single V descale covers exact and pooled values. LSE depends only on Q/K.
+    inv = 1.0 / denom
+    if FP8_V:
+        inv *= tl.load(VScale)
     tl.store(
         Out + qi[:, None] + d[None, :],
-        acc * (1.0 / denom)[:, None],
+        acc * inv[:, None],
         mask=m[:, None] < q_len,
     )
     if WRITE_LSE:

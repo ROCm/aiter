@@ -6,6 +6,7 @@ import triton
 
 from aiter.ops.triton._triton_kernels.attention.mha_v4 import _mha_v4_bf16_fwd
 from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
+from aiter.ops.triton.utils.types import get_fp8_e4m3_dtype
 
 
 def _launch_bf16(
@@ -16,6 +17,7 @@ def _launch_bf16(
     lse,
     softmax_scale,
     *,
+    v_scale=None,
     seqlens_k=None,
     cu_seqlens=None,
     max_seqlen=None,
@@ -44,8 +46,15 @@ def _launch_bf16(
     output_dtype = torch.float32 if kv_splits > 1 else torch.bfloat16
     if out.dtype != output_dtype or not out.is_contiguous():
         raise ValueError("Expected contiguous BF16 output or FP32 split partials")
-    if any(t.dtype != torch.bfloat16 or not t.is_contiguous() for t in (q, k, v)):
-        raise ValueError("gfx1201 MHA v4 requires contiguous BF16 tensors")
+    fp8_v = v_scale is not None
+    if any(t.dtype != torch.bfloat16 or not t.is_contiguous() for t in (q, k)):
+        raise ValueError("gfx1201 MHA v4 requires contiguous BF16 Q and K")
+    if fp8_v and (d != 128 or thd):
+        raise ValueError("gfx1201 FP8 V requires BSHD with D=128")
+    if not v.is_contiguous() or v.dtype != (
+        get_fp8_e4m3_dtype() if fp8_v else torch.bfloat16
+    ):
+        raise ValueError("Expected contiguous V matching the selected format")
     if d not in (128, 256) or min(batch, m, n, hq, hk) <= 0:
         raise ValueError("gfx1201 MHA v4 requires nonempty tensors with D=128 or D=256")
     if d == 256 and lut is not None:
@@ -100,6 +109,7 @@ def _launch_bf16(
             q,
             k,
             v,
+            v_scale,
             out,
             lse,
             cu_seqlens if thd else seqlens_k,
@@ -119,6 +129,7 @@ def _launch_bf16(
             JENSEN=mean_k_var is not None,
             SOL=pooled is not None,
             D=d,
+            FP8_V=fp8_v,
             Q_TILE=q_tile,
             KV_TILE=kv_tile if lut is not None else config["BLOCK_N"],
             THD=thd,

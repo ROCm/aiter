@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from aiter.ops.mha_v4 import AttentionFormat, AttentionScaleMode, mha_v4, mha_v4_packed
+from aiter.ops.mha_v4_quant import quantize_fp8
 from aiter.ops.triton.utils._triton import arch_info
 
 pytestmark = pytest.mark.skipif(
@@ -143,6 +144,39 @@ def test_mha_v4_gfx1201_block_causal(block):
     torch.testing.assert_close(out.float(), expected, atol=0.02, rtol=0.01)
     torch.testing.assert_close(lse, scores.logsumexp(-1), atol=2e-4, rtol=2e-4)
     assert torch.count_nonzero(out[pos < 0]) == 0
+
+
+@pytest.mark.parametrize("splits", [1, 3])
+def test_mha_v4_gfx1201_fp8_v(splits):
+    torch.manual_seed(26)
+    q, k, v = make_inputs(4, 73, 257, 4, 2)
+    lengths = torch.tensor([257, 113, 1, 0], dtype=torch.int32, device=q.device)
+    formats = (*_FORMATS[:2], AttentionFormat.FP8_E4M3)
+    modes = (*_MODES[:2], AttentionScaleMode.F32_PER_TENSOR)
+    v8, descale = quantize_fp8(v)
+    kwargs = {"return_lse": True, "seqlens_k": lengths, "kv_splits": splits}
+    out, lse = mha_v4(q, k, v, *formats, **kwargs)
+
+    def packed(values, scale):
+        return mha_v4_packed(q, k, values, q, k, scale, *formats, *modes, **kwargs)
+
+    torch.testing.assert_close(packed(v8, descale), (out, lse), atol=0, rtol=0)
+    keys = k.float().repeat_interleave(2, 2)
+    scores = torch.einsum("bmhd,bnhd->bhmn", q.float(), keys) * 128**-0.5
+    cols = torch.arange(257, device=q.device, dtype=torch.int32)
+    scores.masked_fill_(cols >= lengths[:, None, None, None], -torch.inf)
+    weights = scores.softmax(-1).nan_to_num(0.0)
+    values = (v8.float() * descale).repeat_interleave(2, 2)
+    ref = torch.einsum("bhmn,bnhd->bmhd", weights, values)
+    torch.testing.assert_close(out.float(), ref, atol=0.01, rtol=0.01)
+    torch.testing.assert_close(lse, scores.logsumexp(-1), atol=2e-5, rtol=2e-5)
+    scaled, unchanged = packed(v8, descale * 2)
+    torch.testing.assert_close(scaled, out * 2, atol=0, rtol=0)
+    torch.testing.assert_close(unchanged, lse, atol=0, rtol=0)
+    with pytest.raises(ValueError, match="descale"):
+        packed(v8, descale.repeat(2))
+    with pytest.raises(ValueError, match="contiguous V"):
+        packed(v, descale)
 
 
 @pytest.mark.parametrize("dim", [128, 256])
