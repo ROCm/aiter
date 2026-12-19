@@ -11,6 +11,7 @@ the caller falls back to the Triton wrapper (Gluon on gfx950).
 
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 
 import torch
@@ -20,9 +21,10 @@ import torch
 from flydsl.utils.env import runtime as _flydsl_runtime
 
 from aiter import logger
-from aiter.ops.unified_attention import _pa_decode_env
+from aiter.ops.unified_attention import _device_of, _pa_decode_env
 
 from .kernels.flash_attn_func_fp8_gfx950 import (
+    _FP8_LONG_SEQ,
     _FP8_MAX_FLAT_ELEMS,
     _fp8_auto_block_m,
     _fp8_rescale_threshold,
@@ -33,6 +35,7 @@ from .kernels.flash_attn_func_fp8_gfx950 import (
 from .kernels.fmha_gfx950.flash_attn_fp8_gfx950 import (
     build_flash_attn_dualwave_swp_fp8_module,
 )
+from .kernels.fmha_gfx950.op_combine import dualwave_splitk_workspace_elems
 from .kernels.fmha_gfx950.pipeline import (
     BN64_BLOCK_M,
     bn64_num_workgroups,
@@ -42,6 +45,8 @@ from .kernels.fmha_gfx950.pipeline import (
 from .kernels.fmha_gfx950.pipeline import (
     KV_SUBPAGE_SIZES as _SUBPAGE_SIZES,
 )
+from .kernels.fmha_gfx950_d64 import fp8_extend_gfx950 as _fp8_extend_gfx950
+from .kernels.fmha_gfx950_d64.fp8_extend_gfx950 import P_MAX_LOG2
 
 __all__ = ["flydsl_unified_attention", "packed_bn64_workgroups"]
 
@@ -83,6 +88,36 @@ _AOT_NUM_KV_HEADS = 4
 # (Hkv, GQA group) of the causal K|V-packed sub-page keys AOT builds: vLLM
 # ROCM_AITER_FA's prefill for Qwen3-VL, Qwen3, Qwen3-Next and Qwen3.5 per GPU.
 _AOT_SUBPAGE_HEADS = ((8, 4), (4, 8), (4, 16), (1, 8))
+
+# Packed BN64 split-KV (bf16 output, query rows > 1). Splits are picked against one resident round of
+# workgroups (WGs per CU x CUs): each q-block's KV tiles are split evenly, and the split count minimises
+# rounds(s) / s + _SPLIT_COST * s, the second term standing for partial stores plus combine (measured 2-3% of the
+# kernel per extra split). Each split keeps at least _SPLIT_MIN_TILES 64-token tiles. A grid that already
+# fills a round keeps the single-pass body (prefill).
+_SPLIT_COST = 0.01
+_SPLIT_MIN_TILES = 32
+_SPLIT_MAX = 16
+# Split counts the router may pick. A few values keep the key space (and the AOT list) finite:
+# every count is its own compiled kernel.
+_SPLIT_CHOICES = (1, 2, 3, 4, 6, 8)
+
+
+def _packed_kv_splits(num_wgs: int, max_seqlen_k: int, slots: int) -> int:
+    if num_wgs >= slots:
+        return 1
+    tiles = -(-max_seqlen_k // _PAGE_SIZE)
+    cap = max(1, min(_SPLIT_MAX, tiles // _SPLIT_MIN_TILES))
+    return min(
+        [s for s in _SPLIT_CHOICES if s <= cap],
+        key=lambda s: -(-num_wgs * s // slots) / s + _SPLIT_COST * s,
+    )
+
+
+def _packed_q_block_wgs(num_kv_heads: int, group: int, total_q: int) -> int:
+    """Real q-blocks of a packed BN64 launch (the grid's spare slots, one per
+    sequence, exit at once). The AOT split jobs steer their shapes with it."""
+    return num_kv_heads * -(-total_q // (BN64_BLOCK_M // group))
+
 
 # Lanes per wave in packed BN64's cu_seqlens_q scan.
 _SCAN_LANES = 64
@@ -148,9 +183,10 @@ def _kernel(*key, **variant):
     return _get_kernel(*key, **variant)
 
 
-# Packed BN64 adds batch_chunks and interleaved to the key, so it is several times
-# the base config space; a thrash would retrace (~75 ms per flyc.compile).
-@lru_cache(maxsize=512)
+# Packed BN64 adds batch_chunks, interleaved and the split count to the key, so it is
+# several times the base config space (the AOT jobs alone are ~1000 keys); a thrash
+# would retrace (~75 ms per flyc.compile).
+@lru_cache(maxsize=2048)
 def _get_kernel(
     num_heads: int,
     num_kv_heads: int,
@@ -164,6 +200,7 @@ def _get_kernel(
     interleaved: bool = False,
     kv_strides: tuple | None = None,
     kv_page_size: int = _PAGE_SIZE,
+    num_kv_splits: int = 1,
 ):
     """Cache only build-time specializations, not runtime batch/sequence sizes.
 
@@ -196,7 +233,7 @@ def _get_kernel(
         rescale_threshold=rescale_threshold,
         block_m=block_m,
         batch_interleave_group=1,
-        num_kv_splits=1,
+        num_kv_splits=num_kv_splits,
         kv_strides=kv_strides,
         kv_page_size=kv_page_size,
         **variant,
@@ -570,6 +607,17 @@ def _packed_kv_strides(num_kv_heads, head_size, page_size):
     )
 
 
+def _aot_strided_enrolled(num_kv_heads, group, page_size, kv_strides, causal) -> bool:
+    """Whether AOT enrolls this strided or sub-page key: only vLLM's K|V-packed
+    strides, at _AOT_NUM_KV_HEADS for 64-token pages and at _AOT_SUBPAGE_HEADS
+    (causal) below."""
+    if kv_strides != _packed_kv_strides(num_kv_heads, _HEAD_DIM, page_size):
+        return False
+    if page_size == _PAGE_SIZE:
+        return group in _PACKED_BN64_GROUPS and num_kv_heads == _AOT_NUM_KV_HEADS
+    return causal and (num_kv_heads, group) in _AOT_SUBPAGE_HEADS
+
+
 def _aot_built(num_kv_heads, group, page_size, kv_strides, causal, decode) -> bool:
     """Whether AOT builds the key of a call that run-only must otherwise decline:
     decode reuses the packed prefill keys, built at _AOT_NUM_KV_HEADS, and only
@@ -580,11 +628,30 @@ def _aot_built(num_kv_heads, group, page_size, kv_strides, causal, decode) -> bo
         return False
     if kv_strides is None and page_size == _PAGE_SIZE:
         return True
-    if kv_strides != _packed_kv_strides(num_kv_heads, _HEAD_DIM, page_size):
+    return _aot_strided_enrolled(num_kv_heads, group, page_size, kv_strides, causal)
+
+
+def _split_aot_built(
+    num_kv_heads,
+    group,
+    page_size,
+    kv_strides,
+    causal,
+    splits,
+    rescale_threshold,
+) -> bool:
+    """Whether AOT builds the split-KV key of a packed BN64 bf16 call. Unlike the
+    single-pass key, the dense and shuffled 64-token layouts are enrolled at
+    _AOT_NUM_KV_HEADS only. At the short-KV threshold the split cap
+    (_SPLIT_MIN_TILES tiles per split) leaves only two splits, so no other count
+    has a key there."""
+    if splits not in _SPLIT_CHOICES[1:] or group not in _PACKED_BN64_GROUPS:
         return False
-    if page_size == _PAGE_SIZE:
-        return packed and num_kv_heads == _AOT_NUM_KV_HEADS
-    return causal and (num_kv_heads, group) in _AOT_SUBPAGE_HEADS
+    if rescale_threshold == _fp8_rescale_threshold(_FP8_LONG_SEQ) and splits != 2:
+        return False
+    if kv_strides is None and page_size == _PAGE_SIZE:
+        return num_kv_heads == _AOT_NUM_KV_HEADS
+    return _aot_strided_enrolled(num_kv_heads, group, page_size, kv_strides, causal)
 
 
 def _page_view(t, kv_strides):
@@ -657,12 +724,12 @@ def _as_1d_descale(d):
     ROCM_AITER_FA passes [num_seqs, num_kv_heads]) is narrowed to a [1] view of
     its one value. Passes None and other descales through untouched, so per-head
     ones stay declined."""
-    if d is not None and d.ndim == 0:
+    if d is None or (d.ndim == 1 and d.numel() == 1):
+        return d
+    if d.ndim == 0:
         return d.reshape(1)
-    if (
-        d is not None
-        and (d.ndim > 1 or d.numel() > 1)
-        and all(s == 0 or n == 1 for n, s in zip(d.shape, d.stride()))
+    if (d.ndim > 1 or d.numel() > 1) and all(
+        s == 0 or n == 1 for n, s in zip(d.shape, d.stride())
     ):
         return d.as_strided((1,), (1,))
     return d
@@ -775,6 +842,366 @@ def _supported(
     )
 
 
+_FP8_EXTEND_HEAD_SIZES = (64, 128)
+_FP8_EXTEND_GQA = (1, 2, 4, 8, 16, 32)
+_FP8_EXTEND_MAX_WINDOW = 2048
+
+
+def _fp8_extend_window(window_size):
+    """Sliding-window length for fp8_extend, or None when unsupported. (-1, -1)
+    is full attention (0); (w - 1, 0) is a window of w keys."""
+    if window_size == (-1, -1):
+        return 0
+    left, right = window_size
+    if right == 0 and 0 <= left < _FP8_EXTEND_MAX_WINDOW:
+        return left + 1
+    return None
+
+
+# The launcher keys AOT builds for fp8_extend (aiter/aot/flydsl/fp8_extend.py):
+# the Muse head_dim 64 / GQA 8 shapes, K|V-packed 16-token pages, exact softmax.
+_AOT_EXTEND_KV_HEADS = (4, 2)
+_AOT_EXTEND_WINDOWS = (0, 2048)
+_AOT_EXTEND_SOFTMAX_SCALE = 64**-0.5 * 5.4730064863875
+# logb = max(8, num_seqs.bit_length()) is compile-time: AOT builds only the
+# bucket of fewer than 256 sequences.
+_AOT_EXTEND_MAX_SEQS = 255
+
+
+def _fp8_extend_aot_built(q, k, softmax_scale, window_size, num_seqs) -> bool:
+    """Whether the launcher key of this call is one the AOT build compiles, so a
+    run-only process can serve it from the prebuilt cache. Mirrors the key fields
+    of ``fp8_extend_gfx950._launcher``; other calls decline rather than miss."""
+    window = _fp8_extend_window(window_size)
+    hk = k.shape[2]
+    return (
+        q.shape[-1] == 64
+        and window in _AOT_EXTEND_WINDOWS
+        and hk in _AOT_EXTEND_KV_HEADS
+        and q.shape[1] == 8 * hk
+        and num_seqs <= _AOT_EXTEND_MAX_SEQS
+        and k.shape[1] == 16
+        and tuple(k.stride()[:3]) == (hk * 16 * 128, 128, 16 * 128)
+        and float(softmax_scale) == _AOT_EXTEND_SOFTMAX_SCALE
+        and os.environ.get("AITER_FLYDSL_FP8_EXTEND_EXP_FREE", "0") != "1"
+    )
+
+
+def _fp8_extend_supported(
+    q,
+    k,
+    v,
+    out,
+    cu_seqlens_q,
+    max_seqlen_q,
+    seqused_k,
+    causal,
+    window_size,
+    block_table,
+    softcap,
+    q_descale,
+    k_descale,
+    v_descale,
+    num_kv_heads,
+    block_size,
+    num_seqs,
+    q_scales,
+    alibi_slopes,
+    output_scale,
+    qq_bias,
+    sinks,
+    shuffled_kv_cache,
+    skip_reduce,
+    softmax_scale,
+    max_seqlen_k=0,
+):
+    """(ok, reason) for the Muse fp8_extend kernel (head_dim 64/128, sliding window)."""
+    # The router's memoised runtime arch query; None index is the current device.
+    if _device_of(q)[0] != "gfx950":
+        return False, "not gfx950"
+    if not causal:
+        return False, "non-causal"
+    if shuffled_kv_cache or block_table is None or skip_reduce:
+        return False, "shuffled cache, no block table or skip_reduce"
+    if softmax_scale is None or not _is_valid_softmax_scale(softmax_scale):
+        return False, "invalid softmax_scale"
+    if q.dim() != 3 or k.dim() != 4 or v.dim() != 4 or num_kv_heads <= 0:
+        return False, "rank"
+    if not (
+        q.dtype == k.dtype == v.dtype == _FP8_DTYPE and out.dtype == torch.bfloat16
+    ):
+        return False, "dtype"
+    if (
+        cu_seqlens_q.dtype != torch.int32
+        or seqused_k.dtype != torch.int32
+        or block_table.dtype != torch.int32
+    ):
+        return False, "index dtype"
+    head_size = q.shape[-1]
+    if head_size not in _FP8_EXTEND_HEAD_SIZES or k.shape[3] != head_size:
+        return False, "head_dim"
+    if q.shape[1] % num_kv_heads or q.shape[1] // num_kv_heads not in _FP8_EXTEND_GQA:
+        return False, "gqa ratio"
+    if k.shape[2] != num_kv_heads or v.shape[2] != num_kv_heads:
+        return False, "kv heads"
+    if _fp8_extend_window(window_size) is None:
+        return False, "window"
+    # The kernel loads one page id per pair of 16-row blocks, so a page of an odd
+    # number (> 1) of blocks would read the wrong page or head.
+    if k.shape[1] != block_size or not (
+        block_size == 16 or (block_size > 0 and block_size % 32 == 0)
+    ):
+        return False, "page size"
+    if any(
+        t.device != q.device for t in (out, k, v, cu_seqlens_q, seqused_k, block_table)
+    ):
+        return False, "device"
+    # The kernel reads the table with an unchecked bound, so a short table must decline.
+    if block_table.dim() != 2 or block_table.shape[1] < -(
+        -int(max_seqlen_k) // block_size
+    ):
+        return False, "block table width"
+    if k.stride() != v.stride() or k.stride(-1) != 1 or block_table.stride(1) != 1:
+        return False, "kv strides"
+    if (
+        q.stride(2) != 1
+        or q.stride(1) != head_size
+        or out.stride(2) != 1
+        or out.stride(1) != head_size
+        or out.shape != q.shape
+    ):
+        return False, "q/out layout"
+    if not (softcap == 0 and alibi_slopes is None and qq_bias is None):
+        return False, "unsupported feature"
+    if q_scales is not None or output_scale is not None or sinks is not None:
+        return False, "unsupported feature"
+    if not _descales_ok(q_descale, k_descale, v_descale):
+        return False, "descales"
+    if not (cu_seqlens_q.is_contiguous() and seqused_k.is_contiguous()):
+        return False, "index layout"
+    if block_table.shape[0] < num_seqs or seqused_k.shape[0] != num_seqs:
+        return False, "num_seqs"
+    if cu_seqlens_q.shape[0] != num_seqs + 1:
+        return False, "cu_seqlens_q length"
+    # Pure decode stays with the decode kernels; only mixed batches reach here.
+    if max_seqlen_q == 1:
+        return False, "decode"
+    # Length-1 rows are correct (blk_rows clamp zero-fills, q-blocks past a row's
+    # end exit) and split over KV on long contexts, so they are served by default;
+    # AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS=0 declines them.
+    # The env is read per call (tests patch it), but only when the heuristic fails.
+    if (
+        not (num_seqs == 1 or q.shape[0] > (num_seqs - 1) * max_seqlen_q + 1)
+        and os.environ.get("AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS", "1") == "0"
+    ):
+        return False, "possible length-1 rows"
+    return True, ""
+
+
+# The gate reads tensor metadata only (shapes, strides, dtypes, devices; never a
+# value), so its (ok, reason) is a pure function of the key built in
+# _fp8_extend_gate. It runs on every call and small shapes are host-bound.
+_FP8_EXTEND_GATE_MEMO: dict = {}
+_FP8_EXTEND_GATE_MEMO_MAX = 1024
+
+
+def _fp8_extend_gate(
+    q,
+    k,
+    v,
+    out,
+    cu_seqlens_q,
+    max_seqlen_q,
+    seqused_k,
+    causal,
+    window_size,
+    block_table,
+    softcap,
+    q_descale,
+    k_descale,
+    v_descale,
+    num_kv_heads,
+    block_size,
+    num_seqs,
+    q_scales,
+    alibi_slopes,
+    output_scale,
+    qq_bias,
+    sinks,
+    shuffled_kv_cache,
+    skip_reduce,
+    softmax_scale,
+    max_seqlen_k=0,
+):
+    """``_fp8_extend_supported`` memoised on every input it reads. A call whose key
+    cannot be built (None table, non-int scalars, unhashable window) runs the gate
+    unmemoised, which is always correct."""
+    args = (
+        q,
+        k,
+        v,
+        out,
+        cu_seqlens_q,
+        max_seqlen_q,
+        seqused_k,
+        causal,
+        window_size,
+        block_table,
+        softcap,
+        q_descale,
+        k_descale,
+        v_descale,
+        num_kv_heads,
+        block_size,
+        num_seqs,
+        q_scales,
+        alibi_slopes,
+        output_scale,
+        qq_bias,
+        sinks,
+        shuffled_kv_cache,
+        skip_reduce,
+        softmax_scale,
+        max_seqlen_k,
+    )
+    # An int hashes by value; a tensor-like scalar would hash by identity and could
+    # serve a stale decision after it changes, so only exact ints are keyed.
+    if (
+        block_table is None
+        or type(max_seqlen_q) is not int
+        or type(max_seqlen_k) is not int
+        or type(num_seqs) is not int
+        or type(block_size) is not int
+        or type(num_kv_heads) is not int
+    ):
+        return _fp8_extend_supported(*args)
+    try:
+        key = (
+            # The router's memoised runtime arch (tests patch it), so a device that
+            # changes arch is not served another's decision.
+            _device_of(q)[0],
+            bool(causal),
+            bool(shuffled_kv_cache),
+            bool(skip_reduce),
+            # window as the gate consumes it (None when unsupported); max_seqlen_*,
+            # num_seqs, block_size, num_kv_heads by value.
+            _fp8_extend_window(window_size),
+            max_seqlen_q,
+            max_seqlen_k,
+            num_seqs,
+            block_size,
+            num_kv_heads,
+            # softmax_scale and the feature arguments enter the gate only as these
+            # predicates.
+            softmax_scale is not None and bool(_is_valid_softmax_scale(softmax_scale)),
+            bool(softcap == 0)
+            and alibi_slopes is None
+            and qq_bias is None
+            and q_scales is None
+            and output_scale is None
+            and sinks is None,
+            # The per-tensor descales: dtype float32 and one element each.
+            q_descale is not None
+            and q_descale.dtype == torch.float32
+            and q_descale.numel() == 1
+            and k_descale is not None
+            and k_descale.dtype == torch.float32
+            and k_descale.numel() == 1
+            and v_descale is not None
+            and v_descale.dtype == torch.float32
+            and v_descale.numel() == 1,
+            # The gate's length-1-row decline: the heuristic (q.shape and the ints
+            # above are keyed) and the env, read per call because the tests patch it
+            # and, as in the gate, only when the heuristic fails.
+            not (num_seqs == 1 or q.shape[0] > (num_seqs - 1) * max_seqlen_q + 1)
+            and os.environ.get("AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS", "1") == "0",
+            # Every tensor the gate inspects, by shape, strides (is_contiguous
+            # follows from both), dtype and device.
+            q.shape,
+            q.stride(),
+            q.dtype,
+            q.device,
+            k.shape,
+            k.stride(),
+            k.dtype,
+            k.device,
+            v.shape,
+            v.stride(),
+            v.dtype,
+            v.device,
+            out.shape,
+            out.stride(),
+            out.dtype,
+            out.device,
+            cu_seqlens_q.shape,
+            cu_seqlens_q.stride(),
+            cu_seqlens_q.dtype,
+            cu_seqlens_q.device,
+            seqused_k.shape,
+            seqused_k.stride(),
+            seqused_k.dtype,
+            seqused_k.device,
+            block_table.shape,
+            block_table.stride(),
+            block_table.dtype,
+            block_table.device,
+        )
+        hit = _FP8_EXTEND_GATE_MEMO.get(key)
+    except (TypeError, ValueError, AttributeError, RuntimeError):
+        return _fp8_extend_supported(*args)
+    if hit is None:
+        hit = _fp8_extend_supported(*args)
+        if len(_FP8_EXTEND_GATE_MEMO) >= _FP8_EXTEND_GATE_MEMO_MAX:
+            _FP8_EXTEND_GATE_MEMO.clear()
+        _FP8_EXTEND_GATE_MEMO[key] = hit
+    return hit
+
+
+def flydsl_fp8_extend(
+    q,
+    k,
+    v,
+    out,
+    cu_seqlens_q,
+    seqused_k,
+    softmax_scale,
+    window_size,
+    block_table,
+    q_descale,
+    k_descale,
+    v_descale,
+    num_seqs,
+    max_seqlen_k=0,
+):
+    """Run the FlyDSL fp8_extend kernel; returns ``out`` (written in place).
+
+    Calls the launcher directly rather than through a checking wrapper: the gate
+    already checked everything extend asserts (dtypes, strides, int32 metadata,
+    one-element f32 descales), and its casts are no-ops here, so they only cost
+    host time on a launch-bound path."""
+    _fp8_extend_gfx950.fp8_extend_attention(
+        q,
+        k,
+        v,
+        out,
+        cu_seqlens_q,
+        seqused_k,
+        block_table if block_table.shape[0] == num_seqs else block_table[:num_seqs],
+        q_descale,
+        k_descale,
+        v_descale,
+        float(softmax_scale),
+        window=_fp8_extend_window(window_size),
+        bias=P_MAX_LOG2,
+        # Opt-in exp-free softmax, for measurement; default keeps the exp path
+        # (arXiv:2611.09225). Read per call: the AOT replay and the tests switch it within one process.
+        exp_free=os.environ.get("AITER_FLYDSL_FP8_EXTEND_EXP_FREE", "0") == "1",
+        # Enables split-KV of length-1 rows.
+        max_seqlen_k=int(max_seqlen_k),
+    )
+    return out
+
+
 def _as_i8(t: torch.Tensor) -> torch.Tensor:
     """fp8 buffers are passed to flydsl as int8 views (the kernel builds i8-typed
     descriptors so DMA and register loads share one byte view)."""
@@ -825,14 +1252,17 @@ def flydsl_unified_attention(
     k_descale = _as_1d_descale(k_descale)
     v_descale = _as_1d_descale(v_descale)
 
+    # _supported requires head dim _HEAD_DIM (_geometry_ok), so a rank-3 q of any
+    # other head dim skips it and its stride analysis, straight to fp8_extend.
+    fp8_extend_only = q.dim() == 3 and q.shape[-1] != _HEAD_DIM
     kv_strides = (
         None
-        if shuffled_kv_cache
+        if shuffled_kv_cache or fp8_extend_only
         else _linear_kv_strides(k, v, num_kv_heads, q.shape[-1])
     )
     # vLLM may pad the table with extra rows; launchers take exactly num_seqs rows.
     # A short table is declined by _supported, so slice only after it passes.
-    if not _supported(
+    if fp8_extend_only or not _supported(
         q,
         k,
         v,
@@ -859,8 +1289,63 @@ def flydsl_unified_attention(
         softmax_scale,
         kv_strides,
     ):
-        return None
-    block_table = block_table[:num_seqs]
+        # Only D64 or windowed calls try fp8_extend; a D128 full-window decline
+        # stays a decline (Triton/Gluon serves it).
+        if q.dim() != 3 or (q.shape[-1] != 64 and window_size == (-1, -1)):
+            return None
+        ok, _ = _fp8_extend_gate(
+            q,
+            k,
+            v,
+            out,
+            cu_seqlens_q,
+            max_seqlen_q,
+            seqused_k,
+            causal,
+            window_size,
+            block_table,
+            softcap,
+            q_descale,
+            k_descale,
+            v_descale,
+            num_kv_heads,
+            block_size,
+            num_seqs,
+            q_scales,
+            alibi_slopes,
+            output_scale,
+            qq_bias,
+            sinks,
+            shuffled_kv_cache,
+            skip_reduce,
+            softmax_scale,
+            max_seqlen_k,
+        )
+        if not ok:
+            return None
+        # Run-only serves prebuilt artifacts only: decline a key AOT did not build.
+        if _flydsl_runtime.run_only and not _fp8_extend_aot_built(
+            q, k, softmax_scale, window_size, num_seqs
+        ):
+            return None
+        return flydsl_fp8_extend(
+            q,
+            k,
+            v,
+            out,
+            cu_seqlens_q,
+            seqused_k,
+            softmax_scale,
+            window_size,
+            block_table,
+            q_descale,
+            k_descale,
+            v_descale,
+            num_seqs,
+            max_seqlen_k,
+        )
+    if block_table.shape[0] != num_seqs:
+        block_table = block_table[:num_seqs]
     page_size = _PAGE_SIZE if shuffled_kv_cache else k.shape[1]
     num_query_heads = q.shape[1]
     group = num_query_heads // num_kv_heads
@@ -948,6 +1433,37 @@ def flydsl_unified_attention(
             "interleaved": bool(causal) and q.shape[0] == int(max_seqlen_q) * num_seqs,
         }
         bn64_args = {"total_q": int(q.shape[0])}
+        if out_dtype_str == "bf16" and max_seqlen_q > 1:
+            # Real q-blocks only: the grid's spare slots (one per sequence) exit at once.
+            num_wgs = _packed_q_block_wgs(num_kv_heads, group, int(q.shape[0]))
+            # Resident WGs per CU: 3 (waves_per_eu in the builder).
+            slots = 3 * target_num_prgms
+            splits = _packed_kv_splits(num_wgs, int(max_seqlen_k), slots)
+            # Run-only serves AOT keys only: a split count without one falls back
+            # to the single-pass key, which the gate above has already cleared.
+            if (
+                splits > 1
+                and run_only
+                and not _split_aot_built(
+                    num_kv_heads,
+                    group,
+                    page_size,
+                    kv_strides,
+                    bool(causal),
+                    splits,
+                    _fp8_rescale_threshold(max_seqlen_k),
+                )
+            ):
+                splits = 1
+            if splits > 1:
+                bn64_key["num_kv_splits"] = splits
+                bn64_args["workspace"] = torch.empty(
+                    dualwave_splitk_workspace_elems(
+                        num_seqs, num_query_heads, int(max_seqlen_q), splits, _HEAD_DIM
+                    ),
+                    dtype=torch.float32,
+                    device=q.device,
+                )
 
     with torch.cuda.device(q.device.index):
         kernel = _kernel(
