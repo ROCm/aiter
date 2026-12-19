@@ -2,7 +2,8 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """Sparse paged-prefill attention over two KV sources (prefix + extend) with
-per-head sink bias — gfx1250 (gluon) only.
+per-head sink bias — gfx1250 (gluon), and gfx942 for BF16 queries of 16
+heads by 512 (Triton).
 
 Exposes ``pa_prefill_sparse`` — grid ``(T, cdiv(H, BLOCK_H))``, one token
 and BLOCK_H heads per CTA. Same grid as the decode kernel. No split-K:
@@ -15,6 +16,8 @@ take a 1-D ``(kv_indices, kv_indptr)`` pair over one pool.
 
     gfx1250 -> gluon ``_pa_prefill_sparse``           (two sources, native)
     gfx950  -> gluon wrapper ``mla_gluon``            (single source)
+    gfx942  -> triton ``_sparse_attn_prefill_two_source_kernel``
+               (two sources; BF16, H=16, D=512)
     else    -> triton ``_sparse_attn_prefill_kernel`` (single source)
 """
 
@@ -28,6 +31,7 @@ from aiter.ops.triton._gluon_kernels.gfx1250.attention.pa_prefill_sparse import 
 )
 from aiter.ops.triton._triton_kernels.attention.sparse_attention_dsv4 import (
     _sparse_attn_prefill_kernel,
+    _sparse_attn_prefill_two_source_kernel,
 )
 from aiter.ops.triton.gluon.mla_gluon import (
     mla_gluon as gluon_mla_sparse_prefill,
@@ -79,8 +83,10 @@ def pa_prefill_sparse(
     """Sparse prefill attention over two KV sources with sink.
 
     Dispatches on arch: gfx1250 -> gluon (two sources), gfx950 -> `mla_gluon`,
-    otherwise the Triton kernel. Only gfx1250 reads a second KV source; the
-    other two serve the prefix source alone and reject a non-empty extend.
+    otherwise the Triton kernel. gfx1250 reads a second KV source, and so does
+    gfx942 for BF16 queries of 16 heads by 512 (DSv4.1-Flash at TP4); the
+    other branches serve the prefix source alone and reject a non-empty
+    extend.
 
     Meant for prefill-sized calls. The grid is one program per query token with
     no split over the KV slots, so a call with only a few query rows (a decode
@@ -101,10 +107,13 @@ def pa_prefill_sparse(
         kv_indptr_extend:  [T+1] int32 — true prefix sum. ``None`` for none.
         attn_sink:         [H] fp32 — per-head softmax-denom bias.
         softmax_scale:     float.
-        has_invalid:       gfx1250 only: whether index lists may hold ``-1``
-            sentinels (``None`` picks a heuristic). The Triton fallback always
-            skips ``-1`` and out-of-pool slots. gfx950 (``mla_gluon``) does not
-            check slot values: pass only valid slots there.
+        has_invalid:       gfx1250: whether index lists may hold ``-1``
+            sentinels (``None`` picks a heuristic). gfx942 two-source branch:
+            ``-1`` and out-of-pool slots are skipped unless this is ``False``,
+            which is only safe when every slot is in its pool. The Triton
+            fallback always skips ``-1`` and out-of-pool slots. gfx950
+            (``mla_gluon``) does not check slot values: pass only valid slots
+            there.
         out:               optional contiguous [T, H, D] buffer on q's device,
             same dtype as q; written in place and returned.
 
@@ -241,6 +250,67 @@ def pa_prefill_sparse(
         )
         return out
 
+    elif DEVICE_ARCH == "gfx942" and kv is not None:
+        # One program per query folds both slot lists through one online
+        # softmax in 16-slot tiles; the layout is fixed at 16 heads of 512.
+        T, H, D = q.shape
+        if (H, D) != (16, 512) or q.dtype != torch.bfloat16:
+            raise NotImplementedError(
+                "pa_prefill_sparse reads two KV sources on gfx942 for bf16 "
+                f"[T, 16, 512] queries only, got {q.dtype} {tuple(q.shape)}"
+            )
+        if kv_indices_extend is None or kv_indptr_extend is None:
+            raise ValueError("kv needs kv_indices_extend and kv_indptr_extend")
+        if not q.is_contiguous():
+            raise ValueError(f"q must be contiguous, got strides {q.stride()}")
+        for name, pool in (("unified_kv", unified_kv), ("kv", kv)):
+            if pool.dtype != q.dtype or pool.ndim != 2 or pool.shape[1] != D:
+                raise ValueError(
+                    f"{name} must be [rows, {D}] {q.dtype}, "
+                    f"got {pool.dtype} {tuple(pool.shape)}"
+                )
+            if pool.stride(1) != 1:
+                raise ValueError(f"{name} needs a unit feature stride")
+        for name, index in (
+            ("kv_indices_prefix", kv_indices_prefix),
+            ("kv_indptr_prefix", kv_indptr_prefix),
+            ("kv_indices_extend", kv_indices_extend),
+            ("kv_indptr_extend", kv_indptr_extend),
+        ):
+            if index.dtype != torch.int32 or index.ndim != 1:
+                raise ValueError(f"{name} must be a 1-D int32 tensor")
+            if not index.is_contiguous():
+                raise ValueError(f"{name} must be contiguous")
+        if kv_indptr_prefix.numel() != T + 1 or kv_indptr_extend.numel() != T + 1:
+            raise ValueError("kv_indptr_prefix and kv_indptr_extend need T + 1 entries")
+        if attn_sink is None:
+            # A -inf sink adds exp2(-inf) = 0 to every denominator.
+            attn_sink = torch.full((H,), float("-inf"), device=q.device)
+        elif attn_sink.shape != (H,):
+            raise ValueError(f"attn_sink must be [{H}], got {tuple(attn_sink.shape)}")
+        if T:
+            _sparse_attn_prefill_two_source_kernel[(T,)](
+                q,
+                unified_kv,
+                kv_indices_prefix,
+                kv_indptr_prefix,
+                kv,
+                kv_indices_extend,
+                kv_indptr_extend,
+                attn_sink.contiguous(),
+                out,
+                unified_kv.shape[0],
+                kv.shape[0],
+                PREFIX_STRIDE=unified_kv.stride(0),
+                EXTEND_STRIDE=kv.stride(0),
+                QK_SCALE=float(softmax_scale) * 1.4426950408889634,
+                HAS_INVALID=has_invalid is not False,
+                num_warps=2,
+                num_stages=1,
+                waves_per_eu=2,
+            )
+        return out
+
     else:
         # Portable Triton fallback.
         # Same up-front checks as gfx1250: an fp8 KV pool would otherwise fail
@@ -353,8 +423,9 @@ def _prep_single_source(
         raise NotImplementedError(
             f"pa_prefill_sparse got an extend KV source ({', '.join(provided)}), "
             f"but {DEVICE_ARCH} is served by a single-source kernel that reads "
-            f"only unified_kv. Two KV sources are supported on gfx1250 only; "
-            f"merge them into unified_kv, or pass None for the extend trio."
+            f"only unified_kv. Two KV sources are supported on gfx1250, and on "
+            f"gfx942 for bf16 [T, 16, 512] queries; merge them into "
+            f"unified_kv, or pass None for the extend trio."
         )
 
     return (
