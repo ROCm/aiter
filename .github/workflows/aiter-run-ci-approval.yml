@@ -75,6 +75,84 @@ jobs:
               }
             }
 
+            function eventSortKey(event) {
+              return [
+                event.created_at || '',
+                Number(event.id || 0),
+              ];
+            }
+
+            async function latestActiveRunCiLabelEvent() {
+              const events = await github.paginate(github.rest.issues.listEventsForTimeline, {
+                owner,
+                repo,
+                issue_number: pr.number,
+                per_page: 100,
+              });
+              let activeEvent = null;
+              for (const event of events.sort((left, right) => {
+                const [leftCreated, leftId] = eventSortKey(left);
+                const [rightCreated, rightId] = eventSortKey(right);
+                if (leftCreated < rightCreated) {
+                  return -1;
+                }
+                if (leftCreated > rightCreated) {
+                  return 1;
+                }
+                return leftId - rightId;
+              })) {
+                if (!['labeled', 'unlabeled'].includes(event.event)) {
+                  continue;
+                }
+                if ((event.label || {}).name !== RUN_CI_LABEL) {
+                  continue;
+                }
+                activeEvent = event.event === 'labeled' ? event : null;
+              }
+              return activeEvent;
+            }
+
+            async function isTrustedUpdateBranchMerge() {
+              const beforeSha = context.payload.before || '';
+              const baseSha = (pr.base || {}).sha || (live.base || {}).sha || '';
+              const baseRef = (pr.base || {}).ref || (live.base || {}).ref || 'main';
+              if (!beforeSha || !baseSha) {
+                core.info(`Missing before/base SHA for synchronize event: before=${beforeSha || '<empty>'} base=${baseSha || '<empty>'}.`);
+                return false;
+              }
+
+              const { data: headCommit } = await github.rest.repos.getCommit({
+                owner,
+                repo,
+                ref: live.head.sha,
+              });
+              const parents = (headCommit.parents || []).map(parent => parent.sha);
+              const message = ((headCommit.commit || {}).message || '').split('\n')[0];
+              const committer = (headCommit.commit || {}).committer || {};
+              const verification = (headCommit.commit || {}).verification || {};
+              const githubWebMerge = committer.name === 'GitHub' && committer.email === 'noreply@github.com';
+              const githubVerified = verification.verified === true;
+              const updateBranchParents = parents.length === 2 && parents.includes(beforeSha) && parents.includes(baseSha);
+              const updateBranchMessage = message.startsWith(`Merge branch '${baseRef}' into `);
+
+              core.info([
+                `synchronize update-branch check: parents=${parents.join(',') || '<none>'}`,
+                `before=${beforeSha}`,
+                `base=${baseSha}`,
+                `githubWebMerge=${githubWebMerge}`,
+                `githubVerified=${githubVerified}`,
+                `verificationReason=${verification.reason || '<empty>'}`,
+                `updateBranchParents=${updateBranchParents}`,
+                `updateBranchMessage=${updateBranchMessage}`,
+              ].join(' '));
+
+              if (!updateBranchMessage) {
+                core.info(`Update-branch merge message did not match the expected GitHub format: ${message || '<empty>'}.`);
+              }
+
+              return githubWebMerge && githubVerified && updateBranchParents;
+            }
+
             function runCiDenialComment(reason) {
               let reasonText = reason;
               if (reason.includes('cannot self-approve')) {
@@ -82,7 +160,7 @@ jobs:
               } else if (reason.includes('is not a write-access user')) {
                 reasonText = `Only users with write, maintain, or admin repository permission can approve \`${RUN_CI_LABEL}\`.`;
               } else if (reason.startsWith('New commit pushed')) {
-                reasonText = `A new commit was pushed, so any previous \`${RUN_CI_LABEL}\` approval no longer applies to the current SHA.`;
+                reasonText = `A new commit was pushed, but the active \`${RUN_CI_LABEL}\` label no longer has a valid non-author write-access approver.`;
               }
 
               return [
@@ -136,22 +214,34 @@ jobs:
             let denial = '';
 
             if (action === 'synchronize') {
-              await removeRunCi(`New commit pushed; ${RUN_CI_LABEL} requires fresh approval from a non-author write-access user`);
-              return;
-            } else {
-              const actorHasWriteAccess = await hasWriteAccess(approver);
-              const isSelfApproval = approver === live.user.login;
-              authorized = actorHasWriteAccess && !isSelfApproval;
-              description = `run-ci approved by write user @${approver}`;
-              if (!actorHasWriteAccess) {
-                denial = `@${approver} is not a write-access user`;
-              } else if (isSelfApproval) {
-                denial = `@${approver} cannot self-approve ${RUN_CI_LABEL}`;
+              if (!(await isTrustedUpdateBranchMerge())) {
+                await removeRunCi(`New commit pushed; ${RUN_CI_LABEL} requires fresh approval from a non-author write-access user`);
+                return;
               }
+              const labelEvent = await latestActiveRunCiLabelEvent();
+              approver = ((labelEvent || {}).actor || {}).login || '';
+              if (!approver) {
+                core.info(`No active ${RUN_CI_LABEL} label event found; skipping approval refresh.`);
+                return;
+              }
+              description = `run-ci approval refreshed from @${approver}`;
+            }
+
+            const actorHasWriteAccess = await hasWriteAccess(approver);
+            const isSelfApproval = approver === live.user.login;
+            authorized = actorHasWriteAccess && !isSelfApproval;
+            if (action !== 'synchronize') {
+              description = `run-ci approved by write user @${approver}`;
+            }
+            if (!actorHasWriteAccess) {
+              denial = `@${approver} is not a write-access user`;
+            } else if (isSelfApproval) {
+              denial = `@${approver} cannot self-approve ${RUN_CI_LABEL}`;
             }
 
             if (!authorized) {
-              await removeRunCi(denial);
+              const prefix = action === 'synchronize' ? 'New commit pushed; ' : '';
+              await removeRunCi(`${prefix}${denial}`);
               return;
             }
 
