@@ -33,11 +33,10 @@ from aiter.moev2.migration import mega_moe_gfx1250 as path
 from aiter.moev2.problem import ParallelSpec
 from aiter.moev2.segments.comm_gfx1250 import CommDispatchGfx1250, compact_geometry
 from aiter.moev2.segments.grouped_gfx1250 import GROUPED_P2P
-from aiter.ops.flydsl import grouped_moe_gfx1250 as grouped
-from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import mega_moe as mm
-from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import s1f_ctl
-from aiter.ops.flydsl.kernels.mega_moe_gfx1250.recipe import ExpertComputeConfig
-from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.base import (
+from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250 import mega_moe as mm
+from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250 import s1f_ctl
+from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250.recipe import ExpertComputeConfig
+from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250.stages.base import (
     BatchLayout,
     ExpertGrouping,
     Routing,
@@ -45,10 +44,11 @@ from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.base import (
     _ComputeTarget,
     _DispatchBatch,
 )
-from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.dispatch_compact import (
+from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250.stages.dispatch_compact import (
     _CompactDispatch,
 )
-from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
+from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250.types import Stage2ScatterContext
+from aiter.ops.flydsl.moe import grouped_moe_gfx1250 as grouped
 
 _ENV = (
     "AITER_USE_GROUPED_GEMM",

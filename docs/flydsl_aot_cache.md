@@ -433,7 +433,7 @@ AOT_CACHES = {
         ],
     },
     "moe_gfx942_gemm": {
-        "sources": ["kernels/moe_gemm_2stage/gfx9_fp8"],
+        "sources": ["kernels/moe/moe_gemm_2stage/gfx9_fp8"],
         "env": ["AITER_FLYDSL_MOE_BF16_RTA_SIMPLIFIED", ...],
     },
 }
@@ -801,7 +801,7 @@ launches through this cache:
 | `mxfp4_moe_gemm1` | a4w4 stage 1 | `aot_factory` |
 | `mxmoe_gemm2` | MX stage 2 (`mxmoe_dispatcher.get_g2`) | `bind_aot` under `get_g2`'s own key |
 | `moe_reduction` | stage-2 reduce | `aot_factory` |
-| `moe_silu_and_mul_fq`, `moe_swiglu_and_mul` | the fused gate activation (+ quant + scale sort) of split-K stage 1 and of the CK-Tile stage 1 of an interleaved a8w4 call | `aot_factory` on the builders (`kernels/silu_and_mul_fq.py`, `kernels/swiglu_and_mul.py`); `moe_kernels._get_compiled_silu_fused` / `_get_compiled_swiglu` return `builder.lazy(...)` |
+| `moe_silu_and_mul_fq`, `moe_swiglu_and_mul` | the fused gate activation (+ quant + scale sort) of split-K stage 1 and of the CK-Tile stage 1 of an interleaved a8w4 call | `aot_factory` on the builders (`kernels/moe/silu_and_mul_fq.py`, `kernels/moe/swiglu_and_mul.py`); `moe_kernels._get_compiled_silu_fused` / `_get_compiled_swiglu` return `builder.lazy(...)` |
 
 Their call sites are unchanged, except the HGEMM, which launched through its
 own `flyc.compile` cache (`run_cached`, removed) and now calls
@@ -1058,9 +1058,9 @@ FlyDSL kernels those rows reach launch through these caches:
 | `grouped_gemm_a8w4_tdm_gfx1250` | `launch_gemm_a8w4_tdm`, the grouped GEMM (`grouped_gemm_mxfp4`) | `bind_aot` in the kernel file under key `()`; the launch already passes every constexpr in `specialization_key` |
 | `moe_fused_quant_preshuffle_route_ksplit` | `build_moe_fused_quant_preshuffle_route_ksplit_module`, the route-indexed quant and scale preshuffle | `aot_factory` on the builder |
 | `moe_gather_reduce` | `build_moe_gather_reduce_module` | `aot_factory` on the builder |
-| `moe_token_multidest_quant`, `moe_token_multidest_compact_quant` | the multi-destination quant builders of `kernels/moe_fused_route_quant_scatter.py` | `aot_factory` on the builder |
-| `moe_topids_to_rows`, `_lds` | the routing builders of `kernels/moe_route_maps.py` | `aot_factory` on the builder |
-| `moe_contiguous_psum_remap`, `moe_route_psum_fused` | `kernels/moe_contiguous_psum.py` | `aot_factory` on the builder |
+| `moe_token_multidest_quant`, `moe_token_multidest_compact_quant` | the multi-destination quant builders of `kernels/moe/routing/moe_fused_route_quant_scatter.py` | `aot_factory` on the builder |
+| `moe_topids_to_rows`, `_lds` | the routing builders of `kernels/moe/routing/moe_route_maps.py` | `aot_factory` on the builder |
+| `moe_contiguous_psum_remap`, `moe_route_psum_fused` | `kernels/moe/routing/moe_contiguous_psum.py` | `aot_factory` on the builder |
 | `moe_scatter_copy_preshuffle_scale`, `moe_apre_quant`, `moe_apre_scatter` | the scale-scatter and pre-shuffled quant builders | `aot_factory` on the builder |
 
 The other helper builders stay on the JIT path: no replay reaches them. They
@@ -1148,7 +1148,7 @@ the outputs of the build, the hit, `verify` and mode `0` are bitwise equal.
 The `flydsl_gfx942_fp8_blockscale` backend
 (`fused_moe_fp8_blockscale_gfx942.py`) launches four kernels, each through a
 cache of its own. The caches are created in the kernel files
-(`kernels/moe_a8w8_blockscale_gfx942/`), on the factories the launches already
+(`kernels/moe/moe_a8w8_blockscale_gfx942/`), on the factories the launches already
 called, and the launches pass `.lazy(...)`:
 
 | Cache | Factory | Key |

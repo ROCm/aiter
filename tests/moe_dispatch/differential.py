@@ -789,7 +789,7 @@ def _sorted_scale_defined(rows, groups, padded_groups, native=False):
     e8m0 scale (`mx_scale_shuffle_idx` in csrc/include/mx_quant_utils.h): the sorted
     positions `rows` (routed rows, not block padding, in the order given), the `groups`
     columns (not the pad to 8). `native`: the FlyDSL a4w4 stage 1 `native_scale_layout`
-    (`store_scales` in aiter/ops/flydsl/kernels/mxfp4_gemm1.py), one chunk per 16 rows
+    (`store_scales` in aiter/ops/flydsl/kernels/moe/mxfp4_gemm1.py), one chunk per 16 rows
     instead of 32, each scale written to both bytes of its 16-bit half."""
     import torch
 
@@ -877,7 +877,7 @@ def _same_flydsl_limit(launch, where, x, y, call):
     from aiter.fused_moe_registry import FusedMoeRequest
     from aiter.moev2.segments.flydsl import _flydsl_stage1_wrapper
     from aiter.moev2.segments.mxmoe import _mxfp4_a4w4_stage1_fw
-    from aiter.ops.flydsl.moe_kernels import runtime_swiglu_limit
+    from aiter.ops.flydsl.moe.moe_kernels import runtime_swiglu_limit
     from aiter.ops.moe_limits import activation_clamp
 
     if where == "0.swiglu_limit" and isinstance(launch.args[0], FusedMoeRequest):
@@ -1279,7 +1279,7 @@ def _own_stage1_buffer(launch) -> bool:
     sorted intermediate it allocates and returns, and leaves its `out` argument
     unwritten."""
     from aiter.moev2.segments.flydsl import _flydsl_stage1_wrapper
-    from aiter.ops.flydsl.moe_kernels import get_flydsl_kernel_params
+    from aiter.ops.flydsl.moe.moe_kernels import get_flydsl_kernel_params
 
     if launch.func is not _flydsl_stage1_wrapper:
         return False

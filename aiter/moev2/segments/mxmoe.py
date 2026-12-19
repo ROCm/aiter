@@ -18,8 +18,8 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.ops.flydsl.moe_common import GateMode, _mxfp4_intermediate_enabled
-from aiter.ops.flydsl.mxfp4_kname import (
+from aiter.ops.flydsl.moe.moe_common import GateMode, _mxfp4_intermediate_enabled
+from aiter.ops.flydsl.moe.mxfp4_kname import (
     _is_mxfp4_kname,
     _parse_mxfp4_g1_kname,
     _parse_mxfp4_g2_kname,
@@ -310,7 +310,7 @@ def _mxfp4_a4w4_stage1(
         dtype=inter_scale_dtype,
     )
 
-    from aiter.ops.flydsl.mxfp4_gemm1_kernels import flydsl_mxfp4_gemm1
+    from aiter.ops.flydsl.moe.mxfp4_gemm1_kernels import flydsl_mxfp4_gemm1
 
     _p1 = _parse_mxfp4_g1_kname(kernelName1)
     _xcd1 = _p1.get("xcd_swizzle", 0)
@@ -403,7 +403,7 @@ def _mxfp4_a4w4_stage2(
             flat_out_scale = torch.empty(
                 (max_sorted, D_HIDDEN // 32), dtype=torch.uint8, device=device
             )
-            from aiter.ops.flydsl.mxfp4_gemm2_kernels import flydsl_mxfp4_gemm2
+            from aiter.ops.flydsl.moe.mxfp4_gemm2_kernels import flydsl_mxfp4_gemm2
 
             flydsl_mxfp4_gemm2(
                 inter_sorted_quant=inter_sorted_quant,
@@ -453,7 +453,7 @@ def _mxfp4_a4w4_stage2(
         # Non-atomic bf16: per-sorted-row staging; scatter_reduce afterwards.
         out_buf = torch.empty((max_sorted, D_HIDDEN), dtype=dtypes.bf16, device=device)
 
-    from aiter.ops.flydsl.mxfp4_gemm2_kernels import flydsl_mxfp4_gemm2
+    from aiter.ops.flydsl.moe.mxfp4_gemm2_kernels import flydsl_mxfp4_gemm2
 
     flydsl_mxfp4_gemm2(
         inter_sorted_quant=inter_sorted_quant,

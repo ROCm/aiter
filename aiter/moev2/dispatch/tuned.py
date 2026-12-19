@@ -26,7 +26,7 @@ import functools
 
 from aiter import logger
 from aiter.jit.utils.chip_info import gfx_from_cu_num
-from aiter.ops.flydsl.mxfp4_kname import _is_mxfp4_kname
+from aiter.ops.flydsl.moe.mxfp4_kname import _is_mxfp4_kname
 
 _CACHES: list = []
 

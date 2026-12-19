@@ -12,12 +12,19 @@ from aiter.aot.flydsl.source_snapshot import install as _record_sources
 
 _record_sources()
 
+# The old import paths of the modules that moved into the moe/ packages: first
+# on sys.meta_path, before any of them is imported (_backward_compat.py).
+from ._backward_compat import install as _install_backward_compat
+from ._backward_compat import moved_attribute as _moved_attribute
+
+_install_backward_compat()
+
 import flydsl as _flydsl
 from packaging.version import Version
 
 from aiter.fused_moe_registry import register_fused_moe_impl
 
-from .moe_common import GateMode
+from .moe.moe_common import GateMode
 
 # 0.5.0 keys the JIT cache on the traced IR; aiter no longer adds its own key
 # material to separate configs, so an older FlyDSL would share their binaries.
@@ -107,17 +114,17 @@ _LAZY_IMPORTS = {
     "flydsl_mhc_seam": (".mhc_seam_kernels", "flydsl_mhc_seam"),
     "flydsl_mhc_seam_pack_fn": (".mhc_seam_kernels", "flydsl_mhc_seam_pack_fn"),
     "flydsl_mla_reduce_v1": (".mla_reduce_kernels", "flydsl_mla_reduce_v1"),
-    "flydsl_moe_stage1": (".moe_kernels", "flydsl_moe_stage1"),
-    "flydsl_moe_stage2": (".moe_kernels", "flydsl_moe_stage2"),
-    "Mxfp6MoeConfig": (".mxfp6_moe.policy", "Mxfp6MoeConfig"),
-    "Mxfp6MoeWeights": (".mxfp6_moe.op", "Mxfp6MoeWeights"),
-    "Mxfp6StageConfig": (".mxfp6_moe.policy", "Mxfp6StageConfig"),
-    "flydsl_mxfp6_moe": (".mxfp6_moe.op", "flydsl_mxfp6_moe"),
+    "flydsl_moe_stage1": (".moe.moe_kernels", "flydsl_moe_stage1"),
+    "flydsl_moe_stage2": (".moe.moe_kernels", "flydsl_moe_stage2"),
+    "Mxfp6MoeConfig": (".moe.mxfp6_moe.policy", "Mxfp6MoeConfig"),
+    "Mxfp6MoeWeights": (".moe.mxfp6_moe.op", "Mxfp6MoeWeights"),
+    "Mxfp6StageConfig": (".moe.mxfp6_moe.policy", "Mxfp6StageConfig"),
+    "flydsl_mxfp6_moe": (".moe.mxfp6_moe.op", "flydsl_mxfp6_moe"),
     "prepare_mxfp6_moe_packed_weights": (
-        ".mxfp6_moe.op",
+        ".moe.mxfp6_moe.op",
         "prepare_mxfp6_moe_packed_weights",
     ),
-    "prepare_mxfp6_moe_weights": (".mxfp6_moe.op", "prepare_mxfp6_moe_weights"),
+    "prepare_mxfp6_moe_weights": (".moe.mxfp6_moe.op", "prepare_mxfp6_moe_weights"),
     "flydsl_pa_mqa_logits_fp4": (
         ".kernels.mqa_logits.pa_mqa_logits_fp4",
         "flydsl_pa_mqa_logits_fp4",
@@ -250,43 +257,43 @@ _LAZY_IMPORTS = {
     # The MXFP4 MoE prefill chain with everything a caller plans it with: its
     # activation quant, block_m choice and token bounds.
     "minimax_m3_moe_prefill_flydsl": (
-        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        ".kernels.moe.minimax_m3_moe_prefill.moe_mxfp4.prefill",
         "a4w4_prefill_moe",
     ),
     "minimax_m3_moe_prefill_flydsl_supported": (
-        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        ".kernels.moe.minimax_m3_moe_prefill.moe_mxfp4.prefill",
         "supports_shapes",
     ),
     "minimax_m3_moe_prefill_flydsl_supported_arch": (
-        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        ".kernels.moe.minimax_m3_moe_prefill.moe_mxfp4.prefill",
         "supports_arch",
     ),
     "minimax_m3_moe_prefill_max_tokens": (
-        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        ".kernels.moe.minimax_m3_moe_prefill.moe_mxfp4.prefill",
         "max_prefill_tokens",
     ),
     "MINIMAX_M3_MOE_PREFILL_SWIGLU_LIMIT": (
-        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        ".kernels.moe.minimax_m3_moe_prefill.moe_mxfp4.prefill",
         "SWIGLU_LIMIT",
     ),
     "minimax_m3_moe_prefill_mxfp4_quant": (
-        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        ".kernels.moe.minimax_m3_moe_prefill.moe_mxfp4.prefill",
         "mxfp4_quant",
     ),
     "minimax_m3_moe_prefill_block_m": (
-        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        ".kernels.moe.minimax_m3_moe_prefill.moe_mxfp4.prefill",
         "block_m_for",
     ),
     "MINIMAX_M3_MOE_PREFILL_MIN_TOKENS": (
-        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        ".kernels.moe.minimax_m3_moe_prefill.moe_mxfp4.prefill",
         "MIN_PREFILL_TOKENS",
     ),
     "MINIMAX_M3_MOE_PREFILL_MAX_TOKENS": (
-        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        ".kernels.moe.minimax_m3_moe_prefill.moe_mxfp4.prefill",
         "MAX_PREFILL_TOKENS",
     ),
     "MINIMAX_M3_MOE_PREFILL_BM256_FROM_TOKENS": (
-        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        ".kernels.moe.minimax_m3_moe_prefill.moe_mxfp4.prefill",
         "BM256_FROM_TOKENS",
     ),
     "sparse_pa_nvfp4_decode": (
@@ -402,11 +409,11 @@ __all__ = [
 
 register_fused_moe_impl(
     "flydsl_gfx942",
-    "aiter.ops.flydsl.fused_moe_gfx942:run_flydsl_moe_gfx942_impl",
+    "aiter.ops.flydsl.moe.fused_moe_gfx942:run_flydsl_moe_gfx942_impl",
 )
 register_fused_moe_impl(
     "flydsl_gfx942_fp8_blockscale",
-    "aiter.ops.flydsl.fused_moe_fp8_blockscale_gfx942:run_flydsl_moe_fp8_blockscale_gfx942_impl",
+    "aiter.ops.flydsl.moe.fused_moe_fp8_blockscale_gfx942:run_flydsl_moe_fp8_blockscale_gfx942_impl",
 )
 
 
@@ -414,6 +421,9 @@ def __getattr__(name: str):
     try:
         module_name, attr_name = _LAZY_IMPORTS[name]
     except KeyError as exc:
+        module = _moved_attribute(__name__, name)
+        if module is not None:
+            return module
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
     value = getattr(import_module(module_name, __name__), attr_name)
     globals()[name] = value

@@ -27,7 +27,7 @@ import torch
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fhmoe_contract import FHMOE_BUFFER_MAX_BYTES
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe.moe_common import GateMode
 
 from .. import paths
 from ..dispatch import overrides, tuned, tuned_table

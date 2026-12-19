@@ -23,7 +23,7 @@ import torch
 from aiter import ActivationType, QuantType, dtypes
 from aiter.aot.flydsl.call_warm_up import MOE_REPLAY, replayed_entry
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe.moe_common import GateMode
 from aiter.presorted_moe import drop_presort_after
 
 from . import paths
@@ -32,7 +32,7 @@ from .problem import MoeProblem, SharedExpertSpec, scale_spec
 from .shapes import get_padded_M
 
 if TYPE_CHECKING:
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
+    from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250.types import Stage2ScatterContext
 
     from .execute.executor import Call
 

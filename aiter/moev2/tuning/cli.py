@@ -278,7 +278,7 @@ def read_seeds(files, problem, arch, cu_num) -> list:
     """The `comm_search.Seed`s of `problem` (a `CommProblem`): the comm_fused winners
     in the rows of `files` of its key at any token count, of its TP size, comm mode and
     shared add, any GPU model, in file order."""
-    from aiter.ops.flydsl.comm_fused_moe_host import _comm_configs
+    from aiter.ops.flydsl.moe.comm_fused_moe_host import _comm_configs
 
     seeds = {}
     for name in files:
@@ -313,7 +313,7 @@ def read_comm_keys(files, arch, cu_num, tp, gpu_model, comms=None, add_shared=No
     (`comms`, for every row; else those of its `comm_fused_configs` entries for `tp`),
     with the shared add of `add_shared`, else of its entry for `tp` (else added), in order,
     without repeats."""
-    from aiter.ops.flydsl.comm_fused_moe_host import _comm_configs
+    from aiter.ops.flydsl.moe.comm_fused_moe_host import _comm_configs
 
     seen, keys = set(), []
     for name in files:
@@ -505,7 +505,7 @@ def _summary(outcomes) -> str:
 
 
 def _main_comm(args, arch, cu_num, filters, devices, log):
-    from aiter.ops.flydsl.comm_fused_moe_host import get_gpu_model
+    from aiter.ops.flydsl.moe.comm_fused_moe_host import get_gpu_model
 
     if len(devices) < args.tp:
         raise SystemExit(f"--tp {args.tp} needs {args.tp} devices, have {devices}")

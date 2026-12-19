@@ -6,8 +6,8 @@ import torch
 
 from aiter import ActivationType, QuantType, dtypes, get_hip_quant
 from aiter.jit.utils.chip_info import get_gfx
-from aiter.ops.flydsl import grouped_moe_gfx1250 as grouped
-from aiter.ops.flydsl import moe_kernels
+from aiter.ops.flydsl.moe import grouped_moe_gfx1250 as grouped
+from aiter.ops.flydsl.moe import moe_kernels
 
 
 @pytest.mark.skipif(

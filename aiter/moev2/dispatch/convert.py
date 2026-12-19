@@ -32,7 +32,7 @@ import tempfile
 import torch
 
 from aiter import ActivationType, QuantType, dtypes
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe.moe_common import GateMode
 from aiter.utility.tune_result import row_tag
 
 from .. import api, paths
@@ -197,7 +197,7 @@ def v2_kernel1(kernel_name1, kernel_name2) -> str:
     `_fp8` twin, the GEMM2's input dtype (`FlydslGemm1Layout.build`), so it is held
     as the twin when the registry has one with the same params; any other name as
     is."""
-    from aiter.ops.flydsl.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
+    from aiter.ops.flydsl.moe.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
 
     from ..segments.flydsl import _get_flydsl_moe_kernels
 

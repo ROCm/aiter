@@ -36,9 +36,9 @@ from aiter.fused_moe import (
     torch_moe_stage2,
 )
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import flydsl_a8w4_gemm1_gfx942
-from aiter.ops.flydsl.moe_common import GateMode
-from aiter.ops.flydsl.moe_kernels import (
+from aiter.ops.flydsl.kernels.moe.moe_2stage_a16wmix import flydsl_a8w4_gemm1_gfx942
+from aiter.ops.flydsl.moe.moe_common import GateMode
+from aiter.ops.flydsl.moe.moe_kernels import (
     A8W4_GFX942_QI_MAX_TOKEN,
     a8w4_gfx942_supported,
     get_flydsl_kernel_params,
@@ -489,7 +489,7 @@ def test_stage1_dispatch_by_name():
     registered fp8 x fp4 stage-1 name (the gfx950 family is registered on every arch)
     must raise on gfx942 instead of running this kernel on inputs meant for another."""
     from aiter.fused_moe import _flydsl_stage1_wrapper
-    from aiter.ops.flydsl.moe_kernels import _KERNEL_PARAMS
+    from aiter.ops.flydsl.moe.moe_kernels import _KERNEL_PARAMS
 
     name = next(
         k

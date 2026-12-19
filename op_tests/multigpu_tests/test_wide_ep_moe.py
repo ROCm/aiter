@@ -200,7 +200,7 @@ from aiter.fused_moe import (
     torch_moe_stage1,
     torch_moe_stage2,
 )
-from aiter.ops.flydsl.moe_common import (
+from aiter.ops.flydsl.moe.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
 )
@@ -307,7 +307,7 @@ class TestWideEpMoe:
         gate_mode=None,
     ):
         from aiter.jit.utils.chip_info import get_gfx_runtime
-        from aiter.ops.flydsl.moe_common import GateMode
+        from aiter.ops.flydsl.moe.moe_common import GateMode
 
         if get_gfx_runtime() != "gfx950":
             raise ValueError("TestWideEpMoe is supported only on gfx950")
@@ -1797,7 +1797,7 @@ def run_ep16(
                 flush=True,
             )
 
-        from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
+        from aiter.ops.flydsl.kernels.moe.mega_moe.quant import per_1x32_mx_quant
 
         quant_mode = "fp4" if quant == "a4w4" else "fp8"
         x_fp4, x_scale = per_1x32_mx_quant(x, quant_mode=quant_mode)

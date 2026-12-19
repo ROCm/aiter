@@ -199,7 +199,7 @@ _LAYOUT_FP8 = "flydsl_moe2_layout_afp8_wfp4_bf16_t32x128x256_atomic_nt_sbm32"
 
 
 def test_a_plain_layout_stage1_name_is_held_as_its_twin():
-    from aiter.ops.flydsl.moe_kernels import get_flydsl_kernel_params
+    from aiter.ops.flydsl.moe.moe_kernels import get_flydsl_kernel_params
 
     assert convert.v2_kernel1(_PLAIN, _LAYOUT_FP4) == f"{_PLAIN}_fp4"
     plain8 = "flydsl_moe1_afp8_wfp4_bf16_t32x128x256_w3_gui"
@@ -647,7 +647,7 @@ def _set(where, value):
 def test_comm_fused_configs_legacy_rejects_raise(tmp_path, monkeypatch, edit, match):
     from types import SimpleNamespace
 
-    from aiter.ops.flydsl import comm_fused_moe_host as host
+    from aiter.ops.flydsl.moe import comm_fused_moe_host as host
 
     path = _dsv4_table(tmp_path, tokens=(4096,), edit=edit)
     with pytest.raises(ValueError, match=match):

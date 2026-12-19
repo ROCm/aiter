@@ -23,7 +23,7 @@ import torch
 
 from aiter import ActivationType, QuantType, dtypes, logger
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
-from aiter.ops.flydsl.mxfp4_kname import _parse_mxfp4_g1_kname
+from aiter.ops.flydsl.moe.mxfp4_kname import _parse_mxfp4_g1_kname
 from aiter.test_common import checkAllclose, run_perftest
 
 E, HIDDEN, INTER, TOPK = 128, 6144, 3072, 4
@@ -161,7 +161,7 @@ def test_bf16q_rejected_outside_swiglu_fp4_out(kn):
 
 
 def test_aot_stage1_jobs_carry_bf16_act_quant(monkeypatch):
-    import aiter.ops.flydsl.mxfp4_gemm1_kernels as g1
+    import aiter.ops.flydsl.moe.mxfp4_gemm1_kernels as g1
     from aiter.aot.flydsl import mxfp4_moe
 
     def stage1_jobs(kn1):
@@ -192,7 +192,7 @@ def test_fused_moe_launches_bf16q_gemm1(monkeypatch, tmp_path):
     """A tuned _bf16q row makes fused_moe launch GEMM1 with bf16_act_quant; the AOT
     warm-up compiles that kernel, so the runtime must not fall back to the plain one."""
     import aiter.fused_moe as fm
-    import aiter.ops.flydsl.mxfp4_gemm1_kernels as g1
+    import aiter.ops.flydsl.moe.mxfp4_gemm1_kernels as g1
     from aiter.fused_moe import fused_moe
 
     launch, seen = g1.flydsl_mxfp4_gemm1, []

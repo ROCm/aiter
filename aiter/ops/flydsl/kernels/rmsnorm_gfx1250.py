@@ -17,7 +17,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import Int32, Int64, ReductionOp, T
 
-from .mega_moe_tp.common import bld, bst, lds_ld, lds_st, rsrc
+from .moe.mega_moe_tp.common import bld, bst, lds_ld, lds_st, rsrc
 from .tensor_shim import _preload_compiled, _run_compiled
 
 _WAVE = 32

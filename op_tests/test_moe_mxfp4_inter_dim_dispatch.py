@@ -12,7 +12,7 @@ import aiter
 import aiter.fused_moe as fused_moe_module
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import cktile_moe_stage2, get_2stage_cfgs
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe.moe_common import GateMode
 from aiter.ops.shuffle import shuffle_scale
 
 _SKIP = pytest.mark.skipif(

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, TypeVar
 
-from aiter.ops.flydsl.mxfp4_kname import (
+from aiter.ops.flydsl.moe.mxfp4_kname import (
     _parse_mxfp4_g1_kname,
     parse_flydsl_v2_gemm2_kernel,
 )

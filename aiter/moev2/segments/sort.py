@@ -33,7 +33,7 @@ import torch
 import aiter
 from aiter import QuantType, dtypes, logger, mxfp4_moe_sort_fwd
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.flydsl.mxfp4_kname import parse_g2_kname_any
+from aiter.ops.flydsl.moe.mxfp4_kname import parse_g2_kname_any
 from aiter.ops.moe_mxfp4_aux import _mxfp4_moe_sort_internal_is_supported
 from aiter.ops.opus import moe_stage2_a8w4 as _opus_a8w4
 from aiter.presorted_moe import aux_sort_capacity
@@ -593,7 +593,7 @@ def _flydsl_moe_sorting(
     herd_routed_scaling_factor=1.0,
 ):
     """FlyDSL sorting dispatch -- called outside torch_compile_guard."""
-    from aiter.ops.flydsl.moe_sorting import flydsl_moe_sorting_fwd
+    from aiter.ops.flydsl.moe.moe_sorting import flydsl_moe_sorting_fwd
 
     device = topk_ids.device
     M, topk = topk_ids.shape
@@ -624,7 +624,7 @@ def _flydsl_moe_sorting(
 
     ret = (sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, moe_buf)
     if herd_topk:
-        from aiter.ops.flydsl.moe_sorting import flydsl_moe_sorting_herd
+        from aiter.ops.flydsl.moe.moe_sorting import flydsl_moe_sorting_herd
 
         kept_ids, kept_weights = flydsl_moe_sorting_herd(
             topk_ids,
@@ -660,7 +660,7 @@ def _flydsl_moe_sorting_onewg(topk_ids, topk_weights, num_experts, block_size):
 
     The order of the (token, slot) pairs inside one expert is unspecified; see ``moe_sorting(unordered=True)``.
     """
-    from aiter.ops.flydsl.kernels.moe_sorting_onewg import (
+    from aiter.ops.flydsl.kernels.moe.sorting.moe_sorting_onewg import (
         moe_sorting_onewg,
         onewg_supported,
     )

@@ -38,7 +38,9 @@ def _legacy_refuses_herd_or_norm(call) -> bool:
     (checks the prologue does not make)."""
     topk_ids, topk_weight = call["topk_ids"], call["topk_weight"]
     if call["herd_topk"]:
-        from aiter.ops.flydsl.kernels.moe_herd_route_psum import HERD_ROUTE_BLOCK
+        from aiter.ops.flydsl.kernels.moe.routing.moe_herd_route_psum import (
+            HERD_ROUTE_BLOCK,
+        )
 
         if (
             get_gfx() != "gfx1250"

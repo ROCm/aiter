@@ -35,14 +35,14 @@ TRACKED = (
     "aiter.fused_moe_dp_shared_expert",
     "aiter.fused_moe_registry",
     "aiter.ops.comm_fused_moe_runtime",
-    "aiter.ops.flydsl.comm_fused_moe_host",
-    "aiter.ops.flydsl.grouped_moe_gfx1250",
-    "aiter.ops.flydsl.mega_moe_tp",
-    "aiter.ops.flydsl.kernels.mega_moe",
-    "aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2",
-    "aiter.ops.flydsl.kernels.mega_moe.mega_moe_config",
-    "aiter.ops.flydsl.kernels.mega_moe_gfx1250",
-    "aiter.ops.flydsl.kernels.mega_moe_gfx1250.mega_moe",
+    "aiter.ops.flydsl.moe.comm_fused_moe_host",
+    "aiter.ops.flydsl.moe.grouped_moe_gfx1250",
+    "aiter.ops.flydsl.moe.mega_moe_tp",
+    "aiter.ops.flydsl.kernels.moe.mega_moe",
+    "aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_v2",
+    "aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_config",
+    "aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250",
+    "aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250.mega_moe",
 )
 
 _PATCHERS = {"setattr", "patch", "object", "delattr"}

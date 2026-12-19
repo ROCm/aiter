@@ -25,7 +25,7 @@ import torch
 
 from aiter import ActivationType, QuantType, dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe.moe_common import GateMode
 
 from ..dispatch import kernel_names
 from ..dispatch.ops import Op
@@ -241,8 +241,8 @@ def _flydsl_fhmoe_stage1_wrapper(
     v2_output_layout: bool = False,
     **_kwargs,
 ):
-    from aiter.ops.flydsl import moe_kernels
-    from aiter.ops.flydsl.fhmoe import flydsl_fhmoe_stage1
+    from aiter.ops.flydsl.moe import moe_kernels
+    from aiter.ops.flydsl.moe.fhmoe import flydsl_fhmoe_stage1
 
     parsed = moe_kernels.get_flydsl_kernel_params(kernelName)
     if parsed is None:
@@ -314,8 +314,8 @@ def _flydsl_fhmoe_stage2_wrapper(
     requires_reduce=None,
     **_kwargs,
 ):
-    from aiter.ops.flydsl import moe_kernels
-    from aiter.ops.flydsl.fhmoe import flydsl_fhmoe_stage2
+    from aiter.ops.flydsl.moe import moe_kernels
+    from aiter.ops.flydsl.moe.fhmoe import flydsl_fhmoe_stage2
 
     parsed = moe_kernels.get_flydsl_kernel_params(kernelName)
     if parsed is None:
@@ -364,7 +364,7 @@ _flydsl_fhmoe_stage2_wrapper._is_flydsl_stage2 = True
 
 def _validate_fhmoe_metadata_consistency(metadata):
     """Validate shared stage identity and sorting-block metadata."""
-    from aiter.ops.flydsl.moe_kernels import get_flydsl_kernel_params
+    from aiter.ops.flydsl.moe.moe_kernels import get_flydsl_kernel_params
 
     stage1 = get_flydsl_kernel_params(metadata.stage1.keywords.get("kernelName", ""))
     stage2 = get_flydsl_kernel_params(metadata.stage2.keywords.get("kernelName", ""))
@@ -574,7 +574,7 @@ def _fhmoe_candidates(w_dtype, model_dim, inter_dim) -> tuple:
     contract: stage 1 also unfused, stage 2 any
     `tile_n`, persist and `b_nt`, its literal 256 read as `inter_dim`; and the stage
     1 geometry `_valid_fhmoe_kernel_geometry` checks for the dedicated table."""
-    from aiter.ops.flydsl.moe_kernels import get_flydsl_kernel_params
+    from aiter.ops.flydsl.moe.moe_kernels import get_flydsl_kernel_params
 
     stage1 = _flydsl_kernels("get_flydsl_stage1_kernels", "fp8", w_dtype, "bf16")
     stage2 = _flydsl_kernels("get_flydsl_stage2_kernels", "fp8", w_dtype, "bf16")

@@ -37,7 +37,7 @@ def _load_megamoe_internode():
     ``prepare_weights`` itself is pure PyTorch on the caller's device.
     """
     if _mori_cco_ready():
-        from aiter.ops.flydsl.kernels.mega_moe_internode import MegaMoEInternode
+        from aiter.ops.flydsl.kernels.moe.mega_moe_internode import MegaMoEInternode
 
         return MegaMoEInternode
 
@@ -63,7 +63,7 @@ def _load_megamoe_internode():
     saved = {name: sys.modules.get(name) for name in stubs}
     sys.modules.update(stubs)
     try:
-        from aiter.ops.flydsl.kernels.mega_moe_internode import MegaMoEInternode
+        from aiter.ops.flydsl.kernels.moe.mega_moe_internode import MegaMoEInternode
 
         return MegaMoEInternode
     finally:

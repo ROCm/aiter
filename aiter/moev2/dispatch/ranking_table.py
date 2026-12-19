@@ -59,7 +59,7 @@ aiter/moev2/README.md.
 import torch
 
 from aiter import QuantType, dtypes
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe.moe_common import GateMode
 
 from .ranking import Entry, Region, match, when
 

@@ -35,7 +35,7 @@ import torch
 
 import aiter
 from aiter import ActivationType, QuantType, dtypes, logger
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe.moe_common import GateMode
 
 from ..dispatch import kernel_names, overrides
 from ..dispatch.buf import Buf
@@ -184,7 +184,7 @@ def cktile_moe_stage1(
                 raise ValueError("CK-Tile interleaved split-k bias is not supported")
             inter_dim = out.shape[-1]
             if activation == ActivationType.Swiglu:
-                from aiter.ops.flydsl.moe_kernels import (
+                from aiter.ops.flydsl.moe.moe_kernels import (
                     flydsl_swiglu_and_mul_interleaved,
                 )
 
@@ -193,7 +193,7 @@ def cktile_moe_stage1(
                     out.view(-1, inter_dim),
                 )
             elif activation == ActivationType.Silu:
-                from aiter.ops.flydsl.moe_kernels import (
+                from aiter.ops.flydsl.moe.moe_kernels import (
                     flydsl_silu_and_mul_interleaved,
                 )
 

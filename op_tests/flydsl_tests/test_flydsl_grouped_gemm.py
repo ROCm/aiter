@@ -43,7 +43,7 @@ from aiter.fused_moe import (
     torch_moe_stage1,
     torch_moe_stage2,
 )
-from aiter.ops.flydsl.moe_common import GateMode, apply_gate_up
+from aiter.ops.flydsl.moe.moe_common import GateMode, apply_gate_up
 from aiter.ops.quant import per_1x32_f4_quant
 from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight
 from aiter.utility import dtypes, fp4_utils
@@ -562,7 +562,7 @@ def _run_grouped_via_fused_moe(
         # Kernel-bench: time gemm1 and gemm2 in isolation. One eager call
         # populates the per-stage launch callables (and yields a correct ``out`` to
         # verify); then loop each kernel alone. ``us`` (end-to-end) stays None.
-        from aiter.ops.flydsl import grouped_moe_gfx1250 as _grouped
+        from aiter.ops.flydsl.moe import grouped_moe_gfx1250 as _grouped
         from aiter.test_common import run_perftest
 
         kernel_bench_callable: list = []
@@ -985,8 +985,8 @@ def test_route_gives_minus_one_routes_no_row(valid):
     pointer: a route to expert -1 must not reach it, and takes
     DROPPED_ROUTE_ROW."""
     _require_gfx1250()
-    from aiter.ops.flydsl.kernels.moe_route_maps import DROPPED_ROUTE_ROW
-    from aiter.ops.flydsl.moe_kernels import flydsl_moe_topids_to_rows
+    from aiter.ops.flydsl.kernels.moe.routing.moe_route_maps import DROPPED_ROUTE_ROW
+    from aiter.ops.flydsl.moe.moe_kernels import flydsl_moe_topids_to_rows
 
     experts, topk, tokens = 256, 6, 64
     max_m = tokens * topk
@@ -1014,7 +1014,7 @@ def test_grouped_skips_pad_rows_routed_to_minus_one(data_format, compact, monkey
     64+ tokens) must give them no grouped row: they come out 0, and the real
     rows come out as they do when every row is real."""
     _require_gfx1250()
-    from aiter.ops.flydsl import moe_kernels
+    from aiter.ops.flydsl.moe import moe_kernels
 
     getter = "_get_compiled_token_multidest_" + (
         "compact_quant" if compact else "quant"
@@ -1102,7 +1102,7 @@ def test_grouped_a8w4_stage2_finer_tile_skips_alignment_gaps(
     monkeypatch, persistent_workers2
 ):
     """Stage2 M16 must skip the three padding tiles in each M64 expert slab."""
-    from aiter.ops.flydsl import grouped_moe_gfx1250 as grouped
+    from aiter.ops.flydsl.moe import grouped_moe_gfx1250 as grouped
 
     monkeypatch.setattr(sys.modules[__name__], "AITER_MOE_NUM_EXPERT_ACTIVATED", 64)
     monkeypatch.setenv("AITER_FORCE_A8W4", "1")
@@ -1197,10 +1197,10 @@ def test_grouped_a4w4_situv2_kimi_k3_tp8_matches_torch_ref(tokens):
 def test_kimi_tp_route_histogram_public_path(data_format, monkeypatch):
     """Wide expert dispatch changes only routing, through the real fused_moe API."""
     _require_gfx1250()
-    from aiter.ops.flydsl import moe_kernels
-    from aiter.ops.flydsl.kernels.moe_route_maps import (
+    from aiter.ops.flydsl.kernels.moe.routing.moe_route_maps import (
         build_moe_topids_to_rows_module,
     )
+    from aiter.ops.flydsl.moe import moe_kernels
 
     selected = []
     getter = moe_kernels._get_compiled_topids_to_rows_lds
@@ -1323,7 +1323,7 @@ def _random_route_counts(experts: int, topk: int, tokens: int, seed: int = 0):
 @pytest.mark.parametrize("experts", [8, 256, 512, 513, 896, 1024])
 def test_contiguous_psum_matches_cumsum(experts):
     _require_gfx1250()
-    from aiter.ops.flydsl.grouped_moe_gfx1250 import contiguous_psum
+    from aiter.ops.flydsl.moe.grouped_moe_gfx1250 import contiguous_psum
 
     tile_m = 64
     _topk_ids, masked_m = _random_route_counts(experts, topk=16, tokens=128)
@@ -1348,7 +1348,7 @@ def test_contiguous_psum_remap_rows_stay_in_bounds(experts):
     """The remap is what the MoE actually calls; an unscanned expert lands here
     as a row index pointing outside the contiguous buffer."""
     _require_gfx1250()
-    from aiter.ops.flydsl.grouped_moe_gfx1250 import contiguous_psum_remap
+    from aiter.ops.flydsl.moe.grouped_moe_gfx1250 import contiguous_psum_remap
 
     tile_m, topk, tokens = 64, 16, 128
     topk_ids, masked_m = _random_route_counts(experts, topk, tokens)
@@ -1516,7 +1516,7 @@ def _run_csv_file(args, csv_path: str) -> None:
     correctness checked; one out-of-gate row is recorded rather than aborting
     the sweep.
     """
-    from aiter.ops.flydsl import grouped_moe_gfx1250 as grouped
+    from aiter.ops.flydsl.moe import grouped_moe_gfx1250 as grouped
 
     if not os.path.isfile(csv_path):
         raise FileNotFoundError(f"CSV not found: {csv_path}")

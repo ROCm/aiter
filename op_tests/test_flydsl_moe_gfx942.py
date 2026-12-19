@@ -48,8 +48,14 @@ from aiter.jit.utils.chip_info import get_cu_num, get_gfx
 from aiter.moev2.dispatch import tuned, tuned_table
 from aiter.moev2.problem import MoeProblem
 from aiter.moev2.segments.whole_graph import WholeGraph
-from aiter.ops.flydsl import fused_moe_gfx942
-from aiter.ops.flydsl.fused_moe_gfx942 import (
+from aiter.ops.flydsl.kernels.moe.moe_gemm_2stage.gfx9_fp8 import (
+    gemm2_8x1_compact as compact,
+)
+from aiter.ops.flydsl.kernels.moe.moe_gemm_2stage.gfx9_fp8 import sorted_sum
+from aiter.ops.flydsl.kernels.moe.moe_gemm_2stage.gfx9_fp8.common import _ptr
+from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+from aiter.ops.flydsl.moe import fused_moe_gfx942
+from aiter.ops.flydsl.moe.fused_moe_gfx942 import (
     Config,
     _fused_gateup_output,
     _gateup_output,
@@ -57,12 +63,6 @@ from aiter.ops.flydsl.fused_moe_gfx942 import (
     _quant_per_tensor,
     get_tune_space,
 )
-from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import (
-    gemm2_8x1_compact as compact,
-)
-from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import sorted_sum
-from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.common import _ptr
-from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
@@ -1035,9 +1035,10 @@ def test_block_scale_row_count():
                 request, num_local_tokens=torch.tensor([count], dtype=dtype)
             )
             with patch(
-                "aiter.ops.flydsl.fused_moe_gfx942._gateup_output", stale_gateup_output
+                "aiter.ops.flydsl.moe.fused_moe_gfx942._gateup_output",
+                stale_gateup_output,
             ), patch(
-                "aiter.ops.flydsl.fused_moe_gfx942._fused_gateup_output",
+                "aiter.ops.flydsl.moe.fused_moe_gfx942._fused_gateup_output",
                 stale_fused_gateup_output,
             ):
                 output = impl(counted)
@@ -1391,9 +1392,9 @@ def check_moe(
     rms = token_rms(reference)
     tasks = "-"
     with patch(
-        "aiter.ops.flydsl.fused_moe_gfx942._gateup_output", stale_gateup_output
+        "aiter.ops.flydsl.moe.fused_moe_gfx942._gateup_output", stale_gateup_output
     ), patch(
-        "aiter.ops.flydsl.fused_moe_gfx942._fused_gateup_output",
+        "aiter.ops.flydsl.moe.fused_moe_gfx942._fused_gateup_output",
         stale_fused_gateup_output,
     ):
         if parsed.down_path == "8x1_compact":
@@ -1403,7 +1404,7 @@ def check_moe(
             for cu_count in CU_COUNTS:
                 if cu_count != device_cu:
                     with patch(
-                        "aiter.ops.flydsl.fused_moe_gfx942.get_cu_num",
+                        "aiter.ops.flydsl.moe.fused_moe_gfx942.get_cu_num",
                         return_value=cu_count,
                     ):
                         other, _ = run_compact(impl, request, experts, cu_count)
@@ -2306,7 +2307,10 @@ def test_block_scale_shape_limits():
     """The block-scaled batch-1 Down runs one wave per route (at most 16), and
     the 16-row pipeline needs inter_dim divisible by 256: config_runs says no
     instead of a launch failure or a plan error at call time."""
-    from aiter.ops.flydsl.fused_moe_gfx942 import BLOCK_SCALE_SORTED_CONFIG, config_runs
+    from aiter.ops.flydsl.moe.fused_moe_gfx942 import (
+        BLOCK_SCALE_SORTED_CONFIG,
+        config_runs,
+    )
 
     per_1x128 = QuantType.per_1x128
     batch1 = "16_16_16_False:default:0"
@@ -2405,7 +2409,7 @@ def main():
     # The atomic Down's 64-bit output offsets (an output of 2^31 elements or
     # more), forced on small rows: the 16-row Down unrolled and K-outer, and
     # the wider tiles, with pad rows, out-of-range ids and a row count.
-    with patch("aiter.ops.flydsl.fused_moe_gfx942._WIDE_OUTPUT_ELEMENTS", 0):
+    with patch("aiter.ops.flydsl.moe.fused_moe_gfx942._WIDE_OUTPUT_ELEMENTS", 0):
         for token, model_dim, inter, experts, topk, routing, config, limit in (
             (64, 6144, 768, 128, 4, "pad_rows", "16_256_256_True:atomic:0:nt-s2", None),
             (

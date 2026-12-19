@@ -21,7 +21,7 @@ import types
 from dataclasses import astuple, fields, replace
 
 from aiter.aot.flydsl import mega_moe as aot
-from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_config import (
     DEFAULT_SMALL_M_MTPRS,
     FUSED_LAYOUTS,
     FUSED_QUANTS,
@@ -228,7 +228,7 @@ def test_muse_spark_fused_layout(world):
 @pytest.mark.parametrize("world", MUSE_SPARK_WORLDS)
 def test_muse_spark_large_m_specs(world):
     """Muse buffers fit 32-bit offsets; skip_pad limits; only a norm instance's Combine spec carries the norm."""
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_large_m import (
         LargeMRuntime,
         large_m_kernel_specs,
     )
@@ -320,7 +320,7 @@ def _w1_scale_kinds():
 )
 def test_w1_and_scale_are_checked_against_w1_gate_up(separated, w1, scale, match):
     """_check_w1_tags: contradicting tags are refused; absent tags are taken as declared."""
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_v2 import MegaMoEV2
 
     kinds = _w1_scale_kinds()
     moe = object.__new__(MegaMoEV2)
@@ -337,7 +337,7 @@ def test_skip_pad_fits_ascale_lds():
     bucket, keeps one claim byte a GEMM2 m-block after 32 bytes of the A-scale LDS bytes
     (asserted where the kernel compiles): SBM rows, plus the GEMM1 fold_tail's short rows, of
     model_dim / 32 bytes."""
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_large_m import (
         LargeMRuntime,
         large_m_kernel_specs,
     )
@@ -419,11 +419,11 @@ def _v41_flash_shape(world, redundant):
 @pytest.mark.parametrize("world", (8, 4, 2))
 def test_v41_flash_redundant_experts(world):
     """384 + R experts take the fused routes for the served R only, with the R=0 layout's configs."""
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_config import (
         FUSED_QUANTS,
         v41_flash_base_layout,
     )
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_small_m import (
         _use_direct_fixed_slot,
     )
 
@@ -489,7 +489,7 @@ def test_route_for_every_max_tokens(mtpr):
 
 def test_small_route_max_tokens():
     """EP8 V4.1-Flash at capacity 1024: the small-input route up to 408 rows, the large-input kernel from 409."""
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_config import (
         SMALL_M_ROUTE_MAX_TOKENS,
         V41_FLASH_EP8_LAYOUT,
     )
@@ -818,7 +818,7 @@ def test_large_m_buffers_fit_32bit_offsets(layout, quant):
     """Every large-input capacity keeps its buffer-resource views inside 32-bit offsets and its encodings in
     their bit fields (the kernel and LargeMRuntime raise past them; this pins the margin).
     """
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_large_m import (
         LargeMRuntime,
         large_m_kernel_specs,
     )
@@ -997,7 +997,7 @@ def test_fused_configs_unchanged():
 
 @pytest.mark.parametrize("mtpr", MTPRS)
 def test_no_hint_takes_staged(mtpr):
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_v2 import MegaMoEV2
 
     moe = object.__new__(MegaMoEV2)  # _route needs only the plan and the capacity
     moe.mtpr, moe._bundle_plan = mtpr, _plan(mtpr)
@@ -1008,7 +1008,7 @@ def test_no_hint_takes_staged(mtpr):
 
 def test_max_tokens_is_the_route_switch():
     """A call of a routed instance without max_tokens keeps main's staged route; with it, the fused route of route_for."""
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_v2 import MegaMoEV2
 
     moe = object.__new__(MegaMoEV2)
     moe.mtpr, moe._bundle_plan = 8192, _plan(8192)
@@ -1022,7 +1022,7 @@ def test_max_tokens_is_the_route_switch():
 @pytest.mark.parametrize("mtpr", MTPRS)
 def test_staged_m_tile_follows_rank_rows(mtpr):
     """On the staged route m_tile() is the sort_block_m of the config of the rank's rows (an idle rank's: 1 row)."""
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_v2 import MegaMoEV2
 
     moe = object.__new__(MegaMoEV2)
     moe.mtpr, moe._bundle_plan = mtpr, _plan(mtpr, small=(), large=False)
@@ -1037,7 +1037,7 @@ def test_ep8_h7168_fused_configs():
     of the 512-token runtime), with their own tables; at every capacity their large-input kernels take one
     hidden-7168 tune (V4-Pro's with _with_v4_pro_a8w4_gemm_pipe), with dedup rows.
     """
-    import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
+    import aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_config as cfg
 
     k26_table = cfg._K26_EP8_SMALL_KNOBS
     table = cfg._V41_FLASH_EP8_SMALL_KNOBS
@@ -1084,7 +1084,7 @@ def test_ep8_h7168_small_m_bucket_knobs(name, shape, quant):
     set rank-local knobs only, so every bucket keeps the launch protocol (direct done, tok_done counters, BF16 head
     rows) of the EP8 V4.1-Flash tune without its table, and the knobs it sets are the table's.
     """
-    import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
+    import aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_config as cfg
 
     tuned = {
         (mtpr, b): select_fused_config(b, mtpr, quant=quant, **shape)
@@ -1114,7 +1114,7 @@ def test_ep8_h7168_small_m_bucket_knobs(name, shape, quant):
 
 
 def _check_ep8_h7168_fused_configs(k26_cases):
-    import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
+    import aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_config as cfg
 
     for mtpr, tokens in _FUSED_CASES:
         config = select_fused_config(tokens, mtpr)
@@ -1437,7 +1437,7 @@ def test_small_m_ring_geometry(shape, quant):
 def test_ep4_dispatch_cus_cover_two_expert_waves():
     """96 experts a rank are two 64-expert waves: twice the EP8 producers of the untuned kernel, capped at 224 (the
     buckets of the EP4 per-bucket table take its producer count)."""
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_config import (
         _V41_FLASH_EP4_SMALL_KNOBS,
         _fixed_dispatch_cu,
     )
@@ -1462,7 +1462,7 @@ def test_ep4_dispatch_cus_cover_two_expert_waves():
 @pytest.mark.parametrize("mtpr", (256, 512))
 def test_small_m_token_rows_live_in_the_payload_arena(mtpr):
     """The token rows sit past the fixed slots of the payload arena, inside u32 buffer offsets."""
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_small_m import (
         _TOKEN_REGION_END,
         SmallMRuntime,
     )
@@ -1494,8 +1494,8 @@ def test_route_payload_sharing():
     arena; the EP4 and EP8 V4-Pro small- (tok_done) and large-input (comb_tok_wait) runtimes can end before their
     peers, so they keep their own.
     """
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import LargeMRuntime
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import SmallMRuntime
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_large_m import LargeMRuntime
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_small_m import SmallMRuntime
 
     ep8 = {
         "world_size": 8,
@@ -1573,7 +1573,7 @@ def test_ep2_large_m_config():
 
 @pytest.mark.parametrize("mtpr", (256, 512))
 def test_ep2_small_m_token_rows_live_in_the_payload_arena(mtpr):
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_small_m import (
         _TOKEN_REGION_END,
         SmallMRuntime,
     )
@@ -1592,8 +1592,8 @@ def test_ep2_small_m_token_rows_live_in_the_payload_arena(mtpr):
 
 def test_ep2_routes_keep_their_own_payload():
     """The EP2 small- (tok_done) and large-input (comb_tok_wait) runtimes can end before their peer."""
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import LargeMRuntime
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import SmallMRuntime
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_large_m import LargeMRuntime
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_small_m import SmallMRuntime
 
     ep2 = {
         "world_size": 2,
@@ -1710,12 +1710,14 @@ def test_routed_instance_routes(layout, quant, mtpr):
     import torch
 
     from aiter.aot.flydsl.dry_run import dry_run
-    from aiter.ops.flydsl.kernels.flydsl_dispatch_combine_intranode_op import (
+    from aiter.ops.flydsl.kernels.moe.flydsl_dispatch_combine_intranode_op import (
         group_major_capacity,
     )
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import LargeMRuntime
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import SmallMRuntime
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_stage1 import stage1_output_nbytes
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_large_m import LargeMRuntime
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_small_m import SmallMRuntime
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_stage1 import (
+        stage1_output_nbytes,
+    )
 
     shape = _ROUTED_LAYOUTS[layout]
     world, epr = shape["world_size"], shape["experts_per_rank"]
@@ -1730,7 +1732,7 @@ def test_routed_instance_routes(layout, quant, mtpr):
     }
     device = torch.device("cuda", 0)
     with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(device):
-        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+        from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_v2 import MegaMoEV2
 
         moe = MegaMoEV2(
             rank=0,
@@ -1924,8 +1926,10 @@ def test_large_m_a4w4_config_geometry(layout, mtpr):
     whole-wave FP4 A copies, and the A8W4 payload geometry other than the row bytes while the A4W4 tune keeps the
     knobs that size the runtime (large_m_runtime_knobs).
     """
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import large_m_runtime_knobs
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_config import (
+        large_m_runtime_knobs,
+    )
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_large_m import (
         LargeMRuntime,
         _row_block_split,
         large_m_kernel_specs,
@@ -2037,7 +2041,9 @@ def test_large_m_bucket_configs_share_the_runtime_knobs(shape, quant):
     take their prefill knobs (merged return rows among them) from 4096 tokens, with their skew threshold and the
     in-kernel shared expert at the 4096 / 8192 buckets (EP4: 96 producers there; EP2: early_p 5 from 8192).
     """
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import large_m_runtime_knobs
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_config import (
+        large_m_runtime_knobs,
+    )
 
     for mtpr in LARGE_M_MTPRS:
         capacity = select_fused_config(mtpr, mtpr, quant=quant, **shape)
@@ -2274,7 +2280,7 @@ def test_v41ep8_a4w4_small_buckets_skew_knobs(mtpr):
 
 def test_m_tile_without_max_tokens_is_the_staged_route():
     """m_tile(None, rows) describes forward(max_tokens=None): the staged route's config of the rank's rows."""
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_v2 import MegaMoEV2
 
     moe = object.__new__(MegaMoEV2)
     moe.mtpr, moe._bundle_plan = 8192, _plan(8192)
@@ -2354,7 +2360,7 @@ def _build_muse(device, world=8, mtpr=2048, **overrides):
     """The production Muse Spark instance of a job (norm, separated W1), built dry, with constructor
     ``overrides``."""
     from aiter.aot.flydsl import mega_moe as aot
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_v2 import MegaMoEV2
 
     job = _muse_norm_job(world, mtpr)
     return MegaMoEV2(
@@ -2449,7 +2455,7 @@ def test_post_norm_excludes_the_v41_flash_large_input_tunes(layout, quant):
 def test_norm_instance_refuses_a_v41_flash_layout_at_construction(dry, shape, mtpr):
     """A norm instance with a comb_split / ret_merge bucket is refused at construction."""
     from aiter.aot.flydsl import mega_moe as aot
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_v2 import MegaMoEV2
 
     job = next(
         job
@@ -2482,7 +2488,7 @@ def _norm_stub(mtpr=2048, topk=8, model_dim=64):
     """Norm instance without its constructor (CPU)."""
     import torch
 
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+    from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_v2 import MegaMoEV2
 
     moe = object.__new__(MegaMoEV2)
     moe.post_gemm2_rmsnorm, moe.post_gemm2_rms_zero_centered = True, True
@@ -2568,7 +2574,7 @@ def test_norm_reaches_every_route(monkeypatch):
 
     import torch
 
-    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_v2
+    from aiter.ops.flydsl.kernels.moe.mega_moe import mega_moe_v2
 
     monkeypatch.setattr(mega_moe_v2, "torch_stream", lambda stream: stream)
     monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())

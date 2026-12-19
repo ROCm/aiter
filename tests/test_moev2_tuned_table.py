@@ -314,7 +314,7 @@ def test_a_number_as_kernel_name_raises(tmp_path, monkeypatch):
 
 def test_a_dedicated_table_and_its_declarations(tmp_path, monkeypatch):
     from aiter.moev2.migration import fhmoe
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     table = _csv(tmp_path, "fhmoe.csv", [_FHMOE_FP8_ROW], _FHMOE_HEADER)
     _use(monkeypatch, [table], "replace")

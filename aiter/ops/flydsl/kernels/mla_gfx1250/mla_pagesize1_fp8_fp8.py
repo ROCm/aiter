@@ -27,7 +27,7 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from .. import buffer_ops
-from ..mega_moe_gfx1250.tdm_gather_shim import (
+from ..moe.mega_moe_gfx1250.tdm_gather_shim import (
     TDMGatherDescriptor,
     make_tensor_gather_descriptor,
 )

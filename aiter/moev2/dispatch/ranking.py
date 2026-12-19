@@ -28,7 +28,7 @@ import torch
 
 import aiter
 from aiter import ActivationType, QuantType, dtypes
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe.moe_common import GateMode
 from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT
 
 from ..problem import FrozenMap

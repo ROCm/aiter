@@ -287,7 +287,7 @@ AITER_CONFIG_DISPATCH_COMBINE_INTRANODE = os.getenv(
     f"{AITER_ROOT_DIR}/aiter/configs/tuned_dispatch_combine_intranode.csv",
 )
 
-# MegaMoE TP (aiter/ops/flydsl/mega_moe_tp.py): the small-batch engine's launch configs and
+# MegaMoE TP (aiter/ops/flydsl/moe/mega_moe_tp.py): the small-batch engine's launch configs and
 # the big-M kernel's chunk plans
 AITER_CONFIG_MEGA_MOE_TP = os.getenv(
     "AITER_CONFIG_MEGA_MOE_TP",

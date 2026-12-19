@@ -131,7 +131,7 @@ def _runtime_cells(runners, bucket, op):
     """The cells of v2's legacy comm_fused row of the call `op` padded to `bucket`
     when the row's runner is the runtime's at `bucket`, else None (the runtime pairs
     its runner with its own table's row)."""
-    from aiter.ops.flydsl.comm_fused_moe_host import get_gpu_model
+    from aiter.ops.flydsl.moe.comm_fused_moe_host import get_gpu_model
 
     shape = getattr(runners, "shape", None)
     if shape is None:
@@ -283,7 +283,7 @@ class CommFusedTemplate(LocalTemplate):
         """`{token count: comm_fused row}` (`tuned_table.comm_lookup`'s): the tuned
         table's rows of this geometry, each the row of the call padded to it (rows at a
         count calls do not key at are not used, logged)."""
-        from aiter.ops.flydsl.comm_fused_moe_host import get_gpu_model
+        from aiter.ops.flydsl.moe.comm_fused_moe_host import get_gpu_model
 
         key = (self.tp_size, self.comm, self.add_shared, get_gpu_model() or "")
         rows = {}
@@ -331,7 +331,7 @@ class CommFusedTemplate(LocalTemplate):
 
     def _stage2(self):
         if self._segment is None:
-            from aiter.ops.flydsl.comm_fused_moe_host import comm_fused_shape
+            from aiter.ops.flydsl.moe.comm_fused_moe_host import comm_fused_shape
 
             from ..shapes import get_inter_dim
 
@@ -364,7 +364,7 @@ class CommFusedTemplate(LocalTemplate):
     def _configs(self, shape, rows):
         """The runner config per bucket of the tuned table's `rows`, their plans into
         `_cells` (a legacy row's cells) and `_tuned` (a tuner row's plan, built)."""
-        from aiter.ops.flydsl.comm_fused_moe_host import (
+        from aiter.ops.flydsl.moe.comm_fused_moe_host import (
             FLAT_VA_RANK_STRIDE,
             runner_arena_bytes,
         )

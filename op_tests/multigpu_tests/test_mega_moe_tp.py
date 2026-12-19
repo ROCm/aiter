@@ -29,13 +29,16 @@ import aiter
 from aiter import dtypes
 from aiter.fused_moe import torch_moe_stage1, torch_moe_stage2
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.flydsl.kernels.mega_moe_tp.sp_rs_norm import SpRsNorm
-from aiter.ops.flydsl.mega_moe_tp import (
+from aiter.ops.flydsl.kernels.moe.mega_moe_tp.sp_rs_norm import SpRsNorm
+from aiter.ops.flydsl.moe.mega_moe_tp import (
     MegaMoeTP,
     MegaMoeTPConfig,
     shuffle_weight_mega_fp8,
 )
-from aiter.ops.flydsl.moe_common import DEFAULT_SITUV2_BETA, DEFAULT_SITUV2_LINEAR_BETA
+from aiter.ops.flydsl.moe.moe_common import (
+    DEFAULT_SITUV2_BETA,
+    DEFAULT_SITUV2_LINEAR_BETA,
+)
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 from aiter.utility import fp4_utils
@@ -1505,7 +1508,7 @@ def main() -> int:
 
 def _relaunch() -> int:
     """Plain ``python3`` run (CI): torchrun on up to 8 GPUs, or skip."""
-    from aiter.ops.flydsl.mega_moe_tp import mega_moe_tp_supported
+    from aiter.ops.flydsl.moe.mega_moe_tp import mega_moe_tp_supported
 
     n = torch.cuda.device_count()
     if n < 2 or not mega_moe_tp_supported():

@@ -196,7 +196,7 @@ def _is_a8w4_gfx942(row: dict) -> bool:
     """A gfx942 a8w4 row: its `_g942` stage 1 reads separated gate/up W1 and W1
     scale relaid by shuffle_{weight,scale}_a8w4_gfx942 on top of the a16w4
     preshuffle."""
-    from aiter.ops.flydsl.moe_kernels import is_a8w4_gfx942_kernel
+    from aiter.ops.flydsl.moe.moe_kernels import is_a8w4_gfx942_kernel
 
     return is_a8w4_gfx942_kernel(_name(row.get("kernelName1")))
 
@@ -205,7 +205,7 @@ def _caller_gate_mode(row: dict):
     """Gate/up weight layout serving uses for a quant family (gu-interleaved
     for fp8 activations, as with ATOM_MOE_GU_ITLV=1). gfx1250 takes only the
     gu-interleaved layout."""
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     if is_gfx1250_family(job_arch(row)):
         return GateMode.INTERLEAVE
@@ -222,12 +222,12 @@ def _variants(row: dict) -> list[dict]:
     """Caller-side choices a tuned row leaves open; the first is the one
     serving uses by default, which the runtime must serve (see
     ``_judge_default_caller``)."""
-    from aiter.ops.flydsl.moe_common import (
+    from aiter.ops.flydsl.moe.moe_common import (
         DEFAULT_SITUV2_BETA,
         DEFAULT_SITUV2_LINEAR_BETA,
         GateMode,
     )
-    from aiter.ops.flydsl.mxfp4_kname import _is_mxfp4_kname
+    from aiter.ops.flydsl.moe.mxfp4_kname import _is_mxfp4_kname
 
     clamps = [True]
     if _int(row["shared_expert_id"], -1) >= 0:

@@ -98,7 +98,7 @@ def _ordinary_stage2_launches(bench):
 class _Session:
     def __init__(self, t, rank, device, group):
         from aiter.dist.parallel_state import get_tp_group
-        from aiter.ops.flydsl.comm_fused_moe_host import (
+        from aiter.ops.flydsl.moe.comm_fused_moe_host import (
             create_flydsl_comm_fused_runners,
         )
 
@@ -268,7 +268,7 @@ def _write_row(template, comm, bucket, path):
     from aiter.moev2.tuning import cli, search
     from aiter.moev2.tuning.candidates import plan_candidates
     from aiter.moev2.tuning.measure import Timing
-    from aiter.ops.flydsl.comm_fused_moe_host import get_gpu_model
+    from aiter.ops.flydsl.moe.comm_fused_moe_host import get_gpu_model
 
     problem = template._local_problem(bucket)
     resolution = a8w4.LOCAL.resolve_call(api.op_call(template._meta_call(bucket)))
@@ -487,7 +487,7 @@ def _rank_main():
     import torch
     import torch.distributed as dist
 
-    from aiter.ops.flydsl import comm_fused_moe_host
+    from aiter.ops.flydsl.moe import comm_fused_moe_host
 
     comm_fused_moe_host.get_gpu_model = lambda: "mi355x"
     import op_tests.multigpu_tests.test_comm_fused_moe as t

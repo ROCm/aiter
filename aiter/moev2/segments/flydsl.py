@@ -24,12 +24,12 @@ import torch
 import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fhmoe_contract import FHMOE_BUFFER_MAX_BYTES, fhmoe_reduce_output_nbytes
-from aiter.ops.flydsl.moe_common import (
+from aiter.ops.flydsl.moe.moe_common import (
     GateMode,
     _flydsl_stage2_fp8_enabled,
     _mxfp4_intermediate_enabled,
 )
-from aiter.ops.flydsl.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
+from aiter.ops.flydsl.moe.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
 from aiter.ops.moe_mxfp4_aux import is_mxfp4_moe_scatter_supported
 from aiter.ops.opus import moe_stage2_a8w4 as _opus_a8w4
 from csrc.opus_moe.opus_moe_common import (
@@ -40,7 +40,7 @@ from csrc.opus_moe.opus_moe_common import (
 
 @functools.lru_cache(maxsize=1)
 def _get_flydsl_moe_kernels():
-    from aiter.ops.flydsl import moe_kernels
+    from aiter.ops.flydsl.moe import moe_kernels
 
     return moe_kernels
 
@@ -395,7 +395,7 @@ def _flydsl_stage2_wrapper(
     )
     # `parsed` is the static per-kernel params dict registered at
     # import time by `get_flydsl_stage2_kernels` (see
-    # aiter/ops/flydsl/moe_kernels.py) and pre-populated into
+    # aiter/ops/flydsl/moe/moe_kernels.py) and pre-populated into
     # `_KERNEL_PARAMS` by `_register_all_configs()`. Variant-specific
     # knobs that live on the kernel name (e.g. the
     # `..._persist_async_w4_cumul3` production variant adds
@@ -515,7 +515,7 @@ def _flydsl_v2_stage2_per_slot(
     is_ep,
     use_valid_token_count,
 ):
-    from aiter.ops.flydsl.kernels.mxmoe_dispatcher import mxfp4_moe_gemm2
+    from aiter.ops.flydsl.kernels.moe.mxmoe_dispatcher import mxfp4_moe_gemm2
 
     sbm = cfg["sort_block_m"] or (int(block_m) if block_m else cfg["tile_m"])
     if cfg["sort_block_m"] and block_m is not None and int(block_m) != sbm:
@@ -614,7 +614,7 @@ def _flydsl_v2_stage2_wrapper(
         if per_slot_out is not None:
             raise ValueError("give per_slot_out or scatter_intermediate, not both")
         scatter_intermediate.clear()  # no items of an earlier call
-    from aiter.ops.flydsl.kernels.mxmoe_dispatcher import (
+    from aiter.ops.flydsl.kernels.moe.mxmoe_dispatcher import (
         _validate_v2_gemm2_dtypes,
         mxfp4_moe_gemm2,
     )
@@ -831,7 +831,7 @@ def _flydsl_v2_stage2_wrapper(
         )
         return out
     if epilog == "reduce":
-        from aiter.ops.flydsl.moe_kernels import _run_moe_reduction
+        from aiter.ops.flydsl.moe.moe_kernels import _run_moe_reduction
 
         _run_moe_reduction(
             target,

@@ -639,7 +639,7 @@ class _Geometry:
 
 
 def test_segment_lifecycle(monkeypatch):
-    from aiter.ops.flydsl import comm_fused_moe_host as host
+    from aiter.ops.flydsl.moe import comm_fused_moe_host as host
 
     configs = {1: _Config(1, 1)}
     adopted = stage2_rs.CommFusedStage2.adopt(SimpleNamespace(configs=configs))
@@ -694,7 +694,7 @@ def test_an_aborted_set_is_not_built_again(monkeypatch):
     """The engine aborts the segment on every rank after a failed prepare, where the
     set was built and where it was not; a later engine's `check_context` then refuses
     that group and geometry on every rank instead of building on some of them."""
-    from aiter.ops.flydsl import comm_fused_moe_host as host
+    from aiter.ops.flydsl.moe import comm_fused_moe_host as host
 
     monkeypatch.setattr(stage2_rs, "_ABORTED", [])
     monkeypatch.setattr(stage2_rs, "_RUNNERS", {})
@@ -787,7 +787,7 @@ def _template(
     )
     monkeypatch.setattr(stage2_rs, "runner_config", lambda p, s, m: configs[p["m"]])
     monkeypatch.setattr(
-        "aiter.ops.flydsl.comm_fused_moe_host.comm_fused_shape", lambda **kw: None
+        "aiter.ops.flydsl.moe.comm_fused_moe_host.comm_fused_shape", lambda **kw: None
     )
     weights = engine_mod.MoeWeights(
         torch.empty(16, 64, 128, dtype=dtypes.fp4x2, device="meta"),
@@ -877,7 +877,7 @@ def test_engine_supports_reports_unserved_counts(monkeypatch):
 def test_engine_refuses_a_raw_group_before_building(monkeypatch):
     """The runner set refuses a context in the engine's preflight, where a refusal on
     one rank raises on all of them, so no rank enters the collective build."""
-    from aiter.ops.flydsl import comm_fused_moe_host as host
+    from aiter.ops.flydsl.moe import comm_fused_moe_host as host
 
     made, sized = [], []
     monkeypatch.setattr(host, "_LazyRunners", lambda *args: made.append(args))

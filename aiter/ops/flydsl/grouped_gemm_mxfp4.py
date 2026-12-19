@@ -10,7 +10,7 @@ import os
 import flydsl.expr as fx
 import torch
 
-from .kernels.mega_moe_gfx1250.types import Stage2ScatterContext
+from .kernels.moe.mega_moe_gfx1250.types import Stage2ScatterContext
 from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 
 _SUPPORTED_CLUSTER_M = (1, 2, 4)

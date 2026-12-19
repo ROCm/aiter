@@ -35,11 +35,11 @@ from .gemm_common_gfx1250 import (
     workgroup_barrier,
 )
 from .kernels_common import ceildiv
-from .mega_moe_gfx1250.tdm_gather_shim import (
+from .moe.mega_moe_gfx1250.tdm_gather_shim import (
     make_tensor_gather_descriptor,
     tensor_store_gather,
 )
-from .mega_moe_gfx1250.types import (
+from .moe.mega_moe_gfx1250.types import (
     COMBINE_CHUNK,
     COMBINE_SCALE_BLOCK,
     COMBINE_SCALE_LINE,

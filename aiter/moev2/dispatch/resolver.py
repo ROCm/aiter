@@ -22,7 +22,7 @@ import math
 from dataclasses import dataclass, replace
 
 from aiter import ActivationType, QuantType, dtypes, logger
-from aiter.ops.flydsl.moe_common import (
+from aiter.ops.flydsl.moe.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
     GateMode,

@@ -176,8 +176,8 @@ from aiter.moev2.shapes import (  # noqa: F401
     get_padded_M,
     nextPow2,
 )
-from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
-from aiter.ops.flydsl.moe_common import (
+from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250.types import Stage2ScatterContext
+from aiter.ops.flydsl.moe.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
     GateMode,
@@ -185,7 +185,7 @@ from aiter.ops.flydsl.moe_common import (
     _mxfp4_intermediate_enabled,
     get_flydsl_activation_name,
 )
-from aiter.ops.flydsl.mxfp4_kname import (  # noqa: F401
+from aiter.ops.flydsl.moe.mxfp4_kname import (  # noqa: F401
     _is_mxfp4_kname,
     _parse_mxfp4_g1_kname,
     _parse_mxfp4_g2_kname,
@@ -1109,9 +1109,9 @@ def fused_moe_(
 
 
 # Tuned rows of the gfx942 FP8 block-scale FlyDSL whole-MoE backend
-# (aiter.ops.flydsl.fused_moe_fp8_blockscale_gfx942).
+# (aiter.ops.flydsl.moe.fused_moe_fp8_blockscale_gfx942).
 _FLYDSL_BLOCKSCALE_KERNEL_PREFIX = "impl__flydsl_gfx942_fp8_blockscale__"
-_FLYDSL_BLOCKSCALE_MODULE = "aiter.ops.flydsl.fused_moe_fp8_blockscale_gfx942"
+_FLYDSL_BLOCKSCALE_MODULE = "aiter.ops.flydsl.moe.fused_moe_fp8_blockscale_gfx942"
 
 
 def _is_flydsl_blockscale_metadata(metadata) -> bool:
@@ -1245,7 +1245,9 @@ def _fused_moe_impl(
             raise ValueError(
                 "HERD routing requires unmasked routes and doweight_stage1=False"
             )
-        from aiter.ops.flydsl.kernels.moe_herd_route_psum import HERD_ROUTE_BLOCK
+        from aiter.ops.flydsl.kernels.moe.routing.moe_herd_route_psum import (
+            HERD_ROUTE_BLOCK,
+        )
 
         if M > HERD_ROUTE_BLOCK:
             raise ValueError(
@@ -1380,7 +1382,7 @@ def _fused_moe_impl(
         )
 
     grouped_a8w4_out = None
-    from aiter.ops.flydsl.grouped_moe_gfx1250 import grouped_gemm_gfx1250_a8w4
+    from aiter.ops.flydsl.moe.grouped_moe_gfx1250 import grouped_gemm_gfx1250_a8w4
 
     default_situ_beta, default_situ_linear_beta = (
         (DEFAULT_SITUV2_BETA, DEFAULT_SITUV2_LINEAR_BETA)
@@ -1654,7 +1656,7 @@ def _fused_moe_impl(
         if _is_flydsl_blockscale_metadata(metadata):
             # The tuned row covers a token bucket; this call's own sizes and
             # layouts may still be out of the backend's reach.
-            from aiter.ops.flydsl.fused_moe_fp8_blockscale_gfx942 import (
+            from aiter.ops.flydsl.moe.fused_moe_fp8_blockscale_gfx942 import (
                 call_unsupported_reason,
             )
 
@@ -3296,7 +3298,7 @@ def _mxmoe_opus_cfg_unsupported(
         return "OPUS requires inter_dim >= 256 and divisible by 128"
     if model_dim % launch.instance.block_n:
         return f"model_dim must be divisible by OPUS block_n={launch.instance.block_n}"
-    from aiter.ops.flydsl.mxfp4_gemm1_kernels import _assert_supported
+    from aiter.ops.flydsl.moe.mxfp4_gemm1_kernels import _assert_supported
 
     try:
         _assert_supported(
@@ -3572,7 +3574,7 @@ def _deterministic_metadata(
     without split-K, skipping dropped routes in the reduction. Only the tile
     height grows with the token count, which does not change a row's reduction.
     """
-    from aiter.ops.flydsl.moe_kernels import get_flydsl_kernel_params
+    from aiter.ops.flydsl.moe.moe_kernels import get_flydsl_kernel_params
 
     block_m = _deterministic_block_m(tokens)
     # The a8w4 stage-1 kernels read gate/up-interleaved weights (_gui). The tile
@@ -3620,7 +3622,7 @@ def _limit_row_clamps_silu(cfg, gfx, q_type, q_dtype_w) -> bool:
     if name1.startswith("impl__flydsl_gfx942__"):
         if gfx != "gfx942" or q_dtype_w != dtypes.fp8:
             return False
-        from aiter.ops.flydsl.fused_moe_gfx942 import runs_clamped_silu
+        from aiter.ops.flydsl.moe.fused_moe_gfx942 import runs_clamped_silu
 
         return runs_clamped_silu(name1, q_type)
     return not (
@@ -4535,7 +4537,7 @@ def get_2stage_cfgs(
         cfg_name1 = ""
         blockscale_impl_row = False
     if blockscale_impl_row:
-        from aiter.ops.flydsl.fused_moe_gfx942 import (
+        from aiter.ops.flydsl.moe.fused_moe_gfx942 import (
             BLOCK_SCALE_SORTED_CONFIG,
             config_runs,
             row_config,
@@ -4642,7 +4644,7 @@ def get_2stage_cfgs(
         _FLYDSL_BLOCKSCALE_KERNEL_PREFIX
     )
     if flydsl_blockscale_row:
-        from aiter.ops.flydsl.fused_moe_fp8_blockscale_gfx942 import (
+        from aiter.ops.flydsl.moe.fused_moe_fp8_blockscale_gfx942 import (
             dispatch_unsupported_reason,
         )
 
@@ -4758,7 +4760,7 @@ def get_2stage_cfgs(
             or intermediate_pad
         )
     ):
-        from aiter.ops.flydsl.fused_moe_gfx942 import default_config
+        from aiter.ops.flydsl.moe.fused_moe_gfx942 import default_config
 
         flydsl_config = default_config(token)
         kernel_name1 = make_fused_moe_impl_kernel_name("flydsl_gfx942", flydsl_config)
@@ -5072,7 +5074,7 @@ def get_2stage_cfgs(
         # block_size_M that disagrees is rejected in _fused_moe_impl, because
         # the only other check (FHMoE) does not cover this path and stage1
         # would otherwise run on the mismatched layout.
-        from aiter.ops.flydsl.moe_kernels import flydsl_kernel_name
+        from aiter.ops.flydsl.moe.moe_kernels import flydsl_kernel_name
 
         _out_str = "bf16"
         _tile_m = 16 if token < 2048 else 32 if token < 16384 else 64
@@ -5339,7 +5341,7 @@ def get_2stage_cfgs(
         _out_str = "bf16"
         _tile_m = 16 if token < 2048 else 32 if token < 16384 else 64
         _tile_n = _tile_k = 128
-        from aiter.ops.flydsl.moe_kernels import flydsl_kernel_name
+        from aiter.ops.flydsl.moe.moe_kernels import flydsl_kernel_name
 
         kn1 = flydsl_kernel_name(1, "bf16", "int4", _out_str, _tile_m, _tile_n, _tile_k)
         kn2 = flydsl_kernel_name(
@@ -5443,7 +5445,7 @@ def get_2stage_cfgs(
         return _make_mxfp4_metadata(_kn1, _kn2, gate_mode, 0, block_m=_bm)
 
     if use_mxfp4_flydsl:
-        from aiter.ops.flydsl.moe_kernels import (
+        from aiter.ops.flydsl.moe.moe_kernels import (
             flydsl_kernel_name,
             get_flydsl_kernel_params,
             pick_flydsl_stage2_tile_k,

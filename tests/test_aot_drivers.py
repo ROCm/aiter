@@ -190,7 +190,7 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
             )
         self.assertEqual(len({job["kernel_name"] for job in jobs}), len(jobs))
         # The prefill instances (8192, 16384, 32768) build the large-input kernel too, for both quants.
-        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import LARGE_M_MTPRS
+        from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_config import LARGE_M_MTPRS
 
         self.assertEqual(
             {job["mtpr"] for job in ep4 if job["mtpr"] in LARGE_M_MTPRS},
@@ -245,7 +245,7 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
 
     def test_m31_ep4_profile(self):
         from aiter.aot.flydsl import mega_moe
-        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_config import (
             fused_layout_supported,
         )
 
@@ -285,7 +285,7 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
 
     def test_r1_v3_profile(self):
         from aiter.aot.flydsl import mega_moe
-        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_config import (
             fused_layout_supported,
         )
 
@@ -328,7 +328,7 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
 
     def test_v41_flash_ep2_profile(self):
         from aiter.aot.flydsl import mega_moe
-        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import LARGE_M_MTPRS
+        from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_config import LARGE_M_MTPRS
 
         ep2 = [
             job
@@ -386,7 +386,7 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
         opt-in, combine_wire="fp8"), the others take the staged route.
         """
         from aiter.aot.flydsl import mega_moe
-        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_config import (
             SMALL_M_ONLY_LAYOUTS,
             V41_FLASH_DRAFT_LAYOUTS,
             large_m_layout_mtpr,
@@ -445,7 +445,7 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
         builds its large-input kernel there, under kernel names of their own; A8W4 does not.
         """
         from aiter.aot.flydsl import mega_moe
-        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_config import (
             large_m_layout_mtpr,
         )
 
@@ -500,7 +500,7 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
                 (job["experts_per_rank"], job["inter_dim"], job["topk"]),
                 (48, 2304, 6),
             )
-        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import LARGE_M_MTPRS
+        from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_config import LARGE_M_MTPRS
 
         # Both quants build the large-input kernel at the prefill MTPRs.
         for quant in ("a8w4", "a4w4"):
@@ -519,7 +519,7 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
         and EP4, and MegaMoEV2 built with them. No other profile takes the norm or separated W1.
         """
         from aiter.aot.flydsl import mega_moe
-        from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_config import (
             LARGE_M_MTPRS,
             MUSE_SPARK_EP4_LAYOUT,
             MUSE_SPARK_EP8_LAYOUT,

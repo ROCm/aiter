@@ -516,8 +516,8 @@ def _fhmoe_widened(info, call):
 
     from aiter import ActivationType, QuantType, dtypes
     from aiter.moev2.segments.flydsl_fhmoe import _valid_fhmoe_kernel_geometry
-    from aiter.ops.flydsl import moe_kernels
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe import moe_kernels
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     args, kwargs = call
     if (
@@ -571,8 +571,8 @@ def _legacy_fhmoe(tuner, info, call):
     `block_m` of its stage 1 registry (it keeps the row's), for the calls of its
     contract (`_matches`), with the widening (`_fhmoe_widened`): `(candidates,
     dropped reasons)`; the widening counts as a known reason where it adds any."""
-    from aiter.ops.flydsl.moe_common import GateMode
-    from aiter.ops.flydsl.moe_kernels import get_flydsl_stage1_kernels
+    from aiter.ops.flydsl.moe.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_kernels import get_flydsl_stage1_kernels
 
     tf = _tune_fhmoe()
     args, kwargs = call
@@ -648,7 +648,7 @@ def _legacy_e2e(tuner, info, call):
 
     from aiter import ActivationType, QuantType
     from aiter.fused_moe_registry import make_fused_moe_impl_kernel_name
-    from aiter.ops.flydsl.fused_moe_gfx942 import (
+    from aiter.ops.flydsl.moe.fused_moe_gfx942 import (
         _ACTIVATION_STR,
         _QUANT_TYPE_STR,
         Config,

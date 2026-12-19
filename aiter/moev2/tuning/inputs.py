@@ -25,7 +25,7 @@ from dataclasses import dataclass, replace
 import torch
 
 from aiter import ActivationType, QuantType, dtypes
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe.moe_common import GateMode
 from aiter.ops.moe_limits import caller_swiglu_limit
 
 from .. import api
@@ -463,7 +463,7 @@ def _act_qdq(x, intermediate=False):
 def _build_fhmoe(problem, seed, device):
     import torch.nn.functional as F
 
-    from aiter.ops.flydsl.moe_kernels import runtime_swiglu_limit
+    from aiter.ops.flydsl.moe.moe_kernels import runtime_swiglu_limit
     from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
 
     w_fmt = _fhmoe_format(problem)

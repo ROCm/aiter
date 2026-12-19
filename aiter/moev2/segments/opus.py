@@ -25,7 +25,7 @@ import os
 import re
 
 from aiter import ActivationType, dtypes
-from aiter.ops.flydsl.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
+from aiter.ops.flydsl.moe.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
 from aiter.ops.opus import moe_stage2_a8w4 as _opus_a8w4
 from aiter.ops.opus.moe_stage1_a8w4 import (
     opus_a8w4_stage1_wrapper as _opus_a8w4_stage1_wrapper,

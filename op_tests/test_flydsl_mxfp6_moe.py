@@ -77,10 +77,10 @@ from aiter.ops.flydsl import (
     prepare_mxfp6_moe_packed_weights,
     prepare_mxfp6_moe_weights,
 )
-from aiter.ops.flydsl.mxfp6_moe import kernels as mk
-from aiter.ops.flydsl.mxfp6_moe import op as mxfp6_moe
-from aiter.ops.flydsl.mxfp6_moe import policy
-from aiter.ops.flydsl.mxfp6_moe import quant as q
+from aiter.ops.flydsl.moe.mxfp6_moe import kernels as mk
+from aiter.ops.flydsl.moe.mxfp6_moe import op as mxfp6_moe
+from aiter.ops.flydsl.moe.mxfp6_moe import policy
+from aiter.ops.flydsl.moe.mxfp6_moe import quant as q
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 SUPPORTED_GFX = list(mxfp6_moe.SUPPORTED_GFX)

@@ -124,15 +124,15 @@ def parse_csv(
     ``swiglu_limit`` defaults to AITER_MXFP4_TUNE_SWIGLU_LIMIT, else the
     activation default.
     """
-    from aiter.ops.flydsl.moe_common import (
+    from aiter.ops.flydsl.moe.moe_common import (
         DEFAULT_SITUV2_BETA,
         DEFAULT_SITUV2_LINEAR_BETA,
         _flydsl_stage2_fp8_enabled,
         _mxfp4_intermediate_enabled,
         resolve_swiglu_limit,
     )
-    from aiter.ops.flydsl.mxfp4_gemm2_kernels import _epilog_of
-    from aiter.ops.flydsl.mxfp4_kname import (
+    from aiter.ops.flydsl.moe.mxfp4_gemm2_kernels import _epilog_of
+    from aiter.ops.flydsl.moe.mxfp4_kname import (
         _is_mxfp4_kname,
         _parse_mxfp4_g1_kname,
         _parse_mxfp4_g2_kname,
@@ -387,7 +387,7 @@ def _dummy(nbytes=256):
 
 
 def _compile_stage1(job):
-    from aiter.ops.flydsl.mxfp4_gemm1_kernels import flydsl_mxfp4_gemm1
+    from aiter.ops.flydsl.moe.mxfp4_gemm1_kernels import flydsl_mxfp4_gemm1
 
     d = _dummy()
     flydsl_mxfp4_gemm1(
@@ -437,7 +437,7 @@ def _compile_stage1(job):
 
 
 def _compile_stage2(job):
-    from aiter.ops.flydsl.mxfp4_gemm2_kernels import flydsl_mxfp4_gemm2
+    from aiter.ops.flydsl.moe.mxfp4_gemm2_kernels import flydsl_mxfp4_gemm2
 
     epilog = job["epilog"]
     mxfp4out = epilog == "nonatomic_mxfp4"
@@ -473,7 +473,7 @@ def _compile_stage2(job):
 def _compile_v2_stage2(job):
     import torch
 
-    from aiter.ops.flydsl.kernels.mxmoe_dispatcher import mxfp4_moe_gemm2
+    from aiter.ops.flydsl.kernels.moe.mxmoe_dispatcher import mxfp4_moe_gemm2
 
     d = _dummy()
     bias = _dummy(max(256, job["NE"] * job["N_OUT"] * 4))
@@ -566,7 +566,7 @@ def _compile_v2_stage2(job):
         stream=0,
     )
     if job["epilog"] == "reduce":
-        from aiter.ops.flydsl.moe_kernels import _run_moe_reduction
+        from aiter.ops.flydsl.moe.moe_kernels import _run_moe_reduction
 
         _run_moe_reduction(
             target,

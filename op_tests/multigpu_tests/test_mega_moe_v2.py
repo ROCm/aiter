@@ -110,8 +110,8 @@ import torch.nn.functional as F
 import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
-from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
-from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+from aiter.ops.flydsl.kernels.moe.mega_moe import MegaMoEV2
+from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_config import (
     BF16_RETURN_LAYOUTS,
     FUSED_TOKEN_BUCKETS,
     LARGE_M_MTPRS,
@@ -126,7 +126,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     nearest_token_bucket,
     small_m_cu_supported,
 )
-from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
+from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_small_m import (
     _CACHED_W_MIN_ROWS,
     _HOT_EXPERT_MIN_ROWS,
     _fp8_rows_min_rows,
@@ -2114,8 +2114,8 @@ def _shared_in_expert(device, seed):
     32x32-block E8M0 scales, and its dense launches (group-32 MXFP8 GEMMs, clamped SiLU-mul).
     """
     from aiter import silu_and_mul
-    from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
-    from aiter.ops.flydsl.kernels.mega_moe.weights import SharedExpertInput
+    from aiter.ops.flydsl.kernels.moe.mega_moe.quant import per_1x32_mx_quant
+    from aiter.ops.flydsl.kernels.moe.mega_moe.weights import SharedExpertInput
     from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale
 
     net = NETWORKS["v41_flash"]
@@ -2208,7 +2208,7 @@ def _shared_in_expected_fused(moe, n, max_tokens):
     the route and the dense tuned table rather than the runtimes' own shared_in_ready: the small-input route at a
     bucket without tok_done where the dense gate_up / down kernels are ones the tiles reproduce, and the
     large-input route."""
-    from aiter.ops.flydsl.kernels.mega_moe.v41_shared_expert import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.v41_shared_expert import (
         dense_gate_up_ksplit,
     )
 

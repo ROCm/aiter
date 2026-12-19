@@ -5,11 +5,11 @@ import pytest
 import torch
 
 from aiter.jit.utils.chip_info import get_gfx
-from aiter.ops.flydsl.grouped_moe_gfx1250 import (
+from aiter.ops.flydsl.kernels.moe.routing.moe_route_maps import DROPPED_ROUTE_ROW
+from aiter.ops.flydsl.moe.grouped_moe_gfx1250 import (
     _tdm_align_up,
     fused_route_psum_remap,
 )
-from aiter.ops.flydsl.kernels.moe_route_maps import DROPPED_ROUTE_ROW
 
 
 @pytest.mark.skipif(

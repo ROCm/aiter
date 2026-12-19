@@ -13,7 +13,7 @@ import torch
 import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx
-from aiter.ops.flydsl.moe_kernels import flydsl_moe_topids_to_rows
+from aiter.ops.flydsl.moe.moe_kernels import flydsl_moe_topids_to_rows
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 
@@ -128,12 +128,12 @@ def test_tp_route_capacity_and_boundary(experts, monkeypatch):
     """Exercise both sides of the capacity-dependent public dispatch gate."""
     if not torch.cuda.is_available() or get_gfx() != "gfx1250":
         pytest.skip("gfx1250 TP histogram dispatch required")
-    from aiter.ops.flydsl import moe_kernels
-    from aiter.ops.flydsl.kernels.moe_route_maps import (
+    from aiter.ops.flydsl.kernels.moe.routing.moe_route_maps import (
         MAX_ROUTE_BUCKETS,
         tp_route_bucket_capacity,
         tp_route_min_routes,
     )
+    from aiter.ops.flydsl.moe import moe_kernels
 
     capacity = tp_route_bucket_capacity(experts)
     assert experts <= capacity <= 4096 and capacity % 256 == 0
@@ -164,7 +164,7 @@ def test_wide_tp_route_changed_graph_inputs(experts):
     """Real top-16 IDs, then all dropped/hot inputs and changed preset offsets."""
     if not torch.cuda.is_available() or get_gfx() != "gfx1250":
         pytest.skip("gfx1250 TP routing required")
-    from aiter.ops.flydsl.kernels.moe_route_maps import tp_route_min_routes
+    from aiter.ops.flydsl.kernels.moe.routing.moe_route_maps import tp_route_min_routes
 
     routes = tp_route_min_routes(experts) if experts <= 4096 else 4096
     tokens = (routes + 15) // 16
@@ -192,7 +192,9 @@ def test_wide_tp_route_changed_graph_inputs(experts):
 
 
 def test_tp_route_capacity_rejects_invalid_experts():
-    from aiter.ops.flydsl.kernels.moe_route_maps import tp_route_bucket_capacity
+    from aiter.ops.flydsl.kernels.moe.routing.moe_route_maps import (
+        tp_route_bucket_capacity,
+    )
 
     for experts in (-1, 0, 4097):
         with pytest.raises(ValueError, match="bucket count out of range"):

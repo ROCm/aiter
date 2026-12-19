@@ -1045,7 +1045,7 @@ def _make_fhmoe_call(case):
     routed experts per token plus the shared one, `swiglu_limit` 10."""
     import torch
 
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     sys.path.insert(0, str(_REPO / "op_tests"))
     import test_fhmoe

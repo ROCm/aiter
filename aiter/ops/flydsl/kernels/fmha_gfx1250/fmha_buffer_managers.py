@@ -60,7 +60,7 @@ from flydsl.expr.rocdl.cdna5 import (
 )
 
 from aiter.ops.flydsl.kernels import buffer_ops
-from aiter.ops.flydsl.kernels.mega_moe_gfx1250.tdm_gather_shim import (
+from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250.tdm_gather_shim import (
     make_tensor_gather_descriptor,
 )
 

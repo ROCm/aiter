@@ -27,7 +27,7 @@ from aiter.fused_moe_registry import (
     make_fused_moe_impl_kernel_name,
     resolve_fused_moe_impl,
 )
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe.moe_common import GateMode
 from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT, caller_swiglu_limit
 
 from .. import hooks
@@ -145,7 +145,11 @@ def _default_config(p, prefill=False):
     other than fnuz FP8 (the FP8 dtype it runs), a shape the config does not run, or a
     caller's `block_size_M` other than its BLOCK_M (but for per_1x128, whose row block
     is internal to the backend)."""
-    from aiter.ops.flydsl.fused_moe_gfx942 import Config, config_runs, default_config
+    from aiter.ops.flydsl.moe.fused_moe_gfx942 import (
+        Config,
+        config_runs,
+        default_config,
+    )
 
     if p.out_dtype != dtypes.bf16:
         return None
@@ -222,7 +226,7 @@ def gfx942_blockscale(p, row, logs, found):
         )
         logs.append((logging.INFO, line))
         return None, None
-    from aiter.ops.flydsl.fused_moe_gfx942 import (
+    from aiter.ops.flydsl.moe.fused_moe_gfx942 import (
         BLOCK_SCALE_SORTED_CONFIG,
         config_runs,
         row_config,
@@ -354,7 +358,11 @@ class WholeGraph(Segment):
         gelu = p.activation.activation == ActivationType.Gelu
         if not (bf16 or fp8) or _flydsl_unsupported(p, True, gelu) is not None:
             return ()
-        from aiter.ops.flydsl.fused_moe_gfx942 import Config, _Problem, get_tune_space
+        from aiter.ops.flydsl.moe.fused_moe_gfx942 import (
+            Config,
+            _Problem,
+            get_tune_space,
+        )
 
         s = p.shape
         probe = _Problem(
@@ -393,7 +401,7 @@ class WholeGraph(Segment):
         applies a Swiglu clamp CK and ASM do not (`flydsl_applies_swiglu`; the prefill
         pipeline for per_1x128, whose decode and batch-1 kernels run no Swiglu), if the
         backend runs the call (`_default_config`); None elsewhere."""
-        from aiter.ops.flydsl.fused_moe_gfx942 import Config
+        from aiter.ops.flydsl.moe.fused_moe_gfx942 import Config
 
         if flydsl_clamps_by_default(p):
             config = _default_config(p)

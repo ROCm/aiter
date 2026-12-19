@@ -34,19 +34,19 @@ from aiter.fused_moe import (
     stage2_uses_route_reduce,
 )
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
-from aiter.ops.flydsl.comm_fused_moe_host import (
-    ShapeKey,
-    config_name,
-    config_record,
-    create_runner,
-    get_gpu_model,
-)
-from aiter.ops.flydsl.kernels.comm_fused_moe.gfx950.a8w4.config import (
+from aiter.ops.flydsl.kernels.moe.comm_fused_moe.gfx950.a8w4.config import (
     DirectConfig,
     MegakernelConfig,
     PipelineConfig,
     Shape,
     WindowConfig,
+)
+from aiter.ops.flydsl.moe.comm_fused_moe_host import (
+    ShapeKey,
+    config_name,
+    config_record,
+    create_runner,
+    get_gpu_model,
 )
 from aiter.ops.quant import (
     mxfp4_moe_sort_fwd,
@@ -617,7 +617,7 @@ def candidate_configs(
 def production_config(shape: ShapeKey, token: int, family: str):
     """Return the existing winner, allowing explicit families to bootstrap."""
 
-    from aiter.ops.flydsl.comm_fused_moe_host import winners_for
+    from aiter.ops.flydsl.moe.comm_fused_moe_host import winners_for
 
     try:
         current = winners_for(shape).get(token)
