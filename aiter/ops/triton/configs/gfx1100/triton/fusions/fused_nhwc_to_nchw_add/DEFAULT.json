@@ -1,0 +1,17 @@
+{
+    "C_LEQ_320": {
+        "BLOCK_P": 32,
+        "BLOCK_C": 32,
+        "num_warps": 2
+    },
+    "C_LEQ_640": {
+        "BLOCK_P": 32,
+        "BLOCK_C": 64,
+        "num_warps": 1
+    },
+    "any": {
+        "BLOCK_P": 128,
+        "BLOCK_C": 32,
+        "num_warps": 4
+    }
+}
