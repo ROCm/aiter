@@ -7,11 +7,12 @@ The kernels' numbers are checked on GPUs by op_tests/test_mega_moe_shared_expert
 launches and FP32, one GPU) and op_tests/multigpu_tests/test_mega_moe_v2.py --suite routes (its [SHARED_IN] check).
 """
 
+import ast
 import contextlib
-import csv
 import dataclasses
-import os
+import fnmatch
 import types
+from pathlib import Path
 
 import pytest
 from mori_stand_in import install_mori_stand_in
@@ -159,23 +160,6 @@ def test_input_contract():
         assert "clamped SiLU-mul" in shared_in_limit_violation(**kw), act
 
 
-@pytest.mark.parametrize(
-    "gate_up, expected",
-    [(1, 1), (2, 2), (4, 4), (5, 5), (3, 1), (8, 1), (0, 1)],
-)
-def test_dense_split_follows_the_tuned_table(monkeypatch, gate_up, expected):
-    def split(rows, n, k):
-        assert (n, k) == (2 * INTER_DIM, MODEL_DIM)
-        return gate_up
-
-    monkeypatch.setattr(shared_expert, "dense_kernel_ksplit", split)
-    assert shared_expert.dense_gate_up_ksplit(48, MODEL_DIM, INTER_DIM) == expected
-    narrow = expected if expected in (1, 2) else 1
-    assert (
-        shared_expert.dense_gate_up_ksplit(48, MODEL_DIM, INTER_DIM, (1, 2)) == narrow
-    )
-
-
 @pytest.mark.parametrize("model_dim, splits", [(5120, (1, 2, 4, 5)), (7168, (1, 2, 4))])
 def test_ksplits_divide_the_k_steps(model_dim, splits):
     """The tiles run a K split whose slices are whole 128-K steps (V4-Pro's 56 take no 5)."""
@@ -219,87 +203,6 @@ def test_table_holds_splits_the_tiles_run():
             assert split > 1 and split in splits, key
             assert first > end + 1 or split != prev, key
             end, prev = last, split
-
-
-@pytest.mark.parametrize(
-    "name, expected",
-    [
-        ("flydsl_bmm_mxfp8_mfma_t48x64x512_w1x4_nb4_sk2_bd2_xcd", 2),
-        ("flydsl_bmm_mxfp8_mfma_t16x32x256_w1x1_nb8_sk1_bd3_nt_sps", 1),
-        ("flydsl_bmm_mxfp8_mfma_t16x16x256_w1x1_nb6_sk4_nt_sps", 4),
-        ("flydsl_mxpsh_96x128x256_F8_F8_B16_w0_x4_sk1_pf", 1),
-        ("flydsl_mxpsh_16x32x512_F8_F8_B16_w0_x0_sk1_pf_nt", 1),
-        ("flydsl_mxfp8_8w_256x256x128_F8_F8_B16_4x4", 1),
-        # The 8-wave kernel's K split of its tail columns (an FP32 workspace and a reduce): another order.
-        ("flydsl_mxfp8_8w_256x256x128_F8_F8_B16_2x8_ns4", 0),
-        ("flydsl_mxfp8_8w_256x256x128_F8_F8_B16_4x4_ks2", 0),  # not an 8-wave name
-        ("flydsl_mxfp8_4w_256x256x128_F8_F8_B16_xcd1_nt", 1),
-        ("flydsl_mxfp8_4w_256x256x128_F8_F8_B16_xcd0", 1),
-        ("flydsl_mxfp8_4w_256x256x128_F8_F8_B16_xcd1_sk2", 0),  # not a 4-wave name
-        # The K-wave decode kernel: its K-waves' slices, summed in wave order.
-        ("flydsl_mxfp8_kw_48x96_kw4_d3_F8_F8_B16", 4),
-        ("flydsl_mxfp8_kw_96x96_kw2_d2_F8_F8_B16", 2),
-        ("flydsl_mxfp8_kw_48x96_kw4_d3_F8_F8_F32", 0),  # not a K-wave name
-        # The decode split-K kernel: its workgroups' slices, summed in split order; 8 splits the tiles do not run.
-        ("flydsl_mxfp8_decsk_t32x128x128_w1x4_sk4_bd2", 4),
-        ("flydsl_mxfp8_decsk_t64x128x128_w1x4_sk4_bd2", 4),
-        ("flydsl_mxfp8_decsk_t64x128x128_w1x4_sk2_bd2", 2),
-        ("flydsl_mxfp8_decsk_t80x128x128_w1x4_sk2_bd2", 2),
-        ("flydsl_mxfp8_decsk_t48x192x128_w1x4_sk5_bd2", 5),
-        ("flydsl_mxfp8_decsk_t48x192x128_w1x4_sk8_bd2", 0),
-        ("flydsl_mxfp8_decsk_t64x128x256_w1x4_sk4_bd2", 0),  # not a decsk name
-        # A family the tiles are not checked against.
-        ("flydsl_newfamily_t16x32x128_sk1", 0),
-        ("some_kernel_without_a_split", 0),
-        ("", 0),
-    ],
-)
-def test_dense_split_names(monkeypatch, name, expected):
-    import aiter.ops.gemm_op_a8w8 as gemm
-
-    assert shared_expert.kernel_name_ksplit(name) == expected
-    monkeypatch.setattr(
-        gemm, "get_mxscale_bpreshuffle_config", lambda *a: {"kernelName": name}
-    )
-    assert shared_expert.dense_kernel_ksplit(64, 2 * INTER_DIM, MODEL_DIM) == expected
-    monkeypatch.setattr(gemm, "get_mxscale_bpreshuffle_config", lambda *a: None)
-    assert shared_expert.dense_kernel_ksplit(64, 2 * INTER_DIM, MODEL_DIM) == 0
-
-
-def _v41_tuned_rows():
-    path = os.path.join(
-        os.path.dirname(aot_cache.__file__),
-        "..",
-        "..",
-        "configs",
-        "model_configs",
-        "dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv",
-    )
-    with open(path, newline="") as f:
-        return [
-            row
-            for row in csv.DictReader(f)
-            if row["gfx"] == "gfx950" and row["w_scale_block"] == "32x32"
-        ]
-
-
-def test_v41_tuned_rows_are_ones_the_tiles_reproduce():
-    """A V4.1-Flash tuned row of up to 512 rows names a kernel family op_tests/test_mega_moe_shared_expert.py checks
-    bit for bit (gate_up unsplit or split-K in SHARED_KSPLITS, down unsplit), or one the tiles do not reproduce
-    (split 0: they run unsplit, checked against FP32). Each shape keeps at least one row the tiles reproduce.
-    """
-    shapes = {
-        (2 * INTER_DIM, MODEL_DIM): shared_expert.SHARED_KSPLITS,
-        (MODEL_DIM, INTER_DIM): (1,),
-    }
-    seen = {shape: 0 for shape in shapes}
-    for row in _v41_tuned_rows():
-        shape = (int(row["N"]), int(row["K"]))
-        if shape in shapes and int(row["M"]) <= 512:
-            ksplit = shared_expert.kernel_name_ksplit(row["kernelName"])
-            assert ksplit == 0 or ksplit in shapes[shape], row
-            seen[shape] += ksplit != 0
-    assert all(seen.values()), seen
 
 
 def test_tiles_fit_two_workgroups_a_cu():
@@ -737,3 +640,40 @@ def test_aot_caches_declare_the_shared_expert():
         for source in ("shared_expert.py", "shared_ksplit_table.py"):
             assert f"kernels/mega_moe/{source}" in AOT_CACHES[name]["sources"]
         assert not aot_cache._undeclared_env(files, AOT_CACHES[name].get("env", ()))
+
+
+def test_split_choice_reads_nothing_of_dense():
+    """No MegaMoE kernel module imports or names the dense GEMMs' kernels, their kernel names or tuned tables, or
+    the script that syncs MegaMoE's table with them: the split is the table's. (The dense launches the large-input
+    route may run, gemm_a8w8_blockscale* and silu_and_mul, choose no split.)"""
+    modules = (
+        "aiter.ops.flydsl.gemm_a8w8_mxfp8*",
+        "aiter.ops.flydsl.mxscale_preshuffle_kernels",
+        "op_tests*",
+        "sync_mega_moe_shared_ksplits",
+    )
+    names = ("*mxscale_bpreshuffle*", "parse_*kernel_name", "AITER_CONFIGS")
+    found = []
+    for path in sorted(Path(shared_expert.__file__).parent.glob("*.py")):
+        module = f"aiter.ops.flydsl.kernels.mega_moe.{path.stem}"
+        for node in ast.walk(ast.parse(path.read_text())):
+            imported, named = [], []
+            if isinstance(node, ast.Import):
+                imported = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                # Resolved as aot_cache._kernel_imports does.
+                base = module.rsplit(".", node.level)[0] if node.level else ""
+                target = ".".join(part for part in (base, node.module) if part)
+                imported = [target, *(f"{target}.{alias.name}" for alias in node.names)]
+                named = [alias.name for alias in node.names]
+            elif isinstance(node, ast.Attribute):
+                named = [node.attr]
+            elif isinstance(node, ast.Name):
+                named = [node.id]
+            for words, patterns in ((imported, modules), (named, names)):
+                found += [
+                    (path.name, node.lineno, word)
+                    for word in words
+                    if any(fnmatch.fnmatchcase(word, p) for p in patterns)
+                ]
+    assert not found, found

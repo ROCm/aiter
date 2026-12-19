@@ -25,9 +25,6 @@ It runs for every layout within the fused kernels' limits and the shared expert'
 (weights.shared_in_limit_violation); an m-tile is 32 or 64 rows (``default_shared_tile``), or a tuned 128.
 """
 
-import logging
-import re
-
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
@@ -60,8 +57,6 @@ __all__ = [
     "SHARED_ROWS",
     "SHARED_TILES",
     "default_shared_tile",
-    "dense_gate_up_ksplit",
-    "kernel_name_ksplit",
     "make_shared_gemm1",
     "make_shared_gemm2",
     "shared_gate_up_ksplit",
@@ -149,97 +144,9 @@ def shared_variants(bucket, mtpr, model_dim, inter_dim, num_cu):
     )
 
 
-# Dense group-32 MXFP8 kernel families whose split-K <N> kernels add N partial sums of K-contiguous slices, each
-# accumulated from zero over its 128-K steps in ascending K with the 16x16x128 scaled MFMA (unsplit: N = 1): the
-# order the tiles reproduce. op_tests/test_mega_moe_shared_expert.py checks the tiles bit for bit against the dense
-# launches over the V4.1-Flash tuned rows. Another family or split syntax is not assumed to match (0).
-_SPLIT_K_NAME = re.compile(r"^flydsl_(?:mxpsh|bmm_mxfp8_mfma)_.*?_sk(\d+)(?:_|$)")
-_REPORTED_NAMES = set()
-
-
 def shared_ksplits(model_dim, splits=SHARED_KSPLITS):
     """The K splits of ``splits`` GEMM1's tiles run for ``model_dim``: those whose slices are whole 128-K steps."""
     return tuple(split for split in splits if model_dim % (_STEP_K * split) == 0)
-
-
-def kernel_name_ksplit(name):
-    """The K split of the dense kernel ``name`` (a tuned row's kernelName) when the tiles reproduce it, else 0.
-
-    flydsl_mxpsh_* / flydsl_bmm_mxfp8_mfma_*: their ``_sk<N>``. flydsl_mxfp8_8w_*: 1 without ``_ns<N>``; with it
-    (N > 1) the tail columns' K is split through an FP32 workspace and a reduce, another order: 0.
-    flydsl_mxfp8_4w_*: 1 (the kernel has no K split). flydsl_mxfp8_kw_*: its ``_kw<N>`` (K-wave w sums the
-    w-th of N K-contiguous slices, the K-waves' sums are added in wave order). flydsl_mxfp8_decsk_*: its
-    ``_sk<N>`` when N is one of SHARED_KSPLITS (workgroup split s sums the s-th of N K-contiguous slices, the
-    splits' sums are added in split order), else 0.
-    """
-    name = str(name)
-    if name.startswith("flydsl_mxfp8_kw_"):
-        from aiter.ops.flydsl.gemm_a8w8_mxfp8_decode import (
-            parse_mxfp8_kwave_kernel_name,
-        )
-
-        cfg = parse_mxfp8_kwave_kernel_name(name)
-        return cfg["k_waves"] if cfg is not None else 0
-    if name.startswith("flydsl_mxfp8_decsk_"):
-        from aiter.ops.flydsl.gemm_a8w8_mxfp8_decode import (
-            parse_mxfp8_decsk_kernel_name,
-        )
-
-        cfg = parse_mxfp8_decsk_kernel_name(name)
-        split = cfg["split_k"] if cfg is not None else 0
-        return split if split in SHARED_KSPLITS else 0
-    if name.startswith("flydsl_mxfp8_4w_"):
-        from aiter.ops.flydsl.gemm_a8w8_mxfp8_4wave import (
-            parse_mxfp8_4wave_kernel_name,
-        )
-
-        return 1 if parse_mxfp8_4wave_kernel_name(name) is not None else 0
-    if name.startswith("flydsl_mxfp8_8w_"):
-        from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import (
-            parse_mxfp8_8wave_kernel_name,
-        )
-
-        cfg = parse_mxfp8_8wave_kernel_name(name)
-        return 1 if cfg is not None and cfg["n_split"] == 1 else 0
-    m = _SPLIT_K_NAME.match(name)
-    return int(m.group(1)) if m else 0
-
-
-def dense_kernel_ksplit(rows, n, k):
-    """The K split of the kernel AITER's dense group-32 MXFP8 GEMM on (16, 16)-preshuffled weights runs for
-    ``rows x k -> n`` (32x32 weight scales): ``kernel_name_ksplit`` of the tuned row the dense launch takes
-    (aiter.ops.gemm_op_a8w8.get_mxscale_bpreshuffle_config). 0: no tuned row (a heuristic kernel) or a kernel the
-    tiles are not known to reproduce (logged once a name).
-    """
-    from aiter.ops.gemm_op_a8w8 import get_mxscale_bpreshuffle_config
-
-    row = get_mxscale_bpreshuffle_config(int(rows), int(n), int(k), "32x32")
-    if row is None:
-        return 0
-    name = str(row.get("kernelName", ""))
-    split = kernel_name_ksplit(name)
-    if split == 0 and name not in _REPORTED_NAMES:
-        _REPORTED_NAMES.add(name)
-        logging.getLogger("aiter").info(
-            "[MegaMoE shared_in] rows=%d n=%d k=%d: dense kernel %r is not one the shared tiles reproduce; "
-            "those calls run the tiles unsplit (not bit for bit the dense launches)",
-            rows,
-            n,
-            k,
-            name,
-        )
-    return split
-
-
-def dense_gate_up_ksplit(rows, model_dim, inter_dim, splits=SHARED_KSPLITS):
-    """The K split GEMM1's tiles run for a ``rows``-row call: the split of the dense tuned gate_up kernel when it
-    is one of ``splits`` that ``model_dim`` takes (shared_ksplits; with an unsplit dense down kernel the tiles then
-    give the dense launches' bits), else 1
-    (an untuned shape, or a kernel the tiles do not reproduce: the tiles' own order, within the dense chain's
-    rounding). Read from AITER's live tuned table: a re-tuned row moves the split, never the fused path.
-    """
-    split = dense_kernel_ksplit(rows, 2 * inter_dim, model_dim)
-    return split if split in shared_ksplits(model_dim, splits) else 1
 
 
 def shared_lds_bytes(

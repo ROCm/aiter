@@ -16,10 +16,16 @@ The row counts cover every V4.1-Flash tuned M bucket of the gate_up (N 4608, K 5
 GEMMs up to 512 (the small-input route's rows a rank, where the kernel computes the shared expert) on both sides
 of each boundary, and a few past it. Also: a shape without 32x32 tuned rows (7168 x 3072), and V4.1-Flash rows at
 every K split the tiles take.
+
+--bitwise (by hand, never in CI: it reads the dense tuned table, through op_tests/sync_mega_moe_shared_ksplits.py)
+asserts the bits: every case whose split is the dense tuned gate_up kernel's, with an unsplit dense down kernel,
+is bitwise (all cases run, then the others are listed), at least one of them a V4.1-Flash one of up to 512 rows.
+It adds the rows at the edges of the table's ranges at this device's CU count (--dims: of those layouts only).
 """
 
 import argparse
 import itertools
+import os
 
 import flydsl.expr as fx
 import pandas as pd
@@ -29,7 +35,9 @@ import aiter
 from aiter import dtypes, silu_and_mul
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.kernels.mega_moe import shared_expert
+from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import LARGE_M_MTPRS
 from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
+from aiter.ops.flydsl.kernels.mega_moe.shared_ksplit_table import GATE_UP_KSPLITS
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale
 from aiter.ops.shuffle import shuffle_weight
@@ -253,6 +261,25 @@ def test_shared_tiles(dims, rows, tile, forced=None):
     return ret
 
 
+def edge_cases(num_cu, layouts=None):
+    """(layout, rows, None) at the edges of each range of MegaMoE's table at ``num_cu`` CUs: its first - 1, first,
+    last and last + 1 rows (up to the largest capacity), for the ``layouts`` given (default: every one).
+    """
+    cases = []
+    for (cu, model_dim, inter_dim), ranges in sorted(GATE_UP_KSPLITS.items()):
+        layout = (model_dim, inter_dim)
+        if cu == num_cu and (layouts is None or layout in layouts):
+            edges = {
+                r
+                for first, last, _ in ranges
+                for r in (first - 1, first, last, last + 1)
+            }
+            cases += [
+                (layout, r, None) for r in sorted(edges) if 1 <= r <= LARGE_M_MTPRS[-1]
+            ]
+    return cases
+
+
 def main():
     if get_gfx_runtime() not in SUPPORTED_GFX:
         aiter.logger.warning(
@@ -276,7 +303,21 @@ def main():
         "GEMM1 ring stages, GEMM2 weight lookahead, GEMM2 ring stages]]), e.g. -t 32,64,128; the large-input\n"
         "kernel's 8-wave tile is -t 64,256,512,8",
     )
+    parser.add_argument(
+        "--bitwise",
+        action="store_true",
+        help="assert the bits where the split is the dense tuned gate_up kernel's and the dense down kernel is\n"
+        "unsplit, with the edge rows of the table's ranges (by hand, never in CI)",
+    )
+    parser.add_argument(
+        "--dims",
+        type=dtypes.str2tuple,
+        nargs="*",
+        help="with --bitwise: the layouts (model_dim,inter_dim) whose edge rows run, e.g. --dims 5120,2304",
+    )
     args = parser.parse_args()
+    if args.dims and not args.bitwise:
+        parser.error("--dims selects the edge rows of --bitwise")
     # -m sets the V4.1-Flash rows; the default sweep also runs the untuned shape and every split.
     cases = [(V41_DIMS, rows, None) for rows in args.rows]
     if args.rows == ROWS:
@@ -286,14 +327,44 @@ def main():
             for rows in SPLIT_ROWS
             for split in shared_expert.shared_ksplits(V41_DIMS[0])
         ]
+    if args.bitwise:
+        from sync_mega_moe_shared_ksplits import OVERRIDES, dense_kernel_ksplit
+
+        overrides = [name for name in OVERRIDES if name in os.environ]
+        if overrides:
+            unset = ", ".join(overrides)
+            parser.error(
+                f"--bitwise reads this checkout's dense tuned table: unset {unset}"
+            )
+        num_cu = torch.cuda.get_device_properties("cuda").multi_processor_count
+        cases = list(dict.fromkeys(cases + edge_cases(num_cu, args.dims)))
     results = [
         test_shared_tiles(dims, rows, tuple(tile), forced)
         for tile, (dims, rows, forced) in itertools.product(args.tile, cases)
     ]
+    if args.bitwise:
+        for result in results:
+            (model_dim, inter_dim), rows = result["dims"], result["rows"]
+            result["dense ksplit"] = dense_kernel_ksplit(rows, 2 * inter_dim, model_dim)
+            result["expected exact"] = (
+                result["ksplit"] == result["dense ksplit"]
+                and dense_kernel_ksplit(rows, model_dim, inter_dim) == 1
+            )
     df = pd.DataFrame(results)
     aiter.logger.info(
         "shared-expert tiles vs dense (markdown):\n%s", df.to_markdown(index=False)
     )
+    if args.bitwise:
+        missed = [
+            f"dims={r['dims']} rows={r['rows']} tile={r['tile']} ksplit={r['ksplit']}"
+            for r in results
+            if r["expected exact"] and not r["bitwise"]
+        ]
+        assert not missed, "bytes differ from the dense launches:\n" + "\n".join(missed)
+        assert any(
+            r["expected exact"] and r["dims"] == V41_DIMS and r["rows"] <= 512
+            for r in results
+        ), "no V4.1-Flash case of up to 512 rows is expected bit for bit"
 
 
 if __name__ == "__main__":
