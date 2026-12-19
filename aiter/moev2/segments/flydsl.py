@@ -28,6 +28,7 @@ from aiter.ops.flydsl.moe_common import (
     GateMode,
     _flydsl_stage2_fp8_enabled,
     _mxfp4_intermediate_enabled,
+    a16wmix_w_layout,
 )
 from aiter.ops.flydsl.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
 from aiter.ops.moe_mxfp4_aux import is_mxfp4_moe_scatter_supported
@@ -858,6 +859,50 @@ def _flydsl_mxfp4_layout_is_compatible(q_dtype_a, gate_mode, gate_up_interleave=
     return (
         q_dtype_a in (dtypes.bf16, dtypes.fp4x2) and gate_mode == GateMode.SEPARATED
     ) or (q_dtype_a == dtypes.fp8 and gate_mode == GateMode.INTERLEAVE)
+
+
+def _a16w4_port_w_layout(activation):
+    """w_layout the a16w-mix port compiles for this activation, or None.
+
+    None means this activation is not the a16w4 SiTUv2 route. The string comes
+    from a16wmix_w_layout, which is also what the port is launched with.
+    """
+    if ActivationType(activation) != ActivationType.Situv2:
+        return None
+    return a16wmix_w_layout()
+
+
+def _a16w4_w1_layout_unsupported(activation, gate_mode, gate_up_interleave):
+    """Why the a16w-mix port cannot read this w1, or None.
+
+    The SiTUv2 port reads separated gate/up (GGUU) w1, the layout of
+    shuffle_weight_a16w4(w1, 16, False). It ignores gate_mode. An untagged w1
+    (gate_up_interleave None) with SEPARATED keeps running: the bytes of a GUGU
+    shuffle are not detectable.
+
+    caller_gugu below is true if either signal says GUGU. That is right for
+    the separated port only. A port that reads GUGU would have to accept a w1
+    only when gate_mode is INTERLEAVE and gate_up_interleave is True, so the
+    port_gugu branch is not a ready-made rule for it.
+    """
+    layout = _a16w4_port_w_layout(activation)
+    if layout is None:
+        return None
+    caller_gugu = (
+        GateMode(gate_mode) == GateMode.INTERLEAVE or gate_up_interleave is True
+    )
+    port_gugu = layout == "guinterleave"
+    if caller_gugu == port_gugu:
+        return None
+    if port_gugu:
+        return (
+            "separated (GGUU) w1; the a16w4 SiTUv2 kernel reads the "
+            "gate/up-interleaved layout"
+        )
+    return (
+        "gate/up-interleaved (GUGU) w1; the a16w4 SiTUv2 kernel reads the "
+        "separated layout from shuffle_weight_a16w4(w1, 16, False)"
+    )
 
 
 def _needs_swiglu_bias_support(dtype, quant_type):
