@@ -366,6 +366,138 @@ class TestOpusRowOperandLayout(unittest.TestCase):
                 self.assertEqual(self._backend_for(a, b), [expected])
 
 
+class TestSkinnySmallMRowOperandLayout(unittest.TestCase):
+    """skinny solution 3 reads only contiguous, 16-byte aligned BF16 activations,
+    weights and out of its shapes on gfx942, without bias or scales; any other
+    call under its row takes the Torch path."""
+
+    M = 4
+
+    def _backend_for(self, shape, A, B, gfx="gfx942", **kwargs):
+        row = {"libtype": "skinny", "solidx": 3, "splitK": 0, "kernelName": ""}
+        calls = []
+
+        def config(N, K, **_):
+            if (N, K) == shape:
+                return row
+            return {"libtype": "torch", "solidx": 0, "splitK": 0, "kernelName": ""}
+
+        def backend(name):
+            def run(inp, weights, *args, out=None, **_):
+                calls.append(name)
+                if out is not None:
+                    return out
+                return torch.zeros(inp.shape[0], weights.shape[0], dtype=inp.dtype)
+
+            return run
+
+        with (
+            mock.patch.object(tuned, "get_GEMM_A16W16_config", config),
+            mock.patch(
+                "aiter.ops.opus._arch._device_arch_and_cu",
+                lambda _device: (gfx, 304),
+            ),
+            mock.patch.dict(
+                tuned.solMap, {name: backend(name) for name in ("skinny", "torch")}
+            ),
+        ):
+            tuned._gemm_a16w16(A, B, **kwargs)
+        return calls
+
+    def test_operands_solution_3_cannot_read_take_torch(self):
+        M = self.M
+        bf16 = torch.bfloat16
+        for shape in tuned.SKINNY_SMALL_M_NK:
+            N, K = shape
+            A = torch.zeros(M, K, dtype=bf16)
+            W = torch.zeros(N, K, dtype=bf16)
+
+            def offset(rows, cols, elems):
+                return torch.zeros(rows * cols + elems, dtype=bf16)[elems:].view(
+                    rows, cols
+                )
+
+            cases = {
+                "contiguous": (A, W, "skinny"),
+                "W storage offset 16 bytes": (A, offset(N, K, 8), "skinny"),
+                "W padded rows": (A, torch.zeros(N, K + 1, dtype=bf16)[:, :K], "torch"),
+                "W storage offset 2 bytes": (A, offset(N, K, 1), "torch"),
+                "A storage offset 2 bytes": (offset(M, K, 1), W, "torch"),
+                "A padded rows": (torch.zeros(M, K + 8, dtype=bf16)[:, :K], W, "torch"),
+                "A transposed": (A.t().contiguous().t(), W, "torch"),
+                "fp16": (A.half(), W.half(), "torch"),
+                "M = 17": (torch.zeros(17, K, dtype=bf16), W, "torch"),
+                "W with half the K": (A, torch.zeros(N, K // 2, dtype=bf16), "torch"),
+                "W on another device": (
+                    A,
+                    torch.zeros(N, K, dtype=bf16, device="meta"),
+                    "torch",
+                ),
+            }
+            for name, (a, b, expected) in cases.items():
+                with self.subTest(shape=shape, case=name):
+                    self.assertEqual(self._backend_for(shape, a, b), [expected])
+
+    def test_out_solution_3_cannot_write_takes_torch(self):
+        M = self.M
+        bf16 = torch.bfloat16
+        for shape in tuned.SKINNY_SMALL_M_NK:
+            N, K = shape
+            A = torch.zeros(M, K, dtype=bf16)
+            W = torch.zeros(N, K, dtype=bf16)
+
+            def offset(elems):
+                return torch.zeros(M * N + elems, dtype=bf16)[elems:].view(M, N)
+
+            cases = {
+                "contiguous": (A, torch.zeros(M, N, dtype=bf16), "skinny"),
+                "storage offset 16 bytes": (A, offset(8), "skinny"),
+                "padded rows": (A, torch.zeros(M, N + 1, dtype=bf16)[:, :N], "torch"),
+                "storage offset 2 bytes": (A, offset(1), "torch"),
+                "transposed": (A, torch.zeros(N, M, dtype=bf16).t(), "torch"),
+                "fp32": (A, torch.zeros(M, N), "torch"),
+                "2 * M rows": (A, torch.zeros(2 * M, N, dtype=bf16), "torch"),
+                "batched, padded rows": (
+                    A.view(2, 2, K),
+                    torch.zeros(2, 2, N + 1, dtype=bf16)[..., :N],
+                    "torch",
+                ),
+            }
+            for name, (a, out, expected) in cases.items():
+                with self.subTest(shape=shape, case=name):
+                    self.assertEqual(
+                        self._backend_for(shape, a, W, out=out, otype=out.dtype),
+                        [expected],
+                    )
+
+    def test_bias_or_scales_take_torch(self):
+        for shape in tuned.SKINNY_SMALL_M_NK:
+            N, K = shape
+            A = torch.zeros(self.M, K, dtype=torch.bfloat16)
+            W = torch.zeros(N, K, dtype=torch.bfloat16)
+            extras = {
+                "bias": torch.zeros(N, dtype=torch.bfloat16),
+                "scale_a": torch.ones(1),
+                "scale_b": torch.ones(1),
+                "scale_c": torch.ones(1),
+            }
+            for name, value in extras.items():
+                with self.subTest(shape=shape, case=name):
+                    self.assertEqual(
+                        self._backend_for(shape, A, W, **{name: value}), ["torch"]
+                    )
+
+    def test_other_arch_takes_torch(self):
+        for shape in tuned.SKINNY_SMALL_M_NK:
+            N, K = shape
+            A = torch.zeros(self.M, K, dtype=torch.bfloat16)
+            W = torch.zeros(N, K, dtype=torch.bfloat16)
+            with self.subTest(shape=shape):
+                self.assertEqual(
+                    self._backend_for(shape, A, W, gfx="gfx950"), ["torch"]
+                )
+
+
 class TestGfx1250FlydslCandidates(unittest.TestCase):
     """GemmA16W16Tuner's FlyDSL candidates on gfx1250, with the device mocked."""
 
