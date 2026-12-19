@@ -22,6 +22,7 @@ from flydsl.expr import rocdl
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
+from ..communication_ops_utils import wave_uniform_i64
 from ..dpp_utils import swap_max_f32
 from ..kernels_common import ceildiv
 from ..mxfp4_gemm_common import lds_vec_load
@@ -32,6 +33,24 @@ _STEP_K = 128
 _SLOT = 1024
 # Cache policy (sc0|nt) of GEMM1's weight-scale loads and output stores.
 _G1_CM = 3
+
+
+def _weight_buf(w, expert, expert_bytes, w_fp8):
+    """Buffer tensor for weights; FP8 shifts the 64-bit base per expert to stay within u32 offsets."""
+    if w_fp8:
+        w_e_addr = fx.Int64(
+            wave_uniform_i64(
+                buf_base_i64(w) + fx.Int64(expert) * fx.Int64(expert_bytes)
+            )
+        )
+        return ptr_buf_tensor(w_e_addr, fx.Int32, unit_elems=4)
+    return ptr_buf_tensor(w, fx.Int32, unit_elems=4)
+
+
+def _cat_fp8_pair(chunks):
+    return Vec.from_elements(
+        [chunks[s][i] for s in range(2) for i in range(4)], fx.Int32
+    )
 
 
 def _load_w(buf, unit, soff_dw, cm, width=4):
@@ -67,7 +86,7 @@ def _lds_i32(lds_base, off, n):
 
 
 def _mfma(atom, acc, w, a, sw, sa):
-    wf = fx.make_rmem_tensor(4, fx.Int32)
+    wf = fx.make_rmem_tensor(len(w), fx.Int32)
     af = fx.make_rmem_tensor(len(a), fx.Int32)
     cf = fx.make_rmem_tensor(4, fx.Float32)
     wf.store(w)
@@ -127,7 +146,7 @@ class _Ring:
         mma,
         w_ring,
         a_ahead=True,
-        sa_halves=False
+        sa_halves=False,
     ):
         """The unrolled K loop. ``load_w(k)`` returns step ``k``'s weight loads as
         thunks and a ``finish`` giving its weights; ``w_ring`` holds the first ``pf``
@@ -229,7 +248,8 @@ def make_ring_gemm1(
     tight=0,
     sw_cm=_G1_CM,
     q_cm=_G1_CM,
-    situ=(1.0, 1.0)
+    situ=(1.0, 1.0),
+    w_fp8=False,
 ):
     """GEMM1 + ``act`` (gated_act_f32; ``situ``: SiTUv2's (beta, linear_beta)) + MXFP8 quant of one unit
     (``bm`` rows x ``tile_n // 2`` intermediate columns), traced in the kernel by the returned ``tile``; its
@@ -255,11 +275,10 @@ def make_ring_gemm1(
     sc_base = nbuf * ring.pitch
     kt2 = inter_dim // _STEP_K
     a_type = fx.Float4E2M1FN if a_fp4 else fx.Float8E4M3FN
+    w_type = fx.Float8E4M3FN if w_fp8 else fx.Float4E2M1FN
     atoms = [
         fx.make_mma_atom(
-            fx.rocdl.cdna4.MFMA_Scale(
-                16, 16, 128, fx.Float4E2M1FN, a_type, opsel_a=o, opsel_b=0
-            )
+            fx.rocdl.cdna4.MFMA_Scale(16, 16, 128, w_type, a_type, opsel_a=o, opsel_b=0)
         )
         for o in range(4)
     ]
@@ -285,7 +304,7 @@ def make_ring_gemm1(
         rows,
         row_stride,
         slot_of=None,
-        row_ok=None
+        row_ok=None,
     ):
         """``x`` / ``sx``: the token rows and their scales (``x_token`` bytes /
         ``scale_token`` 16-byte groups into them, out of bounds from ``x_bytes``);
@@ -303,7 +322,7 @@ def make_ring_gemm1(
         lane, l16, q16, wave = _lane_ids(unit_zero)
         x_view = _dma_view(x, x_bytes)
         sx_view = _dma_view(sx, x_bytes)
-        wbuf = ptr_buf_tensor(w, fx.Int32, unit_elems=4)
+        wbuf = _weight_buf(w, expert, 2 * inter_dim * model_dim, w_fp8)
         swbuf = ptr_buf_tensor(sw, fx.Int32)
 
         a_rows = []
@@ -332,14 +351,13 @@ def make_ring_gemm1(
             for _c, r, _o in sc_rows
         ]
 
-        blk0 = (
-            expert * fx.Int32(2 * inter_dim // 16)
-            + n_tile * fx.Int32(tile_n // 16)
-            + wave * fx.Int32(n_wave // 16)
-        )
+        blk0_local = n_tile * fx.Int32(tile_n // 16) + wave * fx.Int32(n_wave // 16)
+        blk0 = expert * fx.Int32(2 * inter_dim // 16) + blk0_local
+        w_blk0 = blk0_local if w_fp8 else blk0
         w_unit = [
             [
-                (blk0 + fx.Int32(2 * j + gu)) * fx.Int32(model_dim // 2)
+                (w_blk0 + fx.Int32(2 * j + gu))
+                * fx.Int32(model_dim if w_fp8 else model_dim // 2)
                 + q16 * 16
                 + l16
                 for gu in range(2)
@@ -357,7 +375,8 @@ def make_ring_gemm1(
         if w_soff:
             w_blk = [
                 [
-                    (blk0 + fx.Int32(2 * j + gu)) * fx.Int32(model_dim * 2)
+                    (w_blk0 + fx.Int32(2 * j + gu))
+                    * fx.Int32(model_dim * (4 if w_fp8 else 2))
                     for gu in range(2)
                 ]
                 for j in range(ni)
@@ -368,20 +387,24 @@ def make_ring_gemm1(
             ]
 
         def load_w(k):
-            box = [[None] * 2 for _ in range(ni)]
+            steps = (2 * k, 2 * k + 1) if w_fp8 else (k,)
+            box = [[[None] * len(steps) for _ in range(2)] for _ in range(ni)]
             pieces = []
             for j in range(ni):
                 for gu in range(2):
+                    for s, ks in enumerate(steps):
 
-                    def piece(j=j, gu=gu):
-                        if w_soff:
-                            box[j][gu] = _load_w(
-                                wbuf, lane, w_blk[j][gu] + fx.Int32(k * 256), w_cm
-                            )
-                        else:
-                            box[j][gu] = _load_w(wbuf, w_unit[j][gu], k * 256, w_cm)
+                        def piece(j=j, gu=gu, s=s, ks=ks):
+                            if w_soff:
+                                box[j][gu][s] = _load_w(
+                                    wbuf, lane, w_blk[j][gu] + fx.Int32(ks * 256), w_cm
+                                )
+                            else:
+                                box[j][gu][s] = _load_w(
+                                    wbuf, w_unit[j][gu], ks * 256, w_cm
+                                )
 
-                    pieces.append(piece)
+                        pieces.append(piece)
             if k % 2 == 0:
 
                 def scales():
@@ -403,7 +426,13 @@ def make_ring_gemm1(
                     ]
 
                 pieces.append(scales)
-            return pieces, lambda: box
+            return pieces, lambda: [
+                [
+                    _cat_fp8_pair(box[j][gu]) if w_fp8 else box[j][gu][0]
+                    for gu in range(2)
+                ]
+                for j in range(ni)
+            ]
 
         w_ring = [load_all(load_w(k)) for k in range(pf)]
         a_src = [
@@ -562,7 +591,9 @@ def make_ring_gemm1(
     return tile
 
 
-def make_ring_gemm2(*, model_dim, inter_dim, bm, bn, nw, pf, nbuf, tile_rows=None):
+def make_ring_gemm2(
+    *, model_dim, inter_dim, bm, bn, nw, pf, nbuf, tile_rows=None, w_fp8=False
+):
     """GEMM2 of one unit (``bm`` rows x ``bn`` hidden columns of an m-tile of
     ``tile_rows``, default ``bm``), traced in the kernel.
 
@@ -586,10 +617,11 @@ def make_ring_gemm2(*, model_dim, inter_dim, bm, bn, nw, pf, nbuf, tile_rows=Non
     sc_bytes = bm * inter_dim // 32
     sc_rounds = _rounds(sc_bytes, nw)
     sc_base = nbuf * ring.pitch
+    w_type = fx.Float8E4M3FN if w_fp8 else fx.Float4E2M1FN
     atoms = [
         fx.make_mma_atom(
             fx.rocdl.cdna4.MFMA_Scale(
-                16, 16, 128, fx.Float4E2M1FN, fx.Float8E4M3FN, opsel_a=o, opsel_b=0
+                16, 16, 128, w_type, fx.Float8E4M3FN, opsel_a=o, opsel_b=0
             )
         )
         for o in range(4)
@@ -597,15 +629,15 @@ def make_ring_gemm2(*, model_dim, inter_dim, bm, bn, nw, pf, nbuf, tile_rows=Non
 
     def start(*, expert, n_block, unit_zero, w, sw, w_cm):
         lane, l16, q16, wave = _lane_ids(unit_zero)
-        wbuf = ptr_buf_tensor(w, fx.Int32, unit_elems=4)
+        wbuf = _weight_buf(w, expert, model_dim * inter_dim, w_fp8)
         swbuf = ptr_buf_tensor(sw, fx.Int32)
-        blk0 = (
-            expert * fx.Int32(model_dim // 16)
-            + n_block * fx.Int32(bn // 16)
-            + wave * fx.Int32(ni)
-        )
+        blk0_local = n_block * fx.Int32(bn // 16) + wave * fx.Int32(ni)
+        blk0 = expert * fx.Int32(model_dim // 16) + blk0_local
+        w_blk0 = blk0_local if w_fp8 else blk0
         w_unit = [
-            (blk0 + fx.Int32(j)) * fx.Int32(inter_dim // 2) + q16 * 16 + l16
+            (w_blk0 + fx.Int32(j)) * fx.Int32(inter_dim if w_fp8 else inter_dim // 2)
+            + q16 * 16
+            + l16
             for j in range(ni)
         ]
         sw_unit = [
@@ -615,14 +647,16 @@ def make_ring_gemm2(*, model_dim, inter_dim, bm, bn, nw, pf, nbuf, tile_rows=Non
         sw_pairs = _w_scale_pairs(ring.kt)
 
         def load_w(k, cm, pairs):
-            box = [None] * ni
+            steps = (2 * k, 2 * k + 1) if w_fp8 else (k,)
+            box = [[None] * len(steps) for _ in range(ni)]
             pieces = []
             for j in range(ni):
+                for s, ks in enumerate(steps):
 
-                def piece(j=j):
-                    box[j] = _load_w(wbuf, w_unit[j], k * 256, cm)
+                    def piece(j=j, s=s, ks=ks):
+                        box[j][s] = _load_w(wbuf, w_unit[j], ks * 256, cm)
 
-                pieces.append(piece)
+                    pieces.append(piece)
             if k % 2 == 0:
 
                 def scales():
@@ -632,7 +666,9 @@ def make_ring_gemm2(*, model_dim, inter_dim, bm, bn, nw, pf, nbuf, tile_rows=Non
                     ]
 
                 pieces.append(scales)
-            return pieces, lambda: box
+            return pieces, lambda: [
+                _cat_fp8_pair(box[j]) if w_fp8 else box[j][0] for j in range(ni)
+            ]
 
         w_ring = [load_all(load_w(k, w_cm, sw_pairs)) for k in range(pf)]
         return (lane, l16, q16, wave, load_w, sw_pairs), w_ring

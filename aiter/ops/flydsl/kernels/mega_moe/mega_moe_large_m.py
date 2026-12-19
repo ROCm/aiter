@@ -44,6 +44,7 @@ from ..mxfp4_gemm_common import kStages
 from ..tensor_shim import (
     _preload_compiled,
     _run_compiled,
+    buf_base_i64,
     buf_copy_load,
     buf_copy_store,
     ptr_buf_tensor,
@@ -112,6 +113,7 @@ from .weights import (
     check_bindable,
     check_forward_inputs,
     contiguous_weights,
+    validate_weights,
     weight_spec,
 )
 
@@ -2695,7 +2697,7 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
     recv_cap=None, comb_inp_nbytes=None, g2_bf16_lds=False, p2p_quant_type="none", p2p_cache_mod=2,
     publish=False, p2p_row_nbytes=None, scale_stage_nbytes=0, a_dma_uniform=False, scale_close_sync=False,
     epi_lean=False, g2_as_lds=False, g2_fold=0, route_i8=False, u128=None, meta_batch=False, ret_merge=0,
-    unit_weights=False):
+    unit_weights=False, w_dtype="fp4"):
 # fmt: on
     """Build the single-unit (m_block, n_block) GEMM2 + weighted P2P scatter body.
 
@@ -2974,7 +2976,7 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
             tx_m = tx_i32 + (m_block_idx < fx.Int32(0)).select(m_block_idx, fx.Int32(0))
         if const_expr(u128_pre is not None):
             # The prefetched words past gemm2_compute_u128's: this thread's route row id and weight, its peer base.
-            pf_r = u128_pf_words(BN, NW)
+            pf_r = u128_pf_words(BN, NW, w_dtype=w_dtype)
             pre_flag, pre_pf = u128_pre[1], u128_pre[2]
         if tx_m < fx.Int32(npes):
             if const_expr(u128_pre is not None):
@@ -3031,14 +3033,14 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
                 m_block_idx // fx.Int32(2), n_block_idx, lane, wave, ROWS=SBM, BN=BN, NW=NW, INTER=INTER_MAX,
                 N_OUT=N_OUT, use_nt=use_nt, experts_per_rank=experts, as_lds_off=2 * SBM * KH_TILE_A,
                 a_look=int(u128[0]), w_groups=int(u128[1]),
-                pre=None if u128_pre is None else (u128_pre[1], u128_pre[2]))
+                pre=None if u128_pre is None else (u128_pre[1], u128_pre[2]), w_dtype=w_dtype)
         else:
             accm_vecs, _m_row, n_block_idx, _n_out_rt = gemm2_compute_v2(lds_base_i32, arg_ascale, arg_bq,
                 arg_bscale, arg_eids, arg_aq, i32_max_m_blocks, unit_bx, lane, wave, i32_inter, i32_hidden,
                 i32_kpad, i32_npad, BM=BM, BN=BN, BK=BK, use_nt=use_nt, INTER_MAX=INTER_MAX, aStages=aStages,
                 a_dtype=a_dtype, has_pad=has_pad, SBM=SBM, g2_bhoist=g2_bhoist, g2_ascale_pf=g2_ascale_pf,
                 experts_per_rank=experts, NW=NW, early_b_load=True,
-                a_dma_uniform=a_dma_uniform, a_scale_lds=g2_as_lds, fold_rows=FOLD, fold=fold)
+                a_dma_uniform=a_dma_uniform, a_scale_lds=g2_as_lds, fold_rows=FOLD, fold=fold, w_dtype=w_dtype)
         if const_expr(ahead is not None):
             ahead[2]()
         fold_accs = accm_vecs[BM // 16:]
@@ -3090,7 +3092,8 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
                 n_row0 = nd_ok.select(fx.Int32(fx.rocdl.readfirstlane(T.i32, fl[3])), fx.Int32(0))
                 words = gemm2_u128_prefetch(lds_base_i32, arg_bq, arg_bscale, arg_aq, arg_ascale,
                     nd_ok.select(nd, fx.Int32(0)), n_nb, n_e, lane, wave, ROWS=SBM, BN=BN, NW=NW, INTER=INTER_MAX,
-                    N_OUT=N_OUT, use_nt=use_nt, experts_per_rank=experts, as_lds_off=2 * SBM * KH_TILE_A)
+                    N_OUT=N_OUT, use_nt=use_nt, experts_per_rank=experts, as_lds_off=2 * SBM * KH_TILE_A,
+                    w_dtype=w_dtype)
                 r_pos = n_row0 + (tx_i32 < fx.Int32(SBM)).select(tx_i32, fx.Int32(0))
                 r_id = ptr_buf_tensor(arg_stids, fx.Int32)[r_pos]
                 r_w = ptr_buf_tensor(arg_sweights, fx.Float32)[r_pos]
@@ -3157,7 +3160,7 @@ LARGE_M_G2_CHUNK_DEFAULT = 3
 
 def large_m_kernel_specs(
     config, *, model_dim, inter_dim, topk, npes, mtpr, experts_per_rank, num_valid_max, post_norm=False,
-    post_norm_zero_centered=False,
+    post_norm_zero_centered=False, w_dtype="fp4",
 ):
     """The fused Stage2 and Combine specs of the large-input kernel (part of its compile key).
 
@@ -3430,6 +3433,9 @@ def large_m_kernel_specs(
     if k1.payload_small_blocks:
         assert k1.payload_min_blocks and k1.payload_small_tokens
         s2_spec += (("disp_pmb_small", (int(k1.payload_small_blocks), int(k1.payload_small_tokens) * topk)),)
+    if w_dtype != "fp4":
+        assert w_dtype == "fp8"
+        s2_spec += (("w_dtype", w_dtype),)
     c_spec = (
         ("blockwise", True), ("topk", topk), ("model_dim", model_dim), ("npes", npes), ("max_tok", mtpr),
         ("combine_token_bytes", 2 * model_dim),
@@ -3448,14 +3454,6 @@ def large_m_kernel_specs(
     return s2_spec, c_spec
 
 
-def _wave_uniform_i64(addr):
-    # Hoist a wave-uniform 64-bit address into SGPRs so buffer resources avoid a waterfall.
-    v = fx.Uint64(addr)
-    lo = fx.rocdl.readfirstlane(T.i32, fx.Uint32(v))
-    hi = fx.rocdl.readfirstlane(T.i32, fx.Uint32(v >> 32))
-    return (fx.Uint64(hi) << 32) | fx.Uint64(lo)
-
-
 # fmt: off
 @aot_factory("mega_moe_large_m_stage1")
 @functools.cache
@@ -3470,7 +3468,7 @@ def compile_mega_moe_stage1(
     work_shards: int = 4, payload_chunk_rows: int = 384, swiglu_limit: float = 0.0, fused_g2_chunk: int = 1,
     payload_min_blocks: int = 0, a_dtype: str = "fp8", shared_add: bool = False,
     v41_shared: int = 0, v41_shared_plan: tuple = (), w1_gate_up_separated: bool = False,
-    act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
+    act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0, w_dtype: str = "fp4",
 ):
     # act: the GEMM1 epilogue's gated activation, SiLU or SiTUv2 (Kimi-K3) with compile-time situ_beta /
     # situ_linear_beta (SiluQuantEpilogue).
@@ -3513,7 +3511,10 @@ def compile_mega_moe_stage1(
     assert NUM_ACC_N % 2 == 0 and M_REPEAT % 2 == 0
 
     assert a_dtype in ("fp8", "fp4")
+    assert w_dtype in ("fp4", "fp8")
     a_fp4 = a_dtype == "fp4"
+    w_fp8 = w_dtype == "fp8"
+    assert not (w_fp8 and a_fp4), "a4w8 is not supported"
     assert tile_k == 256, "MegaMoE v2 GEMM1 requires tile_k=256"
     A_K_STEP_BYTES = tile_k // (2 if a_fp4 else 1)
     K_ITERS = model_dim // tile_k
@@ -3542,6 +3543,7 @@ def compile_mega_moe_stage1(
     cs_size = sort_block_m * cs_tile_n
     lds_pool_bytes = max(2 * a_lds_size, cs_size * 4)
     _s2 = dict(fused_stage2)
+    assert _s2.get("w_dtype", "fp4") == w_dtype
     # g1_fold_tail: an m-tile followed by its expert's tail tile of at most g1_fold_tail rows runs both as
     # one tile of sort_block_m + g1_fold_tail rows (contiguous); the tail tile's own units do nothing.
     G1_FOLD = int(_s2.get("g1_fold_tail", 0))
@@ -3920,7 +3922,7 @@ def compile_mega_moe_stage1(
         f"{swiglu_suffix}"
         f"{situv2_name_suffix(situ_beta, situ_linear_beta) if act == 'situv2' else ''}"
         f"_s2bm{S2_BM}bn{S2_BN}nw{S2_NW}c{G2_CHUNK}_{S2_KEY}_combu{C_U}"
-        f"{'_afp4' if a_fp4 else ''}"
+        f"{'_afp4' if a_fp4 else ''}{'_wfp8' if w_fp8 else ''}"
         f"{'_sha' if shared_add else ''}"
         f"{f'_v41sh{SH}_' + 'x'.join(str(int(v)) for v in v41_shared_plan) if SH else ''}"
     )
@@ -4860,7 +4862,7 @@ def compile_mega_moe_stage1(
 
             g1_row_map = {
                 "srcmap": ptr_buf_tensor(
-                    _wave_uniform_i64(_disp_ptr(DispatchSlot.SRCMAP)) if G1_SRCMAP_UNI
+                    comm_ops.wave_uniform_i64(_disp_ptr(DispatchSlot.SRCMAP)) if G1_SRCMAP_UNI
                     else _disp_ptr(DispatchSlot.SRCMAP), fx.Int32),
                 "x_token": 0,
                 "x_bytes": fz_npes * fz_mtpr * fz_nbytes, "scale_token": 0, "rows": fz_npes * fz_mtpr,
@@ -4868,6 +4870,7 @@ def compile_mega_moe_stage1(
             }
         # claim_under: thread 0's hooks in a tile (filled below, ahead of the tile loop).
         g1_under = [None, None]
+        w_base_g1 = buf_base_i64(w) if w_fp8 else None
         g1_runners = build_fused_gemm1(
             x_tensor=x, w_rsrc=w_rsrc,
             sw_rsrc=sw_rsrc, sx_rsrc=sx_rsrc, out_rsrc=out_rsrc, os_rsrc=os_rsrc,
@@ -4887,6 +4890,7 @@ def compile_mega_moe_stage1(
             a_look=G1_A_LOOK, w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, fresh=G1_FRESH, under=g1_under,
             khalf=G1_KHALF,
             w1_gate_up_separated=w1_gate_up_separated,
+            w_dtype=w_dtype, w_base=w_base_g1,
         )
         _do_scheduled_tile = g1_runners[1]
         _do_trim_tile = {}
@@ -4911,6 +4915,7 @@ def compile_mega_moe_stage1(
                     a_look=G1_A_LOOK, w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, fresh=G1_FRESH, under=g1_under,
                     m_groups=g1_tg, khalf=G1_KHALF,
                     w1_gate_up_separated=w1_gate_up_separated,
+                    w_dtype=w_dtype, w_base=w_base_g1,
                 )[1]
         _do_short_tile = g1_runners[2] if G1_SHORT_ROWS else None
         _do_fold_tile = g1_runners[3] if G1_FOLD else None
@@ -4936,6 +4941,7 @@ def compile_mega_moe_stage1(
                 a_look=G1_A_LOOK, w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, fresh=G1_FRESH, under=g1_under,
                 khalf=G1_KHALF,
                 w1_gate_up_separated=w1_gate_up_separated,
+                w_dtype=w_dtype, w_base=w_base_g1,
             )
             _do_scheduled_tile_c = g1_runners_c[1]
         _do_mid_tile = None
@@ -4959,6 +4965,7 @@ def compile_mega_moe_stage1(
                 w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, fresh=G1_FRESH, under=g1_under,
                 khalf=G1_KHALF,
                 w1_gate_up_separated=w1_gate_up_separated,
+                w_dtype=w_dtype, w_base=w_base_g1,
             )[2]
 
         if const_expr(SH_PLAN > 0):
@@ -5842,7 +5849,10 @@ def compile_mega_moe_stage1(
         # base); unused otherwise.
         g2_pf = fx.Int32(0)
         if const_expr(G2_U128_PRE):
-            g2_pf = Vec.from_elements([fx.Int32(0)] * (u128_pf_words(S2_BN, S2_NW) + 4), fx.Int32)
+            g2_pf = Vec.from_elements(
+                [fx.Int32(0)] * (u128_pf_words(S2_BN, S2_NW, w_dtype=w_dtype) + 4),
+                fx.Int32,
+            )
         while g2_active:
             if const_expr(SH_LOOP):
                 # A shared GEMM2 unit between two routed ones, once every shared GEMM1 unit is done (no wait).
@@ -6028,7 +6038,7 @@ def compile_mega_moe_stage1(
                 c_valid = []
                 c_eids = []
                 for c_k in range_constexpr(C_TOPK):
-                    c_base_k = _wave_uniform_i64(c_row0 + fx.Int64(c_k) * fx.Int64(c_row_nbytes))
+                    c_base_k = comm_ops.wave_uniform_i64(c_row0 + fx.Int64(c_k) * fx.Int64(c_row_nbytes))
                     c_rsrcs.append(create_buffer_resource_from_addr(c_base_k))
                     # Bounded: a masked buffer_load's offset 0x7FFFFFFF would read past the heap.
                     c_srsrcs.append(create_buffer_resource_from_addr(
@@ -6037,7 +6047,7 @@ def compile_mega_moe_stage1(
                     c_eids.append(c_eid)
                     c_valid.append((c_eid >= fx.Int32(0)) & (c_eid < fx.Int32(fz_total_experts)))
                 c_out_rsrc = create_buffer_resource_from_addr(
-                    _wave_uniform_i64(c_comb_out + fx.Int64(c_tok) * fx.Int64(C_OUT_BYTES))
+                    comm_ops.wave_uniform_i64(c_comb_out + fx.Int64(c_tok) * fx.Int64(C_OUT_BYTES))
                 )
                 if const_expr(C_TOK_WAIT):
                     c_nvalid = fx.Int32(0)
@@ -6223,7 +6233,8 @@ def bind_mega_moe_stage1(*, model_dim, inter_dim, experts_per_rank, fuse_npes,
     mfma_amajor=False, swizzle_a=True, async_a_copy=False, num_dispatch_cu=32,
     use_tile_resource=True, waves_per_eu_hint=2, b_nt=-1, work_shards=4, payload_chunk_rows=384,
     swiglu_limit=0.0, fused_g2_chunk=1, payload_min_blocks=0, a_dtype="fp8", shared_add=False, v41_shared=0,
-    v41_shared_plan=(), w1_gate_up_separated=False, act="silu", situ_beta=1.0, situ_linear_beta=1.0):
+    v41_shared_plan=(), w1_gate_up_separated=False, act="silu", situ_beta=1.0, situ_linear_beta=1.0,
+    w_dtype="fp4"):
     """The persistent kernel's launcher and its fused Stage2/Combine launch arguments.
 
     Returns ``(launch, fused, combine_cur_tok, combine_row_nbytes, norm)``: ``fused`` are the i64 addresses
@@ -6248,6 +6259,7 @@ def bind_mega_moe_stage1(*, model_dim, inter_dim, experts_per_rank, fuse_npes,
         b_nt=b_nt, work_shards=int(work_shards), payload_chunk_rows=payload_chunk_rows,
         swiglu_limit=swiglu_limit, fused_g2_chunk=int(fused_g2_chunk), payload_min_blocks=int(payload_min_blocks),
         a_dtype=a_dtype, w1_gate_up_separated=bool(w1_gate_up_separated),
+        **({"w_dtype": w_dtype} if w_dtype != "fp4" else {}),
         **({"shared_add": True} if shared_add else {}),
         **({"v41_shared": int(v41_shared), "v41_shared_plan": tuple(v41_shared_plan)} if v41_shared else {}),
         # (Passed only for SiTUv2: the SiLU kernels keep their cache keys.)
@@ -6289,6 +6301,7 @@ class LargeMRuntime:
     # one per source token under dedup_rows (indexed_payload).
     GM_UNIT_SIZE = 128
     GM_COMPACT = True
+    _w_dtype = "fp4"
 
     @classmethod
     def indexed_payload(
@@ -6300,6 +6313,7 @@ class LargeMRuntime:
         experts,
         max_tok_per_rank,
         a_dtype="fp8",
+        w_dtype="fp4",
     ):
         """Whether the dispatch stores one payload row per (source rank, token): dedup_rows sends a token's row to a
         destination once, at row rank * mtpr + token, so the route-major rows are never written.
@@ -6312,7 +6326,7 @@ class LargeMRuntime:
             experts_per_rank=experts // world_size,
             model_dim=model_dim,
             inter_dim=inter_dim,
-            quant=fused_quant(a_dtype),
+            quant=fused_quant(a_dtype, w_dtype),
             combine_wire="fp8",
         ).fused_stage1.dedup_rows
 
@@ -6327,6 +6341,7 @@ class LargeMRuntime:
         topk,
         max_tok_per_rank,
         a_dtype="fp8",
+        w_dtype="fp4",
     ):
         """group_major_capacity() of this runtime's dispatch (rows of the ``a_dtype`` GEMM1 A), for a shared
         payload arena."""
@@ -6347,6 +6362,7 @@ class LargeMRuntime:
                 experts=experts,
                 max_tok_per_rank=max_tok_per_rank,
                 a_dtype=a_dtype,
+                w_dtype=w_dtype,
             ),
         )
 
@@ -6361,6 +6377,7 @@ class LargeMRuntime:
         topk,
         max_tok_per_rank,
         a_dtype="fp8",
+        w_dtype="fp4",
     ):
         """Whether every launch ends only once every rank finished its GEMM2 (the combine's generation barrier).
 
@@ -6376,7 +6393,7 @@ class LargeMRuntime:
             experts_per_rank=experts // world_size,
             model_dim=model_dim,
             inter_dim=inter_dim,
-            quant=fused_quant(a_dtype),
+            quant=fused_quant(a_dtype, w_dtype),
             combine_wire="fp8",
         ).fused_stage2.comb_tok_wait
 
@@ -6435,6 +6452,7 @@ class LargeMRuntime:
         self.topk = int(topk)
         self.mtpr = int(max_tok_per_rank)
         self._a_dtype = "fp4" if quant == "a4w4" else "fp8"
+        self._w_dtype = "fp8" if quant == "a8w8" else "fp4"
         # Packed FP4 rows hold two values a byte; the quant kernel writes them as uint8.
         self._a_row_bytes = self.model_dim // 2 if self._a_dtype == "fp4" else self.model_dim
         self._quant_dtype = torch.uint8 if self._a_dtype == "fp4" else torch.float8_e4m3fn
@@ -6454,15 +6472,25 @@ class LargeMRuntime:
         if self.swiglu_limit < 0:
             raise ValueError("swiglu_limit must be non-negative")
         self.post_gemm2_rmsnorm = bool(post_gemm2_rmsnorm)
-        # shared_in (V4.1-Flash main-model layouts only): the combine adds the routed sum to the shared expert.
+        # shared_in (V4.1-Flash main-model layouts only; a8w8 falls back to shared_in.dense()):
+        # the combine adds the routed sum to the shared expert.
         # The shared_in combine has no post-GEMM2 RMSNorm: a norm instance runs shared_in dense.
         self._v41_shared = (
-            self.swiglu_limit > 0
+            self._w_dtype != "fp8"
+            and self.swiglu_limit > 0
             and not self.post_gemm2_rmsnorm
             and v41_shared_in_layout(self.world_size, self.epr, self.model_dim, self.inter_dim)
         )
         self.post_gemm2_rms_zero_centered = bool(post_gemm2_rms_zero_centered)
         self.dev = torch.device("cuda", rank if device is None else device)
+        validate_weights(
+            (w1, w1_scale, w2, w2_scale),
+            w_dtype=self._w_dtype,
+            epr=self.epr,
+            model_dim=self.model_dim,
+            inter_dim=self.inter_dim,
+            device=self.dev,
+        )
         self.max_recv = self.world_size * self.mtpr
         self._s1_scale_dim = self.model_dim // 32
         # fmt: off
@@ -6473,7 +6501,8 @@ class LargeMRuntime:
             enable_std_moe=False, enable_group_major=True, gm_unit_size=self.GM_UNIT_SIZE,
             gm_scheme=mega_scheme, gm_compact=self.GM_COMPACT,
             gm_indexed_payload=self.indexed_payload(world_size=self.world_size, model_dim=self.model_dim,
-                inter_dim=self.inter_dim, experts=self.experts, max_tok_per_rank=self.mtpr, a_dtype=self._a_dtype),
+                inter_dim=self.inter_dim, experts=self.experts, max_tok_per_rank=self.mtpr, a_dtype=self._a_dtype,
+                w_dtype=self._w_dtype),
             max_total_recv_tokens=self.world_size, device=self.dev.index)
         # fmt: on
         self.comb_op = FlyDSLDispatchCombineIntraNodeOp(
@@ -6486,7 +6515,7 @@ class LargeMRuntime:
         # them keeps their pointers even after another bind_weights() call.
         self._construction_weights = contiguous_weights((w1, w1_scale, w2, w2_scale))
         w1, w1_scale, w2, w2_scale = self._construction_weights
-        self._weight_spec = weight_spec(self._construction_weights)
+        self._weight_spec = weight_spec(self._construction_weights, w_dtype=self._w_dtype)
         # (MegaMoEConfig, layer slot, W1 / W1 scale / W2 / W2 scale pointers) -> bound persistent-kernel
         # launch (_bind_fused_launch). MegaMoEV2 rebinds weights by assigning the weight attributes, not
         # through bind_weights(), so the key carries the pointers the cached launch captured.
@@ -6724,7 +6753,7 @@ class LargeMRuntime:
 
     def bind_weights(self, w1, w1_scale, w2, w2_scale) -> None:
         """Bind layer weights; launch arguments capture these exact pointers."""
-        check_bindable((w1, w1_scale, w2, w2_scale), self._weight_spec)
+        check_bindable((w1, w1_scale, w2, w2_scale), self._weight_spec, w_dtype=self._w_dtype)
         # Cached launches captured the previous weight pointers.
         self._launch_cache.clear()
         w1_bytes, w1_scale_bytes = w1.view(torch.uint8), w1_scale.view(torch.uint8)
@@ -6744,7 +6773,7 @@ class LargeMRuntime:
     def _config_for(self, tokens: int) -> MegaMoEConfig:
         return select_fused_config(
             tokens, self.mtpr, world_size=self.world_size, experts_per_rank=self.epr,
-            model_dim=self.model_dim, inter_dim=self.inter_dim, quant=fused_quant(self._a_dtype),
+            model_dim=self.model_dim, inter_dim=self.inter_dim, quant=fused_quant(self._a_dtype, self._w_dtype),
             combine_wire="fp8",
         )
 
@@ -6959,6 +6988,7 @@ class LargeMRuntime:
                 dict(large_m_kernel_specs(
                     config, model_dim=self.model_dim, inter_dim=self.inter_dim, topk=self.topk,
                     npes=self.world_size, mtpr=self.mtpr, experts_per_rank=self.epr, num_valid_max=nvm,
+                    w_dtype=self._w_dtype,
                 )[0])
                 for config in self._bucket_configs
             ]
@@ -7002,6 +7032,7 @@ class LargeMRuntime:
             config, model_dim=self.model_dim, inter_dim=self.inter_dim, topk=self.topk,
             npes=self.world_size, mtpr=self.mtpr, experts_per_rank=self.epr, num_valid_max=int(self._s1_nvm),
             post_norm=self.post_gemm2_rmsnorm, post_norm_zero_centered=self.post_gemm2_rms_zero_centered,
+            w_dtype=self._w_dtype,
         )
         if dict(s2_spec)["max_g2_m_blocks"] > self._fused_max_blocks:
             raise ValueError("fused counter arena is smaller than the Stage2 m-block count")
@@ -7032,6 +7063,7 @@ class LargeMRuntime:
             "fused_g2_chunk": LARGE_M_G2_CHUNK.get((self.model_dim, self.inter_dim), LARGE_M_G2_CHUNK_DEFAULT),
             **self._act_kw,
             "w1_gate_up_separated": self.w1_gate_up_separated,
+            **({"w_dtype": self._w_dtype} if self._w_dtype != "fp4" else {}),
         }
         return s1, kw
 

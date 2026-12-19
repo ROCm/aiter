@@ -215,6 +215,57 @@ def default_jobs(
     ]
 
 
+def _a8w8_job_supported(job: dict) -> bool:
+    """Whether an ``a8w8`` production job has full fused-route coverage for its capacity."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        LARGE_M_ONLY_LAYOUTS,
+        fused_layout_supported,
+        instance_small_m_mtprs,
+        large_m_layout_mtpr,
+        small_m_cu_supported,
+        small_m_max_mtpr,
+        small_m_mtprs_for,
+    )
+
+    world = job["world_size"]
+    epr = job["experts_per_rank"]
+    model_dim, inter_dim = job["model_dim"], job["inter_dim"]
+    mtpr = job["mtpr"]
+    layout = (world, epr, model_dim, inter_dim)
+    if not fused_layout_supported(
+        arch=ARCH,
+        world_size=world,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        experts=world * epr,
+        topk=job["topk"],
+        quant="a8w8",
+        swiglu_limit=float(job["swiglu_limit"]),
+        act=job["act"],
+    ):
+        return False
+    combine_wire = job["combine_wire"]
+    large_m = combine_wire != "bf16" and large_m_layout_mtpr(
+        mtpr,
+        world_size=world,
+        experts_per_rank=epr,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        quant="a8w8",
+        combine_wire=combine_wire,
+    )
+    small = ()
+    if (
+        not job["post_gemm2_rmsnorm"]
+        and job["w1_gate_up"] != "separated"
+        and small_m_cu_supported(NUM_CU)
+        and layout not in LARGE_M_ONLY_LAYOUTS
+    ):
+        raw_small = instance_small_m_mtprs(None, True, world, epr, model_dim, inter_dim)
+        small = small_m_mtprs_for(mtpr, raw_small, max_mtpr=small_m_max_mtpr(*layout))
+    return large_m or (bool(small) and small[-1] >= mtpr)
+
+
 def production_jobs(
     mtprs=DEFAULT_MTPRS,
     *,
@@ -333,7 +384,8 @@ def production_jobs(
             post_gemm2_rms_zero_centered=True,
             w1_gate_up="separated",
         )
-    return jobs
+    # a8w8 is fused-only: drop unsupported layouts/capacities for a8w8 without altering a8w4/a4w4 jobs.
+    return [j for j in jobs if j["quant"] != "a8w8" or _a8w8_job_supported(j)]
 
 
 def _mori_unavailable(*_args, **_kwargs):
@@ -386,9 +438,12 @@ def _weights(job: dict, device) -> dict:
     def empty(*shape, dtype):
         return torch.empty(shape, dtype=dtype, device=device)
 
-    w1 = empty(experts, 2 * inter_dim, model_dim // 2, dtype=dtypes.fp4x2)
+    w_fp8 = job.get("quant") == "a8w8"
+    w_dtype = torch.float8_e4m3fn if w_fp8 else dtypes.fp4x2
+    w_pack = 1 if w_fp8 else 2
+    w1 = empty(experts, 2 * inter_dim, model_dim // w_pack, dtype=w_dtype)
     w1_scale = empty(experts * 2 * inter_dim, model_dim // 32, dtype=dtypes.fp8_e8m0)
-    w2 = empty(experts, model_dim, inter_dim // 2, dtype=dtypes.fp4x2)
+    w2 = empty(experts, model_dim, inter_dim // w_pack, dtype=w_dtype)
     w2_scale = empty(experts * model_dim, inter_dim // 32, dtype=dtypes.fp8_e8m0)
     if job["w1_gate_up"] == "separated":
         # The staged MoE's W1: AITER's 16x16 shuffle of the [gate; up] rows.
@@ -496,7 +551,7 @@ def main():
     parser.add_argument(
         "--quant",
         nargs="+",
-        choices=DEFAULT_QUANTS,
+        choices=("a8w4", "a4w4", "a8w8"),
         default=list(DEFAULT_QUANTS),
     )
     parser.add_argument(

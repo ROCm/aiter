@@ -131,6 +131,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
     _HOT_EXPERT_MIN_ROWS,
     _fp8_rows_min_rows,
 )
+from aiter.ops.quant import per_1x32_f8_scale_f8_quant
 from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight, shuffle_weight_a16w4
 from aiter.utility import fp4_utils
 
@@ -435,6 +436,7 @@ def _quantize_weights(
     device,
     logical_ids=None,
     w1_gate_up="interleaved",
+    w_dtype="fp4",
 ):
     """``w1_gate_up`` "separated": W1 as the staged MoE holds it, AITER's 16x16 shuffle of
     the [gate; up] rows, with the interleaved scale shuffle (MegaMoEV2 w1_gate_up)."""
@@ -453,12 +455,25 @@ def _quantize_weights(
             ]
         )
 
-    quantize = aiter.get_torch_quant(aiter.QuantType.per_1x32)
+    w_fp8 = w_dtype == "fp8"
+    w_pack = 1 if w_fp8 else 2
+    if w_fp8:
+
+        def quantize_w(t):
+            return per_1x32_f8_scale_f8_quant(
+                t, quant_dtype=torch.float8_e4m3fn, scale_type=dtypes.fp8_e8m0
+            )
+
+    else:
+        _q4 = aiter.get_torch_quant(aiter.QuantType.per_1x32)
+
+        def quantize_w(t):
+            return _q4(t, quant_dtype=dtypes.fp4x2)
 
     w1 = draw((2 * inter_dim, model_dim))
     w1.mul_(model_dim**-0.25)
-    w1_q, w1_scale = quantize(w1, quant_dtype=dtypes.fp4x2)
-    w1_q = w1_q.view(local_experts, 2 * inter_dim, model_dim // 2)
+    w1_q, w1_scale = quantize_w(w1)
+    w1_q = w1_q.view(local_experts, 2 * inter_dim, model_dim // w_pack)
     w1_scale_ref = w1_scale.view(local_experts, 2 * inter_dim, model_dim // 32)
     del w1
     if w1_gate_up == "separated":
@@ -469,8 +484,8 @@ def _quantize_weights(
 
     w2 = draw((model_dim, inter_dim))
     w2.mul_(inter_dim**-0.25)
-    w2_q, w2_scale = quantize(w2, quant_dtype=dtypes.fp4x2)
-    w2_q = w2_q.view(local_experts, model_dim, inter_dim // 2)
+    w2_q, w2_scale = quantize_w(w2)
+    w2_q = w2_q.view(local_experts, model_dim, inter_dim // w_pack)
     w2_scale_ref = w2_scale.view(local_experts, model_dim, inter_dim // 32)
     del w2
     w2_kernel = shuffle_weight_a16w4(w2_q, 16, False).contiguous()
@@ -489,7 +504,10 @@ def _quantize_weights(
 
 
 def _dequant_expert(weight, scale, rows, cols):
-    values = fp4_utils.mxfp4_to_f32(weight).view(rows, cols)
+    if weight.dtype == torch.float8_e4m3fn:
+        values = weight.float().view(rows, cols)
+    else:
+        values = fp4_utils.mxfp4_to_f32(weight).view(rows, cols)
     scales = fp4_utils.e8m0_to_f32(scale).view(rows, cols // 32)
     return values * scales.repeat_interleave(32, dim=-1)
 
@@ -785,6 +803,10 @@ def _run_size(moe, x, weights, ids, ref_weights, args, rank, world, device):
     tokens = x.shape[0]
     main_output = None
     if args.compare_main:
+        if moe._w_dtype == "fp8":
+            raise ValueError(
+                "--compare-main is not supported for quant='a8w8' (fused-only)"
+            )
         if not args.expect_large_m:
             raise ValueError("--compare-main requires --expect-large-m")
         # Without max_tokens the call takes main's staged route.
@@ -890,41 +912,48 @@ def _run_size(moe, x, weights, ids, ref_weights, args, rank, world, device):
             )
         return
 
-    x_q, scale = moe.quantize(x)
     state = {}
-
-    def stage1():
-        moe._run_fused_stage1(x_q, weights, scale, ids)
-
-    def stage2():
-        state["output"] = moe._run_stage2(tokens, None, True, moe._active_config)
 
     def end_to_end():
         state["output"] = _fwd(moe, x, weights, ids)
 
-    stage1_ms = _time_graph(stage1, device, args.iters)
-    stage1()
-    _barrier()
-    stage2_ms = _time_graph(stage2, device, args.iters)
+    if moe._w_dtype != "fp8":
+        x_q, scale = moe.quantize(x)
+
+        def stage1():
+            moe._run_fused_stage1(x_q, weights, scale, ids)
+
+        def stage2():
+            state["output"] = moe._run_stage2(tokens, None, True, moe._active_config)
+
+        stage1_ms = _time_graph(stage1, device, args.iters)
+        stage1()
+        _barrier()
+        stage2_ms = _time_graph(stage2, device, args.iters)
     e2e_ms = _time_graph(end_to_end, device, args.iters)
     graph_output = state["output"][:tokens]
     graph_replay_exact = torch.tensor(
-        int(torch.equal(graph_output, eager_output)), dtype=torch.int32, device=device
+        int(torch.equal(graph_output, eager_output)),
+        dtype=torch.int32,
+        device=device,
     )
     dist.all_reduce(graph_replay_exact, op=dist.ReduceOp.MIN)
     if not int(graph_replay_exact.item()):
         raise AssertionError(f"bs={tokens} CUDA Graph replay changed the output")
-    sbm = int(moe._s1_active_tile_m)
-    gemm2_bm = int(moe._g2_active_block_m)
-    p2p_quant = moe._active_config.p2p_quant
     if rank == 0:
+        if moe._w_dtype == "fp8":
+            route_name, route_cap = moe._bundle_plan.route_for_call(moe.mtpr)
+            detail = f"route={route_name}:{route_cap} graph_replay=PASS"
+        else:
+            detail = (
+                f"path={'fixed' if moe._s1_fixed_slot else 'compact'} "
+                f"graph_replay=PASS p2p_quant={moe._active_config.p2p_quant} "
+                f"SBM={int(moe._s1_active_tile_m)} G2_BM={int(moe._g2_active_block_m)} "
+                f"stage1={stage1_ms[0]:.4f}/{stage1_ms[1]:.4f}ms "
+                f"stage2={stage2_ms[0]:.4f}/{stage2_ms[1]:.4f}ms"
+            )
         print(
-            f"[MEGA-V2] bs={tokens} relL2={rel_l2:.6f} "
-            f"path={'fixed' if moe._s1_fixed_slot else 'compact'} "
-            f"graph_replay=PASS "
-            f"p2p_quant={p2p_quant} SBM={sbm} G2_BM={gemm2_bm} "
-            f"stage1={stage1_ms[0]:.4f}/{stage1_ms[1]:.4f}ms "
-            f"stage2={stage2_ms[0]:.4f}/{stage2_ms[1]:.4f}ms "
+            f"[MEGA-V2] bs={tokens} relL2={rel_l2:.6f} {detail} "
             f"e2e={e2e_ms[0]:.4f}/{e2e_ms[1]:.4f}ms mean/max",
             flush=True,
         )
@@ -1078,10 +1107,15 @@ def _check_large_m_edges(
         raise AssertionError(f"bs={tokens} the null stream changed the output")
     # Stage1 reads scales as E8M0 bytes: another 1-byte dtype is refused before any launch.
     x_q, x_scale = moe.quantize(x)
-    for label, stage1 in (
-        ("main", lambda s: moe._run_fused_stage1(x_q, weights, s, ids)),
-        ("large", lambda s: moe._large_m.forward_prequant(x_q, s, weights, ids)),
-    ):
+    stage1_checks = (
+        (("large", lambda s: moe._large_m.forward_prequant(x_q, s, weights, ids)),)
+        if moe._w_dtype == "fp8"
+        else (
+            ("main", lambda s: moe._run_fused_stage1(x_q, weights, s, ids)),
+            ("large", lambda s: moe._large_m.forward_prequant(x_q, s, weights, ids)),
+        )
+    )
+    for label, stage1 in stage1_checks:
         try:
             stage1(x_scale.view(torch.float8_e4m3fn))
         except ValueError:
@@ -1097,20 +1131,28 @@ def _check_large_m_edges(
         "inter_dim": moe.inter_dim,
         "experts": moe.experts,
         "topk": moe.topk,
-        "quant": "a4w4" if moe._a_dtype == "fp4" else "a8w4",
+        "quant": (
+            "a8w8"
+            if moe._w_dtype == "fp8"
+            else ("a4w4" if moe._a_dtype == "fp4" else "a8w4")
+        ),
         "swiglu_limit": moe.swiglu_limit,
+        "act": moe.act,
     }
+    bad_act = "silu" if moe.act != "silu" else "situv2"
     if not fused_layout_supported(**layout) or fused_layout_supported(
-        act="situv2", **layout
+        **{**layout, "act": bad_act}
     ):
-        raise AssertionError("the large/small-input paths must be gated to SiLU")
+        raise AssertionError(
+            f"the large/small-input paths must be gated to act={moe.act!r}"
+        )
     # The small-input kernel shards its work over 8 XCDs: a 4-XCD (128-CU) part is not eligible.
     if not small_m_cu_supported(256) or small_m_cu_supported(128):
         raise AssertionError("the small-input path must be gated to 8-XCD parts")
     if rank == 0:
         print(
             f"[LARGE-M] bs={tokens} explicit_stream=PASS "
-            f"rank_local_mask={'PASS' if check_mask else 'SKIP'} silu_gate=PASS "
+            f"rank_local_mask={'PASS' if check_mask else 'SKIP'} act_gate=PASS "
             f"strided_weights=PASS xcd_gate=PASS slot_refusal={slot_refusal} "
             "scale_dtype=PASS null_stream=PASS",
             flush=True,
@@ -1564,6 +1606,7 @@ def _routes_instance(args, rank, world, device):
     """The instance with every route its layout supports, and two layers of weights."""
     net = _network(args, world)
     epr = net["experts"] // world
+    w_dtype = "fp8" if args.quant == "a8w8" else "fp4"
     packs = [
         _quantize_weights(
             net["model_dim"],
@@ -1573,6 +1616,7 @@ def _routes_instance(args, rank, world, device):
             args.seed + 17 * i,
             device,
             logical_ids=_slot_experts(net, rank, epr),
+            w_dtype=w_dtype,
         )
         for i in range(2)
     ]
@@ -1735,18 +1779,24 @@ def _routes_accuracy(ctx, args):
                 moe, xi, wi, ii, max_tokens, _small_route(moe, max_tokens)
             ).clone()
             _barrier()
-            out_m = _staged_forward(moe, xi, wi, ii).clone()
-            _barrier()
+            has_staged = moe._w_dtype != "fp8"
+            out_m = None
+            if has_staged:
+                out_m = _staged_forward(moe, xi, wi, ii).clone()
+                _barrier()
             rows = slice(0, real)
             if max(tpr) == 0:
                 rel_staged, rel_ref = 0.0, 0.0
+                bad_rows = 0
             else:
                 ref = _moe_reference(moe, xi[rows], wi[rows], ii[rows], ctx.refw[which])
                 rel_ref = _rel_l2(out_g[rows], ref)
-                rel_staged = _rel_l2(out_g[rows], out_m[rows])
-            # A4W4 (fused FP8 GEMM1 output vs staged FP4) matches the staged route only to --rtol; a row off by
-            # more than half its norm is a corrupted row, not quantization error.
-            bad_rows = _mismatched_rows(out_g[rows], out_m[rows])
+                if has_staged:
+                    rel_staged = _rel_l2(out_g[rows], out_m[rows])
+                    bad_rows = _mismatched_rows(out_g[rows], out_m[rows])
+                else:
+                    rel_staged = 0.0
+                    bad_rows = _mismatched_rows(out_g[rows], ref)
             # Padded rows are discarded by the caller; they only must not be
             # NaN/Inf. Whether they are exactly zero is reported, not gated.
             pad_ok = _all_ranks(torch.isfinite(out_g).all(), device)
@@ -1835,7 +1885,7 @@ def _routes_alternation(ctx, args, outputs):
         slot = step % args.large_m_state_slots
         which = (step + slot // 7) & 1
         ctx.bind(slot, which)
-        if torch.rand((), generator=gen).item() < 0.3:
+        if moe._w_dtype != "fp8" and torch.rand((), generator=gen).item() < 0.3:
             # A larger staged call on the same bound layer between small-input calls.
             n = 64 + int(torch.randint(0, 200, (), generator=gen).item())
             xm = torch.randn(
@@ -2055,12 +2105,18 @@ def _routes_timing(ctx, args):
             )
         ctx.bind(0, 0)
         route = moe._route(n, n)[0]
+        has_staged = moe._w_dtype != "fp8"
         if args.check_time_acc:
             # The pinned staged and large-input routes and the routed call, against the fp32
             # reference at the timed token count.
-            checks = [
-                ("staged", lambda tx=tx, tw=tw, ti=ti: _staged_forward(moe, tx, tw, ti))
-            ]
+            checks = []
+            if has_staged:
+                checks.append(
+                    (
+                        "staged",
+                        lambda tx=tx, tw=tw, ti=ti: _staged_forward(moe, tx, tw, ti),
+                    )
+                )
             if ctx.large_m:
                 checks.append(
                     (
@@ -2090,9 +2146,11 @@ def _routes_timing(ctx, args):
                     )
                 if not ok:
                     ctx.failures.append(f"time-acc {label} {n}")
-        paths = [
-            ("staged", lambda tx=tx, tw=tw, ti=ti: _staged_forward(moe, tx, tw, ti))
-        ]
+        paths = []
+        if has_staged:
+            paths.append(
+                ("staged", lambda tx=tx, tw=tw, ti=ti: _staged_forward(moe, tx, tw, ti))
+            )
         if route != ROUTE_STAGED:
             paths.append(
                 (route, lambda tx=tx, tw=tw, ti=ti, n=n: _routed(moe, tx, tw, ti, n))
@@ -2102,10 +2160,15 @@ def _routes_timing(ctx, args):
             for label, fn in paths
         }
         if rank == 0:
-            staged = res.pop("staged")
-            line = f"[TIME] bs/rank={n:5d} staged={staged:8.1f}us"
-            for label, us in res.items():
-                line += f" {label}={us:8.1f}us speedup={staged / us:.3f}x"
+            if has_staged:
+                staged = res.pop("staged")
+                line = f"[TIME] bs/rank={n:5d} staged={staged:8.1f}us"
+                for label, us in res.items():
+                    line += f" {label}={us:8.1f}us speedup={staged / us:.3f}x"
+            else:
+                line = f"[TIME] bs/rank={n:5d}"
+                for label, us in res.items():
+                    line += f" {label}={us:8.1f}us"
             print(f"{line} (median of {args.time_trials}, max over ranks)", flush=True)
 
 
@@ -2443,6 +2506,7 @@ def _norm_instance(args, rank, world, device):
         args.seed,
         device,
         w1_gate_up=args.w1_gate_up,
+        w_dtype="fp8" if args.quant == "a8w8" else "fp4",
     )
     generator = torch.Generator(device=device).manual_seed(args.seed)
     gains = [
@@ -2539,7 +2603,12 @@ def _run_norm(args, rank, world, device):
                         packed[4:],
                         post_norm=(weight, eps),
                     )
-                for route in ("staged", "large_m") if large_m else ("staged",):
+                norm_routes = (
+                    ("large_m",)
+                    if moe._w_dtype == "fp8"
+                    else (("staged", "large_m") if large_m else ("staged",))
+                )
+                for route in norm_routes:
                     if route == "large_m":
                         out = _routed(
                             moe,
@@ -2830,7 +2899,7 @@ def _run_ci(args, rank, world, device):
         raise ValueError(f"--suite ci runs on 8 ranks, got {world}")
     failures = []
     for network, quant, mtpr, wire, check in (
-        ("v4_pro", "a8w4", 8192, "auto", _ci_v4_pro),
+        ("v4_pro", "a8w8", 8192, "auto", _ci_v4_pro),
         ("v41_flash", "a8w4", 8192, "auto", _ci_v41_flash),
         ("v41_flash", "a4w4", 8192, "auto", _ci_v41_flash),
         ("v41_flash_draft", "a8w4", 1024, "auto", _ci_draft),
@@ -2893,6 +2962,7 @@ def _run_sizes(args, rank, world, device):
         args.seed,
         device,
         logical_ids=_slot_experts(network, rank, local_experts),
+        w_dtype="fp8" if args.quant == "a8w8" else "fp4",
     )
     if args.redundant and (
         args.force_fanout_boundary
@@ -2947,6 +3017,7 @@ def _run_sizes(args, rank, world, device):
                     if args.force_padding_boundary
                     else (pair_mask,) * world
                 )
+            is_a8w8 = args.quant == "a8w8"
             shared_moe = MegaMoEV2(
                 rank=rank,
                 world_size=world,
@@ -2959,26 +3030,39 @@ def _run_sizes(args, rank, world, device):
                 fanout_masks=fanout_masks,
                 stage2_p2p_quant=args.stage2_p2p_quant,
                 large_m_state_slots=args.large_m_state_slots,
-                # Pin the plan: the staged route unless --expect-large-m.
-                routed=args.expect_large_m,
-                small_m_mtprs=(),
+                # Pin the plan: fused-only for a8w8 (small_m + large_m unless --expect-large-m);
+                # staged route otherwise unless --expect-large-m.
+                routed=True if is_a8w8 else args.expect_large_m,
+                small_m_mtprs=() if (args.expect_large_m or not is_a8w8) else None,
                 **{k: v for k, v in network.items() if k != "logical_experts"},
             )
         moe = shared_moe
-        _install_config_policy(moe, config_tokens, args.unify_fields)
+        if moe._w_dtype == "fp8":
+            if args.config_tokens or args.unify_fields:
+                raise ValueError(
+                    "--config-tokens/--unify-fields apply to the staged route only "
+                    "(not supported for fused-only quant='a8w8')"
+                )
+        else:
+            _install_config_policy(moe, config_tokens, args.unify_fields)
         if rank_tokens:
-            selected = moe._select_config(local_batch_size)
-            configs = [None] * world
-            dist.all_gather_object(
-                configs,
-                (
+            if moe._w_dtype == "fp8":
+                entry = (
+                    rank,
+                    local_batch_size,
+                    *moe._bundle_plan.route_for_call(moe.mtpr),
+                )
+            else:
+                selected = moe._select_config(local_batch_size)
+                entry = (
                     rank,
                     local_batch_size,
                     selected.stage1,
                     selected.stage2,
                     selected.p2p_quant,
-                ),
-            )
+                )
+            configs = [None] * world
+            dist.all_gather_object(configs, entry)
             if rank == 0:
                 for config in configs:
                     print(f"[CONFIG] {config}", flush=True)
@@ -3035,7 +3119,7 @@ def main():
     parser.add_argument("--network", choices=NETWORKS, default="v4_pro")
     parser.add_argument(
         "--quant",
-        choices=("a4w4", "a8w4"),
+        choices=("a4w4", "a8w4", "a8w8"),
         help="default a4w4 for muse_spark (its fused routes' only quant), a8w4 otherwise",
     )
     parser.add_argument(
