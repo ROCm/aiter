@@ -173,8 +173,6 @@ def _compile_stage1(
     # buffer_store cache_modifier, pre-gfx12 encoding: 1=sc0(GLC), 16=sc1(SCC), 2=nt(SLC).
     _WT_META = 17
     _WT_PAY = 19
-    # buffer_load sc0 | sc1: system-coherent read of words peers publish with _WT_META.
-    _RD_SYS = 17
 
     if not isinstance(layout, Stage1ArenaLayout):
         raise TypeError("layout must be Stage1ArenaLayout")
@@ -589,7 +587,9 @@ def _compile_stage1(
             if L1S
             else comm.spin_until_ge_i64_system_rx
         )
-        # L1S (uncached windows): acquire clears L1 only; release only drains this wave's stores.
+        # L1S (uncached windows): the acquire is invalidate_l1, which does not drop lines this CU
+        # already holds (peer words a CTA may re-read use comm.load_i32_published); the
+        # release only drains this wave's stores.
         _acquire_fence = comm.invalidate_l1 if L1S else comm.fence_system_acquire
         _release_fence = comm.publish_uncached if L1S else comm.fence_system_release
 
@@ -606,24 +606,15 @@ def _compile_stage1(
             gpu.barrier()
 
         def _peer_map_load(dest, index):
-            """Read slot ``index`` of GPU ``dest``'s expert_tile_map system-coherently.
+            """Read slot ``index`` of GPU ``dest``'s expert_tile_map with sc0 | sc1.
 
             Another source GPU publishes a group's slot while this CTA may already
             hold its cache line from an earlier batch: the slots of one expert are
             adjacent and a hot expert's groups are resolved over several batches.
-            With L1S, the map_ready spin ends in ``buffer_inv sc0``, and on gfx950 a
-            plain load after it can still return the line's previous value, i.e.
-            last forward's group base. A load with sc0 | sc1 does not use that line.
+            A plain load after the map_ready spin can return the group base from two
+            forwards back (the map has one plane per generation parity, never cleared).
             """
-            return buffer_ops.buffer_load(
-                buffer_ops.create_buffer_resource_from_addr(
-                    _peer_addr(dest, "expert_tile_map")
-                ),
-                index,
-                vec_width=1,
-                dtype=T.i32,
-                cache_modifier=_RD_SYS,
-            )
+            return comm.load_i32_published(_peer_addr(dest, "expert_tile_map"), index)
 
         def peer_local_addr(name, peer):
             # RX/credit/request arrays omit this node; their full allocation
@@ -2387,7 +2378,10 @@ def _compile_stage1(
                         )
                     # Only EOS-based termination needs the final allocation
                     # count here. A ready entry is generation tagged; the
-                    # payload/metadata acquire remains below before GMM1.
+                    # acquire below precedes GMM1. Under L1S it is invalidate_l1,
+                    # which does not drop lines this CU already holds, so GMM1
+                    # reads the peer-published metadata and A scales with
+                    # comm.load_i32_published.
                     rq_in = rq_st == fx.Int32(1)
                     if rq_st == fx.Int32(3):
                         _acquire_fence()

@@ -2016,7 +2016,7 @@ class Runner:
                 replay_vs("restored_routing", eager, 1e-2)
                 # Eager forwards whose hot experts change from one forward to the
                 # next: each forward assigns the expert groups anew, so a group base
-                # read from a previous forward's map shows up as a wrong output.
+                # read from an earlier forward's map shows up as a wrong output.
                 epr = shape.local_experts
                 for shift in range(1, args.rotation_checks + 1):
                     shared.topk_ids.copy_(
