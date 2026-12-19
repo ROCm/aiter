@@ -12,7 +12,12 @@ from aiter.ops.flydsl.iod_gemm import (
     PlacedWeight,
     block_profile,
 )
-from aiter.ops.flydsl.iod_linear import _pack_in_place, allocate_weight, iod_linear
+from aiter.ops.flydsl.iod_linear import (
+    _pack_in_place,
+    allocate_weight,
+    iod_linear,
+    pack_weight_,
+)
 from aiter.ops.shuffle import shuffle_weight
 
 
@@ -88,8 +93,10 @@ def test_short_k_fallback(nk):
 
 def test_iod_opt_in(monkeypatch):
     monkeypatch.delenv("AITER_FLYDSL_IOD_PLACE", raising=False)
+    assert allocate_weight((8, 1024, 4096), torch.float8_e4m3fn, "cuda") is None
     assert allocate_weight((1792, 5120), torch.float8_e4m3fn, "cuda") is None
     monkeypatch.setenv("AITER_FLYDSL_IOD_PLACE", "1")
+    assert allocate_weight((4, 1024, 4096), torch.float8_e4m3fn, "cuda") is None
     assert allocate_weight((1792, 5120), torch.bfloat16, "cuda") is None
     assert allocate_weight((256, 5120), torch.float8_e4m3fn, "cuda") is None
     assert allocate_weight((1792, 5120), torch.float8_e4m3fn, "cpu") is None
@@ -99,3 +106,38 @@ def test_reject_relocated_weight():
     dummy = torch.empty(1)
     with pytest.raises(RuntimeError, match="moved"):
         iod_linear(dummy, dummy, dummy, dummy, 0, 0, 0)
+
+
+def test_wo_a_batch(monkeypatch):
+    if not torch.cuda.is_available() or not getattr(
+        torch.cuda.get_device_properties(0), "gcnArchName", ""
+    ).startswith("gfx1250"):
+        pytest.skip("requires gfx1250")
+    from aiter import dtypes
+    from aiter.ops.batched_gemm_op_a8w8 import batched_gemm_a8w8_mxscale_bpreshuffle
+
+    monkeypatch.setenv("AITER_FLYDSL_IOD_PLACE", "1")
+    b, n, k = 8, 1024, 4096
+    w = allocate_weight((b, n, k), dtypes.fp8, "cuda")
+    w.copy_(torch.randn(w.shape, device="cuda", dtype=torch.bfloat16))
+    stock = shuffle_weight(w, layout=(16, 16))
+    address = w.data_ptr()
+    meta = pack_weight_(w)
+    assert w.data_ptr() == address
+
+    def scales(shape):
+        return torch.randint(122, 128, shape, device="cuda", dtype=torch.uint8).view(
+            dtypes.fp8_e8m0
+        )
+
+    ws = scales((b, n // 32, k // 32))
+    for m in (512, 576, 129):
+        x = torch.randn(m, b, k, device="cuda", dtype=torch.bfloat16).to(dtypes.fp8)
+        xs = scales((m, b, k // 32))
+        ref = batched_gemm_a8w8_mxscale_bpreshuffle(x, stock, xs, ws)
+        actual = iod_linear(x, w, xs, ws, *meta)
+        assert actual.shape == (m, b, n)
+        if m in (512, 576):
+            assert torch.equal(actual, ref)
+        else:
+            assert (actual.float() - ref.float()).norm() < 0.006 * ref.float().norm()

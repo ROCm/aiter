@@ -11,6 +11,7 @@ import os
 import torch
 
 from .iod_gemm import (
+    BATCH_LAYOUTS,
     BLOCK_LAYOUTS,
     GRAN,
     LAYOUT_KIND,
@@ -21,12 +22,18 @@ from .iod_gemm import (
 )
 
 
+def _layout(shape):
+    if len(shape) == 3:
+        return BATCH_LAYOUTS.get(tuple(shape))
+    return BLOCK_LAYOUTS.get(tuple(shape))
+
+
 def allocate_weight(shape, dtype, device=None):
     """Return a raw checkpoint destination, or None for the normal loader."""
     if (
         os.getenv("AITER_FLYDSL_IOD_PLACE", "0") != "1"
         or dtype != torch.float8_e4m3fn
-        or tuple(shape) not in BLOCK_LAYOUTS
+        or _layout(shape) is None
     ):
         return None
     device = torch.empty(0, device=device).device
@@ -34,11 +41,12 @@ def allocate_weight(shape, dtype, device=None):
         torch.cuda.get_device_properties(device), "gcnArchName", ""
     ).startswith("gfx1250"):
         return None
-    n, k = shape
-    size = storage_size(n, k, BLOCK_LAYOUTS[n, k][1])
+    n, k = shape[-2:]
+    rows = n if len(shape) == 2 else shape[0] * n
+    size = storage_size(rows, k, _layout(shape)[1])
     buf = torch.empty(size + PAGE, device=device, dtype=torch.uint8)
     offset = -buf.data_ptr() % PAGE
-    return buf[offset : offset + n * k].view(dtype).view(n, k)
+    return buf[offset : offset + rows * k].view(dtype).view(shape)
 
 
 def _swaps(index, count):
@@ -85,8 +93,10 @@ def _pack_in_place(storage, shape, unit, index):
 def pack_weight_(weight):
     """Consume raw B in its reserved storage. Return integers only, never a copy."""
     shape = tuple(weight.shape)
-    unit, stripe = BLOCK_LAYOUTS[shape]
-    size = storage_size(*shape, stripe)
+    unit, stripe = _layout(shape)
+    batch = shape[0] if weight.ndim == 3 else 1
+    n, k = shape[-2:]
+    size = storage_size(batch * n, k, stripe)
     if (
         not weight.is_cuda
         or weight.requires_grad
@@ -102,8 +112,8 @@ def pack_weight_(weight):
             raise RuntimeError("pack IOD weights before graph capture")
         storage = weight.view(torch.uint8).as_strided((size,), (1,))
         storage[weight.numel() :].zero_()
-        low, high, index = probe_layout(storage, shape, unit, stripe)
-        _pack_in_place(storage, shape, unit, index)
+        low, high, index = probe_layout(storage, (n, k), unit, stripe, batch=batch)
+        _pack_in_place(storage, (batch * n, k), unit, index)
     return weight.data_ptr(), low, high
 
 
@@ -121,9 +131,12 @@ def iod_linear(
 
     if weight.data_ptr() != address:
         raise RuntimeError("IOD weight moved after packing; reload before inference")
-    n, k = weight.shape
-    unit, stripe = BLOCK_LAYOUTS[n, k]
-    storage = weight.view(torch.uint8).as_strided((storage_size(n, k, stripe),), (1,))
+    batch = weight.shape[0] if weight.ndim == 3 else 1
+    n, k = weight.shape[-2:]
+    unit, stripe = _layout(weight.shape)
+    kind = LAYOUT_KIND[n, k] if batch == 1 else "v1"
+    size = storage_size(batch * n, k, stripe)
+    storage = weight.view(torch.uint8).as_strided((size,), (1,))
     placed = PlacedWeight(
         storage,
         (n, k),
@@ -131,9 +144,14 @@ def iod_linear(
         unit,
         high,
         stripe=stripe,
-        k4=LAYOUT_KIND[n, k] == "k4",
-        rotate=LAYOUT_KIND[n, k] == "rotate",
+        k4=kind == "k4",
+        rotate=kind == "rotate",
+        batch=batch,
     )
+    if batch > 1:
+        out = x.new_empty((x.shape[0], batch, n), dtype=torch.bfloat16)
+        run_bmm_a8w8_mxfp8_32_gfx1250(x, placed, xs, ws, out, None, True)
+        return out
     out = x.new_empty((x.shape[0], n), dtype=torch.bfloat16)
     if x.shape[0]:
         run_bmm_a8w8_mxfp8_32_gfx1250(
@@ -144,4 +162,4 @@ def iod_linear(
 
 @iod_linear.register_fake
 def _fake(x, weight, xs, ws, address, low, high):
-    return x.new_empty((x.shape[0], weight.shape[0]), dtype=torch.bfloat16)
+    return x.new_empty((x.shape[0], *weight.shape[:-1]), dtype=torch.bfloat16)

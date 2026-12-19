@@ -686,11 +686,18 @@ def launch_gemm_a8w8_256x256(
         b_off0 = (blk_n64_ld // 16) * Kp16 + k_elem0 * 16
         if const_expr(iod_unit):
             col = fx.Int32(blk_n_ld)
+            if const_expr(batched):
+                # The phase mask covers the entire packed [batch*N, K].
+                col = col + fx.Int32(bid_z) * i32_n
             domain = (col // iod_stripe) & 1
             q_base = iod.extra_q(col, iod_k, iod_unit, iod_stripe)
             if const_expr(iod_k4):
                 q_base = iod.transpose_k4(q_base)
             b_off0 = fx.Int64(q_base) * 32768
+            if const_expr(batched and iod_k == 4096):
+                # One 256-column panel spans exactly one 2 MiB page.
+                # Both 128-column tiles start at q % 64 in {0, 1}.
+                batch_phase = (fx.Int32(phases) >> (q_base >> 6)) ^ domain
             if const_expr(iod_rotate):
                 b_off0 = b_off0 + fx.Int64(
                     iod.half_offset(q_base, domain, fx.Int64(phases))
@@ -737,7 +744,8 @@ def launch_gemm_a8w8_256x256(
             bat = fx.Int64(bid_z)
             n64 = fx.Int64(i32_n)
             a_off0 = a_off0 + bat * k64
-            b_off0 = b_off0 + bat * n64 * k64
+            if const_expr(not iod_unit):
+                b_off0 = b_off0 + bat * n64 * k64
             sa_off0 = sa_off0 + bat * (k64 // 32)
             sb_off0 = sb_off0 + bat * (n64 // 32) * sb_k64
         b_tile_shift = sb_tile_shift = fx.Int32(0)
@@ -921,6 +929,12 @@ def launch_gemm_a8w8_256x256(
                         fx.Int32(-1), fx.Int32(0)
                     )
                     delta = delta - low + (low >> 3)
+                tile_delta = delta + (
+                    (bit << 14) & (wave == 1).select(fx.Int32(16384), fx.Int32(0))
+                )
+            elif const_expr(batched and iod_k == 4096):
+                delta = fx.Int32(tile_delta)
+                bit = batch_phase ^ (delta >> 17) ^ (delta >> 20)
                 tile_delta = delta + (
                     (bit << 14) & (wave == 1).select(fx.Int32(16384), fx.Int32(0))
                 )

@@ -62,6 +62,8 @@ def _profiles():
 
 
 BLOCK_LAYOUTS, _BLOCK_PROFILES, LAYOUT_KIND = _profiles()
+# wo_a: each batch spans two whole stripes. Probe all eight matrices together.
+BATCH_LAYOUTS = {(8, 1024, 4096): (128, 512)}
 
 
 @dataclass(frozen=True)
@@ -76,8 +78,15 @@ class PlacedWeight:
     order: int = 0
     k4: bool = False
     rotate: bool = False
+    batch: int = 1
 
     def matches_layout(self):
+        if self.batch != 1:
+            return (
+                BATCH_LAYOUTS.get((self.batch, *self.shape)) == (self.unit, self.stripe)
+                and not self.k4
+                and not self.rotate
+            )
         return (
             BLOCK_LAYOUTS.get(self.shape) == (self.unit, self.stripe)
             and self.k4 == (LAYOUT_KIND[self.shape] == "k4")
@@ -90,6 +99,14 @@ def block_profile(m, weight):
     n, k = weight.shape
     if m <= 0 or not weight.matches_layout():
         raise ValueError("incompatible IOD weight or M")
+    if weight.batch > 1:
+        # Match the DSv4.1 batched production tiles; use a single M cluster
+        # lane for other lengths so the final M tile can be partial.
+        tm, nb, cm = {512: (128, 4, 4), 576: (192, 3, 3)}.get(m, (128, 4, 1))
+        return (
+            f"flydsl_mxfp8_32_bpreshuffle_compute_wmma_t{tm}x128x128_mw2_nw2_nb{nb}_sk1_cm{cm}_cn4",
+            weight,
+        )
     profile = _BLOCK_PROFILES.get((m, n, k))
     if profile is not None:
         name, order, fast = profile
@@ -131,10 +148,15 @@ def storage_size(n, k, stripe):
     return (((n + slab - 1) // slab) * slab * k + PAGE - 1) // PAGE * PAGE
 
 
-def probe_layout(storage, shape, unit, stripe):
+def probe_layout(storage, shape, unit, stripe, *, batch=1):
     from .kernels.iod.probe import probe_pages
 
     n, k = shape
+    if batch != 1:
+        if BATCH_LAYOUTS.get((batch, n, k)) != (unit, stripe):
+            raise ValueError("unsupported batched IOD layout")
+        n *= batch
+    kind = LAYOUT_KIND[shape] if batch == 1 else "v1"
     pages = range(storage.numel() // PAGE)
     phases = probe_pages(storage.data_ptr(), pages, storage.device)
     if phases is None:
@@ -152,14 +174,14 @@ def probe_layout(storage, shape, unit, stripe):
         )
         # In rotate mode anchor the first K slice to its probed domain.
         # Paired stripes stay opposite but can swap domains together over K.
-        home = q[:, :1] if LAYOUT_KIND[shape] == "rotate" else q
+        home = q[:, :1] if kind == "rotate" else q
         half = (
             (col // stripe)
             ^ (home >> 2)
             ^ (home >> 5)
             ^ torch.as_tensor(phases)[home >> 6]
         ) & 1
-        if LAYOUT_KIND[shape] == "k4":
+        if kind == "k4":
             q = transpose_k4(q)
         idx = (2 * q + half).flatten()
     if idx.unique().numel() != idx.numel() or idx.max() >= storage.numel() // GRAN:

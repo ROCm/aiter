@@ -240,7 +240,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             and persistent_n_tiles == 1
             and (
                 (WQ.unit == 256 and n == 5120 and tile_n in (128, 256))
-                or (WQ.unit == 128 and k == 1280 and tile_n == 128)
+                or (WQ.unit == 128 and (k == 1280 or batch > 1) and tile_n == 128)
             )
         )
         split_panel = (
@@ -250,7 +250,8 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             not compute_bound
             or not w_scale_32x32
             or scale_block != 32
-            or batch != 1
+            or batch != WQ.batch
+            or (batch > 1 and (not paired or tile_n != 128))
             or not WQ.matches_layout()
             or (split_k != 1 and not split_panel)
             or tile_k != 128
@@ -275,7 +276,16 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
                     (XQ.shape[0] + tile_m - 1) // tile_m + cluster_m - 1
                 ) // cluster_m
                 run = WQ.order if WQ.order > 0 and rows % WQ.order == 0 else 1
-                iod += (WQ.unit, WQ.high, WQ.stripe, rows, run, WQ.k4, WQ.rotate)
+                # In a BMM grid.z indexes batches, not flattened M chunks.
+                iod += (
+                    WQ.unit,
+                    WQ.high,
+                    WQ.stripe,
+                    rows if batch == 1 else 0,
+                    run,
+                    WQ.k4,
+                    WQ.rotate,
+                )
                 # A single M cluster spans the grid; launch the two unmatched
                 # N clusters before the six complete octets of the 3x2 grid.
                 if (

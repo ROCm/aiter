@@ -580,7 +580,11 @@ def run_bmm_a8w8_mxfp8_32_gfx1250(
             raise ValueError("incompatible 32x32 IOD weight layout")
         if not w_scale_32x32 or y_scale_out is not None:
             raise ValueError("IOD BMM requires 32x32 block scales and unfused output")
-        WQ = placed.storage[: n * k].view(1, n, k).view(XQ.dtype)
+        WQ = (
+            placed.storage[: placed.batch * n * k]
+            .view(placed.batch, n, k)
+            .view(XQ.dtype)
+        )
     fused = y_scale_out is not None
     m, b, n, k, out_dtype = _check_bmm_operands(
         "mxfp8_32", XQ, WQ, Out, fused_fp8_out=fused
