@@ -696,9 +696,11 @@ def _fwd_recurrence(
     bv=64,
     rsolve=None,
     rsolve_mode=None,
+    state_out=None,
 ):
     """``(o, final_state)`` from ``compile_recurrence`` (state in registers);
-    ``fuse=False`` writes h / v_new and runs ``compile_output`` after it.
+    ``fuse=False`` writes h / v_new and runs ``compile_output`` after it, and
+    appends ``(h, v_new)`` to ``state_out`` (a list) when given.
     ``bv`` stays 64: 32 / 16 measured slower on every benchmark shape.
     ``rsolve`` = ``(mx, bt)`` of the ``rsolve`` intra, with ``u`` = ``v``;
     ``rsolve_mode`` 3 (fused only) runs ``compile_recurrence16``."""
@@ -797,6 +799,8 @@ def _fwd_recurrence(
             stream,
             specialization_key=dev.index,
         )
+        if state_out is not None:
+            state_out.append((h, v_new))
     if fs is not None and not state_v_first:
         fs = fs.transpose(-1, -2).contiguous()
     return o, fs
@@ -825,6 +829,7 @@ def chunk_kda_fwd_flydsl(
     return_intermediates=False,
     max_seqlen=None,
     device_tables=False,
+    return_state=False,
 ):
     """FlyDSL KDA chunk forward: ``(o, final_state)``.
 
@@ -832,6 +837,12 @@ def chunk_kda_fwd_flydsl(
     with ``fwd_intermediates = (q, k, beta, g_cumsum, w, u, qg, kg, Aqk, Akk)``
     (q / k / beta after their in-kernel activations), the tuple the FlyDSL
     chunk backward takes as ``fwd_intermediates`` in ``save_fwd`` mode.
+    ``return_state=True`` (with ``return_intermediates``, no initial state)
+    appends ``fwd_state``: the recurrence's ``(h, v_new)`` (``h`` ``[B, NT, H,
+    V, K]`` bf16, ``v_new`` ``[B, H, T, V]``), the backward's ``fwd_state``, so
+    it skips its own recurrence; None on the affine routes, which keep no
+    per-chunk state. The register recurrence then writes h / v_new and runs
+    the output pass on its own instead of fusing it.
 
     ``config`` (``{"k5_bv": ..., "diag_mfma": ...}``, see ``TUNABLES``)
     overrides the tuned-CSV lookup, which falls back to ``default_config``.
@@ -951,7 +962,9 @@ def chunk_kda_fwd_flydsl(
         rsolve_mode=rsolve_mode,
     )
     timer.mark("intra")
+    keep_state = bool(return_state and return_intermediates and initial_state is None)
     if rec in ("reg", "fused"):
+        state_out = [] if keep_state else None
         o, fs = _fwd_recurrence(
             kg,
             w,
@@ -964,15 +977,19 @@ def chunk_kda_fwd_flydsl(
             output_final_state,
             state_v_first,
             chunks,
-            fuse=rec == "fused",
+            fuse=rec == "fused" and not keep_state,
             out_bv=config.get("out_bv", 128),
             rsolve=rsolve_out,
             rsolve_mode=rsolve_mode,
+            state_out=state_out,
         )
         timer.mark(rec)
         timer.report(f"B={B} T={T} H={H} N={chunks.N}")
         if return_intermediates:
-            return o, fs, (qn, kn, bn, gc, w, u, qg, kg, Aqk, Akk)
+            inter = (qn, kn, bn, gc, w, u, qg, kg, Aqk, Akk)
+            if return_state:
+                return o, fs, inter, state_out[0] if state_out else None
+            return o, fs, inter
         return o, fs
     if rec == "affine":
         if aff16:
@@ -1009,7 +1026,10 @@ def chunk_kda_fwd_flydsl(
         timer.mark(rec)
         timer.report(f"B={B} T={T} H={H} N={chunks.N}")
         if return_intermediates:
-            return o, fs, (qn, kn, bn, gc, w, u, qg, kg, Aqk, Akk)
+            inter = (qn, kn, bn, gc, w, u, qg, kg, Aqk, Akk)
+            if return_state:
+                return o, fs, inter, None
+            return o, fs, inter
         return o, fs
     else:
         h, v_new, fs = kda_fwd_h_flydsl(
@@ -1053,7 +1073,10 @@ def chunk_kda_fwd_flydsl(
     timer.mark("output")
     timer.report(f"B={B} T={T} H={H} N={chunks.N}")
     if return_intermediates:
-        return o, fs, (qn, kn, bn, gc, w, u, qg, kg, Aqk, Akk)
+        inter = (qn, kn, bn, gc, w, u, qg, kg, Aqk, Akk)
+        if return_state:
+            return o, fs, inter, (h, v_new) if keep_state else None
+        return o, fs, inter
     return o, fs
 
 
