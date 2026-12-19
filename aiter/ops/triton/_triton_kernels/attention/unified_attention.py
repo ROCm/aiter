@@ -964,7 +964,7 @@ def attention_loop(
     return M, L, acc
 
 
-@triton.jit(repr=_kernel_unified_attention_repr)
+@triton.jit(repr=_kernel_unified_attention_repr, do_not_specialize=["num_seqs"])
 def kernel_unified_attention(
     output_ptr,  # [num_tokens, num_query_heads, head_size], None when split
     segm_output_ptr,
@@ -1284,7 +1284,7 @@ _reduce_segments_repr = make_kernel_repr(
 )
 
 
-@triton.jit(repr=_reduce_segments_repr)
+@triton.jit(do_not_specialize=["num_seqs"], repr=_reduce_segments_repr)
 def reduce_segments(
     output_ptr,  # [num_tokens, num_query_heads, head_size]
     segm_output_ptr,
