@@ -33,6 +33,7 @@ from aiter.ops.triton._triton_kernels.kimi_delta_attn.flash_kda import (
     flash_kda_fwd,
 )
 from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
+from aiter.ops.triton.utils import tuned_config_utils
 from op_tests.triton_tests.utils.kda_ref import chunk_kda_ref
 
 device = "cuda"
@@ -552,7 +553,7 @@ def _patch_gluon_schedule(monkeypatch, replace):
     monkeypatch.setattr(
         _flash_kda,
         "_published_gluon_schedule",
-        lambda name: replace[name] if name in replace else published(name),
+        lambda name, **kw: replace[name] if name in replace else published(name, **kw),
     )
 
 
@@ -701,6 +702,29 @@ def test_cases_reach_the_gluon_k2():
     if "k2_c_fast" in reached:
         missed = sorted(set(_CASES) - reached["k2_c_fast"])
         assert not missed, f"never reached the Gluon pass C: {missed}"
+
+
+def test_optional_packed_schedule_misses(monkeypatch, caplog):
+    monkeypatch.delenv("CHUNK_DELTA_ATTN_FLASH_KDA_SEG", raising=False)
+    queried = []
+
+    def missing(op, config_name, kernel_name, backend):
+        queried.append(kernel_name)
+        return "DEFAULT.json", None
+
+    monkeypatch.setattr(tuned_config_utils, "_get_tuned_kernel_entry", missing)
+    monkeypatch.setattr(
+        _flash_kda,
+        "_published_gluon_schedule",
+        _flash_kda._published_gluon_schedule.__wrapped__,
+    )
+    _flash_kda._choose_chunks_per_seg(1, 1, 1, K_DIM, nchs=[1], one_wave=False)
+    _flash_kda._k2_gluon_schedule.__wrapped__(K_DIM, 1, 1)
+    assert "k2_c_gluon_packed" in queried
+    assert "k2_ab_fused_gluon_packed" in queried
+    assert "k2_c_gluon_packed" not in caplog.text
+    assert "k2_ab_fused_gluon_packed" not in caplog.text
+    assert "k2_ab_fused_gluon_wide" in caplog.text
 
 
 def test_segment_length_cap(monkeypatch):
