@@ -318,7 +318,7 @@ def test_a16w4_policy_csv_validation(tmp_path):
     path = tmp_path / "tiles.csv"
     assert policy._load_tuned_tiles(path) == {}
     source = (
-        policy.Path(policy.__file__).resolve().parents[2]
+        policy.Path(policy.__file__).resolve().parents[3]
         / "configs"
         / "tuned_flydsl_moe_a16w4.csv"
     ).read_text(encoding="utf-8")
