@@ -124,7 +124,7 @@ def fwd(
     # call implementation
     if DEBUG:
         print("Using Triton implementation")
-    with torch.cuda.device(q.device):
+    with torch.cuda.device(q.get_device()):
         attention_forward_prefill_triton_impl(
             q,
             k,
@@ -286,7 +286,7 @@ def bwd(
             raise ValueError("Alibi can be (nheads,) or (batch_size, nheads).")
 
     # call implementation
-    with torch.cuda.device(q.device):
+    with torch.cuda.device(q.get_device()):
         attention_backward_triton_impl(
             do=dout,
             q=q,
@@ -460,7 +460,7 @@ def varlen_fwd(
     # call implementation
     if DEBUG:
         print("Using Triton implementation")
-    with torch.cuda.device(q.device):
+    with torch.cuda.device(q.get_device()):
         attention_forward_prefill_triton_impl(
             q,
             k,
@@ -627,7 +627,7 @@ def varlen_bwd(
             raise ValueError("Alibi can be (nheads,) or (batch_size, nheads).")
 
     # call implementation
-    with torch.cuda.device(q.device):
+    with torch.cuda.device(q.get_device()):
         attention_backward_triton_impl(
             do=dout,
             q=q,
@@ -776,7 +776,7 @@ def fwd_kvcache(
     # launch kernel
     if DEBUG:
         print("Using Triton implementation")
-    with torch.cuda.device(q.device):
+    with torch.cuda.device(q.get_device()):
         attention_forward_decode_triton_impl(
             q,
             k_cache,

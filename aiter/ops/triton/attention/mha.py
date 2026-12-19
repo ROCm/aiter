@@ -821,7 +821,7 @@ def _flash_attn_forward(
                 sd_mask=s_dmask,
             )
     else:
-        with torch.cuda.device(q.device):
+        with torch.cuda.device(q.get_device()):
             if config is None:
                 config = _get_config(
                     enable_dropout,
@@ -1023,7 +1023,7 @@ def _flash_attn_backward(
             rng_state=rng_state,
         )[3]
 
-    with torch.cuda.device(q.device):
+    with torch.cuda.device(q.get_device()):
         sliding_window = max(window_size_left, 0)
         if _USE_FUSED_BWD_KERNEL:
             if sliding_window > 0:
@@ -1448,7 +1448,7 @@ def flash_attn_func(
     )
 
     if backend == "gluon":
-        with torch.cuda.device(q.device):
+        with torch.cuda.device(q.get_device()):
             check_gluon_forward_support(
                 dropout_p=dropout_p,
                 bias=bias,
@@ -1767,7 +1767,7 @@ def flash_attn_varlen_func(
     )
 
     if backend == "gluon":
-        with torch.cuda.device(q.device):
+        with torch.cuda.device(q.get_device()):
             check_gluon_forward_support(
                 dropout_p=dropout_p,
                 bias=bias,

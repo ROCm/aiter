@@ -273,7 +273,7 @@ def fwd(
 
         # Decode only supports bshd layout
         assert layout == "bshd", f"decode requires bshd layout, got {layout}"
-        with torch.cuda.device(q.device):
+        with torch.cuda.device(q.get_device()):
             attention_forward_decode_triton_impl(
                 q,
                 k,
@@ -320,7 +320,7 @@ def fwd(
         # sd_mask is not returned in v3 interface
         sd_mask = None
 
-        with torch.cuda.device(q.device):
+        with torch.cuda.device(q.get_device()):
             attention_forward_prefill_triton_impl(
                 q,
                 k,
@@ -525,7 +525,7 @@ def bwd(
     alibi_slopes = None
 
     # Call implementation
-    with torch.cuda.device(q.device):
+    with torch.cuda.device(q.get_device()):
         attention_backward_triton_impl(
             do=dout,
             q=q,
