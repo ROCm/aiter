@@ -188,9 +188,16 @@ def test_split_lookup(monkeypatch):
 
 
 def test_table_holds_splits_the_tiles_run():
-    """MegaMoE's K split table (op_tests/sync_mega_moe_shared_ksplits.py writes it from the dense tuned table): for
-    layouts within the fused kernels' limits, ascending disjoint row ranges of splits > 1 both routes' tiles run,
-    two ranges that touch with different splits."""
+    """MegaMoE's K split table (op_tests/sync_mega_moe_shared_ksplits.py writes it from the dense tuned table): data
+    alone, for layouts within the fused kernels' limits, ascending disjoint row ranges of splits > 1 both routes'
+    tiles run, two ranges that touch with different splits."""
+    # Its docstring and one literal: it imports, reads and computes nothing.
+    tree = ast.parse(Path(shared_ksplit_table.__file__).read_text())
+    assert ast.get_docstring(tree) is not None and len(tree.body) == 2
+    table = tree.body[1]
+    assert isinstance(table, ast.Assign)
+    assert [ast.unparse(target) for target in table.targets] == ["GATE_UP_KSPLITS"]
+    assert ast.literal_eval(table.value) == shared_ksplit_table.GATE_UP_KSPLITS
     for key, ranges in shared_ksplit_table.GATE_UP_KSPLITS.items():
         num_cu, model_dim, inter_dim = key
         assert num_cu > 0 and ranges, key
@@ -647,9 +654,11 @@ def test_aot_caches_declare_the_shared_expert():
 
 
 def test_split_choice_reads_nothing_of_dense():
-    """No MegaMoE kernel module imports or names the dense GEMMs' kernels, their kernel names or tuned tables, or
-    the script that syncs MegaMoE's table with them: the split is the table's. (The dense launches the large-input
-    route may run, gemm_a8w8_blockscale* and silu_and_mul, choose no split.)"""
+    """No MegaMoE kernel module, nor MegaMoE's AOT driver, imports or names the dense GEMMs' kernels, their kernel
+    names or tuned tables, or the script that syncs MegaMoE's table with them -- in an import, a name or a string
+    (an importlib import, a file or environment read): the split is the table's. (The dense launches the
+    large-input route may run, gemm_a8w8_blockscale* and silu_and_mul, choose no split.)
+    """
     modules = (
         "aiter.ops.flydsl.gemm_a8w8_mxfp8*",
         "aiter.ops.flydsl.mxscale_preshuffle_kernels",
@@ -657,11 +666,27 @@ def test_split_choice_reads_nothing_of_dense():
         "sync_mega_moe_shared_ksplits",
     )
     names = ("*mxscale_bpreshuffle*", "parse_*kernel_name", "AITER_CONFIGS")
+    strings = (*modules, *names, "AITER_CONFIG*", "*tuned*.csv")
+    files = {
+        f"aiter.ops.flydsl.kernels.mega_moe.{path.stem}": path
+        for path in Path(shared_expert.__file__).parent.glob("*.py")
+    }
+    driver = Path(aot_cache.__file__).with_name("mega_moe.py")
+    files["aiter.aot.flydsl.mega_moe"] = driver
     found = []
-    for path in sorted(Path(shared_expert.__file__).parent.glob("*.py")):
-        module = f"aiter.ops.flydsl.kernels.mega_moe.{path.stem}"
-        for node in ast.walk(ast.parse(path.read_text())):
-            imported, named = [], []
+    for module, path in sorted(files.items()):
+        tree = ast.parse(path.read_text())
+        # Docstrings are prose: they may name the sync script.
+        docstrings = {
+            id(node.body[0].value)
+            for node in ast.walk(tree)
+            if isinstance(
+                node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+            )
+            and ast.get_docstring(node, clean=False) is not None
+        }
+        for node in ast.walk(tree):
+            imported, named, text = [], [], []
             if isinstance(node, ast.Import):
                 imported = [alias.name for alias in node.names]
             elif isinstance(node, ast.ImportFrom):
@@ -674,7 +699,10 @@ def test_split_choice_reads_nothing_of_dense():
                 named = [node.attr]
             elif isinstance(node, ast.Name):
                 named = [node.id]
-            for words, patterns in ((imported, modules), (named, names)):
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                text = [] if id(node) in docstrings else [node.value]
+            checks = ((imported, modules), (named, names), (text, strings))
+            for words, patterns in checks:
                 found += [
                     (path.name, node.lineno, word)
                     for word in words
