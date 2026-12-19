@@ -3,7 +3,7 @@
 #
 # Thin access to the loaded HIP runtime. ctypes and stdlib only, no torch and no
 # aiter imports, so aiter.jit.utils and aiter.dist can both use it. The one
-# exception is the Windows DLL search, which reuses cpp_extension's ROCm lookup.
+# exception is the Windows DLL search, which reuses the shared ROCm lookup.
 
 import ctypes
 import functools
@@ -27,9 +27,9 @@ def _library_names() -> tuple[str, ...]:
 
     # Windows ROCm ships a version-suffixed DLL, e.g. `amdhip64_7.dll`.
     if __package__:
-        from .cpp_extension import _find_rocm_home
+        from .rocm_tools import _find_rocm_home
     else:  # Standalone build scripts load these modules directly.
-        from cpp_extension import _find_rocm_home
+        from rocm_tools import _find_rocm_home
 
     rocm_home = _find_rocm_home()
     if not rocm_home:

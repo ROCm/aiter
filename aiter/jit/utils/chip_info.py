@@ -16,12 +16,12 @@ if __package__:
         get_build_targets_env,
         torch_processor_count_to_cu,
     )
-    from .cpp_extension import executable_path
     from .hip_runtime import (
         get_current_hip_device,
         get_hip_runtime_version,
         load_hip_runtime,
     )
+    from .rocm_tools import executable_path
     from .torch_guard import torch_compile_guard
 else:  # Standalone build scripts load these modules directly.
     from build_targets import (
@@ -31,12 +31,12 @@ else:  # Standalone build scripts load these modules directly.
         get_build_targets_env,
         torch_processor_count_to_cu,
     )
-    from cpp_extension import executable_path
     from hip_runtime import (
         get_current_hip_device,
         get_hip_runtime_version,
         load_hip_runtime,
     )
+    from rocm_tools import executable_path
     from torch_guard import torch_compile_guard
 
 # These utilities are also imported by build tools without PyTorch installed.

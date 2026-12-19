@@ -37,7 +37,12 @@ def _load_cpp_extension():
 class RocmExecutableTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.ext = _load_cpp_extension()
+        utils = pathlib.Path(__file__).resolve().parents[1] / "aiter" / "jit" / "utils"
+        spec = importlib.util.spec_from_file_location(
+            "_test_rocm_tools", utils / "rocm_tools.py"
+        )
+        cls.tools = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.tools)
 
     def test_tool_search_order(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -49,30 +54,30 @@ class RocmExecutableTestCase(unittest.TestCase):
             tool = root / "rocminfo"
             tool.touch()
             with patch("shutil.which", return_value=str(tool)) as which, patch.object(
-                self.ext, "_find_rocm_home", return_value=str(home)
+                self.tools, "_find_rocm_home", return_value=str(home)
             ) as find_home, patch.object(
-                self.ext, "_find_rocm_sdk_core", return_value=str(core)
+                self.tools, "_find_rocm_sdk_core", return_value=str(core)
             ) as find_core:
                 self.assertEqual(
-                    self.ext.executable_path("rocminfo"), str(tool.resolve())
+                    self.tools.executable_path("rocminfo"), str(tool.resolve())
                 )
                 find_home.assert_not_called()
                 which.return_value = None
                 self.assertEqual(
-                    self.ext.executable_path("rocminfo"),
+                    self.tools.executable_path("rocminfo"),
                     str((home / "bin" / "rocminfo").resolve()),
                 )
                 find_core.assert_not_called()
                 find_home.return_value = None
                 self.assertEqual(
-                    self.ext.executable_path("rocminfo"),
+                    self.tools.executable_path("rocminfo"),
                     str((core / "bin" / "rocminfo").resolve()),
                 )
                 with self.assertRaisesRegex(AssertionError, "hipconfig"):
-                    self.ext.executable_path("hipconfig")
+                    self.tools.executable_path("hipconfig")
                 find_core.return_value = None
                 with self.assertRaisesRegex(AssertionError, "rocminfo"):
-                    self.ext.executable_path("rocminfo")
+                    self.tools.executable_path("rocminfo")
 
     def test_sdk_core_windows_suffixes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -80,15 +85,15 @@ class RocmExecutableTestCase(unittest.TestCase):
             (root / "bin").mkdir()
             spec = types.SimpleNamespace(submodule_search_locations=[str(root)])
             with patch("shutil.which", return_value=None), patch.object(
-                self.ext, "_find_rocm_home", return_value=None
+                self.tools, "_find_rocm_home", return_value=None
             ), patch("importlib.util.find_spec", return_value=spec), patch.object(
-                self.ext, "EXE_SUFFIXES", (".exe", ".bat", "")
+                self.tools, "EXE_SUFFIXES", (".exe", ".bat", "")
             ):
                 for suffix in (".bat", ".exe"):
                     tool = root / "bin" / ("hipconfig" + suffix)
                     tool.touch()
                     self.assertEqual(
-                        self.ext.executable_path("hipconfig"), str(tool.resolve())
+                        self.tools.executable_path("hipconfig"), str(tool.resolve())
                     )
 
 

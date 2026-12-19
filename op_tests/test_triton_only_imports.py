@@ -24,6 +24,8 @@ import hipify
 
 assert aiter.ops.triton.quant.__path__
 assert hipify.caller_package
+assert "aiter.jit.utils.cpp_extension" not in sys.modules
+assert "cpp_extension" not in sys.modules
 utils = Path(aiter.__file__).resolve().parent / "jit" / "utils"
 assert utils not in [Path(p).resolve() for p in sys.path]
 """,
