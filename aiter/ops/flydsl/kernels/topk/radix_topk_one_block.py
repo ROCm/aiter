@@ -1105,6 +1105,7 @@ def build_radix_topk_one_block_body(
             histogram holds a bitmap of their columns, set straight from the
             candidates and left cleared. When ties split the kth key, only the
             lowest num_needed tied columns are kept before adding keys above."""
+            has_ties = zero if has_ties is None else has_ties
             if row_len <= fx.Int32(later_buckets * 32):
                 # A candidate's two reads leave ahead of its compare.
                 collect_stride = fx.Int32(_BITMAP_WORDS_PER_THREAD * block_threads)
@@ -1158,8 +1159,7 @@ def build_radix_topk_one_block_body(
                                 & fx.Int32(0xFFFF)
                             )
                             slice_base = slice_base + (
-                                (packed_total >> fx.Int32(item * 16))
-                                & fx.Int32(0xFFFF)
+                                (packed_total >> fx.Int32(item * 16)) & fx.Int32(0xFFFF)
                             )
                             if (word_idx < num_words) & (word != zero):
                                 word_cnt = fx.ctpop(word)

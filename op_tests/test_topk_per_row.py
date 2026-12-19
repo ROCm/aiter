@@ -2320,6 +2320,25 @@ def test_flydsl_one_block_rows(mode, num_rows, width, top_k, stable, data, lens)
     """
     torch.set_default_device("cuda:0")
     gen = torch.Generator(device="cuda").manual_seed(top_k + num_rows)
+
+    def _controlled_ties():
+        # Interleave strictly-above keys (10.0) and tied kth-threshold keys (5.0)
+        # across scattered columns (including bit-31 word boundaries) over a
+        # continuous background so ties split the kth key while total candidates
+        # stay well below the 10,483-slot 512-thread LDS arena capacity.
+        out = torch.rand(num_rows, width, generator=gen) - 5.0
+        above = top_k // 2
+        ties = top_k
+        total = min(width, above + ties)
+        step = max(1, width // total)
+        cols = (
+            torch.arange(total)[None, :] * step + torch.arange(num_rows)[:, None] * 37
+        ) % width
+        vals = torch.full((num_rows, total), 5.0)
+        vals[:, : 2 * above : 2] = 10.0
+        out.scatter_(1, cols, vals)
+        return out
+
     logits = {
         "randn": lambda: torch.randn(num_rows, width, generator=gen),
         "bf16": lambda: torch.randn(num_rows, width, generator=gen)
@@ -2327,6 +2346,7 @@ def test_flydsl_one_block_rows(mode, num_rows, width, top_k, stable, data, lens)
         .to(torch.float32),
         "shifted": lambda: torch.randn(num_rows, width, generator=gen) * 3.3 + 12.8,
         "uniform": lambda: torch.rand(num_rows, width, generator=gen) + 1.0,
+        "controlled_ties": _controlled_ties,
         # 64 distinct values overflow a sampled bound's candidate buffer, so
         # those rows take the two-pass fallback.
         "ties": lambda: torch.randint(0, 64, (num_rows, width), generator=gen).float(),
@@ -2403,11 +2423,24 @@ def test_flydsl_one_block_long_rows():
         ("prefill", 300, 9000, 2048, "randn", "causal"),
         ("prefill", 512, 8192, 512, "const", "full"),
     ]
+    # Deterministic in-LDS tie-trimming cases (controlled ties at the kth
+    # threshold staying < 10483 candidates) and exact bitmap boundary
+    # (later_buckets * 32 = 262144 in-LDS vs 262145 global-row fallback).
+    stable_tie_cases = [
+        ("decode", 512, 65536, 2048, "controlled_ties", "full"),
+        ("decode", 512, 65536, 1000, "controlled_ties", "full"),
+        ("decode", 8, 262144, 2048, "controlled_ties", "full"),
+        ("decode", 8, 262145, 2048, "controlled_ties", "full"),
+    ]
     df = pd.DataFrame(
         [
             test_flydsl_one_block_rows(mode, rows, width, k, stable, data, lens)
             for mode, rows, width, k, data, lens in cases
             for stable in (False, True)
+        ]
+        + [
+            test_flydsl_one_block_rows(mode, rows, width, k, True, data, lens)
+            for mode, rows, width, k, data, lens in stable_tie_cases
         ]
     )
     df_md = df.to_markdown(index=False)
