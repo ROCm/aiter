@@ -626,6 +626,13 @@ def compile_one_config(**job) -> dict:
     return result
 
 
+def _prepare_call(arch: str, cu_num: int) -> None:
+    # Grouped MoE on gfx1250 never queries the generated two-stage sort.
+    # Leave the helper lazy there so a cold call need not build its HIP module.
+    if not is_gfx1250_family(arch):
+        _load_host_helpers(arch, cu_num)
+
+
 def _load_host_helpers(arch: str, cu_num: int) -> None:
     """Load (building if needed) the C++ module of the host-side query the
     replay calls for real, once here instead of in every worker."""

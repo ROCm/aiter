@@ -149,6 +149,21 @@ def test_a_gemm_entry_replays_every_tile_edge_on_host_queries():
     assert entry.tiles and entry.context == call_warm_up.HOST_CONTEXT
 
 
+@pytest.mark.parametrize(
+    "arch, preload",
+    [("gfx1250", False), ("gfx1250-strict", False), ("gfx950", True), ("gfx942", True)],
+)
+def test_moe_call_preloads_the_sort_helper_only_off_gfx1250(monkeypatch, arch, preload):
+    from aiter.aot.flydsl import call_warm_up, moe
+    from aiter.aot.flydsl.call_signature import resolve
+
+    calls = []
+    monkeypatch.setattr(moe, "_load_host_helpers", lambda *args: calls.append(args))
+    cu = 304 if arch == "gfx942" else 256
+    resolve(call_warm_up.MOE_REPLAY["prepare"])(arch, cu)
+    assert calls == ([(arch, cu)] if preload else [])
+
+
 def _moe_signature(quant_type):
     from aiter import ActivationType
     from aiter.aot.flydsl.call_signature import CallSignature, IntSpec, TensorSpec

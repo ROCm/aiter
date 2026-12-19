@@ -378,6 +378,9 @@ def dry_run(
             # printed HIP error, so this is what makes the dry run fail.
             (CompiledArtifact, "_ensure_engine", _forbid),
             (torch.cuda, "current_stream", lambda *_a, **_k: stream),
+            # TDM GEMM allocates split-K scratch under torch.cuda.stream().
+            # A FakeTensor allocation needs no switch to a real device stream.
+            (torch.cuda, "stream", lambda stream: nullcontext()),
             (torch.cuda, "Stream", _Stream),
             (torch.cuda, "Event", _Event),
             (torch.cuda, "current_device", lambda: 0),
