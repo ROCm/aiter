@@ -97,7 +97,7 @@ configs/gfx1250/96cu/gluon/moe/a8w4/DEFAULT.json
 | Module | Functions |
 | ------ | --------- |
 | `utils/config_utils.py` | `resolve_config_dir`, `load_config_json`, `select_leq_config`, `get_config_cu_num` |
-| `utils/gemm_config_utils.py` | `get_gemm_config`, `compute_splitk_params`, `clamp_num_buffers`, `add_default_gemm_config_params`, `pick_gemm_num_stages` |
+| `utils/gemm_config_utils.py` | `get_gemm_config`, `has_gemm_config`, `compute_splitk_params`, `clamp_num_buffers`, `add_default_gemm_config_params`, `pick_gemm_num_stages` |
 | `utils/moe_config_utils.py` | `get_moe_dispatch` |
 | `utils/conv_config_utils.py` | `get_conv_config` and the shape-key helpers |
 | `utils/mhc_config_utils.py` | `get_mhc_config`, `get_mhc_post_config` and the other MHC loaders |
@@ -167,6 +167,22 @@ def _get_config(M: int, N: int, K: int, backend: str = "triton"):
 ```
 
 For split-K kernels, also call `compute_splitk_params(config, K)`.
+
+A fused kernel can have its own family on the archs where it was measured and
+use the base family on the others. Select the family with
+`has_gemm_config(config_name, backend="triton")`, which is `True` when the
+running arch has the family's `DEFAULT.json`. Do not select it with an arch
+check: a new arch then needs only its JSON files.
+
+```python
+def _get_config(M: int, N: int, K: int):
+    name = (
+        "FUSED-GEMM-A16W16-MUL_ADD"
+        if has_gemm_config("FUSED-GEMM-A16W16-MUL_ADD")
+        else "GEMM-A16W16"
+    )
+    return get_gemm_config(name, M, N, K, backend="triton")
+```
 
 File format:
 
