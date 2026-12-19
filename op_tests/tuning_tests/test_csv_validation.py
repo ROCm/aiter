@@ -39,6 +39,7 @@ class TestCSVValidation(unittest.TestCase):
         "bf16": "bf16_tuned_gemm.csv",
         "bf16_batched": "bf16_tuned_batched_gemm.csv",
         "fmoe": "tuned_fmoe.csv",
+        "fhmoe": "tuned_fhmoe.csv",
     }
 
     def _load_csv(self, name):
@@ -213,6 +214,24 @@ class TestCSVValidation(unittest.TestCase):
             "FlyDSL stage2 sorting layout mismatches:\n" + "\n".join(mismatches),
         )
 
+    def test_fhmoe_no_duplicates(self):
+        self._check_no_duplicates(
+            "fhmoe",
+            extra_keys=[
+                "act_type",
+                "dtype",
+                "q_dtype_a",
+                "q_dtype_w",
+                "q_type",
+                "use_g1u1",
+                "doweight_stage1",
+                "shared_expert_id",
+                "hidden_pad",
+                "intermediate_pad",
+                "gate_mode",
+            ],
+        )
+
     def _iter_all_config_csvs(self, *, tuned_only: bool = False):
         for root, _, files in os.walk(CONFIGS_DIR):
             for filename in sorted(files):
@@ -291,11 +310,26 @@ class TestCSVValidation(unittest.TestCase):
             "a8w8_untuned_batched_gemm.csv",
             "bf16_untuned_batched_gemm.csv",
             "untuned_fmoe.csv",
+            "untuned_fhmoe.csv",
         ]
         for f in untuned_files:
             with self.subTest(file=f):
                 path = os.path.join(CONFIGS_DIR, f)
                 self.assertTrue(os.path.exists(path), f"Missing: {f}")
+
+    def test_fhmoe_untuned_tokens_are_serving_buckets(self):
+        # FhmoeTuner publishes under get_padded_M(token). Its first fixed
+        # lookup tier, 32768, is itself a valid HY4 bucket.
+        path = os.path.join(CONFIGS_DIR, "untuned_fhmoe.csv")
+        if not os.path.exists(path):
+            self.skipTest("untuned_fhmoe.csv not found")
+        tokens = pd.read_csv(path)["token"].astype(int)
+        bad = tokens[(tokens < 1) | (tokens > 32768) | (tokens & (tokens - 1) != 0)]
+        self.assertEqual(
+            len(bad),
+            0,
+            f"untuned_fhmoe.csv tokens must be powers of two up to 32768: {bad.tolist()}",
+        )
 
     def test_all_csvs_parseable_with_consistent_columns(self):
         """Every config CSV must have a unique header and consistent column counts."""
