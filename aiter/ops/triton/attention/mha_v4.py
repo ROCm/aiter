@@ -99,6 +99,18 @@ def _launch_bf16(
         # Keep the K/V tile small when the head width doubles.
         if d == 256:
             config = table["short"]
+            # Split small dense grids into more workgroups to fill the GPU.
+            if (
+                m == n
+                and not thd
+                and not causal_block
+                and kv_splits == 1
+                and seqlens_k is None
+                and n % config["BLOCK_M"] == 0
+                and table["dense_d256_min"] <= n <= table["dense_d256_max"]
+                and batch * hq * m <= table["dense_d256_max_rows"]
+            ):
+                config = table["dense_d256_small"]
         elif n % config["BLOCK_N"] or narrow:
             config = table["narrow"]
         elif n <= table["short_max"]:
@@ -117,7 +129,15 @@ def _launch_bf16(
                 and mean_k_var is None
             ):
                 plain_wide = kv_tile == 128 and pooled is None
+                # The extra pooled pass favors smaller KV steps on short rows.
                 if (
+                    pooled is not None
+                    and q_tile == 64
+                    and n % kv_tile == 0
+                    and table["sol_short_min"] <= n <= table["sol_short_max"]
+                ):
+                    config = table["sparse_bf16"]
+                elif (
                     plain_wide
                     and table["sparse_long_min"] <= n <= table["sparse_long_max"]
                 ):

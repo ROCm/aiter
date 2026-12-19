@@ -6,6 +6,15 @@
         "num_warps": 4,
         "num_stages": 1
     },
+    "dense_d256_min": 128,
+    "dense_d256_max": 256,
+    "dense_d256_max_rows": 4096,
+    "dense_d256_small": {
+        "BLOCK_M": 32,
+        "BLOCK_N": 32,
+        "num_warps": 4,
+        "num_stages": 1
+    },
     "fwd": {
         "BLOCK_M": 128,
         "BLOCK_N": 64,
@@ -27,6 +36,8 @@
         "num_warps": 4,
         "num_stages": 1
     },
+    "sol_short_min": 768,
+    "sol_short_max": 2048,
     "sparse_bf16_min": 4096,
     "sparse_bf16_max": 32768,
     "sparse_bf16": {

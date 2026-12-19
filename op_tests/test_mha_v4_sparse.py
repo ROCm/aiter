@@ -4229,6 +4229,40 @@ def test_mha_v4_gfx1201_sol(tile, n, fp8_v):
         packed({**plan, "mean_v": plan["mean_v"].float()})
 
 
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 short Sol-Attn")
+def test_mha_v4_gfx1201_short_sol():
+    from aiter.test_mha_common import sol_attn_ref
+
+    torch.manual_seed(443)
+    q, k, v = [
+        torch.randn(1, 1024, 8, 128, device="cuda", dtype=torch.bfloat16)
+        for _ in range(3)
+    ]
+    plan = sol_prepare(q, k, v, beta=0.4, BLOCK_M=64, BLOCK_N=64, num_heads=8)
+    ref, ref_lse = sol_attn_ref(
+        q.float(),
+        k.float(),
+        v.float(),
+        plan["block_attn_mask"],
+        plan["mean_k"],
+        plan["mean_v"],
+        64,
+        64,
+        softmax_scale=0.125,
+    )
+    out, lse = mha_v4_sol(
+        q,
+        k,
+        v,
+        *([AttentionFormat.BF16] * 3),
+        softmax_scale=0.125,
+        block_tile=(64, 64),
+        return_lse=True,
+    )
+    torch.testing.assert_close(out.float(), ref.float(), atol=0.01, rtol=0.01)
+    torch.testing.assert_close(lse, ref_lse, atol=2e-5, rtol=2e-5)
+
+
 @skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 Sol-Attn KV ranges")
 @parametrize("tile", [(64, 64), (256, 64), (256, 128)])
 def test_mha_v4_gfx1201_sol_ranges(tile):
