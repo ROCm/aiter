@@ -725,6 +725,42 @@ def _fold_seqlen_indptr(indptr, fold_factor, *, total_q=None):
     return out
 
 
+def _use_mla_decode_a16w8_qh16_gfx942(
+    q,
+    kv_buffer,
+    o,
+    nhead,
+    max_seqlen_q,
+    page_size,
+    q_scale,
+    kv_scale,
+    cp_world_size,
+    work_indptr,
+):
+    """gfx942 bf16-Q / fp8-KV 16-head qlen-1 decode: the HIP stage 1, bit-identical to
+    the asm one. AITER_MLA_DECODE_GFX942_HIP=0 keeps the asm kernel. Batches of 13 to
+    num_workers / 16 requests keep the asm kernel."""
+    items = 16 * q.shape[0]
+    return (
+        not 192 < items <= work_indptr.numel() - 1
+        and os.environ.get("AITER_MLA_DECODE_GFX942_HIP", "1") != "0"
+        and get_gfx() == "gfx942"
+        and q.dtype == dtypes.bf16
+        and kv_buffer.dtype == dtypes.fp8
+        and nhead == 16
+        and max_seqlen_q == 1
+        and page_size == 1
+        and isinstance(kv_scale, torch.Tensor)
+        and cp_world_size <= 1
+        and q.shape[-1] == 576
+        and kv_buffer.shape[-1] == 576
+        and o.shape[-1] == 512
+        and q.is_contiguous()
+        and kv_buffer.is_contiguous()
+        and o.is_contiguous()
+    )
+
+
 def _use_persistent_mla_decode(bs, nhead, max_seqlen_q, q_dtype, kv_dtype):
     """Whether to keep the persistent MLA decode kernel.
 
@@ -1917,6 +1953,34 @@ def _mla_decode_fwd_native(
                 logits,
                 attn_lse,
                 o,
+            )
+        elif (
+            work_indptr is not None
+            and final_lse is None
+            and _use_mla_decode_a16w8_qh16_gfx942(
+                q,
+                kv_buffer,
+                o,
+                nhead,
+                max_seqlen_q,
+                page_size,
+                q_scale,
+                kv_scale,
+                cp_world_size,
+                work_indptr,
+            )
+        ):
+            aiter.mla_decode_a16w8_qh16_gfx942_fwd(
+                q,
+                kv_buffer,
+                kv_indices,
+                work_indptr,
+                work_info_set,
+                sm_scale,
+                logits,
+                attn_lse,
+                o,
+                kv_scale,
             )
         else:
             require_gfx1250_asm("mla_decode_stage1_asm_fwd")
