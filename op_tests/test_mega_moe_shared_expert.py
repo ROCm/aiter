@@ -8,9 +8,9 @@ weight -> silu_and_mul(limit 10) -> group-32 MXFP8 -> gemm_a8w8_blockscale on th
 Tiles: GEMM1 with the K split of MegaMoE's table for the row count on this device (shared_gate_up_ksplit, the
 split the kernels run) or a given one, its activation pair against the dense one, GEMM2 from it (the chain) and
 from the dense activation, each BF16 row against the dense output -- for both tile shapes the kernel picks from.
-Each case records the bytes that differ from the dense launches (none, "bitwise", where its split is the dense
-tuned gate_up kernel's and the dense down kernel is unsplit: observed, not asserted); where the output differs,
-the tiles' relL2 against an FP32 reference stays within the dense chain's (x 1.25).
+Each case records the bytes that differ from the dense launches (none, "bitwise", where its split is that of a
+dense tuned gate_up kernel the tiles reproduce and the dense down kernel is unsplit: observed, not asserted);
+where the output differs, the tiles' relL2 against an FP32 reference stays within the dense chain's (x 1.25).
 
 The row counts cover every V4.1-Flash tuned M bucket of the gate_up (N 4608, K 5120) and down (N 5120, K 2304)
 GEMMs up to 512 (the small-input route's rows a rank, where the kernel computes the shared expert) on both sides
@@ -18,9 +18,12 @@ of each boundary, and a few past it. Also: a shape without 32x32 tuned rows (716
 every K split the tiles take.
 
 --bitwise (by hand, never in CI: it reads the dense tuned table, through op_tests/sync_mega_moe_shared_ksplits.py)
-asserts the bits: every case whose split is the dense tuned gate_up kernel's, with an unsplit dense down kernel,
-is bitwise (all cases run, then the others are listed), at least one of them a V4.1-Flash one of up to 512 rows.
+asserts the bits: every case whose split is that of a dense tuned gate_up kernel the tiles reproduce
+(kernel_name_ksplit), with an unsplit dense down kernel, is bitwise (all cases run, then the others are listed),
+at least one of them a V4.1-Flash one of up to 512 rows.
 It adds the rows at the edges of the table's ranges at this device's CU count (--dims: of those layouts only).
+CI checks the tiles by tolerance only, so --bitwise must pass after every sync of MegaMoE's table and for every
+change to the tiles (shared_expert.py, gemm_ring.py).
 """
 
 import argparse
@@ -338,18 +341,24 @@ def main():
             )
         num_cu = torch.cuda.get_device_properties("cuda").multi_processor_count
         cases = list(dict.fromkeys(cases + edge_cases(num_cu, args.dims)))
+        # The dense (gate_up, down) splits, read before any case runs: a dense table the sync script no longer
+        # reads fails here.
+        dense = {
+            (dims, rows): (
+                dense_kernel_ksplit(rows, 2 * dims[1], dims[0]),
+                dense_kernel_ksplit(rows, *dims),
+            )
+            for dims, rows, _ in cases
+        }
     results = [
         test_shared_tiles(dims, rows, tuple(tile), forced)
         for tile, (dims, rows, forced) in itertools.product(args.tile, cases)
     ]
     if args.bitwise:
         for result in results:
-            (model_dim, inter_dim), rows = result["dims"], result["rows"]
-            result["dense ksplit"] = dense_kernel_ksplit(rows, 2 * inter_dim, model_dim)
-            result["expected exact"] = (
-                result["ksplit"] == result["dense ksplit"]
-                and dense_kernel_ksplit(rows, model_dim, inter_dim) == 1
-            )
+            gate_up, down = dense[result["dims"], result["rows"]]
+            result["dense ksplit"] = gate_up
+            result["expected exact"] = result["ksplit"] == gate_up and down == 1
     df = pd.DataFrame(results)
     aiter.logger.info(
         "shared-expert tiles vs dense (markdown):\n%s", df.to_markdown(index=False)
