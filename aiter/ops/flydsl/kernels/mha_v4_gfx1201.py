@@ -46,6 +46,7 @@ def build_mha_v4(
     has_lengths,
     ordered,
     jensen,
+    thd,
 ):
     """Specialize the WMMA loop for the compute tile and logical LUT geometry."""
     BLOCK_M, BLOCK_N = block_m, block_n
@@ -59,7 +60,8 @@ def build_mha_v4(
     RETURN_LSE = write_lse
     ORDERED = ordered
     HAS_LENGTHS = has_lengths
-    TAIL_MASK = tail or HAS_LENGTHS
+    THD = thd
+    TAIL_MASK = tail or HAS_LENGTHS or THD
     MASK_LAST_ONLY = TAIL_MASK and BLOCK_M != 128
     BLOCK_SIZE = BLOCK_M // 16 * 32
     D_CHUNKS = head_dim // 16
@@ -132,7 +134,9 @@ def build_mha_v4(
             slot = global_view(global_ptr(tensor, fx.Int32), offset, 1)
             return fx.Int64(fx.Int32(slot.load()[0]))
 
-        rows = (m64 + BLOCK_M - 1) // BLOCK_M
+        # THD uses m for the total token count and n for the longest document.
+        extent = padded if const_expr(THD) else m64
+        rows = (extent + BLOCK_M - 1) // BLOCK_M
         batch = (bid // NUM_HEADS) // rows
         # Adjacent query tiles reuse K/V lines from the same head. This
         # also helps wide sparse attention with shared prefix blocks.
@@ -153,18 +157,30 @@ def build_mha_v4(
             head = bid % NUM_HEADS
             tile = (bid // NUM_HEADS) % rows
         q_row = tile * BLOCK_M + wave * 16 + lane16
-        q_in_bounds = q_row < m64
-        q_offset = ((batch * m64 + q_row) * NUM_HEADS + head) * head_dim
-        kv_base = (batch * padded * kv_heads + head // GROUP) * head_dim
-        lds_kv = fx.SharedAllocator().allocate(SharedStorage).peek().kv.ptr
-
-        # Keep the padded batch stride. Only the traversal and mask use the prefix.
-        if const_expr(HAS_LENGTHS):
-            length = lut_read(Lengths, batch)
-            length = (length < fx.Int64(0)).select(fx.Int64(0), length)
-            n64 = (fx.Uint64(length) < padded).select(fx.Uint64(length), padded)
+        if const_expr(THD):
+            begin = lut_read(Lengths, batch)
+            end = lut_read(Lengths, batch + 1)
+            valid = (begin >= fx.Int64(0)) & (end > begin) & (end <= fx.Int64(m))
+            active = valid & (fx.Int64(tile * BLOCK_M) < end - begin)
+            q_start = fx.Uint64(active.select(begin, fx.Int64(0)))
+            kv_start = q_start
+            n64 = fx.Uint64(active.select(end - begin, fx.Int64(0)))
+            q_in_bounds = q_row < n64
+            lse_start = head * m64 + q_start
         else:
-            n64 = padded
+            q_start = batch * m64
+            kv_start = batch * padded
+            q_in_bounds = q_row < m64
+            lse_start = (batch * NUM_HEADS + head) * m64
+            if const_expr(HAS_LENGTHS):
+                length = lut_read(Lengths, batch)
+                length = (length < fx.Int64(0)).select(fx.Int64(0), length)
+                n64 = (fx.Uint64(length) < padded).select(fx.Uint64(length), padded)
+            else:
+                n64 = padded
+        q_offset = ((q_start + q_row) * NUM_HEADS + head) * head_dim
+        kv_base = (kv_start * kv_heads + head // GROUP) * head_dim
+        lds_kv = fx.SharedAllocator().allocate(SharedStorage).peek().kv.ptr
 
         def shared(offset, width):
             return fx.make_view(lds_kv + fx.Int32(offset), fx.make_layout(width, 1))
@@ -215,8 +231,7 @@ def build_mha_v4(
         if const_expr(BUFFER_V):
             # One descriptor per batch. The resource bound zero-fills V
             # for a partial tile and the unused final prefetch.
-            batch_elems = padded * (kv_heads * head_dim)
-            base_ptr = fx.add_offset(v_ptr, fx.Int64(batch * batch_elems))
+            base_ptr = fx.add_offset(v_ptr, fx.Int64(kv_start * (kv_heads * head_dim)))
             resource = ptr_buf_tensor(
                 base_ptr,
                 elem=fx.BFloat16,
@@ -492,7 +507,7 @@ def build_mha_v4(
             result = corrected
 
         denom = result[1]
-        if const_expr((SPARSE and not SOL) or HAS_LENGTHS):
+        if const_expr((SPARSE and not SOL) or HAS_LENGTHS or THD):
             denom = (steps == fx.Int64(0)).select(c_one_f, denom)
         inv = Vec.from_elements([c_one_f / denom], fx.Float32).broadcast_to(8)
         if q_in_bounds:
@@ -503,10 +518,10 @@ def build_mha_v4(
         if const_expr(RETURN_LSE):
             log_sum = fx.Float32(fx.rocdl.log(T.f32, fx.Float32(denom).ir_value()))
             lse = (result[0] * c_sm_scale_log2e + log_sum) * fx.Float32(LN2)
-            if const_expr((SPARSE and not SOL) or HAS_LENGTHS):
+            if const_expr((SPARSE and not SOL) or HAS_LENGTHS or THD):
                 lse = (steps == fx.Int64(0)).select(c_neg_inf, lse)
             if q_in_bounds & (klane == fx.Uint64(0)):
-                offset = (batch * NUM_HEADS + head) * m64 + q_row
+                offset = lse_start + q_row
                 global_view(global_ptr(LSE, fx.Float32), offset, 1).store(
                     Vec.from_elements([lse], fx.Float32)
                 )
@@ -533,7 +548,8 @@ def build_mha_v4(
         n: fx.Int32,
         stream: fx.Stream,
     ):
-        tiles = (fx.Uint64(m) + BLOCK_M - 1) // BLOCK_M
+        extent = n if const_expr(THD) else m
+        tiles = (fx.Uint64(extent) + BLOCK_M - 1) // BLOCK_M
         if const_expr(ORDERED):
             tiles = ((fx.Uint64(m) + Q_TILE - 1) // Q_TILE) * (Q_TILE // BLOCK_M)
         grid = fx.Uint64(batch_size) * NUM_HEADS * tiles

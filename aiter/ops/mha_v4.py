@@ -1430,6 +1430,30 @@ def _mha_v4_fwd_thd_launch(
     kv_splits: int,
     lse: Optional[Tensor],  # noqa: UP045
 ) -> None:
+    if _is_gfx1201(q):
+        from aiter.ops.flydsl.mha_v4 import _launch_mha_v4_bf16
+
+        if not q.numel():
+            return
+        # A leading singleton exposes the flat pack to the dense launcher.
+        # The kernel uses document offsets for Q/K/V and the full pack length for LSE.
+        inputs = [t.contiguous().unsqueeze(0) for t in (q, k, v)]
+        dst = out
+        if not out.is_contiguous() or any(
+            torch._C._overlaps(out, t) for t in (*inputs, cu_seqlens)
+        ):
+            dst = torch.empty_like(out, memory_format=torch.contiguous_format)
+        _launch_mha_v4_bf16(
+            *inputs,
+            dst,
+            lse,
+            softmax_scale,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=min(max_seqlen, q.shape[0]),
+        )
+        if dst is not out:
+            out.copy_(dst)
+        return
     _fmha_v4_fwd_thd(
         q, k, v, out, cu_seqlens, max_seqlen, softmax_scale, causal, kv_splits, lse
     )
@@ -3336,7 +3360,46 @@ def _mha_v4_thd(
             "mha_v4 with cu_seqlens expects THD [total_tokens, heads, head_dim] Q, K, and V"
         )
     _check_head_dim(q.shape[-1], q_format, v_format, False, "mha_v4", False)
-    if return_lse:
+    if _is_gfx1201(q):
+        if causal or kv_splits != 1:
+            raise NotImplementedError(
+                "gfx1201 THD requires noncausal attention and kv_splits=1"
+            )
+        if q.shape[-1] != MHA_V4_HD256:
+            raise ValueError("gfx1201 THD requires head dimension 256")
+        if (
+            k.dim() != 3
+            or v.shape != k.shape
+            or k.shape[0] != q.shape[0]
+            or k.shape[-1] != q.shape[-1]
+        ):
+            raise ValueError(
+                "THD requires matching token counts and head dimensions, and matching K/V shapes"
+            )
+        if k.shape[1] < 1 or q.shape[1] < 1 or q.shape[1] % k.shape[1]:
+            raise ValueError("THD query heads must be a positive multiple of KV heads")
+        if any(
+            t.dtype != torch.bfloat16 or t.device != q.device or t.stride(-1) != 1
+            for t in (q, k, v)
+        ):
+            raise ValueError(
+                "THD requires BF16 tensors on the same GPU with unit head-dimension stride"
+            )
+        if (
+            cu_seqlens.dtype != torch.int32
+            or cu_seqlens.device != q.device
+            or cu_seqlens.ndim != 1
+            or not cu_seqlens.is_contiguous()
+            or cu_seqlens.numel() < 2
+        ):
+            raise ValueError(
+                "THD cu_seqlens must be a contiguous int32 GPU vector of length batch + 1"
+            )
+        if max_seqlen <= 0 or q.shape[0] >= 2**31:
+            raise ValueError(
+                "THD requires max_seqlen > 0 and a total token count that fits int32"
+            )
+    elif return_lse:
         _check_lse_capable(q_format, v_format)
     if out is None:
         out = torch.empty_like(q)
@@ -3458,7 +3521,8 @@ def mha_v4(
     axis, Q ``[total, Hq, D]`` and K/V ``[total, Hkv, D]`` for any ``Hq % Hkv == 0``, delimited
     for Q and K alike by int32 ``cu_seqlens`` ``[batch + 1]``, with ``max_seqlen`` the longest
     document. ``causal`` then keeps each query to its document's keys up to its own row. For
-    all-BF16 operands at head dimension 256 on gfx950, without ``block_mask`` or ``seqlens_k``.
+    all-BF16 operands at head dimension 256, without ``block_mask`` or ``seqlens_k``.
+    GFX1201 supports noncausal THD with ``kv_splits=1``. GFX950 also supports causal THD and splitting.
     ``out`` is shaped like Q and the LSE is ``[Hq, total]``. Token offsets are 64-bit, so a pack
     may exceed 4 GiB. ``kv_splits`` here slices each work-group's key walk inside the one launch,
     so a count has nothing to divide: a slice keeps at least 256 keys of the longest document's
@@ -3475,8 +3539,6 @@ def mha_v4(
     THD, and a slice keeps at least one KV tile of the longest walk.
     """
     if cu_seqlens is not None:
-        if _is_gfx1201(q):
-            raise NotImplementedError("gfx1201 MHA v4 requires dense BSHD inputs")
         if block_mask is not None or seqlens_k is not None:
             raise NotImplementedError(
                 "mha_v4 with cu_seqlens attends over whole documents; it does not combine "

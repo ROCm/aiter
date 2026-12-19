@@ -28,6 +28,7 @@ def _get_kernel(
     has_lengths,
     ordered,
     jensen,
+    thd,
 ):
     # Keep compiled handles local to the device that compiled them.
     return build_mha_v4(
@@ -45,6 +46,7 @@ def _get_kernel(
         has_lengths,
         ordered,
         jensen,
+        thd,
     )
 
 
@@ -82,6 +84,8 @@ def _launch_mha_v4_bf16(
     softmax_scale,
     *,
     seqlens_k=None,
+    cu_seqlens=None,
+    max_seqlen=None,
     lut=None,
     q_tile=0,
     kv_tile=64,
@@ -92,6 +96,7 @@ def _launch_mha_v4_bf16(
     """Dense or block-sparse gfx1201 MHA v4 with rounded BF16 probabilities and optional LSE."""
     batch, m, hq, d = q.shape
     n, hk = k.shape[1:3]
+    thd = cu_seqlens is not None
     if not q.is_cuda or any(t.device != q.device for t in (k, v, out)):
         raise ValueError("MHA v4 requires tensors on the same GPU")
     if any(t.dtype != torch.bfloat16 or not t.is_contiguous() for t in (q, k, v, out)):
@@ -126,7 +131,9 @@ def _launch_mha_v4_bf16(
         tile = (64, 64, 16, 2)
     else:
         tile = _tile(batch * hq, m, n, q_tile, kv_tile, d)
-    groups = (m + tile[0] - 1) // tile[0]
+    rows = max_seqlen if thd else m
+    batch = cu_seqlens.numel() - 1 if thd else batch
+    groups = (rows + tile[0] - 1) // tile[0]
     if order is not None:
         groups = ((m + q_tile - 1) // q_tile) * (q_tile // tile[0])
     if max(m, n, batch * hq * groups) >= 2**31:
@@ -153,6 +160,7 @@ def _launch_mha_v4_bf16(
             seqlens_k is not None,
             order is not None,
             mean_k_var is not None,
+            thd,
         )
         # A zero-capacity LUT has no columns and never dereferences indices.
         dummy = dst
@@ -164,6 +172,7 @@ def _launch_mha_v4_bf16(
             )
         if mean_k_var is not None and mean_k_var.data_ptr() % 16:
             mean_k_var = mean_k_var.clone()
+        lengths = cu_seqlens if thd else seqlens_k
         _run_compiled(
             exe,
             ptr_arg(q),
@@ -172,7 +181,7 @@ def _launch_mha_v4_bf16(
             ptr_arg(dst),
             ptr_arg(lse if lse is not None else dummy),
             ptr_arg(indices if indices.numel() else dummy),
-            ptr_arg(seqlens_k if seqlens_k is not None else dummy),
+            ptr_arg(lengths if lengths is not None else dummy),
             ptr_arg(order if order is not None else dummy),
             ptr_arg(starts),
             ptr_arg(counts),
@@ -183,7 +192,7 @@ def _launch_mha_v4_bf16(
             indices.numel() if lut is not None else 0,
             batch,
             m,
-            n,
+            max_seqlen if thd else n,
             torch.cuda.current_stream(q.device),
         )
         if dst is not out:

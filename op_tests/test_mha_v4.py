@@ -308,6 +308,79 @@ def test_mha_v4_gfx1201_seqlens_k(head_dim):
 
 
 @skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 MHA v4")
+def test_mha_v4_gfx1201_thd():
+    torch.manual_seed(89)
+    q, k, v = (x[0] for x in _gfx1201_inputs(1, 321, 321, 6, 2, 256))
+
+    def forward(offsets):
+        return mha_v4(
+            q,
+            k,
+            v,
+            *_GFX1201_FORMATS,
+            cu_seqlens=offsets,
+            max_seqlen=257,
+            return_lse=True,
+        )
+
+    compiled = torch.compile(forward, fullgraph=True, backend="eager")
+    # Keep the same tensors and move only the document boundaries.
+    for bounds in ([0, 1, 1, 258, 321], [0, 0, 128, 321, 321]):
+        offsets = torch.tensor(bounds, device=q.device, dtype=torch.int32)
+        out, lse = compiled(offsets)
+        assert out.shape == q.shape and lse.shape == (6, 321)
+        dst = torch.empty_like(q)
+        assert (
+            mha_v4(
+                q, k, v, *_GFX1201_FORMATS, cu_seqlens=offsets, max_seqlen=257, out=dst
+            )
+            is dst
+        )
+        torch.testing.assert_close(dst, out, atol=0, rtol=0)
+        for start, stop in itertools.pairwise(bounds):
+            if stop == start:
+                continue
+            qd, kd, vd = [x[start:stop].transpose(0, 1).float() for x in (q, k, v)]
+            scores = qd @ kd.repeat_interleave(3, 0).transpose(1, 2) / 16
+            ref = scores.softmax(-1) @ vd.repeat_interleave(3, 0)
+            torch.testing.assert_close(
+                out[start:stop].float(), ref.transpose(0, 1), atol=0.01, rtol=0.01
+            )
+            torch.testing.assert_close(
+                lse[:, start:stop], scores.logsumexp(-1), atol=2e-5, rtol=2e-5
+            )
+
+
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 MHA v4")
+def test_mha_v4_gfx1201_thd_rejects_invalid_inputs():
+    q, k, v = (x[0] for x in _gfx1201_inputs(1, 16, 16, 6, 2, 256))
+    offsets = torch.tensor([0, 16], device=q.device, dtype=torch.int32)
+
+    def run(cu=offsets, **kwargs):
+        return mha_v4(
+            q, k, v, *_GFX1201_FORMATS, cu_seqlens=cu, max_seqlen=16, **kwargs
+        )
+
+    with expect_raises(ValueError, match="cu_seqlens"):
+        run(offsets.long())
+    with expect_raises(ValueError, match="cu_seqlens"):
+        run(offsets.view(1, 2))
+    with expect_raises(NotImplementedError, match="noncausal"):
+        run(causal=True)
+    with expect_raises(NotImplementedError, match="kv_splits"):
+        run(kv_splits=2)
+    with expect_raises(ValueError, match="head dimension 256"):
+        mha_v4(
+            q[..., :128],
+            k[..., :128],
+            v[..., :128],
+            *_GFX1201_FORMATS,
+            cu_seqlens=offsets,
+            max_seqlen=16,
+        )
+
+
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 MHA v4")
 def test_mha_v4_gfx1201_unsupported():
     q, k, v = _gfx1201_inputs(1, 9, 11, 2, 1)
     with expect_raises(NotImplementedError, match="noncausal BF16"):
