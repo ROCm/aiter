@@ -12,6 +12,7 @@ from aiter.ops.triton._gluon_kernels.gfx950.attention.mha import (
     _get_config as _get_gluon_config,
 )
 from aiter.ops.triton._triton_kernels.attention.dao_ai import flash_attn_2
+from aiter.ops.triton.attention import mha, mha_v3
 from aiter.ops.triton.attention.mha import (
     _flash_attn_forward,
     flash_attn_func,
@@ -42,6 +43,68 @@ def FUSED(request):
     mha_set_use_fused_bwd_kernel(request.param)
     yield request.param
     mha_set_use_fused_bwd_kernel(False)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two GPUs")
+@pytest.mark.parametrize("implementation", ["default", "dao_ai", "v3"])
+@pytest.mark.parametrize("varlen", [False, True])
+def test_mha_noncurrent_device(implementation, varlen):
+    """A sharded layer can receive inputs on a different GPU from the caller."""
+    caller = torch.cuda.current_device()
+    device = torch.device("cuda", (caller + 1) % torch.cuda.device_count())
+    api = mha_v3 if implementation == "v3" else mha
+    kwargs = {} if api is mha_v3 else {"implementation": implementation}
+    shape = (128, 4, 64) if varlen else (1, 128, 4, 64)
+
+    def run():
+        if varlen:
+            out = api.flash_attn_varlen_func(
+                q, k, v, cu, cu, 80, 80, causal=True, **kwargs
+            )
+        else:
+            out = api.flash_attn_func(q, k, v, causal=True, **kwargs)
+        return out, *torch.autograd.grad(out, (q, k, v), grad)
+
+    stream = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(stream):
+        q, k, v = [
+            torch.randn(shape, device=device, dtype=torch.float16, requires_grad=True)
+            for _ in range(3)
+        ]
+        grad = torch.randn_like(q)
+        cu = torch.tensor([0, 48, 128], device=device, dtype=torch.int32)
+        expected = run()
+        with torch.cuda.device(caller):
+            actual = run()
+            assert torch.cuda.current_device() == caller
+            assert torch.cuda.current_stream(device) == stream
+        torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two GPUs")
+@pytest.mark.parametrize("api", [mha, mha_v3], ids=["v2", "v3"])
+def test_mha_kvcache_noncurrent_device(api):
+    caller = torch.cuda.current_device()
+    device = torch.device("cuda", (caller + 1) % torch.cuda.device_count())
+    q = torch.randn((1, 1, 4, 64), device=device, dtype=torch.float16)
+    cache = torch.randn((1, 128, 4, 64), device=device, dtype=q.dtype)
+    k_new, v_new = torch.randn_like(q), torch.randn_like(q)
+
+    def run():
+        k, v = cache.clone(), cache.clone()
+        lengths = torch.tensor([111], device=device, dtype=torch.int32)
+        out = api.flash_attn_with_kvcache(
+            q, k, v, k_new, v_new, cache_seqlens=lengths, causal=True, num_splits=1
+        )
+        torch.testing.assert_close(k[:, 111:112], k_new)
+        torch.testing.assert_close(v[:, 111:112], v_new)
+        return out
+
+    with torch.cuda.device(device):
+        expected = run()
+    actual = run()
+    assert torch.cuda.current_device() == caller
+    torch.testing.assert_close(actual, expected)
 
 
 def _test_mha_impl(
