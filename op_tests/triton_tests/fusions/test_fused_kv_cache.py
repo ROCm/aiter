@@ -472,6 +472,120 @@ def test_fused_qk_cat_and_cache_mla(
     )
 
 
+_PRESTORED_SLOTS = 4096  # cache slots: more than the largest T below
+
+
+def _run_nope_prestored(case, prestored):
+    """One fused_qk_cat_and_cache_mla call on fresh sentinel-filled outputs.
+    q_out is a head slice of a wider buffer; with prestored, its nope half
+    holds a marker and q_nope is a stride-0 stand-in that must not be read."""
+    b, qh, d_lora = case["q_nope"].shape
+    d = d_lora + case["q_pe"].shape[-1]
+    t = case["k_pe"].shape[0]
+    # Row 0 guards against a write to slot -1.
+    guarded = torch.full(
+        (_PRESTORED_SLOTS + 1, 1, d), 0.5, dtype=case["cache_dtype"], device="cuda"
+    )
+    cache = guarded[1:]
+    q_buf = torch.full(
+        (b, case["q_width"], d), 2.0, dtype=case["q_out_dtype"], device="cuda"
+    )
+    q_out = q_buf[:, :qh]
+    q_nope = case["q_nope"]
+    if prestored:
+        q_out[..., :d_lora].fill_(3.0)
+        q_nope = case["q_pe"].new_empty(d_lora).expand(b, qh, -1)
+    k_pe_out = torch.full(
+        (t, 1, case["q_pe"].shape[-1]), -123.0, dtype=torch.bfloat16, device="cuda"
+    )
+    fused_qk_cat_and_cache_mla(
+        q_nope,
+        case["q_pe"],
+        case["k_nope"],
+        case["k_pe"],
+        cache,
+        case["slots"],
+        case["k_scale"],
+        apply_scale=(case["cache_dtype"] != torch.bfloat16),
+        q_out=q_out,
+        k_pe_out=k_pe_out,
+        q_nope_prestored=prestored,
+    )
+    return q_buf, guarded, k_pe_out
+
+
+def _nope_prestored_case(T, QH, mixed_prefill, padded_q, cache_dtype):
+    d_lora, d_pe = 512, 64
+    # With mixed_prefill only the leading tokens have q; the rest write k only.
+    b = max(T // 2, 1) if mixed_prefill else T
+    q_nope = torch.randn((b, QH, d_lora), dtype=torch.bfloat16, device="cuda")
+    # q_pe as the tail of a wider q projection: strided rows.
+    q_pe = torch.randn((b, QH, 128 + d_pe), dtype=torch.bfloat16, device="cuda")[
+        ..., 128:
+    ]
+    latent = (
+        torch.randn((T, d_lora + d_pe), dtype=torch.float32, device="cuda") / 20
+    ).to(torch.bfloat16)
+    slots = torch.randperm(_PRESTORED_SLOTS, device="cuda")[:T]
+    # Other DCP ranks' tokens: slot -1 writes neither the cache nor k_pe_out.
+    slots[1::2] = -1
+    return {
+        "q_nope": q_nope,
+        "q_pe": q_pe,
+        "k_nope": latent[:, :d_lora].contiguous().unsqueeze(1),
+        "k_pe": latent[:, d_lora:].unsqueeze(1),
+        "slots": slots,
+        "k_scale": torch.tensor([0.7], dtype=torch.float32, device="cuda"),
+        "cache_dtype": cache_dtype,
+        # ATOM's absorb path writes FP8 q into an FP8 cache.
+        "q_out_dtype": cache_dtype,
+        "q_width": QH + 4 if padded_q else QH,
+    }
+
+
+@pytest.mark.parametrize("T", [1, 7, 2049])
+@pytest.mark.parametrize("QH", [8, 16, 96, 128])
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, e4m3_dtype])
+@pytest.mark.parametrize("mixed_prefill", [False, True])
+@pytest.mark.parametrize("padded_q", [False, True])
+def test_fused_qk_cat_and_cache_mla_q_nope_prestored(
+    T, QH, cache_dtype, mixed_prefill, padded_q
+):
+    if not q_nope_prestored_supported(rope=False):
+        pytest.skip("NoPE q_nope_prestored is not supported on this arch")
+    torch.manual_seed(T * 1000 + QH)
+    case = _nope_prestored_case(T, QH, mixed_prefill, padded_q, cache_dtype)
+    d_lora = case["q_nope"].shape[-1]
+    full_q, full_cache, full_k_pe = _run_nope_prestored(case, False)
+    pre_q, pre_cache, pre_k_pe = _run_nope_prestored(case, True)
+
+    def u8(x):
+        return x.view(torch.uint8)
+
+    # q pe half, cache and k_pe_out: bit-identical to the full NoPE path.
+    torch.testing.assert_close(
+        u8(pre_q[:, :QH, d_lora:]), u8(full_q[:, :QH, d_lora:]), atol=0, rtol=0
+    )
+    torch.testing.assert_close(u8(pre_cache), u8(full_cache), atol=0, rtol=0)
+    torch.testing.assert_close(pre_k_pe, full_k_pe, atol=0, rtol=0)
+    # The nope half keeps the prestored marker; the heads past QH stay as set.
+    marker = torch.full_like(pre_q[:, :QH, :d_lora], 3.0)
+    torch.testing.assert_close(u8(pre_q[:, :QH, :d_lora]), u8(marker), atol=0, rtol=0)
+    torch.testing.assert_close(u8(pre_q[:, QH:]), u8(full_q[:, QH:]), atol=0, rtol=0)
+
+
+def test_q_nope_prestored_supported_rope_false_matches_the_wrapper():
+    # Where the query says yes the NoPE wrapper takes q_nope_prestored=True,
+    # and elsewhere it rejects it.
+    torch.manual_seed(0)
+    case = _nope_prestored_case(7, 8, True, False, e4m3_dtype)
+    if q_nope_prestored_supported(rope=False):
+        _run_nope_prestored(case, True)
+    else:
+        with pytest.raises(AssertionError):
+            _run_nope_prestored(case, True)
+
+
 @pytest.mark.parametrize("T", [1, 8, 2048])
 @pytest.mark.parametrize("QH_per_KH", [16])
 @pytest.mark.parametrize("KH", [8])
