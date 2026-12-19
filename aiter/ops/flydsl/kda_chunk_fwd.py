@@ -279,23 +279,26 @@ _TABLES_MAX_N = 1024  # sequences the one-workgroup table kernel handles
 
 def _device_tables(cu_seqlens, T, nt_bound):
     N = cu_seqlens.numel() - 1
-    if N <= _TABLES_MAX_N:
-        cu = (
-            cu_seqlens
-            if cu_seqlens.dtype == torch.int32
-            else cu_seqlens.to(torch.int32)
-        )
-        cu = cu.contiguous()
-        dev = cu.device
+    wide = cu_seqlens.dtype == torch.int64 and cu_seqlens.is_contiguous()
+    if N <= _TABLES_MAX_N and (wide or cu_seqlens.dtype == torch.int32):
+        dev = cu_seqlens.device
+        if wide:
+            cu_in = cu_seqlens.view(torch.int32)
+            cu = torch.empty(N + 1, device=dev, dtype=torch.int32)
+        else:
+            cu_in = cu = cu_seqlens.contiguous()
         cbos = torch.empty(nt_bound, device=dev, dtype=torch.int32)
         clen = torch.empty_like(cbos)
-        offsets = torch.empty_like(cu)
+        offsets = torch.empty(N + 1, device=dev, dtype=torch.int32)
         _run_compiled(
-            compile_varlen_chunk_tables(max(64, 1 << (N - 1).bit_length())),
-            cu,
+            compile_varlen_chunk_tables(
+                max(64, 1 << (N - 1).bit_length()), 2 if wide else 1
+            ),
+            cu_in,
             cbos,
             clen,
             offsets,
+            cu,
             N,
             nt_bound,
             torch.cuda.current_stream(dev),
@@ -343,10 +346,12 @@ class _Chunks:
     K5 V-block choice, which does not change the result.
     """
 
-    def __init__(self, B, T, device, cu_seqlens=None, max_seqlen=None):
+    def __init__(
+        self, B, T, device, cu_seqlens=None, max_seqlen=None, device_tables=False
+    ):
         _, self.int32_dummy = _placeholder_pair(device)
         self.varlen = cu_seqlens is not None
-        if self.varlen and (max_seqlen is not None or _capturing()):
+        if self.varlen and (max_seqlen is not None or device_tables or _capturing()):
             self._init_bounded(B, T, cu_seqlens, max_seqlen)
             return
         if self.varlen:
@@ -819,6 +824,7 @@ def chunk_kda_fwd_flydsl(
     config=None,
     return_intermediates=False,
     max_seqlen=None,
+    device_tables=False,
 ):
     """FlyDSL KDA chunk forward: ``(o, final_state)``.
 
@@ -836,6 +842,9 @@ def chunk_kda_fwd_flydsl(
     a captured graph replays correctly for any ``cu_seqlens`` contents with
     the same N and total T. ``max_seqlen`` (Python int, an upper bound on the
     longest sequence) only picks the K5 V block; it never changes the result.
+    ``device_tables=True`` builds that bounded schedule on the device in every
+    eager varlen call too, with no host read of ``cu_seqlens`` and nothing
+    cached on it.
 
     q, k, g ``[B, T, H, 128]``; v ``[B, T, H, 128]``; beta ``[B, T, H]``; all
     token-major, same flags as ``chunk_kimi_delta_attn``. With ``cu_seqlens``
@@ -874,7 +883,7 @@ def chunk_kda_fwd_flydsl(
         raise ValueError(f"dt_bias must have {H * K} elements, got {dt_bias.numel()}.")
     if not use_gate_in_kernel:
         lower_bound = None
-    chunks = _Chunks(B, T, q.device, cu_seqlens, max_seqlen)
+    chunks = _Chunks(B, T, q.device, cu_seqlens, max_seqlen, device_tables)
     # One state per sequence; K == V, so both state layouts share the shape.
     h0_shape = (chunks.N, H, K, K)
     if initial_state is not None and initial_state.shape != h0_shape:
