@@ -37,6 +37,7 @@ _repr = make_kernel_repr(
     [
         "D",
         "FULL_N",
+        "HAS_LENGTHS",
         "Q_TILE",
         "KV_TILE",
         "SOL",
@@ -57,6 +58,7 @@ def _mha_v4_bf16_fwd(
     V,
     Out,
     Lse,
+    Lengths,
     Indices,
     Starts,
     Counts,
@@ -71,6 +73,7 @@ def _mha_v4_bf16_fwd(
     softmax_scale,
     D: tl.constexpr,
     FULL_N: tl.constexpr,
+    HAS_LENGTHS: tl.constexpr,
     Q_TILE: tl.constexpr,
     KV_TILE: tl.constexpr,
     SOL: tl.constexpr,
@@ -155,7 +158,10 @@ def _mha_v4_bf16_fwd(
         denom = tl.where(denom == 0, 1.0, denom)
     else:
         # Only the last key tile can require masking.
-        end = N if FULL_N else N // BLOCK_N * BLOCK_N
+        length = N
+        if HAS_LENGTHS:
+            length = tl.maximum(0, tl.minimum(tl.load(Lengths + b), N))
+        end = length if FULL_N else length // BLOCK_N * BLOCK_N
         for start in range(0, end, BLOCK_N):
             kv = ki + start.to(index_ty) * hk * D
             acc, maximum, denom = _attention_step(
@@ -171,7 +177,7 @@ def _mha_v4_bf16_fwd(
                 N,
                 False,
             )
-        if not FULL_N:
+        if end < length:
             kv = ki + tl.cast(end, index_ty) * hk * D
             acc, maximum, denom = _attention_step(
                 q,
@@ -183,9 +189,11 @@ def _mha_v4_bf16_fwd(
                 acc,
                 maximum,
                 denom,
-                N,
+                length,
                 True,
             )
+        if HAS_LENGTHS:
+            denom = tl.where(length == 0, 1.0, denom)
     tl.store(
         Out + qi[:, None] + d[None, :],
         acc * (1.0 / denom)[:, None],
