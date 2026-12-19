@@ -336,19 +336,25 @@ def test_mha_v4_gfx1201_block_causal(block):
     assert torch.count_nonzero(out[pos < 0]) == 0
 
 
-@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 INT8 MHA v4")
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 quantized MHA v4")
 @parametrize("splits", [1, 3])
-def test_mha_v4_gfx1201_int8_qk(splits):
+@parametrize("fp8_qk", [False, True])
+def test_mha_v4_gfx1201_quantized_qk(splits, fp8_qk):
     torch.manual_seed(356)
     q, k, v = _gfx1201_inputs(3, 71, 257, 4, 2)
     # Only the first batch has a large common component. The others retain K.
     k[0] += 4
     mean = torch.zeros_like(k[:, 0], dtype=torch.float32)
     mean[0] = k[0].float().mean(0)
-    qi, qs = quantize_int8(q)
-    ki, ks = quantize_int8((k.float() - mean[:, None]).bfloat16())
+    if fp8_qk:
+        qi, qs = quantize_fp8_rotated(q)
+        ki, ks = quantize_fp8_rotated(k, mean)
+        formats = (AttentionFormat.FP8_E4M3,) * 3
+    else:
+        qi, qs = quantize_int8(q)
+        ki, ks = quantize_int8((k.float() - mean[:, None]).bfloat16())
+        formats = (AttentionFormat.INT8, AttentionFormat.INT8, AttentionFormat.FP8_E4M3)
     vi, vs = quantize_fp8(v)
-    formats = (AttentionFormat.INT8, AttentionFormat.INT8, AttentionFormat.FP8_E4M3)
     modes = (AttentionScaleMode.F32_PER_TENSOR,) * 3
     lengths = torch.tensor([257, 103, 0], dtype=torch.int32, device=q.device)
     kwargs = {"return_lse": True, "seqlens_k": lengths, "kv_splits": splits}

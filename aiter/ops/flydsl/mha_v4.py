@@ -35,6 +35,7 @@ def _get_kernel(
     kv_splits,
     fp8_v,
     int8_qk,
+    fp8_qk,
 ):
     # Keep compiled handles local to the device that compiled them.
     return build_mha_v4(
@@ -57,6 +58,7 @@ def _get_kernel(
         kv_splits,
         fp8_v,
         int8_qk,
+        fp8_qk,
         SOL_ATTN_FP8_VAR_DIVISOR,
     )
 
@@ -125,12 +127,14 @@ def _launch_mha_v4_bf16(
     if out.dtype != output_dtype or not out.is_contiguous():
         raise ValueError("Expected contiguous BF16 output or FP32 split partials")
     fp8_v = v_scale is not None
-    int8_qk = qk_scales is not None
-    qk_dtype = torch.int8 if int8_qk else torch.bfloat16
+    scaled_qk = qk_scales is not None
+    qk_dtype = q.dtype if scaled_qk else torch.bfloat16
+    if scaled_qk and qk_dtype not in (torch.int8, torch.float8_e4m3fn):
+        raise ValueError("Expected INT8 or E4M3 Q/K with per-tensor scales")
     if any(t.dtype != qk_dtype or not t.is_contiguous() for t in (q, k)):
         raise ValueError("Expected contiguous Q and K matching the selected format")
-    if int8_qk and not fp8_v:
-        raise ValueError("gfx1201 INT8 Q/K require FP8 V")
+    if scaled_qk and not fp8_v:
+        raise ValueError("gfx1201 quantized Q/K require FP8 V")
     if fp8_v and (d != 128 or thd):
         raise ValueError("gfx1201 FP8 V requires BSHD with D=128")
     if not v.is_contiguous() or v.dtype != (
@@ -200,7 +204,8 @@ def _launch_mha_v4_bf16(
             causal_block,
             kv_splits,
             fp8_v,
-            int8_qk,
+            scaled_qk and q.dtype == torch.int8,
+            scaled_qk and q.dtype == torch.float8_e4m3fn,
         )
         # A zero-capacity LUT has no columns and never dereferences indices.
         dummy = dst
@@ -219,8 +224,8 @@ def _launch_mha_v4_bf16(
             ptr_arg(k),
             ptr_arg(v),
             ptr_arg(v_scale if fp8_v else dummy),
-            ptr_arg(qk_scales[0] if int8_qk else dummy),
-            ptr_arg(qk_scales[1] if int8_qk else dummy),
+            ptr_arg(qk_scales[0] if scaled_qk else dummy),
+            ptr_arg(qk_scales[1] if scaled_qk else dummy),
             ptr_arg(dst),
             ptr_arg(lse if lse is not None else dummy),
             ptr_arg(indices if indices.numel() else dummy),

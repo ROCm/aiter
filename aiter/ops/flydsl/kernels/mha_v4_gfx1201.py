@@ -51,6 +51,7 @@ def build_mha_v4(
     kv_splits,
     fp8_v,
     int8_qk,
+    fp8_qk,
     var_divisor,
 ):
     """Specialize the WMMA loop for the compute tile and logical LUT geometry."""
@@ -75,8 +76,9 @@ def build_mha_v4(
     BLOCK_SIZE = BLOCK_M // 16 * 32
     D_CHUNKS = head_dim // 16
     BUFFER_V = buffer_v
-    INT8_QK = int8_qk
-    QK_DTYPE = fx.Int8 if INT8_QK else fx.BFloat16
+    SCALED_QK = int8_qk or fp8_qk
+    QK_DTYPE = fx.Int8 if int8_qk else fx.Float8E4M3FN if fp8_qk else fx.BFloat16
+    ACC_DTYPE = fx.Int32 if int8_qk else fx.Float32
     FP8_V = fp8_v
     V_DTYPE = fx.Float8E4M3FN if FP8_V else fx.BFloat16
     NUM_S_ACCS = BLOCK_N // 16
@@ -98,7 +100,7 @@ def build_mha_v4(
     # and finding the row maximum. Keep -inf sentinels unscaled.
     JENSEN = jensen
     SOL = sol
-    PRE_SCALE = INT8_QK or SOL or scale <= 0.0
+    PRE_SCALE = SCALED_QK or SOL or scale <= 0.0
     SM_SCALE_LOG2E = LOG2E if PRE_SCALE else scale * LOG2E
     LN2 = math.log(2.0)
 
@@ -247,23 +249,30 @@ def build_mha_v4(
         kv_base = (kv_start * kv_heads + head // GROUP) * head_dim
         lds_kv = fx.SharedAllocator().allocate(SharedStorage).peek().kv.ptr
 
-        if const_expr(INT8_QK):
-            lds_i8 = fx.recast_iter(
-                fx.PointerType.get(fx.Int8.ir_type, lds_kv.address_space), lds_kv
+        if const_expr(SCALED_QK):
+            lds_qk = fx.recast_iter(
+                fx.PointerType.get(QK_DTYPE.ir_type, lds_kv.address_space), lds_kv
             )
             qs = global_view(global_ptr(QScale, fx.Float32), fx.Int64(0), 1).load()[0]
             ks_scale = global_view(
                 global_ptr(KScale, fx.Float32), fx.Int64(0), 1
             ).load()[0]
             score_scale = fx.Float32(scale) * fx.Float32(qs) * fx.Float32(ks_scale)
-            i8_atom = fx.make_mma_atom(
-                fx.rocdl.WMMA(16, 16, 16, fx.Int8, fx.Int32, sign_a=True, sign_b=True)
-            )
+            if const_expr(int8_qk):
+                qk_atom = fx.make_mma_atom(
+                    fx.rocdl.WMMA(
+                        16, 16, 16, fx.Int8, fx.Int32, sign_a=True, sign_b=True
+                    )
+                )
+            else:
+                qk_atom = fx.make_mma_atom(
+                    fx.rocdl.WMMA(16, 16, 16, QK_DTYPE, fx.Float32)
+                )
         else:
             score_scale = fx.Float32(scale)
 
-        def shared(offset, width, integer=False):
-            ptr = lds_i8 if const_expr(integer) else lds_kv
+        def shared(offset, width, byte_qk=False):
+            ptr = lds_qk if const_expr(byte_qk) else lds_kv
             return fx.make_view(ptr + fx.Int32(offset), fx.make_layout(width, 1))
 
         q_ptr = global_ptr(Q, QK_DTYPE)
@@ -286,15 +295,15 @@ def build_mha_v4(
             fx.gemm(atom, dst, lhs, rhs, dst)
             return Vec(dst.load())
 
-        def wmma_i8(a, b, acc):
-            # Each lane supplies eight signed bytes packed into two dwords.
+        def wmma_qk8(a, b, acc):
+            # Each lane supplies eight Q/K bytes packed into two dwords.
             lhs = fx.make_rmem_tensor(2, fx.Int32)
             rhs = fx.make_rmem_tensor(2, fx.Int32)
-            dst = fx.make_rmem_tensor(8, fx.Int32)
+            dst = fx.make_rmem_tensor(8, ACC_DTYPE)
             lhs.store(Vec(a).bitcast(fx.Int32))
             rhs.store(Vec(b).bitcast(fx.Int32))
             dst.store(Vec(acc))
-            fx.gemm(i8_atom, dst, lhs, rhs, dst)
+            fx.gemm(qk_atom, dst, lhs, rhs, dst)
             return Vec(dst.load())
 
         def fetch(ptr, start, pooled=False):
@@ -355,7 +364,7 @@ def build_mha_v4(
                 return pieces
             return fetch(v_ptr, start)
 
-        def stage(pieces, base, width, parts, integer=False):
+        def stage(pieces, base, width, parts, byte_qk=False):
             for i in range_constexpr(LOAD_BATCHES):
                 chunk = tid + fx.Uint64(i * BLOCK_SIZE)
                 offset = (
@@ -366,9 +375,9 @@ def build_mha_v4(
                     slot = offset + base + j * width
                     if const_expr(GUARD):
                         if chunk < fx.Uint64(NUM_CHUNKS):
-                            shared(slot, width, integer).store(pieces[i * parts + j])
+                            shared(slot, width, byte_qk).store(pieces[i * parts + j])
                     else:
-                        shared(slot, width, integer).store(pieces[i * parts + j])
+                        shared(slot, width, byte_qk).store(pieces[i * parts + j])
 
         V_WIDTH = 8 if const_expr(BUFFER_V) else VEC_WIDTH
         V_PARTS = VEC_WIDTH // V_WIDTH
@@ -400,20 +409,24 @@ def build_mha_v4(
         else:
             steps = cols
 
-        def scores(query, integer=False):
+        def scores(query, byte_qk=False):
             # QK transposed, reduced over 16-element head fragments.
-            zero = Vec.filled(8, 0, fx.Int32) if const_expr(integer) else c_zero_v8f32
+            zero = (
+                Vec.filled(8, 0, fx.Int32)
+                if const_expr(byte_qk and int8_qk)
+                else c_zero_v8f32
+            )
             s_accs = [zero for _ in range(NUM_S_ACCS)]
             for ks in range_constexpr(D_CHUNKS):
                 k_col = fx.Int64(ks * 16) + klane * 8
                 for acc in range_constexpr(NUM_S_ACCS):
                     k_row = lane16 + fx.Int64(acc * 16)
-                    key = Vec(shared(k_row * STRIDE + k_col, 8, integer).load())
-                    if const_expr(integer):
-                        s_accs[acc] = wmma_i8(key, query[ks], s_accs[acc])
+                    key = Vec(shared(k_row * STRIDE + k_col, 8, byte_qk).load())
+                    if const_expr(byte_qk):
+                        s_accs[acc] = wmma_qk8(key, query[ks], s_accs[acc])
                     else:
                         s_accs[acc] = wmma_acc(key, query[ks], s_accs[acc])
-            if const_expr(integer):
+            if const_expr(byte_qk and int8_qk):
                 for acc in range_constexpr(NUM_S_ACCS):
                     s_accs[acc] = s_accs[acc].to(fx.Float32)
             return flatten_scores(s_accs, num_s_accs=NUM_S_ACCS)
@@ -425,7 +438,7 @@ def build_mha_v4(
                 pieces = fetch(global_ptr(MeanK, QK_DTYPE), kv_block_start, True)
             else:
                 pieces = fetch(k_ptr, kv_block_start)
-            stage(pieces, 0, VEC_WIDTH, 1, INT8_QK)
+            stage(pieces, 0, VEC_WIDTH, 1, SCALED_QK)
             gpu.barrier()
             if const_expr(pooled):
                 v_pieces = fetch(global_ptr(MeanV, V_DTYPE), kv_block_start, True)
@@ -437,16 +450,16 @@ def build_mha_v4(
                     for i in range_constexpr(LOAD_BATCHES * V_PARTS)
                 ]
 
-            s_raw = scores(q_b_packs, INT8_QK)
+            s_raw = scores(q_b_packs, SCALED_QK)
             if const_expr(PRE_SCALE):
                 for r in range_constexpr(NUM_S_VALS):
                     s_raw[r] = s_raw[r] * score_scale
             if const_expr(pooled):
                 if const_expr(JENSEN):
                     # Reuse the K tile after all waves finish QK.
-                    var_type = fx.Float8E4M3FN if const_expr(INT8_QK) else elem_dtype
+                    var_type = fx.Float8E4M3FN if const_expr(SCALED_QK) else elem_dtype
                     var = fetch(global_ptr(Variance, var_type), kv_block_start, True)
-                    if const_expr(INT8_QK):
+                    if const_expr(SCALED_QK):
                         for i in range_constexpr(LOAD_BATCHES):
                             var[i] = var[i].to(fx.Float32).to(elem_dtype)
                     gpu.barrier()
@@ -457,7 +470,7 @@ def build_mha_v4(
                         qf = Vec(q_b_packs[ks]).to(fx.Float32)
                         squared.append(Vec(qf * qf).to(elem_dtype))
                     correction = scores(squared)
-                    if const_expr(INT8_QK):
+                    if const_expr(SCALED_QK):
                         weight = (
                             fx.Float32(0.5 * var_divisor) * score_scale * score_scale
                         )

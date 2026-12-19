@@ -78,6 +78,14 @@ per-tensor descales. Its LSE corresponds to the supplied keys. For Sol-Attn,
 pass those same codes to `sol_prepare` to generate INT8 K means, FP8 V means
 and optional E4M3 K variance.
 
+For per-tensor FP8 at D=128, pass `F.FP8_E4M3` for all three operands.
+Dense, block-sparse and Sol-Attn calls use the same K smoothing and LSE
+correction as INT8. After smoothing, the raw API rotates Q and K with a
+normalized Hadamard transform and quantizes each tensor separately.
+QK uses FP8 inputs and FP32 accumulation. PV uses BF16 as above.
+For packed calls, supply the rotated E4M3 Q/K codes, unrotated E4M3 V
+and three FP32 per-tensor descales. MXFP8 scales are unsupported on GFX1201.
+
 For BF16 attention with head dimension 256, `mha_v4` also accepts
 THD inputs. Concatenate whole documents into Q `[total, Hq, 256]` and K/V
 `[total, Hkv, 256]`. The number of query heads must be a multiple of the
