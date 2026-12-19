@@ -201,7 +201,11 @@ Unified attention keys have only the axes that they need, for example
 `D_LEQ_128.Q_LEQ_1.DT_fp8_fp8`. The dtype key is `DT_<q>_<k>` (query, K
 cache). When the V cache dtype is not the K cache dtype (A8K4V8), the loader
 first tries the three-dtype key `DT_<q>_<k>_<v>`, then `DT_<q>_<k>`,
-`DT_<q>_any`, `DT_any_<k>` and `"any"`. See
+`DT_<q>_any`, `DT_any_<k>` and `"any"`. The `SPLIT_*` keys enable the
+length-aware KV split for up to 4 query heads per KV head (`G_LEQ_4`). Decode
+keeps the uniform split through `SPLIT_DECODE_UNIFORM_MAX_KV` tokens. With
+a larger bound, a group can lend workgroups to a single long request. The
+GPU uses the live lengths, not the capacity of the page table, to decide. See
 [Unified attention](configs/AGENTS.md#unified-attention).
 
 [`configs/AGENTS.md`](configs/AGENTS.md) has the layout, the file names, the
