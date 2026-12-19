@@ -253,13 +253,15 @@
       "BLOCK_M": 16,
       "num_warps": 4,
       "num_stages": 1,
-      "waves_per_eu": 1
+      "waves_per_eu": 1,
+      "SHORT_QUERY_MAX_SEQLEN_Q": 8
     },
     "D_GEQ_512": {
       "BLOCK_M": 16,
       "num_warps": 4,
       "num_stages": 1,
-      "waves_per_eu": 2
+      "waves_per_eu": 2,
+      "SHORT_QUERY_MAX_SEQLEN_Q": 8
     },
     "D_GEQ_256": {
       "BLOCK_M": 16,
