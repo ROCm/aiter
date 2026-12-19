@@ -8,6 +8,11 @@ KV tensors remain unchanged; private scratch is refreshed on every call.
 
 _DirectLoop is the key loop both direct kernels run; _Packed gives it the packed
 layout, sparse_prefill_direct._Raw the raw K/V one.
+
+PK/PV are head-major: each KV head owns one contiguous plane of PACKED * 4 tokens.
+A layout that interleaved the heads at 512-byte granularity cost an HK2 call L2 hits
+on gfx942 (60% against 85% for an HK1 call at 16K context) and ran 1.4x slower than
+two HK1 calls.
 """
 
 import flydsl.compiler as flyc
@@ -145,7 +150,7 @@ def _pack_block(
     key = _buffer_words(kr, source)
     target = (
         fx.Uint32(
-            ((block * 4 + dim // 64) * hk + head) * 256
+            ((head * packed + block) * 4 + dim // 64) * 256
             + (dim % 64 // 32) * 128
             + (dim % 32 // 8) * 32
             + token * 8
@@ -183,7 +188,7 @@ def _pack_block(
     )
     rank = half * 512 + (lane >> 4) * 128 + chunk * 8
     target = valid.select(
-        fx.Uint32((block * 4 + rank // 256) * hk + head) * 512 + rank % 256 * 2,
+        fx.Uint32((head * packed + block) * 4 + rank // 256) * 512 + rank % 256 * 2,
         extent,
     )
     _buffer_store_words(output, pv, target)
@@ -256,24 +261,24 @@ def _pack_gated(
         _pack_body(K, V, PK, PV, SOURCES, SLOTS, N, PACKED, HK, SLOTTED)
 
 
-def _key_offset(cached, n, visible, extent, hk, topk):
+def _key_offset(cached, n, visible, extent, topk):
     complete = _min(visible >> 2, fx.Int32(topk))
     width = complete * 4 + (visible & 3)
     selector = fx.Int32((_min(n >> 2, fx.Int32(topk - 1)) & 63) * 4)
     block = prim.bpermute(selector, fx.Int32(cached))
     base = (n < complete * 4).select(
-        fx.Uint32(block) * (hk * 2048), fx.Uint32(visible & -4) * (hk * 512)
+        fx.Uint32(block) * 2048, fx.Uint32(visible & -4) * 512
     )
     return (n < width).select(base + (n & 3) * 16, extent)
 
 
-def _key_load(resource, offset, lane, hk):
+def _key_load(resource, offset, lane):
     base = offset + (lane >> 4) * 64
     words = []
     for part in range(8):
         # Invalid offset is already descriptor extent. Nonnegative stripe
         # offsets remain OOB; the host eligibility bound prevents wraparound.
-        address = base + (part // 2) * hk * 512 + (part % 2) * 256
+        address = base + (part // 2) * 512 + (part % 2) * 256
         piece = _buffer_words(resource, address)
         words.extend(piece[i] for i in range(4))
     return fx.Vector.from_elements(words, fx.Int32)
@@ -297,10 +302,10 @@ def _mask_value_tail(value, tile, segment, lane, visible, TOPK: fx.Constexpr[int
     return value
 
 
-def _value_load(resource, source_base, tile, segment, half, lane, visible, hk, topk):
-    base = fx.Uint32(source_base) + half * 2 * hk * 512 + (lane & 15) * 16
+def _value_load(resource, source_base, tile, segment, half, lane, visible, topk):
+    base = fx.Uint32(source_base) + half * 2 * 512 + (lane & 15) * 16
     parts = [
-        _buffer_words(resource, base + (part // 2) * hk * 512 + (part % 2) * 256)
+        _buffer_words(resource, base + (part // 2) * 512 + (part % 2) * 256)
         for part in range(4)
     ]
     value = fx.Vector.from_elements(
@@ -440,16 +445,14 @@ class _Packed(_DirectLoop):
     # Lane 4j holds token 4j's K offset.
     row_lane = 16
 
-    def __init__(
-        self, kr, vr, blocks, row, visible, extent, count, lane, hk, topk, scale
-    ):
+    def __init__(self, kr, vr, blocks, row, visible, extent, count, lane, topk, scale):
         self.kr, self.vr, self.blocks, self.row = kr, vr, blocks, row
         self.visible, self.extent, self.count, self.lane = visible, extent, count, lane
-        self.hk, self.topk, self.scale = hk, topk, scale
+        self.topk, self.scale = topk, scale
 
     def values(self, row, t, segment, half):
         return _value_load(
-            self.vr, row, t, segment, half, self.lane, self.visible, self.hk, self.topk
+            self.vr, row, t, segment, half, self.lane, self.visible, self.topk
         )
 
     def next_ids(self, t):
@@ -484,12 +487,11 @@ class _Packed(_DirectLoop):
             position + (self.lane & 15),
             self.visible,
             self.extent,
-            self.hk,
             self.topk,
         )
 
     def load_key(self, offset):
-        return _key_load(self.kr, offset, self.lane, self.hk)
+        return _key_load(self.kr, offset, self.lane)
 
     def pv(self, p, values, output):
         prim.s_setprio(2)
@@ -518,6 +520,7 @@ def _body(
     H: fx.Constexpr[int],
     HK: fx.Constexpr[int],
     NQ: fx.Int32,
+    PACKED: fx.Int32,
     SCALE_LOG2: fx.Float32,
     TOPK: fx.Constexpr[int],
 ):
@@ -543,17 +546,18 @@ def _body(
         fx.Uint32((wave * H + (lane & 15)) * 512), qe
     )
     q = _read_q_g2r(qr, qoffset, lane)
-    extent = (fx.Uint32(kv_len) * HK - hkv) * 512
+    # PK/PV are head-major: one contiguous [PACKED * 4, 256] plane per KV head.
+    extent = fx.Uint32(kv_len) * 512
     kr = _buffer(
         fx.make_view(
-            fx.get_iter(K) + (fx.Int64(k0) * HK + hkv) * 256,
+            fx.get_iter(K) + (fx.Int64(hkv) * PACKED * 4 + k0) * 256,
             fx.make_layout(extent // 2, 1),
         ),
         extent,
     )
     vr = _buffer(
         fx.make_view(
-            fx.get_iter(V) + (fx.Int64(k0) * HK + hkv) * 256,
+            fx.get_iter(V) + (fx.Int64(hkv) * PACKED * 4 + k0) * 256,
             fx.make_layout(extent // 2, 1),
         ),
         extent,
@@ -566,24 +570,21 @@ def _body(
     )
     cached = fx.Int32(blocks[row * TOPK + lane])
     rocdl.s_waitcnt(vmcnt=0)
-    offset0 = _key_offset(cached, lane & 15, visible, extent, HK, TOPK)
+    offset0 = _key_offset(cached, lane & 15, visible, extent, TOPK)
     offset0 = valid_wave.select(offset0, extent)
-    kval0 = _key_load(kr, offset0, lane, HK)
+    kval0 = _key_load(kr, offset0, lane)
     offset1 = _key_offset(
         cached,
         _min(fx.Int32(16), (((count + 15) >> 4) - 1) * 16) + (lane & 15),
         visible,
         extent,
-        HK,
         TOPK,
     )
     offset1 = valid_wave.select(offset1, extent)
-    kval1 = _key_load(kr, offset1, lane, HK)
+    kval1 = _key_load(kr, offset1, lane)
     rocdl.s_waitcnt(vmcnt=0)
     prim.sched_barrier(0)
-    path = _Packed(
-        kr, vr, blocks, row, visible, extent, count, lane, HK, TOPK, SCALE_LOG2
-    )
+    path = _Packed(kr, vr, blocks, row, visible, extent, count, lane, TOPK, SCALE_LOG2)
     maximum, total, o0, o1 = path.attend(
         q, kval0, kval1, offset0, offset1, cached, maximum, total, o0, o1, tiles
     )
@@ -627,6 +628,7 @@ def _kernel(
     H: fx.Constexpr[int],
     HK: fx.Constexpr[int],
     NQ: fx.Int32,
+    PACKED: fx.Int32,
     GATED: fx.Constexpr[bool],
     SCALE_LOG2: fx.Float32,
     TOPK: fx.Constexpr[int],
@@ -649,6 +651,7 @@ def _kernel(
                 H,
                 HK,
                 NQ,
+                PACKED,
                 SCALE_LOG2,
                 TOPK,
             )
@@ -665,6 +668,7 @@ def _kernel(
             H,
             HK,
             NQ,
+            PACKED,
             SCALE_LOG2,
             TOPK,
         )
@@ -722,6 +726,7 @@ def _launch(
             H,
             HK,
             NQ,
+            PACKED,
             GATED,
             SCALE_LOG2,
             TOPK,
