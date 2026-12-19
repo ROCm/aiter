@@ -36,6 +36,7 @@ from ..ops.gemm_op_common import (
 from ..plugin import route as _route
 from ..utility import dtypes
 from ..utility.graph_alloc import capture_scoped_cache, persistent_alloc
+from .custom import gemm_a8w8_blockscale_small_m
 from .mxfp8fp4gemm_common import (
     _MXFP8_GEMM_CONFIG_KEYS,
     get_mxfp8_asm_dir,
@@ -1964,6 +1965,40 @@ def _gemm_mxscale_bpreshuffle(XQ, WQ, x_scale, w_scale, Y):
     return Y
 
 
+# (N, K) -> (lowest M, highest M) of the FP8 blockscale GEMMs with BF16 output that go to
+# gemm_a8w8_blockscale_small_m on gfx942, with the same output bits. GLM-5.3-Flash dsa.qkv_a,
+# dsa.o_proj, dsa.q_b and dense MLP gate_up_proj / down_proj (q_b M 1-2, down_proj M 1-8: CK splits K).
+BLOCKSCALE_SMALL_M_NK = {
+    (2048, 4096): (1, 64),
+    (4096, 4096): (1, 64),
+    (4096, 1536): (3, 32),
+    (6144, 4096): (1, 32),
+    (4096, 3072): (9, 64),
+}
+
+
+def _blockscale_small_m_eligible(XQ, WQ, x_scale, w_scale, dtype) -> bool:
+    if XQ.dim() != 2 or WQ.dim() != 2:
+        return False
+    m, k = XQ.shape
+    n = WQ.shape[0]
+    lo, hi = BLOCKSCALE_SMALL_M_NK.get((n, k), (1, 0))
+    return (
+        lo <= m <= hi
+        and dtype == dtypes.bf16
+        and XQ.dtype == WQ.dtype == dtypes.fp8
+        and x_scale.dtype == w_scale.dtype == dtypes.fp32
+        and WQ.shape[1] == k
+        and tuple(x_scale.shape) == (m, k // 128)
+        and tuple(w_scale.shape) == (n // 128, k // 128)
+        and XQ.is_contiguous()
+        and WQ.is_contiguous()
+        and x_scale.is_contiguous()
+        and w_scale.is_contiguous()
+        and get_gfx() == "gfx942"
+    )
+
+
 @replayed_entry("gemm_a8w8_blockscale", tokens=("XQ", "x_scale"), **GEMM_REPLAY)
 def _gemm_a8w8_blockscale_native(
     XQ: Tensor,
@@ -2000,6 +2035,14 @@ def _gemm_a8w8_blockscale_native(
         # runs to stay in its group's collectives. Answer before any of the
         # branches below reach a tuned lookup or a kernel launch.
         return torch.empty(m, n, dtype=dtype, device=XQ.device)
+    if (
+        not isBpreshuffled
+        and not is_group32
+        and _blockscale_small_m_eligible(XQ, WQ, x_scale, w_scale, dtype)
+    ):
+        Y = torch.empty(m, n, dtype=dtype, device=XQ.device)
+        gemm_a8w8_blockscale_small_m(XQ, WQ, x_scale, w_scale, Y)
+        return Y
     if isBpreshuffled:
         if is_group32:
             assert (

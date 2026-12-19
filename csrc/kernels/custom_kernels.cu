@@ -2475,4 +2475,308 @@ void MMGPUKernel(float* in_a,
     if(hipSuccess != err)
         throw std::runtime_error("CUDA kernel failed : " + std::to_string(err));
 }
+
+// gemm_a8w8_blockscale for small M on gfx942 (FP8, FP32 128x128 block scales, BF16 out),
+// with the same output bits as the CK blockscale instances the default dispatch picks.
+namespace a8w8_bs_small_m {
+typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
+typedef float f32x4 __attribute__((ext_vector_type(4)));
+__host__ __device__ constexpr int small_m_waves(int K)
+{
+    int w = 16;
+    while(K / 128 % w != 0)
+        --w;
+    return w;
+}
+
+__device__ __forceinline__ uint16_t f32_to_bf16_rne(float f)
+{
+    uint32_t u = __float_as_uint(f);
+    if((u & 0x7fffffffu) > 0x7f800000u)
+        return (uint16_t)((u >> 16) | 0x40);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+__device__ __forceinline__ void lds_barrier()
+{
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+
+__device__ __forceinline__ u32x4 load16(__amdgpu_buffer_rsrc_t r, uint32_t off)
+{
+    return __builtin_bit_cast(u32x4, __builtin_amdgcn_raw_buffer_load_b128(r, off, 0, 0));
+}
+
+template <int K, int C>
+__global__ void __launch_bounds__(small_m_waves(K) * 64)
+    gemm_a8w8_blockscale_small_m_kernel(const uint8_t* __restrict__ xq,
+                                        const float* __restrict__ x_scale,
+                                        int64_t xs_row,
+                                        int64_t xs_col,
+                                        const uint8_t* __restrict__ wq,
+                                        const float* __restrict__ w_scale,
+                                        uint16_t* __restrict__ y,
+                                        int M,
+                                        int N)
+{
+#if defined(__HIP__MI300__)
+    constexpr int KB = K / 128, W = small_m_waves(K), S = KB / W, NR = 4;
+    static_assert(K % 128 == 0 && KB % W == 0, "K");
+    __shared__ float part[2][W][NR][64];
+    __shared__ float sas[16][KB + 1];
+    __shared__ float sbs[KB];
+
+    const int l = threadIdx.x & 63, kw = threadIdx.x >> 6;
+    const int rr = l & 15, g = l >> 4;
+    const int n0 = blockIdx.x * C;
+    __amdgpu_buffer_rsrc_t xr = __builtin_amdgcn_make_buffer_rsrc((void*)xq, (short)0, M * K, 0x00020000);
+    __amdgpu_buffer_rsrc_t wr = __builtin_amdgcn_make_buffer_rsrc((void*)wq, (short)0, N * K, 0x00020000);
+    const uint32_t xo = rr < M ? (uint32_t)(rr * K + g * 16) : 0x80000000u;
+    const uint32_t wo = rr < C ? (uint32_t)((n0 + rr) * K + g * 16) : 0x80000000u;
+
+    u32x4 ra[S][2], rb[S][2];
+#pragma unroll
+    for(int st = 0; st < S; ++st)
+#pragma unroll
+        for(int h = 0; h < 2; ++h)
+        {
+            const int kb = kw + st * W;
+            rb[st][h]    = load16(wr, wo + kb * 128 + h * 64);
+            ra[st][h]    = load16(xr, xo + kb * 128 + h * 64);
+        }
+    for(int v = threadIdx.x; v < 16 * KB; v += W * 64)
+    {
+        const int r = v / KB, kb = v % KB;
+        sas[r][kb] = x_scale[(int64_t)min(r, M - 1) * xs_row + (int64_t)kb * xs_col];
+    }
+    if(threadIdx.x < KB)
+        sbs[threadIdx.x] = w_scale[(int64_t)(n0 / 128) * KB + threadIdx.x];
+    lds_barrier();
+
+    float c = 0.f;
+#pragma unroll
+    for(int st = 0; st < S; ++st)
+    {
+        f32x4 p = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for(int h = 0; h < 2; ++h)
+#pragma unroll
+            for(int half = 0; half < 2; ++half)
+            {
+                const long av = half ? (long)(((uint64_t)ra[st][h][3] << 32) | ra[st][h][2])
+                                     : (long)(((uint64_t)ra[st][h][1] << 32) | ra[st][h][0]);
+                const long bv = half ? (long)(((uint64_t)rb[st][h][3] << 32) | rb[st][h][2])
+                                     : (long)(((uint64_t)rb[st][h][1] << 32) | rb[st][h][0]);
+                p = __builtin_amdgcn_mfma_f32_16x16x32_fp8_fp8(av, bv, p, 0, 0, 0);
+            }
+        const int buf = st & 1;
+#pragma unroll
+        for(int i = 0; i < NR; ++i)
+            part[buf][kw][i][l] = p[i];
+        lds_barrier();
+        if(kw < NR)
+#pragma unroll
+            for(int kk = 0; kk < W; ++kk)
+            {
+                const int kb = st * W + kk;
+                const float cs = sas[g * NR + kw][kb] * sbs[kb];
+                c = fmaf(part[buf][kk][kw][l], cs, c);
+            }
+    }
+    const int r = g * NR + kw;
+    if(kw < NR && r < M && rr < C)
+        y[(int64_t)r * N + n0 + rr] = f32_to_bf16_rne(c);
+#else
+    UNREACHABLE_CODE
+#endif
+}
+constexpr int kM64Cols = 32, kDepth = 4, kRingStride = 144;
+
+template <int K, int BM>
+__global__ void __launch_bounds__(BM / 16 * (kM64Cols / 16) * 64)
+    gemm_a8w8_blockscale_m64_kernel(const uint8_t* __restrict__ xq,
+                                    const float* __restrict__ x_scale,
+                                    int64_t xs_row,
+                                    int64_t xs_col,
+                                    const uint8_t* __restrict__ wq,
+                                    const float* __restrict__ w_scale,
+                                    uint16_t* __restrict__ y,
+                                    int M,
+                                    int N)
+{
+#if defined(__HIP__MI300__)
+    constexpr int KB = K / 128, BN = kM64Cols, CR = BM + BN, NT = BM / 16 * (BN / 16) * 64;
+    constexpr int CPT = CR * 8 / NT, NV = (BM * KB + NT - 1) / NT, NR = 4;
+    static_assert(K % 128 == 0 && KB >= kDepth && KB <= NT && (CR * 8) % NT == 0 && BM % 16 == 0, "K");
+    __shared__ __attribute__((aligned(16))) uint8_t ring[2][CR][kRingStride];
+    __shared__ float sas[BM][KB + 1];
+    __shared__ float sbs[KB];
+
+    const int l = threadIdx.x & 63, w = threadIdx.x >> 6, wm = w / (BN / 16), wn = w % (BN / 16);
+    const int rr = l & 15, g = l >> 4;
+    const int a = (M + BM - 1) / BM, tiles = (N / BN) * a, tb = blockIdx.x;
+    const int tile = tiles % 8 == 0 ? (tb % 8) * (tiles / 8) + tb / 8 : tb;
+    const int n0 = (tile / a) * BN, m0 = (tile % a) * BM;
+
+    u32x4 stg[kDepth][CPT], ra[kDepth][2], rb[kDepth][2];
+    auto load = [&](int d, int kb) {
+#pragma unroll
+        for(int i = 0; i < CPT; ++i)
+        {
+            const int c = threadIdx.x + i * NT, r = c >> 3, ch = c & 7;
+            const uint8_t* src = r < BM ? xq + (int64_t)min(m0 + r, M - 1) * K : wq + (int64_t)(n0 + r - BM) * K;
+            stg[d][i] = *(const u32x4*)(src + kb * 128 + ch * 16);
+        }
+    };
+    auto put = [&](int slot, int d) {
+#pragma unroll
+        for(int i = 0; i < CPT; ++i)
+        {
+            const int c = threadIdx.x + i * NT, r = c >> 3, ch = c & 7;
+            *(u32x4*)(&ring[slot][r][ch * 16]) = stg[d][i];
+        }
+    };
+    auto get = [&](int slot, int d) {
+#pragma unroll
+        for(int h = 0; h < 2; ++h)
+        {
+            ra[d][h] = *(const u32x4*)(&ring[slot][wm * 16 + rr][h * 64 + g * 16]);
+            rb[d][h] = *(const u32x4*)(&ring[slot][BM + wn * 16 + rr][h * 64 + g * 16]);
+        }
+    };
+    float as[2][NR], bs[2];
+    auto scales = [&](int slot, int kb) {
+        bs[slot] = sbs[kb];
+#pragma unroll
+        for(int i = 0; i < NR; ++i)
+            as[slot][i] = sas[wm * 16 + g * NR + i][kb];
+    };
+
+#pragma unroll
+    for(int d = 0; d < kDepth; ++d)
+        load(d, d);
+    float tv[NV];
+#pragma unroll
+    for(int i = 0; i < NV; ++i)
+    {
+        const int v = min((int)threadIdx.x + i * NT, BM * KB - 1), r = v / KB, kb = v % KB;
+        tv[i] = x_scale[(int64_t)min(m0 + r, M - 1) * xs_row + (int64_t)kb * xs_col];
+    }
+#pragma unroll
+    for(int i = 0; i < NV; ++i)
+    {
+        const int v = min((int)threadIdx.x + i * NT, BM * KB - 1), r = v / KB, kb = v % KB;
+        sas[r][kb] = tv[i];
+    }
+    if(threadIdx.x < KB)
+        sbs[threadIdx.x] = w_scale[(int64_t)(n0 / 128) * KB + threadIdx.x];
+    lds_barrier();
+    scales(0, 0);
+    put(0, 0);
+    lds_barrier();
+    get(0, 0);
+
+    float c[NR] = {0.f, 0.f, 0.f, 0.f};
+    f32x4 pq = {0.f, 0.f, 0.f, 0.f};
+    auto chain = [&](int kb, int i) {
+        c[i] = fmaf(pq[i], as[kb & 1][i] * bs[kb & 1], c[i]);
+        asm volatile("" : "+v"(c[i]));
+    };
+#pragma unroll
+    for(int kb = 0; kb < KB; ++kb)
+    {
+        const int d = kb % kDepth;
+        f32x4 p = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for(int h = 0; h < 2; ++h)
+#pragma unroll
+            for(int half = 0; half < 2; ++half)
+            {
+                const long av = half ? (long)(((uint64_t)ra[d][h][3] << 32) | ra[d][h][2])
+                                     : (long)(((uint64_t)ra[d][h][1] << 32) | ra[d][h][0]);
+                const long bv = half ? (long)(((uint64_t)rb[d][h][3] << 32) | rb[d][h][2])
+                                     : (long)(((uint64_t)rb[d][h][1] << 32) | rb[d][h][0]);
+                p = __builtin_amdgcn_mfma_f32_16x16x32_fp8_fp8(av, bv, p, 0, 0, 0);
+                if(kb > 0)
+                    chain(kb - 1, h * 2 + half);
+            }
+        if(kb + 1 < KB)
+            put((kb + 1) & 1, (kb + 1) % kDepth);
+        if(kb + kDepth < KB)
+            load(d, kb + kDepth);
+        if(kb + 1 < KB)
+        {
+            lds_barrier();
+            get((kb + 1) & 1, (kb + 1) % kDepth);
+        }
+        pq = p;
+        if(kb + 1 < KB)
+            scales((kb + 1) & 1, kb + 1);
+    }
+#pragma unroll
+    for(int i = 0; i < NR; ++i)
+        chain(KB - 1, i);
+#pragma unroll
+    for(int i = 0; i < NR; ++i)
+    {
+        const int r = m0 + wm * 16 + g * NR + i;
+        if(r < M)
+            y[(int64_t)r * N + n0 + wn * 16 + rr] = f32_to_bf16_rne(c[i]);
+    }
+#else
+    UNREACHABLE_CODE
+#endif
+}
+template <int K>
+void launch(const void* xq,
+            const float* x_scale,
+            int64_t xs_row,
+            int64_t xs_col,
+            const void* wq,
+            const float* w_scale,
+            void* y,
+            int M,
+            int N,
+            hipStream_t stream)
+{
+    const dim3 small(small_m_waves(K) * 64);
+    if(M <= 16 && N / 8 <= 256)
+        gemm_a8w8_blockscale_small_m_kernel<K, 8><<<dim3(N / 8), small, 0, stream>>>(
+            (const uint8_t*)xq, x_scale, xs_row, xs_col, (const uint8_t*)wq, w_scale, (uint16_t*)y, M, N);
+    else if(M <= 16 && N / 16 <= 256)
+        gemm_a8w8_blockscale_small_m_kernel<K, 16><<<dim3(N / 16), small, 0, stream>>>(
+            (const uint8_t*)xq, x_scale, xs_row, xs_col, (const uint8_t*)wq, w_scale, (uint16_t*)y, M, N);
+    else if((N / kM64Cols) * ((M + 15) / 16) <= 256)
+        gemm_a8w8_blockscale_m64_kernel<K, 16><<<dim3((N / kM64Cols) * ((M + 15) / 16)), dim3(2 * 64), 0, stream>>>(
+            (const uint8_t*)xq, x_scale, xs_row, xs_col, (const uint8_t*)wq, w_scale, (uint16_t*)y, M, N);
+    else
+        gemm_a8w8_blockscale_m64_kernel<K, 32><<<dim3((N / kM64Cols) * ((M + 31) / 32)), dim3(4 * 64), 0, stream>>>(
+            (const uint8_t*)xq, x_scale, xs_row, xs_col, (const uint8_t*)wq, w_scale, (uint16_t*)y, M, N);
+}
+}
+
+void gemm_a8w8_blockscale_small_m_(const void* xq,
+                                   const float* x_scale,
+                                   int64_t xs_row,
+                                   int64_t xs_col,
+                                   const void* wq,
+                                   const float* w_scale,
+                                   void* y,
+                                   const int M,
+                                   const int N,
+                                   const int K,
+                                   hipStream_t stream)
+{
+    switch(K)
+    {
+    case 4096: a8w8_bs_small_m::launch<4096>(xq, x_scale, xs_row, xs_col, wq, w_scale, y, M, N, stream); break;
+    case 1536: a8w8_bs_small_m::launch<1536>(xq, x_scale, xs_row, xs_col, wq, w_scale, y, M, N, stream); break;
+    case 3072: a8w8_bs_small_m::launch<3072>(xq, x_scale, xs_row, xs_col, wq, w_scale, y, M, N, stream); break;
+    default: throw std::runtime_error("gemm_a8w8_blockscale_small_m: unsupported K " + std::to_string(K));
+    }
+    hipError_t err = hipGetLastError();
+    if(hipSuccess != err)
+        throw std::runtime_error("gemm_a8w8_blockscale_small_m launch failed: " + std::to_string(err));
+}
 } // namespace aiter

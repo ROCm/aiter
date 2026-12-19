@@ -850,7 +850,11 @@ namespace py = pybind11;
     m.def("wvSplitKQ",                                                                          \
           &aiter::wvSplitKQ,                                                                    \
           "wvSplitKQ(Tensor in_a, Tensor in_b, Tensor! out_c, Tensor scale_a, Tensor scale_b, " \
-          "int CuCount) -> ()");
+          "int CuCount) -> ()");                                                                \
+    m.def("gemm_a8w8_blockscale_small_m",                                                       \
+          &aiter::gemm_a8w8_blockscale_small_m,                                                 \
+          "gemm_a8w8_blockscale_small_m(Tensor XQ, Tensor WQ, Tensor x_scale, Tensor w_scale, " \
+          "Tensor! Y) -> ()");
 
 #define GEMM_A16W16_ASM_PYBIND                   \
     m.def("gemm_a16w16_asm",                     \
