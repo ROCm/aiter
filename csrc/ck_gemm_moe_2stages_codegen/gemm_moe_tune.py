@@ -35,6 +35,7 @@ from aiter import (
 )
 from aiter.fused_moe import (
     AsmMoeMode,
+    _moe_prepare_unsorted_input,
     _mxfp4_a4w4_stage1_fw,
     _mxfp4_a4w4_stage2_fw,
     asm_stage1,
@@ -2186,12 +2187,26 @@ class FmoeTuner(TunerCommon):
         kernel_name="",
         topk=2,
         dtype=dtypes.bf16,
+        flat: AsmMoeMode | int = AsmMoeMode.SORTED,
     ):
-        moe_buf = torch.zeros(
-            (a1.shape[0], a1.shape[1]),
-            dtype=dtype,
-            device="cuda",
-        )
+        if AsmMoeMode(flat).requires_host_sort:
+            moe_buf = torch.zeros(
+                (a1.shape[0], a1.shape[1]),
+                dtype=dtype,
+                device="cuda",
+            )
+        else:
+            # FLAT kernels get fused_moe's inputs: an empty num_valid_ids (token
+            # count M) and an output followed by the region the kernel writes.
+            (
+                sorted_ids,
+                sorted_weights,
+                sorted_expert_ids,
+                num_valid_ids,
+                moe_buf,
+            ) = _moe_prepare_unsorted_input(
+                sorted_ids, sorted_weights, a1.shape[1], dtype
+            )
         aiter.fmoe_fp8_blockscale_g1u1(
             moe_buf,
             a1,
@@ -3629,6 +3644,17 @@ class FmoeTuner(TunerCommon):
         if asm_1stage_csv_path and os.path.exists(asm_1stage_csv_path):
             _df = pd.read_csv(asm_1stage_csv_path)
             asm_1stage_flat = _manifest_flat_by_kernel(_df)
+        # xbf16 kernels take bf16 input and quantize it themselves.
+        xbf16_csv = ""
+        xbf16_flat = {}
+        if q_type == QuantType.per_1x128 and q_dtype_a == dtypes.fp8:
+            xbf16_csv = kernels_list_csv_1stage.format(
+                quantDtype_1stage="blockscaleBf16",
+                extraInfo_1stage=extraInfo_1stage,
+            )
+            if os.path.exists(xbf16_csv):
+                _df = pd.read_csv(xbf16_csv)
+                xbf16_flat = _manifest_flat_by_kernel(_df)
         fmoe_func = (
             FmoeTuner.get_1stage_fmoe_func(
                 q_type, q_dtype_a, act_type, use_g1u1, doweight_stage1
@@ -3647,6 +3673,7 @@ class FmoeTuner(TunerCommon):
                 # time the sorted-input producer and its reduction together.
                 flat_flag = int(asm_1stage_flat.get(el, AsmMoeMode.SORTED))
                 asm_mode = AsmMoeMode(flat_flag)
+                stage = "asm_1stage"
                 if asm_mode is AsmMoeMode.POST_REDUCE:
                     if (
                         q_type != QuantType.per_1x32
@@ -3662,14 +3689,19 @@ class FmoeTuner(TunerCommon):
                     continue
                 elif not asm_mode.requires_host_sort:
                     candidate_func = fmoe_func
-                    _data_idx = [0, 1, 2, 3, 15, 14, 15, 15, 18, 10, 11, 17]
+                    # gfx942 lists its a16 no-sort and emsort kernels in both
+                    # tables; fused_moe runs them on bf16 input (xbf16).
+                    if xbf16_flat.get(el) == flat_flag:
+                        stage = "asm_1stage_xbf16"
+                    a1_idx = 0 if stage == "asm_1stage_xbf16" else 1
+                    _data_idx = [0, a1_idx, 2, 3, 15, 14, 15, 15, 18, 10, 11, 17]
                 else:
                     candidate_func = fmoe_func
                     _data_idx = [0, 1, 2, 3, 4, 5, 6, 7, 18, 10, 11, 17]
                 _data_names = [_GEN_DATA_1STAGE_KEYS[i] for i in _data_idx]
                 task_1stage.append(
                     (
-                        (info, "asm_1stage", el, tile_m, flat_flag),
+                        (info, stage, el, tile_m, flat_flag),
                         FmoeTuner.generate_data_1stage,
                         (
                             token,
@@ -3695,11 +3727,7 @@ class FmoeTuner(TunerCommon):
                             topk,
                             dtype,
                         ),
-                        (
-                            {"flat": asm_mode}
-                            if asm_mode is AsmMoeMode.POST_REDUCE
-                            else {}
-                        ),
+                        {} if asm_mode is AsmMoeMode.SORTED else {"flat": asm_mode},
                         (
                             FmoeTuner.torch_moe_blockscale
                             if q_type == QuantType.per_1x128
@@ -3752,22 +3780,10 @@ class FmoeTuner(TunerCommon):
                 )
 
         # xbf16: benchmark blockscaleBf16 kernels (bf16 input, kernel-internal quant)
-        if (
-            q_type == QuantType.per_1x128
-            and q_dtype_a == dtypes.fp8
-            and get_gfx() == "gfx950"
-        ):
-            xbf16_csv = kernels_list_csv_1stage.format(
-                quantDtype_1stage="blockscaleBf16",
-                extraInfo_1stage=extraInfo_1stage,
-            )
+        if xbf16_csv and get_gfx() == "gfx950":
             xbf16_kernels = self.get_kernels_dict(
                 xbf16_csv, key=["subGU_m", "subGU_n", "smf"]
             )
-            xbf16_flat = {}
-            if os.path.exists(xbf16_csv):
-                _df = pd.read_csv(xbf16_csv)
-                xbf16_flat = _manifest_flat_by_kernel(_df)
             for tile_m, tile_n, smf in xbf16_kernels:
                 if inter_dim % tile_n != 0 or smf != 0:
                     continue
@@ -3810,7 +3826,11 @@ class FmoeTuner(TunerCommon):
                                 topk,
                                 dtype,
                             ),
-                            {},
+                            (
+                                {}
+                                if asm_mode is AsmMoeMode.SORTED
+                                else {"flat": asm_mode}
+                            ),
                             (FmoeTuner.torch_moe_blockscale),
                             (
                                 [
