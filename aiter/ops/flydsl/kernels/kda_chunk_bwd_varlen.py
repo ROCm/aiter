@@ -46,9 +46,10 @@ def sti(view, i, val):
 
 
 @functools.cache
-def compile_varlen_tables(NP: int):
+def compile_varlen_tables(NP: int, CU_STRIDE: int = 1):
     """Bounded varlen tables of ``N <= NP`` sequences (``NP`` a power of two,
-    64 .. 1024), one workgroup of ``NP`` threads:
+    64 .. 1024), one workgroup of ``NP`` threads (``CU_STRIDE`` 2: ``cu`` is
+    the int32 view of an int64 ``cu_seqlens``, read at its low words):
 
     * ``co`` ``[N + 1]``: chunk offsets (exclusive cumsum of the per-sequence
       chunk counts, an LDS scan with thread ``n`` owning sequence ``n``);
@@ -59,6 +60,7 @@ def compile_varlen_tables(NP: int):
       search on ``co``; empty sequences own none).
     """
     assert NP & (NP - 1) == 0 and 64 <= NP <= 1024
+    assert CU_STRIDE in (1, 2)
     LOG = NP.bit_length() - 1
 
     @fx.struct
@@ -84,10 +86,13 @@ def compile_varlen_tables(NP: int):
         lds = fx.SharedAllocator().allocate(Smem).peek()
         s_incl = lds.incl.view(fx.make_layout(NP, 1))
 
+        def cu_at(n):
+            return ldi(cu_v, n * CU_STRIDE)
+
         own = t < N
         tc = _sel(own, t, zero)
-        lo = ldi(cu_v, tc)
-        incl = _sel(own, (ldi(cu_v, tc + 1) - lo + (BT - 1)) // BT, zero)
+        lo = cu_at(tc)
+        incl = _sel(own, (cu_at(tc + 1) - lo + (BT - 1)) // BT, zero)
         s_incl[t] = incl
         gpu.barrier()
         for k in range_constexpr(LOG):
@@ -105,7 +110,7 @@ def compile_varlen_tables(NP: int):
             sti(ce_v, t, lo)
         if t == 0:
             sti(co_v, zero, zero)
-            sti(ce_v, N, ldi(cu_v, N))
+            sti(ce_v, N, cu_at(N))
             sti(ce_v, N + 1, pad)
             sti(ce_v, N + 2, pad)
             sti(ci_v, nt_bound * 2, total)

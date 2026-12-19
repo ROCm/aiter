@@ -498,11 +498,11 @@ def _bounded_tables(cu_seqlens, T, nt_bound):
     ci = torch.empty(nt_bound + 1, 2, device=dev, dtype=torch.int32)
     co = torch.empty(N + 1, device=dev, dtype=torch.int32)
     cu_ext = torch.empty(N + 3, device=dev, dtype=torch.int32)
-    cu = cu_seqlens.to(torch.int32).contiguous()
-    if N <= _TABLES_MAX_N:
+    wide = cu_seqlens.dtype == torch.int64 and cu_seqlens.is_contiguous()
+    if N <= _TABLES_MAX_N and (wide or cu_seqlens.dtype == torch.int32):
         _run_compiled(
-            compile_varlen_tables(max(64, 1 << (N - 1).bit_length())),
-            cu,
+            compile_varlen_tables(max(64, 1 << (N - 1).bit_length()), 2 if wide else 1),
+            cu_seqlens.view(torch.int32) if wide else cu_seqlens.contiguous(),
             co,
             cu_ext,
             ci,
@@ -513,6 +513,7 @@ def _bounded_tables(cu_seqlens, T, nt_bound):
             specialization_key=dev.index,
         )
         return cu_ext, ci, co
+    cu = cu_seqlens.to(torch.int32).contiguous()
     nchunk = (cu[1:] - cu[:-1] + (BT - 1)) // BT
     co[0] = 0
     torch.cumsum(nchunk, 0, dtype=torch.int32, out=co[1:])
@@ -542,9 +543,9 @@ class _Varlen:
     with the same N and T. The bounded tables need the token count ``T``.
     """
 
-    def __init__(self, cu_seqlens, chunk_indices, T=None):
+    def __init__(self, cu_seqlens, chunk_indices, T=None, device_tables=False):
         self.N = cu_seqlens.numel() - 1
-        self.bounded = T is not None and _capturing()
+        self.bounded = T is not None and (device_tables or _capturing())
         if self.bounded:
             self.NT = max((T + BT - 1) // BT + self.N - 1, 1)
             self.cu, self.ci, self.co = _bounded_tables(cu_seqlens, T, self.NT)
@@ -775,6 +776,7 @@ def chunk_kda_bwd_flydsl_full(
     dhu_bv=None,
     fwd_h_bv=None,
     fwd_intermediates=None,
+    device_tables=False,
 ):
     """KDA chunk backward: ``(dq, dk, dv, dg, dbeta, dA_log, ddt_bias, dh0)``.
 
@@ -802,6 +804,10 @@ def chunk_kda_bwd_flydsl_full(
     are then re-activated from the raw inputs (l2norm / sigmoid, cheap
     elementwise passes), since a forward may not return them. Default None:
     recompute.
+
+    ``device_tables=True`` (varlen) builds the bounded chunk tables on the
+    device in every call, as under graph capture, with no host read of
+    ``cu_seqlens``.
     """
 
     B, T, H, K = q.shape
@@ -814,7 +820,7 @@ def chunk_kda_bwd_flydsl_full(
     if varlen:
         if B != 1:
             raise ValueError(f"varlen inputs must be flattened to B = 1, got B = {B}.")
-        sched = _Varlen(cu_seqlens, chunk_indices, T)
+        sched = _Varlen(cu_seqlens, chunk_indices, T, device_tables)
         chunk_indices, NT, N = sched.chunk_indices, sched.NT, sched.N
         cu, ci, co = sched.cu, sched.ci, sched.co
     else:
@@ -1260,6 +1266,7 @@ def chunk_kda_bwd_flydsl(
     safe_gate=None,
     prepare=None,
     fwd_intermediates=None,
+    device_tables=False,
 ):
     """``(dq, dk, dv, dg, dbeta, dA_log, ddt_bias)`` of the KDA chunk recurrence.
 
@@ -1301,7 +1308,7 @@ def chunk_kda_bwd_flydsl(
         is_varlen=cu_seqlens is not None,
         dtype=q.dtype,
         B=B,
-        cu_seqlens=cu_seqlens,
+        cu_seqlens=None if device_tables else cu_seqlens,
         T=q.shape[1],
     ):
         raise NotImplementedError(
@@ -1322,6 +1329,7 @@ def chunk_kda_bwd_flydsl(
         chunk_size=chunk_size,
         prepare=prepare,
         fwd_intermediates=fwd_intermediates,
+        device_tables=device_tables,
         **kw,
     )
     dq, dk, dv, dg, db, dA_log, ddt = out[:7]
