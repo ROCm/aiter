@@ -2,6 +2,21 @@
 set -euo pipefail
 
 MULTIGPU=${MULTIGPU:-FALSE}
+
+# Multi-GPU tests: turn transparent huge pages off for this script and every
+# test process it starts. With THP "always" on the CI nodes, khugepaged and
+# compaction keep invalidating the ranks' GPU-mapped host memory; each
+# invalidation evicts the process's KFD queues for >= 100 ms, so every
+# cross-GPU op at world size 8 takes ~100 ms and the step times out.
+# PR_SET_THP_DISABLE is per process, inherited by children and kept across
+# exec; it changes nothing on the node. AITER_TEST_NO_THP=0 keeps THP.
+if [[ "$MULTIGPU" == "TRUE" && "${AITER_TEST_NO_THP:-1}" == "1" && -z "${_AITER_THP_OFF:-}" ]]; then
+    export _AITER_THP_OFF=1
+    exec python3 -c 'import ctypes, os, sys
+if ctypes.CDLL(None, use_errno=True).prctl(41, 1, 0, 0, 0) != 0:  # PR_SET_THP_DISABLE
+    print(f"aiter_test.sh: could not turn THP off (errno {ctypes.get_errno()})", file=sys.stderr)
+os.execvp(sys.argv[1], sys.argv[1:])' bash "$0" "$@"
+fi
 SHARD_TOTAL=${SHARD_TOTAL:-5}
 SHARD_IDX=${SHARD_IDX:-0}
 export CLANG_TOOLCHAIN_PROGRAM_TIMEOUT="${CLANG_TOOLCHAIN_PROGRAM_TIMEOUT:-300}"
