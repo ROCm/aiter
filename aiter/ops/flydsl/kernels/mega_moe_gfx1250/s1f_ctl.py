@@ -555,8 +555,9 @@ class _Stage1Fusion:
         block_runs,
         tdm_b_th,
     ):
-        from .s1f_stage1 import make_s1f_stage1
+        from .s1f_stage1 import make_s1f_stage1, s1f_poll_config
 
+        poll, poll_sleep = s1f_poll_config(self.d.config.world_size)
         key = (
             tile_m,
             producers,
@@ -565,6 +566,8 @@ class _Stage1Fusion:
             quant_wmma_rep,
             block_runs,
             tdm_b_th,
+            poll,
+            poll_sleep,
         )
         launch = self.launches.get(key)
         if launch is None:

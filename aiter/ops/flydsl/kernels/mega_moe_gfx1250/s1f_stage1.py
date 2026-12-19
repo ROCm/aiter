@@ -244,8 +244,28 @@ def s1f_block_runs(tokens_per_rank: int) -> int:
                 f"AITER_S1F_BLOCK_RUNS must have {len(S1F_BLOCK_RUNS)} "
                 f"comma-separated ints, got {env!r}"
             )
+        if any(r <= 0 for r in runs):
+            raise ValueError(
+                f"AITER_S1F_BLOCK_RUNS values must be positive ints, got {env!r}"
+            )
         return runs[_tpr_bucket(tokens_per_rank)]
     return S1F_BLOCK_RUNS[_tpr_bucket(tokens_per_rank)]
+
+
+def s1f_poll_config(npes: int) -> tuple[int, int]:
+    """Resolve ``(poll, poll_sleep)`` from ``AITER_S1F_POLL*`` env vars."""
+    poll_env = os.environ.get("AITER_S1F_POLL", "").strip().lower()
+    if poll_env in ("", "auto"):
+        poll = 1 if int(npes) <= 4 else 0
+    elif poll_env in ("0", "1"):
+        poll = int(poll_env)
+    else:
+        raise ValueError(
+            f"AITER_S1F_POLL must be '0', '1', or 'auto', got {poll_env!r}"
+        )
+    ps_env = os.environ.get("AITER_S1F_POLL_SLEEP", "").strip()
+    poll_sleep = min(127, max(0, int(ps_env))) if ps_env else POLL_SLEEP
+    return poll, poll_sleep
 
 
 def _now():
@@ -605,17 +625,7 @@ def make_s1f_stage1(
         raise ValueError("a tile's flag slot holds one i32 per source")
     # One b128 covers 4 sources. npes>4 polls with one lane per source, and
     # the epilogue pre-check loads one b128 per 4 sources (up to 16).
-    _poll_env = os.environ.get("AITER_S1F_POLL", "").strip().lower()
-    if _poll_env in ("", "auto"):
-        POLL = 1 if npes <= 4 else 0
-    elif _poll_env in ("0", "1"):
-        POLL = int(_poll_env)
-    else:
-        raise ValueError(
-            f"AITER_S1F_POLL must be '0', '1', or 'auto', got {_poll_env!r}"
-        )
-    _ps_env = os.environ.get("AITER_S1F_POLL_SLEEP", "").strip()
-    _POLL_SLEEP = min(127, max(0, int(_ps_env))) if _ps_env else POLL_SLEEP
+    POLL, _POLL_SLEEP = s1f_poll_config(npes)
     # npes<=8: srcmask[7:0] | expert[15:8] | rows[31:16].
     # npes>8:  srcmask[15:0] | expert[23:16] | rows[31:24].
     _SRC_MASK = 0xFFFF if int(npes) > 8 else 0xFF
