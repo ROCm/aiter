@@ -683,11 +683,11 @@ def _mha_v4_block_rows_from_manifest() -> dict[int, frozenset[tuple[int, ...]]]:
             *([AttentionFormat.BF16] * 3), *([AttentionScaleMode.NONE] * 3)
         )
         return {
-            MHA_V4_SPARSE_MODE: frozenset(
+            mode: frozenset(
                 operands + (q_tile, kv_tile, 1)
                 for q_tile, kv_tile in _GFX1201_SPARSE_TILES
-            ),
-            MHA_V4_SOL_MODE: frozenset(),
+            )
+            for mode in MHA_V4_BLOCK_SPARSE_MODES
         }
     manifest = _mha_v4_manifest_path(gfx)
     by_mode: dict[int, set[tuple[int, ...]]] = {
@@ -1169,7 +1169,7 @@ def _mha_v4_fwd_launch(
         from aiter.ops.flydsl.mha_v4 import _launch_mha_v4_bf16
 
         _check_gfx1201_bf16(
-            q_format, k_format, v_format, causal_block, False, seqlens_k, kv_splits
+            q_format, k_format, v_format, causal_block, seqlens_k, kv_splits
         )
         _check_gfx1201_pack(v_pack, q_scale_mode, k_scale_mode, v_scale_mode)
         _launch_mha_v4_bf16(q, k, v, out, lse, softmax_scale)
@@ -1315,7 +1315,7 @@ def _mha_v4_fwd_sparse_launch(
         _validate_gfx1201_lut(
             q, k, kv_block_indices, lut_start, lut_count, q_tile, kv_tile
         )
-        _check_gfx1201_bf16(q_format, k_format, v_format, False, False, None, 1)
+        _check_gfx1201_bf16(q_format, k_format, v_format, False, None, 1)
         _check_gfx1201_pack(v_pack, q_scale_mode, k_scale_mode, v_scale_mode)
         _launch_mha_v4_bf16(
             q,
@@ -1598,6 +1598,47 @@ def _mha_v4_fwd_sol_launch(
     tilt_plane_stride: int = 0,
     tilt_shift: Optional[Tensor] = None,  # noqa: UP045
 ) -> None:
+    if _is_gfx1201(q):
+        from aiter.ops.flydsl.mha_v4 import _launch_mha_v4_bf16
+
+        _check_gfx1201_bf16(q_format, k_format, v_format, False, None, 1)
+        _check_gfx1201_pack(v_pack, q_scale_mode, k_scale_mode, v_scale_mode)
+        if (
+            kv_range_tokens
+            or sorted_dispatch > 0
+            or tilt_rank
+            or tilt_plane_stride
+            or any(
+                x is not None
+                for x in (
+                    mean_k_scale,
+                    mean_v_scale,
+                    mean_k_var,
+                    mean_k_var_scale,
+                    tilt_shift,
+                )
+            )
+        ):
+            raise NotImplementedError(
+                "gfx1201 supports only the basic BF16 Sol-Attn correction"
+            )
+        _validate_gfx1201_lut(
+            q, k, kv_block_indices, lut_start, lut_count, q_tile, kv_tile
+        )
+        _validate_gfx1201_pool(q, k, mean_k, mean_v, block_bitmap, q_tile, kv_tile)
+        _launch_mha_v4_bf16(
+            q,
+            k,
+            v,
+            out,
+            lse,
+            softmax_scale,
+            lut=(kv_block_indices, lut_start, lut_count),
+            q_tile=q_tile,
+            kv_tile=kv_tile,
+            pooled=(mean_k, mean_v, block_bitmap),
+        )
+        return
     _fmha_v4_fwd_sol(
         q,
         k,
@@ -1752,23 +1793,45 @@ def _validate_gfx1201_lut(q, k, indices, starts, counts, q_tile, kv_tile):
                 raise ValueError("MHA v4 LUT columns must be strictly increasing")
 
 
+def _validate_gfx1201_pool(q, k, mean_k, mean_v, bitmap, q_tile, kv_tile):
+    batch, m, heads, _ = q.shape
+    cols = (k.shape[1] + kv_tile - 1) // kv_tile
+    rows = batch * heads * ((m + q_tile - 1) // q_tile)
+    # sol_prepare pads the bitmap pitch to a whole group of KV columns.
+    words = ((cols + kv_tile - 1) // kv_tile) * (kv_tile // 32)
+    for x in (mean_k, mean_v):
+        if (
+            x.device != q.device
+            or x.dtype != torch.bfloat16
+            or not x.is_contiguous()
+            or x.shape != (batch, cols, k.shape[2], 128)
+        ):
+            raise ValueError(
+                "Expected contiguous BF16 Sol-Attn block means with one row per KV block"
+            )
+    if (
+        bitmap.device != q.device
+        or bitmap.dtype != torch.uint32
+        or not bitmap.is_contiguous()
+        or bitmap.shape != (rows, words)
+    ):
+        raise ValueError("Invalid Sol-Attn block bitmap")
+
+
 def _is_gfx1201(q: Tensor) -> bool:
     # Respect the MHA v4 architecture gate and verify the live device before launch.
     return q.is_cuda and get_gfx() == "gfx1201" and arch_info.get_arch() == "gfx1201"
 
 
-def _check_gfx1201_bf16(
-    q_format, k_format, v_format, causal, pooled, seqlens_k, kv_splits
-):
+def _check_gfx1201_bf16(q_format, k_format, v_format, causal, seqlens_k, kv_splits):
     if (
         (q_format, k_format, v_format) != (AttentionFormat.BF16,) * 3
         or causal
-        or pooled
         or seqlens_k is not None
         or kv_splits != 1
     ):
         raise NotImplementedError(
-            "gfx1201 MHA v4 supports dense noncausal BF16 or block-sparse BF16 with full lengths and kv_splits=1"
+            "gfx1201 MHA v4 supports noncausal BF16 dense, block-sparse or Sol-Attn with full lengths and kv_splits=1"
         )
 
 
@@ -2132,7 +2195,6 @@ def mha_v4_packed(
             k_format,
             v_format,
             causal,
-            pooled is not None,
             seqlens_k,
             kv_splits,
         )
@@ -2339,10 +2401,11 @@ def mha_v4_packed(
                 mean_k_var_scale,
                 *(sol_tilt or (0, 0, None)),
             )
-            # The Sol-Attn rows return ln(L) - ln(kv_tile). A constant cancels in a ring merge of
+            # gfx1201 includes log(block size) directly in the pooled logits.
+            # The assembly rows return ln(L) - ln(kv_tile). A constant cancels in a ring merge of
             # Sol-Attn ranks, but merging against a dense row's or flash-attn's LSE would misweight
             # this rank by kv_tile, so restore the true log-sum-exp here.
-            if lse is not None:
+            if lse is not None and not _is_gfx1201(q):
                 lse.add_(math.log(kv_tile))
     if return_lse:
         return out, lse
@@ -3451,7 +3514,6 @@ def mha_v4(
             k_format,
             v_format,
             causal,
-            False,
             seqlens_k,
             kv_splits,
         )
@@ -3837,7 +3899,7 @@ def mha_v4_sol(
             "bf16fp8, MXFP4, MXFP6, f8f6, f6f4 and f6f8 recipes only; got "
             f"Q={q_format.name}, K={k_format.name}, V={v_format.name}"
         )
-    if return_lse:
+    if return_lse and not _is_gfx1201(q):
         _check_lse_capable(q_format, v_format)
     out = _validate_mha_v4_raw_inputs(q, k, v, out, "mha_v4_sol")
     recipe = _resolve_raw_recipe(

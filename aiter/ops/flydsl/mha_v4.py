@@ -13,11 +13,21 @@ from .kernels.tensor_shim import _run_compiled, ptr_arg
 
 @lru_cache(maxsize=64)
 def _get_kernel(
-    device, heads, kv_heads, tile, scale, tail, q_tile, kv_tile, write_lse, buffer_v
+    device,
+    heads,
+    kv_heads,
+    tile,
+    scale,
+    tail,
+    q_tile,
+    kv_tile,
+    write_lse,
+    buffer_v,
+    sol,
 ):
     # Keep compiled handles local to the device that compiled them.
     return build_mha_v4(
-        heads, kv_heads, *tile, scale, tail, q_tile, kv_tile, write_lse, buffer_v
+        heads, kv_heads, *tile, scale, tail, q_tile, kv_tile, write_lse, buffer_v, sol
     )
 
 
@@ -44,7 +54,7 @@ def _tile(batch_heads, m, n, q_tile, kv_tile):
 
 
 def _launch_mha_v4_bf16(
-    q, k, v, out, lse, softmax_scale, *, lut=None, q_tile=0, kv_tile=64
+    q, k, v, out, lse, softmax_scale, *, lut=None, q_tile=0, kv_tile=64, pooled=None
 ):
     """Dense or block-sparse gfx1201 MHA v4 with rounded BF16 probabilities and optional LSE."""
     batch, m, hq, d = q.shape
@@ -75,7 +85,12 @@ def _launch_mha_v4_bf16(
         q_tile and (q_tile, kv_tile) not in ((64, 64), (256, 64), (256, 128))
     ):
         raise ValueError("Unexpected sparse MHA v4 tile or missing LUT")
-    tile = _tile(batch * hq, m, n, q_tile, kv_tile)
+    # The pooled pass increases register pressure. With many heads,
+    # smaller workgroups can reuse LDS for both K and V.
+    if pooled is not None and hq >= 32:
+        tile = (64, 64, 16, 2)
+    else:
+        tile = _tile(batch * hq, m, n, q_tile, kv_tile)
     if max(m, n, batch * hq * ((m + tile[0] - 1) // tile[0])) >= 2**31:
         raise ValueError("MHA v4 dimensions exceed the gfx1201 launch limits")
     with torch.cuda.device(q.device):
@@ -95,10 +110,16 @@ def _launch_mha_v4_bf16(
             kv_tile if lut is not None else tile[1],
             lse is not None,
             buffer_v,
+            pooled is not None,
         )
         # A zero-capacity LUT has no columns and never dereferences indices.
         dummy = dst
         indices, starts, counts = lut if lut is not None else (dummy, dummy, dummy)
+        mean_k, mean_v, bitmap = pooled if pooled is not None else (dummy, dummy, dummy)
+        if pooled is not None:
+            mean_k, mean_v = (
+                x if x.data_ptr() % 16 == 0 else x.clone() for x in (mean_k, mean_v)
+            )
         _run_compiled(
             exe,
             ptr_arg(q),
@@ -109,6 +130,9 @@ def _launch_mha_v4_bf16(
             ptr_arg(indices if indices.numel() else dummy),
             ptr_arg(starts),
             ptr_arg(counts),
+            ptr_arg(mean_k),
+            ptr_arg(mean_v),
+            ptr_arg(bitmap),
             indices.numel() if lut is not None else 0,
             batch,
             m,

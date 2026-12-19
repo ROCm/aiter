@@ -41,6 +41,7 @@ def build_mha_v4(
     kv_tile,
     write_lse,
     buffer_v,
+    sol,
 ):
     """Specialize the WMMA loop for the compute tile and logical LUT geometry."""
     BLOCK_M, BLOCK_N = block_m, block_n
@@ -74,7 +75,8 @@ def build_mha_v4(
     NUM_CHUNKS = BLOCK_N * THREADS_PER_ROW
     # For zero or negative scales, scale before applying the tail mask
     # and finding the row maximum. Keep -inf sentinels unscaled.
-    PRE_SCALE = scale <= 0.0
+    SOL = sol
+    PRE_SCALE = SOL or scale <= 0.0
     SM_SCALE_LOG2E = LOG2E if PRE_SCALE else scale * LOG2E
     LN2 = math.log(2.0)
 
@@ -92,6 +94,9 @@ def build_mha_v4(
         Indices: fx.Pointer,
         Starts: fx.Pointer,
         Counts: fx.Pointer,
+        MeanK: fx.Pointer,
+        MeanV: fx.Pointer,
+        Bitmap: fx.Pointer,
         capacity: fx.Int32,
         m: fx.Int32,
         n: fx.Int32,
@@ -155,7 +160,7 @@ def build_mha_v4(
             fx.gemm(atom, dst, lhs, rhs, dst)
             return Vec(dst.load())
 
-        def fetch(ptr, start):
+        def fetch(ptr, start, pooled=False):
             # Redirect surplus lanes and partial KV rows to a valid row.
             # Only valid lanes store to LDS. Masked scores have zero weight.
             pieces = []
@@ -165,10 +170,16 @@ def build_mha_v4(
                 if const_expr(GUARD):
                     row = row % BLOCK_N
                 token = fx.Uint64(start) + row
-                if const_expr(TAIL_MASK):
-                    token = (token < n64).select(token, n64 - fx.Uint64(1))
+                if const_expr(pooled):
+                    length = fx.Uint64(cols)
+                    token = (token < length).select(token, length - fx.Uint64(1))
+                    base = (batch * length * kv_heads + head // GROUP) * 128
+                else:
+                    if const_expr(TAIL_MASK):
+                        token = (token < n64).select(token, n64 - fx.Uint64(1))
+                    base = kv_base
                 col = (chunk % THREADS_PER_ROW) * VEC_WIDTH
-                idx = kv_base + token * (kv_heads * 128) + col
+                idx = base + token * (kv_heads * 128) + col
                 pieces.append(Vec(global_view(ptr, idx, VEC_WIDTH).load()))
             return pieces
 
@@ -253,25 +264,18 @@ def build_mha_v4(
         else:
             steps = cols
 
-        init_args = [c_neg_inf, c_zero_f] + [c_zero_v8f32 for _ in range(D_CHUNKS)]
-        if const_expr(not SPARSE):
-            init_args += fetch_v(fx.Int64(0))
-        for step, state in range(fx.Int64(0), steps, fx.Int64(1), init=init_args):
-            if const_expr(SPARSE):
-                col = lut_read(Indices, first + step // PARTS)
-                valid_col = (col >= fx.Int64(0)) & (col < cols)
-                kv_block_start = (
-                    valid_col.select(col, fx.Int64(0)) * KV_TILE
-                    + (step % PARTS) * BLOCK_N
-                )
-            else:
-                kv_block_start = step * BLOCK_N
-
+        def advance(state, kv_block_start, pooled):
             m_running, l_running = state[0], state[1]
             o_accs = [state[2 + i] for i in range_constexpr(D_CHUNKS)]
-            stage(fetch(k_ptr, kv_block_start), 0, VEC_WIDTH, 1)
+            if const_expr(pooled):
+                pieces = fetch(global_ptr(MeanK, elem_dtype), kv_block_start, True)
+            else:
+                pieces = fetch(k_ptr, kv_block_start)
+            stage(pieces, 0, VEC_WIDTH, 1)
             gpu.barrier()
-            if const_expr(SPARSE):
+            if const_expr(pooled):
+                v_pieces = fetch(global_ptr(MeanV, elem_dtype), kv_block_start, True)
+            elif const_expr(SPARSE):
                 v_pieces = fetch_v(kv_block_start)
             else:
                 v_pieces = [
@@ -292,7 +296,29 @@ def build_mha_v4(
             if const_expr(PRE_SCALE):
                 for r in range_constexpr(NUM_S_VALS):
                     s_raw[r] = s_raw[r] * fx.Float32(scale)
-            if const_expr(MASK_LAST_ONLY):
+            if const_expr(pooled):
+                # Bits set in sol_prepare mark the columns already evaluated exactly.
+                pitch = ((cols + KV_TILE - 1) // KV_TILE) * (KV_TILE // 32)
+                base = fx.Int64(row_id) * pitch + kv_block_start // 32
+                full_bias = fx.Float32(math.log(KV_TILE))
+                if const_expr(TAIL_MASK):
+                    last_size = fx.Int64(n) - (cols - 1) * KV_TILE
+                    # rocdl.log is base 2, but pre-scaled scores use natural logs.
+                    last_bias = fx.Float32(
+                        fx.rocdl.log(T.f32, fx.Float32(last_size).ir_value())
+                    ) * fx.Float32(LN2)
+                else:
+                    last_bias = full_bias
+                for group in range_constexpr(BLOCK_N // 32):
+                    word = lut_read(Bitmap, base + group)
+                    for j in range_constexpr(16):
+                        bit = fx.Int64(klane) * 8 + (j // 8) * 16 + j % 8
+                        col = kv_block_start + group * 32 + bit
+                        skip = (((word >> bit) & 1) != fx.Int64(0)) | (col >= cols)
+                        bias = (col == cols - 1).select(last_bias, full_bias)
+                        r = group * 16 + j
+                        s_raw[r] = skip.select(c_neg_inf, s_raw[r] + bias)
+            elif const_expr(MASK_LAST_ONLY):
                 if fx.Int64(kv_block_start) + fx.Int64(BLOCK_N) > fx.Int64(n):
                     s_raw = mask_scores(
                         s_raw,
@@ -392,10 +418,33 @@ def build_mha_v4(
                 if const_expr(not BUFFER_V):
                     following = (following < fx.Int64(n)).select(following, fx.Int64(0))
                 updates += fetch_v(following)
-            result = yield updates
+            return updates
+
+        init_args = [c_neg_inf, c_zero_f] + [c_zero_v8f32 for _ in range(D_CHUNKS)]
+        if const_expr(not SPARSE):
+            init_args += fetch_v(fx.Int64(0))
+        for step, state in range(fx.Int64(0), steps, fx.Int64(1), init=init_args):
+            if const_expr(SPARSE):
+                col = lut_read(Indices, first + step // PARTS)
+                valid_col = (col >= fx.Int64(0)) & (col < cols)
+                kv_block_start = (
+                    valid_col.select(col, fx.Int64(0)) * KV_TILE
+                    + (step % PARTS) * BLOCK_N
+                )
+            else:
+                kv_block_start = step * BLOCK_N
+
+            result = yield advance(state, kv_block_start, False)
+
+        if const_expr(SOL):
+            # The second pass continues the exact pass's online softmax.
+            end = (valid & (count == cols)).select(fx.Int64(0), cols)
+            for start, state in range(fx.Int64(0), end, fx.Int64(BLOCK_N), init=result):
+                corrected = yield advance(state, fx.Int64(start), True)
+            result = corrected
 
         denom = result[1]
-        if const_expr(SPARSE):
+        if const_expr(SPARSE and not SOL):
             denom = (steps == fx.Int64(0)).select(c_one_f, denom)
         inv = Vec.from_elements([c_one_f / denom], fx.Float32).broadcast_to(8)
         if q_in_bounds:
@@ -406,7 +455,7 @@ def build_mha_v4(
         if const_expr(RETURN_LSE):
             log_sum = fx.Float32(fx.rocdl.log(T.f32, fx.Float32(denom).ir_value()))
             lse = (result[0] * c_sm_scale_log2e + log_sum) * fx.Float32(LN2)
-            if const_expr(SPARSE):
+            if const_expr(SPARSE and not SOL):
                 lse = (steps == fx.Int64(0)).select(c_neg_inf, lse)
             if q_in_bounds & (klane == fx.Uint64(0)):
                 offset = (batch * NUM_HEADS + head) * m64 + q_row
@@ -424,6 +473,9 @@ def build_mha_v4(
         Indices: fx.Pointer,
         Starts: fx.Pointer,
         Counts: fx.Pointer,
+        MeanK: fx.Pointer,
+        MeanV: fx.Pointer,
+        Bitmap: fx.Pointer,
         capacity: fx.Int32,
         batch_size: fx.Int32,
         m: fx.Int32,
@@ -450,6 +502,9 @@ def build_mha_v4(
             Indices,
             Starts,
             Counts,
+            MeanK,
+            MeanV,
+            Bitmap,
             capacity,
             m,
             n,
