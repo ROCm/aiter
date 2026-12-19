@@ -35,10 +35,9 @@ def is_hip():
 _PARTITION_SIZE = 512 if not is_hip() else 1024
 _PARTITION_SIZE_ROCM = 256
 _DEVICE_PROPERTIES = torch.cuda.get_device_properties("cuda")
-_ON_NAVI = (
-    hasattr(_DEVICE_PROPERTIES, "gcnArchName")
-    and "gfx1" in torch.cuda.get_device_properties("cuda").gcnArchName
-)
+_GCN_ARCH_NAME = getattr(_DEVICE_PROPERTIES, "gcnArchName", "")
+_ON_NAVI = "gfx1" in _GCN_ARCH_NAME
+_ON_GFX908 = "gfx908" in _GCN_ARCH_NAME
 
 
 # page attention ops
@@ -161,9 +160,13 @@ def _use_rocm_custom_paged_attention(
     gqa_ratio: int,
     max_seq_len: int,
 ) -> bool:
-    # rocm custom page attention not support on navi (gfx1*)
+    # rocm custom page attention only supports gfx90a/gfx942/gfx950
+    # (navi gfx1* and gfx908 compile UNREACHABLE_CODE stubs in pa.cuh)
     return (
-        not _ON_NAVI and (gqa_ratio >= 1 and gqa_ratio <= 32) and max_seq_len <= 65536
+        not _ON_NAVI
+        and not _ON_GFX908
+        and (gqa_ratio >= 1 and gqa_ratio <= 32)
+        and max_seq_len <= 65536
     )
 
 
