@@ -18,6 +18,7 @@ from aiter.jit.core import is_experimental_enabled
 from aiter.jit.utils.asm_guard import require_gfx1250_asm
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
 from aiter.ops.asm.asm_utils import get_gfx_from_device
+from aiter.ops.asm.mla_decode_ps16 import try_mla_decode_ps16
 from aiter.ops.asm.mla_decode_v4 import (
     is_mla_v4_fused_eligible,
     mla_decode_v4_asm,
@@ -1808,6 +1809,7 @@ def _mla_decode_fwd_native(
         )
 
         use_hk = head_plan.backend == _MlaBackendId.HK
+        ps16 = 0
 
         use_opus = head_plan.backend == _MlaBackendId.OPUS
 
@@ -1918,7 +1920,31 @@ def _mla_decode_fwd_native(
                 attn_lse,
                 o,
             )
-        else:
+        elif io_transformed or not (
+            ps16 := try_mla_decode_ps16(
+                q,
+                kv_buffer,
+                kv_indices,
+                work_indptr,
+                work_info_set,
+                max_seqlen_q,
+                page_size,
+                nhead_kv,
+                sm_scale,
+                logits,
+                attn_lse,
+                o,
+                final_lse,
+                kv_scale,
+                g_kv_indptr,
+                cp_world_size,
+                *(
+                    (reduce_indptr, reduce_partial_map, num_kv_splits)
+                    if has_partials and not _flydsl_mla_reduce_enabled()
+                    else ()
+                ),
+            )
+        ):
             require_gfx1250_asm("mla_decode_stage1_asm_fwd")
             aiter.mla_decode_stage1_asm_fwd(
                 q,
@@ -1949,7 +1975,7 @@ def _mla_decode_fwd_native(
                 causal,
             )
 
-        if has_partials:
+        if has_partials and ps16 != 2:
             _mla_decode_reduce_v1_dispatch(
                 logits,
                 attn_lse,
