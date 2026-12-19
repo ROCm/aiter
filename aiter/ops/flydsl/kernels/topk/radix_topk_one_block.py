@@ -107,7 +107,14 @@ _SAMPLED_HOT_BUCKETS = 8
 # the CU; two 512-thread blocks share a CU, the cache out of each one's half,
 # so one block's barriers and LDS waits overlap the other's work.
 _ROW_CACHE_ELEMENTS = {1024: 40 << 10, 512: 16 << 10}
-_LONG_ROW_512_THREAD_MAX_K = 512
+# For 512-thread blocks with k > _ROW_CACHE_512_FULL_MAX_K, shrink the row
+# cache from 16K to 9K elements (36 KiB). That keeps two blocks resident per
+# gfx1250 CU (158 KiB/WG <= 160 KiB) with zero register spills while growing
+# the LDS candidate buffer beside the cache from 6899 to 10483 (stable) /
+# 11506 (unstable) so k = 1024..2048 sampled bounds do not overrun at 64K-128K.
+_ROW_CACHE_512_FULL_MAX_K = 512
+_ROW_CACHE_512_LARGE_K_ELEMENTS = 9 << 10
+_LONG_ROW_512_THREAD_MAX_K = 2048
 
 _FIRST_ABOVE = 0
 _FIRST_THRESHOLD = 1
@@ -202,11 +209,11 @@ def _sample_geometry(tid, row_len, block_threads):
 
 
 def _long_row_block_threads(k, stable, arch, num_rows):
-    # Where the row cache serves 512-thread blocks, two of them share a CU and
-    # overlap each other's barriers and LDS waits. Past _LONG_ROW_512_THREAD_MAX_K
-    # a sampled bound's candidates overrun the buffer such a block leaves beside
-    # its cache, and long rows fall back. With no more rows than CUs, a row has
-    # a CU to itself, and 1024 threads take all of its waves.
+    # Where the row cache serves 512-thread blocks (gfx1250), two of them share
+    # a CU and overlap each other's barriers and LDS waits. Past
+    # _LONG_ROW_512_THREAD_MAX_K, stable sorting is disabled and a sampled
+    # bound's candidates overrun the 512-thread LDS buffer. With no more rows
+    # than CUs, a row has a CU to itself, and 1024 threads take all of its waves.
     if (
         k <= _LONG_ROW_512_THREAD_MAX_K
         and _row_cache_enabled(k, 512, stable, False, arch)
@@ -325,7 +332,11 @@ def build_radix_topk_one_block_body(
         and sampled_bound
         and _row_cache_enabled(k, block_threads, stable, short_rows, arch)
     )
-    row_cache_elements = _ROW_CACHE_ELEMENTS.get(block_threads, 0)
+    row_cache_elements = (
+        _ROW_CACHE_512_LARGE_K_ELEMENTS
+        if block_threads == 512 and k > _ROW_CACHE_512_FULL_MAX_K
+        else _ROW_CACHE_ELEMENTS.get(block_threads, 0)
+    )
     row_cache_slice = row_cache_elements // num_waves
     lds_budget_bytes = (
         _HALF_BLOCK_LDS_BUDGET_BYTES[arch]
@@ -1088,13 +1099,81 @@ def build_radix_topk_one_block_body(
             staged_local_indices,
             row_indices,
             row_values,
+            has_ties=None,
         ):
-            """Stable emit of a row that selects every candidate at or above
-            prefix_threshold. The cleared histogram holds a bitmap of their
-            columns, set straight from the candidates and left cleared."""
+            """Stable emit of a row from compacted candidates. The cleared
+            histogram holds a bitmap of their columns, set straight from the
+            candidates and left cleared. When ties split the kth key, only the
+            lowest num_needed tied columns are kept before adding keys above."""
+            has_ties = zero if has_ties is None else has_ties
             if row_len <= fx.Int32(later_buckets * 32):
                 # A candidate's two reads leave ahead of its compare.
                 collect_stride = fx.Int32(_BITMAP_WORDS_PER_THREAD * block_threads)
+                num_words = (row_len + fx.Int32(31)) >> fx.Int32(5)
+                if has_ties != zero:
+                    for first in range(zero, candidate_count, collect_stride):
+                        candidates = []
+                        for item in range_constexpr(_BITMAP_WORDS_PER_THREAD):
+                            pos = first + tid + fx.Int32(item * block_threads)
+                            valid = pos < candidate_count
+                            pos = valid.select(pos, zero)
+                            candidates.append(
+                                (
+                                    valid,
+                                    candidate_ordered_keys[pos],
+                                    candidate_local_indices[pos],
+                                )
+                            )
+                        for valid, key, col in candidates:
+                            _, equal = classify_prefix(
+                                key, long_shifts, prefix_threshold, 3
+                            )
+                            if valid & equal:
+                                atomic_or_i32(
+                                    bitmap,
+                                    one << (col & fx.Int32(31)),
+                                    col >> fx.Int32(5),
+                                    "workgroup",
+                                )
+                    gpu.barrier()
+                    equal_base = zero
+                    for tile in range(zero, num_words, collect_stride):
+                        if tile > zero:
+                            gpu.barrier()
+                        words = []
+                        packed_count = zero
+                        for item in range_constexpr(_BITMAP_WORDS_PER_THREAD):
+                            word_idx = tile + tid + fx.Int32(item * block_threads)
+                            word = zero
+                            if word_idx < num_words:
+                                word = bitmap[word_idx]
+                            words.append((word_idx, word))
+                            packed_count = packed_count + (
+                                fx.ctpop(word) << fx.Int32(item * 16)
+                            )
+                        packed_prefix, packed_total = block_exclusive_sum(packed_count)
+                        slice_base = equal_base
+                        for item, (word_idx, word) in enumerate(words):
+                            word_base = slice_base + (
+                                (packed_prefix >> fx.Int32(item * 16))
+                                & fx.Int32(0xFFFF)
+                            )
+                            slice_base = slice_base + (
+                                (packed_total >> fx.Int32(item * 16)) & fx.Int32(0xFFFF)
+                            )
+                            if (word_idx < num_words) & (word != zero):
+                                word_cnt = fx.ctpop(word)
+                                if word_base >= num_needed:
+                                    bitmap[word_idx] = zero
+                                elif word_base + word_cnt > num_needed:
+                                    rem = num_needed - word_base
+                                    w = word
+                                    while rem > zero:
+                                        w = w & (w - one)
+                                        rem = rem - one
+                                    bitmap[word_idx] = word ^ w
+                        equal_base = slice_base
+                    gpu.barrier()
                 for first in range(zero, candidate_count, collect_stride):
                     candidates = []
                     for item in range_constexpr(_BITMAP_WORDS_PER_THREAD):
@@ -1112,7 +1191,8 @@ def build_radix_topk_one_block_body(
                         above, equal = classify_prefix(
                             key, long_shifts, prefix_threshold, 3
                         )
-                        if valid & (above | equal):
+                        take = above | (equal & (has_ties == zero))
+                        if valid & take:
                             atomic_or_i32(
                                 bitmap,
                                 one << (col & fx.Int32(31)),
@@ -1120,8 +1200,6 @@ def build_radix_topk_one_block_body(
                                 "workgroup",
                             )
                 gpu.barrier()
-
-                num_words = (row_len + fx.Int32(31)) >> fx.Int32(5)
                 output_base = zero
                 for tile in range(zero, num_words, collect_stride):
                     if tile > zero:
@@ -1889,9 +1967,12 @@ def build_radix_topk_one_block_body(
                 remaining_k, prefix_threshold = refine(2, remaining_k, prefix_threshold)
 
             if const_expr(stable):
-                # Ties split by the kth key need the lowest indices: an ordered
-                # read of the row finds them.
-                if metadata[_SELECTED_BUCKET_COUNT] == remaining_k:
+                # Ties split by the kth key need the lowest indices: trim the
+                # tied bitmap in LDS when the row fits in it, else scan in order.
+                has_ties = (metadata[_SELECTED_BUCKET_COUNT] != remaining_k).select(
+                    one, zero
+                )
+                if (has_ties == zero) | (row_len <= fx.Int32(later_buckets * 32)):
                     store_selected_candidates(
                         prefix_threshold,
                         remaining_k,
@@ -1902,6 +1983,7 @@ def build_radix_topk_one_block_body(
                         staged_local_indices,
                         row_indices,
                         row_values,
+                        has_ties=has_ties,
                     )
                 else:
                     scatter_stable_ordered_keys(
