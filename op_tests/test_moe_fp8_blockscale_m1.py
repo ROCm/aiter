@@ -153,3 +153,38 @@ def test_fast_run_to_run_and_accuracy(weights, monkeypatch):
             b = _run(weights, x, ids, w, False, monkeypatch)
             base_err = max(base_err, (b[0].double() - truth).abs().max().item())
     assert err <= base_err, (err, base_err)
+
+
+@pytest.mark.parametrize("fast", [False, True])
+def test_two_streams(weights, fast, monkeypatch):
+    """Two streams running at once give the bits of the serial runs."""
+    monkeypatch.setattr(fmoe_m1_mod, "_FAST", fast)
+    ins = [_inputs(41), _inputs(42)]
+    st = [torch.cuda.Stream(), torch.cuda.Stream()]
+    ref = []
+    for i, s in zip(ins, st):
+        with torch.cuda.stream(s):
+            ref.append(_run(weights, *i, True, monkeypatch).clone())
+        s.synchronize()
+    outs = [None, None]
+    for _ in range(3):
+        for k in (0, 1):
+            with torch.cuda.stream(st[k]):
+                outs[k] = _run(weights, *ins[k], True, monkeypatch)
+        torch.cuda.synchronize()
+        for k in (0, 1):
+            assert torch.equal(outs[k].view(torch.int16), ref[k].view(torch.int16)), k
+    graphs = [torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()]
+    for k in (0, 1):
+        with torch.cuda.stream(st[k]):
+            _run(weights, *ins[k], True, monkeypatch)
+            with torch.cuda.graph(graphs[k], stream=st[k]):
+                outs[k] = _run(weights, *ins[k], True, monkeypatch)
+    torch.cuda.synchronize()
+    for _ in range(5):
+        for k in (0, 1):
+            with torch.cuda.stream(st[k]):
+                graphs[k].replay()
+        torch.cuda.synchronize()
+        for k in (0, 1):
+            assert torch.equal(outs[k].view(torch.int16), ref[k].view(torch.int16)), k

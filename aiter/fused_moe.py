@@ -910,7 +910,9 @@ _FP8_BS_M1_WORKSPACE: dict = {}
 
 
 def _fp8_blockscale_m1_workspace(device: torch.device):
-    ws = _FP8_BS_M1_WORKSPACE.get(device)
+    # One set per stream: two streams running this path at once must not share it.
+    key = (device, torch.cuda.current_stream(device).cuda_stream)
+    ws = _FP8_BS_M1_WORKSPACE.get(key)
     if ws is None:
         ws = (
             torch.empty(
@@ -923,7 +925,7 @@ def _fp8_blockscale_m1_workspace(device: torch.device):
             ),
             torch.zeros(_FP8_BS_M1_TOPK * 16, dtype=dtypes.i32, device=device),
         )
-        _FP8_BS_M1_WORKSPACE[device] = ws
+        _FP8_BS_M1_WORKSPACE[key] = ws
     return ws
 
 
