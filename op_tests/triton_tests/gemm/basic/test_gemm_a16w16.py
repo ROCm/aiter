@@ -201,6 +201,18 @@ def test_gemm_a16_w16_atomic(M: int, N: int, K: int, output):
     torch.testing.assert_close(triton_out, torch_out, atol=1e-1, rtol=1e-1)
 
 
+# On gfx950 the original split was shorter than one K block at M=1 and
+# longer than one block at M=32. Both shapes counted part of K twice.
+@pytest.mark.parametrize("M", [1, 32])
+def test_gemm_a16_w16_atomic_uneven_split(M: int):
+    x, w, _, _, _ = generate_gemm_a16w16_inputs(
+        M, 256, 6144, torch.bfloat16, output=False
+    )
+    expected = F.linear(x.float(), w.float())
+    actual = gemm_a16w16_atomic(x, w, dtype=torch.float32)
+    torch.testing.assert_close(actual, expected, atol=1e-1, rtol=1e-1)
+
+
 @pytest.mark.parametrize("M, N, K", get_shapes(max_size=8192 * 8192 * 8192))
 @pytest.mark.parametrize("layout", ["TT", "NN", "NT"])
 def test_gemm_a16_w16_atomic_layout(M: int, N: int, K: int, layout):
