@@ -17,7 +17,8 @@ Buckets are 1, 2, 4, ... clipped to the arch's LDS limit (16256 on gfx942,
 40832 on gfx950, 81792 on gfx1250), and a bucket's largest batch reaches every
 block size its smaller ones do. The block size follows the capacity up to 1024
 threads, and the capacity stops at the batch times the CU count (the partition
-cap's bound), so each arch replays with the most CUs any of its devices has.
+cap's bound), so each arch replays with the most CUs any of its devices has;
+a warm-up at first use replays with its own device's (``--cu-num``).
 
 Usage:
     python -m aiter.aot.flydsl.pa_decode_plan
@@ -40,12 +41,13 @@ AOT_ARCHS = {"gfx942": 304, "gfx950": 256, "gfx1250": 256}
 _BLOCK_STEPS = (64, 128, 256, 512, 1024)
 
 
-def jobs_for_arch(arch: str) -> list[dict]:
-    """A job per bucket, block-size step and window mode of ``arch``."""
+def jobs_for_arch(arch: str, cu_num: int | None = None) -> list[dict]:
+    """A job per bucket, block-size step and window mode of ``arch``, for a
+    device with ``cu_num`` CUs (the most of any of the arch's by default)."""
     from aiter.jit.utils.chip_info import get_lds_capacity_bytes
     from aiter.ops.flydsl.kernels.pa_decode_plan import _lds_max_batch
 
-    cu_num = AOT_ARCHS[arch]
+    cu_num = cu_num or AOT_ARCHS[arch]
     max_batch = _lds_max_batch(get_lds_capacity_bytes(arch))
     batches = [1 << bit for bit in range((max_batch - 1).bit_length())]
     batches.append(max_batch)
@@ -70,9 +72,9 @@ def jobs_for_arch(arch: str) -> list[dict]:
     return jobs
 
 
-def default_jobs() -> list[dict]:
+def default_jobs(cu_num: int | None = None) -> list[dict]:
     """Every job of each arch; ``replay.run`` drops archs ``GPU_ARCHS`` omits."""
-    return [job for arch in AOT_ARCHS for job in jobs_for_arch(arch)]
+    return [job for arch in AOT_ARCHS for job in jobs_for_arch(arch, cu_num)]
 
 
 def replay(job: dict) -> None:
@@ -96,8 +98,10 @@ def describe(job: dict) -> str:
     return f"{job['kernel_name']} cu_num={job['cu_num']}"
 
 
-def collect_jobs(_csv_paths: list[str], _args: argparse.Namespace | None) -> list:
-    return default_jobs()
+def collect_jobs(_csv_paths: list[str], args: argparse.Namespace | None) -> list:
+    # The capacities follow the CU count: the largest device of each arch,
+    # unless ``--cu-num`` names another.
+    return default_jobs(getattr(args, "cu_num", None))
 
 
 def main() -> None:

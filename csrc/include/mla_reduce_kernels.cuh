@@ -19,6 +19,7 @@
 #include "aiter_hip_common.h"
 #include "custom_all_reduce.cuh"
 #include "mla.h"
+#include "mla_block_sync_lds.cuh"
 #include "mla_reduce_cases.h"
 #include "opus/opus.hpp"
 #include <cstdio>
@@ -579,6 +580,9 @@ __device__ void mla_reduce_v1_impl_massive(const MlaReduceKernelV1Params& params
                                       p_lds_lse_scale,
                                       partial_output_seq_byte_offset,
                                       g_final_output);
+
+        // Warp 0 rewrites p_lds_lse_scale for the next row; wait until every warp has read it.
+        __syncthreads();
     }
 }
 
@@ -1052,16 +1056,6 @@ static constexpr int32_t mla_reduce_wide_lds_bytes()
            2 * int32_t(sizeof(int32_t));
 }
 
-// Orders LDS only, so global loads issued before it stay in flight.
-__device__ __forceinline__ void mla_reduce_lds_barrier()
-{
-#if defined(__GFX9__)
-    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-#else
-    __syncthreads();
-#endif
-}
-
 template <typename Traits, typename lse_t, typename out_t>
 __launch_bounds__(Traits::kNumThreads) __global__
     void kn_mla_reduce_v1_wide(const MlaReduceKernelV1Params params)
@@ -1241,7 +1235,7 @@ __launch_bounds__(Traits::kNumThreads) __global__
                 {
                     lds_max[warp] = local_max;
                 }
-                mla_reduce_lds_barrier();
+                mla_block_sync_lds();
                 for(int32_t q = 0; q < num_parts; ++q)
                 {
                     max_lse = opus::max(max_lse, lds_max[sub * num_parts + q]);
@@ -1263,7 +1257,7 @@ __launch_bounds__(Traits::kNumThreads) __global__
                 {
                     lds_sum[warp] = local_sum;
                 }
-                mla_reduce_lds_barrier();
+                mla_block_sync_lds();
                 sum_lse = 0.f;
                 for(int32_t q = 0; q < num_parts; ++q)
                 {
@@ -1323,7 +1317,7 @@ __launch_bounds__(Traits::kNumThreads) __global__
             {
                 opus::static_for<kVec>(
                     [&](auto i) { my_acc[lane * kVec + i.value] = acc[i.value]; });
-                mla_reduce_lds_barrier();
+                mla_block_sync_lds();
                 if(store)
                 {
                     out_t* p_out = reinterpret_cast<out_t*>(params.p_final_output) + out_elem;
@@ -1355,7 +1349,7 @@ __launch_bounds__(Traits::kNumThreads) __global__
             // Published before this pass's first barrier; read before the last one,
             // after which the next group resets this slot.
             const int32_t extra = __builtin_amdgcn_readfirstlane(lds_extra[parity]);
-            mla_reduce_lds_barrier();
+            mla_block_sync_lds();
             if(pass >= extra)
             {
                 break;
