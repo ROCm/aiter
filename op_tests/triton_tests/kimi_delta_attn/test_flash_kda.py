@@ -16,6 +16,7 @@ error rather than allclose.
 import contextlib
 import importlib
 import inspect
+import itertools
 import math
 
 import pytest
@@ -293,6 +294,40 @@ def test_varlen_initial_state(state_v_first):
     o_fkda, ht_fkda = run_flash(*args, **kw)
     assert rel_err(o_fkda, o_ref) < 2e-2
     assert rel_err(ht_fkda, ht_ref) < 2e-2
+
+
+@pytest.mark.parametrize("flash_kda", [False, True], ids=["default", "flash_kda"])
+@pytest.mark.parametrize("lens", [[5, 0, 3, 0, 4], [0, 100, 0, 257, 33]])
+def test_varlen_with_empty_sequences_matches_fp32_gold(monkeypatch, flash_kda, lens):
+    """The test calls the public wrapper without ``cu_seqlens_cpu``. Both
+    pipelines then number the chunks with ``prepare_chunk_indices``.
+
+    The chunks after an empty sequence must keep their own sequence id. Each
+    sequence's output and final state must match the fp32 recurrence. An empty
+    sequence must return its initial state unchanged.
+    """
+    monkeypatch.setattr(_chunk_fwd, "AITER_FDA_ENABLE", flash_kda)
+    H = 4
+    args = make_inputs(1, sum(lens), H)
+    h0 = (
+        torch.randn(len(lens), H, K_DIM, K_DIM, device=device, dtype=torch.float32)
+        * 0.1
+    )
+    bounds = [0, *itertools.accumulate(lens)]
+    kw = {
+        "cu_seqlens": torch.tensor(bounds, device=device, dtype=torch.long),
+        "initial_state": h0,
+        "output_final_state": True,
+    }
+    o, ht = chunk_kimi_delta_attn(**_kimi_kwargs(*args, **kw))
+    # _kimi_kwargs passes the V-first state layout.
+    o_gold, ht_gold = fp32_gold(*args, state_v_first=True, **kw)
+    for i, (bos, eos) in enumerate(itertools.pairwise(bounds)):
+        if bos == eos:
+            torch.testing.assert_close(ht[i], h0[i], rtol=0, atol=0)
+            continue
+        assert rel_err(o[:, bos:eos], o_gold[:, bos:eos]) < 2e-2, f"output {i}"
+        assert rel_err(ht[i], ht_gold[i]) < 2e-2, f"final state {i}"
 
 
 @pytest.mark.parametrize("flash", [True, False], ids=["flash_kda", "default"])
