@@ -47,6 +47,7 @@ def build_mha_v4(
     ordered,
     jensen,
     thd,
+    causal,
 ):
     """Specialize the WMMA loop for the compute tile and logical LUT geometry."""
     BLOCK_M, BLOCK_N = block_m, block_n
@@ -61,8 +62,9 @@ def build_mha_v4(
     ORDERED = ordered
     HAS_LENGTHS = has_lengths
     THD = thd
+    CAUSAL = causal
     TAIL_MASK = tail or HAS_LENGTHS or THD
-    MASK_LAST_ONLY = TAIL_MASK and BLOCK_M != 128
+    MASK_BOUNDARY = CAUSAL or (TAIL_MASK and BLOCK_M != 128)
     BLOCK_SIZE = BLOCK_M // 16 * 32
     D_CHUNKS = head_dim // 16
     BUFFER_V = buffer_v
@@ -166,6 +168,10 @@ def build_mha_v4(
             kv_start = q_start
             n64 = fx.Uint64(active.select(end - begin, fx.Int64(0)))
             q_in_bounds = q_row < n64
+            if const_expr(CAUSAL):
+                # Clip the key walk and V prefetch to the end of this query tile.
+                limit = (tile + 1) * BLOCK_M
+                n64 = (n64 < limit).select(n64, limit)
             lse_start = head * m64 + q_start
         else:
             q_start = batch * m64
@@ -379,8 +385,9 @@ def build_mha_v4(
                         bias = (col == cols - 1).select(last_bias, full_bias)
                         r = group * 16 + j
                         s_raw[r] = skip.select(c_neg_inf, s_raw[r] + bias)
-            elif const_expr(MASK_LAST_ONLY):
-                if fx.Int64(kv_block_start) + fx.Int64(BLOCK_N) > fx.Int64(n64):
+            elif const_expr(MASK_BOUNDARY):
+                boundary = tile * BLOCK_M if const_expr(CAUSAL) else n64
+                if fx.Int64(kv_block_start) + fx.Int64(BLOCK_N) > fx.Int64(boundary):
                     s_raw = mask_scores(
                         s_raw,
                         kv_block_start,
@@ -389,7 +396,7 @@ def build_mha_v4(
                         n64,
                         c_neg_inf,
                         num_s_accs=NUM_S_ACCS,
-                        causal=False,
+                        causal=CAUSAL,
                     )
             elif const_expr(TAIL_MASK):
                 s_raw = mask_scores(

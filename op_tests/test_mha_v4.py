@@ -308,7 +308,8 @@ def test_mha_v4_gfx1201_seqlens_k(head_dim):
 
 
 @skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 MHA v4")
-def test_mha_v4_gfx1201_thd():
+@parametrize("causal", [False, True])
+def test_mha_v4_gfx1201_thd(causal):
     torch.manual_seed(89)
     q, k, v = (x[0] for x in _gfx1201_inputs(1, 321, 321, 6, 2, 256))
 
@@ -318,6 +319,7 @@ def test_mha_v4_gfx1201_thd():
             k,
             v,
             *_GFX1201_FORMATS,
+            causal=causal,
             cu_seqlens=offsets,
             max_seqlen=257,
             return_lse=True,
@@ -332,7 +334,14 @@ def test_mha_v4_gfx1201_thd():
         dst = torch.empty_like(q)
         assert (
             mha_v4(
-                q, k, v, *_GFX1201_FORMATS, cu_seqlens=offsets, max_seqlen=257, out=dst
+                q,
+                k,
+                v,
+                *_GFX1201_FORMATS,
+                causal=causal,
+                cu_seqlens=offsets,
+                max_seqlen=257,
+                out=dst,
             )
             is dst
         )
@@ -342,6 +351,12 @@ def test_mha_v4_gfx1201_thd():
                 continue
             qd, kd, vd = [x[start:stop].transpose(0, 1).float() for x in (q, k, v)]
             scores = qd @ kd.repeat_interleave(3, 0).transpose(1, 2) / 16
+            if causal:
+                torch.testing.assert_close(
+                    out[start], v[start].repeat_interleave(3, 0), atol=0, rtol=0
+                )
+                future = torch.ones_like(scores, dtype=torch.bool).triu(1)
+                scores.masked_fill_(future, -torch.inf)
             ref = scores.softmax(-1) @ vd.repeat_interleave(3, 0)
             torch.testing.assert_close(
                 out[start:stop].float(), ref.transpose(0, 1), atol=0.01, rtol=0.01
@@ -365,8 +380,8 @@ def test_mha_v4_gfx1201_thd_rejects_invalid_inputs():
         run(offsets.long())
     with expect_raises(ValueError, match="cu_seqlens"):
         run(offsets.view(1, 2))
-    with expect_raises(NotImplementedError, match="noncausal"):
-        run(causal=True)
+    with expect_raises(NotImplementedError, match="causal_block"):
+        run(causal=True, causal_block=2)
     with expect_raises(NotImplementedError, match="kv_splits"):
         run(kv_splits=2)
     with expect_raises(ValueError, match="head dimension 256"):

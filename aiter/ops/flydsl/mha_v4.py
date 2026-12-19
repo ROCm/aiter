@@ -29,6 +29,7 @@ def _get_kernel(
     ordered,
     jensen,
     thd,
+    causal,
 ):
     # Keep compiled handles local to the device that compiled them.
     return build_mha_v4(
@@ -47,6 +48,7 @@ def _get_kernel(
         ordered,
         jensen,
         thd,
+        causal,
     )
 
 
@@ -86,6 +88,7 @@ def _launch_mha_v4_bf16(
     seqlens_k=None,
     cu_seqlens=None,
     max_seqlen=None,
+    causal=False,
     lut=None,
     q_tile=0,
     kv_tile=64,
@@ -97,6 +100,8 @@ def _launch_mha_v4_bf16(
     batch, m, hq, d = q.shape
     n, hk = k.shape[1:3]
     thd = cu_seqlens is not None
+    if causal and not thd:
+        raise ValueError("gfx1201 causal MHA v4 requires THD inputs")
     if not q.is_cuda or any(t.device != q.device for t in (k, v, out)):
         raise ValueError("MHA v4 requires tensors on the same GPU")
     if any(t.dtype != torch.bfloat16 or not t.is_contiguous() for t in (q, k, v, out)):
@@ -161,6 +166,7 @@ def _launch_mha_v4_bf16(
             order is not None,
             mean_k_var is not None,
             thd,
+            causal,
         )
         # A zero-capacity LUT has no columns and never dereferences indices.
         dummy = dst
