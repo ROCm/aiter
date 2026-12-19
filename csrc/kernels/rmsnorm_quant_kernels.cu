@@ -750,10 +750,20 @@ __global__ void add_rmsnorm_quant_kernel(
 
         const HipDeviceGuard device_guard(input.device_id);
         const hipStream_t stream = aiter::getCurrentHIPStream();
-        const int cu_num = get_num_cu_func();
 
         if(out.dtype() == AITER_DTYPE_bf16)
         {
+            // More data per thread reduces the waves and LDS reduction traffic per row.
+            // gfx1250 row sweep at n = 4096 (CUDA Graph, 256 x 16 -> 128 x 32): 512 rows
+            // +5%, 1024 -2%, 2048 -29%, 3072 -12%, 4096 -15%, 16384 -16%. Start at 2048.
+            // get_gpu_arch() queries the driver on every call, so cache it.
+            static const bool is_gfx1250 = get_gpu_arch() == "gfx1250";
+            if(is_gfx1250 && n == 4096 && m >= 2048 && input.dtype() == AITER_DTYPE_bf16 &&
+               !gemma_norm)
+            {
+                ADD_RMSNORM_QUANT_KERNEL_IMPL(opus::bf16_t, 128, 32, false, false);
+                return;
+            }
             RMSNORM_KERNEL_DISPATCH(opus::bf16_t, false, false);
         }
         else if(out.dtype() == AITER_DTYPE_fp16)
