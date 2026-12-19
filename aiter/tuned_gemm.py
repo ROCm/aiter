@@ -143,18 +143,16 @@ def _validate_a16w16_tuned_config(
                 flydsl_config["policy"] not in ("ft", "sk", "rg", "rk")
                 or (
                     flydsl_config["policy"] == "ft"
-                    and (
-                        flydsl_config["split_k"] != 1
-                        or flydsl_config["k_waves"] != 1
-                    )
+                    and (flydsl_config["split_k"] != 1 or flydsl_config["k_waves"] != 1)
                 )
                 or gfx != "gfx950"
                 or str(dtype) != str(dtypes.bf16)
             )
         ):
             logger.warning(
-                f"FlyDSL kernel '{config['kernelName']}' from tuned config is not "
-                "recognized by the current catalog; falling back to next candidate."
+                "FlyDSL kernel '%s' from tuned config is not recognized by the "
+                "current catalog; falling back to next candidate.",
+                config["kernelName"],
             )
             return None
         if not _get_flydsl_gemm_kernels().flydsl_hgemm_policy_runs_on(
@@ -162,8 +160,10 @@ def _validate_a16w16_tuned_config(
         ):
             # e.g. a gfx1250-strict runtime borrowing a gfx1250 TDM row.
             logger.warning(
-                f"FlyDSL kernel '{config['kernelName']}' from tuned config does not "
-                f"run on {runtime_gfx}; falling back to next candidate."
+                "FlyDSL kernel '%s' from tuned config does not run on %s; "
+                "falling back to next candidate.",
+                config["kernelName"],
+                runtime_gfx,
             )
             return None
     elif (
@@ -174,9 +174,10 @@ def _validate_a16w16_tuned_config(
         # built for (GPU_ARCHS): without the running one, launching this
         # row raises, so treat it as missing and let the default decide.
         logger.warning(
-            f"asm kernel '{config['kernelName']}' from tuned config has no "
-            f"bf16gemm kernel table for {runtime_gfx} in this build; "
-            "falling back to next candidate."
+            "asm kernel '%s' from tuned config has no bf16gemm kernel table "
+            "for %s in this build; falling back to next candidate.",
+            config["kernelName"],
+            runtime_gfx,
         )
         return None
     # OPUS resolves kernel ids for the exact arch, so a borrowed gfx1250
@@ -243,11 +244,26 @@ def _validate_a16w16_tuned_config(
         config = dict(config)
         config["solidx"] = int(resolved.resolved_kid)
     if AITER_LOG_TUNED_CONFIG:
-        kernelName = (
-            config["kernelName"] if config["libtype"] != "hipblaslt" else ""
-        )
+        kernelName = config["kernelName"] if config["libtype"] != "hipblaslt" else ""
         logger.info(
-            f"shape is M:{M}, N:{N}, K:{K} {dtype=} {otype=} {bias=}, {scaleAB=}, {bpreshuffle=} found padded_M: {padded_M}, N:{N}, K:{K} is tuned on cu_num = {cu_num} in {AITER_CONFIGS.AITER_CONFIG_GEMM_BF16_FILE}, libtype is {config['libtype']}, kernel name is {kernelName}"
+            "shape is M:%s, N:%s, K:%s dtype=%r otype=%r bias=%r, scaleAB=%r, "
+            "bpreshuffle=%r found padded_M: %s, N:%s, K:%s is tuned on cu_num = %s "
+            "in %s, libtype is %s, kernel name is %s",
+            M,
+            N,
+            K,
+            dtype,
+            otype,
+            bias,
+            scaleAB,
+            bpreshuffle,
+            padded_M,
+            N,
+            K,
+            cu_num,
+            AITER_CONFIGS.AITER_CONFIG_GEMM_BF16_FILE,
+            config["libtype"],
+            kernelName,
         )
     return config
 
@@ -266,7 +282,15 @@ def _gfx1250_nearest_m_candidates(
     scaleAB: bool,
     bpreshuffle: bool,
 ) -> list[tuple[int, dict]]:
-    """Tuned opus/flydsl rows matching (gfx, cu_num, N, K, ...) ordered by nearest M."""
+    """Tuned opus/flydsl rows matching (gfx, cu_num, N, K, ...) ordered by nearest M.
+
+    Restricts borrowing to within a 2x M ratio (``k_m <= 2 * M`` and
+    ``M <= 2 * k_m``) so tiny decode shapes (e.g. ``M <= 16``) never borrow
+    wide ``k_m >= 64`` tiles and large prefill shapes (``M > 2 * k_m``) never
+    borrow ``splitK > 1`` decode rows.
+    """
+    if M <= 0:
+        return []
     dtype_s = str(dtype)
     otype_s = str(otype)
     candidates: list[tuple[int, dict]] = []
@@ -285,6 +309,7 @@ def _gfx1250_nearest_m_candidates(
             k_scale,
             k_bp,
         ) = key
+        k_m_int = int(k_m)
         if (
             k_gfx == gfx
             and k_cu == cu_num
@@ -296,8 +321,12 @@ def _gfx1250_nearest_m_candidates(
             and k_scale == scaleAB
             and k_bp == bpreshuffle
             and row.get("libtype") in ("opus", "flydsl")
+            and k_m_int > 0
+            and k_m_int <= 2 * M
+            and M <= 2 * k_m_int
+            and not (M <= 16 and k_m_int >= 64)
         ):
-            candidates.append((int(k_m), row))
+            candidates.append((k_m_int, row))
     # Closest |k_m - M| first; break exact ties toward k_m >= M (larger tile).
     candidates.sort(key=lambda item: (abs(item[0] - M), item[0] < M, item[0]))
     return candidates
