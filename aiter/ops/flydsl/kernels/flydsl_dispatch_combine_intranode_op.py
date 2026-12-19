@@ -58,9 +58,9 @@ logger = logging.getLogger(__name__)
 
 
 def mori_shmem_create_tensor(shape, dtype):
-    """A tensor on mori's symmetric heap. A module-level name, so callers that
-    stand in for the heap (the MegaMoEV2 dry run) can patch it; mori itself is
-    imported only when it is called, so the op module does not need it."""
+    """A tensor on mori's symmetric heap. mori is imported only when this is
+    called, so the op module does not need it; stand-ins for the heap (the
+    MegaMoEV2 dry run) patch ``mori.shmem``, which this looks up on every call."""
     from mori.shmem import mori_shmem_create_tensor as create
 
     return create(shape, dtype)
@@ -1238,15 +1238,20 @@ class FlyDSLDispatchCombineIntraNodeOp:
         norm_gain_ptr=0,
         norm_eps=0.0,
     ):
-        norm = {
-            "route_wts": route_wts_ptr,
-            "norm_gain": norm_gain_ptr,
-            "norm_eps": norm_eps,
-        }
         compiled = self._comb_compiled_cache.get(key)
         if compiled is not None:
             compiled(
-                *self._combine_args(inp, wts, prx, cur_tok, stream, tok_map, **norm)
+                *self._combine_args(
+                    inp,
+                    wts,
+                    prx,
+                    cur_tok,
+                    stream,
+                    tok_map,
+                    route_wts=route_wts_ptr,
+                    norm_gain=norm_gain_ptr,
+                    norm_eps=norm_eps,
+                )
             )
             return
         if key not in self._loaded:
@@ -1258,7 +1263,16 @@ class FlyDSLDispatchCombineIntraNodeOp:
         self._comb_compiled_cache[key] = _compile_and_keep(
             self._get_combine_jit(key),
             *self._combine_args(
-                inp, wts, prx, cur_tok, stream, tok_map, ptr=fx.Int64, **norm
+                inp,
+                wts,
+                prx,
+                cur_tok,
+                stream,
+                tok_map,
+                ptr=fx.Int64,
+                route_wts=route_wts_ptr,
+                norm_gain=norm_gain_ptr,
+                norm_eps=norm_eps,
             ),
         )
 
