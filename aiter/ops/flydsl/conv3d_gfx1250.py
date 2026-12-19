@@ -152,13 +152,10 @@ def prepare_operands_gfx1250(x_ndhwc, weight, padding, groups):
 
 def _pick_tile(npq, k, groups, device, ho, wo):
     """Pick (tile, block_rows) that fills the device and fits Wo."""
-    kg = k // groups
-    try:
-        from aiter.jit.utils.chip_info import get_cu_num
+    from aiter.ops.flydsl.conv_kernels import _num_cu
 
-        num_cu = int(get_cu_num()) or 256
-    except Exception:  # noqa: BLE001 -- no rocminfo (CPU-only host)
-        num_cu = 256
+    kg = k // groups
+    num_cu = _num_cu(device)
 
     for tile_m, tile_n, wm, wn, br in _TILE_LADDER:
         cols = tile_m // br
