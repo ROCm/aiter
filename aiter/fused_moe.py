@@ -269,6 +269,85 @@ _MOE_A8W4_BYPASS_QUANT = os.environ.get("AITER_MOE_A8W4_BYPASS_QUANT", "0") == "
 _fused_decode_sort_quant_disabled = False
 
 
+# gfx942 per_1x128 decode sort + quant in one launch (aiter/ops/asm/fused_decode_sort_quant_1x128.py);
+# AITER_FUSED_SORT_QUANT_1X128=0 turns it off.
+_FDSQ_1X128_ENABLED = os.environ.get("AITER_FUSED_SORT_QUANT_1X128", "1") == "1"
+_FDSQ_1X128_MAX_M = 16
+
+
+def _fused_decode_sort_quant_1x128_ok(
+    hidden_states,
+    topk_ids,
+    topk_weights,
+    *,
+    global_experts,
+    block_m,
+    quant_type,
+    q_dtype_a,
+    q_dtype_w,
+    activation,
+    is_g1u1,
+    expert_mask,
+    need_local_topk_ids,
+    run_1stage,
+    stage1_is_ck,
+    hidden_pad,
+    ksplit,
+    num_local_tokens,
+) -> bool:
+    if not _FDSQ_1X128_ENABLED or quant_type != QuantType.per_1x128:
+        return False
+    try:
+        if get_gfx_runtime() != "gfx942":
+            return False
+    except (KeyError, OSError, RuntimeError):
+        return False
+    tokens = hidden_states.shape[0] if hidden_states.ndim == 2 else 0
+    topk = topk_ids.shape[1] if topk_ids.ndim == 2 else 0
+    return (
+        hidden_states.dtype == dtypes.bf16
+        and 1 <= tokens <= _FDSQ_1X128_MAX_M
+        and hidden_states.shape[1] == 4096
+        and hidden_states.is_contiguous()
+        and topk_ids.dtype == dtypes.i32
+        and topk_ids.shape[0] == tokens
+        and 1 <= topk <= 8
+        and topk_ids.is_contiguous()
+        and topk_weights.dtype == dtypes.fp32
+        and topk_weights.is_contiguous()
+        and 1 <= global_experts <= 1024
+        and block_m in (16, 32)
+        and q_dtype_a == dtypes.fp8
+        and q_dtype_w == dtypes.fp8
+        and activation == ActivationType.Silu
+        and is_g1u1
+        and (
+            expert_mask is None
+            or (
+                expert_mask.dtype == dtypes.i32
+                and expert_mask.numel() == global_experts
+                and expert_mask.is_contiguous()
+            )
+        )
+        and not need_local_topk_ids
+        and not run_1stage
+        and stage1_is_ck
+        and hidden_pad == 0
+        and ksplit <= 1
+        and num_local_tokens is None
+    )
+
+
+def _fused_decode_sort_quant_for(quant_type, expert_mask):
+    if quant_type == QuantType.per_1x128:
+        from aiter.ops.asm.fused_decode_sort_quant_1x128 import (
+            fused_decode_sort_quant_1x128,
+        )
+
+        return functools.partial(fused_decode_sort_quant_1x128, expert_mask=expert_mask)
+    return _fused_decode_sort_quant
+
+
 def _is_fused_decode_sort_quant_enabled(
     hidden_states: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -287,6 +366,8 @@ def _is_fused_decode_sort_quant_enabled(
     stage1_is_flydsl: bool,
     hidden_pad: int,
     ksplit: int,
+    num_local_tokens: torch.Tensor | None = None,
+    stage1_is_ck: bool = False,
 ) -> bool:
     """Gate the direct-scale HIP route-sort/quant kernel to supported decode.
 
@@ -299,6 +380,26 @@ def _is_fused_decode_sort_quant_enabled(
     """
     if _fused_decode_sort_quant_disabled:
         return False
+    if _fused_decode_sort_quant_1x128_ok(
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        global_experts=global_experts,
+        block_m=block_m,
+        quant_type=quant_type,
+        q_dtype_a=q_dtype_a,
+        q_dtype_w=q_dtype_w,
+        activation=activation,
+        is_g1u1=is_g1u1,
+        expert_mask=expert_mask,
+        need_local_topk_ids=need_local_topk_ids,
+        run_1stage=run_1stage,
+        stage1_is_ck=stage1_is_ck,
+        hidden_pad=hidden_pad,
+        ksplit=ksplit,
+        num_local_tokens=num_local_tokens,
+    ):
+        return True
     try:
         runtime_is_gfx950 = get_gfx_runtime() == "gfx950"
     except (KeyError, OSError, RuntimeError):
@@ -1885,6 +1986,8 @@ def _fused_moe_impl(
         stage1_is_flydsl=stage1_func is _flydsl_stage1_wrapper,
         hidden_pad=hidden_pad,
         ksplit=metadata.ksplit,
+        num_local_tokens=num_local_tokens,
+        stage1_is_ck=stage1_func is ck_moe_stage1,
     )
     fused_sort_quant = fused_sort_quant and not herd_topk
     # compact-scale variant not ported (its stage-1 change targets the
@@ -2040,7 +2143,7 @@ def _fused_moe_impl(
             moe_buf,
             prequantized_a1,
             prequantized_a1_scale,
-        ) = _fused_decode_sort_quant(
+        ) = _fused_decode_sort_quant_for(quant_type, expert_mask)(
             hidden_states,
             topk_ids,
             topk_weight,
@@ -5902,9 +6005,9 @@ def fused_moe_2stages(
         ),
     )
     if prequantized_a1 is not None:
-        if quant_type != QuantType.per_1x32:
+        if quant_type not in (QuantType.per_1x32, QuantType.per_1x128):
             raise ValueError(
-                "prequantized_a1 is only supported for QuantType.per_1x32, "
+                "prequantized_a1 is only supported for QuantType.per_1x32 / per_1x128, "
                 f"got {quant_type}"
             )
         if prequantized_a1_scale is None:
