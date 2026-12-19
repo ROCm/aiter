@@ -15,6 +15,7 @@ Usage (from the repository root):
   python op_tests/op_benchmarks/triton/bench_attn_res.py --op gate --add-hidden2
   python op_tests/op_benchmarks/triton/bench_attn_res.py --op gate --close-block
   python op_tests/op_benchmarks/triton/bench_attn_res.py --op gate --sweep decode
+  python op_tests/op_benchmarks/triton/bench_attn_res.py --op gate --backend gluon
 
 Bandwidth uses the MINIMUM required traffic (read each residual once + write
 the output once) for every layout, so a faster configuration always reports a
@@ -159,6 +160,7 @@ def bench_attn_res_fn(N, D, L, layout, metric, args):
                 output_rms_eps=args.out_eps,
                 scale=args.scale,
                 close_block=args.close_block,
+                backend=args.backend,
             )
 
         ms = bencher.bench(_run)
@@ -221,6 +223,13 @@ def run_benchmark(args):
 
 def parse_args():
     parser = get_parser(kernel_name="attention-residual")
+    override_parser_action(
+        parser,
+        action="--backend",
+        choices=["triton", "gluon", "arch", None],
+        help="Gate backend: triton, gluon, arch (batch-invariant dispatch), or auto",
+    )
+    parser._option_string_actions["--backend"].metavar = "{triton,gluon,arch,auto}"
     parser.add_argument("-N", type=int, default=None, help="Number of tokens")
     parser.add_argument("-D", type=int, default=None, help="Hidden size")
     parser.add_argument("-L", type=int, default=None, help="Residual candidates")

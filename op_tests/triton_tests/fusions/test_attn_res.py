@@ -6,6 +6,7 @@ import torch
 
 import aiter.ops.triton.fusions.attn_res as attn_res_module
 from aiter.ops.triton.fusions.attn_res import attn_res_fwd, attn_res_gate
+from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.types import get_fp8_e4m3_dtype
 
 # (dtype -> (atol, rtol)) for comparing against the fp32 torch reference.
@@ -345,11 +346,24 @@ def test_attn_res_gate_close_block(B, with_add, dtype):
         N, D, B, dtype, with_add
     )
 
+    # Both on the Triton kernel: only it has close_block, and y must match bit for bit.
     y0, prefix_out0 = attn_res_gate(
-        prefix, block_residual, score_weight, eps, add_hidden, close_block=False
+        prefix,
+        block_residual,
+        score_weight,
+        eps,
+        add_hidden,
+        close_block=False,
+        backend="triton",
     )
     y1, prefix_out1, block_out = attn_res_gate(
-        prefix, block_residual, score_weight, eps, add_hidden, close_block=True
+        prefix,
+        block_residual,
+        score_weight,
+        eps,
+        add_hidden,
+        close_block=True,
+        backend="triton",
     )
 
     torch.testing.assert_close(y1, y0, atol=0, rtol=0)
@@ -789,3 +803,181 @@ def test_attn_res_sequence_requires_d_multiple_of_16():
     )
     with pytest.raises(AssertionError, match="multiple of 16"):
         attn_res_fwd(query, residuals, rms_weight, layout="sequence")
+
+
+_requires_gate_tdm = pytest.mark.skipif(
+    get_arch() != "gfx1250",
+    reason="the Gluon TDM kernel of attn_res_gate needs gfx1250",
+)
+
+
+@_requires_gate_tdm
+@pytest.mark.parametrize(
+    "B,N,D,add_count,onorm,quant,dtype",
+    [
+        pytest.param(1, 1, 512, 0, False, False, torch.bfloat16, id="single-row"),
+        pytest.param(2, 37, 512, 1, True, False, torch.float16, id="drain"),
+        pytest.param(3, 37, 7168, 2, True, False, torch.bfloat16, id="first-refill"),
+        pytest.param(8, 37, 7168, 2, True, True, torch.bfloat16, id="ring-reuse-fp8"),
+    ],
+)
+def test_attn_res_gate_gluon_matches_reference(B, N, D, add_count, onorm, quant, dtype):
+    """Exercise pipeline startup, drain, first refill and repeated LDS slot reuse."""
+    eps, out_eps, scale = 1e-6, 1e-5, 0.8
+    fp8_dtype = get_fp8_e4m3_dtype()
+    prefix, block_residual, score_weight, add_hidden, add_hidden2 = (
+        generate_attn_res_gate_inputs(
+            N, D, B, dtype, with_add=add_count > 0, with_add2=add_count > 1
+        )
+    )
+    orw = torch.randn(D, dtype=dtype, device="cuda") if onorm else None
+
+    y_ref, prefix_ref = run_torch_gate(
+        prefix,
+        block_residual,
+        score_weight,
+        eps,
+        add_hidden,
+        add_hidden2,
+        output_rms_weight=orw,
+        output_rms_eps=out_eps,
+        scale=scale,
+    )
+
+    def gate(quant_dtype):
+        return attn_res_gate(
+            prefix,
+            block_residual,
+            score_weight,
+            eps,
+            add_hidden,
+            add_hidden2,
+            output_rms_weight=orw,
+            output_rms_eps=out_eps,
+            scale=scale,
+            out_quant_dtype=quant_dtype,
+            backend="gluon",
+        )
+
+    y, prefix_out = gate(None)
+    atol, rtol = _TOL[dtype]
+    torch.testing.assert_close(y.float(), y_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(prefix_out.float(), prefix_ref.float(), atol=0, rtol=0)
+    if quant:
+        # Same bound as test_attn_res_gate_out_quant: one e4m3 step of the row's
+        # own unquantized result, plus one scale unit for the fp8-subnormal
+        # elements.
+        (y_fp8, y_scale), _ = gate(fp8_dtype)
+        ref = y.float()
+        err = (_dequant_per_token(y_fp8, y_scale) - ref).abs()
+        assert (err <= ref.abs() * 2**-3 + y_scale.float()).all()
+        torch.testing.assert_close(
+            y_scale,
+            ref.abs().amax(-1, keepdim=True) / torch.finfo(fp8_dtype).max,
+            atol=0.0,
+            rtol=2e-2,
+        )
+
+
+@_requires_gate_tdm
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("D", [257, 258, 259])
+def test_attn_res_gate_gluon_ignores_row_padding(D, dtype):
+    """Partial reduction groups must exclude the padding of aligned rows."""
+    N, B = 3, 3
+    eps, out_eps = 1e-6, 1e-5
+    prefix, residual, weight, hidden, hidden2 = generate_attn_res_gate_inputs(
+        N, D, B, dtype, with_add=True, with_add2=True
+    )
+    storage = torch.full((N, B, 264), float("nan"), dtype=dtype, device="cuda")
+    block = storage[..., :D]
+    block.copy_(residual)
+    onorm = torch.randn(D, dtype=dtype, device="cuda")
+    expected, expected_prefix = run_torch_gate(
+        prefix,
+        block,
+        weight,
+        eps,
+        hidden,
+        hidden2,
+        output_rms_weight=onorm,
+        output_rms_eps=out_eps,
+    )
+
+    actual, actual_prefix = attn_res_gate(
+        prefix,
+        block,
+        weight,
+        eps,
+        hidden,
+        hidden2,
+        output_rms_weight=onorm,
+        output_rms_eps=out_eps,
+        backend="gluon",
+    )
+
+    atol, rtol = _TOL[dtype]
+    torch.testing.assert_close(actual.float(), expected, atol=atol, rtol=rtol)
+    torch.testing.assert_close(actual_prefix, expected_prefix, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "backend,stride_n,stride_b,offset",
+    [
+        pytest.param(None, 2048, 256, 0, id="partial-bank"),
+        pytest.param("arch", 776, 257, 0, id="unaligned-row"),
+        pytest.param("arch", 769, 256, 0, id="unaligned-token"),
+        pytest.param("arch", 768, 256, 1, id="unaligned-base"),
+    ],
+)
+def test_attn_res_gate_strided_bank_matches_reference(
+    backend, stride_n, stride_b, offset
+):
+    """Each token must read its own rows and ignore unused bank storage."""
+    N, D, B = 257, 256, 3
+    dtype = torch.bfloat16
+    prefix, rows, weight, _, _ = generate_attn_res_gate_inputs(
+        N, D, B, dtype, with_add=False
+    )
+    storage = torch.full(
+        (offset + N * stride_n,), float("nan"), dtype=dtype, device="cuda"
+    )
+    bank = storage.as_strided(rows.shape, (stride_n, stride_b, 1), offset)
+    bank.copy_(rows)
+    expected, _ = run_torch_gate(prefix, rows, weight, 1e-6, None)
+    actual, prefix_out = attn_res_gate(prefix, bank, weight, backend=backend)
+    atol, rtol = _TOL[dtype]
+    torch.testing.assert_close(actual.float(), expected, atol=atol, rtol=rtol)
+    torch.testing.assert_close(prefix_out, prefix, atol=0, rtol=0)
+
+
+# Cross the prefill threshold, the N=512 packed-config boundary and its catch-all.
+_ARCH_INVARIANT_BATCHES = (1, 256, 257, 512, 600, 4096)
+
+
+@pytest.mark.parametrize("case", ["supported", "unaligned_rows", "close_block"])
+def test_attn_res_gate_arch_bf16_batch_invariant(case):
+    """All shared BF16 rows must match when the token count crosses a bucket."""
+    D = 257 if case == "unaligned_rows" else 256
+    max_n = max(_ARCH_INVARIANT_BATCHES)
+    prefix, block, weight, hidden, hidden2 = generate_attn_res_gate_inputs(
+        max_n, D, 3, torch.bfloat16, with_add=True, with_add2=True
+    )
+    onorm = torch.randn(D, dtype=torch.bfloat16, device="cuda")
+
+    def run(N):
+        return attn_res_gate(
+            prefix[:N],
+            block[:N],
+            weight,
+            add_hidden=hidden[:N],
+            add_hidden2=hidden2[:N],
+            output_rms_weight=onorm,
+            backend="arch",
+            close_block=case == "close_block",
+        )
+
+    expected = run(max_n)
+    for N in _ARCH_INVARIANT_BATCHES[:-1]:
+        for value, full in zip(run(N), expected):
+            torch.testing.assert_close(value, full[:N], atol=0, rtol=0)

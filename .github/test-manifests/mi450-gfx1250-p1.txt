@@ -1,4 +1,4 @@
-# MI450/gfx1250 P1 operator selectors: 227 nodes.
+# MI450/gfx1250 P1 operator selectors: 229 nodes.
 #
 # Bounded from the P1 candidate files after a full gfx1250 triage; every node
 # passed on gfx1250 hardware. Each line is an exact selector and its node
@@ -23,6 +23,10 @@
 #     they skip on MI450 A0 (#7779).
 #   test_mhc.py, test_inverse_rope_group_quant.py: benchmark scripts, not
 #     runnable as pytest (#7780).
+
+# Gluon attn_res first TDM refill and repeated LDS slot reuse.
+op_tests/triton_tests/fusions/test_attn_res.py::test_attn_res_gate_gluon_matches_reference[first-refill]
+op_tests/triton_tests/fusions/test_attn_res.py::test_attn_res_gate_gluon_matches_reference[ring-reuse-fp8]
 
 # Triton MLA (Gluon on gfx1250): prefill and decode pipeline contracts.
 op_tests/triton_tests/attention/test_mla.py::test_mla_prefill_fwd 12
