@@ -1,0 +1,25 @@
+# Builds of dense MHA v4 rows whose workgroups wait for arrival counters before they read Q, K
+# and V, for inputs that remote ranks put while the kernel runs. aiter.ops.fused_gather_attention
+# launches them. Do not launch a row without its counters: its workgroups wait until they time out.
+# Each row pairs with the dense row of ../fmha_v4_fwd/fmha_v4_fwd.csv that has the same operands
+# and tile geometry. Its kernarg (kernarg_size bytes) is that row's kernarg plus four 16-byte
+# slots: the address of the int64 counter address list (one per sender and queue, sender-major),
+# the arrival base, the number of senders and the address of the int32 error flag. The
+# rows with E8M0 Q/K scales (scale mode 5) add two: the Q and the K scale bytes per token, which
+# they read at the host's scale strides (head-major for the remote chunks) rather than token-major.
+# Formats and scale modes are those of fmha_v4_fwd.csv.
+# arrival_nq: the queues per sender. Head h travels on queue h % arrival_nq as the queue's
+# (h // arrival_nq)-th group of arrival_puts puts, so it has landed when the counter of each
+# sender for that queue reaches base + arrival_puts * (h // arrival_nq + 1). A wait that lasts
+# more than 2 s sets the error flag and continues.
+q_format,k_format,v_format,o_format,q_scale_mode,k_scale_mode,v_scale_mode,hdim_q,hdim_v,ts_qo,ts_kv,lse,arrival_nq,arrival_puts,kernarg_size,knl_name,co_name
+2,2,2,2,0,0,0,128,128,256,64,1,8,2,720,_ZN5aiter19fmha_fwd_hd128_bf16E,fwd_hd128_bf16_arrival.co
+3,3,3,2,1,1,1,128,128,256,128,1,8,2,720,_ZN5aiter24fmha_fwd_hd128_fp8_gfx950E,fwd_hd128_fp8_arrival.co
+3,3,3,2,5,5,1,128,128,256,128,1,8,3,752,_ZN5aiter28fmha_fwd_hd128_mxfp8_gfx950E,fwd_hd128_mxfp8_arrival.co
+7,7,7,2,5,5,5,128,128,256,128,1,8,3,752,_ZN5aiter27fmha_fwd_hd128_mxfp6_gfx950E,fwd_hd128_mxfp6_arrival.co
+9,9,9,2,5,5,5,128,128,256,128,1,8,4,752,_ZN5aiter28fmha_fwd_hd128_mxfp4_gfx950E,fwd_hd128_mxfp4_arrival.co
+10,10,3,2,1,1,1,128,128,256,128,1,8,2,720,_ZN5aiter28fmha_fwd_hd128_i8fp8_gfx950E,fwd_hd128_i8fp8_arrival.co
+2,2,3,2,0,0,1,128,128,256,64,1,8,2,720,_ZN5aiter22fmha_fwd_hd128_bf16fp8E,fwd_hd128_bf16fp8_arrival.co
+3,3,7,2,1,1,5,128,128,256,128,1,8,3,720,_ZN5aiter28fmha_fwd_hd128_f8f6_gfx950E,fwd_hd128_f8f6_arrival.co
+7,7,3,2,5,5,4,128,128,256,128,1,8,2,752,_ZN5aiter26fmha_fwd_hd128_f6f8_gfx950E,fwd_hd128_f6f8_arrival.co
+7,7,9,2,5,5,5,128,128,256,128,1,8,3,752,_ZN5aiter28fmha_fwd_hd128_f6f4_gfx950E,fwd_hd128_f6f4_arrival.co
