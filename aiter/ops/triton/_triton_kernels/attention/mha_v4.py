@@ -60,6 +60,7 @@ _repr = make_kernel_repr(
         "HAS_LENGTHS",
         "THD",
         "CAUSAL_BLOCK",
+        "SPLITS",
         "Q_TILE",
         "KV_TILE",
         "SOL",
@@ -102,6 +103,7 @@ def _mha_v4_bf16_fwd(
     HAS_LENGTHS: tl.constexpr,
     THD: tl.constexpr,
     CAUSAL_BLOCK: tl.constexpr,
+    SPLITS: tl.constexpr,
     Q_TILE: tl.constexpr,
     KV_TILE: tl.constexpr,
     SOL: tl.constexpr,
@@ -240,6 +242,24 @@ def _mha_v4_bf16_fwd(
                 last_key = tl.maximum(limit - 1, 0)
         else:
             end = length if FULL_N else length // BLOCK_N * BLOCK_N
+        if SPLITS > 1:
+            # Slice this query tile's visible key walk. The final range owns the tail.
+            split = tl.program_id(2).to(tl.int64)
+            blocks = tl.cdiv(tl.cast(length, tl.int64), BLOCK_N)
+            lo = blocks * split // SPLITS * BLOCK_N
+            hi = tl.minimum(length, blocks * (split + 1) // SPLITS * BLOCK_N)
+            length = hi - lo
+            ki += lo * hk * D
+            end = tl.minimum(tl.maximum(end - lo, 0), length // BLOCK_N * BLOCK_N)
+            if CAUSAL_BLOCK:
+                # A row can be empty even when its tile reaches this split.
+                visible = m + 1 if THD else limit
+                empty_split = (visible <= lo) | (length == 0)
+                last_key = tl.maximum(visible - lo - 1, 0)
+            # THD is a single batch of packed tokens.
+            extra = (b * (SPLITS - 1) + split) * M * HQ
+            qi += extra * D
+            lse_start += extra
         for start in range(0, end, BLOCK_N):
             kv = ki + start.to(index_ty) * hk * D
             acc, maximum, denom = _attention_step(
@@ -287,12 +307,12 @@ def _mha_v4_bf16_fwd(
                 length,
                 True,
             )
-        if CAUSAL_BLOCK and not THD:
-            empty = pos < 0
+        if CAUSAL_BLOCK and (not THD or SPLITS > 1):
+            empty = empty_split if SPLITS > 1 else pos < 0
             denom = tl.where(empty, 1.0, denom)
             acc = tl.where(empty[:, None], 0.0, acc)
             maximum = tl.where(empty, -float("inf"), maximum)
-        elif HAS_LENGTHS:
+        elif HAS_LENGTHS or SPLITS > 1:
             denom = tl.where(length == 0, 1.0, denom)
     tl.store(
         Out + qi[:, None] + d[None, :],

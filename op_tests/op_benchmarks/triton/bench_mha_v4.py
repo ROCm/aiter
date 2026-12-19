@@ -17,7 +17,14 @@ from op_tests.triton_tests.attention.test_mha_v4 import make_inputs
 
 
 def benchmark(
-    seq, heads, lengths=None, head_dim=128, documents=None, causal=False, causal_block=1
+    seq,
+    heads,
+    lengths=None,
+    head_dim=128,
+    documents=None,
+    causal=False,
+    causal_block=1,
+    kv_splits=1,
 ):
     def inputs():
         if documents is not None:
@@ -43,6 +50,7 @@ def benchmark(
                 *([AttentionFormat.BF16] * 3),
                 cu_seqlens=cu_seqlens,
                 causal=causal,
+                kv_splits=kv_splits,
                 max_seqlen=max(documents)
             )
         return mha_v4(
@@ -52,6 +60,7 @@ def benchmark(
             *([AttentionFormat.BF16] * 3),
             seqlens_k=seqlens_k,
             causal=causal,
+            kv_splits=kv_splits,
             causal_block=causal_block
         )
 
@@ -64,7 +73,7 @@ def benchmark(
     bench.build_pool([inputs], [names])
     ms = bench.bench(forward, kernels_per_graph=16, num_replays=5)
     logger.info(
-        "MHA v4 BF16 S=%d H=%d D=%d seqlens_k=%s documents=%s causal=%s causal_block=%d time=%.3f ms",
+        "MHA v4 BF16 S=%d H=%d D=%d seqlens_k=%s documents=%s causal=%s causal_block=%d kv_splits=%s time=%.3f ms",
         sum(documents) if documents is not None else seq,
         heads,
         head_dim,
@@ -72,6 +81,7 @@ def benchmark(
         documents,
         causal,
         causal_block,
+        kv_splits,
         ms,
     )
 
@@ -95,7 +105,12 @@ if __name__ == "__main__":
         help="Use a bottom-right BSHD or per-document THD causal mask",
     )
     parser.add_argument("--causal-block", type=int, default=1)
+    parser.add_argument("--kv-splits", default="1", help="Positive split count or auto")
     args = parser.parse_args()
+    if args.kv_splits != "auto" and (
+        not args.kv_splits.isdecimal() or int(args.kv_splits) < 1
+    ):
+        parser.error("--kv-splits requires a positive integer or auto")
     if args.causal and args.head_dim != 256:
         parser.error("--causal requires D=256")
     if args.causal_block != 1 and (
@@ -112,4 +127,5 @@ if __name__ == "__main__":
         args.thd,
         args.causal,
         args.causal_block,
+        "auto" if args.kv_splits == "auto" else int(args.kv_splits),
     )

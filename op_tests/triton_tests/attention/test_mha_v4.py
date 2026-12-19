@@ -145,6 +145,38 @@ def test_mha_v4_gfx1201_block_causal(block):
     assert torch.count_nonzero(out[pos < 0]) == 0
 
 
+@pytest.mark.parametrize("dim", [128, 256])
+def test_mha_v4_gfx1201_kv_splits(dim):
+    torch.manual_seed(13)
+    q, k, v = make_inputs(4, 137, 521, 4, 2, dim)
+    lens = torch.tensor([521, 93, 1, 0], dtype=torch.int32, device=q.device)
+    for causal in ([False, True] if dim == 256 else [False]):
+        kw = {
+            "seqlens_k": lens,
+            "causal": causal,
+            "causal_block": 100 if causal else 1,
+            "return_lse": True,
+        }
+        expected, ref_lse = mha_v4(q, k, v, *_FORMATS, **kw)
+        out, lse = mha_v4(q, k, v, *_FORMATS, kv_splits=3, **kw)
+        torch.testing.assert_close(out, expected, atol=0.016, rtol=0.01)
+        torch.testing.assert_close(lse, ref_lse, atol=2e-5, rtol=2e-5)
+        packed = mha_v4_packed(q, k, v, q, k, v, *_FORMATS, *_MODES, kv_splits=3, **kw)
+        torch.testing.assert_close(packed, (out, lse), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("causal", [False, True])
+def test_mha_v4_gfx1201_thd_splits(causal):
+    torch.manual_seed(15)
+    q, k, v = (x[0] for x in make_inputs(1, 783, 783, 6, 2, 256))
+    cu = torch.tensor([0, 1, 1, 769, 783], dtype=torch.int32, device=q.device)
+    kw = {"cu_seqlens": cu, "max_seqlen": 768, "causal": causal, "return_lse": True}
+    expected, ref_lse = mha_v4(q, k, v, *_FORMATS, **kw)
+    out, lse = mha_v4(q, k, v, *_FORMATS, kv_splits=3, **kw)
+    torch.testing.assert_close(out, expected, atol=0.016, rtol=0.01)
+    torch.testing.assert_close(lse, ref_lse, atol=2e-5, rtol=2e-5)
+
+
 @pytest.mark.parametrize("causal", [False, True])
 def test_mha_v4_bf16_thd(causal):
     torch.manual_seed(89)
@@ -216,7 +248,7 @@ def test_mha_v4_bf16_thd_rejects_invalid_inputs():
         run(offsets.view(1, 2))
     with pytest.raises(NotImplementedError, match="causal_block"):
         run(causal=True, causal_block=2)
-    with pytest.raises(NotImplementedError, match="kv_splits"):
+    with pytest.raises(ValueError, match="kv_splits"):
         run(kv_splits=2)
     with pytest.raises(ValueError, match="head dimension 256"):
         mha_v4(
@@ -233,7 +265,7 @@ def test_mha_v4_bf16_unsupported():
     q, k, v = make_inputs(1, 9, 11, 2, 1)
     with pytest.raises(NotImplementedError, match="gfx1201"):
         mha_v4(q, k, v, *_FORMATS, causal=True)
-    with pytest.raises(NotImplementedError, match="gfx1201"):
+    with pytest.raises(ValueError, match="kv_splits"):
         mha_v4(q, k, v, *_FORMATS, kv_splits=2)
     with pytest.raises(NotImplementedError, match="gfx1201"):
         mha_v4(

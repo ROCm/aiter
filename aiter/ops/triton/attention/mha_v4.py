@@ -20,6 +20,7 @@ def _launch_bf16(
     cu_seqlens=None,
     max_seqlen=None,
     causal_block=0,
+    kv_splits=1,
     lut=None,
     q_tile=0,
     kv_tile=64,
@@ -38,7 +39,12 @@ def _launch_bf16(
     causal_block = min(causal_block, n)
     if not q.is_cuda or any(t.device != q.device for t in (k, v, out)):
         raise ValueError("MHA v4 requires tensors on the same GPU")
-    if any(t.dtype != torch.bfloat16 or not t.is_contiguous() for t in (q, k, v, out)):
+    if kv_splits < 1 or (kv_splits > 1 and (lut is not None or lse is None)):
+        raise ValueError("KV splits require dense attention and partial LSE")
+    output_dtype = torch.float32 if kv_splits > 1 else torch.bfloat16
+    if out.dtype != output_dtype or not out.is_contiguous():
+        raise ValueError("Expected contiguous BF16 output or FP32 split partials")
+    if any(t.dtype != torch.bfloat16 or not t.is_contiguous() for t in (q, k, v)):
         raise ValueError("gfx1201 MHA v4 requires contiguous BF16 tensors")
     if d not in (128, 256) or min(batch, m, n, hq, hk) <= 0:
         raise ValueError("gfx1201 MHA v4 requires nonempty tensors with D=128 or D=256")
@@ -48,11 +54,11 @@ def _launch_bf16(
         k.shape != (batch, n, hk, d)
         or k.shape != v.shape
         or hq % hk
-        or out.shape != q.shape
+        or out.shape != (batch * kv_splits, m, hq, d)
     ):
         raise ValueError("Incompatible MHA v4 shapes")
     if lse is not None and (
-        lse.shape != (batch, hq, m)
+        lse.shape != (batch * kv_splits, hq, m)
         or lse.device != q.device
         or lse.dtype != torch.float32
         or not lse.is_contiguous()
@@ -89,7 +95,7 @@ def _launch_bf16(
                 raise ValueError("THD grid exceeds the gfx1201 launch limit")
         if order is not None:
             tiles = triton.cdiv(m, q_tile) * (q_tile // config["BLOCK_M"])
-        grid = (tiles, batch * hq)
+        grid = (tiles, batch * hq, kv_splits)
         _mha_v4_bf16_fwd[grid](
             q,
             k,
@@ -117,10 +123,12 @@ def _launch_bf16(
             KV_TILE=kv_tile if lut is not None else config["BLOCK_N"],
             THD=thd,
             CAUSAL_BLOCK=causal_block,
-            FULL_N=not thd
+            SPLITS=kv_splits,
+            FULL_N=kv_splits == 1
+            and not thd
             and seqlens_k is None
             and n % (kv_tile if lut is not None else config["BLOCK_N"]) == 0,
-            WIDE=thd or max(q.numel(), k.numel()) >= 2**31,
+            WIDE=thd or kv_splits > 1 or max(q.numel(), k.numel()) >= 2**31,
             WRITE_LSE=lse is not None,
             HAS_LENGTHS=seqlens_k is not None,
             **config,

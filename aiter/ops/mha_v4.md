@@ -38,7 +38,7 @@ as an MFMA. Please cite the paper when building on these kernels or their softma
 Pass contiguous BF16 Q, K and V in BSHD order. Dense attention supports
 head dimensions 128 and 256. Block-sparse attention and Sol-Attn require 128.
 The Triton kernel supports noncausal attention, GQA, different query and
-key lengths, a BF16 output buffer and optional FP32 LSE. It uses one KV split.
+key lengths, a BF16 output buffer and optional FP32 LSE. It defaults to one KV split.
 For dense attention, you can pass `seqlens_k` as a contiguous GPU int32 tensor with
 one length per batch item. Each length is clamped to the padded K/V extent.
 An empty prefix gives zero output and negative infinity for LSE.
@@ -65,8 +65,15 @@ offsets denote empty documents. Set `max_seqlen` to a positive upper bound
 on document length. Each document attends only to itself. Set `causal=True` to
 let each query see its own token and earlier tokens in that document.
 The mask restarts at each document boundary. Output has the
-shape of Q, and optional LSE has shape `[Hq, total]`. Use `kv_splits=1` and
-omit `block_mask` and `seqlens_k`.
+shape of Q, and optional LSE has shape `[Hq, total]`. Omit `block_mask` and
+`seqlens_k` for THD.
+
+Dense BSHD and THD accept `kv_splits` with or without a causal mask. The default
+is 1. Request more splits to process disjoint key ranges in parallel, or use
+`kv_splits="auto"` for the existing AITER heuristic. Each split writes FP32
+output and LSE partials for `lse_merge`. Empty ranges contribute zero weight.
+BSHD accepts `seqlens_k` and allows one split per 64 padded keys at D=128
+or 32 at D=256, with a minimum of one. Sparse attention uses one split.
 
 For block-sparse attention, pass a boolean `block_mask` on the same device.
 A true entry selects one KV block for the corresponding query block. The
