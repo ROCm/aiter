@@ -27,10 +27,15 @@ def _gemm_a16w16_asm(
 
 
 @compile_ops("module_gemm_a16w16_asm", ffi_type="ctypes")
-def gemm_a16w16_asm_has_kernel(N: int, bpreshuffle: bool, add_bias: bool) -> int:
-    """1 when `gemm_a16w16_asm` without a kernelName finds a kernel for N on the
-    running arch, else 0. 0 for every shape when this module was built without
-    the running arch in GPU_ARCHS (its kernel table then holds no row for it)."""
+def gemm_a16w16_asm_has_kernel(
+    arch: str, N: int, bpreshuffle: bool, add_bias: bool
+) -> int:
+    """1 when `gemm_a16w16_asm` without a kernelName finds a kernel for N on
+    ``arch`` (``get_gfx_runtime()``; the device's when empty), else 0. 0 for
+    every shape when this module was built without that arch in GPU_ARCHS (its
+    kernel table then holds no row for it). The arch comes from the caller
+    because the tuned-config lookup also runs in AOT replays, which hide the
+    GPUs: asking the device there aborts the process."""
 
 
 # Semaphore workspace shape for ASM SplitK kernels.
