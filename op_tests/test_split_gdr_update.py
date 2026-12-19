@@ -12,8 +12,9 @@ from aiter.jit.utils.chip_info import get_gfx
 from aiter.test_common import assertAllclose, benchmark, checkAllclose, run_perftest
 
 # The kernel uses 64-lane __shfl_xor reductions. These are the wave64 targets
-# supported in-tree; gfx1250 is wave32 and cannot execute those reductions.
-SUPPORTED_GFX = ("gfx942", "gfx950")
+# supported in-tree (gfx12 builds the module with -mwavefrontsize64); gfx1250
+# is wave32 and cannot execute those reductions.
+SUPPORTED_GFX = ("gfx942", "gfx950", "gfx1200", "gfx1201")
 _MAX_PERF_ROTATIONS = 32
 _PERF_ROTATION_BUDGET = 256 * 1024 * 1024
 
