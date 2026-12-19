@@ -118,6 +118,199 @@ def _bq_view(arg_bq_addr, row_elems, KH4, k_tiles, k_halves, pair):
     return fx.rocdl.make_buffer_tensor(view, max_size=False)
 
 
+# ── DeepSeek-V4.1 wq_b epilogue: query RoPE + per-32 ue8m0 fp8 quant ─────────────
+# The rope dims are the trailing 64 of every 512-wide head, (cos, sin) pairs of
+# adjacent columns; freqs is the fp32 view [max_pos, 64] of the complex freqs_cis.
+_Q_HEAD_DIM = 512
+_Q_NOPE_DIM = 448
+_FP8_MAX = 448.0
+# LDS transpose row stride in dwords (128 bf16 columns + 4 dwords of pad: the 16 B
+# reads stay aligned and the epilogue's dword writes are bank-conflict free).
+_QQ_ROW_DW = 68
+
+
+def _qq_units(BM, num_threads):
+    """(units a thread, rows a pass): a unit is 8 columns (16 B of bf16) of one row."""
+    return BM * 16 // num_threads, num_threads // 16
+
+
+def _q_rope_quant_preload(qq, tid, bx_m, by_n, i32_m, BM, num_threads):
+    """Positions of this thread's epilogue rows, issued at kernel start (rope lanes only;
+    the rest read 0 out of bounds)."""
+    from aiter.ops.flydsl.kernels.tensor_shim import buf_copy_load, ptr_buf_tensor
+
+    I32 = Int32
+    _, arg_pos, _ = qq
+    n_units, rows_pass = _qq_units(BM, num_threads)
+    cg = tid % 16
+    rope = (by_n % _Q_HEAD_DIM + cg * 8) >= _Q_NOPE_DIM
+    pos_t = ptr_buf_tensor(arg_pos, I32, num_records_bytes=fx.Int64(i32_m) * 8)
+    out = []
+    for k in range_constexpr(n_units):
+        row = bx_m + tid // 16 + k * rows_pass
+        out.append(
+            buf_copy_load(pos_t, I32(rope.select(row * 2, I32(0x3FFFFFF0))), I32, 1)
+        )
+    return out
+
+
+def _q_rope_quant_epilogue(
+    accs,
+    qq,
+    qq_pos,
+    lds_i32,
+    arg_q8,
+    tid,
+    bx_m,
+    by_n,
+    wave,
+    lane_mod_16,
+    lane_div_16,
+    rows_wg,
+    N,
+    BM,
+    m_chunks,
+    num_threads,
+):
+    """Write q8 [M, N] fp8 e4m3fn and q_scale [M, N // 32] ue8m0 from the fp32 tile.
+
+    The same rounding points as the served chain (GEMM -> bf16 q, the V4.1 query RoPE
+    of fused_k_norm_rope_flashmla rounded to bf16, then SGLang's fp8_grid_quant):
+    out_real = fma(x, cos, -(y * sin)), out_imag = fma(y, cos, x * sin);
+    scale = smallest power of two >= max(amax, 1e-10) / 448 over 32 columns, codes =
+    the RNE e4m3 of value / scale (v_cvt_scalef32_pk_fp8_bf16, as mega_mhc's mx
+    finish). The bf16 tile is transposed through the (drained) A LDS ring so that a
+    thread owns 8 contiguous columns of a row: a rope pair is lane-local and a quant
+    group is a lane quad.
+    """
+    from aiter.ops.flydsl.kernels.dpp_utils import dpp_xor_f32
+    from aiter.ops.flydsl.kernels.tensor_shim import (
+        buf_copy_load,
+        buf_copy_store,
+        ptr_buf_tensor,
+    )
+
+    F32, I32 = Float32, Int32
+    arg_qs, _, arg_freqs = qq
+    NG = N // 32
+    rows64 = fx.Int64(rows_wg)
+    lane_odd = (lane_mod_16 % 2) == 1
+
+    # 1. fp32 tile -> bf16 (RNE, as the bf16 GEMM output) -> LDS, a dword (2 columns) a lane:
+    #    lanes (l, l ^ 1) swap one value so the even lane writes columns (c, c + 1) of
+    #    16-col chunk 0 and the odd lane (c + 15, c + 16) of chunk 1.
+    gpu.barrier()  # every wave is done reading the A ring
+    lo16 = I32(65535)
+    hi16 = I32(-65536)
+    for mi in range_constexpr(m_chunks):
+        bfw = []
+        for ni in range_constexpr(2):
+            w = Vec(Vec(accs[mi * 2 + ni]).to(BFloat16)).bitcast(I32)
+            bfw.append(
+                [
+                    I32(w[0] & lo16),
+                    I32((w[0] >> I32(16)) & lo16),
+                    I32(w[1] & lo16),
+                    I32((w[1] >> I32(16)) & lo16),
+                ]
+            )
+        for ii in range_constexpr(4):
+            b0, b1 = bfw[0][ii], bfw[1][ii]
+            send = I32(lane_odd.select(b0, b1))
+            recv = I32(F32(dpp_xor_f32(send.bitcast(F32), 1)).bitcast(I32))
+            lo = I32(lane_odd.select(recv, b0))
+            hi = I32(lane_odd.select(b1, recv))
+            dw = I32(lo | (hi << I32(16)))
+            row = mi * 16 + lane_div_16 * 4 + ii
+            col = wave * 32 + lane_mod_16 + I32(lane_odd.select(I32(15), I32(0)))
+            fx.ptr_store(
+                dw.ir_value(), fx.add_offset(lds_i32, row * _QQ_ROW_DW + col // 2)
+            )
+    gpu.barrier()  # the whole transposed tile is in LDS before any lane reads a row
+
+    # 2. a thread's units: 8 columns (cg * 8 ..) of rows tid // 16 + k * rows_pass
+    n_units, rows_pass = _qq_units(BM, num_threads)
+    cg = tid % 16
+    hc = by_n % _Q_HEAD_DIM + cg * 8  # head column of the unit
+    rope = hc >= _Q_NOPE_DIM
+    q8_t = ptr_buf_tensor(
+        arg_q8 + fx.Int64(bx_m) * fx.Int64(N),
+        I32,
+        unit_elems=2,
+        num_records_bytes=rows64 * N,
+    )
+    qs_t = ptr_buf_tensor(
+        arg_qs + fx.Int64(bx_m) * fx.Int64(NG), Int8, num_records_bytes=rows64 * NG
+    )
+    fr_t = ptr_buf_tensor(
+        arg_freqs, I32, unit_elems=4, num_records_bytes=fx.Int64(0x7FFFFF00)
+    )
+    units = []
+    for k in range_constexpr(n_units):
+        row = tid // 16 + k * rows_pass
+        raw = fx.ptr_load(
+            fx.add_offset(lds_i32, row * _QQ_ROW_DW + cg * 4), T.vec(4, T.i32)
+        )
+        fidx = I32(
+            rope.select((qq_pos[k] * 64 + hc - _Q_NOPE_DIM) // 4, I32(0x3FFFFFF0))
+        )
+        units.append(
+            (
+                row,
+                Vec(raw),
+                buf_copy_load(fr_t, fidx, I32, 4),
+                buf_copy_load(fr_t, fidx + 1, I32, 4),
+            )
+        )
+    sign = I32(-2147483648)
+    for k in range_constexpr(n_units):
+        row, yw, fa, fb = units[k]
+        x = []
+        for d in range_constexpr(4):
+            x += [(yw[d] << I32(16)).bitcast(F32), (yw[d] & hi16).bitcast(F32)]
+        fw = [fa[0], fa[1], fa[2], fa[3], fb[0], fb[1], fb[2], fb[3]]
+        rw = []
+        for j in range_constexpr(4):
+            cos_v = fw[2 * j].bitcast(F32)
+            sin_v = fw[2 * j + 1].bitcast(F32)
+            qx, qy = x[2 * j], x[2 * j + 1]
+            rot_r = F32((F32(qy * sin_v).bitcast(I32) ^ sign).bitcast(F32))
+            rot_i = F32(qx * sin_v)
+            o = Vec(
+                Vec.from_elements(
+                    [fx.fma(qx, cos_v, rot_r), fx.fma(qy, cos_v, rot_i)], F32
+                ).to(BFloat16)
+            ).bitcast(I32)[0]
+            rw.append(I32(rope.select(o, yw[j])))
+        y = []
+        for d in range_constexpr(4):
+            y += [(rw[d] << I32(16)).bitcast(F32), (rw[d] & hi16).bitcast(F32)]
+        amax = F32(fx.absf(y[0]))
+        for e in range_constexpr(1, 8):
+            amax = F32(fx.max(amax, fx.absf(y[e])))
+        amax = F32(fx.max(amax, F32(dpp_xor_f32(amax, 1))))
+        amax = F32(fx.max(amax, F32(dpp_xor_f32(amax, 2))))
+        bits = (fx.max(amax, F32(1e-10)) * F32(1.0 / _FP8_MAX)).bitcast(I32)
+        ex = fx.min(fx.max((bits + I32(0x7FFFFF)) >> I32(23), I32(1)), I32(254))
+        scale = (ex << I32(23)).bitcast(F32)
+        dws = []
+        for d in range_constexpr(2):
+            pk = fx.full(2, 0, Int16).ir_value()
+            for half in range_constexpr(2):
+                src = Vec.from_elements([rw[2 * d + half]], I32).bitcast(BFloat16)
+                pk = rocdl.cvt_scalef32_pk_fp8_bf16(
+                    T.vec(2, T.i16), pk, src.ir_value(), scale.ir_value(), half
+                )
+            dws.append(Vec(pk).bitcast(I32)[0])
+        buf_copy_store(
+            q8_t, row * (N // 8) + (by_n // 8 + cg), Vec.from_elements(dws, I32), I32, 2
+        )
+        sidx = I32(
+            (cg % 4 == 0).select(row * NG + (by_n // 8 + cg) // 4, I32(0x40000000))
+        )
+        buf_copy_store(qs_t, sidx, fx.Int8(ex), Int8, 1)
+
+
 @flyc.jit
 def _launch_gemm_impl(
     arg_c: fx.Pointer,
@@ -129,6 +322,9 @@ def _launch_gemm_impl(
     arg_semaphore: fx.Pointer,
     i32_m: fx.Int32,
     i32_n: fx.Int32,
+    arg_qs: fx.Pointer,
+    arg_pos: fx.Pointer,
+    arg_freqs: fx.Pointer,
     stream: fx.Stream,
     N: Constexpr[int],
     K: Constexpr[int],
@@ -158,8 +354,18 @@ def _launch_gemm_impl(
     b_nt: Constexpr[bool] = False,
     l2_reduce: Constexpr[bool] = False,
     scale_prefetch: Constexpr[bool] = False,
+    q_quant: Constexpr[bool] = False,
 ):
     BM, BN, BK = tile_m, tile_n, tile_k
+    if q_quant:
+        # DeepSeek-V4.1 wq_b epilogue (see _q_rope_quant_epilogue): a wave's 32
+        # output columns are one quant group, the 512-wide heads hold whole tiles.
+        assert BN == 128 and N % 512 == 0 and out_dtype == "bf16", "q_quant: tile_n 128"
+        assert k_batch == 1 and batch == 1 and not fused_split_k, "q_quant: no split-K"
+        assert c_row_stride < 0 and c_batch_stride < 0 and not multi_row_tile
+        assert (
+            int(prefetch) > 1
+        ), "q_quant: the epilogue transposes through the A LDS ring"
     assert a_scale_block in ("1x32", "1x128"), f"a_scale_block {a_scale_block}"
     assert b_scale_block in (
         "1x32",
@@ -458,6 +664,8 @@ def _launch_gemm_impl(
         _kname += "_sp"
     if fused_l2:
         _kname += "_l2"
+    if q_quant:
+        _kname += "_qrq"
 
     def _kernel_body(
         arg_c: fx.Int64,
@@ -470,6 +678,7 @@ def _launch_gemm_impl(
         i32_m: fx.Int32,
         i32_n: fx.Int32,
         bids=None,
+        qq=None,
     ):
         scale_atoms = _scale_mma_atoms(a_dtype, b_dtype)
 
@@ -542,6 +751,10 @@ def _launch_gemm_impl(
                 + fx.Int64(bx_m) * N * k_batch
                 + fx.Int64(rows) * fx.Int64(by_n) * k_batch
             )
+
+        qq_pos = None
+        if const_expr(q_quant):
+            qq_pos = _q_rope_quant_preload(qq, tid, bx_m, by_n, i32_m, BM, num_threads)
 
         # Strided-batched: shift each base to batch bid_z (A/scale_a via explicit strides or
         # the contiguous default; B/scale_b stay batch-contiguous). batch==1 emits no batch math.
@@ -1543,6 +1756,25 @@ def _launch_gemm_impl(
                             )
                         )
                         fx.copy(c_copy, cf, c_flat[None, col])
+        elif const_expr(q_quant):
+            _q_rope_quant_epilogue(
+                accs,
+                qq,
+                qq_pos,
+                sA0_i32,
+                arg_c,
+                tid,
+                bx_m,
+                by_n,
+                fx.Int32(wave),
+                lane_mod_16,
+                lane_div_16,
+                _rows_wg,
+                N,
+                BM,
+                m_chunks,
+                num_threads,
+            )
         else:
             for mi in range_constexpr(m_chunks):
                 row_local = (
@@ -1749,7 +1981,35 @@ def _launch_gemm_impl(
     # fused small-M specialization needs two extra pointers, but carrying those
     # unused kernargs on all prefill/decode kernels can perturb kernarg preload
     # and regress a few latency-sensitive existing configurations.
-    if const_expr(splitk_fused):
+    if const_expr(q_quant):
+
+        @flyc.kernel(name=_kname)
+        def kernel_gemm(
+            arg_c: fx.Int64,
+            arg_a: fx.Int64,
+            arg_b: fx.Int64,
+            arg_scale_a: fx.Int64,
+            arg_scale_b: fx.Int64,
+            arg_qs: fx.Int64,
+            arg_pos: fx.Int64,
+            arg_freqs: fx.Int64,
+            i32_m: fx.Int32,
+            i32_n: fx.Int32,
+        ):
+            _kernel_body(
+                arg_c,
+                arg_a,
+                arg_b,
+                arg_scale_a,
+                arg_scale_b,
+                arg_c,
+                arg_c,
+                i32_m,
+                i32_n,
+                qq=(arg_qs, arg_pos, arg_freqs),
+            )
+
+    elif const_expr(splitk_fused):
 
         @flyc.kernel(name=_kname)
         def kernel_gemm(
@@ -1824,7 +2084,21 @@ def _launch_gemm_impl(
     gx = (i32_m + (BM - 1)) // BM
     gy = i32_n // BN
     gz = batch * k_batch  # split-K: k_batch splits per (real) batch on grid.z
-    if const_expr(splitk_fused):
+    if const_expr(q_quant):
+        kernel_gemm(
+            c_addr,
+            a_addr,
+            b_addr,
+            sa_addr,
+            sb_addr,
+            fx.Int64(fx.ptrtoint(arg_qs)),
+            fx.Int64(fx.ptrtoint(arg_pos)),
+            fx.Int64(fx.ptrtoint(arg_freqs)),
+            i32_m,
+            i32_n,
+            value_attrs={"rocdl.waves_per_eu": wpe},
+        ).launch(grid=(gx, gy, gz), block=(num_threads, 1, 1), stream=stream)
+    elif const_expr(splitk_fused):
         kernel_gemm(
             c_addr,
             a_addr,
@@ -1908,6 +2182,9 @@ def launch_gemm(
         arg_c,
         i32_m,
         i32_n,
+        arg_c,
+        arg_c,
+        arg_c,
         stream,
         N,
         K,
@@ -1992,6 +2269,9 @@ def launch_gemm_fused(
         arg_semaphore,
         i32_m,
         i32_n,
+        arg_c,
+        arg_c,
+        arg_c,
         stream,
         N,
         K,
@@ -2021,6 +2301,79 @@ def launch_gemm_fused(
         b_nt,
         l2_reduce,
         scale_prefetch,
+    )
+
+
+@flyc.jit
+def launch_gemm_qquant(
+    arg_c: fx.Pointer,
+    arg_a: fx.Pointer,
+    arg_b: fx.Pointer,
+    arg_scale_a: fx.Pointer,
+    arg_scale_b: fx.Pointer,
+    arg_qs: fx.Pointer,
+    arg_pos: fx.Pointer,
+    arg_freqs: fx.Pointer,
+    i32_m: fx.Int32,
+    i32_n: fx.Int32,
+    stream: fx.Stream,
+    N: Constexpr[int],
+    K: Constexpr[int],
+    tile_m: Constexpr[int],
+    tile_n: Constexpr[int],
+    tile_k: Constexpr[int],
+    waves_per_eu: Constexpr[int],
+    xcd_swizzle: Constexpr[int],
+    b_scale_block: Constexpr[str] = "32x32",
+    prefetch: Constexpr[int] = 1,
+    b_nt: Constexpr[bool] = False,
+):
+    """a8w8 row-scale GEMM whose epilogue writes the DeepSeek-V4.1 query as q8
+    (arg_c, [M, N] fp8) + ue8m0 scales (arg_qs, [M, N // 32]) after the query RoPE
+    (positions arg_pos [M] int64, freqs arg_freqs [max_pos, 64] fp32)."""
+    _launch_gemm_impl(
+        arg_c,
+        arg_a,
+        arg_b,
+        arg_scale_a,
+        arg_scale_b,
+        arg_c,
+        arg_c,
+        i32_m,
+        i32_n,
+        arg_qs,
+        arg_pos,
+        arg_freqs,
+        stream,
+        N,
+        K,
+        tile_m,
+        tile_n,
+        tile_k,
+        "fp8",
+        "bf16",
+        "fp8",
+        1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        -1,
+        waves_per_eu,
+        xcd_swizzle,
+        1,
+        "1x32",
+        b_scale_block,
+        False,
+        "row",
+        "row",
+        False,
+        prefetch,
+        b_nt,
+        False,
+        False,
+        True,
     )
 
 

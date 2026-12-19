@@ -108,6 +108,8 @@ _MXSCALE_GEMM = (
     "kernels/gemm",
     "kernels/mfma_preshuffle_pipeline.py",
     "kernels/communication_ops_utils.py",
+    # the wq_b q-quant epilogue's cross-lane max
+    "kernels/dpp_utils.py",
 )
 _MX_MOE = (
     "kernels/mixed_moe_gemm_2stage_common.py",
