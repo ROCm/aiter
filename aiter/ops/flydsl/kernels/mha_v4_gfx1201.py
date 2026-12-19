@@ -56,7 +56,12 @@ def build_mha_v4(
     NUM_S_VALS = BLOCK_N // 2
     # Four padding elements per row avoid bank conflicts in the transpose.
     STRIDE = 132
-    V_BASE = BLOCK_N * STRIDE
+    # Reusing the K tile for V halves the LDS footprint for 64-row
+    # sparse blocks. Each phase must finish reading before the next store.
+    SHARE_KV = SPARSE and BLOCK_M == 64 and NUM_HEADS >= 32
+    TILE_ELEMS = BLOCK_N * STRIDE
+    V_BASE = 0 if SHARE_KV else TILE_ELEMS
+    LDS_ELEMS = TILE_ELEMS + V_BASE
     VEC_WIDTH = vec
     THREADS_PER_ROW, LOAD_BATCHES, GUARD = kv_load_schedule(
         BLOCK_SIZE, 128, BLOCK_N, vec
@@ -70,7 +75,7 @@ def build_mha_v4(
 
     @fx.struct
     class SharedStorage:
-        kv: fx.Array[fx.BFloat16, 2 * V_BASE, 16]
+        kv: fx.Array[fx.BFloat16, LDS_ELEMS, 16]
 
     @flyc.kernel(known_block_size=[BLOCK_SIZE, 1, 1])
     def mha_v4_kernel(
@@ -95,9 +100,9 @@ def build_mha_v4(
         klane = (tid % 32) // 16
         rows = (m64 + BLOCK_M - 1) // BLOCK_M
         batch = (bid // NUM_HEADS) // rows
-        # Neighboring query tiles can share KV cache lines. For the other
-        # tile geometries, interleaving heads measured better on gfx1201.
-        if const_expr(not SPARSE and BLOCK_M == 128 and BLOCK_N == 64):
+        # Adjacent query tiles reuse K/V lines from the same head. This
+        # also helps wide sparse attention with shared prefix blocks.
+        if const_expr(SHARE_KV or (not SPARSE and BLOCK_M == 128 and BLOCK_N == 64)):
             head = (bid // rows) % NUM_HEADS
             tile = bid % rows
         else:
@@ -333,6 +338,8 @@ def build_mha_v4(
             for dc in range_constexpr(D_CHUNKS):
                 o_accs[dc] = o_accs[dc] * corr_vec
 
+            if const_expr(SHARE_KV):
+                gpu.barrier()
             stage(v_pieces, V_BASE, V_WIDTH, V_PARTS)
             gpu.barrier()
             probs = []
@@ -366,6 +373,8 @@ def build_mha_v4(
                 if const_expr(frag + 1 < 2 * D_CHUNKS):
                     current = upcoming
 
+            if const_expr(SHARE_KV):
+                gpu.barrier()
             updates = [m_new_raw, l_new] + o_accs
             if const_expr(not SPARSE):
                 # The buffer bound handles the last prefetch. For flat
@@ -442,6 +451,6 @@ def build_mha_v4(
     launch.compile_hints = {
         "fast_fp_math": True,
         "unsafe_fp_math": True,
-        "llvm_options": {"enable-post-misched": False, "lsr-drop-solution": True},
+        "llvm_options": {"enable-post-misched": SHARE_KV, "lsr-drop-solution": True},
     }
     return launch

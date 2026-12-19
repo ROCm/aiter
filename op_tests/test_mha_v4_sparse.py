@@ -4106,8 +4106,11 @@ def test_mha_v4_sol_rejects_a_key_length_past_the_lut_capacity():
 
 
 @skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 sparse MHA v4")
-@parametrize("tile,per_head", [(64, True), (256, True), (64, False), (256, False)])
-def test_mha_v4_gfx1201_block_mask(tile, per_head):
+@parametrize(
+    "tile,per_head,heads",
+    [(64, True, 4), (256, True, 4), (64, False, 4), (256, False, 4), (64, True, 56)],
+)
+def test_mha_v4_gfx1201_block_mask(tile, per_head, heads):
     torch.manual_seed(23)
     formats = (AttentionFormat.BF16,) * 3
     modes = (AttentionScaleMode.NONE,) * 3
@@ -4116,7 +4119,7 @@ def test_mha_v4_gfx1201_block_mask(tile, per_head):
     assert mha_v4_block_tiles(operands, MHA_V4_SPARSE_MODE) == ((64, 64), (256, 64))
     assert not mha_v4_block_tiles(operands, MHA_V4_SOL_MODE)
     assert mha_v4_ragged_kv(operands, MHA_V4_SPARSE_MODE, (tile, 64))
-    batch, m, n, heads, hk = 2, tile + 13, 207, 4, 2
+    batch, m, n, hk = 2, tile + 13, 207, 2
     q, k, v = [
         torch.randn(batch, length, h, 128, device="cuda", dtype=torch.bfloat16)
         for length, h in [(m, heads), (n, hk), (n, hk)]
