@@ -7,6 +7,7 @@ from functools import lru_cache
 
 import torch
 
+from aiter.ops.triton.attention.sol_tilt import _TILT_LOGIT_UNIT
 from aiter.ops.triton.attention.utils import SOL_ATTN_FP8_VAR_DIVISOR
 
 from .kernels.mha_v4_gfx1201 import build_mha_v4
@@ -37,6 +38,7 @@ def _get_kernel(
     int8_qk,
     fp8_qk,
     range_cols,
+    tilt,
 ):
     # Keep compiled handles local to the device that compiled them.
     return build_mha_v4(
@@ -62,6 +64,8 @@ def _get_kernel(
         fp8_qk,
         SOL_ATTN_FP8_VAR_DIVISOR,
         range_cols,
+        tilt,
+        _TILT_LOGIT_UNIT,
     )
 
 
@@ -109,6 +113,7 @@ def _launch_mha_v4_bf16(
     q_tile=0,
     kv_tile=64,
     order=None,
+    tilt_shift=None,
     range_cols=0,
     mean_k_var=None,
     pooled=None
@@ -210,6 +215,7 @@ def _launch_mha_v4_bf16(
             scaled_qk and q.dtype == torch.int8,
             scaled_qk and q.dtype == torch.float8_e4m3fn,
             range_cols,
+            tilt_shift is not None,
         )
         # A zero-capacity LUT has no columns and never dereferences indices.
         dummy = dst
@@ -241,6 +247,9 @@ def _launch_mha_v4_bf16(
             ptr_arg(mean_v),
             ptr_arg(bitmap),
             ptr_arg(mean_k_var if mean_k_var is not None else dummy),
+            ptr_arg(tilt_shift if tilt_shift is not None else dummy),
+            mean_k.shape[0] - 1 if tilt_shift is not None else 0,
+            mean_k.stride(0) if tilt_shift is not None else 0,
             indices.numel() if lut is not None else 0,
             batch,
             m,

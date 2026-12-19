@@ -54,6 +54,8 @@ def build_mha_v4(
     fp8_qk,
     var_divisor,
     range_cols,
+    tilt,
+    tilt_unit,
 ):
     """Specialize the WMMA loop for the compute tile and logical LUT geometry."""
     BLOCK_M, BLOCK_N = block_m, block_n
@@ -102,6 +104,7 @@ def build_mha_v4(
     JENSEN = jensen
     SOL = sol
     RANGE_COLS = range_cols
+    TILT = tilt
     PRE_SCALE = SCALED_QK or SOL or scale <= 0.0
     SM_SCALE_LOG2E = LOG2E if PRE_SCALE else scale * LOG2E
     LN2 = math.log(2.0)
@@ -129,6 +132,9 @@ def build_mha_v4(
         MeanV: fx.Pointer,
         Bitmap: fx.Pointer,
         Variance: fx.Pointer,
+        Tilt: fx.Pointer,
+        tilt_rank: fx.Int32,
+        plane_stride: fx.Int32,
         capacity: fx.Int32,
         m: fx.Int32,
         n: fx.Int32,
@@ -272,6 +278,20 @@ def build_mha_v4(
                 )
         else:
             score_scale = fx.Float32(scale)
+
+        if const_expr(TILT):
+            word = lut_read(Tilt, fx.Int64(0))
+            vshift = (((word >> 8) & 255) ^ 128) - 128
+            if const_expr(fp8_qk):
+                sshift = ((word & 255) ^ 128) - 128
+                sigma = (
+                    score_scale * fx.Float32(tilt_unit) * fx.exp2(fx.Float32(sshift))
+                )
+            else:
+                sigma = fx.Float32(
+                    global_view(global_ptr(Tilt, fx.Float32), fx.Int64(1), 1).load()[0]
+                )
+            tilt_gain = sigma * fx.exp2(fx.Float32(vshift))
 
         def shared(offset, width, byte_qk=False):
             ptr = lds_qk if const_expr(byte_qk) else lds_kv
@@ -433,6 +453,50 @@ def build_mha_v4(
                     s_accs[acc] = s_accs[acc].to(fx.Float32)
             return flatten_scores(s_accs, num_s_accs=NUM_S_ACCS)
 
+        def accumulate_v(o_accs, p_vals, v_pieces):
+            if const_expr(SHARE_KV or TILT):
+                gpu.barrier()
+            if const_expr(FP8_V):
+                # E4M3 values are exactly representable in BF16 for the PV WMMA.
+                for i in range_constexpr(LOAD_BATCHES):
+                    v_pieces[i] = v_pieces[i].to(fx.Float32).to(elem_dtype)
+            stage(v_pieces, V_BASE, V_WIDTH, V_PARTS)
+            gpu.barrier()
+            probs = []
+            for i in range_constexpr(NUM_S_ACCS):
+                values = [p_vals[i * 8 + j] for j in range(8)]
+                probs.append(Vec.from_elements(values, fx.Float32).to(elem_dtype))
+
+            # Issue the next LDS gather before consuming the current
+            # fragments. Each half wave contributes eight adjacent keys.
+            def read_v(step, dc):
+                packs = []
+                for part in range_constexpr(BLOCK_N // 32):
+                    row = fx.Int64(part * 32 + step * 16) + klane * 8
+                    offset = fx.Int64(V_BASE + dc * 16) + lane16 + row * STRIDE
+                    elems = []
+                    for j in range_constexpr(8):
+                        elems.append(
+                            fx.ptr_load(lds_kv + fx.Int32(offset + j * STRIDE))
+                        )
+                    packs.append(Vec.from_elements(elems, elem_dtype))
+                return packs
+
+            current = read_v(0, 0)
+            for frag in range_constexpr(2 * D_CHUNKS):
+                dc = frag % D_CHUNKS
+                if const_expr(frag + 1 < 2 * D_CHUNKS):
+                    upcoming = read_v((frag + 1) // D_CHUNKS, (frag + 1) % D_CHUNKS)
+                for part in range_constexpr(BLOCK_N // 32):
+                    index = part * 2 + frag // D_CHUNKS
+                    o_accs[dc] = wmma_acc(current[part], probs[index], o_accs[dc])
+                if const_expr(frag + 1 < 2 * D_CHUNKS):
+                    current = upcoming
+
+            if const_expr(SHARE_KV or TILT):
+                gpu.barrier()
+            return o_accs
+
         def advance(state, kv_block_start, pooled, stop=None):
             m_running, l_running = state[0], state[1]
             o_accs = [state[2 + i] for i in range_constexpr(D_CHUNKS)]
@@ -567,47 +631,27 @@ def build_mha_v4(
             for dc in range_constexpr(D_CHUNKS):
                 o_accs[dc] = o_accs[dc] * corr_vec
 
-            if const_expr(SHARE_KV):
-                gpu.barrier()
-            if const_expr(FP8_V):
-                # E4M3 values are exactly representable in BF16 for the PV WMMA.
-                for i in range_constexpr(LOAD_BATCHES):
-                    v_pieces[i] = v_pieces[i].to(fx.Float32).to(elem_dtype)
-            stage(v_pieces, V_BASE, V_WIDTH, V_PARTS)
-            gpu.barrier()
-            probs = []
-            for i in range_constexpr(NUM_S_ACCS):
-                values = [p_vals[i * 8 + j] for j in range(8)]
-                probs.append(Vec.from_elements(values, fx.Float32).to(elem_dtype))
-
-            # Issue the next LDS gather before consuming the current
-            # fragments. Each half wave contributes eight adjacent keys.
-            def read_v(step, dc):
-                packs = []
-                for part in range_constexpr(BLOCK_N // 32):
-                    row = fx.Int64(part * 32 + step * 16) + klane * 8
-                    offset = fx.Int64(V_BASE + dc * 16) + lane16 + row * STRIDE
-                    elems = []
-                    for j in range_constexpr(8):
-                        elems.append(
-                            fx.ptr_load(lds_kv + fx.Int32(offset + j * STRIDE))
-                        )
-                    packs.append(Vec.from_elements(elems, elem_dtype))
-                return packs
-
-            current = read_v(0, 0)
-            for frag in range_constexpr(2 * D_CHUNKS):
-                dc = frag % D_CHUNKS
-                if const_expr(frag + 1 < 2 * D_CHUNKS):
-                    upcoming = read_v((frag + 1) // D_CHUNKS, (frag + 1) % D_CHUNKS)
-                for part in range_constexpr(BLOCK_N // 32):
-                    index = part * 2 + frag // D_CHUNKS
-                    o_accs[dc] = wmma_acc(current[part], probs[index], o_accs[dc])
-                if const_expr(frag + 1 < 2 * D_CHUNKS):
-                    current = upcoming
-
-            if const_expr(SHARE_KV):
-                gpu.barrier()
+            o_accs = accumulate_v(o_accs, p_vals, v_pieces)
+            if const_expr(pooled and TILT):
+                # Retain the pooled probabilities. Each plane only changes V.
+                for plane, prev in range(
+                    fx.Int64(1), fx.Int64(tilt_rank) + 1, fx.Int64(1), init=o_accs
+                ):
+                    offset = fx.Int64(plane) * fx.Int64(plane_stride)
+                    a_ptr = fx.add_offset(global_ptr(MeanK, QK_DTYPE), offset)
+                    b_ptr = fx.add_offset(global_ptr(MeanV, V_DTYPE), offset)
+                    a_pieces = fetch(a_ptr, kv_block_start, True)
+                    stage(a_pieces, 0, VEC_WIDTH, 1, SCALED_QK)
+                    gpu.barrier()
+                    b_pieces = fetch(b_ptr, kv_block_start, True)
+                    projection = scores(q_b_packs, SCALED_QK)
+                    weights = []
+                    for r in range_constexpr(NUM_S_VALS):
+                        weights.append(p_vals[r] * projection[r] * tilt_gain)
+                    tilted = yield accumulate_v(
+                        [prev[i] for i in range_constexpr(D_CHUNKS)], weights, b_pieces
+                    )
+                o_accs = tilted
             updates = [m_new_raw, l_new] + o_accs
             if const_expr(not SPARSE):
                 # The buffer bound handles the last prefetch. For flat
@@ -740,6 +784,9 @@ def build_mha_v4(
         MeanV: fx.Pointer,
         Bitmap: fx.Pointer,
         Variance: fx.Pointer,
+        Tilt: fx.Pointer,
+        tilt_rank: fx.Int32,
+        plane_stride: fx.Int32,
         capacity: fx.Int32,
         batch_size: fx.Int32,
         m: fx.Int32,
@@ -778,6 +825,9 @@ def build_mha_v4(
             MeanV,
             Bitmap,
             Variance,
+            Tilt,
+            tilt_rank,
+            plane_stride,
             capacity,
             m,
             n,

@@ -135,7 +135,23 @@ sizes for both calls. To split the Sol-Attn softmax into ranges, pass
 tiles (2048 tokens for 64-key tiles or 4096 for 128-key tiles). The default
 of zero keeps one range. Selection stays global. Each range combines exact
 and pooled blocks, then the kernel merges their softmax states in FP32
-without another launch. The final range may be short. Tilt is unsupported.
+without another launch. The final range may be short.
+
+For a low-rank correction to pooled values,
+pass `sol_tilt=(rank, k_plane_stride_bytes, params)` to `mha_v4_packed`.
+The correction leaves the pooled logits, exact blocks and LSE unchanged.
+
+Use the contiguous plane-zero views returned by the following producers.
+Keep all factor planes in the same allocation as their means. A clone of
+just the mean loses them. Ranks 1 through 64 are supported. The producers
+require one KV head per query head.
+
+| Q/K | V | Factor and parameter producers |
+|---|---|---|
+| FP8 | FP8 | `sol_tilt_factors` returns both means and the complete `sol_tilt` tuple |
+| INT8 | FP8 | `sol_tilt_planes` and `sol_tilt_valu_params(planes, q_descale, k_descale)` |
+| BF16 | BF16 or FP8 | `sol_tilt_planes` and `sol_tilt_scaled_params(planes, planes.v_plane_stride)` |
+
 For the optional Jensen correction, set `k_variance=True` in `sol_prepare`.
 Pass the returned `mean_k_var` to `mha_v4_packed`. This adds half the
 scaled score variance to each pooled logit. Exact blocks do not change.
