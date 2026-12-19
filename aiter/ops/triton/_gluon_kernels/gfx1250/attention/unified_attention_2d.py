@@ -1356,9 +1356,9 @@ class TDMGatherKVLoader:
             )
             return i * self.cfg.NUM_KV_BLOCKS + offs
         else:
-            # Clamp, as TDMKVLoader does: ids past the row are prefetches of tiles
-            # the loop never reads. A modulo by the runtime block_table_stride
-            # gave wrong outputs here on sliding-window spec-decode verify.
+            # Clamp to the sequence's last page: ids past it only feed masked keys or
+            # unused prefetches. A modulo by the runtime block_table_stride gave wrong
+            # outputs here on sliding-window spec-decode verify.
             offs = i * self.cfg.NUM_KV_BLOCKS + gl.arange(
                 0, self.cfg.NUM_KV_BLOCKS, layout=self.kv_cfg.gather_ids_layout
             )
@@ -3248,13 +3248,16 @@ def _unified_attention_gluon_kernel_2d(
     else:
         KVLoader: gl.constexpr = TDMGatherKVLoader
 
+    # Bound page ids by the sequence's pages, not the row: the row's padding names
+    # block 0, and a masked key still adds 0 * NaN when block 0 holds NaN.
+    seq_pages = gl.minimum((seq_len + BLOCK_SIZE - 1) // BLOCK_SIZE, block_table_stride)
     kv_loader = KVLoader.initialize(
         cfg,
         key_cache_ptr,
         value_cache_ptr,
         block_tables_ptr_shifted,
         kv_head_idx,
-        block_table_stride,
+        gl.maximum(seq_pages, 1),
         REMOVE_INDIRECT_ACCESS,
     )
 

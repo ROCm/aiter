@@ -309,6 +309,78 @@
       "TILE_SIZE_MIN": 128,
       "TILE_SIZE_MAX": 128
     },
+    "D_EQ_256.G_EQ_4.Q_RANGE_17_4096.DT_fp8_fp8": {
+      "BLOCK_M": 64,
+      "num_warps": 4,
+      "waves_per_eu": 1,
+      "LOOP_VARIANT": 2,
+      "NUM_BUFFERS": 2,
+      "TILE_SIZE_MIN": 256,
+      "TILE_SIZE_MAX": 256
+    },
+    "D_EQ_256.G_EQ_4.Q_RANGE_17_4096.SW.DT_fp8_fp8": {
+      "BLOCK_M": 64,
+      "num_warps": 4,
+      "waves_per_eu": 4,
+      "LOOP_VARIANT": 0,
+      "NUM_BUFFERS": 2,
+      "TILE_SIZE_MIN": 128,
+      "TILE_SIZE_MAX": 128
+    },
+    "D_EQ_256.G_EQ_4.Q_GEQ_17.DT_fp8_fp8": {
+      "BLOCK_M": 128,
+      "num_warps": 4,
+      "waves_per_eu": 1,
+      "LOOP_VARIANT": 1,
+      "NUM_BUFFERS": 2,
+      "TILE_SIZE_MIN": 128,
+      "TILE_SIZE_MAX": 128
+    },
+    "D_EQ_256.G_EQ_4.Q_GEQ_17.SW.DT_fp8_fp8": {
+      "BLOCK_M": 64,
+      "num_warps": 4,
+      "waves_per_eu": 4,
+      "LOOP_VARIANT": 0,
+      "NUM_BUFFERS": 2,
+      "TILE_SIZE_MIN": 128,
+      "TILE_SIZE_MAX": 128
+    },
+    "D_EQ_256.G_EQ_8.Q_RANGE_17_1024.DT_fp8_fp8": {
+      "BLOCK_M": 64,
+      "num_warps": 4,
+      "waves_per_eu": 1,
+      "LOOP_VARIANT": 2,
+      "NUM_BUFFERS": 2,
+      "TILE_SIZE_MIN": 256,
+      "TILE_SIZE_MAX": 256
+    },
+    "D_EQ_256.G_EQ_8.Q_RANGE_17_1024.SW.DT_fp8_fp8": {
+      "BLOCK_M": 64,
+      "num_warps": 4,
+      "waves_per_eu": 4,
+      "LOOP_VARIANT": 0,
+      "NUM_BUFFERS": 2,
+      "TILE_SIZE_MIN": 128,
+      "TILE_SIZE_MAX": 128
+    },
+    "D_EQ_256.G_EQ_8.Q_GEQ_17.DT_fp8_fp8": {
+      "BLOCK_M": 128,
+      "num_warps": 4,
+      "waves_per_eu": 1,
+      "LOOP_VARIANT": 1,
+      "NUM_BUFFERS": 2,
+      "TILE_SIZE_MIN": 128,
+      "TILE_SIZE_MAX": 128
+    },
+    "D_EQ_256.G_EQ_8.Q_GEQ_17.SW.DT_fp8_fp8": {
+      "BLOCK_M": 64,
+      "num_warps": 4,
+      "waves_per_eu": 4,
+      "LOOP_VARIANT": 0,
+      "NUM_BUFFERS": 2,
+      "TILE_SIZE_MIN": 128,
+      "TILE_SIZE_MAX": 128
+    },
     "any": {
       "BLOCK_M": 128,
       "num_warps": 4,
@@ -566,6 +638,39 @@
       "num_stages": 2,
       "waves_per_eu": 1,
       "MAX_QUERY_ROWS_PER_CU": 24
+    },
+    "D_EQ_256.G_EQ_4.Q_RANGE_17_512.SHUF.DT_fp8_fp8.BS_EQ_64": {
+      "BLOCK_M": 32,
+      "num_warps": 1,
+      "num_stages": 2,
+      "waves_per_eu": 1,
+      "PREFILL_MAX_2D_PRGMS": 160,
+      "PREFILL_MIN_KV": 2048,
+      "PREFILL_MIN_KV_PER_PRGM": 124
+    },
+    "D_EQ_256.G_EQ_4.Q_RANGE_513_2048.SHUF.DT_fp8_fp8.BS_EQ_64": {
+      "BLOCK_M": 64,
+      "num_warps": 2,
+      "num_stages": 2,
+      "waves_per_eu": 1,
+      "PREFILL_MAX_2D_PRGMS": 160,
+      "PREFILL_MIN_KV": 2048,
+      "PREFILL_MIN_KV_PER_PRGM": 124
+    },
+    "D_EQ_256.G_EQ_8.Q_EQ_4.SHUF.DT_fp8_fp8.BS_EQ_64": {
+      "BLOCK_M": 32,
+      "num_warps": 1,
+      "num_stages": 2,
+      "waves_per_eu": 1
+    },
+    "D_EQ_256.G_EQ_8.Q_RANGE_17_512.SHUF.DT_fp8_fp8.BS_EQ_64": {
+      "BLOCK_M": 32,
+      "num_warps": 1,
+      "num_stages": 2,
+      "waves_per_eu": 1,
+      "PREFILL_MAX_2D_PRGMS": 160,
+      "PREFILL_MIN_KV": 2048,
+      "PREFILL_MIN_KV_PER_PRGM": 124
     },
     "any": {
       "BLOCK_M": 16,
