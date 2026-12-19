@@ -972,6 +972,24 @@ def summarize(title: str, rows: list) -> None:
     aiter.logger.info("%s (markdown):\n%s", title, df.to_markdown(index=False))
 
 
+# pytest nodes of the gfx1250 CI manifest; main() runs the full shape lists.
+def _require_gfx1250():
+    if get_gfx_runtime() != "gfx1250":
+        pytest.skip(f"gfx1250 only, got {get_gfx_runtime()}")
+
+
+@pytest.mark.parametrize("case", COMPUTE_CASES[:3])
+def test_gfx1250_batched_gemm_a8w8_compute_kernel(case):
+    _require_gfx1250()
+    test_batched_gemm_a8w8_compute(*case)
+
+
+@pytest.mark.parametrize("m", [48, 2048])
+def test_gfx1250_woa_fused_quant_epilogue_bit_exact(m):
+    _require_gfx1250()
+    assert test_woa_fused_quant_epilogue(2, m, 1024, 4096) == (0, 0)
+
+
 def main():
     gfx = get_gfx_runtime()
     arch = base_gfx_arch(gfx)
