@@ -236,18 +236,22 @@ def _compile_stage1(
         raise ValueError("Stage-1 topk must be in [1,16]")
     if BN != 256 or BM not in (32, 64, 128):
         raise ValueError("Stage-1 requires BN=256 and BM in (32, 64, 128)")
-    if activation not in ("silu", "situv2"):
-        raise ValueError("Stage-1 activation must be silu or situv2")
+    if activation not in ("silu", "situv2", "swigluoai"):
+        raise ValueError(
+            f"Stage-1 activation must be silu, situv2 or swigluoai, got {activation!r}"
+        )
+    if activation == "swigluoai" and swiglu_limit is None:
+        raise ValueError("Stage-1 swigluoai needs a positive swiglu_limit")
     situ_beta, situ_linear_beta = float(situ_beta), float(situ_linear_beta)
     if activation == "situv2" and any(
         not math.isfinite(v) or v <= 0 for v in (situ_beta, situ_linear_beta)
     ):
         raise ValueError("Stage-1 situv2 requires finite positive beta / linear_beta")
     if swiglu_limit is not None and (
-        activation != "silu" or not float(swiglu_limit) > 0.0
+        activation == "situv2" or not float(swiglu_limit) > 0.0
     ):
         raise ValueError(
-            "Stage-1 swiglu_limit applies to silu only and must be positive"
+            "Stage-1 swiglu_limit applies to silu and swigluoai and must be positive"
         )
     # Keep the progress grid resident even when token capacity grows.
     MAX_TOKENS = int(layout.max_tokens)
