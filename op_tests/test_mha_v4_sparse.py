@@ -27,7 +27,7 @@ import torch._dynamo
 import aiter
 from aiter import dtypes
 from aiter.jit.core import AITER_ROOT_DIR
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.mha_v4 import (
     MHA_V4_SOL_MODE,
     MHA_V4_SPARSE_MODE,
@@ -315,14 +315,16 @@ def test_mha_v4_packed_rejects_a_lut_without_its_block_tile(pooled):
 def test_mha_v4_rejects_wrong_block_mask_shape():
     q = torch.zeros((1, 256, 2, 128), dtype=torch.bfloat16)
     mask = torch.ones((1, 2, 1, 1), dtype=torch.bool)
+    # Use a supported recipe so geometry selection reaches the mask check.
+    fmt = AttentionFormat.BF16 if get_gfx_runtime() == "gfx1201" else FP8
     with expect_raises(ValueError, match="block_mask must have shape"):
         mha_v4(
             q,
             q,
             q,
-            FP8,
-            FP8,
-            FP8,
+            fmt,
+            fmt,
+            fmt,
             block_mask=mask,
         )
 
@@ -4103,7 +4105,142 @@ def test_mha_v4_sol_rejects_a_key_length_past_the_lut_capacity():
         run(capacity + 1)
 
 
-_SPARSE_BENCH_GFX = ["gfx950"]
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 sparse MHA v4")
+@parametrize("tile,per_head", [(64, True), (256, True), (64, False), (256, False)])
+def test_mha_v4_gfx1201_block_mask(tile, per_head):
+    torch.manual_seed(23)
+    formats = (AttentionFormat.BF16,) * 3
+    modes = (AttentionScaleMode.NONE,) * 3
+    operands = mha_v4_operands(*formats, *modes)
+    assert mha_v4_block_tile(operands, MHA_V4_SPARSE_MODE) == (256, 64)
+    assert mha_v4_block_tiles(operands, MHA_V4_SPARSE_MODE) == ((64, 64), (256, 64))
+    assert not mha_v4_block_tiles(operands, MHA_V4_SOL_MODE)
+    assert mha_v4_ragged_kv(operands, MHA_V4_SPARSE_MODE, (tile, 64))
+    batch, m, n, heads, hk = 2, tile + 13, 207, 4, 2
+    q, k, v = [
+        torch.randn(batch, length, h, 128, device="cuda", dtype=torch.bfloat16)
+        for length, h in [(m, heads), (n, hk), (n, hk)]
+    ]
+    mask = torch.rand(batch, heads, 2, 4, device=q.device) > 0.5
+    mask[0, 0, 0] = False
+    mask[0, 0, 1] = False
+    mask[0, 0, 1, -1] = True
+    mask[1, 0, :, ::2] = True
+    mask[1, 0, :, 1::2] = False
+    if not per_head:
+        mask = mask[:, 0]
+    scale = 0.125
+    result = torch.full_like(q, torch.nan)
+    out, lse = mha_v4(
+        q,
+        k,
+        v,
+        *formats,
+        block_mask=mask,
+        block_tile=None if tile == 256 else (tile, 64),
+        softmax_scale=scale,
+        return_lse=True,
+        out=result,
+    )
+    assert out is result
+    expanded = mask if per_head else mask[:, None]
+    keep = expanded.repeat_interleave(tile, 2).repeat_interleave(64, 3)[:, :, :m, :n]
+    keys, values = [
+        t.float().transpose(1, 2).repeat_interleave(heads // hk, 1) for t in (k, v)
+    ]
+    scores = q.transpose(1, 2).float() @ keys.transpose(-1, -2) * scale
+    scores.masked_fill_(~keep, -torch.inf)
+    ref = (scores.softmax(-1).nan_to_num() @ values).transpose(1, 2)
+    assert torch.isfinite(out).all() and not out[0, :tile, 0].count_nonzero()
+    assert torch.isneginf(lse[0, 0, :tile]).all()
+    err = checkAllclose(
+        ref,
+        out.float(),
+        atol=0.01,
+        rtol=0.01,
+        tol_err_ratio=0,
+        msg="gfx1201 sparse BF16",
+    )
+    assert err == 0
+    torch.testing.assert_close(lse, scores.logsumexp(-1), atol=2e-5, rtol=2e-5)
+    idx, start, count = block_attn_mask_to_ragged_lut(mask, num_heads=heads)
+    lse_out = torch.full_like(lse, torch.nan)
+    packed, actual_lse = mha_v4_packed(
+        q,
+        k,
+        v,
+        q,
+        k,
+        v,
+        *formats,
+        *modes,
+        softmax_scale=scale,
+        kv_block_indices=idx,
+        lut_start=start,
+        lut_count=count,
+        block_tile=(tile, 64),
+        return_lse=True,
+        lse=lse_out,
+    )
+    assert actual_lse is lse_out
+    torch.testing.assert_close(actual_lse, lse, atol=0, rtol=0)
+    torch.testing.assert_close(packed, out, atol=0, rtol=0)
+
+
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 sparse MHA v4")
+def test_mha_v4_gfx1201_sparse_compile():
+    q, k, v = torch.randn(3, 1, 128, 2, 128, device="cuda", dtype=torch.bfloat16)
+    formats = (AttentionFormat.BF16,) * 3
+    mask = torch.ones(1, 2, 2, device=q.device, dtype=torch.bool)
+
+    def forward(q, k, v, mask):
+        return mha_v4(q, k, v, *formats, block_mask=mask, block_tile=(64, 64))
+
+    compiled = torch.compile(forward, fullgraph=True, backend="eager")
+    dense = mha_v4(q, k, v, *formats)
+    torch.testing.assert_close(compiled(q, k, v, mask), dense, atol=0.01, rtol=0.01)
+    assert not compiled(q, k, v, ~mask).count_nonzero()
+
+
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 sparse MHA v4")
+def test_mha_v4_gfx1201_sparse_packed_bounds():
+    q = torch.randn(1, 128, 1, 128, device="cuda", dtype=torch.bfloat16)
+    formats = (AttentionFormat.BF16,) * 3
+    modes = (AttentionScaleMode.NONE,) * 3
+
+    def packed(indices, start, count):
+        return mha_v4_packed(
+            q,
+            q,
+            q,
+            q,
+            q,
+            q,
+            *formats,
+            *modes,
+            kv_block_indices=indices,
+            lut_start=start,
+            lut_count=count,
+            block_tile=(256, 64),
+        )
+
+    start = torch.zeros(1, device=q.device, dtype=torch.int32)
+    idx = start.repeat(2)
+    assert not packed(idx[:0], start, start).count_nonzero()
+    with expect_raises(ValueError, match="int32 LUT"):
+        packed(idx.long(), start, start)
+    with expect_raises(ValueError, match="LUT size"):
+        packed(idx, start, idx)
+    with mock.patch.dict(os.environ, {"AITER_MHA_V4_VALIDATE_LUT": "1"}):
+        with expect_raises(ValueError, match="bounds"):
+            packed(idx, start + 1, start + 2)
+        with expect_raises(ValueError, match="strictly increasing"):
+            packed(idx, start, start + 2)
+        with expect_raises(ValueError, match="LUT column"):
+            packed(idx + 2, start, start + 1)
+
+
+_SPARSE_BENCH_GFX = ["gfx950", "gfx1201"]
 _SPARSE_BENCH_Q_TILE = 256
 
 
@@ -4203,7 +4340,7 @@ def benchmark_mha_v4_sparse(batch, sequence_q, sequence_k, heads, density, dtype
 
 
 def main():
-    if get_gfx() not in _SPARSE_BENCH_GFX:
+    if get_gfx_runtime() not in _SPARSE_BENCH_GFX:
         aiter.logger.warning(
             "MHA v4 block-sparse benchmark unsupported on %s; skipping", get_gfx()
         )

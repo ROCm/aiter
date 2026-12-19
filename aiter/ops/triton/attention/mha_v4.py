@@ -8,8 +8,8 @@ from aiter.ops.triton._triton_kernels.attention.mha_v4 import _mha_v4_bf16_fwd
 from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 
 
-def _launch_bf16(q, k, v, out, lse, softmax_scale):
-    """Launch dense, noncausal gfx1201 MHA v4 on contiguous BF16 BSHD tensors."""
+def _launch_bf16(q, k, v, out, lse, softmax_scale, *, lut=None, q_tile=0):
+    """Launch dense or block-sparse noncausal gfx1201 MHA v4 on contiguous BF16 BSHD tensors."""
     batch, m, hq, d = q.shape
     n, hk = k.shape[1:3]
     if not q.is_cuda or any(t.device != q.device for t in (k, v, out)):
@@ -48,6 +48,9 @@ def _launch_bf16(q, k, v, out, lse, softmax_scale):
             config = table["narrow"]
         elif n <= table["short_max"]:
             config = table["short"]
+        if lut is not None:
+            config = table["sparse"]
+        indices, starts, counts = lut if lut is not None else (None, None, None)
         grid = (triton.cdiv(m, config["BLOCK_M"]), batch * hq)
         _mha_v4_bf16_fwd[grid](
             q,
@@ -55,12 +58,17 @@ def _launch_bf16(q, k, v, out, lse, softmax_scale):
             v,
             out,
             lse,
+            indices,
+            starts,
+            counts,
+            indices.numel() if indices is not None else 0,
             m,
             n,
             hq,
             hq // hk,
             softmax_scale,
             D=d,
+            Q_TILE=q_tile,
             FULL_N=n % config["BLOCK_N"] == 0,
             WIDE=max(q.numel(), k.numel()) >= 2**31,
             WRITE_LSE=lse is not None,

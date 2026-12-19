@@ -8,7 +8,9 @@ from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 
 @triton.jit
-def _dense_step(q, K, V, offsets, n, scale, acc, maximum, denom, N, MASK: tl.constexpr):
+def _attention_step(
+    q, K, V, offsets, n, scale, acc, maximum, denom, N, MASK: tl.constexpr
+):
     if MASK:
         k = tl.load(K + offsets, mask=n[:, None] < N, other=0.0)
     else:
@@ -33,6 +35,7 @@ _repr = make_kernel_repr(
     [
         "D",
         "FULL_N",
+        "Q_TILE",
         "WIDE",
         "WRITE_LSE",
         "BLOCK_M",
@@ -50,6 +53,10 @@ def _mha_v4_bf16_fwd(
     V,
     Out,
     Lse,
+    Indices,
+    Starts,
+    Counts,
+    capacity,
     M,
     N,
     HQ,
@@ -57,6 +64,7 @@ def _mha_v4_bf16_fwd(
     softmax_scale,
     D: tl.constexpr,
     FULL_N: tl.constexpr,
+    Q_TILE: tl.constexpr,
     WIDE: tl.constexpr,
     WRITE_LSE: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -76,28 +84,71 @@ def _mha_v4_bf16_fwd(
     acc = tl.zeros((BLOCK_M, D), tl.float32)
     denom = tl.zeros((BLOCK_M,), tl.float32)
     maximum = tl.full((BLOCK_M,), -float("inf"), tl.float32)
-    # Only the last key tile can require masking.
-    end = N if FULL_N else N // BLOCK_N * BLOCK_N
-    for start in range(0, end, BLOCK_N):
-        kv = ki + start.to(index_ty) * hk * D
-        acc, maximum, denom = _dense_step(
-            q, K, V, kv[:, None] + d[None, :], n, scale, acc, maximum, denom, N, False
+    if Q_TILE:
+        # A mask row can cover several query programs.
+        row = bh * tl.cdiv(M, Q_TILE) + tl.program_id(0) // (Q_TILE // BLOCK_M)
+        first = tl.load(Starts + row)
+        count = tl.load(Counts + row)
+        cols = tl.cdiv(N, BLOCK_N)
+        valid = (
+            (first >= 0)
+            & (count >= 0)
+            & (count <= cols)
+            & (first <= capacity - tl.maximum(count, 0))
         )
-    if not FULL_N:
-        kv = ki + tl.cast(end, index_ty) * hk * D
-        acc, maximum, denom = _dense_step(
-            q,
-            K,
-            V,
-            kv[:, None] + d[None, :],
-            end + n,
-            scale,
-            acc,
-            maximum,
-            denom,
-            N,
-            True,
-        )
+        for i in range(tl.where(valid, count, 0)):
+            col = tl.load(Indices + first + i)
+            col = tl.maximum(0, tl.minimum(col, cols - 1))
+            start = col * BLOCK_N
+            kv = ki + start.to(index_ty) * hk * D
+            acc, maximum, denom = _attention_step(
+                q,
+                K,
+                V,
+                kv[:, None] + d[None, :],
+                start + n,
+                scale,
+                acc,
+                maximum,
+                denom,
+                N,
+                not FULL_N,
+            )
+        # All-zero rows produce zero output and -inf LSE.
+        denom = tl.where(denom == 0, 1.0, denom)
+    else:
+        # Only the last key tile can require masking.
+        end = N if FULL_N else N // BLOCK_N * BLOCK_N
+        for start in range(0, end, BLOCK_N):
+            kv = ki + start.to(index_ty) * hk * D
+            acc, maximum, denom = _attention_step(
+                q,
+                K,
+                V,
+                kv[:, None] + d[None, :],
+                n,
+                scale,
+                acc,
+                maximum,
+                denom,
+                N,
+                False,
+            )
+        if not FULL_N:
+            kv = ki + tl.cast(end, index_ty) * hk * D
+            acc, maximum, denom = _attention_step(
+                q,
+                K,
+                V,
+                kv[:, None] + d[None, :],
+                end + n,
+                scale,
+                acc,
+                maximum,
+                denom,
+                N,
+                True,
+            )
     tl.store(
         Out + qi[:, None] + d[None, :],
         acc * (1.0 / denom)[:, None],

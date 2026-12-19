@@ -20,5 +20,11 @@
         "BLOCK_N": 64,
         "num_warps": 4,
         "num_stages": 1
+    },
+    "sparse": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 64,
+        "num_warps": 4,
+        "num_stages": 1
     }
 }
