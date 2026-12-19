@@ -427,8 +427,9 @@ EMPTY_SEQ_ROUTES = ("k5", "reg", "fused", "affine")
 @benchmark()
 def test_kda_chunk_fwd_empty_seq(h, d, route, with_state):
     """Varlen batch with zero-length sequences at the start, in the middle and
-    at the end, on every recurrence route (``affine`` is dense only, so a varlen
-    call falls back to ``k5``). The outputs of the non-empty sequences match the
+    at the end, on every recurrence route (varlen ``affine`` serves only the
+    training forward, ``test_kda_chunk_fwd_affine_state``, so this call falls
+    back to ``k5``). The outputs of the non-empty sequences match the
     fp32 reference run per sequence; an empty sequence's final state is its
     initial state (zeros without one)."""
     lens = EMPTY_SEQ_LENS
@@ -495,6 +496,95 @@ def test_kda_chunk_fwd_empty_seq(h, d, route, with_state):
                 fs[i], s_ref[i]
             ), f"{route}: empty sequence {i} final state differs from its initial state"
     return {"gfx": get_gfx_runtime(), "o err": err, "state err": s_err}
+
+
+AFFINE_STATE_LENS = (
+    (0, 700, 0, 65, 1, 130, 0),
+    (1, 63, 64, 65, 127, 129, 4000),
+    (5000, 1, 0),
+)
+AFFINE_STATE_SLOTS = (None, 1, 3, 64)
+
+
+@benchmark()
+def test_kda_chunk_fwd_affine_state(h, d, lens, slots, device_tables):
+    """The varlen training forward (``return_state``) on the affine route:
+    o and the final state of every sequence match the fp32 reference run per
+    sequence, and o / final state / ``(h, v_new)`` match the K5 route on every
+    real chunk and token. ``slots`` pins the target segment count (``None``:
+    the cost model's), from one segment per sequence to more slots than
+    chunks (empty segments)."""
+    n, t = len(lens), sum(lens)
+    scale = d**-0.5
+    x, kw = make_inputs(1, t, h, d, dtypes.bf16, "kimi")
+    bounds = [0]
+    for ln in lens:
+        bounds.append(bounds[-1] + ln)
+    cu = torch.tensor(bounds, dtype=torch.int32)
+    real = sum((ln + CHUNK - 1) // CHUNK for ln in lens)
+
+    o_ref = torch.zeros(1, t, h, d, dtype=dtypes.fp32)
+    s_ref = torch.zeros(n, h, d, d, dtype=dtypes.fp32)
+    for i, ln in enumerate(lens):
+        if ln:
+            a, b = bounds[i], bounds[i + 1]
+            o_i, s_i = run_torch(
+                **{nm: x[nm][:, a:b] for nm in ("q", "k", "v", "g", "beta")},
+                **kw,
+                scale=scale,
+            )
+            o_ref[:, a:b] = o_i
+            s_ref[i] = s_i[0]
+
+    def run(route):
+        cfg = {"k5_bv": 64, "diag_mfma": True, "out_bv": 128, "rec": route}
+        o, fs, _, state = chunk_kda_fwd_flydsl(
+            **x,
+            **kw,
+            scale=scale,
+            output_final_state=True,
+            cu_seqlens=cu,
+            config=cfg,
+            device_tables=device_tables,
+            return_intermediates=True,
+            return_state=True,
+        )
+        assert state is not None, f"{route}: no fwd_state"
+        return o, fs, state[0][:, :real], state[1]
+
+    pick = fwd_mod.affine_varlen_slots
+    if slots is not None:
+        fwd_mod.affine_varlen_slots = lambda *a, **k: slots
+    try:
+        got = run("affine")
+    finally:
+        fwd_mod.affine_varlen_slots = pick
+    want = run("k5")
+    tag = f"[h={h} lens={lens} slots={slots} device_tables={device_tables}]"
+    ret = {"gfx": get_gfx_runtime()}
+    for name, a, r in (("o", got[0], o_ref), ("final state", got[1], s_ref)):
+        assert torch.isfinite(a).all(), f"affine {name} not finite {tag}"
+        err = checkAllclose(
+            r,
+            a.to(dtypes.fp32),
+            rtol=2e-2,
+            atol=2e-2,
+            tol_err_ratio=1e-3,
+            msg=f"affine varlen state {name} vs fp32 {tag}",
+        )
+        assert err <= 1e-3, f"affine {name} {err:.2%} outside rtol/atol {tag}"
+        ret[f"{name} err"] = err
+    for name, a, r in zip(("o", "final state", "h", "v_new"), got, want):
+        err = checkAllclose(
+            r.float(),
+            a.float(),
+            rtol=2e-2,
+            atol=2e-2,
+            tol_err_ratio=1e-3,
+            msg=f"affine vs k5 {name} {tag}",
+        )
+        assert err <= 1e-3, f"affine vs k5 {name} {err:.2%} outside rtol/atol {tag}"
+    return ret
 
 
 def main():
@@ -600,6 +690,20 @@ def main():
         ]
         aiter.logger.info(
             "kda chunk fwd empty-sequence varlen (markdown):\n%s",
+            pd.DataFrame(df).to_markdown(index=False),
+        )
+        df = [
+            test_kda_chunk_fwd_affine_state(h, d, lens, slots, dt)
+            for h, d, lens, slots, dt in itertools.product(
+                args.heads,
+                args.head_dim,
+                AFFINE_STATE_LENS,
+                AFFINE_STATE_SLOTS,
+                (False, True),
+            )
+        ]
+        aiter.logger.info(
+            "kda chunk fwd varlen affine training state (markdown):\n%s",
             pd.DataFrame(df).to_markdown(index=False),
         )
         df = [

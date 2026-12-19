@@ -25,8 +25,11 @@ the final state after the last; ``"rec"`` replays the segments from there in
 parallel.
 
 Inputs are the prepare outputs ``kg / w / u`` (bf16, token-major
-``[B, T, H, *]``) and ``g_cumsum`` (fp32 log2, ``[B, T, H, K]``); dense
-batches only (varlen stays on K5).
+``[B, T, H, *]``) and ``g_cumsum`` (fp32 log2, ``[B, T, H, K]``). Packed
+(varlen) sequences: ``compile_affine_seg_tables`` cuts each sequence into a
+number of segments that follows its length and lists them as varlen
+sequences ("slots"); the ``varlen`` variants of ``"ab"`` and the scan run on
+those slots, and ``compile_recurrence`` replays them as varlen sequences.
 """
 
 import functools
@@ -34,6 +37,9 @@ import functools
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
+
+from .kda_chunk_fwd import _min, _sel, ldg_i32
+from .kda_chunk_fwd_varlen import sti
 
 BT = 64
 K = 128
@@ -88,21 +94,36 @@ def _lds_helpers(lds_base, BF, I16):
 
 
 @functools.cache
-def compile_seg_rec(H: int, mode: str, use_h0: bool, bv: int = 64, num_xcds: int = 8):
+def compile_seg_rec(
+    H: int,
+    mode: str,
+    use_h0: bool,
+    bv: int = 64,
+    num_xcds: int = 8,
+    varlen: bool = False,
+    store_last: bool = True,
+):
     """Segment recurrence (see the module docstring); dense ``[B, T, H, *]``.
 
-    Launch: ``(kg, w, u, gk, h0, hs, vn, a_out, b_out, T, L, n_seg, NBH,
-    stream)``: grid ``(V // bv, n_seg * NBH)``. ``"rec"``: h0 fp32
+    Launch: ``(kg, w, u, gk, h0, hs, vn, a_out, b_out, seg_cu, seg_last, T, L,
+    n_seg, NBH, stream)``: grid ``(V // bv, n_seg * NBH)``. ``"rec"``: h0 fp32
     ``[n_seg * NBH, V, K]`` (entry states; unused without ``use_h0``), hs bf16
     ``[B, NT, H, V, K]``, vn bf16 ``[B, H, T, V]``. ``"ab"``: a_out bf16
     ``[n_seg * NBH, K, K]`` (row-major ``A``), b_out fp32
     ``[n_seg * NBH, V, K]`` (``B^T``).
+
+    ``varlen`` (``"ab"`` only, B = 1): the segments are the slots of
+    ``compile_affine_seg_tables`` (``seg_cu`` / ``seg_last``), ``n_seg`` = 1
+    and ``NBH`` = slots * H; rows ``[slot][h]``. Without ``store_last`` the
+    last slot of each sequence (whose map only the final state needs) is
+    skipped: its rows get the identity map.
     """
     from flydsl.expr import rocdl
     from flydsl.expr.typing import T as TT
 
     assert mode in ("rec", "ab"), mode
     assert bv in (16, 32, 64), bv
+    assert mode == "ab" or not varlen
     AB = mode == "ab"
     NV = V // bv
     NW = bv // 16  # waves; each owns 16 V columns
@@ -142,6 +163,8 @@ def compile_seg_rec(H: int, mode: str, use_h0: bool, bv: int = 64, num_xcds: int
         vn: fx.Tensor,
         a_out: fx.Tensor,
         b_out: fx.Tensor,
+        seg_cu: fx.Tensor,
+        seg_last: fx.Tensor,
         T: fx.Int32,
         L: fx.Int32,
         n_seg: fx.Int32,
@@ -161,25 +184,46 @@ def compile_seg_rec(H: int, mode: str, use_h0: bool, bv: int = 64, num_xcds: int
         )
         i_v = pid % NV
         rest = pid // NV
-        seg = rest % n_seg
-        i_nh = rest // n_seg
-        i_sn = seg * (fx.Int32(fx.grid_dim.y) // n_seg) + i_nh  # [seg][nh] row
-        n = i_nh // H
-        h = i_nh % H
         tid = fx.thread_idx.x
         wid = tid // 64
         lane = tid % 64
         l16 = lane % 16
         l4 = lane // 16
-        bos = n * T
-        T_loc = T
-        NT = (T + (BT - 1)) // BT
-        boh = n * NT
-        vn_base = (fx.Int64(n) * H + fx.Int64(h)) * fx.Int64(T) * V
-        c_lo = seg * L
-        c_hi = c_lo + L
-        c_hi = (c_hi < NT).select(c_hi, NT)
-        n_loc = c_hi - c_lo
+        if const_expr(varlen):
+            # Slot j as one varlen sequence; an empty slot (bos may be T)
+            # reads from token 0 instead and writes the identity map.
+            i_sn = rest  # [slot][h] row
+            j = rest // H
+            h = rest % H
+            sc_v = _flat(seg_cu, None)
+            bos = ldg_i32(sc_v, j)
+            T_loc = ldg_i32(sc_v, j + 1) - bos
+            bos = (T_loc > 0).select(bos, fx.Int32(0))
+            T_cl = (T_loc > 0).select(T_loc, fx.Int32(1))
+            NT = (T_loc + (BT - 1)) // BT
+            boh = fx.Int32(0)
+            vn_base = fx.Int64(0)
+            c_lo = fx.Int32(0)
+            c_hi = NT
+            n_loc = NT
+            if const_expr(not store_last):
+                n_loc = (ldg_i32(_flat(seg_last, None), j) != 0).select(fx.Int32(0), NT)
+        else:
+            seg = rest % n_seg
+            i_nh = rest // n_seg
+            i_sn = seg * (fx.Int32(fx.grid_dim.y) // n_seg) + i_nh  # [seg][nh] row
+            n = i_nh // H
+            h = i_nh % H
+            bos = n * T
+            T_loc = T
+            T_cl = T
+            NT = (T + (BT - 1)) // BT
+            boh = n * NT
+            vn_base = (fx.Int64(n) * H + fx.Int64(h)) * fx.Int64(T) * V
+            c_lo = seg * L
+            c_hi = c_lo + L
+            c_hi = (c_hi < NT).select(c_hi, NT)
+            n_loc = c_hi - c_lo
         bos_s = fx.Int64(bos)
         col = i_v * bv + wid * 16 + l16  # this lane's V column
 
@@ -188,7 +232,8 @@ def compile_seg_rec(H: int, mode: str, use_h0: bool, bv: int = 64, num_xcds: int
         lptr, lload4 = _lds_helpers(lds_base, BF, I16)
 
         def clamp(row):
-            return (row < T_loc).select(row, fx.Int32(0))
+            # Loads only; T_cl >= 1, so an empty slot reads its token 0.
+            return (row < T_cl).select(row, fx.Int32(0))
 
         cp8 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), BF)
         cpf4 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.Float32)
@@ -238,7 +283,7 @@ def compile_seg_rec(H: int, mode: str, use_h0: bool, bv: int = 64, num_xcds: int
                         )
                     )
             end = t0 + BT
-            last = clamp((end < T_loc).select(end, T_loc) - 1)
+            last = clamp((end < T_cl).select(end, T_cl) - 1)
             out.append(_load_vec(cpf4, fx.slice(gk3, (last, g_q, None)), 4, fx.Float32))
             return out
 
@@ -479,35 +524,49 @@ def compile_seg_rec(H: int, mode: str, use_h0: bool, bv: int = 64, num_xcds: int
         vn: fx.Tensor,
         a_out: fx.Tensor,
         b_out: fx.Tensor,
+        seg_cu: fx.Tensor,
+        seg_last: fx.Tensor,
         T: fx.Int32,
         L: fx.Int32,
         n_seg: fx.Int32,
         NBH: fx.Int32,
         stream: fx.Stream,
     ):
-        kernel(kg, w, u, gk, h0, hs, vn, a_out, b_out, T, L, n_seg).launch(
-            grid=(NV, n_seg * NBH, 1), block=(NTH, 1, 1), stream=stream
-        )
+        kernel(
+            kg, w, u, gk, h0, hs, vn, a_out, b_out, seg_cu, seg_last, T, L, n_seg
+        ).launch(grid=(NV, n_seg * NBH, 1), block=(NTH, 1, 1), stream=stream)
 
     return launch
 
 
 @functools.cache
-def compile_affine_scan(use_h0: bool, store_fs: bool, bv: int = 64, nm: int = 1):
+def compile_affine_scan(
+    use_h0: bool,
+    store_fs: bool,
+    bv: int = 64,
+    nm: int = 1,
+    varlen: bool = False,
+    H: int = 0,
+):
     """Serial scan over a state's segments: ``E <- A bf16(E) + B``.
 
-    Launch: ``(a, b, h0, fs, n_seg, NBH, stream)``, grid ``(V // bv, NBH)``:
-    a bf16 ``[n_seg * NBH, K, K]``, b fp32 ``[n_seg * NBH, V, K]`` (``B^T``;
-    overwritten with each segment's entry state ``E^T``), h0 / fs fp32
-    ``[NBH, V, K]``. ``bv // 16 * nm`` waves: each owns 16 V columns and
-    ``K // 16 // nm`` 16-row blocks of ``E`` in the MFMA accumulator layout;
-    with ``nm > 1`` the waves of a column group exchange bf16 ``E`` through
-    LDS. ``A`` (bf16) is staged in LDS a segment ahead. The products and
-    their order do not depend on ``bv`` / ``nm``.
+    Launch: ``(a, b, h0, fs, seq_seg, n_seg, NBH, stream)``, grid
+    ``(V // bv, NBH)``: a bf16 ``[n_seg * NBH, K, K]``, b fp32
+    ``[n_seg * NBH, V, K]`` (``B^T``; overwritten with each segment's entry
+    state ``E^T``), h0 / fs fp32 ``[NBH, V, K]``. ``bv // 16 * nm`` waves:
+    each owns 16 V columns and ``K // 16 // nm`` 16-row blocks of ``E`` in the
+    MFMA accumulator layout; with ``nm > 1`` the waves of a column group
+    exchange bf16 ``E`` through LDS. ``A`` (bf16) is staged in LDS a segment
+    ahead. The products and their order do not depend on ``bv`` / ``nm``.
+
+    ``varlen`` (``H`` heads): a / b hold the ``[slot][h]`` rows of
+    ``compile_affine_seg_tables``' slots and state ``n * H + h`` walks slots
+    ``seq_seg[n] .. seq_seg[n + 1] - 1``; ``n_seg`` is unused.
     """
     from flydsl.expr import rocdl
     from flydsl.expr.typing import T as TT
 
+    assert H > 0 or not varlen
     NV = V // bv
     NC = bv // 16
     NW = NC * nm
@@ -528,11 +587,27 @@ def compile_affine_scan(use_h0: bool, store_fs: bool, bv: int = 64, nm: int = 1)
 
     @flyc.kernel(name="kda_fwd_affine_scan_flydsl")
     def kernel(
-        a: fx.Tensor, b: fx.Tensor, h0: fx.Tensor, fs: fx.Tensor, n_seg: fx.Int32
+        a: fx.Tensor,
+        b: fx.Tensor,
+        h0: fx.Tensor,
+        fs: fx.Tensor,
+        seq_seg: fx.Tensor,
+        n_seg: fx.Int32,
     ):
         i_v = fx.Int32(fx.block_idx.x)
         i_nh = fx.Int32(fx.block_idx.y)
         NBH = fx.Int32(fx.grid_dim.y)
+        # Row of segment s: (r0 + s) * r_mul + r_add.
+        if const_expr(varlen):
+            ss_v = _flat(seq_seg, None)
+            r0 = ldg_i32(ss_v, i_nh // H)
+            n_seg = ldg_i32(ss_v, i_nh // H + 1) - r0
+            r_mul = fx.Int32(H)
+            r_add = i_nh % H
+        else:
+            r0 = fx.Int32(0)
+            r_mul = NBH
+            r_add = i_nh
         tid = fx.thread_idx.x
         wid = tid // 64
         lane = tid % 64
@@ -557,7 +632,10 @@ def compile_affine_scan(use_h0: bool, store_fs: bool, bv: int = 64, nm: int = 1)
         def a_regs(s):
             sc = (s < n_seg).select(s, n_seg - 1)
             a3 = _bview(
-                a, fx.Int64(sc * NBH + i_nh) * (K * K), (K, K // 8, 8), (K, 8, 1)
+                a,
+                fx.Int64((r0 + sc) * r_mul + r_add) * (K * K),
+                (K, K // 8, 8),
+                (K, 8, 1),
             )
             out = []
             for e in range_constexpr(NAV):
@@ -571,7 +649,10 @@ def compile_affine_scan(use_h0: bool, store_fs: bool, bv: int = 64, nm: int = 1)
 
         def b_view(s):
             return _bview(
-                b, fx.Int64(s * NBH + i_nh) * (V * K), (V, K // 4, 4), (K, 4, 1)
+                b,
+                fx.Int64((r0 + s) * r_mul + r_add) * (V * K),
+                (V, K // 4, 4),
+                (K, 4, 1),
             )
 
         def b_regs(s):
@@ -656,12 +737,126 @@ def compile_affine_scan(use_h0: bool, store_fs: bool, bv: int = 64, nm: int = 1)
         b: fx.Tensor,
         h0: fx.Tensor,
         fs: fx.Tensor,
+        seq_seg: fx.Tensor,
         n_seg: fx.Int32,
         NBH: fx.Int32,
         stream: fx.Stream,
     ):
-        kernel(a, b, h0, fs, n_seg).launch(
+        kernel(a, b, h0, fs, seq_seg, n_seg).launch(
             grid=(NV, NBH, 1), block=(NTH, 1, 1), stream=stream
+        )
+
+    return launch
+
+
+@functools.cache
+def compile_affine_seg_tables(NP: int = 64):
+    """Slots of the varlen affine route for ``N <= NP`` sequences (``NP`` a
+    power of two, 64 .. 1024), one workgroup with thread ``n`` on sequence
+    ``n``: a sequence of ``nt`` chunks (``NT`` in all) gets
+    ``S = clamp(ceil(P * nt / NT), 1, max(nt, 1))`` slots of
+    ``ceil(nt / S)`` chunks (the last ones may be empty), so at most
+    ``P + N`` slots are used and the longest segment is about ``NT / P``
+    chunks whatever the packing. Integer-only and read from the device tables,
+    so a captured graph replays it for any ``cu_seqlens``.
+
+    Launch: ``(cu, co, seg_cu, seg_co, seg_last, seq_seg, N, P, NS, stream)``:
+    ``cu`` / ``co`` int32 ``[N + 1]`` (``cu_seqlens``, K5 chunk offsets).
+    Writes ``seg_cu`` / ``seg_co`` ``[NS + 1]``: first token / chunk of every
+    slot, ordered ``[sequence][slot]`` (as varlen ``cu_seqlens`` / chunk
+    offsets of the slots; the ``NS - used`` slots past the last sequence are
+    empty); ``seg_last`` ``[NS + 1]``: 1 on each sequence's last slot and on
+    the unused ones; ``seq_seg`` ``[N + 1]``: each sequence's first slot.
+    """
+    assert NP & (NP - 1) == 0 and 64 <= NP <= 1024
+    LOG = NP.bit_length() - 1
+
+    @fx.struct
+    class Smem:
+        incl: fx.Array[fx.Int32, NP, 16]
+
+    @flyc.kernel(name="kda_fwd_affine_seg_tables_flydsl")
+    def kernel(
+        cu: fx.Tensor,
+        co: fx.Tensor,
+        seg_cu: fx.Tensor,
+        seg_co: fx.Tensor,
+        seg_last: fx.Tensor,
+        seq_seg: fx.Tensor,
+        N: fx.Int32,
+        P: fx.Int32,
+        NS: fx.Int32,
+    ):
+        t = fx.thread_idx.x
+        zero = fx.Int32(0)
+        one = fx.Int32(1)
+        cu_v = _flat(cu, None)
+        co_v = _flat(co, None)
+        sc_v = _flat(seg_cu, None)
+        so_v = _flat(seg_co, None)
+        sl_v = _flat(seg_last, None)
+        ss_v = _flat(seq_seg, None)
+        lds = fx.SharedAllocator().allocate(Smem).peek()
+        s_incl = lds.incl.view(fx.make_layout(NP, 1))
+
+        own = t < N
+        tc = _sel(own, t, zero)
+        bos = ldg_i32(cu_v, tc)
+        ln = ldg_i32(cu_v, tc + 1) - bos
+        c0 = ldg_i32(co_v, tc)
+        nt = ldg_i32(co_v, tc + 1) - c0
+        total_c = ldg_i32(co_v, N)
+        div = _sel(total_c > zero, total_c, one)
+        cnt = (P * nt + div - 1) // div
+        cnt = _min(_sel(cnt > one, cnt, one), _sel(nt > one, nt, one))
+        cnt = _sel(own, cnt, zero)
+        seg_len = (nt + cnt - 1) // _sel(cnt > zero, cnt, one)
+        incl = cnt
+        s_incl[t] = incl
+        gpu.barrier()
+        for k in range_constexpr(LOG):
+            d = 1 << k
+            far = t >= d
+            prev = s_incl[_sel(far, t - d, zero)]
+            incl = incl + _sel(far, prev, zero)
+            gpu.barrier()
+            s_incl[t] = incl
+            gpu.barrier()
+        used = s_incl[N - 1]
+        start = incl - cnt
+
+        if own:
+            sti(ss_v, t, start)
+        if t == 0:
+            sti(ss_v, N, used)
+        for it in range(0, cnt, 1):
+            s = fx.Int32(it)
+            cs = _min(s * seg_len, nt)
+            sti(sc_v, start + s, bos + _min(cs * BT, ln))
+            sti(so_v, start + s, c0 + cs)
+            sti(sl_v, start + s, _sel(s == cnt - 1, one, zero))
+        end_t = ldg_i32(cu_v, N)
+        for it in range(used + t, NS + 1, fx.Int32(NP)):
+            s = fx.Int32(it)
+            sti(sc_v, s, end_t)
+            sti(so_v, s, total_c)
+            sti(sl_v, s, one)
+
+    @flyc.jit
+    def launch(
+        cu: fx.Tensor,
+        co: fx.Tensor,
+        seg_cu: fx.Tensor,
+        seg_co: fx.Tensor,
+        seg_last: fx.Tensor,
+        seq_seg: fx.Tensor,
+        N: fx.Int32,
+        P: fx.Int32,
+        NS: fx.Int32,
+        stream: fx.Stream,
+    ):
+        kernel(cu, co, seg_cu, seg_co, seg_last, seq_seg, N, P, NS).launch(
+            grid=(1, 1, 1), block=(NP, 1, 1), stream=stream
         )
 
     return launch

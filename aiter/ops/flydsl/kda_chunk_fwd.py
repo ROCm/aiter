@@ -79,9 +79,10 @@ class _Timer:
 # ``output``), ``reg`` (``compile_recurrence``: state in registers, then
 # ``output``) or ``fused`` (``compile_recurrence`` computing ``o`` itself, no
 # h / v_new in HBM). All three give the same output bit for bit. ``affine``
-# (dense only: ``kda_fwd_h_affine``, the chunk-parallel recurrence for few
-# long states, segment length from ``affine_segments``, then ``output``;
-# h / v_new equal K5's with the Kimi gate, within bf16 of them otherwise).
+# (``kda_fwd_h_affine``, the chunk-parallel recurrence for few long states,
+# segment length from ``affine_segments``, then ``output``; varlen only for
+# the training forward, ``affine_varlen_slots``; h / v_new equal K5's with
+# the Kimi gate, within bf16 of them otherwise).
 TUNABLES = {
     "k5_bv": (16, 32, 64),
     "diag_mfma": (False, True),
@@ -179,14 +180,17 @@ def _auto_rec(states, nt, is_varlen, device):
     return rec
 
 
-def _select_route(config, chunks, B, H, device, auto=False):
+def _select_route(config, chunks, B, H, device, auto=False, keep_state=False):
     """``(rec, affine_seg)`` of one call: the config's ``rec``, with
-    ``AITER_KDA_FWD_AFFINE=1`` forcing and ``=0`` refusing the affine route;
-    varlen calls never take it (dense only). ``auto`` (the config came from the
-    tuned table or ``default_config``, not from the caller): a ``k5`` route of
-    a dense call becomes ``affine`` where D's cost model predicts a win -- the
-    tuned rows that say ``k5`` were timed without the affine route. Host-only
-    arithmetic: no device reads, so captured calls pick the same route."""
+    ``AITER_KDA_FWD_AFFINE=1`` forcing and ``=0`` refusing the affine route.
+    ``auto`` (the config came from the tuned table or ``default_config``, not
+    from the caller): a ``k5`` route of a dense call becomes ``affine`` where
+    D's cost model predicts a win -- the tuned rows that say ``k5`` were timed
+    without the affine route. Varlen calls take it only with ``keep_state``
+    (the training forward, which writes h / v_new), where
+    ``affine_varlen_slots`` allows it; ``affine_seg`` is then the target slot
+    count. Host-only arithmetic: no device reads, so captured calls pick the
+    same route."""
     rec = config.get("rec") or _auto_rec(
         H * (chunks.N if chunks.varlen else B),
         chunks.max_seq_chunks,
@@ -195,7 +199,27 @@ def _select_route(config, chunks, B, H, device, auto=False):
     )
     if rec not in TUNABLES["rec"]:
         raise ValueError(f"rec must be one of {TUNABLES['rec']}, got {rec!r}.")
-    if chunks.varlen or _AFFINE == "0":
+    if chunks.varlen:
+        force = rec == "affine" or _AFFINE == "1"
+        if (
+            keep_state
+            and _AFFINE != "0"
+            and (
+                force
+                or (
+                    auto
+                    and rec == "k5"
+                    and not os.environ.get("AITER_KDA_FLYDSL_FWD_REC")
+                )
+            )
+        ):
+            slots = affine_varlen_slots(
+                chunks.N, chunks.NT, H, device, config.get("k5_bv"), force
+            )
+            if slots:
+                return "affine", slots
+        return ("k5" if rec == "affine" else rec), 0
+    if _AFFINE == "0":
         return ("k5" if rec == "affine" else rec), 0
     if _AFFINE == "1":
         rec = "affine"
@@ -840,9 +864,9 @@ def chunk_kda_fwd_flydsl(
     ``return_state=True`` (with ``return_intermediates``, no initial state)
     appends ``fwd_state``: the recurrence's ``(h, v_new)`` (``h`` ``[B, NT, H,
     V, K]`` bf16, ``v_new`` ``[B, H, T, V]``), the backward's ``fwd_state``, so
-    it skips its own recurrence; None on the affine routes, which keep no
-    per-chunk state. The register recurrence then writes h / v_new and runs
-    the output pass on its own instead of fusing it.
+    it skips its own recurrence. The register and affine recurrences then
+    write h / v_new and run the output pass on their own instead of fusing it;
+    varlen calls may then take the affine route too (``affine_varlen_slots``).
 
     ``config`` (``{"k5_bv": ..., "diag_mfma": ...}``, see ``TUNABLES``)
     overrides the tuned-CSV lookup, which falls back to ``default_config``.
@@ -922,7 +946,10 @@ def chunk_kda_fwd_flydsl(
         )
 
     timer = _Timer()
-    rec, seg = _select_route(config, chunks, B, H, q.device, auto=auto_route)
+    keep_state = bool(return_state and return_intermediates and initial_state is None)
+    rec, seg = _select_route(
+        config, chunks, B, H, q.device, auto=auto_route, keep_state=keep_state
+    )
     # The 16-token path (rsolve 3) needs the lower_bound gate's bounded decay;
     # it runs the fused route and (one dense sequence) the affine one.
     r16 = (
@@ -962,7 +989,6 @@ def chunk_kda_fwd_flydsl(
         rsolve_mode=rsolve_mode,
     )
     timer.mark("intra")
-    keep_state = bool(return_state and return_intermediates and initial_state is None)
     if rec in ("reg", "fused"):
         state_out = [] if keep_state else None
         o, fs = _fwd_recurrence(
@@ -991,7 +1017,7 @@ def chunk_kda_fwd_flydsl(
                 return o, fs, inter, state_out[0] if state_out else None
             return o, fs, inter
         return o, fs
-    if rec == "affine":
+    if rec == "affine" and not keep_state:
         if aff16:
             o, fs = _affine_fused16(
                 kg,
@@ -1031,6 +1057,33 @@ def chunk_kda_fwd_flydsl(
                 return o, fs, inter, None
             return o, fs, inter
         return o, fs
+    elif rec == "affine" and chunks.varlen:
+        h, v_new, fs = _affine_varlen_state(
+            kg,
+            w,
+            u,
+            gc,
+            qg,
+            Aqk,
+            scale,
+            initial_state,
+            output_final_state,
+            state_v_first,
+            chunks,
+            seg,
+        )
+    elif rec == "affine":
+        h, v_new, fs = kda_fwd_h_affine(
+            kg,
+            w,
+            u,
+            gc,
+            initial_state,
+            output_final_state,
+            state_v_first,
+            chunks,
+            seg,
+        )
     else:
         h, v_new, fs = kda_fwd_h_flydsl(
             kg,
@@ -1134,6 +1187,8 @@ def kda_fwd_h_affine(
         v_new,
         dummy,
         dummy,
+        dummy,
+        dummy,
         T,
         L,
         n_seg,
@@ -1141,6 +1196,138 @@ def kda_fwd_h_affine(
         torch.cuda.current_stream(),
         specialization_key=kg.device.index,
     )
+    return h, v_new, fs
+
+
+def _affine_varlen_state(
+    kg,
+    w,
+    u,
+    gc,
+    qg,
+    Aqk,
+    scale,
+    initial_state,
+    output_final_state,
+    state_v_first,
+    chunks,
+    slots,
+    bv=64,
+):
+    """``(h, v_new, final_state)`` of a varlen call on the affine route, the
+    same outputs as ``kda_fwd_h_flydsl``. ``compile_affine_seg_tables`` cuts
+    the sequences into at most ``slots + N`` segments (``slots`` the target,
+    lengths following the sequences' chunk counts) from the device tables;
+    ``compile_seg_rec("ab", varlen=True)`` builds their maps,
+    ``compile_affine_scan(varlen=True)`` their entry states, and the
+    unfused ``compile_recurrence`` replays the segments as varlen sequences,
+    writing h / v_new at the packing's chunk and token positions."""
+    from .kernels.kda_fwd_affine import (
+        compile_affine_scan,
+        compile_affine_seg_tables,
+        compile_seg_rec,
+    )
+
+    B, T, H, K = kg.shape
+    V = u.shape[-1]
+    N = chunks.N
+    NS = int(slots) + N
+    dev = kg.device
+    dummy, _ = _placeholder_pair(dev)
+    stream = torch.cuda.current_stream()
+    seg_cu, seg_co, seg_last = (
+        torch.empty(NS + 1, device=dev, dtype=torch.int32) for _ in range(3)
+    )
+    seq_seg = torch.empty(N + 1, device=dev, dtype=torch.int32)
+    _run_compiled(
+        compile_affine_seg_tables(max(64, 1 << (N - 1).bit_length())),
+        chunks.kernel_cu,
+        chunks.offsets,
+        seg_cu,
+        seg_co,
+        seg_last,
+        seq_seg,
+        N,
+        int(slots),
+        NS,
+        stream,
+        specialization_key=dev.index,
+    )
+    a = torch.empty(NS * H, K, K, device=dev, dtype=torch.bfloat16)
+    b = torch.empty(NS * H, V, K, device=dev, dtype=torch.float32)
+    _run_compiled(
+        compile_seg_rec(
+            H, "ab", False, bv, varlen=True, store_last=bool(output_final_state)
+        ),
+        kg,
+        w,
+        u,
+        gc,
+        dummy,
+        dummy,
+        dummy,
+        a,
+        b,
+        seg_cu,
+        seg_last,
+        T,
+        1,
+        1,
+        NS * H,
+        stream,
+        specialization_key=dev.index,
+    )
+    h0 = _v_first_h0(initial_state, state_v_first)
+    if h0 is not None:
+        h0 = h0.view(N * H, V, K)
+    fs = (
+        torch.empty(N * H, V, K, device=dev, dtype=torch.float32)
+        if output_final_state
+        else None
+    )
+    _run_compiled(
+        compile_affine_scan(
+            h0 is not None, fs is not None, *_SCAN_CFG, varlen=True, H=H
+        ),
+        a,
+        b,
+        h0 if h0 is not None else dummy,
+        fs if fs is not None else dummy,
+        seq_seg,
+        1,
+        N * H,
+        stream,
+        specialization_key=dev.index,
+    )
+    h = kg.new_empty(B, chunks.NT, H, V, K)
+    v_new = kg.new_empty(B, H, T, V)
+    _run_compiled(
+        compile_recurrence(H, True, False, True, bv, False, a_dtype=Aqk.dtype),
+        kg,
+        w,
+        u,
+        gc,
+        qg,
+        Aqk,
+        b,
+        h,
+        v_new,
+        dummy,
+        dummy,
+        dummy,
+        dummy,
+        seg_cu,
+        seg_co,
+        T,
+        float(scale),
+        NS * H,
+        stream,
+        specialization_key=(dev.index, b.dim()),
+    )
+    if fs is not None:
+        fs = fs.view(N, H, V, K)
+        if not state_v_first:
+            fs = fs.transpose(-1, -2).contiguous()
     return h, v_new, fs
 
 
@@ -1180,6 +1367,8 @@ def _affine_entry_states(
         dummy,
         a,
         b,
+        dummy,
+        dummy,
         T,
         L,
         n_seg,
@@ -1220,6 +1409,7 @@ def _affine_scan(a, b, h0, output_final_state, state_v_first, n_seg, B, H):
         b,
         h0 if h0 is not None else dummy,
         fs if fs is not None else dummy,
+        dummy,
         n_seg,
         NBH,
         stream,
@@ -1443,6 +1633,8 @@ _I16_DPPSUM = _truthy(os.environ.get("AITER_KDA_FWD_I16_DPPSUM", "1"))
 _SCAN_CFG = tuple(
     int(x) for x in os.environ.get("AITER_KDA_FWD_SCAN", "16x4").split("x")
 )
+# Workgroup rounds a varlen affine launch may take (see affine_varlen_slots).
+_AFFINE_VARLEN_WAVES = int(os.environ.get("AITER_KDA_FWD_AFFINE_WAVES", "3"))
 _NUM_CUS = {}
 
 
@@ -1469,6 +1661,57 @@ def affine_segments(NT, n_states, device, force=False):
     if seg is None:
         seg = _AFFINE_SEG_CACHE[key] = _affine_segments(NT, n_states, device, force)
     return seg
+
+
+def affine_varlen_cost(P, N, NT, H, num_cus):
+    """Modeled us of the varlen affine state path at slot target ``P``
+    (without the output kernel, which both routes run). Each sequence gets
+    segments in proportion to its chunks, none longer than ``ceil(NT / P)``;
+    the ``(P + N) * H`` slots launch two 64-column workgroups each, one per CU
+    at a time, so the producer and the replay take ``waves`` rounds of the
+    longest segment (kernel trace, gfx950, H12 / H24, 1 - 5 sequences of 8K -
+    40K tokens: ~5.0 us per segment chunk and round for both; scan ~3.3 per
+    segment; ~20 for the launches)."""
+    waves = -(-(P + N) * H * 2 // num_cus)
+    return 5.0 * -(-NT // P) * waves + 3.3 * P + 20.0
+
+
+def k5_even_cost(N, NT, H, bv, num_cus):
+    """Modeled us of K5's recurrence on ``NT`` chunks split evenly over ``N``
+    sequences, its fastest packing: ~2.05 us per chunk while its ``N * H *
+    V / bv`` workgroups fit the CUs, slowing in proportion beyond (kernel
+    trace, gfx950, bv 16: H12 1 - 5 x 32K / N tokens 2.03 - 3.98 us per
+    chunk, H24 1 - 2: 2.2 / 3.16)."""
+    return 2.05 * -(-NT // max(N, 1)) * max(1.0, N * H * (128 // bv) / num_cus)
+
+
+def affine_varlen_slots(N, NT, H, device, k5_bv=16, force=False):
+    """Target slot count ``P`` of a varlen affine call, or 0 to keep K5.
+
+    ``P`` minimizes ``affine_varlen_cost`` over launches of at most
+    ``_AFFINE_VARLEN_WAVES`` workgroup rounds and segments of at least 16
+    chunks; taken where that beats ``k5_even_cost``, so for any packing of
+    the ``NT`` chunks (``force``: whenever there is room for one slot per
+    sequence). Depends only on the sequence and chunk counts: no device
+    reads, and captured calls (chunk bound in place of the count) pick the
+    route the same way."""
+    if N > _TABLES_MAX_N or NT < 2:
+        return 0
+    cus = _num_cus(device)
+    best, best_p = None, 0
+    for P in range(1, max(1, _AFFINE_VARLEN_WAVES * cus // (2 * H) - N) + 1):
+        if P > 1 and ((P + N) * H * 2 > _AFFINE_VARLEN_WAVES * cus or -(-NT // P) < 16):
+            break
+        cost = affine_varlen_cost(P, N, NT, H, cus)
+        if best is None or cost < best:
+            best, best_p = cost, P
+    if not best_p:
+        return 0
+    # Under 128 chunks the extra launches cancel the gain (gfx950, H12 / H24
+    # 4K tokens: 1.00 - 1.02x K5).
+    if force or (NT >= 128 and best < k5_even_cost(N, NT, H, k5_bv or 16, cus)):
+        return best_p
+    return 0
 
 
 def _affine_segments(NT, n_states, device, force):
