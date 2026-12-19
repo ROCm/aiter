@@ -107,8 +107,9 @@ _TILE_LARGE_FROM = 128
 SHARED_TILES = (_TILE_SMALL, _TILE_LARGE)
 # GEMM1 K splits the tiles run (a split-K N dense gate_up GEMM: p0 + p1 + ... over its N K-contiguous slices): the
 # splits of V4.1-Flash's 40 128-K steps the dense kernels take (decsk: 2, 4 or 5), each for a model_dim whose 128-K
-# steps it divides (shared_ksplits); MegaMoE's table picks one a call (shared_gate_up_ksplit). A partial sum
-# accumulated from +0 is never -0, so the split-K workspace's ((0 + p0) + p1) + ... has the same bits.
+# steps it divides into slices the ring holds (shared_ksplits); MegaMoE's table picks one a call
+# (shared_gate_up_ksplit). A partial sum accumulated from +0 is never -0, so the split-K workspace's
+# ((0 + p0) + p1) + ... has the same bits.
 SHARED_KSPLITS = (1, 2, 4, 5)
 
 
@@ -145,8 +146,15 @@ def shared_variants(bucket, mtpr, model_dim, inter_dim, num_cu):
 
 
 def shared_ksplits(model_dim, splits=SHARED_KSPLITS):
-    """The K splits of ``splits`` GEMM1's tiles run for ``model_dim``: those whose slices are whole 128-K steps."""
-    return tuple(split for split in splits if model_dim % (_STEP_K * split) == 0)
+    """The K splits of ``splits`` GEMM1's tiles run for ``model_dim``: those whose slices are whole 128-K steps, at
+    least _NB1 of them (the stages of GEMM1's default ring, the deepest a route runs).
+    """
+    steps = model_dim // _STEP_K
+    return tuple(
+        split
+        for split in splits
+        if model_dim % (_STEP_K * split) == 0 and steps // split >= _NB1
+    )
 
 
 def shared_lds_bytes(

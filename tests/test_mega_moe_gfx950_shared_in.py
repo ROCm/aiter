@@ -160,9 +160,13 @@ def test_input_contract():
         assert "clamped SiLU-mul" in shared_in_limit_violation(**kw), act
 
 
-@pytest.mark.parametrize("model_dim, splits", [(5120, (1, 2, 4, 5)), (7168, (1, 2, 4))])
+@pytest.mark.parametrize(
+    "model_dim, splits",
+    [(5120, (1, 2, 4, 5)), (7168, (1, 2, 4)), (1536, (1, 2)), (512, (1,))],
+)
 def test_ksplits_divide_the_k_steps(model_dim, splits):
-    """The tiles run a K split whose slices are whole 128-K steps (V4-Pro's 56 take no 5)."""
+    """The tiles run a K split whose slices are whole 128-K steps (V4-Pro's 56 take no 5), at least as many as
+    GEMM1's ring has stages (1536's 12 take no 4: 3 a slice)."""
     assert shared_expert.shared_ksplits(model_dim) == splits
 
 
