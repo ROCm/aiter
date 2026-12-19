@@ -19,23 +19,12 @@ from typing import Any, Optional
 
 from packaging.version import Version, parse
 
-this_dir = os.path.dirname(os.path.abspath(__file__))
-if __package__:
-    # The op modules import aiter.jit.utils.torch_guard and the imports below
-    # (chip_info's too) the top-level torch_guard: make both names one module,
-    # so its state (the switches, aiter_lib) exists once. That holds only when
-    # this file is aiter.jit.core: imported as jit.core with aiter/ on sys.path
-    # (setup.py and a few tools), the alias is jit.utils.torch_guard and the op
-    # modules still load their own copy (see aiter/aot/flydsl/dry_run.py).
-    from .utils import torch_guard as _torch_guard
-
-    sys.modules.setdefault("torch_guard", _torch_guard)
-sys.path.insert(0, f"{this_dir}/utils/")
-from build_targets import base_gfx_arch
-from chip_info import _detect_native, get_gfx, get_gfx_list, get_gfx_runtime
-from cpp_extension import _jit_compile, executable_path, get_hip_version
-from file_baton import FileBaton
-from jit_cache import (
+from .utils import torch_guard as _torch_guard
+from .utils.build_targets import base_gfx_arch
+from .utils.chip_info import _detect_native, get_gfx, get_gfx_list, get_gfx_runtime
+from .utils.cpp_extension import _jit_compile, executable_path, get_hip_version
+from .utils.file_baton import FileBaton
+from .utils.jit_cache import (
     atomic_copy,
     publish_blob_sources,
     publish_compiled_kids,
@@ -43,7 +32,10 @@ from jit_cache import (
     snapshot_compiled_kids,
     stage_blob_sources,
 )
-from torch_guard import torch_compile_guard
+from .utils.torch_guard import torch_compile_guard
+
+# Keep the top-level alias for tools that share the eager dispatch switches.
+sys.modules.setdefault("torch_guard", _torch_guard)
 
 AITER_REBUILD = int(os.environ.get("AITER_REBUILD", "0"))
 ENABLE_CK = int(os.environ.get("ENABLE_CK", "1")) != 0

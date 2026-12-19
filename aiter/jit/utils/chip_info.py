@@ -8,24 +8,36 @@ import re
 import subprocess
 import sys
 
-# The siblings below are imported as top-level modules, which only resolves once
-# this directory is on sys.path. aiter.jit.core adds it, but chip_info is also
-# imported without jit.core (AITER_TRITON_ONLY=1, aiter.ops.triton).
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from build_targets import (
-    GFX_MAP,
-    _parse_gpu_archs_env,
-    filter_tune_df,
-    get_build_targets_env,
-    torch_processor_count_to_cu,
-)
-from cpp_extension import executable_path
-from hip_runtime import (
-    get_current_hip_device,
-    get_hip_runtime_version,
-    load_hip_runtime,
-)
-from torch_guard import torch_compile_guard
+if __package__:
+    from .build_targets import (
+        GFX_MAP,
+        _parse_gpu_archs_env,
+        filter_tune_df,
+        get_build_targets_env,
+        torch_processor_count_to_cu,
+    )
+    from .hip_runtime import (
+        get_current_hip_device,
+        get_hip_runtime_version,
+        load_hip_runtime,
+    )
+    from .rocm_tools import executable_path
+    from .torch_guard import torch_compile_guard
+else:  # Standalone build scripts load these modules directly.
+    from build_targets import (
+        GFX_MAP,
+        _parse_gpu_archs_env,
+        filter_tune_df,
+        get_build_targets_env,
+        torch_processor_count_to_cu,
+    )
+    from hip_runtime import (
+        get_current_hip_device,
+        get_hip_runtime_version,
+        load_hip_runtime,
+    )
+    from rocm_tools import executable_path
+    from torch_guard import torch_compile_guard
 
 # These utilities are also imported by build tools without PyTorch installed.
 try:
