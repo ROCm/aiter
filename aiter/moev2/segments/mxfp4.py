@@ -765,14 +765,17 @@ def _flydsl_int4_candidates(out, model_dim) -> tuple:
 @functools.cache
 def _flydsl_layout_candidates(a, b, model_dim, inter_dim) -> tuple:
     """`(stage, kernel, block_m)` of the legacy tuner's `gen_flydsl_v2_2stages_task`:
-    the fused stage 1 without split-K, and the layout GEMM2s."""
+    the fused stage 1 without split-K whose K waves fit (`_split_k_fits`), and the
+    layout GEMM2s."""
     s1 = _flydsl_kernels("get_flydsl_stage1_kernels", a, b, "bf16")
     out_list = []
     for block_m in (32, 64, 128):
         out_list += [
             (1, f"{name}_{a}", block_m)
             for name, k in s1.items()
-            if k.get("tile_m") == block_m and k.get("k_batch", 1) == 1
+            if k.get("tile_m") == block_m
+            and k.get("k_batch", 1) == 1
+            and _split_k_fits(k, model_dim)
         ]
         s2 = _flydsl_kernels(
             "get_flydsl_stage2_v2_kernels", a, b, "bf16", block_m, model_dim, inter_dim
