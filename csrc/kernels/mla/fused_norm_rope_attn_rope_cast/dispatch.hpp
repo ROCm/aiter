@@ -56,8 +56,104 @@ struct FusedNormRopeAttnRopeCastArgs
     Fp8CacheLayout extend_cache;
     int num_splits;
     float* partial;
+    uint32_t* split_flags; // see FusedNormRopeAttnRopeCastParams::split_flags
     __device__ __forceinline__ const int* prefix_at(int begin) const { return prefix + begin; }
 };
+enum class H64Path { unsupported, direct, short_tail, worklist, staged, ordered };
+struct H64PlanRoute
+{
+    int last, parts, base;
+    H64Path path;
+};
+inline constexpr int64_t max_narrow_fp8_rows = UINT32_MAX / 512;
+inline constexpr int wide_decode_min_rows(int64_t pv, int64_t ps, int64_t ev, int64_t es)
+{
+    return pv == 512 && ps == 16 && ev == 512 && es == 16 ? max_narrow_fp8_rows + 1 : 0;
+}
+inline constexpr bool wide_decode_geometry(int64_t tokens,
+                                           int64_t prefix, int64_t extend, int64_t rows,
+                                           int64_t pv, int64_t ps, int64_t ev, int64_t es)
+{
+    const int min_rows = wide_decode_min_rows(pv, ps, ev, es);
+    return min_rows && rows >= min_rows && tokens > 0 && tokens <= INT32_MAX &&
+           prefix == tokens * 512 && extend == tokens * 128;
+}
+inline constexpr int h64_staged_workers = 512;
+inline constexpr int h64_worklist_tail_capacity = 128;
+// Inclusive upper bound of each captured-T interval. The plan is chosen at
+// capture; only the CSR and its derived work records change during replay.
+// The worklist and staged routes share a two-stage forward. The staged route
+// uses a grouped-wave reducer and requires a plan for compact tail splitting.
+inline constexpr H64PlanRoute h64_plan_routes[] = {
+    {256, 1,   0, H64Path::direct},     // 144..256
+    {264, 4, 256, H64Path::short_tail}, // 257..264
+    {512, 1,   0, H64Path::direct},     // 265..512
+    {520, 8, 512, H64Path::short_tail}, // 513..520
+    {560, 4, 512, H64Path::worklist},   // 521..560
+    {600, 2, 512, H64Path::worklist},   // 561..600
+    {640, 2, 512, H64Path::staged},     // 601..640
+    {768, 1,   0, H64Path::ordered},    // 641..768
+};
+// make_items places one unsplit record per prefix query before any tail records.
+static_assert([] {
+    int first = 144;
+    for(auto route : h64_plan_routes)
+    {
+        if(route.path == H64Path::worklist || route.path == H64Path::staged)
+        {
+            const int tail = route.last - route.base;
+            if(route.base != h64_staged_workers || first <= route.base || tail <= 0 ||
+               (route.parts != 2 && route.parts != 4) || tail > h64_worklist_tail_capacity ||
+               tail > h64_staged_workers / route.parts)
+                return false;
+        }
+        first = route.last + 1;
+    }
+    return true;
+}(), "H64 staged forward requires one unsplit query per worker and at most one tail job per worker");
+inline constexpr H64PlanRoute fixed_route(int t)
+{
+    if(t >= 144)
+        for(auto route : h64_plan_routes)
+            if(t <= route.last)
+                return route;
+    return {0, 0, 0, H64Path::unsupported};
+}
+inline constexpr int fixed_parts(int t) { return fixed_route(t).parts; }
+inline constexpr bool staged_tail(int t) { return fixed_route(t).path == H64Path::staged; }
+inline constexpr bool has_identity_plan(int t) { return fixed_route(t).path == H64Path::direct; }
+inline constexpr int planned_tail_base(int t, int splits)
+{
+    const auto route = fixed_route(t);
+    return route.parts == splits ? route.base : 0;
+}
+inline constexpr int h64_compact_tail_base(int t, int splits)
+{
+    return staged_tail(t) ? 0 : planned_tail_base(t, splits);
+}
+// Worklist metadata precedes the aligned int4 CSR ranges.
+__host__ __device__ inline constexpr int worklist_range_offset(int tokens, int tail, int parts)
+{
+    return (1 + tokens + tail * parts + 3) & ~3;
+}
+inline int fixed_words(int t)
+{
+    if(t <= 264)
+        return t - 256;
+    if(fixed_route(t).path == H64Path::ordered)
+        return 5 * t + 5;
+    const int parts = fixed_parts(t), base = planned_tail_base(t, parts);
+    return worklist_range_offset(t, t - base, parts) + 4 * t;
+}
+hipError_t launch_workers32(const FusedNormRopeAttnRopeCastArgs&, const int*, hipStream_t);
+struct FusedNormRopeAttnRopeCastParams;
+hipError_t launch_workers64(const FusedNormRopeAttnRopeCastParams&, hipStream_t);
+hipError_t prepare_fixed_plan(const int*, const int*, int*, int, hipStream_t);
+hipError_t launch_h64_split_tail(const FusedNormRopeAttnRopeCastArgs& args, hipStream_t stream);
+hipError_t reduce_h64_planned_tail(const FusedNormRopeAttnRopeCastArgs&, const int*, hipStream_t);
+hipError_t reduce_h64_split_tail(const FusedNormRopeAttnRopeCastArgs& args, hipStream_t stream);
+hipError_t launch_h64_separate_kv32(const FusedNormRopeAttnRopeCastArgs& args, hipStream_t stream);
+
 hipError_t
 launch_fused_norm_rope_attn_rope_cast(const FusedNormRopeAttnRopeCastArgs*, int, hipStream_t);
 
@@ -105,9 +201,13 @@ struct FusedNormRopeAttnRopeCastParams
     int stride_kv_scale_extend; // independent extend scale row stride in bytes
     float* partial_ptr;
     int num_splits;
+    // Optional zeroed flags, 32 words per token, for an H64 two-way split that
+    // reduces in-kernel; the kernel leaves them zero. Not shared by launches
+    // that may run concurrently. nullptr keeps the separate reduction.
+    uint32_t* split_flags;
 };
 
-static_assert(sizeof(FusedNormRopeAttnRopeCastParams) == 240);
+static_assert(sizeof(FusedNormRopeAttnRopeCastParams) == 248);
 static_assert(offsetof(FusedNormRopeAttnRopeCastParams, lse_ptr) == 48);
 static_assert(offsetof(FusedNormRopeAttnRopeCastParams, kv_indices_extend) == 80);
 static_assert(offsetof(FusedNormRopeAttnRopeCastParams, N) == 88);
@@ -141,6 +241,9 @@ hipError_t launch_h64_head_tile32_reduce(const FusedNormRopeAttnRopeCastParams& 
 // depend on workload shape; they are not correctness or cache-layout requirements.
 // Capacity estimates allocated indices/query without reading device CSR contents.
 namespace fused_norm_rope_attn_rope_cast_policy {
+// Measured for the 144-query grid only; other grids keep the general tile loop.
+__host__ __device__ inline constexpr bool use_single_tile_h64(int tokens) { return tokens == 144; }
+inline constexpr bool h32_whole_tile_size(int tokens) { return tokens >= 65 && tokens <= 128; }
 
 constexpr bool has_capacity(int tokens, int64_t capacity, int rows_per_query)
 {
@@ -189,6 +292,10 @@ constexpr bool prefer_h128_shared_kv(int tokens, int64_t capacity)
         (tokens > 128 && tokens <= 1024 && (tokens - 1) % 256 >= 128) || tokens > 1024;
     return token_band && has_capacity(tokens, capacity, tokens <= 1024 ? 512 : 1024);
 }
+
+// The in-kernel pair reduction of a two-way H64 split replaces the separate
+// reduction launch (4 * tokens CTAs); below this grid that launch is cheaper.
+constexpr bool prefer_h64_pair_split(int tokens) { return tokens > 48; }
 
 // Semantic layout and address-range guards remain in the caller.
 constexpr bool prefer_bounded_prefill(int tokens, int heads)
