@@ -1168,11 +1168,9 @@ def _mha_v4_fwd_launch(
     if _is_gfx1201(q):
         from aiter.ops.flydsl.mha_v4 import _launch_mha_v4_bf16
 
-        _check_gfx1201_bf16(
-            q_format, k_format, v_format, causal_block, seqlens_k, kv_splits
-        )
+        _check_gfx1201_bf16(q_format, k_format, v_format, causal_block, kv_splits)
         _check_gfx1201_pack(v_pack, q_scale_mode, k_scale_mode, v_scale_mode)
-        _launch_mha_v4_bf16(q, k, v, out, lse, softmax_scale)
+        _launch_mha_v4_bf16(q, k, v, out, lse, softmax_scale, seqlens_k=seqlens_k)
         return
     _fmha_v4_fwd(
         q,
@@ -1315,7 +1313,7 @@ def _mha_v4_fwd_sparse_launch(
         _validate_gfx1201_lut(
             q, k, kv_block_indices, lut_start, lut_count, q_tile, kv_tile
         )
-        _check_gfx1201_bf16(q_format, k_format, v_format, False, None, 1)
+        _check_gfx1201_bf16(q_format, k_format, v_format, False, 1)
         _check_gfx1201_pack(v_pack, q_scale_mode, k_scale_mode, v_scale_mode)
         _launch_mha_v4_bf16(
             q,
@@ -1601,7 +1599,7 @@ def _mha_v4_fwd_sol_launch(
     if _is_gfx1201(q):
         from aiter.ops.flydsl.mha_v4 import _launch_mha_v4_bf16
 
-        _check_gfx1201_bf16(q_format, k_format, v_format, False, None, 1)
+        _check_gfx1201_bf16(q_format, k_format, v_format, False, 1)
         _check_gfx1201_pack(v_pack, q_scale_mode, k_scale_mode, v_scale_mode)
         if (
             kv_range_tokens
@@ -1823,15 +1821,14 @@ def _is_gfx1201(q: Tensor) -> bool:
     return q.is_cuda and get_gfx() == "gfx1201" and arch_info.get_arch() == "gfx1201"
 
 
-def _check_gfx1201_bf16(q_format, k_format, v_format, causal, seqlens_k, kv_splits):
+def _check_gfx1201_bf16(q_format, k_format, v_format, causal, kv_splits):
     if (
         (q_format, k_format, v_format) != (AttentionFormat.BF16,) * 3
         or causal
-        or seqlens_k is not None
         or kv_splits != 1
     ):
         raise NotImplementedError(
-            "gfx1201 MHA v4 supports noncausal BF16 dense, block-sparse or Sol-Attn with full lengths and kv_splits=1"
+            "gfx1201 MHA v4 supports noncausal BF16 dense, block-sparse or Sol-Attn with kv_splits=1"
         )
 
 
@@ -1886,9 +1883,11 @@ def _key_lengths_capable(q_format: AttentionFormat, v_format: AttentionFormat) -
 
     Asks the live GPU, as the launcher dispatches on it, not get_gfx(), which follows GPU_ARCHS.
     """
+    arch = arch_info.get_arch()
+    if arch == "gfx1201":
+        return get_gfx() == arch and q_format == v_format == AttentionFormat.BF16
     return (
-        arch_info.get_arch() in ("gfx942", "gfx950")
-        and (q_format, v_format) in _KEY_LENGTHS_CAPABLE_QV
+        arch in ("gfx942", "gfx950") and (q_format, v_format) in _KEY_LENGTHS_CAPABLE_QV
     )
 
 
@@ -1897,7 +1896,7 @@ def _check_key_lengths_capable(
 ) -> None:
     """Reject per-batch key lengths on rows whose code object ignores them."""
     arch = get_gfx()
-    if arch not in ("gfx942", "gfx950"):
+    if arch not in ("gfx942", "gfx950", "gfx1201"):
         raise NotImplementedError(
             f"MHA v4 per-batch key lengths are not implemented on {arch} yet"
         )
@@ -2195,7 +2194,6 @@ def mha_v4_packed(
             k_format,
             v_format,
             causal,
-            seqlens_k,
             kv_splits,
         )
     if q.dim() != 4 or k.dim() != 4 or v.dim() != 4:
@@ -3514,7 +3512,6 @@ def mha_v4(
             k_format,
             v_format,
             causal,
-            seqlens_k,
             kv_splits,
         )
     _check_head_dim(

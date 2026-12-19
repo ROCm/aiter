@@ -18,7 +18,7 @@ as an MFMA. Please cite the paper when building on these kernels or their softma
   the launcher refuses longer sequences instead of overrunning a staged LUT.
 - Grouped-query ratios `1, 2, 4, 8, 16` (THD takes any `Hq % Hkv == 0`).
 - Per-batch key lengths via `seqlens_k`, on every dense GFX950 row and the dense `BF16 Q/K` rows
-  of GFX942. Entries clamp to the padded key extent, and a null pointer lets one object serve calls
+  of GFX942 and GFX1201 (all BF16 on GFX1201). Entries clamp to the padded key extent, and a null pointer lets one object serve calls
   with and without them. Every other GFX942 recipe and the sorted-sparse path reject it.
 - Log-sum-exp via `return_lse` wherever the selected manifest row declares `lse`. On GFX950 and
   GFX942 that is every row.
@@ -37,8 +37,10 @@ as an MFMA. Please cite the paper when building on these kernels or their softma
 
 Pass contiguous BF16 Q, K and V in BSHD order, with head dimension 128.
 The FlyDSL kernel supports noncausal attention, GQA, different query and
-key lengths, a BF16 output buffer and optional FP32 LSE. It uses full
-lengths and one KV split. It does not quantize the inputs.
+key lengths, a BF16 output buffer and optional FP32 LSE. It uses one KV split.
+For dense attention, pass `seqlens_k` as a contiguous GPU int32 tensor with
+one length per batch item. Each length is clamped to the padded K/V extent.
+An empty prefix gives zero output and negative infinity for LSE. It does not quantize the inputs.
 
 ```python
 import torch

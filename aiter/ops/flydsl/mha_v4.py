@@ -24,10 +24,21 @@ def _get_kernel(
     write_lse,
     buffer_v,
     sol,
+    has_lengths,
 ):
     # Keep compiled handles local to the device that compiled them.
     return build_mha_v4(
-        heads, kv_heads, *tile, scale, tail, q_tile, kv_tile, write_lse, buffer_v, sol
+        heads,
+        kv_heads,
+        *tile,
+        scale,
+        tail,
+        q_tile,
+        kv_tile,
+        write_lse,
+        buffer_v,
+        sol,
+        has_lengths
     )
 
 
@@ -54,7 +65,18 @@ def _tile(batch_heads, m, n, q_tile, kv_tile):
 
 
 def _launch_mha_v4_bf16(
-    q, k, v, out, lse, softmax_scale, *, lut=None, q_tile=0, kv_tile=64, pooled=None
+    q,
+    k,
+    v,
+    out,
+    lse,
+    softmax_scale,
+    *,
+    seqlens_k=None,
+    lut=None,
+    q_tile=0,
+    kv_tile=64,
+    pooled=None
 ):
     """Dense or block-sparse gfx1201 MHA v4 with rounded BF16 probabilities and optional LSE."""
     batch, m, hq, d = q.shape
@@ -111,6 +133,7 @@ def _launch_mha_v4_bf16(
             lse is not None,
             buffer_v,
             pooled is not None,
+            seqlens_k is not None,
         )
         # A zero-capacity LUT has no columns and never dereferences indices.
         dummy = dst
@@ -128,6 +151,7 @@ def _launch_mha_v4_bf16(
             ptr_arg(dst),
             ptr_arg(lse if lse is not None else dummy),
             ptr_arg(indices if indices.numel() else dummy),
+            ptr_arg(seqlens_k if seqlens_k is not None else dummy),
             ptr_arg(starts),
             ptr_arg(counts),
             ptr_arg(mean_k),

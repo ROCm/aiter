@@ -266,13 +266,48 @@ def test_mha_v4_gfx1201_compile():
 
 
 @skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 MHA v4")
+def test_mha_v4_gfx1201_seqlens_k():
+    torch.manual_seed(41)
+    lengths = [-2, 0, 1, 31, 64, 127, 128, 200]
+    q, k, v = _gfx1201_inputs(len(lengths), 37, 128, 4, 2)
+    lens = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+    for b, length in enumerate(lengths):
+        k[b, max(length, 0) :] = torch.nan
+        v[b, max(length, 0) :] = torch.nan
+
+    def forward(lens):
+        return mha_v4(q, k, v, *_GFX1201_FORMATS, seqlens_k=lens, return_lse=True)
+
+    compiled = torch.compile(forward, backend="eager", fullgraph=True)
+    out, lse = compiled(lens)
+    packed = mha_v4_packed(
+        q, k, v, q, k, v, *_GFX1201_FORMATS, *_GFX1201_MODES, seqlens_k=lens
+    )
+    torch.testing.assert_close(packed, out, rtol=0, atol=0)
+    for b, length in enumerate(lengths):
+        if length <= 0:
+            assert (out[b] == 0).all()
+            assert torch.isneginf(lse[b]).all()
+            continue
+        keys = k[b, :length].float().transpose(0, 1).repeat_interleave(2, 0)
+        values = v[b, :length].float().transpose(0, 1).repeat_interleave(2, 0)
+        scores = q[b].float().transpose(0, 1) @ keys.transpose(1, 2) / 128**0.5
+        ref = (scores.softmax(-1) @ values).transpose(0, 1)
+        torch.testing.assert_close(out[b].float(), ref, atol=0.01, rtol=0.01)
+        torch.testing.assert_close(lse[b], scores.logsumexp(-1), atol=2e-5, rtol=2e-5)
+    empty, logsum = compiled(torch.zeros_like(lens))
+    assert (empty == 0).all()
+    assert torch.isneginf(logsum).all()
+
+
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 MHA v4")
 def test_mha_v4_gfx1201_unsupported():
     q, k, v = _gfx1201_inputs(1, 9, 11, 2, 1)
-    with expect_raises(NotImplementedError, match="dense noncausal"):
+    with expect_raises(NotImplementedError, match="noncausal BF16"):
         mha_v4(q, k, v, *_GFX1201_FORMATS, causal=True)
-    with expect_raises(NotImplementedError, match="dense noncausal"):
+    with expect_raises(NotImplementedError, match="noncausal BF16"):
         mha_v4(q, k, v, *_GFX1201_FORMATS, kv_splits=2)
-    with expect_raises(NotImplementedError, match="dense noncausal"):
+    with expect_raises(NotImplementedError, match="noncausal BF16"):
         mha_v4(
             q,
             k,
