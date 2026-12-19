@@ -719,6 +719,11 @@ def gemm2_body_v2(
                 if const_expr(kt > fenced):
                     gpu.barrier()
                     fenced = issued
+                elif const_expr(prefetch_a and not a_slot_alias):
+                    # This kt's prefetch rewrites the slot every wave ds_read for kt - 1
+                    # since the last barrier: finish those reads in all waves first.
+                    rocdl.s_waitcnt(lgkmcnt=0)
+                    rocdl.s_barrier()
                 if const_expr(kt == 0):
                     for _ in range_constexpr(nDsPerTile):
                         rocdl.sched_vmem(nVmemPerDs0)
