@@ -252,9 +252,9 @@ def emit_mxfp8_scale_rows_store(
     row-major scale ``s8``. Each thread copies whole scale rows (rows ``tid``,
     ``tid + block``, ...); a row's ``gn`` bytes are contiguous in the
     row-major scale, so each row is one small store at
-    ``(row0 + row) * srow + sbase``. Rows at or past ``mn_oob`` (the valid M
-    rows of the tile) are skipped. Call after the barrier that follows the
-    LDS writes."""
+    ``(row0 + row) * srow + sbase``. Rows at or past ``mn_oob`` (the rows this
+    workgroup stores: its valid M rows, or 0 when it stores none) are skipped.
+    Call after the barrier that follows the LDS writes."""
     for rr in range_constexpr((tile_m + block - 1) // block):
         srow_rel = fx.Int32(tid) + rr * block
         if (srow_rel < tile_m) and (srow_rel < mn_oob):
