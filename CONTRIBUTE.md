@@ -373,6 +373,16 @@ Bandwidth Utilization: 78% of peak (2.5 TB/s / 3.2 TB/s)
 Arithmetic Intensity: 0.83 FLOPs/Byte (memory-bound as expected)
 ```
 
+**When roofline doesn't apply.** The roofline model's `max(compute-bound,
+memory-bound)` floor assumes one of those two terms dominates. For an
+overhead-bound kernel -- small-batch decode-path ops are the common case --
+neither term does: fixed per-launch cost (kernel launch, synchronization,
+small-shape control flow) dominates instead, and a roofline estimate for such
+a kernel systematically *under*-states how close it already is to its real
+floor. For these, report baseline-vs-optimized latency and skip the roofline
+line rather than publish a bandwidth/FLOP percentage that doesn't mean what it
+looks like it means.
+
 ---
 
 ## Documentation
