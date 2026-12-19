@@ -26,6 +26,7 @@ def _get_kernel(
     sol,
     has_lengths,
     ordered,
+    jensen,
 ):
     # Keep compiled handles local to the device that compiled them.
     return build_mha_v4(
@@ -41,6 +42,7 @@ def _get_kernel(
         sol,
         has_lengths,
         ordered,
+        jensen,
     )
 
 
@@ -79,6 +81,7 @@ def _launch_mha_v4_bf16(
     q_tile=0,
     kv_tile=64,
     order=None,
+    mean_k_var=None,
     pooled=None
 ):
     """Dense or block-sparse gfx1201 MHA v4 with rounded BF16 probabilities and optional LSE."""
@@ -141,6 +144,7 @@ def _launch_mha_v4_bf16(
             pooled is not None,
             seqlens_k is not None,
             order is not None,
+            mean_k_var is not None,
         )
         # A zero-capacity LUT has no columns and never dereferences indices.
         dummy = dst
@@ -150,6 +154,8 @@ def _launch_mha_v4_bf16(
             mean_k, mean_v = (
                 x if x.data_ptr() % 16 == 0 else x.clone() for x in (mean_k, mean_v)
             )
+        if mean_k_var is not None and mean_k_var.data_ptr() % 16:
+            mean_k_var = mean_k_var.clone()
         _run_compiled(
             exe,
             ptr_arg(q),
@@ -165,6 +171,7 @@ def _launch_mha_v4_bf16(
             ptr_arg(mean_k),
             ptr_arg(mean_v),
             ptr_arg(bitmap),
+            ptr_arg(mean_k_var if mean_k_var is not None else dummy),
             indices.numel() if lut is not None else 0,
             batch,
             m,

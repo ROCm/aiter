@@ -44,6 +44,7 @@ def build_mha_v4(
     sol,
     has_lengths,
     ordered,
+    jensen,
 ):
     """Specialize the WMMA loop for the compute tile and logical LUT geometry."""
     BLOCK_M, BLOCK_N = block_m, block_n
@@ -79,6 +80,7 @@ def build_mha_v4(
     NUM_CHUNKS = BLOCK_N * THREADS_PER_ROW
     # For zero or negative scales, scale before applying the tail mask
     # and finding the row maximum. Keep -inf sentinels unscaled.
+    JENSEN = jensen
     SOL = sol
     PRE_SCALE = SOL or scale <= 0.0
     SM_SCALE_LOG2E = LOG2E if PRE_SCALE else scale * LOG2E
@@ -103,6 +105,7 @@ def build_mha_v4(
         MeanK: fx.Pointer,
         MeanV: fx.Pointer,
         Bitmap: fx.Pointer,
+        Variance: fx.Pointer,
         capacity: fx.Int32,
         m: fx.Int32,
         n: fx.Int32,
@@ -289,6 +292,18 @@ def build_mha_v4(
         else:
             steps = cols
 
+        def scores(query):
+            # QK transposed, reduced over eight 16-element head fragments.
+            s_accs = [c_zero_v8f32 for _ in range(NUM_S_ACCS)]
+            for ks in range_constexpr(8):
+                k_col = fx.Int64(ks * 16) + klane * 8
+                for acc in range_constexpr(NUM_S_ACCS):
+                    k_row = lane16 + fx.Int64(acc * 16)
+                    key = Vec(shared(k_row * STRIDE + k_col, 8).load())
+                    s_accs[acc] = wmma_acc(key, query[ks], s_accs[acc])
+
+            return flatten_scores(s_accs, num_s_accs=NUM_S_ACCS)
+
         def advance(state, kv_block_start, pooled):
             m_running, l_running = state[0], state[1]
             o_accs = [state[2 + i] for i in range_constexpr(D_CHUNKS)]
@@ -308,20 +323,25 @@ def build_mha_v4(
                     for i in range_constexpr(LOAD_BATCHES * V_PARTS)
                 ]
 
-            # QK transposed, reduced over eight 16-element head fragments.
-            s_accs = [c_zero_v8f32 for _ in range(NUM_S_ACCS)]
-            for ks in range_constexpr(8):
-                k_col = fx.Int64(ks * 16) + klane * 8
-                for acc in range_constexpr(NUM_S_ACCS):
-                    k_row = lane16 + fx.Int64(acc * 16)
-                    key = Vec(shared(k_row * STRIDE + k_col, 8).load())
-                    s_accs[acc] = wmma_acc(key, q_b_packs[ks], s_accs[acc])
-
-            s_raw = flatten_scores(s_accs, num_s_accs=NUM_S_ACCS)
+            s_raw = scores(q_b_packs)
             if const_expr(PRE_SCALE):
                 for r in range_constexpr(NUM_S_VALS):
                     s_raw[r] = s_raw[r] * fx.Float32(scale)
             if const_expr(pooled):
+                if const_expr(JENSEN):
+                    # Reuse the K tile after all waves finish QK.
+                    var = fetch(global_ptr(Variance, elem_dtype), kv_block_start, True)
+                    gpu.barrier()
+                    stage(var, 0, VEC_WIDTH, 1)
+                    gpu.barrier()
+                    squared = []
+                    for ks in range_constexpr(8):
+                        qf = Vec(q_b_packs[ks]).to(fx.Float32)
+                        squared.append(Vec(qf * qf).to(elem_dtype))
+                    correction = scores(squared)
+                    weight = fx.Float32(0.5 * scale * scale)
+                    for r in range_constexpr(NUM_S_VALS):
+                        s_raw[r] = s_raw[r] + weight * correction[r]
                 # Bits set in sol_prepare mark the columns already evaluated exactly.
                 pitch = ((cols + KV_TILE - 1) // KV_TILE) * (KV_TILE // 32)
                 base = fx.Int64(row_id) * pitch + kv_block_start // 32
@@ -505,6 +525,7 @@ def build_mha_v4(
         MeanK: fx.Pointer,
         MeanV: fx.Pointer,
         Bitmap: fx.Pointer,
+        Variance: fx.Pointer,
         capacity: fx.Int32,
         batch_size: fx.Int32,
         m: fx.Int32,
@@ -538,6 +559,7 @@ def build_mha_v4(
             MeanK,
             MeanV,
             Bitmap,
+            Variance,
             capacity,
             m,
             n,
