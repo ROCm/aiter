@@ -348,6 +348,10 @@ def get_flydsl_ring_splitk_configs(m, n, k, dtype, out_dtype, has_bias):
     return [ring_splitk_config(*t) for t in ring_splitk_tilings(m, k, n)]
 
 
+# Fragment split-K reductions above this split_k^2 * MMA tiles per wave compile > 5 min.
+GFX950_MAX_FRAGMENT_SPLIT_K_UNROLL = 4096
+
+
 def get_flydsl_a16w16_configs(
     m: int,
     n: int,
@@ -440,14 +444,12 @@ def get_flydsl_a16w16_configs(
             "b_is_transposed": True,
             "has_bias": has_bias,
         }
-        if (
-            make_gemm_a16w16_param_and_validate(
-                m,
-                n,
-                k,
-                validation_config,
-            )
-            is not None
+        param = make_gemm_a16w16_param_and_validate(m, n, k, validation_config)
+        if param is not None and (
+            config["use_half_tile_interleaved"]
+            or config["split_k"] ** 2 * mma_m_iters * mma_n_iters
+            <= GFX950_MAX_FRAGMENT_SPLIT_K_UNROLL
+            or param.lds_combine
         ):
             valid_configs.append(config)
             # Stagger is a measured option, never a global default. At small

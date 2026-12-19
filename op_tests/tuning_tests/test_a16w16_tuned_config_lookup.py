@@ -758,6 +758,48 @@ class TestGfx950FlydslMemoryCandidates(unittest.TestCase):
             self.assertEqual({key: parsed[key] for key in config}, config)
 
 
+class TestGfx950FlydslSplitKCompileBound(unittest.TestCase):
+    """The catalog drops the split-K reductions from the MMA fragments that take
+    too long to compile, and keeps the reductions through LDS."""
+
+    @staticmethod
+    def _split_ks(n, split_ks):
+        import aiter.ops.flydsl.gemm_a16w16_policy as policy
+        from aiter.ops.flydsl.kernels import gemm_a16w16_gfx950
+
+        # t64x128x64x4 on one wave: 4 x 8 MMA tiles per wave.
+        tiles = [(64, 128, 64, 4, split_k, 1, 1, 1, 0, False) for split_k in split_ks]
+        with (
+            mock.patch.dict("os.environ", {"FLYDSL_GPU_ARCH": "gfx950"}),
+            mock.patch.object(gemm_a16w16_gfx950, "device_cu_num", return_value=256),
+            mock.patch.object(policy, "get_gfx_runtime", return_value="gfx950"),
+            mock.patch.object(policy.itertools, "product", side_effect=[tiles, []]),
+            mock.patch.object(
+                policy.GemmConfigPruner, "prune", side_effect=lambda configs: configs
+            ),
+            mock.patch.object(policy.torch.cuda, "current_device", return_value=0),
+            mock.patch.object(
+                policy.torch.cuda, "get_device_properties", return_value=None
+            ),
+            mock.patch.object(policy, "band_stream_config", return_value=None),
+            mock.patch.object(policy, "get_flydsl_ring_configs", return_value=[]),
+            mock.patch.object(
+                policy, "get_flydsl_ring_splitk_configs", return_value=[]
+            ),
+        ):
+            configs = policy.get_flydsl_a16w16_configs(
+                64, n, 8448, torch.bfloat16, torch.bfloat16, False
+            )
+        return [c["split_k"] for c in configs if "k_stagger" not in c]
+
+    def test_fragment_reduction_size_is_bounded(self):
+        # 40 tiles: the splits do not all fit on the CUs, so the partials come
+        # from the MMA fragments. 11^2 * 32 = 3872 is kept, 12^2 * 32 = 4608 is not.
+        self.assertEqual(self._split_ks(5120, (11, 12)), [11])
+        # 8 tiles: the splits fit on the CUs and share the reduction through LDS.
+        self.assertEqual(self._split_ks(1024, (11, 12)), [11, 12])
+
+
 class TestLegacyFlydslHgemmConfigs(unittest.TestCase):
     """Every persisted legacy name must keep its defaults and launch fields."""
 
