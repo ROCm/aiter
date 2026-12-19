@@ -13,18 +13,19 @@ from .kernels.tensor_shim import _run_compiled, ptr_arg
 
 @lru_cache(maxsize=64)
 def _get_kernel(
-    device, heads, kv_heads, tile, scale, tail, sparse, write_lse, buffer_v
+    device, heads, kv_heads, tile, scale, tail, q_tile, kv_tile, write_lse, buffer_v
 ):
     # Keep compiled handles local to the device that compiled them.
     return build_mha_v4(
-        heads, kv_heads, *tile, scale, tail, sparse, write_lse, buffer_v
+        heads, kv_heads, *tile, scale, tail, q_tile, kv_tile, write_lse, buffer_v
     )
 
 
-def _tile(batch_heads, m, n, q_tile):
+def _tile(batch_heads, m, n, q_tile, kv_tile):
     """Query rows, KV columns, LDS load width and waves per EU."""
     if q_tile:
-        return q_tile, 64, 16, 2
+        # Two workgroups share each 256-row LUT entry for 128-key columns.
+        return (128 if kv_tile == 128 else q_tile), 64, 16, 2
     if m == n and batch_heads == 8:
         if n <= 512:
             return 64, 32, 16, 4
@@ -42,7 +43,9 @@ def _tile(batch_heads, m, n, q_tile):
     return 128, 32, 16, 1
 
 
-def _launch_mha_v4_bf16(q, k, v, out, lse, softmax_scale, *, lut=None, q_tile=0):
+def _launch_mha_v4_bf16(
+    q, k, v, out, lse, softmax_scale, *, lut=None, q_tile=0, kv_tile=64
+):
     """Dense or block-sparse gfx1201 MHA v4 with rounded BF16 probabilities and optional LSE."""
     batch, m, hq, d = q.shape
     n, hk = k.shape[1:3]
@@ -68,9 +71,11 @@ def _launch_mha_v4_bf16(q, k, v, out, lse, softmax_scale, *, lut=None, q_tile=0)
         raise ValueError(
             "Expected contiguous FP32 LSE with shape [batch, heads, query]"
         )
-    if (lut is None) != (q_tile == 0) or q_tile not in (0, 64, 256):
-        raise ValueError("Expected a 64- or 256-row LUT for sparse MHA v4")
-    tile = _tile(batch * hq, m, n, q_tile)
+    if (lut is None) != (q_tile == 0) or (
+        q_tile and (q_tile, kv_tile) not in ((64, 64), (256, 64), (256, 128))
+    ):
+        raise ValueError("Unexpected sparse MHA v4 tile or missing LUT")
+    tile = _tile(batch * hq, m, n, q_tile, kv_tile)
     if max(m, n, batch * hq * ((m + tile[0] - 1) // tile[0])) >= 2**31:
         raise ValueError("MHA v4 dimensions exceed the gfx1201 launch limits")
     with torch.cuda.device(q.device):
@@ -85,8 +90,9 @@ def _launch_mha_v4_bf16(q, k, v, out, lse, softmax_scale, *, lut=None, q_tile=0)
             hk,
             tile,
             softmax_scale,
-            n % tile[1] != 0,
-            lut is not None,
+            n % (kv_tile if lut is not None else tile[1]) != 0,
+            q_tile,
+            kv_tile if lut is not None else tile[1],
             lse is not None,
             buffer_v,
         )

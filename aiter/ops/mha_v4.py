@@ -445,13 +445,11 @@ def mha_v4_block_tile(operands=None, mode=None) -> tuple[int, int]:
     return (_MHA_V4_Q_TILE, mha_v4_kv_tile_for_q_tile(_MHA_V4_Q_TILE, operands, mode))
 
 
-@functools.cache
 def mha_v4_kv_tile_for_q_tile(q_tile: int, operands=None, mode=None) -> int:
-    """Return the KV tile the block-sparse rows serve at `q_tile`, or 0 if none does.
+    """Return the default KV tile at `q_tile`, or 0 if no row serves it.
 
-    A Q tile pins the KV tile because the two are one kernel: the geometry is a property of the
-    manifest row, not a pair a caller may mix. Returning 0 rather than raising lets a caller offer
-    a geometry and fall back, which is the shape the validation in mha_v4_packed() wants.
+    On gfx1201 a 256-row mask defaults to 64 keys per column. Use mha_v4_block_tiles()
+    to discover other supported widths, and pass block_tile explicitly to select one.
 
     Both filters are optional and both narrow what is being asked:
 
@@ -473,6 +471,7 @@ def mha_v4_kv_tile_for_q_tile(q_tile: int, operands=None, mode=None) -> int:
         q_tile,
         *(_ANY_OPERANDS if operands is None else operands),
         _ANY_MODE if mode is None else int(mode),
+        0,
     )
 
 
@@ -486,11 +485,12 @@ def mha_v4_block_tiles(operands=None, mode=None) -> tuple[tuple[int, int], ...]:
     """
     return tuple(
         (q_tile, kv_tile)
-        for q_tile, kv_tile in (
-            (q_tile, mha_v4_kv_tile_for_q_tile(q_tile, operands, mode))
-            for q_tile in _mha_v4_block_q_tiles_from_manifest()
+        for q_tile in _mha_v4_block_q_tiles_from_manifest()
+        for kv_tile in _mha_v4_kv_tiles(
+            q_tile,
+            _ANY_OPERANDS if operands is None else operands,
+            _ANY_MODE if mode is None else int(mode),
         )
-        if kv_tile
     )
 
 
@@ -524,6 +524,7 @@ def mha_v4_operands(
 # is not: 0 is a valid value for all of them, so it cannot stand for "unspecified".
 _ANY_OPERANDS = (-1,) * 7
 _ANY_MODE = -1
+_GFX1201_SPARSE_TILES = ((64, 64), (256, 64), (256, 128))
 
 
 # The reads have to sit behind the guard, not just behind the caches above: Dynamo traces the body
@@ -531,6 +532,7 @@ _ANY_MODE = -1
 # unguarded read costs two graph breaks on every mha_v4(block_mask=...) trace and fails outright
 # under fullgraph=True. get_gfx() keeps its own rocminfo probe opaque the same way. The guard only
 # carries scalars, which is why this is a query per Q tile rather than one call returning the set.
+@functools.cache
 @torch_compile_guard()
 def _mha_v4_kv_tile_for_q_tile_from_manifest(
     q_tile: int,
@@ -542,6 +544,7 @@ def _mha_v4_kv_tile_for_q_tile_from_manifest(
     v_scale_mode: int,
     v_pack: int,
     mode: int,
+    requested_kv: int,
 ) -> int:
     wanted = (
         q_format,
@@ -553,6 +556,13 @@ def _mha_v4_kv_tile_for_q_tile_from_manifest(
         v_pack,
     )
 
+    kv_tiles = _mha_v4_kv_tiles(q_tile, wanted, mode)
+    if requested_kv:
+        return requested_kv if requested_kv in kv_tiles else 0
+    return kv_tiles[0] if kv_tiles else 0
+
+
+def _mha_v4_kv_tiles(q_tile, wanted, mode):
     def serves(row):
         return row[_ROW_TS_QO] == q_tile and all(
             want < 0 or want == have for want, have in zip(wanted, row)
@@ -573,13 +583,15 @@ def _mha_v4_kv_tile_for_q_tile_from_manifest(
     kv_tiles = set.intersection(
         *({row[_ROW_TS_KV] for row in rows if serves(row)} for rows in shipped)
     )
-    if len(kv_tiles) > 1:
+    if len(kv_tiles) > 1 and get_gfx() != "gfx1201":
         raise ValueError(
             f"{get_gfx()} block-sparse rows disagree on ts_kv at ts_qo={q_tile} "
             f"({sorted(kv_tiles)}); the mask geometry a caller builds is only well defined when "
             "they agree"
         )
-    return kv_tiles.pop() if kv_tiles else 0
+    # A requested width may be a symbolic integer under torch.compile.
+    # Sequence membership compares values without hashing that integer.
+    return sorted(kv_tiles)
 
 
 def mha_v4_block_tiles_in_any_precision(mode: int) -> tuple[tuple[int, int], ...]:
@@ -665,14 +677,15 @@ def _mha_v4_block_rows_from_manifest() -> dict[int, frozenset[tuple[int, ...]]]:
     """
     gfx = get_gfx()
     if gfx == "gfx1201":
-        # The RDNA BF16 kernels have no assembly manifest. Both mask
-        # geometries use 64-key blocks and support a partial last block.
+        # The RDNA BF16 kernels have no assembly manifest. All supported
+        # mask geometries allow a partial last KV block.
         operands = mha_v4_operands(
             *([AttentionFormat.BF16] * 3), *([AttentionScaleMode.NONE] * 3)
         )
         return {
             MHA_V4_SPARSE_MODE: frozenset(
-                operands + (q_tile, 64, 1) for q_tile in (64, 256)
+                operands + (q_tile, kv_tile, 1)
+                for q_tile, kv_tile in _GFX1201_SPARSE_TILES
             ),
             MHA_V4_SOL_MODE: frozenset(),
         }
@@ -1313,6 +1326,7 @@ def _mha_v4_fwd_sparse_launch(
             softmax_scale,
             lut=(kv_block_indices, lut_start, lut_count),
             q_tile=q_tile,
+            kv_tile=kv_tile,
         )
         return
     _fmha_v4_fwd_sparse(
@@ -1701,8 +1715,8 @@ def _check_gfx1201_pack(v_pack, q_scale_mode, k_scale_mode, v_scale_mode):
 
 
 def _validate_gfx1201_lut(q, k, indices, starts, counts, q_tile, kv_tile):
-    if q_tile not in (64, 256) or kv_tile != 64:
-        raise ValueError("Expected 64x64 or 256x64 sparse tiles on gfx1201")
+    if (q_tile, kv_tile) not in _GFX1201_SPARSE_TILES:
+        raise ValueError("Expected 64x64, 256x64 or 256x128 sparse tiles on gfx1201")
     rows = q.shape[0] * q.shape[2] * ((q.shape[1] + q_tile - 1) // q_tile)
     cols = (k.shape[1] + kv_tile - 1) // kv_tile
     for tensor in (indices, starts, counts):
@@ -1919,7 +1933,13 @@ def _check_block_tile(
     Asked for these operands rather than for any, because a geometry can be precision-specific.
     """
     q_tile, kv_tile = tuple(block_tile)
-    if kv_tile > 0 and mha_v4_kv_tile_for_q_tile(q_tile, operands, mode) == kv_tile:
+    if (
+        kv_tile > 0
+        and _mha_v4_kv_tile_for_q_tile_from_manifest(
+            q_tile, *operands, int(mode), kv_tile
+        )
+        == kv_tile
+    ):
         return
     mode_name = "Sol-Attn" if mode == MHA_V4_SOL_MODE else "sorted-sparse"
     if not mha_v4_block_tiles(operands, mode):
@@ -3309,8 +3329,8 @@ def mha_v4(
     defaulting to the geometry this call's own operands dispatch at: 256x64 on
     gfx950 for BF16 and BF16/FP8, 256x128 there for everything else, 256x64 on
     gfx942. Both also accept 64x64 for finer routing, gfx942 in FP8, I8/FP8, BF16 and
-    BF16/FP8. Ask
-    mha_v4_block_tiles() with this call's operands rather than assuming: a
+    BF16/FP8. On gfx1201 BF16 defaults to 256x64 and also accepts 64x64 and
+    256x128. Ask mha_v4_block_tiles() with this call's operands rather than assuming: a
     geometry need not exist in every precision. Sparse LUT rows are one
     per query head; K/V addressing uses the GQA ratio. A row may select nothing:
     an all-False row is a no-op that writes a zero output tile.

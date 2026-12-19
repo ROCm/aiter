@@ -52,9 +52,11 @@ values. Causal, Sol-Attn, THD and quantized recipes are unsupported on GFX1201.
 
 For block-sparse attention, pass a boolean `block_mask` on the same device.
 A true entry selects one KV block for the corresponding query block. The
-default tile is 256×64. Pass `block_tile=(64, 64)` for finer control. Both
-allow a partial final block. An empty row returns zero output and negative
-infinity for LSE.
+default tile is 256×64. Pass `block_tile=(64, 64)` for finer control or
+`block_tile=(256, 128)` for masks and packed LUTs with 128 keys per column.
+Each 128-key column is processed in two 64-key steps. All three geometries
+mask the partial final block, so pass the original K/V tensors without
+padding. An empty row returns zero output and negative infinity for LSE.
 
 ```python
 # Example with 512 query tokens and 256 key tokens, shared across heads.
@@ -262,7 +264,7 @@ Raw callers pass an optional boolean `block_mask`:
 
 - shape `[B, H, Qtiles, KVtiles]` or `[B, Qtiles, KVtiles]` with head broadcast;
 - geometry `block_tile`, defaulting to the recipe's own: on gfx950 256x64 for BF16 and BF16/FP8
-  Q/K and 256x128 for the rest, on gfx942 256x64 throughout;
+  Q/K and 256x128 for the rest, on gfx942 and gfx1201 256x64 by default;
 - gfx950 also ships 64x64 sparse and Sol-Attn rows for FP8, INT8/FP8, BF16, BF16/FP8, MXFP8,
   FP8/MXFP6, MXFP6, MXFP6/MXFP4, MXFP4 (the MX V rows in FP6-P order) and MXFP6/FP8;
 - gfx942 ships 64x64 sparse and Sol-Attn rows for FP8, INT8/FP8, BF16 and BF16/FP8.

@@ -37,15 +37,20 @@ def build_mha_v4(
     waves,
     scale,
     tail,
-    sparse,
+    q_tile,
+    kv_tile,
     write_lse,
     buffer_v,
 ):
-    """Specialize the tiled WMMA loop. Sparse blocks match the LUT geometry."""
+    """Specialize the WMMA loop for the compute tile and logical LUT geometry."""
     BLOCK_M, BLOCK_N = block_m, block_n
     NUM_HEADS = heads
     GROUP = heads // kv_heads
-    SPARSE = sparse
+    SPARSE = q_tile != 0
+    Q_TILE = q_tile if SPARSE else BLOCK_M
+    # One logical LUT column can cover two 64-key WMMA steps.
+    KV_TILE = kv_tile
+    PARTS = KV_TILE // BLOCK_N
     RETURN_LSE = write_lse
     TAIL_MASK = tail
     MASK_LAST_ONLY = tail and BLOCK_M != 128
@@ -236,14 +241,15 @@ def build_mha_v4(
                 Vec(global_view(q_ptr, safe_q + ks * 16 + klane * 8, 8).load())
             )
 
-        cols = (fx.Int64(n) + BLOCK_N - 1) // BLOCK_N
+        cols = (fx.Int64(n) + KV_TILE - 1) // KV_TILE
         if const_expr(SPARSE):
-            row_id = (batch * NUM_HEADS + head) * rows + tile
+            lut_rows = (m64 + Q_TILE - 1) // Q_TILE
+            row_id = (batch * NUM_HEADS + head) * lut_rows + tile // (Q_TILE // BLOCK_M)
             first = lut_read(Starts, row_id)
             count = lut_read(Counts, row_id)
             valid = (first >= fx.Int64(0)) & (count >= fx.Int64(0)) & (count <= cols)
             valid = valid & (first + count <= fx.Int64(capacity))
-            steps = valid.select(count, fx.Int64(0))
+            steps = valid.select(count, fx.Int64(0)) * PARTS
         else:
             steps = cols
 
@@ -252,9 +258,12 @@ def build_mha_v4(
             init_args += fetch_v(fx.Int64(0))
         for step, state in range(fx.Int64(0), steps, fx.Int64(1), init=init_args):
             if const_expr(SPARSE):
-                col = lut_read(Indices, first + step)
+                col = lut_read(Indices, first + step // PARTS)
                 valid_col = (col >= fx.Int64(0)) & (col < cols)
-                kv_block_start = valid_col.select(col, fx.Int64(0)) * BLOCK_N
+                kv_block_start = (
+                    valid_col.select(col, fx.Int64(0)) * KV_TILE
+                    + (step % PARTS) * BLOCK_N
+                )
             else:
                 kv_block_start = step * BLOCK_N
 
