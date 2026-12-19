@@ -711,7 +711,17 @@ def prewarm_mega_mhc(
     max_tokens: int = 16384,
     hidden: int = 5120,
 ) -> None:
-    """AOT pre-size Mega-MHC scratch and pre-load ASM/HIP fatbins on device."""
+    """AOT pre-size Mega-MHC scratch and pre-load ASM/HIP fatbins on device.
+
+    On ``gfx1250`` with ``hidden == 5120``, ``max_tokens >= 1056`` launches at
+    ``t_hip=1056`` (inside ``_ASM_PS_HIP_RANGE``) to force-load the HIP stream
+    fatbin alongside the tile-16/32/64 ASM modules (``64``, ``512``, ``2048``
+    for each threshold ``<= max_tokens``). When ``max_tokens < 1056``,
+    ``t_hip`` falls back to ``min(32, max_tokens)`` (which takes the ASM
+    tile-16 path while ASM is enabled), so only scratch sizing and the ASM
+    modules within ``max_tokens`` are prewarmed; pass ``max_tokens >= 1056``
+    to also pre-load the HIP stream module at startup.
+    """
     if hidden not in _STREAM_HIDDEN_SIZES or max_tokens <= 0:
         return
     with torch.cuda.device(device), torch.no_grad():

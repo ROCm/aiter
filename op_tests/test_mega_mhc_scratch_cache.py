@@ -439,7 +439,9 @@ class TestMegaMHCScratchCache(unittest.TestCase):
 
         def fake_shuffle(fn_raw):
             h = fn_raw.shape[1] // 4
-            return _FakeTensor((h // 32, 4, 3, 4, 16, 4), dtype="int32", device=fn_raw.device)
+            return _FakeTensor(
+                (h // 32, 4, 3, 4, 16, 4), dtype="int32", device=fn_raw.device
+            )
 
         def fake_mega_mhc(res, *args, **kwargs):
             calls.append(
