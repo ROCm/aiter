@@ -4,7 +4,8 @@
 """Tests for sparse_mla_fwd (gluon MLA, gfx950 and gfx942).
 
 Covers both geometries: separated rope (DSV3.2, GLM-5.1, GLM-5.2) and
-rope-free (GLM-5.3-Flash), where the query is the latent alone.
+rope-free (GLM-5.3-Flash), where the query is the latent alone. The last
+section covers the gfx1250 640 B DeepSeek-V4 record (fp8_dsv4_mla_640).
 """
 
 import pytest
@@ -22,6 +23,7 @@ from aiter.ops.triton.attention.sparse_mla import (
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.types import get_fp8_e4m3_dtype
 from op_tests.triton_tests.attention.test_pa_decode_sparse import _inv_rope_ref
+from op_tests.triton_tests.utils.dsv4_sparse_attn import v4_pack_2buff, v4_unpack_2buff
 
 # The arch-native fp8, which is the encoding the kernel reads. dsmla also runs
 # on FNUZ_DSV32_ARCHS, whose dequant reads that native fnuz.
@@ -560,6 +562,188 @@ def test_sparse_mla_fp8_two_caches(one_alloc, mxfp8, splits):
         out = (data.float().view(C, -1, 32) * step).view(C, H, KV_LORA)
     e = rel_err(out, ref)
     assert e < 0.1, f"{one_alloc=} {mxfp8=} {splits=}: rel-err {e:.3e}"
+
+
+# --------------------------------------------------------------------------- #
+# gfx1250: the 640 B aligned DeepSeek-V4 record (fp8_dsv4_mla_640)
+# --------------------------------------------------------------------------- #
+# sparse_mla_fwd routes this format to pa_decode_sparse's gfx1250 fp8 driver
+# for prefill and decode alike, taking either a bf16 q or the packed fp8 q with
+# its bf16 RoPE half (q_rope). The oracle is ``reference`` on the dequantized
+# records and the dequantized packed q.
+_ON_DSV4_640 = arch_info.get_arch() in smd.DSV4_640_ARCHS
+_needs_640 = pytest.mark.skipif(
+    not _ON_DSV4_640, reason="fp8_dsv4_mla_640 is gfx1250-only"
+)
+_REC640, _V4_H, _V4_ROWS_PER_BLOCK, _V4_NB = 640, 32, 2387, 24
+
+
+def _v4_record_grid(seed=0):
+    """A flat [rows, 640] grid of valid aligned records: finite e4m3 NoPE, the
+    14 duplicated UE8M0 scale bytes, zero pad, bf16 RoPE."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    rows = _V4_NB * _V4_ROWS_PER_BLOCK
+    grid = torch.zeros(rows, _REC640, dtype=torch.uint8, device="cuda")
+    grid[:, :448] = torch.randint(
+        0, 120, (rows, 448), generator=g, device="cuda", dtype=torch.uint8
+    )
+    grid[:, 448:462] = 120  # 2^-7
+    rope = torch.randn(rows, 64, generator=g, dtype=torch.float32, device="cuda") * 0.3
+    grid[:, 512:] = rope.to(torch.bfloat16).view(torch.uint8)
+    return grid
+
+
+def _v4_inputs(T, max_keys, rows, seed=0):
+    """Ragged row indices (lengths in [max_keys // 3, max_keys]), bf16 q, sink."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    lens = torch.randint(
+        max(1, max_keys // 3), max_keys + 1, (T,), generator=g, device="cuda"
+    )
+    indptr = torch.zeros(T + 1, dtype=torch.int32, device="cuda")
+    indptr[1:] = lens.cumsum(0)
+    idx = torch.randint(
+        0, rows, (int(indptr[-1]),), generator=g, device="cuda", dtype=torch.int32
+    )
+    q = torch.randn(T, _V4_H, 512, generator=g, dtype=torch.float32, device="cuda")
+    q = (q * 2).to(torch.bfloat16)
+    sink = torch.randn(_V4_H, generator=g, dtype=torch.float32, device="cuda") * 0.5
+    return idx, indptr, q, sink
+
+
+def _v4_views(grid):
+    return grid[:, :512].view(torch.float8_e4m3fn), grid[:, 512:].view(torch.bfloat16)
+
+
+def _v4_check(got, qp, qr, grid, idx, indptr, sink, scale):
+    """``got`` against f32 attention on the dequantized q and records."""
+    q_deq = v4_unpack_2buff(qp, qr)
+    kv_deq = v4_unpack_2buff(*_v4_views(grid.reshape(-1, _REC640)))
+    ref = reference(q_deq, kv_deq, idx, indptr, scale, sink)
+    torch.testing.assert_close(got.float(), ref, atol=_V4_ATOL, rtol=_V4_RTOL)
+
+
+# fp8 operands into the MMA: the observed max error is ~1.2e-3 on outputs of
+# ~0.2, so 3e-3 still fails a sink that is off by 1.0
+_V4_ATOL, _V4_RTOL, _V4_SCALE = 3e-3, 0.0, 0.044
+
+
+@_needs_640
+@pytest.mark.parametrize("T", [1, 16, 33, 128])
+@pytest.mark.parametrize("max_keys", [192, 1152])
+@pytest.mark.parametrize("lru", [False, True])
+def test_dsv4_640_decode(T, max_keys, lru):
+    """Decode (split-K at these batch sizes), with and without the LRU partial
+    buffers."""
+    grid = _v4_record_grid()
+    idx, indptr, q, sink = _v4_inputs(T, max_keys, grid.shape[0], seed=T)
+    qp, qr = v4_pack_2buff(q)
+    got = torch.empty(T, _V4_H, 512, dtype=torch.bfloat16, device="cuda")
+    sparse_mla_fwd(
+        qp,
+        grid,
+        indptr,
+        idx,
+        _V4_SCALE,
+        q_rope=qr,
+        attn_sink=sink,
+        has_invalid=False,
+        use_lru_cache_partials=lru,
+        out=got,
+    )
+    _v4_check(got, qp, qr, grid, idx, indptr, sink, _V4_SCALE)
+
+
+@_needs_640
+@pytest.mark.parametrize("T", [1, 300, 2048])
+def test_dsv4_640_prefill(T):
+    """Prefill at kv_splits=1 (the single pass)."""
+    grid = _v4_record_grid(1)
+    idx, indptr, q, sink = _v4_inputs(T, 1152, grid.shape[0], seed=7 + T)
+    qp, qr = v4_pack_2buff(q)
+    got = torch.empty(T, _V4_H, 512, dtype=torch.bfloat16, device="cuda")
+    sparse_mla_fwd(
+        qp,
+        grid,
+        indptr,
+        idx,
+        _V4_SCALE,
+        q_rope=qr,
+        attn_sink=sink,
+        has_invalid=False,
+        kv_splits=1,
+        out=got,
+    )
+    _v4_check(got, qp, qr, grid, idx, indptr, sink, _V4_SCALE)
+
+
+@_needs_640
+def test_dsv4_640_paged():
+    """A paged [nb, block, 640] cache, indexed by slot."""
+    grid = _v4_record_grid(2)
+    rows_used = (grid.shape[0] // 64) * 64
+    grid = grid[:rows_used]
+    idx, indptr, q, sink = _v4_inputs(16, 640, rows_used, seed=3)
+    qp, qr = v4_pack_2buff(q)
+    got = sparse_mla_fwd(
+        qp,
+        grid.view(-1, 64, _REC640),
+        indptr,
+        idx,
+        _V4_SCALE,
+        q_rope=qr,
+        attn_sink=sink,
+    )[0]
+    _v4_check(got, qp, qr, grid, idx, indptr, sink, _V4_SCALE)
+
+
+@_needs_640
+def test_dsv4_640_bf16_q():
+    """A bf16 q is packed inside the route."""
+    grid = _v4_record_grid(3)
+    idx, indptr, q, sink = _v4_inputs(8, 400, grid.shape[0], seed=4)
+    got = sparse_mla_fwd(q, grid, indptr, idx, _V4_SCALE, attn_sink=sink)[0]
+    qp, qr = v4_pack_2buff(q)
+    _v4_check(got, qp, qr, grid, idx, indptr, sink, _V4_SCALE)
+
+
+@_needs_640
+def test_dsv4_640_two_loop():
+    """The SWA + top-k two-loop with both segments on 640 B caches: each token
+    attends to its main keys and its extra keys under one softmax."""
+    grid = _v4_record_grid(4)
+    n_main, n_extra = 12 * 64, 24 * 64
+    main = grid[:n_main].view(12, 64, _REC640)
+    extra = grid[n_main : n_main + n_extra].view(24, 64, _REC640)
+    m_idx, m_ptr, q, sink = _v4_inputs(16, 128, n_main, seed=5)
+    e_idx, e_ptr, _, _ = _v4_inputs(16, 512, n_extra, seed=6)
+    qp, qr = v4_pack_2buff(q)
+    got = sparse_mla_fwd(
+        qp,
+        main,
+        m_ptr,
+        m_idx,
+        _V4_SCALE,
+        q_rope=qr,
+        attn_sink=sink,
+        extra_kv=extra,
+        extra_indptr=e_ptr,
+        extra_indices=e_idx,
+    )[0]
+
+    # One index list over [main | extra] rows of the shared grid.
+    m_ptr_l, e_ptr_l = m_ptr.tolist(), e_ptr.tolist()
+    idx, ptr = [], [0]
+    for t in range(16):
+        idx += [
+            m_idx[m_ptr_l[t] : m_ptr_l[t + 1]],
+            e_idx[e_ptr_l[t] : e_ptr_l[t + 1]] + n_main,
+        ]
+        ptr.append(
+            ptr[-1] + (m_ptr_l[t + 1] - m_ptr_l[t]) + (e_ptr_l[t + 1] - e_ptr_l[t])
+        )
+    idx = torch.cat(idx)
+    ptr = torch.tensor(ptr, dtype=torch.int32, device="cuda")
+    _v4_check(got, qp, qr, grid[: n_main + n_extra], idx, ptr, sink, _V4_SCALE)
 
 
 def test_fp8_dots_keep_the_softmax_tail():
