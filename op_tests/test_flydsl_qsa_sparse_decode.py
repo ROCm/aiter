@@ -207,9 +207,13 @@ test_qsa_sparse_decode.__test__ = False
         (7, 3, 1, dtypes.bf16, None),  # TP8
         (64, 24, 2, dtypes.bf16, None),
         (129, 3, 1, dtypes.bf16, 1),  # single split writes the output directly
+        (129, 3, 1, dtypes.fp8, 1),  # fp8 single split
         (5, 24, 2, dtypes.fp8, None),
         (3, 3, 1, dtypes.fp8, 33),  # one wave round per split
+        (48, 24, 2, dtypes.fp8, None),  # production batch, several tiles per split
         (4, 16, 1, dtypes.bf16, None),  # largest supported GQA group
+        (4, 16, 1, dtypes.fp8, None),
+        (4, 2, 2, dtypes.fp8, None),  # group 1
     ],
 )
 def test_masking(rows, num_q_heads, num_kv_heads, kv_dtype, num_splits):
@@ -223,22 +227,38 @@ def test_masking(rows, num_q_heads, num_kv_heads, kv_dtype, num_splits):
         assert torch.count_nonzero(out[0]) == 0, "an empty row must produce zeros"
 
 
+@pytest.mark.parametrize("kv_dtype", [dtypes.bf16, dtypes.fp8])
 @pytest.mark.parametrize("topk", [1, 64, 65, 512])
-def test_small_topk(topk):
-    inputs = make_inputs(6, 24, 2, topk=topk, mixed=True)
+def test_small_topk(topk, kv_dtype):
+    inputs = make_inputs(6, 24, 2, topk=topk, kv_dtype=kv_dtype, mixed=True)
     scale = HEAD_DIM**-0.5
     num_splits = recommended_num_splits(6, 2, topk, inputs[0].device)
     out = flydsl_qsa_sparse_decode(*inputs, scale, num_splits=num_splits)
-    assert check(inputs, out, scale, msg=f"topk={topk}") == 0
+    assert check(inputs, out, scale, msg=f"topk={topk} {kv_dtype}") == 0
 
 
-def test_int32_index_tensors():
+@pytest.mark.parametrize("topk, num_splits", [(129, 1), (513, 5), (2051, 5), (2051, 9)])
+def test_fp8_split_tiles(topk, num_splits):
+    # fp8 splits round their token count up to the 128-token split tile
+    # (four 32-token waves), so the last split is partial for most top-k values.
+    inputs = make_inputs(6, 24, 2, topk=topk, kv_dtype=dtypes.fp8, mixed=True)
+    scale = HEAD_DIM**-0.5
+    out = flydsl_qsa_sparse_decode(*inputs, scale, num_splits=num_splits)
+    assert check(inputs, out, scale, msg=f"fp8 topk={topk} splits={num_splits}") == 0
+
+
+@pytest.mark.parametrize("kv_dtype", [dtypes.bf16, dtypes.fp8])
+def test_int32_index_tensors(kv_dtype):
     # The kernel is specialized on the request-map and length dtypes.
-    q, k, v, req_to_token, row_req, indices, seq_lens = make_inputs(5, 24, 2)
+    q, k, v, req_to_token, row_req, indices, seq_lens = make_inputs(
+        5, 24, 2, kv_dtype=kv_dtype
+    )
     inputs = (q, k, v, req_to_token, row_req.int(), indices, seq_lens.long())
     scale = HEAD_DIM**-0.5
     out = flydsl_qsa_sparse_decode(*inputs, scale, num_splits=4)
-    assert check(inputs, out, scale, msg="int32 row_req, int64 seq_lens") == 0
+    assert (
+        check(inputs, out, scale, msg=f"int32 row_req, int64 seq_lens {kv_dtype}") == 0
+    )
 
 
 def test_slot_offsets_beyond_int32():
@@ -261,11 +281,16 @@ def test_slot_offsets_beyond_int32():
     assert check(inputs, out, scale, msg="pool offsets beyond int32") == 0
 
 
-def test_cuda_graph_replay_tracks_new_inputs():
+@pytest.mark.parametrize("kv_dtype", [dtypes.bf16, dtypes.fp8])
+def test_cuda_graph_replay_tracks_new_inputs(kv_dtype):
     """A captured launch must re-read indices, lengths and the request map."""
     rows, num_q_heads, num_kv_heads = 8, 24, 2
-    first = make_inputs(rows, num_q_heads, num_kv_heads, mixed=True, seed=0)
-    second = make_inputs(rows, num_q_heads, num_kv_heads, mixed=True, seed=1)
+    first = make_inputs(
+        rows, num_q_heads, num_kv_heads, kv_dtype=kv_dtype, mixed=True, seed=0
+    )
+    second = make_inputs(
+        rows, num_q_heads, num_kv_heads, kv_dtype=kv_dtype, mixed=True, seed=1
+    )
     live = tuple(t.clone() for t in first)
     scale = HEAD_DIM**-0.5
     num_splits = recommended_num_splits(rows, num_kv_heads, TOPK, live[0].device)
