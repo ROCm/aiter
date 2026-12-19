@@ -12,8 +12,8 @@ from flydsl._mlir import ir
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.runtime.device import get_rocm_arch
 
-from aiter.ops.flydsl.aot_cache import FlyDSLAotCache
-from aiter.ops.flydsl.aot_launch import bind_aot
+from aiter.aot.flydsl.aot_cache import FlyDSLAotCache
+from aiter.aot.flydsl.aot_launch import bind_aot
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
 from .gemm_a16w16_gfx950_utils import (
@@ -27,6 +27,7 @@ from .gemm_a16w16_gfx950_utils import (
     make_transposed_lds_layout,
     swizzled_col_idx,
     transposed_contiguous_idx,
+    wait_lds_and_barrier,
     wait_vmcnt_and_barrier,
 )
 from .kernels_common import set_slp_vectorize_once_used
@@ -607,7 +608,10 @@ def gemm_a16w16_gfx950_kernel(
     num_pid_m = (m + block_m - 1) // block_m
     num_pid_n = (n + block_n - 1) // block_n
     block_swizzle = BlockSwizzle(
-        NUM_XCDS=8, NUM_PIDS_THRESHOLD=256, GROUP_M=param.group_m
+        NUM_XCDS=8,
+        NUM_PIDS_THRESHOLD=256,
+        GROUP_M=param.group_m,
+        GROUP_M_ON_ALL_GRIDS=True,
     )
     bid_m, bid_n = block_swizzle.swizzle(num_pid_m, num_pid_n, fx.block_idx.x)
     ks_idx = fx.block_idx.y
@@ -1196,12 +1200,21 @@ def gemm_a16w16_hti_gfx950_kernel(
     def store_half_tile_to_global(m_part, n_part):
         sC_base = half_c_base(m_part, n_part)
         cshuffle_r2g_x_threads = half_block_n // cshuffle_r2g_vec_size
-        cshuffle_vectors = half_block_m * half_block_n // cshuffle_r2g_vec_size
-        cshuffle_iters = (cshuffle_vectors + block_threads - 1) // block_threads
+        # The M wave groups run one barrier apart, so a group stores only the rows
+        # that its own waves wrote to LDS.
+        group_threads = block_threads // param.m_waves
+        group = tid // group_threads
+        cshuffle_vectors = (
+            half_block_m // param.m_waves * half_block_n // cshuffle_r2g_vec_size
+        )
+        cshuffle_iters = (cshuffle_vectors + group_threads - 1) // group_threads
         for i in range_constexpr(cshuffle_iters):
-            vector_idx = block_threads * i + tid
+            vector_idx = group_threads * i + tid % group_threads
             if vector_idx < cshuffle_vectors:
-                local_row = vector_idx // cshuffle_r2g_x_threads
+                group_row = vector_idx // cshuffle_r2g_x_threads
+                local_row = (
+                    group_row // param.mma_m * param.m_waves + group
+                ) * param.mma_m + group_row % param.mma_m
                 local_col = vector_idx % cshuffle_r2g_x_threads * cshuffle_r2g_vec_size
                 global_row = block_m_offset + m_part * half_block_m + local_row
                 global_col = block_n_offset + n_part * half_block_n + local_col
@@ -1281,7 +1294,9 @@ def gemm_a16w16_hti_gfx950_kernel(
         b0 = load_b_fragment(0, 0)
         a0 = load_a_fragment(0, 0)
         async_load_a_to_lds(1, k_tile + 1, 1)
-        rocdl.s_barrier()
+        # After this barrier the other group starts the next load to the LDS bytes
+        # of the stage 0 B half 0, so the reads of this wave must be complete.
+        wait_lds_and_barrier()
         consume(c00, a0, b0, True)
         rocdl.s_barrier()
         b1 = load_b_fragment(1, 0)
