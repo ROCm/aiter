@@ -151,6 +151,12 @@ Table of Contents
    advanced/ck_integration
 
 .. toctree::
+   :maxdepth: 2
+   :caption: Examples
+
+   examples/opus_fp8_fold_a8w8/index
+
+.. toctree::
    :maxdepth: 1
    :caption: Development
 
