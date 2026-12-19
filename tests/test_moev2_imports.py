@@ -115,6 +115,27 @@ def test_moev2_imports_on_cpu_without_legacy():
     assert not loaded, f"importing aiter.moev2 loaded legacy modules: {loaded}"
 
 
+def test_gfx1250_batch_layout_imports_without_mori():
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+sys.modules["mori"] = None
+from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.base import BatchLayout
+assert {layout.value for layout in BatchLayout} == {"token_major", "expert_grouped"}
+assert "aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.combine_fused" not in sys.modules
+""",
+        ],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr[-3000:]
+
+
 _LEGACY_ENTRY_CHECK = "import aiter.fused_moe\nprint('ok')\n"
 
 
