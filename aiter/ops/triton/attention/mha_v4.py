@@ -31,8 +31,10 @@ def _launch_bf16(
         raise ValueError("MHA v4 requires tensors on the same GPU")
     if any(t.dtype != torch.bfloat16 or not t.is_contiguous() for t in (q, k, v, out)):
         raise ValueError("gfx1201 MHA v4 requires contiguous BF16 tensors")
-    if d != 128 or min(batch, m, n, hq, hk) <= 0:
-        raise ValueError("gfx1201 MHA v4 requires nonempty tensors with D=128")
+    if d not in (128, 256) or min(batch, m, n, hq, hk) <= 0:
+        raise ValueError("gfx1201 MHA v4 requires nonempty tensors with D=128 or D=256")
+    if d == 256 and lut is not None:
+        raise ValueError("gfx1201 MHA v4 head dimension 256 is dense-only")
     if (
         k.shape != (batch, n, hk, d)
         or k.shape != v.shape
@@ -59,7 +61,10 @@ def _launch_bf16(
             and batch * hq == table["narrow_batch_heads"]
             and table["narrow_min"] <= n <= table["narrow_max"]
         )
-        if n % config["BLOCK_N"] or narrow:
+        # Keep the K/V tile small when the head width doubles.
+        if d == 256:
+            config = table["short"]
+        elif n % config["BLOCK_N"] or narrow:
             config = table["narrow"]
         elif n <= table["short_max"]:
             config = table["short"]

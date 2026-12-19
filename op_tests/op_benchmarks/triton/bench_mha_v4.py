@@ -15,12 +15,12 @@ from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
 from op_tests.triton_tests.attention.test_mha_v4 import make_inputs
 
 
-def benchmark(seq, heads, lengths=None):
+def benchmark(seq, heads, lengths=None, head_dim=128):
     def inputs():
         if lengths is None:
-            return make_inputs(1, seq, seq, heads, heads)
+            return make_inputs(1, seq, seq, heads, heads, head_dim)
         return (
-            *make_inputs(len(lengths), seq, seq, heads, heads),
+            *make_inputs(len(lengths), seq, seq, heads, heads, head_dim),
             torch.tensor(lengths, dtype=torch.int32, device="cuda"),
         )
 
@@ -34,7 +34,12 @@ def benchmark(seq, heads, lengths=None):
     bench.build_pool([inputs], [names])
     ms = bench.bench(forward, kernels_per_graph=16, num_replays=5)
     logger.info(
-        "MHA v4 BF16 S=%d H=%d D=128 seqlens_k=%s time=%.3f ms", seq, heads, lengths, ms
+        "MHA v4 BF16 S=%d H=%d D=%d seqlens_k=%s time=%.3f ms",
+        seq,
+        heads,
+        head_dim,
+        lengths,
+        ms,
     )
 
 
@@ -43,5 +48,6 @@ if __name__ == "__main__":
     parser.add_argument("--seq", type=int, default=4096)
     parser.add_argument("--heads", type=int, default=8)
     parser.add_argument("--seqlens-k", nargs="+", type=int)
+    parser.add_argument("--head-dim", type=int, choices=(128, 256), default=128)
     args = parser.parse_args()
-    benchmark(args.seq, args.heads, args.seqlens_k)
+    benchmark(args.seq, args.heads, args.seqlens_k, args.head_dim)

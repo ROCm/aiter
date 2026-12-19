@@ -10,8 +10,8 @@ as an MFMA. Please cite the paper when building on these kernels or their softma
 
 ## Scope
 
-- Contiguous BF16 BSHD inputs with head dimension 128, or 256 for dense BF16 and MXFP4/6/8 on
-  GFX950.
+- Contiguous BF16 BSHD inputs with head dimension 128. Dense BF16 also supports 256
+  on GFX950 and GFX1201. GFX950 supports 256 for dense MXFP4/6/8 as well.
 - BF16 BSHD output.
 - Dense, sorted block-sparse, and Sol-Attn inference.
 - Each sparse and Sol-Attn row declares the KV tiles per sequence it can traverse (`lut_max`);
@@ -35,7 +35,8 @@ as an MFMA. Please cite the paper when building on these kernels or their softma
 
 ### GFX1201 dense and block-sparse BF16 forward
 
-Pass contiguous BF16 Q, K and V in BSHD order, with head dimension 128.
+Pass contiguous BF16 Q, K and V in BSHD order. Dense attention supports
+head dimensions 128 and 256. Block-sparse attention and Sol-Attn require 128.
 The Triton kernel supports noncausal attention, GQA, different query and
 key lengths, a BF16 output buffer and optional FP32 LSE. It uses one KV split.
 For dense attention, you can pass `seqlens_k` as a contiguous GPU int32 tensor with
@@ -122,7 +123,7 @@ GFX942 ships BF16/BF16, BF16/FP8, and per-tensor FP8/FP8 and INT8/FP8, each in a
 
 MXFP4 Q/K requires MXFP4 V. The FP8-V variant is retired.
 
-Head dimension 256 exists only for all-BF16, all-MXFP4, all-MXFP6 and MXFP8 (FP8 V) operands,
+On CDNA, head dimension 256 exists only for all-BF16, all-MXFP4, all-MXFP6 and MXFP8 (FP8 V) operands,
 dense, on GFX950. Every other recipe, sorted sparse, and GFX942 reject it. All-BF16 also has the
 THD rows there, which exist at no other head dimension.
 
