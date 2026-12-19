@@ -98,6 +98,14 @@ def run_triton(
 e5m2_type, e4m3_type = get_fp8_dtypes()
 
 
+@pytest.mark.parametrize("n, k", [(512, 128), (128, 512)])
+@pytest.mark.parametrize("m", [256, 257, 1])
+def test_batched_gemm_bf16_mla(m, n, k):
+    # The gfx1151 MLA configs select TILE_MAJOR. Cover a full tile, a
+    # partial tile and single-token decode through the normal lookup.
+    test_batched_gemm_bf16("bf16", 16, m, n, k, False, "triton")
+
+
 @pytest.mark.parametrize(
     "dtype, b, m, n, k, output",
     [
