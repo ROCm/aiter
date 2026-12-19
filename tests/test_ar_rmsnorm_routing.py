@@ -64,8 +64,14 @@ def test_gluon_ar_norm_gates(case, m, n, lamport, expected):
         (False, CAP + 1, 6144, False, True, "lamport"),
         (False, 16, 6144, False, False, "lamport"),
         (False, 16, 4096, False, True, "gluon_fused"),  # power-of-2 hidden
-        (False, 340, 6152, False, True, "gluon_norm"),  # not a Lamport hidden
-        (False, 341, 6152, False, True, "custom_fused"),  # past 4 MiB
+        (False, 213, 2880, False, False, "lamport"),  # a ragged row, one-shot
+        (False, 214, 2880, False, False, "split"),  # past it: main's route
+        (False, 256, 2880, False, True, "gluon_norm"),
+        (True, 256, 2880, False, False, "split"),
+        (False, 340, 6152, False, True, "gluon_norm"),  # ragged, past the one-shot
+        (False, 341, 6152, False, True, "lamport"),  # past 4 MiB, the LL range
+        (False, 728, 2880, False, False, "split"),
+        (False, 729, 2880, False, False, "lamport"),
         (True, 1, 6144, False, True, "gluon_norm"),
         (True, CAP + 1, 6144, False, True, "lamport"),
         (True, 16, 6144, True, True, "lamport"),  # only Lamport has the bf16 out
@@ -74,7 +80,7 @@ def test_gluon_ar_norm_gates(case, m, n, lamport, expected):
         (True, 682, 6144, False, True, "lamport"),  # 8 MiB, the TP4 Lamport cap
         (True, 683, 6144, False, True, "custom_fused"),
         (True, 513, 8192, False, True, "split"),
-        (True, 341, 6152, False, True, "split"),
+        (True, 341, 6152, False, True, "lamport"),
     ],
 )
 def test_ar_norm_precedence(quant, m, n, emit_bf16, gluon, expected):
@@ -85,6 +91,7 @@ def test_ar_norm_precedence(quant, m, n, emit_bf16, gluon, expected):
         disabled=False,
         has_old_arch_fused_kernels=False,
         _is_gfx1250=True,
+        world_size=4,
         _lamport_max_bytes=8 << 20,
         _fly_rms=None,
         should_custom_ar=lambda *args: True,
@@ -98,6 +105,7 @@ def test_ar_norm_precedence(quant, m, n, emit_bf16, gluon, expected):
     for name in (
         "can_fuse_ar_rms",
         "should_fuse_ar_rms",
+        "can_lamport_ar_rms",
         "should_lamport_ar_rms",
         "should_fly_allreduce_rmsnorm",
     ):
@@ -170,8 +178,13 @@ def test_ar_norm_precedence(quant, m, n, emit_bf16, gluon, expected):
         (1, 6144, False, "lamport"),
         (682, 6144, False, "lamport"),  # 8 MiB, the TP4 Lamport cap
         (683, 6144, False, "split"),
-        (16, 2880, True, "gluon"),  # not a Lamport hidden
-        (16, 2880, False, "split"),
+        (16, 2880, True, "lamport"),  # a row that is not whole waves of packs
+        (213, 2880, True, "lamport"),  # 1278 KiB of inbox: the TP4 one-shot
+        (214, 2880, True, "gluon"),  # above it a ragged row keeps main's route
+        (214, 2880, False, "split"),
+        (729, 2880, True, "lamport"),  # past the LL range
+        (16, 12288, True, "gluon"),  # not a Lamport hidden
+        (16, 12288, False, "split"),
     ],
 )
 def test_mxfp8_route(m, n, gluon, expected):
@@ -180,10 +193,12 @@ def test_mxfp8_route(m, n, gluon, expected):
     out = (x, x, x)
     ca = SimpleNamespace(
         disabled=False,
+        world_size=4,
         _lamport_max_bytes=8 << 20,
         lamport_fused_ar_rms_quant=Mock(return_value=out),
     )
-    ca.should_lamport_ar_rms = MethodType(CustomAllreduce.should_lamport_ar_rms, ca)
+    for name in ("can_lamport_ar_rms", "should_lamport_ar_rms"):
+        setattr(ca, name, MethodType(getattr(CustomAllreduce, name), ca))
     comm = SimpleNamespace(
         ca_comm=ca,
         cpu_group="group",
@@ -317,3 +332,43 @@ def test_the_group_quant_fake_follows_its_spec():
     assert (out.shape, out.dtype) == (x.shape, dtypes.fp8)
     assert (res_out.shape, res_out.dtype) == (x.shape, x.dtype)
     assert (scale.shape, scale.dtype) == ((5, 6144 // 32), dtypes.fp8_e8m0)
+
+
+@pytest.mark.parametrize(
+    "gemma_norm, served, expected",
+    [(True, True, "pull"), (True, False, "split"), (False, True, "split")],
+)
+def test_the_mxfp8_pull_route_hands_back_out_residual_scale(
+    gemma_norm, served, expected
+):
+    """Gemma MXFP8 where the pull engine serves the call: its one launch, its
+    ``(codes, scales, residual_out)`` handed back in the group-quant order
+    ``(out, residual_out, scale)``; otherwise the AR + RMSNorm and the quant."""
+    x = torch.zeros((8, 6144), dtype=torch.bfloat16)
+    weight = torch.ones(6144, dtype=torch.bfloat16)
+    codes, scales, res = object(), object(), object()
+    ca = SimpleNamespace(
+        disabled=False,
+        should_lamport_ar_rms=Mock(return_value=False),
+        should_fly_pull_rmsnorm=Mock(return_value=served),
+        fly_pull_rmsnorm_mxfp8=Mock(return_value=(codes, scales, res)),
+    )
+    comm = SimpleNamespace(
+        ca_comm=ca,
+        cpu_group="group",
+        gluon_ar=None,
+        gluon_ar_plain=None,
+        fused_allreduce_rmsnorm=Mock(return_value=(x, x)),
+    )
+    with patch("aiter.ops.quant.per_1x32_mx_quant_hip", return_value=(x, x)) as quant:
+        got = cc.CudaCommunicator.fused_allreduce_rmsnorm_group_quant(
+            comm, x, x, weight, 1e-6, "mxfp8", gemma_norm=gemma_norm
+        )
+    if expected == "pull":
+        assert got == (codes, res, scales)
+        assert ca.fly_pull_rmsnorm_mxfp8.call_args.args == (x, x, weight, 1e-6)
+        assert ca.should_fly_pull_rmsnorm.call_args.kwargs == {"mxfp8": True}
+        assert not quant.called and not comm.fused_allreduce_rmsnorm.called
+    else:
+        assert not ca.fly_pull_rmsnorm_mxfp8.called
+        assert quant.called and comm.fused_allreduce_rmsnorm.called

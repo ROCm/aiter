@@ -115,4 +115,6 @@ def test_validate_pa_archs_allows_supported_cdna2_plus(monkeypatch):
         cpp_itfs_utils.get_gpu_arch.cache_clear()
         monkeypatch.setenv("GPU_ARCHS", arch)
         monkeypatch.setattr(pa, "get_gfx_runtime", lambda a=arch: a)
-        assert pa.validate_pa_archs("paged_attention_rocm", check_runtime=True) == [arch]
+        assert pa.validate_pa_archs("paged_attention_rocm", check_runtime=True) == [
+            arch
+        ]

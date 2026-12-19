@@ -33,6 +33,7 @@ def validate_pa_archs(op_name: str = "pa", *, check_runtime: bool = False) -> li
             )
     return archs
 
+
 with open(f"{AITER_CORE_DIR}/csrc/cpp_itfs/pa/pa.cpp.jinja", "r") as f:
     src_template = Template(f.read())
 
@@ -52,6 +53,11 @@ def compile(
     v_shuffle: bool = False,
     folder: str | None = None,
 ):
+    if gqa_ratio > 16 and gqa_ratio % math.ceil(gqa_ratio / 16):
+        raise ValueError(
+            f"paged_attention_rocm: GQA ratio {gqa_ratio} is not supported; "
+            "ratios above 16 must be a multiple of ceil(ratio / 16)"
+        )
     validate_pa_archs("paged_attention_rocm")
     return compile_template_op(
         src_template,
