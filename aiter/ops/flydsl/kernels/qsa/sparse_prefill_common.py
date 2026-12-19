@@ -146,6 +146,15 @@ def bpermute(address, value):
     return fx.Int32(rocdl.ds_bpermute(fx.Int32.ir_type, address, value))
 
 
+def _inclusive_scan(value, lane):
+    """Inclusive int32 sum within one wave64."""
+    for offset in (1, 2, 4, 8, 16, 32):
+        source = ((lane - offset) & 63) * 4
+        other = bpermute(source, value)
+        value = (lane >= offset).select(value + other, value)
+    return value
+
+
 def perm_b32(high, low, selector):
     """v_perm_b32: bytes of (high, low) picked by selector."""
     return rocdl.perm_b32(high, low, selector)
@@ -504,6 +513,10 @@ def _schedule_exps(count, group):
             sched_group_barrier(mask, 1, group)
 
 
+# Byte offset used by indexer masks; callers bound output buffers below this offset.
+_DROP = 0x40000000
+
+
 def _buffer(tensor, size_bytes):
     """Byte-addressed buffer pointer over tensor; loads at or past size_bytes return zero."""
     return rocdl.make_buffer_ptr(
@@ -529,6 +542,10 @@ def _buffer_words(buffer, offset, words=4, cache=0):
         data,
     )
     return fx.Vector(data.load()).bitcast(fx.Int32)
+
+
+def _buffer_word(resource, offset):
+    return _buffer_words(resource, fx.Int32(offset), words=1)[0]
 
 
 def _buffer_store_words(words, buffer, offset, cache=0):
