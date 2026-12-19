@@ -100,13 +100,13 @@ class TestGroupedMoeArchSource(unittest.TestCase):
 
     def test_dispatch_reads_the_runtime_arch(self):
         from aiter.jit.utils import chip_info
-        from aiter.ops.flydsl import grouped_moe_gfx1250
+        from aiter.ops.flydsl.moe import grouped_moe_gfx1250
 
         self.assertIs(grouped_moe_gfx1250.get_gfx, chip_info.get_gfx_runtime)
         self.assertIsNot(grouped_moe_gfx1250.get_gfx, chip_info.get_gfx)
 
     def test_grouped_gemm_is_not_enabled_by_gpu_archs_alone(self):
-        from aiter.ops.flydsl import grouped_moe_gfx1250
+        from aiter.ops.flydsl.moe import grouped_moe_gfx1250
 
         env = {"GPU_ARCHS": "gfx950;gfx1250-strict", "AITER_USE_GROUPED_GEMM": "0"}
         with mock.patch.dict(os.environ, env, clear=False):

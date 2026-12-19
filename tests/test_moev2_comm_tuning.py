@@ -402,7 +402,7 @@ def test_the_cli_tunes_each_tp_key_once_into_the_plan_file(tmp_path, monkeypatch
     from aiter.moev2.dispatch import tuned_plans
     from aiter.moev2.tuning import cli, comm_search, search
     from aiter.moev2.tuning.measure import Timing
-    from aiter.ops.flydsl import comm_fused_moe_host as host
+    from aiter.ops.flydsl.moe import comm_fused_moe_host as host
 
     made, tuned = [], []
 
@@ -1090,7 +1090,7 @@ def _template(monkeypatch, comm):
     from aiter import ActivationType, QuantType, dtypes
     from aiter.moev2 import engine as engine_mod
     from aiter.moev2.migration import comm_fused
-    from aiter.ops.flydsl import comm_fused_moe_host as host
+    from aiter.ops.flydsl.moe import comm_fused_moe_host as host
 
     shape = host.comm_fused_shape(
         tp_size=8, model_dim=7168, inter_dim=384, experts=384, topk=6, comm=comm
@@ -1130,7 +1130,7 @@ def _template(monkeypatch, comm):
 
 
 def _host_shape(comm):
-    from aiter.ops.flydsl import comm_fused_moe_host as host
+    from aiter.ops.flydsl.moe import comm_fused_moe_host as host
 
     return host.comm_fused_shape(
         tp_size=8, model_dim=7168, inter_dim=384, experts=384, topk=6, comm=comm
@@ -1316,7 +1316,7 @@ def test_runtime_calls_run_the_cells_of_the_comm_row_with_their_runner(
 
     from aiter.moev2.dispatch import tuned_table
     from aiter.moev2.migration import comm_fused
-    from aiter.ops.flydsl import comm_fused_moe_host as host
+    from aiter.ops.flydsl.moe import comm_fused_moe_host as host
 
     template, shipped = _template(monkeypatch, comm)
     shape = _host_shape(comm)
@@ -1348,7 +1348,7 @@ def test_runtime_calls_at_a_tuner_comm_row_go_to_legacy(tmp_path, monkeypatch):
     from aiter.moev2 import envs
     from aiter.moev2.dispatch import tuned
     from aiter.moev2.migration import comm_fused
-    from aiter.ops.flydsl import comm_fused_moe_host as host
+    from aiter.ops.flydsl.moe import comm_fused_moe_host as host
 
     fused = _tune(_tuned_rs(64), _GroupFake(1000.0, _direct_us))
     plan_file = tmp_path / "plans.csv"
@@ -1482,7 +1482,7 @@ def test_tuned_rows_are_dropped_when_their_runner_set_does_not_fit(
 ):
     from aiter.moev2 import envs
     from aiter.moev2.dispatch import tuned
-    from aiter.ops.flydsl import comm_fused_moe_host as host
+    from aiter.ops.flydsl.moe import comm_fused_moe_host as host
 
     axes = {"direct": {"grid_cap": (16, 80)}}
     fused = _tune(_tuned_rs(64), _GroupFake(1000.0, _direct_us), axes=axes)
@@ -1512,7 +1512,7 @@ def test_shipped_rows_alone_over_the_stride_raise_when_built(monkeypatch):
     import torch.distributed as dist
 
     from aiter.moev2.segments import comm_fused as stage2_rs
-    from aiter.ops.flydsl import comm_fused_moe_host as host
+    from aiter.ops.flydsl.moe import comm_fused_moe_host as host
 
     template, shipped = _template(monkeypatch, "rs")
     monkeypatch.setattr(host, "FLAT_VA_RANK_STRIDE", 1)
@@ -1535,7 +1535,7 @@ def test_a_runner_set_needs_the_same_plan_file_rows_on_every_rank(monkeypatch):
     import torch.distributed as dist
 
     from aiter.moev2.segments import comm_fused as stage2_rs
-    from aiter.ops.flydsl import comm_fused_moe_host as host
+    from aiter.ops.flydsl.moe import comm_fused_moe_host as host
 
     others = {"rows": ((64, ("sort",), "{}"),)}
 

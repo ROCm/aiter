@@ -12,7 +12,11 @@ version below.
 - **Where code goes.** `@flyc.kernel` code and shared kernel helpers live in
   `aiter/ops/flydsl/kernels/`; launch wrappers, compile helpers and public op
   entry points live in `aiter/ops/flydsl/*.py`; AOT prebuild lists live in
-  `aiter/aot/flydsl/`.
+  `aiter/aot/flydsl/`. MoE code has its own packages: wrappers and entries in
+  `aiter/ops/flydsl/moe/`, kernels in `aiter/ops/flydsl/kernels/moe/`
+  (`sorting/`, `routing/`, `reduce/`, a package per MegaMoE or 2-stage family).
+  Their old import paths still resolve (`_backward_compat.py`); aiter imports
+  the new ones.
 - **Reuse `aiter.ops.flydsl.kernels.tensor_shim`.** Use its `_run_compiled` and
   `ptr_arg` for cached dispatch, pointer extraction and failed-compile cleanup.
   `moe_kernels._run_compiled(exe, args)` is a tuple-argument adapter over it.

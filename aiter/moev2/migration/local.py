@@ -25,7 +25,7 @@ from dataclasses import dataclass, field, replace
 
 from aiter import ActivationType, QuantType, dtypes, logger, presorted_moe
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe.moe_common import GateMode
 from aiter.ops.moe_limits import activation_clamp
 
 from .. import api, paths

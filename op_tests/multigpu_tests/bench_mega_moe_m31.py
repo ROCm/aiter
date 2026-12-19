@@ -33,8 +33,8 @@ import test_mega_moe_v2 as T
 import torch
 import torch.distributed as dist
 
-from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
-from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import ROUTE_STAGED
+from aiter.ops.flydsl.kernels.moe.mega_moe import MegaMoEV2
+from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_config import ROUTE_STAGED
 
 NET = T.NETWORKS["m31"]
 ROWS_PER_REQ = 8

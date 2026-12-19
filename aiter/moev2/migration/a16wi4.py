@@ -19,7 +19,7 @@ aiter/moev2/README.md.
 """
 
 from aiter import ActivationType, QuantType, dtypes
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe.moe_common import GateMode
 
 from .. import paths
 from ..segments.mxfp4 import FlydslGemm1, FlydslGemm2, a16w4, wi4

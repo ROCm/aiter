@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-MK = importlib.import_module("aiter.ops.flydsl.moe_kernels")
-GM = importlib.import_module("aiter.ops.flydsl.grouped_moe_gfx1250")
+MK = importlib.import_module("aiter.ops.flydsl.moe.moe_kernels")
+GM = importlib.import_module("aiter.ops.flydsl.moe.grouped_moe_gfx1250")
 SHIM = importlib.import_module("aiter.ops.flydsl.kernels.tensor_shim")
 
 

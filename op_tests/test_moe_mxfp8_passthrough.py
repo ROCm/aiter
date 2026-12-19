@@ -39,7 +39,7 @@ import torch
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import fused_moe, fused_topk
 from aiter.jit.utils.chip_info import get_gfx
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe.moe_common import GateMode
 from aiter.ops.quant import per_1x32_f4_quant, per_1x32_mx_quant_hip
 from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
 

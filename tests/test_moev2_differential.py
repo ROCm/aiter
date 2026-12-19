@@ -162,7 +162,7 @@ def test_a_whole_graph_request_keeps_the_compiles_legacy_builds(
     from aiter import ActivationType
     from aiter.moev2 import hooks
     from aiter.moev2.segments.whole_graph import WholeGraph
-    from aiter.ops.flydsl.fused_moe_gfx942 import _kernel_swiglu_limit
+    from aiter.ops.flydsl.moe.fused_moe_gfx942 import _kernel_swiglu_limit
     from aiter.ops.moe_limits import kernel_swiglu_limit
 
     activation = getattr(ActivationType, activation)

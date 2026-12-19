@@ -56,7 +56,7 @@ from aiter.moev2.segments.flydsl_fhmoe import (  # noqa: F401
     _validate_fhmoe_contract,
     _validate_fhmoe_metadata_consistency,
 )
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe.moe_common import GateMode
 from aiter.presorted_moe import drop_presort_on_error
 
 

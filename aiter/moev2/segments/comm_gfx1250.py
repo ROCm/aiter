@@ -3,7 +3,7 @@
 """Segments `comm.dispatch_gfx1250` and `comm.combine_gfx1250`: the communication of
 `MegaMoEGfx1250` (gfx1250, EP), around `grouped_gfx1250` (`GROUPED_P2P`).
 
-The pipeline stays in `aiter.ops.flydsl.kernels.mega_moe_gfx1250`: one `MegaMoEGfx1250`
+The pipeline stays in `aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250`: one `MegaMoEGfx1250`
 instance (its recipe's dispatch and combine stages over one cco symmetric arena), owned
 by the dispatch segment, which adopts it or creates it at `prepare`. The plan works in
 that arena: the dispatch writes the received rows there (boundary A, `tokens`), the
@@ -37,13 +37,13 @@ WIRE_FORMATS = {"bf16": ScaleSpec(dtypes.bf16), "fp8": mxfp8(), "fp4": mxfp4()}
 
 
 def _mega():
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import mega_moe
+    from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250 import mega_moe
 
     return mega_moe
 
 
 def _compact_dispatch():
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.dispatch_compact import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250.stages.dispatch_compact import (
         _CompactDispatch,
     )
 
@@ -58,8 +58,8 @@ def compact_geometry(spec, recv_token_bound) -> dict | None:
     step runs the stage-1 kernel, which peers run together or not at all. Nothing is
     allocated. None off the compact dispatch."""
     from aiter.jit.utils.chip_info import get_cu_num
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.recipe import MegaMoEConfig
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.s1f_ctl import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250.recipe import MegaMoEConfig
+    from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250.s1f_ctl import (
         allocates_flags,
         gemm1_requant_disabled,
         s1f_max_recv,
@@ -86,7 +86,7 @@ def compact_geometry(spec, recv_token_bound) -> dict | None:
 
 def stage_classes(recipe) -> tuple:
     """The `(dispatch, combine)` stage classes `recipe` names."""
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.recipe import _stage_classes
+    from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250.recipe import _stage_classes
 
     return _stage_classes(recipe)
 

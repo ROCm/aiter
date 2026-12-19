@@ -203,7 +203,7 @@ def _activation_kwargs(activation):
 
 
 def _variant_kwargs(variant, activation):
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     shuffled = variant != "unshuffled"
     interleave = variant == "interleave"
@@ -301,7 +301,7 @@ def tuned_keys(gfx, cu_num, arch_fp8, table=None):
 
 
 def fhmoe_keys(gfx, cu_num, arch_fp8):
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     path, df = fhmoe_table()
     rows = df[(df["gfx"] == gfx) & (df["cu_num"] == cu_num)]
@@ -386,7 +386,7 @@ _USE_G1U1, _ACTIVATION, _DOWEIGHT, _HIDDEN_PAD, _INTER_PAD = 9, 10, 11, 12, 13
 def _feature_variants(arch_fp8):
     """{variant: (positional argument overrides by index, keyword overrides)}."""
     from aiter import ActivationType
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     return {
         "num_local_tokens": ({}, {"has_num_local_tokens": True}),
@@ -467,7 +467,7 @@ ACT_DTYPE_M = (None, 1, 255, 256, 4096)
 def activation_dtype_keys(arch_fp8):
     """Argument sets for `resolve_activation_dtype` (the activation quant policy)."""
     from aiter import ActivationType, QuantType
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     keys = []
     for q_type, q_dtype_w in ACT_DTYPE_QUANT:

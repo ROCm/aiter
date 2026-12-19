@@ -87,7 +87,7 @@ def _unshuffled(problem):
 
 
 def _interleaved(problem):
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     return problem.gate_mode == GateMode.INTERLEAVE
 

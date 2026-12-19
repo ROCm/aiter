@@ -46,13 +46,13 @@ from aiter.int4_utils import (
 )
 from aiter.jit.core import AITER_CONFIGS
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
-from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
-from aiter.ops.flydsl.moe_common import (
+from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250.types import Stage2ScatterContext
+from aiter.ops.flydsl.moe.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
     GateMode,
 )
-from aiter.ops.flydsl.moe_kernels import is_a8w4_gfx942_kernel
+from aiter.ops.flydsl.moe.moe_kernels import is_a8w4_gfx942_kernel
 from aiter.ops.moe_limits import normalize_swiglu_limit
 from aiter.ops.opus.moe_stage2_a8w4 import _route_workspace_token_capacity
 from aiter.ops.quant import per_1x32_f8_scale_f8_quant, per_1x32_i4_quant
@@ -2597,7 +2597,7 @@ def test_bm16_tiled_scale_boundary():
         aiter.logger.info("skip BM16 tiled-scale boundary test on %s", get_gfx())
         return
 
-    from aiter.ops.flydsl.moe_kernels import get_flydsl_kernel_params
+    from aiter.ops.flydsl.moe.moe_kernels import get_flydsl_kernel_params
 
     expected_kernels = (
         "flydsl_moe1_afp8_wfp4_bf16_t16x128x256_w3_gui_fp8",

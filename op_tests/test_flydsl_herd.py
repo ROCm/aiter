@@ -16,7 +16,7 @@ from aiter.ops.flydsl.herd_topk import (
     herd_topk_candidates,
 )
 from aiter.ops.flydsl.kernels.herd_topk import build_herd_finalize_module
-from aiter.ops.flydsl.kernels.moe_herd_route_psum import (
+from aiter.ops.flydsl.kernels.moe.routing.moe_herd_route_psum import (
     HERD_ROUTE_BLOCK,
     build_herd_route_psum_module,
 )
@@ -105,8 +105,8 @@ def test_route_skips_unrouted_pad_rows(valid):
     reaches the grouped MoE the same way: those routes take no grouped row."""
     if get_gfx_runtime() not in ("gfx950", "gfx1250"):
         pytest.skip("requires gfx950 or gfx1250")
-    from aiter.ops.flydsl.kernels.moe_route_maps import DROPPED_ROUTE_ROW
-    from aiter.ops.flydsl.moe_kernels import flydsl_moe_topids_to_rows
+    from aiter.ops.flydsl.kernels.moe.routing.moe_route_maps import DROPPED_ROUTE_ROW
+    from aiter.ops.flydsl.moe.moe_kernels import flydsl_moe_topids_to_rows
 
     experts, topk, tokens = 256, 6, 64
     max_m = tokens * topk
@@ -165,7 +165,7 @@ def _check_route_psum(outputs, ids, values, experts, tile_m, count):
     """herd_route_psum over the first `count` rows of candidates: the HERD
     finalize's routes and weights bit for bit, laid out in tile-aligned expert
     bands that the kept routes fill once each. The other rows are padding."""
-    from aiter.ops.flydsl.kernels.moe_route_maps import DROPPED_ROUTE_ROW
+    from aiter.ops.flydsl.kernels.moe.routing.moe_route_maps import DROPPED_ROUTE_ROW
 
     weights, kept, counts, rows, psum = outputs
     topk = kept.shape[1]
@@ -372,11 +372,11 @@ def test_legacy_herd_valid_rows_follow_graph_replay(monkeypatch):
 @pytest.mark.parametrize("experts,topk", [(128, 4), (896, 16)])
 def test_herd_topk_is_only_for_gfx1250(monkeypatch, gfx, tokens, experts, topk):
     from aiter import ActivationType, QuantType
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
     from aiter.utility import dtypes
 
     moe = importlib.import_module("aiter.fused_moe")
-    grouped = importlib.import_module("aiter.ops.flydsl.grouped_moe_gfx1250")
+    grouped = importlib.import_module("aiter.ops.flydsl.moe.grouped_moe_gfx1250")
     monkeypatch.setattr(moe, "get_gfx", lambda: gfx)
     dim = 256
     ids, values = _candidates(tokens, experts, topk)
@@ -435,7 +435,7 @@ def test_herd_topk_is_only_for_gfx1250(monkeypatch, gfx, tokens, experts, topk):
 def _moe_weights(experts, dim, generator):
     """MXFP4 GUGU weights and the fused_moe arguments the HERD tests share."""
     from aiter import ActivationType, QuantType, benchmark_data_init
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
     from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight
     from aiter.utility import dtypes
 

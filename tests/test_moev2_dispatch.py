@@ -55,7 +55,10 @@ from aiter.moev2.problem import (
     scale_spec,
 )
 from aiter.moev2.segments.base import Cap, Params, Segment, UntunedFallback
-from aiter.ops.flydsl.moe_common import DEFAULT_SITUV2_BETA, DEFAULT_SITUV2_LINEAR_BETA
+from aiter.ops.flydsl.moe.moe_common import (
+    DEFAULT_SITUV2_BETA,
+    DEFAULT_SITUV2_LINEAR_BETA,
+)
 from aiter.presorted_moe import register_presorted_moe
 
 _HERE = pathlib.Path(__file__).resolve().parent
@@ -344,7 +347,7 @@ def test_buf_fields_come_from_declared_sets():
 
     install_mori_stand_in()
     from aiter.moev2.segments.grouped_gfx1250 import STAGED, TOKEN_ROWS
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.base import BatchLayout
+    from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250.stages.base import BatchLayout
 
     # The gfx1250 dispatch's rows, per `BatchLayout`, are the ones its GEMM reads.
     received = {
@@ -1885,7 +1888,7 @@ def test_a_gfx942_blockscale_prefill_row_takes_the_16_row_pipeline_as_legacy(
     config elsewhere (#9553)."""
     from moe_dispatch import arch_sim
 
-    import aiter.ops.flydsl.fused_moe_gfx942 as gfx942
+    import aiter.ops.flydsl.moe.fused_moe_gfx942 as gfx942
     from aiter.moev2.migration import a8w8_blockscale
 
     config = next(
@@ -2443,7 +2446,7 @@ def test_the_executor_walks_the_plan_and_frees_the_run_on_return(monkeypatch):
     from aiter.moev2.dispatch.plan import MoePlan, SegmentChoice
     from aiter.moev2.execute import executor
     from aiter.moev2.execute.metadata import MOEMetadata
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     seen, sorted_refs = [], []
 
@@ -2987,7 +2990,7 @@ def test_a16w4_defaults(monkeypatch):
     assert res.metadata.stage1.keywords["split_k"] >= 2
     res = _a16w4_resolve(monkeypatch, swiglu(shape=(4096, 384, 128, 8)))
     assert res.plan.structure()[0][2] == "flydsl.gemm1"
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     interleaved = swiglu(gate_mode=GateMode.INTERLEAVE, gate_up_interleave=True)
     res = _a16w4_resolve(monkeypatch, interleaved)
@@ -3046,7 +3049,7 @@ def test_a16w4_defaults(monkeypatch):
 
 def test_a8w4_defaults_and_tuned_rows(monkeypatch):
     from aiter.moev2.migration import a8w4
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     def resolve(problem, row=None):
         _patch_lookup(monkeypatch, lambda p: row)
@@ -3213,7 +3216,7 @@ def test_quant_a1_variants_write_their_scales(monkeypatch):
 
 def test_mxfp8_defaults_and_tuned_rows(monkeypatch):
     from aiter.moev2.migration import mxfp8
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     def resolve(problem, row=None):
         _patch_lookup(monkeypatch, lambda p: row)
@@ -3397,7 +3400,7 @@ def test_chosen_kernels_must_agree_on_boundaries(monkeypatch):
 
 def test_claims_split_mxfp4_weights_by_activation_format(monkeypatch):
     from aiter.moev2.migration import a4w4, local
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
     call = _a4w4_op_call()
@@ -3423,7 +3426,7 @@ def test_claims_split_mxfp4_weights_by_activation_format(monkeypatch):
 def test_a8w4_leaves_legacy_grouped_gfx1250_calls_to_legacy(monkeypatch):
     from aiter.moev2.migration import a8w4, local
     from aiter.moev2.segments import grouped_gfx1250
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     monkeypatch.setattr(local, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(grouped_gfx1250, "get_gfx_runtime", lambda: "gfx950")
@@ -4912,7 +4915,7 @@ def test_fhmoe_helpers_moved_verbatim():
 
 def test_only_the_fhmoe_path_takes_shared_expert_keys():
     from aiter.moev2.migration import fhmoe
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     interleave = {"gate_mode": GateMode.INTERLEAVE}
     taken = (
@@ -4947,7 +4950,7 @@ def test_only_the_fhmoe_path_takes_shared_expert_keys():
 def test_fhmoe_stages_run_the_flydsl_kernels_through_the_fhmoe_wrappers(monkeypatch):
     from aiter.moev2.migration import fhmoe, mxfp8
     from aiter.moev2.segments import flydsl_fhmoe
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     _patch_lookup(monkeypatch, lambda p: None)
     p = _mxfp8_problem(gate_mode=GateMode.INTERLEAVE, gate_up_interleave=True)
@@ -5001,7 +5004,7 @@ def test_fhmoe_stages_run_the_flydsl_kernels_through_the_fhmoe_wrappers(monkeypa
 def test_fhmoe_capability_checks_match_legacy_on_the_shipped_table(monkeypatch):
     import aiter.fhmoe as legacy_fhmoe
     from aiter.moev2.migration import fhmoe
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     monkeypatch.delenv("AITER_BYPASS_TUNE_CONFIG", raising=False)
     hy4 = {
@@ -5090,7 +5093,7 @@ def test_fhmoe_call_raises_the_legacy_api_errors():
 def _fhmoe_claims_call(monkeypatch):
     from aiter.moev2.migration import fhmoe
     from aiter.moev2.segments import grouped_gfx1250
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     monkeypatch.setattr(fhmoe, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(grouped_gfx1250, "get_gfx_runtime", lambda: "gfx950")
@@ -5118,7 +5121,7 @@ def _fhmoe_claims_call(monkeypatch):
 
 def test_fhmoe_leaves_legacy_grouped_gfx1250_calls_to_legacy(monkeypatch):
     from aiter.moev2.migration import fhmoe
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     call = _fhmoe_claims_call(monkeypatch)
     assert fhmoe.claims(call)
@@ -5142,7 +5145,7 @@ def test_fhmoe_dispatches_a_full_fhmoe_call(monkeypatch):
     from aiter.moev2.migration import fhmoe
     from aiter.moev2.policy import quant_remap
     from aiter.moev2.shapes import get_padded_M
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     _patch_lookup(monkeypatch, lambda p: None)
     experts, model_dim, inter_dim, topk, token = 9, 256, 128, 3, 4
@@ -5537,7 +5540,7 @@ def test_flydsl_param_space_splits_the_legacy_candidates_by_segment():
 
 def test_flydsl_param_space_lists_the_int4_atomic_and_reduce_stage2():
     from aiter.moev2.segments import mxfp4
-    from aiter.ops.flydsl import moe_kernels
+    from aiter.ops.flydsl.moe import moe_kernels
 
     for arch, out, token in (
         ("gfx950", dtypes.bf16, "bf16"),
@@ -5554,7 +5557,7 @@ def test_flydsl_param_space_lists_the_int4_atomic_and_reduce_stage2():
 
 def test_flydsl_param_space_follows_the_legacy_name_rules():
     from aiter.moev2.segments import mxfp4
-    from aiter.ops.flydsl import moe_kernels
+    from aiter.ops.flydsl.moe import moe_kernels
 
     a4w4 = _mx_problem(dtypes.fp4x2, dtypes.fp4x2)
     s1 = moe_kernels.get_flydsl_stage1_kernels("fp4", "fp4", "bf16")
@@ -5784,8 +5787,8 @@ def test_doweight_resolves_tuned_flydsl_and_opus_rows(monkeypatch):
 
 def test_mxmoe_param_space_pairs_the_legacy_stages_by_block_m():
     from aiter.moev2.segments import mxfp4
-    from aiter.ops.flydsl.mxfp4_gemm1_kernels import _assert_supported
-    from aiter.ops.flydsl.mxfp4_kname import (
+    from aiter.ops.flydsl.moe.mxfp4_gemm1_kernels import _assert_supported
+    from aiter.ops.flydsl.moe.mxfp4_kname import (
         _parse_mxfp4_g1_kname,
         parse_flydsl_v2_gemm2_kernel,
     )
@@ -5823,7 +5826,7 @@ def test_mxmoe_param_space_pairs_the_legacy_stages_by_block_m():
 
 def test_mxmoe_param_space_lists_a8w4_without_block_m_16():
     from aiter.moev2.segments import mxfp4
-    from aiter.ops.flydsl.mxfp4_kname import (
+    from aiter.ops.flydsl.moe.mxfp4_kname import (
         _parse_mxfp4_g1_kname,
         parse_flydsl_v2_gemm2_kernel,
     )
@@ -5979,7 +5982,7 @@ def test_fhmoe_param_space_lists_every_shipped_row():
 
 
 def test_fhmoe_param_space_keeps_the_stage_1_geometry_the_table_checks():
-    from aiter.ops.flydsl.moe_kernels import get_flydsl_kernel_params
+    from aiter.ops.flydsl.moe.moe_kernels import get_flydsl_kernel_params
 
     def k_waves(model_dim):
         p = api.fhmoe_problem(_fhmoe_key(((model_dim, 256, 257, 9), dtypes.fp8)))
@@ -5996,7 +5999,7 @@ def test_fhmoe_param_space_keeps_the_stage_1_geometry_the_table_checks():
 
 
 def test_fhmoe_param_space_keeps_the_tiles_dividing_inter_dim():
-    from aiter.ops.flydsl import moe_kernels
+    from aiter.ops.flydsl.moe import moe_kernels
 
     space = _fhmoe_space(api.fhmoe_problem(_fhmoe_key(_DSV4)))
     tiles = {1: "tile_n", 2: "tile_k"}
@@ -6009,7 +6012,7 @@ def test_fhmoe_param_space_keeps_the_tiles_dividing_inter_dim():
 
 
 def test_fhmoe_param_space_lists_none_outside_the_dedicated_table_contracts():
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     separated = {"gate_mode": GateMode.SEPARATED.value, "gate_up_interleave": False}
     cases = {
@@ -6032,7 +6035,7 @@ def test_fhmoe_candidates_resolve_to_their_segments(monkeypatch):
     passes the dedicated table's checks with the resolved metadata."""
     from aiter.moev2.migration import fhmoe
     from aiter.moev2.segments import flydsl_fhmoe
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     def table_checks(contract, metadata):
         flydsl_fhmoe._validate_fhmoe_metadata_consistency(metadata)
@@ -6113,7 +6116,7 @@ def _whole_graph_configs(p):
 
 
 def test_whole_graph_param_space_lists_the_e2e_tune_configs():
-    from aiter.ops.flydsl.fused_moe_gfx942 import Config, get_tune_space
+    from aiter.ops.flydsl.moe.fused_moe_gfx942 import Config, get_tune_space
 
     space = set(get_tune_space())
     direct, decode = "16_16_16_False_True:default:0", "16_16_16_False:default:0"
@@ -6204,7 +6207,7 @@ def test_whole_graph_param_space_lists_every_shipped_row():
     import csv
 
     from aiter.jit.utils.chip_info import gfx_from_cu_num
-    from aiter.ops.flydsl.fused_moe_gfx942 import Config, get_tune_space
+    from aiter.ops.flydsl.moe.fused_moe_gfx942 import Config, get_tune_space
 
     space = set(get_tune_space())
     names = {"torch": torch, "ActivationType": ActivationType, "QuantType": QuantType}
@@ -6239,7 +6242,7 @@ def test_whole_graph_param_space_lists_every_shipped_row():
 
 
 def test_whole_graph_param_space_lists_none_where_no_row_runs():
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     cases = {
         "gfx1201": _whole_graph_key(arch="gfx1201", quant=QuantType.No),
@@ -6367,7 +6370,7 @@ def _a8w4(activation=ActivationType.Swiglu, **kwargs):
 
 
 def _interleaved():
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     return {"gate_mode": GateMode.INTERLEAVE.value, "gate_up_interleave": True}
 

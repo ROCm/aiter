@@ -59,7 +59,7 @@ def _check(run):
 
 
 def test_a16w4_gemm2_honours_valid_token_count():
-    from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import flydsl_a16w4_gemm2
+    from aiter.ops.flydsl.kernels.moe.moe_2stage_a16wmix import flydsl_a16w4_gemm2
 
     sorted_ids, eids, cumsum, weights = _sorted_buffers()
     torch.manual_seed(0)
@@ -94,7 +94,7 @@ def test_a16w4_gemm2_honours_valid_token_count():
 
 
 def test_mxfp4_gemm2_honours_valid_token_count():
-    from aiter.ops.flydsl.mxfp4_gemm2_kernels import flydsl_mxfp4_gemm2
+    from aiter.ops.flydsl.moe.mxfp4_gemm2_kernels import flydsl_mxfp4_gemm2
 
     sorted_ids, eids, cumsum, weights = _sorted_buffers()
     torch.manual_seed(0)
@@ -135,7 +135,7 @@ def test_mxfp4_gemm2_honours_valid_token_count():
 
 
 def test_a16w4_reduce_gemm2_skips_pad_sentinel():
-    from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import flydsl_a16w4_gemm2
+    from aiter.ops.flydsl.kernels.moe.moe_2stage_a16wmix import flydsl_a16w4_gemm2
 
     tokens = M_PAD - 1
     sorted_ids, eids, cumsum, weights = _sorted_buffers(tokens)

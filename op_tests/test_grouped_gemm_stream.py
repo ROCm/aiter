@@ -13,8 +13,8 @@ import torch
 
 gm = importlib.import_module("aiter.ops.flydsl.grouped_gemm_mxfp4")
 shim = importlib.import_module("aiter.ops.flydsl.kernels.tensor_shim")
-moe = importlib.import_module("aiter.ops.flydsl.moe_kernels")
-grouped = importlib.import_module("aiter.ops.flydsl.grouped_moe_gfx1250")
+moe = importlib.import_module("aiter.ops.flydsl.moe.moe_kernels")
+grouped = importlib.import_module("aiter.ops.flydsl.moe.grouped_moe_gfx1250")
 
 
 def _handle(value):

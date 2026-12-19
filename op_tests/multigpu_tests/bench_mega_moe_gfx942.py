@@ -211,7 +211,7 @@ def _worker(rank, port, args):
 
 
 def _bench(rank, args):
-    from aiter.ops.flydsl.kernels.mega_moe_gfx942 import MegaMoEGfx942, RoutePolicy
+    from aiter.ops.flydsl.kernels.moe.mega_moe_gfx942 import MegaMoEGfx942, RoutePolicy
 
     steps = _steps(args, rank)
     calls = _calls(steps, args.mtp, args.layers)
@@ -225,7 +225,7 @@ def _bench(rank, args):
     if args.policy is not None:
         policy = RoutePolicy(**dict(zip(POLICY_FIELDS, args.policy)))
     if args.hybrid_tail_min is not None:
-        from aiter.ops.flydsl.kernels.mega_moe_gfx942 import host
+        from aiter.ops.flydsl.kernels.moe.mega_moe_gfx942 import host
 
         tail_min = args.hybrid_tail_min
         if isinstance(tail_min, int):
@@ -431,7 +431,7 @@ def _fit(cases, times, paths, tol=0.02):
     at least hybrid_main_pct percent of the rows or at most hybrid_main_max, else the
     hybrid path) whose picks lose the least time over the other cases, hybrid_main_max
     halfway between the nearest cases it splits."""
-    from aiter.ops.flydsl.kernels.mega_moe_gfx942.routes import UNBOUNDED
+    from aiter.ops.flydsl.kernels.moe.mega_moe_gfx942.routes import UNBOUNDED
 
     t = _timed_paths(times, paths)
     hybrid = paths[-1]
@@ -469,8 +469,8 @@ def _fit(cases, times, paths, tol=0.02):
 
 
 def _tune_report(args, cases, times, paths, policy):
-    from aiter.ops.flydsl.kernels.mega_moe_gfx942 import RoutePolicy
-    from aiter.ops.flydsl.kernels.mega_moe_gfx942.mega_moe import device_cus
+    from aiter.ops.flydsl.kernels.moe.mega_moe_gfx942 import RoutePolicy
+    from aiter.ops.flydsl.kernels.moe.mega_moe_gfx942.mega_moe import device_cus
 
     small_max, pct, mx = _fit(cases, times, paths)
     fitted = RoutePolicy(small_max, hybrid_main_pct=pct, hybrid_main_max=mx)

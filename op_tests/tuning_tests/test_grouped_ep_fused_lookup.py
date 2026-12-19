@@ -27,7 +27,7 @@ os.environ.setdefault("CU_NUM", "256")
 
 try:
     from aiter import ActivationType, QuantType, dtypes
-    from aiter.ops.flydsl.grouped_moe_gfx1250 import (
+    from aiter.ops.flydsl.moe.grouped_moe_gfx1250 import (
         _find_grouped_config,
         _get_padded_m,
     )
@@ -38,7 +38,7 @@ except Exception as e:  # noqa: BLE001
     _IMPORT_ERR = e
 
 try:
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.dispatch_compact import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250.stages.dispatch_compact import (
         _compact_gemm_align_m,
     )
 except Exception:  # noqa: BLE001
@@ -139,13 +139,13 @@ class GroupedNonEpTokenFallbackTest(unittest.TestCase):
             self.skipTest(f"aiter import failed: {_IMPORT_ERR}")
         self.rows = []
         patcher = mock.patch(
-            "aiter.ops.flydsl.grouped_moe_gfx1250._load_grouped_config_rows",
+            "aiter.ops.flydsl.moe.grouped_moe_gfx1250._load_grouped_config_rows",
             return_value=self.rows,
         )
         patcher.start()
         self.addCleanup(patcher.stop)
         for target, value in (
-            ("aiter.ops.flydsl.grouped_moe_gfx1250.get_gfx", "gfx1250"),
+            ("aiter.ops.flydsl.moe.grouped_moe_gfx1250.get_gfx", "gfx1250"),
             ("aiter.jit.utils.chip_info.get_cu_num", 256),
         ):
             patcher = mock.patch(target, return_value=value)

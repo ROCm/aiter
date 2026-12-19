@@ -11,7 +11,7 @@ import torch
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import fused_moe, moe_sorting, torch_moe_stage1, torch_moe_stage2
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage1, flydsl_moe_stage2
+from aiter.ops.flydsl.moe.moe_kernels import flydsl_moe_stage1, flydsl_moe_stage2
 from aiter.ops.quant import (
     mxfp4_moe_sort_fwd,
     per_1x32_f4_quant,
@@ -173,7 +173,7 @@ def test_a8w4_mixed_moe_experts_past_4gib():
 @_SKIP
 def test_a4w4_mxmoe_experts_past_4gib(monkeypatch):
     """fused_moe's A4W4 path (AITER_SITUV2_A4W4=1) through the MXMOE stage 1."""
-    import aiter.ops.flydsl.mxfp4_gemm1_kernels as gemm1_kernels
+    import aiter.ops.flydsl.moe.mxfp4_gemm1_kernels as gemm1_kernels
 
     token, model_dim, inter_dim, E, topk, tail = 512, 3584, 3072, 896, 16, 32
     assert E * 2 * inter_dim * model_dim // 2 > 2**32  # w1

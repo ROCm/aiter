@@ -109,7 +109,7 @@ class TestMxfp4ActivationPrecision(unittest.TestCase):
         self.tuner._configuration = {"swiglu_limit": None}
 
     def test_pairs_match_csv_precision_and_sort_block(self):
-        from aiter.ops.flydsl.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
+        from aiter.ops.flydsl.moe.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
 
         for dtype, precision in (
             (str(self.moe.dtypes.fp4x2), "fp4"),
@@ -162,7 +162,7 @@ class TestMxfp4ActivationPrecision(unittest.TestCase):
             self.moe.build_staged_candidate_plan(self.row, [candidate])
 
     def test_ep_drops_scatter_and_partial_dispatch_buffers(self):
-        from aiter.ops.flydsl.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
+        from aiter.ops.flydsl.moe.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
 
         situv2 = dict(self.row, act_type="ActivationType.Situv2")
 

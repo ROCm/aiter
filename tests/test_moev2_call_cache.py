@@ -29,7 +29,7 @@ from aiter.fhmoe import fhmoe_
 from aiter.moev2 import envs, paths
 from aiter.moev2.dispatch import call_cache, tuned
 from aiter.moev2.execute import executor
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe.moe_common import GateMode
 from aiter.presorted_moe import register_presorted_moe
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))

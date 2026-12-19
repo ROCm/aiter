@@ -599,7 +599,7 @@ def _bind_inputs(tokens, *, seed=0, limit=1.0):
 
 
 def test_a16w16_flydsl_names_are_bf16_only():
-    from aiter.ops.flydsl.moe_kernels import (
+    from aiter.ops.flydsl.moe.moe_kernels import (
         get_flydsl_kernel_params,
         get_flydsl_stage1_kernels_a16w16,
         get_flydsl_stage2_kernels_a16w16,

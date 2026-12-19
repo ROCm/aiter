@@ -61,11 +61,11 @@ import pathlib
 from dataclasses import dataclass, field
 
 from aiter import logger
-from aiter.ops.flydsl.moe_common import (
+from aiter.ops.flydsl.moe.moe_common import (
     _flydsl_stage2_fp8_enabled,
     _mxfp4_intermediate_enabled,
 )
-from aiter.ops.flydsl.mxfp4_kname import _is_mxfp4_kname
+from aiter.ops.flydsl.moe.mxfp4_kname import _is_mxfp4_kname
 from aiter.utility.tune_result import row_tag
 
 from .. import envs
@@ -303,7 +303,7 @@ def has_comm_configs(row) -> bool:
 def _check_runner(row, comm, tp, add_shared, entry) -> None:
     """Raise where legacy's winner table raises for the runner `entry` (`family`,
     `params`) of mode `comm` on legacy `row` (its key columns and `block_m`)."""
-    from aiter.ops.flydsl.comm_fused_moe_host import ShapeKey, _config
+    from aiter.ops.flydsl.moe.comm_fused_moe_host import ShapeKey, _config
 
     shape = ShapeKey(
         str(row["gfx"]),

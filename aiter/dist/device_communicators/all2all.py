@@ -402,14 +402,14 @@ class FlyDSLAll2AllManager(All2AllManagerBase):
 
     def __init__(self, cpu_group):
         try:
-            from aiter.ops.flydsl.kernels.flydsl_dispatch_combine_intranode_op import (
+            from aiter.ops.flydsl.kernels.moe.flydsl_dispatch_combine_intranode_op import (
                 FlyDSLDispatchCombineConfig,
                 FlyDSLDispatchCombineIntraNodeOp,
             )
         except ImportError as e:
             raise ImportError(
                 "FlyDSL dispatch/combine module not found at "
-                "'aiter.ops.flydsl.kernels.flydsl_dispatch_combine_intranode_op'."
+                "'aiter.ops.flydsl.kernels.moe.flydsl_dispatch_combine_intranode_op'."
             ) from e
 
         assert has_mori(), (

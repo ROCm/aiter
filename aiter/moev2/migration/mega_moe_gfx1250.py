@@ -65,7 +65,7 @@ def _nested_scatter(op):
     `ep_*` fields `fused_moe` passes."""
     if op["ep_source_token_map"] is None:
         return None
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
+    from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250.types import Stage2ScatterContext
 
     return Stage2ScatterContext(
         arena_handle=op["ep_arena_handle"],
@@ -402,7 +402,7 @@ class MegaMoEGfx1250Template(PlanSource):
         )
 
     def digests(self) -> dict:
-        from aiter.ops.flydsl.grouped_moe_gfx1250 import grouped_config_path
+        from aiter.ops.flydsl.moe.grouped_moe_gfx1250 import grouped_config_path
 
         files = [f for f in grouped_config_path().split(os.pathsep) if f]
         return {"grouped_fmoe_tuned": [file_digest(f) for f in files]}

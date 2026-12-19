@@ -77,7 +77,7 @@ class CommProblem:
 
     def shape_key(self):
         """The runner set's `ShapeKey`."""
-        from aiter.ops.flydsl.comm_fused_moe_host import ShapeKey
+        from aiter.ops.flydsl.moe.comm_fused_moe_host import ShapeKey
 
         s = self.local.shape
         return ShapeKey(
@@ -100,7 +100,7 @@ class CommProblem:
 
 def runner_spec(config) -> tuple:
     """`(family, ((param, value), ...))`: a runner config without its shape and M."""
-    from aiter.ops.flydsl.comm_fused_moe_host import config_record
+    from aiter.ops.flydsl.moe.comm_fused_moe_host import config_record
 
     record = config_record(config)
     return record["family"], tuple(sorted(record["params"].items()))
@@ -289,7 +289,7 @@ class RunnerSets:
 
     def get(self, problem, spec):
         """`(runner set, segment)` of `spec` (collective when created)."""
-        from aiter.ops.flydsl.comm_fused_moe_host import _LazyRunners
+        from aiter.ops.flydsl.moe.comm_fused_moe_host import _LazyRunners
 
         key = (problem.shape_key(), problem.local.shape.m, spec)
         if key in self.sets:

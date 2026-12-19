@@ -18,7 +18,7 @@ from dataclasses import dataclass, field, fields, replace
 import torch
 
 from aiter import ActivationType, QuantType, dtypes
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe.moe_common import GateMode
 from aiter.ops.moe_limits import activation_clamp, caller_swiglu_limit
 
 from .shapes import get_padded_M

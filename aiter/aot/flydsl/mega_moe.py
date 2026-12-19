@@ -354,7 +354,7 @@ def _fake_shmem(device):
         sys.modules.update({"mori": package, "mori.shmem": shmem})
     import mori.shmem as ms
 
-    from aiter.ops.flydsl.kernels import (
+    from aiter.ops.flydsl.kernels.moe import (
         flydsl_dispatch_combine_intranode_op as dispatch_combine,
     )
 
@@ -439,7 +439,7 @@ def compile_one_config(**job):
             _fake_shmem(device),
         ):
             # Imported only now: without mori, its stand-in must be in place.
-            from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+            from aiter.ops.flydsl.kernels.moe.mega_moe.mega_moe_v2 import MegaMoEV2
 
             moe = MegaMoEV2(**_moe_kwargs(job), **_weights(job, device))
             moe.preload_aot_bundles()

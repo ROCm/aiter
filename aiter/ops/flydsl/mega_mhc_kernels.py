@@ -425,7 +425,7 @@ def flydsl_mega_mhc(
     if arch not in _GFX:
         raise RuntimeError(f"[flydsl_mega_mhc] supports {_GFX}, got {arch}")
     if out_dtype != "bf16":
-        from aiter.ops.flydsl.kernels.moe_fused_route_quant_scatter import (
+        from aiter.ops.flydsl.kernels.moe.routing.moe_fused_route_quant_scatter import (
             _arch_has_native_scaled_cvt,
         )
 

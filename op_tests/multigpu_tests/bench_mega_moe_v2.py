@@ -27,8 +27,8 @@ from aiter import dtypes
 from aiter.fused_moe import fused_moe, get_padded_M
 from aiter.jit.core import AITER_CONFIGS
 from aiter.jit.utils.chip_info import get_cu_num
-from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.kernels.moe.mega_moe import MegaMoEV2
+from aiter.ops.flydsl.moe.moe_common import GateMode
 from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
 
 MODEL_DIM = 7168

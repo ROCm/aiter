@@ -231,8 +231,8 @@ def _session(t):
     import torch
 
     ctx = t.Ctx()
-    from aiter.ops.flydsl.kernels.mega_moe_tp import bigm_compute
-    from aiter.ops.flydsl.kernels.mega_moe_tp import mega_moe_tp as kernels
+    from aiter.ops.flydsl.kernels.moe.mega_moe_tp import bigm_compute
+    from aiter.ops.flydsl.kernels.moe.mega_moe_tp import mega_moe_tp as kernels
 
     recorder = _Recorder()
     kernels._run_compiled = recorder.wrap("launch", kernels._run_compiled)
@@ -726,7 +726,7 @@ def _memory_case(session, name, mode):
     import torch.distributed as dist
 
     from aiter.moev2.segments.mega_moe_tp import MegaMoeTPBigM, MegaMoeTPSmall
-    from aiter.ops.flydsl.kernels.mega_moe_tp.mega_moe_tp_config import PAD
+    from aiter.ops.flydsl.kernels.moe.mega_moe_tp.mega_moe_tp_config import PAD
 
     def requested():
         torch.cuda.synchronize()

@@ -18,7 +18,7 @@ import os
 
 from aiter import ActivationType, QuantType, dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.flydsl.moe_common import (
+from aiter.ops.flydsl.moe.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
     GateMode,
@@ -40,7 +40,7 @@ WEIGHT_DTYPES = (dtypes.fp4x2, dtypes.u8)
 
 @functools.cache
 def _grouped():
-    from aiter.ops.flydsl import grouped_moe_gfx1250
+    from aiter.ops.flydsl.moe import grouped_moe_gfx1250
 
     return grouped_moe_gfx1250
 

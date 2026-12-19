@@ -21,7 +21,7 @@ import torch
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import fused_topk, moe_sorting, torch_moe_stage1, torch_moe_stage2
 from aiter.jit.utils.chip_info import get_gfx
-from aiter.ops.flydsl.moe_kernels import (
+from aiter.ops.flydsl.moe.moe_kernels import (
     pick_flydsl_stage2_tile_k,
     resolve_flydsl_stage2_tile_k,
 )
@@ -208,7 +208,7 @@ def test_pick_flydsl_stage2_tile_k():
 )
 @_SKIP_GFX950_FLYDSL
 def test_flydsl_stage2_a8w4_gui(inter_dim, seed):
-    from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage2
+    from aiter.ops.flydsl.moe.moe_kernels import flydsl_moe_stage2
 
     token, model_dim, E, topk, block_m = 16, 512, 8, 2, 32
     data = _generate_a8w4_gui_data(
@@ -248,7 +248,7 @@ def test_flydsl_stage2_a8w4_gui(inter_dim, seed):
 )
 @_SKIP_GFX950_FLYDSL
 def test_flydsl_v2_stage2_a8w4_full_tile(block_m, inter_dim, tile_k):
-    from aiter.ops.flydsl.kernels.mxmoe_dispatcher import mxfp4_moe_gemm2
+    from aiter.ops.flydsl.kernels.moe.mxmoe_dispatcher import mxfp4_moe_gemm2
 
     torch.manual_seed(123)
     torch.cuda.manual_seed(123)
@@ -424,7 +424,7 @@ def test_flydsl_v2_stage2_scatter_ldspa(token, model_dim, inter_dim, tile_n, til
     The stage-2 output of the production wrapper is also the same, and it agrees
     with an fp32 reference."""
     from aiter.fused_moe import _mxfp4_a4w4_stage2_fw
-    from aiter.ops.flydsl.kernels.mxmoe_dispatcher import mxfp4_moe_gemm2
+    from aiter.ops.flydsl.kernels.moe.mxmoe_dispatcher import mxfp4_moe_gemm2
 
     E, topk = 16, 4
     d = _a4w4_scatter_stage2_inputs(token, model_dim, inter_dim, E, topk, seed=7)
@@ -500,8 +500,8 @@ def test_flydsl_v2_stage2_scatter_ldspa(token, model_dim, inter_dim, tile_n, til
 
 def test_ldspa_kernel_names_match_the_generator():
     """_ldspa names parse only where get_flydsl_stage2_v2_kernels makes them."""
-    from aiter.ops.flydsl.moe_kernels import get_flydsl_stage2_v2_kernels
-    from aiter.ops.flydsl.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
+    from aiter.ops.flydsl.moe.moe_kernels import get_flydsl_stage2_v2_kernels
+    from aiter.ops.flydsl.moe.mxfp4_kname import parse_flydsl_v2_gemm2_kernel
 
     made = []
     for a_dtype, b_dtype in (("fp4", "fp4"), ("fp8", "fp4"), ("fp8", "fp8")):
@@ -531,7 +531,7 @@ def test_ldspa_kernel_names_match_the_generator():
 @_SKIP_GFX950_FLYDSL
 def test_flydsl_stage2_fp8_ep_reduction():
     from aiter.ops.flydsl.kernels.mxfp4_gemm_common import fp8out_row_bytes
-    from aiter.ops.flydsl.moe_kernels import _run_moe_reduction
+    from aiter.ops.flydsl.moe.moe_kernels import _run_moe_reduction
 
     token, topk, model_dim = 2, 4, 128
     values = torch.tensor([1, 7, 2, 9], dtype=dtypes.fp8, device="cuda")
@@ -560,7 +560,7 @@ def test_flydsl_stage2_fp8_ep_reduction():
 @pytest.mark.parametrize("inter_dim", [256, 384, 640])
 @_SKIP_GFX950_FLYDSL
 def test_flydsl_e2e_a8w4_gui(inter_dim):
-    from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage1, flydsl_moe_stage2
+    from aiter.ops.flydsl.moe.moe_kernels import flydsl_moe_stage1, flydsl_moe_stage2
 
     token, model_dim, E, topk, block_m, seed = 16, 512, 8, 2, 32, 0
     data = _generate_a8w4_gui_data(
@@ -898,7 +898,7 @@ def test_flydsl_situv2_a8w4_stage1_vec4(
     situ_linear_beta,
 ):
     """a8w4 SiTUv2 stage1 via mixed_moe_gemm_2stage vec4 activation path."""
-    from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage1
+    from aiter.ops.flydsl.moe.moe_kernels import flydsl_moe_stage1
 
     torch.set_default_device("cuda")
     label = (
@@ -1074,7 +1074,7 @@ def test_flydsl_e2e_a8w4_situv2(inter_dim, seed, gate_mode):
     Caller passes tile_n=256; the kernel must internally downgrade for non-256
     inter_dim. Regression guard for the a8w4 separated non-256 OOB bug.
     """
-    from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage1, flydsl_moe_stage2
+    from aiter.ops.flydsl.moe.moe_kernels import flydsl_moe_stage1, flydsl_moe_stage2
 
     torch.set_default_device("cuda")
     token, model_dim, E, topk, block_m = 1024, 512, 8, 2, 32

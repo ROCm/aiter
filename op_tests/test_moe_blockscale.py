@@ -292,7 +292,7 @@ def test_fmoe(
     # gfx942 FlyDSL whole-MoE backend (impl__flydsl_gfx942_fp8_blockscale__ rows)
     if get_gfx_runtime() != "gfx942" or dtype != dtypes.bf16:
         return
-    from aiter.ops.flydsl import fused_moe_fp8_blockscale_gfx942 as flydsl_moe
+    from aiter.ops.flydsl.moe import fused_moe_fp8_blockscale_gfx942 as flydsl_moe
 
     if flydsl_moe.shape_unsupported_reason(token, model_dim, inter_dim, topk, E):
         return

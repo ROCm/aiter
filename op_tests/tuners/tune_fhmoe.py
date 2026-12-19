@@ -51,8 +51,8 @@ from aiter.fused_moe import (
     get_2stage_cfgs,
 )
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
-from aiter.ops.flydsl.moe_common import GateMode
-from aiter.ops.flydsl.moe_kernels import (
+from aiter.ops.flydsl.moe.moe_common import GateMode
+from aiter.ops.flydsl.moe.moe_kernels import (
     get_flydsl_kernel_params,
     get_flydsl_stage1_kernels,
     get_flydsl_stage2_kernels,

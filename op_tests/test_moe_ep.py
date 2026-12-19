@@ -17,7 +17,7 @@ from aiter.fused_moe import (
     torch_moe_stage2,
 )
 from aiter.fused_moe_bf16_asm import asm_moe
-from aiter.ops.flydsl.moe_common import (
+from aiter.ops.flydsl.moe.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
     GateMode,
@@ -432,7 +432,7 @@ def run_ep_csv(args):
 
 def _run_ep_csv_file(args, csv_path):
     """Check every EP row using this file's runtime tuning configuration."""
-    from aiter.ops.flydsl import grouped_moe_gfx1250 as grouped
+    from aiter.ops.flydsl.moe import grouped_moe_gfx1250 as grouped
 
     os.environ["AITER_CONFIG_GROUPED_FMOE"] = csv_path
     # The lookup cache is keyed by workload, so invalidate it when switching CSVs.
@@ -947,7 +947,7 @@ def test_fmoe_ep_mxfp4(
         else {}
     )
     if _ep_kernel_bench and _gfx == "gfx1250":
-        from aiter.ops.flydsl import grouped_moe_gfx1250 as _grouped
+        from aiter.ops.flydsl.moe import grouped_moe_gfx1250 as _grouped
 
         _cap: list = []
         _grouped.kernel_bench_callable = _cap

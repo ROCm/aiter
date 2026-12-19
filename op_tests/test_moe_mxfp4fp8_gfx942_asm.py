@@ -14,7 +14,7 @@ from aiter import ActivationType, QuantType, dtypes
 from aiter.aot.flydsl.common import override_env
 from aiter.fused_moe import fused_moe, fused_topk, torch_moe_stage1, torch_moe_stage2
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe.moe_common import GateMode
 from aiter.ops.quant import per_1x32_f8_scale_f8_quant
 from aiter.ops.shuffle import (
     shuffle_scale_a8w4_gfx942,

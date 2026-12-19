@@ -23,15 +23,15 @@ install_mori_stand_in()
 
 from aiter import ActivationType, QuantType, dtypes
 from aiter.jit.utils import chip_info
-from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import (
+from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250 import (
     arena,
     mori_caps,
     recipe,
     s1f_ctl,
     transport,
 )
-from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import mega_moe as MM
-from aiter.ops.flydsl.kernels.mega_moe_gfx1250.compact_plan import (
+from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250 import mega_moe as MM
+from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250.compact_plan import (
     compact_done_nbytes,
     compact_hist_stride,
     compact_row_capacity,
@@ -563,7 +563,7 @@ def _resolve_tdm(monkeypatch, row, **overrides):
     """``(resolve_tdm_tiles(...), the CSV lookups it made)`` for a V4.1-Flash
     EP shape (fp8 activations, fused scatter), the lookup answering ``row``;
     ``overrides`` replace any of those keys."""
-    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+    import aiter.ops.flydsl.moe.grouped_moe_gfx1250 as GM
 
     calls = _fake_find_grouped_config(monkeypatch, GM, row)
     kwargs = {
@@ -780,7 +780,7 @@ def test_resolve_tdm_tiles_env_overrides(monkeypatch, env, a4w4, want):
 
 # -- resolve_strict_q_dtype_a(): the one gfx1250-strict a4w4->a8w4 rule --------
 def test_resolve_strict_q_dtype_a_is_a_no_op_off_strict_or_fp4x2():
-    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+    import aiter.ops.flydsl.moe.grouped_moe_gfx1250 as GM
 
     assert (
         GM.resolve_strict_q_dtype_a(dtypes.fp4x2, gfx="gfx1250", a1_scale_given=False)
@@ -795,7 +795,7 @@ def test_resolve_strict_q_dtype_a_is_a_no_op_off_strict_or_fp4x2():
 
 
 def test_resolve_strict_q_dtype_a_falls_back_or_raises():
-    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+    import aiter.ops.flydsl.moe.grouped_moe_gfx1250 as GM
 
     assert (
         GM.resolve_strict_q_dtype_a(
@@ -817,8 +817,8 @@ def test_compact_gemm_tiles_matches_resolve_tdm_tiles(monkeypatch, wire, recv_bo
     representative (nonzero) row, with and without a recv bound splitting the
     arena-capacity bucket, and tdm_b_th goes through _select_tdm_b_th. No AITER_TDM_*
     env override here (no mori fixture): that case is its own test below."""
-    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.dispatch_compact import (
+    import aiter.ops.flydsl.moe.grouped_moe_gfx1250 as GM
+    from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250.stages.dispatch_compact import (
         _compact_gemm_tiles,
     )
 
@@ -852,8 +852,8 @@ def test_compact_gemm_tiles_matches_resolve_tdm_tiles(monkeypatch, wire, recv_bo
 def test_compact_gemm_tiles_tile_m_env_override_skips_s1f_widening(mori, monkeypatch):
     """AITER_TDM_TILE_M (COMPACT_TILE, set by the mori fixture) wins over the
     CSV row and skips the fp4 wire's S1F prefill widening."""
-    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.dispatch_compact import (
+    import aiter.ops.flydsl.moe.grouped_moe_gfx1250 as GM
+    from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250.stages.dispatch_compact import (
         _compact_gemm_tiles,
     )
 
@@ -891,7 +891,7 @@ def _stub_grouped_gemm_internals(monkeypatch, GM):
 
 
 def _grouped_gemm_call(**overrides):
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
+    from aiter.ops.flydsl.kernels.moe.mega_moe_gfx1250.types import Stage2ScatterContext
 
     model_dim, topk, experts = 7168, 8, 8
     tokens = int(overrides.pop("tokens", 4))
@@ -924,7 +924,7 @@ def _grouped_gemm_call(**overrides):
 
 
 def test_grouped_gemm_calls_resolver_with_compact_csv_tokens(monkeypatch):
-    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+    import aiter.ops.flydsl.moe.grouped_moe_gfx1250 as GM
 
     resolver_calls, tdm_calls = _stub_grouped_gemm_internals(monkeypatch, GM)
     kwargs, Stage2ScatterContext = _grouped_gemm_call(tokens=4)
@@ -953,7 +953,7 @@ def test_grouped_gemm_calls_resolver_with_compact_csv_tokens(monkeypatch):
 
 
 def test_grouped_gemm_calls_resolver_with_mori_csv_tokens(monkeypatch):
-    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+    import aiter.ops.flydsl.moe.grouped_moe_gfx1250 as GM
 
     resolver_calls, tdm_calls = _stub_grouped_gemm_internals(monkeypatch, GM)
     kwargs, Stage2ScatterContext = _grouped_gemm_call(tokens=5)
@@ -980,7 +980,7 @@ def test_grouped_gemm_calls_resolver_with_mori_csv_tokens(monkeypatch):
 # -- MegaMoEGfx1250.m_tile() on the compact dispatch --------------------------
 def test_compact_m_tile_follows_recv_token_bound(mori, monkeypatch):
     """align_m_for() resolves the tile of the given bound, not the capacity's."""
-    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+    import aiter.ops.flydsl.moe.grouped_moe_gfx1250 as GM
 
     monkeypatch.delenv("AITER_TDM_TILE_M", raising=False)
     real = GM.resolve_tdm_tiles
@@ -1092,7 +1092,7 @@ def test_mori_m_tile_matches_the_gemm_forward_runs(
     every wire, with and without a tuned row, and on
     gfx1250-strict (the a4w4 -> a8w4 fallback, which the fp4 wire's own
     scales refuse)."""
-    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+    import aiter.ops.flydsl.moe.grouped_moe_gfx1250 as GM
 
     calls = _fake_find_grouped_config(monkeypatch, GM, row)
     monkeypatch.setattr(GM, "get_gfx", lambda: gfx)
@@ -1129,7 +1129,7 @@ def test_mori_m_tile_matches_the_gemm_forward_runs(
 def test_resolve_grouped_tiles_falls_back_before_the_lookup(monkeypatch):
     """On gfx1250-strict the a4w4 call becomes a8w4 before its CSV lookup, and
     the a4w4-only A preshuffle override no longer applies."""
-    import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
+    import aiter.ops.flydsl.moe.grouped_moe_gfx1250 as GM
 
     monkeypatch.setenv("AITER_GROUPED_A4W4_A_PRESHUFFLE", "1")
     calls = _fake_find_grouped_config(monkeypatch, GM, {"tile_m": "32"})

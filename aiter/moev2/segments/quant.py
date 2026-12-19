@@ -26,7 +26,7 @@ from aiter import (
     mxfp4_moe_sort_fwd,
 )
 from aiter import get_hip_quant as get_quant
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe.moe_common import GateMode
 
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op

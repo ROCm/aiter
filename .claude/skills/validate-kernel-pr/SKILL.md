@@ -355,8 +355,8 @@ records actual calls and writes:
 ```json
 {
   "schema_version": 1,
-  "route": "aiter.ops.flydsl.kernels.moe_2stage_a16wmix:flydsl_a16w4_gemm1",
-  "kernel_symbols": ["aiter.ops.flydsl.kernels.moe_2stage_a16wmix:flydsl_a16w4_gemm1"],
+  "route": "aiter.ops.flydsl.kernels.moe.moe_2stage_a16wmix:flydsl_a16w4_gemm1",
+  "kernel_symbols": ["aiter.ops.flydsl.kernels.moe.moe_2stage_a16wmix:flydsl_a16w4_gemm1"],
   "executed_shapes": ["1,3584,384", "128,3584,384"]
 }
 ```

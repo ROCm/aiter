@@ -18,7 +18,7 @@ aiter/moev2/README.md.
 """
 
 from aiter import ActivationType, QuantType, dtypes
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe.moe_common import GateMode
 
 from .. import paths
 from ..segments.ck import CkGemm1, CkGemm2

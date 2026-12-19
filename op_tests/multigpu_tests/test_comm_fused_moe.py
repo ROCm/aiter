@@ -56,7 +56,8 @@ from aiter.fused_moe import (
 )
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.comm_fused_moe_runtime import CommFusedMoeRuntime
-from aiter.ops.flydsl.comm_fused_moe_host import (
+from aiter.ops.flydsl.kernels.moe.comm_fused_moe.gfx950.a8w4.config import WindowConfig
+from aiter.ops.flydsl.moe.comm_fused_moe_host import (
     ShapeKey,
     _winner_table,
     config_name,
@@ -65,7 +66,6 @@ from aiter.ops.flydsl.comm_fused_moe_host import (
     is_flydsl_comm_fused_moe_available,
     winners_for,
 )
-from aiter.ops.flydsl.kernels.comm_fused_moe.gfx950.a8w4.config import WindowConfig
 from aiter.ops.quant import (
     mxfp4_moe_sort_fwd,
     per_1x32_f4_quant,

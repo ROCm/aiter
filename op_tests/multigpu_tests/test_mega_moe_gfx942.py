@@ -107,7 +107,7 @@ def _skip_reason(model="DeepSeek-V4-Flash"):
         import mori.shmem  # noqa: F401
     except ImportError:
         return "needs mori"
-    from aiter.ops.flydsl.kernels.mega_moe_gfx942 import eligible
+    from aiter.ops.flydsl.kernels.moe.mega_moe_gfx942 import eligible
 
     shape = {
         "world_size": WORLD,
@@ -398,7 +398,7 @@ def _layer(rank, weights, mtpr, small_mtpr=SMALL_MTPR, policy=None, x_quant=None
     """``small_mtpr``: small_M's tokens per rank (0: none); ``policy``: the RoutePolicy
     the instance picks paths with (None: its layer's measured one); ``x_quant``: x's FP8
     quant (None: _STATE's, else per 1x128)."""
-    from aiter.ops.flydsl.kernels.mega_moe_gfx942 import MegaMoEGfx942
+    from aiter.ops.flydsl.kernels.moe.mega_moe_gfx942 import MegaMoEGfx942
 
     w1, w1_scale, w2, w2_scale = weights
     mega = MegaMoEGfx942(
@@ -432,7 +432,7 @@ def test_refusals(shuffled):
     fd2 form cannot hold; every scale, so that no other check can refuse them) and a
     32-K group of nonzero weights more than 11 binades below its channel's largest
     scale, which the kernels' FP8 decode would flush."""
-    from aiter.ops.flydsl.kernels.mega_moe_gfx942 import MegaMoEGfx942
+    from aiter.ops.flydsl.kernels.moe.mega_moe_gfx942 import MegaMoEGfx942
 
     rank, mega = _STATE["rank"], next(iter(_STATE["layers"].values()))
     n = MTPR + 1
@@ -525,7 +525,7 @@ def _worker(rank, port, args):
     _STATE["beat"] = time.monotonic()
     threading.Thread(target=_watchdog, args=(rank,), daemon=True).start()
     try:
-        from aiter.ops.flydsl.kernels.mega_moe_gfx942 import MegaMoEGfx942
+        from aiter.ops.flydsl.kernels.moe.mega_moe_gfx942 import MegaMoEGfx942
 
         shuffled, ref_weights = _make_weights(rank)
         weights = MegaMoEGfx942.prepare_weights(*shuffled)

@@ -23,13 +23,13 @@ from dataclasses import replace
 
 import aiter
 from aiter import ActivationType, QuantType, dtypes
-from aiter.ops.flydsl.moe_common import (
+from aiter.ops.flydsl.moe.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
     GateMode,
     get_flydsl_activation_name,
 )
-from aiter.ops.flydsl.mxfp4_kname import (
+from aiter.ops.flydsl.moe.mxfp4_kname import (
     MXFP4_G1_VARIANTS,
     _is_mxfp4_kname,
     _parse_mxfp4_g1_kname,
@@ -423,7 +423,7 @@ def _splitk_activation_clamps(p, kernel_name, out_dtype=None) -> bool:
     fp4 output activates after the reduction with `silu_and_mul` (no clamp) or
     `swiglu_and_mul` (7.0); the others clamp at run time.
     """
-    from aiter.ops.flydsl.moe_kernels import get_flydsl_kernel_params
+    from aiter.ops.flydsl.moe.moe_kernels import get_flydsl_kernel_params
     from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT
 
     k = get_flydsl_kernel_params(kernel_name) or {}
@@ -494,7 +494,7 @@ def flydsl_a16w4_runs(p) -> bool:
 def flydsl_default_kernels(p) -> DefaultKernels | None:
     """The legacy heuristic FlyDSL fallback (`use_mxfp4_flydsl` without a tuned row);
     None where no untuned kernel runs the problem."""
-    from aiter.ops.flydsl.moe_kernels import (
+    from aiter.ops.flydsl.moe.moe_kernels import (
         flydsl_kernel_name,
         get_flydsl_kernel_params,
         pick_flydsl_stage2_tile_k,
@@ -544,7 +544,7 @@ def flydsl_default_kernels(p) -> DefaultKernels | None:
 def _a16wi4_default_kernels(p) -> DefaultKernels:
     """The legacy untuned a16wi4 fallback: one tile per token tier, bf16 output names
     whatever the output dtype, no split-K (the kernels split K inside a block)."""
-    from aiter.ops.flydsl.moe_kernels import flydsl_kernel_name
+    from aiter.ops.flydsl.moe.moe_kernels import flydsl_kernel_name
 
     token = p.shape.m
     tile_m = 16 if token < 2048 else 32 if token < 16384 else 64
@@ -559,7 +559,7 @@ def _a16w16_default_kernels(p) -> DefaultKernels | None:
     tier, no split-K, warned on every lookup. Only for bf16 SiLU or Swiglu on w1 and
     w2 both preshuffled, of 128-multiple dimensions, without padding, doweight_stage1
     or bias; None elsewhere."""
-    from aiter.ops.flydsl.moe_kernels import flydsl_kernel_name
+    from aiter.ops.flydsl.moe.moe_kernels import flydsl_kernel_name
 
     s = p.shape
     if not (
@@ -670,8 +670,8 @@ def _flydsl_stage2_args(run):
 
 @functools.cache
 def _flydsl_kernels(lister, *args) -> dict:
-    """A FlyDSL kernel registry (`aiter.ops.flydsl.moe_kernels.<lister>`); read only."""
-    from aiter.ops.flydsl import moe_kernels
+    """A FlyDSL kernel registry (`aiter.ops.flydsl.moe.moe_kernels.<lister>`); read only."""
+    from aiter.ops.flydsl.moe import moe_kernels
 
     return getattr(moe_kernels, lister)(*args)
 
@@ -867,7 +867,7 @@ def _mxmoe_candidates(act, a_dtype, model_dim, inter_dim) -> tuple:
     stage 2: the stage 1 variants for `a_dtype` ("fp4" or "fp8"; no block_m 16 for
     fp8) the kernel's `_assert_supported` accepts, and the layout GEMM2s with that
     `tile_m`; a `block_m` without both is left out."""
-    from aiter.ops.flydsl.mxfp4_gemm1_kernels import _assert_supported
+    from aiter.ops.flydsl.moe.mxfp4_gemm1_kernels import _assert_supported
 
     stage1 = {}
     for bm, use_nt, inline_quant in sorted(MXFP4_G1_VARIANTS[a_dtype]):

@@ -136,7 +136,7 @@ def _rejects(name, first_arg=None):
 
 def _setup(n_tokens, device="cuda", x_scale=1.0):
     """-> (call, out, ref): the kernel call into a NaN-filled `out`, and the reference."""
-    from aiter.ops.flydsl.kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill import (
+    from aiter.ops.flydsl.kernels.moe.minimax_m3_moe_prefill.moe_mxfp4.prefill import (
         a4w4_prefill_moe,
     )
 
@@ -227,7 +227,7 @@ def test_mxfp4_quant():
     """`mxfp4_quant` prepares the chain's activations: its codes and scales must equal
     the independent `_quant` reference, into a fresh buffer and a caller-provided one.
     """
-    from aiter.ops.flydsl.kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill import (
+    from aiter.ops.flydsl.kernels.moe.minimax_m3_moe_prefill.moe_mxfp4.prefill import (
         mxfp4_quant,
     )
 
@@ -303,7 +303,7 @@ def test_a4w4_prefill_moe_non_current_device():
 
 
 def test_a4w4_prefill_moe_rejects_bad_inputs():
-    from aiter.ops.flydsl.kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill import (
+    from aiter.ops.flydsl.kernels.moe.minimax_m3_moe_prefill.moe_mxfp4.prefill import (
         MAX_PREFILL_TOKENS,
         MIN_PREFILL_TOKENS,
         a4w4_prefill_moe,
@@ -426,7 +426,7 @@ def test_a4w4_prefill_moe_rejects_bad_inputs():
 def test_flydsl_exports():
     """Callers import the chain from `aiter.ops.flydsl`: each export is prefill.py's."""
     import aiter.ops.flydsl as fly
-    from aiter.ops.flydsl.kernels.minimax_m3_moe_prefill.moe_mxfp4 import prefill
+    from aiter.ops.flydsl.kernels.moe.minimax_m3_moe_prefill.moe_mxfp4 import prefill
 
     for name, attr in {
         "minimax_m3_moe_prefill_flydsl": "a4w4_prefill_moe",

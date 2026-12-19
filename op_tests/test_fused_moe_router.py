@@ -1634,7 +1634,7 @@ def test_config_supported_scalar_gate():
     """
     from aiter import ActivationType, QuantType
     from aiter.fused_moe import fused_moe_router_config_supported
-    from aiter.ops.flydsl.moe_common import GateMode
+    from aiter.ops.flydsl.moe.moe_common import GateMode
 
     ask = lambda **kw: fused_moe_router_config_supported(
         **{

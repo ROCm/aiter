@@ -28,8 +28,8 @@ import aiter
 from aiter import dtypes
 from aiter.fused_moe import fused_moe
 from aiter.jit.utils.chip_info import get_gfx
-from aiter.ops.flydsl.moe_common import GateMode
-from aiter.ops.flydsl.moe_kernels import runtime_swiglu_limit
+from aiter.ops.flydsl.moe.moe_common import GateMode
+from aiter.ops.flydsl.moe.moe_kernels import runtime_swiglu_limit
 from aiter.ops.quant import per_1x32_f4_quant
 from aiter.ops.shuffle import (
     shuffle_scale,
@@ -1402,19 +1402,19 @@ def test_no_shared_explicit_defaults_preserve_old_api_output(
 
 def test_heterogeneous_moe_uses_a_separate_custom_op_schema():
     from aiter.fhmoe import fhmoe_
-    from aiter.ops.flydsl.fhmoe import (
-        flydsl_fhmoe_stage1,
-        flydsl_fhmoe_stage2,
-    )
-    from aiter.ops.flydsl.kernels.fhmoe import (
+    from aiter.ops.flydsl.kernels.moe.fhmoe import (
         compile_mixed_fhmoe_gemm1,
         compile_mixed_fhmoe_gemm2,
     )
-    from aiter.ops.flydsl.kernels.mixed_moe_gemm_2stage import (
+    from aiter.ops.flydsl.kernels.moe.mixed_moe_gemm_2stage import (
         compile_mixed_moe_gemm1,
         compile_mixed_moe_gemm2,
     )
-    from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage1, flydsl_moe_stage2
+    from aiter.ops.flydsl.moe.fhmoe import (
+        flydsl_fhmoe_stage1,
+        flydsl_fhmoe_stage2,
+    )
+    from aiter.ops.flydsl.moe.moe_kernels import flydsl_moe_stage1, flydsl_moe_stage2
 
     assert callable(fhmoe_)
     legacy_schema = torch.ops.aiter.fused_moe_.default._schema
@@ -1474,7 +1474,7 @@ def test_heterogeneous_moe_uses_a_separate_custom_op_schema():
 
 
 def test_fhmoe_runtime_compile_bridge_forwards_xcd(monkeypatch: pytest.MonkeyPatch):
-    from aiter.ops.flydsl import fhmoe
+    from aiter.ops.flydsl.moe import fhmoe
 
     tensor = torch.empty(0)
     compile_calls = []
@@ -1543,7 +1543,7 @@ def test_fhmoe_runtime_compile_bridge_forwards_xcd(monkeypatch: pytest.MonkeyPat
 
 
 def test_fhmoe_rejects_unclamped_splitk_with_finite_limit():
-    from aiter.ops.flydsl.fhmoe import flydsl_fhmoe_stage1
+    from aiter.ops.flydsl.moe.fhmoe import flydsl_fhmoe_stage1
 
     tensor = torch.empty(0)
     with pytest.raises(
@@ -1570,7 +1570,7 @@ def test_fhmoe_rejects_unclamped_splitk_with_finite_limit():
 
 @pytest.mark.parametrize("act", ("swiglu", "situv2"))
 def test_fhmoe_rejects_unclamped_shared_expert_for_non_silu(act: str):
-    from aiter.ops.flydsl.fhmoe import (
+    from aiter.ops.flydsl.moe.fhmoe import (
         compile_flydsl_fhmoe_stage1,
         flydsl_fhmoe_stage1,
     )
@@ -1611,7 +1611,7 @@ def test_fhmoe_rejects_unclamped_shared_expert_for_non_silu(act: str):
 
 
 def test_low_level_fhmoe_rejects_separated_mxfp8():
-    from aiter.ops.flydsl.fhmoe import (
+    from aiter.ops.flydsl.moe.fhmoe import (
         compile_flydsl_fhmoe_stage1,
         flydsl_fhmoe_stage1,
     )
@@ -2795,7 +2795,7 @@ def test_fhmoe_aot_cache_is_retrievable_in_run_only_mode(tmp_path: Path):
 
     run_env = dict(env, FLYDSL_RUNTIME_RUN_ONLY="1")
     retrieve_code = """
-from aiter.ops.flydsl.fhmoe import (
+from aiter.ops.flydsl.moe.fhmoe import (
     compile_flydsl_fhmoe_stage1,
     compile_flydsl_fhmoe_stage2,
 )

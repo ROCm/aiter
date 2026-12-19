@@ -28,7 +28,7 @@ import aiter
 from aiter import ActivationType, QuantType, dtypes
 from aiter.fused_moe import fused_moe, fused_topk, torch_moe_stage1, torch_moe_stage2
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe.moe_common import GateMode
 from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
@@ -269,7 +269,7 @@ def test_reduction_skips_dropped_routes(use_mask):
     """The stage-2 reduction with skip_dropped leaves out slots whose topk_ids
     are -1, whose rows are never written (NaN here), also together with the
     expert-parallel mask."""
-    from aiter.ops.flydsl.moe_kernels import _run_moe_reduction
+    from aiter.ops.flydsl.moe.moe_kernels import _run_moe_reduction
 
     token, topk, model_dim, E = 64, 4, 512, 8
     gen = torch.Generator(device="cuda").manual_seed(0)

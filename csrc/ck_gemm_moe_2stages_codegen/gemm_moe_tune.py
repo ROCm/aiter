@@ -61,17 +61,17 @@ from aiter.jit.core import (
     get_asm_dir,
 )
 from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime, gfx_from_cu_num
-from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import (
+from aiter.ops.flydsl.kernels.moe.moe_2stage_a16wmix import (
     GFX942_LDS_BYTES,
     a8w4_gfx942_stage1_lds_bytes,
 )
-from aiter.ops.flydsl.moe_common import (
+from aiter.ops.flydsl.moe.moe_common import (
     DEFAULT_SITUV2_BETA,
     DEFAULT_SITUV2_LINEAR_BETA,
     get_flydsl_activation_name,
     resolve_swiglu_limit,
 )
-from aiter.ops.flydsl.moe_kernels import (
+from aiter.ops.flydsl.moe.moe_kernels import (
     A8W4_GFX942_QI_MAX_TOKEN,
     _run_moe_reduction,
     a8w4_gfx942_supported,
@@ -88,7 +88,7 @@ from aiter.ops.flydsl.moe_kernels import (
     is_a8w4_gfx942_kernel,
     runtime_swiglu_limit,
 )
-from aiter.ops.flydsl.mxfp4_kname import (
+from aiter.ops.flydsl.moe.mxfp4_kname import (
     _is_mxfp4_kname,
     _parse_mxfp4_g1_kname,
     parse_g2_kname_any,
@@ -1845,7 +1845,7 @@ class FmoeTuner(TunerCommon):
         topk,
         kparams,
     ):
-        from aiter.ops.flydsl.kernels.mxmoe_dispatcher import mxfp4_moe_gemm2
+        from aiter.ops.flydsl.kernels.moe.mxmoe_dispatcher import mxfp4_moe_gemm2
 
         is_ep = expert_mask is not None
         token = ref2.shape[0]
@@ -1930,7 +1930,7 @@ class FmoeTuner(TunerCommon):
                 MB=bm_s2,
             )
         if epilog == "reduce":
-            from aiter.ops.flydsl.moe_kernels import _run_moe_reduction
+            from aiter.ops.flydsl.moe.moe_kernels import _run_moe_reduction
 
             _run_moe_reduction(
                 inter,
@@ -7207,7 +7207,7 @@ class FmoeTuner(TunerCommon):
         """e2e candidates of the gfx942 FlyDSL whole-MoE backend."""
         from functools import partial
 
-        from aiter.ops.flydsl.fused_moe_gfx942 import (
+        from aiter.ops.flydsl.moe.fused_moe_gfx942 import (
             Config,
             _Problem,
             get_tune_space,
@@ -7300,7 +7300,7 @@ class FmoeTuner(TunerCommon):
             return []
         from functools import partial
 
-        from aiter.ops.flydsl import fused_moe_fp8_blockscale_gfx942 as blockscale
+        from aiter.ops.flydsl.moe import fused_moe_fp8_blockscale_gfx942 as blockscale
 
         def eligible(row):
             return (
@@ -7569,7 +7569,7 @@ class GroupedFmoeTuner(FmoeTuner):
         return torch.full((experts, rows, k_blocks), 127, dtype=torch.uint8)
 
     def _prepare_grouped_case(self, row, candidate):
-        from aiter.ops.flydsl.grouped_moe_gfx1250 import (
+        from aiter.ops.flydsl.moe.grouped_moe_gfx1250 import (
             _grouped_a8w4_prepare_scale_batch,
         )
 
@@ -7651,8 +7651,8 @@ class GroupedFmoeTuner(FmoeTuner):
             tmp.close()
 
     def _run_candidate(self, row, candidate, args):
-        from aiter.ops.flydsl import grouped_moe_gfx1250 as grouped_mod
-        from aiter.ops.flydsl.moe_common import GateMode
+        from aiter.ops.flydsl.moe import grouped_moe_gfx1250 as grouped_mod
+        from aiter.ops.flydsl.moe.moe_common import GateMode
         from aiter.test_common import run_perftest
 
         def _clear_grouped_config_cache():
@@ -8303,8 +8303,8 @@ class Mxfp4FlydslTuner(FmoeTuner):
         self, row: dict[str, Any], full_search: bool = False
     ) -> list[dict[str, Any]]:
         """Supported _g1_kname kwargs, pruned by M_est unless full_search is set."""
-        from aiter.ops.flydsl.mxfp4_gemm1_kernels import _assert_supported
-        from aiter.ops.flydsl.mxfp4_kname import MXFP4_G1_VARIANTS
+        from aiter.ops.flydsl.moe.mxfp4_gemm1_kernels import _assert_supported
+        from aiter.ops.flydsl.moe.mxfp4_kname import MXFP4_G1_VARIANTS
 
         ne, h, e = int(row["expert"]), int(row["model_dim"]), int(row["inter_dim"])
         topk = int(row["topk"])
@@ -8989,7 +8989,7 @@ class Mxfp4FlydslTuner(FmoeTuner):
         Callable[..., None], tuple[torch.Tensor, ...], torch.Tensor, torch.Tensor
     ]:
         """Return (launch, tensors, inter_q, inter_s); time launch(*tensors)."""
-        from aiter.ops.flydsl.mxfp4_gemm1_kernels import flydsl_mxfp4_gemm1
+        from aiter.ops.flydsl.moe.mxfp4_gemm1_kernels import flydsl_mxfp4_gemm1
 
         cfg = _parse_mxfp4_g1_kname(kn1)
         bm = cfg["BM"]

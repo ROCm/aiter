@@ -4,7 +4,7 @@
 
 One runner per token bucket fuses GEMM2, the TP all-reduce or reduce-scatter and the
 shared-expert add. The runners and their packed symmetric arena stay in
-`aiter.ops.flydsl.comm_fused_moe_host`; this segment adapts a runner set. In a plan it
+`aiter.ops.flydsl.moe.comm_fused_moe_host`; this segment adapts a runner set. In a plan it
 replaces the stage 2 of the local a8w4 plan of the call padded to the runner's bucket:
 sorting, stage 1 and the intermediate quantization run as in that plan, and the runner
 gets the launch the plan's own stage 2 would have got (its kernel name tells the runner
@@ -80,7 +80,7 @@ def runner_config(params, shape, m: int):
     config's non-default params, flat) for `shape` (a `ShapeKey`) at bucket `m`, as
     the runtime runs it: Window AR payloads rewritten to MXFP8 while
     `AITER_COMM_FUSED_WINDOW_MXFP8_FALLBACK` is on, as `comm_fused_configs` does."""
-    from aiter.ops.flydsl.comm_fused_moe_host import (
+    from aiter.ops.flydsl.moe.comm_fused_moe_host import (
         WindowConfig,
         _config,
         _window_mxfp8_fallback_enabled,
@@ -102,12 +102,12 @@ def runner_config(params, shape, m: int):
 
 def runner_label(config) -> str:
     """The runner's kernel name (`config_name`), for plans and logs."""
-    from aiter.ops.flydsl.kernels.comm_fused_moe.gfx950.a8w4.config import (
+    from aiter.ops.flydsl.kernels.moe.comm_fused_moe.gfx950.a8w4.config import (
         PipelineConfig,
     )
 
     if isinstance(config, PipelineConfig):
-        from aiter.ops.flydsl.comm_fused_moe_host import config_name
+        from aiter.ops.flydsl.moe.comm_fused_moe_host import config_name
 
         return config_name(config)
     return repr(config)
@@ -399,7 +399,7 @@ class CommFusedStage2(Stage2):
     def workspace_bytes(self) -> MemoryNeed:
         if self.runners is not None:
             return MemoryNeed()
-        from aiter.ops.flydsl.comm_fused_moe_host import runner_arena_bytes
+        from aiter.ops.flydsl.moe.comm_fused_moe_host import runner_arena_bytes
 
         return MemoryNeed(symmetric=runner_arena_bytes(self.configs))
 
@@ -431,7 +431,7 @@ class CommFusedStage2(Stage2):
     def prepare(self, ctx) -> None:
         if self.runners is not None:
             return
-        from aiter.ops.flydsl.comm_fused_moe_host import _LazyRunners
+        from aiter.ops.flydsl.moe.comm_fused_moe_host import _LazyRunners
 
         _same_rows_on_every_rank(ctx.comm, ctx.world_size, self.rows)
         self._comm = ctx.comm
