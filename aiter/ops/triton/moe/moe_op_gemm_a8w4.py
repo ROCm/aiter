@@ -2,6 +2,7 @@
 # original code https://github.com/triton-lang/triton/blob/main/python/triton_kernels/triton_kernels/matmul_ogs.py
 
 import itertools
+import math
 
 import torch
 import triton
@@ -341,6 +342,16 @@ def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
 # -----------------------------------------------------------------------------
 
 
+def _row_divisor(n, element_size):
+    """The largest power-of-two divisor of n elements, up to 16 bytes: given the
+    gcd of the row stride and the row width, the widest vector a row store can
+    use."""
+    div = 16 // element_size
+    while div > 1 and n % div:
+        div //= 2
+    return div
+
+
 def moe_gemm_a8w4(
     x,
     w,
@@ -544,6 +555,14 @@ def moe_gemm_a8w4(
         stride_y_m = y.stride(1)
         stride_y_n = y.stride(2)
         dst_row = None
+        if use_gluon and config["persistent_iters"] <= 1:
+            # These kernels address a tile with 32-bit byte offsets.
+            tile_n = config["block_n"] // reduction_n_matmul
+            last = (config["block_m"] - 1) * stride_y_m + (tile_n - 1) * stride_y_n
+            assert (last + 1) * y.element_size() <= 2**31, (
+                f"an output tile of {config['block_m']} rows with stride "
+                f"{stride_y_m} does not fit the 32-bit buffer offset"
+            )
     # Companion ue8m0 scale buffer for the MXFP8 emit path.
     if out_mx_quant:
         n_out = padded_N // reduction_n_matmul  # post-swiglu width
@@ -766,6 +785,9 @@ def moe_gemm_a8w4(
             DstRow=dst_row,
             EP_SCATTER=fused_ep_scatter,
             Y_ROWS=(ep_scatter.out.shape[0] if fused_ep_scatter else 0),
+            Y_ROW_DIV=_row_divisor(
+                math.gcd(stride_y_m, N // reduction_n_matmul), y_ptr.element_size()
+            ),
             **layouts,
         )
     else:

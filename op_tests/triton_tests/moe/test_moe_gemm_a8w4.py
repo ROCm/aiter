@@ -1,6 +1,7 @@
 # adapted from triton_kernels package
 # original code https://github.com/triton-lang/triton/blob/main/python/triton_kernels/tests/test_matmul.py
 
+import os
 from dataclasses import dataclass, fields
 
 import pytest
@@ -345,3 +346,60 @@ def test_op(
     elif not act_mxfp8 and fused_quant:
         tri_y = (tri_y.float() * quant_static_scale).to(ref_y.dtype)
     assert_close(ref_y, tri_y, maxtol=maxtol, rmstol=rmstol)
+
+
+@pytest.mark.skipif(
+    "AITER_MOE_STRESS_ITERS" not in os.environ,
+    reason="opt-in stress test: set AITER_MOE_STRESS_ITERS, e.g. to 50000",
+)
+def test_prefill_store_is_repeatable_under_load():
+    """Replay one non-scatter prefill call back to back; every output must be
+    bitwise equal to the first, which is checked against the torch reference."""
+    if get_arch() not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("The gluon kernel requires gfx1250.")
+    iters = int(os.environ["AITER_MOE_STRESS_ITERS"])
+    torch.manual_seed(0)
+    # 32-row tiles at this shape exposed the stale-LDS TDM store about once in
+    # 1000 calls; 64- and 128-row tiles did not.
+    m, n, k, n_expts_tot, n_expts_act = 1024, 4096, 8192, 32, 1
+    m, rdata, _, _ = init_routing_data(m, n_expts_tot, n_expts_act, False, False)
+    assert rdata.block_m == 32
+    x, w, bias, _ = init_compute_data(
+        m,
+        n,
+        k,
+        None,
+        None,
+        n_expts_tot,
+        n_expts_act,
+        torch.bfloat16,
+        torch.bfloat16,
+        False,
+    )
+    w, w_scale = downcast_to_mxfp(w, torch.uint8, axis=1)
+    x, x_scale = downcast_to_mxfp(x, torch.float8_e4m3fn, axis=-1)
+
+    def run():
+        return moe_gemm_a8w4(
+            x, w, x_scale, w_scale, bias=bias, routing_data=rdata, backend="gluon"
+        )
+
+    first = run()
+    ref = moe_gemm_torch(
+        upcast_from_mxfp(x, x_scale, torch.bfloat16, axis=-1),
+        upcast_from_mxfp(w, w_scale, torch.bfloat16, axis=1),
+        bias,
+        rdata,
+        None,
+        None,
+        None,
+        False,
+    )
+    assert_close(ref, first)
+    # Compare bits, so that equal NaNs do not count as a mismatch. Count on the
+    # GPU: a host sync per call would drain the load that exposes the fault.
+    first_bits = first.view(torch.int16)
+    bad = torch.zeros((), dtype=torch.int64, device=first.device)
+    for _ in range(iters):
+        bad += (run().view(torch.int16) != first_bits).any()
+    assert bad.item() == 0, f"{bad.item()} of {iters} calls gave a different output"
