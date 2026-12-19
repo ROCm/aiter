@@ -41,6 +41,7 @@ _repr = make_kernel_repr(
         "Q_TILE",
         "KV_TILE",
         "SOL",
+        "SORTED",
         "WIDE",
         "WRITE_LSE",
         "BLOCK_M",
@@ -59,6 +60,7 @@ def _mha_v4_bf16_fwd(
     Out,
     Lse,
     Lengths,
+    Order,
     Indices,
     Starts,
     Counts,
@@ -77,6 +79,7 @@ def _mha_v4_bf16_fwd(
     Q_TILE: tl.constexpr,
     KV_TILE: tl.constexpr,
     SOL: tl.constexpr,
+    SORTED: tl.constexpr,
     WIDE: tl.constexpr,
     WRITE_LSE: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -84,9 +87,19 @@ def _mha_v4_bf16_fwd(
 ):
     index_ty: tl.constexpr = tl.int64 if WIDE else tl.int32
     bh = tl.program_id(1).to(index_ty)
+    tile = tl.program_id(0)
+    if SORTED:
+        parts_m: tl.constexpr = Q_TILE // BLOCK_M
+        rows = tl.cdiv(M, Q_TILE)
+        slot = bh * rows + tile // parts_m
+        work = tl.load(Order + slot).to(index_ty)
+        bh = work // rows
+        tile = (work % rows) * parts_m + tile % parts_m
+        if tile * BLOCK_M >= M:
+            return
     b, h = bh // HQ, bh % HQ
     hk = HQ // GROUP
-    m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    m = tile * BLOCK_M + tl.arange(0, BLOCK_M)
     n = tl.arange(0, BLOCK_N)
     d = tl.arange(0, D)
     qi = ((b * M + m) * HQ + h) * D
@@ -98,7 +111,7 @@ def _mha_v4_bf16_fwd(
     maximum = tl.full((BLOCK_M,), -float("inf"), tl.float32)
     if Q_TILE:
         # A mask row can cover several query programs.
-        row = bh * tl.cdiv(M, Q_TILE) + tl.program_id(0) // (Q_TILE // BLOCK_M)
+        row = bh * tl.cdiv(M, Q_TILE) + tile // (Q_TILE // BLOCK_M)
         first = tl.load(Starts + row)
         count = tl.load(Counts + row)
         # The LUT counts logical columns, each processed in one or two steps.

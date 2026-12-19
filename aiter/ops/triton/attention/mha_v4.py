@@ -20,6 +20,7 @@ def _launch_bf16(
     lut=None,
     q_tile=0,
     kv_tile=64,
+    order=None,
     pooled=None,
 ):
     """Launch dense or block-sparse noncausal gfx1201 MHA v4 on contiguous BF16 BSHD tensors."""
@@ -64,7 +65,10 @@ def _launch_bf16(
         if lut is not None:
             config = table["sparse"]
         indices, starts, counts = lut if lut is not None else (None, None, None)
-        grid = (triton.cdiv(m, config["BLOCK_M"]), batch * hq)
+        tiles = triton.cdiv(m, config["BLOCK_M"])
+        if order is not None:
+            tiles = triton.cdiv(m, q_tile) * (q_tile // config["BLOCK_M"])
+        grid = (tiles, batch * hq)
         _mha_v4_bf16_fwd[grid](
             q,
             k,
@@ -72,6 +76,7 @@ def _launch_bf16(
             out,
             lse,
             seqlens_k,
+            order,
             indices,
             starts,
             counts,
@@ -82,6 +87,7 @@ def _launch_bf16(
             hq,
             hq // hk,
             softmax_scale,
+            SORTED=order is not None,
             SOL=pooled is not None,
             D=d,
             Q_TILE=q_tile,
