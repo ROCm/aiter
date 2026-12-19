@@ -123,6 +123,7 @@ else:
     from .ops.norm import *
     from .ops.quant import *
     from .ops.gemm_op_a8w8 import *
+    from .ops.dsv41_indexer_query import *
     from .ops.gemm_op_a16w16 import *
     from .ops.gemm_op_a16w8 import *
     from .ops.gemm_op_a4w4 import *
