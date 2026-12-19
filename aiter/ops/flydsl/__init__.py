@@ -305,6 +305,10 @@ _LAZY_IMPORTS = {
         ".kernels.sparse_pa_nvfp4_prefill",
         "sparse_pa_nvfp4_prefill",
     ),
+    "SpHaloContext": (".sp_short_conv", "SpHaloContext"),
+    "close_all_sp_halo_contexts": (".sp_short_conv", "close_all_sp_halo_contexts"),
+    "get_or_create_sp_halo_ctx": (".sp_short_conv", "get_or_create_sp_halo_ctx"),
+    "sp_fused_sconv": (".sp_short_conv", "sp_fused_sconv"),
 }
 
 __all__ = [
@@ -327,7 +331,9 @@ __all__ = [
     "PADecodePlan",
     "PreshuffledA16WFP4Weight",
     "QuickAllReduceInt4",
+    "SpHaloContext",
     "a16wfp4_shape_supported",
+    "close_all_sp_halo_contexts",
     "compute_varqlen_windows",
     "dcp_lse_combine",
     "dcp_quant_query_gather",
@@ -365,6 +371,7 @@ __all__ = [
     "gather_kv_b_proj_flydsl",
     "gather_kv_b_proj_flydsl_fp8_supported",
     "gather_kv_b_proj_flydsl_supported",
+    "get_or_create_sp_halo_ctx",
     "make_fp4_mqa_plan",
     "minimax_m3_index_score_alloc",
     "minimax_m3_index_score_flydsl",
@@ -395,6 +402,7 @@ __all__ = [
     "prepare_mxfp6_moe_packed_weights",
     "prepare_mxfp6_moe_weights",
     "prepare_pa_decode_plan",
+    "sp_fused_sconv",
     "sparse_pa_nvfp4_decode",
     "sparse_pa_nvfp4_decode_alloc",
     "sparse_pa_nvfp4_prefill",
