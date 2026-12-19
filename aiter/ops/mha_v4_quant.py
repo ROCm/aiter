@@ -15,6 +15,7 @@ from aiter.ops.triton._triton_kernels.quant.sage_attention_quant import (
     mha_v4_per_tensor_amax_kernel,
     mha_v4_per_tensor_quant_kernel,
     mha_v4_per_tensor_scale_kernel,
+    mha_v4_rotate_hd128_kernel,
     sage_quant_v_amax_finalize_kernel,
     sage_quant_v_amax_partial_kernel,
     sage_quant_v_kernel,
@@ -33,6 +34,7 @@ from aiter.ops.triton.quant.sage_attention_quant_wrappers import (
     fp4_v_padded_sequence,
     fp4_v_raw_buffer_size,
 )
+from aiter.ops.triton.utils._triton import arch_info
 
 MHA_V4_LOG2E = 1.4426950408889634
 MHA_V4_PER_TENSOR_BLOCK_SIZE = 8192
@@ -247,6 +249,17 @@ def _quantize_per_tensor(
             BLOCK_SIZE=scale_block,
             num_warps=8,
         )
+    elif input.is_cuda and arch_info.get_arch() == "gfx1201":
+        # Match quantize_fp8 exactly. Eager FP32 division by 448 can differ
+        # by one ULP from the Triton scale kernel on RDNA.
+        mha_v4_per_tensor_scale_kernel[(1,)](
+            partial.amax(),
+            scale,
+            1,
+            dtype_max=dtype_max / clip,
+            BLOCK_SIZE=1,
+            num_warps=1,
+        )
     else:
         # The rotate kernel emits one partial per 8-row block, far more than the per-tensor amax
         # kernel would, so a single-program Triton reduction over them would need an unusable
@@ -371,7 +384,33 @@ def quantize_fp8_rotated(
     rotated = torch.empty_like(input)
     blocks = triton.cdiv(input.numel() // 128, MHA_V4_ROTATE_ROWS_PER_BLOCK)
     partial = input.new_empty((blocks,), dtype=torch.float32)
-    rotate_activation_hd128(rotated, input, mean, partial)
+    if input.is_cuda and arch_info.get_arch() == "gfx1201":
+        if input.dtype != torch.bfloat16 or input.numel() == 0:
+            raise ValueError("gfx1201 rotation expects nonempty BF16 input")
+        if mean is not None and (
+            input.ndim != 4
+            or mean.shape != (input.shape[0], input.shape[2], 128)
+            or mean.dtype != torch.float32
+            or mean.device != input.device
+            or not mean.is_contiguous()
+        ):
+            raise ValueError(
+                "gfx1201 K smoothing expects a contiguous FP32 [B,H,128] mean on the same GPU"
+            )
+        sequence, heads = input.shape[1:3] if mean is not None else (1, 1)
+        with torch.cuda.device(input.device):
+            mha_v4_rotate_hd128_kernel[(blocks,)](
+                input,
+                mean,
+                rotated,
+                partial,
+                input.numel() // 128,
+                sequence,
+                heads,
+                BLOCK_M=MHA_V4_ROTATE_ROWS_PER_BLOCK,
+            )
+    else:
+        rotate_activation_hd128(rotated, input, mean, partial)
     return _quantize_per_tensor(
         rotated, dtypes.fp8, torch.finfo(dtypes.fp8).max, 1.0, partial
     )

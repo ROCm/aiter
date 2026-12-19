@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from aiter.ops.mha_v4 import AttentionFormat, AttentionScaleMode, mha_v4, mha_v4_packed
-from aiter.ops.mha_v4_quant import quantize_fp8, quantize_int8
+from aiter.ops.mha_v4_quant import quantize_fp8, quantize_fp8_rotated, quantize_int8
 from aiter.ops.triton.utils._triton import arch_info
 
 pytestmark = pytest.mark.skipif(
@@ -147,17 +147,23 @@ def test_mha_v4_gfx1201_block_causal(block):
 
 
 @pytest.mark.parametrize("splits", [1, 3])
-def test_mha_v4_gfx1201_int8_qk(splits):
+@pytest.mark.parametrize("fp8_qk", [False, True])
+def test_mha_v4_gfx1201_quantized_qk(splits, fp8_qk):
     torch.manual_seed(356)
     q, k, v = make_inputs(3, 71, 257, 4, 2)
     # Only the first batch has a large common component. The others retain K.
     k[0] += 4
     mean = torch.zeros_like(k[:, 0], dtype=torch.float32)
     mean[0] = k[0].float().mean(0)
-    qi, qs = quantize_int8(q)
-    ki, ks = quantize_int8((k.float() - mean[:, None]).bfloat16())
+    if fp8_qk:
+        qi, qs = quantize_fp8_rotated(q)
+        ki, ks = quantize_fp8_rotated(k, mean)
+        formats = (AttentionFormat.FP8_E4M3,) * 3
+    else:
+        qi, qs = quantize_int8(q)
+        ki, ks = quantize_int8((k.float() - mean[:, None]).bfloat16())
+        formats = (AttentionFormat.INT8, AttentionFormat.INT8, AttentionFormat.FP8_E4M3)
     vi, vs = quantize_fp8(v)
-    formats = (AttentionFormat.INT8, AttentionFormat.INT8, AttentionFormat.FP8_E4M3)
     modes = (AttentionScaleMode.F32_PER_TENSOR,) * 3
     lengths = torch.tensor([257, 103, 0], dtype=torch.int32, device=q.device)
     kwargs = {"return_lse": True, "seqlens_k": lengths, "kv_splits": splits}

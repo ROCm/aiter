@@ -60,7 +60,7 @@ _repr = make_kernel_repr(
     [
         "D",
         "FP8_V",
-        "INT8_QK",
+        "SCALED_QK",
         "VAR_DIVISOR",
         "FULL_N",
         "HAS_LENGTHS",
@@ -109,7 +109,7 @@ def _mha_v4_bf16_fwd(
     softmax_scale,
     D: tl.constexpr,
     FP8_V: tl.constexpr,
-    INT8_QK: tl.constexpr,
+    SCALED_QK: tl.constexpr,
     VAR_DIVISOR: tl.constexpr,
     FULL_N: tl.constexpr,
     HAS_LENGTHS: tl.constexpr,
@@ -164,7 +164,7 @@ def _mha_v4_bf16_fwd(
     qi = ((q_start + m) * HQ + h) * D
     ki = ((k_start + n) * hk + h // GROUP) * D
     q = tl.load(Q + qi[:, None] + d[None, :], mask=m[:, None] < q_len, other=0.0)
-    if INT8_QK:
+    if SCALED_QK:
         softmax_scale = softmax_scale * tl.load(QScale) * tl.load(KScale)
     scale = softmax_scale * 1.4426950408889634
     acc = tl.zeros((BLOCK_M, D), tl.float32)

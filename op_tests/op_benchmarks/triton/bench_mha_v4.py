@@ -27,9 +27,14 @@ def benchmark(
     kv_splits=1,
     fp8_v=False,
     int8_qk=False,
+    fp8_qk=False,
 ):
     qk_format = AttentionFormat.INT8 if int8_qk else AttentionFormat.BF16
-    v_format = AttentionFormat.FP8_E4M3 if fp8_v or int8_qk else AttentionFormat.BF16
+    if fp8_qk:
+        qk_format = AttentionFormat.FP8_E4M3
+    v_format = (
+        AttentionFormat.FP8_E4M3 if fp8_v or int8_qk or fp8_qk else AttentionFormat.BF16
+    )
 
     def inputs():
         if documents is not None:
@@ -118,10 +123,18 @@ if __name__ == "__main__":
     parser.add_argument(
         "--fp8-v", action="store_true", help="Include per-tensor V quantization"
     )
-    parser.add_argument(
+    qk = parser.add_mutually_exclusive_group()
+    qk.add_argument(
+        "--fp8-qk",
+        action="store_true",
+        help="Include per-tensor FP8 Q/K/V quantization",
+    )
+    qk.add_argument(
         "--int8-qk", action="store_true", help="Include INT8 Q/K and FP8 V quantization"
     )
     args = parser.parse_args()
+    if args.fp8_qk and args.head_dim != 128:
+        parser.error("--fp8-qk requires D=128")
     if args.int8_qk and args.head_dim != 128:
         parser.error("--int8-qk requires D=128")
     if args.fp8_v and args.head_dim != 128:
@@ -149,4 +162,5 @@ if __name__ == "__main__":
         "auto" if args.kv_splits == "auto" else int(args.kv_splits),
         args.fp8_v,
         args.int8_qk,
+        args.fp8_qk,
     )

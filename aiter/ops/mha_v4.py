@@ -677,13 +677,14 @@ def _mha_v4_block_rows_from_manifest() -> dict[int, frozenset[tuple[int, ...]]]:
     """
     gfx = get_gfx()
     if gfx == "gfx1201":
-        # The RDNA BF16 kernels have no assembly manifest. All supported
+        # The RDNA kernels have no assembly manifest. All supported
         # mask geometries allow a partial last KV block.
         bf16 = AttentionFormat.BF16
         recipes = [
             (bf16, bf16, bf16),
             (bf16, bf16, AttentionFormat.FP8_E4M3),
             (AttentionFormat.INT8, AttentionFormat.INT8, AttentionFormat.FP8_E4M3),
+            (AttentionFormat.FP8_E4M3,) * 3,
         ]
         return {
             mode: frozenset(
@@ -1840,12 +1841,16 @@ def _gfx1201_scales(
     k_mode,
     v_mode,
 ):
-    i8 = q_format == AttentionFormat.INT8
+    scaled_qk = q_format != AttentionFormat.BF16
+    if scaled_qk and q.dtype != (
+        torch.int8 if q_format == AttentionFormat.INT8 else torch.float8_e4m3fn
+    ):
+        raise ValueError("Expected Q dtype matching the selected format")
     fp8 = v_format == AttentionFormat.FP8_E4M3
     none, per_tensor = AttentionScaleMode.NONE, AttentionScaleMode.F32_PER_TENSOR
     if v_pack != AttentionPack.DEFAULT or (q_mode, k_mode, v_mode) != (
-        per_tensor if i8 else none,
-        per_tensor if i8 else none,
+        per_tensor if scaled_qk else none,
+        per_tensor if scaled_qk else none,
         per_tensor if fp8 else none,
     ):
         raise ValueError("Invalid gfx1201 MHA v4 pack or scale mode")
@@ -1860,7 +1865,11 @@ def _gfx1201_scales(
             raise ValueError(f"{name} requires one FP32 descale on the same GPU")
         return x
 
-    qk = (scalar(q_descale, "INT8 Q"), scalar(k_descale, "INT8 K")) if i8 else None
+    qk = (
+        (scalar(q_descale, "Quantized Q"), scalar(k_descale, "Quantized K"))
+        if scaled_qk
+        else None
+    )
     return qk, scalar(v_descale, "FP8 V") if fp8 else None
 
 
@@ -1939,7 +1948,7 @@ def _validate_gfx1201_pool(
     tensors = [(mean_k, k.dtype), (mean_v, v.dtype)]
     if mean_k_var is not None:
         tensors.append(
-            (mean_k_var, v.dtype if k.dtype == torch.int8 else torch.bfloat16)
+            (mean_k_var, v.dtype if k.element_size() == 1 else torch.bfloat16)
         )
     for x, expected_dtype in tensors:
         if (
@@ -1969,13 +1978,16 @@ def _gfx1201_recipe(q_format, v_format):
     return (
         q_format == AttentionFormat.BF16
         and v_format in (AttentionFormat.BF16, AttentionFormat.FP8_E4M3)
-    ) or (q_format == AttentionFormat.INT8 and v_format == AttentionFormat.FP8_E4M3)
+    ) or (
+        q_format in (AttentionFormat.INT8, AttentionFormat.FP8_E4M3)
+        and v_format == AttentionFormat.FP8_E4M3
+    )
 
 
 def _check_gfx1201_formats(q_format, k_format, v_format):
     if k_format != q_format or not _gfx1201_recipe(q_format, v_format):
         raise NotImplementedError(
-            "gfx1201 MHA v4 supports BF16 Q/K with BF16 or E4M3 V, and INT8 Q/K with E4M3 V"
+            "gfx1201 MHA v4 supports BF16 Q/K with BF16 or E4M3 V, and per-tensor INT8 or E4M3 Q/K with E4M3 V"
         )
 
 
@@ -2367,11 +2379,9 @@ def mha_v4_packed(
     _validate_scale_recipe(q_format, k_format, v_format, scale_modes)
 
     if _is_gfx1201(q):
-        _check_gfx1201_formats(
-            q_format,
-            k_format,
-            v_format,
-        )
+        if scale_modes == _MXFP8_SCALE_MODES:
+            raise NotImplementedError("gfx1201 MHA v4 requires per-tensor FP8 scales")
+        _check_gfx1201_formats(q_format, k_format, v_format)
     if q.dim() != 4 or k.dim() != 4 or v.dim() != 4:
         raise ValueError("MHA v4 expects BSHD Q, K, and V tensors")
     batch, query_length, query_heads, _ = q.shape
@@ -3735,11 +3745,9 @@ def mha_v4(
         sparse=sparse,
     )
     if _is_gfx1201(q):
-        _check_gfx1201_formats(
-            q_format,
-            k_format,
-            v_format,
-        )
+        if recipe.kind == _RawRecipeKind.MXFP8:
+            raise NotImplementedError("gfx1201 MHA v4 requires per-tensor FP8 scales")
+        _check_gfx1201_formats(q_format, k_format, v_format)
     _check_head_dim(
         q.shape[-1],
         q_format,

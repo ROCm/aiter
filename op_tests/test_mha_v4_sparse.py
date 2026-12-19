@@ -4222,18 +4222,35 @@ def test_mha_v4_gfx1201_sol(tile, n, fp8_v):
         packed({**plan, "mean_v": plan["mean_v"].float()})
 
 
-@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 INT8 Sol-Attn")
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 FP8 rotation")
+def test_mha_v4_gfx1201_rotation():
+    torch.manual_seed(819)
+    x = torch.randn(2, 13, 3, 128, device="cuda", dtype=torch.bfloat16)
+    for mean in (None, x.float().mean(dim=1)):
+        rotated = x.float() if mean is None else x.float() - mean[:, None]
+        for width in (1, 2, 4, 8, 16, 32, 64):
+            a, b = rotated.reshape(-1, 2, width).unbind(1)
+            rotated = torch.cat((a + b, a - b), dim=1).reshape_as(x)
+        ref, scale = quantize_fp8((rotated * (128**-0.5)).bfloat16())
+        actual, descale = quantize_fp8_rotated(x, mean)
+        assert torch.equal(actual.view(torch.uint8), ref.view(torch.uint8))
+        assert torch.equal(descale, scale)
+
+
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 quantized Sol-Attn")
+@parametrize("fp8_qk", [False, True])
 @parametrize("tile", [(64, 64), (256, 64), (256, 128)])
-def test_mha_v4_gfx1201_int8_sparse(tile):
+def test_mha_v4_gfx1201_quantized_sparse(tile, fp8_qk):
     torch.manual_seed(143)
     tm, tn = tile
     q, k, v = [
         torch.randn(2, t, 2, 128, device="cuda", dtype=torch.bfloat16)
         for t in (tm + 1, tn * 5, tn * 5)
     ]
-    fmt = (AttentionFormat.INT8, AttentionFormat.INT8, FP8)
-    qi, qs = quantize_int8(q)
-    ki, ks = quantize_int8(k)
+    fmt = (FP8,) * 3 if fp8_qk else (AttentionFormat.INT8, AttentionFormat.INT8, FP8)
+    quantize = quantize_fp8_rotated if fp8_qk else quantize_int8
+    qi, qs = quantize(q)
+    ki, ks = quantize(k)
     vi, vs = quantize_fp8(v)
     scale = 0.125
     qf, kf, vf = qi.float() * qs, ki.float() * ks, vi.float() * vs
