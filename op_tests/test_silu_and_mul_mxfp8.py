@@ -11,6 +11,8 @@ import torch
 
 import aiter
 from aiter import dtypes
+from aiter.jit.utils.build_targets import base_gfx_arch
+from aiter.jit.utils.chip_info import get_gfx_runtime
 
 ROWS = [
     1,
@@ -54,8 +56,7 @@ LIMITS = [10.0, 0.0]
 def _supported_arch() -> bool:
     if not torch.cuda.is_available():
         return False
-    arch = torch.cuda.get_device_properties(0).gcnArchName
-    return "gfx950" in arch or "gfx1250" in arch
+    return base_gfx_arch(get_gfx_runtime()) in ("gfx950", "gfx1250")
 
 
 pytestmark = pytest.mark.skipif(
