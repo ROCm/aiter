@@ -34,4 +34,20 @@ void mla_nvfp4_decode_prep(aiter_tensor_t& q_rope,
                            std::optional<aiter_tensor_t> cos_cache,
                            std::optional<aiter_tensor_t> sin_cache);
 
+// R1 NVFP4 MLA prefill cache write (gfx1250), one launch per layer of a
+// prefill step: tile t (page page_ids[t], tile tile_ids[t] of 4, rows 0 ..
+// valid_tokens[t] - 1) is requantized into kv_nope / kv_aux from rows
+// gather[t * 16 + r] of k_nope [N, 512] / k_rope [N, 64] (bf16), as
+// mla_nvfp4_update_cache writes the gathered [T, 16, 576] tiles.
+//   gather [T * 16] int32 or int64; page_ids, tile_ids, valid_tokens [T] int32;
+//   a tile of page -1 writes nothing; rows at or past valid are not read
+void mla_nvfp4_prefill_update_cache(aiter_tensor_t& k_nope,
+                                    aiter_tensor_t& k_rope,
+                                    aiter_tensor_t& gather,
+                                    aiter_tensor_t& page_ids,
+                                    aiter_tensor_t& tile_ids,
+                                    aiter_tensor_t& valid_tokens,
+                                    aiter_tensor_t& kv_nope,
+                                    aiter_tensor_t& kv_aux);
+
 } // namespace aiter

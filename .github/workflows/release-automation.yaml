@@ -57,15 +57,16 @@ jobs:
     steps:
       - name: Generate release GitHub App token
         id: release_app_token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         with:
           app-id: ${{ secrets.AITER_CI_APP_ID }}
           private-key: ${{ secrets.AITER_CI_APP_PRIVATE_KEY }}
           owner: ROCm
           repositories: aiter
+          permission-contents: write
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           token: ${{ steps.release_app_token.outputs.token }}
           fetch-depth: 0
@@ -309,7 +310,7 @@ jobs:
       EXPECTED_WHEEL_COUNT: ${{ needs.prepare.outputs.expected_wheel_count }}
     steps:
       - name: Download wheel artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: aiter-whl-packages-py*
           path: release-wheels
