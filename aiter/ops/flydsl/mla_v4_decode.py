@@ -3,7 +3,8 @@
 
 """FlyDSL DeepSeek-V4 fp8 MLA decode (v4 nm contract) on gfx950.
 
-flydsl_mla_decode_fwd_v4_nm: drop-in for aiter.mla.mla_decode_fwd_v4_nm (bf16 output).
+flydsl_mla_decode_fwd_v4_nm: the attention of aiter.mla.mla_decode_fwd_v4_nm (same
+positional arguments and sink) for a kv pool of one row per page, bf16 output.
 flydsl_mla_v4_decode_fused: the same attention + inverse RoPE + wo_a mxfp8 quant.
 
 The split plan is keyed by the batch size, head count, max_seqlen_q and a stream hint,
@@ -594,6 +595,14 @@ def _check_bounds(q_kv_bounds, total_q):
         assert q_kv_bounds.shape[0] >= total_q, (q_kv_bounds.shape, total_q)
 
 
+def _kv_rows(kv, kv_rope):
+    # kv indices are row numbers: kv[i] is one 512-byte row (one page, one kv head)
+    rows = kv.shape[0]
+    kv, kv_rope = kv.reshape(-1, ROWB), kv_rope.reshape(-1, ROPE)
+    assert kv.shape[0] == kv_rope.shape[0] == rows, (kv.shape, kv_rope.shape, rows)
+    return kv, kv_rope
+
+
 def flydsl_mla_decode_fwd_v4_nm(
     q,
     qrope,
@@ -610,9 +619,12 @@ def flydsl_mla_decode_fwd_v4_nm(
     q_kv_bounds=None,
 ):
     """aiter.mla.mla_decode_fwd_v4_nm on gfx950: writes the final bf16 attention into
-    ``output`` [total_q, H, 512] (rows without keys become NaN).
+    ``output`` [total_q, H, 512] (rows without keys become NaN) and returns it. Takes
+    none of the asm entry's other keywords; kv_buffer[i] is one row ([rows, 1, 1, 512]).
 
-    hint: "csa" | "hca" | "swa" | None, only selects the split plan.
+    hint: "csa" | "hca" | "swa" | None, only selects the split plan. "swa" promises
+    streams of about one SWA window: H16 at max_seqlen_q 1 and grouped verify run them
+    unsplit, whatever their length.
     q_kv_bounds: optional int32 [total_q, 4] (a0, a1, b0, b1); q row r attends stream
     position j of its sequence iff a0 <= j < a1 or b0 <= j < b1 (grouped verify).
     """
@@ -628,9 +640,7 @@ def flydsl_mla_decode_fwd_v4_nm(
     assert q.dim() == 3 and q.shape[2] == ROWB and q.element_size() == 1, q.shape
     assert qrope.shape[1:] == (H, ROPE) and qrope.dtype == torch.bfloat16
     assert kv_buffer.element_size() == 1 and kvrope.dtype == torch.bfloat16
-    kv = kv_buffer.reshape(-1, ROWB)
-    kv_rope = kvrope.reshape(-1, ROPE)
-    assert kv.shape[0] == kv_rope.shape[0]
+    kv, kv_rope = _kv_rows(kv_buffer, kvrope)
     assert sink.dtype == torch.float32
     for t in (qo_indptr, kv_indptr, kv_page_indices):
         assert t.dtype == torch.int32, t.dtype
@@ -680,7 +690,7 @@ def flydsl_mla_v4_decode_fused(
     q / q_rope / kv / kv_rope / sink: as flydsl_mla_decode_fwd_v4_nm; one sequence per
     token (kv_indptr [T + 1]) unless q_kv_bounds + qo_indptr + max_seqlen_q give
     grouped-verify streams. positions [T] int64; freqs [max_pos, 64] fp32 =
-    view_as_real(freqs_cis). compress_ratio: 4 CSA, 128 HCA, else SWA-only.
+    view_as_real(freqs_cis). compress_ratio: 4 CSA, 128 HCA, else SWA-only (hint "swa").
     Returns (xq [T, H*512] fp8_e4m3fn, xs [T, H*4] e8m0); tokens without keys get NaN.
     """
     T, H = q.shape[0], q.shape[1]
@@ -702,9 +712,7 @@ def flydsl_mla_v4_decode_fused(
     assert kv_indptr.dtype == kv_indices.dtype == torch.int32
     assert sink.dtype == freqs.dtype == torch.float32 and positions.dtype == torch.int64
     assert freqs.shape[-1] == ROPE
-    kv = kv.reshape(-1, ROWB)
-    kv_rope = kv_rope.reshape(-1, ROPE)
-    assert kv.shape[0] == kv_rope.shape[0]
+    kv, kv_rope = _kv_rows(kv, kv_rope)
     xq = torch.empty((T, H * DV), dtype=torch.float8_e4m3fn, device=q.device)
     xs = torch.empty((T, H * DV // 128), dtype=torch.uint8, device=q.device)
     _check_bounds(q_kv_bounds, T)
