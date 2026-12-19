@@ -38,7 +38,7 @@ def l2norm_fwd_kernel1(
         tl.store(Rstd + i_t, b_rstd)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def l2norm_fwd_kernel(
     X,
     Y,
@@ -50,7 +50,12 @@ def l2norm_fwd_kernel(
     BT: tl.constexpr,
     STORE_RSTD: tl.constexpr,
 ):
-    """L2 normalize per row, D <= 512 (BT rows per program)."""
+    """L2 normalize per row, D <= 512 (BT rows per program).
+
+    ``T`` is in ``do_not_specialize`` because only the row masks use it.
+    Without this, a row count that is not a multiple of 16 (for example
+    8 heads x an odd token count) compiles a second variant during serving.
+    """
     # int64 before the `D *` scale below: q/k arrive flattened to [B*T*H, D], so
     # the element index passes 2**31 at roughly 262k tokens for a 64-head model
     # with D=128, and an int32 product wraps to a negative offset.
