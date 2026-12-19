@@ -47,7 +47,7 @@ def build_mha_v4(
     ordered,
     jensen,
     thd,
-    causal,
+    causal_block,
 ):
     """Specialize the WMMA loop for the compute tile and logical LUT geometry."""
     BLOCK_M, BLOCK_N = block_m, block_n
@@ -62,8 +62,9 @@ def build_mha_v4(
     ORDERED = ordered
     HAS_LENGTHS = has_lengths
     THD = thd
-    CAUSAL = causal
-    TAIL_MASK = tail or HAS_LENGTHS or THD
+    CAUSAL = causal_block > 0
+    BLOCK_CAUSAL = CAUSAL and not THD
+    TAIL_MASK = tail or HAS_LENGTHS or THD or CAUSAL
     MASK_BOUNDARY = CAUSAL or (TAIL_MASK and BLOCK_M != 128)
     BLOCK_SIZE = BLOCK_M // 16 * 32
     D_CHUNKS = head_dim // 16
@@ -184,6 +185,26 @@ def build_mha_v4(
                 n64 = (fx.Uint64(length) < padded).select(fx.Uint64(length), padded)
             else:
                 n64 = padded
+        if const_expr(BLOCK_CAUSAL):
+            # Right-align BSHD with the valid keys. Clip both loads and
+            # prefetches to the final causal block touched by the tile.
+            shift = fx.Int64(n64) - fx.Int64(m64)
+            first = fx.Int64(tile * BLOCK_M) + shift
+            pos = fx.Int64(q_row) + shift
+
+            def visible_keys(position):
+                zero = fx.Int64(0)
+                before = position < zero
+                count = (
+                    before.select(zero, position) // causal_block + 1
+                ) * causal_block
+                count = (count < fx.Int64(n64)).select(count, fx.Int64(n64))
+                return before.select(zero, count)
+
+            # A dummy key keeps softmax finite for empty rows in mixed tiles.
+            limit = visible_keys(pos)
+            last_key = fx.Int32((limit > fx.Int64(0)).select(limit - 1, fx.Int64(0)))
+            n64 = fx.Uint64(visible_keys(first + BLOCK_M - 1))
         q_offset = ((q_start + q_row) * NUM_HEADS + head) * head_dim
         kv_base = (kv_start * kv_heads + head // GROUP) * head_dim
         lds_kv = fx.SharedAllocator().allocate(SharedStorage).peek().kv.ptr
@@ -386,13 +407,18 @@ def build_mha_v4(
                         r = group * 16 + j
                         s_raw[r] = skip.select(c_neg_inf, s_raw[r] + bias)
             elif const_expr(MASK_BOUNDARY):
-                boundary = tile * BLOCK_M if const_expr(CAUSAL) else n64
+                if const_expr(BLOCK_CAUSAL):
+                    boundary = first
+                    cutoff = last_key
+                else:
+                    boundary = tile * BLOCK_M if const_expr(CAUSAL) else n64
+                    cutoff = fx.Int32(q_row)
                 if fx.Int64(kv_block_start) + fx.Int64(BLOCK_N) > fx.Int64(boundary):
                     s_raw = mask_scores(
                         s_raw,
                         kv_block_start,
                         klane,
-                        fx.Int32(q_row),
+                        cutoff,
                         n64,
                         c_neg_inf,
                         num_s_accs=NUM_S_ACCS,
@@ -516,7 +542,13 @@ def build_mha_v4(
         denom = result[1]
         if const_expr((SPARSE and not SOL) or HAS_LENGTHS or THD):
             denom = (steps == fx.Int64(0)).select(c_one_f, denom)
-        inv = Vec.from_elements([c_one_f / denom], fx.Float32).broadcast_to(8)
+        if const_expr(BLOCK_CAUSAL):
+            empty = pos < fx.Int64(0)
+            denom = empty.select(c_one_f, denom)
+            inverse = empty.select(c_zero_f, c_one_f / denom)
+        else:
+            inverse = c_one_f / denom
+        inv = Vec.from_elements([inverse], fx.Float32).broadcast_to(8)
         if q_in_bounds:
             for dc in range_constexpr(D_CHUNKS):
                 out = Vec(result[2 + dc] * inv).to(elem_dtype)
@@ -527,6 +559,8 @@ def build_mha_v4(
             lse = (result[0] * c_sm_scale_log2e + log_sum) * fx.Float32(LN2)
             if const_expr((SPARSE and not SOL) or HAS_LENGTHS or THD):
                 lse = (steps == fx.Int64(0)).select(c_neg_inf, lse)
+            if const_expr(BLOCK_CAUSAL):
+                lse = empty.select(c_neg_inf, lse)
             if q_in_bounds & (klane == fx.Uint64(0)):
                 offset = lse_start + q_row
                 global_view(global_ptr(LSE, fx.Float32), offset, 1).store(

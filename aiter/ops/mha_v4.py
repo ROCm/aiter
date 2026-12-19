@@ -1168,9 +1168,18 @@ def _mha_v4_fwd_launch(
     if _is_gfx1201(q):
         from aiter.ops.flydsl.mha_v4 import _launch_mha_v4_bf16
 
-        _check_gfx1201_bf16(q_format, k_format, v_format, causal_block, kv_splits)
+        _check_gfx1201_bf16(q_format, k_format, v_format, kv_splits)
         _check_gfx1201_pack(v_pack, q_scale_mode, k_scale_mode, v_scale_mode)
-        _launch_mha_v4_bf16(q, k, v, out, lse, softmax_scale, seqlens_k=seqlens_k)
+        _launch_mha_v4_bf16(
+            q,
+            k,
+            v,
+            out,
+            lse,
+            softmax_scale,
+            seqlens_k=seqlens_k,
+            causal_block=causal_block,
+        )
         return
     _fmha_v4_fwd(
         q,
@@ -1313,7 +1322,7 @@ def _mha_v4_fwd_sparse_launch(
         _validate_gfx1201_lut(
             q, k, kv_block_indices, lut_start, lut_count, q_tile, kv_tile
         )
-        _check_gfx1201_bf16(q_format, k_format, v_format, False, 1)
+        _check_gfx1201_bf16(q_format, k_format, v_format, 1)
         _check_gfx1201_pack(v_pack, q_scale_mode, k_scale_mode, v_scale_mode)
         _launch_mha_v4_bf16(
             q,
@@ -1450,7 +1459,7 @@ def _mha_v4_fwd_thd_launch(
             softmax_scale,
             cu_seqlens=cu_seqlens,
             max_seqlen=min(max_seqlen, q.shape[0]),
-            causal=causal,
+            causal_block=int(causal),
         )
         if dst is not out:
             out.copy_(dst)
@@ -1625,7 +1634,7 @@ def _mha_v4_fwd_sol_launch(
     if _is_gfx1201(q):
         from aiter.ops.flydsl.mha_v4 import _launch_mha_v4_bf16
 
-        _check_gfx1201_bf16(q_format, k_format, v_format, False, 1)
+        _check_gfx1201_bf16(q_format, k_format, v_format, 1)
         _check_gfx1201_pack(v_pack, q_scale_mode, k_scale_mode, v_scale_mode)
         if (
             kv_range_tokens
@@ -1876,14 +1885,10 @@ def _is_gfx1201(q: Tensor) -> bool:
     return q.is_cuda and get_gfx() == "gfx1201" and arch_info.get_arch() == "gfx1201"
 
 
-def _check_gfx1201_bf16(q_format, k_format, v_format, causal, kv_splits):
-    if (
-        (q_format, k_format, v_format) != (AttentionFormat.BF16,) * 3
-        or causal
-        or kv_splits != 1
-    ):
+def _check_gfx1201_bf16(q_format, k_format, v_format, kv_splits):
+    if (q_format, k_format, v_format) != (AttentionFormat.BF16,) * 3 or kv_splits != 1:
         raise NotImplementedError(
-            "gfx1201 MHA v4 supports noncausal BF16 dense, block-sparse or Sol-Attn with kv_splits=1"
+            "gfx1201 MHA v4 requires BF16 operands and kv_splits=1"
         )
 
 
@@ -1963,6 +1968,7 @@ def _check_key_lengths_capable(
 
 
 def _causal_kv_tile(
+    q: Tensor,
     q_format: AttentionFormat,
     k_format: AttentionFormat,
     v_format: AttentionFormat,
@@ -1972,8 +1978,8 @@ def _causal_kv_tile(
     causal_block: int,
     kv_splits: Union[int, str],  # noqa: UP007
     zero_means_auto: bool,
-) -> int:
-    """Check a causal BSHD call's arguments and return the KV tile of the row that serves it.
+) -> Optional[int]:  # noqa: UP045
+    """Validate causal BSHD arguments and return the KV tile for split validation, if needed.
 
     zero_means_auto accepts kv_splits=0, the "auto" a launch op passes on."""
     if (
@@ -1990,6 +1996,11 @@ def _causal_kv_tile(
         raise ValueError(
             f'kv_splits must be a positive int or "auto", got {kv_splits!r}'
         )
+    if _is_gfx1201(q):
+        # The BF16 kernel has no manifest row and always runs a single slice.
+        if head_dim != MHA_V4_HD256:
+            raise NotImplementedError("gfx1201 causal BF16 BSHD requires D=256")
+        return None
     kv_tile = _mha_v4_dense_kv_tile(
         mha_v4_operands(q_format, k_format, v_format, *scale_modes, v_pack),
         head_dim,
@@ -2248,7 +2259,6 @@ def mha_v4_packed(
             q_format,
             k_format,
             v_format,
-            causal,
             kv_splits,
         )
     if q.dim() != 4 or k.dim() != 4 or v.dim() != 4:
@@ -2312,6 +2322,7 @@ def mha_v4_packed(
                 "causal MHA v4 does not combine with a block LUT yet"
             )
         kv_tile = _causal_kv_tile(
+            q,
             q_format,
             k_format,
             v_format,
@@ -2332,7 +2343,7 @@ def mha_v4_packed(
                 q_format=q_format,
                 causal=True,
             )
-        elif kv_splits > max(k.shape[1] // kv_tile, 1):
+        elif kv_tile is not None and kv_splits > max(k.shape[1] // kv_tile, 1):
             raise ValueError(
                 f"kv_splits={kv_splits} must leave every slice of the longest key walk at "
                 f"least one {kv_tile}-key tile: at most {max(k.shape[1] // kv_tile, 1)} for "
@@ -3602,7 +3613,6 @@ def mha_v4(
             q_format,
             k_format,
             v_format,
-            causal,
             kv_splits,
         )
     _check_head_dim(
@@ -3619,6 +3629,7 @@ def mha_v4(
     slices = 1
     if causal:
         _causal_kv_tile(
+            q,
             q_format,
             k_format,
             v_format,

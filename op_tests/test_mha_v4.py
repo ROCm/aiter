@@ -308,6 +308,35 @@ def test_mha_v4_gfx1201_seqlens_k(head_dim):
 
 
 @skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 MHA v4")
+@parametrize("block", [1, 100, 512])
+def test_mha_v4_gfx1201_block_causal(block):
+    torch.manual_seed(61)
+    m, n = 139, 217
+    lens = torch.tensor([n, 106, 1, 0], device="cuda", dtype=torch.int32)
+    q, k, v = _gfx1201_inputs(4, m, n, 4, 2, 256)
+    kw = {"causal": True, "causal_block": block, "seqlens_k": lens, "return_lse": True}
+    out, lse = mha_v4(q, k, v, *_GFX1201_FORMATS, **kw)
+    packed, packed_lse = mha_v4_packed(
+        q, k, v, q, k, v, *_GFX1201_FORMATS, *_GFX1201_MODES, **kw
+    )
+    torch.testing.assert_close(packed, out)
+    torch.testing.assert_close(packed_lse, lse)
+    # Compare block numbers directly, including negative query positions.
+    pos = torch.arange(m, device=q.device, dtype=torch.int32) + lens[:, None] - m
+    col = torch.arange(n, device=q.device, dtype=torch.int32)
+    visible = (col // block <= pos[:, :, None] // block) & (col < lens[:, None, None])
+    keys = k.float().repeat_interleave(2, dim=2)
+    values = v.float().repeat_interleave(2, dim=2)
+    scores = torch.einsum("bqhd,bkhd->bhqk", q.float(), keys) * q.shape[-1] ** -0.5
+    scores.masked_fill_(~visible[:, None], -torch.inf)
+    weights = scores.softmax(-1).nan_to_num(0.0)
+    expected = torch.einsum("bhqk,bkhd->bqhd", weights, values)
+    torch.testing.assert_close(out.float(), expected, atol=0.02, rtol=0.01)
+    torch.testing.assert_close(lse, scores.logsumexp(-1), atol=2e-4, rtol=2e-4)
+    assert torch.count_nonzero(out[pos < 0]) == 0
+
+
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 MHA v4")
 @parametrize("causal", [False, True])
 def test_mha_v4_gfx1201_thd(causal):
     torch.manual_seed(89)
@@ -398,11 +427,11 @@ def test_mha_v4_gfx1201_thd_rejects_invalid_inputs():
 @skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 MHA v4")
 def test_mha_v4_gfx1201_unsupported():
     q, k, v = _gfx1201_inputs(1, 9, 11, 2, 1)
-    with expect_raises(NotImplementedError, match="noncausal BF16"):
+    with expect_raises(NotImplementedError, match="gfx1201"):
         mha_v4(q, k, v, *_GFX1201_FORMATS, causal=True)
-    with expect_raises(NotImplementedError, match="noncausal BF16"):
+    with expect_raises(NotImplementedError, match="gfx1201"):
         mha_v4(q, k, v, *_GFX1201_FORMATS, kv_splits=2)
-    with expect_raises(NotImplementedError, match="noncausal BF16"):
+    with expect_raises(NotImplementedError, match="gfx1201"):
         mha_v4(
             q,
             k,

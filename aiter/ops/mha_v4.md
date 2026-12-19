@@ -51,7 +51,10 @@ out = mha_v4(q, k, v, F.BF16, F.BF16, F.BF16)
 ```
 
 For `mha_v4_packed`, use the same formats and three `AttentionScaleMode.NONE`
-values. GFX1201 does not support causal BSHD or quantized recipes.
+values. For dense BF16 BSHD at head dimension 256, pass `causal=True` for a
+bottom-right mask. Set `causal_block` to a positive number of tokens (default 1)
+to let queries see their entire block. Positions before the first valid key
+produce zero output and `-inf` LSE. Quantized recipes are unsupported on gfx1201.
 
 For BF16 attention with head dimension 256, `mha_v4` also accepts
 THD inputs. Concatenate whole documents into Q `[total, Hq, 256]` and K/V
