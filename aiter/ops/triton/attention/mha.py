@@ -1448,29 +1448,30 @@ def flash_attn_func(
     )
 
     if backend == "gluon":
-        check_gluon_forward_support(
-            dropout_p=dropout_p,
-            bias=bias,
-            alibi_slopes=alibi_slopes,
-        )
-        softmax_scale = _get_softmax_scale(q, softmax_scale)
-        out, softmax_lse, s_dmask = _gluon_flash_attn_forward(
-            q,
-            k,
-            v,
-            softmax_scale,
-            causal=causal,
-            window_size=window_size,
-            return_lse=return_lse,
-            return_softmax=return_attn_probs,
-            max_seqlen_q=q.shape[1],
-            max_seqlen_k=k.shape[1],
-            descale_q=q_descale,
-            descale_k=k_descale,
-            descale_v=v_descale,
-            sink=sink,
-            config=config,
-        )
+        with torch.cuda.device(q.device):
+            check_gluon_forward_support(
+                dropout_p=dropout_p,
+                bias=bias,
+                alibi_slopes=alibi_slopes,
+            )
+            softmax_scale = _get_softmax_scale(q, softmax_scale)
+            out, softmax_lse, s_dmask = _gluon_flash_attn_forward(
+                q,
+                k,
+                v,
+                softmax_scale,
+                causal=causal,
+                window_size=window_size,
+                return_lse=return_lse,
+                return_softmax=return_attn_probs,
+                max_seqlen_q=q.shape[1],
+                max_seqlen_k=k.shape[1],
+                descale_q=q_descale,
+                descale_k=k_descale,
+                descale_v=v_descale,
+                sink=sink,
+                config=config,
+            )
         return _pack_attn_returns(
             out, softmax_lse, s_dmask, return_lse, return_attn_probs
         )
@@ -1766,33 +1767,34 @@ def flash_attn_varlen_func(
     )
 
     if backend == "gluon":
-        check_gluon_forward_support(
-            dropout_p=dropout_p,
-            bias=bias,
-            alibi_slopes=alibi_slopes,
-            block_table=block_table,
-        )
-        softmax_scale = _get_softmax_scale(q, softmax_scale)
-        attn_out, softmax_lse, s_dmask = _gluon_flash_attn_forward(
-            q,
-            k,
-            v,
-            softmax_scale,
-            causal=causal,
-            window_size=window_size,
-            return_lse=return_lse,
-            return_softmax=return_attn_probs,
-            max_seqlen_q=max_seqlen_q,
-            max_seqlen_k=max_seqlen_k,
-            o=out,
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=cu_seqlens_k,
-            descale_q=q_descale,
-            descale_k=k_descale,
-            descale_v=v_descale,
-            sink=sink,
-            config=config,
-        )
+        with torch.cuda.device(q.device):
+            check_gluon_forward_support(
+                dropout_p=dropout_p,
+                bias=bias,
+                alibi_slopes=alibi_slopes,
+                block_table=block_table,
+            )
+            softmax_scale = _get_softmax_scale(q, softmax_scale)
+            attn_out, softmax_lse, s_dmask = _gluon_flash_attn_forward(
+                q,
+                k,
+                v,
+                softmax_scale,
+                causal=causal,
+                window_size=window_size,
+                return_lse=return_lse,
+                return_softmax=return_attn_probs,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_k,
+                o=out,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_k,
+                descale_q=q_descale,
+                descale_k=k_descale,
+                descale_v=v_descale,
+                sink=sink,
+                config=config,
+            )
         return _pack_attn_returns(
             attn_out, softmax_lse, s_dmask, return_lse, return_attn_probs
         )
