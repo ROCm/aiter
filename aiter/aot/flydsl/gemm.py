@@ -30,6 +30,8 @@ M. Rows of other archs
 are replayed at the smallest M they serve and bisected between the two ends
 where they request different kernels. Either way that also reaches the FlyDSL
 heuristic kernels the runtime falls back to below a shape's smallest tuned M.
+Decode rows serve only exact M: padded-M lookups fall back to asm, so no
+smaller M is replayed for them.
 
 FP32-scale blockscale rows (``a8w8_blockscale[_bpreshuffle]_tuned_gemm``)
 name a kernel of ``ops/flydsl/gemm_tune/flydsl_gemm_a8w8_blockscale_common.py``:
@@ -321,8 +323,8 @@ def _a4w4_blockscale(job: dict) -> None:
     gemm_a4w4(
         _empty(m, k // 2, dtype=dtypes.fp4x2),
         _empty(n, k // 2, dtype=dtypes.fp4x2),
-        _empty(-(-m // 256) * 256, k // 32, dtype=dtypes.fp8_e8m0),
-        _empty(-(-n // 256) * 256, k // 32, dtype=dtypes.fp8_e8m0),
+        _empty(-(-m // 256) * 256, -(-k // 256) * 8, dtype=dtypes.fp8_e8m0),
+        _empty(-(-n // 256) * 256, -(-k // 256) * 8, dtype=dtypes.fp8_e8m0),
         dtype=dtypes.bf16,
     )
 
@@ -362,7 +364,7 @@ class Table:
     # row, or a row the runtime cannot launch, falls back to a FlyDSL kernel.
     all_rows: bool = False
     # Some tables select by kernelName rather than a libtype column.
-    kernel_prefix: str = ""
+    kernel_prefix: str | tuple[str, ...] = ""
 
 
 TABLES = (
@@ -371,7 +373,7 @@ TABLES = (
         "AITER_CONFIG_GEMM_A4W4",
         ("gfx", "cu_num", "N", "K"),
         _a4w4_blockscale,
-        kernel_prefix="flydsl_mxpsh_",
+        kernel_prefix=("flydsl_mxpsh_", "flydsl_decode_"),
     ),
     Table(
         "a8w8_bpreshuffle_tuned_gemm",
@@ -484,7 +486,8 @@ def parse_csv(csv_path: str) -> list[dict]:
     (:func:`_variants`): its shape and key cells,
     ``m`` its tuned M, ``m_low`` the smallest M it serves (the previous
     tuned M of its shape, plus one) and ``tuned``, every tuned M of its shape
-    with its kernel's (tile_m, cluster_m)."""
+    with its kernel's (tile_m, cluster_m). Decode rows serve only exact M at
+    runtime, so their ``m_low`` equals ``m``, with no range to probe."""
     return _row_jobs(csv_path, probe=False)
 
 
@@ -545,6 +548,14 @@ def _row_jobs(csv_path: str, probe: bool) -> list[dict]:
             job.setdefault(name, _column(row, name))
         if "b" in table.keys:
             job["b"] = _int(job["b"])
+        if kernel_name.startswith("flydsl_decode_"):
+            from aiter.ops.flydsl.decode_gemm_mxfp4 import DECODE_GEMM_MXFP4_ARCHS
+
+            if _replay.job_arch(job) not in DECODE_GEMM_MXFP4_ARCHS:
+                continue
+            # get_GEMM_config sends padded-M FlyDSL lookups to asm; only the
+            # exact tuned M reaches the decode launcher and needs an artifact.
+            job["m_low"] = m
         own = _variants(table, job, flydsl)
         if not probe:
             jobs += [{**job, **variant} for variant in own]
