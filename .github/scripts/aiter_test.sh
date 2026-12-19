@@ -197,7 +197,7 @@ for file in "${sharded_files[@]}"; do
             # width guards; the 144-case accuracy sweep stays a manual run.
             test_cmd=(timeout 60m python3 -m pytest -q -k "not normal_accuracy" "$file")
             ;;
-        op_tests/test_moe_cktile_stage1_splitk.py)
+        op_tests/test_moe_cktile_stage1_splitk.py|op_tests/test_moe_cktile_a8w4_block_m.py)
             # The standalone benchmark omits selector and expected-error tests.
             # Use pytest to run these alongside the numerical regression cases.
             test_cmd=(timeout 60m python3 -m pytest -q "$file")
