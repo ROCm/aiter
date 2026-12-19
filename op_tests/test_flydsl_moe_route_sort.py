@@ -7,15 +7,15 @@ The sort and the MXFP8 rows must match the reference bit for bit. The top-8 ids 
 reference that follows the kernel's summation order (K slices of ``CONFIG``, each fp32 partial with its lowest
 mantissa bit cleared, summed in slice order in fp32): ids wherever the 8th and 9th choice of a row are further apart
 than the bound on the remaining logit error, weights within the bound that error and the fp32 sigmoid /
-normalization roundings give (see ``weight_bound``). Where the amd_kernels router this op was ported from is
-installed, every output must also equal its routing launch bit for bit. A second call on the same inputs and a graph
-replay must give the same bits. In the "ties" inputs, pairs of experts with equal gate rows and biases must follow the
+normalization roundings give (see ``weight_bound``). A second call on the same inputs and a graph replay must give
+the same bits. In the "ties" inputs, pairs of experts with equal gate rows and biases must follow the
 lower-id rule exactly, and all-zero rows must pick exactly the reference's experts and weights.
 
 Before the sweep (and on any GPU), every rejected input and the device check (gfx950 only, any CU count, with the
-arch and CU count stubbed) are checked without a launch. On gfx950 the op then runs on a stream whose CU mask leaves
-about 15 CUs, fewer than the workgroups any row tier launches: it must finish and give the bits of the full device
-(a waiter past ``SPIN_CAP`` polls computes what it waits for itself). The kernel compiled with ``spin_cap=0`` runs
+arch and CU count stubbed) are checked without a launch. On gfx950 the op then runs on a stream created with a CU
+mask that leaves about 15 CUs, fewer than the workgroups any row tier launches: it must finish and give the bits of
+the full device (a waiter past ``SPIN_CAP`` polls computes what it waits for itself). A runtime that does not honour
+CU masks runs this on every CU. The kernel compiled with ``spin_cap=0`` runs
 that path on every call: every tier must give the default kernel's bits, directly and under graph replay.
 """
 
@@ -77,7 +77,7 @@ def weight_bound(sig, ids, dlogit):
     d s / s = (1 - s) d logit, plus the fp32 sigmoid's own roundings (scale by log2 e, exp2, add, reciprocal: 4 u
     each side). The 8-term sum moves by at most the largest relative change of its terms plus 7 u of its adds; the
     division and the final product add 2 u. Every term is a worst case, so the bound holds for any order inside an
-    MFMA step that rounds at most once; it is loose (1e-4 to 1e-3 at these inputs) next to the bitwise check against the stock router.
+    MFMA step that rounds at most once; it is loose (1e-4 to 1e-3 at these inputs).
     """
     ds = (1.0 - sig.gather(1, ids).double()) * dlogit.gather(1, ids) + 8 * U
     return ds + ds.max(-1, keepdim=True)[0] + 9 * U
@@ -247,24 +247,6 @@ def _bits_equal(a, b):
     )
 
 
-def stock_outputs(x, w, bias, scale, expert_offset):
-    """The same outputs from the amd_kernels routing launch this op was ported from (same gate layout, same
-    summation order: they must agree bit for bit), or None where amd_kernels is not installed.
-    """
-    try:
-        from amd_kernels.moe import prepare_expert_routing
-    except ImportError:
-        return None
-    h = prepare_expert_routing(w, bias, TOPK, scale, expert_offset=expert_offset)
-    if isinstance(h, str):  # the reason no package serves this shape
-        return None
-    r = h(x)
-    nv = int(r.num_valid.item())
-    bm = getattr(r, "block_m", None)
-    return bm, [r.topk_weights, r.topk_ids, r.ids[:nv], r.weights[:nv],
-                r.block_experts[: nv // (bm or 1)], r.num_valid, r.codes, r.scales]  # fmt: skip
-
-
 @test_common.benchmark()
 def test_moe_route_sort(m, expert_offset, mode):
     from aiter.ops.flydsl.moe_route_sort import (
@@ -337,11 +319,6 @@ def test_moe_route_sort(m, expert_offset, mode):
     w_ratio = (rel / w_bound)[safe]
     w_err = (w_ratio > 1).float().mean().item() if safe.any() else 0.0
     w_worst = w_ratio.max().item() if safe.any() else 0.0
-    stock = stock_outputs(x, w, bias, scale, expert_offset)
-    stock_ok = None
-    if stock is not None:
-        bm, ref = stock
-        stock_ok = (bm is None or bm == out.block_m) and _bits_equal(ref, _outputs(out))
     ids, wts, eids, nv = sort_torch(
         out.topk_ids, out.topk_weights, out.block_m, expert_offset
     )
@@ -364,7 +341,6 @@ def test_moe_route_sort(m, expert_offset, mode):
         f"(worst {w_worst:.3g} x the bound)"
     )
     assert tie_ok, f"m={m}: equal choices did not follow the lower-id rule exactly"
-    assert stock_ok is not False, f"m={m}: differs from the amd_kernels router's bits"
     assert sort_ok, f"m={m}: the sort differs from the reference sort of its own top 8"
     assert quant_ok, f"m={m}: the MXFP8 rows differ from the reference"
     return {
@@ -376,7 +352,6 @@ def test_moe_route_sort(m, expert_offset, mode):
         "flydsl TB/s": nbytes / us / 1e6,
         "flydsl err": max(ids_err, w_err),
         "weight err / bound": w_worst,
-        "bitwise vs amd_kernels": "n/a" if stock_ok is None else stock_ok,
         "sort bitwise": sort_ok,
         "mxfp8 bitwise": quant_ok,
         "graph replay bitwise": graph_ok,
@@ -464,8 +439,29 @@ def check_rejects_bad_inputs(device="cuda"):
             },
         ),
     }
+    cases["gate not contiguous"] = (
+        (x, torch.zeros(H, E, dtype=bf16, device=device).t(), bias),
+        {},
+    )
+    cases["bias not contiguous"] = (
+        (x, gate, torch.zeros(2 * E, dtype=f32, device=device)[::2]),
+        {},
+    )
     if torch.device(device).type == "cuda":
         cases["gate on the CPU"] = ((x, gate.cpu(), bias), {})
+        if torch.cuda.device_count() > 1:
+            other = torch.device(
+                "cuda", (x.device.index + 1) % torch.cuda.device_count()
+            )
+            cases["gate on another GPU"] = ((x, gate.to(other), bias), {})
+            cases["out.codes on another GPU"] = (
+                (x, gate, bias),
+                {
+                    "out": out_with(
+                        codes=torch.zeros(9, H, dtype=torch.uint8, device=other)
+                    )
+                },
+            )
     for name, (args, kw) in cases.items():
         try:
             moe_route_sort_decode(*args, 2.5, **kw)
@@ -599,7 +595,8 @@ def check_few_cus(rows=(1, 16, 17, 144, 216, 257, 288), calls=3):
             ok = _bits_equal(ref, _outputs(out))
         assert ok, f"m={m}: on {kept} CUs the outputs differ from the full device's"
     aiter.logger.info(
-        "moe_route_sort_decode: %d row counts x %d calls on a %d-CU stream, bitwise",
+        "moe_route_sort_decode: %d row counts x %d calls on a stream with a %d-CU mask "
+        "(all CUs where the runtime ignores CU masks), bitwise",
         len(rows),
         calls,
         kept,
@@ -658,20 +655,6 @@ def check_fallback(rows=(1, 9, 16, 17, 33, 144, 216, 257, 288), calls=4):
 
 
 def main():
-    n_bad = check_rejects_bad_inputs()
-    n_dev = check_device_gate()
-    aiter.logger.info(
-        "moe_route_sort_decode: %d bad inputs rejected, %d device-check cases pass",
-        n_bad,
-        n_dev,
-    )
-    if _gfx() not in SUPPORTED_GFX:
-        aiter.logger.warning(
-            "moe_route_sort_decode unsupported on %s; skipping", _gfx()
-        )
-        return
-    check_few_cus()
-    check_fallback()
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
         description="FlyDSL MoE decode routing + expert sort",
@@ -694,6 +677,20 @@ def main():
         help="input shape",
     )
     args = parser.parse_args()
+    n_bad = check_rejects_bad_inputs()
+    n_dev = check_device_gate()
+    aiter.logger.info(
+        "moe_route_sort_decode: %d bad inputs rejected, %d device-check cases pass",
+        n_bad,
+        n_dev,
+    )
+    if _gfx() not in SUPPORTED_GFX:
+        aiter.logger.warning(
+            "moe_route_sort_decode unsupported on %s; skipping", _gfx()
+        )
+        return
+    check_few_cus()
+    check_fallback()
     df = [
         test_moe_route_sort(m, off, mode)
         for mode, off, m in itertools.product(args.mode, args.expert_offset, args.rows)

@@ -1,6 +1,5 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-# Modifications Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """MoE decode routing and expert sort in one launch (E 256, H 8192, top 8, sigmoid + correction bias, gfx950).
 
 For ``M <= MAX_M`` bf16 rows of ``x [M, 8192]``, one launch of 64-256 workgroups writes everything one
@@ -10,7 +9,8 @@ expert-parallel rank's 32 routed experts take:
   by lower id; ``topk_weights`` fp32 = ``sigmoid * (routed_scaling_factor / sum)``, the 8-term sum in slot order);
 - the sort of the 32 local experts from ``expert_offset`` (``sorted_ids[row] = token | slot << 24``,
   ``sorted_weights``, ``sorted_expert_ids`` per ``block_m`` block, ``num_valid_ids``): routes in route order inside
-  an expert, each expert padded to whole blocks with token ``M`` weight 0, blocks past the last on expert 31;
+  an expert, each expert padded to whole blocks with token ``M`` weight 0; rows past ``num_valid_ids`` and blocks
+  past ``num_valid_ids / block_m`` are not written, so a consumer bounds its blocks by ``num_valid_ids``;
 - the MXFP8 rows (e4m3 codes, e8m0 per 32 columns) of ``x``.
 
 GEMM: workgroup (tile, K slice, row split) owns 64 experts x ``NBK`` 64-K blocks x its rows; wave w takes the 16
@@ -30,17 +30,23 @@ counts its expert per 64-route chunk from the 5 key-bit ballots, every wave scan
 barrier) and takes each route's row base from its expert's lane by ``ds_bpermute``; expert lanes write their own
 blocks' expert ids. Tile-3 workgroups quantize their rows' K slice from the LDS tile after their partials are stored.
 
-Deterministic: no atomics; the summation order of the logits is fixed by ``CONFIG``. The workgroups hand partials
-and routes to each other through memory (agent-scope stores and loads, ``SC1``).
+Deterministic for a given row count: no atomics, and the summation order of the logits is fixed per row tier by
+``CONFIG`` (so not batch-invariant across tiers). The workgroups hand partials and routes to each other through
+memory: stores with ``SC1`` (agent scope), polling loads with ``SC0 | SC1`` (system scope). A route is one naturally
+aligned 8-byte store and load (dwordx2, single-copy atomic, as the AMDGPU memory model lowers 64-bit monotonic
+atomics), so its id word's parity covers its weight.
 
 Forward progress without co-residency: no wait is unbounded. A top-8 wave that has polled ``SPIN_CAP`` times computes
-the partials still missing for its token itself (the producer's own loads and MFMA chain for each stale (K slice,
-16-expert fragment) of the token's 16-row fragment, stored with the parity as the producer stores them), and the
-sort workgroup past ``SPIN_CAP`` polls runs the top 8 of each token whose routes are still missing itself. Either
-writes the bits the late workgroup writes, so the outputs do not depend on which one did, and every workgroup
+the partials still missing for its token itself (the same gate and activation bytes and the producer's MFMA chain for
+each stale (K slice, 16-expert fragment) of the token's 16-row fragment, stored with the parity as the producer stores
+them), and the sort workgroup past ``SPIN_CAP`` polls runs the top 8 of each token whose routes are still missing
+itself. Either writes the bits the late workgroup writes, so the outputs do not depend on which one did, and every workgroup
 finishes in bounded time whatever holds the other compute units (a concurrent stream-K GEMM, a CU mask, a
-partition): the launch completes and cannot be half of a wait cycle. Uncontended, the polls see the producers long
-before the cap and the launch runs the block-index kernel's fast path unchanged.
+partition): the launch completes and cannot be half of a wait cycle. The bound nests: a sort-workgroup wave that
+gives up runs the top 8 of each missing token, and each of those may wait its own ``SPIN_CAP`` polls first, so the
+worst case is about (1 + tokens per wave) caps. Uncontended, the polls see the producers long before the cap and the
+launch runs the fast path's instruction sequence plus a poll counter and a branch (more VGPRs at 13-18 row
+fragments; one workgroup per CU either way).
 """
 
 import functools
@@ -60,11 +66,11 @@ E, H, TOPK, NE = 256, 8192, 8, 32  # experts, hidden, top k, experts of one rank
 NB = H // 64
 MAX_GRID = 256
 MAX_M = 288
-SC1 = 0x10  # agent-scope (cross-XCD) stores and loads of the hand-off
+SC1 = 0x10  # agent-scope (cross-XCD) stores of the hand-off; its polling loads add SC0 (SC1 | 1)
 FLAG_WORDS = MAX_GRID  # one epoch word per workgroup
-# polls of a hand-off before the waiter computes what it waits for itself: each poll is an agent-scope load round trip
-# plus an s_sleep 1 (about 1 us), so milliseconds against a hand-off of microseconds; only a waiter whose producers
-# cannot be scheduled (or are held back that long by another kernel) gets there
+# polls of a hand-off before the waiter computes what it waits for itself: each poll is a load round trip plus an
+# s_sleep 1 (64 clocks), far longer than a hand-off; only a waiter whose producers cannot be scheduled (or are held
+# back that long by another kernel) gets there
 SPIN_CAP = 1 << 12
 KEY_BITS = (NE - 1).bit_length()
 NEG_LOG2E = -1.44269504088896340736

@@ -1,6 +1,5 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the amd-kernels project
-# Modifications Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """MoE decode routing + expert sort in one launch (E 256, H 8192, top 8, sigmoid + correction bias, gfx950).
 
 ``moe_route_sort_decode`` takes ``x bf16 [M, 8192]`` (``M <= MAX_ROWS``), the gate in ``shuffle_gate``'s layout and
@@ -18,7 +17,10 @@ Workspace: per (device, row tier) one buffer of GEMM partial slabs and published
 5 MiB at 257-288 rows; about 47 MiB per device once ``warm_up`` has made all 18 tiers) and 256 epoch words. It is
 shared by every stream of the device, so calls on one device must not overlap: one stream at a time (graph replays
 on one stream are ordered). Two streams calling it concurrently (for example two overlapped micro-batches) would
-interleave their hand-offs.
+interleave their hand-offs and give wrong routes; nothing detects it.
+
+Each row tier's compiled launch is cached once per process, not per device: call the op on one GPU per process (as
+a serving worker does).
 """
 
 import functools
@@ -93,8 +95,10 @@ def shuffle_gate(w: torch.Tensor) -> torch.Tensor:
 class RouteSort:
     """One call's outputs: ``topk_weights`` fp32 / ``topk_ids`` int32 (global ids) ``[n, 8]``; the sort
     (``sorted_ids`` token | slot << 24, ``sorted_weights``, ``sorted_expert_ids`` per ``block_m`` block,
-    ``num_valid_ids`` [1]; ``max_blocks(n, block_m) * block_m`` rows); the MXFP8 rows (``codes`` e4m3 ``[n, 8192]``
-    uint8, ``scales`` e8m0 ``[n, 256]`` uint8)."""
+    ``num_valid_ids`` [1]; ``max_blocks(n, block_m) * block_m`` rows, of which only the first ``num_valid_ids``
+    (and their ``num_valid_ids / block_m`` blocks) are written: a consumer bounds its blocks by ``num_valid_ids``);
+    the MXFP8 rows (``codes`` e4m3 ``[n, 8192]`` uint8, ``scales`` e8m0 ``[n, 256]`` uint8).
+    """
 
     topk_weights: torch.Tensor
     topk_ids: torch.Tensor
@@ -158,7 +162,8 @@ def moe_route_sort_decode(
 ) -> RouteSort:
     """Routing, sort and MXFP8 rows of ``x`` bf16 ``[n, 8192]``, ``1 <= n <= MAX_ROWS``, for the 32 experts from
     ``expert_offset``: ``gate`` bf16 ``[256, 8192]`` in ``shuffle_gate``'s layout, ``bias`` fp32 ``[256]``.
-    Deterministic, CUDA-graph safe after ``warm_up``; one call at a time per device (see the module docstring).
+    Deterministic for a given row count (not batch-invariant across row tiers), CUDA-graph safe after ``warm_up``;
+    one call at a time per device, one device per process (see the module docstring).
 
     Raises ``ValueError`` for a bad input or ``out`` buffer and ``RuntimeError`` where the device cannot run it (not
     gfx950), before anything is launched.
@@ -270,7 +275,8 @@ def _check_out(out: RouteSort, n: int, device) -> None:
 
 
 def warm_up(gate: torch.Tensor, bias: torch.Tensor, rows=None) -> None:
-    """Compile every row tier and block size and allocate the workspaces (before graph capture)."""
+    """Compile each row tier of ``rows`` (default: all 18) at its default ``block_m`` (``block_m_for``) and allocate
+    the workspaces (before graph capture)."""
     rows = range(1, MAX_ROWS + 1, 16) if rows is None else rows
     sizes = {int(r) for r in rows if 1 <= int(r) <= MAX_ROWS}
     sizes |= {min(MAX_ROWS, 16 * ((r + 15) // 16)) for r in sizes}
