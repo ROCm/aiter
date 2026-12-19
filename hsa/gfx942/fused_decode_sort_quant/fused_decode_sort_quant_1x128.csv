@@ -1,0 +1,2 @@
+knl_name,co_name,model_dim,max_m,max_topk,max_experts,block_x
+fused_decode_sort_quant_1x128,fused_decode_sort_quant_1x128.co,4096,16,8,1024,1024
