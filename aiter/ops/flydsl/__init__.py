@@ -73,6 +73,8 @@ _LAZY_IMPORTS = {
     ),
     "flydsl_flash_attn_func": (".fmha_kernels", "flydsl_flash_attn_func"),
     "flydsl_fp8_quant": (".fp8_quant", "flydsl_fp8_quant"),
+    "flydsl_fp8kv_prefill": (".fp8kv_prefill", "flydsl_fp8kv_prefill"),
+    "flydsl_fp8kv_prefill_warm_up": (".fp8kv_prefill", "flydsl_fp8kv_prefill_warm_up"),
     "flydsl_fp8_mqa_logits": (
         ".fp8_mqa_logits_kernels",
         "flydsl_fp8_mqa_logits",
@@ -342,6 +344,8 @@ __all__ = [
     "flydsl_fp8_paged_mqa_logits_gfx950",
     "flydsl_fp8_paged_mqa_logits_gfx1250",
     "flydsl_fp8_quant",
+    "flydsl_fp8kv_prefill",
+    "flydsl_fp8kv_prefill_warm_up",
     "flydsl_gemm_a16wfp4",
     "flydsl_hgemm",
     "flydsl_hstu_attention",
