@@ -12,7 +12,15 @@ from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 _q_rope_mxfp4_quant_repr = make_kernel_repr(
     "_q_rope_mxfp4_quant_kernel",
-    ["HEAD_SIZE", "ROPE_DIM", "BLOCK_H", "HAS_WEIGHTS", "PROJECT"],
+    [
+        "HEAD_SIZE",
+        "ROPE_DIM",
+        "BLOCK_H",
+        "HAS_WEIGHTS",
+        "PROJECT",
+        "BLOCK_K",
+        "PROJECT_ACCUMULATE_LANES",
+    ],
 )
 
 
@@ -47,6 +55,7 @@ def _q_rope_mxfp4_quant_kernel(
     PROJECT: tl.constexpr,
     PROJ_IN: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    PROJECT_ACCUMULATE_LANES: tl.constexpr = False,
 ):
     """One program per (token, BLOCK_H heads)."""
     NUM_PAIRS: tl.constexpr = HEAD_SIZE // 2
@@ -105,7 +114,10 @@ def _q_rope_mxfp4_quant_kernel(
         # Head weights projected here (hidden @ wproj.T) so the per-layer
         # weights_proj GEMM is not its own launch. Summed in fp32, then rounded
         # through bf16 like a standalone bf16 GEMM's accumulation.
-        acc = tl.zeros((BLOCK_H,), tl.float32)
+        if PROJECT_ACCUMULATE_LANES:
+            acc = tl.zeros((BLOCK_H, BLOCK_K), tl.float32)
+        else:
+            acc = tl.zeros((BLOCK_H,), tl.float32)
         for k0 in range(0, PROJ_IN, BLOCK_K):
             ks = k0 + tl.arange(0, BLOCK_K)
             hvec = tl.load(hidden_ptr + tok * hidden_stride + ks).to(tl.float32)
@@ -114,7 +126,13 @@ def _q_rope_mxfp4_quant_kernel(
                 mask=head_mask[:, None],
                 other=0.0,
             ).to(tl.float32)
-            acc += tl.sum(wmat * hvec[None, :], axis=1)
+            products = wmat * hvec[None, :]
+            if PROJECT_ACCUMULATE_LANES:
+                acc += products
+            else:
+                acc += tl.sum(products, axis=1)
+        if PROJECT_ACCUMULATE_LANES:
+            acc = tl.sum(acc, axis=1)
         w = acc.to(tl.bfloat16).to(tl.float32)
         tl.store(
             weights_out_ptr + tok * weights_out_stride + heads,
