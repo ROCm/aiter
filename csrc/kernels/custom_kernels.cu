@@ -2475,4 +2475,178 @@ void MMGPUKernel(float* in_a,
     if(hipSuccess != err)
         throw std::runtime_error("CUDA kernel failed : " + std::to_string(err));
 }
+
+// gemm_a8w8_blockscale for skinny M on gfx942 (FP8, FP32 128x128 block scales, BF16 out),
+// with the same output bits as the CK blockscale instances the default dispatch picks.
+namespace aiter_bs_skinny {
+
+typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
+typedef float f32x4 __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ uint16_t to_bf16(float f)
+{
+    uint32_t u = __float_as_uint(f);
+    if((u & 0x7fffffffu) > 0x7f800000u)
+        return (uint16_t)((u >> 16) | 0x40);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+template <int N, int K, int BN, int P, int D>
+__global__ void __launch_bounds__(P * 64) kp(const uint8_t* __restrict__ xq, const float* __restrict__ xs, int xs_row, int xs_col,
+                                              const uint8_t* __restrict__ wq, const float* __restrict__ ws, uint16_t* __restrict__ y, int M)
+{
+#if defined(__HIP__MI300__)
+    constexpr int KB = K / 128, KBP = KB / P, T = BN / 16, DD = D < KBP ? D : KBP;
+    static_assert(K % 128 == 0 && KB % P == 0 && 128 % BN == 0 && BN % 16 == 0 && N % BN == 0, "shape");
+    __shared__ __attribute__((aligned(16))) float pbuf[KB][T][4][64];
+    __shared__ float sas[16][KB + 1];
+    __shared__ __attribute__((aligned(16))) uint8_t bnc[P][16 * 144];
+
+    const int l = threadIdx.x & 63, w = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6);
+    const int a = (M + 15) / 16, NT = (N / BN) * a, NT8 = (NT + 7) / 8;
+    const int tile = (int)(blockIdx.x % 8) * NT8 + (int)(blockIdx.x / 8);
+    if(tile >= NT)
+        return;
+    const int n0 = (tile / a) * BN, m0 = (tile % a) * 16;
+    const int rr = l & 15, g = l >> 4, crow = l >> 3, cch = l & 7;
+    const int kb0 = w * KBP;
+
+    constexpr int NSV = (16 * KB + P * 64 - 1) / (P * 64);
+    float sv[NSV];
+#pragma unroll
+    for(int j = 0; j < NSV; ++j)
+    {
+        int v = j * P * 64 + (int)threadIdx.x;
+        v = v < 16 * KB ? v : 16 * KB - 1;
+        const int r = m0 + v / KB;
+        sv[j] = xs[(int64_t)(r < M ? r : M - 1) * xs_row + (int64_t)(v % KB) * xs_col];
+    }
+    float bsv[KB];
+#pragma unroll
+    for(int kb = 0; kb < KB; ++kb)
+        bsv[kb] = ws[(n0 / 128) * KB + kb];
+
+    const uint8_t* pa[2];
+    const uint8_t* pb[T][2];
+#pragma unroll
+    for(int h = 0; h < 2; ++h)
+    {
+        const int r = m0 + crow + 8 * h;
+        pa[h] = xq + (int64_t)(r < M ? r : M - 1) * K + cch * 16;
+    }
+#pragma unroll
+    for(int jn = 0; jn < T; ++jn)
+#pragma unroll
+        for(int h = 0; h < 2; ++h)
+            pb[jn][h] = wq + (int64_t)(n0 + jn * 16 + crow + 8 * h) * K + cch * 16;
+
+    u32x4 ra[DD][2], rb[DD][T][2];
+    auto ld = [&](int d, int kb) {
+#pragma unroll
+        for(int jn = 0; jn < T; ++jn)
+#pragma unroll
+            for(int h = 0; h < 2; ++h)
+                rb[d][jn][h] = *(const u32x4*)(pb[jn][h] + kb * 128);
+#pragma unroll
+        for(int h = 0; h < 2; ++h)
+            ra[d][h] = *(const u32x4*)(pa[h] + kb * 128);
+    };
+#pragma unroll
+    for(int d = 0; d < DD; ++d)
+        ld(d, kb0 + d);
+
+#pragma unroll
+    for(int st = 0; st < KBP; ++st)
+    {
+        const int d = st % DD, kb = kb0 + st;
+        {
+            uint8_t* sl = &bnc[w][0];
+            auto bounce = [&](u32x4* v) {
+#pragma unroll
+                for(int h = 0; h < 2; ++h)
+                    *(u32x4*)(sl + (crow + 8 * h) * 144 + cch * 16) = v[h];
+#pragma unroll
+                for(int h = 0; h < 2; ++h)
+                    v[h] = *(const u32x4*)(sl + rr * 144 + (g + 4 * h) * 16);
+            };
+            bounce(ra[d]);
+#pragma unroll
+            for(int jn = 0; jn < T; ++jn)
+                bounce(rb[d][jn]);
+        }
+        f32x4 p[T];
+#pragma unroll
+        for(int j = 0; j < T; ++j)
+            p[j] = f32x4{0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for(int h = 0; h < 2; ++h)
+#pragma unroll
+            for(int half = 0; half < 2; ++half)
+            {
+                const long av = half ? (long)(((uint64_t)ra[d][h][3] << 32) | ra[d][h][2])
+                                     : (long)(((uint64_t)ra[d][h][1] << 32) | ra[d][h][0]);
+#pragma unroll
+                for(int jn = 0; jn < T; ++jn)
+                {
+                    const long bv = half ? (long)(((uint64_t)rb[d][jn][h][3] << 32) | rb[d][jn][h][2])
+                                         : (long)(((uint64_t)rb[d][jn][h][1] << 32) | rb[d][jn][h][0]);
+                    p[jn] = __builtin_amdgcn_mfma_f32_16x16x32_fp8_fp8(av, bv, p[jn], 0, 0, 0);
+                }
+            }
+#pragma unroll
+        for(int t = 0; t < T; ++t)
+#pragma unroll
+            for(int i = 0; i < 4; ++i)
+                pbuf[kb][t][i][l] = p[t][i];
+        if(st + DD < KBP)
+            ld(d, kb + DD);
+    }
+#pragma unroll
+    for(int j = 0; j < NSV; ++j)
+    {
+        int v = j * P * 64 + (int)threadIdx.x;
+        v = v < 16 * KB ? v : 16 * KB - 1;
+        sas[v / KB][v % KB] = sv[j];
+    }
+    __syncthreads();
+    for(int e = threadIdx.x; e < T * 256; e += P * 64)
+    {
+        const int t = e / 256, i = (e / 64) & 3, ll = e & 63;
+        const int rl = (ll >> 4) * 4 + i;
+        float c = 0.f;
+#pragma unroll
+        for(int kb = 0; kb < KB; ++kb)
+            c = fmaf(pbuf[kb][t][i][ll], __fmul_rn(sas[rl][kb], bsv[kb]), c);
+        const int r = m0 + rl;
+        if(r < M)
+            y[(int64_t)r * N + n0 + t * 16 + (ll & 15)] = to_bf16(c);
+    }
+#endif
+}
+
+template <int N, int K, int BN, int P, int D>
+void launch(const void* xq, const float* xs, int64_t xs_row, int64_t xs_col, const void* wq, const float* ws, void* y, int M, hipStream_t stream)
+{
+    const int NT = (N / BN) * ((M + 15) / 16);
+    kp<N, K, BN, P, D><<<dim3(8 * ((NT + 7) / 8)), dim3(P * 64), 0, stream>>>(
+        (const uint8_t*)xq, xs, (int)xs_row, (int)xs_col, (const uint8_t*)wq, ws, (uint16_t*)y, M);
+}
+
+}
+
+bool gemm_a8w8_blockscale_skinny_(const void* xq, const float* xs, int64_t xs_row, int64_t xs_col, const void* wq,
+                                         const float* ws, void* y, int M, int N, int K, hipStream_t stream)
+{
+    using namespace aiter_bs_skinny;
+    if(N == 7168 && K == 2048 && M >= 1 && M <= 16)
+        launch<7168, 2048, 32, 8, 2>(xq, xs, xs_row, xs_col, wq, ws, y, M, stream);
+    else if(N == 3072 && K == 1536 && M >= 1 && M <= 16)
+        launch<3072, 1536, 16, 12, 1>(xq, xs, xs_row, xs_col, wq, ws, y, M, stream);
+    else if(N == 3072 && K == 1536 && M >= 17 && M <= 32)
+        launch<3072, 1536, 32, 4, 3>(xq, xs, xs_row, xs_col, wq, ws, y, M, stream);
+    else
+        return false;
+    return true;
+}
 } // namespace aiter
