@@ -326,15 +326,17 @@ def _runtime_power_selection() -> bool:
 
 
 def model_config_files(tuned_file_name: str) -> list[str]:
-    """Per-model tuned CSVs merged with the default one when no env var is set."""
+    """Per-model tuned CSVs merged with the default one when no env var is set, in
+    name order: readers keep the first of a repeated key, and the merged columns
+    follow the files' order, so the filesystem's order must not decide them."""
     from pathlib import Path
 
     model_config_dir = Path(f"{AITER_ROOT_DIR}/aiter/configs/model_configs/")
-    return [
+    return sorted(
         str(p)
         for p in model_config_dir.glob(f"*{tuned_file_name}*.csv")
         if (p.is_file() and "untuned" not in p.name)
-    ]
+    )
 
 
 class AITER_CONFIG:
