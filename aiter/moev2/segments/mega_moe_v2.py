@@ -188,12 +188,13 @@ def _device_index(ctx) -> int:
 
 
 @contextmanager
-def _counting_shmem(device, created: list):
-    """MORI shmem for a dry run: every symmetric tensor a FakeTensor on `device`,
-    appended to `created`; peer addresses are the local ones, barriers do nothing."""
+def _counting_shmem(device, created: list, world_size: int):
+    """MORI shmem for a dry run, as PE 0 of `world_size`: every symmetric tensor a
+    FakeTensor on `device`, appended to `created`; peer addresses are the local
+    ones, barriers do nothing. The dispatch/combine op's heap (`MoriSymmetricHeap`)
+    and its module-level `mori_shmem_create_tensor` both look these up on
+    `mori.shmem` at call time, so patching the module covers them."""
     import mori.shmem as ms
-
-    from aiter.ops.flydsl.kernels import flydsl_dispatch_combine_intranode_op as op
 
     def create_tensor(shape, dtype):
         tensor = torch.empty(shape, dtype=dtype, device=device)
@@ -203,7 +204,9 @@ def _counting_shmem(device, created: list):
     with (
         mock.patch.object(ms, "shmem_barrier_all", lambda: None),
         mock.patch.object(ms, "shmem_ptr_p2p", lambda ptr, _rank, _pe: ptr),
-        mock.patch.object(op, "mori_shmem_create_tensor", create_tensor),
+        mock.patch.object(ms, "shmem_mype", lambda: 0),
+        mock.patch.object(ms, "shmem_npes", lambda: world_size),
+        mock.patch.object(ms, "mori_shmem_create_tensor", create_tensor),
     ):
         yield
 
@@ -250,7 +253,7 @@ def instance_need(spec: MegaV2Spec, weights, device) -> MemoryNeed:
     fake_device = torch.device("cuda", 0)
     created = []
     with dry_run(arch, num_cu, name=properties.name), _counting_shmem(
-        fake_device, created
+        fake_device, created, spec.world_size
     ):
         fake_weights = [
             torch.empty_strided(t.shape, t.stride(), dtype=t.dtype, device=fake_device)

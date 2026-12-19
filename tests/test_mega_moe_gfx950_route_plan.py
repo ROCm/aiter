@@ -1729,7 +1729,9 @@ def test_routed_instance_routes(layout, quant, mtpr):
         "w1_gate_up": "interleaved",
     }
     device = torch.device("cuda", 0)
-    with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(device):
+    with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(
+        device, world
+    ):
         from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
 
         moe = MegaMoEV2(
@@ -2364,14 +2366,17 @@ def _build_muse(device, world=8, mtpr=2048, **overrides):
 
 @pytest.fixture
 def dry():
-    """The AOT dry-run context (FakeTensors on a logical cuda:0) and its device."""
+    """The AOT dry-run context (FakeTensors on a logical cuda:0; mori's shmem as
+    PE 0 of 8, the world of `_build_muse`) and its device."""
     import torch
 
     from aiter.aot.flydsl import mega_moe as aot
     from aiter.aot.flydsl.dry_run import dry_run
 
     device = torch.device("cuda", 0)
-    with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(device):
+    with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME), aot._fake_shmem(
+        device, 8
+    ):
         yield device
 
 
@@ -2459,10 +2464,13 @@ def test_norm_instance_refuses_a_v41_flash_layout_at_construction(dry, shape, mt
         and all(job[key] == value for key, value in shape.items())
     )
     kwargs = aot._moe_kwargs(job)
-    with pytest.raises(ValueError, match="post_gemm2_rmsnorm: the large-input config"):
-        MegaMoEV2(**dict(kwargs, post_gemm2_rmsnorm=True), **aot._weights(job, dry))
-    # The same instance without the norm builds.
-    MegaMoEV2(**kwargs, **aot._weights(job, dry))
+    with aot._fake_shmem(dry, job["world_size"]):  # this layout's world, not 8
+        with pytest.raises(
+            ValueError, match="post_gemm2_rmsnorm: the large-input config"
+        ):
+            MegaMoEV2(**dict(kwargs, post_gemm2_rmsnorm=True), **aot._weights(job, dry))
+        # The same instance without the norm builds.
+        MegaMoEV2(**kwargs, **aot._weights(job, dry))
 
 
 def test_bind_weights_refuses_w1_tags_against_the_layout(dry):
@@ -2476,6 +2484,72 @@ def test_bind_weights_refuses_w1_tags_against_the_layout(dry):
         moe.bind_weights(**interleaved)
     # The matching order still binds.
     moe.bind_weights(**aot._weights(job, dry))
+
+
+def _replay_of_an_instance(job, monkeypatch):
+    """The call replay of the MegaMoEV2 constructor call of `job`, in this process
+    as a replay worker runs it (``call_replay._replay_point``): its result."""
+    import inspect
+
+    import torch
+
+    from aiter.aot.flydsl import call_replay, call_warm_up
+    from aiter.aot.flydsl import mega_moe as aot
+    from aiter.aot.flydsl.call_signature import bind, capture
+    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    entry = call_warm_up.ENTRIES["mega_moe_v2"]
+    parameters = list(inspect.signature(MegaMoEV2.__init__).parameters.values())
+    device = torch.device("cuda", 0)
+    info = (("arch", aot.ARCH), ("cu_num", aot.NUM_CU), ("name", aot.DEVICE_NAME))
+    with dry_run(aot.ARCH, aot.NUM_CU, name=aot.DEVICE_NAME):
+        bound = bind(
+            inspect.Signature(parameters[1:]),  # without self
+            (),
+            {**aot._moe_kwargs(job), **aot._weights(job, device)},
+        )
+        signature = capture(entry.name, entry, bound, info, 8192)
+    for name, value in (
+        ("_SIG", signature),
+        ("_ARCH", aot.ARCH),
+        ("_CU", aot.NUM_CU),
+        ("_ENTRY", entry),
+    ):
+        monkeypatch.setattr(call_replay, name, value)
+    return call_replay._replay_point(None)
+
+
+@pytest.mark.parametrize("world", [8, 4])
+def test_a_call_replay_of_a_norm_instance_builds_it_at_its_own_world(
+    world, monkeypatch
+):
+    """The replay's MegaMoE context fakes mori's shmem as PE 0 of the replayed
+    instance's world size, which the instance's heap checks: one context serves
+    EP8 and EP4 instances."""
+    result = _replay_of_an_instance(_muse_norm_job(world), monkeypatch)
+    assert "error" not in result, result.get("error")
+    assert result["entries"], "the replay requested no AOT entry"
+
+
+@pytest.mark.parametrize("world", [2, 4, 8])
+def test_mega_moe_context_is_the_replayed_signature_s_world(world, monkeypatch):
+    from aiter.aot.flydsl import call_replay
+    from aiter.aot.flydsl.call_signature import CallSignature, spec_of
+
+    signature = CallSignature(
+        "mega_moe_v2",
+        "unused",
+        (("rank", 0), ("world_size", spec_of(world))),
+        None,
+        (),
+        8192,
+    )
+    monkeypatch.setattr(call_replay, "_SIG", signature)
+    import mori.shmem as ms
+
+    with call_replay.mega_moe_context():
+        assert (ms.shmem_mype(), ms.shmem_npes()) == (0, world)
 
 
 def _norm_stub(mtpr=2048, topk=8, model_dim=64):

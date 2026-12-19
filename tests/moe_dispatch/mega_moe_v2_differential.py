@@ -651,12 +651,14 @@ def _new_engine(session, instance, capacity=1024, **template_args):
 def _allocations():
     """`{"device", "symmetric", "tensors"}` allocated inside the block: torch's
     requested bytes, and the bytes and count of MORI symmetric tensors."""
+    import mori.shmem as ms
     import torch
 
-    from aiter.ops.flydsl.kernels import flydsl_dispatch_combine_intranode_op as op
-
+    # The dispatch/combine op's heap and its module-level `mori_shmem_create_tensor`
+    # (MegaMoE's shared buffers) both look the allocator up on `mori.shmem` when
+    # they allocate, so this counts both.
     created = []
-    create = op.mori_shmem_create_tensor
+    create = ms.mori_shmem_create_tensor
 
     def counted(shape, dtype):
         tensor = create(shape, dtype)
@@ -666,11 +668,11 @@ def _allocations():
     result = {}
     torch.cuda.synchronize()
     before = torch.cuda.memory_stats()["requested_bytes.all.current"]
-    op.mori_shmem_create_tensor = counted
+    ms.mori_shmem_create_tensor = counted
     try:
         yield result
     finally:
-        op.mori_shmem_create_tensor = create
+        ms.mori_shmem_create_tensor = create
         torch.cuda.synchronize()
         after = torch.cuda.memory_stats()["requested_bytes.all.current"]
         result.update(
