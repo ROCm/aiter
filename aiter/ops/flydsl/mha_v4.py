@@ -25,6 +25,7 @@ def _get_kernel(
     buffer_v,
     sol,
     has_lengths,
+    ordered,
 ):
     # Keep compiled handles local to the device that compiled them.
     return build_mha_v4(
@@ -38,7 +39,8 @@ def _get_kernel(
         write_lse,
         buffer_v,
         sol,
-        has_lengths
+        has_lengths,
+        ordered,
     )
 
 
@@ -76,6 +78,7 @@ def _launch_mha_v4_bf16(
     lut=None,
     q_tile=0,
     kv_tile=64,
+    order=None,
     pooled=None
 ):
     """Dense or block-sparse gfx1201 MHA v4 with rounded BF16 probabilities and optional LSE."""
@@ -113,7 +116,10 @@ def _launch_mha_v4_bf16(
         tile = (64, 64, 16, 2)
     else:
         tile = _tile(batch * hq, m, n, q_tile, kv_tile)
-    if max(m, n, batch * hq * ((m + tile[0] - 1) // tile[0])) >= 2**31:
+    groups = (m + tile[0] - 1) // tile[0]
+    if order is not None:
+        groups = ((m + q_tile - 1) // q_tile) * (q_tile // tile[0])
+    if max(m, n, batch * hq * groups) >= 2**31:
         raise ValueError("MHA v4 dimensions exceed the gfx1201 launch limits")
     with torch.cuda.device(q.device):
         # Fully contiguous slices can still have a misaligned storage offset.
@@ -134,6 +140,7 @@ def _launch_mha_v4_bf16(
             buffer_v,
             pooled is not None,
             seqlens_k is not None,
+            order is not None,
         )
         # A zero-capacity LUT has no columns and never dereferences indices.
         dummy = dst
@@ -152,6 +159,7 @@ def _launch_mha_v4_bf16(
             ptr_arg(lse if lse is not None else dummy),
             ptr_arg(indices if indices.numel() else dummy),
             ptr_arg(seqlens_k if seqlens_k is not None else dummy),
+            ptr_arg(order if order is not None else dummy),
             ptr_arg(starts),
             ptr_arg(counts),
             ptr_arg(mean_k),

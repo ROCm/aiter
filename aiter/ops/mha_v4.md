@@ -78,7 +78,14 @@ out, lse = mha_v4_sol(
 For a fixed selection, supply `block_attn_mask` to `sol_prepare` and pass
 its LUT, means and bitmap together to `mha_v4_packed`. Use the same tile
 sizes for both calls. GFX1201 supports the basic BF16 correction with
-one KV range, raster dispatch, and no variance or tilt terms.
+one KV range and no variance or tilt terms.
+
+GFX1201 uses raster dispatch by default. Set `sorted_dispatch=True` for
+Sol-Attn to start rows with at least 90% of KV blocks selected first.
+The other rows stay grouped by head, longest first. For sparse and
+Sol-Attn calls, `AITER_MHA_V4_WORK_ORDER` can select `lpt`, `head`,
+`head-promoted` or `raster`. An explicit `sorted_dispatch=False` keeps
+raster dispatch. The order changes no attention values.
 
 ```python
 # Ordinary block-sparse example with 512 queries and 256 keys, shared across heads.

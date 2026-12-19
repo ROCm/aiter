@@ -43,6 +43,7 @@ def build_mha_v4(
     buffer_v,
     sol,
     has_lengths,
+    ordered,
 ):
     """Specialize the WMMA loop for the compute tile and logical LUT geometry."""
     BLOCK_M, BLOCK_N = block_m, block_n
@@ -54,6 +55,7 @@ def build_mha_v4(
     KV_TILE = kv_tile
     PARTS = KV_TILE // BLOCK_N
     RETURN_LSE = write_lse
+    ORDERED = ordered
     HAS_LENGTHS = has_lengths
     TAIL_MASK = tail or HAS_LENGTHS
     MASK_LAST_ONLY = TAIL_MASK and BLOCK_M != 128
@@ -95,6 +97,7 @@ def build_mha_v4(
         LSE: fx.Pointer,
         Indices: fx.Pointer,
         Lengths: fx.Pointer,
+        Order: fx.Pointer,
         Starts: fx.Pointer,
         Counts: fx.Pointer,
         MeanK: fx.Pointer,
@@ -111,21 +114,6 @@ def build_mha_v4(
         wave = tid // 32
         lane16 = tid % 16
         klane = (tid % 32) // 16
-        rows = (m64 + BLOCK_M - 1) // BLOCK_M
-        batch = (bid // NUM_HEADS) // rows
-        # Adjacent query tiles reuse K/V lines from the same head. This
-        # also helps wide sparse attention with shared prefix blocks.
-        if const_expr(SHARE_KV or (not SPARSE and BLOCK_M == 128 and BLOCK_N == 64)):
-            head = (bid // rows) % NUM_HEADS
-            tile = bid % rows
-        else:
-            head = bid % NUM_HEADS
-            tile = (bid // NUM_HEADS) % rows
-        q_row = tile * BLOCK_M + wave * 16 + lane16
-        q_in_bounds = q_row < m64
-        q_offset = ((batch * m64 + q_row) * NUM_HEADS + head) * 128
-        kv_base = (batch * padded * kv_heads + head // GROUP) * 128
-        lds_kv = fx.SharedAllocator().allocate(SharedStorage).peek().kv.ptr
 
         def global_ptr(tensor, dtype):
             ty = fx.PointerType.get(dtype.ir_type, address_space=fx.AddressSpace.Global)
@@ -139,6 +127,32 @@ def build_mha_v4(
         def lut_read(tensor, offset):
             slot = global_view(global_ptr(tensor, fx.Int32), offset, 1)
             return fx.Int64(fx.Int32(slot.load()[0]))
+
+        rows = (m64 + BLOCK_M - 1) // BLOCK_M
+        batch = (bid // NUM_HEADS) // rows
+        # Adjacent query tiles reuse K/V lines from the same head. This
+        # also helps wide sparse attention with shared prefix blocks.
+        if const_expr(ORDERED):
+            parts_m = Q_TILE // BLOCK_M
+            slot = bid // parts_m
+            work = fx.Uint64(
+                global_view(global_ptr(Order, fx.Int64), slot, 1).load()[0]
+            )
+            lut_height = (m64 + Q_TILE - 1) // Q_TILE
+            batch = (work // lut_height) // NUM_HEADS
+            head = (work // lut_height) % NUM_HEADS
+            tile = (work % lut_height) * parts_m + bid % parts_m
+        elif const_expr(SHARE_KV or (not SPARSE and BLOCK_M == 128 and BLOCK_N == 64)):
+            head = (bid // rows) % NUM_HEADS
+            tile = bid % rows
+        else:
+            head = bid % NUM_HEADS
+            tile = (bid // NUM_HEADS) % rows
+        q_row = tile * BLOCK_M + wave * 16 + lane16
+        q_in_bounds = q_row < m64
+        q_offset = ((batch * m64 + q_row) * NUM_HEADS + head) * 128
+        kv_base = (batch * padded * kv_heads + head // GROUP) * 128
+        lds_kv = fx.SharedAllocator().allocate(SharedStorage).peek().kv.ptr
 
         # Keep the padded batch stride. Only the traversal and mask use the prefix.
         if const_expr(HAS_LENGTHS):
@@ -485,6 +499,7 @@ def build_mha_v4(
         LSE: fx.Pointer,
         Indices: fx.Pointer,
         Lengths: fx.Pointer,
+        Order: fx.Pointer,
         Starts: fx.Pointer,
         Counts: fx.Pointer,
         MeanK: fx.Pointer,
@@ -497,6 +512,8 @@ def build_mha_v4(
         stream: fx.Stream,
     ):
         tiles = (fx.Uint64(m) + BLOCK_M - 1) // BLOCK_M
+        if const_expr(ORDERED):
+            tiles = ((fx.Uint64(m) + Q_TILE - 1) // Q_TILE) * (Q_TILE // BLOCK_M)
         grid = fx.Uint64(batch_size) * NUM_HEADS * tiles
         attrs = {
             "rocdl.waves_per_eu": waves,
@@ -515,6 +532,7 @@ def build_mha_v4(
             LSE,
             Indices,
             Lengths,
+            Order,
             Starts,
             Counts,
             MeanK,

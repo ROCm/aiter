@@ -1325,6 +1325,7 @@ def _mha_v4_fwd_sparse_launch(
             lut=(kv_block_indices, lut_start, lut_count),
             q_tile=q_tile,
             kv_tile=kv_tile,
+            order=_gfx1201_work_order(q, k, lut_count, kv_tile),
         )
         return
     _fmha_v4_fwd_sparse(
@@ -1603,7 +1604,6 @@ def _mha_v4_fwd_sol_launch(
         _check_gfx1201_pack(v_pack, q_scale_mode, k_scale_mode, v_scale_mode)
         if (
             kv_range_tokens
-            or sorted_dispatch > 0
             or tilt_rank
             or tilt_plane_stride
             or any(
@@ -1635,6 +1635,7 @@ def _mha_v4_fwd_sol_launch(
             q_tile=q_tile,
             kv_tile=kv_tile,
             pooled=(mean_k, mean_v, block_bitmap),
+            order=_gfx1201_work_order(q, k, lut_count, kv_tile, sorted_dispatch),
         )
         return
     _fmha_v4_fwd_sol(
@@ -1751,6 +1752,32 @@ def _check_gfx1201_pack(v_pack, q_scale_mode, k_scale_mode, v_scale_mode):
         or (q_scale_mode, k_scale_mode, v_scale_mode) != (AttentionScaleMode.NONE,) * 3
     ):
         raise NotImplementedError("gfx1201 MHA v4 expects unpacked BF16 without scales")
+
+
+def _gfx1201_work_order(q, k, counts, kv_tile, sorted_dispatch=-1):
+    """Return flat LUT row IDs. Keep raster launches free of table allocations."""
+    if sorted_dispatch == 0:
+        return None
+    mode = os.getenv("AITER_MHA_V4_WORK_ORDER") or (
+        "head-promoted" if sorted_dispatch > 0 else "raster"
+    )
+    if mode == "raster":
+        return None
+    if mode == "lpt":
+        return torch.argsort(counts, descending=True, stable=True)
+    if mode not in ("head", "head-promoted"):
+        raise ValueError(
+            "Expected lpt, head, head-promoted or raster for AITER_MHA_V4_WORK_ORDER"
+        )
+    # Each head owns a disjoint range of sort keys. Promote dense rows
+    # to one shared key so that they keep their original relative order.
+    cols = (k.shape[1] + kv_tile - 1) // kv_tile
+    heads = q.shape[0] * q.shape[2]
+    head = torch.arange(heads, device=q.device, dtype=torch.int64)
+    keys = head[:, None] * (cols + 1) + cols - counts.view(heads, -1)
+    if mode == "head-promoted":
+        keys.masked_fill_(counts.view_as(keys) >= (9 * cols + 9) // 10, -1)
+    return torch.argsort(keys.flatten(), stable=True)
 
 
 def _validate_gfx1201_lut(q, k, indices, starts, counts, q_tile, kv_tile):

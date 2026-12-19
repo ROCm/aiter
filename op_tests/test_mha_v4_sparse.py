@@ -4131,7 +4131,7 @@ def test_mha_v4_gfx1201_sol(tile, n, hq):
     mask[0, 0, 0] = False
     mask[1, 1, 1] = True
 
-    def packed(plan):
+    def packed(plan, sorted_dispatch=None):
         return mha_v4_packed(
             q,
             k,
@@ -4148,6 +4148,7 @@ def test_mha_v4_gfx1201_sol(tile, n, hq):
             mean_k=plan["mean_k"],
             mean_v=plan["mean_v"],
             block_bitmap=plan["block_bitmap"],
+            sorted_dispatch=sorted_dispatch,
             block_tile=tile,
             return_lse=True,
         )
@@ -4174,7 +4175,8 @@ def test_mha_v4_gfx1201_sol(tile, n, hq):
             tn,
             softmax_scale=scale,
         )
-        out, lse = packed(plan)
+        out, lse = packed(plan, False)
+        torch.testing.assert_close(packed(plan, True), (out, lse), atol=0, rtol=0)
         torch.testing.assert_close(out.float(), ref.float(), atol=0.01, rtol=0.01)
         torch.testing.assert_close(lse, ref_lse, atol=2e-5, rtol=2e-5)
         if not custom:
@@ -4221,10 +4223,15 @@ def test_mha_v4_gfx1201_sol_compile():
     q, k, v = torch.randn(3, 1, 256, 2, 128, device="cuda", dtype=torch.bfloat16)
 
     def forward(q, k, v):
-        return mha_v4_sol(q, k, v, *([AttentionFormat.BF16] * 3), return_lse=True)
+        return mha_v4_sol(
+            q,
+            k,
+            v,
+            *([AttentionFormat.BF16] * 3),
+            return_lse=True,
+            sorted_dispatch=True,
+        )
 
-    with expect_raises(NotImplementedError, match="basic BF16"):
-        mha_v4_sol(q, k, v, *([AttentionFormat.BF16] * 3), sorted_dispatch=True)
     expected = forward(q, k, v)
     compiled = torch.compile(forward, fullgraph=True, backend="eager")
     torch.testing.assert_close(compiled(q, k, v), expected, atol=0, rtol=0)
