@@ -14,7 +14,7 @@ from aiter.jit.core import AITER_CONFIG_GEMM_A4W4, get_asm_dir
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import perftest
 from aiter.utility import fp4_utils
-from aiter.utility.base_tuner import GemmCommonTuner
+from aiter.utility.base_tuner import GemmCommonTuner, _key_text
 from aiter.utility.mp_tuner import mp_tuner
 
 # torch.set_default_device("cuda")
@@ -126,11 +126,31 @@ def generate_data(m, n, k, seed, device="cuda", dtype=dtypes.bf16):
     }
 
 
+def opus_candidates(M, N, K):
+    """gfx950 OPUS a4w4 kids as {instance name: local kid}; tuned rows store both."""
+    from aiter.ops.opus._arch import _device_arch_and_cu
+    from csrc.opus_gemm.opus_gemm_common import A4W4_BPRESHUFFLE_TAGS, get_registry
+
+    if min(M, N, K) <= 0 or N % 16 or K % 256:
+        return {}
+    gfx, cu_num = _device_arch_and_cu(torch.cuda.current_device())
+    try:
+        registry = get_registry("a4w4", gfx, cu_num)
+    except ValueError:  # no OPUS a4w4 table for this CU count (e.g. a CPX partition)
+        return {}
+    # The namespace also holds the layout="plain" kids, which gemm_a4w4 cannot run.
+    return {
+        inst.name: kid
+        for kid, inst in sorted(registry.items())
+        if inst.kernel_tag in A4W4_BPRESHUFFLE_TAGS
+    }
+
+
 def preshuffle_candidates(M, N, K, backends, split_k):
     """Reuse the FlyDSL catalog; sweep Triton tiles/splits with replayable names."""
+    names = list(opus_candidates(M, N, K)) if "opus" in backends else []
     if M < 32 or N % 16 or K % 256:
-        return []
-    names = []
+        return names
     if "flydsl" in backends:
         from aiter.ops.flydsl.gemm_tune.flydsl_gemm_mxscale_preshuffle_common import (
             candidates_for,
@@ -185,6 +205,70 @@ def run_gemm_preshuffle(x, w, x_scale, w_scale, out, kernel_name):
     return result
 
 
+# An OPUS / Triton / FlyDSL row declines some calls (OPUS and Triton write BF16
+# only). These columns keep the CK/ASM choice gemm_a4w4 runs for those calls.
+FALLBACK_COLUMNS = ["fallbackKernelName", "fallbackSplitK"]
+
+
+def _normalize_fallback_columns(df):
+    """Missing fallback cells as "" / 0, never the "Null" the tuner writes for NaN."""
+    df = df.copy()
+    if "fallbackKernelName" in df:
+        names = df["fallbackKernelName"].fillna("").astype(str).str.strip()
+        df["fallbackKernelName"] = names.where(
+            ~names.isin(["Null", "None", "nan", "0"]), ""
+        )
+    if "fallbackSplitK" in df:
+        splits = pd.to_numeric(df["fallbackSplitK"], errors="coerce")
+        df["fallbackSplitK"] = splits.fillna(0).astype(int)
+    return df
+
+
+def carry_fallback(resultdf, prior, keys):
+    """Give each new winner the CK/ASM choice its shape had in ``prior``.
+
+    A preshuffle-backend winner keeps the shape's previous CK/ASM kernelName and
+    splitK: the previous row's own choice, or the fallback that row already
+    carried. A CK/ASM winner needs none. Shapes absent from ``prior`` get no
+    fallback, which selects the default ASM kernel.
+    """
+    from aiter.ops.gemm_op_a4w4 import _A4W4_PRESHUFFLE_PREFIXES
+
+    def key_of(row):
+        return tuple(_key_text(row[k]) for k in keys)
+
+    def split_of(value):
+        value = pd.to_numeric(value, errors="coerce")
+        return 0 if pd.isna(value) else int(value)
+
+    previous = {}
+    if set(keys) <= set(prior.columns):
+        prior = _normalize_fallback_columns(prior)
+        for _, row in prior.iterrows():
+            name = str(row.get("kernelName", ""))
+            if name.startswith(_A4W4_PRESHUFFLE_PREFIXES):
+                choice = (
+                    row.get("fallbackKernelName", ""),
+                    split_of(row.get("fallbackSplitK", 0)),
+                )
+            else:
+                choice = (name, split_of(row.get("splitK", 0)))
+            if choice[0] not in ("", "None", "Null", "nan"):
+                previous[key_of(row)] = choice
+    resultdf = resultdf.copy()
+    choices = [
+        (
+            previous.get(key_of(row), ("", 0))
+            if str(row["kernelName"]).startswith(_A4W4_PRESHUFFLE_PREFIXES)
+            else ("", 0)
+        )
+        for _, row in resultdf.iterrows()
+    ]
+    resultdf["fallbackKernelName"] = [name for name, _ in choices]
+    resultdf["fallbackSplitK"] = [split for _, split in choices]
+    return resultdf
+
+
 class GemmA4W4BlockScaleTuner(GemmCommonTuner):
     ARG_DEFAULTS: ClassVar[dict[str, Any]] = {
         **GemmCommonTuner.ARG_DEFAULTS,
@@ -192,6 +276,20 @@ class GemmA4W4BlockScaleTuner(GemmCommonTuner):
         "untune_file": "aiter/configs/a4w4_blockscale_untuned_gemm.csv",
         "config_env_name": "AITER_CONFIG_GEMM_A4W4",
     }
+
+    def _normalize_tuned_csv(self, tunedf):
+        return _normalize_fallback_columns(super()._normalize_tuned_csv(tunedf))
+
+    def result_to_csv(self, resultdf, file, concat=False):
+        resultdf = carry_fallback(resultdf, self.get_tuned_gemm_list(file), self.keys)
+        # The merge keeps self.columns of a new row; the profile file does not
+        # take the fallback columns.
+        columns = self.columns
+        self.columns = [*columns, *FALLBACK_COLUMNS]
+        try:
+            super().result_to_csv(resultdf, file, concat)
+        finally:
+            self.columns = columns
 
     def _clear_op_caches(self):
         from aiter.ops.gemm_op_a4w4 import get_GEMM_config
@@ -203,8 +301,8 @@ class GemmA4W4BlockScaleTuner(GemmCommonTuner):
     def _setup_specific_arguments(self):
         self.parser.add_argument(
             "--backends",
-            default="ck,asm",
-            help="Comma-separated candidates: ck,asm,triton,flydsl (gfx950 preshuffle)",
+            default="ck,asm,opus",
+            help="Comma-separated candidates: ck,asm,opus,triton,flydsl (gfx950 preshuffle)",
         )
 
     def run_config(self, args):
@@ -321,7 +419,7 @@ class GemmA4W4BlockScaleTuner(GemmCommonTuner):
         ref_keys = ["x", "w", "x_scales", "w_scales"]
         seed = 0
         backends = set(args.backends.split(","))
-        if not backends or not backends <= {"ck", "asm", "triton", "flydsl"}:
+        if not backends or not backends <= {"ck", "asm", "opus", "triton", "flydsl"}:
             raise ValueError(f"Unknown --backends: {args.backends}")
         for shape_idx in range(len(untunedf)):
             row = untunedf.iloc[shape_idx]
@@ -431,10 +529,12 @@ class GemmA4W4BlockScaleTuner(GemmCommonTuner):
                     asm_kernels_id = asm_kernels_id + 1
 
                     total_kernel_nums = total_kernel_nums + 1
+            opus_kids = opus_candidates(M, N, K) if "opus" in backends else {}
             for candidate_id, name in enumerate(
                 preshuffle_candidates(M, N, K, backends, useSplitK)
             ):
-                info = ((gfx, cu_num, M, N, K), 100000 + candidate_id, 0, name)
+                kernel_id = opus_kids.get(name, 100000 + candidate_id)
+                info = ((gfx, cu_num, M, N, K), kernel_id, 0, name)
                 task.append(
                     (
                         info,

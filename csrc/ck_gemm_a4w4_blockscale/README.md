@@ -43,6 +43,18 @@ Absent fallback columns select the default ASM path. Compilation failures propag
 Set `AITER_LOG_TUNED_CONFIG=1` to log a rejected backend choice once per shape,
 dtype and kernel. The default gfx950 op test also runs these CSV-selected shapes.
 
+OPUS rows (`opus_gemm_gfx950_a4w4_*`, tuned with `--backends ...,opus`, part of the
+default) also serve the smaller M that pad up to them, and write BF16 only. The
+OPUS rows of `aiter/configs/a4w4_blockscale_tuned_gemm.csv` keep the CK/ASM row the
+shape had before in `fallbackKernelName` / `fallbackSplitK`, so a call OPUS declines
+runs what it ran before: an FP16 output still returns FP16 where that row was a CK
+kernel, and a bias runs the tuned ASM kernel. The tuner writes both columns: a
+shape won by OPUS, Triton or FlyDSL keeps the CK/ASM choice of the row it replaces
+(or the fallback that row already carried), and a CK/ASM winner has none.
+`op_tests/test_gemm_a4w4.py` runs every row with a CK fallback through
+`gemm_a4w4(..., dtype=torch.float16)` at its own M and at a padded M, with the
+default table discovery and with `AITER_CONFIG_GEMM_A4W4` naming the main CSV.
+
 **Note**: All commands require setting `GEMM_A4W4_BLOCKWISE_HIP_CLANG_PATH=/work/llvm-project/build/bin/` environment variable.
 
 ### Output Configuration

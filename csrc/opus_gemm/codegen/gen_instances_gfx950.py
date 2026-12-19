@@ -4,7 +4,11 @@
 
 import os
 
-from opus_gemm_common import OpusGemmInstance, mxfp8_direction
+from opus_gemm_common import (
+    A4W4_CO_PIPELINE_HEADER,
+    OpusGemmInstance,
+    mxfp8_direction,
+)
 
 from codegen.common import (
     WARP_SIZE,
@@ -18,7 +22,11 @@ from codegen.common import (
 
 PIPELINE_HEADER_MAP = {
     "a8w8_blockscale_mxfp8": "gfx950/opus_gemm_pipeline_a8w8_blockscale_mxfp8_4wave_gfx950.cuh",
+    "a4w4_mxfp4_nt_co": A4W4_CO_PIPELINE_HEADER,
+    "a4w4_mxfp4_nt_small": "gfx950/opus_gemm_pipeline_a4w4_mxfp4_nt_small_gfx950.cuh",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "gfx950/opus_gemm_pipeline_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
+    "a4w4_mxfp4_nt_bpreshuffle_co": "gfx950/opus_gemm_pipeline_a4w4_mxfp4_nt_bpreshuffle_gfx950.cuh",
+    "a4w4_mxfp4_nt_bpreshuffle_small": "gfx950/opus_gemm_pipeline_a4w4_mxfp4_nt_bpreshuffle_small_gfx950.cuh",
     "a8w8_mxscale_bmm_bpreshuffle_compact": "gfx950/opus_bmm_pipeline_mxscale_compact_gfx950.cuh",
     "a8w8_scale": "gfx950/opus_bmm_pipeline_a8w8_mxscale_gfx950.cuh",
     "a8w8_mxscale": "gfx950/opus_bmm_pipeline_a8w8_mxscale_gfx950.cuh",
@@ -62,7 +70,11 @@ PIPELINE_HEADER_MAP_4G_SAFE = {
 
 TRAITS_HEADER_MAP = {
     "a8w8_blockscale_mxfp8": "gfx950/opus_gemm_traits_a8w8_blockscale_mxfp8_4wave_gfx950.cuh",
+    "a4w4_mxfp4_nt_co": "gfx950/opus_gemm_traits_a4w4_mxfp4_nt_gfx950.cuh",
+    "a4w4_mxfp4_nt_small": "gfx950/opus_gemm_traits_a4w4_mxfp4_nt_small_gfx950.cuh",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "gfx950/opus_gemm_traits_a8w8_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_gfx950.cuh",
+    "a4w4_mxfp4_nt_bpreshuffle_co": "gfx950/opus_gemm_traits_a4w4_mxfp4_nt_bpreshuffle_gfx950.cuh",
+    "a4w4_mxfp4_nt_bpreshuffle_small": "gfx950/opus_gemm_traits_a4w4_mxfp4_nt_bpreshuffle_small_gfx950.cuh",
     "a8w8_mxscale_bmm_bpreshuffle_compact": "gfx950/opus_bmm_traits_mxscale_compact_gfx950.cuh",
     "a8w8_scale": "gfx950/opus_gemm_traits_a8w8_scale_gfx950.cuh",
     "a8w8_mxscale": "gfx950/opus_gemm_traits_a8w8_scale_gfx950.cuh",
@@ -95,7 +107,13 @@ TRAITS_HEADER_MAP = {
 
 KERNEL_FUNC_MAP = {
     "a8w8_blockscale_mxfp8": "opus_gemm_mxfp8_4wave",
+    # a4w4_mxfp4_nt_co: the __device__ body the gen_co stub wraps (build_co.py).
+    "a4w4_mxfp4_nt_co": "opus_mxfp4::gemm_a4w4_mxfp4_nt_body",
+    "a4w4_mxfp4_nt_small": "gemm_a4w4_mxfp4_nt_small_kernel",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_kernel",
+    # a4w4_mxfp4_nt_bpreshuffle_co: the __device__ body the gen_co stub wraps (build_co.py).
+    "a4w4_mxfp4_nt_bpreshuffle_co": "opus_mxfp4_bpreshuffle::gemm_a4w4_mxfp4_nt_bpreshuffle_body",
+    "a4w4_mxfp4_nt_bpreshuffle_small": "gemm_a4w4_mxfp4_nt_bpreshuffle_small_kernel",
     "a8w8_mxscale_bmm_bpreshuffle_compact": "opus_bmm_mxscale_compact_kernel",
     "a8w8_scale": "gemm_a8w8_scale_kernel",
     "a8w8_mxscale": "gemm_a8w8_scale_kernel",
@@ -136,7 +154,11 @@ KERNEL_FUNC_MAP_4G_SAFE = {
 
 TRAITS_NAME_MAP = {
     "a8w8_blockscale_mxfp8": "opus_gemm_mxfp8_4wave_tile_traits",
+    "a4w4_mxfp4_nt_co": "opus_mxfp4_nt_traits",
+    "a4w4_mxfp4_nt_small": "opus_gemm_a4w4_mxfp4_nt_small_traits_gfx950",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "opus_gemm_blockscale_mxscale_bpreshuffle_4wave_pin_agpr_traits_gfx950",
+    "a4w4_mxfp4_nt_bpreshuffle_co": "opus_mxfp4_nt_bpreshuffle_traits",
+    "a4w4_mxfp4_nt_bpreshuffle_small": "opus_gemm_a4w4_mxfp4_nt_bpreshuffle_small_traits_gfx950",
     "a8w8_mxscale_bmm_bpreshuffle_compact": "opus_bmm_mxscale_compact_traits_gfx950",
     "a8w8_scale": "opus_gemm_a8w8_scale_traits_gfx950",
     "a8w8_mxscale": "opus_gemm_a8w8_scale_traits_gfx950",
@@ -169,7 +191,11 @@ TRAITS_NAME_MAP = {
 
 KARGS_NAME_MAP = {
     "a8w8_blockscale_mxfp8": "opus_gemm_blockscale_mxscale_bpreshuffle_kargs_gfx950",
+    "a4w4_mxfp4_nt_co": "opus_gemm_mxfp4_kargs_gfx950",
+    "a4w4_mxfp4_nt_small": "opus_gemm_mxfp4_small_kargs_gfx950",
     "a8w8_blockscale_mxscale_gemm_bpreshuffle": "opus_gemm_blockscale_mxscale_bpreshuffle_kargs_gfx950",
+    "a4w4_mxfp4_nt_bpreshuffle_co": "opus_gemm_mxfp4_bpreshuffle_kargs_gfx950",
+    "a4w4_mxfp4_nt_bpreshuffle_small": "opus_gemm_mxfp4_bpreshuffle_small_kargs_gfx950",
     "a8w8_mxscale_bmm_bpreshuffle_compact": "opus_bmm_compact_kargs_gfx950",
     "a8w8_scale": "opus_gemm_scale_kargs_gfx950",
     "a8w8_mxscale": "opus_gemm_scale_kargs_gfx950",
@@ -3214,6 +3240,487 @@ def gen_bmm_mxscale_fused_instance(
     )
 
 
+# ---------- a4w4 (MXFP4 x MXFP4 NT, 1x32 e8m0 scales), layout="plain" ----------
+# Plain row-major inputs (the layout of Triton gemm_afp4wfp4): XQ [batch, M, K/2]
+# and WQ [batch, N, K/2] fp4x2, x_scale / w_scale e8m0 [rows, K/32] per batch
+# (2D [batch * rows, K/32] or 3D [batch, rows, K/32]; rows >= M / N, no
+# padding), Y [batch, M, N] bf16. opus_gemm_a4w4_launch (opus_gemm.cu)
+# checks the shapes.
+
+_A4W4_PARAMS = """(
+    aiter_tensor_t &XQ,
+    aiter_tensor_t &WQ,
+    aiter_tensor_t &Y,
+    aiter_tensor_t &x_scale,
+    aiter_tensor_t &w_scale,
+    std::optional<aiter_tensor_t> workspace,
+    int splitK)"""
+
+# Shape and row-major scale geometry shared by both a4w4 launchers.
+_A4W4_KARGS = """
+    static_assert(std::is_same<D_C, bf16_t>::value, "a4w4 writes bf16");
+    const int batch = XQ.size(0);
+    const int M = XQ.size(1);
+    // fp4x2: two elements per byte. opus_gemm_a4w4_launch bounds M / N / K to int.
+    const int K = (int)(XQ.size(2) * 2);
+    const int N = WQ.size(1);
+    const int sf_cols_a = x_scale.size(-1), sf_cols_b = w_scale.size(-1);
+    const int sf_rows_a = x_scale.dim() == 3 ? x_scale.size(1) : x_scale.size(0) / batch;
+    const int sf_rows_b = w_scale.dim() == 3 ? w_scale.size(1) : w_scale.size(0) / batch;
+
+    {kargs_name} kargs{{}};
+    kargs.ptr_a = XQ.data_ptr();
+    kargs.ptr_b = WQ.data_ptr();
+    kargs.ptr_c = Y.data_ptr();
+    kargs.ptr_sfa = x_scale.data_ptr();
+    kargs.ptr_sfb = w_scale.data_ptr();
+    kargs.m = M;
+    kargs.n = N;
+    kargs.k = K;
+    kargs.batch = batch;
+    kargs.stride_a = K / 2;  // bytes
+    kargs.stride_b = K / 2;
+    kargs.stride_c = N;
+    kargs.stride_a_batch = (long long)M * (K / 2);
+    kargs.stride_b_batch = (long long)N * (K / 2);
+    kargs.stride_c_batch = (long long)M * N;
+    kargs.stride_sfa = sf_cols_a;  // bytes of one row-major scale row (K/32)
+    kargs.stride_sfb = sf_cols_b;
+    kargs.stride_sfa_batch = (long long)sf_rows_a * sf_cols_a;
+    kargs.stride_sfb_batch = (long long)sf_rows_b * sf_cols_b;
+    auto stream = aiter::getCurrentHIPStream();
+    // The kernel binds one tile of A / B / C to a buffer descriptor with a 32-bit
+    // byte range and indexes it with int offsets over the full tile.
+    AITER_CHECK((int64_t){tile_max} * (K / 2) <= INT32_MAX && (int64_t)2 * {bm} * N <= INT32_MAX,
+                "{name}: one {bm}x{bn} tile of the operands is over the 2 GiB buffer range the kernel "
+                "addresses (needs {tile_max} * K / 2 <= ", INT32_MAX, " and 2 * {bm} * N <= ", INT32_MAX,
+                ", got N=", N, " K=", K, ")");"""
+
+
+def _a4w4_kargs(k, kargs_name, bm, bn):
+    return _A4W4_KARGS.format(
+        kargs_name=kargs_name, name=k.name, bm=bm, bn=bn, tile_max=max(bm, bn)
+    )
+
+
+def _record_a4w4_host(cg, k):
+    for CDtype in k.output_dtypes:
+        cg._host_instantiations.append(
+            {
+                "kid_name": k.name,
+                "dtype": CDtype,
+                "host_decl": f"template void\n{k.name}<{CDtype}>{_A4W4_PARAMS};\n",
+            }
+        )
+
+
+def gen_a4w4_co_instance(
+    cg, k, traits_header, kargs_name, instance_impl_preamble, **_unused
+):
+    """Host launcher of one pre-compiled a4w4 kid.
+
+    The device code is gen_co/gfx950/a4w4/<k.name>.co (build_co.py --arch gfx950
+    --family a4w4), loaded at runtime by opus_co_launch_gfx950.cuh; no device TU.
+    No split-K variant: splitK must be <= 1 and workspace is unused.
+    """
+    from opus_gemm_common import A4W4_CO_DIR
+
+    A4W4_KARGS_BYTES = (
+        128  # sizeof(opus_gemm_mxfp4_kargs_gfx950), as build_co.py checks
+    )
+
+    nob_check = (
+        f"""
+    AITER_CHECK(M % {k.B_M} == 0 && N % {k.B_N} == 0,
+                "{k.name} needs M % {k.B_M} == 0 and N % {k.B_N} == 0 (M=", M, " N=", N, ")");"""
+        if k.co_variant == "nob"
+        else ""
+    )
+    # "np": one tile per block; "" / "nob": persistent, at most one block per CU.
+    grid = (
+        "tiles" if k.co_variant == "np" else "std::min(tiles, (int)get_num_cu_func())"
+    )
+    kargs_code = _a4w4_kargs(k, kargs_name, k.B_M, k.B_N)
+    INSTANCE_IMPL = f"""{instance_impl_preamble()}
+#include "{traits_header}"
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__HIPCC_RTC__)
+#include <algorithm>
+#include <cstdint>
+#include "opus_gemm_common.cuh"
+#include "gfx950/opus_co_launch_gfx950.cuh"
+template <typename D_C>
+void
+{k.name}{_A4W4_PARAMS}
+{{{kargs_code}
+    AITER_CHECK(splitK <= 1, "{k.name} does not split K (splitK=", splitK, ")");{nob_check}
+    const int64_t tiles64 = (int64_t)((M + {k.B_M} - 1) / {k.B_M}) * ((N + {k.B_N} - 1) / {k.B_N}) * batch;
+    AITER_CHECK(tiles64 <= INT32_MAX, "{k.name}: ", tiles64, " tiles exceed int32 (M=", M, " N=", N, " batch=", batch, ")");
+    const int tiles = (int)tiles64;
+    const int grid_x = {grid};
+    kargs.grid_blocks = grid_x;
+    static AiterAsmKernelFast& kernel = opus_gfx950_co::co_kernel("{k.name}", "{k.name}.co", "{A4W4_CO_DIR}");
+    opus_co_launch_gfx950<{A4W4_KARGS_BYTES}>(kernel, dim3(grid_x), dim3({k.BLOCK_SIZE}), kargs, stream);
+}}
+#endif // launcher only on regular host pass
+"""
+    write_if_changed(os.path.join(cg.impl_path, f"{k.name}.cuh"), INSTANCE_IMPL)
+    _record_a4w4_host(cg, k)
+
+
+def gen_a4w4_small_instance(
+    cg,
+    k,
+    traits_header,
+    pipeline_header,
+    kernel_func,
+    traits_name,
+    kargs_name,
+    instance_impl_preamble,
+    **_unused,
+):
+    """Launcher + device instantiation of one small-tile a4w4 kid (JIT-built).
+
+    splitK = S > 1: the blocks write fp32 partial tiles, splitk_reduce_kernel
+    (splitk_reduce_gfx950.cuh) sums them into Y. Caller-owned fp32 workspace:
+    [256 B: opus_splitk_ws_handle][S][batch][padded_M][padded_N] partials; the
+    handle the kernel reads the partials pointer from is written in stream order.
+    """
+    from opus_gemm_common import A4W4_SMALL_CFG_OF
+
+    bm, bn, d, ks = A4W4_SMALL_CFG_OF[k.name]
+    traits = f"{traits_name}<{bm}, {bn}, {d}, {ks}>"
+    kargs_code = _a4w4_kargs(k, kargs_name, bm, bn)
+    INSTANCE_IMPL = f"""{instance_impl_preamble()}
+#ifdef OPUS_FUSED_HOST_TU
+#include "{traits_header}"
+template<class Traits>
+__global__ __launch_bounds__(256, 1) void {kernel_func}({kargs_name} kargs);
+#else
+#include "{pipeline_header}"
+#endif
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__HIPCC_RTC__)
+#include "opus_gemm_common.cuh"
+#include <cstdint>
+template <typename D_C>
+void
+{k.name}{_A4W4_PARAMS}
+{{{kargs_code}
+    const int S = splitK < 1 ? 1 : splitK;
+    AITER_CHECK(K / {k.B_K} >= S, "{k.name}: K / {k.B_K} must be >= splitK (K=", K, " splitK=", S, ")");
+    kargs.split_k = S;
+    const int tm = (M + {bm} - 1) / {bm}, tn = (N + {bn} - 1) / {bn};
+    // grid = (tn, tm, batch * S): y and z within hipDeviceProp_t::maxGridSize.
+    AITER_CHECK(tm <= 65536 && (int64_t)batch * S <= 65536,
+                "{k.name}: launch grid needs ceil(M / {bm}) <= 65536 and batch * splitK <= 65536 (M=",
+                M, " batch=", batch, " splitK=", S, ")");
+    if (S == 1) {{
+        {kernel_func}<{traits}><<<dim3(tn, tm, batch), dim3(256), 0, stream>>>(kargs);
+        return;
+    }}
+    AITER_CHECK(workspace.has_value(), "{k.name}: splitK > 1 requires a workspace");
+    // splitk_reduce_kernel runs one grid.y block per output row.
+    AITER_CHECK((int64_t)batch * M <= 65535,
+                "{k.name}: split-K reduce requires batch * M <= 65535 (M=", M, " batch=", batch, ")");
+    const int padded_m = tm * {bm}, padded_n = tn * {bn};
+    const size_t partial_numel = (size_t)S * batch * padded_m * padded_n;
+    // splitk_reduce_kernel addresses the partials (and, smaller, Y) through 32-bit
+    // buffer ranges and int element indices.
+    AITER_CHECK(partial_numel * sizeof(float) <= UINT32_MAX,
+                "{k.name}: splitK=", S, " needs ", partial_numel * sizeof(float),
+                " bytes of fp32 partials, over the 4 GiB the split-K reduce kernel addresses");
+    char* ws = static_cast<char*>(opus_validate_workspace(
+        workspace.value(), XQ, AITER_DTYPE_fp32, 64 + partial_numel, 256, "{k.name}"));
+    // opus_splitk_ws_handle::ptr (the kernel does not read .bytes), as two dword
+    // memsets so the write is stream-ordered and graph-capturable.
+    const uint64_t partials = reinterpret_cast<uintptr_t>(ws + 256);
+    HIP_CALL(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(ws),
+                               static_cast<int>(static_cast<uint32_t>(partials)), 1, stream));
+    HIP_CALL(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(ws + 4),
+                               static_cast<int>(static_cast<uint32_t>(partials >> 32)), 1, stream));
+    kargs.ws_handle = reinterpret_cast<const opus_splitk_ws_handle*>(ws);
+    {kernel_func}<{traits}><<<dim3(tn, tm, batch * S), dim3(256), 0, stream>>>(kargs);
+    splitk_reduce_kernel<16, 64, __bf16, false, __bf16, true>
+        <<<dim3((N + 1023) / 1024, batch * M), dim3(64), 0, stream>>>(
+            ws + 256, reinterpret_cast<__bf16*>(Y.data_ptr()), S, M, N, batch,
+            padded_m, padded_n, nullptr, 0);
+}}
+#endif // launcher only on regular host pass
+"""
+    write_if_changed(os.path.join(cg.impl_path, f"{k.name}.cuh"), INSTANCE_IMPL)
+    _record_a4w4_host(cg, k)
+    for CDtype in k.output_dtypes:
+        cg._device_instantiations.append(
+            {
+                "kid_name": k.name,
+                "dtype": CDtype,
+                "device_decl": f"template __global__ void {kernel_func}<{traits}>({kargs_name});\n",
+                # splitK > 1 launches the shared gfx950 reduce kernel (splitk_reduce TU).
+                "splitk_reduce_arch": "gfx950",
+            }
+        )
+
+
+# ---------- a4w4 (MXFP4 x MXFP4 NT, 1x32 e8m0 scales), layout="bpreshuffle" ----------
+# Inputs as aiter gemm_a4w4(bpreshuffle=True): XQ [batch, M, K/2] fp4x2
+# row-major, WQ [batch, N, K/2] fp4x2 in shuffle_weight(w, layout=(16, 16)),
+# x_scale / w_scale e8m0 in the e8m0_shuffle layout (2D [batch * rows, cols] or
+# 3D [batch, rows, cols]; rows >= M / N padded to 32, cols = K/32 padded to 8),
+# Y [batch, M, N] bf16. opus_gemm_a4w4_bpreshuffle_launch (opus_gemm.cu) checks the shapes.
+
+_A4W4_BPRESHUFFLE_HOST_EXTRA = (
+    ",\n    aiter_tensor_t &x_scale,\n    aiter_tensor_t &w_scale,"
+    "\n    std::optional<aiter_tensor_t> workspace,\n    int splitK"
+)
+
+_A4W4_BPRESHUFFLE_SIGNATURE = """template <typename D_C>
+void
+{name}(
+    aiter_tensor_t &XQ,
+    aiter_tensor_t &WQ,
+    aiter_tensor_t &Y,
+    aiter_tensor_t &x_scale,
+    aiter_tensor_t &w_scale,
+    std::optional<aiter_tensor_t> workspace,
+    int splitK)"""
+
+# Shape and scale geometry shared by both a4w4 launchers.
+_A4W4_BPRESHUFFLE_KARGS = """
+    static_assert(std::is_same<D_C, bf16_t>::value, "a4w4 writes bf16");
+    // opus_gemm_a4w4_bpreshuffle_launch bounds batch / M / N / K and the scale rows to int.
+    const int batch = XQ.size(0);
+    const int M = XQ.size(1);
+    const int K = XQ.size(2) * 2;  // fp4x2: two elements per byte
+    const int N = WQ.size(1);
+    const int sf_cols_a = x_scale.size(-1), sf_cols_b = w_scale.size(-1);
+    const int sf_rows_a = x_scale.dim() == 3 ? x_scale.size(1) : x_scale.size(0) / batch;
+    const int sf_rows_b = w_scale.dim() == 3 ? w_scale.size(1) : w_scale.size(0) / batch;
+    // The kernel binds one tile of A / B / C to a buffer descriptor with a 32-bit
+    // byte range and indexes it with int offsets over the full tile.
+    AITER_CHECK((int64_t){tile_max} * (K / 2) <= INT32_MAX && (int64_t)2 * {bm} * N <= INT32_MAX,
+                "{name}: one {bm}x{bn} tile of the operands is over the 2 GiB buffer range the kernel "
+                "addresses (needs {tile_max} * K / 2 <= ", INT32_MAX, " and 2 * {bm} * N <= ", INT32_MAX,
+                ", got N=", N, " K=", K, ")");
+
+    {kargs_name} kargs{{}};
+    kargs.ptr_a = XQ.data_ptr();
+    kargs.ptr_b = WQ.data_ptr();
+    kargs.ptr_c = Y.data_ptr();
+    kargs.ptr_sfa = x_scale.data_ptr();
+    kargs.ptr_sfb = w_scale.data_ptr();
+    kargs.m = M;
+    kargs.n = N;
+    kargs.k = K;
+    kargs.batch = batch;
+    kargs.stride_a = K / 2;  // bytes
+    kargs.stride_b = K / 2;  // bytes (shuffle_weight keeps the row-major row stride)
+    kargs.stride_c = N;
+    kargs.stride_a_batch = static_cast<long long>(M) * (K / 2);
+    kargs.stride_b_batch = static_cast<long long>(N) * (K / 2);
+    kargs.stride_c_batch = static_cast<long long>(M) * N;
+    kargs.stride_sfa = 32 * sf_cols_a;  // bytes of one 32-row e8m0_shuffle block
+    kargs.stride_sfb = 32 * sf_cols_b;
+    kargs.stride_sfa_batch = static_cast<long long>(sf_rows_a) * sf_cols_a;
+    kargs.stride_sfb_batch = static_cast<long long>(sf_rows_b) * sf_cols_b;
+    auto stream = aiter::getCurrentHIPStream();"""
+
+
+def _a4w4_bpreshuffle_kargs(k, kargs_name, bm, bn):
+    return _A4W4_BPRESHUFFLE_KARGS.format(
+        kargs_name=kargs_name, name=k.name, bm=bm, bn=bn, tile_max=max(bm, bn)
+    )
+
+
+# splitk_reduce_kernel indexes the workspace with 32-bit element offsets and a 32-bit byte range,
+# and runs one output row per grid.y block (HIP caps grid.y at 65535).
+_A4W4_BPRESHUFFLE_REDUCE_LIMIT = """        AITER_CHECK({numel} <= UINT32_MAX / sizeof(float), "{name}: split-K workspace of ", {numel},
+                    " fp32 elements exceeds the reduce kernel's 4 GiB range; use a smaller splitK");
+        AITER_CHECK((int64_t)batch * M <= 65535,
+                    "{name}: split-K reduce requires batch * M <= 65535 (M=", M, " batch=", batch, ")");"""
+
+
+def _record_a4w4_bpreshuffle_host(cg, k, uses_splitk_reduce=False):
+    for CDtype in k.output_dtypes:
+        cg._host_instantiations.append(
+            {
+                "kid_name": k.name,
+                "dtype": CDtype,
+                "uses_splitk_reduce": uses_splitk_reduce,
+                "host_decl": (
+                    f"template void\n{k.name}<{CDtype}>(\n    aiter_tensor_t &XQ,\n"
+                    f"    aiter_tensor_t &WQ,\n    aiter_tensor_t &Y{_A4W4_BPRESHUFFLE_HOST_EXTRA});\n"
+                ),
+            }
+        )
+
+
+def gen_a4w4_bpreshuffle_co_instance(
+    cg, k, traits_header, kargs_name, instance_impl_preamble, **_unused
+):
+    """Host launcher of one pre-compiled a4w4 kid.
+
+    The device code is gen_co/gfx950/a4w4_bpreshuffle/<k.name>.co (build_co.py --arch gfx950),
+    loaded at runtime by opus_co_launch_gfx950.cuh; no device TU.
+    Split-K (variant "sk"): splitK = S segments of K, resolved by the caller
+    (aiter/ops/opus/gemm_op_a4w4.py); S > 1: the blocks write fp32 partials to a
+    caller-owned workspace of opus_mxfp4_bpreshuffle_sk_ws_numel() elements and
+    splitk_reduce_kernel (splitk_reduce_gfx950.cuh) sums them into Y.
+    """
+    from opus_gemm_common import A4W4_BPRESHUFFLE_CO_DIR, A4W4_BPRESHUFFLE_CO_MODE
+
+    A4W4_BPRESHUFFLE_KARGS_BYTES = (
+        136  # sizeof(opus_gemm_mxfp4_bpreshuffle_kargs_gfx950), as build_co.py checks
+    )
+
+    variant = k.co_variant
+    mode = A4W4_BPRESHUFFLE_CO_MODE[variant]
+    if mode == 2:
+        mode_code = f"""const int S = splitK < 1 ? 1 : splitK;
+    // S <= K / {k.B_K} first: S * {k.B_K} below stays within K.
+    AITER_CHECK(K / {k.B_K} >= S, "{k.name}: K / {k.B_K} must be >= splitK (K=", K, " splitK=", S, ")");
+    AITER_CHECK(K % (S * {k.B_K}) == 0, "{k.name}: K=", K, " is not a multiple of splitK * {k.B_K} (splitK=", S, ")");
+    kargs.split_k = S;
+    AITER_CHECK(tiles64 * S <= INT32_MAX, "{k.name}: ", tiles64 * S, " blocks exceed int32 (M=", M, " N=", N,
+                " batch=", batch, " splitK=", S, ")");
+    grid_x = tiles * S;
+    if (S > 1) {{
+        AITER_CHECK(workspace.has_value(), "{k.name}: splitK > 1 requires a workspace");
+        const size_t ws_numel = opus_mxfp4_bpreshuffle_sk_ws_numel(M, N, batch, S, {k.B_M}, {k.B_N});
+{_A4W4_BPRESHUFFLE_REDUCE_LIMIT.format(name=k.name, numel="ws_numel")}
+        kargs.ptr_ws = opus_validate_workspace(workspace.value(), XQ, AITER_DTYPE_fp32, ws_numel, 256, "{k.name}");
+    }}"""
+        reduce_code = f"""
+    if (kargs.split_k > 1)
+        splitk_reduce_kernel<16, 64, __bf16, false, __bf16, true>
+            <<<dim3((N + 1023) / 1024, batch * M), dim3(64), 0, stream>>>(
+                kargs.ptr_ws, reinterpret_cast<__bf16*>(Y.data_ptr()), kargs.split_k, M, N, batch,
+                (M + {k.B_M} - 1) / {k.B_M} * {k.B_M}, (N + {k.B_N} - 1) / {k.B_N} * {k.B_N}, nullptr, 0);"""
+    else:
+        reduce_code = ""
+        mode_code = f"""AITER_CHECK(splitK <= 1, "{k.name} does not split K (splitK=", splitK, ")");"""
+        if mode == 0:  # persistent: at most one block per CU
+            mode_code += "\n    grid_x = tiles < cus ? tiles : cus;"
+    kargs_code = _a4w4_bpreshuffle_kargs(k, kargs_name, k.B_M, k.B_N)
+    signature = _A4W4_BPRESHUFFLE_SIGNATURE.format(name=k.name)
+    INSTANCE_IMPL = f"""{instance_impl_preamble()}
+#include "{traits_header}"
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__HIPCC_RTC__)
+#include "opus_gemm_common.cuh"
+#include "gfx950/opus_co_launch_gfx950.cuh"
+{signature}
+{{{kargs_code}
+    kargs.stride_b = K / 2;  // row stride of the unshuffled B (bytes)
+    const int64_t tiles64 = (int64_t)((M + {k.B_M} - 1) / {k.B_M}) * ((N + {k.B_N} - 1) / {k.B_N}) * batch;
+    AITER_CHECK(tiles64 <= INT32_MAX, "{k.name}: ", tiles64, " tiles exceed int32 (M=", M, " N=", N, " batch=", batch, ")");
+    const int tiles = (int)tiles64;
+    const int cus = (int)get_num_cu_func();
+    (void)cus;
+    int grid_x = tiles;
+    kargs.split_k = 1;
+    kargs.ptr_ws = nullptr;
+    {mode_code}
+    kargs.grid_blocks = grid_x;
+    static AiterAsmKernelFast& kernel = opus_gfx950_co::co_kernel("{k.name}", "{k.name}.co", "{A4W4_BPRESHUFFLE_CO_DIR}");
+    opus_co_launch_gfx950<{A4W4_BPRESHUFFLE_KARGS_BYTES}>(kernel, dim3(grid_x), dim3({k.BLOCK_SIZE}), kargs, stream);{reduce_code}
+}}
+#endif // launcher only on regular host pass
+"""
+    write_if_changed(os.path.join(cg.impl_path, f"{k.name}.cuh"), INSTANCE_IMPL)
+    # No device TU of its own: a split-K kid still needs the shared reduce TU.
+    _record_a4w4_bpreshuffle_host(cg, k, uses_splitk_reduce=mode == 2)
+
+
+def gen_a4w4_bpreshuffle_small_instance(
+    cg,
+    k,
+    traits_header,
+    pipeline_header,
+    kernel_func,
+    traits_name,
+    kargs_name,
+    instance_impl_preamble,
+    **_unused,
+):
+    """Launcher + device instantiation of one small-tile a4w4 kid (JIT-built).
+
+    splitK = S > 1: the blocks write fp32 partial tiles, splitk_reduce_kernel
+    (splitk_reduce_gfx950.cuh) sums them into Y. Caller-owned fp32 workspace:
+    [256 B: opus_splitk_ws_handle][S][batch][padded_M][padded_N] partials; the
+    handle the kernel reads the partials pointer from is written in stream order.
+    """
+    from opus_gemm_common import A4W4_BPRESHUFFLE_SMALL_CFG_OF
+
+    bm, bn, d, ks = A4W4_BPRESHUFFLE_SMALL_CFG_OF[k.name]
+    traits = f"{traits_name}<{bm}, {bn}, {d}, {ks}>"
+    kargs_code = _a4w4_bpreshuffle_kargs(k, kargs_name, bm, bn)
+    signature = _A4W4_BPRESHUFFLE_SIGNATURE.format(name=k.name)
+    INSTANCE_IMPL = f"""{instance_impl_preamble()}
+#ifdef OPUS_FUSED_HOST_TU
+#include "{traits_header}"
+template<class Traits>
+__global__ __launch_bounds__(256, 1) void {kernel_func}({kargs_name} kargs);
+#else
+#include "{pipeline_header}"
+#endif
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__HIPCC_RTC__)
+#include "opus_gemm_common.cuh"
+#include <cstdint>
+{signature}
+{{{kargs_code}
+    const int S = splitK < 1 ? 1 : splitK;
+    AITER_CHECK(K / {k.B_K} >= S, "{k.name}: K / {k.B_K} must be >= splitK (K=", K, " splitK=", S, ")");
+    kargs.split_k = S;
+    const int tm = (M + {bm} - 1) / {bm}, tn = (N + {bn} - 1) / {bn};
+    // grid = (tn, tm, batch * S): y and z within hipDeviceProp_t::maxGridSize.
+    AITER_CHECK(tm <= 65536 && (int64_t)batch * S <= 65536,
+                "{k.name}: launch grid needs ceil(M / {bm}) <= 65536 and batch * splitK <= 65536 (M=",
+                M, " batch=", batch, " splitK=", S, ")");
+    // The kernel binds each scale from the tile's first 32-row block to the last
+    // block of the matrix, and holds that byte count in an int.
+    AITER_CHECK((int64_t)((M + 31) / 32) * kargs.stride_sfa <= INT32_MAX &&
+                    (int64_t)((N + 31) / 32) * kargs.stride_sfb <= INT32_MAX,
+                "{k.name}: the scales of one tile run to the end of the matrix, over the 2 GiB buffer "
+                "range the kernel addresses (needs ceil(M / 32) * K <= ", INT32_MAX,
+                " and ceil(N / 32) * K <= ", INT32_MAX, ", got M=", M, " N=", N, " K=", K, ")");
+    if (S == 1) {{
+        {kernel_func}<{traits}><<<dim3(tn, tm, batch), dim3(256), 0, stream>>>(kargs);
+        return;
+    }}
+    AITER_CHECK(workspace.has_value(), "{k.name}: splitK > 1 requires a workspace");
+    const int padded_m = tm * {bm}, padded_n = tn * {bn};
+    const size_t partial_numel = (size_t)S * batch * padded_m * padded_n;
+{_A4W4_BPRESHUFFLE_REDUCE_LIMIT.format(name=k.name, numel="partial_numel").replace("        ", "    ")}
+    char* ws = static_cast<char*>(opus_validate_workspace(
+        workspace.value(), XQ, AITER_DTYPE_fp32, 64 + partial_numel, 256, "{k.name}"));
+    // opus_splitk_ws_handle::ptr (the kernel does not read .bytes), as two dword
+    // memsets so the write is stream-ordered and graph-capturable.
+    const uint64_t partials = reinterpret_cast<uintptr_t>(ws + 256);
+    HIP_CALL(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(ws),
+                               static_cast<int>(static_cast<uint32_t>(partials)), 1, stream));
+    HIP_CALL(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(ws + 4),
+                               static_cast<int>(static_cast<uint32_t>(partials >> 32)), 1, stream));
+    kargs.ws_handle = reinterpret_cast<const opus_splitk_ws_handle*>(ws);
+    {kernel_func}<{traits}><<<dim3(tn, tm, batch * S), dim3(256), 0, stream>>>(kargs);
+    splitk_reduce_kernel<16, 64, __bf16, false, __bf16, true>
+        <<<dim3((N + 1023) / 1024, batch * M), dim3(64), 0, stream>>>(
+            ws + 256, reinterpret_cast<__bf16*>(Y.data_ptr()), S, M, N, batch,
+            padded_m, padded_n, nullptr, 0);
+}}
+#endif // launcher only on regular host pass
+"""
+    write_if_changed(os.path.join(cg.impl_path, f"{k.name}.cuh"), INSTANCE_IMPL)
+    _record_a4w4_bpreshuffle_host(cg, k)
+    for CDtype in k.output_dtypes:
+        cg._device_instantiations.append(
+            {
+                "kid_name": k.name,
+                "dtype": CDtype,
+                "device_decl": f"template __global__ void {kernel_func}<{traits}>({kargs_name});\n",
+                # splitK > 1 launches the shared reduce kernel (splitk_reduce TU).
+                "uses_splitk_reduce": True,
+            }
+        )
+
+
 # Every buffer view of an MXFP8 NT / NN / TT / TN kernel stays below this many bytes
 # (VIEW_MAX in the pipeline; the offsets past it reject a load or store).
 _MXFP8_VIEW_MAX = 0x7FFFFF00
@@ -3891,8 +4398,16 @@ register_emit("gfx950", "a8w8", gen_noscale_instance_gfx950)
 register_emit("gfx950", "a16w16_mono_tile", gen_mono_tile_instance)
 register_emit("gfx950", "a16w16_flatmm", gen_flatmm_instance)
 register_emit("gfx950", "a16w16_flatmm_splitk", gen_flatmm_splitk_instance)
+register_emit(
+    "gfx950", "a4w4_mxfp4_nt_bpreshuffle_co", gen_a4w4_bpreshuffle_co_instance
+)
+register_emit(
+    "gfx950", "a4w4_mxfp4_nt_bpreshuffle_small", gen_a4w4_bpreshuffle_small_instance
+)
 register_emit("gfx950", "a16w16_4wave", gen_a16w16_4wave_instance)
 register_emit("gfx950", "a16w16_4wave_ws", gen_a16w16_4wave_instance)
+register_emit("gfx950", "a4w4_mxfp4_nt_co", gen_a4w4_co_instance)
+register_emit("gfx950", "a4w4_mxfp4_nt_small", gen_a4w4_small_instance)
 
 
 def _register_bmm_emit(kernel_tag, fn, launcher_tile_mult):
