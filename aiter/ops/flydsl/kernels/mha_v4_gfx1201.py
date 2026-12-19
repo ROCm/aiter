@@ -53,6 +53,7 @@ def build_mha_v4(
     int8_qk,
     fp8_qk,
     var_divisor,
+    range_cols,
 ):
     """Specialize the WMMA loop for the compute tile and logical LUT geometry."""
     BLOCK_M, BLOCK_N = block_m, block_n
@@ -100,6 +101,7 @@ def build_mha_v4(
     # and finding the row maximum. Keep -inf sentinels unscaled.
     JENSEN = jensen
     SOL = sol
+    RANGE_COLS = range_cols
     PRE_SCALE = SCALED_QK or SOL or scale <= 0.0
     SM_SCALE_LOG2E = LOG2E if PRE_SCALE else scale * LOG2E
     LN2 = math.log(2.0)
@@ -431,7 +433,7 @@ def build_mha_v4(
                     s_accs[acc] = s_accs[acc].to(fx.Float32)
             return flatten_scores(s_accs, num_s_accs=NUM_S_ACCS)
 
-        def advance(state, kv_block_start, pooled):
+        def advance(state, kv_block_start, pooled, stop=None):
             m_running, l_running = state[0], state[1]
             o_accs = [state[2 + i] for i in range_constexpr(D_CHUNKS)]
             if const_expr(pooled):
@@ -491,11 +493,16 @@ def build_mha_v4(
                 else:
                     last_bias = full_bias
                 for group in range_constexpr(BLOCK_N // 32):
-                    word = lut_read(Bitmap, base + group)
+                    # A 32-column range may end halfway through this 64-column tile.
+                    if const_expr(RANGE_COLS > 0):
+                        live = kv_block_start + group * 32 < stop
+                        word = lut_read(Bitmap, live.select(base + group, base))
+                    else:
+                        word = lut_read(Bitmap, base + group)
                     for j in range_constexpr(16):
                         bit = fx.Int64(klane) * 8 + (j // 8) * 16 + j % 8
                         col = kv_block_start + group * 32 + bit
-                        skip = (((word >> bit) & 1) != fx.Int64(0)) | (col >= cols)
+                        skip = (((word >> bit) & 1) != fx.Int64(0)) | (col >= stop)
                         bias = (col == cols - 1).select(last_bias, full_bias)
                         r = group * 16 + j
                         s_raw[r] = skip.select(c_neg_inf, s_raw[r] + bias)
@@ -616,25 +623,64 @@ def build_mha_v4(
         init_args = [c_neg_inf, c_zero_f] + [c_zero_v8f32 for _ in range(D_CHUNKS)]
         if const_expr(not SPARSE):
             init_args += fetch_v(fx.Int64(0))
-        for step, state in range(fx.Int64(0), steps, fx.Int64(1), init=init_args):
-            if const_expr(SPARSE):
-                col = lut_read(Indices, first + step // PARTS)
-                valid_col = (col >= fx.Int64(0)) & (col < cols)
-                kv_block_start = (
-                    valid_col.select(col, fx.Int64(0)) * KV_TILE
-                    + (step % PARTS) * BLOCK_N
-                )
-            else:
-                kv_block_start = step * BLOCK_N
+        if const_expr(RANGE_COLS > 0):
+            pitch = ((cols + KV_TILE - 1) // KV_TILE) * (KV_TILE // 32)
+            bitmap_row = fx.Int64(row_id) * pitch
+            # Carry the merged FP32 state and the next sorted LUT offset.
+            for segment, merged in range(
+                fx.Int64(0), cols, fx.Int64(RANGE_COLS), init=init_args + [fx.Int64(0)]
+            ):
+                lo = fx.Int64(segment)
+                hi = (lo + RANGE_COLS < cols).select(lo + RANGE_COLS, cols)
+                cursor = merged[2 + D_CHUNKS]
+                for j0, pos in range(lo, hi, fx.Int64(32), init=[cursor]):
+                    bits = fx.Int32(lut_read(Bitmap, bitmap_row + fx.Int64(j0) // 32))
+                    next_pos = yield [pos[0] + fx.Int64(fx.ctpop(bits))]
+                total = valid.select(count, fx.Int64(0))
+                stop = (next_pos < total).select(next_pos, total)
+                for i, state in range(
+                    cursor * PARTS, stop * PARTS, fx.Int64(1), init=init_args
+                ):
+                    col = lut_read(Indices, first + fx.Int64(i) // PARTS)
+                    ok = (col >= lo) & (col < hi)
+                    start = (
+                        ok.select(col, lo) * KV_TILE + (fx.Int64(i) % PARTS) * BLOCK_N
+                    )
+                    exact = yield advance(state, start, False)
+                end = (stop - cursor == hi - lo).select(lo, hi)
+                for j, state in range(lo, end, fx.Int64(BLOCK_N), init=exact):
+                    local = yield advance(state, fx.Int64(j), True, hi)
+                peak = _fmax(merged[0], local[0])
+                prev = fx.exp2((merged[0] - peak) * c_sm_scale_log2e, fastmath="fast")
+                curr = fx.exp2((local[0] - peak) * c_sm_scale_log2e, fastmath="fast")
+                updates = [peak, merged[1] * prev + local[1] * curr]
+                left = Vec.from_elements([prev], fx.Float32).broadcast_to(8)
+                right = Vec.from_elements([curr], fx.Float32).broadcast_to(8)
+                for dc in range_constexpr(D_CHUNKS):
+                    updates.append(merged[2 + dc] * left + local[2 + dc] * right)
+                result = yield updates + [stop]
+        else:
+            for step, state in range(fx.Int64(0), steps, fx.Int64(1), init=init_args):
+                if const_expr(SPARSE):
+                    col = lut_read(Indices, first + step // PARTS)
+                    valid_col = (col >= fx.Int64(0)) & (col < cols)
+                    kv_block_start = (
+                        valid_col.select(col, fx.Int64(0)) * KV_TILE
+                        + (step % PARTS) * BLOCK_N
+                    )
+                else:
+                    kv_block_start = step * BLOCK_N
 
-            result = yield advance(state, kv_block_start, False)
+                result = yield advance(state, kv_block_start, False)
 
-        if const_expr(SOL):
-            # The second pass continues the exact pass's online softmax.
-            end = (valid & (count == cols)).select(fx.Int64(0), cols)
-            for start, state in range(fx.Int64(0), end, fx.Int64(BLOCK_N), init=result):
-                corrected = yield advance(state, fx.Int64(start), True)
-            result = corrected
+            if const_expr(SOL):
+                # The second pass continues the exact pass's online softmax.
+                end = (valid & (count == cols)).select(fx.Int64(0), cols)
+                for start, state in range(
+                    fx.Int64(0), end, fx.Int64(BLOCK_N), init=result
+                ):
+                    corrected = yield advance(state, fx.Int64(start), True, cols)
+                result = corrected
 
         denom = result[1]
         if const_expr((SPARSE and not SOL) or HAS_LENGTHS or THD or SPLIT):

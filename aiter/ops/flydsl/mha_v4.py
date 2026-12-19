@@ -36,6 +36,7 @@ def _get_kernel(
     fp8_v,
     int8_qk,
     fp8_qk,
+    range_cols,
 ):
     # Keep compiled handles local to the device that compiled them.
     return build_mha_v4(
@@ -60,6 +61,7 @@ def _get_kernel(
         int8_qk,
         fp8_qk,
         SOL_ATTN_FP8_VAR_DIVISOR,
+        range_cols,
     )
 
 
@@ -107,6 +109,7 @@ def _launch_mha_v4_bf16(
     q_tile=0,
     kv_tile=64,
     order=None,
+    range_cols=0,
     mean_k_var=None,
     pooled=None
 ):
@@ -206,6 +209,7 @@ def _launch_mha_v4_bf16(
             fp8_v,
             scaled_qk and q.dtype == torch.int8,
             scaled_qk and q.dtype == torch.float8_e4m3fn,
+            range_cols,
         )
         # A zero-capacity LUT has no columns and never dereferences indices.
         dummy = dst

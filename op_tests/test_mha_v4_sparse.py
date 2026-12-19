@@ -4230,6 +4230,92 @@ def test_mha_v4_gfx1201_sol(tile, n, hq, fp8_v):
         packed({**plan, "mean_v": plan["mean_v"].float()})
 
 
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 Sol-Attn KV ranges")
+@parametrize("tile", [(64, 64), (256, 64), (256, 128)])
+def test_mha_v4_gfx1201_sol_ranges(tile):
+    from aiter.test_mha_common import sol_attn_ref
+
+    torch.manual_seed(684)
+    tm, tn = tile
+    n = 65 * tn + 13
+    q, k, v = [
+        torch.randn(1, length, heads, 128, device="cuda", dtype=torch.bfloat16)
+        for length, heads in [(tm + 1, 4), (n, 2), (n, 2)]
+    ]
+    formats = (AttentionFormat.BF16,) * 3
+    modes = (AttentionScaleMode.NONE,) * 3
+    # Adjacent ranges alternate between exact-only and pooled-only.
+    mask = torch.rand(1, 4, 2, 66, device=q.device) > 0.6
+    mask[:, 0, :, :32] = True
+    mask[:, 0, :, 32:64] = False
+    mask[:, 1] = False
+    mask[:, 2] = True
+    mask[:, 3, :, 31:33] = True
+    plan = sol_prepare(
+        q, k, v, beta=None, BLOCK_M=tm, BLOCK_N=tn, num_heads=4, block_attn_mask=mask
+    )
+
+    def packed(tokens):
+        return mha_v4_packed(
+            q,
+            k,
+            v,
+            q,
+            k,
+            v,
+            *formats,
+            *modes,
+            kv_block_indices=plan["kv_block_indices"],
+            lut_start=plan["lut_start"],
+            lut_count=plan["lut_count"],
+            mean_k=plan["mean_k"],
+            mean_v=plan["mean_v"],
+            block_bitmap=plan["block_bitmap"],
+            block_tile=tile,
+            sorted_dispatch=True,
+            softmax_scale=0.125,
+            kv_range_tokens=tokens,
+            return_lse=True,
+        )
+
+    ref, ref_lse = sol_attn_ref(
+        q.float(),
+        k.float(),
+        v.float(),
+        plan["block_attn_mask"],
+        plan["mean_k"],
+        plan["mean_v"],
+        tm,
+        tn,
+        softmax_scale=0.125,
+    )
+    for tokens in (32 * tn, 64 * tn):
+        out, lse = packed(tokens)
+        torch.testing.assert_close(out.float(), ref.float(), atol=0.01, rtol=0.01)
+        torch.testing.assert_close(lse, ref_lse, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(packed(96 * tn), packed(0), atol=0, rtol=0)
+    for tokens in (-32 * tn, 31 * tn, 32 * tn + 1):
+        with expect_raises(ValueError, match="kv_range_tokens"):
+            packed(tokens)
+
+    def raw(tokens):
+        return mha_v4_sol(
+            q,
+            k,
+            v,
+            *formats,
+            beta=0.4,
+            block_tile=tile,
+            kv_range_tokens=tokens,
+            return_lse=True,
+        )
+
+    one, one_lse = raw(0)
+    out, lse = raw(32 * tn)
+    torch.testing.assert_close(out, one, atol=0.01, rtol=0.01)
+    torch.testing.assert_close(lse, one_lse, atol=2e-5, rtol=2e-5)
+
+
 @skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 FP8 rotation")
 def test_mha_v4_gfx1201_rotation():
     torch.manual_seed(819)
