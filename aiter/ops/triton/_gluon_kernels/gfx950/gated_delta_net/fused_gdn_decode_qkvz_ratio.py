@@ -5,7 +5,8 @@
 head ratio, gfx950. One program per (token, key-head group); the group's RATIO
 ``[V, K]`` state tiles pass through registers in row chunks, with ``NUM_BUFFERS``
 chunk loads in flight. Supports the interleaved (Qwen3-Next) and flat (Qwen3.5/3.8) qkvz
-packings and slot-strided state pools; generalises the ratio-2 kernels in
+packings and slot-strided state pools, a SiLU or sigmoid output gate, and zeroed
+output rows for padded rows; generalises the ratio-2 kernels in
 ``fused_gdn_decode_qkvz.py``."""
 
 from triton.experimental import gluon
@@ -144,6 +145,35 @@ def _gate_loads(
 
 
 @gluon.jit
+def _output_gate(gate, GATE_SIGMOID: gl.constexpr):
+    """The gate factor of the gated RMSNorm: SiLU(z) or sigmoid(z)."""
+    if GATE_SIGMOID:
+        factor = _sigmoid(gate)
+    else:
+        factor = _silu(gate)
+    return factor
+
+
+@gluon.jit
+def _zero_rows(
+    Output,
+    row,
+    V: gl.constexpr,
+    HEADS: gl.constexpr,
+    HP2: gl.constexpr,
+    NW: gl.constexpr,
+):
+    """Write zeros to the HEADS output rows of a padded row's group, the value
+    that the gated RMSNorm gives for a zero core output."""
+    out_layout: gl.constexpr = _epilogue_layout(V, HP2, NW)
+    head = gl.arange(0, HP2, layout=gl.SliceLayout(1, out_layout))
+    col = gl.arange(0, V, layout=gl.SliceLayout(0, out_layout))
+    live = (head[:, None] < HEADS) & (col[None, :] < V)
+    zeros = gl.zeros([HP2, V], gl.bfloat16, out_layout)
+    gl.store(Output + (row + head)[:, None] * V + col[None, :], zeros, mask=live)
+
+
+@gluon.jit
 def _epilogue(
     core_out,
     gate,
@@ -159,6 +189,7 @@ def _epilogue(
     HP2: gl.constexpr,
     NW: gl.constexpr,
     HAS_FP8: gl.constexpr,
+    GATE_SIGMOID: gl.constexpr,
 ):
     """Gated RMSNorm, plus optional FP8, of the HEADS core outputs staged in
     ``core_out`` ([HP2 * V] LDS), one head per warp row."""
@@ -176,7 +207,7 @@ def _epilogue(
         core
         * rms[:, None]
         * weight.to(gl.float32)[None, :]
-        * _silu(gate.to(gl.float32))
+        * _output_gate(gate.to(gl.float32), GATE_SIGMOID)
     ).to(gl.bfloat16)
     out_offset = (row + head)[:, None] * V + col[None, :]
     gl.store(Output + out_offset, normalized, mask=live)
@@ -234,12 +265,16 @@ def _decode_group_ratio(
     HAS_QSL: gl.constexpr,
     NUM_BUFFERS: gl.constexpr = 4,
     BA_KSPLIT: gl.constexpr = 1,
+    GATE_SIGMOID: gl.constexpr = False,
+    ZERO_PADDED: gl.constexpr = False,
 ):
     """One program per (token, key-head group). Rows with an empty ``QueryStartLoc`` segment (``HAS_QSL``) or ``PAD_SLOT_ID`` are
-    padded and skipped; ``conv_*_stride``
+    padded and skipped; with ``ZERO_PADDED`` their output rows are written with
+    zeros. ``conv_*_stride``
     / ``ssm_slot_stride`` are the element strides of the (possibly paged) pools, and
     ``proj_row_stride`` / ``ba_row_stride`` the token-row strides of the projections.
-    ``State`` is fp32 or bf16; the update runs in fp32 and is stored in its dtype."""
+    ``State`` is fp32 or bf16; the update runs in fp32 and is stored in its dtype.
+    ``GATE_SIGMOID`` selects a sigmoid output gate in place of SiLU."""
     gl.static_assert(VH == RATIO * KH, "VH must be RATIO * KH")
     gl.static_assert(RATIO >= 1, "RATIO must be positive")
     gl.static_assert(K % (KL * KS) == 0, "KL lanes x KS elements must tile K")
@@ -251,13 +286,18 @@ def _decode_group_ratio(
     gl.static_assert(
         CONV_P2 >= conv_width, "CONV_P2 must cover the group's conv channels"
     )
+    HP2: gl.constexpr = 1 if RATIO == 1 else (2 if RATIO == 2 else 4)
     # Kept nested: HAS_QSL is constexpr, so the loads exist only in variants that
     # take a query_start_loc (the pointer is a placeholder otherwise).
     if HAS_QSL:  # noqa: SIM102
         if gl.load(QueryStartLoc + token + 1) - gl.load(QueryStartLoc + token) == 0:
+            if ZERO_PADDED:
+                _zero_rows(Output, token * VH + group * RATIO, V, RATIO, HP2, NW)
             return
     slot = gl.load(Indices + token).to(gl.int64)
     if slot == PAD_SLOT_ID:
+        if ZERO_PADDED:
+            _zero_rows(Output, token * VH + group * RATIO, V, RATIO, HP2, NW)
         return
 
     # Phase 1: issue every independent load before the first wait.
@@ -273,7 +313,6 @@ def _decode_group_ratio(
     gl.static_assert(V % RC == 0, "a chunk must not straddle two heads")
     NCH: gl.constexpr = RATIO * V // RC
     NPRE: gl.constexpr = NUM_BUFFERS if NUM_BUFFERS < NCH else NCH  # noqa: FURB136
-    HP2: gl.constexpr = 1 if RATIO == 1 else (2 if RATIO == 2 else 4)
     crow = gl.arange(0, RC, layout=gl.SliceLayout(1, tile_layout))
     chunk_offset = crow[:, None] * K + k[None, :]
     bs = ()
@@ -405,4 +444,5 @@ def _decode_group_ratio(
         HP2,
         NW,
         HAS_FP8,
+        GATE_SIGMOID,
     )
