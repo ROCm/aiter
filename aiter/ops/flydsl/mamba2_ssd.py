@@ -13,7 +13,6 @@ per kernel from measured defaults; ``AITER_MAMBA2_AUTOTUNE=1`` tunes them once
 per shape bucket instead.
 """
 
-import collections
 import functools
 import itertools
 import math
@@ -239,30 +238,9 @@ class _Layout:
     dst: torch.Tensor | None  # padded position of each token; None if no padding
 
 
-_LAYOUTS = collections.OrderedDict()  # (kind, ...) -> _Layout, most recent last
-_MAX_LAYOUTS = 64
-
-
-def _cached_layout(key, build):
-    """Layouts are keyed by value (cu_seqlens contents, not the tensor, which
-    callers may refill). A miss builds device tensors, so it must not happen
-    while a CUDA graph is being captured."""
-    if key in _LAYOUTS:
-        _LAYOUTS.move_to_end(key)
-        return _LAYOUTS[key]
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError(
-            "mamba_chunk_scan_combined: run it once eagerly with the same shapes "
-            "and cu_seqlens before capturing a CUDA graph"
-        )
-    _LAYOUTS[key] = build()
-    if len(_LAYOUTS) > _MAX_LAYOUTS:
-        _LAYOUTS.popitem(last=False)
-    return _LAYOUTS[key]
-
-
-def _build_layout(cu, chunk_size, device):
-    """cu: cu_seqlens as a Python list."""
+@functools.lru_cache(maxsize=64)
+def _cached_packed_layout(cu, chunk_size, device):
+    """cu: cu_seqlens as a tuple. Keyed by value, as callers may refill the tensor."""
     lens = [e - s for s, e in itertools.pairwise(cu)]
     if cu[0] != 0 or min(lens) < 0:
         raise ValueError("cu_seqlens must start at 0 and never decrease")
@@ -284,15 +262,20 @@ def _packed_layout(cu_seqlens, chunk_size):
             "mamba_chunk_scan_combined: packed sequences are not supported "
             "inside CUDA graph capture"
         )
-    cu = cu_seqlens.tolist()  # one host sync per call
-    key = ("packed", tuple(cu), chunk_size, cu_seqlens.device)
-    return _cached_layout(key, lambda: _build_layout(cu, chunk_size, cu_seqlens.device))
+    cu = tuple(cu_seqlens.tolist())  # one host sync per call
+    return _cached_packed_layout(cu, chunk_size, cu_seqlens.device)
 
 
 def _uniform_layout(batch, seqlen, chunk_size, device):
-    cu = [b * seqlen for b in range(batch + 1)]
-    key = ("uniform", batch, seqlen, chunk_size, device)
-    return _cached_layout(key, lambda: _build_layout(cu, chunk_size, device))
+    """Equal-length rows. Not cached: built from device ops alone, so a CUDA graph
+    records it like any intermediate instead of pointing into a cache."""
+    per_seq = -(-seqlen // chunk_size)
+    seq_chunks = torch.arange(batch + 1, dtype=torch.int32, device=device) * per_seq
+    dst = None
+    if seqlen % chunk_size:
+        rows = torch.arange(batch, device=device)[:, None] * (per_seq * chunk_size)
+        dst = (rows + torch.arange(seqlen, device=device)).flatten()
+    return _Layout(batch * seqlen, batch * per_seq * chunk_size, seq_chunks, dst)
 
 
 def _pad(t, layout):
@@ -307,14 +290,15 @@ def _unpad(t, layout):
 
 
 def _check_buffers(
-    num_tokens, num_heads, head_size, num_groups, state_size, num_chunks
+    num_tokens, num_heads, head_size, num_groups, state_size, num_chunks, num_seqs
 ):
     # Buffer descriptors use 32-bit byte offsets over the whole buffer.
     largest = max(
         num_tokens * num_heads * head_size * 2,
         num_tokens * num_groups * state_size * 2,
         num_heads * num_tokens * 4,
-        num_heads * num_chunks * head_size * state_size * 4,  # fp32 in the backward
+        # chunk and final states, fp32 in the backward
+        num_heads * max(num_chunks, num_seqs) * head_size * state_size * 4,
     )
     if largest >= _MAX_BUFFER_BYTES:
         raise ValueError(
@@ -583,13 +567,24 @@ def _forward(x, dt, a, b, c, d, init_state, layout, chunk_size, config):
 _BWD_CHUNK = 64
 
 
+def _bwd_chunk(num_tokens, num_heads, head_size, state_size, chunk_size):
+    """Smallest sub-chunk whose fp32 states stay within the buffer limit; the
+    forward chunk itself always does (``_check_buffers``)."""
+    chunk_state_bytes = num_heads * head_size * state_size * 4
+    for sub in range(_BWD_CHUNK, chunk_size, _BWD_CHUNK):
+        state_bytes = num_tokens // sub * chunk_state_bytes
+        if chunk_size % sub == 0 and state_bytes < _MAX_BUFFER_BYTES:
+            return sub
+    return chunk_size
+
+
 def _backward(x, dt, a, b, c, d, init_state, dout, dfinal, layout, chunk_size, config):
     """Chunk states (fp32) and state gradients come from the pass_state kernel run
     both ways; the per-chunk gradients are computed from them in torch."""
-    if _BWD_CHUNK and chunk_size % _BWD_CHUNK == 0 and chunk_size > _BWD_CHUNK:
-        split = chunk_size // _BWD_CHUNK  # sequences start on forward chunks
-        layout = replace(layout, seq_chunks=layout.seq_chunks * split)
-        chunk_size = _BWD_CHUNK
+    sub = _bwd_chunk(*x.shape, b.shape[2], chunk_size)
+    if sub != chunk_size:  # sequences start on forward chunks
+        layout = replace(layout, seq_chunks=layout.seq_chunks * (chunk_size // sub))
+        chunk_size = sub
     with torch.cuda.device(x.device):
         stream = fx.Stream(torch.cuda.current_stream(x.device))
         decay_ht, dt_ht = _chunk_cumsum(a, dt, chunk_size, stream, config)
@@ -633,6 +628,8 @@ class _ChunkScan(torch.autograd.Function):
     def forward(ctx, x, dt, a, b, c, d, init_state, layout, chunk_size, config):
         ctx.save_for_backward(x, dt, a, b, c, d, init_state)
         ctx.layout, ctx.chunk_size, ctx.config = layout, chunk_size, config
+        if x.shape[0] == 0:  # no tokens: the states pass through
+            return torch.empty_like(x), init_state.clone()
         return _forward(x, dt, a, b, c, d, init_state, layout, chunk_size, config)
 
     @staticmethod
@@ -640,6 +637,9 @@ class _ChunkScan(torch.autograd.Function):
         x, dt, a, b, c, d, init_state = ctx.saved_tensors
         dout = torch.zeros_like(x) if dout is None else dout.to(x.dtype).contiguous()
         dfinal = torch.zeros_like(init_state) if dfinal is None else dfinal.float()
+        if x.shape[0] == 0:
+            zeros = [torch.zeros_like(t) for t in (x, dt, a, b, c, d)]
+            return (*zeros, dfinal, None, None, None)
         grads = _backward(
             x,
             dt,
@@ -665,8 +665,14 @@ def _cu_seqlens(x, cu_seqlens, seq_idx):
     if batch != 1:
         raise ValueError("packed sequences (cu_seqlens / seq_idx) need batch size 1")
     if cu_seqlens is None:
-        counts = torch.bincount(seq_idx[0].long())
-        cu_seqlens = torch.cat([counts.new_zeros(1), counts.cumsum(0)])
+        if seq_idx.shape != x.shape[:2]:
+            raise ValueError(f"seq_idx must have shape {tuple(x.shape[:2])}")
+        # A sequence starts wherever the id changes; the ids need not count from 0.
+        ids = seq_idx[0]
+        starts = torch.nonzero(ids[1:] != ids[:-1])[:, 0] + 1
+        cu_seqlens = torch.cat(
+            [starts.new_zeros(1), starts, starts.new_full((1,), x.shape[1])]
+        )
     if cu_seqlens.dim() != 1 or cu_seqlens.numel() < 2 or cu_seqlens.device != x.device:
         raise ValueError("cu_seqlens must be 1-D with >= 2 entries, on x's device")
     return cu_seqlens
@@ -781,6 +787,7 @@ def mamba_chunk_scan_combined(
         B.shape[2],
         dstate,
         layout.num_tokens // chunk_size,
+        num_seqs,
     )
     if config is not None:
         config = {**default_config(headdim, dstate, chunk_size, nheads), **config}
@@ -788,22 +795,19 @@ def mamba_chunk_scan_combined(
     def flat(t):
         return _pad(t.reshape(num_tokens, *t.shape[2:]).contiguous(), layout)
 
-    if num_tokens == 0:
-        out, states = x.new_empty(x.shape), initial_states.float()
-    else:
-        out, states = _ChunkScan.apply(
-            flat(x),
-            flat(dt),
-            A.float().contiguous(),
-            flat(B),
-            flat(C),
-            d_head,
-            initial_states.float().contiguous(),
-            layout,
-            chunk_size,
-            config,
-        )
-        out = _unpad(out, layout).reshape(x.shape)
+    out, states = _ChunkScan.apply(
+        flat(x),
+        flat(dt),
+        A.float().contiguous(),
+        flat(B),
+        flat(C),
+        d_head,
+        initial_states.float().contiguous(),
+        layout,
+        chunk_size,
+        config,
+    )
+    out = _unpad(out, layout).reshape(x.shape)
     if D is not None and D.dim() == 2:
         out = out + (x * D.to(x.dtype)).to(out.dtype)
     if z is not None:
