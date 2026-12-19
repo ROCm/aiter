@@ -314,11 +314,12 @@ def make_ring_gemm1(
     q_cm=_G1_CM,
     act_rows=None,
     map_cm=None,
-    q_fp4=False
+    q_fp4=False,
+    situ=(1.0, 1.0),
 ):
-    """GEMM1 + ``act`` (gated_act_f32) + MXFP8 quant of one unit (``bm`` rows x ``tile_n // 2``
-    intermediate columns), traced in the kernel by the returned ``tile``; its output
-    m-tiles are ``tile_rows`` (default ``bm``) rows apart. ``tight`` (FusedStage1Knobs.epi_tight).
+    """GEMM1 + ``act`` (gated_act_f32; ``situ``: SiTUv2's (beta, linear_beta)) + MXFP8 quant of one unit
+    (``bm`` rows x ``tile_n // 2`` intermediate columns), traced in the kernel by the returned ``tile``; its
+    output m-tiles are ``tile_rows`` (default ``bm``) rows apart. ``tight`` (FusedStage1Knobs.epi_tight).
     ``act_rows`` (for m-tiles of at most that many rows): the unit of ``bm`` rows with its ring, DMA (the rows
     past the m-tile's are masked as ever), weight loads and K order, but only the first ``act_rows`` rows' MFMAs,
     activation, quantization and stores. ``map_cm``: the cache modifier of the srcmap slot word loads (activation
@@ -669,7 +670,12 @@ def make_ring_gemm1(
                     y.append(
                         [
                             gated_act_f32(
-                                gate[v], up[v], act, swiglu_limit, afn=bool(tight & 1)
+                                gate[v],
+                                up[v],
+                                act,
+                                swiglu_limit,
+                                afn=bool(tight & 1),
+                                situ=situ,
                             )
                             for v in range(4)
                         ]

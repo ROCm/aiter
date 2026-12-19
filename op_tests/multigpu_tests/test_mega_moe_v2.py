@@ -14,12 +14,14 @@ each call's route picked by forward(max_tokens=...). Accuracy against the fp32
 reference and the pinned staged route (uneven, idle, padded ranks), per-layer
 weight rebinding with interleaved staged calls, the 32-bit epoch wrap with zero
 rows, CUDA graph replay against eager, m_tile() against the m-tile each routed call
-launched, and paired timing against the staged route.
+launched, and paired timing against the staged route. On EP8 Kimi-K3 (a FUSED_ONLY_LAYOUTS layout) no routed
+call takes the staged route ([FUSED-ONLY]): the large-input route, built at the instance MTPR, takes every call
+above the small-input route; the staged route is still pinned as a reference.
 The fused routes need a layout of FUSED_LAYOUTS (mega_moe_config.py) on an
-8-XCD gfx950: DeepSeek-V4-Pro (--network v4_pro), Kimi-K2.6 (--network kimi_k26, a8w4 only) or DeepSeek-R1 / V3
-(--network r1_v3: R1 a4w4, V3 a8w4) on 8 ranks, DeepSeek-V4.1-Flash (--network v41_flash) on the rank counts
-listed there (EP8: 8 ranks, EP4: 4 ranks, EP2: 2 ranks), or MiniMax-M3.1 (--network m31) on 4 or 8 ranks,
-which has no large-input route.
+8-XCD gfx950: DeepSeek-V4-Pro (--network v4_pro), Kimi-K2.6 (--network kimi_k26, a8w4 only), DeepSeek-R1 / V3
+(--network r1_v3: R1 a4w4, V3 a8w4) or Kimi-K3 (--network kimi_k3_route: top-16, SiTUv2) on 8 ranks,
+DeepSeek-V4.1-Flash (--network v41_flash) on the rank counts listed there (EP8: 8 ranks, EP4: 4 ranks, EP2: 2
+ranks), or MiniMax-M3.1 (--network m31) on 4 or 8 ranks, which has no large-input route.
 With --quant a4w4 the default fused routes write an FP8 GEMM1 output where the staged route writes FP4,
 so they match to --rtol (0.25), not bit for bit. The M3.1 EP8 A4W4 --shared-in-only check instead opts into
 packed FP4 at both routed GEMMs and a fused MXFP8 shared expert.
@@ -45,6 +47,11 @@ staged route once through forward(); no other call takes the staged route (--sui
     torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite routes --network v41_flash --check-time-acc
     torchrun --nproc-per-node 2 test_mega_moe_v2.py --suite routes --network v41_flash --check-time-acc
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network v41_flash --quant a4w4
+    # Kimi-K3 EP8 (112 experts a rank, top-16, SiTUv2):
+    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network kimi_k3_route --mtpr 16384
+    # ... at MTPR 32768 (the large-input route at 32768 rows a rank), timed and checked against the staged route:
+    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network kimi_k3_route --quant a4w4 \
+        --mtpr 32768 --check-time-acc --time-bs 16384,16385,32768
     # V4.1-Flash's FP8 shared expert (shared_in) against routed + dense, bit for bit, and timed:
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network v41_flash --mtpr 4096 --shared-in-only
     # MiniMax-M3.1 EP4 / EP8 (SwiGLU-OAI), every built route on a BF16 combine wire:
@@ -2413,9 +2420,26 @@ def _shared_in_applies(args):
     )
 
 
+def _count_staged_routes(moe):
+    """[staged picks, picks] of the instance's _route from now on: forward's route choice, and every other caller of
+    _route (m_tile, _routed's route check), so a call can count more than once."""
+    counts = [0, 0]
+    route = moe._route
+
+    def counted(run_tokens, max_tokens, **kw):
+        chosen = route(run_tokens, max_tokens, **kw)
+        counts[0] += chosen[0] == ROUTE_STAGED
+        counts[1] += 1
+        return chosen
+
+    moe._route = counted
+    return counts
+
+
 def _run_routes(args, rank, world, device):
     ctx = _routes_instance(args, rank, world, device)
     moe = ctx.moe
+    staged_calls = _count_staged_routes(moe)
     if rank == 0:
         print(
             f"[SETUP] network={args.network} quant={args.quant} mtpr={moe.mtpr} small_m_mtpr={moe.small_m_mtpr} "
@@ -2467,6 +2491,18 @@ def _run_routes(args, rank, world, device):
         _routes_m_tile(ctx, args)
     _routes_timing(ctx, args)
     _barrier()
+    if moe._bundle_plan.fused_only:
+        # Every _route pick (forward, m_tile, _routed's route check); the pinned staged references make none.
+        total = torch.tensor(staged_calls[0], device=device)
+        dist.all_reduce(total)
+        if rank == 0:
+            print(
+                f"[FUSED-ONLY] route picks={staged_calls[1]} staged={int(total.item())} "
+                f"{'PASS' if not total.item() else 'FAIL'}",
+                flush=True,
+            )
+        if total.item():
+            ctx.failures.append("fused-only")
     if ctx.failures:
         raise AssertionError("FAILED: " + ", ".join(ctx.failures))
     if rank == 0:
@@ -3199,11 +3235,17 @@ def main():
                 f"[SKIP] the small- and large-input routes need gfx950, got {get_gfx()}"
             )
             return
-        if args.network not in ("v4_pro", "v41_flash", "kimi_k26", "m31", "r1_v3") or (
-            args.network == "kimi_k26" and args.quant != "a8w4"
-        ):
+        if args.network not in (
+            "v4_pro",
+            "v41_flash",
+            "kimi_k26",
+            "m31",
+            "r1_v3",
+            "kimi_k3_route",
+        ) or (args.network == "kimi_k26" and args.quant != "a8w4"):
             raise ValueError(
-                "--suite routes needs --network v4_pro, v41_flash, m31 or r1_v3, or kimi_k26 with --quant a8w4"
+                "--suite routes needs --network v4_pro, v41_flash, m31, r1_v3 or kimi_k3_route, or kimi_k26 with "
+                "--quant a8w4"
             )
         if args.shared_in_only and not _shared_in_applies(args):
             raise ValueError(
