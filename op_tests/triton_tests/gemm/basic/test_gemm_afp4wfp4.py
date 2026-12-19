@@ -389,10 +389,6 @@ def test_gemm_afp4_wfp4_preshuffle_bf16_splitk_output_dtype(
 ):
     if UNSHUFFLED_TRITON_ONLY:
         pytest.skip(f"Preshuffled MXFP4 GEMM is not supported on {DEVICE_ARCH}.")
-    if DEVICE_ARCH in gemm_afp4wfp4_module._GLUON_PRESHUFFLE_ARCHS:
-        # The gluon preshuffle kernel has no split-K at all, so it never
-        # allocates the partial buffer whose dtype is under test here.
-        pytest.skip(f"Split-K preshuffle is not launched on {DEVICE_ARCH}.")
     dtype = torch.bfloat16
     (
         x,
