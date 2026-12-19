@@ -11,22 +11,28 @@ import torch
 from aiter.ops.triton.utils._triton import arch_info
 
 
-def _prefer_flydsl(q, k, v, layout, scales, table, block_m, block_n):
-    # Only use the measured self-attention family and tile automatically.
-    # Keep strided views and contiguous copies on the same path so the
-    # quantization and rounding agree.
-    policy = table["flydsl"]
-    tile = table["fwd"]
+def _prefer_flydsl(q, k, v, layout, scales, policy, block_m, block_n):
+    # Use metadata only so views and their contiguous copies agree.
     if layout != "bshd" or q.shape[1] != k.shape[1]:
         return False
-    if scales is None and any(t.dtype != torch.bfloat16 for t in (q, k, v)):
+    seq, heads, dim = q.shape[1:]
+    if heads < policy["min_heads"] or seq > policy["max_seq"]:
         return False
-    return (
-        block_m == tile["BLOCK_M"]
-        and block_n == tile["BLOCK_N"]
-        and q.shape[-1] in policy["head_dims"]
-        and policy["min_seq"] <= q.shape[1] <= policy["max_seq"]
-    )
+    if scales is None:
+        if any(t.dtype != torch.bfloat16 for t in (q, k, v)):
+            return False
+        tile = policy["wrapper"]
+        return (
+            block_m == tile["BLOCK_M"]
+            and block_n == tile["BLOCK_N"]
+            and seq >= tile["min_seq"][str(dim)]
+        )
+    # Prequantized Q/K fix the scale groups. Include the V transpose cost.
+    for tile in policy["prequantized"]:
+        if (block_m, block_n) == (tile["BLOCK_M"], tile["BLOCK_N"]):
+            lower = tile["min_seq"].get(str(dim))
+            return lower is not None and seq >= lower and seq % tile["alignment"] == 0
+    return False
 
 
 def _supported(q, k, v, layout, causal, block_m, block_n):
@@ -70,7 +76,6 @@ def try_flydsl_sage(
     return_lse,
     v_dtype,
     config,
-    tables,
     scales=None,
     sm_scale=None,
     smooth_k=True,
@@ -86,17 +91,21 @@ def try_flydsl_sage(
             return None
     elif any(t is None or t.dtype != torch.float32 for t in scales):
         return None
+    if importlib.util.find_spec("flydsl") is None:
+        return None
+
+    from aiter.ops.triton.quant.sage_quant_gfx1201 import get_sage_quant_gfx1201_config
+
+    policy = get_sage_quant_gfx1201_config()["flydsl"]
+    # Only the high-precision wrapper can choose its own scale groups.
+    if config is None:
+        config = policy["wrapper"]
     block_m, block_n = config["BLOCK_M"], config["BLOCK_N"]
-    table = tables.get("gfx1201")
-    if table is None or "flydsl" not in table:
-        return None
     if mode != "1" and not _prefer_flydsl(
-        q, k, v, layout, scales, table, block_m, block_n
+        q, k, v, layout, scales, policy, block_m, block_n
     ):
         return None
-    if importlib.util.find_spec("flydsl") is None or not _supported(
-        q, k, v, layout, causal, block_m, block_n
-    ):
+    if not _supported(q, k, v, layout, causal, block_m, block_n):
         return None
 
     from aiter.ops.flydsl.sage_attn_gfx1201 import (
@@ -137,7 +146,7 @@ def try_flydsl_sage(
         causal=causal,
         block_m=block_m,
         block_n=block_n,
-        waves_per_eu=int(config.get("waves_per_eu", table["fwd"]["waves_per_eu"])),
+        waves_per_eu=int(config.get("waves_per_eu", policy["waves_per_eu"])),
         v_transposed=True,
         layout=layout,
         return_lse=return_lse,

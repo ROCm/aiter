@@ -139,6 +139,7 @@ class _FAv3SageWrapperFunc(torch.autograd.Function):
         batch, seqlen_q, num_q_heads, head_dim = map_dims(q.shape, bshd_map)
         _, seqlen_k, num_kv_heads, _ = map_dims(k.shape, bshd_map)
 
+        wrapper_config = config
         if config is None:
             config = get_sage_fwd_configs()
 
@@ -200,8 +201,7 @@ class _FAv3SageWrapperFunc(torch.autograd.Function):
                 causal=causal,
                 return_lse=return_lse,
                 v_dtype=v_dtype,
-                config=config,
-                tables=_SAGE_FWD_TABLES,
+                config=wrapper_config,
                 sm_scale=softmax_scale,
                 smooth_k=smooth_k,
             )
@@ -337,7 +337,8 @@ def fav3_sage_wrapper_func(
 
     On gfx1201, eager calls select FlyDSL or Triton by shape. Set
     AITER_SAGE_GFX1201_FLYDSL=0 for Triton or 1 to request FlyDSL for any
-    supported shape. Neither setting changes the quantization blocks.
+    supported shape. Without an explicit config the fused FlyDSL path uses
+    its own quantization blocks. Pass a config to fix the scale grouping.
 
     This function accepts high-precision (BF16/FP32) tensors and internally
     quantizes them to Int8/BF16 for computation. The output and gradients remain
@@ -528,7 +529,6 @@ def fav3_sage_func(
             return_lse=return_lse,
             v_dtype=v.dtype,
             config=config,
-            tables=_SAGE_FWD_TABLES,
             scales=(q_descale, k_descale, v_descale),
         )
         if result is not None:

@@ -18,6 +18,11 @@ _LOGGER = AiterTritonLogger()
 _LOG2E = 1.4426950408889634
 
 
+def get_sage_quant_gfx1201_config():
+    directory = resolve_config_dir("quant", "SAGE_QUANT_GFX1201", backend="triton")
+    return load_config_json(f"{directory}/DEFAULT.json", required=True)
+
+
 def _dims(t, layout):
     """(batch, seq, heads, head_dim) and the matching strides of ``t``."""
     if layout == "bshd":
@@ -75,8 +80,7 @@ def sage_quant_gfx1201(
     if v_dtype != torch.float8_e4m3fn:
         raise ValueError("V output must use FP8 E4M3")
     _LOGGER.info("SAGE_QUANT_GFX1201: q=%s k=%s layout=%s", q.shape, k.shape, layout)
-    directory = resolve_config_dir("quant", "SAGE_QUANT_GFX1201", backend="triton")
-    config = load_config_json(f"{directory}/DEFAULT.json", required=True)
+    config = get_sage_quant_gfx1201_config()
     blocks_per_program = config["quant"]["KB"]
     (batch, seq_q, heads, head_dim), q_strides = _dims(q, layout)
     (_, seq_k, kv_heads, head_dim_k), k_strides = _dims(k, layout)

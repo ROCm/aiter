@@ -1917,9 +1917,8 @@ def test_route_return_lse_from_fav3_sage_wrapper(monkeypatch):
     kb = kb.repeat_interleave(qb.shape[1] // kb.shape[1], dim=1)
     ref_lse = torch.logsumexp(qb @ kb.transpose(-1, -2) * 128**-0.5, dim=-1)
     assert lse.shape == ref_lse.shape
-    # The two paths quantize slightly differently (fp32 against bf16 K mean)
-    # and the FlyDSL l carries the fp8 rounding of P (see test_return_lse);
-    # 6e-3 here against the exact log-sum-exp of the unquantized scores.
+    # Check both paths against the unquantized scores. FP8 probabilities
+    # and the two quantizers introduce rounding differences.
     assert _gfx1201_cos(out, tri_out) >= 0.9995
     torch.testing.assert_close(lse, tri_lse, atol=5e-2, rtol=0)
     torch.testing.assert_close(lse, ref_lse, atol=5e-2, rtol=0)
@@ -1967,9 +1966,8 @@ def test_gfx1201_sage_wrapper_accuracy(monkeypatch):
     out = fav3_sage_wrapper_func(q, k, v, causal=False, return_lse=False, layout="bshd")
     monkeypatch.setenv("AITER_SAGE_GFX1201_FLYDSL", "0")
     tri = fav3_sage_wrapper_func(q, k, v, causal=False, return_lse=False, layout="bshd")
-    # The gfx1201 path quantizes with sage_quant_gfx1201 (K mean subtracted in
-    # fp32, sage_quant subtracts it in bf16), so the two outputs differ in the
-    # quantization, not in the kernel; both sit in the Sage band.
+    # The fused and regular quantizers may use different block sizes and
+    # subtract the K mean in fp32 and bf16 respectively.
     assert _gfx1201_cos(out, tri) >= 0.9995
     assert (
         _gfx1201_cos(out, ref) >= 0.999
@@ -1982,8 +1980,10 @@ def test_gfx1201_sage_wrapper_accuracy(monkeypatch):
     "length, dim, causal",
     [
         (32, 64, True),
+        (512, 64, False),
         (257, 96, True),
         (1000, 96, False),
+        (1024, 96, True),
         (1000, 128, False),
         (256, 256, False),
     ],
