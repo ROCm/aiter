@@ -379,6 +379,23 @@ def all_gather_gfx1250(
 ) -> None: ...
 
 
+@compile_ops(GFX1250_MD_NAME, fc_name="all_to_all", develop=True)
+def all_to_all_gfx1250(
+    _fa: int,
+    inp: torch.Tensor,
+    out: torch.Tensor,
+    reg_inp_ptr: int,
+    reg_inp_bytes: int,
+    stage: bool,
+    gather_last: bool,
+) -> None:
+    """All-to-all of the world_size row blocks of a contiguous 2D ``inp`` (block
+    j to rank j), 16-byte rows. ``gather_last``: ``out`` [rows, W * C], else
+    [W * rows, C]. ``stage`` copies ``inp`` into the registered pool first;
+    otherwise ``inp`` is read in place (a view of the pool, a registered
+    buffer, or one captured in the graph being recorded)."""
+
+
 @compile_ops(GFX1250_MD_NAME, fc_name="fused_allreduce_rmsnorm", develop=True)
 def fused_allreduce_rmsnorm_gfx1250(
     _fa: int,
