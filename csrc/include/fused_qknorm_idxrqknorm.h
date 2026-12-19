@@ -35,7 +35,9 @@ void fused_qknorm_idxrqknorm(
     std::optional<aiter_tensor_t> k_scale = std::nullopt,
     std::optional<aiter_tensor_t> v_scale = std::nullopt,
     bool asm_layout = false,
-    bool skip_index_branch = false);
+    bool skip_index_branch = false,
+    std::optional<aiter_tensor_t> qkv_partials = std::nullopt,
+    bool check_only = false);
 
 void fused_qknorm_nvfp4_raw(int64_t qkv,
                                     int64_t q_out,
