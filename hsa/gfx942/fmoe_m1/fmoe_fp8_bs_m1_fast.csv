@@ -1,3 +1,3 @@
 knl_name,co_name,stage,model_dim,inter_dim,topk,split_k,grid_x,block_x
-fmoe_fp8_bs_m1_stage1,fmoe_fp8_bs_m1_fast.co,1,7168,256,9,4,576,256
+fmoe_fp8_bs_m1_stage1,fmoe_fp8_bs_m1_fast.co,1,7168,256,9,1,144,1024
 fmoe_fp8_bs_m1_stage2_nw3,fmoe_fp8_bs_m1_fast.co,2,7168,256,9,4,448,192
