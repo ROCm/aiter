@@ -359,6 +359,46 @@ listed widths at startup. Any other supported width is still built on its first
 call outside a graph capture, and declined during a capture.
 
 
+## Fused all-reduce + AttnRes read (Kimi-K3)
+
+`CustomAllreduce.fused_allreduce_attn_res(inp, residual, bank, nvb, cw, ow, place=...)` all-reduces a TP partial sum,
+adds it to the residual and runs the attention-residual (AttnRes) read of the result in one kernel. It returns
+`(out, prefix)`: the normed read and `residual + all_reduce(inp)`, or `None` where the policy does not fuse; the
+caller then runs its own all-reduce and read. The point of the fusion: the read needs the summed row the all-reduce
+has just written, so fused it stays on chip instead of a second pass over HBM.
+
+- **Decode, up to 8 tokens** (`fused_ar_attn_res.py` here, host class `FlyQuickAllReduceAttnResDecode` in
+  `aiter/ops/flydsl/fused_ar_attn_res.py`). The all-reduce is the Lamport one-shot of `one_shot_allreduce.py`: every
+  rank pushes its 16 B atoms to every peer and sums the received ones in rank order. A row is split over 8
+  workgroups, placed by XCD, and the read runs in the same kernel: the scores of the nvb + 1 candidates come from their
+  Gram matrix, built on the matrix core in one pass (mean(mix^2) = w^T G w), and the partials of a row are exchanged
+  between its workgroups as epoch-tagged words instead of through a grid barrier.
+- **Prefill, above 8 tokens** (`fused_ar_attn_res_prefill.py` with the flag layout in `fused_attn_res_layout.py` here, host classes
+  `FlyQuickAllReduceAttnResPrefill` and `FlyAR2Stage` in `aiter/ops/flydsl/`). The all-reduce is a port of aiter's exact two-stage
+  custom all-reduce: a reduce-scatter in rank order into each rank's tmp buffer, bit-exact with main. The read
+  replaces the all-gather: each rank reads the summed rows straight from their owner's tmp buffer, so the full sum
+  is never written to HBM. The launch (grid, waves, 8 knobs) is tuned for TP8 and comes from the policy file; the
+  token count is a launch argument, so one build per nvb serves every prompt length.
+- **Policy**: `configs/comm/fused_allreduce_attn_res_ladders.json`, read by `allreduce_policy.fused_attn_res_takes`,
+  keyed `(arch, link, world_size, hidden)`. Per place (`after_attention`: o_proj's sum and the read before the FFN;
+  `after_moe`: the shared experts' sum and the next layer's read) and per mode, it gives the token ranges and the
+  smallest number of valid blocks (nvb) where the fusion pays. The entry point reads the mode from
+  `torch.cuda.is_current_stream_capturing()`: eagerly the fusion also saves launches and pays from 64 tokens; under
+  CUDA graph capture only GPU time counts and it pays only up to 8 tokens and from 2048 at nvb >= 3. The saving grows
+  with nvb, and after the MoE it must beat an extra all-reduce of the latent. From 4096 tokens neither place fuses
+  (parity end to end). Only the measured cell (gfx950, xgmi, TP8, hidden 7168) has an entry.
+- **Lifecycle and limits**: `FlyDSLAllReduceAttnRes` (`aiter/dist/device_communicators/flydsl_backends.py`) builds a
+  width before capture (`AITER_FLY_AR_ATTN_RES_HIDDENS`, `CustomAllreduce.prime_fused_allreduce_attn_res`, or its
+  first eager call), with the ranks agreeing at every step; a failure on any rank, or inputs the kernels do not take
+  (not bf16, strided), give `None`. Any prefill token count fuses (the rows are split as M padded up to a multiple of
+  the TP size). Both kernels wait on other workgroups of the same launch (the prefill grid barrier over its 512
+  workgroups, the decode exchange between a row's 8): they assume every workgroup of the launch is resident at once,
+  which holds when the launch has the GPU's compute units to itself, but is not checked against a concurrent stream
+  holding them.
+- **Benchmark**: `python op_tests/multigpu_tests/test_flydsl_allreduce_attn_res.py --tp 8 --bench [--graph] [--shapes 1:8
+  2048:3] [--csv shapes.csv] [--hidden H]` times the fused call against the custom all-reduce + aiter's Triton `attn_res_gate`
+  (and SGLang's `attn_res_hip` when SGLang is installed).
+
 ## Environment variables
 
 ### Enable the FlyDSL kernels
@@ -433,6 +473,7 @@ overrides included.
 | Variable | Effect |
 |---|---|
 | `AITER_FLY_AR_FUSED_HIDDENS` | Comma-separated hidden sizes to build at startup, for example `4096,7168`. It does not limit the widths: other supported widths are still built on first use outside a graph capture. |
+| `AITER_FLY_AR_ATTN_RES_HIDDENS` | Comma-separated hidden sizes to build the fused all-reduce + AttnRes read for at startup (its own list, so a width set for the RMSNorm fusion does not build it); unset, a width is built at its first eager call |
 | `AITER_FLY_AR_FUSED_SPLIT` | `1` lets the fused one-shot split a token row over several workgroups, where its ladder has a split rung. Not set (the default): every rung runs unsplit. Set it the same on every rank. |
 | `AITER_FLY_AR_FUSED_LADDERS` | Path to a ladder file to read instead of `aiter/ops/flydsl/configs/comm/fused_allreduce_ladders.json`. Read once at import; a malformed file raises `ValueError` naming the bad entry. Set it to the same file on every rank, or the fused path declines. |
 | `AITER_FLY_AR_FUSED_ONESHOT_MIN_BYTES` | The minimum of the fused one-shot window. |

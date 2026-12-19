@@ -53,6 +53,16 @@ The fused tables (``FUSED_FAMILY_POLICIES``, ``fused_allreduce_ladders.json``)
 have the same two levels, keyed by the hidden width as well, and
 ``AITER_FLY_AR_FUSED_<ALG>_{MIN,MAX}_BYTES`` move their windows.
 
+**Fused all-reduce + AttnRes read**
+
+``fused_allreduce_attn_res_ladders.json``, keyed ``(arch, link, world_size,
+hidden)`` like the RMSNorm ladders, says where the fused kernel replaces the
+all-reduce and a separate AttnRes read: per place in the layer and per mode
+(eager or under CUDA graph capture), a token range and the smallest number of
+valid blocks (nvb) (``fused_attn_res_takes``), plus the prefill launch
+(``fused_attn_res_prefill_config``). A cell or width without an entry never
+fuses.
+
 **Pull (fused, Gemma only)**
 
 The exact bf16 ``pull`` schedule reads the ranks' CUDA-graph-registered inputs
@@ -1638,6 +1648,11 @@ def fused_platform_ladders(
 # is known, and building inside a HIP graph capture is not possible.
 FUSED_HIDDENS_ENV = "AITER_FLY_AR_FUSED_HIDDENS"
 
+# Comma-separated hidden sizes to build the fused all-reduce + AttnRes read
+# for at startup; its own variable, so a width set for the RMSNorm fusion does
+# not also build the AttnRes engines.
+ATTN_RES_HIDDENS_ENV = "AITER_FLY_AR_ATTN_RES_HIDDENS"
+
 # The prefix of the fused window overrides, ``<prefix>_<ALG>_{MIN,MAX}_BYTES``.
 FUSED_ENV_PREFIX = "AITER_FLY_AR_FUSED"
 
@@ -1652,14 +1667,17 @@ def fused_split_enabled() -> bool:
     return os.environ.get(FUSED_SPLIT_ENV, "").strip() == "1"
 
 
-def fused_hiddens(extra: tuple[int, ...] = ()) -> tuple[int, ...]:
+def fused_hiddens(
+    extra: tuple[int, ...] = (), env: str = FUSED_HIDDENS_ENV
+) -> tuple[int, ...]:
     """Widths to build the fused engines for up front, sorted and deduped.
 
-    ``AITER_FLY_AR_FUSED_HIDDENS`` plus *extra*. Sorted so every rank builds in
-    the same order: each build is a collective.
+    The comma-separated widths in *env* (``AITER_FLY_AR_FUSED_HIDDENS`` by
+    default) plus *extra*. Sorted so every rank builds in the same order: each
+    build is a collective.
     """
     out = {int(h) for h in extra if int(h) > 0}
-    raw = os.environ.get(FUSED_HIDDENS_ENV, "")
+    raw = os.environ.get(env, "")
     for tok in raw.replace(" ", "").split(","):
         if not tok:
             continue
@@ -1669,7 +1687,7 @@ def fused_hiddens(extra: tuple[int, ...] = ()) -> tuple[int, ...]:
             logger.warning(
                 "FlyDSL all-reduce: ignoring %r in %s, expected an integer",
                 tok,
-                FUSED_HIDDENS_ENV,
+                env,
             )
             continue
         if val > 0:
@@ -1706,3 +1724,97 @@ def resolve_fused_policy(
         world_size=world_size,
     )
     return apply_env_overrides(row, prefix=FUSED_ENV_PREFIX)
+
+
+# ---------------------------------------------------------------------------
+# Fused all-reduce + AttnRes read
+# ---------------------------------------------------------------------------
+
+ATTN_RES_PLACES = ("after_attention", "after_moe")
+ATTN_RES_LADDERS_JSON = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "configs",
+    "comm",
+    "fused_allreduce_attn_res_ladders.json",
+)
+
+
+@functools.cache
+def _attn_res_table() -> dict:
+    """``(arch, link, world_size, hidden)`` -> that width's rules and prefill launch."""
+    with open(ATTN_RES_LADDERS_JSON) as f:
+        spec = json.load(f)
+    table = {}
+    for p in spec["platforms"]:
+        for hidden, entry in p["hidden"].items():
+            table[(p["arch"], p["link"], int(p["world_size"]), int(hidden))] = entry
+    return table
+
+
+def fused_attn_res_takes(
+    place: str,
+    num_tokens: int,
+    nvb: int,
+    *,
+    graph: bool,
+    arch: str,
+    link: str,
+    world_size: int,
+    hidden: int,
+) -> bool:
+    """Whether the fused all-reduce + AttnRes kernel runs for this call; the
+    same answer on every rank of the group. ``graph``: the call is being
+    captured into a CUDA graph (only GPU time counts there, so the rules are
+    narrower than for an eager call, where the fusion also saves launches)."""
+    if place not in ATTN_RES_PLACES:
+        raise ValueError(f"place must be one of {ATTN_RES_PLACES}, got {place!r}")
+    entry = _attn_res_table().get((arch, link, world_size, hidden), {})
+    for rule in entry.get(place, {}).get("graph" if graph else "eager", []):
+        top = rule["max_tokens"]
+        if (
+            rule["min_tokens"] <= num_tokens
+            and (top is None or num_tokens <= top)
+            and nvb >= rule["min_nvb"]
+        ):
+            return True
+    return False
+
+
+def fused_attn_res_platform(*, arch: str, link: str, world_size: int) -> dict:
+    """Every width's AttnRes rules and prefill launch for one platform, ``{hidden: entry}``; empty without one.
+    What the ranks vote on before they build anything (``FlyDSLAllReduceAttnRes``)."""
+    return {
+        h: e
+        for (a, lk, w, h), e in _attn_res_table().items()
+        if (a, lk, w) == (arch, link, int(world_size))
+    }
+
+
+def fused_attn_res_max_tokens(
+    *, arch: str, link: str, world_size: int, hidden: int
+) -> int:
+    """The largest token count any rule of this width fuses, at either place and in either mode (0 without
+    rules): the prefill engine's buffers are sized from it."""
+    entry = _attn_res_table().get((arch, link, int(world_size), int(hidden)), {})
+    tops = [
+        rule["max_tokens"]
+        for place in ATTN_RES_PLACES
+        for mode in ("graph", "eager")
+        for rule in entry.get(place, {}).get(mode, [])
+    ]
+    if any(t is None for t in tops):
+        raise ValueError(
+            f"AttnRes rules for hidden={hidden} need a max_tokens to size the prefill buffers"
+        )
+    return max(tops, default=0)
+
+
+def fused_attn_res_prefill_config(
+    *, arch: str, link: str, world_size: int, hidden: int
+) -> dict | None:
+    """The tuned FlyQuickAllReduceAttnResPrefill launch (nwg, nwaves, wpe, data_mem, knobs), or None."""
+    return (
+        _attn_res_table()
+        .get((arch, link, world_size, hidden), {})
+        .get("prefill_config")
+    )

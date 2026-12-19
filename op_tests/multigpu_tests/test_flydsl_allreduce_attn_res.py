@@ -1,0 +1,707 @@
+# SPDX-License-Identifier: MIT
+"""Correctness of the fused all-reduce + AttnRes read on one node: the decode kernel (FlyQuickAllReduceAttnResDecode) directly, and
+both kernels through the entry point CustomAllreduce.fused_allreduce_attn_res and its policy.
+
+The fused kernel runs up to FUSED_MAX_TOKENS tokens; above that the op returns None and the caller keeps its own
+all-reduce + read, which the test checks too. Every call gets new inputs, so a kernel that reads a peer's data
+from an earlier call fails; the same holds for CUDA-graph replays. The reference reduces in fp32 over the ranks,
+rounds the sum and the prefix to bf16 as the op does, and runs the read in fp64. Fused calls: the prefix bit for
+bit, the read within 0.03 of the reference. As in tensor parallelism, the weights, the residual and the bank are the
+same on every rank and only the partial sums differ; every rank is graded. The CUDA graph holds several calls with
+different nvb, so a call that reuses an earlier call's slots or flags fails. The public entry point
+CustomAllreduce.fused_allreduce_attn_res is checked the same way. A row must give the same bits at any batch size.
+
+    python op_tests/multigpu_tests/test_flydsl_allreduce_attn_res.py --tp 8
+    python op_tests/multigpu_tests/test_flydsl_allreduce_attn_res.py --tp 8 --bench [--shapes 1:8 2048:3] [--csv shapes.csv]
+    add --hidden H for another hidden size (a multiple of 512; the policy fuses only at 7168, so another width
+    tests the kernels directly and the entry point returns None)
+"""
+
+import argparse
+import time
+
+import torch
+import torch.distributed as dist
+from torch.multiprocessing import Pool, set_start_method
+
+H = 7168  # --hidden; the policy has rules for 7168 (Kimi-K3) only, other widths never fuse there
+NB = 9
+TOL = 3e-2
+CASES_M = (1, 3, 8, 9, 28, 32)
+CASES_NVB = tuple(range(1, 9))
+GRAPH_M = (1, 8)
+GRAPH_NVB = (1, 5, 8)  # one call each, captured in one graph
+FACADE_M = (1, 8, 9)
+# Eager calls through the entry point and its policy (allreduce_policy.fused_attn_res_takes): (place, tokens, nvb, fused?)
+POLICY_CASES = (
+    ("after_attention", 1024, 1, True),
+    ("after_attention", 64, 8, True),
+    ("after_attention", 2048, 2, False),
+    ("after_attention", 2048, 3, True),
+    ("after_moe", 1024, 8, False),
+    ("after_moe", 2048, 3, True),
+    ("after_moe", 4096, 8, False),
+    ("after_attention", 4096, 8, False),
+    ("after_moe", 4, 8, False),
+    # token counts that are not a multiple of the world size (padded inside the kernel)
+    ("after_attention", 65, 1, True),
+    ("after_attention", 1027, 8, True),
+    ("after_attention", 2049, 3, True),
+    ("after_moe", 2055, 8, True),
+    ("after_attention", 4001, 8, True),
+)
+
+
+def _reference(parts_sum, residual, bank, nvb, cw, ow, eps=1e-6):
+    prefix = (residual.float() + parts_sum.bfloat16().float()).bfloat16()
+    cand = torch.cat([bank[:, :nvb], prefix[:, None]], 1).double()
+    dot = (cand * cw.double()).sum(-1)
+    score = dot / torch.sqrt((cand * cand).sum(-1) / H + eps)
+    w = torch.softmax(score, -1)
+    mix = (w[..., None] * cand).sum(1)
+    out = mix / torch.sqrt((mix * mix).sum(-1, keepdim=True) / H + eps) * ow.double()
+    return out, prefix
+
+
+def _worker(rank, world, init_method, hidden=H):
+    global H
+    H = hidden
+    torch.cuda.set_device(rank)
+    dev = torch.device(f"cuda:{rank}")
+    dist.init_process_group(
+        "gloo", init_method=init_method, world_size=world, rank=rank
+    )
+    group = dist.group.WORLD
+    from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
+    from aiter.jit.utils.chip_info import get_gfx
+    from aiter.ops.flydsl import allreduce_policy as policy
+    from aiter.ops.flydsl.fused_ar_attn_res import (
+        FUSED_MAX_TOKENS,
+        FlyQuickAllReduceAttnResDecode,
+    )
+
+    def policy_fuses(place, m, nvb):
+        return policy.fused_attn_res_takes(
+            place,
+            m,
+            nvb,
+            graph=torch.cuda.is_current_stream_capturing(),
+            arch=get_gfx(),
+            link=policy.detect_link(),
+            world_size=world,
+            hidden=H,
+        )
+
+    ca = CustomAllreduce(group, dev)
+    op = FlyQuickAllReduceAttnResDecode(
+        group=group,
+        device=dev,
+        rank=rank,
+        world_size=world,
+        hidden=H,
+    )
+    # shared: the same stream on every rank (weights, residual, bank); own: this rank's partial sums
+    shared = torch.Generator().manual_seed(1000)
+    own = torch.Generator().manual_seed(2000 + rank)
+
+    def rnd(*shape, scale=1.0, gen=shared):
+        return (torch.randn(*shape, generator=gen) * scale).to(dev)
+
+    cw = rnd(H, scale=0.05).float()
+    ow = (1.0 + 0.1 * rnd(H)).float()
+
+    def fresh(m, inp, residual, bank):
+        inp.copy_(rnd(m, H, scale=2.0, gen=own))
+        residual.copy_(rnd(m, H, scale=4.0))
+        bank.copy_(rnd(m, NB, H, scale=4.0))
+        # the kernel sums in fp32 in rank order 0..world-1; a reduction in another order can round differently
+        parts = [torch.empty(m, H) for _ in range(world)]
+        dist.all_gather(parts, inp.float().cpu(), group=group)
+        total = parts[0]
+        for p in parts[1:]:
+            total = total + p
+        return total.to(dev)
+
+    def check(tag, got, parts_sum, inp, residual, bank, nvb):
+        if not op.fuses(inp.shape[0], nvb):
+            return (tag + " returns None", 0.0, True, got is None)
+        if got is None:
+            return (tag + " returned None", float("nan"), False, False)
+        ref_out, ref_prefix = _reference(parts_sum, residual, bank, nvb, cw, ow)
+        e_out = (got[0].double() - ref_out).abs().max().item()
+        exact = torch.equal(got[1], ref_prefix)
+        return (tag, e_out, exact, e_out <= TOL and exact)
+
+    rows = []
+    for m in CASES_M:
+        for nvb in CASES_NVB:
+            inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
+            residual = torch.empty_like(inp)
+            bank = torch.empty(m, NB, H, dtype=torch.bfloat16, device=dev)
+            branch = "fused" if op.fuses(m, nvb) else "not fused"
+            for call in range(3):
+                s = fresh(m, inp, residual, bank)
+                got = op(inp, residual, bank, nvb, cw, ow)
+                torch.cuda.synchronize()
+                rows.append(
+                    check(
+                        f"M={m} nvb={nvb} {branch} eager call {call}",
+                        got,
+                        s,
+                        inp,
+                        residual,
+                        bank,
+                        nvb,
+                    )
+                )
+    # Batch invariance: the rows of a batch of k give the same bits as the same rows inside a batch of
+    # FUSED_MAX_TOKENS (a row's sums must not depend on the batch size).
+    nvb, mb = 8, FUSED_MAX_TOKENS
+    inp = torch.empty(mb, H, dtype=torch.bfloat16, device=dev)
+    residual = torch.empty_like(inp)
+    bank = torch.empty(mb, NB, H, dtype=torch.bfloat16, device=dev)
+    fresh(mb, inp, residual, bank)
+    full = op(inp, residual, bank, nvb, cw, ow)[0].clone()
+    for k in range(1, mb):
+        got = op(inp[:k].clone(), residual[:k].clone(), bank[:k].clone(), nvb, cw, ow)
+        torch.cuda.synchronize()
+        same = torch.equal(got[0], full[:k])
+        diff = (got[0].float() - full[:k].float()).abs().max().item()
+        rows.append(
+            (f"M={k} nvb={nvb} rows equal to the same rows of M={mb}", diff, same, same)
+        )
+    # Host time of the decode kernel outside a CUDA graph, after the build: a call must not re-trace the kernel
+    # (that cost ~35 ms per call before the launch was compiled once).
+    for m in (1, 8):
+        nvb = 8
+        inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
+        residual = torch.empty_like(inp)
+        bank = torch.empty(m, NB, H, dtype=torch.bfloat16, device=dev)
+        fresh(m, inp, residual, bank)
+        for _ in range(3):
+            op(inp, residual, bank, nvb, cw, ow)
+        torch.cuda.synchronize()
+        dist.barrier(group=group)
+        t0 = time.perf_counter()
+        for _ in range(20):
+            op(inp, residual, bank, nvb, cw, ow)
+        torch.cuda.synchronize()
+        ms = (time.perf_counter() - t0) * 1e3 / 20
+        rows.append((f"M={m} nvb={nvb} eager call ms (bound 1 ms)", ms, True, ms < 1.0))
+    # The public entry point: CustomAllreduce.fused_allreduce_attn_res runs the fused kernel where it takes the
+    # shapes and returns None elsewhere, so the caller keeps its own all-reduce + read.
+    for m in FACADE_M:
+        nvb = 8
+        inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
+        residual = torch.empty_like(inp)
+        bank = torch.empty(m, NB, H, dtype=torch.bfloat16, device=dev)
+        s = fresh(m, inp, residual, bank)
+        got = ca.fused_allreduce_attn_res(inp, residual, bank, nvb, cw, ow)
+        torch.cuda.synchronize()
+        tag = f"M={m} nvb={nvb} CustomAllreduce.fused_allreduce_attn_res"
+        if policy_fuses("after_attention", m, nvb):
+            rows.append(check(tag, got, s, inp, residual, bank, nvb))
+        else:
+            rows.append((tag + " returns None (policy)", 0.0, True, got is None))
+    # Inputs the kernels do not take (an fp16 stream, a strided residual) get None, so the caller keeps its own
+    # path, instead of an error.
+    for tag, dt, strided in (
+        ("fp16 input", torch.float16, False),
+        ("strided residual", torch.bfloat16, True),
+    ):
+        m, nvb = 8, 8
+        inp = torch.zeros(m, H, dtype=dt, device=dev)
+        residual = (
+            torch.zeros(m, 2 * H, dtype=dt, device=dev)[:, ::2]
+            if strided
+            else torch.zeros_like(inp)
+        )
+        bank = torch.zeros(m, NB, H, dtype=torch.bfloat16, device=dev)
+        got = ca.fused_allreduce_attn_res(inp, residual, bank, nvb, cw, ow)
+        rows.append((f"M={m} nvb={nvb} {tag} returns None", 0.0, True, got is None))
+    # The policy, eager calls: prefill through FlyQuickAllReduceAttnResPrefill where it pays, None elsewhere, at both places of a layer.
+    for place, m, nvb, fused in POLICY_CASES:
+        inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
+        residual = torch.empty_like(inp)
+        bank = torch.empty(m, NB, H, dtype=torch.bfloat16, device=dev)
+        s = fresh(m, inp, residual, bank)
+        got = ca.fused_allreduce_attn_res(inp, residual, bank, nvb, cw, ow, place=place)
+        torch.cuda.synchronize()
+        fused = (
+            fused and H == 7168
+        )  # the table is the 7168 entry; other widths have none
+        tag = f"M={m} nvb={nvb} {place} policy {'fused' if fused else 'None'}"
+        if not fused:
+            rows.append((tag, 0.0, True, got is None))
+            continue
+        if got is None:
+            rows.append((tag + " returned None", float("nan"), False, False))
+            continue
+        ref_out, ref_prefix = _reference(s, residual, bank, nvb, cw, ow)
+        e_out = (got[0].double() - ref_out).abs().max().item()
+        exact = torch.equal(got[1], ref_prefix)
+        rows.append((tag, e_out, exact, e_out <= TOL and exact))
+    # Counter wrap: the prefill kernel's call counters (start / end flags, cpq epoch) and its grid-barrier generation
+    # are preset just below the i32 wrap, and tmp is poisoned before every call. A wait that missed the wrap would
+    # pass at once and read the poisoned tmp, so each call across the wrap must still match the reference.
+    pf = ca._fly_attn_res._prefill.get(H) if ca._fly_attn_res is not None else None
+    if pf is not None:
+        from aiter.ops.flydsl.kernels.comm.fused_attn_res_layout import (
+            CHE_OFF,
+            CHF_OFF,
+            CHQ_MAX,
+            CNT_OFF,
+            END_OFF,
+            GBAR_OFF,
+            START_OFF,
+        )
+        from aiter.ops.flydsl.kernels.comm.transport import WORLD as SLOTS
+
+        m, nvb = 2048, 3  # fused eagerly after attention
+        inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
+        residual = torch.empty_like(inp)
+        bank = torch.empty(m, NB, H, dtype=torch.bfloat16, device=dev)
+        top = 2**31 - 1
+        torch.cuda.synchronize()
+        dist.barrier(group=group)
+        f = pf.flags
+        for nwg, gb in pf._gslot.items():
+            # as after a call: count c, the peers' start flags c - 1 and end flags c. The next call's start flag
+            # is top, its end flag wraps to INT_MIN, the call after starts past the wrap.
+            c = top - 1
+            f[CNT_OFF : CNT_OFF + nwg] = c
+            f[START_OFF : START_OFF + nwg * SLOTS] = c - 1
+            f[END_OFF : END_OFF + nwg * SLOTS] = c
+            f[CHE_OFF + gb] = top  # cpq epoch: the next call's wraps
+            chf = CHF_OFF + gb * CHQ_MAX * SLOTS
+            f[chf : chf + CHQ_MAX * SLOTS] = top
+            f[GBAR_OFF + gb * 2 + 1] = top  # barrier generation
+        torch.cuda.synchronize()
+        dist.barrier(group=group)
+        for call in range(3):
+            s = fresh(m, inp, residual, bank)
+            pf.tmp.fill_(float("nan"))
+            torch.cuda.synchronize()
+            dist.barrier(group=group)
+            got = ca.fused_allreduce_attn_res(inp, residual, bank, nvb, cw, ow)
+            torch.cuda.synchronize()
+            tag = f"M={m} nvb={nvb} prefill counters across the i32 wrap, call {call}"
+            if got is None:
+                rows.append((tag + " returned None", float("nan"), False, False))
+                continue
+            ref_out, ref_prefix = _reference(s, residual, bank, nvb, cw, ow)
+            e_out = (got[0].double() - ref_out).abs().max().item()
+            exact = torch.equal(got[1], ref_prefix)
+            rows.append((tag, e_out, exact, e_out <= TOL and exact))
+    # A failure on one rank only (rank 1): a compile that fails, then an IPC allocation that fails. Every rank
+    # must decline the width (None from then on) instead of hanging in the kernel or in the buffer exchange.
+    if H == 7168 and world > 1:
+        from aiter.dist.device_communicators.flydsl_backends import (
+            FlyDSLAllReduceAttnRes,
+        )
+        from aiter.ops.flydsl import fused_ar_attn_res as dec_mod
+        from aiter.ops.flydsl.communication_ops_host_utils import IpcSymmetricHeap
+
+        def boom(*a, **k):
+            raise RuntimeError("injected failure on rank 1")
+
+        for what, owner, name in (
+            ("compile", dec_mod._FusedRows, "compile_only"),
+            ("IPC allocation", IpcSymmetricHeap, "create_tensor"),
+        ):
+            torch.cuda.synchronize()
+            dist.barrier(group=group)
+            backend = FlyDSLAllReduceAttnRes(group=group, device=dev)
+            orig = getattr(owner, name)
+            if rank == 1:
+                setattr(owner, name, boom)
+            try:
+                primed = backend.prime(H)
+            finally:
+                setattr(owner, name, orig)
+            m, nvb = 8, 8
+            inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
+            residual = torch.empty_like(inp)
+            bank = torch.empty(m, NB, H, dtype=torch.bfloat16, device=dev)
+            fresh(m, inp, residual, bank)
+            declined = not primed and not backend.ready(H)
+            backend.close()
+            rows.append(
+                (
+                    f"hidden={H} {what} failure on rank 1: every rank declines",
+                    0.0,
+                    True,
+                    declined,
+                )
+            )
+    # Under CUDA graph capture the policy keeps the separate path from 9 to 2047 tokens (only GPU time counts there):
+    # a decode batch of 64 requests captured into a graph gets None, while the same call eagerly fuses.
+    m, nvb = 64, 8
+    inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
+    residual = torch.empty_like(inp)
+    bank = torch.empty(m, NB, H, dtype=torch.bfloat16, device=dev)
+    fresh(m, inp, residual, bank)
+    torch.cuda.synchronize()
+    dist.barrier(group=group)
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with ca.capture(), torch.cuda.graph(graph, stream=stream):
+        got = ca.fused_allreduce_attn_res(inp, residual, bank, nvb, cw, ow)
+    torch.cuda.current_stream().wait_stream(stream)
+    rows.append(
+        (
+            f"M={m} nvb={nvb} under graph capture returns None (policy)",
+            0.0,
+            True,
+            got is None,
+        )
+    )
+    for m in GRAPH_M:
+        calls = []
+        for nvb in GRAPH_NVB:
+            inp = torch.empty(m, H, dtype=torch.bfloat16, device=dev)
+            residual = torch.empty_like(inp)
+            bank = torch.empty(m, NB, H, dtype=torch.bfloat16, device=dev)
+            fresh(m, inp, residual, bank)
+            op(inp, residual, bank, nvb, cw, ow)  # warm up: build before capture
+            calls.append((nvb, inp, residual, bank))
+        torch.cuda.synchronize()
+        dist.barrier(group=group)
+        graph = torch.cuda.CUDAGraph()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with ca.capture(), torch.cuda.graph(graph, stream=stream):
+            outs = [
+                op(inp, residual, bank, nvb, cw, ow)
+                for nvb, inp, residual, bank in calls
+            ]
+        torch.cuda.current_stream().wait_stream(stream)
+        for replay in range(3):
+            sums = [fresh(m, inp, residual, bank) for _, inp, residual, bank in calls]
+            for got in outs:
+                got[0].fill_(float("nan"))
+            torch.cuda.synchronize()
+            dist.barrier(group=group)
+            graph.replay()
+            torch.cuda.synchronize()
+            for (nvb, inp, residual, bank), got, s in zip(calls, outs, sums):
+                rows.append(
+                    check(
+                        f"M={m} nvb={nvb} fused graph replay {replay}"
+                        f" (call {GRAPH_NVB.index(nvb) + 1} of {len(GRAPH_NVB)})",
+                        got,
+                        s,
+                        inp,
+                        residual,
+                        bank,
+                        nvb,
+                    )
+                )
+    dist.barrier(group=group)
+    op.close()
+    ca.close()
+    return rows, FUSED_MAX_TOKENS
+
+
+# --bench: one fused call (CustomAllreduce.fused_allreduce_attn_res) against the unfused path it replaces, aiter's
+# custom all-reduce followed by aiter's Triton AttnRes read (attn_res_gate with the all-reduce folded in as
+# add_hidden), on the same inputs (--graph: a CUDA graph at every size, as a decode batch runs); when SGLang is importable, also against custom all-reduce + SGLang's attn_res_hip,
+# the read Kimi-K3 runs in SGLang (the baseline of the PR description). Up to 8 tokens both arms run in a CUDA graph (decode); above, eagerly (prefill).
+# The fused arm is timed whether or not the policy fuses at that shape; the policy column says what the entry point
+# does there. us per call on the slowest rank, median over rounds, the two arms interleaved.
+BENCH_DEFAULT = [
+    (m, nvb, "after_attention")
+    for m in (1, 4, 8, 1024, 2048, 4000)
+    for nvb in (1, 3, 8)
+]
+
+
+def _read_shapes(args):
+    rows = []
+    for item in args.shapes or []:
+        parts = item.split(":")
+        rows.append(
+            (
+                int(parts[0]),
+                int(parts[1]),
+                parts[2] if len(parts) > 2 else "after_attention",
+            )
+        )
+    if args.csv:
+        import csv
+
+        with open(args.csv) as f:
+            for r in csv.DictReader(f):
+                rows.append(
+                    (
+                        int(r["tokens"]),
+                        int(r["nvb"]),
+                        r.get("place") or "after_attention",
+                    )
+                )
+    return rows or BENCH_DEFAULT
+
+
+def _bench_worker(
+    rank, world, init_method, shapes, calls, rounds, hidden=H, graph=False
+):
+    global H
+    H = hidden
+    torch.cuda.set_device(rank)
+    dev = torch.device(f"cuda:{rank}")
+    dist.init_process_group(
+        "gloo", init_method=init_method, world_size=world, rank=rank
+    )
+    group = dist.group.WORLD
+    import aiter.ops.flydsl.allreduce_policy as policy
+    from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
+    from aiter.jit.utils.chip_info import get_gfx
+    from aiter.ops.triton.fusions.attn_res import attn_res_gate
+
+    ca = CustomAllreduce(group, dev, max_size=1024 * 1024 * 1024)
+    try:
+        from sglang.kernels.ops.attention.attn_res_hip import attn_res_hip
+    except ImportError:
+        attn_res_hip = None
+    takes = policy.fused_attn_res_takes
+    prefill_config = policy.fused_attn_res_prefill_config
+    shared = torch.Generator().manual_seed(1000)
+    own = torch.Generator().manual_seed(2000 + rank)
+
+    def rnd(*shape, scale=1.0, gen=shared):
+        return (torch.randn(*shape, generator=gen) * scale).to(dev)
+
+    cw = rnd(H, scale=0.05).float()
+    ow = (1.0 + 0.1 * rnd(H)).float()
+    rows = []
+    for m, nvb, place in shapes:
+        inp = rnd(m, H, scale=2.0, gen=own).bfloat16()
+        residual = rnd(m, H, scale=4.0).bfloat16()
+        bank = rnd(m, NB, H, scale=4.0).bfloat16()
+        decision = takes(
+            place,
+            m,
+            nvb,
+            graph=m <= 8
+            or graph,  # the bench's mode: a graph up to 8 tokens, or every size with --graph
+            arch=get_gfx(),
+            link=policy.detect_link(),
+            world_size=world,
+            hidden=H,
+        )
+
+        def main_arm(inp=inp, residual=residual, bank=bank, nvb=nvb):
+            ar = ca.custom_all_reduce(inp)
+            return attn_res_gate(
+                residual,
+                bank[:, :nvb],
+                cw,
+                1e-6,
+                add_hidden=ar,
+                output_rms_weight=ow,
+                output_rms_eps=1e-6,
+            )
+
+        out_hip = torch.empty_like(inp)
+        prefix_hip = torch.empty_like(inp)
+
+        def sglang_arm(
+            inp=inp, residual=residual, bank=bank, nvb=nvb, out=out_hip, pout=prefix_hip
+        ):
+            ar = ca.custom_all_reduce(inp)
+            attn_res_hip(
+                residual, bank, cw, ow, out, nvb, 1e-6, 1e-6, addend=ar, prefix_out=pout
+            )
+            return out, pout
+
+        def fused_arm(inp=inp, residual=residual, bank=bank, nvb=nvb, place=place):
+            return ca.fused_allreduce_attn_res(
+                inp, residual, bank, nvb, cw, ow, place=place
+            )
+
+        # an untuned width runs the prefill launch tuned for 7168
+        policy.fused_attn_res_prefill_config = lambda **k: prefill_config(
+            **k
+        ) or prefill_config(**{**k, "hidden": 7168})
+        policy.fused_attn_res_takes = (
+            lambda *a, **k: True
+        )  # time the kernel at every shape
+        try:
+            ref = main_arm()
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            got = (
+                fused_arm()
+            )  # the first call at this shape: builds and sets up before capture
+            torch.cuda.synchronize()
+            t1 = time.perf_counter()
+            fused_arm()  # an eager call after the build: host time per call outside a graph
+            torch.cuda.synchronize()
+            first_ms, eager_ms = (t1 - t0) * 1e3, (time.perf_counter() - t1) * 1e3
+            diff = (
+                float("nan")
+                if got is None
+                else (got[0].float() - ref[0].float()).abs().max().item()
+            )
+            arms = {"main": main_arm}
+            if attn_res_hip is not None:
+                sglang_arm()
+                arms["sglang"] = sglang_arm
+            if got is not None:
+                arms["fused"] = fused_arm
+            runners = {}
+            for name, fn in arms.items():
+                if m <= 8 or graph:
+                    graph = torch.cuda.CUDAGraph()
+                    stream = torch.cuda.Stream()
+                    stream.wait_stream(torch.cuda.current_stream())
+                    with ca.capture(), torch.cuda.graph(graph, stream=stream):
+                        for _ in range(calls):
+                            fn()
+                    torch.cuda.current_stream().wait_stream(stream)
+                    runners[name] = graph.replay
+                else:
+
+                    def eager(fn=fn):
+                        for _ in range(calls):
+                            fn()
+
+                    runners[name] = eager
+            times = {name: [] for name in runners}
+            for _ in range(rounds):
+                for name, run in runners.items():
+                    torch.cuda.synchronize()
+                    dist.barrier(group=group)
+                    t0 = torch.cuda.Event(enable_timing=True)
+                    t1 = torch.cuda.Event(enable_timing=True)
+                    t0.record()
+                    run()
+                    t1.record()
+                    torch.cuda.synchronize()
+                    times[name].append(t0.elapsed_time(t1) * 1000.0 / calls)
+        finally:
+            policy.fused_attn_res_takes = takes
+            policy.fused_attn_res_prefill_config = prefill_config
+        rows.append((m, nvb, place, decision, times, diff, first_ms, eager_ms))
+    dist.barrier(group=group)
+    ca.close()
+    return rows
+
+
+def bench(args, init_method):
+    shapes = _read_shapes(args)
+    with Pool(processes=args.tp) as pool:
+        results = pool.starmap(
+            _bench_worker,
+            [
+                (
+                    r,
+                    args.tp,
+                    init_method,
+                    shapes,
+                    args.calls,
+                    args.rounds,
+                    args.hidden,
+                    args.graph,
+                )
+                for r in range(args.tp)
+            ],
+        )
+    print(
+        f"| tokens | nvb | place | policy | main (Triton read) us | main (SGLang read) us | fused us |"
+        f" fused vs Triton | fused vs SGLang | max abs diff | fused first call ms | fused eager call ms |"
+        f"  (tp {args.tp}, H {args.hidden}, {'CUDA graph' if args.graph else 'graph up to 8 tokens, eager above'}, slowest rank, median of {args.rounds} rounds of {args.calls} calls)"
+    )
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for per_rank in zip(*results):
+        m, nvb, place, decision, _, diff, first_ms, eager_ms = per_rank[0]
+        first_ms = max(r[6] for r in per_rank)
+        eager_ms = max(r[7] for r in per_rank)
+
+        def slowest(name, per_rank=per_rank):
+            if name not in per_rank[0][4]:
+                return None
+            per_round = zip(*(r[4][name] for r in per_rank))
+            vals = sorted(max(v) for v in per_round)
+            return vals[len(vals) // 2]
+
+        t_main, t_hip, t_fused = slowest("main"), slowest("sglang"), slowest("fused")
+
+        def us(t):
+            return "-" if t is None else f"{t:.1f}"
+
+        def vs(base, t_fused=t_fused):
+            if t_fused is None or base is None:
+                return "-"
+            return f"{(t_fused / base - 1) * 100:+.1f} %"
+
+        print(
+            f"| {m} | {nvb} | {place} | {'fused' if decision else 'None'} | {us(t_main)} | {us(t_hip)} |"
+            f" {us(t_fused)} | {vs(t_main)} | {vs(t_hip)} | {diff:.4f} | {first_ms:.1f} | {eager_ms:.2f} |"
+        )
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawTextHelpFormatter
+    )
+    parser.add_argument("--tp", type=int, default=8)
+    parser.add_argument(
+        "--hidden", type=int, default=H, help="hidden size, a multiple of 512"
+    )
+    parser.add_argument(
+        "--bench",
+        action="store_true",
+        help="time the fused call against custom all-reduce + attn_res_gate instead of testing",
+    )
+    parser.add_argument(
+        "--shapes",
+        nargs="*",
+        help="bench shapes tokens:nvb[:place], e.g. 1:8 2048:3:after_moe",
+    )
+    parser.add_argument("--csv", help="bench shapes from a CSV with tokens,nvb[,place]")
+    parser.add_argument("--calls", type=int, default=20, help="bench: calls per round")
+    parser.add_argument("--rounds", type=int, default=15, help="bench: rounds")
+    parser.add_argument(
+        "--graph",
+        action="store_true",
+        help="bench: CUDA graph at every size (default: graph up to 8 tokens, eager above, as decode and prefill run)",
+    )
+    args = parser.parse_args()
+    set_start_method("spawn", force=True)
+    from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
+
+    init_method = get_distributed_init_method(get_ip(), get_open_port())
+    if args.bench:
+        bench(args, init_method)
+        return
+    with Pool(processes=args.tp) as pool:
+        results = pool.starmap(
+            _worker, [(r, args.tp, init_method, args.hidden) for r in range(args.tp)]
+        )
+    # every rank graded: a case passes when it passes on all ranks; the error shown is the largest over the ranks
+    max_fused = results[0][1]
+    rows = []
+    for per_rank in zip(*(r[0] for r in results)):
+        tag = per_rank[0][0]
+        e_out = max(r[1] for r in per_rank)
+        exact = all(r[2] for r in per_rank)
+        ok = all(r[3] for r in per_rank)
+        bad = [k for k, r in enumerate(per_rank) if not r[3]]
+        rows.append(
+            (tag + (f" (fails on ranks {bad})" if bad else ""), e_out, exact, ok)
+        )
+    print(
+        f"| case (FUSED_MAX_TOKENS = {max_fused}, tp {args.tp}, H {args.hidden}) | out max_abs | prefix exact | pass |"
+    )
+    print("|---|---|---|---|")
+    for tag, e_out, exact, ok in rows:
+        print(f"| {tag} | {e_out:.4f} | {exact} | {ok} |")
+    fails = [r for r in rows if not r[3]]
+    print(f"{len(rows) - len(fails)} of {len(rows)} passed")
+    raise SystemExit(1 if fails else 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -40,6 +40,7 @@ from aiter.ops.sp_head_exchange import all_to_all as a2a_op
 from aiter.utility.dtypes import fp8
 
 from .flydsl_backends import (
+    FlyDSLAllReduceAttnRes,
     FlyDSLAllReduceRMSNorm,
     FlyDSLPullAllReduceRMSNorm,
     all_ranks_agree,
@@ -1629,6 +1630,8 @@ class CustomAllreduce:
         self._init_fly_rms()
         self._fly_pull = None
         self._init_fly_pull()
+        self._fly_attn_res = None
+        self._init_fly_attn_res()
 
         # Rows a source the gfx1250 DCP merge takes, 0 where it does not run
         # (see custom_dcp_merge).
@@ -1659,6 +1662,37 @@ class CustomAllreduce:
             rms.close()
             return
         self._fly_rms = rms
+
+    def _init_fly_attn_res(self):
+        """Build the fused all-reduce + AttnRes read backend.
+
+        Like ``_init_fly_rms``, the construction votes, so it is not gated on
+        the local settings. Widths in ``AITER_FLY_AR_ATTN_RES_HIDDENS`` are built
+        here; any other width at its first call outside graph capture."""
+        if self.disabled:
+            return
+        try:
+            attn_res = FlyDSLAllReduceAttnRes(group=self.group, device=self.device)
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "FlyDSL fused AR+AttnRes disabled: construction failed.",
+                exc_info=True,
+            )
+            return
+        if attn_res.disabled:
+            attn_res.close()
+            return
+        self._fly_attn_res = attn_res
+
+    def prime_fused_allreduce_attn_res(
+        self, hidden: int, score_eps: float = 1e-6, out_eps: float = 1e-6
+    ) -> bool:
+        """Build and compile the fused all-reduce + AttnRes read at *hidden*
+        before graph capture; a collective (every rank calls it). False where
+        it never fuses or it failed on some rank."""
+        if self._fly_attn_res is None:
+            return False
+        return self._fly_attn_res.prime(hidden, score_eps, out_eps)
 
     def _init_fly_pull(self):
         """Build the exact Gemma all-reduce + RMSNorm on graph-registered
@@ -3936,6 +3970,56 @@ class CustomAllreduce:
                 return out, res_out, scale_out, bf16_out
             return out, res_out, scale_out
 
+    def fused_allreduce_attn_res(
+        self,
+        inp: torch.Tensor,
+        residual: torch.Tensor,
+        bank: torch.Tensor,
+        nvb: int,
+        cw: torch.Tensor,
+        ow: torch.Tensor,
+        score_eps: float = 1e-6,
+        out_eps: float = 1e-6,
+        place: str = "after_attention",
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """The all-reduce of ``inp`` and the AttnRes read of the new residual in
+        one FlyDSL kernel: ``FlyQuickAllReduceAttnResDecode`` up to 8 tokens,
+        ``FlyQuickAllReduceAttnResPrefill`` above. Returns ``(out, prefix)``, the
+        normed read and ``residual + all_reduce(inp)``, or None where the
+        policy (``allreduce_policy.fused_attn_res_takes``) does not fuse,
+        with separate rules under CUDA graph capture and eager; the caller
+        then runs its own all-reduce and read. See ``FlyQuickAllReduceAttnResDecode`` for the
+        arguments.
+
+        ``place``: ``after_attention`` (o_proj's partial sum, the read before
+        the FFN) or ``after_moe`` (the shared experts' partial sum on top of the
+        stream with the latent tail added, the next layer's attention read).
+
+        Every rank makes the same choice. A width is built and compiled before
+        graph capture (``AITER_FLY_AR_ATTN_RES_HIDDENS``,
+        ``prime_fused_allreduce_attn_res`` or its first eager call, a
+        collective); inside a capture an unbuilt width returns None, and a
+        width that failed on any rank returns None on every rank."""
+        backend = self._fly_attn_res
+        if self.disabled or backend is None or inp.dim() != 2:
+            return None
+        if not backend.accepts(inp, residual, bank, nvb, cw, ow):
+            return None
+        m, hidden = int(inp.shape[0]), int(inp.shape[1])
+        capturing = torch.cuda.is_current_stream_capturing()
+        # Inside capture() the call is captured, or is its warm-up pass: both
+        # take the rule of the captured call, where only GPU time counts.
+        graph = capturing or self._IS_CAPTURING
+        if not backend.takes(place, m, nvb, hidden, graph=graph):
+            return None
+        if not backend.ready(hidden, score_eps, out_eps):
+            return None
+        if self._IS_CAPTURING and not capturing:
+            # Warm-up of a capture: no collective, zero buffers in the shapes
+            # the captured call returns (as custom_fused_ar_rms does).
+            return torch.zeros_like(inp), torch.zeros_like(inp)
+        return backend.run(inp, residual, bank, nvb, cw, ow, score_eps, out_eps)
+
     def should_fly_allreduce_rmsnorm(
         self,
         inp: torch.Tensor,
@@ -4618,6 +4702,8 @@ class CustomAllreduce:
         self._fly_rms = None
         _close_quietly(getattr(self, "_fly_pull", None))
         self._fly_pull = None
+        _close_quietly(getattr(self, "_fly_attn_res", None))
+        self._fly_attn_res = None
         if getattr(self, "_ptr", 0):
             try:
                 self._ops_dispose(self._ptr)

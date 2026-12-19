@@ -1,0 +1,215 @@
+# SPDX-License-Identifier: MIT
+"""Host side of the fused prefill all-reduce + AttnRes read. Kernel and algorithm: kernels/comm/fused_ar_attn_res_prefill.py."""
+
+import flydsl.compiler as flyc
+import torch
+
+from aiter.ops.flydsl.ar_2stage import FlyAR2Stage
+from aiter.ops.flydsl.kernels.comm.fused_ar_attn_res_prefill import (
+    build,
+    compile_hints,
+)
+from aiter.ops.flydsl.kernels.tensor_shim import current_stream_arg
+
+
+class FlyQuickAllReduceAttnResPrefill(FlyAR2Stage):
+    def _launch_for(self, H, nvb, nwg, nwaves, kn, wpe, eps, out_eps):
+        """(key, launch builder state) of one launch: one build per (H, nvb, launch); the token count M is a
+        launch argument, so a new prompt length does not build again (the kernel reads only base addresses and
+        the strides passed in)."""
+        slots = self.__dict__.setdefault("_gslot", {})
+        if int(nwg) not in slots:
+            if len(slots) >= 64:
+                raise ValueError(
+                    "FlyQuickAllReduceAttnResPrefill: grid-barrier slots exhausted (64 geometries)"
+                )
+            # In first-call order, so two ranks could number interleaved geometries differently; harmless, a
+            # slot only indexes this rank's own flag heap.
+            slots[int(nwg)] = len(slots)
+        gb = slots[int(nwg)]
+        key = (
+            "fused",
+            H,
+            nvb,
+            int(nwg),
+            int(nwaves),
+            tuple(sorted(kn.items())),
+            int(wpe),
+            float(eps),
+            float(out_eps),
+        )
+        return key, gb
+
+    def _args(self, inp, prefix, bank, cw, ow, out, pout):
+        return (
+            self.in_tab,
+            self.tmp_tab,
+            self.flag_tab,
+            prefix,
+            bank,
+            cw,
+            ow,
+            out,
+            pout,
+            bank.stride(0),
+            bank.stride(1),
+            inp.shape[0],
+            inp,
+            out,  # unused workspace argument
+            current_stream_arg(inp.device),
+        )
+
+    def _zeros(self, H, nvb):
+        """inp, prefix, bank, cw, ow, out, pout of a call on zeros: WORLD tokens, the smallest M."""
+        m, dev, bf16 = self.world, self.device, torch.bfloat16
+        z = [torch.zeros((m, H), dtype=bf16, device=dev) for _ in range(4)]
+        bank = torch.zeros((m, nvb, H), dtype=bf16, device=dev)
+        w = [torch.zeros(H, dtype=torch.float32, device=dev) for _ in range(2)]
+        return z[0], z[1], bank, w[0], w[1], z[2], z[3]
+
+    @staticmethod
+    def _knobs(knobs):
+        return {
+            k: int(v) for k, v in {"ps_round": 1, **(knobs or {})}.items() if int(v)
+        }
+
+    def compile_only(
+        self, H, nvb, nwg, nwaves, eps=1e-6, out_eps=1e-6, knobs=None, wpe=0
+    ):
+        """Compile and load one launch without running it: local, so a rank whose compile fails can tell its
+        peers before any of them waits in the kernel. Compiled for the arguments of warm(), whose call then finds
+        it and keeps the handle every later call runs."""
+        kn = self._knobs(knobs)
+        key, gb = self._launch_for(H, nvb, nwg, nwaves, kn, wpe, eps, out_eps)
+        if key in self._launch:
+            return
+        from aiter.ops.flydsl.comm_collectives_host_shared import preload_launcher
+
+        launch = self.__dict__.setdefault("_built", {}).get(key)
+        if launch is None:
+            launch = self._built[key] = build(
+                H, nvb, nwg, nwaves, self.rank, eps, out_eps, self.world, kn, gb
+            )
+        with compile_hints(wpe), torch.cuda.device(self.device):
+            preload_launcher(launch, *self._args(*self._zeros(H, nvb)))
+
+    def warm(
+        self,
+        H,
+        nvb,
+        nwg,
+        nwaves,
+        eps=1e-6,
+        out_eps=1e-6,
+        knobs=None,
+        wpe=0,
+        zeros=None,
+    ):
+        """One call on zeros (_zeros(H, nvb) unless given), after compile_only on every rank; a collective, like
+        every call."""
+        inp, prefix, bank, cw, ow, out, pout = (
+            self._zeros(H, nvb) if zeros is None else zeros
+        )
+        self.fused(
+            inp, prefix, bank, cw, ow, out, pout, nwg, nwaves, eps, out_eps, knobs, wpe
+        )
+
+    def fused(
+        self,
+        inp,
+        prefix,
+        bank,
+        cw,
+        ow,
+        out,
+        pout,
+        nwg,
+        nwaves,
+        eps=1e-6,
+        out_eps=1e-6,
+        knobs=None,
+        wpe=0,
+    ):
+        """bank: [M, nvb, H] view (even row / block strides, unit stride on H). One grid-barrier slot per NWG, so geometries
+        can be interleaved (inside CUDA graphs too); no counter the kernel waits on breaks when it wraps.
+
+        ps_round is on unless knobs sets it to 0: without it the read scores the unrounded fp32 prefix + S and
+        about 11% of out is off by one rounding.
+        """
+        self._check(inp, prefix, bank, cw, ow, out, pout)
+        H = inp.shape[1]
+        n = inp.numel()
+        kn = self._knobs(knobs)
+        if not kn.get("cpq"):  # cpq copies the input in the kernel
+            self.inbuf[:n].copy_(inp.view(-1))
+        key, gb = self._launch_for(H, bank.shape[1], nwg, nwaves, kn, wpe, eps, out_eps)
+        args = self._args(inp, prefix, bank, cw, ow, out, pout)
+        if (cf := self._launch.get(key)) is None:
+            launch = self.__dict__.setdefault("_built", {}).get(key)
+            if launch is None:
+                launch = self._built[key] = build(
+                    H,
+                    bank.shape[1],
+                    nwg,
+                    nwaves,
+                    self.rank,
+                    eps,
+                    out_eps,
+                    self.world,
+                    kn,
+                    gb,
+                )
+            with compile_hints(wpe):
+                # compiles (or finds the compile_only binary) and runs this first call; later calls only launch
+                self._launch[key] = flyc.compile(launch, *args)
+        else:
+            cf(*args)
+        return out, pout
+
+    def _check(self, inp, prefix, bank, cw, ow, out, pout):
+        """Host-only checks: the kernel takes raw pointers, so a wrong dtype, layout or size would read or write
+        out of place without an error."""
+        if inp.dim() != 2:
+            raise ValueError(
+                f"FlyQuickAllReduceAttnResPrefill: inp must be [M, H], got {tuple(inp.shape)}"
+            )
+        m, h = inp.shape
+        # the rows are split over the ranks as M padded up to a multiple of the world size: the input buffer holds those
+        mp = -(-m // self.world) * self.world
+        if h % 512 or mp * h > self.max_numel:
+            raise ValueError(
+                f"FlyQuickAllReduceAttnResPrefill: H % 512 == 0 and M (padded to a multiple of {self.world}) * H <= "
+                f"{self.max_numel} needed, got M={m} H={h}"
+            )
+        bf16, f32 = torch.bfloat16, torch.float32
+        for name, t, dtype, shape in (
+            ("inp", inp, bf16, (m, h)),
+            ("prefix", prefix, bf16, (m, h)),
+            ("out", out, bf16, (m, h)),
+            ("pout", pout, bf16, (m, h)),
+            ("cw", cw, f32, (h,)),
+            ("ow", ow, f32, (h,)),
+        ):
+            if t.dtype != dtype or tuple(t.shape) != shape or not t.is_contiguous():
+                raise ValueError(
+                    f"FlyQuickAllReduceAttnResPrefill: {name} must be a contiguous {dtype} tensor of shape {shape}, "
+                    f"got {t.dtype} {tuple(t.shape)} contiguous={t.is_contiguous()}"
+                )
+            if t.device != inp.device:
+                raise ValueError(
+                    f"FlyQuickAllReduceAttnResPrefill: {name} is on {t.device}, inp on {inp.device}"
+                )
+        if (
+            bank.dtype != bf16
+            or bank.dim() != 3
+            or bank.shape[0] < m
+            or bank.shape[2] != h
+            or bank.stride(2) != 1
+            or bank.stride(0) % 2
+            or bank.stride(1) % 2
+            or bank.device != inp.device
+        ):
+            raise ValueError(
+                f"FlyQuickAllReduceAttnResPrefill: bank must be a bf16 [>= {m}, nvb, {h}] view with unit stride on H and even strides "
+                f"on {inp.device}, got {bank.dtype} {tuple(bank.shape)} strides {bank.stride()} on {bank.device}"
+            )

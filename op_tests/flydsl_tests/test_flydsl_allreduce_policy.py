@@ -1511,3 +1511,68 @@ def test_pull_engine_refuses_a_ladder_that_hangs():
     # a window that ends before the bad rows makes the same ladder legal
     eng.window, eng.max_rows = P.Window(0, 641 * PULL_ROW), 640
     eng._check_ladder(bad)
+
+
+# ---------------------------------------------------------------------------
+# Fused all-reduce + AttnRes read: fused_attn_res_takes and its ladder file
+# ---------------------------------------------------------------------------
+
+ATTN_RES_CELL = {"arch": "gfx950", "link": "xgmi", "world_size": 8, "hidden": 7168}
+
+
+def _attn_res_takes(place, m, nvb, graph):
+    return P.fused_attn_res_takes(place, m, nvb, graph=graph, **ATTN_RES_CELL)
+
+
+@pytest.mark.parametrize("graph", [True, False])
+@pytest.mark.parametrize("m", [1, 2, 4, 8])
+def test_attn_res_decode_tokens_every_nvb(m, graph):
+    assert all(_attn_res_takes("after_attention", m, nvb, graph) for nvb in range(1, 9))
+    assert not _attn_res_takes("after_moe", m, 8, graph)
+
+
+def test_attn_res_graph_fuses_only_up_to_8_and_from_2048():
+    # under capture only GPU time counts: 9..2047 tokens (decode batches, short prefill) keep the separate path
+    for m in (9, 16, 32, 64, 128, 256, 512, 1024, 2047):
+        assert not _attn_res_takes("after_attention", m, 8, True)
+        assert not _attn_res_takes("after_moe", m, 8, True)
+    assert not _attn_res_takes("after_attention", 2048, 2, True)
+    assert _attn_res_takes("after_attention", 2048, 3, True)
+    assert _attn_res_takes("after_moe", 4095, 8, True)
+    assert not _attn_res_takes("after_attention", 4096, 8, True)
+
+
+def test_attn_res_eager_prefill():
+    assert not _attn_res_takes("after_attention", 63, 8, False)
+    assert _attn_res_takes("after_attention", 64, 1, False)
+    assert _attn_res_takes("after_attention", 1024, 1, False)
+    assert _attn_res_takes("after_attention", 2047, 2, False)
+    assert not _attn_res_takes("after_attention", 2048, 2, False)
+    assert _attn_res_takes("after_attention", 2048, 3, False)
+    assert _attn_res_takes("after_attention", 4095, 8, False)
+    assert not _attn_res_takes("after_attention", 4096, 8, False)
+    assert not _attn_res_takes("after_moe", 1791, 8, False)
+    assert _attn_res_takes("after_moe", 1792, 3, False)
+    assert not _attn_res_takes("after_moe", 1792, 2, False)
+    assert not _attn_res_takes("after_moe", 4096, 8, False)
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        {"arch": "gfx942"},
+        {"world_size": 4},
+        {"link": "pcie"},
+        {"hidden": 4096},
+    ],
+)
+def test_attn_res_other_cell_or_width_never_fuses(other):
+    ok = P.fused_attn_res_takes(
+        "after_attention", 4, 8, graph=True, **{**ATTN_RES_CELL, **other}
+    )
+    assert not ok  # nosec B101
+
+
+def test_attn_res_unknown_place():
+    with pytest.raises(ValueError):
+        _attn_res_takes("after_ffn", 4, 8, True)
