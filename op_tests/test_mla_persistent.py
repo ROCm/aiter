@@ -1996,6 +1996,100 @@ def check_fp8_gqa16_multi_tile_batch(
     )
 
 
+def check_gfx942_bf16_fp8_hip_stage1():
+    """gfx942 bf16-Q / fp8-KV 16-head decode: the HIP stage 1 must give the same bits
+    as the asm stage 1 (AITER_MLA_DECODE_GFX942_HIP=0) in the final output; qlen > 1
+    must stay on the asm kernel."""
+    if get_gfx() != "gfx942":
+        return
+    nhead, qk_head_dim, kv_lora_rank, num_kv = 16, 576, 512, 1 << 20
+    torch.manual_seed(0)
+    kv_buffer, kv_scale = aiter.per_tensor_quant(
+        torch.randn((num_kv, qk_head_dim)) * 0.5, quant_dtype=dtypes.fp8
+    )
+    hip_fwd = aiter.mla_decode_a16w8_qh16_gfx942_fwd
+    calls = [0]
+
+    def counted(*args):
+        calls[0] += 1
+        return hip_fwd(*args)
+
+    cases = [
+        [8192],
+        [8192] * 16,
+        [1, 17, 4097],
+        [64] * 128,
+        torch.randint(1, 9000, (64,)).tolist(),
+    ]
+    old = os.environ.get("AITER_MLA_DECODE_GFX942_HIP")
+    try:
+        for kv_lens, decode_qlen, max_split, q_scale in itertools.product(
+            cases, (1, 2), (1, 16), (None, torch.ones(1))
+        ):
+            batch_size = len(kv_lens)
+            kv_indptr = torch.tensor([0] + kv_lens).cumsum(0).int()
+            kv_indices = torch.randint(0, num_kv, (int(kv_indptr[-1]),)).int()
+            qo_indptr = torch.arange(batch_size + 1).int() * decode_qlen
+            kv_last_page_lens = torch.ones(batch_size, dtype=torch.int)
+            q = (torch.randn((batch_size * decode_qlen, nhead, qk_head_dim)) * 0.5).to(
+                torch.bfloat16
+            )
+            meta = _make_mla_metadata(
+                qo_indptr,
+                kv_indptr,
+                kv_last_page_lens,
+                nhead,
+                1,
+                dtypes.bf16,
+                dtypes.fp8,
+                1,
+                decode_qlen,
+                decode_qlen,
+                max_split,
+            )
+            outs = []
+            for hip in ("0", "1"):
+                os.environ["AITER_MLA_DECODE_GFX942_HIP"] = hip
+                calls[0] = 0
+                aiter.mla_decode_a16w8_qh16_gfx942_fwd = counted
+                out = torch.full(
+                    (batch_size * decode_qlen, nhead, kv_lora_rank),
+                    float("nan"),
+                    dtype=torch.bfloat16,
+                )
+                aiter.mla.mla_decode_fwd(
+                    q,
+                    kv_buffer.view(-1, 1, 1, qk_head_dim),
+                    out,
+                    qo_indptr,
+                    kv_indptr,
+                    kv_indices,
+                    kv_last_page_lens,
+                    decode_qlen,
+                    sm_scale=1.0 / math.sqrt(192),
+                    q_scale=q_scale,
+                    kv_scale=kv_scale,
+                    num_kv_splits=max_split,
+                    **meta,
+                )
+                torch.cuda.synchronize()
+                expect = int(hip == "1" and decode_qlen == 1)
+                assert calls[0] == expect, (kv_lens[:4], decode_qlen, hip, calls[0])
+                outs.append(out.view(torch.int16))
+            num_diff = int((outs[0] != outs[1]).sum())
+            assert num_diff == 0, (
+                f"batch {batch_size}, qlen {decode_qlen}, split {max_split}: "
+                f"{num_diff} output values differ from the asm kernel"
+            )
+    finally:
+        aiter.mla_decode_a16w8_qh16_gfx942_fwd = hip_fwd
+        if old is None:
+            os.environ.pop("AITER_MLA_DECODE_GFX942_HIP", None)
+        else:
+            os.environ["AITER_MLA_DECODE_GFX942_HIP"] = old
+    print("gfx942 bf16/fp8 HIP stage 1: bit-identical to asm")
+
+
 _HEADS = 16
 _KV_LEN = 2048
 _KV_LORA_RANK = 512
@@ -2373,6 +2467,11 @@ parser.add_argument(
     help="Run gfx950 FP8 persistent/LSE/CP uniform/long-tail checks (KV=2048, split=1).",
 )
 parser.add_argument(
+    "--gfx942-hip",
+    action="store_true",
+    help="Check the gfx942 bf16/fp8 HIP stage 1 against the asm stage 1 bit for bit.",
+)
+parser.add_argument(
     "--cp-world-size",
     type=int,
     choices=[1, 2],
@@ -2383,6 +2482,9 @@ parser.add_argument(
 
 def main():
     args = parser.parse_args()
+    if args.gfx942_hip:
+        check_gfx942_bf16_fp8_hip_stage1()
+        return
     if args.softmax_underflow:
         if not args.nhead or any(
             (nhead, q_len) not in ((16, 1), (16, 4), (64, 1), (32, 4), (8, 4))
