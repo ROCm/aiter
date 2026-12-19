@@ -505,6 +505,58 @@ def test_fused_recurrent_vllm_decode(B, T, spec, state_dtype):
     ), "kernel wrote outside its slots"
 
 
+@gfx1250_only
+@pytest.mark.parametrize("pad", [1, 4])
+def test_fused_recurrent_unaligned_slot_stride(pad):
+    """Slot stride of whole rows plus pad: pad 4 keeps TDM, pad 1 uses buffer ops."""
+    B, T, H, D = 2, 4, 8, 128
+    pool_kv, indices, untouched = make_pool(B, T, H, D)
+    dense = to_vk(pool_kv)
+    slab = dense[0].numel()
+    buf = torch.full(
+        (dense.shape[0], slab + pad), -7.0, dtype=dense.dtype, device=DEVICE
+    )
+    state = buf[:, :slab].view(dense.shape)
+    state.copy_(dense)
+
+    total_T = B * T
+    q, k, v = make_qkv(1, total_T, H, H, D, torch.float32)
+    q, k = F.normalize(q, p=2, dim=-1), F.normalize(k, p=2, dim=-1)
+    g = F.logsigmoid(torch.randn(1, total_T, H, D, dtype=torch.float32, device=DEVICE))
+    beta = torch.rand(1, total_T, H, dtype=torch.float32, device=DEVICE).sigmoid()
+    cu = torch.arange(0, total_T + 1, step=T, device=DEVICE).long()
+    tri, _ = fused_recurrent_kda(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=state,
+        output_final_state=True,
+        cu_seqlens=cu,
+        ssm_state_indices=indices,
+    )
+    tri_pool = state.transpose(-1, -2)
+
+    for n in range(B):
+        seed = int(indices[n, 0])
+        b, e = n * T, (n + 1) * T
+        ref, ref_ht = naive_recurrent_kda(
+            q[:, b:e],
+            k[:, b:e],
+            v[:, b:e],
+            g[:, b:e],
+            beta[:, b:e],
+            initial_state=pool_kv[seed : seed + 1],
+        )
+        assert_close(f"o[{n}]", ref, tri[:, b:e])
+        assert_close(f"ht[{n}]", ref_ht[0], tri_pool[int(indices[n, T - 1])])
+    assert torch.equal(
+        tri_pool[untouched], pool_kv[untouched]
+    ), "kernel wrote outside its slots"
+    assert torch.all(buf[:, slab:] == -7.0), "kernel wrote the slot padding"
+
+
 def _spec_inputs(total_T, H, HV, D, seed, gate=False, beta_headwise=False, dtype=None):
     """Raw spec-decode inputs; l2norm always in-kernel, gate chain optional."""
     dtype = dtype or torch.float32
