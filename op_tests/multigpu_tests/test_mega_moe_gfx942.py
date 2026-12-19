@@ -13,7 +13,9 @@ configuration), the other options add cases. ``--quant a8w8_ptpc``: FP8 experts 
 per-output-channel scales (vLLM's PTPC FP8), some channels of scale 0 over non-zero
 bytes. ``--norm``: the layers with the post-GEMM2 RMSNorm (Muse Spark's post-expert
 norm: sum_k w_k * rms_norm((1 + g) * y_k), g a bf16 weight of 0.1 x randn). Neither has
-small_M.
+small_M. Without arguments (CI's run) a short Muse Spark a8w8_ptpc + norm configuration
+follows on 8 ranks (MUSE_CI_CASE: refusals, one extend batch eagerly, x per 1x128, the
+hybrid path's split; no full capacity).
 
     python3 op_tests/multigpu_tests/test_mega_moe_gfx942.py
     HIP_VISIBLE_DEVICES=2,3,4,5 python3 op_tests/multigpu_tests/test_mega_moe_gfx942.py \\
@@ -70,6 +72,18 @@ H, I, E, TOPK, ACT, SWIGLU_LIMIT = MODELS["DeepSeek-V4-Flash"]
 E_LOCAL = E // WORLD
 # Not a power of two: max_tok_per_rank is a hard limit below the capacity (1024).
 MTPR, SMALL_MTPR = 1000, 128
+# The no-argument run's extra configuration: a8w8_ptpc and the post-GEMM2 norm on
+# Muse Spark's layer (EP8 only), kept short.
+MUSE_CI_CASE = {
+    "world": 8,
+    "model": "Muse-Spark",
+    "quant": "a8w8_ptpc",
+    "norm": True,
+    "tokens": WORLD_TOKENS[8][1:],
+    "graph": [False],
+    "x_quant": ["per_1x128"],
+    "mtpr": [],
+}
 # Bound on |out - ref| / rms(reference row) over every element of a routed row. The
 # kernels quantize x and the gemm1 output to fp8 e4m3 (3 mantissa bits): the largest
 # error measured over all cases is 0.31 (8 x 8192 tokens to one rank).
@@ -770,15 +784,21 @@ def main():
         help="the layers with the post-GEMM2 RMSNorm (Muse Spark's post-expert norm)",
     )
     args = parser.parse_args()
-    # one spawn of WORLD ranks per configuration
+    runs = []
     sweep = itertools.product(args.world, args.model, args.redundant, args.quant)
     for world, model, redundant, quant in sweep:
         run = argparse.Namespace(**vars(args))
         run.world, run.model, run.redundant, run.quant = world, model, redundant, quant
+        runs.append(run)
+    if all(value == parser.get_default(key) for key, value in vars(args).items()):
+        runs.append(argparse.Namespace(**{**vars(runs[0]), **MUSE_CI_CASE}))
+    # one spawn of WORLD ranks per configuration
+    for run in runs:
+        world, model, redundant, quant = run.world, run.model, run.redundant, run.quant
         _use_model(model, world, redundant)
         if redundant < 0 or E % WORLD:
             parser.error(f"--redundant {redundant}: {E} experts over {WORLD} ranks")
-        run.tokens = args.tokens or WORLD_TOKENS[WORLD]
+        run.tokens = run.tokens or WORLD_TOKENS[WORLD]
         for tokens in run.tokens:
             ok = isinstance(tokens, tuple) and len(tokens) == WORLD
             if not ok or max(tokens) > MTPR:
