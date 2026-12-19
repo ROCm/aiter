@@ -169,7 +169,9 @@ and launches them; every FlyDSL launch is compiled into the cache instead.
   counts (the heuristics' picks; a compute kernel is one binary for every
   cluster_m, except that a launch fitting to one workgroup runs the plain
   kernel), so two sizes that request one kernel can bound a size that requests
-  another. Rows of other archs are replayed at
+  another. gfx950's full-tile split-K HGEMM rows are scanned too (`scans`), at
+  every M-tile count: their reduction skips the rows past M only where M
+  leaves its last M tile ragged. Other rows are replayed at
   both ends and bisected between them where they request different kernels
   (`[BISECT]`). Either way this reaches the FlyDSL heuristic kernels the
   runtime falls back to below a shape's smallest tuned M; the scan also
