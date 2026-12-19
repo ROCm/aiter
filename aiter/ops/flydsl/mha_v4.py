@@ -173,9 +173,28 @@ def _launch_mha_v4_bf16(
         q_tile and (q_tile, kv_tile) not in ((64, 64), (256, 64), (256, 128))
     ):
         raise ValueError("Unexpected sparse MHA v4 tile or missing LUT")
+    # Select compute tiles independently of the caller's sparse mask.
+    # Keep the previous tiles for unmeasured formats and Sol extensions.
+    tuned_sparse = (
+        q_tile
+        and m == n
+        and hq == hk
+        and not range_cols
+        and tilt_shift is None
+        and mean_k_var is None
+        and 1536 <= n <= 75600
+        and (not fp8_v or (q_tile == 64 and 4096 <= n <= 8192))
+    )
     # The pooled pass increases register pressure. With many heads,
     # smaller workgroups can reuse LDS for both K and V.
-    if pooled is not None and hq >= 32:
+    if tuned_sparse and q_tile == 64:
+        tile = (64, 32, 16, 2)
+    elif tuned_sparse and kv_tile == 128:
+        if n > 32768 or (pooled is not None and hq >= 32):
+            tile = (64, 32, 16, 2)
+        else:
+            tile = (128, 32, 16, 1)
+    elif pooled is not None and hq >= 32:
         tile = (64, 64, 16, 2)
     else:
         tile = _tile(batch * hq, m, n, q_tile, kv_tile, d)

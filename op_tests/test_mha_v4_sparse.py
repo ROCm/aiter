@@ -4652,6 +4652,37 @@ def test_mha_v4_gfx1201_sol_compile():
 
 
 @skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 sparse MHA v4")
+@parametrize("tm,tn", [(64, 64), (256, 128)])
+def test_mha_v4_gfx1201_sparse_self_tail(tm, tn):
+    # Each logical KV block spans several compute tiles. Alternate between
+    # a full block and a single tail key, including the final partial Q block.
+    n = 4097
+    q = torch.zeros(1, n, 1, 128, device="cuda", dtype=torch.bfloat16)
+    v = torch.zeros_like(q)
+    v[:, tn // 2 : tn] = 2
+    v[:, -1] = 3
+    mask = torch.zeros(
+        1, 1, n // tm + 1, n // tn + 1, device=q.device, dtype=torch.bool
+    )
+    mask[:, :, ::2, 0] = True
+    mask[:, :, 1::2, -1] = True
+    out, lse = mha_v4(
+        q,
+        q,
+        v,
+        AttentionFormat.BF16,
+        AttentionFormat.BF16,
+        AttentionFormat.BF16,
+        block_mask=mask,
+        block_tile=(tm, tn),
+        return_lse=True,
+    )
+    full = (torch.arange(n, device=q.device) // tm) % 2 == 0
+    assert (out[:, full] == 1).all() and (out[:, ~full] == 3).all()
+    torch.testing.assert_close(lse[0, 0], full.float() * math.log(tn))
+
+
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 sparse MHA v4")
 @parametrize(
     "tile,kv_tile,n,per_head,heads",
     [
