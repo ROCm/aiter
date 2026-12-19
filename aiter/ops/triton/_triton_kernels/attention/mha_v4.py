@@ -29,11 +29,14 @@ def _attention_step(
         k = tl.load(K + offsets, mask=n[:, None] < N, other=0.0)
     else:
         k = tl.load(K + offsets)
-    scores = tl.dot(q, tl.trans(k)) * scale
+    if q.dtype == tl.int8:
+        scores = tl.dot(q, tl.trans(k), out_dtype=tl.int32).to(tl.float32) * scale
+    else:
+        scores = tl.dot(q, tl.trans(k)) * scale
     if variance is not None:
         var = tl.load(variance + offsets, mask=n[:, None] < N, other=0.0)
         q2 = (q.to(tl.float32) * q.to(tl.float32)).to(tl.bfloat16)
-        scores += tl.dot(q2, tl.trans(var)) * variance_scale
+        scores += tl.dot(q2, tl.trans(var.to(tl.bfloat16))) * variance_scale
     if bias is not None:
         scores += bias[None, :]
     if MASK:
@@ -57,6 +60,8 @@ _repr = make_kernel_repr(
     [
         "D",
         "FP8_V",
+        "INT8_QK",
+        "VAR_DIVISOR",
         "FULL_N",
         "HAS_LENGTHS",
         "THD",
@@ -83,6 +88,8 @@ def _mha_v4_bf16_fwd(
     K,
     V,
     VScale,
+    QScale,
+    KScale,
     Out,
     Lse,
     Lengths,
@@ -102,6 +109,8 @@ def _mha_v4_bf16_fwd(
     softmax_scale,
     D: tl.constexpr,
     FP8_V: tl.constexpr,
+    INT8_QK: tl.constexpr,
+    VAR_DIVISOR: tl.constexpr,
     FULL_N: tl.constexpr,
     HAS_LENGTHS: tl.constexpr,
     THD: tl.constexpr,
@@ -155,6 +164,8 @@ def _mha_v4_bf16_fwd(
     qi = ((q_start + m) * HQ + h) * D
     ki = ((k_start + n) * hk + h // GROUP) * D
     q = tl.load(Q + qi[:, None] + d[None, :], mask=m[:, None] < q_len, other=0.0)
+    if INT8_QK:
+        softmax_scale = softmax_scale * tl.load(QScale) * tl.load(KScale)
     scale = softmax_scale * 1.4426950408889634
     acc = tl.zeros((BLOCK_M, D), tl.float32)
     denom = tl.zeros((BLOCK_M,), tl.float32)
@@ -217,7 +228,7 @@ def _mha_v4_bf16_fwd(
                     True,
                     bias,
                     Variance if JENSEN else None,
-                    0.5 * softmax_scale * scale,
+                    0.5 * softmax_scale * scale * VAR_DIVISOR,
                 )
         # All-zero keep-or-drop rows produce zero output and -inf LSE.
         denom = tl.where(denom == 0, 1.0, denom)

@@ -69,6 +69,7 @@ from aiter.ops.mha_v4_quant import (
     rotate_activation_hd128,
 )
 from aiter.ops.triton.attention.utils import (
+    SOL_ATTN_FP8_VAR_DIVISOR,
     SOL_ATTN_TS_KV,
     SOL_ATTN_TS_QO,
     _e8m0_dequantize,
@@ -4219,6 +4220,88 @@ def test_mha_v4_gfx1201_sol(tile, n, fp8_v):
         packed({**plan, "block_bitmap": plan["block_bitmap"][:, :1]})
     with expect_raises(ValueError, match="block means"):
         packed({**plan, "mean_v": plan["mean_v"].float()})
+
+
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 INT8 Sol-Attn")
+@parametrize("tile", [(64, 64), (256, 64), (256, 128)])
+def test_mha_v4_gfx1201_int8_sparse(tile):
+    torch.manual_seed(143)
+    tm, tn = tile
+    q, k, v = [
+        torch.randn(2, t, 2, 128, device="cuda", dtype=torch.bfloat16)
+        for t in (tm + 1, tn * 5, tn * 5)
+    ]
+    fmt = (AttentionFormat.INT8, AttentionFormat.INT8, FP8)
+    qi, qs = quantize_int8(q)
+    ki, ks = quantize_int8(k)
+    vi, vs = quantize_fp8(v)
+    scale = 0.125
+    qf, kf, vf = qi.float() * qs, ki.float() * ks, vi.float() * vs
+    mask = torch.rand(2, 2, 2, 5, device=q.device, dtype=torch.float32) > 0.5
+    mask[0, 0, 0] = False
+    mask[1, 1, 1] = True
+    out, lse = mha_v4(
+        q,
+        k,
+        v,
+        *fmt,
+        softmax_scale=scale,
+        block_mask=mask,
+        block_tile=tile,
+        return_lse=True,
+    )
+    keep = mask.repeat_interleave(tm, 2).repeat_interleave(tn, 3)[:, :, : tm + 1]
+    scores = torch.einsum("bmhd,bnhd->bhmn", qf, kf) * scale
+    scores.masked_fill_(~keep, -torch.inf)
+    ref = torch.einsum("bhmn,bnhd->bmhd", scores.softmax(-1).nan_to_num(0.0), vf)
+    torch.testing.assert_close(out.float(), ref, atol=0.01, rtol=0.01)
+    torch.testing.assert_close(lse, scores.logsumexp(-1), atol=2e-5, rtol=2e-5)
+    plan = sol_prepare(
+        qi,
+        ki,
+        vi,
+        beta=None,
+        BLOCK_M=tm,
+        BLOCK_N=tn,
+        num_heads=2,
+        block_attn_mask=mask,
+        k_variance=True,
+    )
+    out, lse = mha_v4_packed(
+        qi,
+        ki,
+        vi,
+        qs,
+        ks,
+        vs,
+        *fmt,
+        *(AttentionScaleMode.F32_PER_TENSOR,) * 3,
+        softmax_scale=scale,
+        block_tile=tile,
+        return_lse=True,
+        kv_block_indices=plan["kv_block_indices"],
+        lut_start=plan["lut_start"],
+        lut_count=plan["lut_count"],
+        mean_k=plan["mean_k"],
+        mean_v=plan["mean_v"],
+        block_bitmap=plan["block_bitmap"],
+        mean_k_var=plan["mean_k_var"],
+        sorted_dispatch=True,
+    )
+    var = plan["mean_k_var"].float() * ks.square() * SOL_ATTN_FP8_VAR_DIVISOR
+    ref, ref_lse = _sol_attn_jensen_ref(
+        qf,
+        kf,
+        vf,
+        mask,
+        plan["mean_k"].float() * ks,
+        plan["mean_v"].float() * vs,
+        tile,
+        scale,
+        (qf, var),
+    )
+    torch.testing.assert_close(out.float(), ref, atol=0.01, rtol=0.01)
+    torch.testing.assert_close(lse, ref_lse, atol=0.002, rtol=0)
 
 
 @skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 Sol-Attn")

@@ -26,8 +26,10 @@ def benchmark(
     causal_block=1,
     kv_splits=1,
     fp8_v=False,
+    int8_qk=False,
 ):
-    v_format = AttentionFormat.FP8_E4M3 if fp8_v else AttentionFormat.BF16
+    qk_format = AttentionFormat.INT8 if int8_qk else AttentionFormat.BF16
+    v_format = AttentionFormat.FP8_E4M3 if fp8_v or int8_qk else AttentionFormat.BF16
 
     def inputs():
         if documents is not None:
@@ -60,8 +62,8 @@ def benchmark(
             q,
             k,
             v,
-            AttentionFormat.BF16,
-            AttentionFormat.BF16,
+            qk_format,
+            qk_format,
             v_format,
             seqlens_k=seqlens_k,
             causal=causal,
@@ -78,7 +80,8 @@ def benchmark(
     bench.build_pool([inputs], [names])
     ms = bench.bench(forward, kernels_per_graph=16, num_replays=5)
     logger.info(
-        "MHA v4 BF16 Q/K V=%s S=%d H=%d D=%d seqlens_k=%s documents=%s causal=%s causal_block=%d kv_splits=%s time=%.3f ms",
+        "MHA v4 Q/K=%s V=%s S=%d H=%d D=%d seqlens_k=%s documents=%s causal=%s causal_block=%d kv_splits=%s time=%.3f ms",
+        qk_format.name,
         v_format.name,
         sum(documents) if documents is not None else seq,
         heads,
@@ -115,7 +118,12 @@ if __name__ == "__main__":
     parser.add_argument(
         "--fp8-v", action="store_true", help="Include per-tensor V quantization"
     )
+    parser.add_argument(
+        "--int8-qk", action="store_true", help="Include INT8 Q/K and FP8 V quantization"
+    )
     args = parser.parse_args()
+    if args.int8_qk and args.head_dim != 128:
+        parser.error("--int8-qk requires D=128")
     if args.fp8_v and args.head_dim != 128:
         parser.error("--fp8-v requires D=128")
     if args.kv_splits != "auto" and (
@@ -140,4 +148,5 @@ if __name__ == "__main__":
         args.causal_block,
         "auto" if args.kv_splits == "auto" else int(args.kv_splits),
         args.fp8_v,
+        args.int8_qk,
     )

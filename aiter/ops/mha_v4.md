@@ -18,7 +18,7 @@ as an MFMA. Please cite the paper when building on these kernels or their softma
   the launcher refuses longer sequences instead of overrunning a staged LUT.
 - Grouped-query ratios `1, 2, 4, 8, 16` (THD takes any `Hq % Hkv == 0`).
 - Dense attention accepts per-batch key lengths via `seqlens_k` on all GFX950 rows,
-  the BF16 Q/K rows on GFX942 and GFX1201. Lengths clamp to the
+  the BF16 Q/K rows on GFX942 and all supported dense rows on GFX1201. Lengths clamp to the
   padded key extent. Sparse attention does not accept per-batch key lengths.
 - Log-sum-exp via `return_lse` wherever the selected manifest row declares `lse`. On GFX950 and
   GFX942 that is every row.
@@ -33,7 +33,7 @@ as an MFMA. Please cite the paper when building on these kernels or their softma
   and MXFP8 operands at head dimension 256 on GFX950, with `seqlens_k` and `return_lse`.
 - No backward, dropout, RNG state, or separate Q and K document lengths yet.
 
-### GFX1201 dense and block-sparse forward with BF16 Q/K
+### GFX1201 dense and block-sparse forward
 
 Pass contiguous BF16 Q, K and V in BSHD order. Dense attention supports
 head dimensions 128 and 256. Block-sparse attention and Sol-Attn require 128.
@@ -65,6 +65,18 @@ FP32 descale once to the result. The output stays BF16. V does not affect LSE.
 For `mha_v4_packed`, pass contiguous native E4M3 V, its single FP32 GPU descale,
 and scale modes `NONE, NONE, F32_PER_TENSOR`. For Sol-Attn, pool the stored V
 codes with `sol_prepare` so that `mean_v` shares V's dtype and scale.
+
+At D=128, use `F.INT8, F.INT8, F.FP8_E4M3` for signed INT8 Q/K with FP8 V
+in dense, block-sparse and Sol-Attn calls. The raw API takes BF16 inputs.
+It estimates the common component of K on the GPU, subtracts it where the
+upstream smoothing gate passes, and restores the shift to the exported LSE.
+The kernel accumulates QK in INT32 and applies the Q and K scales before
+softmax. Dense calls support KV splitting.
+
+With `mha_v4_packed`, supply contiguous INT8 Q/K, E4M3 V and three FP32
+per-tensor descales. Its LSE corresponds to the supplied keys. For Sol-Attn,
+pass those same codes to `sol_prepare` to generate INT8 K means, FP8 V means
+and optional E4M3 K variance.
 
 For BF16 attention with head dimension 256, `mha_v4` also accepts
 THD inputs. Concatenate whole documents into Q `[total, Hq, 256]` and K/V

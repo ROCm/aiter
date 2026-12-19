@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from aiter.ops.mha_v4 import AttentionFormat, AttentionScaleMode, mha_v4, mha_v4_packed
-from aiter.ops.mha_v4_quant import quantize_fp8
+from aiter.ops.mha_v4_quant import quantize_fp8, quantize_int8
 from aiter.ops.triton.utils._triton import arch_info
 
 pytestmark = pytest.mark.skipif(
@@ -144,6 +144,53 @@ def test_mha_v4_gfx1201_block_causal(block):
     torch.testing.assert_close(out.float(), expected, atol=0.02, rtol=0.01)
     torch.testing.assert_close(lse, scores.logsumexp(-1), atol=2e-4, rtol=2e-4)
     assert torch.count_nonzero(out[pos < 0]) == 0
+
+
+@pytest.mark.parametrize("splits", [1, 3])
+def test_mha_v4_gfx1201_int8_qk(splits):
+    torch.manual_seed(356)
+    q, k, v = make_inputs(3, 71, 257, 4, 2)
+    # Only the first batch has a large common component. The others retain K.
+    k[0] += 4
+    mean = torch.zeros_like(k[:, 0], dtype=torch.float32)
+    mean[0] = k[0].float().mean(0)
+    qi, qs = quantize_int8(q)
+    ki, ks = quantize_int8((k.float() - mean[:, None]).bfloat16())
+    vi, vs = quantize_fp8(v)
+    formats = (AttentionFormat.INT8, AttentionFormat.INT8, AttentionFormat.FP8_E4M3)
+    modes = (AttentionScaleMode.F32_PER_TENSOR,) * 3
+    lengths = torch.tensor([257, 103, 0], dtype=torch.int32, device=q.device)
+    kwargs = {"return_lse": True, "seqlens_k": lengths, "kv_splits": splits}
+    out, lse = mha_v4(q, k, v, *formats, **kwargs)
+
+    def packed(qscale, kscale):
+        return mha_v4_packed(qi, ki, vi, qscale, kscale, vs, *formats, *modes, **kwargs)
+
+    pre, plse = packed(qs, ks)
+    torch.testing.assert_close(out, pre, atol=0, rtol=0)
+    scores = torch.einsum(
+        "bmhd,bnhd->bhmn", qi.float(), ki.float().repeat_interleave(2, 2)
+    ) * (qs * ks * 128**-0.5)
+    cols = torch.arange(257, device=q.device, dtype=torch.int32)
+    scores.masked_fill_(cols >= lengths[:, None, None, None], -torch.inf)
+    ref = torch.einsum(
+        "bhmn,bnhd->bmhd",
+        scores.softmax(-1).nan_to_num(0.0),
+        vi.float().repeat_interleave(2, 2) * vs,
+    )
+    correction = (
+        torch.einsum(
+            "bshd,bhd->bhs", q, mean.bfloat16().repeat_interleave(2, 1)
+        ).float()
+        * 128**-0.5
+    )
+    torch.testing.assert_close(out.float(), ref, atol=0.01, rtol=0.01)
+    torch.testing.assert_close(plse, scores.logsumexp(-1), atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(lse, plse + correction, atol=2e-5, rtol=2e-5)
+    with pytest.raises(ValueError, match="descale"):
+        packed(qs.repeat(2), ks)
+    with pytest.raises(ValueError, match="descale"):
+        packed(qs, ks.bfloat16())
 
 
 @pytest.mark.parametrize("splits", [1, 3])
@@ -308,7 +355,7 @@ def test_mha_v4_bf16_unsupported():
             v,
             AttentionFormat.INT8,
             AttentionFormat.INT8,
-            AttentionFormat.FP8_E4M3,
+            AttentionFormat.FP8_E4M3_FNUZ,
         )
     with pytest.raises(ValueError, match="LSE"):
         mha_v4_packed(
