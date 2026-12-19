@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# gfx942 MoE sort + fp8 per_1x128 activation quant in one launch; AITER_MOE_FP8_SORT_QUANT=0 keeps the separate ops.
+
+import ctypes
+import functools
+import os
+
+import torch
+
+from aiter import dtypes
+from aiter.jit.core import AITER_ASM_DIR
+from aiter.ops.asm.asm_utils import get_function, launch_co, load_asm_cfg_csv
+
+_CSV = os.path.join(AITER_ASM_DIR, "gfx942", "moe_sort_quant", "moe_sort_quant.csv")
+_bad = 0
+
+_PTRS = (
+    "topk_ids",
+    "topk_weights",
+    "hidden",
+    "sorted_ids",
+    "sorted_weights",
+    "sorted_expert_ids",
+    "num_valid_ids",
+    "moe_buf",
+    "a1",
+    "a1_scale",
+)
+
+
+class MoeSortQuantArgs(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_void_p) for n in _PTRS] + [
+        (n, ctypes.c_int)
+        for n in ("M", "block_size", "transpose_scale", "S", "mode", "bad")
+    ]
+
+
+def enabled() -> bool:
+    return os.environ.get("AITER_MOE_FP8_SORT_QUANT", "1") != "0"
+
+
+@functools.cache
+def _cfgs():
+    return tuple(load_asm_cfg_csv(_CSV)) if os.path.isfile(_CSV) else ()
+
+
+def _row_ok(cfg, topk_ids, topk_weights, hidden_states, block_size, output=None):
+    M, topk = topk_ids.shape
+    dev = topk_ids.device
+    shape = (M, cfg["hidden"])
+    return (
+        (topk_ids.dtype, topk_weights.dtype, hidden_states.dtype)
+        == (dtypes.i32, dtypes.fp32, dtypes.bf16)
+        and all(
+            t.is_cuda and t.device == dev and t.is_contiguous()
+            for t in (topk_ids, topk_weights, hidden_states)
+        )
+        and topk_weights.shape == topk_ids.shape
+        and topk == cfg["topk"]
+        and hidden_states.shape == shape
+        and cfg["m_lo"] <= M <= cfg["m_hi"]
+        and block_size in (16, 32)
+        and (
+            output is None
+            or (
+                output.dtype == dtypes.bf16
+                and output.shape == shape
+                and output.is_contiguous()
+            )
+        )
+    )
+
+
+def find_cfg(num_experts, topk_ids, topk_weights, hidden_states, block_size):
+    for cfg in _cfgs():
+        if cfg["E"] == num_experts and _row_ok(
+            cfg, topk_ids, topk_weights, hidden_states, block_size
+        ):
+            return cfg
+    return None
+
+
+def moe_sort_quant_fp8(
+    cfg,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    hidden_states: torch.Tensor,
+    block_size: int,
+    transpose_scale: bool,
+    output: torch.Tensor | None = None,
+):
+    M, topk = topk_ids.shape
+    E, model_dim = cfg["E"], cfg["hidden"]
+    dev = topk_ids.device
+    if not _row_ok(cfg, topk_ids, topk_weights, hidden_states, block_size, output):
+        raise ValueError("moe_sort_quant_fp8: inputs do not match the kernel row")
+    max_num_m_blocks = (M * topk + E * block_size - topk + block_size - 1) // block_size
+    sorted_ids = torch.empty(
+        max_num_m_blocks * block_size, dtype=dtypes.i32, device=dev
+    )
+    sorted_weights = torch.empty(
+        max_num_m_blocks * block_size, dtype=dtypes.fp32, device=dev
+    )
+    sorted_expert_ids = torch.empty(max_num_m_blocks, dtype=dtypes.i32, device=dev)
+    num_valid_ids = torch.empty(2, dtype=dtypes.i32, device=dev)
+    moe_buf = (
+        output
+        if output is not None
+        else torch.empty((M, model_dim), dtype=dtypes.bf16, device=dev)
+    )
+    a1 = torch.empty((M, model_dim), dtype=dtypes.fp8, device=dev)
+    a1_scale = torch.empty((M, model_dim // 128), dtype=dtypes.fp32, device=dev)
+    tensors = (
+        topk_ids,
+        topk_weights,
+        hidden_states,
+        sorted_ids,
+        sorted_weights,
+        sorted_expert_ids,
+        num_valid_ids,
+        moe_buf,
+        a1,
+        a1_scale,
+    )
+    args = MoeSortQuantArgs(
+        *[t.data_ptr() for t in tensors],
+        M,
+        block_size,
+        int(bool(transpose_scale)),
+        cfg["S"],
+        0,
+        _bad,
+    )
+    func = get_function(
+        os.path.join(os.path.dirname(_CSV), cfg["co_name"]),
+        cfg["knl_name"],
+    )
+    launch_co(func, (cfg["S"] + (M * 32 + 3) // 4, 1, 1), (256, 1, 1), args)
+    return (
+        sorted_ids,
+        sorted_weights,
+        sorted_expert_ids,
+        num_valid_ids,
+        moe_buf,
+        a1,
+        a1_scale,
+    )

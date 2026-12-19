@@ -165,6 +165,7 @@ def fused_moe_1stage(
     flat: AsmMoeMode | int = AsmMoeMode.SORTED,
     expert_mask: torch.Tensor | None = None,
     intermediate_pad: int = 0,
+    a1_scale_transposed: bool = False,
 ):
     asm_mode = AsmMoeMode(flat)
     if "pertokenMXfp4Fp8_g1u1_novs_situv2" in kernelName:
@@ -263,7 +264,7 @@ def fused_moe_1stage(
                     a1_scale is not None or quant_type == QuantType.No
                 ), "a1_scale must be provided for quantized input for fused_moe"
                 a1 = hidden_states
-                if quant_type == QuantType.per_1x128:
+                if quant_type == QuantType.per_1x128 and not a1_scale_transposed:
                     scale_t = torch.empty_like(a1_scale)
                     aiter.partial_transpose(
                         scale_t, a1_scale, num_rows=num_local_tokens
