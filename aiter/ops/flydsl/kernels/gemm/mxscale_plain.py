@@ -58,10 +58,20 @@ _SHORT = {"fp4": "F4", "fp8": "F8"}
 
 
 def plain_kernel_name(
-    tile_m, tile_n, tile_k, a_dtype, b_dtype, layout, out_dtype, wave_m=1, stages=1
+    tile_m,
+    tile_n,
+    tile_k,
+    a_dtype,
+    b_dtype,
+    layout,
+    out_dtype,
+    wave_m=1,
+    stages=1,
+    scale_dw=False,
 ):
     """``flydsl_mxplain_{BM}x{BN}x{BK}_{A}_{B}_{layout}_{B16|F16}``, then
-    ``_w{wave_m}x{wave_n}_s{stages}`` unless the waves sit 1 x 4 with one stage."""
+    ``_w{wave_m}x{wave_n}_s{stages}`` unless the waves sit 1 x 4 with one stage,
+    and ``_sd`` for dword scale loads."""
     out = "B16" if out_dtype == "bf16" else "F16"
     name = (
         f"flydsl_mxplain_{tile_m}x{tile_n}x{tile_k}_{_SHORT[a_dtype]}_"
@@ -69,6 +79,8 @@ def plain_kernel_name(
     )
     if (wave_m, stages) != (1, 1):
         name += f"_w{wave_m}x{NUM_WAVES // wave_m}_s{stages}"
+    if scale_dw:
+        name += "_sd"
     return name
 
 
@@ -92,6 +104,7 @@ def build_plain_gemm(
     out_dtype: str,
     wave_m: int = 1,
     stages: int = 1,
+    scale_dw: bool = False,
 ):
     """JIT launcher ``(c, a, b, sa, sb, M, lda, sa_rs, sa_ks, sa_nrec, sb_rs,
     sb_ks, sb_nrec, stream)``: ``lda`` is A's row stride in bytes, the scale
@@ -101,7 +114,11 @@ def build_plain_gemm(
     stages one K tile at a time (two barriers a tile, the tile's scales read
     before its MFMAs); 2 double-buffers LDS: the next tile is written to the
     other buffer and the next tile's scales are read while this tile computes,
-    one barrier a tile."""
+    one barrier a tile.
+
+    ``scale_dw`` reads a row-major scale (K-group stride 1, rows and base aligned
+    to ``4 * tile_k / 128`` bytes) a dword per 128-K step, a dwordx2 for a 256-K
+    tile, each lane shifting out its group's byte."""
     BM, BN, BK = tile_m, tile_n, tile_k
     assert a_dtype in _ELEM and b_dtype in _ELEM
     assert layout in ("nt", "nn", "tn", "tt")
@@ -127,7 +144,7 @@ def build_plain_gemm(
     else:
         ldb = N // 2 if b_fp4 else N
     kname = plain_kernel_name(
-        BM, BN, BK, a_dtype, b_dtype, layout, out_dtype, wave_m, stages
+        BM, BN, BK, a_dtype, b_dtype, layout, out_dtype, wave_m, stages, scale_dw
     )
 
     @fx.struct
@@ -203,6 +220,13 @@ def build_plain_gemm(
         sb_t = ptr_buf_tensor(
             arg_sb, elem=fx.Uint8, num_records_bytes=fx.Int64(sb_nrec)
         )
+        if const_expr(scale_dw):
+            sa_dw = ptr_buf_tensor(
+                arg_sa, unit_elems=k_steps, num_records_bytes=fx.Int64(sa_nrec)
+            )
+            sb_dw = ptr_buf_tensor(
+                arg_sb, unit_elems=k_steps, num_records_bytes=fx.Int64(sb_nrec)
+            )
 
         lds = fx.SharedAllocator().allocate(_Lds).peek()
         a_lds_u8 = fx.recast_iter(fx.Uint8, lds.a.ptr)
@@ -310,8 +334,25 @@ def build_plain_gemm(
         ldb_units = ldb // 16
         n_acc = m_chunks * n_chunks
 
+        def _scales_dw(t, rs, rows, kt):
+            # One unit of k_steps dwords holds the tile's K groups of a row.
+            words = []
+            for row in rows:
+                unit = (row * rs + kt * (BK // 32)) // (4 * k_steps)
+                v = buf_copy_load(t, unit, unit_elems=k_steps)
+                words.append([v] if k_steps == 1 else [v[i] for i in range(k_steps)])
+            return [
+                (fx.Int32(words[i][s]) >> (g * 8)) & fx.Int32(0xFF)
+                for s in range_constexpr(k_steps)
+                for i in range_constexpr(len(rows))
+            ]
+
         def load_scales(kt):
             """This lane's scale words of K tile ``kt``: A's then B's, by step."""
+            if const_expr(scale_dw):
+                return _scales_dw(sa_dw, sa_rs, a_sc_rows, kt) + _scales_dw(
+                    sb_dw, sb_rs, b_sc_rows, kt
+                )
             sa = [
                 load_scale(sa_t, sa_rs, sa_ks, a_sc_rows[mi], kt, s)
                 for s in range_constexpr(k_steps)

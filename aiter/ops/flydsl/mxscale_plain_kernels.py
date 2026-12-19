@@ -28,7 +28,7 @@ _E8M0 = frozenset({torch.uint8, dtypes.fp8_e8m0})
 _OUT = {torch.bfloat16: "bf16", torch.float16: "fp16"}
 _NAME_RE = re.compile(
     r"^flydsl_mxplain_(\d+)x(\d+)x(\d+)_(F8|F4)_(F8|F4)_(nt|nn|tn|tt)_(B16|F16)"
-    r"(?:_w(\d+)x(\d+)_s(\d+))?$"
+    r"(?:_w(\d+)x(\d+)_s(\d+))?(_sd)?$"
 )
 _SHORT = {"F8": "fp8", "F4": "fp4"}
 _LDS_BYTES = 160 * 1024
@@ -137,36 +137,70 @@ def _tile_ok(
     return True
 
 
-# The fastest tile of each combo in every layout of the training GEMMs (gfx950,
-# interleaved same-GPU retest of the candidate sweep, f89c2cd): (tile_m, tile_n,
-# tile_k, wave_m, stages).
+# The fastest tiles of the training GEMMs on gfx950 (tile_m, tile_n, tile_k,
+# wave_m, stages), from interleaved same-GPU retests of candidate searches: with
+# dword scale loads (row-major scales, rows and base 8-byte aligned for the
+# 256-K tile) per combo and layout, else per combo.
+_PREFERRED_DW = {
+    ("a8w4", "nt"): (128, 128, 256, 2, 1),
+    ("a8w4", "nn"): (128, 128, 256, 2, 1),
+    ("a8w4", "tn"): (128, 128, 256, 2, 1),
+    ("a8w4", "tt"): (128, 128, 256, 2, 1),
+    ("a4w8", "nt"): (128, 128, 256, 2, 1),
+    ("a4w8", "nn"): (128, 128, 256, 2, 1),
+    ("a4w8", "tn"): (256, 128, 256, 2, 1),
+    ("a4w8", "tt"): (128, 128, 256, 2, 1),
+}
 _PREFERRED = {"a8w4": (128, 256, 128, 1, 1), "a4w8": (256, 128, 128, 2, 1)}
 
 
-def pick_plain_tile(tag, layout, M, N, K):
-    """(tile_m, tile_n, tile_k, wave_m, stages) for a plain GEMM of M x N x K, or
-    None: the combo's preferred tile when M fills one, else the largest legal
-    1 x 4 single-stage tile."""
+def scale_dw_ok(scales, tile_k):
+    """Whether (row stride, K-group stride, tensor) scales allow dword loads for
+    a ``tile_k`` tile: K groups contiguous (a K-broadcast stride 0 is read a byte
+    at a time), rows (a row-broadcast stride 0 included) and base on a
+    4 * tile_k / 128 boundary."""
+    align = 4 * (tile_k // 128)
+    return all(
+        ks == 1 and rs % align == 0 and t.data_ptr() % align == 0
+        for rs, ks, t in scales
+    )
+
+
+def pick_plain_tile(tag, layout, M, N, K, scales=()):
+    """(tile_m, tile_n, tile_k, wave_m, stages, scale_dw) for a plain GEMM of
+    M x N x K, or None: the combo and layout's dword-scale tile when M fills it
+    and ``scales`` (row stride, K-group stride, tensor) allow it, else the
+    combo's preferred tile when M fills one, else the largest legal 1 x 4
+    single-stage tile."""
+    pref = _PREFERRED_DW[tag, layout]
+    if (
+        scales
+        and M >= pref[0]
+        and scale_dw_ok(scales, pref[2])
+        and _tile_ok(tag, layout, *pref[:3], M, N, K, *pref[3:])
+    ):
+        return (*pref, True)
     pref = _PREFERRED[tag]
     if M >= pref[0] and _tile_ok(tag, layout, *pref[:3], M, N, K, *pref[3:]):
-        return pref
+        return (*pref, False)
     a_dtype = _COMBOS[tag][0]
     bms = [128, 64] if M > 32 or a_dtype == "fp4" else [32, 64, 128]
     for tile_k in (256, 128):
         for tile_n in (128, 64):
             for tile_m in bms:
                 if _tile_ok(tag, layout, tile_m, tile_n, tile_k, M, N, K):
-                    return tile_m, tile_n, tile_k, 1, 1
+                    return tile_m, tile_n, tile_k, 1, 1, False
     return None
 
 
 def parse_plain_kernel_name(name):
     """(tile_m, tile_n, tile_k, a_dtype, b_dtype, layout, out_dtype, wave_m,
-    stages) or None. A name without ``_w{m}x{n}_s{stages}`` is 1 x 4, one stage."""
+    stages, scale_dw) or None. A name without ``_w{m}x{n}_s{stages}`` is 1 x 4,
+    one stage; ``_sd`` reads dword scales."""
     m = _NAME_RE.match(name or "")
     if m is None:
         return None
-    bm, bn, bk, a, b, layout, out, wm, wn, st = m.groups()
+    bm, bn, bk, a, b, layout, out, wm, wn, st, sd = m.groups()
     wave_m, stages = (1, 1) if wm is None else (int(wm), int(st))
     if wm is not None and int(wm) * int(wn) != NUM_WAVES:
         return None
@@ -180,6 +214,7 @@ def parse_plain_kernel_name(name):
         "bf16" if out == "B16" else "fp16",
         wave_m,
         stages,
+        sd is not None,
     )
 
 
@@ -307,19 +342,38 @@ def run_plain_gemm_gfx950(
                 f"flydsl_mxplain kernel of {tag} {layout} {out_dtype}"
             )
         tile_m, tile_n, tile_k = parsed[:3]
-        wave_m, stages = parsed[7:]
+        wave_m, stages, scale_dw = parsed[7:]
         if not _tile_ok(tag, layout, tile_m, tile_n, tile_k, M, N, K, wave_m, stages):
             raise ValueError(
                 f"[FlyDSL gfx950 {tag} plain] {kernel_name!r} cannot launch M={M}, "
                 f"N={N}, K={K} (tile, LDS, launch grid or C-row limits)"
             )
     else:
-        tile = pick_plain_tile(tag, layout, M, N, K)
+        tile = pick_plain_tile(
+            tag,
+            layout,
+            M,
+            N,
+            K,
+            ((sa_rs, sa_ks, ScaleA), (sb_rs, sb_ks, ScaleB)),
+        )
         if tile is None:
             raise NotImplementedError(
                 f"[FlyDSL gfx950 {tag} plain] no tile for M={M}, N={N}, K={K}"
             )
-        tile_m, tile_n, tile_k, wave_m, stages = tile
+        tile_m, tile_n, tile_k, wave_m, stages, scale_dw = tile
+    if scale_dw:
+        align = 4 * (tile_k // 128)
+        for name, s, rs, ks in (
+            ("ScaleA", ScaleA, sa_rs, sa_ks),
+            ("ScaleB", ScaleB, sb_rs, sb_ks),
+        ):
+            if not scale_dw_ok(((rs, ks, s),), tile_k):
+                raise ValueError(
+                    f"[FlyDSL gfx950 {tag} plain] {kernel_name!r} reads {name} a "
+                    f"dword at a time: its K groups must be contiguous and its rows "
+                    f"and base {align}-byte aligned, got strides {tuple(s.stride())}"
+                )
     lda = int(A.shape[1])
     exe = build_plain_gemm(
         N,
@@ -333,6 +387,7 @@ def run_plain_gemm_gfx950(
         out_dtype,
         wave_m,
         stages,
+        scale_dw,
     )
     if Out is not None and Out.numel():
         o0, o1 = _span(Out)
