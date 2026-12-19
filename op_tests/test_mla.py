@@ -225,6 +225,8 @@ PS16_CASES = [
     ("B128 mixed", [1, 17, 300, 2048, 5000, 9000, 31, 4096] * 16, {}, True),
     ("B256 2K", [2048] * 256, {}, True),
     ("B16 32K", [32768] * 16, {}, True),
+    ("B16 2K, metadata for 1024 requests", [2048] * 16, {"max_bs": 1024}, True),
+    ("B16 32K, metadata for 1024 requests", [32768] * 16, {"max_bs": 1024}, True),
     ("B16 2K q/kv scale", [2048] * 16, {"q_scale": 0.5, "kv_scale": 0.37}, True),
     ("B16 2K KV rows past 4 GiB", [2048] * 16, {"pool": 4_200_000}, True),
     ("B16 2K return_lse", [2048] * 16, {"return_lse": True}, False),
@@ -249,7 +251,7 @@ def check_ps16_prebuilt_decode(name, kv_lens, kw, expect_used):
     work = [
         torch.empty(sz, dtype=dt)
         for sz, dt in aiter.get_mla_metadata_info_v1(
-            bs,
+            max(bs, kw.get("max_bs", bs)),
             1,
             nhead,
             torch.bfloat16,
@@ -274,12 +276,16 @@ def check_ps16_prebuilt_decode(name, kv_lens, kw, expect_used):
         dtype_q=torch.bfloat16,
         dtype_kv=torch.bfloat16,
     )
-    stage1 = aiter.mla_decode_stage1_asm_fwd
-    calls = []
+    stage1, reduce = aiter.mla_decode_stage1_asm_fwd, aiter.mla_reduce_v1
+    calls, reduces = [], []
 
     def spy(*a, **k):
         calls.append(1)
         return stage1(*a, **k)
+
+    def spy_reduce(*a, **k):
+        reduces.append(1)
+        return reduce(*a, **k)
 
     def run(flag, kv_):
         os.environ["AITER_MLA_DECODE_PS16"] = flag
@@ -311,25 +317,32 @@ def check_ps16_prebuilt_decode(name, kv_lens, kw, expect_used):
 
     saved = os.environ.get("AITER_MLA_DECODE_PS16")
     aiter.mla_decode_stage1_asm_fwd = spy
+    aiter.mla_reduce_v1 = spy_reduce
     try:
         ref_o, ref_l = run("0", kv)
-        n0 = len(calls)
+        n0, r0 = len(calls), len(reduces)
         new_o, new_l = run("1", kv)
-        used = len(calls) == n0
+        used, merged = len(calls) == n0, len(reduces) == r0
+        again_o, _ = run("1", kv)
         kv_bad = kv.clone()
         kv_bad[kvi[0]] += 1.0
         bad_o, _ = run("1", kv_bad)
     finally:
         aiter.mla_decode_stage1_asm_fwd = stage1
+        aiter.mla_reduce_v1 = reduce
         if saved is None:
             os.environ.pop("AITER_MLA_DECODE_PS16", None)
         else:
             os.environ["AITER_MLA_DECODE_PS16"] = saved
     nd_o, nd_l = int((ref_o != new_o).sum()), int((ref_l != new_l).sum())
+    nd_o += int((ref_o != again_o).sum())
     nd_bad = int((ref_o[0] != bad_o[0]).sum())
     ok = nd_o == 0 and nd_l == 0 and nd_bad > 0 and used == expect_used
+    # The merged kernel follows kn_mla_reduce_v1, taken when the metadata is sized for many requests.
+    ok = ok and merged == (used and bs == 16 and "max_bs" in kw)
     print(
-        f"[ps16 {name}] prebuilt kernel {'used' if used else 'not used'}: output diff {nd_o}, "
+        f"[ps16 {name}] prebuilt kernel {'used' if used else 'not used'}"
+        f"{', reduce merged' if merged else ''}: output diff {nd_o}, "
         f"lse diff {nd_l}, changed-KV-row diff {nd_bad}: {'pass' if ok else 'FAIL'}"
     )
     return ok

@@ -1,2 +1,3 @@
-heads,qk_dim,v_dim,knl_name,co_name
-16,576,512,kmwk0,mla_decode_ps16.co
+heads,qk_dim,v_dim,batch,wide,knl_name,co_name
+16,576,512,0,0,kmwk0,mla_decode_ps16.co
+16,576,512,16,0,kmwkF0,mla_decode_ps16.co
