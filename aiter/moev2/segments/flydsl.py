@@ -851,6 +851,11 @@ def _flydsl_v2_stage2_wrapper(
 
 
 def _flydsl_mxfp4_layout_is_compatible(q_dtype_a, gate_mode, gate_up_interleave=None):
+    # FlyDSL's fp8-activation stage-1 kernels (MXFP4 and MXFP8 weights) read the
+    # gate/up-interleaved preshuffle only: the registry builds each of them with
+    # gate_mode "interleave" (the "_gui" names), whatever w1 is tagged with.
+    if q_dtype_a == dtypes.fp8 and gate_mode != GateMode.INTERLEAVE:
+        return False
     if gate_up_interleave is not None:
         return (gate_up_interleave is False and gate_mode == GateMode.SEPARATED) or (
             gate_up_interleave is True and gate_mode == GateMode.INTERLEAVE
@@ -858,6 +863,33 @@ def _flydsl_mxfp4_layout_is_compatible(q_dtype_a, gate_mode, gate_up_interleave=
     return (
         q_dtype_a in (dtypes.bf16, dtypes.fp4x2) and gate_mode == GateMode.SEPARATED
     ) or (q_dtype_a == dtypes.fp8 and gate_mode == GateMode.INTERLEAVE)
+
+
+def _flydsl_stage1_layout_mismatch(kernel_name, gate_mode, gate_up_interleave=None):
+    """Why FlyDSL stage 1 `kernel_name` cannot read this call's w1, or None.
+
+    It reads w1 in the gate/up layout of its registry entry (the fp8-activation "_gui"
+    kernels: interleaved) whatever gate_mode the call passes, and the tuned tables
+    have no gate_mode column, so a tuned row may name a kernel for the other layout.
+    """
+    params = _get_flydsl_moe_kernels().get_flydsl_kernel_params(kernel_name) or {}
+    # The gfx942 a8w4 ("_g942") kernels read w1 relaid by shuffle_weight_a8w4_gfx942,
+    # which refuses interleaved gate/up, and check_a8w4_gfx942_inputs refuses any
+    # other w1, so their layout is checked where the weights are relaid.
+    if _get_flydsl_moe_kernels().is_a8w4_gfx942_kernel(params):
+        return None
+    kernel_gate_mode = params.get("gate_mode")
+    if kernel_gate_mode not in (GateMode.SEPARATED.value, GateMode.INTERLEAVE.value):
+        return None
+    kernel_interleave = kernel_gate_mode == GateMode.INTERLEAVE.value
+    if kernel_interleave == (gate_mode == GateMode.INTERLEAVE) and (
+        gate_up_interleave in (None, kernel_interleave)
+    ):
+        return None
+    return (
+        f"it reads {kernel_gate_mode} gate/up weights, got "
+        f"gate_mode={gate_mode.value!r} and gate_up_interleave={gate_up_interleave}"
+    )
 
 
 def _needs_swiglu_bias_support(dtype, quant_type):

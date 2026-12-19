@@ -225,8 +225,9 @@ def test_build_declines_what_dispatch_declines():
     other = {**combo, "flydsl.gemm2": stage2.replace(kernel=stage2.kernel + "_x")}
     res = resolver.build(_mx(dtypes.fp4x2), s.structure, other)
     assert res.declined == "flydsl.gemm2 runs no candidate: not a candidate"
-    # Only the fused-quant stage 1 writes the v2 intermediate some Opus GEMM2s read.
-    p = _mx(dtypes.fp8)
+    # Only the fused-quant stage 1 writes the v2 intermediate some Opus GEMM2s read
+    # (FlyDSL's fp8 stage 1 reads interleaved gate/up only).
+    p = _mx(dtypes.fp8, gate_mode="interleave", gate_up_interleave=True)
     found, _ = tc.structures(p, a8w4.SEGMENTS)
     (s,) = [
         s for s in found if s.name.endswith("flydsl.gemm1 | quant.inter | opus.gemm2")
