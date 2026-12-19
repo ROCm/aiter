@@ -381,6 +381,11 @@ def dry_run(
             (torch.cuda, "Stream", _Stream),
             (torch.cuda, "Event", _Event),
             (torch.cuda, "current_device", lambda: 0),
+            *(
+                [(torch._C, "_cuda_getDevice", lambda: 0)]
+                if hasattr(torch._C, "_cuda_getDevice")
+                else []
+            ),
             (torch.cuda, "device", _Device),
             (torch.cuda, "get_device_properties", lambda *_a, **_k: properties),
             (torch.cuda, "synchronize", lambda *_a, **_k: None),
