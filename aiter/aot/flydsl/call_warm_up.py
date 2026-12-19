@@ -642,7 +642,8 @@ def _unlock_in_child() -> None:
     _active_lock, _watch_lock = threading.Lock(), threading.Lock()
 
 
-os.register_at_fork(after_in_child=_unlock_in_child)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_unlock_in_child)
 
 
 def _activate() -> bool:
@@ -654,7 +655,7 @@ def _activate() -> bool:
     with _active_lock:
         if _ACTIVE is None:
             # No FlyDSL (optional on some installs): no kernel to warm up.
-            _ACTIVE = _enabled() and importlib.util.find_spec("flydsl") is not None
+            _ACTIVE = importlib.util.find_spec("flydsl") is not None and _enabled()
             if _ACTIVE:
                 problem = watch_flydsl()
                 if problem and strict():
