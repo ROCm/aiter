@@ -30,6 +30,7 @@ def _launch_bf16(
     kv_tile=64,
     order=None,
     pooled=None,
+    range_cols=0,
     mean_k_var=None,
 ):
     """Launch gfx1201 BF16 MHA v4 for dense or block-sparse BSHD or packed THD."""
@@ -137,6 +138,7 @@ def _launch_bf16(
             SORTED=order is not None,
             JENSEN=mean_k_var is not None,
             SOL=pooled is not None,
+            RANGE_COLS=range_cols,
             D=d,
             FP8_V=fp8_v,
             SCALED_QK=scaled_qk,

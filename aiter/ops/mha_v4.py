@@ -1681,9 +1681,12 @@ def _mha_v4_fwd_sol_launch(
             k_scale_mode,
             v_scale_mode,
         )
+        if kv_range_tokens < 0 or kv_range_tokens % (32 * kv_tile):
+            raise ValueError(
+                "kv_range_tokens must be a non-negative multiple of 32 KV tiles"
+            )
         if (
-            kv_range_tokens
-            or tilt_rank
+            tilt_rank
             or tilt_plane_stride
             or any(
                 x is not None
@@ -1696,7 +1699,7 @@ def _mha_v4_fwd_sol_launch(
             )
         ):
             raise NotImplementedError(
-                "gfx1201 Sol-Attn does not support separate pooled scales, KV ranges or tilt"
+                "gfx1201 Sol-Attn does not support separate pooled scales or tilt"
             )
         _validate_gfx1201_lut(
             q, k, kv_block_indices, lut_start, lut_count, q_tile, kv_tile
@@ -1717,6 +1720,9 @@ def _mha_v4_fwd_sol_launch(
             q_tile=q_tile,
             kv_tile=kv_tile,
             pooled=(mean_k, mean_v, block_bitmap),
+            range_cols=(
+                kv_range_tokens // kv_tile if kv_range_tokens < k.shape[1] else 0
+            ),
             mean_k_var=mean_k_var,
             order=_gfx1201_work_order(q, k, lut_count, kv_tile, sorted_dispatch),
         )

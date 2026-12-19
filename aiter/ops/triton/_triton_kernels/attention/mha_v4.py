@@ -70,6 +70,7 @@ _repr = make_kernel_repr(
         "Q_TILE",
         "KV_TILE",
         "SOL",
+        "RANGE_COLS",
         "JENSEN",
         "SORTED",
         "WIDE",
@@ -119,6 +120,7 @@ def _mha_v4_bf16_fwd(
     Q_TILE: tl.constexpr,
     KV_TILE: tl.constexpr,
     SOL: tl.constexpr,
+    RANGE_COLS: tl.constexpr,
     JENSEN: tl.constexpr,
     SORTED: tl.constexpr,
     WIDE: tl.constexpr,
@@ -184,52 +186,87 @@ def _mha_v4_bf16_fwd(
             & (count <= cols)
             & (first <= capacity - tl.maximum(count, 0))
         )
-        for i in range(tl.where(valid, count, 0) * parts):
-            col = tl.load(Indices + first + i // parts)
-            col = tl.maximum(0, tl.minimum(col, cols - 1))
-            start = col * KV_TILE + (i % parts) * BLOCK_N
-            kv = ki + start.to(index_ty) * hk * D
-            acc, maximum, denom = _attention_step(
-                q,
-                K,
-                V,
-                kv[:, None] + d[None, :],
-                start + n,
-                scale,
-                acc,
-                maximum,
-                denom,
-                N,
-                not FULL_N,
-            )
-        if SOL:
-            # Continue the same online softmax. A pooled column represents
-            # the tokens in one unselected block, including a possible tail.
-            pitch = tl.cdiv(cols, KV_TILE) * (KV_TILE // 32)
-            limit = tl.where(valid & (count == cols), 0, cols)
-            for base in range(0, limit, BLOCK_N):
-                j = base + n
-                word = tl.load(Bitmap + row.to(tl.int64) * pitch + j // 32)
-                keep = ((word >> (j % 32)) & 1) == 0
-                size = tl.maximum(1, tl.minimum(KV_TILE, N - j * KV_TILE))
-                bias = tl.where(keep, tl.log2(size.to(tl.float32)), -float("inf"))
-                pool = ((b * cols + j) * hk + h // GROUP) * D
-                acc, maximum, denom = _attention_step(
+        pitch = tl.cdiv(cols, KV_TILE) * (KV_TILE // 32)
+        total = tl.where(valid, count, 0)
+        cursor = 0
+        ranges = tl.cdiv(cols, RANGE_COLS) if RANGE_COLS else 1
+        for segment in range(ranges):
+            lo = segment * RANGE_COLS
+            if RANGE_COLS:
+                hi = tl.minimum(cols, lo + RANGE_COLS)
+                # Each bitmap word covers 32 sorted LUT columns. Count the
+                # selected bits to advance the cursor without rescanning the LUT.
+                stop_col = cursor
+                for j0 in range(lo, hi, 32):
+                    bits = tl.load(Bitmap + row.to(tl.int64) * pitch + j0 // 32)
+                    stop_col += tl.sum(((bits >> tl.arange(0, 32)) & 1).to(tl.int32), 0)
+                stop_col = tl.minimum(total, stop_col)
+            else:
+                hi = cols
+                stop_col = total
+            local_acc = tl.zeros((BLOCK_M, D), tl.float32)
+            local_sum = tl.zeros((BLOCK_M,), tl.float32)
+            local_max = tl.full((BLOCK_M,), -float("inf"), tl.float32)
+            for i in range(cursor * parts, stop_col * parts):
+                col = tl.load(Indices + first + i // parts)
+                col = tl.maximum(0, tl.minimum(col, cols - 1))
+                start = col * KV_TILE + (i % parts) * BLOCK_N
+                kv = ki + start.to(index_ty) * hk * D
+                local_acc, local_max, local_sum = _attention_step(
                     q,
-                    MeanK,
-                    MeanV,
-                    pool[:, None] + d[None, :],
-                    j,
+                    K,
+                    V,
+                    kv[:, None] + d[None, :],
+                    start + n,
                     scale,
-                    acc,
-                    maximum,
-                    denom,
-                    cols,
-                    True,
-                    bias,
-                    Variance if JENSEN else None,
-                    0.5 * softmax_scale * scale * VAR_DIVISOR,
+                    local_acc,
+                    local_max,
+                    local_sum,
+                    N,
+                    not FULL_N,
                 )
+            if SOL:
+                # Continue the same online softmax. A pooled column represents
+                # the tokens in one unselected block, including a possible tail.
+                limit = tl.where(stop_col - cursor == hi - lo, lo, hi)
+                for base in range(lo, limit, BLOCK_N):
+                    j = base + n
+                    word = tl.load(
+                        Bitmap + row.to(tl.int64) * pitch + j // 32,
+                        mask=j < hi,
+                        other=0,
+                    )
+                    keep = ((word >> (j % 32)) & 1) == 0
+                    size = tl.maximum(1, tl.minimum(KV_TILE, N - j * KV_TILE))
+                    bias = tl.where(keep, tl.log2(size.to(tl.float32)), -float("inf"))
+                    pool = ((b * cols + j) * hk + h // GROUP) * D
+                    local_acc, local_max, local_sum = _attention_step(
+                        q,
+                        MeanK,
+                        MeanV,
+                        pool[:, None] + d[None, :],
+                        j,
+                        scale,
+                        local_acc,
+                        local_max,
+                        local_sum,
+                        hi,
+                        True,
+                        bias,
+                        Variance if JENSEN else None,
+                        0.5 * softmax_scale * scale * VAR_DIVISOR,
+                    )
+            if RANGE_COLS:
+                # FP32 LSE merge in base 2, before normalization or V descale.
+                peak = tl.maximum(maximum, local_max)
+                prev = tl.exp2(maximum - peak)
+                curr = tl.exp2(local_max - peak)
+                acc = acc * prev[:, None] + local_acc * curr[:, None]
+                denom = denom * prev + local_sum * curr
+                maximum = peak
+                cursor = stop_col
+            else:
+                acc, maximum, denom = local_acc, local_max, local_sum
         # All-zero keep-or-drop rows produce zero output and -inf LSE.
         denom = tl.where(denom == 0, 1.0, denom)
     else:

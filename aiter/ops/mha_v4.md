@@ -130,7 +130,12 @@ out, lse = mha_v4_sol(
 
 For a fixed selection, supply `block_attn_mask` to `sol_prepare` and pass
 its LUT, means and bitmap together to `mha_v4_packed`. Use the same tile
-sizes for both calls. GFX1201 supports one KV range and no tilt terms.
+sizes for both calls. To split the Sol-Attn softmax into ranges, pass
+`kv_range_tokens` to `mha_v4_sol` or `mha_v4_packed`. Use a multiple of 32 KV
+tiles (2048 tokens for 64-key tiles or 4096 for 128-key tiles). The default
+of zero keeps one range. Selection stays global. Each range combines exact
+and pooled blocks, then the kernel merges their softmax states in FP32
+without another launch. The final range may be short. Tilt is unsupported.
 For the optional Jensen correction, set `k_variance=True` in `sol_prepare`.
 Pass the returned `mean_k_var` to `mha_v4_packed`. This adds half the
 scaled score variance to each pooled logit. Exact blocks do not change.
