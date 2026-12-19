@@ -11,6 +11,7 @@ import argparse
 import itertools
 
 import pandas as pd
+import pytest
 import torch
 
 import aiter
@@ -142,13 +143,13 @@ def rel_l2(o, ref):
     return ((o.double() - ref).norm() / ref.norm()).item()
 
 
-def decode(inp, out, msq, backend="flydsl", **kw):
-    rows = inp["kv"].shape[0]
+def decode(inp, out, msq, backend="flydsl", page=1, **kw):
+    pages = inp["kv"].shape[0] // page
     args = (
         inp["q"].view(dtypes.fp8),
         inp["q_rope"],
-        inp["kv"].view(dtypes.fp8).view(rows, 1, 1, ROW),
-        inp["kv_rope"].view(rows, 1, 1, ROPE),
+        inp["kv"].view(dtypes.fp8).view(pages, page, 1, ROW),
+        inp["kv_rope"].view(pages, page, 1, ROPE),
         out,
         inp["qo_indptr"],
         inp["kv_indptr"],
@@ -485,9 +486,10 @@ def test_mla_v4_decode_grouped(kind, num_draft, requests, epi):
 
 
 def test_contracts():
-    """Unsupported pairs rejected; B = 0 is a no-op; > 4096 merge groups run unsplit;
-    graphs sharing one stream's workspace replay interleaved; a graph captured on a
-    fresh stream takes pre-zeroed protocol slots (no memset in the graph)."""
+    """Unsupported pairs rejected; B = 0 is a no-op; calls outside the launch contract
+    raise; > 4096 merge groups run unsplit; graphs sharing one stream's workspace
+    replay interleaved; a graph captured on a fresh stream takes pre-zeroed protocol
+    slots (no memset in the graph)."""
     for H, msq in ((32, 2), (64, 4), (16, 3), (8, 1)):
         assert not flydsl_mla_v4_decode_supported(H, msq)
     assert flydsl_mla_v4_decode_supported(16, 7, grouped=True)
@@ -500,6 +502,23 @@ def test_contracts():
         kv_indptr=inp["kv_indptr"][:1],
     )
     decode(empty, torch.empty((0, 16, DV), dtype=dtypes.bf16), 1)
+    out = torch.empty((1, 16, DV), dtype=dtypes.bf16)
+    strided = dict(inp, kv=inp["kv"][::2], kv_rope=inp["kv_rope"][::2])
+    d = make_dspark(3, "hca", 2)
+    slot, pos, tail_len, tail_pages = d["meta"]
+    meta = flydsl_mla_v4_grouped_verify_meta
+    kw = {"win": WIN, "ring_stride": RING, "swa_pages": d["swa_pages"], "num_draft": 3}
+    refused = (
+        lambda: decode(dict(inp, sink=inp["sink"].cpu()), out, 1),  # another device
+        lambda: decode(strided, out, 1),
+        lambda: decode(dict(inp, kv_indptr=inp["kv_indptr"][:1]), out, 1),  # short
+        lambda: decode(inp, out, 1, page=2),  # two rows per page
+        lambda: meta(slot[:-1], pos, tail_len, tail_pages, **kw),  # one entry short
+        lambda: meta(slot, pos, tail_len[:-1], tail_pages, **kw),
+    )
+    for fn in refused:
+        with pytest.raises(AssertionError):
+            fn()
     B = 4097
     assert fly_v4._plan_for(16, 1, B, "bf16", None, 256, False).S > 1
     assert fly_v4._plan(16, 1, B).S == 1
@@ -646,6 +665,8 @@ def main():
             else [None]
         )
         for hint in hints if kv_len != 4096 else [None]:
+            if hint == "swa" and kv_len > WIN:
+                continue  # "swa" promises streams of about one window
             rows.append(test_mla_v4_decode(H, msq, batch, kv_len, ragged, hint))
     if (16, 1) in args.hmsq:
         # one long stream among short ones: the key-balanced grid at short runs

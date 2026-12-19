@@ -240,7 +240,7 @@ def plswap_f(x, width, op2):
 
 
 def _fmax(a, b):
-    return a.maximumf(b)
+    return fx.max(a, b)
 
 
 def _fadd(a, b):
@@ -1003,7 +1003,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
 
                 def rq_partials(m_f, l_f):
                     has = l_f > fx.Float32(0.0)
-                    lf_ = l_f.maximumf(fx.Float32(1e-30))
+                    lf_ = fx.max(l_f, fx.Float32(1e-30))
                     inv_lp = has.select(fx.Float32(1.0) / lf_, fx.Float32(0.0))
                     lse_p = has.select(m_f + fly_math.log2(lf_), ninf)
                     return inv_lp, lse_p
@@ -1063,10 +1063,10 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                             vs = (tps * fx.Int32(k)) < ntiles
                             vsl.append(vs)
                             lv.append(vs.select(lsv[k], ninf))
-                            gmax = gmax.maximumf(lv[k])
+                            gmax = fx.max(gmax, lv[k])
                         gl = lv[0]
                         for k in fx.range_constexpr(1, S):
-                            gl = gl.maximumf(lv[k])
+                            gl = fx.max(gl, lv[k])
                         empty_r = gl == ninf
                         den = exp2(snk - gmax)
                         wts = []
@@ -1270,9 +1270,9 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                         xi,
                         32,
                         lambda a, b: fx.Int32(
-                            a.bitcast(fx.Float32)
-                            .maximumf(b.bitcast(fx.Float32))
-                            .bitcast(fx.Int32)
+                            fx.max(
+                                a.bitcast(fx.Float32), b.bitcast(fx.Float32)
+                            ).bitcast(fx.Int32)
                         ),
                     ).bitcast(fx.Float32)
 
@@ -1567,7 +1567,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                         ss = st_["ss"]
                         mx = ss[0]
                         for r in fx.range_constexpr(1, 16):
-                            mx = mx.maximumf(ss[r])
+                            mx = fx.max(mx, ss[r])
                         st_["mx"] = mx
 
                     def s_m():
@@ -1837,7 +1837,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                         acc_l = po
                 fx.rocdl.s_waitcnt(vmcnt=0)
                 m_fin = [m_l]
-                l_fin = [l_l + l_l.shuffle_xor(fx.Int32(32), fx.Int32(WAVE))]
+                l_fin = [l_l + fx.gpu.shuffle_xor(l_l, fx.Int32(32), fx.Int32(WAVE))]
                 if fx.const_expr(MERGED and RQM):
                     own_ip, own_lse = rq_partials(m_fin[0], l_fin[0])
                     own_acc = acc_l
@@ -2255,7 +2255,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                         return pmax32(x)
 
                     def row_sum(x):
-                        return x + x.shuffle_xor(fx.Int32(32), fx.Int32(WAVE))
+                        return x + fx.gpu.shuffle_xor(x, fx.Int32(32), fx.Int32(WAVE))
 
                     NSC = 16
                     sm_row = q_row_l
@@ -2291,7 +2291,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                             ss = st_["ss"]
                             mx = ss[0]
                             for r in fx.range_constexpr(1, NSC):
-                                mx = mx.maximumf(ss[r])
+                                mx = fx.max(mx, ss[r])
                             mx = row_max(mx)
                             mn = (mx > m_run + fx.Float32(8.0)).select(mx, m_run)
                             st_["mn"] = mn
@@ -2597,7 +2597,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                                 ss = bmask()
                         mx = ss[0]
                         for r in fx.range_constexpr(1, 8):
-                            mx = mx.maximumf(ss[r])
+                            mx = fx.max(mx, ss[r])
                         mx = plswap_f(plswap_f(mx, 16, _fmax), 32, _fmax)
                         mn = (mx > m_run + fx.Float32(8.0)).select(mx, m_run)
                         m_safe = (mn == ninf).select(fx.Float32(0.0), mn)
@@ -3150,9 +3150,9 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                                 m_l = m_r
                                 l_l = l_r
                         if fx.const_expr(Q16_OSC):
-                            lf = l_l.maximumf(fx.Float32(1e-30))
+                            lf = fx.max(l_l, fx.Float32(1e-30))
                             lse2 = m_l + fly_math.log2(lf)
-                            gm = snk_q.maximumf(lse2)
+                            gm = fx.max(snk_q, lse2)
                             w_o = exp2(lse2 - gm)
                             den = exp2(snk_q - gm) + w_o
                             if fx.const_expr(BOUNDS):
@@ -3723,7 +3723,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                     for rb in fx.range_constexpr(RB):
                         s = flat[4 * rb : 4 * rb + 4]
                         ss.append(s)
-                        mx = s[0].maximumf(s[1]).maximumf(s[2]).maximumf(s[3])
+                        mx = fx.max(fx.max(fx.max(s[0], s[1]), s[2]), s[3])
                         mx = plswap_f(mx, 16, _fmax)
                         mx = plswap_f(mx, 32, _fmax)
                         if g == zero_i:
@@ -3736,8 +3736,8 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                     for rb in fx.range_constexpr(RB):
                         tmax = lds_ldf(p_rmax, fx.Int32(16 * rb) + m)
                         for ww in fx.range_constexpr(1, NWAVES):
-                            tmax = tmax.maximumf(
-                                lds_ldf(p_rmax, fx.Int32(ww * ROWS + 16 * rb) + m)
+                            tmax = fx.max(
+                                tmax, lds_ldf(p_rmax, fx.Int32(ww * ROWS + 16 * rb) + m)
                             )
                         mn = (tmax > m_run[rb] + fx.Float32(8.0)).select(
                             tmax, m_run[rb]
@@ -3956,9 +3956,9 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                         )
                         inv_l, empty_r = osc, empty
                     else:
-                        lf = l_fin[rb].maximumf(fx.Float32(1e-30))
+                        lf = fx.max(l_fin[rb], fx.Float32(1e-30))
                         lse2 = m_fin[rb] + fly_math.log2(lf)
-                        gm = snk[rb].maximumf(lse2)
+                        gm = fx.max(snk[rb], lse2)
                         w = exp2(lse2 - gm)
                         den = exp2(snk[rb] - gm) + w
                         inv_l = fx.Float32(1.0) / lf
@@ -4206,7 +4206,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                     if fx.const_expr(BOUNDS):
                         gl = lv[0]
                         for sidx in fx.range_constexpr(1, S):
-                            gl = gl.maximumf(lv[sidx])
+                            gl = fx.max(gl, lv[sidx])
                         empty_r = gl == ninf
                     else:
                         empty_r = empty
@@ -4300,7 +4300,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                         m, den, acc = st
                         mn = m
                         for x in lse:
-                            mn = mn.maximumf(x)
+                            mn = fx.max(mn, x)
                         al = exp2(m - mn)
                         den = den * al
                         acc = acc * al
@@ -4402,7 +4402,7 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                             vs = (tps * fx.Int32(sidx)) < ntiles
                             vsl.append(vs)
                             lv.append(vs.select(lsc[sidx], ninf))
-                            gmax = gmax.maximumf(lv[sidx])
+                            gmax = fx.max(gmax, lv[sidx])
                         den = exp2(snk - gmax)
                         zv = fx.Vector.filled(EPT, 0.0, fx.Float32)
                         acc = zv
@@ -4427,12 +4427,12 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
                             rloc = fx.Int32(16 * rb) + m
                         has = l_fin[rb] > fx.Float32(0.0)
                         inv_l = has.select(
-                            fx.Float32(1.0) / l_fin[rb].maximumf(fx.Float32(1e-30)),
+                            fx.Float32(1.0) / fx.max(l_fin[rb], fx.Float32(1e-30)),
                             fx.Float32(0.0),
                         )
                         lse2 = has.select(
                             m_fin[rb]
-                            + fly_math.log2(l_fin[rb].maximumf(fx.Float32(1e-30))),
+                            + fly_math.log2(fx.max(l_fin[rb], fx.Float32(1e-30))),
                             ninf,
                         )
                         rec = (

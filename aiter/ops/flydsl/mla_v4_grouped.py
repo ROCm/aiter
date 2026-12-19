@@ -140,8 +140,11 @@ def flydsl_mla_v4_grouped_verify_meta(
         qo_indptr.zero_()
         return idx, kv_indptr, qo_indptr, bnd
     assert state_slot.is_contiguous() and positions.is_contiguous()
+    # the kernel indexes each by token, up to N - 1
+    assert state_slot.shape[0] >= N, (state_slot.shape, N)
     if has_tail:
         assert tail_len.is_contiguous() and tail_page_indices.stride(1) == 1
+        assert min(tail_len.shape[0], tail_page_indices.shape[0]) >= N
     tp = tail_page_indices if has_tail else positions
     _grouped_meta_kernel[(G,)](
         idx,

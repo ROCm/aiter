@@ -116,7 +116,7 @@ def mxfp8_exp(amb):
 
 
 def fp8_scaled(y, nexp):
-    v = ldexp(y, nexp).maximumf(fx.Float32(-FP8_MAX))
+    v = fx.max(ldexp(y, nexp), fx.Float32(-FP8_MAX))
     return (v > fx.Float32(FP8_MAX)).select(fx.Float32(FP8_MAX), v)
 
 
