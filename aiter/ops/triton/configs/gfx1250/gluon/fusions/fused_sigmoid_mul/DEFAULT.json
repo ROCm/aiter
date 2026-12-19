@@ -1,0 +1,5 @@
+{
+    "MIN_ROWS": 4096,
+    "BLOCK_ROWS": 2,
+    "num_warps": 4
+}
