@@ -65,7 +65,11 @@ def bench_gemm_fn(
     rot_bufs = bencher.build_pool([_p_gen], [_out_vals_keys])
 
     if preshuffle:
-        kernel_fn = functools.partial(gemm_afp4wfp4_preshuffle, dtype=c_dtype)
+        kernel_fn = functools.partial(
+            gemm_afp4wfp4_preshuffle,
+            dtype=c_dtype,
+            backend="gluon" if gluon else None,
+        )
     elif gluon:
         kernel_fn = functools.partial(
             triton_gemm_afp4wfp4, dtype=c_dtype, backend="gluon"
@@ -196,12 +200,14 @@ def parse_args(args: list[str] | None = None):
         "--preshuffle",
         action="store_true",
         dest="preshuffle",
-        help="Preshuffle weight and scales (gfx1250: Gluon gemm_mxfp4_preshuffle_gfx1250; else Triton).",
+        help="Preshuffle weight and scales (gfx1250: Gluon gemm_mxfp4_preshuffle_gfx1250; "
+        "gfx950: Triton, or with --gluon the kernel that the gluon config selects).",
     )
     parser.add_argument(
         "--gluon",
         action="store_true",
-        help="Use Gluon non-preshuffle kernel (ignored if --shuffle/--preshuffle is set).",
+        help="Use the Gluon backend. With --shuffle/--preshuffle on gfx950, the gluon "
+        "config selects the kernel.",
     )
     return get_ff_args(parser, args=args)
 
