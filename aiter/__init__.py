@@ -188,6 +188,7 @@ else:
     from .ops.fused_indexed_gated_residual import *
     from .ops.fused_qk_rmsnorm_group_quant import *
     from .ops.inverse_rope_group_quant import *
+    from .ops.inverse_rope_group_gemv_gfx942 import *
     from .ops.groupnorm import *
     from .ops.mhc import *
     from .ops.mega_mhc import *
