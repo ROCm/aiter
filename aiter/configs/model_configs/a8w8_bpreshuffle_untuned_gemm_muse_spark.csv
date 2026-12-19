@@ -1,0 +1,17 @@
+M,N,K,q_dtype_w
+80,8192,8192,torch.float8_e4m3fn
+96,8192,8192,torch.float8_e4m3fn
+112,8192,8192,torch.float8_e4m3fn
+144,8192,8192,torch.float8_e4m3fn
+160,8192,8192,torch.float8_e4m3fn
+192,8192,8192,torch.float8_e4m3fn
+224,8192,8192,torch.float8_e4m3fn
+240,8192,8192,torch.float8_e4m3fn
+288,8192,8192,torch.float8_e4m3fn
+320,8192,8192,torch.float8_e4m3fn
+144,8192,2048,torch.float8_e4m3fn
+160,8192,2048,torch.float8_e4m3fn
+192,8192,2048,torch.float8_e4m3fn
+224,8192,2048,torch.float8_e4m3fn
+288,8192,2048,torch.float8_e4m3fn
+320,8192,2048,torch.float8_e4m3fn
