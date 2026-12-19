@@ -42,6 +42,7 @@ import torch.nn.functional as F
 from ...jit.utils import chip_info
 from ...utility.graph_alloc import capture_scoped_cache, persistent_alloc
 from .fmha_bwd_gfx942 import flash_attn_varlen_bwd_gfx942
+from .fmha_utils import GFX1201_BUFFER_MAX_BYTES, storage_overlaps
 from .kernels.fmha_gfx1201.flash_attn_func import (
     build_flash_attn_func_module,
     get_flash_attn_lds_bytes,
@@ -93,7 +94,6 @@ __all__ = [
 _FP8_DTYPES = (torch.float8_e4m3fn,)
 _GFX1201_LDS_CAPACITY_BYTES = 65536
 _GFX1201_KERNEL_INT32_MAX = (1 << 31) - 1
-_GFX1201_BUFFER_MAX_BYTES = 1 << 32
 
 
 def _pick_gfx1201_tiles(seq_len: int, head_dim: int, causal: bool) -> tuple[int, int]:
@@ -120,29 +120,6 @@ def _torch_dtype_to_str(dtype: torch.dtype) -> str:
     if dtype == torch.float16:
         return "f16"
     raise ValueError(f"flydsl_flash_attn_func only supports bf16/f16, got {dtype!r}")
-
-
-def _storage_byte_range(tensor: torch.Tensor) -> tuple[int, int]:
-    """Return the half-open byte range touched by a non-empty tensor view."""
-    storage_ptr = tensor.untyped_storage().data_ptr()
-    first = tensor.data_ptr() - storage_ptr
-    last = first
-    element_size = tensor.element_size()
-    for size, stride in zip(tensor.shape, tensor.stride()):
-        delta = (size - 1) * stride * element_size
-        first += min(0, delta)
-        last += max(0, delta)
-    return first, last + element_size
-
-
-def _storage_overlaps(lhs: torch.Tensor, rhs: torch.Tensor) -> bool:
-    if lhs.device != rhs.device:
-        return False
-    if lhs.untyped_storage().data_ptr() != rhs.untyped_storage().data_ptr():
-        return False
-    lhs_first, lhs_last = _storage_byte_range(lhs)
-    rhs_first, rhs_last = _storage_byte_range(rhs)
-    return lhs_first < rhs_last and rhs_first < lhs_last
 
 
 def _has_unsupported_internal_overlap(tensor: torch.Tensor) -> bool:
@@ -178,7 +155,7 @@ def _validate_gfx1201_launch_limits(
             )
     if not fp8:
         v_batch_bytes = seq_len_kv * num_heads * head_dim * 2
-        if v_batch_bytes >= _GFX1201_BUFFER_MAX_BYTES:
+        if v_batch_bytes >= GFX1201_BUFFER_MAX_BYTES:
             raise ValueError(
                 f"one BF16/F16 V batch requires {v_batch_bytes} bytes, but the "
                 "gfx1201 buffer descriptor requires a byte count below 2^32"
@@ -406,7 +383,7 @@ def flydsl_flash_attn_func(
         alias_inputs = [q, k, v]
         if is_fp8:
             alias_inputs.extend((q_descale, k_descale, v_descale))
-        if any(_storage_overlaps(out, tensor) for tensor in alias_inputs):
+        if any(storage_overlaps(out, tensor) for tensor in alias_inputs):
             raise ValueError("out must not overlap q, k, v, or FP8 descale storage")
     materialized_inputs = not (
         q.is_contiguous() and k.is_contiguous() and v.is_contiguous()
