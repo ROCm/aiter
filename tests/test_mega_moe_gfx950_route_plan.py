@@ -271,6 +271,70 @@ def test_muse_spark_large_m_specs(world):
                 large_m_kernel_specs(split, **kw, post_norm=True)
 
 
+@pytest.mark.parametrize("inter_dim", (2048, 4096))
+def test_ergo_large_m_bf16_rows_specs(inter_dim):
+    """Ergo's large-input tune builds with BF16 combine rows and the per-expert post-norm at every capacity and
+    bucket, and its buckets share one runtime."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        large_m_runtime_knobs,
+    )
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
+        LargeMRuntime,
+        large_m_kernel_specs,
+    )
+
+    shape = {
+        "world_size": 8,
+        "experts_per_rank": 32,
+        "model_dim": 8192,
+        "inter_dim": inter_dim,
+    }
+    mtprs = [
+        m
+        for m in LARGE_M_MTPRS
+        if large_m_layout_mtpr(m, **shape, quant="a8w4", combine_wire="bf16")
+    ]
+    assert 1024 in mtprs
+    for mtpr in mtprs:
+        num_valid_max, _, _, _ = LargeMRuntime.payload_capacity(
+            world_size=8,
+            model_dim=8192,
+            inter_dim=inter_dim,
+            experts=256,
+            topk=8,
+            max_tok_per_rank=mtpr,
+        )
+        configs = [
+            select_fused_config(b, mtpr, **shape, quant="a8w4", combine_wire="bf16")
+            for b in large_m_buckets(mtpr)
+        ]
+        assert len({large_m_runtime_knobs(c) for c in configs}) == 1, mtpr
+        for config in configs:
+            assert config.fused_stage1.dedup_rows, (mtpr, config)
+            # Four combine waves a token under the per-expert norm alone: only its waves add their parts' sums of
+            # squares, so the plain post-norm keeps one.
+            assert config.fused_stage2.comb_split == 1, (mtpr, config)
+            assert config.fused_stage2.comb_split_pe == 4, (mtpr, config)
+            assert config.fused_stage1.khalf_pipe, (mtpr, config)
+            assert post_norm_supported(config, per_expert=True)
+            assert post_norm_supported(config)
+            for per_expert, split in ((True, 4), (False, None)):
+                _, c_spec = large_m_kernel_specs(
+                    config,
+                    model_dim=8192,
+                    inter_dim=inter_dim,
+                    topk=8,
+                    npes=8,
+                    mtpr=mtpr,
+                    experts_per_rank=32,
+                    num_valid_max=num_valid_max,
+                    post_norm=True,
+                    post_norm_per_expert=per_expert,
+                    bf16_rows=True,
+                )
+                assert dict(c_spec).get("split") == split, (mtpr, per_expert)
+
+
 def _w1_scale_kinds():
     """W1 and scale tensors as their AITER shuffles leave them."""
     import torch
@@ -1211,6 +1275,7 @@ _LATE_KNOBS = (
     "epi_tight",
     "khalf_pipe",
     "xcd_n2",
+    "comb_split_pe",
 )
 
 
@@ -2486,6 +2551,7 @@ def _norm_stub(mtpr=2048, topk=8, model_dim=64):
 
     moe = object.__new__(MegaMoEV2)
     moe.post_gemm2_rmsnorm, moe.post_gemm2_rms_zero_centered = True, True
+    moe.post_gemm2_rms_per_expert = False
     moe.mtpr, moe.topk, moe.model_dim = mtpr, topk, model_dim
     moe.dev = torch.device("cpu")
     moe._unit_wts = torch.ones(mtpr, topk)

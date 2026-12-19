@@ -30,6 +30,7 @@ from .dispatch import (
     emit_dispatch_payload,
 )
 from .gemm1 import _LdsF32View, build_fused_gemm1
+from .gemm_util import w1_rows
 from .mega_moe_config import (
     FIXED_GRID_MULT_VALUES,
     INDEXED_PAYLOAD_MIN_MTPR,
@@ -142,8 +143,8 @@ def compile_mega_moe_stage1(
     assert 1 <= waves_per_eu_hint <= 4
     assert tile_n % NUM_WAVES == 0
     n_per_wave = tile_n // NUM_WAVES
-    assert (2 * inter_dim) % tile_n == 0, "2*inter_dim must tile evenly by tile_n"
-    N_TILES = (2 * inter_dim) // tile_n
+    assert w1_rows(inter_dim, act) % tile_n == 0, "W1's rows must tile evenly by tile_n"
+    N_TILES = w1_rows(inter_dim, act) // tile_n
     dispatch_blocks = int(num_dispatch_cu)
     assert grid_mult in FIXED_GRID_MULT_VALUES, "grid_mult out of range"
     grid_epoch_slot = fixed_stage1_epoch_slot(grid_mult, dispatch_blocks, num_cu)

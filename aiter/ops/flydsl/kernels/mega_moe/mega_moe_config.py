@@ -101,6 +101,13 @@ MUSE_SPARK_EP4_LAYOUT = (
     MUSE_SPARK_MODEL_DIM,
     MUSE_SPARK_INTER_DIM,
 )
+# Amazon Ergo EP8: 256 experts, top-8, hidden 8192, gate-only ReLU2 experts of I=4096 (act "relu2"), A8W4. The
+# I=2048 unclamped-SiLU layout is its timing proxy: Ergo's GEMM1 FLOPs with half its GEMM2.
+ERGO_FUSED_LAYOUT = (8, 8192, 4096, 256, 8)
+ERGO_PROXY_FUSED_LAYOUT = (8, 8192, 2048, 256, 8)
+ERGO_FUSED_LAYOUTS = frozenset({ERGO_FUSED_LAYOUT, ERGO_PROXY_FUSED_LAYOUT})
+# Their (world_size, experts_per_rank, model_dim, inter_dim).
+ERGO_EP8_LAYOUTS = frozenset({(8, 32, 8192, inter) for inter in (2048, 4096)})
 # DeepSeek-V4.1-Flash DSpark draft MoE (the shared expert computed apart): 128 routed experts, topk 3, the target
 # model's dims.
 V41_FLASH_DRAFT_EXPERTS = 128
@@ -146,6 +153,7 @@ FUSED_LAYOUTS = frozenset(
         ),
         M31_FUSED_LAYOUT,
         K3_FUSED_LAYOUT,
+        *ERGO_FUSED_LAYOUTS,
     }
 )
 # Quant modes of the fused routes (small- and large-input kernels alike). A4W4 starts from a layout's A8W4 tune and
@@ -153,8 +161,11 @@ FUSED_LAYOUTS = frozenset(
 FUSED_QUANTS = ("a8w4", "a4w4")
 # M3.1 has no large-input kernel: a call it cannot take goes staged.
 SMALL_M_ONLY_LAYOUTS = frozenset({M31_EP4_LAYOUT})
-# Muse Spark has no small-input kernel.
-LARGE_M_ONLY_LAYOUTS = frozenset({MUSE_SPARK_EP8_LAYOUT, MUSE_SPARK_EP4_LAYOUT})
+# Muse Spark and Ergo have no small-input kernel.
+LARGE_M_ONLY_LAYOUTS = frozenset(
+    {MUSE_SPARK_EP8_LAYOUT, MUSE_SPARK_EP4_LAYOUT}
+    | {(8, 32, 8192, inter) for inter in (2048, 4096)}
+)
 # (world_size, experts_per_rank, model_dim, inter_dim) -> the FUSED_QUANTS whose large-input kernel is built (every
 # FUSED_QUANTS quant elsewhere). The EP8 DSpark draft MoE's large-input route was measured with A4W4, its deployed
 # quant; A8W4 keeps the small-input route up to 1024 rows a rank and the staged route above, under every wire.
@@ -164,6 +175,10 @@ LARGE_M_LAYOUT_QUANTS = {V41_FLASH_EP8_DRAFT_LAYOUT: ("a4w4",)}
 # so it is built only for an instance that asks for FP8 combine rows (combine_wire="fp8", large_m_layout_mtpr). By
 # default ("auto", or "bf16") the calls it would take go staged, as before.
 LARGE_M_FP8_OPT_IN_LAYOUTS = frozenset({V41_FLASH_EP8_DRAFT_LAYOUT})
+# (world_size, experts_per_rank, model_dim, inter_dim) of the layouts whose large-input kernel sends BF16 rows
+# under combine_wire="bf16" (its configs without the FP8-only Stage2 knobs, large_m_kernel_specs bf16_rows):
+# Ergo, whose serving precision policy takes BF16 into every cross-rank reduction.
+LARGE_M_BF16_ROW_LAYOUTS = frozenset({(8, 32, 8192, inter) for inter in (2048, 4096)})
 # (world_size, experts_per_rank, model_dim, inter_dim) of the layouts whose expert outputs go back to their source
 # rank as BF16 rows on every route by default: the staged route's p2p_quant "auto" resolves to "none" at every MTPR,
 # and the small-input kernel sends BF16 rows on every rank (bf16_rows_always). The DSpark draft MoE's precision is
@@ -266,13 +281,19 @@ _FUSED_SWIGLU_LIMITS = {
     MUSE_SPARK_FUSED_LAYOUT: 0.0,
     MUSE_SPARK_EP4_FUSED_LAYOUT: 0.0,
     K3_FUSED_LAYOUT: 0.0,
+    **{layout: 0.0 for layout in ERGO_FUSED_LAYOUTS},
 }
 _FUSED_LAYOUT_QUANTS = {
     K26_FUSED_LAYOUT: ("a8w4",),
     MUSE_SPARK_FUSED_LAYOUT: ("a4w4",),
     MUSE_SPARK_EP4_FUSED_LAYOUT: ("a4w4",),
+    **{layout: ("a8w4",) for layout in ERGO_FUSED_LAYOUTS},
 }
-_FUSED_ACTS = {M31_FUSED_LAYOUT: "swigluoai", K3_FUSED_LAYOUT: "situv2"}
+_FUSED_ACTS = {
+    M31_FUSED_LAYOUT: "swigluoai",
+    K3_FUSED_LAYOUT: "situv2",
+    ERGO_FUSED_LAYOUT: "relu2",
+}
 # The fused kernels have no 2-token variant: 2 tokens take the 1-token config.
 FUSED_TOKEN_BUCKETS = tuple(b for b in TOKEN_BUCKETS if b != 2)
 # Smallest max_tokens that launches the large-input config of its own token bucket: a call of fewer rows (one the
@@ -783,8 +804,12 @@ class FusedStage2Knobs:
     # Large-input fused kernel: this many waves (1, 2 or 4) share a Combine token, each reducing its own part of the
     # row, and a Combine block is 8 / comb_split tokens: the tokens whose rows arrive last are reduced that much
     # sooner (their reduce is one wave's serial load chain). With 8-wave workgroups keep tokens * comb_split / 8 at
-    # or below the workgroup count, so every block is claimed by a workgroup that left GEMM2.
+    # or below the workgroup count, so every block is claimed by a workgroup that left GEMM2. With the per-expert
+    # post-norm a token's waves add their parts' sums of squares (one workgroup barrier a block).
     comb_split: int = 1
+    # comb_split under the per-expert post-norm (0: comb_split). The plain post-norm refuses a split, so a tune that
+    # splits only here keeps it.
+    comb_split_pe: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -982,12 +1007,19 @@ def large_m_buckets(mtpr: int) -> tuple[int, ...]:
     return tuple(b for b in FUSED_TOKEN_BUCKETS if first <= b <= mtpr)
 
 
-def post_norm_supported(config: "MegaMoEConfig") -> bool:
-    """Whether a large-input config takes the post-GEMM2 RMSNorm. The norm takes each route's RMS over its whole
-    unweighted row: a column-split Combine (comb_split > 1) sees part of the row, and ret_merge returns several
-    routes already weighted and summed into one."""
+def combine_split(config: "MegaMoEConfig", per_expert: bool = False) -> int:
+    """The waves a large-input Combine token takes (per_expert: under the per-expert post-norm)."""
     k2 = config.fused_stage2
-    return k2.comb_split <= 1 and not k2.ret_merge
+    return k2.comb_split_pe if per_expert and k2.comb_split_pe else k2.comb_split
+
+
+def post_norm_supported(config: "MegaMoEConfig", per_expert: bool = False) -> bool:
+    """Whether a large-input config takes the post-GEMM2 RMSNorm (per_expert: its per-expert form). The norm takes
+    each route's RMS over its whole unweighted row: a column-split Combine (comb_split > 1) sees part of the row
+    (the per-expert norm's split waves add their sums of squares), and ret_merge returns several routes already
+    weighted and summed into one."""
+    k2 = config.fused_stage2
+    return (k2.comb_split <= 1 or per_expert) and not k2.ret_merge
 
 
 def large_m_runtime_knobs(config: "MegaMoEConfig") -> tuple:
@@ -2483,6 +2515,38 @@ def _tune_ep8_h7168_large(config: MegaMoEConfig, expert_waves: int) -> MegaMoECo
     )
 
 
+def _tune_ergo_ep8_large(config: MegaMoEConfig) -> MegaMoEConfig:
+    """EP8 Amazon Ergo large-input kernel (32 experts per rank, hidden 8192, top-8, A8W4) and its I=2048 proxy.
+
+    The EP8 hidden-7168 tune (_tune_ep8_h7168_large) without the knobs Ergo's BF16 combine rows exclude (the FP8
+    scale staging, the lean GEMM2 epilogue, int8 rows) and the 128-row GEMM2 units built on the staging. Measured on
+    gfx950 (8 ranks, MTPR 1024, relu2 with BF16 rows and the per-expert output norm, a layer alone), untuned ->
+    tuned: 699 -> 460 us at 64 rows a rank, 699 -> 480 at 128, 714 -> 545 at 256, 926 -> 633 at 512, 1331 -> 930 at
+    1024 (uniform routing); 713 -> 481 at 128, 1029 -> 688 at 512, 1628 -> 1016 at 1024 (Zipf 0.3). Every bucket
+    takes it: streamed W1 (b_nt 3), more or fewer producer CTAs and other early-GEMM2 exits measured within noise
+    or slower.
+    Four waves a combine token under the per-expert norm (each a quarter of the row's norm sums and reduce; the
+    plain post-norm keeps one): a token's per-expert norm reads its 8 routes twice, one wave's serial chain; on Ergo
+    serving routes 426 -> 374 us a layer at 128 rows a rank (-12%), -10% at 256, -7% at 512, -2% at 1024.
+    K-half-major GEMM1 steps (no second W1 buffer: 33 instead of 57 spilled VGPRs, no W1 drain at the K-loop head):
+    -2.5% at 128 rows, -1.2% at 256, -0.7% at 512, -0.6% at 1024.
+    """
+    config = _tune_ep8_h7168_large(config, 1)
+    return replace(
+        config,
+        fused_stage1=replace(config.fused_stage1, khalf_pipe=True),
+        fused_stage2=replace(
+            config.fused_stage2,
+            scale_stage=False,
+            epi_lean=False,
+            route_i8=False,
+            unit128=0,
+            unit128_a_look=0,
+            comb_split_pe=4,
+        ),
+    )
+
+
 # Per-bucket small-input knobs of EP8 DeepSeek-V4.1-Flash (48 experts a rank) on top of _tune_v41_flash_ep8_small
 # (A8W4): bucket -> group -> field -> value; the buckets not listed keep that tune. None of them changes what the
 # ranks and launches exchange or what a tile computes (grid, producer CTAs, unit order), so the outputs are those of
@@ -3359,6 +3423,8 @@ def _fused_config(
             if layout == V4_PRO_EP8_LAYOUT:
                 config = _with_v4_pro_a8w4_gemm_pipe(config)
             return config
+        if layout in ERGO_EP8_LAYOUTS:
+            return _tune_ergo_ep8_large(config)
         if layout == V41_FLASH_EP8_LAYOUT:
             return _tune_v41_flash_ep8_a8w4_large(config, bucket, mtpr)
         return config
