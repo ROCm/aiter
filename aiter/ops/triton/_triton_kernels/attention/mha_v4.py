@@ -36,6 +36,7 @@ _repr = make_kernel_repr(
         "D",
         "FULL_N",
         "Q_TILE",
+        "KV_TILE",
         "WIDE",
         "WRITE_LSE",
         "BLOCK_M",
@@ -65,6 +66,7 @@ def _mha_v4_bf16_fwd(
     D: tl.constexpr,
     FULL_N: tl.constexpr,
     Q_TILE: tl.constexpr,
+    KV_TILE: tl.constexpr,
     WIDE: tl.constexpr,
     WRITE_LSE: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -89,17 +91,19 @@ def _mha_v4_bf16_fwd(
         row = bh * tl.cdiv(M, Q_TILE) + tl.program_id(0) // (Q_TILE // BLOCK_M)
         first = tl.load(Starts + row)
         count = tl.load(Counts + row)
-        cols = tl.cdiv(N, BLOCK_N)
+        # The LUT counts logical columns, each processed in one or two steps.
+        parts: tl.constexpr = KV_TILE // BLOCK_N
+        cols = tl.cdiv(N, KV_TILE)
         valid = (
             (first >= 0)
             & (count >= 0)
             & (count <= cols)
             & (first <= capacity - tl.maximum(count, 0))
         )
-        for i in range(tl.where(valid, count, 0)):
-            col = tl.load(Indices + first + i)
+        for i in range(tl.where(valid, count, 0) * parts):
+            col = tl.load(Indices + first + i // parts)
             col = tl.maximum(0, tl.minimum(col, cols - 1))
-            start = col * BLOCK_N
+            start = col * KV_TILE + (i % parts) * BLOCK_N
             kv = ki + start.to(index_ty) * hk * D
             acc, maximum, denom = _attention_step(
                 q,
