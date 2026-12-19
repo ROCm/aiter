@@ -18,7 +18,6 @@ from ..kernels_common import ceildiv
 from .common import (
     AUX_SC1,
     AUX_SYS,
-    DEADLINE,
     MAX_TP,
 )
 
@@ -35,17 +34,21 @@ NMETA_CAP = 256
 #                                        (per rank, not per row: per-row polls by
 #                                        every CTA flood the lines peers write)
 #   FLAG_TN + r*TN_MAX + i               tail (tn): rank r sent its output row i
+#   FLAG_ERR                             the error word: a nonzero code, written by
+#                                        every rank's timeouts
 FLAG_RDY = 0
 FLAG_AGM = FLAG_RDY + MAX_TP * NCK_MAX
 FLAG_YAG = FLAG_AGM + MAX_TP * NMETA_CAP
 FLAG_AGQ = FLAG_YAG + NCK_MAX * MAX_TP * NCTA_MAX
 TN_MAX = 2048
 FLAG_TN = FLAG_AGQ + NCHA_MAX * MAX_TP
-FLAG_INTS = FLAG_TN + MAX_TP * TN_MAX
+FLAG_ERR = FLAG_TN + MAX_TP * TN_MAX
+FLAG_INTS = FLAG_ERR + 1
 
 # Local control ints. Polled/atomic counters sit on their own 128 B lines (stride
 # LRDY_STRIDE): same-line device atomics from every CTA serialize. Counters are reset
 # by their last arriver (a timed-out launch leaves residue: reset()).
+# CTRL_ERR: the codes (ERR_*) of this rank's own timeouts, for the error message
 CTRL_ERR = 20
 CTRL_XF = 32
 ERR_FLAG, ERR_META, ERR_CHUNK, ERR_COMM, ERR_YAG = 1, 2, 4, 8, 16
@@ -522,7 +525,7 @@ def kernel_config(
     XIB = IPB * APL
     SIB = c["SIB"]
     const_expr = fx.const_expr
-    layout_tag = f"{CTRL_INTS}/{FLAG_INTS}/{DEADLINE}/{NCTA_MAX}"
+    layout_tag = f"{CTRL_INTS}/{FLAG_INTS}/{NCTA_MAX}"
     return KernelCtx(**locals())
 
 
@@ -559,7 +562,8 @@ C_SBH = 18432  # [chunk][-, RB][head sub-block] done items, 8 apart
 # NE > 256: C_ECNT / C_OFF / C_FILL here instead, [chunk][NE] 512 apart (NE > 512: 1024 apart)
 C_XW = 28928
 BIGM_CTRL_INTS = C_XW + 3 * 8 * 1024
-C_ERR = BIGM_CTRL_INTS  # sticky watchdog word after the per-launch ctrl block (not zeroed per launch)
+# (YDS) the launch number, after the per-launch block (persistent: only reset() clears it)
+C_YL = BIGM_CTRL_INTS + 20
 
 CMAX = 7  # chunks per launch (ctrl layout)
 PAD = 64  # the kernel's local rows (and chunk rows) are multiples of this (moe() pads)

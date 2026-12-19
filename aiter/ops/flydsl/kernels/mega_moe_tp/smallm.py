@@ -43,6 +43,7 @@ from .common import (
     lds_ld_i32,
     lds_st,
     lds_st_rel,
+    local_deadline,
     make_trace,
     rsrc,
     spin0,
@@ -437,7 +438,7 @@ def build_smallm(kc: KernelCtx) -> dict:
         if lds_ld_i32(L, L_CTL + C_SMK * 4) != j:
             tr(tid, 19)
             if tid == i32(0):
-                spin_sys_ge(smc(a, j, bank), i32(2 * KS2), a)
+                spin_sys_ge(smc(a, j, bank), i32(2 * KS2), end=local_deadline(a), a=a)
             cbar(L, tid)
             tr(tid, 20)
             lb_import(L, tid, a, R)

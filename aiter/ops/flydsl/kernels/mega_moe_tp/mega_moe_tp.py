@@ -28,6 +28,7 @@ from .mega_moe_tp_config import (
     ERR_FLAG,
     ERR_META,
     ERR_YAG,
+    FLAG_ERR,
     FLAG_INTS,
     KCS,
     MAX_TP,
@@ -269,6 +270,37 @@ class MegaMoeTPLDSError(ValueError):
     """max_local_tokens does not fit in LDS (retry with a smaller one)."""
 
 
+# s_memrealtime, the clock of the kernels' waits, runs at 100 MHz
+TICKS_PER_MS = 100_000
+
+# Default wait_timeout_ms of MegaMoeTPConfig and SpRsNorm. Basis: the value of the fixed
+# limit the kernels had before it became configurable (then applied per wait, now counted
+# from the launch's start). It is not a measured rank-to-rank delay.
+WAIT_TIMEOUT_MS = 2000
+
+
+def wait_timeout_ticks(wait_timeout_ms, group=None) -> int:
+    """Collective: wait_timeout_ms (a positive int, the same on every rank) in
+    s_memrealtime ticks; raises ValueError on every rank otherwise."""
+    ok = (
+        isinstance(wait_timeout_ms, int)
+        and not isinstance(wait_timeout_ms, bool)
+        and wait_timeout_ms > 0
+    )
+    every: list = [None] * dist.get_world_size(group)
+    dist.all_gather_object(
+        every, (repr(wait_timeout_ms), wait_timeout_ms if ok else None), group=group
+    )
+    values = {v for _, v in every}
+    if None in values or len(values) != 1:
+        got = ", ".join(f"rank {r}: {s}" for r, (s, _) in enumerate(every))
+        raise ValueError(
+            "wait_timeout_ms must be the same positive int (milliseconds) on every "
+            f"rank; got {got}"
+        )
+    return every[0][1] * TICKS_PER_MS
+
+
 # the tuned launch-config fields of a batch (configs/mega_moe_tp_tuned.csv)
 _TUNED_FIELDS = ("mt", "npp", "q", "pf", "lp", "ll", "llr")
 # the small-M tuned launch fields (aiter/configs/mega_moe_tp_sm_tuned.csv)
@@ -312,12 +344,14 @@ class MegaMoeTPEngine:
         device: torch.device | None = None,
         fit_max_local: bool = False,
         shared: tuple | None = None,
+        wait_timeout_ms: int,
     ):
         """fit_max_local: max_local_tokens is an upper bound, lowered to the largest count
         the kernel takes (its tables, 32-bit offsets, LDS; see capacity) instead of
         raising. shared: (w1, w1_scale, w2, w2_scale) of the shared expert (the last one,
         experts - 1) as MXFP8 (shuffle_weight_mega_fp8 + e8m0_shuffle); w1 / w2 then hold
-        the routed experts (experts - 1 of them) only."""
+        the routed experts (experts - 1 of them) only. wait_timeout_ms: see
+        MegaMoeTPConfig (collective check)."""
         self.sh8 = shared is not None
         if not mega_moe_tp_shape_supported(model_dim, inter_dim, world_size):
             raise ValueError(
@@ -411,6 +445,7 @@ class MegaMoeTPEngine:
                 f"i{inter_dim} e{experts} k{topk} tp{world_size}: at most {ok}"
             )
 
+        self.wait_ticks = wait_timeout_ticks(wait_timeout_ms, group)
         tot = self.mmax * self.tp
         H, K = model_dim, topk
         arena = SymmetricArena(group=group, device=self.device)
@@ -1179,6 +1214,7 @@ class MegaMoeTPEngine:
             *(ptr(t) for t in (tail or (None, None, None))),
             self._qall.offset,
             self._sall.offset,
+            self.wait_ticks,
             cfg.nc or self.n_cta,
         )
 
@@ -1266,26 +1302,30 @@ class MegaMoeTPEngine:
 
     __call__ = forward
 
-    def clear_errors(self) -> None:
-        self.ctrl[CTRL_ERR] = 0
-
     def poll_errors(self) -> int:
-        return int(self.ctrl[CTRL_ERR].item())
+        return int(self.error_flag().item())
 
     def error_flag(self) -> torch.Tensor:
-        """The sticky watchdog bits as a 1-element device tensor (no sync)."""
-        return self.ctrl[CTRL_ERR : CTRL_ERR + 1]
+        """The error word (nonzero: a wait, on any rank, timed out) as a 1-element device
+        tensor (no sync)."""
+        return self._flag.local[FLAG_ERR : FLAG_ERR + 1]
+
+    def error_message(self) -> str:
+        """check_errors()' message, "" while the error word is clear (synchronizes)."""
+        if not self.poll_errors():
+            return ""
+        own = int(self.ctrl[CTRL_ERR].item())
+        what = "|".join(n for b, n in _ERR_NAMES if own & b) or "on another rank"
+        return (
+            f"MegaMoeTP rank {self.rank}: a wait inside the kernel timed out "
+            f"({what}); the outputs are invalid until reset() (collective). Ranks "
+            "out of step (different call counts or local token counts) time out."
+        )
 
     def check_errors(self) -> None:
-        err = self.poll_errors()
-        if err:
-            self.clear_errors()
-            what = [n for b, n in _ERR_NAMES if err & b]
-            raise RuntimeError(
-                f"MegaMoeTP rank {self.rank}: a wait inside the kernel timed out "
-                f"({'|'.join(what)}); the output is invalid. Ranks out of step "
-                "(different call counts or local token counts) need reset()."
-            )
+        msg = self.error_message()
+        if msg:
+            raise RuntimeError(msg)
 
     def reset(self) -> None:
         torch.cuda.synchronize(self.device)

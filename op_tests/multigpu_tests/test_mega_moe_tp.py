@@ -18,8 +18,10 @@ import itertools
 import os
 import subprocess
 import sys
+import time
 import traceback
 from dataclasses import dataclass
+from unittest import mock
 
 import pandas as pd
 import torch
@@ -29,6 +31,7 @@ import aiter
 from aiter import dtypes
 from aiter.fused_moe import torch_moe_stage1, torch_moe_stage2
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.flydsl.kernels.mega_moe_tp.mega_moe_tp_config import CTRL_ERR
 from aiter.ops.flydsl.kernels.mega_moe_tp.sp_rs_norm import SpRsNorm
 from aiter.ops.flydsl.mega_moe_tp import (
     MegaMoeTP,
@@ -93,6 +96,13 @@ class Ctx:
         t = torch.tensor([int(ok)], device=self.device)
         dist.all_reduce(t, op=dist.ReduceOp.MIN)
         return bool(t.item())
+
+    def per_rank(self, *vals: float) -> list[list[float]]:
+        """vals of every rank, by rank."""
+        t = torch.tensor(vals, dtype=torch.float64, device=self.device)
+        g = [torch.empty_like(t) for _ in range(self.world)]
+        dist.all_gather(g, t)
+        return [x.tolist() for x in g]
 
 
 def rel_l2(actual, expected) -> float:
@@ -476,7 +486,6 @@ def new_layer(
 
 
 def call(layer, c: Case, out=None):
-    layer.clear_errors()
     y = layer(c.x, c.w, c.ids, out=out)
     torch.cuda.synchronize()
     flags = torch.tensor(
@@ -593,6 +602,18 @@ def case_bigm(shape, wt, ctx, S, mode, comm="fp8"):
             ((res.t().contiguous().t(), res, nw), "non-contiguous res_in"),
         ):
             expect_raise(lambda bad=bad: layer(x, w, ids, tail=bad), f"big-M {what}")
+    # both kernels' words set: one check_errors() names both; reset() clears both
+    layer.engine.error_flag().fill_(1)
+    layer.bigm().error_flag().fill_(1)
+    msg = ""
+    try:
+        layer.check_errors()
+    except RuntimeError as exc:
+        msg = str(exc)
+    layer.reset()
+    named = "big-M" in msg and "inside the kernel" in msg
+    if not ctx.all_ok(named and not layer.poll_errors()):
+        raise CaseFailure(f"check_errors() with both error words set: {msg!r}")
     layer.close()
     layer.close()
     return worst
@@ -912,6 +933,8 @@ def case_prepare_smallm(shape, wt, ctx, S):
 
 
 SPRS_EPS = 1e-6
+# SpRsNorm's width in every case: it needs hidden % 2048 == 0, which not every model meets
+SPRS_HIDDEN = 6144
 # SpRsNorm's fused router: experts, top-k, routed scaling, shared-expert weight
 SPRS_ROUTER = (128, 4, 2.0, 0.5)
 
@@ -936,20 +959,31 @@ def sp_rs_norm_inputs(hidden, tokens, router, seed):
     return part, res, w, rt
 
 
-def check_sp_rs_norm(op, inputs, out, res_out):
-    """rel_l2 of (res_out, out) vs torch (+ the router's experts / weights); raises on a
-    mismatch. Returns (rel_l2, torch normed rows of this rank)."""
+def sp_rs_norm_ref(inputs):
+    """Collective: this rank's rows of the output, and torch's res_out and out for them."""
     ctx = S.ctx
-    part, res, w, rt = inputs
-    E, K, scale, shared_w = SPRS_ROUTER
+    part, res, w, _ = inputs
     m = part.shape[0] // ctx.world
     tot = part.float()
     dist.all_reduce(tot)
     rows = slice(ctx.rank * m, (ctx.rank + 1) * m)
     h = tot[rows] + res[rows].float()
     ref = h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + SPRS_EPS) * (w.float() + 1)
-    e = max(rel_l2(res_out[rows], h), rel_l2(out[rows], ref))
-    bad, info = op.poll_errors() or not e < 0.01, f"rel_l2={e:.4f}"
+    return rows, h, ref
+
+
+def check_sp_rs_norm(op, inputs, out, res_out):
+    """rel_l2 of res_out and of out vs torch, each below 0.01 (+ the router's experts /
+    weights); raises on a mismatch. Returns (the larger rel_l2, torch normed rows of this
+    rank)."""
+    ctx = S.ctx
+    rt = inputs[3]
+    E, K, scale, shared_w = SPRS_ROUTER
+    rows, h, ref = sp_rs_norm_ref(inputs)
+    m = rows.stop - rows.start
+    e_res, e_out = rel_l2(res_out[rows], h), rel_l2(out[rows], ref)
+    bad = op.poll_errors() or not (e_res < 0.01 and e_out < 0.01)
+    info = f"rel_l2 res_out={e_res:.4f} out={e_out:.4f}"
     if rt is not None:
         wg, bias, ids, tw = rt
         logits = (ref.to(dtypes.bf16).float() @ wg.float().t()).to(dtypes.bf16)
@@ -965,11 +999,11 @@ def check_sp_rs_norm(op, inputs, out, res_out):
         dist.all_reduce(st)
         e_w = float(e_w.max()) if e_w.numel() else 0.0
         info += f" same experts {float(st[0] / st[1]):.3f} weight err {e_w:.1e}"
-        bad = bad or float(st[0] / st[1]) < 0.9 or e_w > 0.02
+        bad = bad or not (float(st[0] / st[1]) >= 0.9 and e_w <= 0.02)
         bad = bad or not bool((ids[:, K] == E).all() and (tw[:, K] == shared_w).all())
     if not ctx.all_ok(not bad):
-        raise CaseFailure(f"M={part.shape[0]} router={rt is not None}: {info}")
-    return e, ref
+        raise CaseFailure(f"M={m * ctx.world} router={rt is not None}: {info}")
+    return max(e_res, e_out), ref
 
 
 def case_masked(shape, wt, ctx, S, mode):
@@ -1081,8 +1115,32 @@ def case_validation(shape, wt, ctx, S):
         lambda: new_layer(shape, wt, ctx, "ag_rs", 4096, bigm_min_tokens=0),
         "max_local_tokens=4096 without the big-M path",
     )
-    layer = new_layer(shape, wt, ctx, "ag_rs", max_local("ag_rs", shape, wt))
+    expect_raise(
+        lambda: new_layer(
+            shape, wt, ctx, "ag_rs", 64, wait_timeout_ms=0 if ctx.rank == 0 else 2000
+        ),
+        "wait_timeout_ms=0 on rank 0 only",
+    )
+    expect_raise(
+        lambda: new_layer(shape, wt, ctx, "ag_rs", 64, wait_timeout_ms=1000 + ctx.rank),
+        "wait_timeout_ms different on every rank",
+    )
+    expect_raise(
+        lambda: SpRsNorm(
+            SPRS_HIDDEN,
+            64 * ctx.world,
+            SPRS_EPS,
+            device=ctx.device,
+            wait_timeout_ms=1000 + ctx.rank,
+        ),
+        "SpRsNorm wait_timeout_ms different on every rank",
+    )
+    # 30 000 ms = 3e9 s_memrealtime ticks, past 2**31: the kernels take it as an int64
+    layer = new_layer(
+        shape, wt, ctx, "ag_rs", max_local("ag_rs", shape, wt), wait_timeout_ms=30_000
+    )
     c = make_case(shape, wt, ctx, "ag_rs", 8 * ctx.world, "random", 5)
+    check(call(layer, c).clone(), c, RTOL, "wait_timeout_ms=30000")
     x, w, ids = c.x, c.w, c.ids
     expect_raise(lambda: layer(x.float(), w, ids), "fp32 hidden states")
     expect_raise(
@@ -1096,6 +1154,21 @@ def case_validation(shape, wt, ctx, S):
     expect_raise(
         lambda: layer(x, w, ids, out=torch.empty_like(x[:1])), "out of the wrong shape"
     )
+    # only reset() clears the error word: check_errors() raises until then
+    op = SpRsNorm(SPRS_HIDDEN, 64 * ctx.world, SPRS_EPS, device=ctx.device)
+    for what, obj, word in (
+        ("MegaMoeTP", layer, layer.engine.error_flag()),
+        ("SpRsNorm", op, op.error_flag()),
+    ):
+        word.fill_(1)
+        for again in ("", " again"):
+            expect_raise(
+                obj.check_errors,
+                f"{what} check_errors(){again} with the error word set",
+                RuntimeError,
+            )
+        obj.reset()
+        obj.check_errors()
 
 
 def case_checked(shape, wt, ctx, S):
@@ -1116,6 +1189,230 @@ def case_checked(shape, wt, ctx, S):
         check(call(layer, c).clone(), c, RTOL, "checked call")
     finally:
         os.environ.pop("AITER_MEGAMOE_TP_CHECK", None)
+
+
+# "late rank": the wait_timeout_ms of its layers; per step the late rank and its delay,
+# in limits
+LATE_LIMIT_MS = 250
+LATE_STEPS = ((1, 0.5), (1, 4), (1, 0.5), (0, 4), (1, 0.5), (1, 0))
+
+
+def local_rel_l2(actual, expected) -> float:
+    """rel_l2 of this rank's tensors (rel_l2 is over every rank's)."""
+    d = actual.float() - expected.float()
+    return float(d.pow(2).sum().sqrt() / expected.float().pow(2).sum().sqrt())
+
+
+def rows_within(actual, expected, bound) -> bool:
+    """Whether every row of this rank's actual is within relative L2 bound of the same row
+    of expected; a NaN or inf fails."""
+    e = expected.float()
+    d = (actual.float() - e).norm(dim=-1)
+    return bool((d <= bound * e.norm(dim=-1)).all())
+
+
+def row_miss(actual, expected) -> float:
+    """The largest fraction of one row of this rank's actual that checkAllclose finds
+    outside _rank_miss's tolerances (rtol 0.1, atol 0.1 x expected's RMS)."""
+    e = expected.float().reshape(-1, expected.shape[-1])
+    atol = 0.1 * float(e.pow(2).mean().sqrt())
+    rows = zip(e, actual.float().reshape(-1, actual.shape[-1]))
+    return max(
+        float(checkAllclose(r, y, rtol=0.1, atol=atol, printLog=False)) for r, y in rows
+    )
+
+
+def _late_want(step, late, word, ok, limits) -> str:
+    """What a rank (late: the late one) missed at a step of _late_rank: "" if nothing;
+    limits: its time in the call, in limits."""
+    if not (word or ok):
+        return "a word set or a correct output"
+    if step in (1, 6):
+        return "no error" if word else ""
+    if not word:
+        return "its word set"
+    if step == 2 and not late and not 0.9 <= limits <= 1.5:
+        return "an error after 0.9-1.5 limits"
+    if step in (3, 4, 5) and limits > 0.5:
+        return "out within half a limit"
+    return ""
+
+
+def _late_rank(what, ctx, make, poll, reset, word, codes=lambda: 0) -> list[str]:
+    """Calls with one rank entering late (LATE_STEPS), each on new inputs (make(step): a
+    collective, returns launch() and correct(output)), so an output computed from an
+    earlier call's data is wrong. At every step every rank has its error word set or a
+    correct output, and:
+
+    1. rank 1 half a limit late: no error;
+    2. rank 1 4 limits late: every rank's word set, the others out after 0.9-1.5 limits
+       (one deadline per launch);
+    3. rank 1 half a limit late, the error not cleared: every word still set, every
+       rank out within half a limit (the waits on its own CTAs end with those on peers);
+    4. rank 0 4 limits late: as 3 (the set words skip the others' waits on rank 0);
+    5. after reset(), rank 0's word (word()) set by hand, as on a rank that sees a peer's
+       timeout first; rank 1 half a limit late, the other ranks launching once their
+       word is set (waited for before the call, at most a limit: a launch already
+       running when it is set still waits on its peers): as 3 (rank 0's launch stores
+       its word into every rank's);
+    6. after reset(), on time: no error (the words are read without clearing them, so a
+       reset() that leaves one set fails here).
+
+    Prints every step's words, own error codes (codes()), outputs and seconds in the
+    call; returns the failures."""
+    limit = LATE_LIMIT_MS / 1000
+    fails = []
+    for step, (late, n) in enumerate(LATE_STEPS, 1):
+        tag = f"{what} step {step} (rank {late} {n * limit:.3f} s late)"
+        if step >= 5:
+            reset()
+        if step == 5 and ctx.rank == 0:
+            word().fill_(1)
+        launch, correct = make(step)
+        dist.barrier()
+        if ctx.rank == late:
+            time.sleep(n * limit)
+        if step == 5 and ctx.rank not in (0, late):
+            end = time.perf_counter() + limit
+            while not int(word().item()) and time.perf_counter() < end:
+                time.sleep(0.001)
+        t0 = time.perf_counter()
+        y = launch()
+        torch.cuda.synchronize()
+        took = time.perf_counter() - t0
+        rows = [
+            (int(w), int(c), bool(ok), s)
+            for w, c, ok, s in ctx.per_rank(poll(), codes(), correct(y), took)
+        ]
+        if ctx.rank == 0:
+            print(
+                f"LATE[{what}] step={step} late=r{late}:{n * limit:.3f}s "
+                + " ".join(
+                    f"r{r}=word:{w},codes:{c},ok:{int(ok)},s:{s:.3f}"
+                    for r, (w, c, ok, s) in enumerate(rows)
+                ),
+                flush=True,
+            )
+        for r, (w, _, ok, s) in enumerate(rows):
+            want = _late_want(step, r == late, w, ok, s / limit)
+            if want:
+                fails.append(
+                    f"{tag}: rank {r} word {w}, output "
+                    f"{'correct' if ok else 'wrong'}, {s:.3f} s in the call (want {want})"
+                )
+    return fails
+
+
+def _late_rank_layer(shape, wt, ctx, mode, part, local, **kw):
+    """_late_rank on one path of a layer: the part (the path's name) at local tokens
+    per rank, kw its config. LL and bf16 are the dynamic schedule's paths: their layers
+    are built with the small-M schedule off (AITER_MEGAMOE_TP_SMALLM=0)."""
+    env = {"AITER_MEGAMOE_TP_SMALLM": "0"} if part in ("LL", "bf16") else {}
+    with mock.patch.dict(os.environ, env):
+        layer = new_layer(
+            shape,
+            wt,
+            ctx,
+            mode,
+            max_local(mode, shape, wt),
+            wait_timeout_ms=LATE_LIMIT_MS,
+            **kw,
+        )
+    what = f"{shape.name} {mode} {part}"
+    try:
+        cfg = layer.launch_config(local)
+        if part == "big-M":
+            if cfg is not None:
+                return [], f"{what}: skipped (no big-M path)"
+        elif not {
+            "small-M": cfg.sm,
+            "small-M bf16": cfg.sm,
+            "LL": cfg.ll and cfg.llr and not (cfg.lb or cfg.sm),
+            "bf16": not (cfg.ll or cfg.llr or cfg.lb or cfg.sm),
+            "LB": cfg.lb,
+        }[part]:
+            return [f"{what}: launch config {cfg} is not the {part} path"], ""
+        c = make_case(shape, wt, ctx, mode, local * ctx.world, "random", 16)
+        check(call(layer, c).clone(), c, RTOL, f"{what}: call before the late rank")
+
+        def make(step):
+            c = make_case(shape, wt, ctx, mode, local * ctx.world, "random", 16 + step)
+            # per row: one wrong row hides in the rank's rel_l2 and, the more rows the
+            # rank has, in its fraction outside (_rank_miss)
+            return lambda: layer(c.x, c.w, c.ids), lambda y: (
+                local_rel_l2(y, c.ref) <= RTOL and row_miss(y, c.ref) <= CLOSE_MISS
+            )
+
+        def codes():  # the small-batch engine's own timeouts
+            return int(layer.engine.ctrl[CTRL_ERR].item())
+
+        word = layer.bigm().error_flag if part == "big-M" else layer.engine.error_flag
+        fails = _late_rank(what, ctx, make, layer.poll_errors, layer.reset, word, codes)
+        return fails, ""
+    finally:
+        layer.close()
+
+
+def _late_rank_sprs(shape, ctx):
+    # 4 rows per CTA (one CTA per CU, 256 on MI355X), each a wait on every peer
+    tokens = 1024 * ctx.world
+    op = SpRsNorm(
+        SPRS_HIDDEN,
+        tokens,
+        SPRS_EPS,
+        device=ctx.device,
+        wait_timeout_ms=LATE_LIMIT_MS,
+    )
+    inputs = sp_rs_norm_inputs(SPRS_HIDDEN, tokens, False, 3000)
+    out, res_out = op(*inputs[:3])
+    torch.cuda.synchronize()
+    check_sp_rs_norm(op, inputs, out, res_out)
+
+    def make(step):
+        inputs = sp_rs_norm_inputs(SPRS_HIDDEN, tokens, False, 3000 + step)
+        rows, h, ref = sp_rs_norm_ref(inputs)
+
+        def correct(y):  # per row: one wrong row of the rank's 1024 hides in its rel_l2
+            out, res_out = y
+            ok = rows_within(res_out[rows], h, 0.01)
+            return ok and rows_within(out[rows], ref, 0.01)
+
+        return lambda: op(*inputs[:3]), correct
+
+    what = f"{shape.name} SpRsNorm"
+    return _late_rank(what, ctx, make, op.poll_errors, op.reset, op.error_flag), ""
+
+
+def case_late_rank(shape, wt, ctx, S):
+    """A rank enters calls late (_late_rank), with wait_timeout_ms=LATE_LIMIT_MS: per
+    comm mode the small-batch kernel's small-M schedule (fp8 and bf16 comm, the default
+    for these batches), the dynamic schedule's LL (fp8 LL packets) and bf16 (no LL) paths,
+    the LB path and big-M, then SpRsNorm. Every part runs; the case fails with the
+    failures of all of them."""
+    fails, notes = [], []
+
+    def run(part, *args, **kw):
+        try:
+            f, note = part(*args, **kw)
+        except CaseFailure as exc:
+            f, note = [str(exc)], ""
+        fails.extend(f)
+        notes.extend([note] if note else [])
+
+    for mode in MODES:
+        run(_late_rank_layer, shape, wt, ctx, mode, "small-M", 8)
+        run(
+            _late_rank_layer, shape, wt, ctx, mode, "small-M bf16", 8, comm_dtype="bf16"
+        )
+        run(_late_rank_layer, shape, wt, ctx, mode, "LL", 8)
+        run(_late_rank_layer, shape, wt, ctx, mode, "bf16", 8, comm_dtype="bf16")
+        run(_late_rank_layer, shape, wt, ctx, mode, "LB", 8, lb_min=1)
+        big = 64 * ctx.world
+        run(_late_rank_layer, shape, wt, ctx, mode, "big-M", 64, bigm_min_tokens=big)
+    run(_late_rank_sprs, shape, ctx)
+    if fails:
+        raise CaseFailure(f"{len(fails)} failures: " + "; ".join(fails))
+    return "; ".join(notes)
 
 
 # Distributed state lives here, out of the @benchmark signatures, so the summary
@@ -1274,6 +1571,7 @@ MODEL_CASES = {
     "host validation": case_validation,
     "small chain": case_small,
     "cross-rank checks": case_checked,
+    "late rank": case_late_rank,
 }
 AG_RS_CASES = ("fused tail", "small-M after LB", "prepare, then small-M")
 
@@ -1480,7 +1778,7 @@ def main() -> int:
     routed = max_tokens // (16 * ctx.world) * 16 * ctx.world
     for tokens, router in ((routed, True), (max_tokens, False)):
         if tokens:
-            rows["SpRsNorm"].append(_run(test_sp_rs_norm, 6144, tokens, router))
+            rows["SpRsNorm"].append(_run(test_sp_rs_norm, SPRS_HIDDEN, tokens, router))
     S.layers = {}
 
     for name, r in rows.items():
