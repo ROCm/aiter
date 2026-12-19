@@ -13,9 +13,10 @@ give the bits of the dense launches the model runs otherwise:
 
 Both run ``gemm_ring._Ring`` (``kt`` 128-K steps, the weights as the scaled MFMA's operand A,
 zero-initialized accumulators, K ascending: the order of the dense group-32 MXFP8 kernels). GEMM1 runs the K
-split of MegaMoE's table (shared_gate_up_ksplit, synced from the dense tuned table), split N (in SHARED_KSPLITS)
-as ``p0 + p1 + ... + p(N-1)``: the dense launches' bits where that is the dense tuned gate_up kernel's split and
-the dense down kernel is unsplit, else within the dense chain's rounding. The activation arithmetic is that of
+split of MegaMoE's table (shared_gate_up_ksplit), split N (in SHARED_KSPLITS) as ``p0 + p1 + ... + p(N-1)``.
+While that table is in sync with the dense tuned table (op_tests/sync_mega_moe_shared_ksplits.py), a call whose
+dense gate_up kernel is one the tiles reproduce and whose dense down kernel is unsplit gets the dense launches'
+bits; any other is within the dense chain's rounding. The activation arithmetic is that of
 ``silu_mul_mxfp8`` (gate / up rounded to BF16, the clamp, ``1 / (1 + exp(-x))`` as the device
 library expands it, group amax floored at 1e-10, E8M0 = ceil_pow2(amax / 448)), which the dense
 ``silu_and_mul`` + group-32 quant give bit for bit; it runs with FP32 denormals flushed, as that
