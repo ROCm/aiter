@@ -222,6 +222,48 @@ def _use_flydsl_herd(
     )
 
 
+# The FlyDSL sqrtsoftplus router (flydsl/sqrtsoftplus_topk.py) takes the DeepSeek-V4 /
+# V4.1 shapes on gfx950: 384 experts top-6 and 128 experts top-3, bit for bit the HIP
+# topk_gating_kernel_opt. Verified and faster up to this many rows; larger stay on HIP.
+_FLYDSL_SQRTSOFTPLUS_MAX_M = 16384
+
+
+def _use_flydsl_sqrtsoftplus_topk(
+    topk_weights: torch.Tensor,
+    topk_indices: torch.Tensor,
+    gating_output: torch.Tensor,
+    correction_bias: torch.Tensor,
+    need_renorm: bool,
+    routed_scaling_factor: float,
+    score_func: str,
+    num_shared_experts: int,
+    num_valid_rows: torch.Tensor | None,
+) -> bool:
+    if (
+        score_func != "sqrtsoftplus"
+        or num_shared_experts != 0
+        or gating_output.dim() != 2
+        or gating_output.shape[1] not in (384, 128)
+        or gating_output.shape[0] > _FLYDSL_SQRTSOFTPLUS_MAX_M
+    ):
+        return False
+    try:
+        from .flydsl.sqrtsoftplus_topk import sqrtsoftplus_topk_supported
+    except ImportError:  # no FlyDSL in this environment
+        return False
+    return sqrtsoftplus_topk_supported(
+        topk_weights,
+        topk_indices,
+        gating_output,
+        correction_bias,
+        need_renorm,
+        routed_scaling_factor,
+        score_func,
+        num_shared_experts,
+        num_valid_rows,
+    )
+
+
 def _valid_bias_dtypes(gating_dtype: torch.dtype) -> tuple[torch.dtype, ...]:
     """Bias dtypes instantiated for this gating dtype; see _AITER_TOPK_GATING_SLICE.
 
@@ -311,6 +353,29 @@ def topk_gating(
             num_valid_rows,
         )
         return
+    if _use_flydsl_sqrtsoftplus_topk(
+        topk_weights,
+        topk_indices,
+        gating_output,
+        correction_bias,
+        need_renorm,
+        routed_scaling_factor,
+        score_func,
+        num_shared_experts,
+        num_valid_rows,
+    ):
+        from .flydsl.sqrtsoftplus_topk import sqrtsoftplus_topk
+
+        sqrtsoftplus_topk(
+            topk_weights,
+            topk_indices,
+            gating_output,
+            correction_bias,
+            need_renorm,
+            routed_scaling_factor,
+            num_valid_rows,
+        )
+        return
     topk_gating_fwd(
         topk_weights,
         topk_indices,
@@ -321,6 +386,171 @@ def topk_gating(
         score_func,
         num_shared_experts,
         num_valid_rows,
+    )
+
+
+def topk_gating_placed_supported(
+    topk_weights: torch.Tensor,
+    topk_indices: torch.Tensor,
+    gating_output: torch.Tensor,
+    correction_bias: torch.Tensor | None,
+    dispatch: torch.Tensor,
+    replica_count: torch.Tensor,
+    replicas: torch.Tensor,
+    load: torch.Tensor | None = None,
+    record_on: torch.Tensor | None = None,
+    dp_size: int = 1,
+    dp_rank: int = 0,
+    need_renorm: bool = True,
+    routed_scaling_factor: float = 1.0,
+    score_func: str = "sqrtsoftplus",
+    num_valid_rows: torch.Tensor | None = None,
+) -> bool:
+    """Whether ``topk_gating_placed`` takes this call. Metadata only: it never
+    reads device memory, so it may be asked once per layout and cached by the
+    caller, or asked on every call.
+
+    True exactly when ``topk_gating`` with the same routing arguments (and
+    ``num_shared_experts=0``) would run the FlyDSL sqrtsoftplus router -- the
+    score function, the (384, 6) / (128, 3) shapes, gfx950, at most
+    ``_FLYDSL_SQRTSOFTPLUS_MAX_M`` rows, ``sqrtsoftplus_topk_supported`` -- and
+    that router takes the tables (``placement_tables_supported``). Where
+    ``topk_gating`` would take the opt-in HERD router instead
+    (``AITER_FLYDSL_USE_HERD=1``, checked first, as ``topk_gating`` does), this
+    is False: the placed call would not select what ``topk_gating`` selects.
+    ``correction_bias`` is required (fp32 [experts]); None gives False. A False
+    means: call ``topk_gating`` and map its ids separately."""
+    if not isinstance(correction_bias, torch.Tensor) or not isinstance(
+        gating_output, torch.Tensor
+    ):
+        return False
+    if _use_flydsl_herd(
+        topk_weights,
+        topk_indices,
+        gating_output,
+        correction_bias,
+        score_func,
+        need_renorm,
+    ):
+        return False
+    if not _use_flydsl_sqrtsoftplus_topk(
+        topk_weights,
+        topk_indices,
+        gating_output,
+        correction_bias,
+        need_renorm,
+        routed_scaling_factor,
+        score_func,
+        0,
+        num_valid_rows,
+    ):
+        return False
+    from .flydsl.sqrtsoftplus_topk import placement_tables_supported
+
+    return placement_tables_supported(
+        gating_output,
+        dispatch,
+        replica_count,
+        replicas,
+        load,
+        record_on,
+        dp_size,
+        dp_rank,
+    )
+
+
+def _topk_gating_placed_fake(*args, **kwargs) -> None:
+    """As ``_topk_gating_fake``: every result of ``topk_gating_placed`` is an
+    in-place write (``topk_weights``, ``topk_indices`` and ``load``), so a
+    trace of it produces nothing."""
+    return
+
+
+@_route(op="topk_gating_placed", fake=_topk_gating_placed_fake)
+def topk_gating_placed(
+    topk_weights: torch.Tensor,
+    topk_indices: torch.Tensor,
+    gating_output: torch.Tensor,
+    correction_bias: torch.Tensor | None,
+    dispatch: torch.Tensor,
+    replica_count: torch.Tensor,
+    replicas: torch.Tensor,
+    load: torch.Tensor | None = None,
+    record_on: torch.Tensor | None = None,
+    dp_size: int = 1,
+    dp_rank: int = 0,
+    need_renorm: bool = True,
+    routed_scaling_factor: float = 1.0,
+    score_func: str = "sqrtsoftplus",
+    num_valid_rows: torch.Tensor | None = None,
+) -> None:
+    """``topk_gating`` (``num_shared_experts=0``) with the selected experts
+    placed: writes ``topk_weights`` and the PHYSICAL slot ids of an expert
+    placement into ``topk_indices`` in place, in one launch, and returns
+    nothing. It never writes logical expert ids: a call
+    ``topk_gating_placed_supported`` rejects raises ValueError before anything
+    is launched or written.
+
+    The selection, its order and the weights are bit for bit those of
+    ``topk_gating`` with the same arguments. Row ``r``'s selected logical
+    expert ``e`` is written as
+
+    - ``dispatch[e]`` when ``dispatch[e] >= 0`` (this rank holds a replica);
+    - else ``replicas[e, h % max(replica_count[e], 1)]``, ``h`` the low 32 bits
+      of ``(r * dp_size + dp_rank) * 2654435769`` and the remainder unsigned
+      32-bit: a forced-remote row's replica depends only on its index across
+      the data-parallel group.
+
+    Tables: ``dispatch`` and ``replica_count`` int32 [experts], ``replicas``
+    int32 [experts, num_replicas] (``replicas[e, :replica_count[e]]`` are
+    ``e``'s slots), contiguous, on ``gating_output``'s device. Rows at or past
+    ``num_valid_rows[0]`` are padding: id -1, weight 0, nothing counted.
+    ``load`` (int32 [num_physical], optional, needs ``record_on``): each live
+    row adds one to ``load[slot]`` for each written slot in
+    ``[0, num_physical)``, while ``record_on[0] != 0``. Every table, ``load``
+    and ``record_on`` are read on device at launch, so a replayed CUDA graph
+    follows in-place updates of them. ``dp_size`` and ``dp_rank`` are Python
+    ints. The other arguments are as in ``topk_gating``; as there, the op is
+    registered, so torch's dispatcher handles sparse or lazily negated tensor
+    arguments before this body runs -- pass plain strided tensors."""
+    if not topk_gating_placed_supported(
+        topk_weights,
+        topk_indices,
+        gating_output,
+        correction_bias,
+        dispatch,
+        replica_count,
+        replicas,
+        load,
+        record_on,
+        dp_size,
+        dp_rank,
+        need_renorm,
+        routed_scaling_factor,
+        score_func,
+        num_valid_rows,
+    ):
+        raise ValueError(
+            "topk_gating_placed: not supported for this call (see "
+            "topk_gating_placed_supported); use topk_gating and map its ids"
+        )
+    from .flydsl.sqrtsoftplus_topk import _launch_placed
+
+    _launch_placed(
+        topk_weights,
+        topk_indices,
+        gating_output,
+        correction_bias,
+        need_renorm,
+        routed_scaling_factor,
+        num_valid_rows,
+        dispatch,
+        replica_count,
+        replicas,
+        load,
+        record_on,
+        dp_size,
+        dp_rank,
     )
 
 

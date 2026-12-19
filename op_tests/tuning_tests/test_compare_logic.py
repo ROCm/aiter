@@ -516,6 +516,127 @@ class TestCompareAgainstAutoSelect(unittest.TestCase):
         self.assertIn("kernelId", seen["table"].columns)
 
 
+class TestCompareConfigScope(unittest.TestCase):
+    def test_pre_tune_uses_output_csv_without_a_selection_probe(self):
+        from contextlib import ExitStack
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tuned = os.path.join(tmpdir, "tuned.csv")
+            for exists in (False, True):
+                with self.subTest(existing_output=exists):
+                    if exists:
+                        _make_tuned_csv(tuned, [])
+                    tuner = _StubTuner.get()
+                    self.assertIsNone(tuner.SELECTION_PROBE_MODULE)
+                    tuner.untunedf = _make_shapes_df([(1, 1024, 512), (32, 2048, 1024)])
+                    tuner.tunedf = pd.DataFrame()
+                    args = tuner.parser.parse_args(
+                        ["-o", tuned, "--compare", "--batch", "1"]
+                    )
+                    with ExitStack() as stack:
+                        for method in (
+                            "pre_process",
+                            "sortResults",
+                            "tune_summary",
+                            "_print_compare_summary",
+                            "_init_compare_report",
+                            "_init_compare_candidate_file",
+                        ):
+                            stack.enter_context(mock.patch.object(tuner, method))
+                        benchmark = stack.enter_context(
+                            mock.patch.object(tuner, "_run_compare_benchmark")
+                        )
+                        tuner._run_selected(args)
+                    self.assertEqual(benchmark.call_count, 2)
+                    self.assertEqual(
+                        [
+                            call.kwargs["config_file"]
+                            for call in benchmark.call_args_list
+                        ],
+                        [tuned if exists else None] * 2,
+                    )
+
+    def test_config_lookup_is_restored_after_benchmark(self):
+        from functools import lru_cache
+        from unittest import mock
+
+        from aiter.jit import core as jit_core
+
+        env_name = "AITER_TEST_COMPARE_CONFIG"
+        configs = jit_core.AITER_CONFIGS
+        for old_value in (None, "original.csv"):
+            for raises in (False, True):
+                with self.subTest(old_value=old_value, raises=raises):
+                    tuner = _StubTuner.get()
+                    tuner.untunedf = _make_shapes_df([(1, 1024, 512)])
+                    original_shapes = tuner.untunedf
+                    args = tuner.parser.parse_args([])
+
+                    def resolve():
+                        return configs.get_config_file(
+                            env_name, "default.csv", "test_compare_config"
+                        )
+
+                    @lru_cache(maxsize=1)
+                    def operator_config():
+                        return resolve()
+
+                    def benchmark(_args, raises=raises):
+                        self.assertEqual(operator_config(), "temporary.csv")
+                        if raises:
+                            raise RuntimeError("benchmark failed")
+                        return []
+
+                    with (
+                        mock.patch.dict(os.environ),
+                        mock.patch.object(
+                            tuner,
+                            "get_arg_defaults",
+                            return_value={
+                                "config_env_name": env_name,
+                            },
+                        ),
+                        mock.patch.object(
+                            tuner, "_clear_op_caches", operator_config.cache_clear
+                        ),
+                        mock.patch.object(tuner, "run_config", benchmark),
+                        mock.patch.object(
+                            jit_core, "model_config_files", return_value=[]
+                        ),
+                        mock.patch.object(
+                            configs,
+                            "update_config_files",
+                            side_effect=lambda path, *a: path,
+                        ),
+                    ):
+                        if old_value is None:
+                            os.environ.pop(env_name, None)
+                        else:
+                            os.environ[env_name] = old_value
+                        configs.get_config_file.cache_clear()
+                        self.addCleanup(configs.get_config_file.cache_clear)
+                        expected = old_value or "default.csv"
+                        self.assertEqual(operator_config(), expected)
+                        old_rebuild = jit_core.AITER_REBUILD
+                        if raises:
+                            with self.assertRaisesRegex(
+                                RuntimeError, "benchmark failed"
+                            ):
+                                tuner._run_config_for_shapes(
+                                    args, original_shapes, "temporary.csv"
+                                )
+                        else:
+                            tuner._run_config_for_shapes(
+                                args, original_shapes, "temporary.csv"
+                            )
+                        self.assertEqual(os.environ.get(env_name), old_value)
+                        self.assertEqual(jit_core.AITER_REBUILD, old_rebuild)
+                        self.assertIs(tuner.untunedf, original_shapes)
+                        self.assertEqual(operator_config(), expected)
+                        self.assertEqual(resolve(), expected)
+
+
 class TestStaleRows(unittest.TestCase):
     def test_a_stale_row_does_not_count_as_tuned(self):
         from argparse import Namespace
