@@ -257,6 +257,7 @@ def build_gemm_a8w4_tdm_task(
     ds_first_n=-1,  # -1: per-shape HYPER_PARAMS default
     mma_prio=0,
     out_preshuffled=None,
+    ep4_stream=False,
 ):
     """Build the grouped contiguous-M a8w4 TDM GEMM tile body (``gemm_task``).
 
@@ -310,6 +311,9 @@ def build_gemm_a8w4_tdm_task(
       rows fit the last stage; the persistent launcher then drains.
     - ``tdm_snop``: ``s_nop 0`` after every TDM issue, so no branch or label
       directly follows one (a gfx1250 TDM hazard).
+    - ``ep4_stream``: the EP4 persistent queue shares one LDS arena across
+      both GEMMs and both tile heights. Publish the intermediate to other
+      CTAs, scatter to peers, and drain the final scatter in the caller.
     """
     # gfx1250-strict (MI450 A0 errata) has no wmma-f4-insts, so the fp4 body's
     # v_wmma_scale_f32_32x16x128_f4 is illegal there: LLVM only prints
@@ -670,6 +674,7 @@ def build_gemm_a8w4_tdm_task(
     # gather-store under the next tile's prologue.
     if (
         _EP_DEFER_C_WAIT
+        and not ep4_stream
         and enable_ep_scatter
         and not ep_quant_bits
         and persistent_workers
@@ -684,6 +689,50 @@ def build_gemm_a8w4_tdm_task(
     if defer_c_wait:
         assert not planar_lds_on and not tdm_as_in_prologue and _mid_compute
         assert _pro_stages * PITCH <= C_OFF, "C staging overlaps the prologue"
+
+    # gfx12 CPol SCOPE: the next reader is another CTA for GEMM1 and a
+    # peer's reduce wave for GEMM2. Standalone launches keep their policy.
+    output_scope = 2 << 3 if ep4_stream else 0
+    scatter_scope = 3 << 3 if ep4_stream else 0
+    if ep4_stream:
+        # The largest next prologue is GEMM1 M128, 2 stages of 54272 B.
+        # GEMM2 M128 overlaps its last 32 rows' worth of bytes. Retire that
+        # prefix (one eight-row gather per wave) before handing off the LDS.
+        # The first normal pipeline fence retires the remaining three passes
+        # before the next item's stage 2 can overwrite their rows.
+        prologue_end = 2 * 54272
+        if not (
+            explicit_tile
+            and persistent_workers
+            and tile_meta is not None
+            and raw_drain
+            and tdm_snop
+            and not defer_c_wait
+            and not reuse_resident_b
+            and not defer_output_store_wait
+            and a_is_fp4
+            and not ep_quant_bits
+            and not tdm_as_in_prologue
+            and not planar_lds_on
+            and not next_stage_on
+            and k_waves == 1
+            and num_waves_per_tensor_tdm == 2
+            and num_waves == 4
+            and tile_m in (64, 128)
+            and tile_n == tile_k == 256
+            and num_buffers == 3
+            and _pro_stages == 2
+            and _pro_stages * PITCH <= prologue_end
+            and _lds_row_bytes == 528
+            and scatter_passes == tile_m // 32
+            and (enable_ep_scatter or (stage1_quant_out and stage1_act))
+        ):
+            raise ValueError("incompatible tile or hand-off in the EP4 stream")
+        if enable_ep_scatter:
+            C_OFF = prologue_end - (32 * _lds_row_bytes if tile_m == 128 else 0)
+            assert C_OFF >= FLUSH_BYTES
+            ARENA_B = max(ARENA_B, C_OFF + C_STORE_B)
+            GROUP_ARENA_B = ceildiv(ARENA_B, 512) * 512
 
     # Quant epilogue compile-time constants.
     QUANT_ROWS_PER_TILE = quant_wmma_rep * 16
@@ -749,6 +798,7 @@ def build_gemm_a8w4_tdm_task(
     )
     _direct_expert_map = f"_demap{expert_tile_m}" if direct_expert_map else ""
     _malign += "_dcw" if (defer_c_wait and enable_ep_scatter) else ""
+    _malign += "_ep4stream" if ep4_stream else ""
     _kname = (
         f"mxfp4_tdm_{_afp}{_a_layout}"
         f"_t{tile_m}x{tile_n}x{tile_k}_w{m_warp}x{n_warp}"
@@ -1076,7 +1126,7 @@ def build_gemm_a8w4_tdm_task(
 
         def tiled_store(gt, tile, lds_ptr, lds_row):
             atom, coord = fx.rocdl.cdna5.make_tiled_tdm_atom(
-                fx.rocdl.TensorStore(),
+                fx.rocdl.TensorStore(cache_modifier=output_scope),
                 gt,
                 fx.make_layout(tile, (lds_row, 1)),
                 tile,
@@ -2721,6 +2771,7 @@ def build_gemm_a8w4_tdm_task(
                                 scale_rsrc,
                                 dst_byte,
                                 mask=is_kgrp0,
+                                cache_modifier=output_scope,
                             )
                             # Half-k128 tail (inter_dim % 128 == 64): one scale
                             # dword carries the e8m0 of four 32-column MX blocks,
@@ -2738,6 +2789,7 @@ def build_gemm_a8w4_tdm_task(
                                 & q_half_tail
                                 & (mx_blk_is[mx_blk] == q_last_mx_blk),
                                 offset_is_bytes=True,
+                                cache_modifier=output_scope,
                             )
             else:
                 # bf16/f16 activation (or passthrough) -> stage to LDS.
@@ -3028,7 +3080,9 @@ def build_gemm_a8w4_tdm_task(
                         ),
                         global_byte_offset=_gboff,
                     )
-                    tensor_store_gather(desc)
+                    tensor_store_gather(desc, cache_policy=scatter_scope)
+                    if const_expr(ep4_stream):
+                        rocdl.s_nop(0)
 
                 # Let every wave issue its own groups directly. This avoids
                 # cloning every descriptor behind a wave-selection branch.
@@ -3043,7 +3097,14 @@ def build_gemm_a8w4_tdm_task(
                         issue_scatter_group(group, scatter_vector, vector_pass)
                 # defer_c_wait: the next tile's first fence (or the drain after the
                 # persistent loop) retires the gather-stores, which complete in order.
-                if const_expr(not defer_c_wait):
+                if const_expr(ep4_stream and tile_m == 128):
+                    # Only a full tile guarantees four nonempty passes per
+                    # wave. Never count a potentially all-OOB descriptor.
+                    if mn_oob == fx.Int32(128):
+                        tdm_ops.tensor_wait(3)
+                    else:
+                        tdm_ops.tensor_wait(0)
+                elif const_expr(not ep4_stream and not defer_c_wait):
                     tdm_ops.tensor_wait(0)
             else:
 

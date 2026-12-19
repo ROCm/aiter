@@ -297,6 +297,83 @@ def test_required_vmm_bytes(mori):
         assert bound >= need, (pairing, geometry)
 
 
+@pytest.mark.parametrize("tpr", [1024, 4096, 8192, 16384, 32768])
+def test_ep4_stream_regions_and_vmm_bound(monkeypatch, mori, tpr):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import ep4
+
+    recipe = MM.MegaMoERecipe(
+        dispatch=D.COMPACT, combine=C.FUSED_SCATTER, dispatch_wire="fp4"
+    )
+    geometry = MM.MegaMoEGeometry(
+        rank=0,
+        world_size=4,
+        model_dim=5120,
+        inter_dim=2304,
+        experts=384,
+        topk=6,
+        max_tokens_per_rank=tpr,
+    )
+    config = MM.MegaMoEConfig(recipe=recipe, geometry=geometry)
+    monkeypatch.delenv("AITER_MEGA_EP4_STREAM", raising=False)
+    assert ep4.regions(config) == {}
+    normal = transport._arena_layout(config, None)
+    assert "ep4_stream" not in normal.offsets
+    monkeypatch.setenv("AITER_MEGA_EP4_STREAM", "1")
+    layout = transport._arena_layout(config, None)
+    sizes = dict(layout.regions)
+    rows = compact_row_capacity(
+        max_recv=4 * tpr, topk=6, experts_per_rank=96, tile_m=128
+    )
+    assert layout.offsets["ep4_stream"] % 256 == 0
+    assert sizes["disp_out"] >= rows * 2816
+    assert sizes["ep_rowmap"] >= (rows + 1) * 8
+    assert sizes["ep4_stream"] == (84 << 10) + rows // 64 * 256 + 256 + 18800640
+    need = MM.MegaMoEGfx1250.required_vmm_bytes(recipe, geometry)
+    assert need >= layout.total_bytes > normal.total_bytes
+    assert need <= MM.MegaMoEGfx1250.required_vmm_bytes(
+        world_size=4,
+        hidden_dim=5120,
+        max_tokens_per_rank=tpr,
+        experts=384,
+        topk=6,
+        stage1_fused=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"world_size": 2},
+        {"experts": 256},
+        {"topk": 7},
+        {"inter_dim": 2048},
+        {"max_tokens_per_rank": 512},
+        {"max_tokens_per_rank": 65536},
+    ],
+)
+def test_ep4_stream_declines_unsupported_geometry(monkeypatch, mori, override):
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import ep4
+
+    monkeypatch.setenv("AITER_MEGA_EP4_STREAM", "1")
+    args = dict(
+        rank=0,
+        world_size=4,
+        model_dim=5120,
+        inter_dim=2304,
+        experts=384,
+        topk=6,
+        max_tokens_per_rank=4096,
+    )
+    args.update(override)
+    config = MM.MegaMoEConfig(
+        recipe=MM.MegaMoERecipe(
+            dispatch=D.COMPACT, combine=C.FUSED_SCATTER, dispatch_wire="fp4"
+        ),
+        geometry=MM.MegaMoEGeometry(**args),
+    )
+    assert ep4.regions(config) == {}
+
+
 @pytest.mark.parametrize("stage1_fused", [False, True])
 def test_keyword_bound_refuses_a_shape_no_recipe_runs(mori, stage1_fused):
     # hidden 100: no quantizing wire (100 % 32), and bf16 rows are not 16 B aligned.
