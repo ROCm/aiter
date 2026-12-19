@@ -23,6 +23,7 @@ def _attention_step(
     bias=None,
     variance=None,
     variance_scale=None,
+    query_rows=None,
 ):
     if MASK:
         k = tl.load(K + offsets, mask=n[:, None] < N, other=0.0)
@@ -37,6 +38,8 @@ def _attention_step(
         scores += bias[None, :]
     if MASK:
         scores = tl.where(n[None, :] < N, scores, -float("inf"))
+    if query_rows is not None:
+        scores = tl.where(n[None, :] <= query_rows[:, None], scores, -float("inf"))
     peak = tl.maximum(maximum, tl.max(scores, 1))
     alpha = tl.exp2(maximum - peak)
     p = tl.exp2(scores - peak[:, None])
@@ -56,6 +59,7 @@ _repr = make_kernel_repr(
         "FULL_N",
         "HAS_LENGTHS",
         "THD",
+        "CAUSAL",
         "Q_TILE",
         "KV_TILE",
         "SOL",
@@ -97,6 +101,7 @@ def _mha_v4_bf16_fwd(
     FULL_N: tl.constexpr,
     HAS_LENGTHS: tl.constexpr,
     THD: tl.constexpr,
+    CAUSAL: tl.constexpr,
     Q_TILE: tl.constexpr,
     KV_TILE: tl.constexpr,
     SOL: tl.constexpr,
@@ -212,11 +217,16 @@ def _mha_v4_bf16_fwd(
         # All-zero keep-or-drop rows produce zero output and -inf LSE.
         denom = tl.where(denom == 0, 1.0, denom)
     else:
-        # Only the last key tile can require masking.
+        # Keep complete key tiles before the diagonal on the unmasked path.
         length = q_len if THD else N
         if HAS_LENGTHS:
             length = tl.maximum(0, tl.minimum(tl.load(Lengths + b), N))
-        end = length if FULL_N else length // BLOCK_N * BLOCK_N
+        if CAUSAL:
+            tl.static_assert(BLOCK_M % BLOCK_N == 0)
+            end = tile.to(tl.int64) * BLOCK_M
+            length = tl.minimum(length, end + BLOCK_M)
+        else:
+            end = length if FULL_N else length // BLOCK_N * BLOCK_N
         for start in range(0, end, BLOCK_N):
             kv = ki + start.to(index_ty) * hk * D
             acc, maximum, denom = _attention_step(
@@ -232,7 +242,24 @@ def _mha_v4_bf16_fwd(
                 N,
                 False,
             )
-        if end < length:
+        if CAUSAL:
+            for start in range(end, length, BLOCK_N):
+                kv = ki + start.to(index_ty) * hk * D
+                acc, maximum, denom = _attention_step(
+                    q,
+                    K,
+                    V,
+                    kv[:, None] + d[None, :],
+                    start + n,
+                    scale,
+                    acc,
+                    maximum,
+                    denom,
+                    length,
+                    True,
+                    query_rows=m,
+                )
+        elif end < length:
             kv = ki + tl.cast(end, index_ty) * hk * D
             acc, maximum, denom = _attention_step(
                 q,

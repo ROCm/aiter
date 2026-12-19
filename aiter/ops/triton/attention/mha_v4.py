@@ -19,6 +19,7 @@ def _launch_bf16(
     seqlens_k=None,
     cu_seqlens=None,
     max_seqlen=None,
+    causal=False,
     lut=None,
     q_tile=0,
     kv_tile=64,
@@ -26,10 +27,12 @@ def _launch_bf16(
     pooled=None,
     mean_k_var=None,
 ):
-    """Launch dense or block-sparse noncausal gfx1201 MHA v4 on contiguous BF16 BSHD tensors."""
+    """Launch gfx1201 BF16 MHA v4 for dense or block-sparse BSHD or packed THD."""
     batch, m, hq, d = q.shape
     n, hk = k.shape[1:3]
     thd = cu_seqlens is not None
+    if causal and not thd:
+        raise ValueError("gfx1201 causal MHA v4 requires THD inputs")
     if not q.is_cuda or any(t.device != q.device for t in (k, v, out)):
         raise ValueError("MHA v4 requires tensors on the same GPU")
     if any(t.dtype != torch.bfloat16 or not t.is_contiguous() for t in (q, k, v, out)):
@@ -110,6 +113,7 @@ def _launch_bf16(
             Q_TILE=q_tile,
             KV_TILE=kv_tile if lut is not None else config["BLOCK_N"],
             THD=thd,
+            CAUSAL=causal,
             FULL_N=not thd
             and seqlens_k is None
             and n % (kv_tile if lut is not None else config["BLOCK_N"]) == 0,

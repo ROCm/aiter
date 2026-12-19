@@ -1450,6 +1450,7 @@ def _mha_v4_fwd_thd_launch(
             softmax_scale,
             cu_seqlens=cu_seqlens,
             max_seqlen=min(max_seqlen, q.shape[0]),
+            causal=causal,
         )
         if dst is not out:
             out.copy_(dst)
@@ -3361,10 +3362,8 @@ def _mha_v4_thd(
         )
     _check_head_dim(q.shape[-1], q_format, v_format, False, "mha_v4", False)
     if _is_gfx1201(q):
-        if causal or kv_splits != 1:
-            raise NotImplementedError(
-                "gfx1201 THD requires noncausal attention and kv_splits=1"
-            )
+        if kv_splits != 1:
+            raise NotImplementedError("gfx1201 THD requires kv_splits=1")
         if q.shape[-1] != MHA_V4_HD256:
             raise ValueError("gfx1201 THD requires head dimension 256")
         if (
@@ -3522,7 +3521,7 @@ def mha_v4(
     for Q and K alike by int32 ``cu_seqlens`` ``[batch + 1]``, with ``max_seqlen`` the longest
     document. ``causal`` then keeps each query to its document's keys up to its own row. For
     all-BF16 operands at head dimension 256, without ``block_mask`` or ``seqlens_k``.
-    GFX1201 supports noncausal THD with ``kv_splits=1``. GFX950 also supports causal THD and splitting.
+    GFX1201 supports both THD masks with ``kv_splits=1``. GFX950 also supports splitting.
     ``out`` is shaped like Q and the LSE is ``[Hq, total]``. Token offsets are 64-bit, so a pack
     may exceed 4 GiB. ``kv_splits`` here slices each work-group's key walk inside the one launch,
     so a count has nothing to divide: a slice keeps at least 256 keys of the longest document's

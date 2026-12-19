@@ -27,7 +27,7 @@ as an MFMA. Please cite the paper when building on these kernels or their softma
   nats of range): safe for merging same-recipe ring chunks, wrong as an absolute quantity or across
   mixed recipes.
 - Whole documents in THD via `cu_seqlens`, causal or not, for all-BF16 operands at head dimension
-  256 on GFX950: Q `[total, Hq, 256]` and K/V `[total, Hkv, 256]` for any `Hq % Hkv == 0`, one
+  256 on GFX950 and GFX1201: Q `[total, Hq, 256]` and K/V `[total, Hkv, 256]` for any `Hq % Hkv == 0`, one
   `cu_seqlens` for Q and K. Token offsets are 64-bit, so a pack may exceed 4 GiB.
 - BSHD causal mask via `causal`, per token or in blocks of `causal_block` tokens, for MXFP4, MXFP6
   and MXFP8 operands at head dimension 256 on GFX950, with `seqlens_k` and `return_lse`.
@@ -51,15 +51,17 @@ out = mha_v4(q, k, v, F.BF16, F.BF16, F.BF16)
 ```
 
 For `mha_v4_packed`, use the same formats and three `AttentionScaleMode.NONE`
-values. Causal and quantized recipes are unsupported on GFX1201.
+values. GFX1201 does not support causal BSHD or quantized recipes.
 
-For noncausal BF16 attention with head dimension 256, `mha_v4` also accepts
+For BF16 attention with head dimension 256, `mha_v4` also accepts
 THD inputs. Concatenate whole documents into Q `[total, Hq, 256]` and K/V
 `[total, Hkv, 256]`. The number of query heads must be a multiple of the
 number of KV heads. Pass a contiguous int32 GPU vector `cu_seqlens` with
 the shared cumulative token offsets from zero through `total`. Repeated
 offsets denote empty documents. Set `max_seqlen` to a positive upper bound
-on document length. Each document attends only to itself. Output has the
+on document length. Each document attends only to itself. Set `causal=True` to
+let each query see its own token and earlier tokens in that document.
+The mask restarts at each document boundary. Output has the
 shape of Q, and optional LSE has shape `[Hq, total]`. Use `kv_splits=1` and
 omit `block_mask` and `seqlens_k`.
 

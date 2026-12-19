@@ -119,13 +119,21 @@ def test_mha_v4_bf16_seqlens_k(head_dim):
     assert torch.isneginf(logsum).all()
 
 
-def test_mha_v4_bf16_thd():
+@pytest.mark.parametrize("causal", [False, True])
+def test_mha_v4_bf16_thd(causal):
     torch.manual_seed(89)
     q, k, v = (x[0] for x in make_inputs(1, 321, 321, 6, 2, 256))
 
     def forward(offsets):
         return mha_v4(
-            q, k, v, *_FORMATS, cu_seqlens=offsets, max_seqlen=257, return_lse=True
+            q,
+            k,
+            v,
+            *_FORMATS,
+            causal=causal,
+            cu_seqlens=offsets,
+            max_seqlen=257,
+            return_lse=True,
         )
 
     compiled = torch.compile(forward, fullgraph=True, backend="eager")
@@ -136,7 +144,16 @@ def test_mha_v4_bf16_thd():
         assert out.shape == q.shape and lse.shape == (6, 321)
         dst = torch.empty_like(q)
         assert (
-            mha_v4(q, k, v, *_FORMATS, cu_seqlens=offsets, max_seqlen=257, out=dst)
+            mha_v4(
+                q,
+                k,
+                v,
+                *_FORMATS,
+                causal=causal,
+                cu_seqlens=offsets,
+                max_seqlen=257,
+                out=dst,
+            )
             is dst
         )
         torch.testing.assert_close(dst, out, atol=0, rtol=0)
@@ -145,6 +162,12 @@ def test_mha_v4_bf16_thd():
                 continue
             qd, kd, vd = [x[start:stop].transpose(0, 1).float() for x in (q, k, v)]
             scores = qd @ kd.repeat_interleave(3, 0).transpose(1, 2) / 16
+            if causal:
+                torch.testing.assert_close(
+                    out[start], v[start].repeat_interleave(3, 0), atol=0, rtol=0
+                )
+                future = torch.ones_like(scores, dtype=torch.bool).triu(1)
+                scores.masked_fill_(future, -torch.inf)
             ref = scores.softmax(-1) @ vd.repeat_interleave(3, 0)
             torch.testing.assert_close(
                 out[start:stop].float(), ref.transpose(0, 1), atol=0.01, rtol=0.01
@@ -165,8 +188,8 @@ def test_mha_v4_bf16_thd_rejects_invalid_inputs():
         run(offsets.long())
     with pytest.raises(ValueError, match="cu_seqlens"):
         run(offsets.view(1, 2))
-    with pytest.raises(NotImplementedError, match="noncausal"):
-        run(causal=True)
+    with pytest.raises(NotImplementedError, match="causal_block"):
+        run(causal=True, causal_block=2)
     with pytest.raises(NotImplementedError, match="kv_splits"):
         run(kv_splits=2)
     with pytest.raises(ValueError, match="head dimension 256"):
