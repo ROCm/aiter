@@ -3824,39 +3824,57 @@ def test_use_2d_kernel_gfx1201_config_boundaries(
         uau._get_unified_attention_config_cached.cache_clear()
 
 
-@pytest.mark.parametrize("max_query_len", [2, 4, 8, 9])
-@pytest.mark.parametrize(
-    "batch, seed, long_ctx", [(7, 0, 0), (35, 1, 0), (4, 2, 40000)]
-)
-@pytest.mark.parametrize("block_size", [16, 64])
-@torch.inference_mode()
-def test_triton_unified_attn_hd512_short_query(
-    max_query_len: int,
-    batch: int,
-    seed: int,
-    long_ctx: int,
-    block_size: int,
-    monkeypatch,
-) -> None:
-    """hd512 GQA 8 short multi-token queries (a speculative-decoding verify), the
-    query lengths mixed up to max_query_len: up to 8 rows they may take the 3D
-    split-KV launch, where the rows of one query block end at different causal
-    horizons; 9 rows stay on the 2D launch."""
-    seq_lens = _spec_verify_seq_lens(batch, max_query_len, seed)
-    if long_ctx:
-        seq_lens = [(q, long_ctx + 97 * i) for i, (q, _) in enumerate(seq_lens)]
-    seq_lens[0] = (max_query_len, seq_lens[0][1])
-    max_ctx = max(k for _, k in seq_lens)
+_SHORT_QUERY_KEY = "SHORT_QUERY_MAX_SEQLEN_Q"
 
+
+def _set_short_query_cutoff(monkeypatch, module, cutoff):
+    """Replace the hd512 short-query cutoff of the Triton attn_3d entries that
+    have one; None removes it, as on an arch without the key."""
+    load = module.get_unified_attention_config
+
+    def patched(op, params, backend="triton", arch=None):
+        config = load(op, params, backend=backend, arch=arch)
+        if op == "attn_3d" and backend == "triton" and _SHORT_QUERY_KEY in config:
+            if cutoff is None:
+                del config[_SHORT_QUERY_KEY]
+            else:
+                config[_SHORT_QUERY_KEY] = cutoff
+        return config
+
+    monkeypatch.setattr(module, "get_unified_attention_config", patched)
+
+
+class _LaunchSpy:
+    """Records the keyword arguments of each launch, then runs the kernel."""
+
+    def __init__(self, kernel):
+        self.kernel = kernel
+        self.launches = []
+
+    def __getitem__(self, grid):
+        def launch(**kwargs):
+            self.launches.append(kwargs)
+            return self.kernel[grid](**kwargs)
+
+        return launch
+
+
+def _run_hd512_short_query(seq_lens, block_size, seed, monkeypatch):
+    """Run an hd512 GQA 8 batch through unified_attention, check it against the
+    paged reference, and return the routing and the Triton kernel launches."""
+    batch = len(seq_lens)
+    max_ctx = max(k for _, k in seq_lens)
     module = sys.modules[unified_attention.__module__]
     use_2d_kernel = module.use_2d_kernel
-    chosen = []
+    routed = []
 
     def spy(params, *args, **kwargs):
-        chosen.append(use_2d_kernel(params, *args, **kwargs))
-        return chosen[-1]
+        routed.append((params, use_2d_kernel(params, *args, **kwargs)))
+        return routed[-1][1]
 
     monkeypatch.setattr(module, "use_2d_kernel", spy)
+    launches = _LaunchSpy(module.kernel_unified_attention)
+    monkeypatch.setattr(module, "kernel_unified_attention", launches)
     torch.manual_seed(seed)
     (
         query,
@@ -3918,6 +3936,139 @@ def test_triton_unified_attn_hd512_short_query(
     )
     assert not output.isnan().any()
     torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
-    if DEVICE_ARCH == "gfx942" and long_ctx:
-        # few long requests: 3D split-KV up to 8 query rows, 2D beyond
-        assert chosen == [max_query_len > 8]
+    for kwargs in launches.launches:
+        assert _SHORT_QUERY_KEY not in kwargs, "routing key passed to the kernel"
+    return routed, launches.launches
+
+
+def _assert_hd512_short_query_route(routed, launches, max_query_len, cutoff):
+    """Few long requests: the 3D split-KV launch with .cg KV loads up to cutoff
+    query rows, the 2D launch beyond it or without a cutoff."""
+    short = cutoff is not None and max_query_len <= cutoff
+    assert [use_2d for _, use_2d in routed] == [not short]
+    assert len(launches) == 1
+    assert launches[0].get("GRID_3D", False) is short
+    assert launches[0].get("CG_KV_LOADS", False) is short
+
+
+@pytest.mark.parametrize("max_query_len", [2, 4, 8, 9])
+@pytest.mark.parametrize(
+    "batch, seed, long_ctx", [(7, 0, 0), (35, 1, 0), (4, 2, 40000)]
+)
+@pytest.mark.parametrize("block_size", [16, 64])
+@torch.inference_mode()
+def test_triton_unified_attn_hd512_short_query(
+    max_query_len: int,
+    batch: int,
+    seed: int,
+    long_ctx: int,
+    block_size: int,
+    monkeypatch,
+) -> None:
+    """hd512 GQA 8 short multi-token queries (a speculative-decoding verify), the
+    query lengths mixed up to max_query_len: up to the configured cutoff (8 rows
+    on gfx942) they may take the 3D split-KV launch, where the rows of one query
+    block end at different causal horizons; longer queries stay on the 2D
+    launch."""
+    seq_lens = _spec_verify_seq_lens(batch, max_query_len, seed)
+    if long_ctx:
+        seq_lens = [(q, long_ctx + 97 * i) for i, (q, _) in enumerate(seq_lens)]
+    seq_lens[0] = (max_query_len, seq_lens[0][1])
+    routed, launches = _run_hd512_short_query(seq_lens, block_size, seed, monkeypatch)
+    if DEVICE_ARCH == "gfx942":
+        params = routed[0][0]
+        cutoff = get_unified_attention_config("attn_3d", params, backend="triton")[
+            _SHORT_QUERY_KEY
+        ]
+        assert cutoff == 8
+        if long_ctx:
+            _assert_hd512_short_query_route(routed, launches, max_query_len, cutoff)
+        elif max_query_len > cutoff:
+            assert [use_2d for _, use_2d in routed] == [True]
+        for kwargs in launches:
+            # every 3D launch of a short hd512 batch reads the KV with .cg
+            assert kwargs.get("CG_KV_LOADS", False) is kwargs.get("GRID_3D", False)
+
+
+@pytest.mark.skipif(DEVICE_ARCH != "gfx942", reason="requires gfx942")
+@pytest.mark.parametrize(
+    "cutoff, max_query_len",
+    [(4, 4), (4, 5), (16, 9), (16, 16), (None, 2), (None, 8)],
+)
+@torch.inference_mode()
+def test_triton_unified_attn_hd512_short_query_config_cutoff(
+    cutoff, max_query_len, monkeypatch
+) -> None:
+    """The attn_3d cutoff, not a constant, selects both the 3D launch and its
+    .cg KV loads; without the key hd512 keeps the 2D launch."""
+    module = sys.modules[unified_attention.__module__]
+    _set_short_query_cutoff(monkeypatch, module, cutoff)
+    seq_lens = [(max_query_len, 40000 + 97 * i) for i in range(4)]
+    routed, launches = _run_hd512_short_query(seq_lens, 64, 2, monkeypatch)
+    _assert_hd512_short_query_route(routed, launches, max_query_len, cutoff)
+
+
+@pytest.mark.parametrize(
+    "max_seqlen_q, sliding_window, dtype, cutoff, expected_2d",
+    [
+        (2, 0, torch.bfloat16, "json", False),
+        (8, 0, torch.bfloat16, "json", False),
+        (9, 0, torch.bfloat16, "json", True),
+        (8, 0, e4m3_dtype, "json", False),
+        (9, 0, e4m3_dtype, "json", True),
+        (8, 1024, torch.bfloat16, "json", True),
+        (1, 0, torch.bfloat16, "json", False),
+        (4, 0, torch.bfloat16, 4, False),
+        (5, 0, torch.bfloat16, 4, True),
+        (2, 0, torch.bfloat16, None, True),
+    ],
+)
+def test_triton_unified_attn_hd512_short_query_routing_gfx942(
+    monkeypatch, max_seqlen_q, sliding_window, dtype, cutoff, expected_2d
+):
+    """use_2d_kernel on gfx942 for hd512 GQA 8, 4 requests over 40k tokens:
+    the attn_3d cutoff (8 in the gfx942 file) bounds the 3D launch; longer
+    queries, sliding windows and a missing key keep the forced 2D launch, and
+    decode keeps the generic rule."""
+    from aiter.ops.triton.attention import unified_attention as ua_mod
+    from aiter.ops.triton.utils import unified_attention_utils as uau
+
+    monkeypatch.setattr(ua_mod, "DEVICE_ARCH", "gfx942")
+    monkeypatch.setattr(ua_mod, "IS_DEVICE_ARCH_GFX12", False)
+    monkeypatch.setattr(ua_mod, "get_arch", lambda: SimpleNamespace(is_rdna=False))
+    monkeypatch.setattr(uau.arch_info, "get_arch", lambda: "gfx942")
+    monkeypatch.delenv("AITER_UA_WIDE_SPLIT_MAX_PRGMS", raising=False)
+    if cutoff != "json":
+        _set_short_query_cutoff(monkeypatch, ua_mod, cutoff)
+    uau._get_unified_attention_config_cached.cache_clear()
+    try:
+        num_seqs, num_kv_heads = 4, 2
+        num_tokens = num_seqs * max_seqlen_q
+        all_decode = max_seqlen_q == 1
+        q_blocks = num_seqs if all_decode else num_tokens // 2 + num_seqs
+        params = SimpleNamespace(
+            sliding_window=sliding_window,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=40000,
+            head_size=512,
+            head_size_v=512,
+            all_decode=all_decode,
+            shuffled_kv_cache=False,
+            block_size=64,
+            q_dtype=dtype,
+            kv_cache_dtype=dtype,
+            v_cache_dtype=dtype,
+            num_seqs=num_seqs,
+            num_queries_per_kv=8,
+            num_sms=304,
+            target_num_prgms=304 * 4,
+            num_2d_prgms=q_blocks * num_kv_heads,
+        )
+        if cutoff == "json":
+            config = ua_mod.get_unified_attention_config(
+                "attn_3d", params, backend="triton"
+            )
+            assert config[_SHORT_QUERY_KEY] == 8
+        assert ua_mod.use_2d_kernel(params, backend="triton") is expected_2d
+    finally:
+        uau._get_unified_attention_config_cached.cache_clear()
