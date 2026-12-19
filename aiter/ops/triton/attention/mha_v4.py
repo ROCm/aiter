@@ -105,6 +105,29 @@ def _launch_bf16(
             config = table["short"]
         if lut is not None:
             config = table["sparse"]
+            # Keep logical mask tiles fixed. Shorter KV steps benefit BF16
+            # at moderate lengths. Long 256x128 masks favor more query rows
+            # per workgroup only when there is no pooled pass.
+            if (
+                not fp8_v
+                and m == n
+                and hq == hk
+                and not range_cols
+                and tilt_shift is None
+                and mean_k_var is None
+            ):
+                plain_wide = kv_tile == 128 and pooled is None
+                if (
+                    plain_wide
+                    and table["sparse_long_min"] <= n <= table["sparse_long_max"]
+                ):
+                    config = table["sparse_long"]
+                elif (
+                    (q_tile == 64 or kv_tile == 128)
+                    and table["sparse_bf16_min"] <= n <= table["sparse_bf16_max"]
+                    and (not plain_wide or n >= table["sparse_wide_min"])
+                ):
+                    config = table["sparse_bf16"]
         indices, starts, counts = lut if lut is not None else (None, None, None)
         tiles = triton.cdiv(m, config["BLOCK_M"])
         if thd:

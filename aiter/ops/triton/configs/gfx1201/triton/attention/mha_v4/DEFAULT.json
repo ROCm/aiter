@@ -26,5 +26,22 @@
         "BLOCK_N": 64,
         "num_warps": 4,
         "num_stages": 1
+    },
+    "sparse_bf16_min": 4096,
+    "sparse_bf16_max": 32768,
+    "sparse_bf16": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 32,
+        "num_warps": 4,
+        "num_stages": 1
+    },
+    "sparse_wide_min": 16384,
+    "sparse_long_min": 65536,
+    "sparse_long_max": 75600,
+    "sparse_long": {
+        "BLOCK_M": 128,
+        "BLOCK_N": 64,
+        "num_warps": 8,
+        "num_stages": 1
     }
 }
