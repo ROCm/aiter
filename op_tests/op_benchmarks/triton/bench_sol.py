@@ -54,7 +54,6 @@ from aiter.ops.mha_v4 import (
     AttentionScaleMode,
     mha_v4_block_tile,
     mha_v4_block_tiles,
-    mha_v4_kv_tile_for_q_tile,
     mha_v4_operands,
     mha_v4_packed,
     mha_v4_q_multiplier,
@@ -269,9 +268,9 @@ def recipe_block_tiles(
         else:
             q_tile, kv_tile = (int(x) for x in name.lower().split("x"))
             tiles[(q_tile, kv_tile)] = True
+    sparse_tiles = mha_v4_block_tiles(operands, MHA_V4_SPARSE_MODE)
     for q_tile, kv_tile in tiles:
-        sparse_kv_tile = mha_v4_kv_tile_for_q_tile(q_tile, operands, MHA_V4_SPARSE_MODE)
-        if (q_tile, kv_tile) not in shipped or sparse_kv_tile != kv_tile:
+        if (q_tile, kv_tile) not in shipped or (q_tile, kv_tile) not in sparse_tiles:
             raise ValueError(
                 f"no Sol-Attn and sparse row pair at {q_tile}x{kv_tile} for this recipe; "
                 f"Sol-Attn ships {list(shipped)}"

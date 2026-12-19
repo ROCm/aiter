@@ -4105,6 +4105,123 @@ def test_mha_v4_sol_rejects_a_key_length_past_the_lut_capacity():
         run(capacity + 1)
 
 
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 Sol-Attn")
+@parametrize("tile,n", [((64, 64), 4160), ((256, 64), 256), ((256, 128), 321)])
+def test_mha_v4_gfx1201_sol(tile, n):
+    from aiter.test_mha_common import sol_attn_ref
+
+    torch.manual_seed(443)
+    tm, tn = tile
+    q, k, v = [
+        torch.randn(2, length, heads, 128, device="cuda", dtype=torch.bfloat16)
+        for length, heads in [(tm + 7, 4), (n, 2), (n, 2)]
+    ]
+    formats = (AttentionFormat.BF16,) * 3
+    modes = (AttentionScaleMode.NONE,) * 3
+    scale = 0.125
+    mask = torch.rand(2, 4, 2, (n + tn - 1) // tn, device=q.device) > 0.6
+    mask[0, 0, 0] = False
+    mask[1, 1, 1] = True
+
+    def packed(plan):
+        return mha_v4_packed(
+            q,
+            k,
+            v,
+            q,
+            k,
+            v,
+            *formats,
+            *modes,
+            softmax_scale=scale,
+            kv_block_indices=plan["kv_block_indices"],
+            lut_start=plan["lut_start"],
+            lut_count=plan["lut_count"],
+            mean_k=plan["mean_k"],
+            mean_v=plan["mean_v"],
+            block_bitmap=plan["block_bitmap"],
+            block_tile=tile,
+            return_lse=True,
+        )
+
+    for custom in (True, False):
+        plan = sol_prepare(
+            q,
+            k,
+            v,
+            beta=None if custom else 0.4,
+            BLOCK_M=tm,
+            BLOCK_N=tn,
+            num_heads=4,
+            block_attn_mask=mask if custom else None,
+        )
+        ref, ref_lse = sol_attn_ref(
+            q.float(),
+            k.float(),
+            v.float(),
+            plan["block_attn_mask"],
+            plan["mean_k"],
+            plan["mean_v"],
+            tm,
+            tn,
+            softmax_scale=scale,
+        )
+        out, lse = packed(plan)
+        torch.testing.assert_close(out.float(), ref.float(), atol=0.01, rtol=0.01)
+        torch.testing.assert_close(lse, ref_lse, atol=2e-5, rtol=2e-5)
+        if not custom:
+            raw, raw_lse = mha_v4_sol(
+                q, k, v, *formats, softmax_scale=scale, block_tile=tile, return_lse=True
+            )
+            torch.testing.assert_close(raw, out, atol=0, rtol=0)
+            torch.testing.assert_close(raw_lse, lse, atol=0, rtol=0)
+
+    # Empty exact rows use every pooled column. A hand-built packed
+    # selection can leave the short final block in the pooled pass.
+    if n % tn:
+        empty = torch.zeros_like(plan["lut_count"])
+        pooled_only = {
+            **plan,
+            "kv_block_indices": empty[:0],
+            "lut_count": empty,
+            "lut_start": empty,
+            "block_bitmap": torch.zeros_like(plan["block_bitmap"]),
+        }
+        out, lse = packed(pooled_only)
+        ref, ref_lse = sol_attn_ref(
+            q.float(),
+            k.float(),
+            v.float(),
+            torch.zeros_like(mask),
+            plan["mean_k"],
+            plan["mean_v"],
+            tm,
+            tn,
+            softmax_scale=scale,
+        )
+        torch.testing.assert_close(out.float(), ref.float(), atol=0.01, rtol=0.01)
+        torch.testing.assert_close(lse, ref_lse, atol=2e-5, rtol=2e-5)
+
+    with expect_raises(ValueError, match="bitmap"):
+        packed({**plan, "block_bitmap": plan["block_bitmap"][:, :1]})
+    with expect_raises(ValueError, match="block means"):
+        packed({**plan, "mean_v": plan["mean_v"].float()})
+
+
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 Sol-Attn")
+def test_mha_v4_gfx1201_sol_compile():
+    q, k, v = torch.randn(3, 1, 256, 2, 128, device="cuda", dtype=torch.bfloat16)
+
+    def forward(q, k, v):
+        return mha_v4_sol(q, k, v, *([AttentionFormat.BF16] * 3), return_lse=True)
+
+    with expect_raises(NotImplementedError, match="basic BF16"):
+        mha_v4_sol(q, k, v, *([AttentionFormat.BF16] * 3), sorted_dispatch=True)
+    expected = forward(q, k, v)
+    compiled = torch.compile(forward, fullgraph=True, backend="eager")
+    torch.testing.assert_close(compiled(q, k, v), expected, atol=0, rtol=0)
+
+
 @skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 sparse MHA v4")
 @parametrize(
     "tile,kv_tile,n,per_head,heads",
@@ -4130,7 +4247,9 @@ def test_mha_v4_gfx1201_block_mask(tile, kv_tile, n, per_head, heads):
         (256, 64),
         (256, 128),
     )
-    assert not mha_v4_block_tiles(operands, MHA_V4_SOL_MODE)
+    assert mha_v4_block_tiles(operands, MHA_V4_SOL_MODE) == mha_v4_block_tiles(
+        operands, MHA_V4_SPARSE_MODE
+    )
     assert mha_v4_ragged_kv(operands, MHA_V4_SPARSE_MODE, (tile, kv_tile))
     batch, m, hk = 2, tile + 13, heads // 2
     q, k, v = [

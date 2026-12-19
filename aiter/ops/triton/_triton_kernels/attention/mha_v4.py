@@ -9,13 +9,15 @@ from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 @triton.jit
 def _attention_step(
-    q, K, V, offsets, n, scale, acc, maximum, denom, N, MASK: tl.constexpr
+    q, K, V, offsets, n, scale, acc, maximum, denom, N, MASK: tl.constexpr, bias=None
 ):
     if MASK:
         k = tl.load(K + offsets, mask=n[:, None] < N, other=0.0)
     else:
         k = tl.load(K + offsets)
     scores = tl.dot(q, tl.trans(k)) * scale
+    if bias is not None:
+        scores += bias[None, :]
     if MASK:
         scores = tl.where(n[None, :] < N, scores, -float("inf"))
     peak = tl.maximum(maximum, tl.max(scores, 1))
@@ -37,6 +39,7 @@ _repr = make_kernel_repr(
         "FULL_N",
         "Q_TILE",
         "KV_TILE",
+        "SOL",
         "WIDE",
         "WRITE_LSE",
         "BLOCK_M",
@@ -57,6 +60,9 @@ def _mha_v4_bf16_fwd(
     Indices,
     Starts,
     Counts,
+    MeanK,
+    MeanV,
+    Bitmap,
     capacity,
     M,
     N,
@@ -67,6 +73,7 @@ def _mha_v4_bf16_fwd(
     FULL_N: tl.constexpr,
     Q_TILE: tl.constexpr,
     KV_TILE: tl.constexpr,
+    SOL: tl.constexpr,
     WIDE: tl.constexpr,
     WRITE_LSE: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -118,7 +125,33 @@ def _mha_v4_bf16_fwd(
                 N,
                 not FULL_N,
             )
-        # All-zero rows produce zero output and -inf LSE.
+        if SOL:
+            # Continue the same online softmax. A pooled column represents
+            # the tokens in one unselected block, including a possible tail.
+            pitch = tl.cdiv(cols, KV_TILE) * (KV_TILE // 32)
+            limit = tl.where(valid & (count == cols), 0, cols)
+            for base in range(0, limit, BLOCK_N):
+                j = base + n
+                word = tl.load(Bitmap + row.to(tl.int64) * pitch + j // 32)
+                keep = ((word >> (j % 32)) & 1) == 0
+                size = tl.maximum(1, tl.minimum(KV_TILE, N - j * KV_TILE))
+                bias = tl.where(keep, tl.log2(size.to(tl.float32)), -float("inf"))
+                pool = ((b * cols + j) * hk + h // GROUP) * D
+                acc, maximum, denom = _attention_step(
+                    q,
+                    MeanK,
+                    MeanV,
+                    pool[:, None] + d[None, :],
+                    j,
+                    scale,
+                    acc,
+                    maximum,
+                    denom,
+                    cols,
+                    True,
+                    bias,
+                )
+        # All-zero keep-or-drop rows produce zero output and -inf LSE.
         denom = tl.where(denom == 0, 1.0, denom)
     else:
         # Only the last key tile can require masking.

@@ -48,7 +48,7 @@ out = mha_v4(q, k, v, F.BF16, F.BF16, F.BF16)
 ```
 
 For `mha_v4_packed`, use the same formats and three `AttentionScaleMode.NONE`
-values. Causal, Sol-Attn, THD and quantized recipes are unsupported on GFX1201.
+values. Causal, THD and quantized recipes are unsupported on GFX1201.
 
 For block-sparse attention, pass a boolean `block_mask` on the same device.
 A true entry selects one KV block for the corresponding query block. The
@@ -56,10 +56,30 @@ default tile is 256×64. Pass `block_tile=(64, 64)` for finer control or
 `block_tile=(256, 128)` for masks and packed LUTs with 128 keys per column.
 Each 128-key column is processed in two 64-key steps. All three geometries
 mask the partial final block, so pass the original K/V tensors without
-padding. An empty row returns zero output and negative infinity for LSE.
+padding. In ordinary block-sparse mode an empty row returns zero output
+and negative infinity for LSE.
+
+Sol-Attn uses the same three tile sizes. It computes selected blocks exactly
+and adds one mean K/V pair per remaining block, weighted by its token count.
+Both passes share a single softmax. An empty selection uses all the block
+means. The optional LSE includes both passes.
 
 ```python
-# Example with 512 query tokens and 256 key tokens, shared across heads.
+from aiter.ops.mha_v4 import mha_v4_sol
+
+out, lse = mha_v4_sol(
+    q, k, v, F.BF16, F.BF16, F.BF16,
+    beta=0.4, block_tile=(256, 128), return_lse=True,
+)
+```
+
+For a fixed selection, supply `block_attn_mask` to `sol_prepare` and pass
+its LUT, means and bitmap together to `mha_v4_packed`. Use the same tile
+sizes for both calls. GFX1201 supports the basic BF16 correction with
+one KV range, raster dispatch, and no variance or tilt terms.
+
+```python
+# Ordinary block-sparse example with 512 queries and 256 keys, shared across heads.
 mask = torch.tensor([[[True, False, True, False], [False, True, False, True]]],
                     device=q.device).expand(q.shape[0], -1, -1)
 out = mha_v4(q, k, v, F.BF16, F.BF16, F.BF16, block_mask=mask)

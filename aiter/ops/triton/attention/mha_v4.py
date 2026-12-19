@@ -8,7 +8,9 @@ from aiter.ops.triton._triton_kernels.attention.mha_v4 import _mha_v4_bf16_fwd
 from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 
 
-def _launch_bf16(q, k, v, out, lse, softmax_scale, *, lut=None, q_tile=0, kv_tile=64):
+def _launch_bf16(
+    q, k, v, out, lse, softmax_scale, *, lut=None, q_tile=0, kv_tile=64, pooled=None
+):
     """Launch dense or block-sparse noncausal gfx1201 MHA v4 on contiguous BF16 BSHD tensors."""
     batch, m, hq, d = q.shape
     n, hk = k.shape[1:3]
@@ -61,12 +63,14 @@ def _launch_bf16(q, k, v, out, lse, softmax_scale, *, lut=None, q_tile=0, kv_til
             indices,
             starts,
             counts,
+            *(pooled if pooled is not None else (None, None, None)),
             indices.numel() if indices is not None else 0,
             m,
             n,
             hq,
             hq // hk,
             softmax_scale,
+            SOL=pooled is not None,
             D=d,
             Q_TILE=q_tile,
             KV_TILE=kv_tile if lut is not None else config["BLOCK_N"],
