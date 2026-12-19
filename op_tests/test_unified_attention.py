@@ -612,21 +612,26 @@ def check_decode_routing(dtype):
                 assert not called(spies), label
 
 
+@contextmanager
+def _flydsl_ua_module():
+    """Exercise the gfx950 router without requiring FlyDSL or its kernels."""
+    fly_ua = ModuleType("aiter.ops.flydsl.unified_attention")
+    fly_ua.unified_attention_flydsl = mock.Mock()
+    kernels = ModuleType("aiter.ops.flydsl.unified_attention_kernels")
+    kernels.packed_bn64_workgroups = mock.Mock()
+    with (
+        mock.patch.object(ua, "_device_info", return_value=("gfx950", 256)),
+        mock.patch.dict(
+            sys.modules, {fly_ua.__name__: fly_ua, kernels.__name__: kernels}
+        ),
+    ):
+        yield fly_ua
+
+
 def check_triton_only_arg_routing(dtype):
     """Host-side routing of the Triton-only arguments; no kernel launches. The
     FlyDSL entry and Triton are mocked at their source modules because the wrapper
     imports both inside the function."""
-    try:
-        from aiter.ops.flydsl import unified_attention as fly_ua
-    except ModuleNotFoundError as error:
-        if error.name != "flydsl":
-            raise
-        fly_ua = ModuleType("aiter.ops.flydsl.unified_attention")
-        fly_ua.unified_attention_flydsl = mock.Mock()
-        flydsl_package = ModuleType("aiter.ops.flydsl")
-        flydsl_package.unified_attention = fly_ua
-        sys.modules["aiter.ops.flydsl"] = flydsl_package
-        sys.modules["aiter.ops.flydsl.unified_attention"] = fly_ua
     from aiter.ops.triton.attention import unified_attention as triton_ua
 
     sentinel = object()
@@ -640,76 +645,128 @@ def check_triton_only_arg_routing(dtype):
         "bidirectional_query_block": True,
     }
 
-    def run(backend, **extra):
-        with (
-            mock.patch.object(fly_ua, "unified_attention_flydsl") as fly,
-            mock.patch.object(
-                triton_ua, "unified_attention", return_value=sentinel
-            ) as triton,
-        ):
-            try:
-                result = ua.unified_attention(**case, backend=backend, **extra)
-            except RuntimeError as error:
-                result = error
-        return fly, triton, result
+    with _flydsl_ua_module() as fly_ua:
 
-    for name, value in unsupported.items():
-        fly, triton, result = run(None, **{name: value})
-        assert not fly.called, f"{name}: auto routing called FlyDSL"
-        assert result is sentinel and triton.call_count == 1, f"{name}: no Triton call"
-        assert triton.call_args.kwargs[name] is value, f"{name}: not forwarded"
+        def run(backend, **extra):
+            with (
+                mock.patch.object(fly_ua, "unified_attention_flydsl") as fly,
+                mock.patch.object(
+                    triton_ua, "unified_attention", return_value=sentinel
+                ) as triton,
+            ):
+                try:
+                    result = ua.unified_attention(**case, backend=backend, **extra)
+                except RuntimeError as error:
+                    result = error
+            return fly, triton, result
 
-        fly, triton, result = run("flydsl", **{name: value})
-        assert isinstance(result, RuntimeError) and name in str(result), (name, result)
-        assert not fly.called and not triton.called, f"{name}: flydsl did not raise"
+        for name, value in unsupported.items():
+            fly, triton, result = run(None, **{name: value})
+            assert not fly.called, f"{name}: auto routing called FlyDSL"
+            assert (
+                result is sentinel and triton.call_count == 1
+            ), f"{name}: no Triton call"
+            assert triton.call_args.kwargs[name] is value, f"{name}: not forwarded"
 
-    # 14 query rows leave the device idle, so auto routing would send them to
-    # Triton for occupancy; lift that rule to test only the flag.
-    with mock.patch.object(ua, "_flydsl_fills_device", return_value=True):
-        fly, triton, result = run(None, bidirectional_query_block=False)
-    assert fly.called and not triton.called
-    assert result is fly.return_value
+            fly, triton, result = run("flydsl", **{name: value})
+            assert isinstance(result, RuntimeError) and name in str(result), (
+                name,
+                result,
+            )
+            assert not fly.called and not triton.called, f"{name}: flydsl did not raise"
 
-    # equal_seqlen_q / attn_work reach Triton and do not change the FlyDSL decision.
-    fly, triton, result = run(
-        "triton", equal_seqlen_q=True, attn_work=123, output_rows=rows
-    )
-    assert result is sentinel and not fly.called
-    assert triton.call_args.kwargs["equal_seqlen_q"] is True
-    assert triton.call_args.kwargs["attn_work"] == 123
-    fly, triton, result = run("triton", equal_seqlen_q=True, attn_work=123)
-    assert triton.call_args.kwargs["equal_seqlen_q"] is True
-    assert triton.call_args.kwargs["attn_work"] == 123
-    fly, triton, result = run("triton")
-    assert triton.call_args.kwargs["equal_seqlen_q"] is False
-    assert triton.call_args.kwargs["attn_work"] is None
+        with mock.patch.object(ua, "_flydsl_fills_device", return_value=True):
+            fly, triton, result = run(None, bidirectional_query_block=False)
+        assert fly.called and not triton.called
+        assert result is fly.return_value
+
+        # equal_seqlen_q / attn_work reach Triton and do not change the FlyDSL decision.
+        fly, triton, result = run(
+            "triton", equal_seqlen_q=True, attn_work=123, output_rows=rows
+        )
+        assert result is sentinel and not fly.called
+        assert triton.call_args.kwargs["equal_seqlen_q"] is True
+        assert triton.call_args.kwargs["attn_work"] == 123
+        fly, triton, result = run("triton", equal_seqlen_q=True, attn_work=123)
+        assert triton.call_args.kwargs["equal_seqlen_q"] is True
+        assert triton.call_args.kwargs["attn_work"] == 123
+        fly, triton, result = run("triton")
+        assert triton.call_args.kwargs["equal_seqlen_q"] is False
+        assert triton.call_args.kwargs["attn_work"] is None
 
 
 def test_bidirectional_query_block_flydsl_routing():
     check_triton_only_arg_routing(torch.bfloat16)
 
 
-def check_noncausal_decline(dtype):
-    """A non-causal call FlyDSL declines must raise before Triton, including under
-    `python -O`, where Triton's old `assert causal` vanished and the call ran
-    causally. Host-only: FlyDSL and Triton are mocked, no kernel launches."""
-    from aiter.ops.flydsl import unified_attention as fly_ua
+def check_noncausal_fallback(dtype):
+    """A declined non-causal call falls back to Triton, and unsupported options
+    still raise ValueError under `python -O`. Attention backends are mocked; no
+    attention kernels launch."""
     from aiter.ops.triton.attention import unified_attention as triton_ua
 
+    def require(condition, message):
+        if not condition:
+            raise AssertionError(message)
+
+    sentinel = object()
     case, _ = decode_case(
         [5, 9], [64, 80], dtype, False, "linear", with_reference=False
     )
-    with (
-        mock.patch.object(fly_ua, "unified_attention_flydsl", return_value=None),
-        mock.patch.object(triton_ua, "unified_attention") as triton,
-    ):
-        try:
-            ua.unified_attention(**case, backend=None)
-        except ValueError as error:
-            assert "non-causal" in str(error), error
-        else:
-            raise AssertionError("declined non-causal call did not raise")
-        assert not triton.called, "declined non-causal call reached Triton"
+    with _flydsl_ua_module() as fly_ua:
+        with (
+            mock.patch.object(
+                fly_ua, "unified_attention_flydsl", return_value=None
+            ) as fly,
+            mock.patch.object(
+                triton_ua, "unified_attention", return_value=sentinel
+            ) as triton,
+        ):
+            result = ua.unified_attention(**case, backend=None)
+            require(
+                result is sentinel and fly.call_count == 1 and triton.call_count == 1,
+                "declined non-causal call did not fall back to Triton",
+            )
+            require(
+                triton.call_args.args[9] is False,
+                "declined non-causal call did not forward causal=False",
+            )
+
+            fly.reset_mock()
+            triton.reset_mock()
+            result = ua.unified_attention(**case, backend="triton")
+            require(
+                result is sentinel and not fly.called and triton.call_count == 1,
+                "explicit triton non-causal call did not bypass FlyDSL",
+            )
+            require(
+                triton.call_args.args[9] is False
+                and triton.call_args.kwargs["backend"] == "triton",
+                "explicit triton non-causal call lost causal=False or backend",
+            )
+
+            fly.reset_mock()
+            triton.reset_mock()
+            try:
+                ua.unified_attention(**case, backend="flydsl")
+            except RuntimeError as error:
+                require("does not support this configuration" in str(error), str(error))
+            else:
+                raise AssertionError("explicit flydsl decline did not raise")
+            require(
+                fly.call_count == 1 and not triton.called,
+                "explicit flydsl decline unexpectedly called Triton",
+            )
+
+        # Unsupported non-causal options must still raise ValueError under python -O.
+        bad_window = dict(case, window_size=(255, 0))
+        with mock.patch.object(fly_ua, "unified_attention_flydsl", return_value=None):
+            try:
+                ua.unified_attention(**bad_window, backend=None)
+            except ValueError as error:
+                require("sliding window" in str(error), str(error))
+            else:
+                raise AssertionError("non-causal sliding window did not raise")
 
     if sys.flags.optimize:
         return
@@ -720,7 +777,7 @@ def check_noncausal_decline(dtype):
         f"import sys; sys.path.insert(0, {here!r}); import torch\n"
         "import test_unified_attention as t\n"
         "assert sys.flags.optimize\n"
-        f"t.check_noncausal_decline(getattr(torch, {name!r}))\n"
+        f"t.check_noncausal_fallback(getattr(torch, {name!r}))\n"
     )
     result = subprocess.run(
         [sys.executable, "-O", "-c", code],
@@ -729,6 +786,10 @@ def check_noncausal_decline(dtype):
         check=False,
     )
     assert result.returncode == 0, result.stderr[-2000:]
+
+
+def test_noncausal_fallback_routing():
+    check_noncausal_fallback(torch.bfloat16)
 
 
 def check_batch_limits(dtype):
@@ -788,7 +849,7 @@ def check_batch_limits(dtype):
         FP8_REL_ERR[dtype] * want.abs().max().item(),
         "causal B=512 falls back to Triton",
     )
-    # Non-causal has no fallback, so B=2048 raises rather than declines.
+    # FlyDSL raises on non-causal B=2048 directly instead of declining.
     case, _ = decode(2048, False, with_reference=False)
     for backend in (None, "flydsl"):
         try:
@@ -1382,7 +1443,7 @@ def main():
         )
     for dtype in args.dtype:
         check_triton_only_arg_routing(dtype)
-        check_noncausal_decline(dtype)
+        check_noncausal_fallback(dtype)
         check_batch_limits(dtype)
         check_strided_kv_gate(dtype)
         check_subpage_gate(dtype)
