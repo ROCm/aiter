@@ -1997,9 +1997,11 @@ def flash_kda_fwd(
     if max_segs > 1:
         # Pass A: b_seg (affine part) and A_seg (linear part), both fully
         # parallel across segments. Neither writes outputs.
-        # The Gluon scan takes bf16 b and fp8 A.
+        # The Gluon scan takes bf16 b. A stays bf16: in fp8 its rounding
+        # amplifies the incoming state, which then grows call after call of a
+        # long chunked prefill (x1.5 per 16K call at weak writes and decay).
         b_ty = torch.bfloat16 if gluon_pipeline else torch.float32
-        A_ty = torch.float8_e4m3fn if gluon_pipeline else torch.bfloat16
+        A_ty = torch.bfloat16
         b_seg = scratch("b_seg", (num_segs, H, K, V), b_ty)
         A_seg = scratch("A_seg", (num_segs, H, K, K), A_ty)
         if use_gluon_k2a and _IS_GFX1250_FAMILY:

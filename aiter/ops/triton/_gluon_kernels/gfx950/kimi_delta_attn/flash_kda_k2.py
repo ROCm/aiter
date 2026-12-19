@@ -100,13 +100,24 @@ def _prow(x):
 
 
 @gluon.jit
+def _fp16_exp(x):
+    """Per column, the power of two to divide ``x`` by so that it fits fp16 (max
+    |x| <= 2^15). 0 for columns already in range, which then stay bit-exact."""
+    return gl.maximum(gl.ceil(gl.log2(gl.max(gl.abs(x), axis=0))) - 15.0, 0.0)
+
+
+@gluon.jit
 def _solve_u(h, kd_a, inv_a, v, MMA: gl.constexpr, HAS_V: gl.constexpr):
     z = gl.zeros(v.shape, gl.float32, MMA)
     h_op = gl.convert_layout(_prow(h.to(gl.bfloat16)), gl.DotOperandLayout(1, MMA, 8))
     tmp = gl.amd.cdna4.mfma(kd_a, h_op, z)
     u = v - tmp if HAS_V else -tmp
+    # beta is folded into inv, so u is not scaled by it: with a large state it
+    # leaves fp16 range (inf, then NaN output) unless scaled down first.
+    e = _fp16_exp(u)
+    u = u * gl.exp2(-e)[None, :]
     u_op = gl.convert_layout(_prow(u.to(inv_a.dtype)), gl.DotOperandLayout(1, MMA, 8))
-    return gl.amd.cdna4.mfma(inv_a, u_op, z), h_op
+    return gl.amd.cdna4.mfma(inv_a, u_op, z) * gl.exp2(e)[None, :], h_op
 
 
 @gluon.jit
@@ -127,10 +138,14 @@ def _output(h_op, big_u, qd_a, mqk_a, MMA: gl.constexpr):
     o = gl.amd.cdna4.mfma(
         qd_t, gl.convert_layout(h_op, gl.DotOperandLayout(1, MT, 8)), z
     )
+    e = _fp16_exp(big_u)
+    big_u = big_u * gl.exp2(-e)[None, :]
+    e = gl.convert_layout(e, gl.SliceLayout(0, MT))[None, :]
     u_t = gl.convert_layout(_prow(big_u.to(mqk_a.dtype)), gl.DotOperandLayout(1, MT, 8))
-    return gl.amd.cdna4.mfma(
-        gl.convert_layout(mqk_a, gl.DotOperandLayout(0, MT, 8)), u_t, o
+    o = gl.amd.cdna4.mfma(
+        gl.convert_layout(mqk_a, gl.DotOperandLayout(0, MT, 8)), u_t, o * gl.exp2(-e)
     )
+    return o * gl.exp2(e)
 
 
 @gluon.jit
@@ -878,7 +893,7 @@ def k2_ab_fused_gluon(
     s_base = (i_seg * H + i_h) * (K * V)
     gl.amd.cdna4.async_copy.wait_group(0)
     gl.barrier()
-    # Store A_seg and b_seg in the scan's load order, 16 B per thread.
+    # Store A_seg and b_seg in the scan's load order, 16 and 8 elements per thread.
     NH: gl.constexpr = BW // 64
     LA: gl.constexpr = gl.BlockedLayout(
         [1, 1, 1, 16], [1, 1, 64, 1], [NUM_WARPS, 1, 1, 1], [3, 2, 1, 0]
