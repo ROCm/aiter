@@ -36,6 +36,7 @@ from aiter.ops.triton.utils._triton import arch_info
 from aiter.test_common import (
     add_multigpu_args,
     ensure_spawn_method,
+    ranks_differ,
     resolve_multigpu_args,
 )
 
@@ -120,17 +121,6 @@ def _worker(rank, world, init_method, rows_list, offset):
                 - y.to(torch.bfloat16).view(torch.int16).int()
             ).abs()
             return n + int((d > 1).sum())
-
-        def ranks_differ(out, res_out):
-            mine = torch.cat(
-                [
-                    out.view(torch.uint8).flatten().int(),
-                    res_out.view(torch.uint8).flatten().int(),
-                ]
-            ).cpu()
-            parts = [torch.empty_like(mine) for _ in range(world)]
-            dist.all_gather(parts, mine)  # gloo: CPU tensors
-            return not all(torch.equal(parts[0], p) for p in parts)
 
         def check(tag, rows, o, v, mag, quant):
             if bad(*o, v, mag, quant):
