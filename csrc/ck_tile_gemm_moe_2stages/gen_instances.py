@@ -714,6 +714,34 @@ if __name__ == "__main__":
                     )
                 )
 
+    # Split-k gemm1 with an FP32 output: the workspace that stage 1 sums its
+    # k_batch > 1 partials in (aiter/moev2/segments/ck_tile.py). Only the
+    # kernels its heuristic dispatch names; the name lookup keeps the
+    # BF16-output kernels only.
+    for act_type in ["silu", "swiglu"]:
+        codegen = cktile_moe_2stage_gemm_codegen(
+            args.working_path,
+            "bf16",
+            acc_type,
+            "float",
+            quant_type,
+            act_type,
+            2,
+            True,
+            False,
+        )
+        tag, gemm1_kernel_list = get_gemm1_kernels_list(
+            "bf16", b_type, quant_type, act_type, False, False, True
+        )
+        tag = f"{tag}_Cfloat"
+        named = re.findall(r"\{\(1, (\d+)\)\}", get_heuristic_dispatch_template(tag))
+        dispatch_file, manifest_file = codegen.gen_instances(
+            tag,
+            {(1, key): gemm1_kernel_list[key] for key in sorted(set(map(int, named)))},
+        )
+        gen_dispatch_files.append(dispatch_file)
+        gen_manifest_files.append(manifest_file)
+
     generate_common_header(args.working_path, gen_dispatch_files, gen_manifest_files)
 
     # Generate name-based dispatch header
