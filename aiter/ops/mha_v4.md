@@ -81,12 +81,18 @@ established producer API for compatibility, but new implementation-facing code s
 producers from `mha_v4_quant`.
 
 Q, K, and V remain separate custom ops so distributed runtimes can overlap preprocessing with
-communication. Nonstandard layouts cross custom-op boundaries as contiguous raw buffers and are
-rebuilt only at the launch boundary.
+communication. `mha_v4` itself has no communication between its producers to overlap. So for
+MXFP8 at head dimension 128 on gfx950, when Q, K and V have one shape and
+`mxfp8_quant_chain_applies` admits them, it calls one op for all three, `quantize_mxfp8_qkv`. For
+finite inputs whose largest |v| is above about 5.4e-33, that op writes the bytes the separate
+producers and the K mean would. The separate producers stay for callers that overlap. Nonstandard
+layouts cross custom-op boundaries as contiguous raw buffers and are rebuilt only at the launch
+boundary.
 
 ### Producer Backends
 
-Backend choice is private to `mha_v4_quant`; recipe selection does not branch on it.
+Backend choice is private to `mha_v4_quant`; recipe selection does not branch on it. `mha_v4` asks
+`mxfp8_quant_chain_applies` whether the fused MXFP8 op takes its operands.
 
 | Producer | Backend |
 |---|---|
@@ -96,6 +102,7 @@ Backend choice is private to `mha_v4_quant`; recipe selection does not branch on
 | MXFP8/MXFP6/MXFP4 Q and K | HIP `module_mha_v4_quant` |
 | FP6-P MXFP6 V | HIP `module_mha_v4_quant` |
 | FP6-P MXFP4 V | HIP `module_mha_v4_quant` |
+| MXFP8 hd128 Q, K, V of one shape, and K mean, in one op (gfx950) | HIP `module_mha_v4_quant` |
 
 No manifest row consumes canonical MX V: every MXFP6-V and MXFP4-V row selects the FP6-P pack.
 `quantize_v_mxfp6` is retained only as the reference the FP6-P layout test permutes against.
@@ -311,7 +318,8 @@ call. The order changes only scheduling, and the output is bitwise identical eit
 
 ## Compile And ABI Rules
 
-1. Keep Q, K, V preprocessing and ASM launch behind separate custom ops.
+1. Keep Q, K, V preprocessing and ASM launch behind separate custom ops. The one producer of all
+   three, `quantize_mxfp8_qkv`, serves `mha_v4`, which has no communication between its producers.
 2. Pass exotic layouts across custom-op boundaries as contiguous raw buffers.
 3. Fake implementations must expose exact output shapes and dtypes.
 4. Version custom-op names when output shape, packed layout, or ABI changes.
