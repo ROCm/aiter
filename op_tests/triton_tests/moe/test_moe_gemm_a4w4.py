@@ -61,14 +61,10 @@ def alloc_rand(shape, device, dtype):
     return torch.randn(shape, device=device, dtype=dtype)
 
 
-def alloc_rand_like(x):
-    return alloc_rand(x.shape, x.device, x.dtype)
-
-
 def init_routing_data(
     m, n_expts_tot, n_expts_act, do_gather, do_scatter, device="cuda"
 ):
-    logits = torch.randn((m, n_expts_tot), dtype=torch.float16, device=device)
+    logits = torch.randn((m, n_expts_tot), dtype=torch.float32, device=device)
     routing_data, gather_idx, scatter_idx = routing(logits, n_expts_act)
     routing_data.gate_scal = None
     gather_idx = gather_idx if do_gather else None
