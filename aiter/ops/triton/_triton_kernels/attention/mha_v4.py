@@ -9,13 +9,30 @@ from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 @triton.jit
 def _attention_step(
-    q, K, V, offsets, n, scale, acc, maximum, denom, N, MASK: tl.constexpr, bias=None
+    q,
+    K,
+    V,
+    offsets,
+    n,
+    scale,
+    acc,
+    maximum,
+    denom,
+    N,
+    MASK: tl.constexpr,
+    bias=None,
+    variance=None,
+    variance_scale=None,
 ):
     if MASK:
         k = tl.load(K + offsets, mask=n[:, None] < N, other=0.0)
     else:
         k = tl.load(K + offsets)
     scores = tl.dot(q, tl.trans(k)) * scale
+    if variance is not None:
+        var = tl.load(variance + offsets, mask=n[:, None] < N, other=0.0)
+        q2 = (q.to(tl.float32) * q.to(tl.float32)).to(tl.bfloat16)
+        scores += tl.dot(q2, tl.trans(var)) * variance_scale
     if bias is not None:
         scores += bias[None, :]
     if MASK:
@@ -41,6 +58,7 @@ _repr = make_kernel_repr(
         "Q_TILE",
         "KV_TILE",
         "SOL",
+        "JENSEN",
         "SORTED",
         "WIDE",
         "WRITE_LSE",
@@ -67,6 +85,7 @@ def _mha_v4_bf16_fwd(
     MeanK,
     MeanV,
     Bitmap,
+    Variance,
     capacity,
     M,
     N,
@@ -79,6 +98,7 @@ def _mha_v4_bf16_fwd(
     Q_TILE: tl.constexpr,
     KV_TILE: tl.constexpr,
     SOL: tl.constexpr,
+    JENSEN: tl.constexpr,
     SORTED: tl.constexpr,
     WIDE: tl.constexpr,
     WRITE_LSE: tl.constexpr,
@@ -166,6 +186,8 @@ def _mha_v4_bf16_fwd(
                     cols,
                     True,
                     bias,
+                    Variance if JENSEN else None,
+                    0.5 * softmax_scale * scale,
                 )
         # All-zero keep-or-drop rows produce zero output and -inf LSE.
         denom = tl.where(denom == 0, 1.0, denom)

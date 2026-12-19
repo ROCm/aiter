@@ -17,9 +17,9 @@ as an MFMA. Please cite the paper when building on these kernels or their softma
 - Each sparse and Sol-Attn row declares the KV tiles per sequence it can traverse (`lut_max`);
   the launcher refuses longer sequences instead of overrunning a staged LUT.
 - Grouped-query ratios `1, 2, 4, 8, 16` (THD takes any `Hq % Hkv == 0`).
-- Per-batch key lengths via `seqlens_k`, on every dense GFX950 row and the dense `BF16 Q/K` rows
-  of GFX942 and GFX1201 (all BF16 on GFX1201). Entries clamp to the padded key extent, and a null pointer lets one object serve calls
-  with and without them. Every other GFX942 recipe and the sorted-sparse path reject it.
+- Dense attention accepts per-batch key lengths via `seqlens_k` on all GFX950 rows,
+  the BF16 Q/K rows on GFX942 and the all-BF16 row on GFX1201. Lengths clamp to the
+  padded key extent. Sparse attention does not accept per-batch key lengths.
 - Log-sum-exp via `return_lse` wherever the selected manifest row declares `lse`. On GFX950 and
   GFX942 that is every row.
   The value is the log-sum-exp of the *quantized* scores, so its error tracks the row max at each
@@ -38,9 +38,9 @@ as an MFMA. Please cite the paper when building on these kernels or their softma
 Pass contiguous BF16 Q, K and V in BSHD order, with head dimension 128.
 The Triton kernel supports noncausal attention, GQA, different query and
 key lengths, a BF16 output buffer and optional FP32 LSE. It uses one KV split.
-For dense attention, pass `seqlens_k` as a contiguous GPU int32 tensor with
+For dense attention, you can pass `seqlens_k` as a contiguous GPU int32 tensor with
 one length per batch item. Each length is clamped to the padded K/V extent.
-An empty prefix gives zero output and negative infinity for LSE. It does not quantize the inputs.
+An empty prefix gives zero output and negative infinity for LSE.
 
 ```python
 import torch
@@ -77,11 +77,14 @@ out, lse = mha_v4_sol(
 
 For a fixed selection, supply `block_attn_mask` to `sol_prepare` and pass
 its LUT, means and bitmap together to `mha_v4_packed`. Use the same tile
-sizes for both calls. GFX1201 supports the basic BF16 correction with
-one KV range and no variance or tilt terms.
+sizes for both calls. GFX1201 supports one KV range and no tilt terms.
+For the optional Jensen correction, set `k_variance=True` in `sol_prepare`.
+Pass the returned `mean_k_var` to `mha_v4_packed`. This adds half the
+scaled score variance to each pooled logit. Exact blocks do not change.
+The kernel rounds squared queries to BF16 for this extra dot product.
 
 GFX1201 uses raster dispatch by default. Set `sorted_dispatch=True` for
-Sol-Attn to start rows with at least 90% of KV blocks selected first.
+Sol-Attn. Rows that select at least 90% of the KV blocks start first.
 The other rows stay grouped by head, longest first. For sparse and
 Sol-Attn calls, `AITER_MHA_V4_WORK_ORDER` can select `lpt`, `head`,
 `head-promoted` or `raster`. An explicit `sorted_dispatch=False` keeps

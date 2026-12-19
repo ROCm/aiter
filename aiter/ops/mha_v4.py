@@ -1611,19 +1611,20 @@ def _mha_v4_fwd_sol_launch(
                 for x in (
                     mean_k_scale,
                     mean_v_scale,
-                    mean_k_var,
                     mean_k_var_scale,
                     tilt_shift,
                 )
             )
         ):
             raise NotImplementedError(
-                "gfx1201 supports only the basic BF16 Sol-Attn correction"
+                "gfx1201 BF16 Sol-Attn does not support scales, KV ranges or tilt"
             )
         _validate_gfx1201_lut(
             q, k, kv_block_indices, lut_start, lut_count, q_tile, kv_tile
         )
-        _validate_gfx1201_pool(q, k, mean_k, mean_v, block_bitmap, q_tile, kv_tile)
+        _validate_gfx1201_pool(
+            q, k, mean_k, mean_v, block_bitmap, q_tile, kv_tile, mean_k_var
+        )
         _launch_bf16(
             q,
             k,
@@ -1635,6 +1636,7 @@ def _mha_v4_fwd_sol_launch(
             q_tile=q_tile,
             kv_tile=kv_tile,
             pooled=(mean_k, mean_v, block_bitmap),
+            mean_k_var=mean_k_var,
             order=_gfx1201_work_order(q, k, lut_count, kv_tile, sorted_dispatch),
         )
         return
@@ -1818,13 +1820,14 @@ def _validate_gfx1201_lut(q, k, indices, starts, counts, q_tile, kv_tile):
                 raise ValueError("MHA v4 LUT columns must be strictly increasing")
 
 
-def _validate_gfx1201_pool(q, k, mean_k, mean_v, bitmap, q_tile, kv_tile):
+def _validate_gfx1201_pool(q, k, mean_k, mean_v, bitmap, q_tile, kv_tile, mean_k_var):
     batch, m, heads, _ = q.shape
     cols = (k.shape[1] + kv_tile - 1) // kv_tile
     rows = batch * heads * ((m + q_tile - 1) // q_tile)
     # sol_prepare pads the bitmap pitch to a whole group of KV columns.
     words = ((cols + kv_tile - 1) // kv_tile) * (kv_tile // 32)
-    for x in (mean_k, mean_v):
+    tensors = (mean_k, mean_v) if mean_k_var is None else (mean_k, mean_v, mean_k_var)
+    for x in tensors:
         if (
             x.device != q.device
             or x.dtype != torch.bfloat16
@@ -1832,7 +1835,7 @@ def _validate_gfx1201_pool(q, k, mean_k, mean_v, bitmap, q_tile, kv_tile):
             or x.shape != (batch, cols, k.shape[2], 128)
         ):
             raise ValueError(
-                "Expected contiguous BF16 Sol-Attn block means with one row per KV block"
+                "Expected contiguous BF16 Sol-Attn block means and optional variance with one row per KV block"
             )
     if (
         bitmap.device != q.device

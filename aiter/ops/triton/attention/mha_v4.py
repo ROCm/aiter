@@ -22,6 +22,7 @@ def _launch_bf16(
     kv_tile=64,
     order=None,
     pooled=None,
+    mean_k_var=None,
 ):
     """Launch dense or block-sparse noncausal gfx1201 MHA v4 on contiguous BF16 BSHD tensors."""
     batch, m, hq, d = q.shape
@@ -81,6 +82,7 @@ def _launch_bf16(
             starts,
             counts,
             *(pooled if pooled is not None else (None, None, None)),
+            mean_k_var,
             indices.numel() if indices is not None else 0,
             m,
             n,
@@ -88,6 +90,7 @@ def _launch_bf16(
             hq // hk,
             softmax_scale,
             SORTED=order is not None,
+            JENSEN=mean_k_var is not None,
             SOL=pooled is not None,
             D=d,
             Q_TILE=q_tile,

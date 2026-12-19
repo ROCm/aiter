@@ -4211,6 +4211,67 @@ def test_mha_v4_gfx1201_sol(tile, n):
 
 
 @skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 Sol-Attn")
+@parametrize("tile", [(64, 64), (256, 64), (256, 128)])
+def test_mha_v4_gfx1201_jensen(tile):
+    torch.manual_seed(567)
+    tm, tn = tile
+    q, k, v = [
+        torch.randn(2, length, 2, 128, device="cuda", dtype=torch.bfloat16)
+        for length in (tm + 17, 5 * tn, 5 * tn)
+    ]
+    mask = torch.rand(2, 2, 2, 5, device=q.device, dtype=torch.float32) > 0.5
+    mask[0, 0, 0] = False
+    mask[1, 0, 1] = True
+    plan = sol_prepare(
+        q,
+        k,
+        v,
+        beta=None,
+        BLOCK_M=tm,
+        BLOCK_N=tn,
+        num_heads=2,
+        block_attn_mask=mask,
+        k_variance=True,
+    )
+    scale = 0.125
+
+    def launch(variance, ordered):
+        return mha_v4_packed(
+            q,
+            k,
+            v,
+            q,
+            k,
+            v,
+            *(AttentionFormat.BF16,) * 3,
+            *(AttentionScaleMode.NONE,) * 3,
+            softmax_scale=scale,
+            block_tile=tile,
+            return_lse=True,
+            kv_block_indices=plan["kv_block_indices"],
+            lut_start=plan["lut_start"],
+            lut_count=plan["lut_count"],
+            mean_k=plan["mean_k"],
+            mean_v=plan["mean_v"],
+            block_bitmap=plan["block_bitmap"],
+            mean_k_var=variance,
+            sorted_dispatch=ordered,
+        )
+
+    var = plan["mean_k_var"]
+    out, lse = launch(var, False)
+    ordered = torch.compile(launch, fullgraph=True, backend="eager")(var, True)
+    torch.testing.assert_close(ordered, (out, lse), atol=0, rtol=0)
+    ref, ref_lse = _sol_attn_jensen_ref(
+        q, k, v, mask, plan["mean_k"], plan["mean_v"], tile, scale, (q, var)
+    )
+    torch.testing.assert_close(out.float(), ref, atol=0.01, rtol=0.01)
+    torch.testing.assert_close(lse, ref_lse, atol=0.002, rtol=0)
+    with expect_raises(ValueError, match="variance"):
+        launch(var.float(), False)
+
+
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 Sol-Attn")
 def test_mha_v4_gfx1201_sol_compile():
     q, k, v = torch.randn(3, 1, 256, 2, 128, device="cuda", dtype=torch.bfloat16)
 
