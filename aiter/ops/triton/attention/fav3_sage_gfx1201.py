@@ -49,13 +49,13 @@ def _supported(q, k, v, layout, causal, block_m, block_n):
         return False
 
     from aiter.jit.utils.chip_info import get_lds_capacity_bytes
-    from aiter.ops.flydsl.fmha_kernels import _GFX1201_BUFFER_MAX_BYTES
+    from aiter.ops.flydsl.fmha_utils import GFX1201_BUFFER_MAX_BYTES
     from aiter.ops.flydsl.sage_attn_gfx1201 import get_sage_attn_lds_bytes
 
     # BF16 output and padded FP8 V bound the other descriptor sizes.
     padded = (k.shape[seq] + block_n - 1) // block_n * block_n
     v_bytes = k.shape[0] * k.shape[heads] * dim * padded
-    if max(2 * q.numel(), v_bytes) >= _GFX1201_BUFFER_MAX_BYTES:
+    if max(2 * q.numel(), v_bytes) >= GFX1201_BUFFER_MAX_BYTES:
         return False
     return get_sage_attn_lds_bytes(dim, block_n) <= get_lds_capacity_bytes("gfx1201")
 

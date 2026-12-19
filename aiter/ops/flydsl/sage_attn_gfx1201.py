@@ -6,7 +6,7 @@
 ``flydsl_sage_attn_gfx1201`` runs on the tensors that
 ``aiter.ops.triton.quant.sage_attention_quant_wrappers.sage_quant`` returns for
 the Triton ``fav3_sage`` path, with the same block sizes: ``q_scale`` holds one
-value per ``block_m`` query rows and ``k_scale`` one per ``block_n`` key rows.
+value per query block and ``k_scale`` one per quantized key block.
 """
 
 from functools import lru_cache
@@ -14,7 +14,7 @@ from functools import lru_cache
 import torch
 
 from aiter.jit.utils.chip_info import get_gfx_runtime, get_lds_capacity_bytes
-from aiter.ops.flydsl.fmha_kernels import _GFX1201_BUFFER_MAX_BYTES, _storage_overlaps
+from aiter.ops.flydsl.fmha_utils import GFX1201_BUFFER_MAX_BYTES, storage_overlaps
 from aiter.ops.flydsl.kernels.fmha_gfx1201.sage_attn import (
     build_sage_attn_module,
     get_sage_attn_lds_bytes,
@@ -28,7 +28,7 @@ _OUT_DTYPES = {torch.bfloat16: "bf16", torch.float16: "f16"}
 def _check_buffer_size(name: str, nbytes: int) -> None:
     # The descriptor covers the entire contiguous tensor. Even a 64-bit
     # address calculation ends in a 32-bit byte offset in the buffer op.
-    if nbytes >= _GFX1201_BUFFER_MAX_BYTES:
+    if nbytes >= GFX1201_BUFFER_MAX_BYTES:
         raise ValueError(f"{name} must span less than 2^32 bytes on gfx1201")
 
 
@@ -43,6 +43,7 @@ def _get_kernel(
     waves_per_eu: int,
     block_m: int,
     block_n: int,
+    k_scale_block: int,
     row_groups: int,
     v_transposed: bool,
     qkv_layout: str,
@@ -61,6 +62,7 @@ def _get_kernel(
         waves_per_eu=waves_per_eu,
         block_m=block_m,
         block_n=block_n,
+        k_scale_block=k_scale_block,
         row_groups=row_groups,
         v_transposed=v_transposed,
         qkv_layout=qkv_layout,
@@ -105,7 +107,7 @@ def flydsl_sage_attn_gfx1201(
     *,
     causal: bool = False,
     block_m: int = 256,
-    block_n: int = 64,
+    block_n: int | None = None,
     waves_per_eu: int = 2,
     row_groups: int = 2,
     v_transposed: bool = False,
@@ -125,15 +127,18 @@ def flydsl_sage_attn_gfx1201(
             smoothed, ``softmax_scale * log2(e)`` folded into Q). K may have
             fewer heads than Q (GQA / MQA).
         q_scale: fp32 ``[batch, heads, ceil(seq_q / block_m)]``.
-        k_scale: fp32 ``[batch, kv_heads, ceil(seq_k / block_n)]``.
+        k_scale: fp32 ``[batch, kv_heads, ceil(seq_k / BLKK)]``.
         v: fp8 e4m3 ``[batch, seq_k, kv_heads, head_dim]``, or with
             ``v_transposed`` ``[batch, kv_heads, head_dim, seq_pad]`` where
             ``seq_pad`` is ``seq_k`` rounded up to a multiple of ``block_n``
             and the padding is zero (``sage_v_transposed`` builds it).
         v_scale: fp32 ``[batch, kv_heads, head_dim]`` per-channel scale.
         causal: causal masking (self-attention only).
-        block_m, block_n: kernel tiles; they must equal the ``BLKQ`` /
-            ``BLKK`` the scales were produced with.
+        block_m: query tile size, matching the quantizer's ``BLKQ``.
+        block_n: explicit key tile size, matching ``BLKK``. By default the
+            256-row D=128 path uses 32-key tiles with either 32- or 64-key
+            scales. Two tiles share a 64-key scale. Other defaults use
+            64-key tiles and scales. Pass 64 explicitly to force that tile.
         row_groups: 16-row groups per wave (1 or 2).
         v_transposed: V is given as ``[batch, kv_heads, head_dim, seq_pad]`` with zero padding.
         layout: "bshd" (default) or "bhsd" for q, k and the output; with
@@ -159,6 +164,9 @@ def flydsl_sage_attn_gfx1201(
         raise ValueError("q and k dimensions must be nonempty")
     if q.shape[0] != k.shape[0]:
         raise ValueError("q and k must have the same batch size")
+    auto_n = block_n is None
+    if block_n is None:
+        block_n = 32 if block_m == 256 and q.shape[-1] == 128 else 64
     if block_m <= 0 or block_n <= 0:
         raise ValueError("block_m and block_n must be positive")
     if block_m & (block_m - 1) or block_n & (block_n - 1):
@@ -211,7 +219,16 @@ def flydsl_sage_attn_gfx1201(
     if block_m * 2 // row_groups > 1024:
         raise ValueError("block_m requires more than 1024 threads per workgroup")
     num_q_blocks = (seq_q + block_m - 1) // block_m
-    num_k_blocks = (seq_k + block_n - 1) // block_n
+    # A 32-key compute tile can consume either scale grouping without
+    # requantizing K. Explicit tile sizes still require matching scales.
+    k_scale_block = block_n
+    if (
+        auto_n
+        and block_n == 32
+        and k_scale.shape == (batch, heads_k, (seq_k + 63) // 64)
+    ):
+        k_scale_block = 64
+    num_k_blocks = (seq_k + k_scale_block - 1) // k_scale_block
     expected = {
         "q_scale": (q_scale, (batch, heads, num_q_blocks)),
         "k_scale": (k_scale, (batch, heads_k, num_k_blocks)),
@@ -238,9 +255,11 @@ def flydsl_sage_attn_gfx1201(
     if causal and cross_attn:
         raise ValueError("causal cross-attention is not supported")
     tail_mask = seq_k % block_n != 0
-    if get_sage_attn_lds_bytes(head_dim, block_n) > get_lds_capacity_bytes("gfx1201"):
+    lds_capacity = get_lds_capacity_bytes("gfx1201")
+    if get_sage_attn_lds_bytes(head_dim, block_n) > lds_capacity:
         raise ValueError(
-            f"block_n {block_n} with head_dim {head_dim} exceeds the 64 KiB LDS"
+            f"block_n {block_n} with head_dim {head_dim} exceeds "
+            f"the LDS capacity of {lds_capacity} bytes"
         )
     # Q/O share a layout. FP16 and BF16 take two bytes per element.
     # The FP32 LSE has one element per row, so O also bounds LSE.
@@ -253,7 +272,7 @@ def flydsl_sage_attn_gfx1201(
         or not out.is_contiguous()
     ):
         raise ValueError("out must be a contiguous tensor of q's shape and out_dtype")
-    elif any(_storage_overlaps(out, tensor) for _, tensor in inputs):
+    elif any(storage_overlaps(out, tensor) for _, tensor in inputs):
         raise ValueError("out must not overlap any input")
     if return_lse:
         lse_shape = (batch, heads, seq_q)
@@ -265,8 +284,8 @@ def flydsl_sage_attn_gfx1201(
             or not lse.is_contiguous()
         ):
             raise ValueError(f"lse must be a contiguous fp32 tensor of {lse_shape}")
-        elif _storage_overlaps(lse, out) or any(
-            _storage_overlaps(lse, tensor) for _, tensor in inputs
+        elif storage_overlaps(lse, out) or any(
+            storage_overlaps(lse, tensor) for _, tensor in inputs
         ):
             raise ValueError("lse must not overlap out or any input")
 
@@ -285,6 +304,7 @@ def flydsl_sage_attn_gfx1201(
             waves_per_eu,
             block_m,
             block_n,
+            k_scale_block,
             row_groups,
             v_transposed,
             layout,

@@ -6,7 +6,7 @@
 The inputs are what ``aiter.ops.triton.quant.sage_attention_quant_wrappers.sage_quant``
 produces (the scheme of the Triton ``fav3_sage`` kernel): Q and K as int8 with one
 fp32 scale per (batch, head, block) -- the Q block is BLOCK_M rows, the K block
-BLOCK_N rows -- with ``softmax_scale * log2(e)`` folded into Q and K smoothed
+K_SCALE_BLOCK rows -- with ``softmax_scale * log2(e)`` folded into Q and K smoothed
 upstream; V as fp8 (e4m3) with one fp32 scale per (batch, head, channel); O in
 bf16 / f16.
 
@@ -151,6 +151,7 @@ def build_sage_attn_module(
     unsafe_fp_math=True,
     fast_fp_math=True,
     daz=True,
+    k_scale_block=None,
 ):
     """Build the gfx1201 Sage attention kernel for one (heads, head_dim, tiles).
 
@@ -158,8 +159,8 @@ def build_sage_attn_module(
         num_heads, num_kv_heads: Q heads and K/V heads (GQA when they differ).
         causal: causal mask (self-attention only).
         dtype_str: output type, "bf16" or "f16".
-        block_m, block_n: query rows per workgroup and keys per LDS tile;
-            they are also the Q and K scale blocks.
+        block_m, block_n: query rows per workgroup and keys per LDS tile.
+        k_scale_block: keys per scale. Defaults to the LDS tile width.
         row_groups: 16-row groups per wave (1 or 2); 2 halves the LDS reads
             per WMMA at twice the accumulator registers.
         v_transposed: V arrives as ``[batch, kv_heads, head_dim, seq_pad]`` with zero padding to a multiple of block_n.
@@ -181,6 +182,8 @@ def build_sage_attn_module(
 
     BLOCK_M = block_m if block_m is not None else 256
     BLOCK_N = block_n if block_n is not None else 64
+    K_SCALE_BLOCK = BLOCK_N if k_scale_block is None else k_scale_block
+    assert K_SCALE_BLOCK in (BLOCK_N, 2 * BLOCK_N)
     assert ROW_GROUPS in (1, 2), f"row_groups must be 1 or 2, got {row_groups}"
     assert (
         BLOCK_N % K_SUB_N == 0
@@ -225,6 +228,8 @@ def build_sage_attn_module(
         f"{'_gqa' + str(GROUP) if GROUP > 1 else ''}"
         f"{'_lse' if RETURN_LSE else ''}"
     )
+    if K_SCALE_BLOCK != BLOCK_N:
+        _name_flags += f"_ks{K_SCALE_BLOCK}"
     KERNEL_NAME = (
         f"sage_attn_gfx1201_h{num_heads}_d{head_dim}"
         f"_m{BLOCK_M}n{BLOCK_N}r{ROW_GROUPS}{_name_flags}"
@@ -539,9 +544,9 @@ def build_sage_attn_module(
         c_zero_v8i32 = Vec.filled(8, 0, fx.Int32)
         scale_row_q = batch_idx * fx.Uint64(NUM_HEADS) + head_idx
         scale_row_kv = batch_idx * fx.Uint64(NUM_KV_HEADS) + kv_head_idx
-        num_kv_blocks = (seq_len_kv_v + BLOCK_N - 1) // BLOCK_N
+        num_k_scales = (seq_len_kv_v + K_SCALE_BLOCK - 1) // K_SCALE_BLOCK
         q_desc = fx.Float32(qs_buf[fx.Int32(scale_row_q * num_q_tiles + q_tile_idx)])
-        k_scale_base = scale_row_kv * num_kv_blocks
+        k_scale_base = scale_row_kv * num_k_scales
 
         # Per-lane fragment bases in 8-byte LDS units (buffer 0).
         lane_coord = (fx.Index(lane16), fx.Index(klane))
@@ -605,7 +610,8 @@ def build_sage_attn_module(
             k_pref = load_k_tile(safe_tile(kv_start + fx.Uint64(2 * BLOCK_N)))
             v_pref = load_v_tile(safe_tile(kv_start + fx.Uint64(2 * BLOCK_N)))
 
-            k_desc = fx.Float32(ks_buf[fx.Int32(k_scale_base + kv_block_idx)])
+            k_scale_idx = kv_start // fx.Uint64(K_SCALE_BLOCK)
+            k_desc = fx.Float32(ks_buf[fx.Int32(k_scale_base + k_scale_idx)])
             score_scale = _fmul_scalar(q_desc, k_desc)
             # A zero block scale makes every score zero; keep the masked -inf
             # scores finite-safe with the smallest normal scale.
