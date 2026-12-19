@@ -3262,6 +3262,122 @@ def test_unified_attn_output_gate_k4v8(
     assert torch.equal(out.reshape(ref.shape), ref)
 
 
+def _head_rms_gate_ref(x, gate, eps):
+    """head_rms(x) * sigmoid(gate) per head, with the lane-order sum of squares."""
+    xf = x.float()
+    gf = gate.reshape(x.shape).float()
+    sq = xf.pow(2).reshape(*xf.shape[:-1], 2, 16, 2)
+    p = ((sq[..., 0, :, 0] + sq[..., 0, :, 1]) + sq[..., 1, :, 0]) + sq[..., 1, :, 1]
+    s = p.reshape(*p.shape[:-1], 2, 8).sum(dim=-2)
+    s = s.reshape(*s.shape[:-1], 2, 4).sum(dim=-2)
+    s = s.reshape(*s.shape[:-1], 2, 2).sum(dim=-2)
+    ss = s.sum(dim=-1, keepdim=True)
+    inv = torch.rsqrt(ss * (1.0 / xf.shape[-1]) + eps)
+    return (xf * inv) * (1.0 / (1.0 + torch.exp(-gf)))
+
+
+@pytest.mark.skipif(
+    DEVICE_ARCH != "gfx950", reason="output_gate_norm_eps is a gfx950 path"
+)
+@pytest.mark.parametrize("backend", ["triton", "gluon"])
+@pytest.mark.parametrize("split", [False, True])
+@torch.inference_mode()
+def test_unified_attn_output_gate_norm_eps(monkeypatch, backend, split):
+    """Muse Spark head-norm output gate: out = head_rms(attention) * sigmoid(gate) per 64-dim head.
+    split=False: the separate epilogue kernel after the 2d kernel.
+    split=True: the epilogue inside reduce_segments of the split KV reduce."""
+    if backend == "gluon" and not _is_gluon_available():
+        pytest.skip(f"skip gluon backend, not available on {DEVICE_ARCH}")
+    module = sys.modules[unified_attention.__module__]
+    monkeypatch.setattr(
+        module, "use_2d_kernel", lambda params, backend="triton": not split
+    )
+    epilogue_norm = []
+    if split:
+        original_reduce = module._reduce_segments_triton
+
+        def _reduce_spy(*args, **kwargs):
+            epilogue_norm.append(kwargs.get("gate_norm_eps"))
+            return original_reduce(*args, **kwargs)
+
+        monkeypatch.setattr(module, "_reduce_segments_triton", _reduce_spy)
+    else:
+        original_epilogue = module._output_epilogue
+
+        def _epilogue_spy(*args):
+            epilogue_norm.append(args[4])
+            return original_epilogue(*args)
+
+        monkeypatch.setattr(module, "_output_epilogue", _epilogue_spy)
+
+    seq_lens = [(8, 512), (8, 1024)]
+    data = generate_data(
+        seq_lens,
+        num_blocks=32,
+        block_size=64,
+        head_size=64,
+        num_heads=(32, 4),
+        q_dtype=torch.bfloat16,
+        kv_dtype=torch.bfloat16,
+    )
+    (
+        query,
+        _,
+        _,
+        key_cache,
+        value_cache,
+        sinks,
+        output,
+        cu_query_lens,
+        kv_lens,
+        max_query_len,
+        max_kv_len,
+        scale,
+        window_size,
+        block_tables,
+    ) = data[:14]
+
+    def run(out, **kw):
+        return unified_attention(
+            q=query,
+            k=key_cache,
+            v=value_cache,
+            out=out,
+            cu_seqlens_q=cu_query_lens,
+            seqused_k=kv_lens,
+            max_seqlen_q=max_query_len,
+            max_seqlen_k=max_kv_len,
+            softmax_scale=scale,
+            causal=True,
+            window_size=window_size,
+            block_table=block_tables,
+            softcap=0,
+            q_descale=None,
+            k_descale=None,
+            v_descale=None,
+            sinks=sinks,
+            backend=backend,
+            **kw,
+        )
+
+    plain = run(torch.empty_like(output))
+    # The plain call also runs the reduce (with gate_norm_eps=0.0); keep only the fused call's value.
+    epilogue_norm.clear()
+    tokens, num_heads, head_size = plain.shape
+    width = num_heads * head_size
+    qkvg = 3 * torch.randn(
+        tokens, 2 * width + 1024, dtype=torch.bfloat16, device="cuda"
+    )
+    gate = qkvg[:, :width]
+    eps = 1e-6
+    ref = _head_rms_gate_ref(plain, gate, eps).to(torch.bfloat16)
+    out = torch.full_like(output, float("nan"))
+    fused = run(out, output_gate=gate, output_gate_norm_eps=eps)
+    assert fused.data_ptr() == out.data_ptr()
+    assert epilogue_norm == [eps]
+    torch.testing.assert_close(out.float(), ref.float(), atol=1.5e-2, rtol=1e-2)
+
+
 def _gfx12_split_rebalance_tiles_torch(
     seqused_k: torch.Tensor, num_kv_heads: int, tile_size: int
 ) -> torch.Tensor:

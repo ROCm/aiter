@@ -1661,7 +1661,7 @@ class AttentionProgram:
 
 
 @gluon.jit
-def attention_loop_single_buffer(pgm, kv_loader, q, M, L, acc):
+def attention_loop_single_buffer(pgm, kv_loader, q, M, L, acc, seq_len):
     # One shared buffer, and every warp reads the whole tile because operand B is
     # replicated across warps
     # barriers are needed for correctness but I expect compiler to insert them automatically.
@@ -1732,12 +1732,32 @@ def attention_loop_single_buffer(pgm, kv_loader, q, M, L, acc):
     v = kv_loader.load_v_from_shared(
         wait_count=0, target_dtype=q.dtype, buffer_id=0, skip_wait=True
     )
+    # Shuffled-KV V loads are unmasked, so the last tile can read rows past
+    # the sequence; E4M3 tail bytes can decode to NaN. Zero those rows.
+    if (
+        pgm.cfg.DOT_FP8
+        and pgm.cfg.SHUFFLED_KV_CACHE
+        and pgm.tile_end * pgm.cfg.TILE_SIZE > seq_len
+    ):
+        layout: gl.constexpr = gl.BlockedLayout(
+            size_per_thread=[1, 8],
+            threads_per_warp=[8, 8],
+            warps_per_cta=[pgm.cfg.NUM_WARPS, 1],
+            order=[1, 0],
+        )
+        logical_row = (pgm.tile_end - 1) * pgm.cfg.TILE_SIZE + gl.arange(
+            0, pgm.cfg.TILE_SIZE, layout=gl.SliceLayout(1, layout)
+        )
+        visible_v = gl.where(
+            logical_row[:, None] < seq_len, gl.convert_layout(v, layout), 0.0
+        )
+        v = gl.convert_layout(visible_v.to(v.dtype), v.type.layout)
     acc = pgm.compute_pv(p, v, acc)
     return M, L, acc
 
 
 @gluon.jit
-def attention_loop_standard(pgm, kv_loader, q, M, L, acc):
+def attention_loop_standard(pgm, kv_loader, q, M, L, acc, seq_len):
     """Double-buffered attention loop, safe/masked tile split.
 
     Per iter:
@@ -1869,6 +1889,26 @@ def attention_loop_standard(pgm, kv_loader, q, M, L, acc):
             skip_wait=True,
             RELAXED=True,
         )
+    # Shuffled-KV V loads are unmasked, so the last tile can read rows past
+    # the sequence; E4M3 tail bytes can decode to NaN. Zero those rows.
+    if (
+        pgm.cfg.DOT_FP8
+        and pgm.cfg.SHUFFLED_KV_CACHE
+        and pgm.tile_end * pgm.cfg.TILE_SIZE > seq_len
+    ):
+        layout: gl.constexpr = gl.BlockedLayout(
+            size_per_thread=[1, 8],
+            threads_per_warp=[8, 8],
+            warps_per_cta=[pgm.cfg.NUM_WARPS, 1],
+            order=[1, 0],
+        )
+        logical_row = (pgm.tile_end - 1) * pgm.cfg.TILE_SIZE + gl.arange(
+            0, pgm.cfg.TILE_SIZE, layout=gl.SliceLayout(1, layout)
+        )
+        visible_v = gl.where(
+            logical_row[:, None] < seq_len, gl.convert_layout(v, layout), 0.0
+        )
+        v = gl.convert_layout(visible_v.to(v.dtype), v.type.layout)
     acc = pgm.compute_pv(p, v, acc)
 
     return M, L, acc
@@ -2214,9 +2254,9 @@ def _unified_attention_gluon_kernel(
     )
     acc = gl.zeros([BLOCK_M, HEAD_SIZE], dtype=gl.float32, layout=cfg.pv_layout)
     if NUM_BUFFERS == 1:
-        M, L, acc = attention_loop_single_buffer(pgm, kv_loader, q, M, L, acc)
+        M, L, acc = attention_loop_single_buffer(pgm, kv_loader, q, M, L, acc, seq_len)
     else:
-        M, L, acc = attention_loop_standard(pgm, kv_loader, q, M, L, acc)
+        M, L, acc = attention_loop_standard(pgm, kv_loader, q, M, L, acc, seq_len)
 
     if NUM_SPLITS > 1:
         pgm.store_partial(

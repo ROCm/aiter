@@ -11,6 +11,7 @@ from aiter.ops.triton._triton_kernels.attention.dao_ai.utils import (
 )
 from aiter.ops.triton._triton_kernels.attention.unified_attention import (
     attention_output_gate_rows,
+    attention_output_head_norm_gate,
     kernel_unified_attention,
     reduce_segments,
     unified_attention_3d_split_rebalance_kernel,
@@ -829,6 +830,10 @@ def unified_attention(
     output_rows: torch.Tensor | None = None,
     deterministic: bool = False,
     bidirectional_query_block: bool = False,
+    # Muse Spark: the epilogue is head_rms(out) * sigmoid(output_gate) per head (RMSNorm eps = this value, 64-dim
+    # heads, no row selection) instead of out * sigmoid(output_gate).  Inside reduce_segments when the split reduce
+    # runs, else one attention_output_head_norm_gate launch.  gfx950 only.
+    output_gate_norm_eps: float | None = None,
 ):
     """Paged attention over a ragged batch.
 
@@ -901,6 +906,11 @@ def unified_attention(
     if sinks is not None:
         assert sinks.shape[0] == num_query_heads, "Sinks must be num_query_heads size"
 
+    # Checked before `epilogue` is derived: a norm option without a gate must raise, not be dropped.
+    if output_gate_norm_eps is not None:
+        _check_output_gate_norm_eps(
+            output_gate_norm_eps, output_gate, output_rows, out.shape[-1]
+        )
     epilogue = output_gate is not None or output_rows is not None
     final_out = out
     if epilogue:
@@ -1072,6 +1082,7 @@ def unified_attention(
         # the gate in the gfx1250 2d kernel's own epilogue (no row selection)
         fused_2d_gate = (
             output_gate is not None
+            and output_gate_norm_eps is None
             and use_gluon_2d
             and DEVICE_ARCH == "gfx1250"
             and _2d_gate_fusable(params, output_rows)
@@ -1088,7 +1099,9 @@ def unified_attention(
         else:
             _unified_attention_2d_triton(params)
         if epilogue and not fused_2d_gate:
-            _output_epilogue(out, final_out, output_gate, output_rows)
+            _output_epilogue(
+                out, final_out, output_gate, output_rows, output_gate_norm_eps
+            )
     else:
         use_gluon_3d = is_3d_gluon_available(params, backend)
         split_params = params
@@ -1184,7 +1197,13 @@ def unified_attention(
 
         if NUM_SEGMENTS == 1:
             if epilogue:
-                _output_epilogue(segm_output, final_out, output_gate, output_rows)
+                _output_epilogue(
+                    segm_output,
+                    final_out,
+                    output_gate,
+                    output_rows,
+                    output_gate_norm_eps,
+                )
                 return final_out
             return segm_output
         elif skip_reduce:
@@ -1238,6 +1257,7 @@ def unified_attention(
                 output_gate=output_gate,
                 output_rows=output_rows,
                 segm_tiles=segm_tiles,
+                gate_norm_eps=output_gate_norm_eps or 0.0,
             )
     return final_out
 
@@ -1291,12 +1311,41 @@ def _2d_gate_fusable(params: _UAParams, output_rows) -> bool:
     )
 
 
-def _output_epilogue(out, final_out, output_gate, output_rows):
+def _check_output_gate_norm_eps(norm_eps, output_gate, output_rows, head_size_v):
+    """Reject an output_gate_norm_eps that the epilogue cannot apply.
+
+    It raises (not assert) so that `python -O` cannot drop the norm in silence.
+    """
+    if not norm_eps > 0.0:  # also rejects NaN
+        raise ValueError(f"output_gate_norm_eps must be positive, got {norm_eps}")
+    if output_gate is None or output_rows is not None or head_size_v != 64:
+        raise ValueError(
+            "output_gate_norm_eps needs output_gate, no output_rows and 64-dim output heads"
+        )
+    if DEVICE_ARCH != "gfx950":
+        raise ValueError("output_gate_norm_eps is a gfx950 path")
+
+
+def _output_epilogue(out, final_out, output_gate, output_rows, norm_eps=None):
     """The output epilogue of reduce_segments for an attention that ends without it:
-    final_out[r] = out[rows[r]] * sigmoid(gate[rows[r]]), in one launch."""
+    final_out[r] = out[rows[r]] * sigmoid(gate[rows[r]]), in one launch
+    (norm_eps: head_rms(out) * sigmoid(gate), see unified_attention's output_gate_norm_eps).
+    """
     width = out.shape[-2] * out.shape[-1]
     num_rows = final_out.shape[0]
     if num_rows == 0:
+        return
+    if norm_eps is not None:
+        attention_output_head_norm_gate[(num_rows, out.shape[-2])](
+            final_out,
+            out,
+            output_gate,
+            out.stride(0),
+            output_gate.stride(0),
+            final_out.stride(0),
+            EPS=float(norm_eps),
+            num_warps=1,
+        )
         return
     block = min(1024, triton.next_power_of_2(width))
     attention_output_gate_rows[(num_rows, triton.cdiv(width, block))](
@@ -1594,9 +1643,12 @@ def _reduce_segments_triton(
     output_gate=None,
     output_rows=None,
     segm_tiles=None,
+    gate_norm_eps=0.0,
 ):
     head_size_padded = triton.next_power_of_2(params.head_size)
     config = get_unified_attention_config("reduce", params, backend="triton")
+    if gate_norm_eps > 0.0:
+        config["BLOCK_D"] = 0  # the epilogue's norm needs the whole head in one program
     num_rows = params.num_tokens if output_rows is None else output_rows.shape[0]
     if num_rows == 0:
         return
@@ -1630,6 +1682,7 @@ def _reduce_segments_triton(
         gate_ptr=output_gate,
         gate_stride_0=output_gate.stride(0) if output_gate is not None else None,
         rows_ptr=output_rows,
+        GATE_NORM_EPS=gate_norm_eps,
         **config,
         enable_fp_fusion=True,
     )

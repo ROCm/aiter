@@ -106,6 +106,7 @@ def unified_attention(
     output_gate: torch.Tensor | None = None,
     output_rows: torch.Tensor | None = None,
     bidirectional_query_block: bool = False,
+    output_gate_norm_eps: float | None = None,
 ):
     """Compute paged variable-length scaled dot-product attention into ``out``.
 
@@ -156,6 +157,12 @@ def unified_attention(
     when any is set auto routing uses Triton/Gluon and ``backend="flydsl"``
     raises RuntimeError. ``equal_seqlen_q`` and ``attn_work`` do not affect routing.
 
+    ``output_gate_norm_eps`` (a positive float) changes the ``output_gate`` epilogue
+    to ``head_rms(out) * sigmoid(output_gate)`` on every 64-dim head, with this
+    value as the RMSNorm epsilon. It needs ``output_gate``, no ``output_rows`` and
+    gfx950. It is forwarded to Triton/Gluon; like ``output_gate``, it sends auto
+    routing to Triton/Gluon and makes ``backend="flydsl"`` raise RuntimeError.
+
     ``bidirectional_query_block=True`` keeps the causal or sliding left context
     of each query row. It also makes all keys in that request's current query
     block visible to every row. FlyDSL does not support this mode.
@@ -197,7 +204,7 @@ def unified_attention(
         and _pa_decode_env() is not True
     )
 
-    # FlyDSL has no gate/row-select epilogue and no FP8-PV-on-FP4 path.
+    # FlyDSL has no gate/row-select/head-norm epilogue and no FP8-PV-on-FP4 path.
     flydsl_unsupported = [
         name
         for name, used in (
@@ -205,6 +212,7 @@ def unified_attention(
             ("output_rows", output_rows is not None),
             ("force_fp8_pv_on_fp4_kv_cache", force_fp8_pv_on_fp4_kv_cache),
             ("bidirectional_query_block", bidirectional_query_block),
+            ("output_gate_norm_eps", output_gate_norm_eps is not None),
         )
         if used
     ]
@@ -314,5 +322,6 @@ def unified_attention(
         output_gate=output_gate,
         output_rows=output_rows,
         bidirectional_query_block=bidirectional_query_block,
+        output_gate_norm_eps=output_gate_norm_eps,
     )
     return result
