@@ -57,8 +57,8 @@ def test_preload_builds_mxfp8_kernels_only_when_asked(monkeypatch, mxfp8):
     eng.preload(par.HIDDEN, mxfp8=mxfp8)
     assert eng._preloaded == (1, 12, 37)
     want = {(r, False) for r in (1, 12, 37)}
-    if mxfp8:
-        want |= {(r, True) for r in (1, 12, 37)}
+    if mxfp8:  # both MXFP8 outputs: row-major and preshuffled
+        want |= {(r, v) for r in (1, 12, 37) for v in (True, "shuffled")}
     assert built == want
     assert eng.mxfp8_loaded() is mxfp8
 

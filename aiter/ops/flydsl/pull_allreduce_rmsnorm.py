@@ -415,7 +415,7 @@ class PullAllReduceRMSNorm:
 
     # -- launch --------------------------------------------------------------
 
-    def _launcher(self, rows: int, mxfp8: bool = False):
+    def _launcher(self, rows: int, mxfp8: bool | str = False):
         key = self.rung(rows).cfg
         if key[0] == "oneshot":
             return _oneshot_kernel(self._device_index, mxfp8), K.ACK_OFF, 0
@@ -451,18 +451,21 @@ class PullAllReduceRMSNorm:
         )
 
     def mxfp8_loaded(self) -> bool:
-        """Whether the MXFP8 variant of every kernel ``preload`` loaded is
-        loaded too (the rungs its window and payload range reach; ``accepts``
-        serves no other). Local, no collective."""
+        """Whether both MXFP8 variants (row-major and preshuffled) of every kernel ``preload`` loaded are loaded
+        too (the rungs its window and payload range reach; ``accepts`` serves no other). Local, no collective.
+        """
         return bool(self._preloaded) and all(
-            launcher_loaded(self._launcher(rows, True)[0]) for rows in self._preloaded
+            launcher_loaded(self._launcher(rows, variant)[0])
+            for rows in self._preloaded
+            for variant in (True, K.SHUFFLED)
         )
 
     def preload(
         self, hidden: int = HIDDEN, *, payload_range=None, mxfp8: bool = False
     ) -> None:
         """JIT-compile every tier kernel and load it onto the device without launching (graph capture cannot
-        compile); ``mxfp8``: their MXFP8-output variants too. Local to the rank; no collective.
+        compile); ``mxfp8``: their MXFP8-output variants too (row-major and preshuffled). Local to the rank; no
+        collective.
         """
         if not self.supports_hidden(hidden):
             raise ValueError(f"the pull schedule serves hidden={HIDDEN}, got {hidden}")
@@ -484,7 +487,7 @@ class PullAllReduceRMSNorm:
         # the first row of each reachable rung (`mxfp8_loaded`)
         self._preloaded = tuple(seen.values())
         with torch.cuda.device(self._device_index):
-            for variant in (False, True)[: 1 + bool(mxfp8)]:
+            for variant in (False, True, K.SHUFFLED)[: 1 + 2 * bool(mxfp8)]:
                 for rows in seen.values():
                     launch, bufoff, cntoff = self._launcher(rows, variant)
                     args = self._args(
@@ -524,29 +527,43 @@ class PullAllReduceRMSNorm:
         self._launch(inp, residual_in, weight, eps, out, residual_out, stream)
         return out, residual_out
 
-    def allreduce_rmsnorm_mxfp8(self, inp, residual_in, weight, eps, *, stream=None):
+    def allreduce_rmsnorm_mxfp8(
+        self, inp, residual_in, weight, eps, *, stream=None, shuffle=False
+    ):
         """``(codes, scales, residual_out)``: the group-32 MXFP8 quant of ``allreduce_rmsnorm``'s bf16 output, E4M3
         ``[rows, 6144]`` and row-major E8M0 ``[rows, 192]``, the bytes of ``per_1x32_mx_quant_hip`` of it, in the same
-        launch; only inside a registered graph capture (``accepts``)."""
-        if not self.accepts(inp, residual_in, weight, mxfp8=True):
+        launch; only inside a registered graph capture (``accepts``). ``shuffle``: the same bytes in the preshuffled
+        GEMM operand layout instead, codes ``shuffle_weight(layout=(16, 16))`` over ``[ceil16(rows), 6144]`` and
+        scales ``shuffle_scale_a16w4`` over ``[ceil32(rows), 192]`` (the padding rows are left unwritten).
+        """
+        variant = K.SHUFFLED if shuffle else True
+        if not self.accepts(inp, residual_in, weight, mxfp8=variant):
             raise ValueError(
                 f"PullAllReduceRMSNorm serves bf16 [1..{self.max_rows}, {HIDDEN}] calls "
                 "recorded inside capture() on a graph capture"
             )
         rows = inp.shape[0]
-        codes = torch.empty(rows, HIDDEN, dtype=fp8, device=inp.device)
-        scales = torch.empty(rows, HIDDEN // 32, dtype=fp8_e8m0, device=inp.device)
+        code_rows = -(-rows // 16) * 16 if shuffle else rows
+        scale_rows = -(-rows // 32) * 32 if shuffle else rows
+        codes = torch.empty(code_rows, HIDDEN, dtype=fp8, device=inp.device)
+        scales = torch.empty(
+            scale_rows, HIDDEN // 32, dtype=fp8_e8m0, device=inp.device
+        )
         residual_out = torch.empty_like(residual_in)
         self._launch(
-            inp, residual_in, weight, eps, codes, residual_out, stream, scales=scales
-        )
+            inp, residual_in, weight, eps, codes, residual_out, stream, scales=scales,
+            variant=variant,
+        )  # fmt: skip
         return codes, scales, residual_out
 
     def _launch(
-        self, inp, residual_in, weight, eps, out, residual_out, stream, scales=None
-    ):
+        self, inp, residual_in, weight, eps, out, residual_out, stream, scales=None,
+        variant=None,
+    ):  # fmt: skip
         rows = inp.shape[0]
-        launch, bufoff, cntoff = self._launcher(rows, scales is not None)
+        if variant is None:
+            variant = scales is not None
+        launch, bufoff, cntoff = self._launcher(rows, variant)
         check_launch_outside_capture(launch, owner="PullAllReduceRMSNorm")
         if stream is None:
             stream = Stream(torch.cuda.current_stream(self._device_index))

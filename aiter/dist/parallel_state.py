@@ -269,7 +269,11 @@ def fused_allreduce_rmsnorm_group_quant_fake(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     spec = ar_rms_quant.GROUP_QUANTS[quant]
     return (
-        torch.empty_like(inp, dtype=spec.quant_dtype),
+        torch.empty(
+            ar_rms_quant.quant_shape(spec, inp.shape),
+            dtype=spec.quant_dtype,
+            device=inp.device,
+        ),
         torch.empty_like(res_inp),
         torch.empty(
             ar_rms_quant.scale_shape(spec, inp.shape),

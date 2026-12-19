@@ -89,6 +89,25 @@ def _group_quant(x: torch.Tensor, spec: ar_rms_quant.GroupQuant):
     raise NotImplementedError(f"no separate quant for the group quant {spec}")
 
 
+def _shuffled_triplet(out, res_out, scale, spec: ar_rms_quant.GroupQuant):
+    """(values, residual_out, scales) with row-major ``out`` / ``scale`` relaid
+    out as the preshuffled GEMM operand (``spec.shuffled``): values
+    ``shuffle_weight(layout=(16, 16))`` and scales ``shuffle_scale_a16w4`` of
+    the rows zero-padded to 16 / 32."""
+    from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight
+
+    rows = out.shape[0]
+    vals = out.new_zeros(ar_rms_quant.quant_shape(spec, out.shape))
+    vals[:rows] = out
+    scales = scale.new_zeros(ar_rms_quant.scale_shape(spec, out.shape))
+    scales[:rows] = scale
+    return (
+        shuffle_weight(vals, layout=(16, 16)),
+        res_out,
+        shuffle_scale_a16w4(scales, 1, False),
+    )
+
+
 def _gluon_ar_norm(comm, input_, res_inp_, weight_, eps, gemma_norm, quant):
     """all_reduce_rmsnorm_per_token_quant on the inboxes of the plain Gluon
     all-reduce: one launch instead of the all-reduce, the HIP add_rmsnorm and with
@@ -970,17 +989,19 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # Gemma on the exact bf16 pull schedule has the MXFP8 epilogue (gfx950
         # TP4, graph captures entered through capture() only). Its predicate
         # (the engine's ``accepts``) is the one source of the shapes, strides
-        # and dtypes it serves, as for the bf16 pull route.
+        # and dtypes it serves, as for the bf16 pull route. It also writes the
+        # preshuffled-operand layout (``mxfp8_shuffled``) in the same launch.
+        mxfp8 = "shuffled" if spec.shuffled else True
         if (
-            quant == "mxfp8"
+            quant in ("mxfp8", "mxfp8_shuffled")
             and gemma_norm
             and ca_comm is not None
             and not ca_comm.disabled
-            and ca_comm.should_fly_pull_rmsnorm(input_, res_inp_, weight_, mxfp8=True)
+            and ca_comm.should_fly_pull_rmsnorm(input_, res_inp_, weight_, mxfp8=mxfp8)
         ):
-            _route(route, "fly_pull_mxfp8", input_, gemma_norm)
+            _route(route, f"fly_pull_{quant}", input_, gemma_norm)
             out, scale, res_out = ca_comm.fly_pull_rmsnorm_mxfp8(
-                input_, res_inp_, weight_, eps
+                input_, res_inp_, weight_, eps, shuffle=spec.shuffled
             )
             return out, res_out, scale
         # the norm half is routed (and traced) as fused_allreduce_rmsnorm
@@ -989,6 +1010,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             input_, res_inp_, weight_, eps, prefill_support, gemma_norm=gemma_norm
         )
         out, scale = _group_quant(out, spec)
+        if spec.shuffled:  # the separate quant is row-major: relay it out
+            return _shuffled_triplet(out, res_out, scale, spec)
         return out, res_out, scale
 
     def fused_allreduce_rmsnorm_quant_per_group(
