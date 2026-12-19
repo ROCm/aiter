@@ -1158,6 +1158,128 @@ def test_target_num_xcds():
                 )
 
 
+def test_ck_gemm_a8w8_skip_fp8_gfx908():
+    _section("9. ck_gemm_a8w8 codegen — skip FP8 instances on gfx908-only builds")
+    source = Path(_REPO_ROOT) / "csrc" / "ck_gemm_a8w8"
+    saved_path = sys.path[:]
+    try:
+        sys.path.insert(0, str(source))
+        with patch.dict(sys.modules):
+            spec = importlib.util.spec_from_file_location(
+                "ck_gemm_a8w8_gen_instances", source / "gen_instances.py"
+            )
+            codegen = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(codegen)
+
+            # Target predicate checks
+            for gfx, expected in [
+                ("gfx908", False),
+                ("gfx908:xnack-", False),
+                ("GFX908:sramecc+", False),
+                ("gfx942", True),
+                ("gfx950", True),
+                ("gfx908;gfx942", True),
+                ("gfx942;gfx908", True),
+                ("", True),
+                (" ; ", True),
+            ]:
+                _check(
+                    f"should_build_fp8({gfx!r}) == {expected}",
+                    codegen.should_build_fp8(gfx) is expected,
+                )
+
+            with patch.object(codegen, "_detect_native", return_value=["gfx908"]):
+                _check(
+                    "native=gfx908 skips FP8",
+                    codegen.should_build_fp8("native") is False,
+                )
+                _check(
+                    "native;gfx908 on gfx908 skips FP8",
+                    codegen.should_build_fp8("native;gfx908") is False,
+                )
+                _check(
+                    "native;gfx942 on gfx908 keeps FP8",
+                    codegen.should_build_fp8("native;gfx942") is True,
+                )
+
+            with patch.object(codegen, "_detect_native", return_value=["gfx942"]):
+                _check(
+                    "native=gfx942 keeps FP8",
+                    codegen.should_build_fp8("native") is True,
+                )
+                _check(
+                    "native;gfx908 on gfx942 keeps FP8",
+                    codegen.should_build_fp8("native;gfx908") is True,
+                )
+
+            with patch.object(
+                codegen, "_detect_native", side_effect=RuntimeError("no gpu")
+            ):
+                _check(
+                    "native detection failure fails safe and keeps FP8",
+                    codegen.should_build_fp8("native") is True,
+                )
+
+            sample_kernel = next(iter(codegen.default_kernels_dict.values()))
+            sample_dict = {-1: sample_kernel}
+
+            # Production codegen: gfx908 skips abF8 (4 TUs) vs gfx942 keeps both (8 TUs)
+            for arch, expect_fp8, expect_prod_count, expect_tune_count in [
+                ("gfx908", False, 4, 1),
+                ("gfx942", True, 8, 2),
+                ("gfx908;gfx942", True, 8, 2),
+            ]:
+                with patch.dict(os.environ, GPU_ARCHS=arch):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        codegen.gemm_a8w8_fwd_codegen(tmp, istune=False).gen_instances(
+                            sample_dict
+                        )
+                        files = sorted(
+                            p.name for p in (Path(tmp) / "instances").glob("*.cpp")
+                        )
+                        manifest = (Path(tmp) / "gemm_a8w8_manifest.h").read_text()
+                        _check(
+                            f"prod {arch}: emits {expect_prod_count} TUs",
+                            len(files) == expect_prod_count,
+                            f"files={files}",
+                        )
+                        _check(
+                            f"prod {arch}: abF8 presence is {expect_fp8}",
+                            any("_abF8_" in name for name in files) is expect_fp8,
+                            f"files={files}",
+                        )
+                        _check(
+                            f"prod {arch}: manifest defines AITER_CK_A8W8_HAS_FP8 {int(expect_fp8)}",
+                            f"#define AITER_CK_A8W8_HAS_FP8 {int(expect_fp8)}"
+                            in manifest,
+                        )
+                    with tempfile.TemporaryDirectory() as tmp:
+                        codegen.gemm_a8w8_fwd_codegen(tmp, istune=True).gen_instances(
+                            {0: sample_kernel}
+                        )
+                        files = sorted(
+                            p.name for p in (Path(tmp) / "instances").glob("*.cpp")
+                        )
+                        manifest = (Path(tmp) / "gemm_a8w8_manifest.h").read_text()
+                        _check(
+                            f"tune {arch}: emits {expect_tune_count} TUs",
+                            len(files) == expect_tune_count,
+                            f"files={files}",
+                        )
+                        _check(
+                            f"tune {arch}: abF8 presence is {expect_fp8}",
+                            any("_abF8_" in name for name in files) is expect_fp8,
+                            f"files={files}",
+                        )
+                        _check(
+                            f"tune {arch}: manifest defines AITER_CK_A8W8_HAS_FP8 {int(expect_fp8)}",
+                            f"#define AITER_CK_A8W8_HAS_FP8 {int(expect_fp8)}"
+                            in manifest,
+                        )
+    finally:
+        sys.path[:] = saved_path
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -1183,6 +1305,7 @@ if __name__ == "__main__":
     test_build_tune_dict_strict_unknown_kernel()
     test_target_num_xcds()
     test_cktile_tuning_lds_filter()
+    test_ck_gemm_a8w8_skip_fp8_gfx908()
 
     print(f"\n{'='*60}")
     print(f"  Results: {_passed} passed, {_failed} failed")

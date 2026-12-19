@@ -90,7 +90,13 @@ torch::Tensor gemm_a8w8_tune(
     else
     {
       // FP8 path
+#if !defined(AITER_CK_A8W8_HAS_FP8) || AITER_CK_A8W8_HAS_FP8
       rowwise_dispatch<F8, F32, B16>(kernelId)(XQ, WQ, x_scale, w_scale, Y, bias, KBatch);
+#else
+      TORCH_CHECK(false,
+                  "FP8 ck_gemm_a8w8_tune instances were not built for this target "
+                  "(gfx908 has no hardware FP8).");
+#endif
     }
   }
   else
