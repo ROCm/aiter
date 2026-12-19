@@ -627,8 +627,10 @@ def compile_one_config(**job) -> dict:
 
 
 def _prepare_call(arch: str, cu_num: int) -> None:
-    # Grouped MoE on gfx1250 never queries the generated two-stage sort.
-    # Leave the helper lazy there so a cold call need not build its HIP module.
+    # MoE on gfx1250 serves only grouped rows (see _is_grouped), which never
+    # query the generated two-stage sort. Unlike _replay_arch/run, this hook
+    # only sees the arch, so it skips the preload for the whole family; the
+    # helper still loads lazily if a non-grouped gfx1250 row is ever added.
     if not is_gfx1250_family(arch):
         _load_host_helpers(arch, cu_num)
 

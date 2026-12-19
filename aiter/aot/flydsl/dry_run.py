@@ -380,7 +380,7 @@ def dry_run(
             (torch.cuda, "current_stream", lambda *_a, **_k: stream),
             # TDM GEMM allocates split-K scratch under torch.cuda.stream().
             # A FakeTensor allocation needs no switch to a real device stream.
-            (torch.cuda, "stream", lambda stream: nullcontext()),
+            (torch.cuda, "stream", lambda *_a, **_k: nullcontext()),
             (torch.cuda, "Stream", _Stream),
             (torch.cuda, "Event", _Event),
             (torch.cuda, "current_device", lambda: 0),
