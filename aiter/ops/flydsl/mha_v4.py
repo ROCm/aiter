@@ -31,6 +31,7 @@ def _get_kernel(
     thd,
     causal_block,
     kv_splits,
+    fp8_v,
 ):
     # Keep compiled handles local to the device that compiled them.
     return build_mha_v4(
@@ -51,6 +52,7 @@ def _get_kernel(
         thd,
         causal_block,
         kv_splits,
+        fp8_v,
     )
 
 
@@ -87,6 +89,7 @@ def _launch_mha_v4_bf16(
     lse,
     softmax_scale,
     *,
+    v_scale=None,
     seqlens_k=None,
     cu_seqlens=None,
     max_seqlen=None,
@@ -115,8 +118,15 @@ def _launch_mha_v4_bf16(
     output_dtype = torch.float32 if kv_splits > 1 else torch.bfloat16
     if out.dtype != output_dtype or not out.is_contiguous():
         raise ValueError("Expected contiguous BF16 output or FP32 split partials")
-    if any(t.dtype != torch.bfloat16 or not t.is_contiguous() for t in (q, k, v)):
-        raise ValueError("gfx1201 MHA v4 requires contiguous BF16 tensors")
+    fp8_v = v_scale is not None
+    if any(t.dtype != torch.bfloat16 or not t.is_contiguous() for t in (q, k)):
+        raise ValueError("gfx1201 MHA v4 requires contiguous BF16 Q and K")
+    if fp8_v and (d != 128 or thd):
+        raise ValueError("gfx1201 FP8 V requires BSHD with D=128")
+    if not v.is_contiguous() or v.dtype != (
+        torch.float8_e4m3fn if fp8_v else torch.bfloat16
+    ):
+        raise ValueError("Expected contiguous V matching the selected format")
     if d not in (128, 256) or min(batch, m, n, hq, hk) <= 0:
         raise ValueError("gfx1201 MHA v4 requires nonempty tensors with D=128 or D=256")
     if d == 256 and lut is not None:
@@ -159,7 +169,7 @@ def _launch_mha_v4_bf16(
         q, k, v = (t if t.data_ptr() % 16 == 0 else t.clone() for t in (q, k, v))
         dst = out if out.data_ptr() % 16 == 0 else torch.empty_like(out)
         # Include both a partial last tile and its one-tile lookahead.
-        buffer_v = lut is None and (n + 2 * tile[1]) * hk * d * 2 < 2**32
+        buffer_v = not fp8_v and lut is None and (n + 2 * tile[1]) * hk * d * 2 < 2**32
         exe = _get_kernel(
             q.device.index,
             hq,
@@ -179,6 +189,7 @@ def _launch_mha_v4_bf16(
             thd,
             causal_block,
             kv_splits,
+            fp8_v,
         )
         # A zero-capacity LUT has no columns and never dereferences indices.
         dummy = dst
@@ -196,6 +207,7 @@ def _launch_mha_v4_bf16(
             ptr_arg(q),
             ptr_arg(k),
             ptr_arg(v),
+            ptr_arg(v_scale if fp8_v else dummy),
             ptr_arg(dst),
             ptr_arg(lse if lse is not None else dummy),
             ptr_arg(indices if indices.numel() else dummy),

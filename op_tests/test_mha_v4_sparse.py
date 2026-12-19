@@ -4115,7 +4115,8 @@ def test_mha_v4_sol_rejects_a_key_length_past_the_lut_capacity():
         ((256, 128), 513, 56),
     ],
 )
-def test_mha_v4_gfx1201_sol(tile, n, hq):
+@parametrize("fp8_v", [False, True])
+def test_mha_v4_gfx1201_sol(tile, n, hq, fp8_v):
     from aiter.test_mha_common import sol_attn_ref
 
     torch.manual_seed(443)
@@ -4124,8 +4125,18 @@ def test_mha_v4_gfx1201_sol(tile, n, hq):
         torch.randn(2, length, heads, 128, device="cuda", dtype=torch.bfloat16)
         for length, heads in [(tm + 7, hq), (n, hq // 2), (n, hq // 2)]
     ]
-    formats = (AttentionFormat.BF16,) * 3
-    modes = (AttentionScaleMode.NONE,) * 3
+    formats = (
+        AttentionFormat.BF16,
+        AttentionFormat.BF16,
+        FP8 if fp8_v else AttentionFormat.BF16,
+    )
+    modes = (
+        AttentionScaleMode.NONE,
+        AttentionScaleMode.NONE,
+        AttentionScaleMode.F32_PER_TENSOR if fp8_v else AttentionScaleMode.NONE,
+    )
+    codes, descale = quantize_fp8(v) if fp8_v else (v, v)
+    factor = descale if fp8_v else 1.0
     scale = 0.125
     mask = torch.rand(2, hq, 2, (n + tn - 1) // tn, device=q.device) > 0.6
     mask[0, 0, 0] = False
@@ -4135,10 +4146,10 @@ def test_mha_v4_gfx1201_sol(tile, n, hq):
         return mha_v4_packed(
             q,
             k,
-            v,
+            codes,
             q,
             k,
-            v,
+            descale,
             *formats,
             *modes,
             softmax_scale=scale,
@@ -4157,7 +4168,7 @@ def test_mha_v4_gfx1201_sol(tile, n, hq):
         plan = sol_prepare(
             q,
             k,
-            v,
+            codes,
             beta=None if custom else 0.4,
             BLOCK_M=tm,
             BLOCK_N=tn,
@@ -4167,10 +4178,10 @@ def test_mha_v4_gfx1201_sol(tile, n, hq):
         ref, ref_lse = sol_attn_ref(
             q.float(),
             k.float(),
-            v.float(),
+            codes.float() * factor,
             plan["block_attn_mask"],
             plan["mean_k"],
-            plan["mean_v"],
+            plan["mean_v"].float() * factor,
             tm,
             tn,
             softmax_scale=scale,
@@ -4201,10 +4212,10 @@ def test_mha_v4_gfx1201_sol(tile, n, hq):
         ref, ref_lse = sol_attn_ref(
             q.float(),
             k.float(),
-            v.float(),
+            codes.float() * factor,
             torch.zeros_like(mask),
             plan["mean_k"],
-            plan["mean_v"],
+            plan["mean_v"].float() * factor,
             tm,
             tn,
             softmax_scale=scale,
@@ -4313,10 +4324,19 @@ def test_mha_v4_gfx1201_sol_compile():
         (256, 128, 257, False, 4),
     ],
 )
-def test_mha_v4_gfx1201_block_mask(tile, kv_tile, n, per_head, heads):
+@parametrize("fp8_v", [False, True])
+def test_mha_v4_gfx1201_block_mask(tile, kv_tile, n, per_head, heads, fp8_v):
     torch.manual_seed(23)
-    formats = (AttentionFormat.BF16,) * 3
-    modes = (AttentionScaleMode.NONE,) * 3
+    formats = (
+        AttentionFormat.BF16,
+        AttentionFormat.BF16,
+        FP8 if fp8_v else AttentionFormat.BF16,
+    )
+    modes = (
+        AttentionScaleMode.NONE,
+        AttentionScaleMode.NONE,
+        AttentionScaleMode.F32_PER_TENSOR if fp8_v else AttentionScaleMode.NONE,
+    )
     operands = mha_v4_operands(*formats, *modes)
     assert mha_v4_block_tile(operands, MHA_V4_SPARSE_MODE) == (256, 64)
     assert mha_v4_block_tiles(operands, MHA_V4_SPARSE_MODE) == (
@@ -4361,8 +4381,11 @@ def test_mha_v4_gfx1201_block_mask(tile, kv_tile, n, per_head, heads):
     keep = expanded.repeat_interleave(tile, 2).repeat_interleave(kv_tile, 3)[
         :, :, :m, :n
     ]
+    codes, descale = quantize_fp8(v) if fp8_v else (v, v)
+    reference_v = codes.float() * descale if fp8_v else v
     keys, values = [
-        t.float().transpose(1, 2).repeat_interleave(heads // hk, 1) for t in (k, v)
+        t.float().transpose(1, 2).repeat_interleave(heads // hk, 1)
+        for t in (k, reference_v)
     ]
     scores = q.transpose(1, 2).float() @ keys.transpose(-1, -2) * scale
     scores.masked_fill_(~keep, -torch.inf)
@@ -4375,7 +4398,7 @@ def test_mha_v4_gfx1201_block_mask(tile, kv_tile, n, per_head, heads):
         atol=0.01,
         rtol=0.01,
         tol_err_ratio=0,
-        msg="gfx1201 sparse BF16",
+        msg=f"gfx1201 sparse BF16 Q/K, {formats[-1].name} V",
     )
     assert err == 0
     torch.testing.assert_close(lse, scores.logsumexp(-1), atol=2e-5, rtol=2e-5)
@@ -4384,10 +4407,10 @@ def test_mha_v4_gfx1201_block_mask(tile, kv_tile, n, per_head, heads):
     packed, actual_lse = mha_v4_packed(
         q,
         k,
-        v,
+        codes,
         q,
         k,
-        v,
+        descale,
         *formats,
         *modes,
         softmax_scale=scale,

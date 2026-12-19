@@ -337,6 +337,40 @@ def test_mha_v4_gfx1201_block_causal(block):
 
 
 @skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 MHA v4")
+@parametrize("splits", [1, 3])
+def test_mha_v4_gfx1201_fp8_v(splits):
+    torch.manual_seed(26)
+    q, k, v = _gfx1201_inputs(4, 73, 257, 4, 2)
+    lengths = torch.tensor([257, 113, 1, 0], dtype=torch.int32, device=q.device)
+    formats = (*_GFX1201_FORMATS[:2], AttentionFormat.FP8_E4M3)
+    modes = (*_GFX1201_MODES[:2], AttentionScaleMode.F32_PER_TENSOR)
+    v8, descale = quantize_fp8(v)
+    kwargs = {"return_lse": True, "seqlens_k": lengths, "kv_splits": splits}
+    out, lse = mha_v4(q, k, v, *formats, **kwargs)
+
+    def packed(values, scale):
+        return mha_v4_packed(q, k, values, q, k, scale, *formats, *modes, **kwargs)
+
+    torch.testing.assert_close(packed(v8, descale), (out, lse), atol=0, rtol=0)
+    keys = k.float().repeat_interleave(2, 2)
+    scores = torch.einsum("bmhd,bnhd->bhmn", q.float(), keys) * 128**-0.5
+    cols = torch.arange(257, device=q.device, dtype=torch.int32)
+    scores.masked_fill_(cols >= lengths[:, None, None, None], -torch.inf)
+    weights = scores.softmax(-1).nan_to_num(0.0)
+    values = (v8.float() * descale).repeat_interleave(2, 2)
+    ref = torch.einsum("bhmn,bnhd->bmhd", weights, values)
+    torch.testing.assert_close(out.float(), ref, atol=0.01, rtol=0.01)
+    torch.testing.assert_close(lse, scores.logsumexp(-1), atol=2e-5, rtol=2e-5)
+    scaled, unchanged = packed(v8, descale * 2)
+    torch.testing.assert_close(scaled, out * 2, atol=0, rtol=0)
+    torch.testing.assert_close(unchanged, lse, atol=0, rtol=0)
+    with expect_raises(ValueError, match="descale"):
+        packed(v8, descale.repeat(2))
+    with expect_raises(ValueError, match="contiguous V"):
+        packed(v, descale)
+
+
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 MHA v4")
 @parametrize("dim", [128, 256])
 def test_mha_v4_gfx1201_kv_splits(dim):
     torch.manual_seed(13)

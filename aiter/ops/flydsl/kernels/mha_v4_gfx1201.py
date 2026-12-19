@@ -49,6 +49,7 @@ def build_mha_v4(
     thd,
     causal_block,
     kv_splits,
+    fp8_v,
 ):
     """Specialize the WMMA loop for the compute tile and logical LUT geometry."""
     BLOCK_M, BLOCK_N = block_m, block_n
@@ -72,6 +73,8 @@ def build_mha_v4(
     BLOCK_SIZE = BLOCK_M // 16 * 32
     D_CHUNKS = head_dim // 16
     BUFFER_V = buffer_v
+    FP8_V = fp8_v
+    V_DTYPE = fx.Float8E4M3FN if FP8_V else fx.BFloat16
     NUM_S_ACCS = BLOCK_N // 16
     NUM_S_VALS = BLOCK_N // 2
     # Four padding elements per row avoid bank conflicts in the transpose.
@@ -104,6 +107,7 @@ def build_mha_v4(
         Q: fx.Pointer,
         K: fx.Pointer,
         V: fx.Pointer,
+        VScale: fx.Pointer,
         O: fx.Pointer,
         LSE: fx.Pointer,
         Indices: fx.Pointer,
@@ -242,7 +246,7 @@ def build_mha_v4(
 
         q_ptr = global_ptr(Q, elem_dtype)
         k_ptr = global_ptr(K, elem_dtype)
-        v_ptr = global_ptr(V, elem_dtype)
+        v_ptr = global_ptr(V, V_DTYPE)
         o_ptr = global_ptr(O, OUT_DTYPE)
 
         def _fmax(a, b):
@@ -385,7 +389,7 @@ def build_mha_v4(
             stage(pieces, 0, VEC_WIDTH, 1)
             gpu.barrier()
             if const_expr(pooled):
-                v_pieces = fetch(global_ptr(MeanV, elem_dtype), kv_block_start, True)
+                v_pieces = fetch(global_ptr(MeanV, V_DTYPE), kv_block_start, True)
             elif const_expr(SPARSE):
                 v_pieces = fetch_v(kv_block_start)
             else:
@@ -497,6 +501,10 @@ def build_mha_v4(
 
             if const_expr(SHARE_KV):
                 gpu.barrier()
+            if const_expr(FP8_V):
+                # E4M3 values are exactly representable in BF16 for the PV WMMA.
+                for i in range_constexpr(LOAD_BATCHES):
+                    v_pieces[i] = v_pieces[i].to(fx.Float32).to(elem_dtype)
             stage(v_pieces, V_BASE, V_WIDTH, V_PARTS)
             gpu.barrier()
             probs = []
@@ -579,6 +587,12 @@ def build_mha_v4(
             inverse = empty.select(c_zero_f, c_one_f / denom)
         else:
             inverse = c_one_f / denom
+        if const_expr(FP8_V):
+            # Exact and pooled V share the same per-tensor scale.
+            descale = global_view(
+                global_ptr(VScale, fx.Float32), fx.Int64(0), 1
+            ).load()[0]
+            inverse = inverse * fx.Float32(descale)
         inv = Vec.from_elements([inverse], fx.Float32).broadcast_to(8)
         if q_in_bounds:
             for dc in range_constexpr(D_CHUNKS):
@@ -605,6 +619,7 @@ def build_mha_v4(
         Q: fx.Pointer,
         K: fx.Pointer,
         V: fx.Pointer,
+        VScale: fx.Pointer,
         O: fx.Pointer,
         LSE: fx.Pointer,
         Indices: fx.Pointer,
@@ -640,6 +655,7 @@ def build_mha_v4(
             Q,
             K,
             V,
+            VScale,
             O,
             LSE,
             Indices,
