@@ -592,8 +592,8 @@ def _emitter(cfg: V4Cfg, ws_prev=(0, 0)):
         psc_base = lse_base + ngroups * fx.Int64(ROWS * SP * 4)
 
         if fx.const_expr(Q16):
-            # two waves per SIMD: pin the AGPR budget to the PV accumulators (raw asm:
-            # FlyDSL 0.6.0 has no stable API for a kernel's AGPR budget)
+            # two waves per SIMD: a127 keeps all 128 AGPRs in the kernel's count (raw
+            # asm: the count from _kattrs does not; without it half the Q16 ISAs change)
             _llvm_d.InlineAsmOp(
                 None, [], "; q16 agpr budget", "~{a127}", has_side_effects=True
             )
@@ -5054,20 +5054,13 @@ def build_mla_v4_decode(cfg: V4Cfg):
             body(0)
 
     def _kattrs():
-        if not main.agpr:
+        # AGPRs for the inline-asm MFMAs: half the kernel's vector registers. flydsl
+        # 0.5.5 sets 0 on kernels above 256 threads that do not name a count.
+        agprs = 256 if main.agpr else 128 if cfg.Q16 else 0
+        if not agprs:
             return {}
-        va = {}
-        va["passthrough"] = _ir.ArrayAttr.get(
-            [
-                _ir.ArrayAttr.get(
-                    [
-                        _ir.StringAttr.get("amdgpu-agpr-alloc"),
-                        _ir.StringAttr.get("256"),
-                    ]
-                )
-            ]
-        )
-        return {"value_attrs": va}
+        attr = [["amdgpu-agpr-alloc", str(agprs)]]
+        return {"value_attrs": {"llvm.passthrough": attr}}
 
     @flyc.jit
     def launch(
