@@ -967,10 +967,14 @@ _UNPUBLISHED = triton.Config({})
 
 
 @functools.cache
-def _published_gluon_schedule(name: str) -> triton.Config | None:
+def _published_gluon_schedule(
+    name: str, *, warn_on_miss: bool = True
+) -> triton.Config | None:
     """The published Gluon schedule ``name``, or None. The gfx950 K1 and pass C
     have no Python fallback: without a published schedule they are not routed to."""
-    cfg = chunk_delta_attn_tuned_config(name, _UNPUBLISHED, backend="gluon")
+    cfg = chunk_delta_attn_tuned_config(
+        name, _UNPUBLISHED, backend="gluon", warn_on_miss=warn_on_miss
+    )
     return None if cfg is _UNPUBLISHED else cfg
 
 
@@ -991,10 +995,10 @@ def _k2_gluon_schedule(
             and blocks >= cfg.kwargs["MIN_BLOCKS_PER_CU"] * cus
         )
 
-    if _IS_GFX1250_FAMILY:
-        packed = _published_gluon_schedule(f"{kernel}_packed")
-        if packed is not None and fills(packed):
-            return packed
+    # Packed tiles are optional. A miss leaves the wide and narrow tiles available.
+    packed = _published_gluon_schedule(f"{kernel}_packed", warn_on_miss=False)
+    if packed is not None and fills(packed):
+        return packed
     cfg = chunk_delta_attn_tuned_config(
         f"{kernel}_wide", _K2_GLUON_FALLBACK, backend="gluon"
     )
@@ -1080,10 +1084,9 @@ def _choose_chunks_per_seg(n_chunks_max, n_seqs, H, V, nchs=None, one_wave=True)
     if override:
         val = int(override)
         return n_chunks_max if val <= 0 else val
-    # Only the gfx1250 family uses the packed pass C tile.
     wide = (
-        _published_gluon_schedule("k2_c_gluon_packed")
-        if nchs is not None and _IS_GFX1250_FAMILY
+        _published_gluon_schedule("k2_c_gluon_packed", warn_on_miss=False)
+        if nchs is not None
         else None
     )
     blocks = n_seqs * H * max(1, V // (wide.kwargs["BW"] if wide else 32))

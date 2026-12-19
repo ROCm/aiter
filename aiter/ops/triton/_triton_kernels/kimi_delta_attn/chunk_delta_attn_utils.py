@@ -33,7 +33,11 @@ CHUNK_DELTA_ATTN_TRITON_AUTOTUNE: bool = autotune_enabled("CHUNK_DELTA_ATTN")
 
 
 def chunk_delta_attn_tuned_config(
-    kernel_name: str, fallback: triton.Config, backend: str = "triton"
+    kernel_name: str,
+    fallback: triton.Config,
+    backend: str = "triton",
+    *,
+    warn_on_miss: bool = True,
 ) -> triton.Config:
     """This family's tile for the current device, from its published config.
 
@@ -42,7 +46,12 @@ def chunk_delta_attn_tuned_config(
     interchangeable and must not fall back to one another.
     """
     return get_tuned_kernel_config(
-        "attention", "CHUNK_DELTA_ATTN", kernel_name, fallback, backend=backend
+        "attention",
+        "CHUNK_DELTA_ATTN",
+        kernel_name,
+        fallback,
+        backend=backend,
+        warn_on_miss=warn_on_miss,
     )
 
 
