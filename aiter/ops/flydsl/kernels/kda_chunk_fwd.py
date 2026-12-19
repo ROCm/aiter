@@ -602,15 +602,25 @@ def compile_intra(
             # keeps q_r / k_r / g_r alive through the MFMA tiles.
             # beta k exp2(g) too, from the bf16 k the MFMA tiles use; it waits in
             # registers for the transposed store after the tiles.
+            # With store_qkb (training) qg / kg also start from the bf16 q / k:
+            # the backward reads those rows, and the gate gradient summed over a
+            # long sequence drifts when kg and w round k differently.
             qg_r, kg_r, kb_r = [], [], []
             for m in range_constexpr(NE // 4):
                 gl4 = lds_ld4(s_g4, _swz(nvalid - 1, c0 + 4 * m, K))
                 for vi in range_constexpr(4):
                     e = 4 * m + vi
                     eg = _exp2(g_r[e])
-                    qg_r.append(q_r[e] * eg)
-                    kg_r.append(k_r[e] * _exp2(gl4[vi] - g_r[e]))
-                    kb_r.append(k_r[e].to(BF).to(fx.Float32) * beta_r * eg)
+                    k16 = k_r[e].to(BF).to(fx.Float32)
+                    if const_expr(store_qkb):
+                        qx = q_r[e].to(BF).to(fx.Float32)
+                        kx = k16
+                    else:
+                        qx = q_r[e]
+                        kx = k_r[e]
+                    qg_r.append(qx * eg)
+                    kg_r.append(kx * _exp2(gl4[vi] - g_r[e]))
+                    kb_r.append(k16 * beta_r * eg)
             if rv:
                 _row_st(_vflat(qg, hk, 8), r * (H * K), c0, qg_r, BF)
                 _row_st(_vflat(kg, hk, 8), r * (H * K), c0, kg_r, BF)
