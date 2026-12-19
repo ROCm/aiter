@@ -48,6 +48,7 @@ def build_mha_v4(
     jensen,
     thd,
     causal_block,
+    kv_splits,
 ):
     """Specialize the WMMA loop for the compute tile and logical LUT geometry."""
     BLOCK_M, BLOCK_N = block_m, block_n
@@ -64,7 +65,9 @@ def build_mha_v4(
     THD = thd
     CAUSAL = causal_block > 0
     BLOCK_CAUSAL = CAUSAL and not THD
-    TAIL_MASK = tail or HAS_LENGTHS or THD or CAUSAL
+    SPLIT = kv_splits > 1
+    OUT_DTYPE = fx.Float32 if SPLIT else fx.BFloat16
+    TAIL_MASK = tail or HAS_LENGTHS or THD or CAUSAL or SPLIT
     MASK_BOUNDARY = CAUSAL or (TAIL_MASK and BLOCK_M != 128)
     BLOCK_SIZE = BLOCK_M // 16 * 32
     D_CHUNKS = head_dim // 16
@@ -119,6 +122,9 @@ def build_mha_v4(
         elem_dtype = fx.BFloat16
         m64, padded = fx.Uint64(m), fx.Uint64(n)
         bid = fx.Uint64(gpu.block_idx.x)
+        if const_expr(SPLIT):
+            split = bid % kv_splits
+            bid = bid // kv_splits
         tid = fx.Uint64(gpu.thread_idx.x)
         wave = tid // 32
         lane16 = tid % 16
@@ -206,6 +212,28 @@ def build_mha_v4(
             last_key = fx.Int32((limit > fx.Int64(0)).select(limit - 1, fx.Int64(0)))
             n64 = fx.Uint64(visible_keys(first + BLOCK_M - 1))
         q_offset = ((q_start + q_row) * NUM_HEADS + head) * head_dim
+        if const_expr(SPLIT):
+            # Divide the visible walk by whole tiles. Only its last tile may be short.
+            blocks = (n64 + BLOCK_N - 1) // BLOCK_N
+            lo = (blocks * split // kv_splits) * BLOCK_N
+            hi = (blocks * (split + 1) // kv_splits) * BLOCK_N
+            n64 = (hi < n64).select(hi, n64) - lo
+            kv_start = kv_start + lo
+            if const_expr(CAUSAL):
+                if const_expr(THD):
+                    limit = fx.Int64(q_row) + 1
+                    first = fx.Int64(tile * BLOCK_M)
+                first = first - fx.Int64(lo)
+                remaining = limit - fx.Int64(lo)
+                last_key = fx.Int32(
+                    (remaining > fx.Int64(0)).select(remaining - 1, fx.Int64(0))
+                )
+            # The packed THD output has a single batch across all documents.
+            extra = split if const_expr(THD) else batch * (kv_splits - 1) + split
+            lse_start = lse_start + extra * NUM_HEADS * m64
+            out_offset = q_offset + extra * m64 * NUM_HEADS * head_dim
+        else:
+            out_offset = q_offset
         kv_base = (kv_start * kv_heads + head // GROUP) * head_dim
         lds_kv = fx.SharedAllocator().allocate(SharedStorage).peek().kv.ptr
 
@@ -215,7 +243,7 @@ def build_mha_v4(
         q_ptr = global_ptr(Q, elem_dtype)
         k_ptr = global_ptr(K, elem_dtype)
         v_ptr = global_ptr(V, elem_dtype)
-        o_ptr = global_ptr(O, elem_dtype)
+        o_ptr = global_ptr(O, OUT_DTYPE)
 
         def _fmax(a, b):
             return fx.Float32(a).maximumf(fx.Float32(b))
@@ -407,7 +435,7 @@ def build_mha_v4(
                         r = group * 16 + j
                         s_raw[r] = skip.select(c_neg_inf, s_raw[r] + bias)
             elif const_expr(MASK_BOUNDARY):
-                if const_expr(BLOCK_CAUSAL):
+                if const_expr(BLOCK_CAUSAL or (CAUSAL and SPLIT)):
                     boundary = first
                     cutoff = last_key
                 else:
@@ -540,10 +568,13 @@ def build_mha_v4(
             result = corrected
 
         denom = result[1]
-        if const_expr((SPARSE and not SOL) or HAS_LENGTHS or THD):
+        if const_expr((SPARSE and not SOL) or HAS_LENGTHS or THD or SPLIT):
             denom = (steps == fx.Int64(0)).select(c_one_f, denom)
-        if const_expr(BLOCK_CAUSAL):
-            empty = pos < fx.Int64(0)
+        if const_expr(BLOCK_CAUSAL or (CAUSAL and SPLIT)):
+            if const_expr(SPLIT):
+                empty = (remaining <= fx.Int64(0)) | (steps == fx.Int64(0))
+            else:
+                empty = pos < fx.Int64(0)
             denom = empty.select(c_one_f, denom)
             inverse = empty.select(c_zero_f, c_one_f / denom)
         else:
@@ -551,15 +582,17 @@ def build_mha_v4(
         inv = Vec.from_elements([inverse], fx.Float32).broadcast_to(8)
         if q_in_bounds:
             for dc in range_constexpr(D_CHUNKS):
-                out = Vec(result[2 + dc] * inv).to(elem_dtype)
-                global_view(o_ptr, q_offset + dc * 16 + klane * 8, 8).store(out)
+                out = Vec(result[2 + dc] * inv)
+                if const_expr(not SPLIT):
+                    out = out.to(elem_dtype)
+                global_view(o_ptr, out_offset + dc * 16 + klane * 8, 8).store(out)
 
         if const_expr(RETURN_LSE):
             log_sum = fx.Float32(fx.rocdl.log(T.f32, fx.Float32(denom).ir_value()))
             lse = (result[0] * c_sm_scale_log2e + log_sum) * fx.Float32(LN2)
-            if const_expr((SPARSE and not SOL) or HAS_LENGTHS or THD):
+            if const_expr((SPARSE and not SOL) or HAS_LENGTHS or THD or SPLIT):
                 lse = (steps == fx.Int64(0)).select(c_neg_inf, lse)
-            if const_expr(BLOCK_CAUSAL):
+            if const_expr(BLOCK_CAUSAL or (CAUSAL and SPLIT)):
                 lse = empty.select(c_neg_inf, lse)
             if q_in_bounds & (klane == fx.Uint64(0)):
                 offset = lse_start + q_row
@@ -593,7 +626,7 @@ def build_mha_v4(
         tiles = (fx.Uint64(extent) + BLOCK_M - 1) // BLOCK_M
         if const_expr(ORDERED):
             tiles = ((fx.Uint64(m) + Q_TILE - 1) // Q_TILE) * (Q_TILE // BLOCK_M)
-        grid = fx.Uint64(batch_size) * NUM_HEADS * tiles
+        grid = fx.Uint64(batch_size) * NUM_HEADS * tiles * kv_splits
         attrs = {
             "rocdl.waves_per_eu": waves,
             "rocdl.flat_work_group_size": f"{BLOCK_SIZE},{BLOCK_SIZE}",

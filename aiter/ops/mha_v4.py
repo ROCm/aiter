@@ -1168,7 +1168,7 @@ def _mha_v4_fwd_launch(
     if _is_gfx1201(q):
         from aiter.ops.flydsl.mha_v4 import _launch_mha_v4_bf16
 
-        _check_gfx1201_bf16(q_format, k_format, v_format, kv_splits)
+        _check_gfx1201_bf16(q_format, k_format, v_format)
         _check_gfx1201_pack(v_pack, q_scale_mode, k_scale_mode, v_scale_mode)
         _launch_mha_v4_bf16(
             q,
@@ -1179,6 +1179,7 @@ def _mha_v4_fwd_launch(
             softmax_scale,
             seqlens_k=seqlens_k,
             causal_block=causal_block,
+            kv_splits=kv_splits,
         )
         return
     _fmha_v4_fwd(
@@ -1322,7 +1323,7 @@ def _mha_v4_fwd_sparse_launch(
         _validate_gfx1201_lut(
             q, k, kv_block_indices, lut_start, lut_count, q_tile, kv_tile
         )
-        _check_gfx1201_bf16(q_format, k_format, v_format, 1)
+        _check_gfx1201_bf16(q_format, k_format, v_format)
         _check_gfx1201_pack(v_pack, q_scale_mode, k_scale_mode, v_scale_mode)
         _launch_mha_v4_bf16(
             q,
@@ -1460,6 +1461,7 @@ def _mha_v4_fwd_thd_launch(
             cu_seqlens=cu_seqlens,
             max_seqlen=min(max_seqlen, q.shape[0]),
             causal_block=int(causal),
+            kv_splits=kv_splits,
         )
         if dst is not out:
             out.copy_(dst)
@@ -1634,7 +1636,7 @@ def _mha_v4_fwd_sol_launch(
     if _is_gfx1201(q):
         from aiter.ops.flydsl.mha_v4 import _launch_mha_v4_bf16
 
-        _check_gfx1201_bf16(q_format, k_format, v_format, 1)
+        _check_gfx1201_bf16(q_format, k_format, v_format)
         _check_gfx1201_pack(v_pack, q_scale_mode, k_scale_mode, v_scale_mode)
         if (
             kv_range_tokens
@@ -1885,11 +1887,34 @@ def _is_gfx1201(q: Tensor) -> bool:
     return q.is_cuda and get_gfx() == "gfx1201" and arch_info.get_arch() == "gfx1201"
 
 
-def _check_gfx1201_bf16(q_format, k_format, v_format, kv_splits):
-    if (q_format, k_format, v_format) != (AttentionFormat.BF16,) * 3 or kv_splits != 1:
-        raise NotImplementedError(
-            "gfx1201 MHA v4 requires BF16 operands and kv_splits=1"
+def _check_gfx1201_bf16(q_format, k_format, v_format):
+    if (q_format, k_format, v_format) != (AttentionFormat.BF16,) * 3:
+        raise NotImplementedError("gfx1201 MHA v4 requires BF16 operands")
+
+
+def _gfx1201_dense_splits(q, k, kv_splits, causal):
+    if kv_splits == "auto":
+        return mha_v4_kv_splits(
+            q.shape[0],
+            q.shape[1],
+            q.shape[2],
+            k.shape[1],
+            q.device,
+            ragged=True,
+            causal=causal,
         )
+    # Each split should have at least one KV tile on the padded sequence.
+    tile = 32 if q.shape[-1] == MHA_V4_HD256 else 64
+    most = max(k.shape[1] // tile, 1)
+    if (
+        isinstance(kv_splits, bool)
+        or not isinstance(kv_splits, int)
+        or not 1 <= kv_splits <= most
+    ):
+        raise ValueError(
+            f'gfx1201 kv_splits must be an integer in [1, {most}] or "auto"'
+        )
+    return kv_splits
 
 
 def _lse_unsupported(
@@ -1997,7 +2022,7 @@ def _causal_kv_tile(
             f'kv_splits must be a positive int or "auto", got {kv_splits!r}'
         )
     if _is_gfx1201(q):
-        # The BF16 kernel has no manifest row and always runs a single slice.
+        # The BF16 kernel validates its split count separately from manifest rows.
         if head_dim != MHA_V4_HD256:
             raise NotImplementedError("gfx1201 causal BF16 BSHD requires D=256")
         return None
@@ -2259,7 +2284,6 @@ def mha_v4_packed(
             q_format,
             k_format,
             v_format,
-            kv_splits,
         )
     if q.dim() != 4 or k.dim() != 4 or v.dim() != 4:
         raise ValueError("MHA v4 expects BSHD Q, K, and V tensors")
@@ -2333,7 +2357,9 @@ def mha_v4_packed(
             kv_splits,
             zero_means_auto=True,
         )
-        if kv_splits in ("auto", _KV_SPLITS_AT_LAUNCH):
+        if _is_gfx1201(q):
+            slices = _gfx1201_dense_splits(q, k, kv_splits, causal)
+        elif kv_splits in ("auto", _KV_SPLITS_AT_LAUNCH):
             slices = mha_v4_kv_splits(
                 batch,
                 query_length,
@@ -2351,6 +2377,8 @@ def mha_v4_packed(
             )
         else:
             slices = kv_splits
+    elif _is_gfx1201(q) and lut is None and causal_block == 1:
+        slices = _gfx1201_dense_splits(q, k, kv_splits, causal)
     elif causal_block != 1 or kv_splits != 1:
         raise ValueError(
             "causal_block and kv_splits shape mha_v4_packed's causal launch; pass causal=True"
@@ -2409,7 +2437,10 @@ def mha_v4_packed(
     elif lut is None:
         # The launcher writes slice i of batch b as batch b * slices + i of the partials, the
         # layout lse_merge folds.
-        partial_out = out.new_empty((batch * slices, *out.shape[1:]))
+        partial_out = out.new_empty(
+            (batch * slices, *out.shape[1:]),
+            dtype=torch.float32 if _is_gfx1201(q) else out.dtype,
+        )
         partial_lse = torch.empty(
             (batch * slices, query_heads, query_length),
             dtype=torch.float32,
@@ -2421,7 +2452,7 @@ def mha_v4_packed(
             *launch_args[7:],
             seqlens_k,
             partial_lse,
-            causal_block,
+            causal_block if causal else 0,
             slices,
         )
         _merge_kv_splits(partial_out, partial_lse, out, lse)
@@ -3321,7 +3352,7 @@ def _resolve_thd_kv_splits(
     q_tiles = -(-max_seqlen // _MHA_V4_Q_TILE)
     q_groups, most = ((q_tiles + 1) // 2, q_tiles + 1) if causal else (q_tiles, q_tiles)
     if kv_splits == "auto":
-        if _lse_unsupported(q_format, v_format) is not None:
+        if not _is_gfx1201(q) and _lse_unsupported(q_format, v_format) is not None:
             return 1
         work_groups = (cu_seqlens.numel() - 1) * q.shape[1] * q_groups
         cus = torch.cuda.get_device_properties(q.device).multi_processor_count
@@ -3332,7 +3363,8 @@ def _resolve_thd_kv_splits(
         )
     if kv_splits == 1:
         return 1
-    _check_lse_capable(q_format, v_format)
+    if not _is_gfx1201(q):
+        _check_lse_capable(q_format, v_format)
     if kv_splits > most:
         raise ValueError(
             f"kv_splits={kv_splits} must leave every slice at least one {_MHA_V4_Q_TILE}-key "
@@ -3373,8 +3405,6 @@ def _mha_v4_thd(
         )
     _check_head_dim(q.shape[-1], q_format, v_format, False, "mha_v4", False)
     if _is_gfx1201(q):
-        if kv_splits != 1:
-            raise NotImplementedError("gfx1201 THD requires kv_splits=1")
         if q.shape[-1] != MHA_V4_HD256:
             raise ValueError("gfx1201 THD requires head dimension 256")
         if (
@@ -3532,7 +3562,7 @@ def mha_v4(
     for Q and K alike by int32 ``cu_seqlens`` ``[batch + 1]``, with ``max_seqlen`` the longest
     document. ``causal`` then keeps each query to its document's keys up to its own row. For
     all-BF16 operands at head dimension 256, without ``block_mask`` or ``seqlens_k``.
-    GFX1201 supports both THD masks with ``kv_splits=1``. GFX950 also supports splitting.
+    GFX1201 and GFX950 support splitting with either THD mask.
     ``out`` is shaped like Q and the LSE is ``[Hq, total]``. Token offsets are 64-bit, so a pack
     may exceed 4 GiB. ``kv_splits`` here slices each work-group's key walk inside the one launch,
     so a count has nothing to divide: a slice keeps at least 256 keys of the longest document's
@@ -3613,7 +3643,6 @@ def mha_v4(
             q_format,
             k_format,
             v_format,
-            kv_splits,
         )
     _check_head_dim(
         q.shape[-1],
@@ -3627,7 +3656,11 @@ def mha_v4(
     # A causal row slices the keys inside its launch, so the count goes to the launcher, which
     # picks an "auto" one itself, and nothing is folded into the batch here.
     slices = 1
-    if causal:
+    if _is_gfx1201(q) and not sparse:
+        # The packed launcher partitions keys directly, including ragged batches.
+        slices = kv_splits
+        kv_splits = 1
+    elif causal:
         _causal_kv_tile(
             q,
             q_format,

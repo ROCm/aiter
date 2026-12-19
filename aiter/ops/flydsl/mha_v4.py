@@ -30,6 +30,7 @@ def _get_kernel(
     jensen,
     thd,
     causal_block,
+    kv_splits,
 ):
     # Keep compiled handles local to the device that compiled them.
     return build_mha_v4(
@@ -49,6 +50,7 @@ def _get_kernel(
         jensen,
         thd,
         causal_block,
+        kv_splits,
     )
 
 
@@ -89,6 +91,7 @@ def _launch_mha_v4_bf16(
     cu_seqlens=None,
     max_seqlen=None,
     causal_block=0,
+    kv_splits=1,
     lut=None,
     q_tile=0,
     kv_tile=64,
@@ -107,7 +110,12 @@ def _launch_mha_v4_bf16(
     causal_block = min(causal_block, n)
     if not q.is_cuda or any(t.device != q.device for t in (k, v, out)):
         raise ValueError("MHA v4 requires tensors on the same GPU")
-    if any(t.dtype != torch.bfloat16 or not t.is_contiguous() for t in (q, k, v, out)):
+    if kv_splits < 1 or (kv_splits > 1 and (lut is not None or lse is None)):
+        raise ValueError("KV splits require dense attention and partial LSE")
+    output_dtype = torch.float32 if kv_splits > 1 else torch.bfloat16
+    if out.dtype != output_dtype or not out.is_contiguous():
+        raise ValueError("Expected contiguous BF16 output or FP32 split partials")
+    if any(t.dtype != torch.bfloat16 or not t.is_contiguous() for t in (q, k, v)):
         raise ValueError("gfx1201 MHA v4 requires contiguous BF16 tensors")
     if d not in (128, 256) or min(batch, m, n, hq, hk) <= 0:
         raise ValueError("gfx1201 MHA v4 requires nonempty tensors with D=128 or D=256")
@@ -117,11 +125,11 @@ def _launch_mha_v4_bf16(
         k.shape != (batch, n, hk, d)
         or k.shape != v.shape
         or hq % hk
-        or out.shape != q.shape
+        or out.shape != (batch * kv_splits, m, hq, d)
     ):
         raise ValueError("Incompatible MHA v4 shapes")
     if lse is not None and (
-        lse.shape != (batch, hq, m)
+        lse.shape != (batch * kv_splits, hq, m)
         or lse.device != q.device
         or lse.dtype != torch.float32
         or not lse.is_contiguous()
@@ -144,7 +152,7 @@ def _launch_mha_v4_bf16(
     groups = (rows + tile[0] - 1) // tile[0]
     if order is not None:
         groups = ((m + q_tile - 1) // q_tile) * (q_tile // tile[0])
-    if max(m, n, batch * hq * groups) >= 2**31:
+    if max(m, n, batch * hq * groups * kv_splits) >= 2**31:
         raise ValueError("MHA v4 dimensions exceed the gfx1201 launch limits")
     with torch.cuda.device(q.device):
         # Fully contiguous slices can still have a misaligned storage offset.
@@ -170,6 +178,7 @@ def _launch_mha_v4_bf16(
             mean_k_var is not None,
             thd,
             causal_block,
+            kv_splits,
         )
         # A zero-capacity LUT has no columns and never dereferences indices.
         dummy = dst
