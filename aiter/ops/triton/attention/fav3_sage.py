@@ -13,6 +13,7 @@ from aiter.ops.triton._triton_kernels.attention.fav3_sage_attention import (
     map_dims,
     sage_fwd,
 )
+from aiter.ops.triton.attention.fav3_sage_gfx1201 import try_flydsl_sage
 from aiter.ops.triton.quant.sage_attention_quant_wrappers import sage_quant
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.config_utils import (
@@ -138,6 +139,7 @@ class _FAv3SageWrapperFunc(torch.autograd.Function):
         batch, seqlen_q, num_q_heads, head_dim = map_dims(q.shape, bshd_map)
         _, seqlen_k, num_kv_heads, _ = map_dims(k.shape, bshd_map)
 
+        wrapper_config = config
         if config is None:
             config = get_sage_fwd_configs()
 
@@ -184,6 +186,27 @@ class _FAv3SageWrapperFunc(torch.autograd.Function):
             v_dtype_max = torch.finfo(v_dtype).max
         else:
             raise ValueError(f"v_dtype must be FP8, FP16 or BF16, got {v_dtype}")
+
+        if (
+            not q_smooth
+            and not hadamard_rotation
+            and not use_block_sparse
+            and tuple(window_size) == (-1, -1)
+        ):
+            result = try_flydsl_sage(
+                q,
+                k,
+                v,
+                layout=layout,
+                causal=causal,
+                return_lse=return_lse,
+                v_dtype=v_dtype,
+                config=wrapper_config,
+                sm_scale=softmax_scale,
+                smooth_k=smooth_k,
+            )
+            if result is not None:
+                return result
 
         sq_result = sage_quant(
             q,
@@ -312,6 +335,11 @@ def fav3_sage_wrapper_func(
     """
     SageAttention v1 high-precision entry point.
 
+    On gfx1201, eager calls select FlyDSL or Triton by shape. Set
+    AITER_SAGE_GFX1201_FLYDSL=0 for Triton or 1 to request FlyDSL for any
+    supported shape. Without an explicit config the fused FlyDSL path uses
+    its own quantization blocks. Pass a config to fix the scale grouping.
+
     This function accepts high-precision (BF16/FP32) tensors and internally
     quantizes them to Int8/BF16 for computation. The output and gradients remain
     in high precision (FP32 for output, input dtype for gradients).
@@ -430,6 +458,10 @@ def fav3_sage_func(
     """
     SageAttention v1.
 
+    On gfx1201, use scale blocks that match the supplied config or the
+    current default. AITER_SAGE_GFX1201_FLYDSL selects the same eager
+    backend policy as fav3_sage_wrapper_func.
+
     Args:
         q: Query tensor [batch, seqlen, num_q_heads, head_dim] (int8)
         k: Key tensor [batch, seqlen, num_kv_heads, head_dim] (int8)
@@ -487,6 +519,20 @@ def fav3_sage_func(
 
     assert q_descale.shape == (batch, nheads_q, num_q_blocks)
     assert k_descale.shape == (batch, nheads_k, num_k_blocks)
+    if bias is None and not use_block_sparse and tuple(window_size) == (-1, -1):
+        result = try_flydsl_sage(
+            q,
+            k,
+            v,
+            layout=layout,
+            causal=causal,
+            return_lse=return_lse,
+            v_dtype=v.dtype,
+            config=config,
+            scales=(q_descale, k_descale, v_descale),
+        )
+        if result is not None:
+            return result if return_lse else (result, None)
 
     # --- 4. Output Allocation ---
     out_dtype = torch.bfloat16
