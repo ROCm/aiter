@@ -17,6 +17,8 @@ void wv_splitk_small_fp16_bf16_wrapper(aiter_tensor_t& in_a,
                                        const int64_t N_in,
                                        const int64_t CuCount);
 
+void skinny_small_m_bf16_wrapper(aiter_tensor_t& in_w, aiter_tensor_t& in_x, aiter_tensor_t& out_y);
+
 void LLMM1(aiter_tensor_t& in_a, aiter_tensor_t& in_b, aiter_tensor_t& out_c, const int64_t rows_per_block);
 
 void wvSplitKQ(aiter_tensor_t& in_a,
