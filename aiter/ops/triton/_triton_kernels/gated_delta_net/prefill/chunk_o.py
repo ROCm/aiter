@@ -170,7 +170,7 @@ def chunk_fwd_kernel_o(
     b_v = _bp_ld2d(v, T, V, H * V, 1, i_t * BT, i_v * BV, BT, BV)
     # to fix mma -> mma layout conversion
     # already solved by triton v3.2 or higher
-    b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
+    b_o = b_o * scale + tl.dot((b_A * scale).to(b_v.dtype), b_v)
     _bp_st2d(
         o,
         T,
@@ -373,11 +373,11 @@ def chunk_bwd_kernel_dqkwg(
         )
 
     else:
-        b_ds = tl.where(m_A, b_ds, 0)
+        b_dq = b_dq * scale
+        b_ds = tl.where(m_A, b_ds, 0) * scale
         b_ds = b_ds.to(b_k.dtype)
         b_dq = tl.dot(b_ds, b_k, acc=b_dq)
-        b_dk += tl.dot(tl.trans(b_ds), b_q) * scale
-        b_dq *= scale
+        b_dk = tl.dot(tl.trans(b_ds), b_q, acc=b_dk)
         _bp_st2d(
             dq, T, K, H * K, 1, i_t * BT, i_k * BK, b_dq.to(dq.dtype.element_ty), BT, BK
         )
@@ -726,7 +726,7 @@ def chunk_fwd_kernel_o_opt(
 
     b_v = _bp_ld2d(v, T, V, V, 1, i_t * BT, i_v * BV, BT, BV)
 
-    b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
+    b_o = b_o * scale + tl.dot((b_A * scale).to(b_v.dtype), b_v)
     _bp_st2d(o, T, V, H * V, 1, i_t * BT, i_v * BV, b_o.to(o.dtype.element_ty), BT, BV)
 
 
@@ -916,7 +916,7 @@ def chunk_fwd_kernel_o_opt_vk(
 
     b_v = _bp_ld2d(v, T, V, V, 1, i_t * BT, i_v * BV, BT, BV)
 
-    b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
+    b_o = b_o * scale + tl.dot((b_A * scale).to(b_v.dtype), b_v)
     _bp_st2d(o, T, V, H * V, 1, i_t * BT, i_v * BV, b_o.to(o.dtype.element_ty), BT, BV)
 
 
