@@ -103,6 +103,8 @@ struct MlaMetadataV1KernelParameter
     // XCDs the part exposes; 1 disables the XCD grouping below. Workgroup -> XCD is round-robin.
     int32_t num_xcd;
     bool xcd_lane_works;
+    // Parallel planner: write whole-row plans in closed form (see mla_v12_plan_whole_rows).
+    bool whole_rows;
     int32_t fixed_over_head_num_blocks;
     int32_t tail_done_threshold;
 };
