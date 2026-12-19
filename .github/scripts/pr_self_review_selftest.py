@@ -62,6 +62,100 @@ class RequestAPI:
         return response
 
 
+HEAD = "head0000000"
+HEAVY_CI = "Aiter Heavy CI Status"
+
+
+def completed(name: str, conclusion: str = "success") -> dict[str, str]:
+    return {"name": name, "status": "completed", "conclusion": conclusion}
+
+
+def heavy_ci_pr(number: int, paths: list[str], **responses: Any) -> RequestAPI:
+    """A ready pull request with answered self-review sections and passing
+    Black, Ruff and dependency checks. Its Aiter Test Gate check run was
+    skipped, as it is on every head before a maintainer applies run-ci."""
+    return RequestAPI(
+        {
+            f"pulls/{number}": {
+                "head": {"sha": HEAD, "ref": "feature"},
+                "html_url": f"https://example/pr/{number}",
+                "draft": False,
+                "title": "change",
+                "user": {"login": "alice"},
+                "labels": [],
+                "body": valid_body(HEAD),
+            },
+            f"pulls/{number}/files": [
+                {"filename": path, "status": "modified"} for path in paths
+            ],
+            "graphql": {
+                "repository": {
+                    "pullRequest": {
+                        "headRefOid": HEAD,
+                        "reviews": {"nodes": []},
+                        "reviewThreads": {"nodes": []},
+                    }
+                }
+            },
+            f"commits/{HEAD}/check-runs?filter=latest&per_page=100": {
+                "check_runs": [
+                    completed("Check Code Style with Black"),
+                    completed("Check Code Style with Ruff"),
+                    completed("Check Repository Dependency"),
+                    completed("Aiter Test Gate", "skipped"),
+                ]
+            },
+            **responses,
+        }
+    )
+
+
+def run_ci_approved(number: int) -> dict[str, Any]:
+    return {
+        f"issues/{number}/timeline": [
+            {
+                "id": 1,
+                "event": "labeled",
+                "label": {"name": "run-ci"},
+                "actor": {"login": "maintainer"},
+                "created_at": "2026-01-01T00:00:01Z",
+            }
+        ],
+        f"commits/{HEAD}/statuses": [
+            {
+                "id": 2,
+                "context": "ci/aiter-run-ci-approved",
+                "state": "success",
+                "creator": {"login": "github-actions[bot]"},
+                "created_at": "2026-01-01T00:00:02Z",
+            }
+        ],
+    }
+
+
+def aiter_test_runs(*runs: tuple) -> dict[str, Any]:
+    """Workflow runs on HEAD, newest first: (id, status, jobs), or (id, status, jobs,
+    workflow name) for a workflow other than Aiter Test."""
+    responses: dict[str, Any] = {
+        f"actions/runs?head_sha={HEAD}&per_page=100": {
+            "workflow_runs": [
+                {
+                    "id": run_id,
+                    "name": name[0] if name else "Aiter Test",
+                    "event": "pull_request",
+                    "status": status,
+                    "html_url": f"https://example/run/{run_id}",
+                    "created_at": f"2026-01-01T00:00:{len(runs) - index:02d}Z",
+                }
+                for index, (run_id, status, _, *name) in enumerate(runs)
+            ]
+        }
+    }
+    for run_id, _, jobs, *_ in runs:
+        responses[f"actions/runs/{run_id}/jobs?per_page=100&page=1"] = {"jobs": jobs}
+    return responses
+
+
 class PRSelfReviewSelftest(unittest.TestCase):
     def test_review_events_use_read_only_signal_workflow(self) -> None:
         privileged = (WORKFLOWS / "pr-self-review.yml").read_text()
@@ -158,114 +252,223 @@ class PRSelfReviewSelftest(unittest.TestCase):
         result = gate.evaluate(unavailable, 7, "shadow")
         self.assertTrue(result.ci_unavailable)
         self.assertTrue(result.ci_pending)
-        self.assertEqual(set(result.ci.values()), {"unavailable"})
-
-    def test_gpu_gate_not_required_for_ci_only_changes(self) -> None:
-        ci_only = gate.required_checks(
-            [".github/workflows/x.yml", "docs/gate.md", "CONTRIBUTE.md"]
+        self.assertEqual(
+            {result.ci[name] for name in gate.REQUIRED_CHECKS}, {"unavailable"}
         )
-        self.assertNotIn("Aiter Test Gate", ci_only)
-        self.assertEqual(set(ci_only), {"Black", "Ruff", "Repository dependency"})
 
-        mixed = gate.required_checks([".github/workflows/x.yml", "aiter/ops/x.py"])
-        self.assertIn("Aiter Test Gate", mixed)
-
-        self.assertEqual(set(gate.required_checks([])), set(gate.REQUIRED_CHECKS))
-
-    def test_ci_only_pr_becomes_ready_without_gpu_gate(self) -> None:
-        api = RequestAPI(
-            {
-                "pulls/9": {
-                    "head": {"sha": "head0000000"},
-                    "html_url": "https://example/pr/9",
-                    "draft": False,
-                    "user": {"login": "alice"},
-                    "body": valid_body("head0000000"),
+    def test_heavy_ci_row_follows_the_aiter_heavy_ci_status_evaluator(self) -> None:
+        # Every case has the skipped Aiter Test Gate check run of heavy_ci_pr:
+        # the verdict must come from the evaluator behind the required status.
+        gpu = ["aiter/ops/matmul.py"]
+        cases = (
+            # label, paths, responses, heavy CI row, title, enforce state
+            (
+                "waiting for a maintainer's run-ci",
+                gpu,
+                {},
+                "awaiting run-ci",
+                "# READY FOR HUMAN REVIEW",
+                "success",
+            ),
+            (
+                "paths that need no heavy CI",
+                [".github/workflows/x.yml", "docs/gate.md", "LICENSE"],
+                {},
+                "passed",
+                "# READY FOR HUMAN REVIEW",
+                "success",
+            ),
+            (
+                "a repeat run skipped after heavy CI passed",
+                gpu,
+                {
+                    **run_ci_approved(1),
+                    **aiter_test_runs(
+                        (702, "completed", [completed("Aiter Test Gate", "skipped")]),
+                        (
+                            701,
+                            "completed",
+                            [
+                                completed("Aiter Test Gate"),
+                                completed("Standard Test Results"),
+                            ],
+                        ),
+                    ),
                 },
-                "pulls/9/files": [
-                    {"filename": ".github/workflows/x.yml", "status": "modified"},
-                    {"filename": "docs/gate.md", "status": "modified"},
-                ],
-                "graphql": {
-                    "repository": {
-                        "pullRequest": {
-                            "headRefOid": "head0000000",
-                            "reviews": {"nodes": []},
-                            "reviewThreads": {"nodes": []},
-                        }
-                    }
+                "passed",
+                "# READY FOR HUMAN REVIEW",
+                "success",
+            ),
+            (
+                "heavy CI failed",
+                gpu,
+                {
+                    **run_ci_approved(1),
+                    **aiter_test_runs(
+                        (701, "completed", [completed("Aiter Test Gate", "failure")])
+                    ),
                 },
-                "commits/head0000000/check-runs?filter=latest&per_page=100": {
-                    "check_runs": [
-                        {
-                            "name": "Black",
-                            "status": "completed",
-                            "conclusion": "success",
-                        },
-                        {
-                            "name": "Ruff",
-                            "status": "completed",
-                            "conclusion": "success",
-                        },
-                        {
-                            "name": "Check Repository Dependency",
-                            "status": "completed",
-                            "conclusion": "success",
-                        },
-                    ]
+                "failed",
+                "# NOT READY FOR HUMAN REVIEW",
+                "failure",
+            ),
+            (
+                "Triton CI failed after Aiter heavy CI passed",
+                ["aiter/ops/triton/gemm.py"],
+                {
+                    **run_ci_approved(1),
+                    **aiter_test_runs(
+                        (
+                            702,
+                            "completed",
+                            [completed("Triton Test Results", "failure")],
+                            "Triton Test",
+                        ),
+                        (
+                            701,
+                            "completed",
+                            [
+                                completed("Aiter Test Gate"),
+                                completed("Standard Test Results"),
+                            ],
+                        ),
+                    ),
                 },
-            }
+                "failed",
+                "# NOT READY FOR HUMAN REVIEW",
+                "failure",
+            ),
+            (
+                "heavy CI state unreadable",
+                gpu,
+                {
+                    **run_ci_approved(1),
+                    f"actions/runs?head_sha={HEAD}&per_page=100": gate.APIError(
+                        "runs unavailable"
+                    ),
+                },
+                "unavailable",
+                "# CI IN PROGRESS",
+                "pending",
+            ),
         )
-        result = gate.evaluate(api, 9, "shadow")
-        self.assertEqual(set(result.ci), {"Black", "Ruff", "Repository dependency"})
-        self.assertFalse(result.ci_pending)
-        self.assertTrue(gate.render(result).startswith("# READY FOR HUMAN REVIEW"))
+        for label, paths, responses, row, title, state in cases:
+            with self.subTest(label=label):
+                result = gate.evaluate(heavy_ci_pr(1, paths, **responses), 1, "enforce")
+                body = gate.render(result)
+                self.assertTrue(body.startswith(title), body.partition("\n")[0])
+                self.assertEqual(result.state(), state)
+                self.assertEqual(result.ci.get(HEAVY_CI), row)
+                self.assertNotIn("Aiter Test Gate", result.ci)
+                self.assertEqual(result.ci_unavailable, row == "unavailable")
+                self.assertEqual(
+                    gate.should_write("pull_request_target", result),
+                    title != "# CI IN PROGRESS",
+                )
+                self.assertEqual("`run-ci`" in body, row == "awaiting run-ci")
 
-    def test_gpu_pr_still_waits_for_the_aiter_test_gate(self) -> None:
-        api = RequestAPI(
-            {
-                "pulls/10": {
-                    "head": {"sha": "head0000000"},
-                    "html_url": "https://example/pr/10",
-                    "draft": False,
-                    "user": {"login": "alice"},
-                    "body": valid_body("head0000000"),
-                },
-                "pulls/10/files": [
-                    {"filename": "aiter/ops/matmul.py", "status": "modified"}
-                ],
-                "graphql": {
-                    "repository": {
-                        "pullRequest": {
-                            "headRefOid": "head0000000",
-                            "reviews": {"nodes": []},
-                            "reviewThreads": {"nodes": []},
-                        }
-                    }
-                },
-                "commits/head0000000/check-runs?filter=latest&per_page=100": {
-                    "check_runs": [
-                        {
-                            "name": "Black",
-                            "status": "completed",
-                            "conclusion": "success",
-                        },
-                        {
-                            "name": "Ruff",
-                            "status": "completed",
-                            "conclusion": "success",
-                        },
-                        {
-                            "name": "Check Repository Dependency",
-                            "status": "completed",
-                            "conclusion": "success",
-                        },
-                    ]
-                },
-            }
+    def test_heavy_ci_of_a_newer_head_concludes_nothing(self) -> None:
+        # The evaluator reads the pull request again; here a push landed in
+        # between, and the new head waits for run-ci.
+        newer = heavy_ci_pr(1, ["aiter/ops/matmul.py"])
+        newer.responses["pulls/1"] = {
+            **newer.responses["pulls/1"],
+            "head": {"sha": "newhead0000", "ref": "feature"},
+        }
+        result = gate.evaluate(
+            heavy_ci_pr(1, ["aiter/ops/matmul.py"]), 1, "enforce", newer
+        )
+        self.assertEqual(result.ci[HEAVY_CI], "pending")
+        self.assertTrue(gate.render(result).startswith("# CI IN PROGRESS"))
+        self.assertEqual(result.state(), "pending")
+
+    def test_status_description_names_the_run_ci_wait(self) -> None:
+        result = gate.Result(
+            head_sha="head",
+            pr_url="https://example/pr/1",
+            draft=False,
+            mode="enforce",
+            question="Why?",
+            ci={
+                **{name: "passed" for name in gate.REQUIRED_CHECKS},
+                HEAVY_CI: "awaiting run-ci",
+            },
+        )
+        for mode in ("enforce", "shadow"):
+            with self.subTest(mode=mode):
+                result.mode = mode
+                api = RequestAPI({"commits/head/statuses?per_page=100": []})
+                gate.post_status(
+                    api, "head", result, "https://example/comment", "aiter-bot"
+                )
+                path, method, body = api.requests[-1]
+                self.assertEqual((path, method), ("statuses/head", "POST"))
+                self.assertEqual(body["state"], "success")
+                self.assertIn("maintainer's run-ci", body["description"])
+
+    def test_heavy_ci_is_read_with_the_workflow_token(self) -> None:
+        clients: dict[str, RequestAPI] = {}
+
+        def client(repo: str, token: str) -> RequestAPI:
+            clients[token] = heavy_ci_pr(1, ["aiter/ops/matmul.py"])
+            return clients[token]
+
+        readers: list[Any] = []
+
+        def evaluate_status(api: Any, number: int) -> tuple[str, str, str, str]:
+            readers.append(api)
+            return "success", "Aiter heavy CI passed", "", HEAD
+
+        env = {
+            "PR_NUMBER": "1",
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "AITER_BOT_TOKEN": "pat",
+            "GH_TOKEN": "workflow",
+            "SELF_REVIEW_MODE": "shadow",
+        }
+        with (
+            patch.dict(gate.os.environ, env),
+            patch.object(gate, "GitHub", side_effect=client),
+            patch.object(gate.heavy_ci, "evaluate_status", side_effect=evaluate_status),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(gate.main([]), 0)
+        self.assertEqual(readers, [clients["workflow"]])
+
+    def test_workflows_follow_the_heavy_ci_evaluator(self) -> None:
+        # The verdict changes when Aiter Test or Triton Test completes, so the
+        # review must run again then.
+        privileged = (WORKFLOWS / "pr-self-review.yml").read_text()
+        triggers = re.search(r"(?m)^    workflows: \[(.*)\]$", privileged)
+        self.assertIsNotNone(triggers)
+        for workflow in (
+            gate.heavy_ci.AITER_TEST_WORKFLOW,
+            gate.heavy_ci.TRITON_TEST_WORKFLOW,
+        ):
+            self.assertIn(workflow, triggers.group(1).split(", "))
+        self.assertRegex(privileged, r"(?m)^  actions: read$")
+
+        # The selftest must run when a script the gate imports changes.
+        selftest = (WORKFLOWS / "pr-self-review-selftest.yml").read_text()
+        local = {
+            Path(module.__file__).name
+            for module in list(sys.modules.values())
+            if Path(getattr(module, "__file__", None) or "/").parent == SCRIPT.parent
+        }
+        self.assertIn("aiter_heavy_ci_status.py", local)
+        for name in local:
+            with self.subTest(script=name):
+                self.assertEqual(selftest.count(f"'.github/scripts/{name}'"), 2)
+
+    def test_gpu_pr_waits_while_heavy_ci_runs(self) -> None:
+        api = heavy_ci_pr(
+            10,
+            ["aiter/ops/matmul.py"],
+            **run_ci_approved(10),
+            **aiter_test_runs((701, "in_progress", [])),
         )
         result = gate.evaluate(api, 10, "shadow")
-        self.assertEqual(result.ci["Aiter Test Gate"], "missing")
+        self.assertEqual(result.ci[HEAVY_CI], "pending")
         self.assertTrue(result.ci_pending)
         self.assertTrue(gate.render(result).startswith("# CI IN PROGRESS"))
         # No event may turn incomplete evidence into a verdict; only a manual
@@ -289,7 +492,7 @@ class PRSelfReviewSelftest(unittest.TestCase):
         )
         self.assertTrue(gate.render(waiting).startswith("# WAITING ON AUTHOR"))
 
-        in_progress = gate.Result(**common, ci={**passed, "Aiter Test Gate": "missing"})
+        in_progress = gate.Result(**common, ci={**passed, HEAVY_CI: "missing"})
         self.assertTrue(gate.render(in_progress).startswith("# CI IN PROGRESS"))
 
         ready = gate.Result(**common, ci=passed)
@@ -299,7 +502,7 @@ class PRSelfReviewSelftest(unittest.TestCase):
         self.assertTrue(gate.render(failed).startswith("# NOT READY FOR HUMAN REVIEW"))
 
         incomplete = gate.Result(
-            **common, ci={**passed, "Ruff": "failed", "Aiter Test Gate": "missing"}
+            **common, ci={**passed, "Ruff": "failed", HEAVY_CI: "missing"}
         )
         self.assertTrue(gate.render(incomplete).startswith("# CI IN PROGRESS"))
 
@@ -405,7 +608,7 @@ class PRSelfReviewSelftest(unittest.TestCase):
                 "Black": "passed",
                 "Ruff": "passed",
                 "Repository dependency": "passed",
-                "Aiter Test Gate": "missing",
+                HEAVY_CI: "missing",
             },
         }
         missing_answers = gate.Result(
