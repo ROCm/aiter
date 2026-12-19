@@ -366,6 +366,11 @@ def moe_gemm_a8w4(
     # write-back. When out_mx_quant=True, returns (y_fp8, y_scale_ue8m0).
     # Requires SPLIT_K==1 and no scatter_indx (GEMM1-style).
     out_mx_quant: bool = False,
+    # Fused non-gated clamped squared-ReLU, relu(L * tanh(y / L)) ** 2 with
+    # L = relu2_tanh_clamp_limit, applied in the GEMM epilogue (after bias).
+    # Pairs with out_mx_quant=True to emit the next GEMM's MXFP8 input
+    # directly. Triton backend only; mutually exclusive with apply_swiglu.
+    relu2_tanh_clamp_limit: float | None = None,
     # External residual to fold into reduce_grouped writeback (saves the
     # standalone routed+shared elementwise add).
     residual=None,
@@ -403,6 +408,15 @@ def moe_gemm_a8w4(
             "gfx1250-strict",
         ), f"Gluon backend requires gfx1250, got {get_arch()}"
     use_gluon = backend == "gluon"
+    apply_relu2 = relu2_tanh_clamp_limit is not None
+    if apply_relu2:
+        assert (
+            not use_gluon
+        ), "relu2_tanh_clamp_limit is only supported by the triton backend"
+        assert (
+            not apply_swiglu
+        ), "relu2_tanh_clamp_limit and apply_swiglu are mutually exclusive"
+        assert relu2_tanh_clamp_limit > 0, "relu2_tanh_clamp_limit must be > 0"
     if preshuffled:
         assert (
             use_gluon
@@ -441,6 +455,9 @@ def moe_gemm_a8w4(
         config = get_kernel_config_gluon(M, N, K, routing_data, out_mx_quant)
     else:
         config = get_kernel_config_triton(M, N, K, routing_data, swizzle_mx_scale)
+    if apply_relu2:
+        # The activation is non-linear, so it must see the full-K sum.
+        config["split_k"] = 1
     # CDNA4 swizzle requires BLOCK_K % 256 == 0; some tuned small-K entries
     # pick BK<256 for utilization. Clamp only when swizzle is requested so
     # StridedLayout callers keep their tuned BK<256.
@@ -828,6 +845,8 @@ def moe_gemm_a8w4(
             stride_y_mx_m=stride_y_mx_m,
             stride_y_mx_n=stride_y_mx_n,
             HAS_MX_OUT=out_mx_quant,
+            APPLY_RELU2_TANH_CLAMP=apply_relu2,
+            relu2_limit=float(relu2_tanh_clamp_limit) if apply_relu2 else 1.0,
         )
 
     # MXFP8 emit path: scatter_indx is None and split_k==1, so we bypass
@@ -875,6 +894,11 @@ def moe_gemm_a8w4(
 # -----------------------------------------------------------------------------
 
 
+def relu2_tanh_clamp_torch(a, limit):
+    c = limit * torch.tanh(a.float() / limit)
+    return torch.relu(c).square()
+
+
 def swiglu_torch(a, alpha, limit, add_residual=True):
     a_gelu = a[..., ::2]
     if limit is not None:
@@ -903,6 +927,7 @@ def moe_gemm_torch(
     alpha=1.0,
     limit=1.0,
     add_residual=True,
+    relu2_tanh_clamp_limit=None,
 ):
     assert x.dtype.itemsize > 1
     assert w.dtype.itemsize > 1
@@ -934,6 +959,8 @@ def moe_gemm_torch(
             out += bias[i, :]
         if apply_swiglu:
             out = swiglu_torch(out, alpha, limit, add_residual)
+        if relu2_tanh_clamp_limit is not None:
+            out = relu2_tanh_clamp_torch(out, relu2_tanh_clamp_limit)
         if gammas is not None:
             out *= gammas[lo:hi, None]
         y[lo:hi, :] = out

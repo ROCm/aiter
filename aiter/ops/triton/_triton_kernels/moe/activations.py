@@ -17,6 +17,7 @@ _relu_repr = make_kernel_repr("moe_relu", [])
 _relu_grad_repr = make_kernel_repr("moe_relu_grad", [])
 _relu_sq_repr = make_kernel_repr("moe_relu_sq", [])
 _relu_sq_grad_repr = make_kernel_repr("moe_relu_sq_grad", [])
+_relu2_tanh_clamp_repr = make_kernel_repr("moe_relu2_tanh_clamp", [])
 
 
 @triton.jit(repr=_clip_repr)
@@ -110,6 +111,21 @@ def relu_sq(x):
 @triton.jit(repr=_relu_sq_grad_repr)
 def relu_sq_grad(x):
     return tl.where(x > 0, 2.0 * x, 0.0)
+
+
+@triton.jit(repr=_relu2_tanh_clamp_repr)
+def relu2_tanh_clamp(x, limit):
+    """Clamped squared ReLU: relu(limit * tanh(x / limit)) ** 2.
+
+    Non-gated MoE activation (e.g. Mistral 5 routed experts). The tanh
+    soft-clamp bounds the output to [0, limit**2].
+    """
+    x = x.to(tl.float32)
+    # tanh(y) = 2 * sigmoid(2y) - 1: maps to exp2 + rcp, cheaper in the GEMM
+    # epilogue than libdevice tanh and saturates cleanly for large |y|.
+    t = 2.0 * tl.sigmoid(x * (2.0 / limit)) - 1.0
+    r = tl.maximum(t * limit, 0.0)
+    return r * r
 
 
 _glu_fwd_repr = make_kernel_repr(

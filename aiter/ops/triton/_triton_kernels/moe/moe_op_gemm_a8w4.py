@@ -6,7 +6,10 @@ import triton
 import triton.language as tl
 
 from aiter.ops.triton._triton_kernels.common.pid_preprocessing import pid_grid
-from aiter.ops.triton._triton_kernels.moe.activations import _swiglu
+from aiter.ops.triton._triton_kernels.moe.activations import (
+    _swiglu,
+    relu2_tanh_clamp,
+)
 from aiter.ops.triton._triton_kernels.moe.quant_moe import _compute_static_fp8_quant
 from aiter.ops.triton._triton_kernels.quant.quant import _mxfp8_quant_op
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
@@ -142,6 +145,7 @@ _moe_gemm_a8w4_repr = make_kernel_repr(
         "SWIZZLE_MX_SCALE",
         "APPLY_SWIGLU",
         "HAS_MX_OUT",
+        "APPLY_RELU2_TANH_CLAMP",
     ],
 )
 
@@ -211,6 +215,11 @@ def _moe_gemm_a8w4(
     stride_y_mx_m=0,
     stride_y_mx_n=0,
     HAS_MX_OUT: tl.constexpr = False,
+    # Non-gated clamped squared-ReLU epilogue: relu(L * tanh(acc / L)) ** 2,
+    # applied after bias and before gammas / output quant (L = relu2_limit).
+    # Mutually exclusive with APPLY_SWIGLU; requires SPLIT_K == 1.
+    APPLY_RELU2_TANH_CLAMP: tl.constexpr = False,
+    relu2_limit=1.0,
 ):
     tl.assume(stride_y_k >= 0)
     tl.assume(stride_y_m >= 0)
@@ -478,6 +487,11 @@ def _moe_gemm_a8w4(
             "Activation reduction must be 1 if no activation fn is provided",
         )
         out = acc
+        if APPLY_RELU2_TANH_CLAMP:
+            tl.static_assert(
+                SPLIT_K == 1, "relu2_tanh_clamp epilogue requires SPLIT_K == 1"
+            )
+            out = relu2_tanh_clamp(out, relu2_limit)
     if Gammas is not None:
         gammas = tl.load(Gammas + start_m + offs_m, mask=mask_m, other=0.0)
         out *= gammas[:, None]
