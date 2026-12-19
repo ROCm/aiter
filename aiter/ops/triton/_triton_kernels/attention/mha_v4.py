@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+
+import triton
+import triton.language as tl
+
+from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
+
+
+@triton.jit
+def _dense_step(q, K, V, offsets, n, scale, acc, maximum, denom, N, MASK: tl.constexpr):
+    if MASK:
+        k = tl.load(K + offsets, mask=n[:, None] < N, other=0.0)
+    else:
+        k = tl.load(K + offsets)
+    scores = tl.dot(q, tl.trans(k)) * scale
+    if MASK:
+        scores = tl.where(n[None, :] < N, scores, -float("inf"))
+    peak = tl.maximum(maximum, tl.max(scores, 1))
+    alpha = tl.exp2(maximum - peak)
+    p = tl.exp2(scores - peak[:, None])
+    denom = denom * alpha + tl.sum(p, 1)
+    if MASK:
+        v = tl.load(V + offsets, mask=n[:, None] < N, other=0.0)
+    else:
+        v = tl.load(V + offsets)
+    acc = tl.dot(p.to(tl.bfloat16), v, acc * alpha[:, None])
+    return acc, peak, denom
+
+
+_repr = make_kernel_repr(
+    "_mha_v4_bf16_fwd",
+    [
+        "D",
+        "FULL_N",
+        "WIDE",
+        "WRITE_LSE",
+        "BLOCK_M",
+        "BLOCK_N",
+        "num_warps",
+        "num_stages",
+    ],
+)
+
+
+@triton.jit(repr=_repr)
+def _mha_v4_bf16_fwd(
+    Q,
+    K,
+    V,
+    Out,
+    Lse,
+    M,
+    N,
+    HQ,
+    GROUP,
+    softmax_scale,
+    D: tl.constexpr,
+    FULL_N: tl.constexpr,
+    WIDE: tl.constexpr,
+    WRITE_LSE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    index_ty: tl.constexpr = tl.int64 if WIDE else tl.int32
+    bh = tl.program_id(1).to(index_ty)
+    b, h = bh // HQ, bh % HQ
+    hk = HQ // GROUP
+    m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    n = tl.arange(0, BLOCK_N)
+    d = tl.arange(0, D)
+    qi = ((b * M + m) * HQ + h) * D
+    ki = ((b * N + n) * hk + h // GROUP) * D
+    q = tl.load(Q + qi[:, None] + d[None, :], mask=m[:, None] < M, other=0.0)
+    scale = softmax_scale * 1.4426950408889634
+    acc = tl.zeros((BLOCK_M, D), tl.float32)
+    denom = tl.zeros((BLOCK_M,), tl.float32)
+    maximum = tl.full((BLOCK_M,), -float("inf"), tl.float32)
+    # Only the last key tile can require masking.
+    end = N if FULL_N else N // BLOCK_N * BLOCK_N
+    for start in range(0, end, BLOCK_N):
+        kv = ki + start.to(index_ty) * hk * D
+        acc, maximum, denom = _dense_step(
+            q, K, V, kv[:, None] + d[None, :], n, scale, acc, maximum, denom, N, False
+        )
+    if not FULL_N:
+        kv = ki + tl.cast(end, index_ty) * hk * D
+        acc, maximum, denom = _dense_step(
+            q,
+            K,
+            V,
+            kv[:, None] + d[None, :],
+            end + n,
+            scale,
+            acc,
+            maximum,
+            denom,
+            N,
+            True,
+        )
+    tl.store(
+        Out + qi[:, None] + d[None, :],
+        acc * (1.0 / denom)[:, None],
+        mask=m[:, None] < M,
+    )
+    if WRITE_LSE:
+        lse = maximum * 0.6931471805599453 + tl.log(denom)
+        tl.store(Lse + bh * M + m, lse, mask=m < M)

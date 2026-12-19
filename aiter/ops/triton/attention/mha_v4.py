@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+
+import torch
+import triton
+
+from aiter.ops.triton._triton_kernels.attention.mha_v4 import _mha_v4_bf16_fwd
+from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
+
+
+def _launch_bf16(q, k, v, out, lse, softmax_scale):
+    """Launch dense, noncausal gfx1201 MHA v4 on contiguous BF16 BSHD tensors."""
+    batch, m, hq, d = q.shape
+    n, hk = k.shape[1:3]
+    if not q.is_cuda or any(t.device != q.device for t in (k, v, out)):
+        raise ValueError("MHA v4 requires tensors on the same GPU")
+    if any(t.dtype != torch.bfloat16 or not t.is_contiguous() for t in (q, k, v, out)):
+        raise ValueError("gfx1201 MHA v4 requires contiguous BF16 tensors")
+    if d != 128 or min(batch, m, n, hq, hk) <= 0:
+        raise ValueError("gfx1201 MHA v4 requires nonempty tensors with D=128")
+    if (
+        k.shape != (batch, n, hk, d)
+        or k.shape != v.shape
+        or hq % hk
+        or out.shape != q.shape
+    ):
+        raise ValueError("Incompatible MHA v4 shapes")
+    if lse is not None and (
+        lse.shape != (batch, hq, m)
+        or lse.device != q.device
+        or lse.dtype != torch.float32
+        or not lse.is_contiguous()
+    ):
+        raise ValueError(
+            "Expected contiguous FP32 LSE with shape [batch, heads, query]"
+        )
+    with torch.cuda.device(q.device):
+        folder = resolve_config_dir("attention", "MHA_V4", arch="gfx1201")
+        table = load_config_json(f"{folder}/DEFAULT.json")
+        config = table["fwd"]
+        if n % config["BLOCK_N"]:
+            config = table["tail"]
+        elif n <= table["short_max"]:
+            config = table["short"]
+        grid = (triton.cdiv(m, config["BLOCK_M"]), batch * hq)
+        _mha_v4_bf16_fwd[grid](
+            q,
+            k,
+            v,
+            out,
+            lse,
+            m,
+            n,
+            hq,
+            hq // hk,
+            softmax_scale,
+            D=d,
+            FULL_N=n % config["BLOCK_N"] == 0,
+            WIDE=max(q.numel(), k.numel()) >= 2**31,
+            WRITE_LSE=lse is not None,
+            **config,
+        )

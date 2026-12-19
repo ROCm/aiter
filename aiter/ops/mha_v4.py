@@ -1138,6 +1138,22 @@ def _mha_v4_fwd_launch(
     causal_block: int = 0,
     kv_splits: int = 1,
 ) -> None:
+    if arch_info.get_arch() == "gfx1201":
+        from aiter.ops.triton.attention.mha_v4 import _launch_bf16
+
+        _check_gfx1201_bf16(
+            q_format, k_format, v_format, causal_block, False, seqlens_k, kv_splits
+        )
+        if (
+            v_pack != AttentionPack.DEFAULT
+            or (q_scale_mode, k_scale_mode, v_scale_mode)
+            != (AttentionScaleMode.NONE,) * 3
+        ):
+            raise NotImplementedError(
+                "gfx1201 MHA v4 expects unpacked BF16 without scales"
+            )
+        _launch_bf16(q, k, v, out, lse, softmax_scale)
+        return
     _fmha_v4_fwd(
         q,
         k,
@@ -1650,6 +1666,21 @@ def _sol_attn_triple(
     return mean_k, mean_v, block_bitmap
 
 
+def _check_gfx1201_bf16(
+    q_format, k_format, v_format, causal, sparse, seqlens_k, kv_splits
+):
+    if (
+        (q_format, k_format, v_format) != (AttentionFormat.BF16,) * 3
+        or causal
+        or sparse
+        or seqlens_k is not None
+        or kv_splits != 1
+    ):
+        raise NotImplementedError(
+            "gfx1201 MHA v4 supports dense noncausal BF16 with full lengths and kv_splits=1"
+        )
+
+
 def _lse_unsupported(
     q_format: AttentionFormat, v_format: AttentionFormat
 ) -> Optional[str]:  # noqa: UP045
@@ -1992,12 +2023,16 @@ def mha_v4_packed(
             "a pooled scale only describes a pooled operand: pass mean_k / mean_v / block_bitmap "
             "alongside it"
         )
-    if return_lse:
+    if return_lse and not (q.is_cuda and arch_info.get_arch() == "gfx1201"):
         _check_lse_capable(q_format, v_format)
     _validate_pack_contract(v_format, v_pack)
     scale_modes = (q_scale_mode, k_scale_mode, v_scale_mode)
     _validate_scale_recipe(q_format, k_format, v_format, scale_modes)
 
+    if q.is_cuda and arch_info.get_arch() == "gfx1201":
+        _check_gfx1201_bf16(
+            q_format, k_format, v_format, causal, lut is not None, seqlens_k, kv_splits
+        )
     if q.dim() != 4 or k.dim() != 4 or v.dim() != 4:
         raise ValueError("MHA v4 expects BSHD Q, K, and V tensors")
     batch, query_length, query_heads, _ = q.shape
@@ -3246,6 +3281,8 @@ def mha_v4(
     THD, and a slice keeps at least one KV tile of the longest walk.
     """
     if cu_seqlens is not None:
+        if q.is_cuda and arch_info.get_arch() == "gfx1201":
+            raise NotImplementedError("gfx1201 MHA v4 requires dense BSHD inputs")
         if block_mask is not None or seqlens_k is not None:
             raise NotImplementedError(
                 "mha_v4 with cu_seqlens attends over whole documents; it does not combine "
@@ -3284,7 +3321,7 @@ def mha_v4(
         raise ValueError("causal_block sizes the causal mask; pass causal=True")
     if max_seqlen is not None:
         raise ValueError("max_seqlen is cu_seqlens' longest document; pass both")
-    if return_lse:
+    if return_lse and not (q.is_cuda and arch_info.get_arch() == "gfx1201"):
         _check_lse_capable(q_format, v_format)
     # Checked before quantization so the MX paths fail here, not inside their own launcher.
     if seqlens_k is not None:
@@ -3305,6 +3342,16 @@ def mha_v4(
         v_scale_mode,
         sparse=sparse,
     )
+    if q.is_cuda and arch_info.get_arch() == "gfx1201":
+        _check_gfx1201_bf16(
+            q_format,
+            k_format,
+            v_format,
+            causal,
+            block_mask is not None,
+            seqlens_k,
+            kv_splits,
+        )
     _check_head_dim(
         q.shape[-1],
         q_format,

@@ -33,6 +33,24 @@ as an MFMA. Please cite the paper when building on these kernels or their softma
   and MXFP8 operands at head dimension 256 on GFX950, with `seqlens_k` and `return_lse`.
 - No backward, dropout, RNG state, or separate Q and K document lengths yet.
 
+### GFX1201 dense BF16 forward
+
+Pass contiguous BF16 Q, K and V in BSHD order, with head dimension 128.
+The Triton kernel supports noncausal attention, GQA, different query and
+key lengths, a BF16 output buffer and optional FP32 LSE. It uses full
+lengths and one KV split. It does not quantize the inputs.
+
+```python
+from aiter.ops.mha_v4 import AttentionFormat as F, mha_v4
+
+out = mha_v4(q, k, v, F.BF16, F.BF16, F.BF16)
+```
+
+For `mha_v4_packed`, use the same formats and three `AttentionScaleMode.NONE`
+values. Causal, sparse, THD and quantized recipes are unsupported on GFX1201.
+
+### CDNA recipes
+
 Supported GFX950 recipes. Every recipe is available in both dense and sorted-sparse mode with the
 same V packing and scale modes, and every Sol-Attn row uses that packing too.
 
