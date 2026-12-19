@@ -953,11 +953,21 @@ def _get_config(
     config = load_config_json(f"{cfg_dir}/DEFAULT.json")
     fwd_cfg = config["fwd"]
     has_dropout_or_fp32 = enable_dropout or dtype == torch.float32
+    # fp32 inputs can have their own values: "fp32" without dropout, "fp32_dropout"
+    # with it ("pe_fp32", "pe_fp32_dropout" with a pe head). A config without the key
+    # keeps them on the value shared with bf16 / fp16 dropout.
+    fp32_key = None
+    if dtype == torch.float32:
+        fp32_key = "fp32_dropout" if enable_dropout else "fp32"
     # TODO: pe + dropout is not tuned on every arch.
-    if has_pe and has_dropout_or_fp32 and "pe_dropout_or_fp32" in fwd_cfg:
+    if has_pe and fp32_key and f"pe_{fp32_key}" in fwd_cfg:
+        return fwd_cfg[f"pe_{fp32_key}"]
+    elif has_pe and has_dropout_or_fp32 and "pe_dropout_or_fp32" in fwd_cfg:
         return fwd_cfg["pe_dropout_or_fp32"]
     elif has_pe and "pe" in fwd_cfg:
         return fwd_cfg["pe"]
+    elif fp32_key in fwd_cfg:
+        return fwd_cfg[fp32_key]
     elif enable_dropout or dtype == torch.float32:
         return fwd_cfg["dropout_or_fp32"]
     elif (
