@@ -1323,6 +1323,306 @@ def _moe_reference(hidden, weight1, weight2, routing_ids, routing_weights, round
     return contributions.sum(dim=1).to(hidden.dtype)
 
 
+def _relu2_routes_reference(hidden, weight1, weight2, routing_ids, local_ids):
+    """Unweighted per-route rows ``[token * topk + slot, model_dim]`` of gate-only
+    ReLU^2 experts; the intermediate is rounded to bf16 as the kernels store it.
+    Routes to experts that are not local (``local_ids < 0``) are NaN."""
+    routes = torch.full(
+        (*routing_ids.shape, weight2.shape[1]), float("nan"), device=hidden.device
+    )
+    for expert in range(weight1.shape[0]):
+        token_ids, slots = torch.where(local_ids[routing_ids] == expert)
+        gate = hidden[token_ids].float() @ weight1[expert].float().T
+        intermediate = gate.relu().square().to(torch.bfloat16).float()
+        routes[token_ids, slots] = intermediate @ weight2[expert].float().T
+    return routes.view(-1, weight2.shape[1])
+
+
+@_SKIP
+@pytest.mark.parametrize("token", [1, 4, 33, 130])
+@pytest.mark.parametrize("expert_parallel", [False, True])
+@pytest.mark.parametrize(
+    "tile_m,stage1_tiles,stage2_tiles",
+    [
+        # Decode tiles: both stages split K over the waves.
+        (
+            16,
+            {"tile_n": 64, "tile_k": 256, "k_wave": 4},
+            {"tile_n": 64, "tile_k": 256, "k_wave": 2},
+        ),
+        (
+            16,
+            {"tile_n": 64, "tile_k": 256, "k_wave": 4},
+            {"tile_n": 128, "tile_k": 256, "k_wave": 2, "prefetch": 2},
+        ),
+        # Prefill tiles, with and without the pipelined stage-2 K loop.
+        (
+            32,
+            {"tile_n": 256, "tile_k": 128},
+            {"tile_n": 256, "tile_k": 128, "prefetch": 2},
+        ),
+        (32, {"tile_n": 256, "tile_k": 128}, {"tile_n": 256, "tile_k": 128}),
+    ],
+)
+def test_moe_gate_only_relu2_per_route(
+    token, expert_parallel, tile_m, stage1_tiles, stage2_tiles
+):
+    """Gate-only ReLU^2 experts (W1 without an up half) through the stage
+    wrappers, stage 2 writing one unweighted row per route and leaving the rows
+    of routes to other ranks' experts untouched."""
+    from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage1, flydsl_moe_stage2
+
+    model_dim, inter_dim, experts, topk = 1024, 512, 8, 4
+    torch.manual_seed(token)
+    hidden = torch.randn((token, model_dim), dtype=torch.bfloat16, device="cuda")
+    # AITER's EP mask has a trailing entry; local experts are numbered in order.
+    expert_mask = torch.ones(experts + 1, dtype=torch.int32, device="cuda")
+    expert_mask[-1] = 0
+    if expert_parallel:
+        expert_mask[::2] = 0
+    local_ids = torch.where(
+        expert_mask[:experts] != 0, expert_mask.cumsum(0)[:-1] - 1, -1
+    )
+    local = int(expert_mask.sum())
+    w1, w1_scale, w1_ref = _pack_mxfp4_reference(
+        torch.randn((local, inter_dim, model_dim), dtype=torch.bfloat16, device="cuda")
+        / 16
+    )
+    w2, w2_scale, w2_ref = _pack_mxfp4_reference(
+        torch.randn((local, model_dim, inter_dim), dtype=torch.bfloat16, device="cuda")
+        / 16
+    )
+    routing_ids = (
+        torch.randn((token, experts), device="cuda").topk(topk).indices.to(torch.int32)
+    )
+    sorted_ids, _, sorted_experts, num_valid, _ = moe_sorting(
+        routing_ids,
+        torch.rand((token, topk), device="cuda"),
+        expert_mask.numel(),
+        model_dim,
+        dtypes.bf16,
+        tile_m,
+        expert_mask=expert_mask,
+        accumulate=False,
+    )
+    intermediate = flydsl_moe_stage1(
+        hidden,
+        w1,
+        sorted_ids,
+        sorted_experts,
+        num_valid,
+        topk=topk,
+        tile_m=tile_m,
+        a_dtype="bf16",
+        b_dtype="fp4",
+        out_dtype="bf16",
+        act="relu2",
+        gate_mode="gate_only",
+        w1_scale=w1_scale,
+        **stage1_tiles,
+    )
+    routes = torch.full(
+        (token * topk, model_dim), float("nan"), dtype=torch.bfloat16, device="cuda"
+    )
+    flydsl_moe_stage2(
+        intermediate,
+        w2,
+        sorted_ids,
+        sorted_experts,
+        num_valid,
+        routes,
+        topk,
+        tile_m=tile_m,
+        a_dtype="bf16",
+        b_dtype="fp4",
+        mode="reduce",
+        w2_scale=w2_scale,
+        return_per_slot=True,
+        **stage2_tiles,
+    )
+    expected = _relu2_routes_reference(hidden, w1_ref, w2_ref, routing_ids, local_ids)
+    remote = expected.isnan().any(dim=-1)
+    assert routes[remote].isnan().all().item()
+    expected, actual = expected[~remote], routes[~remote].float()
+    rms = expected.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6)
+    err = checkAllclose(
+        expected / rms,
+        actual / rms,
+        rtol=1e-2,
+        atol=1e-2,
+        msg=f"gate-only relu2 per-route t{token} ep={expert_parallel} bm{tile_m}",
+    )
+    assert err == 0, err
+
+
+@_SKIP
+@pytest.mark.parametrize("tile_k", [128, 256])
+@pytest.mark.parametrize("k_wave", [1, 2, 4])
+@pytest.mark.parametrize("prefetch", [1, 2, 3, 4])
+def test_stage2_per_route_k_wave_and_prefetch(tile_k, k_wave, prefetch):
+    """Every stage-2 k_wave and prefetch depth the a16w4 kernel accepts: the
+    per-route rows match the reference, and prefetch leaves them bit-identical."""
+    from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage1, flydsl_moe_stage2
+
+    token, model_dim, inter_dim, experts, topk, tile_m = 33, 1024, 2048, 8, 4, 16
+    torch.manual_seed(7)
+    hidden = torch.randn((token, model_dim), dtype=torch.bfloat16, device="cuda")
+    w1, w1_scale, w1_ref = _pack_mxfp4_reference(
+        torch.randn(
+            (experts, inter_dim, model_dim), dtype=torch.bfloat16, device="cuda"
+        )
+        / 16
+    )
+    w2, w2_scale, w2_ref = _pack_mxfp4_reference(
+        torch.randn(
+            (experts, model_dim, inter_dim), dtype=torch.bfloat16, device="cuda"
+        )
+        / 32
+    )
+    routing_ids = (
+        torch.randn((token, experts), device="cuda").topk(topk).indices.to(torch.int32)
+    )
+    sorted_ids, _, sorted_experts, num_valid, _ = moe_sorting(
+        routing_ids,
+        torch.rand((token, topk), device="cuda"),
+        experts,
+        model_dim,
+        dtypes.bf16,
+        tile_m,
+    )
+    ids = (sorted_ids, sorted_experts, num_valid)
+    intermediate = flydsl_moe_stage1(
+        hidden,
+        w1,
+        *ids,
+        topk=topk,
+        tile_m=tile_m,
+        a_dtype="bf16",
+        b_dtype="fp4",
+        out_dtype="bf16",
+        act="relu2",
+        gate_mode="gate_only",
+        w1_scale=w1_scale,
+        tile_n=64,
+        tile_k=256,
+    )
+    outputs = []
+    for depth in (0, prefetch):
+        routes = torch.full(
+            (token * topk, model_dim), float("nan"), dtype=torch.bfloat16, device="cuda"
+        )
+        flydsl_moe_stage2(
+            intermediate,
+            w2,
+            *ids,
+            routes,
+            topk,
+            tile_m=tile_m,
+            a_dtype="bf16",
+            b_dtype="fp4",
+            mode="reduce",
+            w2_scale=w2_scale,
+            return_per_slot=True,
+            tile_n=64,
+            tile_k=tile_k,
+            k_wave=k_wave,
+            prefetch=depth,
+        )
+        outputs.append(routes)
+    torch.cuda.synchronize()
+    assert torch.equal(outputs[0].view(torch.int16), outputs[1].view(torch.int16))
+    local_ids = torch.arange(experts, device="cuda")
+    expected = _relu2_routes_reference(hidden, w1_ref, w2_ref, routing_ids, local_ids)
+    rms = expected.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6)
+    err = checkAllclose(
+        expected / rms,
+        outputs[1].float() / rms,
+        rtol=1e-2,
+        atol=1e-2,
+        msg=f"stage-2 per-route k{tile_k} k_wave={k_wave} prefetch={prefetch}",
+    )
+    assert err == 0, err
+
+
+def test_relu2_routes_table_loads():
+    """Every row of the shipped table loads into kwargs the stage functions take."""
+    import inspect
+
+    from aiter.ops.flydsl import moe_relu2_routes as routes
+    from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage1, flydsl_moe_stage2
+
+    table = routes._load(str(routes.DEFAULT_TABLE))
+    assert table
+    for stage, fn in ((1, flydsl_moe_stage1), (2, flydsl_moe_stage2)):
+        accepted = set(inspect.signature(fn).parameters)
+        for rows in table.values():
+            for _, config in rows:
+                assert set(config[1 + stage]) <= accepted, config
+
+
+def test_relu2_routes_config(tmp_path, monkeypatch):
+    """The table gives the row of the next token count up in it (the largest
+    above it), of the one activation type asked for, or, when both are, MXFP8
+    at that token count only if it is at least 1% faster than bf16."""
+    from aiter.ops.flydsl import moe_relu2_routes as routes
+
+    stages = [c for stage in (1, 2) for c, _, _ in routes._STAGE_COLUMNS[stage]]
+    rows = [",".join([*routes._KEY[:-1], "token", "a_dtype", "block_m", *stages, "us"])]
+    # tile_n 128, tile_k 256 and default options for both stages.
+    options = "128,256,0,0,1,0,128,256,0,0,1,0,0"
+    for token, a_dtype, block_m, us in (
+        (16, "bf16", 16, 30.0),
+        (256, "bf16", 32, 200.0),
+        (256, "fp8", 64, 150.0),
+        (1024, "bf16", 32, 400.0),
+        (1024, "fp8", 64, 398.0),
+        (4096, "bf16", 32, 900.0),
+    ):
+        rows.append(
+            f"{get_gfx_runtime()},{get_cu_num()},1024,512,8,4,{token},{a_dtype},"
+            f"{block_m},{options},{us}"
+        )
+    table = tmp_path / "tuned.csv"
+    table.write_text("\n".join(rows) + "\n")
+    monkeypatch.setenv(routes.TABLE_ENV, str(table))
+    routes.clear_cache()
+    try:
+        config = routes.relu2_routes_config
+        both, bf16, fp8 = ("bf16", "fp8"), ("bf16",), ("fp8",)
+        assert config(4, 1024, 512, 8, 4, a_dtypes=both).block_m == 16
+        assert config(100, 1024, 512, 8, 4, a_dtypes=bf16).a_dtype == "bf16"
+        mxfp8 = config(100, 1024, 512, 8, 4, a_dtypes=both)
+        assert (mxfp8.a_dtype, mxfp8.block_m) == ("fp8", 64)
+        assert dict(mxfp8.stage1) == {"tile_n": 128, "tile_k": 256}
+        # Forced MXFP8 below its fastest tier: the 256-token row, not bf16's.
+        assert config(4, 1024, 512, 8, 4, a_dtypes=fp8).a_dtype == "fp8"
+        assert config(5000, 1024, 512, 8, 4, a_dtypes=bf16).block_m == 32
+        # 0.5% faster is a tie: bf16.
+        assert config(1000, 1024, 512, 8, 4, a_dtypes=both).a_dtype == "bf16"
+        assert config(1000, 1024, 512, 8, 4, a_dtypes=fp8).a_dtype == "fp8"
+        # MXFP8 has no 4096-token row; its 1024-token time is not comparable.
+        assert config(5000, 1024, 512, 8, 4, a_dtypes=both).a_dtype == "bf16"
+        assert config(4, 2048, 512, 8, 4, a_dtypes=both) is None
+        with pytest.raises(ValueError):
+            config(4, 1024, 512, 8, 4, a_dtypes=("fp4",))
+        monkeypatch.setenv(routes.TABLE_ENV, str(tmp_path / "missing.csv"))
+        with pytest.raises(FileNotFoundError):
+            config(4, 1024, 512, 8, 4, a_dtypes=both)
+    finally:
+        routes.clear_cache()
+
+
+def test_stage2_k_wave_and_prefetch_are_a16w4_only():
+    from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage2
+
+    empty = torch.empty(0, device="cuda")
+    for kwargs in ({"k_wave": 2}, {"prefetch": 2}):
+        with pytest.raises(NotImplementedError, match="a16w4"):
+            flydsl_moe_stage2(
+                empty, empty, empty, empty, empty, a_dtype="fp8", **kwargs
+            )
+
+
 @_SKIP
 def test_moe_experts_past_4gib_of_weights():
     """Experts past 4 GiB of w1/w2 (Kimi-K3.1 TP1: 9.9 GB w1, 4.9 GB w2) read their own
@@ -2000,6 +2300,11 @@ def test_shared_tile_suffix_without_shared_weights(monkeypatch, stage):
     # MXFP8 shared weights select the fp8 variant of the same tile.
     mxfp8 = {**routed, **tile, "shared_w_dtype": "fp8"}
     assert build(name + suffix, **shared_mx) == mxfp8
+    if stage == 2:
+        # Reduce names carry the a16w4 k_wave / prefetch to the kernel.
+        reduce = name.replace("_atomic", "_reduce")
+        knobs = {"k_wave": 2, "prefetch": 2}
+        assert build(reduce + "_kw2_pf2") == {**build(reduce), **knobs}
 
 
 def test_shared_expert_rejects_unsupported_calls(monkeypatch):
