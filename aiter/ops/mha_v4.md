@@ -51,7 +51,17 @@ out = mha_v4(q, k, v, F.BF16, F.BF16, F.BF16)
 ```
 
 For `mha_v4_packed`, use the same formats and three `AttentionScaleMode.NONE`
-values. Causal, THD and quantized recipes are unsupported on GFX1201.
+values. Causal and quantized recipes are unsupported on GFX1201.
+
+For noncausal BF16 attention with head dimension 256, `mha_v4` also accepts
+THD inputs. Concatenate whole documents into Q `[total, Hq, 256]` and K/V
+`[total, Hkv, 256]`. The number of query heads must be a multiple of the
+number of KV heads. Pass a contiguous int32 GPU vector `cu_seqlens` with
+the shared cumulative token offsets from zero through `total`. Repeated
+offsets denote empty documents. Set `max_seqlen` to a positive upper bound
+on document length. Each document attends only to itself. Output has the
+shape of Q, and optional LSE has shape `[Hq, total]`. Use `kv_splits=1` and
+omit `block_mask` and `seqlens_k`.
 
 For block-sparse attention, pass a boolean `block_mask` on the same device.
 A true entry selects one KV block for the corresponding query block. The

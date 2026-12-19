@@ -55,6 +55,7 @@ _repr = make_kernel_repr(
         "D",
         "FULL_N",
         "HAS_LENGTHS",
+        "THD",
         "Q_TILE",
         "KV_TILE",
         "SOL",
@@ -95,6 +96,7 @@ def _mha_v4_bf16_fwd(
     D: tl.constexpr,
     FULL_N: tl.constexpr,
     HAS_LENGTHS: tl.constexpr,
+    THD: tl.constexpr,
     Q_TILE: tl.constexpr,
     KV_TILE: tl.constexpr,
     SOL: tl.constexpr,
@@ -119,12 +121,30 @@ def _mha_v4_bf16_fwd(
             return
     b, h = bh // HQ, bh % HQ
     hk = HQ // GROUP
+    if THD:
+        # M is the full pack length. N bounds the number of tiles per document.
+        per_doc = tl.cdiv(N, BLOCK_M)
+        doc = tile // per_doc
+        tile = tile % per_doc
+        first_token = tl.maximum(0, tl.minimum(tl.load(Lengths + doc), M)).to(tl.int64)
+        stop = tl.maximum(0, tl.minimum(tl.load(Lengths + doc + 1), M)).to(tl.int64)
+        if tile * BLOCK_M >= stop - first_token:
+            return
+        q_start = first_token
+        k_start = first_token
+        q_len = stop - first_token
+        lse_start = h * M + first_token
+    else:
+        q_start = b * M
+        k_start = b * N
+        q_len = M
+        lse_start = bh * M
     m = tile * BLOCK_M + tl.arange(0, BLOCK_M)
     n = tl.arange(0, BLOCK_N)
     d = tl.arange(0, D)
-    qi = ((b * M + m) * HQ + h) * D
-    ki = ((b * N + n) * hk + h // GROUP) * D
-    q = tl.load(Q + qi[:, None] + d[None, :], mask=m[:, None] < M, other=0.0)
+    qi = ((q_start + m) * HQ + h) * D
+    ki = ((k_start + n) * hk + h // GROUP) * D
+    q = tl.load(Q + qi[:, None] + d[None, :], mask=m[:, None] < q_len, other=0.0)
     scale = softmax_scale * 1.4426950408889634
     acc = tl.zeros((BLOCK_M, D), tl.float32)
     denom = tl.zeros((BLOCK_M,), tl.float32)
@@ -193,7 +213,7 @@ def _mha_v4_bf16_fwd(
         denom = tl.where(denom == 0, 1.0, denom)
     else:
         # Only the last key tile can require masking.
-        length = N
+        length = q_len if THD else N
         if HAS_LENGTHS:
             length = tl.maximum(0, tl.minimum(tl.load(Lengths + b), N))
         end = length if FULL_N else length // BLOCK_N * BLOCK_N
@@ -232,8 +252,8 @@ def _mha_v4_bf16_fwd(
     tl.store(
         Out + qi[:, None] + d[None, :],
         acc * (1.0 / denom)[:, None],
-        mask=m[:, None] < M,
+        mask=m[:, None] < q_len,
     )
     if WRITE_LSE:
         lse = maximum * 0.6931471805599453 + tl.log(denom)
-        tl.store(Lse + bh * M + m, lse, mask=m < M)
+        tl.store(Lse + lse_start + m, lse, mask=m < q_len)

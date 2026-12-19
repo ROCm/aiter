@@ -4,6 +4,7 @@
 """Time dense, noncausal BF16 MHA v4 on gfx1201."""
 
 import argparse
+import itertools
 
 import torch
 
@@ -15,8 +16,15 @@ from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
 from op_tests.triton_tests.attention.test_mha_v4 import make_inputs
 
 
-def benchmark(seq, heads, lengths=None, head_dim=128):
+def benchmark(seq, heads, lengths=None, head_dim=128, documents=None):
     def inputs():
+        if documents is not None:
+            total = sum(documents)
+            q, k, v = make_inputs(1, total, total, heads, heads, head_dim)
+            cu = torch.tensor(
+                [0, *itertools.accumulate(documents)], device="cuda", dtype=torch.int32
+            )
+            return q[0], k[0], v[0], cu
         if lengths is None:
             return make_inputs(1, seq, seq, heads, heads, head_dim)
         return (
@@ -24,21 +32,33 @@ def benchmark(seq, heads, lengths=None, head_dim=128):
             torch.tensor(lengths, dtype=torch.int32, device="cuda"),
         )
 
-    def forward(q, k, v, seqlens_k=None):
+    def forward(q, k, v, seqlens_k=None, cu_seqlens=None):
+        if documents is not None:
+            return mha_v4(
+                q,
+                k,
+                v,
+                *([AttentionFormat.BF16] * 3),
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max(documents)
+            )
         return mha_v4(q, k, v, *([AttentionFormat.BF16] * 3), seqlens_k=seqlens_k)
 
     bench = RotatingBufferBench()
     names = ["q", "k", "v"]
-    if lengths is not None:
+    if documents is not None:
+        names.append("cu_seqlens")
+    elif lengths is not None:
         names.append("seqlens_k")
     bench.build_pool([inputs], [names])
     ms = bench.bench(forward, kernels_per_graph=16, num_replays=5)
     logger.info(
-        "MHA v4 BF16 S=%d H=%d D=%d seqlens_k=%s time=%.3f ms",
-        seq,
+        "MHA v4 BF16 S=%d H=%d D=%d seqlens_k=%s documents=%s time=%.3f ms",
+        sum(documents) if documents is not None else seq,
         heads,
         head_dim,
         lengths,
+        documents,
         ms,
     )
 
@@ -47,7 +67,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seq", type=int, default=4096)
     parser.add_argument("--heads", type=int, default=8)
-    parser.add_argument("--seqlens-k", nargs="+", type=int)
+    layout = parser.add_mutually_exclusive_group()
+    layout.add_argument("--seqlens-k", nargs="+", type=int)
+    layout.add_argument(
+        "--thd",
+        nargs="+",
+        type=int,
+        help="Packed document lengths (requires --head-dim 256)",
+    )
     parser.add_argument("--head-dim", type=int, choices=(128, 256), default=128)
     args = parser.parse_args()
-    benchmark(args.seq, args.heads, args.seqlens_k, args.head_dim)
+    if args.thd and (args.head_dim != 256 or min(args.thd) < 0 or max(args.thd) == 0):
+        parser.error("--thd requires D=256, nonnegative lengths and at least one token")
+    benchmark(args.seq, args.heads, args.seqlens_k, args.head_dim, args.thd)

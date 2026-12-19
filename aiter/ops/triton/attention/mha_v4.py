@@ -17,6 +17,8 @@ def _launch_bf16(
     softmax_scale,
     *,
     seqlens_k=None,
+    cu_seqlens=None,
+    max_seqlen=None,
     lut=None,
     q_tile=0,
     kv_tile=64,
@@ -27,6 +29,7 @@ def _launch_bf16(
     """Launch dense or block-sparse noncausal gfx1201 MHA v4 on contiguous BF16 BSHD tensors."""
     batch, m, hq, d = q.shape
     n, hk = k.shape[1:3]
+    thd = cu_seqlens is not None
     if not q.is_cuda or any(t.device != q.device for t in (k, v, out)):
         raise ValueError("MHA v4 requires tensors on the same GPU")
     if any(t.dtype != torch.bfloat16 or not t.is_contiguous() for t in (q, k, v, out)):
@@ -72,6 +75,12 @@ def _launch_bf16(
             config = table["sparse"]
         indices, starts, counts = lut if lut is not None else (None, None, None)
         tiles = triton.cdiv(m, config["BLOCK_M"])
+        if thd:
+            tiles = (cu_seqlens.numel() - 1) * triton.cdiv(
+                max_seqlen, config["BLOCK_M"]
+            )
+            if tiles >= 2**31:
+                raise ValueError("THD grid exceeds the gfx1201 launch limit")
         if order is not None:
             tiles = triton.cdiv(m, q_tile) * (q_tile // config["BLOCK_M"])
         grid = (tiles, batch * hq)
@@ -81,7 +90,7 @@ def _launch_bf16(
             v,
             out,
             lse,
-            seqlens_k,
+            cu_seqlens if thd else seqlens_k,
             order,
             indices,
             starts,
@@ -90,7 +99,7 @@ def _launch_bf16(
             mean_k_var,
             indices.numel() if indices is not None else 0,
             m,
-            n,
+            max_seqlen if thd else n,
             hq,
             hq // hk,
             softmax_scale,
@@ -100,9 +109,11 @@ def _launch_bf16(
             D=d,
             Q_TILE=q_tile,
             KV_TILE=kv_tile if lut is not None else config["BLOCK_N"],
-            FULL_N=seqlens_k is None
+            THD=thd,
+            FULL_N=not thd
+            and seqlens_k is None
             and n % (kv_tile if lut is not None else config["BLOCK_N"]) == 0,
-            WIDE=max(q.numel(), k.numel()) >= 2**31,
+            WIDE=thd or max(q.numel(), k.numel()) >= 2**31,
             WRITE_LSE=lse is not None,
             HAS_LENGTHS=seqlens_k is not None,
             **config,
