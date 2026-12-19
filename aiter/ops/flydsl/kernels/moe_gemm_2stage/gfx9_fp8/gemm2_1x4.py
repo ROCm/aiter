@@ -4,6 +4,7 @@
 """MoE stage2 1x4 down-projection kernel for N256 tiles."""
 
 from functools import partial
+from math import gcd
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -185,9 +186,29 @@ def _store_cshuffle_row_pair(
 
 
 def _build_moe_gemm2_1x4_n256(
-    *, N, K, weight_quant_type, act_quant_type, TOPK, padding, _task_table=False
+    *,
+    N,
+    K,
+    weight_quant_type,
+    act_quant_type,
+    TOPK,
+    padding,
+    _task_table=False,
+    checkpoint_block=None,
 ):
     assert padding in (0, 32, 64, 128)
+    grouped = checkpoint_block is not None
+    if grouped:
+        # One activation group per K core; multiple cores can share a weight
+        # scale. A final half checkpoint block still has its own stored scale.
+        assert act_quant_type == weight_quant_type == "per_1x128"
+        core_k = gcd(K, checkpoint_block)
+        assert core_k in (64, 128)
+        k_groups = K // core_k
+        n_blocks = fxh.div_up(N, checkpoint_block)
+        k_blocks = fxh.div_up(K, checkpoint_block)
+    else:
+        core_k = 128 if K % 128 == 0 else 64
     _, generic_xcd_count = get_down_device_config()
     block_m_per_4wave_group = 64
     activation_bytes = block_m_per_4wave_group * K
@@ -229,8 +250,8 @@ def _build_moe_gemm2_1x4_n256(
         p_sorted_weights: fx.Pointer,  # f32 [num_tokens_sorted]
         p_sorted_expert_ids: fx.Pointer,  # int32 [num_blocks] num_tokens_sorted <= num_blocks * BLOCK_TILE_SIZE_M
         p_num_valid_ids: fx.Pointer,  # int32 [2]  value: (sorting valid rows incl. expert padding, M)
-        p_w_scale: fx.Pointer,  # weight fp8 scale (per-output-channel ptpc / per-tensor)
-        p_a_scale: fx.Pointer,  # input fp8 scale (per-token ptpc / per-tensor)
+        p_w_scale: fx.Pointer,  # weight scale: per channel, per tensor, or checkpoint block
+        p_a_scale: fx.Pointer,  # input scale: per route, per tensor, or per (route, K group)
         M: fx.Int32,
     ):
         """M64xN256: each workgroup uses four waves to compute one M64 task."""
@@ -295,7 +316,7 @@ def _build_moe_gemm2_1x4_n256(
             arg_p_weight = fx.rocdl.make_buffer_tensor(arg_p_weight, max_size=False)
             BLOCK_M = block_m_per_4wave_group
             BLOCK_N = 256
-            BLOCK_K = 128 if K % 128 == 0 else 64 // (weight_dtype.width // 8)
+            BLOCK_K = core_k
             WAVE_N = BLOCK_N // 4
 
             # mask,base,shift, swizzle always in unit of 128b,
@@ -411,7 +432,7 @@ def _build_moe_gemm2_1x4_n256(
                     fx.recast_iter(fx.Float32, fxh._as_ptr(p_a_scale)),
                     fx.make_layout(1, 1),
                 )[0]
-            else:
+            elif const_expr(not grouped):
                 arg_a_scale = _act_scale_tensor(p_a_scale, act_quant_type, M, TOPK)
 
             sorted_weights = fx.make_view(
@@ -423,7 +444,40 @@ def _build_moe_gemm2_1x4_n256(
                 mm, sorted_weights, copy_atom_bits=32
             )
 
-            if const_expr(per_tensor_a_scale is not None):
+            if const_expr(grouped):
+                # The MMA's C columns are sorted rows: gather each route's
+                # activation scales once, then reuse them for every output tile.
+                coords = down_ops.load_tiled_mma_fragC(
+                    mm,
+                    fx.make_view(
+                        fx.get_iter(arg_p_sorted_ids),
+                        fx.make_layout((BLOCK_N, BLOCK_M), (0, 1)),
+                    ),
+                    copy_atom_bits=32,
+                )
+                a_scales = fx.rocdl.make_buffer_tensor(
+                    fx.make_view(
+                        fxh._as_ptr(p_a_scale, fx.Float32),
+                        fx.make_layout(M * (TOPK * k_groups), 1),
+                    ),
+                    max_size=False,
+                    num_records_bytes=fx.Int64(M) * (TOPK * k_groups * 4),
+                )
+                token_scales = []
+                for n in range_constexpr(BLOCK_M // 16):
+                    sorted_id = coords[0, 0, n].bitcast(fx.Uint32)
+                    row = fx.Int32((sorted_id & 0xFFFFFF) * TOPK + (sorted_id >> 24))
+                    token_scales.append(
+                        [
+                            a_scales[row * k_groups + g]
+                            for g in range_constexpr(k_groups)
+                        ]
+                    )
+                expert_scales = fxh._as_ptr(p_w_scale, fx.Float32) + expert_id * (
+                    n_blocks * k_blocks
+                )
+                wave_id = fx.Int32(fx.thread_idx.x // 64)
+            elif const_expr(per_tensor_a_scale is not None):
                 combined_scale = per_tensor_a_scale * per_tensor_w_scale
                 frag_sorted_weight.store(frag_sorted_weight.load() * combined_scale)
             else:
@@ -551,8 +605,11 @@ def _build_moe_gemm2_1x4_n256(
                             *((0, 3), (3, 5))[k_core],
                         )
 
+            if const_expr(grouped):
+                part = fx.make_fragment_like(fragC)
+
             def run_k_core_pipeline(
-                block_n, k_core, previous_fragC, next_frag_pc_scale
+                block_n, k_core, previous_fragC, next_frag_pc_scale, w_scales
             ):
                 current_slot = k_core % 2
                 next_slot = (k_core + 1) % 2
@@ -575,8 +632,18 @@ def _build_moe_gemm2_1x4_n256(
                     frag_weight_slots[next_slot],
                 )
                 _set_priority(3)
-                fx.gemm(mm, fragC, frag_weight_slots[current_slot], frag_act, fragC)
+                if const_expr(grouped):
+                    part.fill(0)
+                    fx.gemm(mm, part, frag_weight_slots[current_slot], frag_act, part)
+                else:
+                    fx.gemm(mm, fragC, frag_weight_slots[current_slot], frag_act, fragC)
                 _set_priority(0)
+                if const_expr(grouped):
+                    fxh.scaled_accumulate(
+                        fragC,
+                        part,
+                        lambda v, m, n: w_scales[k_core] * token_scales[n][k_core],
+                    )
                 if const_expr(k_core + 1 == nBK and weight_quant_type == "ptpc"):
                     commit_scale_block_lds(next_scale_vec, next_frag_pc_scale)
 
@@ -604,10 +671,21 @@ def _build_moe_gemm2_1x4_n256(
                     previous_fragC.store(state[-1])
 
                 # Compute this N tile while retiring the previous tile's stores.
+                w_scales = None
+                if const_expr(grouped):
+                    # The wave owns 64 contiguous channels, all in one scale block.
+                    n_block = (
+                        fx.Int32(block_n) * BLOCK_N + wave_id * WAVE_N
+                    ) // checkpoint_block
+                    row = expert_scales + n_block * k_blocks
+                    w_scales = [
+                        fxh.load_f32(row + (g * core_k // checkpoint_block))
+                        for g in range_constexpr(k_groups)
+                    ]
                 fragC.fill(0)
                 for k_core in range_constexpr(nBK):
                     run_k_core_pipeline(
-                        block_n, k_core, previous_fragC, next_frag_pc_scale
+                        block_n, k_core, previous_fragC, next_frag_pc_scale, w_scales
                     )
 
                 # Apply channel scale, routing weight and BF16 conversion.

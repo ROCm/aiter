@@ -220,7 +220,11 @@ def _falls_back(cells) -> bool:
 def _fallback(cells) -> dict:
     fallback = {}
     for key, row_cells in cells.items():
-        if not any(key[_MAIN:]) and _falls_back(row_cells):
+        if (
+            not any(key[_MAIN:])
+            and key[_ACT] != "ActivationType.SwigluStep"
+            and _falls_back(row_cells)
+        ):
             fallback.setdefault(_disabled(key), row_cells)
     return fallback
 
@@ -1035,6 +1039,8 @@ def _cells(cells, fallback, problem, key) -> tuple:
         return found, token, found is not None
     if found is not None:
         return found, token, True
+    if problem.activation.kind == "swiglustep":
+        fallback = {}
     found = fallback.get(_disabled(key))
     tier = token
     if found is None and token > _PADDED_M_TIERS[0]:
@@ -1058,6 +1064,8 @@ def _merged_cells(tables, problem, key) -> tuple:
         return next(((t, t.cells[at]) for t in tables if at in t.cells), None)
 
     def agnostic(at):
+        if problem.activation.kind == "swiglustep":
+            return None
         at = _disabled(at)
         return next(((t, t.fallback[at]) for t in tables if at in t.fallback), None)
 

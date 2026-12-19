@@ -99,7 +99,7 @@ _A16WMIX_MOE = (
     "kernels/layout_utils.py",
     "kernels/mxfp4_gemm_common.py",
 )
-_GFX942_MOE = ("kernels/moe_gemm_2stage/gfx9_fp8",)
+_GFX942_MOE = ("kernels/moe_gemm_2stage/gfx9_fp8", "kernels/act.py")
 _GFX942_FP8_BLOCKSCALE_MOE = ("kernels/moe_a8w8_blockscale_gfx942",)
 _LAYERNORM = ("kernels/layernorm.py",)
 _MXSCALE_GEMM = (
