@@ -13,6 +13,7 @@ import triton
 import triton.language as tl
 
 from aiter.ops.triton._triton_kernels.gated_delta_net.gated_delta_rule_utils import (
+    GATED_DELTA_RULE_TRITON_AUTOTUNE,
     IS_NVIDIA_HOPPER,
     autotune_cache_kwargs,
     check_shared_mem,
@@ -23,10 +24,60 @@ from aiter.ops.triton._triton_kernels.gated_delta_net.utils import (
     prepare_rebased_cu_seqlens,
 )
 from aiter.ops.triton._triton_kernels.gated_delta_net.utils.op import exp
-from aiter.ops.triton.utils.tuned_config_utils import autotune_configs
+from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
+from aiter.ops.triton.utils.config_utils import (
+    DEVICE_CU_NUM,
+    load_config_json,
+    resolve_config_dir,
+)
+from aiter.ops.triton.utils.logger import AiterTritonLogger
+from aiter.ops.triton.utils.tuned_config_utils import (
+    autotune_configs,
+    config_from_entry,
+)
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if IS_NVIDIA_HOPPER else [2, 4, 8]
+
+_OPT_VK_SHAPE_KEYS = ("H", "Hg", "K", "V", "BT")
+
+
+def _opt_vk_shape_tiles(arch=None, cu_num=DEVICE_CU_NUM) -> dict:
+    """Return ``{shape: (tile, min_programs)}`` from the gated_delta_rule "dispatch"
+    rules for this device (or ``arch``/``cu_num``). Return no tiles if there are no
+    rules. A launch with fewer than ``min_programs`` tile programs keeps the
+    autotuned kernel (0 when the rule has no ``min_programs``). A malformed rule
+    raises."""
+    try:
+        cfg_dir = resolve_config_dir(
+            "attention", "GATED_DELTA_RULE", arch=arch, cu_num=cu_num
+        )
+    except (RuntimeError, ImportError):  # no device: the arch cannot be probed
+        AiterTritonLogger().get_logger().warning(
+            "No device to resolve the chunk_fwd_kernel_o_opt_vk tiles; using none",
+            exc_info=True,
+        )
+        return {}
+    table = load_config_json(f"{cfg_dir}/DEFAULT.json", required=False) or {}
+    return {
+        tuple(rule[name] for name in _OPT_VK_SHAPE_KEYS): (
+            config_from_entry(rule["config"]),
+            int(rule.get("min_programs", 0)),
+        )
+        for rule in table.get("chunk_fwd_kernel_o_opt_vk", {}).get("dispatch", ())
+    }
+
+
+_OPT_VK_SHAPE_TILES = _opt_vk_shape_tiles()
+
+
+def _opt_vk_published_tile(H, Hg, K, V, BT, num_programs):
+    """The published tile of this exact shape for a launch of ``num_programs`` tile
+    programs, or None (also while autotuning)."""
+    rule = _OPT_VK_SHAPE_TILES.get((H, Hg, K, V, BT))
+    if GATED_DELTA_RULE_TRITON_AUTOTUNE or rule is None or num_programs < rule[1]:
+        return None
+    return rule[0]
 
 
 # tl.make_block_ptr was removed in Triton 3.8 ("Block pointers have been removed
@@ -800,30 +851,20 @@ def chunk_fwd_o_opt(
 # =====================================================================
 
 
-@triton.heuristics(
-    {
-        "USE_G": lambda args: args["g"] is not None,
-        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
-    }
+_OPT_VK_HEURISTICS = {
+    "USE_G": lambda args: args["g"] is not None,
+    "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+}
+
+
+_chunk_fwd_kernel_o_opt_vk_repr = make_kernel_repr(
+    "chunk_fwd_kernel_o_opt_vk",
+    ["H", "Hg", "K", "V", "BT", "BK", "BV", "IS_VARLEN", "H_IS_FP32"],
 )
-@triton.autotune(
-    configs=autotune_configs(
-        "GATED_DELTA_RULE",
-        [
-            triton.Config(
-                {"BK": BK, "BV": BV}, num_warps=num_warps, num_stages=num_stages
-            )
-            for BK in BKV_LIST
-            for BV in BKV_LIST
-            for num_warps in NUM_WARPS
-            for num_stages in [2, 3, 4]
-        ],
-    ),
-    key=["H", "K", "V", "BT", "IS_VARLEN"],
-    **autotune_cache_kwargs,
-)
-@triton.jit(do_not_specialize=["T", "T_flat"])
-def chunk_fwd_kernel_o_opt_vk(
+
+
+@triton.jit(do_not_specialize=["T", "T_flat"], repr=_chunk_fwd_kernel_o_opt_vk_repr)
+def _chunk_fwd_kernel_o_opt_vk_jit(
     q,
     k,
     v,
@@ -920,6 +961,37 @@ def chunk_fwd_kernel_o_opt_vk(
     _bp_st2d(o, T, V, H * V, 1, i_t * BT, i_v * BV, b_o.to(o.dtype.element_ty), BT, BV)
 
 
+_chunk_fwd_kernel_o_opt_vk_tuner = triton.autotune(
+    # the published tiles of this device come last: candidates while tuning,
+    # dropped with the rest when autotune_configs keeps only the first
+    configs=autotune_configs(
+        "GATED_DELTA_RULE",
+        [
+            triton.Config(
+                {"BK": BK, "BV": BV}, num_warps=num_warps, num_stages=num_stages
+            )
+            for BK in BKV_LIST
+            for BV in BKV_LIST
+            for num_warps in NUM_WARPS
+            for num_stages in [2, 3, 4]
+        ]
+        + list(dict.fromkeys(tile for tile, _ in _OPT_VK_SHAPE_TILES.values())),
+    ),
+    # Hg too: the published tiles are per (H, Hg), so a tuned choice must be too
+    key=["H", "Hg", "K", "V", "BT", "IS_VARLEN"],
+    **autotune_cache_kwargs,
+)(_chunk_fwd_kernel_o_opt_vk_jit)
+chunk_fwd_kernel_o_opt_vk = triton.heuristics(_OPT_VK_HEURISTICS)(
+    _chunk_fwd_kernel_o_opt_vk_tuner
+)
+
+# The same kernel without the autotuner, launched with a published tile: no tuning
+# bookkeeping (Triton < 3.8 benchmarks even a single pruned config) and no log.
+_chunk_fwd_kernel_o_opt_vk_tile = triton.heuristics(_OPT_VK_HEURISTICS)(
+    _chunk_fwd_kernel_o_opt_vk_jit
+)
+
+
 def chunk_fwd_o_opt_vk(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1004,7 +1076,15 @@ def chunk_fwd_o_opt_vk(
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), NT, B * H)
 
-    chunk_fwd_kernel_o_opt_vk[grid](
+    # An exact shape with a published tile (80-CU gfx942: the Qwen3.8 head counts)
+    # launches that tile (BV = V: one program per chunk and head); any other shape,
+    # a launch below the rule's min_programs, and every shape while autotuning, the
+    # autotuned kernel.
+    tile = _opt_vk_published_tile(H, Hg, K, V, BT, NT * B * H)
+    kernel = (
+        chunk_fwd_kernel_o_opt_vk if tile is None else _chunk_fwd_kernel_o_opt_vk_tile
+    )
+    kernel[grid](
         q=q,
         k=k,
         v=v,
@@ -1025,6 +1105,7 @@ def chunk_fwd_o_opt_vk(
         INDEX_STRIDE=index_stride,
         H_IS_FP32=h.dtype == torch.float32,
         USE_EXP2=use_exp2,
+        **({} if tile is None else tile.all_kwargs()),
     )
     return o
 

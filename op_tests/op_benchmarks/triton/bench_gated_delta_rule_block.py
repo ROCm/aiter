@@ -5,11 +5,16 @@
 
 Times wall / device (K1..K6) / launch-only / host gap for flydsl vs hip (optional
 triton). Shapes are built from ``--model`` + ``--tp`` + ``--t`` + ``--n`` for
-Qwen3.5-35B (Hv=32) and Qwen3.5-397B (Hv=64) only.
+Qwen3.5-35B (Hv=32), Qwen3.5-397B (Hv=64) and Qwen3.8 (Hv=48), all with Hk=16.
+``--chunk-o-tile-compare`` also runs each backend with the published
+chunk_fwd_kernel_o_opt_vk tiles removed (the autotuned kernel's default tile),
+so an 80-CU gfx942 shows the K6 change from its Qwen3.8 rules.
 
 Example::
 
     python bench_gated_delta_rule_block.py --model 35b --tp 1 --t 8192 --n 1
+    python bench_gated_delta_rule_block.py --model 38 --tp 2 --t 12000 --n 1 \\
+        --backends flydsl --chunk-o-tile-compare
     python bench_gated_delta_rule_block.py --model 397b --tp 4 --t 8192 --n 8 \\
         --snapshot-dtype bf16 fp32
 """
@@ -29,6 +34,7 @@ from torch.profiler import ProfilerActivity, profile
 from aiter.ops.prefill_batch_metadata import (
     build_gated_delta_rule_prefill_metadata,
 )
+from aiter.ops.triton._triton_kernels.gated_delta_net.prefill import chunk_o
 from aiter.ops.triton.gated_delta_net import chunk_gated_delta_rule_opt_vk
 from op_tests.op_benchmarks.triton.utils.argparse import (
     get_parser,
@@ -44,6 +50,7 @@ _K5_TEST_PATH = (
 MODELS = {
     "35b": {"label": "Qwen3.5-35B", "Hv": 32},
     "397b": {"label": "Qwen3.5-397B", "Hv": 64},
+    "38": {"label": "Qwen3.8", "Hv": 48},
 }
 
 STAGE_RULES = [
@@ -261,6 +268,20 @@ def _make_callable(
     return run
 
 
+def _with_chunk_o_tiles(run, tiles):
+    """``run`` with chunk_o's published tiles replaced by ``tiles`` while it runs."""
+
+    def wrapped():
+        published = chunk_o._OPT_VK_SHAPE_TILES
+        chunk_o._OPT_VK_SHAPE_TILES = tiles
+        try:
+            return run()
+        finally:
+            chunk_o._OPT_VK_SHAPE_TILES = published
+
+    return wrapped
+
+
 def _bench_wall_us(run, warmup_iters, bench_iters):
     for _ in range(warmup_iters):
         run()
@@ -400,12 +421,18 @@ def _run_case(case_id, case, args):
         if args.with_state_pool_cold_check:
             state_variants.append(("pool-cold", tensors["state_indices"]))
 
+    tile_variants = [("", None)]
+    if args.chunk_o_tile_compare:
+        tile_variants.append(("default-tile", {}))
+
     records = []
     labels, rows, per_kernel_rows = [], {}, {}
     for backend in args.backends:
         snapshot_dtype = case.snapshot_dtype or case.dtype
         snapshot_name = "fp32" if snapshot_dtype == torch.float32 else "bf16"
-        for state_name, state_indices in state_variants:
+        for (state_name, state_indices), (tile_name, tiles) in (
+            (s, t) for s in state_variants for t in tile_variants
+        ):
             run = _make_callable(
                 tensors,
                 case,
@@ -415,6 +442,9 @@ def _run_case(case_id, case, args):
                 state_indices=state_indices,
                 cold_indices_check=state_name == "pool-cold",
             )
+            if tiles is not None:
+                run = _with_chunk_o_tiles(run, tiles)
+            state_name = " ".join(p for p in (state_name, tile_name) if p)
             parts = (backend, snapshot_name, state_name)
             label = " ".join(part for part in parts if part)
             labels.append(label)
@@ -478,7 +508,7 @@ def main() -> None:
         "--model",
         default="35b",
         choices=sorted(MODELS),
-        help="Qwen3.5-35B (Hv=32) or Qwen3.5-397B (Hv=64).",
+        help="Qwen3.5-35B (Hv=32), Qwen3.5-397B (Hv=64) or Qwen3.8 (Hv=48).",
     )
 
     parser.add_argument(
@@ -534,6 +564,12 @@ def main() -> None:
         nargs="+",
         choices=STAGES + TOTALS,
         default=["wall total", "K5 state scan", "host gap"],
+    )
+    parser.add_argument(
+        "--chunk-o-tile-compare",
+        action="store_true",
+        help="Also run each backend without the published chunk_o tiles "
+        "(the autotuned kernel's default tile).",
     )
     parser.add_argument(
         "--summary-only",
