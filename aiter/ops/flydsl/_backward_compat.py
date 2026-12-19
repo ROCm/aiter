@@ -124,12 +124,18 @@ class _AliasLoader(importlib.abc.Loader):
 
     def __init__(self, target: str):
         self._target = target
+        self._spec = None
 
     def create_module(self, spec):
-        return importlib.import_module(self._target)
+        module = importlib.import_module(self._target)
+        self._spec = module.__spec__
+        return module
 
     def exec_module(self, module):
-        pass
+        # The import system set the alias spec on the module after
+        # create_module: give it back its own, so that importlib.reload and
+        # find_spec of the new name still find its file.
+        module.__spec__ = self._spec
 
 
 class _MovedFinder(importlib.abc.MetaPathFinder):

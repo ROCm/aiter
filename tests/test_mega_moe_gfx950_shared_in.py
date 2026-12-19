@@ -544,7 +544,9 @@ def test_aot_caches_declare_the_shared_expert():
     assert v41.V41_SHARED_ENV in aot_cache._env_reads(v41.__file__)
     assert v41.V41_SHARED_ENV in ENV_NOT_CODE
     for name in ("mega_moe_small_m_stage1", "mega_moe_large_m_stage1"):
-        assert "kernels/mega_moe/v41_shared_expert.py" in AOT_CACHES[name]["sources"]
+        assert (
+            "kernels/moe/mega_moe/v41_shared_expert.py" in AOT_CACHES[name]["sources"]
+        )
         assert v41.V41_SHARED_ENV not in AOT_CACHES[name].get("env", ())
         assert not aot_cache._undeclared_env(
             [v41.__file__], AOT_CACHES[name].get("env", ())

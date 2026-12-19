@@ -622,7 +622,7 @@ _MAX_LDS_BYTES = 160 * 1024
 def _gemm1_lds_bytes(tile_m: int, tile_n: int, tile_k: int, k_wave: int) -> int:
     """LDS bytes ``compile_gemm1_a16w4_port`` allocates for this tile config.
 
-    Mirrors the ``lds_bytes`` computation in :mod:`kernels.moe_2stage_a16wmix.gemm1`:
+    Mirrors the ``lds_bytes`` computation in :mod:`kernels.moe.moe_2stage_a16wmix.gemm1`:
     a per-k-wave double-buffered ``BM x TILE_K`` bf16 A tile, and (``k_wave>1``) a
     slice-K reduce scratch that overlays it. ``K`` is not known here, so the A tile
     assumes the 2-stage (pipelined) case -- true for every real ``model_dim``.

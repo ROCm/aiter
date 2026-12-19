@@ -23,7 +23,7 @@ per sorted row as FP8 with one FP32 scale per (row, 128 columns); Down reads
 those rows, accumulates the whole K in FP32 and adds routing weight * row to the
 token's output row in BF16. Each workgroup picks a 256-row LDS pipeline or, for
 a block of at most 128 routes, a 128-row pipeline that streams the weights once
-(see kernels/moe_a8w8_blockscale_gfx942).
+(see kernels/moe/moe_a8w8_blockscale_gfx942).
 
 The config string chooses how the output is cleared and written:
 

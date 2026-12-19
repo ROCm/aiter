@@ -53,7 +53,7 @@ range), else the defaults (lb_min 256, lb_mt 5, lb_npp 2, lb_q 3).
 
 Small-M (fp8 or bf16 comm, any activation format, up to 256 global tokens; the only small
 schedule of bf16 activations and of the MXFP8 shared expert): the small-M kernel
-(kernels/mega_moe_tp/smallm.py) splits GEMM1 (inter blocks, evenly over the CTAs, the
+(kernels/moe/mega_moe_tp/smallm.py) splits GEMM1 (inter blocks, evenly over the CTAs, the
 intermediate exported) from GEMM2 (output column shares over the full inter dim: contiguous
 w2 rows, one partial row per route) and evens the bytes per CTA. Its per-batch launch
 configs (row tile, CTAs, ar two-shot all-reduce) come from configs/mega_moe_tp_sm_tuned.csv
@@ -90,7 +90,7 @@ environment switches.
 Decode-size steps without the persistent kernel (``MegaMoeTP.small_weights`` / ``small_ok`` /
 ``forward_small``, static: no instance, no collective): 8-128 rows of the E128 top-4, H6144 /
 I768 shape with MXFP4 routed experts and an MXFP8 shared expert (MiniMax-M3.1 at TP4) can run
-a chain of five ordinary launches instead (kernels/mega_moe_tp/chain.py): router GEMM, top-4
+a chain of five ordinary launches instead (kernels/moe/mega_moe_tp/chain.py): router GEMM, top-4
 (+ input quant), routed GEMM1 and GEMM2 with the shared expert folded into each, the slot +
 shared sum. Its per-row-count launch configs (expert tiles, router launch) come from
 configs/mega_moe_tp_chain_tuned.csv (``AITER_CONFIG_MEGA_MOE_TP_CHAIN``); a device or row
