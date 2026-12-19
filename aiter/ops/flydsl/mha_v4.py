@@ -16,6 +16,7 @@ def _get_kernel(
     device,
     heads,
     kv_heads,
+    head_dim,
     tile,
     scale,
     tail,
@@ -32,6 +33,7 @@ def _get_kernel(
     return build_mha_v4(
         heads,
         kv_heads,
+        head_dim,
         *tile,
         scale,
         tail,
@@ -46,11 +48,14 @@ def _get_kernel(
     )
 
 
-def _tile(batch_heads, m, n, q_tile, kv_tile):
+def _tile(batch_heads, m, n, q_tile, kv_tile, head_dim):
     """Query rows, KV columns, LDS load width and waves per EU."""
     if q_tile:
         # Two workgroups share each 256-row LUT entry for 128-key columns.
         return (128 if kv_tile == 128 else q_tile), 64, 16, 2
+    # A 64-key tile with two padded 256-wide LDS regions exceeds 64 KiB.
+    if head_dim == 256:
+        return 128, 32, 16, 1
     if m == n and batch_heads == 8:
         if n <= 512:
             return 64, 32, 16, 4
@@ -91,8 +96,10 @@ def _launch_mha_v4_bf16(
         raise ValueError("MHA v4 requires tensors on the same GPU")
     if any(t.dtype != torch.bfloat16 or not t.is_contiguous() for t in (q, k, v, out)):
         raise ValueError("gfx1201 MHA v4 requires contiguous BF16 tensors")
-    if d != 128 or min(batch, m, n, hq, hk) <= 0:
-        raise ValueError("gfx1201 MHA v4 requires nonempty tensors with D=128")
+    if d not in (128, 256) or min(batch, m, n, hq, hk) <= 0:
+        raise ValueError("gfx1201 MHA v4 requires nonempty tensors with D=128 or D=256")
+    if d == 256 and lut is not None:
+        raise ValueError("gfx1201 MHA v4 head dimension 256 is dense-only")
     if (
         k.shape != (batch, n, hk, d)
         or k.shape != v.shape
@@ -118,7 +125,7 @@ def _launch_mha_v4_bf16(
     if pooled is not None and hq >= 32:
         tile = (64, 64, 16, 2)
     else:
-        tile = _tile(batch * hq, m, n, q_tile, kv_tile)
+        tile = _tile(batch * hq, m, n, q_tile, kv_tile, d)
     groups = (m + tile[0] - 1) // tile[0]
     if order is not None:
         groups = ((m + q_tile - 1) // q_tile) * (q_tile // tile[0])
@@ -134,6 +141,7 @@ def _launch_mha_v4_bf16(
             q.device.index,
             hq,
             hk,
+            d,
             tile,
             softmax_scale,
             n % (kv_tile if lut is not None else tile[1]) != 0,

@@ -152,36 +152,42 @@ _GFX1201_FORMATS = (AttentionFormat.BF16,) * 3
 _GFX1201_MODES = (AttentionScaleMode.NONE,) * 3
 
 
-def _gfx1201_inputs(batch, m, n, heads, kv_heads):
+def _gfx1201_inputs(batch, m, n, heads, kv_heads, head_dim=128):
     def rand(seq, h):
-        return torch.randn((batch, seq, h, 128), dtype=torch.bfloat16, device="cuda")
+        return torch.randn(
+            (batch, seq, h, head_dim), dtype=torch.bfloat16, device="cuda"
+        )
 
     return rand(m, heads), rand(n, kv_heads), rand(n, kv_heads)
 
 
 @parametrize(
-    "batch,m,n,hq,hk",
+    "batch,m,n,hq,hk,head_dim",
     [
-        (1, 1, 1, 1, 1),
-        (2, 129, 137, 4, 2),
-        (1, 64, 256, 16, 1),
-        (1, 128, 1024, 8, 8),
-        (1, 95, 1025, 4, 2),
-        (1, 7, 1000, 2, 2),
-        (1, 65, 2048, 8, 2),
-        (1, 65, 2049, 8, 2),
-        (1, 640, 640, 8, 8),
-        (1, 999, 999, 8, 8),
-        (1, 1025, 1025, 8, 8),
-        (1, 1152, 1152, 8, 8),
-        (1, 1153, 1153, 8, 2),
-        (1, 1536, 1536, 8, 8),
+        (1, 1, 1, 1, 1, 128),
+        (2, 129, 137, 4, 2, 128),
+        (1, 64, 256, 16, 1, 128),
+        (1, 128, 1024, 8, 8, 128),
+        (1, 95, 1025, 4, 2, 128),
+        (1, 7, 1000, 2, 2, 128),
+        (1, 65, 2048, 8, 2, 128),
+        (1, 65, 2049, 8, 2, 128),
+        (1, 640, 640, 8, 8, 128),
+        (1, 999, 999, 8, 8, 128),
+        (1, 1025, 1025, 8, 8, 128),
+        (1, 1152, 1152, 8, 8, 128),
+        (1, 1153, 1153, 8, 2, 128),
+        (1, 1536, 1536, 8, 8, 128),
+        (1, 1, 1, 1, 1, 256),
+        (2, 129, 137, 4, 2, 256),
+        (1, 64, 256, 16, 1, 256),
+        (1, 128, 1024, 8, 8, 256),
     ],
 )
 @skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 MHA v4")
-def test_mha_v4_gfx1201_dense(batch, m, n, hq, hk):
+def test_mha_v4_gfx1201_dense(batch, m, n, hq, hk, head_dim):
     torch.manual_seed(17)
-    q, k, v = _gfx1201_inputs(batch, m, n, hq, hk)
+    q, k, v = _gfx1201_inputs(batch, m, n, hq, hk, head_dim)
     dst = torch.empty_like(q)
     lse_dst = torch.empty((batch, hq, m), device=q.device, dtype=torch.float32)
     scale = 0.125
@@ -266,10 +272,11 @@ def test_mha_v4_gfx1201_compile():
 
 
 @skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 MHA v4")
-def test_mha_v4_gfx1201_seqlens_k():
+@parametrize("head_dim", [128, 256])
+def test_mha_v4_gfx1201_seqlens_k(head_dim):
     torch.manual_seed(41)
     lengths = [-2, 0, 1, 31, 64, 127, 128, 200]
-    q, k, v = _gfx1201_inputs(len(lengths), 37, 128, 4, 2)
+    q, k, v = _gfx1201_inputs(len(lengths), 37, 128, 4, 2, head_dim)
     lens = torch.tensor(lengths, device="cuda", dtype=torch.int32)
     for b, length in enumerate(lengths):
         k[b, max(length, 0) :] = torch.nan
@@ -291,7 +298,7 @@ def test_mha_v4_gfx1201_seqlens_k():
             continue
         keys = k[b, :length].float().transpose(0, 1).repeat_interleave(2, 0)
         values = v[b, :length].float().transpose(0, 1).repeat_interleave(2, 0)
-        scores = q[b].float().transpose(0, 1) @ keys.transpose(1, 2) / 128**0.5
+        scores = q[b].float().transpose(0, 1) @ keys.transpose(1, 2) / head_dim**0.5
         ref = (scores.softmax(-1) @ values).transpose(0, 1)
         torch.testing.assert_close(out[b].float(), ref, atol=0.01, rtol=0.01)
         torch.testing.assert_close(lse[b], scores.logsumexp(-1), atol=2e-5, rtol=2e-5)

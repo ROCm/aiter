@@ -31,6 +31,7 @@ from .tensor_shim import buf_base_i64, buf_copy_load, ptr_buf_tensor
 def build_mha_v4(
     heads,
     kv_heads,
+    head_dim,
     block_m,
     block_n,
     vec,
@@ -61,12 +62,12 @@ def build_mha_v4(
     TAIL_MASK = tail or HAS_LENGTHS
     MASK_LAST_ONLY = TAIL_MASK and BLOCK_M != 128
     BLOCK_SIZE = BLOCK_M // 16 * 32
-    D_CHUNKS = 8
+    D_CHUNKS = head_dim // 16
     BUFFER_V = buffer_v
     NUM_S_ACCS = BLOCK_N // 16
     NUM_S_VALS = BLOCK_N // 2
     # Four padding elements per row avoid bank conflicts in the transpose.
-    STRIDE = 132
+    STRIDE = head_dim + 4
     # Reusing the K tile for V halves the LDS footprint for 64-row
     # sparse blocks. Each phase must finish reading before the next store.
     SHARE_KV = SPARSE and BLOCK_M == 64 and NUM_HEADS >= 32
@@ -75,7 +76,7 @@ def build_mha_v4(
     LDS_ELEMS = TILE_ELEMS + V_BASE
     VEC_WIDTH = vec
     THREADS_PER_ROW, LOAD_BATCHES, GUARD = kv_load_schedule(
-        BLOCK_SIZE, 128, BLOCK_N, vec
+        BLOCK_SIZE, head_dim, BLOCK_N, vec
     )
     NUM_CHUNKS = BLOCK_N * THREADS_PER_ROW
     # For zero or negative scales, scale before applying the tail mask
@@ -153,8 +154,8 @@ def build_mha_v4(
             tile = (bid // NUM_HEADS) % rows
         q_row = tile * BLOCK_M + wave * 16 + lane16
         q_in_bounds = q_row < m64
-        q_offset = ((batch * m64 + q_row) * NUM_HEADS + head) * 128
-        kv_base = (batch * padded * kv_heads + head // GROUP) * 128
+        q_offset = ((batch * m64 + q_row) * NUM_HEADS + head) * head_dim
+        kv_base = (batch * padded * kv_heads + head // GROUP) * head_dim
         lds_kv = fx.SharedAllocator().allocate(SharedStorage).peek().kv.ptr
 
         # Keep the padded batch stride. Only the traversal and mask use the prefix.
@@ -201,27 +202,27 @@ def build_mha_v4(
                 if const_expr(pooled):
                     length = fx.Uint64(cols)
                     token = (token < length).select(token, length - fx.Uint64(1))
-                    base = (batch * length * kv_heads + head // GROUP) * 128
+                    base = (batch * length * kv_heads + head // GROUP) * head_dim
                 else:
                     if const_expr(TAIL_MASK):
                         token = (token < n64).select(token, fx.Uint64(0))
                     base = kv_base
                 col = (chunk % THREADS_PER_ROW) * VEC_WIDTH
-                idx = base + token * (kv_heads * 128) + col
+                idx = base + token * (kv_heads * head_dim) + col
                 pieces.append(Vec(global_view(ptr, idx, VEC_WIDTH).load()))
             return pieces
 
         if const_expr(BUFFER_V):
             # One descriptor per batch. The resource bound zero-fills V
             # for a partial tile and the unused final prefetch.
-            batch_elems = padded * (kv_heads * 128)
+            batch_elems = padded * (kv_heads * head_dim)
             base_ptr = fx.add_offset(v_ptr, fx.Int64(batch * batch_elems))
             resource = ptr_buf_tensor(
                 base_ptr,
                 elem=fx.BFloat16,
                 unit_elems=8,
                 n=1 << 28,
-                num_records_bytes=fx.Int64(n64) * fx.Int64(kv_heads * 128 * 2),
+                num_records_bytes=fx.Int64(n64) * fx.Int64(kv_heads * head_dim * 2),
             )
 
         def fetch_v(start):
@@ -234,7 +235,7 @@ def build_mha_v4(
                         row = row % BLOCK_N
                     token = fx.Uint64(start) + row
                     col = (chunk % THREADS_PER_ROW) * (VEC_WIDTH // 8)
-                    idx = (token * kv_heads + head // GROUP) * 16 + col
+                    idx = (token * kv_heads + head // GROUP) * (head_dim // 8) + col
                     for j in range_constexpr(VEC_WIDTH // 8):
                         pieces.append(
                             buf_copy_load(
@@ -275,7 +276,7 @@ def build_mha_v4(
 
         q_b_packs = []
         safe_q = q_in_bounds.select(q_offset, fx.Uint64(0))
-        for ks in range_constexpr(8):
+        for ks in range_constexpr(D_CHUNKS):
             q_b_packs.append(
                 Vec(global_view(q_ptr, safe_q + ks * 16 + klane * 8, 8).load())
             )
@@ -293,9 +294,9 @@ def build_mha_v4(
             steps = cols
 
         def scores(query):
-            # QK transposed, reduced over eight 16-element head fragments.
+            # QK transposed, reduced over 16-element head fragments.
             s_accs = [c_zero_v8f32 for _ in range(NUM_S_ACCS)]
-            for ks in range_constexpr(8):
+            for ks in range_constexpr(D_CHUNKS):
                 k_col = fx.Int64(ks * 16) + klane * 8
                 for acc in range_constexpr(NUM_S_ACCS):
                     k_row = lane16 + fx.Int64(acc * 16)
@@ -335,7 +336,7 @@ def build_mha_v4(
                     stage(var, 0, VEC_WIDTH, 1)
                     gpu.barrier()
                     squared = []
-                    for ks in range_constexpr(8):
+                    for ks in range_constexpr(D_CHUNKS):
                         qf = Vec(q_b_packs[ks]).to(fx.Float32)
                         squared.append(Vec(qf * qf).to(elem_dtype))
                     correction = scores(squared)
