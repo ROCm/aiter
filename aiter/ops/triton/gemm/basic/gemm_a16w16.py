@@ -22,7 +22,7 @@ from aiter.ops.triton._triton_kernels.gemm.basic.gemm_a16w16_persistent import (
 )
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.common_utils import deserialize_str, serialize_dict
-from aiter.ops.triton.utils.device_info import get_num_xcds
+from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.ops.triton.utils.gemm_config_utils import (
     clamp_num_buffers,
     compute_splitk_params,
@@ -38,6 +38,30 @@ _GLUON_SUPPORTED_ARCHS = (
     "gfx1250",
     "gfx1250-strict",
 )
+
+
+def _split_tail_plan(num_tiles, wave, BLOCK_M, BLOCK_N, min_sub=64):
+    """(num_full, split_m, split_n) for the compute_bound split tail, or None.
+
+    num_full is the tile count of the whole waves; the rest (the tail) is split into the most
+    sub-tiles (4, else 2, along the longer side) that still fit one wave, with no sub-tile side
+    below min_sub."""
+    num_full = (num_tiles // wave) * wave
+    tail = num_tiles - num_full
+    if tail == 0:
+        return None
+    for split_m, split_n in (
+        (2, 2),
+        (2, 1) if BLOCK_M >= BLOCK_N else (1, 2),
+        (1, 2) if BLOCK_M >= BLOCK_N else (2, 1),
+    ):
+        if (
+            tail * split_m * split_n <= wave
+            and BLOCK_M // split_m >= min_sub
+            and BLOCK_N // split_n >= min_sub
+        ):
+            return num_full, split_m, split_n
+    return None
 
 
 def _is_gluon_available():
@@ -105,7 +129,8 @@ def gemm_a16w16_(
             "silu_exp2", "relu").
         skip_reduce (Optional[bool]): [triton only] Skip reduction of split-K partial
             results. Returns shape (NUM_KSPLIT, M, N) instead of (M, N).
-        kernel_type (str): [gluon only] Kernel variant ("bandwidth_bound", "compute_bound").
+        kernel_type (str): [gluon only] Kernel variant ("bandwidth_bound", "compute_bound",
+            "compute_bound_cluster").
         backend (Optional[str]): "triton", "gluon", or None (auto-detect).
             Only None lets a kernel plugin run the call.
         persistent (bool): Use the persistent kernel, NUM_SMS workgroups
@@ -466,9 +491,13 @@ def _gemm_a16w16_native(
         assert (
             _is_gluon_available()
         ), f"Gluon backend requires one of {_GLUON_SUPPORTED_ARCHS}, got '{get_arch()}'"
+        from aiter.ops.triton._gluon_kernels.common.utils import cluster_shape
         from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a16w16 import (
             _KERNEL_MAP,
+            create_cluster_layouts,
+            create_shared_layout_c,
             create_shared_layouts,
+            create_sliced_k_layouts,
             create_store_layout,
             create_wmma_layouts,
         )
@@ -486,8 +515,30 @@ def _gemm_a16w16_native(
         M, K = x.shape
         N, _ = w.shape
 
+        if x.stride(1) == 1:
+            layout = "T"
+        elif x.stride(0) == 1:
+            layout = "N"
+        else:
+            raise ValueError(
+                f"x must be contiguous in at least one dimension, got strides {x.stride()}"
+            )
+
+        # w is (N, K); the kernel reads it as (K, N)
+        if w.stride(0) == 1:
+            layout += "T"
+        elif w.stride(1) == 1:
+            layout += "N"
+        else:
+            raise ValueError(
+                f"w must be contiguous in at least one dimension, got strides {w.T.stride()}"
+            )
+
         if config is None:
-            config, _ = get_gemm_config("GEMM-A16W16", M, N, K, backend="gluon")
+            # a -layout=<layout> config file, if any, overrides buckets of the N/K file
+            config, _ = get_gemm_config(
+                "GEMM-A16W16", M, N, K, backend="gluon", layout=layout
+            )
 
         kernel_type_from_config = config.pop("kernel_type", None)
         if kernel_type_from_config is not None:
@@ -500,10 +551,25 @@ def _gemm_a16w16_native(
         NUM_BUFFERS = config.get("NUM_BUFFERS", 2)
         num_warps = config["num_warps"]
         waves_per_eu = config.get("waves_per_eu", 0)
+        # workgroup cluster (BLOCK_M/BLOCK_N are then cluster-wide), grouped tile order and
+        # back-to-back WMMA for both kernel types; TDM_STORE selects the TDM store of C in
+        # bandwidth_bound (compute_bound always stores C that way)
+        num_ctas = config.get("num_ctas", 1)
+        bw_options = {
+            "NUM_CTAS": num_ctas,
+            "GROUP_SIZE_M": config.get("GROUP_SIZE_M", 0),
+            "B2B_WMMA": config.get("B2B_WMMA", 0),
+            "TDM_STORE": config.get("TDM_STORE", 0),
+        }
 
         num_k_tiles = triton.cdiv(K, BLOCK_K)
-        _MIN_BUFFERS = {"bandwidth_bound": 1, "compute_bound": 2}
-        _DEPTH_SLACK = {"compute_bound": 2}
+        _MIN_BUFFERS = {
+            "bandwidth_bound": 1,
+            "compute_bound": 2,
+            "compute_bound_cluster": 5,
+        }
+        # compute_bound_cluster reads zeros past K; -1 keeps its prologue inside K.
+        _DEPTH_SLACK = {"compute_bound": 2, "compute_bound_cluster": -1}
 
         if kernel_type_from_config is None:
             depth_cap = num_k_tiles - _DEPTH_SLACK.get(kernel_type, 0)
@@ -525,43 +591,131 @@ def _gemm_a16w16_native(
             depth_cap = num_k_tiles - _DEPTH_SLACK.get(kernel_type, 0)
 
         NUM_BUFFERS = min(NUM_BUFFERS, depth_cap)
+        assert num_ctas == 1 or NUM_BUFFERS >= 2, (
+            f"num_ctas={num_ctas} needs NUM_BUFFERS >= 2, got {NUM_BUFFERS} "
+            f"(K={K}, BLOCK_K={BLOCK_K}); use a smaller BLOCK_K or num_ctas=1"
+        )
 
         w = w.T
-
-        if x.stride(1) == 1:
-            layout = "T"
-        elif x.stride(0) == 1:
-            layout = "N"
-        else:
-            raise ValueError(
-                f"x must be contiguous in at least one dimension, got strides {x.stride()}"
-            )
-
-        if w.stride(1) == 1:
-            layout += "T"
-        elif w.stride(0) == 1:
-            layout += "N"
-        else:
-            raise ValueError(
-                f"w must be contiguous in at least one dimension, got strides {w.stride()}"
-            )
 
         if y is None:
             y = torch.empty((M, N), dtype=dtype, device=x.device)
 
-        wmma_layout, operand_a, operand_b = create_wmma_layouts(num_warps)
-        shared_a, shared_b = create_shared_layouts(
-            BLOCK_M, BLOCK_N, BLOCK_K, layout, x.element_size() * 8
-        )
+        if kernel_type == "compute_bound_cluster":
+            # BLOCK_M x BLOCK_N is one workgroup's tile, as for the other kernel types;
+            # the kernel takes the tile of the whole CLUSTER_M x CLUSTER_N cluster.
+            cluster_m = config.get("CLUSTER_M", 1)
+            cluster_n = config.get("CLUSTER_N", 1)
+            BLOCK_M *= cluster_m
+            BLOCK_N *= cluster_n
+            # Stages past K read zeros, so the minimum ring runs any K (the clamp above
+            # can go below it, and the NUM_BUFFERS default is 2).
+            NUM_BUFFERS = max(NUM_BUFFERS, _MIN_BUFFERS[kernel_type])
+            shared_a, shared_b, wmma_layout, operand_a, operand_b, red_smem, red_reg = (
+                create_cluster_layouts(
+                    BLOCK_M,
+                    BLOCK_N,
+                    BLOCK_K,
+                    layout,
+                    num_warps,
+                    cluster_m,
+                    cluster_n,
+                    x.element_size() * 8,
+                )
+            )
+            # the cluster kernel takes none of bw_options; its cluster size comes from
+            # CLUSTER_M x CLUSTER_N, not from num_ctas
+            assert (
+                num_ctas == 1
+            ), "compute_bound_cluster takes CLUSTER_M/CLUSTER_N, not num_ctas"
+            num_ctas = cluster_m * cluster_n
+            bw_options = {}
+            extra_kwargs = {"RED_SMEM": red_smem, "RED_REG": red_reg}
+        else:
+            extra_kwargs = {}
+            sliced_k = config.get("SLICED_K", 0)
+            if kernel_type == "compute_bound":
+                bw_options.pop("TDM_STORE")
+                if sliced_k:
+                    # each wave takes BLOCK_K / num_warps of every stage, at least one WMMA deep
+                    assert BLOCK_K % (32 * num_warps) == 0, (
+                        f"SLICED_K needs BLOCK_K % (32 * num_warps) == 0, got BLOCK_K={BLOCK_K}, "
+                        f"num_warps={num_warps}"
+                    )
+                    bw_options["SLICED_K"] = 1
+            else:
+                assert not sliced_k, "SLICED_K needs kernel_type='compute_bound'"
+            ctas_per_cga = cluster_shape(num_ctas, BLOCK_M, BLOCK_N)
+            wmma_layout, operand_a, operand_b = create_wmma_layouts(
+                num_warps, ctas_per_cga=ctas_per_cga
+            )
+            shared_a, shared_b = create_shared_layouts(
+                BLOCK_M,
+                BLOCK_N,
+                BLOCK_K,
+                layout,
+                x.element_size() * 8,
+                ctas_per_cga=ctas_per_cga,
+                cga_a=operand_a.cga_layout,
+                cga_b=operand_b.cga_layout,
+            )
+            if kernel_type == "compute_bound" or bw_options.get("TDM_STORE"):
+                bw_options["SHARED_LAYOUT_C"] = create_shared_layout_c(
+                    BLOCK_M, BLOCK_N, ctas_per_cga, wmma_layout.cga_layout
+                )
+            if bw_options.get("SLICED_K"):
+                # the LDS rings and the C staging keep the 2-D layouts above
+                (
+                    wmma_layout,
+                    operand_a,
+                    operand_b,
+                    bw_options["RED_SMEM"],
+                    bw_options["RED_REG"],
+                ) = create_sliced_k_layouts(num_warps, BLOCK_M, BLOCK_N, ctas_per_cga)
 
         grid = (triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N), 1)
 
+        # compute_bound split tail ("SPLIT_TAIL": 1): the tiles past the last whole wave
+        # (TAIL_WGS_PER_CU workgroups per CU) are cut into 2 or 4 sub-tiles, so the ragged
+        # last wave runs on more CUs.
+        if (
+            kernel_type == "compute_bound"
+            and config.get("SPLIT_TAIL", 0)
+            and num_ctas == 1
+            and not bw_options.get("SLICED_K")
+        ):
+            tail = _split_tail_plan(
+                grid[0],
+                get_num_sms() * config.get("TAIL_WGS_PER_CU", 1),
+                BLOCK_M,
+                BLOCK_N,
+            )
+            if tail is not None:
+                num_full, split_m, split_n = tail
+                grid = (num_full + (grid[0] - num_full) * split_m * split_n, 1)
+                sub_a, sub_b = create_shared_layouts(
+                    BLOCK_M // split_m,
+                    BLOCK_N // split_n,
+                    BLOCK_K,
+                    layout,
+                    x.element_size() * 8,
+                )
+                extra_kwargs.update(
+                    TAIL_SPLIT_M=split_m,
+                    TAIL_SPLIT_N=split_n,
+                    NUM_FULL=num_full,
+                    SHARED_LAYOUT_A_TAIL=sub_a,
+                    SHARED_LAYOUT_B_TAIL=sub_b,
+                    SHARED_LAYOUT_C_TAIL=create_shared_layout_c(
+                        BLOCK_M // split_m, BLOCK_N // split_n
+                    ),
+                )
+
         # compute_bound's epilogue, picked by the config entry's "REGISTER_STORE":
         # 0 = the LDS-staged TDM store (default: entries without the key are unchanged), 1 = register store from the
-        # WMMA layout, 2 = coalesced register store (convert_layout, 16-byte buffer stores). For A/B only,
+        # accumulator's layout, 2 = coalesced register store (convert_layout, 16-byte buffer stores). For A/B only,
         # AITER_GFX1250_A16W16_STORE overrides the entry's value for this (non-persistent gluon compute_bound)
         # kernel; it must be unset in serving.
-        extra_kwargs = {}
         if kernel_type == "compute_bound":
             store_mode = int(
                 os.environ.get("AITER_GFX1250_A16W16_STORE", register_store)
@@ -569,6 +723,11 @@ def _gemm_a16w16_native(
             if store_mode not in (0, 1, 2):
                 raise ValueError(
                     f"REGISTER_STORE / AITER_GFX1250_A16W16_STORE must be 0, 1 or 2, got {store_mode}"
+                )
+            if store_mode == 2 and num_ctas > 1:
+                # STORE_LAYOUT spans one CTA's tile: it has no CTA bases for a cluster's tile
+                raise ValueError(
+                    f"REGISTER_STORE=2 needs num_ctas=1, got num_ctas={num_ctas}"
                 )
             extra_kwargs["REGISTER_STORE"] = store_mode
             if store_mode == 2:
@@ -609,7 +768,9 @@ def _gemm_a16w16_native(
             activation=_get_activation_from_str(activation) if activation else None,
             USE_ACTIVATION=activation is not None,
             ADD_BIAS=(bias is not None),
+            **bw_options,
             num_warps=num_warps,
+            num_ctas=num_ctas,
             waves_per_eu=waves_per_eu,
             **extra_kwargs,
         )
