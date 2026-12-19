@@ -32,10 +32,10 @@ import torch
 from torch import Tensor
 
 from aiter import logger
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.utility.graph_alloc import capture_scoped_cache, persistent_alloc
 
-from .aot_launch import aot_factory
 from .kernels.bmm_a8w8_mxscale_gfx950 import (
     PERSIST_WGS,
     SCALE_BLOCKS,
