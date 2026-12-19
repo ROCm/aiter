@@ -87,6 +87,12 @@ An instance without the large-input route at a LARGE_M_MTPRS capacity fails, unl
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite norm --network v4_pro --quant a8w4 \
         --w1-gate-up interleaved
 
+--suite ret_merge: generalized large_m streaming RetMerge (topk <= 16, ret_merge_i8, E4M3 wire,
+comb_split > 1, all-masked c_keep_bits == 0 rows, all-same-remote overflow, and mutated CUDAGraph):
+
+    torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite ret_merge --network muse_spark --quant a4w4
+    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite ret_merge --network kimi_k3_route --quant a8w4
+
 The routes suite takes the flags of the former test_mega_moe_small_m.py; its
 --mtpr and --slots are aliases of --max-tok-per-rank and --large-m-state-slots.
 """
@@ -523,7 +529,7 @@ def _small_m_formats(ids, experts_per_rank, world):
 
 def _ret_merge_groups(ids, experts_per_rank, experts, rank, merge):
     """Per route, the top-k slot mask of the return row it shares under ret_merge ``merge``
-    (mega_moe_large_m._ret_merge_bits: a token's first ``merge`` routes to one remote rank); 0 if alone.
+    (mega_moe_large_m._route_dedup_and_merge: a token's first ``merge`` routes to one remote rank); 0 if alone.
     """
     destination = torch.div(ids.long(), experts_per_rank, rounding_mode="floor")
     remote = (ids >= 0) & (ids < experts) & (destination != rank)
@@ -3016,6 +3022,213 @@ def _run_sizes(args, rank, world, device):
                 )
 
 
+def _run_ret_merge(args, rank, world, device):
+    """Verify generalized large_m RetMerge (topk <= 16, ret_merge_i8, E4M3 wire, comb_split > 1,
+    all-masked c_keep_bits == 0 rows, all-same-remote overflow, and mutated CUDAGraph) against
+    the independent FP32 oracle."""
+    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_large_m as lm
+
+    net = NETWORKS[args.network]
+    D, I, experts, topk = (
+        net["model_dim"],
+        net["inter_dim"],
+        net["experts"],
+        net["topk"],
+    )
+    epr = experts // world
+    mtpr = args.max_tok_per_rank
+    # Exceed 2048 tokens when capacity allows so Combine exercises >= 2 claim rounds on 256 CUs.
+    tokens = min(mtpr, 2112)
+    packed = _quantize_weights(D, I, epr, rank, args.seed, device)
+    ref_w = packed[4:]
+    gen = torch.Generator(device=device).manual_seed(args.seed + rank * 131)
+    x_base = torch.randn(
+        (tokens, D), generator=gen, device=device, dtype=torch.bfloat16
+    )
+
+    # Pattern 1: uniform with ~25% masked (-1/NaN) slots plus two all-masked rows (c_keep_bits == 0).
+    _, w_mask, ids_mask = _make_inputs(
+        tokens,
+        D,
+        experts,
+        topk,
+        rank,
+        args.seed + 1,
+        device,
+        force_fanout_boundary=False,
+        inject_invalid_route=False,
+        force_padding_boundary=False,
+    )
+    ids_mask, w_mask = ids_mask.clone(), w_mask.clone()
+    drop = torch.rand((tokens, topk), generator=gen, device=device) < 0.25
+    ids_mask[drop] = -1
+    zero_rows = [0, min(2049, tokens - 1)]
+    ids_mask[zero_rows, :] = -1
+    w_mask[ids_mask < 0] = float("nan")
+
+    # Pattern 2: all topk routes target distinct experts on one remote peer (hits ntot == rows & overflow).
+    peer_e0 = ((rank + 1) % world) * epr
+    _, local_e = torch.topk(
+        torch.rand((tokens, epr), generator=gen, device=device), topk, dim=-1
+    )
+    ids_remote = (local_e.to(torch.int32) + peer_e0).contiguous()
+    w_remote = torch.softmax(
+        torch.randn((tokens, topk), generator=gen, device=device), dim=-1
+    ).contiguous()
+
+    # Pattern 3: all routes stay local (zero merges).
+    ids_local = (local_e.to(torch.int32) + rank * epr).contiguous()
+
+    cases = [
+        ("masked_zero", x_base, w_mask, ids_mask),
+        ("all_same_remote", x_base, w_remote, ids_remote),
+        ("all_local", x_base, w_remote, ids_local),
+    ]
+    refs = {
+        name: _reference(
+            xi,
+            wi,
+            ii,
+            ref_w,
+            rank,
+            world,
+            D,
+            I,
+            experts,
+            net["swiglu_limit"],
+            net.get("act", "silu"),
+            net.get("situ_beta", 1.0),
+            net.get("situ_linear_beta", 1.0),
+        )
+        for name, xi, wi, ii in cases
+    }
+
+    split2 = 2 if (D // 4) % 128 == 0 else 1
+    variants = [
+        (
+            "r4_i8",
+            {"ret_merge": 4, "ret_merge_i8": True, "route_i8": True, "comb_split": 1},
+        ),
+        (
+            "r4_i8_e4m3",
+            {"ret_merge": 4, "ret_merge_i8": True, "route_i8": False, "comb_split": 1},
+        ),
+        (
+            f"r3_bf16_s{split2}",
+            {
+                "ret_merge": 3,
+                "ret_merge_i8": False,
+                "route_i8": True,
+                "comb_split": split2,
+            },
+        ),
+    ]
+    orig_select = lm.select_fused_config
+    failures = []
+    for label, ov in variants:
+
+        def _patched(*a, _ov=ov, **kw):
+            c = orig_select(*a, **kw)
+            return replace(
+                c,
+                fused_stage2=replace(
+                    c.fused_stage2,
+                    comb_tok_wait=True,
+                    epi_vec=False,
+                    unit128_pre=False,
+                    **_ov,
+                ),
+            )
+
+        lm.select_fused_config = _patched
+        rt = None
+        try:
+            rt = lm.LargeMRuntime(
+                rank=rank,
+                world_size=world,
+                model_dim=D,
+                inter_dim=I,
+                experts=experts,
+                topk=topk,
+                max_tok_per_rank=mtpr,
+                quant=args.quant,
+                swiglu_limit=net["swiglu_limit"],
+                act=net.get("act", "silu"),
+                situ_beta=net.get("situ_beta", 1.0),
+                situ_linear_beta=net.get("situ_linear_beta", 1.0),
+                w1=packed[0],
+                w1_scale=packed[1],
+                w2=packed[2],
+                w2_scale=packed[3],
+                state_slots=args.large_m_state_slots,
+            )
+            for name, xi, wi, ii in cases:
+                out1 = rt.forward(xi, wi, ii, max_tokens=tokens).clone()
+                _barrier()
+                out2 = rt.forward(xi, wi, ii, max_tokens=tokens).clone()
+                _barrier()
+                det = _all_ranks(torch.equal(out1, out2), device)
+                finite = _all_ranks(torch.isfinite(out1).all(), device)
+                rel = _rel_l2(out1, refs[name])
+                bad = _mismatched_rows(out1, refs[name])
+                zeros_ok = (
+                    True
+                    if name != "masked_zero"
+                    else _all_ranks((out1[zero_rows] == 0).all(), device)
+                )
+                ok = det and finite and zeros_ok and rel < args.rtol and bad == 0
+                if rank == 0:
+                    print(
+                        f"[RET_MERGE] {label:12s} {name:15s} relL2={rel:.5f} bad={bad} "
+                        f"det={det} fin={finite} zero_ok={zeros_ok} {'PASS' if ok else 'FAIL'}",
+                        flush=True,
+                    )
+                if not ok:
+                    failures.append(f"{label}/{name}")
+
+            # CUDAGraph capture on all_same_remote, mutate in-place to masked_zero (c_keep_bits == 0), replay.
+            gx, gw, gi = x_base.clone(), w_remote.clone(), ids_remote.clone()
+            s = torch.cuda.Stream(device=device)
+            with torch.cuda.stream(s):
+                rt.forward(gx, gw, gi, max_tokens=tokens)
+            s.synchronize()
+            _barrier()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=s):
+                gout = rt.forward(gx, gw, gi, max_tokens=tokens)
+            gw.copy_(w_mask)
+            gi.copy_(ids_mask)
+            _barrier()
+            with torch.cuda.stream(s):
+                g.replay()
+            s.synchronize()
+            _barrier()
+            g_res = gout.clone()
+            eager = rt.forward(x_base, w_mask, ids_mask, max_tokens=tokens).clone()
+            _barrier()
+            g_ok = _all_ranks(torch.equal(g_res, eager), device)
+            del g
+            if rank == 0:
+                print(
+                    f"[RET_MERGE] {label:12s} cudagraph_mutated_eq={g_ok} {'PASS' if g_ok else 'FAIL'}",
+                    flush=True,
+                )
+            if not g_ok:
+                failures.append(f"{label}/cudagraph")
+        finally:
+            lm.select_fused_config = orig_select
+            if rt is not None:
+                rt._launch_cache.clear()
+                del rt
+            torch.cuda.empty_cache()
+            _barrier()
+
+    if failures:
+        raise AssertionError("FAILED: " + ", ".join(failures))
+    if rank == 0:
+        print("[RESULT] ALL PASS", flush=True)
+
+
 def _int_list(text):
     return [int(value) for value in text.split(",") if value]
 
@@ -3026,11 +3239,12 @@ def main():
     )
     parser.add_argument(
         "--suite",
-        choices=("size", "routes", "norm", "ci"),
+        choices=("size", "routes", "norm", "ret_merge", "ci"),
         default="size",
         help="size: one pinned-route instance per batch size; routes: the production "
         "instance, its route picked by max_tokens; norm: the post-route norm "
-        "(Muse Spark) on the staged and large-input routes; ci: the CI checks (8 ranks)",
+        "(Muse Spark) on the staged and large-input routes; ret_merge: generalized "
+        "large_m RetMerge (topk<=16, ret_merge_i8, E4M3, comb_split); ci: the CI checks (8 ranks)",
     )
     parser.add_argument("--network", choices=NETWORKS, default="v4_pro")
     parser.add_argument(
@@ -3194,6 +3408,18 @@ def main():
         if args.large_m_state_slots is None:
             args.large_m_state_slots = 2
         run = _run_norm
+    elif args.suite == "ret_merge":
+        if get_gfx_runtime() != "gfx950":
+            print(f"[SKIP] the ret_merge suite needs gfx950, got {get_gfx_runtime()}")
+            return
+        args.seed = 13 if args.seed is None else args.seed
+        if args.rtol is None:
+            args.rtol = 0.25 if args.quant == "a4w4" else 0.08
+        if args.max_tok_per_rank is None:
+            args.max_tok_per_rank = 4096
+        if args.large_m_state_slots is None:
+            args.large_m_state_slots = 2
+        run = _run_ret_merge
     else:
         if args.route_switch_rounds and not (args.expect_large_m and args.smoke_only):
             raise ValueError(
