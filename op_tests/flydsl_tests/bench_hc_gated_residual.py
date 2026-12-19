@@ -4,13 +4,16 @@
 """Latency benchmark for the two-stage HC Gated-Residual operator.
 
 Times fused two-stage ``combine_and_mix`` with a pre-folded weight across a token
-sweep and validates each shape against the float32 oracle. On gfx1201
-(RDNA4), also compares the single-launch persistent kernel against the
-two-kernel chain on the Qwen4-35B-A3B shape, toggling the same
-``AITER_GR_SKINNY_FUSED`` routing switch (via ``k1._SKINNY_FUSED`` directly).
+sweep and validates each shape against the float32 oracle. ``--graph N`` times a
+CUDA graph of N calls over N weight sets instead of eager calls, so decode sizes
+measure the kernels rather than host launches. On gfx1201 (RDNA4), also
+compares the single-launch persistent kernel against the two-kernel chain on the
+Qwen4-35B-A3B shape, toggling the same ``AITER_GR_SKINNY_FUSED`` routing switch
+(via ``k1._SKINNY_FUSED`` directly).
 
     HIP_VISIBLE_DEVICES=2 python op_tests/flydsl_tests/bench_hc_gated_residual.py
     HIP_VISIBLE_DEVICES=2 python op_tests/flydsl_tests/bench_hc_gated_residual.py --tokens 512 4096 8192
+    HIP_VISIBLE_DEVICES=2 python op_tests/flydsl_tests/bench_hc_gated_residual.py --tokens 8 16 64 --graph 40
 """
 
 import argparse
@@ -113,6 +116,33 @@ def _time_us(inp, iters, warmup_s):
         e.record()
         e.synchronize()
         samples.append(s.elapsed_time(e) * 1.0e3)
+    return statistics.median(samples)
+
+
+def _time_graph_us(tokens, calls, iters):
+    """Per-call time of a CUDA graph of ``calls`` calls over distinct weights."""
+    inps = [make_inputs(tokens, seed=s) for s in range(calls)]
+
+    def run_all():
+        for inp in inps:
+            _run(inp)
+
+    run_all()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run_all()
+    graph.replay()
+    torch.cuda.synchronize()
+    samples = []
+    for _ in range(iters):
+        s = torch.cuda.Event(enable_timing=True)
+        e = torch.cuda.Event(enable_timing=True)
+        s.record()
+        graph.replay()
+        e.record()
+        e.synchronize()
+        samples.append(s.elapsed_time(e) * 1.0e3 / calls)
     return statistics.median(samples)
 
 
@@ -229,6 +259,7 @@ def _bench_rdna(args, arch):
 
 
 def main():
+    global HS, LOWRANK, HIDDEN
     ap = argparse.ArgumentParser()
     ap.add_argument(
         "--tokens",
@@ -238,7 +269,18 @@ def main():
     )
     ap.add_argument("--iters", type=int, default=60)
     ap.add_argument("--warmup-s", type=float, default=1.0)
+    ap.add_argument(
+        "--graph",
+        type=int,
+        default=0,
+        metavar="CALLS",
+        help="time a CUDA graph of CALLS calls over CALLS weight sets",
+    )
+    ap.add_argument("--stream-dim", type=int, default=HS)
+    ap.add_argument("--lowrank", type=int, default=LOWRANK)
     args = ap.parse_args()
+    HS, LOWRANK = args.stream_dim, args.lowrank
+    HIDDEN = HC * HS
     args.tokens_is_default = args.tokens == ap.get_default("tokens")
 
     arch = get_gfx_runtime()
@@ -249,17 +291,22 @@ def main():
         print(f"[skip] requires gfx950/gfx942 FlyDSL or {RDNA_ARCHES}, got {arch}")
         sys.exit(0)
 
+    mode = f"graph of {args.graph} calls" if args.graph else "eager"
     print(
         f"device={torch.cuda.get_device_name(0)} ({arch})  "
         f"HIDDEN={HIDDEN} LOWRANK={LOWRANK} HC={HC}  "
-        f"iters={args.iters} warmup={args.warmup_s}s  fused two-stage (fold_w=True)"
+        f"iters={args.iters} warmup={args.warmup_s}s  fused two-stage (fold_w=True)  "
+        f"{mode}"
     )
     print(f"  {'tokens':>7} {'fk2+fold':>10}")
     print("  " + "-" * 20)
     for tokens in args.tokens:
         inp = make_inputs(tokens)
         _validate(inp, tokens)
-        us = _time_us(inp, args.iters, args.warmup_s)
+        if args.graph:
+            us = _time_graph_us(tokens, args.graph, args.iters)
+        else:
+            us = _time_us(inp, args.iters, args.warmup_s)
         print(f"  {tokens:7d} {us:9.1f}u")
 
 
