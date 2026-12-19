@@ -58,6 +58,7 @@ from .flydsl import (
     _flydsl_mxfp4_layout_is_compatible,
     _flydsl_stage1_wrapper,
     _flydsl_stage2_wrapper,
+    _flydsl_v2_stage2_fp8_route_out,
     _flydsl_v2_stage2_wrapper,
     _needs_swiglu_bias_support,
     _stage1_inter_dim_pad,
@@ -661,7 +662,16 @@ def _flydsl_stage2_args(run):
     if (
         uses_flydsl_v2_stage2
         and not c["doweight_stage1"]
-        and (facts.stage2_fp8 or facts.mxfp4_intermediate)
+        and (
+            _flydsl_v2_stage2_fp8_route_out(
+                parse_flydsl_v2_gemm2_kernel(
+                    stage2_keywords.get("kernelName")
+                    or stage2_keywords.get("kernelName2", "")
+                ),
+                facts.stage2_fp8,
+            )
+            or facts.mxfp4_intermediate
+        )
     ):
         # FP8/FP4 route-output reduction applies the route weights after GEMM2.
         args["topk_weights"] = c["topk_weight"]
