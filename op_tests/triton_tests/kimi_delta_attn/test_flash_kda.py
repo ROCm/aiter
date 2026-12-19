@@ -705,7 +705,6 @@ def test_cases_reach_the_gluon_k2():
 
 
 def test_optional_packed_schedule_misses(monkeypatch, caplog):
-    """Both packed probes can miss. A missing wide tile must still warn."""
     monkeypatch.delenv("CHUNK_DELTA_ATTN_FLASH_KDA_SEG", raising=False)
     queried = []
 
@@ -714,7 +713,6 @@ def test_optional_packed_schedule_misses(monkeypatch, caplog):
         return "DEFAULT.json", None
 
     monkeypatch.setattr(tuned_config_utils, "_get_tuned_kernel_entry", missing)
-    # Bypass the caches so earlier calls cannot hide a lookup.
     monkeypatch.setattr(
         _flash_kda,
         "_published_gluon_schedule",

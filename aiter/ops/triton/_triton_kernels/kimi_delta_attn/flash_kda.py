@@ -995,7 +995,6 @@ def _k2_gluon_schedule(
             and blocks >= cfg.kwargs["MIN_BLOCKS_PER_CU"] * cus
         )
 
-    # Packed tiles are optional. A miss leaves the wide and narrow tiles available.
     packed = _published_gluon_schedule(f"{kernel}_packed", warn_on_miss=False)
     if packed is not None and fills(packed):
         return packed
