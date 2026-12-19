@@ -484,10 +484,11 @@ class MegaMoEV2:
         kernel (a large-input tune may run its dense launches ahead of the
         kernel instead) and added to the routed sum by the combine; on the
         large-input route the output is a new tensor of the same rows. Bit for
-        bit ``routed + dense shared expert`` on BF16 tensors where the dense
-        tuned gate_up kernel's K split is one the tiles reproduce and the dense
-        down kernel is unsplit (shared_expert.dense_gate_up_ksplit), else within
-        its rounding. A shared expert past the kernels' limits raises ValueError
+        bit ``routed + dense shared expert`` on BF16 tensors where the K split
+        of MegaMoE's table (shared_expert.shared_gate_up_ksplit, synced from
+        the dense tuned table) is the dense tuned gate_up kernel's and the
+        dense down kernel is unsplit, else within its rounding. A shared expert
+        past the kernels' limits raises ValueError
         (weights.shared_in_limit_violation). The first call with ``shared_in``
         prepares the routes for it (prepare_shared_in).
 

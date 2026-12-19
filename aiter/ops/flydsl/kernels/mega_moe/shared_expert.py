@@ -12,9 +12,10 @@ give the bits of the dense launches the model runs otherwise:
   GEMM2  that activation x down [model_dim, inter] -> BF16 rows.
 
 Both run ``gemm_ring._Ring`` (``kt`` 128-K steps, the weights as the scaled MFMA's operand A,
-zero-initialized accumulators, K ascending: the order of the dense group-32 MXFP8 kernels). A
-split-K N dense GEMM (N in SHARED_KSPLITS) is reproduced as ``p0 + p1 + ... + p(N-1)``; another dense kernel
-runs unsplit (dense_gate_up_ksplit), within the dense chain's rounding. The activation arithmetic is that of
+zero-initialized accumulators, K ascending: the order of the dense group-32 MXFP8 kernels). GEMM1 runs the K
+split of MegaMoE's table (shared_gate_up_ksplit, synced from the dense tuned table), split N (in SHARED_KSPLITS)
+as ``p0 + p1 + ... + p(N-1)``: the dense launches' bits where that is the dense tuned gate_up kernel's split and
+the dense down kernel is unsplit, else within the dense chain's rounding. The activation arithmetic is that of
 ``silu_mul_mxfp8`` (gate / up rounded to BF16, the clamp, ``1 / (1 + exp(-x))`` as the device
 library expands it, group amax floored at 1e-10, E8M0 = ceil_pow2(amax / 448)), which the dense
 ``silu_and_mul`` + group-32 quant give bit for bit; it runs with FP32 denormals flushed, as that
@@ -52,6 +53,7 @@ from .gemm_ring import (
     load_all,
 )
 from .mega_moe_config import FUSED_TOKEN_BUCKETS, nearest_token_bucket
+from .shared_ksplit_table import GATE_UP_KSPLITS
 
 __all__ = [
     "SHARED_KSPLITS",
@@ -62,6 +64,7 @@ __all__ = [
     "kernel_name_ksplit",
     "make_shared_gemm1",
     "make_shared_gemm2",
+    "shared_gate_up_ksplit",
     "shared_ksplits",
     "shared_lds_bytes",
     "shared_units",
@@ -109,8 +112,8 @@ _TILE_LARGE_FROM = 128
 SHARED_TILES = (_TILE_SMALL, _TILE_LARGE)
 # GEMM1 K splits the tiles run (a split-K N dense gate_up GEMM: p0 + p1 + ... over its N K-contiguous slices): the
 # splits of V4.1-Flash's 40 128-K steps the dense kernels take (decsk: 2, 4 or 5), each for a model_dim whose 128-K
-# steps it divides (shared_ksplits). A partial sum accumulated from +0 is never -0, so the split-K workspace's
-# ((0 + p0) + p1) + ... has the same bits.
+# steps it divides (shared_ksplits); MegaMoE's table picks one a call (shared_gate_up_ksplit). A partial sum
+# accumulated from +0 is never -0, so the split-K workspace's ((0 + p0) + p1) + ... has the same bits.
 SHARED_KSPLITS = (1, 2, 4, 5)
 
 
@@ -119,30 +122,31 @@ def default_shared_tile(rows):
     return _TILE_LARGE if rows >= _TILE_LARGE_FROM else _TILE_SMALL
 
 
-def shared_variants(bucket, mtpr, model_dim, inter_dim):
-    """(GEMM1 K split, tile) of the shared_in kernels a small-input token bucket may launch, for the AOT preload:
-    for each of its rows (those nearest_token_bucket maps to it, at most ``mtpr``) its tile with the split
-    dense_gate_up_ksplit reads off the dense tuned table for that row count; each tile with every split of
-    ``model_dim`` (shared_ksplits) where the table cannot be read (no chip to look it up for).
+def shared_gate_up_ksplit(rows, model_dim, inter_dim, num_cu):
+    """GEMM1's K split for a ``rows``-row call on a ``num_cu``-CU device: MegaMoE's table
+    (GATE_UP_KSPLITS, synced from the dense tuned gate_up kernels the tiles reproduce), else 1.
     """
-    rows = [
-        r
-        for r in range(1, mtpr + 1)
-        if nearest_token_bucket(r, FUSED_TOKEN_BUCKETS) == bucket
-    ]
-    try:
-        pairs = {
-            (dense_gate_up_ksplit(r, model_dim, inter_dim), default_shared_tile(r))
-            for r in rows
+    for first, last, split in GATE_UP_KSPLITS.get((num_cu, model_dim, inter_dim), ()):
+        if first <= rows <= last:
+            return split
+    return 1
+
+
+def shared_variants(bucket, mtpr, model_dim, inter_dim, num_cu):
+    """(GEMM1 K split, tile) of the shared_in kernels a small-input token bucket may launch on a ``num_cu``-CU
+    device, for the AOT preload: for each of its rows (those nearest_token_bucket maps to it, at most ``mtpr``) its
+    split (shared_gate_up_ksplit) and its tile.
+    """
+    return sorted(
+        {
+            (
+                shared_gate_up_ksplit(r, model_dim, inter_dim, num_cu),
+                default_shared_tile(r),
+            )
+            for r in range(1, mtpr + 1)
+            if nearest_token_bucket(r, FUSED_TOKEN_BUCKETS) == bucket
         }
-    except (
-        RuntimeError
-    ):  # the chip info (gfx, CU count) the table is keyed by cannot be read
-        tiles = {default_shared_tile(r) for r in rows}
-        return sorted(
-            (split, tile) for split in shared_ksplits(model_dim) for tile in tiles
-        )
-    return sorted(pairs)
+    )
 
 
 # Dense group-32 MXFP8 kernel families whose split-K <N> kernels add N partial sums of K-contiguous slices, each
