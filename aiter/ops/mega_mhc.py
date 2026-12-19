@@ -30,6 +30,7 @@ __all__ = [
     "mega_mhc_shuffle_fn",
     "precompile_mega_mhc_post_shuffled",
     "prepare_mega_mhc",
+    "prewarm_mega_mhc",
 ]
 
 
@@ -485,6 +486,19 @@ def _require_tensor(x, name, shape, dtype, device):
         raise ValueError(f"{name} must be contiguous {dtype} on {device}")
 
 
+def _resolve_device_index(device) -> int:
+    if isinstance(device, int):
+        return device
+    idx = getattr(device, "index", None)
+    if idx is not None:
+        return idx
+    if isinstance(device, str):
+        idx = torch.device(device).index
+        if idx is not None:
+            return idx
+    return torch.cuda.current_device()
+
+
 class _Scratch:
     """Weight-independent scratch shared by serial calls on one device/stream.
 
@@ -493,13 +507,35 @@ class _Scratch:
     retained storage. Graphs using the same scratch must also replay serially.
     """
 
+    _WS_CACHE_MAX = 512
+
     def __init__(self):
         self.lock = threading.Lock()
         self.buffers = {}
         self.retired = []
+        self.ws_cache = {}
+        self._generations = {}
 
-    def get(self, device, n_partials, n_counters):
-        key = (device, torch.cuda.current_stream(device).cuda_stream)
+    def get_cached(self, cache_key):
+        with self.lock:
+            return self.ws_cache.get(cache_key)
+
+    def put_cached(self, cache_key, ws, expected_gen):
+        buf_key = (cache_key[0], cache_key[1])
+        with self.lock:
+            if self._generations.get(buf_key) != expected_gen:
+                return
+            if (
+                len(self.ws_cache) >= self._WS_CACHE_MAX
+                and cache_key not in self.ws_cache
+            ):
+                self.ws_cache.clear()
+            self.ws_cache[cache_key] = ws
+
+    def get(self, device, n_partials, n_counters, *, return_generation=False):
+        dev_idx = _resolve_device_index(device)
+        s_ptr = torch.cuda.current_stream(device).cuda_stream
+        key = (dev_idx, s_ptr)
         with self.lock:
             part, cnt = self.buffers.get(key, (None, None))
             grow_part = part is None or part.numel() < n_partials
@@ -508,6 +544,15 @@ class _Scratch:
                 raise RuntimeError(
                     "Warm up Mega-MHC scratch on the capture stream before capture"
                 )
+            if grow_part or grow_cnt:
+                self._generations[key] = self._generations.get(key, 0) + 1
+                if self.ws_cache:
+                    for k in [
+                        ck
+                        for ck in self.ws_cache
+                        if ck[0] == dev_idx and ck[1] == s_ptr
+                    ]:
+                        self.ws_cache.pop(k, None)
             if grow_part:
                 capacity = max(n_partials, 32 if part is None else 2 * part.numel())
                 if part is not None:
@@ -520,7 +565,11 @@ class _Scratch:
                 # Generic and generation-tagged protocols need separate counters.
                 cnt = torch.zeros((2, capacity), device=device, dtype=torch.int32)
             self.buffers[key] = (part, cnt)
-            return part[:n_partials], cnt[0, :n_counters], cnt[1, :n_counters]
+            gen = self._generations.get(key, 0)
+            result = (part[:n_partials], cnt[0, :n_counters], cnt[1, :n_counters])
+            if return_generation:
+                return (*result, gen)
+            return result
 
 
 _SCRATCH = _Scratch()
@@ -558,13 +607,32 @@ def _prepare_scratch(device, tokens, hidden, split_k=None, *, reuse_scratch=True
         or hidden % 32
     ):
         raise ValueError("unsupported T or H")
+    cache_key = None
+    if (
+        reuse_scratch
+        and split_k is None
+        and os.environ.get("HSA_CU_MASK") is None
+        and os.environ.get("ROC_GLOBAL_CU_MASK") is None
+    ):
+        dev_idx = _resolve_device_index(device)
+        s_ptr = torch.cuda.current_stream(device).cuda_stream
+        cache_key = (
+            dev_idx,
+            s_ptr,
+            tokens,
+            hidden,
+            os.environ.get("AITER_MEGA_MHC_ASM"),
+        )
+        cached_ws = _SCRATCH.get_cached(cache_key)
+        if cached_ws is not None:
+            return cached_ws
     with torch.cuda.device(device):
         arch = get_gfx_runtime()
         if arch not in ("gfx950", "gfx942", "gfx1250"):
             raise RuntimeError(
                 f"mega_mhc requires gfx950, gfx942 or gfx1250, got {arch}"
             )
-        cu = torch.cuda.get_device_properties(device).multi_processor_count
+        cu = _device_cus(_resolve_device_index(device))
         asm_words = (
             _asm_partial_words(tokens)
             if split_k is None
@@ -599,9 +667,10 @@ def _prepare_scratch(device, tokens, hidden, split_k=None, *, reuse_scratch=True
         tagged = any(v in _TAGGED_VARIANTS for _, v, _ in shapes)
         # The HIP and asm kernels share one partial buffer: a call runs one of
         # them, and segments run one after another.
+        scratch_gen = None
         if reuse_scratch:
-            storage, generic_counters, distributed_counters = _SCRATCH.get(
-                device, max(hip_words, asm_words), n_counters
+            storage, generic_counters, distributed_counters, scratch_gen = _SCRATCH.get(
+                device, max(hip_words, asm_words), n_counters, return_generation=True
             )
         else:
             storage = torch.empty(
@@ -623,7 +692,7 @@ def _prepare_scratch(device, tokens, hidden, split_k=None, *, reuse_scratch=True
             for n, v, k in shapes
         }
         by_rows = {n: views[(n, v, k)] for n, v, k in shapes[1:]}
-        return replace(
+        ws = replace(
             views[shapes[0]],
             asm_partials=storage[:asm_words] if asm_words else None,
             segments=tuple(
@@ -632,6 +701,109 @@ def _prepare_scratch(device, tokens, hidden, split_k=None, *, reuse_scratch=True
             )
             or None,
         )
+        if cache_key is not None:
+            _SCRATCH.put_cached(cache_key, ws, scratch_gen)
+        return ws
+
+
+def prewarm_mega_mhc(
+    device: torch.device,
+    max_tokens: int = 16384,
+    hidden: int = 5120,
+) -> None:
+    """AOT pre-size Mega-MHC scratch and pre-load ASM/HIP fatbins on device.
+
+    On ``gfx1250`` with ``hidden == 5120``, ``max_tokens >= 1056`` launches at
+    ``t_hip=1056`` (inside ``_ASM_PS_HIP_RANGE``) to force-load the HIP stream
+    fatbin alongside the tile-16/32/64 ASM modules (``64``, ``512``, ``2048``
+    for each threshold ``<= max_tokens``). When ``max_tokens < 1056``,
+    ``t_hip`` falls back to ``min(32, max_tokens)`` (which takes the ASM
+    tile-16 path while ASM is enabled), so only scratch sizing and the ASM
+    modules within ``max_tokens`` are prewarmed; pass ``max_tokens >= 1056``
+    to also pre-load the HIP stream module at startup.
+    """
+    if hidden not in _STREAM_HIDDEN_SIZES or max_tokens <= 0:
+        return
+    with torch.cuda.device(device), torch.no_grad():
+        arch = get_gfx_runtime()
+        if arch not in ("gfx950", "gfx942", "gfx1250"):
+            return
+        max_tokens_int = int(max_tokens)
+        _prepare_scratch(device, max_tokens_int, hidden, reuse_scratch=True)
+        # Pre-bind the HIP stream fatbin (module_mega_mhc_stream_h{hidden}.so)
+        # and, on gfx1250 H=5120, the tile-16/32/64 ASM hsaco modules so
+        # hipModuleLoadData completes at boot instead of mid-serving.
+        if arch == "gfx1250" and hidden == 5120:
+            # t_hip=1056 hits _ASM_PS_HIP_RANGE (1025..1280) -> forces HIP module load.
+            t_hip = 1056 if max_tokens_int >= 1056 else min(32, max_tokens_int)
+            asm_tokens = tuple(t for t in (64, 512, 2048) if t <= max_tokens_int)
+        else:
+            t_hip = min(32, max_tokens_int)
+            asm_tokens = ()
+        t_buf = max((t_hip, *asm_tokens))
+        res = torch.zeros((t_buf, 4, hidden), device=device, dtype=torch.bfloat16)
+        res_out = torch.empty_like(res)
+        fn_raw = torch.zeros((24, 4 * hidden), device=device, dtype=torch.float32)
+        fn = mega_mhc_shuffle_fn(fn_raw)
+        hc_scale = torch.ones(3, device=device, dtype=torch.float32)
+        hc_base = torch.zeros(24, device=device, dtype=torch.float32)
+        pre = torch.full((t_buf, 4), 0.25, device=device, dtype=torch.float32)
+        sub = torch.zeros((t_buf, hidden), device=device, dtype=torch.bfloat16)
+        post_m = torch.full((t_buf, 4, 1), 0.25, device=device, dtype=torch.float32)
+        comb_m = (
+            torch.eye(4, device=device, dtype=torch.float32)
+            .unsqueeze(0)
+            .expand(t_buf, 4, 4)
+            .contiguous()
+        )
+        norm_w = torch.ones(hidden, device=device, dtype=torch.bfloat16)
+        out_dtypes = ("bf16", "mxfp8") if arch in ("gfx950", "gfx1250") else ("bf16",)
+        launch_tokens = (t_hip, *asm_tokens)
+        for out_dt in out_dtypes:
+            row_major = out_dt == "mxfp8"
+            for tok in launch_tokens:
+                mega_mhc(
+                    res[:tok],
+                    fn,
+                    hc_scale,
+                    hc_base,
+                    1e-6,
+                    1e-6,
+                    1e-6,
+                    1.0,
+                    20,
+                    pre[:tok],
+                    None,
+                    None,
+                    None,
+                    norm_w,
+                    1e-6,
+                    w_preshuffle_bf16=True,
+                    out_dtype=out_dt,
+                    scale_row_major=row_major,
+                )
+                mega_mhc(
+                    res[:tok],
+                    fn,
+                    hc_scale,
+                    hc_base,
+                    1e-6,
+                    1e-6,
+                    1e-6,
+                    1.0,
+                    20,
+                    pre[:tok],
+                    sub[:tok],
+                    post_m[:tok],
+                    comb_m[:tok],
+                    norm_w,
+                    1e-6,
+                    residual_out=res_out[:tok],
+                    w_preshuffle_bf16=True,
+                    out_dtype=out_dt,
+                    scale_row_major=row_major,
+                )
+        torch.cuda.synchronize(device)
 
 
 def _select_variant(arch, cu, masked, tokens, hidden, split_k):
