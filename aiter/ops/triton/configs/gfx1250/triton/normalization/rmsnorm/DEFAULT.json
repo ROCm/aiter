@@ -1,0 +1,4 @@
+{
+    "PROGRAMS_PER_CU": 4,
+    "OVERSUB_MAX_BLOCK_SIZE": 8192
+}
