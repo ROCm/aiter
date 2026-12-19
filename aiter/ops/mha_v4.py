@@ -38,6 +38,7 @@ from aiter.ops.mha_v4_quant import (
     mxfp4_v_view,
     mxfp6_k_view,
     mxfp6_k_view_hd256,
+    mxfp6_quant_chain_applies,
     mxfp8_hd256_k_tiles,
     mxfp8_k_view_hd256,
     mxfp8_quant_chain_applies,
@@ -52,6 +53,7 @@ from aiter.ops.mha_v4_quant import (
     quantize_mxfp6_k_hd256,
     quantize_mxfp6_q,
     quantize_mxfp6_q_hd256,
+    quantize_mxfp6_qkv,
     quantize_mxfp8_k,
     quantize_mxfp8_k_hd256,
     quantize_mxfp8_q,
@@ -3347,13 +3349,16 @@ def mha_v4(
         return_lse,
     )
 
-    # MXFP8 at head dim 128 takes its operands and the K mean from one fused chain where it
-    # applies; the recipe's branch below unpacks them.
-    mxfp8_operands = None
-    if recipe.kind == _RawRecipeKind.MXFP8 and mxfp8_quant_chain_applies(
-        q, k, v, _K_SMOOTH_SAMPLE_ROWS
-    ):
-        mxfp8_operands = quantize_mxfp8_qkv(
+    # MXFP8, and MXFP6 with MXFP6 V, at head dim 128 take their operands and the K mean from one
+    # fused chain where it applies; the recipe's branch below unpacks them.
+    quant_chain = None
+    if recipe.kind == _RawRecipeKind.MXFP8:
+        quant_chain = (mxfp8_quant_chain_applies, quantize_mxfp8_qkv)
+    elif recipe.kind == _RawRecipeKind.MXFP6 and v_format == AttentionFormat.MXFP6:
+        quant_chain = (mxfp6_quant_chain_applies, quantize_mxfp6_qkv)
+    chain_operands = None
+    if quant_chain is not None and quant_chain[0](q, k, v, _K_SMOOTH_SAMPLE_ROWS):
+        chain_operands = quant_chain[1](
             q,
             k,
             v,
@@ -3363,7 +3368,7 @@ def mha_v4(
             _K_SMOOTH_SAMPLE_ROWS,
             _K_SMOOTH_MIN_COMMON,
         )
-        k_mean = mxfp8_operands[6]
+        k_mean = chain_operands[6]
     else:
         # Every quantized K path fuses the subtraction into its rotation kernel, except INT8,
         # whose quantizer is still Triton and so needs a materialised K.
@@ -3418,9 +3423,9 @@ def mha_v4(
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** -0.5
         multiplier = mha_v4_q_multiplier(softmax_scale)
-        if mxfp8_operands is not None:
+        if chain_operands is not None:
             q_quantized, q_descale, k_quantized, k_descale, v_quantized, v_descale = (
-                mxfp8_operands[:6]
+                chain_operands[:6]
             )
         elif q.shape[-1] == MHA_V4_HD256:
             v_quantized, v_descale = quantize_fp8(v)
@@ -3492,14 +3497,19 @@ def mha_v4(
         quant_q, quant_k, quant_v = mha_v4_mx_producers(
             AttentionFormat.MXFP6, q.shape[-1]
         )
-        q_quantized, q_descale = quant_q(q, mha_v4_q_multiplier(softmax_scale))
-        k_quantized, k_descale = quant_k(k, k_mean)
-        if _is_fp8_format(v_format):
-            v_quantized, v_descale = quantize_v_fp8(v)
-        elif v_format == AttentionFormat.MXFP6:
-            v_quantized, v_descale = quant_v(v)
+        if chain_operands is not None:
+            q_quantized, q_descale, k_quantized, k_descale, v_quantized, v_descale = (
+                chain_operands[:6]
+            )
         else:
-            v_quantized, v_descale = quantize_v_mxfp4_fp6_p(v)
+            q_quantized, q_descale = quant_q(q, mha_v4_q_multiplier(softmax_scale))
+            k_quantized, k_descale = quant_k(k, k_mean)
+            if _is_fp8_format(v_format):
+                v_quantized, v_descale = quantize_v_fp8(v)
+            elif v_format == AttentionFormat.MXFP6:
+                v_quantized, v_descale = quant_v(v)
+            else:
+                v_quantized, v_descale = quantize_v_mxfp4_fp6_p(v)
         if lut_indices is None:
             launch = functools.partial(
                 _launch_mxfp6,

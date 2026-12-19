@@ -103,6 +103,27 @@ void mha_v4_mxfp8_quant_chain(aiter_tensor_t& q_out,
                               int64_t sample_rows,
                               double min_common,
                               double dtype_max);
+// MHA v4's MXFP6 hd128 operands from contiguous BSHD q, k and v of one shape, in 2 launches on
+// gfx950: what k_smooth_mean, rotate_activation_mxfp6_quant of q, rotate_activation_mxfp6_quant_k
+// of k (with the gated mean) and quantize_v_mxfp6_fp6_p of v write, and the zeroed slack of
+// their Q and V scale storage, bitwise for finite inputs (mha_v4_quant.cu). Each buffer is the
+// stock one: `q_scale` and `v_scale` are the scales' padded storage, which this zeroes after the
+// scales; `k_out`, `k_scale` and `v_out` the raw K data, K scale and V buffers. `k_partial`
+// (batch * heads, chunks, 129) is the K-mean workspace.
+void mha_v4_mxfp6_quant_chain(aiter_tensor_t& q_out,
+                              aiter_tensor_t& q_scale,
+                              aiter_tensor_t& k_out,
+                              aiter_tensor_t& k_scale,
+                              aiter_tensor_t& v_out,
+                              aiter_tensor_t& v_scale,
+                              aiter_tensor_t& k_mean,
+                              aiter_tensor_t& k_partial,
+                              const aiter_tensor_t& q,
+                              const aiter_tensor_t& k,
+                              const aiter_tensor_t& v,
+                              double multiplier,
+                              int64_t sample_rows,
+                              double min_common);
 
 } // namespace torch_itfs
 } // namespace aiter

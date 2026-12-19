@@ -414,19 +414,67 @@ __global__ void hadamard_rotate_activation_mxfp8_quant_kernel(
                                                              threadIdx.x);
 }
 
-template <typename DTYPE_I, int vec_size = 16, bool KCoalesced = false>
-__global__ void hadamard_rotate_activation_mxfp6_quant_kernel(
-    uint8_t* __restrict__ out,
-    uint8_t* __restrict__ scale,
-    DTYPE_I const* __restrict__ input,
-    const int32_t m,
-    const int32_t stride,
-    const float multiplier,
-    const int32_t sequence = 0,
-    const int32_t heads    = 0,
-    const int32_t tiles    = 0,
-    float const* __restrict__ mean = nullptr,
-    const int32_t head_split       = 1)
+// Zeroes what a K record holds for pad token `pad_token` (at or past the sequence) in 32-channel
+// block `group`: its C0 and C1 parts, its tail-A scale, and the tail-B byte the block's shifted
+// scale would take, which for block 0 lies in the previous token's slot 3.
+__device__ __forceinline__ void mxfp6_k_zero_pad(uint8_t* __restrict__ out,
+                                                 const int32_t batch,
+                                                 const int32_t head,
+                                                 const int32_t heads,
+                                                 const int32_t tiles,
+                                                 const int32_t pad_token,
+                                                 const int32_t group,
+                                                 const int32_t head_split)
+{
+    using uint4_t          = uint32_t __attribute__((ext_vector_type(4)));
+    using uint2_t          = uint32_t __attribute__((ext_vector_type(2)));
+    const int64_t pad_base = mxfp6_k_record(batch, head, heads, tiles, pad_token, head_split);
+    *reinterpret_cast<uint4_t*>(out + pad_base +
+                                mxfp6_k_data(head, pad_token, group, false, head_split)) = uint4_t{};
+    *reinterpret_cast<uint2_t*>(out + pad_base +
+                                mxfp6_k_data(head, pad_token, group, true, head_split)) = uint2_t{};
+    out[pad_base + mxfp6_k_tail(head, pad_token, 0, group, head_split)] = 0;
+    if(group > 0)
+        out[pad_base + mxfp6_k_tail(head, pad_token, 1, group - 1, head_split)] = 0;
+    else
+        out[mxfp6_k_record(batch, head, heads, tiles, pad_token - 1, head_split) +
+            mxfp6_k_tail(head, pad_token - 1, 1, 3, head_split)] = 0;
+}
+
+// Zeroes tail-B slot 3 of a head's last padded token, which no token's shifted scale fills.
+__device__ __forceinline__ void mxfp6_k_zero_last_tail(uint8_t* __restrict__ out,
+                                                       const int32_t batch,
+                                                       const int32_t head,
+                                                       const int32_t heads,
+                                                       const int32_t tiles,
+                                                       const int32_t head_split)
+{
+    const int32_t last = tiles * 128 - 1;
+    out[mxfp6_k_record(batch, head, heads, tiles, last, head_split) +
+        mxfp6_k_tail(head, last, 1, 3, head_split)] = 0;
+}
+
+// One wave's MXFP6 rotate-quant of m_block rows (8 on a 64-lane wave); `tid` is the thread's lane
+// in the wave.
+// HeadRows false (the stock kernels, one wave per block): consecutive rows from row_base, the K
+// mean indexed by row, and the lanes of a head's last token also zero that head's pad tokens.
+// HeadRows true (K in the MXFP6 quantize chain): the tokens of one (batch, head) from row
+// row_base, `heads` rows apart; `mean` is that head's 128 values, and the caller zeroes the pad
+// tokens.
+template <typename DTYPE_I, int vec_size, bool KCoalesced, bool HeadRows>
+__device__ __forceinline__ void rotate_mxfp6_quant_rows(uint8_t* __restrict__ out,
+                                                        uint8_t* __restrict__ scale,
+                                                        DTYPE_I const* __restrict__ input,
+                                                        const int32_t m,
+                                                        const int32_t stride,
+                                                        const float multiplier,
+                                                        const int32_t sequence,
+                                                        const int32_t heads,
+                                                        const int32_t tiles,
+                                                        float const* __restrict__ mean,
+                                                        const int32_t head_split,
+                                                        const int32_t row_base,
+                                                        const int32_t tid)
 {
     constexpr int dim         = 128;
     constexpr int warp_size   = opus::get_warp_size();
@@ -435,22 +483,48 @@ __global__ void hadamard_rotate_activation_mxfp6_quant_kernel(
     using floatxvec_t         = opus::vector_t<float, vec_size>;
     using packed_t            = uint32_t __attribute__((ext_vector_type(6)));
 
-    const int32_t row_base    = blockIdx.x * m_block;
-    const int32_t row         = row_base + threadIdx.x / (dim / vec_size);
-    const int32_t lane        = threadIdx.x % (dim / vec_size);
-    const int32_t load_offset = threadIdx.x * vec_size;
-    const int32_t m_oob       = m - row_base < m_block ? m - row_base : m_block;
-    auto g_a = opus::make_gmem<DTYPE_I>(
-        input + static_cast<int64_t>(row_base) * stride,
-        stride * sizeof(DTYPE_I) * m_oob);
-    auto a = load_vector_nbytes<DTYPE_I, vec_size, 8 * sizeof(DTYPE_I)>(g_a, load_offset);
-
+    const int32_t lane = tid % (dim / vec_size);
+    int32_t row;
+    bool valid; // HeadRows: the thread's row is one of the head's tokens
     floatxvec_t af;
+    if constexpr(HeadRows)
+    {
+        // One buffer spans the wave's rows, (rows - 1) * heads + 1 of them; the chain's launcher
+        // bounds heads so its extent and offsets stay below 2^31 bytes.
+        const int32_t sub   = tid / (dim / vec_size);
+        const int32_t token = (row_base / heads) % sequence;
+        const int32_t m_oob = sequence - token < m_block ? sequence - token : m_block;
+        row                 = row_base + sub * heads;
+        valid               = sub < m_oob;
+        auto g_a            = opus::make_gmem<DTYPE_I>(input + static_cast<int64_t>(row_base) * stride,
+                                            ((m_oob - 1) * heads + 1) * stride * sizeof(DTYPE_I));
+        auto a              = load_vector_nbytes<DTYPE_I, vec_size, 8 * sizeof(DTYPE_I)>(
+            g_a, sub * heads * stride + lane * vec_size);
 #pragma unroll
-    for(int i = 0; i < vec_size; i++)
-        af[i] = static_cast<float>(a[i]);
+        for(int i = 0; i < vec_size; i++)
+            af[i] = static_cast<float>(a[i]);
+        if(valid)
+        {
+#pragma unroll
+            for(int i = 0; i < vec_size; i++)
+                af[i] -= mean[lane * vec_size + i];
+        }
+    }
+    else
+    {
+        row                       = row_base + tid / (dim / vec_size);
+        const int32_t load_offset = tid * vec_size;
+        const int32_t m_oob       = m - row_base < m_block ? m - row_base : m_block;
+        auto g_a = opus::make_gmem<DTYPE_I>(
+            input + static_cast<int64_t>(row_base) * stride,
+            stride * sizeof(DTYPE_I) * m_oob);
+        auto a = load_vector_nbytes<DTYPE_I, vec_size, 8 * sizeof(DTYPE_I)>(g_a, load_offset);
+#pragma unroll
+        for(int i = 0; i < vec_size; i++)
+            af[i] = static_cast<float>(a[i]);
 
-    subtract_k_mean<vec_size, dim>(af, mean, row, lane, heads, sequence * heads, m);
+        subtract_k_mean<vec_size, dim>(af, mean, row, lane, heads, sequence * heads, m);
+    }
 
     constexpr int intra_thread_loop = __builtin_ctz(vec_size);
     opus::static_for<intra_thread_loop>([&](auto i) {
@@ -472,8 +546,8 @@ __global__ void hadamard_rotate_activation_mxfp6_quant_kernel(
         constexpr int group_size = 2 << i.value;
         opus::static_for<vec_size>([&](auto j) {
             float x = swap_thread_data<group_size>(af[j.value]);
-            af[j.value] = threadIdx.x % group_size < group_size / 2 ? af[j.value] + x
-                                                                    : x - af[j.value];
+            af[j.value] = tid % group_size < group_size / 2 ? af[j.value] + x
+                                                            : x - af[j.value];
         });
     });
 
@@ -496,7 +570,7 @@ __global__ void hadamard_rotate_activation_mxfp6_quant_kernel(
     for(int i = 0; i < vec_size; i++)
         peer[i] = swap_thread_data<2>(af[i]);
 
-    if((lane & 1) == 0 && row < m)
+    if((lane & 1) == 0 && (HeadRows ? valid : row < m))
     {
         using float16_t = float __attribute__((ext_vector_type(16)));
         float16_t lo;
@@ -540,31 +614,15 @@ __global__ void hadamard_rotate_activation_mxfp6_quant_kernel(
             else if(token > 0)
                 out[record(token - 1) + mxfp6_k_tail(head, token - 1, 1, 3, head_split)] =
                     stored_scale;
-            if(token == sequence - 1)
+            if constexpr(!HeadRows)
             {
-                const uint4_t zero4{};
-                const uint2_t zero2{};
-                for(int32_t pad_token = sequence; pad_token < tiles * 128; pad_token++)
+                if(token == sequence - 1)
                 {
-                    const int64_t pad_base = record(pad_token);
-                    *reinterpret_cast<uint4_t*>(
-                        out + pad_base + mxfp6_k_data(head, pad_token, group, false, head_split)) =
-                        zero4;
-                    *reinterpret_cast<uint2_t*>(
-                        out + pad_base + mxfp6_k_data(head, pad_token, group, true, head_split)) =
-                        zero2;
-                    out[pad_base + mxfp6_k_tail(head, pad_token, 0, group, head_split)] = 0;
-                    if(group > 0)
-                        out[pad_base + mxfp6_k_tail(head, pad_token, 1, group - 1, head_split)] =
-                            0;
-                    else
-                        out[record(pad_token - 1) +
-                            mxfp6_k_tail(head, pad_token - 1, 1, 3, head_split)] = 0;
-                }
-                if(group == 3)
-                {
-                    const int32_t last = tiles * 128 - 1;
-                    out[record(last) + mxfp6_k_tail(head, last, 1, 3, head_split)] = 0;
+                    for(int32_t pad_token = sequence; pad_token < tiles * 128; pad_token++)
+                        mxfp6_k_zero_pad(
+                            out, batch, head, heads, tiles, pad_token, group, head_split);
+                    if(group == 3)
+                        mxfp6_k_zero_last_tail(out, batch, head, heads, tiles, head_split);
                 }
             }
         }
@@ -575,6 +633,36 @@ __global__ void hadamard_rotate_activation_mxfp6_quant_kernel(
             scale[static_cast<int64_t>(row) * 4 + group] = scale_exp;
         }
     }
+}
+
+template <typename DTYPE_I, int vec_size = 16, bool KCoalesced = false>
+__global__ void hadamard_rotate_activation_mxfp6_quant_kernel(
+    uint8_t* __restrict__ out,
+    uint8_t* __restrict__ scale,
+    DTYPE_I const* __restrict__ input,
+    const int32_t m,
+    const int32_t stride,
+    const float multiplier,
+    const int32_t sequence = 0,
+    const int32_t heads    = 0,
+    const int32_t tiles    = 0,
+    float const* __restrict__ mean = nullptr,
+    const int32_t head_split       = 1)
+{
+    constexpr int m_block = vec_size * opus::get_warp_size() / 128;
+    rotate_mxfp6_quant_rows<DTYPE_I, vec_size, KCoalesced, false>(out,
+                                                                  scale,
+                                                                  input,
+                                                                  m,
+                                                                  stride,
+                                                                  multiplier,
+                                                                  sequence,
+                                                                  heads,
+                                                                  tiles,
+                                                                  mean,
+                                                                  head_split,
+                                                                  blockIdx.x * m_block,
+                                                                  threadIdx.x);
 }
 
 template <typename DTYPE_I, int vec_size = 16, bool KCoalesced = false>
@@ -829,21 +917,23 @@ __global__ __launch_bounds__(64) void quantize_v_mxfp4_kernel(
     }
 }
 
+// One thread's group of the FP6-P V pack: 32 tokens of one channel; `group_idx` numbers the groups
+// by (batch, head, tile, channel, kv block). Groups 0 to kMxfp6BufferSlack - 1 also zero the
+// data buffer's trailing slack.
 template <typename DTYPE_I>
-__global__ __launch_bounds__(256) void quantize_v_mxfp6_fp6_p_kernel(
-    uint8_t* __restrict__ out,
-    uint8_t* __restrict__ scale,
-    DTYPE_I const* __restrict__ input,
-    const int64_t groups,
-    const int32_t sequence,
-    const int32_t heads,
-    const int32_t tiles,
-    const int32_t head_split)
+__device__ __forceinline__ void quantize_v_mxfp6_fp6_p_group(uint8_t* __restrict__ out,
+                                                             uint8_t* __restrict__ scale,
+                                                             DTYPE_I const* __restrict__ input,
+                                                             const int64_t groups,
+                                                             const int32_t sequence,
+                                                             const int32_t heads,
+                                                             const int32_t tiles,
+                                                             const int32_t head_split,
+                                                             const int64_t group_idx)
 {
     using float16_t = float __attribute__((ext_vector_type(16)));
     using packed_t  = uint32_t __attribute__((ext_vector_type(6)));
 
-    const int64_t group_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if(group_idx >= groups)
         return;
 
@@ -911,6 +1001,29 @@ __global__ __launch_bounds__(256) void quantize_v_mxfp6_fp6_p_kernel(
 
     if(group_idx < kMxfp6BufferSlack)
         out[groups * 24 + group_idx] = 0;
+}
+
+template <typename DTYPE_I>
+__global__ __launch_bounds__(256) void quantize_v_mxfp6_fp6_p_kernel(
+    uint8_t* __restrict__ out,
+    uint8_t* __restrict__ scale,
+    DTYPE_I const* __restrict__ input,
+    const int64_t groups,
+    const int32_t sequence,
+    const int32_t heads,
+    const int32_t tiles,
+    const int32_t head_split)
+{
+    quantize_v_mxfp6_fp6_p_group<DTYPE_I>(out,
+                                          scale,
+                                          input,
+                                          groups,
+                                          sequence,
+                                          heads,
+                                          tiles,
+                                          head_split,
+                                          static_cast<int64_t>(blockIdx.x) * blockDim.x +
+                                              threadIdx.x);
 }
 
 // K-mean gate, pass 1: one 256-thread block per (batch*head `bh`, `chunk`) sums its rows of the
@@ -1315,6 +1428,224 @@ __global__ __launch_bounds__(256) void mxfp8_quant_chain_kv_kernel(
         chain_v_quant_block(a, blk);
     else
         chain_rotate_block(a, blk - a.v_blocks, true);
+#endif
+}
+
+// MXFP6 hd128 quantize chain: what mha_v4 computes with k_smooth_mean, quantize_mxfp6_q,
+// quantize_mxfp6_k and quantize_v_mxfp6_fp6_p (6 launches, 7 with the Q-scale slack fill), in 2
+// launches. Every part runs its stock kernel's device code, so it writes the bytes the stock
+// kernels and fills write, and leaves unwritten the bytes they leave: each K record's 4096
+// reserved bytes and the trailing slack of the K data and scale buffers.
+//   stats: K moments blocks; fill blocks, which zero the Q-scale slack, the V-scale slack and K's
+//          pad tokens (the stock K kernel's lanes for a head's last token zero those one by one);
+//          then V pack blocks
+//   kq:    K rotate-quant blocks of 32 tokens of one (batch, head), each first folding that
+//          head's K gate from the moments; then Q rotate-quant blocks
+template <typename DTYPE_I>
+struct Mxfp6QuantChainArgs
+{
+    DTYPE_I const* q;
+    DTYPE_I const* k;
+    DTYPE_I const* v;
+    uint8_t* q_out;
+    uint8_t* q_scale;
+    uint8_t* k_out;
+    uint8_t* k_scale;
+    uint8_t* v_out;
+    uint8_t* v_scale;
+    float* k_mean;
+    float* k_partial;     // (batch * heads, chunks, 129)
+    uint32_t* q_slack;    // zeroed words after the Q scales
+    uint32_t* v_slack;    // zeroed words after the V scales
+    int64_t q_slack_words;
+    int64_t v_groups;     // batch * heads * tiles * 512 V groups of 32 tokens
+    int32_t m;            // batch * sequence * heads rows
+    int32_t sequence;
+    int32_t heads;
+    int32_t bh;           // batch * heads
+    int32_t tiles;        // ceil(sequence / 128)
+    int32_t chunks;
+    int32_t rows;
+    int32_t row_step;
+    int32_t chunk_rows;
+    int32_t fill_blocks;
+    int32_t token_blocks; // ceil(sequence / 32) K blocks per (batch, head)
+    float multiplier;
+    float k_multiplier;   // 1, read at run time on fp16 (mxfp6_chain_k_block)
+    float min_common_sq;
+};
+
+// MHA_V4_MXFP6_FP6_P_V_SCALE_SLACK_BYTES, zeroed after the V scales.
+constexpr int32_t kMxfp6VScaleSlack = 1024;
+// The chain's K waves read their rows `heads` apart through one buffer; up to this many heads its
+// extent and offsets stay below 2^31 bytes.
+constexpr int64_t kMxfp6ChainMaxHeads = int64_t(1) << 20;
+// At most this many fill blocks; each thread then zeroes several items in turn.
+constexpr int64_t kMxfp6ChainMaxFillBlocks = 64;
+
+// The zeroing the stock producers do outside their quantize kernels' rows: the Q-scale slack
+// (block_scale_storage), the V-scale slack (_mxfp6_fp6_p_v_scale) and, for each (batch, head), the
+// pad tokens up to the last K tile and the last padded token's tail-B slot 3.
+template <typename DTYPE_I>
+__device__ __forceinline__ void mxfp6_chain_fill_block(const Mxfp6QuantChainArgs<DTYPE_I>& a,
+                                                       const int32_t blk)
+{
+    const int32_t pad_items = (a.tiles * 128 - a.sequence) * 4 + 1;
+    const int64_t v_end     = a.q_slack_words + kMxfp6VScaleSlack / 4;
+    const int64_t total     = v_end + static_cast<int64_t>(a.bh) * pad_items;
+    for(int64_t i = static_cast<int64_t>(blk) * kChainThreads + threadIdx.x; i < total;
+        i += static_cast<int64_t>(a.fill_blocks) * kChainThreads)
+    {
+        if(i < a.q_slack_words)
+            a.q_slack[i] = 0u;
+        else if(i < v_end)
+            a.v_slack[i - a.q_slack_words] = 0u;
+        else
+        {
+            const int64_t item = i - v_end;
+            const int32_t bh   = static_cast<int32_t>(item / pad_items);
+            const int32_t r    = static_cast<int32_t>(item % pad_items);
+            if(r < pad_items - 1)
+                mxfp6_k_zero_pad(
+                    a.k_out, bh / a.heads, bh % a.heads, a.heads, a.tiles, a.sequence + r / 4, r % 4, 1);
+            else
+                mxfp6_k_zero_last_tail(a.k_out, bh / a.heads, bh % a.heads, a.heads, a.tiles, 1);
+        }
+    }
+}
+
+// The stock V kernel's groups, numbered here so that a wave's 64 groups write 64 consecutive
+// 24-byte slots of one PV unit; each group's tokens, channel and scale are the stock ones.
+template <typename DTYPE_I>
+__device__ __forceinline__ void mxfp6_chain_v_block(const Mxfp6QuantChainArgs<DTYPE_I>& a,
+                                                    const int32_t blk)
+{
+    const int64_t g          = static_cast<int64_t>(blk) * kChainThreads + threadIdx.x;
+    const int32_t j          = static_cast<int32_t>(g % (4 * kHeadDim)); // within the tile's 512
+    const int32_t unit       = j / 64;                                   // n * 2 + k
+    const int32_t lane_group = j % 64;
+    const int32_t channel    = unit / 2 * 32 + lane_group % 32;
+    const int32_t kv_block   = unit % 2 * 2 + lane_group / 32;
+    quantize_v_mxfp6_fp6_p_group<DTYPE_I>(a.v_out,
+                                          a.v_scale,
+                                          a.v,
+                                          a.v_groups,
+                                          a.sequence,
+                                          a.heads,
+                                          a.tiles,
+                                          1,
+                                          g - j + channel * 4 + kv_block);
+}
+
+// 32 tokens of one (batch, head), one wave per 8. The block first folds that head's K gate from
+// the moments into its LDS row, given the head's partials and row so that the gate's own (batch,
+// head) index is 0: every block of the head computes the same floats as the stock gate kernel,
+// and the head's first block writes them to k_mean.
+template <typename DTYPE_I>
+__device__ __forceinline__ void mxfp6_chain_k_block(const Mxfp6QuantChainArgs<DTYPE_I>& a,
+                                                    const int32_t blk)
+{
+    __shared__ float mean[kHeadDim];
+    const int32_t bh    = blk / a.token_blocks;
+    const int32_t first = blk % a.token_blocks * kChainRotRows;
+    k_smooth_mean_gate_block<kHeadDim>(mean,
+                                       a.k_partial +
+                                           static_cast<int64_t>(bh) * a.chunks * (kHeadDim + 1),
+                                       a.chunks,
+                                       a.rows,
+                                       a.min_common_sq,
+                                       0);
+    __syncthreads();
+    if(first == 0 && threadIdx.x < kHeadDim)
+        a.k_mean[static_cast<int64_t>(bh) * kHeadDim + threadIdx.x] = mean[threadIdx.x];
+    const int32_t token =
+        first + static_cast<int32_t>(threadIdx.x / kChainWave) * kChainRotWaveRows;
+    if(token >= a.sequence)
+        return;
+    // K's multiplier is 1, read at run time on fp16 as chain_rotate_block explains; the stock bf16
+    // multiply by it is exact, so bf16 takes the constant.
+    const float k_multiplier = std::is_same_v<DTYPE_I, opus::fp16_t> ? a.k_multiplier : 1.0f;
+    rotate_mxfp6_quant_rows<DTYPE_I, 16, true, true>(
+        a.k_out,
+        a.k_scale,
+        a.k,
+        a.m,
+        kHeadDim,
+        k_multiplier,
+        a.sequence,
+        a.heads,
+        a.tiles,
+        mean,
+        1,
+        (bh / a.heads * a.sequence + token) * a.heads + bh % a.heads,
+        threadIdx.x % kChainWave);
+}
+
+// Four waves, each the stock kernel's one-wave block of 8 rows.
+template <typename DTYPE_I>
+__device__ __forceinline__ void mxfp6_chain_q_block(const Mxfp6QuantChainArgs<DTYPE_I>& a,
+                                                    const int32_t blk)
+{
+    const int32_t row_base =
+        blk * kChainRotRows + static_cast<int32_t>(threadIdx.x / kChainWave) * kChainRotWaveRows;
+    if(row_base >= a.m)
+        return;
+    rotate_mxfp6_quant_rows<DTYPE_I, 16, false, false>(a.q_out,
+                                                       a.q_scale,
+                                                       a.q,
+                                                       a.m,
+                                                       kHeadDim,
+                                                       a.multiplier,
+                                                       0,
+                                                       0,
+                                                       0,
+                                                       nullptr,
+                                                       1,
+                                                       row_base,
+                                                       threadIdx.x % kChainWave);
+}
+
+// gfx950 only, as the MXFP8 chain: other targets compile these kernels empty.
+template <typename DTYPE_I, int kVec>
+__global__ __launch_bounds__(256) void mxfp6_quant_chain_stats_kernel(
+    const Mxfp6QuantChainArgs<DTYPE_I> a)
+{
+#if defined(__gfx950__)
+    const int32_t moments = a.bh * a.chunks;
+    const int32_t blk     = blockIdx.x;
+    if(blk < moments)
+        k_smooth_mean_moments_block<DTYPE_I, kHeadDim, kVec>(a.k_partial,
+                                                             a.k,
+                                                             static_cast<int64_t>(a.sequence) *
+                                                                 a.heads * kHeadDim,
+                                                             static_cast<int64_t>(a.heads) *
+                                                                 kHeadDim,
+                                                             kHeadDim,
+                                                             a.heads,
+                                                             a.rows,
+                                                             a.row_step,
+                                                             a.chunk_rows,
+                                                             blk / a.chunks,
+                                                             blk % a.chunks,
+                                                             a.chunks);
+    else if(blk < moments + a.fill_blocks)
+        mxfp6_chain_fill_block(a, blk - moments);
+    else
+        mxfp6_chain_v_block(a, blk - moments - a.fill_blocks);
+#endif
+}
+
+template <typename DTYPE_I>
+__global__ __launch_bounds__(256) void mxfp6_quant_chain_kq_kernel(
+    const Mxfp6QuantChainArgs<DTYPE_I> a)
+{
+#if defined(__gfx950__)
+    const int32_t k_blocks = a.bh * a.token_blocks;
+    const int32_t blk      = blockIdx.x;
+    if(blk < k_blocks)
+        mxfp6_chain_k_block(a, blk);
+    else
+        mxfp6_chain_q_block(a, blk - k_blocks);
 #endif
 }
 
@@ -1885,6 +2216,32 @@ void k_smooth_mean(aiter_tensor_t& out,
     });
 }
 
+// The checks both quantize chains make of their operands (mxfp8_quant_chain_applies and
+// mxfp6_quant_chain_applies refuse what fails them); returns batch * sequence * heads.
+static int64_t check_quant_chain_operands(const aiter_tensor_t& q,
+                                          const aiter_tensor_t& k,
+                                          const aiter_tensor_t& v,
+                                          const int64_t sample_rows)
+{
+    AITER_CHECK(get_gpu_arch() == "gfx950", "MHA v4 MX quantization requires gfx950");
+    AITER_CHECK(q.dim() == 4 && q.size(3) == kHeadDim, "q must be BSHD with head dimension 128");
+    for(const aiter_tensor_t* t : {&q, &k, &v})
+    {
+        AITER_CHECK(t->is_gpu() && t->device_id == q.device_id, "q, k and v must be on one GPU");
+        AITER_CHECK(t->is_contiguous(), "q, k and v must be contiguous");
+        AITER_CHECK(t->dtype() == q.dtype(), "q, k and v must have one dtype");
+        AITER_CHECK(t->dim() == 4 && t->size(0) == q.size(0) && t->size(1) == q.size(1) &&
+                        t->size(2) == q.size(2) && t->size(3) == kHeadDim,
+                    "q, k and v must have one shape");
+    }
+    AITER_CHECK(q.dtype() == AITER_DTYPE_fp16 || q.dtype() == AITER_DTYPE_bf16,
+                "input must be fp16 or bf16");
+    const int64_t m64 = q.size(0) * q.size(1) * q.size(2);
+    AITER_CHECK(m64 > 0 && m64 <= INT32_MAX, "batch * sequence * heads must be in [1, 2^31)");
+    AITER_CHECK(sample_rows > 0, "sample_rows must be positive");
+    return m64;
+}
+
 void mha_v4_mxfp8_quant_chain(aiter_tensor_t& q_out,
                               aiter_tensor_t& q_scale,
                               aiter_tensor_t& k_out,
@@ -1902,26 +2259,11 @@ void mha_v4_mxfp8_quant_chain(aiter_tensor_t& q_out,
                               double min_common,
                               double dtype_max)
 {
-    AITER_CHECK(get_gpu_arch() == "gfx950", "MHA v4 MX quantization requires gfx950");
-    AITER_CHECK(q.dim() == 4 && q.size(3) == kHeadDim, "q must be BSHD with head dimension 128");
-    for(const aiter_tensor_t* t : {&q, &k, &v})
-    {
-        AITER_CHECK(t->is_gpu() && t->device_id == q.device_id, "q, k and v must be on one GPU");
-        AITER_CHECK(t->is_contiguous(), "q, k and v must be contiguous");
-        AITER_CHECK(t->dtype() == q.dtype(), "q, k and v must have one dtype");
-        AITER_CHECK(t->dim() == 4 && t->size(0) == q.size(0) && t->size(1) == q.size(1) &&
-                        t->size(2) == q.size(2) && t->size(3) == kHeadDim,
-                    "q, k and v must have one shape");
-    }
-    AITER_CHECK(q.dtype() == AITER_DTYPE_fp16 || q.dtype() == AITER_DTYPE_bf16,
-                "input must be fp16 or bf16");
+    const int64_t m64 = check_quant_chain_operands(q, k, v, sample_rows);
     AITER_CHECK(reinterpret_cast<uintptr_t>(v.data_ptr()) % 16 == 0, "v must be 16-byte aligned");
     const int64_t batch    = q.size(0);
     const int64_t sequence = q.size(1);
     const int64_t heads    = q.size(2);
-    const int64_t m64      = batch * sequence * heads;
-    AITER_CHECK(m64 > 0 && m64 <= INT32_MAX, "batch * sequence * heads must be in [1, 2^31)");
-    AITER_CHECK(sample_rows > 0, "sample_rows must be positive");
     const int64_t numel    = m64 * kHeadDim;
     const int32_t v_blocks = static_cast<int32_t>((numel + kChainVBlock - 1) / kChainVBlock);
     for(aiter_tensor_t* t : {&q_out, &k_out, &v_out})
@@ -2004,6 +2346,128 @@ void mha_v4_mxfp8_quant_chain(aiter_tensor_t& q_out,
             <<<dim3(a.bh + 1 + a.rot_blocks), block, 0, stream>>>(a);
         mxfp8_quant_chain_kv_kernel<DTYPE_I>
             <<<dim3(v_blocks + a.rot_blocks), block, 0, stream>>>(a);
+    });
+}
+
+void mha_v4_mxfp6_quant_chain(aiter_tensor_t& q_out,
+                              aiter_tensor_t& q_scale,
+                              aiter_tensor_t& k_out,
+                              aiter_tensor_t& k_scale,
+                              aiter_tensor_t& v_out,
+                              aiter_tensor_t& v_scale,
+                              aiter_tensor_t& k_mean,
+                              aiter_tensor_t& k_partial,
+                              const aiter_tensor_t& q,
+                              const aiter_tensor_t& k,
+                              const aiter_tensor_t& v,
+                              double multiplier,
+                              int64_t sample_rows,
+                              double min_common)
+{
+    const int64_t m64      = check_quant_chain_operands(q, k, v, sample_rows);
+    const int64_t batch    = q.size(0);
+    const int64_t sequence = q.size(1);
+    const int64_t heads    = q.size(2);
+    const int64_t bh       = batch * heads;
+    const int64_t tiles    = (sequence + 127) / 128;
+    AITER_CHECK(heads <= kMxfp6ChainMaxHeads, "heads must be at most 2^20");
+    AITER_CHECK(q_out.dtype() == AITER_DTYPE_u8 && q_out.is_contiguous() &&
+                    q_out.numel() == m64 * 96,
+                "q_out must be contiguous uint8 with 96 bytes per row");
+    AITER_CHECK(q_scale.dtype() == AITER_DTYPE_u8 && q_scale.is_contiguous() &&
+                    q_scale.numel() >= m64 * 4 && (q_scale.numel() - m64 * 4) % 4 == 0 &&
+                    reinterpret_cast<uintptr_t>(q_scale.data_ptr()) % 4 == 0,
+                "q_scale must be 4-byte aligned uint8 storage of 4 bytes per row plus whole "
+                "words of slack");
+    AITER_CHECK(k_out.dtype() == AITER_DTYPE_u8 && k_out.is_contiguous() &&
+                    k_out.numel() == bh * tiles * kMxfp6KTileBytes + kMxfp6BufferSlack,
+                "k_out must have one packed K record per batch, head, and tile plus 256-byte "
+                "slack");
+    AITER_CHECK(k_scale.dtype() == AITER_DTYPE_u8 && k_scale.is_contiguous() &&
+                    k_scale.numel() == m64 * 4 + kMxfp6ScaleSlack,
+                "k_scale must have four bytes per row plus 64-byte slack");
+    AITER_CHECK(v_out.dtype() == AITER_DTYPE_u8 && v_out.is_contiguous() &&
+                    v_out.numel() == bh * tiles * kMxfp6VTileBytes + kMxfp6BufferSlack,
+                "v_out must have one 12288-byte tile per batch and head plus 256-byte slack");
+    AITER_CHECK(v_scale.dtype() == AITER_DTYPE_u8 && v_scale.is_contiguous() &&
+                    v_scale.numel() == bh * tiles * kMxfp6VScaleBytes + kMxfp6VScaleSlack &&
+                    reinterpret_cast<uintptr_t>(v_scale.data_ptr()) % 4 == 0,
+                "v_scale must be 4-byte aligned uint8 storage of 512 bytes per tile plus "
+                "1024-byte slack");
+    AITER_CHECK(k_mean.dtype() == AITER_DTYPE_fp32 && k_mean.is_contiguous() &&
+                    k_mean.numel() == bh * kHeadDim,
+                "k_mean must be a contiguous fp32 (batch, heads, 128) tensor");
+    AITER_CHECK(k_partial.dtype() == AITER_DTYPE_fp32 && k_partial.is_contiguous() &&
+                    k_partial.dim() == 3 && k_partial.size(0) == bh && k_partial.size(1) >= 1 &&
+                    k_partial.size(2) == kHeadDim + 1,
+                "k_partial must be a contiguous fp32 (batch * heads, chunks, 129) tensor");
+    for(const aiter_tensor_t* t :
+        {&q_out, &q_scale, &k_out, &k_scale, &v_out, &v_scale, &k_mean, &k_partial})
+        AITER_CHECK(t->device_id == q.device_id, "every tensor must be on q's device");
+
+    // As k_smooth_mean and launch_k_smooth_mean: the sample, its chunks and their rows.
+    const int32_t row_step = static_cast<int32_t>(std::max<int64_t>(1, sequence / sample_rows));
+    const int32_t rows     = static_cast<int32_t>((sequence + row_step - 1) / row_step);
+    const int32_t chunks   = static_cast<int32_t>(k_partial.size(1));
+    // The two grids, which mxfp6_quant_chain_applies computes too.
+    const int64_t q_slack_words = (q_scale.numel() - m64 * 4) / 4;
+    const int64_t fill_items =
+        q_slack_words + kMxfp6VScaleSlack / 4 + bh * ((tiles * 128 - sequence) * 4 + 1);
+    const int64_t fill_blocks =
+        std::min(kMxfp6ChainMaxFillBlocks, (fill_items + kChainThreads - 1) / kChainThreads);
+    const int64_t v_groups     = bh * tiles * 4 * kHeadDim;
+    const int64_t v_blocks     = v_groups / kChainThreads;
+    const int64_t token_blocks = (sequence + kChainRotRows - 1) / kChainRotRows;
+    const int64_t stats_blocks = bh * chunks + fill_blocks + v_blocks;
+    const int64_t kq_blocks    = bh * token_blocks + (m64 + kChainRotRows - 1) / kChainRotRows;
+    AITER_CHECK(std::max(stats_blocks, kq_blocks) * kChainThreads < (int64_t(1) << 32),
+                "each launch must fit HSA's 32-bit count of work-items");
+
+    HipDeviceGuard device_guard(q.device_id);
+    const hipStream_t stream = aiter::getCurrentHIPStream();
+    AITER_DISPATCH_FLOATING16_TYPES_rmTorch(q.dtype(), "mha_v4_mxfp6_quant_chain", [&] {
+        using DTYPE_I = typename aiter::hip2opus<scalar_t>::type;
+        Mxfp6QuantChainArgs<DTYPE_I> a;
+        a.q             = reinterpret_cast<DTYPE_I const*>(q.data_ptr());
+        a.k             = reinterpret_cast<DTYPE_I const*>(k.data_ptr());
+        a.v             = reinterpret_cast<DTYPE_I const*>(v.data_ptr());
+        a.q_out         = reinterpret_cast<uint8_t*>(q_out.data_ptr());
+        a.q_scale       = reinterpret_cast<uint8_t*>(q_scale.data_ptr());
+        a.k_out         = reinterpret_cast<uint8_t*>(k_out.data_ptr());
+        a.k_scale       = reinterpret_cast<uint8_t*>(k_scale.data_ptr());
+        a.v_out         = reinterpret_cast<uint8_t*>(v_out.data_ptr());
+        a.v_scale       = reinterpret_cast<uint8_t*>(v_scale.data_ptr());
+        a.k_mean        = reinterpret_cast<float*>(k_mean.data_ptr());
+        a.k_partial     = reinterpret_cast<float*>(k_partial.data_ptr());
+        a.q_slack       = reinterpret_cast<uint32_t*>(a.q_scale + m64 * 4);
+        a.v_slack       = reinterpret_cast<uint32_t*>(a.v_scale + bh * tiles * kMxfp6VScaleBytes);
+        a.q_slack_words = q_slack_words;
+        a.v_groups      = v_groups;
+        a.m             = static_cast<int32_t>(m64);
+        a.sequence      = static_cast<int32_t>(sequence);
+        a.heads         = static_cast<int32_t>(heads);
+        a.bh            = static_cast<int32_t>(bh);
+        a.tiles         = static_cast<int32_t>(tiles);
+        a.chunks        = chunks;
+        a.rows          = rows;
+        a.row_step      = row_step;
+        a.chunk_rows    = (rows + chunks - 1) / chunks;
+        a.fill_blocks   = static_cast<int32_t>(fill_blocks);
+        a.token_blocks  = static_cast<int32_t>(token_blocks);
+        a.multiplier    = static_cast<float>(multiplier);
+        a.k_multiplier  = 1.0f;
+        a.min_common_sq = static_cast<float>(min_common * min_common);
+
+        // The moments kernel's 16-byte row loads need 16-byte aligned rows (launch_k_smooth_mean_dim).
+        const dim3 block(kChainThreads);
+        const dim3 stats_grid(static_cast<uint32_t>(stats_blocks));
+        if(reinterpret_cast<uintptr_t>(k.data_ptr()) % 16 == 0)
+            mxfp6_quant_chain_stats_kernel<DTYPE_I, 16 / sizeof(DTYPE_I)>
+                <<<stats_grid, block, 0, stream>>>(a);
+        else
+            mxfp6_quant_chain_stats_kernel<DTYPE_I, 1><<<stats_grid, block, 0, stream>>>(a);
+        mxfp6_quant_chain_kq_kernel<DTYPE_I>
+            <<<dim3(static_cast<uint32_t>(kq_blocks)), block, 0, stream>>>(a);
     });
 }
 

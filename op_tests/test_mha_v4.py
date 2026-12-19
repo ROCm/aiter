@@ -55,12 +55,14 @@ from aiter.ops.mha_v4_quant import (
     MHA_V4_MXFP8_HD256_K_DATA_BYTES,
     MHA_V4_MXFP8_HD256_K_TILE_BYTES,
     MHA_V4_QUERY_TILE_ROWS,
+    _mxfp6_quant_chain_fits,
     _mxfp8_quant_chain_grid_fits,
     k_smooth_mean,
     mha_v4_q_multiplier,
     mxfp4_k_view,
     mxfp4_v_view,
     mxfp6_k_view,
+    mxfp6_quant_chain_applies,
     mxfp8_k_view_hd256,
     mxfp8_quant_chain_applies,
     quantize_fp8,
@@ -70,6 +72,7 @@ from aiter.ops.mha_v4_quant import (
     quantize_mxfp4_q,
     quantize_mxfp6_k,
     quantize_mxfp6_q,
+    quantize_mxfp6_qkv,
     quantize_mxfp8_k,
     quantize_mxfp8_k_hd256,
     quantize_mxfp8_q,
@@ -1104,7 +1107,8 @@ def _storage_bytes(tensor):
     )
 
 
-def _mxfp8_chain_inputs(case, batch, sequence, heads, dtype):
+def _quant_chain_inputs(case, batch, sequence, heads, dtype):
+    """Q, K and V for one input case of the quantize chains' byte checks."""
     shape = (batch, sequence, heads, 128)
     q = torch.randn(shape, device="cuda", dtype=dtype)
     k = torch.randn(shape, device="cuda", dtype=dtype)
@@ -1140,17 +1144,38 @@ def _mxfp8_chain_inputs(case, batch, sequence, heads, dtype):
         values = torch.stack([magnitudes, -magnitudes], dim=1).flatten()
         tiles = -(-v.numel() // values.numel())
         v = values.repeat(tiles)[: v.numel()].reshape(shape).to("cuda")
-    elif case in ("misaligned_k", "misaligned_v"):
-        # A contiguous view 4 bytes into its buffer: K takes the moments kernel's scalar loads,
-        # V the stock calls, inside the same op.
-        source = k if case == "misaligned_k" else v
+    elif case == "signed_zeros":
+        # +0 and -0 among normal values of Q, K and V; Q's first row and one 32-token V block
+        # of channel 0 are all -0.
+        for t in (q, k, v):
+            t.view(-1)[::7] = 0.0
+            t.view(-1)[::11] = -0.0
+        q[0, 0, 0] = -0.0
+        v[0, :32, 0, 0] = -0.0
+    elif case == "subnormal":
+        # Every fifth element of Q, K and V a subnormal of the dtype, of either sign.
+        tiny = torch.finfo(dtype).tiny / 8
+        for t in (q, k, v):
+            t.view(-1)[::5] = tiny
+            t.view(-1)[::10] = -tiny
+    elif case == "wide":
+        # Each row scaled by a power of two from 2^-20 to 2^20 (2^-12 to 2^12 in fp16, where
+        # 2^20 overflows), so the E8M0 scales span a wide range.
+        top = 20 if dtype == torch.bfloat16 else 12
+        power = torch.randint(-top, top + 1, shape[:3] + (1,), device="cuda")
+        q, k, v = ((t.float() * torch.exp2(power.float())).to(dtype) for t in (q, k, v))
+    elif case == "v_tail_max":
+        # V's largest value in each head's last token, which the MXFP6 V pack repeats into the
+        # tokens past the sequence in the last tile.
+        v[:, -1, :, 0] = 100.0
+    elif case in ("misaligned_q", "misaligned_k", "misaligned_v"):
+        # A contiguous view 4 bytes into its buffer. K takes the moments kernel's scalar loads,
+        # and quantize_mxfp8_qkv routes such a V to the stock calls.
+        operands = {"q": q, "k": k, "v": v}
+        source = operands[case[-1]]
         buffer = torch.empty(source.numel() + 2, device="cuda", dtype=dtype)
-        view = buffer[2:].view(shape)
-        view.copy_(source)
-        if case == "misaligned_k":
-            k = view
-        else:
-            v = view
+        operands[case[-1]] = buffer[2:].view(shape).copy_(source)
+        q, k, v = operands["q"], operands["k"], operands["v"]
     return q, k, v
 
 
@@ -1196,7 +1221,7 @@ _MXFP8_CHAIN_CASES = (
 def test_mha_v4_mxfp8_quant_chain_matches_stock(case, batch, sequence, heads, dtype):
     """The fused chain writes every byte the stock calls write, the Q-scale slack included."""
     torch.manual_seed(batch * 1009 + sequence * 31 + heads)
-    q, k, v = _mxfp8_chain_inputs(case, batch, sequence, heads, dtype)
+    q, k, v = _quant_chain_inputs(case, batch, sequence, heads, dtype)
     multiplier = mha_v4_q_multiplier(128**-0.5)
     assert mxfp8_quant_chain_applies(q, k, v, _K_SMOOTH_SAMPLE_ROWS)
 
@@ -1218,16 +1243,55 @@ def test_mha_v4_mxfp8_quant_chain_matches_stock(case, batch, sequence, heads, dt
         assert bool(actual[6].any()) == (case == "shared")
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 MXFP8 validation")
-@parametrize("head_dim,fused", [(128, True), (256, False)])
-def test_mha_v4_mxfp8_takes_the_quant_chain(head_dim, fused):
-    """mha_v4's MXFP8 hd128 call runs the fused chain, hd256 the stock calls; both give the
-    output and LSE they give without it."""
+# Per recipe: its formats and scale modes, the predicate mha_v4 asks, and a kernel of its chain.
+_QUANT_CHAIN_RECIPES = {
+    "mxfp8": (
+        *_mx_recipe_args("mxfp8"),
+        "mxfp8_quant_chain_applies",
+        "mxfp8_quant_chain_kv",
+    ),
+    "mxfp6": (
+        *_mx_recipe_args("mxfp6"),
+        "mxfp6_quant_chain_applies",
+        "mxfp6_quant_chain_kq",
+    ),
+    # MXFP6 Q and K with an MXFP4 or FP8 V: the MXFP6 chain does not apply.
+    "f6f4": (
+        (AttentionFormat.MXFP6,) * 2 + (AttentionFormat.MXFP4,),
+        {},
+        "mxfp6_quant_chain_applies",
+        "mxfp6_quant_chain_kq",
+    ),
+    "f6f8": (
+        (AttentionFormat.MXFP6,) * 2 + (AttentionFormat.FP8_E4M3,),
+        {},
+        "mxfp6_quant_chain_applies",
+        "mxfp6_quant_chain_kq",
+    ),
+}
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 MX validation")
+@parametrize(
+    "recipe,head_dim,fused",
+    [
+        ("mxfp8", 128, True),
+        ("mxfp8", 256, False),
+        ("mxfp6", 128, True),
+        ("mxfp6", 256, False),
+        ("f6f4", 128, False),
+        ("f6f8", 128, False),
+    ],
+)
+def test_mha_v4_mx_takes_the_quant_chain(recipe, head_dim, fused):
+    """mha_v4 runs a recipe's fused chain at hd128, MXFP6's only with an MXFP6 V, and the stock
+    calls elsewhere; each gives the output and LSE it gives with the chain switched off.
+    """
     torch.manual_seed(37)
     q = torch.randn((1, 512, 4, head_dim), device="cuda", dtype=torch.bfloat16)
     k = (torch.randn_like(q).float() * 0.3 + 1.0).to(torch.bfloat16)
     v = torch.randn_like(q)
-    formats, modes = _mx_recipe_args("mxfp8")
+    formats, modes, predicate, kernel = _QUANT_CHAIN_RECIPES[recipe]
 
     def run():
         return mha_v4(q, k, v, *formats, return_lse=True, **modes)
@@ -1237,19 +1301,17 @@ def test_mha_v4_mxfp8_takes_the_quant_chain(head_dim, fused):
     ) as profile:
         out, lse = run()
         torch.cuda.synchronize()
-    launched = any(
-        "mxfp8_quant_chain_kv_kernel" in event.name for event in profile.events()
-    )
+    launched = any(kernel in event.name for event in profile.events())
     assert launched == fused
 
-    with patched_attr(mha_v4_module, "mxfp8_quant_chain_applies", lambda *_: False):
+    with patched_attr(mha_v4_module, predicate, lambda *_: False):
         stock_out, stock_lse = run()
     assert torch.equal(out, stock_out)
     assert torch.equal(lse, stock_lse)
 
 
-# One case per condition of mxfp8_quant_chain_applies: each input fails that condition alone.
-_MXFP8_CHAIN_REFUSED = (
+# One case per condition of the chains' predicates: each input fails that condition alone.
+_QUANT_CHAIN_REFUSED = (
     "not_4d",
     "head_dim_64",
     "shapes_differ",
@@ -1265,13 +1327,24 @@ _MXFP8_CHAIN_REFUSED = (
     "gfx942",
     "grid",
 )
+# Per chain: its predicate, its op, and the size bound its predicate calls.
+_QUANT_CHAINS = {
+    "mxfp8": (
+        mxfp8_quant_chain_applies,
+        quantize_mxfp8_qkv,
+        "_mxfp8_quant_chain_grid_fits",
+    ),
+    "mxfp6": (mxfp6_quant_chain_applies, quantize_mxfp6_qkv, "_mxfp6_quant_chain_fits"),
+}
 
 
-@parametrize("case", _MXFP8_CHAIN_REFUSED)
-def test_mha_v4_mxfp8_quant_chain_refuses_with_value_error(case):
-    """quantize_mxfp8_qkv raises ValueError for what mxfp8_quant_chain_applies refuses, where its
-    launcher's checks would abort the process. Off gfx950 (a stub of the live arch here) and past
-    the grid bound (a stub of the bound) it refuses operands it otherwise takes."""
+@parametrize("chain", list(_QUANT_CHAINS))
+@parametrize("case", _QUANT_CHAIN_REFUSED)
+def test_mha_v4_mx_quant_chain_refuses_with_value_error(chain, case):
+    """Each chain's op raises ValueError for what its predicate refuses, where its launcher's
+    checks would abort the process. Off gfx950 (a stub of the live arch here) and past the size
+    bound (a stub of the bound) it refuses operands it otherwise takes."""
+    applies, op, bound = _QUANT_CHAINS[chain]
     shape = {
         "not_4d": (64, 2, 128),
         "head_dim_64": (1, 64, 2, 64),
@@ -1293,12 +1366,12 @@ def test_mha_v4_mxfp8_quant_chain_refuses_with_value_error(case):
     sample_rows = 0 if case == "no_sample" else _K_SMOOTH_SAMPLE_ROWS
     name, value = {
         "gfx942": ("get_gfx_runtime", lambda: "gfx942"),
-        "grid": ("_mxfp8_quant_chain_grid_fits", lambda *_: False),
+        "grid": (bound, lambda *_: False),
     }.get(case, ("get_gfx_runtime", mha_v4_quant_module.get_gfx_runtime))
     with patched_attr(mha_v4_quant_module, name, value):
-        assert not mxfp8_quant_chain_applies(q, k, v, sample_rows)
-        with expect_raises(ValueError, match="quantize_mxfp8_qkv takes"):
-            quantize_mxfp8_qkv(q, k, v, 1.0, sample_rows, _K_SMOOTH_MIN_COMMON)
+        assert not applies(q, k, v, sample_rows)
+        with expect_raises(ValueError, match=f"quantize_{chain}_qkv takes"):
+            op(q, k, v, 1.0, sample_rows, _K_SMOOTH_MIN_COMMON)
 
 
 @parametrize(
@@ -1311,6 +1384,173 @@ def test_mha_v4_mxfp8_quant_chain_grid_bound(sequence, first_too_large):
     rows = _K_SMOOTH_SAMPLE_ROWS
     assert _mxfp8_quant_chain_grid_fits(first_too_large - 1, sequence, rows)
     assert not _mxfp8_quant_chain_grid_fits(first_too_large, sequence, rows)
+
+
+def _stock_mxfp6_operands(q, k, v, multiplier):
+    """mha_v4's MXFP6 hd128 quantize calls without the fused chain, in its order."""
+    k_mean = k_smooth_mean(k, _K_SMOOTH_SAMPLE_ROWS, _K_SMOOTH_MIN_COMMON)
+    q_quantized, q_scale = quantize_mxfp6_q(q, multiplier)
+    k_raw, k_scale_raw = quantize_mxfp6_k(k, k_mean)
+    v_quantized, v_scale = quantize_v_mxfp6_fp6_p(v)
+    return q_quantized, q_scale, k_raw, k_scale_raw, v_quantized, v_scale, k_mean
+
+
+def _mxfp6_bytes(outputs, batch, sequence, heads):
+    """(written, unwritten) bytes of the MXFP6 operands, by name. The stock producers write every
+    byte of Q, the Q-scale and V-scale storage with their zeroed slack, the V storage with its
+    zeroed slack, and the K mean. Of the 17408-byte K records they leave [12288, 16384) unwritten,
+    and the 256 bytes after them; of the K scales, the 64 bytes after them."""
+    q_quantized, q_scale, k_raw, k_scale_raw, v_quantized, v_scale, k_mean = outputs
+    tiles = -(-sequence // 128)
+    records = k_raw[: batch * heads * tiles * 17408].view(-1, 17408)
+    k_scale_bytes = batch * sequence * heads * 4
+    written = {
+        "q": q_quantized.view(-1),
+        "q_scale": _storage_bytes(q_scale),
+        "k": torch.cat((records[:, :12288], records[:, 16384:]), dim=1).view(-1),
+        "k_scale": k_scale_raw[:k_scale_bytes],
+        "v": _storage_bytes(v_quantized),
+        "v_scale": _storage_bytes(v_scale),
+        "k_mean": k_mean.view(torch.uint8).view(-1),
+    }
+    unwritten = {
+        "k_reserved": records[:, 12288:16384].reshape(-1),
+        "k_slack": k_raw[records.numel() :],
+        "k_scale_slack": k_scale_raw[k_scale_bytes:],
+    }
+    return written, unwritten
+
+
+_MXFP6_CHAIN_CASES = (
+    "gauss",
+    "outliers",
+    "shared",
+    "near_gate",
+    "zero_k",
+    "tiny_k",
+    "zero_v",
+    "signed_zeros",
+    "subnormal",
+    "wide",
+    "v_tail_max",
+    "misaligned_q",
+    "misaligned_k",
+    "misaligned_v",
+)
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 MXFP6 quantization")
+@parametrize("case", _MXFP6_CHAIN_CASES)
+@parametrize(
+    "batch,sequence,heads,dtype",
+    [
+        # The attention shapes of FLUX.3 [klein] at 2048x2048 in xDiT under Ulysses 4: image and
+        # text tokens, or image tokens alone, 3 heads per SDMA group; and the text blocks.
+        (1, 16464, 3, torch.bfloat16),
+        (1, 16384, 3, torch.bfloat16),
+        (1, 80, 24, torch.bfloat16),
+        # 1, 0 and 127 K pad tokens per head at 127, 128 and 129 tokens; Q-scale slack of 1, 0
+        # and 255 rows at 255, 256 and 257; one or two K blocks per head at 31 and 33.
+        (1, 127, 2, torch.bfloat16),
+        (1, 128, 2, torch.bfloat16),
+        (1, 129, 2, torch.bfloat16),
+        (1, 255, 2, torch.bfloat16),
+        (1, 256, 2, torch.bfloat16),
+        (1, 257, 2, torch.bfloat16),
+        (1, 31, 1, torch.bfloat16),
+        (1, 33, 1, torch.bfloat16),
+        # Every K row in the sample, or one in 2; one to 8 chunks.
+        (1, 4095, 1, torch.bfloat16),
+        (1, 4096, 1, torch.bfloat16),
+        (1, 15, 1, torch.bfloat16),
+        (1, 1, 1, torch.bfloat16),
+        (2, 1000, 24, torch.bfloat16),
+        (3, 700, 5, torch.bfloat16),
+        # More pad and slack than 64 blocks of 256 threads zero in one pass.
+        (6, 129, 32, torch.bfloat16),
+        (1, 16464, 3, torch.float16),
+        (3, 700, 5, torch.float16),
+    ],
+)
+def test_mha_v4_mxfp6_quant_chain_matches_stock(case, batch, sequence, heads, dtype):
+    """The fused chain writes every byte the stock calls write, the zeroed slack of the Q and V
+    scales and K's pad tokens included, and leaves the bytes they leave."""
+    torch.manual_seed(batch * 1009 + sequence * 31 + heads)
+    q, k, v = _quant_chain_inputs(case, batch, sequence, heads, dtype)
+    multiplier = mha_v4_q_multiplier(128**-0.5)
+    assert mxfp6_quant_chain_applies(q, k, v, _K_SMOOTH_SAMPLE_ROWS)
+
+    expected = _stock_mxfp6_operands(q, k, v, multiplier)
+    actual = quantize_mxfp6_qkv(
+        q, k, v, multiplier, _K_SMOOTH_SAMPLE_ROWS, _K_SMOOTH_MIN_COMMON
+    )
+    names = ("q", "q_scale", "k_raw", "k_scale_raw", "v", "v_scale", "k_mean")
+    for name, want, got in zip(names, expected, actual):
+        assert got.shape == want.shape and got.stride() == want.stride(), name
+        assert got.dtype == want.dtype, name
+        assert got.untyped_storage().nbytes() == want.untyped_storage().nbytes(), name
+    want, _ = _mxfp6_bytes(expected, batch, sequence, heads)
+    got, _ = _mxfp6_bytes(actual, batch, sequence, heads)
+    for name in want:
+        assert torch.equal(got[name], want[name]), name
+
+    # Again into the same buffers filled with 0xA5 bytes, so that a byte the chain does not
+    # write cannot match by chance, and the bytes the stock calls leave stay 0xA5.
+    partial = mha_v4_quant_module._k_smooth_mean_partial(k, _K_SMOOTH_SAMPLE_ROWS)
+    buffers = (
+        actual[0],
+        _storage_bytes(actual[1]),
+        actual[2],
+        actual[3],
+        _storage_bytes(actual[4]),
+        _storage_bytes(actual[5]),
+        actual[6],
+        partial,
+    )
+    for buffer in buffers:
+        buffer.view(torch.uint8).fill_(0xA5)
+    with torch.cuda.device(q.device):
+        mha_v4_quant_module._mxfp6_quant_chain_hip(
+            *buffers,
+            q,
+            k,
+            v,
+            multiplier,
+            _K_SMOOTH_SAMPLE_ROWS,
+            _K_SMOOTH_MIN_COMMON,
+        )
+    got, untouched = _mxfp6_bytes(actual, batch, sequence, heads)
+    for name in want:
+        assert torch.equal(got[name], want[name]), f"{name} into 0xA5"
+    for name, rest in untouched.items():
+        assert bool((rest == 0xA5).all()), name
+    if case in ("shared", "gauss") and sequence > 1:
+        # The gate opens on the shared offset and stays shut on noise; a one-row sample is its
+        # own mean, which opens the gate on any K.
+        assert bool(actual[6].any()) == (case == "shared")
+
+
+@parametrize(
+    "sequence,first_too_large",
+    [
+        (1, 5_592_384),
+        (16, 5_592_384),
+        (33, 5_534_752),
+        (128, 2_097_152),
+        (129, 1_857_685),
+        (16464, 16_297),
+    ],
+)
+def test_mha_v4_mxfp6_quant_chain_launch_limits(sequence, first_too_large):
+    """Past a size, an MXFP6 chain launch outgrows HSA's 32-bit work-item count (the stats launch
+    at short sequences, the kq launch at longer ones), and past 2^20 heads its K rows lie too far
+    apart for one buffer; the predicate refuses those sizes. One head; the batch varies.
+    """
+    rows = _K_SMOOTH_SAMPLE_ROWS
+    assert _mxfp6_quant_chain_fits(first_too_large - 1, sequence, 1, rows)
+    assert not _mxfp6_quant_chain_fits(first_too_large, sequence, 1, rows)
+    assert _mxfp6_quant_chain_fits(1, 1, 2**20, rows)
+    assert not _mxfp6_quant_chain_fits(1, 1, 2**20 + 1, rows)
 
 
 def test_mha_v4_raw_buffer_sizes_are_stable():
@@ -3759,8 +3999,10 @@ def test_mha_v4_raw_compile_parity(q_format, v_format):
     assert churn.numel() == 16 * 1024 * 1024
 
 
-@skipif(get_gfx() != "gfx950", reason="gfx950 MXFP8 validation")
-def test_mha_v4_raw_mxfp8_compile_parity():
+@skipif(get_gfx() != "gfx950", reason="gfx950 MX validation")
+@parametrize("recipe", ["mxfp8", "mxfp6"])
+def test_mha_v4_raw_mx_quant_chain_compile_parity(recipe):
+    """A ragged hd128 call that takes the recipe's fused chain, eager against fullgraph."""
     torch.manual_seed(41)
     q = torch.randn((1, 257, 5, 128), device="cuda", dtype=torch.bfloat16)
     k = torch.randn_like(q)
@@ -3768,35 +4010,10 @@ def test_mha_v4_raw_mxfp8_compile_parity():
     eager_out = torch.empty_like(q)
     compiled_out = torch.empty_like(q)
 
-    fp8_format = native_fp8_format()
-    scale_modes = (
-        AttentionScaleMode.E8M0_PER_1X32,
-        AttentionScaleMode.E8M0_PER_1X32,
-        AttentionScaleMode.F32_PER_TENSOR,
-    )
-    eager = mha_v4(
-        q,
-        k,
-        v,
-        fp8_format,
-        fp8_format,
-        fp8_format,
-        out=eager_out,
-        q_scale_mode=scale_modes[0],
-        k_scale_mode=scale_modes[1],
-        v_scale_mode=scale_modes[2],
-    )
+    formats, modes = _mx_recipe_args(recipe)
+    eager = mha_v4(q, k, v, *formats, out=eager_out, **modes)
     compiled = torch.compile(mha_v4, fullgraph=True)(
-        q,
-        k,
-        v,
-        fp8_format,
-        fp8_format,
-        fp8_format,
-        out=compiled_out,
-        q_scale_mode=scale_modes[0],
-        k_scale_mode=scale_modes[1],
-        v_scale_mode=scale_modes[2],
+        q, k, v, *formats, out=compiled_out, **modes
     )
     churn = torch.empty((16 * 1024 * 1024,), device="cuda", dtype=torch.uint8)
     consumed = compiled.contiguous()
@@ -4094,11 +4311,12 @@ def benchmark_mha_v4(
 
 
 @benchmark()
-def benchmark_mxfp8_quant_chain(batch, sequence, heads, dtype):
-    """MHA v4's MXFP8 hd128 operands from the stock calls and from the fused chain.
+def benchmark_mx_quant_chain(recipe, batch, sequence, heads, dtype):
+    """MHA v4's MXFP8 or MXFP6 hd128 operands from the stock calls and from the fused chain.
 
     Both write the same bytes; `err` is the largest fraction of any output's bytes that differ
-    from the stock calls'. A quantizer does next to no arithmetic per byte, so only TB/s is given.
+    from the stock calls' (for MXFP6, of the bytes the stock calls write). A quantizer does next
+    to no arithmetic per byte, so only TB/s is given.
     """
     torch.manual_seed(batch + sequence + heads)
     shape = (batch, sequence, heads, 128)
@@ -4106,28 +4324,45 @@ def benchmark_mxfp8_quant_chain(batch, sequence, heads, dtype):
     k = torch.randn(shape, device="cuda", dtype=dtype)
     v = torch.randn(shape, device="cuda", dtype=dtype)
     multiplier = mha_v4_q_multiplier(128**-0.5)
+    stock, chain = {
+        "mxfp8": (_stock_mxfp8_operands, quantize_mxfp8_qkv),
+        "mxfp6": (_stock_mxfp6_operands, quantize_mxfp6_qkv),
+    }[recipe]
     candidates = {
-        "stock": lambda: _stock_mxfp8_operands(q, k, v, multiplier),
-        "chain": lambda: quantize_mxfp8_qkv(
+        "stock": lambda: stock(q, k, v, multiplier),
+        "chain": lambda: chain(
             q, k, v, multiplier, _K_SMOOTH_SAMPLE_ROWS, _K_SMOOTH_MIN_COMMON
         ),
     }
-    expected = _stock_mxfp8_operands(q, k, v, multiplier)
-    # Q, K and V read once, V twice (max, then codes), FP8 codes and E8M0 scales written.
+
+    def compared(outputs):
+        if recipe == "mxfp6":
+            return list(_mxfp6_bytes(outputs, batch, sequence, heads)[0].values())
+        return [output.view(torch.uint8) for output in outputs]
+
+    expected = compared(stock(q, k, v, multiplier))
+    # Q, K and V read once, and V twice for MXFP8 (max, then codes); codes of 8 or 6 bits written,
+    # and one E8M0 scale per 32 elements for Q and K, and for MXFP6 also V (MXFP8's V has one
+    # fp32 scale).
     elements = q.numel()
-    nbytes = 4 * elements * q.element_size() + 3 * elements + 2 * elements // 32
+    reads, code_bits, scale_sets = (4, 8, 2) if recipe == "mxfp8" else (3, 6, 3)
+    nbytes = (
+        reads * elements * q.element_size()
+        + 3 * elements * code_bits // 8
+        + scale_sets * elements // 32
+    )
     ret = {"gfx": get_gfx()}
     for name, candidate in candidates.items():
         outputs, us = run_perftest(candidate)
         err = max(
             checkAllclose(
-                want.view(torch.uint8).to(dtypes.fp32),
-                got.view(torch.uint8).to(dtypes.fp32),
+                want.to(dtypes.fp32),
+                got.to(dtypes.fp32),
                 rtol=0,
                 atol=0,
-                msg=f"{name}: MXFP8 quantize chain",
+                msg=f"{name}: {recipe} quantize chain",
             )
-            for want, got in zip(expected, outputs)
+            for want, got in zip(expected, compared(outputs))
         )
         ret[f"{name} us"] = us
         ret[f"{name} TB/s"] = nbytes / us / 1e6
@@ -4217,19 +4452,20 @@ def main():
         )
 
     chain_rows = [
-        benchmark_mxfp8_quant_chain(batch, sequence, heads, dtype)
-        for batch, sequence, heads, dtype in itertools.product(
-            args.batch, args.sequence_k, args.heads, args.dtype
+        benchmark_mx_quant_chain(recipe, batch, sequence, heads, dtype)
+        for recipe, batch, sequence, heads, dtype in itertools.product(
+            ("mxfp8", "mxfp6"), args.batch, args.sequence_k, args.heads, args.dtype
         )
         if 128 in args.head_dim
     ]
     if chain_rows:
         aiter.logger.info(
-            "MHA v4 MXFP8 quantize chain summary (markdown):\n%s",
+            "MHA v4 MX quantize chain summary (markdown):\n%s",
             pd.DataFrame(chain_rows).to_markdown(index=False),
         )
-        if any(row["chain err"] for row in chain_rows):
-            raise RuntimeError("the MXFP8 quantize chain differs from the stock calls")
+        failed = sorted({row["recipe"] for row in chain_rows if row["chain err"]})
+        if failed:
+            raise RuntimeError(f"quantize chains {failed} differ from the stock calls")
 
     # Raised after the table so every recipe is reported, not just the first bad one.
     failed = sorted(
