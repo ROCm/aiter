@@ -21,7 +21,7 @@ import torch._dynamo.testing
 import aiter
 import aiter.ops.mha_v4 as mha_v4_module
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.mha_v4 import (
     _K_SMOOTH_MIN_COMMON,
     _K_SMOOTH_SAMPLE_ROWS,
@@ -146,6 +146,154 @@ def _clear_kv_tile_caches():
 
 
 _CHECKS = CheckRegistry(setup=torch._dynamo.reset, teardown=_clear_kv_tile_caches)
+
+
+_GFX1201_FORMATS = (AttentionFormat.BF16,) * 3
+_GFX1201_MODES = (AttentionScaleMode.NONE,) * 3
+
+
+def _gfx1201_inputs(batch, m, n, heads, kv_heads):
+    def rand(seq, h):
+        return torch.randn((batch, seq, h, 128), dtype=torch.bfloat16, device="cuda")
+
+    return rand(m, heads), rand(n, kv_heads), rand(n, kv_heads)
+
+
+@parametrize(
+    "batch,m,n,hq,hk",
+    [
+        (1, 1, 1, 1, 1),
+        (2, 129, 137, 4, 2),
+        (1, 64, 256, 16, 1),
+        (1, 128, 1024, 8, 8),
+        (1, 95, 1025, 4, 2),
+        (1, 7, 1000, 2, 2),
+        (1, 65, 2048, 8, 2),
+        (1, 65, 2049, 8, 2),
+        (1, 640, 640, 8, 8),
+        (1, 999, 999, 8, 8),
+        (1, 1025, 1025, 8, 8),
+        (1, 1152, 1152, 8, 8),
+        (1, 1153, 1153, 8, 2),
+        (1, 1536, 1536, 8, 8),
+    ],
+)
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 MHA v4")
+def test_mha_v4_gfx1201_dense(batch, m, n, hq, hk):
+    torch.manual_seed(17)
+    q, k, v = _gfx1201_inputs(batch, m, n, hq, hk)
+    dst = torch.empty_like(q)
+    lse_dst = torch.empty((batch, hq, m), device=q.device, dtype=torch.float32)
+    scale = 0.125
+    out, lse = mha_v4(
+        q, k, v, *_GFX1201_FORMATS, softmax_scale=scale, out=dst, return_lse=True
+    )
+    assert out is dst
+    packed, plse = mha_v4_packed(
+        q,
+        k,
+        v,
+        q,
+        k,
+        v,
+        *_GFX1201_FORMATS,
+        *_GFX1201_MODES,
+        softmax_scale=scale,
+        lse=lse_dst,
+        return_lse=True,
+    )
+    assert plse is lse_dst
+    torch.testing.assert_close(packed, out, atol=0, rtol=0)
+    torch.testing.assert_close(plse, lse, atol=0, rtol=0)
+
+    def kv(t):
+        return t.float().transpose(1, 2).repeat_interleave(hq // hk, 1)
+
+    scores = q.float().transpose(1, 2) @ kv(k).transpose(-1, -2) * scale
+    ref = (scores.softmax(-1) @ kv(v)).transpose(1, 2)
+    torch.testing.assert_close(lse, scores.logsumexp(-1), atol=2e-5, rtol=2e-5)
+    err = checkAllclose(
+        ref,
+        out.float(),
+        atol=0.01,
+        rtol=0.01,
+        tol_err_ratio=0,
+        msg="gfx1201 BF16 MHA v4",
+    )
+    assert err == 0
+    torch.testing.assert_close(
+        mha_v4(q, k, v, *_GFX1201_FORMATS, softmax_scale=scale), out
+    )
+
+
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 MHA v4")
+def test_mha_v4_gfx1201_misaligned():
+    def shifted(t):
+        buf = t.new_empty(t.numel() + 1)
+        return buf[1:].view_as(t).copy_(t)
+
+    q, k, v = _gfx1201_inputs(2, 29, 73, 4, 2)
+    ref = mha_v4(q, k, v, *_GFX1201_FORMATS, return_lse=True)
+    dst = shifted(q)
+    out, lse = mha_v4(
+        shifted(q), shifted(k), shifted(v), *_GFX1201_FORMATS, out=dst, return_lse=True
+    )
+    assert out is dst
+    torch.testing.assert_close((out, lse), ref, atol=0, rtol=0)
+
+
+@parametrize("scale", [0.0, -0.125])
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 MHA v4")
+def test_mha_v4_gfx1201_nonpositive_scale(scale):
+    q, k, v = _gfx1201_inputs(1, 19, 73, 2, 2)
+    out, lse = mha_v4(q, k, v, *_GFX1201_FORMATS, softmax_scale=scale, return_lse=True)
+    q, k, v = (t.float().transpose(1, 2) for t in (q, k, v))
+    scores = (q @ k.transpose(-1, -2)) * scale
+    ref = (scores.softmax(-1) @ v).transpose(1, 2)
+    torch.testing.assert_close(out.float(), ref, atol=0.01, rtol=0.01)
+    torch.testing.assert_close(lse, scores.logsumexp(-1), atol=2e-5, rtol=2e-5)
+
+
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 MHA v4")
+def test_mha_v4_gfx1201_compile():
+    q, k, v = _gfx1201_inputs(1, 95, 139, 4, 2)
+
+    def forward(q, k, v):
+        return mha_v4(q, k, v, *_GFX1201_FORMATS, return_lse=True)
+
+    compiled = torch.compile(forward, backend="eager", fullgraph=True)
+    torch.testing.assert_close(compiled(q, k, v), forward(q, k, v))
+
+
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 MHA v4")
+def test_mha_v4_gfx1201_unsupported():
+    q, k, v = _gfx1201_inputs(1, 9, 11, 2, 1)
+    with expect_raises(NotImplementedError, match="dense noncausal"):
+        mha_v4(q, k, v, *_GFX1201_FORMATS, causal=True)
+    with expect_raises(NotImplementedError, match="dense noncausal"):
+        mha_v4(q, k, v, *_GFX1201_FORMATS, kv_splits=2)
+    with expect_raises(NotImplementedError, match="dense noncausal"):
+        mha_v4(
+            q,
+            k,
+            v,
+            AttentionFormat.INT8,
+            AttentionFormat.INT8,
+            AttentionFormat.FP8_E4M3,
+        )
+    with expect_raises(ValueError, match="LSE"):
+        mha_v4_packed(
+            q,
+            k,
+            v,
+            q,
+            k,
+            v,
+            *_GFX1201_FORMATS,
+            *_GFX1201_MODES,
+            return_lse=True,
+            lse=torch.empty_like(q),
+        )
 
 
 def test_attention_format_ids_are_stable():

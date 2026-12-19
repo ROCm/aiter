@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""Launch BF16 MHA v4 on gfx1201 with optional block-sparse indices."""
+
+from functools import lru_cache
+
+import torch
+
+from .kernels.mha_v4_gfx1201 import build_mha_v4
+from .kernels.tensor_shim import _run_compiled, ptr_arg
+
+
+@lru_cache(maxsize=64)
+def _get_kernel(
+    device, heads, kv_heads, tile, scale, tail, sparse, write_lse, buffer_v
+):
+    # Keep compiled handles local to the device that compiled them.
+    return build_mha_v4(
+        heads, kv_heads, *tile, scale, tail, sparse, write_lse, buffer_v
+    )
+
+
+def _tile(batch_heads, m, n, q_tile):
+    """Query rows, KV columns, LDS load width and waves per EU."""
+    if q_tile:
+        return q_tile, 64, 16, 2
+    if m == n and batch_heads == 8:
+        if n <= 512:
+            return 64, 32, 16, 4
+        if n <= 1024:
+            return (192 if n <= 768 else 256), 32, 16, 4
+        # Use smaller blocks for aligned keys that fit in twelve 96-row tiles.
+        if n <= 1152 and n % 64 == 0:
+            return 96, 32, 8, 2
+        if n <= 1232 or (n > 4096 and n % 64):
+            return 176, 64, 8, 2
+        if n <= 1536:
+            return 128, 64, 16, 2
+    if n >= 1792 and n % 64 == 0:
+        return 256, 64, 16, 2
+    return 128, 32, 16, 1
+
+
+def _launch_mha_v4_bf16(q, k, v, out, lse, softmax_scale, *, lut=None, q_tile=0):
+    """Dense or block-sparse gfx1201 MHA v4 with rounded BF16 probabilities and optional LSE."""
+    batch, m, hq, d = q.shape
+    n, hk = k.shape[1:3]
+    if not q.is_cuda or any(t.device != q.device for t in (k, v, out)):
+        raise ValueError("MHA v4 requires tensors on the same GPU")
+    if any(t.dtype != torch.bfloat16 or not t.is_contiguous() for t in (q, k, v, out)):
+        raise ValueError("gfx1201 MHA v4 requires contiguous BF16 tensors")
+    if d != 128 or min(batch, m, n, hq, hk) <= 0:
+        raise ValueError("gfx1201 MHA v4 requires nonempty tensors with D=128")
+    if (
+        k.shape != (batch, n, hk, d)
+        or k.shape != v.shape
+        or hq % hk
+        or out.shape != q.shape
+    ):
+        raise ValueError("Incompatible MHA v4 shapes")
+    if lse is not None and (
+        lse.shape != (batch, hq, m)
+        or lse.device != q.device
+        or lse.dtype != torch.float32
+        or not lse.is_contiguous()
+    ):
+        raise ValueError(
+            "Expected contiguous FP32 LSE with shape [batch, heads, query]"
+        )
+    if (lut is None) != (q_tile == 0) or q_tile not in (0, 64, 256):
+        raise ValueError("Expected a 64- or 256-row LUT for sparse MHA v4")
+    tile = _tile(batch * hq, m, n, q_tile)
+    if max(m, n, batch * hq * ((m + tile[0] - 1) // tile[0])) >= 2**31:
+        raise ValueError("MHA v4 dimensions exceed the gfx1201 launch limits")
+    with torch.cuda.device(q.device):
+        # Fully contiguous slices can still have a misaligned storage offset.
+        q, k, v = (t if t.data_ptr() % 16 == 0 else t.clone() for t in (q, k, v))
+        dst = out if out.data_ptr() % 16 == 0 else torch.empty_like(out)
+        # Include both a partial last tile and its one-tile lookahead.
+        buffer_v = lut is None and (n + 2 * tile[1]) * hk * d * 2 < 2**32
+        exe = _get_kernel(
+            q.device.index,
+            hq,
+            hk,
+            tile,
+            softmax_scale,
+            n % tile[1] != 0,
+            lut is not None,
+            lse is not None,
+            buffer_v,
+        )
+        # A zero-capacity LUT has no columns and never dereferences indices.
+        dummy = dst
+        indices, starts, counts = lut if lut is not None else (dummy, dummy, dummy)
+        _run_compiled(
+            exe,
+            ptr_arg(q),
+            ptr_arg(k),
+            ptr_arg(v),
+            ptr_arg(dst),
+            ptr_arg(lse if lse is not None else dummy),
+            ptr_arg(indices if indices.numel() else dummy),
+            ptr_arg(starts),
+            ptr_arg(counts),
+            indices.numel() if lut is not None else 0,
+            batch,
+            m,
+            n,
+            torch.cuda.current_stream(q.device),
+        )
+        if dst is not out:
+            out.copy_(dst)

@@ -1,0 +1,447 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2025 FlyDSL Project Contributors
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""gfx1201 BF16 MHA v4, dense and block-sparse forward.
+
+Each wave owns 16 query rows. Adjacent half-waves split the reduction
+over keys. The K and V tiles occupy disjoint LDS regions so the next K
+load can overlap the previous PV reduction. Batch offsets are always 64-bit.
+Dense V loads use a bounded buffer when all tile offsets fit, with
+64-bit flat addressing for larger spans.
+"""
+
+import math
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl.expr.typing import T
+from flydsl.expr.typing import Vector as Vec
+
+from .fmha_gfx1201.flash_attn_func_common import (
+    flatten_scores,
+    kv_load_schedule,
+    mask_scores,
+)
+from .kernels_common import LOG2E
+from .tensor_shim import buf_base_i64, buf_copy_load, ptr_buf_tensor
+
+
+def build_mha_v4(
+    heads,
+    kv_heads,
+    block_m,
+    block_n,
+    vec,
+    waves,
+    scale,
+    tail,
+    sparse,
+    write_lse,
+    buffer_v,
+):
+    """Specialize the tiled WMMA loop. Sparse blocks match the LUT geometry."""
+    BLOCK_M, BLOCK_N = block_m, block_n
+    NUM_HEADS = heads
+    GROUP = heads // kv_heads
+    SPARSE = sparse
+    RETURN_LSE = write_lse
+    TAIL_MASK = tail
+    MASK_LAST_ONLY = tail and BLOCK_M != 128
+    BLOCK_SIZE = BLOCK_M // 16 * 32
+    D_CHUNKS = 8
+    BUFFER_V = buffer_v
+    NUM_S_ACCS = BLOCK_N // 16
+    NUM_S_VALS = BLOCK_N // 2
+    # Four padding elements per row avoid bank conflicts in the transpose.
+    STRIDE = 132
+    V_BASE = BLOCK_N * STRIDE
+    VEC_WIDTH = vec
+    THREADS_PER_ROW, LOAD_BATCHES, GUARD = kv_load_schedule(
+        BLOCK_SIZE, 128, BLOCK_N, vec
+    )
+    NUM_CHUNKS = BLOCK_N * THREADS_PER_ROW
+    # For zero or negative scales, scale before applying the tail mask
+    # and finding the row maximum. Keep -inf sentinels unscaled.
+    PRE_SCALE = scale <= 0.0
+    SM_SCALE_LOG2E = LOG2E if PRE_SCALE else scale * LOG2E
+    LN2 = math.log(2.0)
+
+    @fx.struct
+    class SharedStorage:
+        kv: fx.Array[fx.BFloat16, 2 * V_BASE, 16]
+
+    @flyc.kernel(known_block_size=[BLOCK_SIZE, 1, 1])
+    def mha_v4_kernel(
+        Q: fx.Pointer,
+        K: fx.Pointer,
+        V: fx.Pointer,
+        O: fx.Pointer,
+        LSE: fx.Pointer,
+        Indices: fx.Pointer,
+        Starts: fx.Pointer,
+        Counts: fx.Pointer,
+        capacity: fx.Int32,
+        m: fx.Int32,
+        n: fx.Int32,
+    ):
+        elem_dtype = fx.BFloat16
+        m64, n64 = fx.Uint64(m), fx.Uint64(n)
+        bid = fx.Uint64(gpu.block_idx.x)
+        tid = fx.Uint64(gpu.thread_idx.x)
+        wave = tid // 32
+        lane16 = tid % 16
+        klane = (tid % 32) // 16
+        rows = (m64 + BLOCK_M - 1) // BLOCK_M
+        batch = (bid // NUM_HEADS) // rows
+        # Neighboring query tiles can share KV cache lines. For the other
+        # tile geometries, interleaving heads measured better on gfx1201.
+        if const_expr(not SPARSE and BLOCK_M == 128 and BLOCK_N == 64):
+            head = (bid // rows) % NUM_HEADS
+            tile = bid % rows
+        else:
+            head = bid % NUM_HEADS
+            tile = (bid // NUM_HEADS) % rows
+        q_row = tile * BLOCK_M + wave * 16 + lane16
+        q_in_bounds = q_row < m64
+        q_offset = ((batch * m64 + q_row) * NUM_HEADS + head) * 128
+        kv_base = (batch * n64 * kv_heads + head // GROUP) * 128
+        lds_kv = fx.SharedAllocator().allocate(SharedStorage).peek().kv.ptr
+
+        def global_ptr(tensor, dtype):
+            ty = fx.PointerType.get(dtype.ir_type, address_space=fx.AddressSpace.Global)
+            return fx.inttoptr(ty, buf_base_i64(tensor))
+
+        def global_view(ptr, offset, width):
+            return fx.make_view(
+                fx.add_offset(ptr, fx.Int64(offset)), fx.make_layout(width, 1)
+            )
+
+        def lut_read(tensor, offset):
+            slot = global_view(global_ptr(tensor, fx.Int32), offset, 1)
+            return fx.Int64(fx.Int32(slot.load()[0]))
+
+        def shared(offset, width):
+            return fx.make_view(lds_kv + fx.Int32(offset), fx.make_layout(width, 1))
+
+        q_ptr = global_ptr(Q, elem_dtype)
+        k_ptr = global_ptr(K, elem_dtype)
+        v_ptr = global_ptr(V, elem_dtype)
+        o_ptr = global_ptr(O, elem_dtype)
+
+        def _fmax(a, b):
+            return fx.Float32(a).maximumf(fx.Float32(b))
+
+        atom = fx.make_mma_atom(fx.rocdl.WMMA(16, 16, 16, elem_dtype, fx.Float32))
+
+        def wmma_acc(a, b, acc):
+            lhs = fx.make_rmem_tensor(8, elem_dtype)
+            rhs = fx.make_rmem_tensor(8, elem_dtype)
+            dst = fx.make_rmem_tensor(8, fx.Float32)
+            lhs.store(Vec(a))
+            rhs.store(Vec(b))
+            dst.store(Vec(acc))
+            fx.gemm(atom, dst, lhs, rhs, dst)
+            return Vec(dst.load())
+
+        def fetch(ptr, start):
+            # Redirect surplus lanes and partial KV rows to a valid row.
+            # Only valid lanes store to LDS. Masked scores have zero weight.
+            pieces = []
+            for i in range_constexpr(LOAD_BATCHES):
+                chunk = tid + fx.Uint64(i * BLOCK_SIZE)
+                row = chunk // THREADS_PER_ROW
+                if const_expr(GUARD):
+                    row = row % BLOCK_N
+                token = fx.Uint64(start) + row
+                if const_expr(TAIL_MASK):
+                    token = (token < n64).select(token, n64 - fx.Uint64(1))
+                col = (chunk % THREADS_PER_ROW) * VEC_WIDTH
+                idx = kv_base + token * (kv_heads * 128) + col
+                pieces.append(Vec(global_view(ptr, idx, VEC_WIDTH).load()))
+            return pieces
+
+        if const_expr(BUFFER_V):
+            # One descriptor per batch. The resource bound zero-fills V
+            # for a partial tile and the unused final prefetch.
+            batch_elems = n64 * (kv_heads * 128)
+            base_ptr = fx.add_offset(v_ptr, fx.Int64(batch * batch_elems))
+            resource = ptr_buf_tensor(
+                base_ptr,
+                elem=fx.BFloat16,
+                unit_elems=8,
+                n=1 << 28,
+                num_records_bytes=fx.Int64(batch_elems) * fx.Int64(2),
+            )
+
+        def fetch_v(start):
+            if const_expr(BUFFER_V):
+                pieces = []
+                for i in range_constexpr(LOAD_BATCHES):
+                    chunk = tid + fx.Uint64(i * BLOCK_SIZE)
+                    row = chunk // THREADS_PER_ROW
+                    if const_expr(GUARD):
+                        row = row % BLOCK_N
+                    token = fx.Uint64(start) + row
+                    col = (chunk % THREADS_PER_ROW) * (VEC_WIDTH // 8)
+                    idx = (token * kv_heads + head // GROUP) * 16 + col
+                    for j in range_constexpr(VEC_WIDTH // 8):
+                        pieces.append(
+                            buf_copy_load(
+                                resource,
+                                fx.Int32(idx + j),
+                                elem=fx.BFloat16,
+                                unit_elems=8,
+                            )
+                        )
+                return pieces
+            return fetch(v_ptr, start)
+
+        def stage(pieces, base, width, parts):
+            for i in range_constexpr(LOAD_BATCHES):
+                chunk = tid + fx.Uint64(i * BLOCK_SIZE)
+                offset = (
+                    chunk // THREADS_PER_ROW * STRIDE
+                    + chunk % THREADS_PER_ROW * VEC_WIDTH
+                )
+                for j in range_constexpr(parts):
+                    slot = offset + base + j * width
+                    if const_expr(GUARD):
+                        if chunk < fx.Uint64(NUM_CHUNKS):
+                            shared(slot, width).store(pieces[i * parts + j])
+                    else:
+                        shared(slot, width).store(pieces[i * parts + j])
+
+        V_WIDTH = 8 if const_expr(BUFFER_V) else VEC_WIDTH
+        V_PARTS = VEC_WIDTH // V_WIDTH
+        c_neg_inf = fx.Float32(float("-inf"))
+        c_zero_f = fx.Float32(0.0)
+        c_one_f = fx.Float32(1.0)
+        c_sm_scale_log2e = fx.Float32(SM_SCALE_LOG2E)
+        c_zero_v8f32 = Vec.filled(8, 0.0, fx.Float32)
+
+        def reduction_peer(value):
+            return fx.Float32(value).shuffle_xor(fx.Int32(16), fx.Int32(32))
+
+        q_b_packs = []
+        safe_q = q_in_bounds.select(q_offset, fx.Uint64(0))
+        for ks in range_constexpr(8):
+            q_b_packs.append(
+                Vec(global_view(q_ptr, safe_q + ks * 16 + klane * 8, 8).load())
+            )
+
+        cols = (fx.Int64(n) + BLOCK_N - 1) // BLOCK_N
+        if const_expr(SPARSE):
+            row_id = (batch * NUM_HEADS + head) * rows + tile
+            first = lut_read(Starts, row_id)
+            count = lut_read(Counts, row_id)
+            valid = (first >= fx.Int64(0)) & (count >= fx.Int64(0)) & (count <= cols)
+            valid = valid & (first + count <= fx.Int64(capacity))
+            steps = valid.select(count, fx.Int64(0))
+        else:
+            steps = cols
+
+        init_args = [c_neg_inf, c_zero_f] + [c_zero_v8f32 for _ in range(D_CHUNKS)]
+        if const_expr(not SPARSE):
+            init_args += fetch_v(fx.Int64(0))
+        for step, state in range(fx.Int64(0), steps, fx.Int64(1), init=init_args):
+            if const_expr(SPARSE):
+                col = lut_read(Indices, first + step)
+                valid_col = (col >= fx.Int64(0)) & (col < cols)
+                kv_block_start = valid_col.select(col, fx.Int64(0)) * BLOCK_N
+            else:
+                kv_block_start = step * BLOCK_N
+
+            m_running, l_running = state[0], state[1]
+            o_accs = [state[2 + i] for i in range_constexpr(D_CHUNKS)]
+            stage(fetch(k_ptr, kv_block_start), 0, VEC_WIDTH, 1)
+            gpu.barrier()
+            if const_expr(SPARSE):
+                v_pieces = fetch_v(kv_block_start)
+            else:
+                v_pieces = [
+                    state[2 + D_CHUNKS + i]
+                    for i in range_constexpr(LOAD_BATCHES * V_PARTS)
+                ]
+
+            # QK transposed, reduced over eight 16-element head fragments.
+            s_accs = [c_zero_v8f32 for _ in range(NUM_S_ACCS)]
+            for ks in range_constexpr(8):
+                k_col = fx.Int64(ks * 16) + klane * 8
+                for acc in range_constexpr(NUM_S_ACCS):
+                    k_row = lane16 + fx.Int64(acc * 16)
+                    key = Vec(shared(k_row * STRIDE + k_col, 8).load())
+                    s_accs[acc] = wmma_acc(key, q_b_packs[ks], s_accs[acc])
+
+            s_raw = flatten_scores(s_accs, num_s_accs=NUM_S_ACCS)
+            if const_expr(PRE_SCALE):
+                for r in range_constexpr(NUM_S_VALS):
+                    s_raw[r] = s_raw[r] * fx.Float32(scale)
+            if const_expr(MASK_LAST_ONLY):
+                if fx.Int64(kv_block_start) + fx.Int64(BLOCK_N) > fx.Int64(n):
+                    s_raw = mask_scores(
+                        s_raw,
+                        kv_block_start,
+                        klane,
+                        fx.Int32(q_row),
+                        n64,
+                        c_neg_inf,
+                        num_s_accs=NUM_S_ACCS,
+                        causal=False,
+                    )
+            elif const_expr(TAIL_MASK):
+                s_raw = mask_scores(
+                    s_raw,
+                    kv_block_start,
+                    klane,
+                    fx.Int32(q_row),
+                    n64,
+                    c_neg_inf,
+                    num_s_accs=NUM_S_ACCS,
+                    causal=False,
+                )
+
+            local_max = s_raw[0]
+            for r in range_constexpr(NUM_S_VALS - 1):
+                local_max = _fmax(local_max, s_raw[r + 1])
+            peer_max = reduction_peer(local_max)
+            row_max = _fmax(local_max, peer_max)
+            m_new_raw = _fmax(m_running, row_max)
+
+            diff_m_raw = m_running - m_new_raw
+            diff_m_scaled = diff_m_raw * c_sm_scale_log2e
+            corr = fx.exp2(diff_m_scaled, fastmath="fast")
+
+            scaled_max = c_sm_scale_log2e * m_new_raw
+            neg_scaled_max = c_zero_f - scaled_max
+
+            p_vals = []
+            local_sum = c_zero_f
+            for r in range_constexpr(NUM_S_VALS):
+                diff = fx.math.fma(s_raw[r], c_sm_scale_log2e, neg_scaled_max)
+                p = fx.exp2(diff, fastmath="fast")
+                p_vals.append(p)
+                local_sum = local_sum + p
+
+            peer_sum = reduction_peer(local_sum)
+            tile_sum = local_sum + peer_sum
+            l_corr = corr * l_running
+            l_new = l_corr + tile_sum
+
+            corr_vec = Vec.from_elements([corr], fx.Float32).broadcast_to(8)
+            for dc in range_constexpr(D_CHUNKS):
+                o_accs[dc] = o_accs[dc] * corr_vec
+
+            stage(v_pieces, V_BASE, V_WIDTH, V_PARTS)
+            gpu.barrier()
+            probs = []
+            for i in range_constexpr(NUM_S_ACCS):
+                values = [p_vals[i * 8 + j] for j in range(8)]
+                probs.append(Vec.from_elements(values, fx.Float32).to(elem_dtype))
+
+            # Issue the next LDS gather before consuming the current
+            # fragments. Each half wave contributes eight adjacent keys.
+            def read_v(step, dc):
+                packs = []
+                for part in range_constexpr(BLOCK_N // 32):
+                    row = fx.Int64(part * 32 + step * 16) + klane * 8
+                    offset = fx.Int64(V_BASE + dc * 16) + lane16 + row * STRIDE
+                    elems = []
+                    for j in range_constexpr(8):
+                        elems.append(
+                            fx.ptr_load(lds_kv + fx.Int32(offset + j * STRIDE))
+                        )
+                    packs.append(Vec.from_elements(elems, elem_dtype))
+                return packs
+
+            current = read_v(0, 0)
+            for frag in range_constexpr(2 * D_CHUNKS):
+                dc = frag % D_CHUNKS
+                if const_expr(frag + 1 < 2 * D_CHUNKS):
+                    upcoming = read_v((frag + 1) // D_CHUNKS, (frag + 1) % D_CHUNKS)
+                for part in range_constexpr(BLOCK_N // 32):
+                    index = part * 2 + frag // D_CHUNKS
+                    o_accs[dc] = wmma_acc(current[part], probs[index], o_accs[dc])
+                if const_expr(frag + 1 < 2 * D_CHUNKS):
+                    current = upcoming
+
+            updates = [m_new_raw, l_new] + o_accs
+            if const_expr(not SPARSE):
+                # The buffer bound handles the last prefetch. For flat
+                # loads redirect it to the start of the sequence.
+                following = fx.Int64(kv_block_start) + fx.Int64(BLOCK_N)
+                if const_expr(not BUFFER_V):
+                    following = (following < fx.Int64(n)).select(following, fx.Int64(0))
+                updates += fetch_v(following)
+            result = yield updates
+
+        denom = result[1]
+        if const_expr(SPARSE):
+            denom = (steps == fx.Int64(0)).select(c_one_f, denom)
+        inv = Vec.from_elements([c_one_f / denom], fx.Float32).broadcast_to(8)
+        if q_in_bounds:
+            for dc in range_constexpr(D_CHUNKS):
+                out = Vec(result[2 + dc] * inv).to(elem_dtype)
+                global_view(o_ptr, q_offset + dc * 16 + klane * 8, 8).store(out)
+
+        if const_expr(RETURN_LSE):
+            log_sum = fx.Float32(fx.rocdl.log(T.f32, fx.Float32(denom).ir_value()))
+            lse = (result[0] * c_sm_scale_log2e + log_sum) * fx.Float32(LN2)
+            if const_expr(SPARSE):
+                lse = (steps == fx.Int64(0)).select(c_neg_inf, lse)
+            if q_in_bounds & (klane == fx.Uint64(0)):
+                offset = (batch * NUM_HEADS + head) * m64 + q_row
+                global_view(global_ptr(LSE, fx.Float32), offset, 1).store(
+                    Vec.from_elements([lse], fx.Float32)
+                )
+
+    @flyc.jit
+    def launch(
+        Q: fx.Pointer,
+        K: fx.Pointer,
+        V: fx.Pointer,
+        O: fx.Pointer,
+        LSE: fx.Pointer,
+        Indices: fx.Pointer,
+        Starts: fx.Pointer,
+        Counts: fx.Pointer,
+        capacity: fx.Int32,
+        batch_size: fx.Int32,
+        m: fx.Int32,
+        n: fx.Int32,
+        stream: fx.Stream,
+    ):
+        tiles = (fx.Uint64(m) + BLOCK_M - 1) // BLOCK_M
+        grid = fx.Uint64(batch_size) * NUM_HEADS * tiles
+        attrs = {
+            "rocdl.waves_per_eu": waves,
+            "rocdl.flat_work_group_size": f"{BLOCK_SIZE},{BLOCK_SIZE}",
+            "passthrough": [
+                ["denormal-fp-math-f32", "preserve-sign,preserve-sign"],
+                ["no-nans-fp-math", "true"],
+                ["unsafe-fp-math", "true"],
+            ],
+        }
+        op = mha_v4_kernel(
+            Q,
+            K,
+            V,
+            O,
+            LSE,
+            Indices,
+            Starts,
+            Counts,
+            capacity,
+            m,
+            n,
+            value_attrs=attrs,
+        )
+        op.launch(grid=(grid, 1, 1), block=(BLOCK_SIZE, 1, 1), stream=stream)
+
+    launch.compile_hints = {
+        "fast_fp_math": True,
+        "unsafe_fp_math": True,
+        "llvm_options": {"enable-post-misched": False, "lsr-drop-solution": True},
+    }
+    return launch

@@ -33,6 +33,41 @@ as an MFMA. Please cite the paper when building on these kernels or their softma
   and MXFP8 operands at head dimension 256 on GFX950, with `seqlens_k` and `return_lse`.
 - No backward, dropout, RNG state, or separate Q and K document lengths yet.
 
+### GFX1201 dense and block-sparse BF16 forward
+
+Pass contiguous BF16 Q, K and V in BSHD order, with head dimension 128.
+The FlyDSL kernel supports noncausal attention, GQA, different query and
+key lengths, a BF16 output buffer and optional FP32 LSE. It uses full
+lengths and one KV split. It does not quantize the inputs.
+
+```python
+import torch
+from aiter.ops.mha_v4 import AttentionFormat as F, mha_v4
+
+out = mha_v4(q, k, v, F.BF16, F.BF16, F.BF16)
+```
+
+For `mha_v4_packed`, use the same formats and three `AttentionScaleMode.NONE`
+values. Causal, Sol-Attn, THD and quantized recipes are unsupported on GFX1201.
+
+For block-sparse attention, pass a boolean `block_mask` on the same device.
+A true entry selects one KV block for the corresponding query block. The
+default tile is 256×64. Pass `block_tile=(64, 64)` for finer control. Both
+allow a partial final block. An empty row returns zero output and negative
+infinity for LSE.
+
+```python
+# Example with 512 query tokens and 256 key tokens, shared across heads.
+mask = torch.tensor([[[True, False, True, False], [False, True, False, True]]],
+                    device=q.device).expand(q.shape[0], -1, -1)
+out = mha_v4(q, k, v, F.BF16, F.BF16, F.BF16, block_mask=mask)
+```
+
+Use the packed LUT API below to reuse a mask. Omit the mask for dense
+attention to avoid building and traversing a full LUT.
+
+### CDNA recipes
+
 Supported GFX950 recipes. Every recipe is available in both dense and sorted-sparse mode with the
 same V packing and scale modes, and every Sol-Attn row uses that packing too.
 

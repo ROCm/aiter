@@ -664,6 +664,18 @@ def _mha_v4_block_rows_from_manifest() -> dict[int, frozenset[tuple[int, ...]]]:
     mha_v4_kv_tile_for_q_tile.
     """
     gfx = get_gfx()
+    if gfx == "gfx1201":
+        # The RDNA BF16 kernels have no assembly manifest. Both mask
+        # geometries use 64-key blocks and support a partial last block.
+        operands = mha_v4_operands(
+            *([AttentionFormat.BF16] * 3), *([AttentionScaleMode.NONE] * 3)
+        )
+        return {
+            MHA_V4_SPARSE_MODE: frozenset(
+                operands + (q_tile, 64, 1) for q_tile in (64, 256)
+            ),
+            MHA_V4_SOL_MODE: frozenset(),
+        }
     manifest = _mha_v4_manifest_path(gfx)
     by_mode: dict[int, set[tuple[int, ...]]] = {
         mode: set() for mode in MHA_V4_BLOCK_SPARSE_MODES
@@ -1051,6 +1063,8 @@ def _block_mask_to_lut(
             "block_mask must be 3-D [batch, Qtiles, KVtiles] or "
             "4-D [batch, heads, Qtiles, KVtiles]"
         )
+    if _is_gfx1201(query) and batch * query_heads * q_tiles * kv_tiles >= 2**31:
+        raise ValueError("MHA v4 block mask exceeds int32 LUT capacity")
     lut = block_attn_mask_to_ragged_lut(
         block_mask,
         num_heads=query_heads,
@@ -1138,6 +1152,15 @@ def _mha_v4_fwd_launch(
     causal_block: int = 0,
     kv_splits: int = 1,
 ) -> None:
+    if _is_gfx1201(q):
+        from aiter.ops.flydsl.mha_v4 import _launch_mha_v4_bf16
+
+        _check_gfx1201_bf16(
+            q_format, k_format, v_format, causal_block, False, seqlens_k, kv_splits
+        )
+        _check_gfx1201_pack(v_pack, q_scale_mode, k_scale_mode, v_scale_mode)
+        _launch_mha_v4_bf16(q, k, v, out, lse, softmax_scale)
+        return
     _fmha_v4_fwd(
         q,
         k,
@@ -1273,6 +1296,25 @@ def _mha_v4_fwd_sparse_launch(
     q_tile: int = 0,
     kv_tile: int = 0,
 ) -> None:
+    if _is_gfx1201(q):
+        from aiter.ops.flydsl.mha_v4 import _launch_mha_v4_bf16
+
+        _validate_gfx1201_lut(
+            q, k, kv_block_indices, lut_start, lut_count, q_tile, kv_tile
+        )
+        _check_gfx1201_bf16(q_format, k_format, v_format, False, False, None, 1)
+        _check_gfx1201_pack(v_pack, q_scale_mode, k_scale_mode, v_scale_mode)
+        _launch_mha_v4_bf16(
+            q,
+            k,
+            v,
+            out,
+            lse,
+            softmax_scale,
+            lut=(kv_block_indices, lut_start, lut_count),
+            q_tile=q_tile,
+        )
+        return
     _fmha_v4_fwd_sparse(
         q,
         k,
@@ -1650,6 +1692,72 @@ def _sol_attn_triple(
     return mean_k, mean_v, block_bitmap
 
 
+def _check_gfx1201_pack(v_pack, q_scale_mode, k_scale_mode, v_scale_mode):
+    if (
+        v_pack != AttentionPack.DEFAULT
+        or (q_scale_mode, k_scale_mode, v_scale_mode) != (AttentionScaleMode.NONE,) * 3
+    ):
+        raise NotImplementedError("gfx1201 MHA v4 expects unpacked BF16 without scales")
+
+
+def _validate_gfx1201_lut(q, k, indices, starts, counts, q_tile, kv_tile):
+    if q_tile not in (64, 256) or kv_tile != 64:
+        raise ValueError("Expected 64x64 or 256x64 sparse tiles on gfx1201")
+    rows = q.shape[0] * q.shape[2] * ((q.shape[1] + q_tile - 1) // q_tile)
+    cols = (k.shape[1] + kv_tile - 1) // kv_tile
+    for tensor in (indices, starts, counts):
+        if (
+            tensor.device != q.device
+            or tensor.dtype != torch.int32
+            or tensor.ndim != 1
+            or not tensor.is_contiguous()
+        ):
+            raise ValueError(
+                "Expected contiguous 1D int32 LUT tensors on the query device"
+            )
+    if starts.numel() != rows or counts.numel() != rows or indices.numel() >= 2**31:
+        raise ValueError("Invalid MHA v4 LUT size")
+    # Optional synchronous diagnostics for hand-built packed tables. The GPU
+    # launch also bounds all indirect reads with diagnostics disabled.
+    if os.getenv("AITER_MHA_V4_VALIDATE_LUT") == "1":
+        start = starts.long()
+        if (
+            (start < 0)
+            | (counts < 0)
+            | (counts > cols)
+            | (start + counts > indices.numel())
+        ).any():
+            raise ValueError("Invalid MHA v4 LUT row bounds")
+        pos = torch.arange(cols, device=q.device)
+        live = pos < counts[:, None]
+        if indices.numel():
+            idx = indices[(start[:, None] + pos).masked_fill(~live, 0)]
+            if (live & ((idx < 0) | (idx >= cols))).any():
+                raise ValueError("Invalid MHA v4 LUT column")
+            if (live[:, 1:] & (idx[:, 1:] <= idx[:, :-1])).any():
+                raise ValueError("MHA v4 LUT columns must be strictly increasing")
+
+
+def _is_gfx1201(q: Tensor) -> bool:
+    # Respect the MHA v4 architecture gate and verify the live device before launch.
+    return q.is_cuda and get_gfx() == "gfx1201" and arch_info.get_arch() == "gfx1201"
+
+
+def _check_gfx1201_bf16(
+    q_format, k_format, v_format, causal, pooled, seqlens_k, kv_splits
+):
+    if (
+        (q_format, k_format, v_format) != (AttentionFormat.BF16,) * 3
+        or causal
+        or pooled
+        or seqlens_k is not None
+        or kv_splits != 1
+    ):
+        raise NotImplementedError(
+            "gfx1201 MHA v4 supports dense noncausal BF16 or block-sparse BF16 with full lengths and kv_splits=1"
+        )
+
+
 def _lse_unsupported(
     q_format: AttentionFormat, v_format: AttentionFormat
 ) -> Optional[str]:  # noqa: UP045
@@ -1992,12 +2100,22 @@ def mha_v4_packed(
             "a pooled scale only describes a pooled operand: pass mean_k / mean_v / block_bitmap "
             "alongside it"
         )
-    if return_lse:
+    if return_lse and not _is_gfx1201(q):
         _check_lse_capable(q_format, v_format)
     _validate_pack_contract(v_format, v_pack)
     scale_modes = (q_scale_mode, k_scale_mode, v_scale_mode)
     _validate_scale_recipe(q_format, k_format, v_format, scale_modes)
 
+    if _is_gfx1201(q):
+        _check_gfx1201_bf16(
+            q_format,
+            k_format,
+            v_format,
+            causal,
+            pooled is not None,
+            seqlens_k,
+            kv_splits,
+        )
     if q.dim() != 4 or k.dim() != 4 or v.dim() != 4:
         raise ValueError("MHA v4 expects BSHD Q, K, and V tensors")
     batch, query_length, query_heads, _ = q.shape
@@ -3246,6 +3364,8 @@ def mha_v4(
     THD, and a slice keeps at least one KV tile of the longest walk.
     """
     if cu_seqlens is not None:
+        if _is_gfx1201(q):
+            raise NotImplementedError("gfx1201 MHA v4 requires dense BSHD inputs")
         if block_mask is not None or seqlens_k is not None:
             raise NotImplementedError(
                 "mha_v4 with cu_seqlens attends over whole documents; it does not combine "
@@ -3284,7 +3404,7 @@ def mha_v4(
         raise ValueError("causal_block sizes the causal mask; pass causal=True")
     if max_seqlen is not None:
         raise ValueError("max_seqlen is cu_seqlens' longest document; pass both")
-    if return_lse:
+    if return_lse and not _is_gfx1201(q):
         _check_lse_capable(q_format, v_format)
     # Checked before quantization so the MX paths fail here, not inside their own launcher.
     if seqlens_k is not None:
@@ -3305,6 +3425,16 @@ def mha_v4(
         v_scale_mode,
         sparse=sparse,
     )
+    if _is_gfx1201(q):
+        _check_gfx1201_bf16(
+            q_format,
+            k_format,
+            v_format,
+            causal,
+            False,
+            seqlens_k,
+            kv_splits,
+        )
     _check_head_dim(
         q.shape[-1],
         q_format,
