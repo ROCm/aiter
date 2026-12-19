@@ -35,10 +35,13 @@ from .kernels.mamba2_ssd_kernels import (
     MAX_THREADS,
     TILE,
     WAVE,
+    build_bwd_intra,
+    build_bwd_state,
     build_chunk_cumsum,
     build_chunk_cumsum_staged,
     build_compute_out,
     build_fwd_pass_state,
+    bwd_intra_lds_bytes,
     chunk_cumsum_staged_lds_bytes,
     chunk_cumsum_staged_supported,
     compute_out_lds_bytes,
@@ -165,10 +168,34 @@ def _cumsum(device, H, L, staged=False):
 
 
 @functools.cache
-def _state(device, H, G, P, N, L, rm, rn, ks, backward=False, state_f32=False, wn=1):
+def _state(
+    device,
+    H,
+    G,
+    P,
+    N,
+    L,
+    rm,
+    rn,
+    ks,
+    backward=False,
+    state_f32=False,
+    wn=1,
+    split=False,
+):
     return build_fwd_pass_state(
-        get_gfx_runtime(), H, G, P, N, L, rm, rn, ks, backward, state_f32, wn
+        get_gfx_runtime(), H, G, P, N, L, rm, rn, ks, backward, state_f32, wn, split
     )
+
+
+@functools.cache
+def _bwd_state(device, H, G, P, N, L):
+    return build_bwd_state(get_gfx_runtime(), H, G, P, N, L)
+
+
+@functools.cache
+def _bwd_intra(device, H, G, P, N, L):
+    return build_bwd_intra(get_gfx_runtime(), H, G, P, N, L)
 
 
 @functools.cache
@@ -355,6 +382,7 @@ def _pass_state(
     config,
     backward=False,
     state_dtype=torch.bfloat16,
+    split=False,
 ):
     """Walk each sequence's chunks; return the state entering every chunk and each
     sequence's final state. With ``backward`` (x, b, init_state = dout, c,
@@ -365,6 +393,11 @@ def _pass_state(
     hiddens = x.new_empty(
         num_heads, num_chunks, head_size, state_size, dtype=state_dtype
     )
+    # split: bf16 high / low pairs laid out as in build_fwd_pass_state; only the
+    # backward walk also fills ``hiddens``.
+    hiddens_t = hiddens
+    if split and backward:
+        hiddens_t = torch.empty_like(hiddens)
     final_state = torch.empty_like(init_state)
     num_seqs = init_state.shape[0]
 
@@ -383,6 +416,7 @@ def _pass_state(
                 backward,
                 state_dtype == torch.float32,
                 cfg.get("wn", 1),
+                split,
             ),
             x,
             b,
@@ -390,6 +424,7 @@ def _pass_state(
             dt_ht,
             init_state,
             hiddens,
+            hiddens_t,
             final_state,
             layout.seq_chunks,
             num_tokens,
@@ -401,7 +436,7 @@ def _pass_state(
     key = _tuning_key(x, b, num_seqs, chunk_size, backward, state_dtype)
     default = _default_state(configs, backward, state_size)
     launch(_tuned_config("pass_state", key, configs, launch, config, default))
-    return hiddens, final_state
+    return (hiddens, hiddens_t, final_state) if split else (hiddens, final_state)
 
 
 def _compute_out(x, b, c, d, dt_ht, decay_ht, hiddens, chunk_size, stream, config):
@@ -548,6 +583,78 @@ def _chunk_grads(x, a, b, c, d, dt_ht, decay_ht, hiddens, dout, dhiddens, L):
     return flat(dx), da, _unchunked(db), _unchunked(dc), dD.reshape(H), flat(ddt)
 
 
+def _fused_grads(x, a, b, c, d, dt_ht, decay_ht, hid_t, dout, dhid, dhid_t, L, stream):
+    """``_chunk_grads`` with everything per head in two FlyDSL kernels; only the
+    group-level [L, L] products and the per-token decay gradient stay in torch."""
+    T, H, P = x.shape
+    G, N = b.shape[1:]
+    nc, dev = T // L, x.device.index
+    Bc, Cc = _chunked(b, L), _chunked(c, L)  # [G, nc, L, N]
+    cb_t = _bmm_f32(Bc, Cc.transpose(-1, -2)).contiguous()  # [s, t]
+
+    def f32(*shape):
+        return dt_ht.new_empty(shape)
+
+    db, dc, vc, hdot = (
+        f32(T, G, N),
+        f32(T, G, N),
+        f32(N // TILE, H, T),
+        f32(N // TILE, L // TILE, H, nc),
+    )
+    _run_compiled(
+        _bwd_state(dev, H, G, P, N, L),
+        x,
+        dout,
+        c,
+        decay_ht,
+        dt_ht,
+        hid_t,
+        dhid_t,
+        db,
+        dc,
+        vc,
+        hdot,
+        T,
+        nc,
+        stream,
+    )
+    dx, dcb_t = torch.empty_like(x), torch.empty_like(cb_t)
+    r, q, m_row, diag = (f32(H, T) for _ in range(4))
+    _run_compiled(
+        _bwd_intra(dev, H, G, P, N, L),
+        x,
+        dout,
+        b,
+        d,
+        cb_t,
+        decay_ht,
+        dt_ht,
+        dhid,
+        dx,
+        dcb_t,
+        r,
+        q,
+        m_row,
+        diag,
+        T,
+        nc,
+        stream,
+    )
+    db = db + _unchunked(dcb_t @ Cc.float())
+    dc = dc + _unchunked(dcb_t.transpose(-1, -2) @ Bc.float())
+
+    r, q, m_row, vc = (t.view(H, nc, L) for t in (r, q, m_row, vc.sum(0)))
+    DT = dt_ht.view(H, nc, L)
+    shift = m_row - DT * (r + q)
+    shift[..., -1] += (DT * q).sum(-1)
+    dd = vc + shift - shift.mean(-1, keepdim=True)
+    dd[..., -1] += hdot.sum((0, 1))
+    dd = dd.flip(-1).cumsum(-1).flip(-1)  # suffix scan
+    ddt = r + q + dd * a.view(H, 1, 1)
+    da = (DT * dd).sum((1, 2))
+    return dx, da, db, dc, diag.sum(1), _unchunked(ddt)
+
+
 def _forward(x, dt, a, b, c, d, init_state, layout, chunk_size, config):
     with torch.cuda.device(x.device):
         stream = fx.Stream(torch.cuda.current_stream(x.device))
@@ -578,9 +685,23 @@ def _bwd_chunk(num_tokens, num_heads, head_size, state_size, chunk_size):
     return chunk_size
 
 
+def _fused_fits(num_tokens, num_heads, head_size, num_groups, state_size, chunk_size):
+    """Whether the fused kernels' LDS and fp32 buffers (dB / dC, the partial sums
+    per 16 state columns, C B^T) fit; ``_check_buffers`` covers the others."""
+    lds = get_lds_capacity_bytes(get_gfx_runtime())
+    per_token = max(
+        num_groups * state_size, num_heads * state_size // TILE, num_groups * chunk_size
+    )
+    return (
+        bwd_intra_lds_bytes(head_size, chunk_size) <= lds
+        and num_tokens * per_token * 4 < _MAX_BUFFER_BYTES
+    )
+
+
 def _backward(x, dt, a, b, c, d, init_state, dout, dfinal, layout, chunk_size, config):
     """Chunk states (fp32) and state gradients come from the pass_state kernel run
-    both ways; the per-chunk gradients are computed from them in torch."""
+    both ways, the per-chunk gradients from two fused kernels (or torch, for
+    shapes those do not fit)."""
     sub = _bwd_chunk(*x.shape, b.shape[2], chunk_size)
     if sub != chunk_size:  # sequences start on forward chunks
         layout = replace(layout, seq_chunks=layout.seq_chunks * (chunk_size // sub))
@@ -588,35 +709,22 @@ def _backward(x, dt, a, b, c, d, init_state, dout, dfinal, layout, chunk_size, c
     with torch.cuda.device(x.device):
         stream = fx.Stream(torch.cuda.current_stream(x.device))
         decay_ht, dt_ht = _chunk_cumsum(a, dt, chunk_size, stream, config)
-        fp32 = {"state_dtype": torch.float32}
-        hiddens, _ = _pass_state(
-            x,
-            b,
-            dt_ht,
-            decay_ht,
-            init_state,
-            layout,
-            chunk_size,
-            stream,
-            config,
-            **fp32,
+        fused = _fused_fits(*x.shape, *b.shape[1:], chunk_size)
+        walk = (layout, chunk_size, stream, config)
+        mode = {"state_dtype": torch.float32, "split": fused}
+        *hid, _ = _pass_state(x, b, dt_ht, decay_ht, init_state, *walk, **mode)
+        *dhid, dinit = _pass_state(
+            dout, c, dt_ht, decay_ht, dfinal, *walk, backward=True, **mode
         )
-        dhiddens, dinit = _pass_state(
-            dout,
-            c,
-            dt_ht,
-            decay_ht,
-            dfinal,
-            layout,
-            chunk_size,
-            stream,
-            config,
-            backward=True,
-            **fp32,
-        )
-        dx, da, db, dc, dd, ddt = _chunk_grads(
-            x, a, b, c, d, dt_ht, decay_ht, hiddens, dout, dhiddens, chunk_size
-        )
+        if fused:
+            grads = _fused_grads(
+                x, a, b, c, d, dt_ht, decay_ht, hid[1], dout, *dhid, chunk_size, stream
+            )
+        else:
+            grads = _chunk_grads(
+                x, a, b, c, d, dt_ht, decay_ht, *hid, dout, *dhid, chunk_size
+            )
+        dx, da, db, dc, dd, ddt = grads
     return dx.to(x.dtype), ddt, da, db.to(b.dtype), dc.to(c.dtype), dd, dinit
 
 

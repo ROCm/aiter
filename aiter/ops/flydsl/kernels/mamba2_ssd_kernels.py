@@ -6,6 +6,8 @@
 * ``fwd_pass_state`` -- serial walk over chunks carrying the state in WMMA
   accumulators; stores each chunk's entry state and the final state. The
   backward reuses it for the reverse state-gradient walk.
+* ``bwd_state`` / ``bwd_intra`` -- the per-chunk gradients, one workgroup per
+  (chunk, group): the terms of the chunk states and the intra-chunk ones.
 * ``compute_out``    -- fuses the carried-state term ``exp2(d_t) * C h^T``, the
   masked intra-chunk term ``(C B^T * L) (dt x)`` and ``D x`` without
   materialising the ``[chunk, chunk]`` matrix.
@@ -36,7 +38,11 @@ from flydsl.expr.typing import Int32
 from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.kernels.kernels_common import LOG2E, pin_i32
-from aiter.ops.flydsl.kernels.tensor_shim import buf_copy_load, ptr_buf_tensor
+from aiter.ops.flydsl.kernels.tensor_shim import (
+    buf_copy_load,
+    buf_copy_store,
+    ptr_buf_tensor,
+)
 
 WAVE = 32
 TILE = 16  # WMMA M = N = K
@@ -105,6 +111,90 @@ def _wmma(a_v, b_v, acc):
 
 def _bf16_vec(vals):
     return Vec.from_elements([fx.Float32(v).to(fx.BFloat16) for v in vals], fx.BFloat16)
+
+
+def _split_bf16(v):
+    """fp32 -> bits of a bf16 high / low pair (in the upper halves of two words)
+    whose sum keeps ~16 mantissa bits. Integer rounding: gfx11 has no bf16 convert."""
+    top, half = fx.Uint32(0xFFFF0000), fx.Uint32(0x8000)
+    hi = (fx.Float32(v).bitcast(fx.Uint32) + half) & top
+    lo = (fx.Float32(v) - hi.bitcast(fx.Float32)).bitcast(fx.Uint32) + half
+    return hi, lo & top
+
+
+def _split_bf16_vec(vals):
+    """fp32 values -> (high, low) bf16 vectors, see ``_split_bf16``."""
+    pairs = [_split_bf16(v) for v in vals]
+
+    def pack(words):
+        return Vec.from_elements(
+            [(words[k] >> 16) | words[k + 1] for k in range(0, len(words), 2)],
+            fx.Uint32,
+        ).bitcast(fx.BFloat16)
+
+    return pack([hi for hi, _ in pairs]), pack([lo for _, lo in pairs])
+
+
+def _k_run(W, own, hi):
+    """Accumulator slot values -> this lane's operand K run over the same index."""
+    if const_expr(W.split_k):
+        return own
+    other = [fx.Float32(v).shuffle_xor(16, WAVE) for v in own]
+    is_lo = hi == 0
+    vals = []
+    for si in range_constexpr(8):
+        vals.append(is_lo.select(own[si], other[si]))
+        vals.append(is_lo.select(other[si], own[si]))
+    return vals
+
+
+def _row_run(W, own, hi):
+    """Accumulator slot values -> the 8 contiguous rows from ``8 * hi``."""
+    if const_expr(W.split_k):
+        return own
+    is_lo = hi == 0
+    keep = [is_lo.select(own[k], own[k + 4]) for k in range(4)]
+    got = [is_lo.select(own[k + 4], own[k]).shuffle_xor(16, WAVE) for k in range(4)]
+    vals = []
+    for k in range_constexpr(4):
+        vals.append(is_lo.select(keep[k], got[k]))
+        vals.append(is_lo.select(got[k], keep[k]))
+    return vals
+
+
+def _slot_vals(W, run, hi):
+    """Operand K run -> its elements at the accumulator slot rows, as fp32."""
+    if const_expr(W.split_k):
+        return [fx.Float32(run[si]) for si in range_constexpr(8)]
+    is_lo = hi == 0
+    return [
+        is_lo.select(fx.Float32(run[2 * si]), fx.Float32(run[2 * si + 1]))
+        for si in range_constexpr(8)
+    ]
+
+
+def _col_sum(vals):
+    """Sum of an accumulator column: its slots, then both half-waves."""
+    tot = vals[0]
+    for v in vals[1:]:
+        tot = tot + v
+    return tot + tot.shuffle_xor(16, WAVE)
+
+
+def _row_sums(own, l16):
+    """Sum accumulator rows over lanes 0-15 by recursive halving: lanes ``2 * si``
+    and ``2 * si + 1`` end up with the sum of slot ``si``."""
+    vals, bit = own, 8
+    while len(vals) > 1:
+        n = len(vals) // 2
+        up = (l16 & bit) != 0
+        vals = [
+            up.select(vals[k + n], vals[k])
+            + up.select(vals[k], vals[k + n]).shuffle_xor(bit, WAVE)
+            for k in range(n)
+        ]
+        bit //= 2
+    return vals[0] + vals[0].shuffle_xor(1, WAVE)
 
 
 def _carried(state):
@@ -311,6 +401,7 @@ def build_fwd_pass_state(
     backward=False,
     state_f32=False,
     wn=1,
+    split=False,
 ):
     """Carry the state across chunks; one wave owns a (16*rm) x (16*rn) state tile
     of one (sequence, head), walking that sequence's chunks (``seq_chunks``).
@@ -324,6 +415,11 @@ def build_fwd_pass_state(
     states are stored in fp32 if ``state_f32``, else bf16; in fp32 mode the
     weighted operand ``B * w`` is fed as a bf16 high / low pair (two WMMAs), so
     the states keep fp32 accuracy instead of that of one bf16 rounding.
+
+    ``split`` (with ``state_f32``) stores each chunk state as bf16 high / low
+    pairs, ready to be WMMA operands of the backward kernels: ``hiddens_t`` is
+    ``[N][P / 16][high 16, low 16]``, for products over P; the backward walk also
+    writes ``hiddens`` as ``[P][N]`` words (high half on top), for products over N.
 
     The chunk loop is walked in slabs of ``16 * ks`` tokens (the GEMM K loop of
     ``x^T @ (B * w)``). Each slab's x and B tiles are staged into LDS transposed
@@ -345,6 +441,8 @@ def build_fwd_pass_state(
     BP, BN = TILE * rm, TILE * rn
     BNB = BN * wn  # state columns of the block
     STATE_ELEM = fx.Float32 if state_f32 else fx.BFloat16
+    if split:
+        STATE_ELEM = fx.Uint32
     assert P % BP == 0 and N % BNB == 0 and L % SL == 0
     assert fwd_pass_state_supported(rm, rn, ks, wn)
 
@@ -369,6 +467,7 @@ def build_fwd_pass_state(
         dt_bht: fx.Tensor,
         init_state: fx.Tensor,
         hiddens: fx.Tensor,
+        hiddens_t: fx.Tensor,
         final_state: fx.Tensor,
         seq_chunks: fx.Tensor,
         num_tokens: Int32,
@@ -379,6 +478,7 @@ def build_fwd_pass_state(
         dt_r = ptr_buf_tensor(dt_bht, fx.Float32)
         init_r = ptr_buf_tensor(init_state, fx.Float32)
         hid_w = ptr_buf_tensor(hiddens, STATE_ELEM)
+        hid_t_w = _row_view(hiddens_t)
         fin_w = ptr_buf_tensor(final_state, fx.Float32)
         seq_r = ptr_buf_tensor(seq_chunks, fx.Int32)
         lds = _lds_base(SharedStorage)
@@ -501,6 +601,16 @@ def build_fwd_pass_state(
                     )
                 )
 
+        def store_split(i, j, acc, hid_base, base):
+            vals = [fx.Float32(acc[si]) for si in range_constexpr(8)]
+            if const_expr(backward):
+                for si in range_constexpr(8):
+                    v_hi, v_lo = _split_bf16(vals[si])
+                    hid_w[base + const_off(i, j, si)] = v_hi | (v_lo >> 16)
+            off = (hid_base + (n0 + TILE * j + l16) * P + p0 + TILE * i) * 2 + 8 * hi
+            for k, v in enumerate(_split_bf16_vec(_row_run(W, vals, hi))):
+                buf_copy_store(hid_t_w, off + TILE * k, v, fx.BFloat16, unit_elems=8)
+
         num_slabs = seq_chunk_count * SPC
         store_slab(*load_slab(fx.Int32(0)))
         gpu.barrier()
@@ -515,6 +625,9 @@ def build_fwd_pass_state(
                 for i in range_constexpr(rm):
                     for j in range_constexpr(rn):
                         acc = s_accs[i * rn + j]
+                        if const_expr(split):
+                            store_split(i, j, acc, hid_base, base)
+                            continue
                         for si in range_constexpr(8):
                             hid_w[base + const_off(i, j, si)] = fx.Float32(acc[si]).to(
                                 STATE_ELEM
@@ -581,6 +694,7 @@ def build_fwd_pass_state(
         dt_bht: fx.Tensor,
         init_state: fx.Tensor,
         hiddens: fx.Tensor,
+        hiddens_t: fx.Tensor,
         final_state: fx.Tensor,
         seq_chunks: fx.Tensor,
         num_tokens: Int32,
@@ -594,6 +708,7 @@ def build_fwd_pass_state(
             dt_bht,
             init_state,
             hiddens,
+            hiddens_t,
             final_state,
             seq_chunks,
             num_tokens,
@@ -834,6 +949,425 @@ def build_compute_out(
             x, b, c, d, decay, dt_bht, hiddens, out, num_tokens, batch, num_programs
         ).launch(
             grid=(fx.Int64(num_programs), 1, 1),
+            block=(THREADS, 1, 1),
+            stream=stream,
+        )
+
+    return launch
+
+
+def build_bwd_state(arch, num_heads, num_groups, head_size, state_size, chunk_size):
+    """Backward terms of the chunk states, for one (chunk, group, 16 state columns);
+    a wave owns 16 tokens and walks the group's heads.
+
+    With h / dh the state and state gradient entering a chunk, per head:
+    u = x dh, v = dout h (products over P). Summed over the group's heads in the
+    accumulators: ``db = sum u * w_b``, ``dc = sum v * exp2(d)``, where
+    ``w_b[s] = dt[s] * exp2(d_last - d[s])``. Per head: ``vc[t] = exp2(d_t) *
+    (v . C)_t`` and ``hdot = exp2(d_last) * <h, dh>``, as partial sums over the
+    state columns (and waves, for ``hdot``) of this block.
+    """
+    H, G, P, N, L = num_heads, num_groups, head_size, state_size, chunk_size
+    HPG = H // G
+    W = wmma_layout(arch)
+    OK = W.op_k
+    NW, NP = L // TILE, P // TILE
+    THREADS = NW * WAVE
+    assert P % TILE == 0 and N % TILE == 0 and L % TILE == 0 and THREADS <= MAX_THREADS
+
+    @flyc.kernel
+    def bwd_state_kernel(
+        x: fx.Tensor,
+        dout: fx.Tensor,
+        c: fx.Tensor,
+        decay: fx.Tensor,
+        dt_ht: fx.Tensor,
+        hid_t: fx.Tensor,
+        dhid_t: fx.Tensor,
+        db: fx.Tensor,  # fp32 [T, G, N]
+        dc: fx.Tensor,  # fp32 [T, G, N]
+        vc: fx.Tensor,  # fp32 [N / 16, H, T]
+        hdot: fx.Tensor,  # fp32 [N / 16, NW, H, chunks]
+        num_tokens: Int32,
+    ):
+        x_rows, do_rows, c_rows = _row_view(x), _row_view(dout), _row_view(c)
+        hid_rows, dhid_rows = _row_view(hid_t), _row_view(dhid_t)
+        dec_r = ptr_buf_tensor(decay, fx.Float32)
+        dt_r = ptr_buf_tensor(dt_ht, fx.Float32)
+        db_w = ptr_buf_tensor(db, fx.Float32)
+        dc_w = ptr_buf_tensor(dc, fx.Float32)
+        vc_w = ptr_buf_tensor(vc, fx.Float32)
+        hdot_w = ptr_buf_tensor(hdot, fx.Float32)
+
+        tid = fx.thread_idx.x
+        wave, lane = tid // WAVE, tid % WAVE
+        l16, hi = lane % 16, lane // 16
+        k0 = W.k0(hi)
+        # Column blocks vary fastest: those of a chunk read the same x / dout rows.
+        nblk, g, chunk = fx.block_idx.x, fx.block_idx.y, fx.block_idx.z
+        num_chunks = num_tokens // L
+        t_chunk = chunk * L
+        t = TILE * wave + l16  # this lane's token
+        bc_off = ((t_chunk + t) * G + g) * N + TILE * nblk
+        c_slot = _slot_vals(W, _load_op(c_rows, bc_off + k0, OK), hi)
+
+        def state_ops(view, base, kp):
+            """High / low K runs (over P) of state column 16 * nblk + l16."""
+            off = base + ((TILE * nblk + l16) * P + TILE * kp) * 2 + k0
+            return _load_op(view, off, OK), _load_op(view, off + TILE, OK)
+
+        zero = Vec.filled(8, 0.0, fx.Float32)
+        for hh, state in range(0, HPG, 1, init=[zero, zero]):
+            db_acc, dc_acc = _carried(state)
+            h = g * HPG + fx.Int32(hh)
+            tok_base = h * num_tokens + t_chunk
+            hid_base = (h * num_chunks + chunk) * (2 * P * N)
+            x_off = ((t_chunk + t) * H + h) * P + k0
+            # Loaded here, not at their use: waiting on them there would stall.
+            d_last = fx.Float32(dec_r[tok_base + L - 1])
+            d_t = fx.Float32(dec_r[tok_base + t])
+            dt_t = fx.Float32(dt_r[tok_base + t])
+
+            u, v = zero, zero  # slots: state columns, lanes: tokens
+            for kp in range_constexpr(NP):
+                x_op = _load_op(x_rows, x_off + TILE * kp, OK)
+                for s_op in state_ops(dhid_rows, hid_base, kp):
+                    u = _wmma(s_op, x_op, u)
+                do_op = _load_op(do_rows, x_off + TILE * kp, OK)
+                for s_op in state_ops(hid_rows, hid_base, kp):
+                    v = _wmma(s_op, do_op, v)
+
+            w_b = dt_t * (d_last - d_t).exp2()
+            e_d = d_t.exp2()
+            db_acc = db_acc + u * Vec.filled(8, w_b, fx.Float32)
+            dc_acc = dc_acc + v * Vec.filled(8, e_d, fx.Float32)
+            vc_t = _col_sum([fx.Float32(v[si]) * c_slot[si] for si in range(8)])
+            if hi == 0:
+                off = nblk * (H * num_tokens) + tok_base + t
+                buf_copy_store(vc_w, off, vc_t * e_d, fx.Float32)
+
+            # <h, dh>: the waves split the P tiles, whose rows they just read.
+            dot0 = Vec.filled(1, 0.0, fx.Float32)
+            for kp_iv, dot_state in range(wave, NP, NW, init=[dot0]):
+                dot = fx.Float32(_carried(dot_state)[0][0])
+                h_hi, h_lo = state_ops(hid_rows, hid_base, fx.Int32(kp_iv))
+                g_hi, g_lo = state_ops(dhid_rows, hid_base, fx.Int32(kp_iv))
+                for k in range_constexpr(OK):
+                    h_v = fx.Float32(h_hi[k]) + fx.Float32(h_lo[k])
+                    g_v = fx.Float32(g_hi[k]) + fx.Float32(g_lo[k])
+                    dot = dot + h_v * g_v
+                dots = yield [Vec.from_elements([dot], fx.Float32)]
+            dot = fx.Float32(_carried(dots)[0][0])
+            # gfx11 half-waves hold the same 16 columns and K runs: sum one of them.
+            for bit in (1, 2, 4, 8) + ((16,) if W.split_k else ()):
+                dot = dot + dot.shuffle_xor(bit, WAVE)
+            if lane == 0:
+                off = ((nblk * NW + wave) * H + h) * num_chunks + chunk
+                buf_copy_store(hdot_w, off, dot * d_last.exp2(), fx.Float32)
+            results = yield [db_acc, dc_acc]
+
+        db_acc, dc_acc = _carried(results)
+        for si in range_constexpr(8):
+            db_w[bc_off + W.acc_row(si, hi)] = fx.Float32(db_acc[si])
+            dc_w[bc_off + W.acc_row(si, hi)] = fx.Float32(dc_acc[si])
+
+    @flyc.jit
+    def launch(
+        x: fx.Tensor,
+        dout: fx.Tensor,
+        c: fx.Tensor,
+        decay: fx.Tensor,
+        dt_ht: fx.Tensor,
+        hid_t: fx.Tensor,
+        dhid_t: fx.Tensor,
+        db: fx.Tensor,
+        dc: fx.Tensor,
+        vc: fx.Tensor,
+        hdot: fx.Tensor,
+        num_tokens: Int32,
+        num_chunks: Int32,
+        stream: fx.Stream,
+    ):
+        bwd_state_kernel(
+            x, dout, c, decay, dt_ht, hid_t, dhid_t, db, dc, vc, hdot, num_tokens
+        ).launch(
+            grid=(N // TILE, G, fx.Int64(num_chunks)),
+            block=(THREADS, 1, 1),
+            stream=stream,
+        )
+
+    return launch
+
+
+def bwd_intra_lds_bytes(head_size, chunk_size):
+    """LDS of a bwd_intra block: dout^T, the head-summed dcb^T, m's row partials,
+    decay and dt."""
+    L = chunk_size
+    return head_size * (L + 8) * 2 + L * (L + 4) * 4 + (L // TILE) * L * 4 + 2 * L * 4
+
+
+def build_bwd_intra(arch, num_heads, num_groups, head_size, state_size, chunk_size):
+    """Intra-chunk backward of one (chunk, group); a wave owns 16 source tokens s
+    and walks the group's heads.
+
+    With cb = C B^T (group-level, an input), hm = dout x^T and seg[t, s] =
+    exp2(d_t - d_s) for s <= t, per head:
+      y = B dh^T, z_s = sum_t (cb * seg)[t, s] dout_t
+      dx_s = D dout_s + dt_s z_s + w_b[s] y_s
+      r_s = sum_t (cb * seg * hm)[t, s],  q_s = exp2(d_last - d_s) x_s . y_s
+      m_row[t] = sum_s dt_s (cb * seg * hm)[t, s],  diag_t = hm[t, t]
+    and, summed over the group's heads, dcb = hm * dt_s * seg.
+
+    Accumulators carry the source token on the lanes, so per-source factors are
+    one scalar per lane and the sums over P or t stay within a lane pair.
+    """
+    H, G, P, N, L = num_heads, num_groups, head_size, state_size, chunk_size
+    HPG = H // G
+    W = wmma_layout(arch)
+    OK = W.op_k
+    NW, NP, NN = L // TILE, P // TILE, N // TILE
+    THREADS = NW * WAVE
+    assert P % TILE == 0 and N % TILE == 0 and L % TILE == 0 and THREADS <= MAX_THREADS
+
+    XS, DS = L + 8, L + 4  # padded LDS rows
+    DCB_OFF = P * XS * 2  # after dout^T [P][t]
+    ROW_OFF = DCB_OFF + L * DS * 4
+    DEC_OFF = ROW_OFF + NW * L * 4
+    DT_OFF = DEC_OFF + L * 4
+    LDS_TOTAL = DT_OFF + L * 4
+    assert LDS_TOTAL == bwd_intra_lds_bytes(P, L)
+
+    @fx.struct
+    class SharedStorage:
+        buf: fx.Array[fx.Uint8, LDS_TOTAL, 16]
+
+    @flyc.kernel
+    def bwd_intra_kernel(
+        x: fx.Tensor,
+        dout: fx.Tensor,
+        b: fx.Tensor,
+        d: fx.Tensor,
+        cb_t: fx.Tensor,  # fp32 [G, chunks, s, t]
+        decay: fx.Tensor,
+        dt_ht: fx.Tensor,
+        dhid: fx.Tensor,
+        dx: fx.Tensor,
+        dcb_t: fx.Tensor,  # fp32 [G, chunks, s, t]
+        r: fx.Tensor,  # fp32 [H, T], as q, m_row and diag
+        q: fx.Tensor,
+        m_row: fx.Tensor,
+        diag: fx.Tensor,
+        num_tokens: Int32,
+    ):
+        x_rows, do_rows, b_rows = _row_view(x), _row_view(dout), _row_view(b)
+        dhid_rows, dx_rows = _row_view(dhid), _row_view(dx)
+        d_r = ptr_buf_tensor(d, fx.Float32)
+        cb_r = ptr_buf_tensor(cb_t, fx.Float32)
+        dec_r = ptr_buf_tensor(decay, fx.Float32)
+        dt_r = ptr_buf_tensor(dt_ht, fx.Float32)
+        dcb_w = ptr_buf_tensor(dcb_t, fx.Float32)
+        r_w = ptr_buf_tensor(r, fx.Float32)
+        q_w = ptr_buf_tensor(q, fx.Float32)
+        m_w = ptr_buf_tensor(m_row, fx.Float32)
+        diag_w = ptr_buf_tensor(diag, fx.Float32)
+        lds = _lds_base(SharedStorage)
+
+        tid = fx.thread_idx.x
+        wave, lane = tid // WAVE, tid % WAVE
+        l16, hi = lane % 16, lane // 16
+        k0 = W.k0(hi)
+        chunk, g = fx.block_idx.x, fx.block_idx.y
+        num_chunks = num_tokens // L
+        t_chunk = chunk * L
+        s = TILE * wave + l16  # this lane's source token
+        b_off = ((t_chunk + s) * G + g) * N + k0
+        cc_base = (g * num_chunks + chunk) * (L * L)
+
+        for k in range_constexpr(L * L // THREADS):
+            u = tid + k * THREADS
+            _lds_store(
+                lds,
+                DCB_OFF + (u // L * DS + u % L) * 4,
+                fx.Float32,
+                fx.Float32(0.0),
+            )
+
+        for hh in range(0, HPG, 1):
+            h = g * HPG + fx.Int32(hh)
+            tok_base = h * num_tokens + t_chunk
+            x_chunk = (t_chunk * H + h) * P
+            for k in range_constexpr(L * P // 8 // THREADS):
+                u = tid + k * THREADS
+                t, col = u // (P // 8), u % (P // 8) * 8
+                v = buf_copy_load(
+                    do_rows, x_chunk + t * (H * P) + col, fx.BFloat16, unit_elems=8
+                )
+                for e in range_constexpr(8):
+                    _lds_store(lds, ((col + e) * XS + t) * 2, fx.BFloat16, v[e])
+            if tid < L:
+                for off, view in ((DEC_OFF, dec_r), (DT_OFF, dt_r)):
+                    _lds_store(
+                        lds,
+                        off + tid * 4,
+                        fx.Float32,
+                        fx.Float32(view[tok_base + tid]),
+                    )
+            gpu.barrier()
+
+            d_s = _lds_load(lds, DEC_OFF + s * 4, fx.Float32)
+            dt_s = _lds_load(lds, DT_OFF + s * 4, fx.Float32)
+            d_last = _lds_load(lds, DEC_OFF + (L - 1) * 4, fx.Float32)
+            to_last = (d_last - d_s).exp2()
+            x_off = x_chunk + s * (H * P)
+            x_ops = [
+                _load_op(x_rows, x_off + TILE * i + k0, OK) for i in range_constexpr(NP)
+            ]
+
+            # y^T[p, s]: rows p of dh against this lane's B row, over N.
+            zero = [Vec.filled(8, 0.0, fx.Float32) for _ in range_constexpr(NP)]
+            dh_base = (h * num_chunks + chunk) * (P * N)
+            for kn_iv, y_state in range(0, NN, 1, init=zero):
+                y = _carried(y_state)
+                kn = fx.Int32(kn_iv)
+                b_op = _load_op(b_rows, b_off + TILE * kn, OK)
+                for i in range_constexpr(NP):
+                    off = (dh_base + (TILE * i + l16) * N + TILE * kn + k0) * 2
+                    words = [
+                        buf_copy_load(dhid_rows, off + 8 * k, fx.BFloat16, unit_elems=8)
+                        for k in range_constexpr(OK // 4)
+                    ]
+                    for part in (1, 0):  # high, low halves
+                        half = [
+                            words[2 * k].shuffle(
+                                words[2 * k + 1], [part + 2 * e for e in range(8)]
+                            )
+                            for k in range(OK // 8)
+                        ]
+                        op = (
+                            half[0]
+                            if OK == 8
+                            else half[0].shuffle(half[1], list(range(16)))
+                        )
+                        y[i] = _wmma(op, b_op, y[i])
+                y_results = yield y
+            y = _carried(y_results)
+            xy = []
+            for i in range_constexpr(NP):
+                xv = _slot_vals(W, x_ops[i], hi)
+                xy += [xv[si] * fx.Float32(y[i][si]) for si in range_constexpr(8)]
+            q_s = _col_sum(xy) * to_last
+            if hi == 0:
+                buf_copy_store(q_w, tok_base + s, q_s, fx.Float32)
+
+            # Target tiles t >= s: hm, cb and dcb with t on the slots.
+            init = zero + [Vec.filled(1, 0.0, fx.Float32)]
+            for jt, t_state in range(wave, NW, 1, init=init):
+                z = _carried(t_state)
+                r_s = fx.Float32(z[NP][0])
+                t0 = fx.Int32(jt) * TILE
+                hm = Vec.filled(8, 0.0, fx.Float32)
+                for i in range_constexpr(NP):
+                    off = x_chunk + (t0 + l16) * (H * P) + TILE * i + k0
+                    hm = _wmma(_load_op(do_rows, off, OK), x_ops[i], hm)
+                cbs, ms = [], []
+                for si in range_constexpr(8):
+                    t = t0 + W.acc_row(si, hi)
+                    d_t = _lds_load(lds, DEC_OFF + t * 4, fx.Float32)
+                    expo = (t >= s).select(d_t - d_s, fx.Float32(float("-inf")))
+                    seg = expo.exp2()
+                    hm_v = fx.Float32(hm[si])
+                    cb = fx.Float32(cb_r[cc_base + s * L + t]) * seg
+                    cbs.append(cb)
+                    ms.append(cb * hm_v)
+                    off = DCB_OFF + (s * DS + t) * 4
+                    acc = _lds_load(lds, off, fx.Float32)
+                    _lds_store(lds, off, fx.Float32, acc + hm_v * seg * dt_s)
+                    if t == s:
+                        buf_copy_store(diag_w, tok_base + t, hm_v, fx.Float32)
+                r_s = r_s + _col_sum(ms)
+                m_t = _row_sums([m * dt_s for m in ms], l16)
+                if l16 % 2 == 0:
+                    t = t0 + W.acc_row(l16 // 2, hi)
+                    _lds_store(lds, ROW_OFF + (wave * L + t) * 4, fx.Float32, m_t)
+                cb_ops = _split_bf16_vec(_k_run(W, cbs, hi))
+                for i in range_constexpr(NP):
+                    do_op = _lds_load(
+                        lds, ((TILE * i + l16) * XS + t0 + k0) * 2, fx.BFloat16, OK
+                    )
+                    for cb_op in cb_ops:
+                        z[i] = _wmma(do_op, cb_op, z[i])
+                z[NP] = Vec.from_elements([r_s], fx.Float32)
+                t_results = yield z
+            z = _carried(t_results)
+            if hi == 0:
+                buf_copy_store(r_w, tok_base + s, fx.Float32(z[NP][0]), fx.Float32)
+
+            d_h = fx.Float32(d_r[h])
+            w_b = dt_s * to_last
+            for i in range_constexpr(NP):
+                vals = [
+                    fx.Float32(z[i][si]) * dt_s + fx.Float32(y[i][si]) * w_b
+                    for si in range_constexpr(8)
+                ]
+                run = _row_run(W, vals, hi)
+                off = x_off + TILE * i + 8 * hi
+                do_v = buf_copy_load(do_rows, off, fx.BFloat16, unit_elems=8)
+                out = [run[k] + d_h * fx.Float32(do_v[k]) for k in range_constexpr(8)]
+                buf_copy_store(dx_rows, off, _bf16_vec(out), fx.BFloat16, unit_elems=8)
+
+            gpu.barrier()
+            if tid < L:
+                tot = _lds_load(lds, ROW_OFF + tid * 4, fx.Float32)
+                for w in range_constexpr(1, NW):  # source tiles up to t's own
+                    part = _lds_load(lds, ROW_OFF + (w * L + tid) * 4, fx.Float32)
+                    tot = tot + (w <= tid // TILE).select(part, fx.Float32(0.0))
+                buf_copy_store(m_w, tok_base + tid, tot, fx.Float32)
+            gpu.barrier()
+
+        for k in range_constexpr(L * L // THREADS):
+            u = tid + k * THREADS
+            dcb_w[cc_base + u] = _lds_load(
+                lds, DCB_OFF + (u // L * DS + u % L) * 4, fx.Float32
+            )
+
+    @flyc.jit
+    def launch(
+        x: fx.Tensor,
+        dout: fx.Tensor,
+        b: fx.Tensor,
+        d: fx.Tensor,
+        cb_t: fx.Tensor,
+        decay: fx.Tensor,
+        dt_ht: fx.Tensor,
+        dhid: fx.Tensor,
+        dx: fx.Tensor,
+        dcb_t: fx.Tensor,
+        r: fx.Tensor,
+        q: fx.Tensor,
+        m_row: fx.Tensor,
+        diag: fx.Tensor,
+        num_tokens: Int32,
+        num_chunks: Int32,
+        stream: fx.Stream,
+    ):
+        bwd_intra_kernel(
+            x,
+            dout,
+            b,
+            d,
+            cb_t,
+            decay,
+            dt_ht,
+            dhid,
+            dx,
+            dcb_t,
+            r,
+            q,
+            m_row,
+            diag,
+            num_tokens,
+        ).launch(
+            grid=(fx.Int64(num_chunks), G, 1),
             block=(THREADS, 1, 1),
             stream=stream,
         )
