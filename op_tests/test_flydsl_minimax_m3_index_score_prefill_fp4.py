@@ -55,11 +55,14 @@ from aiter.ops.flydsl.kernels.minimax_m3_index_score_prefill import (
 from aiter.ops.flydsl.kernels.minimax_m3_index_score_prefill import (
     geometry as prefill_geometry,
 )
-from aiter.ops.msa_block_select import pa_sparse_block_score_prefill
-from aiter.ops.quant import per_1x32_f4_quant
 from aiter.test_common import benchmark, checkAllclose, run_perftest
-from aiter.utility import fp4_utils
-from op_tests.test_flydsl_minimax_m3_index_score import nvfp4_cache_of, pack_nvfp4
+from op_tests.test_flydsl_minimax_m3_index_score import (
+    aiter_scores,
+    make_prefill_case,
+    nvfp4_cache_of,
+    pack_nvfp4,
+    quantize_mxfp4,
+)
 
 P = 128  # page size and head dim: the public operator contract
 D = 128
@@ -98,57 +101,6 @@ def _prefill_work(batch, q_len, ctx_len):
     return pairs, batch * (-(-ctx_len // P))
 
 
-def make_prefill_case(batch, q_len, ctx_len, heads=1, seed=0):
-    """A uniform ragged batch: every request has q_len new tokens on ctx_len."""
-    torch.manual_seed(seed)
-    dev = "cuda"
-    seq_lens = torch.full((batch,), ctx_len, dtype=torch.int32, device=dev)
-    prefix = torch.full((batch,), ctx_len - q_len, dtype=torch.int32, device=dev)
-    cu = torch.arange(0, (batch + 1) * q_len, q_len, dtype=torch.int32, device=dev)
-    max_block = -(-ctx_len // P)
-    npages = batch * max_block
-    q8 = (torch.randn(batch * q_len, heads, D, device=dev) / 4).to(dtypes.fp8)
-    cache = (torch.randn(npages, P, D, device=dev) / 4).to(dtypes.fp8)
-    # A permutation on purpose: an identity block table would hide a kernel that
-    # assumed pages were visited in storage order.
-    bt = (
-        torch.randperm(npages, device=dev, dtype=torch.int32)
-        .view(batch, max_block)
-        .contiguous()
-    )
-    return {
-        "q8": q8,
-        # aiter takes Q in fp8; the bf16 arm gets its exact upcast.
-        "q_bf16": q8.float().bfloat16(),
-        "cache": cache,
-        "bt": bt,
-        "cu": cu,
-        "seq": seq_lens,
-        "prefix": prefix,
-        "max_q": q_len,
-        "max_seq": ctx_len,
-        "batch": batch,
-        "mb": max_block,
-    }
-
-
-def aiter_scores(c):
-    """aiter's scores, and the mask of slots it considers live."""
-    heads = c["q8"].shape[1]
-    ref = torch.full((heads, c["q8"].shape[0], c["mb"]), -float("inf"), device="cuda")
-    pa_sparse_block_score_prefill(
-        c["q8"],
-        c["cache"],
-        ref,
-        c["bt"],
-        c["cu"],
-        c["seq"],
-        max_query_len=c["max_q"],
-        max_seq_len=c["max_seq"],
-    )
-    return ref, torch.isfinite(ref)
-
-
 def run_prefill(c):
     """The fp8 FlyDSL scorer on the case's fp8 cache, into a sentinel-filled buffer."""
     heads = c["q8"].shape[1]
@@ -170,7 +122,6 @@ def run_prefill(c):
 
 
 SUPPORTED_GFX = ["gfx950"]  # the FlyDSL scorers are built for gfx950
-QCHUNK = 512  # pages quantized per torch call; the reference makes fp32 temporaries
 
 
 def check_equal(got, ref, what):
@@ -189,32 +140,6 @@ def check_scores(got, ref, live, what):
 # ---------------------------------------------------------------------------
 # Reference quantizer
 # ---------------------------------------------------------------------------
-def quantize_mxfp4(k):
-    """bf16 [pages,128,128] -> (data u8 [pages,128,64], scale u8 [pages,128,4],
-    dequantized bf16 [pages,128,128]).
-
-    Low nibble is the even element; one e8m0 byte per 32 elements; the
-    dequantized tensor is what the kernel is contractually scoring.
-    """
-    pages = k.shape[0]
-    data = torch.empty((pages, P, D // 2), dtype=torch.uint8, device=k.device)
-    scale = torch.empty((pages, P, D // 32), dtype=torch.uint8, device=k.device)
-    deq = torch.empty_like(k)
-    for i in range(0, pages, QCHUNK):
-        x = k[i : i + QCHUNK].reshape(-1, D)
-        n = x.shape[0] // P
-        q, s = per_1x32_f4_quant(x)
-        d = q.view(torch.uint8).reshape(n, P, D // 2)
-        sc = s.view(torch.uint8).reshape(n, P, D // 32)
-        f = fp4_utils.mxfp4_to_f32(d.reshape(-1, D // 2).clone())
-        e = fp4_utils.e8m0_to_f32(sc.reshape(-1, D // 32)).repeat_interleave(32, dim=-1)
-        data[i : i + n] = d
-        scale[i : i + n] = sc
-        deq[i : i + n] = (f * e).to(torch.bfloat16).reshape(n, P, D)
-    assert int(scale.min()) >= 1 and int(scale.max()) <= 254
-    return data, scale, deq
-
-
 def fp4_cache_of(cache8):
     """An MXFP4 version of an fp8 test cache: the same values, re-quantized."""
     return quantize_mxfp4(cache8.to(torch.bfloat16))
