@@ -14,9 +14,10 @@ import os
 import types
 
 import pytest
+from mori_stand_in import install_mori_stand_in
 
 pytest.importorskip("flydsl", reason="MegaMoE is built with FlyDSL")
-pytest.importorskip("mori.shmem", reason="MegaMoE's runtime imports mori")
+install_mori_stand_in()
 
 import torch
 
