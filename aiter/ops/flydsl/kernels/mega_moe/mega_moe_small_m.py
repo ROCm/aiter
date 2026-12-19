@@ -171,7 +171,9 @@ _SH_SYNC_WORDS = _SH_G2_DONE + SMALL_M_MAX_MTPR // 32
 _FA4_ROW_BYTES = 6144 // 2 + 6144 // 32
 
 
-def _quantize_row_mx(row_rsrc, lane, chunks, fz_scale_n_i32, fp4=False, sf4=False, tail_lanes=0):
+def _quantize_row_mx(
+    row_rsrc, lane, chunks, fz_scale_n_i32, fp4=False, sf4=False, tail_lanes=0
+):
     """Quantize one bf16 row per wave to MXFP8 (MXFP4 with ``fp4``) in the fixed-slot payload layout.
 
     Chunk c of lane l holds elements [c*1024 + l*16, +16) as one i32x4 of FP8 (i32x2 of FP4), so a 32-element

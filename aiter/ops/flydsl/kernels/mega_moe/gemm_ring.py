@@ -163,7 +163,7 @@ class _Ring:
         a_ahead=True,
         sa_halves=False,
         row_done=None,
-        row_lag=0
+        row_lag=0,
     ):
         """The unrolled K loop. ``load_w(k)`` returns step ``k``'s weight loads as
         thunks and a ``finish`` giving its weights; ``w_ring`` holds the first ``pf``
@@ -400,7 +400,7 @@ def make_ring_gemm1(
         row_stride,
         slot_of=None,
         row_ok=None,
-        pre_rows=None
+        pre_rows=None,
     ):
         """``x`` / ``sx``: the token rows and their scales (``x_token`` bytes /
         ``scale_token`` 16-byte groups into them, out of bounds from ``x_bytes``);
@@ -811,7 +811,7 @@ def make_ring_gemm2(
     tile_rows=None,
     lean2=False,
     act_rows=None,
-    a_fp4=False
+    a_fp4=False,
 ):
     """GEMM2 of one unit (``bm`` rows x ``bn`` hidden columns of an m-tile of
     ``tile_rows``, default ``bm``), traced in the kernel.
