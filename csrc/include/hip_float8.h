@@ -29,8 +29,8 @@ struct alignas(1) hip_fp8
   explicit HIP_FP8_HOST_DEVICE constexpr hip_fp8(uint8_t v, from_bits_t)
       : data(v) {}
 
-#ifdef __HIP__MI300__
-  // NOTE: ON-DEVICE... always optimal bias
+#if defined(__HIP__MI300__) || defined(__HIP__FP8_OCP__)
+  // NOTE: ON-DEVICE hardware conversion (FNUZ on MI300, OCP E4M3FN on gfx950/gfx12xx)
   explicit HIP_FP8_DEVICE hip_fp8(float v)
       : data(hip_fp8_impl::to_fp8_from_fp32(v)) {}
 
@@ -39,10 +39,10 @@ struct alignas(1) hip_fp8
 
   // Host only implementation using s/w simulation
   explicit HIP_FP8_HOST
-#else  // __HIP__MI300__
-  // both Host and DEVICE for non-MI300 using s/w simulation
+#else  // __HIP__MI300__ || __HIP__FP8_OCP__
+  // both Host and DEVICE for other targets using s/w simulation
   explicit HIP_FP8_HOST_DEVICE
-#endif // __HIP__MI300__
+#endif // __HIP__MI300__ || __HIP__FP8_OCP__
   hip_fp8(float v)
   {
     data = hip_fp8_impl::to_float8<4, 3, float, true /*negative_zero_nan*/,
@@ -52,25 +52,17 @@ struct alignas(1) hip_fp8
   explicit HIP_FP8_HOST_DEVICE hip_fp8(double v)
       : hip_fp8(static_cast<float>(v)) {}
 
-#ifdef __HIP__MI300__
+#if defined(__HIP__MI300__) || defined(__HIP__FP8_OCP__)
   // upcast using device specific intrinsic
   explicit inline HIP_FP8_DEVICE operator float() const
   {
-    float fval;
-    uint32_t i32val = static_cast<uint32_t>(data);
-
-    // upcast
-    asm volatile("v_cvt_f32_fp8 %0, %1 src0_sel:BYTE_0"
-                 : "=v"(fval)
-                 : "v"(i32val));
-
-    return fval;
+    return __builtin_amdgcn_cvt_f32_fp8(static_cast<uint32_t>(data), 0);
   }
 
   explicit inline HIP_FP8_HOST operator float() const
-#else  // __HIP__MI300__
+#else  // __HIP__MI300__ || __HIP__FP8_OCP__
   explicit inline HIP_FP8_HOST_DEVICE operator float() const
-#endif // __HIP__MI300__
+#endif // __HIP__MI300__ || __HIP__FP8_OCP__
   {
     return hip_fp8_impl::from_float8<4, 3, float, true /*negative_zero_nan*/>(
         data);
