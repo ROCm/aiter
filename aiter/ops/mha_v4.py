@@ -1138,7 +1138,7 @@ def _mha_v4_fwd_launch(
     causal_block: int = 0,
     kv_splits: int = 1,
 ) -> None:
-    if arch_info.get_arch() == "gfx1201":
+    if _is_gfx1201(q):
         from aiter.ops.triton.attention.mha_v4 import _launch_bf16
 
         _check_gfx1201_bf16(
@@ -1666,6 +1666,11 @@ def _sol_attn_triple(
     return mean_k, mean_v, block_bitmap
 
 
+def _is_gfx1201(q: Tensor) -> bool:
+    # Respect the MHA v4 architecture gate and verify the live device before launch.
+    return q.is_cuda and get_gfx() == "gfx1201" and arch_info.get_arch() == "gfx1201"
+
+
 def _check_gfx1201_bf16(
     q_format, k_format, v_format, causal, sparse, seqlens_k, kv_splits
 ):
@@ -2023,13 +2028,13 @@ def mha_v4_packed(
             "a pooled scale only describes a pooled operand: pass mean_k / mean_v / block_bitmap "
             "alongside it"
         )
-    if return_lse and not (q.is_cuda and arch_info.get_arch() == "gfx1201"):
+    if return_lse and not _is_gfx1201(q):
         _check_lse_capable(q_format, v_format)
     _validate_pack_contract(v_format, v_pack)
     scale_modes = (q_scale_mode, k_scale_mode, v_scale_mode)
     _validate_scale_recipe(q_format, k_format, v_format, scale_modes)
 
-    if q.is_cuda and arch_info.get_arch() == "gfx1201":
+    if _is_gfx1201(q):
         _check_gfx1201_bf16(
             q_format, k_format, v_format, causal, lut is not None, seqlens_k, kv_splits
         )
@@ -3281,7 +3286,7 @@ def mha_v4(
     THD, and a slice keeps at least one KV tile of the longest walk.
     """
     if cu_seqlens is not None:
-        if q.is_cuda and arch_info.get_arch() == "gfx1201":
+        if _is_gfx1201(q):
             raise NotImplementedError("gfx1201 MHA v4 requires dense BSHD inputs")
         if block_mask is not None or seqlens_k is not None:
             raise NotImplementedError(
@@ -3321,7 +3326,7 @@ def mha_v4(
         raise ValueError("causal_block sizes the causal mask; pass causal=True")
     if max_seqlen is not None:
         raise ValueError("max_seqlen is cu_seqlens' longest document; pass both")
-    if return_lse and not (q.is_cuda and arch_info.get_arch() == "gfx1201"):
+    if return_lse and not _is_gfx1201(q):
         _check_lse_capable(q_format, v_format)
     # Checked before quantization so the MX paths fail here, not inside their own launcher.
     if seqlens_k is not None:
@@ -3342,7 +3347,7 @@ def mha_v4(
         v_scale_mode,
         sparse=sparse,
     )
-    if q.is_cuda and arch_info.get_arch() == "gfx1201":
+    if _is_gfx1201(q):
         _check_gfx1201_bf16(
             q_format,
             k_format,

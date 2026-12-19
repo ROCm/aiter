@@ -38,8 +38,14 @@ def _launch_bf16(q, k, v, out, lse, softmax_scale):
         folder = resolve_config_dir("attention", "MHA_V4", arch="gfx1201")
         table = load_config_json(f"{folder}/DEFAULT.json")
         config = table["fwd"]
-        if n % config["BLOCK_N"]:
-            config = table["tail"]
+        # Extra query tiles help fill the GPU just above the 1K boundary.
+        narrow = (
+            m == n
+            and batch * hq == table["narrow_batch_heads"]
+            and table["narrow_min"] <= n <= table["narrow_max"]
+        )
+        if n % config["BLOCK_N"] or narrow:
+            config = table["narrow"]
         elif n <= table["short_max"]:
             config = table["short"]
         grid = (triton.cdiv(m, config["BLOCK_M"]), batch * hq)
