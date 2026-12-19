@@ -1351,6 +1351,16 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
     }
 
     AITER_CHECK(kv_shuffled == 0, __func__, ": kv_shuffled requires gfx1250");
+    // The gfx942 bf16 32-head non-persistent kernels (32mx1 and 32mx1_Q1) ignore s_log2_plen:
+    // each KV token is read at its kv_page_indices entry times the page stride, so only
+    // page_size 1 reads the right rows.
+    AITER_CHECK(arch_id != "gfx942" || Q->dtype() != AITER_DTYPE_bf16 ||
+                    KV->dtype() != AITER_DTYPE_bf16 || gqa_ratio != 32 || persistent ||
+                    page_size == 1,
+                __func__,
+                ": gfx942 bf16 32-head asm MLA decode supports only page_size 1 (one token per "
+                "kv_page_indices entry), got page_size ",
+                page_size);
 
     int stride_Q       = Q->stride(0) * Q->element_size() * max_seqlen_q;
     int stride_Page    = KV->stride(0) * KV->element_size();
