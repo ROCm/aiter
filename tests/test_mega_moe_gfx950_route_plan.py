@@ -584,6 +584,8 @@ def test_unit_fresh_buckets(layout, quant):
         "v41_flash_ep2",
         "r1_v3_ep8",
         "kimi_k3_ep8",
+        "h4608_ep8",
+        "h4608_ep4",
     ),
 )
 def test_large_m_capacities_share_one_tune(layout, quant):
@@ -749,6 +751,7 @@ def test_large_m_capacities_share_one_tune(layout, quant):
             if layout == "kimi_k3_ep8":
                 k1, k2 = config.fused_stage1, config.fused_stage2
                 assert k1.dedup_rows and k1.xcd_n and k1.xcd_n2
+                assert k1.gate_ordered and k1.ordered_par_claim and k1.skew_den == 16
                 assert k1.khalf_pipe == (quant == "a4w4")
                 if mtpr == MAX_MTPR_CLASS:
                     assert not k2.skip_pad and not k2.unit128, bucket
@@ -1169,6 +1172,7 @@ def test_kimi_k26_large_m_capacities():
 # bf16_rows_always and en_order with the V4.1-Flash draft layout and per-bucket tables; the decode knobs): they enter
 # the table only when set, so a pinned digest changes only where a config sets one.
 _LATE_KNOBS = (
+    "gate_ordered",
     "fast_gate",
     "order_tokens_sh",
     "order_tokens_max",
@@ -1678,6 +1682,19 @@ _ROUTED_LAYOUTS = {
         "model_dim": 3584,
         "inter_dim": 3072,
     },
+    # Generic D=4608, I=2304, E=384, top-8, SiTUv2 (EP8 and EP4).
+    "h4608_ep8": {
+        "world_size": 8,
+        "experts_per_rank": 48,
+        "model_dim": 4608,
+        "inter_dim": 2304,
+    },
+    "h4608_ep4": {
+        "world_size": 4,
+        "experts_per_rank": 96,
+        "model_dim": 4608,
+        "inter_dim": 2304,
+    },
 }
 # The MegaMoEV2 arguments besides the shape a routed layout's instance takes: top-6 with SwiGLU clamped at 10 unless
 # listed; EP8 DeepSeek-R1 / V3 runs top-8 without a clamp, EP8 Kimi-K3 top-16 with SiTUv2 (the K3 checkpoint's
@@ -1690,6 +1707,20 @@ _ROUTED_INSTANCE_KW = {
         "act": aot.K3_ACT,
         "situ_beta": aot.K3_SITU_BETA,
         "situ_linear_beta": aot.K3_SITU_LINEAR_BETA,
+    },
+    "h4608_ep8": {
+        "topk": aot.H4608_TOPK,
+        "swiglu_limit": 0.0,
+        "act": aot.H4608_ACT,
+        "situ_beta": aot.H4608_SITU_BETA,
+        "situ_linear_beta": aot.H4608_SITU_LINEAR_BETA,
+    },
+    "h4608_ep4": {
+        "topk": aot.H4608_TOPK,
+        "swiglu_limit": 0.0,
+        "act": aot.H4608_ACT,
+        "situ_beta": aot.H4608_SITU_BETA,
+        "situ_linear_beta": aot.H4608_SITU_LINEAR_BETA,
     },
 }
 
@@ -2133,6 +2164,8 @@ _DIGEST_LARGE_MTPRS = {
     "v41_flash_ep2": (8192, 16384),
     "r1_v3_ep8": (1024, 2048, 4096, 8192, 16384, 32768),
     "kimi_k3_ep8": LARGE_M_MTPRS,
+    "h4608_ep8": LARGE_M_MTPRS,
+    "h4608_ep4": LARGE_M_MTPRS,
 }
 _A4W4_FUSED_DIGESTS = {
     "v4_pro_ep8": "d11e44f68a1f01020859bcc457d32d93cd6cb4dffb3b4d51401af6c0ba4bf0d0",
@@ -2140,10 +2173,14 @@ _A4W4_FUSED_DIGESTS = {
     "v41_flash_ep4": "0b70fb3eb45b2b8ae707240bfe37fb630ddccdb79d135c998ef39ca7af8f8130",
     "v41_flash_ep2": "33f3d469fa5c059ce6cffc285e4a2adf967fc55e05c737fc4111a78fd84f90da",
     "r1_v3_ep8": "abf931f945aa3b4d89b6c998026505d25b342da3eb70f7ae9fa408718a09bc95",
-    "kimi_k3_ep8": "f4b2fa2386fdde8e86dfe760c38a6f11a88a6beacf9682bef97cfbae318ddf88",
+    "kimi_k3_ep8": "53fd797f8ab56a248c0bc4da4f3ff052aa6563650607c2457339d5c346ee49c1",
+    "h4608_ep8": "d79c6aa36b363617b4ec33340e21191ee24e617a652197cce8091e631b7b80f5",
+    "h4608_ep4": "b01e61ec38a9ad8f3d5011f30682b77acb2aed7dededf819eaadf1cc2e36664e",
 }
 _A8W4_FUSED_DIGESTS = {
-    "kimi_k3_ep8": "4b90aa6488619c09acfff62548a3b428a69af96961627a48883fa56577b4da3a",
+    "kimi_k3_ep8": "a95d2e57c08730dd943dd2d463cae776c5908e86b7e8d7db228d4c647acc2834",
+    "h4608_ep8": "6320e33c441c343a4a786550eaa2c09f6ab8004775d029e763603dd6208af42c",
+    "h4608_ep4": "27c24405e70feff44bff992fcfdd140ca2bedfbcfaa9e834615f1001a7876abf",
 }
 _ROUTED_FUSED_DIGESTS = {
     **{(layout, "a4w4"): d for layout, d in _A4W4_FUSED_DIGESTS.items()},
@@ -2653,3 +2690,142 @@ def test_kimi_k3_fused_layout():
     assert not fused_layout_supported(**dict(KIMI_K3, topk=8), act="situv2")
     assert not fused_layout_supported(**dict(KIMI_K3, world_size=4), act="situv2")
     assert not fused_layout_supported(**KIMI_K26, act="situv2")
+
+
+# Generic D=4608, I=2304, E=384, top-8, SiTUv2 without a SwiGLU clamp (EP8 and EP4).
+H4608 = dict(
+    V4_PRO, model_dim=4608, inter_dim=2304, experts=384, topk=8, swiglu_limit=0.0
+)
+
+
+@pytest.mark.parametrize("world", (8, 4))
+def test_h4608_fused_layout(world, monkeypatch):
+    """D=4608, I=2304, E=384, k=8 takes the fused routes on EP8 and EP4 with A8W4/A4W4 and SiTUv2 only."""
+    import inspect
+
+    import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
+
+    assert tuple(inspect.signature(cfg._tune_h4608_large).parameters) == (
+        "config",
+        "world_size",
+        "bucket",
+    )
+    layout = dict(H4608, world_size=world)
+    for quant in ("a8w4", "a4w4"):
+        assert fused_layout_supported(**dict(layout, quant=quant), act="situv2")
+        assert not fused_layout_supported(**dict(layout, quant=quant))
+        assert not fused_layout_supported(
+            **dict(layout, quant=quant, swiglu_limit=10.0), act="situv2"
+        )
+        for mtpr in LARGE_M_MTPRS:
+            for bucket in large_m_buckets(mtpr):
+                config = select_fused_config(
+                    bucket,
+                    mtpr,
+                    world_size=world,
+                    experts_per_rank=384 // world,
+                    model_dim=4608,
+                    inter_dim=2304,
+                    quant=quant,
+                )
+                k1, k2 = config.fused_stage1, config.fused_stage2
+                assert (k1.skew_gate, k1.ordered_rows, k1.xcd_n, k1.gate_ordered) == (
+                    True,
+                    True,
+                    True,
+                    True,
+                ), (world, quant, mtpr, bucket)
+                assert (k2.unit128, k2.unit128_pre) == (1, True)
+                assert not k1.wave_tasks
+                assert 2 * 2304 // config.stage1.tile_n == 9
+                assert (
+                    4608 // (config.stage2.block_n * (config.stage1.num_waves // 4))
+                    == 9
+                )
+    assert not fused_layout_supported(**dict(layout, topk=6), act="situv2")
+    assert not fused_layout_supported(**dict(H4608, world_size=2), act="situv2")
+    # Post-layout A4W4 pass (_fit_skip_pad) is not bypassed by an early return.
+    seen = []
+    orig_fit = cfg._fit_skip_pad
+
+    def _spy(config, lay, mtpr):
+        seen.append((lay, mtpr))
+        return orig_fit(config, lay, mtpr)
+
+    monkeypatch.setattr(cfg, "_fit_skip_pad", _spy)
+    cfg._fused_config.cache_clear()
+    try:
+        select_fused_config(
+            2048,
+            2048,
+            world_size=world,
+            experts_per_rank=384 // world,
+            model_dim=4608,
+            inter_dim=2304,
+            quant="a4w4",
+        )
+    finally:
+        cfg._fused_config.cache_clear()
+    assert seen == [((world, 384 // world, 4608, 2304), 2048)]
+
+
+def test_gate_ordered_spec():
+    """gate_ordered emits its spec key for skew_gate+ordered_rows+xcd_n+tag_counts (excluding early_counts)."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
+        LargeMRuntime,
+        large_m_kernel_specs,
+    )
+
+    shape = {
+        "world_size": 8,
+        "model_dim": 4608,
+        "inter_dim": 2304,
+        "experts_per_rank": 48,
+    }
+    base = select_fused_config(2048, 2048, quant="a4w4", **shape)
+    num_valid_max = LargeMRuntime.payload_capacity(
+        world_size=8,
+        model_dim=4608,
+        inter_dim=2304,
+        experts=384,
+        topk=8,
+        max_tok_per_rank=2048,
+        a_dtype="fp4",
+    )[0]
+    kw = {
+        "model_dim": 4608,
+        "inter_dim": 2304,
+        "topk": 8,
+        "npes": 8,
+        "mtpr": 2048,
+        "experts_per_rank": 48,
+        "num_valid_max": num_valid_max,
+    }
+    on_spec, _ = large_m_kernel_specs(base, **kw)
+    assert dict(on_spec).get("gate_ordered") == 1
+    off = replace(base, fused_stage1=replace(base.fused_stage1, gate_ordered=False))
+    off_spec, _ = large_m_kernel_specs(off, **kw)
+    assert "gate_ordered" not in dict(off_spec)
+    # early_counts with presend_all_tokens >= mtpr omits gate_ordered (never takes ordered senders).
+    early = replace(
+        base,
+        fused_stage1=replace(
+            base.fused_stage1,
+            free_launch=True,
+            early_counts=True,
+            presend_all_tokens=2048,
+        ),
+    )
+    early_spec, _ = large_m_kernel_specs(early, **kw)
+    assert "gate_ordered" not in dict(early_spec)
+    # Invalid combinations fail loudly.
+    bad_no_skew = replace(
+        base, fused_stage1=replace(base.fused_stage1, skew_gate=False)
+    )
+    with pytest.raises(AssertionError):
+        large_m_kernel_specs(bad_no_skew, **kw)
+    bad_no_tag = replace(
+        base, fused_stage1=replace(base.fused_stage1, tag_counts=False)
+    )
+    with pytest.raises(AssertionError):
+        large_m_kernel_specs(bad_no_tag, **kw)

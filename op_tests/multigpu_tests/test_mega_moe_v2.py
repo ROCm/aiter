@@ -183,6 +183,17 @@ NETWORKS = {
         "topk": 8,
         "swiglu_limit": 0.0,
     },
+    # Generic D=4608, I=2304, E=384, k=8, SiTUv2 (EP8 and EP4).
+    "h4608_i2304_e384_k8": {
+        "model_dim": 4608,
+        "inter_dim": 2304,
+        "experts": 384,
+        "topk": 8,
+        "swiglu_limit": 0.0,
+        "act": "situv2",
+        "situ_beta": 4.0,
+        "situ_linear_beta": 25.0,
+    },
     # Kimi-K3 routing/weight geometry.  This exercises topk16 and EP8/epr112 and
     # the real K3 activation: SiTUv2 (hidden_act="situ"), which self-saturates
     # via tanh, so it carries no hard swiglu clamp.  beta=4.0 / linear_beta=25.0
@@ -1819,6 +1830,31 @@ def _routes_edges(ctx, args):
             )
         if not ok:
             ctx.failures.append(f"skewed {name} {n}")
+    if (
+        ctx.large_m
+        and moe.mtpr >= 2048
+        and moe._large_m._select_config(2048).fused_stage1.gate_ordered
+    ):
+        # Uneven rows, nearly every route to rank 0: the senders order their rows, so every plan takes the XCD /
+        # n-tile claims (word 1 of max_expert_tiles), also on the ranks that receive few rows or none.
+        tpr = [2048, 1024, 1536, 600, 2048, 800, 1200, 513][:world]
+        n = tpr[rank]
+        reps = -(-n // x.shape[0])
+        xi, wi = x.repeat(reps, 1)[:n].contiguous(), w.repeat(reps, 1)[:n].contiguous()
+        ii = hot.repeat(n, 1)
+        ii[::64, -1] = ctx.net["experts"] // world
+        out = _routed(moe, xi, wi, ii, max(tpr), ROUTE_LARGE_M).clone()
+        _barrier()
+        rel_ref = _rel_l2(out, _moe_reference(moe, xi, wi, ii, ctx.refw[0]))
+        claims = moe._large_m._s1_dispatch_workspace["max_expert_tiles"][1] == 1
+        ok = _all_ranks(claims, device) and rel_ref < args.rtol
+        if rank == 0:
+            print(
+                f"[EDGE] one_dest_large tpr={tpr} relL2_vs_ref={rel_ref:.6f} {'PASS' if ok else 'FAIL'}",
+                flush=True,
+            )
+        if not ok:
+            ctx.failures.append("one destination, large-input route")
 
 
 def _routes_alternation(ctx, args, outputs):
@@ -3165,10 +3201,11 @@ def main():
             "m31",
             "r1_v3",
             "kimi_k3_route",
+            "h4608_i2304_e384_k8",
         ) or (args.network == "kimi_k26" and args.quant != "a8w4"):
             raise ValueError(
-                "--suite routes needs --network v4_pro, v41_flash, m31, r1_v3 or kimi_k3_route, or kimi_k26 with "
-                "--quant a8w4"
+                "--suite routes needs --network v4_pro, v41_flash, m31, r1_v3, kimi_k3_route or "
+                "h4608_i2304_e384_k8, or kimi_k26 with --quant a8w4"
             )
         if args.shared_in_only and not _shared_in_applies(args):
             raise ValueError(
