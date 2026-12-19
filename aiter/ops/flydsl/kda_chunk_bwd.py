@@ -777,6 +777,7 @@ def chunk_kda_bwd_flydsl_full(
     fwd_h_bv=None,
     fwd_intermediates=None,
     device_tables=False,
+    fwd_state=None,
 ):
     """KDA chunk backward: ``(dq, dk, dv, dg, dbeta, dA_log, ddt_bias, dh0)``.
 
@@ -808,6 +809,11 @@ def chunk_kda_bwd_flydsl_full(
     ``device_tables=True`` (varlen) builds the bounded chunk tables on the
     device in every call, as under graph capture, with no host read of
     ``cu_seqlens``.
+
+    ``fwd_state`` (with ``fwd_intermediates``) is the ``(h, v_new)`` the
+    training forward's recurrence wrote from the same intermediates (``h``
+    ``[B, NT, H, V, K]`` bf16, ``v_new`` ``[B, H, T, V]``, no initial state):
+    the K5 recurrence is then skipped.
     """
 
     B, T, H, K = q.shape
@@ -841,8 +847,13 @@ def chunk_kda_bwd_flydsl_full(
     # side by side, as Triton's fused fwd_h_dhu launch does, and dav's dA part
     # follows. Dense inputs share one launch (``fused``); varlen ones run
     # fwd_h on a side stream (``conc``). Same kernel bodies and products.
+    if fwd_state is not None and (
+        fwd_intermediates is None or initial_state is not None
+    ):
+        raise ValueError("fwd_state needs fwd_intermediates and no initial_state.")
     fused = (
-        _FUSED_REC
+        fwd_state is None
+        and _FUSED_REC
         and _MFMA
         and _FWD_H_MFMA
         and not (varlen or _CHECK or _PROFILE)
@@ -851,7 +862,8 @@ def chunk_kda_bwd_flydsl_full(
         and not _dhu_wave_columns(N * H, dhu_bv, dev)
     )
     conc = (
-        not fused
+        fwd_state is None
+        and not fused
         and _CONC_REC
         and _MFMA
         and not (_CHECK or _PROFILE)
@@ -905,7 +917,14 @@ def chunk_kda_bwd_flydsl_full(
         )
     timer.mark("fwd_prepare")
     _check("fwd_prepare (Triton)", q=qn, k=kn, g=gc, w=w, u=u, qg=qg, kg=kg, Akk=Akk)
-    if conc:
+    if fwd_state is not None:
+        h, v_new = fwd_state
+        if tuple(h.shape) != (B, NT, H, V, K) or tuple(v_new.shape) != (B, H, T, V):
+            raise ValueError(
+                f"fwd_state h {tuple(h.shape)} / v_new {tuple(v_new.shape)} do not "
+                f"match B={B} NT={NT} H={H} T={T}."
+            )
+    elif conc:
         side, fork, join = _side_stream(dev)
         fork.record(stream)
         side.wait_event(fork)
@@ -1267,6 +1286,7 @@ def chunk_kda_bwd_flydsl(
     prepare=None,
     fwd_intermediates=None,
     device_tables=False,
+    fwd_state=None,
 ):
     """``(dq, dk, dv, dg, dbeta, dA_log, ddt_bias)`` of the KDA chunk recurrence.
 
@@ -1279,7 +1299,8 @@ def chunk_kda_bwd_flydsl(
     ``prepare`` selects a registered forward-recompute backend
     (``register_fwd_prepare``). ``fwd_intermediates`` (opt-in, a training
     forward that keeps its activations) passes the prepare 10-tuple and skips
-    the recompute; see ``chunk_kda_bwd_flydsl_full``. q/k/v/do are computed in
+    the recompute, and ``fwd_state`` (the forward's ``(h, v_new)``) also skips
+    the recurrence; see ``chunk_kda_bwd_flydsl_full``. q/k/v/do are computed in
     bf16; each gradient comes back in its input's dtype. Raises
     ``NotImplementedError`` when the call is outside
     ``kda_bwd_flydsl_supported``; the caller picks another backend then.
@@ -1330,6 +1351,7 @@ def chunk_kda_bwd_flydsl(
         prepare=prepare,
         fwd_intermediates=fwd_intermediates,
         device_tables=device_tables,
+        fwd_state=fwd_state,
         **kw,
     )
     dq, dk, dv, dg, db, dA_log, ddt = out[:7]
