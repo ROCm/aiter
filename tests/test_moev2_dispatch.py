@@ -4197,6 +4197,11 @@ def test_stage2_fp8_rows_replace_the_main_row_as_legacy(monkeypatch, switch):
     # Not with a runtime SiLU limit tag (the limit table's row stands).
     limited = _problem(token=131072, swiglu_limit=7.0)
     assert select({at(131072): main}, {at(131072): fp8}, problem=limited)[0] == main
+    # At a tuned tier (`tuned.tuned_token`, here 3584) the stage2 FP8 table, which has
+    # no tiers, is read at the bucket (4096), as legacy `get_2stage_cfgs` reads it.
+    tier = _problem(token=3584)
+    assert select({at(3584): main}, {at(4096): fp8}, problem=tier)[0] == fp8
+    assert select({at(3584): main}, {at(3584): fp8}, problem=tier)[0] == main
 
 
 def test_padded_mxfp4_calls_reuse_the_flat_row_of_the_logical_width(monkeypatch):

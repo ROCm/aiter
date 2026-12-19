@@ -4,7 +4,9 @@
 
 `read_table` is the CSV reader of the legacy `get_2stage_cfgs`; v2 reads a legacy table
 with it only to convert it (`convert`, and `tuned_table` for a legacy table in
-`AITER_MOEV2_TUNED_TABLE`). v2 dispatch looks its rows up in `tuned_table`.
+`AITER_MOEV2_TUNED_TABLE`). For `tuned_token` (the token both legacy and v2 key a call
+on), the tier rows' keys are read straight from the shipped legacy default table's
+files. v2 dispatch looks its rows up in `tuned_table`.
 
 Every cache in v2 dispatch that depends on tuned tables, environment variables or the
 arch is declared with `@cached` (the default-parameter helpers in `segments/defaults.py`
@@ -16,7 +18,7 @@ reaches v2 in the next process, once reconverted.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 The legacy MoE path calls `read_table` and `index_columns` (factored out of its
-`get_cfg_2stages`) and `clear_cache` through `moev2_tuned`:
+`get_cfg_2stages`), `tuned_token` and `clear_cache` through `moev2_tuned`:
 changes to them must keep legacy behavior
 (`python tests/moe_dispatch/snapshot.py --check`). Please coordinate any change in this
 module with the moev2 owners (@qli88). See aiter/moev2/README.md.
@@ -25,8 +27,11 @@ module with the moev2 owners (@qli88). See aiter/moev2/README.md.
 import functools
 
 from aiter import logger
-from aiter.jit.utils.chip_info import gfx_from_cu_num
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime, gfx_from_cu_num
 from aiter.ops.flydsl.mxfp4_kname import _is_mxfp4_kname
+
+from .. import envs
+from ..shapes import _PADDED_M_TIERS, get_padded_M
 
 _CACHES: list = []
 
@@ -169,3 +174,119 @@ def exact_key(problem):
     """The legacy-typed key of `problem`'s exact row."""
     keys = problem.log_keys()
     return keys[:7] + (str(problem.activation.activation),) + keys[8:]
+
+
+# A default-table row at a token count off the get_padded_M buckets, above this many
+# tokens, is a tier of its shape (Kimi-K3.1's A4W4 row at 3584). Off-bucket rows at or
+# below it (decode-size rows of other models) stay unreachable, and decode calls never
+# read the table.
+EXTRA_TIER_MIN_TOKENS = 1024
+
+
+def tuned_token(M, *shape, config_file=None):
+    """The token a lookup for M rows keys on, the one place it is decided: the smallest
+    tier in [M, get_padded_M(M)), else get_padded_M(M).
+
+    `shape`: `get_2stage_cfgs`'s positional arguments after the token, model_dim ..
+    doweight_stage1, flat; its tiers are the default table's rows of that exact shape
+    and activation. No `shape` (the call cache's row key, never a lookup's) takes the
+    tiers of every shape, so calls that share it share the token of any shape. A
+    dedicated table (`config_file`) and the swiglu-limit and STAGE2_FP8 tables have no
+    tiers, and none apply while `AITER_MOEV2_TUNED_TABLE` names a user's table (which
+    may lack the shipped tier row v2 would then key on; `clear_cache()` re-reads it). A
+    prefill call pays cache hits only (two on a tier shape: `_shape_tiers`, `_tiers`); a
+    call of up to `EXTRA_TIER_MIN_TOKENS` rows, `get_padded_M` only.
+    """
+    padded = get_padded_M(M)
+    if M <= EXTRA_TIER_MIN_TOKENS or config_file is not None:
+        return padded
+    if not shape:
+        tiers = _all_tiers()
+    elif shape[:4] in _shape_tiers():  # dims first: ints hash fast, enums do not
+        tiers = _tiers(shape)
+    else:
+        return padded
+    for t in tiers:
+        if M <= t < padded:
+            return t
+    return padded
+
+
+@cached
+def _tiers(shape):
+    """The sorted tier tokens of `shape` (`tuned_token`'s), as a tuple."""
+    by_dims = _shape_tiers().get(shape[:4])
+    if by_dims is None:
+        return ()
+    dtype, q_a, q_w, q_type, g1u1, act, dw1 = shape[4:11]
+    key = (str(act), str(dtype), str(q_a), str(q_w), str(q_type), g1u1, dw1)
+    return tuple(by_dims.get(key + (get_gfx_runtime(), get_cu_num()), ()))
+
+
+@cached
+def _default_table():
+    """`({key: None}, {})`: the keys, typed as `read_table` types them, of the shipped
+    default table's rows at a tier token (above `EXTRA_TIER_MIN_TOKENS`, below
+    `_PADDED_M_TIERS[0]`, off the buckets), read straight from the files legacy's
+    `AITER_CONFIG_FMOE_FILE` merges: no merge, no log, no read of the whole table. None
+    while `AITER_CONFIG_FMOE` names a user's table."""
+    import csv
+    import os
+
+    from aiter.jit.core import AITER_CONFIG_FMOE, model_config_files
+
+    if os.environ.get("AITER_CONFIG_FMOE", "").strip():
+        return {}, {}
+    keys = {}
+    for path in [AITER_CONFIG_FMOE, *model_config_files("tuned_fmoe")]:
+        if not path or not os.path.isfile(path):
+            continue  # as the merge skips it
+        with open(path, newline="") as f:
+            for row in csv.DictReader(f):
+                token = int(float(row["token"]))
+                if (
+                    not (
+                        EXTRA_TIER_MIN_TOKENS < token < _PADDED_M_TIERS[0]
+                        and token & (token - 1)
+                    )
+                    or (row.get("_tag") or "") == FLYDSL_FALLBACK_TAG
+                ):
+                    continue
+                cu_num = int(float(row["cu_num"]))
+                gfx = (row.get("gfx") or "").strip()
+                if gfx in ("", "0", "nan", "None"):
+                    gfx = gfx_from_cu_num(cu_num)
+                dims = tuple(int(float(row[c])) for c in INDEX_COLUMNS[3:7])
+                names = tuple(row[c] for c in INDEX_COLUMNS[7:12])
+                flags = tuple(_flag(row[c]) for c in INDEX_COLUMNS[12:])
+                keys[(gfx, cu_num, token, *dims, *names, *flags)] = None
+    return keys, {}
+
+
+def _flag(text) -> bool:
+    """A 0/1 or False/True key cell, as the pandas reader's value compares."""
+    return text.strip() not in ("0", "0.0", "False", "false", "")
+
+
+@cached
+def _shape_tiers():
+    """The default table's tiers: {(model_dim, inter_dim, expert, topk): {the rest
+    of the lookup key, then gfx and cu_num: sorted tier tokens}}; none while
+    `AITER_MOEV2_TUNED_TABLE` names a user's table (`clear_cache()` re-reads it)."""
+    if envs.tuned_table_files():
+        return {}
+    tiers = {}
+    for key in _default_table()[0]:
+        token = int(key[2])
+        if EXTRA_TIER_MIN_TOKENS < token < _PADDED_M_TIERS[0] and token & (token - 1):
+            by_dims = tiers.setdefault(key[3:7], {})
+            by_dims.setdefault(key[7:] + key[:2], set()).add(token)
+    return {
+        dims: {key: sorted(tokens) for key, tokens in by_dims.items()}
+        for dims, by_dims in tiers.items()
+    }
+
+
+@cached
+def _all_tiers():
+    return sorted({t for d in _shape_tiers().values() for ts in d.values() for t in ts})

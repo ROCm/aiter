@@ -43,7 +43,7 @@ from ..segments.mxmoe import (
 )
 from ..segments.opus import _opus_stage2_fp8_enabled
 from ..segments.sort import fused_decode_inputs, unsorted_routes_inputs
-from ..shapes import get_inter_dim, get_padded_M
+from ..shapes import get_inter_dim
 
 # After sorting, fused_moe_2stages looks the key up again without these, on the
 # hidden_states rows. _fused_moe_impl's _metadata_transform then replaces the result
@@ -492,7 +492,7 @@ class LocalDispatch:
     ):
         """`(resolution, problem)` for a key, or None when not taken or declined.
 
-        `token` is the bucketed `hidden_states` row count; None for a lookup that no
+        `token` is the `hidden_states` rows' `tuned.tuned_token`; None for a lookup that no
         call follows (the FHMoE capability checks). `problem` is None for whole-graph
         plans, which no second lookup follows (1-stage plans return it unused). With `emit` False nothing is logged, and a
         key whose resolution raises gives `_UNRESOLVED`. `cells` (items): a legacy
@@ -555,7 +555,10 @@ class LocalDispatch:
         if executor.a16w4_unsupported(preview, q_dtype_a) is not None:
             # Legacy raises NotImplementedError before its dispatch.
             return paths.DECLINED
-        token = get_padded_M(preview["hidden_states"].shape[0])
+        # legacy `fused_moe_2stages` keys its second lookup on the `hidden_states` rows
+        token = tuned.tuned_token(
+            preview["hidden_states"].shape[0], *args[1:12], config_file=forced[1]
+        )
         where = (args, tuple(kwargs.items()), get_gfx_runtime(), get_cu_num(), token)
         dispatched = self.dispatch(*where, emit=False, cells=cells)
         if dispatched is None:

@@ -1024,13 +1024,17 @@ def _active(fhmoe=False) -> tuple:
     return (_combine([_default(fhmoe), user], ["the shipped tables", "the user's"]),)
 
 
-def _cells(cells, fallback, problem, key) -> tuple:
+def _cells(cells, fallback, problem, key, token=None) -> tuple:
     """`(cells, tier, exact)`: the legacy `_lookup_cfg` over `cells` and its
     activation-agnostic `fallback` with the local key `key` of `problem`, the token tier
     it ends at and whether the row is the call's activation's (None, the tier, False:
-    no row)."""
+    no row). `token`: the token to look up at, if not `problem.shape.m` (a table without
+    tuned tiers, `tuned.tuned_token`, at the bucket)."""
+    if token is None:
+        token = problem.shape.m
+    else:
+        key = _at_token(key, token)
     found = cells.get(key)
-    token = problem.shape.m
     if _dedicated(problem):
         return found, token, found is not None
     if found is not None:
@@ -1131,7 +1135,10 @@ def stage2_fp8(problem) -> tuple:
     main row of another activation) and the tier it was found at, or `(None, None)`."""
     _check_variables()
     key = tuned_plans.key_values(problem)[:_LOCAL]
-    cells, tier, _ = _cells(_default_fp8().cells, {}, problem, key)
+    # No tuned tiers in this table: at the bucket, as legacy `get_2stage_cfgs`.
+    cells, tier, _ = _cells(
+        _default_fp8().cells, {}, problem, key, problem.shape.m_bucket
+    )
     return (None, None) if cells is None else (dict(cells), tier)
 
 
@@ -1178,10 +1185,12 @@ def limit_lookup(problem) -> Found | None:
         return None
     table = _default_limit().get(tag, Table())
     key = tuned_plans.key_values(problem)[:_LOCAL]
-    cells, tier, exact = _cells(table.cells, table.fallback, problem, key)
+    # No tuned tiers in this table: at the bucket, as legacy `get_2stage_cfgs`.
+    bucket = problem.shape.m_bucket
+    cells, tier, exact = _cells(table.cells, table.fallback, problem, key, bucket)
     if cells is None:
         return Found()
-    row, at, _ = _cells(table.replaced, _fallback(table.replaced), problem, key)
+    row, at, _ = _cells(table.replaced, _fallback(table.replaced), problem, key, bucket)
     replaced = (None, None) if row is None else (dict(row), at)
     return Found((), dict(cells), tier, exact, replaced)
 
