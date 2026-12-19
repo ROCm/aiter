@@ -11,6 +11,7 @@ the caller falls back to the Triton wrapper (Gluon on gfx950).
 
 from __future__ import annotations
 
+import math
 from functools import lru_cache
 
 import torch
@@ -33,6 +34,7 @@ from .kernels.flash_attn_func_fp8_gfx950 import (
 from .kernels.fmha_gfx950.flash_attn_fp8_gfx950 import (
     build_flash_attn_dualwave_swp_fp8_module,
 )
+from .kernels.fmha_gfx950.op_combine import dualwave_splitk_workspace_elems
 from .kernels.fmha_gfx950.pipeline import (
     BN64_BLOCK_M,
     bn64_num_workgroups,
@@ -56,33 +58,84 @@ def is_flydsl_available(device_index: int) -> bool:
 # _SUBPAGE_SIZES pages (vLLM ROCM_AITER_FA's 16), each tile then spanning several.
 _PAGE_SIZE = 64
 
-# Head dim is fixed by the kernel (it raises on anything else).
+# Head dims the kernel builds: 128 everywhere, 256 only on the packed BN64 body over the linear cache.
 _HEAD_DIM = 128
+_PACKED_HEAD_DIMS = (128, 256)
 
 # Vectorization width of the shuffled 5D KV cache: 16 fp8 elements = one
 # 128-bit dwordx4.
 _KV_VEC_SIZE = 16
 
 
-# The block table is staged through a fixed LDS window of PAGED_BT_LDS_SIZE=2048
-# entries. Past that the stager writes only `local_tile < segment_tiles` slots
-# and silently drops the remaining page ids -- wrong output, not a fault -- so
-# the KV length must be capped here: 2048 pages * 64 tokens = 131072 tokens.
+# The default (unpacked) body stages the block table through a fixed LDS window of
+# PAGED_BT_LDS_SIZE=2048 entries. Past that the stager writes only
+# `local_tile < segment_tiles` slots and silently drops the remaining page ids --
+# wrong output, not a fault -- so its KV length is capped here: 2048 pages * 64
+# tokens = 131072 tokens. The packed BN64 body (_PACKED_BN64_GROUPS) reads page
+# ids straight from the table with s_buffer_load and has no such cap.
 _MAX_KV_TILES = 2048
 
 _FP8_DTYPE = torch.float8_e4m3fn
 
 # GQA group sizes routed to the packed BN64 body. Group 1 is deliberately absent:
 # packing one head per group is a no-op, so it keeps the unpacked body.
-_PACKED_BN64_GROUPS = (4, 8, 16)
+_PACKED_BN64_GROUPS = (3, 4, 6, 8, 16)
 
-# KV head count of the AOT-built keys (Qwen3-VL); aiter/aot/flydsl/unified_attention.py
-# enrolls GQA groups _PACKED_BN64_GROUPS at this count.
+# AOT enrollment tables (aiter/aot/flydsl/unified_attention.py enrolls exactly these and
+# _aot_built reads them, so the run-only gate cannot drift from the enrolled key set).
+# D128, Qwen3-VL: Hkv=4 at GQA groups 16/8/4, dense/K|V-packed/5D-shuffled at 64-token
+# pages, causal and non-causal. Groups 3 and 6 of _PACKED_BN64_GROUPS are not enrolled at D128.
 _AOT_NUM_KV_HEADS = 4
+_AOT_D128_GROUPS = (16, 8, 4)
+# D256, Qwen3.8 per-rank (Hkv, GQA group): causal, linear cache only; dense at 64-token pages,
+# K|V-packed at 64 and _SUBPAGE_SIZES (vLLM presents 16-token pages).
+_AOT_D256_HEADS = ((4, 6), (2, 6), (1, 6), (1, 3), (1, 16), (1, 8))
 
 # (Hkv, GQA group) of the causal K|V-packed sub-page keys AOT builds: vLLM
 # ROCM_AITER_FA's prefill for Qwen3-VL, Qwen3, Qwen3-Next and Qwen3.5 per GPU.
 _AOT_SUBPAGE_HEADS = ((8, 4), (4, 8), (4, 16), (1, 8))
+
+# Packed BN64 split-KV (bf16 output, query rows > 1). Each q-block's KV tiles are split evenly into S parts;
+# S is a power of two from the tiles-per-split target x, which aims to fill _SPLIT_FILL_WGS workgroups
+# (_SPLIT_FILL_WGS / num_wgs), is capped so a split keeps at least _SPLIT_MIN_TILES 64-token tiles, and is
+# floored so a split holds at most _SPLIT_MAX_TILES tiles. Fit on forced-split oracle data for single-sequence
+# extend and causal prefill; the min-tiles floor bounds the per-split partial and combine
+# overhead. Decode (one row per sequence) keeps the single-pass body.
+_SPLIT_FILL_WGS = 512
+_SPLIT_MIN_TILES = 12
+_SPLIT_MAX_TILES = 256
+_SPLIT_ROUND_BIAS = 0.35
+_SPLIT_S_MAX = 16
+
+
+def _packed_kv_splits(num_wgs: int, max_seqlen_k: int, max_seqlen_q: int) -> int:
+    if max_seqlen_q == 1:
+        return 1
+    tiles = max_seqlen_k / _PAGE_SIZE
+    x = max(
+        min(_SPLIT_FILL_WGS / num_wgs, tiles / _SPLIT_MIN_TILES),
+        tiles / _SPLIT_MAX_TILES,
+    )
+    # Only fires at max_seqlen_k == 0 (tiles == 0); also keeps math.log2(0) from raising.
+    if x <= 0:
+        return 1
+    s = 2 ** math.floor(math.log2(x) + _SPLIT_ROUND_BIAS)
+    return max(1, min(_SPLIT_S_MAX, s))
+
+
+def _cap_splits_for_workspace(
+    splits: int, total_q: int, num_q_heads: int, head_dim: int
+) -> int:
+    # Writers use a 32-bit byte voffset and the C ABI passes the shape as i32.
+    s = 1
+    while (
+        s * 2 <= splits
+        and dualwave_splitk_workspace_elems(total_q, num_q_heads, s * 2, head_dim) * 4
+        <= 2**32
+    ):
+        s *= 2
+    return s
+
 
 # Lanes per wave in packed BN64's cu_seqlens_q scan.
 _SCAN_LANES = 64
@@ -148,6 +201,16 @@ def _kernel(*key, **variant):
     return _get_kernel(*key, **variant)
 
 
+# Rank-major order choice for packed BN64: "auto" applies the uniform-causal, Hkv < 4 rule at launch; "0"/"1"
+# force it. Module attributes, not env reads, so tests override them with monkeypatch.setattr.
+_XCD_INTERLEAVE = "auto"
+
+# Test-only: a nonzero value raises the split-KV grid's S_cap above the host's s so dead split workgroups exist
+# (0 = S_cap is s); _WS_NAN_FILL NaN-fills the workspace before launch, proving unused rows are never read.
+_SPLIT_SCAP_FORCE = 0
+_WS_NAN_FILL = False
+
+
 # Packed BN64 adds batch_chunks and interleaved to the key, so it is several times
 # the base config space; a thrash would retrace (~75 ms per flyc.compile).
 @lru_cache(maxsize=512)
@@ -164,6 +227,8 @@ def _get_kernel(
     interleaved: bool = False,
     kv_strides: tuple | None = None,
     kv_page_size: int = _PAGE_SIZE,
+    head_dim: int = _HEAD_DIM,
+    num_kv_splits: int = 1,
 ):
     """Cache only build-time specializations, not runtime batch/sequence sizes.
 
@@ -185,7 +250,7 @@ def _get_kernel(
     )
     return build_flash_attn_dualwave_swp_fp8_module(
         num_heads=num_heads,
-        head_dim=_HEAD_DIM,
+        head_dim=head_dim,
         num_kv_heads=num_kv_heads,
         causal=causal,
         varlen=True,
@@ -196,7 +261,7 @@ def _get_kernel(
         rescale_threshold=rescale_threshold,
         block_m=block_m,
         batch_interleave_group=1,
-        num_kv_splits=1,
+        num_kv_splits=num_kv_splits,
         kv_strides=kv_strides,
         kv_page_size=kv_page_size,
         **variant,
@@ -463,7 +528,7 @@ def _shapes_ok(
     if k.shape[0] != v.shape[0]:
         return False
     if not shuffled_kv_cache and (
-        k.shape[2:] != (num_kv_heads, _HEAD_DIM)
+        k.shape[2:] != (num_kv_heads, q.shape[2])
         or k.shape[1] not in (_PAGE_SIZE, *_SUBPAGE_SIZES)
     ):
         return False
@@ -570,17 +635,69 @@ def _packed_kv_strides(num_kv_heads, head_size, page_size):
     )
 
 
-def _aot_built(num_kv_heads, group, page_size, kv_strides, causal, decode) -> bool:
+def _split_plan(
+    num_kv_heads,
+    num_query_heads,
+    head_size,
+    total_q,
+    max_seqlen_q,
+    max_seqlen_k,
+):
+    """(splits, s_cap) of a packed bf16 prefill or extend call; splits == 1 is the
+    single-pass key. The router and AOT both call this, so the enrolled key is the
+    one the router selects."""
+    group = num_query_heads // num_kv_heads
+    # Real q-blocks only: the grid's spare slots (one per sequence) exit at once.
+    num_wgs = num_kv_heads * -(-total_q // (BN64_BLOCK_M // group))
+    splits = _packed_kv_splits(num_wgs, max_seqlen_k, max_seqlen_q)
+    splits = _cap_splits_for_workspace(splits, total_q, num_query_heads, head_size)
+    s_cap = splits
+    if splits > 1:
+        s_cap = max(
+            splits,
+            _cap_splits_for_workspace(
+                _SPLIT_SCAP_FORCE, total_q, num_query_heads, head_size
+            ),
+        )
+    return splits, s_cap
+
+
+def _interleaved(num_kv_heads, causal, total_q, max_seqlen_q, num_seqs) -> bool:
+    """The rank-major launch-order hint. A batch filling q at max_seqlen_q per
+    sequence is uniform: rank-major order is longest-first across it. Host ints
+    only; the kernel re-checks, so a ragged replay of a captured graph stays
+    correct. Hkv >= 4 keeps launch order: interleave measured slower there
+    (h24k4 vextend geomean 0.877). AOT calls this too, so its jobs carry the
+    keys the router selects."""
+    if _XCD_INTERLEAVE != "auto":
+        return _XCD_INTERLEAVE == "1"
+    return num_kv_heads < 4 and causal and total_q == max_seqlen_q * num_seqs
+
+
+def _aot_built(
+    head_size, num_kv_heads, group, page_size, kv_strides, causal, decode
+) -> bool:
     """Whether AOT builds the key of a call that run-only must otherwise decline:
-    decode reuses the packed prefill keys, built at _AOT_NUM_KV_HEADS, and only
-    vLLM's K|V-packed strides have strided or sub-page keys. Other dense or
-    shuffled 64-token prefill shapes are not listed here; they raise on a miss."""
+    decode reuses the packed prefill keys (the single-pass ones), and only vLLM's
+    K|V-packed strides have strided or sub-page keys. D256 is exact against
+    _AOT_D256_HEADS. At D128 other dense or shuffled 64-token prefill shapes are
+    not listed here; they raise on a miss."""
+    if head_size == 256:
+        if not causal or (num_kv_heads, group) not in _AOT_D256_HEADS:
+            return False
+        # Dense (kv_strides None) is enrolled at 64-token pages only; sub-pages are K|V-packed.
+        if kv_strides is None:
+            return page_size == _PAGE_SIZE
+        return kv_strides == _packed_kv_strides(num_kv_heads, head_size, page_size)
     packed = group in _PACKED_BN64_GROUPS
+    # The packed body's groups outside _AOT_D128_GROUPS (3 and 6) have no D128 AOT keys.
+    if packed and group not in _AOT_D128_GROUPS:
+        return False
     if decode and not (packed and num_kv_heads == _AOT_NUM_KV_HEADS):
         return False
     if kv_strides is None and page_size == _PAGE_SIZE:
         return True
-    if kv_strides != _packed_kv_strides(num_kv_heads, _HEAD_DIM, page_size):
+    if kv_strides != _packed_kv_strides(num_kv_heads, head_size, page_size):
         return False
     if page_size == _PAGE_SIZE:
         return packed and num_kv_heads == _AOT_NUM_KV_HEADS
@@ -611,14 +728,13 @@ def _dispatch_mode_ok(window_size, block_table, skip_reduce) -> bool:
     return window_size == (-1, -1) and block_table is not None and not skip_reduce
 
 
-def _page_geometry_ok(block_size, max_seqlen_k, shuffled_kv_cache) -> bool:
+def _page_geometry_ok(block_size, max_seqlen_k, shuffled_kv_cache, packed) -> bool:
     """Structural page shape, not tunable: 64-token pages, or _SUBPAGE_SIZES on a
-    linear cache (_shapes_ok requires the packed body), and KV within the staged
-    block-table window."""
+    linear cache (_shapes_ok requires the packed body); the unpacked body also
+    needs KV within the staged block-table window."""
     pages = (_PAGE_SIZE,) if shuffled_kv_cache else (_PAGE_SIZE, *_SUBPAGE_SIZES)
-    return (
-        block_size in pages
-        and (max_seqlen_k + _PAGE_SIZE - 1) // _PAGE_SIZE <= _MAX_KV_TILES
+    return block_size in pages and (
+        packed or (max_seqlen_k + _PAGE_SIZE - 1) // _PAGE_SIZE <= _MAX_KV_TILES
     )
 
 
@@ -668,9 +784,19 @@ def _as_1d_descale(d):
     return d
 
 
-def _geometry_ok(head_size, num_query_heads, num_kv_heads) -> bool:
-    """Fixed head dim and integral GQA (cu_seqlens length is owned by _shapes_ok)."""
-    return head_size == _HEAD_DIM and num_query_heads % num_kv_heads == 0
+def _geometry_ok(
+    head_size, num_query_heads, num_kv_heads, shuffled_kv_cache=False
+) -> bool:
+    """Supported head dim and integral GQA (cu_seqlens length is owned by _shapes_ok)."""
+    if num_query_heads % num_kv_heads:
+        return False
+    if head_size == _HEAD_DIM:
+        return True
+    return (
+        head_size in _PACKED_HEAD_DIMS
+        and not shuffled_kv_cache
+        and num_query_heads // num_kv_heads in _PACKED_BN64_GROUPS
+    )
 
 
 def _no_unsupported_features(
@@ -736,10 +862,16 @@ def _supported(
 
     return (
         _dispatch_mode_ok(window_size, block_table, skip_reduce)
-        and _page_geometry_ok(block_size, max_seqlen_k, shuffled_kv_cache)
+        and _page_geometry_ok(
+            block_size,
+            max_seqlen_k,
+            shuffled_kv_cache,
+            num_query_heads % num_kv_heads == 0
+            and num_query_heads // num_kv_heads in _PACKED_BN64_GROUPS,
+        )
         and _dtypes_ok(q, k, v, out, cu_seqlens_q, seqused_k, block_table)
         and _descales_ok(q_descale, k_descale, v_descale)
-        and _geometry_ok(head_size, num_query_heads, num_kv_heads)
+        and _geometry_ok(head_size, num_query_heads, num_kv_heads, shuffled_kv_cache)
         and _no_unsupported_features(
             softcap, alibi_slopes, qq_bias, q_scales, output_scale
         )
@@ -861,6 +993,7 @@ def flydsl_unified_attention(
     ):
         return None
     block_table = block_table[:num_seqs]
+    head_size = q.shape[2]
     page_size = _PAGE_SIZE if shuffled_kv_cache else k.shape[1]
     num_query_heads = q.shape[1]
     group = num_query_heads // num_kv_heads
@@ -872,7 +1005,13 @@ def flydsl_unified_attention(
     # has none; pa_decode has none either.
     run_only = _flydsl_runtime.run_only
     if run_only and not _aot_built(
-        num_kv_heads, group, page_size, kv_strides, causal, max_seqlen_q == 1
+        head_size,
+        num_kv_heads,
+        group,
+        page_size,
+        kv_strides,
+        causal,
+        max_seqlen_q == 1,
     ):
         return None
 
@@ -900,16 +1039,6 @@ def flydsl_unified_attention(
     # B > 4096) runs on the fmha kernel below as 1-token varlen rows. Auto
     # causal decode reaches here only when forced.
 
-    # One query-length-1 row caps M at (B-1)*S+1, so a larger M has no decode rows.
-    # Possibly mixed: BN64 pads decode rows to full tiles, slower than the fallback.
-    # Non-causal has no fallback, so it stays on FlyDSL.
-    if (
-        causal
-        and max_seqlen_q != 1
-        and not (num_seqs == 1 or q.shape[0] > (num_seqs - 1) * max_seqlen_q + 1)
-    ):
-        return None
-
     out_dtype_str = "f16" if out.dtype == torch.float16 else "bf16"
     target_num_prgms = _num_cu(q.device)
     block_m = _fp8_auto_block_m(
@@ -919,9 +1048,9 @@ def flydsl_unified_attention(
         int(max_seqlen_k),
         target_num_prgms,
     )
-    # Packed BN64 (paged, single-pass, D128; pipeline.py allows groups 1/4/8/16,
-    # only the packing groups 4/8/16 are routed) folds the GQA group into the
-    # 128-row M tile: one workgroup per KV head and 128 // group query tokens.
+    # Packed BN64 (paged; pipeline.py allows groups 1/3/4/6/8/16, only the packing
+    # groups 3/4/6/8/16 are routed) folds the GQA group into the 128-row M tile:
+    # one workgroup per KV head and 128 // group query tokens.
     # Everything else keeps one query head per workgroup.
     bn64_key = {}
     bn64_args = {}
@@ -942,12 +1071,36 @@ def flydsl_unified_attention(
             )
         bn64_key = {
             "batch_chunks": batch_chunks,
-            # A batch filling q at max_seqlen_q per sequence is uniform: rank-major order
-            # is longest-first across it. Host ints only; the kernel re-checks, so a
-            # ragged replay of a captured graph stays correct.
-            "interleaved": bool(causal) and q.shape[0] == int(max_seqlen_q) * num_seqs,
+            "interleaved": _interleaved(
+                num_kv_heads, bool(causal), int(q.shape[0]), int(max_seqlen_q), num_seqs
+            ),
         }
         bn64_args = {"total_q": int(q.shape[0])}
+        # The split choice must not depend on run_only: AOT replays this host code
+        # and enrolls whichever key it picks, so run-only requests the same key.
+        if out_dtype_str == "bf16" and max_seqlen_q > 1:
+            splits, s_cap = _split_plan(
+                num_kv_heads,
+                num_query_heads,
+                head_size,
+                int(q.shape[0]),
+                int(max_seqlen_q),
+                int(max_seqlen_k),
+            )
+            if splits > 1:
+                # Grid y is S_cap; host policy: every tile runs s splits (s_rt = s).
+                bn64_key["num_kv_splits"] = s_cap
+                bn64_args["kv_splits"] = splits
+                workspace = torch.empty(
+                    dualwave_splitk_workspace_elems(
+                        int(q.shape[0]), num_query_heads, s_cap, head_size
+                    ),
+                    dtype=torch.float32,
+                    device=q.device,
+                )
+                if _WS_NAN_FILL:
+                    workspace.fill_(float("nan"))
+                bn64_args["workspace"] = workspace
 
     with torch.cuda.device(q.device.index):
         kernel = _kernel(
@@ -961,6 +1114,7 @@ def flydsl_unified_attention(
             packed_bn64=packed_bn64,
             kv_strides=kv_strides,
             kv_page_size=page_size,
+            head_dim=head_size,
             **bn64_key,
         )
         q_flat, out_flat = _as_i8(q).reshape(-1), out.reshape(-1)
@@ -974,7 +1128,7 @@ def flydsl_unified_attention(
             out_flat,
             num_seqs,
             int(max_seqlen_q),
-            num_kv_heads * _HEAD_DIM if kv_strides is None else kv_strides[1],
+            num_kv_heads * head_size if kv_strides is None else kv_strides[1],
             q.stride(0),
             softmax_scale=float(softmax_scale),
             seq_len_kv=int(max_seqlen_k),

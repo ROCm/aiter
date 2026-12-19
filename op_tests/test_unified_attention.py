@@ -11,7 +11,7 @@ import itertools
 import os
 import subprocess
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from types import ModuleType
 from unittest import mock
@@ -196,8 +196,17 @@ def q8(x):
 
 
 def make_case(
-    query_lens, kv_lens, dtype, causal=True, seed=3, group=H // HKV, page=PAGE
+    query_lens,
+    kv_lens,
+    dtype,
+    causal=True,
+    seed=3,
+    group=H // HKV,
+    page=PAGE,
+    head=D,
+    hkv=HKV,
 ):
+    D, HKV = head, hkv  # shadow the module defaults for this builder
     heads = HKV * group
     g = torch.Generator(device="cuda").manual_seed(seed)
     pages = [max(0, (n + page - 1) // page) for n in kv_lens]
@@ -292,9 +301,10 @@ def measure(candidates, case, want, query_lens, kv_lens, atol=None):
         )
         for q, k in zip(query_lens, kv_lens)
     )
-    flops = 4 * heads * D * pairs
-    nbytes = sum(query_lens) * heads * D * (1 + case["out"].element_size())
-    nbytes += 2 * sum(kv_lens) * HKV * D
+    d, hkv = case["q"].shape[2], case["k"].shape[2]
+    flops = 4 * heads * d * pairs
+    nbytes = sum(query_lens) * heads * d * (1 + case["out"].element_size())
+    nbytes += 2 * sum(kv_lens) * hkv * d
     ret = {"gfx": get_gfx_runtime()}
     for name, fn in candidates.items():
         got = fn()
@@ -313,13 +323,12 @@ PREFILL_CASES = {
     "base": ([512, 256], [512, 256], 16),
     # Uniform short prefill exercises graph capture without host synchronization.
     "small_sq": ([64, 64], [2048, 2048], 16),
-    # Ragged pure prefill: M=970 > (B-1)*S+1=961, so no row can have query length 1.
+    # Ragged pure prefill: no row has query length 1.
     "varlen": ([320, 300, 200, 150], [2048, 5000, 8192, 3000], 16),
     # Ragged causal prefill with partial KV pages.
     "varlen_causal": ([93, 80, 71, 60], [157, 100, 90, 70], 4),
     # Long group-2 paged prefill: 4096 KV tokens = 64 tiles > 48 selects the BM256
-    # tile; group 2 is not a packed-BN64 group. Single sequence also passes the
-    # causal no-decode proof, which the ragged rows cannot.
+    # tile; group 2 is not a packed-BN64 group.
     "long_g2": ([256], [4096], 2),
     **{f"ragged_g{g}": ([93, 17, 41, 9], [157, 0, 70, 1], g) for g in (1, 2, 4, 8, 16)},
 }
@@ -369,9 +378,53 @@ def test_prefill(dtype, causal, kind, layout):
     return ret
 
 
+# FlyDSL-only paths the default sweep misses. Each case forces backend="flydsl"
+# because auto routing sends low-occupancy D128 G3/6 to Triton. Fields:
+# (head, group, hkv, query_lens, kv_lens, page, splits, s_cap). splits forces the packed
+# split-KV count (0 = the shipped rule); s_cap > splits runs the grid wider than the live
+# splits so the marker path and the NaN-filled workspace are exercised.
+FLYDSL_PATH_CASES = {
+    "d256_g4_prefill": (256, 4, 2, [512], [512], 16, 0, 0),
+    "d256_g16_extend": (256, 16, 1, [256], [4096], 64, 0, 0),
+    # Query blocks straddle a 64-token tile boundary, so rows see no key in the last split.
+    "d256_g8_split4_keyless": (256, 8, 1, [512], [3512], 16, 4, 0),
+    "d256_g8_split2_ragged": (256, 8, 2, [333, 1777], [340, 5874], 16, 2, 0),
+    "d256_g8_split4_marker": (256, 8, 1, [512], [3512], 16, 4, 16),
+    "d128_g3_prefill": (128, 3, 2, [256], [1024], 64, 0, 0),
+    "d128_g6_split2": (128, 6, 2, [512], [3512], 64, 2, 0),
+    # Past the 131072-token block-table cap of the default body.
+    "d256_g16_ctx160k": (256, 16, 1, [64], [160000], 64, 0, 0),
+    "d256_g16_ctx131136": (256, 16, 1, [64], [131136], 64, 0, 0),
+    "d256_g16_ctx262144": (256, 16, 1, [64], [262144], 64, 0, 0),
+}
+
+
+@benchmark()
+def test_flydsl_paths(dtype, kind):
+    from aiter.ops.flydsl import unified_attention_kernels as kernels
+
+    head, group, hkv, query_lens, kv_lens, page, splits, s_cap = FLYDSL_PATH_CASES[kind]
+    case = make_case(
+        query_lens, kv_lens, dtype, True, group=group, page=page, head=head, hkv=hkv
+    )
+    want = reference(case, query_lens, kv_lens)
+    call = partial(ua.unified_attention, **case, backend="flydsl")
+    with ExitStack() as stack:
+        if splits:
+            stack.enter_context(
+                mock.patch.object(kernels, "_packed_kv_splits", lambda *a, **k: splits)
+            )
+        if s_cap:
+            stack.enter_context(mock.patch.object(kernels, "_SPLIT_SCAP_FORCE", s_cap))
+            stack.enter_context(mock.patch.object(kernels, "_WS_NAN_FILL", True))
+        ret = measure({"flydsl": call}, case, want, query_lens, kv_lens)
+    assert not torch.isnan(case["out"].float()).any(), kind
+    return ret
+
+
 # 16- and 32-token pages (vLLM ROCM_AITER_FA's cache) run on the packed body only,
 # so these cases use group 8; 64 is the same body's control. Causal batches are
-# uniform in query length (the no-decode proof); KV tails end mid-page. The
+# uniform in query length; KV tails end mid-page. The
 # empty-KV row is non-causal only (bottom-right causal needs kv >= q).
 GEOMETRY_CASES = {
     "single": ([777], [2011]),
@@ -931,24 +984,203 @@ def check_auto_occupancy_guard(dtype):
         label = f"occupancy guard {wgs} WGs on {num_cu} CUs backend={backend}"
         assert called(spies) == {ran}, f"{label}: ran {called(spies)}, expected {ran}"
         compare(want, case["out"], atol, label)
+    # D256 never takes the occupancy decline: an under-filled device still runs FlyDSL.
+    case = make_case([512], [512], dtype, True, group=4, page=16, head=256, hkv=1)
+    want = reference(case, [512], [512])
+    with (
+        mock.patch.object(ua, "_device_info", return_value=("gfx950", 256)),
+        spy_backends() as spies,
+    ):
+        ua.unified_attention(**case, backend=None)
+    assert called(spies) == {"fmha"}, f"D256 occupancy: ran {called(spies)}"
+    compare(want, case["out"], FP8_REL_ERR[dtype] * want.abs().max().item(), "D256 G4")
+    # D128 G3 and G6 are exempt too (forced FlyDSL measured 0.30-0.65x Triton time
+    # there). The CU count is far above the launched grid, so G4 would decline.
+    for group in (3, 6):
+        case = make_case([512], [512], dtype, True, group=group, page=16, hkv=2)
+        want = reference(case, [512], [512])
+        with (
+            mock.patch.object(ua, "_device_info", return_value=("gfx950", 4096)),
+            spy_backends() as spies,
+        ):
+            ua.unified_attention(**case, backend=None)
+        assert called(spies) == {
+            "fmha"
+        }, f"D128 G{group} occupancy: ran {called(spies)}"
+        compare(
+            want,
+            case["out"],
+            FP8_REL_ERR[dtype] * want.abs().max().item(),
+            f"D128 G{group}",
+        )
+
+
+def check_split_count_rule():
+    """CPU spot values of the packed split-KV count and the workspace cap. Hand-computed
+    from the rule, not fitted: a change to its constants must update them deliberately.
+    No kernel launches."""
+    kernels = _kernels()
+    # (num_wgs, max_k, max_q, splits); decode rows are single-pass.
+    for args, want in (
+        ((48, 50000, 1), 1),
+        # tiles 78.1: x = min(10.67, 6.51) = 6.51, log2 2.70 + 0.35 floors to 3
+        ((48, 5000, 512), 8),
+        # tiles 187.5: x = min(32, 15.6) = 15.6, log2 3.97 + 0.35 floors to 4
+        ((16, 12000, 2048), 16),
+        # tiles 750: x = min(5.33, 62.5) = 5.33 (fill target binds), floors to 2
+        ((96, 48000, 2048), 4),
+        # tiles 46.9: x = min(2.56, 3.91) = 2.56, log2 1.36 + 0.35 floors to 1
+        ((200, 3000, 1024), 2),
+        # tiles 1094: x = min(64, 91.1) = 64 -> 2**6, clamped to the S max
+        ((8, 70000, 8192), 16),
+        # tiles 31.25: x = min(1.28, 2.60) = 1.28, log2 0.36 + 0.35 floors to 0
+        ((400, 2000, 512), 1),
+        # prefill, tiles 78.1: x = min(4.27, 6.51) = 4.27, log2 2.09 + 0.35 floors to 2
+        ((120, 5000, 5000), 4),
+    ):
+        got = kernels._packed_kv_splits(*args)
+        assert got == want, f"_packed_kv_splits{args} = {got}, expected {want}"
+    # 528 B rows at head_dim 256: limit is 2**32 // 528 = 8,134,407 rows.
+    for args, want in (
+        ((16, 24000, 24, 256), 8),  # s=16: 9.22M rows over; s=8: 4.61M
+        ((16, 48000, 24, 256), 4),  # s=8: 9.22M rows over; s=4: 4.61M
+        ((16, 48000, 16, 256), 8),  # s=8: 6.14M rows
+        ((8, 512, 24, 256), 8),  # 98K rows, no cap
+        ((2, 10**7, 64, 256), 1),  # s=2: 1.28e9 rows over
+    ):
+        got = kernels._cap_splits_for_workspace(*args)
+        assert got == want, f"_cap_splits_for_workspace{args} = {got}, expected {want}"
+
+
+# sha256 of the sorted, newline-joined D128 AOT job names at 4c5ef7180e (520 jobs, before
+# split-grid coverage and the D256 shapes). Existing artifacts are matched by name, so
+# these must not change.
+_D128_AOT_NAMES_SHA = "b35a75dc92bcb6d1aeaf3b92374581d83c24c5ced8c00aa0b278b722c435abf0"
+
+
+def check_aot_key_parity():
+    """CPU check that the AOT enrollment and the run-only gate agree: job names are
+    unique, the original D128 names are unchanged, every Qwen3.8 D256 shape is built
+    at every page, every split-KV key the router reaches is enrolled, and D128 groups
+    3 and 6 are not. No kernel launches."""
+    import hashlib
+
+    from aiter.aot.flydsl import unified_attention as aot
+    from aiter.ops.flydsl.kernels.flash_attn_func_fp8_gfx950 import (
+        _fp8_rescale_threshold,
+    )
+
+    kernels = _kernels()
+    jobs = aot.default_jobs(256)
+    names = [j["kernel_name"] for j in jobs]
+    assert len(names) == len(set(names)), "duplicate AOT job names"
+    # The original set is the two-length sample of the D128 shapes; D256 names carry _d256.
+    sample = sorted(
+        j["kernel_name"]
+        for j in aot.default_jobs(256, all_splits=False)
+        if j["head_dim"] == 128
+    )
+    assert len(sample) == 520
+    digest = hashlib.sha256("\n".join(sample).encode()).hexdigest()
+    assert digest == _D128_AOT_NAMES_SHA, "D128 AOT job names changed"
+    assert set(sample) <= set(names)
+    assert all("_d256" in j["kernel_name"] for j in jobs if j["head_dim"] == 256)
+
+    def strides_of(layout, hkv, page):
+        return None if layout == "dense" else kernels._packed_kv_strides(hkv, 256, page)
+
+    # Every enrolled D256 job is one the gate serves.
+    for j in jobs:
+        if j["head_dim"] == 256:
+            hkv, page = j["num_kv_heads"], j["page"]
+            strides = strides_of(j["kv_layout"], hkv, page)
+            assert kernels._aot_built(
+                256, hkv, j["group"], page, strides, True, False
+            ), j["kernel_name"]
+    # And every call of a Qwen3.8 shape the gate serves has jobs: each page and layout,
+    # decode included (it reuses the single-pass keys).
+    pages = [(64, "dense"), (64, "packed"), (32, "packed"), (16, "packed")]
+    for (hkv, group), (page, layout) in itertools.product(
+        kernels._AOT_D256_HEADS, pages
+    ):
+        strides = strides_of(layout, hkv, page)
+        for decode in (False, True):
+            assert kernels._aot_built(256, hkv, group, page, strides, True, decode)
+        assert not kernels._aot_built(256, hkv, group, page, strides, False, False)
+        assert any(
+            j["head_dim"] == 256
+            and (j["num_kv_heads"], j["group"], j["page"], j["kv_layout"])
+            == (hkv, group, page, layout)
+            for j in jobs
+        ), (hkv, group, page, layout)
+    assert not kernels._aot_built(256, 1, 6, 16, None, True, False)  # dense sub-page
+    assert not kernels._aot_built(
+        256, 8, 6, 64, None, True, False
+    )  # not a Qwen3.8 shape
+    # D128 groups 3 and 6 stay un-enrolled; the Qwen3-VL shapes stay served.
+    for hkv, group in itertools.product((1, 4), (3, 6)):
+        for strides in (None, kernels._packed_kv_strides(hkv, 128, 64)):
+            for decode in (False, True):
+                assert not kernels._aot_built(
+                    128, hkv, group, 64, strides, True, decode
+                )
+    assert kernels._aot_built(128, 4, 8, 64, None, True, True)
+    assert kernels._aot_built(
+        128, 1, 8, 16, kernels._packed_kv_strides(1, 128, 16), True, False
+    )
+
+    # Every split-KV key the router reaches (max_seqlen_k up to 262144, max_seqlen_q
+    # from 2 up) has a job of the same shape and bucket.
+    built = {
+        (
+            j["head_dim"],
+            j["num_kv_heads"],
+            j["group"],
+            j["batch_chunks"],
+            j["threshold"],
+            j["interleaved"],
+            j["s_cap"],
+        )
+        for j in jobs
+        if j["out_dtype_str"] == "bf16" and j["causal"]
+    }
+    shapes = [(256, h, g) for h, g in kernels._AOT_D256_HEADS]
+    shapes += [(128, 4, g) for g in kernels._AOT_D128_GROUPS]
+    shapes += [(128, h, g) for h, g in kernels._AOT_SUBPAGE_HEADS]
+    for hd, hkv, group in shapes:
+        for chunks in kernels._buckets_for(True):
+            reach = aot._reachable_splits(hkv, group, hd, True, chunks)
+            for (thr, il, s_cap), (mq, tq, kv) in reach.items():
+                assert kernels._split_plan(hkv, hkv * group, hd, tq, mq, kv)[1] == s_cap
+                assert _fp8_rescale_threshold(kv) == thr
+                assert (hd, hkv, group, chunks, thr, il, s_cap) in built, (
+                    hd,
+                    hkv,
+                    group,
+                    chunks,
+                    thr,
+                    il,
+                    s_cap,
+                )
 
 
 def check_auto_precheck(dtype):
-    """Auto routing skips FlyDSL's entry point on another arch and on a causal batch
-    that may hold a length-1 query row; forced FlyDSL is not pre-checked."""
+    """Auto routing skips FlyDSL's entry point on another arch. A causal batch that
+    may hold a length-1 query row runs FlyDSL, auto and forced."""
     from aiter.ops.flydsl import unified_attention as flydsl_entry
 
+    # One CU: the occupancy rule cannot decline, so only the pre-check decides.
     for label, query_lens, arch, backend, ran in (
         ("gfx942 prefill", [256, 256], "gfx942", None, "triton"),
         # 256 rows over 2 sequences of at most 255 may be 255 + 1.
-        ("possible decode row", [255, 1], "gfx950", None, "triton"),
-        ("forced possible decode row", [255, 1], "gfx950", "flydsl", None),
+        ("possible decode row", [255, 1], "gfx950", None, "fmha"),
+        ("forced possible decode row", [255, 1], "gfx950", "flydsl", "fmha"),
     ):
         kv_lens = [1024] * len(query_lens)
         case, want = decode_case(query_lens, kv_lens, dtype, True, "packed")
         case["out"].fill_(float("nan"))
         with (
-            mock.patch.object(ua, "_device_info", return_value=(arch, 256)),
+            mock.patch.object(ua, "_device_info", return_value=(arch, 1)),
             mock.patch.object(
                 flydsl_entry,
                 "unified_attention_flydsl",
@@ -956,25 +1188,18 @@ def check_auto_precheck(dtype):
             ) as entry,
             spy_backends() as spies,
         ):
-            try:
-                ua.unified_attention(**case, backend=backend)
-            except RuntimeError as error:
-                # FlyDSL's own gate declines a possible decode row.
-                assert ran is None and "does not support" in str(error), (label, error)
-            else:
-                assert ran is not None, f"{label}: forced FlyDSL did not decline"
-        if ran is None:
+            ua.unified_attention(**case, backend=backend)
+        if ran == "triton":
+            assert not entry.called, f"{label}: reached the FlyDSL entry point"
+        else:
             assert entry.call_count == 1, f"{label}: entry called {entry.call_count}x"
-            continue
-        assert not entry.called, f"{label}: reached the FlyDSL entry point"
         assert called(spies) == {ran}, f"{label}: ran {called(spies)}, expected {ran}"
         compare(want, case["out"], FP8_REL_ERR[dtype] * want.abs().max().item(), label)
 
 
 def check_bucket_crossings(dtype):
     """Prefill at batch sizes on both sides of each batch_chunks bucket edge. Causal
-    batches are uniform (the no-decode proof rejects a ragged one, which has fewer
-    rows than (B - 1) * S + 1); non-causal ones are ragged with zero-length query
+    batches are uniform; non-causal ones are ragged with zero-length query
     sequences, which exercise the compact-slot scan."""
     for num_seqs in (63, 64, 128):
         for causal in (True, False):
@@ -1332,9 +1557,6 @@ def main():
                 for d, c, k, lay in itertools.product(
                     args.dtype, args.causal, list(PREFILL_CASES), args.layout
                 )
-                # These ragged query lengths do not satisfy the host-only no-decode
-                # proof; exercise them noncausally on FlyDSL.
-                if not (c and k.startswith("ragged"))
             ],
         ),
         (
@@ -1356,6 +1578,11 @@ def main():
             "decode",
             test_decode,
             itertools.product(args.dtype, args.decode_depth, args.layout),
+        ),
+        (
+            "flydsl paths",
+            test_flydsl_paths,
+            itertools.product(args.dtype, list(FLYDSL_PATH_CASES)),
         ),
         # The last of 2**31 / (page * HKV * D) + 1 pages starts at byte offset 2**31;
         # vLLM's per-layer pools are larger still.
@@ -1380,6 +1607,7 @@ def main():
         aiter.logger.info(
             "%s summary (markdown):\n%s", name, df.to_markdown(index=False)
         )
+    check_aot_key_parity()
     for dtype in args.dtype:
         check_triton_only_arg_routing(dtype)
         check_noncausal_decline(dtype)
@@ -1388,6 +1616,7 @@ def main():
         check_subpage_gate(dtype)
         check_auto_occupancy_guard(dtype)
         check_auto_precheck(dtype)
+        check_split_count_rule()
         check_bucket_crossings(dtype)
         check_uniform_capture_ragged_replay(dtype)
     aiter.logger.info(

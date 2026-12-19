@@ -545,12 +545,14 @@ def flydsl_flash_attn_fp8_func(
         else int(fp8_block_m)
     )
     splitk_supported = Sq >= 384 or (cross and not causal)
+    # The split-K workspace is token-indexed: one row per packed query token.
+    _ws_tokens = int(q.shape[0]) if varlen else B * Sq
     if _auto_splits and splitk_supported and not _out_f16:
         _auto = _fp8_auto_kv_splits(
             B, H, Sq, _skv_eff, causal, _num_cu(q.device), block_m=_block_m
         )
         if _auto > 1 and dualwave_splitk_workspace_elems(
-            B, H, Sq, _auto, head_dim=Dv
+            _ws_tokens, H, _auto, head_dim=Dv
         ) * 4 <= (_FP8_AUTOSPLIT_MAX_WS_BYTES):
             num_kv_splits = _auto
 
@@ -563,13 +565,15 @@ def flydsl_flash_attn_fp8_func(
                 f"cross_seqlen={cross}, causal={causal}"
             )
         ws_elems = dualwave_splitk_workspace_elems(
-            B, H, Sq, int(num_kv_splits), head_dim=Dv
+            _ws_tokens, H, int(num_kv_splits), head_dim=Dv
         )
-        if ws_elems >= _FP8_MAX_FLAT_ELEMS:
+        # The split-KV writer addresses the fp32 workspace with a 32-bit byte voffset,
+        # which wraps silently past 2**32 bytes.
+        if ws_elems * 4 > 2**32:
             raise NotImplementedError(
                 f"flydsl_flash_attn_fp8_func: num_kv_splits={int(num_kv_splits)} needs a "
-                f"{ws_elems}-element split-K workspace; the C-ABI packs the dynamic "
-                f"dim as int32 so it must stay under {_FP8_MAX_FLAT_ELEMS}"
+                f"{ws_elems}-element ({ws_elems * 4}-byte) split-K workspace; the writer's "
+                "32-bit byte offset limits it to 4 GiB"
             )
 
     with torch.cuda.device(q.device.index):
