@@ -276,6 +276,11 @@ def run_skinny_gemm_a16w16(input, weight, bias=None, otype=dtypes.bf16):
     return native_skinny_gemm(input, weight, 2, bias=bias, otype=otype)
 
 
+def run_skinny_small_m_gemm_a16w16(input, weight, bias=None, otype=dtypes.bf16):
+    _, native_skinny_gemm, _ = get_native_gemm_funcs()
+    return native_skinny_gemm(input, weight, 3, bias=bias, otype=otype)
+
+
 def run_flydsl_gemm_bf16(
     input,
     weight,
@@ -900,16 +905,24 @@ class GemmA16W16Tuner(GemmCommonTuner):
             return []
         M, N, K = info_keys[2], info_keys[3], info_keys[4]
         _, _, native_is_skinny = get_native_gemm_funcs()
-        if not native_is_skinny(M, N, K, indtype):
-            return []
+        from aiter.tuned_gemm import is_skinny_small_m_shape
+
+        solutions = []
+        if native_is_skinny(M, N, K, indtype):
+            solutions.append((2, run_skinny_gemm_a16w16))
+        if (
+            not has_bias
+            and outdtype == indtype
+            and is_skinny_small_m_shape(M, N, K, indtype, info_keys[0])
+        ):
+            solutions.append((3, run_skinny_small_m_gemm_a16w16))
         rtol, _ = _default_tol(outdtype)
-        info = (info_keys, 2, 0, "sol2", "skinny", is_shuffle)
         return [
             (
-                info,
+                (info_keys, solidx, 0, f"sol{solidx}", "skinny", is_shuffle),
                 generate_data,
                 (M, N, K, indtype, outdtype, scaleAB, is_shuffle, 0, has_bias),
-                run_skinny_gemm_a16w16,
+                run,
                 (["inp", "weights", "bias"], outdtype),
                 dict(run_kwargs),
                 get_gemm_ref,
@@ -919,6 +932,7 @@ class GemmA16W16Tuner(GemmCommonTuner):
                 rtol,
                 rtol,
             )
+            for solidx, run in solutions
         ]
 
     def _get_torch_tasks(

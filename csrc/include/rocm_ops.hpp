@@ -843,6 +843,11 @@ namespace py = pybind11;
           py::arg("out_c"),                                                                     \
           py::arg("N_in"),                                                                      \
           py::arg("CuCount"));                                                                  \
+    m.def("skinny_small_m_bf16",                                                                \
+          &aiter::skinny_small_m_bf16_wrapper,                                                  \
+          py::arg("in_w"),                                                                      \
+          py::arg("in_x"),                                                                      \
+          py::arg("out_y"));                                                                    \
     m.def("LLMM1",                                                                              \
           &aiter::LLMM1,                                                                        \
           "LLMM1(Tensor in_a, Tensor in_b, Tensor! out_c, int rows_per_block) -> "              \
