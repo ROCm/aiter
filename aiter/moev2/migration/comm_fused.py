@@ -113,7 +113,8 @@ def claims(call) -> bool:
         (bucket, topk_ids.shape[1]), dtype=topk_ids.dtype, device="meta"
     )
     op = api.op_call(fused_moe_call)
-    if op is None or not a8w4.claims(op):
+    # The runtime runs the call with `_stage2_override`, like this path.
+    if op is None or not a8w4.claims(op, stage2_override=True):
         return False
     if envs.legacy_tuned_tables() or tuned_table.stale():
         return True  # `paths.route_to_v2` hands it back without reading v2's table
@@ -462,7 +463,11 @@ class CommFusedTemplate(LocalTemplate):
         """The `fused_moe` call padded to `bucket`; NotImplementedError where the a8w4
         path does not claim it."""
         op = api.op_call(self._meta_call(bucket))
-        reason = "not a fused_moe_ call" if op is None else a8w4.why_not(op)
+        reason = (
+            "not a fused_moe_ call"
+            if op is None
+            else a8w4.why_not(op, stage2_override=True)
+        )
         if reason is not None:
             raise NotImplementedError(
                 f"{NAME}: the a8w4 path does not claim the {bucket}-token call: "
