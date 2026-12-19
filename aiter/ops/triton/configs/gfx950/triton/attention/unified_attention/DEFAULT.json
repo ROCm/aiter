@@ -296,6 +296,18 @@
       "num_warps": 2,
       "num_stages": 2,
       "waves_per_eu": 2
+    },
+    "D_LEQ_128.Q_GEQ_5": {
+      "BLOCK_M": 64,
+      "num_warps": 2,
+      "num_stages": 2,
+      "waves_per_eu": 2
+    },
+    "D_LEQ_128.Q_GEQ_9": {
+      "BLOCK_M": 128,
+      "num_warps": 4,
+      "num_stages": 2,
+      "waves_per_eu": 2
     }
   },
   "reduce": {

@@ -1358,16 +1358,32 @@ class AttentionProgram:
             safe_tile_end = (min_causal_pos + 1) // cfg.TILE_SIZE
 
         else:
-            context_len_q_pos_qk = max_seq_prefix_len - 1
-
-            tile_start = 0
-            tile_end = (max_seq_prefix_len + cfg.TILE_SIZE - 1) // cfg.TILE_SIZE
-            # Last tile is almost never safe
-            safe_tile_end = tile_end - 1
             query_pos_qk = gl.convert_layout(
                 query_pos, gl.SliceLayout(1, cfg.qk_layout)
             )[:, None]
             query_mask_qk = gl.convert_layout(query_mask, cfg.qk_layout)
+            if cfg.SLIDING_WINDOW > 0:
+                qpos_lo = q_block_local_idx * cfg.BLOCK_Q
+                qpos_hi = gl.minimum(
+                    qpos_lo + (cfg.BLOCK_M - 1) // cfg.NUM_QUERIES_PER_KV,
+                    cur_batch_query_len - 1,
+                )
+                first_allowed_key = context_len + qpos_lo - cfg.SLIDING_WINDOW + 1
+                last_allowed_key = gl.minimum(
+                    context_len + qpos_hi + cfg.SLIDING_WINDOW - 1,
+                    max_seq_prefix_len - 1,
+                )
+                tile_start = gl.maximum(0, first_allowed_key // cfg.TILE_SIZE)
+                tile_end = gl.minimum(
+                    (last_allowed_key // cfg.TILE_SIZE) + 1, num_tiles
+                )
+                context_len_q_pos_qk = context_len + query_pos_qk
+            else:
+                context_len_q_pos_qk = max_seq_prefix_len - 1
+                tile_start = 0
+                tile_end = (max_seq_prefix_len + cfg.TILE_SIZE - 1) // cfg.TILE_SIZE
+            # Last tile is almost never safe
+            safe_tile_end = tile_end - 1
 
         # Split-KV: carve the sequence as reduce_segments does, so every query
         # block of a sequence agrees on the split boundaries
@@ -1477,14 +1493,23 @@ class AttentionProgram:
             ]
         )
 
-        if self.cfg.SLIDING_WINDOW > 0:
-            # keys lo..ctx are visible; one unsigned compare covers both bounds
-            lo = self.context_len_q_pos_qk - (self.cfg.SLIDING_WINDOW - 1)
-            seq_mask = (seq_offset - lo).to(
-                gl.uint32, bitcast=True
-            ) < self.cfg.SLIDING_WINDOW
+        if self.cfg.CAUSAL:
+            if self.cfg.SLIDING_WINDOW > 0:
+                # keys lo..ctx are visible; one unsigned compare covers both bounds
+                lo = self.context_len_q_pos_qk - (self.cfg.SLIDING_WINDOW - 1)
+                seq_mask = (seq_offset - lo).to(
+                    gl.uint32, bitcast=True
+                ) < self.cfg.SLIDING_WINDOW
+            else:
+                seq_mask = seq_offset < (self.context_len_q_pos_qk + 1)
         else:
-            seq_mask = seq_offset < (self.context_len_q_pos_qk + 1)
+            seq_mask = seq_offset < self.query_block_end
+            if self.cfg.SLIDING_WINDOW > 0:
+                seq_mask = (
+                    seq_mask
+                    & ((self.context_len_q_pos_qk - seq_offset) < self.cfg.SLIDING_WINDOW)
+                    & ((seq_offset - self.context_len_q_pos_qk) < self.cfg.SLIDING_WINDOW)
+                )
         if self.cfg.BIDIRECTIONAL_QUERY_BLOCK:
             seq_mask |= (seq_offset >= self.context_len) & (
                 seq_offset < self.query_block_end
@@ -2081,7 +2106,7 @@ def _unified_attention_gluon_kernel(
         if BIDIRECTIONAL_QUERY_BLOCK:
             max_seq_prefix_len = seq_len
     else:
-        max_seq_prefix_len = seq_len
+        max_seq_prefix_len = gl.maximum(1, seq_len)
 
     pgm = AttentionProgram.initialize(
         cfg,
