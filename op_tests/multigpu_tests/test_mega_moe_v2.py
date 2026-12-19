@@ -28,7 +28,8 @@ concurrency (_ci_rows). DeepSeek-V4-Pro A8W4: concurrency 128 (small-input route
 layers, and skewed (hot experts: the combine reads FP8 and BF16 rows); concurrency 4096 (large-input route),
 uniform and skewed; a CUDA graph over both layers replayed against eager. DeepSeek-V4.1-Flash A8W4 and A4W4:
 concurrency 128 (small-input route) and 1024 (large-input route), each uniform and skewed; on A8W4 each uniform
-call again with shared_in, against its output + the dense shared expert bit for bit. The V4.1-Flash DSpark
+call again with shared_in, against its output + the shared expert alone (zero routing weights) bit for bit, that
+within 0.02 relL2 of the dense shared expert (bit-exact ranks counted). The V4.1-Flash DSpark
 draft MoE (128 experts, topk 3): the BF16 return of every route (configs) and a skewed concurrency-128 call, no
 rank sending FP8 rows; A4W4 under the combine_wire="fp8" opt-in: the FP8 rows of its large-input configs and a
 skewed call on that route. Muse Spark EP8 A4W4 (separated W1, post-GEMM2 RMSNorm, see --suite norm): uneven
@@ -50,8 +51,8 @@ with -1 slots.
     # reference:
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network kimi_k3_route --quant a4w4 \
         --mtpr 32768 --check-time-acc --time-bs 16384,16385,32768
-    # an FP8 shared expert (shared_in) against routed + dense (bit for bit where the tiles reproduce the dense
-    # kernels, else within their rounding), and timed; a network past its limits raises ValueError:
+    # an FP8 shared expert (shared_in) against routed + dense (within the dense chain's rounding, bit-exact calls
+    # counted), and timed; a network past its limits raises ValueError:
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network v41_flash --mtpr 4096 --shared-in-only
     # MiniMax-M3.1 EP4 (SwiGLU-OAI), every built route on a BF16 combine wire:
     torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite routes --network m31 --mtpr 1024 \
@@ -2046,8 +2047,9 @@ def _env(name, value):
             os.environ[name] = prev
 
 
-# forward(shared_in=) where the dense tuned gate_up kernel's K split is not one the tiles reproduce: the tiles' own
-# order, within the dense chain's rounding (relL2 of the shared expert alone, zero routing weights, against dense).
+# forward(shared_in=): the shared expert alone (zero routing weights) within this relL2 of its dense launches; bit
+# for bit where MegaMoE's table's K split is the dense tuned gate_up kernel's and the dense down kernel is unsplit
+# (counted, not asserted).
 _SHARED_IN_RTOL = 2e-2
 
 
@@ -2055,28 +2057,18 @@ def _mismatches(a, b):
     return int((a.view(torch.int16) != b.view(torch.int16)).sum().item())
 
 
-def _shared_in_exact(moe, n):
-    """Whether forward(shared_in=) of ``n`` rows gives routed + dense bit for bit: the dense tuned gate_up kernel's
-    split is one the tiles reproduce (shared_expert.dense_gate_up_ksplit) and its down kernel unsplit.
-    """
-    from aiter.ops.flydsl.kernels.mega_moe.shared_expert import (
-        SHARED_KSPLITS,
-        dense_kernel_ksplit,
-    )
-
-    return (
-        dense_kernel_ksplit(n, 2 * moe.inter_dim, moe.model_dim) in SHARED_KSPLITS
-        and dense_kernel_ksplit(n, moe.model_dim, moe.inter_dim) == 1
-    )
+def _local_rel_l2(output, reference):
+    """Relative L2 error on this rank alone (_rel_l2 is a collective)."""
+    err = output.float() - reference.float()
+    return (err.norm() / reference.float().norm().clamp_min(1e-12)).item()
 
 
 def _routes_shared_in(ctx, args):
-    """shared_in: forward(shared_in=S) == forward() + dense(S), and with zero routing weights == dense(S), on every
-    route and rank count (uneven and idle ranks), computed in the kernels: bit for bit where the tiles reproduce the
-    dense kernels (_shared_in_exact), else forward(shared_in=S) == forward() + the zero-weight output bit for bit and
-    that output (the shared expert alone) within _SHARED_IN_RTOL of dense(S); every output finite. A network past
-    the shared expert's limits (shared_in_limit_violation) raises ValueError on every rank. Times the call against
-    routed + dense."""
+    """shared_in: on every route and rank count (uneven and idle ranks), computed in the kernels, forward(shared_in=S)
+    == forward() + the zero-weight output (the shared expert alone) bit for bit, that output within _SHARED_IN_RTOL
+    of dense(S) (the calls it matches bit for bit counted), every output finite. A network past the shared
+    expert's limits (shared_in_limit_violation) raises ValueError on every rank. Times the call against routed +
+    dense."""
     from aiter.ops.flydsl.kernels.mega_moe.weights import shared_in_limit_violation
 
     moe, rank, world, device = ctx.moe, ctx.rank, ctx.world, ctx.device
@@ -2104,7 +2096,7 @@ def _routes_shared_in(ctx, args):
     if violation is not None:
         rows_cases = rows_cases[:1]
     ctx.bind(0, 0)
-    bad = exact_calls = close_calls = raised = 0
+    bad = calls = exact_calls = raised = 0
     worst = 0.0
     for i, rows in enumerate(rows_cases):
         n, max_tokens = rows[rank], max(rows)
@@ -2139,23 +2131,18 @@ def _routes_shared_in(ctx, args):
             bad += _mismatches(out, routed)
             continue
         shared = dense(s_in)
-        # A NaN or Inf in routed, alone or shared reaches out through the equalities below, or rel.
+        calls += 1
+        # A NaN or Inf in routed, alone or shared reaches out through the equality below, or rel.
         bad += int(not torch.isfinite(out).all().item())
-        if _shared_in_exact(moe, n):
-            exact_calls += 1
-            bad += _mismatches(out, routed + shared) + _mismatches(alone, shared)
-        else:
-            close_calls += 1
-            # The combine adds the kernel's shared rows, the same whatever the routing weights.
-            bad += _mismatches(out, routed + alone)
-            # Rank-local (ranks differ in which calls are exact): _rel_l2 is a collective.
-            err = alone.float() - shared.float()
-            rel = (err.norm() / shared.float().norm().clamp_min(1e-12)).item()
-            worst = max(worst, rel)
-            bad += int(not rel <= _SHARED_IN_RTOL)  # NaN fails
-    totals = torch.tensor([bad, exact_calls, close_calls, raised], device=device)
+        # The combine adds the kernel's shared rows, the same whatever the routing weights.
+        bad += _mismatches(out, routed + alone)
+        rel = _local_rel_l2(alone, shared)
+        worst = max(worst, rel)
+        bad += int(not rel <= _SHARED_IN_RTOL)  # NaN fails
+        exact_calls += _mismatches(alone, shared) == 0
+    totals = torch.tensor([bad, calls, exact_calls, raised], device=device)
     dist.all_reduce(totals)
-    bad, exact_calls, close_calls, raised = (int(v) for v in totals.tolist())
+    bad, calls, exact_calls, raised = (int(v) for v in totals.tolist())
     worst_t = torch.tensor([worst], device=device)
     dist.all_reduce(worst_t, op=dist.ReduceOp.MAX)
     if violation is not None:
@@ -2172,8 +2159,8 @@ def _routes_shared_in(ctx, args):
     ok = bad == 0
     if rank == 0:
         print(
-            f"[SHARED_IN] cases={len(rows_cases)} bit-exact rank calls={exact_calls} rank calls within "
-            f"{_SHARED_IN_RTOL} relL2={close_calls} (worst {worst_t.item():.2e}) failures={bad} "
+            f"[SHARED_IN] cases={len(rows_cases)} rank calls={calls} bit-exact={exact_calls} worst relL2="
+            f"{worst_t.item():.2e} (limit {_SHARED_IN_RTOL}) failures={bad} "
             f"{'PASS' if ok else 'FAIL'}",
             flush=True,
         )
@@ -2596,9 +2583,10 @@ def _ci_v4_pro(ctx, args):
 
 def _ci_v41_flash(ctx, args):
     """Concurrency 128 (small-input route) and 1024 (large-input route), each uniform and skewed. On A8W4 each
-    uniform call again with shared_in: its output + dense(shared_in) bit for bit (on these rows the tiles reproduce
-    V4.1-Flash's dense kernels, _shared_in_exact), the shared add of the cross-rank combine; dense(shared_in)
-    without the AOT call warm-up.
+    uniform call again with shared_in: its output == the routed output + the shared expert alone (a zero-weight
+    call, on every rank: forward is collective) bit for bit, the shared add of the cross-rank combine; the shared
+    expert alone within _SHARED_IN_RTOL of dense(shared_in), computed without the AOT call warm-up (the ranks it
+    matches bit for bit counted).
     """
     shared_in = dense = None
     if args.quant == "a8w4":
@@ -2611,14 +2599,33 @@ def _ci_v41_flash(ctx, args):
         if shared_in is None:
             continue
         s_in = shared_in(x)
-        fused = _routed(ctx.moe, x, w, ids, max(rows), route, shared_in=s_in)
-        # AITER_FLYDSL_AOT_WARM_UP=0: the dense reference builds the GEMM kernels of its own rows only, not the
-        # tuned table of each shape at every M (most of a minute cold).
-        with _env("AITER_FLYDSL_AOT_WARM_UP", "0"):
-            bad = _mismatches(fused, out + dense(s_in)) if rows[ctx.rank] else 0
-        bad = int(_reduce_float(bad, ctx.device, dist.ReduceOp.SUM))
+        # A forward may return a view of the combine buffer, which the next one overwrites.
+        fused = _routed(ctx.moe, x, w, ids, max(rows), route, shared_in=s_in).clone()
+        zero = torch.zeros_like(w)
+        alone = _routed(ctx.moe, x, zero, ids, max(rows), route, shared_in=s_in).clone()
+        bad = failed = exact = 0
+        rel = 0.0
+        has_rows = int(rows[ctx.rank] > 0)
+        if has_rows:
+            # AITER_FLYDSL_AOT_WARM_UP=0: the dense reference builds the GEMM kernels of its own rows only, not
+            # the tuned table of each shape at every M (most of a minute cold).
+            with _env("AITER_FLYDSL_AOT_WARM_UP", "0"):
+                shared = dense(s_in)
+            bad = _mismatches(fused, out + alone)
+            rel = _local_rel_l2(alone, shared)
+            finite = torch.isfinite(fused).all().item()
+            # Folded before the reduce: a NaN rel does not survive a MAX.
+            failed = int(bad > 0 or not finite or not rel <= _SHARED_IN_RTOL)
+            exact = int(_mismatches(alone, shared) == 0)
+        counts = torch.tensor([bad, failed, exact, has_rows], device=ctx.device)
+        dist.all_reduce(counts)
+        bad, failed, exact, has_rows = (int(v) for v in counts.tolist())
+        rel = _reduce_float(rel, ctx.device, dist.ReduceOp.MAX)
         _ci_report(
-            ctx, bad == 0, f"{route} shared_in rows={list(rows)} bad_elements={bad}"
+            ctx,
+            failed == 0,
+            f"{route} shared_in rows={list(rows)} failed_ranks={failed} bad_elements={bad} "
+            f"relL2_max={rel:.2e} bit_exact_ranks={exact}/{has_rows}",
         )
     _ci_hot(ctx, args, CI_V41_SMALL_ROWS, args.seed + 8)
     _ci_call(ctx, args, CI_V41_LARGE_ROWS, ROUTE_LARGE_M, args.seed + 10, hot=True)

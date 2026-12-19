@@ -12,9 +12,11 @@ give the bits of the dense launches the model runs otherwise:
   GEMM2  that activation x down [model_dim, inter] -> BF16 rows.
 
 Both run ``gemm_ring._Ring`` (``kt`` 128-K steps, the weights as the scaled MFMA's operand A,
-zero-initialized accumulators, K ascending: the order of the dense group-32 MXFP8 kernels). A
-split-K N dense GEMM (N in SHARED_KSPLITS) is reproduced as ``p0 + p1 + ... + p(N-1)``; another dense kernel
-runs unsplit (dense_gate_up_ksplit), within the dense chain's rounding. The activation arithmetic is that of
+zero-initialized accumulators, K ascending: the order of the dense group-32 MXFP8 kernels). GEMM1 runs the K
+split of MegaMoE's table (shared_gate_up_ksplit), split N (in SHARED_KSPLITS) as ``p0 + p1 + ... + p(N-1)``.
+While that table is in sync with the dense tuned table (op_tests/sync_mega_moe_shared_ksplits.py), a call whose
+dense gate_up kernel is one the tiles reproduce and whose dense down kernel is unsplit gets the dense launches'
+bits; any other is within the dense chain's rounding. The activation arithmetic is that of
 ``silu_mul_mxfp8`` (gate / up rounded to BF16, the clamp, ``1 / (1 + exp(-x))`` as the device
 library expands it, group amax floored at 1e-10, E8M0 = ceil_pow2(amax / 448)), which the dense
 ``silu_and_mul`` + group-32 quant give bit for bit; it runs with FP32 denormals flushed, as that
@@ -23,9 +25,6 @@ kernel does. The arithmetic helpers and the epilogue order follow ROCm/aiter#849
 It runs for every layout within the fused kernels' limits and the shared expert's own
 (weights.shared_in_limit_violation); an m-tile is 32 or 64 rows (``default_shared_tile``), or a tuned 128.
 """
-
-import logging
-import re
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -52,16 +51,16 @@ from .gemm_ring import (
     load_all,
 )
 from .mega_moe_config import FUSED_TOKEN_BUCKETS, nearest_token_bucket
+from .shared_ksplit_table import GATE_UP_KSPLITS
 
 __all__ = [
     "SHARED_KSPLITS",
     "SHARED_ROWS",
     "SHARED_TILES",
     "default_shared_tile",
-    "dense_gate_up_ksplit",
-    "kernel_name_ksplit",
     "make_shared_gemm1",
     "make_shared_gemm2",
+    "shared_gate_up_ksplit",
     "shared_ksplits",
     "shared_lds_bytes",
     "shared_units",
@@ -109,7 +108,8 @@ _TILE_LARGE_FROM = 128
 SHARED_TILES = (_TILE_SMALL, _TILE_LARGE)
 # GEMM1 K splits the tiles run (a split-K N dense gate_up GEMM: p0 + p1 + ... over its N K-contiguous slices): the
 # splits of V4.1-Flash's 40 128-K steps the dense kernels take (decsk: 2, 4 or 5), each for a model_dim whose 128-K
-# steps it divides (shared_ksplits). A partial sum accumulated from +0 is never -0, so the split-K workspace's
+# steps it divides into slices the ring holds (shared_ksplits); MegaMoE's table picks one a call
+# (shared_gate_up_ksplit). A partial sum accumulated from +0 is never -0, so the split-K workspace's
 # ((0 + p0) + p1) + ... has the same bits.
 SHARED_KSPLITS = (1, 2, 4, 5)
 
@@ -119,123 +119,43 @@ def default_shared_tile(rows):
     return _TILE_LARGE if rows >= _TILE_LARGE_FROM else _TILE_SMALL
 
 
-def shared_variants(bucket, mtpr, model_dim, inter_dim):
-    """(GEMM1 K split, tile) of the shared_in kernels a small-input token bucket may launch, for the AOT preload:
-    for each of its rows (those nearest_token_bucket maps to it, at most ``mtpr``) its tile with the split
-    dense_gate_up_ksplit reads off the dense tuned table for that row count; each tile with every split of
-    ``model_dim`` (shared_ksplits) where the table cannot be read (no chip to look it up for).
+def shared_gate_up_ksplit(rows, model_dim, inter_dim, num_cu):
+    """GEMM1's K split for a ``rows``-row call on a ``num_cu``-CU device: MegaMoE's table
+    (GATE_UP_KSPLITS, synced from the dense tuned gate_up kernels the tiles reproduce), else 1.
     """
-    rows = [
-        r
-        for r in range(1, mtpr + 1)
-        if nearest_token_bucket(r, FUSED_TOKEN_BUCKETS) == bucket
-    ]
-    try:
-        pairs = {
-            (dense_gate_up_ksplit(r, model_dim, inter_dim), default_shared_tile(r))
-            for r in rows
+    for first, last, split in GATE_UP_KSPLITS.get((num_cu, model_dim, inter_dim), ()):
+        if first <= rows <= last:
+            return split
+    return 1
+
+
+def shared_variants(bucket, mtpr, model_dim, inter_dim, num_cu):
+    """(GEMM1 K split, tile) of the shared_in kernels a small-input token bucket may launch on a ``num_cu``-CU
+    device, for the AOT preload: for each of its rows (those nearest_token_bucket maps to it, at most ``mtpr``) its
+    split (shared_gate_up_ksplit) and its tile.
+    """
+    return sorted(
+        {
+            (
+                shared_gate_up_ksplit(r, model_dim, inter_dim, num_cu),
+                default_shared_tile(r),
+            )
+            for r in range(1, mtpr + 1)
+            if nearest_token_bucket(r, FUSED_TOKEN_BUCKETS) == bucket
         }
-    except (
-        RuntimeError
-    ):  # the chip info (gfx, CU count) the table is keyed by cannot be read
-        tiles = {default_shared_tile(r) for r in rows}
-        return sorted(
-            (split, tile) for split in shared_ksplits(model_dim) for tile in tiles
-        )
-    return sorted(pairs)
-
-
-# Dense group-32 MXFP8 kernel families whose split-K <N> kernels add N partial sums of K-contiguous slices, each
-# accumulated from zero over its 128-K steps in ascending K with the 16x16x128 scaled MFMA (unsplit: N = 1): the
-# order the tiles reproduce. op_tests/test_mega_moe_shared_expert.py checks the tiles bit for bit against the dense
-# launches over the V4.1-Flash tuned rows. Another family or split syntax is not assumed to match (0).
-_SPLIT_K_NAME = re.compile(r"^flydsl_(?:mxpsh|bmm_mxfp8_mfma)_.*?_sk(\d+)(?:_|$)")
-_REPORTED_NAMES = set()
+    )
 
 
 def shared_ksplits(model_dim, splits=SHARED_KSPLITS):
-    """The K splits of ``splits`` GEMM1's tiles run for ``model_dim``: those whose slices are whole 128-K steps."""
-    return tuple(split for split in splits if model_dim % (_STEP_K * split) == 0)
-
-
-def kernel_name_ksplit(name):
-    """The K split of the dense kernel ``name`` (a tuned row's kernelName) when the tiles reproduce it, else 0.
-
-    flydsl_mxpsh_* / flydsl_bmm_mxfp8_mfma_*: their ``_sk<N>``. flydsl_mxfp8_8w_*: 1 without ``_ns<N>``; with it
-    (N > 1) the tail columns' K is split through an FP32 workspace and a reduce, another order: 0.
-    flydsl_mxfp8_4w_*: 1 (the kernel has no K split). flydsl_mxfp8_kw_*: its ``_kw<N>`` (K-wave w sums the
-    w-th of N K-contiguous slices, the K-waves' sums are added in wave order). flydsl_mxfp8_decsk_*: its
-    ``_sk<N>`` when N is one of SHARED_KSPLITS (workgroup split s sums the s-th of N K-contiguous slices, the
-    splits' sums are added in split order), else 0.
+    """The K splits of ``splits`` GEMM1's tiles run for ``model_dim``: those whose slices are whole 128-K steps, at
+    least _NB1 of them (the stages of GEMM1's default ring, the deepest a route runs).
     """
-    name = str(name)
-    if name.startswith("flydsl_mxfp8_kw_"):
-        from aiter.ops.flydsl.gemm_a8w8_mxfp8_decode import (
-            parse_mxfp8_kwave_kernel_name,
-        )
-
-        cfg = parse_mxfp8_kwave_kernel_name(name)
-        return cfg["k_waves"] if cfg is not None else 0
-    if name.startswith("flydsl_mxfp8_decsk_"):
-        from aiter.ops.flydsl.gemm_a8w8_mxfp8_decode import (
-            parse_mxfp8_decsk_kernel_name,
-        )
-
-        cfg = parse_mxfp8_decsk_kernel_name(name)
-        split = cfg["split_k"] if cfg is not None else 0
-        return split if split in SHARED_KSPLITS else 0
-    if name.startswith("flydsl_mxfp8_4w_"):
-        from aiter.ops.flydsl.gemm_a8w8_mxfp8_4wave import (
-            parse_mxfp8_4wave_kernel_name,
-        )
-
-        return 1 if parse_mxfp8_4wave_kernel_name(name) is not None else 0
-    if name.startswith("flydsl_mxfp8_8w_"):
-        from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import (
-            parse_mxfp8_8wave_kernel_name,
-        )
-
-        cfg = parse_mxfp8_8wave_kernel_name(name)
-        return 1 if cfg is not None and cfg["n_split"] == 1 else 0
-    m = _SPLIT_K_NAME.match(name)
-    return int(m.group(1)) if m else 0
-
-
-def dense_kernel_ksplit(rows, n, k):
-    """The K split of the kernel AITER's dense group-32 MXFP8 GEMM on (16, 16)-preshuffled weights runs for
-    ``rows x k -> n`` (32x32 weight scales): ``kernel_name_ksplit`` of the tuned row the dense launch takes
-    (aiter.ops.gemm_op_a8w8.get_mxscale_bpreshuffle_config). 0: no tuned row (a heuristic kernel) or a kernel the
-    tiles are not known to reproduce (logged once a name).
-    """
-    from aiter.ops.gemm_op_a8w8 import get_mxscale_bpreshuffle_config
-
-    row = get_mxscale_bpreshuffle_config(int(rows), int(n), int(k), "32x32")
-    if row is None:
-        return 0
-    name = str(row.get("kernelName", ""))
-    split = kernel_name_ksplit(name)
-    if split == 0 and name not in _REPORTED_NAMES:
-        _REPORTED_NAMES.add(name)
-        logging.getLogger("aiter").info(
-            "[MegaMoE shared_in] rows=%d n=%d k=%d: dense kernel %r is not one the shared tiles reproduce; "
-            "those calls run the tiles unsplit (not bit for bit the dense launches)",
-            rows,
-            n,
-            k,
-            name,
-        )
-    return split
-
-
-def dense_gate_up_ksplit(rows, model_dim, inter_dim, splits=SHARED_KSPLITS):
-    """The K split GEMM1's tiles run for a ``rows``-row call: the split of the dense tuned gate_up kernel when it
-    is one of ``splits`` that ``model_dim`` takes (shared_ksplits; with an unsplit dense down kernel the tiles then
-    give the dense launches' bits), else 1
-    (an untuned shape, or a kernel the tiles do not reproduce: the tiles' own order, within the dense chain's
-    rounding). Read from AITER's live tuned table: a re-tuned row moves the split, never the fused path.
-    """
-    split = dense_kernel_ksplit(rows, 2 * inter_dim, model_dim)
-    return split if split in shared_ksplits(model_dim, splits) else 1
+    steps = model_dim // _STEP_K
+    return tuple(
+        split
+        for split in splits
+        if model_dim % (_STEP_K * split) == 0 and steps // split >= _NB1
+    )
 
 
 def shared_lds_bytes(

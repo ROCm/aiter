@@ -7,16 +7,18 @@ The kernels' numbers are checked on GPUs by op_tests/test_mega_moe_shared_expert
 launches and FP32, one GPU) and op_tests/multigpu_tests/test_mega_moe_v2.py --suite routes (its [SHARED_IN] check).
 """
 
+import ast
 import contextlib
-import csv
 import dataclasses
-import os
+import fnmatch
 import types
+from pathlib import Path
 
 import pytest
+from mori_stand_in import install_mori_stand_in
 
 pytest.importorskip("flydsl", reason="MegaMoE is built with FlyDSL")
-pytest.importorskip("mori.shmem", reason="MegaMoE's runtime imports mori")
+install_mori_stand_in()
 
 import torch
 
@@ -24,9 +26,13 @@ from aiter.aot.flydsl import aot_cache
 from aiter.aot.flydsl.sources import AOT_CACHES
 from aiter.ops.flydsl.kernels.mega_moe import mega_moe_large_m as large
 from aiter.ops.flydsl.kernels.mega_moe import mega_moe_small_m as small
-from aiter.ops.flydsl.kernels.mega_moe import shared_expert
+from aiter.ops.flydsl.kernels.mega_moe import shared_expert, shared_ksplit_table
 from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+    FUSED_INTER_DIM_ALIGN,
+    FUSED_MAX_MODEL_DIM,
+    FUSED_MODEL_DIM_ALIGN,
     FUSED_TOKEN_BUCKETS,
+    LARGE_M_MTPRS,
     nearest_token_bucket,
     select_fused_config,
 )
@@ -155,119 +161,59 @@ def test_input_contract():
 
 
 @pytest.mark.parametrize(
-    "gate_up, expected",
-    [(1, 1), (2, 2), (4, 4), (5, 5), (3, 1), (8, 1), (0, 1)],
+    "model_dim, splits",
+    [(5120, (1, 2, 4, 5)), (7168, (1, 2, 4)), (1536, (1, 2)), (512, (1,))],
 )
-def test_dense_split_follows_the_tuned_table(monkeypatch, gate_up, expected):
-    def split(rows, n, k):
-        assert (n, k) == (2 * INTER_DIM, MODEL_DIM)
-        return gate_up
-
-    monkeypatch.setattr(shared_expert, "dense_kernel_ksplit", split)
-    assert shared_expert.dense_gate_up_ksplit(48, MODEL_DIM, INTER_DIM) == expected
-    narrow = expected if expected in (1, 2) else 1
-    assert (
-        shared_expert.dense_gate_up_ksplit(48, MODEL_DIM, INTER_DIM, (1, 2)) == narrow
-    )
-
-
-def _no_chip(*args):
-    raise RuntimeError("no gfx arch")
-
-
-@pytest.mark.parametrize("model_dim, splits", [(5120, (1, 2, 4, 5)), (7168, (1, 2, 4))])
-def test_ksplits_divide_the_k_steps(monkeypatch, model_dim, splits):
-    """The tiles run a K split whose slices are whole 128-K steps (V4-Pro's 56 take no 5); the preload builds those
-    where the dense tuned table cannot be read."""
+def test_ksplits_divide_the_k_steps(model_dim, splits):
+    """The tiles run a K split whose slices are whole 128-K steps (V4-Pro's 56 take no 5), at least as many as
+    GEMM1's ring has stages (1536's 12 take no 4: 3 a slice)."""
     assert shared_expert.shared_ksplits(model_dim) == splits
-    for dense in (*shared_expert.SHARED_KSPLITS, 3):
-        monkeypatch.setattr(shared_expert, "dense_kernel_ksplit", lambda *a, d=dense: d)
-        expected = dense if dense in splits else 1
-        assert shared_expert.dense_gate_up_ksplit(48, model_dim, INTER_DIM) == expected
-    monkeypatch.setattr(shared_expert, "dense_gate_up_ksplit", _no_chip)
-    variants = shared_expert.shared_variants(64, 512, model_dim, INTER_DIM)
-    assert {split for split, _ in variants} == set(splits)
 
 
-@pytest.mark.parametrize(
-    "name, expected",
-    [
-        ("flydsl_bmm_mxfp8_mfma_t48x64x512_w1x4_nb4_sk2_bd2_xcd", 2),
-        ("flydsl_bmm_mxfp8_mfma_t16x32x256_w1x1_nb8_sk1_bd3_nt_sps", 1),
-        ("flydsl_bmm_mxfp8_mfma_t16x16x256_w1x1_nb6_sk4_nt_sps", 4),
-        ("flydsl_mxpsh_96x128x256_F8_F8_B16_w0_x4_sk1_pf", 1),
-        ("flydsl_mxpsh_16x32x512_F8_F8_B16_w0_x0_sk1_pf_nt", 1),
-        ("flydsl_mxfp8_8w_256x256x128_F8_F8_B16_4x4", 1),
-        # The 8-wave kernel's K split of its tail columns (an FP32 workspace and a reduce): another order.
-        ("flydsl_mxfp8_8w_256x256x128_F8_F8_B16_2x8_ns4", 0),
-        ("flydsl_mxfp8_8w_256x256x128_F8_F8_B16_4x4_ks2", 0),  # not an 8-wave name
-        ("flydsl_mxfp8_4w_256x256x128_F8_F8_B16_xcd1_nt", 1),
-        ("flydsl_mxfp8_4w_256x256x128_F8_F8_B16_xcd0", 1),
-        ("flydsl_mxfp8_4w_256x256x128_F8_F8_B16_xcd1_sk2", 0),  # not a 4-wave name
-        # The K-wave decode kernel: its K-waves' slices, summed in wave order.
-        ("flydsl_mxfp8_kw_48x96_kw4_d3_F8_F8_B16", 4),
-        ("flydsl_mxfp8_kw_96x96_kw2_d2_F8_F8_B16", 2),
-        ("flydsl_mxfp8_kw_48x96_kw4_d3_F8_F8_F32", 0),  # not a K-wave name
-        # The decode split-K kernel: its workgroups' slices, summed in split order; 8 splits the tiles do not run.
-        ("flydsl_mxfp8_decsk_t32x128x128_w1x4_sk4_bd2", 4),
-        ("flydsl_mxfp8_decsk_t64x128x128_w1x4_sk4_bd2", 4),
-        ("flydsl_mxfp8_decsk_t64x128x128_w1x4_sk2_bd2", 2),
-        ("flydsl_mxfp8_decsk_t80x128x128_w1x4_sk2_bd2", 2),
-        ("flydsl_mxfp8_decsk_t48x192x128_w1x4_sk5_bd2", 5),
-        ("flydsl_mxfp8_decsk_t48x192x128_w1x4_sk8_bd2", 0),
-        ("flydsl_mxfp8_decsk_t64x128x256_w1x4_sk4_bd2", 0),  # not a decsk name
-        # A family the tiles are not checked against.
-        ("flydsl_newfamily_t16x32x128_sk1", 0),
-        ("some_kernel_without_a_split", 0),
-        ("", 0),
-    ],
-)
-def test_dense_split_names(monkeypatch, name, expected):
-    import aiter.ops.gemm_op_a8w8 as gemm
-
-    assert shared_expert.kernel_name_ksplit(name) == expected
+def _table(monkeypatch, *ranges):
+    """MegaMoE's K split table holding ``ranges`` (first_row, last_row, split) of V4.1-Flash's layout at 256 CUs."""
     monkeypatch.setattr(
-        gemm, "get_mxscale_bpreshuffle_config", lambda *a: {"kernelName": name}
+        shared_expert, "GATE_UP_KSPLITS", {(256, MODEL_DIM, INTER_DIM): ranges}
     )
-    assert shared_expert.dense_kernel_ksplit(64, 2 * INTER_DIM, MODEL_DIM) == expected
-    monkeypatch.setattr(gemm, "get_mxscale_bpreshuffle_config", lambda *a: None)
-    assert shared_expert.dense_kernel_ksplit(64, 2 * INTER_DIM, MODEL_DIM) == 0
 
 
-def _v41_tuned_rows():
-    path = os.path.join(
-        os.path.dirname(aot_cache.__file__),
-        "..",
-        "..",
-        "configs",
-        "model_configs",
-        "dsv41_a8w8_blockscale_mxscale_bpreshuffle_tuned_gemm.csv",
-    )
-    with open(path, newline="") as f:
-        return [
-            row
-            for row in csv.DictReader(f)
-            if row["gfx"] == "gfx950" and row["w_scale_block"] == "32x32"
-        ]
+def test_split_lookup(monkeypatch):
+    _table(monkeypatch, (17, 80, 4), (81, 128, 5))
+    split = shared_expert.shared_gate_up_ksplit
+    rows = (16, 17, 80, 81, 128, 129, 32768)
+    assert [split(r, MODEL_DIM, INTER_DIM, 256) for r in rows] == [1, 4, 4, 5, 5, 1, 1]
+    # Another CU count or layout has no range: split 1.
+    assert split(48, MODEL_DIM, INTER_DIM, 128) == 1
+    assert split(48, 7168, 3072, 256) == 1
 
 
-def test_v41_tuned_rows_are_ones_the_tiles_reproduce():
-    """A V4.1-Flash tuned row of up to 512 rows names a kernel family op_tests/test_mega_moe_shared_expert.py checks
-    bit for bit (gate_up unsplit or split-K in SHARED_KSPLITS, down unsplit), or one the tiles do not reproduce
-    (split 0: they run unsplit, checked against FP32). Each shape keeps at least one row the tiles reproduce.
-    """
-    shapes = {
-        (2 * INTER_DIM, MODEL_DIM): shared_expert.SHARED_KSPLITS,
-        (MODEL_DIM, INTER_DIM): (1,),
-    }
-    seen = {shape: 0 for shape in shapes}
-    for row in _v41_tuned_rows():
-        shape = (int(row["N"]), int(row["K"]))
-        if shape in shapes and int(row["M"]) <= 512:
-            ksplit = shared_expert.kernel_name_ksplit(row["kernelName"])
-            assert ksplit == 0 or ksplit in shapes[shape], row
-            seen[shape] += ksplit != 0
-    assert all(seen.values()), seen
+def test_table_holds_splits_the_tiles_run():
+    """MegaMoE's K split table (op_tests/sync_mega_moe_shared_ksplits.py writes it from the dense tuned table): data
+    alone, for layouts within the fused kernels' limits, ascending disjoint row ranges of splits > 1 both routes'
+    tiles run, two ranges that touch with different splits."""
+    # Its docstring and one literal: it imports, reads and computes nothing.
+    tree = ast.parse(Path(shared_ksplit_table.__file__).read_text())
+    assert ast.get_docstring(tree) is not None and len(tree.body) == 2
+    table = tree.body[1]
+    assert isinstance(table, ast.Assign)
+    assert [ast.unparse(target) for target in table.targets] == ["GATE_UP_KSPLITS"]
+    assert ast.literal_eval(table.value) == shared_ksplit_table.GATE_UP_KSPLITS
+    for key, ranges in shared_ksplit_table.GATE_UP_KSPLITS.items():
+        num_cu, model_dim, inter_dim = key
+        assert num_cu > 0 and ranges, key
+        assert model_dim % FUSED_MODEL_DIM_ALIGN == 0, key
+        assert model_dim <= FUSED_MAX_MODEL_DIM, key
+        assert inter_dim % FUSED_INTER_DIM_ALIGN == 0, key
+        splits = set(shared_expert.shared_ksplits(model_dim))
+        splits &= set(
+            shared_expert.shared_ksplits(model_dim, large.LARGE_SHARED_KSPLITS)
+        )
+        end, prev = 0, None
+        for first, last, split in ranges:
+            assert end < first <= last <= LARGE_M_MTPRS[-1], key
+            assert split > 1 and split in splits, key
+            assert first > end + 1 or split != prev, key
+            end, prev = last, split
 
 
 def test_tiles_fit_two_workgroups_a_cu():
@@ -290,43 +236,28 @@ def test_tiles_fit_two_workgroups_a_cu():
     assert max(DispatchSlot) == DispatchSlot.SEND_CNT == DispatchSlot.SH_ACT_SCALE + 1
 
 
-def test_preloaded_variants_cover_the_calls(monkeypatch):
-    # No chip to read the dense tuned table for (as on a CPU-only host): every split of every tile.
-    monkeypatch.setattr(shared_expert, "dense_gate_up_ksplit", _no_chip)
-    seen = set()
-    for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= 512):
-        variants = shared_expert.shared_variants(bucket, 512, MODEL_DIM, INTER_DIM)
-        for rows in range(1, 513):
-            if nearest_token_bucket(rows, FUSED_TOKEN_BUCKETS) == bucket:
-                tile = shared_expert.default_shared_tile(rows)
-                assert {(s, tile) for s in shared_expert.SHARED_KSPLITS} <= set(
-                    variants
-                )
-        seen |= set(variants)
-    assert seen == {
-        (s, t)
-        for s in shared_expert.SHARED_KSPLITS
-        for t in ((32, 64, 128), (64, 128, 256))
+def test_preloaded_variants_are_the_calls(monkeypatch):
+    """A bucket preloads exactly the (split, tile) its rows take, a split boundary inside it too."""
+    _table(monkeypatch, (17, 80, 4), (81, 128, 5))
+    S, L = (32, 64, 128), (64, 128, 256)
+    expected = {
+        1: {(1, S)},
+        4: {(1, S)},
+        8: {(1, S)},
+        16: {(1, S), (4, S)},
+        32: {(4, S)},
+        64: {(4, S), (5, S)},
+        128: {(5, S), (5, L), (1, L)},
+        256: {(1, L)},
+        512: {(1, L)},
     }
-
-
-def test_preloaded_variants_follow_the_tuned_table(monkeypatch):
-    """With the dense tuned table readable, a bucket preloads the (split, tile) its rows take (1: the rows whose
-    dense kernel the tiles do not reproduce run them unsplit)."""
-    table = {
-        rows: (4 if rows <= 80 else 5 if rows <= 160 else 1) for rows in range(1, 513)
-    }
-    monkeypatch.setattr(
-        shared_expert, "dense_gate_up_ksplit", lambda rows, *a: table[rows]
-    )
     for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= 512):
-        want = {
-            (table[rows], shared_expert.default_shared_tile(rows))
-            for rows in range(1, 513)
-            if nearest_token_bucket(rows, FUSED_TOKEN_BUCKETS) == bucket
-        }
-        variants = shared_expert.shared_variants(bucket, 512, MODEL_DIM, INTER_DIM)
-        assert set(variants) == want, bucket
+        variants = shared_expert.shared_variants(bucket, 512, MODEL_DIM, INTER_DIM, 256)
+        assert set(variants) == expected[bucket], bucket
+        # Another CU count or layout has no range: split 1.
+        for num_cu, dims in ((128, (MODEL_DIM, INTER_DIM)), (256, (7168, 3072))):
+            variants = shared_expert.shared_variants(bucket, 512, *dims, num_cu)
+            assert {split for split, _ in variants} == {1}, (bucket, num_cu, dims)
 
 
 def _configs(mtpr, world, epr, model_dim=MODEL_DIM, inter_dim=INTER_DIM, topk=6):
@@ -348,7 +279,11 @@ def _configs(mtpr, world, epr, model_dim=MODEL_DIM, inter_dim=INTER_DIM, topk=6)
 
 def _small_stub(world=8, epr=48, model_dim=MODEL_DIM, inter_dim=INTER_DIM):
     stub = types.SimpleNamespace(
-        world_size=world, epr=epr, model_dim=model_dim, inter_dim=inter_dim
+        world_size=world,
+        epr=epr,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        _g1_num_cu=256,
     )
     stub._shared_config = SmallMRuntime._shared_config
     stub._shared_tile_fits = types.MethodType(SmallMRuntime._shared_tile_fits, stub)
@@ -446,9 +381,7 @@ def _small_runtime(configs):
 
 
 def test_small_route_takes_shared_in(monkeypatch):
-    monkeypatch.setattr(
-        small, "dense_gate_up_ksplit", lambda rows, *a: 2 if 33 <= rows <= 64 else 1
-    )
+    _table(monkeypatch, (33, 64, 2))
     configs = _configs(512, 8, 48)
     stub = _small_runtime(configs)
     for rows in (1, 3, 8, 40, 192, 512):
@@ -463,6 +396,10 @@ def test_small_route_takes_shared_in(monkeypatch):
         assert kw["shared_ksplit"] == (2 if 33 <= rows <= 64 else 1)
         assert kw["shared_tile"] == stub._shared_tile(config, rows)
         assert out.shape[0] == rows
+    # Another CU count has no range: split 1.
+    stub._g1_num_cu = 128
+    SmallMRuntime.forward(stub, *_inputs(40), stream="s", shared_in=_shared(40))
+    assert stub._launch.calls.pop()[2]["shared_ksplit"] == 1
     # A rank without rows has no shared expert to add: the plain launch.
     SmallMRuntime.forward(stub, *_inputs(0), stream="s", shared_in=_shared(0))
     config, run_tokens, kw = stub._launch.calls.pop()
@@ -521,9 +458,7 @@ def test_large_route_shared_fused(monkeypatch):
             # Every claimant a CTA of the grid, none of them a sender or the counts' producer.
             assert plan[3] == plan[8] and plan[6] == config.gemm1.num_dispatch_cu - 1
             assert plan[3] + config.gemm1.num_dispatch_cu < 256 * config.gemm1.grid_mult
-    monkeypatch.setattr(
-        large, "dense_gate_up_ksplit", lambda rows, *a: {700: 2, 720: 4}.get(rows, 1)
-    )
+    _table(monkeypatch, (700, 700, 2), (720, 720, 4))
 
     def config(plan):
         return types.SimpleNamespace(
@@ -531,10 +466,15 @@ def test_large_route_shared_fused(monkeypatch):
         )
 
     off, on = config(()), config((64, 256, 512, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1))
-    stub = types.SimpleNamespace(model_dim=MODEL_DIM, inter_dim=INTER_DIM)
+    stub = types.SimpleNamespace(
+        model_dim=MODEL_DIM, inter_dim=INTER_DIM, _g1_num_cu=256
+    )
     split = LargeMRuntime._shared_fused_split
     assert [split(stub, on, rows) for rows in (648, 700, 720)] == [1, 2, 4]
     assert split(stub, off, 648) == 0
+    # Another CU count has no range: split 1.
+    other_cu = types.SimpleNamespace(**{**stub.__dict__, "_g1_num_cu": 128})
+    assert split(other_cu, on, 700) == 1
 
     # shared_kernel_16ths: the kernel takes whole leading m-tiles, the dense launches the rest in the same K split.
     def part(k):
@@ -545,9 +485,7 @@ def test_large_route_shared_fused(monkeypatch):
         )
 
     kernel_rows = LargeMRuntime._shared_kernel_rows
-    monkeypatch.setattr(
-        large, "dense_gate_up_ksplit", lambda rows, *a: 2 if rows == 8192 else 1
-    )
+    _table(monkeypatch, (8192, 8192, 2))
     assert [kernel_rows(stub, part(k), 16384, 1) for k in (16, 6, 4, 8)] == [
         16384,
         6144,
@@ -591,7 +529,7 @@ def test_large_route_takes_shared_in(
 ):
     monkeypatch.setattr(large, "torch_stream", lambda stream: None)
     monkeypatch.setattr(large.torch.cuda, "stream", lambda s: contextlib.nullcontext())
-    monkeypatch.setattr(large, "dense_gate_up_ksplit", lambda rows, *a: 1)
+    _table(monkeypatch)  # no range: every call runs split 1
     config = types.SimpleNamespace(
         gemm1_knobs=types.SimpleNamespace(shared_fused=plan, shared_kernel_16ths=part)
     )
@@ -605,6 +543,7 @@ def test_large_route_takes_shared_in(
         inter_dim=INTER_DIM,
         _a_dtype="fp8",
         _g1_scale_dim=MODEL_DIM // 32,
+        _g1_num_cu=256,
         launch_config=lambda max_tokens: config,
         prepare_shared_in=lambda: None,
         dense=[],
@@ -645,6 +584,7 @@ def test_shared_in_is_prepared_on_first_use(monkeypatch):
         small.torch.cuda, "current_stream", lambda: types.SimpleNamespace(cuda_stream=0)
     )
     monkeypatch.setattr(small.fx, "Stream", lambda s: s)
+    _table(monkeypatch, (17, 80, 4), (81, 128, 5))
     configs = _configs(512, 8, 48)
     stub = _small_runtime(configs)
     table = torch.zeros(small.DISPATCH_TABLE_SIZE, dtype=torch.int64)
@@ -670,7 +610,7 @@ def test_shared_in_is_prepared_on_first_use(monkeypatch):
     for slot in (DispatchSlot.SH_SYNC, DispatchSlot.SH_ACT, DispatchSlot.SH_ACT_SCALE):
         ptr = workspace[slot.name.lower()].data_ptr()
         assert stub._g1_disp_template[slot] == table[slot] == ptr
-    assert preloaded() == {0, *shared_expert.SHARED_KSPLITS}
+    assert preloaded() == {0, 1, 4, 5}
     stub.prepare_shared_in()
     assert stub._g1_dispatch_workspace is workspace
     # Large-input route: the workspace of its shared_fused kernels; none inside a graph capture.
@@ -704,10 +644,68 @@ def test_shared_in_is_prepared_on_first_use(monkeypatch):
 
 
 def test_aot_caches_declare_the_shared_expert():
-    # The shared expert reads no environment: it selects no kernel the AOT keys do not name.
-    assert not aot_cache._env_reads(shared_expert.__file__)
+    # The shared expert and its K split table read no environment: they select no kernel the AOT keys do not name.
+    files = [shared_expert.__file__, shared_ksplit_table.__file__]
+    assert not any(aot_cache._env_reads(f) for f in files)
     for name in ("mega_moe_small_m", "mega_moe_large_m"):
-        assert "kernels/mega_moe/shared_expert.py" in AOT_CACHES[name]["sources"]
-        assert not aot_cache._undeclared_env(
-            [shared_expert.__file__], AOT_CACHES[name].get("env", ())
-        )
+        for source in ("shared_expert.py", "shared_ksplit_table.py"):
+            assert f"kernels/mega_moe/{source}" in AOT_CACHES[name]["sources"]
+        assert not aot_cache._undeclared_env(files, AOT_CACHES[name].get("env", ()))
+
+
+def test_split_choice_reads_nothing_of_dense():
+    """No MegaMoE kernel module, nor MegaMoE's AOT driver, imports or names the dense GEMMs' kernels, their kernel
+    names or tuned tables, or the script that syncs MegaMoE's table with them -- in an import, a name or a string
+    (an importlib import, a file or environment read): the split is the table's. (The dense launches the
+    large-input route may run, gemm_a8w8_blockscale* and silu_and_mul, choose no split.)
+    """
+    modules = (
+        "aiter.ops.flydsl.gemm_a8w8_mxfp8*",
+        "aiter.ops.flydsl.mxscale_preshuffle_kernels",
+        "op_tests*",
+        "sync_mega_moe_shared_ksplits",
+    )
+    names = ("*mxscale_bpreshuffle*", "parse_*kernel_name", "AITER_CONFIGS")
+    strings = (*modules, *names, "AITER_CONFIG*", "*tuned*.csv")
+    files = {
+        f"aiter.ops.flydsl.kernels.mega_moe.{path.stem}": path
+        for path in Path(shared_expert.__file__).parent.glob("*.py")
+    }
+    driver = Path(aot_cache.__file__).with_name("mega_moe.py")
+    files["aiter.aot.flydsl.mega_moe"] = driver
+    found = []
+    for module, path in sorted(files.items()):
+        tree = ast.parse(path.read_text())
+        # Docstrings are prose: they may name the sync script.
+        docstrings = {
+            id(node.body[0].value)
+            for node in ast.walk(tree)
+            if isinstance(
+                node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+            )
+            and ast.get_docstring(node, clean=False) is not None
+        }
+        for node in ast.walk(tree):
+            imported, named, text = [], [], []
+            if isinstance(node, ast.Import):
+                imported = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                # Resolved as aot_cache._kernel_imports does.
+                base = module.rsplit(".", node.level)[0] if node.level else ""
+                target = ".".join(part for part in (base, node.module) if part)
+                imported = [target, *(f"{target}.{alias.name}" for alias in node.names)]
+                named = [alias.name for alias in node.names]
+            elif isinstance(node, ast.Attribute):
+                named = [node.attr]
+            elif isinstance(node, ast.Name):
+                named = [node.id]
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                text = [] if id(node) in docstrings else [node.value]
+            checks = ((imported, modules), (named, names), (text, strings))
+            for words, patterns in checks:
+                found += [
+                    (path.name, node.lineno, word)
+                    for word in words
+                    if any(fnmatch.fnmatchcase(word, p) for p in patterns)
+                ]
+    assert not found, found

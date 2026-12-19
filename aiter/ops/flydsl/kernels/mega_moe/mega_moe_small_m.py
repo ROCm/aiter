@@ -80,9 +80,9 @@ from .scatter_epilog import (
 from .shared_expert import (
     SHARED_KSPLITS,
     default_shared_tile,
-    dense_gate_up_ksplit,
     make_shared_gemm1,
     make_shared_gemm2,
+    shared_gate_up_ksplit,
     shared_lds_bytes,
     shared_units,
     shared_variants,
@@ -2747,7 +2747,7 @@ class SmallMRuntime:
             if self._shared_ready:
                 # Buckets that share a config may still take different shared_in tiles (by their rows).
                 sh_config = self._shared_config(config)
-                sh_variants = shared_variants(bucket, self.mtpr, self.model_dim, self.inter_dim)
+                sh_variants = shared_variants(bucket, self.mtpr, self.model_dim, self.inter_dim, self._g1_num_cu)
                 tile = tuple(config.gemm1_knobs.shared_tile)
                 if tile and self._shared_tile_fits(config, tile):
                     sh_variants += [(split, tile) for split in sorted({split for split, _ in sh_variants})]
@@ -2787,7 +2787,7 @@ class SmallMRuntime:
         if shared_in is not None and run_tokens:
             config = self._shared_config(config)
             self._launch(config, run_tokens, x_bf16, topk_ids, wts, stream, shared=shared_in,
-                shared_ksplit=dense_gate_up_ksplit(run_tokens, self.model_dim, self.inter_dim),
+                shared_ksplit=shared_gate_up_ksplit(run_tokens, self.model_dim, self.inter_dim, self._g1_num_cu),
                 shared_tile=self._shared_tile(config, run_tokens))
         else:
             self._launch(config, run_tokens, x_bf16, topk_ids, wts, stream)
