@@ -520,9 +520,9 @@ class _CsvWriter:
             return
         if value is None:
             self._skipped += 1
-            return
         with open(self._path, "a") as f:
-            cells = [*config.to_dict().values(), value]
+            # A skipped row is written as nan, so a missing result stays visible.
+            cells = [*config.to_dict().values(), "nan" if value is None else value]
             f.write(",".join(str(x) for x in cells) + "\n")
         self._written += 1
 
@@ -531,7 +531,7 @@ class _CsvWriter:
             return
         msg = f"\nResults written to {self._path} ({self._written} rows"
         if self._skipped:
-            msg += f", {self._skipped} skipped"
+            msg += f", {self._skipped} skipped and written as nan"
         msg += ")"
         print(msg, flush=True)
 
@@ -636,7 +636,7 @@ def run_benchmark(run: BenchRun):
         finally:
             torch.cuda.empty_cache()
         csv.write(config, value)
-        return value if value is not None else 0
+        return value if value is not None else float("nan")
 
     def _run_single_benchmark(
         model,
@@ -934,15 +934,18 @@ def run_benchmark(run: BenchRun):
             prof.export_chrome_trace(os.path.join(trace_dir, "trace.json"))
             return 0
 
-        if is_bwd:
-            if not hasattr(torch.autograd.graph, "set_override_stale_capture_stream"):
-                raise RuntimeError(
-                    "torch.autograd.graph.set_override_stale_capture_stream is not available "
-                    f"(found torch {torch.__version__}); PyTorch >= 2.13 is required."
-                )
+        # Graph capture of the backward needs PyTorch >= 2.13. On an older PyTorch,
+        # time the backward with plain do_bench, as for the non-gluon fp8 path below.
+        can_capture = hasattr(torch.autograd.graph, "set_override_stale_capture_stream")
+        if is_bwd and can_capture:
             # autograd.grad's graph is built on the default stream; let CUDA graph
             # capture (on its own side stream) adopt that stale reference.
             torch.autograd.graph.set_override_stale_capture_stream(True)
+        elif is_bwd:
+            warnings.warn(
+                f"torch {torch.__version__} cannot capture the backward in a graph "
+                "(PyTorch >= 2.13 can); timing the backward with plain do_bench."
+            )
 
         # mha_v3's non-gluon fp8 wrappers (flash_attn_fp8_func / _varlen_fp8_func)
         # quantize their high-precision inputs on every call, by design (see the
@@ -951,7 +954,9 @@ def run_benchmark(run: BenchRun):
         # rotating-buffer/capture path -- fall back to the original single-buffer
         # plain do_bench. The gluon fp8 path pre-quantizes outside the returned
         # call (see _make_pool_entry's quantize flag) and has no such restriction.
-        needs_plain_do_bench = dtype == "fp8" and not is_gluon
+        needs_plain_do_bench = (dtype == "fp8" and not is_gluon) or (
+            is_bwd and not can_capture
+        )
 
         # Pool length floor is lowered to 2 in parse_args (--rot-bufs-min-pool-len).
         if not needs_plain_do_bench:
