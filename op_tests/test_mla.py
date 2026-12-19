@@ -234,6 +234,121 @@ PS16_CASES = [
 ]
 
 
+def check_ps16_two_streams():
+    """Fused-reduce decode on two streams at once gives the bits of the serial runs."""
+    nhead, d, dv, bs = 16, 576, 512, 16
+    kv_lens = [2048] * bs
+    total = sum(kv_lens)
+
+    def make(seed):
+        torch.manual_seed(seed)
+        q = (torch.randn(bs, nhead, d) * 0.5).to(torch.bfloat16)
+        kv = (torch.randn(total, d) * 0.5).to(torch.bfloat16)
+        qo = torch.arange(bs + 1, dtype=torch.int32)
+        kvp = torch.tensor([0] + kv_lens, dtype=torch.int32).cumsum(0).to(torch.int32)
+        kvi = torch.randperm(total).to(torch.int32)
+        lpl = torch.ones(bs, dtype=torch.int32)
+        info = aiter.get_mla_metadata_info_v1(
+            1024,
+            1,
+            nhead,
+            torch.bfloat16,
+            torch.bfloat16,
+            is_sparse=False,
+            fast_mode=True,
+        )
+        work = [torch.empty(sz, dtype=dt) for sz, dt in info]
+        aiter.get_mla_metadata_v1(
+            qo,
+            kvp,
+            lpl,
+            nhead,
+            1,
+            False,
+            *[work[i] for i in (0, 2, 1, 3, 4, 5)],
+            page_size=1,
+            kv_granularity=16,
+            max_seqlen_qo=1,
+            uni_seqlen_qo=1,
+            fast_mode=True,
+            dtype_q=torch.bfloat16,
+            dtype_kv=torch.bfloat16,
+        )
+        o = torch.empty(bs, nhead, dv, dtype=torch.bfloat16)
+
+        def call():
+            aiter.mla.mla_decode_fwd(
+                q,
+                kv.view(-1, 1, 1, d),
+                o,
+                qo,
+                kvp,
+                kvi,
+                lpl,
+                1,
+                sm_scale=d**-0.5,
+                work_meta_data=work[0],
+                work_indptr=work[1],
+                work_info_set=work[2],
+                reduce_indptr=work[3],
+                reduce_final_map=work[4],
+                reduce_partial_map=work[5],
+            )
+
+        return call, o
+
+    def ndiff(outs, ref):
+        return sum(
+            int((o.view(torch.int16) != r.view(torch.int16)).sum())
+            for o, r in zip(outs, ref)
+        )
+
+    saved = os.environ.get("AITER_MLA_DECODE_PS16")
+    os.environ["AITER_MLA_DECODE_PS16"] = "1"
+    try:
+        (c0, o0), (c1, o1) = make(51), make(52)
+        calls, outs = (c0, c1), (o0, o1)
+        st = [torch.cuda.Stream(), torch.cuda.Stream()]
+        ref = []
+        for k in (0, 1):
+            with torch.cuda.stream(st[k]):
+                calls[k]()
+                ref.append(outs[k].clone())
+            st[k].synchronize()
+        diff = 0
+        for _ in range(3):
+            for k in (0, 1):
+                with torch.cuda.stream(st[k]):
+                    calls[k]()
+            torch.cuda.synchronize()
+            diff += ndiff(outs, ref)
+        n = 20
+        graphs = [torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()]
+        slots = [torch.empty((n,) + o0.shape, dtype=o0.dtype) for _ in (0, 1)]
+        for k in (0, 1):
+            with torch.cuda.stream(st[k]):
+                with torch.cuda.graph(graphs[k], stream=st[k]):
+                    for i in range(n):
+                        calls[k]()
+                        slots[k][i].copy_(outs[k])
+        torch.cuda.synchronize()
+        for _ in range(5):
+            for k in (0, 1):
+                with torch.cuda.stream(st[k]):
+                    graphs[k].replay()
+            torch.cuda.synchronize()
+            diff += ndiff(slots, [r.expand_as(s) for r, s in zip(ref, slots)])
+    finally:
+        if saved is None:
+            os.environ.pop("AITER_MLA_DECODE_PS16", None)
+        else:
+            os.environ["AITER_MLA_DECODE_PS16"] = saved
+    print(
+        f"[ps16 two streams] differing values {diff}: {'pass' if diff == 0 else 'FAIL'}"
+    )
+    return diff == 0
+
+
 def check_ps16_prebuilt_decode(name, kv_lens, kw, expect_used):
     """AITER_MLA_DECODE_PS16=1 vs =0 through mla_decode_fwd, bit for bit; changing one KV row must change the output."""
     nhead, d, dv = kw.get("nhead", 16), 576, 512
@@ -1778,6 +1893,9 @@ def main():
     if get_gfx_runtime() == "gfx942":
         ps16 = [check_ps16_prebuilt_decode(*c) for c in PS16_CASES]
         assert all(ps16), "gfx942 prebuilt MLA decode stage 1 failed"
+        assert (
+            check_ps16_two_streams()
+        ), "gfx942 prebuilt MLA decode on two streams failed"
         aiter.logger.info("gfx942 prebuilt MLA decode stage 1: passed")
     # Stage 1 picks the gqa128 kernel from the live device, whatever GPU_ARCHS says.
     if get_gfx_runtime() == "gfx950":

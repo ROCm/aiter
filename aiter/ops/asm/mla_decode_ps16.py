@@ -157,10 +157,11 @@ def try_mla_decode_ps16(
         num_reduce_tile = reduce_indptr.numel() - 1
         wide = _reduce_takes_wide(num_reduce_tile, num_kv_splits, dev)
         fused = table.get((heads, qk_dim, v_dim, rows, int(wide)))
+    ck = (dev, torch.cuda.current_stream(q.device).cuda_stream)
     if fused is not None:
-        if dev not in _counters and not torch.cuda.is_current_stream_capturing():
-            _counters[dev] = torch.zeros(16384, dtype=torch.int32, device=q.device)
-        if dev in _counters:
+        if ck not in _counters and not torch.cuda.is_current_stream_capturing():
+            _counters[ck] = torch.zeros(16384, dtype=torch.int32, device=q.device)
+        if ck in _counters:
             cfg = fused
 
     args = MlaDecodePs16Args() if cfg is not fused else MlaDecodePs16ReduceArgs()
@@ -177,7 +178,7 @@ def try_mla_decode_ps16(
     if cfg is fused:
         args.p_reduce_indptr = reduce_indptr.data_ptr()
         args.p_reduce_partial_map = reduce_partial_map.data_ptr()
-        args.p_counters = _counters[dev].data_ptr()
+        args.p_counters = _counters[ck].data_ptr()
         args.p_final_lse = 0
     co_path = os.path.join(AITER_ASM_DIR, arch, _SUBDIR, cfg["co_name"])
     func = get_function(co_path, cfg["knl_name"], dev)
