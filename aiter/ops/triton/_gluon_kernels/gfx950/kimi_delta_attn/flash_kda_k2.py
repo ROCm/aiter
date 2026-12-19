@@ -893,7 +893,7 @@ def k2_ab_fused_gluon(
     s_base = (i_seg * H + i_h) * (K * V)
     gl.amd.cdna4.async_copy.wait_group(0)
     gl.barrier()
-    # Store A_seg and b_seg in the scan's load order, 16 B per thread.
+    # Store A_seg and b_seg in the scan's load order, 16 and 8 elements per thread.
     NH: gl.constexpr = BW // 64
     LA: gl.constexpr = gl.BlockedLayout(
         [1, 1, 1, 16], [1, 1, 64, 1], [NUM_WARPS, 1, 1, 1], [3, 2, 1, 0]
