@@ -7,6 +7,8 @@ from functools import lru_cache
 
 import torch
 
+from aiter.ops.triton.attention.utils import SOL_ATTN_FP8_VAR_DIVISOR
+
 from .kernels.mha_v4_gfx1201 import build_mha_v4
 from .kernels.tensor_shim import _run_compiled, ptr_arg
 
@@ -32,6 +34,7 @@ def _get_kernel(
     causal_block,
     kv_splits,
     fp8_v,
+    int8_qk,
 ):
     # Keep compiled handles local to the device that compiled them.
     return build_mha_v4(
@@ -53,6 +56,8 @@ def _get_kernel(
         causal_block,
         kv_splits,
         fp8_v,
+        int8_qk,
+        SOL_ATTN_FP8_VAR_DIVISOR,
     )
 
 
@@ -89,6 +94,7 @@ def _launch_mha_v4_bf16(
     lse,
     softmax_scale,
     *,
+    qk_scales=None,
     v_scale=None,
     seqlens_k=None,
     cu_seqlens=None,
@@ -119,8 +125,12 @@ def _launch_mha_v4_bf16(
     if out.dtype != output_dtype or not out.is_contiguous():
         raise ValueError("Expected contiguous BF16 output or FP32 split partials")
     fp8_v = v_scale is not None
-    if any(t.dtype != torch.bfloat16 or not t.is_contiguous() for t in (q, k)):
-        raise ValueError("gfx1201 MHA v4 requires contiguous BF16 Q and K")
+    int8_qk = qk_scales is not None
+    qk_dtype = torch.int8 if int8_qk else torch.bfloat16
+    if any(t.dtype != qk_dtype or not t.is_contiguous() for t in (q, k)):
+        raise ValueError("Expected contiguous Q and K matching the selected format")
+    if int8_qk and not fp8_v:
+        raise ValueError("gfx1201 INT8 Q/K require FP8 V")
     if fp8_v and (d != 128 or thd):
         raise ValueError("gfx1201 FP8 V requires BSHD with D=128")
     if not v.is_contiguous() or v.dtype != (
@@ -190,6 +200,7 @@ def _launch_mha_v4_bf16(
             causal_block,
             kv_splits,
             fp8_v,
+            int8_qk,
         )
         # A zero-capacity LUT has no columns and never dereferences indices.
         dummy = dst
@@ -208,6 +219,8 @@ def _launch_mha_v4_bf16(
             ptr_arg(k),
             ptr_arg(v),
             ptr_arg(v_scale if fp8_v else dummy),
+            ptr_arg(qk_scales[0] if int8_qk else dummy),
+            ptr_arg(qk_scales[1] if int8_qk else dummy),
             ptr_arg(dst),
             ptr_arg(lse if lse is not None else dummy),
             ptr_arg(indices if indices.numel() else dummy),

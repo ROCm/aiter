@@ -680,7 +680,11 @@ def _mha_v4_block_rows_from_manifest() -> dict[int, frozenset[tuple[int, ...]]]:
         # The RDNA BF16 kernels have no assembly manifest. All supported
         # mask geometries allow a partial last KV block.
         bf16 = AttentionFormat.BF16
-        recipes = [(bf16, bf16, v) for v in (bf16, AttentionFormat.FP8_E4M3)]
+        recipes = [
+            (bf16, bf16, bf16),
+            (bf16, bf16, AttentionFormat.FP8_E4M3),
+            (AttentionFormat.INT8, AttentionFormat.INT8, AttentionFormat.FP8_E4M3),
+        ]
         return {
             mode: frozenset(
                 mha_v4_operands(*formats, *scale_modes_for_formats(*formats))
@@ -1170,8 +1174,17 @@ def _mha_v4_fwd_launch(
         from aiter.ops.flydsl.mha_v4 import _launch_mha_v4_bf16
 
         _check_gfx1201_formats(q_format, k_format, v_format)
-        v_scale = _gfx1201_v_scale(
-            v, v_descale, v_format, v_pack, q_scale_mode, k_scale_mode, v_scale_mode
+        qk_scales, v_scale = _gfx1201_scales(
+            q,
+            q_descale,
+            k_descale,
+            v_descale,
+            q_format,
+            v_format,
+            v_pack,
+            q_scale_mode,
+            k_scale_mode,
+            v_scale_mode,
         )
         _launch_mha_v4_bf16(
             q,
@@ -1181,6 +1194,7 @@ def _mha_v4_fwd_launch(
             lse,
             softmax_scale,
             seqlens_k=seqlens_k,
+            qk_scales=qk_scales,
             v_scale=v_scale,
             causal_block=causal_block,
             kv_splits=kv_splits,
@@ -1328,8 +1342,17 @@ def _mha_v4_fwd_sparse_launch(
             q, k, kv_block_indices, lut_start, lut_count, q_tile, kv_tile
         )
         _check_gfx1201_formats(q_format, k_format, v_format)
-        v_scale = _gfx1201_v_scale(
-            v, v_descale, v_format, v_pack, q_scale_mode, k_scale_mode, v_scale_mode
+        qk_scales, v_scale = _gfx1201_scales(
+            q,
+            q_descale,
+            k_descale,
+            v_descale,
+            q_format,
+            v_format,
+            v_pack,
+            q_scale_mode,
+            k_scale_mode,
+            v_scale_mode,
         )
         _launch_mha_v4_bf16(
             q,
@@ -1338,6 +1361,7 @@ def _mha_v4_fwd_sparse_launch(
             out,
             lse,
             softmax_scale,
+            qk_scales=qk_scales,
             v_scale=v_scale,
             lut=(kv_block_indices, lut_start, lut_count),
             q_tile=q_tile,
@@ -1644,8 +1668,17 @@ def _mha_v4_fwd_sol_launch(
         from aiter.ops.flydsl.mha_v4 import _launch_mha_v4_bf16
 
         _check_gfx1201_formats(q_format, k_format, v_format)
-        v_scale = _gfx1201_v_scale(
-            v, v_descale, v_format, v_pack, q_scale_mode, k_scale_mode, v_scale_mode
+        qk_scales, v_scale = _gfx1201_scales(
+            q,
+            q_descale,
+            k_descale,
+            v_descale,
+            q_format,
+            v_format,
+            v_pack,
+            q_scale_mode,
+            k_scale_mode,
+            v_scale_mode,
         )
         if (
             kv_range_tokens
@@ -1662,7 +1695,7 @@ def _mha_v4_fwd_sol_launch(
             )
         ):
             raise NotImplementedError(
-                "gfx1201 BF16 Sol-Attn does not support scales, KV ranges or tilt"
+                "gfx1201 Sol-Attn does not support separate pooled scales, KV ranges or tilt"
             )
         _validate_gfx1201_lut(
             q, k, kv_block_indices, lut_start, lut_count, q_tile, kv_tile
@@ -1677,6 +1710,7 @@ def _mha_v4_fwd_sol_launch(
             out,
             lse,
             softmax_scale,
+            qk_scales=qk_scales,
             v_scale=v_scale,
             lut=(kv_block_indices, lut_start, lut_count),
             q_tile=q_tile,
@@ -1794,26 +1828,40 @@ def _sol_attn_triple(
     return mean_k, mean_v, block_bitmap
 
 
-def _gfx1201_v_scale(v, v_descale, v_format, v_pack, q_mode, k_mode, v_mode):
+def _gfx1201_scales(
+    q,
+    q_descale,
+    k_descale,
+    v_descale,
+    q_format,
+    v_format,
+    v_pack,
+    q_mode,
+    k_mode,
+    v_mode,
+):
+    i8 = q_format == AttentionFormat.INT8
     fp8 = v_format == AttentionFormat.FP8_E4M3
-    expected = AttentionScaleMode.F32_PER_TENSOR if fp8 else AttentionScaleMode.NONE
-    if (
-        v_pack != AttentionPack.DEFAULT
-        or q_mode != AttentionScaleMode.NONE
-        or k_mode != AttentionScaleMode.NONE
-        or v_mode != expected
+    none, per_tensor = AttentionScaleMode.NONE, AttentionScaleMode.F32_PER_TENSOR
+    if v_pack != AttentionPack.DEFAULT or (q_mode, k_mode, v_mode) != (
+        per_tensor if i8 else none,
+        per_tensor if i8 else none,
+        per_tensor if fp8 else none,
     ):
         raise ValueError("Invalid gfx1201 MHA v4 pack or scale mode")
-    if not fp8:
-        return None
-    if (
-        v_descale is None
-        or v_descale.device != v.device
-        or v_descale.dtype != torch.float32
-        or v_descale.numel() != 1
-    ):
-        raise ValueError("FP8 V requires one FP32 descale on the same GPU")
-    return v_descale
+
+    def scalar(x, name):
+        if (
+            x is None
+            or x.device != q.device
+            or x.dtype != torch.float32
+            or x.numel() != 1
+        ):
+            raise ValueError(f"{name} requires one FP32 descale on the same GPU")
+        return x
+
+    qk = (scalar(q_descale, "INT8 Q"), scalar(k_descale, "INT8 K")) if i8 else None
+    return qk, scalar(v_descale, "FP8 V") if fp8 else None
 
 
 def _gfx1201_work_order(q, k, counts, kv_tile, sorted_dispatch=-1):
@@ -1888,9 +1936,11 @@ def _validate_gfx1201_pool(
     rows = batch * heads * ((m + q_tile - 1) // q_tile)
     # sol_prepare pads the bitmap pitch to a whole group of KV columns.
     words = ((cols + kv_tile - 1) // kv_tile) * (kv_tile // 32)
-    tensors = [(mean_k, torch.bfloat16), (mean_v, v.dtype)]
+    tensors = [(mean_k, k.dtype), (mean_v, v.dtype)]
     if mean_k_var is not None:
-        tensors.append((mean_k_var, torch.bfloat16))
+        tensors.append(
+            (mean_k_var, v.dtype if k.dtype == torch.int8 else torch.bfloat16)
+        )
     for x, expected_dtype in tensors:
         if (
             x.device != q.device
@@ -1899,7 +1949,7 @@ def _validate_gfx1201_pool(
             or x.shape != (batch, cols, k.shape[2], 128)
         ):
             raise ValueError(
-                "Expected contiguous Sol-Attn block means matching K/V dtypes and optional BF16 variance with one row per KV block"
+                "Expected contiguous Sol-Attn block means matching K/V dtypes and optional K variance in its storage dtype with one row per KV block"
             )
     if (
         bitmap.device != q.device
@@ -1915,13 +1965,18 @@ def _is_gfx1201(q: Tensor) -> bool:
     return q.is_cuda and get_gfx() == "gfx1201" and arch_info.get_arch() == "gfx1201"
 
 
+def _gfx1201_recipe(q_format, v_format):
+    return (
+        q_format == AttentionFormat.BF16
+        and v_format in (AttentionFormat.BF16, AttentionFormat.FP8_E4M3)
+    ) or (q_format == AttentionFormat.INT8 and v_format == AttentionFormat.FP8_E4M3)
+
+
 def _check_gfx1201_formats(q_format, k_format, v_format):
-    if (
-        q_format != AttentionFormat.BF16
-        or k_format != q_format
-        or v_format not in (AttentionFormat.BF16, AttentionFormat.FP8_E4M3)
-    ):
-        raise NotImplementedError("gfx1201 MHA v4 requires BF16 Q/K and BF16 or E4M3 V")
+    if k_format != q_format or not _gfx1201_recipe(q_format, v_format):
+        raise NotImplementedError(
+            "gfx1201 MHA v4 supports BF16 Q/K with BF16 or E4M3 V, and INT8 Q/K with E4M3 V"
+        )
 
 
 def _gfx1201_dense_splits(q, k, kv_splits, causal):
@@ -2002,11 +2057,7 @@ def _key_lengths_capable(q_format: AttentionFormat, v_format: AttentionFormat) -
     """
     arch = arch_info.get_arch()
     if arch == "gfx1201":
-        return (
-            get_gfx() == arch
-            and q_format == AttentionFormat.BF16
-            and v_format in (AttentionFormat.BF16, AttentionFormat.FP8_E4M3)
-        )
+        return get_gfx() == arch and _gfx1201_recipe(q_format, v_format)
     return (
         arch in ("gfx942", "gfx950") and (q_format, v_format) in _KEY_LENGTHS_CAPABLE_QV
     )
@@ -3298,6 +3349,15 @@ def _k_mean(k: Tensor, kind: _RawRecipeKind) -> Optional[Tensor]:  # noqa: UP045
     # CPU operands are rejected after the remaining argument checks; let those run first.
     if not k.is_cuda:
         return None
+    if _is_gfx1201(k):
+        # The HIP producer only accepts gfx942/gfx950. Match its strided
+        # sample and squared-norm gate independently for each batch and head.
+        step = max(1, k.shape[1] // _K_SMOOTH_SAMPLE_ROWS)
+        sample = k[:, ::step].float()
+        mean = sample.mean(dim=1)
+        energy = sample.square().sum(dim=-1).mean(dim=1)
+        keep = mean.square().sum(dim=-1) > (_K_SMOOTH_MIN_COMMON**2) * energy
+        return torch.where(keep.unsqueeze(-1), mean, 0.0)
     return k_smooth_mean(k, _K_SMOOTH_SAMPLE_ROWS, _K_SMOOTH_MIN_COMMON)
 
 
@@ -3559,7 +3619,7 @@ def mha_v4(
     defaulting to the geometry this call's own operands dispatch at: 256x64 on
     gfx950 for BF16 and BF16/FP8, 256x128 there for everything else, 256x64 on
     gfx942. Both also accept 64x64 for finer routing, gfx942 in FP8, I8/FP8, BF16 and
-    BF16/FP8. On gfx1201 BF16 defaults to 256x64 and also accepts 64x64 and
+    BF16/FP8. On gfx1201 the default is 256x64 and also accepts 64x64 and
     256x128. Ask mha_v4_block_tiles() with this call's operands rather than assuming: a
     geometry need not exist in every precision. Sparse LUT rows are one
     per query head; K/V addressing uses the GQA ratio. A row may select nothing:
