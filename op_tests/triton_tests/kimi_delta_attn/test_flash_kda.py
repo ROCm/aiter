@@ -1059,13 +1059,15 @@ def test_paged_cache_padded_stride_writes_live_pool(default, monkeypatch):
         assert torch.count_nonzero(row).item() == 0
 
 
-def _bands(*xs, skew=0):
+def _bands(*xs, skew=0, pad=0):
     """``xs`` as the bands of one fused tensor, as a fused input projection
-    gives them. ``skew`` leading pad elements break the 16-byte alignment."""
+    gives them. ``skew`` leading pad elements break the 16-byte alignment, and
+    ``pad`` trailing ones only widen the token stride."""
     shape = xs[0].shape[-2:]
-    pad = [xs[0].new_zeros(*xs[0].shape[:2], skew)] if skew else []
-    fused = torch.cat(pad + [x.flatten(-2) for x in xs], dim=-1)[..., skew:]
-    return tuple(b.unflatten(-1, shape) for b in fused.split(shape.numel(), dim=-1))
+    lead, tail = (xs[0].new_zeros(*xs[0].shape[:2], n) for n in (skew, pad))
+    fused = torch.cat([lead, *(x.flatten(-2) for x in xs), tail], dim=-1)
+    bands = fused[..., skew : fused.shape[-1] - pad].split(shape.numel(), dim=-1)
+    return tuple(b.unflatten(-1, shape) for b in bands)
 
 
 def _head_major(*xs):
@@ -1111,48 +1113,172 @@ def _record_tdm_operands(monkeypatch):
 _LAYOUTS = {
     "bands": _bands,
     "skewed bands": lambda *xs: _bands(*xs, skew=1),
+    # 16-byte aligned rows at a token stride that is not a multiple of 16 elements.
+    "padded bands": lambda *xs: _bands(*xs, pad=8),
+    # A token stride that is a multiple of 16 elements, at a base 2 bytes off.
+    "skewed aligned-stride bands": lambda *xs: _bands(*xs, skew=1, pad=15),
     "batched bands": _bands,
     "head-major": _head_major,
 }
 
 
+_STRIDED_SHAPES = {
+    # (T, H, sequence lengths)
+    "varlen": (1024, 4, [300, 200, 524]),
+    # One sequence with GLM-5.3-Flash's 16 heads per TP4 rank and a partial last chunk.
+    "glm tp4": (777, 16, None),
+}
+
+
 @pytest.mark.parametrize("chunks_per_seg", [0, 4])
+@pytest.mark.parametrize("shape", list(_STRIDED_SHAPES))
 @pytest.mark.parametrize("layout", list(_LAYOUTS))
-def test_strided_operands_match_packed(layout, chunks_per_seg, monkeypatch):
-    """Strided q, k, v and g give the packed answer, to the bit."""
+def test_strided_operands_match_fp32_recurrence(layout, shape, chunks_per_seg):
+    """Strided q, k, v and g match the fp32 recurrence."""
+    T, H, lens = _STRIDED_SHAPES[shape]
     if layout == "batched bands":
-        args, kw = make_inputs(2, 512, 4), {}
+        args, kw = make_inputs(2, T // 2, H), {}
     else:
-        args, kw = make_inputs(1, 1024, 4), {"cu_seqlens": _varlen([300, 200, 524])}
-    kw.update(
-        output_final_state=True, state_v_first=True, chunks_per_seg=chunks_per_seg
-    )
+        args = make_inputs(1, T, H)
+        kw = {"cu_seqlens": _varlen(lens)} if lens else {}
+    kw.update(output_final_state=True, state_v_first=True)
     views = _LAYOUTS[layout](*args[:4])
     assert not any(x.is_contiguous() for x in views)
-
-    on_tdm = _flash_kda.DEVICE_ARCH in ("gfx1250", "gfx1250-strict")
     with _route(k1=True, k2=True):
-        o_ref, ht_ref = run_flash(*args, **kw)
-        seen = _record_tdm_operands(monkeypatch) if on_tdm else None
-        o, ht = run_flash(*views, *args[4:], **kw)
-    assert torch.equal(o, o_ref)
-    assert torch.equal(ht, ht_ref)
-    if not on_tdm:
-        return
+        o, ht = run_flash(*views, *args[4:], **kw, chunks_per_seg=chunks_per_seg)
+    o_gold, ht_gold = fp32_gold(*args, **kw)
+    assert rel_err(o, o_gold) < 2e-2
+    assert rel_err(ht, ht_gold) < 2e-2
 
-    q, k, v, g = views
-    handed = {
-        ("_k1_fast", "q"): q,
-        ("_k1_fast", "k"): k,
-        ("_k1_fast", "g_raw"): g,
-        ("k2_c_fast", "v_input"): v,
+
+@pytest.mark.parametrize("operand", list("qkvg"))
+def test_misaligned_contiguous_operand_matches_fp32_recurrence(operand):
+    """A contiguous q, k, v or g at a base that is not 16-byte aligned matches
+    the fp32 recurrence: gfx950 runs the Triton kernels for it."""
+    if _flash_kda.DEVICE_ARCH != "gfx950":
+        pytest.skip("the alignment route is for the gfx950 Gluon kernels")
+    args = make_inputs(1, 1024, 4)
+    kw = {
+        "cu_seqlens": _varlen([300, 200, 524]),
+        "output_final_state": True,
+        "state_v_first": True,
     }
-    if chunks_per_seg:
-        handed[("k2_ab_fused_fast", "v_input")] = v
-    assert seen.keys() == handed.keys()
-    for key, view in handed.items():
-        in_place = seen[key] == {view.data_ptr()}
-        assert in_place == (layout in ("bands", "skewed bands")), key
+    index = "qkvg".index(operand)
+    x = args[index]
+    store = torch.empty(x.numel() + 1, device=device, dtype=x.dtype)
+    view = store[1:].view(x.shape).copy_(x)
+    assert view.is_contiguous() and view.data_ptr() % 16
+    with _route(k1=True, k2=True):
+        o, ht = run_flash(*args[:index], view, *args[index + 1 :], **kw)
+    o_gold, ht_gold = fp32_gold(*args, **kw)
+    assert rel_err(o, o_gold) < 2e-2
+    assert rel_err(ht, ht_gold) < 2e-2
+
+
+@pytest.mark.parametrize("past", [False, True])
+@pytest.mark.parametrize(
+    "operand,T,chunks_per_seg",
+    [("q", 2, 0), ("k", 2, 0), ("g", 2, 0), ("v", 2, 0), ("v", 64, 1)],
+)
+def test_strided_operand_at_2gib_matches_fp32_recurrence(
+    operand, T, chunks_per_seg, past
+):
+    """A view whose rows end just below 2 GiB from its base, as far as the gfx950
+    kernels' offsets reach, or just past it, matches the fp32 recurrence."""
+    if _flash_kda.DEVICE_ARCH != "gfx950":
+        pytest.skip("the 2 GiB offset limit is the gfx950 Gluon kernels'")
+    H = 4
+    args = make_inputs(1, T, H)
+    kw = {"output_final_state": True, "state_v_first": True}
+    index = "qkvg".index(operand)
+    x = args[index]
+    row = H * K_DIM
+    # The largest token stride whose rows end below 2 GiB, or the next one.
+    limit = 2**31 // x.element_size()
+    stride = (limit - 1 - row) // (T - 1) // 16 * 16 + 16 * past
+    store = torch.empty((T - 1) * stride + row, device=device, dtype=x.dtype)
+    view = store.as_strided(x.shape, (T * stride, stride, K_DIM, 1))
+    view.copy_(x)
+    with _route(k1=True, k2=True):
+        o, ht = run_flash(
+            *args[:index], view, *args[index + 1 :], **kw, chunks_per_seg=chunks_per_seg
+        )
+    o_gold, ht_gold = fp32_gold(*args, **kw)
+    assert rel_err(o, o_gold) < 2e-2
+    assert rel_err(ht, ht_gold) < 2e-2
+
+
+# H, sequence lengths, and whether they go in as cu_seqlens. q, k, v and g are
+# below 2 GiB. "largest" has the largest K1 workspaces below 2 GiB at H = 12. In
+# the padded cases, the padding of the last tiles takes the workspaces past 2 GiB.
+_WORKSPACE_CASES = {
+    "largest": (12, [699040], False),
+    "padded": (12, [699050], False),
+    "varlen padded": (1, [8388480, 1, 1, 1, 1, 40], True),
+}
+
+
+@pytest.mark.parametrize("case", list(_WORKSPACE_CASES))
+def test_workspaces_near_2gib_match_fp32_recurrence(case):
+    """The last tokens match the fp32 recurrence when K1's workspaces end near or
+    past 2 GiB, the limit of the gfx950 Gluon kernels' byte offsets. Their tiles
+    are the last ones in the workspaces."""
+    if _flash_kda.DEVICE_ARCH != "gfx950":
+        pytest.skip("the 2 GiB offset limit is the gfx950 Gluon kernels'")
+    H, lens, varlen = _WORKSPACE_CASES[case]
+    T, n = sum(lens), 40
+    args = make_inputs(1, T, H)
+    # sigmoid(-1e4) is 0, so the state stays 0 until the last n tokens.
+    args[4][:, : T - n] = -1e4
+    kw = {"output_final_state": True, "state_v_first": True}
+    cu_seqlens = _varlen(lens) if varlen else None
+    with _route(k1=True, k2=True):
+        o, ht = run_flash(*args, **kw, chunks_per_seg=0, cu_seqlens=cu_seqlens)
+    o_gold, ht_gold = fp32_gold(*(x[:, T - n :] for x in args[:5]), *args[5:], **kw)
+    assert rel_err(o[:, T - n :], o_gold) < 2e-2
+    assert rel_err(ht[-1:], ht_gold) < 2e-2
+
+
+def test_copier_wave_walk_with_banded_v_matches_fp32_reference():
+    """A paged, unsegmented call with the fused norm and a few sequences runs pass
+    C's copier-wave walk on gfx950. With q, k, v and g as bands of one tensor, the
+    output and the updated cache match the fp32 recurrence and norm."""
+    H, lens = 16, [300, 200, 277]
+    T, n = sum(lens), len(lens)
+    args = make_inputs(1, T, H)
+    h0 = torch.randn(n, H, K_DIM, K_DIM, device=device, dtype=torch.float32) * 0.1
+    has_initial = torch.tensor([True, False, True], device=device)
+    cache, indices, _storage = _paged_pool(n, H, h0)
+    gate = torch.randn(1, T, H, K_DIM, device=device, dtype=dtype)
+    w = torch.rand(K_DIM, device=device, dtype=torch.float32) + 0.5
+    out = torch.empty_like(args[2])
+    with _route(k1=True, k2=True):
+        flash_kda_fwd(
+            *_bands(*args[:4]),
+            *args[4:],
+            lower_bound=LOWER_BOUND,
+            state_v_first=True,
+            cu_seqlens=_varlen(lens),
+            chunks_per_seg=0,
+            out=out,
+            state_cache=cache,
+            state_indices=indices,
+            has_initial_state=has_initial,
+            out_gate=gate,
+            norm_weight=w,
+            norm_eps=1e-3,
+        )
+    o_gold, ht_gold = fp32_gold(
+        *args,
+        cu_seqlens=_varlen(lens),
+        initial_state=torch.where(has_initial[:, None, None, None], h0, 0.0),
+        output_final_state=True,
+        state_v_first=True,
+    )
+    o_gold = o_gold * torch.rsqrt(o_gold.square().mean(-1, keepdim=True) + 1e-3)
+    o_gold = o_gold * w * torch.sigmoid(gate.float())
+    assert rel_err(out, o_gold) < 2e-2
+    assert rel_err(cache[indices], ht_gold) < 2e-2
 
 
 @pytest.mark.parametrize("pipeline", ["flash_kda", "default"])

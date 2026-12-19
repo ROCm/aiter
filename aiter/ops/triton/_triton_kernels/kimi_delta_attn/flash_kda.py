@@ -164,7 +164,7 @@ _K1_FALLBACK_CONFIG = triton.Config({}, num_warps=2, num_stages=1)
     key=["H", "K", "C"],
     **autotune_cache_kwargs,
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "NT", "TOTAL_TILES"])
 def _flash_kda_prepare_kernel(
     q,
     k,
@@ -442,7 +442,10 @@ def _seg_occupancy_class(num_segs: int) -> int:
         ),
     }
 )
-@triton.jit
+@triton.jit(
+    do_not_specialize=["TOTAL_TILES", "NUM_SEGS_CLASS"],
+    do_not_specialize_on_alignment=["state_indices", "has_initial_state"],
+)
 def _flash_kda_segment_kernel(
     ws_kd,
     ws_qd,
@@ -673,7 +676,7 @@ def _flash_kda_segment_kernel(
         "PAGED_CACHE": lambda args: args["state_cache"] is not None,
     }
 )
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["state_indices", "has_initial_state"])
 def _flash_kda_seg_scan_kernel(
     A_seg,
     b_seg,
@@ -780,7 +783,7 @@ def _seg_scan_clamp(s, s0, s_end):
         "PAGED_CACHE": lambda args: args["state_cache"] is not None,
     }
 )
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["state_indices", "has_initial_state"])
 def _flash_kda_seg_scan_prefetch_kernel(
     A_seg,
     b_seg,
@@ -912,13 +915,38 @@ def _gluon_k2_usable(C: int, K: int, V: int) -> bool:
     )
 
 
-def _tdm_operand(x: torch.Tensor, tdm: bool) -> tuple[torch.Tensor, int]:
-    """``x`` ``[B, T, H, D]`` and its token stride: ``x`` itself if ``tdm`` and
-    the gfx1250 Gluon kernels can read it in place, else a packed copy."""
+def _strided_operand(x: torch.Tensor, in_place: bool) -> tuple[torch.Tensor, int]:
+    """``x`` ``[B, T, H, D]`` and its token stride: ``x`` itself if ``in_place``
+    and the Gluon kernels can read it at its own token stride, else a packed copy."""
     B, T, H, D = x.shape
-    if tdm and B == 1 and T > 1 and x.stride(3) == 1 and (H == 1 or x.stride(2) == D):
+    readable = B == 1 and T > 1 and x.stride(3) == 1 and (H == 1 or x.stride(2) == D)
+    # The gfx950 kernels take byte offsets below 2 GiB. Their 16-byte loads need a
+    # token stride that Triton specializes as a multiple of 16.
+    if readable and DEVICE_ARCH == "gfx950":
+        span = ((T - 1) * x.stride(1) + H * D) * x.element_size()
+        readable = span < 2**31 and x.stride(1) % 16 == 0
+    if in_place and readable:
         return x, x.stride(1)
     return x.contiguous(), H * D
+
+
+def _gluon_addressable(
+    ws_bytes: int, q: torch.Tensor, k: torch.Tensor, g: torch.Tensor, v: torch.Tensor
+) -> bool:
+    """Whether the gfx950 Gluon kernels can take q, k, g and v, packed or not, and K1
+    workspaces of ``ws_bytes``: their buffer loads take byte offsets below 2 GiB,
+    and their 16-byte loads need 16-byte aligned bases."""
+    if DEVICE_ARCH != "gfx950":
+        return True
+    if (q.data_ptr() | k.data_ptr() | g.data_ptr() | v.data_ptr()) % 16:
+        return False
+    # No input has more elements than a workspace (Gluon needs V == K), so below
+    # 2**29 workspace bytes no input of up to 8 bytes per element reaches 2 GiB.
+    if ws_bytes < 2**29:
+        return True
+    B, T, H, K = q.shape
+    es = max(q.element_size(), k.element_size(), g.element_size(), v.element_size())
+    return max(ws_bytes, B * T * H * max(K, v.shape[-1]) * es) < 2**31
 
 
 def _log_route(k1: bool, k2a: bool | None, k2c: bool, C: int, K: int, V: int) -> None:
@@ -1373,8 +1401,8 @@ def _build_segments(
     """Descriptors for the segmented recurrence.
 
     Returns ``(desc, seq_seg_off, num_segs, max_segs_per_seq)`` where ``desc`` is
-    a ``[6, num_segs]`` int32 tensor holding, per segment: the global chunk index
-    it starts at (indexing the K1 workspace), its chunk count, its first and
+    six int32 ``[num_segs]`` rows with 16-byte aligned starts, holding, per segment:
+    the global chunk index it starts at (indexing the K1 workspace), its chunk count, its first and
     one-past-last token, its sequence, and whether it ends that sequence.
 
     Cached on the sequence bounds: building these costs a Python loop and a host
@@ -1399,15 +1427,17 @@ def _build_segments(
         seq_seg_off.append(len(chunk_base))
         g_chunk += nch
 
-    desc = _upload(
-        [chunk_base, nchunks, tok_base, tok_end, seq_id, is_last], device, scope
-    )
-    desc = tuple(desc.unbind(0))
+    num_segs = len(chunk_base)
+    # Each row is its own pointer argument: start every row on a 16-byte boundary.
+    pad = [0] * (-num_segs % 4)
+    rows = [chunk_base, nchunks, tok_base, tok_end, seq_id, is_last]
+    desc = _upload([row + pad for row in rows], device, scope)
+    desc = tuple(row[:num_segs] for row in desc.unbind(0))
     off = _upload(seq_seg_off, device, scope)
     max_per_seq = max(
         seq_seg_off[i + 1] - seq_seg_off[i] for i in range(len(seq_seg_off) - 1)
     )
-    return desc, off, len(chunk_base), max_per_seq
+    return desc, off, num_segs, max_per_seq
 
 
 # key_shapes=False: the heuristics of these kernels only test arguments for
@@ -1667,47 +1697,6 @@ def flash_kda_fwd(
             or out_gate.data_ptr() % 16
         ):
             out_gate = out_gate.contiguous()
-    use_gluon_k1 = AITER_FDA_USE_GLUON_K1 and _gluon_k1_usable(C, K)
-    use_gluon_k2 = AITER_FDA_USE_GLUON_K2 and _gluon_k2_usable(C, K, V)
-    # The gfx950 Gluon K1 workspace is read only by the Gluon K2: all Gluon or none.
-    gluon_pipeline = DEVICE_ARCH == "gfx950" and use_gluon_k1 and use_gluon_k2
-    gluon_pipeline = gluon_pipeline and all(
-        _k2c_gluon_schedule(seg) is not None for seg in (0, 1)
-    )
-    gluon_pipeline = gluon_pipeline and (
-        _published_gluon_schedule("flash_kda_gluon_plan") is not None
-    )
-    use_gluon_k1 = use_gluon_k1 and (gluon_pipeline or DEVICE_ARCH != "gfx950")
-    use_gluon_k2 = use_gluon_k2 and (gluon_pipeline or DEVICE_ARCH != "gfx950")
-    if checkpoint_offsets is not None and not (
-        gluon_pipeline or (use_gluon_k2 and _IS_GFX1250_FAMILY)
-    ):
-        raise NotImplementedError(
-            "FlashKDA writes prefill checkpoints only on the Gluon pass C"
-        )
-    # The gfx950 Gluon K1 reads beta at its token stride; every other kernel needs
-    # it packed.
-    stride_beta = 0
-    flat = B == 1 or beta.stride(0) == T * beta.stride(1)
-    if gluon_pipeline and beta.stride(-1) == 1 and flat:
-        stride_beta = beta.stride(1)
-    else:
-        beta = beta.contiguous()
-    # The gfx1250 Gluon kernels read q, k, g (K1) and v (K2) at their own token
-    # stride. Every other kernel needs them packed.
-    stride_q = stride_k = stride_g = H * K
-    stride_v = H * V
-    if not (
-        q.is_contiguous()
-        and k.is_contiguous()
-        and g.is_contiguous()
-        and v.is_contiguous()
-    ):
-        tdm = _IS_GFX1250_FAMILY
-        q, stride_q = _tdm_operand(q, tdm and use_gluon_k1)
-        k, stride_k = _tdm_operand(k, tdm and use_gluon_k1)
-        g, stride_g = _tdm_operand(g, tdm and use_gluon_k1)
-        v, stride_v = _tdm_operand(v, tdm and use_gluon_k2)
 
     host_tiles = None
     if cu_seqlens is not None:
@@ -1738,6 +1727,51 @@ def flash_kda_fwd(
         N = B
         NT = triton.cdiv(T, C)
         total_tiles = B * NT
+
+    # kd, qd and kr, K1's largest workspaces, are bf16 [H * total_tiles, C, K]. The
+    # last tile of each sequence is padded to C tokens, so they reach 2 GiB before q.
+    ws_shape = (H * total_tiles, C, K)
+    addressable = _gluon_addressable(math.prod(ws_shape) * 2, q, k, g, v)
+    use_gluon_k1 = AITER_FDA_USE_GLUON_K1 and _gluon_k1_usable(C, K) and addressable
+    use_gluon_k2 = AITER_FDA_USE_GLUON_K2 and _gluon_k2_usable(C, K, V) and addressable
+    # The gfx950 Gluon K1 workspace is read only by the Gluon K2: all Gluon or none.
+    gluon_pipeline = DEVICE_ARCH == "gfx950" and use_gluon_k1 and use_gluon_k2
+    gluon_pipeline = gluon_pipeline and all(
+        _k2c_gluon_schedule(seg) is not None for seg in (0, 1)
+    )
+    gluon_pipeline = gluon_pipeline and (
+        _published_gluon_schedule("flash_kda_gluon_plan") is not None
+    )
+    use_gluon_k1 = use_gluon_k1 and (gluon_pipeline or DEVICE_ARCH != "gfx950")
+    use_gluon_k2 = use_gluon_k2 and (gluon_pipeline or DEVICE_ARCH != "gfx950")
+    if checkpoint_offsets is not None and not (
+        gluon_pipeline or (use_gluon_k2 and _IS_GFX1250_FAMILY)
+    ):
+        raise NotImplementedError(
+            "FlashKDA writes prefill checkpoints only on the Gluon pass C"
+        )
+    # The gfx950 Gluon K1 reads beta at its token stride; every other kernel needs
+    # it packed.
+    stride_beta = 0
+    flat = B == 1 or beta.stride(0) == T * beta.stride(1)
+    if gluon_pipeline and beta.stride(-1) == 1 and flat:
+        stride_beta = beta.stride(1)
+    else:
+        beta = beta.contiguous()
+    # The Gluon kernels read q, k, g (K1) and v (passes A and C) at their own token
+    # stride. The Triton kernels need them packed.
+    stride_q = stride_k = stride_g = H * K
+    stride_v = H * V
+    if not (
+        q.is_contiguous()
+        and k.is_contiguous()
+        and g.is_contiguous()
+        and v.is_contiguous()
+    ):
+        q, stride_q = _strided_operand(q, use_gluon_k1)
+        k, stride_k = _strided_operand(k, use_gluon_k1)
+        g, stride_g = _strided_operand(g, use_gluon_k1)
+        v, stride_v = _strided_operand(v, use_gluon_k2)
 
     if checkpoint_offsets is not None:
         _check_checkpoints(
@@ -1774,7 +1808,6 @@ def flash_kda_fwd(
     CM_STORE = "" if segmented or gluon_pipeline else ".wt"
     CM_OUT_STORE = "" if segmented else ".cs"
 
-    ws_shape = (H * total_tiles, C, K)
     alloc = _workspace if gluon_pipeline else None
 
     def scratch(name, shape, dtype):
@@ -1829,6 +1862,9 @@ def flash_kda_fwd(
                 "waves_per_eu": k1_sched.kwargs.get("waves_per_eu", 0),
                 "epoch": _call_epoch(dev, scope) if gluon_pipeline else None,
                 "stride_beta": stride_beta,
+                "stride_q": stride_q,
+                "stride_k": stride_k,
+                "stride_g": stride_g,
             }
 
         gluon_k1_prepare(
@@ -2044,6 +2080,7 @@ def flash_kda_fwd(
                     seqs, C, seg_lens, H, V // sched.kwargs["BW"], dev, scope
                 ),
                 TOTAL_TILES=total_tiles,
+                stride_v=stride_v,
                 H=H,
                 K=K,
                 V=V,
@@ -2102,7 +2139,6 @@ def flash_kda_fwd(
             sched = _k2_gluon_schedule(V, num_segs, H, "k2_c_gluon", wide=norm)
             arch_args = {
                 "beta_raw": beta,
-                "stride_v": stride_v,
                 "CPL": sched.kwargs["CPL"],
                 "waves_per_eu": sched.kwargs["waves_per_eu"],
             }
@@ -2181,6 +2217,7 @@ def flash_kda_fwd(
             **(paged_args if paged else unpaged_args),
             **ckpt_args,
             TOTAL_TILES=total_tiles,
+            stride_v=stride_v,
             H=H,
             K=K,
             V=V,

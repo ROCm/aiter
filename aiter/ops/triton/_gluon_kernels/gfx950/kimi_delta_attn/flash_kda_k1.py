@@ -213,7 +213,7 @@ _k1_prepare_repr = make_kernel_repr(
 )
 
 
-@gluon.jit(repr=_k1_prepare_repr)
+@gluon.jit(repr=_k1_prepare_repr, do_not_specialize=["T", "NT", "TOTAL_TILES"])
 def k1_prepare_gluon(
     q,
     k,
@@ -233,6 +233,9 @@ def k1_prepare_gluon(
     T,
     NT,
     TOTAL_TILES,
+    stride_q,
+    stride_k,
+    stride_g,
     H: gl.constexpr,
     K: gl.constexpr,
     C: gl.constexpr,
@@ -246,7 +249,8 @@ def k1_prepare_gluon(
 ):
     """FlashKDA K1 on gfx950, for the Gluon K2 only: the inverse carries diag(beta),
     and the contraction indices of kd, qd, kr, inv and Mqk are in perm32 order.
-    With ``IS_VARLEN``, ``chunk_indices`` is a (first token, length) row per tile."""
+    With ``IS_VARLEN``, ``chunk_indices`` is a (first token, length) row per tile.
+    q, k and g are read at their own token strides."""
     gl.static_assert(C == 32 and K == 128 and BC == 16)
     if epoch is not None and (gl.program_id(0) == 0) & (gl.program_id(1) == 0):
         gl.store(epoch, gl.load(epoch) + 1)
@@ -265,7 +269,6 @@ def k1_prepare_gluon(
         bos = i_b * T + i_t * C
         actual_len = gl.minimum(C, T - i_t * C).to(gl.int32)
         g_tile = i_b * NT + i_t
-    base = bos * H + i_h
     ws_idx = i_h * TOTAL_TILES + g_tile
     tb = ws_idx * (C * K)
     o_k_v = gl.arange(0, K, layout=_BLK1)
@@ -284,21 +287,25 @@ def k1_prepare_gluon(
     )
     o_ch = gl.arange(0, C, layout=gl.SliceLayout(1, _BLK_H))
     o_kh = gl.arange(0, KH, layout=gl.SliceLayout(0, _BLK_H))
-    off_h = (base * K + o_ch[:, None].to(gl.int64) * (H * K) + o_kh[None, :]).to(
-        gl.int32
-    )
-    off_h = gl.where((o_ch < actual_len)[:, None], off_h, 1 << 30)
-    off_h = gl.max_contiguous(gl.multiple_of(off_h, [1, 8]), [1, 8])
-    q0 = gl.amd.cdna4.buffer_load(ptr=q, offsets=off_h, cache=CM_LOAD)
-    k0 = gl.amd.cdna4.buffer_load(ptr=k, offsets=off_h, cache=CM_LOAD)
-    q1 = gl.amd.cdna4.buffer_load(ptr=q, offsets=off_h + KH, cache=CM_LOAD)
-    k1 = gl.amd.cdna4.buffer_load(ptr=k, offsets=off_h + KH, cache=CM_LOAD)
+    row_h = bos + o_ch[:, None].to(gl.int64)
+    m_h = (o_ch < actual_len)[:, None]
+    q_h = (row_h * stride_q + i_h * K + o_kh[None, :]).to(gl.int32)
+    k_h = (row_h * stride_k + i_h * K + o_kh[None, :]).to(gl.int32)
+    q_h = gl.where(m_h, q_h, 1 << 30)
+    k_h = gl.where(m_h, k_h, 1 << 30)
+    q_h = gl.max_contiguous(gl.multiple_of(q_h, [1, 8]), [1, 8])
+    k_h = gl.max_contiguous(gl.multiple_of(k_h, [1, 8]), [1, 8])
+    q0 = gl.amd.cdna4.buffer_load(ptr=q, offsets=q_h, cache=CM_LOAD)
+    k0 = gl.amd.cdna4.buffer_load(ptr=k, offsets=k_h, cache=CM_LOAD)
+    q1 = gl.amd.cdna4.buffer_load(ptr=q, offsets=q_h + KH, cache=CM_LOAD)
+    k1 = gl.amd.cdna4.buffer_load(ptr=k, offsets=k_h + KH, cache=CM_LOAD)
 
     # One column per thread, so the gate's scan and row picks are in-thread.
     o_c_col = gl.arange(0, C, layout=gl.SliceLayout(1, _BLK_COL))
     o_k_col = gl.arange(0, K, layout=gl.SliceLayout(0, _BLK_COL))
     o_c_cl = gl.minimum(o_c_col, actual_len - 1)
-    g_off = (base * K).to(gl.int32) + o_c_cl[:, None] * (H * K) + o_k_col[None, :]
+    row_g = bos + o_c_cl[:, None].to(gl.int64)
+    g_off = (row_g * stride_g + i_h * K + o_k_col[None, :]).to(gl.int32)
     b_g = gl.amd.cdna4.buffer_load(ptr=g_raw, offsets=g_off, cache=CM_LOAD).to(
         gl.float32
     )
@@ -439,6 +446,9 @@ def gluon_k1_prepare(
     T,
     NT,
     TOTAL_TILES,
+    stride_q,
+    stride_k,
+    stride_g,
     H,
     K,
     C,
@@ -474,6 +484,9 @@ def gluon_k1_prepare(
         T=T,
         NT=NT,
         TOTAL_TILES=TOTAL_TILES,
+        stride_q=stride_q,
+        stride_k=stride_k,
+        stride_g=stride_g,
         H=H,
         K=K,
         C=C,
