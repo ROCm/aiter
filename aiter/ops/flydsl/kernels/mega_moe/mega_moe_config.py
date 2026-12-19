@@ -280,7 +280,13 @@ FUSED_TOKEN_BUCKETS = tuple(b for b in TOKEN_BUCKETS if b != 2)
 LARGE_M_MIN_TOKENS = SMALL_M_MAX_MTPR + 1
 P2P_QUANT_NONE = "none"
 P2P_QUANT_FP8_BLOCKWISE = "fp8_blockwise_1x32"
+P2P_QUANT_INT4_BLOCKWISE = "int4_blockwise_1x16"
 SUPPORTED_P2P_QUANT_MODES = (P2P_QUANT_NONE, P2P_QUANT_FP8_BLOCKWISE)
+FUSED_P2P_QUANT_MODES = (
+    P2P_QUANT_NONE,
+    P2P_QUANT_FP8_BLOCKWISE,
+    P2P_QUANT_INT4_BLOCKWISE,
+)
 
 ACTIVATION_FP4 = "fp4"
 ACTIVATION_FP8 = "fp8"
@@ -803,10 +809,10 @@ class MegaMoEConfig:
             raise ValueError(
                 f"Stage2 block_m={bm} must divide Stage1 sort_block_m={sbm}"
             )
-        if self.p2p_quant not in ("none", "fp8_blockwise_1x32"):
+        if self.p2p_quant not in FUSED_P2P_QUANT_MODES:
             raise ValueError(f"unsupported p2p_quant={self.p2p_quant!r}")
         if self.p2p_quant != "none" and self.stage2.bf16_lds:
-            raise ValueError("FP8 P2P requires Stage2 bf16_lds=False")
+            raise ValueError("quantized P2P requires Stage2 bf16_lds=False")
         if self.stage2.deep_a_pipeline and not self.stage2.b2stage:
             raise ValueError("Stage2 deep_a_pipeline requires b2stage=True")
 
@@ -966,7 +972,7 @@ def large_m_layout_mtpr(
     layout = (world_size, experts_per_rank, model_dim, inter_dim)
     if layout in SMALL_M_ONLY_LAYOUTS:
         return False
-    if layout in LARGE_M_FP8_OPT_IN_LAYOUTS and combine_wire != "fp8":
+    if layout in LARGE_M_FP8_OPT_IN_LAYOUTS and combine_wire not in ("fp8", "int4"):
         return False
     if quant not in LARGE_M_LAYOUT_QUANTS.get(layout, FUSED_QUANTS):
         return False
@@ -3438,6 +3444,10 @@ def select_fused_config(
     combine rows, asks with it); see large_m_layout_mtpr."""
     if quant not in FUSED_QUANTS:
         raise ValueError(f"quant={quant!r} must be one of {FUSED_QUANTS}")
+    if combine_wire not in ("auto", "bf16", "fp8", "int4"):
+        raise ValueError(
+            f"combine_wire must be 'auto', 'bf16', 'fp8' or 'int4', got {combine_wire!r}"
+        )
     if mtpr <= 0 or mtpr & (mtpr - 1):
         raise ValueError(f"mtpr={mtpr} must be a positive power of two")
     if mtpr > small_m_max_mtpr(
@@ -3465,7 +3475,7 @@ def select_fused_config(
         raise ValueError(
             f"experts_per_rank must be in [1, 256], got {experts_per_rank}"
         )
-    return _fused_config(
+    config = _fused_config(
         nearest_token_bucket(max(tokens, 1), FUSED_TOKEN_BUCKETS),
         mtpr,
         world_size,
@@ -3474,3 +3484,13 @@ def select_fused_config(
         inter_dim,
         quant,
     )
+    if combine_wire == "int4" and mtpr > small_m_max_mtpr(
+        world_size, experts_per_rank, model_dim, inter_dim
+    ):
+        if model_dim <= 0 or model_dim % 512 != 0 or model_dim > 8192:
+            raise ValueError(
+                "combine_wire='int4' requires model_dim to be a positive multiple of 512 "
+                f"up to 8192, got {model_dim}"
+            )
+        return replace(config, p2p_quant=P2P_QUANT_INT4_BLOCKWISE)
+    return config

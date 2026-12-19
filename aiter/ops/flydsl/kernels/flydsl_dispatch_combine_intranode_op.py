@@ -280,6 +280,9 @@ class FlyDSLDispatchCombineConfig:
     combine_dtype: torch.dtype | None = None
     combine_quant_type: str | None = None
     stage2_p2p_quant: str = "none"
+    # Optional byte stride override for shmem_comb_inp_tok when the combine wire is narrower than combine_dtype
+    # (e.g., MegaMoE large_m INT4 wire); 0 sizes by combine_token_bytes.
+    combine_input_row_bytes: int = 0
     enable_group_major: bool = False
     gm_unit_size: int = 0
     gm_scheme: str = "fixedslot"
@@ -310,6 +313,14 @@ class FlyDSLDispatchCombineConfig:
             raise ValueError("quant_type conflicts with combine_quant_type")
         self.combine_quant_type = self.combine_quant_type or self.quant_type or "none"
         self.quant_type = self.combine_quant_type
+        if self.combine_input_row_bytes < 0:
+            raise ValueError(
+                f"combine_input_row_bytes must be non-negative, got {self.combine_input_row_bytes}"
+            )
+        if self.combine_input_row_bytes > 0 and self.enable_std_moe:
+            raise ValueError(
+                "combine_input_row_bytes is not supported with enable_std_moe"
+            )
 
     @property
     def is_fp4(self):
@@ -808,7 +819,11 @@ class FlyDSLDispatchCombineIntraNodeOp:
         mr_worst = cfg.max_recv
         # Size combine input for both sender-major and fused dest_lid*topk layouts.
         mr_worst_inp = max(mr_worst, cfg.max_num_inp_token_per_rank * k)
-        comb_tb = max(cfg.combine_token_bytes, cls._legacy_token_bytes(cfg))
+        comb_tb = (
+            cfg.combine_input_row_bytes
+            if cfg.combine_input_row_bytes > 0
+            else max(cfg.combine_token_bytes, cls._legacy_token_bytes(cfg))
+        )
         return (mr_worst_inp * comb_tb + 1) // 2, mr_worst * k
 
     @classmethod
@@ -933,6 +948,14 @@ class FlyDSLDispatchCombineIntraNodeOp:
         if cfg.max_token_type_size < 0:
             raise ValueError(
                 f"max_token_type_size must be non-negative, got {cfg.max_token_type_size}"
+            )
+        if cfg.combine_input_row_bytes < 0:
+            raise ValueError(
+                f"combine_input_row_bytes must be non-negative, got {cfg.combine_input_row_bytes}"
+            )
+        if cfg.combine_input_row_bytes > 0 and cfg.enable_std_moe:
+            raise ValueError(
+                "combine_input_row_bytes is not supported with enable_std_moe"
             )
         # k <= 64: ballot only covers 64 warp lanes.
         if cfg.num_experts_per_token > 64:
