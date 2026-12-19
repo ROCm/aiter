@@ -887,6 +887,7 @@ def main():
         # Slice-K kernels of tuned rows against a CK splitK=0 kernel.
         for m, n, k, kernel_name in [
             (1, 2048, 3072, "a8w8_blockscale_slicek_16x16x128_16w_u2_ks1"),
+            (8, 2624, 6144, "a8w8_blockscale_slicek_16x16x128_16w_u4_ks1"),
             (40, 2048, 2048, "a8w8_blockscale_slicek_16x32x128_8w_u2_ks1"),
             (80, 3072, 3072, "a8w8_blockscale_slicek_16x64x128_16w_u2_ks1"),
             (72, 2048, 2048, "a8w8_blockscale_slicek_32x32x128_16w_u2_ks1"),
