@@ -49,6 +49,8 @@ _LAZY_IMPORTS = {
     "FlyQuickAllReduce": (".quick_allreduce", "FlyQuickAllReduce"),
     "QuickAllReduceInt4": (".quick_allreduce", "QuickAllReduceInt4"),
     "OneShotAllReduce": (".one_shot_allreduce", "OneShotAllReduce"),
+    "FusedEpMoeRelu2Norm": (".fused_ep_moe_relu2_norm", "FusedEpMoeRelu2Norm"),
+    "FusedEpMoeWeights": (".fused_ep_moe_relu2_norm", "FusedEpMoeWeights"),
     "DenseGemmConfig": (".gemm_a16wfp4", "DenseGemmConfig"),
     "PreshuffledA16WFP4Weight": (
         ".gemm_a16wfp4",
