@@ -1,0 +1,10 @@
+{
+    "any": {
+        "BLOCK_SIZE_M": 1,
+        "BLOCK_SIZE_N": 1,
+        "BLOCK_SIZE_K": 8,
+        "NUM_BUFFERS": 2,
+        "num_warps": 1,
+        "kernel_type": "bandwidth_bound"
+    }
+}
