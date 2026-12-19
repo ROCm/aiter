@@ -54,6 +54,25 @@ def _opus_gemm_a16w16_launch_raw(
 ) -> torch.Tensor: ...
 
 
+# Intentionally omits gen_fake: registered in NONE_WRAPPED_OP (never a torch.ops
+# custom op), and _launch_a16w16_gemm_resolved routes compiling/meta/fake calls
+# to _opus_gemm_a16w16_launch_raw above.
+@compile_ops(
+    "module_deepgemm_opus",
+    fc_name="opus_gemm_a16w16_launch",
+    develop=True,
+)
+def _opus_gemm_a16w16_launch_direct(
+    XQ: torch.Tensor,
+    WQ: torch.Tensor,
+    Y: torch.Tensor,
+    bias: torch.Tensor | None,
+    workspace: torch.Tensor | None,
+    kid: int,
+    split_k: int,
+) -> torch.Tensor: ...
+
+
 def _launch_a16w16_backend(
     XQ: torch.Tensor,
     WQ: torch.Tensor,
@@ -62,6 +81,8 @@ def _launch_a16w16_backend(
     workspace: torch.Tensor | None,
     kid: int,
     split_k: int,
+    *,
+    eager_launcher=None,
 ) -> None:
     if (
         torch.compiler.is_compiling()
@@ -78,16 +99,14 @@ def _launch_a16w16_backend(
             split_k,
         )
         return
-    with torch.cuda.device(XQ.device):
-        _opus_gemm_a16w16_launch_raw(
-            XQ,
-            WQ,
-            Y,
-            bias,
-            workspace,
-            kid,
-            split_k,
-        )
+    launcher = (
+        _opus_gemm_a16w16_launch_raw if eager_launcher is None else eager_launcher
+    )
+    if XQ.device.index == torch.cuda.current_device():
+        launcher(XQ, WQ, Y, bias, workspace, kid, split_k)
+    else:
+        with torch.cuda.device(XQ.device):
+            launcher(XQ, WQ, Y, bias, workspace, kid, split_k)
 
 
 def _check_a16w16_launch_layout(
@@ -222,6 +241,41 @@ def _execute_a16w16(
         workspace,
         plan.resolved_kid,
         plan.abi_split_k,
+    )
+    return Y
+
+
+def _launch_a16w16_gemm_resolved(
+    XQ: torch.Tensor,
+    WQ: torch.Tensor,
+    Y: torch.Tensor,
+    bias: torch.Tensor | None,
+    plan,
+) -> torch.Tensor:
+    """Fast internal 2D A16W16 GEMM launcher for callers with a pre-resolved plan.
+
+    Caller guarantees 2D K-contiguous XQ [M,K] and WQ [N,K], contiguous Y [M,N],
+    and a validated A16W16LaunchPlan from resolve_a16w16_tuned_candidate.
+    """
+    workspace_spec = plan.workspace_spec
+    workspace = (
+        None
+        if workspace_spec is None
+        else torch.empty(
+            workspace_spec.shape,
+            dtype=workspace_spec.dtype,
+            device=XQ.device,
+        )
+    )
+    _launch_a16w16_backend(
+        XQ.unsqueeze(0),
+        WQ.unsqueeze(0),
+        Y.unsqueeze(0),
+        bias,
+        workspace,
+        plan.resolved_kid,
+        plan.abi_split_k,
+        eager_launcher=_opus_gemm_a16w16_launch_direct,
     )
     return Y
 

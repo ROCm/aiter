@@ -1345,8 +1345,10 @@ def _raise_on_pybind11_abi_split(md_name, so_path, core_so_path, has_tensor_arg)
     # only bites when an aiter_tensor_t has to cross, and a develop op called
     # with none would otherwise still work.
     keys = _pybind11_abi_keys(md_name, so_path, core_so_path)
-    if keys is None or not has_tensor_arg():
-        return
+    if keys is None:
+        return True
+    if not has_tensor_arg():
+        return False
     mod_key, core_key = keys
     raise RuntimeError(
         f"[{md_name}] was built against a different pybind11 ABI than "
@@ -2476,12 +2478,7 @@ def compile_ops(
 
         elif ffi_type == "pybind":
             func.arg_checked = False
-
-            # A direct_eager op keeps (module, bound entry) once loaded without
-            # build arguments, reused while that module is still the registered
-            # one, so a rebuild or a tuner clearing the registry looks the entry
-            # up again. Every other op takes main's path: bound stays None.
-            cacheable = direct_eager and gen_func is None
+            cacheable = gen_func is None
             bound = None
 
             @functools.wraps(func)
@@ -2491,10 +2488,41 @@ def compile_ops(
                     bound is not None
                     and custom_build_args is None
                     and not AITER_REBUILD
+                    and AITER_LOG_MORE != 2
                     and __mds.get(_md_name) is bound[0]
+                    and (not develop or __mds.get("module_aiter_core") is bound[2])
                 ):
-                    module, op = bound
-                    md_name = _md_name
+                    if not develop:
+                        return bound[1](*args, **kwargs)
+                    (
+                        _mod,
+                        op,
+                        _core,
+                        set_stream,
+                        convert,
+                        tensor_cls,
+                        raw_stream,
+                        current_device,
+                    ) = bound
+                    args = [
+                        (
+                            convert(a)
+                            if type(a) is tensor_cls or isinstance(a, tensor_cls)
+                            else (
+                                _develop_arg(a, convert, tensor_cls)
+                                if isinstance(a, (list, tuple))
+                                else a
+                            )
+                        )
+                        for a in args
+                    ]
+                    if kwargs:
+                        kwargs = {
+                            k: _develop_arg(v, convert, tensor_cls)
+                            for k, v in kwargs.items()
+                        }
+                    set_stream(raw_stream(current_device()))
+                    return op(*args, **kwargs)
                 else:
                     if custom_build_args is None:
                         custom_build_args = {}
@@ -2570,8 +2598,6 @@ def compile_ops(
                         op = getattr(module, loadName)
                     else:
                         return None
-                    if cacheable and not custom_build_args:
-                        bound = (module, op)
 
                 def check_args():
                     import inspect
@@ -2764,7 +2790,7 @@ def compile_ops(
                     # tensor-argument sweep is passed as a thunk so it only runs
                     # on the broken path.
                     core_mod = __mds.get("module_aiter_core")
-                    if core_mod is not None:
+                    abi_ok = (
                         _raise_on_pybind11_abi_split(
                             md_name,
                             getattr(module, "__file__", "") or "",
@@ -2774,6 +2800,9 @@ def compile_ops(
                                 for a in (*args, *kwargs.values())
                             ),
                         )
+                        if core_mod is not None
+                        else False
+                    )
 
                     args = tuple(_develop_arg(a, convert, tensor_cls) for a in args)
                     if kwargs:
@@ -2783,6 +2812,24 @@ def compile_ops(
                         }
 
                     module._set_current_hip_stream(raw_stream(current_device()))
+                    if (
+                        cacheable
+                        and not custom_build_args
+                        and func.arg_checked
+                        and abi_ok
+                    ):
+                        bound = (
+                            module,
+                            op,
+                            core_mod,
+                            module._set_current_hip_stream,
+                            convert,
+                            tensor_cls,
+                            raw_stream,
+                            current_device,
+                        )
+                elif cacheable and not custom_build_args and func.arg_checked:
+                    bound = (module, op)
                 return op(*args, **kwargs)
 
             @torch_compile_guard(
