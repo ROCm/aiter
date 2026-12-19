@@ -8,12 +8,18 @@ with none), padding rows, invalid slots and a NaN row, then the hybrid path's sp
 experts' rows into large_M and main tasks; a layer at full capacity closes the run. The
 default is CI's run, kept short: a kernel compiles on its first call, so the cases share
 their kernels and only full capacity adds its own (the wide and cached-W variants).
-``--world``, ``--model`` and ``--redundant`` take lists (one spawn per configuration),
-the other options add cases.
+``--world``, ``--model``, ``--redundant`` and ``--quant`` take lists (one spawn per
+configuration), the other options add cases. ``--quant a8w8_ptpc``: FP8 experts with
+per-output-channel scales (vLLM's PTPC FP8), some channels of scale 0 over non-zero
+bytes. ``--norm``: the layers with the post-GEMM2 RMSNorm (Muse Spark's post-expert
+norm: sum_k w_k * rms_norm((1 + g) * y_k), g a bf16 weight of 0.1 x randn). Neither has
+small_M.
 
     python3 op_tests/multigpu_tests/test_mega_moe_gfx942.py
     HIP_VISIBLE_DEVICES=2,3,4,5 python3 op_tests/multigpu_tests/test_mega_moe_gfx942.py \\
         --world 4 --model DeepSeek-V4.1-Flash MiMo-V2.6-Flash
+    python3 op_tests/multigpu_tests/test_mega_moe_gfx942.py --model Muse-Spark \\
+        --quant a8w8_ptpc --norm
 """
 
 import argparse
@@ -39,7 +45,7 @@ import torch.nn.functional as F
 import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
+from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight, shuffle_weight_a16w4
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 from aiter.utility import fp4_utils
 
@@ -58,6 +64,7 @@ MODELS = {
     "DeepSeek-V4-Flash": (4096, 2048, 256, 6, "silu", 10.0),
     "DeepSeek-V4.1-Flash": (5120, 2304, 384, 6, "silu", 10.0),
     "MiMo-V2.6-Flash": (4096, 2048, 256, 8, "silu", 0.0),
+    "Muse-Spark": (4096, 4096, 256, 8, "silu", 0.0),
 }
 H, I, E, TOPK, ACT, SWIGLU_LIMIT = MODELS["DeepSeek-V4-Flash"]
 E_LOCAL = E // WORLD
@@ -71,6 +78,7 @@ ATOL = 0.5
 # their peers, so a protocol bug hangs every rank instead of raising. The window restarts
 # when a layer is built, when a case starts (before its reference) and after each path.
 HANG_S = 300
+NORM_EPS = 1e-6  # --norm's RMSNorm epsilon
 # run_perftest times with CUDA events: under the torch profiler a rank can stall between
 # two graph-replayed kernels while its peers spin on it.
 PERF = {"num_iters": 20, "num_warmup": 2, "use_cuda_event": True}
@@ -97,7 +105,7 @@ def _use_model(name, world=None, redundant=0):
     E_LOCAL = E // WORLD
 
 
-def _skip_reason(model="DeepSeek-V4-Flash"):
+def _skip_reason(model="DeepSeek-V4-Flash", quant="a8w4"):
     gfx = get_gfx_runtime()
     if gfx != "gfx942":
         return f"MegaMoEGfx942 runs on gfx942, this is {gfx}"
@@ -116,14 +124,16 @@ def _skip_reason(model="DeepSeek-V4-Flash"):
         "experts": E,
         "topk": TOPK,
     }
-    if not eligible(**shape, act=ACT):
-        return f"MegaMoEGfx942 does not run {model}'s layer on this device"
+    if not eligible(**shape, act=ACT, quant=quant):
+        return f"MegaMoEGfx942 does not run {model}'s {quant} layer on this device"
     return None
 
 
 def _make_weights(rank):
     """This rank's experts: the standard a16w4 preshuffle (gate_up=False, as sglang
     loads them) and the fp32 dequantized weights for the reference."""
+    if _STATE.get("quant") == "a8w8_ptpc":
+        return _make_weights_ptpc(rank)
     gen = torch.Generator(device="cuda").manual_seed(1000 + rank)
     quant = aiter.get_torch_quant(aiter.QuantType.per_1x32)
     w1 = torch.randn(
@@ -147,6 +157,36 @@ def _make_weights(rank):
 
     ref = (dequant(w1_q, w1_scale, 2 * I, H), dequant(w2_q, w2_scale, H, I))
     return kernel, ref
+
+
+def _make_weights_ptpc(rank):
+    """FP8 experts with f32 per-output-channel scales [E, N, 1] in aiter's (16, 16)
+    preshuffle, as vLLM's PTPC FP8 checkpoints load for aiter, and the fp32 dequantized
+    weights for the reference. About 3% of the channels have scale 0 over non-zero
+    bytes, which must contribute nothing."""
+    gen = torch.Generator(device="cuda").manual_seed(1000 + rank)
+    fp8_max = torch.finfo(dtypes.fp8).max
+
+    def channel_quant(rows, cols):
+        w = torch.randn((E_LOCAL, rows, cols), device="cuda", generator=gen)
+        w.mul_(cols**-0.25)
+        off = torch.rand((E_LOCAL, rows), device="cuda", generator=gen).lt(0.03)
+        scale = (w.abs().amax(dim=2) / fp8_max).masked_fill(off, 0.0)
+        q = (w / scale.clamp_min(1e-30)[:, :, None]).to(dtypes.fp8)
+        del w
+        junk = torch.rand(q.shape, device="cuda", generator=gen).mul_(2).sub_(1)
+        q = torch.where(off[:, :, None], junk.to(dtypes.fp8), q)
+        return q, scale[:, :, None], q.float() * scale[:, :, None]
+
+    w1, w1_scale, w1_ref = channel_quant(2 * I, H)
+    w2, w2_scale, w2_ref = channel_quant(H, I)
+    kernel = (
+        shuffle_weight(w1, layout=(16, 16)),
+        w1_scale,
+        shuffle_weight(w2, layout=(16, 16)),
+        w2_scale,
+    )
+    return kernel, (w1_ref, w2_ref)
 
 
 def _make_inputs(tokens, rank, seed, routing="uniform", padding=True):
@@ -184,8 +224,9 @@ def _gather(t, tokens):
 
 @torch.no_grad()
 def run_torch(x, wts, ids, tokens, rank, ref_weights):
-    """fp32 reference: this rank's experts on every rank's rows, summed over ranks.
-    Returns this rank's rows and the number of routes of all ranks."""
+    """fp32 reference: this rank's experts on every rank's rows, summed over ranks; with
+    ``--norm`` each route's row normalized before the weighted sum. Returns this rank's
+    rows and the number of routes of all ranks."""
     x_all, wts_all, ids_all = (_gather(t, tokens) for t in (x, wts, ids))
     w1, w2 = ref_weights
     out = torch.zeros((x_all.shape[0], H), dtype=torch.float32, device=x.device)
@@ -201,6 +242,11 @@ def run_torch(x, wts, ids, tokens, rank, ref_weights):
             up = up.clamp(-SWIGLU_LIMIT, SWIGLU_LIMIT)
         act = F.silu(gate) * up
         down = act @ w2[e].T
+        gain = _STATE.get("norm")
+        if gain is not None:
+            # GEMM2 stores each route's row in bf16; the combine normalizes it in fp32.
+            down = down.bfloat16().float() * (1.0 + gain.float())
+            down = down * torch.rsqrt(down.pow(2).mean(-1, keepdim=True) + NORM_EPS)
         out.index_add_(0, rows, down * wts_all[rows, slots, None])
     dist.all_reduce(out)
     start = sum(tokens[:rank])
@@ -238,10 +284,10 @@ def _check(name, out, ref, routed):
 
 def _perf(tokens, rank, routes):
     """(FLOPs, bytes) per GPU: every route's two GEMMs; the local experts' weights
-    (fp4 + e8m0 scales), this rank's bf16 rows in and out, and the fp8 rows it
+    (fp4 + e8m0 scales, or fp8), this rank's bf16 rows in and out, and the fp8 rows it
     receives."""
     flops = 2 * routes * 3 * H * I / WORLD
-    weight_bytes = 1 / 2 + 1 / 32
+    weight_bytes = 1 / 2 + 1 / 32 if _STATE["quant"] == "a8w4" else 1
     nbytes = (
         E_LOCAL * 3 * H * I * weight_bytes
         + 2 * tokens[rank] * H * 2
@@ -273,17 +319,22 @@ def _run_paths(mega, tokens, paths, inputs, stale, graph, ret):
     _STATE["beat"] = time.monotonic()
     routed = ((ids >= 0) & (ids < E)).any(dim=-1)
     flops, nbytes = _perf(tokens, rank, routes)
+    gain = _STATE.get("norm")
+    norm = {}
+    if gain is not None:
+        norm = {"post_gemm2_rms_weight": gain, "post_gemm2_rms_eps": NORM_EPS}
     for path in paths:
 
         def call(x, wts, ids, path=path):
             if path == "small":
                 return mega.forward_small_m(x, wts, ids, max_tokens=max(tokens))
             if path == "main":
-                return mega.forward(x, wts, ids, route="main")
+                return mega.forward(x, wts, ids, route="main", **norm)
             if path == "hybrid pq":
-                return mega.forward_prequant(*_prequant(x, mega.x_quant), wts, ids)
+                xq = _prequant(x, mega.x_quant)
+                return mega.forward_prequant(*xq, wts, ids, **norm)
             # "hybrid": sglang's call, without counts or route
-            return mega.forward(x, wts, ids)
+            return mega.forward(x, wts, ids, **norm)
 
         cuda_graph = None
         if graph:
@@ -397,10 +448,12 @@ def test_hybrid_tails(x_quant):
 def _layer(rank, weights, mtpr, small_mtpr=SMALL_MTPR, policy=None, x_quant=None):
     """``small_mtpr``: small_M's tokens per rank (0: none); ``policy``: the RoutePolicy
     the instance picks paths with (None: its layer's measured one); ``x_quant``: x's FP8
-    quant (None: _STATE's, else per 1x128)."""
+    quant (None: _STATE's, else per 1x128). a8w8_ptpc and ``--norm`` have no small_M."""
     from aiter.ops.flydsl.kernels.mega_moe_gfx942 import MegaMoEGfx942
 
     w1, w1_scale, w2, w2_scale = weights
+    if not _STATE["small"]:
+        small_mtpr = 0
     mega = MegaMoEGfx942(
         rank=rank,
         world_size=WORLD,
@@ -415,9 +468,12 @@ def _layer(rank, weights, mtpr, small_mtpr=SMALL_MTPR, policy=None, x_quant=None
         max_tok_per_rank=mtpr,
         act=ACT,
         swiglu_limit=SWIGLU_LIMIT,
+        quant=_STATE["quant"],
         small_m_mtprs=(small_mtpr,),
         route_policy=policy,
         x_quant=x_quant or _STATE.get("x_quant", "per_1x128"),
+        post_gemm2_rmsnorm=_STATE.get("norm") is not None,
+        post_gemm2_rms_zero_centered=True,
     )
     mega.bind_weights(w1, w1_scale, w2, w2_scale)
     _STATE["beat"] = time.monotonic()
@@ -428,10 +484,13 @@ def test_refusals(shuffled):
     """What the layer refuses before it allocates or launches anything: a
     max_tok_per_rank past the plan kernels' routes, a call of more rows than
     max_tok_per_rank, x of another width or dtype on small_M; and what prepare_weights
-    refuses of ``shuffled`` (this rank's a16w4 weights): NaN scales (e8m0 0xFF, which the
-    fd2 form cannot hold; every scale, so that no other check can refuse them) and a
+    refuses of ``shuffled`` (this rank's weights). a8w4: NaN scales (e8m0 0xFF, which
+    the fd2 form cannot hold; every scale, so that no other check can refuse them) and a
     32-K group of nonzero weights more than 11 binades below its channel's largest
-    scale, which the kernels' FP8 decode would flush."""
+    scale, which the kernels' FP8 decode would flush. a8w8_ptpc: W of another dtype, a
+    scale count other than one per output channel, scales on another device than W,
+    negative or NaN scales. ``--norm``: a call without the norm weight or with one of
+    another width or dtype, and a layer with small_M."""
     from aiter.ops.flydsl.kernels.mega_moe_gfx942 import MegaMoEGfx942
 
     rank, mega = _STATE["rank"], next(iter(_STATE["layers"].values()))
@@ -440,11 +499,9 @@ def test_refusals(shuffled):
     wts = torch.zeros((n, TOPK), dtype=torch.float32, device="cuda")
     ids = torch.zeros((n, TOPK), dtype=torch.int32, device="cuda")
     small = {"max_tokens": 1}
+    gain = _STATE.get("norm")
+    norm = {} if gain is None else {"post_gemm2_rms_weight": gain}
     w1, w1_scale, w2, w2_scale = shuffled
-    nan_scale, low_scale = w1_scale.clone(), w1_scale.clone()
-    nan_scale.view(torch.uint8).fill_(0xFF)
-    # e8m0 0 (2^-127): far more than 11 binades below its channel's other groups
-    low_scale.view(torch.uint8).view(-1)[0] = 0
     cases = {
         "max_tok_per_rank=32768": (
             ValueError,
@@ -452,31 +509,83 @@ def test_refusals(shuffled):
         ),
         "forward past max_tok_per_rank": (
             ValueError,
-            lambda: mega.forward(x, wts, ids),
-        ),
-        "forward_small_m with x of half width": (
-            ValueError,
-            lambda: mega.forward_small_m(x[:1, : H // 2], wts[:1], ids[:1], **small),
-        ),
-        "forward_small_m with f32 x": (
-            TypeError,
-            lambda: mega.forward_small_m(x[:1].float(), wts[:1], ids[:1], **small),
-        ),
-        "prepare_weights with NaN scales": (
-            ValueError,
-            lambda: MegaMoEGfx942.prepare_weights(w1, nan_scale, w2, w2_scale),
-        ),
-        "prepare_weights with a group it would flush": (
-            ValueError,
-            lambda: MegaMoEGfx942.prepare_weights(w1, low_scale, w2, w2_scale),
+            lambda: mega.forward(x, wts, ids, **norm),
         ),
     }
+    if _STATE["small"]:
+        cases["forward_small_m with x of half width"] = (
+            ValueError,
+            lambda: mega.forward_small_m(x[:1, : H // 2], wts[:1], ids[:1], **small),
+        )
+        cases["forward_small_m with f32 x"] = (
+            TypeError,
+            lambda: mega.forward_small_m(x[:1].float(), wts[:1], ids[:1], **small),
+        )
+    if _STATE["quant"] == "a8w4":
+        nan_scale, low_scale = w1_scale.clone(), w1_scale.clone()
+        nan_scale.view(torch.uint8).fill_(0xFF)
+        # e8m0 0 (2^-127): far more than 11 binades below its channel's other groups
+        low_scale.view(torch.uint8).view(-1)[0] = 0
+        cases["prepare_weights with NaN scales"] = (
+            ValueError,
+            lambda: MegaMoEGfx942.prepare_weights(w1, nan_scale, w2, w2_scale),
+        )
+        cases["prepare_weights with a group it would flush"] = (
+            ValueError,
+            lambda: MegaMoEGfx942.prepare_weights(w1, low_scale, w2, w2_scale),
+        )
+    else:
+        for name, kwargs in {
+            "bf16 W": {"w1": w1.to(dtypes.bf16)},
+            "a scale per 128 channels": {"w1_scale": w1_scale[:, ::128]},
+            "scales on the CPU": {"w1_scale": w1_scale.cpu()},
+            "a negative scale": {"w2_scale": -w2_scale},
+            "a NaN scale": {"w2_scale": w2_scale * float("nan")},
+        }.items():
+            args = {"w1": w1, "w1_scale": w1_scale, "w2": w2, "w2_scale": w2_scale}
+            args.update(kwargs, quant=_STATE["quant"])
+            cases[f"prepare_weights with {name}"] = (
+                (TypeError, ValueError),
+                lambda args=args: MegaMoEGfx942.prepare_weights(**args),
+            )
+    if gain is not None:
+        for name, weight in {
+            "no norm weight": None,
+            "a norm weight of half the width": gain[: H // 2],
+            "an f32 norm weight": gain.float(),
+        }.items():
+            cases[f"forward with {name}"] = (
+                ValueError,
+                lambda w=weight: mega.forward(
+                    x[:1], wts[:1], ids[:1], post_gemm2_rms_weight=w
+                ),
+            )
+        cases["post_gemm2_rmsnorm with small_M"] = (
+            ValueError,
+            lambda: MegaMoEGfx942(
+                rank=rank,
+                world_size=WORLD,
+                model_dim=H,
+                inter_dim=I,
+                experts=E,
+                topk=TOPK,
+                w1=mega._W["w1"],
+                w1_scale=mega._W["w1_scale"],
+                w2=mega._W["w2"],
+                w2_scale=mega._W["w2_scale"],
+                max_tok_per_rank=MTPR,
+                act=ACT,
+                quant=_STATE["quant"],
+                small_m_mtprs=(SMALL_MTPR,),
+                post_gemm2_rmsnorm=True,
+            ),
+        )
     for name, (error, call) in cases.items():
         try:
             call()
         except error:
             continue
-        raise AssertionError(f"{name}: no {error.__name__}")
+        raise AssertionError(f"{name}: no {error}")
 
 
 def _markdown(df, index=True, floatfmt="g"):
@@ -527,8 +636,14 @@ def _worker(rank, port, args):
     try:
         from aiter.ops.flydsl.kernels.mega_moe_gfx942 import MegaMoEGfx942
 
+        _STATE["quant"] = args.quant
+        _STATE["small"] = args.quant == "a8w4" and not args.norm
+        if args.norm:
+            gen = torch.Generator(device="cuda").manual_seed(7)
+            gain = torch.randn(H, device="cuda", generator=gen).mul_(0.1)
+            _STATE["norm"] = gain.to(dtypes.bf16)
         shuffled, ref_weights = _make_weights(rank)
-        weights = MegaMoEGfx942.prepare_weights(*shuffled)
+        weights = MegaMoEGfx942.prepare_weights(*shuffled, quant=args.quant)
         _STATE.update(rank=rank, weights=weights, ref_weights=ref_weights)
         # an instance per x quant, each with every path
         _STATE["layers"] = {
@@ -538,8 +653,10 @@ def _worker(rank, port, args):
         del shuffled
         cases = itertools.product(args.x_quant, args.tokens, args.graph)
         rows = [test_mega_moe_gfx942(*case) for case in cases]
-        title = f"MegaMoEGfx942 {args.model}" + (
-            f" +{args.redundant} experts" if args.redundant else ""
+        title = (
+            f"MegaMoEGfx942 {args.quant} {args.model}"
+            + (f" +{args.redundant} experts" if args.redundant else "")
+            + (", post-GEMM2 RMSNorm" if args.norm else "")
         )
         _summary(f"{title}, max_tok_per_rank {MTPR}", rows, rank)
         for x_quant in args.x_quant:
@@ -639,12 +756,25 @@ def main():
         help="the layers' x (GEMM1 activation) FP8 quant, an instance each: per 1x128 "
         "or per token (at full capacity the first)",
     )
+    parser.add_argument(
+        "-q",
+        "--quant",
+        nargs="*",
+        choices=["a8w4", "a8w8_ptpc"],
+        default=["a8w4"],
+        help="the experts: a8w4 (MXFP4) or a8w8_ptpc (FP8, per-channel scales)",
+    )
+    parser.add_argument(
+        "--norm",
+        action="store_true",
+        help="the layers with the post-GEMM2 RMSNorm (Muse Spark's post-expert norm)",
+    )
     args = parser.parse_args()
     # one spawn of WORLD ranks per configuration
-    sweep = itertools.product(args.world, args.model, args.redundant)
-    for world, model, redundant in sweep:
+    sweep = itertools.product(args.world, args.model, args.redundant, args.quant)
+    for world, model, redundant, quant in sweep:
         run = argparse.Namespace(**vars(args))
-        run.world, run.model, run.redundant = world, model, redundant
+        run.world, run.model, run.redundant, run.quant = world, model, redundant, quant
         _use_model(model, world, redundant)
         if redundant < 0 or E % WORLD:
             parser.error(f"--redundant {redundant}: {E} experts over {WORLD} ranks")
@@ -653,10 +783,11 @@ def main():
             ok = isinstance(tokens, tuple) and len(tokens) == WORLD
             if not ok or max(tokens) > MTPR:
                 parser.error(f"--tokens takes {WORLD} counts <= {MTPR}, got {tokens}")
-        reason = _skip_reason(model)
+        reason = _skip_reason(model, quant)
         if reason:
             aiter.logger.warning(
-                "test_mega_moe_gfx942 %s EP%d +%d skipped: %s",
+                "test_mega_moe_gfx942 %s %s EP%d +%d skipped: %s",
+                quant,
                 model,
                 world,
                 redundant,
