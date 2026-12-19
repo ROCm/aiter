@@ -59,7 +59,7 @@ _repr = make_kernel_repr(
         "FULL_N",
         "HAS_LENGTHS",
         "THD",
-        "CAUSAL",
+        "CAUSAL_BLOCK",
         "Q_TILE",
         "KV_TILE",
         "SOL",
@@ -101,7 +101,7 @@ def _mha_v4_bf16_fwd(
     FULL_N: tl.constexpr,
     HAS_LENGTHS: tl.constexpr,
     THD: tl.constexpr,
-    CAUSAL: tl.constexpr,
+    CAUSAL_BLOCK: tl.constexpr,
     Q_TILE: tl.constexpr,
     KV_TILE: tl.constexpr,
     SOL: tl.constexpr,
@@ -221,10 +221,23 @@ def _mha_v4_bf16_fwd(
         length = q_len if THD else N
         if HAS_LENGTHS:
             length = tl.maximum(0, tl.minimum(tl.load(Lengths + b), N))
-        if CAUSAL:
-            tl.static_assert(BLOCK_M % BLOCK_N == 0)
-            end = tile.to(tl.int64) * BLOCK_M
-            length = tl.minimum(length, end + BLOCK_M)
+        if CAUSAL_BLOCK:
+            if THD:
+                tl.static_assert(BLOCK_M % BLOCK_N == 0)
+                end = tile.to(tl.int64) * BLOCK_M
+                length = tl.minimum(length, end + BLOCK_M)
+                last_key = m
+            else:
+                # Right-align the query with each batch's valid key prefix.
+                shift = tl.cast(length, tl.int64) - M
+                first = tile.to(tl.int64) * BLOCK_M + shift
+                end = tl.maximum(first, 0) // BLOCK_N * BLOCK_N
+                pos = m.to(tl.int64) + shift
+                limit = (tl.maximum(pos, 0) // CAUSAL_BLOCK + 1) * CAUSAL_BLOCK
+                limit = tl.where(pos < 0, 0, limit)
+                length = tl.minimum(length, tl.max(limit, 0))
+                # Keep softmax finite for empty rows in a mixed tile.
+                last_key = tl.maximum(limit - 1, 0)
         else:
             end = length if FULL_N else length // BLOCK_N * BLOCK_N
         for start in range(0, end, BLOCK_N):
@@ -242,7 +255,7 @@ def _mha_v4_bf16_fwd(
                 N,
                 False,
             )
-        if CAUSAL:
+        if CAUSAL_BLOCK:
             for start in range(end, length, BLOCK_N):
                 kv = ki + start.to(index_ty) * hk * D
                 acc, maximum, denom = _attention_step(
@@ -257,7 +270,7 @@ def _mha_v4_bf16_fwd(
                     denom,
                     length,
                     True,
-                    query_rows=m,
+                    query_rows=last_key,
                 )
         elif end < length:
             kv = ki + tl.cast(end, index_ty) * hk * D
@@ -274,7 +287,12 @@ def _mha_v4_bf16_fwd(
                 length,
                 True,
             )
-        if HAS_LENGTHS:
+        if CAUSAL_BLOCK and not THD:
+            empty = pos < 0
+            denom = tl.where(empty, 1.0, denom)
+            acc = tl.where(empty[:, None], 0.0, acc)
+            maximum = tl.where(empty, -float("inf"), maximum)
+        elif HAS_LENGTHS:
             denom = tl.where(length == 0, 1.0, denom)
     tl.store(
         Out + qi[:, None] + d[None, :],

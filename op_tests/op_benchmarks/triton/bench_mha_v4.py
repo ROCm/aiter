@@ -16,7 +16,9 @@ from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
 from op_tests.triton_tests.attention.test_mha_v4 import make_inputs
 
 
-def benchmark(seq, heads, lengths=None, head_dim=128, documents=None, causal=False):
+def benchmark(
+    seq, heads, lengths=None, head_dim=128, documents=None, causal=False, causal_block=1
+):
     def inputs():
         if documents is not None:
             total = sum(documents)
@@ -43,7 +45,15 @@ def benchmark(seq, heads, lengths=None, head_dim=128, documents=None, causal=Fal
                 causal=causal,
                 max_seqlen=max(documents)
             )
-        return mha_v4(q, k, v, *([AttentionFormat.BF16] * 3), seqlens_k=seqlens_k)
+        return mha_v4(
+            q,
+            k,
+            v,
+            *([AttentionFormat.BF16] * 3),
+            seqlens_k=seqlens_k,
+            causal=causal,
+            causal_block=causal_block
+        )
 
     bench = RotatingBufferBench()
     names = ["q", "k", "v"]
@@ -54,13 +64,14 @@ def benchmark(seq, heads, lengths=None, head_dim=128, documents=None, causal=Fal
     bench.build_pool([inputs], [names])
     ms = bench.bench(forward, kernels_per_graph=16, num_replays=5)
     logger.info(
-        "MHA v4 BF16 S=%d H=%d D=%d seqlens_k=%s documents=%s causal=%s time=%.3f ms",
+        "MHA v4 BF16 S=%d H=%d D=%d seqlens_k=%s documents=%s causal=%s causal_block=%d time=%.3f ms",
         sum(documents) if documents is not None else seq,
         heads,
         head_dim,
         lengths,
         documents,
         causal,
+        causal_block,
         ms,
     )
 
@@ -81,13 +92,24 @@ if __name__ == "__main__":
     parser.add_argument(
         "--causal",
         action="store_true",
-        help="Use a per-document causal mask with --thd",
+        help="Use a bottom-right BSHD or per-document THD causal mask",
     )
+    parser.add_argument("--causal-block", type=int, default=1)
     args = parser.parse_args()
-    if args.causal and not args.thd:
-        parser.error("--causal requires --thd")
+    if args.causal and args.head_dim != 256:
+        parser.error("--causal requires D=256")
+    if args.causal_block != 1 and (
+        args.causal_block < 1 or not args.causal or args.thd
+    ):
+        parser.error("--causal-block must be positive and requires causal BSHD")
     if args.thd and (args.head_dim != 256 or min(args.thd) < 0 or max(args.thd) == 0):
         parser.error("--thd requires D=256, nonnegative lengths and at least one token")
     benchmark(
-        args.seq, args.heads, args.seqlens_k, args.head_dim, args.thd, args.causal
+        args.seq,
+        args.heads,
+        args.seqlens_k,
+        args.head_dim,
+        args.thd,
+        args.causal,
+        args.causal_block,
     )
