@@ -24,6 +24,9 @@ def _attention_step(
     variance=None,
     variance_scale=None,
     query_rows=None,
+    tilt_gain=None,
+    rank=0,
+    plane_stride=0,
 ):
     if MASK:
         k = tl.load(K + offsets, mask=n[:, None] < N, other=0.0)
@@ -52,6 +55,19 @@ def _attention_step(
     else:
         v = tl.load(V + offsets)
     acc = tl.dot(p.to(tl.bfloat16), v.to(tl.bfloat16), acc * alpha[:, None])
+    if tilt_gain is not None:
+        # The pooled probability is unchanged. Each factor adds
+        # P_b * (Q . A_b) * B_b to the numerator in V code units.
+        for plane in range(1, rank + 1):
+            pos = offsets + plane.to(tl.int64) * plane_stride
+            a = tl.load(K + pos, mask=n[:, None] < N, other=0.0)
+            b = tl.load(V + pos, mask=n[:, None] < N, other=0.0)
+            if q.dtype == tl.int8:
+                qa = tl.dot(q, tl.trans(a), out_dtype=tl.int32).to(tl.float32)
+            else:
+                qa = tl.dot(q, tl.trans(a))
+            w = (p * qa * tilt_gain).to(tl.bfloat16)
+            acc = tl.dot(w, b.to(tl.bfloat16), acc)
     return acc, peak, denom
 
 
@@ -71,6 +87,7 @@ _repr = make_kernel_repr(
         "KV_TILE",
         "SOL",
         "RANGE_COLS",
+        "TILT_UNIT",
         "JENSEN",
         "SORTED",
         "WIDE",
@@ -102,6 +119,9 @@ def _mha_v4_bf16_fwd(
     MeanV,
     Bitmap,
     Variance,
+    Tilt,
+    rank,
+    plane_stride,
     capacity,
     M,
     N,
@@ -121,6 +141,7 @@ def _mha_v4_bf16_fwd(
     KV_TILE: tl.constexpr,
     SOL: tl.constexpr,
     RANGE_COLS: tl.constexpr,
+    TILT_UNIT: tl.constexpr,
     JENSEN: tl.constexpr,
     SORTED: tl.constexpr,
     WIDE: tl.constexpr,
@@ -168,6 +189,17 @@ def _mha_v4_bf16_fwd(
     q = tl.load(Q + qi[:, None] + d[None, :], mask=m[:, None] < q_len, other=0.0)
     if SCALED_QK:
         softmax_scale = softmax_scale * tl.load(QScale) * tl.load(KScale)
+    if Tilt is not None:
+        shifts = tl.load(Tilt)
+        value_shift = ((shifts >> 8) & 255) ^ 128
+        if SCALED_QK and q.dtype != tl.int8:
+            score_shift = ((shifts & 255) ^ 128) - 128
+            sigma = softmax_scale * TILT_UNIT * tl.exp2(score_shift.to(tl.float32))
+        else:
+            sigma = tl.load(Tilt + 1).to(tl.float32, bitcast=True)
+        gain = sigma * tl.exp2((value_shift - 128).to(tl.float32))
+    else:
+        gain = None
     scale = softmax_scale * 1.4426950408889634
     acc = tl.zeros((BLOCK_M, D), tl.float32)
     denom = tl.zeros((BLOCK_M,), tl.float32)
@@ -255,6 +287,9 @@ def _mha_v4_bf16_fwd(
                         bias,
                         Variance if JENSEN else None,
                         0.5 * softmax_scale * scale * VAR_DIVISOR,
+                        tilt_gain=gain,
+                        rank=rank,
+                        plane_stride=plane_stride,
                     )
             if RANGE_COLS:
                 # FP32 LSE merge in base 2, before normalization or V descale.

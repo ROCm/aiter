@@ -3547,7 +3547,7 @@ def _rotated(x):
 
 
 def _sol_attn_jensen_ref(
-    q, k, v, mask, mean_k, mean_v, block_tile, softmax_scale, jensen
+    q, k, v, mask, mean_k, mean_v, block_tile, softmax_scale, jensen, tilt=None
 ):
     """sol_attn_ref over whole blocks, with the Jensen term on every pooled logit.
 
@@ -3578,6 +3578,13 @@ def _sol_attn_jensen_ref(
     joint = torch.cat([exact, pooled], dim=-1)
     weights = torch.softmax(joint, dim=-1)
     out = torch.einsum("bhts,bshd->bthd", weights, torch.cat([v, mean_v], dim=1))
+    if tilt is not None:
+        a, b, gain = tilt
+        projection = torch.einsum("bthd,rbjhd->rbhtj", q, a)
+        out += (
+            torch.einsum("rbhtj,rbjhd->bthd", weights[..., sequence_k:] * projection, b)
+            * gain
+        )
     return out, torch.logsumexp(joint, dim=-1)
 
 
@@ -4306,6 +4313,155 @@ def test_mha_v4_gfx1201_sol_ranges(tile):
     out, lse = raw(32 * tn)
     torch.testing.assert_close(out, one, atol=0.01, rtol=0.01)
     torch.testing.assert_close(lse, one_lse, atol=2e-5, rtol=2e-5)
+
+
+@skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 Sol-Attn tilt")
+@parametrize(
+    "kf,vf,tile,rank",
+    [
+        ("bf16", "bf16", (64, 64), 1),
+        ("bf16", "e4m3", (256, 128), 2),
+        ("int8", "e4m3", (256, 64), 3),
+        ("e4m3", "e4m3", (64, 64), 2),
+    ],
+)
+def test_mha_v4_gfx1201_sol_tilt(kf, vf, tile, rank):
+    from aiter.ops.triton.attention.sol_tilt import (
+        sol_q_abs_max,
+        sol_tilt_factors,
+        sol_tilt_planes,
+        sol_tilt_scaled_params,
+        sol_tilt_valu_params,
+    )
+
+    torch.manual_seed(876)
+    tm, tn = tile
+    scale = 0.125
+    q, k, v = [
+        torch.randn(1, n, 2, 128, device="cuda", dtype=torch.bfloat16)
+        for n in (tm + 1, 5 * tn, 5 * tn)
+    ]
+    one = torch.ones(1, device=q.device)
+    if kf == "bf16":
+        qi, ki, qs, ks = q, k, one, one
+    else:
+        quantize = quantize_fp8_rotated if kf == "e4m3" else quantize_int8
+        qi, qs = quantize(q)
+        ki, ks = quantize(k)
+    vi, vs = quantize_fp8(v) if vf == "e4m3" else (v, one)
+    mask = torch.rand(1, 2, 2, 5, device=q.device) > 0.5
+    mask[:, 0, 0] = False
+    mask[:, 1, 0] = True
+    plan = sol_prepare(
+        qi,
+        ki,
+        vi,
+        beta=None,
+        BLOCK_M=tm,
+        BLOCK_N=tn,
+        num_heads=2,
+        block_attn_mask=mask,
+        k_variance=True,
+    )
+    mk, mv = plan["mean_k"], plan["mean_v"]
+    if kf == "e4m3":
+        mk, mv, tilt = sol_tilt_factors(qi, ki, vi, qs, ks, vs, mk, mv, scale, rank, tn)
+        # Two signed E8M0 shifts. Q is already dequantized in the reference.
+        word = tilt[2].view(torch.int8)
+        power = int(word[0]) + int(word[1])
+        gain = math.ldexp(math.log2(math.e) * 128 / 65535 * scale, power) * ks * vs
+    else:
+        planes = sol_tilt_planes(
+            ki,
+            vi,
+            sol_q_abs_max(qi),
+            mk,
+            mv,
+            scale,
+            rank,
+            tn,
+            k_format=kf,
+            v_format=vf,
+            q_descale=qs,
+            k_descale=ks,
+            v_descale=vs,
+        )
+        mk, mv = planes.mean_k, planes.mean_v
+        params = (
+            sol_tilt_valu_params(planes, qs, ks)
+            if kf == "int8"
+            else sol_tilt_scaled_params(planes, planes.v_plane_stride)
+        )
+        tilt = (rank, planes.k_plane_stride, params)
+        gain = planes.units[2] * planes.units[3] * ks * vs
+    formats = {"bf16": AttentionFormat.BF16, "int8": AttentionFormat.INT8, "e4m3": FP8}
+    recipe = (formats[kf], formats[kf], formats[vf])
+    modes = tuple(
+        (
+            AttentionScaleMode.NONE
+            if f == AttentionFormat.BF16
+            else AttentionScaleMode.F32_PER_TENSOR
+        )
+        for f in recipe
+    )
+
+    def run(t, mean_k=mk):
+        return mha_v4_packed(
+            qi,
+            ki,
+            vi,
+            qs,
+            ks,
+            vs,
+            *recipe,
+            *modes,
+            softmax_scale=scale,
+            block_tile=tile,
+            return_lse=True,
+            sorted_dispatch=True,
+            kv_block_indices=plan["kv_block_indices"],
+            lut_start=plan["lut_start"],
+            lut_count=plan["lut_count"],
+            block_bitmap=plan["block_bitmap"],
+            mean_k=mean_k,
+            mean_v=mv,
+            mean_k_var=plan["mean_k_var"],
+            sol_tilt=t,
+        )
+
+    out, lse = run(tilt)
+    plain, plain_lse = run(None)
+    torch.testing.assert_close(lse, plain_lse, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(out[:, :tm, 1], plain[:, :tm, 1], atol=0, rtol=0)
+    assert not torch.equal(out[:, :tm, 0], plain[:, :tm, 0])
+
+    def factors(x):
+        return x.as_strided((rank + 1, *x.shape), (x.numel(), *x.stride()))[1:].float()
+
+    qf = qi.float() * qs
+    var = plan["mean_k_var"].float() * ks.square()
+    if kf != "bf16":
+        var *= SOL_ATTN_FP8_VAR_DIVISOR
+    ref, rl = _sol_attn_jensen_ref(
+        qf,
+        ki.float() * ks,
+        vi.float() * vs,
+        mask,
+        mk.float() * ks,
+        mv.float() * vs,
+        tile,
+        scale,
+        (qf, var),
+        (factors(mk), factors(mv), gain),
+    )
+    torch.testing.assert_close(out.float(), ref, atol=0.01, rtol=0.01)
+    torch.testing.assert_close(lse, rl, atol=0.002, rtol=0)
+    with expect_raises(ValueError, match="tilt"):
+        run(tilt, mk.clone())
+    with expect_raises(ValueError, match="tilt"):
+        run((rank, tilt[1], tilt[2].float()))
+    with expect_raises(ValueError, match="tilt"):
+        run((rank, tilt[1] - 1, tilt[2]))
 
 
 @skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 FP8 rotation")

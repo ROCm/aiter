@@ -1685,21 +1685,9 @@ def _mha_v4_fwd_sol_launch(
             raise ValueError(
                 "kv_range_tokens must be a non-negative multiple of 32 KV tiles"
             )
-        if (
-            tilt_rank
-            or tilt_plane_stride
-            or any(
-                x is not None
-                for x in (
-                    mean_k_scale,
-                    mean_v_scale,
-                    mean_k_var_scale,
-                    tilt_shift,
-                )
-            )
-        ):
+        if any(x is not None for x in (mean_k_scale, mean_v_scale, mean_k_var_scale)):
             raise NotImplementedError(
-                "gfx1201 Sol-Attn does not support separate pooled scales or tilt"
+                "gfx1201 Sol-Attn does not support separate pooled scales"
             )
         _validate_gfx1201_lut(
             q, k, kv_block_indices, lut_start, lut_count, q_tile, kv_tile
@@ -1707,6 +1695,10 @@ def _mha_v4_fwd_sol_launch(
         _validate_gfx1201_pool(
             q, k, v, mean_k, mean_v, block_bitmap, q_tile, kv_tile, mean_k_var
         )
+        if tilt_rank or tilt_plane_stride or tilt_shift is not None:
+            mean_k, mean_v = _gfx1201_tilt_planes(
+                mean_k, mean_v, tilt_rank, tilt_plane_stride, tilt_shift
+            )
         _launch_bf16(
             q,
             k,
@@ -1720,6 +1712,7 @@ def _mha_v4_fwd_sol_launch(
             q_tile=q_tile,
             kv_tile=kv_tile,
             pooled=(mean_k, mean_v, block_bitmap),
+            tilt_shift=tilt_shift,
             range_cols=(
                 kv_range_tokens // kv_tile if kv_range_tokens < k.shape[1] else 0
             ),
@@ -1941,6 +1934,37 @@ def _validate_gfx1201_lut(q, k, indices, starts, counts, q_tile, kv_tile):
                 raise ValueError("Invalid MHA v4 LUT column")
             if (live[:, 1:] & (idx[:, 1:] <= idx[:, :-1])).any():
                 raise ValueError("MHA v4 LUT columns must be strictly increasing")
+
+
+def _gfx1201_tilt_planes(mean_k, mean_v, rank, stride, shift):
+    # sol_tilt_factors and sol_tilt_planes return plane zero of dense stacks.
+    # Expose the complete allocation before an alignment copy can drop planes.
+    if not 1 <= rank <= 64 or stride != mean_k.nbytes or rank * stride >= 2**31:
+        raise ValueError(
+            "Expected tilt rank 1..64 and a contiguous K plane stride in bytes within 31 bits"
+        )
+    words = {torch.float8_e4m3fn: 1, torch.int8: 2, torch.bfloat16: 3}.get(mean_k.dtype)
+    if words is None:
+        raise ValueError("Expected BF16, INT8 or E4M3 K planes for tilt")
+    if (
+        shift is None
+        or shift.device != mean_k.device
+        or shift.dtype != torch.int32
+        or shift.numel() != words
+        or not shift.is_contiguous()
+    ):
+        raise ValueError(
+            f"Expected {words} contiguous int32 tilt parameters on the same GPU"
+        )
+
+    def stack(x):
+        # BF16/FP8 has different byte strides but the same element stride.
+        start = x.storage_offset() * x.element_size()
+        if start + (rank + 1) * x.nbytes > x.untyped_storage().nbytes():
+            raise ValueError("Missing backing storage for tilt planes")
+        return x.as_strided((rank + 1, *x.shape), (x.numel(), *x.stride()))
+
+    return stack(mean_k), stack(mean_v)
 
 
 def _validate_gfx1201_pool(

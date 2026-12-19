@@ -5,6 +5,7 @@ import torch
 import triton
 
 from aiter.ops.triton._triton_kernels.attention.mha_v4 import _mha_v4_bf16_fwd
+from aiter.ops.triton.attention.sol_tilt import _TILT_LOGIT_UNIT
 from aiter.ops.triton.attention.utils import SOL_ATTN_FP8_VAR_DIVISOR
 from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
 from aiter.ops.triton.utils.types import get_fp8_e4m3_dtype
@@ -30,6 +31,7 @@ def _launch_bf16(
     kv_tile=64,
     order=None,
     pooled=None,
+    tilt_shift=None,
     range_cols=0,
     mean_k_var=None,
 ):
@@ -129,6 +131,9 @@ def _launch_bf16(
             counts,
             *(pooled if pooled is not None else (None, None, None)),
             mean_k_var,
+            tilt_shift,
+            pooled[0].shape[0] - 1 if tilt_shift is not None else 0,
+            pooled[0].stride(0) if tilt_shift is not None else 0,
             indices.numel() if indices is not None else 0,
             m,
             max_seqlen if thd else n,
@@ -138,6 +143,7 @@ def _launch_bf16(
             SORTED=order is not None,
             JENSEN=mean_k_var is not None,
             SOL=pooled is not None,
+            TILT_UNIT=_TILT_LOGIT_UNIT,
             RANGE_COLS=range_cols,
             D=d,
             FP8_V=fp8_v,
