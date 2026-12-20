@@ -16,7 +16,9 @@ as an MFMA. Please cite the paper when building on these kernels or their softma
 - Dense, sorted block-sparse, and Sol-Attn inference.
 - Each sparse and Sol-Attn row declares the KV tiles per sequence it can traverse (`lut_max`);
   the launcher refuses longer sequences instead of overrunning a staged LUT.
-- Grouped-query ratios `1, 2, 4, 8, 16` (THD takes any `Hq % Hkv == 0`).
+- Grouped-query ratios: any `Hq % Hkv == 0` on the GFX950 dense rows marked `any_gqa` in the
+  manifest (BF16, BF16/FP8, FP8, INT8/FP8 and MXFP4/6/8 at head dimension 128, BF16 and
+  MXFP4/6/8 at 256, dense and causal) and on THD; `1, 2, 4, 8, 16` on every other row.
 - Per-batch key lengths via `seqlens_k`, on every dense GFX950 row and the dense `BF16 Q/K` rows
   of GFX942. Entries clamp to the padded key extent, and a null pointer lets one object serve calls
   with and without them. Every other GFX942 recipe and the sorted-sparse path reject it.
