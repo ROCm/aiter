@@ -1164,6 +1164,19 @@ def check_aot_key_parity():
                 )
 
 
+def check_empty_shard():
+    """A shard with no query rows (total_q == 0) while max_seqlen_q > 1 returns
+    without error: the split rule must not divide by its zero workgroup count."""
+    case = make_case([1], [512], dtypes.bf16, True, group=8, head=256, hkv=1)
+    case["q"] = case["q"][:0]
+    case["out"] = case["out"][:0]
+    case["cu_seqlens_q"] = torch.zeros(2, device="cuda", dtype=torch.int32)
+    case["max_seqlen_q"] = 512
+    ua.unified_attention(**case, backend="flydsl")
+    torch.cuda.synchronize()
+    assert case["out"].shape == (0, 8, 256), case["out"].shape
+
+
 def check_auto_precheck(dtype):
     """Auto routing skips FlyDSL's entry point on another arch. A causal batch that
     may hold a length-1 query row runs FlyDSL, auto and forced."""
@@ -1608,6 +1621,7 @@ def main():
             "%s summary (markdown):\n%s", name, df.to_markdown(index=False)
         )
     check_aot_key_parity()
+    check_empty_shard()
     for dtype in args.dtype:
         check_triton_only_arg_routing(dtype)
         check_noncausal_decline(dtype)

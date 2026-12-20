@@ -647,6 +647,9 @@ def _split_plan(
     single-pass key. The router and AOT both call this, so the enrolled key is the
     one the router selects."""
     group = num_query_heads // num_kv_heads
+    if total_q <= 0:
+        # An empty shard has no work to split (and num_wgs == 0 divides below).
+        return 1, 1
     # Real q-blocks only: the grid's spare slots (one per sequence) exit at once.
     num_wgs = num_kv_heads * -(-total_q // (BN64_BLOCK_M // group))
     splits = _packed_kv_splits(num_wgs, max_seqlen_k, max_seqlen_q)
