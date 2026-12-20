@@ -14,9 +14,12 @@ each call's route picked by forward(max_tokens=...). Accuracy against the fp32
 reference and the pinned staged route (uneven, idle, padded ranks), per-layer
 weight rebinding with interleaved staged calls, the 32-bit epoch wrap with zero
 rows, CUDA graph replay against eager, m_tile() against the m-tile each routed call
-launched, and paired timing against the staged route.
+launched, and paired timing against the staged route. On EP8 Kimi-K3 (a FUSED_ONLY_LAYOUTS layout) no routed
+call takes the staged route ([FUSED-ONLY]): the large-input route, built at the instance MTPR, takes every call
+above the small-input route; the staged route is still pinned as a reference.
 The fused routes need a layout of FUSED_LAYOUTS (mega_moe_config.py) on an
-8-XCD gfx950: DeepSeek-V4-Pro (--network v4_pro) or Kimi-K2.6 (--network kimi_k26, a8w4 only) on 8 ranks,
+8-XCD gfx950: DeepSeek-V4-Pro (--network v4_pro), Kimi-K2.6 (--network kimi_k26, a8w4 only), DeepSeek-R1 / V3
+(--network r1_v3: R1 a4w4, V3 a8w4) or Kimi-K3 (--network kimi_k3_route: top-16, SiTUv2) on 8 ranks,
 DeepSeek-V4.1-Flash (--network v41_flash) on the rank counts listed there (EP8: 8 ranks, EP4: 4 ranks, EP2: 2
 ranks), or MiniMax-M3.1 (--network m31) on 4 ranks, which has no large-input route.
 With --quant a4w4 the instance has the same routes; its fused routes write an FP8 GEMM1 output where the
@@ -25,14 +28,14 @@ staged route writes FP4, so a fused route matches the staged one to --rtol (0.25
 --suite ci (the CI run, 8 ranks): one production instance at a time, in one process, each call against the fp32
 reference (0.08 relL2, 0.25 for A4W4) on uneven ranks with an idle one. DeepSeek-V4-Pro A8W4: the small-input
 route with -1 slots on both bound layers, a hot-expert small-input call whose combine reads FP8 and BF16 rows,
-the staged route once (max_tokens=None), the large-input route, and a CUDA graph over both layers replayed
-against eager. DeepSeek-V4.1-Flash A8W4 and A4W4: the small-input route (uniform and hot-expert) and the
-large-input route; on A8W4 also forward(shared_in=) == forward() + shared_in.dense() bit for bit, in the
-kernels where the plan takes it. The V4.1-Flash DSpark draft MoE (128 experts, topk 3): the return format of each
-route (configs), its 1024-row small-input runtime on a hot-expert route (no rank sending FP8 rows) and, under the
-combine_wire="fp8" opt-in, its large-input route on a hot-expert route. Muse Spark EP8 A4W4 (separated W1,
-post-GEMM2 RMSNorm, see --suite norm): the large-input route under three norms (then another eps, then another
-weight) and the staged route once through forward().
+the large-input route, and a CUDA graph over both layers replayed against eager. DeepSeek-V4.1-Flash A8W4 and
+A4W4: the small-input route (uniform and hot-expert) and the large-input route; on A8W4 also, on the small-input
+route, forward(shared_in=) == forward() + shared_in.dense() bit for bit, in the kernel where the plan takes it.
+The V4.1-Flash DSpark draft MoE (128 experts, topk 3): the return format of each route (configs), its 1024-row
+small-input runtime on a hot-expert route (no rank sending FP8 rows) and, under the combine_wire="fp8" opt-in,
+its large-input route on a hot-expert route. Muse Spark EP8 A4W4 (separated W1, post-GEMM2 RMSNorm, see
+--suite norm): the large-input route under three norms (then another eps, then another weight) and the
+staged route once through forward(); no other call takes the staged route (--suite routes and size do).
 
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite ci
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --bs-list 1,64,128
@@ -43,11 +46,20 @@ weight) and the staged route once through forward().
     torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite routes --network v41_flash --check-time-acc
     torchrun --nproc-per-node 2 test_mega_moe_v2.py --suite routes --network v41_flash --check-time-acc
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network v41_flash --quant a4w4
+    # Kimi-K3 EP8 (112 experts a rank, top-16, SiTUv2):
+    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network kimi_k3_route --mtpr 16384
+    # ... at MTPR 32768 (the large-input route at 32768 rows a rank), timed and checked against the staged route:
+    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network kimi_k3_route --quant a4w4 \
+        --mtpr 32768 --check-time-acc --time-bs 16384,16385,32768
     # V4.1-Flash's FP8 shared expert (shared_in) against routed + dense, bit for bit, and timed:
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network v41_flash --mtpr 4096 --shared-in-only
     # MiniMax-M3.1 EP4 (SwiGLU-OAI), every built route on a BF16 combine wire:
     torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite routes --network m31 --mtpr 1024 \
         --combine-wire bf16 --check-time-acc --time-bs 104,144,152
+    # DeepSeek-R1 (a4w4) / V3 (a8w4) EP8; on a BF16 combine wire the large-input route is not built:
+    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network r1_v3 --quant a4w4 --mtpr 16384
+    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network r1_v3 --quant a8w4 --mtpr 1024 \
+        --combine-wire bf16
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --max-tok-per-rank 16384 --quant a4w4 \
         --expect-large-m --compare-main --bs-list 513,4096,8192,16384 --accuracy-max-bs 16384
     # V4.1-Flash EP4 with R=16 EPLB redundant experts (400 physical, 100 a rank; R per world size:
@@ -2333,9 +2345,26 @@ def _shared_in_applies(args):
     return args.network == "v41_flash" and args.quant == "a8w4" and not args.time_only
 
 
+def _count_staged_routes(moe):
+    """[staged picks, picks] of the instance's _route from now on: forward's route choice, and every other caller of
+    _route (m_tile, _routed's route check), so a call can count more than once."""
+    counts = [0, 0]
+    route = moe._route
+
+    def counted(run_tokens, max_tokens, **kw):
+        chosen = route(run_tokens, max_tokens, **kw)
+        counts[0] += chosen[0] == ROUTE_STAGED
+        counts[1] += 1
+        return chosen
+
+    moe._route = counted
+    return counts
+
+
 def _run_routes(args, rank, world, device):
     ctx = _routes_instance(args, rank, world, device)
     moe = ctx.moe
+    staged_calls = _count_staged_routes(moe)
     if rank == 0:
         print(
             f"[SETUP] network={args.network} quant={args.quant} mtpr={moe.mtpr} small_m_mtpr={moe.small_m_mtpr} "
@@ -2385,6 +2414,18 @@ def _run_routes(args, rank, world, device):
         _routes_m_tile(ctx, args)
     _routes_timing(ctx, args)
     _barrier()
+    if moe._bundle_plan.fused_only:
+        # Every _route pick (forward, m_tile, _routed's route check); the pinned staged references make none.
+        total = torch.tensor(staged_calls[0], device=device)
+        dist.all_reduce(total)
+        if rank == 0:
+            print(
+                f"[FUSED-ONLY] route picks={staged_calls[1]} staged={int(total.item())} "
+                f"{'PASS' if not total.item() else 'FAIL'}",
+                flush=True,
+            )
+        if total.item():
+            ctx.failures.append("fused-only")
     if ctx.failures:
         raise AssertionError("FAILED: " + ", ".join(ctx.failures))
     if rank == 0:
@@ -2629,8 +2670,8 @@ def _ci_hot(ctx, args, seed):
 
 
 def _ci_v4_pro(ctx, args):
-    """The small-input route with -1 slots on both bound layers, a hot-expert small-input call, the staged
-    route (max_tokens=None), the large-input route, then a CUDA graph over both layers against eager.
+    """The small-input route with -1 slots on both bound layers, a hot-expert small-input call, the large-input
+    route, then a CUDA graph over both layers against eager.
     """
     moe, rank, device = ctx.moe, ctx.rank, ctx.device
     x, w, ids = _ci_inputs(ctx, CI_SMALL_ROWS, args.seed)
@@ -2645,34 +2686,27 @@ def _ci_v4_pro(ctx, args):
         _ci_check(ctx, args, label, out, x, w, ids, layer)
     ctx.bind(0, 0)
     _ci_hot(ctx, args, args.seed + 7)
-    x, w, ids = _ci_inputs(ctx, CI_SMALL_ROWS, args.seed + 1)
-    out = moe.forward(x, w, ids).clone()
-    _barrier()
-    _ci_check(ctx, args, f"{ROUTE_STAGED} rows={list(CI_SMALL_ROWS)}", out, x, w, ids)
     _ci_call(ctx, args, CI_LARGE_ROWS, ROUTE_LARGE_M, args.seed + 2)
     _routes_graph(ctx, args)
 
 
 def _ci_v41_flash(ctx, args):
     """The small-input route (uniform, then hot-expert) and the large-input one; on the FP8 route also
-    forward(shared_in=) == forward() + shared_in.dense() bit for bit, in the kernels on every rank
-    _shared_in_expected_fused names.
+    forward(shared_in=) == forward() + shared_in.dense() bit for bit on the small-input route, in the kernel on
+    every rank _shared_in_expected_fused names.
     """
     moe, rank, device = ctx.moe, ctx.rank, ctx.device
-    shared_in = (
-        _shared_in_expert(device, args.seed + 5) if _shared_in_applies(args) else None
-    )
-    for rows, route, seed in (
-        (CI_SMALL_ROWS, ROUTE_SMALL_M, args.seed + 3),
-        (CI_LARGE_ROWS, ROUTE_LARGE_M, args.seed + 4),
-    ):
-        x, w, ids, out = _ci_call(ctx, args, rows, route, seed)
-        if shared_in is None:
-            continue
+    rows = CI_SMALL_ROWS
+    x, w, ids, out = _ci_call(ctx, args, rows, ROUTE_SMALL_M, args.seed + 3)
+    if _shared_in_applies(args):
+        shared_in = _shared_in_expert(device, args.seed + 5)
         n = rows[rank]
-        s_ref, s_in = shared_in(x), shared_in(x)
-        ref = out + s_ref.dense() if n else out
-        fused = moe.forward(x, w, ids, max_tokens=max(rows), shared_in=s_in)[:n]
+        # AITER_FLYDSL_AOT_WARM_UP=0: the dense reference builds the GEMM kernels of its own rows only, not the
+        # tuned table of each shape at every M (most of a minute cold).
+        with _env("AITER_FLYDSL_AOT_WARM_UP", "0"):
+            s_ref, s_in = shared_in(x), shared_in(x)
+            ref = out + s_ref.dense() if n else out
+            fused = moe.forward(x, w, ids, max_tokens=max(rows), shared_in=s_in)[:n]
         _barrier()
         expect = _shared_in_expected_fused(moe, n, max(rows))
         totals = torch.tensor(
@@ -2688,9 +2722,10 @@ def _ci_v41_flash(ctx, args):
         _ci_report(
             ctx,
             bad == 0 and wrong_path == 0 and kernel_ranks > 0,
-            f"{route} shared_in rows={list(rows)} bad_elements={bad} kernel_ranks={kernel_ranks} "
+            f"{ROUTE_SMALL_M} shared_in rows={list(rows)} bad_elements={bad} kernel_ranks={kernel_ranks} "
             f"wrong_path_ranks={wrong_path}",
         )
+    _ci_call(ctx, args, CI_LARGE_ROWS, ROUTE_LARGE_M, args.seed + 4)
     _ci_hot(ctx, args, args.seed + 8)
 
 
@@ -3123,11 +3158,17 @@ def main():
                 f"[SKIP] the small- and large-input routes need gfx950, got {get_gfx()}"
             )
             return
-        if args.network not in ("v4_pro", "v41_flash", "kimi_k26", "m31") or (
-            args.network == "kimi_k26" and args.quant != "a8w4"
-        ):
+        if args.network not in (
+            "v4_pro",
+            "v41_flash",
+            "kimi_k26",
+            "m31",
+            "r1_v3",
+            "kimi_k3_route",
+        ) or (args.network == "kimi_k26" and args.quant != "a8w4"):
             raise ValueError(
-                "--suite routes needs --network v4_pro, v41_flash or m31, or kimi_k26 with --quant a8w4"
+                "--suite routes needs --network v4_pro, v41_flash, m31, r1_v3 or kimi_k3_route, or kimi_k26 with "
+                "--quant a8w4"
             )
         if args.shared_in_only and not _shared_in_applies(args):
             raise ValueError(
