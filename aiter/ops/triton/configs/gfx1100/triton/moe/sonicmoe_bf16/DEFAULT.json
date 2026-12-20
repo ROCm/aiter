@@ -1,5 +1,4 @@
 {
-  "_comment": "Autotune configs for SonicMoE grouped GEMM kernels on gfx1100 (Radeon PRO W7900D), BF16: the gfx942 values with the _grouped_gemm_kernel medium_NK and large_NK buckets measured on gfx1100 (forward).",
   "_grouped_gemm_kernel": {
     "_bounds": {
       "small": [
@@ -61,8 +60,7 @@
       "BLOCK_K": 64,
       "GROUP_SIZE_M": 8,
       "num_warps": 4,
-      "num_stages": 2,
-      "_note": "N<=256, K<=256, E<=8"
+      "num_stages": 2
     },
     "medium_NK": {
       "BLOCK_M": 256,
@@ -70,8 +68,7 @@
       "BLOCK_K": 64,
       "GROUP_SIZE_M": 16,
       "num_warps": 16,
-      "num_stages": 2,
-      "_note": "N<=2048, K<=2048, E<=32"
+      "num_stages": 2
     },
     "large_NK": {
       "BLOCK_M": 256,
@@ -79,8 +76,7 @@
       "BLOCK_K": 64,
       "GROUP_SIZE_M": 8,
       "num_warps": 16,
-      "num_stages": 2,
-      "_note": "N>=4096 or K>=4096, E>=64"
+      "num_stages": 2
     }
   },
   "_grouped_gemm_dw_kernel": {
@@ -124,24 +120,21 @@
       "BLOCK_N": 64,
       "BLOCK_T": 16,
       "num_warps": 4,
-      "num_stages": 2,
-      "_note": "N<=128, K<=128, E<=4"
+      "num_stages": 2
     },
     "medium_NK": {
       "BLOCK_K": 128,
       "BLOCK_N": 128,
       "BLOCK_T": 16,
       "num_warps": 4,
-      "num_stages": 2,
-      "_note": "N<=2048, K<=2048, E<=32"
+      "num_stages": 2
     },
     "large_NK": {
       "BLOCK_K": 128,
       "BLOCK_N": 128,
       "BLOCK_T": 16,
       "num_warps": 4,
-      "num_stages": 2,
-      "_note": "N>=4096, E>=64"
+      "num_stages": 2
     }
   },
   "token_gather_sum_kernel": {
@@ -153,22 +146,19 @@
       "BLOCK_H": 256,
       "BLOCK_K": 1,
       "num_warps": 4,
-      "num_stages": 4,
-      "_note": "H<=256"
+      "num_stages": 4
     },
     "medium_H": {
       "BLOCK_H": 1024,
       "BLOCK_K": 1,
       "num_warps": 4,
-      "num_stages": 4,
-      "_note": "H<=1024"
+      "num_stages": 4
     },
     "large_H": {
       "BLOCK_H": 4096,
       "BLOCK_K": 4,
       "num_warps": 4,
-      "num_stages": 4,
-      "_note": "H>=4096"
+      "num_stages": 4
     }
   },
   "db2_and_ds_kernel": {
