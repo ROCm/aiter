@@ -901,6 +901,10 @@ class AttentionProgram:
             + segm_idx
         )
         row_mask = self.query_mask_0 & self.query_mask_1
+        # A row that sees no key of this segment has L == 0 and the finite M that
+        # softmax_update put in for -inf; store -inf so that reduce_segments gives
+        # this segment zero weight and does not take its max as the overall max.
+        M = tl.where(L > 0.0, M, float("-inf"))
         tl.store(segm_max_ptr + segm_offset, M, mask=row_mask)
         tl.store(segm_expsum_ptr + segm_offset, L, mask=row_mask)
 
@@ -1387,6 +1391,8 @@ def reduce_segments(
             segm_max_ptr + segm_offset, mask=segm_mask, other=float("-inf")
         )
         overall_max = tl.max(segm_max)
+        # no segment saw a key: all weights are zero, keep them finite
+        overall_max = tl.where(overall_max > float("-inf"), overall_max, 0.0)
 
         # load and rescale segment exp sums
         segm_expsum = tl.load(segm_expsum_ptr + segm_offset, mask=segm_mask, other=0.0)
@@ -1425,6 +1431,7 @@ def reduce_segments(
             segm_max_ptr + segm_base + offs_all, mask=all_mask, other=float("-inf")
         )
         overall_max = tl.max(segm_max_all)
+        overall_max = tl.where(overall_max > float("-inf"), overall_max, 0.0)
         segm_expsum_all = tl.load(
             segm_expsum_ptr + segm_base + offs_all, mask=all_mask, other=0.0
         )

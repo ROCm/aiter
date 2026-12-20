@@ -4072,3 +4072,97 @@ def test_triton_unified_attn_hd512_short_query_routing_gfx942(
         assert ua_mod.use_2d_kernel(params, backend="triton") is expected_2d
     finally:
         uau._get_unified_attention_config_cached.cache_clear()
+
+
+class _ReduceSpy(_LaunchSpy):
+    """Records the reduce launches, which also take positional arguments."""
+
+    def __getitem__(self, grid):
+        def launch(*args, **kwargs):
+            self.launches.append(kwargs)
+            return self.kernel[grid](*args, **kwargs)
+
+        return launch
+
+
+@pytest.mark.parametrize(
+    "query_len, kv_len",
+    [
+        # the last 64-key tile holds only key 1024: row 0 (key 1023) sees none
+        (2, 1025),
+        # no tile beyond row 0's last key
+        (2, 1024),
+        (3, 1026),
+        (8, 1031),
+        # 64 segments: reduce_segments merges them in SEGMENT_BLOCK steps
+        (2, 2113),
+    ],
+)
+@torch.inference_mode()
+def test_triton_unified_attn_hd512_short_query_masked_segment(
+    query_len, kv_len, monkeypatch
+) -> None:
+    """One request whose last KV segment lies past the causal horizon of the
+    first query rows. All scores are equal and very negative (Q=1, K=-16), and
+    V=1, so every output is exactly 1. A segment that sees no key must not take
+    the weight of the valid segments in reduce_segments (it gave 0)."""
+    num_query_heads, num_kv_heads, head_size, block_size = 16, 2, 512, 64
+    num_blocks = triton.cdiv(kv_len, block_size)
+    module = sys.modules[unified_attention.__module__]
+    launches = _LaunchSpy(module.kernel_unified_attention)
+    monkeypatch.setattr(module, "kernel_unified_attention", launches)
+    reduces = _ReduceSpy(module.reduce_segments)
+    monkeypatch.setattr(module, "reduce_segments", reduces)
+    query = torch.ones(
+        query_len, num_query_heads, head_size, dtype=torch.bfloat16, device="cuda"
+    )
+    key_cache = torch.full(
+        (num_blocks, block_size, num_kv_heads, head_size),
+        -16.0,
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    value_cache = torch.ones_like(key_cache)
+    output = torch.empty_like(query)
+    block_table = torch.arange(num_blocks, dtype=torch.int32, device="cuda")[None]
+    scale = head_size**-0.5
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=torch.tensor([0, query_len], dtype=torch.int32, device="cuda"),
+        max_seqlen_q=query_len,
+        seqused_k=torch.tensor([kv_len], dtype=torch.int32, device="cuda"),
+        max_seqlen_k=kv_len,
+        softmax_scale=scale,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=block_table,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+    )
+    ref_output = ref_paged_attn(
+        query=query,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        query_lens=[query_len],
+        kv_lens=[kv_len],
+        block_tables=block_table,
+        scale=scale,
+        out_dtype=torch.bfloat16,
+    )
+    assert output[0, 0, 0].item() == 1.0
+    torch.testing.assert_close(output, torch.ones_like(output), atol=0, rtol=0)
+    torch.testing.assert_close(output, ref_output, atol=0, rtol=0)
+    if DEVICE_ARCH == "gfx942":
+        # the short-query route: 3D split-KV with .cg loads, then the reduce
+        assert len(launches.launches) == 1 and len(reduces.launches) == 1
+        assert launches.launches[0]["GRID_3D"] is True
+        assert launches.launches[0]["CG_KV_LOADS"] is True
+        num_segments = reduces.launches[0]["NUM_SEGMENTS_PER_SEQ"]
+        segment_block = reduces.launches[0].get("SEGMENT_BLOCK", 0)
+        blocked = 0 < segment_block < num_segments
+        assert blocked is (kv_len > 2048), (num_segments, segment_block)
