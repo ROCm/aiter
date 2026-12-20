@@ -50,6 +50,7 @@ def test_a4w4_lookup(device, monkeypatch, gpu, n, k, expected):
     lookup = gemm_op_a4w4.get_GEMM_config
     monkeypatch.setattr(lookup, "gemm_dict", A4W4_TABLE, False)
     monkeypatch.setattr(lookup, "has_gfx", True, False)
+    monkeypatch.setattr(gemm_op_common, "get_padded_m", lambda m, n, k, gl: m)
     lookup.cache_clear()
     config = lookup(1024, n, k)
     assert (config and config["kernelName"]) == expected
