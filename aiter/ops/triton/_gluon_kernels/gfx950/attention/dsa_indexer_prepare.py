@@ -11,6 +11,10 @@ from aiter.ops.triton._gluon_kernels.common.utils import interleaved_rope
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 _INV_SQRT_128 = gl.constexpr(0.08838834764831845)
+# One-wave FP8 16 x N x 128 MFMA tile: activation [16, 128], weight [128, N], accumulator.
+_FP8_A: gl.constexpr = gl.BlockedLayout([1, 32], [16, 4], [1, 1], [0, 1])
+_FP8_B: gl.constexpr = gl.BlockedLayout([32, 1], [4, 16], [1, 1], [1, 0])
+_FP8_MMA: gl.constexpr = gl.amd.AMDMFMALayout(4, [16, 16, 128], True, [1, 1])
 
 
 @gluon.jit
@@ -91,12 +95,12 @@ def _partial(
     if COMPACT and FP8:
         la: gl.constexpr = gl.BlockedLayout([1, 2 * AM], [AM, 64 // AM], [1, 1], [1, 0])
     elif FP8:
-        la: gl.constexpr = gl.BlockedLayout([1, 32], [16, 4], [1, 1], [0, 1])
+        la: gl.constexpr = _FP8_A
     else:
         la: gl.constexpr = gl.BlockedLayout([1, 4], [4, 16], [1, 1], [1, 0])
     if FP8:
-        lb: gl.constexpr = gl.BlockedLayout([32, 1], [4, 16], [1, 1], [1, 0])
-        mma: gl.constexpr = gl.amd.AMDMFMALayout(4, [16, 16, 128], True, [1, 1])
+        lb: gl.constexpr = _FP8_B
+        mma: gl.constexpr = _FP8_MMA
         kw: gl.constexpr = 32
     else:
         lb: gl.constexpr = gl.BlockedLayout([4, 1], [16, 4], [1, 1], [0, 1])
@@ -323,9 +327,9 @@ def _packed_key(
         tile = task // PARTS
         col = tile % (128 // BN) * BN
         row = tile // (128 // BN) * RT
-    la: gl.constexpr = gl.BlockedLayout([1, 32], [16, 4], [1, 1], [0, 1])
-    lb: gl.constexpr = gl.BlockedLayout([32, 1], [4, 16], [1, 1], [1, 0])
-    mma: gl.constexpr = gl.amd.AMDMFMALayout(4, [16, 16, 128], True, [1, 1])
+    la: gl.constexpr = _FP8_A
+    lb: gl.constexpr = _FP8_B
+    mma: gl.constexpr = _FP8_MMA
     vr = gl.arange(0, 16, gl.SliceLayout(1, la))
     ak = gl.arange(0, 128, gl.SliceLayout(0, la))
     bk = gl.arange(0, 128, gl.SliceLayout(1, lb))
