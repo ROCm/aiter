@@ -78,12 +78,13 @@ def flush_lds_store(flush_addr):
 
 def make_lds_copy_ops(bits):
     """Create one reusable layout/copy atom and return its load/store callables."""
-    assert bits in (32, 64, 128), f"bits must be 32/64/128, got {bits}"
-    elem_count = bits // fx.Int32.width
+    assert bits in (8, 32, 64, 128), f"bits must be 8/32/64/128, got {bits}"
+    elem = fx.Uint8 if bits == 8 else fx.Int32
+    elem_count = bits // elem.width
     layout = fx.make_layout(elem_count, 1)
-    atom = fx.make_copy_atom(fx.UniversalCopy(bits), fx.Int32)
+    atom = fx.make_copy_atom(fx.UniversalCopy(bits), elem)
     ptr_ty = fx.PointerType.get(
-        elem_ty=fx.Int32.ir_type,
+        elem_ty=elem.ir_type,
         address_space=fx.AddressSpace.Shared,
         alignment=bits // 8,
     )
@@ -94,12 +95,12 @@ def make_lds_copy_ops(bits):
         return fx.Tensor(fx.make_view(ptr, layout))
 
     def load(lds_base_idx, byte_offset):
-        rmem = fx.make_rmem_tensor(layout, fx.Int32)
+        rmem = fx.make_rmem_tensor(layout, elem)
         fx.copy(atom, _view(lds_base_idx, byte_offset), rmem)
         return rmem.load()
 
     def store(lds_base_idx, byte_offset, data):
-        rmem = fx.make_rmem_tensor(layout, fx.Int32)
+        rmem = fx.make_rmem_tensor(layout, elem)
         rmem.store(data)
         fx.copy(atom, rmem, _view(lds_base_idx, byte_offset))
 
@@ -188,8 +189,9 @@ def _kernel_code_span(func_index):
     return fx.Int64(pc) - 4, fx.Int32(size)
 
 
-def prefetch_kernel_code(num_waves, func_index=0):
-    """Prefetch this kernel's code into the instruction cache; each wave takes every num_waves-th 4 KiB.
+def prefetch_kernel_code(num_waves, func_index=0, max_bytes=KERNEL_PREFETCH_MAX_BYTES):
+    """Prefetch this kernel's code (its first ``max_bytes``) into the instruction cache; each wave takes
+    every num_waves-th 4 KiB.
 
     Code that another large kernel evicted from the CU is otherwise refetched line by line in the prologue and
     epilogue. s_prefetch_inst is a no-op unless MODE.SCALAR_PREFETCH_EN is set, and a wave only starts with it set
@@ -203,11 +205,11 @@ def prefetch_kernel_code(num_waves, func_index=0):
         None, "llvm.amdgcn.s.setreg", [mode_en, fx.Int32(1).ir_value()], [], []
     )
     start, size = _kernel_code_span(func_index)
-    cap = fx.Int32(KERNEL_PREFETCH_MAX_BYTES)
+    cap = fx.Int32(max_bytes)
     span = (size < cap).select(size, cap)
     last_line = ((span - 1) >> 7) << 7
     wave = fx.Int32(rocdl.wave_id())
-    chunks = KERNEL_PREFETCH_MAX_BYTES >> _PREFETCH_CHUNK_SHIFT
+    chunks = max_bytes >> _PREFETCH_CHUNK_SHIFT
     for i in range_constexpr(-(-chunks // num_waves)):
         off = (fx.Int32(i * num_waves) + wave) << _PREFETCH_CHUNK_SHIFT
         off = (off < last_line).select(

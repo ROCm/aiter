@@ -162,6 +162,8 @@ def launch_gemm_a8w8_256x256(
     batched: Constexpr[bool] = False,
     batch: fx.Int32 = 1,
     fuse_quant_out: Constexpr[bool] = False,
+    bounded_n: Constexpr[bool] = False,
+    a_scale_unaligned: Constexpr[bool] = False,
     m_run_cap: Constexpr[int] = 32,
     c_vmem_store: Constexpr[bool] = False,
     xcd_swizzle: Constexpr[int] = 0,
@@ -242,6 +244,10 @@ def launch_gemm_a8w8_256x256(
     assert mx32 or block_size == 128, f"block_size must be 32 or 128, got {block_size}"
     assert not a_scale_preshuffled or mx32, "a_scale_preshuffled is mxfp8_32 only"
     assert not b_scale_32x32 or mx32, "b_scale_32x32 is mxfp8_32 only"
+    assert not bounded_n or (
+        split_k == 1 and not fuse_quant_out and not c_vmem_store and not rotate_n
+    ), "bounded_n needs split_k=1, no fused quant, and no _cv/_rn"
+    assert not (a_scale_unaligned and mx32), "a_scale_unaligned is block128 only"
     assert not batched or (
         mx32 and split_k == 1 and not a_preshuffle and not a_scale_preshuffled
     ), "batched needs mxfp8_32, split_k=1 and row-major A and A scale"
@@ -320,10 +326,14 @@ def launch_gemm_a8w8_256x256(
     STAGE_B = (tile_n // 16) * B_LDS_ROW
     SC_K = K_WS * KPAIR
     # block128 stages SC_K K-blocks per slot; the TDM lands their rows contiguously.
+    # An unaligned A-scale row's bytes start up to 15 (+ 15 per earlier row) bytes in.
+    SA_LDS_ROW_128 = ((tile_m + 15) // 16) * 16 + (
+        16 * KPAIR if a_scale_unaligned else 0
+    )
     STAGE_SA = (
         (SA_SUPERS * SUPER_K if a_scale_preshuffled else tile_m * SA_PANEL_ROW)
         if mx32
-        else SC_K * (((tile_m + 15) // 16) * 16)
+        else SC_K * SA_LDS_ROW_128
     )
     # The row-major 32x32 B scale ([N/32, K/32]) is laid out like the A scale and
     # rides its panel: per K-step it is an 8-row x 4-byte TDM that alone costs ~6%.
@@ -545,7 +555,12 @@ def launch_gemm_a8w8_256x256(
         # cluster column back (else the last tile), as all-out-of-bounds B
         # loads stall the cluster for several us when B is cold. With padded
         # M the mirror loads cost more than they save.
-        N_PAD = const_expr(b_scale_32x32 and cluster_n > 1 and persistent_n_tiles == 1)
+        N_PAD = const_expr(
+            b_scale_32x32
+            and cluster_n > 1
+            and persistent_n_tiles == 1
+            and not bounded_n
+        )
         blk_n_ld = blk_n
         b_oob = None
         sb_oob = None
@@ -562,6 +577,19 @@ def launch_gemm_a8w8_256x256(
             b_oob = n_oob_ld // 16
             sb_oob = n_oob_ld // 32
             c_rows = (n_oob > 0).select(mn_oob, fx.Int32(0))
+        elif const_expr(bounded_n):
+            # Valid N columns of this tile; a spare tile of the last group owns none.
+            n_left = i32_n - blk_n
+            n_cols = _clamp_i32(n_left, tile_n)
+            b_oob = (n_cols + 15) // 16
+            sb_blk = 32 if const_expr(mx32) else 128
+            sb_oob = (n_cols + (sb_blk - 1)) // sb_blk
+            # A load bounded to zero rows still fetches one: a spare tile reads
+            # the last real tile's B and B scale, never past the weights.
+            last_n = ((i32_n - 1) // tile_n) * tile_n
+            blk_n_ld = (n_left > 0).select(blk_n, last_n)
+        else:
+            n_cols = None
         blk_n64_ld = fx.Int64(blk_n_ld)
         sa_oob = (
             (
@@ -687,7 +715,10 @@ def launch_gemm_a8w8_256x256(
             sb_gstride = i32_k // 32 if const_expr(b_scale_32x32) else i32_k
             sa_bound = sa_oob
         else:
-            SA_SHAPE, SB_SHAPE = (SC_K, tile_m), (N_BLOCKS, SC_K)
+            SA_SHAPE, SB_SHAPE = (
+                SC_K,
+                SA_LDS_ROW_128 if a_scale_unaligned else tile_m,
+            ), (N_BLOCKS, SC_K)
             SA_LDS_STRIDE, SB_LDS_STRIDE = (
                 STAGE_SA // SC_K,
                 STAGE_SB // N_BLOCKS,
@@ -695,6 +726,19 @@ def launch_gemm_a8w8_256x256(
             sa_gstride, sb_gstride = i32_stride_ascale_k, i32_k // 128
             sa_bound = (mn_oob > 0).select(fx.Int32(SC_K), fx.Int32(0))
             sa_step, sb_step = i32_stride_ascale_k * SC_K, SC_K
+            sa_cols = mn_oob
+            if const_expr(a_scale_unaligned):
+                # A row off a 4-byte (less so a 16-byte) boundary stalls its load:
+                # floor the base and the row stride to 16 bytes, read LDS at the rest.
+                sa_drift = (i32_stride_ascale_k >= 16).select(
+                    i32_stride_ascale_k & 15, fx.Int32(0)
+                )
+                sa_gstride = i32_stride_ascale_k - sa_drift
+                sa_rem0 = (
+                    fx.Int32(fx.ptrtoint(fx.add_offset(arg_scale_a, sa_off0))) & 15
+                )
+                sa_off0 = sa_off0 - fx.Int64(sa_rem0)
+                sa_cols = _min_i32(mn_oob, tile_m) + (KPAIR - 1) * sa_drift
         gSA = _gv(arg_scale_a, sa_off0, SA_SHAPE, (SA_SHAPE[1], 1))
         gSB = _gv(arg_scale_b, sb_off0, SB_SHAPE, (SB_SHAPE[1], 1))
 
@@ -734,7 +778,7 @@ def launch_gemm_a8w8_256x256(
                         fx.Int32(local_x) + fx.Int32(local_y) * i32_cm + cluster_plane
                     )
                     mask = 1 << fx.Int32(rocdl.readfirstlane(T.i32, flat_wg))
-            inner_bound = mn_oob if const_expr(owner == 2 and not mx32) else None
+            inner_bound = sa_cols if const_expr(owner == 2 and not mx32) else None
             desc = tdm_ops.make_tensor_descriptor_2d(
                 global_ptr=tensor,
                 lds_memref=_view(
@@ -787,6 +831,10 @@ def launch_gemm_a8w8_256x256(
         dgroup0, dgroup1, tdm_lds_step, tdm_global_step, tdm_tile_shift = tdm_regs
 
         tdm_desc = tdm_ops.TDMDescriptor2D(as_ir_value(dgroup0), as_ir_value(dgroup1))
+        if const_expr(a_scale_unaligned):
+            # Only the A-scale owner shifts its load; the other waves add zero.
+            sa_own_mask = (wave == 2).select(fx.Int32(15), fx.Int32(0))
+            sa_own_rem0 = sa_rem0 & sa_own_mask
         tdm_base_lds, tdm_base_lo, tdm_base_hi = (
             dgroup0[1],
             dgroup0[2],
@@ -802,6 +850,9 @@ def launch_gemm_a8w8_256x256(
                 panel_wave = (wave >= 2) if const_expr(SB_PANEL) else (wave == 2)
                 slot = panel_wave.select(sa_panel % SA_RING, fx.Int32(slot))
                 tile_delta = panel_wave.select(sa_panel * SA_PANEL_WIDTH, tile_delta)
+            if const_expr(a_scale_unaligned):
+                sa_rem = (sa_own_rem0 + tile_delta) & sa_own_mask
+                tile_delta = sa_own_rem0 + tile_delta - sa_rem
             desc = tdm_ops.update_tensor_descriptor_2d_lds_addr(
                 tdm_desc,
                 tdm_base_lds + tdm_lds_step * fx.Int32(slot),
@@ -812,6 +863,8 @@ def launch_gemm_a8w8_256x256(
                 base_hi,
                 tile_delta,
             )
+            if const_expr(a_scale_unaligned):
+                desc = tdm_ops.grow_tensor_descriptor_2d_inner_extent(desc, sa_rem)
             if const_expr(SA_PANEL_STAGES > 1):
                 desc = tdm_ops.clamp_tensor_descriptor_2d_inner_extent(
                     desc,
@@ -953,9 +1006,20 @@ def launch_gemm_a8w8_256x256(
                 + (0 if const_expr(b_scale_32x32) else (sb_col % 32) * 4),
             )
         else:
-            sa_sel = ((wmb + lane) % 4) * 0x01010101
+            sa_sel = (
+                fx.Int32(0)
+                if const_expr(a_scale_unaligned)
+                else ((wmb + lane) % 4) * 0x01010101
+            )
             sb_sel = fx.Int32(0)
-            sa_byte = fx.index_cast(T.index, ((wmb + lane) // 4) * 4)
+            sa_byte = fx.index_cast(
+                T.index,
+                (
+                    (wmb + lane)
+                    if const_expr(a_scale_unaligned)
+                    else ((wmb + lane) // 4) * 4
+                ),
+            )
             sb_byte = fx.index_cast(
                 T.index, (wnb // 128) * SC_K
             )  # contiguous, see above
@@ -991,6 +1055,7 @@ def launch_gemm_a8w8_256x256(
                 _planar_base(PLANAR_SB_BASE, STAGE_SB, slot) + sb_byte + par * sc_par_b
             )
 
+        lds_load_b8 = make_lds_copy_ops(8)[0] if const_expr(a_scale_unaligned) else None
         lds_load_b32, _ = make_lds_copy_ops(32)
         lds_load_b128, _ = make_lds_copy_ops(128)
 
@@ -1119,7 +1184,16 @@ def launch_gemm_a8w8_256x256(
                     return lds_load_b32(addr, off + sm * 32 * SA_PANEL_ROW)[0]
                 # sm advances 32 A rows: 32 * (SUPER_K/32) bytes in row-major LDS.
                 return lds_load_b32(stage_sa_addr[stage], sm * SUPER_K)[0]
-            return lds_load_b32(stage_sa_addr[stage], sm * 32)[0]
+            sa_addr = stage_sa_addr[stage]
+            if const_expr(a_scale_unaligned):
+                rev, local = sa_pos
+                sa_super = rev * num_buffers + local
+                sa_rem = (sa_rem0 + sa_super * sa_step) & 15
+                if const_expr(stage % KPAIR == 1):
+                    sa_rem = sa_rem + sa_drift
+                sa_addr = sa_addr + fx.index_cast(T.index, sa_rem)
+                return fx.Int32(lds_load_b8(sa_addr, sm * 32)[0])
+            return lds_load_b32(sa_addr, sm * 32)[0]
 
         def _stage_load_sb_raw(stage, sn, sa_pos):
             if const_expr(SB_PANEL):
@@ -1584,6 +1658,16 @@ def launch_gemm_a8w8_256x256(
             # so that tile's prologue skips those loads.
             has_next_tile = (tile_idx < persistent_n_tiles - 1) & pref_on
             had_prev_tile = (tile_idx > 0) & pref_on
+            if const_expr(bounded_n):
+                # The drain prefetches with this tile's bounds: whole clusters only,
+                # so every workgroup in a cluster agrees on defer/cluster barriers.
+                cluster_end = (
+                    blk_n + (fx.Int32(cluster_n) - fx.Int32(local_y)) * tile_n
+                    if const_expr(use_cluster and cluster_n > 1)
+                    else blk_n + tile_n
+                )
+                has_next_tile = has_next_tile & (cluster_end + n_adv <= i32_n)
+                had_prev_tile = had_prev_tile & (cluster_end <= i32_n)
             n_pref = _min_i32(drain_s, C_EARLY_SLOTS)
             prev_pref = had_prev_tile.select(n_pref, fx.Int32(0))
             pref_shift = tdm_tile_shift
@@ -1859,6 +1943,10 @@ def launch_gemm_a8w8_256x256(
                     v0 = v1
                 _c_store(n_store - 1, v0)
             else:
+                q_cols = warp_tile_n
+                if const_expr(bounded_n):
+                    q_cols = _clamp_i32(n_cols - wnb, warp_tile_n)
+                    q_cols = fx.Int32(rocdl.readfirstlane(T.i32, q_cols))
                 for part, row0, n_rows in (
                     (0, 0, Q_SPLIT),
                     (1, Q_SPLIT, warp_tile_m - Q_SPLIT),
@@ -1872,7 +1960,7 @@ def launch_gemm_a8w8_256x256(
                         + blk_n64
                         + fx.Int64(wmb + row0) * ldc64
                         + fx.Int64(wnb),
-                        (p_rows, warp_tile_n),
+                        (p_rows, q_cols),
                         (ldc64, 1),
                     )
                     _tdm_store(
@@ -2016,7 +2104,8 @@ def launch_gemm_a8w8_256x256(
                     flat_tile=_flat_tile,
                 )
             else:
-                gtC = _gv(gC_base, c_off_rt, (c_rows, tile_n), (ldc64, 1))
+                c_cols = n_cols if const_expr(bounded_n) else tile_n
+                gtC = _gv(gC_base, c_off_rt, (c_rows, c_cols), (ldc64, 1))
                 _tdm_store(
                     gtC,
                     lambda: fx.recast_iter(partial_elem, base_ptr),
@@ -2071,7 +2160,11 @@ def launch_gemm_a8w8_256x256(
     cm = i32_cm if const_expr(use_cluster) else 1
     gx = (i32_m + (tile_m - 1)) // tile_m
     gy = (N + (tile_n - 1)) // tile_n
-    if const_expr(persistent_n_tiles == 1):
+    if const_expr(bounded_n):
+        # Whole cluster / persistent groups of N tiles; the spare ones own no column.
+        n_group = cluster_n * persistent_n_tiles
+        gy = ((gy + (n_group - 1)) // n_group) * n_group
+    elif const_expr(persistent_n_tiles == 1):
         gy = ((gy + (cluster_n - 1)) // cluster_n) * cluster_n
     gx = (((gx > 0).select(gx, fx.Int32(1)) + (cm - 1)) // cm) * cm
     # Split gx exactly, so no workgroup is left over to recompute a duplicate tile.
