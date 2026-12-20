@@ -430,6 +430,10 @@ class MegaMoEV2:
         graph padding), identical on every rank. Without it the route depends on
         the instance capacity alone, never on this rank's own row count.
         """
+        if run_tokens > self.mtpr:
+            raise ValueError(
+                f"run_tokens={run_tokens} > max_tok_per_rank={self.mtpr}"
+            )
         if max_tokens is not None:
             max_tokens = int(max_tokens)
             if not run_tokens <= max_tokens <= self.mtpr:
