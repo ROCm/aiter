@@ -3,7 +3,6 @@
 """MXFP8 and mxscale GEMM tuned-row lookups on compute partitions, partition mocked."""
 
 import pytest
-import torch
 
 from aiter.jit.utils import chip_info
 from aiter.ops import gemm_op_a8w8, gemm_op_common
@@ -95,7 +94,7 @@ def test_lookup_follows_the_current_device(monkeypatch, kernel, untuned):
     current = [1]
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
     monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
+    monkeypatch.setattr(chip_info, "_current_device", lambda: current[0])
     monkeypatch.setattr(gemm_op_a8w8, "get_gfx", lambda: "gfx1250")
     monkeypatch.setattr(gemm_op_a8w8, "get_cu_num", lambda: 128)
     table = {("gfx1250", 256, 256, 4096, 7168, "1x32"): mxscale_row("full_chip")}
