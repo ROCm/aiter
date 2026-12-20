@@ -2,7 +2,9 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """Gluon (gfx950) sparse MLA decode for 64 heads, fp8 q and an fp8_scalar cache,
-12 or 24 query rows. sparse_mla_fwd (attention/sparse_mla.py) has the contract."""
+12 or 24 query rows: the "split" layout of _attention_partials
+(sparse_mla_fp8_h64_panel.py) and its merge. sparse_mla_fwd
+(attention/sparse_mla.py) has the contract."""
 
 import triton
 from triton.experimental import gluon
@@ -69,6 +71,53 @@ def _key_reduce(
 @gluon.jit
 def _softmax_exp(value):
     return gl.exp2(value * 1.4426950408889634)
+
+
+@gluon.jit
+def _split_weights(stats, RECORD_HEADS: gl.constexpr):
+    """(each split's weight exp(m_s - m), the merged row sum) from the [splits,
+    heads] row maxes at stats and row sums RECORD_HEADS after them."""
+    maximums = gl.load(stats)
+    denominators = gl.load(stats + RECORD_HEADS)
+    maximum = gl.max(maximums, 0)
+    safe_max = gl.where(maximum == -float("inf"), 0, maximum)
+    correction = _softmax_exp(maximums - safe_max[None, :])
+    return correction, gl.sum(denominators * correction, 0)
+
+
+@gluon.jit
+def _store_output(
+    result,
+    Output,
+    row,
+    out_stride0,
+    out_stride1,
+    first_head,
+    channel_block,
+    BUFFER_OUTPUT: gl.constexpr,
+):
+    """result, [heads, channels], into row's output from first_head and from
+    channel block channel_block."""
+    output_layout: gl.constexpr = result.type.layout
+    out_heads = first_head + gl.arange(
+        0, result.shape[0], gl.SliceLayout(1, output_layout)
+    )
+    out_channels = channel_block * result.shape[1] + gl.arange(
+        0, result.shape[1], gl.SliceLayout(0, output_layout)
+    )
+    output_offsets = out_heads[:, None] * out_stride1 + out_channels[None, :]
+    if BUFFER_OUTPUT:
+        gl.amd.cdna4.buffer_store(
+            result.to(Output.dtype.element_ty),
+            Output + row * out_stride0,
+            output_offsets,
+            cache=".wt",
+        )
+    else:
+        gl.store(
+            Output + row * out_stride0 + output_offsets,
+            result.to(Output.dtype.element_ty),
+        )
 
 
 @gluon.jit
@@ -357,22 +406,17 @@ def _write_partial(
     )
 
 
-_attention_split_repr = make_kernel_repr(
-    "_sparse_mla_fp8_h64_split_partials",
-    ["SPLITS", "CACHE_BUFFER", "HEAD_TILE", "RECORD_VALUE", "FULL_PV_KEYS", "PV_BF16"],
-)
-
-
-@gluon.jit(repr=_attention_split_repr)
-def _attention_split(
+@gluon.jit
+def _split_layout(
     Query,
     Cache,
     Slots,
     Partial,
     Stats,
     scale,
-    QScale,
-    KScale,
+    row,
+    head_block,
+    split,
     HEADS: gl.constexpr,
     WIDTH: gl.constexpr,
     VALUE: gl.constexpr,
@@ -380,19 +424,18 @@ def _attention_split(
     SPLITS: gl.constexpr,
     CACHE_BUFFER: gl.constexpr,
     LDS_VECTOR: gl.constexpr,
-    HEAD_TILE: gl.constexpr = 32,
-    RECORD_VALUE: gl.constexpr = 512,
-    EARLY_STATS: gl.constexpr = False,
-    FULL_PV_KEYS: gl.constexpr = True,
-    PACKED_STATS: gl.constexpr = False,
-    BALANCED_GATHER: gl.constexpr = False,
-    PAD_PROBABILITY: gl.constexpr = False,
-    PV_BF16: gl.constexpr = False,
-    EARLY_STATS_PLAIN: gl.constexpr = False,
+    HEAD_TILE: gl.constexpr,
+    RECORD_VALUE: gl.constexpr,
+    EARLY_STATS: gl.constexpr,
+    FULL_PV_KEYS: gl.constexpr,
+    PACKED_STATS: gl.constexpr,
+    BALANCED_GATHER: gl.constexpr,
+    PAD_PROBABILITY: gl.constexpr,
+    PV_BF16: gl.constexpr,
+    EARLY_STATS_PLAIN: gl.constexpr,
 ):
-    row, head_block, split = (gl.program_id(0), gl.program_id(1), gl.program_id(2))
-    Slots = Slots + row * TOPK
-    scale = scale * gl.load(QScale) * gl.load(KScale)
+    """One program of _attention_partials in the split layout. Slots points at
+    the row's table row; scale holds the q and cache scales."""
     TILES: gl.constexpr = triton.cdiv(TOPK, SPLITS * 256)
     STATS_PITCH: gl.constexpr = (
         RECORD_VALUE * HEAD_TILE // 2 if PACKED_STATS else 2 * HEAD_TILE
@@ -841,12 +884,7 @@ def _attention_merge(
             + splits[:, None] * STATS_PITCH
             + heads[None, :] % RECORD_HEADS
         )
-    maximums = gl.load(stats_base + stat_index)
-    denominators = gl.load(stats_base + stat_index + RECORD_HEADS)
-    maximum = gl.max(maximums, 0)
-    safe_max = gl.where(maximum == -float("inf"), 0, maximum)
-    correction = _softmax_exp(maximums - safe_max[None, :])
-    denominator = gl.sum(denominators * correction, 0)
+    correction, denominator = _split_weights(stats_base + stat_index, RECORD_HEADS)
     value_scale = gl.load(KScale)
     if NORMALIZE_WEIGHTS:
         inverse_denominator = value_scale / gl.where(denominator > 0, denominator, 1)
@@ -885,23 +923,7 @@ def _attention_merge(
             inverse_denominator, gl.SliceLayout(1, gl.SliceLayout(0, layout))
         )
         result = numerator * norm[:, None]
-    output_layout: gl.constexpr = gl.SliceLayout(0, layout)
-    out_heads = head_block * MERGE_HEADS + gl.arange(
-        0, MERGE_HEADS, gl.SliceLayout(1, output_layout)
-    )
-    out_channels = channel_block * BC + gl.arange(
-        0, BC, gl.SliceLayout(0, output_layout)
-    )
-    output_offsets = out_heads[:, None] * out_stride1 + out_channels[None, :]
-    if BUFFER_OUTPUT:
-        gl.amd.cdna4.buffer_store(
-            result.to(Output.dtype.element_ty),
-            Output + row * out_stride0,
-            output_offsets,
-            cache=".wt",
-        )
-    else:
-        gl.store(
-            Output + row * out_stride0 + output_offsets,
-            result.to(Output.dtype.element_ty),
-        )
+    _store_output(
+        result, Output, row, out_stride0, out_stride1, head_block * MERGE_HEADS,
+        channel_block, BUFFER_OUTPUT,
+    )  # fmt: skip

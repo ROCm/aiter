@@ -813,10 +813,13 @@ def _sparse_mla_fwd_gfx950_fp8_h64(
         )  # fmt: skip
         return out
 
+    from aiter.ops.triton._gluon_kernels.gfx950.attention.sparse_mla_fp8_h64_panel import (
+        _attention_partials,
+    )
+
     if cfg["kernel"] == "split":
         from aiter.ops.triton._gluon_kernels.gfx950.attention.sparse_mla_fp8_h64_split import (
             _attention_merge,
-            _attention_split,
         )
 
         record = pc["RECORD_VALUE"]
@@ -824,7 +827,6 @@ def _sparse_mla_fwd_gfx950_fp8_h64(
     else:
         from aiter.ops.triton._gluon_kernels.gfx950.attention.sparse_mla_fp8_h64_panel import (
             _attention_merge,
-            _attention_split,
         )
 
         record = pc["RECORD_WIDTH"]
@@ -841,10 +843,10 @@ def _sparse_mla_fwd_gfx950_fp8_h64(
     else:
         stats = torch.empty((C, groups, splits, 2, tile), dtype=f32, device=dev)
     shape = {"HEADS": _H64_HEADS, "VALUE": 512}
-    _attention_split[(C, groups, splits)](
+    _attention_partials[(C, groups, splits)](
         *args, partial, stats, *scales,
         WIDTH=_H64_ROW, TOPK=_H64_TOPK, CACHE_BUFFER=buffer_cache,
-        allow_flush_denorm=True, **shape, **pc,
+        LAYOUT=cfg["kernel"], allow_flush_denorm=True, **shape, **pc,
     )  # fmt: skip
     _attention_merge[(C, _H64_HEADS // mc["MERGE_HEADS"], 512 // mc["BC"])](
         partial, stats, *out_args,

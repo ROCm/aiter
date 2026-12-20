@@ -225,353 +225,222 @@ def _attention_partials(
     if STATS_IN_PARTIAL:
         Stats = Partial + ROWS * 64 * SPLITS * 512
     Scale = Scale * gl.load(QScale) * gl.load(KScale)
-    if BUFFER_CACHE or not PRESENCE_OUTSIDE:
-        _attention_body(
-            Q,
-            KV,
-            Slots,
-            Partial,
-            Stats,
-            Scale,
-            SPLITS,
-            HEAD_BLOCK,
-            KEY_BLOCK,
-            PV_BLOCK,
-            BUFFER_CACHE,
-            SCORE_VECTOR,
-            NATIVE_SCORES,
-            SPLIT_MAJOR_GRID,
-            QUERY_PHASES,
-            SPLIT_INNER_SCRATCH,
-            NATIVE_ROPE,
-            PV_UNROLL,
-            EARLY_STATISTICS,
-            PACK_STATISTICS,
-            LATE_QUERY_READ,
-            PACKED_PV,
-            PV_TILES,
-            GROUP_STATISTICS,
-            QK_TILE,
-            TRANSPOSED_PV,
-            FLAT_ROWS,
-            FLAT_ASSUME,
-            PRESENCE_OUTSIDE,
-            QUERY_ROW_BASE,
-            BASE_DIRECT,
-            GATHER_DIRECT,
-            NARROW_FORM,
-            WIDE_STAGE,
-            QUERY_STAGE_STORE,
-            SCORE_STATS_LAYOUT,
-            LATE_PARTIAL_BASE,
-        )
-    else:
-        row, split, head_group = _coordinates(
-            SPLITS, HEAD_BLOCK, SPLIT_MAJOR_GRID, FLAT_ROWS, FLAT_ASSUME
-        )
-        layout: gl.constexpr = gl.BlockedLayout([1], [64], [4], [0])
-        key = split * KEY_BLOCK + gl.arange(0, KEY_BLOCK, layout)
-        row_slots = _row_slots(Slots, row)
-        slot = gl.load(row_slots + key)
-        if gl.sum((slot >= 0).to(gl.int32), 0) > 0:
-            _attention_body(
-                Q,
-                KV,
-                Slots,
-                Partial,
-                Stats,
-                Scale,
-                SPLITS,
-                HEAD_BLOCK,
-                KEY_BLOCK,
-                PV_BLOCK,
-                BUFFER_CACHE,
-                SCORE_VECTOR,
-                NATIVE_SCORES,
-                SPLIT_MAJOR_GRID,
-                QUERY_PHASES,
-                SPLIT_INNER_SCRATCH,
-                NATIVE_ROPE,
-                PV_UNROLL,
-                EARLY_STATISTICS,
-                PACK_STATISTICS,
-                LATE_QUERY_READ,
-                PACKED_PV,
-                PV_TILES,
-                GROUP_STATISTICS,
-                QK_TILE,
-                TRANSPOSED_PV,
-                FLAT_ROWS,
-                FLAT_ASSUME,
-                PRESENCE_OUTSIDE,
-                QUERY_ROW_BASE,
-                BASE_DIRECT,
-                GATHER_DIRECT,
-                NARROW_FORM,
-                WIDE_STAGE,
-                QUERY_STAGE_STORE,
-                SCORE_STATS_LAYOUT,
-                LATE_PARTIAL_BASE,
-            )
-        else:
-            _publish_empty_record(
-                Stats, row, split, head_group, SPLITS, HEAD_BLOCK, GROUP_STATISTICS
-            )
-
-
-@gluon.jit
-def _attention_body(
-    Q,
-    KV,
-    Slots,
-    Partial,
-    Stats,
-    Scale,
-    SPLITS: gl.constexpr,
-    HEAD_BLOCK: gl.constexpr,
-    KEY_BLOCK: gl.constexpr,
-    PV_BLOCK: gl.constexpr,
-    BUFFER_CACHE: gl.constexpr,
-    SCORE_VECTOR: gl.constexpr,
-    NATIVE_SCORES: gl.constexpr,
-    SPLIT_MAJOR_GRID: gl.constexpr,
-    QUERY_PHASES: gl.constexpr,
-    SPLIT_INNER_SCRATCH: gl.constexpr,
-    NATIVE_ROPE: gl.constexpr,
-    PV_UNROLL: gl.constexpr,
-    EARLY_STATISTICS: gl.constexpr,
-    PACK_STATISTICS: gl.constexpr,
-    LATE_QUERY_READ: gl.constexpr,
-    PACKED_PV: gl.constexpr,
-    PV_TILES: gl.constexpr,
-    GROUP_STATISTICS: gl.constexpr,
-    QK_TILE: gl.constexpr,
-    TRANSPOSED_PV: gl.constexpr,
-    FLAT_ROWS: gl.constexpr,
-    FLAT_ASSUME: gl.constexpr,
-    PRESENCE_OUTSIDE: gl.constexpr,
-    QUERY_ROW_BASE: gl.constexpr,
-    BASE_DIRECT: gl.constexpr,
-    GATHER_DIRECT: gl.constexpr,
-    NARROW_FORM: gl.constexpr,
-    WIDE_STAGE: gl.constexpr,
-    QUERY_STAGE_STORE: gl.constexpr,
-    SCORE_STATS_LAYOUT: gl.constexpr,
-    LATE_PARTIAL_BASE: gl.constexpr,
-):
     row, split, head_group = _coordinates(
         SPLITS, HEAD_BLOCK, SPLIT_MAJOR_GRID, FLAT_ROWS, FLAT_ASSUME
     )
     row_slots = _row_slots(Slots, row)
-    rope_layout: gl.constexpr = gl.BlockedLayout([1, 16], [16, 4], [4, 1], [1, 0])
-    qk_layout: gl.constexpr = gl.amd.AMDMFMALayout(
-        version=4, instr_shape=[16, 16, 128], transposed=True, warps_per_cta=[1, 4]
-    )
-    pv_layout: gl.constexpr = gl.amd.AMDMFMALayout(
-        version=4,
-        instr_shape=[32, 32, 16] if PACKED_PV and HEAD_BLOCK == 16 else [16, 16, 32],
-        transposed=TRANSPOSED_PV,
-        warps_per_cta=[1, 4],
-        tiles_per_warp=[1, PV_TILES],
-    )
-    rope_dot_layout: gl.constexpr = gl.amd.AMDMFMALayout(
-        version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[1, 4]
-    )
-    ROPE_BLOCK: gl.constexpr = 128 if not NATIVE_ROPE else 64
-    key = split * KEY_BLOCK + gl.arange(
-        0, KEY_BLOCK, layout=gl.SliceLayout(1, rope_layout)
-    )
-    rr = gl.arange(0, ROPE_BLOCK, layout=gl.SliceLayout(0, rope_layout))
-    BUFFER_SLOTS: gl.constexpr = HEAD_BLOCK == 8 or KEY_BLOCK == 128
-    slot = _load_slots(row_slots, key, gl.SliceLayout(1, rope_layout), BUFFER_SLOTS)
-    valid = slot >= 0
-    if NATIVE_SCORES:
-        score_layout: gl.constexpr = gl.BlockedLayout([1, 4], [16, 4], [1, 4], [0, 1])
-    else:
-        score_layout: gl.constexpr = gl.BlockedLayout(
-            [1, SCORE_VECTOR], [4, 16], [4, 1], [1, 0]
-        )
-    if BUFFER_CACHE or PRESENCE_OUTSIDE:
+    if BUFFER_CACHE or not PRESENCE_OUTSIDE:
         populated = True
     else:
-        presence_layout: gl.constexpr = gl.BlockedLayout(
-            [KEY_BLOCK // 64], [64], [4], [0]
-        )
-        presence_key = split * KEY_BLOCK + gl.arange(0, KEY_BLOCK, presence_layout)
-        presence = _load_slots(row_slots, presence_key, presence_layout, True) >= 0
-        populated = gl.sum(presence.to(gl.int32), 0) > 0
+        # a split with no valid slot publishes an empty record before any other load
+        outside_layout: gl.constexpr = gl.BlockedLayout([1], [64], [4], [0])
+        outside_key = split * KEY_BLOCK + gl.arange(0, KEY_BLOCK, outside_layout)
+        outside_slot = gl.load(row_slots + outside_key)
+        populated = gl.sum((outside_slot >= 0).to(gl.int32), 0) > 0
     if populated:
-        latent_query, rope_query = _load_query(
-            Q, row, head_group, HEAD_BLOCK, ROPE_BLOCK, QUERY_ROW_BASE
+        rope_layout: gl.constexpr = gl.BlockedLayout([1, 16], [16, 4], [4, 1], [1, 0])
+        qk_layout: gl.constexpr = gl.amd.AMDMFMALayout(
+            version=4, instr_shape=[16, 16, 128], transposed=True, warps_per_cta=[1, 4]
         )
-        if not BUFFER_CACHE:
-            latent_query = latent_query.to(KV.dtype.element_ty)
-            rope_query = rope_query.to(KV.dtype.element_ty)
-        base = _cache_row_offset(slot[:, None], BUFFER_CACHE, BASE_DIRECT, NARROW_FORM)
-        STAGE_IN_BUFFER_STAGER: gl.constexpr = BUFFER_CACHE or not WIDE_STAGE
-        if STAGE_IN_BUFFER_STAGER and KEY_BLOCK >= 128:
-            value_linear = _stage_cache_async(
-                KV,
-                row_slots,
-                split,
-                KEY_BLOCK,
-                PV_BLOCK,
-                BUFFER_SLOTS,
-                BUFFER_CACHE,
-                GATHER_DIRECT,
-            )
-        kr = _load_cache(
-            KV,
-            base + 512 + rr[None, :],
-            valid[:, None] & (rr[None, :] < 64),
-            BUFFER_CACHE,
+        pv_layout: gl.constexpr = gl.amd.AMDMFMALayout(
+            version=4,
+            instr_shape=(
+                [32, 32, 16] if PACKED_PV and HEAD_BLOCK == 16 else [16, 16, 32]
+            ),
+            transposed=TRANSPOSED_PV,
+            warps_per_cta=[1, 4],
+            tiles_per_warp=[1, PV_TILES],
         )
-        if STAGE_IN_BUFFER_STAGER and KEY_BLOCK < 128:
-            value_linear = _stage_cache_async(
-                KV,
-                row_slots,
-                split,
-                KEY_BLOCK,
-                PV_BLOCK,
-                BUFFER_SLOTS,
-                BUFFER_CACHE,
-                GATHER_DIRECT,
-            )
-        elif not STAGE_IN_BUFFER_STAGER:
-            value_linear = _stage_wide_cache_async(
-                KV, row_slots, split, KEY_BLOCK, PV_BLOCK, NARROW_FORM
-            )
-        value_shared = relayout(
-            value_linear,
-            gl.SwizzledSharedLayout(16, 1, PV_BLOCK // 16, [1, 0]),
-            KV.dtype.element_ty,
-            (512 // PV_BLOCK, KEY_BLOCK, PV_BLOCK),
+        rope_dot_layout: gl.constexpr = gl.amd.AMDMFMALayout(
+            version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[1, 4]
         )
-        cache_shared = value_linear.permute((1, 0, 2)).reshape((KEY_BLOCK, 512))
-        if BUFFER_CACHE:
-            latent_query = latent_query.to(KV.dtype.element_ty)
-            rope_query = rope_query.to(KV.dtype.element_ty)
-        latent_shared, rope_shared = _stage_query(
-            latent_query,
-            rope_query,
-            HEAD_BLOCK,
-            ROPE_BLOCK,
-            QUERY_PHASES,
-            NATIVE_ROPE or KEY_BLOCK == 256,
-            QK_TILE,
-            QUERY_STAGE_STORE,
+        ROPE_BLOCK: gl.constexpr = 128 if not NATIVE_ROPE else 64
+        key = split * KEY_BLOCK + gl.arange(
+            0, KEY_BLOCK, layout=gl.SliceLayout(1, rope_layout)
         )
-        if BUFFER_CACHE:
-            present = _score_presence(
-                row_slots, split, KEY_BLOCK, score_layout, BUFFER_SLOTS
+        rr = gl.arange(0, ROPE_BLOCK, layout=gl.SliceLayout(0, rope_layout))
+        BUFFER_SLOTS: gl.constexpr = HEAD_BLOCK == 8 or KEY_BLOCK == 128
+        slot = _load_slots(row_slots, key, gl.SliceLayout(1, rope_layout), BUFFER_SLOTS)
+        valid = slot >= 0
+        if NATIVE_SCORES:
+            score_layout: gl.constexpr = gl.BlockedLayout(
+                [1, 4], [16, 4], [1, 4], [0, 1]
             )
-        if not LATE_QUERY_READ:
-            q_dot, qr_dot = _query_operands(
-                latent_shared,
-                rope_shared,
-                qk_layout,
-                rope_dot_layout,
-                NATIVE_ROPE,
-                False,
-                QK_TILE,
-            )
-        gl.amd.cdna4.async_copy.wait_group(0)
-        gl.barrier()
-        if LATE_QUERY_READ:
-            q_dot, qr_dot = _query_operands(
-                latent_shared,
-                rope_shared,
-                qk_layout,
-                rope_dot_layout,
-                NATIVE_ROPE,
-                True,
-                QK_TILE,
-            )
-        scores = _qk_scores(
-            q_dot,
-            qr_dot,
-            kr,
-            cache_shared,
-            value_shared,
-            HEAD_BLOCK,
-            KEY_BLOCK,
-            qk_layout,
-            rope_dot_layout,
-            NATIVE_ROPE,
-            QK_TILE,
-        )
-        scores = gl.convert_layout(scores, score_layout) * Scale
-        if not BUFFER_CACHE:
-            present = _score_presence(
-                row_slots, split, KEY_BLOCK, score_layout, BUFFER_SLOTS
-            )
-        probability, maximum, denominator = _split_softmax(scores, present)
-        p_high_dot, p_low_dot = _probability_operands(probability, pv_layout, PACKED_PV)
-        if GROUP_STATISTICS:
-            scalar_record = (
-                row * 64 + head_group * HEAD_BLOCK
-            ) * SPLITS + split * HEAD_BLOCK
         else:
-            scalar_record = (row * SPLITS + split) * 64 + head_group * HEAD_BLOCK
-        if EARLY_STATISTICS:
-            _publish_statistics(
-                Stats,
-                scalar_record,
-                maximum,
-                denominator,
-                HEAD_BLOCK,
-                score_layout,
-                PACK_STATISTICS,
-                SCORE_STATS_LAYOUT,
+            score_layout: gl.constexpr = gl.BlockedLayout(
+                [1, SCORE_VECTOR], [4, 16], [4, 1], [1, 0]
             )
-        _publish_numerators(
-            Partial,
-            value_shared,
-            p_high_dot,
-            p_low_dot,
-            row,
-            split,
-            head_group,
-            SPLITS,
-            HEAD_BLOCK,
-            PV_BLOCK,
-            pv_layout,
-            PV_UNROLL,
-            SPLIT_INNER_SCRATCH,
-            PACKED_PV,
-            TRANSPOSED_PV,
-            LATE_PARTIAL_BASE,
-        )
-        if not EARLY_STATISTICS:
-            _publish_statistics(
-                Stats,
-                scalar_record,
-                maximum,
-                denominator,
+        if BUFFER_CACHE or PRESENCE_OUTSIDE:
+            has_keys = True
+        else:
+            # after the slot load above, so the two loads overlap
+            presence_layout: gl.constexpr = gl.BlockedLayout(
+                [KEY_BLOCK // 64], [64], [4], [0]
+            )
+            presence_key = split * KEY_BLOCK + gl.arange(0, KEY_BLOCK, presence_layout)
+            presence = _load_slots(row_slots, presence_key, presence_layout, True) >= 0
+            has_keys = gl.sum(presence.to(gl.int32), 0) > 0
+        if has_keys:
+            latent_query, rope_query = _load_query(
+                Q, row, head_group, HEAD_BLOCK, ROPE_BLOCK, QUERY_ROW_BASE
+            )
+            if not BUFFER_CACHE:
+                latent_query = latent_query.to(KV.dtype.element_ty)
+                rope_query = rope_query.to(KV.dtype.element_ty)
+            base = _cache_row_offset(
+                slot[:, None], BUFFER_CACHE, BASE_DIRECT, NARROW_FORM
+            )
+            STAGE_IN_BUFFER_STAGER: gl.constexpr = BUFFER_CACHE or not WIDE_STAGE
+            if STAGE_IN_BUFFER_STAGER and KEY_BLOCK >= 128:
+                value_linear = _stage_cache_async(
+                    KV,
+                    row_slots,
+                    split,
+                    KEY_BLOCK,
+                    PV_BLOCK,
+                    BUFFER_SLOTS,
+                    BUFFER_CACHE,
+                    GATHER_DIRECT,
+                )
+            kr = _load_cache(
+                KV,
+                base + 512 + rr[None, :],
+                valid[:, None] & (rr[None, :] < 64),
+                BUFFER_CACHE,
+            )
+            if STAGE_IN_BUFFER_STAGER and KEY_BLOCK < 128:
+                value_linear = _stage_cache_async(
+                    KV,
+                    row_slots,
+                    split,
+                    KEY_BLOCK,
+                    PV_BLOCK,
+                    BUFFER_SLOTS,
+                    BUFFER_CACHE,
+                    GATHER_DIRECT,
+                )
+            elif not STAGE_IN_BUFFER_STAGER:
+                value_linear = _stage_wide_cache_async(
+                    KV, row_slots, split, KEY_BLOCK, PV_BLOCK, NARROW_FORM
+                )
+            value_shared = relayout(
+                value_linear,
+                gl.SwizzledSharedLayout(16, 1, PV_BLOCK // 16, [1, 0]),
+                KV.dtype.element_ty,
+                (512 // PV_BLOCK, KEY_BLOCK, PV_BLOCK),
+            )
+            cache_shared = value_linear.permute((1, 0, 2)).reshape((KEY_BLOCK, 512))
+            if BUFFER_CACHE:
+                latent_query = latent_query.to(KV.dtype.element_ty)
+                rope_query = rope_query.to(KV.dtype.element_ty)
+            latent_shared, rope_shared = _stage_query(
+                latent_query,
+                rope_query,
                 HEAD_BLOCK,
-                score_layout,
-                PACK_STATISTICS,
-                SCORE_STATS_LAYOUT,
+                ROPE_BLOCK,
+                QUERY_PHASES,
+                NATIVE_ROPE or KEY_BLOCK == 256,
+                QK_TILE,
+                QUERY_STAGE_STORE,
+            )
+            if BUFFER_CACHE:
+                present = _score_presence(
+                    row_slots, split, KEY_BLOCK, score_layout, BUFFER_SLOTS
+                )
+            if not LATE_QUERY_READ:
+                q_dot, qr_dot = _query_operands(
+                    latent_shared,
+                    rope_shared,
+                    qk_layout,
+                    rope_dot_layout,
+                    NATIVE_ROPE,
+                    False,
+                    QK_TILE,
+                )
+            gl.amd.cdna4.async_copy.wait_group(0)
+            gl.barrier()
+            if LATE_QUERY_READ:
+                q_dot, qr_dot = _query_operands(
+                    latent_shared,
+                    rope_shared,
+                    qk_layout,
+                    rope_dot_layout,
+                    NATIVE_ROPE,
+                    True,
+                    QK_TILE,
+                )
+            scores = _qk_scores(
+                q_dot,
+                qr_dot,
+                kr,
+                cache_shared,
+                value_shared,
+                HEAD_BLOCK,
+                KEY_BLOCK,
+                qk_layout,
+                rope_dot_layout,
+                NATIVE_ROPE,
+                QK_TILE,
+            )
+            scores = gl.convert_layout(scores, score_layout) * Scale
+            if not BUFFER_CACHE:
+                present = _score_presence(
+                    row_slots, split, KEY_BLOCK, score_layout, BUFFER_SLOTS
+                )
+            probability, maximum, denominator = _split_softmax(scores, present)
+            p_high_dot, p_low_dot = _probability_operands(
+                probability, pv_layout, PACKED_PV
+            )
+            scalar_record = _statistics_record(
+                row, split, head_group, SPLITS, HEAD_BLOCK, GROUP_STATISTICS
+            )
+            if EARLY_STATISTICS:
+                _publish_statistics(
+                    Stats,
+                    scalar_record,
+                    maximum,
+                    denominator,
+                    HEAD_BLOCK,
+                    score_layout,
+                    PACK_STATISTICS,
+                    SCORE_STATS_LAYOUT,
+                )
+            _publish_numerators(
+                Partial,
+                value_shared,
+                p_high_dot,
+                p_low_dot,
+                row,
+                split,
+                head_group,
+                SPLITS,
+                HEAD_BLOCK,
+                PV_BLOCK,
+                pv_layout,
+                PV_UNROLL,
+                SPLIT_INNER_SCRATCH,
+                PACKED_PV,
+                TRANSPOSED_PV,
+                LATE_PARTIAL_BASE,
+            )
+            if not EARLY_STATISTICS:
+                _publish_statistics(
+                    Stats,
+                    scalar_record,
+                    maximum,
+                    denominator,
+                    HEAD_BLOCK,
+                    score_layout,
+                    PACK_STATISTICS,
+                    SCORE_STATS_LAYOUT,
+                )
+        else:
+            _publish_empty_record(
+                Stats, row, split, head_group, SPLITS, HEAD_BLOCK, GROUP_STATISTICS
             )
     else:
-        head_layout: gl.constexpr = gl.SliceLayout(1, score_layout)
-        maximum = gl.full((HEAD_BLOCK,), -float("inf"), gl.float32, head_layout)
-        denominator = gl.full((HEAD_BLOCK,), 0.0, gl.float32, head_layout)
-        if GROUP_STATISTICS:
-            scalar_record = (
-                row * 64 + head_group * HEAD_BLOCK
-            ) * SPLITS + split * HEAD_BLOCK
-        else:
-            scalar_record = (row * SPLITS + split) * 64 + head_group * HEAD_BLOCK
-        _publish_statistics(
-            Stats,
-            scalar_record,
-            maximum,
-            denominator,
-            HEAD_BLOCK,
-            score_layout,
-            PACK_STATISTICS,
-            SCORE_STATS_LAYOUT,
+        _publish_empty_record(
+            Stats, row, split, head_group, SPLITS, HEAD_BLOCK, GROUP_STATISTICS
         )
 
 
@@ -771,6 +640,23 @@ def _merge_head_groups(
 
 
 @gluon.jit
+def _statistics_record(
+    row,
+    split,
+    head_group,
+    SPLITS: gl.constexpr,
+    HEAD_BLOCK: gl.constexpr,
+    GROUP_STATISTICS: gl.constexpr,
+):
+    """Index of the split's first head in Stats."""
+    if GROUP_STATISTICS:
+        record = (row * 64 + head_group * HEAD_BLOCK) * SPLITS + split * HEAD_BLOCK
+    else:
+        record = (row * SPLITS + split) * 64 + head_group * HEAD_BLOCK
+    return record
+
+
+@gluon.jit
 def _publish_empty_record(
     Stats,
     row,
@@ -780,12 +666,12 @@ def _publish_empty_record(
     HEAD_BLOCK: gl.constexpr,
     GROUP_STATISTICS: gl.constexpr,
 ):
+    """Row max -inf and sum 0 for a split with no valid key."""
     layout: gl.constexpr = gl.BlockedLayout([1, 4], [4, 16], [4, 1], [1, 0])
     head_layout: gl.constexpr = gl.SliceLayout(1, layout)
-    if GROUP_STATISTICS:
-        record = (row * 64 + head_group * HEAD_BLOCK) * SPLITS + split * HEAD_BLOCK
-    else:
-        record = (row * SPLITS + split) * 64 + head_group * HEAD_BLOCK
+    record = _statistics_record(
+        row, split, head_group, SPLITS, HEAD_BLOCK, GROUP_STATISTICS
+    )
     _publish_statistics(
         Stats,
         record,

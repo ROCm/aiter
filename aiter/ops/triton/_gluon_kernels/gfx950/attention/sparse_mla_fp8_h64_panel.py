@@ -2,7 +2,9 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """Gluon (gfx950) sparse MLA decode for 64 heads, fp8 q and an fp8_scalar cache,
-16 or 32 query rows. sparse_mla_fwd (attention/sparse_mla.py) has the contract."""
+12 to 32 query rows: _attention_partials, in the "panel" layout (16, 32 rows) or
+the "split" layout (12, 24 rows, sparse_mla_fp8_h64_split.py), and the panel
+merge. sparse_mla_fwd (attention/sparse_mla.py) has the contract."""
 
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
@@ -10,7 +12,9 @@ from triton.experimental.gluon import language as gl
 from aiter.ops.triton._gluon_kernels.gfx950.attention.sparse_mla_fp8_h64_split import (
     _key_reduce,
     _softmax_exp,
-    _wide_query_scores,
+    _split_layout,
+    _split_weights,
+    _store_output,
 )
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
@@ -332,14 +336,14 @@ def _write_partial(
     )
 
 
-_attention_split_repr = make_kernel_repr(
-    "_sparse_mla_fp8_h64_panel_partials",
-    ["SPLITS", "CACHE_BUFFER", "HEAD_TILE", "RECORD_WIDTH", "PV_MODE", "REFILL"],
+_attention_partials_repr = make_kernel_repr(
+    "_sparse_mla_fp8_h64_partials",
+    ["LAYOUT", "SPLITS", "CACHE_BUFFER", "HEAD_TILE", "PV_MODE", "REFILL"],
 )
 
 
-@gluon.jit(repr=_attention_split_repr)
-def _attention_split(
+@gluon.jit(repr=_attention_partials_repr)
+def _attention_partials(
     Query,
     Cache,
     Slots,
@@ -354,154 +358,161 @@ def _attention_split(
     TOPK: gl.constexpr,
     SPLITS: gl.constexpr,
     CACHE_BUFFER: gl.constexpr,
+    LAYOUT: gl.constexpr,  # "panel" or "split"
     HEAD_TILE: gl.constexpr,
-    RECORD_WIDTH: gl.constexpr,
-    PV_MODE: gl.constexpr,
-    COLOR_STEP: gl.constexpr,
+    PV_BF16: gl.constexpr = False,
+    BALANCED_GATHER: gl.constexpr = False,
+    # panel layout
+    RECORD_WIDTH: gl.constexpr = 512,
+    PV_MODE: gl.constexpr = "wide128",
+    COLOR_STEP: gl.constexpr = 0,
     PACK_STATS: gl.constexpr = False,
     PAD_PROB: gl.constexpr = False,
     PAD_QUERY_CACHE: gl.constexpr = False,
     COMPACT_REDUCE: gl.constexpr = False,
-    PV_BF16: gl.constexpr = False,
-    BALANCED_GATHER: gl.constexpr = False,
     REFILL: gl.constexpr = False,
+    # split layout (_split_layout)
+    LDS_VECTOR: gl.constexpr = 16,
+    RECORD_VALUE: gl.constexpr = 512,
+    EARLY_STATS: gl.constexpr = False,
+    FULL_PV_KEYS: gl.constexpr = True,
+    PACKED_STATS: gl.constexpr = False,
+    PAD_PROBABILITY: gl.constexpr = False,
+    EARLY_STATS_PLAIN: gl.constexpr = False,
 ):
+    """One (row, head tile, key split) program: the split's 256-key tiles into
+    an unnormalized partial and its row max and sum."""
     row, head_block, split = (gl.program_id(0), gl.program_id(1), gl.program_id(2))
     Slots = Slots + row * TOPK
     scale = scale * gl.load(QScale) * gl.load(KScale)
-    if PACK_STATS:
-        Stats = Partial.to(gl.pointer_type(gl.float32))
-    gl.static_assert(TOPK % (SPLITS * 256) == 0)
-    TILES: gl.constexpr = TOPK // (SPLITS * 256)
-    gl.static_assert(
-        PV_MODE == "serial"
-        or PV_MODE == "serial32"
-        or PV_MODE == "panels64"
-        or (PV_MODE == "wide128")
-    )
-    PANEL_CACHE: gl.constexpr = PV_MODE == "panels64"
-    gl.static_assert(not REFILL or PANEL_CACHE)
-    gl.static_assert(TILES == 1 or PANEL_CACHE)
-    gl.static_assert(not PACK_STATS or (TILES == 1 and RECORD_WIDTH >= VALUE + 4))
-    gl.static_assert(RECORD_WIDTH >= VALUE)
-    gl.static_assert(RECORD_WIDTH * HEAD_TILE % 2 == 0)
-    gl.static_assert(
-        not PACK_STATS or (RECORD_WIDTH - VALUE) * HEAD_TILE >= 4 * HEAD_TILE
-    )
-    gl.static_assert(not PAD_QUERY_CACHE or (TILES == 1 and HEAD_TILE == 32))
-    STAGING_PAD: gl.constexpr = 16 if PAD_QUERY_CACHE else 0
-    PV_DTYPE: gl.constexpr = gl.bfloat16 if PV_BF16 else gl.float16
-    if BALANCED_GATHER:
-        load_layout: gl.constexpr = gl.BlockedLayout([1, 16], [8, 8], [4, 2], [1, 0])
+    if LAYOUT == "split":
+        _split_layout(
+            Query, Cache, Slots, Partial, Stats, scale, row, head_block, split,
+            HEADS, WIDTH, VALUE, TOPK, SPLITS, CACHE_BUFFER, LDS_VECTOR, HEAD_TILE,
+            RECORD_VALUE, EARLY_STATS, FULL_PV_KEYS, PACKED_STATS, BALANCED_GATHER,
+            PAD_PROBABILITY, PV_BF16, EARLY_STATS_PLAIN,
+        )  # fmt: skip
     else:
-        load_layout: gl.constexpr = gl.BlockedLayout([1, 16], [4, 16], [8, 1], [1, 0])
-    rope_load_layout: gl.constexpr = gl.BlockedLayout([1, 4], [4, 16], [8, 1], [1, 0])
-    matrix: gl.constexpr = _matrix_layout(HEAD_TILE)
-    score_matrix: gl.constexpr = _matrix_layout(HEAD_TILE, 64)
-    score_lhs: gl.constexpr = gl.DotOperandLayout(0, score_matrix, 32)
-    score_rhs: gl.constexpr = gl.DotOperandLayout(1, score_matrix, 32)
-    channels = gl.arange(0, VALUE, gl.SliceLayout(0, load_layout))
-    direct_rope_layout: gl.constexpr = gl.BlockedLayout(
-        [32, 1], [2, 32], [HEAD_TILE // 32, 256 // HEAD_TILE], [1, 0]
-    )
-    rope_channels = gl.arange(0, 64, gl.SliceLayout(1, direct_rope_layout))
-    key_offsets = gl.arange(0, 256, gl.SliceLayout(1, load_layout))
-    if PANEL_CACHE:
-        gl.static_assert(TILES == 2 and HEAD_TILE == 32)
-        cache0 = _fp8_tile_storage(256, 256, Cache.dtype.element_ty)
-        cache1 = _fp8_tile_storage(256, 256, Cache.dtype.element_ty)
-    else:
-        cache_shared = _fp8_tile_storage(
-            256, VALUE, Cache.dtype.element_ty, STAGING_PAD
+        if PACK_STATS:
+            Stats = Partial.to(gl.pointer_type(gl.float32))
+        gl.static_assert(TOPK % (SPLITS * 256) == 0)
+        TILES: gl.constexpr = TOPK // (SPLITS * 256)
+        gl.static_assert(
+            PV_MODE == "serial"
+            or PV_MODE == "serial32"
+            or PV_MODE == "panels64"
+            or (PV_MODE == "wide128")
         )
-    if HEAD_TILE == 32:
+        PANEL_CACHE: gl.constexpr = PV_MODE == "panels64"
+        gl.static_assert(not REFILL or PANEL_CACHE)
+        gl.static_assert(TILES == 1 or PANEL_CACHE)
+        gl.static_assert(not PACK_STATS or (TILES == 1 and RECORD_WIDTH >= VALUE + 4))
+        gl.static_assert(RECORD_WIDTH >= VALUE)
+        gl.static_assert(RECORD_WIDTH * HEAD_TILE % 2 == 0)
+        gl.static_assert(
+            not PACK_STATS or (RECORD_WIDTH - VALUE) * HEAD_TILE >= 4 * HEAD_TILE
+        )
+        gl.static_assert(HEAD_TILE == 32, "_stage_query stages 32 heads")
+        gl.static_assert(not PAD_QUERY_CACHE or TILES == 1)
+        STAGING_PAD: gl.constexpr = 16 if PAD_QUERY_CACHE else 0
+        PV_DTYPE: gl.constexpr = gl.bfloat16 if PV_BF16 else gl.float16
+        if BALANCED_GATHER:
+            load_layout: gl.constexpr = gl.BlockedLayout(
+                [1, 16], [8, 8], [4, 2], [1, 0]
+            )
+        else:
+            load_layout: gl.constexpr = gl.BlockedLayout(
+                [1, 16], [4, 16], [8, 1], [1, 0]
+            )
+        rope_load_layout: gl.constexpr = gl.BlockedLayout(
+            [1, 4], [4, 16], [8, 1], [1, 0]
+        )
+        matrix: gl.constexpr = _matrix_layout(HEAD_TILE)
+        score_matrix: gl.constexpr = _matrix_layout(HEAD_TILE, 64)
+        score_lhs: gl.constexpr = gl.DotOperandLayout(0, score_matrix, 32)
+        score_rhs: gl.constexpr = gl.DotOperandLayout(1, score_matrix, 32)
+        channels = gl.arange(0, VALUE, gl.SliceLayout(0, load_layout))
+        direct_rope_layout: gl.constexpr = gl.BlockedLayout(
+            [32, 1], [2, 32], [HEAD_TILE // 32, 256 // HEAD_TILE], [1, 0]
+        )
+        rope_channels = gl.arange(0, 64, gl.SliceLayout(1, direct_rope_layout))
+        key_offsets = gl.arange(0, 256, gl.SliceLayout(1, load_layout))
+        if PANEL_CACHE:
+            gl.static_assert(TILES == 2 and HEAD_TILE == 32)
+            cache0 = _fp8_tile_storage(256, 256, Cache.dtype.element_ty)
+            cache1 = _fp8_tile_storage(256, 256, Cache.dtype.element_ty)
+        else:
+            cache_shared = _fp8_tile_storage(
+                256, VALUE, Cache.dtype.element_ty, STAGING_PAD
+            )
         reduction_shared = gl.allocate_shared_memory(
             gl.float32,
             [HEAD_TILE, 2 * (256 // HEAD_TILE)],
             gl.SwizzledSharedLayout(1, 1, 1, [0, 1]),
         )
-    else:
-        reduction_shared: gl.constexpr = None
-    maximum = gl.full(
-        (HEAD_TILE,), -float("inf"), gl.float32, gl.SliceLayout(1, matrix)
-    )
-    denominator = gl.full((HEAD_TILE,), 0, gl.float32, gl.SliceLayout(1, matrix))
-    if PV_MODE == "wide128":
-        numerator0 = gl.zeros((HEAD_TILE, VALUE), gl.float32, matrix)
-        numerator1: gl.constexpr = None
-    elif PV_MODE != "serial" and PV_MODE != "serial32":
-        numerator0 = gl.zeros((HEAD_TILE, 256), gl.float32, matrix)
-        numerator1 = gl.zeros((HEAD_TILE, 256), gl.float32, matrix)
-    for tile in gl.static_range(TILES):
-        indices = (split * TILES + tile) * 256 + key_offsets
-        slot = gl.load(Slots + indices)
-        valid = slot >= 0
-        if PANEL_CACHE:
-            panel_channels = gl.arange(0, 256, gl.SliceLayout(0, load_layout))
-            if not REFILL or tile == 0:
-                latent0 = _gather_cache(
+        maximum = gl.full(
+            (HEAD_TILE,), -float("inf"), gl.float32, gl.SliceLayout(1, matrix)
+        )
+        denominator = gl.full((HEAD_TILE,), 0, gl.float32, gl.SliceLayout(1, matrix))
+        if PV_MODE == "wide128":
+            numerator0 = gl.zeros((HEAD_TILE, VALUE), gl.float32, matrix)
+            numerator1: gl.constexpr = None
+        elif PV_MODE != "serial" and PV_MODE != "serial32":
+            numerator0 = gl.zeros((HEAD_TILE, 256), gl.float32, matrix)
+            numerator1 = gl.zeros((HEAD_TILE, 256), gl.float32, matrix)
+        for tile in gl.static_range(TILES):
+            indices = (split * TILES + tile) * 256 + key_offsets
+            slot = gl.load(Slots + indices)
+            valid = slot >= 0
+            if PANEL_CACHE:
+                panel_channels = gl.arange(0, 256, gl.SliceLayout(0, load_layout))
+                if not REFILL or tile == 0:
+                    latent0 = _gather_cache(
+                        Cache,
+                        slot[:, None],
+                        panel_channels[None, :],
+                        valid[:, None],
+                        WIDTH,
+                        CACHE_BUFFER,
+                        True,
+                    )
+                    cache0.store(latent0)
+                    latent1 = _gather_cache(
+                        Cache,
+                        slot[:, None],
+                        256 + panel_channels[None, :],
+                        valid[:, None],
+                        WIDTH,
+                        CACHE_BUFFER,
+                        True,
+                    )
+                    cache1.store(latent1)
+            else:
+                latent = _gather_cache(
                     Cache,
                     slot[:, None],
-                    panel_channels[None, :],
+                    channels[None, :],
                     valid[:, None],
                     WIDTH,
                     CACHE_BUFFER,
-                    True,
                 )
-                cache0.store(latent0)
-                latent1 = _gather_cache(
-                    Cache,
-                    slot[:, None],
-                    256 + panel_channels[None, :],
-                    valid[:, None],
-                    WIDTH,
-                    CACHE_BUFFER,
-                    True,
-                )
-                cache1.store(latent1)
-        else:
-            latent = _gather_cache(
+                cache_shared.store(latent)
+            rope_keys = (split * TILES + tile) * 256 + gl.arange(
+                0, 256, gl.SliceLayout(0, direct_rope_layout)
+            )
+            rope_slots = gl.load(Slots + rope_keys, rope_keys < TOPK, -1)
+            rope_valid = rope_slots >= 0
+            rope_mask = rope_valid[None, :] & (rope_channels[:, None] < WIDTH - VALUE)
+            rope = _gather_cache(
                 Cache,
-                slot[:, None],
-                channels[None, :],
-                valid[:, None],
+                rope_slots[None, :],
+                VALUE + rope_channels[:, None],
+                rope_mask,
                 WIDTH,
                 CACHE_BUFFER,
+                PANEL_CACHE,
+                not PANEL_CACHE,
             )
-            cache_shared.store(latent)
-        rope_keys = (split * TILES + tile) * 256 + gl.arange(
-            0, 256, gl.SliceLayout(0, direct_rope_layout)
-        )
-        rope_slots = gl.load(Slots + rope_keys, rope_keys < TOPK, -1)
-        rope_valid = rope_slots >= 0
-        rope_mask = rope_valid[None, :] & (rope_channels[:, None] < WIDTH - VALUE)
-        rope = _gather_cache(
-            Cache,
-            rope_slots[None, :],
-            VALUE + rope_channels[:, None],
-            rope_mask,
-            WIDTH,
-            CACHE_BUFFER,
-            PANEL_CACHE,
-            not PANEL_CACHE,
-        )
-        if HEAD_TILE == 64:
-            key_rope = gl.convert_layout(rope, score_rhs)
-            scores = _wide_query_scores(
-                Query,
-                cache_shared,
-                key_rope,
-                row,
-                HEADS,
-                WIDTH,
-                VALUE,
-                load_layout,
-                rope_load_layout,
-                score_matrix,
-                score_lhs,
-                score_rhs,
-            )
-        else:
             if tile == 0:
                 query_first, query_second, query_rope = _stage_query(
                     Query,
@@ -525,69 +536,129 @@ def _attention_split(
                 scores = _narrow_query_scores(
                     query_first, query_rope, cache_shared, key_rope
                 )
-        scores = gl.convert_layout(scores, matrix) * scale
-        score_keys = (split * TILES + tile) * 256 + gl.arange(
-            0, 256, gl.SliceLayout(0, matrix)
-        )
-        score_slots = gl.load(Slots + score_keys)
-        valid_scores = score_slots >= 0
-        scores = gl.where(valid_scores[None, :], scores, -float("inf"))
-        if HEAD_TILE == 64:
-            reduction_shared = gl.allocate_shared_memory(
-                gl.float32,
-                [HEAD_TILE, 2 * (256 // HEAD_TILE)],
-                gl.SwizzledSharedLayout(1, 1, 1, [0, 1]),
+            scores = gl.convert_layout(scores, matrix) * scale
+            score_keys = (split * TILES + tile) * 256 + gl.arange(
+                0, 256, gl.SliceLayout(0, matrix)
             )
-        tile_max = _key_reduce(
-            scores, reduction_shared, HEAD_TILE, True, COMPACT_REDUCE
-        )
-        if tile == 0:
-            next_max = tile_max
-        else:
-            next_max = gl.maximum(maximum, tile_max)
-        safe_max = gl.where(next_max == -float("inf"), 0, next_max)
-        probability = gl.where(
-            valid_scores[None, :], _softmax_exp(scores - safe_max[:, None]), 0
-        )
-        if HEAD_TILE == 32:
+            score_slots = gl.load(Slots + score_keys)
+            valid_scores = score_slots >= 0
+            scores = gl.where(valid_scores[None, :], scores, -float("inf"))
+            tile_max = _key_reduce(
+                scores, reduction_shared, HEAD_TILE, True, COMPACT_REDUCE
+            )
+            if tile == 0:
+                next_max = tile_max
+            else:
+                next_max = gl.maximum(maximum, tile_max)
+            safe_max = gl.where(next_max == -float("inf"), 0, next_max)
+            probability = gl.where(
+                valid_scores[None, :], _softmax_exp(scores - safe_max[:, None]), 0
+            )
             probability_shared = _stage_probability(
                 probability, HEAD_TILE, PAD_PROB, PV_DTYPE
             )
-        tile_sum = _key_reduce(
-            probability, reduction_shared, HEAD_TILE, False, COMPACT_REDUCE
-        )
-        if tile == 0:
-            denominator = tile_sum
-        else:
-            correction = _softmax_exp(maximum - safe_max)
-            denominator = denominator * correction + tile_sum
-            numerator0 = numerator0 * correction[:, None]
-            numerator1 = numerator1 * correction[:, None]
-        maximum = next_max
-        if PANEL_CACHE and tile == TILES - 1:
-            record = (row * (HEADS // HEAD_TILE) + head_block) * SPLITS + split
-            stats_base = Stats + record * 2 * HEAD_TILE
-            stats_offsets = gl.arange(0, HEAD_TILE, gl.SliceLayout(1, matrix))
-            gl.amd.cdna4.buffer_store(maximum, stats_base, stats_offsets)
-            gl.amd.cdna4.buffer_store(
-                denominator, stats_base, stats_offsets + HEAD_TILE
+            tile_sum = _key_reduce(
+                probability, reduction_shared, HEAD_TILE, False, COMPACT_REDUCE
             )
-        if HEAD_TILE != 32:
-            probability_shared = _stage_probability(
-                probability, HEAD_TILE, PAD_PROB, PV_DTYPE
-            )
-        if PV_MODE == "serial" or PV_MODE == "serial32":
-            for half in gl.static_range(2):
-                numerator, _ = _value_products(
+            if tile == 0:
+                denominator = tile_sum
+            else:
+                correction = _softmax_exp(maximum - safe_max)
+                denominator = denominator * correction + tile_sum
+                numerator0 = numerator0 * correction[:, None]
+                numerator1 = numerator1 * correction[:, None]
+            maximum = next_max
+            if PANEL_CACHE and tile == TILES - 1:
+                record = (row * (HEADS // HEAD_TILE) + head_block) * SPLITS + split
+                stats_base = Stats + record * 2 * HEAD_TILE
+                stats_offsets = gl.arange(0, HEAD_TILE, gl.SliceLayout(1, matrix))
+                gl.amd.cdna4.buffer_store(maximum, stats_base, stats_offsets)
+                gl.amd.cdna4.buffer_store(
+                    denominator, stats_base, stats_offsets + HEAD_TILE
+                )
+            if PV_MODE == "serial" or PV_MODE == "serial32":
+                for half in gl.static_range(2):
+                    numerator, _ = _value_products(
+                        probability_shared,
+                        cache_shared,
+                        None,
+                        None,
+                        HEAD_TILE,
+                        PV_MODE,
+                        half,
+                        PV_DTYPE,
+                    )
+                    _write_partial(
+                        Partial,
+                        numerator,
+                        row,
+                        head_block,
+                        split,
+                        HEADS,
+                        SPLITS,
+                        half * 256,
+                        HEAD_TILE,
+                        RECORD_WIDTH,
+                        COLOR_STEP,
+                        PV_MODE == "serial32",
+                    )
+            elif PANEL_CACHE:
+                if REFILL and tile == 0:
+                    numerator0, numerator1 = _panel_products_refill(
+                        probability_shared,
+                        cache0,
+                        cache1,
+                        numerator0,
+                        numerator1,
+                        Cache,
+                        Slots,
+                        split,
+                        TOPK,
+                        WIDTH,
+                        CACHE_BUFFER,
+                        PV_DTYPE,
+                    )
+                else:
+                    numerator0, numerator1 = _panel_products(
+                        probability_shared,
+                        cache0,
+                        cache1,
+                        numerator0,
+                        numerator1,
+                        PV_DTYPE,
+                    )
+            else:
+                numerator0, numerator1 = _value_products(
                     probability_shared,
                     cache_shared,
-                    None,
-                    None,
+                    numerator0,
+                    numerator1,
                     HEAD_TILE,
                     PV_MODE,
-                    half,
+                    0,
                     PV_DTYPE,
                 )
+        heads = head_block * HEAD_TILE + gl.arange(
+            0, HEAD_TILE, gl.SliceLayout(1, matrix)
+        )
+        record = (row * (HEADS // HEAD_TILE) + head_block) * SPLITS + split
+        if PV_MODE == "wide128":
+            _write_partial(
+                Partial,
+                numerator0,
+                row,
+                head_block,
+                split,
+                HEADS,
+                SPLITS,
+                0,
+                HEAD_TILE,
+                RECORD_WIDTH,
+                COLOR_STEP,
+            )
+        elif PV_MODE != "serial" and PV_MODE != "serial32":
+            for half in gl.static_range(2):
+                numerator = numerator0 if half == 0 else numerator1
                 _write_partial(
                     Partial,
                     numerator,
@@ -600,86 +671,24 @@ def _attention_split(
                     HEAD_TILE,
                     RECORD_WIDTH,
                     COLOR_STEP,
-                    PV_MODE == "serial32",
                 )
-        elif PANEL_CACHE:
-            if REFILL and tile == 0:
-                numerator0, numerator1 = _panel_products_refill(
-                    probability_shared,
-                    cache0,
-                    cache1,
-                    numerator0,
-                    numerator1,
-                    Cache,
-                    Slots,
-                    split,
-                    TOPK,
-                    WIDTH,
-                    CACHE_BUFFER,
-                    PV_DTYPE,
-                )
-            else:
-                numerator0, numerator1 = _panel_products(
-                    probability_shared, cache0, cache1, numerator0, numerator1, PV_DTYPE
-                )
+        stats_mask = heads < HEADS
+        if TILES == 1:
+            stats_mask = gl.full((HEAD_TILE,), True, gl.int1, gl.SliceLayout(1, matrix))
+        if PACK_STATS:
+            stats_base = (
+                Stats
+                + record * (RECORD_WIDTH * HEAD_TILE // 2)
+                + VALUE * HEAD_TILE // 2
+            )
         else:
-            numerator0, numerator1 = _value_products(
-                probability_shared,
-                cache_shared,
-                numerator0,
-                numerator1,
-                HEAD_TILE,
-                PV_MODE,
-                0,
-                PV_DTYPE,
+            stats_base = Stats + record * 2 * HEAD_TILE
+        stats_offsets = heads % HEAD_TILE
+        if not PANEL_CACHE:
+            gl.amd.cdna4.buffer_store(maximum, stats_base, stats_offsets, stats_mask)
+            gl.amd.cdna4.buffer_store(
+                denominator, stats_base, stats_offsets + HEAD_TILE, stats_mask
             )
-    heads = head_block * HEAD_TILE + gl.arange(0, HEAD_TILE, gl.SliceLayout(1, matrix))
-    record = (row * (HEADS // HEAD_TILE) + head_block) * SPLITS + split
-    if PV_MODE == "wide128":
-        _write_partial(
-            Partial,
-            numerator0,
-            row,
-            head_block,
-            split,
-            HEADS,
-            SPLITS,
-            0,
-            HEAD_TILE,
-            RECORD_WIDTH,
-            COLOR_STEP,
-        )
-    elif PV_MODE != "serial" and PV_MODE != "serial32":
-        for half in gl.static_range(2):
-            numerator = numerator0 if half == 0 else numerator1
-            _write_partial(
-                Partial,
-                numerator,
-                row,
-                head_block,
-                split,
-                HEADS,
-                SPLITS,
-                half * 256,
-                HEAD_TILE,
-                RECORD_WIDTH,
-                COLOR_STEP,
-            )
-    stats_mask = heads < HEADS
-    if TILES == 1:
-        stats_mask = gl.full((HEAD_TILE,), True, gl.int1, gl.SliceLayout(1, matrix))
-    if PACK_STATS:
-        stats_base = (
-            Stats + record * (RECORD_WIDTH * HEAD_TILE // 2) + VALUE * HEAD_TILE // 2
-        )
-    else:
-        stats_base = Stats + record * 2 * HEAD_TILE
-    stats_offsets = heads % HEAD_TILE
-    if not PANEL_CACHE:
-        gl.amd.cdna4.buffer_store(maximum, stats_base, stats_offsets, stats_mask)
-        gl.amd.cdna4.buffer_store(
-            denominator, stats_base, stats_offsets + HEAD_TILE, stats_mask
-        )
 
 
 _attention_merge_repr = make_kernel_repr(
@@ -750,12 +759,7 @@ def _attention_merge(
     stat_index = splits[:, None] * STAT_STRIDE + heads[None, :] % RECORD_HEADS
     if MERGE_HEADS == 64:
         stat_index = stat_index + heads[None, :] // RECORD_HEADS * SPLITS * STAT_STRIDE
-    maximums = gl.load(stats_base + stat_index)
-    denominators = gl.load(stats_base + stat_index + RECORD_HEADS)
-    maximum = gl.max(maximums, 0)
-    safe_max = gl.where(maximum == -float("inf"), 0, maximum)
-    correction = _softmax_exp(maximums - safe_max[None, :])
-    denominator = gl.sum(denominators * correction, 0)
+    correction, denominator = _split_weights(stats_base + stat_index, RECORD_HEADS)
     record_offsets = splits[:, None, None] * RECORD_WIDTH * RECORD_HEADS
     if MERGE_HEADS == 64:
         record_offsets = (
@@ -786,21 +790,7 @@ def _attention_merge(
         inverse_denominator, gl.SliceLayout(1, gl.SliceLayout(0, layout))
     )
     result = numerator * norm[:, None]
-    output_layout: gl.constexpr = gl.SliceLayout(0, layout)
-    out_heads = head_start + gl.arange(0, MERGE_HEADS, gl.SliceLayout(1, output_layout))
-    out_channels = channel_block * BC + gl.arange(
-        0, BC, gl.SliceLayout(0, output_layout)
-    )
-    output_offsets = out_heads[:, None] * out_stride1 + out_channels[None, :]
-    if BUFFER_OUTPUT:
-        gl.amd.cdna4.buffer_store(
-            result.to(Output.dtype.element_ty),
-            Output + row * out_stride0,
-            output_offsets,
-            cache=".wt",
-        )
-    else:
-        gl.store(
-            Output + row * out_stride0 + output_offsets,
-            result.to(Output.dtype.element_ty),
-        )
+    _store_output(
+        result, Output, row, out_stride0, out_stride1, head_start, channel_block,
+        BUFFER_OUTPUT,
+    )  # fmt: skip
