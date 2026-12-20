@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from aiter.ops.shuffle import shuffle_weight
+from aiter.ops.triton.quant.sage_attention_quant_wrappers import create_hadamard_matrix
 
 device = "cuda"
 
@@ -121,16 +122,6 @@ def _bf16(t):
     return t.to(torch.bfloat16).float()
 
 
-def _hadamard(n):
-    i = torch.arange(n, device=device)
-    bits = i[:, None] & i[None, :]
-    parity = torch.zeros_like(bits)
-    while bool((bits > 0).any()):
-        parity ^= bits & 1
-        bits >>= 1
-    return 1.0 - 2.0 * parity.float()
-
-
 def _rope_interleaved(x, cos, sin):
     x = x.clone()
     even, odd = x[..., 0:64:2].clone(), x[..., 1:64:2].clone()
@@ -161,7 +152,7 @@ def _fp8_projection(x, w_plain, w_scale):
 def ref_prepare(inp):
     pos = inp["positions"]
     cos, sin = inp["cos_cache"].float()[pos], inp["sin_cache"].float()[pos]
-    hm = _hadamard(D) * D**-0.5
+    hm = create_hadamard_matrix(D, device=device, dtype=torch.float32) * D**-0.5
     k = _bf16(_fp8_projection(inp["x"], inp["wk_plain"], inp["wk_scale"]))
     mu = k.mean(-1, keepdim=True)
     var = ((k - mu) ** 2).mean(-1, keepdim=True)
