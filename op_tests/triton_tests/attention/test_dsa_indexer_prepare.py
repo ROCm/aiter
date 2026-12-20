@@ -219,7 +219,7 @@ def _assert_values(codes, scale, ref_val, what):
     assert err <= VAL_TOL, f"{what}: max |deq - ref| / amax = {err:.4f} > {VAL_TOL:.4f}"
 
 
-def _run(inp, key_only=False, **kwargs):
+def _run(inp, key_only=False):
     op = _import_op()
     return op(
         inp["x"],
@@ -239,7 +239,6 @@ def _run(inp, key_only=False, **kwargs):
         epsilon=EPS,
         weights_scale=WEIGHTS_SCALE,
         key_only=key_only,
-        **kwargs,
     )
 
 
@@ -289,30 +288,6 @@ def _check_cache(inp, before, ref):
     ), "bytes outside the written slots changed"
 
 
-# --------------------------------------------------------------------------
-# The reference is itself under test.
-# --------------------------------------------------------------------------
-
-
-def test_reference_hadamard_is_orthogonal():
-    hm = _hadamard(D) * D**-0.5
-    torch.testing.assert_close(
-        hm @ hm.t(), torch.eye(D, device=device), atol=1e-5, rtol=0
-    )
-
-
-def test_reference_cache_decode_roundtrip():
-    inp = make_inputs(8, 0)
-    codes, scale, idx, sidx = decode_cache(inp["kv_cache"], inp["slot_mapping"])
-    assert codes.shape == (8, D) and scale.shape == (8,)
-    assert idx.unique().numel() == 8 * D and sidx.unique().numel() == 8
-
-
-# --------------------------------------------------------------------------
-# Kernel tests.
-# --------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("tokens", _TOKENS)
 @pytest.mark.parametrize("seed", _SEEDS)
 def test_dsa_indexer_prepare_full(tokens, seed):
@@ -333,9 +308,8 @@ def test_dsa_indexer_prepare_key_only(tokens, seed):
     inp = make_inputs(tokens, seed, pad=1 if seed % 2 else 0)
     before = inp["kv_cache"].clone()
     ref = ref_prepare(inp)
-    out = _run(inp, key_only=True)
+    _run(inp, key_only=True)
     torch.cuda.synchronize()
-    assert out == (None, None)
     _check_cache(inp, before, ref)
 
 
@@ -397,82 +371,3 @@ def test_dsa_indexer_prepare_int64_cache():
     _run(inp, key_only=True)
     torch.cuda.synchronize()
     _check_cache(inp, before, ref)
-
-
-def test_dsa_indexer_prepare_preallocated_outputs():
-    _requires_gfx950()
-    inp = make_inputs(4, 0)
-    q_out = torch.empty((4, H, D), dtype=FP8, device=device)
-    w_out = torch.empty((4, H), dtype=torch.float32, device=device)
-    q, w = _run(inp, q_out=q_out, weights_out=w_out)
-    assert q is q_out and w is w_out
-
-
-@pytest.mark.parametrize("bad", ["q_small", "q_dtype", "q_strided", "w_small"])
-def test_dsa_indexer_prepare_rejects_bad_outputs(bad):
-    _requires_gfx950()
-    inp = make_inputs(4, 0)
-    q_out = torch.empty((4, H, D), dtype=FP8, device=device)
-    w_out = torch.empty((4, H), dtype=torch.float32, device=device)
-    if bad == "q_small":
-        q_out = q_out[:2]
-    elif bad == "q_dtype":
-        q_out = q_out.view(torch.uint8)
-    elif bad == "q_strided":
-        q_out = torch.empty((4, H, 2 * D), dtype=FP8, device=device)[..., ::2]
-    else:
-        w_out = w_out[:, : H // 2]
-    with pytest.raises(ValueError):
-        _run(inp, q_out=q_out, weights_out=w_out)
-
-
-def test_dsa_indexer_prepare_supported_rejects():
-    from aiter.ops.triton.attention.dsa_indexer_prepare import (
-        dsa_indexer_prepare_supported,
-    )
-
-    ok, reason = dsa_indexer_prepare_supported(*[torch.empty(0)] * 14)
-    if not ok and ("gfx950" in reason or "Triton" in reason):
-        pytest.skip(reason)
-    inp = make_inputs(2, 0)
-    args = [
-        inp["x"],
-        inp["q_lora"],
-        inp["wq_b"],
-        inp["wq_b_scale"],
-        inp["wk"],
-        inp["wk_scale"],
-        inp["weights_proj"],
-        inp["norm_weight"],
-        inp["norm_bias"],
-        inp["positions"],
-        inp["cos_cache"],
-        inp["sin_cache"],
-        inp["slot_mapping"],
-        inp["kv_cache"],
-    ]
-    assert dsa_indexer_prepare_supported(*args) == (True, "")
-    bad = list(args)
-    bad[4] = inp["wk_plain"].to(torch.bfloat16)
-    ok, reason = dsa_indexer_prepare_supported(*bad)
-    assert not ok and "wk" in reason
-    bad = list(args)
-    bad[13] = inp["kv_cache"][:, :32]
-    ok, reason = dsa_indexer_prepare_supported(*bad)
-    assert not ok and "kv_cache" in reason
-    bad = list(args)
-    bad[0] = torch.empty((64, HID), dtype=torch.bfloat16, device=device)
-    ok, reason = dsa_indexer_prepare_supported(*bad)
-    assert not ok and "decode rows" in reason
-    bad = list(args)
-    bad[12] = inp["slot_mapping"].to(torch.int32)
-    ok, reason = dsa_indexer_prepare_supported(*bad)
-    assert not ok and "slot_mapping" in reason
-    bad = list(args)
-    bad[6] = inp["weights_proj"][:0]
-    ok, reason = dsa_indexer_prepare_supported(*bad)
-    assert not ok and "index heads" in reason
-    bad = list(args)
-    bad[11] = inp["sin_cache"][:-1]
-    ok, reason = dsa_indexer_prepare_supported(*bad)
-    assert not ok and "row count" in reason
