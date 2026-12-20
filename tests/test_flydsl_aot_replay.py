@@ -101,6 +101,24 @@ def test_a_probe_error_is_a_refusal_only_where_the_module_declares_it():
         assert kernels is None
 
 
+def test_an_export_failure_host_code_caught_still_fails_the_job():
+    """aot_cache records it before it raises: a try/except of the op's own
+    (a fallback path) must not hide it from the warm-up's replay."""
+    from aiter.aot.flydsl import aot_cache
+
+    def swallow(job):
+        aot_cache.export_failures.append("a_cache ('k',): export failed")
+        try:
+            raise RuntimeError("export failed")
+        except RuntimeError:
+            pass  # the op's fallback
+
+    result, kernels = replay.replay_job(_module(swallow), _JOB)
+    assert result["compile_time"] is None and kernels is None
+    result, kernels = replay.replay_job(_module(lambda job: None), _JOB)
+    assert result["compile_time"] is not None  # cleared for the next job
+
+
 def test_the_dry_run_answers_a_launch_s_raw_stream_query(monkeypatch):
     from aiter.ops.flydsl.kernels import tensor_shim
 
@@ -301,6 +319,154 @@ def test_a4w4_csv_rows_reach_flydsl_through_public_replay(monkeypatch):
                 assert kernels, job
     finally:
         get_GEMM_config.cache_clear()
+
+
+def _blocked_jobs():
+    from aiter.aot.flydsl import chunk_gdn_blocked
+    from aiter.aot.flydsl.common import collect_aot_jobs
+
+    # The XCD/CU variants come from XCD_VARIANTS through replay's fork.
+    return replay._with_xcd_variants(
+        chunk_gdn_blocked,
+        collect_aot_jobs(chunk_gdn_blocked.DEFAULT_CSVS, chunk_gdn_blocked.parse_csv),
+    )
+
+
+def _blocked_job(**overrides):
+
+    job = next(
+        j
+        for j in _blocked_jobs()
+        if j["use_h0"] and not j["state_bf16"] and j["num_xcds"] == 8
+    )
+    return {**job, **overrides}
+
+
+def _replayed_kernels(module, job, monkeypatch):
+    # A kernel's closure constants (NUM_XCDS) enter its identity through the
+    # cache manager key, which FlyDSL derives only with its cache enabled.
+    monkeypatch.setenv("FLYDSL_RUNTIME_ENABLE_CACHE", "1")
+    with (
+        dry_run("gfx950", job["cu_num"], python_ops=True, num_xcds=job.get("num_xcds")),
+        replay.identified_kernels() as kernels,
+    ):
+        module.replay(job)
+    return kernels
+
+
+def test_xcd_counts_are_distinct_kernels_and_jobs(monkeypatch):
+    from aiter.aot.flydsl import chunk_gdn_blocked
+
+    four = _replayed_kernels(chunk_gdn_blocked, _blocked_job(num_xcds=4), monkeypatch)
+    eight = _replayed_kernels(chunk_gdn_blocked, _blocked_job(num_xcds=8), monkeypatch)
+    assert len(four) == len(eight) == 3
+    assert not four & eight
+    jobs = _blocked_jobs()
+    assert {(j["num_xcds"], j["cu_num"]) for j in jobs} == {(4, 128), (8, 256)}
+    assert len({tuple(sorted(j.items())) for j in jobs}) == len(jobs)
+    assert chunk_gdn_blocked.describe(jobs[0]) != chunk_gdn_blocked.describe(
+        {**jobs[0], "num_xcds": 12 - jobs[0]["num_xcds"]}
+    )
+
+
+def _gdn_h_row_jobs():
+    from aiter.aot.flydsl import chunk_gdn_h
+    from aiter.aot.flydsl.common import collect_aot_jobs
+
+    return chunk_gdn_h, collect_aot_jobs(
+        chunk_gdn_h.DEFAULT_CSVS, chunk_gdn_h.parse_csv
+    )
+
+
+def test_gdn_h_rows_fork_to_the_part_they_were_tuned_on():
+    module, rows = _gdn_h_row_jobs()
+    forked = replay._with_xcd_variants(module, rows)
+    assert rows and len(forked) == len(rows)
+    assert {(j["num_xcds"], j["cu_num"]) for j in forked} == {(4, 80)}
+
+
+def test_gdn_h_row_parts_are_in_the_device_table():
+    _, rows = _gdn_h_row_jobs()
+    for gfx, cu_num in {(j["gfx"], j["cu_num"]) for j in rows}:
+        assert cu_num in {cus for _, cus in replay.DEVICE_PARTS[gfx]}, (gfx, cu_num)
+
+
+def test_device_parts_match_build_target_cu_counts():
+    from aiter.jit.utils.build_targets import GFX_CU_NUMS_MAP
+
+    for gfx, parts in replay.DEVICE_PARTS.items():
+        assert tuple(cus for _, cus in parts) == GFX_CU_NUMS_MAP[gfx]
+
+
+def test_unknown_cu_num_raises():
+    module, rows = _gdn_h_row_jobs()
+    with pytest.raises(ValueError, match="cu_num=77"):
+        replay._with_xcd_variants(module, [{**rows[0], "cu_num": 77}])
+
+
+def test_entry_identifier_forwards_num_xcds_without_hip_query(monkeypatch):
+    import contextlib
+    import types
+
+    from aiter.aot.flydsl import dry_run as dry_run_mod
+    from aiter.jit.utils import chip_info
+
+    def no_query(*_a, **_k):
+        raise AssertionError("live HIP XCD query during entry identification")
+
+    seen = {}
+
+    @contextlib.contextmanager
+    def fake_dry_run(*args, **kwargs):
+        seen["args"], seen["kwargs"] = args, kwargs
+        yield
+
+    monkeypatch.setattr(chip_info, "_query_num_xccs", no_query)
+    monkeypatch.setattr(chip_info, "get_current_hip_device", no_query)
+    monkeypatch.setattr(dry_run_mod, "dry_run", fake_dry_run)
+    module = types.SimpleNamespace(replay=lambda job: None)
+    job = {"gfx": "gfx950", "cu_num": 128, "num_xcds": 4}
+    with replay._entry_identifier(module, job) as identify:
+        assert identify(1) == frozenset()
+    assert seen["kwargs"]["num_xcds"] == 4
+    assert seen["args"][1] == 128
+
+
+def test_replay_does_not_query_hip_for_the_xcd_count(monkeypatch):
+    from aiter.aot.flydsl import chunk_gdn_blocked
+    from aiter.jit.utils import chip_info
+
+    def no_query(*_a, **_k):
+        raise AssertionError("live HIP XCD query during replay")
+
+    monkeypatch.setattr(chip_info, "_query_num_xccs", no_query)
+    monkeypatch.setattr(chip_info, "get_current_hip_device", no_query)
+    assert len(_replayed_kernels(chunk_gdn_blocked, _blocked_job(), monkeypatch)) == 3
+
+
+@pytest.mark.parametrize("is_varlen", [False, True])
+def test_blocked_gate_reads_no_device_lengths(monkeypatch, is_varlen):
+    """Dense input is one sequence of T tokens and varlen carries host lengths;
+    neither may copy cu_seqlens back from the device."""
+    from aiter.aot.flydsl import chunk_gdn_blocked
+
+    def read_back(*_a, **_k):
+        raise AssertionError("device-to-host read")
+
+    monkeypatch.setattr(torch.Tensor, "tolist", read_back)
+    monkeypatch.setattr(torch.Tensor, "item", read_back)
+    kernels = _replayed_kernels(
+        chunk_gdn_blocked, _blocked_job(is_varlen=is_varlen), monkeypatch
+    )
+    assert len(kernels) == 3
+
+
+def test_a_one_chunk_rule_job_stays_on_the_serial_path(monkeypatch):
+    from aiter.aot.flydsl import chunk_gdn_h
+
+    job = {**_blocked_job(), "kernel_name": "chunk_gdn_fwd_h_flydsl_opt", "m": 8192}
+    del job["total_chunks"], job["max_seq_chunks"]
+    assert len(_replayed_kernels(chunk_gdn_h, job, monkeypatch)) == 1
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -687,14 +853,34 @@ def test_fork_pool_workers_inherit_a_frozen_heap_and_the_parent_gets_it_back():
 
     from aiter.aot.flydsl import common
 
-    assert gc.get_freeze_count() == 0
+    # What a full collection leaves frozen with nothing frozen by a caller: not
+    # 0 on CPython 3.12, which moves the immortal objects it tracks there.
+    own = int(
+        subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-c",
+                "import gc; gc.collect(); print(gc.get_freeze_count())",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    gc.collect()
+    if gc.get_freeze_count() > own:
+        pytest.skip("this process froze objects of its own")
     with mock.patch.object(common, "get_max_workers", return_value=2):
         results = common.run_jobs_parallel(
             _collects_and_reports, [{"kernel_name": "k"}] * 3
         )
     assert [r["compile_time"] for r in results] == [0.0] * 3
-    assert all(r["frozen"] > 0 for r in results)
-    assert gc.get_freeze_count() == 0
+    assert all(r["frozen"] > own for r in results)
+    gc.collect()
+    assert gc.get_freeze_count() == own
+    assert common._frozen_by_the_interpreter() == own
 
 
 def test_fork_pool_leaves_a_caller_s_frozen_heap_frozen():
@@ -720,8 +906,9 @@ def test_only_a_fork_pool_freezes_or_takes_the_fork_budget():
 
     from aiter.aot.flydsl import common
 
+    frozen = gc.get_freeze_count()
     with common._lean_fork_parent("forkserver"):
-        assert gc.get_freeze_count() == 0
+        assert gc.get_freeze_count() == frozen
     with (
         mock.patch.object(common, "get_fork_worker_count_for", return_value=9),
         mock.patch.object(common, "get_worker_count_for", return_value=4),
@@ -1006,7 +1193,10 @@ def _run_aot_with(
     if gemm:
         # A build that was asked to prebuild the tuned GEMM tables too
         # (AITER_FLYDSL_AOT_PREBUILD_GEMM=1); by default it runs no module.
-        monkeypatch.setattr(common, "AOT_MODULES", common.SHAPE_WARM_UP_MODULES)
+        monkeypatch.setattr(common, "AOT_MODULES", common.GEMM_MODULES)
+    # The MoE and MegaMoE stages are opt-in.
+    monkeypatch.setenv(common.PREBUILD_MOE_ENV, "1")
+    monkeypatch.setenv(common.PREBUILD_MEGA_MOE_ENV, "1")
     seen = []
     lock = threading.Lock()
     built = threading.Event()
@@ -1096,10 +1286,10 @@ def test_a_build_prebuilds_no_gemm_table_unless_asked(monkeypatch, tmp_path):
 
     from aiter.aot.flydsl import common
 
-    assert common.SHAPE_WARM_UP_MODULES == ("aiter.aot.flydsl.gemm",)
+    assert common.GEMM_MODULES == ("aiter.aot.flydsl.gemm",)
     read = "from aiter.aot.flydsl import common; print(common.AOT_MODULES)"
     env = {**os.environ, "AITER_AOT_IMPORT": "1"}
-    for value, modules in ((None, ()), ("0", ()), ("1", common.SHAPE_WARM_UP_MODULES)):
+    for value, modules in ((None, ()), ("0", ()), ("1", common.GEMM_MODULES)):
         env.pop(common.PREBUILD_GEMM_ENV, None)
         if value is not None:
             env[common.PREBUILD_GEMM_ENV] = value
@@ -1187,6 +1377,38 @@ def test_run_aot_reports_a_module_whose_jobs_could_not_be_collected(
     assert isinstance(error, AssertionError)
     assert "ValueError: bad table" in str(error)
     assert isinstance(error.__cause__, ValueError)
+
+
+def test_chunk_gated_delta_h_disk_key_ignores_aiter_num_xcds(monkeypatch):
+    # Replay sets AITER_NUM_XCDS and inference leaves it unset; the XCD count is
+    # already keyed by the factory's num_xcds argument.
+    from aiter.aot.flydsl import aot_cache
+    from aiter.ops.flydsl import linear_attention_prefill_kernels  # noqa: F401
+
+    cache = aot_cache._CACHES["chunk_gated_delta_h"]
+    key = (128, 128, 64, 64, 8, 4, True, False, True, True, False, True, True)
+    key += (False, False, False, False, False, True, True, 1, False, 8)
+    monkeypatch.setenv("AITER_NUM_XCDS", "8")
+    with_env = cache._disk_key(key, ())
+    monkeypatch.delenv("AITER_NUM_XCDS")
+    assert cache._disk_key(key, ()) == with_env
+
+
+def test_blocked_replay_exports_the_carry_kernel(monkeypatch, tmp_path):
+    from aiter.aot.flydsl import aot_cache, chunk_gdn_blocked
+
+    seen = []
+    real = aot_cache.FlyDSLAotCache._prebuild
+
+    def spy(self, key, make_exe, args):
+        seen.append(self.name)
+        return real(self, key, make_exe, args)
+
+    monkeypatch.setenv("AITER_FLYDSL_AOT_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(aot_cache.FlyDSLAotCache, "_prebuild", spy)
+    _replayed_kernels(chunk_gdn_blocked, _blocked_job(), monkeypatch)
+    assert seen.count("chunk_gdn_carry") == 1
+    assert seen.count("chunk_gated_delta_h") == 2  # build_map and emit
 
 
 def test_a6w6_csv_rows_reach_the_4wave_kernel_through_public_replay(
@@ -1383,9 +1605,9 @@ def _replay_argv(command: list) -> list:
 
 
 def test_a_warm_up_s_replay_runs_on_this_process_s_path(tmp_path):
-    """Not on the working directory's, where another aiter may be, and with
-    the arguments ``python -m`` would give the module. It does not start for
-    a parent that has ended."""
+    """Not on the working directory's, where another aiter may be; its
+    ``main()`` gets the arguments ``python -m`` would give the module. It
+    does not start for a parent that has ended."""
     from aiter.aot.flydsl import aot_warm_up
 
     (tmp_path / "here" / "a_replay").mkdir(parents=True)
@@ -1393,9 +1615,7 @@ def test_a_warm_up_s_replay_runs_on_this_process_s_path(tmp_path):
     (tmp_path / "there" / "a_replay").mkdir(parents=True)
     (tmp_path / "there" / "a_replay" / "__init__.py").write_text("")
     (tmp_path / "there" / "a_replay" / "run.py").write_text(
-        "import sys\n"
-        "if __name__ == '__main__':\n"
-        "    print(sys.path[0], *sys.argv[1:])\n"
+        "import sys\n" "def main():\n" "    print(sys.path[0], *sys.argv[1:])\n"
     )
     paths = os.pathsep.join([str(tmp_path / "there"), *sys.path])
 
@@ -1720,7 +1940,7 @@ def test_a_rank_does_not_wait_without_end_for_the_lock(warm_up_env, monkeypatch)
             assert not locked
     # A warm-up that cannot get it is settled, with nothing run.
     monkeypatch.setattr(
-        aot_warm_up, "_replay_lock", lambda path: contextlib.nullcontext(False)
+        aot_warm_up, "_replay_lock", lambda path, *_: contextlib.nullcontext(False)
     )
     assert aot_warm_up.warm_up_module("pa_decode_plan") == aot_warm_up.SKIPPED
     assert not warm_up_env.commands and "another process held" in logged[-1]
@@ -1729,13 +1949,14 @@ def test_a_rank_does_not_wait_without_end_for_the_lock(warm_up_env, monkeypatch)
 def test_a_fork_during_a_warm_up_does_not_keep_its_lock(monkeypatch):
     from aiter.aot.flydsl import aot_warm_up
 
-    held = aot_warm_up._lock
-    monkeypatch.setattr(aot_warm_up, "_lock", held)  # restored after the test
-    with held:
+    monkeypatch.setattr(aot_warm_up, "_locks", {})  # restored after the test
+    monkeypatch.setattr(aot_warm_up, "_locks_guard", aot_warm_up._locks_guard)
+    held = aot_warm_up.key_lock("a warm-up")
+    with held, aot_warm_up._locks_guard:
         aot_warm_up._unlock_in_child()
-        assert aot_warm_up._lock is not held
-        assert aot_warm_up._lock.acquire(blocking=False)
-        aot_warm_up._lock.release()
+        again = aot_warm_up.key_lock("a warm-up")
+        assert again is not held and again.acquire(blocking=False)
+        again.release()
 
 
 def test_a_device_the_replay_has_no_job_for_is_not_warmed_up(
@@ -1801,9 +2022,9 @@ def test_every_replay_module_is_built_by_a_build_or_a_warm_up():
     replays = {
         path.stem for path in here.glob("*.py") if "_replay.main(" in path.read_text()
     }
-    # A module is warmed up at its op's first launch, or shape by shape at a
-    # tuned lookup; a build runs the latter only when asked to.
-    shapes = {name.rsplit(".", 1)[-1] for name in common.SHAPE_WARM_UP_MODULES}
+    # A module is warmed up at its op's first launch, or call by call (the
+    # GEMM tables); a build runs the latter only when asked to.
+    shapes = {name.rsplit(".", 1)[-1] for name in common.GEMM_MODULES}
     built = {name.rsplit(".", 1)[-1] for name in common.AOT_MODULES}
     assert built <= shapes
     assert replays == shapes | set(WARM_UP_MODULES) and not shapes & set(
@@ -1833,7 +2054,8 @@ def test_warm_up_all_says_what_each_module_came_to(warm_up_env, monkeypatch, cap
 
     outcomes = aot_warm_up.warm_up_all()
     assert list(outcomes) == list(WARM_UP_MODULES)
-    assert outcomes.pop("chunk_gdn_h") == aot_warm_up.NO_JOB  # no table here
+    for name in ("chunk_gdn_h", "chunk_gdn_blocked"):
+        assert outcomes.pop(name) == aot_warm_up.NO_JOB  # no table here
     assert set(outcomes.values()) == {aot_warm_up.WARMED_UP}
     assert aot_warm_up.warm_up_all(["conv"]) == {"conv": aot_warm_up.WARMED_UP}
 
@@ -1901,188 +2123,3 @@ def test_processes_that_start_together_run_one_warm_up(tmp_path):
     assert [rank.wait(timeout=300) for rank in ranks] == [0] * 4
     assert (tmp_path / "runs").read_text() == "run\n"
     assert len(list((tmp_path / "aot").rglob("*.done"))) == 1
-
-
-# --- The warm-up of a tuned GEMM shape (aot_warm_up.warm_up_shape) and what
-# an --entries-only replay of one does beyond a module's.
-
-
-_GEMM = "aiter.aot.flydsl.gemm"
-
-
-@pytest.fixture
-def shape_env(tmp_path, monkeypatch):
-    """A shape warm-up whose replay process is recorded instead of started,
-    on gfx950 with 256 CUs, an empty cache directory and a tuned table that
-    has rows of the shapes (64, 128) and (64, 256)."""
-    from aiter.aot.flydsl import aot_cache, aot_warm_up, gemm
-    from aiter.ops import gemm_op_common
-
-    table = tmp_path / "a8w8_bpreshuffle_tuned_gemm.csv"
-    rows = [f"gfx950,256,{m},64,{k},flydsl" for m, k in ((1, 128), (8, 128), (1, 256))]
-    table.write_text("\n".join(["gfx,cu_num,M,N,K,libtype", *rows]) + "\n")
-    state = SimpleNamespace(table=str(table), commands=[], returncode=0, path=table)
-
-    def run(command, env, **kwargs):
-        state.commands.append((command, env))
-        return SimpleNamespace(returncode=state.returncode)
-
-    # Not the runtime's own tables: naming them merges every one of them.
-    monkeypatch.setattr(gemm, "config_env", lambda paths: {"A_TABLE": paths[0]})
-    monkeypatch.setenv("AITER_FLYDSL_AOT_CACHE_DIR", str(tmp_path / "aot"))
-    for name in (
-        "AITER_FLYDSL_AOT_RUNTIME_BUILD",
-        "COMPILE_ONLY",
-        "AITER_AOT_REPLAY",
-        "AITER_FLYDSL_AOT_CACHE",
-        "AITER_FLYDSL_AOT_WARM_UP_JOBS",
-        "AITER_MAX_JOBS",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.delenv(aot_warm_up.ENV, raising=False)  # on by default
-    monkeypatch.setattr(aot_cache, "_target_arch", lambda: "gfx950")
-    monkeypatch.setattr(aot_cache, "_cu_num", lambda: 256)
-    monkeypatch.setattr(aot_warm_up.subprocess, "run", run)
-
-    def new_process():
-        monkeypatch.setattr(aot_warm_up, "_shapes", {})
-        monkeypatch.setattr(gemm_op_common, "_WARMED_SHAPES", set())
-        gemm_op_common._tuned_shapes.cache_clear()  # it reads a table once
-        monkeypatch.setattr(gemm_op_common, "_WARM_UP_ERRORS", set())
-
-    new_process()
-    state.new_process = new_process
-    state.stamps = lambda: set((tmp_path / "aot").rglob("*.done"))
-    return state
-
-
-def test_a_shape_s_warm_up_replays_its_rows_once_and_stamps_it(shape_env, monkeypatch):
-    from aiter.aot.flydsl import aot_cache, aot_warm_up
-
-    warm = lambda **cells: aot_warm_up.warm_up_shape(_GEMM, shape_env.table, **cells)
-    assert warm(n=64, k=128) == aot_warm_up.WARMED_UP
-    assert warm(n=64, k=128) == aot_warm_up.WARMED_UP  # settled: no second replay
-    [(command, env)] = shape_env.commands
-    argv = command[command.index(_GEMM) + 1 :]
-    assert argv == ["--arch", "gfx950", "--csv", shape_env.table] + [
-        "--entries-only",
-        "--cu-num",
-        "256",
-        "--only",
-        "k=128",
-        "n=64",
-    ]
-    assert env["GPU_ARCHS"] == "gfx950" and env[aot_warm_up.ENV] == "0"
-    # Its lookups read the table its jobs come from.
-    assert env["A_TABLE"] == shape_env.table
-    # Another process finds the stamp; another shape, another device or an
-    # edited table has its own.
-    shape_env.new_process()
-    assert warm(n=64, k=128) == aot_warm_up.ALREADY_WARMED_UP
-    assert len(shape_env.commands) == 1
-    warm(n=64, k=256)
-    monkeypatch.setattr(aot_cache, "_cu_num", lambda: 80)
-    shape_env.new_process()
-    warm(n=64, k=128)
-    assert len(shape_env.commands) == 3
-    last = shape_env.commands[-1][0]
-    assert last[last.index("--cu-num") + 1] == "80"
-    shape_env.path.write_text("gfx,cu_num,M,N,K\ngfx950,256,2,64,128\n")
-    shape_env.new_process()
-    warm(n=64, k=128)
-    assert len(shape_env.commands) == 4
-
-
-@pytest.mark.parametrize("value", [None, "1", "true", "0", " 0 "])
-def test_a_shape_is_warmed_up_unless_switched_off(shape_env, monkeypatch, value):
-    """No build prebuilds a tuned GEMM table, so its shapes warm up as a
-    module does: unless the variable is 0."""
-    from aiter.aot.flydsl import aot_warm_up
-    from aiter.ops import gemm_op_common
-
-    if value is not None:
-        monkeypatch.setenv(aot_warm_up.ENV, value)
-    off = value is not None and value.strip() == "0"
-    outcome = aot_warm_up.warm_up_shape(_GEMM, shape_env.table, n=64, k=128)
-    assert outcome == ("off" if off else aot_warm_up.WARMED_UP)
-    assert len(shape_env.commands) == (0 if off else 1)
-    # And the lookups' hook, which asks before it reads anything.
-    shape_env.new_process()
-    gemm_op_common.warm_up_tuned_shape(shape_env.table, 64, 256)
-    assert len(shape_env.commands) == (0 if off else 2)
-    assert bool(gemm_op_common._WARMED_SHAPES) != off
-
-
-def test_a_failed_shape_is_not_replayed_again_at_once(shape_env):
-    from aiter.aot.flydsl import aot_warm_up
-
-    shape_env.returncode = 1
-    assert aot_warm_up.warm_up_shape(_GEMM, shape_env.table, n=64, k=128) == "failed"
-    shape_env.new_process()
-    shape_env.returncode = 0
-    assert aot_warm_up.warm_up_shape(_GEMM, shape_env.table, n=64, k=128) == "failed"
-    assert len(shape_env.commands) == 1 and not shape_env.stamps()
-
-
-def test_an_error_in_the_hook_stays_out_of_the_lookup(shape_env, monkeypatch):
-    from aiter.ops import gemm_op_common
-
-    def broken(*args):
-        raise RuntimeError("the table could not be read")
-
-    warned = []
-    monkeypatch.setattr(gemm_op_common, "_has_tuned_rows", broken)
-    monkeypatch.setattr(gemm_op_common.logger, "warning", warned.append)
-    # Settled all the same: the lookups go on, and do not ask again.
-    assert gemm_op_common.warm_up_tuned_shape(shape_env.table, 64, 128) is True
-    assert gemm_op_common.warm_up_tuned_shape(shape_env.table, 64, 256) is True
-    assert not shape_env.commands and len(gemm_op_common._WARMED_SHAPES) == 2
-    # Said once for the table, not at every shape of it.
-    assert len(warned) == 1 and "the table could not be read" in warned[0]
-
-
-def test_two_threads_that_meet_a_shape_run_one_replay(shape_env, monkeypatch):
-    import threading
-    import time
-
-    from aiter.aot.flydsl import aot_warm_up
-    from aiter.ops import gemm_op_common
-
-    def run(command, env, **kwargs):
-        shape_env.commands.append((command, env))
-        time.sleep(0.3)
-        return SimpleNamespace(returncode=0)
-
-    monkeypatch.setattr(aot_warm_up.subprocess, "run", run)
-    threads = [
-        threading.Thread(
-            target=gemm_op_common.warm_up_tuned_shape, args=(shape_env.table, 64, 128)
-        )
-        for _ in range(4)
-    ]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    assert len(shape_env.commands) == 1
-
-
-def test_an_install_without_flydsl_warms_nothing_up_and_says_nothing(
-    shape_env, monkeypatch
-):
-    import builtins
-
-    from aiter.ops import gemm_op_common
-
-    real_import = builtins.__import__
-
-    def no_flydsl(name, globals=None, locals=None, fromlist=(), level=0):
-        if level == 1 and name == "flydsl":
-            raise ModuleNotFoundError("No module named 'flydsl'")
-        return real_import(name, globals, locals, fromlist, level)
-
-    warned = []
-    monkeypatch.setattr(gemm_op_common.logger, "warning", warned.append)
-    monkeypatch.setattr(builtins, "__import__", no_flydsl)
-    assert gemm_op_common.warm_up_tuned_shape(shape_env.table, 64, 128) is True
-    assert not warned and not shape_env.commands

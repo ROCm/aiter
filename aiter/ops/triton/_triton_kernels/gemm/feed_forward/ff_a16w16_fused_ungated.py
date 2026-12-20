@@ -24,7 +24,6 @@ _ff_a16w16_fused_ungated_repr = make_kernel_repr(
         "use_activation",
         "HAS_BIAS_UP",
         "HAS_BIAS_DOWN",
-        "ATOMIC_Y",
     ],
 )
 
@@ -51,6 +50,7 @@ def _ff_a16w16_fused_ungated(
     stride_w2k,
     stride_ym,
     stride_yk,
+    stride_yn,
     # Meta-parameters
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
@@ -64,7 +64,6 @@ def _ff_a16w16_fused_ungated(
     b_down_ptr=None,
     HAS_BIAS_UP: tl.constexpr = False,
     HAS_BIAS_DOWN: tl.constexpr = False,
-    ATOMIC_Y: tl.constexpr = True,
 ):
     """Kernel for computing Y = act(X x W1 + b_up) x W2 + b_down.
     X has shape (M, K), W1 has shape (K, N), W2 has shape (N, K) and Y has shape (M, K).
@@ -72,9 +71,9 @@ def _ff_a16w16_fused_ungated(
     - HAS_BIAS_UP: add b_up (N values) to the fp32 up-projection, before the activation.
     - HAS_BIAS_DOWN: add b_down (K values) to Y. With more than one program along N,
       only the programs with pid_n == 0 add it, so that it is added once.
-    - ATOMIC_Y: add the partial products to Y with atomic adds (Y must hold zeros).
-      Without it, each program stores its rows of Y; this needs one program along N
-      (BLOCK_SIZE_N >= N).
+    - stride_yn: stride between the N-block outputs. Each program along N stores its
+      partial product of Y at pid_n * stride_yn; the caller sums them. Use 0 when
+      there is one program along N.
     """
 
     tl.assume(stride_xm > 0)
@@ -157,7 +156,11 @@ def _ff_a16w16_fused_ungated(
     w2_ptrs = w2_ptr + (offs_w2n[:, None] * stride_w2n + offs_k[None, :] * stride_w2k)
 
     offs_ym = pid_m.to(tl.int64) * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-    y_ptrs = y_ptr + (offs_ym[:, None] * stride_ym + offs_k[None, :] * stride_yk)
+    y_ptrs = (
+        y_ptr
+        + pid_n.to(tl.int64) * stride_yn
+        + (offs_ym[:, None] * stride_ym + offs_k[None, :] * stride_yk)
+    )
 
     # Stagger k-loop start position based on N block index (to minimize contention)
     k_cyclic_offset = pid_n % tl.cdiv(K, BLOCK_SIZE_K)
@@ -189,12 +192,7 @@ def _ff_a16w16_fused_ungated(
         y_mask = (offs_ym[:, None] < M) & (
             (offs_k[None, :] + BLOCK_SIZE_K * k_cyclic_offset) < K
         )
-        if ATOMIC_Y:
-            tl.atomic_add(
-                y_ptrs, partial_sum_y, mask=y_mask, sem="relaxed", scope="gpu"
-            )
-        else:
-            tl.store(y_ptrs, partial_sum_y.to(y_ptr.type.element_ty), mask=y_mask)
+        tl.store(y_ptrs, partial_sum_y.to(y_ptr.type.element_ty), mask=y_mask)
         k_cyclic_offset += 1
         if k_cyclic_offset >= tl.cdiv(K, BLOCK_SIZE_K):
             k_cyclic_offset = 0
@@ -211,4 +209,6 @@ def _get_config(
     K: int,
 ):
 
-    return get_gemm_config("FF-A16W16-fused", M, N, K, bounds=(4, 8, 64, 112, 4096))
+    return get_gemm_config(
+        "FF-A16W16-fused", M, N, K, bounds=(4, 8, 64, 112, 256, 512, 1024, 4096)
+    )
