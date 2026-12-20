@@ -1853,13 +1853,14 @@ def _routes_edges(ctx, args):
 
 
 def _check_one_dest_large(ctx, args, *, tag="EDGE"):
-    """Uneven rows, nearly every route to rank 0: the senders order their rows, so every plan takes the XCD /
-    n-tile claims (word 1 of max_expert_tiles), also on the ranks that receive few rows or none.
+    """Uneven rows with an idle source rank, nearly every route to rank 0: the active senders order their
+    rows, so every plan takes the XCD / n-tile claims (word 1 of max_expert_tiles), also on the idle-source /
+    cold-destination rank and the zero-inbound-row ranks (distinguishing an OR-reduction from an AND-reduction).
     """
     moe, rank, world, device = ctx.moe, ctx.rank, ctx.world, ctx.device
     ctx.bind(0, 0)
     hot = torch.arange(moe.topk, dtype=ctx.ids.dtype, device=device)
-    tpr = [2048, 1024, 1536, 600, 2048, 800, 1200, 513][:world]
+    tpr = [2048, 0, 1536, 600, 2048, 800, 1200, 513][:world]
     n = tpr[rank]
     reps = -(-n // ctx.x.shape[0])
     xi, wi = (

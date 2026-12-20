@@ -338,18 +338,22 @@ def test_w1_and_scale_are_checked_against_w1_gate_up(separated, w1, scale, match
 
 def test_skip_pad_fits_ascale_lds():
     """Every large-input config with g2_skip_pad, on every fused layout, quant, capacity and
-    bucket, keeps one claim byte a GEMM2 m-block after 32 bytes of the A-scale LDS bytes
-    (asserted where the kernel compiles): SBM rows, plus the GEMM1 fold_tail's short rows, of
-    model_dim / 32 bytes."""
+    bucket, keeps one claim byte per claimed m-block (or 128-row m-tile under ungated unit128)
+    after 32 bytes of the A-scale LDS bytes (asserted where the kernel compiles): SBM rows, plus
+    the GEMM1 fold_tail's short rows, of model_dim / 32 bytes."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import _FUSED_ACTS
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
         LargeMRuntime,
         large_m_kernel_specs,
     )
 
     checked = 0
-    for world, model_dim, inter_dim, experts, topk in sorted(FUSED_LAYOUTS):
+    checked_layouts = set()
+    for fused_layout in sorted(FUSED_LAYOUTS):
+        world, model_dim, inter_dim, experts, topk = fused_layout
         epr = experts // world
         shape = {"world_size": world, "model_dim": model_dim, "inter_dim": inter_dim}
+        act = _FUSED_ACTS.get(fused_layout, "silu")
         for quant in FUSED_QUANTS:
             if not any(
                 fused_layout_supported(
@@ -358,9 +362,10 @@ def test_skip_pad_fits_ascale_lds():
                     topk=topk,
                     quant=quant,
                     swiglu_limit=limit,
+                    act=act,
                     **shape,
                 )
-                for limit in (0.0, 10.0)
+                for limit in (0.0, 7.0, 10.0)
             ):
                 continue
             for mtpr in LARGE_M_MTPRS:
@@ -395,7 +400,11 @@ def test_skip_pad_fits_ascale_lds():
                     rows = s2["SBM"] + (
                         s2["g1_short_rows"] if s2.get("g1_fold_tail") else 0
                     )
-                    assert 32 + s2["max_g2_m_blocks"] <= rows * model_dim // 32, (
+                    u128 = s2.get("g2_u128")
+                    class_n = s2["max_g2_m_blocks"]
+                    if u128 and not (int(u128[0]) == 2 and bool(u128[3])):
+                        class_n = -(-class_n // 2)
+                    assert 32 + class_n <= rows * model_dim // 32, (
                         world,
                         epr,
                         model_dim,
@@ -403,8 +412,14 @@ def test_skip_pad_fits_ascale_lds():
                         mtpr,
                         bucket,
                     )
+                    checked_layouts.add(fused_layout)
                     checked += 1
     assert checked
+    assert {
+        (8, 3584, 3072, 896, 16),
+        (8, 4608, 2304, 384, 8),
+        (4, 4608, 2304, 384, 8),
+    } <= checked_layouts
 
 
 # DeepSeek-V4.1-Flash (world_size, R) with R EPLB redundant experts the fused routes serve.
@@ -819,7 +834,19 @@ def test_ep4_route_for_every_max_tokens(mtpr):
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
 @pytest.mark.parametrize(
-    "layout", ("ep8", "ep4", "ep2", "ep8f", "ep8r32", "ep4r64", "ep2r32", "k3")
+    "layout",
+    (
+        "ep8",
+        "ep4",
+        "ep2",
+        "ep8f",
+        "ep8r32",
+        "ep4r64",
+        "ep2r32",
+        "k3",
+        "h4608_ep8",
+        "h4608_ep4",
+    ),
 )
 def test_large_m_buffers_fit_32bit_offsets(layout, quant):
     """Every large-input capacity keeps its buffer-resource views inside 32-bit offsets and its encodings in
@@ -841,8 +868,11 @@ def test_large_m_buffers_fit_32bit_offsets(layout, quant):
         "ep2r32": (2, 208, 5120, 2304),
         # EP8 Kimi-K3, top-16.
         "k3": (8, 112, 3584, 3072),
+        # Generic D=4608, I=2304, E=384, top-8 (EP8 and EP4).
+        "h4608_ep8": (8, 48, 4608, 2304),
+        "h4608_ep4": (4, 96, 4608, 2304),
     }[layout]
-    topk = 16 if layout == "k3" else 6
+    topk = 16 if layout == "k3" else (8 if layout in ("h4608_ep8", "h4608_ep4") else 6)
     a_dtype = "fp4" if quant == "a4w4" else "fp8"
     # Packed FP4 payload rows hold two values a byte.
     row_bytes = model_dim // 2 if a_dtype == "fp4" else model_dim
