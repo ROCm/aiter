@@ -15,10 +15,14 @@ _gfx942 = pytest.mark.skipif(
 )
 
 
-def generate_grouped_gemv_inputs():
+def generate_grouped_gemv_inputs(generator=None):
     return (
-        torch.randn((1, 2, 4096), dtype=torch.bfloat16, device="cuda"),
-        torch.randn((2, 1024, 4096), dtype=torch.bfloat16, device="cuda"),
+        torch.randn(
+            (1, 2, 4096), dtype=torch.bfloat16, device="cuda", generator=generator
+        ),
+        torch.randn(
+            (2, 1024, 4096), dtype=torch.bfloat16, device="cuda", generator=generator
+        ),
     )
 
 
@@ -53,6 +57,24 @@ def test_reject_device_arch_mismatch(monkeypatch):
     )
     with pytest.raises(ValueError, match="gfx942"):
         fused_grouped_gemv_fp8(x, weight)
+
+
+@_gfx942
+def test_grouped_gemv_fp8_dense():
+    generator = torch.Generator(device="cuda").manual_seed(4385)
+    x, weight = generate_grouped_gemv_inputs(generator)
+    out, scale = fused_grouped_gemv_fp8(x, weight)
+    ref = torch.bmm(x.double().transpose(0, 1), weight.double().transpose(1, 2))
+    ref = ref.reshape(1, 2048)
+    ref_scale = ref.abs().amax(dim=1, keepdim=True) / torch.finfo(out.dtype).max
+
+    # Allow one BF16 rounding (2^-8) on the peak. The dequantized values
+    # also include E4M3 rounding (2^-4). Near zero, allow two subnormal
+    # steps for cancellation in the FP32 reduction and FP8 rounding.
+    torch.testing.assert_close(scale.double(), ref_scale, rtol=0.004, atol=0)
+    torch.testing.assert_close(
+        out.double() * scale, ref, rtol=0.067, atol=2**-9 * ref_scale.item()
+    )
 
 
 @_gfx942
