@@ -323,23 +323,25 @@ class MegaMoEGfx942:
                 if all(r() is not None for r in v[0])
             }
             self._check_weights(*ts)
+            # a8w8_ptpc: the per-channel factors pW1Exp / pW2Exp are the f32 scales
+            # themselves, taken from the call: held here, they would keep the entry's
+            # keys alive
+            exps = None
             if self.quant == "a8w4":
                 exps = (
                     _weights.tail_exp(w1, w1_scale),
                     _weights.tail_exp(w2, w2_scale),
                 )
-            else:
-                # the per-channel factors pW1Exp / pW2Exp: the f32 scales themselves
-                exps = (w1_scale, w2_scale)
             hit = (tuple(weakref.ref(t) for t in ts), exps)
             self._weights[key] = hit
+        exps = hit[1] or (w1_scale, w2_scale)
         return {
             "w1": w1,
             "w1_scale": w1_scale,
-            "w1_exp": hit[1][0],
+            "w1_exp": exps[0],
             "w2": w2,
             "w2_scale": w2_scale,
-            "w2_exp": hit[1][1],
+            "w2_exp": exps[1],
         }
 
     def _check_weights(self, w1, w1_scale, w2, w2_scale):

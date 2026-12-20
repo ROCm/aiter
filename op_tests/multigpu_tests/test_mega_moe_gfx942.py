@@ -25,6 +25,7 @@ hybrid path's split; no full capacity).
 """
 
 import argparse
+import gc
 import itertools
 import logging
 import os
@@ -33,6 +34,7 @@ import sys
 import threading
 import time
 import traceback
+import weakref
 
 # max_tok_per_rank 16384: up to 4.3 GiB of the heap a layer (top-8), and -m builds the
 # next full-capacity layer before the last one goes.
@@ -602,6 +604,24 @@ def test_refusals(shuffled):
         raise AssertionError(f"{name}: no {error}")
 
 
+def test_rebind_releases_scales():
+    """Rebinding the layer's W with new scales, then its own again, leaves none of the
+    superseded scales alive: the weight cache refers to the tensors it checked only
+    weakly (a8w8_ptpc's per-channel factors are the scales themselves)."""
+    mega = next(iter(_STATE["layers"].values()))
+    w1, w1_scale, w2, w2_scale = _STATE["weights"]
+    refs = []
+    for _ in range(3):
+        scales = (w1_scale.clone(), w2_scale.clone())
+        mega.bind_weights(w1, scales[0], w2, scales[1])
+        refs += [weakref.ref(t) for t in scales]
+        del scales
+    mega.bind_weights(w1, w1_scale, w2, w2_scale)
+    gc.collect()
+    alive = sum(r() is not None for r in refs)
+    assert not alive, f"{alive} of {len(refs)} superseded scales still alive"
+
+
 def _markdown(df, index=True, floatfmt="g"):
     """``df`` as a markdown table, or as plain text without tabulate (which
     DataFrame.to_markdown needs and aiter does not require): only rank 0 prints, and
@@ -664,6 +684,7 @@ def _worker(rank, port, args):
             q: _layer(rank, weights, MTPR, x_quant=q) for q in args.x_quant
         }
         test_refusals(shuffled)
+        test_rebind_releases_scales()
         del shuffled
         cases = itertools.product(args.x_quant, args.tokens, args.graph)
         rows = [test_mega_moe_gfx942(*case) for case in cases]
