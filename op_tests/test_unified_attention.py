@@ -297,8 +297,42 @@ def reference(case, query_lens, kv_lens):
     )
 
 
+# Floor of the per-row bound, as a fraction of the batch-wide absmax. fp8 error in
+# a near-zero row is dominated by the absolute scale of the other rows (shared
+# descales, e4m3 rounding of P and V), so a bound relative to the row alone would
+# reject correct output; a bound relative to the whole batch alone lets an entirely
+# corrupted low-magnitude row pass. 1/16 keeps a zeroed 0.01 row in a batch of
+# max 1 failing (bound 0.0048).
+ROW_ATOL_FLOOR = 1 / 16
+
+
+def row_atol(want, dtype=dtypes.bf16, floor=ROW_ATOL_FLOOR):
+    """Per-row absolute tolerance, shape [rows, 1, ...] to broadcast over ``want``:
+    FP8_REL_ERR * max(row absmax, floor * batch absmax). A row is one query token."""
+    w = want.float().abs()
+    if w.dim() < 2 or w.numel() == 0:
+        return FP8_REL_ERR[dtype] * w.max().item() if w.numel() else 0.0
+    row = w.reshape(w.shape[0], -1).amax(dim=1)
+    bound = FP8_REL_ERR[dtype] * torch.maximum(row, floor * w.max())
+    return bound.reshape((-1,) + (1,) * (w.dim() - 1))
+
+
 def compare(want, got, atol, name):
     want, got = want.float(), got.float()
+    if torch.is_tensor(atol):
+        # NaN (unwritten or corrupt) fails the <= test.
+        bad = ~((want - got).abs() <= atol)
+        if bad.any():
+            diff = (want - got).abs()
+            finite = diff[~diff.isnan()]
+            worst = finite.max().item() if finite.numel() else float("nan")
+            rows = bad.reshape(bad.shape[0], -1).any(dim=1).nonzero().flatten()
+            raise AssertionError(
+                f"{name}: {bad.float().mean().item():.3%} elements exceed the per-row "
+                f"atol; max abs err {worst}, {int(got.isnan().sum())} NaN of "
+                f"{got.numel()}, first bad rows {rows[:8].tolist()}"
+            )
+        return 0.0
     err = checkAllclose(want, got, rtol=0, atol=atol, tol_err_ratio=0, msg=name)
     if err:
         diff = (want - got).abs()
@@ -312,9 +346,9 @@ def compare(want, got, atol, name):
 
 
 def measure(candidates, case, want, query_lens, kv_lens, atol=None):
-    # Output-dtype bound on the global max rather than an element-relative rtol.
+    # Per-row output-dtype bound rather than an element-relative rtol.
     if atol is None:
-        atol = FP8_REL_ERR[case["out"].dtype] * want.abs().max().item()
+        atol = row_atol(want, case["out"].dtype)
     heads = case["q"].shape[1]
     # Bottom-right-aligned causal: query i sees kv_len - q_len + i + 1 keys.
     pairs = sum(
@@ -331,6 +365,8 @@ def measure(candidates, case, want, query_lens, kv_lens, atol=None):
     nbytes += 2 * sum(kv_lens) * hkv * head_size
     ret = {"gfx": get_gfx_runtime()}
     for name, fn in candidates.items():
+        # An unwritten row must read as NaN, not as a previous candidate's output.
+        case["out"].fill_(float("nan"))
         got = fn()
         err = compare(want, got, atol, name)
         _, us = run_perftest(fn, num_rotate_args=1)
@@ -397,7 +433,7 @@ def test_prefill(dtype, causal, kind, layout):
         compare(
             want,
             case["out"],
-            FP8_REL_ERR[case["out"].dtype] * want.abs().max().item(),
+            row_atol(want, case["out"].dtype),
             "small-Sq graph",
         )
     return ret
@@ -489,7 +525,7 @@ def test_decode(dtype, depth, layout):
         compare(
             want,
             case["out"],
-            FP8_REL_ERR[case["out"].dtype] * want.abs().max().item(),
+            row_atol(want, case["out"].dtype),
             "decode graph",
         )
     return ret
@@ -545,7 +581,7 @@ def _run_split_streams(ext, cases, wants):
                     ua.unified_attention(**case, backend="flydsl")
         torch.cuda.synchronize()
         for i, (case, want) in enumerate(zip(cases, wants)):
-            atol = FP8_REL_ERR[case["out"].dtype] * want.abs().max().item()
+            atol = row_atol(want, case["out"].dtype)
             compare(want, case["out"], atol, f"concurrent split-KV stream {i}")
     assert len(ext._split_bufs) == 2, (
         f"split workspace cache holds {len(ext._split_bufs)} entries, expected one "
@@ -640,9 +676,7 @@ def check_decode_routing(dtype):
             assert called(spies) == {
                 want_backend
             }, f"{label}: ran {called(spies)}, expected {want_backend}"
-            compare(
-                want, case["out"], FP8_REL_ERR[dtype] * want.abs().max().item(), label
-            )
+            compare(want, case["out"], row_atol(want, dtype), label)
 
     # With the pa_decode route live, decode it declines must still reach fmha: linear
     # cache and AITER_UNIFIED_ATTN_PA_DECODE=0 on a shuffled cache.
@@ -659,7 +693,7 @@ def check_decode_routing(dtype):
         compare(
             want,
             case["out"],
-            FP8_REL_ERR[dtype] * want.abs().max().item(),
+            row_atol(want, dtype),
             f"decode fallthrough with flag set {layout} env={env}",
         )
 
@@ -691,7 +725,7 @@ def check_decode_routing(dtype):
                 compare(
                     want,
                     case["out"],
-                    FP8_REL_ERR[dtype] * want.abs().max().item(),
+                    row_atol(want, dtype),
                     label,
                 )
             else:
@@ -757,7 +791,7 @@ def muse_case(
 
 
 def check_close(want, got, label):
-    atol = FP8_REL_ERR[dtypes.bf16] * want.abs().max().item()
+    atol = row_atol(want, dtypes.bf16)
     compare(want, got, atol, label)
 
 
@@ -859,6 +893,26 @@ def check_fp8_extend_declines():
         declines(
             forced(control), "decode rows with AITER_FLYDSL_FP8_EXTEND_DECODE_ROWS=0"
         )
+
+
+def check_fp8_extend_empty_query():
+    """An empty D64 shard (no query tokens, one sequence, zero length bounds, a [1, 0]
+    block table) passes the gate; the launcher must return before its page-id
+    prologue reads entry 0 of the empty table."""
+    control, _ = muse_case(*FP8_EXTEND_KINDS["mixed"], window=MUSE_WINDOW)
+    q = control["q"][:0]
+    empty = dict(
+        control,
+        q=q,
+        out=control["out"][:0],
+        cu_seqlens_q=torch.zeros(2, device="cuda", dtype=torch.int32),
+        max_seqlen_q=0,
+        seqused_k=torch.zeros(1, device="cuda", dtype=torch.int32),
+        max_seqlen_k=0,
+        block_table=torch.zeros(1, 0, device="cuda", dtype=torch.int32),
+    )
+    ua.unified_attention(**empty, backend="flydsl")
+    torch.cuda.synchronize()
 
 
 def check_fp8_extend_loose_k_bound():
@@ -1222,7 +1276,7 @@ def check_batch_limits(dtype):
     compare(
         want,
         case["out"],
-        FP8_REL_ERR[dtype] * want.abs().max().item(),
+        row_atol(want, dtype),
         "causal B=512 falls back to Triton",
     )
     # Non-causal has no fallback, so B=2048 raises rather than declines.
@@ -1242,7 +1296,7 @@ def check_batch_limits(dtype):
         compare(
             want,
             case["out"],
-            FP8_REL_ERR[dtype] * want.abs().max().item(),
+            row_atol(want, dtype),
             f"batch limit B={num_seqs} causal={causal}",
         )
 
@@ -1295,7 +1349,7 @@ def check_subpage_gate(dtype):
     case = make_case(query_lens, kv_lens, dtype, group=8, page=16)
     want = reference(case, query_lens, kv_lens)
     apply_layout(case, "packed")
-    atol = FP8_REL_ERR[dtype] * want.abs().max().item()
+    atol = row_atol(want, dtype)
     seqs = len(query_lens)
     wide = dict(
         case,
@@ -1316,7 +1370,12 @@ def check_subpage_gate(dtype):
         v_descale=one["v_descale"].reshape(1, 1).expand(1, HKV),
     )
     assert run(one, "flydsl") == {"fmha"}
-    compare(one_want, one["out"], atol, "broadcast descales, one sequence")
+    compare(
+        one_want,
+        one["out"],
+        row_atol(one_want, dtype),
+        "broadcast descales, one sequence",
+    )
 
     def declines(case, label):
         try:
@@ -1350,7 +1409,7 @@ def check_auto_occupancy_guard(dtype):
     it fills and forced FlyDSL run the fmha kernel."""
     query_lens, kv_lens = [64, 64], [2048, 2048]
     case, want = decode_case(query_lens, kv_lens, dtype, True, "packed")
-    atol = FP8_REL_ERR[dtype] * want.abs().max().item()
+    atol = row_atol(want, dtype)
     # The launched grid, idle compact slots included.
     wgs = _kernels().packed_bn64_workgroups(sum(query_lens), H, HKV, len(query_lens))
     assert wgs == HKV * (sum(query_lens) // (128 // (H // HKV)) + len(query_lens))
@@ -1405,7 +1464,7 @@ def check_auto_precheck(dtype):
             continue
         assert not entry.called, f"{label}: reached the FlyDSL entry point"
         assert called(spies) == {ran}, f"{label}: ran {called(spies)}, expected {ran}"
-        compare(want, case["out"], FP8_REL_ERR[dtype] * want.abs().max().item(), label)
+        compare(want, case["out"], row_atol(want, dtype), label)
 
 
 def check_bucket_crossings(dtype):
@@ -1422,7 +1481,7 @@ def check_bucket_crossings(dtype):
             kv_lens = [(70, 200, 5, 129)[i % 4] for i in range(num_seqs)]
             case = make_case(query_lens, kv_lens, dtype, causal=causal)
             want = reference(case, query_lens, kv_lens)
-            atol = FP8_REL_ERR[dtype] * want.abs().max().item()
+            atol = row_atol(want, dtype)
             for layout in LAYOUTS:
                 got = dict(case, out=torch.full_like(case["out"], float("nan")))
                 apply_layout(got, layout)
@@ -1482,7 +1541,7 @@ def check_uniform_capture_ragged_replay(dtype, kv_lens=(300, 777, 100, 2048)):
             compare(
                 want,
                 case["out"],
-                FP8_REL_ERR[dtype] * want.abs().max().item(),
+                row_atol(want, dtype),
                 f"uniform capture, replay lens={lens} {layout}",
             )
 
@@ -1522,7 +1581,7 @@ def check_decode_layer_graphs(dtype):
             compare(
                 want,
                 case["out"],
-                FP8_REL_ERR[case["out"].dtype] * want.abs().max().item(),
+                row_atol(want, case["out"].dtype),
                 f"{label} layer {i}",
             )
 
@@ -1584,7 +1643,7 @@ def check_decode_workspace_growth(dtype):
         compare(
             want,
             case["out"],
-            FP8_REL_ERR[dtype] * want.abs().max().item(),
+            row_atol(want, dtype),
             label,
         )
 
@@ -1860,6 +1919,7 @@ def main():
     for check in (
         check_split_workspace_per_stream,
         check_fp8_extend_declines,
+        check_fp8_extend_empty_query,
         check_fp8_extend_loose_k_bound,
         check_fp8_extend_odd_subpages,
         check_fp8_extend_causal_split_keyless,

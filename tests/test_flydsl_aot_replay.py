@@ -1888,7 +1888,9 @@ def test_fp8_extend_run_only_gate_serves_enrolled_keys_only(monkeypatch):
 
     monkeypatch.delenv("AITER_FLYDSL_FP8_EXTEND_EXP_FREE", raising=False)
 
-    def call(job=None, *, num_seqs=2, scale=fp8_extend._SOFTMAX_SCALE, hkv=None):
+    def call(
+        job=None, *, num_seqs=2, scale=fp8_extend._SOFTMAX_SCALE, hkv=None, window=None
+    ):
         job = job or fp8_extend.default_jobs()[0]
         hkv = hkv or job["num_kv_heads"]
         fp8 = torch.float8_e4m3fn
@@ -1896,7 +1898,9 @@ def test_fp8_extend_run_only_gate_serves_enrolled_keys_only(monkeypatch):
         kv = torch.empty(8, hkv, 16, 128, dtype=fp8, device="meta")
         k = kv[..., :64].permute(0, 2, 1, 3)
         q = torch.empty(8, hkv * 8, 64, dtype=fp8, device="meta")
-        return kernels._fp8_extend_aot_built(q, k, scale, job["window_size"], num_seqs)
+        return kernels._fp8_extend_aot_built(
+            q, k, scale, window or job["window_size"], num_seqs
+        )
 
     for job in fp8_extend.default_jobs():
         assert call(job)
@@ -1904,15 +1908,80 @@ def test_fp8_extend_run_only_gate_serves_enrolled_keys_only(monkeypatch):
     assert not call(job, num_seqs=256)  # another logb bucket
     assert not call(job, scale=0.5)
     assert not call(job, hkv=8)
-    assert not kernels._fp8_extend_aot_built(
-        torch.empty(8, 32, 64, device="meta"),
-        torch.empty(8, 16, 4, 128, device="meta")[..., :64],
-        fp8_extend._SOFTMAX_SCALE,
-        (1023, 0),  # window 1024 is not enrolled
-        2,
-    )
+    # The enrolled layout with only the window changed: 1024 is not enrolled.
+    assert not call(job, window=(1023, 0))
     monkeypatch.setenv("AITER_FLYDSL_FP8_EXTEND_EXP_FREE", "1")
     assert not call(job)
+
+
+def test_fp8_extend_gate_rejects_malformed_inputs(monkeypatch):
+    """Metadata the launcher would misread: every case differs from an accepted
+    control in one attribute (GPU-free, meta tensors)."""
+    from aiter.ops.flydsl import unified_attention_kernels as kernels
+
+    monkeypatch.setattr(kernels, "_device_of", lambda t: ("gfx950", None))
+    kernels._FP8_EXTEND_GATE_MEMO.clear()
+    fp8, i32, hkv, heads = torch.float8_e4m3fn, torch.int32, 2, 16
+
+    def gate(**over):
+        a = {
+            "q": torch.empty(8, heads, 64, dtype=fp8, device="meta"),
+            "k": torch.empty(8, 16, hkv, 64, dtype=fp8, device="meta"),
+            "v": torch.empty(8, 16, hkv, 64, dtype=fp8, device="meta"),
+            "out": torch.empty(8, heads, 64, dtype=torch.bfloat16, device="meta"),
+            "cu_seqlens_q": torch.empty(3, dtype=i32, device="meta"),
+            "max_seqlen_q": 4,
+            "seqused_k": torch.empty(2, dtype=i32, device="meta"),
+            "causal": True,
+            "window_size": (-1, -1),
+            "block_table": torch.empty(2, 4, dtype=i32, device="meta"),
+            "softcap": 0,
+            "q_descale": torch.empty(1, device="meta"),
+            "k_descale": torch.empty(1, device="meta"),
+            "v_descale": torch.empty(1, device="meta"),
+            "num_kv_heads": hkv,
+            "block_size": 16,
+            "num_seqs": 2,
+            "q_scales": None,
+            "alibi_slopes": None,
+            "output_scale": None,
+            "qq_bias": None,
+            "sinks": None,
+            "shuffled_kv_cache": False,
+            "skip_reduce": False,
+            "softmax_scale": 0.125,
+            "max_seqlen_k": 64,
+        }
+        a.update(over)
+        return kernels._fp8_extend_gate(**a)
+
+    assert gate() == (True, "")
+    # Identical strides, fewer pages in V.
+    v = torch.empty(4, 16, hkv, 64, dtype=fp8, device="meta")
+    assert gate(v=v) == (False, "kv shape")
+    # A 129-byte K/V token stride and a padded Q row stride truncate in // 4.
+    kv = torch.empty(8 * 16 * 129 * hkv, dtype=fp8, device="meta")
+    k = kv.as_strided((8, 16, hkv, 64), (16 * 129 * hkv, 129 * hkv, 64, 1))
+    assert gate(k=k, v=k) == (False, "stride alignment")
+    qq = torch.empty(8 * (heads * 64 + 2), dtype=fp8, device="meta")
+    q = qq.as_strided((8, heads, 64), (heads * 64 + 2, 64, 1))
+    assert gate(q=q) == (False, "stride alignment")
+    # Contiguous but not rank 1.
+    assert gate(seqused_k=torch.empty(2, 2, dtype=i32, device="meta")) == (
+        False,
+        "index rank",
+    )
+    assert gate(cu_seqlens_q=torch.empty(1, 3, dtype=i32, device="meta")) == (
+        False,
+        "index rank",
+    )
+    # A descale on another device is rejected, also after the valid call above
+    # populated the memo.
+    assert len(kernels._FP8_EXTEND_GATE_MEMO) >= 1
+    assert gate() == (True, "")
+    assert gate(q_descale=torch.empty(1, device="cpu")) == (False, "descales")
+    assert gate(k_descale=torch.empty(1, device="cpu")) == (False, "descales")
+    assert gate() == (True, "")
 
 
 @functools.cache
@@ -2412,23 +2481,26 @@ def test_unified_attention_split_jobs_cover_every_key_the_router_reaches():
                     wgs = kernels._packed_q_block_wgs(hkv, group, (c - 1) * block_q + 1)
                     if wgs >= slots:
                         break
-                    for total_q in range(
-                        max(num_seqs + extra, (c - 1) * block_q + 1), c * block_q + 1
-                    ):
-                        for uniform in (True, False) if causal else (False,):
-                            if (
-                                ua._batch_shape(causal, uniform, num_seqs, total_q)
-                                is None
+                    # Every total_q of the block shares the workgroup count and the
+                    # compiled key, so one valid shape per uniformity stands for all.
+                    for uniform in (True, False) if causal else (False,):
+                        if not any(
+                            ua._batch_shape(causal, uniform, num_seqs, total_q)
+                            is not None
+                            for total_q in range(
+                                max(num_seqs + extra, (c - 1) * block_q + 1),
+                                c * block_q + 1,
+                            )
+                        ):
+                            continue
+                        for thr, kv in thr_kvs:
+                            splits = kernels._packed_kv_splits(wgs, kv, slots)
+                            if splits > 1 and kernels._split_aot_built(
+                                hkv, group, 64, None, causal, splits, thr
                             ):
-                                continue
-                            for thr, kv in thr_kvs:
-                                splits = kernels._packed_kv_splits(wgs, kv, slots)
-                                if splits > 1 and kernels._split_aot_built(
-                                    hkv, group, 64, None, causal, splits, thr
-                                ):
-                                    reached.add(
-                                        (group, causal, chunks, uniform, splits, thr)
-                                    )
+                                reached.add(
+                                    (group, causal, chunks, uniform, splits, thr)
+                                )
     missing = reached - {k for k in built}
     assert not missing, sorted(missing)
     assert not (built - reached), sorted(built - reached)
