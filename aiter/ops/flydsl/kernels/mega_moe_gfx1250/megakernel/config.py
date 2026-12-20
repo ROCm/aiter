@@ -59,10 +59,20 @@ SLOTS_RECV_BY_SHAPE = {
 SLOTS_RECV_PLACED = {
     (7168, 2048): 768,  # DeepSeek-R1
     (5120, 2304): 3072,  # DSV4.1 Flash
+    # Real 2-node EP8, IOD-placed (48 experts a rank), slots 64-row tile /
+    # compact 128-row tile, us a layer: 384 tokens per rank 142.0 / 160.4,
+    # 448 154.1 / 168.0; at 512 compact wins (172.9).
+    (5120, 2304, 8): 3584,  # DSV4.1 Flash, EP8
     (3584, 3072): 3072,  # Kimi-K3
     None: 1024,
 }
 COMPACT_MAX_TOKENS = 8192
+#: Inclusive per-rank token cap for compact by (hidden, inter, world) where a
+#: shape stays on compact past COMPACT_MAX_TOKENS (e.g. DSV4.1 Flash EP8
+#: prefill through 32768 tokens per rank).
+COMPACT_MAX_TOKENS_BY_SHAPE = {
+    (5120, 2304, 8): 32768,  # DSV4.1 Flash, EP8
+}
 
 # DSV4.1 Flash EP4 (routed SiLU, no shared replicas). Keep the predicates
 # collective: a layer can fail to place one of its weights on just one rank.
@@ -254,6 +264,7 @@ SLOTS_TILE_STEPS = {
 SLOTS_TILE_STEPS_PLACED = {
     (5120, 2304, 2): ((10, 16), (28, 32), (None, 64)),  # DSV4.1 Flash, EP2
     (5120, 2304, 4): ((4, 16), (8, 16), (16, 32), (None, 64)),  # DSV4.1, EP4
+    (5120, 2304, 8): ((8, 16), (24, 32), (None, 64)),  # DSV4.1 Flash, EP8
     None: (),
 }
 #: Slots kernels one instance may build (arena slots_ctl, slots_ctl1, ...).
@@ -325,8 +336,8 @@ SLOTS_WEIGHT_TDM_TOKENS = {
     (5120, 2304, 4): 512,  # DSV4.1 Flash, EP4
     # Real 2-node EP8, (0, 0) -> (1, 1): 16 tokens per rank 111.4 -> 109.5,
     # 32 116.6 -> 113.1, 64 119.8 -> 115.9, 128 124.6 -> 120.1, 256 (64-row
-    # tile) 136.6 -> 133.4, 384 148.9 -> 146.1.
-    (5120, 2304, 8): 384,  # DSV4.1 Flash, EP8
+    # tile) 136.6 -> 133.4, 384 148.9 -> 146.1; IOD-placed serves up to 448.
+    (5120, 2304, 8): 448,  # DSV4.1 Flash, EP8
     None: 0,
 }
 #: The fewest tokens in a step for slots' W1 prefetch while the plan is
@@ -612,8 +623,11 @@ def slots_tokens(config) -> int:
             SLOTS_RECV,
         )
     else:
-        recv = SLOTS_RECV_PLACED.get(
-            (config.hidden_dim, config.geometry.inter_dim), SLOTS_RECV_PLACED[None]
+        recv = by_shape(
+            SLOTS_RECV_PLACED,
+            config.hidden_dim,
+            config.geometry.inter_dim,
+            config.world_size,
         )
     per_rank = max(1, recv // config.world_size)
     rows = SLOTS_ROWS_MAX.get(
@@ -762,7 +776,13 @@ def compact_variants(config) -> list:
     EP4_MAX_TOKENS for eligible DSV4.1 instances. A step runs the kernel
     whose (recv_lo, recv_hi] holds its bound."""
     lo = slots_recv_cap(config) if slots_reason(config) is None else 0
-    top = min(config.max_recv, config.world_size * COMPACT_MAX_TOKENS - 1)
+    cap_tok = COMPACT_MAX_TOKENS_BY_SHAPE.get(
+        (config.hidden_dim, config.geometry.inter_dim, config.world_size)
+    )
+    if cap_tok is not None:
+        top = min(config.max_recv, config.world_size * int(cap_tok))
+    else:
+        top = min(config.max_recv, config.world_size * COMPACT_MAX_TOKENS - 1)
     ep4 = _dsv_ep4(config)
     if ep4:
         top = config.max_recv
@@ -970,6 +990,10 @@ GEMM_SHORT_ROWS = {
     (6144, 3072): (96, 0),  # MiniMax-M3.1
     (5120, 2304, 2): (80, 0),  # DSV4.1 Flash, EP2
     (5120, 2304, 4): (80, 0),  # DSV4.1 Flash, EP4
+    # Real 2-node EP8, IOD-placed: 512 tokens per rank 179.7 -> 172.9, 2048
+    # 324.3 -> 317.3, 8192 943.1 -> 922.9, 32768 3458.1 -> 3398.7; unplaced
+    # 512 171.5 -> 168.7, 1024 220.7 -> 219.7, flat at 8192-32768.
+    (5120, 2304, 8): (80, 0),  # DSV4.1 Flash, EP8
     None: (0, 0),
 }
 
