@@ -52,7 +52,7 @@ TABLE = {
 def test_opus_a16w16_lookup(monkeypatch, n, cu_num, device, expected):
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", DEVICES.get)
     monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(chip_info, "_current_device", lambda: 1)
     monkeypatch.setattr(policy, "_load_a16w16_opus_tuned", lambda: TABLE)
     policy.lookup_a16w16_opus_config.cache_clear()
     config = lookup("gfx942", cu_num, n, device)
@@ -67,7 +67,7 @@ def test_opus_a16w16_lookup_cache_follows_the_device(monkeypatch, pass_device):
     devices = {0: (128,), 1: (128, 256)}
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
     monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
+    monkeypatch.setattr(chip_info, "_current_device", lambda: current[0])
     table = {key(256, 4096, "gfx950"): {"solidx": 7}}
     monkeypatch.setattr(policy, "_load_a16w16_opus_tuned", lambda: table)
     policy.lookup_a16w16_opus_config.cache_clear()
