@@ -3,7 +3,6 @@
 """Fused MHC GEMM tuned policy on compute partitions, with the partition mocked."""
 
 import pytest
-import torch
 
 from aiter.jit.utils import chip_info
 from aiter.ops import mhc
@@ -34,7 +33,7 @@ def test_mhc_policy_follows_the_current_device(monkeypatch):
     current = [1]
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
     monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
+    monkeypatch.setattr(chip_info, "_current_device", lambda: current[0])
     monkeypatch.setattr(mhc, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(mhc, "get_cu_num", lambda: 128)
     mhc.get_mhc_fused_post_pre_config.cache_clear()
