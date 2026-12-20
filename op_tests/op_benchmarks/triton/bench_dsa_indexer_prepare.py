@@ -173,25 +173,6 @@ def bench_one(bencher, tokens, pages, max_pos, key_only, fn):
     return bencher.bench(functools.partial(fn, key_only)) * 1000.0  # ms -> us
 
 
-def eager_us(tokens, pages, max_pos, key_only, fn, iters=200):
-    """Host-side wall time per eager call (no graph), after warmup."""
-    kw = dict(
-        zip(_ROT_KEYS, make_inputs(tokens, HID, QK, H, max_pos, pages)),
-        kv_cache=make_cache(pages)[0],
-    )
-    for _ in range(20):
-        fn(key_only, **kw)
-    torch.cuda.synchronize()
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    start.record()
-    for _ in range(iters):
-        fn(key_only, **kw)
-    end.record()
-    torch.cuda.synchronize()
-    return start.elapsed_time(end) * 1000.0 / iters
-
-
 def main():
     ap = get_parser(kernel_name="DSA indexer prepare")
     ap.add_argument("--tokens", default="1,2,4,8,16,32")
@@ -203,9 +184,6 @@ def main():
         "--key-only", action="store_true", help="time the key-only (skip-logits) path"
     )
     ap.add_argument("--no-baseline", action="store_true")
-    ap.add_argument(
-        "--eager", action="store_true", help="also report eager wall time per call"
-    )
     args = ap.parse_args()
 
     arch = get_arch()
@@ -219,10 +197,7 @@ def main():
         f"dsa_indexer_prepare on {torch.cuda.get_device_name(0)} ({arch}), hidden={HID} q_rank={QK} "
         f"heads={H} pages={args.pages} key_only={args.key_only}"
     )
-    header = f"{'tokens':>7}{'fused us':>11}{'unfused us':>12}{'speedup':>9}"
-    if args.eager:
-        header += f"{'fused eager':>13}{'unfused eager':>15}"
-    print(header)
+    print(f"{'tokens':>7}{'fused us':>11}{'unfused us':>12}{'speedup':>9}")
     for t in [int(v) for v in args.tokens.split(",")]:
         probe = make_inputs(t, HID, QK, H, args.max_pos, args.pages)
         ok, reason = dsa_indexer_prepare_supported(
@@ -236,13 +211,7 @@ def main():
             print(f"{t:>7}{us:>11.2f}")
             continue
         base = bench_one(bencher, t, args.pages, args.max_pos, args.key_only, unfused)
-        line = f"{t:>7}{us:>11.2f}{base:>12.2f}{base / us:>9.2f}"
-        if args.eager:
-            line += (
-                f"{eager_us(t, args.pages, args.max_pos, args.key_only, fused):>13.1f}"
-            )
-            line += f"{eager_us(t, args.pages, args.max_pos, args.key_only, unfused):>15.1f}"
-        print(line)
+        print(f"{t:>7}{us:>11.2f}{base:>12.2f}{base / us:>9.2f}")
     return 0
 
 
