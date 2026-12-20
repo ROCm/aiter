@@ -52,3 +52,28 @@ def dpp_xor_f32(src, offset: int, **kw):
             f"dpp_xor_f32 only supports 16-lane offsets 1, 2, 4, 8; got {offset}"
         )
     return out_i32.bitcast(T.f32)
+
+
+def quad_umax_f32(m):
+    """max over each lane quad of a non-negative f32, as an unsigned max whose DPP moves fold into it."""
+    m = fx.Float32(m).bitcast(fx.Uint32)
+    for ctrl in (177, 78):
+        d = fx.Uint32(update_dpp_i32(fx.Int32(0), m, ctrl, 0xF, 0xF, True))
+        m = (m > d).select(m, d)
+    return m.bitcast(fx.Float32)
+
+
+def swap_max_f32(m):
+    """max of ``m`` over the lanes ``lane ^ 16`` and ``lane ^ 32``: both halves of a permlane swap of two copies."""
+    from flydsl._mlir import ir
+    from flydsl._mlir.dialects import llvm as _llvm
+    from flydsl.expr.typing import T
+
+    pair = ir.Type.parse("!llvm.struct<(i32, i32)>")
+    for permlane_swap in (fx.rocdl.permlane16_swap, fx.rocdl.permlane32_swap):
+        v = fx.Float32(m).bitcast(fx.Int32).ir_value()
+        swap = permlane_swap(pair, v, v, False, False)
+        a = fx.Int32(_llvm.extractvalue(T.i32, swap, [0])).bitcast(fx.Float32)
+        b = fx.Int32(_llvm.extractvalue(T.i32, swap, [1])).bitcast(fx.Float32)
+        m = a.maximumf(b)
+    return m

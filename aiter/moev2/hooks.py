@@ -14,6 +14,7 @@ aiter/moev2/README.md.
 """
 
 import contextlib
+import contextvars
 
 _kernel_calls: list | None = None
 _sort_impl = None
@@ -45,9 +46,9 @@ _UNSET = contextlib.nullcontext()
 
 
 def legacy_globals(kernel_calls: list | None, fused_decode_sort_quant_off: bool):
-    """The legacy code wraps v2 runs in this with its `kernel_bench_callable` and
-    `_fused_decode_sort_quant_disabled` globals, so code that sets them drives v2 too.
-    """
+    """The legacy code wraps v2's routing (the call-cache key reads the switch) and
+    runs in this with its `kernel_bench_callable` and `_fused_decode_sort_quant_disabled`
+    globals, so code that sets them drives v2 too."""
     if kernel_calls is None and not fused_decode_sort_quant_off:
         return _UNSET
     return _legacy_globals(kernel_calls, fused_decode_sort_quant_off)
@@ -62,6 +63,25 @@ def _legacy_globals(kernel_calls, fused_decode_sort_quant_off):
     )
     with legacy_kernel_bench(kernel_calls), off:
         yield
+
+
+_on_v2 = contextvars.ContextVar("aiter_moev2_on_v2", default=False)
+
+
+def run_on_v2(fn, *args, **kwargs):
+    """`fn(*args, **kwargs)` as part of a v2 call. Backends that legacy also calls (the
+    whole-graph implementations) reach legacy entry points such as
+    `aiter.fused_moe.moe_sorting`, which tell the two apart with `on_v2()`."""
+    token = _on_v2.set(True)
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        _on_v2.reset(token)
+
+
+def on_v2() -> bool:
+    """Whether the caller runs inside `run_on_v2`."""
+    return _on_v2.get()
 
 
 def record_kernel(stage: str, call):
