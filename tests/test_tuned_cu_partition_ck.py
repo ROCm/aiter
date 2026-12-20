@@ -186,8 +186,10 @@ def test_cpp_dispatch_gets_the_partitions(device, monkeypatch):
     calls = []
     module = types.SimpleNamespace(set_tuned_cu_fallback=lambda *a: calls.append(a))
     info = {0: ("gfx942", (152, 304)), 1: ("gfx942", (304,)), 2: ("gfx950", (64, 256))}
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: len(info))
-    monkeypatch.setattr(chip_info, "get_gfx_runtime_for_device", lambda d: info[d][0])
+    monkeypatch.setattr(chip_info, "_hip_gpus", lambda: list(info))
+    monkeypatch.setattr(
+        chip_info, "get_partition_info", lambda d: types.SimpleNamespace(gfx=info[d][0])
+    )
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", lambda d: info[d][1])
     core._publish_tuned_cu_fallbacks(module)
     assert calls == [("gfx942", 152, 304), ("gfx950", 64, 256)]
@@ -293,7 +295,7 @@ def current_gpu(monkeypatch):
     devices = {0: (128,), 1: (128, 256)}
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
     monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
+    monkeypatch.setattr(chip_info, "_current_device", lambda: current[0])
     for module in (gemm_op_a8w8, batched_gemm_op_bf16):
         monkeypatch.setattr(module, "get_gfx", lambda: "gfx950")
         monkeypatch.setattr(module, "get_cu_num", lambda: 128)

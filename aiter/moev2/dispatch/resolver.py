@@ -984,6 +984,21 @@ def _resolve(
                 defaults = _default_params(problem, structure)
             except ValueError as error:
                 return declined(f"ranking {region}: {error}")
+        if len(structure) == 1:
+            # Legacy returns its default whole graph before the "run_1stage" line.
+            whole = defaults[structure[0]]
+            logs.append((INFO, f"[fused_moe] using {whole.kernel!r} for {keys}"))
+            note(f"ranking: {_plan_name(structure)} ({region})")
+            plan = MoePlan(
+                (SegmentChoice(structure[0], whole),),
+                "override" if cfg is not None else "default",
+                Params(block_m=whole.block_m, ksplit=whole.ksplit),
+            )
+            note(f"selected {plan.describe()}")
+            metadata = MOEMetadata(
+                None, None, whole.block_m, whole.ksplit, full_impl=whole.impl
+            )
+            return Resolution(plan, metadata, tuple(logs), explain=tuple(explain or ()))
         kernelName2 = ""
         one_stage = _one_stage(structure)
         run_1stage = one_stage is not None
