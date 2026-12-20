@@ -23,7 +23,7 @@ def gpus(monkeypatch):
     def run(current):
         monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", DEVICES.get)
         monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
-        monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
+        monkeypatch.setattr(chip_info, "_current_device", lambda: current)
         monkeypatch.setattr(chip_info, "get_gfx", lambda: "gfx950")
         monkeypatch.setattr(chip_info, "get_cu_num", lambda: DEVICES[current][0])
 
