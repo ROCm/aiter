@@ -4,6 +4,7 @@
 import torch
 from triton.language import TRITON_MAX_TENSOR_NUMEL
 
+from aiter.jit.utils.chip_info import get_gfx_runtime_for_device
 from aiter.ops.triton._triton_kernels.common.splitk_reduce import (
     _gemm_splitk_reduce_kernel,
 )
@@ -56,9 +57,7 @@ def fused_grouped_gemv_fp8(
     width = groups * n
     with torch.cuda.device(x.device):
         # get_arch() caches the target for the config loader across devices.
-        props = torch.cuda.get_device_properties(x.device)
-        arch = getattr(props, "gcnArchName", "").partition(":")[0]
-        if arch != "gfx942" or get_arch() != arch:
+        if get_arch() != "gfx942" or get_gfx_runtime_for_device(x.device) != "gfx942":
             raise ValueError("Expected gfx942 for both the input GPU and Triton target")
         if config is None:
             config, _ = get_gemm_config("FUSED-GROUPED-GEMV-FP8", m, n, k, B=groups)

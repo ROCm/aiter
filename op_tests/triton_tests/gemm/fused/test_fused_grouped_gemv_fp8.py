@@ -95,12 +95,19 @@ def test_grouped_gemv_fp8_graph():
     assert out.shape == (1, 2048) and out.dtype == torch.float8_e4m3fnuz
     assert scale.shape == (1, 1) and scale.dtype == torch.float32
     generator = torch.Generator(device=x.device).manual_seed(42)
-    for case in ("zero", "split", "dense"):
+    for case in ("zero", "split", "rounding", "dense"):
         if case == "zero":
             x.zero_()
         elif case == "split":
             x.copy_(torch.arange(x.numel(), device="cuda").view_as(x) % 19)
             x[:, 1].mul_(4)
+        elif case == "rounding":
+            # FP32 partials of 257 and -256 must leave 1 in column 0.
+            # Only the final BF16 rounding maps column 1's peak to 256.
+            x.zero_()
+            x[0, 0, :2] = -255
+            x[0, 0, 1024:1026] = 1
+            x[0, 0, 2048] = 64
         else:
             # Small integers give exact FP32 sums with either reduction order.
             x.random_(-4, 5, generator=generator)
