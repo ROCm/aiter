@@ -274,9 +274,13 @@ def test_kda_chunk_fwd_intermediates(b, t, h, d, mode, varlen):
         **x, scale=scale, cu_seqlens=cu, return_intermediates=True, **kw
     )
     o_plain, _ = chunk_kda_fwd_flydsl(**x, scale=scale, cu_seqlens=cu, **kw)
-    if fwd_mod._RSOLVE:
+    bounded = fwd_mod._bounded_gate(
+        kw.get("use_gate_in_kernel", False), kw.get("lower_bound")
+    )
+    if fwd_mod._RSOLVE or bounded:
         # Without intermediates the reg / fused routes apply (I + L)^-1 in the
-        # recurrence (rsolve) instead of the intra: equal up to rounding.
+        # recurrence (rsolve) instead of the intra, and the lower_bound gate's
+        # diagonal tiles run on MFMA: equal up to rounding.
         o_err = checkAllclose(
             o.float(),
             o_plain.float(),
@@ -310,6 +314,23 @@ def test_kda_chunk_fwd_intermediates(b, t, h, d, mode, varlen):
     pos = torch.arange(T) % t if varlen else torch.arange(T)
     pos = pos % CHUNK
     tri = (torch.arange(CHUNK)[None, :] <= pos[:, None])[None, :, None, :]
+    # The training intermediates keep fp32 diagonal tiles whatever the config
+    # asks: dt_bias's gradient accumulates any bf16 bias in Akk / w / u.
+    by_diag = [
+        chunk_kda_fwd_flydsl(
+            **x,
+            scale=scale,
+            cu_seqlens=cu,
+            return_intermediates=True,
+            config={"k5_bv": 64, "diag_mfma": diag, "out_bv": 128, "rec": "k5"},
+            **kw,
+        )[2]
+        for diag in (False, True)
+    ]
+    for n, a, b2 in zip(("q", "k", "beta") + INTERMEDIATES, *by_diag):
+        if n in ("Aqk", "Akk"):
+            a, b2 = (torch.where(tri.to(m.device), m, 0) for m in (a, b2))
+        assert torch.equal(a, b2), f"diag_mfma changed the training {n}"
     ret = {"gfx": get_gfx_runtime()}
     for n in INTERMEDIATES:
         a, r = got[n].float(), ref[n].float()

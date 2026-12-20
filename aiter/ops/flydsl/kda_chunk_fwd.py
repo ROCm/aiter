@@ -72,7 +72,8 @@ class _Timer:
 
 # Tunables, by name: ``k5_bv`` -- the K5 recurrence's V block (16 / 32 / 64);
 # ``diag_mfma`` -- the intra diagonal tiles on MFMA (only honoured for the
-# ``lower_bound`` gate in [-5, 0), whose bounded decay it needs).
+# ``lower_bound`` gate in [-5, 0), whose bounded decay it needs, and without
+# ``return_intermediates``: the training forward keeps them in fp32).
 # ``out_bv`` -- V columns per output program (64 doubles the program count;
 # measured slower from T = 2048 at H = 96, so 128 is the default).
 # ``rec`` -- the recurrence + output kernels: ``k5`` (GDN K5, then
@@ -487,7 +488,8 @@ def chunk_kda_fwd_prepare_flydsl(
     ``compact=True`` (internal: the forward without ``return_intermediates``)
     returns only what the K5 recurrence and ``output`` read: Akk is None,
     g_cumsum holds only each chunk's last row (other rows are unset) and Aqk
-    is bf16 with its tiles above the diagonal unset.
+    is bf16 with its tiles above the diagonal unset. Only ``compact`` honours
+    ``diag_mfma``; the full intermediates use fp32 diagonal tiles.
 
     ``rsolve_out`` (internal, a list; needs ``compact``) runs the ``rsolve``
     intra for ``compile_recurrence(rsolve=True)``: ``w`` is
@@ -523,9 +525,14 @@ def chunk_kda_fwd_prepare_flydsl(
     w = torch.empty_like(qg)
     u = None if rsolve else torch.empty(B, T, H, V, device=dev, dtype=bf)
     # The lower_bound gate bounds the per-token decay, which the MFMA
-    # diagonal tiles need; any other gate keeps them in fp32.
-    diag = _bounded_gate(use_gate_in_kernel, lower_bound) and (
-        diag_mfma is None or bool(diag_mfma)
+    # diagonal tiles need; any other gate keeps them in fp32. The training
+    # intermediates keep them in fp32 too: the bf16 operands bias Akk / w / u
+    # consistently, and each layer's dt_bias gradient sums that bias over the
+    # layer's micro-batches past the 2e-2 tolerance.
+    diag = (
+        compact
+        and _bounded_gate(use_gate_in_kernel, lower_bound)
+        and (diag_mfma is None or bool(diag_mfma))
     )
     mode = (rsolve_mode or _RSOLVE) if rsolve else 0
     if mode == 3 and not diag:
