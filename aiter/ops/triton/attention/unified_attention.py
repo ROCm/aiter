@@ -18,6 +18,7 @@ from aiter.ops.triton._triton_kernels.attention.unified_attention import (
 from aiter.ops.triton.utils._triton import arch_info
 from aiter.ops.triton.utils.common_utils import max_addressable_bytes
 from aiter.ops.triton.utils.device_info import get_num_sms
+from aiter.ops.triton.utils.logger import AiterTritonLogger
 from aiter.ops.triton.utils.types import e4m3_dtype
 from aiter.ops.triton.utils.unified_attention_utils import (
     get_dtype_str,
@@ -134,6 +135,7 @@ _UA2D_FUSED_EPILOGUE_MIN_KV = int(
 )
 
 
+_LOGGER = AiterTritonLogger()
 DEVICE_ARCH = arch_info.get_arch()
 IS_DEVICE_ARCH_GFX12 = DEVICE_ARCH in ("gfx1250", "gfx1250-strict")
 WARP_SIZE = 32 if IS_DEVICE_ARCH_GFX12 else 64
@@ -806,10 +808,12 @@ def unified_attention(
 
     Limits:
         Non-causal attention does not support a sliding window, ALiBi, a
-        query-query bias or an fp4 q or cache. The Gluon kernels are
+        query-query bias, an fp4 q or cache, or a shuffled KV cache with a
+        non-power-of-2 head size. The Gluon kernels are
         causal-only, so non-causal calls run the Triton kernels, except a
-        decode batch (max_seqlen_q == 1), which keeps Gluon where available.
-        Non-causal calls with max_seqlen_q > 1 raise on gfx1250 (not validated).
+        non-deterministic uniform decode batch (max_seqlen_q == 1 with one
+        query per sequence), which keeps Gluon where available. Non-causal
+        calls other than uniform decode raise on gfx1250 (not validated).
 
     With deterministic=True, decode is batch-invariant: a sequence's output does
     not depend on which other sequences share the batch. The kernel, its tiles
@@ -833,12 +837,23 @@ def unified_attention(
             raise ValueError(
                 "Non-causal attention does not support an fp4 Q or KV cache"
             )
-    ALL_DECODE = int(max_seqlen_q) == 1
+        if shuffled_kv_cache and (q.shape[-1] & (q.shape[-1] - 1) != 0):
+            raise ValueError(
+                "Non-causal attention with a shuffled KV cache requires a power-of-2 "
+                f"head size, got head_size={q.shape[-1]}"
+            )
+    # Non-causal decode takes the fixed-row decode fast path only when every
+    # sequence has one physical query row and deterministic mode is off (so
+    # deterministic non-causal decode keeps one kernel across batch shapes).
+    ALL_DECODE = int(max_seqlen_q) == 1 and (
+        causal or (not deterministic and q.shape[0] == len(seqused_k))
+    )
     if not causal and not ALL_DECODE and IS_DEVICE_ARCH_GFX12:
         raise ValueError(
-            "Non-causal attention with more than one query token is not validated on gfx1250"
+            "Non-causal attention (except uniform decode with max_seqlen_q == 1) "
+            "is not validated on gfx1250"
         )
-    # A decode query sees all keys either way, so it keeps the causal kernels.
+    # A uniform decode query sees all keys either way, so it keeps the causal kernels.
     non_causal = not causal
     causal = causal or ALL_DECODE
     if deterministic:
@@ -856,6 +871,9 @@ def unified_attention(
         # on it cannot follow the batch.
         max_seqlen_k = _DETERMINISTIC_MAX_SEQLEN_K
 
+    explicit_gluon_non_causal = (
+        non_causal and backend is not None and backend.lower() == "gluon"
+    )
     if backend is None:
         backend = "gluon" if _is_gluon_available() else "triton"
     backend = backend.lower()
@@ -864,7 +882,7 @@ def unified_attention(
         "gluon",
     ), f"Unknown backend '{backend}', must be 'triton' or 'gluon'"
     # The Gluon kernels are causal-only, so non-causal calls run the Triton kernels;
-    # a non-causal decode batch keeps Gluon where it is available.
+    # a non-causal uniform decode batch keeps Gluon where it is available.
     if not causal or (non_causal and not _is_gluon_available()):
         backend = "triton"
     if backend == "gluon":
@@ -1069,6 +1087,17 @@ def unified_attention(
             else:
                 assert False, f"No gluon subwrapper for {DEVICE_ARCH}"
         else:
+            if explicit_gluon_non_causal:
+                _LOGGER.debug(
+                    "Gluon unified_attention does not support this non-causal call "
+                    "(max_seqlen_q=%s, num_tokens=%s, num_seqs=%s, q_dtype=%s, kv_dtype=%s); "
+                    "falling back to Triton 2D",
+                    params.max_seqlen_q,
+                    params.num_tokens,
+                    params.num_seqs,
+                    params.q_dtype,
+                    params.kv_cache_dtype,
+                )
             _unified_attention_2d_triton(params)
         if epilogue and not fused_2d_gate:
             _output_epilogue(out, final_out, output_gate, output_rows)
@@ -1156,6 +1185,17 @@ def unified_attention(
             else:
                 assert False, f"No gluon subwrapper for {DEVICE_ARCH}"
         else:
+            if explicit_gluon_non_causal:
+                _LOGGER.debug(
+                    "Gluon unified_attention does not support this non-causal call "
+                    "(max_seqlen_q=%s, num_tokens=%s, num_seqs=%s, q_dtype=%s, kv_dtype=%s); "
+                    "falling back to Triton 3D",
+                    params.max_seqlen_q,
+                    params.num_tokens,
+                    params.num_seqs,
+                    params.q_dtype,
+                    params.kv_cache_dtype,
+                )
             _unified_attention_3d_triton(
                 params,
                 segm_output,
