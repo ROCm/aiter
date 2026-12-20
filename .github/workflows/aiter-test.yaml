@@ -23,6 +23,8 @@ env:
   AITER_PREBUILD_CACHE_SUFFIX: ${{ (!github.event.pull_request || contains(github.event.pull_request.labels.*.name, 'ci:mi300x') || github.event.label.name == 'ci:mi300x') && 'gfx942-gfx950' || 'gfx950' }}
   AITER_WHEEL_ARTIFACT_NAME: aiter-whl-${{ github.run_id }}
   AITER_PREBUILD_MAX_JOBS: "64"
+  AITER_CI_S3_STAGING: s3://framework-whls-nightlies/ci-artifacts/aiter
+  AITER_CI_S3_PUBLIC: https://rocm.frameworks-nightlies.amd.com/ci-artifacts/aiter
 
 permissions:
   contents: read
@@ -479,6 +481,24 @@ jobs:
           compression-level: 0
           retention-days: 14
 
+      - name: Setup AWS CLI for CI wheel mirror
+        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && (!github.event.pull_request || !github.event.pull_request.head.repo.fork) }}
+        continue-on-error: true
+        uses: ./.github/actions/setup-aws-cli
+        with:
+          role-to-assume: arn:aws:iam::661452401056:role/framework-aiter-nightlies
+
+      - name: Upload wheel to S3 CI mirror
+        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && (!github.event.pull_request || !github.event.pull_request.head.repo.fork) }}
+        continue-on-error: true
+        uses: ./.github/actions/upload-aiter-wheel-s3
+        with:
+          wheel-dir: aiter_wheels
+          python-version: ${{ matrix.python_version }}
+          s3-staging: ${{ env.AITER_CI_S3_STAGING }}
+          s3-public: ${{ env.AITER_CI_S3_PUBLIC }}
+          retention-days: "14"
+
       - name: Drop registry credentials
         if: always()
         run: |
@@ -496,6 +516,12 @@ jobs:
       id-token: write
       contents: read
     steps:
+      - name: Checkout local actions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/setup-aws-cli
+
       - name: Download all wheel artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -503,20 +529,10 @@ jobs:
           path: all-wheels
           merge-multiple: true
 
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6
+      - name: Setup AWS CLI
+        uses: ./.github/actions/setup-aws-cli
         with:
-          aws-region: us-east-1
           role-to-assume: arn:aws:iam::661452401056:role/framework-aiter-nightlies
-
-      - name: Install AWS CLI
-        run: |
-          if ! command -v aws &> /dev/null; then
-            curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
-            unzip -q awscliv2.zip
-            sudo ./aws/install
-            rm -rf awscliv2.zip aws
-          fi
 
       - name: Upload wheels and versioned manifest to S3
         run: |
@@ -856,8 +872,18 @@ jobs:
           path: aiter_wheels
           key: ${{ runner.os }}-aiter-wheel-${{ github.event.pull_request.head.sha || github.sha }}-py3.12-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}
 
+      - name: Download Aiter wheel from S3 CI mirror
+        if: ${{ steps.restore_aiter_wheel.outputs.cache-hit != 'true' && (!github.event.pull_request || !github.event.pull_request.head.repo.fork) }}
+        id: download_aiter_wheel_s3
+        continue-on-error: true
+        timeout-minutes: 15
+        uses: ./.github/actions/download-aiter-wheel-s3
+        with:
+          manifest-url: ${{ env.AITER_CI_S3_PUBLIC }}/runs/${{ github.run_id }}/${{ github.run_attempt }}/py3.12/manifest.json
+          output-dir: aiter_wheels
+
       - name: Download Aiter wheel artifact
-        if: steps.restore_aiter_wheel.outputs.cache-hit != 'true'
+        if: steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.download_aiter_wheel_s3.outcome != 'success'
         id: download_aiter_wheel
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 30
@@ -867,7 +893,7 @@ jobs:
           path: aiter_wheels
 
       - name: Retry Download Aiter wheel artifact
-        if: steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.download_aiter_wheel.outcome == 'failure'
+        if: steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.download_aiter_wheel_s3.outcome != 'success' && steps.download_aiter_wheel.outcome == 'failure'
         id: retry_aiter_wheel
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 30
