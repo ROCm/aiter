@@ -7,6 +7,7 @@ The wrapper (attention/dsa_indexer_prepare.py) has the contract."""
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from aiter.ops.triton._gluon_kernels.common.utils import interleaved_rope
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 _INV_SQRT_128 = gl.constexpr(0.08838834764831845)
@@ -427,16 +428,16 @@ def _load_rope(
     SS: gl.constexpr,
     BUFFER: gl.constexpr,
 ):
-    """cos/sin of the row's position, 32 pairs; lanes >= 32 get (1, 0) = identity.
-    A padded row (slot < 0) can hold any position, so it is clamped to the tables."""
-    pair = gl.arange(0, 64, gl.BlockedLayout([1], [64], [1], [0]))
+    """cos/sin per lane for the row's position (pair i on lanes 2i, 2i + 1; (1, 0) from
+    lane 64). A padded row (slot < 0) may hold any position, so it is clamped first."""
+    col = gl.arange(0, 128, gl.BlockedLayout([2], [64], [1], [0]))
     pos = gl.load(Positions + row)
     padded = gl.load(Slots + row) < 0
     pos = gl.where(padded, gl.minimum(gl.maximum(pos, 0), max_pos - 1), pos)
     if BUFFER:
         pos = pos.to(gl.int32)
-    c = _load(Cos, pos * SC + pair, pair < 32, 1.0, BUFFER).to(gl.float32)
-    s = _load(Sin, pos * SS + pair, pair < 32, 0.0, BUFFER).to(gl.float32)
+    c = _load(Cos, pos * SC + col // 2, col < 64, 1.0, BUFFER).to(gl.float32)
+    s = _load(Sin, pos * SS + col // 2, col < 64, 0.0, BUFFER).to(gl.float32)
     return (c, s)
 
 
@@ -444,14 +445,13 @@ def _load_rope(
 def _rotate_hadamard(x, c, s):
     """Interleaved RoPE on the first 64 lanes (bf16 rounded), then the normalized
     Hadamard(128) transform (bf16 rounded)."""
-    lo, hi = gl.split(gl.reshape(x, (64, 2)))
-    c = gl.convert_layout(c, lo.type.layout)
-    s = gl.convert_layout(s, lo.type.layout)
-    pair = gl.arange(0, 64, lo.type.layout)
-    rlo = gl.where(pair < 32, lo * c + -hi * s, lo).to(gl.bfloat16).to(gl.float32)
-    rhi = gl.where(pair < 32, hi * c + lo * s, hi).to(gl.bfloat16).to(gl.float32)
-    x = gl.reshape(gl.join(rlo + rhi, rlo - rhi), (128,))
-    for bit in gl.static_range(1, 7):
+    x2 = gl.reshape(x, (1, 128))
+    c = gl.convert_layout(gl.reshape(c, (1, 128)), x2.type.layout)
+    s = gl.convert_layout(gl.reshape(s, (1, 128)), x2.type.layout)
+    r = gl.convert_layout(gl.reshape(interleaved_rope(x2, c, s), (128,)), x.type.layout)
+    d = gl.arange(0, 128, x.type.layout)
+    x = gl.where(d < 64, r, x).to(gl.bfloat16).to(gl.float32)
+    for bit in gl.static_range(0, 7):
         x = _butterfly(x, bit)
     return (x * _INV_SQRT_128).to(gl.bfloat16).to(gl.float32)
 
