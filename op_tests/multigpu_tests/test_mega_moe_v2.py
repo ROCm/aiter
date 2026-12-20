@@ -35,8 +35,9 @@ route, forward(shared_in=) == forward() + shared_in.dense() bit for bit, in the 
 The V4.1-Flash DSpark draft MoE (128 experts, topk 3): the return format of each route (configs), its 1024-row
 small-input runtime on a hot-expert route (no rank sending FP8 rows) and, under the combine_wire="fp8" opt-in,
 its large-input route on a hot-expert route. Muse Spark EP8 A4W4 (separated W1, post-GEMM2 RMSNorm, see
---suite norm): the large-input route under three norms (then another eps, then another weight) and the
-staged route once through forward(); no other call takes the staged route (--suite routes and size do).
+--suite norm): the large-input route under three norms (then another eps, then another weight), the
+staged route once through forward(), and a compact-staging topk=8 RetMerge (ret_merge=4, ret_merge_i8=True)
+large-input check reusing those weights; no other call takes the staged route (--suite routes and size do).
 
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite ci
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --bs-list 1,64,128
@@ -143,6 +144,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
     _fp8_rows_min_rows,
 )
 from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight, shuffle_weight_a16w4
+from aiter.test_common import checkAllclose
 from aiter.utility import fp4_utils
 
 # Replica choices whose ret_merge rows regroup differ by rounding only: measured 3.5e-3 - 5.7e-3 relL2.
@@ -2857,8 +2859,46 @@ def _ci_draft(ctx, args):
         _ci_call(ctx, args, CI_LARGE_ROWS, ROUTE_LARGE_M, args.seed + 9, hot=True)
 
 
+def _ret_merge_allclose(out, ref, quant, device):
+    """Calibrated FP32 checkAllclose over all ranks; returns (all_ranks_zero_mismatch, max_err_ratio).
+
+    Scales atol by the EP-wide reference RMS so tolerances track quantization noise across model dims
+    and activations (a8w4: rtol=0.20, atol=0.50*rms; a4w4: rtol=0.35, atol=1.60*rms): valid outputs
+    yield zero element mismatches (err == 0), while 16 zeroed output channels fail checkAllclose.
+    """
+    ref_f = ref.float()
+    out_f = out.float()
+    stats = torch.tensor(
+        [float(ref_f.square().sum().item()), float(ref_f.numel())],
+        dtype=torch.float64,
+        device=device,
+    )
+    dist.all_reduce(stats)
+    ref_rms = float((stats[0] / stats[1]).sqrt().item()) if stats[1].item() > 0 else 0.0
+    if quant == "a4w4":
+        rtol, atol = 0.35, max(1.60 * ref_rms, 1e-4) if ref_rms > 0 else 0.0
+    else:
+        rtol, atol = 0.20, max(0.50 * ref_rms, 1e-4) if ref_rms > 0 else 0.0
+    err = float(
+        checkAllclose(
+            ref_f,
+            out_f,
+            rtol=rtol,
+            atol=atol,
+            tol_err_ratio=0.0,
+            printLog=False,
+        )
+    )
+    max_err = _reduce_float(err, device, dist.ReduceOp.MAX)
+    return _all_ranks(err == 0.0, device), max_err
+
+
 def _ci_muse_spark(ctx, args):
-    """Muse Spark EP8: large-input under three norms and with -1 slots, then the staged route once."""
+    """Muse Spark EP8: large-input under three norms and with -1 slots, the staged route once, then
+    an enabled topk=8 compact-staging RetMerge (ret_merge=4, ret_merge_i8=True) check reusing Row 6's weights.
+    """
+    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_large_m as lm
+
     norms = ctx.norms
     for which, norm in enumerate(norms):
         _ci_call(
@@ -2887,6 +2927,115 @@ def _ci_muse_spark(ctx, args):
         norm=norms[0],
     )
 
+    # Reuse Row 6's weights and arenas to exercise topk > 6 compact-staging RetMerge (including bit-31
+    # triangular codes >= 8, overflow slots, masked -1/NaN slots, all-masked c_keep_bits == 0, and idle rank).
+    moe, net, device = ctx.moe, ctx.net, ctx.device
+    n = CI_LARGE_ROWS[ctx.rank]
+    rx, rw, rids = _ci_inputs(ctx, CI_LARGE_ROWS, args.seed + 10)
+    rx, rw, rids = rx.clone(), rw.clone(), rids.clone()
+    if n > 0:
+        gen = torch.Generator(device=device).manual_seed(args.seed + 700 + ctx.rank)
+        epr = net["experts"] // ctx.world
+        peer_e0 = ((ctx.rank + 1) % ctx.world) * epr
+        if n > 1:
+            odd = torch.arange(1, n, 2, device=device)
+            _, local_e = torch.topk(
+                torch.rand((odd.numel(), epr), generator=gen, device=device),
+                net["topk"],
+                dim=-1,
+            )
+            rids[odd] = local_e.to(torch.int32) + peer_e0
+            even = torch.arange(2, n, 2, device=device)
+            if even.numel():
+                drop = (
+                    torch.rand(
+                        (even.numel(), net["topk"]), generator=gen, device=device
+                    )
+                    < 0.25
+                )
+                even_ids = rids[even]
+                even_ids[drop] = -1
+                rids[even] = even_ids
+        rids[0, :] = -1
+        rw[rids < 0] = float("nan")
+    ref = _moe_reference(moe, rx, rw, rids, ctx.refw[0], post_norm=None)
+    orig_select = lm.select_fused_config
+
+    def _patched(*a, **kw):
+        c = orig_select(*a, **kw)
+        return replace(
+            c,
+            fused_stage2=replace(
+                c.fused_stage2,
+                comb_tok_wait=True,
+                epi_vec=False,
+                unit128_pre=False,
+                ret_merge=4,
+                ret_merge_i8=True,
+                route_i8=True,
+            ),
+        )
+
+    lm.select_fused_config = _patched
+    rt = None
+    try:
+        rt = lm.LargeMRuntime(
+            rank=ctx.rank,
+            world_size=ctx.world,
+            model_dim=net["model_dim"],
+            inter_dim=net["inter_dim"],
+            experts=net["experts"],
+            topk=net["topk"],
+            max_tok_per_rank=moe.mtpr,
+            quant=args.quant,
+            swiglu_limit=net["swiglu_limit"],
+            w1=ctx.weights[0],
+            w1_scale=ctx.weights[1],
+            w2=ctx.weights[2],
+            w2_scale=ctx.weights[3],
+            state_slots=1,
+            payload_arena=(moe._payload_arena if moe._large_m_shares_payload else None),
+            s1_output_arena=moe._s1_output_arena,
+            combine_input=moe._combine_input,
+            quant_buffers=(moe._s1_quant_x, moe._s1_quant_scale),
+            device=device.index,
+            w1_gate_up_separated=moe.w1_gate_up_separated,
+        )
+        out1 = rt.forward(rx, rw, rids, max_tokens=max(CI_LARGE_ROWS))[:n].clone()
+        _barrier()
+        out2 = rt.forward(rx, rw, rids, max_tokens=max(CI_LARGE_ROWS))[:n].clone()
+        _barrier()
+        det = _all_ranks(torch.equal(out1, out2), device)
+        finite = _all_ranks(torch.isfinite(out1).all(), device)
+        zero_ok = _all_ranks((out1[0] == 0).all() if n > 0 else True, device)
+        close_ok, close_err = _ret_merge_allclose(out1, ref, args.quant, device)
+        bad_cols = _mismatched_cols(out1, ref)
+        rel = _rel_l2(out1, ref)
+        bad = _mismatched_rows(out1, ref)
+        ok = (
+            det
+            and finite
+            and zero_ok
+            and close_ok
+            and bad_cols == 0
+            and rel < args.rtol
+            and bad == 0
+        )
+        _ci_report(
+            ctx,
+            ok,
+            f"ret_merge_r4_i8 rows={list(CI_LARGE_ROWS)} close_err={close_err:.6f} "
+            f"bad_cols={bad_cols} relL2_vs_ref={rel:.6f} mismatched_rows={bad} "
+            f"det={det} zero_ok={zero_ok} finite={finite}",
+        )
+    finally:
+        lm.select_fused_config = orig_select
+        if rt is not None:
+            rt._launch_cache.clear()
+            del rt
+        torch.cuda.empty_cache()
+        _barrier()
+
 
 def _norm_ci_instance(args, rank, world, device):
     """Context for _ci_muse_spark: the norm instance with one layer of weights."""
@@ -2901,6 +3050,7 @@ def _norm_ci_instance(args, rank, world, device):
         rank=rank,
         world=world,
         device=device,
+        weights=packed[:4],
         refw=[packed[4:]],
         norms=norms,
         large_m=True,
@@ -3246,6 +3396,10 @@ def _run_ret_merge(args, rank, world, device):
                 _barrier()
                 det = _all_ranks(torch.equal(out1, out2), device)
                 finite = _all_ranks(torch.isfinite(out1).all(), device)
+                close_ok, close_err = _ret_merge_allclose(
+                    out1, refs[name], args.quant, device
+                )
+                bad_cols = _mismatched_cols(out1, refs[name])
                 rel = _rel_l2(out1, refs[name])
                 bad = _mismatched_rows(out1, refs[name])
                 zeros_ok = (
@@ -3253,10 +3407,19 @@ def _run_ret_merge(args, rank, world, device):
                     if name != "masked_zero"
                     else _all_ranks((out1[zero_rows] == 0).all(), device)
                 )
-                ok = det and finite and zeros_ok and rel < args.rtol and bad == 0
+                ok = (
+                    det
+                    and finite
+                    and zeros_ok
+                    and close_ok
+                    and bad_cols == 0
+                    and rel < args.rtol
+                    and bad == 0
+                )
                 if rank == 0:
                     print(
-                        f"[RET_MERGE] {label:12s} {name:15s} relL2={rel:.5f} bad={bad} "
+                        f"[RET_MERGE] {label:12s} {name:15s} close_err={close_err:.6f} "
+                        f"bad_cols={bad_cols} relL2={rel:.5f} bad={bad} "
                         f"det={det} fin={finite} zero_ok={zeros_ok} {'PASS' if ok else 'FAIL'}",
                         flush=True,
                     )
@@ -3266,6 +3429,7 @@ def _run_ret_merge(args, rank, world, device):
             # CUDAGraph capture on all_same_remote, mutate in-place to masked_zero (c_keep_bits == 0), replay.
             gx, gw, gi = x_base.clone(), w_remote.clone(), ids_remote.clone()
             s = torch.cuda.Stream(device=device)
+            s.wait_stream(torch.cuda.current_stream(device))
             with torch.cuda.stream(s):
                 rt.forward(gx, gw, gi, max_tokens=tokens)
             s.synchronize()
