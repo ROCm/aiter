@@ -134,6 +134,18 @@ def check_gfx950_asm_rejects_page_size():
                 q_scale=scale,
                 kv_scale=scale,
             )
+    # The availability query must agree with the launchers.
+    for page in (1, page_size):
+        support = aiter.get_mla_decode_shape_support(
+            nhead,
+            1,
+            torch.bfloat16,
+            torch.bfloat16,
+            persistent=False,
+            page_size=page,
+            arch="gfx950",
+        )
+        assert support.supported is (page == 1), support
     with pytest.raises(RuntimeError, match="supports only page_size 1"):
         aiter.mla.mla_prefill_fwd(
             q.to(torch.bfloat16),

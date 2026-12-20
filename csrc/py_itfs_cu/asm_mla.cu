@@ -607,6 +607,13 @@ MlaAsmDecodeCfg mla_asm_decode_config(const std::string& arch_id,
             c.reason = ": unsupport Q dtype";
             return c;
         }
+        // The gfx950 kernels ignore s_log2_plen; see mla_decode_stage1_asm_fwd.
+        if(arch_id == "gfx950" && page_size != 1)
+        {
+            c.status = MlaAsmStatus::RemapReject;
+            c.reason = ": gfx950 asm MLA supports only page_size 1";
+            return c;
+        }
         c = mla_asm_decode_remap(arch_id,
                                  q_type,
                                  kv_type,
@@ -1527,7 +1534,9 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(
                               persistent,
                               causal != 0,
                               lse != nullptr,
-                              g_kv_indptr != nullptr && g_kv_indptr->data_ptr() != nullptr);
+                              g_kv_indptr != nullptr && g_kv_indptr->data_ptr() != nullptr,
+                              false,
+                              page_size);
     AITER_CHECK(dcfg.status != MlaAsmStatus::RemapReject, __func__, dcfg.reason);
     AITER_CHECK(
         dcfg.max_q_x_kv_split == 0 || kv_split == 1 ||
