@@ -301,7 +301,9 @@ def measure(candidates, case, want, query_lens, kv_lens, atol=None):
         )
         for q, k in zip(query_lens, kv_lens)
     )
-    d, hkv = case["q"].shape[2], case["k"].shape[2]
+    # Vectorized K is [blocks, Hkv, D/k_width, block, k_width]: Hkv sits on axis 1, not 2.
+    d = case["q"].shape[2]
+    hkv = case["k"].shape[1 if case.get("shuffled_kv_cache") else 2]
     flops = 4 * heads * d * pairs
     nbytes = sum(query_lens) * heads * d * (1 + case["out"].element_size())
     nbytes += 2 * sum(kv_lens) * hkv * d
@@ -384,7 +386,10 @@ def test_prefill(dtype, causal, kind, layout):
 # split-KV count (0 = the shipped rule); s_cap > splits runs the grid wider than the live
 # splits so the marker path and the NaN-filled workspace are exercised.
 FLYDSL_PATH_CASES = {
+    "d256_g3_prefill": (256, 3, 1, [256], [1024], 64, 0, 0),
     "d256_g4_prefill": (256, 4, 2, [512], [512], 16, 0, 0),
+    "d256_g6_prefill": (256, 6, 2, [256], [1024], 64, 0, 0),
+    "d256_g6_split2_subpage": (256, 6, 1, [512], [3512], 16, 2, 0),
     "d256_g16_extend": (256, 16, 1, [256], [4096], 64, 0, 0),
     # Query blocks straddle a 64-token tile boundary, so rows see no key in the last split.
     "d256_g8_split4_keyless": (256, 8, 1, [512], [3512], 16, 4, 0),
