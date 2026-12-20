@@ -703,13 +703,17 @@ def _dtypes_ok(q, k, v, out, cu_seqlens_q, seqused_k, block_table) -> bool:
     )
 
 
-def _descales_ok(q_descale, k_descale, v_descale) -> bool:
+def _descales_ok(q_descale, k_descale, v_descale, device=None) -> bool:
     """Per-tensor fp8 descales are mandatory: the kernel reads all three to form
     c_logit_scale and the V dequant. They reach here through _as_1d_descale, so
     numel()==1 admits a [1] tensor, a 0-dim scalar and a broadcast scalar alike;
-    per-head descales decline."""
+    per-head descales decline. With ``device``, each must also live on it: the
+    kernel dereferences the raw pointer on the launch device."""
     return all(
-        d is not None and d.dtype == torch.float32 and d.numel() == 1
+        d is not None
+        and d.dtype == torch.float32
+        and d.numel() == 1
+        and (device is None or d.device == device)
         for d in (q_descale, k_descale, v_descale)
     )
 
@@ -962,8 +966,15 @@ def _fp8_extend_supported(
         -int(max_seqlen_k) // block_size
     ):
         return False, "block table width"
+    # Equal strides alone admit a V with a different page count.
+    if k.shape != v.shape:
+        return False, "kv shape"
     if k.stride() != v.stride() or k.stride(-1) != 1 or block_table.stride(1) != 1:
         return False, "kv strides"
+    # The launcher addresses K/V rows and Q tokens in 4-byte words (kv_s1 // 4,
+    # q_off // 4), so a stride that is not a multiple of 4 would truncate.
+    if k.stride(1) % 4 or q.stride(0) % 4:
+        return False, "stride alignment"
     if (
         q.stride(2) != 1
         or q.stride(1) != head_size
@@ -976,8 +987,10 @@ def _fp8_extend_supported(
         return False, "unsupported feature"
     if q_scales is not None or output_scale is not None or sinks is not None:
         return False, "unsupported feature"
-    if not _descales_ok(q_descale, k_descale, v_descale):
+    if not _descales_ok(q_descale, k_descale, v_descale, q.device):
         return False, "descales"
+    if cu_seqlens_q.dim() != 1 or seqused_k.dim() != 1:
+        return False, "index rank"
     if not (cu_seqlens_q.is_contiguous() and seqused_k.is_contiguous()):
         return False, "index layout"
     if block_table.shape[0] < num_seqs or seqused_k.shape[0] != num_seqs:
@@ -1111,6 +1124,11 @@ def _fp8_extend_gate(
             and v_descale is not None
             and v_descale.dtype == torch.float32
             and v_descale.numel() == 1,
+            # Descale devices: the gate declines one off q.device.
+            tuple(
+                d.device if d is not None else None
+                for d in (q_descale, k_descale, v_descale)
+            ),
             # The gate's length-1-row decline: the heuristic (q.shape and the ints
             # above are keyed) and the env, read per call because the tests patch it
             # and, as in the gate, only when the heuristic fails.
@@ -1180,26 +1198,29 @@ def flydsl_fp8_extend(
     already checked everything extend asserts (dtypes, strides, int32 metadata,
     one-element f32 descales), and its casts are no-ops here, so they only cost
     host time on a launch-bound path."""
-    _fp8_extend_gfx950.fp8_extend_attention(
-        q,
-        k,
-        v,
-        out,
-        cu_seqlens_q,
-        seqused_k,
-        block_table if block_table.shape[0] == num_seqs else block_table[:num_seqs],
-        q_descale,
-        k_descale,
-        v_descale,
-        float(softmax_scale),
-        window=_fp8_extend_window(window_size),
-        bias=P_MAX_LOG2,
-        # Opt-in exp-free softmax, for measurement; default keeps the exp path
-        # (arXiv:2611.09225). Read per call: the AOT replay and the tests switch it within one process.
-        exp_free=os.environ.get("AITER_FLYDSL_FP8_EXTEND_EXP_FREE", "0") == "1",
-        # Enables split-KV of length-1 rows.
-        max_seqlen_k=int(max_seqlen_k),
-    )
+    # Compilation, the workspace cache and capture checks read the ambient device,
+    # so a Q on a non-current GPU needs its own context for the whole call.
+    with torch.cuda.device(q.device):
+        _fp8_extend_gfx950.fp8_extend_attention(
+            q,
+            k,
+            v,
+            out,
+            cu_seqlens_q,
+            seqused_k,
+            block_table if block_table.shape[0] == num_seqs else block_table[:num_seqs],
+            q_descale,
+            k_descale,
+            v_descale,
+            float(softmax_scale),
+            window=_fp8_extend_window(window_size),
+            bias=P_MAX_LOG2,
+            # Opt-in exp-free softmax, for measurement; default keeps the exp path
+            # (arXiv:2611.09225). Read per call: the AOT replay and the tests switch it within one process.
+            exp_free=os.environ.get("AITER_FLYDSL_FP8_EXTEND_EXP_FREE", "0") == "1",
+            # Enables split-KV of length-1 rows.
+            max_seqlen_k=int(max_seqlen_k),
+        )
     return out
 
 

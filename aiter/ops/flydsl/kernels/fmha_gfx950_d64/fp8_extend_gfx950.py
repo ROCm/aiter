@@ -1293,6 +1293,10 @@ def fp8_extend_attention(
     if q.shape[2] not in (64, 128):
         raise ValueError(f"head_size {q.shape[2]} unsupported; expected 64 or 128")
     n = q.shape[0]
+    # An empty shard has nothing to write; launching would still run the page-id
+    # prologue and read entry 0 of a possibly empty block table.
+    if n == 0:
+        return
     hk = k_cache.shape[2]
     bs = seq_lens.numel()
     gqa = q.shape[1] // hk
