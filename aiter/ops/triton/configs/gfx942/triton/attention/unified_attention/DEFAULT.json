@@ -354,13 +354,6 @@
     }
   },
   "attn_2d_deterministic": {
-    "D_LEQ_64": {
-      "BLOCK_M": 128,
-      "TILE_SIZE": 64,
-      "SPLIT_UNMASKED_LOOP": false,
-      "num_warps": 4,
-      "num_stages": 2
-    },
     "any": {
       "BLOCK_M": 128,
       "TILE_SIZE": 64,

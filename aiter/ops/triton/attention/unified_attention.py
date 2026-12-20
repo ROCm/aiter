@@ -170,8 +170,7 @@ _DETERMINISTIC_MAX_SEQLEN_K = 2048
 # the Gluon decode grid; gfx942: the Triton kernels). gfx1250's 3D path has not run yet.
 _DETERMINISTIC_DECODE_ARCHS = ("gfx950", "gfx942")
 # Archs where deterministic prefill (max_seqlen_q > 1) was run and verified, with bf16.
-# It uses one fixed config per head size (a model constant), the
-# attn_2d_deterministic table.
+# It uses one config for every batch, the attn_2d_deterministic table.
 _DETERMINISTIC_PREFILL_ARCHS = ("gfx950", "gfx942")
 # Per-arch largest head size verified for deterministic prefill; no entry means no
 # limit. On gfx942 the attn_2d_deterministic `any` row spills heavily above 128 and
@@ -249,10 +248,9 @@ def unified_attention_deterministic_supported(
 ) -> bool:
     """Whether unified_attention(deterministic=True) runs these calls on this device:
     decode batches (max_seqlen_q == 1), or with prefill=True also prefill batches.
-    Decode and prefill (bf16, Triton) run on the archs in
-    _DETERMINISTIC_DECODE_ARCHS and _DETERMINISTIC_PREFILL_ARCHS. Prefill is also
-    limited to _DETERMINISTIC_PREFILL_MAX_HEAD_SIZE[arch] when head_size is given
-    (the larger of q/k's and v's head size).
+    Decode runs on gfx942 and gfx950. Prefill runs on gfx950, and on gfx942 with
+    head_size <= 128 (head_size is the larger of the q/k and v head sizes, and is
+    not checked when None). Prefill also requires bf16 and the Triton backend.
     The arguments that are given are checked as unified_attention checks them.
     use_alibi_slopes and use_qq_bias tell if the calls pass alibi_slopes and
     qq_bias, as in the kernel config.
@@ -859,11 +857,11 @@ def unified_attention(
     not depend on which other sequences share the batch. The kernel, its tiles
     and the KV split are then chosen from the model's shapes and dtypes only,
     never from the batch (sequence count, longest KV length, CU occupancy), and
-    the KV range is not split. Decode (max_seqlen_q == 1) is supported on
-    _DETERMINISTIC_DECODE_ARCHS. Prefill (max_seqlen_q > 1) is supported on
-    _DETERMINISTIC_PREFILL_ARCHS, with bf16, the Triton backend and the head sizes
-    in _DETERMINISTIC_PREFILL_MAX_HEAD_SIZE. Prefill is also chunk-invariant and cache-invariant: the
-    output of a query does not change when its prompt is split or partly cached.
+    the KV range is not split. Decode (max_seqlen_q == 1) is supported on gfx942
+    and gfx950. Prefill (max_seqlen_q > 1) is supported on gfx950, and on gfx942
+    with max(head_size, head_size_v) <= 128; it also requires bf16 and the Triton
+    backend. Prefill is also chunk-invariant and cache-invariant: the output of a
+    query does not change when its prompt is split or partly cached.
     A batch with max_seqlen_q == 1 runs the decode kernel. Thus an extend batch
     must set max_seqlen_q >= 2, also when each query has one token.
 
@@ -872,8 +870,9 @@ def unified_attention(
     the same bits in every such batch, but other bits than in a decode-only batch.
     Deterministic prefill does not split the KV range. On gfx950 its kernel time is
     up to 1.3x that of deterministic=False for one long full-attention prompt (32k
-    tokens), and about 0.9x with a 128-token sliding window. On gfx942 it is about
-    0.87-1.00x at head size 64 and 128 for long prefills.
+    tokens), and about 0.9x with a 128-token sliding window. On gfx942 about
+    0.90-1.01x of deterministic=False at head size 64 and 128 for prefills of 1024
+    tokens or more.
     """
     # Not an assert: `python -O` strips it and the kernel would mask causally.
     if not causal:

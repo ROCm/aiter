@@ -3844,6 +3844,22 @@ def test_triton_unified_attn_deterministic_prefill_rejects_large_head_size_gfx94
         _call_deterministic_extend(q=q, k=kv, v=kv, out=torch.empty_like(q))
 
 
+def test_triton_unified_attn_deterministic_prefill_rejects_wide_v_head_gfx942(
+    monkeypatch,
+) -> None:
+    from aiter.ops.triton.attention import unified_attention as ua
+
+    # The limit applies to max(head_size, head_size_v): Q/K head size 64 with V head
+    # size 256 is refused. The refusal comes before any config read or launch.
+    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx942")
+    q = torch.empty(4, 8, 64, dtype=torch.bfloat16, device="cuda")
+    k = torch.empty(4, 16, 8, 64, dtype=torch.bfloat16, device="cuda")
+    v = torch.empty(4, 16, 8, 256, dtype=torch.bfloat16, device="cuda")
+    out = torch.empty(4, 8, 256, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(NotImplementedError, match="head size 256 on gfx942"):
+        _call_deterministic_extend(q=q, k=k, v=v, out=out)
+
+
 def test_triton_unified_attn_deterministic_supported_head_size(monkeypatch) -> None:
     from aiter.ops.triton.attention import unified_attention as ua
 
@@ -3884,19 +3900,20 @@ def test_triton_unified_attn_deterministic_extend_backend_name_any_case() -> Non
 
 
 @pytest.mark.parametrize("arch", _DETERMINISTIC_PREFILL_ARCHS)
-def test_triton_unified_attn_deterministic_prefill_config_keyed_by_head_size_only(
-    arch,
-) -> None:
-    """Deterministic prefill selects its config by head size only, which is fixed per
-    layer. Inputs that follow the batch must not change it."""
-    from aiter.ops.triton.utils.unified_attention_utils import _load
+def test_triton_unified_attn_deterministic_prefill_config_has_one_entry(arch) -> None:
+    """Deterministic prefill must run every batch with the same config: its table
+    may hold only an "any" entry, and every head size must select that entry. Inputs
+    that follow the batch must not change the config either."""
+    from aiter.ops.triton.utils.unified_attention_utils import _load, _lookup
 
     table, axes, _ = _load("attn_2d_deterministic", "triton", arch)
-    assert list(axes) == ["D"]
-    for key, config in table.items():
-        # the reduction order over the KV range, so the output is batch-invariant
-        assert config["TILE_SIZE"] == 64, key
-        assert config["SPLIT_UNMASKED_LOOP"] is False, key
+    assert set(table) == {"any"}
+    for head_size in (64, 128, 256):
+        values = {axis: head_size for axis in axes}
+        assert _lookup(table, axes, values) == ("any", table["any"])
+    # the reduction order over the KV range, so the output is batch-invariant
+    assert table["any"]["TILE_SIZE"] == 64
+    assert table["any"]["SPLIT_UNMASKED_LOOP"] is False
 
     def params(head_size, **batch):
         fields = {
@@ -4119,7 +4136,7 @@ def _prefill_batch(
     for i, (_, _, b) in enumerate(parts):
         block_tables[i, : b.numel()] = b
     query = torch.cat([q for q, _, _ in parts])
-    output = torch.empty_like(query)
+    output = query.new_empty(*query.shape[:-1], value_cache.shape[-1])
     unified_attention(
         q=query,
         k=key_cache,
@@ -4148,16 +4165,17 @@ def _prefill_batch(
 
 @requires_det_prefill
 @pytest.mark.parametrize(
-    "num_heads,head_size,sliding_window,use_sinks",
+    "num_heads,head_size,head_size_v,sliding_window,use_sinks",
     [
-        ((64, 8), 64, None, True),
-        ((64, 8), 64, 128, True),
-        ((32, 8), 128, None, False),
+        ((64, 8), 64, 64, None, True),
+        ((64, 8), 64, 64, 128, True),
+        ((32, 8), 128, 128, None, False),
+        ((32, 8), 128, 64, None, False),
     ],
 )
 @torch.inference_mode()
 def test_triton_unified_attn_deterministic_prefill(
-    num_heads, head_size, sliding_window, use_sinks
+    num_heads, head_size, head_size_v, sliding_window, use_sinks
 ) -> None:
     """With deterministic=True a prompt's rows are the same bits however the prompt
     is extended: whole, over a cached prefix of any length, in chunks cut anywhere,
@@ -4175,7 +4193,14 @@ def test_triton_unified_attn_deterministic_prefill(
         dtype=torch.bfloat16,
         device=device,
     )
-    value_cache = torch.randn_like(key_cache)
+    value_cache = torch.randn(
+        num_blocks,
+        block_size,
+        num_kv_heads,
+        head_size_v,
+        dtype=torch.bfloat16,
+        device=device,
+    )
     sinks = (
         torch.randn(num_query_heads, dtype=torch.float32, device=device)
         if use_sinks
