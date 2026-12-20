@@ -221,6 +221,7 @@ there is no file. Do not change the returned dict.
 | `A8W4` | `triton` | `bm<block_m>_n<N>_k<K>` | `BLOCK_SIZE_N`, `BLOCK_SIZE_K`, `num_warps`, `num_stages`, `waves_per_eu`, `matrix_instr_nonkdim` |
 | `A8W4` | `gluon` | `bm<block_m>_n<N>_k<K>_<bucket>`, then `bm<block_m>_any` | `block_n`, `block_k`, `num_buffers`, `num_warps`, `persistent_iters` |
 | `A4W4` | `gluon` | `bm<block_m>_n<N>_k<K>_<bucket>`, then `bm<block_m>_any` | `block_n`, `block_k`, `num_buffers`, `num_warps` |
+| `MOE-MXFP4-BI` | `gluon` | one key per kernel: `block_m`, `route`, `gemm`, `gu_bm<block_m>`, `w2_bm<block_m>`, `combine`, `tree8` | `block_n`, `block_k`, `num_buffers`, `n_first`, `w_swz`, `mma_k`, `zero_rows`, `num_warps`, `num_stages` and the kernel's tile sizes (`bh`, `br`, `bn`, `bs`, `blk`); `block_m`: `block_m_small`, `block_m_large`, `rows_small`, `token_block` |
 
 - `block_m` is the key. Do not put `BLOCK_SIZE_M` or `block_m` in an entry.
 - `<bucket>` comes from `m2bucket()`: `tiny` (M ≤ 8), `small` (M ≤ 32),
@@ -290,6 +291,11 @@ an arch that runs the GQA decode kernel needs the `v1_w_dot` entry.
 `<arch>/<backend>/attention/unified_attention/DEFAULT.json`. The file has one
 table for each op (`attn_2d`, `attn_3d`, `reduce`, `kv_split`) and a
 `"schema"` that gives the axes of each table, in order.
+
+- The gfx950 Triton file also has `attn_2d_deterministic`. Deterministic
+  prefill (`deterministic=True`, `max_seqlen_q > 1`) uses it in place of
+  `attn_2d`. It has only an `"any"` entry, because every batch must use the
+  same config. Do not tune it per shape.
 
 - A key has only the axes that it needs, joined by `.`, for example
   `D_LEQ_128.Q_LEQ_1.DT_fp8_fp8`. Each table has an `"any"` entry.

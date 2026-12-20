@@ -281,6 +281,12 @@ def lamportAllReduce(
 
 
 @compile_ops("module_custom_all_reduce", develop=True)
+def lamportAllReduceAdd(
+    _fa: int, inp: torch.Tensor, other: torch.Tensor, out: torch.Tensor, kernel: int
+) -> None: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
 def register_input_buffer(
     _fa: int, self_ptr: int, ipc_handle_ptrs: list[int], offsets: list[int]
 ) -> None: ...
@@ -438,6 +444,7 @@ def fused_allreduce_rmsnorm_lamport_gfx1250(
 
 # The same with the per-token FP8 quant of fused_allreduce_rmsnorm_quant_gfx1250:
 # out FP8, one fp32 scale a row, and the bf16/fp16 output at bf16_out_ptr unless 0.
+# An E8M0 scale_out (rows x hidden / 32) asks for MXFP8 instead (bf16_out_ptr 0).
 @compile_ops(
     GFX1250_MD_NAME, fc_name="fused_allreduce_rmsnorm_quant_lamport", develop=True
 )
@@ -467,13 +474,15 @@ def allreduce_add_lamport_gfx1250(
 
 
 # Lamport all-reduce of inp, on the same inbox as the fused AR + RMSNorm above:
-# one-shot, or with two_shot a reduce-scatter and an all-gather (fp16/bf16).
+# one-shot (fp16/bf16), or with two_shot a reduce-scatter and an all-gather
+# (fp16/bf16/fp32), one lane a pack, or with split in wave groups a step.
 @compile_ops(GFX1250_MD_NAME, fc_name="allreduce_lamport", develop=True)
 def allreduce_lamport_gfx1250(
     _fa: int,
     inp: torch.Tensor,
     out: torch.Tensor,
     two_shot: bool,
+    split: bool = False,
 ) -> None: ...
 
 
