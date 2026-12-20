@@ -184,10 +184,14 @@ constexpr int kStoreSC1 = RT;
 
 constexpr int kWave  = 64;
 constexpr int kMaxCQ = 8;
-// gfx942 only: by q's chunks per lane (1..kMaxCQ), the smallest row count from which the kernel measured at most
-// 2 % slower than fused_qk_rmsnorm_kernel at every larger M: MI325X (304 CUs), HIP graph, cold, q = 512..4096,
-// k = 64..512, M = 1..16383. MI300X, MI300A and gfx942 (80 CUs) were not measured.
+// gfx942 only: by q's chunks per lane (1..kMaxCQ), the smallest row count from which the kernel
+// measured at most 2 % slower than fused_qk_rmsnorm_kernel at every larger M on MI325X: 304 CUs,
+// HIP graph, cold, q = 512..4096, k = 64..512, M = 1..16383. A device with cu_num CUs runs it from
+// kMinRowsGfx942 * cu_num / kMinRowsGfx942CUs rows on. On gfx942 (80 CUs) that is 337 rows at
+// q = 1536 / k = 512, where the kernel measured faster at every M from 256 to 1279. MI300X and
+// MI300A were not measured.
 constexpr int kMinRowsGfx942[kMaxCQ] = {1, 1, 1280, 1280, 1280, 1280, 1536, 1792};
+constexpr int kMinRowsGfx942CUs      = 304;
 
 // One row of at most C * WARP_SIZE chunks held by the calling wave, chunk i * WARP_SIZE + lane in lane `lane`:
 // load_row issues the x loads, then the weight loads; norm_row writes out = x * rsqrt(mean(x^2) + eps) * w.
@@ -319,15 +323,21 @@ struct device_info
 {
     bool enabled;
     int warp_size;
-    bool min_rows; // gfx942: the kernel runs only from kMinRowsGfx942 rows on
+    bool min_rows; // gfx942: the kernel runs only from kMinRowsGfx942 rows on, scaled by cu_num
+    int cu_num;
 };
 
 inline const device_info& device(int device_id)
 {
     static SynchronizedCache<int, device_info> cache;
-    return cache.get_or_create(device_id, []() {
+    return cache.get_or_create(device_id, [device_id]() {
         const std::string arch = get_gpu_arch();
-        return device_info{arch == "gfx950" || arch == "gfx942", (int)get_warp_size_func(), arch == "gfx942"};
+        int cu_num             = 0;
+        HIP_CALL(hipDeviceGetAttribute(&cu_num, hipDeviceAttributeMultiprocessorCount, device_id));
+        return device_info{arch == "gfx950" || arch == "gfx942",
+                           (int)get_warp_size_func(),
+                           arch == "gfx942",
+                           cu_num};
     });
 }
 
@@ -460,7 +470,10 @@ void fused_qk_rmsnorm(aiter_tensor_t& q,
     {
         const qk_row_rmsnorm::device_info& dev = qk_row_rmsnorm::device(q.device_id);
         if(dev.enabled && q_n <= (int64_t)qk_row_rmsnorm::kMaxCQ * dev.warp_size * 8 &&
-           (!dev.min_rows || m >= qk_row_rmsnorm::kMinRowsGfx942[(q_n - 1) / (dev.warp_size * 8)]))
+           (!dev.min_rows ||
+            (int64_t)m * qk_row_rmsnorm::kMinRowsGfx942CUs >=
+                (int64_t)qk_row_rmsnorm::kMinRowsGfx942[(q_n - 1) / (dev.warp_size * 8)] *
+                    dev.cu_num))
         {
             qk_row_rmsnorm::launch(q, k, q_weight, k_weight, q_out, k_out, (float)q_eps, (float)k_eps,
                                    dev.warp_size, stream);

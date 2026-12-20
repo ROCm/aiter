@@ -14,7 +14,7 @@ from torch.autograd import DeviceType
 
 import aiter
 from aiter import dtypes, logger
-from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.fused_qk_norm_rope_cache_quant import _FUSED_QK_FALLBACK_M
 from aiter.ops.rmsnorm import rmsnorm
 from aiter.ops.triton.quant.fused_fp8_quant import fused_rms_fp8_group_quant
@@ -811,11 +811,18 @@ def test_fused_qk_rmsnorm_group_quant(
 # fused_qk_rmsnorm() runs qk_row_rmsnorm_kernel for bf16 q / k on these archs when both rows are whole 16-byte
 # chunks (n % 8 == 0), k_n <= 512 and q_n <= 4096 (8 chunks per lane of a 64-lane wave), with row strides that are
 # multiples of 8 elements and 16-byte aligned pointers; q takes ceil(q_n / 512) chunks per lane. On gfx942 it runs
-# only from QK_ROW_MIN_M_GFX942[chunks per lane - 1] rows on. Everything else runs fused_qk_rmsnorm_kernel. From
-# _FUSED_QK_FALLBACK_M rows on, the Python wrapper calls rmsnorm twice instead.
+# only from qk_row_min_m_gfx942(chunks per lane) rows on: QK_ROW_MIN_M_GFX942 rows of a 304-CU MI325X, scaled to the
+# device's CU count. Everything else runs fused_qk_rmsnorm_kernel. From _FUSED_QK_FALLBACK_M rows on, the Python
+# wrapper calls rmsnorm twice instead.
 # Must match fused_qk_rmsnorm() in csrc/kernels/fused_qk_norm.cu.
 QK_ROW_KERNEL_GFX = ("gfx950", "gfx942")
 QK_ROW_MIN_M_GFX942 = (1, 1, 1280, 1280, 1280, 1280, 1536, 1792)
+QK_ROW_MIN_M_GFX942_CUS = 304
+
+
+def qk_row_min_m_gfx942(cq):
+    """The smallest m with m * QK_ROW_MIN_M_GFX942_CUS >= QK_ROW_MIN_M_GFX942[cq - 1] * get_cu_num()."""
+    return -(-QK_ROW_MIN_M_GFX942[cq - 1] * get_cu_num() // QK_ROW_MIN_M_GFX942_CUS)
 
 
 def qk_kernel_config(dtype, m, q_n, k_n, unaligned=None):
@@ -831,10 +838,7 @@ def qk_kernel_config(dtype, m, q_n, k_n, unaligned=None):
         and k_n % 8 == 0
         and k_n <= 512
         and q_n <= 4096
-        and (
-            get_gfx_runtime() != "gfx942"
-            or m >= QK_ROW_MIN_M_GFX942[-(-q_n // 512) - 1]
-        )
+        and (get_gfx_runtime() != "gfx942" or m >= qk_row_min_m_gfx942(-(-q_n // 512)))
     ):
         return "qk_row", (-(-q_n // 512), 1)
     return "fused", None
@@ -1378,9 +1382,9 @@ if __name__ == "__main__":
         # chunk count and its narrowest, with the widest and a narrow k
         rows += [
             test_fused_qk_rmsnorm_no_quant(dtypes.bf16, m, q_n, k_n)
-            for cq, bound in enumerate(QK_ROW_MIN_M_GFX942, 1)
-            if bound > 1
-            for m in (bound - 1, bound)
+            for cq, rows_mi325x in enumerate(QK_ROW_MIN_M_GFX942, 1)
+            if rows_mi325x > 1
+            for m in (qk_row_min_m_gfx942(cq) - 1, qk_row_min_m_gfx942(cq))
             for q_n, k_n in ((512 * cq, 512), (512 * (cq - 1) + 8, 64))
         ]
     rows.append(
