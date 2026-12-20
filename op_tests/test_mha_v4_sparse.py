@@ -4688,11 +4688,16 @@ def test_mha_v4_gfx1201_sol_compile():
 @skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 sparse MHA v4")
 @parametrize(
     "tm,tn,n,heads",
-    [(64, 64, 4097, 1), (256, 128, 4097, 1), (64, 64, 12289, 48)],
+    [
+        (64, 64, 4097, 1),
+        (256, 128, 4097, 1),
+        (64, 64, 12289, 48),
+        (64, 64, 12289, 64),
+    ],
 )
 def test_mha_v4_gfx1201_sparse_self_tail(tm, tn, n, heads):
     # Alternate a full block and a single tail key. Distinct head values
-    # expose a wrong head stride when four heads share a launch group.
+    # expose a wrong head stride for both interleave widths.
     q = torch.zeros(1, n, heads, 128, device="cuda", dtype=torch.bfloat16)
     v = torch.zeros_like(q)
     head = torch.arange(heads, device=q.device, dtype=q.dtype)

@@ -80,6 +80,9 @@ def build_mha_v4(
     D_CHUNKS = head_dim // 16
     BUFFER_V = buffer_v
     GROUPED_SPARSE = SPARSE and BUFFER_V
+    # At 64 heads each BF16 token spans 16 KiB. Interleave more heads
+    # to spread concurrent reads across that stride.
+    HEADS_PER_GROUP = 8 if NUM_HEADS == 64 else 4
     SCALED_QK = int8_qk or fp8_qk
     QK_DTYPE = fx.Int8 if int8_qk else fx.Float8E4M3FN if fp8_qk else fx.BFloat16
     ACC_DTYPE = fx.Int32 if int8_qk else fx.Float32
@@ -184,9 +187,9 @@ def build_mha_v4(
         elif const_expr(GROUPED_SPARSE):
             # Run adjacent heads together while keeping nearby queries
             # close enough to reuse common prefix blocks.
-            group = (bid // (rows * 4)) % (NUM_HEADS // 4)
-            head = group * 4 + bid % 4
-            tile = (bid // 4) % rows
+            group = (bid // (rows * HEADS_PER_GROUP)) % (NUM_HEADS // HEADS_PER_GROUP)
+            head = group * HEADS_PER_GROUP + bid % HEADS_PER_GROUP
+            tile = (bid // HEADS_PER_GROUP) % rows
         elif const_expr(SHARE_KV or (not SPARSE and BLOCK_M == 128 and BLOCK_N == 64)):
             head = (bid // rows) % NUM_HEADS
             tile = bid % rows

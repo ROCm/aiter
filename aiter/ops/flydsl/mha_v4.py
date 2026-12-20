@@ -230,7 +230,7 @@ def _launch_mha_v4_bf16(
         # Fully contiguous slices can still have a misaligned storage offset.
         q, k, v = (t if t.data_ptr() % 16 == 0 else t.clone() for t in (q, k, v))
         dst = out if out.data_ptr() % 16 == 0 else torch.empty_like(out)
-        # Interleave four heads for long BF16 sparse rows. Preserve the
+        # Interleave heads for long BF16 sparse rows. Preserve the
         # caller's work order and keep the pooled and GQA layouts unchanged.
         grouped_sparse = (
             tuned_sparse
