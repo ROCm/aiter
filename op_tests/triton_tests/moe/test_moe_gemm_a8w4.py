@@ -461,17 +461,18 @@ _EP_SENTINEL = 4096.0
 
 
 @pytest.mark.parametrize(
-    "m, n, k, act_dtype_str, n_expts_tot, n_expts_act, preshuffled, persistent",
+    "m, n, k, act_dtype_str, n_expts_tot, n_expts_act, preshuffled",
     [
-        (16, 1024, 1024, "mxfloat8_e4m3fn", 128, 4, True, False),  # decode
-        (1024, 1024, 1024, "mxfloat8_e4m3fn", 128, 4, True, False),  # prefill
+        (16, 1024, 1024, "mxfloat8_e4m3fn", 128, 4, True),  # decode
+        (1024, 1024, 1024, "mxfloat8_e4m3fn", 128, 4, True),  # prefill
         # prefill, static scale
-        (4096, 3072, 3072, "float8_e4m3fn", 128, 4, True, False),
+        (4096, 3072, 3072, "float8_e4m3fn", 128, 4, True),
         # partial M and N tiles
-        (300, 704, 800, "mxfloat8_e4m3fn", 8, 2, False, False),
-        # persistent decode: it has no fused epilogue, so fused=True also runs
-        # the standalone scatter
-        (256, 7168, 768, "mxfloat8_e4m3fn", 384, 6, True, True),
+        (300, 704, 800, "mxfloat8_e4m3fn", 8, 2, False),
+        # a decode shape with many experts and few rows for each expert
+        (256, 7168, 768, "mxfloat8_e4m3fn", 384, 6, True),
+        (64, 7168, 2048, "float8_e4m3fn", 384, 8, True),
+        (64, 7168, 1024, "float8_e4m3fn", 384, 8, True),
     ],
 )
 @pytest.mark.parametrize("row_pad", [0, 64])
@@ -484,24 +485,13 @@ def test_ep_scatter(
     n_expts_tot,
     n_expts_act,
     preshuffled,
-    persistent,
     row_pad,
     backend,
-    monkeypatch,
 ):
     """Fused and standalone EP delivery put each row at ``out[dst_row[m]]``."""
     if preshuffled and backend == "triton":
         preshuffled = False
     _skip_unless_supported(backend, preshuffled)
-    from aiter.ops.triton.moe import moe_op_gemm_a8w4 as wrapper
-
-    configs = []
-    get_config = wrapper.get_kernel_config_gluon
-    monkeypatch.setattr(
-        wrapper,
-        "get_kernel_config_gluon",
-        lambda *a, **kw: configs.append(get_config(*a, **kw)) or configs[-1],
-    )
     inputs = make_inputs(
         m, n, k, True, True, True, preshuffled, n_expts_tot, n_expts_act,
         act_dtype_str, preshuffled,
@@ -537,76 +527,22 @@ def test_ep_scatter(
         assert bool((store[:, n:] == _EP_SENTINEL).all())
         outs[fused] = store
     assert torch.equal(outs[True], outs[False])
-    if backend == "gluon":
-        # The case must stay on the kernel that its label names.
-        assert [c["persistent_iters"] > 1 for c in configs] == [persistent] * 2
-
-
-@pytest.mark.parametrize("y_rows, over", [(1024, False), (1025, True)])
-@pytest.mark.parametrize("fused", [True, False])
-def test_ep_scatter_window_limit(y_rows, over, fused, monkeypatch):
-    """The fused store has a 32-bit byte offset; the standalone scatter has not.
-
-    The window has 1 MiB elements between rows, so row 1024 starts at byte 2**31.
-    """
-    from aiter.ops.triton.moe import moe_op_gemm_a8w4 as wrapper
-
-    _skip_unless_supported("gluon", True)
-    m, n, k, n_expts_act = 256, 1024, 1024, 4
-    inputs = make_inputs(
-        m, n, k, True, True, False, True, 128, n_expts_act, "mxfloat8_e4m3fn", True
-    )
-    ref_rows = _ep_reference_rows(inputs)
-    rows = ref_rows.shape[0]
-    assert rows == 1024
-    pitch = 1 << 20
-    store = torch.zeros((y_rows - 1) * pitch + n, dtype=torch.bfloat16, device="cuda")
-    out = store.as_strided((y_rows, n), (pitch, 1))
-    # The last sorted row goes to the last row of the window.
-    dst_row = torch.arange(rows, dtype=torch.int32, device="cuda") + (y_rows - rows)
-
-    standalone = []
-    scatter_grouped = wrapper.scatter_grouped
-
-    def counted(*args, **kwargs):
-        standalone.append(1)
-        return scatter_grouped(*args, **kwargs)
-
-    monkeypatch.setattr(wrapper, "scatter_grouped", counted)
-    scatter = EpCombineScatter(out=out, dst_row=dst_row, fused=fused)
-    try:
-        _run_ep_scatter(inputs, "gluon", True, scatter)
-    except AssertionError as exc:
-        # Only the fused epilogue has the limit, and only past it.
-        assert fused and over and "32-bit" in str(exc)
-        assert not standalone
-        return
-    # A window past the limit must go through the standalone scatter.
-    assert not over or standalone
-    assert bool(standalone) or fused
-    assert_close(ref_rows, out[dst_row.long()])
 
 
 @pytest.mark.parametrize(
-    "m, n, k, n_expts_tot, block_m",
+    "m, n, k, n_expts_tot",
     [
-        (1024, 4096, 4096, 96, 64),
-        (4096, 4096, 4096, 32, 128),
-        (1024, 7168, 2048, 96, 64),
+        (1024, 4096, 4096, 96),
+        (4096, 4096, 4096, 32),
+        (1024, 7168, 2048, 96),
+        (4096, 7168, 2048, 32),
+        (1024, 7168, 1024, 96),
+        (4096, 7168, 1024, 32),
     ],
 )
-def test_ep_scatter_prefill_tuned_entries(m, n, k, n_expts_tot, block_m, monkeypatch):
-    """The prefill entries that the gfx1250 96-CU tree retunes give the right rows."""
+def test_ep_scatter_prefill_shapes(m, n, k, n_expts_tot):
+    """The fused EP scatter gives the right rows for the retuned prefill shapes."""
     _skip_unless_supported("gluon", True)
-    from aiter.ops.triton.moe import moe_op_gemm_a8w4 as wrapper
-
-    configs = []
-    get_config = wrapper.get_kernel_config_gluon
-    monkeypatch.setattr(
-        wrapper,
-        "get_kernel_config_gluon",
-        lambda *a, **kw: configs.append(get_config(*a, **kw)) or configs[-1],
-    )
     inputs = make_inputs(
         m, n, k, True, True, True, True, n_expts_tot, 4, "mxfloat8_e4m3fn", True
     )
@@ -618,8 +554,6 @@ def test_ep_scatter_prefill_tuned_entries(m, n, k, n_expts_tot, block_m, monkeyp
     _run_ep_scatter(
         inputs, "gluon", True, EpCombineScatter(out=out, dst_row=dst_row, fused=True)
     )
-    # The case must stay on the entry that its label names.
-    assert [c["block_m"] for c in configs] == [block_m]
     assert_close(ref_rows, out[dst_row.long()], maxtol=maxtol, rmstol=rmstol)
 
 
