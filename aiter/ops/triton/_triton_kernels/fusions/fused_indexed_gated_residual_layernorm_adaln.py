@@ -39,6 +39,62 @@ def _get_config(N: int) -> dict:
     return select_leq_config(table, N)
 
 
+@triton.jit
+def _store_residual_tile(
+    residual_ptr,
+    x_ptr,
+    gate_ptr,
+    h_ptr,
+    stride_residual_row,
+    stride_x_row,
+    stride_gate_row,
+    stride_h_row,
+    rows64,
+    cols,
+    row_mask,
+    col_mask,
+    idx,
+    first,
+    uniform,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HAS_GATE: tl.constexpr,
+    ROUND_INTERMEDIATE: tl.constexpr,
+):
+    mask = row_mask[:, None] & col_mask[None, :]
+    residual = tl.load(
+        residual_ptr + rows64[:, None] * stride_residual_row + cols[None, :],
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    x = tl.load(
+        x_ptr + rows64[:, None] * stride_x_row + cols[None, :],
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    if HAS_GATE:
+        gate = _gather_indexed_rows(
+            gate_ptr,
+            stride_gate_row,
+            idx,
+            first,
+            uniform,
+            cols,
+            row_mask,
+            col_mask,
+            BLOCK_M,
+            BLOCK_N,
+        )
+        x = gate * x
+        if ROUND_INTERMEDIATE:
+            # The eager `residual + gate[idx] * x` stores the product before
+            # adding it. Reproduce that when bit-comparability matters more.
+            x = x.to(h_ptr.dtype.element_ty).to(tl.float32)
+    h = (residual + x).to(h_ptr.dtype.element_ty)
+    tl.store(h_ptr + rows64[:, None] * stride_h_row + cols[None, :], h, mask=mask)
+    return h
+
+
 @triton.jit(repr=_fused_indexed_gated_residual_layernorm_adaln_repr)
 def _fused_indexed_gated_residual_layernorm_adaln_kernel(
     out_ptr,
@@ -94,37 +150,27 @@ def _fused_indexed_gated_residual_layernorm_adaln_kernel(
     # does not cost precision (as in fused_layernorm_indexed_adaln).
     cols = tl.arange(0, BLOCK_N)
     col_mask = cols < N
-    mask = row_mask[:, None] & col_mask[None, :]
-    residual = tl.load(
-        residual_ptr + rows64[:, None] * stride_residual_row + cols[None, :],
-        mask=mask,
-        other=0.0,
-    ).to(tl.float32)
-    x = tl.load(
-        x_ptr + rows64[:, None] * stride_x_row + cols[None, :],
-        mask=mask,
-        other=0.0,
-    ).to(tl.float32)
-    if HAS_GATE:
-        gate = _gather_indexed_rows(
-            gate_ptr,
-            stride_gate_row,
-            idx,
-            first,
-            uniform,
-            cols,
-            row_mask,
-            col_mask,
-            BLOCK_M,
-            BLOCK_N,
-        )
-        x = gate * x
-        if ROUND_INTERMEDIATE:
-            # The eager `residual + gate[idx] * x` stores the product before
-            # adding it. Reproduce that when bit-comparability matters more.
-            x = x.to(h_ptr.dtype.element_ty).to(tl.float32)
-    h = (residual + x).to(h_ptr.dtype.element_ty)
-    tl.store(h_ptr + rows64[:, None] * stride_h_row + cols[None, :], h, mask=mask)
+    h = _store_residual_tile(
+        residual_ptr,
+        x_ptr,
+        gate_ptr,
+        h_ptr,
+        stride_residual_row,
+        stride_x_row,
+        stride_gate_row,
+        stride_h_row,
+        rows64,
+        cols,
+        row_mask,
+        col_mask,
+        idx,
+        first,
+        uniform,
+        BLOCK_M,
+        BLOCK_N,
+        HAS_GATE,
+        ROUND_INTERMEDIATE,
+    )
     h0 = h.to(tl.float32)
     count = tl.minimum(N, BLOCK_N).to(tl.float32)
     ref = tl.sum(tl.where(col_mask[None, :], h0, 0.0) / count, axis=1)
@@ -137,36 +183,26 @@ def _fused_indexed_gated_residual_layernorm_adaln_kernel(
         for start in tl.range(BLOCK_N, N, BLOCK_N):
             cols = start + tl.arange(0, BLOCK_N)
             col_mask = cols < N
-            mask = row_mask[:, None] & col_mask[None, :]
-            residual = tl.load(
-                residual_ptr + rows64[:, None] * stride_residual_row + cols[None, :],
-                mask=mask,
-                other=0.0,
-            ).to(tl.float32)
-            x = tl.load(
-                x_ptr + rows64[:, None] * stride_x_row + cols[None, :],
-                mask=mask,
-                other=0.0,
-            ).to(tl.float32)
-            if HAS_GATE:
-                gate = _gather_indexed_rows(
-                    gate_ptr,
-                    stride_gate_row,
-                    idx,
-                    first,
-                    uniform,
-                    cols,
-                    row_mask,
-                    col_mask,
-                    BLOCK_M,
-                    BLOCK_N,
-                )
-                x = gate * x
-                if ROUND_INTERMEDIATE:
-                    x = x.to(h_ptr.dtype.element_ty).to(tl.float32)
-            h = (residual + x).to(h_ptr.dtype.element_ty)
-            tl.store(
-                h_ptr + rows64[:, None] * stride_h_row + cols[None, :], h, mask=mask
+            h = _store_residual_tile(
+                residual_ptr,
+                x_ptr,
+                gate_ptr,
+                h_ptr,
+                stride_residual_row,
+                stride_x_row,
+                stride_gate_row,
+                stride_h_row,
+                rows64,
+                cols,
+                row_mask,
+                col_mask,
+                idx,
+                first,
+                uniform,
+                BLOCK_M,
+                BLOCK_N,
+                HAS_GATE,
+                ROUND_INTERMEDIATE,
             )
             d = tl.where(col_mask[None, :], h.to(tl.float32) - ref[:, None], 0.0)
             n_tile = tl.minimum(N - start, BLOCK_N).to(tl.float32)
