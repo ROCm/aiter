@@ -2449,12 +2449,18 @@ def compile_dhu_mfma(
             A thread holds 4 rows (e < 4) of one 8-column group, so the
             transposed LDS write packs its 4 rows per column into one b64 and
             the row-major one writes each row as one b128. Row-major (kg): 16
-            lanes cover one row's 16 column groups. Transposed (qg / w): 16
-            lanes cover rows 4 l + e of one column group, so their b64 column
-            writes land 8 bytes apart instead of on one bank.
+            lanes cover one row's 16 column groups. Transposed (qg / w): a
+            half wave covers 8 row groups x 4 column groups and the other half
+            the next 4 columns, so a load reads 8 rows of 128 contiguous bytes,
+            and a half wave's b64 column writes (rows 8 bytes apart, columns
+            8 * LDT elements apart) fall on distinct banks.
             """
             if const_expr(transpose):
-                return (tid % 16) * NVT + e, tid // 16
+                wv = tid // 64
+                ln = tid % 64
+                rg = (ln // 4) % 8 + 8 * (wv // 2)
+                cg = ln % 4 + 4 * (ln // 32) + 8 * (wv % 2)
+                return rg * NVT + e, cg
             return (tid // (K // 8)) * NVT + e, tid % (K // 8)
 
         def tile_regs(tensor, it_, transpose):
