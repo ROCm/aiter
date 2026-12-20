@@ -1536,25 +1536,14 @@ def build_bigm_unit(
                         )
 
             # ---- GEMM1: PASSES x KCH chunks, A ring NAB, B ring BST_ (carried over passes) ----
-            # prologue = the steady-state issue order of the BST_ virtual steps before c = 0
-            # (steps before the first real op of a kind issue dummy loads of the same count)
-            bpre = []
-            for i in range_constexpr(-max(BST_, NAB - 1), 0):
-                if const_expr(i + BST_ >= 0):
-                    bpre.append(issue_b(i32(0), i32(i + BST_)))
-                else:
-                    issue_b(i32(0), i32(0))
-                if const_expr(i + NAB - 1 >= 0):
-                    issue_a(i32(i + NAB - 1), (i + NAB - 1) % NAB)
-                else:
-                    for _ in range_constexpr(NA):
-                        bld(rx, lane * i32(16), 0, V4I)
-            # software pipelined: each k-step's MFMAs interleaved with the next k-step's A tile /
-            # scale reads; a chunk's refill and the barrier of the next chunk's A (every wave's DMA
-            # landed) before its last k-step, so that step reads the next chunk's first tiles (the
-            # next pass's at the end of a pass: the A ring runs on over the passes)
+            # Prologue preloads BST_ B chunks and (NAB - 1) A chunks. Drain with wait_vm(0)
+            # before the initial gpu.barrier(): LLVM can CSE/hoist B loads ahead of A(0)'s
+            # direct-to-LDS dma4, leaving fewer than WAIT1_ newer ops after A(0).
+            bpre = [issue_b(i32(0), i32(i)) for i in range_constexpr(BST_)]
+            for i in range_constexpr(NAB - 1):
+                issue_a(i32(i), i % NAB)
             rocdl.sched_barrier(0)
-            wait_vm(WAIT1_)
+            wait_vm(0)
             gpu.barrier()
             rocdl.sched_barrier(0)
             f0 = (

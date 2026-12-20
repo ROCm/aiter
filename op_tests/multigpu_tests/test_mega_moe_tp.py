@@ -883,6 +883,24 @@ def case_bigm_a8w4(shape, wt, ctx, S, mode):
             worst = max(worst, _check_bigm(y, c, A8W4_RTOL, f"a8w4 M={t}"))
             if not ag_rs and not identical_across_ranks(y):
                 raise CaseFailure(f"a8w4 ar M={t}: output differs across ranks")
+        # Exercise HU=1 (64-row partial units) across repeated calls when A-ring depth >= 4
+        # (non-zero WAIT1_ in part_g1 prologue; catches stale-LDS E8M0=0xFF NaNs on rep >= 1).
+        b = layer.bigm()
+        if ag_rs and b.nab >= 4:
+            t_hu = m_lo * ctx.world
+            w_, opts_ = b._plan(t_hu)
+            if dict(opts_).get("AITER_BIGM_HU", "0") != "1":
+                b._plans[t_hu] = (
+                    w_,
+                    tuple(sorted({**dict(opts_), "AITER_BIGM_HU": "1"}.items())),
+                )
+            c_hu = make_case(shape, wt, ctx, mode, t_hu, "random", SEED + 55, a16=True)
+            for rep in range(3):
+                y_hu = call(layer, c_hu)
+                worst = max(
+                    worst,
+                    _check_bigm(y_hu, c_hu, A8W4_RTOL, f"a8w4 hu=1 M={t_hu} rep={rep}"),
+                )
     finally:
         layer.close()
 
