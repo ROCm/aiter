@@ -888,9 +888,10 @@ def case_bigm_a8w4(shape, wt, ctx, S, mode):
         b = layer.bigm()
         if ag_rs and b.nab >= 4:
             t_hu = m_lo * ctx.world
-            w_, opts_ = b._plan(t_hu)
+            t_hu_pad = -(-m_lo // 64) * 64 * ctx.world
+            w_, opts_ = b._plan(t_hu_pad)
             if dict(opts_).get("AITER_BIGM_HU", "0") != "1":
-                b._plans[t_hu] = (
+                b._plans[t_hu_pad] = (
                     w_,
                     tuple(sorted({**dict(opts_), "AITER_BIGM_HU": "1"}.items())),
                 )
