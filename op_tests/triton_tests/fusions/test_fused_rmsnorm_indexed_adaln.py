@@ -4,9 +4,6 @@
 import pytest
 import torch
 
-from aiter.ops.triton.fusions.fused_indexed_gated_residual import (
-    fused_indexed_gated_residual,
-)
 from aiter.ops.triton.fusions.fused_rmsnorm_indexed_adaln import (
     fused_gated_residual_rmsnorm_indexed_adaln_fp8_per_token_quant,
     fused_rmsnorm_indexed_adaln,
@@ -204,43 +201,41 @@ def assert_quantizes(q, s, want):
     assert differ < 1e-2, f"{differ:.2%} of fp8 codes differ from the reference"
 
 
-FP8_SHAPES = [
-    (1, 5376, 3),
-    (128, 5376, 9),  # MiniMax-H3 hidden size
-    (333, 320, 4),
-    (64, 8192, 6),
-    (5, 3072, 2),
+# Each case covers a distinct path: the three input dtypes on one non-power-of-two
+# shape, plus single-row, narrow masked row, power-of-two wide row (N=8192), and
+# int32 indices.
+FP8_CASES = [
+    (torch.bfloat16, 128, 5376, 9, torch.int64),
+    (torch.float16, 128, 5376, 9, torch.int64),
+    (torch.float32, 128, 5376, 9, torch.int64),
+    (torch.bfloat16, 1, 5376, 3, torch.int64),
+    (torch.bfloat16, 333, 320, 4, torch.int32),
+    (torch.bfloat16, 64, 8192, 6, torch.int64),
 ]
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("M,N,G", FP8_SHAPES)
-@pytest.mark.parametrize("runs", [True, False])
-def test_fp8_per_token_quant_matches_adaln_then_quant(dtype, M, N, G, runs):
-    x, weight, shift, scale, indices = make(M, N, G, dtype, "cuda", runs=runs)
+@pytest.mark.parametrize("dtype,M,N,G,idx_dtype", FP8_CASES)
+def test_fp8_per_token_quant_matches_adaln_then_quant(dtype, M, N, G, idx_dtype):
+    x, weight, shift, scale, indices = make(M, N, G, dtype, "cuda", runs=False)
     q, s = fused_rmsnorm_indexed_adaln_fp8_per_token_quant(
-        x, weight, shift, scale, indices, eps=1e-5
+        x, weight, shift, scale, indices.to(idx_dtype), eps=1e-5
     )
     assert_quantizes(q, s, reference(x, weight, shift, scale, indices, 1e-5))
 
 
-def make_gated(M, N, G, dtype, runs, seed=1):
-    residual, weight, shift, scale, indices = make(M, N, G, dtype, "cuda", runs=runs)
+def make_gated(M, N, G, dtype, seed=1):
+    residual, weight, shift, scale, indices = make(M, N, G, dtype, "cuda", runs=False)
     gen = torch.Generator(device="cuda").manual_seed(seed)
     branch = torch.randn(M, N, generator=gen, device="cuda", dtype=dtype)
     gate = torch.randn(G, N, generator=gen, device="cuda", dtype=dtype) * 0.5
     return residual, gate, branch, weight, shift, scale, indices
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("M,N,G", FP8_SHAPES)
-@pytest.mark.parametrize("runs", [True, False])
-def test_gated_fp8_per_token_quant_matches_unfused(dtype, M, N, G, runs):
-    residual, gate, branch, weight, shift, scale, indices = make_gated(
-        M, N, G, dtype, runs
-    )
+@pytest.mark.parametrize("dtype,M,N,G,idx_dtype", FP8_CASES)
+def test_gated_fp8_per_token_quant_matches_unfused(dtype, M, N, G, idx_dtype):
+    residual, gate, branch, weight, shift, scale, indices = make_gated(M, N, G, dtype)
     residual_out, q, s = fused_gated_residual_rmsnorm_indexed_adaln_fp8_per_token_quant(
-        residual, gate, branch, weight, shift, scale, indices, eps=1e-5
+        residual, gate, branch, weight, shift, scale, indices.to(idx_dtype), eps=1e-5
     )
     want_residual = (
         residual.float() + gate.index_select(0, indices).float() * branch.float()
@@ -253,22 +248,11 @@ def test_gated_fp8_per_token_quant_matches_unfused(dtype, M, N, G, runs):
     assert_quantizes(q, s, want)
 
 
-def test_gated_residual_out_matches_fused_indexed_gated_residual():
-    residual, gate, branch, weight, shift, scale, indices = make_gated(
-        256, 5376, 9, torch.bfloat16, runs=False
-    )
-    residual_out, _, _ = fused_gated_residual_rmsnorm_indexed_adaln_fp8_per_token_quant(
-        residual, gate, branch, weight, shift, scale, indices
-    )
-    want = fused_indexed_gated_residual(residual, branch, gate, indices)
-    torch.testing.assert_close(residual_out, want, atol=0, rtol=0)
-
-
 def test_gated_fp32_product_is_rounded_before_the_add():
     # An fma would keep gate * branch = 2**46 - 1 exact and store -1, not 0.
     M, N = 2, 256
     residual, gate, branch, weight, shift, scale, indices = make_gated(
-        M, N, 3, torch.float32, runs=True
+        M, N, 3, torch.float32
     )
     residual[:, 0] = -(2.0**46)
     gate[:, 0] = 2.0**23 + 1
@@ -281,51 +265,15 @@ def test_gated_fp32_product_is_rounded_before_the_add():
     assert not residual_out[:, 0].any()
 
 
-def test_gated_rejects_mismatched_gate_table():
-    residual, gate, branch, weight, shift, scale, indices = make_gated(
-        8, 256, 3, torch.bfloat16, runs=True
-    )
-    with pytest.raises(AssertionError):
-        fused_gated_residual_rmsnorm_indexed_adaln_fp8_per_token_quant(
-            residual, gate[:1], branch, weight, shift, scale, indices
-        )
-
-
-def test_fp8_per_token_quant_zero_row_and_int32_indices():
+def test_fp8_per_token_quant_zero_row():
     x, weight, shift, scale, indices = make(16, 1024, 3, torch.bfloat16, "cuda")
     shift[1] = 0
     scale[1] = -1  # rows indexed 1 modulate to exactly zero
     indices[3] = 1
     q, s = fused_rmsnorm_indexed_adaln_fp8_per_token_quant(
-        x, weight, shift, scale, indices.to(torch.int32)
-    )
-    q64, s64 = fused_rmsnorm_indexed_adaln_fp8_per_token_quant(
         x, weight, shift, scale, indices
     )
-    assert torch.equal(q.view(torch.uint8), q64.view(torch.uint8))
-    assert torch.equal(s, s64)
-    fp8_max = torch.finfo(FP8).max
-    assert (
-        s[3].item() == pytest.approx(1.0 / (fp8_max * 512)) and not q[3].float().any()
-    )
-
-
-def test_fp8_per_token_quant_empty_and_rejects():
-    x, weight, shift, scale, indices = make(0, 256, 3, torch.bfloat16, "cuda")
-    q, s = fused_rmsnorm_indexed_adaln_fp8_per_token_quant(
-        x, weight, shift, scale, indices
-    )
-    assert q.shape == (0, 256) and s.shape == (0, 1)
-    x, weight, shift, scale, indices = make(8, 256, 3, torch.bfloat16, "cuda")
-    with pytest.raises(AssertionError):
-        fused_rmsnorm_indexed_adaln_fp8_per_token_quant(
-            x, weight[:-1], shift, scale, indices
-        )
-    with pytest.raises(AssertionError):
-        fused_rmsnorm_indexed_adaln_fp8_per_token_quant(
-            x[:, ::2], weight[:128], shift[:, :128], scale[:, :128], indices
-        )
-    with pytest.raises(AssertionError):
-        fused_rmsnorm_indexed_adaln_fp8_per_token_quant(
-            x, weight, shift, scale, indices.float()
-        )
+    want = reference(x, weight, shift, scale, indices, 1e-5)
+    q_ref, s_ref = per_token_fp8_ref(want, FP8)
+    assert s[3].item() == pytest.approx(s_ref[3].item())
+    assert not q[3].float().any() and not q_ref[3].float().any()

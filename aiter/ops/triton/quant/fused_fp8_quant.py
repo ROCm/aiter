@@ -14,7 +14,6 @@ from aiter.ops.triton._triton_kernels.quant.fused_fp8_quant import (
     _fused_rms_fp8_group_quant_kernel,
     _fused_rms_fp8_per_tensor_static_quant_kernel,
     _fused_silu_mul_fp8_per_tensor_static_quant_kernel,
-    _fused_silu_mul_fp8_per_token_quant_kernel,
 )
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 from aiter.ops.triton.utils.types import get_fp8_e4m3_dtype
@@ -1085,14 +1084,21 @@ def fused_silu_mul_fp8_per_token_quant(inp, dtype_quant=fp8_dtype):
     if M == 0:
         return out_fp8, out_scale
     dtype_max = float(torch.finfo(dtype_quant).max)
-    _fused_silu_mul_fp8_per_token_quant_kernel[(M,)](
+    _fused_silu_mul_fp8_per_tensor_static_quant_kernel[(M,)](
+        inp,
         out_fp8,
         out_scale,
-        inp,
+        M,
+        N,
         inp.stride(0),
-        N=N,
+        inp.stride(1),
+        out_fp8.stride(0),
+        out_fp8.stride(1),
         BLOCK_SIZE_N=triton.next_power_of_2(N),
         DTYPE_MAX=dtype_max,
+        DTYPE_MIN=-dtype_max,
+        SILU_CONVERT_TO_INP_TYPE=True,
+        PER_TOKEN_QUANT=True,
         MIN_SCALE=1.0 / (dtype_max * 512.0),
         num_warps=16,
     )

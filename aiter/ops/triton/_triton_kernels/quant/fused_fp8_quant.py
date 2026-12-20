@@ -1,6 +1,9 @@
 import triton
 import triton.language as tl
 
+from aiter.ops.triton._triton_kernels.common.fp8_per_token import (
+    _store_fp8_per_token_row,
+)
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 try:
@@ -935,6 +938,7 @@ _fused_silu_mul_fp8_per_tensor_static_quant_repr = make_kernel_repr(
     [
         "BLOCK_SIZE_N",
         "SILU_CONVERT_TO_INP_TYPE",
+        "PER_TOKEN_QUANT",
     ],
 )
 
@@ -954,8 +958,10 @@ def _fused_silu_mul_fp8_per_tensor_static_quant_kernel(
     DTYPE_MAX: tl.constexpr,
     DTYPE_MIN: tl.constexpr,
     SILU_CONVERT_TO_INP_TYPE: tl.constexpr,
+    PER_TOKEN_QUANT: tl.constexpr = False,
+    MIN_SCALE: tl.constexpr = 1e-12,
 ):
-    m_pid = tl.program_id(0)
+    m_pid = tl.program_id(0).to(tl.int64) if PER_TOKEN_QUANT else tl.program_id(0)
     n_offs = tl.arange(0, BLOCK_SIZE_N)
     first_half_ptrs = inp_ptr + m_pid * row_stride + n_offs * col_stride
     second_half_ptrs = inp_ptr + m_pid * row_stride + (n_cols + n_offs) * col_stride
@@ -978,57 +984,37 @@ def _fused_silu_mul_fp8_per_tensor_static_quant_kernel(
         cache_modifier=".cg",
     ).to(tl.float32)
 
-    silu_a = fast_dividef(a, (1 + fast_expf(-a)))
+    if PER_TOKEN_QUANT:
+        silu_a = (a / (1.0 + tl.exp(-a))).to(inp_ptr.dtype.element_ty).to(tl.float32)
+    else:
+        silu_a = fast_dividef(a, (1 + fast_expf(-a)))
     silu_o = silu_a * b
 
     if SILU_CONVERT_TO_INP_TYPE:
         silu_o = silu_o.to(inp_ptr.dtype.element_ty)
         silu_o = silu_o.to(tl.float32)
 
-    # apply quantization
-    scale = tl.load(scale_ptr).to(tl.float32)
-    scale_recip = 1.0 / scale
-    quant_fp8_out = tl.clamp(silu_o * scale_recip, DTYPE_MIN, DTYPE_MAX)
-    # store the results
-    tl.store(
-        out_fp8_ptr + m_pid * out_fp8_row_stride + n_offs * out_fp8_col_stride,
-        quant_fp8_out.to(out_fp8_ptr.dtype.element_ty),
-        mask=mask,
-    )
-
-
-@triton.jit
-def _fused_silu_mul_fp8_per_token_quant_kernel(
-    q_ptr,
-    s_ptr,
-    inp_ptr,
-    stride_inp_row,
-    N: tl.constexpr,
-    BLOCK_SIZE_N: tl.constexpr,
-    DTYPE_MAX: tl.constexpr,
-    MIN_SCALE: tl.constexpr,
-):
-    """q[m], s[m] = per-token fp8 of silu(inp[m, :N]) * inp[m, N:]
-
-    silu and the product are each rounded to the input dtype, as an unfused
-    silu-and-mul stores them; one program per row.
-    """
-    # int64: row * N overflows int32 past 2**31 elements.
-    row = tl.program_id(0).to(tl.int64)
-    cols = tl.arange(0, BLOCK_SIZE_N)
-    mask = cols < N
-    gate = tl.load(inp_ptr + row * stride_inp_row + cols, mask=mask, other=0.0).to(
-        tl.float32
-    )
-    up = tl.load(inp_ptr + row * stride_inp_row + N + cols, mask=mask, other=0.0).to(
-        tl.float32
-    )
-    act = (gate / (1.0 + tl.exp(-gate))).to(inp_ptr.dtype.element_ty).to(tl.float32)
-    y = (act * up).to(inp_ptr.dtype.element_ty).to(tl.float32)
-
-    # scale = amax * fp32(1 / DTYPE_MAX) and an IEEE reciprocal, as eager does.
-    amax = tl.max(tl.where(mask, tl.abs(y), 0.0), axis=0)
-    s = tl.maximum(amax * tl.math.div_rn(1.0, DTYPE_MAX), MIN_SCALE)
-    q = tl.clamp(y * tl.math.div_rn(1.0, s), -DTYPE_MAX, DTYPE_MAX)
-    tl.store(q_ptr + row * N + cols, q.to(q_ptr.dtype.element_ty), mask=mask)
-    tl.store(s_ptr + row, s)
+    if PER_TOKEN_QUANT:
+        _store_fp8_per_token_row(
+            silu_o,
+            m_pid,
+            n_offs,
+            mask,
+            out_fp8_ptr,
+            scale_ptr,
+            out_fp8_row_stride,
+            out_fp8_col_stride,
+            DTYPE_MAX,
+            MIN_SCALE,
+        )
+    else:
+        # apply quantization
+        scale = tl.load(scale_ptr).to(tl.float32)
+        scale_recip = 1.0 / scale
+        quant_fp8_out = tl.clamp(silu_o * scale_recip, DTYPE_MIN, DTYPE_MAX)
+        # store the results
+        tl.store(
+            out_fp8_ptr + m_pid * out_fp8_row_stride + n_offs * out_fp8_col_stride,
+            quant_fp8_out.to(out_fp8_ptr.dtype.element_ty),
+            mask=mask,
+        )

@@ -7,7 +7,6 @@ import triton
 
 from aiter.ops.triton._triton_kernels.fusions.fused_rmsnorm_indexed_adaln import (
     _fused_gated_residual_rmsnorm_indexed_adaln_fp8_per_token_quant_kernel,
-    _fused_rmsnorm_indexed_adaln_fp8_per_token_quant_kernel,
     _fused_rmsnorm_indexed_adaln_kernel,
 )
 from aiter.ops.triton.utils.logger import AiterTritonLogger
@@ -186,20 +185,25 @@ def fused_rmsnorm_indexed_adaln_fp8_per_token_quant(
     out_scale = torch.empty((M, 1), dtype=torch.float32, device=x.device)
     if M == 0:
         return out, out_scale
-    _fused_rmsnorm_indexed_adaln_fp8_per_token_quant_kernel[(M,)](
+    _fused_rmsnorm_indexed_adaln_kernel[(M,)](
         out,
-        out_scale,
         x,
         weight,
         shift,
         scale,
         indices,
+        M,
+        N,
         x.stride(0),
+        out.stride(0),
         shift.stride(0),
         scale.stride(0),
-        N=N,
-        eps=eps,
+        eps,
+        ROUND_INTERMEDIATE=False,
+        BLOCK_M=1,
         BLOCK_N=triton.next_power_of_2(N),
+        out_scale_ptr=out_scale,
+        QUANT_FP8_PER_TOKEN=True,
         FP8_MAX=fp8_max,
         MIN_SCALE=min_scale,
         num_warps=4,

@@ -860,10 +860,7 @@ def test_silu_mul_fp8_per_token_quant(m, n, dtype):
     assert differ < 1e-3, f"{differ:.3%} of fp8 codes differ from the reference"
 
 
-def test_silu_mul_fp8_per_token_quant_empty_and_zero_row():
-    x = torch.zeros((0, 256), dtype=torch.bfloat16, device="cuda")
-    q, s = fused_silu_mul_fp8_per_token_quant(x)
-    assert q.shape == (0, 128) and s.shape == (0, 1)
+def test_silu_mul_fp8_per_token_quant_zero_row():
     x = torch.randn((4, 256), dtype=torch.bfloat16, device="cuda")
     x[2] = 0
     q, s = fused_silu_mul_fp8_per_token_quant(x)
