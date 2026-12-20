@@ -735,15 +735,11 @@ def _use_mla_decode_a16w8_qh16_gfx942(
     q_scale,
     kv_scale,
     cp_world_size,
-    work_indptr,
 ):
     """gfx942 bf16-Q / fp8-KV 16-head qlen-1 decode: the HIP stage 1, bit-identical to
-    the asm one. AITER_MLA_DECODE_GFX942_HIP=0 keeps the asm kernel. Batches of 13 to
-    num_workers / 16 requests keep the asm kernel."""
-    items = 16 * q.shape[0]
+    the asm one. AITER_MLA_DECODE_GFX942_HIP=0 keeps the asm kernel."""
     return (
-        not 192 < items <= work_indptr.numel() - 1
-        and os.environ.get("AITER_MLA_DECODE_GFX942_HIP", "1") != "0"
+        os.environ.get("AITER_MLA_DECODE_GFX942_HIP", "1") != "0"
         and get_gfx() == "gfx942"
         and q.dtype == dtypes.bf16
         and kv_buffer.dtype == dtypes.fp8
@@ -1968,7 +1964,6 @@ def _mla_decode_fwd_native(
                 q_scale,
                 kv_scale,
                 cp_world_size,
-                work_indptr,
             )
         ):
             aiter.mla_decode_a16w8_qh16_gfx942_fwd(
