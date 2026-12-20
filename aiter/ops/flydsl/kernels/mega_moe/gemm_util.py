@@ -412,16 +412,19 @@ class BWeightLoader:
         self._inter_dim = inter_dim
         self._cache_modifier = int(cache_modifier)
         self._lane = fx.thread_idx.x % 64
+        # Byte strides for the FP4 load_pack path (FP8 indexes 16-byte units directly on an
+        # expert-local buffer descriptor so >4 GiB W1 stays within 32-bit offsets).
         self._stride_nlane = 16
         self._stride_klane = 256
-        self._stride_k0 = 2048 if self._w_fp8 else 1024
-        self._stride_n0 = model_dim * (16 if self._w_fp8 else 8)
+        self._stride_k0 = 1024
+        self._stride_n0 = model_dim * 8
         self._w1_gate_up_separated = bool(w1_gate_up_separated)
         self._separated_inter = inter_dim if w1_gate_up_separated else None
         self._expert_local = bool(_expert_local)
-        # FP8 W1 exceeds 2 GiB on EP4/K3 and 4 GiB on EP2, so narrow the buffer descriptor to the tile's
-        # expert in 64-bit once per tile ahead of the K-loop.
         self.expert_relative = self._w_fp8 and w_base is not None
+        assert (
+            not self._w_fp8 or self.expert_relative or self._expert_local
+        ), "FP8 BWeightLoader requires w_base (expert-relative) or _expert_local=True"
         assert not self.expert_relative or inter_dim is not None
         self.loads_per_pack = 2 if self._w_fp8 else 1
 
@@ -479,6 +482,9 @@ class BWeightLoader:
         n_blk = self._stripe(row_base_i32, ni)
         k0 = kstep_i32 * fx.Int32(2) + fx.Int32(ksub)
         if const_expr(self._w_fp8):
+            assert (
+                self._expert_local
+            ), "call for_expert() before load_pack() on an FP8 BWeightLoader"
             # 16-byte unit index directly: each 128-K half is two 1024-byte (64-unit) 16x64 blocks.
             unit = (
                 n_blk * fx.Int32(self._model_dim)

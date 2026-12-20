@@ -2176,6 +2176,8 @@ def _routes_timing(ctx, args):
     --time-calls calls; --check-time-acc first checks every route at that size."""
     moe, rank, device, net = ctx.moe, ctx.rank, ctx.device, ctx.net
     for n in args.time_bs:
+        if n > moe.mtpr:
+            continue
         if n <= ctx.x.shape[0]:
             tx, tw, ti = (
                 ctx.x[:n].contiguous(),
