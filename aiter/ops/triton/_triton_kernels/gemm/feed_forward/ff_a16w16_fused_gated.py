@@ -222,5 +222,5 @@ def _get_config(
     K: int,
 ):
     return get_gemm_config(
-        "FF-A16W16-fused", M, N, K, bounds=(4, 8, 64, 112, 256, 512, 1024, 4096)
+        "FF-A16W16-fused", M, N, K, bounds=(4, 8, 64, 256, 512, 1024, 4096)
     )
