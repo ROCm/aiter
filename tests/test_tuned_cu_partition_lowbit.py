@@ -28,6 +28,7 @@ TABLE = {
 def node(monkeypatch):
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", DEVICES.get)
     monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
+    monkeypatch.setattr(chip_info, "_current_device", lambda: 1)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
 
 
@@ -120,7 +121,7 @@ def test_cached_lookup_keeps_the_devices_apart(
     current = {"device": 1}
     devices = {0: (128,), 1: (128, 256)}
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: current["device"])
+    monkeypatch.setattr(chip_info, "_current_device", lambda: current["device"])
     monkeypatch.setattr(op, loader, lambda *_: TABLE)
     monkeypatch.setattr(op, "_get_device_gfx_cu", lambda _: ("gfx950", 128))
     monkeypatch.setattr(op, "get_gfx", lambda: "gfx950")

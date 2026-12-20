@@ -36,7 +36,7 @@ jobs:
       cache_key: ${{ steps.triton_cache_key.outputs.cache_key }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Compute Triton wheel cache key
         id: triton_cache_key
@@ -72,7 +72,7 @@ jobs:
       - name: Restore Triton wheel cache
         id: restore_triton_wheel
         continue-on-error: true
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         env:
           SEGMENT_DOWNLOAD_TIMEOUT_MINS: 30
         with:
@@ -83,23 +83,24 @@ jobs:
         if: steps.restore_triton_wheel.outputs.cache-hit != 'true'
         id: download_triton_wheel
         env:
+          DOCKER_IMAGE: ${{ inputs.docker-image }}
           TRITON_DEFAULT_ROCM_VERSION: "7.2.0"
         run: |
           set -euo pipefail
           rm -rf triton_wheels
 
-          if bash .github/scripts/docker_pull_with_retry.sh "${{ inputs.docker-image }}"; then
+          if bash .github/scripts/docker_pull_with_retry.sh "${DOCKER_IMAGE}"; then
             if docker run --rm \
-              -v "${{ github.workspace }}:/workspace" \
+              -v "${GITHUB_WORKSPACE}:/workspace" \
               -w /workspace \
-              "${{ inputs.docker-image }}" \
+              "${DOCKER_IMAGE}" \
               bash ./.github/scripts/download_triton_wheel.sh triton_wheels; then
               echo "source=image" >> "${GITHUB_OUTPUT}"
               exit 0
             fi
-            echo "::warning::Triton wheel download inside ${{ inputs.docker-image }} failed; falling back to ROCm ${TRITON_DEFAULT_ROCM_VERSION}"
+            echo "::warning::Triton wheel download inside ${DOCKER_IMAGE} failed; falling back to ROCm ${TRITON_DEFAULT_ROCM_VERSION}"
           else
-            echo "::warning::Failed to pull ${{ inputs.docker-image }}; falling back to ROCm ${TRITON_DEFAULT_ROCM_VERSION}"
+            echo "::warning::Failed to pull ${DOCKER_IMAGE}; falling back to ROCm ${TRITON_DEFAULT_ROCM_VERSION}"
           fi
 
           docker system prune -af || true
@@ -110,13 +111,13 @@ jobs:
       - name: Save Triton wheel cache
         if: steps.restore_triton_wheel.outputs.cache-hit != 'true' && steps.download_triton_wheel.outputs.source == 'image'
         continue-on-error: true
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: triton_wheels
           key: ${{ steps.triton_cache_key.outputs.cache_key }}
 
       - name: Upload Triton wheel artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ inputs.artifact-name }}
           path: triton_wheels/
