@@ -19,8 +19,9 @@ inter-chunk recurrence between ``intra`` and ``output`` is the GDN K5 kernel.
 
 Every program owns one 64-token chunk of one head with 256 threads; wave
 ``w`` owns the 16-row tile ``16w .. 16w + 15``. The ``Aqk`` / ``Akk`` tiles
-(the diagonal ones only for the ``lower_bound`` gate, else exact fp32),
-``w`` / ``u`` and both ``output`` GEMMs run on the 16x16x16 bf16 MFMA, the
+(the diagonal ones only for the ``lower_bound`` gate in inference, else exact
+fp32; training's off-diagonal ``Akk`` from bf16 hi + lo operands), ``w`` /
+``u`` and both ``output`` GEMMs run on the 16x16x16 bf16 MFMA, the
 ``(I + Akk)^-1`` block rows on the fp32 16x16x4 one. Row-wise work gives
 thread ``tid`` row ``tid // 4`` and 32 contiguous columns, so a row reduction
 is two lane shuffles. ``intra`` stages ~135 KB of LDS, which needs gfx950.
@@ -279,6 +280,11 @@ def _bf4(vals):
     return fx.Vector.from_elements(
         [fx.Float32(x).to(fx.BFloat16) for x in vals], dtype=fx.BFloat16
     )
+
+
+def _lo4(vals):
+    """The fp32 residuals ``x - bf16(x)``: ``bf16(x) + bf16(residual)`` keeps ~16 bits."""
+    return [fx.Float32(x) - fx.Float32(x).to(fx.BFloat16).to(fx.Float32) for x in vals]
 
 
 def _mfma(a, b, acc):
@@ -661,9 +667,10 @@ def compile_intra(
                     gn = lds_ld4(s_g4, _swz(gn_row, kc, K))
                     gj = lds_ld4(s_g4, _swz(jb, kc, K))
                     kj = lds_ld4(s_k4, _swz(jb, kc, K), BF)
-                    bj = _bf4(
-                        [kj[vi] * _exp2(gn[vi] - gj[vi]) for vi in range_constexpr(4)]
-                    )
+                    bjf = [kj[vi] * _exp2(gn[vi] - gj[vi]) for vi in range_constexpr(4)]
+                    bj = _bf4(bjf)
+                    if const_expr(not compact):
+                        bj_lo = _bf4(_lo4(bjf))
                     for n in range_constexpr(len(tIs)):
                         ra = tIs[n] * 16 + lr  # row i of the tile
                         gi = lds_ld4(s_g4, _swz(ra, kc, K))
@@ -679,11 +686,16 @@ def compile_intra(
                             _bf4([qi[vi] * di[vi] for vi in range_constexpr(4)]),
                             accs[n][0],
                         )
-                        accs[n][1] = _mfma(
-                            bj,
-                            _bf4([ki[vi] * di[vi] for vi in range_constexpr(4)]),
-                            accs[n][1],
-                        )
+                        akf = [ki[vi] * di[vi] for vi in range_constexpr(4)]
+                        accs[n][1] = _mfma(bj, _bf4(akf), accs[n][1])
+                        # Training: Akk from bf16 hi + lo operands (hi hi + lo hi +
+                        # hi lo), near the fp32 products of Triton's Akk; with bf16
+                        # operands the inverse rounds to other bf16 values often
+                        # enough to move u, and each layer's dt_bias gradient sums
+                        # that over the layer's micro-batches past the tolerance.
+                        if const_expr(not compact):
+                            accs[n][1] = _mfma(bj_lo, _bf4(akf), accs[n][1])
+                            accs[n][1] = _mfma(bj, _bf4(_lo4(akf)), accs[n][1])
                 # Operands swapped (the tile transposed): lane (lr, lk) holds row
                 # i = 16 tI + lr, columns j0 .. j0 + 3.
                 j0 = tJ * 16 + lk
