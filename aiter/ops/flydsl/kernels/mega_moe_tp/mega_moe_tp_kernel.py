@@ -659,6 +659,7 @@ def compile_bigm_kernel(
     xl: bool = False,
     sh8: bool = False,
     a8: bool = False,
+    h4: bool = False,
     rg: int = UNIT_ROWS,
     dev: int = 0,
 ):
@@ -669,7 +670,8 @@ def compile_bigm_kernel(
     3 no tail, y of every rank's rows (bf16, the "q" region: the y gather of the ar mode).
     sh8: the shared expert (index E) with MXFP8 weights (w1h / w1hs / w2h / w2hs), the routed
     ones MXFP4 (w1 / w2: E experts).
-    a8: activations and GEMM1->GEMM2 intermediate as MXFP8 (E4M3 + E8M0 per 32) instead of MXFP4.
+    a8: activations as MXFP8 (E4M3 + E8M0 per 32) instead of MXFP4; intermediate as MXFP8 unless
+    h4=True (MXFP4 intermediate, 16-cycle FP4xFP4 GEMM2).
     The MoE interface (MegaMoeTP.forward, ag_rs): the caller's normed own rows x [m, H] and their
     routing (ids / tw [m, K1], the shared expert's column included) are gathered; the tail sums the
     MoE output (y), and with tailq res_out = y + res_in, the next-layer norm + FP8 rows of every
@@ -696,9 +698,9 @@ def compile_bigm_kernel(
     else:
         XST = 512 if NE <= 512 else 1024
         CC_CNT, CC_OFF, CC_FILL = C_XW, C_XW + 8 * XST, C_XW + 16 * XST
-    # NE > 512 (Kimi K3.1's 896): the plan's per-expert scans as block scans and its queue
-    # assignment in parallel (s2_greedy_par; one wave's loops over NE took ~100 us a chunk)
-    DYNE = NE > 512
+    # NE > 256: run the per-expert prefix scans across the block and queue assignment in
+    # parallel (s2_greedy_par), avoiding large wave-0 constexpr-unrolled scans over NE
+    DYNE = NE > 256
 
     od = dict(opts)  # tuned AITER_BIGM_* options (configs/mega_moe_tp_bigm_tuned.csv)
     # (debug) AITER_BIGM_TRACE_PTR: a device int32 [8 XCDs, BTRACE_N, 4] buffer of item records
@@ -715,11 +717,11 @@ def compile_bigm_kernel(
     # GEMM2 B ring depth (6 = a whole group: the route stores of a group never sit between a
     # GEMM2 load and its wait)
     BS2 = int(_opt("AITER_BIGM_BS2", "3"))
-    # the B rings' depths divide the unit's GEMM1 chunks (H / 128 if a8 else H / 256) /
-    # GEMM2 k-steps (I / 128): the largest divisor up to the requested depth
+    # the GEMM1 B ring depth divides the unit's GEMM1 chunks (H / 128 if a8 else H / 256);
+    # GEMM2's B ring rotates across groups so any depth 1 .. min(BS2, I / 128) works
     KCH_B = H // (128 if a8 else 256)
     BST = max(d for d in range(1, 4) if KCH_B % d == 0)
-    BS2 = max(d for d in range(1, BS2 + 1) if (I // 128) % d == 0)
+    BS2 = max(1, min(BS2, I // 128))
     # item order (see ORDER below); the host picks 3 (one unit round per chunk) or 4 (several)
     ORD = int(_opt("AITER_BIGM_ORD", str(order)))
     # tail sub-blocks: each chunk's topk sums / drains post their E / q puts per row sub-block
@@ -732,10 +734,9 @@ def compile_bigm_kernel(
     UA = int(_opt("AITER_BIGM_UA", "32"))  # ORD 4: first-round unit slots per XCD
     # R8: route rows as MXFP8 (half the bytes of bf16 GEMM2 stores / topk-sum loads)
     R8 = int(_opt("AITER_BIGM_R8", "0"))
-    # many routes per token (topk + 1 > 9: Kimi K3.1's 16): the units' route rows stored
-    # write-through (sc0 sc1), their completion the release -- no XCD-wide L2 writeback
-    # (buffer_wbl2) after every unit (K3.1 16k: -4%; few routes per token: no gain)
-    RWT = K1 > 9
+    # route rows stored write-through (sc0 sc1), avoiding per-unit XCD-wide L2 writeback
+    # (buffer_wbl2); default on for high top-k (> 9), overridable via AITER_BIGM_RWT
+    RWT = int(_opt("AITER_BIGM_RWT", str(int(K1 > 9))))
     # MoE-output RS rows as int4 (+ bf16 scale per 32)
     E4 = int(_opt("AITER_BIGM_E4", "0"))
     # E rows in bf16 (comm_dtype "bf16": the reduce-scatter unquantized; over E4 / int8)
@@ -743,13 +744,15 @@ def compile_bigm_kernel(
     # (ar, tailq 3) the y gather as int8 rows + f32 scale per 32 (RB bytes, not 2 H), every
     # rank's rows then dequantized into yout by the YD items
     YG8 = int(_opt("AITER_BIGM_YG8", "0")) if tailq == 3 else 0
-    # (ar, YG8, tuned per plan) the y gather by the CUs' stores into every peer's q rows as each
-    # reduce item makes them (no SDMA puts per sub-block); a flag per (source rank, chunk,
-    # sub-block) in the peer's qs region (unused with YG8), the launch count its value
-    YDS = int(_opt("AITER_BIGM_YDS", "0")) and YG8
     # (ar, bf16 y rows, the replicated batch) the YD items copy every rank's gathered y rows
     # (once landed) into yout, the caller's output: no copy after the launch (set by the host)
     YDC = int(_opt("AITER_BIGM_YDC", "0")) if tailq == 3 and not YG8 and xl else 0
+    # (ar, YG8 or YDC, tuned per plan) the y gather by the CUs' direct stores into every peer's
+    # q rows as each reduce item makes them (no SDMA puts per sub-block); a flag per (source
+    # rank, chunk, sub-block) in the peer's qs region (unused with tailq 3), launch epoch value
+    YDS = int(_opt("AITER_BIGM_YDS", "0")) and (YG8 or YDC)
+    # opt-in MXFP4 intermediate H for A8W4 (16-cycle FP4xFP4 GEMM2, half LINT LDS)
+    H4 = bool(a8) and (bool(h4) or int(_opt("AITER_BIGM_H4", "0")) != 0)
     # tokens per sort item (S1 counts / S3 route lists): many routes per token (Kimi K3.1's 16)
     # take more per item: fewer items, fewer atomics on each expert's fill counter
     SRT = SRT0 if K1 <= 9 else 128
@@ -792,16 +795,21 @@ def compile_bigm_kernel(
     RB = i8_row_bytes(H)
     SCO = H
     YRB = RB if YG8 else 2 * H  # bytes of a gathered y row (ar)
-    # int8 route rows, one f32 scale per 64 columns (tuned per plan): many routes per token
-    # (Kimi K3.1's 16) -- the topk sum reads ~half the bytes (TP8 16k: RQ -25%, total -6%);
-    # the I8R topk sum uses one thread per 16 columns (H // 16 <= NT)
+    # partial units (tuned per plan): a unit of at most 64 rows (an expert's last) runs a
+    # 64-row body (half the MFMA tiles; same LDS ranges, within the full layout), one of
+    # 65-96 rows 6 of the 8 row tiles. Few rows per expert (Kimi K3.1 8k / 16k): -4 / -10%;
+    # many (32k): the extra unit bodies cost more than they save
+    HU = int(_opt("AITER_BIGM_HU", "0")) and RG == 128
+    # int8 route rows, one f32 scale per 64 columns (tuned per plan): the topk sum reads
+    # ~half the bytes over P16 = ceil((H / 16) / NT) column iterations using a compact
+    # 16- or 32-row staging tile per wave in LA
+    RG_MIN = RG // 2 if HU else RG
     I8R = (
         int(_opt("AITER_BIGM_I8R", "0"))
         and not R8
-        and (NW * 64 + H // 16 <= NAB * 128)
-        and H // 16 <= NT
+        and (NW * 16 * 64 + RG_MIN * (H // 16) <= NAB * RG_MIN * 128)
     )
-    assert not I8R or not (EB or E4)
+    assert not I8R or not EB
     lay, unit_body = build_bigm_unit(
         H,
         I,
@@ -818,21 +826,17 @@ def compile_bigm_kernel(
         i8r=I8R,
         sh8=sh8,
         a8=a8,
+        h4=H4,
     )
-    # partial units (tuned per plan): a unit of at most 64 rows (an expert's last) runs a
-    # 64-row body (half the MFMA tiles; same LDS ranges, within the full layout), one of
-    # 65-96 rows 6 of the 8 row tiles. Few rows per expert (Kimi K3.1 8k / 16k): -4 / -10%;
-    # many (32k): the extra unit bodies cost more than they save
-    HU = int(_opt("AITER_BIGM_HU", "0")) and RG == 128
     if HU:
         bu = (BST, BS2, act, swiglu_limit, R8, (situ_beta, situ_linear_beta))
         rx_ = AUX_SYS if RWT else 0
         lay_h, unit_body_h = build_bigm_unit(
-            H, I, K1, RG // 2, NAB, *bu, rx_, i8r=I8R, sh8=sh8, a8=a8
+            H, I, K1, RG // 2, NAB, *bu, rx_, i8r=I8R, sh8=sh8, a8=a8, h4=H4
         )
         assert lay_h["BYTES"] <= lay["BYTES"]
         _, unit_body_q = build_bigm_unit(
-            H, I, K1, RG, NAB, *bu, rx_, mtc=6, i8r=I8R, sh8=sh8, a8=a8
+            H, I, K1, RG, NAB, *bu, rx_, mtc=6, i8r=I8R, sh8=sh8, a8=a8, h4=H4
         )
     # row-phase / plan scratch after the unit's LDS (also reused ranges)
     LBASE = lay["BYTES"]
@@ -940,6 +944,8 @@ def compile_bigm_kernel(
         + f"_v40_t{tailq}_c1h{NSBA}_o{ORD}s{NSB}a{UA}d{RQD}r{R8}w{SXW}e{E4}b{BS2}"
         + f"n{NAB}q{SRT}"
         + ("_a8" if a8 else "")
+        + ("_h4" if H4 else "")
+        + (f"_rwt{RWT}" if RWT != int(K1 > 9) else "")
         + ("_eb" if EB else "")
         + ("_xl" if XL else "")
         + ("_yg8" if YG8 else "")
@@ -1064,26 +1070,47 @@ def compile_bigm_kernel(
 
     @flyc.jit
     def e_store16(fs, rd, drow, c16, live):
-        """(I8R, int8 E) 16 columns of a row (c16: their 16-column index): a 32-column group
-        per lane pair (lanes 2 g, 2 g + 1)"""
+        """(I8R, int8 or E4 int4 E) 16 columns of a row (c16: their 16-column index): a
+        32-column scale group per lane pair (lanes 2 g, 2 g + 1)"""
         f = fs[0] + fs[1]
         am = amax(f)
         am = am.maximumf(am.shuffle_xor(i32(1), i32(64)))
-        sc = am.maximumf(fx.Float32(1e-30)) / fx.Float32(127.0)
-        inv = fx.Float32(1.0) / sc
-        dv = fx.Vector.from_elements(
-            [i8x4_pack(f[4 * h : 4 * h + 4], inv) for h in range(4)], fx.Int32
-        )
-        if live:
-            bst(dv, rd, drow * i32(RB) + c16 * i32(16), 0, AUX_SYS)
-            if (c16 & i32(1)) == i32(0):
-                bst(
-                    sc.bitcast(fx.Int32),
-                    rd,
-                    drow * i32(RB) + i32(SCO) + (c16 // i32(2)) * i32(4),
-                    0,
-                    AUX_SYS,
-                )
+        if const_expr(E4):
+            sc = fx.Float32(
+                fx.Float32(am.maximumf(fx.Float32(1e-30)) / fx.Float32(-8.0))
+                .to(fx.BFloat16)
+                .to(fx.Float32)
+            )
+            inv = fx.Float32(1.0) / sc
+            dv = fx.Vector.from_elements(
+                [i4x8_pack(fs[0], inv), i4x8_pack(fs[1], inv)], fx.Int32
+            )
+            if live:
+                bst(dv, rd, drow * i32(RBE) + c16 * i32(8), 0, AUX_SYS)
+                if (c16 & i32(1)) == i32(0):
+                    bst(
+                        fx.Int16(sc.bitcast(fx.Int32) >> i32(16)),
+                        rd,
+                        drow * i32(RBE) + i32(H // 2) + (c16 // i32(2)) * i32(2),
+                        0,
+                        AUX_SYS,
+                    )
+        else:
+            sc = am.maximumf(fx.Float32(1e-30)) / fx.Float32(127.0)
+            inv = fx.Float32(1.0) / sc
+            dv = fx.Vector.from_elements(
+                [i8x4_pack(f[4 * h : 4 * h + 4], inv) for h in range(4)], fx.Int32
+            )
+            if live:
+                bst(dv, rd, drow * i32(RB) + c16 * i32(16), 0, AUX_SYS)
+                if (c16 & i32(1)) == i32(0):
+                    bst(
+                        sc.bitcast(fx.Int32),
+                        rd,
+                        drow * i32(RB) + i32(SCO) + (c16 // i32(2)) * i32(4),
+                        0,
+                        AUX_SYS,
+                    )
 
     @flyc.jit
     def i8_put(dv, sc, rd, drow, p, lane):
@@ -2093,11 +2120,10 @@ def compile_bigm_kernel(
                     else:
                         e_store(bf16x8_to_f32(yb), rd, B + wrow, p, lane)
 
-            # (I8R) int8 route rows: a thread's 16 columns (H / 16 of them), one 16 B code
-            # load + one f32 scale (per 64 columns) per route
-            c16 = fx.min(tid, i32(H // 16 - 1))
-
-            def rq_load8(ii):
+            # (I8R) int8 route rows: a thread's 16 columns per P16 iteration, one 16 B code
+            # load + one f32 scale (per 64 columns) per route; outer kk loop skips inactive
+            # waves on partial tail iterations and halves register pressure vs bundling all P16
+            def rq_load8_k(ii, c16):
                 rb = (w0 + i32(ii)) * i32(K1)
                 return [
                     (
@@ -2114,7 +2140,7 @@ def compile_bigm_kernel(
                     for t in range(K1)
                 ]
 
-            def rq_store8(ii, ld):
+            def rq_store8_k(ii, ld, c16, live):
                 wrow = w0 + i32(ii)
                 acc = [fx.Float32(0.0)] * 16
                 for t in range_constexpr(K1):
@@ -2127,7 +2153,6 @@ def compile_bigm_kernel(
                         )
                     vt = rvalid(ii, t)
                     acc = [vt.select(a_ + b_, a_) for a_, b_ in zip(acc, v)]
-                live = tid < i32(H // 16)
                 for h in range_constexpr(2):
                     f8 = acc[8 * h : 8 * h + 8]
                     yb = pack_bf16x8(f8)
@@ -2151,12 +2176,30 @@ def compile_bigm_kernel(
             # token pipeline: the next D tokens' loads in flight while one is summed (D = ZQ:
             # every load of the item first)
             D = RQD or ZQ
-            ld_, st_ = (rq_load8, rq_store8) if I8R else (rq_load, rq_store)
-            rqp = [ld_(ii) for ii in range(min(D, ZQ))]
-            for ii in range_constexpr(ZQ):
-                if const_expr(ii + D < ZQ):
-                    rqp.append(ld_(ii + D))
-                st_(ii, rqp[ii])
+            if const_expr(I8R):
+                for kk in range_constexpr(P16):
+                    part = H // 16 % NT != 0 and kk == P16 - 1
+                    c16 = tid + i32(kk * NT)
+                    if const_expr(part):
+                        rem = H // 16 - kk * NT
+                        if tid < i32(rem):
+                            rqp = [rq_load8_k(ii, c16) for ii in range(min(D, ZQ))]
+                            for ii in range_constexpr(ZQ):
+                                if const_expr(ii + D < ZQ):
+                                    rqp.append(rq_load8_k(ii + D, c16))
+                                rq_store8_k(ii, rqp[ii], c16, tid < i32(rem))
+                    else:
+                        rqp = [rq_load8_k(ii, c16) for ii in range(min(D, ZQ))]
+                        for ii in range_constexpr(ZQ):
+                            if const_expr(ii + D < ZQ):
+                                rqp.append(rq_load8_k(ii + D, c16))
+                            rq_store8_k(ii, rqp[ii], c16, i32(1) == i32(1))
+            else:
+                rqp = [rq_load(ii) for ii in range(min(D, ZQ))]
+                for ii in range_constexpr(ZQ):
+                    if const_expr(ii + D < ZQ):
+                        rqp.append(rq_load(ii + D))
+                    rq_store(ii, rqp[ii])
             done_last(k, P_RQ, cnt(P_RQ, s))
             if done_at(sbc(k, 0, b), nb):  # noqa: SIM102 - preserve FlyDSL branches
                 if tid < i32(tp):
@@ -2360,11 +2403,19 @@ def compile_bigm_kernel(
                             rv, B + i32(src_) * s + i, col(tid, kk)
                         ),
                     )
-                    if const_expr(YDS):
+                    if const_expr(YDS and YG8):
                         # every rank's q rows (this one's included: rpeer[rank] is ours)
                         i8_row_store_multi(
                             f, rpeer, rank * m + o + i, col(tid, kk), tid % i32(64)
                         )
+                    elif const_expr(YDS):
+                        # direct peer bf16 stores into peers' q + own rows straight to yout
+                        v = pack_bf16x8(f)
+                        doff = (rank * m + o + i) * i32(H * 2) + col(tid, kk) * i32(16)
+                        bst(v, r_yout, doff, 0)
+                        for p_ in range_constexpr(tp):
+                            if i32(p_) != rank:
+                                bst(v, rpeer[p_], doff, 0, AUX_SYS)
                     elif const_expr(tailq == 3 and YG8):
                         i8_row_store(
                             f, ryg, rank * m + o + i, col(tid, kk), tid % i32(64)
@@ -2424,99 +2475,155 @@ def compile_bigm_kernel(
             p = r0 // s
             i0 = r0 - p * s
             b = i0 // sb
-            if p == rank:
-                wait_at(sbc(k, 1, b), sb // i32(ZQ))
-            elif const_expr(YDS):
-                if tid == i32(0):
-                    fo = ((p * i32(C) + k) * i32(NSB) + b) * i32(4)
-                    fa = wp("qs") + fx.Int64(fo)
-                    want = yflag_v()
-                    t0 = now()
-                    cur = g_ld_sys(fa)
-                    while (cur != want) & alive(t0):
-                        rocdl.s_sleep(2)
+            if const_expr(YDS and YDC and not YG8):
+                # own rows were already stored straight to yout in item_rf_y
+                if p != rank:
+                    if tid == i32(0):
+                        fo = ((p * i32(C) + k) * i32(NSB) + b) * i32(4)
+                        fa = wp("qs") + fx.Int64(fo)
+                        want = yflag_v()
+                        t0 = now()
                         cur = g_ld_sys(fa)
-                    if cur != want:
-                        g_st_sys(ca(i32(C_ERR)), i32(1))
-                gpu.barrier()
-            else:
-                wait_puts_n(QY, k * i32(NSB) + b + i32(1))
-            if const_expr(YDC):
-                # (YDC) the bf16 rows of rank p's sub-block from q to yout, 16 columns a thread
-                rq = rsrc(wp("q"))
-                lds = []
-                for ii in range_constexpr(ZQ):
-                    g = p * m + o + i0 + i32(ii)
-                    for kk in range_constexpr(P16):
-                        c16 = fx.min(tid + i32(kk * NT), i32(H // 16 - 1))
-                        for h in range_constexpr(2):
-                            lds.append(
-                                bld(
-                                    rq,
-                                    (g * i32(H) + c16 * i32(16) + i32(8 * h)) * i32(2),
-                                    0,
-                                    V4I,
-                                    CAUX,
-                                )
-                            )
-                for ii in range_constexpr(ZQ):
-                    g = p * m + o + i0 + i32(ii)
-                    for kk in range_constexpr(P16):
-                        c16 = fx.min(tid + i32(kk * NT), i32(H // 16 - 1))
-                        if tid + i32(kk * NT) < i32(H // 16):
+                        while (cur != want) & alive(t0):
+                            rocdl.s_sleep(2)
+                            cur = g_ld_sys(fa)
+                        if cur != want:
+                            g_st_sys(ca(i32(C_ERR)), i32(1))
+                    gpu.barrier()
+                    rq = rsrc(wp("q"))
+                    lds = []
+                    for ii in range_constexpr(ZQ):
+                        g = p * m + o + i0 + i32(ii)
+                        for kk in range_constexpr(P16):
+                            c16 = fx.min(tid + i32(kk * NT), i32(H // 16 - 1))
                             for h in range_constexpr(2):
-                                bst(
-                                    lds[(ii * P16 + kk) * 2 + h],
-                                    r_yout,
-                                    (g * i32(H) + c16 * i32(16) + i32(8 * h)) * i32(2),
-                                    0,
-                                    0,
-                                )
-            else:
-                # 16 columns a thread: one 16 B code load + one scale load (the 8-column int8 row
-                # loads -- 8 B codes + a scale -- were issue-bound, 2 small loads per 8 columns)
-                rq = rsrc(wp("q"))
-                lds = []
-                for ii in range_constexpr(ZQ):
-                    g = p * m + o + i0 + i32(ii)
-                    for kk in range_constexpr(P16):
-                        c16 = fx.min(tid + i32(kk * NT), i32(H // 16 - 1))
-                        lds.append(
-                            (
-                                fx.Vector(
-                                    bld(rq, g * i32(RB) + c16 * i32(16), 0, V4I, CAUX)
-                                ),
-                                fx.Int32(
+                                lds.append(
                                     bld(
                                         rq,
-                                        g * i32(RB)
-                                        + i32(SCO)
-                                        + (c16 // i32(2)) * i32(4),
+                                        (g * i32(H) + c16 * i32(16) + i32(8 * h))
+                                        * i32(2),
                                         0,
-                                        T.i32,
+                                        V4I,
                                         CAUX,
                                     )
-                                ),
-                            )
-                        )
-                for ii in range_constexpr(ZQ):
-                    g = p * m + o + i0 + i32(ii)
-                    for kk in range_constexpr(P16):
-                        c16 = fx.min(tid + i32(kk * NT), i32(H // 16 - 1))
-                        d, sc = lds[ii * P16 + kk]
-                        scf = sc.bitcast(fx.Float32)
-                        v = []
-                        for q in range_constexpr(4):
-                            v += i8x4_unpack(fx.Int32(d[q]), scf)
-                        if tid + i32(kk * NT) < i32(H // 16):
-                            for h in range_constexpr(2):
-                                bst(
-                                    pack_bf16x8(v[8 * h : 8 * h + 8]),
-                                    r_yout,
-                                    (g * i32(H) + c16 * i32(16) + i32(8 * h)) * i32(2),
-                                    0,
-                                    0,
                                 )
+                    for ii in range_constexpr(ZQ):
+                        g = p * m + o + i0 + i32(ii)
+                        for kk in range_constexpr(P16):
+                            c16 = fx.min(tid + i32(kk * NT), i32(H // 16 - 1))
+                            if tid + i32(kk * NT) < i32(H // 16):
+                                for h in range_constexpr(2):
+                                    bst(
+                                        lds[(ii * P16 + kk) * 2 + h],
+                                        r_yout,
+                                        (g * i32(H) + c16 * i32(16) + i32(8 * h))
+                                        * i32(2),
+                                        0,
+                                        0,
+                                    )
+            else:
+                if p == rank:
+                    wait_at(sbc(k, 1, b), sb // i32(ZQ))
+                elif const_expr(YDS):
+                    if tid == i32(0):
+                        fo = ((p * i32(C) + k) * i32(NSB) + b) * i32(4)
+                        fa = wp("qs") + fx.Int64(fo)
+                        want = yflag_v()
+                        t0 = now()
+                        cur = g_ld_sys(fa)
+                        while (cur != want) & alive(t0):
+                            rocdl.s_sleep(2)
+                            cur = g_ld_sys(fa)
+                        if cur != want:
+                            g_st_sys(ca(i32(C_ERR)), i32(1))
+                    gpu.barrier()
+                else:
+                    wait_puts_n(QY, k * i32(NSB) + b + i32(1))
+                if const_expr(YDC):
+                    # (YDC) the bf16 rows of rank p's sub-block from q to yout, 16 columns a thread
+                    rq = rsrc(wp("q"))
+                    lds = []
+                    for ii in range_constexpr(ZQ):
+                        g = p * m + o + i0 + i32(ii)
+                        for kk in range_constexpr(P16):
+                            c16 = fx.min(tid + i32(kk * NT), i32(H // 16 - 1))
+                            for h in range_constexpr(2):
+                                lds.append(
+                                    bld(
+                                        rq,
+                                        (g * i32(H) + c16 * i32(16) + i32(8 * h))
+                                        * i32(2),
+                                        0,
+                                        V4I,
+                                        CAUX,
+                                    )
+                                )
+                    for ii in range_constexpr(ZQ):
+                        g = p * m + o + i0 + i32(ii)
+                        for kk in range_constexpr(P16):
+                            c16 = fx.min(tid + i32(kk * NT), i32(H // 16 - 1))
+                            if tid + i32(kk * NT) < i32(H // 16):
+                                for h in range_constexpr(2):
+                                    bst(
+                                        lds[(ii * P16 + kk) * 2 + h],
+                                        r_yout,
+                                        (g * i32(H) + c16 * i32(16) + i32(8 * h))
+                                        * i32(2),
+                                        0,
+                                        0,
+                                    )
+                else:
+                    # 16 columns a thread: one 16 B code load + one scale load (the 8-column int8 row
+                    # loads -- 8 B codes + a scale -- were issue-bound, 2 small loads per 8 columns)
+                    rq = rsrc(wp("q"))
+                    lds = []
+                    for ii in range_constexpr(ZQ):
+                        g = p * m + o + i0 + i32(ii)
+                        for kk in range_constexpr(P16):
+                            c16 = fx.min(tid + i32(kk * NT), i32(H // 16 - 1))
+                            lds.append(
+                                (
+                                    fx.Vector(
+                                        bld(
+                                            rq,
+                                            g * i32(RB) + c16 * i32(16),
+                                            0,
+                                            V4I,
+                                            CAUX,
+                                        )
+                                    ),
+                                    fx.Int32(
+                                        bld(
+                                            rq,
+                                            g * i32(RB)
+                                            + i32(SCO)
+                                            + (c16 // i32(2)) * i32(4),
+                                            0,
+                                            T.i32,
+                                            CAUX,
+                                        )
+                                    ),
+                                )
+                            )
+                    for ii in range_constexpr(ZQ):
+                        g = p * m + o + i0 + i32(ii)
+                        for kk in range_constexpr(P16):
+                            c16 = fx.min(tid + i32(kk * NT), i32(H // 16 - 1))
+                            d, sc = lds[ii * P16 + kk]
+                            scf = sc.bitcast(fx.Float32)
+                            v = []
+                            for q in range_constexpr(4):
+                                v += i8x4_unpack(fx.Int32(d[q]), scf)
+                            if tid + i32(kk * NT) < i32(H // 16):
+                                for h in range_constexpr(2):
+                                    bst(
+                                        pack_bf16x8(v[8 * h : 8 * h + 8]),
+                                        r_yout,
+                                        (g * i32(H) + c16 * i32(16) + i32(8 * h))
+                                        * i32(2),
+                                        0,
+                                        0,
+                                    )
 
         @flyc.jit
         def item_gw():

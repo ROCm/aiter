@@ -945,21 +945,25 @@ def _owned_device_bytes(bigm) -> int:
 
 
 @pytest.mark.parametrize(
-    "mode, comm_dtype, act_dtype, inter_dim, ydc_env, exp_rg, exp_ydc, exp_yg8",
+    "mode, comm_dtype, ar_gather, act_dtype, h_dtype, inter_dim, ydc_env, exp_rg, exp_ydc, exp_yg8",
     [
-        ("ag_rs", "fp8", "fp4", 512, "1", 128, False, False),
-        ("ag_rs", "bf16", "fp8", 512, "1", 128, False, False),
-        ("ag_rs", "fp8", "fp8", 1024, "1", 64, False, False),
-        ("ar", "fp8", "fp4", 512, "1", 128, True, False),
-        ("ar", "bf16", "fp4", 512, "0", 128, False, False),
-        ("ar", "int8", "fp8", 1024, "1", 64, False, True),
+        ("ag_rs", "fp8", "auto", "fp4", None, 512, "1", 128, False, False),
+        ("ag_rs", "bf16", "auto", "fp8", None, 512, "1", 128, False, False),
+        ("ag_rs", "fp8", "auto", "fp8", None, 1024, "1", 64, False, False),
+        ("ag_rs", "fp8", "auto", "fp8", "fp4", 1024, "1", 128, False, False),
+        ("ar", "fp8", "auto", "fp4", None, 512, "1", 128, False, True),
+        ("ar", "fp8", "bf16", "fp4", None, 512, "1", 128, True, False),
+        ("ar", "bf16", "auto", "fp4", None, 512, "0", 128, False, False),
+        ("ar", "int8", "auto", "fp8", None, 1024, "1", 64, False, True),
     ],
 )
 def test_bigm_need_matches_bigm_allocations(
     monkeypatch,
     mode,
     comm_dtype,
+    ar_gather,
     act_dtype,
+    h_dtype,
     inter_dim,
     ydc_env,
     exp_rg,
@@ -979,7 +983,9 @@ def test_bigm_need_matches_bigm_allocations(
         activation=ActivationType.Swiglu,
         comm_mode=mode,
         comm_dtype=comm_dtype,
+        ar_gather=ar_gather,
         act_dtype=act_dtype,
+        h_dtype=h_dtype,
     )
     w = torch.zeros(1, dtype=torch.uint8)
     bigm = legacy.MegaMoeTP(cfg, w1=w, w1_scale=w, w2=w, w2_scale=w).bigm()
@@ -1250,6 +1256,135 @@ def test_bigm_prepare_tp1_ar(monkeypatch, rep_rows):
     assert bigm._io_launch(64, 3, xl=False) == ("k", 0)
     monkeypatch.setattr(bigm, "device", torch.device("cuda", 3))
     assert bigm._io_launch(64, 3, xl=False) == ("k", 3)
+
+
+def test_bigm_h_dtype_validation_and_lds(monkeypatch):
+    from aiter.ops.flydsl.kernels.mega_moe_tp import bigm_compute as bc
+    from aiter.ops.flydsl.kernels.mega_moe_tp.gemm import bigm_lds
+
+    _patch_bigm_cpu(monkeypatch, world_size=4)
+    w = torch.zeros(1, dtype=torch.uint8)
+    for bad_h, act in (("fp16", "fp8"), ("fp8", "fp4")):
+        cfg = legacy.MegaMoeTPConfig(
+            rank=0,
+            world_size=4,
+            model_dim=512,
+            inter_dim=512,
+            experts=33,
+            topk=5,
+            max_local_tokens=128,
+            activation=ActivationType.Silu,
+            act_dtype=act,
+            h_dtype=bad_h,
+        )
+        with pytest.raises(ValueError, match="h_dtype"):
+            legacy.MegaMoeTP(cfg, w1=w, w1_scale=w, w2=w, w2_scale=w)
+
+    # h4=True halves intermediate LDS row stride and fits larger RG/inter_dim on a8.
+    lay_h8 = bigm_lds(128, 4, 640, a8=True, h4=False)
+    lay_h4 = bigm_lds(128, 4, 640, a8=True, h4=True)
+    assert lay_h4["SIS"] == 640 // 2 + 16 and lay_h8["SIS"] == 640 + 16
+    assert lay_h4["BYTES"] < lay_h8["BYTES"]
+    assert bc.bigm_nab(5120, 1024, a8=True, h4=False)[0] == 64
+    assert bc.bigm_nab(5120, 1024, a8=True, h4=True)[0] == 128
+
+
+def test_bigm_generalized_kernel_configs_and_yg8_direct_out(monkeypatch):
+    from aiter.ops.flydsl.kernels.mega_moe_tp import bigm_compute as bc
+    from aiter.ops.flydsl.kernels.mega_moe_tp.mega_moe_tp_kernel import (
+        compile_bigm_kernel,
+    )
+
+    # Non-divisor BS2 (KS2=5), NE > 256 (NE=385), multi-iter I8R (H/16=320 > NT), and h4.
+    fn_h8 = compile_bigm_kernel(
+        5120,
+        640,
+        384,
+        6,
+        4,
+        1,
+        1e-6,
+        True,
+        float("inf"),
+        NAB=4,
+        order=4,
+        opts=(
+            ("AITER_BIGM_BS2", "3"),
+            ("AITER_BIGM_HU", "1"),
+            ("AITER_BIGM_I8R", "1"),
+            ("AITER_BIGM_RWT", "1"),
+        ),
+        tailq=0,
+        act="silu",
+        a8=True,
+        h4=False,
+        rg=128,
+        dev=0,
+    )
+    fn_h4 = compile_bigm_kernel(
+        5120,
+        640,
+        384,
+        6,
+        4,
+        1,
+        1e-6,
+        True,
+        float("inf"),
+        NAB=4,
+        order=4,
+        opts=(
+            ("AITER_BIGM_BS2", "5"),
+            ("AITER_BIGM_HU", "1"),
+            ("AITER_BIGM_I8R", "1"),
+            ("AITER_BIGM_YDS", "1"),
+            ("AITER_BIGM_YG8", "1"),
+        ),
+        tailq=3,
+        act="silu",
+        xl=True,
+        a8=True,
+        h4=True,
+        rg=128,
+        dev=0,
+    )
+    assert fn_h8 is not fn_h4
+
+    # comm_dtype="fp8" + ar_gather="auto" enables YG8 without matching _int8 CSV rows
+    # and writes directly into caller out= (skipping _kcopy) on PAD-aligned ar batches.
+    _patch_bigm_cpu(monkeypatch, world_size=4)
+    cfg = legacy.MegaMoeTPConfig(
+        rank=0,
+        world_size=4,
+        model_dim=512,
+        inter_dim=512,
+        experts=33,
+        topk=5,
+        max_local_tokens=128,
+        activation=ActivationType.Silu,
+        comm_mode="ar",
+        comm_dtype="fp8",
+        ar_gather="auto",
+        act_dtype="fp8",
+    )
+    w = torch.zeros(1, dtype=torch.uint8)
+    bigm = legacy.MegaMoeTP(cfg, w1=w, w1_scale=w, w2=w, w2_scale=w).bigm()
+    assert bigm.yg8 and not bigm.comm_int8
+    seen_out, kcopy_called = [], []
+    monkeypatch.setattr(bc, "_kcopy", lambda dst, src: kcopy_called.append(True))
+    monkeypatch.setattr(
+        bigm,
+        "_moe",
+        lambda x, tw, ids, out, tail, local, gather=False, full=None: (
+            seen_out.append(out) or out
+        ),
+    )
+    x = torch.zeros((64, 512), dtype=torch.bfloat16)
+    tw = torch.zeros((64, 5), dtype=torch.float32)
+    ids = torch.zeros((64, 5), dtype=torch.int32)
+    out = torch.empty((256, 512), dtype=torch.bfloat16)
+    ret = bigm.moe(x, tw, ids, out=out, gather=True, full=(out, tw, ids))
+    assert ret is out and seen_out == [out] and not kcopy_called
 
 
 def test_compile_bigm_kernel_cached_per_device():

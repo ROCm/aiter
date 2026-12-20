@@ -1196,7 +1196,7 @@ const_expr = fx.const_expr
 KCK = 2  # GEMM1 k-steps (of 128) per chunk
 
 
-def bigm_lds(RG, NAB, I, a8=False):
+def bigm_lds(RG, NAB, I, a8=False, h4=False):
     """LDS layout (bytes) of one CTA."""
     c = {}
     o = 0
@@ -1208,6 +1208,7 @@ def bigm_lds(RG, NAB, I, a8=False):
         o += n
         return r
 
+    h8 = a8 and not h4
     kck = 1 if a8 else KCK
     rba = (128 if a8 else 64) * kck
     # A codes: [buf][row][rba B], 16 B columns swizzled
@@ -1215,7 +1216,7 @@ def bigm_lds(RG, NAB, I, a8=False):
     c["LAS"] = take(NAB * NW * 64 * 4)  # A scales: [buf][wave][lane] words (dma4 order)
     c["LRIX"] = take(RG * 4)
     c["LWT"] = take(RG * 4)
-    c["SIS"] = (I if a8 else I // 2) + 16
+    c["SIS"] = (I if h8 else I // 2) + 16
     c["LINT"] = take(RG * c["SIS"])  # intermediate MXFP8 / MXFP4 rows
     c["ISS"] = I // 32
     c["LINTS"] = take(RG * c["ISS"])  # their E8M0 scales
@@ -1252,6 +1253,7 @@ def build_bigm_unit(
     i8r=False,
     sh8=False,
     a8=False,
+    h4=False,
 ):
     """The fused unit device function: unit_body(L, tid, e, r0, rows, rr, rwt, rx, rxs, w1,
     w2, rws1, rws2, r_routes, oob): rows rr / rwt[r0 : r0 + rows] (route index, weight) of expert
@@ -1261,9 +1263,11 @@ def build_bigm_unit(
     raux: the route rows' store cache policy (AUX_SYS: write-through).
     sh8: the shared expert's MXFP8 GEMMs too (unit_body's sh = (w1, w2, rws1, rws2, its
     expert index): its own weights, B fragments of 8 dwords, half the B ring depths).
-    a8: activations and intermediate quantized as MXFP8 (e4m3, 1 k-step of 128 per A chunk).
+    a8: activations quantized as MXFP8 (e4m3, 1 k-step of 128 per A chunk); intermediate as
+    MXFP8 unless h4=True (MXFP4 intermediate, 16-cycle FP4xFP4 GEMM2 MFMA).
     Returns (LDS layout, unit_body)."""
     assert RG % 16 == 0 and RG <= 128 and H % 256 == 0 and I % 128 == 0
+    h8 = bool(a8 and not h4)
     # 16-row tiles computed (every wave computes every row of the unit): mtc (< RG / 16) of
     # them for a unit of at most 16 mtc rows, its A rows still loaded as RG
     MTE = mtc or RG // 16
@@ -1279,8 +1283,8 @@ def build_bigm_unit(
     KS2 = I // 128  # GEMM2 k-steps
     assert I % (NW * 32) == 0
     CH1, CH2 = ceildiv(H // 32, 8), ceildiv(I // 32, 8)
-    assert KCH % NAB == 0 and KCH % BST == 0 and KS2 % BS2 == 0
-    lay = bigm_lds(RG, NAB, I, a8=a8)
+    assert KCH % NAB == 0 and KCH % BST == 0 and 1 <= BS2 <= KS2
+    lay = bigm_lds(RG, NAB, I, a8=a8, h4=h4)
     ISS = lay["ISS"]
     LA, LAS, LRIX, LWT = lay["LA"], lay["LAS"], lay["LRIX"], lay["LWT"]
     SIS, LINT, LINTS = lay["SIS"], lay["LINT"], lay["LINTS"]
@@ -1292,10 +1296,14 @@ def build_bigm_unit(
     SCM = 0x38F
     NB2 = 6  # GEMM2 B ops per k-step: 4 tiles + 2 scale words per 64 columns
     # i8r: int8 route rows + one f32 scale per 64 columns (codes [routes][H], the scales
-    # [routes][H / 64] after them at oob / 2), quantized in registers, staged in LDS (the
-    # codes per group, every row's scales per unit: SST, after the waves' staging tiles in
-    # the A ring) and stored as whole 64 B / 224 B row segments
-    SST = lay["LA"] + NW * RG * 64
+    # [routes][H / 64] after them at oob / 2), quantized in registers, staged in LDS (a compact
+    # 32- or 16-row tile per wave so every row's scales fit in LA up to H=7168) and stored as
+    # whole 64 B / 16 B-aligned scale segments
+    I8R_TILES = (
+        2 if (MTE % 2 == 0 and NW * 32 * 64 + RG * (H // 16) <= NAB * RG * RBA) else 1
+    )
+    I8R_SROWS = I8R_TILES * 16
+    SST = lay["LA"] + NW * I8R_SROWS * 64
     assert not i8r or SST + RG * (H // 16) <= lay["LA"] + NAB * RG * RBA
     NST2 = MTE if i8r else 2 * MTE  # route stores per wave per group
 
@@ -1508,10 +1516,10 @@ def build_bigm_unit(
                     am = amax(xs_)
                     am = am.maximumf(am.shuffle_xor(i32(16), i32(64)))
                     am = am.maximumf(am.shuffle_xor(i32(32), i32(64)))
-                    e8, qs = _e8m0_from_amax(am, max_norm=448.0 if a8 else 6.0)
+                    e8, qs = _e8m0_from_amax(am, max_norm=448.0 if h8 else 6.0)
                     for t in range_constexpr(2):
                         col = p * i32(NW * 32) + w * i32(32) + i32(t * 16) + q4 * i32(4)
-                        if const_expr(a8):
+                        if const_expr(h8):
                             pk = fp8x4_pack(xs_[t * 4 : t * 4 + 4], qs)
                             lds_st(
                                 L,
@@ -1602,11 +1610,7 @@ def build_bigm_unit(
 
     def _mk_g2(W8):
         # (W8: B2 fragments of 8 dwords: half the B2 ring depth, twice the tile ops)
-        BS2_ = (
-            max(d for d in range(1, max(1, BS2 // 2) + 1) if KS2 % d == 0)
-            if W8
-            else BS2
-        )
+        BS2_ = max(1, min(BS2 // 2, KS2)) if W8 else BS2
         NB2_ = 10 if W8 else NB2
         WAIT2_ = [_wait2(kk, BS2_, NB2_) for kk in range(KS2)]
 
@@ -1689,17 +1693,24 @@ def build_bigm_unit(
                 )
             # bf16 route rows through a per-wave LDS staging tile ([RG][64] bf16 in the A ring,
             # idle in GEMM2): each store then writes 8 rows x a whole 128 B row segment (16 rows x
-            # 64 B halves straight from the MFMA layout cost ~20% of GEMM2 at Kimi K3.1)
-            STG = not R8 and NAB * RBA >= NW * (64 if i8r else 128)
+            # 64 B halves straight from the MFMA layout cost ~20% of GEMM2 at Kimi K3.1);
+            # i8r stages I8R_SROWS (32 or 16) rows per wave so SST scales fit up to H=7168
+            STG = not R8 and (i8r or NAB * RBA >= NW * 128)
             if const_expr(STG):
-                stg = i32(LA) + w * i32(RG * (64 if i8r else 128))
-                row_meta2 = []
-                for j in range_constexpr(MTE * 2):
-                    R = i32(j * 8) + lane // i32(8)
-                    ok = R < rows
-                    row_meta2.append(
-                        (ok, lds_ld_i32(L, i32(LRIX) + ok.select(R, i32(0)) * i32(4)))
-                    )
+                stg = i32(LA) + w * i32(I8R_SROWS * 64 if i8r else RG * 128)
+                if const_expr(not i8r):
+                    row_meta2 = []
+                    for j in range_constexpr(MTE * 2):
+                        R = i32(j * 8) + lane // i32(8)
+                        ok = R < rows
+                        row_meta2.append(
+                            (
+                                ok,
+                                lds_ld_i32(
+                                    L, i32(LRIX) + ok.select(R, i32(0)) * i32(4)
+                                ),
+                            )
+                        )
 
             def epi2(acc, gi):
                 # route rows of group gi (rows past the unit's: stores dropped, counts kept)
@@ -1745,53 +1756,63 @@ def build_bigm_unit(
                         )
                 elif const_expr(STG and i8r):
                     # int8 route rows quantized in registers (a lane: 4 columns of a row in each
-                    # of the 4 tiles; the row's 64 columns on the 4 lanes l % 16), staged as
-                    # [row][4 x 16 B] (chunk t at t ^ (row & 3)), then 4 lanes per row stored
-                    for m in range_constexpr(MTE):
-                        ok, wt, rix = row_meta[m]
-                        row = i32(m * 16) + lane % i32(16)
-                        vals = []
-                        for t in range_constexpr(4):
-                            av = fx.Vector(acc[m * 4 + t])
-                            vals += [fx.Float32(av[i_]) * wt for i_ in range(4)]
-                        am = amax(vals)
-                        am = am.maximumf(am.shuffle_xor(i32(16), i32(64)))
-                        am = am.maximumf(am.shuffle_xor(i32(32), i32(64)))
-                        sc = am.maximumf(fx.Float32(1e-30)) / fx.Float32(127.0)
-                        inv = fx.Float32(1.0) / sc
-                        for t in range_constexpr(4):
-                            off = row * i32(64) + (i32(t) ^ (row & i32(3))) * i32(16)
-                            pk = _i8x4_fast(vals[4 * t : 4 * t + 4], inv)
-                            lds_st(L, stg + off + q4 * i32(4), pk, align=4)
-                        # the scale to the unit's LDS scale tile ([RG rows][H / 64]): written out
-                        # once per unit, a row's scales contiguous
-                        if q4 == i32(0):
-                            lds_st(
-                                L,
-                                i32(SST)
-                                + row * i32(H // 16)
-                                + (n0 // i32(64)) * i32(4),
-                                sc.bitcast(fx.Int32),
-                                align=4,
-                            )
+                    # of the 4 tiles; the row's 64 columns on the 4 lanes l % 16), staged in
+                    # I8R_TILES (2 or 1) 16-row batches as [srow][4 x 16 B] (chunk t at
+                    # t ^ (srow & 3)), then 4 lanes per row stored
                     c = lane % i32(4)
-                    for it in range_constexpr(MTE):
-                        row = i32(it * 16) + lane // i32(4)
-                        ok = row < rows
-                        rix = lds_ld_i32(L, i32(LRIX) + ok.select(row, i32(0)) * i32(4))
-                        v = lds_ld(
-                            L,
-                            stg + row * i32(64) + (c ^ (row & i32(3))) * i32(16),
-                            V4I,
-                            16,
-                        )
-                        bst(
-                            v,
-                            r_routes,
-                            ok.select(rix * i32(H) + n0 + c * i32(16), oob),
-                            0,
-                            raux,
-                        )
+                    for m0 in range_constexpr(0, MTE, I8R_TILES):
+                        for dm in range_constexpr(I8R_TILES):
+                            m = m0 + dm
+                            ok, wt, rix = row_meta[m]
+                            row = i32(m * 16) + lane % i32(16)
+                            srow = i32(dm * 16) + lane % i32(16)
+                            vals = []
+                            for t in range_constexpr(4):
+                                av = fx.Vector(acc[m * 4 + t])
+                                vals += [fx.Float32(av[i_]) * wt for i_ in range(4)]
+                            am = amax(vals)
+                            am = am.maximumf(am.shuffle_xor(i32(16), i32(64)))
+                            am = am.maximumf(am.shuffle_xor(i32(32), i32(64)))
+                            sc = am.maximumf(fx.Float32(1e-30)) / fx.Float32(127.0)
+                            inv = fx.Float32(1.0) / sc
+                            for t in range_constexpr(4):
+                                off = srow * i32(64) + (i32(t) ^ (srow & i32(3))) * i32(
+                                    16
+                                )
+                                pk = _i8x4_fast(vals[4 * t : 4 * t + 4], inv)
+                                lds_st(L, stg + off + q4 * i32(4), pk, align=4)
+                            # the scale to the unit's LDS scale tile ([RG rows][H / 64]): written
+                            # out once per unit, a row's scales contiguous
+                            if q4 == i32(0):
+                                lds_st(
+                                    L,
+                                    i32(SST)
+                                    + row * i32(H // 16)
+                                    + (n0 // i32(64)) * i32(4),
+                                    sc.bitcast(fx.Int32),
+                                    align=4,
+                                )
+                        for dm in range_constexpr(I8R_TILES):
+                            it = m0 + dm
+                            row = i32(it * 16) + lane // i32(4)
+                            srow = i32(dm * 16) + lane // i32(4)
+                            ok = row < rows
+                            rix = lds_ld_i32(
+                                L, i32(LRIX) + ok.select(row, i32(0)) * i32(4)
+                            )
+                            v = lds_ld(
+                                L,
+                                stg + srow * i32(64) + (c ^ (srow & i32(3))) * i32(16),
+                                V4I,
+                                16,
+                            )
+                            bst(
+                                v,
+                                r_routes,
+                                ok.select(rix * i32(H) + n0 + c * i32(16), oob),
+                                0,
+                                raux,
+                            )
                 elif const_expr(STG):
                     # [row][8 x 16 B column chunks], chunk c at (c ^ (row & 7)) (no bank conflicts)
                     for m in range_constexpr(MTE):
@@ -1875,18 +1896,18 @@ def build_bigm_unit(
                 for kk in range_constexpr(KS2):
                     wait_vm(WAIT2_[kk])
                     bq = ring2[kk % BS2_]
-                    sh0 = (i32(kk) & i32(1)) * i32(16)
+                    kp = kk & 1
 
                     def _af_m(m, kk=kk):
                         row = i32(m * 16) + lane % i32(16)
                         kb = (
                             i32(LINT)
                             + row * i32(SIS)
-                            + i32(kk * (128 if a8 else 64))
+                            + i32(kk * (128 if h8 else 64))
                             + q4 * i32(16)
                         )
                         v0 = lds_ld(L, kb, V4I, 16)
-                        if const_expr(a8):
+                        if const_expr(h8):
                             return cat8(v0, lds_ld(L, kb + i32(64), V4I, 16))
                         return v0
 
@@ -1901,29 +1922,37 @@ def build_bigm_unit(
                             )
                         ) & i32(0xFF)
 
-                    if const_expr(not a8):
+                    if const_expr(not h8):
                         afs = [_af_m(m) for m in range(MTE)]
                         sas = [_sa_m(m) for m in range(MTE)]
-                    s0, s1 = bq[4], bq[5]
-                    sb = [
-                        (s0 >> sh0) & i32(0xFF),
-                        (s0 >> (sh0 + i32(8))) & i32(0xFF),
-                        (s1 >> sh0) & i32(0xFF),
-                        (s1 >> (sh0 + i32(8))) & i32(0xFF),
-                    ]
+                    # pick the scale byte with MFMA opsel (avoids shift/mask VALU that LLVM
+                    # otherwise hoists ahead of later steps, triggering premature vmcnt waits)
+                    sc2 = [(x, kp * 2 + h) for x in (bq[4], bq[5]) for h in (0, 1)]
                     for m in range_constexpr(MTE):
                         # Stream A fragments per tile on FP8 (64 VGPRs -> 8) to avoid register spills.
-                        af = _af_m(m) if const_expr(a8) else afs[m]
-                        sa = _sa_m(m) if const_expr(a8) else sas[m]
+                        af = _af_m(m) if const_expr(h8) else afs[m]
+                        sa = _sa_m(m) if const_expr(h8) else sas[m]
                         for t in range_constexpr(4):
                             j = m * 4 + t
-                            acc[j] = mfma(bq[t], af, acc[j], sb[t], sa, b8=a8, a8=W8)
+                            acc[j] = mfma(
+                                bq[t],
+                                af,
+                                acc[j],
+                                sc2[t][0],
+                                sa,
+                                b8=h8,
+                                opa=sc2[t][1],
+                                a8=W8,
+                            )
                     sn = kk + BS2_
                     gn = gi + i32(sn // KS2)
                     gn = (gn < ghi).select(gn, ghi - i32(1))
                     ring2[kk % BS2_] = issue_b2(gn, i32(sn % KS2))
                 epi2(acc, gi)
-                res2 = yield [v for s in range(BS2_) for v in ring2[s]]  # noqa: F841
+                rot = KS2 % BS2_
+                res2 = yield [  # noqa: F841
+                    v for s in range(BS2_) for v in ring2[(s + rot) % BS2_]
+                ]
             if const_expr(i8r):
                 gpu.barrier()
                 W4 = H // 256  # 16 B words of a row's scales

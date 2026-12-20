@@ -73,6 +73,7 @@ MODELS = {
     "glm5": ModelShape("glm5", 6144, 2048, 257, 9, aiter.ActivationType.Silu),
     "dsv3": ModelShape("dsv3", 7168, 2048, 256, 8, aiter.ActivationType.Silu),
     "dsv4": ModelShape("dsv4", 7168, 3072, 384, 6, aiter.ActivationType.Silu),
+    "dsv41": ModelShape("dsv41", 5120, 2560, 385, 7, aiter.ActivationType.Silu),
     "kimi3": ModelShape("kimi3", 3584, 3072, 896, 16, aiter.ActivationType.Situv2),
     "m3": ModelShape("m3", 6144, 3072, 129, 5, aiter.ActivationType.Swiglu),
 }
@@ -270,13 +271,16 @@ def route(rows, shape: ModelShape, kind: str, gen: torch.Generator, device):
 
 
 @torch.no_grad()
-def torch_partial(shape, wt: Weights, x, w, ids, a16=False, act=None):
-    """a16: bf16 activations (a16w4) instead of MXFP4 ones; act: the activations (x and the
+def torch_partial(shape, wt: Weights, x, w, ids, a16=False, act=None, h4=False):
+    """a16: bf16 activations (a16w4) instead of MXFP4 ones; h4: MXFP8 a1 + MXFP4
+    intermediate (h_dtype="fp4" with act_dtype="fp8"); act: the activations (x and the
     hidden one) through this quant-dequant instead (the small chain's rounding)"""
     beta = situ(shape) or (1.0, 1.0)
     quant = aiter.get_torch_quant(QUANT_TYPE)
     if act is not None:
         a16, x = True, act(x.float()).to(x.dtype)
+    elif a16 and h4:
+        x = even_mxfp8(x.float()).to(x.dtype)
     a1, a1s = (x, None) if a16 else quant(x, quant_dtype=FP4)
     out1 = torch_moe_stage1(
         a1,
@@ -297,7 +301,7 @@ def torch_partial(shape, wt: Weights, x, w, ids, a16=False, act=None):
     )
     if act is not None:
         out1 = act(out1)
-    a2, a2s = (out1, None) if a16 else quant(out1, quant_dtype=FP4)
+    a2, a2s = (out1, None) if (a16 and not h4) else quant(out1, quant_dtype=FP4)
     return torch_moe_stage2(
         a2.view(x.shape[0], w.shape[1], -1),
         wt.w1_ref,
@@ -334,6 +338,7 @@ def make_case(
     a16=False,
     shared=None,
     edit_ids=None,
+    h4=False,
 ) -> Case:
     """a16: the reference on bf16 activations; shared: the last expert's MXFP8 weights
     (build_shared), its routes' reference on them; edit_ids (ag_rs): applied to this
@@ -378,27 +383,29 @@ def make_case(
             g = [torch.empty_like(t) for _ in range(ctx.world)]
             dist.all_gather(g, t)
             parts.append(torch.cat(g))
-        full = _ref(shape, wt, *parts, a16, shared)
+        full = _ref(shape, wt, *parts, a16, shared, h4=h4)
         dist.all_reduce(full)
         ref = full[ctx.rank * m : (ctx.rank + 1) * m]
         ids_all = parts[2]
     else:
-        ref = _ref(shape, wt, x, w_ref, ids_ref, a16, shared)
+        ref = _ref(shape, wt, x, w_ref, ids_ref, a16, shared, h4=h4)
         dist.all_reduce(ref)
         ids_all = ids_ref
     return Case(x.contiguous(), w, ids, ref, ids_all)
 
 
-def _ref(shape, wt, x, w, ids, a16=False, shared=None):
+def _ref(shape, wt, x, w, ids, a16=False, shared=None, h4=False):
     if shared is None:
-        return torch_partial(shape, wt, x, w, ids, a16)
+        return torch_partial(shape, wt, x, w, ids, a16, h4=h4)
     # the routed experts' routes on the MXFP4 weights + the shared expert's on its MXFP8 ones
     sh = ids == shape.experts - 1
     y = torch_partial(
-        shape, wt, x, torch.where(sh, 0.0, w), torch.where(sh, 0, ids), a16
+        shape, wt, x, torch.where(sh, 0.0, w), torch.where(sh, 0, ids), a16, h4=h4
     )
     w_sh = torch.where(sh, w, 0.0).sum(1, keepdim=True)
-    return y + torch_partial(shape, shared, x, w_sh, torch.zeros_like(ids[:, :1]), a16)
+    return y + torch_partial(
+        shape, shared, x, w_sh, torch.zeros_like(ids[:, :1]), a16, h4=h4
+    )
 
 
 class CaseFailure(AssertionError):
@@ -904,6 +911,31 @@ def case_bigm_a8w4(shape, wt, ctx, S, mode):
                 )
     finally:
         layer.close()
+
+    # Opt-in MXFP4 intermediate H (h_dtype="fp4") with A8W4: verify CUDAGraph + accuracy
+    # against an independent a1=bf16, a2=MXFP4 torch oracle.
+    layer_h4 = new_layer(
+        shape, wt, ctx, mode, max_loc, "fp8", act_dtype="fp8", h_dtype="fp4"
+    )
+    try:
+        layer_h4.prepare([m_lo], tail=False, tail_bf16=False)
+        c_h4 = make_case(
+            shape,
+            wt,
+            ctx,
+            mode,
+            m_lo * ctx.world,
+            "random",
+            SEED + 77,
+            a16=True,
+            h4=True,
+        )
+        y_h4 = call(layer_h4, c_h4)
+        worst = max(
+            worst, _check_bigm(y_h4, c_h4, RTOL, f"a8w4 h4 M={m_lo * ctx.world}")
+        )
+    finally:
+        layer_h4.close()
 
     # MXFP8 shared expert + A8W4 routed experts on BigM.
     sh = build_shared(shape, wt, ctx, SEED)

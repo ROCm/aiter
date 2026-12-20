@@ -217,7 +217,9 @@ def _compile_gather_rows_kernel(H: int, tp: int, nb: int, dev: int):
     return launch
 
 
-def bigm_nab(H: int, I: int, a8: bool = False) -> tuple[int, int] | None:
+def bigm_nab(
+    H: int, I: int, a8: bool = False, h4: bool = False
+) -> tuple[int, int] | None:
     """Unit row count and A ring depth (dividing the GEMM1 chunk count) whose LDS
     (+ the kernel's persistent scratch, < 2 KiB; the plan scratch may reuse the unit's)
     fits a CU: 4, else the deepest (below 4 nothing is in flight at the chunk wait);
@@ -226,14 +228,17 @@ def bigm_nab(H: int, I: int, a8: bool = False) -> tuple[int, int] | None:
     kch = H // (128 if a8 else 256)
     for rg in (UNIT_ROWS, UNIT_ROWS // 2):
         for n in (4, 7, 6, 5, 3, 2):
-            if kch % n == 0 and bigm_lds(rg, n, I, a8=a8)["BYTES"] + 2048 <= LDS_LIMIT:
+            if (
+                kch % n == 0
+                and bigm_lds(rg, n, I, a8=a8, h4=h4)["BYTES"] + 2048 <= LDS_LIMIT
+            ):
                 return rg, n
     return None
 
 
-def bigm_fits(H: int, I: int, a8: bool = False) -> bool:
+def bigm_fits(H: int, I: int, a8: bool = False, h4: bool = False) -> bool:
     """Whether (H, I) fits BigM's LDS budget."""
-    return bigm_nab(H, I, a8=a8) is not None
+    return bigm_nab(H, I, a8=a8, h4=h4) is not None
 
 
 def bigm_region_sizes(
@@ -292,12 +297,17 @@ class MegaMoeTPBigM:
         situ=(1.0, 1.0),
         shared=None,
         a8=False,
+        h4=False,
+        comm_int8=False,
     ):
         """shared: the shared expert's (index experts) MXFP8 (w1, w1_scale, w2, w2_scale)
         (mega_moe_tp.shuffle_weight_mega_fp8 + e8m0_shuffle); w1 / w2 then the routed ones
-        only (experts). a8: activations and intermediate as MXFP8."""
+        only (experts). a8: activations as MXFP8; h4: MXFP4 intermediate with a8=True.
+        """
         self.sh8 = shared is not None
         self.a8 = bool(a8)
+        self.h4 = bool(a8 and h4)
+        self.comm_int8 = bool(comm_int8)
         self.H, self.I, self.E, self.K = hidden, inter, experts, topk
         self.K1, self.NE = topk + 1, experts + 1
         self.tp = dist.get_world_size(group)
@@ -398,7 +408,7 @@ class MegaMoeTPBigM:
         self._ready = set()
 
     def _nab(self):
-        nab = bigm_nab(self.H, self.I, a8=self.a8)
+        nab = bigm_nab(self.H, self.I, a8=self.a8, h4=self.h4)
         if nab is None:
             raise ValueError(
                 f"MegaMoeTP big-M: no A ring depth fits hidden {self.H} / inter {self.I}"
@@ -543,7 +553,7 @@ class MegaMoeTPBigM:
             sfx = (
                 "_bf16"
                 if o.get("AITER_BIGM_EB") == "1"
-                else "_int8" if o.get("AITER_BIGM_YG8") == "1" else ""
+                else "_int8" if self.comm_int8 else ""
             )
             if sfx:
                 tu = nearest(
@@ -738,7 +748,7 @@ class MegaMoeTPBigM:
             if gather:
                 # full: (x, topk_weights, topk_ids) of the replicated batch [tp * m] (ar):
                 # every rank quantizes every row itself, no input / routing gather
-                if self.ydc and out is not None and full is not None:
+                if out is not None and (self.yg8 or (self.ydc and full is not None)):
                     return self._moe(
                         x, topk_weights, topk_ids, out, None, local, gather, full
                     )
@@ -820,6 +830,7 @@ class MegaMoeTPBigM:
             xl=xl,
             sh8=self.sh8,
             a8=self.a8,
+            h4=self.h4,
             rg=self.rg,
             dev=self._dev_idx(),
         )
@@ -876,7 +887,7 @@ class MegaMoeTPBigM:
         w1, w1s, w2, w2s = self.w
         y = self.normed[:m] if out is None else out
         if gather and self.yg8:
-            y = self.ygout[:T]
+            y = self.ygout[:T] if out is None else out
         if tail is not None:
             res_in, res_out, norm_w = tail
         else:

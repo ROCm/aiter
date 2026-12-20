@@ -279,13 +279,14 @@ def bigm_need(cfg) -> MemoryNeed:
     RB = 2 * H if cfg.comm_dtype == "bf16" else c.i8_row_bytes(H)
     ar = cfg.comm_mode == "ar"
     a8 = cfg.act_dtype == "fp8"
+    h4 = a8 and cfg.h_dtype == "fp4"
     regions = bc.bigm_region_sizes(H, T, K1, tp, rb=RB, ygather=ar, a8=a8).values()
     align = _engine_module()._ALIGN
     cursor = 0
     for n in regions:
         cursor = -(-cursor // align) * align + max(n, 1)
     m = T // tp
-    nab = bc.bigm_nab(H, I, a8=a8)
+    nab = bc.bigm_nab(H, I, a8=a8, h4=h4)
     if nab is None:
         raise ValueError(
             f"MegaMoeTP big-M: no A ring depth fits hidden {H} / inter {I}"
@@ -306,7 +307,15 @@ def bigm_need(cfg) -> MemoryNeed:
         + m * H * 2
         + T * H
         + T * 4  # pads
-        # (ar, comm_dtype "int8": AITER_BIGM_YG8) the dequantized gathered y rows
-        + (T * H * 2 if ar and cfg.comm_dtype == "int8" else 0)
+        # (ar, 8-bit y gather: AITER_BIGM_YG8) the dequantized gathered y rows
+        + (
+            T * H * 2
+            if ar
+            and (
+                cfg.comm_dtype == "int8"
+                or (cfg.comm_dtype == "fp8" and cfg.ar_gather in ("auto", "fp8"))
+            )
+            else 0
+        )
     )
     return MemoryNeed(device=device, symmetric=-(-cursor // align) * align)

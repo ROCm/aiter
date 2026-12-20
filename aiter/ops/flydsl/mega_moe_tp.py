@@ -203,6 +203,9 @@ class MegaMoeTPConfig:
     # "auto": a16w4 for the batches below a16_max_tokens global tokens (as aiter fused_moe's
     # decode: bf16 activations), a4w4 for the rest (and the big-M path)
     act_dtype: str = "fp4"
+    # optional GEMM1->GEMM2 intermediate format for big-M (None: match act_dtype; "fp4" with
+    # act_dtype="fp8" quantizes the intermediate to MXFP4 for 16-cycle FP4xFP4 GEMM2)
+    h_dtype: str | None = None
     a16_max_tokens: int = 256
     lb_min: int | None = None
     lb_mt: int | str | None = None
@@ -251,6 +254,13 @@ class MegaMoeTP:
         act = cfg.activation.name.lower()
         if cfg.comm_mode not in COMM_MODES:
             raise ValueError(f"MegaMoeTP: unknown comm_mode {cfg.comm_mode!r}")
+        if cfg.h_dtype not in (None, "fp4", "fp8"):
+            raise ValueError(f"MegaMoeTP: unknown h_dtype {cfg.h_dtype!r}")
+        if cfg.h_dtype == "fp8" and cfg.act_dtype != "fp8":
+            raise ValueError(
+                f"MegaMoeTP: h_dtype='fp8' requires act_dtype='fp8', got {cfg.act_dtype!r}"
+            )
+        h4 = cfg.act_dtype == "fp8" and cfg.h_dtype == "fp4"
         situ = act == "situv2"
         self.cfg = cfg
         bmin = cfg.bigm_min_tokens
@@ -265,7 +275,7 @@ class MegaMoeTP:
             and 0 < cfg.experts - 1 < 1024
             and ZQ * cfg.topk <= 64
             and cfg.inter_dim % 128 == 0
-            and bigm_fits(cfg.model_dim, cfg.inter_dim, cfg.act_dtype == "fp8")
+            and bigm_fits(cfg.model_dim, cfg.inter_dim, cfg.act_dtype == "fp8", h4=h4)
         )
         fp8_small_cap = DYN_MAX // cfg.world_size if cfg.act_dtype == "fp8" else 0
         min_bigm_m = min(PAD, fp8_small_cap + 1) if cfg.act_dtype == "fp8" else PAD
@@ -587,13 +597,17 @@ class MegaMoeTP:
                 ygather=cfg.comm_mode == "ar",
                 shared=self.shared,
                 a8=cfg.act_dtype == "fp8",
+                h4=cfg.act_dtype == "fp8" and cfg.h_dtype == "fp4",
+                comm_int8=cfg.comm_dtype == "int8",
                 situ=(
                     cfg.beta if cfg.beta is not None else 1.0,
                     cfg.linear_beta if cfg.linear_beta is not None else 1.0,
                 ),
                 # comm_dtype "bf16" (the accurate mode): bf16 route rows (MXFP8 / int8
                 # otherwise: a tuned row's I8R is not for the bf16 reduce-scatter) and a bf16
-                # reduce-scatter (int8 / int4 otherwise)
+                # reduce-scatter (int8 / int4 otherwise).
+                # comm_dtype "int8", or "fp8" with ar_gather in ("auto", "fp8") (matching the
+                # small engine's quantized ar second hop): 8-bit y gather (YG8) in ar mode.
                 opts=(
                     {
                         "AITER_BIGM_R8": "0",
@@ -602,15 +616,17 @@ class MegaMoeTP:
                         "AITER_BIGM_E4": "0",
                     }
                     if cfg.comm_dtype == "bf16"
-                    # "int8": the reduce-scatter (and the ar y gather) as int8 rows + an f32
-                    # scale per 32 (deterministic); the route rows per the tuned rows (mode
-                    # "<mode>_int8": bf16, R8 MXFP8 or I8R int8)
                     else (
                         {
                             "AITER_BIGM_EB": "0",
                             "AITER_BIGM_YG8": "1",
                         }
                         if cfg.comm_dtype == "int8"
+                        or (
+                            cfg.comm_mode == "ar"
+                            and cfg.comm_dtype == "fp8"
+                            and cfg.ar_gather in ("auto", "fp8")
+                        )
                         else None
                     )
                 ),
