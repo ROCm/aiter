@@ -85,6 +85,48 @@ def test_mxfp8_tap_pack_matches_shader_formula(N: int, K: int, splitk: int):
 @pytest.mark.parametrize(
     "N,K",
     [
+        (2048, 7168),
+        (1536, 1536),
+        (6144, 7168),
+    ],
+)
+def test_mxfp8_128_tap_pack_matches_shader_formula(N: int, K: int):
+    torch.manual_seed(7)
+    B_shuf = torch.randint(0, 256, (N, K), dtype=torch.uint8)
+    sB_shuf = torch.randint(0, 256, (N, K // 32), dtype=torch.uint8)
+    N_pad = ((N + 1023) // 1024) * 1024
+    b_arena = torch.empty(N_pad * K, dtype=torch.uint8)
+    sb_arena = torch.empty(N_pad * (((K + 4095) // 4096) * 128), dtype=torch.uint8)
+    pack_mxfp8_tap_into(B_shuf, sB_shuf, b_arena, sb_arena, N, K, tile_n=128)
+
+    T = K // 128
+    b_src = B_shuf.view(N // 128, 8, T, 2048)
+    sb_src = sB_shuf.view(N // 128, 4, T, 128)
+    b_pair_size = K << 8
+    bs_pair_size = ((K + 4095) >> 12) << 15
+
+    for n in range(N // 128):
+        pair = ((n >> 3) << 2) | (n & 3)
+        home = (n >> 2) & 1
+        b_cur = pair * b_pair_size + (home << 14)
+        bs_cur = pair * bs_pair_size + (home << 14)
+        for kt in range(T):
+            b_iss = b_cur ^ _tap_hash_mask(b_cur)
+            assert _physical_home(b_iss) == home
+            row0 = b_arena[b_iss : b_iss + 16384].view(8, 2048)
+            assert torch.equal(row0, b_src[n, :, kt])
+            b_cur += 32768
+
+            bs_iss = bs_cur ^ _tap_hash_mask(bs_cur)
+            assert _physical_home(bs_iss) == home
+            sb_tile = sb_arena[bs_iss : bs_iss + 512].view(4, 128)
+            assert torch.equal(sb_tile, sb_src[n, :, kt])
+            bs_cur += 16896 if (bs_cur & 0x3E00) == 0x3E00 else 512
+
+
+@pytest.mark.parametrize(
+    "N,K",
+    [
         (2048, 2048),
         (7168, 2048),
         (4096, 768),
@@ -225,6 +267,39 @@ def test_gpu_tap_kernels_end_to_end():
             "_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_256x256_4x4_ps_iodE",
             "_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_256x256_4x4_ps_tapE",
         ),
+        (
+            512,
+            2048,
+            7168,
+            1,
+            4,
+            "_ZN5aiter48f8gemm_bf16_mxfp8fp8_ABpreShuffle_128x128_4x4_psE",
+            "_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_128x128_4x4_ps_pf3E",
+            "_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_128x128_4x4_ps_iodE",
+            "_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_128x128_4x4_ps_tapE",
+        ),
+        (
+            512,
+            1536,
+            1024,
+            1,
+            4,
+            "_ZN5aiter48f8gemm_bf16_mxfp8fp8_ABpreShuffle_128x128_4x4_psE",
+            "_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_128x128_4x4_ps_pf3E",
+            "_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_128x128_4x4_ps_iodE",
+            "_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_128x128_4x4_ps_tapE",
+        ),
+        (
+            1024,
+            8192,
+            4096,
+            1,
+            4,
+            "_ZN5aiter48f8gemm_bf16_mxfp8fp8_ABpreShuffle_128x128_4x4_psE",
+            "_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_128x128_4x4_ps_pf3E",
+            "_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_128x128_4x4_ps_iodE",
+            "_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_128x128_4x4_ps_tapE",
+        ),
     ]:
         a_sh = shuffle_mxfp8fp4_a(
             torch.randint(0, 120, (M, K), dtype=torch.uint8, device=dev).view(
@@ -248,7 +323,14 @@ def test_gpu_tap_kernels_end_to_end():
         )
         try:
             b_tap, sb_tap = tap_mod.prepare_mxfp8_tap(
-                b_sh, sb_sh, M, N, K, splitk=sk, cluster_y=cy
+                b_sh,
+                sb_sh,
+                M,
+                N,
+                K,
+                splitk=sk,
+                cluster_y=cy,
+                tile_n=128 if "_128x128_" in knl_tap else 256,
             )
         except RuntimeError as exc:
             if "tap_alloc_phase0 failed" in str(exc):
@@ -320,6 +402,31 @@ def test_gpu_tap_kernels_end_to_end():
                     dtype=dtypes.bf16,
                     a_preshuffle=True,
                     kernelName=knl_pf,
+                    splitk=1,
+                )
+            # Cross-format gate: 256-packed arena must be rejected by 128x128 TAP kernel
+            with pytest.raises(ValueError):
+                aiter.gemm_a8w8_mxfp8(
+                    a_sh,
+                    b_tap,
+                    sa_sh,
+                    sb_tap,
+                    dtype=dtypes.bf16,
+                    a_preshuffle=True,
+                    kernelName="_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_128x128_4x4_ps_tapE",
+                    splitk=1,
+                )
+        if (M, N, K) == (1024, 8192, 4096):
+            # Cross-format gate: 128-packed arena must be rejected by 256x256 TAP kernel
+            with pytest.raises(ValueError):
+                aiter.gemm_a8w8_mxfp8(
+                    a_sh,
+                    b_tap,
+                    sa_sh,
+                    sb_tap,
+                    dtype=dtypes.bf16,
+                    a_preshuffle=True,
+                    kernelName="_ZN5aiter52f8gemm_bf16_mxfp8fp8_ABpreShuffle_256x256_4x4_ps_tapE",
                     splitk=1,
                 )
             # Split-K capacity gate on 4x2 _pf3 (512 work units > 256 persistent TG limit)

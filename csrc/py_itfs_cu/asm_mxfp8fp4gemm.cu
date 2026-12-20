@@ -106,16 +106,28 @@ static bool splitk_is_valid(int M, int N, int K, const mxfp8fp4gemmConfig& cfg, 
     const bool is_pf3_knl = (cfg.knl_name.find("_pf3") != std::string::npos);
     if(is_iod_knl)
     {
-        const bool tail_4x2 = (M == 512 && cfg.cluster_y == 2 && splitk == 1 &&
-                               N > 0 && N % 1024 == 0 && K >= 1536 && K % 512 == 0);
-        if(!tail_4x2 && (M <= 0 || N <= 0 || K < 2048 || N % 256 != 0 || K % 2048 != 0))
-            return false;
+        if(cfg.tile_m == 128 && cfg.tile_n == 128)
+        {
+            if(splitk != 1 || M <= 0 || N <= 0 || M % 512 != 0 || N % 512 != 0 ||
+               K < 1024 || K > (1 << 24) || K % 128 != 0)
+                return false;
+        }
+        else
+        {
+            const bool tail_4x2 = (M == 512 && cfg.cluster_y == 2 && splitk == 1 &&
+                                   N > 0 && N % 1024 == 0 && K >= 1536 && K % 512 == 0);
+            if(!tail_4x2 && (M <= 0 || N <= 0 || K < 2048 || N % 256 != 0 || K % 2048 != 0))
+                return false;
+        }
     }
     if(is_pf3_knl)
     {
+        const int k_pf_align = (cfg.tile_m == 128) ? 128 : 512;
         if(M <= 0 || N <= 0 || splitk < 1 || K > (1 << 24) || K % splitk != 0 ||
-           M % (256 * cfg.cluster_y) != 0 || N % 1024 != 0 ||
-           (K / splitk) < 1024 || (K / splitk) % 512 != 0)
+           M % (cfg.tile_m * cfg.cluster_y) != 0 || N % (cfg.tile_n * cfg.cluster_x) != 0 ||
+           (K / splitk) < 1024 || (K / splitk) % k_pf_align != 0 ||
+           static_cast<unsigned long long>(cfg.tile_n) * static_cast<unsigned long long>(K) >
+               (1ULL << 31))
             return false;
     }
     if(splitk == 1)

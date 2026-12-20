@@ -620,45 +620,55 @@ def pack_mxfp8_tap_into(
     sb_arena: torch.Tensor,
     N: int,
     K: int,
+    *,
+    tile_n: int = 256,
 ) -> None:
-    """Device-agnostic MXFP8 TAP repacking into preallocated [N_pad*K] and [N_pad*(K//32)] uint8 arenas."""
+    """Device-agnostic MXFP8 TAP repacking into zero-phase 16 KiB half-page pairs."""
+    if tile_n not in (128, 256) or N <= 0 or N % 16 or K <= 0 or K % 128:
+        raise ValueError("invalid MXFP8 TAP tile or dimensions")
     dev = B_shuf.device
     T = K // 128
-    N_pad = ((N + 2047) // 2048) * 2048
+    outer = (N + 8 * tile_n - 1) // (8 * tile_n)
+    N_pad = outer * 8 * tile_n
     if N_pad != N:
         b_pad = torch.zeros((N_pad, K), dtype=torch.uint8, device=dev)
         b_pad[:N].copy_(B_shuf.view(torch.uint8))
         sb_pad = torch.full((N_pad, K // 32), 0x7F, dtype=torch.uint8, device=dev)
-        sb_pad[:N].copy_(sB_shuf.view(torch.uint8))
+        sb_pad[: (N + 31) // 32 * 32].copy_(sB_shuf.view(torch.uint8))
     else:
         b_pad = B_shuf.view(torch.uint8)
         sb_pad = sB_shuf.view(torch.uint8)
 
-    outer = N_pad // 2048
-    pairs = N_pad // 512
+    pairs = outer * 4
+    halves = tile_n // 128
 
     bv = (
-        b_pad.view(outer, 2, 4, 2, 8, T, 2048)
+        b_pad.view(outer, 2, 4, halves, 8, T, 2048)
         .permute(0, 2, 5, 3, 1, 4, 6)
         .contiguous()
-        .view(pairs, T, 2, 2, 16384)
+        .view(pairs, T, halves, 2, 16384)
     )
-    idx_b = (
-        torch.arange(pairs * T, device=dev, dtype=torch.int64).view(pairs, T) * 65536
+    idx_b = torch.arange(pairs * T, device=dev, dtype=torch.int64).view(pairs, T) * (
+        halves * 32768
     )
     par_b = (_popcount32((idx_b & 0x04920000).to(torch.int32)) & 1).to(torch.bool)
     bv_swapped = torch.where(par_b[:, :, None, None, None], bv.flip(dims=[3]), bv)
     b_arena.copy_(bv_swapped.reshape(-1))
 
-    qs_cnt = (T + 15) // 16
-    if T % 16:
+    groups = tile_n // 32
+    steps = 16384 // (groups * 128)
+    qs_cnt = (T + steps - 1) // steps
+    if T % steps:
         padded = torch.full(
-            (outer, 2, 4, 8, qs_cnt * 16, 128), 0x7F, device=dev, dtype=torch.uint8
+            (outer, 2, 4, groups, qs_cnt * steps, 128),
+            0x7F,
+            device=dev,
+            dtype=torch.uint8,
         )
-        padded[..., :T, :].copy_(sb_pad.view(outer, 2, 4, 8, T, 128))
+        padded[..., :T, :].copy_(sb_pad.view(outer, 2, 4, groups, T, 128))
         sb_pad = padded
     sv = (
-        sb_pad.view(outer, 2, 4, 8, qs_cnt, 16, 128)
+        sb_pad.view(outer, 2, 4, groups, qs_cnt, steps, 128)
         .permute(0, 2, 4, 1, 5, 3, 6)
         .contiguous()
         .view(pairs, qs_cnt, 2, 16384)
@@ -681,33 +691,57 @@ def prepare_mxfp8_tap(
     *,
     splitk: int = 1,
     cluster_y: int = 4,
+    tile_n: int = 256,
 ):
     """Repack preshuffled MXFP8 B and E8M0 sB into contiguous phase-0 TAP arenas."""
-    tail4x2 = (
-        M == 512
-        and cluster_y == 2
-        and splitk == 1
-        and N > 0
-        and N % 1024 == 0
-        and K >= 1536
-        and K % 512 == 0
-    )
-    if not tail4x2 and (M <= 0 or N <= 0 or N % 256 != 0 or K < 2048 or K % 2048 != 0):
-        raise ValueError(
-            f"MXFP8 TAP requires M>0, N%256==0 and K%2048==0 (got {M}x{N}x{K})"
+    if tile_n == 128:
+        if (
+            cluster_y != 4
+            or splitk != 1
+            or M <= 0
+            or N <= 0
+            or M % 512 != 0
+            or N % 512 != 0
+            or K < 1024
+            or K > (1 << 24)
+            or K % 128 != 0
+        ):
+            raise ValueError(
+                f"MXFP8 128x128 TAP requires cluster_y=4, splitk=1, M%512==0, N%512==0, "
+                f"1024<=K<=2^24 and K%128==0 (got {M}x{N}x{K}, splitk={splitk}, cy={cluster_y})"
+            )
+    elif tile_n == 256:
+        tail4x2 = (
+            M == 512
+            and cluster_y == 2
+            and splitk == 1
+            and N > 0
+            and N % 1024 == 0
+            and K >= 1536
+            and K % 512 == 0
         )
-    if not tail4x2 and (
-        splitk < 1 or (splitk & (splitk - 1)) != 0 or (K // splitk) % 2048 != 0
-    ):
-        raise ValueError(
-            f"MXFP8 TAP requires power-of-two splitk with (K//splitk)%2048==0 (got K={K}, splitk={splitk})"
-        )
-    if cluster_y not in (2, 4):
-        raise ValueError(f"MXFP8 TAP supports cluster_y in {{2, 4}}, got {cluster_y}")
+        if not tail4x2 and (
+            M <= 0 or N <= 0 or N % 256 != 0 or K < 2048 or K % 2048 != 0
+        ):
+            raise ValueError(
+                f"MXFP8 TAP requires M>0, N%256==0 and K%2048==0 (got {M}x{N}x{K})"
+            )
+        if not tail4x2 and (
+            splitk < 1 or (splitk & (splitk - 1)) != 0 or (K // splitk) % 2048 != 0
+        ):
+            raise ValueError(
+                f"MXFP8 TAP requires power-of-two splitk with (K//splitk)%2048==0 (got K={K}, splitk={splitk})"
+            )
+        if cluster_y not in (2, 4):
+            raise ValueError(f"MXFP8 TAP supports cluster_y in {{2, 4}}, got {cluster_y}")
+    else:
+        raise ValueError(f"MXFP8 TAP supports tile_n in {{128, 256}}, got {tile_n}")
 
-    N_pad = ((N + 2047) // 2048) * 2048
+    n_group = tile_n * 8
+    k_group = 16384 * 32 // tile_n
+    N_pad = ((N + n_group - 1) // n_group) * n_group
     b_full = N_pad * K
-    sb_full = N_pad * (((K + 2047) // 2048) * 64)
+    sb_full = N_pad * (((K + k_group - 1) // k_group) * (k_group // 32))
     if b_full > _MAX_PAYLOAD_BYTES or sb_full > _MAX_PAYLOAD_BYTES:
         raise ValueError(
             f"MXFP8 TAP requires arena <= {_MAX_PAYLOAD_BYTES} bytes (got B={b_full} for {M}x{N}x{K})"
@@ -716,17 +750,18 @@ def prepare_mxfp8_tap(
     dev = B_shuf.device
     gdx = (256 // (4 * cluster_y)) * 4
     gdy = cluster_y
-    map_mode = 1 if cluster_y == 4 else 2
+    map_mode = 2 if (tile_n == 128 or cluster_y == 2) else 1
     verify_cluster_bijection(dev, gdx, gdy, 4, cluster_y, map_mode)
 
     b_arena = alloc_phase0_bytes(b_full, dev)
     sb_arena = alloc_phase0_bytes(sb_full, dev)
-    pack_mxfp8_tap_into(B_shuf, sB_shuf, b_arena, sb_arena, N, K)
+    pack_mxfp8_tap_into(B_shuf, sB_shuf, b_arena, sb_arena, N, K, tile_n=tile_n)
     torch.cuda.synchronize(dev)
 
+    tap_format = "mxfp8_128" if tile_n == 128 else "mxfp8"
     B_out = ContigTAPTensor.wrap(
         b_arena[: N * K].view(B_shuf.dtype).view(B_shuf.shape),
-        "mxfp8",
+        tap_format,
         b_arena,
         b_full,
         role="B",
@@ -734,8 +769,8 @@ def prepare_mxfp8_tap(
         packed_k=K,
     )
     sB_out = ContigTAPTensor.wrap(
-        sb_arena[: N * (K // 32)].view(sB_shuf.dtype).view(sB_shuf.shape),
-        "mxfp8",
+        sb_arena[: sB_shuf.numel()].view(sB_shuf.dtype).view(sB_shuf.shape),
+        tap_format,
         sb_arena,
         sb_full,
         role="ScaleB",

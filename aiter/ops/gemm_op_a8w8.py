@@ -3173,14 +3173,16 @@ def _validate_mxfp8_tuned_config(
                 f"N%{n_align}==0 and K>={_MXFP8_128_MIN_K}"
             )
     if "_pf3" in config["kernelName"]:
+        k_pf_align = 128 if tile_m == 128 else 512
         if (
             splitk < 1
             or K > (1 << 24)
             or K % splitk != 0
-            or M % (256 * cluster_y) != 0
-            or N % 1024 != 0
+            or M % (tile_m * cluster_y) != 0
+            or N % (tile_n * cluster_x) != 0
             or (K // splitk) < 1024
-            or (K // splitk) % 512 != 0
+            or (K // splitk) % k_pf_align != 0
+            or tile_n * K > (1 << 31)
         ):
             raise ValueError("shape does not satisfy _pf3 alignment requirements")
     _validate_mxfp8_splitk(M, N, K, splitk, kernel)
@@ -3396,16 +3398,23 @@ def gemm_a8w8_mxfp8(
     if kernelName and ("_tap" in kernelName or "_iod" in kernelName):
         from aiter.ops.gemm_tap import is_tap_packed, verify_cluster_bijection
 
+        is_128 = "_128x128_" in kernelName
+        tap_fmt = "mxfp8_128" if is_128 else "mxfp8"
         if not (
-            is_tap_packed(B, "mxfp8", role="B", N=N, K=K)
-            and is_tap_packed(ScaleB, "mxfp8", role="ScaleB", N=N, K=K)
+            is_tap_packed(B, tap_fmt, role="B", N=N, K=K)
+            and is_tap_packed(ScaleB, tap_fmt, role="ScaleB", N=N, K=K)
         ):
             raise ValueError(
                 f"{kernelName} requires TAP-repacked MXFP8 B and ScaleB matching ({N}, {K}) from prepare_mxfp8_tap"
             )
         cy = 2 if "_4x2_" in kernelName else 4
         verify_cluster_bijection(
-            A.device, (256 // (4 * cy)) * 4, cy, 4, cy, 1 if cy == 4 else 2
+            A.device,
+            (256 // (4 * cy)) * 4,
+            cy,
+            4,
+            cy,
+            2 if (is_128 or cy == 2) else 1,
         )
     elif (_tap_mod := sys.modules.get("aiter.ops.gemm_tap")) is not None and (
         int(B.data_ptr()) in _tap_mod._LIVE_TAP_ARENAS

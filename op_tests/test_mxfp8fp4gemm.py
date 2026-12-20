@@ -507,6 +507,7 @@ def test_gemm(
                 K,
                 splitk=splitk,
                 cluster_y=geometry[3] if geometry else 4,
+                tile_n=geometry[1] if geometry else 256,
             )
             asm_args = (inp["A"], b_tap, inp["sA"], sb_tap)
         except ValueError as exc:
