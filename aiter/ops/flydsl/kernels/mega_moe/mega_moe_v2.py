@@ -55,6 +55,7 @@ from .weights import (
     resolve_post_combine_norm,
     shared_read_tensors,
     validate_post_combine_flags,
+    weight_read_tensors,
     weight_spec,
 )
 
@@ -1474,8 +1475,11 @@ class MegaMoEV2:
             self._post_combine_norm(
                 post_combine_rms_weight, post_combine_rms_eps, residual, residual_out,
                 out_fp8, out_scale, rows, route[1], slice_output, x_bf16,
-                read_tensors=(("wts", wts), ("topk_ids", topk_ids), *shared_read_tensors(shared_in)),
-                out_bf16=self._route_out_bf16(route, rows),
+                read_tensors=(
+                    ("wts", wts), ("topk_ids", topk_ids), *weight_read_tensors(self),
+                    *shared_read_tensors(shared_in),
+                ),
+                out_bf16=self._route_out_bf16(route, rows, shared_in=shared_in, slice_output=slice_output),
             )
             if self.post_combine_rmsnorm
             else None
@@ -1672,7 +1676,7 @@ class MegaMoEV2:
                 self._post_combine_norm(
                     post_combine_rms_weight, post_combine_rms_eps, residual, residual_out,
                     out_fp8, out_scale, run_tokens, capacity, slice_output, x_q,
-                    read_tensors=(("scales", scales), ("wts", wts), ("topk_ids", topk_ids)),
+                    read_tensors=(("scales", scales), ("wts", wts), ("topk_ids", topk_ids), *weight_read_tensors(self)),
                     out_bf16=self._route_out_bf16((route, capacity), run_tokens),
                 )
                 if self.post_combine_rmsnorm
@@ -1760,11 +1764,23 @@ class MegaMoEV2:
         if not self.post_combine_rmsnorm and any(v is not None for v in (w, res, res_out, out_fp8, out_scale)):
             self._post_combine_norm(w, eps, res, res_out, out_fp8, out_scale, rows, self.mtpr, slice_output, inp)
 
-    def _route_out_bf16(self, route, run_tokens: int):
+    def _route_out_bf16(self, route, run_tokens: int, *, shared_in=None, slice_output: bool = True):
         kind, cap = route
-        rt = self._small_m_runtime(cap) if (kind == ROUTE_SMALL_M and getattr(self, "_small_m_runtimes", None)) else (
-            getattr(self, "_large_m", None) if kind == ROUTE_LARGE_M else None
-        )
+        if kind == ROUTE_SMALL_M and getattr(self, "_small_m_runtimes", None):
+            rt = self._small_m_runtime(cap)
+        elif kind == ROUTE_LARGE_M:
+            rt = getattr(self, "_large_m", None)
+            if (
+                shared_in is not None
+                and slice_output
+                and v41_shared_enabled()
+                and rt is not None
+                and rt.shared_in_ready(run_tokens, shared_in)
+            ):
+                # Ready large_m shared_in allocates a fresh output buffer instead of writing combine_output.
+                return None
+        else:
+            rt = None
         comb = getattr(rt, "comb_op", None)
         return comb.combine_output(cap if kind == ROUTE_SMALL_M else self.mtpr)[:run_tokens] if comb is not None else None
 

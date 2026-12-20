@@ -44,6 +44,7 @@ from ..tensor_shim import (
     buf_copy_load,
     buf_copy_store,
     ptr_buf_tensor,
+    torch_stream,
 )
 from .combine_norm import (
     add_residual_and_sq,
@@ -104,6 +105,7 @@ from .weights import (
     resolve_post_combine_norm,
     shared_read_tensors,
     validate_post_combine_flags,
+    weight_read_tensors,
     weight_spec,
 )
 
@@ -3997,7 +3999,7 @@ class SmallMRuntime:
             config = self._select_config(bucket)
             key = (config.stage1, config.stage2, config.fused_stage1, config.fused_stage2)
             variants = [(0, (), False)]
-            if self._v41_shared and self.post_combine_rmsnorm:
+            if self.post_combine_rmsnorm:
                 variants.append((0, (), True))
             if self._shared_in_bucket(config):
                 # Buckets that share a config may still take different shared_in tiles (by their rows).
@@ -4055,7 +4057,10 @@ class SmallMRuntime:
             default_buffers=(self._post_combine_fp8, self._post_combine_scale) if self.post_combine_quant_fp8 else None,
             run_tokens=run_tokens, capacity=self.mtpr, model_dim=self.model_dim, device=self.dev,
             slice_output=slice_output, inp=x_bf16, out_bf16=out_buf[:run_tokens],
-            read_tensors=(("wts", wts), ("topk_ids", topk_ids), *shared_read_tensors(shared_in)),
+            read_tensors=(
+                ("wts", wts), ("topk_ids", topk_ids), *weight_read_tensors(self),
+                *shared_read_tensors(shared_in),
+            ),
         )
         pc_args = ()
         if norm is not None:
@@ -4069,8 +4074,8 @@ class SmallMRuntime:
             v41_shared = self.shared_in_ready(run_tokens, shared_in)
             if not v41_shared:
                 raise ValueError("shared_in: this call cannot compute the shared expert (see shared_in_ready)")
-        torch_s = stream if hasattr(stream, "cuda_stream") else torch.cuda.current_stream()
-        fx_stream = fx.Stream(torch_s.cuda_stream) if (stream is None or hasattr(stream, "cuda_stream")) else stream
+        torch_s = torch_stream(stream)
+        fx_stream = fx.Stream(torch_s.cuda_stream)
         shared_add = False
         if shared_dense is not None and run_tokens:
             if not (isinstance(shared_dense, torch.Tensor) and shared_dense.dtype == torch.bfloat16

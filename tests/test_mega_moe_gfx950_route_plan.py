@@ -3096,3 +3096,205 @@ def test_post_combine_norm_validation_aliasing_and_routing(monkeypatch):
     for bad in ({"post_combine_rms_weight": w}, {"residual": res}, {"out_fp8": fp8}):
         with pytest.raises(ValueError, match="post_combine_rmsnorm=True"):
             moe.forward(x, wts, ids, max_tokens=16, **bad)
+
+
+def test_post_combine_norm_weight_alias_shared_out_and_stream(monkeypatch):
+    """Verify weight aliasing rejection, large_m shared_in out_bf16=None, and SmallM fx.Stream."""
+    import contextlib
+    import types
+
+    import flydsl.expr as fx
+    import torch
+
+    from aiter.ops.flydsl.kernels.mega_moe import (
+        mega_moe_large_m,
+        mega_moe_small_m,
+        mega_moe_v2,
+        v41_shared_expert,
+    )
+
+    monkeypatch.setattr(mega_moe_v2, "torch_stream", lambda s: s)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
+
+    r, d = 8, 512
+    moe = _pc_stub(model_dim=d, add_residual=True, quant_fp8=True)
+    x, res, ro = (torch.zeros(r, d, dtype=torch.bfloat16) for _ in range(3))
+    w, wts = torch.ones(d, dtype=torch.bfloat16), torch.rand(r, 6)
+    ids = torch.zeros(r, 6, dtype=torch.int32)
+    fp8 = torch.empty(r, d, dtype=torch.float8_e4m3fn)
+    sc = torch.empty(r, 16, dtype=torch.uint8)
+    moe._forward_route = _Recorder()
+
+    # Thread 2: outputs aliasing bound w1 / w1_scale / w2 / w2_scale are rejected everywhere.
+    wt_bufs = [torch.zeros(r * d * 2, dtype=torch.uint8) for _ in range(4)]
+    moe._bound_w1, moe._bound_w1_scale, moe._bound_w2, moe._bound_w2_scale = wt_bufs
+    for idx, name in enumerate(("w1", "w1_scale", "w2", "w2_scale")):
+        ro_alias = wt_bufs[idx].view(torch.bfloat16).view(r, d)
+        with pytest.raises(ValueError, match=f"residual_out overlaps {name}"):
+            moe.forward(
+                x,
+                wts,
+                ids,
+                max_tokens=16,
+                post_combine_rms_weight=w,
+                residual=res,
+                residual_out=ro_alias,
+            )
+    # Direct SmallMRuntime.forward and LargeMRuntime.forward reject weight aliasing too.
+    for cls, extra in (
+        (mega_moe_small_m.SmallMRuntime, {}),
+        (mega_moe_large_m.LargeMRuntime, {"max_tokens": 1024}),
+    ):
+        rt = object.__new__(cls)
+        rt.post_combine_rmsnorm = rt.post_combine_add_residual = True
+        rt.post_combine_quant_fp8 = False
+        rt.mtpr, rt.model_dim, rt.topk, rt.dev = 2048, d, 6, torch.device("cpu")
+        rt._s1_w1, rt._s1_w1_scale, rt.w2, rt.w2_scale = wt_bufs
+        rt.comb_op = types.SimpleNamespace(
+            combine_output=lambda m: torch.zeros(m, d, dtype=torch.bfloat16)
+        )
+        with pytest.raises(ValueError, match="residual_out overlaps w2"):
+            rt.forward(
+                x,
+                wts,
+                ids,
+                **extra,
+                post_combine_rms_weight=w,
+                residual=res,
+                residual_out=wt_bufs[2].view(torch.bfloat16).view(r, d),
+            )
+
+    # Thread 5: ready large_m shared_in allocates a fresh output, so x aliasing combine_output is allowed.
+    comb_buf = torch.zeros(2048, d, dtype=torch.bfloat16)
+
+    class _LargeStub:
+        def __init__(self, ready):
+            self.ready, self.calls = ready, []
+            self.comb_op = types.SimpleNamespace(combine_output=lambda m: comb_buf)
+
+        def shared_in_ready(self, n, s):
+            return self.ready
+
+        def forward(self, *a, **kw):
+            self.calls.append(kw)
+            return "ok"
+
+    sh_obj = types.SimpleNamespace(
+        dense=lambda: torch.zeros(r, d, dtype=torch.bfloat16),
+        **{
+            a: torch.zeros(16, dtype=torch.uint8)
+            for a in (
+                "x_fp8",
+                "x_scale",
+                "gate_up",
+                "gate_up_scale",
+                "down",
+                "down_scale",
+            )
+        },
+    )
+    monkeypatch.delenv(v41_shared_expert.V41_SHARED_ENV, raising=False)
+    moe._large_m = _LargeStub(True)
+    assert (
+        moe.forward(
+            comb_buf[:r],
+            wts,
+            ids,
+            max_tokens=1024,
+            shared_in=sh_obj,
+            post_combine_rms_weight=w,
+            residual=res,
+            residual_out=ro,
+            out_fp8=fp8,
+            out_scale=sc,
+        )
+        == "ok"
+    )
+    # When shared_in is unready (falls back to shared_dense writing combine_output), aliasing is rejected.
+    moe._large_m = _LargeStub(False)
+    with pytest.raises(ValueError, match="out overlaps inp"):
+        moe.forward(
+            comb_buf[:r],
+            wts,
+            ids,
+            max_tokens=1024,
+            shared_in=sh_obj,
+            post_combine_rms_weight=w,
+            residual=res,
+            residual_out=ro,
+            out_fp8=fp8,
+            out_scale=sc,
+        )
+
+    # Thread 1: SmallMRuntime.forward resolves non-current fx.Stream via torch_stream for copy & launch.
+    seen_streams = []
+    rt_s = object.__new__(mega_moe_small_m.SmallMRuntime)
+    rt_s.post_combine_rmsnorm = rt_s.post_combine_add_residual = False
+    rt_s.post_combine_quant_fp8 = False
+    rt_s.mtpr, rt_s.model_dim, rt_s.topk, rt_s.dev = 256, d, 6, torch.device("cpu")
+    rt_s._s1_w1 = rt_s._s1_w1_scale = rt_s.w2 = rt_s.w2_scale = None
+    rt_s.comb_op = types.SimpleNamespace(
+        combine_output=lambda m: torch.zeros(m, d, dtype=torch.bfloat16)
+    )
+    rt_s.w2_dispatch_table = lambda w2, w2s: None
+    rt_s._select_config = lambda n: "cfg"
+    rt_s._launch = lambda cfg, n, x0, i0, w0, fx_s, **kw: seen_streams.append(
+        ("launch", fx_s.value, kw.get("shared_add"))
+    )
+    fake_s = types.SimpleNamespace(cuda_stream=4242)
+    monkeypatch.setattr(
+        mega_moe_small_m,
+        "torch_stream",
+        lambda s: (
+            fake_s
+            if isinstance(s, fx.Stream) and s.value == 4242
+            else pytest.fail("bad stream")
+        ),
+    )
+
+    @contextlib.contextmanager
+    def _rec_stream(s):
+        seen_streams.append(("copy", s.cuda_stream))
+        yield
+
+    monkeypatch.setattr(torch.cuda, "stream", _rec_stream)
+    rt_s.forward(
+        x,
+        wts,
+        ids,
+        stream=fx.Stream(4242),
+        shared_dense=torch.ones(r, d, dtype=torch.bfloat16),
+    )
+    assert seen_streams == [("copy", 4242), ("launch", 4242, True)]
+
+
+def test_post_combine_norm_preload_shared_add_non_v41(dry, monkeypatch):
+    """Thread 4: non-V4.1 post_combine_rmsnorm instances preload dense shared_add=True variants."""
+    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_large_m
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    job = next(
+        j
+        for j in aot.production_jobs(quants=("a8w4",))
+        if j["world_size"] == 8 and j["model_dim"] == 7168 and j["mtpr"] == 8192
+    )
+    moe = MegaMoEV2(
+        **aot._moe_kwargs(job), **aot._weights(job, dry), post_combine_rmsnorm=True
+    )
+    sm_rt, lm_rt = moe._small_m_runtimes[0], moe._large_m
+    assert not sm_rt._v41_shared and not lm_rt._v41_shared
+
+    sm_calls, lm_calls = [], []
+    monkeypatch.setattr(sm_rt, "_launch", lambda *a, **kw: sm_calls.append(kw))
+    monkeypatch.setattr(
+        lm_rt, "_run_fused_stage1", lambda *a, **kw: lm_calls.append(kw)
+    )
+    monkeypatch.setattr(mega_moe_large_m, "_preload_compiled", lambda *a, **kw: None)
+    sm_rt.preload_aot_bundle()
+    lm_rt.preload_aot_bundle()
+    assert any(c.get("shared_add") for c in sm_calls) and any(
+        not c.get("shared_add") for c in sm_calls
+    )
+    assert any(c.get("comb_out") is not None for c in lm_calls) and any(
+        c.get("comb_out") is None for c in lm_calls
+    )

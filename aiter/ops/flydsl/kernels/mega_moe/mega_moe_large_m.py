@@ -121,6 +121,7 @@ from .weights import (
     resolve_post_combine_norm,
     shared_read_tensors,
     validate_post_combine_flags,
+    weight_read_tensors,
     weight_spec,
 )
 
@@ -7346,13 +7347,13 @@ class LargeMRuntime:
             )
         for config in self._bucket_configs:
             self._run_fused_stage1(x_q, wts, scales, topk_ids, stream, config, preload=True)
-            if shared:
-                # The shared_in calls' kernel (shared_add), and with shared_fused its variants of either K split.
+            if shared or self.post_combine_rmsnorm:
+                # The shared_in / dense shared_dense calls' kernel (shared_add).
                 self._run_fused_stage1(x_q, wts, scales, topk_ids, stream, config, preload=True, comb_out=x_bf16)
-                if config.fused_stage1.shared_fused:
-                    for sh_split in _SH_KSPLITS:
-                        self._run_fused_stage1(x_q, wts, scales, topk_ids, stream, config, preload=True,
-                            comb_out=x_bf16, shared=(sh_split, None, 0))
+            if shared and config.fused_stage1.shared_fused:
+                for sh_split in _SH_KSPLITS:
+                    self._run_fused_stage1(x_q, wts, scales, topk_ids, stream, config, preload=True,
+                        comb_out=x_bf16, shared=(sh_split, None, 0))
 
     def forward(self, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, max_tokens=None, shared_in=None,
         shared_dense=None, post_norm=None, post_combine_norm=None, post_combine_rms_weight=None,
@@ -7380,7 +7381,10 @@ class LargeMRuntime:
             run_tokens=run_tokens, capacity=self.mtpr, model_dim=self.model_dim, device=self.dev,
             slice_output=True if shared_in is not None else slice_output, inp=x_bf16,
             out_bf16=None if shared_in is not None else out_buf[:run_tokens],
-            read_tensors=(("wts", wts), ("topk_ids", topk_ids), *shared_read_tensors(shared_in)),
+            read_tensors=(
+                ("wts", wts), ("topk_ids", topk_ids), *weight_read_tensors(self),
+                *shared_read_tensors(shared_in),
+            ),
         )
         active_norm = pc_norm if self.post_combine_rmsnorm else post_norm
         if shared_in is not None:
@@ -7494,7 +7498,7 @@ class LargeMRuntime:
             default_buffers=(self._post_combine_fp8, self._post_combine_scale) if self.post_combine_quant_fp8 else None,
             run_tokens=run_tokens, capacity=self.mtpr, model_dim=self.model_dim, device=self.dev,
             slice_output=slice_output, inp=x_q, out_bf16=out_buf[:run_tokens],
-            read_tensors=(("scales", scales), ("wts", wts), ("topk_ids", topk_ids)),
+            read_tensors=(("scales", scales), ("wts", wts), ("topk_ids", topk_ids), *weight_read_tensors(self)),
         )
         return self._run_joint(x_q, scales, wts, topk_ids, run_tokens, stream, slice_output, max_tokens,
             post_norm=pc_norm if self.post_combine_rmsnorm else post_norm)

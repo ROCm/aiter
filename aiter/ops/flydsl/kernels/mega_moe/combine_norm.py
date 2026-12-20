@@ -9,12 +9,15 @@ When ``quant_fp8=True``, ``out_scale`` is written in unswizzled row-major
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr import math as fmath
+from flydsl.expr.typing import ReductionOp, T
 from flydsl.expr.typing import Vector as Vec
 
+from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
+
 from .. import communication_ops_utils as comm_ops
-from ..quant_utils import emit_mxfp8_quant_bf16_words
+from ..quant_utils import emit_mx_e8m0_scale
 from .mega_moe_fused_gemm import AddrBuffer, load_at, store_at
 
 
@@ -74,14 +77,6 @@ def inv_rms_from_total_sq(
 
 
 @flyc.jit
-def wave_inv_rms(
-    sq_acc: fx.Float32, model_dim: fx.Constexpr[int], eps: fx.Float32
-) -> fx.Float32:
-    """Compute wave-uniform ``rsqrt(mean(h^2) + eps)`` across 64 lanes."""
-    return inv_rms_from_total_sq(fx.coop.warp_sum(fx.Float32(sq_acc)), model_dim, eps)
-
-
-@flyc.jit
 def store_normed_chunk(
     h_f32: fx.Vector,
     inv_rms: fx.Float32,
@@ -109,11 +104,26 @@ def store_normed_chunk(
     y_i32 = y_f32.to(fx.BFloat16).bitcast(fx.Int32)
     store_at(y_i32, AddrBuffer(out_bf16_row), col_i32, out_store_cm)
     if const_expr(quant_fp8):
+        # Match mega_moe.quant.per_1x32_mx_quant verbatim, including E8M0=255 on BF16 Inf overflow.
         gl = 32 // n_elems
-        codes, e8 = emit_mxfp8_quant_bf16_words(
-            [fx.Int32(y_i32[w]) for w in range_constexpr(vec_words)],
-            reduce_amax=lambda a: fx.coop.warp_max(a, width=gl),
+        act = y_i32.bitcast(fx.BFloat16).to(fx.Float32)
+        amax = fx.Float32(1e-10).maximumf(fmath.absf(act).reduce(ReductionOp.MAX))
+        for sh in range_constexpr(gl.bit_length() - 1):
+            amax = amax.maximumf(amax.shuffle_xor(1 << sh, 64))
+        e8 = fx.Int32(
+            emit_mx_e8m0_scale(
+                amax, mode=MxScaleRoundModeInt.RoundUp, dtype=MxDtypeInt.FP8_E4M3
+            )
         )
+        qscale = ((fx.Int32(254) - e8) << fx.Int32(23)).bitcast(fx.Float32)
+        scaled = [fx.Float32(act[e]) * qscale for e in range_constexpr(n_elems)]
+        codes = []
+        for w in range_constexpr(vec_words // 2):
+            b = w * 4
+            # raw rocdl: FlyDSL has no typed 4xf32->i32 packed FP8 convert.
+            pk = rocdl.cvt_pk_fp8_f32(T.i32, scaled[b], scaled[b + 1], fx.Int32(0), 0)
+            pk = rocdl.cvt_pk_fp8_f32(T.i32, scaled[b + 2], scaled[b + 3], pk, 1)
+            codes.append(fx.Int32(pk))
         fp8 = (
             codes[0]
             if const_expr(vec_words == 2)

@@ -1573,7 +1573,7 @@ def _check_epoch_wrap_and_zero_rows(moe, bind, case, large_case, device):
     return int(total.item())
 
 
-def _routes_instance(args, rank, world, device, *, extra_kw=None):
+def _routes_instance(args, rank, world, device):
     """The instance with every route its layout supports, and two layers of weights."""
     net = _network(args, world)
     epr = net["experts"] // world
@@ -1603,7 +1603,6 @@ def _routes_instance(args, rank, world, device, *, extra_kw=None):
         routed=True,
         combine_wire=args.combine_wire,
         m31_full_a4w4=_m31_full_a4w4(args),
-        **(extra_kw or {}),
         **{k: v for k, v in net.items() if k != "logical_experts"},
     )
     if moe.small_m_mtpr != max(args.small_m_mtprs):
@@ -2847,6 +2846,65 @@ def _run_post_combine_norm(args, rank, world, dev):
                     cols=True,
                 )
 
+    # Same-instance, same-input eps change (catches cached-eps launch bugs).
+    for cn, er in (("sm16", ROUTE_SMALL_M), ("lg1024", ROUTE_LARGE_M)):
+        xi, wi, ii, n, mt, po, ref = plain[cn]
+        re_in = ra_all[:n].clone()
+        assert moe_f._route(n, mt)[0] == er
+        r_lo = moe_f.forward(xi, wi, ii, max_tokens=mt, **_pc_kw(ga, 1e-5, re_in))
+        y_lo = r_lo[0].clone()
+        _barrier()
+        _chk(f"eps_change/{cn}/1e-5", r_lo, po, ref, re_in, (ga, 1e-5, True, True))
+        r_hi = moe_f.forward(xi, wi, ii, max_tokens=mt, **_pc_kw(ga, 3e5, re_in))
+        y_hi = r_hi[0].clone()
+        _barrier()
+        diff_ok = _rel_l2(y_hi, y_lo) > 0.5
+        _chk(
+            f"eps_change/{cn}/3e5",
+            r_hi,
+            po,
+            ref,
+            re_in,
+            (ga, 3e5, True, True),
+            extra=diff_ok,
+        )
+
+    # Finite-input BF16 overflow -> E8M0=255 parity with per_1x32_mx_quant.
+    g_max = torch.full(
+        (d,), torch.finfo(torch.bfloat16).max, dtype=torch.bfloat16, device=dev
+    )
+    for tag, n, mt, er in (
+        ("sm16", 16, 16, ROUTE_SMALL_M),
+        ("lg1024", 16, 1024, ROUTE_LARGE_M),
+    ):
+        x0 = torch.zeros((n, d), dtype=torch.bfloat16, device=dev)
+        w0 = torch.zeros((n, net["topk"]), dtype=torch.float32, device=dev)
+        i0 = torch.full((n, net["topk"]), -1, dtype=torch.int32, device=dev)
+        rov = torch.ones((n, d), dtype=torch.bfloat16, device=dev)
+        rov[:, : d // 2] = 2.0
+        assert moe_f._route(n, mt)[0] == er
+        y_ov, qf_ov, qs_ov = moe_f.forward(
+            x0, w0, i0, max_tokens=mt, **_pc_kw(g_max, 1e-6, rov)
+        )
+        y_ov, qf_ov, qs_ov = y_ov.clone(), qf_ov.clone(), qs_ov.clone()
+        _barrier()
+        rf_ov, rs_ov = per_1x32_mx_quant(y_ov, quant_mode="fp8")
+        ov_hit = _all_ranks(
+            bool((qs_ov[:, : d // 64] == 255).all())
+            and bool((qs_ov[:, d // 64 :] < 255).all())
+            and bool(torch.isfinite(y_ov[:, d // 2 :]).all()),
+            dev,
+        )
+        f_ex = _all_ranks(
+            torch.equal(qf_ov.view(torch.uint8), rf_ov.view(torch.uint8)), dev
+        )
+        s_ex = _all_ranks(torch.equal(qs_ov, rs_ov), dev)
+        _rec(
+            ov_hit and f_ex and s_ex,
+            f"overflow_e8m0_255/{tag}",
+            f"ov_hit={ov_hit} fp8_exact={f_ex} scale_exact={s_ex}",
+        )
+
     for gn, n, er in (
         ("graph_sm128", 128, ROUTE_SMALL_M),
         ("graph_lg1024", 1024, ROUTE_LARGE_M),
@@ -3211,11 +3269,38 @@ def _norm_ci_instance(args, rank, world, device):
 
 
 def _ci_v41_flash_post_combine(ctx, args):
-    """V4.1-Flash A4W4 fused post-combine Add+RMSNorm (zero-centered) + 1x32 MXFP8."""
-    moe, rank, dev, dim = ctx.moe, ctx.rank, ctx.device, ctx.net["model_dim"]
+    """Plain V4.1-Flash A4W4 checks, then fused post-combine Add+RMSNorm+MXFP8 reusing weights."""
+    _ci_v41_flash(ctx, args)
+    _barrier()
+    rank, world, dev, net = ctx.rank, ctx.world, ctx.device, ctx.net
+    dim = net["model_dim"]
+    w1, w1s, w2, w2s = ctx.moe._construction_weights
+    ctx.moe = None
+    torch.cuda.empty_cache()
+    moe = MegaMoEV2(
+        rank=rank,
+        world_size=world,
+        quant=args.quant,
+        w1=w1,
+        w1_scale=w1s,
+        w2=w2,
+        w2_scale=w2s,
+        max_tok_per_rank=2048,
+        large_m_state_slots=1,
+        small_m_mtprs=(256,),
+        routed=True,
+        combine_wire=args.combine_wire,
+        device=dev.index,
+        post_combine_rmsnorm=True,
+        post_combine_add_residual=True,
+        post_combine_rms_zero_centered=True,
+        post_combine_quant_fp8=True,
+        **{k: v for k, v in net.items() if k != "logical_experts"},
+    )
     gg = torch.Generator(device="cpu").manual_seed(args.seed + 31)
     gain = (0.25 * torch.randn(dim, generator=gg)).to(device=dev, dtype=torch.bfloat16)
     rg = torch.Generator(device=dev).manual_seed(args.seed + 41 + rank)
+    lg_split2 = tuple(min(r, 1024) for r in CI_LARGE_ROWS)
     ci_cases = (
         (
             ROUTE_SMALL_M,
@@ -3227,13 +3312,22 @@ def _ci_v41_flash_post_combine(ctx, args):
             False,
         ),
         (
-            ROUTE_LARGE_M,
-            CI_LARGE_ROWS,
+            f"{ROUTE_LARGE_M} s2",
+            lg_split2,
             ROUTE_LARGE_M,
             args.seed + 4,
             False,
             False,
             True,
+        ),
+        (
+            ROUTE_LARGE_M,
+            CI_LARGE_ROWS,
+            ROUTE_LARGE_M,
+            args.seed + 5,
+            False,
+            False,
+            False,
         ),
         (
             f"{ROUTE_SMALL_M} hot",
@@ -3265,6 +3359,8 @@ def _ci_v41_flash_post_combine(ctx, args):
             fp8_p = _fp8_peers(moe, dev)
             ok, msg = ok and fp8_p > 0, f"{msg} fp8_peers={fp8_p}"
         _ci_report(ctx, ok, f"{label} post_combine rows={list(rows)} {msg}")
+    del moe
+    torch.cuda.empty_cache()
 
 
 def _run_ci(args, rank, world, device):
@@ -3299,21 +3395,8 @@ def _run_ci(args, rank, world, device):
                 "graph_bs": max(CI_SMALL_ROWS),
             }
         )
-        pc_kw = (
-            {
-                "post_combine_rmsnorm": True,
-                "post_combine_add_residual": True,
-                "post_combine_rms_zero_centered": True,
-                "post_combine_quant_fp8": True,
-            }
-            if check is _ci_v41_flash_post_combine
-            else None
-        )
-        ctx = (
-            _norm_ci_instance(iargs, rank, world, device)
-            if check is _ci_muse_spark
-            else _routes_instance(iargs, rank, world, device, extra_kw=pc_kw)
-        )
+        build = _norm_ci_instance if check is _ci_muse_spark else _routes_instance
+        ctx = build(iargs, rank, world, device)
         ctx.label = f"{network}/{quant}/mtpr{mtpr}" + (
             "" if wire == "auto" else f"/{wire}"
         )
