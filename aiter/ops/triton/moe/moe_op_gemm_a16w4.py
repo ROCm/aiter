@@ -103,6 +103,17 @@ def allocate_output(
     return matmul_output, final_output
 
 
+def _matches_k_rule(rule: dict, k: int, grid_mn: int | None = None) -> bool:
+    min_k = rule.get("min_k")
+    if min_k is not None and k < min_k:
+        return False
+    k_div = rule.get("k_div")
+    if k_div is not None and k % k_div != 0:
+        return False
+    max_grid = rule.get("max_grid")
+    return max_grid is None or (grid_mn is not None and grid_mn <= max_grid)
+
+
 # TODO Refactor config logic and use JSON files
 def get_kernel_config_triton(m, n, k, routing_data, allow_split_k: bool = False):
     block_m = routing_data.block_m
@@ -118,27 +129,24 @@ def get_kernel_config_triton(m, n, k, routing_data, allow_split_k: bool = False)
     dispatch = get_moe_dispatch("A16W4", arch, "triton")
     key = f"bm{block_m}_n{n}_k{k}"
     tuned = dispatch.get(key)
-    if tuned is None and k >= 2048 and k % 1024 == 0 and (block_m == 16 or k >= 4096):
-        tuned = dispatch.get(f"bm{block_m}_k1024")
     if tuned is None:
         tuned = dispatch.get(f"bm{block_m}_any")
     if tuned is not None:
+        for rule in tuned.get("k_dispatch", ()):
+            if _matches_k_rule(rule, k):
+                tuned = dispatch[rule["config"]]
+                break
         block_n = tuned["BLOCK_SIZE_N"]
         block_k = tuned["BLOCK_SIZE_K"]
-        k_rotate_stride = tuned.get("k_rotate_stride", 0)
-        k_rotate = bool(
-            k_rotate_stride and k >= k_rotate_stride and k % k_rotate_stride == 0
-        )
-        cfg_split_k = tuned.get("split_k", 1)
-        split_k_max_grid = tuned.get("split_k_max_grid", 0)
-        if allow_split_k and cfg_split_k > 1 and split_k_max_grid > 0:
+        k_rotate_rule = tuned.get("k_rotate")
+        k_rotate = bool(k_rotate_rule and _matches_k_rule(k_rotate_rule, k))
+        split_k_rules = tuned.get("split_k_rules")
+        if allow_split_k and split_k_rules:
             grid_mn = routing_data.n_blocks(m, block_m) * triton.cdiv(n, block_n)
-            if (k >= 1024 and grid_mn <= split_k_max_grid) or (
-                k >= 512 and grid_mn <= split_k_max_grid // 4 and k % 512 == 0
-            ):
-                split_k = cfg_split_k
-            elif k >= 512 and grid_mn <= split_k_max_grid // 4 and k % 256 == 0:
-                split_k = min(cfg_split_k, 2)
+            for rule in split_k_rules:
+                if _matches_k_rule(rule, k, grid_mn):
+                    split_k = rule["split_k"]
+                    break
         config = {
             "block_m": block_m,
             "block_n": block_n,

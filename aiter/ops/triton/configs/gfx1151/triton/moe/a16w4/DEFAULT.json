@@ -7,9 +7,36 @@
         "waves_per_eu": 0,
         "matrix_instr_nonkdim": 16,
         "cache_modifier": null,
-        "k_rotate_stride": 1024,
-        "split_k_max_grid": 4096,
-        "split_k": 4
+        "k_dispatch": [
+            {
+                "min_k": 2048,
+                "k_div": 1024,
+                "config": "bm16_k1024"
+            }
+        ],
+        "k_rotate": {
+            "min_k": 1024,
+            "k_div": 1024
+        },
+        "split_k_rules": [
+            {
+                "min_k": 1024,
+                "max_grid": 4096,
+                "split_k": 4
+            },
+            {
+                "min_k": 512,
+                "k_div": 512,
+                "max_grid": 1024,
+                "split_k": 4
+            },
+            {
+                "min_k": 512,
+                "k_div": 256,
+                "max_grid": 1024,
+                "split_k": 2
+            }
+        ]
     },
     "bm16_k1024": {
         "BLOCK_SIZE_N": 64,
@@ -19,9 +46,17 @@
         "waves_per_eu": 0,
         "matrix_instr_nonkdim": 16,
         "cache_modifier": null,
-        "k_rotate_stride": 1024,
-        "split_k_max_grid": 4096,
-        "split_k": 4
+        "k_rotate": {
+            "min_k": 1024,
+            "k_div": 1024
+        },
+        "split_k_rules": [
+            {
+                "min_k": 1024,
+                "max_grid": 4096,
+                "split_k": 4
+            }
+        ]
     },
     "bm32_any": {
         "BLOCK_SIZE_N": 64,
@@ -31,7 +66,17 @@
         "waves_per_eu": 0,
         "matrix_instr_nonkdim": 16,
         "cache_modifier": null,
-        "k_rotate_stride": 1024
+        "k_dispatch": [
+            {
+                "min_k": 4096,
+                "k_div": 1024,
+                "config": "bm32_k1024"
+            }
+        ],
+        "k_rotate": {
+            "min_k": 1024,
+            "k_div": 1024
+        }
     },
     "bm32_k1024": {
         "BLOCK_SIZE_N": 64,
@@ -41,7 +86,10 @@
         "waves_per_eu": 0,
         "matrix_instr_nonkdim": 16,
         "cache_modifier": null,
-        "k_rotate_stride": 1024
+        "k_rotate": {
+            "min_k": 1024,
+            "k_div": 1024
+        }
     },
     "bm64_any": {
         "BLOCK_SIZE_N": 128,
@@ -51,7 +99,10 @@
         "waves_per_eu": 0,
         "matrix_instr_nonkdim": 16,
         "cache_modifier": null,
-        "k_rotate_stride": 1024
+        "k_rotate": {
+            "min_k": 1024,
+            "k_div": 1024
+        }
     },
     "bm128_any": {
         "BLOCK_SIZE_N": 128,
@@ -61,6 +112,9 @@
         "waves_per_eu": 0,
         "matrix_instr_nonkdim": 16,
         "cache_modifier": null,
-        "k_rotate_stride": 1024
+        "k_rotate": {
+            "min_k": 1024,
+            "k_div": 1024
+        }
     }
 }
