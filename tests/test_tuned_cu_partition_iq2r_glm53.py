@@ -3,7 +3,6 @@
 """IQ2R GLM-5.3 tuned-row lookup on compute partitions, with the partition mocked."""
 
 import pytest
-import torch
 
 from aiter import iq2r_glm53
 from aiter.jit.utils import chip_info
@@ -50,7 +49,7 @@ def test_iq2r_glm53_lookup_follows_the_current_device(monkeypatch):
     current = [0]
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
     monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
+    monkeypatch.setattr(chip_info, "_current_device", lambda: current[0])
     monkeypatch.setattr(iq2r_glm53, "get_gfx", lambda: "gfx950")
     monkeypatch.setattr(iq2r_glm53, "get_cu_num", lambda: 128)
     monkeypatch.setattr(iq2r_glm53, "_tuned_table", lambda _: TABLE)
