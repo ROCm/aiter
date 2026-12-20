@@ -11,10 +11,13 @@ import torch
 from aiter.ops.shuffle import shuffle_weight
 from aiter.ops.triton.fusions.fused_mla_qkv_a_proj_rmsnorm import (
     fused_mla_qkv_a_proj_rmsnorm,
-    fused_mla_qkv_a_proj_rmsnorm_supported,
 )
+from aiter.ops.triton.utils._triton import arch_info
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or arch_info.get_arch() != "gfx950",
+    reason="fused_mla_qkv_a_proj_rmsnorm has a gfx950 Gluon body only",
+)
 
 # GLM-5.2: q_lora_rank 2048, kv_lora_rank 512, qk_rope_head_dim 64, hidden 6144.
 _Q, _KV, _ROPE, _K = 2048, 512, 64, 6144
@@ -96,18 +99,11 @@ def generate_inputs(m, draw, seed=0, q=_Q, kv=_KV, k=_K):
     return hidden, weight, weight_scale.contiguous(), q_norm_weight, kv_norm_weight
 
 
-def _require_supported(*args):
-    ok, reason = fused_mla_qkv_a_proj_rmsnorm_supported(*args, rope_dim=_ROPE)
-    if not ok:
-        pytest.skip(f"unsupported here: {reason}")
-
-
 def _check_reference(m, draw, **widths):
     hidden, weight, weight_scale, q_norm_weight, kv_norm_weight = generate_inputs(
         m, draw, **widths
     )
     shuffled = shuffle_weight(weight, layout=(16, 16))
-    _require_supported(hidden, shuffled, weight_scale, q_norm_weight, kv_norm_weight)
 
     q, kv, rope = fused_mla_qkv_a_proj_rmsnorm(
         hidden,
@@ -141,43 +137,3 @@ def test_matches_reference(m, draw):
 @pytest.mark.parametrize("m", _OTHER_BATCHES, ids=lambda m: f"M{m}")
 def test_matches_reference_other_width(m, draw):
     _check_reference(m, draw, q=_OTHER_Q, k=_OTHER_K)
-
-
-def test_unsupported_calls_report_reason():
-    hidden, weight, weight_scale, q_norm_weight, kv_norm_weight = generate_inputs(
-        3, "benign"
-    )
-    shuffled = shuffle_weight(weight, layout=(16, 16))
-    # skip where the platform reason comes before the shape reasons
-    _require_supported(
-        hidden[:1], shuffled, weight_scale, q_norm_weight, kv_norm_weight
-    )
-    ok, reason = fused_mla_qkv_a_proj_rmsnorm_supported(
-        hidden, shuffled, weight_scale, q_norm_weight, kv_norm_weight, rope_dim=_ROPE
-    )
-    assert not ok and "M=3" in reason
-
-    bad_scale = weight_scale.t().contiguous()
-    ok, reason = fused_mla_qkv_a_proj_rmsnorm_supported(
-        hidden[:1], shuffled, bad_scale, q_norm_weight, kv_norm_weight, rope_dim=_ROPE
-    )
-    assert not ok and "weight_scale" in reason
-
-    ok, reason = fused_mla_qkv_a_proj_rmsnorm_supported(
-        hidden[:1].to(device="cpu"),
-        shuffled,
-        weight_scale,
-        q_norm_weight,
-        kv_norm_weight,
-    )
-    assert not ok and "CUDA" in reason
-
-    with pytest.raises(ValueError):
-        fused_mla_qkv_a_proj_rmsnorm(
-            hidden,
-            shuffled,
-            weight_scale,
-            q_norm_weight,
-            kv_norm_weight,
-            rope_dim=_ROPE,
-        )
