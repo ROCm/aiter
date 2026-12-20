@@ -21,15 +21,17 @@ The fused routes need a layout of FUSED_LAYOUTS (mega_moe_config.py) on an
 8-XCD gfx950: DeepSeek-V4-Pro (--network v4_pro), Kimi-K2.6 (--network kimi_k26, a8w4 only), DeepSeek-R1 / V3
 (--network r1_v3: R1 a4w4, V3 a8w4) or Kimi-K3 (--network kimi_k3_route: top-16, SiTUv2) on 8 ranks,
 DeepSeek-V4.1-Flash (--network v41_flash) on the rank counts listed there (EP8: 8 ranks, EP4: 4 ranks, EP2: 2
-ranks), or MiniMax-M3.1 (--network m31) on 4 or 8 ranks, which has no large-input route.
+ranks), D=4608 I=2304 E=384 k=8 SiTUv2 (--network h4608_i2304_e384_k8) on 8 or 4 ranks, or MiniMax-M3.1
+(--network m31) on 4 or 8 ranks, which has no large-input route.
 With --quant a4w4 the default fused routes write an FP8 GEMM1 output where the staged route writes FP4,
 so they match to --rtol (0.25), not bit for bit. The M3.1 EP8 A4W4 --shared-in-only check instead opts into
 packed FP4 at both routed GEMMs and a fused MXFP8 shared expert.
 
 --suite ci (the CI run, 8 ranks): one production instance at a time, in one process, each call against the fp32
-reference (0.08 relL2, 0.25 for A4W4) on uneven ranks with an idle one. DeepSeek-V4-Pro A8W4: the small-input
-route with -1 slots on both bound layers, a hot-expert small-input call whose combine reads FP8 and BF16 rows,
-the large-input route, and a CUDA graph over both layers replayed against eager. DeepSeek-V4.1-Flash A8W4 and
+reference (0.08 relL2, 0.25 for A4W4) on uneven ranks with an idle one. D=4608 I=2304 E=384 k=8 A8W4: the
+small-input route with -1 slots on both bound layers, a hot-expert small-input call whose combine reads FP8
+and BF16 rows, the large-input route, a CUDA graph over both layers replayed against eager, and the
+gate_ordered one_dest_large check verifying consistent XCD/n-tile claims on cold and zero-inbound-row ranks. DeepSeek-V4.1-Flash A8W4 and
 A4W4: the small-input route (uniform and hot-expert) and the large-input route; on A8W4 also, on the small-input
 route, forward(shared_in=) == forward() + shared_in.dense() bit for bit, in the kernel where the plan takes it.
 The V4.1-Flash DSpark draft MoE (128 experts, topk 3): the return format of each route (configs), its 1024-row
@@ -1847,24 +1849,43 @@ def _routes_edges(ctx, args):
         and moe.mtpr >= 2048
         and moe._large_m._select_config(2048).fused_stage1.gate_ordered
     ):
-        # Uneven rows, nearly every route to rank 0: the senders order their rows, so every plan takes the XCD /
-        # n-tile claims (word 1 of max_expert_tiles), also on the ranks that receive few rows or none.
-        tpr = [2048, 1024, 1536, 600, 2048, 800, 1200, 513][:world]
-        n = tpr[rank]
-        reps = -(-n // x.shape[0])
-        xi, wi = x.repeat(reps, 1)[:n].contiguous(), w.repeat(reps, 1)[:n].contiguous()
-        ii = hot.repeat(n, 1)
-        ii[::64, -1] = ctx.net["experts"] // world
-        out = _routed(moe, xi, wi, ii, max(tpr), ROUTE_LARGE_M).clone()
-        _barrier()
-        rel_ref = _rel_l2(out, _moe_reference(moe, xi, wi, ii, ctx.refw[0]))
-        claims = moe._large_m._s1_dispatch_workspace["max_expert_tiles"][1] == 1
-        ok = _all_ranks(claims, device) and rel_ref < args.rtol
+        _check_one_dest_large(ctx, args)
+
+
+def _check_one_dest_large(ctx, args, *, tag="EDGE"):
+    """Uneven rows, nearly every route to rank 0: the senders order their rows, so every plan takes the XCD /
+    n-tile claims (word 1 of max_expert_tiles), also on the ranks that receive few rows or none.
+    """
+    moe, rank, world, device = ctx.moe, ctx.rank, ctx.world, ctx.device
+    ctx.bind(0, 0)
+    hot = torch.arange(moe.topk, dtype=ctx.ids.dtype, device=device)
+    tpr = [2048, 1024, 1536, 600, 2048, 800, 1200, 513][:world]
+    n = tpr[rank]
+    reps = -(-n // ctx.x.shape[0])
+    xi, wi = (
+        ctx.x.repeat(reps, 1)[:n].contiguous(),
+        ctx.w.repeat(reps, 1)[:n].contiguous(),
+    )
+    ii = hot.repeat(n, 1)
+    ii[::64, -1] = ctx.net["experts"] // world
+    out = _routed(moe, xi, wi, ii, max(tpr), ROUTE_LARGE_M).clone()
+    _barrier()
+    ref = _moe_reference(moe, xi, wi, ii, ctx.refw[0])
+    rel_ref = _rel_l2(out, ref)
+    bad = _mismatched_rows(out, ref)
+    claims = moe._large_m._s1_dispatch_workspace["max_expert_tiles"][1] == 1
+    ok = (
+        _all_ranks(claims and bad == 0 and torch.isfinite(out).all(), device)
+        and rel_ref < args.rtol
+    )
+    msg = (
+        f"one_dest_large tpr={tpr} relL2_vs_ref={rel_ref:.6f} " f"mismatched_rows={bad}"
+    )
+    if tag == "CI":
+        _ci_report(ctx, ok, msg)
+    else:
         if rank == 0:
-            print(
-                f"[EDGE] one_dest_large tpr={tpr} relL2_vs_ref={rel_ref:.6f} {'PASS' if ok else 'FAIL'}",
-                flush=True,
-            )
+            print(f"[{tag}] {msg} {'PASS' if ok else 'FAIL'}", flush=True)
         if not ok:
             ctx.failures.append("one destination, large-input route")
 
@@ -2782,9 +2803,9 @@ def _ci_hot(ctx, args, seed):
     _ci_report(ctx, fp8_peers > 0, f"{ROUTE_SMALL_M} hot fp8_peers={fp8_peers}")
 
 
-def _ci_v4_pro(ctx, args):
+def _ci_h4608(ctx, args):
     """The small-input route with -1 slots on both bound layers, a hot-expert small-input call, the large-input
-    route, then a CUDA graph over both layers against eager.
+    route, a CUDA graph over both layers against eager, and the gate_ordered one_dest_large check.
     """
     moe, rank, device = ctx.moe, ctx.rank, ctx.device
     x, w, ids = _ci_inputs(ctx, CI_SMALL_ROWS, args.seed)
@@ -2801,6 +2822,14 @@ def _ci_v4_pro(ctx, args):
     _ci_hot(ctx, args, args.seed + 7)
     _ci_call(ctx, args, CI_LARGE_ROWS, ROUTE_LARGE_M, args.seed + 2)
     _routes_graph(ctx, args)
+    gate_on = bool(
+        ctx.large_m
+        and moe.mtpr >= 2048
+        and moe._large_m._select_config(2048).fused_stage1.gate_ordered
+    )
+    _ci_report(ctx, gate_on, f"{ROUTE_LARGE_M} gate_ordered={gate_on}")
+    if gate_on:
+        _check_one_dest_large(ctx, args, tag="CI")
 
 
 def _ci_v41_flash(ctx, args):
@@ -2943,7 +2972,7 @@ def _run_ci(args, rank, world, device):
         raise ValueError(f"--suite ci runs on 8 ranks, got {world}")
     failures = []
     for network, quant, mtpr, wire, check in (
-        ("v4_pro", "a8w4", 8192, "auto", _ci_v4_pro),
+        ("h4608_i2304_e384_k8", "a8w4", 2048, "auto", _ci_h4608),
         ("v41_flash", "a8w4", 8192, "auto", _ci_v41_flash),
         ("v41_flash", "a4w4", 8192, "auto", _ci_v41_flash),
         ("v41_flash_draft", "a8w4", 1024, "auto", _ci_draft),
