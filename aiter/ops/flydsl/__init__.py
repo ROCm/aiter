@@ -6,6 +6,12 @@
 from importlib import import_module
 from types import ModuleType
 
+# Before FlyDSL and any kernel is imported: what each source held when this
+# process imported it, for the AOT cache to build an entry from it.
+from aiter.aot.flydsl.source_snapshot import install as _record_sources
+
+_record_sources()
+
 import flydsl as _flydsl
 from packaging.version import Version
 
@@ -98,9 +104,20 @@ _LAZY_IMPORTS = {
         "flydsl_hstu_attention_fwd",
     ),
     "flydsl_mega_mhc": (".mega_mhc_kernels", "flydsl_mega_mhc"),
+    "flydsl_mhc_seam": (".mhc_seam_kernels", "flydsl_mhc_seam"),
+    "flydsl_mhc_seam_pack_fn": (".mhc_seam_kernels", "flydsl_mhc_seam_pack_fn"),
     "flydsl_mla_reduce_v1": (".mla_reduce_kernels", "flydsl_mla_reduce_v1"),
     "flydsl_moe_stage1": (".moe_kernels", "flydsl_moe_stage1"),
     "flydsl_moe_stage2": (".moe_kernels", "flydsl_moe_stage2"),
+    "Mxfp6MoeConfig": (".mxfp6_moe.policy", "Mxfp6MoeConfig"),
+    "Mxfp6MoeWeights": (".mxfp6_moe.op", "Mxfp6MoeWeights"),
+    "Mxfp6StageConfig": (".mxfp6_moe.policy", "Mxfp6StageConfig"),
+    "flydsl_mxfp6_moe": (".mxfp6_moe.op", "flydsl_mxfp6_moe"),
+    "prepare_mxfp6_moe_packed_weights": (
+        ".mxfp6_moe.op",
+        "prepare_mxfp6_moe_packed_weights",
+    ),
+    "prepare_mxfp6_moe_weights": (".mxfp6_moe.op", "prepare_mxfp6_moe_weights"),
     "flydsl_pa_mqa_logits_fp4": (
         ".kernels.mqa_logits.pa_mqa_logits_fp4",
         "flydsl_pa_mqa_logits_fp4",
@@ -172,6 +189,10 @@ _LAZY_IMPORTS = {
         ".kernels.minimax_m3_index_score",
         "score_flydsl",
     ),
+    "minimax_m3_index_split4_topk": (
+        ".minimax_m3_index_split4",
+        "minimax_m3_index_split4_topk",
+    ),
     "minimax_m3_index_score_flydsl_supported": (
         ".kernels.minimax_m3_index_score",
         "index_score_supported",
@@ -236,6 +257,18 @@ _LAZY_IMPORTS = {
         ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
         "supports_shapes",
     ),
+    "minimax_m3_moe_prefill_flydsl_supported_arch": (
+        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        "supports_arch",
+    ),
+    "minimax_m3_moe_prefill_max_tokens": (
+        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        "max_prefill_tokens",
+    ),
+    "MINIMAX_M3_MOE_PREFILL_SWIGLU_LIMIT": (
+        ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
+        "SWIGLU_LIMIT",
+    ),
     "minimax_m3_moe_prefill_mxfp4_quant": (
         ".kernels.minimax_m3_moe_prefill.moe_mxfp4.prefill",
         "mxfp4_quant",
@@ -264,6 +297,10 @@ _LAZY_IMPORTS = {
         ".kernels.sparse_pa_nvfp4_decode",
         "sparse_pa_nvfp4_decode_alloc",
     ),
+    "decode_select_supported": (
+        ".kernels.sparse_pa_nvfp4_decode",
+        "decode_select_supported",
+    ),
     "sparse_pa_nvfp4_prefill": (
         ".kernels.sparse_pa_nvfp4_prefill",
         "sparse_pa_nvfp4_prefill",
@@ -276,12 +313,16 @@ __all__ = [
     "MINIMAX_M3_MOE_PREFILL_BM256_FROM_TOKENS",
     "MINIMAX_M3_MOE_PREFILL_MAX_TOKENS",
     "MINIMAX_M3_MOE_PREFILL_MIN_TOKENS",
+    "MINIMAX_M3_MOE_PREFILL_SWIGLU_LIMIT",
     "CombineWorkspace",
     "DenseGemmConfig",
     "FlyQuickAllReduce",
     "Fp4MqaPlan",
     "GateMode",
     "GatherWorkspace",
+    "Mxfp6MoeConfig",
+    "Mxfp6MoeWeights",
+    "Mxfp6StageConfig",
     "OneShotAllReduce",
     "PADecodePlan",
     "PreshuffledA16WFP4Weight",
@@ -291,6 +332,7 @@ __all__ = [
     "dcp_lse_combine",
     "dcp_quant_query_gather",
     "dcp_query_gather",
+    "decode_select_supported",
     "flydsl_conv_implicit",
     "flydsl_flash_attn_fp8_func",
     "flydsl_flash_attn_fp8_supported",
@@ -306,9 +348,12 @@ __all__ = [
     "flydsl_hstu_attention_bwd",
     "flydsl_hstu_attention_fwd",
     "flydsl_mega_mhc",
+    "flydsl_mhc_seam",
+    "flydsl_mhc_seam_pack_fn",
     "flydsl_mla_reduce_v1",
     "flydsl_moe_stage1",
     "flydsl_moe_stage2",
+    "flydsl_mxfp6_moe",
     "flydsl_pa_mqa_logits_fp4",
     "flydsl_pa_mqa_logits_fp4_prefill",
     "flydsl_pa_mqa_logits_fp4_rowgroup",
@@ -335,23 +380,34 @@ __all__ = [
     "minimax_m3_index_score_work_map",
     "minimax_m3_index_score_work_map_capacity",
     "minimax_m3_index_score_work_map_size",
+    "minimax_m3_index_split4_topk",
     "minimax_m3_moe_prefill_block_m",
     "minimax_m3_moe_prefill_flydsl",
     "minimax_m3_moe_prefill_flydsl_supported",
+    "minimax_m3_moe_prefill_flydsl_supported_arch",
+    "minimax_m3_moe_prefill_max_tokens",
     "minimax_m3_moe_prefill_mxfp4_quant",
     "pa_decode",
     "pa_decode_default_workgroup_budget",
     "pa_decode_nhd_max_query_length",
     "plan_pa_decode",
     "prepare_gemm_a16wfp4_weight",
+    "prepare_mxfp6_moe_packed_weights",
+    "prepare_mxfp6_moe_weights",
     "prepare_pa_decode_plan",
     "sparse_pa_nvfp4_decode",
     "sparse_pa_nvfp4_decode_alloc",
     "sparse_pa_nvfp4_prefill",
 ]
 
-_fused_moe_impl_path = "aiter.ops.flydsl.fused_moe_gfx942:run_flydsl_moe_gfx942_impl"
-register_fused_moe_impl("flydsl_gfx942", _fused_moe_impl_path)
+register_fused_moe_impl(
+    "flydsl_gfx942",
+    "aiter.ops.flydsl.fused_moe_gfx942:run_flydsl_moe_gfx942_impl",
+)
+register_fused_moe_impl(
+    "flydsl_gfx942_fp8_blockscale",
+    "aiter.ops.flydsl.fused_moe_fp8_blockscale_gfx942:run_flydsl_moe_fp8_blockscale_gfx942_impl",
+)
 
 
 def __getattr__(name: str):
