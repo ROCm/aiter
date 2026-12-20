@@ -2794,7 +2794,10 @@ def test_kimi_k3_fused_layout():
 def test_a8w8_plan_and_large_m_specs():
     """quant='a8w8' plans fused-only routes, adds ('w_dtype', 'fp8') and khalf_pipe on large_m,
     and leaves a8w4/a4w4 specs unchanged."""
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import fused_quant
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        fused_quant,
+        large_m_runtime_knobs,
+    )
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
         LargeMRuntime,
         large_m_kernel_specs,
@@ -2825,9 +2828,49 @@ def test_a8w8_plan_and_large_m_specs():
 
     cfg_a8w4 = select_fused_config(2048, 2048, quant="a8w4", **V41_FLASH_EP4_SHAPE)
     cfg_a8w8 = select_fused_config(2048, 2048, quant="a8w8", **V41_FLASH_EP4_SHAPE)
-    assert cfg_a8w8 == replace(
-        cfg_a8w4, fused_stage1=replace(cfg_a8w4.fused_stage1, khalf_pipe=True)
+    # Physical a8w8 large-input tuning: single-tile regime (2048 * 6 / 96 == 128 <= sbm)
+    # streams single-tile W1 with multi_tile_cached_w, sets khalf_pipe and epi_lean bit 2,
+    # and keeps runtime-sizing knobs identical to a8w4.
+    assert large_m_runtime_knobs(cfg_a8w8) == large_m_runtime_knobs(cfg_a8w4)
+    assert cfg_a8w8.fused_stage1.khalf_pipe is True
+    assert cfg_a8w8.fused_stage1.epi_lean & 4
+    assert cfg_a8w8.stage1.b_nt == 3
+    assert cfg_a8w8.fused_stage1.multi_tile_cached_w is True
+    assert cfg_a8w8.stage1.num_dispatch_cu == 32
+    assert cfg_a8w8.fused_stage2.early_p >= 8
+    # Multi-tile regime (avg_rows > sbm) switches to cached W1 (b_nt=0) and activates XCD grouping.
+    cfg_a8w8_multi = select_fused_config(
+        4096, 4096, quant="a8w8", **V41_FLASH_EP4_SHAPE
     )
+    assert cfg_a8w8_multi.stage1.b_nt == 0
+    assert cfg_a8w8_multi.fused_stage1.multi_tile_cached_w is False
+    assert cfg_a8w8_multi.fused_stage1.big_tokens <= 2048
+    # Tail-heavy vs deep multi-tile GEMM2 regime on a unit128 layout whose I fits g2_fold LDS.
+    r1_ep8 = _ROUTED_LAYOUTS["r1_v3_ep8"]
+    c_tail = select_fused_config(1024, 1024, quant="a8w8", **r1_ep8)
+    c_deep = select_fused_config(2048, 2048, quant="a8w8", **r1_ep8)
+    assert (
+        c_tail.stage1.b_nt,
+        c_tail.fused_stage2.unit128,
+        c_tail.fused_stage2.fold_tail,
+    ) == (0, 2, 16)
+    assert (
+        c_deep.stage1.b_nt,
+        c_deep.fused_stage2.unit128,
+        c_deep.fused_stage2.m_group,
+    ) == (0, 1, 32)
+    # Small-input multi-tile a8w8 caches weights, caps dispatch CUs at 64, and enables g1_pair=3.
+    c_small_multi = select_fused_config(512, 512, quant="a8w8", **r1_ep8)
+    assert (
+        c_small_multi.stage1.b_nt,
+        c_small_multi.stage1.num_dispatch_cu,
+        c_small_multi.fused_stage1.g1_pair,
+    ) == (0, 64, 3)
+    # Layouts whose I does not fit g2_fold LDS (e.g. I=3072) keep unit128=1.
+    c_k3 = select_fused_config(
+        1024, 1024, quant="a8w8", **_ROUTED_LAYOUTS["kimi_k3_ep8"]
+    )
+    assert c_k3.fused_stage2.unit128 == 1
     nvm = LargeMRuntime.payload_capacity(
         world_size=4,
         model_dim=5120,

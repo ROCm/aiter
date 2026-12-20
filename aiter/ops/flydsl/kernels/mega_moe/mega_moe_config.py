@@ -3639,6 +3639,164 @@ def _tune_kimi_k3_ep8_large(
     )
 
 
+# Last-level cache capacity (MI355X MALL = 256 MiB) used to detect when a rank's
+# FP8 expert weights outsize LLC so weight streaming vs XCD-L2 locality dominates.
+_A8W8_MALL_BYTES = 256 << 20
+_FUSED_LAYOUT_TOPK = {(w, e // w, d, i): k for w, d, i, e, k in FUSED_LAYOUTS}
+
+
+def _g2_fold_lds_fits(inter_dim: int, num_waves: int) -> bool:
+    """Whether a folded 64+16-row GEMM2 unit's three 32-row A-scale chunks fit in
+    the A-scale LDS DMA rounds allocated for BM=64."""
+    as_rounds = (2 * (inter_dim // 256) * 256 + num_waves * 1024 - 1) // (
+        num_waves * 1024
+    )
+    return 3 * (inter_dim // 256) * 256 <= as_rounds * num_waves * 1024
+
+
+def _tune_a8w8_large(
+    config: MegaMoEConfig,
+    *,
+    bucket: int,
+    world_size: int,
+    experts_per_rank: int,
+    model_dim: int,
+    inter_dim: int,
+) -> MegaMoEConfig:
+    """Physical large-input tuning for native MXFP8 x MXFP8 (w_bytes=1, 2x FP4 weight volume).
+
+    Driven by per-rank weight footprint (3 * D * I * epr vs MALL) and expected routed rows
+    per local expert (bucket * topk / epr vs sort_block_m):
+      - Enables single-buffered K-half-major GEMM1 (khalf_pipe) and per-tile accumulator
+        staging offsets (epi_lean bit 2) so 2x-wider FP8 B operands do not spill across the
+        persistent loop.
+      - When weights outsize MALL (>= 4x) and the layout uses XCD-grouped ordered dispatch:
+        caps producer CUs at 32 (leaving more CUs for 2x heavier FP8 GEMM1), raises early
+        GEMM2 handoff to 8/16, and activates XCD-local scheduling across the bucket's token range.
+      - Single-tile regime (avg_rows <= sort_block_m): streams W1 (b_nt=3) with
+        multi_tile_cached_w so read-once weights do not thrash L2/MALL.
+      - Multi-tile regime (avg_rows > sort_block_m): caches W1 (b_nt=0) so every expert's
+        tiles reuse its W1 slab from XCD L2.
+      - Tail-heavy regime (avg_rows <= 2 * sort_block_m): uses tail-aware GEMM2 (unit128=2,
+        64/80/128-row units + single-tile W2 streaming) whenever LDS fits; deep multi-tile
+        regime (avg_rows > 2 * sort_block_m) widens GEMM2 m_group to 32.
+    """
+    s1, k1, k2 = config.stage1, config.fused_stage1, config.fused_stage2
+    s1_kw: dict[str, object] = {}
+    f1_kw: dict[str, object] = {}
+    f2_kw: dict[str, object] = {}
+
+    if s1.pipe_weights and not k1.pair_k:
+        f1_kw["khalf_pipe"] = True
+    if k1.epi_evec == 8 and (k1.epi_lean & 1):
+        f1_kw["epi_lean"] = k1.epi_lean | 4
+
+    weight_bytes = 3 * model_dim * inter_dim * experts_per_rank
+    topk = _FUSED_LAYOUT_TOPK.get(
+        (world_size, experts_per_rank, model_dim, inter_dim), 8
+    )
+    sbm = s1.sort_block_m
+    avg_rows_num = bucket * topk
+    multi_tile = avg_rows_num > sbm * experts_per_rank
+    deep_multi_tile = avg_rows_num > 2 * sbm * experts_per_rank
+    exceeds_mall = weight_bytes >= 4 * _A8W8_MALL_BYTES
+
+    if (
+        exceeds_mall
+        and k1.xcd_n
+        and k1.ordered_rows
+        and k1.skew_gate
+        and k1.fold_tail
+        and not k1.early_counts
+    ):
+        if not k1.shared_fused and not k1.exact_chunks and s1.num_dispatch_cu > 32:
+            s1_kw["num_dispatch_cu"] = 32
+        f1_kw["big_tokens"] = min(k1.big_tokens, max(1, bucket // 2))
+        if multi_tile:
+            s1_kw["b_nt"] = 0
+            f1_kw["multi_tile_cached_w"] = False
+        else:
+            s1_kw["b_nt"] = 3
+            if k1.short_tail_rows:
+                f1_kw["multi_tile_cached_w"] = True
+        if k2.early_k == 2 and not k1.shared_fused:
+            if k2.early_p < 8:
+                f2_kw["early_p"] = 8
+            if 0 < k2.early_p_base < 8:
+                f2_kw["early_p_base"] = 8
+        if k2.m_group > 0:
+            f2_kw["m_group"] = max(k2.m_group, 32 if deep_multi_tile else 16)
+        can_tail_g2 = (
+            k2.unit128 > 0
+            and not k2.unit128_gate
+            and not k2.ret_merge
+            and k1.fold_tail == 16
+            and k2.ascale_lds
+            and k2.scale_stage
+            and k2.skip_pad
+            and k2.m_group > 0
+            and _g2_fold_lds_fits(inter_dim, s1.num_waves)
+        )
+        if can_tail_g2 and not deep_multi_tile:
+            f2_kw.update(
+                unit128=2,
+                unit128_pre=False,
+                fold_tail=16,
+                nt_single=True,
+            )
+
+    if not (s1_kw or f1_kw or f2_kw):
+        return config
+    return replace(
+        config,
+        stage1=replace(s1, **s1_kw) if s1_kw else s1,
+        fused_stage1=replace(k1, **f1_kw) if f1_kw else k1,
+        fused_stage2=replace(k2, **f2_kw) if f2_kw else k2,
+    )
+
+
+def _tune_a8w8_small(
+    config: MegaMoEConfig,
+    *,
+    bucket: int,
+    world_size: int,
+    experts_per_rank: int,
+    model_dim: int,
+    inter_dim: int,
+) -> MegaMoEConfig:
+    """Physical small-input tuning for native MXFP8 x MXFP8.
+
+    When per-rank FP8 weights outsize MALL and the typical expert spans more than
+    one small_m tile (avg_rows > sort_block_m), cache weights on half-height tail
+    tiles too (b_nt=0) and reduce producer CTAs so more CTAs execute FP8 GEMM1.
+    """
+    s1, k1, k2 = config.stage1, config.fused_stage1, config.fused_stage2
+    weight_bytes = 3 * model_dim * inter_dim * experts_per_rank
+    topk = _FUSED_LAYOUT_TOPK.get(
+        (world_size, experts_per_rank, model_dim, inter_dim), 8
+    )
+    multi_tile = bucket * topk > s1.sort_block_m * experts_per_rank
+    if not (weight_bytes >= 4 * _A8W8_MALL_BYTES and multi_tile):
+        return config
+    s1_kw: dict[str, object] = {"b_nt": 0}
+    f1_kw: dict[str, object] = {}
+    if s1.num_dispatch_cu > 64 and not k1.shared_dispatch_xcd:
+        s1_kw["num_dispatch_cu"] = 64
+    if (
+        k1.n_major
+        and k2.early_k > 0
+        and (k1.en_order & 1)
+        and s1.sort_block_m == 64
+        and not k1.shared_tile
+    ):
+        f1_kw["g1_pair"] = 3
+    return replace(
+        config,
+        stage1=replace(s1, **s1_kw),
+        fused_stage1=replace(k1, **f1_kw) if f1_kw else k1,
+    )
+
+
 @cache
 def _fused_config(
     bucket: int,
@@ -3678,14 +3836,14 @@ def _fused_config(
                 config = _with_v4_pro_a8w4_gemm_pipe(config)
         elif layout == V41_FLASH_EP8_LAYOUT:
             config = _tune_v41_flash_ep8_a8w4_large(config, bucket, mtpr)
-        if (
-            quant == "a8w8"
-            and config.stage1.pipe_weights
-            and not config.fused_stage1.pair_k
-        ):
-            # FP8 B packs 2x VGPRs: single-buffered K-half-major GEMM1 pipe avoids hot-loop B spills.
-            config = replace(
-                config, fused_stage1=replace(config.fused_stage1, khalf_pipe=True)
+        if quant == "a8w8":
+            config = _tune_a8w8_large(
+                config,
+                bucket=bucket,
+                world_size=world_size,
+                experts_per_rank=experts_per_rank,
+                model_dim=model_dim,
+                inter_dim=inter_dim,
             )
         return config
     block_m = _small_m_block_m(bucket, world_size)
@@ -3744,6 +3902,15 @@ def _fused_config(
         )
     if layout == V41_FLASH_EP8_LAYOUT and mtpr == 512:
         config = _tune_v41_flash_ep8_small_512(config, bucket, quant)
+    if quant == "a8w8":
+        config = _tune_a8w8_small(
+            config,
+            bucket=bucket,
+            world_size=world_size,
+            experts_per_rank=experts_per_rank,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
+        )
     return config
 
 
