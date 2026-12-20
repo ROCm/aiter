@@ -160,7 +160,7 @@ FEATURES = (
         lambda p: p.extras.get("tuned_table") is not None and p.shared is None,
         {"a8w4", "mxfp8"},
         "a config_file= table comes only with fhmoe_",
-        "pending",
+        "port",
     ),
 )
 
@@ -176,12 +176,14 @@ KNOWN = (
         lambda p: p.arch == "gfx942" and family(p) in {"a4w4", "a8w4", "mxfp8"},
         "the a4w4, a8w4 and mxfp8 paths are gfx950 only; legacy's dispatch picks "
         "kernels for these keys on gfx942",
+        "port",
     ),
     Unclaimed(
         "the shared expert (fhmoe_) outside path fhmoe (5.28)",
         lambda p: p.shared is not None,
         "path fhmoe takes MXFP4 weights with MXFP4 (or interleaved MXFP8) activations "
         "on gfx950, without the features it refuses",
+        "port",
     ),
     *(
         Unclaimed(

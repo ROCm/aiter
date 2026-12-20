@@ -203,7 +203,7 @@ def get_GEMM_A16W16_tuned_config(
                     config = None
             elif (
                 config["libtype"] == "asm"
-                and gemm_a16w16_asm_has_kernel(N, bpreshuffle, bias) != 1
+                and gemm_a16w16_asm_has_kernel(runtime_gfx, N, bpreshuffle, bias) != 1
             ):
                 # The asm module's kernel table holds only the arches it was
                 # built for (GPU_ARCHS): without the running one, launching this
@@ -427,7 +427,7 @@ def get_GEMM_A16W16_config(
                 and K % 64 == 0
                 and (eval(otype) == dtypes.bf16 or eval(otype) == dtypes.fp32)
             ):
-                if gemm_a16w16_asm_has_kernel(N, True, bias) == 1:
+                if gemm_a16w16_asm_has_kernel(gfx, N, True, bias) == 1:
                     default_config["libtype"] = "asm"
                     default_config["solidx"] = 0
                     default_config["splitK"] = None
