@@ -162,8 +162,10 @@ In MOE dispatch tables, flag:
 In unified attention configs, flag:
 
 - A table without an `"any"` entry.
-- An `attn_2d_deterministic` entry other than `"any"`. Deterministic prefill
-  must use the same config for every batch.
+- An `attn_2d_deterministic` schema other than `["D"]`, or an entry with
+  `TILE_SIZE_MIN`, `TILE_SIZE_MAX`, `SEGMENTS_PER_CU` or
+  `SPLIT_UNMASKED_LOOP: true`. Deterministic prefill must not select its
+  config by anything that follows the batch.
 - A dtype tag that is not `bf16`, `fp8` or `nvfp4`. fp16 uses `bf16`.
 - A three-dtype key (`DT_<q>_<k>_<v>`) with `any` in it, or with the same V
   and K tags. The loader tries a three-dtype key only when the V cache dtype

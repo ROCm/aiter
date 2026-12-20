@@ -170,8 +170,14 @@ _DETERMINISTIC_MAX_SEQLEN_K = 2048
 # the Gluon decode grid; gfx942: the Triton kernels). gfx1250's 3D path has not run yet.
 _DETERMINISTIC_DECODE_ARCHS = ("gfx950", "gfx942")
 # Archs where deterministic prefill (max_seqlen_q > 1) was run and verified, with bf16.
-# It uses one config for every batch, the attn_2d_deterministic table.
-_DETERMINISTIC_PREFILL_ARCHS = ("gfx950",)
+# It uses one fixed config per head size (a model constant), the
+# attn_2d_deterministic table.
+_DETERMINISTIC_PREFILL_ARCHS = ("gfx950", "gfx942")
+# Per-arch largest head size verified for deterministic prefill; no entry means no
+# limit. On gfx942 the attn_2d_deterministic `any` row spills heavily above 128 and
+# exceeds the 64 KiB LDS above 256. Compared with max(head_size, head_size_v), the
+# config lookup's D axis.
+_DETERMINISTIC_PREFILL_MAX_HEAD_SIZE = {"gfx942": 128}
 
 
 def _deterministic_unsupported(
@@ -183,9 +189,10 @@ def _deterministic_unsupported(
     backend: str | None = None,
     bidirectional_query_block: bool = False,
     position_biases: bool = False,
+    head_size: int | None = None,
 ) -> list[str]:
     """What unified_attention(deterministic=True) cannot run for these arguments.
-    An empty list means it can. A dtype left at None is not checked."""
+    An empty list means it can. A dtype or head_size left at None is not checked."""
     archs = _DETERMINISTIC_PREFILL_ARCHS if prefill else _DETERMINISTIC_DECODE_ARCHS
     kind = "prefill (max_seqlen_q > 1)" if prefill else "decode (max_seqlen_q == 1)"
     unsupported = []
@@ -204,6 +211,16 @@ def _deterministic_unsupported(
         # The Gluon prefill kernels' results follow a row's place in its query
         # block, which follows the batch.
         unsupported.append(f"prefill on the {backend} backend (Triton backend only)")
+    max_head_size = _DETERMINISTIC_PREFILL_MAX_HEAD_SIZE.get(DEVICE_ARCH)
+    if (
+        head_size is not None
+        and max_head_size is not None
+        and head_size > max_head_size
+    ):
+        unsupported.append(
+            f"prefill with head size {head_size} on {DEVICE_ARCH} "
+            f"(verified up to {max_head_size})"
+        )
     if bidirectional_query_block:
         unsupported.append("prefill with bidirectional_query_block")
     if position_biases:
@@ -228,9 +245,14 @@ def unified_attention_deterministic_supported(
     bidirectional_query_block: bool = False,
     use_alibi_slopes: bool = False,
     use_qq_bias: bool = False,
+    head_size: int | None = None,
 ) -> bool:
     """Whether unified_attention(deterministic=True) runs these calls on this device:
     decode batches (max_seqlen_q == 1), or with prefill=True also prefill batches.
+    Decode and prefill (bf16, Triton) run on the archs in
+    _DETERMINISTIC_DECODE_ARCHS and _DETERMINISTIC_PREFILL_ARCHS. Prefill is also
+    limited to _DETERMINISTIC_PREFILL_MAX_HEAD_SIZE[arch] when head_size is given
+    (the larger of q/k's and v's head size).
     The arguments that are given are checked as unified_attention checks them.
     use_alibi_slopes and use_qq_bias tell if the calls pass alibi_slopes and
     qq_bias, as in the kernel config.
@@ -247,6 +269,7 @@ def unified_attention_deterministic_supported(
         backend=backend,
         bidirectional_query_block=bidirectional_query_block,
         position_biases=use_alibi_slopes or use_qq_bias,
+        head_size=head_size,
     )
 
 
@@ -836,9 +859,10 @@ def unified_attention(
     not depend on which other sequences share the batch. The kernel, its tiles
     and the KV split are then chosen from the model's shapes and dtypes only,
     never from the batch (sequence count, longest KV length, CU occupancy), and
-    the KV range is not split. Decode (max_seqlen_q == 1) is supported on gfx950
-    and gfx942. Prefill (max_seqlen_q > 1) is supported on gfx950, with bf16 and
-    the Triton backend. Prefill is also chunk-invariant and cache-invariant: the
+    the KV range is not split. Decode (max_seqlen_q == 1) is supported on
+    _DETERMINISTIC_DECODE_ARCHS. Prefill (max_seqlen_q > 1) is supported on
+    _DETERMINISTIC_PREFILL_ARCHS, with bf16, the Triton backend and the head sizes
+    in _DETERMINISTIC_PREFILL_MAX_HEAD_SIZE. Prefill is also chunk-invariant and cache-invariant: the
     output of a query does not change when its prompt is split or partly cached.
     A batch with max_seqlen_q == 1 runs the decode kernel. Thus an extend batch
     must set max_seqlen_q >= 2, also when each query has one token.
@@ -848,7 +872,8 @@ def unified_attention(
     the same bits in every such batch, but other bits than in a decode-only batch.
     Deterministic prefill does not split the KV range. On gfx950 its kernel time is
     up to 1.3x that of deterministic=False for one long full-attention prompt (32k
-    tokens), and about 0.9x with a 128-token sliding window.
+    tokens), and about 0.9x with a 128-token sliding window. On gfx942 it is about
+    0.87-1.00x at head size 64 and 128 for long prefills.
     """
     # Not an assert: `python -O` strips it and the kernel would mask causally.
     if not causal:
@@ -864,6 +889,8 @@ def unified_attention(
             backend=backend,
             bidirectional_query_block=bidirectional_query_block,
             position_biases=alibi_slopes is not None or qq_bias is not None,
+            # prefill refuses shuffled caches, so v is [.., head_size_v] here
+            head_size=max(q.shape[-1], v.shape[-1]) if prefill else None,
         )
         if unsupported:
             raise NotImplementedError(

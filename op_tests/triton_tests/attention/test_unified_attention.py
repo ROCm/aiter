@@ -14,6 +14,7 @@ import triton
 import triton.language as tl
 
 from aiter.ops.triton.attention.unified_attention import (
+    _DETERMINISTIC_PREFILL_ARCHS,
     _is_gluon_available,
     is_2d_gluon_available,
     unified_attention,
@@ -36,6 +37,10 @@ from op_tests.triton_tests.utils.test_common_utils import (
 
 DEVICE_ARCH = arch_info.get_arch()
 IS_DEVICE_ARCH_GFX12 = DEVICE_ARCH in ("gfx1250", "gfx1250-strict")
+requires_det_prefill = pytest.mark.skipif(
+    DEVICE_ARCH not in _DETERMINISTIC_PREFILL_ARCHS,
+    reason=f"requires one of {', '.join(_DETERMINISTIC_PREFILL_ARCHS)}",
+)
 
 
 def shuffle_kv_cache(
@@ -3730,7 +3735,7 @@ def test_triton_unified_attn_deterministic_rejects_unverified_arch(
 ) -> None:
     from aiter.ops.triton.attention import unified_attention as ua
 
-    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx1250")
+    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx90a")
     with pytest.raises(NotImplementedError, match="verified on gfx950, gfx942 only"):
         ua.unified_attention(
             q=None,
@@ -3784,8 +3789,11 @@ def test_triton_unified_attn_deterministic_extend_rejects_unverified_arch(
 ) -> None:
     from aiter.ops.triton.attention import unified_attention as ua
 
-    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx942")
-    with pytest.raises(NotImplementedError, match="prefill .* on gfx950 only"):
+    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx90a")
+    with pytest.raises(
+        NotImplementedError,
+        match=r"prefill .* on gfx90a \(verified on gfx950, gfx942 only\)",
+    ):
         _call_deterministic_extend()
 
 
@@ -3794,8 +3802,8 @@ def test_triton_unified_attn_deterministic_supported(monkeypatch) -> None:
 
     for arch, decode, prefill in (
         ("gfx950", True, True),
-        ("gfx942", True, False),
-        ("gfx1250", False, False),
+        ("gfx942", True, True),
+        ("gfx90a", False, False),
     ):
         monkeypatch.setattr(ua, "DEVICE_ARCH", arch)
         assert ua.unified_attention_deterministic_supported() is decode
@@ -3819,13 +3827,44 @@ def test_triton_unified_attn_deterministic_supported(monkeypatch) -> None:
     assert supported(use_alibi_slopes=True, use_qq_bias=True)
 
 
-@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+def test_triton_unified_attn_deterministic_prefill_rejects_large_head_size_gfx942(
+    monkeypatch,
+) -> None:
+    from aiter.ops.triton.attention import unified_attention as ua
+
+    # The refusal comes before any config read or kernel launch, so the tensors are
+    # empty.
+    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx942")
+    q = torch.empty(4, 8, 256, dtype=torch.bfloat16, device="cuda")
+    kv = torch.empty(4, 16, 8, 256, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(
+        NotImplementedError,
+        match=r"prefill with head size 256 on gfx942 \(verified up to 128\)",
+    ):
+        _call_deterministic_extend(q=q, k=kv, v=kv, out=torch.empty_like(q))
+
+
+def test_triton_unified_attn_deterministic_supported_head_size(monkeypatch) -> None:
+    from aiter.ops.triton.attention import unified_attention as ua
+
+    supported = ua.unified_attention_deterministic_supported
+    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx942")
+    assert not supported(prefill=True, head_size=256)
+    assert supported(prefill=True, head_size=128)
+    assert supported(prefill=True)  # head_size not given: not checked
+    # the limit is for prefill only
+    assert supported(head_size=256)
+    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx950")
+    assert supported(prefill=True, head_size=256)
+
+
+@requires_det_prefill
 def test_triton_unified_attn_deterministic_extend_rejects_gluon() -> None:
     with pytest.raises(NotImplementedError, match="Triton backend"):
         _call_deterministic_extend(backend="gluon")
 
 
-@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@requires_det_prefill
 def test_triton_unified_attn_deterministic_extend_rejects_position_biases() -> None:
     with pytest.raises(NotImplementedError, match="alibi_slopes and qq_bias"):
         _call_deterministic_extend(
@@ -3837,26 +3876,67 @@ def test_triton_unified_attn_deterministic_extend_rejects_position_biases() -> N
         )
 
 
-@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@requires_det_prefill
 def test_triton_unified_attn_deterministic_extend_backend_name_any_case() -> None:
     _call_deterministic_extend(backend="TRITON")
     with pytest.raises(NotImplementedError, match="Triton backend"):
         _call_deterministic_extend(backend="GLUON")
 
 
-def test_triton_unified_attn_deterministic_prefill_config_has_one_entry() -> None:
-    """Deterministic prefill must run every batch with the same config: its table
-    may hold only an "any" entry, and every head size must select that entry."""
-    from aiter.ops.triton.utils.unified_attention_utils import _load, _lookup
+@pytest.mark.parametrize("arch", _DETERMINISTIC_PREFILL_ARCHS)
+def test_triton_unified_attn_deterministic_prefill_config_keyed_by_head_size_only(
+    arch,
+) -> None:
+    """Deterministic prefill selects its config by head size only, which is fixed per
+    layer. Inputs that follow the batch must not change it."""
+    from aiter.ops.triton.utils.unified_attention_utils import _load
 
-    table, axes, _ = _load("attn_2d_deterministic", "triton", "gfx950")
-    assert set(table) == {"any"}
-    for head_size in (64, 128, 256):
-        values = {axis: head_size for axis in axes}
-        assert _lookup(table, axes, values) == ("any", table["any"])
+    table, axes, _ = _load("attn_2d_deterministic", "triton", arch)
+    assert list(axes) == ["D"]
+    for key, config in table.items():
+        # the reduction order over the KV range, so the output is batch-invariant
+        assert config["TILE_SIZE"] == 64, key
+        assert config["SPLIT_UNMASKED_LOOP"] is False, key
+
+    def params(head_size, **batch):
+        fields = {
+            "head_size": head_size,
+            "head_size_v": head_size,
+            "max_seqlen_q": 2,
+            "max_seqlen_k": 2048,
+            "sliding_window": 0,
+            "shuffled_kv_cache": False,
+            "q_dtype": torch.bfloat16,
+            "kv_cache_dtype": torch.bfloat16,
+            "v_cache_dtype": torch.bfloat16,
+            "block_size": 16,
+            "num_queries_per_kv": 8,
+            "num_seqs": 1,
+            "num_2d_prgms": 8,
+            "num_sms": 304,
+        }
+        fields.update(batch)
+        return SimpleNamespace(**fields)
+
+    for head_size in (64, 128):
+        expected = get_unified_attention_config(
+            "attn_2d_deterministic", params(head_size), arch=arch
+        )
+        for batch in (
+            {"num_seqs": 64, "num_2d_prgms": 4096},
+            {"max_seqlen_q": 8192, "max_seqlen_k": 32768},
+            {"max_seqlen_q": 3, "max_seqlen_k": 17, "num_seqs": 7, "num_2d_prgms": 512},
+            {"sliding_window": 128, "max_seqlen_k": 8192},
+        ):
+            assert (
+                get_unified_attention_config(
+                    "attn_2d_deterministic", params(head_size, **batch), arch=arch
+                )
+                == expected
+            ), (head_size, batch)
 
 
-@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@requires_det_prefill
 @pytest.mark.parametrize("key_value", [-0.5, -32.0])
 @torch.inference_mode()
 def test_triton_unified_attn_deterministic_prefill_negative_scores(key_value) -> None:
@@ -3885,7 +3965,7 @@ def test_triton_unified_attn_deterministic_prefill_negative_scores(key_value) ->
     assert _same_bits(whole, tail)
 
 
-@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@requires_det_prefill
 @torch.inference_mode()
 def test_triton_unified_attn_deterministic_one_token_row_per_path() -> None:
     """A one-token row has the same bits in every decode-only batch, and the same
@@ -3930,7 +4010,7 @@ def test_triton_unified_attn_deterministic_one_token_row_per_path() -> None:
     torch.testing.assert_close(mixed_a, decode_alone, atol=2e-2, rtol=2e-2)
 
 
-@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@requires_det_prefill
 @pytest.mark.parametrize("deterministic", [True, False])
 @torch.inference_mode()
 def test_triton_unified_attn_nan_in_unused_page_slots(deterministic) -> None:
@@ -4004,7 +4084,7 @@ def test_triton_unified_attn_window_without_sinks_negative_scores(decode) -> Non
     torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
 
 
-@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@requires_det_prefill
 def test_triton_unified_attn_deterministic_extend_rejects_unverified_dtypes() -> None:
     kv8 = torch.empty(4, 16, 8, 64, dtype=torch.bfloat16, device="cuda").to(e4m3_dtype)
     with pytest.raises(NotImplementedError, match="bf16"):
@@ -4066,7 +4146,7 @@ def _prefill_batch(
     return output.split(lens)
 
 
-@pytest.mark.skipif(DEVICE_ARCH != "gfx950", reason="requires gfx950")
+@requires_det_prefill
 @pytest.mark.parametrize(
     "num_heads,head_size,sliding_window,use_sinks",
     [
