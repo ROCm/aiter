@@ -3859,9 +3859,18 @@ class _LaunchSpy:
         return launch
 
 
-def _run_hd512_short_query(seq_lens, block_size, seed, monkeypatch):
+def _run_hd512_short_query(
+    seq_lens,
+    block_size,
+    seed,
+    monkeypatch,
+    q_dtype=torch.bfloat16,
+    kv_dtype=torch.bfloat16,
+    shuffled_kv_cache=False,
+):
     """Run an hd512 GQA 8 batch through unified_attention, check it against the
-    paged reference, and return the routing and the Triton kernel launches."""
+    paged reference, and return the routing and the Triton kernel launches.
+    FP8 inputs get the descales of generate_data and the suite's FP8 tolerance."""
     batch = len(seq_lens)
     max_ctx = max(k for _, k in seq_lens)
     module = sys.modules[unified_attention.__module__]
@@ -3878,10 +3887,10 @@ def _run_hd512_short_query(seq_lens, block_size, seed, monkeypatch):
     torch.manual_seed(seed)
     (
         query,
+        key_cache_orig,
+        value_cache_orig,
         key_cache,
         value_cache,
-        _shuffled_key_cache,
-        _shuffled_value_cache,
         _sinks,
         output,
         cu_query_lens,
@@ -3891,7 +3900,12 @@ def _run_hd512_short_query(seq_lens, block_size, seed, monkeypatch):
         scale,
         window_size,
         block_tables,
-        *_,
+        _maybe_quant_query,
+        _query_scales,
+        q_descale,
+        k_descale,
+        v_descale,
+        _output_scale,
     ) = generate_data(
         seq_lens=seq_lens,
         num_blocks=batch * (max_ctx // block_size + 1) + 64,
@@ -3899,7 +3913,9 @@ def _run_hd512_short_query(seq_lens, block_size, seed, monkeypatch):
         head_size=512,
         num_heads=(16, 2),
         sliding_window=None,
-        shuffled_kv_cache=False,
+        q_dtype=q_dtype,
+        kv_dtype=kv_dtype,
+        shuffled_kv_cache=shuffled_kv_cache,
         device="cuda",
     )
     unified_attention(
@@ -3916,15 +3932,16 @@ def _run_hd512_short_query(seq_lens, block_size, seed, monkeypatch):
         window_size=window_size,
         block_table=block_tables,
         softcap=0,
-        q_descale=None,
-        k_descale=None,
-        v_descale=None,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
         sinks=None,
+        shuffled_kv_cache=shuffled_kv_cache,
     )
     ref_output = ref_paged_attn(
         query=query,
-        key_cache=key_cache,
-        value_cache=value_cache,
+        key_cache=key_cache_orig,
+        value_cache=value_cache_orig,
         query_lens=[q for q, _ in seq_lens],
         kv_lens=kv_lens,
         block_tables=block_tables,
@@ -3933,9 +3950,20 @@ def _run_hd512_short_query(seq_lens, block_size, seed, monkeypatch):
         sliding_window=None,
         soft_cap=None,
         sinks=None,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
     )
     assert not output.isnan().any()
-    torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
+    is_fp8 = q_dtype.itemsize == 1 or kv_dtype.itemsize == 1
+    atol, rtol = (1.5e-1, 1.5e-1) if is_fp8 else (1.5e-2, 1e-2)
+    output = output.to(torch.float32)
+    ref_output = ref_output.to(torch.float32)
+    torch.testing.assert_close(output, ref_output, atol=atol, rtol=rtol)
+    # Averages over many keys are far below atol. The relative error norm also
+    # catches a lost descale or a wrong cache layout (FP8 Q: about 2.6%).
+    rel_err = ((output - ref_output).norm() / ref_output.norm()).item()
+    assert rel_err < (6e-2 if is_fp8 else 1e-2), f"relative error {rel_err}"
     for kwargs in launches.launches:
         assert _SHORT_QUERY_KEY not in kwargs, "routing key passed to the kernel"
     return routed, launches.launches
@@ -4072,6 +4100,50 @@ def test_triton_unified_attn_hd512_short_query_routing_gfx942(
         assert ua_mod.use_2d_kernel(params, backend="triton") is expected_2d
     finally:
         uau._get_unified_attention_config_cached.cache_clear()
+
+
+@pytest.mark.skipif(
+    DEVICE_ARCH != "gfx942", reason="the short-query cutoff is in the gfx942 config"
+)
+@pytest.mark.parametrize("max_query_len", [2, 8])
+@pytest.mark.parametrize("block_size", [16, 64])
+@pytest.mark.parametrize(
+    "q_dtype, kv_dtype, shuffled_kv_cache",
+    [
+        (torch.bfloat16, e4m3_dtype, False),
+        (e4m3_dtype, e4m3_dtype, False),
+        (torch.bfloat16, torch.bfloat16, True),
+        (torch.bfloat16, e4m3_dtype, True),
+        (e4m3_dtype, e4m3_dtype, True),
+    ],
+)
+@torch.inference_mode()
+def test_triton_unified_attn_hd512_short_query_quant_shuffled(
+    q_dtype, kv_dtype, shuffled_kv_cache, block_size, max_query_len, monkeypatch
+) -> None:
+    """FP8 KV (with K/V descales), FP8 Q and KV (with Q/K/V descales) and
+    shuffled KV caches on the short-query route: 4 requests over 40k tokens take
+    the 3D split-KV launch with .cg KV loads and match the dequantized
+    reference."""
+    seq_lens = _spec_verify_seq_lens(4, max_query_len, 2)
+    seq_lens = [(q, 40000 + 97 * i) for i, (q, _) in enumerate(seq_lens)]
+    seq_lens[0] = (max_query_len, seq_lens[0][1])
+    routed, launches = _run_hd512_short_query(
+        seq_lens,
+        block_size,
+        2,
+        monkeypatch,
+        q_dtype=q_dtype,
+        kv_dtype=kv_dtype,
+        shuffled_kv_cache=shuffled_kv_cache,
+    )
+    params = routed[0][0]
+    cutoff = get_unified_attention_config("attn_3d", params, backend="triton")[
+        _SHORT_QUERY_KEY
+    ]
+    _assert_hd512_short_query_route(routed, launches, max_query_len, cutoff)
+    assert launches[0]["NUM_SEGMENTS_PER_SEQ"] > 1
+    assert launches[0]["SHUFFLED_KV_CACHE"] is shuffled_kv_cache
 
 
 class _ReduceSpy(_LaunchSpy):
