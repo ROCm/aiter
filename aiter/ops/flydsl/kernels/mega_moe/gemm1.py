@@ -40,11 +40,17 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
     # under: (thread 0's call before the last K-step barrier, ...), see FusedStage1Knobs.claim_under.
     # m_groups: only the tile's first m_groups 16-row groups hold real rows; the K-steps skip the others' A reads
     # and MFMAs (their outputs are those of zero accumulators).
-    assert not m_groups or (pipe_weights and mfma_amajor and not pair_k and 0 < m_groups < M_REPEAT)
+    assert not m_groups or (
+        pipe_weights and (mfma_amajor or khalf) and not pair_k and 0 < m_groups < M_REPEAT
+    )
     N_ACC = M_REPEAT * NUM_ACC_N
     NUM_B_SCALE = NUM_ACC_N // _PACK
     # A folded tile (M_REPEAT odd) stages a whole last scale group.
     NUM_A_SCALE = (M_REPEAT + 1) // _PACK
+    # For FP8 weights under khalf, keep A scales out of loop-carried state (read from LDS on demand)
+    # and drop 1-step A lookahead on folded tiles (M_REPEAT > 8) to stay inside the 256-VGPR budget.
+    km_lazy_sa = khalf and b_loader._w_fp8 and async_a_copy
+    km_a_look = not (b_loader._w_fp8 and M_REPEAT > 8)
     B_STATE_END = (
         N_ACC + NUM_ACC_N * _PACK
     )
@@ -121,10 +127,11 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
                 b_row,
                 fx.Int32(0),
             )
-            init += a_scale.load_step(
-                a_scale_lds,
-                fx.Int32(0),
-            )
+            if const_expr(not km_lazy_sa):
+                init += a_scale.load_step(
+                    a_scale_lds,
+                    fx.Int32(0),
+                )
         def _kstep(sp_i, state):
             sp = fx.Int32(sp_i)
             acc = [Vec(a) for a in state[:N_ACC]]
@@ -143,14 +150,17 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
                         NUM_B_SCALE
                     )
                 ]
-                sa = [
-                    fx.Int32(
-                        state[SB_STATE_END + group]
-                    )
-                    for group in range_constexpr(
-                        NUM_A_SCALE
-                    )
-                ]
+                if const_expr(km_lazy_sa):
+                    sa = lambda g, _sp=sp: a_scale.load_group(a_scale_lds, _sp, g)
+                else:
+                    sa = [
+                        fx.Int32(
+                            state[SB_STATE_END + group]
+                        )
+                        for group in range_constexpr(
+                            NUM_A_SCALE
+                        )
+                    ]
             else:
                 sb = b_scale.load_step(b_row, sp)
                 sa = a_scale.load_step(
@@ -173,10 +183,11 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
                     b_row,
                     spn,
                 )
-                sa_next = a_scale.load_step(
-                    a_scale_lds,
-                    spn,
-                )
+                if const_expr(not km_lazy_sa):
+                    sa_next = a_scale.load_step(
+                        a_scale_lds,
+                        spn,
+                    )
             else:
                 a_regs = a_gather.load_regs(
                     spn * fx.Int32(A_K_STEP_BYTES)
@@ -190,14 +201,23 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
                 if mfma_amajor
                 else mfma.call_pipe
             )
-            if const_expr(m_groups):
-                acc, b_next = mfma.call_pipe_am(a_load, b_prev, acc, sa, sb, load_next, groups=m_groups)
-            elif const_expr(khalf):
+            if const_expr(khalf):
 
                 def load_next_k(ni, ks, _kn=spn):
                     return b_tile_loader.load_pack(w_row, ni, _kn, ks)
 
-                acc, b_next = mfma.call_pipe_km(a_load, b_prev, acc, sa, sb, load_next_k)
+                acc, b_next = mfma.call_pipe_km(
+                    a_load,
+                    b_prev,
+                    acc,
+                    sa,
+                    sb,
+                    load_next_k,
+                    groups=m_groups if const_expr(m_groups) else None,
+                    a_look=km_a_look,
+                )
+            elif const_expr(m_groups):
+                acc, b_next = mfma.call_pipe_am(a_load, b_prev, acc, sa, sb, load_next, groups=m_groups)
             else:
                 acc, b_next = call_pipe(
                     a_load,
@@ -218,7 +238,8 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
             yv = list(acc) + [h for ni_list in b_next for h in ni_list]
             if const_expr(async_a_copy):
                 yv += sb_next
-                yv += sa_next
+                if const_expr(not km_lazy_sa):
+                    yv += sa_next
             return yv
 
         if const_expr(pair_k):
@@ -265,21 +286,35 @@ def do_tile(m_tile, n_tile_base, expert, sched, a_gather, a_s2r, b_loader, b_sca
                     NUM_B_SCALE
                 )
             ]
-            sa = [
-                fx.Int32(
-                    state[SB_STATE_END + group]
-                )
-                for group in range_constexpr(
-                    NUM_A_SCALE
-                )
-            ]
+            if const_expr(km_lazy_sa):
+                sa = lambda g, _sp=last: a_scale.load_group(a_scale_lds, _sp, g)
+            else:
+                sa = [
+                    fx.Int32(
+                        state[SB_STATE_END + group]
+                    )
+                    for group in range_constexpr(
+                        NUM_A_SCALE
+                    )
+                ]
         else:
             sb = b_scale.load_step(b_row, last)
             sa = a_scale.load_step(
                 a_scale_lds,
                 last,
             )
-        if const_expr(m_groups):
+        if const_expr(khalf):
+            acc, _ = mfma.call_pipe_km(
+                final_a_load,
+                b_prev,
+                acc,
+                sa,
+                sb,
+                None,
+                groups=m_groups if const_expr(m_groups) else None,
+                a_look=km_a_look,
+            )
+        elif const_expr(m_groups):
             acc = mfma.call_pipe_am_final(final_a_load, b_prev, acc, sa, sb, groups=m_groups)
         else:
             acc = mfma.call_pipe_am_final(

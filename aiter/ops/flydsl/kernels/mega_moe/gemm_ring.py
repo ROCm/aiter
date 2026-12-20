@@ -497,9 +497,9 @@ def make_ring_gemm1(
             for j in range(ni)
         ]
         sw_pairs = _w_scale_pairs(ring.kt)
-        # The FP8 unit of 8 row tiles has no register for an address a weight load: one lane offset for all of
-        # them, the block's (wave-uniform) offset in the load's scalar offset. (The A4W4 unit's too.)
-        w_soff = (not a_fp4 or q_fp4) and ring.mr > 4
+        # Keep wave-uniform weight block offsets in scalar soffset for FP8 weights (2x B VGPRs)
+        # and large FP8/A4W4 activation tiles so every B load shares one lane VGPR.
+        w_soff = w_fp8 or ((not a_fp4 or q_fp4) and ring.mr > 4)
         if w_soff:
             w_blk = [
                 [
@@ -865,7 +865,8 @@ def make_ring_gemm2(
     tile_rows = tile_rows or bm
     # The A4W4 unit of 128-row m-tiles (a narrow a_fp4 unit keeps the plain scale layout).
     wide = a_fp4 and tile_rows == 128
-    run_reads = {"a_ahead": False, "sa_halves": True} if lean2 else {}
+    w_soff = lean2 or w_fp8
+    run_reads = {"a_ahead": False, "sa_halves": True} if w_soff else {}
     if wide and lean2:
         run_reads = {"a_ahead": True, "sa_halves": True}
     ni = bn // 16 // nw
@@ -888,9 +889,7 @@ def make_ring_gemm2(
     w_type = fx.Float8E4M3FN if w_fp8 else fx.Float4E2M1FN
     atoms = [
         fx.make_mma_atom(
-            fx.rocdl.cdna4.MFMA_Scale(
-                16, 16, 128, w_type, a_type, opsel_a=o, opsel_b=0
-            )
+            fx.rocdl.cdna4.MFMA_Scale(16, 16, 128, w_type, a_type, opsel_a=o, opsel_b=0)
         )
         for o in range(4)
     ]
@@ -915,7 +914,7 @@ def make_ring_gemm2(
             for p in range(ni // 2)
         ]
         sw_pairs = _w_scale_pairs(ring.kt)
-        if lean2:
+        if w_soff:
             # The block's (wave-uniform) offset goes in the load's scalar offset and every load indexes by
             # the lane (= q16 * 16 + l16).
             w_blk = [
@@ -935,7 +934,7 @@ def make_ring_gemm2(
                 for s, ks in enumerate(steps):
 
                     def piece(j=j, s=s, ks=ks):
-                        if lean2:
+                        if w_soff:
                             box[j][s] = _load_w(
                                 wbuf, lane, w_blk[j] + fx.Int32(ks * 256), cm
                             )
@@ -946,7 +945,7 @@ def make_ring_gemm2(
             if k % 2 == 0:
 
                 def scales():
-                    if lean2:
+                    if w_soff:
                         pairs[k // 2] = [
                             _load_w(
                                 swbuf, lane, sw_blk[p] + fx.Int32((k // 2) * 64), 0, 1

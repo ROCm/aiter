@@ -965,6 +965,24 @@ def _u128_b_loaders(arg_bq, arg_bscale, e, n_block_idx, lane, wave, *, BN, NW, I
 
     def load_pack(ni, kt, half):
         half_dw = 512 if is_f8_w else 256
+        if const_expr(is_f8_w):
+            kt_u = fx.Int32(rocdl.readfirstlane(T.i32, kt))
+            soff_dw = (
+                fx.Int32(bq_base_dw[ni])
+                + kt_u * fx.Int32(2 * half_dw)
+                + fx.Int32(half * half_dw)
+            )
+            atom = fx.make_copy_atom(fx.rocdl.BufferCopy128b(cm), fx.Int32)
+            src = fx.slice(bq_buffer, (lane, None))
+            frag_lo = fx.make_rmem_tensor(4, fx.Int32)
+            frag_hi = fx.make_rmem_tensor(4, fx.Int32)
+            fx.copy(atom, src, frag_lo, soffset=soff_dw)
+            fx.copy(atom, src, frag_hi, soffset=soff_dw + fx.Int32(256))
+            lo = Vec(frag_lo.load())
+            hi = Vec(frag_hi.load())
+            return Vec.from_elements(
+                [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]], fx.Int32
+            )
         off_dw = (
             bq_base_dw[ni]
             + lane_div_16 * fx.Int32(64)
