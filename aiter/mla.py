@@ -17,6 +17,7 @@ from aiter import dtypes
 from aiter.jit.core import is_experimental_enabled
 from aiter.jit.utils.asm_guard import require_gfx1250_asm
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx, get_gfx_runtime
+from aiter.ops.asm import mla_decode_a16w16_qh16_gfx942 as _mla_a16w16_qh16_gfx942
 from aiter.ops.asm.asm_utils import get_gfx_from_device
 from aiter.ops.asm.mla_decode_v4 import (
     is_mla_v4_fused_eligible,
@@ -723,6 +724,58 @@ def _fold_seqlen_indptr(indptr, fold_factor, *, total_q=None):
     cumsum = torch.cumsum(folded_lens, dim=0).to(indptr.dtype)
     out = torch.nn.functional.pad(cumsum, (1, 0), value=0)
     return out
+
+
+def _use_mla_decode_a16w16_qh16_gfx942(
+    q,
+    kv_buffer,
+    o,
+    qo_indptr,
+    kv_indptr,
+    kv_indices,
+    nhead,
+    nhead_kv,
+    max_seqlen_q,
+    page_size,
+    logit_cap,
+    q_scale,
+    kv_scale,
+    cp_world_size,
+    kv_shuffled_flag,
+    return_lse,
+):
+    return (
+        os.environ.get("AITER_MLA_DECODE_GFX942_HIP", "1") != "0"
+        and get_gfx() == "gfx942"
+        and q.dtype == dtypes.bf16
+        and kv_buffer.dtype == dtypes.bf16
+        and nhead == 16
+        and nhead_kv == 1
+        and max_seqlen_q == 1
+        and page_size == 1
+        and logit_cap <= 0
+        and q_scale is None
+        and kv_scale is None
+        and cp_world_size <= 1
+        and not kv_shuffled_flag
+        and not return_lse
+        and q.dim() == 3
+        and q.shape[0] == qo_indptr.shape[0] - 1
+        and q.shape[-1] == 576
+        and kv_buffer.shape[-1] == 576
+        and o.shape[0] == q.shape[0]
+        and o.shape[-1] == 512
+        and q.is_contiguous()
+        and kv_buffer.is_contiguous()
+        and o.is_contiguous()
+        and qo_indptr.dtype == dtypes.i32
+        and kv_indptr.dtype == dtypes.i32
+        and kv_indices.dtype == dtypes.i32
+        and qo_indptr.is_contiguous()
+        and kv_indptr.is_contiguous()
+        and kv_indices.is_contiguous()
+        and _mla_a16w16_qh16_gfx942.supported(q.shape[0], kv_indices.shape[0])
+    )
 
 
 def _use_persistent_mla_decode(bs, nhead, max_seqlen_q, q_dtype, kv_dtype):
@@ -1495,6 +1548,58 @@ def _mla_decode_fwd_native(
                     torch.arange(bs + 1, dtype=torch.int32, device=device)
                     * num_kv_splits
                 )
+        elif (
+            num_kv_splits is None or num_kv_splits_indptr is None
+        ) and _use_mla_decode_a16w16_qh16_gfx942(
+            q,
+            kv_buffer,
+            o,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            nhead,
+            nhead_kv,
+            max_seqlen_q,
+            page_size,
+            logit_cap,
+            q_scale,
+            kv_scale,
+            cp_world_size,
+            kv_shuffled_flag,
+            return_lse,
+        ):
+            num_kv_splits = _get_num_kv_splits(
+                num_kv_splits, bs, total_kv, nhead, max_seqlen_q, q.dtype
+            )
+            if num_kv_splits <= _mla_a16w16_qh16_gfx942.MAX_SPLITS:
+                logits = torch.empty(
+                    (total_s, num_kv_splits, nhead, v_head_dim),
+                    dtype=dtypes.fp32,
+                    device=device,
+                )
+                attn_lse = torch.empty(
+                    (total_s, num_kv_splits, nhead, 1), dtype=dtypes.fp32, device=device
+                )
+                _mla_a16w16_qh16_gfx942.fwd(
+                    q,
+                    kv_buffer,
+                    qo_indptr,
+                    kv_indptr,
+                    kv_indices,
+                    sm_scale,
+                    num_kv_splits,
+                    logits,
+                    attn_lse,
+                    o,
+                )
+                return logits, None
+            num_kv_splits_indptr = torch.arange(
+                0,
+                (bs + 1) * num_kv_splits,
+                num_kv_splits,
+                dtype=torch.int,
+                device="cuda",
+            )
         elif num_kv_splits is None or num_kv_splits_indptr is None:
             num_kv_splits, num_kv_splits_indptr = get_meta_param(
                 num_kv_splits, bs, total_kv, nhead, max_seqlen_q, q.dtype
