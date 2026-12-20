@@ -2,6 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import torch
+from triton.language import TRITON_MAX_TENSOR_NUMEL
 
 from aiter.ops.triton._triton_kernels.common.splitk_reduce import (
     _gemm_splitk_reduce_kernel,
@@ -14,6 +15,22 @@ from aiter.ops.triton.utils.gemm_config_utils import (
     compute_splitk_params,
     get_gemm_config,
 )
+
+
+def _validate_config(config, n, k, width):
+    for key in ("BLOCK_SIZE_N", "NUM_KSPLIT", "num_warps", "reduce_num_warps"):
+        value = config.get(key)
+        if type(value) is not int or value <= 0 or value & (value - 1):
+            raise ValueError(f"{key} must be a positive power of two")
+    # gfx942 has 64 lanes per wave and at most 1024 threads per workgroup.
+    if max(config["num_warps"], config["reduce_num_warps"]) > 16:
+        raise ValueError("Expected at most 16 waves per workgroup")
+    block_n, splits = config["BLOCK_SIZE_N"], config["NUM_KSPLIT"]
+    if n % block_n or k % splits:
+        raise ValueError("BLOCK_SIZE_N and NUM_KSPLIT must divide N and K")
+    # Both kernels load their entire tile at once.
+    if max(block_n * (k // splits), splits * width) > TRITON_MAX_TENSOR_NUMEL:
+        raise ValueError("GEMV or reduction tile exceeds the Triton tensor limit")
 
 
 def fused_grouped_gemv_fp8(
@@ -38,14 +55,16 @@ def fused_grouped_gemv_fp8(
     n = weight.shape[1]
     width = groups * n
     with torch.cuda.device(x.device):
-        if get_arch() != "gfx942":
-            raise ValueError("Expected gfx942")
+        # get_arch() caches the target for the config loader across devices.
+        props = torch.cuda.get_device_properties(x.device)
+        arch = getattr(props, "gcnArchName", "").partition(":")[0]
+        if arch != "gfx942" or get_arch() != arch:
+            raise ValueError("Expected gfx942 for both the input GPU and Triton target")
         if config is None:
             config, _ = get_gemm_config("FUSED-GROUPED-GEMV-FP8", m, n, k, B=groups)
+        _validate_config(config, n, k, width)
         block_n = config["BLOCK_SIZE_N"]
         splits = config["NUM_KSPLIT"]
-        if block_n <= 0 or n % block_n or splits <= 0 or k % splits:
-            raise ValueError("BLOCK_SIZE_N and NUM_KSPLIT must divide N and K")
         split_k = compute_splitk_params({"NUM_KSPLIT": splits}, k)["SPLITK_BLOCK_SIZE"]
 
         partial = torch.empty((splits, m, width), dtype=torch.float32, device=x.device)
