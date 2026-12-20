@@ -546,43 +546,67 @@ def test_segmented_agrees_with_unsegmented():
         assert rel_err(ht_seg, ht_plain) < 5e-3, m
 
 
-def test_segmented_chunked_prefill_long_memory():
-    """A chunked prefill: one sequence in 8 calls threaded through
-    `initial_state`, every call segmented (one chunk a segment), with half the
-    gate channels barely decaying -- the long-memory channels a real model
-    carries across its whole context. Every segment boundary multiplies the
-    carried state by the scan's stored A, so its storage error compounds with
-    the boundaries a token's state crosses, and each call adds its own. With
-    fp8 A / bf16 b this was 3.9e-2 off the fp32 recurrence (Kimi-K3.1 at 4K
-    prefill chunks over 110K tokens: garbage); bf16 A / fp32 b is 5.5e-3, the
-    unsegmented walk 3.9e-3. Both kernels are pinned to Gluon, so the gfx950
-    pipeline is the one under test whatever AITER_FDA_USE_GLUON says."""
-    T, H, calls = 4096, 4, 8
-    q, k, v, g, beta, A_log, dt_bias, scale = make_inputs(1, T, H)
-    g = g.clone()
-    g[..., : K_DIM // 2] -= 8.0  # sigmoid(...) ~ 0: those channels keep their state
-    args = (q, k, v, g, beta, A_log, dt_bias, scale)
-    kw = {"output_final_state": True, "state_v_first": True}
-    gold, _ = fp32_gold(*args, **kw)
-    with _route(k1=True, k2=True):
-        o_plain, ht_plain = run_flash(*args, **kw, chunks_per_seg=0)
-        h = torch.zeros(1, H, K_DIM, K_DIM, device=device, dtype=torch.float32)
-        outs, step = [], T // calls
+def _slow_decay_inputs(T, H, seed=0, dev=device):
+    """Heads with half their channels decaying by 0.99999 to 0.999999 per token
+    and barely reached by the keys, and an initial state."""
+    torch.manual_seed(seed)
+    K = V = K_DIM
+    f32 = {"device": dev, "dtype": torch.float32}
+    slow = torch.rand(H, K, **f32) < 0.5
+    q = torch.randn(1, T, H, K, device=dev, dtype=dtype)
+    k = torch.randn(1, T, H, K, device=dev, dtype=dtype)
+    key_scale = torch.where(slow, torch.tensor(0.03, **f32), torch.tensor(1.0, **f32))
+    k = k * key_scale.to(dtype)
+    v = torch.randn(1, T, H, V, device=dev, dtype=dtype)
+    g = torch.randn(1, T, H, K, device=dev, dtype=dtype) * 0.3
+    beta = torch.randn(1, T, H, **f32)
+    A_log = torch.zeros(H, **f32)
+    # lower_bound * sigmoid(x) decays by 0.99999 per token at x = -13.1 and by
+    # 0.999999 at x = -15.4.
+    dt_bias = torch.where(
+        slow,
+        -13.1 - 2.3 * torch.rand(H, K, **f32),
+        -6.0 + 7.0 * torch.rand(H, K, **f32),
+    ).flatten()
+    h0 = torch.randn(1, H, K, V, **f32)
+    return (q, k, v, g, beta, A_log, dt_bias, K**-0.5), h0
+
+
+# Gaussian keys reach every channel, so the delta rule damps the whole state and
+# hides how the scan rounds A_seg. Here A_seg stays within 2^-9 of I on the slow
+# channels, where bf16 and fp8 both round it to I.
+@pytest.mark.parametrize(
+    "calls,chunks_per_seg", [(1, 12), (8, 2)], ids=["one_call", "chunked_prefill"]
+)
+def test_slow_decay_matches_fp32_recurrence(calls, chunks_per_seg):
+    """One sequence in ``calls`` calls threaded through ``initial_state``, as a
+    chunked prefill runs: segmenting them must not cost accuracy against the fp32
+    token recurrence."""
+    if _flash_kda.DEVICE_ARCH != "gfx950":
+        pytest.skip("only the gfx950 Gluon scan factors the identity out of A_seg")
+    T, H = 4096, 2
+    args, h0 = _slow_decay_inputs(T, H)
+    kw = {"output_final_state": True}
+    o_gold, ht_gold = fp32_gold(*args, **kw, initial_state=h0)
+
+    def walk(cps):
+        h, outs, step = h0, [], T // calls
         for lo in range(0, T, step):
-            part = [x[:, lo : lo + step] for x in (q, k, v, g, beta)]
+            part = [x[:, lo : lo + step] for x in args[:5]]
             o, h = run_flash(
-                *part, A_log, dt_bias, scale, **kw, initial_state=h, chunks_per_seg=1
+                *part, *args[5:], **kw, initial_state=h, chunks_per_seg=cps
             )
             outs.append(o)
-    o_split = torch.cat(outs, dim=1)
-    e_split, e_plain = rel_err(o_split, gold), rel_err(o_plain, gold)
-    assert (
-        e_split < 1e-2
-    ), f"chunked segmented {e_split:.2e} against the fp32 recurrence"
-    assert (
-        e_split < 1.5 * e_plain
-    ), f"chunked segmented {e_split:.2e} vs unsegmented {e_plain:.2e}"
-    assert rel_err(h, ht_plain) < 1e-2
+        return torch.cat(outs, dim=1), h
+
+    with _route(k1=True, k2=True):
+        _, ht_plain = walk(0)
+        with _count_launches(_gluon_k2_module(), ["k2_ab_fused_fast"]) as launches:
+            o, ht = walk(chunks_per_seg)
+    assert launches["k2_ab_fused_fast"] == calls
+    e_ht, e_plain = rel_err(ht, ht_gold), rel_err(ht_plain, ht_gold)
+    assert e_ht < 1.5 * e_plain, f"final state {e_ht:.2e}, unsegmented {e_plain:.2e}"
+    assert rel_err(o, o_gold) < 1e-2, f"output {rel_err(o, o_gold):.2e}"
 
 
 def _patch_gluon_schedule(monkeypatch, replace):
