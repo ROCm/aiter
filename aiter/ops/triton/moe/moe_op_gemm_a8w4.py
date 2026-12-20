@@ -446,6 +446,10 @@ def moe_gemm_a8w4(
     # StridedLayout callers keep their tuned BK<256.
     if swizzle_mx_scale == "CDNA4_SCALE" and config["block_k"] < 256:
         config["block_k"] = 256
+    # The gfx1250 prefill kernel cannot load an MX activation scale tile of
+    # less than 8 bytes, so a tuned BK<256 applies only to static-scale callers.
+    if use_gluon and x_has_mx and routing_data.block_m > 16:
+        config["block_k"] = max(config["block_k"], 256)
     # Fall back to TDM if the scale width is below the gfx1250 direct-to-LDS
     # floor (32 bits = 4 uint8 scales) or K is uneven
     X_SCALE_TDM = False
