@@ -734,6 +734,7 @@ def muse_case(
     layout="packed",
     dtype=dtypes.bf16,
     seed=3,
+    softmax_scale=MUSE_SCALE,
 ):
     """A Muse-shaped call (K|V-packed 16-token pages as vLLM builds them, or dense
     linear pages) and its reference output."""
@@ -748,7 +749,7 @@ def muse_case(
         hkv=hkv,
         seed=seed,
     )
-    case["softmax_scale"] = MUSE_SCALE
+    case["softmax_scale"] = softmax_scale
     case["window_size"] = window or (-1, -1)
     want = reference(case, query_lens, kv_lens)
     apply_layout(case, layout)
@@ -894,6 +895,33 @@ def check_fp8_extend_loose_k_bound():
             check_close(want, case["out"], f"loose-bound {label}")
         except AssertionError as error:
             failures.append(str(error))
+    assert not failures, "; ".join(failures)
+
+
+def check_fp8_extend_causal_split_keyless():
+    """Causal split-KV D128 at scale 128**-0.5: a short extend whose causal KV ends
+    one key past a 64-key boundary leaves its early rows with no key in the later
+    split. Such a partial must merge as an empty split, not as NaN. The Muse scale
+    (~0.68) hides the defect, so this case uses the plain head-size scale."""
+    query_lens = [16] * 8
+    failures = []
+    for kv_short in (65, 70):
+        kv_lens = [16447, 1000, 2000, 3000, kv_short, 513, 4000, 5000]
+        for page, layout in ((16, "packed"), (64, "linear")):
+            case, want = muse_case(
+                query_lens,
+                kv_lens,
+                page=page,
+                head_size=128,
+                layout=layout,
+                softmax_scale=128**-0.5,
+            )
+            case["out"].fill_(float("nan"))
+            ua.unified_attention(**case, backend="flydsl")
+            try:
+                check_close(want, case["out"], f"keyless split kv={kv_short} {layout}")
+            except AssertionError as error:
+                failures.append(str(error))
     assert not failures, "; ".join(failures)
 
 
@@ -1784,6 +1812,7 @@ def main():
         check_fp8_extend_declines,
         check_fp8_extend_loose_k_bound,
         check_fp8_extend_odd_subpages,
+        check_fp8_extend_causal_split_keyless,
         check_fp8_extend_auto_route,
         check_fp8_extend_graph_capture,
     ):

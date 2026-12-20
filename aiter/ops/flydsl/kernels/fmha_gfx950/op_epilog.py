@@ -272,6 +272,22 @@ class DualwaveFp8StoreHelper(DualwaveFp8KernelContext):
         mrow_base = z_total * rows_per_z * dv2
         lrow_base = mrow_base + z_total * rows_per_z
         m_ref = fx.Float32(0.0) - fx.Float32(nsm)
+        if const_expr(traits.CAUSAL):
+            # A causal row whose last key precedes this split's first tile sees only floor scores: its max stays
+            # -3e38, first_tile_offset makes nsm = bias + 3e38 * scale, and scale * s + nsm does not cancel in fp32,
+            # so l and O come out 0 or inf (NaN after scaling). Store it as an empty split (O = 0, l = 0).
+            seg_key0 = fx.Int32(fx.Index(self.split_t0) * traits.BLOCK_N)
+            has_keys = fx.Int32(q_row) + self.delta_i32 >= seg_key0
+            m_ref = has_keys.select(m_ref, fx.Float32(-1e30))
+            l_row = has_keys.select(fx.Float32(l_row), fx.Float32(0.0))
+
+        o_dwords = {}
+        for dc in range_constexpr(traits.D_CHUNKS):
+            for g in range_constexpr(2):
+                dws = self._packed_o_128_dwords(v_o, dc, g)
+                if const_expr(traits.CAUSAL):
+                    dws = [has_keys.select(dw, fx.Int32(0)) for dw in dws]
+                o_dwords[dc, g] = dws
 
         @flyc.jit
         def _store_if_row():
@@ -281,9 +297,7 @@ class DualwaveFp8StoreHelper(DualwaveFp8KernelContext):
                         dw_col = (
                             dc * (traits.D_CHUNK // 2) + (2 * g + self.lane_div_32) * 4
                         )
-                        self.ws_store_quad_i32(
-                            self._packed_o_128_dwords(v_o, dc, g), o_row_base + dw_col
-                        )
+                        self.ws_store_quad_i32(o_dwords[dc, g], o_row_base + dw_col)
                 if self.lane < 32:
                     self.ws_store_f32(m_ref, mrow_base + ml_row)
                     self.ws_store_f32(l_row, lrow_base + ml_row)
