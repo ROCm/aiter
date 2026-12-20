@@ -2456,3 +2456,39 @@ def test_unified_attention_base_jobs_launch_one_pass():
         if splits != 1:
             wrong.append((job["kernel_name"], splits))
     assert not wrong, f"{len(wrong)} of {len(jobs)} base jobs split: {wrong[:5]}"
+
+
+def test_unified_attention_split_workspace_is_capped_in_both_modes(monkeypatch):
+    """The split workspace is sized by num_seqs * max_seqlen_q, not the token count,
+    so a ragged non-causal batch (one long sequence among decode rows) can ask for
+    gigabytes. Past _FP8_AUTOSPLIT_MAX_WS_BYTES the call keeps the single-pass key
+    in JIT and run-only alike. Metadata only: the dry run allocates no workspace."""
+    from aiter.ops.flydsl import unified_attention_kernels as kernels
+    from aiter.ops.flydsl.kernels.flash_attn_func_fp8_gfx950 import (
+        _FP8_AUTOSPLIT_MAX_WS_BYTES,
+    )
+
+    # Reviewer's shape: 384 sequences of lengths [385] + [1] * 383, 32/4 heads, KV 8192.
+    huge = _under_filled(
+        causal=False,
+        uniform=False,
+        num_seqs=384,
+        total_q=768,
+        max_seqlen_q=385,
+        max_seqlen_k=8192,
+    )
+    wgs = kernels._packed_q_block_wgs(4, 8, huge["total_q"])
+    assert kernels._packed_kv_splits(wgs, 8192, 3 * 256) == 4
+    ws_bytes = 4 * kernels.dualwave_splitk_workspace_elems(384, 32, 385, 4)
+    assert ws_bytes > _FP8_AUTOSPLIT_MAX_WS_BYTES  # 4.65 GiB
+    for run_only in (False, True):
+        assert _launched_splits(monkeypatch, huge, run_only=run_only) == 1, run_only
+
+    # The same grid with short query rows is far under the cap and still splits.
+    small = {**huge, "total_q": 768, "max_seqlen_q": 2}
+    assert 4 * kernels.dualwave_splitk_workspace_elems(384, 32, 2, 4) < (
+        _FP8_AUTOSPLIT_MAX_WS_BYTES
+    )
+    jit = _launched_splits(monkeypatch, small, run_only=False)
+    assert jit > 1
+    assert _launched_splits(monkeypatch, small, run_only=True) == jit

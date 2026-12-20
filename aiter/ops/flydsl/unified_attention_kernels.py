@@ -24,6 +24,7 @@ from aiter import logger
 from aiter.ops.unified_attention import _device_of, _pa_decode_env
 
 from .kernels.flash_attn_func_fp8_gfx950 import (
+    _FP8_AUTOSPLIT_MAX_WS_BYTES,
     _FP8_LONG_SEQ,
     _FP8_MAX_FLAT_ELEMS,
     _fp8_auto_block_m,
@@ -1439,6 +1440,16 @@ def flydsl_unified_attention(
             # Resident WGs per CU: 3 (waves_per_eu in the builder).
             slots = 3 * target_num_prgms
             splits = _packed_kv_splits(num_wgs, int(max_seqlen_k), slots)
+            # The workspace is sized by num_seqs * max_seqlen_q, not the token count,
+            # so one long sequence among short ones can ask for gigabytes (and pass
+            # the 32-bit buffer offsets). Past the fp8 cap the call stays single-pass,
+            # decided before the run-only check so both modes pick the same key.
+            if splits > 1:
+                ws_elems = dualwave_splitk_workspace_elems(
+                    num_seqs, num_query_heads, int(max_seqlen_q), splits, _HEAD_DIM
+                )
+                if ws_elems * 4 > _FP8_AUTOSPLIT_MAX_WS_BYTES:
+                    splits = 1
             # Run-only serves AOT keys only: a split count without one falls back
             # to the single-pass key, which the gate above has already cleared.
             if (
@@ -1458,9 +1469,7 @@ def flydsl_unified_attention(
             if splits > 1:
                 bn64_key["num_kv_splits"] = splits
                 bn64_args["workspace"] = torch.empty(
-                    dualwave_splitk_workspace_elems(
-                        num_seqs, num_query_heads, int(max_seqlen_q), splits, _HEAD_DIM
-                    ),
+                    ws_elems,
                     dtype=torch.float32,
                     device=q.device,
                 )
