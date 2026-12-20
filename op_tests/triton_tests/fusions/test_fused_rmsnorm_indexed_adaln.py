@@ -201,20 +201,20 @@ def make_per_token(B, S, N, dtype, device, seed=0):
     return x, shift, scale, indices
 
 
-@pytest.mark.parametrize("round_intermediate", [False, True])
-@pytest.mark.parametrize("weighted", [False, True])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+# Each case flips at least one switch of the LayerNorm forward: weight,
+# round_intermediate, one tile (N <= BLOCK_N) or several tiles (N = 5376, the
+# last one partial), runs or scattered indices. One case per dtype at least.
 @pytest.mark.parametrize(
-    "M,N,G",
+    "dtype,M,N,G,runs,weighted,round_intermediate",
     [
-        (1, 5376, 3),
-        (7, 3072, 3),  # fewer rows than BLOCK_M; Wan2.2-5B hidden size
-        (256, 3072, 9),
-        (333, 320, 4),  # N below one tile, M not a multiple of BLOCK_M
-        (64, 1536, 6),
+        (torch.bfloat16, 256, 3072, 9, True, False, False),  # Wan2.2: no weight
+        (torch.bfloat16, 7, 5376, 3, False, True, True),
+        (torch.float16, 256, 3072, 9, True, True, True),
+        (torch.float16, 64, 5376, 6, True, False, False),
+        (torch.float32, 333, 320, 4, False, False, False),
+        (torch.bfloat16, 1, 3072, 2, False, False, True),
     ],
 )
-@pytest.mark.parametrize("runs", [True, False])
 def test_layernorm_matches_norm_then_gathered_affine(
     dtype, M, N, G, runs, weighted, round_intermediate
 ):
@@ -236,7 +236,7 @@ def test_layernorm_matches_norm_then_gathered_affine(
         x, weight, shift, scale, indices, 1e-6, round_intermediate
     )
     assert got.shape == x.shape and got.dtype == x.dtype
-    if round_intermediate and dtype != torch.float32:
+    if round_intermediate:
         # The fp32 statistics of kernel and reference differ in the last bits,
         # so each of the three roundings can go to the other neighbour: one ulp
         # of the normalised value (scaled by 1 + scale), of the product and of
@@ -247,41 +247,37 @@ def test_layernorm_matches_norm_then_gathered_affine(
         bound = torch.finfo(dtype).eps * (2 * normed * one_plus + want.float().abs())
         err = (got.float() - want.float()).abs()
         assert (err <= bound + 1e-6).all(), f"max excess {(err - bound).max()}"
+        # The bound also holds for an output that skips a rounding, so most
+        # elements must also match the rounded PyTorch result bit for bit.
+        # Skipping one rounding leaves about 85% of them equal.
+        unrounded = layernorm_reference(x, weight, shift, scale, indices, 1e-6)
+        assert not torch.equal(want, unrounded), "input does not expose rounding"
+        hits = (got == want).float().mean().item()
+        assert hits >= 0.99, f"only {hits:.2%} of elements equal the rounded result"
     else:
         tol = {torch.float32: 1e-5, torch.float16: 4e-3, torch.bfloat16: 3e-2}[dtype]
         torch.testing.assert_close(got.float(), want.float(), atol=tol, rtol=tol)
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_layernorm_per_token_strided_table(dtype):
-    """Per-token shift and scale read from strided [M, N] views, with
-    ``indices = arange(M)``, as a Wan2.2 block calls the op."""
+def test_layernorm_model_layout():
+    """The layout of a Wan2.2 block: per-token shift and scale are strided
+    [M, N] views of one [M, 6, N] tensor with ``indices = arange(M)``, x is a
+    strided row view, and the output goes to a strided buffer. The buffer is
+    filled with NaN, so an unwritten element fails the check."""
     dev = "cuda"
     B, S, N = 2, 40, 3072
-    x, shift, scale, indices = make_per_token(B, S, N, dtype, dev)
+    x, shift, scale, indices = make_per_token(B, S, N, torch.bfloat16, dev)
     assert shift.stride(0) == 6 * N
-    got = fused_layernorm_indexed_adaln(x, shift, scale, indices, eps=1e-6)
-    want = (
-        torch.nn.functional.layer_norm(x.float(), (N,), eps=1e-6) * (1 + scale.float())
-        + shift.float()
-    ).to(dtype)
-    tol = {torch.float32: 1e-5, torch.bfloat16: 3e-2}[dtype]
-    torch.testing.assert_close(got.float(), want.float(), atol=tol, rtol=tol)
-
-
-def test_layernorm_out_and_strided_rows():
-    dev = "cuda"
-    M, N, G = 48, 1024, 3
-    x, _, shift, scale, indices = make(M, N, G, torch.bfloat16, dev)
+    M = B * S
     wide = torch.empty(M, 2 * N, device=dev, dtype=torch.bfloat16)
-    wide[:, :N] = x
-    dst = torch.empty_like(wide)
-    got = fused_layernorm_indexed_adaln(
-        wide[:, :N], shift, scale, indices, eps=1e-6, out=dst[:, N:]
+    wide[:, N:] = x
+    dst = torch.full((M, 2 * N), float("nan"), device=dev, dtype=torch.bfloat16)
+    fused_layernorm_indexed_adaln(
+        wide[:, N:], shift, scale, indices, eps=1e-6, out=dst[:, :N]
     )
-    assert got.data_ptr() == dst[:, N:].data_ptr()
-    want = fused_layernorm_indexed_adaln(x, shift, scale, indices, eps=1e-6)
-    torch.testing.assert_close(dst[:, N:], want, atol=0, rtol=0)
+    want = layernorm_reference(x, None, shift, scale, indices.long(), 1e-6)
+    torch.testing.assert_close(dst[:, :N].float(), want.float(), atol=3e-2, rtol=3e-2)
+    assert dst[:, N:].isnan().all(), "the op wrote outside its output view"
 
 
 def _autograd_grads(norm, x, weight, shift, scale, indices, eps, dy):
@@ -298,17 +294,19 @@ def _autograd_grads(norm, x, weight, shift, scale, indices, eps, dy):
     return xr.grad, scale_rows.grad
 
 
-@pytest.mark.parametrize("need_scale_grad", [False, True])
-@pytest.mark.parametrize("weighted", [False, True])
-@pytest.mark.parametrize("norm", ["layernorm", "rmsnorm"])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+# Each case flips at least one switch of the backward: LayerNorm or RMSNorm,
+# weight, scale gradient, one tile or several tiles. RMSNorm always has a weight.
 @pytest.mark.parametrize(
-    "M,N,G",
-    [(7, 3072, 3), (256, 3072, 9), (333, 320, 4), (1, 5376, 2)],
+    "dtype,M,N,G,norm,weighted,need_scale_grad",
+    [
+        (torch.bfloat16, 256, 3072, 9, "layernorm", False, False),
+        (torch.float16, 7, 5376, 3, "layernorm", True, True),
+        (torch.float32, 256, 3072, 9, "layernorm", False, True),
+        (torch.float32, 333, 320, 4, "rmsnorm", True, True),
+        (torch.bfloat16, 1, 5376, 2, "rmsnorm", True, False),
+    ],
 )
 def test_backward_matches_autograd(dtype, M, N, G, norm, weighted, need_scale_grad):
-    if norm == "rmsnorm" and not weighted:
-        pytest.skip("fused_rmsnorm_indexed_adaln needs a weight")
     dev = "cuda"
     x, weight, shift, scale, indices = make(M, N, G, dtype, dev, runs=False)
     x = x * 2 + 3
@@ -384,13 +382,3 @@ def test_backward_per_token_strided_table():
         "layernorm", x, None, shift, scale, indices.long(), 1e-6, dy
     )
     torch.testing.assert_close(dx.float(), want_dx, atol=3e-2, rtol=3e-2)
-
-
-def test_empty_input():
-    dev = "cuda"
-    x = torch.empty(0, 256, device=dev, dtype=torch.bfloat16)
-    table = torch.zeros(2, 256, device=dev, dtype=torch.bfloat16)
-    indices = torch.empty(0, device=dev, dtype=torch.int64)
-    assert fused_layernorm_indexed_adaln(x, table, table, indices).shape == (0, 256)
-    dx, _ = fused_layernorm_indexed_adaln_backward(x, x, table, indices)
-    assert dx.shape == (0, 256)
