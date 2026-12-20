@@ -858,6 +858,14 @@ fi
 "$SKILLS_ROOT/review-pr/triage.py" citest "$WORK/pr.diff" "$PROJECT_ROOT" \
   | tee "$WORK/ci_coverage.txt"
 
+# M1 / M2: per changed multi-GPU test, the process groups its default run (what CI runs)
+# starts, and whether the description carries the --full result. CI runs those files one
+# after another in one 8-GPU job with a 120-minute timeout, and tests that start a group per
+# world size, dtype or scenario (#5799: 29, #5461: 27) took it past that on every run of
+# 2026-12-07/08. Read from the head images: the loop is in main, the Pool functions below.
+"$SKILLS_ROOT/review-pr/triage.py" mgputest "$WORK/pr.diff" "$WORK/head" "$WORK/pr_meta.json" \
+  | tee "$WORK/mgpu_tests.txt"
+
 # New files that are largely a copy of one already in the tree. Step 6 asks for the twin
 # and left finding it to the reader; 3% of open PRs add one at >=60% overlap. The pair is
 # evidence, not a finding -- an arch-specific variant is the normal shape, and the defect
@@ -976,51 +984,8 @@ PYEOF
   echo "# Candidate reviewers for the Human routing line (Step 7.8)."
   echo "# This PR's reviewers + authors of the changed paths at the merge target."
   echo "# One person per line; the design gate matches routed names against these lines."
-  python3 - "$WORK/pr_meta.json" "$TARGET_WT" <<'PYEOF' || echo "# (roster unavailable)"
-import json, os, re, subprocess, sys
-meta = json.load(open(sys.argv[1]))
-wt = sys.argv[2]
-a = meta.get("author")
-author = a.get("login", "") if isinstance(a, dict) else str(a or "")
-seen, out = set(), []
-def add(name):
-    name = (name or "").strip().lstrip("@")
-    # A routed design question lands in a bot's void: copilot-pull-request-reviewer
-    # "reviews" PRs on this repo, so it rides in through the reviews field and a roster
-    # that admits it green-lights routing the judgment to nobody. Same filter the
-    # inline-comment collector already uses.
-    if name and name.lower() not in ("ghost", "invalid-email-address", author.lower()) \
-       and "copilot" not in name.lower() and "bot" not in name.lower() \
-       and "[bot]" not in name.lower() and name.lower() not in seen and len(out) < 30:
-        seen.add(name.lower())
-        out.append(name)
-for r in meta.get("reviews") or []:
-    ra = r.get("author")
-    add(ra.get("login") if isinstance(ra, dict) else str(ra or ""))
-paths = [f.get("path") for f in (meta.get("files") or []) if f.get("path")]
-
-def log_authors(path_args):
-    p = subprocess.run(
-        ["git", "-C", wt, "log", "--format=%an|%ae", "-n", "200", "--"] + path_args,
-        capture_output=True, text=True, check=False)
-    for line in (p.stdout or "").splitlines():
-        name, _, email = line.partition("|")
-        m = re.match(r"(\d+\+)?([A-Za-z0-9-]+)@users\.noreply\.github\.com$", email.strip())
-        add(m.group(2) if m else name.strip())
-
-if wt and os.path.isdir(wt) and paths:
-    log_authors(paths)
-    if not out:
-        # A brand-new file has no git-log authors, so a PR that is all new files routes
-        # nowhere exactly when it is newest (found on a 10-PR dry-run: two new kernel
-        # files, no reviews, empty roster). Widen to the parents -- the authors of the
-        # code this PR sits among are the next-best judges of its design.
-        parents = sorted({os.path.dirname(p) for p in paths if os.path.dirname(p)})
-        if parents:
-            log_authors(parents)
-for name in out:
-    print(name)
-PYEOF
+  python3 "$SKILLS_ROOT/review-pr/triage.py" reviewers "$WORK/pr_meta.json" "$TARGET_WT" \
+    || echo "# (roster unavailable)"
 } > "$WORK/reviewers.txt"
 
 echo
