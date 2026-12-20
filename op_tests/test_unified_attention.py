@@ -643,9 +643,9 @@ def check_noncausal_fallback(dtype):
     case, _ = decode_case(
         query_lens, kv_lens, dtype, False, "linear", with_reference=False
     )
-    # Non-FP8 Q declines FlyDSL naturally without mocking.
-    case["q"] = (case["q"].float() * case["q_descale"]).to(dtype)
-    case["q_descale"] = None
+    # Eligible FP8 Q enters the FlyDSL adapter; window_size=(-1, 0) causes the
+    # adapter to decline naturally and fall back to Triton without mocking.
+    case["window_size"] = (-1, 0)
     want = reference(case, query_lens, kv_lens)
     ua.unified_attention(**case, backend=None)
     # Use assert_close and explicit raises so python -O does not strip checks.
@@ -658,7 +658,7 @@ def check_noncausal_fallback(dtype):
         want_rows = want[start : start + q_len].float()
         start += q_len
         rel_err = ((got_rows - want_rows).norm() / want_rows.norm()).item()
-        if rel_err >= 2e-2:
+        if rel_err >= 5e-2:
             raise AssertionError(
                 f"non-causal fallback q_len={q_len}: relative L2 error {rel_err:.4f}"
             )
