@@ -1,14 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Benchmark the fused DSA indexer prepare op against the unfused aiter chain.
+"""Benchmark the fused DSA indexer prepare op (two Gluon launches).
 
-The fused op is two launches. The baseline is what SGLang runs on gfx950 with
-block-FP8 indexer weights: two ``per_1x128`` activation quants, two
-``gemm_a8w8_blockscale_bpreshuffle`` GEMMs, one bf16 ``tgemm`` and
-``indexer_qk_rope_quant_and_cache`` (six launches; the writer omits the
-Hadamard). Both are timed under CUDA graph replay over a rotating input pool,
-so weights and activations are not cache resident between calls.
+Timed under CUDA graph replay over a rotating input pool, so weights and
+activations are not cache resident between calls.
 
 Usage:
     python3 bench_dsa_indexer_prepare.py
@@ -20,17 +16,12 @@ import sys
 
 import torch
 
-import aiter
-from aiter import dtypes, get_hip_quant
-from aiter.ops.cache import indexer_k_quant_and_cache, indexer_qk_rope_quant_and_cache
-from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle
 from aiter.ops.shuffle import shuffle_weight
 from aiter.ops.triton.attention.dsa_indexer_prepare import (
     dsa_indexer_prepare,
     dsa_indexer_prepare_supported,
 )
 from aiter.ops.triton.utils._triton.arch_info import get_arch
-from aiter.tuned_gemm import tgemm
 from op_tests.op_benchmarks.triton.utils.argparse import (
     get_do_bench_graph_kwargs,
     get_parser,
@@ -114,63 +105,12 @@ def fused(key_only, **kw):
     )
 
 
-_quant = get_hip_quant(aiter.QuantType.per_1x128)
-
-
-def _fp8_linear(x, w, w_scale):
-    q, s = _quant(x, quant_dtype=dtypes.fp8)
-    return gemm_a8w8_blockscale_bpreshuffle(q, w, s, w_scale, dtype=torch.bfloat16)
-
-
-def unfused(key_only, **kw):
-    """SGLang's aiter chain: Indexer._aiter_fused_fp8_prepare_and_store / _forward_cuda_k_only."""
-    key = _fp8_linear(kw["x"], kw["wk"], kw["wk_scale"])
-    kv_cache = kw["kv_cache"].view(torch.float8_e4m3fn)
-    gamma, beta = kw["norm_weight"].float(), kw["norm_bias"].float()
-    if key_only:
-        # SGLang also runs the aiter RoPE and a Hadamard here; both are left out,
-        # so this baseline is conservative.
-        key = torch.nn.functional.layer_norm(key.float(), (D,), gamma, beta, EPS).to(
-            torch.bfloat16
-        )
-        indexer_k_quant_and_cache(
-            key, kv_cache, kw["slot_mapping"], 128, "ue8m0", preshuffle=True
-        )
-        return None, None
-    query = _fp8_linear(kw["q_lora"], kw["wq_b"], kw["wq_b_scale"]).view(-1, H, D)
-    gate = tgemm.mm(kw["x"], kw["weights_proj"], None, None, None)
-    q_out = torch.empty_like(query, dtype=torch.float8_e4m3fn)
-    weights = torch.empty_like(gate, dtype=torch.float32)
-    indexer_qk_rope_quant_and_cache(
-        query,
-        q_out,
-        gate,
-        weights,
-        key,
-        kv_cache,
-        kw["slot_mapping"],
-        gamma,
-        beta,
-        kw["positions"],
-        kw["cos_cache"],
-        kw["sin_cache"],
-        EPS,
-        128,
-        "ue8m0",
-        WEIGHTS_SCALE,
-        preshuffle=True,
-        is_neox=False,
-        compute_all_q_rope=True,
-    )
-    return q_out, weights
-
-
-def bench_one(bencher, tokens, pages, max_pos, key_only, fn):
+def bench_one(bencher, tokens, pages, max_pos, key_only):
     gen = functools.partial(make_inputs, tokens, HID, QK, H, max_pos, pages)
     bencher.build_pool(
         [gen], [_ROT_KEYS], [functools.partial(make_cache, pages)], [_FIXED_KEYS]
     )
-    return bencher.bench(functools.partial(fn, key_only)) * 1000.0  # ms -> us
+    return bencher.bench(functools.partial(fused, key_only)) * 1000.0  # ms -> us
 
 
 def main():
@@ -183,7 +123,6 @@ def main():
     ap.add_argument(
         "--key-only", action="store_true", help="time the key-only (skip-logits) path"
     )
-    ap.add_argument("--no-baseline", action="store_true")
     args = ap.parse_args()
 
     arch = get_arch()
@@ -197,7 +136,7 @@ def main():
         f"dsa_indexer_prepare on {torch.cuda.get_device_name(0)} ({arch}), hidden={HID} q_rank={QK} "
         f"heads={H} pages={args.pages} key_only={args.key_only}"
     )
-    print(f"{'tokens':>7}{'fused us':>11}{'unfused us':>12}{'speedup':>9}")
+    print(f"{'tokens':>7}{'us':>9}")
     for t in [int(v) for v in args.tokens.split(",")]:
         probe = make_inputs(t, HID, QK, H, args.max_pos, args.pages)
         ok, reason = dsa_indexer_prepare_supported(
@@ -206,12 +145,8 @@ def main():
         if not ok:
             print(f"{t:>7}  unsupported: {reason}")
             continue
-        us = bench_one(bencher, t, args.pages, args.max_pos, args.key_only, fused)
-        if args.no_baseline:
-            print(f"{t:>7}{us:>11.2f}")
-            continue
-        base = bench_one(bencher, t, args.pages, args.max_pos, args.key_only, unfused)
-        print(f"{t:>7}{us:>11.2f}{base:>12.2f}{base / us:>9.2f}")
+        us = bench_one(bencher, t, args.pages, args.max_pos, args.key_only)
+        print(f"{t:>7}{us:>9.2f}")
     return 0
 
 
