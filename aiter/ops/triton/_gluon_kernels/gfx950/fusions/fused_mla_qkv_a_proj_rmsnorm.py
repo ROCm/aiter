@@ -8,6 +8,7 @@ The split-K partials are FP32, because BF16 or FP16 partials lose accuracy when 
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
+from aiter.ops.triton._triton_kernels.common.rmsnorm import _inverse_rms
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 ##############################################################################
@@ -381,8 +382,7 @@ def _finish_row(
             gamma = gl.amd.cdna4.buffer_load(G, d, d < WIDTH, 0).to(gl.float32)
         else:
             gamma = gl.load(G + d, d < WIDTH, 0).to(gl.float32)
-    norm_x = gl.where(d < WIDTH, x, 0.0)
-    inv = gl.rsqrt(gl.sum(norm_x * norm_x, 0) / WIDTH + EPS)
+    inv = _inverse_rms(gl.where(d < WIDTH, x, 0.0), WIDTH, EPS, False)
     owned = d < WIDTH
     if SHARDS > 1:
         owned = owned & (d // gl.cdiv(WIDTH, SHARDS) == shard)
@@ -649,9 +649,7 @@ def _m32_finish_role(
         )
     x = x.to(gl.bfloat16).to(gl.float32)
     gamma = gl.load(Gamma + d, d < WIDTH, 0).to(gl.float32)
-    xn = gl.where(d < WIDTH, x, 0.0)
-    variance = gl.sum(xn * xn, 0) / WIDTH
-    y = x * gl.rsqrt(variance + EPS) * gamma
+    y = x * _inverse_rms(gl.where(d < WIDTH, x, 0.0), WIDTH, EPS, False) * gamma
     gl.store(Out + row * WIDTH + d, y.to(gl.bfloat16), d < WIDTH, cache_modifier=".wt")
     if R:
         gl.store(
