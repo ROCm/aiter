@@ -11,27 +11,27 @@ from aiter import QuantType, dtypes, get_hip_quant
 from aiter.moev2.segments import sort as moev2_sort
 from aiter.ops.asm import moe_sort_quant
 
-E, TOPK, HIDDEN = 513, 11, 4096
+SHAPES = (((513, 11, 4096, 1), (1, 2, 4, 8)), ((384, 8, 7168, 0), (1, 2)))
 
 
-def make_inputs(M, seed):
+def make_inputs(E, TOPK, HIDDEN, NSH, M, seed):
     g = torch.Generator(device="cuda").manual_seed(seed)
     routed = torch.stack(
         [
-            torch.randperm(E - 1, device="cuda", generator=g)[: TOPK - 1]
+            torch.randperm(E - NSH, device="cuda", generator=g)[: TOPK - NSH]
             for _ in range(M)
         ]
     )
-    shared = torch.full((M, 1), E - 1, device="cuda")
+    shared = torch.full((M, NSH), E - 1, device="cuda")
     topk_ids = torch.cat([routed, shared], dim=1).to(dtypes.i32).contiguous()
     topk_weights = torch.rand(M, TOPK, device="cuda", generator=g)
     hidden = torch.randn(M, HIDDEN, device="cuda", generator=g).to(dtypes.bf16)
     return topk_ids, topk_weights, hidden
 
 
-def reference(topk_ids, topk_weights, hidden, block_m, transpose_scale):
+def reference(E, topk_ids, topk_weights, hidden, block_m, transpose_scale):
     sids, sw, seids, nv, moe_buf = moev2_sort.moe_sorting(
-        topk_ids, topk_weights, E, HIDDEN, dtypes.bf16, block_m
+        topk_ids, topk_weights, E, hidden.shape[1], dtypes.bf16, block_m
     )
     a1, a1_scale = get_hip_quant(QuantType.per_1x128)(
         hidden, quant_dtype=dtypes.fp8, transpose_scale=transpose_scale
@@ -56,11 +56,12 @@ def mismatches(ref, out, block_m):
     }
 
 
-def run_case(M, block_m, transpose_scale, bad=0):
-    topk_ids, topk_weights, hidden = make_inputs(M, seed=M * 131 + block_m)
+def run_case(shape, M, block_m, transpose_scale, bad=0):
+    E = shape[0]
+    topk_ids, topk_weights, hidden = make_inputs(*shape, M, seed=M * 131 + block_m)
     cfg = moe_sort_quant.find_cfg(E, topk_ids, topk_weights, hidden, block_m)
-    assert cfg is not None, f"no shipped row for M={M}"
-    ref = reference(topk_ids, topk_weights, hidden, block_m, transpose_scale)
+    assert cfg is not None, f"no shipped row for E={E} M={M}"
+    ref = reference(E, topk_ids, topk_weights, hidden, block_m, transpose_scale)
     moe_sort_quant._bad = bad
     try:
         out = moe_sort_quant.moe_sort_quant_fp8(
@@ -74,23 +75,24 @@ def run_case(M, block_m, transpose_scale, bad=0):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("-m", type=int, nargs="*", default=[1, 2, 4, 8])
+    parser.add_argument("-m", type=int, nargs="*")
     args = parser.parse_args()
     if get_gfx() != "gfx942":
         print(f"skip: moe_sort_quant ships gfx942 only, got {get_gfx()}")
         return 0
     failed = 0
-    for M in args.m:
-        for block_m in (16, 32):
-            for ts in (False, True):
-                diff = run_case(M, block_m, ts)
-                ok = not any(diff.values())
-                failed += not ok
-                print(
-                    f"M={M} block_m={block_m} transpose_scale={ts} {'pass' if ok else 'FAIL'} {diff}"
-                )
-    topk_ids, topk_weights, hidden = make_inputs(4, seed=7)
-    cfg = moe_sort_quant.find_cfg(E, topk_ids, topk_weights, hidden, 16)
+    for shape, ms in SHAPES:
+        for M in args.m or ms:
+            for block_m in (16, 32):
+                for ts in (False, True):
+                    diff = run_case(shape, M, block_m, ts)
+                    ok = not any(diff.values())
+                    failed += not ok
+                    print(
+                        f"E={shape[0]} M={M} block_m={block_m} transpose_scale={ts} {'pass' if ok else 'FAIL'} {diff}"
+                    )
+    topk_ids, topk_weights, hidden = make_inputs(*SHAPES[0][0], 4, seed=7)
+    cfg = moe_sort_quant.find_cfg(SHAPES[0][0][0], topk_ids, topk_weights, hidden, 16)
     try:
         moe_sort_quant.moe_sort_quant_fp8(
             cfg, topk_ids.long(), topk_weights, hidden, 16, False
@@ -100,12 +102,13 @@ def main():
         raised = True
     failed += not raised
     print(f"int64 topk_ids {'rejected' if raised else 'NOT rejected'}")
-    bad = run_case(4, 16, False, bad=1)
-    bad_red = bad["a1_scale"] > 0
-    failed += not bad_red
-    print(
-        f"bad sample (a1_scale +1 ulp) {'red as expected' if bad_red else 'NOT caught'} {bad}"
-    )
+    for shape, ms in SHAPES:
+        bad = run_case(shape, ms[-1], 16, False, bad=1)
+        bad_red = bad["a1_scale"] > 0
+        failed += not bad_red
+        print(
+            f"E={shape[0]} bad sample (a1_scale +1 ulp) {'red as expected' if bad_red else 'NOT caught'} {bad}"
+        )
     return 1 if failed else 0
 
 

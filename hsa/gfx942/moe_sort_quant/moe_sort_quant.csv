@@ -1,2 +1,3 @@
 knl_name,co_name,E,topk,hidden,m_lo,m_hi,S
 q35_msq5,msq.co,513,11,4096,1,8,16
+kimi_msq5,msq_kimi.co,384,8,7168,1,2,16
