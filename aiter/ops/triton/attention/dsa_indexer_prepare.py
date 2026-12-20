@@ -41,12 +41,9 @@ def _configs() -> dict:
     return load_config_json(f"{cfg_dir}/DEFAULT.json")
 
 
-def _full_config(tokens: int) -> dict:
-    return select_leq_config(_configs()["full"], tokens, prefix="M_LEQ_")
-
-
-def _key_only_config(tokens: int) -> dict:
-    return select_leq_config(_configs()["key_only"], tokens, prefix="M_LEQ_")
+def _config(table: str, tokens: int) -> dict:
+    """The row bucket of ``table`` ("full" or "key_only") for ``tokens`` rows."""
+    return select_leq_config(_configs()[table], tokens, prefix="M_LEQ_")
 
 
 def _is_shuffled_fp8(w: torch.Tensor, n: int, k: int) -> bool:
@@ -292,7 +289,7 @@ def dsa_indexer_prepare(
     buffer = not needs_int64_offsets(x, wk, cos_cache, sin_cache, cache)
 
     if key_only:
-        cfg = _key_only_config(tokens)
+        cfg = _config("key_only", tokens)
         kpg, bn = cfg["KPG"], cfg["BN"]
         key_parts = triton.cdiv(k, 128 * kpg)
         key_partials = torch.empty(
@@ -357,7 +354,7 @@ def dsa_indexer_prepare(
 
     qk = q_lora.shape[1]
     heads = weights_proj.shape[0]
-    cfg = _full_config(tokens)
+    cfg = _config("full", tokens)
     kpg, qpg, qn, gpg, kn = cfg["KPG"], cfg["QPG"], cfg["QN"], cfg["GPG"], cfg["KN"]
     kg, qg, gg = (
         triton.cdiv(k, 128 * kpg),
