@@ -252,18 +252,16 @@ def test_fhmoe_support_check_follows_the_current_device(monkeypatch, check, kwar
 
 
 @pytest.mark.parametrize("module", ["fused_moe", "fused_moe_dp_shared_expert"])
-def test_default_block_m_follows_the_current_device(monkeypatch, module):
-    """Without a tuned row, block_m comes from the CU count of the current device."""
+def test_default_block_m_follows_the_cu_count(monkeypatch, module):
+    """Without a tuned row, block_m comes from get_cu_num(). A config cached at
+    one CU count does not answer a call at another."""
     from aiter.moev2.segments import defaults
 
     moe = importlib.import_module(f"aiter.{module}")
-    devices = {0: (304,), 1: MI300X_DPX}
-    current = [0]
-    monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
-    monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
-    monkeypatch.setattr(chip_info, "_current_device", lambda: current[0])
+    cu_num = [304]
+    monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: (304,))
     for mod in (moe, defaults):
-        monkeypatch.setattr(mod, "get_cu_num", lambda: devices[current[0]][0])
+        monkeypatch.setattr(mod, "get_cu_num", lambda: cu_num[0])
     monkeypatch.setattr(moe, "get_gfx_runtime", lambda: "gfx942")
     monkeypatch.setattr(moe, "cfg_2stages", ({}, {}) if module == "fused_moe" else {})
     args = (256, 4096, 384, 128, 8, torch.bfloat16, torch.bfloat16, torch.bfloat16)
@@ -274,7 +272,7 @@ def test_default_block_m_follows_the_current_device(monkeypatch, module):
         f.cache_clear()
     try:
         assert moe.get_2stage_cfgs(*args).block_m == 32
-        current[0] = 1
+        cu_num[0] = 152
         assert moe.get_2stage_cfgs(*args).block_m == 128
     finally:
         for f in (moe.get_2stage_cfgs, moe.get_block_size_M, defaults.get_ksplit):
