@@ -27,7 +27,7 @@ so they match to --rtol (0.25), not bit for bit. The M3.1 EP8 A4W4 --shared-in-o
 packed FP4 at both routed GEMMs and a fused MXFP8 shared expert.
 
 --suite ci (the CI run, 8 ranks): one production instance at a time, in one process, each call against the fp32
-reference (0.08 relL2, 0.25 for A4W4) on uneven ranks with an idle one. DeepSeek-V4-Pro A8W4: the small-input
+reference (0.08 relL2, 0.25 for A4W4) on uneven ranks with an idle one. DeepSeek-V4-Pro A8W8: the small-input
 route with -1 slots on both bound layers, a hot-expert small-input call whose combine reads FP8 and BF16 rows,
 the large-input route, and a CUDA graph over both layers replayed against eager. DeepSeek-V4.1-Flash A8W4 and
 A4W4: the small-input route (uniform and hot-expert) and the large-input route; on A8W4 also, on the small-input
@@ -128,8 +128,11 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     FusedStage2Knobs,
     default_small_m_mtprs,
     fused_layout_supported,
+    large_m_layout_mtpr,
     nearest_token_bucket,
     small_m_cu_supported,
+    small_m_max_mtpr,
+    small_m_mtprs_for,
 )
 from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
     _CACHED_W_MIN_ROWS,
@@ -810,14 +813,32 @@ def _time_graph(fn, device, iters):
     return mean_ms, max_ms
 
 
+def _check_a8w8_size_flags(args):
+    """Reject --suite size flags that rely on the staged route (absent on fused-only a8w8)."""
+    bad = [
+        flag
+        for flag, enabled in (
+            ("--compare-main", args.compare_main),
+            ("--layer-stress-cycles", bool(args.layer_stress_cycles)),
+            ("--route-switch-rounds", bool(args.route_switch_rounds)),
+            ("--config-tokens", bool(args.config_tokens)),
+            ("--unify-fields", bool(args.unify_fields)),
+        )
+        if enabled
+    ]
+    if bad:
+        raise ValueError(
+            f"{', '.join(bad)} require the staged route and are not supported "
+            "for fused-only quant='a8w8'"
+        )
+
+
 def _run_size(moe, x, weights, ids, ref_weights, args, rank, world, device):
     tokens = x.shape[0]
+    if moe._w_dtype == "fp8":
+        _check_a8w8_size_flags(args)
     main_output = None
     if args.compare_main:
-        if moe._w_dtype == "fp8":
-            raise ValueError(
-                "--compare-main is not supported for quant='a8w8' (fused-only)"
-            )
         if not args.expect_large_m:
             raise ValueError("--compare-main requires --expect-large-m")
         # Without max_tokens the call takes main's staged route.
@@ -1613,10 +1634,69 @@ def _check_epoch_wrap_and_zero_rows(moe, bind, case, large_case, device):
     return int(total.item())
 
 
+def _resolve_routes_mtpr(
+    net, *, network, world, quant, mtpr, small_m_mtprs, combine_wire
+):
+    """Resolve the --suite routes capacity and check fused-only a8w8 coverage before allocating weights."""
+    epr = net["experts"] // world
+    layout = (world, epr, net["model_dim"], net["inter_dim"])
+    max_small = small_m_max_mtpr(*layout)
+
+    def _has_large(cap):
+        return combine_wire != "bf16" and large_m_layout_mtpr(
+            cap,
+            world_size=world,
+            experts_per_rank=epr,
+            model_dim=net["model_dim"],
+            inter_dim=net["inter_dim"],
+            quant=quant,
+            combine_wire=combine_wire,
+        )
+
+    if mtpr is None:
+        if quant == "a8w8" and not _has_large(8192):
+            mtpr = min(max_small, max(small_m_mtprs)) if small_m_mtprs else max_small
+        else:
+            mtpr = 8192
+    if quant == "a8w8":
+        if not fused_layout_supported(
+            arch=get_gfx_runtime(),
+            world_size=world,
+            model_dim=net["model_dim"],
+            inter_dim=net["inter_dim"],
+            experts=net["experts"],
+            topk=net["topk"],
+            quant="a8w8",
+            swiglu_limit=float(net["swiglu_limit"]),
+            act=net.get("act", "silu"),
+        ):
+            raise ValueError(
+                f"--suite routes --network {network} (world={world}) is not supported for "
+                "fused-only quant='a8w8'"
+            )
+        small_caps = small_m_mtprs_for(mtpr, tuple(small_m_mtprs), max_mtpr=max_small)
+        if not _has_large(mtpr) and (not small_caps or small_caps[-1] < mtpr):
+            raise ValueError(
+                f"--suite routes --network {network} --quant a8w8 has no large-input route at "
+                f"max_tok_per_rank={mtpr} (combine_wire={combine_wire!r}); pass "
+                f"--max-tok-per-rank <= {max_small} with --small-m-mtprs covering it"
+            )
+    return mtpr
+
+
 def _routes_instance(args, rank, world, device):
     """The instance with every route its layout supports, and two layers of weights."""
     net = _network(args, world)
     epr = net["experts"] // world
+    mtpr = _resolve_routes_mtpr(
+        net,
+        network=args.network,
+        world=world,
+        quant=args.quant,
+        mtpr=args.max_tok_per_rank,
+        small_m_mtprs=args.small_m_mtprs,
+        combine_wire=args.combine_wire,
+    )
     w_dtype = "fp8" if args.quant == "a8w8" else "fp4"
     packs = [
         _quantize_weights(
@@ -1639,7 +1719,7 @@ def _routes_instance(args, rank, world, device):
         w1_scale=packs[0][1],
         w2=packs[0][2],
         w2_scale=packs[0][3],
-        max_tok_per_rank=args.max_tok_per_rank,
+        max_tok_per_rank=mtpr,
         large_m_state_slots=args.large_m_state_slots,
         small_m_mtprs=tuple(args.small_m_mtprs),
         routed=True,
@@ -3115,11 +3195,7 @@ def _run_sizes(args, rank, world, device):
             )
         moe = shared_moe
         if moe._w_dtype == "fp8":
-            if args.config_tokens or args.unify_fields:
-                raise ValueError(
-                    "--config-tokens/--unify-fields apply to the staged route only "
-                    "(not supported for fused-only quant='a8w8')"
-                )
+            _check_a8w8_size_flags(args)
         else:
             _install_config_policy(moe, config_tokens, args.unify_fields)
         if rank_tokens:
@@ -3212,7 +3288,7 @@ def main():
         "--mtpr",
         type=int,
         help="instance capacity; size suite default: one instance per batch size, "
-        "routes suite default: 8192",
+        "routes suite default: 8192 (or small_m_max_mtpr for fused-only a8w8 without a large-input route)",
     )
     parser.add_argument(
         "--large-m-state-slots",
@@ -3338,8 +3414,6 @@ def main():
         args.seed = 7 if args.seed is None else args.seed
         if args.rtol is None:
             args.rtol = 0.25 if args.quant == "a4w4" else 0.08
-        if args.max_tok_per_rank is None:
-            args.max_tok_per_rank = 8192
         if args.large_m_state_slots is None:
             args.large_m_state_slots = 61
         run = _run_routes
@@ -3356,6 +3430,8 @@ def main():
             args.large_m_state_slots = 2
         run = _run_norm
     else:
+        if args.quant == "a8w8":
+            _check_a8w8_size_flags(args)
         if args.route_switch_rounds and not (args.expect_large_m and args.smoke_only):
             raise ValueError(
                 "--route-switch-rounds requires --expect-large-m --smoke-only"
