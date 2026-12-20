@@ -2352,3 +2352,83 @@ def test_processes_that_start_together_run_one_warm_up(tmp_path):
     assert [rank.wait(timeout=300) for rank in ranks] == [0] * 4
     assert (tmp_path / "runs").read_text() == "run\n"
     assert len(list((tmp_path / "aot").rglob("*.done"))) == 1
+
+
+def test_unified_attention_split_jobs_cover_every_key_the_router_reaches():
+    """Walk each batch_chunks bucket's full num_seqs range through the router's own
+    split decision: every split key ``_split_aot_built`` approves must be built by a
+    job (a run-only miss raises instead of falling back), and every split job key
+    must be reachable."""
+    from aiter.aot.flydsl import unified_attention as ua
+    from aiter.ops.flydsl import unified_attention_kernels as kernels
+    from aiter.ops.flydsl.kernels.flash_attn_func_fp8_gfx950 import (
+        _fp8_rescale_threshold,
+    )
+
+    slots, hkv = 3 * 256, 4
+
+    def key_of(job):
+        return (
+            job["group"],
+            job["causal"],
+            kernels._bucket_batch_chunks(job["num_seqs"], job["causal"]),
+            job["uniform"] if job["causal"] else False,
+            job["num_kv_splits"],
+            _fp8_rescale_threshold(job["max_seqlen_k"]),
+        )
+
+    built = {
+        key_of(job)
+        for job in _ua_jobs()
+        if job["num_kv_splits"] > 1
+        and job["kv_layout"] == "dense"
+        and job["num_kv_heads"] == hkv
+        and job["page"] == 64
+    }
+    # The reviewer's repro: group 16, causal, B=256, total_q=767, max_seqlen_q=3,
+    # KV 4160 (two splits), ragged, bucket 8.
+    repro_wgs = kernels._packed_q_block_wgs(hkv, 16, 767)
+    assert kernels._packed_kv_splits(repro_wgs, 4160, slots) == 2
+    assert kernels._bucket_batch_chunks(256, True) == 8
+    assert (16, True, 8, False, 2, _fp8_rescale_threshold(4160)) in built
+
+    reached = set()
+    for group in (16, 8, 4):
+        block_q = 128 // group
+        for causal in (True, False):
+            thr_kvs = [
+                (thr, kv)
+                for thr, kv0 in ua._kv_lens().items()
+                for kv in ua._split_kv_candidates(thr, kv0)
+            ]
+            for num_seqs in range(1, kernels._MAX_BATCH_NONCAUSAL + 1):
+                chunks = kernels._bucket_batch_chunks(num_seqs, causal)
+                if chunks is None:
+                    continue
+                extra = int(causal)
+                # q-block count boundaries: the split count only moves with them.
+                first = -(-(num_seqs + extra) // block_q)
+                for c in range(first, 1 + slots // hkv):
+                    wgs = kernels._packed_q_block_wgs(hkv, group, (c - 1) * block_q + 1)
+                    if wgs >= slots:
+                        break
+                    for total_q in range(
+                        max(num_seqs + extra, (c - 1) * block_q + 1), c * block_q + 1
+                    ):
+                        for uniform in (True, False) if causal else (False,):
+                            if (
+                                ua._batch_shape(causal, uniform, num_seqs, total_q)
+                                is None
+                            ):
+                                continue
+                            for thr, kv in thr_kvs:
+                                splits = kernels._packed_kv_splits(wgs, kv, slots)
+                                if splits > 1 and kernels._split_aot_built(
+                                    hkv, group, 64, None, causal, splits, thr
+                                ):
+                                    reached.add(
+                                        (group, causal, chunks, uniform, splits, thr)
+                                    )
+    missing = reached - {k for k in built}
+    assert not missing, sorted(missing)
+    assert not (built - reached), sorted(built - reached)

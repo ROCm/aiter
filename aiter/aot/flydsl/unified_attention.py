@@ -117,32 +117,38 @@ def _steer_split(
     the ``batch_chunks`` bucket, from the shortest KV length that allows the count.
     None when no such call exists."""
     from aiter.ops.flydsl.unified_attention_kernels import (
+        _BATCH_CHUNK_BUCKETS,
         _SCAN_LANES,
         _packed_kv_splits,
         _packed_q_block_wgs,
     )
 
-    low = max((chunks - 1) * _SCAN_LANES, 1)
+    # The bucket holds the batches with ceil((B + 1) / _SCAN_LANES) in (previous
+    # bucket, chunks]: B from previous * _SCAN_LANES (buckets are not consecutive).
+    prev = max((b for b in _BATCH_CHUNK_BUCKETS if b < chunks), default=0)
+    low = max(prev * _SCAN_LANES, 1)
+    high = chunks * _SCAN_LANES - 1
     # A causal split call has more rows than sequences (the no-decode proof).
     extra = 1 if causal else 0
     slots = 3 * cu_num
+    block_q = 128 // group
+    # The split count depends only on the q-block count c (workgroups grow with it)
+    # and the KV length, so walk those and build a batch of the bucket for a match.
     for kv in _split_kv_candidates(threshold, kv_len):
-        for num_seqs in range(chunks * _SCAN_LANES - 1, low - 1, -1):
-            # Per q-block count c (workgroups grow with it): the rows it spans.
-            block_q = 128 // group
-            c = -(-(num_seqs + extra) // block_q)
-            while True:
-                wgs = _packed_q_block_wgs(num_kv_heads, group, (c - 1) * block_q + 1)
-                if wgs >= slots:
-                    break
-                if _packed_kv_splits(wgs, kv, slots) == splits:
+        c = -(-(low + extra) // block_q)
+        while c * block_q - extra >= low:
+            wgs = _packed_q_block_wgs(num_kv_heads, group, (c - 1) * block_q + 1)
+            if wgs >= slots:
+                break
+            if _packed_kv_splits(wgs, kv, slots) == splits:
+                for num_seqs in range(min(high, c * block_q - extra), low - 1, -1):
                     for total_q in range(
                         max(num_seqs + extra, (c - 1) * block_q + 1), c * block_q + 1
                     ):
                         max_seqlen_q = _batch_shape(causal, uniform, num_seqs, total_q)
                         if max_seqlen_q is not None:
                             return num_seqs, total_q, max_seqlen_q, kv
-                c += 1
+            c += 1
     return None
 
 
