@@ -2373,6 +2373,118 @@ def test_combine_wire_int4_specs_and_heap_sizing():
     )
 
 
+def test_narrow_combine_input_guards_full_width_paths():
+    """Narrow combine_input_row_bytes rejects full-width combine / zero-copy / registered-view paths
+    while leaving raw shmem_comb_inp_tok accessible to fused INT4 LargeMRuntime kernels.
+    """
+    import torch
+
+    from aiter.ops.flydsl.kernels.flydsl_dispatch_combine_intranode_op import (
+        FlyDSLDispatchCombineConfig,
+        FlyDSLDispatchCombineIntraNodeOp,
+    )
+
+    def _make_op(**kw):
+        cfg = FlyDSLDispatchCombineConfig(
+            rank=0,
+            world_size=8,
+            hidden_dim=3584,
+            max_num_inp_token_per_rank=16,
+            num_experts_per_rank=112,
+            num_experts_per_token=16,
+            combine_dtype=torch.bfloat16,
+            **kw,
+        )
+        op = object.__new__(FlyDSLDispatchCombineIntraNodeOp)
+        op.cfg = cfg
+        tok_numel, _ = FlyDSLDispatchCombineIntraNodeOp.combine_input_numel(cfg)
+        op.shmem_comb_inp_tok = torch.zeros((tok_numel,), dtype=torch.int16)
+        return op
+
+    full_bf16 = 3584 * 2  # 7168 B
+    # Regular combine, zero-copy combine, combine_no_stage1, preload_combine_no_stage1, and
+    # get_registered_combine_input_buffer must all raise ValueError on a narrow INT4 buffer.
+    op_narrow = _make_op(combine_input_row_bytes=2048)
+    op_zc = _make_op(combine_input_row_bytes=2048, zero_copy=True)
+    for fn in (
+        lambda: op_narrow.combine(None, None, None),
+        lambda: op_zc.combine(None, None, None),
+        lambda: op_narrow.get_registered_combine_input_buffer(),
+        lambda: op_zc.get_registered_combine_input_buffer(),
+    ):
+        with pytest.raises(ValueError, match="full-width combine input buffer"):
+            fn()
+    prev = FlyDSLDispatchCombineIntraNodeOp._ENABLE_COMBINE_NO_STAGE1
+    FlyDSLDispatchCombineIntraNodeOp._ENABLE_COMBINE_NO_STAGE1 = True
+    try:
+        with pytest.raises(ValueError, match="full-width combine input buffer"):
+            op_narrow.combine_no_stage1(None, None, None)
+        with pytest.raises(ValueError, match="full-width combine input buffer"):
+            op_narrow.preload_combine_no_stage1(None, cur_tok=1)
+    finally:
+        FlyDSLDispatchCombineIntraNodeOp._ENABLE_COMBINE_NO_STAGE1 = prev
+
+    # Raw shmem_comb_inp_tok remains directly accessible for fused INT4 kernels.
+    assert op_narrow.shmem_comb_inp_tok.numel() * 2 == 16 * 16 * 2048
+
+    # Boundary: combine_input_row_bytes < _legacy_token_bytes (when max_token_type_size widens full_row_bytes)
+    # is also rejected; combine_input_row_bytes == full_row_bytes and == 0 pass.
+    op_legacy_narrow = _make_op(
+        combine_input_row_bytes=full_bf16, max_token_type_size=4
+    )
+    with pytest.raises(ValueError, match="full-width combine input buffer"):
+        op_legacy_narrow.get_registered_combine_input_buffer()
+    with pytest.raises(ValueError, match="full-width combine input buffer"):
+        op_legacy_narrow.combine(None, None, None)
+
+    for row_bytes in (0, full_bf16):
+        op_full = _make_op(combine_input_row_bytes=row_bytes)
+        op_full._check_full_combine_input_buffer("combine()")
+        view = op_full.get_registered_combine_input_buffer()
+        assert view.dtype == torch.bfloat16 and view.shape == (16 * 16, 3584)
+
+
+def test_multigpu_route_rtol_scoping():
+    """INT4 tolerance relaxation applies only to large_m A8W4 checks when --rtol was not passed explicitly."""
+    import argparse
+    import importlib.util
+    from pathlib import Path
+
+    test_path = (
+        Path(__file__).resolve().parents[1]
+        / "op_tests"
+        / "multigpu_tests"
+        / "test_mega_moe_v2.py"
+    )
+    spec = importlib.util.spec_from_file_location("_test_mega_moe_v2_mod", test_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    base = argparse.Namespace(
+        quant="a8w4", combine_wire="int4", rtol=0.08, rtol_explicit=False
+    )
+    # small_m and staged stay on the tight baseline even under combine_wire="int4".
+    assert mod._route_rtol(base, ROUTE_SMALL_M) == 0.08
+    assert mod._route_rtol(base, ROUTE_STAGED) == 0.08
+    assert mod._route_rtol(base, ROUTE_LARGE_M) == mod._INT4_LARGE_M_RTOL
+    assert (
+        mod._route_rtol(base, ROUTE_LARGE_M, int4_rtol=mod._INT4_CI_LARGE_M_RTOL)
+        == mod._INT4_CI_LARGE_M_RTOL
+    )
+    # Explicit --rtol always wins (even if tighter than the INT4 default).
+    explicit = argparse.Namespace(
+        quant="a8w4", combine_wire="int4", rtol=0.05, rtol_explicit=True
+    )
+    assert mod._route_rtol(explicit, ROUTE_LARGE_M) == 0.05
+    # Non-int4 or a4w4 leaves rtol untouched.
+    for kw in (
+        {"quant": "a8w4", "combine_wire": "auto", "rtol": 0.08, "rtol_explicit": False},
+        {"quant": "a4w4", "combine_wire": "int4", "rtol": 0.25, "rtol_explicit": False},
+    ):
+        ns = argparse.Namespace(**kw)
+        assert mod._route_rtol(ns, ROUTE_LARGE_M) == ns.rtol
+
+
 _FUSED_SHAPES = ({}, V41_FLASH_EP4_SHAPE, V41_FLASH_EP2_SHAPE, V41_FLASH_EP8_SHAPE)
 
 

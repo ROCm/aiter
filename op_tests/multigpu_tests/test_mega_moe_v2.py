@@ -146,6 +146,22 @@ from aiter.utility import fp4_utils
 # ~0.064 relL2 under INT4 (~22.2 dB SQNR: Q_int4(y0 + y1) vs Q_int4(y0) + Q_int4(y1)).
 _REPLICA_RTOL = 1e-2
 _REPLICA_INT4_RTOL = 0.12
+# A8W4 INT4 large_m combine wire relL2 (~0.092 vs ~0.053 FP8); applied only to INT4 large_m checks
+# when --rtol was not passed explicitly, keeping small_m and staged routes on their tight defaults.
+_INT4_LARGE_M_RTOL = 0.12
+_INT4_CI_LARGE_M_RTOL = 0.11
+
+
+def _route_rtol(args, route, *, int4_rtol=_INT4_LARGE_M_RTOL):
+    if (
+        not getattr(args, "rtol_explicit", False)
+        and args.quant != "a4w4"
+        and args.combine_wire == "int4"
+        and route == ROUTE_LARGE_M
+    ):
+        return max(args.rtol, int4_rtol)
+    return args.rtol
+
 
 NETWORKS = {
     # swiglu_limit 0.0 exercises the operator's default, unclamped SwiGLU.
@@ -608,9 +624,14 @@ def _check_replica_swap(
         rels = [_rel_l2(out, reference) for out in outputs]
     same = [_all_ranks(torch.equal(outputs[0], out), x.device) for out in outputs[1:]]
     pair_rels = [_rel_l2(outputs[i], outputs[j]) for i, j in ((0, 1), (0, 2), (1, 2))]
-    replica_rtol = _REPLICA_INT4_RTOL if moe.combine_wire == "int4" else _REPLICA_RTOL
+    rtol = _route_rtol(args, route)
+    replica_rtol = (
+        _REPLICA_INT4_RTOL
+        if (moe.combine_wire == "int4" and route == ROUTE_LARGE_M)
+        else _REPLICA_RTOL
+    )
     ok = (
-        all(rel < args.rtol for rel in rels)
+        all(rel < rtol for rel in rels)
         and (all(same) or not exact)
         and not (regrouped and max(pair_rels) >= replica_rtol)
     )
@@ -830,15 +851,18 @@ def _run_size(moe, x, weights, ids, ref_weights, args, rank, world, device):
                 "emitter=NW8/BN512 bf16_launches=2",
                 flush=True,
             )
+    size_rtol = _route_rtol(
+        args, ROUTE_LARGE_M if args.expect_large_m else ROUTE_STAGED
+    )
     if main_output is not None:
         error_sq = torch.sum((output.float() - main_output.float()) ** 2)
         reference_sq = torch.sum(main_output.float() ** 2)
         dist.all_reduce(error_sq)
         dist.all_reduce(reference_sq)
         main_rel_l2 = float(torch.sqrt(error_sq / reference_sq))
-        if main_rel_l2 >= args.rtol:
+        if main_rel_l2 >= size_rtol:
             raise AssertionError(
-                f"large-M vs main relL2={main_rel_l2:.6f} exceeds {args.rtol}"
+                f"large-M vs main relL2={main_rel_l2:.6f} exceeds {size_rtol}"
             )
         main_bad_rows = _mismatched_rows(output, main_output)
         if main_bad_rows:
@@ -874,8 +898,8 @@ def _run_size(moe, x, weights, ids, ref_weights, args, rank, world, device):
     if 0 < int(token_max.item()) <= args.accuracy_max_bs:
         reference = _moe_reference(moe, x, weights, ids, ref_weights)
         rel_l2 = _rel_l2(output, reference)
-        if rel_l2 >= args.rtol:
-            raise AssertionError(f"bs={tokens} relL2={rel_l2:.6f} exceeds {args.rtol}")
+        if rel_l2 >= size_rtol:
+            raise AssertionError(f"bs={tokens} relL2={rel_l2:.6f} exceeds {size_rtol}")
     if args.expect_large_m:
         _check_large_m_edges(
             moe,
@@ -899,7 +923,7 @@ def _run_size(moe, x, weights, ids, ref_weights, args, rank, world, device):
                 args.large_m_state_slots,
                 args.layer_stress_cycles,
                 rank,
-                args.rtol,
+                size_rtol,
             )
         if args.route_switch_rounds:
             _run_skewed_route_switch(
@@ -1040,8 +1064,11 @@ def _check_large_m_edges(
         _barrier()
         reference = _moe_reference(moe, x, weights, masked_ids, ref_weights)
         rel_l2 = _rel_l2(output, reference)
-        if rel_l2 >= args.rtol:
-            raise AssertionError(f"bs={tokens} rank-local mask relL2={rel_l2:.6f}")
+        large_rtol = _route_rtol(args, ROUTE_LARGE_M)
+        if rel_l2 >= large_rtol:
+            raise AssertionError(
+                f"bs={tokens} rank-local mask relL2={rel_l2:.6f} exceeds {large_rtol}"
+            )
 
     # Launches keep the bound pointers (a captured graph replays them): a copy made for a
     # strided weight would be freed after the call, so bind_weights refuses one, as it refuses
@@ -1156,10 +1183,11 @@ def _check_pad_tail(moe, x, weights, ids, ref_weights, args, rank, device):
     reference = _moe_reference(moe, x[:real], weights[:real], ids[:real], ref_weights)
     # -1: every row of every rank is padding, so there is nothing to compare.
     rel_l2 = _rel_l2(eager_output[:real], reference)
-    if rel_l2 >= args.rtol:
+    pad_rtol = _route_rtol(args, ROUTE_LARGE_M if args.expect_large_m else ROUTE_STAGED)
+    if rel_l2 >= pad_rtol:
         raise AssertionError(
             f"bs={tokens} pad_tail={args.pad_tail_rows} relL2={rel_l2:.6f} "
-            f"exceeds {args.rtol}"
+            f"exceeds {pad_rtol}"
         )
     state = {}
 
@@ -1750,9 +1778,8 @@ def _routes_accuracy(ctx, args):
                 tpr, rank, ctx.x, ctx.w, ctx.ids, experts, pad
             )
             max_tokens = max(max(tpr), 1)
-            out_g = _routed(
-                moe, xi, wi, ii, max_tokens, _small_route(moe, max_tokens)
-            ).clone()
+            route = _small_route(moe, max_tokens)
+            out_g = _routed(moe, xi, wi, ii, max_tokens, route).clone()
             _barrier()
             out_m = _staged_forward(moe, xi, wi, ii).clone()
             _barrier()
@@ -1771,12 +1798,8 @@ def _routes_accuracy(ctx, args):
             pad_ok = _all_ranks(torch.isfinite(out_g).all(), device)
             pad_zero = _all_ranks((out_g[real:] == 0).all(), device) if pad else True
             outputs[(name, which)] = (xi, wi, ii, out_g, real, max_tokens)
-            ok = (
-                rel_ref < args.rtol
-                and rel_staged < args.rtol
-                and not bad_rows
-                and pad_ok
-            )
+            rtol = _route_rtol(args, route)
+            ok = rel_ref < rtol and rel_staged < rtol and not bad_rows and pad_ok
             if rank == 0:
                 print(
                     f"[ACC] {name:10s} w{which} tpr={tpr} pad={pad} relL2_vs_ref={rel_ref:.6f} "
@@ -1823,10 +1846,13 @@ def _routes_edges(ctx, args):
             continue
         xi, wi, ii = x[:n].clone(), w[:n].clone(), ids[:n].clone()
         ii[(torch.arange(n, device=device) % 5) < share] = hot
-        out = _routed(moe, xi, wi, ii, n, _small_route(moe, n)).clone()
+        route = _small_route(moe, n)
+        out = _routed(moe, xi, wi, ii, n, route).clone()
         _barrier()
         rel_ref = _rel_l2(out, _moe_reference(moe, xi, wi, ii, ctx.refw[0]))
-        ok = rel_ref < args.rtol and _all_ranks(torch.isfinite(out).all(), device)
+        ok = rel_ref < _route_rtol(args, route) and _all_ranks(
+            torch.isfinite(out).all(), device
+        )
         fp8_peers = _fp8_peers(moe, device)
         if moe.combine_wire == "bf16":
             ok = ok and fp8_peers == 0
@@ -1912,7 +1938,9 @@ def _routes_above_small_m(ctx, args):
     out = _routed(moe, tx[:k], tw[:k], ti[:k], n, expect)
     _barrier()
     rel_ref = _rel_l2(out, _moe_reference(moe, tx[:k], tw[:k], ti[:k], ctx.refw[0]))
-    ok = rel_ref < args.rtol and _all_ranks(torch.isfinite(out).all(), device)
+    ok = rel_ref < _route_rtol(args, expect) and _all_ranks(
+        torch.isfinite(out).all(), device
+    )
     if rank == 0:
         print(
             f"[ABOVE] max_tokens={n} route={expect} relL2_vs_ref={rel_ref:.6f} "
@@ -2078,27 +2106,33 @@ def _routes_timing(ctx, args):
             # The pinned staged and large-input routes and the routed call, against the fp32
             # reference at the timed token count.
             checks = [
-                ("staged", lambda tx=tx, tw=tw, ti=ti: _staged_forward(moe, tx, tw, ti))
+                (
+                    "staged",
+                    ROUTE_STAGED,
+                    lambda tx=tx, tw=tw, ti=ti: _staged_forward(moe, tx, tw, ti),
+                )
             ]
             if ctx.large_m:
                 checks.append(
                     (
                         "large_m",
+                        ROUTE_LARGE_M,
                         lambda tx=tx, tw=tw, ti=ti: _large_forward(moe, tx, tw, ti),
                     )
                 )
             checks.append(
                 (
                     f"routed:{route}",
+                    route,
                     lambda tx=tx, tw=tw, ti=ti, n=n: _routed(moe, tx, tw, ti, n),
                 )
             )
             ref = _moe_reference(moe, tx, tw, ti, ctx.refw[0])
-            for label, fn in checks:
+            for label, check_route, fn in checks:
                 out = fn()[:n].clone()
                 _barrier()
                 rel_ref = _rel_l2(out, ref)
-                ok = rel_ref < args.rtol and _all_ranks(
+                ok = rel_ref < _route_rtol(args, check_route) and _all_ranks(
                     torch.isfinite(out).all(), device
                 )
                 if rank == 0:
@@ -2664,9 +2698,12 @@ def _run_norm(args, rank, world, device):
                         # Fewer rows leave a column's quantization error too noisy to grade.
                         if sum(tpr) >= 128:
                             bad_cols = _mismatched_cols(out, ref)
+                    norm_rtol = _route_rtol(
+                        args, ROUTE_LARGE_M if route == "large_m" else ROUTE_STAGED
+                    )
                     ok = (
                         finite
-                        and 0.0 <= rel < args.rtol
+                        and 0.0 <= rel < norm_rtol
                         and not bad_rows
                         and not bad_cols
                     )
@@ -2728,14 +2765,15 @@ def _ci_report(ctx, ok, text):
         ctx.failures.append(f"{ctx.label} {text}")
 
 
-def _ci_check(ctx, args, label, out, x, w, ids, layer=0, norm=None):
+def _ci_check(ctx, args, label, out, x, w, ids, layer=0, norm=None, rtol=None):
     """``out`` against the fp32 reference (with the post-GEMM2 ``norm``): relL2, no bad row, finite."""
     ref = _moe_reference(ctx.moe, x, w, ids, ctx.refw[layer], post_norm=norm)
     rel, bad = _rel_l2(out, ref), _mismatched_rows(out, ref)
     finite = _all_ranks(torch.isfinite(out).all(), ctx.device)
+    gate = args.rtol if rtol is None else rtol
     _ci_report(
         ctx,
-        rel < args.rtol and not bad and finite,
+        rel < gate and not bad and finite,
         f"{label} relL2_vs_ref={rel:.6f} mismatched_rows={bad} finite={finite}",
     )
 
@@ -2746,7 +2784,17 @@ def _ci_call(ctx, args, rows, route, seed, hot=False, norm=None, invalid=False):
     forward_kw = {} if norm is None else _norm_kw(norm)
     out = _routed(ctx.moe, x, w, ids, max(rows), route, **forward_kw).clone()
     _barrier()
-    _ci_check(ctx, args, f"{route} rows={list(rows)}", out, x, w, ids, norm=norm)
+    _ci_check(
+        ctx,
+        args,
+        f"{route} rows={list(rows)}",
+        out,
+        x,
+        w,
+        ids,
+        norm=norm,
+        rtol=_route_rtol(args, route, int4_rtol=_INT4_CI_LARGE_M_RTOL),
+    )
     return x, w, ids, out
 
 
@@ -2780,7 +2828,21 @@ def _ci_v4_pro(ctx, args):
         _ci_check(ctx, args, label, out, x, w, ids, layer)
     ctx.bind(0, 0)
     _ci_hot(ctx, args, args.seed + 7)
-    _ci_call(ctx, args, CI_LARGE_ROWS, ROUTE_LARGE_M, args.seed + 2)
+    if args.combine_wire == "int4":
+        large_quant = moe._large_m.launch_config(max(CI_LARGE_ROWS)).p2p_quant
+        _ci_report(
+            ctx,
+            large_quant == "int4_blockwise_1x16",
+            f"{ROUTE_LARGE_M} combine_wire=int4 p2p_quant={large_quant}",
+        )
+    _ci_call(
+        ctx,
+        args,
+        CI_LARGE_ROWS,
+        ROUTE_LARGE_M,
+        args.seed + 2,
+        invalid=args.combine_wire == "int4",
+    )
     _routes_graph(ctx, args)
 
 
@@ -2941,11 +3003,12 @@ def _run_ci(args, rank, world, device):
         raise ValueError(f"--suite ci runs on 8 ranks, got {world}")
     failures = []
     for network, quant, mtpr, wire, check in (
-        ("v4_pro", "a8w4", 8192, "auto", _ci_v4_pro),
+        # Cover opt-in INT4 combine wire on large_m (with -1 slots and tight A8W4 gate 0.11) without
+        # adding a CI instance; v41_flash/a8w4/auto still covers A8W4 FP8 large_m at 0.08, and
+        # v41_flash/a4w4/auto stays untouched for plain A4W4.
+        ("v4_pro", "a8w4", 8192, "int4", _ci_v4_pro),
         ("v41_flash", "a8w4", 8192, "auto", _ci_v41_flash),
-        # Cover opt-in INT4 combine wire on large_m (with -1 slots) without adding a CI instance;
-        # v41_flash_draft/a4w4/fp8 still covers the same V4.1-Flash EP8 A4W4 FP8 large-input tune.
-        ("v41_flash", "a4w4", 8192, "int4", _ci_v41_flash),
+        ("v41_flash", "a4w4", 8192, "auto", _ci_v41_flash),
         ("v41_flash_draft", "a8w4", 1024, "auto", _ci_draft),
         # The draft's large-input route is opt-in: combine_wire="fp8".
         ("v41_flash_draft", "a4w4", 8192, "fp8", _ci_draft),
@@ -2958,6 +3021,7 @@ def _run_ci(args, rank, world, device):
                 "network": network,
                 "quant": quant,
                 "rtol": 0.25 if quant == "a4w4" else 0.08,
+                "rtol_explicit": False,
                 "max_tok_per_rank": mtpr,
                 "small_m_mtprs": default_small_m_mtprs(
                     world, net["experts"] // world, net["model_dim"], net["inter_dim"]
@@ -3257,6 +3321,7 @@ def main():
         help="MegaMoEV2 w1_gate_up; separated is the staged MoE's W1, as Muse Spark serves it",
     )
     args = parser.parse_args()
+    args.rtol_explicit = args.rtol is not None
     if args.quant is None:
         args.quant = "a4w4" if args.network == "muse_spark" else "a8w4"
 
@@ -3290,11 +3355,7 @@ def main():
             )
         args.seed = 7 if args.seed is None else args.seed
         if args.rtol is None:
-            args.rtol = (
-                0.25
-                if args.quant == "a4w4"
-                else (0.12 if args.combine_wire == "int4" else 0.08)
-            )
+            args.rtol = 0.25 if args.quant == "a4w4" else 0.08
         if args.max_tok_per_rank is None:
             args.max_tok_per_rank = 8192
         if args.large_m_state_slots is None:
@@ -3306,11 +3367,7 @@ def main():
             return
         args.seed = 11 if args.seed is None else args.seed
         if args.rtol is None:
-            args.rtol = (
-                0.25
-                if args.quant == "a4w4"
-                else (0.12 if args.combine_wire == "int4" else 0.10)
-            )
+            args.rtol = 0.25 if args.quant == "a4w4" else 0.10
         if args.max_tok_per_rank is None:
             args.max_tok_per_rank = 2048
         if args.large_m_state_slots is None:
@@ -3333,15 +3390,7 @@ def main():
         ):
             raise ValueError("fanout adversarial flags are mutually exclusive")
         if args.rtol is None:
-            args.rtol = (
-                0.25
-                if args.quant == "a4w4"
-                else (
-                    0.12
-                    if (args.combine_wire == "int4" and args.expect_large_m)
-                    else 0.10
-                )
-            )
+            args.rtol = 0.25 if args.quant == "a4w4" else 0.10
         batch_sizes = [int(value) for value in args.bs_list.split(",")]
         if not batch_sizes or min(batch_sizes) <= 0:
             raise ValueError("--bs-list must contain positive integers")
