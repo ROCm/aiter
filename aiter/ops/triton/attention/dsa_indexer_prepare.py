@@ -14,6 +14,7 @@ import torch
 import triton
 
 from aiter.ops.triton.utils._triton import arch_info
+from aiter.ops.triton.utils.common_utils import needs_int64_offsets
 from aiter.ops.triton.utils.config_utils import (
     load_config_json,
     resolve_config_dir,
@@ -207,10 +208,6 @@ def dsa_indexer_prepare_supported(
     return True, ""
 
 
-def _fits_32bit(*tensors: torch.Tensor) -> bool:
-    return all(t.stride(0) * t.shape[0] * t.element_size() < 1 << 31 for t in tensors)
-
-
 def _p2(n: int) -> int:
     return triton.next_power_of_2(n)
 
@@ -296,7 +293,7 @@ def dsa_indexer_prepare(
     device = x.device
     cache = kv_cache.view(torch.uint8)
     page = kv_cache.shape[1]
-    buffer = _fits_32bit(x, wk, cos_cache, sin_cache, cache)
+    buffer = not needs_int64_offsets(x, wk, cos_cache, sin_cache, cache)
 
     if key_only:
         cfg = _key_only_config(tokens)
@@ -371,21 +368,12 @@ def dsa_indexer_prepare(
         triton.cdiv(qk, 128 * qpg),
         triton.cdiv(k, 128 * gpg),
     )
-    buffer = (
-        buffer
-        and _fits_32bit(q_lora, wq_b, weights_proj)
-        and max(
-            tokens * kg * HEAD_DIM * 4,
-            tokens * heads * qg * HEAD_DIM * 4,
-            tokens * heads * gg * 4,
-        )
-        < 1 << 31
-    )
-    # The compact tiles broadcast the live rows over 16 MFMA rows.
-    compact = 16 % tokens == 0
     kp = torch.empty((tokens, kg, HEAD_DIM), dtype=torch.float32, device=device)
     qp = torch.empty((tokens, heads, qg, HEAD_DIM), dtype=torch.float32, device=device)
     gp = torch.empty((gg, tokens, heads), dtype=torch.float32, device=device)
+    buffer = buffer and not needs_int64_offsets(q_lora, wq_b, weights_proj, kp, qp, gp)
+    # The compact tiles broadcast the live rows over 16 MFMA rows.
+    compact = 16 % tokens == 0
     if q_out is None:
         q_out = torch.empty(
             (tokens, heads, HEAD_DIM), dtype=torch.float8_e4m3fn, device=device
