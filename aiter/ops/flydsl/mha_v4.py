@@ -230,8 +230,28 @@ def _launch_mha_v4_bf16(
         # Fully contiguous slices can still have a misaligned storage offset.
         q, k, v = (t if t.data_ptr() % 16 == 0 else t.clone() for t in (q, k, v))
         dst = out if out.data_ptr() % 16 == 0 else torch.empty_like(out)
-        # Include both a partial last tile and its one-tile lookahead.
-        buffer_v = not fp8_v and lut is None and (n + 2 * tile[1]) * hk * d * 2 < 2**32
+        # Interleave four heads for long BF16 sparse rows. Preserve the
+        # caller's work order and keep the pooled and GQA layouts unchanged.
+        grouped_sparse = (
+            tuned_sparse
+            and q_tile == 64
+            and pooled is None
+            and order is None
+            and seqlens_k is None
+            and 48 <= hq <= 64
+            and hq % 4 == 0
+            and 12288 <= n <= 24576
+            # On full tiles only the wider, 16-head-aligned strides
+            # consistently benefit from interleaving.
+            and (n % kv_tile != 0 or hq % 16 == 0)
+        )
+        # Each descriptor covers one batch. Allow room for a partial last
+        # tile and the dense path's lookahead in the 32-bit byte offsets.
+        buffer_v = (
+            not fp8_v
+            and (lut is None or grouped_sparse)
+            and (n + 2 * tile[1]) * hk * d * 2 < 2**32
+        )
         exe = _get_kernel(
             q.device.index,
             hq,

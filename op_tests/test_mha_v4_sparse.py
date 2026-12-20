@@ -4686,17 +4686,20 @@ def test_mha_v4_gfx1201_sol_compile():
 
 
 @skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 sparse MHA v4")
-@parametrize("tm,tn", [(64, 64), (256, 128)])
-def test_mha_v4_gfx1201_sparse_self_tail(tm, tn):
-    # Each logical KV block spans several compute tiles. Alternate between
-    # a full block and a single tail key, including the final partial Q block.
-    n = 4097
-    q = torch.zeros(1, n, 1, 128, device="cuda", dtype=torch.bfloat16)
+@parametrize(
+    "tm,tn,n,heads",
+    [(64, 64, 4097, 1), (256, 128, 4097, 1), (64, 64, 12289, 48)],
+)
+def test_mha_v4_gfx1201_sparse_self_tail(tm, tn, n, heads):
+    # Alternate a full block and a single tail key. Distinct head values
+    # expose a wrong head stride when four heads share a launch group.
+    q = torch.zeros(1, n, heads, 128, device="cuda", dtype=torch.bfloat16)
     v = torch.zeros_like(q)
-    v[:, tn // 2 : tn] = 2
-    v[:, -1] = 3
+    head = torch.arange(heads, device=q.device, dtype=q.dtype)
+    v[:, tn // 2 : tn] = (2 * head + 2)[:, None]
+    v[:, -1] = (head + 3)[:, None]
     mask = torch.zeros(
-        1, 1, n // tm + 1, n // tn + 1, device=q.device, dtype=torch.bool
+        1, heads, n // tm + 1, n // tn + 1, device=q.device, dtype=torch.bool
     )
     mask[:, :, ::2, 0] = True
     mask[:, :, 1::2, -1] = True
@@ -4712,8 +4715,9 @@ def test_mha_v4_gfx1201_sparse_self_tail(tm, tn):
         return_lse=True,
     )
     full = (torch.arange(n, device=q.device) // tm) % 2 == 0
-    assert (out[:, full] == 1).all() and (out[:, ~full] == 3).all()
-    torch.testing.assert_close(lse[0, 0], full.float() * math.log(tn))
+    expected = torch.where(full[:, None], head + 1, head + 3)
+    assert (out == expected[None, :, :, None]).all()
+    torch.testing.assert_close(lse, (full.float() * math.log(tn)).expand_as(lse))
 
 
 @skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 sparse MHA v4")

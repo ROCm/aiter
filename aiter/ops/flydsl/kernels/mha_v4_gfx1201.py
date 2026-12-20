@@ -79,6 +79,7 @@ def build_mha_v4(
     BLOCK_SIZE = BLOCK_M // 16 * 32
     D_CHUNKS = head_dim // 16
     BUFFER_V = buffer_v
+    GROUPED_SPARSE = SPARSE and BUFFER_V
     SCALED_QK = int8_qk or fp8_qk
     QK_DTYPE = fx.Int8 if int8_qk else fx.Float8E4M3FN if fp8_qk else fx.BFloat16
     ACC_DTYPE = fx.Int32 if int8_qk else fx.Float32
@@ -90,7 +91,8 @@ def build_mha_v4(
     STRIDE = head_dim + 4
     # Reusing the K tile for V halves the LDS footprint for 64-row
     # sparse blocks. Each phase must finish reading before the next store.
-    SHARE_KV = SPARSE and BLOCK_M == 64 and NUM_HEADS >= 32
+    # Separate 32-column tiles let the grouped path overlap K and V work.
+    SHARE_KV = SPARSE and BLOCK_M == 64 and NUM_HEADS >= 32 and not GROUPED_SPARSE
     TILE_ELEMS = BLOCK_N * STRIDE
     V_BASE = 0 if SHARE_KV else TILE_ELEMS
     LDS_ELEMS = TILE_ELEMS + V_BASE
@@ -179,6 +181,12 @@ def build_mha_v4(
             batch = (work // lut_height) // NUM_HEADS
             head = (work // lut_height) % NUM_HEADS
             tile = (work % lut_height) * parts_m + bid % parts_m
+        elif const_expr(GROUPED_SPARSE):
+            # Run adjacent heads together while keeping nearby queries
+            # close enough to reuse common prefix blocks.
+            group = (bid // (rows * 4)) % (NUM_HEADS // 4)
+            head = group * 4 + bid % 4
+            tile = (bid // 4) % rows
         elif const_expr(SHARE_KV or (not SPARSE and BLOCK_M == 128 and BLOCK_N == 64)):
             head = (bid // rows) % NUM_HEADS
             tile = bid % rows
@@ -351,11 +359,11 @@ def build_mha_v4(
                 pieces.append(Vec(global_view(ptr, idx, VEC_WIDTH).load()))
             return pieces
 
-        if const_expr(BUFFER_V):
-            # One descriptor per batch. The resource bound zero-fills V
-            # for a partial tile and the unused final prefetch.
-            base_ptr = fx.add_offset(v_ptr, fx.Int64(kv_start * (kv_heads * head_dim)))
-            resource = ptr_buf_tensor(
+        def kv_resource(ptr):
+            # The resource bound zero-fills partial tiles and the unused
+            # final V prefetch on the dense path.
+            base_ptr = fx.add_offset(ptr, fx.Int64(kv_start * (kv_heads * head_dim)))
+            return ptr_buf_tensor(
                 base_ptr,
                 elem=fx.BFloat16,
                 unit_elems=8,
@@ -363,27 +371,35 @@ def build_mha_v4(
                 num_records_bytes=fx.Int64(n64) * fx.Int64(kv_heads * head_dim * 2),
             )
 
+        if const_expr(BUFFER_V):
+            v_resource = kv_resource(v_ptr)
+        if const_expr(GROUPED_SPARSE):
+            k_resource = kv_resource(k_ptr)
+
+        def fetch_buffer(resource, start):
+            pieces = []
+            for i in range_constexpr(LOAD_BATCHES):
+                chunk = tid + fx.Uint64(i * BLOCK_SIZE)
+                row = chunk // THREADS_PER_ROW
+                if const_expr(GUARD):
+                    row = row % BLOCK_N
+                token = fx.Uint64(start) + row
+                col = (chunk % THREADS_PER_ROW) * (VEC_WIDTH // 8)
+                idx = (token * kv_heads + head // GROUP) * (head_dim // 8) + col
+                for j in range_constexpr(VEC_WIDTH // 8):
+                    pieces.append(
+                        buf_copy_load(
+                            resource,
+                            fx.Int32(idx + j),
+                            elem=fx.BFloat16,
+                            unit_elems=8,
+                        )
+                    )
+            return pieces
+
         def fetch_v(start):
             if const_expr(BUFFER_V):
-                pieces = []
-                for i in range_constexpr(LOAD_BATCHES):
-                    chunk = tid + fx.Uint64(i * BLOCK_SIZE)
-                    row = chunk // THREADS_PER_ROW
-                    if const_expr(GUARD):
-                        row = row % BLOCK_N
-                    token = fx.Uint64(start) + row
-                    col = (chunk % THREADS_PER_ROW) * (VEC_WIDTH // 8)
-                    idx = (token * kv_heads + head // GROUP) * (head_dim // 8) + col
-                    for j in range_constexpr(VEC_WIDTH // 8):
-                        pieces.append(
-                            buf_copy_load(
-                                resource,
-                                fx.Int32(idx + j),
-                                elem=fx.BFloat16,
-                                unit_elems=8,
-                            )
-                        )
-                return pieces
+                return fetch_buffer(v_resource, start)
             return fetch(v_ptr, start)
 
         def stage(pieces, base, width, parts, byte_qk=False):
@@ -502,9 +518,14 @@ def build_mha_v4(
             o_accs = [state[2 + i] for i in range_constexpr(D_CHUNKS)]
             if const_expr(pooled):
                 pieces = fetch(global_ptr(MeanK, QK_DTYPE), kv_block_start, True)
+            elif const_expr(GROUPED_SPARSE):
+                pieces = fetch_buffer(k_resource, kv_block_start)
             else:
                 pieces = fetch(k_ptr, kv_block_start)
-            stage(pieces, 0, VEC_WIDTH, 1, SCALED_QK)
+            if const_expr(GROUPED_SPARSE):
+                stage(pieces, 0, V_WIDTH, V_PARTS)
+            else:
+                stage(pieces, 0, VEC_WIDTH, 1, SCALED_QK)
             gpu.barrier()
             if const_expr(pooled):
                 v_pieces = fetch(global_ptr(MeanV, V_DTYPE), kv_block_start, True)
