@@ -21,7 +21,7 @@ VAL_TOL = 32 / 448
 # Served decode rows (GLM-5.2 FP8 TP4/TP8/EP8) plus the non-power-of-two sizes
 # a CUDA-graph capture can ask for, which run the masked 16-row tiles.
 _TOKENS = [1, 2, 3, 4, 8, 12, 16, 32]
-_SEEDS = [0, 100]  # benign / cancellation draw
+_SEEDS = [0, 100]  # benign / cancellation draw with padded (-1) slots
 
 
 def _import_op():
@@ -277,7 +277,8 @@ def _check_cache(inp, before, ref):
     slots = inp["slot_mapping"]
     valid = slots >= 0
     codes, scale, idx, sidx = decode_cache(inp["kv_cache"], slots)
-    _assert_values(codes[valid], scale[valid], ref["k"][valid], "index-K cache")
+    if valid.any():  # with one row and one pad, no slot is written
+        _assert_values(codes[valid], scale[valid], ref["k"][valid], "index-K cache")
     touched = torch.zeros(inp["kv_cache"].numel(), dtype=torch.bool, device=device)
     touched[idx[valid].reshape(-1)] = True
     for i in range(4):
@@ -292,7 +293,7 @@ def _check_cache(inp, before, ref):
 @pytest.mark.parametrize("seed", _SEEDS)
 def test_dsa_indexer_prepare_full(tokens, seed):
     _requires_gfx950()
-    inp = make_inputs(tokens, seed, pad=max(1, tokens // 8) if seed % 2 else 0)
+    inp = make_inputs(tokens, seed, pad=max(1, tokens // 8) if seed >= 100 else 0)
     before = inp["kv_cache"].clone()
     ref = ref_prepare(inp)
     q_fp8, weights = _run(inp)
@@ -305,7 +306,7 @@ def test_dsa_indexer_prepare_full(tokens, seed):
 @pytest.mark.parametrize("seed", _SEEDS)
 def test_dsa_indexer_prepare_key_only(tokens, seed):
     _requires_gfx950()
-    inp = make_inputs(tokens, seed, pad=1 if seed % 2 else 0)
+    inp = make_inputs(tokens, seed, pad=1 if seed >= 100 else 0)
     before = inp["kv_cache"].clone()
     ref = ref_prepare(inp)
     _run(inp, key_only=True)
