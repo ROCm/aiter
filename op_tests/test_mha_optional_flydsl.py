@@ -76,6 +76,7 @@ def _dispatcher(name, *, available, flydsl=None, triton=None):
         "Generator": Any,
         "dtypes": SimpleNamespace(bf16="bf16", fp8="fp8"),
         "get_gfx": lambda: "gfx1151",
+        "_FMHA_ARCH": "gfx1151",
         "is_gfx1250_asm_supported": lambda: False,
         "_IS_GFX1250_ASM_DEVICE": False,
         "_reject_sink_autograd": lambda *_args: None,
@@ -128,6 +129,10 @@ def test_absent_flydsl_uses_triton_without_import(name):
     assert function(*_args(name, q, k, v)) is result
     assert all(module != "flydsl.fmha_kernels" for module, _level in imports)
     assert triton_calls
+    if name == "flash_attn_varlen_func":
+        q.dtype = k.dtype = v.dtype = "fp8"
+        with pytest.raises(RuntimeError, match="Triton varlen fallback"):
+            function(*_args(name, q, k, v), q_descale=1, k_descale=1, v_descale=1)
 
 
 @pytest.mark.parametrize("name", ["flash_attn_func", "flash_attn_varlen_func"])
