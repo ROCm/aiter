@@ -82,6 +82,7 @@ if [[ "$TEST_TYPE" == "aiter" ]]; then
                 "tests/test_mori_sdma_bitcode.py" \
                 "tests/test_ar_rmsnorm_routing.py" \
                 "tests/test_flydsl_pull_mxfp8_ready.py" \
+                "tests/test_r1_gfx1250.py" \
                 "tests/test_multigpu_args.py"
             # aiter.moev2's regression suite: legacy against v2 on simulated arches,
             # needing the built package but no particular GPU (aiter_test.sh runs
