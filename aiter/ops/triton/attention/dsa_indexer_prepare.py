@@ -208,10 +208,6 @@ def dsa_indexer_prepare_supported(
     return True, ""
 
 
-def _p2(n: int) -> int:
-    return triton.next_power_of_2(n)
-
-
 def dsa_indexer_prepare(
     x: torch.Tensor,
     q_lora: torch.Tensor | None,
@@ -343,7 +339,7 @@ def dsa_indexer_prepare(
             key_parts,
             1,
             1,
-            _p2(key_parts),
+            triton.next_power_of_2(key_parts),
             1,
             1,
             cos_cache.stride(0),
@@ -451,9 +447,9 @@ def dsa_indexer_prepare(
         kg,
         qg,
         gg,
-        _p2(kg),
-        _p2(qg),
-        _p2(gg),
+        triton.next_power_of_2(kg),
+        triton.next_power_of_2(qg),
+        triton.next_power_of_2(gg),
         cos_cache.stride(0),
         sin_cache.stride(0),
         epsilon,
