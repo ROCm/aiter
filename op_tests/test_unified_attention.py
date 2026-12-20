@@ -648,10 +648,19 @@ def check_noncausal_fallback(dtype):
     case["window_size"] = (-1, 0)
     want = reference(case, query_lens, kv_lens)
     ua.unified_attention(**case, backend=None)
-    # Use assert_close and explicit raises so python -O does not strip checks.
-    torch.testing.assert_close(
-        case["out"].float(), want.float(), atol=1.5e-1, rtol=1.5e-1
+    # Use checkAllclose in fp32 and explicit raises so python -O keeps checks.
+    err = checkAllclose(
+        want.to(dtypes.fp32),
+        case["out"].to(dtypes.fp32),
+        rtol=5e-2,
+        atol=5e-2,
+        tol_err_ratio=0,
+        msg="non-causal fallback to Triton",
     )
+    if err != 0:
+        raise AssertionError(
+            f"non-causal fallback to Triton: {err:.3%} elements exceed tol"
+        )
     start = 0
     for q_len in query_lens:
         got_rows = case["out"][start : start + q_len].float()
