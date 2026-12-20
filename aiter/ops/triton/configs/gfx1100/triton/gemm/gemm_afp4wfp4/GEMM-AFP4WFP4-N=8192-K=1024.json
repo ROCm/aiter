@@ -1,21 +1,5 @@
 {
     "DEFAULT_FALLBACK": true,
-    "M_BOUNDS": [
-        1,
-        4,
-        8,
-        16,
-        32,
-        64,
-        80,
-        128,
-        256,
-        512,
-        1024,
-        2048,
-        4096,
-        8192
-    ],
     "M_LEQ_32": {
         "BLOCK_SIZE_M": 16,
         "BLOCK_SIZE_N": 128,
@@ -23,13 +7,13 @@
         "GROUP_SIZE_M": 1,
         "num_warps": 4,
         "num_stages": 1,
-        "waves_per_eu": 2,
+        "waves_per_eu": 4,
         "matrix_instr_nonkdim": 16,
         "cache_modifier": null,
-        "NUM_KSPLIT": 16
+        "NUM_KSPLIT": 8
     },
-    "M_LEQ_80": {
-        "BLOCK_SIZE_M": 16,
+    "M_LEQ_128": {
+        "BLOCK_SIZE_M": 32,
         "BLOCK_SIZE_N": 128,
         "BLOCK_SIZE_K": 128,
         "GROUP_SIZE_M": 1,
@@ -38,19 +22,7 @@
         "waves_per_eu": 2,
         "matrix_instr_nonkdim": 16,
         "cache_modifier": null,
-        "NUM_KSPLIT": 16
-    },
-    "M_LEQ_128": {
-        "BLOCK_SIZE_M": 64,
-        "BLOCK_SIZE_N": 64,
-        "BLOCK_SIZE_K": 128,
-        "GROUP_SIZE_M": 1,
-        "num_warps": 4,
-        "num_stages": 1,
-        "waves_per_eu": 2,
-        "matrix_instr_nonkdim": 16,
-        "cache_modifier": null,
-        "NUM_KSPLIT": 1
+        "NUM_KSPLIT": 8
     },
     "any": {
         "BLOCK_SIZE_M": 64,
