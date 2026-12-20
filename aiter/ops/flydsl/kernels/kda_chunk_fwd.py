@@ -19,8 +19,8 @@ inter-chunk recurrence between ``intra`` and ``output`` is the GDN K5 kernel.
 
 Every program owns one 64-token chunk of one head with 256 threads; wave
 ``w`` owns the 16-row tile ``16w .. 16w + 15``. The ``Aqk`` / ``Akk`` tiles
-(the diagonal ones only for the ``lower_bound`` gate in inference, else exact
-fp32; training's off-diagonal ``Akk`` from bf16 hi + lo operands), ``w`` /
+(the diagonal ones only for the ``lower_bound`` gate, else exact fp32; in
+training ``Akk`` and the diagonal tiles from bf16 hi + lo operands), ``w`` /
 ``u`` and both ``output`` GEMMs run on the 16x16x16 bf16 MFMA, the
 ``(I + Akk)^-1`` block rows on the fp32 16x16x4 one. Row-wise work gives
 thread ``tid`` row ``tid // 4`` and 32 contiguous columns, so a row reduction
@@ -451,7 +451,9 @@ def compile_intra(
     the K5 recurrence and ``output`` read: no ``Akk``, ``gc`` only on each
     chunk's last row (K5 reads ``g_last`` alone) and ``Aqk`` in bf16 (the
     ``output`` MFMA operand precision) with only its lower-triangular 16x16
-    tiles written (``output`` masks the rest).
+    tiles written (``output`` masks the rest). Without ``compact`` (training)
+    the ``Akk`` tiles and the MFMA diagonal tiles take bf16 hi + lo operands
+    (three MFMAs each), near Triton's fp32 products.
 
     ``rsolve`` (needs ``compact``) leaves applying the inverse to the
     recurrence: no ``u``; ``w`` gets ``beta k exp2(g)``; ``bt`` (fp32
@@ -749,18 +751,24 @@ def compile_intra(
                     di = [
                         _exp2(_min(gi[vi] - gr[vi], cap)) for vi in range_constexpr(4)
                     ]
-                    bj = _bf4(
-                        [
-                            kj[vi] * _exp2(_min(gr[vi] - gj[vi], cap))
-                            for vi in range_constexpr(4)
-                        ]
-                    )
-                    acc_q = _mfma(
-                        bj, _bf4([qi[vi] * di[vi] for vi in range_constexpr(4)]), acc_q
-                    )
-                    acc_k = _mfma(
-                        bj, _bf4([ki[vi] * di[vi] for vi in range_constexpr(4)]), acc_k
-                    )
+                    bjf = [
+                        kj[vi] * _exp2(_min(gr[vi] - gj[vi], cap))
+                        for vi in range_constexpr(4)
+                    ]
+                    bj = _bf4(bjf)
+                    # Training: bf16 hi + lo operands, as the off-diagonal Akk.
+                    if const_expr(not compact):
+                        bj_lo = _bf4(_lo4(bjf))
+                    aqf = [qi[vi] * di[vi] for vi in range_constexpr(4)]
+                    acc_q = _mfma(bj, _bf4(aqf), acc_q)
+                    if const_expr(not compact):
+                        acc_q = _mfma(bj_lo, _bf4(aqf), acc_q)
+                        acc_q = _mfma(bj, _bf4(_lo4(aqf)), acc_q)
+                    akf = [ki[vi] * di[vi] for vi in range_constexpr(4)]
+                    acc_k = _mfma(bj, _bf4(akf), acc_k)
+                    if const_expr(not compact):
+                        acc_k = _mfma(bj_lo, _bf4(akf), acc_k)
+                        acc_k = _mfma(bj, _bf4(_lo4(akf)), acc_k)
                 # Transposed as the off-diagonal tiles: row i, columns j0 .. j0 + 3.
                 i = wave * 16 + lr
                 j0 = wave * 16 + lk
