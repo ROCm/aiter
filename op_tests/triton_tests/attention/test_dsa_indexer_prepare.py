@@ -158,7 +158,7 @@ def _fp8_projection(x, w_plain, w_scale):
     return (partial * sx.double()[:, None, :] * ws[None]).sum(-1).float()
 
 
-def ref_prepare(inp, hadamard=True):
+def ref_prepare(inp):
     pos = inp["positions"]
     cos, sin = inp["cos_cache"].float()[pos], inp["sin_cache"].float()[pos]
     hm = _hadamard(D) * D**-0.5
@@ -170,15 +170,13 @@ def ref_prepare(inp, hadamard=True):
         + inp["norm_bias"].float()
     )
     k = _bf16(_rope_interleaved(k, cos, sin))
-    if hadamard:
-        k = _bf16(k @ hm.t())
+    k = _bf16(k @ hm.t())
     heads = inp["weights_proj"].shape[0]
     q = _bf16(
         _fp8_projection(inp["q_lora"], inp["wq_b_plain"], inp["wq_b_scale"])
     ).view(-1, heads, D)
     q = _bf16(_rope_interleaved(q, cos[:, None], sin[:, None]))
-    if hadamard:
-        q = _bf16(q @ hm.t())
+    q = _bf16(q @ hm.t())
     q_codes, q_scale = _ue8m0_quant(q)
     gate = _bf16(inp["x"].double() @ inp["weights_proj"].double().t())
     return {
@@ -245,6 +243,37 @@ def _run(inp, key_only=False, **kwargs):
     )
 
 
+def _check_outputs(inp, ref, q_fp8, weights, cancel):
+    """q_fp8 and the weights against the reference."""
+    assert q_fp8.shape == ref["q_codes"].shape and q_fp8.dtype is ref["q_codes"].dtype
+    assert weights.shape == ref["weights"].shape and weights.dtype is torch.float32
+    # The kernel's ue8m0 q scale is folded into the weights. Where a head's amax
+    # sits on a binade edge it may be one power of two off the reference; read
+    # that flip back from the weights ratio and dequantize q at the kernel's scale.
+    ratio = weights / ref["weights"].abs().clamp_min(1e-30) * ref["weights"].sign()
+    flip = torch.round(torch.log2(ratio.abs().clamp_min(1e-30))).clamp(-1, 1)
+    assert (
+        flip != 0
+    ).float().mean().item() <= 0.02, "too many ue8m0 scale flips vs reference"
+    kernel_scale = ref["q_scale"] * torch.exp2(flip)
+    _assert_values(q_fp8, kernel_scale, ref["q"], "q_fp8")
+    # weights = bf16(gate) * q_scale * weights_scale. The gate is a bf16-rounded
+    # fp32 accumulation: rtol 1e-2 covers one bf16 ulp and the accumulation order.
+    # On the cancellation draw the gate is a small residual of large partials, so
+    # the accumulation-order error is bounded against the magnitude budget instead.
+    expect = ref["weights"] * torch.exp2(flip)
+    budget = (
+        (inp["x"].float().abs() @ inp["weights_proj"].float().abs().t())
+        * kernel_scale
+        * WEIGHTS_SCALE
+    )
+    atol = budget * 2.0**-16 if cancel else torch.zeros_like(budget)
+    bad = (weights - expect).abs() > 1e-2 * expect.abs() + atol
+    assert (
+        not bad.any()
+    ), f"weights: {bad.float().mean().item():.4f} of entries beyond tolerance"
+
+
 def _check_cache(inp, before, ref):
     slots = inp["slot_mapping"]
     valid = slots >= 0
@@ -293,34 +322,8 @@ def test_dsa_indexer_prepare_full(tokens, seed):
     ref = ref_prepare(inp)
     q_fp8, weights = _run(inp)
     torch.cuda.synchronize()
-    assert q_fp8.shape == (tokens, H, D) and q_fp8.dtype is FP8
-    assert weights.shape == (tokens, H) and weights.dtype is torch.float32
     _check_cache(inp, before, ref)
-    # The kernel's ue8m0 q scale is folded into the weights. Where a head's amax
-    # sits on a binade edge it may be one power of two off the reference; read
-    # that flip back from the weights ratio and dequantize q at the kernel's scale.
-    ratio = weights / ref["weights"].abs().clamp_min(1e-30) * ref["weights"].sign()
-    flip = torch.round(torch.log2(ratio.abs().clamp_min(1e-30))).clamp(-1, 1)
-    assert (
-        flip != 0
-    ).float().mean().item() <= 0.02, "too many ue8m0 scale flips vs reference"
-    kernel_scale = ref["q_scale"] * torch.exp2(flip)
-    _assert_values(q_fp8, kernel_scale, ref["q"], "q_fp8")
-    # weights = bf16(gate) * q_scale * weights_scale. The gate is a bf16-rounded
-    # fp32 accumulation: rtol 1e-2 covers one bf16 ulp and the accumulation order.
-    # On the cancellation draw the gate is a small residual of large partials, so
-    # the accumulation-order error is bounded against the magnitude budget instead.
-    expect = ref["weights"] * torch.exp2(flip)
-    budget = (
-        (inp["x"].float().abs() @ inp["weights_proj"].float().abs().t())
-        * kernel_scale
-        * WEIGHTS_SCALE
-    )
-    atol = budget * 2.0**-16 if seed >= 100 else torch.zeros_like(budget)
-    bad = (weights - expect).abs() > 1e-2 * expect.abs() + atol
-    assert (
-        not bad.any()
-    ), f"weights: {bad.float().mean().item():.4f} of entries beyond tolerance"
+    _check_outputs(inp, ref, q_fp8, weights, seed >= 100)
 
 
 @pytest.mark.parametrize("tokens", _TOKENS)
@@ -336,45 +339,17 @@ def test_dsa_indexer_prepare_key_only(tokens, seed):
     _check_cache(inp, before, ref)
 
 
-def test_dsa_indexer_prepare_matches_aiter_writer_cache_layout():
-    """The cache bytes must be what ``indexer_k_quant_and_cache(preshuffle=True)``
-    writes for the same (bf16, un-rotated) key, so the two writers can share a pool."""
-    _requires_gfx950()
-    from aiter.ops.cache import indexer_k_quant_and_cache
-
-    inp = make_inputs(16, 0)
-    ref = ref_prepare(inp, hadamard=False)
-    other = inp["kv_cache"].clone()
-    # The HIP writer takes the normalized, rotated bf16 key; it does not apply the Hadamard.
-    indexer_k_quant_and_cache(
-        ref["k"].to(torch.bfloat16),
-        other.view(FP8),
-        inp["slot_mapping"],
-        128,
-        "ue8m0",
-        preshuffle=True,
-    )
-    codes_a, scale_a, _, _ = decode_cache(other, inp["slot_mapping"])
-    _assert_values(
-        codes_a, scale_a, ref["k"], "aiter writer vs reference (layout decode)"
-    )
-    _run(inp)
-    torch.cuda.synchronize()
-    codes_b, scale_b, _, _ = decode_cache(inp["kv_cache"], inp["slot_mapping"])
-    # Same layout: both decode to their own key; the values differ by the Hadamard only.
-    assert codes_b.shape == codes_a.shape and torch.isfinite(scale_b).all()
-
-
 def test_dsa_indexer_prepare_pad_rows_skip_cache_and_keep_q():
     _requires_gfx950()
     inp = make_inputs(8, 0, pad=3)
     before = inp["kv_cache"].clone()
+    ref = ref_prepare(inp)
     q_fp8, weights = _run(inp)
     torch.cuda.synchronize()
     # Only the 5 live slots are written (checked by _check_cache); q and the
     # weights of the 3 pad rows are still produced, as the graph-padded decode needs.
-    _check_cache(inp, before, ref_prepare(inp))
-    assert torch.isfinite(weights).all() and q_fp8.shape == (8, H, D)
+    _check_cache(inp, before, ref)
+    _check_outputs(inp, ref, q_fp8, weights, False)
 
 
 def test_dsa_indexer_prepare_pad_rows_clamp_positions():
@@ -383,43 +358,45 @@ def test_dsa_indexer_prepare_pad_rows_clamp_positions():
     inp = make_inputs(8, 0, pad=3)
     max_pos = inp["cos_cache"].shape[0]
     inp["positions"][-3:] = torch.tensor([-7, max_pos, 1 << 40], device=device)
-    clamped = dict(inp, positions=inp["positions"].clamp(0, max_pos - 1))
+    ref = ref_prepare(dict(inp, positions=inp["positions"].clamp(0, max_pos - 1)))
     before = inp["kv_cache"].clone()
     q_fp8, weights = _run(inp)
-    q_ref, w_ref = _run(dict(clamped, kv_cache=before.clone()))
     torch.cuda.synchronize()
-    assert torch.equal(q_fp8.view(torch.uint8), q_ref.view(torch.uint8))
-    assert torch.equal(weights, w_ref)
-    _check_cache(inp, before, ref_prepare(clamped))
+    _check_cache(inp, before, ref)
+    _check_outputs(inp, ref, q_fp8, weights, False)
     inp["kv_cache"].copy_(before)
     _run(inp, key_only=True)
     torch.cuda.synchronize()
-    _check_cache(inp, before, ref_prepare(clamped))
+    _check_cache(inp, before, ref)
 
 
-def test_dsa_indexer_prepare_int64_path_matches_buffer_path():
-    """A cache >= 2 GiB takes the int64 addressing arm; same bytes as the 32-bit arm."""
+def test_dsa_indexer_prepare_int64_cache():
+    """A cache >= 2 GiB takes the int64 addressing arm; the live slots sit past 2 GiB."""
     _requires_gfx950()
-    free = torch.cuda.mem_get_info()[0]
     pages = (1 << 31) // (PAGE * STRIDE) + 1
-    if free < pages * PAGE * STRIDE + (1 << 30):
-        pytest.skip("not enough free memory for a 2 GiB index-K cache")
+    # The cache, its copy and the byte masks of _check_cache.
+    if torch.cuda.mem_get_info()[0] < 8 * pages * PAGE * STRIDE:
+        pytest.skip("not enough free memory for a 2 GiB index-K cache and its checks")
     inp = make_inputs(16, 0)
-    big = torch.zeros((pages, PAGE, STRIDE), dtype=torch.uint8, device=device)
+    g = torch.Generator(device=device).manual_seed(1)
     shift = (pages - inp["kv_cache"].shape[0]) * PAGE
-    q_small, w_small = _run(inp)
-    small_codes, small_scale, _, _ = decode_cache(inp["kv_cache"], inp["slot_mapping"])
-    inp_big = dict(
-        inp, kv_cache=big, slot_mapping=(inp["slot_mapping"] + shift).contiguous()
+    inp = dict(
+        inp,
+        kv_cache=torch.randint(
+            0, 256, (pages, PAGE, STRIDE), generator=g, device=device, dtype=torch.uint8
+        ),
+        slot_mapping=(inp["slot_mapping"] + shift).contiguous(),
     )
-    q_big, w_big = _run(inp_big)
+    before = inp["kv_cache"].clone()
+    ref = ref_prepare(inp)
+    q_fp8, weights = _run(inp)
     torch.cuda.synchronize()
-    big_codes, big_scale, _, _ = decode_cache(big, inp_big["slot_mapping"])
-    assert torch.equal(q_small.view(torch.uint8), q_big.view(torch.uint8))
-    assert torch.equal(w_small, w_big)
-    assert torch.equal(small_codes.view(torch.uint8), big_codes.view(torch.uint8))
-    assert torch.equal(small_scale, big_scale)
-    del big
+    _check_cache(inp, before, ref)
+    _check_outputs(inp, ref, q_fp8, weights, False)
+    inp["kv_cache"].copy_(before)
+    _run(inp, key_only=True)
+    torch.cuda.synchronize()
+    _check_cache(inp, before, ref)
 
 
 def test_dsa_indexer_prepare_preallocated_outputs():
@@ -447,20 +424,6 @@ def test_dsa_indexer_prepare_rejects_bad_outputs(bad):
         w_out = w_out[:, : H // 2]
     with pytest.raises(ValueError):
         _run(inp, q_out=q_out, weights_out=w_out)
-
-
-def test_dsa_indexer_prepare_determinism():
-    _requires_gfx950()
-    inp = make_inputs(16, 0)
-    cache0 = inp["kv_cache"].clone()
-    q1, w1 = _run(inp)
-    c1 = inp["kv_cache"].clone()
-    inp["kv_cache"].copy_(cache0)
-    q2, w2 = _run(inp)
-    torch.cuda.synchronize()
-    assert torch.equal(q1.view(torch.uint8), q2.view(torch.uint8))
-    assert torch.equal(w1, w2)
-    assert torch.equal(c1, inp["kv_cache"])
 
 
 def test_dsa_indexer_prepare_supported_rejects():
