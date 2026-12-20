@@ -1,0 +1,8 @@
+{
+    "any": {
+        "BLOCK_SIZE_N": 4,
+        "NUM_KSPLIT": 2,
+        "num_warps": 4,
+        "reduce_num_warps": 8
+    }
+}

@@ -38,6 +38,8 @@ def _gemm_splitk_reduce_kernel(
     activation: tl.constexpr,
     use_activation: tl.constexpr,
     KERNEL_NAME: tl.constexpr = "_gemm_splitk_reduce_kernel",
+    scale_ptr=None,
+    FP8_MAX: tl.constexpr = None,
 ):
     tl.assume(stride_c_in_k > 0)
     tl.assume(stride_c_in_m > 0)
@@ -77,6 +79,25 @@ def _gemm_splitk_reduce_kernel(
 
     if use_activation:
         c = activation(c)
+
+    if scale_ptr is not None:
+        # The tile must span one full row. Match the BF16 GEMM rounding
+        # and reciprocal in dynamic_per_token_scaled_quant.
+        tl.static_assert(BLOCK_SIZE_M == 1)
+        y = tl.reshape(c, (BLOCK_SIZE_N,)).to(tl.bfloat16).to(tl.float32)
+        amax = tl.max(tl.abs(y), axis=0)
+        scale = amax * (1.0 / FP8_MAX)
+        inv_scale = tl.inline_asm_elementwise(
+            "v_rcp_f32 $0, $1",
+            constraints="=v,v",
+            args=[scale],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+        q = tl.where(amax > 0.0, y * inv_scale, 0.0)
+        c = tl.minimum(tl.maximum(q, -FP8_MAX), FP8_MAX)[None, :]
+        tl.store(scale_ptr + pid_m, scale)
 
     c = c.to(c_out_ptr.type.element_ty)
 
