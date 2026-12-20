@@ -2956,7 +2956,8 @@ def _hd128_recipe_args(recipe):
 
 def _pin_per_tensor_scale(x, channel=0):
     """Make row (b, 0, 0) of every batch 128 * e_channel: the largest value of each batch, also
-    after FP8's Hadamard rotation (11.3 in every lane), so per-tensor scales are one batch's."""
+    after FP8's Hadamard rotation (11.3 in every lane), so per-tensor scales are one batch's.
+    """
     x[:, 0, 0] = 0
     x[:, 0, 0, channel] = 128.0
 
