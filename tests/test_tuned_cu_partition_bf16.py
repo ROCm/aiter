@@ -34,7 +34,7 @@ TABLE = {
 def node(monkeypatch):
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", DEVICES.get)
     monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(chip_info, "_current_device", lambda: 1)
     monkeypatch.setattr(tuned_gemm, "get_GEMM_A16W16_config_", lambda: TABLE)
     monkeypatch.setattr(tuned_gemm, "get_padded_m", lambda m, n, k, gl: 64)
     monkeypatch.setattr(tuned_gemm, "gemm_a16w16_asm_has_kernel", lambda *_: 1)
@@ -65,7 +65,7 @@ def test_cached_lookup_follows_the_current_device(monkeypatch):
     devices = {0: (128,), 1: (128, 256)}
     current = [1]
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
+    monkeypatch.setattr(chip_info, "_current_device", lambda: current[0])
     row = {"libtype": "asm", "kernelName": "full"}
     table = {bf16_key(256, 64, 4096, "gfx950"): row}
     monkeypatch.setattr(tuned_gemm, "get_GEMM_A16W16_config_", lambda: table)

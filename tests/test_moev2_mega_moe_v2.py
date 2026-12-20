@@ -28,6 +28,7 @@ requires_mori = pytest.mark.skipif(not HAS_MORI, reason="needs mori")
 import flydsl.expr as fx
 from moe_dispatch.differential import moev2_mode
 
+from aiter.aot.flydsl import mega_moe as aot
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.moev2 import engine as eng
 from aiter.moev2 import paths
@@ -582,18 +583,24 @@ def device(monkeypatch):
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
 
 
+def _plan_routes(plans, plan, mtpr):
+    """The `route` each bucket's plan names, checked against the bundle plan's route for its max_tokens."""
+    routes = {
+        b: p.description.split("route=")[1].split(",")[0] for b, p in plans.items()
+    }
+    for b, route in routes.items():
+        kind, capacity = plan.route_for(min(b, mtpr))
+        assert route == f"{kind}:{capacity}", (b, route)
+    return routes
+
+
 def test_template_plans(device):
     template = _v4_template(8192, routed=True)
     plan = template.bundle_plan()
     assert plan.small_m_mtprs == (256, 512) and plan.large_m
     assert not plan.fixed_slot_dispatch
     plans = {b: template.resolve(b, False) for b in eng.buckets(8192)}
-    routes = {
-        b: p.description.split("route=")[1].split(",")[0] for b, p in plans.items()
-    }
-    for b, route in routes.items():
-        kind, capacity = plan.route_for(min(b, 8192))
-        assert route == f"{kind}:{capacity}", (b, route)
+    routes = _plan_routes(plans, plan, 8192)
     assert routes[1] == "small_m:256" and routes[8192] == "large_m:8192"
     assert {routes[b] for b in plans if 256 < b <= 512} == {"small_m:512"}
     assert plans[1].stateful[0] is plans[8192].stateful[0]
@@ -1003,6 +1010,75 @@ def test_prepare_refuses_an_instance_unlike_the_plans(streams, device, monkeypat
     )
     with pytest.raises(Exception, match="the plans were resolved for"):
         _engine(template, [], small=(256,))
+
+
+# EP8 Kimi-K3 (a FUSED_ONLY_LAYOUTS layout): top-16, SiTUv2.
+K3_TEMPLATE = {
+    "world_size": 8,
+    "model_dim": 3584,
+    "inter_dim": 3072,
+    "experts": 896,
+    "topk": 16,
+    "act": aot.K3_ACT,
+    "situ_beta": aot.K3_SITU_BETA,
+    "situ_linear_beta": aot.K3_SITU_LINEAR_BETA,
+    "routed": True,
+}
+
+
+@pytest.mark.parametrize("mtpr", [8192, 16384, 32768])
+def test_template_k3_routes_are_fused(device, mtpr):
+    """On EP8 Kimi-K3 each bucket's plan names a fused route (K3 takes no staged
+    route): the small-input route up to 512 tokens, above it the large-input route at
+    the instance capacity."""
+    template = path.MegaMoEV2Template(
+        _meta_weights(112, model=3584, inter=3072),
+        max_tokens_per_rank=mtpr,
+        **K3_TEMPLATE,
+    )
+    plan = template.bundle_plan()
+    assert plan.large_m and plan.fused_only
+    plans = {b: template.resolve(b, False) for b in eng.buckets(mtpr)}
+    for b, route in _plan_routes(plans, plan, mtpr).items():
+        if b <= 512:
+            assert route == f"small_m:{256 if b <= 256 else 512}", b
+        else:
+            assert route == f"large_m:{mtpr}", b
+
+
+def test_template_k3_unrouted_small_m_matches_the_instance(device):
+    """An EP8 Kimi-K3 template without `routed` but with pinned small-input capacities
+    is a fused_only plan (fused routes, no staged route): its buckets pass no
+    max_tokens, and their route is the instance's for a call without max_tokens
+    (`route_for_call`), the small-input route, not the staged one."""
+    template = path.MegaMoEV2Template(
+        _meta_weights(112, model=3584, inter=3072),
+        max_tokens_per_rank=512,
+        small_m_mtprs=(512,),
+        **{**K3_TEMPLATE, "routed": False},
+    )
+    plan = template.bundle_plan()
+    assert plan.fused_only and not plan.large_m
+    assert plan.route_for_call(None) == (cfg.ROUTE_SMALL_M, 512)
+    plans = {b: template.resolve(b, False) for b in eng.buckets(512)}
+    assert set(_plan_routes(plans, plan, 512).values()) == {"small_m:512"}
+
+
+def test_engine_builds_the_k3_plan(streams, device, monkeypatch):
+    """The segment constructs the EP8 Kimi-K3 instance the plans were resolved for, so
+    prepare succeeds."""
+    monkeypatch.setattr("torch.distributed.all_gather_object", _gather)
+    template = path.MegaMoEV2Template(
+        _cpu_weights(112, 3584, 3072),
+        max_tokens_per_rank=2048,
+        **K3_TEMPLATE,
+    )
+    built = []
+    engine = _engine(template, built)
+    (mega,) = built
+    assert mega._bundle_plan == template.bundle_plan()
+    assert mega._bundle_plan.large_m and mega._bundle_plan.fused_only
+    engine.release()
 
 
 def test_template_checks_the_weights_against_the_geometry():

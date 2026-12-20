@@ -97,8 +97,8 @@ class TestBpreshuffleAsmMissFallsBackToFlydsl(unittest.TestCase):
         K = self.K if K is None else K
         calls = []
 
-        def fake_has_kernel(n, bpreshuffle, add_bias):
-            calls.append((n, bpreshuffle, add_bias))
+        def fake_has_kernel(arch, n, bpreshuffle, add_bias):
+            calls.append((arch, n, bpreshuffle, add_bias))
             return has_kernel
 
         for p in (
@@ -113,7 +113,7 @@ class TestBpreshuffleAsmMissFallsBackToFlydsl(unittest.TestCase):
         config = tuned.get_GEMM_A16W16_config(
             M, self.N, K, bias, BF16, otype, False, True, gfx, 256
         )
-        self.assertEqual(calls, [(self.N, True, bias)])
+        self.assertEqual(calls, [(gfx, self.N, True, bias)])
         return config
 
     def _assert_flydsl(self, config, tile, policy):

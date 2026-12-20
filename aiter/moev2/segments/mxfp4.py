@@ -60,6 +60,7 @@ from .flydsl import (
     _flydsl_stage2_wrapper,
     _flydsl_v2_stage2_wrapper,
     _needs_swiglu_bias_support,
+    _stage1_inter_dim_pad,
 )
 from .mxmoe import (
     _is_inline_sort_cfg,
@@ -249,8 +250,33 @@ TUNED_ROW_ACTIVATIONS = (
 
 def mxfp4_row_rejection(p, row) -> RowRejection | None:
     """The legacy `get_2stage_cfgs` checks, in its order, that discard a tuned row with
-    an Opus, FlyDSL or MXMOE kernel. (Its stage 2 checks are with `cktile.gemm2` and
-    `opus.gemm2`, its post-reduction check with the resolver.)"""
+    an Opus, FlyDSL or MXMOE kernel (`_legacy_row_rejection`), then one it lacks: a
+    FlyDSL row for fp4 activations on weights not preshuffled (5.158), but for an
+    inline-sort one, which legacy discards when it runs the call. (With other
+    activations the default heuristics are no better on such weights: 5.160.)"""
+    rejection = _legacy_row_rejection(p, row)
+    if rejection is not None:
+        return rejection
+    kn1, kn2 = _row_names(row)
+    if (
+        p.quant_type == QuantType.per_1x32
+        and p.act_in.dtype == p.w1.dtype == dtypes.fp4x2
+        and not p.any_shuffled
+        and (kn1.startswith("flydsl_") or kn2.startswith("flydsl_"))
+        and not _is_inline_sort_cfg(kn1, kn2)
+    ):
+        return RowRejection(
+            f"[fused_moe] discarding FlyDSL tuned config for {p.log_keys()}: its "
+            "kernels read preshuffled weights, and w1/w2 are not tagged "
+            "is_shuffled=True (weights preshuffled but untagged, e.g. after a tensor "
+            "copy, are read as row-major: re-tag them); using default heuristics"
+        )
+    return None
+
+
+def _legacy_row_rejection(p, row) -> RowRejection | None:
+    """The legacy checks of `mxfp4_row_rejection`. (Its stage 2 checks are with
+    `cktile.gemm2` and `opus.gemm2`, its post-reduction check with the resolver.)"""
     kn1, kn2 = _row_names(row)
     activation = p.activation.activation
     inline = _is_inline_sort_cfg(kn1, kn2)
@@ -1015,11 +1041,22 @@ class _FlydslStage1(Stage1):
         return {"tuned": True}
 
     def build(self, p, params):
+        # As in legacy: a tuned row gets the pad its stage 2 skips, the untuned
+        # fallbacks the full pad.
+        if params.get("tuned", False):
+            inter_dim_pad = _stage1_inter_dim_pad(
+                params.kernel2,
+                p.shape.inter_dim,
+                p.layout.intermediate_pad,
+                "bias2" in p.features,
+            )
+        else:
+            inter_dim_pad = p.layout.intermediate_pad
         return functools.partial(
             _flydsl_stage1_wrapper,
             kernelName=params.kernel,
             activation=p.activation.activation,
-            inter_dim_pad=p.layout.intermediate_pad,
+            inter_dim_pad=inter_dim_pad,
             model_dim_pad=p.layout.hidden_pad,
         )
 
