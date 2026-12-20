@@ -9,7 +9,7 @@ import torch
 import aiter
 from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
 from aiter.ops import gemm_op_a8w8 as g
-from aiter.ops.custom import gemm_a8w8_blockscale_small_m
+from aiter.ops.asm.gemm_a8w8_blockscale_small_m import gemm_a8w8_blockscale_small_m
 from aiter.utility import dtypes
 
 torch.set_default_device("cuda")

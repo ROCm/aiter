@@ -33,13 +33,3 @@ def wvSplitKQ(
     scale_b: Tensor,
     CuCount: int,
 ) -> None: ...
-
-
-@compile_ops("module_custom", develop=True)
-def gemm_a8w8_blockscale_small_m(
-    XQ: Tensor,
-    WQ: Tensor,
-    x_scale: Tensor,
-    w_scale: Tensor,
-    Y: Tensor,
-) -> None: ...

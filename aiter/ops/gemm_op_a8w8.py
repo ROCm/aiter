@@ -36,7 +36,7 @@ from ..ops.gemm_op_common import (
 from ..plugin import route as _route
 from ..utility import dtypes
 from ..utility.graph_alloc import capture_scoped_cache, persistent_alloc
-from .custom import gemm_a8w8_blockscale_small_m
+from .asm.gemm_a8w8_blockscale_small_m import gemm_a8w8_blockscale_small_m
 from .mxfp8fp4gemm_common import (
     _MXFP8_GEMM_CONFIG_KEYS,
     get_mxfp8_asm_dir,
@@ -1956,6 +1956,8 @@ def _blockscale_small_m_eligible(XQ, WQ, x_scale, w_scale, dtype) -> bool:
         and (n, k) in BLOCKSCALE_SMALL_M_NK
         and dtype == dtypes.bf16
         and XQ.dtype == WQ.dtype == dtypes.fp8
+        and XQ.is_cuda
+        and WQ.device == x_scale.device == w_scale.device == XQ.device
         and x_scale.dtype == w_scale.dtype == dtypes.fp32
         and WQ.shape[1] == k
         and tuple(x_scale.shape) == (m, k // 128)

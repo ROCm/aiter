@@ -25,10 +25,4 @@ void wvSplitKQ(aiter_tensor_t& in_a,
                aiter_tensor_t& scale_a,
                aiter_tensor_t& scale_b,
                const int64_t CuCount);
-
-void gemm_a8w8_blockscale_small_m(aiter_tensor_t& XQ,
-                                  aiter_tensor_t& WQ,
-                                  aiter_tensor_t& x_scale,
-                                  aiter_tensor_t& w_scale,
-                                  aiter_tensor_t& Y);
 } // namespace aiter

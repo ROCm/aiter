@@ -185,52 +185,6 @@ void wvSplitKQ(aiter_tensor_t& in_a,
                out_c.dtype());
 }
 
-void gemm_a8w8_blockscale_small_m_(const void* xq,
-                                   const float* x_scale,
-                                   int64_t xs_row,
-                                   int64_t xs_col,
-                                   const void* wq,
-                                   const float* w_scale,
-                                   void* y,
-                                   const int M,
-                                   const int N,
-                                   const int K,
-                                   hipStream_t stream);
-void gemm_a8w8_blockscale_small_m(aiter_tensor_t& XQ,
-                                  aiter_tensor_t& WQ,
-                                  aiter_tensor_t& x_scale,
-                                  aiter_tensor_t& w_scale,
-                                  aiter_tensor_t& Y)
-{
-    aiter_detail::AiterThrowGuard throw_guard;
-    const int64_t M = XQ.size(0), K = XQ.size(1), N = WQ.size(0);
-    AITER_CHECK(XQ.dtype() == AITER_DTYPE_fp8 && WQ.dtype() == AITER_DTYPE_fp8, "XQ, WQ must be fp8");
-    AITER_CHECK(x_scale.dtype() == AITER_DTYPE_fp32 && w_scale.dtype() == AITER_DTYPE_fp32,
-                "x_scale, w_scale must be fp32");
-    AITER_CHECK(Y.dtype() == AITER_DTYPE_bf16, "Y must be bf16");
-    AITER_CHECK(M >= 1 && M <= 16, "M must be 1..16");
-    AITER_CHECK(K == 4096, "K must be 4096");
-    AITER_CHECK(N % 128 == 0 && WQ.size(1) == K, "WQ must be [N, K] with N % 128 == 0");
-    AITER_CHECK(XQ.is_contiguous() && WQ.is_contiguous() && Y.is_contiguous(), "XQ, WQ, Y must be contiguous");
-    AITER_CHECK(Y.size(0) == M && Y.size(1) == N, "Y must be [M, N]");
-    AITER_CHECK(x_scale.is_contiguous() && x_scale.size(0) == M && x_scale.size(1) == K / 128,
-                "x_scale must be contiguous [M, K / 128]");
-    AITER_CHECK(w_scale.is_contiguous() && w_scale.size(0) == N / 128 && w_scale.size(1) == K / 128,
-                "w_scale must be contiguous [N / 128, K / 128]");
-    HipDeviceGuard device_guard(XQ.device_id);
-    gemm_a8w8_blockscale_small_m_(XQ.data_ptr(),
-                                  reinterpret_cast<const float*>(x_scale.data_ptr()),
-                                  x_scale.stride(0),
-                                  x_scale.stride(1),
-                                  WQ.data_ptr(),
-                                  reinterpret_cast<const float*>(w_scale.data_ptr()),
-                                  Y.data_ptr(),
-                                  M,
-                                  N,
-                                  K,
-                                  aiter::getCurrentHIPStream());
-}
-
 void LLGemmZZ(void* in_a,
               void* in_b,
               void* out_c,
