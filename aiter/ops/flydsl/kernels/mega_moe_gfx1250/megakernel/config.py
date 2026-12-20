@@ -59,10 +59,6 @@ SLOTS_RECV_BY_SHAPE = {
 SLOTS_RECV_PLACED = {
     (7168, 2048): 768,  # DeepSeek-R1
     (5120, 2304): 3072,  # DSV4.1 Flash
-    # Real 2-node EP8, IOD-placed (48 experts a rank), slots 64-row tile /
-    # compact 128-row tile, us a layer: 384 tokens per rank 142.0 / 160.4,
-    # 448 154.1 / 168.0; at 512 compact wins (172.9).
-    (5120, 2304, 8): 3584,  # DSV4.1 Flash, EP8
     (3584, 3072): 3072,  # Kimi-K3
     None: 1024,
 }
@@ -336,8 +332,8 @@ SLOTS_WEIGHT_TDM_TOKENS = {
     (5120, 2304, 4): 512,  # DSV4.1 Flash, EP4
     # Real 2-node EP8, (0, 0) -> (1, 1): 16 tokens per rank 111.4 -> 109.5,
     # 32 116.6 -> 113.1, 64 119.8 -> 115.9, 128 124.6 -> 120.1, 256 (64-row
-    # tile) 136.6 -> 133.4, 384 148.9 -> 146.1; IOD-placed serves up to 448.
-    (5120, 2304, 8): 448,  # DSV4.1 Flash, EP8
+    # tile) 136.6 -> 133.4, 384 148.9 -> 146.1.
+    (5120, 2304, 8): 384,  # DSV4.1 Flash, EP8
     None: 0,
 }
 #: The fewest tokens in a step for slots' W1 prefetch while the plan is
