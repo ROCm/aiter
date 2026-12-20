@@ -1440,6 +1440,14 @@ def flydsl_unified_attention(
             # Resident WGs per CU: 3 (waves_per_eu in the builder).
             slots = 3 * target_num_prgms
             splits = _packed_kv_splits(num_wgs, int(max_seqlen_k), slots)
+            # Split-KV binds the workspace and the combine grid to this call's
+            # max_seqlen_q, but a replay may redistribute the same total rows over
+            # other lengths and leave rows unwritten. A capture keeps the single-pass
+            # body, which reads the lengths on the device.
+            if splits > 1:
+                with torch.cuda.device(q.device):
+                    if torch.cuda.is_current_stream_capturing():
+                        splits = 1
             # The workspace is sized by num_seqs * max_seqlen_q, not the token count,
             # so one long sequence among short ones can ask for gigabytes (and pass
             # the 32-bit buffer offsets). Past the fp8 cap the call stays single-pass,

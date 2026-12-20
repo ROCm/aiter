@@ -1406,21 +1406,41 @@ def check_bucket_crossings(dtype):
                 )
 
 
-def check_uniform_capture_ragged_replay(dtype):
+def check_uniform_capture_ragged_replay(dtype, kv_lens=(300, 777, 100, 2048)):
     """A graph captured on a uniform batch compiles the interleaved (rank-major)
     q-block order. The kernel re-checks uniformity on the device, so replaying the
-    graph with a ragged cu_seqlens_q of the same total must stay correct."""
-    kv_lens = [300, 777, 100, 2048]
+    graph with a ragged cu_seqlens_q of the same total must stay correct. A context
+    of 128 tiles or more is deep enough for the router to split over KV outside a
+    capture; the capture must keep the single-pass body, whose split workspace and
+    combine grid would be bound to the captured max_seqlen_q."""
     capture_lens, replay_lens = [32] * 4, [64, 16, 32, 16]
     for layout in LAYOUTS:
         case = make_case(capture_lens, kv_lens, dtype, causal=True)
         linear = dict(case)  # the reference reads the linear pools
         apply_layout(case, layout)
         call = partial(ua.unified_attention, **case, backend="flydsl")
-        call()  # warm the kernel outside capture
+        with mock.patch.object(
+            _kernels(), "_get_kernel", wraps=_kernels()._get_kernel
+        ) as launchers:
+            call()  # warm the kernel outside capture
+        eager_splits = max(
+            c.kwargs.get("num_kv_splits", 1) for c in launchers.call_args_list
+        )
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        with (
+            mock.patch.object(
+                _kernels(), "_get_kernel", wraps=_kernels()._get_kernel
+            ) as launchers,
+            torch.cuda.graph(graph),
+        ):
             call()
+        captured_splits = max(
+            c.kwargs.get("num_kv_splits", 1) for c in launchers.call_args_list
+        )
+        # Only bf16 output splits; the deep context makes the eager call do so, so
+        # that the capture guard is what keeps the graph single-pass.
+        assert (eager_splits > 1) == (dtype == dtypes.bf16 and max(kv_lens) >= 8192)
+        assert captured_splits == 1, f"capture launched {captured_splits} KV splits"
         for lens in (capture_lens, replay_lens):
             case["cu_seqlens_q"].copy_(
                 torch.tensor(
@@ -1804,6 +1824,7 @@ def main():
         check_auto_precheck(dtype)
         check_bucket_crossings(dtype)
         check_uniform_capture_ragged_replay(dtype)
+        check_uniform_capture_ragged_replay(dtype, kv_lens=(300, 777, 100, 8192))
     # None of these depends on the sweep dtype (fp8_extend serves bf16 out only).
     # Run them all before failing, so one defect does not hide the others.
     failures = []
