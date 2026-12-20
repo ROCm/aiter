@@ -8,10 +8,9 @@ arch and dtype: gfx950 fp8 to ``kernels/fmha_gfx950``, gfx1250 bf16/f16 to the
 m32x8 prefill kernel, anything else ``None`` so the caller falls through to
 CK/Triton.
 
-``flydsl_mha_varlen_fwd`` serves ``flash_attn_varlen_func`` on gfx950 for the
-forward-only bf16/f16 calls that would otherwise reach CK
-(``kernels/varlen_fwd_gfx950.py``), and returns ``None`` for the rest;
-``flydsl_flash_attn_varlen_fwd`` hands it every gfx950 bf16/f16 call.
+``flydsl_mha_varlen_fwd`` is the gfx950 fallback after OPUS, mha_v4 THD and
+ASM v3. It launches ``kernels/varlen_fwd_gfx950.py`` for BF16/FP16 and
+``kernels/fp8_pertensor_fwd_gfx950.py`` for E4M3 with BF16 output.
 
 ``flydsl_mha_fwd`` implements the gfx950 batch-mode fallback, including
 direct calls to ``mha_fwd``, after the native, OPUS and ASM paths.
@@ -35,11 +34,13 @@ from __future__ import annotations
 import math
 import os
 import warnings
-from functools import lru_cache
+from functools import cache, lru_cache
 
 import torch
 import torch.nn.functional as F
 
+from ...jit.utils import chip_info
+from ...utility.graph_alloc import capture_scoped_cache, persistent_alloc
 from .fmha_bwd_gfx942 import flash_attn_varlen_bwd_gfx942
 from .fmha_utils import GFX1201_BUFFER_MAX_BYTES, storage_overlaps
 from .kernels.fmha_gfx1201.flash_attn_func import (
@@ -77,6 +78,8 @@ from .kernels.fmha_gfx1250.fmha_fwd_prefill_a16w16_m32x8 import (
 from .kernels.fmha_gfx1250.fmha_fwd_prefill_a16w16_m32x8 import (
     flash_attn_varlen_m32x8 as flash_attn_varlen_a16w16_gfx1250,
 )
+from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
+from .kernels.varlen_fwd_gfx950 import build_varlen_fwd
 
 __all__ = [
     "flydsl_flash_attn_batch_fwd",
@@ -1234,6 +1237,347 @@ def flydsl_mha_batch_prefill(
 _VARLEN_GFX950_DTYPES = (torch.bfloat16, torch.float16)
 
 
+@cache
+def _varlen_cus(device):
+    """Compute units of ``device``; get_device_properties takes about 1 us."""
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+@cache
+def _varlen_spare_outputs(device):
+    """The LSE, dropout mask and RNG state returned for outputs a call does not
+    compute: two empty tensors and CK's unused (2,) int64 state.
+
+    Shared by every call on ``device``, they save three 1 us allocations. Nothing
+    writes them: the kernel gets no pointer to them, and the empty ones have no
+    element. Made outside inference mode, so autograd can save the RNG state.
+    """
+    with torch.inference_mode(False):
+        return (
+            torch.empty(0, dtype=torch.float32, device=device),
+            torch.empty(0, dtype=torch.float32, device=device),
+            torch.empty(2, dtype=torch.int64, device=device),
+        )
+
+
+def _varlen_unused_outputs(q, device):
+    # A fake tensor or dispatch mode would turn the cached tensors into fakes.
+    if type(q) is torch.Tensor and not torch._C._len_torch_dispatch_stack():
+        return _varlen_spare_outputs(device)
+    return (
+        q.new_empty(0, dtype=torch.float32),
+        q.new_empty(0, dtype=torch.float32),
+        q.new_empty(2, dtype=torch.int64),
+    )
+
+
+def _varlen_rng_state(device, increment):
+    """Use CK's generator increment and save the seed/offset for its backward."""
+    generator = torch.cuda.default_generators[device.index]
+    reserve = getattr(torch.ops.inductor_prims, "inductor_reserve_rng_state", None)
+    if reserve is not None:
+        seed, offset, intra = reserve(generator, increment)
+        # The capture-relative offset is a host scalar on torch 2.13.
+        delta = intra.item() if intra.device.type == "cpu" else intra
+        return torch.cat((seed, offset + delta))
+    # Older PyTorch lacks the graph-safe generator reservation. Draw a
+    # device seed so graph replays and concurrent calls get independent masks.
+    return torch.empty(2, dtype=torch.int64, device=device).random_()
+
+
+def _varlen_layout(t, alignment=1):
+    """Keep directly addressable rows, including expanded and singleton axes."""
+    if t is None:
+        return None
+    strides = t.stride()
+    if any(s > _INT32_MAX or s % alignment for s in strides[:-1]):
+        # An arbitrary stride on a size-one axis contributes zero to every
+        # address. Canonicalize it without copying the whole KV cache.
+        strides = tuple(
+            0 if n == 1 else s for n, s in zip(t.shape[:-1], strides[:-1])
+        ) + (strides[-1],)
+        if any(s > _INT32_MAX or s % alignment for s in strides[:-1]):
+            return t.clone(memory_format=torch.contiguous_format)
+        t = t.as_strided(t.shape, strides)
+    if strides[-1] != 1 or t.data_ptr() % (alignment * t.element_size()):
+        return t.clone(memory_format=torch.contiguous_format)
+    return t
+
+
+@capture_scoped_cache
+def _fp8_fwd_one(device):
+    """The descale of a call with no descales: 1, on ``device``."""
+    with persistent_alloc(device):
+        return torch.ones(1, dtype=torch.float32, device=device)
+
+
+def _fp8_fwd_descales(q, descales, batch, num_kv_heads):
+    """The descales of the fp8 forward as fp32 tensors on q's device, and the
+    (batch, kv head) strides of one value.
+
+    A descale is one value (a tensor of one element or a number), or one value for
+    each (batch, kv head). Three missing descales default to 1.
+    """
+    missing = sum(d is None for d in descales)
+    if missing == 3:
+        one = _fp8_fwd_one(q.device)
+        return (one, one, one), (0, 0)
+    if missing:
+        raise ValueError(
+            "q_descale, k_descale, v_descale must be all provided or all not provided"
+        )
+    device = q.device
+    per_head = False
+    vals = []
+    for d in descales:
+        # The usual call has fp32 tensors on the device: no conversion call.
+        if not (
+            isinstance(d, torch.Tensor)
+            and d.dtype == torch.float32
+            and d.device == device
+        ):
+            d = torch.as_tensor(d, dtype=torch.float32, device=device)
+        if d.numel() != 1:
+            if tuple(d.shape) != (batch, num_kv_heads):
+                raise ValueError(
+                    "a descale must have one element or the shape (batch, kv heads) "
+                    f"= {(batch, num_kv_heads)}, got {tuple(d.shape)}"
+                )
+            per_head = True
+        vals.append(d)
+    if not per_head:
+        return vals, (0, 0)
+    shape = (batch, num_kv_heads)
+    vals = [
+        (d.reshape(1, 1).expand(shape) if d.numel() == 1 else d).contiguous()
+        for d in vals
+    ]
+    return vals, (num_kv_heads, 1)
+
+
+def _launch_fp8_varlen_fwd(
+    q,
+    k,
+    v,
+    out,
+    lse,
+    randval,
+    rng_state,
+    cu_q,
+    cu_k,
+    start_q,
+    start_k,
+    max_seqlen_q,
+    max_seqlen_k,
+    *,
+    descales,
+    softmax_scale,
+    softcap,
+    softsign,
+    left,
+    right,
+    sink_size,
+    sink_ptr,
+    bias,
+    alibi_slopes,
+    block_table,
+    dropout_p,
+):
+    """Launch the native gfx950 E4M3 kernel with packed Q and packed or paged KV."""
+    from .kernels.fp8_pertensor_fwd_gfx950 import (
+        LDS_BYTES,
+        build_fp8_pertensor_fwd,
+        lds_bytes,
+    )
+
+    rows, num_heads, kd = q.shape
+    num_kv_heads, kdv = v.shape[-2:]
+    batch = cu_q.numel() - 1
+    if lds_bytes(kd, kdv, dropout_p > 0.0) > LDS_BYTES:
+        raise ValueError(f"FP8 head dims {kd} + {kdv} exceed gfx950 LDS capacity")
+
+    descales, d_strides = _fp8_fwd_descales(q, descales, batch, num_kv_heads)
+    if dropout_p:
+        # Apply the dropout rescaling once, together with the V descale.
+        descales = (*descales[:2], descales[2] * (1.0 / (1.0 - dropout_p)))
+    bias_mode = ""
+    bias_strides = (0, 0, 0)
+    if bias is not None:
+        bias_mode = "elementwise"
+        bias = bias.float()
+        bias_strides = (0, bias.stride(0), bias.shape[1])
+    elif alibi_slopes is not None:
+        bias_mode = "alibi_vertical" if left < 0 and right == 0 else "alibi"
+        bias = alibi_slopes
+        bias_strides = (bias.stride(0) if bias.dim() == 2 else 0, 0, 0)
+    paged = block_table is not None
+
+    # A 32-row wave consumes 64 keys per MFMA, a 16-row wave needs 128.
+    # Use larger Q tiles only when the grid can still occupy the device.
+    block_m, block_n = 64, 128
+    rescale_margin = 0
+    kv_load = "global"
+    cus = _varlen_cus(q.device)
+    if (
+        kd <= 64
+        and kdv <= 64
+        and not dropout_p
+        and num_heads * ((rows + 63) // 64) > cus
+    ):
+        block_m = 128
+    if (
+        not paged
+        and min(max_seqlen_q, max_seqlen_k) >= 2048
+        and left < 0
+        and right <= 0
+        and not (dropout_p or softcap or bias_mode)
+        and sink_ptr is None
+        and (kd, kdv) in ((64, 64), (128, 64), (128, 128), (192, 128), (256, 256))
+    ):
+        if kd != 64:
+            # Causal square heads have a light tail. Leave more groups
+            # per CU to absorb the imbalance between query tiles.
+            if right == 0 and kd == kdv:
+                if max_seqlen_k >= 4096 and rows * num_heads >= 768 * cus:
+                    block_m = 128
+            elif rows * num_heads >= 128 * cus:
+                block_m = 128
+        if block_m == 128:
+            if kd == 64 and right < 0:
+                block_n = 256
+            elif kd == 256:
+                block_n = 64
+            if kd != 256 and (kd != kdv or right < 0):
+                rescale_margin = 4
+            kv_load = _varlen_kv_load(k, v, max_seqlen_k, block_n)
+    exe = build_fp8_pertensor_fwd(
+        num_heads,
+        num_kv_heads,
+        kd,
+        kdv,
+        float(softmax_scale),
+        masked=left >= 0 or right >= 0,
+        logits_soft_cap=softcap,
+        softsign=softsign,
+        has_sink=sink_ptr is not None,
+        has_lse=bool(lse.numel()),
+        block_m=block_m,
+        block_n=block_n,
+        kv_load=kv_load,
+        rescale_margin=rescale_margin,
+        sink_tokens=sink_size > 0,
+        bias=bias_mode,
+        page_size=k.shape[1] if paged else 0,
+        dropout=dropout_p > 0.0,
+        has_randval=bool(randval.numel()),
+    )
+
+    # The batch stride is zero for packed tensors and the page stride for paged KV.
+    def strides(t):
+        return (t.stride(0) if t.ndim == 4 else 0, t.stride(-3), t.stride(-2))
+
+    p_out = ptr_arg(out)
+
+    def ptr(t):
+        return p_out if t is None or t.numel() == 0 else ptr_arg(t)
+
+    p_cu_q, p_cu_k = ptr_arg(cu_q), ptr_arg(cu_k)
+    _run_compiled(
+        exe,
+        ptr_arg(q),
+        ptr_arg(k),
+        ptr_arg(v),
+        p_out,
+        ptr(lse),
+        p_cu_q,
+        p_cu_k,
+        p_cu_q if start_q is None else ptr_arg(start_q),
+        p_cu_k if start_k is None else ptr_arg(start_k),
+        ptr(sink_ptr),
+        *(ptr_arg(d) for d in descales),
+        ptr(bias),
+        ptr(block_table),
+        ptr(randval),
+        ptr_arg(rng_state) if dropout_p else p_out,
+        *strides(q),
+        *strides(k),
+        *strides(v),
+        *strides(out),
+        0,
+        lse.stride(0) if lse.numel() else 0,
+        *d_strides,
+        *bias_strides,
+        block_table.stride(0) if paged else 0,
+        0,
+        randval.stride(0) if randval.numel() else 0,
+        randval.stride(1) if randval.numel() else 0,
+        int(max_seqlen_q),
+        int(max_seqlen_k),
+        left,
+        right,
+        sink_size,
+        math.floor((1.0 - dropout_p) * 255.0),
+        (max_seqlen_q + block_m - 1) // block_m,
+        batch,
+        current_stream_arg(q.device),
+        specialization_key=q.device.index,
+    )
+
+
+def _varlen_aligned(t, dim, alignment):
+    """``t`` with ``dim`` columns in directly addressable rows, and its strides.
+
+    One read of the strides and pointer accepts the usual operand: unit last
+    stride, aligned 32-bit row strides and an aligned base.
+    """
+    strides = t.stride()
+    lead = strides[:-1]
+    if (
+        t.size(-1) == dim
+        and strides[-1] == 1
+        and math.gcd(*lead) % alignment == 0
+        and max(lead) <= _INT32_MAX
+        and t.data_ptr() % (alignment * t.element_size()) == 0
+    ):
+        return t, strides
+    if t.size(-1) != dim:
+        t = F.pad(t, (0, dim - t.size(-1)))
+    else:
+        t = _varlen_layout(t, alignment=alignment)
+    return t, t.stride()
+
+
+def _varlen_buffer_fits(t, max_seqlen_k, block_n):
+    """One aligned buffer per sequence and KV head, with 32-bit byte offsets."""
+    row, head = t.stride()[:2]
+    alignment = 16 // t.element_size()
+    return (
+        row >= t.size(-1)
+        and t.data_ptr() % 16 == 0
+        and row % alignment == 0
+        and head % alignment == 0
+        # Include all lane offsets in the last partial tile.
+        and (max_seqlen_k + block_n - 1) * row * t.element_size() <= _INT32_MAX
+    )
+
+
+def _varlen_kv_load(k, v, max_seqlen_k, block_n):
+    # A sequence-bounded descriptor can zero-fill the tail only if
+    # both K and V have aligned rows and all lane offsets fit.
+    if all(_varlen_buffer_fits(t, max_seqlen_k, block_n) for t in (k, v)):
+        return "buffer"
+    return "global"
+
+
+def _varlen_kv_splits(batch, heads, max_q, max_k, block_m, block_n, cus):
+    """Target two workgroups per CU and at least four KV tiles per split."""
+    groups = batch * heads * ((max_q + block_m - 1) // block_m)
+    if groups >= cus or max_k < 8 * block_n:
+        return 1
+    limit = min(16, 2 * cus // groups, max_k // (4 * block_n))
+    return 1 << (limit.bit_length() - 1)
+
+
 def flydsl_mha_varlen_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1258,226 +1602,383 @@ def flydsl_mha_varlen_fwd(
     q_descale=None,
     k_descale=None,
     v_descale=None,
+    cu_seqlens_q_padded=None,
+    cu_seqlens_k_padded=None,
+    return_aux: bool = False,
+    strict: bool = False,
+    zero_tensors: bool = False,
 ):
-    """gfx950 FlyDSL path of ``flash_attn_varlen_func`` for the forward-only bf16 / fp16
-    calls that would otherwise reach CK's ``mha_varlen_fwd``.
+    """gfx950 varlen forward. The autograd entry needs all four CK outputs.
 
-    Serves packed Q ``[total_q, Hq, D]`` and K/V ``[total_k, Hk, D]`` of one dtype, head
-    dim a multiple of 16 from 32 to 256 with ``hd_v == hd_q``, GQA / MQA, causal
-    (bottom-right), sliding windows, a learned sink (``sink_ptr``), the tanh
-    ``logits_soft_cap`` and ``return_lse``. Returns the output (and the ``[Hq, total_q]``
-    natural-log LSE with ``return_lse``), or None so the caller keeps its dispatch: for
-    any other option, for the bf16 calls another kernel serves (ASM v3 at head dim 128
-    and at head dim 256 MHA, mha_v4 at head dim 256 self-attention, OPUS at head dim
-    64 / 128 under ``AITER_ENABLE_FMHA_OPUS``), for sink tokens (``window_size[2]``)
-    under a left window, which the kernel does not implement, and for a soft cap on
-    128-row tiles, which CK runs faster. Never raises on an unsupported configuration.
-    ``AITER_DISABLE_FLYDSL_VARLEN=1`` always returns None.
+    The public fallback is strict. A direct eligibility probe can
+    still return None when this kernel cannot serve the request.
     """
-    if int(os.environ.get("AITER_DISABLE_FLYDSL_VARLEN", "0")):
-        return None
-    from ...jit.utils.chip_info import get_gfx_runtime
 
-    if get_gfx_runtime() != "gfx950":
+    def reject(reason):
+        if strict:
+            raise ValueError(f"gfx950 varlen forward: {reason}")
+
+    # Looked up per call, so a test can substitute the architecture.
+    if chip_info.get_gfx_runtime() != "gfx950":
         return None
-    # Options the kernel does not implement fall through rather than being dropped.
-    # CK applies only a cap > 0, as tanh unless it was built with
-    # CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT=1 (softsign).
-    softcap = float(logits_soft_cap) if logits_soft_cap > 0.0 else 0.0
+    # Small calls are host bound: read each tensor attribute once (0.05-0.09 us a read).
+    device, in_dtype = q.device, q.dtype
+    q_shape, k_shape, v_shape = q.shape, k.shape, v.shape
+    fp8 = in_dtype == torch.float8_e4m3fn
+    paged = block_table is not None
     if (
-        dropout_p > 0.0
-        or (
-            softcap
-            and int(os.environ.get("CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT", "0"))
-        )
-        or bias is not None
-        or alibi_slopes is not None
-        or return_attn_probs
-        or block_table is not None
-        or any(d is not None for d in (q_descale, k_descale, v_descale))
+        (in_dtype not in _VARLEN_GFX950_DTYPES and not fp8)
+        or device.type != "cuda"
+        or len(q_shape) != 3
+        or len(k_shape) != (4 if paged else 3)
+        or v_shape[:-1] != k_shape[:-1]
+        or k_shape[-1] != q_shape[-1]
+        or k.dtype != in_dtype
+        or v.dtype != in_dtype
+        or k.device != device
+        or v.device != device
     ):
-        return None
-    if (
-        q.dtype not in _VARLEN_GFX950_DTYPES
-        or k.dtype != q.dtype
-        or v.dtype != q.dtype
-        or not q.is_cuda
-        or k.device != q.device
-        or v.device != q.device
+        return reject("invalid Q/K/V dtype, device or packed/paged layout")
+    if not 0 <= dropout_p < 1:
+        return reject("dropout_p must be in [0, 1)")
+    if bias is not None and alibi_slopes is not None:
+        return reject("bias and alibi_slopes are mutually exclusive")
+    total_q, num_heads, dq = q_shape
+    num_kv_heads, dv = v_shape[-2:]
+    if not (
+        dq > 0
+        and dv > 0
+        and (fp8 or max(dq, dv) <= 256)
+        and num_heads
+        and num_kv_heads
+        and num_heads % num_kv_heads == 0
     ):
-        return None
-    if q.dim() != 3 or k.dim() != 3 or k.shape != v.shape:
-        return None
-    total_q, num_heads, head_dim = q.shape
-    num_kv_heads = k.size(1)
-    if head_dim % 16 or not 32 <= head_dim <= 256 or k.size(-1) != head_dim:
-        return None
-    if num_heads == 0 or num_kv_heads == 0 or num_heads % num_kv_heads:
-        return None
+        return reject("invalid head dimensions or Hq not divisible by Hkv")
     if softmax_scale is None:
-        softmax_scale = head_dim**-0.5
-    # The scale folds into the exp2 argument after the row max, which needs it positive.
-    if not 0.0 < softmax_scale < float("inf"):
-        return None
-    # 16-byte Q/K/V loads and LDS DMA; i32 strides.
-    if any(t.stride(-1) != 1 or t.data_ptr() % 16 for t in (q, k, v)):
-        return None
-    qkv_strides = q.stride()[:2] + k.stride()[:2] + v.stride()[:2]
-    if any(s % (16 // q.element_size()) or s > _INT32_MAX for s in qkv_strides):
-        return None
+        softmax_scale = dq**-0.5
+    if not math.isfinite(softmax_scale):
+        return reject("softmax_scale must be finite")
+    softcap = max(float(logits_soft_cap), 0.0)
+    softsign = bool(
+        softcap
+        and int(os.environ.get("CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT", "0"))
+    )
+    dtype = torch.bfloat16 if fp8 else in_dtype
+    shape = (total_q, num_heads, dv)
     if out is not None and (
-        out.shape != q.shape
-        or out.dtype != q.dtype
-        or out.device != q.device
+        out.shape != shape
+        or out.dtype != dtype
+        or out.device != device
         or out.stride(-1) != 1
-        or out.data_ptr() % 8
-        # 8-byte O stores.
-        or any(s % 4 or s > _INT32_MAX for s in out.stride()[:2])
     ):
-        return None
-    if any(
-        t.dtype != torch.int32
-        or t.dim() != 1
-        or not t.is_contiguous()
-        or t.device != q.device
-        for t in (cu_seqlens_q, cu_seqlens_k)
-    ):
-        return None
+        return reject(
+            "out must match the output shape, dtype and device with unit last stride"
+        )
+    if cu_seqlens_k is None:
+        return reject("cu_seqlens_k is required")
     batch = cu_seqlens_q.numel() - 1
-    if batch < 0 or cu_seqlens_k.numel() != batch + 1 or max_seqlen_q <= 0:
-        return None
+    if batch < 1 or max_seqlen_q < 0 or max_seqlen_k < 0:
+        return reject("batch must be positive and maximum lengths nonnegative")
+    cu_shape = (batch + 1,)
+    for t in (cu_seqlens_q, cu_seqlens_k, cu_seqlens_q_padded, cu_seqlens_k_padded):
+        if t is not None and (
+            t.shape != cu_shape
+            or t.dtype != torch.int32
+            or not t.is_contiguous()
+            or t.device != device
+        ):
+            return reject(
+                "cumulative lengths must be contiguous int32 arrays of size batch + 1 on the Q device"
+            )
+    if paged and not fp8 and (dropout_p or bias is not None):
+        return reject("paged KV does not support dropout or bias")
+    if paged and (
+        block_table.device != device
+        or block_table.dtype != torch.int32
+        or block_table.ndim != 2
+        or block_table.size(0) != batch
+        or not k.size(1)
+        or (not fp8 and k.size(1) % 128)
+        or cu_seqlens_q_padded is not None
+        or cu_seqlens_k_padded is not None
+    ):
+        return reject(
+            "paged KV requires an int32 block table and valid page size (multiple of 128 for BF16/FP16)"
+        )
+    if bias is not None and (
+        bias.device != device
+        or (not fp8 and bias.dtype != dtype)
+        or bias.ndim != 2
+        or bias.size(0) < total_q
+        or bias.size(1) < max_seqlen_k
+    ):
+        return reject(
+            "bias must cover (total_q, max_seqlen_k) on the Q device and match the dtype for 16-bit attention"
+        )
+    if alibi_slopes is not None and (
+        alibi_slopes.device != device
+        or alibi_slopes.dtype != torch.float32
+        or alibi_slopes.shape not in ((num_heads,), (batch, num_heads))
+    ):
+        return reject(
+            "alibi_slopes must be FP32 of shape (Hq,) or (batch, Hq) on the Q device"
+        )
     if sink_ptr is not None:
-        if sink_ptr.shape != (num_heads,) or sink_ptr.device != q.device:
-            return None
+        if sink_ptr.shape != (num_heads,) or sink_ptr.device != device:
+            return reject("sink_ptr must have shape (Hq,) on the Q device")
         sink_ptr = sink_ptr.to(torch.float32).contiguous()
+    descales = (q_descale, k_descale, v_descale)
+    if not fp8 and any(x is not None for x in descales):
+        return reject("descales require FP8 inputs")
 
-    # The window as _flash_attn_varlen_forward reads it: a side or a sink count of at
-    # least max_seqlen_k is none.
     left, right = int(window_size[0]), int(window_size[1])
     sink_size = int(window_size[2]) if len(window_size) > 2 else 0
-    left = -1 if left >= max_seqlen_k else left
-    right = -1 if right >= max_seqlen_k else right
-    sink_size = 0 if sink_size >= max_seqlen_k else sink_size
-    # bf16 calls that _flash_attn_varlen_forward sends to another kernel than CK stay
-    # there. Its conditions (can_impl_fmha_fwd_bf16_opus_varlen, can_impl_fmha_v4_thd,
-    # can_impl_fmha_v3_fwd) are mirrored here, a little wider where a narrower test
-    # would only move calls between those kernels and CK.
-    if q.dtype == torch.bfloat16:
-        if head_dim in (64, 128) and int(os.environ.get("AITER_ENABLE_FMHA_OPUS", "0")):
-            return None
-        plain = (
-            not (left > 0 or right > 0)
-            and sink_size == 0
-            and sink_ptr is None
-            and not softcap
-        )
-        if plain and head_dim == 128:
-            return None
-        if (
-            plain
-            and head_dim == 256
-            and (
-                num_heads == num_kv_heads
-                or (
-                    os.environ.get("AITER_FMHA_V4_THD", "1") != "0"
-                    and left == -1
-                    and right in (-1, 0)
-                    and max_seqlen_q == max_seqlen_k
-                    and cu_seqlens_q.data_ptr() == cu_seqlens_k.data_ptr()
-                )
-            )
-        ):
-            return None
-
-    # CK's mask: with one query row per sequence causal sees every key, causal bounds
-    # the right side at 0, and sink tokens exist only left of a left bound.
-    left = max(left, -1)
-    right = max(right, -1)
-    if max_seqlen_q == 1:
-        causal = False
-    if causal:
+    left = -1 if left >= max_seqlen_k else max(left, -1)
+    right = -1 if right >= max_seqlen_k else max(right, -1)
+    if causal and (max_seqlen_q != 1 or alibi_slopes is not None):
         right = 0
-    masked = causal or left >= 0 or right >= 0
-    if left < 0:
+    if left < 0 or sink_size >= max_seqlen_k:
         sink_size = 0
-    # The kernel has no sink tokens. CK skips the key tiles between them and the window,
-    # and a kernel that walks those tiles was 1.4x (seqlen 1024) to 12x (8192) slower.
-    if sink_size > 0:
-        return None
-    # 128-row tiles (32x32x16 MFMA) halve the LDS reads per FLOP, but along a mask edge
-    # they compute more masked-out scores than two 64-row tiles: masked calls take them
-    # only when a row sees 512+ keys on average. Above head dim 128 they are not a
-    # consistent win. 128-key tiles halve the barriers per key and pay off only at head
-    # dim 128 (~4%); with 64-row tiles they are far slower.
-    span = left + right + 1 if left >= 0 and right >= 0 else max_seqlen_k // 2
-    block_m = 128 if head_dim <= 128 and (not masked or span >= 512) else 64
-    block_n = 128 if block_m == 128 and head_dim == 128 else 64
-    # The kernel's tanh costs more than CK's. On 64-row tiles the kernel still wins
-    # (0.2x to 1.0x of CK's time); on 128-row tiles it is 1.02x to 1.7x slower.
-    if softcap and block_m == 128:
-        return None
-
-    if out is None:
-        out = q.new_empty((total_q, num_heads, head_dim))
-    lse = q.new_empty((num_heads, total_q), dtype=torch.float32) if return_lse else None
-    res = (out, lse) if return_lse else out
-    if total_q == 0 or batch == 0:
-        return res
-    if max_seqlen_k <= 0:
-        # As CK: no key at all gives O = 0 and LSE = +inf.
-        out.zero_()
+    masked = left >= 0 or right >= 0
+    # FP8 DMA reads at least 16 bytes per row and handles partial tiles.
+    # The 16-bit kernel uses aligned 16-byte loads.
+    d = max(16, dq) if fp8 else (dq + 7) // 8 * 8
+    d_v = max(16, dv) if fp8 else (dv + 7) // 8 * 8
+    alignment = 1 if fp8 else 8
+    q, q_st = _varlen_aligned(q, d, alignment)
+    k, k_st = _varlen_aligned(k, d, alignment)
+    v, v_st = _varlen_aligned(v, d_v, alignment)
+    bias = _varlen_layout(bias)
+    alibi_slopes = _varlen_layout(alibi_slopes)
+    block_table = _varlen_layout(block_table)
+    # The usual Q/K/V pass the 32-bit check in _varlen_aligned. Padded or
+    # copied ones, and the optional operands, are checked here.
+    lead = q_st[:-1] + k_st[:-1] + v_st[:-1]
+    for t in (bias, alibi_slopes, block_table):
+        if t is not None:
+            lead += t.stride()[:-1]
+    if max(lead) > _INT32_MAX:
+        return reject("packed tensor strides exceed the int32 kernel limit")
+    direct = False
+    if out is not None and d_v == dv and out.data_ptr() % 8 == 0:
+        out_st = out.stride()[:2]
+        direct = math.gcd(*out_st) % 4 == 0 and max(out_st) <= _INT32_MAX
+    o = out if direct else q.new_empty((total_q, num_heads, d_v), dtype=dtype)
+    store_rand = bool(dropout_p and return_attn_probs)
+    spare_lse, spare_rand, spare_rng = _varlen_unused_outputs(q, device)
+    lse = (
+        q.new_empty((num_heads, total_q), dtype=torch.float32)
+        if return_lse
+        else spare_lse
+    )
+    rand = (
+        q.new_empty((num_heads, total_q, max_seqlen_k), dtype=torch.uint8)
+        if store_rand
+        else spare_rand
+    )
+    rng = _varlen_rng_state(device, batch * num_heads * 64) if dropout_p else spare_rng
+    if store_rand and (zero_tensors or fp8):
+        rand.zero_()
+    # A shared empty LSE has nothing to fill; skipping keeps its version unchanged.
+    if zero_tensors:
+        o.zero_()
+        if return_lse:
+            lse.fill_(-float("inf"))
+    elif cu_seqlens_q_padded is not None and out is not None and not direct:
+        # Preserve the caller's padding when a scratch output is needed.
+        o[..., :dv].copy_(out)
+    if max_seqlen_k == 0:
+        o.zero_()
         if return_lse:
             lse.fill_(float("inf"))
-        return res
-    # Imported here, not at module level, so a FlyDSL API change that breaks this
-    # kernel does not also break importing the other FlyDSL attention paths.
-    from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
-    from .kernels.varlen_fwd_gfx950 import build_varlen_fwd
+    elif total_q and max_seqlen_q and fp8:
+        _launch_fp8_varlen_fwd(
+            q,
+            k,
+            v,
+            o,
+            lse,
+            rand,
+            rng,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            cu_seqlens_q_padded,
+            cu_seqlens_k_padded,
+            max_seqlen_q,
+            max_seqlen_k,
+            descales=descales,
+            softmax_scale=softmax_scale,
+            softcap=softcap,
+            softsign=softsign,
+            left=left,
+            right=right,
+            sink_size=sink_size,
+            sink_ptr=sink_ptr,
+            bias=bias,
+            alibi_slopes=alibi_slopes,
+            block_table=block_table,
+            dropout_p=dropout_p,
+        )
+    elif total_q and max_seqlen_q:
+        span = left + right + 1 if left >= 0 and right >= 0 else max_seqlen_k // 2
 
-    exe = build_varlen_fwd(
-        num_heads,
-        num_kv_heads,
-        head_dim,
-        q.dtype,
-        float(softmax_scale),
-        bool(masked),
-        softcap,
-        sink_ptr is not None,
-        bool(return_lse),
-        block_m,
-        block_n,
-    )
-    # Unread pointers (the LSE without return_lse, the sink without sink_ptr) take any
-    # pointer.
-    _run_compiled(
-        exe,
-        ptr_arg(q),
-        ptr_arg(k),
-        ptr_arg(v),
-        ptr_arg(out),
-        ptr_arg(lse if return_lse else out),
-        ptr_arg(cu_seqlens_q),
-        ptr_arg(cu_seqlens_k),
-        ptr_arg(sink_ptr if sink_ptr is not None else out),
-        q.stride(0),
-        q.stride(1),
-        k.stride(0),
-        k.stride(1),
-        v.stride(0),
-        v.stride(1),
-        out.stride(0),
-        out.stride(1),
-        lse.stride(0) if return_lse else 0,
-        left,
-        right,
-        (max_seqlen_q + block_m - 1) // block_m,
-        batch,
-        current_stream_arg(q.device),
-        # Every tensor goes in as a raw pointer and the build is keyed by its constexprs;
-        # only the device is left for the compiled handle.
-        specialization_key=q.device.index,
-    )
-    return res
+        # A short query fits in one 64-row tile. Spend the spare LDS on a
+        # wider key tile for decode and short paged prefills with a long cache.
+        wide = max(d, d_v) <= 128 and (not masked or span >= 512)
+        short_q = wide and max_seqlen_q <= 64 and max_seqlen_k >= 512
+        block_m = 128 if wide and not short_q else 64
+        block_n = 128 if short_q or (wide and d >= 120) else 64
+        kv_load = "global"
+        if (
+            not paged
+            and min(max_seqlen_q, max_seqlen_k) >= 2048
+            and d == d_v
+            and d in (64, 80, 128, 256)
+            and (left < 0 or d == 64)
+            and right <= 0
+            and not sink_size
+            and bias is None
+            and sink_ptr is None
+            # The head-dim-80 buffer tiles below have 64 rows, so they read K/V twice
+            # as often as the 128x64 global-load tiles above. Past 512 query rows per
+            # CU the global tiles win: 0.80x of CK's time at 16 heads x 32k, not 1.24x.
+            and (d != 80 or total_q * num_heads <= 512 * _varlen_cus(device))
+        ):
+            if d == 80:
+                # Five 16-column MFMA tiles exactly cover V. 128 keys
+                # fill all 256 DMA lanes without reading an extra row.
+                block_m, block_n = 64, 128
+            elif dropout_p:
+                # Leave register space for the Philox words and probability mask.
+                block_m = 64
+            elif d == 64 and alibi_slopes is not None:
+                block_n = 128
+            elif d == 128:
+                # A small grid benefits more from extra groups than sharing KV.
+                cus = _varlen_cus(device)
+                if total_q * num_heads < cus * 128 or (
+                    masked and total_q * num_heads <= cus * 256
+                ):
+                    block_m = 64
+            kv_load = _varlen_kv_load(k, v, max_seqlen_k, block_n)
+        num_splits = 1
+        if (
+            (paged or max_seqlen_q <= 64)
+            and cu_seqlens_q_padded is None
+            and not dropout_p
+            and bias is None
+            and d == d_v
+            and d in (64, 128, 256)
+            and left < 0
+            and right <= 0
+            and sink_ptr is None
+        ):
+            num_splits = _varlen_kv_splits(
+                batch,
+                num_heads,
+                max_seqlen_q,
+                max_seqlen_k,
+                block_m,
+                block_n,
+                _varlen_cus(device),
+            )
+        exe = build_varlen_fwd(
+            num_heads,
+            num_kv_heads,
+            d,
+            d_v,
+            dtype,
+            float(softmax_scale),
+            masked=masked,
+            logits_soft_cap=softcap,
+            has_sink=sink_ptr is not None,
+            has_lse=bool(return_lse),
+            block_m=block_m,
+            block_n=block_n,
+            sink_tokens=sink_size > 0,
+            softsign=softsign,
+            has_bias=bias is not None,
+            has_alibi=alibi_slopes is not None,
+            page_size=k.size(1) if paged else 0,
+            dropout_p=float(dropout_p),
+            store_rand=store_rand,
+            kv_load=kv_load,
+            num_splits=num_splits,
+        )
+        pos = bias if bias is not None else alibi_slopes
+        o_st = o.stride()
+        # A pointer argument costs about 0.5 us to build. The kernel reads none
+        # for a feature this build leaves off, so all those slots share o's.
+        # Only constexprs and the device affect the compiled handle; all strides
+        # are launch arguments.
+        p_o = ptr_arg(o)
+        p_lse = ptr_arg(lse) if return_lse else p_o
+        p_cu_q, p_cu_k = ptr_arg(cu_seqlens_q), ptr_arg(cu_seqlens_k)
+
+        def ptr(t):
+            return p_o if t is None else ptr_arg(t)
+
+        # Without a split the attention kernel writes o and lse through the
+        # partial slots, and the launcher's O and Lse go unread.
+        p_partial_o, p_partial_stats = p_o, p_lse
+        if num_splits > 1:
+            workspace = (total_q, num_heads, num_splits)
+            partial_o = q.new_empty((*workspace, d_v), dtype=torch.float32)
+            partial_stats = q.new_empty((*workspace, 2), dtype=torch.float32)
+            p_partial_o, p_partial_stats = ptr_arg(partial_o), ptr_arg(partial_stats)
+
+        _run_compiled(
+            exe,
+            ptr_arg(q),
+            ptr_arg(k),
+            ptr_arg(v),
+            p_o,
+            p_lse,
+            p_partial_o,
+            p_partial_stats,
+            p_cu_q,
+            p_cu_k,
+            ptr(sink_ptr),
+            p_cu_q if cu_seqlens_q_padded is None else ptr_arg(cu_seqlens_q_padded),
+            p_cu_k if cu_seqlens_k_padded is None else ptr_arg(cu_seqlens_k_padded),
+            ptr(pos),
+            ptr(block_table),
+            ptr_arg(rng) if dropout_p else p_o,
+            ptr_arg(rand) if store_rand else p_o,
+            q_st[0],
+            q_st[1],
+            k_st[-3],
+            k_st[-2],
+            v_st[-3],
+            v_st[-2],
+            o_st[0],
+            o_st[1],
+            total_q,
+            pos.stride(0) if pos is not None and pos.ndim == 2 else 0,
+            block_table.stride(0) if paged else 0,
+            k_st[0] if paged else 0,
+            v_st[0] if paged else 0,
+            max_seqlen_k,
+            sink_size,
+            left,
+            right,
+            (max_seqlen_q + block_m - 1) // block_m,
+            batch,
+            current_stream_arg(device),
+            specialization_key=device.index,
+        )
+    if out is None:
+        out = o if dv == d_v else o[..., :dv].contiguous()
+    elif not direct:
+        out.copy_(o[..., :dv])
+    if return_aux:
+        return out, lse, rand, rng
+    result = [out]
+    if return_lse:
+        result.append(lse)
+    if return_attn_probs:
+        result.append(rand)
+    return tuple(result) if len(result) > 1 else out
 
 
 def _dense_tensor(t, device, shape, name, dtype=None):
