@@ -16,9 +16,7 @@ import sys
 
 import torch
 
-from aiter.ops.shuffle import shuffle_weight
 from aiter.ops.triton.attention.dsa_indexer_prepare import (
-    dsa_indexer_prepare,
     dsa_indexer_prepare_supported,
 )
 from aiter.ops.triton.utils._triton.arch_info import get_arch
@@ -30,10 +28,16 @@ from op_tests.op_benchmarks.triton.utils.argparse import (
 from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
     RotatingBufferBench,
 )
+from op_tests.triton_tests.attention.test_dsa_indexer_prepare import (
+    HID,
+    PAGE,
+    QK,
+    STRIDE,
+    H,
+    _run,
+    make_inputs,
+)
 
-H, D, HID, QK, PAGE, STRIDE = 32, 128, 6144, 2048, 64, 132
-EPS = 1e-6
-WEIGHTS_SCALE = D**-0.5 * H**-0.5
 _ROT_KEYS = [
     "x",
     "q_lora",
@@ -52,30 +56,9 @@ _ROT_KEYS = [
 _FIXED_KEYS = ["kv_cache"]
 
 
-def make_inputs(tokens, hidden, q_rank, heads, max_pos, pages, device="cuda"):
-    bf16 = {"dtype": torch.bfloat16, "device": device}
-    f32 = {"dtype": torch.float32, "device": device}
-    fp8 = torch.float8_e4m3fn
-    angles = torch.randn(max_pos, 32, **f32) * 3.0
-    inp = {
-        "x": torch.randn(tokens, hidden, **bf16),
-        "q_lora": torch.randn(tokens, q_rank, **bf16),
-        "wq_b": shuffle_weight(
-            torch.randn(heads * D, q_rank, **f32).to(fp8), layout=(16, 16)
-        ),
-        "wq_b_scale": torch.rand(heads, q_rank // 128, **f32) * 2e-2,
-        "wk": shuffle_weight(torch.randn(D, hidden, **f32).to(fp8), layout=(16, 16)),
-        "wk_scale": torch.rand(1, hidden // 128, **f32) * 2e-2,
-        "weights_proj": torch.randn(heads, hidden, **bf16) * hidden**-0.5,
-        "norm_weight": torch.ones(D, **bf16),
-        "norm_bias": torch.zeros(D, **bf16),
-        "positions": torch.randint(0, max_pos, (tokens,), device=device),
-        "cos_cache": angles.cos().to(torch.bfloat16),
-        "sin_cache": angles.sin().to(torch.bfloat16),
-        "slot_mapping": torch.randperm(pages * PAGE, device=device)[
-            :tokens
-        ].contiguous(),
-    }
+def rot_inputs(tokens, pages):
+    """The per-call operands, from the unit test's make_inputs."""
+    inp = make_inputs(tokens, 0, pages=pages)
     return tuple(inp[k] for k in _ROT_KEYS)
 
 
@@ -84,29 +67,11 @@ def make_cache(pages, device="cuda"):
 
 
 def fused(key_only, **kw):
-    return dsa_indexer_prepare(
-        kw["x"],
-        None if key_only else kw["q_lora"],
-        None if key_only else kw["wq_b"],
-        None if key_only else kw["wq_b_scale"],
-        kw["wk"],
-        kw["wk_scale"],
-        None if key_only else kw["weights_proj"],
-        kw["norm_weight"],
-        kw["norm_bias"],
-        kw["positions"],
-        kw["cos_cache"],
-        kw["sin_cache"],
-        kw["slot_mapping"],
-        kw["kv_cache"],
-        epsilon=EPS,
-        weights_scale=WEIGHTS_SCALE,
-        key_only=key_only,
-    )
+    return _run(kw, key_only)
 
 
-def bench_one(bencher, tokens, pages, max_pos, key_only):
-    gen = functools.partial(make_inputs, tokens, HID, QK, H, max_pos, pages)
+def bench_one(bencher, tokens, pages, key_only):
+    gen = functools.partial(rot_inputs, tokens, pages)
     bencher.build_pool(
         [gen], [_ROT_KEYS], [functools.partial(make_cache, pages)], [_FIXED_KEYS]
     )
@@ -119,7 +84,6 @@ def main():
     ap.add_argument(
         "--pages", type=int, default=4096, help="index-K cache pages of 64 tokens"
     )
-    ap.add_argument("--max-pos", type=int, default=8192)
     ap.add_argument(
         "--key-only", action="store_true", help="time the key-only (skip-logits) path"
     )
@@ -138,14 +102,13 @@ def main():
     )
     print(f"{'tokens':>7}{'us':>9}")
     for t in [int(v) for v in args.tokens.split(",")]:
-        probe = make_inputs(t, HID, QK, H, args.max_pos, args.pages)
         ok, reason = dsa_indexer_prepare_supported(
-            *probe[:6], *probe[6:13], make_cache(args.pages)[0], args.key_only
+            *rot_inputs(t, args.pages), make_cache(args.pages)[0], args.key_only
         )
         if not ok:
             print(f"{t:>7}  unsupported: {reason}")
             continue
-        us = bench_one(bencher, t, args.pages, args.max_pos, args.key_only)
+        us = bench_one(bencher, t, args.pages, args.key_only)
         print(f"{t:>7}{us:>9.2f}")
     return 0
 
