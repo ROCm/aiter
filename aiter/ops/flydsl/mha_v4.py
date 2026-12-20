@@ -27,6 +27,7 @@ def _get_kernel(
     kv_tile,
     write_lse,
     buffer_v,
+    heads_per_group,
     sol,
     has_lengths,
     ordered,
@@ -52,6 +53,7 @@ def _get_kernel(
         kv_tile,
         write_lse,
         buffer_v,
+        heads_per_group,
         sol,
         has_lengths,
         ordered,
@@ -182,18 +184,18 @@ def _launch_mha_v4_bf16(
         and 8 <= hq <= 24
         and (pooled is not None or lse is not None)
     )
-    tuned_sparse = (
+    regular_sparse = (
         q_tile
         and m == n
         and hq == hk
         and not range_cols
         and tilt_shift is None
         and mean_k_var is None
-        and (
-            short_sparse
-            or (not fp8_v and 1536 <= n <= 75600)
-            or (q_tile == 64 and 4096 <= n <= 8192)
-        )
+    )
+    tuned_sparse = regular_sparse and (
+        short_sparse
+        or (not fp8_v and 1536 <= n <= 75600)
+        or (q_tile == 64 and 4096 <= n <= 8192)
     )
     # The pooled pass increases register pressure. With many heads,
     # smaller workgroups can reuse LDS for both K and V.
@@ -230,17 +232,19 @@ def _launch_mha_v4_bf16(
         # Fully contiguous slices can still have a misaligned storage offset.
         q, k, v = (t if t.data_ptr() % 16 == 0 else t.clone() for t in (q, k, v))
         dst = out if out.data_ptr() % 16 == 0 else torch.empty_like(out)
-        # Interleave heads for long BF16 sparse rows. Preserve the
-        # caller's work order and keep the pooled and GQA layouts unchanged.
-        grouped_sparse = (
-            tuned_sparse
+        # Preserve the caller's work order and the GQA layout.
+        long_sparse = (
+            regular_sparse
             and q_tile == 64
-            and pooled is None
+            and 12288 <= n <= 24576
             and order is None
             and seqlens_k is None
+        )
+        grouped_sparse = (
+            long_sparse
+            and pooled is None
             and 48 <= hq <= 64
             and hq % 4 == 0
-            and 12288 <= n <= 24576
             # On full tiles only the wider, 16-head-aligned strides
             # consistently benefit from interleaving.
             and (n % kv_tile != 0 or hq % 16 == 0)
@@ -252,6 +256,13 @@ def _launch_mha_v4_bf16(
             and (lut is None or grouped_sparse)
             and (n + 2 * tile[1]) * hk * d * 2 < 2**32
         )
+        # FP8 V uses regular loads. Interleave heads independently of
+        # buffer loads so the compute tile and reduction order stay intact.
+        heads_per_group = 1
+        if buffer_v and lut is not None:
+            heads_per_group = 8 if hq == 64 else 4
+        elif fp8_v and long_sparse and hq in (32, 64):
+            heads_per_group = 8
         exe = _get_kernel(
             q.device.index,
             hq,
@@ -264,6 +275,7 @@ def _launch_mha_v4_bf16(
             kv_tile if lut is not None else tile[1],
             lse is not None,
             buffer_v,
+            heads_per_group,
             pooled is not None,
             seqlens_k is not None,
             order is not None,

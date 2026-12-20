@@ -4687,22 +4687,27 @@ def test_mha_v4_gfx1201_sol_compile():
 
 @skipif(get_gfx_runtime() != "gfx1201", reason="gfx1201 BF16 sparse MHA v4")
 @parametrize(
-    "tm,tn,n,heads",
+    "tm,tn,n,heads,fp8_v",
     [
-        (64, 64, 4097, 1),
-        (256, 128, 4097, 1),
-        (64, 64, 12289, 48),
-        (64, 64, 12289, 64),
+        (64, 64, 4097, 1, False),
+        (256, 128, 4097, 1, False),
+        (64, 64, 12289, 48, False),
+        (64, 64, 12289, 64, False),
+        (64, 64, 12289, 32, True),
+        (64, 64, 12289, 64, True),
     ],
 )
-def test_mha_v4_gfx1201_sparse_self_tail(tm, tn, n, heads):
+def test_mha_v4_gfx1201_sparse_self_tail(tm, tn, n, heads, fp8_v):
     # Alternate a full block and a single tail key. Distinct head values
     # expose a wrong head stride for both interleave widths.
     q = torch.zeros(1, n, heads, 128, device="cuda", dtype=torch.bfloat16)
     v = torch.zeros_like(q)
     head = torch.arange(heads, device=q.device, dtype=q.dtype)
-    v[:, tn // 2 : tn] = (2 * head + 2)[:, None]
-    v[:, -1] = (head + 3)[:, None]
+    # With a maximum of 448, FP8 V has unit scale. Both values are exact.
+    first = 32 * (head % 14 + 1) if fp8_v else 2 * head + 2
+    last = head // 14 + 1 if fp8_v else head + 3
+    v[:, tn // 2 : tn] = first[:, None]
+    v[:, -1] = last[:, None]
     mask = torch.zeros(
         1, heads, n // tm + 1, n // tn + 1, device=q.device, dtype=torch.bool
     )
@@ -4714,13 +4719,13 @@ def test_mha_v4_gfx1201_sparse_self_tail(tm, tn, n, heads):
         v,
         AttentionFormat.BF16,
         AttentionFormat.BF16,
-        AttentionFormat.BF16,
+        FP8 if fp8_v else AttentionFormat.BF16,
         block_mask=mask,
         block_tile=(tm, tn),
         return_lse=True,
     )
     full = (torch.arange(n, device=q.device) // tm) % 2 == 0
-    expected = torch.where(full[:, None], head + 1, head + 3)
+    expected = torch.where(full[:, None], first / 2, last)
     assert (out == expected[None, :, :, None]).all()
     torch.testing.assert_close(lse, (full.float() * math.log(tn)).expand_as(lse))
 

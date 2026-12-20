@@ -42,6 +42,7 @@ def build_mha_v4(
     kv_tile,
     write_lse,
     buffer_v,
+    heads_per_group,
     sol,
     has_lengths,
     ordered,
@@ -79,10 +80,8 @@ def build_mha_v4(
     BLOCK_SIZE = BLOCK_M // 16 * 32
     D_CHUNKS = head_dim // 16
     BUFFER_V = buffer_v
-    GROUPED_SPARSE = SPARSE and BUFFER_V
-    # At 64 heads each BF16 token spans 16 KiB. Interleave more heads
-    # to spread concurrent reads across that stride.
-    HEADS_PER_GROUP = 8 if NUM_HEADS == 64 else 4
+    BUFFER_K = SPARSE and BUFFER_V
+    HEADS_PER_GROUP = heads_per_group
     SCALED_QK = int8_qk or fp8_qk
     QK_DTYPE = fx.Int8 if int8_qk else fx.Float8E4M3FN if fp8_qk else fx.BFloat16
     ACC_DTYPE = fx.Int32 if int8_qk else fx.Float32
@@ -94,8 +93,8 @@ def build_mha_v4(
     STRIDE = head_dim + 4
     # Reusing the K tile for V halves the LDS footprint for 64-row
     # sparse blocks. Each phase must finish reading before the next store.
-    # Separate 32-column tiles let the grouped path overlap K and V work.
-    SHARE_KV = SPARSE and BLOCK_M == 64 and NUM_HEADS >= 32 and not GROUPED_SPARSE
+    # Separate 32-column tiles let the BF16 buffer path overlap K and V work.
+    SHARE_KV = SPARSE and BLOCK_M == 64 and NUM_HEADS >= 32 and not BUFFER_K
     TILE_ELEMS = BLOCK_N * STRIDE
     V_BASE = 0 if SHARE_KV else TILE_ELEMS
     LDS_ELEMS = TILE_ELEMS + V_BASE
@@ -184,7 +183,7 @@ def build_mha_v4(
             batch = (work // lut_height) // NUM_HEADS
             head = (work // lut_height) % NUM_HEADS
             tile = (work % lut_height) * parts_m + bid % parts_m
-        elif const_expr(GROUPED_SPARSE):
+        elif const_expr(HEADS_PER_GROUP > 1):
             # Run adjacent heads together while keeping nearby queries
             # close enough to reuse common prefix blocks.
             group = (bid // (rows * HEADS_PER_GROUP)) % (NUM_HEADS // HEADS_PER_GROUP)
@@ -376,7 +375,7 @@ def build_mha_v4(
 
         if const_expr(BUFFER_V):
             v_resource = kv_resource(v_ptr)
-        if const_expr(GROUPED_SPARSE):
+        if const_expr(BUFFER_K):
             k_resource = kv_resource(k_ptr)
 
         def fetch_buffer(resource, start):
@@ -521,11 +520,11 @@ def build_mha_v4(
             o_accs = [state[2 + i] for i in range_constexpr(D_CHUNKS)]
             if const_expr(pooled):
                 pieces = fetch(global_ptr(MeanK, QK_DTYPE), kv_block_start, True)
-            elif const_expr(GROUPED_SPARSE):
+            elif const_expr(BUFFER_K):
                 pieces = fetch_buffer(k_resource, kv_block_start)
             else:
                 pieces = fetch(k_ptr, kv_block_start)
-            if const_expr(GROUPED_SPARSE):
+            if const_expr(BUFFER_K):
                 stage(pieces, 0, V_WIDTH, V_PARTS)
             else:
                 stage(pieces, 0, VEC_WIDTH, 1, SCALED_QK)
