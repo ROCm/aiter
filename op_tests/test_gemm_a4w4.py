@@ -1673,6 +1673,7 @@ def check_bpreshuffle_launch_limits():
     launch: a small-tile grid over the limit in y / z (also unsplit, which the
     split-K reduce limit on batch * M does not cover), a tile of A / B / C or the
     scale range of a small-tile kid over 2 GiB, more than 2^31 - 1 .co blocks."""
+    from aiter.ops.gemm_op_a4w4 import _gemm_a4w4_preshuffle
     from aiter.ops.opus import opus_bmm
     from aiter.ops.opus.gemm_op_a4w4 import (
         _a4w4_bpreshuffle_plan,
@@ -1810,6 +1811,23 @@ def check_bpreshuffle_launch_limits():
         aiter.logger.info("opus a4w4 bpreshuffle K=2^31 launch: skipped (GPU memory)")
     else:
         raw_rejected("K=2^31", min(kids), (1, 1, 16, 2**31), 1, "M, N, K must be <=")
+    # The entry takes e8m0 or uint8 scales, no other one-byte dtype (as plain);
+    # gemm_a4w4 takes any one-byte dtype, so its OPUS adapter passes uint8 views.
+    ref, x, w, xs, ws = quantize(dtypes.bf16, 32, inst.B_N, 256)
+    xs, ws = xs.view(torch.int8), ws.view(torch.int8)
+    y = torch.full((1, 32, inst.B_N), float("nan"), dtype=dtypes.bf16)
+    xq, wq = x.view(dtypes.fp4x2)[None], w.view(dtypes.fp4x2)[None]
+    rejected(
+        "x_scale must be e8m0 or uint8",
+        f"raw launch kid {kid} int8 scales",
+        lambda: _opus_gemm_a4w4_bpreshuffle_launch_raw(xq, wq, y, xs, ws, None, kid, 1),
+        y,
+    )
+    assert _gemm_a4w4_preshuffle(x, w, xs, ws, y[0], inst.name) is not None
+    err = checkAllclose(
+        ref.float(), y[0].float(), msg="gemm_a4w4, OPUS row, int8 scales"
+    )
+    assert err == 0, f"gemm_a4w4, OPUS row, int8 scales: {err:.2%} off the reference"
     aiter.logger.info("opus a4w4 bpreshuffle launch limits: rejected before launch")
 
 

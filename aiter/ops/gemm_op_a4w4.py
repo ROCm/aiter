@@ -401,7 +401,8 @@ def _gemm_a4w4_opus(A, B, A_scale, B_scale, out, name, split_k=0):
     kid, _ = _opus_a4w4_kid(name, gfx, cu_num)
     from .opus import opus_gemm
 
-    # out is padded to 32 rows; the kernel writes the first m.
+    # out is padded to 32 rows; the kernel writes the first m. The scales go in as
+    # uint8 views (the launcher takes e8m0 / uint8 only), as for triton_ / flydsl_.
     opus_gemm(
         A.view(m, -1).view(dtypes.fp4x2),
         B.view(dtypes.fp4x2),
@@ -409,8 +410,8 @@ def _gemm_a4w4_opus(A, B, A_scale, B_scale, out, name, split_k=0):
         kid=kid,
         family="a4w4",
         layout="bpreshuffle",
-        x_scale=A_scale,
-        w_scale=B_scale,
+        x_scale=A_scale.view(dtypes.u8),
+        w_scale=B_scale.view(dtypes.u8),
         split_k=split_k,
     )
     return out[:m].view(*A.shape[:-1], n)

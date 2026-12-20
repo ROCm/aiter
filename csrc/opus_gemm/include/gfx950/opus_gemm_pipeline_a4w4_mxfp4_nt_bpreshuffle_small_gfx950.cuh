@@ -173,7 +173,7 @@ __device__ inline auto make_layout_gc(int lane_id, int stride_c) {
 }
 
 // Like opus async_load(layout), but the per-issue LDS offsets go into the MUBUF immediate (one m0); the immediate also
-// shifts the global address, so it is subtracted there.
+// shifts the global address, so it is subtracted there (unsigned: an out-of-range offset has bit 31 set, see G_OOB).
 template<int VEC, class G, class LG, class LS>
 __device__ inline void async_load_imm(G& g, void* smem_base, const LG& u_g, const LS& u_s, int s_os) {
     const auto gofs = opus::layout_to_offsets<VEC>(u_g);
@@ -184,7 +184,7 @@ __device__ inline void async_load_imm(G& g, void* smem_base, const LG& u_g, cons
     opus::static_for<n>([&](auto i) {
         constexpr int io = imm[decltype(i)::value] - imm[0];
         static_assert(io >= 0 && io <= 4095, "LDS issue stride must fit the 12-bit MUBUF offset");
-        g.template async_load<VEC>(base, gofs[decltype(i)::value] - io, s_os, opus::number<io>{});
+        g.template async_load<VEC>(base, static_cast<int>(static_cast<unsigned>(gofs[decltype(i)::value]) - io), s_os, opus::number<io>{});
     });
 }
 
@@ -324,7 +324,8 @@ __device__ __forceinline__ void gemm_a4w4_mxfp4_nt_bpreshuffle_small_body(const 
 
     // Global -> LDS / VGPR.  K tiles past k_end read 0 through an out-of-range voffset (the bounds check skips soffset),
     // so the copy count per step is fixed (counted vmcnt) and the loop has no branch.
-    constexpr int G_OOB = 0x40000000;
+    // Bit 31: past every view the launcher takes (one tile of A / B and its scale range are below 2^31 bytes).
+    constexpr int G_OOB = static_cast<int>(1u << 31);
     const int a_t = wave_id_a / (T::A_CHUNKS / T::a_buffer_load_insts);
     auto prefetch_a = [&](int stage, int tile) {
         async_load_imm<T::VEC_A>(g_a, s_a.ptr, u_ga + (tile + a_t < k_end ? 0 : G_OOB), u_sa + sa_offset(stage), ga_offset(tile));
