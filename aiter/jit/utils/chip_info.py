@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+import contextlib
 import functools
 import glob
 import logging
@@ -363,6 +364,11 @@ def get_cu_num():
     return cu_num
 
 
+def is_mi308x() -> bool:
+    """Whether the live device is an MI308X: gfx942 binned to 80 CUs."""
+    return get_gfx_runtime() == "gfx942" and get_cu_num() == 80
+
+
 _CDNA4_CUS_PER_XCD = 32
 _CDNA4_MAX_XCDS = 8
 
@@ -420,31 +426,110 @@ class PartitionInfo(NamedTuple):
 
 
 _SYSFS_PCI_DEVICES = "/sys/bus/pci/devices"
+_DEV_DRI = "/dev/dri"
 _PARTITION_COUNTS = {"SPX": 1, "DPX": 2, "TPX": 3, "QPX": 4}
 
 
-def get_partition_info(device: int | None = None) -> PartitionInfo:
-    """Compute partition and CU counts of a GPU, from torch and amdgpu sysfs.
+def _rocr_gpus() -> list[dict[str, str]]:
+    """KFD properties of the GPUs that ROCr reports, in the order of ROCr.
 
-    device is a torch device index and defaults to the current device. cu_num
-    is get_cu_num_device(device), so CU_NUM can lower it. The mode is the
-    current_compute_partition of the PCI device, and each partition has an
-    equal share of the CUs of the chip. In CPX, each XCC is one partition.
-    When the driver does not report the mode (for example, on an SR-IOV VF
-    guest), AITER_FULL_CHIP_CU_NUM gives the CU count of the full chip.
+    As in libhsakmt, a GPU is a KFD node with SIMDs whose properties the
+    process can read and whose render node exists. KFD does not let a
+    container read the nodes of GPUs outside its device cgroup. As in ROCr,
+    ROCR_VISIBLE_DEVICES then selects GPUs by index or UUID prefix and stops
+    at the first invalid or repeated entry.
     """
-    import torch
+    gpus = []
+    nodes = glob.glob(os.path.join(_KFD_TOPOLOGY_NODES, "*"))
+    for node in sorted(nodes, key=lambda node: int(os.path.basename(node))):
+        try:
+            with open(os.path.join(node, "properties")) as f:
+                props = dict(kv for kv in map(str.split, f) if len(kv) == 2)
+        except OSError:
+            continue
+        render = os.path.join(_DEV_DRI, f"renderD{props.get('drm_render_minor')}")
+        if int(props.get("simd_count", 0)) and os.path.exists(render):
+            gpus.append(props)
+    env = os.environ.get("ROCR_VISIBLE_DEVICES")
+    if env is None:
+        return gpus
+    uuids = [f"GPU-{int(gpu.get('unique_id', 0)):016X}" for gpu in gpus]
+    visible: list[int] = []
+    for token in env.split(","):
+        token = token.strip().upper()
+        if token.startswith("G"):
+            hits = [i for i, uuid in enumerate(uuids) if uuid.startswith(token)]
+            if len(hits) != 1:
+                break
+            index = hits[0]
+        else:
+            try:
+                index = int(token, 0)
+            except ValueError:
+                break
+        if not 0 <= index < len(gpus) or index in visible:
+            break
+        visible.append(index)
+    return [gpus[i] for i in visible]
 
+
+def _hip_gpus() -> list[dict[str, str]]:
+    """KFD properties of the GPUs that HIP reports, in the order of HIP.
+
+    As in CLR, HIP_VISIBLE_DEVICES, or CUDA_VISIBLE_DEVICES when it is not
+    set, selects ROCr GPUs by index or UUID. It skips repeated GPUs and stops
+    at the first invalid entry, so a set but empty value hides all GPUs.
+    """
+    gpus = _rocr_gpus()
+    env = os.environ.get("HIP_VISIBLE_DEVICES", os.environ.get("CUDA_VISIBLE_DEVICES"))
+    if env is None:
+        return gpus
+    uuids = [f"GPU-{int(gpu.get('unique_id', 0)):016x}" for gpu in gpus]
+    selected: list[int] = []
+    for token in env.split(","):
+        if "GPU-" in token:
+            token = next(
+                (str(i) for i, uuid in enumerate(uuids) if token in uuid), token
+            )
+        if not token.isdigit() or str(int(token)) != token or int(token) >= len(gpus):
+            break
+        if int(token) not in selected:
+            selected.append(int(token))
+    return [gpus[i] for i in selected]
+
+
+def _current_device() -> int:
+    """HIP index of the current device. It is 0 until torch starts HIP."""
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_initialized():
+        return torch.cuda.current_device()
+    return 0
+
+
+def get_partition_info(device: int | None = None) -> PartitionInfo:
+    """Compute partition and CU counts of a GPU, from KFD and amdgpu sysfs.
+
+    device is a HIP device index and defaults to the current device. This
+    function does not start HIP. cu_num is the CU count of the KFD node of the
+    GPU, which CU_NUM can lower. The mode is the current_compute_partition of
+    the PCI device of the GPU, which all its partitions share. Each partition
+    has an equal share of the CUs of the chip. In CPX, each active XCC is one
+    partition.
+    """
     if device is None:
-        device = torch.cuda.current_device()
-    props = torch.cuda.get_device_properties(device)
-    physical = torch_processor_count_to_cu(
-        props.gcnArchName, props.multi_processor_count
-    )
+        device = _current_device()
+    gpus = _hip_gpus()
+    if not 0 <= device < len(gpus):
+        raise RuntimeError(f"GPU {device} is not visible: KFD lists {len(gpus)} GPUs")
+    props = gpus[device]
+    physical = int(props["simd_count"]) // int(props["simd_per_cu"])
+    # location_id[15:0] is the PCI bus, device and function. A secondary
+    # partition has its index as the function, and function 0 is the GPU.
+    location = int(props["location_id"])
     pci = os.path.join(
         _SYSFS_PCI_DEVICES,
-        f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:"
-        f"{props.pci_device_id:02x}.0",
+        f"{int(props.get('domain', 0)):04x}:{location >> 8 & 0xFF:02x}:"
+        f"{location >> 3 & 0x1F:02x}.0",
     )
     try:
         with open(os.path.join(pci, "current_compute_partition")) as f:
@@ -452,16 +537,23 @@ def get_partition_info(device: int | None = None) -> PartitionInfo:
     except OSError:
         mode = None
     if mode == "CPX":
-        num_partitions = len(glob.glob(os.path.join(pci, "ip_discovery/die/*/GC/*")))
+        num_partitions = 0
+        for path in glob.glob(os.path.join(pci, "ip_discovery/die/*/GC/*/harvest")):
+            with open(path) as f:
+                num_partitions += int(f.read(), 16) == 0
     else:
         num_partitions = _PARTITION_COUNTS.get(mode)
-    if not num_partitions:
-        full_chip_cu_num = int(os.getenv("AITER_FULL_CHIP_CU_NUM", "0"))
-        if full_chip_cu_num >= physical and full_chip_cu_num % physical == 0:
-            num_partitions = full_chip_cu_num // physical
+    version = int(props["gfx_target_version"])
+    gfx = f"gfx{version // 10000}{version // 100 % 100}{version % 100:x}"
+    # Some ROCr versions name an A0 gfx1250 (ASIC revision 0) gfx1250-strict.
+    if gfx == "gfx1250" and not int(props["capability"]) >> 22 & 0xF:
+        with contextlib.suppress(Exception):
+            if ("gfx1250-strict", 0) in _rocminfo_gpu_agents():
+                gfx += "-strict"
+    cu_num = int(os.getenv("CU_NUM", "0"))
     return PartitionInfo(
-        gfx=get_gfx_runtime_for_device(device),
-        cu_num=get_cu_num_device(device),
+        gfx=gfx,
+        cu_num=min(cu_num, physical) if cu_num > 0 else physical,
         full_chip_cu_num=physical * num_partitions if num_partitions else None,
         compute_partition=mode,
         num_partitions=num_partitions or None,
@@ -489,10 +581,8 @@ def _tuned_cu_nums_of_device(device: int) -> tuple[int, ...]:
 @assume_constant_result
 def _shared_tuned_cu_nums() -> tuple[int, ...] | None:
     """The tuned CU counts of every visible GPU, or None if they differ."""
-    import torch
-
     try:
-        num_gpus = torch.cuda.device_count()
+        num_gpus = len(_hip_gpus())
     except Exception:  # noqa: BLE001  no GPU info: exact rows only
         return ()
     cu_nums = {_tuned_cu_nums_of_device(device) for device in range(num_gpus)}
@@ -515,7 +605,7 @@ def get_tuned_cu_nums(
     fallback off, so a partition uses only its own CU count. It is read at
     the first lookup of each device.
 
-    device is a torch device index and defaults to the current device. When
+    device is a HIP device index and defaults to the current device. When
     all visible GPUs have the same CU counts, a lookup does not query the
     device.
 
@@ -531,9 +621,7 @@ def get_tuned_cu_nums(
     else:
         cu_nums = _shared_tuned_cu_nums()
         if cu_nums is None:
-            import torch
-
-            cu_nums = _tuned_cu_nums_of_device(torch.cuda.current_device())
+            cu_nums = _tuned_cu_nums_of_device(_current_device())
     if cu_num is None:
         return cu_nums or (get_cu_num(),)
     if cu_nums and int(cu_num) == cu_nums[0]:

@@ -104,8 +104,9 @@ from aiter.moev2.segments.ck_tile import (  # noqa: F401
     cktile_moe_stage1,
     cktile_moe_stage2,
 )
-from aiter.moev2.segments.defaults import (
+from aiter.moev2.segments.defaults import (  # noqa: F401
     BLOCK_SIZE_M,
+    default_block_m,
     get_block_size_M,
     get_ksplit,
     use_nt,
@@ -126,6 +127,8 @@ from aiter.moev2.segments.flydsl import (  # noqa: F401
     _mxfp4_scale_u8,
     _needs_swiglu_bias_support,
     _normalize_bias_for_kernel,
+    _opus_stage1_inter_dim_pad,
+    _stage1_inter_dim_pad,
     _stage2_honors_runtime_reduce_override,
     _stage2_runtime_uses_route_reduce,
     _stage2_scratch,
@@ -4934,12 +4937,7 @@ def _get_2stage_cfgs(
         block_m = (
             BLOCK_SIZE_M
             if run_1stage
-            else (
-                # block_m=16 CK stage1 uses KPerBlock=256 (K=model_dim)
-                (64 if token > 32 else 16 if model_dim % 256 == 0 else 32)
-                if q_type == QuantType.per_1x128
-                else get_block_size_M(token, topk, expert, inter_dim)
-            )
+            else default_block_m(q_type, token, topk, expert, inter_dim, model_dim)
         )
         ksplit = (
             ksplit
@@ -5168,14 +5166,22 @@ def _get_2stage_cfgs(
                 kernelName=kernelName1,
                 activation=activation,
                 block_m=block_m,
-                inter_dim_pad=intermediate_pad,
+                inter_dim_pad=_opus_stage1_inter_dim_pad(
+                    kernelName1,
+                    kernelName2,
+                    inter_dim,
+                    intermediate_pad,
+                    has_stage2_bias,
+                ),
             )
         elif is_flydsl1:
             stage1_func = functools.partial(
                 _flydsl_stage1_wrapper,
                 kernelName=kernelName1,
                 activation=activation,
-                inter_dim_pad=intermediate_pad,
+                inter_dim_pad=_stage1_inter_dim_pad(
+                    kernelName2, inter_dim, intermediate_pad, has_stage2_bias
+                ),
                 model_dim_pad=hidden_pad,
             )
         else:
@@ -5819,6 +5825,19 @@ def fused_moe_2stages(
     assert (
         _metadata is None or _metadata_transform is None
     ), "fused_moe_2stages: _metadata and _metadata_transform are exclusive"
+    if w2.dtype != w1.dtype:
+        # get_2stage_cfgs keys its stage 2 kernel module choice on q_dtype_w
+        # (derived from w1.dtype) for every quant type and activation
+        # (see #9818). per_1x32 is included too: cktile_moe_gemm2's fp8-XQ
+        # branch (moe_cktile2stages.cu:519-531) has no catch-all -- a
+        # mismatched WQ.dtype there silently returns Y untouched, no
+        # TORCH_CHECK reached (aiter-bot finding on #9818).
+        raise NotImplementedError(
+            "requires w2.dtype == w1.dtype; got "
+            f"w1.dtype={w1.dtype!r}, w2.dtype={w2.dtype!r} (stage 2's "
+            "kernel module is chosen from w1.dtype, so w2 would be read "
+            "as w1's dtype)."
+        )
     if _metadata is not None:
         metadata = _metadata
     else:
