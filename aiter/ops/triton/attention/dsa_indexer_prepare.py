@@ -307,7 +307,8 @@ def dsa_indexer_prepare(
         )
         # Rows per MFMA tile: a power of two so the diagonal reduce can reshape.
         rt = 4 if tokens >= 4 else (2 if tokens >= 2 else 1)
-        row_first = rt == 4 and tokens % 4 == 0 and tokens >= 8
+        # The row-first order has no row mask (the kernel asserts both).
+        row_first = cfg["ROW_FIRST"] and rt == 4 and tokens % 4 == 0
         _packed_key[(key_parts * (128 // bn) * triton.cdiv(tokens, rt),)](
             x,
             wk,
@@ -355,7 +356,7 @@ def dsa_indexer_prepare(
             weights_scale,
             True,
             buffer,
-            4,
+            cfg["KV"],
             num_warps=1,
             enable_fp_fusion=False,
         )
@@ -380,7 +381,8 @@ def dsa_indexer_prepare(
         )
         < 1 << 31
     )
-    compact = tokens in (1, 2, 4, 8, 16)
+    # The compact tiles broadcast the live rows over 16 MFMA rows.
+    compact = 16 % tokens == 0
     kp = torch.empty((tokens, kg, HEAD_DIM), dtype=torch.float32, device=device)
     qp = torch.empty((tokens, heads, qg, HEAD_DIM), dtype=torch.float32, device=device)
     gp = torch.empty((gg, tokens, heads), dtype=torch.float32, device=device)
@@ -471,7 +473,7 @@ def dsa_indexer_prepare(
         weights_scale,
         False,
         buffer,
-        2,
+        cfg["KV"],
         num_warps=1,
         enable_fp_fusion=False,
     )
