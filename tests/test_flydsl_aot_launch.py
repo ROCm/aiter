@@ -855,6 +855,32 @@ def test_gfx942_moe_keeps_no_buffer_or_device_value_of_a_dry_run(monkeypatch):
         quant._max_workgroups.cache_clear()
 
 
+def test_tuned_cu_counts_of_a_dry_run_are_not_kept(monkeypatch):
+    """The GPU of a dry run has no compute partition. The tuned CU counts of a
+    GPU of this node are not handed to a dry run, nor its counts kept."""
+    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.jit.utils import chip_info
+
+    info = chip_info.PartitionInfo("gfx942", 152, 304, "DPX", 2)
+    monkeypatch.delenv("AITER_TUNED_CU_FALLBACK", raising=False)
+    monkeypatch.setattr(chip_info, "_hip_gpus", lambda: [info])
+    monkeypatch.setattr(
+        chip_info, "get_partition_info", lambda device: chip_info._hip_gpus()[device]
+    )
+    caches = (chip_info._tuned_cu_nums_of_device, chip_info._shared_tuned_cu_nums)
+    for cache in caches:
+        cache.cache_clear()
+    try:
+        assert chip_info.get_tuned_cu_nums() == (152, 304)
+        with dry_run("gfx950", 256):
+            assert chip_info.get_tuned_cu_nums() == (256,)
+            assert chip_info.get_tuned_cu_nums(device=0) == (256,)
+        assert chip_info.get_tuned_cu_nums() == (152, 304)
+    finally:
+        for cache in caches:
+            cache.cache_clear()
+
+
 def test_opus_sort_keeps_no_workspace_size_of_a_dry_run(monkeypatch):
     """The Opus sort keeps its workspace size per shape and device. An AOT dry
     run answers that query itself (0: it launches no sort); a size first asked

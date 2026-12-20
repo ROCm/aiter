@@ -62,12 +62,21 @@ consistent bias towards FlyDSL.
 
 from __future__ import annotations
 
+import atexit
+import gc
+import multiprocessing
 import os
+import pickle
+import queue
 import re
+import signal
 import statistics
 import sys
+import time
+import traceback
 from dataclasses import dataclass
 from datetime import datetime
+from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
 
 import pandas as pd
@@ -242,6 +251,306 @@ def speedup(base_us: float | None, us: float | None) -> float | None:
     if base_us is None or us is None:
         return None
     return base_us / us
+
+
+# ---------------------------------------------------------------------------
+# Shared rank workers
+# ---------------------------------------------------------------------------
+# A verify spawn costs a process start, ``import torch``/``aiter``, a
+# distributed init and a teardown -- several seconds at TP4 and ~25 s at TP8 --
+# while the engine build and the checks take a fraction of that. A test file
+# therefore runs the spawns that only need an engine as jobs on one long-lived
+# process per rank and world size, which joins its groups once (``setup``).
+# The checks that need a clean process by design (production dispatch, skewed
+# init, first call in capture, cold-start assertions) keep their own spawn.
+# The workers of every world size stay up until the test closes them, so such a
+# spawn shares its GPUs with idle workers. These hold a context and their
+# communicators, but none of the memory a job cached: that goes back to the
+# driver when the job ends.
+# A job sees the parent's current variables with these prefixes, as a fresh
+# process would inherit them, whatever an earlier job in the worker set or
+# deleted. That only reaches code that reads them while the job runs. A value a
+# process reads once keeps what that read found: at import, when the worker
+# started (``allreduce_policy.FUSED_LADDERS`` from
+# ``AITER_FLY_AR_FUSED_LADDERS``, ``quick_all_reduce``'s check of
+# ``AITER_QUICK_REDUCE_QUANTIZATION``), or in a cached call an earlier job may
+# have made (``detect_arch``, from ``GPU_ARCHS`` under ``AITER_AOT_REPLAY``).
+# Variables outside these prefixes (``HIP_*``, ``HSA_*``, ``NCCL_*``) are not
+# re-applied at all: a job sees them as the worker inherited them. A check that
+# has to change any of these needs a fresh spawn.
+ENV_PREFIXES = ("AITER_", "FLYDSL_")
+
+
+def _exit_status(code: int | None) -> str:
+    """How a worker process ended"""
+    if code is None:
+        return "still running"
+    if code < 0:
+        try:
+            return f"killed by {signal.Signals(-code).name}"
+        except ValueError:
+            return f"killed by signal {-code}"
+    return f"exited with code {code}"
+
+
+def _die_with_parent() -> None:
+    """Have the kernel SIGKILL this worker when the test process dies.
+
+    A worker otherwise outlives a parent that is killed (a CI step timeout, the
+    OOM killer) or ends without running ``atexit``: it waits for its next job
+    forever, or stays stuck in the one it was running, and keeps its GPU
+    context and communicators. Linux only. The signal follows the thread
+    that started the worker, which is the test's main thread.
+    """
+    if not sys.platform.startswith("linux"):
+        return
+    import ctypes
+
+    pr_set_pdeathsig = 1
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(pr_set_pdeathsig, signal.SIGKILL, 0, 0, 0) != 0:
+        return
+    # The parent may have died before prctl took effect.
+    if os.getppid() != multiprocessing.parent_process().pid:
+        os._exit(1)
+
+
+def _release_job_memory() -> None:
+    """Hand back to the driver the GPU memory a finished job left cached."""
+    gc.collect()
+    if torch.cuda.is_initialized():
+        torch.cuda.empty_cache()
+
+
+def _server_loop(
+    rank: int, tp: int, init_method: str, setup, teardown, jobs, results
+) -> None:
+    """One rank of a shared worker: *setup*, then run jobs until told to stop,
+    then *teardown*.
+
+    A job is ``(fn, env, kwds)``, pickled; ``fn`` takes the ``rank``, ``tp``
+    and ``init_method`` a spawn target does, and returns what the target would.
+    The answer carries that result pickled, or the traceback. ``teardown(rank,
+    tp)`` is the destroy a fresh spawn ran after its checks; it answers the stop
+    like a job, with ``None`` or its traceback. A *setup* that raises answers
+    the first job with its traceback.
+    """
+    _die_with_parent()
+    try:
+        setup(rank, tp, init_method)
+    except BaseException:  # noqa: BLE001
+        results.put((rank, False, f"in setup:\n{traceback.format_exc()}"))
+        return
+    while True:
+        job = jobs.get()
+        if job is None:
+            break
+        try:
+            fn, env, kwds = pickle.loads(job)
+            for key in [
+                k for k in os.environ if k.startswith(ENV_PREFIXES) and k not in env
+            ]:
+                del os.environ[key]
+            os.environ.update(env)
+            out = fn(rank=rank, tp=tp, init_method=init_method, **kwds)
+            answer = bytes(ForkingPickler.dumps(out))
+            del out
+            _release_job_memory()
+            results.put((rank, True, answer))
+        except BaseException:  # noqa: BLE001
+            results.put((rank, False, traceback.format_exc()))
+            # The peers may be stuck in a collective, so no teardown: the
+            # parent discards the workers.
+            return
+    try:
+        teardown(rank, tp)
+        results.put((rank, True, None))
+    except BaseException:  # noqa: BLE001
+        results.put((rank, False, traceback.format_exc()))
+
+
+class RankServer:
+    """``tp`` long-lived rank processes that run jobs in lockstep."""
+
+    def __init__(self, tp: int, setup, teardown, init_method: str):
+        ctx = multiprocessing.get_context("spawn")
+        self.tp = tp
+        self.key = (tp, setup, teardown)
+        self.closed = False
+        self.jobs = [ctx.Queue() for _ in range(tp)]
+        self.results = ctx.Queue()
+        self.procs = [
+            ctx.Process(
+                target=_server_loop,
+                args=(
+                    rank,
+                    tp,
+                    init_method,
+                    setup,
+                    teardown,
+                    self.jobs[rank],
+                    self.results,
+                ),
+                daemon=True,
+            )
+            for rank in range(tp)
+        ]
+        for proc in self.procs:
+            proc.start()
+
+    def alive(self) -> bool:
+        return all(p.is_alive() for p in self.procs)
+
+    def _answers(self, what: str, timeout: float):
+        """Yield each rank's ``(rank, ok, payload)`` as it arrives, until every
+        rank has answered.
+
+        Raises ``multiprocessing.TimeoutError`` if one has not within *timeout*
+        seconds, or has died without answering. A rank writes its answer before
+        it exits, so the queue is drained once more before a dead rank counts as
+        silent.
+        """
+        pending = set(range(self.tp))
+        deadline = time.monotonic() + timeout
+        while pending:
+            try:
+                rank, ok, payload = self.results.get(timeout=1.0)
+            except queue.Empty:
+                if time.monotonic() > deadline:
+                    raise multiprocessing.TimeoutError(
+                        f"{len(pending)} rank(s) did not finish {what} "
+                        f"within {timeout:.0f} s"
+                    ) from None
+                dead = [r for r in sorted(pending) if not self.procs[r].is_alive()]
+                if not dead:
+                    continue
+                try:
+                    rank, ok, payload = self.results.get(timeout=1.0)
+                except queue.Empty:
+                    raise multiprocessing.TimeoutError(
+                        ", ".join(
+                            f"rank {r} ({_exit_status(self.procs[r].exitcode)})"
+                            for r in dead
+                        )
+                        + f" died during {what}"
+                    ) from None
+            pending.discard(rank)
+            yield rank, ok, payload
+
+    def run(self, fn, kwds: dict, timeout: float, env_extra: dict | None = None):
+        """*fn* on every rank, with *kwds*. Returns each rank's result, in rank
+        order.
+
+        A job that raises, or a worker whose setup did, fails with the
+        traceback as a ``RuntimeError``. One that does not finish in *timeout*
+        seconds, or whose rank dies (a faulted kernel kills it), raises
+        ``multiprocessing.TimeoutError``, which is what a spawn pool raises for a
+        rank that never answers. Either way the other ranks may be stuck in a
+        collective, so the workers are discarded; the next job starts new ones.
+        A job that cannot be pickled raises here, before any rank gets it.
+        """
+        env = {k: v for k, v in os.environ.items() if k.startswith(ENV_PREFIXES)}
+        for key, value in (env_extra or {}).items():
+            env.setdefault(key, value)
+        job = bytes(ForkingPickler.dumps((fn, env, kwds)))
+        for q in self.jobs:
+            q.put(job)
+        got: dict[int, object] = {}
+        try:
+            for rank, ok, payload in self._answers(fn.__name__, timeout):
+                if not ok:
+                    raise RuntimeError(
+                        f"rank {rank} failed in {fn.__name__}:\n{payload}"
+                    )
+                got[rank] = pickle.loads(payload)
+        except BaseException:
+            self.close(kill=True)
+            raise
+        return [got[r] for r in range(self.tp)]
+
+    def close(self, kill: bool = False) -> list[str]:
+        """Stop the workers. Unless *kill*, every rank first runs its teardown.
+
+        Returns what went wrong in a graceful stop, as a fresh spawn's exit would
+        have shown it: a teardown that raised or hung, and a rank that did not
+        exit, or exited with a nonzero code. Empty after *kill*, and on a
+        server already closed.
+        """
+        if _SERVERS.get(self.key) is self:
+            del _SERVERS[self.key]
+        if self.closed:
+            return []
+        self.closed = True
+        problems = []
+        if not kill:
+            for q in self.jobs:
+                q.put(None)
+            try:
+                for rank, ok, payload in self._answers("teardown", 60):
+                    if not ok:
+                        problems.append(
+                            f"tp={self.tp} rank {rank} teardown failed:\n{payload}"
+                        )
+            except multiprocessing.TimeoutError as e:
+                problems.append(f"tp={self.tp}: {e}")
+            for proc in self.procs:
+                proc.join(timeout=30)
+            for rank, proc in enumerate(self.procs):
+                if proc.is_alive():
+                    problems.append(f"tp={self.tp} rank {rank} did not exit")
+                elif proc.exitcode != 0:
+                    problems.append(
+                        f"tp={self.tp} rank {rank} {_exit_status(proc.exitcode)}"
+                    )
+        for proc in self.procs:
+            if proc.is_alive():
+                proc.terminate()
+        for proc in self.procs:
+            proc.join(timeout=10)
+        # A rank can ignore or handle SIGTERM; it cannot ignore SIGKILL.
+        for proc in self.procs:
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=10)
+        return problems
+
+
+# Keyed by ``(world_size, setup, teardown)``: a worker only has the groups and
+# module state its own *setup* made, so a caller with another one, such as a
+# second test file in the same process, gets workers of its own.
+_SERVERS: dict[tuple, RankServer] = {}
+
+
+def rank_server(world_size: int, setup, teardown, new_init_method) -> RankServer:
+    """The shared workers of *world_size* and *setup*, started on first use (and
+    again after a failed job discarded them). *new_init_method* returns a fresh
+    rendezvous; it is called only to start workers."""
+    key = (world_size, setup, teardown)
+    srv = _SERVERS.get(key)
+    if srv is not None and not srv.alive():
+        srv.close(kill=True)
+        srv = None
+    if srv is None:
+        srv = _SERVERS[key] = RankServer(world_size, setup, teardown, new_init_method())
+    return srv
+
+
+def close_rank_servers() -> list[str]:
+    """Stop every shared worker gracefully. Returns what went wrong,
+    for the caller to count as failed checks.
+    """
+    problems = []
+    for srv in list(_SERVERS.values()):
+        problems += srv.close()
+    return problems
+
+
+@atexit.register
+def _close_rank_servers_at_exit() -> None:
+    # Only reached with servers left if the test did not close them, e.g. it
+    # raised: the exit code is already decided, so report and move on.
+    for problem in close_rank_servers():
+        print(f"shared rank worker: {problem}", file=sys.stderr)
 
 
 def gpu_count() -> int:

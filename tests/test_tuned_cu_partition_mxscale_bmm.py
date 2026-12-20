@@ -3,7 +3,6 @@
 """MXFP8 BMM tuned-row lookup on compute partitions, with the partition mocked."""
 
 import pytest
-import torch
 
 from aiter.jit.utils import chip_info
 from aiter.ops import batched_gemm_op_a8w8, gemm_op_common
@@ -23,7 +22,7 @@ DEVICES = {0: (256,), 1: (128, 256)}
 def node(monkeypatch):
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", DEVICES.get)
     monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(chip_info, "_current_device", lambda: 1)
     monkeypatch.setattr(policy, "_load_mxscale_bmm_tuned", lambda *_: TABLE)
     monkeypatch.setattr(
         gemm_op_common, "get_padded_m", lambda m, n, k, gl: (256, 512)[gl]
@@ -57,7 +56,7 @@ def test_mxscale_bmm_lookup_follows_the_current_device(monkeypatch):
     devices = {0: (128,), 1: DEVICES[1]}
     current = [1]
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
+    monkeypatch.setattr(chip_info, "_current_device", lambda: current[0])
     monkeypatch.setattr(policy, "get_gfx", lambda: "gfx950")
     monkeypatch.setattr(policy, "get_cu_num", lambda: 128)
     lookup = batched_gemm_op_a8w8.lookup_mxscale_bmm_config
