@@ -3,7 +3,6 @@
 """MQA logits tuned-row lookups on compute partitions, with the partition mocked."""
 
 import pytest
-import torch
 
 from aiter import mqa_logits, paged_mqa_logits
 from aiter.jit.utils import chip_info
@@ -103,7 +102,7 @@ def test_lookup_follows_the_current_device(monkeypatch, module, shape, lens, bac
     current = [1]
     monkeypatch.setattr(chip_info, "_tuned_cu_nums_of_device", devices.get)
     monkeypatch.setattr(chip_info, "_shared_tuned_cu_nums", lambda: None)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
+    monkeypatch.setattr(chip_info, "_current_device", lambda: current[0])
     monkeypatch.setattr(module, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.setattr(module, "get_cu_num", lambda: 128)
     table = {("gfx950", 256, *shape): {lens: {"backend": "full_chip"}}}
