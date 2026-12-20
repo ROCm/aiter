@@ -690,35 +690,43 @@ class MegaMoeTP:
                     xl_rows, b.tailq(False, self.engine.tn_local, True), xl=True
                 )
         cfg, dev = self.cfg, b.device
-        for m_rep in rows:
-            m_loc = min(m_rep, hi)
-            m = m_loc * cfg.world_size if ar else m_loc  # (ar: the replicated batch)
-            x = torch.zeros((m, cfg.model_dim), dtype=torch.bfloat16, device=dev)
+
+        def _warmup_inputs(m_rows: int):
+            x = torch.zeros((m_rows, cfg.model_dim), dtype=torch.bfloat16, device=dev)
             # balanced routing: token i's slot j to expert (i (topk - 1) + j) % (experts - 1),
             # the shared expert (experts - 1) last
-            r = torch.arange(m, device=dev)[:, None] * (cfg.topk - 1) + torch.arange(
-                cfg.topk - 1, device=dev
-            )
+            r = torch.arange(m_rows, device=dev)[:, None] * (
+                cfg.topk - 1
+            ) + torch.arange(cfg.topk - 1, device=dev)
             ids = torch.cat(
                 [
                     r % (cfg.experts - 1),
-                    torch.full((m, 1), cfg.experts - 1, device=dev),
+                    torch.full((m_rows, 1), cfg.experts - 1, device=dev),
                 ],
                 1,
             )
             ids = ids.to(torch.int32).contiguous()
             tw = torch.full(
-                (m, cfg.topk), 1.0 / cfg.topk, dtype=torch.float32, device=dev
+                (m_rows, cfg.topk), 1.0 / cfg.topk, dtype=torch.float32, device=dev
             )
+            return x, tw, ids
+
+        for m_rep in rows:
+            m_loc = min(m_rep, hi)
+            m = m_loc * cfg.world_size if ar else m_loc  # (ar: the replicated batch)
+            x, tw, ids = _warmup_inputs(m)
             self.forward(x, tw, ids)
-            if ar and cfg.world_size > 1 and m_loc % PAD == 0:
-                self.forward(x[:-1], tw[:-1], ids[:-1])
+            if ar and m_loc % PAD == 0:
+                if cfg.world_size > 1 or m_loc > self.bigm_m:
+                    self.forward(x[:-1], tw[:-1], ids[:-1])
+                elif hi > m_loc:
+                    self.forward(*_warmup_inputs(m_loc + 1))
             if btail:
                 res = torch.zeros(
                     (m_loc, cfg.model_dim), dtype=torch.bfloat16, device=dev
                 )
                 self.forward(x, tw, ids, tail=(res, res, x[0]), bf16=tail_bf16)
-            torch.cuda.synchronize()
+            torch.cuda.synchronize(dev)
 
     @property
     def max_local_tokens(self) -> int:

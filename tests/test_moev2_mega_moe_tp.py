@@ -12,6 +12,7 @@ over a fake instance (warm-up, weights, the optional tail, health, reset, releas
 TP GPU differential is tests/moe_dispatch/mega_moe_tp_differential.py.
 """
 
+import contextlib
 import types
 from unittest import mock
 
@@ -870,7 +871,7 @@ def _patch_bigm_cpu(monkeypatch, *, world_size=4, rank=0, cu=256):
             self.storage = torch.empty(
                 -(-self._cursor // align) * align, dtype=torch.uint8, device=self.device
             )
-            self.base = 0
+            self.base = int(self.storage.data_ptr())
             self.bases = torch.zeros(self.world, dtype=torch.int64, device=self.device)
             self.consumed = torch.zeros(
                 (2, self.world * self.nq), dtype=torch.int32, device=self.device
@@ -911,7 +912,8 @@ def _patch_bigm_cpu(monkeypatch, *, world_size=4, rank=0, cu=256):
     monkeypatch.setattr(bc.dist, "get_world_size", lambda g=None: world_size)
     monkeypatch.setattr(bc.dist, "get_rank", lambda g=None: rank)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    monkeypatch.setattr(torch.cuda, "device", lambda d=None: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda d=None: None)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(
         torch.cuda,
@@ -1073,9 +1075,11 @@ def test_bigm_prepare_non_pad_and_chunks(monkeypatch, mode):
     monkeypatch.setattr(
         bigm,
         "_moe",
-        lambda x, *a, **kw: seen.append((x.shape[0], kw.get("full") is not None))
-        or torch.zeros(
-            (x.shape[0] * (4 if mode == "ar" else 1), x.shape[1]), dtype=x.dtype
+        lambda x, tw, ids, out, tail, local, gather=False, full=None: (
+            seen.append((x.shape[0], full is not None))
+            or torch.zeros(
+                (x.shape[0] * (4 if mode == "ar" else 1), x.shape[1]), dtype=x.dtype
+            )
         ),
     )
     with mock.patch("torch.cuda.synchronize"):
@@ -1129,15 +1133,40 @@ def test_bigm_padding_cleared_and_gather_rows_checks(monkeypatch):
     base = torch.zeros(4 * 512 + 1, dtype=torch.bfloat16)
     misaligned = base[1:].view(4, 512)
     assert misaligned.is_contiguous() and misaligned.data_ptr() % 16 != 0
-    seen_ptrs = []
+    seen_calls, seen_devs, seen_streams = [], [], []
+
+    @contextlib.contextmanager
+    def _rec_dev(d):
+        seen_devs.append(d)
+        yield
+
+    monkeypatch.setattr(torch.cuda, "device", _rec_dev)
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda d=None: seen_streams.append(d) or "strm"
+    )
     monkeypatch.setattr(bc, "_compile_gather_rows_kernel", lambda *a: "gr_launch")
     monkeypatch.setattr(
         bigm,
         "_run",
-        lambda launch, args, msg=None: seen_ptrs.append((launch, args[3])),
+        lambda launch, args, msg=None: seen_calls.append((launch, args[3], args[-1])),
     )
     bigm.gather_rows(misaligned)
-    assert seen_ptrs and seen_ptrs[0][0] == "gr_launch" and seen_ptrs[0][1] % 16 == 0
+    assert seen_calls and seen_calls[0][0] == "gr_launch"
+    assert seen_calls[0][1] % 16 == 0 and seen_calls[0][2] == "strm"
+    assert seen_devs == [bigm.device] and seen_streams == [bigm.device]
+
+    # Arena-aliasing input must be cloned before both collective and local writes.
+    arena_lo = bigm.sd.storage.data_ptr()
+    arena_hi = arena_lo + bigm.sd.storage.nbytes
+    bigm.gather_rows(bigm._brows_out[:4])
+    alias_ptr = seen_calls[-1][1]
+    assert not (arena_lo <= alias_ptr < arena_hi)
+
+    bigm._brows_out[:8].copy_(torch.arange(8 * 512, dtype=torch.bfloat16).view(8, 512))
+    overlap = bigm._brows_out.reshape(-1)[1 : 4 * 512 + 1].view(4, 512)
+    expected = overlap.clone()
+    out_local = bigm.gather_rows(overlap, local=True)
+    assert torch.equal(out_local[:4], expected)
 
     # Simulate stale tokens left in rows 65..127 (e.g. from a captured 100-row replay).
     xp, twp, idp, rp, _, _ = bigm._pads
@@ -1172,3 +1201,67 @@ def test_bigm_padding_cleared_and_gather_rows_checks(monkeypatch):
         x, tw, ids, tail=(res, res.clone(), torch.ones((512,), dtype=torch.bfloat16))
     )
     assert seen == [(0.0, 0.0, -1, -1, 0.0)]
+
+
+@pytest.mark.parametrize("rep_rows", [[64, 128], [64]])
+def test_bigm_prepare_tp1_ar(monkeypatch, rep_rows):
+    from aiter.ops.flydsl.kernels.mega_moe_tp import bigm_compute as bc
+
+    _patch_bigm_cpu(monkeypatch, world_size=1)
+    cfg = legacy.MegaMoeTPConfig(
+        rank=0,
+        world_size=1,
+        model_dim=512,
+        inter_dim=512,
+        experts=33,
+        topk=5,
+        max_local_tokens=128,
+        activation=ActivationType.Swiglu,
+        comm_mode="ar",
+        bigm_min_tokens=64,
+    )
+    w = torch.zeros(1, dtype=torch.uint8)
+    mtp = legacy.MegaMoeTP(cfg, w1=w, w1_scale=w, w2=w, w2_scale=w)
+    bigm = mtp.bigm()
+    monkeypatch.setattr(bigm, "io_rows_per_kernel", lambda lo, hi: rep_rows)
+    pre = []
+    monkeypatch.setattr(
+        bigm,
+        "precompile",
+        lambda rows, tailq, xl=False: pre.append((tuple(rows), tailq, xl)),
+    )
+    warmed_xl = []
+    monkeypatch.setattr(
+        bigm,
+        "_moe",
+        lambda x, tw, ids, out, tail, local, gather=False, full=None: (
+            warmed_xl.append((x.shape[0], full is not None)) or torch.zeros_like(x)
+        ),
+    )
+    with mock.patch("torch.cuda.synchronize"):
+        mtp.prepare([65])
+    assert any(not xl for _, _, xl in pre) and any(xl for _, _, xl in pre)
+    assert any(not is_xl for _, is_xl in warmed_xl) and any(
+        is_xl for _, is_xl in warmed_xl
+    )
+
+    # Distinct dev indices produce distinct compiled-handle launchers.
+    monkeypatch.setattr(bc, "compile_bigm_kernel", lambda *a, dev=0, **kw: ("k", dev))
+    assert bigm._io_launch(64, 3, xl=False) == ("k", 0)
+    monkeypatch.setattr(bigm, "device", torch.device("cuda", 3))
+    assert bigm._io_launch(64, 3, xl=False) == ("k", 3)
+
+
+def test_compile_bigm_kernel_cached_per_device():
+    from aiter.ops.flydsl.kernels.mega_moe_tp import mega_moe_tp_kernel as kmod
+
+    k0 = kmod.compile_bigm_kernel(
+        512, 256, 32, 4, 4, 1, 1e-6, True, 7.0, NAB=2, tailq=0, dev=0
+    )
+    k1 = kmod.compile_bigm_kernel(
+        512, 256, 32, 4, 4, 1, 1e-6, True, 7.0, NAB=2, tailq=0, dev=1
+    )
+    k0_again = kmod.compile_bigm_kernel(
+        512, 256, 32, 4, 4, 1, 1e-6, True, 7.0, NAB=2, tailq=0, dev=0
+    )
+    assert k0 is k0_again and k0 is not k1

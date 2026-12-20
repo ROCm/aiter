@@ -660,6 +660,7 @@ def compile_bigm_kernel(
     sh8: bool = False,
     a8: bool = False,
     rg: int = UNIT_ROWS,
+    dev: int = 0,
 ):
     """act: the units' activation ("swiglu", "silu", "situv2" with situ_beta / situ_linear_beta);
     E < 1024 routed experts (+ the last one, counted apart: a fused shared expert, or the last

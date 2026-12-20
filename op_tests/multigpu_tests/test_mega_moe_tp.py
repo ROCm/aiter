@@ -427,7 +427,10 @@ def max_local(mode: str, shape, wt, act_dtype: str = "fp4") -> int:
             fit_max_local=True,
             act_dtype=act_dtype,
         )
-        _CAP[key] = layer.max_local_tokens
+        cap = layer.max_local_tokens
+        if act_dtype == "fp8" and not layer.bigm_m:
+            cap = min(cap, DYN_MAX // S.ctx.world)
+        _CAP[key] = cap
         layer.close()
         del layer
         gc.collect()
@@ -842,7 +845,7 @@ def case_bigm_a8w4(shape, wt, ctx, S, mode):
     )
     pad = 64
     cap = max_local(mode, shape, wt, act_dtype="fp8")
-    max_loc = max(cap, DYN_MAX // ctx.world + pad)
+    max_loc = max(cap, DYN_MAX // ctx.world + pad) if big_ok else cap
     layer = new_layer(shape, wt, ctx, mode, max_loc, "fp8", act_dtype="fp8")
     try:
         if not layer.bigm_m:
@@ -1459,7 +1462,7 @@ def _layer(
             S.weights[model],
             S.ctx,
             mode,
-            max_local(mode, MODELS[model], S.weights[model]),
+            max_local(mode, MODELS[model], S.weights[model], act_dtype),
             comm_dtype,
             ar_gather,
             act_dtype=act_dtype,
@@ -1514,10 +1517,9 @@ def test_mega_moe_tp(
     """MegaMoE TP vs the torch reference (not timed): rel_l2 gate, checkAllclose err,
     CUDA-graph latency and roofline numbers per candidate."""
     ctx, shape, wt = S.ctx, MODELS[model], S.weights[model]
-    if tokens // ctx.world > max_local(mode, shape, wt):
-        raise CaseSkip(
-            f"{mode}: up to {max_local(mode, shape, wt)} local tokens (no big-M path)"
-        )
+    cap = max_local(mode, shape, wt, act_dtype)
+    if tokens // ctx.world > cap:
+        raise CaseSkip(f"{mode} {act_dtype}: up to {cap} local tokens")
     c = make_case(
         shape,
         wt,

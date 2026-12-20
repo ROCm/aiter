@@ -353,7 +353,7 @@ class MegaMoeTPBigM:
         for r_, nbytes in sizes.items():
             sd.reserve(r_, nbytes)
         sd.commit()
-        dev = self.device = sd.device
+        dev = self.device = sd.storage.device
         self.offs = torch.tensor(
             [sd.offset(r_) for r_ in self.REGIONS], dtype=torch.int64, device=dev
         )
@@ -405,6 +405,13 @@ class MegaMoeTPBigM:
             )
         return nab
 
+    def _dev_idx(self) -> int:
+        if self.device.index is not None:
+            return int(self.device.index)
+        if self.sd.storage.device.index is not None:
+            return int(self.sd.storage.device.index)
+        return int(torch.cuda.current_device())
+
     def gather_rows(self, rows, local=False):
         """Collective: every rank's rows [m, H] bf16 -> [tp * m, H] (rank r's at r * m), a
         view of the arena valid until the next call. local: this rank's rows only (placed
@@ -430,36 +437,43 @@ class MegaMoeTPBigM:
             )
         if m == 0:
             return self._brows_out[:0]
-        src = rows.contiguous()
-        if local:
-            lo, hi = self.rank * m, (self.rank + 1) * m
-            _kcopy(self._brows_out[lo:hi], src)
-            return self._brows_out[:T]
-        if src.data_ptr() % 16 != 0:
-            src = src.clone()
-        dev = (
-            self.sd.storage.device.index
-            if self.device.index is None
-            else self.device.index
-        )
-        launch = _compile_gather_rows_kernel(self.H, self.tp, self._gr_nb, dev)
-        args = (
-            self.sd.bases.data_ptr(),
-            self._brows_off,
-            self._bflag_off,
-            src.data_ptr(),
-            self.ctrl.data_ptr(),
-            self.rank,
-            m,
-            torch.cuda.current_stream(),
-        )
-        self._run(
-            launch,
-            args,
-            "MegaMoeTP big-M: gather_rows not prepared before CUDA graph "
-            "capture; call prepare(local_tokens, tail_bf16=True) (or run it "
-            "eagerly) first",
-        )
+        with torch.cuda.device(self.device):
+            src = rows.contiguous()
+            arena = self.sd.storage
+            src_lo = src.data_ptr()
+            src_hi = src_lo + src.numel() * src.element_size()
+            arena_lo = arena.data_ptr()
+            arena_hi = arena_lo + arena.nbytes
+            if (
+                src.untyped_storage().data_ptr() == arena.untyped_storage().data_ptr()
+                or (src_lo < arena_hi and arena_lo < src_hi)
+                or (not local and src_lo % 16 != 0)
+            ):
+                src = src.clone()
+            if local:
+                lo, hi = self.rank * m, (self.rank + 1) * m
+                _kcopy(self._brows_out[lo:hi], src)
+                return self._brows_out[:T]
+            launch = _compile_gather_rows_kernel(
+                self.H, self.tp, self._gr_nb, self._dev_idx()
+            )
+            args = (
+                self.sd.bases.data_ptr(),
+                self._brows_off,
+                self._bflag_off,
+                src.data_ptr(),
+                self.ctrl.data_ptr(),
+                self.rank,
+                m,
+                torch.cuda.current_stream(self.device),
+            )
+            self._run(
+                launch,
+                args,
+                "MegaMoeTP big-M: gather_rows not prepared before CUDA graph "
+                "capture; call prepare(local_tokens, tail_bf16=True) (or run it "
+                "eagerly) first",
+            )
         return self._brows_out[:T]
 
     def poll_errors(self) -> int:
@@ -479,24 +493,26 @@ class MegaMoeTPBigM:
         """Collective: re-base the per-(peer, queue) signal bases on the received signals and
         clear the watchdog word -- after a wait gave up the bases may be out of step with the
         peers' puts (every later wait on that queue would time out)."""
-        torch.cuda.synchronize(self.device)
-        dist.barrier(group=self.sd.group)
-        time.sleep(0.2)  # the puts of the peers' finished launches land
-        got = torch.zeros(self.tp * NQ, dtype=torch.int32, device=self.device)
-        _run_compiled(
-            compile_signal_read(self.tp, NQ),
-            self.sd.dev_comm.ptr,
-            got.data_ptr(),
-            torch.cuda.current_stream(),
-        )
-        self.sd.consumed[0].copy_(got)
-        self.sd.consumed[1].copy_(got)
-        self.ctrl.zero_()
-        # (ctrl holds the persistent epoch counts too: they restart, so qs and bflag flags
-        # from earlier launches must go as well)
-        self.sd.view("qs", (self.Tmax,), torch.int32).zero_()
-        self.sd.view("bflag", (self.tp * 32,), torch.int32).zero_()
-        torch.cuda.synchronize(self.device)
+        with torch.cuda.device(self.device):
+            torch.cuda.synchronize(self.device)
+            dist.barrier(group=self.sd.group)
+            time.sleep(0.2)  # the puts of the peers' finished launches land
+            got = torch.zeros(self.tp * NQ, dtype=torch.int32, device=self.device)
+            _run_compiled(
+                compile_signal_read(self.tp, NQ),
+                self.sd.dev_comm.ptr,
+                got.data_ptr(),
+                torch.cuda.current_stream(self.device),
+                specialization_key=self._dev_idx(),
+            )
+            self.sd.consumed[0].copy_(got)
+            self.sd.consumed[1].copy_(got)
+            self.ctrl.zero_()
+            # (ctrl holds the persistent epoch counts too: they restart, so qs and bflag flags
+            # from earlier launches must go as well)
+            self.sd.view("qs", (self.Tmax,), torch.int32).zero_()
+            self.sd.view("bflag", (self.tp * 32,), torch.int32).zero_()
+            torch.cuda.synchronize(self.device)
         dist.barrier(group=self.sd.group)
 
     def close(self) -> None:
@@ -805,6 +821,7 @@ class MegaMoeTPBigM:
             sh8=self.sh8,
             a8=self.a8,
             rg=self.rg,
+            dev=self._dev_idx(),
         )
 
     def io_rows_per_kernel(self, lo, hi):
@@ -824,13 +841,17 @@ class MegaMoeTPBigM:
         if not fenv.runtime.enable_cache:
             return
         mine = [m for i, m in enumerate(rows) if i % self.tp == self.rank]
-        for m in mine:
-            launch = self._io_launch(m, tailq, xl=xl)
-            if launch in self._ready:
-                continue
-            # (compile only: the argument values do not matter, their types are the launch's)
-            n = len(inspect.signature(launch.func).parameters)
-            _bigm_cached(launch, (0,) * (n - 1) + (torch.cuda.current_stream(),))
+        with torch.cuda.device(self.device):
+            for m in mine:
+                launch = self._io_launch(m, tailq, xl=xl)
+                if launch in self._ready:
+                    continue
+                # (compile only: the argument values do not matter, their types are the launch's)
+                n = len(inspect.signature(launch.func).parameters)
+                _bigm_cached(
+                    launch,
+                    (0,) * (n - 1) + (torch.cuda.current_stream(self.device),),
+                )
         dist.barrier(group=self.sd.group)
 
     def ygout_bf16(self, T):
@@ -865,47 +886,48 @@ class MegaMoeTPBigM:
         # (YDC: compiled into the replicated-batch kernels only) the YD items write every
         # rank's rows to the caller's [T, H] output
         ydc = gather and self.ydc and xl
-        if ydc:
-            y = out if out is not None else self.ygout_bf16(T)
-        launch = self._io_launch(m, tq, xl)
-        if xl:  # (the kernel reads rank r's rows at r * m)
-            x, topk_weights, topk_ids = full
-        chunks = self._chunks(T)  # (first: it may grow the unit table)
-        self.ctrl[:BIGM_CTRL_INTS].zero_()
-        self._run(
-            launch,
-            (
-                self.sd.base,
-                self.sd.bases.data_ptr(),
-                self.sd.dev_comm.ptr,
-                self.sd.consumed.data_ptr(),
-                self.offs.data_ptr(),
-                x.data_ptr(),
-                topk_ids.data_ptr(),
-                topk_weights.data_ptr(),
-                norm_w.data_ptr(),
-                res_in.data_ptr(),
-                y.data_ptr(),
-                res_out.data_ptr(),
-                self.ybuf.data_ptr(),
-                self.routes.data_ptr(),
-                self.lrix.data_ptr(),
-                self.lwt.data_ptr(),
-                self.utab.data_ptr(),
-                w1.data_ptr(),
-                w1s.data_ptr(),
-                w2.data_ptr(),
-                w2s.data_ptr(),
-                *((t.data_ptr() for t in self.wsh) if self.sh8 else (0, 0, 0, 0)),
-                self.ctrl.data_ptr(),
-                chunks.data_ptr(),
-                self.rank,
-                m,
-                self._ucap(T),
-                self.cu,
-                torch.cuda.current_stream(),
-            ),
-        )
+        with torch.cuda.device(self.device):
+            if ydc:
+                y = out if out is not None else self.ygout_bf16(T)
+            launch = self._io_launch(m, tq, xl)
+            if xl:  # (the kernel reads rank r's rows at r * m)
+                x, topk_weights, topk_ids = full
+            chunks = self._chunks(T)  # (first: it may grow the unit table)
+            self.ctrl[:BIGM_CTRL_INTS].zero_()
+            self._run(
+                launch,
+                (
+                    self.sd.base,
+                    self.sd.bases.data_ptr(),
+                    self.sd.dev_comm.ptr,
+                    self.sd.consumed.data_ptr(),
+                    self.offs.data_ptr(),
+                    x.data_ptr(),
+                    topk_ids.data_ptr(),
+                    topk_weights.data_ptr(),
+                    norm_w.data_ptr(),
+                    res_in.data_ptr(),
+                    y.data_ptr(),
+                    res_out.data_ptr(),
+                    self.ybuf.data_ptr(),
+                    self.routes.data_ptr(),
+                    self.lrix.data_ptr(),
+                    self.lwt.data_ptr(),
+                    self.utab.data_ptr(),
+                    w1.data_ptr(),
+                    w1s.data_ptr(),
+                    w2.data_ptr(),
+                    w2s.data_ptr(),
+                    *((t.data_ptr() for t in self.wsh) if self.sh8 else (0, 0, 0, 0)),
+                    self.ctrl.data_ptr(),
+                    chunks.data_ptr(),
+                    self.rank,
+                    m,
+                    self._ucap(T),
+                    self.cu,
+                    torch.cuda.current_stream(self.device),
+                ),
+            )
         if gather:
             if self.yg8 or ydc:
                 return y
