@@ -812,33 +812,49 @@ def test_fused_qk_rmsnorm_group_quant(
 # chunks (n % 8 == 0), k_n <= 512 and q_n <= 4096 (8 chunks per lane of a 64-lane wave), with row strides that are
 # multiples of 8 elements and 16-byte aligned pointers; q takes ceil(q_n / 512) chunks per lane. On gfx942 it runs
 # only from qk_row_min_m_gfx942(chunks per lane) rows on: QK_ROW_MIN_M_GFX942 rows of a 304-CU MI325X, scaled to the
-# device's CU count. Everything else runs fused_qk_rmsnorm_kernel. From _FUSED_QK_FALLBACK_M rows on, the Python
-# wrapper calls rmsnorm twice instead.
+# device's CU count, and below QK_ROW_SMALL_GFX942_CUS CUs only at QK_ROW_SMALL_GFX942_CQ chunks per lane.
+# Everything else runs fused_qk_rmsnorm_kernel. From _FUSED_QK_FALLBACK_M rows on, the Python wrapper calls rmsnorm
+# twice instead.
 # Must match fused_qk_rmsnorm() in csrc/kernels/fused_qk_norm.cu.
 QK_ROW_KERNEL_GFX = ("gfx950", "gfx942")
 QK_ROW_MIN_M_GFX942 = (1, 1, 1280, 1280, 1280, 1280, 1536, 1792)
 QK_ROW_MIN_M_GFX942_CUS = 304
+QK_ROW_SMALL_GFX942_CUS = 160
+QK_ROW_SMALL_GFX942_CQ = 3
 
 
-def qk_row_min_m_gfx942(cq):
-    """The smallest m with m * QK_ROW_MIN_M_GFX942_CUS >= QK_ROW_MIN_M_GFX942[cq - 1] * get_cu_num()."""
-    return -(-QK_ROW_MIN_M_GFX942[cq - 1] * get_cu_num() // QK_ROW_MIN_M_GFX942_CUS)
+def qk_row_min_m_gfx942(cq, cu_num=None):
+    """The smallest m with m * QK_ROW_MIN_M_GFX942_CUS >= QK_ROW_MIN_M_GFX942[cq - 1] * cu_num, by default
+    get_cu_num()."""
+    cu_num = get_cu_num() if cu_num is None else cu_num
+    return -(-QK_ROW_MIN_M_GFX942[cq - 1] * cu_num // QK_ROW_MIN_M_GFX942_CUS)
 
 
-def qk_kernel_config(dtype, m, q_n, k_n, unaligned=None):
+def qk_kernel_config(dtype, m, q_n, k_n, unaligned=None, gfx=None, cu_num=None):
     """What the no-quant q / k RMSNorm runs: ("split", None) for two rmsnorm launches, ("qk_row", (CQ, 1)) for
-    qk_row_rmsnorm_kernel<CQ, 1>, ("fused", None) for fused_qk_rmsnorm_kernel."""
+    qk_row_rmsnorm_kernel<CQ, 1>, ("fused", None) for fused_qk_rmsnorm_kernel. gfx and cu_num are the device's by
+    default."""
     if m >= _FUSED_QK_FALLBACK_M:
         return "split", None
+    gfx = get_gfx_runtime() if gfx is None else gfx
+    cq = -(-q_n // 512)
+    if gfx == "gfx942" and cu_num is None:
+        cu_num = get_cu_num()
     if (
         dtype == dtypes.bf16
-        and get_gfx_runtime() in QK_ROW_KERNEL_GFX
+        and gfx in QK_ROW_KERNEL_GFX
         and unaligned is None
         and q_n % 8 == 0
         and k_n % 8 == 0
         and k_n <= 512
         and q_n <= 4096
-        and (get_gfx_runtime() != "gfx942" or m >= qk_row_min_m_gfx942(-(-q_n // 512)))
+        and (
+            gfx != "gfx942"
+            or (
+                (cu_num >= QK_ROW_SMALL_GFX942_CUS or cq == QK_ROW_SMALL_GFX942_CQ)
+                and m >= qk_row_min_m_gfx942(cq, cu_num)
+            )
+        )
     ):
         return "qk_row", (-(-q_n // 512), 1)
     return "fused", None
@@ -1020,16 +1036,17 @@ def test_fused_qk_rmsnorm_no_quant_inplace(dtype, m, q_n, k_n):
     ), f"{label}: the columns after k changed"
 
 
-def test_fused_qk_rmsnorm_no_quant_special(dtype, q_n=1536, k_n=512):
+def test_fused_qk_rmsnorm_no_quant_special(dtype, q_n=1536, k_n=512, m=8):
     """Rows of zeros, with +inf, -inf or NaN, of the largest finite magnitudes, and of subnormals: the fused call
     gives NaN and inf where the fp32 reference does and close values elsewhere. (A row with an inf gets NaN at the
     inf and 0 elsewhere; a row whose squares overflow fp32 gets 0; subnormal inputs count as 0 in the kernels, which
-    is within the tolerance of what the reference gives.)"""
+    is within the tolerance of what the reference gives.) The special rows come first; m > 8 adds random rows.
+    """
     eps = 1e-6
     fi = torch.finfo(dtype)
 
     def rows(n):
-        x = torch.randn((8, n), dtype=dtype, device="cuda")
+        x = torch.randn((m, n), dtype=dtype, device="cuda")
         x[0] = 0
         x[1, n // 3] = float("inf")
         x[2, n - 1] = float("-inf")
@@ -1376,16 +1393,40 @@ if __name__ == "__main__":
         test_fused_qk_rmsnorm_no_quant(dtypes.bf16, 16, 1536, 512, "separate", u)
         for u in ("q stride", "k offset")
     ]
+    # the copy of the gfx942 rule on both sides of the 160-CU split, on any device: below it only 3 chunks per lane
+    # run the row kernel, from the same scaled bound (670 rows on 159 CUs, 674 on 160)
+    for cu_num, q_n, m, kind in (
+        (159, 1536, 669, "fused"),
+        (159, 1536, 670, "qk_row"),
+        (160, 1536, 673, "fused"),
+        (160, 1536, 674, "qk_row"),
+        (159, 512, 16383, "fused"),
+        (160, 512, 1, "qk_row"),
+        (159, 2048, 16383, "fused"),
+        (160, 2048, 674, "qk_row"),
+        (159, 4096, 16383, "fused"),
+        (160, 4096, 943, "fused"),
+        (160, 4096, 944, "qk_row"),
+    ):
+        got = qk_kernel_config(dtypes.bf16, m, q_n, 512, gfx="gfx942", cu_num=cu_num)
+        assert got[0] == kind, (cu_num, q_n, m, got)
     if get_gfx_runtime() == "gfx942":
         # gfx942 runs the row kernel only from a row count that depends on q's width: every width at the last row
         # count below its bound (fused_qk_rmsnorm_kernel) and at the bound (the row kernel), widest row of each
-        # chunk count and its narrowest, with the widest and a narrow k
+        # chunk count and its narrowest, with the widest and a narrow k; below 160 CUs every width but 3 chunks
+        # per lane stays on fused_qk_rmsnorm_kernel at both
         rows += [
             test_fused_qk_rmsnorm_no_quant(dtypes.bf16, m, q_n, k_n)
             for cq, rows_mi325x in enumerate(QK_ROW_MIN_M_GFX942, 1)
             if rows_mi325x > 1
             for m in (qk_row_min_m_gfx942(cq) - 1, qk_row_min_m_gfx942(cq))
             for q_n, k_n in ((512 * cq, 512), (512 * (cq - 1) + 8, 64))
+        ]
+        # 1 and 2 chunks per lane: the row kernel at every row count from 160 CUs on, never below
+        rows += [
+            test_fused_qk_rmsnorm_no_quant(dtypes.bf16, m, q_n, 512)
+            for q_n in (512, 1024)
+            for m in (1, 4096)
         ]
     rows.append(
         test_fused_qk_rmsnorm_no_quant(dtypes.bf16, 2, 1536, 512, "separate", "2 GiB")
@@ -1408,9 +1449,15 @@ if __name__ == "__main__":
         test_fused_qk_rmsnorm_no_quant_special(dtype)
     if get_gfx_runtime() == "gfx942":
         # the special rows above are 8 rows of 1536 / 512, which gfx942 gives to fused_qk_rmsnorm_kernel when 8 is
-        # below its bound for that width: the same rows at a width the row kernel takes at any row count
-        assert qk_kernel_config(dtypes.bf16, 8, 512, 512)[0] == "qk_row"
-        test_fused_qk_rmsnorm_no_quant_special(dtypes.bf16, 512, 512)
+        # below its bound for that width: the same rows on the row kernel, from 160 CUs on at a width it takes at any
+        # row count (512 / 512), below 160 CUs at 3 chunks per lane (1536 / 512) with random rows up to its bound
+        if get_cu_num() >= QK_ROW_SMALL_GFX942_CUS:
+            m, q_n = 8, 512
+        else:
+            cq = QK_ROW_SMALL_GFX942_CQ
+            m, q_n = qk_row_min_m_gfx942(cq), 512 * cq
+        assert qk_kernel_config(dtypes.bf16, m, q_n, 512)[0] == "qk_row"
+        test_fused_qk_rmsnorm_no_quant_special(dtypes.bf16, q_n, 512, m)
     for dtype, (m, q_n, k_n) in itertools.product(
         (dtypes.bf16, dtypes.fp16), ((8192, 1536, 512), (4096, 4096, 512))
     ):

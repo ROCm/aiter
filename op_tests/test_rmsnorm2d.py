@@ -30,11 +30,15 @@ from aiter.test_common import (
 # gfx950). One-wave rows (n <= 512) run four to a workgroup (row_rmsnorm_rows_kernel) once m >= 8 * the CU count
 # (3 * the CU count on gfx942);
 # otherwise row_rmsnorm_kernel runs one row per workgroup: one 16-byte chunk per thread while m <= the CU count, above
-# it two where that takes fewer waves, the thread count rounded up to whole 64-lane waves. Must match rmsnorm() and
+# it two where that takes fewer waves, the thread count rounded up to whole 64-lane waves. On gfx942 below
+# SMALL_GFX942_CUS CUs, rows wider than one wave run the other kernel past SMALL_GFX942_TWO_CHUNK_ROWS_PER_CU * the
+# CU count rows unless two chunks per thread fill 1, 2, 4 or 8 whole waves. Must match rmsnorm() and
 # row_rmsnorm::launch in csrc/kernels/rmsnorm_quant_kernels.cu.
 ROW_KERNEL_GFX = ("gfx950", "gfx942")
 ROWS_MIN_ROWS_PER_CU = 8
 ROWS_MIN_ROWS_PER_CU_GFX942 = 3
+SMALL_GFX942_CUS = 160
+SMALL_GFX942_TWO_CHUNK_ROWS_PER_CU = 8
 
 
 def kernels_launched(fn, fresh=None, label="", pattern=""):
@@ -65,12 +69,9 @@ def kernels_launched(fn, fresh=None, label="", pattern=""):
     return out, names
 
 
-def rows_min_rows_per_cu():
-    return (
-        ROWS_MIN_ROWS_PER_CU_GFX942
-        if get_gfx_runtime() == "gfx942"
-        else ROWS_MIN_ROWS_PER_CU
-    )
+def rows_min_rows_per_cu(gfx=None):
+    gfx = get_gfx_runtime() if gfx is None else gfx
+    return ROWS_MIN_ROWS_PER_CU_GFX942 if gfx == "gfx942" else ROWS_MIN_ROWS_PER_CU
 
 
 def cu_count():
@@ -79,22 +80,27 @@ def cu_count():
     ).multi_processor_count
 
 
-def row_kernel_config(dtype, m, n):
+def row_kernel_config(dtype, m, n, gfx=None, cu_num=None):
     """(kernel, template arguments, summary label) of the whole-row kernel rms_norm runs for a contiguous or
-    row-strided (m, n) input, or None when it runs another kernel."""
-    if (
-        dtype != dtypes.bf16
-        or n % 8
-        or n > 8192
-        or get_gfx_runtime() not in ROW_KERNEL_GFX
-    ):
+    row-strided (m, n) input, or None when it runs another kernel. gfx and cu_num are the device's by default.
+    """
+    gfx = get_gfx_runtime() if gfx is None else gfx
+    if dtype != dtypes.bf16 or n % 8 or n > 8192 or gfx not in ROW_KERNEL_GFX:
         return None
-    cu_num = cu_count()
+    cu_num = cu_count() if cu_num is None else cu_num
     if n % 64 and m * n * 2 >= cu_num * (128 << 10):
         return None
     waves1, waves2 = -(-n // (8 * 64)), -(-n // (16 * 64))
-    if waves1 == 1 and m >= rows_min_rows_per_cu() * cu_num:
+    if waves1 == 1 and m >= rows_min_rows_per_cu(gfx) * cu_num:
         return "row_rmsnorm_rows_kernel", (4,), "4 rows x 64"
+    if (
+        gfx == "gfx942"
+        and cu_num < SMALL_GFX942_CUS
+        and waves1 > 1
+        and m > SMALL_GFX942_TWO_CHUNK_ROWS_PER_CU * cu_num
+        and (n % 1024 or (n // 1024) & (n // 1024 - 1))
+    ):
+        return None
     cpt, nt = (2, waves2 * 64) if m > cu_num and waves2 < waves1 else (1, waves1 * 64)
     return "row_rmsnorm_kernel", (cpt, nt), f"{cpt} x {nt}"
 
@@ -612,6 +618,19 @@ def main():
     l_m_plain = l_m if args.m is not None else [1, 2, 4, 8, 16, 32, 64, 128, 256, 1024]
     # row-strided inputs at fewer M, to keep the run short
     l_m_strided = l_m_plain if args.m is not None else [1, 16, 64, 128, 256, 1024]
+    # the copy of the gfx942 rule on both sides of the 160-CU split, on any device: below it, rows wider than one
+    # wave take two chunks per thread past 8 rows per CU only when that fills 1, 2, 4 or 8 whole waves
+    for cu_num, m, n, kernel in (
+        (159, 8 * 159, 5120, "row_rmsnorm_kernel"),
+        (159, 8 * 159 + 1, 5120, None),
+        (160, 8 * 160 + 1, 5120, "row_rmsnorm_kernel"),
+        (159, 8 * 159 + 1, 1536, None),
+        (159, 8 * 159 + 1, 4096, "row_rmsnorm_kernel"),
+        (159, 16384, 8192, "row_rmsnorm_kernel"),
+        (159, 16384, 512, "row_rmsnorm_rows_kernel"),
+    ):
+        cfg = row_kernel_config(dtypes.bf16, m, n, gfx="gfx942", cu_num=cu_num)
+        assert (cfg and cfg[0]) == kernel, (cu_num, m, n, cfg)
     rows = [
         test_rmsnorm2d(dtype, m, n, strided)
         for dtype, m, n, strided in itertools.product(
@@ -620,17 +639,28 @@ def main():
         if not strided or m in l_m_strided
     ]
     if args.m is None and args.n is None and dtypes.bf16 in l_dtype:
-        # rows that are not whole 128-byte lines: the whole-row kernel while the input fits the L2, the other one above
-        rows += [test_rmsnorm2d(dtypes.bf16, m, 8184) for m in (2048, 4096)]
-        # a prefill-size batch at a latent-MoE width: two chunks per thread, 256 threads
+        # the most rows at which widths that are not 1024 * 2^j (3584, 8184) still take two chunks per thread: 8 per
+        # CU below 160 CUs on gfx942
+        small_gfx942 = get_gfx_runtime() == "gfx942" and cu_count() < SMALL_GFX942_CUS
+        m_two = (
+            SMALL_GFX942_TWO_CHUNK_ROWS_PER_CU * cu_count() if small_gfx942 else 16384
+        )
+        # rows that are not whole 128-byte lines: the whole-row kernel at the last row count whose input fits the L2
+        # (and m_two), the other one from the first that does not fit
+        m_l2 = -(-cu_count() * (128 << 10) // (2 * 8184))
+        rows += [
+            test_rmsnorm2d(dtypes.bf16, m, 8184) for m in (min(m_l2 - 1, m_two), m_l2)
+        ]
+        # a prefill-size batch at a latent-MoE width: two chunks per thread, 256 threads (from 160 CUs on; below 160
+        # CUs on gfx942 the other kernel)
         rows += [test_rmsnorm2d(dtypes.bf16, 16384, 3584)]
-        # the same bits on every call at large M: two chunks per thread (3584, and 1024 in one wave) and four rows
-        # per workgroup (512)
-        for m, n in ((16384, 3584), (4096, 1024), (16384, 512)):
+        # the same bits on every call at large M: two chunks per thread (3584 at m_two rows, and 1024 in one wave)
+        # and four rows per workgroup (512)
+        for m, n in ((m_two, 3584), (4096, 1024), (16384, 512)):
             test_rmsnorm2d_repeatable(dtypes.bf16, m, n)
         # rows near the bf16 maximum and tiny rows: one chunk per thread at 512, 3584 and 7168, two at 3584, and four
         # rows per workgroup at 512 and 264
-        for m, n in ((8, 512), (8, 3584), (8, 7168), (1024, 3584)) + tuple(
+        for m, n in ((8, 512), (8, 3584), (8, 7168), (min(1024, m_two), 3584)) + tuple(
             (rows_min_rows_per_cu() * cu_count(), n) for n in (512, 264)
         ):
             test_rmsnorm2d_extremes(m, n)
@@ -647,6 +677,14 @@ def main():
             test_rmsnorm2d(dtypes.bf16, m_rows, 520, strided)
             for strided in (False, True)
         ]
+        if get_gfx_runtime() == "gfx942":
+            # rows wider than one wave at 8 rows per CU and one row more: below 160 CUs only the whole-wave widths
+            # (1024, 2048, 4096, 8192) keep the row kernel past it; from 160 CUs on every width does
+            rows += [
+                test_rmsnorm2d(dtypes.bf16, 8 * cu_count() + dm, n)
+                for n in (1024, 2048, 4096, 8192, 1536, 3584, 5120, 7168)
+                for dm in (0, 1)
+            ]
         # inputs the alignment gate keeps off the whole-row kernel
         rows += [
             test_rmsnorm2d(dtypes.bf16, 16, 4096, unaligned=u)

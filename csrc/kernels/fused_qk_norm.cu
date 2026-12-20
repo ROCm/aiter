@@ -192,6 +192,13 @@ constexpr int kMaxCQ = 8;
 // MI300A were not measured.
 constexpr int kMinRowsGfx942[kMaxCQ] = {1, 1, 1280, 1280, 1280, 1280, 1536, 1792};
 constexpr int kMinRowsGfx942CUs      = 304;
+// gfx942 parts with fewer than kSmallGfx942CUs CUs, the split add_rmsnorm_quant_kernel's dispatch
+// makes, run the kernel only at kSmallGfx942CQ chunks per lane (q = 1032..1536), from the bound
+// above. On gfx942 (80 CUs), HIP graph, cold, k = 64 and 512, M = 1..16383, that was faster than
+// fused_qk_rmsnorm_kernel at every M from the bound on, while every other chunk count was slower in
+// some band of M, by up to 56 %.
+constexpr int kSmallGfx942CUs = 160;
+constexpr int kSmallGfx942CQ  = 3;
 
 // One row of at most C * WARP_SIZE chunks held by the calling wave, chunk i * WARP_SIZE + lane in lane `lane`:
 // load_row issues the x loads, then the weight loads; norm_row writes out = x * rsqrt(mean(x^2) + eps) * w.
@@ -325,6 +332,7 @@ struct device_info
     int warp_size;
     bool min_rows; // gfx942: the kernel runs only from kMinRowsGfx942 rows on, scaled by cu_num
     int cu_num;
+    bool small; // gfx942 below kSmallGfx942CUs CUs: only at kSmallGfx942CQ chunks per lane
 };
 
 inline const device_info& device(int device_id)
@@ -337,7 +345,8 @@ inline const device_info& device(int device_id)
         return device_info{arch == "gfx950" || arch == "gfx942",
                            (int)get_warp_size_func(),
                            arch == "gfx942",
-                           cu_num};
+                           cu_num,
+                           arch == "gfx942" && cu_num < kSmallGfx942CUs};
     });
 }
 
@@ -469,11 +478,11 @@ void fused_qk_rmsnorm(aiter_tensor_t& q,
     if(qk_row_rmsnorm::eligible(q, k, q_weight, k_weight, q_out, k_out))
     {
         const qk_row_rmsnorm::device_info& dev = qk_row_rmsnorm::device(q.device_id);
+        const int cq = (q_n - 1) / (dev.warp_size * 8) + 1; // q's chunks per lane
         if(dev.enabled && q_n <= (int64_t)qk_row_rmsnorm::kMaxCQ * dev.warp_size * 8 &&
-           (!dev.min_rows ||
-            (int64_t)m * qk_row_rmsnorm::kMinRowsGfx942CUs >=
-                (int64_t)qk_row_rmsnorm::kMinRowsGfx942[(q_n - 1) / (dev.warp_size * 8)] *
-                    dev.cu_num))
+           (!dev.min_rows || ((!dev.small || cq == qk_row_rmsnorm::kSmallGfx942CQ) &&
+                              (int64_t)m * qk_row_rmsnorm::kMinRowsGfx942CUs >=
+                                  (int64_t)qk_row_rmsnorm::kMinRowsGfx942[cq - 1] * dev.cu_num)))
         {
             qk_row_rmsnorm::launch(q, k, q_weight, k_weight, q_out, k_out, (float)q_eps, (float)k_eps,
                                    dev.warp_size, stream);

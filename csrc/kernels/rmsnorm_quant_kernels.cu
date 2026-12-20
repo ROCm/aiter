@@ -252,14 +252,29 @@ __global__ __launch_bounds__(RPW * kWave) void row_rmsnorm_rows_kernel(void* __r
     }
 }
 
-// Rows per workgroup of row_rmsnorm_rows_kernel, and the m / cu_num from which one-wave rows use it: on MI355X it
-// overtook one row per workgroup at about 7 * cu_num (HIP graph, cold, hidden 8..512, M = 1024..4096). On gfx942 it
-// does so earlier: on MI325X (304 CUs) at about 3 * cu_num (hidden 64..512, M = 512..2432), and from
-// there it is also faster than add_rmsnorm_quant_kernel at every hidden size, which one row per workgroup is not
-// from about 4 * cu_num. MI300X, MI300A and gfx942 (80 CUs) were not measured.
+// Rows per workgroup of row_rmsnorm_rows_kernel, and the m / cu_num from which one-wave rows use
+// it: on MI355X it overtook one row per workgroup at about 7 * cu_num (HIP graph, cold, hidden
+// 8..512, M = 1024..4096). On gfx942 it does so earlier: on MI325X (304 CUs) at about 3 * cu_num
+// (hidden 64..512, M = 512..2432), and from there it is also faster than add_rmsnorm_quant_kernel
+// at every hidden size, which one row per workgroup is not from about 4 * cu_num. On gfx942 (80
+// CUs) it was faster than add_rmsnorm_quant_kernel wherever it ran (hidden 64..512, M =
+// 240..16384). MI300X and MI300A were not measured.
 constexpr int kRowsPerWG              = 4;
 constexpr int kRowsMinRowsPerCU       = 8;
 constexpr int kRowsMinRowsPerCUGfx942 = 3;
+// rmsnorm() tells gfx942 by its factor
+static_assert(kRowsMinRowsPerCUGfx942 != kRowsMinRowsPerCU);
+
+// gfx942 parts with fewer than kSmallGfx942CUs CUs, the split add_rmsnorm_quant_kernel's dispatch
+// makes: rows wider than one wave take two chunks per thread only up to
+// kSmallGfx942TwoChunkRowsPerCU * cu_num rows, unless that launch fills 1, 2, 4 or 8 whole waves
+// (hidden 1024, 2048, 4096, 8192); past that they stay on add_rmsnorm_quant_kernel. On gfx942 (80
+// CUs), HIP graph, cold, that kernel was faster in every round at hidden 3584 (M = 16384), 5120
+// (M = 2048, 4096) and 7168 (M = 1024, 8192), by up to 12 %, all past 8 * cu_num rows; the row
+// kernel was faster at every hidden size measured up to 8 * cu_num rows, and at the whole-wave
+// sizes at every M.
+constexpr int kSmallGfx942CUs               = 160;
+constexpr int kSmallGfx942TwoChunkRowsPerCU = 8;
 
 // Where the row kernels run (gfx950, where they were tuned and validated, and gfx942): the m / cu_num from which
 // one-wave rows go kRowsPerWG to a workgroup there, 0 elsewhere. Cached per device, read from hipGetDevice under the
@@ -1048,7 +1063,15 @@ __global__ void add_rmsnorm_quant_kernel(
                                                      weight.data_ptr(), out.data_ptr());
         // 0 where the row kernels are not enabled; the lookup comes last, as the arch test did
         const int rows_min_rows_per_cu = row_shape ? row_rmsnorm::arch_rows_min_rows_per_cu() : 0;
-        const bool row_kernel          = rows_min_rows_per_cu > 0;
+        // gfx942 below row_rmsnorm::kSmallGfx942CUs: rows wider than one wave (512) past the
+        // two-chunk limit stay on add_rmsnorm_quant_kernel unless two chunks per thread fill 1, 2,
+        // 4 or 8 whole waves (hidden a power-of-two multiple of 1024)
+        const bool small_gfx942_past_limit =
+            rows_min_rows_per_cu == row_rmsnorm::kRowsMinRowsPerCUGfx942 &&
+            cu_num < row_rmsnorm::kSmallGfx942CUs && n > 512 &&
+            m > row_rmsnorm::kSmallGfx942TwoChunkRowsPerCU * cu_num &&
+            !(n % 1024 == 0 && ((n / 1024) & (n / 1024 - 1)) == 0);
+        const bool row_kernel = rows_min_rows_per_cu > 0 && !small_gfx942_past_limit;
 
         // row_kernel: bf16 rows the whole-row kernel serves on this device (see row_rmsnorm above)
         if(row_kernel)
