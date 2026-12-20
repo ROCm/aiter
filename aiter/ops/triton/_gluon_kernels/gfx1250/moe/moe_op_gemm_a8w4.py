@@ -132,6 +132,47 @@ def unshuffle_weight_gfx1250(w_buffer_slice, BLOCK_N, NATIVE_BLOCK_K_W):
     return w
 
 
+@gluon.jit
+def _ep_scatter_store_gfx1250(
+    out,
+    Y,
+    DstRow,
+    tile_m,
+    tile_n,
+    M,
+    yN,
+    stride_y_m,
+    stride_y_n,
+    BLOCK_M: gl.constexpr,
+    OUT_BLOCK_N: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+):
+    """Store each row of the tile ``out`` at row ``DstRow[tile_m + i]`` of ``Y``.
+
+    A negative destination drops the row. The store is from registers, because
+    a TDM scatter from LDS can read stale LDS. The row offset is 32-bit bytes.
+    """
+    # A row-contiguous layout: each store writes whole cache lines of one row.
+    STORE_TPW_N: gl.constexpr = min(32, OUT_BLOCK_N // 8)
+    STORE_LAYOUT: gl.constexpr = gl.BlockedLayout(
+        size_per_thread=[1, 8],
+        threads_per_warp=[32 // STORE_TPW_N, STORE_TPW_N],
+        warps_per_cta=[NUM_WARPS, 1],
+        order=[1, 0],
+    )
+    out_s = gl.convert_layout(out, STORE_LAYOUT)
+    offs_m = tile_m + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, STORE_LAYOUT))
+    # The padding rows of the tile also get a negative destination.
+    dst = gl.amd.gfx1250.buffer_load(DstRow, offs_m, mask=offs_m < M, other=-1)
+    offs_n = tile_n + gl.arange(0, OUT_BLOCK_N, layout=gl.SliceLayout(0, STORE_LAYOUT))
+    gl.amd.gfx1250.buffer_store(
+        out_s,
+        Y,
+        dst[:, None] * stride_y_m + offs_n[None, :] * stride_y_n,
+        mask=(dst >= 0)[:, None] & (offs_n < yN)[None, :],
+    )
+
+
 @gluon.jit(
     launch_metadata=matmul_launch_metadata,
     do_not_specialize=["num_tokens"],
@@ -1656,46 +1697,11 @@ def _moe_gemm_a8w4_decode(
         out = out.to(tl.bfloat16)
 
     if EP_SCATTER:
-        # Expert-parallel combine: this tile's rows leave for arbitrary rows of a
-        # peer combine-staging window rather than for their slot in a contiguous Y
-        # tile, so there is no block move left to hand TDM -- address each row
-        # from its own destination. That is the whole point of the flag: the rows
-        # are already in registers here, so the separate `_scatter_grouped` pass
-        # over (M x hidden) disappears.
-        #
-        # Gammas was applied above, exactly as on the reduce path, so rows land
-        # already route-weighted and the peer's combine sum stays unweighted.
-        # Scatter the rows from registers, not through an LDS tile and TDM: the
-        # TDM scatter could read stale LDS from the aliased w_buffer slot.
-        # Convert to a row-contiguous layout first, so each store instruction
-        # writes whole cache lines of one row instead of 32 bytes of 16 rows.
-        # The row index sits in the 32-bit buffer offset; the wrapper rejects a
-        # Y window whose last byte does not fit.
-        STORE_TPW_N: gl.constexpr = min(32, OUT_BLOCK_N // 8)
-        STORE_LAYOUT: gl.constexpr = gl.BlockedLayout(
-            size_per_thread=[1, 8],
-            threads_per_warp=[32 // STORE_TPW_N, STORE_TPW_N],
-            warps_per_cta=[num_warps, 1],
-            order=[1, 0],
-        )
-        out_s = gl.convert_layout(out, STORE_LAYOUT)
-        offs_m_d = BLOCK_M * block_id + gl.arange(
-            0, BLOCK_M, layout=gl.SliceLayout(1, STORE_LAYOUT)
-        )
-        dst = gl.amd.gfx1250.buffer_load(
-            DstRow + start_m, offs_m_d, mask=offs_m_d < M, other=-1
-        )
-        # Rows this rank must not deliver, and the tile's padding rows, have a
-        # negative dst and the mask drops them.
-        offs_n_d = pid_n * OUT_BLOCK_N + gl.arange(
-            0, OUT_BLOCK_N, layout=gl.SliceLayout(0, STORE_LAYOUT)
-        )
-        gl.amd.gfx1250.buffer_store(
-            out_s,
-            Y,
-            dst[:, None] * stride_y_m + offs_n_d[None, :] * stride_y_n,
-            mask=(dst >= 0)[:, None] & (offs_n_d < yN)[None, :],
-        )
+        # Gammas is applied above, so the rows arrive route-weighted.
+        _ep_scatter_store_gfx1250(
+            out, Y, DstRow + start_m, BLOCK_M * block_id, pid_n * OUT_BLOCK_N,
+            M, yN, stride_y_m, stride_y_n, BLOCK_M, OUT_BLOCK_N, num_warps,
+        )  # fmt: skip
     else:
         # Store the accumulator straight from registers. The tile used to go
         # registers -> LDS (ds_store) -> TDM store; on gfx1250 that TDM store
@@ -2585,46 +2591,11 @@ def _moe_gemm_a8w4_prefill(
         out = out.to(tl.bfloat16)
 
     if EP_SCATTER:
-        # Expert-parallel combine: this tile's rows leave for arbitrary rows of a
-        # peer combine-staging window rather than for their slot in a contiguous Y
-        # tile, so there is no block move left to hand TDM -- address each row
-        # from its own destination. That is the whole point of the flag: the rows
-        # are already in registers here, so the separate `_scatter_grouped` pass
-        # over (M x hidden) disappears.
-        #
-        # Gammas was applied above, exactly as on the reduce path, so rows land
-        # already route-weighted and the peer's combine sum stays unweighted.
-        # Scatter the rows from registers, not through an LDS tile and TDM: the
-        # TDM scatter could read stale LDS from the aliased w_buffer slot.
-        # Convert to a row-contiguous layout first, so each store instruction
-        # writes whole cache lines of one row instead of 32 bytes of 16 rows.
-        # The row index sits in the 32-bit buffer offset; the wrapper rejects a
-        # Y window whose last byte does not fit.
-        STORE_TPW_N: gl.constexpr = min(32, OUT_BLOCK_N // 8)
-        STORE_LAYOUT: gl.constexpr = gl.BlockedLayout(
-            size_per_thread=[1, 8],
-            threads_per_warp=[32 // STORE_TPW_N, STORE_TPW_N],
-            warps_per_cta=[num_warps, 1],
-            order=[1, 0],
-        )
-        out_s = gl.convert_layout(out, STORE_LAYOUT)
-        offs_m_d = BLOCK_M * block_id + gl.arange(
-            0, BLOCK_M, layout=gl.SliceLayout(1, STORE_LAYOUT)
-        )
-        dst = gl.amd.gfx1250.buffer_load(
-            DstRow + start_m, offs_m_d, mask=offs_m_d < M, other=-1
-        )
-        # Rows this rank must not deliver, and the tile's padding rows, have a
-        # negative dst and the mask drops them.
-        offs_n_d = pid_n * OUT_BLOCK_N + gl.arange(
-            0, OUT_BLOCK_N, layout=gl.SliceLayout(0, STORE_LAYOUT)
-        )
-        gl.amd.gfx1250.buffer_store(
-            out_s,
-            Y,
-            dst[:, None] * stride_y_m + offs_n_d[None, :] * stride_y_n,
-            mask=(dst >= 0)[:, None] & (offs_n_d < yN)[None, :],
-        )
+        # Gammas is applied above, so the rows arrive route-weighted.
+        _ep_scatter_store_gfx1250(
+            out, Y, DstRow + start_m, BLOCK_M * block_id, pid_n * OUT_BLOCK_N,
+            M, yN, stride_y_m, stride_y_n, BLOCK_M, OUT_BLOCK_N, num_warps,
+        )  # fmt: skip
     else:
         # TDM Store: accumulator → shared memory → global memory
         Y += start_m.to(index_type) * stride_y_m
