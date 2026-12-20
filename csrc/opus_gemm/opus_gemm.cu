@@ -577,7 +577,8 @@ void opus_gemm_a4w4_launch(
               entry, ": M, N, K must be <= ", dim_max, " and batch <= ", INT32_MAX,
               " (got M=", M, " N=", N, " K=", K, " batch=", batch, ")");
   auto check_scale = [&](const aiter_tensor_t& s, int64_t rows, const char* name) {
-    AITER_CHECK(s.element_size() == 1, entry, ": ", name, " must be e8m0 (1 byte)");
+    AITER_CHECK(s.dtype() == AITER_DTYPE_fp8_e8m0 || s.dtype() == AITER_DTYPE_u8,
+                entry, ": ", name, " must be e8m0 or uint8, got ", AiterDtype_to_str(s.dtype()));
     AITER_CHECK(s.dim() == 2 || (s.dim() == 3 && s.size(0) == batch),
                 entry, ": ", name, " must be 2D or [batch, rows, K/32]");
     AITER_CHECK(s.dim() == 3 || s.size(0) % batch == 0,
