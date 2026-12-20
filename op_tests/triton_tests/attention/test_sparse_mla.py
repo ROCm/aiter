@@ -673,7 +673,7 @@ def test_sparse_mla_fp8_h64_decode(C, draw):
         ids[1] = -1  # a row with no key comes out 0
     assert smd._h64_decode_config(q8, cache, 1, 2048, None) is not None
     out, lse = sparse_mla_fwd(
-        q8, cache, None, ids, sm, kv_scale=ks, has_invalid=True,
+        q8, cache, ptr, ids, sm, kv_scale=ks, has_invalid=True,
         dot_precision="fp8", q_scale=q_scale,
     )  # fmt: skip
     assert lse is None and out.shape == (C, 64, KV_LORA)

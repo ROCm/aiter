@@ -404,13 +404,6 @@ def _check_geometry(fmt, d_qk, kv_lora_rank, qk_rope_head_dim):
         )
 
 
-@functools.lru_cache(maxsize=64)
-def _table_indptr(num_queries, width, device):
-    """kv_indptr of a [num_queries, width] index table."""
-    rows = torch.arange(num_queries + 1, dtype=torch.int32, device=device)
-    return rows * width
-
-
 def _check_index_stream(indptr, indices, num_queries, device, what=""):
     """Both are flat integer tensors, so only the length of indptr can catch a
     swapped pair. No device reads."""
@@ -776,7 +769,6 @@ def _sparse_mla_fwd_gfx950_fp8_h64(
     C = q.shape[0]
     dev = q.device
     kv = cache.view(torch.float8_e4m3fn)
-    kv_scale = kv_scale.reshape(1).to(torch.float32).contiguous()
     out = _check_out(out, q, 512)
     buffer_cache, narrow_ok = _h64_cache_forms(kv)
     pc, mc = cfg["partials"], cfg["merge"]
@@ -865,7 +857,7 @@ def _sparse_mla_fwd_gfx950_fp8_h64(
 def sparse_mla_fwd(
     q: torch.Tensor,
     kv_buffer: torch.Tensor,
-    kv_indptr: torch.Tensor | None,
+    kv_indptr: torch.Tensor,
     kv_indices: torch.Tensor,
     softmax_scale: float,
     *,
@@ -932,10 +924,11 @@ def sparse_mla_fwd(
         qk_rope_head_dim: width of the appended rope. 0 means rope-free, and
             the QK contraction becomes a single dot over kv_lora_rank.
         kv_buffer: the KV pool, one of the formats in the table above.
-        kv_indptr: [C + 1] int32 prefix sum of per-query index counts. It is
-            not read, and can be None, when kv_indices is a table.
-        kv_indices: flat int32 GLOBAL slot ids into the pool, or a [C, K] int32
-            table: row c holds the ids of query c, padded with -1
+        kv_indptr: [C + 1] int32 prefix sum of per-query index counts. For a
+            [C, K] kv_indices table it is arange(C + 1) * K; the 64-head
+            decode kernels do not read it.
+        kv_indices: flat int32 GLOBAL slot ids into the pool, or a contiguous
+            [C, K] int32 table: row c holds the ids of query c, padded with -1
             (has_invalid=True).
         softmax_scale: the layer's softmax scale.
         kv_scale: f32 cache scale, shape per the table; the packed formats
@@ -1016,9 +1009,9 @@ def sparse_mla_fwd(
                 f"a kv_indices table must have C = {num_queries} rows, got "
                 f"{tuple(kv_indices.shape)}"
             )
+        assert kv_indices.is_contiguous(), "a kv_indices table must be contiguous"
         table_width = kv_indices.shape[1]
-        kv_indices = kv_indices.reshape(-1)
-        kv_indptr = _table_indptr(num_queries, table_width, q.device)
+        kv_indices = kv_indices.view(-1)
     _check_index_stream(kv_indptr, kv_indices, num_queries, q.device)
     if attn_sink is not None and attn_sink.numel() != num_heads:
         raise ValueError(
