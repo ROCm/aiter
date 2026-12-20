@@ -175,6 +175,7 @@ def _run_small(
         rope_out,
         m,
         pitch,
+        m * pitch,
         q,
         kv,
         rope_dim,
@@ -200,7 +201,7 @@ def _run_chains(
     hidden, weight, weight_scale, q_norm_weight, kv_norm_weight, rope_dim, eps, cfg
 ):
     from aiter.ops.triton._gluon_kernels.gfx950.fusions.fused_mla_qkv_a_proj_rmsnorm import (
-        _m32_finish,
+        _finish,
         _m32_project,
     )
 
@@ -232,23 +233,32 @@ def _run_chains(
         waves_per_eu=cfg["waves_per_eu"],
         enable_fp_fusion=True,
     )
-    _m32_finish[m, 2](
+    # partial is [m, splits, n]: one q shard and one kv shard per row.
+    _finish[m, 2](
         partial,
         q_norm_weight,
         kv_norm_weight,
         q_out,
         kv_out,
         rope_out,
+        m,
+        cfg["splits"] * n,
         n,
         q,
         kv,
         rope_dim,
         eps,
         cfg["splits"],
-        cfg["finish_q_vec"],
-        cfg["finish_kv_vec"],
+        1,
+        1,
         triton.next_power_of_2(q),
         triton.next_power_of_2(kv + rope_dim),
+        triton.next_power_of_2(rope_dim),
+        False,
+        False,
+        False,
+        cfg["finish_q_vec"],
+        cfg["finish_kv_vec"],
         num_warps=cfg["finish_num_warps"],
         enable_fp_fusion=False,
     )

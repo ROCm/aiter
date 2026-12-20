@@ -344,8 +344,8 @@ def _finish_row(
     RO,
     row,
     shard,
-    M: gl.constexpr,
-    PITCH: gl.constexpr,
+    ROW_STRIDE: gl.constexpr,
+    PART_STRIDE: gl.constexpr,
     OFFSET: gl.constexpr,
     WIDTH: gl.constexpr,
     TAIL: gl.constexpr,
@@ -368,13 +368,12 @@ def _finish_row(
         rd = gl.arange(0, TAIL_BLOCK, rope_layout)
         racc = gl.full((TAIL_BLOCK,), 0, gl.float32, rope_layout)
     for part in gl.static_range(PARTS):
-        acc += gl.amd.cdna4.buffer_load(
-            P + part * M * PITCH + row * PITCH + OFFSET, d, d < LOAD_WIDTH, 0
-        ).to(gl.float32)
+        base = P + part * PART_STRIDE + row * ROW_STRIDE + OFFSET
+        acc += gl.amd.cdna4.buffer_load(base, d, d < LOAD_WIDTH, 0).to(gl.float32)
         if NARROW_TAIL:
-            racc += gl.amd.cdna4.buffer_load(
-                P + part * M * PITCH + row * PITCH + OFFSET + WIDTH, rd, rd < TAIL, 0
-            ).to(gl.float32)
+            racc += gl.amd.cdna4.buffer_load(base + WIDTH, rd, rd < TAIL, 0).to(
+                gl.float32
+            )
     # The projection is rounded to BF16 before the norm, as an unfused GEMM output.
     x = acc.to(gl.bfloat16).to(gl.float32)
     if not NARROW_TAIL:
@@ -451,7 +450,8 @@ def _finish(
     KO,
     RO,
     M: gl.constexpr,
-    PITCH: gl.constexpr,
+    ROW_STRIDE: gl.constexpr,
+    PART_STRIDE: gl.constexpr,
     Q: gl.constexpr,
     KV: gl.constexpr,
     R: gl.constexpr,
@@ -469,6 +469,7 @@ def _finish(
     KV_VEC: gl.constexpr,
 ):
     # grid (M, QS + KS): q shards first, then kv shards (kv shard 0 also writes rope).
+    # Partial p of row r starts at P + p * PART_STRIDE + r * ROW_STRIDE.
     row, role = (gl.program_id(0), gl.program_id(1))
     if M == 1:
         row = 0
@@ -480,8 +481,8 @@ def _finish(
             RO,
             row,
             role,
-            M,
-            PITCH,
+            ROW_STRIDE,
+            PART_STRIDE,
             0,
             Q,
             0,
@@ -503,8 +504,8 @@ def _finish(
             RO,
             row,
             role - QS,
-            M,
-            PITCH,
+            ROW_STRIDE,
+            PART_STRIDE,
             Q,
             KV,
             R,
@@ -519,7 +520,7 @@ def _finish(
 
 
 ##############################################################################
-# decode M = 32: chained-K producer + finish
+# decode M = 32: chained-K producer (the finish is _finish with one shard per role)
 ##############################################################################
 
 
@@ -621,72 +622,3 @@ def _m32_project(
         row[:, None] * (SPLIT * N) + col[None, :],
         cache=".wt",
     )
-
-
-@gluon.jit
-def _m32_finish_role(
-    P,
-    Gamma,
-    Out,
-    Rope,
-    row,
-    N: gl.constexpr,
-    OFFSET: gl.constexpr,
-    WIDTH: gl.constexpr,
-    R: gl.constexpr,
-    EPS: gl.constexpr,
-    SPLIT: gl.constexpr,
-    VEC: gl.constexpr,
-    BLOCK: gl.constexpr,
-):
-    layout: gl.constexpr = gl.BlockedLayout([VEC], [64], [gl.num_warps()], [0])
-    d = gl.arange(0, BLOCK, layout)
-    P += row * (SPLIT * N) + OFFSET
-    x = gl.amd.cdna4.buffer_load(P, d, d < WIDTH + R, 0.0).to(gl.float32)
-    for split in gl.static_range(1, SPLIT):
-        x += gl.amd.cdna4.buffer_load(P + split * N, d, d < WIDTH + R, 0.0).to(
-            gl.float32
-        )
-    x = x.to(gl.bfloat16).to(gl.float32)
-    gamma = gl.load(Gamma + d, d < WIDTH, 0).to(gl.float32)
-    y = x * _inverse_rms(gl.where(d < WIDTH, x, 0.0), WIDTH, EPS, False) * gamma
-    gl.store(Out + row * WIDTH + d, y.to(gl.bfloat16), d < WIDTH, cache_modifier=".wt")
-    if R:
-        gl.store(
-            Rope + row * R + d - WIDTH,
-            x.to(gl.bfloat16),
-            (d >= WIDTH) & (d < WIDTH + R),
-            cache_modifier=".wt",
-        )
-
-
-_m32_finish_repr = make_kernel_repr(
-    "fused_mla_qkv_a_proj_rmsnorm_m32_finish", ["SPLIT", "Q_VEC", "KV_VEC"]
-)
-
-
-@gluon.jit(repr=_m32_finish_repr)
-def _m32_finish(
-    P,
-    QG,
-    KG,
-    QO,
-    KO,
-    RO,
-    N: gl.constexpr,
-    Q: gl.constexpr,
-    KV: gl.constexpr,
-    R: gl.constexpr,
-    EPS: gl.constexpr,
-    SPLIT: gl.constexpr,
-    Q_VEC: gl.constexpr,
-    KV_VEC: gl.constexpr,
-    BLOCK_Q: gl.constexpr,
-    BLOCK_KV: gl.constexpr,
-):
-    # grid (M, 2): role 0 = q norm, role 1 = kv norm + rope copy.
-    row = gl.program_id(0)
-    if gl.program_id(1) == 0:
-        _m32_finish_role(P, QG, QO, RO, row, N, 0, Q, 0, EPS, SPLIT, Q_VEC, BLOCK_Q)
-    else:
-        _m32_finish_role(P, KG, KO, RO, row, N, Q, KV, R, EPS, SPLIT, KV_VEC, BLOCK_KV)
