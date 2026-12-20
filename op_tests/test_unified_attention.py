@@ -1150,7 +1150,7 @@ def check_aot_key_parity():
     for hd, hkv, group in shapes:
         for chunks in kernels._buckets_for(True):
             reach = aot._reachable_splits(hkv, group, hd, True, chunks)
-            for (thr, il, s_cap), (mq, tq, kv) in reach.items():
+            for (thr, il, s_cap), (mq, tq, kv, _) in reach.items():
                 assert kernels._split_plan(hkv, hkv * group, hd, tq, mq, kv)[1] == s_cap
                 assert _fp8_rescale_threshold(kv) == thr
                 assert (hd, hkv, group, chunks, thr, il, s_cap) in built, (

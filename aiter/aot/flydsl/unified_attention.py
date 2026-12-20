@@ -85,8 +85,8 @@ def _scan_grid(first: int, last: int, ratio: float) -> list[int]:
 
 @functools.cache
 def _reachable_splits(num_kv_heads, group, head_dim, causal, chunks):
-    """{(threshold, interleaved, s_cap): (max_seqlen_q, total_q, max_seqlen_k)}:
-    one call that makes the router pick each bf16 split-KV key of a batch bucket,
+    """{(threshold, interleaved, s_cap): (max_seqlen_q, total_q, max_seqlen_k,
+    num_seqs)}: one call that makes the router pick each bf16 split-KV key of a batch bucket,
     over max_seqlen_k <= _MAX_SEQLEN_K. total_q is free within a bucket (sequences
     may be empty), so the uniform, ragged and one-sequence fills are all tried.
     Calls whose Q would reach the flattened-tensor limit are declined by the
@@ -117,7 +117,8 @@ def _reachable_splits(num_kv_heads, group, head_dim, causal, chunks):
             )
             found.setdefault(
                 (_fp8_rescale_threshold(kv_len), il, s_cap),
-                (max_seqlen_q, total_q, kv_len),
+                # num_seqs is part of the key (the hint reads it), so replay it.
+                (max_seqlen_q, total_q, kv_len, num_seqs),
             )
 
     for max_seqlen_q in _scan_grid(_PREFILL_SEQLEN_Q, _MAX_SEQLEN_Q, 1.4):
@@ -171,7 +172,16 @@ def _key_jobs(
     seen = set()
 
     def add(
-        out_dtype, threshold, chunks, uniform, il, s_cap, max_seqlen_q, total_q, kv_len
+        out_dtype,
+        threshold,
+        chunks,
+        uniform,
+        il,
+        s_cap,
+        max_seqlen_q,
+        total_q,
+        kv_len,
+        num_seqs=None,
     ):
         key = (out_dtype, threshold, chunks, il, s_cap)
         if key in seen:
@@ -203,8 +213,9 @@ def _key_jobs(
                 "interleaved": il,
                 "threshold": threshold,
                 "batch_chunks": chunks,
-                # Largest batch of the bucket: need = ceil((B + 1) / 64) == chunks.
-                "num_seqs": chunks * _SCAN_LANES - 1,
+                # Default: largest batch of the bucket (need = ceil((B + 1) / 64)
+                # == chunks). A probe-supplied batch keeps the hint it derived.
+                "num_seqs": chunks * _SCAN_LANES - 1 if num_seqs is None else num_seqs,
                 "uniform": uniform,
             }
         )
@@ -254,6 +265,7 @@ def _key_jobs(
                 max_seqlen_q,
                 total_q,
                 kv_len,
+                num_seqs,
             ) in reach.items():
                 add(
                     "bf16",
@@ -265,6 +277,7 @@ def _key_jobs(
                     max_seqlen_q,
                     total_q,
                     kv_len,
+                    num_seqs,
                 )
     return jobs
 
@@ -392,8 +405,56 @@ def describe(job: dict) -> str:
     )
 
 
+def key_mismatches(jobs: list[dict]) -> list[tuple]:
+    """(kernel_name, claimed, replayed) of every job whose replay arguments do not
+    reach the (out dtype, threshold, chunks, il, s_cap) key it is named for."""
+    from aiter.ops.flydsl.kernels.flash_attn_func_fp8_gfx950 import (
+        _fp8_rescale_threshold,
+    )
+    from aiter.ops.flydsl.unified_attention_kernels import (
+        _bucket_batch_chunks,
+        _interleaved,
+        _split_plan,
+    )
+
+    bad = []
+    for job in jobs:
+        hkv, causal = job["num_kv_heads"], job["causal"]
+        total_q, max_q, kv_len = (
+            job["total_q"],
+            job["max_seqlen_q"],
+            job["max_seqlen_k"],
+        )
+        s_cap = 1
+        if job["out_dtype_str"] == "bf16" and max_q > 1:
+            _, s_cap = _split_plan(
+                hkv, hkv * job["group"], job["head_dim"], total_q, max_q, kv_len
+            )
+        replayed = (
+            _fp8_rescale_threshold(kv_len),
+            _bucket_batch_chunks(job["num_seqs"], causal),
+            _interleaved(hkv, causal, total_q, max_q, job["num_seqs"]),
+            s_cap,
+        )
+        claimed = (
+            job["threshold"],
+            job["batch_chunks"],
+            job["interleaved"],
+            job["s_cap"],
+        )
+        if claimed != replayed:
+            bad.append((job["kernel_name"], claimed, replayed))
+    return bad
+
+
 def collect_jobs(_csv_paths: list[str], args) -> list:
-    return default_jobs(_replay.job_cu_num(args, _CU_NUM))
+    jobs = default_jobs(_replay.job_cu_num(args, _CU_NUM))
+    # A job that replays another key leaves its named key unbuilt (--check misses it
+    # only on a cold cache), so fail the listing itself.
+    bad = key_mismatches(jobs)
+    if bad:
+        raise RuntimeError(f"{len(bad)} jobs replay a different key, e.g. {bad[:3]}")
+    return jobs
 
 
 def main() -> None:

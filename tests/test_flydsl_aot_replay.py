@@ -2074,6 +2074,15 @@ def test_warm_up_all_says_what_each_module_came_to(warm_up_env, monkeypatch, cap
     assert main("conv") == (1, "conv: off\n")
 
 
+def test_unified_attention_jobs_replay_the_key_they_are_named_for():
+    """A job's replay arguments (batch size included) must reach its claimed
+    threshold, chunks, interleave hint and split cap, else the key stays unbuilt."""
+    from aiter.aot.flydsl import unified_attention
+
+    jobs = unified_attention.default_jobs()
+    assert jobs and unified_attention.key_mismatches(jobs) == []
+
+
 def test_the_unified_attention_launch_asks_for_its_warm_up_once(monkeypatch):
     from aiter.aot.flydsl import aot_warm_up
     from aiter.ops.flydsl import unified_attention_kernels as kernels
