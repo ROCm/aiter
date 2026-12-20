@@ -3,6 +3,7 @@
 """CPU contracts for A8W8 format dispatch and JSON-defined GEMM bounds."""
 
 import functools
+import importlib.util
 import json
 
 import pytest
@@ -1599,3 +1600,151 @@ def test_aot_bmm_rows_cover_their_dispatch(tmp_path):
     finally:
         for cache in caches:
             cache.cache_clear()
+
+
+def test_parse_flydsl_decode_name():
+    from aiter.ops.flydsl.decode_gemm_mxfp4 import parse_flydsl_decode_name as parse
+
+    assert parse("flydsl_decode_t16x32x512_kw2_nb4_sk1") == {
+        "tile_n": 32,
+        "k_waves": 2,
+        "num_buffers": 4,
+        "split_k": 1,
+    }
+    assert parse("flydsl_decode_t16x64x256_kw1_nb4_sk14")["split_k"] == 14
+    for bad in (
+        "",
+        None,
+        "flydsl_decode_bn32_kg2_bs4_sk1",
+        "flydsl_decode_t16x32x256_kw2_nb4_sk1",
+        "flydsl_decode_t8x32x512_kw2_nb4_sk1",
+        "flydsl_decode_t16x32x512_kw2_nb4_sk1_x",
+        "xflydsl_decode_t16x32x512_kw2_nb4_sk1",
+        "_ZN5aiter41f4gemm_bf16_per1x32Fp4_BpreShuffle_32x128E",
+    ):
+        assert parse(bad) is None
+
+
+def test_decode_mxfp4_lds_guard():
+    from aiter.ops.flydsl.decode_gemm_mxfp4 import (
+        decode_gemm_mxfp4_lds_bytes,
+        flydsl_decode_gemm_mxfp4,
+    )
+
+    M, N, K = 16, 64, 28672
+    expected = 260096
+    assert decode_gemm_mxfp4_lds_bytes(M, K, 32, 2) == expected
+    assert decode_gemm_mxfp4_lds_bytes(M, K, 32, 2, split_k=2) == 131072
+    assert decode_gemm_mxfp4_lds_bytes(8, 1024, 64, 1) == 5120
+    assert decode_gemm_mxfp4_lds_bytes(8, 2880, 32, 2, split_k=4) == 5888
+    # The feasibility guard runs before any device query or compilation.
+    a = torch.empty((M, K // 2), dtype=torch.uint8)
+    b = torch.empty((N, K // 2), dtype=torch.uint8)
+    scales = torch.empty(1, dtype=torch.uint8)
+    out = torch.empty((M, N), dtype=torch.bfloat16)
+    with pytest.raises(
+        ValueError, match=f"A residency needs {expected} B LDS > 163840"
+    ):
+        flydsl_decode_gemm_mxfp4(a, b, scales, scales, out)
+    for split_k in (0, 113, 1.5):
+        with pytest.raises(ValueError, match="integer split_k"):
+            decode_gemm_mxfp4_lds_bytes(M, K, 32, 2, split_k)
+
+
+def _meta_decode_operands(M, N, K):
+    """Meta-device operands with real shapes: the 32-bit descriptor guards read
+    only numel/element_size, so no multi-GiB allocation is needed."""
+    dev = "meta"
+    padded_k = -(-K // 256) * 256
+    return (
+        torch.empty((M, K // 2), dtype=torch.uint8, device=dev),
+        torch.empty((N, K // 2), dtype=torch.uint8, device=dev),
+        torch.empty((max(M, 32) * padded_k // 32,), dtype=torch.uint8, device=dev),
+        torch.empty((N * padded_k // 32,), dtype=torch.uint8, device=dev),
+        torch.empty((M, N), dtype=torch.bfloat16, device=dev),
+    )
+
+
+def test_decode_mxfp4_4gib_operand_guard():
+    from aiter.ops.flydsl.decode_gemm_mxfp4 import flydsl_decode_gemm_mxfp4
+
+    # B is exactly 4 GiB: N * K / 2 = 2**20 * 8192 / 2.
+    ops = _meta_decode_operands(8, 1 << 20, 8192)
+    assert ops[1].numel() == 1 << 32
+    with pytest.raises(ValueError, match="operand extents below 4 GiB"):
+        flydsl_decode_gemm_mxfp4(*ops)
+
+
+def test_decode_mxfp4_k_tail_32bit_offset_guard():
+    from aiter.ops.flydsl.decode_gemm_mxfp4 import flydsl_decode_gemm_mxfp4
+
+    # K%256 != 0 and N * K + 8 * (256 - K%256) > 2**32 while B (N*K/2 bytes)
+    # still fits 4 GiB, so only the K-tail offset guard can fire.
+    N, K = 1 << 20, 4160
+    ops = _meta_decode_operands(8, N, K)
+    assert ops[1].numel() < 1 << 32 < N * K
+    with pytest.raises(ValueError, match="K-tail B offsets exceed 32-bit"):
+        flydsl_decode_gemm_mxfp4(*ops)
+
+
+_needs_flydsl = pytest.mark.skipif(
+    importlib.util.find_spec("flydsl") is None, reason="needs flydsl"
+)
+
+
+@_needs_flydsl
+def test_decode_mxfp4_parse_csv(tmp_path):
+    from aiter.aot.flydsl import gemm as aot
+
+    # Exact-M FlyDSL rows only: padded-M lookups fall back to asm, and rows of
+    # another arch or a non-FlyDSL kernel are not enumerated.
+    csv_path = tmp_path / "a4w4_blockscale_tuned_gemm.csv"
+    csv_path.write_text(
+        "gfx,cu_num,M,N,K,kernelId,splitK,us,kernelName\n"
+        "gfx950,256,2,8192,5120,-1,0,1,flydsl_decode_t16x32x512_kw2_nb4_sk1\n"
+        "gfx950,256,4,8192,5120,-1,0,1,flydsl_decode_t16x32x512_kw2_nb4_sk1\n"
+        "gfx950,256,8,8192,5120,-1,0,1,flydsl_decode_t16x32x512_kw2_nb6_sk1\n"
+        "gfx950,256,16,8192,5120,-1,0,1,flydsl_decode_t16x32x512_kw2_nb6_sk1\n"
+        "gfx950,256,3,8192,5120,1,0,1,_ZN5aiter_asm\n"
+        "gfx942,304,1,8192,5120,-1,0,1,flydsl_decode_t16x32x512_kw2_nb4_sk1\n"
+    )
+    jobs = aot.parse_csv(str(csv_path))
+    assert len({j["m"] for j in jobs}) == len(jobs) == 4
+    assert sorted(j["m"] for j in jobs if "_nb4_" in j["kernel_name"]) == [2, 4]
+    assert sorted(j["m"] for j in jobs if "_nb6_" in j["kernel_name"]) == [8, 16]
+    for job in jobs:
+        assert job["table"] == "a4w4_blockscale_tuned_gemm"
+        assert (job["n"], job["k"]) == (8192, 5120)
+        assert job["m_low"] == job["m"]
+
+
+@_needs_flydsl
+def test_decode_mxfp4_public_replay(tmp_path, monkeypatch):
+    from aiter.aot.flydsl import gemm as aot
+    from aiter.aot.flydsl import replay
+    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.jit.core import AITER_CONFIG
+    from aiter.ops.gemm_op_a4w4 import get_GEMM_config
+
+    csv_path = tmp_path / "a4w4_blockscale_tuned_gemm.csv"
+    csv_path.write_text(
+        "gfx,cu_num,M,N,K,kernelId,splitK,us,kernelName\n"
+        "gfx950,256,4,8192,5120,-1,0,1,flydsl_decode_t16x32x512_kw2_nb4_sk2\n"
+    )
+    monkeypatch.setattr(
+        AITER_CONFIG,
+        "AITER_CONFIG_GEMM_A4W4_FILE",
+        property(lambda self: str(csv_path)),
+    )
+    monkeypatch.delattr(get_GEMM_config, "gemm_dict", raising=False)
+    monkeypatch.delattr(get_GEMM_config, "has_gfx", raising=False)
+    get_GEMM_config.cache_clear()
+    try:
+        with dry_run("gfx950", 256, python_ops=True):
+            for job in aot.parse_csv(str(csv_path)):
+                with replay.identified_kernels() as kernels:
+                    aot.replay(job)
+                # Split-K must reach both the decode and reduction launchers.
+                assert len(kernels) == 2
+    finally:
+        get_GEMM_config.cache_clear()

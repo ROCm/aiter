@@ -159,6 +159,45 @@ def get_GEMM_config(M: int, N: int, K: int):
     return config
 
 
+def _gemm_a4w4_decode(A, B, A_scale, B_scale, out, kernel_name, dtype):
+    """flydsl_decode_* launcher for the shared triton_/flydsl_ dispatch block.
+
+    None means the call is unsupported and the caller applies the row's
+    fallback, as for _gemm_a4w4_preshuffle.
+    """
+    if not _FLYDSL_AVAILABLE or dtype != dtypes.bf16:
+        return None
+    # Lazy: flydsl is optional and must not break `import aiter`.
+    from .flydsl.decode_gemm_mxfp4 import (
+        DECODE_GEMM_MXFP4_ARCHS,
+        DECODE_GEMM_MXFP4_LDS_LIMIT,
+        decode_gemm_mxfp4_lds_bytes,
+        flydsl_decode_gemm_mxfp4,
+        parse_flydsl_decode_name,
+    )
+
+    fly = parse_flydsl_decode_name(kernel_name)
+    if fly is None or get_gfx() not in DECODE_GEMM_MXFP4_ARCHS:
+        return None
+    m, k = A.numel() // A.shape[-1], A.shape[-1] * 2
+    try:
+        if (
+            decode_gemm_mxfp4_lds_bytes(
+                m, k, fly["tile_n"], fly["k_waves"], fly["split_k"]
+            )
+            > DECODE_GEMM_MXFP4_LDS_LIMIT
+        ):
+            return None
+        # Wrapper needs an exact contiguous (m, n) output; the first m rows of
+        # the padded buffer qualify. The split-K workspace is allocated per call
+        # by the wrapper (stream/graph safe).
+        fly_out = out[:m]
+        flydsl_decode_gemm_mxfp4(A.view(m, k // 2), B, A_scale, B_scale, fly_out, **fly)
+        return fly_out.view(*A.shape[:-1], fly_out.shape[-1])
+    except ValueError:
+        return None
+
+
 # gfx1250 MXFP4 rows (1x32 e8m0 scales in the 32x4 layout), kept apart from the
 # a4w4_blockscale table above: its kernels read a different scale layout.
 @functools.lru_cache(maxsize=1)
@@ -528,9 +567,16 @@ def gemm_a4w4(
             and alpha in (None, 1.0)
             and beta in (None, 0.0)
         ):
-            result = _gemm_a4w4_preshuffle(
-                A, B, A_scale, B_scale, out, ck_config["kernelName"]
-            )
+            # flydsl_decode_* rows (M<=16) have their own launcher; the mxpsh
+            # preshuffle adapter rejects their names.
+            if str(ck_config["kernelName"]).startswith("flydsl_decode_"):
+                result = _gemm_a4w4_decode(
+                    A, B, A_scale, B_scale, out, ck_config["kernelName"], dtype
+                )
+            else:
+                result = _gemm_a4w4_preshuffle(
+                    A, B, A_scale, B_scale, out, ck_config["kernelName"]
+                )
             if result is not None:
                 return result
         fallback = _a4w4_fallback_config(ck_config)
