@@ -103,7 +103,7 @@ configs/gfx1250/96cu/gluon/moe/a8w4/DEFAULT.json
 | `utils/mhc_config_utils.py` | `get_mhc_config`, `get_mhc_post_config` and the other MHC loaders |
 | `utils/tuned_config_utils.py` | `get_tuned_kernel_config`, `autotune_configs` |
 | `utils/quant_config_utils.py` | `get_quant_config` (Gluon quant) |
-| `utils/normalization_config_utils.py` | `get_normalization_config` |
+| `utils/normalization_config_utils.py` | `get_normalization_config`, `get_normalization_num_warps` |
 | `utils/unified_attention_utils.py` | `get_unified_attention_config` (see [Unified attention](#unified-attention)) |
 
 Each function has one home. Do not add re-exports or forwarding wrappers.
