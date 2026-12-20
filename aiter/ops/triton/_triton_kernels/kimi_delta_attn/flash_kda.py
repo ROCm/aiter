@@ -1999,7 +1999,7 @@ def flash_kda_fwd(
         # parallel across segments. Neither writes outputs.
         # The gfx950 Gluon pass A stores A_seg - I, and its scan adds the I back
         # in fp32: on heads that barely decay A_seg stays near I.
-        b_ty = torch.float32
+        b_ty = torch.bfloat16 if gluon_pipeline else torch.float32
         b_seg = scratch("b_seg", (num_segs, H, K, V), b_ty)
         A_seg = scratch("A_seg", (num_segs, H, K, K), torch.bfloat16)
         if use_gluon_k2a and _IS_GFX1250_FAMILY:
@@ -2146,7 +2146,9 @@ def flash_kda_fwd(
                     tab, rmax, nscan = _scf_table(nsegs, H, V // bv, dev, scope)
                 n_fl = rmax * (num_segs + N) * H * (V // bv) * sched.num_warps
                 sflags, ep = _epoch_buf("scf", dev, n_fl, torch.int32, scope)
-                h_in = scratch("h_in", (rmax, num_segs, H, K, V), torch.bfloat16)
+                # fp32: pass C rebuilds a call's final state from it, so bf16 would
+                # round the state once per call of a chunked prefill.
+                h_in = scratch("h_in", (rmax, num_segs, H, K, V), torch.float32)
                 arch_args["scf"] = {
                     "tab": tab,
                     "RMAX": rmax,

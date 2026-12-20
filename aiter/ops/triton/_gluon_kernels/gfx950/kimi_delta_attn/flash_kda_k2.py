@@ -684,11 +684,11 @@ def _sv2_step(h, j, n_upd, sc, ra, rb, s_hh, MASKED: gl.constexpr):
         live = j < n_upd
         h = gl.where(live, hn, h)
         gl.amd.cdna4.buffer_store(
-            h.to(gl.bfloat16), h_ptr, b_off, mask=(b_off >= 0) & live
+            h.to(h_base.dtype.element_ty), h_ptr, b_off, mask=(b_off >= 0) & live
         )
     else:
         h = hn
-        gl.amd.cdna4.buffer_store(h.to(gl.bfloat16), h_ptr, b_off)
+        gl.amd.cdna4.buffer_store(h.to(h_base.dtype.element_ty), h_ptr, b_off)
     return h, ra, rb
 
 
@@ -893,8 +893,8 @@ def k2_ab_fused_gluon(
     LA: gl.constexpr = gl.BlockedLayout(
         [1, 1, 1, 16], [1, 1, 64, 1], [NUM_WARPS, 1, 1, 1], [3, 2, 1, 0]
     )
-    # A select: subtracting an identity tile here took the 4-warp kernel from 146
-    # to 256 VGPRs on gfx950.
+    # A select on the diagonal: subtracting an identity tile instead needs far
+    # more VGPRs.
     h_a = gl.where(o_k_m[:, None] == o_w_m[None, :], h_a - 1.0, h_a)
     xa = h_a.to(h_out_a.dtype.element_ty).reshape([8, 16, NH, 2, 4, 8])
     xa = xa.permute((0, 2, 4, 1, 3, 5)).reshape([8, NH, 64, 16])
