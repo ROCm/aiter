@@ -50,9 +50,10 @@ _OUT_DTYPES = ("bf16", "f16")
 _KV_LAYOUTS = ("dense", "packed", "shuffled")
 _PAGE = 64
 _VEC = 16  # 5D-shuffled vectorization width
-# Query length of the prefill jobs. Above 2 so that a ragged batch (fewer rows than
-# a uniform one) still has more rows than (B - 1) * S + 1 and passes the router's
-# no-decode proof for causal batches.
+# Least query length of the base jobs (more rows when the grid needs them to fill a
+# resident round). Above 2 so that a ragged batch (fewer rows than a uniform one)
+# still has more rows than (B - 1) * S + 1 and passes the router's no-decode proof
+# for causal batches.
 _PREFILL_SEQLEN_Q = 4
 _FAKE_NUM_BLOCKS = 8
 
@@ -172,10 +173,19 @@ def _key_jobs(num_kv_heads, group, causal, layout, page, kv_lens, cu_num) -> lis
         + (f"_p{page}" if page != _PAGE else "")
         + "{split}"
     )
+    # A base job is the single-pass key, so its grid must fill a resident round
+    # (3 WGs per CU, the router's ``slots``) or a long KV would make the router split
+    # it. Fewest rows that do: the q-block count that reaches the slots.
+    slots = 3 * cu_num
+    fill_q = (-(-slots // num_kv_heads) - 1) * (128 // group) + 1
     jobs = []
     for out_dtype in _OUT_DTYPES:
         for threshold, kv_len in kv_lens.items():
             for chunks in _buckets_for(causal):
+                # Largest batch of the bucket: need = ceil((B + 1) / 64) == chunks.
+                num_seqs = chunks * _SCAN_LANES - 1
+                # One row fewer (ragged) must still fill it.
+                max_seqlen_q = max(_PREFILL_SEQLEN_Q, -(-(fill_q + 1) // num_seqs))
                 # Rank-major order is causal only; the router never sets it otherwise.
                 for uniform in (True, False) if causal else (False,):
                     jobs.append(
@@ -197,8 +207,9 @@ def _key_jobs(num_kv_heads, group, causal, layout, page, kv_lens, cu_num) -> lis
                             "page": page,
                             "shuffled_kv_cache": shuffled,
                             "max_seqlen_k": kv_len,
-                            # Largest batch of the bucket: need = ceil((B + 1) / 64) == chunks.
-                            "num_seqs": chunks * _SCAN_LANES - 1,
+                            "num_seqs": num_seqs,
+                            "max_seqlen_q": max_seqlen_q,
+                            "total_q": max_seqlen_q * num_seqs - (0 if uniform else 1),
                             "uniform": uniform,
                             "num_kv_splits": 1,
                         }
@@ -219,7 +230,7 @@ def _key_jobs(num_kv_heads, group, causal, layout, page, kv_lens, cu_num) -> lis
                         )
                         if steer is None:
                             continue
-                        num_seqs, total_q, max_seqlen_q, split_kv = steer
+                        split_seqs, split_q, split_max_q, split_kv = steer
                         jobs.append(
                             {
                                 **jobs[-1],
@@ -231,9 +242,9 @@ def _key_jobs(num_kv_heads, group, causal, layout, page, kv_lens, cu_num) -> lis
                                     split=f"_s{splits}",
                                 ),
                                 "max_seqlen_k": split_kv,
-                                "num_seqs": num_seqs,
-                                "total_q": total_q,
-                                "max_seqlen_q": max_seqlen_q,
+                                "num_seqs": split_seqs,
+                                "total_q": split_q,
+                                "max_seqlen_q": split_max_q,
                                 "num_kv_splits": splits,
                             }
                         )

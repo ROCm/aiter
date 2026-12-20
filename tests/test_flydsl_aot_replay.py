@@ -2432,3 +2432,27 @@ def test_unified_attention_split_jobs_cover_every_key_the_router_reaches():
     missing = reached - {k for k in built}
     assert not missing, sorted(missing)
     assert not (built - reached), sorted(built - reached)
+
+
+def test_unified_attention_base_jobs_launch_one_pass():
+    """A job labelled ``num_kv_splits=1`` is the single-pass key only if the router
+    does not split its shape: a grid below one resident round with a long KV does,
+    and the replay would build the split key and leave the single-pass one missing
+    (a run-only miss on short-KV calls)."""
+    from aiter.aot.flydsl import unified_attention as ua
+    from aiter.ops.flydsl import unified_attention_kernels as kernels
+
+    jobs = [job for job in _ua_jobs() if job["num_kv_splits"] == 1]
+    assert jobs
+    wrong = []
+    for job in jobs:
+        # Replay's own shape rule for a job that does not carry one.
+        max_seqlen_q = job.get("max_seqlen_q", ua._PREFILL_SEQLEN_Q)
+        total_q = job.get(
+            "total_q", max_seqlen_q * job["num_seqs"] - (0 if job["uniform"] else 1)
+        )
+        wgs = kernels._packed_q_block_wgs(job["num_kv_heads"], job["group"], total_q)
+        splits = kernels._packed_kv_splits(wgs, job["max_seqlen_k"], 3 * job["cu_num"])
+        if splits != 1:
+            wrong.append((job["kernel_name"], splits))
+    assert not wrong, f"{len(wrong)} of {len(jobs)} base jobs split: {wrong[:5]}"
