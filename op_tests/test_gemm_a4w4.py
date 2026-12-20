@@ -843,10 +843,10 @@ def check_plain_incomplete_inventory():
     a small-tile grid takes in z, are left to a one-tile-per-block kid."""
     from unittest import mock
 
-    from aiter.ops.opus import policy
+    from aiter.ops.opus import gemm_op_a4w4, policy
     from aiter.ops.opus.gemm_op_a4w4 import _a4w4_plan
 
-    get_registry = policy.get_registry
+    get_registry = gemm_op_a4w4.get_registry
 
     def no_persistent(*args, **kwargs):
         return {
@@ -857,7 +857,9 @@ def check_plain_incomplete_inventory():
 
     M, N, K, batch = 1, 8, 256, 65537
     policy.a4w4_heuristic_kid.cache_clear()
-    with mock.patch.object(policy, "get_registry", no_persistent):
+    # The heuristic takes its kids from _a4w4_plain_kids (the a4w4 namespace also
+    # holds the bpreshuffle kids), which reads the registry in gemm_op_a4w4.
+    with mock.patch.object(gemm_op_a4w4, "get_registry", no_persistent):
         kid = policy.a4w4_heuristic_kid(M, N, K, batch, gfx="gfx950", cu_num=256)
     policy.a4w4_heuristic_kid.cache_clear()
     assert get_registry("a4w4", "gfx950", 256)[kid].co_variant == "np", kid
