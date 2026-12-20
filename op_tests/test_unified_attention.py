@@ -978,6 +978,35 @@ def check_fp8_extend_auto_route():
     assert not failures, "; ".join(failures)
 
 
+def check_fp8_extend_d128_window_auto_route():
+    """D128 with a sliding window is an fp8_extend call, so auto routing does not
+    veto it with the packed-BN64 workgroup estimate (which models the fmha launch):
+    the mixed batch below launches 108 packed workgroups, under the 2-per-CU floor.
+    D128 full attention keeps that policy and stays on Triton."""
+    kernels = _kernels()
+    query_lens, kv_lens = FP8_EXTEND_KINDS["mixed"]
+    failures = []
+    for window, want_ran in ((MUSE_WINDOW, "fp8_extend"), (None, "triton")):
+        # Full attention at D128: the same shape has decode rows, which the D128
+        # gate declines, so use a prefill-only one that is under-filled instead.
+        lens = (query_lens, kv_lens) if window else ([200, 64], [3000, 2500])
+        case, want = muse_case(*lens, head_size=128, window=window)
+        label = f"D128 auto route, window={window}"
+        with (
+            mock.patch.object(
+                kernels, "flydsl_fp8_extend", wraps=kernels.flydsl_fp8_extend
+            ) as extend,
+            spy_backends() as spies,
+        ):
+            ua.unified_attention(**case, backend=None)
+        spies["fp8_extend"] = extend
+        if called(spies) != {want_ran}:
+            failures.append(f"{label}: ran {called(spies)}, expected {want_ran}")
+            continue
+        check_close(want, case["out"], label)
+    assert not failures, "; ".join(failures)
+
+
 def check_fp8_extend_graph_capture():
     """The split workspace allocated while a graph is captured must be valid for an
     eager call before any replay, and for the replay."""
@@ -1835,6 +1864,7 @@ def main():
         check_fp8_extend_odd_subpages,
         check_fp8_extend_causal_split_keyless,
         check_fp8_extend_auto_route,
+        check_fp8_extend_d128_window_auto_route,
         check_fp8_extend_graph_capture,
     ):
         try:

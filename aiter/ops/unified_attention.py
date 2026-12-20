@@ -64,15 +64,18 @@ def _flydsl_may_serve(q, k, out, causal, window_size, max_seqlen_q, seqused_k) -
     )
 
 
-def _flydsl_fills_device(workgroups, q, k, causal, max_seqlen_q, seqused_k) -> bool:
+def _flydsl_fills_device(
+    workgroups, q, k, causal, window_size, max_seqlen_q, seqused_k
+) -> bool:
     """Auto routing's occupancy rule, given the adapter's ``packed_bn64_workgroups``.
 
     Non-causal calls have no Triton/Gluon path and always run FlyDSL; causal
     decode follows AITER_UNIFIED_ATTN_PA_DECODE instead.
     """
-    # The packed-BN64 workgroup count models the D128 fmha launch; D64 calls reach
-    # the fp8_extend kernel, whose launch it does not describe.
-    if not causal or max_seqlen_q == 1 or q.shape[-1] != 128:
+    # The packed-BN64 workgroup count models the D128 fmha launch, which serves full
+    # attention only. D64 and windowed calls reach the fp8_extend kernel, whose
+    # launch it does not describe.
+    if not causal or max_seqlen_q == 1 or q.shape[-1] != 128 or window_size != (-1, -1):
         return True
     num_kv_heads = k.shape[1] if k.dim() == 5 else k.shape[2]
     wgs = workgroups(q.shape[0], q.shape[1], num_kv_heads, seqused_k.shape[0])
@@ -142,8 +145,8 @@ def unified_attention(
 
     ``backend=None`` tries FlyDSL then Triton/Gluon, except that causal decode
     (max_seqlen_q == 1) goes straight to Triton/Gluon unless
-    AITER_UNIFIED_ATTN_PA_DECODE=1, and so do causal packed-GQA prefills launching
-    fewer than two FlyDSL workgroups per CU; explicit ``"flydsl"`` raises RuntimeError when
+    AITER_UNIFIED_ATTN_PA_DECODE=1, and so do causal full-attention packed-GQA
+    prefills launching fewer than two FlyDSL workgroups per CU; explicit ``"flydsl"`` raises RuntimeError when
     declined. ``"triton"``/``"gluon"`` bypass FlyDSL. The Triton/Gluon fallback
     supports causal attention only. Returns ``out`` written in place; with
     ``skip_reduce`` the fallback may instead return unreduced segment buffers.
@@ -267,7 +270,13 @@ def unified_attention(
                 raise
         else:
             if backend is None and not _flydsl_fills_device(
-                packed_bn64_workgroups, q, k, causal, max_seqlen_q, seqused_k
+                packed_bn64_workgroups,
+                q,
+                k,
+                causal,
+                window_size,
+                max_seqlen_q,
+                seqused_k,
             ):
                 unified_attention_flydsl = None
     if unified_attention_flydsl is not None:
