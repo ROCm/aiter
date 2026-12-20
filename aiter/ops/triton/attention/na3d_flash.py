@@ -22,34 +22,12 @@ import triton
 from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
 from aiter.ops.triton._triton_kernels.attention.na3d_flash import (
     _get_config,
-    _get_config_3d,
     _na3d_flash_fwd,
-    _na3d_flash_fwd_3d,
 )
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
 _LOGGER = AiterTritonLogger()
 _NA3D_FLASH_ARCHS = ("gfx942", "gfx950", "gfx1151")
-
-
-def _ensure_seq_strided_6d(t: torch.Tensor, T: int, H: int, W: int) -> torch.Tensor:
-    """Return ``t`` as-is if addressable via ``(stride_b, stride_nh, stride_seq)``.
-
-    Avoids full-volume staging copies for strided QKV views such as
-    ``qkv.chunk(3, dim=-1)[2].view(B, T, H, W, NH, HD)`` while falling back to
-    ``.contiguous()`` for arbitrary non-linear strides.
-    """
-    s0, s1, s2, s3, s4, s5 = t.stride()
-    if (
-        s5 == 1
-        and s0 >= 0
-        and s3 >= 0
-        and s4 >= 0
-        and (H == 1 or s2 == W * s3)
-        and (T == 1 or s1 == H * W * s3)
-    ):
-        return t
-    return t.contiguous()
 
 
 def na3d_flash_attn(
@@ -69,10 +47,14 @@ def na3d_flash_attn(
         Output tensor ``(B, T, H, W, NH, HD)`` bfloat16.
 
     Supported domain (all asserted):
-        - Device : running arch in ``{gfx942, gfx950, gfx1151}``; q/k/v on the
+        - Device : running arch in {gfx942, gfx950, gfx1151}; q/k/v on the
           current CUDA/HIP device.
         - dtype  : ``bfloat16`` for q, k, and v (shared).
         - Shape  : k and v match q's ``(B, T, H, W, NH, HD)``.
+        - Layout : contiguous head dimension (stride(-1) == 1) with
+          non-negative strides on q, k, and v (strided views such as
+          qkv.chunk(3, dim=-1)[2].view(...) and permuted spatial strides
+          are consumed directly without staging copies).
         - head_dim ``HD`` : power of two and ``>= 16`` (``tl.dot`` needs matrix
           dims of at least 16).
         - Window : ``0 < KT <= T``, ``0 < KH <= H``, ``0 < KW <= W``.
@@ -86,12 +68,8 @@ def na3d_flash_attn(
         Inputs with ``requires_grad=True`` will produce an output that is detached
         from the autograd graph, silently dropping gradients.
 
-        Tensors are consumed in their native ``(B, T, H, W, NH, HD)`` layout; a
-        ``contiguous()`` copy is made only for an input not already contiguous in
-        that order (on ``gfx1151``, sequence-strided views such as
-        ``qkv.chunk(3, dim=-1)[2].view(...)`` are consumed directly without a
-        staging copy).  The tile configuration is read from the per-arch config
-        file (no runtime autotune).
+        The tile configuration is read from the per-arch config file (no runtime
+        autotune).
     """
     B, T, H, W, NH, HD = q.shape
     KT, KH, KW = kernel_size
@@ -154,100 +132,87 @@ def na3d_flash_attn(
     )
     assert W >= 16, f"W={W} is too small; W must be >= the smallest BLOCK_Q (16)."
 
-    if gfx == "gfx1151":
-        q = _ensure_seq_strided_6d(q, T, H, W)
-        k = _ensure_seq_strided_6d(k, T, H, W)
-        v = _ensure_seq_strided_6d(v, T, H, W)
-        out = torch.empty((B, T, H, W, NH, HD), dtype=q.dtype, device=q.device)
+    for name, tensor in (("q", q), ("k", k), ("v", v)):
+        if tensor.stride(5) != 1 or any(s < 0 for s in tensor.stride()):
+            raise ValueError(
+                f"na3d_flash_attn: {name} must have contiguous head_dim "
+                f"(stride(-1) == 1) and non-negative strides; got {tensor.stride()}."
+            )
 
-        cfg = _get_config_3d(KT, KH, KW, HD)
-        bt, bh, bw = cfg["BT"], cfg["BH"], cfg["BW"]
+    out = torch.empty((B, T, H, W, NH, HD), dtype=q.dtype, device=q.device)
+    cfg = _get_config(KT, KH, KW, HD)
+    use_3d_tile = "BT" in cfg
+
+    if use_3d_tile:
+        block_t, block_h, block_w = cfg["BT"], cfg["BH"], cfg["BW"]
         block_kv = cfg["BLOCK_KV"]
-        wu = bw + KW - 1
-        hu = bh + KH - 1
-        no_divmod_2d = (wu & (wu - 1)) != 0
-        # Bound includes masked tail lanes on the last HW iteration so int32
-        # relative indexing never overflows even before predicate masking.
-        max_rel_elems = (hu + block_kv) * W * max(k.stride(3), v.stride(3)) + HD
-        use_i32_rel = max_rel_elems < (1 << 31)
-
+        swizzle_t = cfg["SWIZZLE_T"]
+        swizzle_h = cfg["SWIZZLE_H"]
+        w_union = block_w + KW - 1
+        h_union = block_h + KH - 1
+        n_hw_iters = triton.cdiv(h_union * w_union, block_kv)
+        max_kv_dh = (n_hw_iters * block_kv - 1) // w_union
+        no_divmod_2d = (w_union & (w_union - 1)) != 0
+        linear_kv_hw = (k.stride(2) == W * k.stride(3)) and (
+            v.stride(2) == W * v.stride(3)
+        )
+        # Bound includes masked tail lanes so int32 relative indexing never
+        # overflows even before predicate masking.
+        max_q_rel_elems = (
+            (block_t - 1) * q.stride(1)
+            + (block_h - 1) * q.stride(2)
+            + (block_w - 1) * q.stride(3)
+            + (HD - 1)
+        )
+        max_k_rel_elems = (
+            max_kv_dh * k.stride(2) + (w_union - 1) * k.stride(3) + (HD - 1)
+        )
+        max_v_rel_elems = (
+            max_kv_dh * v.stride(2) + (w_union - 1) * v.stride(3) + (HD - 1)
+        )
+        use_i32_rel = max(max_q_rel_elems, max_k_rel_elems, max_v_rel_elems) < (1 << 31)
         grid = (
             B * NH,
-            triton.cdiv(T, bt) * triton.cdiv(H, bh) * triton.cdiv(W, bw),
+            triton.cdiv(T, block_t) * triton.cdiv(H, block_h) * triton.cdiv(W, block_w),
         )
-        launch_kwargs = {
-            "num_warps": cfg["num_warps"],
-            "num_stages": cfg["num_stages"],
-        }
-        waves_per_eu = cfg.get("waves_per_eu", 0)
-        if waves_per_eu > 0:
-            launch_kwargs["waves_per_eu"] = waves_per_eu
+    else:
+        block_t, block_h, block_w = 1, 1, cfg["BLOCK_Q"]
+        block_kv = cfg["BLOCK_KV"]
+        swizzle_t = 1
+        swizzle_h = 1
+        linear_kv_hw = True
+        use_i32_rel = False
+        no_divmod_2d = False
+        grid = (T * H * triton.cdiv(W, block_w), B * NH)
 
-        _na3d_flash_fwd_3d[grid](
-            q,
-            k,
-            v,
-            out,
-            q.stride(0),
-            q.stride(4),
-            q.stride(3),
-            k.stride(0),
-            k.stride(4),
-            k.stride(3),
-            v.stride(0),
-            v.stride(4),
-            v.stride(3),
-            out.stride(0),
-            out.stride(4),
-            out.stride(3),
-            NH,
-            T,
-            H,
-            W,
-            HD=HD,
-            KT=KT,
-            KH=KH,
-            KW=KW,
-            BT=bt,
-            BH=bh,
-            BW=bw,
-            BLOCK_KV=block_kv,
-            SWIZZLE_T=cfg["SWIZZLE_T"],
-            SWIZZLE_H=cfg["SWIZZLE_H"],
-            USE_I32_REL=use_i32_rel,
-            NO_DIVMOD_2D=no_divmod_2d,
-            **launch_kwargs,
-        )
-        return out
-
-    # Ensure contiguous layout
-    q = q.contiguous()
-    k = k.contiguous()
-    v = v.contiguous()
-    out = torch.empty_like(q)
-
-    stride_b = SEQ * NH * HD  # elements between batches
-    stride_nh = HD  # elements between heads
-    stride_seq = NH * HD  # elements between tokens
-
-    # Per-arch tile from the config file (no runtime autotune).  The KW-based
-    # selection guarantees BLOCK_Q <= W and BLOCK_KV >= BLOCK_Q + KW - 1 given the
-    # asserts above (W >= 16; KW <= 17 or W >= 32; KW <= 33).
-    cfg = _get_config(KW)
-    block_q = cfg["BLOCK_Q"]
-
-    # Grid: one program per (t, h) row per W-block.  This guarantees each
-    # program covers queries from exactly one (t, h) row regardless of W % BLOCK_Q.
-    grid = (T * H * triton.cdiv(W, block_q), B * NH)
+    launch_kwargs = {
+        "num_warps": cfg["num_warps"],
+        "num_stages": cfg["num_stages"],
+    }
+    waves_per_eu = cfg.get("waves_per_eu", 0)
+    if waves_per_eu > 0:
+        launch_kwargs["waves_per_eu"] = waves_per_eu
 
     _na3d_flash_fwd[grid](
         q,
         k,
         v,
         out,
-        stride_b,
-        stride_nh,
-        stride_seq,
+        q.stride(0),
+        q.stride(1),
+        q.stride(2),
+        q.stride(3),
+        q.stride(4),
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        k.stride(3),
+        k.stride(4),
+        v.stride(0),
+        v.stride(1),
+        v.stride(2),
+        v.stride(3),
+        v.stride(4),
         NH,
         T,
         H,
@@ -256,10 +221,17 @@ def na3d_flash_attn(
         KT=KT,
         KH=KH,
         KW=KW,
-        BLOCK_Q=block_q,
-        BLOCK_KV=cfg["BLOCK_KV"],
-        num_warps=cfg["num_warps"],
-        num_stages=cfg["num_stages"],
+        BT=block_t,
+        BH=block_h,
+        BW=block_w,
+        BLOCK_KV=block_kv,
+        SWIZZLE_T=swizzle_t,
+        SWIZZLE_H=swizzle_h,
+        USE_3D_TILE=use_3d_tile,
+        LINEAR_KV_HW=linear_kv_hw,
+        USE_I32_REL=use_i32_rel,
+        NO_DIVMOD_2D=no_divmod_2d,
+        **launch_kwargs,
     )
 
     return out

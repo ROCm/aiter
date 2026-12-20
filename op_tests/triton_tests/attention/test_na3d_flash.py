@@ -397,8 +397,8 @@ def test_na3d_flash_strided_and_edge_configs(B, T, H, W, NH, HD, KT, KH, KW):
     )
 
 
-def test_na3d_flash_non_linear_stride_fallback():
-    """Arbitrary non-linear strides must fall back cleanly to contiguous()."""
+def test_na3d_flash_non_linear_strides():
+    """Arbitrary non-linear (T, H, W) strides are addressed directly without copies."""
     if get_gfx() not in SUPPORTED_GFX:
         pytest.skip(f"na3d_flash unsupported on {get_gfx()}")
 
@@ -421,5 +421,5 @@ def test_na3d_flash_non_linear_stride_fallback():
         rtol=1e-2,
         atol=5e-2,
         tol_err_ratio=0.01,
-        msg="na3d_flash non-linear stride fallback",
+        msg="na3d_flash non-linear strides",
     )

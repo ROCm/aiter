@@ -1,5 +1,5 @@
 {
-    "na3d_flash_3d_small_k": {
+    "HD_LEQ_64.KT_LEQ_3.KH_LEQ_5.KW_LEQ_5": {
         "BT": 2,
         "BH": 4,
         "BW": 4,
@@ -10,7 +10,7 @@
         "num_stages": 1,
         "waves_per_eu": 2
     },
-    "na3d_flash_3d_medium_k": {
+    "HD_LEQ_64.KT_LEQ_5": {
         "BT": 2,
         "BH": 2,
         "BW": 4,
@@ -21,7 +21,7 @@
         "num_stages": 2,
         "waves_per_eu": 0
     },
-    "na3d_flash_3d_large_kt": {
+    "HD_LEQ_64": {
         "BT": 4,
         "BH": 2,
         "BW": 2,
@@ -32,7 +32,7 @@
         "num_stages": 2,
         "waves_per_eu": 0
     },
-    "na3d_flash_3d_large_hd": {
+    "any": {
         "BT": 4,
         "BH": 2,
         "BW": 2,
