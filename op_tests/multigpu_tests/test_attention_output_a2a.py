@@ -8,6 +8,13 @@ against the canonical quantizer applied after an RCCL inverse all-to-all, checks
 the consuming GEMM output bit for bit, exercises double-buffer lifetime, a delayed
 rank and a slow reader against the parity reuse gate, and then times the exchange
 with run_perftest.
+
+Arguments:
+  default  one world size, the largest of 2/4/8 that fits (8 on gfx9 with 8 GPUs),
+           every codec, rows 256 and 1184, heads 8: one process group (what CI runs).
+  --full   every world size of 2, 4 and 8 that fits, one process group each.
+  -w, -c, -r, --heads given explicitly override the above.
+  Example: python3 op_tests/multigpu_tests/test_attention_output_a2a.py -w 2 4
 """
 
 from __future__ import annotations
@@ -27,7 +34,12 @@ import torch.distributed as dist
 
 import aiter
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.test_common import benchmark, run_perftest
+from aiter.test_common import (
+    add_multigpu_args,
+    benchmark,
+    resolve_multigpu_args,
+    run_perftest,
+)
 
 SUPPORTED_GFX = ["gfx942", "gfx950"]
 CODECS = ("e4m3", "e4m3_external_scale", "mxfp4", "mxfp6")
@@ -604,16 +616,10 @@ def _run_world(world_size, codecs, rows_list, heads_list, blocks):
 def main():
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter,
-        description="Attention-output intranode A2A correctness and timing",
+        description=__doc__,
     )
-    parser.add_argument(
-        "-w",
-        "--world-sizes",
-        type=int,
-        nargs="*",
-        choices=(2, 4, 8),
-        default=[2],
-        help="ranks per run",
+    add_multigpu_args(
+        parser, tp_choices=(2, 4, 8), dtypes=None, tp_flags=("-w", "--world-sizes")
     )
     parser.add_argument(
         "-c",
@@ -645,8 +651,9 @@ def main():
     if not torch.cuda.is_available() or get_gfx_runtime() not in SUPPORTED_GFX:
         aiter.logger.warning("attention output A2A needs gfx942 or gfx950; skipping")
         return 0
+    tps, _ = resolve_multigpu_args(args)
     rows, checks = [], 0
-    for world_size in args.world_sizes:
+    for world_size in tps:
         world_rows, world_checks = _run_world(
             world_size, args.codecs, args.rows, args.heads, args.blocks
         )
