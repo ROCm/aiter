@@ -136,7 +136,7 @@ def moe_sort_quant_fp8(
         os.path.join(os.path.dirname(_CSV), cfg["co_name"]),
         cfg["knl_name"],
     )
-    launch_co(func, (cfg["S"] + (M * 32 + 3) // 4, 1, 1), (256, 1, 1), args)
+    launch_co(func, (cfg["S"] + (M * (model_dim // 128) + 3) // 4, 1, 1), (256, 1, 1), args)
     return (
         sorted_ids,
         sorted_weights,
