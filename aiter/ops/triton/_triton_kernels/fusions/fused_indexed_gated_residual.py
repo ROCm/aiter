@@ -13,7 +13,7 @@ from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config
 
 _fused_indexed_gated_residual_repr = make_kernel_repr(
     "_fused_indexed_gated_residual_kernel",
-    ["BLOCK_M", "BLOCK_N", "ROUND_INTERMEDIATE"],
+    ["BLOCK_M", "BLOCK_N", "ROUND_INTERMEDIATE", "COL_BLOCK_FAST"],
 )
 
 
@@ -38,6 +38,7 @@ def _fused_indexed_gated_residual_kernel(
     ROUND_INTERMEDIATE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    COL_BLOCK_FAST: tl.constexpr = False,
 ):
     """out[m] = residual[m] + gate[idx[m]] * x[m]
 
@@ -45,14 +46,19 @@ def _fused_indexed_gated_residual_kernel(
     written once; the gate table row is gathered per token rather than being
     materialised at [M, N] first.
     """
-    # Column blocks vary fastest so concurrent programs stream along rows; row
-    # blocks fastest put them on one column stripe of many rows instead.
-    col_blocks = tl.cdiv(N, BLOCK_N)
-    pid = tl.program_id(0)
-    row_block = pid // col_blocks
+    if COL_BLOCK_FAST:
+        # Column blocks vary fastest so concurrent programs stream along rows;
+        # row blocks fastest put them on one column stripe of many rows instead.
+        col_blocks = tl.cdiv(N, BLOCK_N)
+        pid = tl.program_id(0)
+        row_block = pid // col_blocks
+        col_block = pid % col_blocks
+    else:
+        row_block = tl.program_id(0)
+        col_block = tl.program_id(1)
     rows = row_block * BLOCK_M + tl.arange(0, BLOCK_M)
     row_mask = rows < M
-    cols = (pid % col_blocks) * BLOCK_N + tl.arange(0, BLOCK_N)
+    cols = col_block * BLOCK_N + tl.arange(0, BLOCK_N)
     col_mask = cols < N
     mask = row_mask[:, None] & col_mask[None, :]
     # M * N can exceed the int32 range for long sequences.

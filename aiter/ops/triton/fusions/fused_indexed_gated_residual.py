@@ -85,10 +85,12 @@ def fused_indexed_gated_residual(
     # Shapes smaller than one tile shrink it rather than mask most lanes off.
     BLOCK_N = min(config.pop("BLOCK_N"), triton.next_power_of_2(N))
     BLOCK_M = min(config.pop("BLOCK_M"), triton.next_power_of_2(M))
+    col_block_fast = bool(config.pop("COL_BLOCK_FAST", False))
+    row_blocks = triton.cdiv(M, BLOCK_M)
+    col_blocks = triton.cdiv(N, BLOCK_N)
+    grid = (row_blocks * col_blocks,) if col_block_fast else (row_blocks, col_blocks)
 
-    _fused_indexed_gated_residual_kernel[
-        (triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N),)
-    ](
+    _fused_indexed_gated_residual_kernel[grid](
         out,
         residual,
         x,
@@ -103,6 +105,7 @@ def fused_indexed_gated_residual(
         ROUND_INTERMEDIATE=round_intermediate,
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
+        COL_BLOCK_FAST=col_block_fast,
         **config,
         # With fusion the compiler may contract the rounded product back into an
         # fma, which silently drops round_intermediate.
