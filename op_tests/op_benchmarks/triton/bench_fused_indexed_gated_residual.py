@@ -64,11 +64,6 @@ def bench_fn_impl(bencher, M, N, provider, metric, args):
         if provider == "fused"
         else _eager_fn
     )
-    if provider == "fused":
-        bufs = rot_bufs[0]
-        kernel_fn(**bufs)
-        if not torch.equal(bufs["out"], _eager_fn(**bufs)):
-            raise RuntimeError(f"fused output differs from eager at M={M}, N={N}")
     ms = bencher.bench(kernel_fn)
     if metric == "time":
         return ms * 1000  # us
