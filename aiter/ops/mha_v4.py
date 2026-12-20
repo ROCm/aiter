@@ -1857,16 +1857,14 @@ def _empty_lse(q: Tensor, return_lse: bool) -> Optional[Tensor]:  # noqa: UP045
 
 
 def _validate_gqa_heads(query_heads: int, kv_heads: int, operation: str) -> None:
-    """K and V may carry fewer heads than Q; the kernel addresses them through the ratio."""
+    """K and V may carry fewer heads than Q; the kernel addresses them through the ratio. Which
+    ratios a row takes is its manifest's any_gqa, which the launcher checks."""
     if kv_heads == 0:
         raise ValueError(f"{operation} requires non-empty KV heads")
     if query_heads % kv_heads != 0:
         raise ValueError(
             f"{operation} requires query heads to be divisible by KV heads"
         )
-    gqa_ratio = query_heads // kv_heads
-    if gqa_ratio > 16 or gqa_ratio & (gqa_ratio - 1):
-        raise ValueError(f"{operation} supports power-of-two GQA ratios up to 16")
 
 
 def _check_block_tile(
@@ -3363,8 +3361,9 @@ def mha_v4(
     Q and K formats must match. Formats select the canonical quantizers and
     scale modes unless all three scale-mode arguments select another supported
     recipe.
-    K and V may have fewer heads than Q for GQA. The Q-to-KV head ratio must
-    be a power of two no greater than 16; output retains Q's head count.
+    K and V may have fewer heads than Q for GQA. The GFX950 dense rows marked
+    ``any_gqa`` in the manifest take any Q-to-KV head ratio; the others take a
+    power of two no greater than 16. Output retains Q's head count.
     ``block_mask`` is optional boolean tile metadata: ``[B, H, Qtiles, KVtiles]``
     or ``[B, Qtiles, KVtiles]`` (broadcast heads). Its geometry is ``block_tile``,
     defaulting to the geometry this call's own operands dispatch at: 256x64 on

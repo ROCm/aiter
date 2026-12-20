@@ -2856,6 +2856,71 @@ def test_mha_v4_hd256_gqa_matches_repeated_kv(recipe):
     assert torch.equal(gqa, mha)
 
 
+def _any_gqa_recipe_args(head_dim, recipe):
+    """(formats, scale-mode keywords) of a row marked any_gqa."""
+    if head_dim == 128:
+        return _hd128_recipe_args(recipe)
+    if recipe == "bf16":
+        return (AttentionFormat.BF16,) * 3, {}
+    return _mx_recipe_args(recipe)
+
+
+_ANY_GQA_ROWS = [
+    (128, r, False)
+    for r in ("bf16", "bf16fp8", "fp8", "i8fp8", "mxfp4", "mxfp6", "mxfp8")
+] + [(128, r, True) for r in ("fp8", "i8fp8", "mxfp4", "mxfp6", "mxfp8")]
+_ANY_GQA_ROWS += [(256, r, False) for r in ("bf16", "mxfp4", "mxfp6", "mxfp8")]
+_ANY_GQA_ROWS += [(256, r, True) for r in ("mxfp4", "mxfp6", "mxfp8")]
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 any-ratio GQA")
+@parametrize(
+    "head_dim, recipe, causal",
+    [
+        param(d, r, c, id=f"hd{d}-{r}{'-causal' if c else ''}")
+        for d, r, c in _ANY_GQA_ROWS
+    ],
+)
+@parametrize("ratio", [3, 5, 6, 12, 20])
+def test_mha_v4_any_gqa_matches_repeated_kv(head_dim, recipe, causal, ratio):
+    # A ratio that is not a power of two takes the divide; a wrong KV head would differ here.
+    torch.manual_seed(45 + ratio)
+    q = torch.randn((2, 257, 2 * ratio, head_dim), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((2, 320, 2, head_dim), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    formats, scale_modes = _any_gqa_recipe_args(head_dim, recipe)
+
+    gqa = mha_v4(q, k, v, *formats, causal=causal, **scale_modes)
+    mha = mha_v4(
+        q,
+        k.repeat_interleave(ratio, dim=2),
+        v.repeat_interleave(ratio, dim=2),
+        *formats,
+        causal=causal,
+        **scale_modes,
+    )
+    torch.cuda.synchronize()
+
+    assert torch.equal(gqa, mha)
+
+
+@skipif(get_gfx() != "gfx950", reason="gfx950 rows without any_gqa")
+def test_mha_v4_row_without_any_gqa_rejects_ratio_3():
+    q = torch.randn((1, 256, 6, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((1, 256, 2, 128), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    # The MXFP6 Q/K, FP8 V row finds the KV head by a shift.
+    with expect_raises(RuntimeError, match="power-of-two GQA ratios up to 16, got 3"):
+        mha_v4(
+            q,
+            k,
+            v,
+            AttentionFormat.MXFP6,
+            AttentionFormat.MXFP6,
+            native_fp8_format(),
+        )
+
+
 @skipif(get_gfx() != "gfx950", reason="gfx950 hd256 validation")
 @parametrize(
     "recipe, causal",
