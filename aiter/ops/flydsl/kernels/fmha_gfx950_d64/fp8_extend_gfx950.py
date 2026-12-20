@@ -1235,6 +1235,10 @@ def _split_buffers(device, n_rows, n_words, stream=None):
         idx = torch.cuda.current_device()
     if stream is None:
         stream = torch.cuda.current_stream(idx).cuda_stream
+    # One workspace per (device, stream), alive for the process: the count is bounded
+    # by the streams used. Graphs captured on one stream share it, so their replays
+    # must be serialized on that stream; concurrent replay on other streams is
+    # unsupported, and switching device or stream mid-workload is not expected usage.
     key = (idx, stream)
     ent = _split_bufs.get(key)
     if ent is not None and ent[0].numel() >= n_rows and ent[1].numel() >= n_words:
