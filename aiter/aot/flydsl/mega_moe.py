@@ -23,7 +23,10 @@ the MoE replay this one runs in a process of its own, started with
 
 The instance builds every route its plan has (the staged path, and the small-
 and large-input kernels where the layout and MTPR support them), and
-``preload_aot_bundles()`` loads the kernels of all of them.
+``preload_aot_bundles()`` loads the kernels of all of them; an EP8 Kimi-K3
+instance takes no staged route (FUSED_ONLY_LAYOUTS), so its profiles (MTPR
+8192, 16384 and 32768, each with its large-input route at the instance MTPR)
+ship the small- and large-input kernels only.
 
 Usage:
     # Every profile the service ships (DeepSeek-V4-Pro, Kimi-K3, DeepSeek-V4.1-Flash EP4, EP2 and EP8 with their
@@ -108,6 +111,12 @@ K26_TOPK = 8
 K26_MODEL_DIM = 7168
 K26_INTER_DIM = 2048
 K26_QUANTS = ("a8w4",)
+# DeepSeek-R1 (a4w4) / DeepSeek-V3 (a8w4) deployment profile (EP8 / epr32, topk8, d7168 / i2048, SiLU without a
+# SwiGLU clamp).
+R1_EXPERTS_PER_RANKS = (32,)
+R1_TOPK = 8
+R1_MODEL_DIM = 7168
+R1_INTER_DIM = 2048
 # Muse Spark profiles (EP8 and EP4, a4w4): post-GEMM2 RMSNorm, separated W1, every large-input capacity.
 MUSE_SPARK_PROFILES = ((8, 32), (4, 64))
 MUSE_SPARK_TOPK = 8
@@ -222,8 +231,8 @@ def production_jobs(
     layers' topk-3 instances on each of those EP widths
     (``V41_FLASH_DRAFT_MTPRS``), V4.1-Flash prefill with redundant experts
     (``v41_flash_redundant_mtprs``), Kimi-K2.6 (a8w4 in ``quants`` only),
-    MiniMax-M3.1 EP4 (``m31_mtprs``) and Muse Spark (a4w4 in ``quants`` only,
-    ``muse_spark_mtprs``).
+    MiniMax-M3.1 EP4 (``m31_mtprs``), Muse Spark (a4w4 in ``quants`` only,
+    ``muse_spark_mtprs``) and DeepSeek-R1 / V3.
 
     Used by the default build so every profile is AOT-covered and none
     triggers an online JIT compile at serving time.
@@ -299,6 +308,16 @@ def production_jobs(
         swiglu_limit=M31_SWIGLU_LIMIT,
         act=M31_ACT,
         combine_wire=M31_COMBINE_WIRE,
+    )
+    jobs += default_jobs(
+        mtprs,
+        R1_EXPERTS_PER_RANKS,
+        quants=quants,
+        world_size=world_size,
+        topk=R1_TOPK,
+        model_dim=R1_MODEL_DIM,
+        inter_dim=R1_INTER_DIM,
+        swiglu_limit=0.0,
     )
     for muse_world_size, muse_experts_per_rank in MUSE_SPARK_PROFILES:
         jobs += default_jobs(

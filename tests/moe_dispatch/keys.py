@@ -406,6 +406,8 @@ def _feature_variants(arch_fp8):
         "gate_up_interleave": ({}, {"gate_up_interleave": True}),
         "limit0": ({}, {"swiglu_limit": 0.0}),
         "limit7": ({}, {"swiglu_limit": 7.0}),
+        "limit3": ({}, {"swiglu_limit": 3.0}),
+        "limitinf": ({}, {"swiglu_limit": float("inf")}),
         "exclude_mxmoe": ({}, {"_exclude_mxmoe": True}),
         "block_size_M": ({}, {"block_size_M": 64}),
         "q_dtype_a2": ({}, {"q_dtype_a2": arch_fp8}),
