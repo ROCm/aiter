@@ -757,6 +757,7 @@ def _use_mla_decode_a16w8_qh16_gfx942(
         and o.shape[-1] == 512
         and q.is_contiguous()
         and kv_buffer.is_contiguous()
+        and kv_buffer.numel() <= (1 << 32)
         and o.is_contiguous()
     )
 
