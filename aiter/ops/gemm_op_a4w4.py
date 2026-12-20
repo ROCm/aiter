@@ -229,11 +229,15 @@ def flydsl_a4w4_fallback_kernel(M: int, N: int, K: int, cu_num: int) -> str | No
 
 
 @functools.lru_cache(maxsize=1024)
-def _a4w4_mxscale_config(M: int, N: int, K: int) -> tuple[str, str] | None:
+def _a4w4_mxscale_config(
+    M: int, N: int, K: int, bpreshuffle: bool = True
+) -> tuple[str, str] | None:
     """(libtype, kernelName) for a gfx1250 shape: the tuned row at M or a padded M (a FlyDSL
-    row that cannot launch for the real M is skipped), else the FlyDSL fallback."""
+    row that cannot launch for the real M is skipped), else the FlyDSL fallback.
+    The optional R1 choice is applied to the resolved FlyDSL kernel at the real M."""
     if not _FLYDSL_AVAILABLE:  # optional dependency: asm serves all
         return None
+    from .flydsl import r1_gfx1250
     from .flydsl.a4w4_mxscale_bpreshuffle_gemm_gfx1250 import a4w4_kernel_launchable
 
     gfx, cu_num = get_gfx(), get_cu_num()
@@ -249,17 +253,24 @@ def _a4w4_mxscale_config(M: int, N: int, K: int) -> tuple[str, str] | None:
         row = rows.get(
             (gfx, cu_num, M if gl is None else get_padded_m(M, N, K, gl), N, K)
         )
-        if row is not None and (
-            row[0] != "flydsl" or a4w4_kernel_launchable(row[1], M, N, K)
-        ):
+        if row is None:
+            continue
+        if row[0] != "flydsl":
             return row
-    name = flydsl_a4w4_fallback_kernel(M, N, K, cu_num)
+        if a4w4_kernel_launchable(row[1], M, N, K):
+            break
+    else:
+        row = None
+    name = row[1] if row is not None else flydsl_a4w4_fallback_kernel(M, N, K, cu_num)
     if name is None:
         return None
-    logger.warning(
-        f"[gfx1250] gemm_a4w4 untuned M={M}, N={N}, K={K}; "
-        f"falling back to flydsl kernel '{name}'."
-    )
+    if bpreshuffle:
+        name = r1_gfx1250.dense_mlp_kernel(M, N, K, name)
+    if row is None:
+        logger.warning(
+            f"[gfx1250] gemm_a4w4 untuned M={M}, N={N}, K={K}; "
+            f"falling back to flydsl kernel '{name}'."
+        )
     return "flydsl", name
 
 
@@ -480,7 +491,9 @@ def gemm_a4w4(
             and alpha in (None, 1.0)
             and beta in (None, 0.0)
         )
-        config = _a4w4_mxscale_config(m, n, k) if plain_mxfp4 else None
+        config = (
+            _a4w4_mxscale_config(m, n, k, bool(bpreshuffle)) if plain_mxfp4 else None
+        )
         if config is not None and config[0] == "flydsl":
             from .flydsl.a4w4_mxscale_bpreshuffle_gemm_gfx1250 import (
                 a4w4_operands_aligned,

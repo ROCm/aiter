@@ -11,6 +11,7 @@ import torch
 
 from aiter import dtypes, logger
 
+from ....r1_gfx1250 import compact_weight_buffers
 from ...tensor_shim import _preload_compiled, _run_compiled
 from ..arena import _align_up
 from ..config import (
@@ -484,6 +485,9 @@ class _CompactDispatch(_Dispatch):
         self._dummy_wts = torch.zeros(
             (1, config.topk), dtype=torch.float32, device=device
         )
+        # S1F stashes a raw pointer until GEMM1. Keep the rounded FP32 buffer
+        # alive across that launch and graph replay, just like the payload.
+        self._weight_buffers = compact_weight_buffers(config, device)
         # Buffers the stage-1 plan variants capture, before any of them compile.
         self.fusion.arm()
         # Warm both hist/done slots and the capacity bucket: compiling inside
@@ -669,6 +673,12 @@ class _CompactDispatch(_Dispatch):
             )
         self._plan_pending = False
         slot, step = self._slot, self._step
+        if self._weight_buffers is not None:
+            # Match the historical MoRI gather's BF16 rounding after top-k.
+            # Both compact paths still read contiguous FP32 weights.
+            bf16, fp32 = self._weight_buffers
+            rounded = bf16[:token_count].copy_(topk_weights)
+            topk_weights = fp32[:token_count].copy_(rounded)
         if s1f:
             self.fusion.stash(
                 slot=slot,
