@@ -43,6 +43,7 @@ struct ShortConvArgs
     void* out;
     int64_t state_stride0; // in elements
     int64_t state_stride1;
+    int64_t state_slots; // conv_state.size(0)
     int dim;
     float scale;
 };
@@ -142,9 +143,9 @@ struct ShortConvEpilogue
         const int row      = e / a.dim;
         const int col      = e - row * a.dim;
         const int64_t slot = a.state_indices[row];
-        // a row without state, or on slot 0 (the padding slot), reads zeros and
-        // writes no state
-        const bool has = a.has_state[row] != 0 && slot > 0;
+        // a row without state, or on a slot outside 1..state_slots - 1 (slot 0
+        // is the padding slot), reads zeros and writes no state
+        const bool has = a.has_state[row] != 0 && slot > 0 && slot < a.state_slots;
         ST* s          = reinterpret_cast<ST*>(a.conv_state) + slot * a.state_stride0 + col;
         const R zero   = {};
         const R old0   = has ? *reinterpret_cast<const R*>(s) : zero;
@@ -191,10 +192,13 @@ struct ShortConvEpilogue
             *reinterpret_cast<R*>(s)                    = old1;
             *reinterpret_cast<R*>(s + a.state_stride1) = old2;
             store4<ST>(s + 2 * a.state_stride1, x);
-            if(a.track_mask != nullptr && a.track_mask[row] != 0)
+            // no track copy to a slot outside 1..state_slots - 1
+            const int64_t track = a.track_mask != nullptr && a.track_mask[row] != 0
+                                      ? a.track_indices[row]
+                                      : 0;
+            if(track > 0 && track < a.state_slots)
             {
-                ST* t = reinterpret_cast<ST*>(a.conv_state) +
-                        a.track_indices[row] * a.state_stride0 + col;
+                ST* t = reinterpret_cast<ST*>(a.conv_state) + track * a.state_stride0 + col;
                 *reinterpret_cast<R*>(t)                    = old1;
                 *reinterpret_cast<R*>(t + a.state_stride1) = old2;
                 store4<ST>(t + 2 * a.state_stride1, x);
@@ -367,6 +371,7 @@ void fused_allreduce_short_conv(fptr_t _fa,
     a.out           = out.data_ptr();
     a.state_stride0 = conv_state.stride(0);
     a.state_stride1 = conv_state.stride(1);
+    a.state_slots   = conv_state.size(0);
     a.dim           = static_cast<int>(dim);
     a.scale         = static_cast<float>(scale);
 

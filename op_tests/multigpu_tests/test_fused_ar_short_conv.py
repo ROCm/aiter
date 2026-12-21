@@ -28,8 +28,10 @@ through the copy-in pool; the all-bf16 and all-fp32 mixes also run as CUDA
 graphs on the registered and copy-in capture paths, replayed on two input
 sets with the state reset and out NaN-filled before each replay. One case
 makes out a convolution of fp32 denormals, which the kernel must keep, as a
-separate kernel built without denormal flushing does. The argument checks must
-raise before any launch ("throws err").
+separate kernel built without denormal flushing does. Two cases (all-bf16 and
+all-fp32) put rows and track copies on slots outside conv_state's 1..slots-1,
+which the kernel must neither read nor write ("bounds err": guard slots around
+conv_state). The argument checks must raise before any launch ("throws err").
 
     python3 test_fused_ar_short_conv.py           # the largest TP that fits
     python3 test_fused_ar_short_conv.py --full    # TP 2, 4 and 8
@@ -136,14 +138,16 @@ def fmaF32(a, b, c):
 
 
 def reference(ops, sums):
-    """out and the updated conv_state, from the fp32 sums, in the kernel's order."""
+    """out and the updated conv_state, from the fp32 sums, in the kernel's order.
+    A row on a slot outside 1..slots-1 reads zeros and writes no state, and no
+    track copy goes to such a slot."""
     rows = sums.shape[0]
     state = ops["conv_state"].clone()
+    slots = state.shape[0]
     idx = ops["conv_state_indices"]
-    has = ops["has_state"] & (idx > 0)
-    old = torch.where(
-        has[:, None, None], ops["conv_state"][idx].float(), 0.0
-    )  # [rows, 3, dim]
+    has = ops["has_state"] & (idx > 0) & (idx < slots)
+    window_old = ops["conv_state"][torch.where(has, idx, 0)]
+    old = torch.where(has[:, None, None], window_old.float(), 0.0)  # [rows, 3, dim]
     w = ops["weight"].float()
     conv = torch.zeros_like(sums)
     for tap in range(WIDTH - 1):
@@ -159,14 +163,13 @@ def reference(ops, sums):
         total = total + att
         total = total + conv
     out = total.to(ops["attention"].dtype)
-    window = torch.cat(
-        [ops["conv_state"][idx][:, 1:], sums[:, None].to(state.dtype)], dim=1
-    )
+    window = torch.cat([window_old[:, 1:], sums[:, None].to(state.dtype)], dim=1)
     rows_w = torch.arange(rows, device=sums.device)[has]
     state[idx[has]] = window[rows_w]
     if ops["track_mask"] is not None:
-        t = has & ops["track_mask"]
-        state[ops["track_indices"][t]] = window[torch.arange(rows, device="cuda")[t]]
+        tidx = ops["track_indices"]
+        t = has & ops["track_mask"] & (tidx > 0) & (tidx < slots)
+        state[tidx[t]] = window[torch.arange(rows, device=sums.device)[t]]
     return out, state
 
 
@@ -290,6 +293,36 @@ def checkDenormals(ca, tp, rank):
     }
 
 
+def checkBounds(ca, tp, rank, mix):
+    """Rows and track copies on slots outside 1..slots-1: slot 0 (the padding
+    slot), -1, slots and slots + 1. conv_state is a view of a buffer with one
+    guard slot before it and two after it, which the kernel must leave as they
+    were ("bounds err"); out and the state must match the reference, which
+    reads zeros for such rows and writes none of those slots."""
+    ops, xs = makeCase(tp, rank, 13, 33, 4608, mix, False, True)
+    state = ops["conv_state"]
+    slots = state.shape[0]
+    backing = torch.randn((slots + 3, *state.shape[1:]), device="cuda")
+    backing = backing.to(state.dtype)
+    backing[1 : slots + 1] = state
+    ops["conv_state"] = backing[1 : slots + 1]
+    guards = backing.clone()
+    # rows 1, 8, 15, ... have no state; rows 0, 3, 6, ... have track copies
+    idx, track = ops["conv_state_indices"], ops["track_indices"]
+    idx[0], idx[2], idx[4] = slots, slots + 1, -1
+    track[6], track[9], track[12], track[18] = 0, -1, slots, slots + 1
+    ref_out, ref_state = reference(ops, sumFp32(xs))
+    out = runFused(ca, ops, registered=False)
+    torch.cuda.synchronize()
+    outside = torch.cat([backing[:1], backing[slots + 1 :]])
+    kept = torch.cat([guards[:1], guards[slots + 1 :]])
+    return {
+        "out err": bitError(out, ref_out),
+        "state err": bitError(ops["conv_state"], ref_state),
+        "bounds err": bitError(outside, kept),
+    }
+
+
 def checkThrows(ca, tp, rank):
     """Each call must raise RuntimeError with its own message before any launch."""
     ops, _ = makeCase(tp, rank, 7, 8, 4608, (dtypes.bf16,) * 3, True, True)
@@ -365,6 +398,11 @@ def _worker(tp, rank, init_method):
         {"case": "throws", "throws err": checkThrows(ca, tp, rank)},
         {"case": "denormals", **checkDenormals(ca, tp, rank)},
     ]
+    for mix in GRAPH_MIXES:
+        mix_name = "/".join(str(d).removeprefix("torch.") for d in mix)
+        rows_out.append(
+            {"case": f"bounds {mix_name}", **checkBounds(ca, tp, rank, mix)}
+        )
     graphs = []
     cases = itertools.product(SHAPES, MIXES, (False, True), (False, True))
     for seed, ((rows, dim), mix, partial, track) in enumerate(cases, start=1):

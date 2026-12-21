@@ -804,9 +804,11 @@ def launch_fused_allreduce_short_conv(
     (attention + conv without partial) in attention's dtype, and shifts each
     row's window in conv_state [slots, 3, dim] by one, keeping the sum, also
     into slot track_indices[r] where track_mask[r]. Rows where has_state is
-    False, or whose slot is 0, read zeros and write no state. The result is
-    that of custom_all_reduce(inp, out_dtype=torch.float32) followed by the
-    same fp32 steps in a separate kernel (csrc/kernels/fused_ar_short_conv.cu).
+    False, or whose slot is outside 1..slots-1 (0 is the padding slot), read
+    zeros and write no state, and no track copy goes to such a slot. The
+    result is that of custom_all_reduce(inp, out_dtype=torch.float32) followed
+    by the same fp32 steps in a separate kernel
+    (csrc/kernels/fused_ar_short_conv.cu).
     has_state and track_mask are bool (or uint8), one per row. reg_ptr /
     reg_bytes: the registered input buffer inp is first copied into, or 0 when
     inp itself is registered (graph capture). A registered inp must be 8B
