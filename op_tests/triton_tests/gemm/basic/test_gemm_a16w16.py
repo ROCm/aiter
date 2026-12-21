@@ -128,7 +128,6 @@ def test_gemm_a16_w16_loaded_config_keeps_partials():
     config["NUM_KSPLIT"] = 4
     config["SPLITK_BLOCK_SIZE"] = K // config["NUM_KSPLIT"]
     num_ksplit = config["NUM_KSPLIT"]
-    original = dict(config)
 
     out = gemm_a16w16(
         x,
@@ -141,7 +140,10 @@ def test_gemm_a16_w16_loaded_config_keeps_partials():
 
     assert out.shape == (num_ksplit, M, N)
     assert out.dtype == torch.float32
-    assert config == original
+    # The unreduced partials must sum to the F.linear reference.
+    torch.testing.assert_close(
+        out.sum(dim=0), F.linear(x, w).to(torch.float32), atol=1e-1, rtol=1e-2
+    )
 
 
 # Output larger than 2**31 bytes (Wan2.2 FFN up-projection at 720p x 193 frames).
