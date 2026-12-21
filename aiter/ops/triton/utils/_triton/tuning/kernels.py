@@ -1005,6 +1005,8 @@ def gemm_a8wfp4(shape, backend):
     "GEMM-AFP4WFP4",
     bits=(4, 4),
     gluon_archs=("gfx950",),
+    # the gfx950 gluon layouts are built for 8 warps
+    gluon_candidates={"num_warps": [8]},
     split_count=fp4_split_count,
 )
 def gemm_afp4wfp4(shape, backend):
