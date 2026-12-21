@@ -31,9 +31,15 @@ from flydsl.expr.typing import T
 from aiter.ops.flydsl.kernels import communication_ops_utils as C
 from aiter.ops.flydsl.kernels.comm.fused_ar_attn_res import (
     _any_missing,
-    _load_tagged,
+    _finish,
+    _finish_idx,
+    _from_row_above,
+    _load_all,
+    _pub_idx,
     _store_tagged,
     _tag,
+    _tree_sum,
+    _values,
 )
 from aiter.ops.flydsl.kernels.comm.transport import (
     _buffer_load,
@@ -54,9 +60,11 @@ def pairs(n_cand):
 
 
 @flyc.jit
-def _publish(ptr, value, epoch, live):
+def _publish2(ptr, mirror, value, epoch, live):
     if live:
-        _store_tagged(ptr, _tag(value, epoch))
+        tv = _tag(value, epoch)
+        _store_tagged(ptr, tv)
+        _store_tagged(mirror, tv)
 
 
 class OneShotAttnResEpilogue:
@@ -75,16 +83,20 @@ class OneShotAttnResEpilogue:
         self.block = int(block)
         self.grid = int(grid)
         self.n_cand = self.nvb + 1
-        self.pairs = pairs(self.n_cand)
-        self.nv = self.n_cand + len(self.pairs)
+        n = self.n_cand
+        # Gram entries in circulant order, as the decode kernel: G[i, (i + d) % N] for d = 0 .. N // 2
+        self.ng = n * (n // 2 + 1)
+        self.halfd = n // 2 if n % 2 == 0 else -1
+        self.nv = n + self.ng
+        self.perm = self.nv >= 16 + n
         assert self.nv <= WAVE, self.nv
         self.n_waves = self.block // WAVE
         self.slice = self.hidden // self.split
         # the schedule views (M, hidden) as (M*split, hidden/split)
         self.row_stride_i32 = self.slice // 2
-        # one epoch-tagged NV-word slot per (row, part); rows up to the grid's token count
+        # one epoch-tagged NV-word slot per (row, part) and its mirror; rows up to the grid's token count
         self.max_rows = self.grid // self.split
-        self.xchg_bytes = self.max_rows * self.split * self.nv * 8
+        self.xchg_bytes = self.max_rows * 2 * self.split * self.nv * 8
         self.ncol = self.n_cand + 2  # the candidates, then cw as two bf16 columns (hi, lo)
         assert self.ncol <= 16
         self.lds_bytes = (self.n_waves * 256 + WAVE) * 4 + self.n_waves * WAVE * self.ncol * 16
@@ -138,6 +150,15 @@ class _BoundAttnRes:
         self.g_c = fx.make_rmem_tensor(4, fx.Float32)
         self.wave = tid // fx.Int32(WAVE)
         self.lane = tid % fx.Int32(WAVE)
+        n = epi.n_cand
+        self.pub_idx = _pub_idx(self.lane, n, epi.nv, epi.perm)
+        self.fin_idx = _finish_idx(self.lane, n, epi.ng, epi.halfd, epi.perm)
+
+    def _slot(self, row, part):
+        """i64 pointer to word 0 of slot (row, part)"""
+        epi = self.epi
+        base = self.xchg_ptr + (fx.Int64(row) * fx.Int64(2 * epi.split) + fx.Int64(part)) * fx.Int64(epi.nv * 8)
+        return C._to_ptr_global(base, fx.Int64, 8)
 
     def _row_part(self, tile):
         row = tile // fx.Int32(self.epi.split)
@@ -172,6 +193,9 @@ class _BoundAttnRes:
             for k in range(epi.nvb)
         ]
         res = self.io.load_tile(self.res_in_buf, tile)
+        # the epoch: the tag (hi dword) of this slot's word 0, read before the all-reduce instead of after it
+        slot = self.xchg_ptr + (fx.Int64(row) * fx.Int64(2 * epi.split) + fx.Int64(part)) * fx.Int64(epi.nv * 8)
+        self.epoch_raw = fx.Int32(C.load_i32_global_agent(slot + fx.Int64(4)))
         return (res, bank)
 
     def init_state(self, color):
@@ -219,83 +243,47 @@ class _BoundAttnRes:
             gi = (fx.Int32(4) * (self.lane // fx.Int32(16)) + fx.Int32(r_)) * fx.Int32(16) + self.lane % fx.Int32(16)
             fx.ptr_store(fx.Float32(gvec[r_]), self.part + fx.Int64(self.wave * fx.Int32(256) + gi))
         fgpu.barrier()
-        # lane v takes value v: a dot (C[v][N] + C[v][N + 1]) or a Gram entry C[i][j]
+        # the decode kernel's lane-parallel read: lane l holds value l of [dots, G in circulant order]; every wave
+        # computes it (same values), only wave 0 publishes
         n = epi.n_cand
-        i1 = fx.Int32(0)
-        i2 = fx.Int32(0)
-        for v in range_constexpr(epi.nv):
-            if v < n:
-                a1, a2 = v * 16 + n, v * 16 + n + 1
-            else:
-                i, j = epi.pairs[v - n]
-                a1, a2 = i * 16 + j, -1
-            hit = self.lane == fx.Int32(v)
-            i1 = hit.select(fx.Int32(a1), i1)
-            i2 = hit.select(fx.Int32(a2), i2)
-        has2 = i2 >= fx.Int32(0)
-        i2c = has2.select(i2, fx.Int32(0))
-        wg = fx.Float32(0.0)
-        for w in range_constexpr(epi.n_waves):
-            wg = wg + fx.Float32(self.part[fx.Int32(w * 256) + i1]) + has2.select(
-                fx.Float32(self.part[fx.Int32(w * 256) + i2c]), fx.Float32(0.0)
-            )
-        # exchange with the row's other workgroups: slot (row, part) holds NV tagged words
+        i1, i2 = self.pub_idx
+        isdot = self.lane < fx.Int32(n)
+        tot_c = _tree_sum(
+            [
+                fx.Float32(self.part[i1 + fx.Int32(w * 256)])
+                + isdot.select(fx.Float32(self.part[i2 + fx.Int32(w * 256)]), fx.Float32(0.0))
+                for w in range_constexpr(epi.n_waves)
+            ]
+        )
+        # exchange: slots (row, part) and their mirrors (row, part + split), so the other split - 1 are contiguous
         lane_c = (self.lane < fx.Int32(epi.nv)).select(self.lane, fx.Int32(0))
-        row_base = self.xchg_ptr + fx.Int64(row) * fx.Int64(epi.split * epi.nv * 8)
-        own = C._to_ptr_global(row_base + fx.Int64(part) * fx.Int64(epi.nv * 8), fx.Int64, 8) + fx.Int64(lane_c)
-        epoch = fx.Int32(
-            fx.Vector.from_elements([_load_tagged(own - fx.Int64(lane_c))], fx.Int64).bitcast(fx.Int32)[1]
-        ) + fx.Int32(1)
+        own = self._slot(row, part) + fx.Int64(lane_c)
+        epoch = self.epoch_raw + fx.Int32(1)
         live = (self.wave == fx.Int32(0)) & (self.lane < fx.Int32(epi.nv))
-        fgpu.barrier()  # every wave read the old epoch before wave 0 overwrites the slot
-        _publish(own, wg, epoch, live)
-        others = [
-            C._to_ptr_global(row_base, fx.Int64, 8) + fx.Int64(lane_c) + fx.Int64(p) * fx.Int64(epi.nv)
-            for p in range(epi.split)
-        ]
+        _publish2(own, own + fx.Int64(epi.split * epi.nv), tot_c, epoch, live)
+        ptrs = [own + fx.Int64((k + 1) * epi.nv) for k in range(epi.split - 1)]
         got = C.spin_mailbox(
-            lambda: fx.Vector.from_elements([_load_tagged(p) for p in others], fx.Int64),
-            lambda v: _any_missing(v, epi.split, epoch),
+            lambda: _load_all(ptrs),
+            lambda v: _any_missing(v, epi.split - 1, epoch),
             False,
             None,
             None,
             None,
         )
-        gf = got.bitcast(fx.Float32)
-        tot = gf[0]
-        for p in range_constexpr(1, epi.split):
-            tot = tot + gf[2 * p]
-        self.tot[self.lane] = tot
+        fsum = _tree_sum([tot_c] + _values(got, epi.split - 1))
+        if const_expr(epi.perm):
+            dsum = _from_row_above(fsum)
+        else:
+            dsrc = isdot.select(self.lane + fx.Int32(n), fx.Int32(0))
+            dsum = fx.Float32(fgpu.shuffle_idx(fsum, dsrc, WAVE))
+        _finish(fsum, dsum, self.lane, self.tot, n, epi.ng, epi.halfd, 1.0 / epi.hidden, epi.perm, self.fin_idx,
+                self.eps, self.eps)
         fgpu.barrier()
-        t = [fx.Float32(self.tot[fx.Int32(v)]) for v in range(epi.nv)]
-        n = epi.n_cand
-        inv_h = fx.Float32(1.0 / epi.hidden)
-        gram = {}
-        for idx, (i, j) in enumerate(epi.pairs):
-            gram[(i, j)] = gram[(j, i)] = t[n + idx]
-        score = [t[k] * fmath.rsqrt(gram[(k, k)] * inv_h + self.eps) for k in range(n)]
-        mx = score[0]
-        for k in range(1, n):
-            mx = (score[k] > mx).select(score[k], mx)
-        ex = [fmath.exp(score[k] - mx) for k in range(n)]
-        den = ex[0]
-        for k in range(1, n):
-            den = den + ex[k]
-        w = [ex[k] / den for k in range(n)]
-        # w^T G w with G symmetric: the diagonal once, each pair twice (45 terms at nvb 8, not 81)
-        msq = fx.Float32(0.0)
-        for i in range(n):
-            wi = w[i]
-            acc = wi * gram[(i, i)]
-            for j in range(i + 1, n):
-                acc = acc + fx.Float32(2.0) * w[j] * gram[(i, j)]
-            msq = msq + wi * acc
-        scale = fmath.rsqrt(msq * inv_h + self.eps)
-        mix = cand[0] * fx.Vector.filled((ATOM_ELEMS,), w[0], fx.Float32)
+        # w_k already carries the output scale
+        mix = cand[0] * fx.Vector.filled((ATOM_ELEMS,), fx.Float32(self.tot[fx.Int32(0)]), fx.Float32)
         for k in range_constexpr(1, n):
-            mix = mix + cand[k] * fx.Vector.filled((ATOM_ELEMS,), w[k], fx.Float32)
-        out = mix * fx.Vector.filled((ATOM_ELEMS,), scale, fx.Float32) * ow
-        self.io.store_tile(self.out_buf, tile, [atom_f32_to_bf16(out)])
+            mix = fmath.fma(cand[k], fx.Vector.filled((ATOM_ELEMS,), fx.Float32(self.tot[fx.Int32(k)]), fx.Float32), mix)
+        self.io.store_tile(self.out_buf, tile, [atom_f32_to_bf16(mix * ow)])
         fgpu.barrier()  # LDS reused by the next tile
         return state
 
