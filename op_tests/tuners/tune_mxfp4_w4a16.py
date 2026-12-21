@@ -58,8 +58,10 @@ from aiter.ops.flydsl.gemm_mxfp4_w4a16_config import (
     validate_config,
 )
 from aiter.ops.flydsl.kernels.gemm.mxfp4_w4a16.rdna3 import mxfp4_w4a16 as kernel
-from aiter.ops.flydsl.kernels.gemm.mxfp4_w4a16.rdna3 import mxfp4_w4a16_prefetch as kernel_prefetch
-from aiter.ops.flydsl.kernels.gemm.mxfp4_w4a16.rdna3 import repacked
+from aiter.ops.flydsl import gemm_mxfp4_w4a16_search as search
+from aiter.ops.flydsl.kernels.gemm.mxfp4_w4a16.rdna3 import (
+    common, compact_partials, pipeline, repacked, scale_reuse4_repacked,
+)
 from aiter.ops.flydsl.kernels.tensor_shim import _compile_and_run
 
 _GEOMETRY = {
@@ -373,6 +375,7 @@ def _cache_candidates(strategies, history, args):
             cache.extend(
                 replace(layout, left_cache_modifier=a, right_cache_modifier=b)
                 for a, b in product(left, right)
+                if not layout.right_cache_hot_stages or b == 4
             )
     return list(dict.fromkeys(cache))
 
@@ -444,6 +447,10 @@ def _pruned_phases(shape, history, args, identity):
     seeds = list(dict.fromkeys([incumbent, *(shipped[row] for row in nearby)]))
     proposed = list(seeds)
     for seed in seeds:
+        if not args.axes:
+            proposed.extend(search.traversal_candidates(shape, seed, int(identity["cu_count"])))
+            shared = replace(seed, shared_b_scale_table=True)
+            proposed.extend(search.cache_phase_candidates(shape, shared, exhaustive=True))
         proposed.extend(replace(seed, split_k=split) for split in (1, 2, 4))
         proposed.extend(replace(seed, stage_k=stage) for stage in (16, 32, 64))
         proposed.extend(replace(seed, left_in_registers=mode) for mode in (False, True))
@@ -507,7 +514,7 @@ def _phase_summary(configs, history):
 
 def _identity(device, n, k, args):
     source = hashlib.sha256()
-    for module in (gemm, kernel, repacked, config_module):
+    for module in (gemm, kernel, repacked, common, compact_partials, pipeline, scale_reuse4_repacked, config_module, search):
         source.update(Path(module.__file__).read_bytes())
     return {
         "schema": "2",
@@ -710,10 +717,10 @@ def _trial(shape, problem, prepared, config, args, best_us):
     finally:
         # Each config is used once per shape. Release its loaded code and IR
         # after the graph is done to bound memory during long sweeps.
-        launch = kernel.launch_mxfp4_w4a16
-        getattr(launch, "_cf_by_specialization", {}).pop(
-            (a.device, shape, config, False, prepared.split_nibbles), None
+        launch, _ = gemm._select_launch(
+            shape, config, False, prepared.split_nibbles, False, fx.Stream(0), prepared.split_nibbles
         )
+        getattr(launch, "_cf_by_specialization", {}).clear()
         _release_artifacts(launch)
         gemm._eager_workspace.cache_clear()
 
@@ -735,7 +742,10 @@ def _release_artifacts(launch):
 def _prebuild(shape, config):
     m, n, k = shape
     device = torch.device("meta")
-    launch = kernel_prefetch.launch_mxfp4_w4a16 if config.b_decode_prefetch else kernel.launch_mxfp4_w4a16
+    split_nibbles = k % kernel.MX_BLOCK_K == 0
+    launch, launch_tail = gemm._select_launch(
+        shape, config, False, split_nibbles, False, fx.Stream(0), split_nibbles
+    )
     try:
         validate_config(config, shape)
         # Match the launch ABI of flydsl_gemm_mxfp4_w4a16 with metadata only.
@@ -744,7 +754,7 @@ def _prebuild(shape, config):
         scales = torch.empty(((k + 31) // 32, n), dtype=torch.uint8, device=device)
         out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
         partials, counters = fx.Empty(), fx.Empty()
-        if config.split_k > 1:
+        if config.split_k > 1 and not config.split_k_in_workgroup:
             partials, counters = gemm._allocate_workspace(device, shape, config)
         _compile_and_run(
             launch,
@@ -756,13 +766,7 @@ def _prebuild(shape, config):
             counters,
             *shape,
             *config.kernel_args(),
-            False,
-            k % kernel.MX_BLOCK_K == 0,
-            fx.Stream(0),
-            config.serpentine_traversal,
-            config.two_accumulator_reduction,
-            *((True,) if config.b_decode_prefetch else ()),
-            *((config.column_shift_per_row,) if config.column_shift_per_row else ()),
+            *launch_tail,
         )
     except (DSLCompileError, ExternalLLVMError) as error:
         return _failure("compile_error", error)

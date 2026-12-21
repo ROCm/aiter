@@ -15,14 +15,22 @@ from aiter.ops.flydsl import (
     flydsl_gemm_mxfp4_w4a16,
     prepare_gemm_mxfp4_w4a16_weight,
 )
+from aiter.ops.flydsl.gemm_mxfp4_w4a16 import RUNTIME_M, _split_nibble_words, launch_mxfp4_w4a16
 from aiter.ops.flydsl.gemm_mxfp4_w4a16_config import (
     B_LDS_MODES,
+    MXFP4W4A16Config,
     _heuristic_config,
     _read_transfer_ranges,
     _read_tuned_configs,
     _transfer_config,
     select_mxfp4_w4a16_config,
     validate_config,
+)
+from aiter.ops.flydsl.gemm_mxfp4_w4a16_policy import (
+    general_mxfp4_w4a16_candidates,
+    refine_ranked_schedule,
+    relative_schedule_features,
+    schedule_rank_features,
 )
 
 _GFX1151 = pytest.mark.skipif(
@@ -32,6 +40,7 @@ _GFX1151 = pytest.mark.skipif(
     reason="Requires gfx1151",
 )
 
+_TUNED_M = {2**power for power in range(14)}
 _QWEN_PROJECTIONS = (
     (34816, 5120),
     (5120, 17408),
@@ -40,7 +49,16 @@ _QWEN_PROJECTIONS = (
     (14336, 5120),
     (5120, 6144),
 )
-_TUNED_M = {2**power for power in range(14)}
+
+
+def test_narrow_shortlist_retains_vector_partial_stages():
+    shape = (8, 117, 4992)
+    candidates = general_mxfp4_w4a16_candidates(shape, 40, limit=8)
+    vector = [cfg for cfg in candidates if cfg.vector_m_partials]
+    assert {cfg.stage_k for cfg in vector} == {64, 128}
+    for cfg in vector:
+        validate_config(cfg, shape, general_schedules=True)
+
 
 
 @pytest.mark.parametrize("n,k", _QWEN_PROJECTIONS)
@@ -76,6 +94,38 @@ def test_select_qwen_config(n, k):
 def test_unknown_projection_uses_heuristic():
     shape = (83, 3072, 2048)
     assert select_mxfp4_w4a16_config("gfx1151", *shape, 40) == _heuristic_config(*shape, 40)
+
+
+def test_schedule_refinement_applies_layout_change_margin():
+    shape = (83, 3072, 2048)
+    reference = MXFP4W4A16Config()
+    same_layout = replace(reference, k_unroll=2)
+    other_layout = replace(reference, group_tile_n=32)
+    features = schedule_rank_features(shape, reference, 40)
+    layout_feature = len(relative_schedule_features(features, features, True)) - 1
+    model = {
+        "trees": [[layout_feature, 0.5, -0.10, -0.03]],
+        "same_layout_margin": 0.04,
+        "changed_layout_margin": 0.15,
+    }
+    candidates = (same_layout, other_layout)
+    assert refine_ranked_schedule(shape, 40, reference, candidates, model) == reference
+    model["same_layout_margin"] = 0.02
+    assert refine_ranked_schedule(shape, 40, reference, candidates, model) == same_layout
+
+
+@pytest.mark.parametrize(
+    "shape,tile_n,stage_k,groups_n,split",
+    [((13, 7680, 6016), 32, 32, 4, 2), ((64, 34816, 5120), 64, 16, 1, 1)],
+)
+def test_shared_scale_table_requires_unrolling(shape, tile_n, stage_k, groups_n, split):
+    config = MXFP4W4A16Config(
+        group_tile_n=tile_n, stage_k=stage_k, waves_per_group_n=1, wave_groups_n=groups_n,
+        split_k=split, k_unroll=2, shared_b_scale_table=True,
+    )
+    validate_config(config, shape, general_schedules=True)
+    with pytest.raises(ValueError, match="shared B scale table"):
+        validate_config(replace(config, k_unroll=1), shape, general_schedules=True)
 
 
 def test_prepare_odd_n():
@@ -138,6 +188,57 @@ def test_dense_gemm(m, n, k):
 
 
 @_GFX1151
+def test_auto_general_plan_graph_replay(monkeypatch):
+    from aiter.ops.flydsl import gemm_mxfp4_w4a16_config
+
+    def forbid_lookup(*args, **kwargs):
+        raise AssertionError("Automatic general selection consulted a tuned table")
+
+    monkeypatch.setattr(gemm_mxfp4_w4a16_config, "_read_tuned_configs", forbid_lookup)
+    monkeypatch.setattr(gemm_mxfp4_w4a16_config, "_read_transfer_ranges", forbid_lookup)
+    a, prepared, reference = _inputs(11, 137, 94)
+    out = flydsl_gemm_mxfp4_w4a16(a, prepared, general_schedules=True)
+    torch.testing.assert_close(out, reference, rtol=0.016, atol=0.03125)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        flydsl_gemm_mxfp4_w4a16(a, prepared, out=out, general_schedules=True)
+    a.neg_()
+    out.fill_(float("nan"))
+    graph.replay()
+    torch.testing.assert_close(out, -reference, rtol=0.016, atol=0.03125)
+
+
+@_GFX1151
+@pytest.mark.parametrize(
+    "shape,right_in_registers",
+    [((5, 1, 2), False), ((33, 67, 70), True), ((29, 127, 94), False)],
+)
+def test_repacked_partial_k(shape, right_in_registers):
+    a, prepared, reference = _inputs(*shape)
+    prepared = replace(
+        prepared,
+        packed=_split_nibble_words(prepared.packed).contiguous(),
+        split_nibbles=True,
+    )
+    config = replace(
+        _heuristic_config(*shape, 40), right_in_registers=right_in_registers
+    )
+    out = flydsl_gemm_mxfp4_w4a16(a, prepared, config=config, general_schedules=True)
+    torch.testing.assert_close(out, reference, rtol=0.016, atol=0.03125)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        flydsl_gemm_mxfp4_w4a16(
+            a, prepared, out=out, config=config, general_schedules=True
+        )
+    for activation, expected in ((1, reference), (-1, -reference)):
+        if activation < 0:
+            a.neg_()
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.testing.assert_close(out, expected, rtol=0.016, atol=0.03125)
+
+
+@_GFX1151
 @pytest.mark.parametrize("k,lds_buffers", [(70, 1), (224, 2)])
 def test_split_k_graph_replays(k, lds_buffers):
     shape = (3, 33, k)
@@ -170,6 +271,180 @@ def test_split_k_graph_replays(k, lds_buffers):
         for graph, out in reversed(graphs):
             graph.replay()
             torch.testing.assert_close(out, sign * reference, rtol=0.016, atol=0.03125)
+
+
+@_GFX1151
+@pytest.mark.parametrize("k", (382, 416))
+@pytest.mark.parametrize("row_mode", (True, "tiles"))
+def test_runtime_m_graph_replays(k, row_mode):
+    n = 95
+    a, prepared, reference = _inputs(97, n, k)
+    cfg = MXFP4W4A16Config(
+        group_tile_m=16, group_tile_n=32, stage_k=64, waves_per_group_n=1,
+        traversal_group_m=3, split_k=3, k_unroll=2, left_in_registers=False,
+        serpentine_traversal=prepared.split_nibbles,
+    )
+    options = {"config": cfg, "general_schedules": True, "runtime_m": row_mode}
+    graphs = []
+    compiled = {}
+    for m in (1, 49, 97, 27, 14, 55):
+        storage = torch.full((m * n + 16,), -99.0, dtype=a.dtype, device=a.device)
+        out = storage[:-16].view(m, n)
+        flydsl_gemm_mxfp4_w4a16(a[:m], prepared, out=out, **options)
+        torch.testing.assert_close(out, reference[:m], rtol=0.016, atol=0.03125)
+        kernel_rows = ((m + 15) // 16) * 16 if row_mode == "tiles" else RUNTIME_M
+        key = (a.device, (kernel_rows, n, k), cfg, False, prepared.split_nibbles, False, False)
+        handle = launch_mxfp4_w4a16._cf_by_specialization[key]
+        assert handle is compiled.setdefault(kernel_rows, handle)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            flydsl_gemm_mxfp4_w4a16(a[:m], prepared, out=out, **options)
+        graphs.append((m, graph, out, storage))
+    a.neg_()
+    for m, graph, out, storage in reversed(graphs):
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.testing.assert_close(out, -reference[:m], rtol=0.016, atol=0.03125)
+        assert torch.all(storage[-16:] == -99).item()
+
+
+@_GFX1151
+@pytest.mark.parametrize(
+    "shape,schedule",
+    [
+        ((37, 93, 288), {"split_k": 4, "last_split_partial_bypass": True}),
+        (
+            (517, 127, 5120),
+            {
+                "stage_k": 64,
+                "split_k": 4,
+                "wave_groups_m": 2,
+                "last_split_partial_bypass": True,
+            },
+        ),
+        ((3, 127, 192), {"shared_b_scale_table": True, "compact_m_partials": True}),
+        (
+            (5, 191, 320),
+            {
+                "stage_k": 16,
+                "group_tile_n": 64,
+                "shared_b_scale_table": True,
+                "compact_m_partials": True,
+            },
+        ),
+        ((1, 155, 224), {"wave_groups_n": 2, "compact_m_partials": True}),
+        (
+            (4, 67, 288),
+            {"group_tile_n": 16, "wave_groups_n": 2, "split_k": 3, "compact_m_partials": True,
+             "vector_m_partials": True, "left_in_registers": False, "right_in_registers": True},
+        ),
+        (
+            (8, 111, 352),
+            {"group_tile_n": 16, "wave_groups_n": 4, "split_k": 5, "compact_m_partials": True,
+             "vector_m_partials": True, "left_in_registers": False, "right_in_registers": True},
+        ),
+        (
+            (7, 273, 320),
+            {"wave_groups_n": 4, "b_scale_reuse4": True, "compact_m_partials": True},
+        ),
+        (
+            (73, 155, 352),
+            {
+                "group_tile_m": 64,
+                "waves_per_group_n": 2,
+                "left_in_registers": False,
+                "b_channel_owner": "lower",
+            },
+        ),
+        (
+            (131, 297, 448),
+            {
+                "group_tile_m": 128,
+                "group_tile_n": 128,
+                "waves_per_group_m": 2,
+                "waves_per_group_n": 4,
+                "left_in_registers": False,
+                "b_channel_owner": "upper",
+                "hoist_b_scale_guard": True,
+                "b_decode_prefetch": True,
+            },
+        ),
+        (
+            (129, 77, 320),
+            {
+                "group_tile_m": 64,
+                "waves_per_group_n": 2,
+                "split_k": 1,
+                "left_in_registers": False,
+                "split_m_tail": True,
+            },
+        ),
+        ((5, 29, 278), {"split_k": 9}),
+        ((97, 155, 352), {"fence_stage_loads": True}),
+        ((97, 155, 346), {"fence_stage_loads": True}),
+        ((65, 131, 160), {"column_shift_per_row": 2, "traversal_group_m": 2, "serpentine_traversal": True}),
+        ((95, 163, 162), {"column_shift_per_row": 3, "fence_stage_loads": True, "split_k": 4}),
+        (
+            (97, 109, 258),
+            {"group_tile_m": 48, "group_tile_n": 96, "waves_per_group_n": 3,
+             "left_in_registers": False, "split_k": 3, "fence_stage_loads": True},
+        ),
+        (
+            (193, 147, 320),
+            {"group_tile_m": 96, "group_tile_n": 96, "waves_per_group_m": 3, "waves_per_group_n": 2,
+             "left_in_registers": False, "b_decode_prefetch": True, "b_decode_scale_reuse": True},
+        ),
+        (
+            (83, 109, 160),
+            {"group_tile_m": 80, "group_tile_n": 80, "waves_per_group_n": 5,
+             "left_in_registers": False, "lds_buffers": 2, "column_shift_per_row": 1},
+        ),
+        (
+            (113, 139, 256),
+            {"group_tile_m": 112, "group_tile_n": 112, "waves_per_group_m": 7,
+             "left_in_registers": False, "split_k": 3},
+        ),
+        ((17, 67, 96), {"b_decode_prefetch": True, "b_decode_scale_reuse": True}),
+        ((19, 77, 160), {"right_in_registers": True, "b_decode_interleave": True}),
+        ((13, 273, 128), {"wave_groups_n": 2, "b_scale_reuse4": True}),
+        (
+            (67, 155, 224),
+            {
+                "group_tile_n": 128,
+                "waves_per_group_n": 4,
+                "b_decode_prefetch": True,
+                "b_scale_reuse4": True,
+            },
+        ),
+        (
+            (19, 77, 160),
+            {
+                "right_in_registers": True,
+                "b_decode_interleave": True,
+                "cooperative_direct_b": True,
+            },
+        ),
+    ],
+)
+def test_general_schedule_graph_replays(shape, schedule):
+    a, prepared, reference = _inputs(*shape)
+    config = MXFP4W4A16Config(
+        k_unroll=2,
+        **({"stage_k": 32, "group_tile_n": 32, "waves_per_group_n": 1, "split_k": 2} | schedule),
+    )
+    options = {"config": config, "general_schedules": True}
+    actual = flydsl_gemm_mxfp4_w4a16(a, prepared, **options)
+    torch.testing.assert_close(actual, reference, rtol=0.016, atol=0.03125)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = flydsl_gemm_mxfp4_w4a16(a, prepared, **options)
+    for sign in (1, -1, 1):
+        if sign == -1:
+            prepared.packed.bitwise_xor_(0x88)
+        graph.replay()
+        torch.testing.assert_close(actual, sign * reference, rtol=0.016, atol=0.03125)
+        if sign == -1:
+            prepared.packed.bitwise_xor_(0x88)
 
 
 @_GFX1151
@@ -235,3 +510,64 @@ def test_legacy_prepared_layout(left_in_registers, right_in_registers):
     for weight in (prepared, legacy):
         actual = flydsl_gemm_mxfp4_w4a16(a, weight, config=config)
         torch.testing.assert_close(actual, reference, rtol=0.016, atol=0.03125)
+
+
+def test_tuned_kernel_families():
+    from aiter.ops.flydsl.gemm_mxfp4_w4a16 import _select_launch
+    from aiter.ops.flydsl.kernels.gemm.mxfp4_w4a16.rdna3 import mxfp4_w4a16
+
+    launches = {
+        "general": mxfp4_w4a16.launch_mxfp4_w4a16,
+        "compact": mxfp4_w4a16.launch_compact,
+        "pipeline": mxfp4_w4a16.launch_pipeline,
+    }
+    seen = set()
+    for n, k in _QWEN_PROJECTIONS:
+        for m, config in _read_tuned_configs("gfx1151", n, k).items():
+            launch, _ = _select_launch((m, n, k), config, False, True, False, None, True)
+            assert launch is launches[config.family]
+            seen.add(config.family)
+    assert seen == set(launches)
+
+
+def test_cache_search_covers_measured_phases():
+    from aiter.ops.flydsl.gemm_mxfp4_w4a16_search import cache_phase_candidates
+
+    for m in (16, 32):
+        shape = (m, 5120, 6144)
+        selected = select_mxfp4_w4a16_config("gfx1151", *shape, 40)
+        seed = replace(selected, k_unroll=2, right_cache_hot_stages=0, right_cache_phase_length=4)
+        shortlist = set(cache_phase_candidates(shape, seed))
+        sweep = set(cache_phase_candidates(shape, seed, exhaustive=True))
+        assert selected in shortlist < sweep
+        assert len(sweep) == 10
+        for candidate in sweep:
+            validate_config(candidate, shape)
+        assert not list(cache_phase_candidates(shape, replace(seed, stage_k=64)))
+
+
+def test_resident_weight_traversal_search():
+    from aiter.ops.flydsl.gemm_mxfp4_w4a16_search import traversal_candidates
+
+    shape = (1024, 5120, 6144)
+    config = select_mxfp4_w4a16_config("gfx1151", *shape, 40)
+    choices = set(traversal_candidates(shape, config, 40))
+    assert {c.traversal_group_m for c in choices} == {1, 2, 4}
+    assert config not in choices
+    assert not list(traversal_candidates((1024, 34816, 5120), config, 40))
+    for candidate in choices:
+        validate_config(candidate, shape)
+
+
+@_GFX1151
+@pytest.mark.parametrize("m", (16, 23, 32))
+def test_phased_default_graph_replay(m):
+    a, prepared, expected = _inputs(m, 5120, 6144)
+    result = flydsl_gemm_mxfp4_w4a16(a, prepared)
+    torch.testing.assert_close(result, expected, rtol=0.016, atol=0.03125)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        flydsl_gemm_mxfp4_w4a16(a, prepared, out=result)
+    a.neg_()
+    graph.replay()
+    torch.testing.assert_close(result, -expected, rtol=0.016, atol=0.03125)

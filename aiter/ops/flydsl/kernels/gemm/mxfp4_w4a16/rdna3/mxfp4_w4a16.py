@@ -7,68 +7,22 @@ import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import gpu, llvm, scf
 
-from .repacked import (
+from .common import (
     MX_BLOCK_K,
+    RUNTIME_M,
+    _copy_tail_segments,
+    _copy_valid_columns,
     _create_staging_views,
-    _launch_matmul_mxfp4_repacked,
     _lds_slot,
+    _row_extent,
+    _runtime_m_output_tile,
     _slot_view,
+    _tail_segments,
     _word_coordinates,
 )
-
-
-def _copy_valid_columns(atom, source, destination, coordinates, extent, width, first=0):
-    """Guard the contiguous axis with one predicate per copy atom."""
-    values = fx.size(coordinates.shape[0]).to_py_value()
-    rest_rows = fx.size(coordinates.shape[1]).to_py_value()
-    rest_columns = fx.size(coordinates.shape[2]).to_py_value()
-    atoms = values // width
-    # The leading value mode has one boolean per vector, not per BF16.
-    predicate = fx.make_rmem_tensor(
-        fx.make_layout(
-            ((1, atoms), rest_rows, rest_columns), ((0, 1), atoms, atoms * rest_rows)
-        ),
-        fx.Boolean,
-    )
-    for z in fx.range_constexpr(rest_columns):
-        for y in fx.range_constexpr(rest_rows):
-            for x in fx.range_constexpr(atoms):
-                coordinate = coordinates[(x * width, y, z)]
-                column = fx.get_scalar(coordinate[1])
-                valid = column + width <= extent
-                if first:
-                    valid = (column >= first) & valid
-                predicate[(x, y, z)] = valid
-    fx.copy(atom, source, destination, pred=predicate)
-
-
-def _tail_segments(extent):
-    """Decompose the suffix after the last eight-value chunk at trace time."""
-    column = extent // 8 * 8
-    segments = []
-    for width in (4, 2, 1):
-        if extent & width:
-            segments.append((column, width))
-            column += width
-    return tuple(segments)
-
-
-def _copy_tail_segments(
-    segments, cache_modifier, make_thread_copy, tile, coordinates, fragment
-):
-    # Each narrow plan retains the wide plan's lane ownership.
-    for index in fx.range_constexpr(len(segments)):
-        first, width = segments[index]
-        atom = fx.make_copy_atom(
-            fx.rocdl.BufferCopy(16 * width, cache_modifier), fx.BFloat16
-        )
-        thread_copy = make_thread_copy(atom)
-        source = thread_copy.partition_S(tile)
-        destination = thread_copy.retile(fragment)
-        thread_coordinates = thread_copy.partition_S(coordinates)
-        _copy_valid_columns(
-            atom, source, destination, thread_coordinates, first + width, width, first
-        )
+from .pipeline import _launch_matmul_mxfp4_repacked as _launch_pipeline
+from .repacked import _launch_matmul_mxfp4_repacked
+from .scale_reuse4_repacked import _launch_matmul_mxfp4_repacked as _launch_compact
 
 
 def _decode_mxfp4_word(b_packed_word, scale_byte):
@@ -130,6 +84,7 @@ def _mxfp4_w4a16_compat(
     LDS_BUFFERS: fx.Constexpr,
     LEGACY_PACKED: fx.Constexpr,
     COLUMN_SHIFT_PER_ROW: fx.Constexpr = 0,
+    FENCE_STAGE_LOADS: fx.Constexpr = False,
 ):
     MMA_M, MMA_N, MMA_K = 16, 16, 16
     WAVE_GROUPS = WAVE_GROUPS_M * WAVE_GROUPS_N
@@ -158,13 +113,14 @@ def _mxfp4_w4a16_compat(
     b_packed_buffer = fx.rocdl.make_buffer_tensor(b_packed, max_size=False)
     b_scales_buffer = fx.rocdl.make_buffer_tensor(b_scales, max_size=False)
     c_buffer = fx.rocdl.make_buffer_tensor(c, max_size=False)
+    rows = _row_extent(a, m)
     a_global_view = fx.make_view(
         fx.get_iter(a_buffer),
-        fx.make_layout((m, k), (k, 1)),
+        fx.make_layout((rows, k), (k, 1)),
     )
     c_global_view = fx.make_view(
         fx.get_iter(c_buffer),
-        fx.make_layout((m, n), (n, 1)),
+        fx.make_layout((rows, n), (n, 1)),
     )
     # Coordinate views are needed only where a contiguous axis can cross rows.
     LEFT_TAIL_SEGMENTS = _tail_segments(k)
@@ -174,12 +130,12 @@ def _mxfp4_w4a16_compat(
     HAS_N_TAIL = n % BLOCK_N != 0
     if fx.const_expr(HAS_K_TAIL):
         a_coordinates = fx.make_view(
-            fx.make_int_tuple((0, 0)), fx.make_identity_layout((m, k))
+            fx.make_int_tuple((0, 0)), fx.make_identity_layout((rows, k))
         )
         a_coordinate_tiles = fx.flat_divide(a_coordinates, (BLOCK_M, STAGE_K))
     if fx.const_expr(HAS_N_TAIL):
         c_coordinates = fx.make_view(
-            fx.make_int_tuple((0, 0)), fx.make_identity_layout((m, n))
+            fx.make_int_tuple((0, 0)), fx.make_identity_layout((rows, n))
         )
         c_coordinate_tiles = fx.flat_divide(c_coordinates, (BLOCK_M, BLOCK_N))
     # Decode block traversal separately from groups inside the block.
@@ -189,33 +145,36 @@ def _mxfp4_w4a16_compat(
     group_col = fx.get_scalar(group_coords[1])
 
     c_block_tiles = fx.flat_divide(c_global_view, (BLOCK_M, BLOCK_N))
-    blocks_m = fx.size(c_block_tiles.shape[2]).to_py_value()
     blocks_n = fx.size(c_block_tiles.shape[3]).to_py_value()
-    group_m_width = min(GROUP_M, blocks_m)
-    # Consecutive splits share an output tile. Decode the output tile ID next.
     output_block_id = fx.block_idx.x // SPLIT_K
     split_id = fx.block_idx.x % SPLIT_K
-    full_m_groups, tail_rows = divmod(blocks_m, group_m_width)
-    full_rows = full_m_groups * group_m_width
-    full_tile_count = full_rows * blocks_n
-
-    # The last traversal group can contain fewer M tiles.
-    block_row = fx.Int32(0)
-    block_col = fx.Int32(0)
-    if tail_rows > 0 and output_block_id >= full_tile_count:
-        tail_layout = fx.make_ordered_layout((tail_rows, blocks_n), (0, 1))
-        tail_coords = fx.idx2crd(output_block_id - full_tile_count, tail_layout)
-        block_row = full_rows + fx.get_scalar(tail_coords[0])
-        block_col = fx.Int32(fx.get_scalar(tail_coords[1]))
+    if fx.const_expr(m == RUNTIME_M):
+        blocks_m = fx.Int32(fx.ceildiv(rows, BLOCK_M))
+        block_row, block_col = _runtime_m_output_tile(output_block_id, blocks_m, blocks_n, GROUP_M)
     else:
-        full_layout = fx.make_ordered_layout(
-            (group_m_width, blocks_n, full_m_groups), (0, 1, 2)
-        )
-        full_coords = fx.idx2crd(output_block_id, full_layout)
-        block_row = fx.get_scalar(full_coords[2]) * group_m_width + fx.get_scalar(
-            full_coords[0]
-        )
-        block_col = fx.Int32(fx.get_scalar(full_coords[1]))
+        blocks_m = fx.size(c_block_tiles.shape[2]).to_py_value()
+        group_m_width = min(GROUP_M, blocks_m)
+        full_m_groups, tail_rows = divmod(blocks_m, group_m_width)
+        full_rows = full_m_groups * group_m_width
+        full_tile_count = full_rows * blocks_n
+
+        # The last traversal group can contain fewer M tiles.
+        block_row = fx.Int32(0)
+        block_col = fx.Int32(0)
+        if tail_rows > 0 and output_block_id >= full_tile_count:
+            tail_layout = fx.make_ordered_layout((tail_rows, blocks_n), (0, 1))
+            tail_coords = fx.idx2crd(output_block_id - full_tile_count, tail_layout)
+            block_row = full_rows + fx.get_scalar(tail_coords[0])
+            block_col = fx.Int32(fx.get_scalar(tail_coords[1]))
+        else:
+            full_layout = fx.make_ordered_layout(
+                (group_m_width, blocks_n, full_m_groups), (0, 1, 2)
+            )
+            full_coords = fx.idx2crd(output_block_id, full_layout)
+            block_row = fx.get_scalar(full_coords[2]) * group_m_width + fx.get_scalar(
+                full_coords[0]
+            )
+            block_col = fx.Int32(fx.get_scalar(full_coords[1]))
 
     if fx.const_expr(COLUMN_SHIFT_PER_ROW != 0):
         block_col = (block_col + block_row * COLUMN_SHIFT_PER_ROW) % blocks_n
@@ -613,6 +572,9 @@ def _mxfp4_w4a16_compat(
 
     def advance(relative_tile, slot_tile):
         load_stage(initial_tile_k + relative_tile)
+        if fx.const_expr(FENCE_STAGE_LOADS):
+            # Keep the next stage's loads ahead of the WMMA operand reads.
+            fx.rocdl.sched_barrier(0)
         compute_stage(_lds_slot(slot_tile - 1, LDS_BUFFERS))
         if fx.const_expr(LDS_BUFFERS == 1):
             # Every wave must finish reading before publication reuses this slot.
@@ -770,6 +732,14 @@ def launch_mxfp4_w4a16(
     COLUMN_SHIFT_PER_ROW: fx.Constexpr = 0,
     SHARED_LDS_SCALE_TABLE: fx.Constexpr = False,
     COMPACT_MODE: fx.Constexpr = 0,
+    FENCE_STAGE_LOADS: fx.Constexpr = False,
+    HOIST_B_SCALE_GUARD: fx.Constexpr = False,
+    SPLIT_K_IN_WORKGROUP: fx.Constexpr = False,
+    RIGHT_CACHE_HOT_STAGES: fx.Constexpr = 0,
+    RIGHT_CACHE_PHASE_LENGTH: fx.Constexpr = 4,
+    B_DECODE_INTERLEAVE: fx.Constexpr = False,
+    COOPERATIVE_DIRECT_B: fx.Constexpr = False,
+    LAST_SPLIT_PARTIAL_BYPASS: fx.Constexpr = False,
 ):
     if fx.const_expr(SPLIT_NIBBLES):
         _launch_matmul_mxfp4_repacked(
@@ -805,6 +775,14 @@ def launch_mxfp4_w4a16(
             COLUMN_SHIFT_PER_ROW=COLUMN_SHIFT_PER_ROW,
             SHARED_LDS_SCALE_TABLE=SHARED_LDS_SCALE_TABLE,
             COMPACT_MODE=COMPACT_MODE,
+            FENCE_STAGE_LOADS=FENCE_STAGE_LOADS,
+            HOIST_B_SCALE_GUARD=HOIST_B_SCALE_GUARD,
+            SPLIT_K_IN_WORKGROUP=SPLIT_K_IN_WORKGROUP,
+            RIGHT_CACHE_HOT_STAGES=RIGHT_CACHE_HOT_STAGES,
+            RIGHT_CACHE_PHASE_LENGTH=RIGHT_CACHE_PHASE_LENGTH,
+            B_DECODE_INTERLEAVE=B_DECODE_INTERLEAVE,
+            COOPERATIVE_DIRECT_B=COOPERATIVE_DIRECT_B,
+            LAST_SPLIT_PARTIAL_BYPASS=LAST_SPLIT_PARTIAL_BYPASS,
         )
     else:
         WAVE_GROUPS = WAVE_GROUPS_M * WAVE_GROUPS_N
@@ -812,6 +790,7 @@ def launch_mxfp4_w4a16(
         BLOCK_N = GROUP_TILE_N * WAVE_GROUPS_N
         THREADS_PER_GROUP = 32 * WAVES_M * WAVES_N
         THREADS_PER_BLOCK = THREADS_PER_GROUP * WAVE_GROUPS
+        rows = _row_extent(a, m)
         _mxfp4_w4a16_compat(
             a,
             b_packed,
@@ -836,6 +815,7 @@ def launch_mxfp4_w4a16(
             RIGHT_IN_REGISTERS=RIGHT_IN_REGISTERS,
             LEGACY_PACKED=LEGACY_PACKED,
             COLUMN_SHIFT_PER_ROW=COLUMN_SHIFT_PER_ROW,
+            FENCE_STAGE_LOADS=FENCE_STAGE_LOADS,
             GROUP_M=GROUP_M,
             SPLIT_K=SPLIT_K,
             A_ROW_LAYOUT=A_ROW_LAYOUT,
@@ -843,10 +823,173 @@ def launch_mxfp4_w4a16(
             LDS_BUFFERS=LDS_BUFFERS,
         ).launch(
             grid=(
-                fx.ceildiv(m, BLOCK_M) * fx.ceildiv(n, BLOCK_N) * SPLIT_K,
+                fx.ceildiv(rows, BLOCK_M) * fx.ceildiv(n, BLOCK_N) * SPLIT_K,
                 1,
                 1,
             ),
             block=(THREADS_PER_BLOCK, 1, 1),
             stream=stream,
         )
+
+
+@flyc.jit
+def launch_pipeline(
+    a: fx.Tensor,
+    b_packed: fx.Tensor,
+    b_scales: fx.Tensor,
+    c: fx.Tensor,
+    partials,
+    counters,
+    m: fx.Constexpr,
+    n: fx.Constexpr,
+    k: fx.Constexpr,
+    GROUP_TILE_M: fx.Constexpr,
+    GROUP_TILE_N: fx.Constexpr,
+    STAGE_K: fx.Constexpr,
+    WAVES_M: fx.Constexpr,
+    WAVES_N: fx.Constexpr,
+    WAVE_GROUPS_M: fx.Constexpr,
+    WAVE_GROUPS_N: fx.Constexpr,
+    K_UNROLL: fx.Constexpr,
+    RIGHT_CACHE_MODIFIER: fx.Constexpr,
+    LEFT_CACHE_MODIFIER: fx.Constexpr,
+    LEFT_IN_REGISTERS: fx.Constexpr,
+    RIGHT_IN_REGISTERS: fx.Constexpr,
+    GROUP_M: fx.Constexpr,
+    SPLIT_K: fx.Constexpr,
+    A_ROW_LAYOUT: fx.Constexpr,
+    B_ROW_LAYOUT: fx.Constexpr,
+    LDS_BUFFERS: fx.Constexpr,
+    LEGACY_PACKED: fx.Constexpr,
+    SPLIT_NIBBLES: fx.Constexpr,
+    stream: fx.Stream,
+    SERPENTINE_TRAVERSAL: fx.Constexpr,
+    TWO_ACCUMULATOR_REDUCTION: fx.Constexpr,
+    B_DECODE_PREFETCH: fx.Constexpr,
+    B_DECODE_SCALE_REUSE: fx.Constexpr,
+    B_CHANNEL_OWNER: fx.Constexpr,
+    UPPER_OWNER: fx.Constexpr,
+    B_CHANNEL_OWNER_HOIST_SCALE_GUARD: fx.Constexpr,
+    FRAGMENT_MAJOR_LDS: fx.Constexpr,
+    WMMA_A_CHUNK: fx.Constexpr,
+    WMMA_A_PIPELINE: fx.Constexpr,
+):
+    _launch_pipeline(
+        a,
+        b_packed,
+        b_scales,
+        c,
+        partials,
+        counters,
+        m,
+        n,
+        k,
+        stream=stream,
+        GROUP_TILE_M=GROUP_TILE_M,
+        GROUP_TILE_N=GROUP_TILE_N,
+        STAGE_K=STAGE_K,
+        WAVES_M=WAVES_M,
+        WAVES_N=WAVES_N,
+        WAVE_GROUPS_M=WAVE_GROUPS_M,
+        WAVE_GROUPS_N=WAVE_GROUPS_N,
+        K_UNROLL=K_UNROLL,
+        RIGHT_CACHE_MODIFIER=RIGHT_CACHE_MODIFIER,
+        LEFT_CACHE_MODIFIER=LEFT_CACHE_MODIFIER,
+        LEFT_IN_REGISTERS=LEFT_IN_REGISTERS,
+        RIGHT_IN_REGISTERS=RIGHT_IN_REGISTERS,
+        GROUP_M=GROUP_M,
+        SPLIT_K=SPLIT_K,
+        A_ROW_LAYOUT=A_ROW_LAYOUT,
+        B_ROW_LAYOUT=B_ROW_LAYOUT,
+        LDS_BUFFERS=LDS_BUFFERS,
+        SERPENTINE_TRAVERSAL=SERPENTINE_TRAVERSAL,
+        TWO_ACCUMULATOR_REDUCTION=TWO_ACCUMULATOR_REDUCTION,
+        B_DECODE_PREFETCH=B_DECODE_PREFETCH,
+        B_DECODE_SCALE_REUSE=B_DECODE_SCALE_REUSE,
+        B_CHANNEL_OWNER=B_CHANNEL_OWNER,
+        UPPER_OWNER=UPPER_OWNER,
+        B_CHANNEL_OWNER_HOIST_SCALE_GUARD=B_CHANNEL_OWNER_HOIST_SCALE_GUARD,
+        FRAGMENT_MAJOR_LDS=FRAGMENT_MAJOR_LDS,
+        WMMA_A_CHUNK=WMMA_A_CHUNK,
+        WMMA_A_PIPELINE=WMMA_A_PIPELINE,
+    )
+
+
+
+@flyc.jit
+def launch_compact(
+    a: fx.Tensor,
+    b_packed: fx.Tensor,
+    b_scales: fx.Tensor,
+    c: fx.Tensor,
+    partials,
+    counters,
+    m: fx.Constexpr,
+    n: fx.Constexpr,
+    k: fx.Constexpr,
+    GROUP_TILE_M: fx.Constexpr,
+    GROUP_TILE_N: fx.Constexpr,
+    STAGE_K: fx.Constexpr,
+    WAVES_M: fx.Constexpr,
+    WAVES_N: fx.Constexpr,
+    WAVE_GROUPS_M: fx.Constexpr,
+    WAVE_GROUPS_N: fx.Constexpr,
+    K_UNROLL: fx.Constexpr,
+    RIGHT_CACHE_MODIFIER: fx.Constexpr,
+    LEFT_CACHE_MODIFIER: fx.Constexpr,
+    LEFT_IN_REGISTERS: fx.Constexpr,
+    RIGHT_IN_REGISTERS: fx.Constexpr,
+    GROUP_M: fx.Constexpr,
+    SPLIT_K: fx.Constexpr,
+    A_ROW_LAYOUT: fx.Constexpr,
+    B_ROW_LAYOUT: fx.Constexpr,
+    LDS_BUFFERS: fx.Constexpr,
+    LEGACY_PACKED: fx.Constexpr,
+    SPLIT_NIBBLES: fx.Constexpr,
+    stream: fx.Stream,
+    SERPENTINE_TRAVERSAL: fx.Constexpr,
+    TWO_ACCUMULATOR_REDUCTION: fx.Constexpr,
+    B_DECODE_PREFETCH: fx.Constexpr,
+    B_SCALE_REUSE4: fx.Constexpr,
+    COMPACT_M_PARTIALS: fx.Constexpr,
+    GROUPED_WORDS: fx.Constexpr,
+    HOIST_B_SCALE_GUARD: fx.Constexpr,
+    FENCE_STAGE_LOADS: fx.Constexpr,
+):
+    _launch_compact(
+        a,
+        b_packed,
+        b_scales,
+        c,
+        partials,
+        counters,
+        m,
+        n,
+        k,
+        stream=stream,
+        GROUP_TILE_M=GROUP_TILE_M,
+        GROUP_TILE_N=GROUP_TILE_N,
+        STAGE_K=STAGE_K,
+        WAVES_M=WAVES_M,
+        WAVES_N=WAVES_N,
+        WAVE_GROUPS_M=WAVE_GROUPS_M,
+        WAVE_GROUPS_N=WAVE_GROUPS_N,
+        K_UNROLL=K_UNROLL,
+        RIGHT_CACHE_MODIFIER=RIGHT_CACHE_MODIFIER,
+        LEFT_CACHE_MODIFIER=LEFT_CACHE_MODIFIER,
+        LEFT_IN_REGISTERS=LEFT_IN_REGISTERS,
+        RIGHT_IN_REGISTERS=RIGHT_IN_REGISTERS,
+        GROUP_M=GROUP_M,
+        SPLIT_K=SPLIT_K,
+        A_ROW_LAYOUT=A_ROW_LAYOUT,
+        B_ROW_LAYOUT=B_ROW_LAYOUT,
+        LDS_BUFFERS=LDS_BUFFERS,
+        SERPENTINE_TRAVERSAL=SERPENTINE_TRAVERSAL,
+        TWO_ACCUMULATOR_REDUCTION=TWO_ACCUMULATOR_REDUCTION,
+        B_DECODE_PREFETCH=B_DECODE_PREFETCH,
+        B_SCALE_REUSE4=B_SCALE_REUSE4,
+        COMPACT_M_PARTIALS=COMPACT_M_PARTIALS,
+        GROUPED_WORDS=GROUPED_WORDS,
+        HOIST_B_SCALE_GUARD=HOIST_B_SCALE_GUARD,
+        FENCE_STAGE_LOADS=FENCE_STAGE_LOADS,
+    )

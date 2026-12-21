@@ -4,6 +4,7 @@
 
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from typing import Literal
 
 import flydsl.expr as fx
 import torch
@@ -14,19 +15,17 @@ from aiter.jit.utils.chip_info import get_cu_num_device, get_gfx_runtime_for_dev
 from .gemm_mxfp4_w4a16_config import (
     SUPPORTED_ARCHS,
     MXFP4W4A16Config,
+    _smaller_m_tail,
     select_mxfp4_w4a16_config,
     validate_config,
 )
 from .kernels.gemm.mxfp4_w4a16.rdna3.mxfp4_w4a16 import (
     MX_BLOCK_K,
     launch_mxfp4_w4a16,
+    launch_compact,
+    launch_pipeline,
 )
-from .kernels.gemm.mxfp4_w4a16.rdna3.mxfp4_w4a16_prefetch import (
-    launch_mxfp4_w4a16 as launch_mxfp4_w4a16_prefetch,
-)
-from .kernels.gemm.mxfp4_w4a16.rdna3.scale_reuse4_mxfp4_w4a16 import (
-    launch_mxfp4_w4a16 as launch_mxfp4_w4a16_scale_reuse4,
-)
+from .kernels.gemm.mxfp4_w4a16.rdna3.common import RUNTIME_M
 from .kernels.tensor_shim import _run_compiled, current_stream_arg
 
 # Opt-in for the isolated M4096 partial-tail schedule experiment.
@@ -171,10 +170,11 @@ class PreparedMXFP4Weight:
     n: int
     k: int
     split_nibbles: bool = False
+    grouped_words: bool = False
 
 
 def prepare_gemm_mxfp4_w4a16_weight(
-    weight: torch.Tensor, scale: torch.Tensor
+    weight: torch.Tensor, scale: torch.Tensor, *, grouped_words: bool = False
 ) -> PreparedMXFP4Weight:
     """Repack checkpoint E2M1 bytes [N, K/2] and E8M0 scales [N, ceil(K/32)]."""
     if weight.ndim != 2 or scale.ndim != 2:
@@ -198,16 +198,25 @@ def prepare_gemm_mxfp4_w4a16_weight(
         weight = pad(weight, (0, -packed_k % 4))
     words = weight.reshape(n, word_count, 4)
     split_nibbles = k % MX_BLOCK_K == 0
+    if grouped_words and not split_nibbles:
+        raise ValueError("Grouped words require complete MXFP4 scale blocks")
     if split_nibbles:
-        codes = torch.stack((words & 15, words >> 4), dim=-1).flatten(-2)
-        words = codes[..., :4] | (codes[..., 4:] << 4)
+        words = _split_nibble_words(words)
+    if grouped_words:
+        words = words.reshape(n, k // MX_BLOCK_K, MX_BLOCK_K // 2)
     return PreparedMXFP4Weight(
         words.transpose(0, 1).clone(memory_format=torch.contiguous_format),
         scale.T.clone(memory_format=torch.contiguous_format),
         n,
         k,
         split_nibbles=split_nibbles,
+        grouped_words=grouped_words,
     )
+
+
+def _split_nibble_words(words):
+    codes = torch.stack((words & 15, words >> 4), dim=-1).flatten(-2)
+    return codes[..., :4] | (codes[..., 4:] << 4)
 
 
 def _allocate_workspace(device, shape, config):
@@ -251,6 +260,95 @@ def _check_output(out, a, prepared, shape):
             raise ValueError("out must not overlap an input tensor")
 
 
+def _launch_rows(m, n, k, config, mode):
+    if mode == "tiles":
+        block_m = config.group_tile_m * config.wave_groups_m
+        padded = ((m + block_m - 1) // block_m) * block_m
+        if 2 * padded * max(n, k) < 1 << 31:
+            # The launch grid and split-K workspace already cover full tiles.
+            # The A and C descriptors still bound accesses by the actual rows.
+            return padded
+    return RUNTIME_M if mode else m
+
+
+def _select_launch(shape, config, legacy_packed, split_nibbles, grouped_words, stream, use_projection_specializations):
+    """Resolve the family and compile-time options for eager launches and offline builds."""
+    m, n, k = shape
+    launch = launch_mxfp4_w4a16
+    launch_tail = (
+        legacy_packed,
+        split_nibbles,
+        stream,
+        config.serpentine_traversal,
+        config.two_accumulator_reduction,
+    )
+    if not split_nibbles and config.family != "general":
+        # The compatibility kernel consumes the original checkpoint order.
+        return launch, launch_tail
+    shared_table = config.shared_b_scale_table
+    if use_projection_specializations and (
+        (shape == (32, 14336, 5120) and config == _ATT_QKV_M32_SHARED_TABLE_CONFIG)
+        or (shape == (32, 16384, 5120) and config == _GDN_QKVZ_M32_SHARED_TABLE_CONFIG)
+        or (shape == (64, 14336, 5120) and config in (
+            _ATT_QKV_M64_SHARED_TABLE_CONFIG,
+            replace(_ATT_QKV_M64_SHARED_TABLE_CONFIG, right_cache_modifier=4),
+        ))
+        or (shape == (64, 16384, 5120) and config in (
+            _GDN_QKVZ_M64_SHARED_TABLE_CONFIG,
+            replace(_GDN_QKVZ_M64_SHARED_TABLE_CONFIG, k_unroll=4),
+        ))
+        or (shape == (64, 34816, 5120) and config == _GATE_UP_M64_SHARED_TABLE_CONFIG)
+    ):
+        shared_table = True
+    if use_projection_specializations and config == _MLP_DOWN_SHARED_TABLE_CONFIGS.get(shape):
+        shared_table = True
+    if use_projection_specializations and shape in ((2, 5120, 6144), (4, 5120, 6144), (8, 5120, 6144)) and config == _ATT_OUT_SMALL_SHARED_TABLE_CONFIG:
+        shared_table = True
+    if use_projection_specializations and shape == (16, 5120, 6144) and config == _ATT_OUT_M16_SHARED_TABLE_CONFIG:
+        shared_table = True
+    if config.family == "pipeline":
+        launch = launch_pipeline
+        owner = config.b_channel_owner
+        if use_projection_specializations and config.b_decode_scale_reuse:
+            if shape in ((2048, 14336, 5120), (4096, 14336, 5120)) and config == _ATTQKV_CHANNEL_OWNER_CONFIG:
+                owner = "upper" if m == 4096 else "lower"
+            elif shape in ((1024, 34816, 5120), (2048, 34816, 5120), (4096, 34816, 5120)) and (
+                config == _GATE_UP_CHANNEL_OWNER_CONFIG
+                or (m == 4096 and config == replace(_GATE_UP_CHANNEL_OWNER_CONFIG, serpentine_traversal=True))
+            ):
+                owner = "lower" if m == 4096 else "upper"
+        launch_tail += (
+            config.b_decode_prefetch, config.b_decode_scale_reuse or bool(owner),
+            bool(owner), owner == "upper", config.hoist_b_scale_guard or (bool(owner) and not config.b_channel_owner),
+            config.fragment_major_lds, config.wmma_a_chunk, config.wmma_a_pipeline,
+        )
+    elif config.family == "compact":
+        launch = launch_compact
+        launch_tail += (
+            config.b_decode_prefetch, True, config.compact_m_partials,
+            grouped_words, config.hoist_b_scale_guard, config.fence_stage_loads,
+        )
+    else:
+        compact_mode = 2 if config.vector_m_partials else (3 if config.compact_m_partials else 0)
+        if use_projection_specializations and m in (1, 2, 4, 8) and (n, k) == (96, 5120) and config == _GDN_BA_SMALL_PARTIAL_CONFIG:
+            compact_mode = 1 if m <= 2 else 2
+        cooperative = config.cooperative_direct_b or (
+            use_projection_specializations and config.b_decode_interleave and (
+                shape == (32, 16384, 5120)
+                or (shape == (32, 5120, 6144) and config == _ATT_OUT_M32_COOPERATIVE_B_CONFIG)
+                or (shape == (64, 5120, 6144) and config == _ATT_OUT_M64_COOPERATIVE_B_CONFIG)
+            )
+        )
+        launch_tail += (
+            config.column_shift_per_row, shared_table, compact_mode,
+            config.fence_stage_loads, config.hoist_b_scale_guard,
+            config.split_k_in_workgroup, config.right_cache_hot_stages,
+            config.right_cache_phase_length, config.b_decode_interleave,
+            cooperative, config.last_split_partial_bypass,
+        )
+    return launch, launch_tail
+
+
 def flydsl_gemm_mxfp4_w4a16(
     a: torch.Tensor,
     prepared: PreparedMXFP4Weight,
@@ -258,8 +356,17 @@ def flydsl_gemm_mxfp4_w4a16(
     out: torch.Tensor | None = None,
     config: MXFP4W4A16Config | None = None,
     stream: torch.cuda.Stream | None = None,
+    general_schedules: bool = False,
+    runtime_m: bool | Literal["tiles"] = False,
 ) -> torch.Tensor:
-    """Run dense BF16 × MXFP4 on gfx1151 with BF16 output and FP32 accumulation."""
+    """Run dense BF16 × MXFP4 on gfx1151 with BF16 output and FP32 accumulation.
+
+    General schedules use geometry-based validation and dispatch. With no
+    explicit config, the first eager call qualifies a plan for the canonical
+    prepared layout. Later calls on the same device and shape reuse it.
+    The experimental runtime_m path reuses eligible general kernels across M.
+    Use "tiles" to specialize on the number of M tiles with runtime bounds.
+    """
     if not isinstance(prepared, PreparedMXFP4Weight):
         raise TypeError("prepared must be a PreparedMXFP4Weight")
     if torch.version.hip is None or not a.is_cuda or a.dtype != torch.bfloat16:
@@ -277,11 +384,15 @@ def flydsl_gemm_mxfp4_w4a16(
         )
     legacy_packed = prepared.packed.ndim == 1
     split_nibbles = prepared.split_nibbles
-    if split_nibbles and (legacy_packed or k % MX_BLOCK_K):
-        raise ValueError(
-            "Split-nibble weights require word-major storage and full scale groups"
-        )
-    packed_shape = ((n * k + 1) // 2,) if legacy_packed else ((k + 7) // 8, n, 4)
+    grouped_words = prepared.grouped_words
+    if grouped_words and (not split_nibbles or k % MX_BLOCK_K or prepared.packed.data_ptr() % 16):
+        raise ValueError("Grouped words require aligned split-nibble storage in complete scale blocks")
+    if split_nibbles and legacy_packed:
+        raise ValueError("Split-nibble weights require word-major storage")
+    if grouped_words:
+        packed_shape = (k // MX_BLOCK_K, n, MX_BLOCK_K // 2)
+    else:
+        packed_shape = ((n * k + 1) // 2,) if legacy_packed else ((k + 7) // 8, n, 4)
     for tensor, shape in (
         (prepared.packed, packed_shape),
         (prepared.scales, ((k + MX_BLOCK_K - 1) // MX_BLOCK_K, n)),
@@ -304,6 +415,9 @@ def flydsl_gemm_mxfp4_w4a16(
         raise RuntimeError(f"FlyDSL MXFP4 W4A16 requires gfx1151, got {arch}")
 
     shape = (m, n, k)
+    if runtime_m and not general_schedules:
+        raise ValueError("runtime_m requires general_schedules")
+    use_projection_specializations = split_nibbles and not general_schedules
     supplied_out = out is not None
     if supplied_out:
         _check_output(out, a, prepared, (m, n))
@@ -316,9 +430,18 @@ def flydsl_gemm_mxfp4_w4a16(
 
         use_qkv_mixed_height = False
         use_tuned_tail = False
+        if config is None and general_schedules:
+            if legacy_packed or grouped_words or split_nibbles != (k % MX_BLOCK_K == 0) or k % 2:
+                raise ValueError("Automatic general selection requires the canonical prepared weight layout")
+            from .gemm_mxfp4_w4a16_selector import select_general_mxfp4_w4a16_plan
+
+            config, runtime_m = select_general_mxfp4_w4a16_plan(shape, a.device)
         if config is None:
             cu_count = get_cu_num_device(a.device.index)
             config = select_mxfp4_w4a16_config(arch, *shape, cu_count)
+            if config.right_cache_hot_stages and not split_nibbles:
+                # Legacy packed inputs use the compatibility decoder without cache phasing.
+                config = replace(config, shared_b_scale_table=False, right_cache_hot_stages=0)
             use_qkv_mixed_height = (
                 shape == (4096, 14336, 5120) and cu_count == 40 and split_nibbles
                 and config == _ATTQKV_CHANNEL_OWNER_CONFIG
@@ -327,12 +450,32 @@ def flydsl_gemm_mxfp4_w4a16(
                 shape == (4096, 5120, 17408) and cu_count == 40 and split_nibbles
             )
         elif isinstance(config, MXFP4W4A16Config):
-            validate_config(config, shape)
+            validate_config(config, shape, general_schedules=general_schedules)
         else:
             raise TypeError("config must be an MXFP4W4A16Config")
+        if grouped_words and (
+            not general_schedules or not config.b_scale_reuse4 or config.b_decode_scale_reuse
+            or config.b_channel_owner or config.last_split_partial_bypass
+            or config.b_decode_interleave or config.column_shift_per_row
+        ):
+            raise ValueError("Grouped words require the general four-word B scale reuse schedule")
+        if config.hoist_b_scale_guard and not split_nibbles and not config.b_channel_owner:
+            raise ValueError("The scale lookup needs split-nibble weights")
+        if config.right_cache_hot_stages and not split_nibbles:
+            raise ValueError("Cache phase selection requires split-nibble weights")
+        if config.vector_m_partials and not split_nibbles:
+            raise ValueError("Vector compact partials require split-nibble weights")
+        if config.fragment_major_lds and not split_nibbles:
+            raise ValueError("Fragment-major LDS requires split-nibble weights")
+        if config.wmma_a_chunk and not split_nibbles:
+            raise ValueError("Chunked WMMA A requires split-nibble weights")
+        if config.split_k_in_workgroup and not split_nibbles:
+            raise ValueError("Workgroup split-K requires split-nibble weights")
+        if split_nibbles and k % MX_BLOCK_K and config.b_decode_prefetch:
+            raise ValueError("Prefetched split-nibble B requires complete scale groups")
 
         partials, counters = fx.Empty(), fx.Empty()
-        if config.split_k > 1:
+        if config.split_k > 1 and not config.split_k_in_workgroup:
             if torch.cuda.is_current_stream_capturing():
                 # Graph-private scratch keeps replays independent of eager calls.
                 partials, counters = _allocate_workspace(a.device, shape, config)
@@ -341,76 +484,12 @@ def flydsl_gemm_mxfp4_w4a16(
                 partials, counters = _eager_workspace(a.device, current, shape, config)
 
         # The validated tensors have fixed dtype, rank and layout for this key.
-        launch = launch_mxfp4_w4a16
-        launch_tail = (
-            legacy_packed,
-            split_nibbles,
-            current_stream_arg(a.device),
-            config.serpentine_traversal,
-            config.two_accumulator_reduction,
+        launch, launch_tail = _select_launch(
+            shape, config, legacy_packed, split_nibbles, grouped_words,
+            current_stream_arg(a.device), use_projection_specializations,
         )
-        if split_nibbles and (
-            (shape == (32, 14336, 5120) and config == _ATT_QKV_M32_SHARED_TABLE_CONFIG)
-            or (shape == (32, 16384, 5120) and config == _GDN_QKVZ_M32_SHARED_TABLE_CONFIG)
-            or (shape == (64, 14336, 5120) and config in (
-                _ATT_QKV_M64_SHARED_TABLE_CONFIG,
-                replace(_ATT_QKV_M64_SHARED_TABLE_CONFIG, right_cache_modifier=4),
-            ))
-            or (shape == (64, 16384, 5120) and config in (
-                _GDN_QKVZ_M64_SHARED_TABLE_CONFIG,
-                replace(_GDN_QKVZ_M64_SHARED_TABLE_CONFIG, k_unroll=4),
-            ))
-            or (shape == (64, 34816, 5120) and config == _GATE_UP_M64_SHARED_TABLE_CONFIG)
-        ):
-            launch_tail += (config.column_shift_per_row, True)
-        if split_nibbles and config == _MLP_DOWN_SHARED_TABLE_CONFIGS.get(shape):
-            launch_tail += (config.column_shift_per_row, True)
-        if split_nibbles and shape in ((2, 5120, 6144), (4, 5120, 6144), (8, 5120, 6144)) and config == _ATT_OUT_SMALL_SHARED_TABLE_CONFIG:
-            launch_tail += (config.column_shift_per_row, True)
-        if split_nibbles and shape == (16, 5120, 6144) and config == _ATT_OUT_M16_SHARED_TABLE_CONFIG:
-            launch_tail += (config.column_shift_per_row, True)
-        if config.last_split_partial_bypass:
-            from .kernels.gemm.mxfp4_w4a16.rdna3.mxfp4_w4a16_last_split_bypass import launch_mxfp4_w4a16 as launch
-        elif config.b_decode_scale_reuse:
-            if split_nibbles and (
-                (shape in ((1024, 34816, 5120), (2048, 34816, 5120), (4096, 34816, 5120)) and config == _GATE_UP_CHANNEL_OWNER_CONFIG)
-                or (shape == (4096, 34816, 5120) and config == replace(_GATE_UP_CHANNEL_OWNER_CONFIG, serpentine_traversal=True))
-                or (shape in ((2048, 14336, 5120), (4096, 14336, 5120)) and config == _ATTQKV_CHANNEL_OWNER_CONFIG)
-            ):
-                if shape == (4096, 14336, 5120) and config == _ATTQKV_CHANNEL_OWNER_CONFIG:
-                    from .kernels.gemm.mxfp4_w4a16.rdna3.mxfp4_w4a16_upper_owner import launch_mxfp4_w4a16 as launch
-                elif shape in ((1024, 34816, 5120), (2048, 34816, 5120)) and config == _GATE_UP_CHANNEL_OWNER_CONFIG:
-                    from .kernels.gemm.mxfp4_w4a16.rdna3.mxfp4_w4a16_striped_owner import launch_mxfp4_w4a16 as launch
-                else:
-                    from .kernels.gemm.mxfp4_w4a16.rdna3.mxfp4_w4a16_channel_owner import launch_mxfp4_w4a16 as launch
-                launch_tail += (True, True)
-            else:
-                from .kernels.gemm.mxfp4_w4a16.rdna3.mxfp4_w4a16_prefetch_scale_reuse import launch_mxfp4_w4a16 as launch
-                launch_tail += (True,)
-        elif config.b_scale_reuse4:
-            launch = launch_mxfp4_w4a16_scale_reuse4
-            launch_tail += (False, True)
-        elif config.b_decode_prefetch:
-            launch = launch_mxfp4_w4a16_prefetch
-            launch_tail += (True,)
-        if split_nibbles and shape in ((1, 96, 5120), (2, 96, 5120), (4, 96, 5120), (8, 96, 5120)) and config == _GDN_BA_SMALL_PARTIAL_CONFIG:
-            # Each active lane owns one FP32 partial per two output rows.
-            # Modes 1 and 2 use scalar and contiguous vector loads respectively.
-            compact_mode = 1 if m <= 2 else 2
-            launch_tail += (0, False, compact_mode)
-        if config.column_shift_per_row:
-            launch_tail += (config.column_shift_per_row,)
-        if config.b_decode_interleave:
-            from .kernels.gemm.mxfp4_w4a16.rdna3.mxfp4_w4a16_interleave import launch_mxfp4_w4a16 as launch
-            launch_tail += (config.column_shift_per_row, True)
-            if split_nibbles and shape == (32, 16384, 5120):
-                launch_tail += (True,)
-            if split_nibbles and shape == (32, 5120, 6144) and config == _ATT_OUT_M32_COOPERATIVE_B_CONFIG:
-                launch_tail += (True,)
-            if split_nibbles and shape == (64, 5120, 6144) and config == _ATT_OUT_M64_COOPERATIVE_B_CONFIG:
-                launch_tail += (True,)
         tail_split = (
-            (use_tuned_tail or EXPERIMENTAL_M4096_TAIL_SPLIT)
+            (use_tuned_tail or (not general_schedules and EXPERIMENTAL_M4096_TAIL_SPLIT))
             and shape == (4096, 5120, 17408)
             and config.group_tile_m == 320
             and config.split_k == 1
@@ -418,15 +497,33 @@ def flydsl_gemm_mxfp4_w4a16(
         )
         if use_qkv_mixed_height:
             config = replace(config, group_tile_m=320)
+        row_segments = ()
         if tail_split or use_qkv_mixed_height:
             # Keep twelve complete BM320 tiles and replace the padded final
             # BM320 tile with one BM256 tile. The derived config keeps the
             # already validated K/N schedule and is not selector-visible.
-            for row_start, row_count, row_config, suffix in (
+            row_segments = (
                 (0, 3840, config, 'main-m320'),
                 (3840, 256, replace(config, group_tile_m=256), 'tail-m256'),
-            ):
-                sub_shape = (row_count, n, k)
+            )
+        elif config.split_m_tail:
+            main_rows, remainder = _smaller_m_tail(config, m)
+            row_segments = (
+                (0, main_rows, replace(config, split_m_tail=False), "main"),
+                (main_rows, m - main_rows, remainder, "m-tail"),
+            )
+        use_runtime_m = (
+            runtime_m
+            and not config.compact_m_partials
+            and not config.last_split_partial_bypass
+            and not config.b_channel_owner
+            and (split_nibbles or config.family == "general")
+        )
+        row_mode = runtime_m if use_runtime_m else False
+        if row_segments:
+            for row_start, row_count, row_config, suffix in row_segments:
+                sub_shape = (_launch_rows(row_count, n, k, row_config, row_mode), n, k)
+                key_shape = sub_shape if use_runtime_m else shape
                 _run_compiled(
                     launch,
                     a[row_start : row_start + row_count],
@@ -438,9 +535,10 @@ def flydsl_gemm_mxfp4_w4a16(
                     *sub_shape,
                     *row_config.kernel_args(),
                     *launch_tail,
-                    specialization_key=(a.device, shape, row_config, legacy_packed, split_nibbles, suffix),
+                    specialization_key=(a.device, key_shape, row_config, legacy_packed, split_nibbles, grouped_words, suffix),
                 )
         else:
+            launch_shape = (_launch_rows(m, n, k, config, row_mode), n, k)
             _run_compiled(
                 launch,
                 a,
@@ -449,10 +547,13 @@ def flydsl_gemm_mxfp4_w4a16(
                 out,
                 partials,
                 counters,
-                *shape,
+                *launch_shape,
                 *config.kernel_args(),
                 *launch_tail,
-                specialization_key=(a.device, shape, config, legacy_packed, split_nibbles),
+                specialization_key=(
+                    a.device, launch_shape, config, legacy_packed, split_nibbles, grouped_words,
+                    use_projection_specializations,
+                ),
             )
     if supplied_out:
         torch.autograd.graph.increment_version(out)
