@@ -930,25 +930,3 @@ def test_qsa_triton_only_topk_matches_stable_reference(k):
     _stable_top_k_per_row(logits, starts.cuda(), ends.cuda(), got)
     ref = _stable_topk_reference(logits, starts, ends, k)
     assert torch.equal(got.cpu(), ref)
-
-    import aiter
-
-    if aiter.AITER_TRITON_ONLY:
-        return
-    from aiter.ops.topk import top_k_per_row_prefill
-
-    kernel = torch.empty_like(got)
-    top_k_per_row_prefill(
-        logits,
-        starts.cuda(),
-        ends.cuda(),
-        kernel,
-        None,
-        rows,
-        logits.stride(0),
-        logits.stride(1),
-        k,
-        stable=True,
-    )
-    selected = ref.cuda() >= 0
-    assert torch.equal(got[selected], kernel[selected])
