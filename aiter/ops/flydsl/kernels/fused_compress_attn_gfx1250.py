@@ -2254,9 +2254,11 @@ def _build_kernel_fp4(
     score_state_slot_stride: int,
     rms_weight_is_bf16: bool,
     rms_eps: float,
+    rebase_input: bool,
 ):
     """CSA indexer FP4 compressor: one wave32 per plan row (head_dim 128, ratio 4,
-    overlap). The state slot strides are compile-time constants."""
+    overlap). The state slot strides are compile-time constants. rebase_input starts
+    the input buffers at each window, for inputs past the 2 GiB buffer bound."""
     HEAD = _FP4_HEAD
     ROPE = _FP4_ROPE
     RATIO = _FP4_RATIO
@@ -2265,7 +2267,8 @@ def _build_kernel_fp4(
     KPB = _FP4_K_PER_BLOCK
     name = (
         f"fused_compress_attn_w32_D128_RD64_R4_OVL_SS{state_size}_KB64_Q_fp4nat_1w"
-        f"{'_rmsbf16' if rms_weight_is_bf16 else ''}_flydsl"
+        f"{'_rmsbf16' if rms_weight_is_bf16 else ''}{'_rebase' if rebase_input else ''}"
+        "_flydsl"
     )
 
     @flyc.kernel(name=name, known_block_size=[32, 1, 1])
@@ -2326,13 +2329,19 @@ def _build_kernel_fp4(
             slot = fx.Int64(state_slot)
             kv_ring = _fp4_buffer(kv_state + slot * kv_state_slot_stride, 4)
             score_ring = _fp4_buffer(score_state + slot * score_state_slot_stride, 4)
-            # Input rows past 2 GiB: the input buffers start at the window's first
-            # row (64-bit), so the in-window offsets stay small.
-            first_row = fx.Int64(last_token_row - (WINDOW - 1))
-            kv_rows = _fp4_buffer(kv_in + first_row * fx.Int64(stride_kv_in), 8)
-            score_rows = _fp4_buffer(
-                score_in + first_row * fx.Int64(stride_score_in), 8
-            )
+            if const_expr(rebase_input):
+                # The input buffers start at the window's first row (64-bit), so
+                # the in-window offsets stay below the buffer bound.
+                first_row = fx.Int64(last_token_row - (WINDOW - 1))
+                kv_rows = _fp4_buffer(kv_in + first_row * fx.Int64(stride_kv_in), 8)
+                score_rows = _fp4_buffer(
+                    score_in + first_row * fx.Int64(stride_score_in), 8
+                )
+                window_row = 0
+            else:
+                kv_rows = _fp4_buffer(kv_in, 8)
+                score_rows = _fp4_buffer(score_in, 8)
+                window_row = last_token_row - (WINDOW - 1)
             ape_rows = _fp4_buffer(ape, 4)
             neg_inf = fx.Float32(float("-inf"))
             values, scores = [], []
@@ -2345,8 +2354,11 @@ def _build_kernel_fp4(
                 ring_start = _fp4_masked(
                     from_state, (token_pos % state_size) * ROW + half, 4
                 )
-                kv_start = _fp4_masked(from_input, token * stride_kv_in + half, 2)
-                score_start = _fp4_masked(from_input, token * stride_score_in + half, 2)
+                in_row = window_row + token
+                kv_start = _fp4_masked(from_input, in_row * stride_kv_in + half, 2)
+                score_start = _fp4_masked(
+                    from_input, in_row * stride_score_in + half, 2
+                )
                 state_v = _fp4_load_f32(kv_ring, ring_start) + _fp4_load_f32(
                     kv_ring, ring_start + 4
                 )
@@ -2637,6 +2649,7 @@ def compile_flydsl_fused_compress_attn_fp4_gfx1250(
     score_state_slot_stride: int,
     rms_weight_is_bf16: bool,
     rms_eps: float,
+    rebase_input: bool,
 ):
     return _build_kernel_fp4(
         state_size=state_size,
@@ -2644,6 +2657,7 @@ def compile_flydsl_fused_compress_attn_fp4_gfx1250(
         score_state_slot_stride=score_state_slot_stride,
         rms_weight_is_bf16=rms_weight_is_bf16,
         rms_eps=rms_eps,
+        rebase_input=rebase_input,
     )
 
 
@@ -2721,12 +2735,17 @@ def _launch_fp4(
             (1,), -1, dtype=torch.int32, device=state_slot_mapping.device
         )
     rms_weight_is_bf16 = rms_weight.dtype == torch.bfloat16
+    # Rebase the input buffers per window only when an input row ends past the bound.
+    input_bytes = [
+        ((t.shape[0] - 1) * t.stride(0) + t.shape[1]) * 2 for t in (kv_in, score_in)
+    ]
     launcher = compile_flydsl_fused_compress_attn_fp4_gfx1250(
         state_size=kv_state.shape[1],
         kv_state_slot_stride=kv_state.stride(0),
         score_state_slot_stride=score_state.stride(0),
         rms_weight_is_bf16=rms_weight_is_bf16,
         rms_eps=float(rms_eps),
+        rebase_input=max(input_bytes) > _FP4_NUM_RECORDS,
     )
     if stream is None:
         stream = torch.cuda.current_stream()
