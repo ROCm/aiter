@@ -89,61 +89,8 @@ _SCHEDULE = {
 }
 _TRAVERSAL = "traversal_group_m"
 _MAX_TRAVERSAL = 8
-_WAVE_PAIRS = {(1, 1), (1, 2), (1, 4), (2, 1), (2, 2), (4, 1)}
 _LEFT_CACHE = "left_cache_modifier"
 _RIGHT_CACHE = "right_cache_modifier"
-_GATE_UP_NK = (34816, 5120)
-_GATE_UP_PROFILES = {
-    16: {
-        "group_tile_n": (64, 128, 256),
-        "stage_k": (16, 32),
-        "split_k": (1, 2),
-    },
-    32: {
-        "group_tile_n": (64, 128, 256),
-        "stage_k": (16, 32),
-        "split_k": (1,),
-        "left_in_registers": (True,),
-        "waves_per_group_m": (1,),
-    },
-    64: {
-        "group_tile_n": (64, 128, 256),
-        "split_k": (1, 2),
-        "waves_per_group_m": (1, 2),
-        "k_unroll": (1, 2, 4),
-    },
-    128: {
-        "group_tile_n": (64, 128),
-        "split_k": (1,),
-        "waves_per_group_m": (1, 2),
-        "wave_groups_n": (1,),
-    },
-    256: {
-        "group_tile_n": (64, 128, 256),
-        "split_k": (1, 2),
-        "k_unroll": (1, 2, 4),
-        "left_in_registers": (False,),
-        "wave_groups_m": (1,),
-        "wave_groups_n": (1,),
-    },
-}
-_MLP_DOWN_NK = (5120, 17408)
-_MLP_DOWN_SMALL_M = (1, 2, 4, 8, 16)
-_MLP_DOWN_COMMON = {
-    "group_tile_n": (32, 64, 128),
-    "waves_per_group_m": (1,),
-    "k_unroll": (1, 2, 4),
-}
-_MLP_DOWN_PROFILES = {
-    16: _MLP_DOWN_COMMON | {"stage_k": (32, 64), "split_k": (2, 4)},
-    32: _MLP_DOWN_COMMON | {"split_k": (2, 4)},
-    64: _MLP_DOWN_COMMON,
-    # Focus N widths and schedules for the default MLP-down pass.
-    128: {
-        "group_tile_n": (32, 64, 128),
-        "k_unroll": (1, 2, 4),
-    },
-}
 _CONFIG_TYPES = {f.name: f.type for f in fields(MXFP4W4A16Config)}
 _CONFIG_FIELDS = list(_CONFIG_TYPES)
 _RESULT_FIELDS = ["status", "median_us", "detail"]
@@ -236,111 +183,6 @@ def _ceildiv(value, divisor):
     return (value + divisor - 1) // divisor
 
 
-def _pruned_strategies(shape, axes):
-    m, n, k = shape
-    gate_up = (n, k) == _GATE_UP_NK
-    small_gate_up = gate_up and m <= 8
-    mlp_down = (n, k) == _MLP_DOWN_NK
-    small_mlp_down = mlp_down and m in _MLP_DOWN_SMALL_M
-    profile = _GATE_UP_PROFILES.get(min(m, 256), {}) if gate_up else {}
-    if mlp_down and (m != 128 or not axes):
-        profile = _MLP_DOWN_PROFILES.get(16 if small_mlp_down else m, {})
-        if m == 8:
-            profile = profile | {"group_tile_n": (32, 64, 128, 256)}
-    waves = {(1, 4), (2, 2)} if gate_up and m >= 256 else _WAVE_PAIRS
-    geometry = _GEOMETRY | {
-        "group_tile_n": (32, 64, 128, 256) if small_gate_up else (16, 32, 64, 128, 256),
-        "stage_k": (16, 32, 64),
-        "waves_per_group_m": (1, 2, 4),
-        "waves_per_group_n": (1, 2, 4),
-        "wave_groups_m": axes.get("wave_groups_m", (1,)),
-        "right_in_registers": axes.get("right_in_registers", (False,)),
-        "b_lds_mode": axes.get("b_lds_mode", ("padding",))[:1],
-    }
-    geometry.update(
-        {name: values for name, values in profile.items() if name in geometry}
-    )
-    if "waves_per_group_m" not in axes:
-        geometry["waves_per_group_m"] = (1,)
-    for field, extent in zip(("group_tile_m", "group_tile_n", "stage_k"), shape):
-        cap = max(16, 1 << (extent - 1).bit_length())
-        geometry[field] = tuple(tile for tile in geometry[field] if tile <= cap)
-    if "group_tile_m" not in axes:
-        tile_m = geometry["group_tile_m"][-1]
-        geometry["group_tile_m"] = (
-            (tile_m, tile_m // 2) if m == 128 and not gate_up else (tile_m,)
-        )
-    for field, values in geometry.items():
-        if field in axes:
-            geometry[field] = tuple(value for value in values if value in axes[field])
-
-    left = axes.get(_LEFT_CACHE, (0, 2))
-    right = axes.get(_RIGHT_CACHE, (0, 2, 4))
-    baseline_a = 0 if 0 in left else left[0]
-    baseline_b = tuple(
-        v for v in ((0,) if small_gate_up or small_mlp_down else (0, 2)) if v in right
-    )
-    default_unroll = profile.get("k_unroll", (1, 2, 4, 8))
-    unroll = [v for v in default_unroll if v in axes.get("k_unroll", default_unroll)]
-    deep_stage_unroll = unroll if "k_unroll" in axes else [v for v in unroll if v <= 2]
-    default_splits = profile.get("split_k", _SCHEDULE["split_k"])
-    splits = [v for v in axes.get("split_k", default_splits) if v in default_splits]
-    widths = axes.get(_TRAVERSAL, (1,))
-    for config, _ in _legal_geometries(shape, geometry, None):
-        # Keep probes at alternate widths to catch ranking changes as M grows.
-        width_probe = gate_up and m >= 1024 and config.group_tile_n != 128
-        large_core = gate_up and m >= 2048 and config.group_tile_n == 128
-        # Only this width-256 layout came within 5% of a completed MLP-down winner.
-        wide_mlp_probe = small_mlp_down and config.group_tile_n == 256
-        if wide_mlp_probe and (
-            config.waves_per_group_n != 4
-            or config.wave_groups_n != 1
-            or config.stage_k != 32
-            or not config.left_in_registers
-        ):
-            continue
-        if width_probe and config.stage_k == 16:
-            continue
-        if (
-            (config.waves_per_group_m, config.waves_per_group_n) not in waves
-            or (config.wave_groups_m, config.wave_groups_n) not in _WAVE_PAIRS
-            or config.wave_groups_m > _ceildiv(m, config.group_tile_m)
-            or config.wave_groups_n > _ceildiv(n, config.group_tile_n)
-        ):
-            continue
-        stages = _ceildiv(k, config.stage_k)
-        stage_unroll = deep_stage_unroll if config.stage_k == 64 else unroll
-        for split in splits:
-            if (width_probe and split != 1) or (wide_mlp_probe and split != 4):
-                continue
-            if large_core and split != 1 and config.stage_k != 64:
-                continue
-            slots = _ceildiv(stages, split)
-            if (split - 1) * slots >= stages or (
-                small_gate_up and config.group_tile_n == 32 and split == 4
-            ):
-                continue
-            # Any unroll beyond these steps leaves only the unrolled tail.
-            unrolls = [value for value in stage_unroll if value < slots]
-            unrolls.extend([value for value in stage_unroll if value >= slots][:1])
-            for width, unroll_k, cache_b in product(
-                widths, unrolls, baseline_b or right[:1]
-            ):
-                schedule_probe = large_core and (split != 1 or config.stage_k == 16)
-                if (width_probe or schedule_probe) and unroll_k != 1:
-                    continue
-                if wide_mlp_probe and unroll_k != 2:
-                    continue
-                yield replace(
-                    config,
-                    traversal_group_m=width,
-                    split_k=split,
-                    k_unroll=unroll_k,
-                    left_cache_modifier=baseline_a,
-                    right_cache_modifier=cache_b,
-                )
-
-
 def _cache_candidates(strategies, history, args):
     ranked = sorted(
         (config for config in strategies if history.get(config) is not None),
@@ -381,64 +223,6 @@ def _cache_candidates(strategies, history, args):
 
 
 def _pruned_phases(shape, history, args, identity):
-    # Previous broad pruned grid, retained for comparison.
-    # strategies = list(_pruned_strategies(shape, args.axes))
-    # if not {"group_tile_n", "wave_groups_n"} & args.axes.keys():
-    #     # Preserve the base grid if the shape admits no layout in the N band.
-    #     strategies = [
-    #         config
-    #         for config in strategies
-    #         if config.group_tile_n >= 32
-    #         and 64 <= config.group_tile_n * config.wave_groups_n <= 256
-    #     ] or strategies
-    # if "left_in_registers" not in args.axes:
-    #     strategies = [
-    #         config
-    #         for config in strategies
-    #         if not (
-    #             (config.left_in_registers and config.group_tile_m >= 128)
-    #             or (
-    #                 not config.left_in_registers
-    #                 and config.group_tile_m <= 32
-    #                 and config.stage_k > 32
-    #             )
-    #         )
-    #     ] or strategies
-    # incumbent = gemm.select_mxfp4_w4a16_config(
-    #     identity["gfx"], *shape, int(identity["cu_count"])
-    # )
-    # if not args.axes and incumbent not in strategies:
-    #     strategies.insert(0, incumbent)
-    # if shape[0] >= 256 and shape[1:] == _GATE_UP_NK:
-    #     # Get a measured baseline and try the wider layouts early at larger M.
-    #     strategies.sort(
-    #         key=lambda config: (
-    #             config != incumbent,
-    #             -config.group_tile_m,
-    #             abs(config.group_tile_n - incumbent.group_tile_n),
-    #         )
-    #     )
-    # elif shape == (128, *_MLP_DOWN_NK) and not args.axes:
-    #     measured = (
-    #         config for config, latency in history.items() if latency is not None
-    #     )
-    #     leader = min(measured, key=history.__getitem__, default=incumbent)
-    #     strategies = list(dict.fromkeys((incumbent, leader, *strategies)))
-    # deferred = []
-    # if not args.axes:
-    #     # Preserve incumbents outside the default M wave and traversal grid.
-    #     deferred = [
-    #         config
-    #         for config in strategies
-    #         if (
-    #             config.traversal_group_m != 1
-    #             or config.waves_per_group_m != 1
-    #             or config.wave_groups_m != 1
-    #         )
-    #     ]
-    # if deferred:
-    #     strategies = [config for config in strategies if config not in deferred]
-
     m, n, k = shape
     arch = identity["gfx"]
     incumbent = gemm.select_mxfp4_w4a16_config(arch, *shape, int(identity["cu_count"]))
@@ -1128,7 +912,7 @@ def _sweep(args, device, identity, writer, handle, history, worker, builders):
             failed = True
             continue
         latency, config = best
-        winners[f"M_EQ_{m}"] = asdict(config)
+        winners[f"M_EQ_{m}"] = config_module._tuned_fields(config)
         if args.output is not None:
             _write_winners(args.output, {f"M_EQ_{m}": winners[f"M_EQ_{m}"]})
         print(f"{shape} best {latency:.3f} us {json.dumps(asdict(config))}", flush=True)

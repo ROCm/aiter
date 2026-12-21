@@ -23,14 +23,13 @@ from aiter.ops.flydsl.gemm_mxfp4_w4a16_config import (
     _read_transfer_ranges,
     _read_tuned_configs,
     _transfer_config,
+    _tuned_fields,
+    _valid_tuned_fields,
     select_mxfp4_w4a16_config,
     validate_config,
 )
 from aiter.ops.flydsl.gemm_mxfp4_w4a16_policy import (
     general_mxfp4_w4a16_candidates,
-    refine_ranked_schedule,
-    relative_schedule_features,
-    schedule_rank_features,
 )
 
 _GFX1151 = pytest.mark.skipif(
@@ -91,27 +90,30 @@ def test_select_qwen_config(n, k):
             assert select_mxfp4_w4a16_config("gfx1151", *shape, 32) == _heuristic_config(*shape, 32)
 
 
+def test_tuned_rows_round_trip_without_unused_options():
+    for n, k in _QWEN_PROJECTIONS:
+        for config in _read_tuned_configs("gfx1151", n, k).values():
+            values = _tuned_fields(config)
+            assert _valid_tuned_fields(values)
+            assert MXFP4W4A16Config(**values) == config
+            assert not _valid_tuned_fields({**values, "obsolete_option": True})
+            assert not _valid_tuned_fields({**values, "stage_k": False})
+            assert not _valid_tuned_fields({k: v for k, v in values.items() if k != "stage_k"})
+
+
+def test_exact_decoders_do_not_leak_to_transferred_rows():
+    for n, k in _QWEN_PROJECTIONS:
+        for m, config in _read_tuned_configs("gfx1151", n, k).items():
+            if config.b_decode_interleave or config.b_decode_scale_reuse:
+                transferred = _transfer_config(config, (m + 1, n, k))
+                if transferred is not None:
+                    assert not transferred.b_decode_interleave
+                    assert not transferred.b_decode_scale_reuse
+
+
 def test_unknown_projection_uses_heuristic():
     shape = (83, 3072, 2048)
     assert select_mxfp4_w4a16_config("gfx1151", *shape, 40) == _heuristic_config(*shape, 40)
-
-
-def test_schedule_refinement_applies_layout_change_margin():
-    shape = (83, 3072, 2048)
-    reference = MXFP4W4A16Config()
-    same_layout = replace(reference, k_unroll=2)
-    other_layout = replace(reference, group_tile_n=32)
-    features = schedule_rank_features(shape, reference, 40)
-    layout_feature = len(relative_schedule_features(features, features, True)) - 1
-    model = {
-        "trees": [[layout_feature, 0.5, -0.10, -0.03]],
-        "same_layout_margin": 0.04,
-        "changed_layout_margin": 0.15,
-    }
-    candidates = (same_layout, other_layout)
-    assert refine_ranked_schedule(shape, 40, reference, candidates, model) == reference
-    model["same_layout_margin"] = 0.02
-    assert refine_ranked_schedule(shape, 40, reference, candidates, model) == same_layout
 
 
 @pytest.mark.parametrize(

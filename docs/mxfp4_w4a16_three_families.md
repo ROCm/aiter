@@ -10,7 +10,8 @@ exact rows, transfer ranges and device heuristic. The experimental
 
 `MXFP4W4A16Config.family` derives one of three packed WMMA implementations
 from the schedule fields. No second family identifier needs to be synchronized
-with the tuning JSON. The public operation and offline prebuilder both use
+with the tuning JSON. Each stored row specifies its M, N and K tile sizes plus overrides of the config defaults.
+The public operation and offline prebuilder both use
 `_select_launch` to pass the same compile-time options.
 
 | Family | Source under `rdna3/` | Specializations |
@@ -66,7 +67,7 @@ GPU_ENABLE_WGP_MODE=1 FLYDSL_GPU_ARCH=gfx1151 AITER_TRITON_ONLY=1 \
   python -m pytest -q op_tests/flydsl_tests/test_flydsl_gemm_mxfp4_w4a16.py
 ```
 
-The default pruned tuner in `op_tests/tuners/tune_mxfp4_w4a16.py` adds
+The pruned search in the tuner in `op_tests/tuners/tune_mxfp4_w4a16.py` adds
 cache-phase fractions and paired traversal/cache candidates when the axes
 are unconstrained. Benchmark both weight reuse regimes before updating a row,
 including every off-grid size that inherits the new row.

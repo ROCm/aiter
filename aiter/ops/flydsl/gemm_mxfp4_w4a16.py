@@ -15,6 +15,8 @@ from aiter.jit.utils.chip_info import get_cu_num_device, get_gfx_runtime_for_dev
 from .gemm_mxfp4_w4a16_config import (
     SUPPORTED_ARCHS,
     MXFP4W4A16Config,
+    _can_share_b_scale_table,
+    _read_tuned_configs,
     _smaller_m_tail,
     select_mxfp4_w4a16_config,
     validate_config,
@@ -28,133 +30,12 @@ from .kernels.gemm.mxfp4_w4a16.rdna3.mxfp4_w4a16 import (
 from .kernels.gemm.mxfp4_w4a16.rdna3.common import RUNTIME_M
 from .kernels.tensor_shim import _run_compiled, current_stream_arg
 
-# Opt-in for the isolated M4096 partial-tail schedule experiment.
-EXPERIMENTAL_M4096_TAIL_SPLIT = False
-
 __all__ = [
     "MXFP4W4A16Config",
     "PreparedMXFP4Weight",
     "flydsl_gemm_mxfp4_w4a16",
     "prepare_gemm_mxfp4_w4a16_weight",
 ]
-
-
-_GATE_UP_CHANNEL_OWNER_CONFIG = MXFP4W4A16Config(
-    group_tile_m=256,
-    group_tile_n=128,
-    stage_k=32,
-    waves_per_group_m=2,
-    waves_per_group_n=4,
-    traversal_group_m=1,
-    split_k=1,
-    wave_groups_m=1,
-    wave_groups_n=1,
-    k_unroll=2,
-    right_cache_modifier=2,
-    left_cache_modifier=0,
-    left_in_registers=False,
-    right_in_registers=False,
-    b_lds_mode='padding_swizzle',
-    lds_buffers=1,
-    serpentine_traversal=False,
-    two_accumulator_reduction=False,
-    b_decode_prefetch=True,
-    b_scale_reuse4=False,
-    b_decode_scale_reuse=True,
-)
-
-
-_GDN_BA_SMALL_PARTIAL_CONFIG = MXFP4W4A16Config(
-    b_decode_interleave=False,
-    b_decode_prefetch=False,
-    b_decode_scale_reuse=False,
-    b_lds_mode='padding',
-    b_scale_reuse4=False,
-    column_shift_per_row=0,
-    group_tile_m=16,
-    group_tile_n=16,
-    k_unroll=2,
-    last_split_partial_bypass=False,
-    lds_buffers=1,
-    left_cache_modifier=0,
-    left_in_registers=False,
-    right_cache_modifier=2,
-    right_in_registers=True,
-    serpentine_traversal=False,
-    split_k=20,
-    stage_k=128,
-    traversal_group_m=1,
-    two_accumulator_reduction=True,
-    wave_groups_m=1,
-    wave_groups_n=1,
-    waves_per_group_m=1,
-    waves_per_group_n=1,
-)
-
-
-_ATTQKV_CHANNEL_OWNER_CONFIG = replace(_GATE_UP_CHANNEL_OWNER_CONFIG, right_cache_modifier=0)
-
-
-_ATT_OUT_M64_COOPERATIVE_B_CONFIG = MXFP4W4A16Config(
-    group_tile_m=64,
-    group_tile_n=32,
-    stage_k=32,
-    waves_per_group_m=1,
-    waves_per_group_n=1,
-    traversal_group_m=1,
-    split_k=2,
-    wave_groups_m=1,
-    wave_groups_n=2,
-    k_unroll=4,
-    right_cache_modifier=6,
-    left_cache_modifier=0,
-    left_in_registers=False,
-    right_in_registers=True,
-    b_lds_mode='padding_swizzle',
-    lds_buffers=1,
-    serpentine_traversal=False,
-    two_accumulator_reduction=False,
-    b_decode_prefetch=False,
-    b_scale_reuse4=False,
-    b_decode_scale_reuse=False,
-    b_decode_interleave=True,
-    column_shift_per_row=0,
-    last_split_partial_bypass=False,
-)
-
-_ATT_OUT_M32_COOPERATIVE_B_CONFIG = replace(_ATT_OUT_M64_COOPERATIVE_B_CONFIG, group_tile_m=32, right_cache_modifier=4)
-
-_ATT_OUT_M16_SHARED_TABLE_CONFIG = replace(_ATT_OUT_M32_COOPERATIVE_B_CONFIG, group_tile_m=16, split_k=4, wave_groups_n=4, k_unroll=2, left_in_registers=True, right_in_registers=False, b_decode_interleave=False)
-_ATT_OUT_SMALL_SHARED_TABLE_CONFIG = replace(
-    _ATT_OUT_M16_SHARED_TABLE_CONFIG, left_cache_modifier=2, right_cache_modifier=2, b_lds_mode="padding"
-)
-
-_MLP_DOWN_SHARED_TABLE_CONFIGS = {
-    (16, 5120, 17408): replace(_ATT_OUT_SMALL_SHARED_TABLE_CONFIG, wave_groups_n=1, right_cache_modifier=4),
-    (32, 5120, 17408): replace(_ATT_OUT_SMALL_SHARED_TABLE_CONFIG, group_tile_m=32, wave_groups_n=2, right_cache_modifier=4, left_cache_modifier=0),
-}
-
-_ATT_QKV_M64_SHARED_TABLE_CONFIG = MXFP4W4A16Config(
-    group_tile_m=64, group_tile_n=128, stage_k=32, waves_per_group_n=4,
-    split_k=1, k_unroll=2, right_cache_modifier=0,
-)
-_GATE_UP_M64_SHARED_TABLE_CONFIG = replace(
-    _ATT_QKV_M64_SHARED_TABLE_CONFIG, group_tile_n=64, stage_k=16, waves_per_group_n=1,
-)
-_GDN_QKVZ_M64_SHARED_TABLE_CONFIG = replace(
-    _ATT_QKV_M64_SHARED_TABLE_CONFIG, waves_per_group_m=2,
-    waves_per_group_n=2, traversal_group_m=2,
-)
-
-_ATT_QKV_M32_SHARED_TABLE_CONFIG = replace(
-    _ATT_QKV_M64_SHARED_TABLE_CONFIG, group_tile_m=32, group_tile_n=32,
-    waves_per_group_n=1, wave_groups_n=4, right_cache_modifier=4,
-    b_lds_mode="padding_swizzle",
-)
-_GDN_QKVZ_M32_SHARED_TABLE_CONFIG = replace(
-    _GDN_QKVZ_M64_SHARED_TABLE_CONFIG, group_tile_m=32, group_tile_n=64,
-    waves_per_group_m=1, traversal_group_m=1, k_unroll=4, right_cache_modifier=4,
-)
 
 
 @dataclass(frozen=True)
@@ -285,37 +166,19 @@ def _select_launch(shape, config, legacy_packed, split_nibbles, grouped_words, s
     if not split_nibbles and config.family != "general":
         # The compatibility kernel consumes the original checkpoint order.
         return launch, launch_tail
-    shared_table = config.shared_b_scale_table
-    if use_projection_specializations and (
-        (shape == (32, 14336, 5120) and config == _ATT_QKV_M32_SHARED_TABLE_CONFIG)
-        or (shape == (32, 16384, 5120) and config == _GDN_QKVZ_M32_SHARED_TABLE_CONFIG)
-        or (shape == (64, 14336, 5120) and config in (
-            _ATT_QKV_M64_SHARED_TABLE_CONFIG,
-            replace(_ATT_QKV_M64_SHARED_TABLE_CONFIG, right_cache_modifier=4),
-        ))
-        or (shape == (64, 16384, 5120) and config in (
-            _GDN_QKVZ_M64_SHARED_TABLE_CONFIG,
-            replace(_GDN_QKVZ_M64_SHARED_TABLE_CONFIG, k_unroll=4),
-        ))
-        or (shape == (64, 34816, 5120) and config == _GATE_UP_M64_SHARED_TABLE_CONFIG)
-    ):
-        shared_table = True
-    if use_projection_specializations and config == _MLP_DOWN_SHARED_TABLE_CONFIGS.get(shape):
-        shared_table = True
-    if use_projection_specializations and shape in ((2, 5120, 6144), (4, 5120, 6144), (8, 5120, 6144)) and config == _ATT_OUT_SMALL_SHARED_TABLE_CONFIG:
-        shared_table = True
-    if use_projection_specializations and shape == (16, 5120, 6144) and config == _ATT_OUT_M16_SHARED_TABLE_CONFIG:
-        shared_table = True
+    # Extra launch options belong to exact winners only. A transferred row
+    # may use the same tile geometry but require a different reduction.
+    measured = use_projection_specializations and config == _read_tuned_configs("gfx1151", n, k).get(m)
     if config.family == "pipeline":
         launch = launch_pipeline
         owner = config.b_channel_owner
-        if use_projection_specializations and config.b_decode_scale_reuse:
-            if shape in ((2048, 14336, 5120), (4096, 14336, 5120)) and config == _ATTQKV_CHANNEL_OWNER_CONFIG:
+        if (
+            measured and config.b_decode_scale_reuse and config.stage_k == 32
+            and config.compute_threads == 2 * config.group_tile_n
+        ):
+            if (n, k) == (14336, 5120) and m in (2048, 4096):
                 owner = "upper" if m == 4096 else "lower"
-            elif shape in ((1024, 34816, 5120), (2048, 34816, 5120), (4096, 34816, 5120)) and (
-                config == _GATE_UP_CHANNEL_OWNER_CONFIG
-                or (m == 4096 and config == replace(_GATE_UP_CHANNEL_OWNER_CONFIG, serpentine_traversal=True))
-            ):
+            elif (n, k) == (34816, 5120) and m in (1024, 2048, 4096):
                 owner = "lower" if m == 4096 else "upper"
         launch_tail += (
             config.b_decode_prefetch, config.b_decode_scale_reuse or bool(owner),
@@ -330,14 +193,23 @@ def _select_launch(shape, config, legacy_packed, split_nibbles, grouped_words, s
         )
     else:
         compact_mode = 2 if config.vector_m_partials else (3 if config.compact_m_partials else 0)
-        if use_projection_specializations and m in (1, 2, 4, 8) and (n, k) == (96, 5120) and config == _GDN_BA_SMALL_PARTIAL_CONFIG:
+        if (
+            measured and m in (1, 2, 4, 8) and (n, k) == (96, 5120)
+            and config.group_tile_m == config.group_tile_n == 16
+            and config.threads == 32 and config.split_k == 20
+            and config.right_in_registers and config.two_accumulator_reduction
+        ):
             compact_mode = 1 if m <= 2 else 2
+        shared_table = config.shared_b_scale_table or (measured and _can_share_b_scale_table(config, k) and (
+            (n == 5120 and k == 17408 and m in (16, 32))
+            or (n == 5120 and k == 6144 and m in (2, 4, 8))
+            or (n == 14336 and k == 5120 and m in (32, 64))
+            or (n in (16384, 34816) and k == 5120 and m == 64)
+        ))
         cooperative = config.cooperative_direct_b or (
-            use_projection_specializations and config.b_decode_interleave and (
-                shape == (32, 16384, 5120)
-                or (shape == (32, 5120, 6144) and config == _ATT_OUT_M32_COOPERATIVE_B_CONFIG)
-                or (shape == (64, 5120, 6144) and config == _ATT_OUT_M64_COOPERATIVE_B_CONFIG)
-            )
+            measured and config.b_decode_interleave and config.stage_k == 32
+            and config.waves_per_group_m == 1 and config.group_tile_n == 32 * config.waves_per_group_n
+            and shape in ((32, 16384, 5120), (64, 5120, 6144))
         )
         launch_tail += (
             config.column_shift_per_row, shared_table, compact_mode,
@@ -444,7 +316,9 @@ def flydsl_gemm_mxfp4_w4a16(
                 config = replace(config, shared_b_scale_table=False, right_cache_hot_stages=0)
             use_qkv_mixed_height = (
                 shape == (4096, 14336, 5120) and cu_count == 40 and split_nibbles
-                and config == _ATTQKV_CHANNEL_OWNER_CONFIG
+                and config.b_decode_scale_reuse and config.group_tile_m == 256
+                and config.group_tile_n == 128 and config.stage_k == 32 and config.split_k == 1
+                and (config.waves_per_group_m, config.waves_per_group_n) == (2, 4)
             )
             use_tuned_tail = (
                 shape == (4096, 5120, 17408) and cu_count == 40 and split_nibbles
@@ -489,7 +363,7 @@ def flydsl_gemm_mxfp4_w4a16(
             current_stream_arg(a.device), use_projection_specializations,
         )
         tail_split = (
-            (use_tuned_tail or (not general_schedules and EXPERIMENTAL_M4096_TAIL_SPLIT))
+            use_tuned_tail
             and shape == (4096, 5120, 17408)
             and config.group_tile_m == 320
             and config.split_k == 1

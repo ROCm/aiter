@@ -325,182 +325,19 @@ def validate_config(
         or bk != 32 or config.k_unroll % phase_length or config.last_split_partial_bypass
     ):
         raise ValueError("Cache phase selection requires shared B scales and a complete phase per unroll")
-    if config.b_decode_interleave and general_schedules:
-        if (
-            k % 32
-            or not config.right_in_registers
-            or config.b_decode_prefetch
-            or config.b_decode_scale_reuse
-            or config.b_scale_reuse4
-            or config.column_shift_per_row
-            or config.last_split_partial_bypass
-        ):
-            raise ValueError("Interleaved decode needs word-major, register-resident B")
-    if config.b_decode_interleave and not general_schedules:
-        selected_m64 = MXFP4W4A16Config(
-            group_tile_m=64, group_tile_n=32, stage_k=32,
-            waves_per_group_m=1, waves_per_group_n=1, traversal_group_m=1,
-            split_k=2, wave_groups_m=1, wave_groups_n=4, k_unroll=4,
-            right_cache_modifier=4, left_cache_modifier=0,
-            left_in_registers=False, right_in_registers=True,
-            b_lds_mode="padding_swizzle", lds_buffers=1,
-            b_decode_interleave=True,
-        )
-        allowed = {(64, 5120, 17408): selected_m64, (64, 5120, 6144): replace(selected_m64, wave_groups_n=2, right_cache_modifier=0)}
-        allowed[(1024, 96, 5120)] = replace(selected_m64, stage_k=64, waves_per_group_n=2, wave_groups_n=1, split_k=4, k_unroll=2, right_cache_modifier=0)
-        if shape == (64, 5120, 6144) and config.right_cache_modifier == 6:
-            allowed[shape] = replace(allowed[shape], right_cache_modifier=6)
-        allowed[(32, 5120, 6144)] = replace(selected_m64, group_tile_m=32, wave_groups_n=2, right_cache_modifier=4)
-        allowed[(32, 16384, 5120)] = replace(selected_m64, group_tile_m=32, group_tile_n=64, waves_per_group_n=2, wave_groups_n=1, split_k=1, k_unroll=8, b_lds_mode="padding")
-        allowed[(32, 96, 5120)] = MXFP4W4A16Config(
-            group_tile_m=16, group_tile_n=16, stage_k=128,
-            waves_per_group_m=1, waves_per_group_n=1, traversal_group_m=1,
-            split_k=20, wave_groups_m=1, wave_groups_n=1, k_unroll=2,
-            right_cache_modifier=0, left_cache_modifier=0,
-            left_in_registers=True, right_in_registers=True,
-            b_lds_mode="padding_swizzle", lds_buffers=1, b_decode_interleave=True,
-        )
-        allowed[(64, 96, 5120)] = replace(allowed[(32, 96, 5120)], split_k=8, traversal_group_m=2)
-        if config != allowed.get(shape):
-            raise ValueError("B decode interleave is restricted to exact validated configurations")
-    if config.b_decode_scale_reuse and general_schedules:
-        if not _can_reuse_two_scale_words(config, k):
-            raise ValueError("B scale reuse requires two words from the same channel and scale")
-    if config.b_decode_scale_reuse and not general_schedules:
-        common_scale_reuse = (
-            config.group_tile_n == 128 and config.stage_k == 32
-            and config.waves_per_group_m == 2 and config.waves_per_group_n == 4
-            and config.wave_groups_m == 1 and config.wave_groups_n == 1
-            and config.split_k == 1
-            and (config.k_unroll == 1 or (shape in ((4096, 5120, 17408), (2048, 34816, 5120), (1024, 34816, 5120), (4096, 34816, 5120)) and config.k_unroll == 2))
-            and config.right_cache_modifier == 2 and config.left_cache_modifier == 0
-            and not config.left_in_registers and not config.right_in_registers
-            and config.b_lds_mode == "padding_swizzle" and config.lds_buffers == 1
-            and config.b_decode_prefetch and not config.b_scale_reuse4
-        )
-        gate_scale_reuse = (
-            shape in ((512, 34816, 5120), (1024, 34816, 5120), (2048, 34816, 5120), (4096, 34816, 5120))
-            and config.group_tile_m == 256
-        )
-        down_scale_reuse = (shape == (4096, 5120, 17408) and config.group_tile_m == 320)
-        qkvz_reuse = shape in ((512, 16384, 5120), (1024, 16384, 5120), (2048, 16384, 5120), (4096, 16384, 5120)) and config == MXFP4W4A16Config(
-            serpentine_traversal=(shape == (4096, 16384, 5120) and config.k_unroll == 8 and config.serpentine_traversal),
-            two_accumulator_reduction=False,
-            b_decode_prefetch=True,
-            group_tile_m=256,
-            group_tile_n=128,
-            stage_k=32,
-            waves_per_group_m=4,
-            waves_per_group_n=2,
-            traversal_group_m=2 if shape == (512, 16384, 5120) and config.k_unroll == 8 and config.traversal_group_m == 2 else 1,
-            split_k=1,
-            wave_groups_m=1,
-            wave_groups_n=1,
-            k_unroll=8 if shape in ((512, 16384, 5120), (4096, 16384, 5120)) and config.k_unroll == 8 else 1,
-            right_cache_modifier=2,
-            left_cache_modifier=0,
-            left_in_registers=False,
-            right_in_registers=False,
-            b_lds_mode='padding_swizzle',
-            lds_buffers=1,
-            b_decode_scale_reuse=True
-        )
-        attqkv_reuse = (
-            shape in ((512, 14336, 5120), (1024, 14336, 5120), (2048, 14336, 5120), (4096, 14336, 5120))
-            and config.group_tile_m == 256 and config.group_tile_n == 128
-            and config.stage_k == 32 and config.waves_per_group_m == 2
-            and config.waves_per_group_n == 4 and config.wave_groups_m == 1
-            and config.wave_groups_n == 1 and config.split_k == 1
-            and (config.k_unroll == 1 or (shape in ((512, 14336, 5120), (1024, 14336, 5120), (2048, 14336, 5120), (4096, 14336, 5120)) and config.k_unroll == 2)) and config.right_cache_modifier == 0
-            and config.left_cache_modifier == 0 and not config.left_in_registers
-            and not config.right_in_registers and config.b_lds_mode == "padding_swizzle"
-            and config.lds_buffers == 1 and config.b_decode_prefetch
-            and not config.b_scale_reuse4
-        )
-        down_small_reuse = False
-        if shape in ((256, 5120, 17408), (512, 5120, 17408), (1024, 5120, 17408)):
-            expected_down = {
-                (256, 5120, 17408): MXFP4W4A16Config(b_decode_prefetch=True, b_decode_scale_reuse=True, b_lds_mode="padding", group_tile_m=256, group_tile_n=128, stage_k=64, waves_per_group_m=2, waves_per_group_n=4, k_unroll=2, right_cache_modifier=4),
-                (512, 5120, 17408): MXFP4W4A16Config(b_decode_prefetch=True, b_decode_scale_reuse=True, b_lds_mode="padding", group_tile_m=256, group_tile_n=128, stage_k=64, waves_per_group_m=2, waves_per_group_n=4, k_unroll=2, right_cache_modifier=2),
-                (1024, 5120, 17408): MXFP4W4A16Config(b_decode_prefetch=True, b_decode_scale_reuse=True, b_lds_mode="padding_swizzle", group_tile_m=256, group_tile_n=128, stage_k=64, waves_per_group_m=2, waves_per_group_n=4, k_unroll=2, right_cache_modifier=2),
-            }
-            down_config = expected_down[shape]
-            down_config = replace(down_config, left_cache_modifier=0, left_in_registers=False, right_in_registers=False, traversal_group_m=1, split_k=1, wave_groups_m=1, wave_groups_n=1, lds_buffers=1, serpentine_traversal=False, two_accumulator_reduction=False, b_scale_reuse4=False)
-            down_small_reuse = config == down_config
-        down_2048_reuse = shape == (2048, 5120, 17408) and config == MXFP4W4A16Config(
-            b_decode_prefetch=True,
-            b_decode_scale_reuse=True,
-            b_lds_mode='padding_swizzle',
-            b_scale_reuse4=False,
-            group_tile_m=256,
-            group_tile_n=128,
-            k_unroll=2,
-            lds_buffers=1,
-            left_cache_modifier=0,
-            left_in_registers=False,
-            right_cache_modifier=2,
-            right_in_registers=False,
-            serpentine_traversal=False,
-            split_k=1,
-            stage_k=64,
-            traversal_group_m=1,
-            two_accumulator_reduction=False,
-            wave_groups_m=1,
-            wave_groups_n=1,
-            waves_per_group_m=2,
-            waves_per_group_n=4,
-        )
-        reuse_m128 = (
-            (shape == (128, 5120, 17408)
-             and (config.waves_per_group_m, config.waves_per_group_n) in ((4, 1), (2, 2))
-             and replace(config, waves_per_group_m=4, waves_per_group_n=1) == MXFP4W4A16Config(
-                group_tile_m=128,
-                group_tile_n=128,
-                stage_k=32,
-                waves_per_group_m=4,
-                waves_per_group_n=1,
-                k_unroll=1,
-                split_k=2,
-                right_cache_modifier=4,
-                left_cache_modifier=0,
-                left_in_registers=False,
-                b_decode_prefetch=True,
-                b_decode_scale_reuse=True,
-                b_lds_mode='padding_swizzle',
-            ))
-            or (shape == (128, 34816, 5120) and config.right_cache_modifier in (2, 6)
-             and replace(config, right_cache_modifier=2) == MXFP4W4A16Config(
-                group_tile_m=128,
-                group_tile_n=128,
-                stage_k=32,
-                waves_per_group_m=1,
-                waves_per_group_n=4,
-                k_unroll=1,
-                split_k=1,
-                right_cache_modifier=2,
-                left_cache_modifier=0,
-                left_in_registers=False,
-                b_decode_prefetch=True,
-                b_decode_scale_reuse=True,
-                b_lds_mode='padding_swizzle',
-            ))
-        )
-        attention_qkv_m128_reuse = shape == (128, 14336, 5120) and config in (
-            MXFP4W4A16Config(
-                group_tile_m=128, group_tile_n=128, stage_k=32,
-                waves_per_group_m=1, waves_per_group_n=4, split_k=1, k_unroll=1,
-                right_cache_modifier=0, left_cache_modifier=0, left_in_registers=False,
-                b_lds_mode="padding_swizzle", b_decode_prefetch=True, b_decode_scale_reuse=True,
-            ),
-            MXFP4W4A16Config(
-                group_tile_m=128, group_tile_n=256, stage_k=32,
-                waves_per_group_m=2, waves_per_group_n=4, split_k=1, k_unroll=2,
-                right_cache_modifier=0, left_cache_modifier=0, left_in_registers=False,
-                b_lds_mode="padding_swizzle", b_decode_prefetch=True, b_decode_scale_reuse=True,
-            ),
-        )
-        if not (attention_qkv_m128_reuse or reuse_m128 or down_small_reuse or down_2048_reuse or qkvz_reuse or attqkv_reuse or (common_scale_reuse and (gate_scale_reuse or down_scale_reuse))):
-            raise ValueError("b_decode_scale_reuse is restricted to individually validated selections")
+    if config.b_decode_interleave and (
+        k % 32 or not config.right_in_registers or config.b_decode_prefetch
+        or config.b_decode_scale_reuse or config.b_scale_reuse4
+        or config.column_shift_per_row or config.last_split_partial_bypass
+    ):
+        raise ValueError("Interleaved decode needs word-major, register-resident B")
+    if config.b_decode_scale_reuse and not _can_reuse_two_scale_words(config, k):
+        raise ValueError("B scale reuse requires two words from the same channel and scale")
+    # These schedules were measured only on exact rows. Off-grid transfers
+    # use the portable decoder unless the general tuner qualifies a plan.
+    if not general_schedules and (config.b_decode_interleave or config.b_decode_scale_reuse):
+        if config != _measured_rows("gfx1151", n, k).get(m):
+            raise ValueError("This decode schedule requires an exact measured configuration")
     if config.b_scale_reuse4 and (
         bk != 32
         or bn != config.compute_threads
@@ -592,15 +429,18 @@ def validate_config(
 
 
 _FIELD_TYPES = {field.name: field.type for field in fields(MXFP4W4A16Config)}
-_REQUIRED_FIELDS = _FIELD_TYPES.keys() - {
-    "lds_buffers", "serpentine_traversal", "two_accumulator_reduction",
-    "b_decode_prefetch", "b_scale_reuse4", "shared_b_scale_table", "b_decode_scale_reuse",
-    "fragment_major_lds", "wmma_a_chunk", "wmma_a_pipeline",
-    "b_decode_interleave", "cooperative_direct_b", "b_channel_owner", "hoist_b_scale_guard",
-    "split_m_tail", "compact_m_partials", "vector_m_partials", "column_shift_per_row",
-    "last_split_partial_bypass", "fence_stage_loads", "split_k_in_workgroup",
-    "right_cache_hot_stages", "right_cache_phase_length",
-}
+# Keep tile dimensions explicit. Other fields are overrides of the same
+# defaults used when constructing an MXFP4W4A16Config directly.
+_REQUIRED_FIELDS = {"group_tile_m", "group_tile_n", "stage_k"}
+_DEFAULT_CONFIG = MXFP4W4A16Config()
+
+
+def _tuned_fields(config):
+    return {
+        name: getattr(config, name)
+        for name in _FIELD_TYPES
+        if name in _REQUIRED_FIELDS or getattr(config, name) != getattr(_DEFAULT_CONFIG, name)
+    }
 
 
 def _valid_tuned_fields(values):
@@ -612,7 +452,7 @@ def _valid_tuned_fields(values):
 
 
 @lru_cache(maxsize=128)
-def _read_tuned_configs(arch: str, n: int, k: int):
+def _measured_rows(arch: str, n: int, k: int):
     path = (
         _CONFIG_DIR
         / arch
@@ -634,7 +474,15 @@ def _read_tuned_configs(arch: str, n: int, k: int):
         if not _valid_tuned_fields(values):
             raise ValueError(f"{path}: invalid config fields for {key}")
         m = int(value)
-        configs[m] = validate_config(MXFP4W4A16Config(**values), (m, n, k))
+        configs[m] = MXFP4W4A16Config(**values)
+    return configs
+
+
+@lru_cache(maxsize=128)
+def _read_tuned_configs(arch: str, n: int, k: int):
+    configs = _measured_rows(arch, n, k)
+    for m, config in configs.items():
+        validate_config(config, (m, n, k))
     return configs
 
 

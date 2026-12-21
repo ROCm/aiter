@@ -6,7 +6,7 @@ from collections import Counter
 from dataclasses import replace
 from functools import lru_cache
 from heapq import heapify, heappop, heappush
-from math import ceil, log2
+from math import ceil
 
 from .gemm_mxfp4_w4a16_config import (
     MXFP4W4A16Config,
@@ -16,10 +16,6 @@ from .gemm_mxfp4_w4a16_config import (
     _smaller_m_tail,
     validate_config,
 )
-
-
-RANKER_SCHEMA = 6
-SCHEDULE_RANKER_SCHEMA = 7
 
 
 def schedule_features(shape, config, cu_count):
@@ -571,122 +567,3 @@ def refine_general_mxfp4_w4a16_candidates(shape, cu_count, centers, limit):
         row[index] for index in range(limit) for row in per_center if index < len(row)
     )
     return tuple(dict.fromkeys([*centers, *neighbors]))[:limit]
-
-
-def rank_features(shape, config, cu_count):
-    """Features shared by offline fitting and the dependency-free ranker."""
-    m, n, k = shape
-    f = schedule_features(shape, config, cu_count)
-    useful_work = 2 * m * n * k
-    return (
-        log2(m), log2(n), log2(k), log2(cu_count),
-        log2(useful_work / f["compulsory_bytes"]),
-        log2(f["packed_bytes"]), log2(f["grid"] / cu_count), log2(f["waves"]),
-        log2(f["accumulators"]), log2(f["stages_per_split"]),
-        log2(f["issued_flops"] / useful_work),
-        log2(f["a_read_bytes"] / f["compulsory_bytes"]),
-        log2(f["b_read_bytes"] / f["compulsory_bytes"]),
-        log2(1 + f["partial_bytes"] / f["compulsory_bytes"]),
-        f["b_words_per_lane"], f["register_estimate"], f["lds_bytes"] / 1024,
-        config.group_tile_m, config.group_tile_n, config.stage_k,
-        config.waves_per_group_m, config.waves_per_group_n,
-        config.wave_groups_m, config.wave_groups_n, config.split_k,
-        config.k_unroll, config.traversal_group_m, config.right_cache_modifier,
-        config.left_cache_modifier, config.lds_buffers,
-        config.b_lds_mode == "padding_swizzle",
-        config.left_in_registers, config.right_in_registers, config.b_decode_prefetch,
-        config.b_decode_scale_reuse, config.b_scale_reuse4, config.b_decode_interleave,
-        config.cooperative_direct_b, config.two_accumulator_reduction,
-        config.serpentine_traversal, k % 32 == 0, n % 16 == 0,
-        config.split_m_tail, bool(config.b_channel_owner),
-        config.b_channel_owner == "upper", config.hoist_b_scale_guard,
-        config.compact_m_partials, config.shared_b_scale_table,
-        config.last_split_partial_bypass,
-        log2(_estimated_time(shape, config, cu_count)),
-    )
-
-
-def schedule_rank_features(shape, config, cu_count):
-    """Describe staging pressure and traversal at a fixed hardware size."""
-    m, n, k = shape
-    bm, bn, bk = config.group_tile_m, config.group_tile_n, config.stage_k
-    rows = _ceildiv(m, bm * config.wave_groups_m)
-    columns = _ceildiv(n, bn * config.wave_groups_n)
-    grid = rows * columns * config.split_k
-    row_fragments = bm // (16 * config.waves_per_group_m)
-    column_fragments = bn // (16 * config.waves_per_group_n)
-    stages = _ceildiv(k, bk * config.split_k)
-    wave_tiles = config.threads // 32
-    group_rows = min(rows, config.traversal_group_m)
-    b_group_bytes = bn * (4 * _ceildiv(k, 8) + _ceildiv(k, 32))
-    a_group_bytes = 2 * bm * k
-    return (
-        *rank_features(shape, config, cu_count),
-        log2(row_fragments), log2(column_fragments),
-        log2(rows), log2(columns), log2(group_rows),
-        grid / (_ceildiv(grid, cu_count) * cu_count),
-        log2(1 + grid * wave_tiles / cu_count),
-        log2(1 + _ceildiv(stages, config.k_unroll)),
-        m / (rows * bm * config.wave_groups_m),
-        n / (columns * bn * config.wave_groups_n),
-        k / (stages * bk * config.split_k),
-        log2(b_group_bytes * min(columns, max(1, cu_count // group_rows))),
-        log2(a_group_bytes * group_rows),
-        config.fence_stage_loads, config.b_lds_mode == "baseline",
-        bool(config.right_cache_modifier & 2), bool(config.right_cache_modifier & 4),
-        bool(config.left_cache_modifier & 2), bool(config.left_cache_modifier & 4),
-        (k % bk) / bk,
-    )
-
-
-def relative_schedule_features(reference, candidate, same_layout):
-    """Compare two schedules for a common shape in the measured cost model."""
-    # The first six features describe the common problem and device.
-    return (*candidate, *reference[6:], *(b - a for a, b in zip(reference[6:], candidate[6:])), same_layout)
-
-
-def refine_ranked_schedule(shape, cu_count, reference, candidates, model):
-    """Apply a fitted timing margin when changing an existing schedule."""
-    baseline = schedule_rank_features(shape, reference, cu_count)
-    geometry = _geometry_key(reference)
-    selected = reference
-    score = 0
-    for candidate in candidates:
-        if candidate == reference:
-            continue
-        same_layout = _geometry_key(candidate) == geometry and candidate.split_k == reference.split_k
-        features = relative_schedule_features(
-            baseline, schedule_rank_features(shape, candidate, cu_count), same_layout,
-        )
-        delta = sum(_tree_prediction(tree, features) for tree in model["trees"])
-        delta += model["same_layout_margin"] if same_layout else model["changed_layout_margin"]
-        if delta < score:
-            selected, score = candidate, delta
-    return selected
-
-
-def _tree_prediction(tree, features):
-    while isinstance(tree, list):
-        index, threshold, left, right = tree
-        tree = left if features[index] <= threshold else right
-    return tree
-
-
-def rank_general_mxfp4_w4a16_candidates(shape, cu_count, candidates, model):
-    """Rank generated schedules with an offline-fitted residual cost model."""
-    schema = model["schema"]
-    if schema not in (RANKER_SCHEMA, SCHEDULE_RANKER_SCHEMA):
-        raise ValueError("Unsupported MXFP4 schedule ranker schema")
-
-    def predict(config):
-        if schema == RANKER_SCHEMA:
-            features = rank_features(shape, config, cu_count)
-            base = features[-1]
-            direction = 1
-        else:
-            features = schedule_rank_features(shape, config, cu_count)
-            base = features[model["base_feature"]] if "base_feature" in model else 0
-            direction = model.get("direction", 1)
-        return base + direction * sum(_tree_prediction(tree, features) for tree in model["trees"])
-
-    return tuple(sorted(candidates, key=predict))
