@@ -1932,84 +1932,84 @@
         "xcd_swizzle": 1
     },
     "bm128_n1024_k7168_tiny": {
-        "block_n": 256,
+        "block_n": 128,
         "block_k": 256,
         "num_buffers": 2,
         "num_warps": 4,
         "xcd_swizzle": 1
     },
     "bm128_n1024_k7168_small": {
-        "block_n": 256,
+        "block_n": 128,
         "block_k": 256,
         "num_buffers": 2,
         "num_warps": 4,
         "xcd_swizzle": 1
     },
     "bm128_n1024_k7168_medium": {
-        "block_n": 256,
+        "block_n": 128,
         "block_k": 256,
         "num_buffers": 2,
         "num_warps": 4,
         "xcd_swizzle": 1
     },
     "bm128_n1024_k7168_medium2": {
-        "block_n": 256,
+        "block_n": 128,
         "block_k": 256,
         "num_buffers": 2,
         "num_warps": 4,
         "xcd_swizzle": 1
     },
     "bm128_n1024_k7168_large": {
-        "block_n": 256,
+        "block_n": 128,
         "block_k": 256,
         "num_buffers": 2,
         "num_warps": 4,
         "xcd_swizzle": 1
     },
     "bm128_n1024_k7168_xlarge": {
-        "block_n": 256,
+        "block_n": 128,
         "block_k": 256,
         "num_buffers": 2,
         "num_warps": 4,
         "xcd_swizzle": 1
     },
     "bm128_n512_k7168_tiny": {
-        "block_n": 256,
+        "block_n": 128,
         "block_k": 256,
         "num_buffers": 2,
         "num_warps": 4,
         "xcd_swizzle": 1
     },
     "bm128_n512_k7168_small": {
-        "block_n": 256,
+        "block_n": 128,
         "block_k": 256,
         "num_buffers": 2,
         "num_warps": 4,
         "xcd_swizzle": 1
     },
     "bm128_n512_k7168_medium": {
-        "block_n": 256,
+        "block_n": 128,
         "block_k": 256,
         "num_buffers": 2,
         "num_warps": 4,
         "xcd_swizzle": 1
     },
     "bm128_n512_k7168_medium2": {
-        "block_n": 256,
+        "block_n": 128,
         "block_k": 256,
         "num_buffers": 2,
         "num_warps": 4,
         "xcd_swizzle": 1
     },
     "bm128_n512_k7168_large": {
-        "block_n": 256,
+        "block_n": 128,
         "block_k": 256,
         "num_buffers": 2,
         "num_warps": 4,
         "xcd_swizzle": 1
     },
     "bm128_n512_k7168_xlarge": {
-        "block_n": 256,
+        "block_n": 128,
         "block_k": 256,
         "num_buffers": 2,
         "num_warps": 4,
@@ -3381,20 +3381,131 @@
         "xcd_swizzle": 8,
         "x_scales_tdm_min_m": 0
     },
-    "bm64_n7168_k3072_xxlarge": {
+    "bm64_n7168_k3072_tiny": {
+        "block_n": 64,
+        "block_k": 512,
+        "num_buffers": 4,
+        "num_warps": 4,
+        "xcd_swizzle": 8
+    },
+    "bm64_n7168_k3072_small": {
+        "block_n": 64,
+        "block_k": 512,
+        "num_buffers": 4,
+        "num_warps": 4,
+        "xcd_swizzle": 8
+    },
+    "bm64_n7168_k3072_medium": {
+        "block_n": 512,
+        "block_k": 128,
+        "num_buffers": 3,
+        "num_warps": 4,
+        "xcd_swizzle": 8
+    },
+    "bm64_n7168_k3072_medium2": {
+        "block_n": 256,
+        "block_k": 256,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "xcd_swizzle": 8
+    },
+    "bm64_n7168_k3072_large": {
+        "block_n": 256,
+        "block_k": 256,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "xcd_swizzle": 8
+    },
+    "bm64_n7168_k3072_xlarge": {
         "block_n": 512,
         "block_k": 128,
         "num_buffers": 4,
         "num_warps": 4,
         "xcd_swizzle": 8
     },
-    "bm64_n6144_k3584_xxlarge": {
-        "block_n": 512,
-        "block_k": 128,
+    "bm64_n6144_k3584_tiny": {
+        "block_n": 64,
+        "block_k": 512,
         "num_buffers": 4,
         "num_warps": 4,
-        "xcd_swizzle": 8,
-        "x_scales_tdm_min_m": 0
+        "xcd_swizzle": 8
+    },
+    "bm64_n6144_k3584_small": {
+        "block_n": 128,
+        "block_k": 512,
+        "num_buffers": 3,
+        "num_warps": 4,
+        "xcd_swizzle": 8
+    },
+    "bm64_n6144_k3584_medium": {
+        "block_n": 128,
+        "block_k": 512,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "xcd_swizzle": 1
+    },
+    "bm64_n6144_k3584_medium2": {
+        "block_n": 128,
+        "block_k": 512,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "xcd_swizzle": 1
+    },
+    "bm64_n6144_k3584_large": {
+        "block_n": 256,
+        "block_k": 256,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "xcd_swizzle": 8
+    },
+    "bm64_n6144_k3584_xlarge": {
+        "block_n": 256,
+        "block_k": 256,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "xcd_swizzle": 1
+    },
+    "bm64_n3584_k3072_tiny": {
+        "block_n": 64,
+        "block_k": 512,
+        "num_buffers": 4,
+        "num_warps": 4,
+        "xcd_swizzle": 8
+    },
+    "bm64_n3584_k3072_small": {
+        "block_n": 64,
+        "block_k": 512,
+        "num_buffers": 4,
+        "num_warps": 4,
+        "xcd_swizzle": 8
+    },
+    "bm64_n3584_k3072_medium": {
+        "block_n": 128,
+        "block_k": 512,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "xcd_swizzle": 1
+    },
+    "bm64_n3584_k3072_medium2": {
+        "block_n": 256,
+        "block_k": 256,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "xcd_swizzle": 8
+    },
+    "bm64_n3584_k3072_large": {
+        "block_n": 512,
+        "block_k": 256,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "xcd_swizzle": 1
+    },
+    "bm64_n3584_k3072_xlarge": {
+        "block_n": 512,
+        "block_k": 256,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "xcd_swizzle": 1
     },
     "bm64_n3584_k3072_xxlarge": {
         "block_n": 512,

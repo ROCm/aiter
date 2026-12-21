@@ -231,6 +231,9 @@ def torch_dequant_nvfp4(
         (32, 1024),
         (256, 3072),
         (40, 20000),
+        # BLOCK_SIZE_N 128 with N > 2048: scales without the TDM store
+        (16, 3072),
+        (4096, 7168),
         (1, 4),
         (1, 28),
         (1, 32),

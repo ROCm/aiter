@@ -349,11 +349,12 @@ def dynamic_mxfp4_quant(
             MXFP4_QUANT_BLOCK_SIZE=MXFP4_QUANT_BLOCK_SIZE,
             EVEN_M=M % BLOCK_SIZE_M == 0,
             EVEN_N=N % BLOCK_SIZE_N == 0,
-            # TDM scale store: row-major scales, >= 4 B and >= 2 rows per tile; it
+            # TDM scale store: row-major scales, >= 2 rows per tile and >= 8 B per
+            # row (the padded LDS layout needs an interval of >= 2 dwords); it
             # measured faster only for N > 2048.
             SCALE_TDM=(
                 blockscale_e8m0.stride(1) == 1
-                and BLOCK_SIZE_N >= 128
+                and BLOCK_SIZE_N >= 256
                 and BLOCK_SIZE_M >= 2
                 and N > 2048
             ),

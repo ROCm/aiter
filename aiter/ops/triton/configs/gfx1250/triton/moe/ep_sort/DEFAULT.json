@@ -1,0 +1,9 @@
+{
+  "GATES_LEQ_128": { "path": "one_cta", "num_warps": 1 },
+  "GATES_LEQ_512": { "path": "one_cta", "num_warps": 4 },
+  "GATES_LEQ_4096": { "path": "two_kernel", "block_gates": 256, "num_warps": 4 },
+  "GATES_LEQ_32768": { "path": "two_kernel", "block_gates": 512, "num_warps": 4 },
+  "GATES_LEQ_65536": { "path": "two_kernel", "block_gates": 1024, "num_warps": 8 },
+  "GATES_LEQ_2097152": { "path": "two_kernel", "block_gates": 2048, "num_warps": 16 },
+  "any": { "path": "two_kernel_join", "block_gates": 2048, "num_warps": 16 }
+}

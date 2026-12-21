@@ -1,3 +1,4 @@
+import functools
 from enum import Enum
 
 import torch
@@ -10,6 +11,25 @@ from aiter.ops.triton._triton_kernels.moe.quant_moe import (
 )
 from aiter.ops.triton.quant.quant import static_per_tensor_quant_fp8_i8
 from aiter.ops.triton.utils._triton.arch_info import get_arch
+from aiter.ops.triton.utils.config_utils import select_leq_config
+from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
+
+# Launch of an arch without a DOWNCAST-MXFP table.
+_DOWNCAST_MXFP_UNTUNED = {
+    "block_out": 128,
+    "block_quant": 32,
+    "num_warps": 8,
+    "grid_out_multiple": 1,
+}
+
+
+@functools.lru_cache(maxsize=4096)
+def _downcast_mxfp_launch(arch, rows, cols):
+    """Tile, num_warps and grid multiple for a rows x cols source (shared dict, read only)."""
+    table = get_moe_dispatch("DOWNCAST-MXFP", arch, "triton")
+    if not table:
+        return _DOWNCAST_MXFP_UNTUNED
+    return select_leq_config(table, axes=("N", "M"), N=cols, M=rows)
 
 
 def downcast_to_static_fp8_3d(x: torch.Tensor, scale: torch.Tensor):
@@ -95,23 +115,14 @@ def downcast_to_mxfp(
     kernel_scale = out_scale.view(-1, out_scale.shape[-1])
 
     rows, cols = kernel_src_tensor.shape
-    num_warps = 8
-    BLOCK_OUT_DIM = 128
-    BLOCK_QUANT_DIM = 32
-    grid_out = triton.cdiv(rows, BLOCK_OUT_DIM)
-    if get_arch() == "gfx1250" and cols >= 256:
-        # 128x32 tiles write 1 B of each scale row and 32 B of each payload row,
-        # so many CTAs share every cache line. Use wide tiles instead (measured
-        # faster for cols >= 256 only).
-        if cols <= 1024 or (cols <= 2048 and rows >= 4096):
-            BLOCK_OUT_DIM, BLOCK_QUANT_DIM = 32, 128
-        else:
-            BLOCK_OUT_DIM, BLOCK_QUANT_DIM = 16, 256
-        num_warps = 4
-        # CTAs go round-robin over the 8 XCDs. With grid dim 0 a multiple of 8,
-        # all CTAs of a row block run on one XCD, so no cache line is written
-        # from two XCDs (2-3x faster). The row masks drop the extra CTAs.
-        grid_out = triton.cdiv(triton.cdiv(rows, BLOCK_OUT_DIM), 8) * 8
+    launch = _downcast_mxfp_launch(get_arch(), rows, cols)
+    BLOCK_OUT_DIM, BLOCK_QUANT_DIM = launch["block_out"], launch["block_quant"]
+    num_warps = launch["num_warps"]
+    # Grid dim 0 rounded up to a multiple of grid_out_multiple (the XCD count):
+    # all CTAs of a row block then run on one XCD. The row masks drop the extra CTAs.
+    grid_multiple = launch["grid_out_multiple"]
+    grid_out = triton.cdiv(triton.cdiv(rows, BLOCK_OUT_DIM), grid_multiple)
+    grid_out *= grid_multiple
     grid_quant = triton.cdiv(cols, BLOCK_QUANT_DIM)
 
     _downcast_to_mxfp[(grid_out, grid_quant)](

@@ -16,7 +16,8 @@ fused_fp8_bmm_rope_cat_and_cache_mla.
   - afp4wfp4 preshuffled also keeps the small-M entries, needed for M < 32.
   - Gluon quant also keeps one bucket key, because the loader reads the axis
     order from the bucket keys.
-- Triton MoE a8w4 is `{}`: the kernel uses its built-in defaults.
+- Triton MoE a8w4, ep_sort and downcast_mxfp are `{}`: the kernels use their
+  built-in defaults.
 - Tables keyed by kernel variant (attention, KDA, grouped GEMM,
   block_cat_fused) are exact copies, because the kernels look up every key by
   name.
