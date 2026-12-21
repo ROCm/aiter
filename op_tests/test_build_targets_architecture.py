@@ -22,7 +22,7 @@ from aiter.jit.utils.build_targets import (
 
 
 class TestBuildTargetArchitecture(unittest.TestCase):
-    def test_gfx1250_offline_build_targets_include_128_cus(self):
+    def test_gfx1250_offline_build_targets(self):
         with mock.patch.dict(os.environ, {"GPU_ARCHS": "gfx1250"}, clear=True):
             self.assertEqual(
                 get_build_targets_env(),

@@ -5,7 +5,7 @@ import pytest
 
 
 def test_silu_and_mul_bf16():
-    """Run one AITER HIP activation and compare it with PyTorch."""
+    """Check BF16 SiLU-mul against PyTorch."""
     torch = pytest.importorskip("torch")
     if not torch.version.hip or not torch.cuda.is_available():
         pytest.skip("requires a ROCm GPU")
@@ -16,10 +16,9 @@ def test_silu_and_mul_bf16():
     inputs = torch.randn(
         (4, 4096), device="cuda", dtype=torch.bfloat16, generator=generator
     )
-    output = torch.empty_like(inputs[:, : inputs.shape[-1] // 2])
+    gate, up = inputs.chunk(2, dim=-1)
+    output = torch.empty(gate.shape, dtype=inputs.dtype, device=inputs.device)
+    expected = (torch.nn.functional.silu(gate.float()) * up.float()).to(inputs.dtype)
 
     silu_and_mul(output, inputs)
-
-    gate, up = inputs.float().chunk(2, dim=-1)
-    expected = (torch.nn.functional.silu(gate) * up).to(inputs.dtype)
     torch.testing.assert_close(output, expected, atol=1e-2, rtol=1e-2)
