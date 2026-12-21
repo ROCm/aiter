@@ -243,14 +243,30 @@ def cpu_launches(monkeypatch):
     common.platform.cache_clear()
 
 
-def compiled_keys(monkeypatch, group, hk, layouts, fp8, invariant, pool, topk=512):
-    """The compile keys of the kernels the layouts' first calls take, from empty caches:
-    each call builds the op's workspace and its launches (_Workspace, _Hot). pool: None
-    for packed K/V, else a slot pool holding the context from its fifth row."""
+def _empty_caches(monkeypatch):
+    """Empty compile caches in every module of CACHES, as in a new process."""
     caches = {}
     for module, name in CACHES:
         caches[module.__name__, name] = cache = {}
         monkeypatch.setattr(module, name, cache)
+    return caches
+
+
+def _keys(caches):
+    return {(where, key) for where, cache in caches.items() for key in cache}
+
+
+def compiled_keys(monkeypatch, group, hk, layouts, fp8, invariant, pool, topk=512):
+    """The compile keys of the kernels the layouts' first calls take, from empty caches."""
+    caches = _empty_caches(monkeypatch)
+    _first_calls(group, hk, layouts, fp8, invariant, pool, topk)
+    return _keys(caches)
+
+
+def _first_calls(group, hk, layouts, fp8, invariant, pool, topk=512):
+    """The first call of each layout: it builds the op's workspace and its launches
+    (_Workspace, _Hot). pool: None for packed K/V, else a slot pool holding the context
+    from its fifth row."""
     for query_lens, prefix_lens in layouts:
         rows, tokens = sum(query_lens), sum(query_lens) + sum(prefix_lens)
         q = torch.empty(rows, group * hk, 256, dtype=torch.bfloat16)
@@ -267,7 +283,6 @@ def compiled_keys(monkeypatch, group, hk, layouts, fp8, invariant, pool, topk=51
         )
         out = torch.empty_like(q)
         op._Hot(workspace, q, k, v, indices, out, slots, 1.0, k_scale, v_scale)
-    return {(where, key) for where, cache in caches.items() for key in cache}
 
 
 ROWS = [1, 255, 383, 384, 767, 768, 800, 1280, 1535, 1536, 1680, 2047, 2048, 2560]
@@ -322,6 +337,41 @@ def test_the_warmup_compiles_every_kernel_a_layout_takes(
         for module, name in CACHES
         if module in modules and name in names
     }
+
+
+@pytest.mark.parametrize(
+    ("first", "second"), [(None, "slots"), ("slots", None), (None, "wide")]
+)
+@pytest.mark.parametrize("invariant", [False, True], ids=["default", "invariant"])
+@pytest.mark.parametrize(("group", "hk"), [(12, 1), (6, 1), (3, 1), (16, 1), (6, 2)])
+@pytest.mark.parametrize(
+    ("gfx", "cus", "fp8"),
+    [
+        ("gfx942", 80, None),
+        ("gfx942", 80, "tensor"),
+        ("gfx942", 80, "token"),
+        ("gfx950", 256, None),
+    ],
+)
+def test_a_warmup_for_a_second_pool_compiles_every_kernel_its_layouts_take(
+    monkeypatch, cpu_launches, gfx, cus, fp8, group, hk, invariant, first, second
+):
+    # One process warms up for one pool, then for another, in the same compile caches.
+    # A kernel that only the second pool's calls take must compile in the second
+    # warmup, also where the first warmup already compiled the other kernels of the
+    # call. Such a kernel is raw direct through a slot table, raw direct without one,
+    # or raw direct over a wide pool.
+    cpu_launches(gfx, cus)
+    if second == "wide":
+        monkeypatch.setattr(op, "_WIDE_SPAN", 0)
+    caches = _empty_caches(monkeypatch)
+    layouts = op._warmup_layouts(group, hk)
+    _first_calls(group, hk, layouts, fp8, invariant, first)
+    _first_calls(group, hk, layouts, fp8, invariant, second)
+    warm = _keys(caches)
+    _first_calls(group, hk, SWEEP, fp8, invariant, second)
+    swept = _keys(caches)
+    assert swept == warm, sorted(map(str, swept - warm))
 
 
 def _order_kernels(monkeypatch, tiles):
