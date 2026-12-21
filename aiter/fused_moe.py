@@ -118,6 +118,7 @@ from aiter.moev2.segments.flydsl import (  # noqa: F401
     _flydsl_stage2_wrapper,
     _flydsl_v2_stage2_per_slot,
     _flydsl_v2_stage2_wrapper,
+    _fp8_gate_up_unsupported,
     _get_flydsl_moe_kernels,
     _get_padding_for_flydsl,
     _is_flydsl_stage2,
@@ -3781,6 +3782,43 @@ def _blockscale_fallback_name(ck_cfg):
     return f"the CK block-scale pair (block_m={ck_cfg['block_m']})"
 
 
+def _mxfp8_unsupported(
+    gate_mode, gate_up_interleave, is_shuffled, use_g1u1, doweight_stage1, dtype
+):
+    return ValueError(
+        "MXFP8 MoE (per_1x32, fp8 weights) runs only on FlyDSL, which needs "
+        f"gate_mode={GateMode.INTERLEAVE.value!r} with a gate/up-interleaved "
+        "preshuffled w1, gated (g1u1) weights, doweight_stage1=False and a "
+        f"bf16 or fp16 output; got gate_mode={gate_mode.value!r}, "
+        f"w1 gate_up_interleave={gate_up_interleave}, is_shuffled={is_shuffled}, "
+        f"use_g1u1={use_g1u1}, doweight_stage1={doweight_stage1}, dtype={dtype}"
+    )
+
+
+def _fp8_gate_up_error(
+    q_dtype_w,
+    gate_mode,
+    gate_up_interleave,
+    is_shuffled,
+    use_g1u1,
+    doweight_stage1,
+    dtype,
+):
+    if q_dtype_w == dtypes.fp8:
+        return _mxfp8_unsupported(
+            gate_mode, gate_up_interleave, is_shuffled, use_g1u1, doweight_stage1, dtype
+        )
+    return ValueError(
+        "MXFP4 MoE with fp8 activations (per_1x32) on gfx950 has no kernel for "
+        "separated gate/up here; it needs "
+        f"gate_mode={GateMode.INTERLEAVE.value!r} with a gate/up-interleaved "
+        "preshuffled w1. Interleave gate/up, or use bf16 activations "
+        f"(quant_dtype_a=dtypes.bf16); got gate_mode={gate_mode.value!r}, "
+        f"w1 gate_up_interleave={gate_up_interleave}, is_shuffled={is_shuffled}, "
+        f"use_g1u1={use_g1u1}, doweight_stage1={doweight_stage1}, dtype={dtype}"
+    )
+
+
 # NOTE: aiter.moev2 (under development, not graduated) keeps a copy of this logic for
 # the kernel families its paths cover (listed in aiter/moev2/README.md): the tuned
 # lookup, row checks and log lines in aiter/moev2/dispatch/resolver.py, each default
@@ -5535,6 +5573,18 @@ def get_2stage_cfgs(
             False,
             has_bias=enable_bias,
             stage2_has_bias=enable_bias,
+        )
+    if _fp8_gate_up_unsupported(
+        gfx, q_type, q_dtype_a, q_dtype_w, gate_mode, gate_up_interleave
+    ):
+        raise _fp8_gate_up_error(
+            q_dtype_w,
+            gate_mode,
+            gate_up_interleave,
+            is_shuffled,
+            use_g1u1,
+            doweight_stage1,
+            dtype,
         )
     if (
         dtype in [dtypes.bf16, dtypes.fp16]

@@ -3773,12 +3773,12 @@ def test_swiglu_mxfp4_untagged_layout_dispatch():
 
 def test_fp8_activation_separated_layout_dispatch():
     """MXFP8 activations into MXFP4 (a8w4) or MXFP8 weights preshuffled with the
-    standard gate/up layout (w1.gate_up_interleave=False) must not take FlyDSL: its
-    fp8-activation stage-1 kernels read the gate/up-interleaved preshuffle only, and
-    returned garbage for these weights (cosine 0.005 against the reference at
-    Qwen3-30B-A3B's TP2 shapes, both weight formats). Without a FlyDSL kernel they go
-    to CK2stages, as untagged weights do, also where a tuned row names a FlyDSL
-    "_gui" kernel."""
+    standard gate/up layout (w1.gate_up_interleave=False) have no kernel on gfx950:
+    FlyDSL's fp8-activation stage-1 kernels read the gate/up-interleaved preshuffle
+    only, and returned garbage for these weights (cosine 0.005 against the reference
+    at Qwen3-30B-A3B's TP2 shapes, both weight formats), and CK has no instance for
+    them. Dispatch raises ValueError for them, also where a tuned row names a FlyDSL
+    "_gui" kernel. Interleaved weights keep FlyDSL, and on a GPU match the reference."""
     if get_gfx_runtime() != "gfx950":
         aiter.logger.info(
             "skip fp8-activation separated-layout dispatch test on %s",
@@ -3793,13 +3793,10 @@ def test_fp8_activation_separated_layout_dispatch():
         (dtypes.fp8, (2048, 384, 128, 8)),
         (dtypes.fp8, (6144, 512, 257, 9)),
     )
-    layouts = ((GateMode.INTERLEAVE, True), (GateMode.SEPARATED, False))
-    for (
-        (q_dtype_w, (model_dim, inter_dim, E, topk)),
-        (gate_mode, gate_up_layout),
-        token,
-    ) in itertools.product(cases, layouts, (64, 1024, 8192)):
-        metadata = get_2stage_cfgs(
+    for (q_dtype_w, (model_dim, inter_dim, E, topk)), token in itertools.product(
+        cases, (64, 1024, 8192)
+    ):
+        args = (
             get_padded_M(token),
             model_dim,
             inter_dim,
@@ -3815,16 +3812,37 @@ def test_fp8_activation_separated_layout_dispatch():
             0,
             0,
             True,
-            gate_mode.value,
-            gate_up_interleave=gate_up_layout,
+        )
+        case = f"{q_dtype_w=} {model_dim=} {inter_dim=} {token=}"
+        metadata = get_2stage_cfgs(
+            *args, GateMode.INTERLEAVE.value, gate_up_interleave=True
         )
         stage1_func = getattr(metadata.stage1, "func", metadata.stage1)
-        assert (stage1_func is _flydsl_stage1_wrapper) == (
-            gate_mode == GateMode.INTERLEAVE
-        ), (
-            f"{q_dtype_w=} {model_dim=} {inter_dim=} {gate_mode=} {token=}: FlyDSL "
-            f"fp8-activation stage1 takes gate/up-interleaved weights only, got "
-            f"{metadata.stage1!r}"
+        assert (
+            stage1_func is _flydsl_stage1_wrapper
+        ), f"{case}: interleaved gate/up must keep FlyDSL, got {metadata.stage1!r}"
+        try:
+            get_2stage_cfgs(*args, GateMode.SEPARATED.value, gate_up_interleave=False)
+            raise AssertionError(f"{case}: separated gate/up must raise ValueError")
+        except ValueError as e:
+            assert "gate/up-interleaved preshuffled w1" in str(e), f"{case}: {e}"
+    if not torch.cuda.is_available():
+        aiter.logger.info("skip the fp8-activation interleaved accuracy cases: no GPU")
+        return
+    for q_dtype_w, (model_dim, inter_dim, E, topk) in cases:
+        test_fmoe(
+            torch.bfloat16,
+            1024,
+            model_dim,
+            inter_dim,
+            E,
+            topk,
+            aiter.ActivationType.Silu,
+            GateMode.INTERLEAVE.value,
+            aiter.QuantType.per_1x32,
+            dtypes.fp8,
+            q_dtype_w,
+            use_g1u1=True,
         )
     aiter.logger.info(
         "moe_2stage: fp8-activation separated-layout dispatch regression test passed"

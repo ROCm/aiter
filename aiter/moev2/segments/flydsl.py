@@ -865,6 +865,25 @@ def _flydsl_mxfp4_layout_is_compatible(q_dtype_a, gate_mode, gate_up_interleave=
     ) or (q_dtype_a == dtypes.fp8 and gate_mode == GateMode.INTERLEAVE)
 
 
+def _fp8_gate_up_unsupported(
+    arch, q_type, q_dtype_a, q_dtype_w, gate_mode, gate_up_interleave=None
+):
+    """fp8 activations into MXFP4 or MXFP8 weights on gfx950 whose gate/up layout
+    FlyDSL's fp8 stage 1 does not read. Past that fallback only CK is left, which has
+    no kernel for them there: CK2stages builds no fp8-activation MXFP4 instance and its
+    MXFP8 module does not compile, and CK-Tile builds no fp8-activation split-K. Tuned
+    MXMOE rows, which read either layout, still run them."""
+    return (
+        arch == "gfx950"
+        and q_type == QuantType.per_1x32
+        and q_dtype_a == dtypes.fp8
+        and q_dtype_w in (dtypes.fp4x2, dtypes.fp8)
+        and not _flydsl_mxfp4_layout_is_compatible(
+            q_dtype_a, gate_mode, gate_up_interleave
+        )
+    )
+
+
 def _flydsl_stage1_layout_mismatch(kernel_name, gate_mode, gate_up_interleave=None):
     """Why FlyDSL stage 1 `kernel_name` cannot read this call's w1, or None.
 
