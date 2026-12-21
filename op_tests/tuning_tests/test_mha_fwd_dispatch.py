@@ -6,7 +6,9 @@ import contextlib
 import csv
 import os
 import random
+import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -975,6 +977,103 @@ class TestFlashAttnVarlenFunc(_Table):
                     result, apply = self._route("flydsl", flydsl=flydsl)
                 self.assertEqual(result, "aiter")
                 self.assertIsNone(apply.call_args.args[-1])
+
+
+class TestGfx950VarlenRows(unittest.TestCase):
+    """gfx950 BF16 varlen inference, which main sends to its own FlyDSL path."""
+
+    def setUp(self):
+        for name, value in (
+            ("_FMHA_ARCH", "gfx950"),
+            ("_IS_GFX1250_ASM_DEVICE", False),
+        ):
+            patch = mock.patch.object(mha, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        mha.warn_declined_mha_fwd_row.cache_clear()
+
+    def _public(self, backend, available=True):
+        """Call the public op with ``backend`` as the row; FlyDSL, Triton and
+        the autograd forward are mocked."""
+        q, k, v, cu_q, cu_k = _dummy_varlen_tensors()
+        triton_fwd = mock.Mock(return_value=torch.zeros((8, 12, 128), dtype=q.dtype))
+        # Triton's MHA module probes the GPU when imported, so a stub stands in.
+        triton_mha = types.SimpleNamespace(
+            flash_attn_varlen_func=triton_fwd,
+            _resolve_implementation=lambda implementation: "default",
+        )
+        with (
+            mock.patch.object(mha, "_FLYDSL_AVAILABLE", available),
+            mock.patch.object(mha, "get_mha_fwd_tuned_backend", return_value=backend),
+            mock.patch.object(
+                mha.FlashAttnVarlenFunc, "apply", return_value="aiter"
+            ) as apply,
+            mock.patch(
+                "aiter.ops.flydsl.fmha_kernels.flydsl_flash_attn_varlen_fwd",
+                return_value="flydsl",
+            ) as flydsl,
+            mock.patch.dict(
+                sys.modules, {"aiter.ops.triton.attention.mha": triton_mha}
+            ),
+            _recorded_selections() as selections,
+        ):
+            result = mha.flash_attn_varlen_func(q, k, v, cu_q, cu_k, 8, 16)
+        return result, selections, apply, flydsl, triton_fwd
+
+    def _forward(self, selected_backend, **kwargs):
+        """Run the autograd forward on an hd128 shape; CK and the gfx950
+        FlyDSL forward are mocked."""
+        q, k, v = (torch.empty((16, 8, 128), dtype=torch.bfloat16) for _ in range(3))
+        cu = torch.tensor([0, 6, 16], dtype=torch.int32)
+        entries = tuple(torch.empty(1) for _ in range(4))
+        gfx950_fwd = mock.Mock(return_value=entries)
+        gfx950_fwd._eager_body = gfx950_fwd
+        with (
+            mock.patch.object(mha, "mha_varlen_fwd", return_value=entries) as ck,
+            mock.patch.object(mha, "_gfx950_varlen_fwd", gfx950_fwd),
+            _recorded_selections() as selections,
+        ):
+            mha._flash_attn_varlen_forward(
+                q, k, v, cu, cu, None, None, 10, 10, 0, 0.0, 0.088, False,
+                selected_backend=selected_backend, **kwargs,
+            )  # fmt: skip
+        return selections, ck, gfx950_fwd
+
+    def test_a_flydsl_row_runs_flydsl_without_a_warning(self):
+        with self.assertNoLogs("aiter", level="WARNING"):
+            result, selections, apply, flydsl, _ = self._public("flydsl")
+        self.assertEqual(result, "flydsl")
+        flydsl.assert_called_once()
+        apply.assert_not_called()
+        self.assertEqual(selections, [{"backend": "flydsl"}])
+
+    def test_a_ck_row_runs_ck(self):
+        selections, ck, gfx950_fwd = self._forward("ck")
+        ck.assert_called_once()
+        gfx950_fwd.assert_not_called()
+        self.assertEqual(selections, [{"backend": "ck"}])
+
+    def test_auto_select_names_the_flydsl_forward_it_runs(self):
+        # ALiBi keeps OPUS and the v3 ASM kernel out, so the call reaches FlyDSL.
+        selections, ck, gfx950_fwd = self._forward(
+            None, alibi_slopes=torch.zeros(8, dtype=torch.float32)
+        )
+        gfx950_fwd.assert_called_once()
+        ck.assert_not_called()
+        self.assertEqual(selections, [{"backend": "flydsl"}])
+
+    def test_without_flydsl_a_row_warns_and_the_trace_names_triton(self):
+        for backend in ("flydsl", "ck", "opus"):
+            mha.warn_declined_mha_fwd_row.cache_clear()
+            with self.subTest(backend):
+                with self.assertLogs("aiter", level="WARNING") as logs:
+                    _, selections, apply, _, triton_fwd = self._public(
+                        backend, available=False
+                    )
+                self.assertIn(repr(backend), logs.output[0])
+                triton_fwd.assert_called_once()
+                apply.assert_not_called()
+                self.assertEqual(selections, [{"backend": "triton"}])
 
 
 if __name__ == "__main__":

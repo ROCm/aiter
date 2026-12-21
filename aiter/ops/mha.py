@@ -4566,8 +4566,6 @@ def _flash_attn_varlen_forward(
             # custom_build_args={"md_name": md_name, "blob_gen_cmd": blob_gen_cmd},
         )
     else:
-        record_mha_fwd_selection("ck")
-
         # Input validation for padded cumulative arrays if provided
         def _validate(name: str, t: torch.Tensor):
             assert t.dim() == 1, f"{name} must be 1D"
@@ -4583,11 +4581,14 @@ def _flash_attn_varlen_forward(
             _validate("cu_seqlens_q_padded", cu_seqlens_q_padded)
         if cu_seqlens_k_padded is not None:
             _validate("cu_seqlens_k_padded", cu_seqlens_k_padded)
+        # A ck row runs CK, the kernel the tuner timed; gfx950 inference
+        # otherwise runs FlyDSL here.
         fallback = (
             _gfx950_varlen_fwd
-            if _FMHA_ARCH == "gfx950" and not is_grad
+            if _FMHA_ARCH == "gfx950" and not is_grad and selected_backend != "ck"
             else mha_varlen_fwd
         )
+        record_mha_fwd_selection("flydsl" if fallback is _gfx950_varlen_fwd else "ck")
         if (
             fallback is _gfx950_varlen_fwd
             and type(q) is torch.Tensor
@@ -5484,10 +5485,11 @@ def flash_attn_varlen_func(
         cu_seqlens_k_padded = maybe_contiguous(cu_seqlens_k_padded)
         alibi_slopes = maybe_contiguous(alibi_slopes)
 
-    # gfx950 always tries its specialized kernels before FlyDSL.
+    # gfx950 always tries its specialized kernels before FlyDSL, unless a row
+    # pins FlyDSL.
     if (
         _FLYDSL_AVAILABLE
-        and not gfx950_varlen
+        and (not gfx950_varlen or tuned_backend == "flydsl")
         and not is_grad
         and tuned_backend in (None, "flydsl")
         and cu_seqlens_q_padded is None
@@ -5549,8 +5551,19 @@ def flash_attn_varlen_func(
             flash_attn_varlen_func as flash_attn_varlen_func_triton,
         )
 
-        if tuned_backend is not None:
-            record_mha_fwd_selection(tuned_backend)
+        if tuned_backend is not None and tuned_backend not in MHA_FWD_TRITON_BACKENDS:
+            # gfx950 without FlyDSL sends every inference call to Triton.
+            warn_declined_mha_fwd_row(
+                tuned_backend,
+                batch=cu_seqlens_q.numel() - 1,
+                max_seqlen_q=int(max_seqlen_q),
+                max_seqlen_k=int(max_seqlen_k),
+                nhead_q=q.shape[-2],
+                hdim_q=q.shape[-1],
+                hdim_v=v.shape[-1],
+            )
+            tuned_backend = None
+        record_mha_fwd_selection(tuned_backend or "triton")
         if gfx950_inference:
             from .triton.attention.mha import _resolve_implementation
 
