@@ -27,6 +27,7 @@ from ..jit.utils.torch_guard import torch_compile_guard
 from ..plugin import route as _route
 from ..utility import dtypes
 from .mha_fwd_policy import (
+    MHA_FWD_TRITON_BACKENDS,
     get_mha_fwd_tuned_backend,
     record_mha_fwd_selection,
     warn_declined_mha_fwd_row,
@@ -4392,8 +4393,13 @@ def _flash_attn_varlen_forward(
             return_softmax=return_softmax,
         )
 
-    if (selected_backend == "opus" and not can_impl_fmha_fwd_bf16_opus_varlen()) or (
-        selected_backend == "asm_v3" and not (gfx1250_asm or can_impl_fmha_v3_fwd())
+    if (
+        (selected_backend == "opus" and not can_impl_fmha_fwd_bf16_opus_varlen())
+        or (
+            selected_backend == "asm_v3" and not (gfx1250_asm or can_impl_fmha_v3_fwd())
+        )
+        # The key cannot tell whether cu_seqlens_k is cu_seqlens_q, which v4 needs.
+        or (selected_backend == "mha_v4" and not can_impl_fmha_v4_thd())
     ):
         warn_declined_mha_fwd_row(
             selected_backend,
@@ -4497,10 +4503,11 @@ def _flash_attn_varlen_forward(
             softmax_lse = softmax_lse.contiguous()
         S_dmask = torch.empty((0,), dtype=torch.float32, device=q.device)
         rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
-    elif selected_backend is None and can_impl_fmha_v4_thd():
+    elif selected_backend in (None, "mha_v4") and can_impl_fmha_v4_thd():
         # Packed self-attention documents on mha_v4's THD launcher. The backward needs only the
         # output and the LSE ([nhead_q, total_q], natural log), so it does not depend on which
         # launcher ran the forward.
+        record_mha_fwd_selection("mha_v4")
         mha_v4, bf16, q_tile = _mha_v4_thd_entry()
         thd_causal = causal or window_size_right == 0
         ret = mha_v4(
@@ -4559,8 +4566,6 @@ def _flash_attn_varlen_forward(
             # custom_build_args={"md_name": md_name, "blob_gen_cmd": blob_gen_cmd},
         )
     else:
-        record_mha_fwd_selection("ck")
-
         # Input validation for padded cumulative arrays if provided
         def _validate(name: str, t: torch.Tensor):
             assert t.dim() == 1, f"{name} must be 1D"
@@ -4576,11 +4581,14 @@ def _flash_attn_varlen_forward(
             _validate("cu_seqlens_q_padded", cu_seqlens_q_padded)
         if cu_seqlens_k_padded is not None:
             _validate("cu_seqlens_k_padded", cu_seqlens_k_padded)
+        # A ck row runs CK, the kernel the tuner timed; gfx950 inference
+        # otherwise runs FlyDSL here.
         fallback = (
             _gfx950_varlen_fwd
-            if _FMHA_ARCH == "gfx950" and not is_grad
+            if _FMHA_ARCH == "gfx950" and not is_grad and selected_backend != "ck"
             else mha_varlen_fwd
         )
+        record_mha_fwd_selection("flydsl" if fallback is _gfx950_varlen_fwd else "ck")
         if (
             fallback is _gfx950_varlen_fwd
             and type(q) is torch.Tensor
@@ -5477,10 +5485,11 @@ def flash_attn_varlen_func(
         cu_seqlens_k_padded = maybe_contiguous(cu_seqlens_k_padded)
         alibi_slopes = maybe_contiguous(alibi_slopes)
 
-    # gfx950 always tries its specialized kernels before FlyDSL.
+    # gfx950 always tries its specialized kernels before FlyDSL, unless a row
+    # pins FlyDSL.
     if (
         _FLYDSL_AVAILABLE
-        and not gfx950_varlen
+        and (not gfx950_varlen or tuned_backend == "flydsl")
         and not is_grad
         and tuned_backend in (None, "flydsl")
         and cu_seqlens_q_padded is None
@@ -5533,7 +5542,7 @@ def flash_attn_varlen_func(
         use_triton = not _FLYDSL_AVAILABLE or not gfx950_varlen
     else:
         use_triton = not ENABLE_CK
-    if use_triton:
+    if use_triton or tuned_backend in MHA_FWD_TRITON_BACKENDS:
         if has_all_descales:
             raise RuntimeError(
                 "The Triton varlen fallback does not support prequantized FP8 descales"
@@ -5542,6 +5551,19 @@ def flash_attn_varlen_func(
             flash_attn_varlen_func as flash_attn_varlen_func_triton,
         )
 
+        if tuned_backend is not None and tuned_backend not in MHA_FWD_TRITON_BACKENDS:
+            # gfx950 without FlyDSL sends every inference call to Triton.
+            warn_declined_mha_fwd_row(
+                tuned_backend,
+                batch=cu_seqlens_q.numel() - 1,
+                max_seqlen_q=int(max_seqlen_q),
+                max_seqlen_k=int(max_seqlen_k),
+                nhead_q=q.shape[-2],
+                hdim_q=q.shape[-1],
+                hdim_v=v.shape[-1],
+            )
+            tuned_backend = None
+        record_mha_fwd_selection(tuned_backend or "triton")
         if gfx950_inference:
             from .triton.attention.mha import _resolve_implementation
 
@@ -5619,8 +5641,13 @@ def flash_attn_varlen_func(
             block_table=block_table,
             out=None if gfx950_inference else out,
             sink=sink_ptr,
+            backend=tuned_backend,
         )
         if not gfx950_inference:
+            # Triton returns a tensor of its own, while a CK caller reads out.
+            if tuned_backend is not None and out is not None and result is not out:
+                out.copy_(result)
+                return out
             return result
         values = list(result) if isinstance(result, tuple) else [result]
         y = values[0]
