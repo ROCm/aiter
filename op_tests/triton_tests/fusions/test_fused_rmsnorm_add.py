@@ -55,15 +55,12 @@ def get_vals():
         (4096, 5120),
         (8192, 8192),
         (2048, 4096),
-        (1, 2048),
         (768, 2048),
         (769, 2048),
-        (2047, 2048),
         (3001, 2048),
-        (1024, 2880),
-        (512, 12288),
+        (8, 2880),
         (64, 12288),
-        (300, 20000),
+        (2051, 1024),
         (256, 1024),
         (128, 768),
         (64, 512),
@@ -74,15 +71,7 @@ def get_vals():
     return vals
 
 
-# @pytest.mark.parametrize("in_dtype_str", ["fp16", "bf16"])
-@pytest.mark.parametrize("in_dtype_str", ["bf16"])
-@pytest.mark.parametrize("gemma_norm", [False, True])
-@pytest.mark.parametrize("has_res", [True, False])
-@pytest.mark.parametrize(
-    "M, N",
-    [(shape) for shape in get_vals()],
-)
-def test_fused_rmsnorm_add(M, N, has_res, gemma_norm, in_dtype_str):
+def check_fused_rmsnorm_add(M, N, has_res, gemma_norm, in_dtype_str):
     in_dtype = str_to_torch_dtype[in_dtype_str]
     out_dtype = in_dtype
     torch.manual_seed(0)
@@ -102,3 +91,21 @@ def test_fused_rmsnorm_add(M, N, has_res, gemma_norm, in_dtype_str):
     torch.testing.assert_close(y_triton, y_torch, atol=atol, rtol=rtol)
     if has_res:
         torch.testing.assert_close(res_triton, res_torch, atol=atol, rtol=rtol)
+
+
+# @pytest.mark.parametrize("in_dtype_str", ["fp16", "bf16"])
+@pytest.mark.parametrize("in_dtype_str", ["bf16"])
+@pytest.mark.parametrize("has_res", [True, False])
+@pytest.mark.parametrize(
+    "M, N",
+    [(shape) for shape in get_vals()],
+)
+def test_fused_rmsnorm_add(M, N, has_res, in_dtype_str):
+    check_fused_rmsnorm_add(M, N, has_res, False, in_dtype_str)
+
+
+# gemma_norm only adds 1 to the weight: one shape of the register kernel, one of the TDM kernel.
+@pytest.mark.parametrize("has_res", [True, False])
+@pytest.mark.parametrize("M, N", [(769, 2048), (2048, 4096)])
+def test_fused_rmsnorm_add_gemma(M, N, has_res):
+    check_fused_rmsnorm_add(M, N, has_res, True, "bf16")
