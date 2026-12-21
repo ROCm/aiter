@@ -13,7 +13,7 @@ import torch
 
 import aiter
 from aiter import ActivationType, QuantType
-from aiter.ops.moe_limits import RUNTIME_SILU_LIMIT_QUANT_TYPES, normalize_swiglu_limit
+from aiter.ops.moe_limits import SWIGLU_DEFAULT_LIMIT, activation_clamp
 from aiter.utility import dtypes
 
 from ..policy import quant_remap
@@ -119,13 +119,13 @@ def torch_moe(
     return (out * topk_weight.view(B, -1, 1)).sum(dim=1).to(dtype)
 
 
-# temp workaround for swiglu
-def swiglu(x_glu, x_linear, alpha: float = 1.702, limit: float | None = 7.0):
-    if limit is None:
-        limit = 7.0
-    # Clamp the input values
-    x_glu = x_glu.clamp(min=None, max=limit)
-    x_linear = x_linear.clamp(min=-limit, max=limit)
+def swiglu(
+    x_glu, x_linear, alpha: float = 1.702, limit: float | None = SWIGLU_DEFAULT_LIMIT
+):
+    """The GPT-OSS SwiGLU, clamped at `limit` (None: not clamped)."""
+    if limit is not None:
+        x_glu = x_glu.clamp(min=None, max=limit)
+        x_linear = x_linear.clamp(min=-limit, max=limit)
     out_glu = x_glu * torch.sigmoid(alpha * x_glu)
     # Note we add an extra bias of 1 to the linear layer
     return out_glu * (x_linear + 1)
@@ -160,12 +160,12 @@ def torch_moe_stage1(
     situ_beta: float = 4.0,
     situ_linear_beta: float = 25.0,
 ):
+    """`swiglu_limit` is the caller's, read as `fused_moe` does
+    (`moe_limits.activation_clamp`): a SiLU one of None, 0 or inf does not clamp; a
+    Swiglu one of None or 0 clamps at 7.0 and inf does not; other activations and g1u0
+    calls ignore it."""
     quant_type = quant_remap.get(quant_type, quant_type)
-    if (
-        quant_type in RUNTIME_SILU_LIMIT_QUANT_TYPES
-        and activation == ActivationType.Silu
-    ):
-        swiglu_limit = normalize_swiglu_limit(swiglu_limit)
+    clamp = activation_clamp(ActivationType(activation), swiglu_limit)
     ctype = dtypes.fp32  # compute type
     B, _D = hidden_states.shape
     topk = topk_weight.shape[1]
@@ -286,12 +286,12 @@ def torch_moe_stage1(
     if use_g1u1:
         gate, up = out.split([inter_dim, inter_dim], dim=-1)
         if use_swiglu:
-            out = swiglu(gate, up, limit=swiglu_limit)
+            out = swiglu(gate, up, limit=clamp)
         elif use_situv2:
             out = situv2(gate, up, beta=situ_beta, linear_beta=situ_linear_beta)
         else:
-            if swiglu_limit:
-                gate, up = _clamp_swiglu_gate_up(gate, up, swiglu_limit)
+            if clamp is not None:
+                gate, up = _clamp_swiglu_gate_up(gate, up, clamp)
             out = torch_act(gate) * up
     else:
         out = torch_act(out)
@@ -315,6 +315,9 @@ def torch_moe_stage2(
     a2_scale=None,  # [expert]]'
     w2_bias=None,
     doweight=True,
+    post_gemm2_rms_weight=None,
+    post_gemm2_rms_eps=1e-6,
+    post_gemm2_rms_zero_centered=False,
 ):
     ctype = dtypes.fp32  # compute type
     E, model_dim, inter_dim = get_inter_dim(w1.shape, w2.shape)
@@ -423,6 +426,15 @@ def torch_moe_stage2(
             out[mask] = act_input
             if w2_bias is not None:
                 out[mask] = out[mask] + w2_bias[E_id].view(1, -1)
+    if post_gemm2_rms_weight is not None:
+        rms_weight = post_gemm2_rms_weight.view(1, 1, model_dim).to(ctype)
+        if post_gemm2_rms_zero_centered:
+            rms_weight = rms_weight + 1.0
+        # The scaled input is rounded to bf16 once before the RMS.
+        out = (out * rms_weight).to(dtypes.bf16).to(ctype)
+        out = out * torch.rsqrt(
+            out.square().mean(dim=-1, keepdim=True) + float(post_gemm2_rms_eps)
+        )
     if doweight:
         # In-place: out and topk_weights are both fp32 (ctype), so this is
         # numerically identical to `out = out * ...` but avoids allocating a
