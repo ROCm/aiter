@@ -2817,10 +2817,40 @@ def test_post_combine_norm_constructor_and_launchers(dry):
             {"routed": False, "small_m_mtprs": None, "post_combine_rmsnorm": True},
             "fused-only",
         ),
+        (
+            {"m31_full_a4w4": True, "post_combine_rmsnorm": True},
+            "cannot be combined with m31_full_a4w4",
+        ),
     )
     for patch, msg in bad:
         with pytest.raises(ValueError, match=msg):
             MegaMoEV2(**{**kw4, **patch}, **w4)
+
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import SmallMRuntime
+
+    m31_job = next(
+        j
+        for j in aot.production_jobs(quants=("a4w4",))
+        if j["world_size"] == 8 and j["model_dim"] == 6144 and j["mtpr"] == 512
+    )
+    m31_kw = aot._moe_kwargs(m31_job)
+    m31_w = aot._weights(m31_job, dry)
+    with pytest.raises(ValueError, match="cannot be combined with m31_full_a4w4"):
+        SmallMRuntime(
+            rank=m31_kw["rank"],
+            world_size=m31_kw["world_size"],
+            model_dim=m31_kw["model_dim"],
+            inter_dim=m31_kw["inter_dim"],
+            experts=m31_kw["experts"],
+            topk=m31_kw["topk"],
+            quant=m31_kw["quant"],
+            max_tok_per_rank=512,
+            swiglu_limit=m31_kw["swiglu_limit"],
+            act=m31_kw["act"],
+            m31_full_a4w4=True,
+            post_combine_rmsnorm=True,
+            **m31_w,
+        )
 
     pc = {
         "post_combine_rmsnorm": True,
@@ -2938,6 +2968,7 @@ def _pc_stub(*, mtpr=2048, model_dim=512, add_residual=False, quant_fp8=False):
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
 
     moe = object.__new__(MegaMoEV2)
+    moe._m31_full_a4w4 = False
     moe.post_gemm2_rmsnorm = moe.post_gemm2_rms_zero_centered = False
     moe.post_combine_rmsnorm, moe.post_combine_rms_zero_centered = True, False
     moe.post_combine_add_residual, moe.post_combine_quant_fp8 = add_residual, quant_fp8
@@ -3229,6 +3260,7 @@ def test_post_combine_norm_weight_alias_shared_out_and_stream(monkeypatch):
     # Thread 1: SmallMRuntime.forward resolves non-current fx.Stream via torch_stream for copy & launch.
     seen_streams = []
     rt_s = object.__new__(mega_moe_small_m.SmallMRuntime)
+    rt_s._m31_full_a4w4 = False
     rt_s.post_combine_rmsnorm = rt_s.post_combine_add_residual = False
     rt_s.post_combine_quant_fp8 = False
     rt_s.mtpr, rt_s.model_dim, rt_s.topk, rt_s.dev = 256, d, 6, torch.device("cpu")

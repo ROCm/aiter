@@ -115,6 +115,8 @@ class MegaMoEV2:
             raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
         self._m31_full_a4w4 = bool(m31_full_a4w4)
         if self._m31_full_a4w4:
+            if post_combine_rmsnorm:
+                raise ValueError("post_combine_rmsnorm cannot be combined with m31_full_a4w4")
             if not (quant == "a4w4" and routed and combine_wire in ("auto", "bf16")
                     and (world_size, model_dim, inter_dim, experts, topk) == M31_EP8_FUSED_LAYOUT
                     and not post_gemm2_rmsnorm and w1_gate_up == "interleaved"):

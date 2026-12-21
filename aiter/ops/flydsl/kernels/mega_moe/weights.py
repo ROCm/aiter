@@ -201,7 +201,15 @@ class SharedExpertInput:
 
 _F32_TINY = float(torch.finfo(torch.float32).tiny)
 _F32_MAX = float(torch.finfo(torch.float32).max)
-_SH_ATTRS = ("x_fp8", "x_scale", "gate_up", "gate_up_scale", "down", "down_scale")
+_SH_ATTRS = (
+    "x_fp8",
+    "x_scale",
+    "gate_up",
+    "gate_up_scale",
+    "down",
+    "down_scale",
+    "routed_fp4",
+)
 _WT_ATTRS = (
     ("w1", "_s1_w1"),
     ("w1_scale", "_s1_w1_scale"),
@@ -236,7 +244,7 @@ def validate_post_combine_flags(
 def shared_read_tensors(shared_in):
     if shared_in is None:
         return ()
-    return tuple((f"shared_in.{a}", getattr(shared_in, a)) for a in _SH_ATTRS)
+    return tuple((f"shared_in.{a}", getattr(shared_in, a, None)) for a in _SH_ATTRS)
 
 
 def weight_read_tensors(obj):

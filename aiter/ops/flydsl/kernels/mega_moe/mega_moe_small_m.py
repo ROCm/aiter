@@ -1503,6 +1503,7 @@ def compile_mega_moe_stage1(
         and bf16_rows_always and not (bf16_head_tokens or tok_done or g2_epi_lean or g2_wide_fp8)), (
         "m31_rows: the EP8 MiniMax-M3.1 A4W4 SwiGLU-OAI (limit 7) shared_in kernel at MTPR 256 / 512 on 256 CUs, "
         "BF16 GEMM2 rows through the wide epilogue")
+    assert not (FA4 and post_combine_norm), "m31_rows cannot be combined with post_combine_norm"
     A8_OPT = not a_fp4 or FA4
     # The FA4 schedules by rows a rank: 64 counts a token's routes before it sends the token's rows (cnt_first); 128
     # gives the hot expert runs at the XCD edges whole m-tiles; from 192 the wide kernel of 128-row m-tiles; 384 also
@@ -3525,6 +3526,8 @@ class SmallMRuntime:
             raise ValueError("m31_rank_xor requires full M3.1 A4W4")
         self._m31_rank_xor = tuple(m31_rank_xor) or (0, 0)
         if self._m31_full_a4w4:
+            if self.post_combine_rmsnorm:
+                raise ValueError("post_combine_rmsnorm cannot be combined with m31_full_a4w4")
             from .weights import m31_ep8_expert_order
 
             m31_ep8_expert_order(self._m31_rank_xor)
@@ -4074,6 +4077,8 @@ class SmallMRuntime:
             v41_shared = self.shared_in_ready(run_tokens, shared_in)
             if not v41_shared:
                 raise ValueError("shared_in: this call cannot compute the shared expert (see shared_in_ready)")
+        if self._m31_full_a4w4 and v41_shared != 1:
+            raise ValueError("full M3.1 A4W4 requires an MXFP8 shared expert")
         torch_s = torch_stream(stream)
         fx_stream = fx.Stream(torch_s.cuda_stream)
         shared_add = False
@@ -4090,8 +4095,6 @@ class SmallMRuntime:
         self._s1_disp = self.w2_dispatch_table(self.w2, self.w2_scale)
         # Ranks may use different token buckets in one call; an idle rank uses the 1-token bucket.
         if self._m31_full_a4w4:
-            if v41_shared != 1:
-                raise ValueError("full M3.1 A4W4 requires an MXFP8 shared expert")
             config = self._active_config = self.launch_config(
                 run_tokens, prepacked=getattr(shared_in, "routed_fp4", None) is not None)
         else:
