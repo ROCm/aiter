@@ -20,7 +20,8 @@ count: DeepSeek-V4-Pro (--network v4_pro: 8, 4 or 2 ranks; 8 also with --redunda
 (--network v41_flash_draft: 8, 4 or 2 ranks), Kimi-K2.6 (--network kimi_k26), Kimi-K3 (--network kimi_k3_route) and
 DeepSeek-R1 / V3 (--network r1_v3: R1 a4w4, V3 a8w4) on 8 ranks, GLM-5.2 (--network glm52) and MiniMax-M3.1
 (--network m31) on 8 or 4 ranks.
-With --quant a4w4 the instance has the same routes, their GEMM1 output FP8.
+With --quant a4w4 the instance has the same routes, their GEMM1 output FP8. The M3.1 EP8 A4W4 --shared-in-only check
+instead opts into packed FP4 at both routed GEMMs (m31_full_a4w4) and a fused MXFP8 shared expert.
 
 --suite ci (the CI run, 8 ranks): one production instance at a time, in one process, each call against the fp32
 reference (0.08 relL2, 0.25 for A4W4) on uneven ranks with an idle one, its rows those of a DEP8 decode step at a
@@ -53,9 +54,14 @@ with -1 slots.
     # an FP8 shared expert (shared_in) against routed + dense (bit for bit where the tiles reproduce the dense
     # kernels, else within their rounding), and timed; a network past its limits raises ValueError:
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network v41_flash --mtpr 4096 --shared-in-only
-    # MiniMax-M3.1 EP4 (SwiGLU-OAI), every built route on a BF16 combine wire:
+    # MiniMax-M3.1 EP4 / EP8 (SwiGLU-OAI), every built route on a BF16 combine wire; its SwiGLU-OAI shared expert
+    # (1x32 scales, the small-input route) within the dense chain's rounding; full A4W4 (m31_full_a4w4) on EP8:
     torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite routes --network m31 --mtpr 1024 \
         --combine-wire bf16 --check-time-acc --time-bs 104,144,152
+    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network m31 --mtpr 512 \
+        --combine-wire bf16 --shared-in-only
+    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network m31 --mtpr 512 \
+        --quant a4w4 --shared-in-only
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --max-tok-per-rank 16384 --quant a4w4 \
         --expect-large-m --bs-list 513,4096,8192,16384 --accuracy-max-bs 16384
     # V4.1-Flash EP4 with R=16 EPLB redundant experts (400 physical, 100 a rank; R per world size:
@@ -645,10 +651,12 @@ def _reference(
     situ_linear_beta=1.0,
     quantize=None,
     post_norm=None,
+    full_a4w4=False,
 ):
     """fp32 MoE output; ``quantize`` = (input, hidden) formats ("fp8" / "fp4") emulates the op's MX rounding of
-    its input and of the GEMM1 activation output (FP8 on every route). ``post_norm`` = (gain, eps): the output is
-    ``sum_k w_k * rms_norm(gain * y_k)`` over the valid slots k."""
+    its input and of the GEMM1 activation output (FP8 on every route; FP4 with ``full_a4w4``, which also rounds
+    the GEMM1 output and the unweighted GEMM2 rows to BF16 as m31_full_a4w4 does). ``post_norm`` = (gain, eps):
+    the output is ``sum_k w_k * rms_norm(gain * y_k)`` over the valid slots k."""
     x_all, token_counts = _all_gather_variable(x)
     weights_all, _ = _all_gather_variable(route_weights, token_counts)
     ids_all, _ = _all_gather_variable(ids, token_counts)
@@ -685,6 +693,8 @@ def _reference(
             up = situ_linear_beta * torch.tanh(up / situ_linear_beta)
             hidden = gate * up
         elif act == "swigluoai":
+            if full_a4w4:
+                gate, up = gate.bfloat16().float(), up.bfloat16().float()
             gate = gate.clamp(max=swiglu_limit)
             up = up.clamp(-swiglu_limit, swiglu_limit)
             hidden = gate * torch.sigmoid(1.702 * gate) * (up + 1)
@@ -702,8 +712,10 @@ def _reference(
             routes[rows, slots] = hidden @ w2.T
             del w1, w2, inp, hidden
             continue
-        out = (hidden @ w2.T) * weights_all[rows, slots, None]
-        partial.index_add_(0, rows, out)
+        out = hidden @ w2.T
+        if full_a4w4:
+            out = out.bfloat16().float()  # Unweighted BF16 return to the source.
+        partial.index_add_(0, rows, out * weights_all[rows, slots, None])
         del w1, w2, inp, hidden, out
     start = sum(token_counts[:rank])
     if post_norm is not None:
@@ -742,6 +754,7 @@ def _moe_reference(
         moe.situ_linear_beta,
         quantize,
         post_norm,
+        full_a4w4=moe._m31_full_a4w4,
     )
 
 
@@ -1454,6 +1467,7 @@ def _routes_instance(args, rank, world, device):
         large_m_state_slots=args.large_m_state_slots,
         small_m_mtprs=tuple(args.small_m_mtprs),
         combine_wire=args.combine_wire,
+        m31_full_a4w4=_m31_full_a4w4(args),
         **{k: v for k, v in net.items() if k != "logical_experts"},
     )
     if moe.small_m_mtpr != max(args.small_m_mtprs):
@@ -1955,11 +1969,15 @@ def _routes_timing(ctx, args):
 
 def _shared_in_expert(device, seed, net):
     """An FP8 shared expert of ``net``'s dims: (16, 16)-preshuffled E4M3 [gate | up] and down weights with 32x32-block
-    E8M0 scales. Returns (``shared_in(x)``: its SharedExpertInput for the rows ``x``, ``dense(s)``: its dense
-    launches on ``s`` (group-32 MXFP8 GEMMs, clamped SiLU-mul))."""
-    from aiter import silu_and_mul
+    E8M0 scales (act "swigluoai", MiniMax-M3.1's: 1x32, block_major_shared_scales' order for the kernels). Returns
+    (``shared_in(x)``: its SharedExpertInput for the rows ``x``, ``dense(s)``: its dense launches on ``s`` (group-32
+    MXFP8 GEMMs on the row-major scales, clamped SiLU-mul or SwiGLU-OAI))."""
+    from aiter import silu_and_mul, swiglu_and_mul
     from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
-    from aiter.ops.flydsl.kernels.mega_moe.weights import SharedExpertInput
+    from aiter.ops.flydsl.kernels.mega_moe.weights import (
+        SharedExpertInput,
+        block_major_shared_scales,
+    )
     from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale
 
     model_dim, inter_dim, limit = (
@@ -1967,6 +1985,7 @@ def _shared_in_expert(device, seed, net):
         net["inter_dim"],
         net["swiglu_limit"],
     )
+    oai = net.get("act") == "swigluoai"
     gen = torch.Generator(device=device).manual_seed(seed)
     e8 = dtypes.fp8_e8m0
 
@@ -1975,9 +1994,9 @@ def _shared_in_expert(device, seed, net):
             torch.float8_e4m3fn
         )
         scale = torch.randint(
-            117,
-            122,
-            (rows // 32, cols // 32),
+            122 if oai else 117,
+            126 if oai else 122,
+            (rows if oai else rows // 32, cols // 32),
             device=device,
             generator=gen,
             dtype=torch.uint8,
@@ -1986,6 +2005,9 @@ def _shared_in_expert(device, seed, net):
 
     gate_up, gate_up_scale = weight(2 * inter_dim, model_dim)
     down, down_scale = weight(model_dim, inter_dim)
+    # The dense GEMMs read the row-major scales, the kernels' SwiGLU-OAI tiles the block-major ones.
+    gu_scale = block_major_shared_scales(gate_up_scale) if oai else gate_up_scale
+    dn_scale = block_major_shared_scales(down_scale) if oai else down_scale
 
     def shared_in(x):
         if x.shape[0]:
@@ -2001,9 +2023,9 @@ def _shared_in_expert(device, seed, net):
             x_fp8=x_fp8,
             x_scale=x_scale.view(e8),
             gate_up=gate_up,
-            gate_up_scale=gate_up_scale,
+            gate_up_scale=gu_scale,
             down=down,
-            down_scale=down_scale,
+            down_scale=dn_scale,
         )
 
     def dense(s):
@@ -2018,7 +2040,10 @@ def _shared_in_expert(device, seed, net):
         mid = torch.empty(
             (s.x_fp8.shape[0], inter_dim), dtype=dtypes.bf16, device=device
         )
-        silu_and_mul(mid, gu, limit)
+        if oai:
+            swiglu_and_mul(mid, gu)
+        else:
+            silu_and_mul(mid, gu, limit)
         mid_fp8, mid_scale = per_1x32_mx_quant(mid, quant_mode="fp8")
         return gemm_a8w8_blockscale(
             mid_fp8,
@@ -2057,7 +2082,8 @@ def _mismatches(a, b):
 
 def _shared_in_exact(moe, n):
     """Whether forward(shared_in=) of ``n`` rows gives routed + dense bit for bit: the dense tuned gate_up kernel's
-    split is one the tiles reproduce (shared_expert.dense_gate_up_ksplit) and its down kernel unsplit.
+    split is one the tiles reproduce (shared_expert.dense_gate_up_ksplit) and its down kernel unsplit; never for
+    the SwiGLU-OAI tiles (unsplit, the kernel's own rounding).
     """
     from aiter.ops.flydsl.kernels.mega_moe.shared_expert import (
         SHARED_KSPLITS,
@@ -2065,7 +2091,8 @@ def _shared_in_exact(moe, n):
     )
 
     return (
-        dense_kernel_ksplit(n, 2 * moe.inter_dim, moe.model_dim) in SHARED_KSPLITS
+        moe.act != "swigluoai"
+        and dense_kernel_ksplit(n, 2 * moe.inter_dim, moe.model_dim) in SHARED_KSPLITS
         and dense_kernel_ksplit(n, moe.model_dim, moe.inter_dim) == 1
     )
 
@@ -2074,20 +2101,13 @@ def _routes_shared_in(ctx, args):
     """shared_in: forward(shared_in=S) == forward() + dense(S), and with zero routing weights == dense(S), on every
     route and rank count (uneven and idle ranks), computed in the kernels: bit for bit where the tiles reproduce the
     dense kernels (_shared_in_exact), else forward(shared_in=S) == forward() + the zero-weight output bit for bit and
-    that output (the shared expert alone) within _SHARED_IN_RTOL of dense(S); every output finite. A network past
-    the shared expert's limits (shared_in_limit_violation) raises ValueError on every rank. Times the call against
-    routed + dense."""
-    from aiter.ops.flydsl.kernels.mega_moe.weights import shared_in_limit_violation
-
+    that output (the shared expert alone) within _SHARED_IN_RTOL of dense(S); every output finite. A call whose
+    route is past the shared expert's limits (MegaMoEV2.shared_in_violation: a network past them, or the
+    large-input route of the SwiGLU-OAI one) raises ValueError on every rank. Times the call against routed + dense.
+    """
     moe, rank, world, device = ctx.moe, ctx.rank, ctx.world, ctx.device
     experts = ctx.net["experts"]
     shared_in, dense = _shared_in_expert(device, args.seed + 5, ctx.net)
-    violation = shared_in_limit_violation(
-        model_dim=moe.model_dim,
-        inter_dim=moe.inter_dim,
-        act=ctx.net.get("act", "silu"),
-        swiglu_limit=moe.swiglu_limit,
-    )
     rows_cases = [
         [8] * world,
         [64] * world,
@@ -2101,8 +2121,11 @@ def _routes_shared_in(ctx, args):
             [min(2048, moe.mtpr)] * world,
             ([min(4096, moe.mtpr), 0, 777, 3] * 2)[:world],
         ]
-    if violation is not None:
-        rows_cases = rows_cases[:1]
+    rows_cases = [rows for rows in rows_cases if max(rows) <= moe.mtpr]
+    # The limit each case's route names (the same on every rank), None where it computes shared_in.
+    violations = [moe.shared_in_violation(max(rows)) for rows in rows_cases]
+    if all(violations):
+        rows_cases, violations = rows_cases[:1], violations[:1]
     ctx.bind(0, 0)
     bad = exact_calls = close_calls = raised = 0
     worst = 0.0
@@ -2121,7 +2144,7 @@ def _routes_shared_in(ctx, args):
             force_padding_boundary=False,
         )
         x, w, ids = x[:n].contiguous(), w[:n].contiguous(), ids[:n].contiguous()
-        if violation is not None:
+        if violations[i] is not None:
             try:
                 moe.forward(x, w, ids, max_tokens=max_tokens, shared_in=shared_in(x))
             except ValueError:
@@ -2158,21 +2181,23 @@ def _routes_shared_in(ctx, args):
     bad, exact_calls, close_calls, raised = (int(v) for v in totals.tolist())
     worst_t = torch.tensor([worst], device=device)
     dist.all_reduce(worst_t, op=dist.ReduceOp.MAX)
-    if violation is not None:
-        ok = raised == world
+    refused = sum(v is not None for v in violations)
+    if refused:
+        ok = raised == world * refused
         if rank == 0:
             print(
-                f"[SHARED_IN] past the limits ({violation}): ValueError on {raised}/{world} ranks "
-                f"{'PASS' if ok else 'FAIL'}",
+                f"[SHARED_IN] {refused} case(s) past the limits ({next(v for v in violations if v)}): ValueError on "
+                f"{raised}/{world * refused} rank calls {'PASS' if ok else 'FAIL'}",
                 flush=True,
             )
         if not ok:
             ctx.failures.append("shared_in")
+    if refused == len(rows_cases):
         return
     ok = bad == 0
     if rank == 0:
         print(
-            f"[SHARED_IN] cases={len(rows_cases)} bit-exact rank calls={exact_calls} rank calls within "
+            f"[SHARED_IN] cases={len(rows_cases) - refused} bit-exact rank calls={exact_calls} rank calls within "
             f"{_SHARED_IN_RTOL} relL2={close_calls} (worst {worst_t.item():.2e}) failures={bad} "
             f"{'PASS' if ok else 'FAIL'}",
             flush=True,
@@ -2180,7 +2205,7 @@ def _routes_shared_in(ctx, args):
     if not ok:
         ctx.failures.append("shared_in")
     for n in args.shared_in_time_bs:
-        if n > moe.mtpr:
+        if n > moe.mtpr or moe.shared_in_violation(n) is not None:
             continue
         x, w, ids = _make_inputs(
             n,
@@ -2219,6 +2244,53 @@ def _routes_shared_in(ctx, args):
             )
 
 
+def _m31_full_a4w4(args):
+    """The M3.1 EP8 A4W4 --shared-in-only instance opts into m31_full_a4w4 (MegaMoEV2)."""
+    return args.network == "m31" and args.quant == "a4w4" and args.shared_in_only
+
+
+def _check_m31_full_a4w4(ctx, args):
+    """Full M3.1 A4W4: every supported balanced row count of the built capacities, from the BF16 rows and from
+    pack_m31_routed_fp4's (the same output), with -1 slots carrying NaN weights, against the FP4 reference plus
+    the dense shared expert."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import M31_A4_CAPACITY
+    from aiter.ops.flydsl.kernels.mega_moe.weights import pack_m31_routed_fp4
+
+    moe = ctx.moe
+    make_shared, dense = _shared_in_expert(ctx.device, args.seed + 5, ctx.net)
+    cases = [
+        n
+        for n, cap in M31_A4_CAPACITY.items()
+        if n <= moe.mtpr and cap in moe._bundle_plan.small_m_mtprs
+    ]
+    if not cases:
+        raise ValueError("no supported M3.1 EP8 A4W4 shape for these capacities")
+    ctx.bind(0, 0)
+    for n in cases:
+        x, w, ids = _ci_inputs(
+            ctx, [n] * ctx.world, args.seed + n, hot=n == 384, invalid=True
+        )
+        routed = _moe_reference(moe, x, w, ids, ctx.refw[0], quantize=("fp4", "fp4"))
+        shared = make_shared(x)
+        ref = routed + dense(shared).float()
+        inline = moe.forward(x, w, ids, max_tokens=n, shared_in=shared).clone()
+        shared.routed_fp4 = pack_m31_routed_fp4(x)
+        packed = moe.forward(x, w, ids, max_tokens=n, shared_in=shared)
+        rel = _rel_l2(packed, ref)
+        # Collectives: every rank runs each of them.
+        same = _all_ranks(torch.equal(inline, packed), ctx.device)
+        bad_rows = _mismatched_rows(packed, ref)
+        ok = same and 0 <= rel < 0.02 and not bad_rows
+        if ctx.rank == 0:
+            print(
+                f"[M31_FULL_A4W4] rows={n} relL2={rel:.3e} packed==bf16 input={same} "
+                f"{'PASS' if ok else 'FAIL'}",
+                flush=True,
+            )
+        if not ok:
+            ctx.failures.append(f"m31 full a4w4 rows={n}")
+
+
 def _shared_in_applies(args):
     """The [SHARED_IN] check runs on every network (one past the shared expert's limits must raise), not on
     --time-only."""
@@ -2245,7 +2317,9 @@ def _run_routes(args, rank, world, device):
             ctx.failures.append("combine wire")
     if args.redundant and not args.time_only:
         _routes_replicas(ctx, args)
-    if _shared_in_applies(args):
+    if _m31_full_a4w4(args):
+        _check_m31_full_a4w4(ctx, args)
+    elif _shared_in_applies(args):
         _routes_shared_in(ctx, args)
     if args.shared_in_only:
         _barrier()
@@ -2953,7 +3027,7 @@ def main():
     routes.add_argument(
         "--shared-in-only",
         action="store_true",
-        help="only the shared_in check (against routed + dense) and its timing",
+        help="only the shared_in check (against routed + dense) and its timing (M3.1 EP8 A4W4: full FP4, both input formats)",
     )
     routes.add_argument(
         "--shared-in-time-bs", type=_int_list, default=[8, 64, 256, 512, 4096]

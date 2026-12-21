@@ -7092,6 +7092,15 @@ class LargeMRuntime:
         }
         return gemm1, kw
 
+    def _shared_limits(self) -> dict:
+        """shared_in_limit_violation's arguments of this runtime's kernel (the large-input one)."""
+        return {"model_dim": self.model_dim, "inter_dim": self.inter_dim, "act": self.act,
+            "swiglu_limit": self.swiglu_limit, "large_input": True}
+
+    def shared_in_violation(self) -> str | None:
+        """The limit of the in-kernel shared expert this runtime breaks (shared_in_limit_violation), None if none."""
+        return shared_in_limit_violation(**self._shared_limits())
+
     def prepare_shared_in(self) -> None:
         """Make this runtime serve forward(shared_in=), once: allocate the workspace of the shared_fused configs'
         kernels (rank-local: the sync words and the shared expert's activation, in m-tiles of up to 128 rows) and have
@@ -7099,9 +7108,7 @@ class LargeMRuntime:
         it cannot allocate (RuntimeError). ValueError past shared_in_limit_violation's limits."""
         if self._shared_ready:
             return
-        violation = shared_in_limit_violation(
-            model_dim=self.model_dim, inter_dim=self.inter_dim, act=self.act, swiglu_limit=self.swiglu_limit
-        )
+        violation = self.shared_in_violation()
         if violation is not None:
             raise ValueError(f"shared_in: {violation}")
         if torch.cuda.is_current_stream_capturing():
@@ -7169,8 +7176,7 @@ class LargeMRuntime:
             x_bf16, wts, topk_ids, max_rows=self.mtpr, model_dim=self.model_dim, topk=self.topk, device=self.dev
         )
         if shared_in is not None:
-            violation = shared_in.violation(run_tokens, model_dim=self.model_dim, inter_dim=self.inter_dim,
-                act=self.act, swiglu_limit=self.swiglu_limit, device=self.dev)
+            violation = shared_in.violation(run_tokens, **self._shared_limits(), device=self.dev)
             if violation is not None:
                 raise ValueError(f"shared_in: {violation}")
             self.prepare_shared_in()

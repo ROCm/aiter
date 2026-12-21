@@ -157,6 +157,7 @@ TUNED_LAYOUTS = frozenset(
             for layout in V41_FLASH_DRAFT_LAYOUTS
         ),
         M31_FUSED_LAYOUT,
+        M31_EP8_FUSED_LAYOUT,
         K3_FUSED_LAYOUT,
         M31_EP8_FUSED_LAYOUT,
         GLM52_FUSED_LAYOUT,
@@ -397,7 +398,8 @@ class Gemm1Knobs:
     shared_dispatch_xcd: bool = False
     # Small-input fused kernel computing the shared expert: its (m-tile rows, activation columns of a
     # GEMM1 unit, hidden columns of a GEMM2 unit) for calls of at least a tile's rows (() or fewer rows:
-    # shared_expert.default_shared_tile). 128-row m-tiles read the shared weights half as often.
+    # shared_expert.default_shared_tile). 128-row m-tiles read the shared weights half as often. The SwiGLU-OAI
+    # shared expert takes it at any rows.
     shared_tile: tuple = ()
     # Small-input fused kernel: a route takes its place among its own rank's routes to its expert from a rank-local
     # counter (no remote fetch-add per route), an expert's slots are grouped by source rank, and each source adds
@@ -647,6 +649,54 @@ class Gemm1Knobs:
     # tile at about the same time; bit 4: such grouped units read their weights through the cache. Only the order
     # and the weights' cache policy change, not what a tile computes (0: m-major).
     en_order: int = 0
+    # Small-input fused kernel, the arrive dispatch: every rank's owner CTA sends its per-expert route counts ahead
+    # of the rows, the plan comes from those count headers, and a GEMM1 unit issues its first weight loads, then
+    # waits for the arrival words of its own rows and reads their srcmap words past the caches; no producer
+    # publishes a source flag. Changes what the ranks exchange: every bucket of a layout sets the same value; needs
+    # tok_counters.
+    arrive: bool = False
+    # Small-input fused kernel with two CTAs a CU (grid_mult 2): a CU's second CTA takes units only when its XCD's
+    # GEMM1 slice has more than pair_gate units, so a launch of few units runs them one a CU (0: always).
+    pair_gate: int = 0
+    # Small-input shared_in kernel: a CTA runs the shared GEMM2 units between its routed GEMM1 and GEMM2 units
+    # instead of after them. Rank-local.
+    sh_g2_pre: bool = False
+    # The fields below: the small-input arrive kernel with BF16 rows and no tok_done (compile_mega_moe_small_m
+    # checks). Rank-local; none changes an address, a product or a row's K order.
+    # routed_ring: (pf1, nb1, pf2, nb2), the weight lead and ring stages of the routed GEMM1 / GEMM2 bodies of
+    # 32 / 64-row m-tiles (full and half height), instead of the kernel's; () keeps them.
+    routed_ring: tuple = ()
+    # w_reuse: the weight cache policy of the full-height GEMM1 / GEMM2 bodies by reuse instead of by the plan's
+    # cached_w: through the cache iff the m-tile's expert has more than one m-tile (its weight tile is read
+    # again), streamed otherwise. Needs a streaming b_nt (gemm1.b_nt != 0).
+    w_reuse: bool = False
+    # half_trim: 64-row m-tiles; the half-height GEMM2 body (at most 32 rows) stages and scatters a 32-row tile
+    # instead of 64 rows with zero accumulators for rows 32..63.
+    half_trim: bool = False
+    # tile16: 32-row m-tiles; an m-tile of at most 16 rows runs 16-row GEMM1 / GEMM2 bodies: the 32-row body's
+    # ring, DMA, weight loads (same policy) and K order with the first row tile's MFMAs only, no activation /
+    # quantization / store of rows 16..31 and a 16-row (wide BF16) GEMM2 epilogue.
+    tile16: bool = False
+    # xcd_seam: an XCD's slice of the GEMM1 unit space ends 8 units earlier when it is more than 64 units and ends
+    # exactly at the end of the first m-tile of an expert with two more m-tiles on the next XCD; those 8 units run
+    # there, next to the expert's other m-tiles (the same weight columns). Both XCDs derive the end from the equal
+    # cut and the plan; the units, rows, counts and ready epochs are the same.
+    xcd_seam: bool = False
+    # sh_shard (shared_in launch of 32-row shared m-tiles, 256 CUs): the shared expert's GEMM1 unit claims go
+    # through 8 claim heads instead of the rank's one: a CTA of shard s = block id & 7 takes the units s, s + 8,
+    # s + 16 .. The units, their order of waits and results are the same; the shared GEMM2 claims are as they were.
+    sh_shard: bool = False
+    # sh_g1_map (shared_in launch with shared_dispatch_xcd on 5 XCDs, 128-row shared m-tiles, the 256-token
+    # capacity): only the CTAs of the CUs without a producer run the shared expert's GEMM1 units; 1: by group
+    # tickets (3 claim heads); 2: one unit a CTA by its block id, no claim. The units and results are the same.
+    sh_g1_map: int = 0
+    # head_uniform and tile16 hold on this config's shared_in launches only (the kernel that computes the shared
+    # expert too); its launches without shared_in run without them.
+    shared_in_only: bool = False
+    # Nonzero only for the balanced M3.1 EP8 MXFP4 protocol. All ranks
+    # agree on the row count and whether dispatch reads packed FP4 rows.
+    m31_rows: int = 0
+    m31_prepacked: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -2223,6 +2273,8 @@ def _tune_a4w4_small(
         return _tune_a4w4_v4_pro_small(config, bucket)
     if layout == V41_FLASH_EP8_LAYOUT:
         return _tune_v41_flash_ep8_a4w4_small(config, bucket)
+    if layout == M31_EP8_LAYOUT:
+        return _with_bucket_knobs(config, _M31_EP8_A4W4_SMALL_KNOBS.get(bucket))
     return config
 
 
@@ -2394,6 +2446,227 @@ _DRAFT_LARGE_TUNE_LAYOUTS = {
 # 1388 -> 1230 us, 4096 2041 -> 1655 us, 8192 4183 -> 3257 us; at 2048 the ordered rows lose
 # (850 -> 931 us).
 EP2_DRAFT_BIG_TOKENS = 3072
+
+
+# The shared expert's producers on whole XCDs (the shared GEMM1 units run on the other XCDs' CUs from the kernel's
+# entry) and its 128-row m-tiles.
+_M31_SH_XCD = {
+    "shared_dispatch_cu": 160,
+    "shared_dispatch_xcd": True,
+    "shared_tile": (128, 64, 128),
+}
+_M31_RING = (2, 4, 2, 4)
+_M31_SH_FIRST = {"head_uniform": True, "sh_g2_pre": True}
+# Per-bucket small-input knobs of MiniMax-M3.1 A8W4 on top of _tune_m31_ep4_small / _tune_m31_ep8_small, with the
+# arrive dispatch on every bucket (_tune_m31_a8w4_small). Rank-local knobs only (who runs a unit and in which order,
+# the bodies' heights, rings and weight cache policy, the combine's flag order, a 1-token rank's combine wait): none
+# changes a product or a row's K order.
+# The 1-token bucket is also that of a rank without rows (fewer requests than ranks): its combine waits for the
+# flags, not the per-token counters, and its GEMM2 epilogue keeps the LDS round trip. EP8 runs it two CTAs a CU too,
+# the second taking units only past 32 of its XCD (pair_gate). Measured on gfx950 on top of the tables without
+# them (in-kernel SwiGLU-OAI shared expert, 8 rows a request, 1 .. 256 requests): EP8 1.03-1.05x at 1 request and
+# 1.13x at 4 uniform requests, the other points of both layouts within 2%. The 8-row bucket (1 .. 4 requests at EP4,
+# 1 .. 8 at EP8) dispatches from 192 CUs at EP4 and shards the shared expert there, lets GEMM1 follow the cached
+# weights at both, and runs EP8's routed units on the ring without the shared-first head: 1.0-1.15x at EP4 and
+# 1.0-1.09x at EP8 over the entries before, each point at most 0.2% slower.
+_M31_A8W4_SMALL_KNOBS = {
+    M31_EP4_LAYOUT: {
+        # 1 token and idle ranks: two CTAs a CU, the second one idle on a launch of few units.
+        1: {
+            "gemm1": {"grid_mult": 2, "waves_per_eu_hint": 2, "num_dispatch_cu": 32},
+            "gemm1_knobs": {"pair_gate": 28, "tok_done": False, "g2_epi_lean": 0},
+            "gemm2_knobs": {"comb_flag_first": True},
+        },
+        8: {
+            "gemm1": {"b_nt": 2, "num_dispatch_cu": 192},
+            "gemm1_knobs": {
+                **_M31_SH_FIRST,
+                "routed_ring": _M31_RING,
+                "tile16": True,
+                "sh_shard": True,
+                "g1_cache_follow": True,
+            },
+            "gemm2_knobs": {"comb_flag_first": True},
+        },
+        16: {
+            "gemm1": {"b_nt": 2},
+            "gemm1_knobs": {**_M31_SH_FIRST, "sh_shard": True},
+            "gemm2_knobs": {"comb_flag_first": True},
+        },
+        32: {
+            "gemm1_knobs": {**_M31_SH_FIRST, "sh_shard": True, "epi_tight": 19},
+            "gemm2_knobs": {"early_k": 2, "early_p": 8, "comb_flag_first": True},
+        },
+        64: {
+            "gemm1_knobs": {**_M31_SH_FIRST, "shared_tile": (64, 64, 128)},
+            "gemm2_knobs": {"early_k": 2, "early_p": 8, "comb_flag_first": True},
+        },
+        128: {
+            "gemm1": {"b_nt": 3},
+            "gemm1_knobs": {
+                **_M31_SH_XCD,
+                "shared_dispatch_cu": 96,
+                "en_order": 7,
+                "w_reuse": True,
+            },
+            "gemm2_knobs": {"early_k": 0},
+        },
+        256: {
+            "gemm1_knobs": {
+                **_M31_SH_XCD,
+                "head_uniform": True,
+                "en_order": 7,
+                "routed_ring": _M31_RING,
+            },
+        },
+        # 128-row routed m-tiles with two CTAs a CU and 128-column GEMM2 units: an expert of 65..128 rows is one
+        # m-tile, whose units read their weight tile once.
+        512: {
+            "gemm1": {"sort_block_m": 128},
+            "gemm2": {"block_n": 128},
+            "gemm1_knobs": {
+                **_M31_SH_XCD,
+                "shared_dispatch_cu": 128,
+                "head_uniform": True,
+                "g1_cache_follow": True,
+            },
+            "gemm2_knobs": {"early_k": 0, "early_p": 0},
+        },
+    },
+    M31_EP8_LAYOUT: {
+        1: {
+            "gemm1": {"grid_mult": 2, "waves_per_eu_hint": 2},
+            "gemm1_knobs": {"pair_gate": 32, "tok_done": False, "g2_epi_lean": 0},
+            "gemm2_knobs": {"comb_flag_first": True},
+        },
+        8: {
+            "gemm1_knobs": {
+                "routed_ring": _M31_RING,
+                "tile16": True,
+                "sh_shard": True,
+                "shared_in_only": True,
+                "g1_cache_follow": True,
+            }
+        },
+        16: {
+            "gemm1_knobs": {**_M31_SH_FIRST, "sh_shard": True},
+            "gemm2_knobs": {"comb_flag_first": True},
+        },
+        32: {
+            "gemm1": {"sort_block_m": 32},
+            "gemm1_knobs": {
+                "en_order": 7,
+                "sh_g2_pre": True,
+                "tile16": True,
+                "sh_shard": True,
+            },
+            "gemm2_knobs": {"comb_flag_first": True},
+        },
+        64: {
+            "gemm1": {"num_dispatch_cu": 96},
+            "gemm1_knobs": {
+                "en_order": 7,
+                "w_reuse": True,
+                "routed_ring": _M31_RING,
+                "half_trim": True,
+                "sh_shard": True,
+            },
+        },
+        128: {
+            "gemm1_knobs": {
+                "head_uniform": True,
+                "en_order": 7,
+                "shared_tile": (128, 64, 128),
+                "g1_cache_follow": True,
+                "w_reuse": True,
+                "routed_ring": _M31_RING,
+                "half_trim": True,
+                "xcd_seam": True,
+            },
+        },
+        256: {
+            "gemm1_knobs": {
+                **_M31_SH_XCD,
+                "en_order": 7,
+                "w_reuse": True,
+                "routed_ring": _M31_RING,
+                "half_trim": True,
+            },
+        },
+        # 64-row shared m-tiles: the 128-row tile's kernel spills registers here.
+        512: {"gemm1_knobs": {"shared_tile": (64, 64, 128)}},
+    },
+}
+# Per-bucket small-input knobs of EP8 MiniMax-M3.1 A4W4 on top of _tune_m31_ep8_small, rank-local as
+# _M31_A8W4_SMALL_KNOBS: the combine's flag order, GEMM1 following the cached weights and, from 64 rows a rank, the
+# expert order 7. Measured on gfx950 (8 rows a request, uniform and hot-expert routes): 1.01x at 8 .. 32 rows a
+# rank, 1.02-1.09x at 64 .. 256.
+_M31_EP8_A4W4_SMALL_KNOBS = {
+    bucket: {
+        "gemm1_knobs": {
+            "g1_cache_follow": True,
+            **({"en_order": 7} if bucket >= 64 else {}),
+        },
+        "gemm2_knobs": {"comb_flag_first": True},
+    }
+    for bucket in (8, 16, 32, 64, 128, 256)
+}
+# The shared GEMM1 unit map (Gemm1Knobs.sh_g1_map) of the 256-token bucket at the 256-token capacity.
+_M31_SH_G1_MAP = {M31_EP4_LAYOUT: 2, M31_EP8_LAYOUT: 1}
+
+
+def _tune_m31_a8w4_small(
+    config: MegaMoEConfig, layout: tuple, bucket: int, mtpr: int
+) -> MegaMoEConfig:
+    """MiniMax-M3.1 A8W4 small-input kernel (EP4 / EP8): the layout's tune with the arrive dispatch (every bucket:
+    a launch protocol) and the bucket's _M31_A8W4_SMALL_KNOBS entry."""
+    assert config.gemm1_knobs.tok_counters, "arrive needs the tok_counters protocol"
+    config = _with_bucket_knobs(config, _M31_A8W4_SMALL_KNOBS[layout].get(bucket))
+    knobs = replace(config.gemm1_knobs, arrive=True)
+    if (bucket, mtpr) == (256, 256):
+        knobs = replace(knobs, sh_g1_map=_M31_SH_G1_MAP[layout])
+    return replace(config, gemm1_knobs=knobs)
+
+
+# Actual input rows per rank -> required small-input capacity.
+M31_A4_CAPACITY = {64: 256, 128: 256, 192: 256, 256: 256, 320: 512, 384: 512, 512: 512}
+
+
+def m31_a4_config(base: MegaMoEConfig, rows: int, *, prepacked=False) -> MegaMoEConfig:
+    """Full MXFP4 routed GEMMs on the M3.1 EP8 arrival schedule, with MXFP8 shared."""
+    if rows not in M31_A4_CAPACITY:
+        raise ValueError(f"unsupported M3.1 EP8 A4W4 rows per rank: {rows}")
+    k = base.gemm1_knobs
+    if not (k.arrive and k.bf16_rows_always and k.tok_counters and not k.tok_done):
+        raise ValueError("M3.1 EP8 A4W4 requires the BF16-return arrival protocol")
+    # Every return is BF16 and there is no early consumer of the head rows.
+    k = replace(k, m31_rows=rows, m31_prepacked=prepacked, bf16_head_tokens=0)
+    if rows < 192:
+        return replace(base, gemm1_knobs=k)
+
+    # Wider M tiles reuse the same expert's weight stripe across more rows.
+    # Halve GEMM2 N to keep two workgroups resident per CU.
+    return replace(
+        base,
+        gemm1=replace(base.gemm1, sort_block_m=128),
+        gemm2=replace(base.gemm2, block_m=128, block_n=128),
+        gemm1_knobs=replace(
+            k,
+            shared_dispatch_cu=96 if rows == 512 else 128,
+            shared_dispatch_xcd=True,
+            shared_tile=(128, 64, 128),
+            g1_cache_follow=True,
+            w_reuse=True,
+            routed_ring=(),
+            half_trim=False,
+            en_order=0,
+            sh_g2_pre=True,
+            sh_g1_map=2,
+        ),
+        gemm2_knobs=replace(base.gemm2_knobs, early_k=0, early_p=0),
+    )
+
+
 # Per-bucket small-input knobs of EP8 DeepSeek-R1 / V3 (A8W4 and A4W4) on top of the EP8 V4.1-Flash tune it takes
 # (_tune_v41_flash_ep8_small): bucket -> group -> field -> value. Every knob is rank-local (unit order, store and
 # reducer schedule, GEMM1 pair units, GEMM2 stealing), so the outputs are those of the tune without the table, bit
@@ -2696,6 +2969,8 @@ def _layout_fused_config(
         config = _tune_a4w4_small(config, layout, bucket)
     elif layout == V41_FLASH_EP8_LAYOUT:
         config = _tune_v41_flash_ep8_a8w4_small(config, bucket)
+    elif quant == "a8w4" and layout in _M31_A8W4_SMALL_KNOBS:
+        config = _tune_m31_a8w4_small(config, layout, bucket, mtpr)
     if layout == V41_FLASH_EP8_LAYOUT and (bucket, mtpr) == (256, 512):
         config = _tune_v41_flash_ep8_small_256_of_512(
             config,

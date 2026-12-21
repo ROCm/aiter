@@ -47,24 +47,26 @@ def _increment_i32(buffer, index):
 
 
 def _dispatch_dtype(a_dtype: str) -> torch.dtype:
-    """Payload row dtype of the GEMM1 A dtype (the GEMM1 output and GEMM2 stay FP8 for both)."""
+    """Payload row dtype of the GEMM1 A dtype (the GEMM1 output and GEMM2 stay FP8 for both, but for the small-input
+    kernel's m31_full_a4w4)."""
     return torch.float4_e2m1fn_x2 if a_dtype == "fp4" else torch.float8_e4m3fn
 
 
-def gemm1_output_nbytes(rows, inter_dim):
-    """Bytes of the FP8 GEMM1 output for ``rows`` routed rows and of its scale buffer."""
+def gemm1_output_nbytes(rows, inter_dim, a_dtype="fp8"):
+    """Bytes of the GEMM1 output (FP8, or packed FP4) for ``rows`` routed rows and of its scale buffer."""
+    out = rows * (inter_dim // 2 if a_dtype == "fp4" else inter_dim)
     prows = ceildiv(rows, 256) * 256
     pcols = ceildiv(inter_dim // 32, 8) * 8
-    return rows * inter_dim, prows * pcols + inter_dim
+    return out, prows * pcols + inter_dim
 
 
-def gemm1_output_buffers(rows, inter_dim, device, arena=None):
-    """FP8 GEMM1 output ``[rows, inter_dim]`` and its scale buffer.
+def gemm1_output_buffers(rows, inter_dim, device, a_dtype="fp8", arena=None):
+    """GEMM1 output ``[rows, inter_dim]`` (FP8, or packed FP4) and its scale buffer.
 
     ``arena``: (output bytes, scale bytes) uint8 tensors to view instead of
     allocating, shared by routes whose calls never overlap.
     """
-    out_bytes, osd_bytes = gemm1_output_nbytes(rows, inter_dim)
+    out_bytes, osd_bytes = gemm1_output_nbytes(rows, inter_dim, a_dtype)
     if arena is None:
         out = torch.zeros(out_bytes, dtype=torch.uint8, device=device)
         osd = torch.zeros(osd_bytes, dtype=torch.uint8, device=device)
@@ -72,7 +74,11 @@ def gemm1_output_buffers(rows, inter_dim, device, arena=None):
         if out_bytes > arena[0].numel() or osd_bytes > arena[1].numel():
             raise ValueError("the GEMM1 output arena is smaller than this route needs")
         out, osd = arena[0][:out_bytes], arena[1][:osd_bytes]
-    return out.view(rows, inter_dim).view(torch.float8_e4m3fn), osd
+    out = out.view(rows, out_bytes // rows)
+    return (
+        out.view(torch.float4_e2m1fn_x2 if a_dtype == "fp4" else torch.float8_e4m3fn),
+        osd,
+    )
 
 
 def _validate_dispatch_capacity(

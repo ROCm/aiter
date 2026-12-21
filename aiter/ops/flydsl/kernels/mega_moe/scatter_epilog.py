@@ -357,18 +357,18 @@ def _scatter_fp8_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW,
 
 # fmt: off
 def _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW, npes, topk, log2_max_tok,
-    mask_max_tok, recv_cap, token_nbytes, meta, c_pitch, spread=False):
+    mask_max_tok, recv_cap, token_nbytes, meta, c_pitch, spread=False, unweighted=False):
 # fmt: on
-    """Store the FP32 tile staged in LDS as weighted BF16 rows to their peers with every lane of the workgroup.
+    """Send weighted FP32 accumulators or already rounded, unweighted BF16 rows to their peers.
 
     Lane l of wave w stores 8 columns (16 bytes) of tile row ``it * NW * rpw + w * rpw + l // (BN // 8)``, so
     one store covers ``rpw = 64 // (BN // 8)`` rows (two at BN 256) where the per-wave scatter covers one row
     with ``BN // 8`` lanes. The rows of a store may go to different peers, hence a global store through each
     lane's own peer address (a buffer store needs one resource per wave); invalid rows are masked off instead of
-    sent out of bounds. Each element is the per-wave scatter's ``f32(acc) * f32(weight)`` rounded once to BF16,
-    at the same destination byte, so the rows are bitwise the same.
+    sent out of bounds. The weighted path rounds ``f32(acc) * f32(weight)`` once to BF16 as in the per-wave scatter.
     """
     vec = 8
+    elem, size = (fx.BFloat16, 2) if unweighted else (fx.Float32, 4)
     tpr = BN // vec
     assert 64 % tpr == 0, BN
     rpw = 64 // tpr
@@ -384,7 +384,8 @@ def _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW
         # spread: as _scatter_fp8_rows_wide.
         row = row0 * fx.Int32(BM // rows_per_pass) + fx.Int32(it) if spread else row0 + fx.Int32(it * rows_per_pass)
         p = meta.packed[row]
-        weight = meta.weight[row]
+        if not unweighted:
+            weight = meta.weight[row]
         t = p & fx.Int32(0x00FFFFFF)
         # Decode the high byte unsigned: a slot (0..15, bits 24..27) and an empty (-1) word's 0xFF stay
         # non-negative, so s < topk rejects the latter.
@@ -401,13 +402,13 @@ def _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW
         v8 = fx.Vector(
             lds_vec_load(
                 lds_acc_base,
-                (row * fx.Int32(c_pitch) + col) * fx.Int32(4),
-                fx.Vector.make_type(vec, fx.Float32),
-                fx.Float32,
+                (row * fx.Int32(c_pitch) + col) * fx.Int32(size),
+                fx.Vector.make_type(vec, elem),
+                elem,
                 align=16,
             )
         )
-        pk = fx.Vector.from_elements(
+        pk = v8 if unweighted else fx.Vector.from_elements(
             [v8[i] * weight for i in range_constexpr(vec)], fx.Float32
         ).to(fx.BFloat16)
         off = (dest_lid * fx.Int32(topk) + s) * fx.Int32(token_nbytes) + col_off
@@ -428,7 +429,7 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
     log2_max_tok, mask_max_tok, recv_cap, comb_inp_nbytes, meta, g2_bf16_lds=False, p2p_quant_type="none",
     scatter_vec=8, NW=4, store_cm=2, fp8_store_cm=None, fp8_rows=None, elem_view_stores=False, lean=0, tok_off=None, bf16_head_tokens=0,
     row_nbytes=None, scale_stage=None, epi_lean=False, route_i8=False, wide_bf16=False, acc_t=False,
-    wide_fp8=False, merge=None, wide_spread=False, wide_tight=False):
+    wide_fp8=False, merge=None, wide_spread=False, wide_tight=False, m31_unweighted=False):
 # fmt: on
     """CShuffle one GEMM2 tile into weighted BF16 rows and scatter them to peers.
 
@@ -466,6 +467,7 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
     completes a (token, n-block) of such a pair sums the staged rows and sends one row to the pair's lowest slot.
     ``acc_t``: ``accm[i][J]`` holds row ``16 i + lane % 16``, columns ``16 J + 4 (lane // 16)`` .. + 3 of the
     wave's (the MFMA with the weights as operand A); the LDS tile rows are then ``BN + 4`` floats apart.
+    ``m31_unweighted``: the source rank applies the weights. Stage raw BF16 with a 16-byte row pad in LDS.
     """
     kMChunks = BM // 16
     numAccN = (BN // NW) // 16
@@ -502,6 +504,7 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
     assert scale_stage is None or quant_fp8
     assert not wide_bf16 or (dynamic and not lean and not epi_lean and tok_off is None)
     assert not wide_fp8 or wide_bf16
+    assert not m31_unweighted or (wide_bf16 and acc_t and not (wide_fp8 or bf16_head_tokens))
     assert merge is None or (epi_lean and route_i8 and scatter_vec == 8 and topk <= 6 and BN // scatter_vec == 64)
     if merge is not None:
         mg_addr, mg, mg_rank = merge
@@ -557,13 +560,18 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
 
     fx.barrier()
 
-    c_pitch = BN + 4 if acc_t else BN
+    c_pitch = BN + 8 if m31_unweighted else BN + 4 if acc_t else BN
     assert not acc_t or not g2_bf16_lds
     for i in range_constexpr(kMChunks if acc_t else 0):
         for J in range_constexpr(numAccN):
             col = wave * fx.Int32(wave_n) + J * 16 + lane_div_16 * 4
-            fx.ptr_store(fx.Vector(accm[i][J]), lds_typed_ptr(lds_acc_base, T.f32, align=16,
-                byte_offset=((fx.Int32(i * 16) + lane_mod_16) * fx.Int32(c_pitch) + col) * fx.Int32(4)))
+            offset = (fx.Int32(i * 16) + lane_mod_16) * fx.Int32(c_pitch) + col
+            if const_expr(m31_unweighted):
+                fx.ptr_store(fx.Vector(accm[i][J]).to(fx.BFloat16), lds_typed_ptr(
+                    lds_acc_base, T.bf16, align=8, byte_offset=offset * fx.Int32(2)))
+            else:
+                fx.ptr_store(fx.Vector(accm[i][J]), lds_typed_ptr(
+                    lds_acc_base, T.f32, align=16, byte_offset=offset * fx.Int32(4)))
     for i in range_constexpr(0 if acc_t else kMChunks):
         row_base = fx.Int32(i * 16) + lane_div_16 * 4
         if const_expr(g2_bf16_lds):
@@ -807,7 +815,11 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
             else:
                 store_bf16(row_off, pk)
 
-    if const_expr(wide_bf16):
+    if const_expr(m31_unweighted):
+        _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, BM=BM, BN=BN, NW=NW, npes=npes,
+            topk=topk, log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=recv_cap,
+            token_nbytes=token_nbytes, meta=meta, c_pitch=c_pitch, spread=wide_spread, unweighted=True)
+    elif const_expr(wide_bf16):
 
         @flyc.jit
         def scatter_rows():

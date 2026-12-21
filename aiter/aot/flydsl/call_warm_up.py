@@ -129,7 +129,7 @@ def ordinary_stage2(*, ordinary_stage2, stage2_args, stage2_kwargs):
 ORDINARY_STAGE2 = f"{__name__}:ordinary_stage2"
 HOST_CONTEXT = "aiter.aot.flydsl.call_replay:host_context"
 MOE_REPLAY = {
-    "prepare": "aiter.aot.flydsl.moe:_load_host_helpers",
+    "prepare": "aiter.aot.flydsl.moe:_prepare_call",
     "context": HOST_CONTEXT,
     "probes": "aiter.aot.flydsl.call_replay:moe_probe_answers",
 }

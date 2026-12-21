@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""MegaMoEV2 ``shared_in`` (an MXFP8 shared expert computed in the kernels) on gfx950: its limits, the launches the
+"""MegaMoEV2 ``shared_in`` (an MXFP8 shared expert computed in the kernels; SwiGLU-OAI with 1x32 scales on the small-input
+route) on gfx950: its limits, the launches the
 runtimes pick for it and the AOT declarations -- no GPU needed.
 
 The kernels' numbers are checked on GPUs by op_tests/test_mega_moe_shared_expert.py (the tiles against the dense
-launches and FP32, one GPU) and op_tests/multigpu_tests/test_mega_moe_v2.py --suite routes (its [SHARED_IN] check).
+launches and FP32, one GPU) and op_tests/multigpu_tests/test_mega_moe_v2.py --suite routes (its [SHARED_IN] check; --network m31 the SwiGLU-OAI one).
 """
 
 import contextlib
@@ -37,6 +38,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
 )
 from aiter.ops.flydsl.kernels.mega_moe.weights import (
     SharedExpertInput,
+    block_major_shared_scales,
     shared_in_limit_violation,
 )
 
@@ -44,17 +46,18 @@ MODEL_DIM, INTER_DIM = 5120, 2304
 CPU = torch.device("cpu")
 
 
-def _shared(rows, *, model_dim=MODEL_DIM, inter_dim=INTER_DIM, device=CPU):
+def _shared(rows, *, model_dim=MODEL_DIM, inter_dim=INTER_DIM, device=CPU, act="silu"):
     def t(n):
         return torch.zeros(n, dtype=torch.uint8, device=device)
 
+    block = 1 if act == "swigluoai" else 32
     return SharedExpertInput(
         x_fp8=t(rows * model_dim).view(rows, model_dim),
         x_scale=t(rows * model_dim // 32).view(rows, model_dim // 32),
         gate_up=t(2 * inter_dim * model_dim),
-        gate_up_scale=t((2 * inter_dim // 32) * (model_dim // 32)),
+        gate_up_scale=t((2 * inter_dim // block) * (model_dim // 32)),
         down=t(model_dim * inter_dim),
-        down_scale=t((model_dim // 32) * (inter_dim // 32)),
+        down_scale=t((model_dim // block) * (inter_dim // 32)),
     )
 
 
@@ -149,9 +152,36 @@ def test_input_contract():
     # A tensor on another device would hand the kernel a foreign pointer.
     assert "gate_up" in shared.violation(7, **kw, device=torch.device("meta"))
     assert "clamped SiLU-mul" in shared.violation(7, **{**kw, "swiglu_limit": 0.0})
-    for act, limit in (("silu", 0.0), ("swigluoai", 7.0), ("situv2", 7.0)):
+    for act, limit in (("silu", 0.0), ("swigluoai", 0.0), ("situv2", 7.0)):
         kw.update(act=act, swiglu_limit=limit)
         assert "clamped SiLU-mul" in shared_in_limit_violation(**kw), act
+
+
+def test_swigluoai_limits():
+    """The SwiGLU-OAI shared expert (MiniMax-M3.1): 1x32 weight scales, the small-input kernel with MXFP8 payload
+    rows (or m31_full_a4w4) only; a route past that is named, never run another way."""
+    kw = {"model_dim": 6144, "inter_dim": 3072, "act": "swigluoai", "swiglu_limit": 7.0}
+    oai = _shared(8, model_dim=6144, inter_dim=3072, act="swigluoai")
+    assert oai.violation(8, **kw, device=CPU) is None
+    assert "large-input" in oai.violation(8, **kw, large_input=True, device=CPU)
+    assert "MXFP8 payload rows" in shared_in_limit_violation(**kw, fp4_rows=True)
+    # 32x32 scales are not the SwiGLU-OAI tiles' (nor 1x32 the SiLU ones').
+    assert "1x32" in _shared(8, model_dim=6144, inter_dim=3072).violation(8, **kw)
+    assert "32x32" in oai.violation(8, **{**kw, "act": "silu"})
+    shared = _shared(8, model_dim=6144, inter_dim=3072, act="swigluoai")
+    shared.down_scale = shared.down_scale[:-1]
+    assert "down_scale" in shared.violation(8, **kw)
+
+
+def test_block_major_shared_scales():
+    """block_major_shared_scales: the 4 K-group bytes of row 16 b + r and 128-K step k at dword (b K / 128 + k) 16 + r."""
+    n, kb = 32, 8
+    scale = torch.arange(n * kb, dtype=torch.int32).to(torch.uint8).view(n, kb)
+    out = block_major_shared_scales(scale).view(-1, 4)
+    for row in range(n):
+        for k in range(kb // 4):
+            dword = ((row // 16) * (kb // 4) + k) * 16 + row % 16
+            assert torch.equal(out[dword], scale[row, 4 * k : 4 * k + 4])
 
 
 @pytest.mark.parametrize(
@@ -283,11 +313,15 @@ def test_tiles_fit_two_workgroups_a_cu():
             )
             <= 64 << 10
         )
-    # The sync words hold an m-tile count and a ready epoch for each 32-row m-tile of the capacity (at least 512's).
+    # The sync words hold a GEMM1 count and a ready epoch, then (tok_done kernels) a GEMM2 count and a done epoch,
+    # for each 32-row m-tile of the capacity (at least 512's).
     for mtpr, tiles in ((64, 16), (512, 16), (1024, 32), (2048, 64)):
         assert small._sh_ready(mtpr) == small._SH_CNT + tiles
-        assert small._sh_sync_words(mtpr) == small._SH_CNT + 2 * tiles
-    assert max(DispatchSlot) == DispatchSlot.SEND_CNT == DispatchSlot.SH_ACT_SCALE + 1
+        assert small._sh_g2_cnt(mtpr) == small._SH_CNT + 2 * tiles
+        assert small._sh_g2_done(mtpr) == small._SH_CNT + 3 * tiles
+        assert small._sh_sync_words(mtpr) == small._SH_CNT + 4 * tiles
+    assert DispatchSlot.SEND_CNT == DispatchSlot.SH_ACT_SCALE + 1
+    assert max(DispatchSlot) == DispatchSlot.P2P_ARRIVED == DispatchSlot.SEND_CNT + 4
 
 
 def test_preloaded_variants_cover_the_calls(monkeypatch):
@@ -346,11 +380,24 @@ def _configs(mtpr, world, epr, model_dim=MODEL_DIM, inter_dim=INTER_DIM, topk=6)
     }
 
 
-def _small_stub(world=8, epr=48, model_dim=MODEL_DIM, inter_dim=INTER_DIM):
+def _small_stub(world=8, epr=48, model_dim=MODEL_DIM, inter_dim=INTER_DIM, oai=False):
     stub = types.SimpleNamespace(
-        world_size=world, epr=epr, model_dim=model_dim, inter_dim=inter_dim
+        world_size=world,
+        epr=epr,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        _shared_oai=oai,
+        _a_dtype="fp8",
+        _m31_full_a4w4=False,
     )
-    stub._shared_config = SmallMRuntime._shared_config
+    for name in (
+        "_shared_config",
+        "_shared_ksplit",
+        "_shared_limits",
+        "shared_in_violation",
+        "_shared_act_rows",
+    ):
+        setattr(stub, name, types.MethodType(getattr(SmallMRuntime, name), stub))
     stub._shared_tile_fits = types.MethodType(SmallMRuntime._shared_tile_fits, stub)
     stub._shared_tile = types.MethodType(SmallMRuntime._shared_tile, stub)
     return stub
@@ -372,7 +419,7 @@ def test_small_route_shared_config(layout):
     world, epr, model_dim, inter_dim = layout
     stub = _small_stub(world, epr, model_dim, inter_dim)
     for bucket, config in _configs(512, world, epr, model_dim, inter_dim).items():
-        twin = SmallMRuntime._shared_config(config)
+        twin = stub._shared_config(config)
         assert not twin.gemm1_knobs.tok_done
         assert twin == (
             config
@@ -389,7 +436,7 @@ def test_small_route_shared_config(layout):
             inter_dim=inter_dim,
             bm=tile[0],
             g1_cols=tile[1],
-            ring=small._shared_ring(tile[0]),
+            ring=small._shared_ring(tile[0], False),
         ) + small._plan_lds_bytes(epr, world, config.gemm1_knobs.local_counts) <= (
             80 << 10
         )
@@ -422,6 +469,7 @@ def _inputs(rows, model_dim=MODEL_DIM, topk=6):
 def _small_runtime(configs):
     stub = _small_stub()
     stub.__dict__.update(
+        _configs=configs,
         mtpr=512,
         topk=6,
         dev=CPU,
@@ -457,9 +505,7 @@ def test_small_route_takes_shared_in(monkeypatch):
         )
         config, run_tokens, kw = stub._launch.calls.pop()
         bucket_config = configs[nearest_token_bucket(rows, FUSED_TOKEN_BUCKETS)]
-        assert (
-            config == SmallMRuntime._shared_config(bucket_config) and run_tokens == rows
-        )
+        assert config == stub._shared_config(bucket_config) and run_tokens == rows
         assert kw["shared_ksplit"] == (2 if 33 <= rows <= 64 else 1)
         assert kw["shared_tile"] == stub._shared_tile(config, rows)
         assert out.shape[0] == rows
@@ -610,7 +656,12 @@ def test_large_route_takes_shared_in(
         dense=[],
         fused=[],
     )
-    for name in ("_run_joint", "_shared_fused_split", "_shared_kernel_rows"):
+    for name in (
+        "_run_joint",
+        "_shared_fused_split",
+        "_shared_kernel_rows",
+        "_shared_limits",
+    ):
         setattr(stub, name, types.MethodType(getattr(LargeMRuntime, name), stub))
     stub._shared_dense = lambda shared, rows, start, out: stub.dense.append(
         (rows, start, out.shape)
@@ -695,6 +746,8 @@ def test_shared_in_is_prepared_on_first_use(monkeypatch):
         _shared_ready=False,
         _sh_workspace=None,
     )
+    for name in ("_shared_limits", "shared_in_violation"):
+        setattr(stub, name, types.MethodType(getattr(LargeMRuntime, name), stub))
     LargeMRuntime.prepare_shared_in(stub)
     assert stub._shared_ready and stub._sh_workspace[1].numel() == 16384 * INTER_DIM
     monkeypatch.setattr(small.torch.cuda, "is_current_stream_capturing", lambda: True)
@@ -711,3 +764,55 @@ def test_aot_caches_declare_the_shared_expert():
         assert not aot_cache._undeclared_env(
             [shared_expert.__file__], AOT_CACHES[name].get("env", ())
         )
+
+
+def test_route_aware_preparation(monkeypatch):
+    """An instance whose large-input route cannot compute shared_in (the SwiGLU-OAI shared expert of MiniMax-M3.1)
+    prepares its small-input routes only and names the limit of a call the large-input route takes; an instance
+    without a route that computes it refuses."""
+    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_v2
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import instance_bundle_plan
+
+    class _Route:
+        def __init__(self, violation):
+            self.violation, self.prepared = violation, False
+
+        def shared_in_violation(self):
+            return self.violation
+
+        def prepare_shared_in(self):
+            self.prepared = True
+
+    monkeypatch.setattr(mega_moe_v2, "note_instance_state", lambda *a, **k: None)
+    plan = instance_bundle_plan(
+        16384,
+        arch="gfx950",
+        num_cu=256,
+        world_size=8,
+        model_dim=6144,
+        inter_dim=3072,
+        experts=128,
+        topk=4,
+        quant="a8w4",
+        swiglu_limit=7.0,
+        act="swigluoai",
+    )
+    assert plan.large_m and plan.small_m_mtprs
+    mega = object.__new__(mega_moe_v2.MegaMoEV2)
+    mega.mtpr, mega._bundle_plan = 16384, plan
+    mega._small_m_runtimes = [_Route(None) for _ in plan.small_m_mtprs]
+    mega._large_m = _Route("act='swigluoai': the large-input kernel")
+    small_cap = plan.small_m_mtprs[-1]
+    assert mega.shared_in_violation(small_cap) is None
+    assert "large-input" in mega.shared_in_violation(16384)
+    assert "large-input" in mega.shared_in_violation()
+    mega.prepare_shared_in()
+    assert (
+        all(r.prepared for r in mega._small_m_runtimes) and not mega._large_m.prepared
+    )
+    for route in mega._small_m_runtimes:
+        route.violation = "no"
+    with pytest.raises(
+        ValueError, match="shared_in: act=.swigluoai.: the large-input kernel"
+    ):
+        mega.prepare_shared_in()

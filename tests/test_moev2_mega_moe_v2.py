@@ -88,6 +88,9 @@ class _Small:
     def w2_dispatch_table(self, w2, w2_scale):
         self.log.append(("small_m.w2_dispatch_table", self.mtpr))
 
+    def shared_in_violation(self):
+        return None
+
     def prepare_shared_in(self):
         pass
 
@@ -113,6 +116,9 @@ class _Large:
              max_tokens, _value(shared_in), _value(post_norm))
         )  # fmt: skip
         return _out(self.log, x_bf16.shape[0])
+
+    def shared_in_violation(self):
+        return None
 
     def prepare_shared_in(self):
         pass
@@ -152,6 +158,7 @@ class _Fake(legacy.MegaMoEV2):
         self.model_dim, self.inter_dim, self.topk = model, INTER, topk
         self._a_dtype = "fp4" if quant == "a4w4" else "fp8"
         self.post_gemm2_rmsnorm, self.w1_gate_up_separated = False, False
+        self._m31_full_a4w4 = False
         self._small_m_runtimes = [_Small(self.log, m) for m in plan.small_m_mtprs]
         self._large_m = _Large(self.log, plan.mtpr) if plan.large_m else None
         self.ctor = ctor or {}

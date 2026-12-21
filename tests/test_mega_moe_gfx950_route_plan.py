@@ -139,9 +139,11 @@ def test_m31_fused_layout(world, epr):
     assert all(large_m_layout_mtpr(mtpr, **shape) for mtpr in LARGE_M_MTPRS)
     for quant in ("a8w4", "a4w4"):
         for mtpr in (256, 512):
-            for tokens in (1, 104, mtpr):
+            for tokens in (b for b in (*FUSED_TOKEN_BUCKETS, 104, 384) if b <= mtpr):
                 config = select_fused_config(tokens, mtpr, **shape, topk=4, quant=quant)
                 assert config.gemm1_knobs.bf16_rows_always
+                # Uneven and idle ranks can select different buckets in the same launch.
+                assert config.gemm1_knobs.arrive == (quant == "a8w4")
 
 
 def test_fused_layout_gate():
@@ -1199,6 +1201,19 @@ _LATE_KNOBS = (
     "epi_tight",
     "khalf_pipe",
     "xcd_n2",
+    "arrive",
+    "pair_gate",
+    "sh_g2_pre",
+    "routed_ring",
+    "w_reuse",
+    "half_trim",
+    "tile16",
+    "xcd_seam",
+    "sh_shard",
+    "sh_g1_map",
+    "shared_in_only",
+    "m31_rows",
+    "m31_prepacked",
 )
 
 
@@ -1297,6 +1312,127 @@ def test_v41ep8_fused_configs_unchanged():
         )
     digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
     assert digest == _V41EP8_FUSED_DIGEST, table
+
+
+# The EP4 / EP8 MiniMax-M3.1 fused configs (_tune_m31_ep4_small / _tune_m31_ep8_small, with the per-bucket tables
+# _M31_A8W4_SMALL_KNOBS and, EP8 A4W4, _M31_EP8_A4W4_SMALL_KNOBS), both quants, every small-input bucket at MTPR 256
+# and 512. On a mismatch the assertion shows the current table.
+_M31_FUSED_DIGEST = "9bd031e51de8331bf9a0ea94ebc0f3ff425856c7c0f490b5e84a3a9edda3ee3a"
+
+
+def test_m31_fused_configs_unchanged():
+    table = {}
+    for world in (4, 8):
+        shape = {
+            "world_size": world,
+            "experts_per_rank": 128 // world,
+            "model_dim": 6144,
+            "inter_dim": 3072,
+        }
+        for quant in ("a8w4", "a4w4"):
+            for mtpr in (256, 512):
+                for bucket in (b for b in FUSED_TOKEN_BUCKETS if b <= mtpr):
+                    table[(world, quant, mtpr, bucket)] = _knob_table(
+                        select_fused_config(bucket, mtpr, topk=4, quant=quant, **shape)
+                    )
+    digest = hashlib.sha256(repr(sorted(table.items())).encode()).hexdigest()
+    assert digest == _M31_FUSED_DIGEST, table
+
+
+@pytest.mark.parametrize("rows", (64, 128, 192, 256, 320, 384, 512))
+def test_m31_full_a4w4_schedules(rows):
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        M31_A4_CAPACITY,
+        m31_a4_config,
+    )
+
+    cap = 256 if rows <= 256 else 512
+    assert M31_A4_CAPACITY[rows] == cap
+    base = select_fused_config(
+        rows,
+        cap,
+        world_size=8,
+        experts_per_rank=16,
+        model_dim=6144,
+        inter_dim=3072,
+        topk=4,
+    )
+    for packed in (False, True):
+        cfg = m31_a4_config(base, rows, prepacked=packed)
+        k = cfg.gemm1_knobs
+        assert (k.m31_rows, k.m31_prepacked) == (rows, packed)
+        assert k.arrive and k.bf16_rows_always and k.tok_counters and k.w_reuse
+        assert not (k.tok_done or k.bf16_head_tokens or cfg.gemm2_knobs.wide_fp8)
+        if rows < 192:
+            assert (cfg.gemm1.sort_block_m, cfg.gemm2.block_n) == (64, 256)
+        else:
+            assert (cfg.gemm1.sort_block_m, cfg.gemm2.block_n) == (128, 128)
+            assert k.sh_g1_map == 2 and k.sh_g2_pre and not cfg.gemm2_knobs.early_k
+            assert k.shared_dispatch_cu == (96 if rows == 512 else 128)
+    assert not base.gemm1_knobs.m31_rows
+    with pytest.raises(ValueError):
+        m31_a4_config(base, rows + 1)
+
+
+def test_m31_expert_placement():
+    from aiter.ops.flydsl.kernels.mega_moe.weights import m31_ep8_expert_order
+
+    assert m31_ep8_expert_order((0, 0)) == tuple(range(128))
+    order = m31_ep8_expert_order((0x76543210, 0x01234567))
+    for e in range(128):
+        offset = e % 16 if e % 16 < 8 else 15 - e % 16
+        assert order[e] == (e ^ (offset << 4)) and order[order[e]] == e
+    for bad in ((-1, 0), (0, 8), (0, 1 << 32), (1,), (0, 0, 0)):
+        with pytest.raises(ValueError):
+            m31_ep8_expert_order(bad)
+
+
+def test_m31_full_a4w4_never_falls_back():
+    from types import SimpleNamespace
+
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    op = MegaMoEV2.__new__(MegaMoEV2)
+    op._m31_full_a4w4 = True
+    op.post_gemm2_rmsnorm = False
+    op._route = lambda rows, bound: (ROUTE_SMALL_M, 512)
+    for rows, bound in ((384, 512), (384, None), (383, 383), (384, 384)):
+        with pytest.raises(ValueError, match="full M3.1 A4W4"):
+            op.forward(
+                SimpleNamespace(shape=(rows, 6144)), None, None, max_tokens=bound
+            )
+
+
+def test_m31_prepacked_input_contract():
+    from types import SimpleNamespace
+
+    import torch
+
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import SmallMRuntime
+
+    rt = SimpleNamespace(_m31_full_a4w4=True, dev=torch.device("cpu"))
+    cfg = SimpleNamespace(gemm1_knobs=SimpleNamespace(m31_prepacked=True))
+    data = torch.empty(64, 3264, dtype=torch.uint8, device="cpu")
+
+    def ptr(rows):
+        return SmallMRuntime._routed_fp4_ptr(
+            rt, cfg, 64, SimpleNamespace(routed_fp4=rows), 1, False
+        )
+
+    assert ptr(data) == data.data_ptr()
+    misaligned = data.new_empty(data.numel() + 1)[1:].view_as(data)
+    for bad in (
+        None,
+        data[:63],
+        data[:, :-1].contiguous(),
+        data.to(torch.int8),
+        misaligned,
+        data[:1].expand_as(data),
+    ):
+        with pytest.raises(ValueError, match="routed_fp4"):
+            ptr(bad)
+    cfg.gemm1_knobs.m31_prepacked = False
+    assert ptr(None) is None
 
 
 @pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
@@ -2763,6 +2899,7 @@ def _norm_stub(mtpr=2048, topk=8, model_dim=64):
 
     moe = object.__new__(MegaMoEV2)
     moe.post_gemm2_rmsnorm, moe.post_gemm2_rms_zero_centered = True, True
+    moe._m31_full_a4w4 = False
     moe.mtpr, moe.topk, moe.model_dim = mtpr, topk, model_dim
     moe.dev = torch.device("cpu")
     moe._bundle_plan = _plan(mtpr, small=())
@@ -2838,7 +2975,9 @@ def test_norm_reaches_the_large_input_route(monkeypatch):
     # forward(): the route max_tokens picks, with _post_norm()'s tuple (and shared_in, whose rows the kernel's
     # combine adds to the normalized sum).
     moe._forward_route = forward_route = _Recorder()
-    moe._large_m = types.SimpleNamespace(prepare_shared_in=lambda: None)
+    moe._large_m = types.SimpleNamespace(
+        prepare_shared_in=lambda: None, shared_in_violation=lambda: None
+    )
     shared = object()
     for shared_in in (None, shared):
         forward_route.calls.clear()

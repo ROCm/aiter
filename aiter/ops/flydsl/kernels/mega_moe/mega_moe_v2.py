@@ -18,10 +18,18 @@ from ..flydsl_dispatch_combine_intranode_op import (
 from ..tensor_shim import torch_stream
 from .dispatch import gemm1_output_nbytes
 from .mega_moe_config import (
+    M31_A4_CAPACITY,
+    M31_EP8_FUSED_LAYOUT,
     ROUTE_LARGE_M,
+    ROUTE_SMALL_M,
     instance_bundle_plan,
 )
-from .weights import check_bindable, contiguous_weights, weight_spec
+from .weights import (
+    check_bindable,
+    contiguous_weights,
+    m31_ep8_expert_order,
+    weight_spec,
+)
 
 __all__ = ["MegaMoEV2"]
 
@@ -52,7 +60,8 @@ class MegaMoEV2:
         max_tok_per_rank: int, swiglu_limit: float = 0.0, act: str = "silu", situ_beta: float = 1.0,
         situ_linear_beta: float = 1.0, large_m_state_slots: int = 1, small_m_mtprs: tuple[int, ...] | None = None,
         combine_wire: str = "auto", device: int | None = None, post_gemm2_rmsnorm: bool = False,
-        post_gemm2_rms_zero_centered: bool = False, w1_gate_up: str = "interleaved"):
+        post_gemm2_rms_zero_centered: bool = False, w1_gate_up: str = "interleaved",
+        m31_full_a4w4: bool = False, m31_rank_xor: tuple[int, ...] = ()):
     # fmt: on
         """``post_gemm2_rmsnorm``: forward() returns ``sum_k w_k * rms_norm(weight * y_k)``, each expert
         output ``y_k`` scaled by the bf16 ``post_gemm2_rms_weight`` the call passes (by ``1 + weight`` with
@@ -64,9 +73,26 @@ class MegaMoEV2:
         "separated" (all gate stripes then all up stripes, AITER's 16x16 ``shuffle_weight`` of the
         ``[gate; up]`` rows). The small-input route reads "interleaved" only: with "separated" the large-input kernel
         takes every call. ``w1_scale`` is always
-        ``shuffle_scale_a16w4(..., gate_up=True)``; see ``_check_w1_tags``."""
+        ``shuffle_scale_a16w4(..., gate_up=True)``; see ``_check_w1_tags``.
+
+        ``m31_full_a4w4`` opts M3.1 EP8 into MXFP4 for both routed GEMMs,
+        including the intermediate activation. The shared expert stays MXFP8.
+        ``m31_rank_xor`` optionally sets a fixed placement: load both routed
+        matrices and scales in ``weights.m31_ep8_expert_order`` order, but
+        keep the router IDs logical. The default placement is identity."""
         if quant not in ("a4w4", "a8w4"):
             raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
+        self._m31_full_a4w4 = bool(m31_full_a4w4)
+        if self._m31_full_a4w4:
+            if not (quant == "a4w4" and combine_wire in ("auto", "bf16")
+                    and (world_size, model_dim, inter_dim, experts, topk) == M31_EP8_FUSED_LAYOUT
+                    and not post_gemm2_rmsnorm and w1_gate_up == "interleaved"):
+                raise ValueError("m31_full_a4w4 requires M3.1 EP8 A4W4 with interleaved W1 and BF16 returns")
+            combine_wire = "bf16"
+            m31_rank_xor = tuple(m31_rank_xor) or (0, 0)
+            m31_ep8_expert_order(m31_rank_xor)
+        elif m31_rank_xor:
+            raise ValueError("m31_rank_xor requires m31_full_a4w4")
         # combine_wire="bf16": every route this instance builds sends its combine rows as BF16. "auto": each
         # route's tuned configs choose. "fp8": as "auto", and the large-input route of a layout whose routes return
         # BF16 rows by default keeps its tune's FP8 combine rows (LARGE_M_FP8_OPT_IN: the EP8 DSpark draft, A4W4).
@@ -121,10 +147,11 @@ class MegaMoEV2:
                 raise ValueError("w1_gate_up='separated': the small-input route reads interleaved W1")
             small_m_mtprs = ()
         # small_m_mtprs pins the small-input capacities (default: the layout's, mega_moe_config.default_small_m_mtprs).
+        num_cu = torch.cuda.get_device_properties(self.dev).multi_processor_count
         self._bundle_plan = instance_bundle_plan(
             self.mtpr,
             arch=get_gfx_runtime(),
-            num_cu=torch.cuda.get_device_properties(self.dev).multi_processor_count,
+            num_cu=num_cu,
             world_size=self.world_size,
             model_dim=self.model_dim,
             inter_dim=self.inter_dim,
@@ -135,6 +162,9 @@ class MegaMoEV2:
             act=self.act,
             small_m_mtprs=small_m_mtprs,
         )
+        plan_small = self._bundle_plan.small_m_mtprs
+        if self._m31_full_a4w4 and not (num_cu == 256 and plan_small and set(plan_small) <= {256, 512}):
+            raise ValueError("full M3.1 A4W4 requires gfx950, 256 CUs and 256/512-token runtimes")
         self._build_route_arenas()
         # Contiguous copies of strided weights live as long as the instance: a graph captured with
         # them keeps their pointers even after another bind_weights() call.
@@ -203,6 +233,8 @@ class MegaMoEV2:
                     combine_input=self._combine_input if m in self._small_m_shared else None,
                     bf16_wire=bf16_wire,
                     device=self.dev.index,
+                    m31_full_a4w4=self._m31_full_a4w4,
+                    m31_rank_xor=m31_rank_xor,
                     **act_kw,
                 )
                 for m in self._bundle_plan.small_m_mtprs
@@ -361,15 +393,31 @@ class MegaMoEV2:
         self.select_layer_state(layer_slot)
 
 
+    def shared_in_violation(self, max_tokens: int | None = None) -> str | None:
+        """The in-kernel shared expert's limit (weights.shared_in_limit_violation) the route of a call with
+        ``max_tokens`` breaks (None: the first one a route of this instance breaks), as a message naming it; None
+        when that route computes ``shared_in``. A caller attaches ``shared_in`` to the calls this allows only: e.g.
+        the SwiGLU-OAI shared expert runs on the small-input route, not the large-input one."""
+        if max_tokens is None:
+            runtimes = list(self._fused_runtimes())
+        else:
+            kind, capacity = self._route(0, max_tokens)
+            runtimes = [self._large_m if kind == ROUTE_LARGE_M else self._small_m_runtime(capacity)]
+        return next((v for v in (r.shared_in_violation() for r in runtimes) if v is not None), None)
+
     def prepare_shared_in(self) -> None:
-        """Make every route serve forward(shared_in=): allocate its shared-expert workspace (rank-local, so ranks
-        need not call it together) and have preload_aot_bundles() load its shared_in kernels too. An instance
-        never called with shared_in holds neither. The first forward with shared_in calls it; that forward must not
-        be inside a graph capture (RuntimeError), else call this before the capture. ValueError past the shared
-        expert's limits (weights.shared_in_limit_violation). The AOT warm-up then replays the instance prepared too,
-        so its first cache miss builds the shared_in kernels with the others (call_warm_up.note_instance_state).
+        """Make every route that computes ``shared_in`` (shared_in_violation) serve forward(shared_in=): allocate
+        its shared-expert workspace (rank-local, so ranks need not call it together) and have preload_aot_bundles()
+        load its shared_in kernels too. An instance never called with shared_in holds neither. The first forward
+        with shared_in calls it; that forward must not be inside a graph capture (RuntimeError), else call this
+        before the capture. ValueError when no route computes it; a call with shared_in on a route that does not
+        raises ValueError. The AOT warm-up then replays the instance prepared too, so its first cache miss builds
+        the shared_in kernels with the others (call_warm_up.note_instance_state).
         """
-        for runtime in self._fused_runtimes():
+        runtimes = [r for r in self._fused_runtimes() if r.shared_in_violation() is None]
+        if not runtimes:
+            raise ValueError(f"shared_in: {self.shared_in_violation()}")
+        for runtime in runtimes:
             runtime.prepare_shared_in()
         note_instance_state(self, shared_in=True)
 
@@ -410,7 +458,8 @@ class MegaMoEV2:
         payload: a rank that left it early may already dispatch its next call,
         of any route, into its peers. The small-input runtimes also keep their
         own combine input, whose rows their combine leaves poisoned
-        (bf16_head_tokens). The FP8 GEMM1 output is rank-local, so it stays shared.
+        (bf16_head_tokens). The GEMM1 output is rank-local, so it stays shared, sized for each route's output
+        dtype (FP8; full M3.1 A4W4 packed FP4).
         """
         plan = self._bundle_plan
         fused = {
@@ -421,14 +470,15 @@ class MegaMoEV2:
             "topk": self.topk,
             "a_dtype": self._a_dtype,
         }
-        # capacities: the routes sharing the payload arena; route_rows: the GEMM1 output rows of every route.
-        capacities, route_rows = [], []
+        # capacities: the routes sharing the payload arena; route_outputs: the GEMM1 output (rows, dtype) of every
+        # route.
+        capacities, route_outputs = [], []
         self._large_m_shares_payload = False
         if plan.large_m:
             from .mega_moe_large_m import LargeMRuntime
 
             capacity = LargeMRuntime.payload_capacity(max_tok_per_rank=plan.large_m_mtpr, **fused)
-            route_rows.append(capacity[0])
+            route_outputs.append((capacity[0], "fp8"))
             self._large_m_shares_payload = LargeMRuntime.ends_all_ranks(max_tok_per_rank=plan.large_m_mtpr, **fused)
             if self._large_m_shares_payload:
                 capacities.append(capacity)
@@ -437,16 +487,19 @@ class MegaMoEV2:
             from .mega_moe_small_m import SmallMRuntime
 
             self._small_m_shared = tuple(
-                m for m in plan.small_m_mtprs if SmallMRuntime.ends_all_ranks(max_tok_per_rank=m, **fused)
+                m for m in plan.small_m_mtprs
+                if self._m31_full_a4w4 or SmallMRuntime.ends_all_ranks(max_tok_per_rank=m, **fused)
             )
             for m in plan.small_m_mtprs:
                 capacity = SmallMRuntime.payload_capacity(max_tok_per_rank=m, **fused)
-                route_rows.append(capacity[0])
+                route_outputs.append((capacity[0], "fp4" if self._m31_full_a4w4 else "fp8"))
                 if m in self._small_m_shared:
                     capacities.append(capacity)
         self._payload_arena = GroupMajorPayloadArena(capacities) if capacities else None
         out_bytes, osd_bytes = (
-            max(sizes) for sizes in zip(*(gemm1_output_nbytes(rows, self.inter_dim) for rows in route_rows))
+            max(sizes) for sizes in zip(
+                *(gemm1_output_nbytes(rows, self.inter_dim, dtype) for rows, dtype in route_outputs)
+            )
         )
         self._g1_output_arena = (
             torch.zeros(out_bytes, dtype=torch.uint8, device=self.dev),
@@ -488,8 +541,17 @@ class MegaMoEV2:
         tuned gate_up kernel's K split is one the tiles reproduce and the dense
         down kernel is unsplit (shared_expert.dense_gate_up_ksplit), else within
         its rounding. A shared expert past the kernels' limits raises ValueError
-        (weights.shared_in_limit_violation). The first call with ``shared_in``
-        prepares the routes for it (prepare_shared_in).
+        (weights.shared_in_limit_violation; the call's route: shared_in_violation). The first call with
+        ``shared_in`` prepares the routes for it (prepare_shared_in).
+
+        The SwiGLU-OAI shared expert (act "swigluoai", e.g. MiniMax-M3.1 EP4 / EP8 A8W4) takes 1x32 weight scales in
+        ``weights.block_major_shared_scales`` order and runs on the small-input route only, in unsplit tiles: its
+        rounding is the kernel's own (within the dense chain's). Ranks without rows skip the shared expert.
+
+        Full M3.1 A4W4 (``m31_full_a4w4``) requires the MXFP8 shared input and equal rows on all ranks (64, 128,
+        192, 256, 320, 384 or 512), that count as ``max_tokens``. Optionally set ``shared_in.routed_fp4``
+        (``weights.pack_m31_routed_fp4``); otherwise dispatch quantizes the BF16 rows. The source weights the BF16
+        returns in FP32 and adds the shared expert before rounding.
 
         ``post_gemm2_rms_weight`` / ``post_gemm2_rms_eps``: this layer's post-GEMM2 RMSNorm weight
         (bf16 ``[model_dim]``, required with ``post_gemm2_rmsnorm``) and epsilon. ``shared_in``'s rows
@@ -498,6 +560,20 @@ class MegaMoEV2:
         post_norm = self._post_norm(post_gemm2_rms_weight, post_gemm2_rms_eps)
         if shared_in is not None:
             self.prepare_shared_in()
+        if self._m31_full_a4w4:
+            # Its routed weights are physically placed and its rows MXFP4 end to end: no other path reads them.
+            rows = int(x_bf16.shape[0])
+            if rows not in M31_A4_CAPACITY or max_tokens != rows:
+                raise ValueError("full M3.1 A4W4 requires equal supported rows per rank and max_tokens")
+            route = self._route(rows, max_tokens)
+            if route != (ROUTE_SMALL_M, M31_A4_CAPACITY[rows]):
+                raise ValueError(f"full M3.1 A4W4 cannot use route {route} for {rows} rows")
+            if shared_in is None:
+                raise ValueError("full M3.1 A4W4 requires a fused MXFP8 shared expert")
+            return self._forward_route(
+                route, x_bf16, wts, topk_ids, stream=stream, slice_output=slice_output, max_tokens=max_tokens,
+                shared_in=shared_in,
+            )
         out = self._moev2(x_bf16, wts, topk_ids, stream, slice_output, max_tokens, shared_in)
         if out is not None:
             return out
