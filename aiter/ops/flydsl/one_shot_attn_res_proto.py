@@ -13,7 +13,12 @@ SPLIT, BLOCK, MAX_TOKENS = 7, 128, 64
 
 class OneShotAttnResProto:
     def __init__(self, *, group, device, rank, world_size, hidden):
-        self.group, self.device, self.rank, self.world = group, device, int(rank), int(world_size)
+        self.group, self.device, self.rank, self.world = (
+            group,
+            device,
+            int(rank),
+            int(world_size),
+        )
         self.hidden = int(hidden)
         self._eng = {}
         self._prm = {}
@@ -21,18 +26,38 @@ class OneShotAttnResProto:
     def _engine(self, nvb):
         if (e := self._eng.get(nvb)) is None:
             if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(f"OneShotAttnResProto: nvb={nvb} was not warmed up before graph capture")
-            from aiter.ops.flydsl.comm_collectives_host_shared import _StEngine, resolve_inbox_flags
-            from aiter.ops.flydsl.kernels.comm.one_shot_allreduce import make_one_shot_allreduce_kernel
+                raise RuntimeError(
+                    f"OneShotAttnResProto: nvb={nvb} was not warmed up before graph capture"
+                )
+            from aiter.ops.flydsl.comm_collectives_host_shared import (
+                _StEngine,
+                resolve_inbox_flags,
+            )
+            from aiter.ops.flydsl.kernels.comm.one_shot_allreduce import (
+                make_one_shot_allreduce_kernel,
+            )
 
             flags, inbox = resolve_inbox_flags("auto", self.world)
             spec = make_one_shot_allreduce_kernel(
-                world_size=self.world, atoms=1, grid=MAX_TOKENS * SPLIT, inbox_memory=inbox, fanout="peer",
-                rank=self.rank, block=BLOCK, fusion="attn_res", hidden=self.hidden, split=SPLIT, nvb=nvb,
+                world_size=self.world,
+                atoms=1,
+                grid=MAX_TOKENS * SPLIT,
+                inbox_memory=inbox,
+                fanout="peer",
+                rank=self.rank,
+                block=BLOCK,
+                fusion="attn_res",
+                hidden=self.hidden,
+                split=SPLIT,
+                nvb=nvb,
             )
             with torch.cuda.device(self.device):
                 e = self._eng[nvb] = _StEngine(
-                    spec=spec, group=self.group, rank=self.rank, world_size=self.world, inbox_flags=flags
+                    spec=spec,
+                    group=self.group,
+                    rank=self.rank,
+                    world_size=self.world,
+                    inbox_flags=flags,
                 )
         return e
 
@@ -72,9 +97,19 @@ class OneShotAttnResProto:
         tiles = m * SPLIT
         _run_compiled(
             eng.launch,
-            Int32(self.rank), Int64(m * self.hidden * 2), Int32(tiles), Int64(inp.data_ptr()),
-            Int64(out2.data_ptr()), Int64(int(eng._gpu_peer_ptrs)), Int64(int(eng._colors)), Int32(tiles),
-            Int64(residual.data_ptr()), Int64(bank.data_ptr()), Int64(prm.data_ptr()), Float32(float(eps)),
-            Int64(int(eng._xchg)), Stream(torch.cuda.current_stream()),
+            Int32(self.rank),
+            Int64(m * self.hidden * 2),
+            Int32(tiles),
+            Int64(inp.data_ptr()),
+            Int64(out2.data_ptr()),
+            Int64(int(eng._gpu_peer_ptrs)),
+            Int64(int(eng._colors)),
+            Int32(tiles),
+            Int64(residual.data_ptr()),
+            Int64(bank.data_ptr()),
+            Int64(prm.data_ptr()),
+            Float32(float(eps)),
+            Int64(int(eng._xchg)),
+            Stream(torch.cuda.current_stream()),
         )
         return out2[0], out2[1]
