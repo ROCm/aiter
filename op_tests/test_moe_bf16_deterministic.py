@@ -367,7 +367,7 @@ def test_sorted_intermediate_past_4gib(deterministic):
             assert torch.equal(alone, _bits(out[rows], 64, model_dim)), f"{rows}"
         else:
             err = (out[rows].float() - oracle["ref"]).abs()
-            n = int((~(err <= 0.02 + 0.02 * oracle["ref"].abs())).sum())
+            n = int((~(err <= oracle["tol"])).sum())
             assert n == 0, f"rows {rows}: {n} elements off the fp32 reference"
     del out
     torch.cuda.empty_cache()

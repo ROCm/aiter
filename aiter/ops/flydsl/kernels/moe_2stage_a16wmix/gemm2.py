@@ -347,8 +347,16 @@ def _gemm2_body_a16w4(
     # ---- A path (shared with gemm1, see utils.make_a_loader) -------------------
     # A row = SORTED position m_row + row_local; the whole block (256 threads) stages one
     # BM x TILE_K tile. stage2 has a single unslotted A region and XOR-swizzles it to
-    # kill LDS bank conflicts.
+    # kill LDS bank conflicts. Rebase the buffer resource to m_row (64-bit) so 32-bit
+    # load offsets do not wrap when sorted_size * K * 2 exceeds 4 GiB.
     c_k_div4 = (K * elem_bytes) // 4
+    if const_expr(dense):
+        _a_tile_rows = a_rows - m_row
+        _a_tile_rows = (_a_tile_rows < fx.Int32(BM)).select(_a_tile_rows, fx.Int32(BM))
+        _a_tile_rows = (_a_tile_rows < fx.Int32(0)).select(fx.Int32(0), _a_tile_rows)
+        _a_num_bytes = fx.Int64(_a_tile_rows) * fx.Int64(c_k_div4 * 4)
+    else:
+        _a_num_bytes = fx.Int64(BM * c_k_div4 * 4)
     a_loader = make_a_loader(
         lds_raw_ptr,
         num_i32=BM * LDS_STRIDE // 2,
@@ -359,14 +367,10 @@ def _gemm2_body_a16w4(
         lane_div_16=lane_div_16,
         lane_mod_16=lane_mod_16,
         swizzle=True,
-        a_ptr=arg_a,
-        a_num_bytes=(
-            fx.Int64(a_rows) * fx.Int64(c_k_div4) * 4
-            if const_expr(dense)
-            else fx.Int64(0xFFFFFFFF)
-        ),
+        a_ptr=fx.Int64(arg_a) + fx.Int64(m_row) * fx.Int64(c_k_div4 * 4),
+        a_num_bytes=_a_num_bytes,
         a_load_threads=256,
-        row_base_dwords=lambda row_local: (m_row + row_local) * fx.Int32(c_k_div4),
+        row_base_dwords=lambda row_local: row_local * fx.Int32(c_k_div4),
         dma_cache_mod=b_cache_mod,
         dma_via_vgpr=_is_gfx942,
     )
