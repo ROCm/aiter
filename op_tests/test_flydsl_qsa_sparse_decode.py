@@ -20,8 +20,10 @@ The backend sizes one workspace for every captured batch with
 reproduced here. Production shapes are Qwen3.8 topk 2051 with (Hq, Hkv) = (24, 2)
 at TP1 and (3, 1) at TP8.
 
+With no arguments, run the paged MQA score and sparse decode matrices.
 Run:
     python op_tests/test_flydsl_qsa_sparse_decode.py
+    python op_tests/test_flydsl_qsa_sparse_decode.py paged-mqa -c fresh_1040
     python op_tests/test_flydsl_qsa_sparse_decode.py -b 1 64 -n 24,2 -d bf16
     pytest op_tests/test_flydsl_qsa_sparse_decode.py -q
 """
@@ -36,21 +38,29 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.flydsl.kernels.mqa_logits.qsa_flydsl_layout import (
+    COMPRESS_RATIO,
+    HDIMS,
+    PAGE_SIZE,
+    Q_HEADS,
+    qsa_paged_mqa_logits_flydsl,
+)
 from aiter.ops.flydsl.qsa_sparse_decode import (
     can_use_flydsl_qsa_sparse_decode,
     flydsl_qsa_sparse_decode,
     recommended_num_splits,
     workspace_partials,
 )
-from aiter.test_common import benchmark, checkAllclose, run_perftest
+from aiter.test_common import assertAllclose, benchmark, checkAllclose, run_perftest
 
 torch.set_default_device("cuda")
 
 # CDNA4 MFMA shapes and ds_read_b64_tr_b16 only.
 SUPPORTED_GFX = ["gfx950"]
 pytestmark = pytest.mark.skipif(
-    get_gfx() not in SUPPORTED_GFX, reason="FlyDSL QSA sparse decode requires gfx950"
+    get_gfx_runtime() not in SUPPORTED_GFX,
+    reason="FlyDSL QSA sparse decode requires gfx950",
 )
 
 HEAD_DIM = 256
@@ -178,7 +188,7 @@ def test_qsa_sparse_decode(rows, num_q_heads, num_kv_heads, topk, kv_dtype, spli
         + num_valid * req_to_token.element_size()  # slot lookups
     )
 
-    ret = {"gfx": get_gfx(), "num_splits": num_splits}
+    ret = {"gfx": get_gfx_runtime(), "num_splits": num_splits}
     for name, fn in candidates.items():
         # Positional tensors so run_perftest rotates the pool: selected KV arrives
         # cold from HBM, as it does across a model's layers.
@@ -188,10 +198,11 @@ def test_qsa_sparse_decode(rows, num_q_heads, num_kv_heads, topk, kv_dtype, spli
         ret[f"{name} us"] = us
         ret[f"{name} TFLOPS"] = flops / us / 1e6
         ret[f"{name} TB/s"] = nbytes / us / 1e6
-        ret[f"{name} err"] = check(
-            inputs,
-            out,
-            scale,
+        ret[f"{name} err"] = assertAllclose(
+            run_torch(*inputs, scale),
+            out.to(dtypes.fp32),
+            rtol=RTOL,
+            atol=ATOL,
             msg=f"{name}: rows={rows} heads={num_q_heads},{num_kv_heads} {kv_dtype}",
         )
     return ret
@@ -360,10 +371,10 @@ def test_reject_invalid_arguments():
             call(**overrides)
 
 
-def main():
-    if get_gfx() not in SUPPORTED_GFX:
+def main_decode(argv=None):
+    if get_gfx_runtime() not in SUPPORTED_GFX:
         aiter.logger.warning(
-            "flydsl qsa sparse decode unsupported on %s; skipping", get_gfx()
+            "flydsl qsa sparse decode unsupported on %s; skipping", get_gfx_runtime()
         )
         return 0
 
@@ -415,7 +426,7 @@ def main():
         help="""KV splits per row; 0 takes recommended_num_splits.
     e.g.: --splits 0 1""",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     aiter.logger.info("qsa sparse decode: running correctness checks...")
     status = pytest.main([__file__, "-q", "-p", "no:cacheprovider"])
@@ -440,5 +451,187 @@ def main():
     return 0
 
 
+# The prefill indexer's score uses ReLU(Q @ K) summed over query heads,
+# with K gathered through the compressed page table. Only
+# [0, min((pos + 1) // 4, ctx_len // 4)) is visible to top-k.
+PAGED_MQA_GFX = ["gfx942", "gfx950"]
+
+# name -> (requests as (cached_tokens, new_tokens), padded rows, extra columns,
+#          int64 metadata). Padded rows carry request id -1 and must see nothing.
+PAGED_MQA_CASES = {
+    "fresh_1040": ([(0, 1040)], 0, 0, False),
+    "chunked_1040": ([(32256 - 1040, 1040)], 0, 0, False),
+    "chunked_8192": ([(32256 - 8192, 8192)], 0, 0, False),
+    "multi_req_unaligned": (
+        [(0, 300), (517, 129), (4093, 1001), (0, 63), (12345, 700)],
+        37,
+        5,
+        False,
+    ),
+    "multi_req_4x2048": ([(0, 2048)] * 4, 0, 0, False),
+    "int64_metadata": ([(1000, 777), (0, 513)], 0, 0, True),
+}
+
+
+def make_paged_mqa_inputs(reqs, padded_rows, extra_columns, int64_meta, seed):
+    torch.manual_seed(seed)
+    ctx = [c + n for c, n in reqs]
+    pages_per_req = [-(-(c // COMPRESS_RATIO) // PAGE_SIZE) for c in ctx]
+    # One spare logical page per request, left unmapped (-1).
+    width = max(pages_per_req) + 1
+    total_pages = sum(pages_per_req) + 3
+    perm = torch.randperm(total_pages, device="cpu").to(dtypes.i32)
+    page_table = torch.full((len(reqs), width), -1, dtype=dtypes.i32, device="cpu")
+    o = 0
+    for r, n in enumerate(pages_per_req):
+        page_table[r, :n] = perm[o : o + n]
+        o += n
+
+    # Row t sees the complete groups up to its own position (pos < ctx).
+    t2r, pos, visible = [], [], []
+    for r, (c, n) in enumerate(reqs):
+        t2r += [r] * n
+        pos += list(range(c, c + n))
+        visible += [(p + 1) // COMPRESS_RATIO for p in range(c, c + n)]
+    t2r += [-1] * padded_rows
+    pos += [0] * padded_rows
+    visible += [0] * padded_rows
+    rows = len(t2r)
+
+    meta = dtypes.i64 if int64_meta else dtypes.i32
+    q = torch.randn(rows, Q_HEADS, HDIMS, dtype=dtypes.bf16)
+    k = torch.randn(total_pages, PAGE_SIZE, 1, HDIMS, dtype=dtypes.bf16)
+    page_table = page_table.to("cuda", meta)
+    token_to_request = torch.tensor(t2r, dtype=meta)
+    query_positions = torch.tensor(pos, dtype=meta)
+    context_lens = torch.tensor(ctx, dtype=meta)
+
+    visible = torch.tensor(visible, dtype=dtypes.i32)
+    columns = int(visible.max().item()) + extra_columns
+    assert columns <= width * PAGE_SIZE
+    return (
+        q,
+        k,
+        page_table,
+        token_to_request,
+        query_positions,
+        context_lens,
+        visible,
+        columns,
+    )
+
+
+def run_torch_paged_mqa(q, k, page_table, token_to_request, columns, divisor):
+    out = torch.zeros(q.shape[0], columns, dtype=dtypes.fp32)
+    for r in range(page_table.shape[0]):
+        rows = (token_to_request == r).nonzero().squeeze(1)
+        if rows.numel() == 0:
+            continue
+        pages = page_table[r].long().clamp(min=0)
+        kr = k[pages, :, 0, :].reshape(-1, HDIMS)[:columns].float()
+        qr = q[rows].float()
+        acc = torch.zeros(rows.numel(), columns, dtype=dtypes.fp32)
+        for h in range(Q_HEADS):
+            acc += (qr[:, h, :] @ kr.T).relu()
+        out[rows] = acc / divisor
+    return out
+
+
+@benchmark()
+def run_paged_mqa_case(case):
+    reqs, padded_rows, extra_columns, int64_meta = PAGED_MQA_CASES[case]
+    seed = list(PAGED_MQA_CASES).index(case)
+    (
+        q,
+        k,
+        page_table,
+        token_to_request,
+        query_positions,
+        context_lens,
+        ref_visible,
+        columns,
+    ) = make_paged_mqa_inputs(reqs, padded_rows, extra_columns, int64_meta, seed)
+    divisor = HDIMS**0.5
+    rows = q.shape[0]
+
+    logits = torch.empty(rows, columns, dtype=dtypes.fp32)
+    visible = torch.full((rows,), -7, dtype=dtypes.i32)
+    row_starts = torch.full((rows,), -7, dtype=dtypes.i32)
+
+    def launch():
+        qsa_paged_mqa_logits_flydsl(
+            q,
+            k,
+            page_table,
+            token_to_request,
+            query_positions,
+            context_lens,
+            COMPRESS_RATIO,
+            divisor,
+            logits,
+            visible,
+            row_starts,
+        )
+        return logits
+
+    _, us = run_perftest(launch)
+
+    assert torch.equal(visible, ref_visible), f"{case}: visible_groups mismatch"
+    assert bool((row_starts == 0).all()), f"{case}: row_starts not zeroed"
+
+    ref = run_torch_paged_mqa(q, k, page_table, token_to_request, columns, divisor)
+    mask = torch.arange(columns)[None, :] < ref_visible[:, None]
+    err = checkAllclose(
+        ref, logits, rtol=1e-3, atol=1e-3, mask=mask, msg=f"{case}: logits"
+    )
+    assert err == 0, f"{case}: logits mismatch ratio {err}"
+
+    live = int(ref_visible.sum().item())
+    return {
+        "gfx": get_gfx_runtime(),
+        "rows": rows,
+        "columns": columns,
+        "flydsl us": us,
+        # Useful work only: the causal window each row actually scores.
+        "TFLOPS": 2 * Q_HEADS * HDIMS * live / us / 1e6,
+        "err": err,
+    }
+
+
+def main_paged_mqa(argv=None):
+    if get_gfx_runtime() not in PAGED_MQA_GFX:
+        aiter.logger.warning(
+            "qsa_paged_mqa_logits_flydsl unsupported on %s; skipping", get_gfx_runtime()
+        )
+        return
+
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.RawTextHelpFormatter,
+        description="config input of test",
+    )
+    parser.add_argument(
+        "-c",
+        "--case",
+        type=str,
+        nargs="*",
+        choices=list(PAGED_MQA_CASES),
+        default=list(PAGED_MQA_CASES),
+        help="input cases to run",
+    )
+    args = parser.parse_args(argv)
+
+    df = pd.DataFrame([run_paged_mqa_case(case) for case in args.case])
+    aiter.logger.info(
+        "qsa_paged_mqa_logits_flydsl summary (markdown):\n%s",
+        df.to_markdown(index=False),
+    )
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    args = sys.argv[1:]
+    if args[:1] == ["paged-mqa"]:
+        main_paged_mqa(args[1:])
+    else:
+        if not args:
+            main_paged_mqa([])
+        sys.exit(main_decode(args))

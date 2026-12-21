@@ -3,7 +3,7 @@
 
 """Perf-only benchmark for the FlyDSL m32x8 MHA forward kernel on gfx1250.
 
-This is the performance companion to ``op_tests/test_flydsl_mha_fwd.py`` — it drives
+This is the performance companion to ``op_tests/flydsl_tests/test_flydsl_mha_fwd.py`` — it drives
 the same public interface (``flash_attn_func`` / ``flash_attn_varlen_func`` in
 ``aiter/ops/mha.py``) but computes NO reference and checks NO correctness. It only
 times the kernel and reports latency / TFLOPS / TB-s.

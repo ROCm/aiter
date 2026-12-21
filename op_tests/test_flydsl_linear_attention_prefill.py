@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import itertools
 import math
+import sys
 import zlib
 from dataclasses import dataclass
 from unittest import mock
@@ -62,7 +63,6 @@ from aiter.ops.triton._triton_kernels.gated_delta_net.prefill.chunk_delta_h impo
 from aiter.test_common import (
     assertAllclose,
     benchmark,
-    checkAllclose,
     run_perftest,
 )
 
@@ -907,7 +907,7 @@ def test_chunk_gdn_prefill_h(
         else:
             assert fs is None, f"{name}: expected no final_state"
 
-        err = checkAllclose(
+        err = assertAllclose(
             ref_h.to(dtypes.fp32),
             h.to(dtypes.fp32),
             rtol=2e-2,
@@ -916,7 +916,7 @@ def test_chunk_gdn_prefill_h(
         )
         err = max(
             err,
-            checkAllclose(
+            assertAllclose(
                 ref_vn.to(dtypes.fp32),
                 _normalize_opt_v_new(vn).to(dtypes.fp32),
                 rtol=2e-2,
@@ -927,7 +927,7 @@ def test_chunk_gdn_prefill_h(
         if ofs:
             err = max(
                 err,
-                checkAllclose(
+                assertAllclose(
                     ref_fs.to(dtypes.fp32),
                     fs.to(dtypes.fp32),
                     rtol=2e-2,
@@ -1135,3 +1135,12 @@ def main():
 
 if __name__ == "__main__":
     main()
+    # The default invocation also runs the decode/verify matrix in this process.
+    if len(sys.argv) == 1 and get_gfx_runtime() in SUPPORTED_GFX:
+        if __package__:
+            from .flydsl_tests.test_flydsl_linear_attention import main as main_decode
+        else:
+            from flydsl_tests.test_flydsl_linear_attention import main as main_decode
+
+        with torch.device("cuda"):
+            main_decode()

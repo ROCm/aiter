@@ -4,8 +4,8 @@
 """Unit tests for FlyDSL Linear Attention regressions.
 
 Usage:
-    python op_tests/test_flydsl_linear_attention.py
-    pytest -sv op_tests/test_flydsl_linear_attention.py
+    python op_tests/flydsl_tests/test_flydsl_linear_attention.py
+    pytest -sv op_tests/flydsl_tests/test_flydsl_linear_attention.py
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ import torch.nn.functional as F
 
 import aiter
 from aiter import dtypes
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.kernels.gdn_decode_verify import (
     create_gdn_decode_verify_kernel,
 )
@@ -31,17 +31,15 @@ from aiter.ops.flydsl.linear_attention_kernels import (
 )
 from aiter.test_common import benchmark, checkAllclose, run_perftest
 
-torch.set_default_device("cuda")
-
 SUPPORTED_GFX = ["gfx942", "gfx950"]
 pytestmark = pytest.mark.skipif(
-    get_gfx() not in SUPPORTED_GFX,
+    get_gfx_runtime() not in SUPPORTED_GFX,
     reason="FlyDSL GDR decode requires gfx942 or gfx950",
 )
 # The packed decode/verify kernel is tuned and validated on gfx950 only.
 GDN_VARLEN_GFX = ["gfx950"]
 _gdn_varlen_only = pytest.mark.skipif(
-    get_gfx() not in GDN_VARLEN_GFX,
+    get_gfx_runtime() not in GDN_VARLEN_GFX,
     reason="FlyDSL GDN packed decode/verify is validated on gfx950 only",
 )
 GDN_HEAD_K_DIM = 128
@@ -294,7 +292,7 @@ def test_flydsl_gdr_decode(
 
     candidates = {"flydsl": run_flydsl}
     flops, nbytes = _recurrent_decode_work(args, query, initial_state, A_log, indices)
-    ret = {"gfx": get_gfx()}
+    ret = {"gfx": get_gfx_runtime()}
     for name, candidate in candidates.items():
         # GDR updates state in place. Pass state/output as timing arguments so
         # run_perftest rotates a bounded pool of recurrent states while keeping
@@ -672,7 +670,7 @@ def test_flydsl_gdn_decode_varlen(
         + state_bytes * (1 + int(update_state) + (tps if cache_states else 0))
     )
 
-    ret = {"gfx": get_gfx()}
+    ret = {"gfx": get_gfx_runtime()}
     for name, candidate in candidates.items():
         perf_state = initial_state.clone()
         perf_inter = initial_inter.clone() if cache_states else None
@@ -812,9 +810,17 @@ def test_flydsl_gdn_decode_varlen_validate_data_rejects_ragged_offsets():
         flydsl_gdn_decode_varlen(**inputs, validate_data=True)
 
 
+@pytest.fixture(autouse=True)
+def cuda_default_device():
+    with torch.device("cuda"):
+        yield
+
+
 def main():
-    if get_gfx() not in SUPPORTED_GFX:
-        aiter.logger.warning("FlyDSL GDR decode unsupported on %s; skipping", get_gfx())
+    if get_gfx_runtime() not in SUPPORTED_GFX:
+        aiter.logger.warning(
+            "FlyDSL GDR decode unsupported on %s; skipping", get_gfx_runtime()
+        )
         return
 
     parser = argparse.ArgumentParser(
@@ -926,9 +932,10 @@ def main():
         "FlyDSL GDR decode summary (markdown):\n%s", df.to_markdown(index=False)
     )
 
-    if get_gfx() not in GDN_VARLEN_GFX:
+    if get_gfx_runtime() not in GDN_VARLEN_GFX:
         aiter.logger.warning(
-            "%s: skipping the packed GDN decode/verify sweep (gfx950 only)", get_gfx()
+            "%s: skipping the packed GDN decode/verify sweep (gfx950 only)",
+            get_gfx_runtime(),
         )
         return
     # The packed kernel takes bf16 q/k/v and state only; other -d entries are
@@ -958,4 +965,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    with torch.device("cuda"):
+        main()
