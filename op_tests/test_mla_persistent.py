@@ -8,6 +8,7 @@ import math
 import os
 import random
 from pathlib import Path
+from unittest.mock import patch
 
 import pandas as pd
 import torch
@@ -1592,9 +1593,9 @@ def test_mla(
                 out_asm,
                 msg=f"mla_decode-absorb    [golden split_out_ref vs aiter_asm]: {us_asm_decode:>8.2f} us......",
             )
-            # The gfx950 FlyDSL 64-head path does not split the KV, so it has
-            # no partial results to compare.
-            flydsl_qh64 = aiter.mla._flydsl_qh64_bf16_decode_supported(
+            # FlyDSL returns o when return_logits=False. Its internal splits
+            # do not correspond to the persistent planner's partial rows.
+            flydsl_qh64 = aiter.mla._flydsl_qh64_bf16_decode_plan(
                 q,
                 kv_buffer.view(num_page, page_size, nhead_kv, qk_head_dim),
                 out_asm,
@@ -2092,8 +2093,7 @@ _QH64_KV_LORA_RANK = 512
 _QH64_ROPE_DIM = 64
 _QH64_HEAD_DIM = _QH64_KV_LORA_RANK + _QH64_ROPE_DIM
 _QH64_SM_SCALE = 1.0 / math.sqrt(512)
-# More than 4 GiB of KV (1152 B per slot): the byte offset of the last slots
-# does not fit in a 32-bit buffer offset.
+# More than 4 GiB even at 1024 B per slot: the last slots require 64-bit addresses.
 _QH64_NUM_KV = (1 << 22) + 1031
 
 
@@ -2143,26 +2143,39 @@ def _qh64_fill_metadata(metadata, qo_indptr, kv_indptr, kv_last_page_lens):
     )
 
 
-def _qh64_decode(q, kv_buffer, out, qo_indptr, kv_indptr, kv_indices, metadata):
-    batch_size = qo_indptr.numel() - 1
+def _qh64_decode(
+    q,
+    kv_buffer,
+    out,
+    qo_indptr,
+    kv_indptr,
+    kv_indices,
+    metadata,
+    kv_last_page_lens=None,
+    sm_scale=_QH64_SM_SCALE,
+):
+    if kv_last_page_lens is None:
+        kv_last_page_lens = torch.ones(qo_indptr.numel() - 1, dtype=torch.int)
     _, lse = aiter.mla.mla_decode_fwd(
         q,
-        kv_buffer.view(-1, 1, 1, _QH64_HEAD_DIM),
+        kv_buffer.view(-1, 1, 1, kv_buffer.shape[-1]),
         out,
         qo_indptr,
         kv_indptr,
         kv_indices,
-        torch.ones(batch_size, dtype=torch.int),
+        kv_last_page_lens,
         1,
-        sm_scale=_QH64_SM_SCALE,
-        num_kv_splits=32,
+        sm_scale=sm_scale,
+        num_kv_splits=32 if metadata else None,
         return_lse=True,
         **metadata,
     )
     return lse
 
 
-def _qh64_reference(q, kv_buffer, qo_indptr, kv_indptr, kv_indices):
+def _qh64_reference(
+    q, kv_buffer, qo_indptr, kv_indptr, kv_indices, sm_scale=_QH64_SM_SCALE
+):
     # fp64, so denormal outputs are not flushed by the reference GEMM.
     ind = kv_indptr.tolist()
     idx = kv_indices.long()
@@ -2173,22 +2186,19 @@ def _qh64_reference(q, kv_buffer, qo_indptr, kv_indptr, kv_indices):
     lse = torch.empty((batch_size, _QH64_HEADS), dtype=torch.float64)
     for b in range(batch_size):
         k = kv_buffer[idx[ind[b] : ind[b + 1]]].double()
-        s = (q[b].double() @ k.T) * _QH64_SM_SCALE
+        s = (q[b].double() @ k.T) * sm_scale
         lse[b] = torch.logsumexp(s, -1)
         out[b] = torch.softmax(s, -1) @ k[:, :_QH64_KV_LORA_RANK]
     return out, lse
 
 
-@contextlib.contextmanager
 def _qh64_backend(name):
-    # Injects the dispatch table, so each case runs on the named backend
-    # whatever the production thresholds are.
-    saved = aiter.mla._FLYDSL_QH64_MIN_BATCH
-    aiter.mla._FLYDSL_QH64_MIN_BATCH = {"asm": (), "flydsl": ((1 << 62, 1),)}[name]
-    try:
-        yield
-    finally:
-        aiter.mla._FLYDSL_QH64_MIN_BATCH = saved
+    # Keep the shape guard intact. Only the 576-wide cases can force ASM.
+    if name == "auto":
+        return contextlib.nullcontext()
+    return patch.object(
+        aiter.mla, "_flydsl_qh64_num_splits", return_value={"asm": 0, "flydsl": 1}[name]
+    )
 
 
 _QH64_BACKENDS = ("asm", "flydsl")
@@ -2213,22 +2223,22 @@ def _qh64_check(out, lse, out_ref, lse_ref, value_scale, msg):
 
 
 @benchmark()
-def test_mla_bf16_qh64_decode(batch_size, ctx_len, varlen, value_scale):
+def test_mla_bf16_qh64_decode(
+    batch_size, ctx_len, varlen, value_scale, qk_dim=_QH64_HEAD_DIM
+):
     """gfx950 bf16 64-head decode through mla_decode_fwd.
 
     Covers uniform and variable KV lengths, lengths that are not a multiple of
     the 32-token tile, a KV pool larger than 4 GiB with its last slot in use,
-    non-zero rope dims, and large and denormal outputs (#6750). Both backends
-    run every case. The output buffer starts as NaN, so an unwritten element
-    fails the check."""
+    non-zero rope dims, and large and denormal outputs (#6750). Native 512
+    uses production dispatch, not the 576-only ASM kernel. The output buffer
+    starts as NaN, so an unwritten element fails the check."""
     kv_lens = _qh64_kv_lens(batch_size, ctx_len, varlen)
     total_kv = sum(kv_lens)
-    kv_buffer = (torch.randn((_QH64_NUM_KV, _QH64_HEAD_DIM)) * value_scale).to(
-        dtypes.bf16
-    )
+    kv_buffer = (torch.randn((_QH64_NUM_KV, qk_dim)) * value_scale).to(dtypes.bf16)
     kv_indices = torch.randint(0, _QH64_NUM_KV, (total_kv,), dtype=torch.int)
     kv_indices[-1] = _QH64_NUM_KV - 1
-    q = torch.randn((batch_size, _QH64_HEADS, _QH64_HEAD_DIM)).to(dtypes.bf16)
+    q = torch.randn((batch_size, _QH64_HEADS, qk_dim)).to(dtypes.bf16)
     qo_indptr = torch.arange(batch_size + 1, dtype=torch.int)
     kv_indptr = _qh64_indptr(kv_lens)
     kv_last_page_lens = torch.ones(batch_size, dtype=torch.int)
@@ -2247,14 +2257,29 @@ def test_mla_bf16_qh64_decode(batch_size, ctx_len, varlen, value_scale):
     )
     out = torch.empty((batch_size, _QH64_HEADS, _QH64_KV_LORA_RANK), dtype=dtypes.bf16)
     out_ref, lse_ref = _qh64_reference(q, kv_buffer, qo_indptr, kv_indptr, kv_indices)
-    args = (q, kv_buffer, out, qo_indptr, kv_indptr, kv_indices, metadata)
-    flops = _QH64_HEADS * total_kv * 2 * (_QH64_HEAD_DIM + _QH64_KV_LORA_RANK)
+    # Native 512 should derive the same scale without a caller override.
+    sm_scale = None if qk_dim == 512 else _QH64_SM_SCALE
+    args = (
+        q,
+        kv_buffer,
+        out,
+        qo_indptr,
+        kv_indptr,
+        kv_indices,
+        metadata,
+        kv_last_page_lens,
+        sm_scale,
+    )
+    flops = _QH64_HEADS * total_kv * 2 * (qk_dim + _QH64_KV_LORA_RANK)
     nbytes = (
-        total_kv * _QH64_HEAD_DIM
-        + batch_size * _QH64_HEADS * (_QH64_HEAD_DIM + _QH64_KV_LORA_RANK)
+        total_kv * qk_dim + batch_size * _QH64_HEADS * (qk_dim + _QH64_KV_LORA_RANK)
     ) * kv_buffer.element_size()
-    ret = {"gfx": get_gfx_runtime()}
-    for name in _QH64_BACKENDS:
+    splits = aiter.mla._flydsl_qh64_num_splits(batch_size, total_kv, qk_dim)
+    ret = {"gfx": get_gfx_runtime(), "qk_dim": qk_dim, "auto splits": splits}
+    backends = _QH64_BACKENDS if qk_dim == _QH64_HEAD_DIM else ()
+    if qk_dim == 512 or splits > 1:
+        backends += ("auto",)
+    for name in backends:
         with _qh64_backend(name):
             out.fill_(float("nan"))
             lse = _qh64_decode(*args)
@@ -2264,7 +2289,7 @@ def test_mla_bf16_qh64_decode(batch_size, ctx_len, varlen, value_scale):
                 out_ref,
                 lse_ref,
                 value_scale,
-                f"bf16 qh64 decode {name} b={batch_size} ctx={ctx_len} "
+                f"bf16 qh64 decode {name} d={qk_dim} b={batch_size} ctx={ctx_len} "
                 f"varlen={varlen} scale={value_scale:g}",
             )
             _, us = run_perftest(_qh64_decode, *args)
@@ -2275,39 +2300,57 @@ def test_mla_bf16_qh64_decode(batch_size, ctx_len, varlen, value_scale):
     return ret
 
 
-def check_bf16_qh64_decode_graph_replay(backend):
+def check_bf16_qh64_decode_graph_replay(backend, batch_size=192, qk_dim=576):
     """A CUDA graph captured once must stay correct when the KV lengths and
     indices change between replays. A launch path that reads the lengths on
     the host, or builds a kernel for one length, fails here."""
     with _qh64_backend(backend):
-        _check_bf16_qh64_decode_graph_replay(backend)
+        _check_bf16_qh64_decode_graph_replay(backend, batch_size, qk_dim)
 
 
-def _check_bf16_qh64_decode_graph_replay(backend):
-    batch_size, max_ctx = 192, 1024
-    kv_buffer = torch.randn((_QH64_NUM_KV, _QH64_HEAD_DIM)).to(dtypes.bf16)
-    q = torch.randn((batch_size, _QH64_HEADS, _QH64_HEAD_DIM)).to(dtypes.bf16)
+def _check_bf16_qh64_decode_graph_replay(backend, batch_size, qk_dim):
+    auto = backend == "auto"
+    max_ctx = 640 if auto else 1024
+    num_kv = batch_size * max_ctx + 1 if auto else _QH64_NUM_KV
+    kv_buffer = torch.randn((num_kv, qk_dim)).to(dtypes.bf16)
+    q = torch.randn((batch_size, _QH64_HEADS, qk_dim)).to(dtypes.bf16)
     qo_indptr = torch.arange(batch_size + 1, dtype=torch.int)
     kv_last_page_lens = torch.ones(batch_size, dtype=torch.int)
     kv_indptr = _qh64_indptr([640] * batch_size)
-    kv_indices = torch.randint(
-        0, _QH64_NUM_KV, (batch_size * max_ctx,), dtype=torch.int
-    )
-    metadata = _make_mla_metadata(
+    kv_indices = torch.randint(1, num_kv, (batch_size * max_ctx,), dtype=torch.int)
+    if auto:
+        # No persistent metadata. Poison slot 0 and unused index capacity so
+        # an inactive split cannot rely on reading a valid, finite KV row.
+        metadata = {}
+        kv_buffer[0].fill_(float("nan"))
+        sm_scale = 0.0625
+    else:
+        metadata = _make_mla_metadata(
+            qo_indptr,
+            kv_indptr,
+            kv_last_page_lens,
+            _QH64_HEADS,
+            1,
+            dtypes.bf16,
+            dtypes.bf16,
+            1,
+            1,
+            1,
+            32,
+        )
+        sm_scale = _QH64_SM_SCALE
+    out = torch.empty((batch_size, _QH64_HEADS, _QH64_KV_LORA_RANK), dtype=dtypes.bf16)
+    args = (
+        q,
+        kv_buffer,
+        out,
         qo_indptr,
         kv_indptr,
+        kv_indices,
+        metadata,
         kv_last_page_lens,
-        _QH64_HEADS,
-        1,
-        dtypes.bf16,
-        dtypes.bf16,
-        1,
-        1,
-        1,
-        32,
+        sm_scale,
     )
-    out = torch.empty((batch_size, _QH64_HEADS, _QH64_KV_LORA_RANK), dtype=dtypes.bf16)
-    args = (q, kv_buffer, out, qo_indptr, kv_indptr, kv_indices, metadata)
 
     side_stream = torch.cuda.Stream()
     side_stream.wait_stream(torch.cuda.current_stream())
@@ -2319,19 +2362,26 @@ def _check_bf16_qh64_decode_graph_replay(backend):
     with torch.cuda.graph(graph):
         lse = _qh64_decode(*args)
 
-    for ctx_len, varlen in ((640, False), (128, False), (1024, True), (33, True)):
+    cases = [(640, False), (128, False), (max_ctx, True), (33, True)]
+    if auto:
+        cases += [(0, False), (1, False), (639, True)]
+    for ctx_len, varlen in cases:
         kv_lens = _qh64_kv_lens(batch_size, ctx_len, varlen)
+        if auto and varlen:
+            kv_lens[-1] = 0
         kv_indptr.copy_(_qh64_indptr(kv_lens))
-        kv_indices.copy_(
-            torch.randint(0, _QH64_NUM_KV, (batch_size * max_ctx,), dtype=torch.int)
-        )
-        _qh64_fill_metadata(metadata, qo_indptr, kv_indptr, kv_last_page_lens)
+        total_kv = sum(kv_lens)
+        kv_indices.random_(1, num_kv)
+        if auto:
+            kv_indices[total_kv:].fill_(-1)
+        else:
+            _qh64_fill_metadata(metadata, qo_indptr, kv_indptr, kv_last_page_lens)
         out.fill_(float("nan"))
+        lse.fill_(float("nan"))
         graph.replay()
         torch.cuda.synchronize()
-        total_kv = sum(kv_lens)
         out_ref, lse_ref = _qh64_reference(
-            q, kv_buffer, qo_indptr, kv_indptr, kv_indices[:total_kv]
+            q, kv_buffer, qo_indptr, kv_indptr, kv_indices[:total_kv], sm_scale
         )
         _qh64_check(
             out,
@@ -2339,20 +2389,17 @@ def _check_bf16_qh64_decode_graph_replay(backend):
             out_ref,
             lse_ref,
             1.0,
-            f"bf16 qh64 graph replay {backend} ctx={ctx_len} varlen={varlen}",
+            f"bf16 qh64 graph replay {backend} B={batch_size} D={qk_dim} ctx={ctx_len} varlen={varlen}",
         )
 
 
 def check_bf16_qh64_dispatch():
-    """mla_decode_fwd takes the FlyDSL path only for its shape, dtype and
-    arguments, and only where the production table says it is faster."""
-    supported = aiter.mla._flydsl_qh64_bf16_decode_supported
+    """Check the real shape guard, split boundaries and 576-wide ASM fallback."""
+    plan = aiter.mla._flydsl_qh64_bf16_decode_plan
 
-    def case(batch=192, mean_kv=640, nhead=64, **kw):
-        q = torch.empty(
-            (batch, nhead, _QH64_HEAD_DIM), dtype=kw.pop("q_dtype", dtypes.bf16)
-        )
-        kv_buffer = torch.empty((16, 1, 1, _QH64_HEAD_DIM), dtype=dtypes.bf16)
+    def case(batch=192, mean_kv=640, nhead=64, dim=576, **kw):
+        q = torch.empty((batch, nhead, dim), dtype=kw.pop("q_dtype", dtypes.bf16))
+        kv_buffer = torch.empty((16, 1, 1, kw.pop("kv_dim", dim)), dtype=dtypes.bf16)
         o = torch.empty((batch, nhead, _QH64_KV_LORA_RANK), dtype=dtypes.bf16)
         if kw.pop("strided_o", False):
             o = torch.empty((batch, nhead, 2 * _QH64_KV_LORA_RANK), dtype=dtypes.bf16)[
@@ -2371,14 +2418,30 @@ def check_bf16_qh64_dispatch():
         args.update(kw)
         kv_indptr = torch.zeros(batch + 1, dtype=torch.int)
         kv_indices = torch.empty(batch * mean_kv, dtype=torch.int)
-        return supported(q, kv_buffer, o, kv_indptr, kv_indices, **args)
+        return plan(q, kv_buffer, o, kv_indptr, kv_indices, **args)
 
     one = torch.ones(1, dtype=torch.float)
-    assert case(), "DeepSeek-V4.1-Flash decode (B=192, 640 KV) must use FlyDSL"
+    assert case() == case(dim=512) == 1
     assert case(batch=128, mean_kv=1024)
     assert case(batch=16, mean_kv=128)
     assert case(batch=1, mean_kv=16)
-    assert not case(batch=8, mean_kv=640), "small batch must keep the ASM path"
+    for dim in (512, 576):
+        assert case(batch=1, dim=dim) == 8
+        assert case(batch=8, dim=dim) == 8
+        assert case(batch=9, dim=dim) == 4
+        assert case(batch=63, dim=dim) == 4
+        assert case(batch=64, dim=dim) == 1
+        assert case(batch=32, mean_kv=512, dim=dim) == 4
+        assert case(batch=33, mean_kv=512, dim=dim) == 1
+        assert case(batch=33, mean_kv=639, dim=dim) <= 1
+        assert case(batch=8, mean_kv=1024, dim=dim) == 8
+        assert case(batch=8, mean_kv=511, dim=dim) <= 1
+    assert case(batch=8, mean_kv=1025) == 0
+    assert case(batch=1, mean_kv=8192, dim=512) == 8
+    assert case(batch=192, mean_kv=8192, dim=512) == 1
+    assert not case(dim=512, kv_dim=576)
+    assert not case(dim=576, kv_dim=512)
+    assert not case(dim=544)
     assert not case(batch=192, mean_kv=8192), "long KV must keep the ASM path"
     assert not case(nhead=128)
     assert not case(q_dtype=dtypes.fp8)
@@ -2401,12 +2464,19 @@ def run_bf16_qh64_decode_checks():
         rows.append(test_mla_bf16_qh64_decode(batch_size, ctx_len, True, 1.0))
     for value_scale in (100.0, 1e-37):
         rows.append(test_mla_bf16_qh64_decode(192, 640, False, value_scale))
+    for batch_size in (1, 8, 9, 32, 48, 63, 64, 192):
+        rows.append(test_mla_bf16_qh64_decode(batch_size, 640, False, 1.0, 512))
+    rows.append(test_mla_bf16_qh64_decode(3, 8192, True, 1.0, 512))
+    rows.append(test_mla_bf16_qh64_decode(32, 640, False, 1.0))
     df = pd.DataFrame(rows)
     aiter.logger.info(
         "mla bf16 qh64 decode summary (markdown):\n%s", df.to_markdown(index=False)
     )
     for backend in _QH64_BACKENDS:
         check_bf16_qh64_decode_graph_replay(backend)
+    for batch_size, dim in itertools.product((8, 32), (512, 576)):
+        check_bf16_qh64_decode_graph_replay("auto", batch_size, dim)
+    check_bf16_qh64_decode_graph_replay("auto", 192, 512)
     aiter.logger.info("bf16 qh64 decode CUDA graph replay: passed")
     check_bf16_qh64_dispatch()
     aiter.logger.info("bf16 qh64 decode dispatch: passed")

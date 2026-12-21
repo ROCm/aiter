@@ -7,7 +7,7 @@ from flydsl.runtime.device import get_rocm_arch
 
 from aiter.jit.utils.chip_info import get_gfx_runtime, get_lds_capacity_bytes
 
-from .kernels.tensor_shim import _run_compiled, ptr_arg
+from .kernels.tensor_shim import _run_compiled, ptr_arg, torch_stream
 
 __all__ = [
     "flydsl_mla_decode_qh64_bf16_gfx950",
@@ -371,28 +371,43 @@ def flydsl_mla_decode_qh64_bf16_gfx950(
     lse,
     softmax_scale,
     *,
+    num_splits=1,
     stream=None,
 ):
     """gfx950 BF16 MLA decode for 64 Q heads, 1 KV head, one query per batch
-    and page size 1, in one launch without a KV split.
+    and page size 1. A split count above one adds an FP32 merge on the same stream.
 
-    q [B, 64, 576], kv_buffer [num_slots, 1, 1, 576], out [B, 64, 512] (BF16);
+    q [B, 64, D], kv_buffer [num_slots, 1, 1, D], out [B, 64, 512] (BF16);
+    QK uses all D dimensions (512 or 576), V uses the first 512.
     kv_indptr [B + 1] and kv_indices (int32 slot ids); lse [B, 64] (FP32,
     natural log). Batch b reads q[b] and KV slots
     kv_indices[kv_indptr[b]:kv_indptr[b + 1]]. Device data is not read on the
     host, so the call can be captured in a CUDA graph.
     """
-    from .kernels.mla_decode_qh64_gfx950 import build_mla_decode_qh64
+    from .kernels.mla_decode_qh64_gfx950 import (
+        build_mla_decode_qh64,
+        build_mla_decode_qh64_merge,
+    )
 
     arch = get_gfx_runtime()
     _require_runtime(arch == "gfx950", f"expected gfx950, got {arch}")
+    _require(q.is_cuda, "q: expected a GPU tensor")
+    _require(
+        type(num_splits) is int and 1 <= num_splits <= 16,
+        "num_splits must be an integer from 1 to 16",
+    )
     batch = q.size(0)
-    _require_layout("q", q, torch.bfloat16, (batch, 64, 576))
-    _require_layout("kv_buffer", kv_buffer, torch.bfloat16, (None, 1, 1, 576))
+    qk_dim = q.size(-1)
+    _require(qk_dim in (512, 576), "expected a QK width of 512 or 576")
+    _require_layout("q", q, torch.bfloat16, (batch, 64, qk_dim))
+    _require_layout("kv_buffer", kv_buffer, torch.bfloat16, (None, 1, 1, qk_dim))
     _require_layout("kv_indptr", kv_indptr, torch.int32, (batch + 1,))
     _require_layout("kv_indices", kv_indices, torch.int32, (None,))
+    _require(kv_indices.numel() < 1 << 30, "kv_indices must fit in a 4 GiB buffer")
     _require_layout("out", out, torch.bfloat16, (batch, 64, 512))
     _require_layout("lse", lse, torch.float32, (batch, 64))
+    for name, tensor in (("q", q), ("kv_buffer", kv_buffer), ("out", out)):
+        _require(tensor.data_ptr() % 16 == 0, f"{name}: expected 16-byte alignment")
     for name, tensor in (
         ("kv_buffer", kv_buffer),
         ("kv_indptr", kv_indptr),
@@ -408,19 +423,42 @@ def flydsl_mla_decode_qh64_bf16_gfx950(
         return
     if stream is None:
         stream = torch.cuda.current_stream(q.device)
-    launch = build_mla_decode_qh64(float(softmax_scale), q.device.index)
+    partial, stats = out, lse
+    if num_splits > 1:
+        # Allocate in the launch stream's pool (or graph pool during capture).
+        # Concurrent calls must never share these buffers.
+        with torch.cuda.stream(torch_stream(stream)):
+            partial = torch.empty(
+                (batch, num_splits, 64, 512), dtype=q.dtype, device=q.device
+            )
+            stats = torch.empty(
+                (batch, 64, num_splits, 2), dtype=torch.float32, device=q.device
+            )
+    launch = build_mla_decode_qh64(
+        float(softmax_scale), q.device.index, qk_dim, num_splits
+    )
     _run_compiled(
         launch,
         ptr_arg(q, fx.BFloat16),
         ptr_arg(kv_buffer, fx.BFloat16),
         ptr_arg(kv_indptr, fx.Int32),
         ptr_arg(kv_indices, fx.Int32),
-        ptr_arg(out, fx.BFloat16),
-        ptr_arg(lse, fx.Float32),
+        ptr_arg(partial, fx.BFloat16),
+        ptr_arg(stats, fx.Float32),
         kv_indices.numel(),
         batch,
         stream,
     )
+    if num_splits > 1:
+        _run_compiled(
+            build_mla_decode_qh64_merge(num_splits, q.device.index),
+            ptr_arg(partial, fx.BFloat16),
+            ptr_arg(stats, fx.Float32),
+            ptr_arg(out, fx.BFloat16),
+            ptr_arg(lse, fx.Float32),
+            batch,
+            stream,
+        )
 
 
 def _validate_pagesize64_inputs(

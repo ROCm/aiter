@@ -3,11 +3,14 @@
 
 """gfx950 BF16 MLA decode: 64 Q heads, 1 KV head, one query per batch, page size 1.
 
-    S   = (q[b] @ K^T) * sm_scale      q[b]: [64, 576], K = kv[idx]: [kv_len, 576]
+    S   = (q[b] @ K^T) * sm_scale      q[b]: [64, D], K = kv[idx]: [kv_len, D]
     out = softmax(S) @ K[:, :512]       per head
     lse = logsumexp(S)                  natural log
 
-One CTA per batch, no KV split and no second launch. 512 threads = 8 waves:
+D is 512 or 576. The latter always uses all 576 dimensions. One CTA handles
+one sequence or a contiguous range of its KV tiles. Only the split path needs
+a second launch to merge normalized BF16 partials and FP32 softmax statistics.
+512 threads = 8 waves:
   * waves 0-3 (producers): wave hg computes S for heads 16hg .. 16hg + 15 over a
     32-token tile (Q in VGPRs as the MFMA B operand), runs the online softmax in
     the log2 domain with a wave-uniform lazy rescale, and writes bf16 P and
@@ -15,11 +18,11 @@ One CTA per batch, no KV split and no second launch. 512 threads = 8 waves:
   * waves 4-7 (consumers): wave cw owns output dims 128cw .. 128cw + 127 for all
     64 heads, so each V^T fragment feeds 4 MFMAs. They also gather the KV tiles.
 Each KV row is gathered once into an NSTAGE-deep LDS ring and is shared by all
-64 heads. The ring is split: dims 0..511 of row r go to a [row][1 KiB] main
-region, 16 B chunk c at c ^ (r % 16), and dims 512..575 to a [row][128 B] tail
+64 heads. Dims 0..511 of row r go to a [row][1 KiB] main region, 16 B chunk
+c at c ^ (r % 16), and, for D=576, dims 512..575 to a [row][128 B] tail
 region, chunk c at c ^ ((r / 2) % 8). Packed 1152 B rows made the QK and V^T
 reads bank-conflict (14% slower per tile on MI355X). A consumer wave takes one
-DMA per main row plus one for the tails of its 8 rows. The DMAs take a 64-bit
+DMA per main row plus one for the tails of its 8 rows if D=576. The DMAs take a 64-bit
 address per lane (global_load_lds), so KV pools larger than 4 GiB are addressed
 directly. Q is staged the same way through two ring stages that are idle until
 the first barrier. The slot ids of a tile are loaded with scalar loads one tile
@@ -37,10 +40,9 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
 NHEAD = 64
-QK_DIM = 576
 V_DIM = 512
 MAIN_BYTES = V_DIM * 2  # dims 0..511 of a row; also one output row
-TAIL_BYTES = (QK_DIM - V_DIM) * 2  # dims 512..575 of a row
+TAIL_BYTES = 64 * 2  # dims 512..575, only for the 576-wide specialization
 WAVE = 64
 NUM_WAVES = 8
 BLOCK_THREADS = WAVE * NUM_WAVES
@@ -48,7 +50,6 @@ TILE = 32
 NSTAGE = 4
 LOG2E = 1.4426950408889634
 LN2 = 0.6931471805599453
-QK_STEPS = QK_DIM // 32  # 18 k-steps of the 16x16x32 MFMA
 QK_MAIN_STEPS = V_DIM // 32  # steps 0..15 read the main region, 16..17 the tail
 QK_CHAINS = 2
 DPW = V_DIM // 4  # output dims per consumer wave
@@ -58,12 +59,10 @@ ROWS_PER_WAVE = TILE // (NUM_WAVES // 2)
 DMA_BYTES = WAVE * 16
 TAIL_CHUNKS = TAIL_BYTES // 16
 assert MAIN_BYTES == DMA_BYTES and ROWS_PER_WAVE * TAIL_BYTES == DMA_BYTES
-VM_PER_TILE = ROWS_PER_WAVE + 1  # DMAs per consumer wave per tile
 
 TILE_MAIN = TILE * MAIN_BYTES
 TILE_TAIL = TILE * TAIL_BYTES
 TAIL_OFF = NSTAGE * TILE_MAIN
-RING_BYTES = TAIL_OFF + NSTAGE * TILE_TAIL
 # Q staging: ring stages NSTAGE - 2 and NSTAGE - 1 are not written before the
 # first barrier.
 Q_OFF = (NSTAGE - 2) * TILE_MAIN
@@ -71,10 +70,6 @@ Q_TAIL_OFF = TAIL_OFF + (NSTAGE - 2) * TILE_TAIL
 assert NHEAD * MAIN_BYTES <= 2 * TILE_MAIN and NHEAD * TAIL_BYTES <= 2 * TILE_TAIL
 XB_P = 4 * WAVE * 16  # P fragments: [hg][lane] 16 B
 XB_PAR = XB_P + 4 * WAVE * 4  # + alpha: [hg][lane] 4 B
-XB_OFF = RING_BYTES
-L_OFF = XB_OFF + 2 * XB_PAR  # final per-head softmax denominator
-LDS_BYTES = L_OFF + 4 * WAVE * 4
-assert LDS_BYTES <= 160 * 1024, LDS_BYTES
 
 
 def _raw(v):
@@ -91,11 +86,21 @@ def _exp2(x):
 
 
 @functools.cache
-def build_mla_decode_qh64(sm_scale: float, device_index: int):
-    """Launcher for one softmax scale. ``device_index`` keeps one compiled
-    handle per device."""
+def build_mla_decode_qh64(
+    sm_scale: float, device_index: int, qk_dim: int = 576, num_splits: int = 1
+):
+    """Specialize by device, scale, QK width and split count, never by KV length."""
     del device_index
+    assert qk_dim in (512, 576) and num_splits >= 1
     scale_log2e = float(sm_scale) * LOG2E
+    has_tail = qk_dim == 576
+    QK_STEPS = qk_dim // 32
+    # vmcnt must match the exact number of outstanding DMAs per wave.
+    VM_PER_TILE = ROWS_PER_WAVE + int(has_tail)
+    XB_OFF = TAIL_OFF + (NSTAGE * TILE_TAIL if has_tail else 0)
+    L_OFF = XB_OFF + 2 * XB_PAR
+    LDS_BYTES = L_OFF + 4 * WAVE * 4
+    assert LDS_BYTES <= 160 * 1024, LDS_BYTES
 
     @fx.struct
     class SharedStorage:
@@ -176,10 +181,19 @@ def build_mla_decode_qh64(sm_scale: float, device_index: int):
         kv_start = fx.ptr_load(fx.add_offset(kv_indptr, b))
         kv_end = fx.ptr_load(fx.add_offset(kv_indptr, b + 1))
         seq_len = kv_end - kv_start
-        last_tok = fx.max(seq_len - 1, fx.Int32(0))
-        # At least one (fully masked) tile, so an empty sequence still runs
-        # the same barrier sequence in both wave roles.
-        num_tiles = fx.max((seq_len + (TILE - 1)) // TILE, fx.Int32(1))
+        num_tiles = (seq_len + (TILE - 1)) // TILE
+        part = fx.Int32(gpu.block_id("y"))
+        out_row = b
+        if const_expr(num_splits > 1):
+            # Partition whole tiles on-device. The captured grid stays fixed
+            # when a replay changes lengths or has fewer tiles than splits.
+            first = (num_tiles * part) // num_splits
+            end = (num_tiles * (part + 1)) // num_splits
+            kv_start = kv_start + first * TILE
+            seq_len = fx.min(seq_len, end * TILE) - first * TILE
+            num_tiles = end - first
+            out_row = b * num_splits + part
+        last_tok = seq_len - 1
 
         head = hg * 16 + s
         is_qk = th == 0
@@ -201,6 +215,20 @@ def build_mla_decode_qh64(sm_scale: float, device_index: int):
         one_f = fx.Float32(1.0)
         out16 = _gptr(out_ptr, fx.BFloat16, 16)
 
+        def store_stats(h, m, denom):
+            if const_expr(num_splits > 1):
+                # Adjacent pairs for all splits of a head: [B, H, S, 2].
+                stats = _gptr(lse_ptr, fx.Float32, 8)
+                pos = (b * NHEAD + h) * num_splits + part
+                fx.ptr_store(
+                    fx.Vector.from_elements([m, denom], dtype=fx.Float32),
+                    fx.add_offset(stats, pos * 2),
+                )
+            else:
+                lse = _gptr(lse_ptr, fx.Float32, 4)
+                val = (denom > zero_f).select((m + fx.log2(denom)) * LN2, neg_inf)
+                fx.ptr_store(val, fx.add_offset(lse, b * NHEAD + h))
+
         def store_rows(row0, nrows, stride, wv):
             # Staged bf16 O rows row0 + k * stride + wv -> global, 16 B per lane.
             for k in range_constexpr(nrows):
@@ -213,32 +241,45 @@ def build_mla_decode_qh64(sm_scale: float, device_index: int):
                     8,
                 )
                 fx.generic_store(
-                    fx.add_offset(out16, (b * NHEAD + row) * V_DIM + lane * 8),
+                    fx.add_offset(
+                        out16,
+                        fx.Int64(out_row * NHEAD + row) * V_DIM + fx.Int64(lane * 8),
+                    ),
                     ov,
-                    nontemporal=True,
+                    nontemporal=num_splits == 1,
                 )
 
-        if is_qk:
+        if seq_len == 0:
+            # Uniform across the CTA. Never dereference an inactive index or
+            # multiply a stale (possibly NaN) KV row by zero on a short replay.
+            if tid < NHEAD:
+                store_stats(tid, neg_inf, zero_f)
+            zeros = fx.Vector.filled(8, 0.0, fx.BFloat16)
+            for r in range_constexpr(NHEAD // NUM_WAVES):
+                lds_store((r * BLOCK_THREADS + tid) * 16, fx.BFloat16, zeros)
+            rocdl.s_waitcnt(lgkmcnt=0)
+        elif is_qk:
             # ---- producer wave: S = K Q^T (32 tokens x 16 heads), online softmax ----
             # The wave's 16 Q rows go through LDS in the KV layout (16 main
-            # DMAs + 2 tail DMAs, full cache lines), then are read back as the
+            # DMAs + 2 optional tail DMAs), then are read back as the
             # MFMA B operand.
-            q_blk = fx.add_offset(q, (b * NHEAD + hg * 16) * QK_DIM)
+            q_blk = fx.add_offset(q, fx.Int64(b * NHEAD + hg * 16) * qk_dim)
             q_main = Q_OFF + hg * (16 * MAIN_BYTES)
             q_tail = Q_TAIL_OFF + hg * (16 * TAIL_BYTES)
             for r in range_constexpr(16):
                 dma16(
                     lds_addr0 + q_main + r * MAIN_BYTES,
-                    fx.add_offset(q_blk, r * QK_DIM + (lane ^ r) * 8),
+                    fx.add_offset(q_blk, r * qk_dim + (lane ^ r) * 8),
                     "",
                 )
-            for t in range_constexpr(2):
-                rl, eoff = tail_dma_lane(8 * t)
-                dma16(
-                    lds_addr0 + q_tail + t * DMA_BYTES,
-                    fx.add_offset(q_blk, (8 * t + rl) * QK_DIM + eoff),
-                    "",
-                )
+            if const_expr(has_tail):
+                for t in range_constexpr(2):
+                    rl, eoff = tail_dma_lane(8 * t)
+                    dma16(
+                        lds_addr0 + q_tail + t * DMA_BYTES,
+                        fx.add_offset(q_blk, (8 * t + rl) * qk_dim + eoff),
+                        "",
+                    )
             rocdl.s_waitcnt(vmcnt=0)
             q_regs = [
                 fx.Vector(
@@ -328,10 +369,8 @@ def build_mla_decode_qh64(sm_scale: float, device_index: int):
             lds_store(L_OFF + hg * (WAVE * 4) + lane * 4, fx.Float32, l_w)
             rocdl.s_waitcnt(lgkmcnt=0)
             rocdl.s_barrier()
-            lse = _gptr(lse_ptr, fx.Float32, 4)
             if lane < 16:
-                lse_val = (l_w > zero_f).select((m_w + fx.log2(l_w)) * LN2, neg_inf)
-                fx.ptr_store(lse_val, fx.add_offset(lse, b * NHEAD + head))
+                store_stats(head, m_w, l_w)
         else:
             # ---- consumer wave: O = alpha * O + P V (64 heads x 128 dims), KV DMA ----
             # V^T source of lane (g, s): token 4g + s // 4 (+16), dims 16m + 4(s % 4).
@@ -345,7 +384,8 @@ def build_mla_decode_qh64(sm_scale: float, device_index: int):
             main_eoff = [
                 (lane ^ ((row0 + rr) % 16)) * 8 for rr in range_constexpr(ROWS_PER_WAVE)
             ]
-            tail_rl, tail_eoff = tail_dma_lane(row0)
+            if const_expr(has_tail):
+                tail_rl, tail_eoff = tail_dma_lane(row0)
 
             def load_slots(tile_idx):
                 # The slots are first used in issue_tile: a use right after an
@@ -371,20 +411,21 @@ def build_mla_decode_qh64(sm_scale: float, device_index: int):
                 for rr in range_constexpr(ROWS_PER_WAVE):
                     src = fx.add_offset(
                         kv,
-                        fx.Int64(rows[rr]) * fx.Int64(QK_DIM) + fx.Int64(main_eoff[rr]),
+                        fx.Int64(rows[rr]) * fx.Int64(qk_dim) + fx.Int64(main_eoff[rr]),
                     )
                     dma16(main_lds + rr * MAIN_BYTES, src, " nt")
-                tail_slot = rows[0]
-                for rr in range_constexpr(1, ROWS_PER_WAVE):
-                    tail_slot = (tail_rl == rr).select(rows[rr], tail_slot)
-                src = fx.add_offset(
-                    kv, fx.Int64(tail_slot) * fx.Int64(QK_DIM) + fx.Int64(tail_eoff)
-                )
-                dma16(
-                    lds_addr0 + TAIL_OFF + stage * TILE_TAIL + row0 * TAIL_BYTES,
-                    src,
-                    " nt",
-                )
+                if const_expr(has_tail):
+                    tail_slot = rows[0]
+                    for rr in range_constexpr(1, ROWS_PER_WAVE):
+                        tail_slot = (tail_rl == rr).select(rows[rr], tail_slot)
+                    src = fx.add_offset(
+                        kv, fx.Int64(tail_slot) * fx.Int64(qk_dim) + fx.Int64(tail_eoff)
+                    )
+                    dma16(
+                        lds_addr0 + TAIL_OFF + stage * TILE_TAIL + row0 * TAIL_BYTES,
+                        src,
+                        " nt",
+                    )
 
             def pv_step(i, o_acc, slots):
                 # Tile i + 1 landed (own rows); the barrier publishes all rows + P(i).
@@ -505,6 +546,78 @@ def build_mla_decode_qh64(sm_scale: float, device_index: int):
         with CompilationContext.compile_hints({"fastmath": "contract"}):
             mla_decode_qh64_kernel(
                 q_ptr, kv_ptr, kv_indptr_ptr, kv_indices_ptr, out_ptr, lse_ptr, n_idx
-            ).launch(grid=(batch, 1, 1), block=(BLOCK_THREADS, 1, 1), stream=stream)
+            ).launch(
+                grid=(batch, num_splits, 1), block=(BLOCK_THREADS, 1, 1), stream=stream
+            )
 
     return launch_mla_decode_qh64
+
+
+@functools.cache
+def build_mla_decode_qh64_merge(num_splits: int, device_index: int):
+    """One CTA per (sequence, head). Rescale each split to a common log2 max."""
+    del device_index
+    threads = 128
+    vec = V_DIM // threads
+
+    @flyc.kernel(known_block_size=(threads, 1, 1))
+    def mla_decode_qh64_merge(
+        partial_ptr: fx.Pointer,
+        stats_ptr: fx.Pointer,
+        out_ptr: fx.Pointer,
+        lse_ptr: fx.Pointer,
+    ):
+        tid = fx.Int32(gpu.thread_id("x"))
+        h = fx.Int32(gpu.block_id("x"))
+        b = fx.Int32(gpu.block_id("y"))
+        row = b * NHEAD + h
+        partial = _gptr(partial_ptr, fx.BFloat16, vec * 2)
+        stats = _gptr(stats_ptr, fx.Float32, 8)
+        out = _gptr(out_ptr, fx.BFloat16, vec * 2)
+        lse = _gptr(lse_ptr, fx.Float32, 4)
+        neg_inf = fx.Float32(float("-inf"))
+        zero = fx.Float32(0.0)
+        pair_type = fx.Vector.make_type(2, fx.Float32)
+        value_type = fx.Vector.make_type(vec, fx.BFloat16)
+        pairs = []
+        values = []
+        for sp in range_constexpr(num_splits):
+            p = fx.add_offset(stats, (row * num_splits + sp) * 2)
+            pairs.append(fx.Vector(fx.ptr_load(p, result_type=pair_type)))
+            src_row = (b * num_splits + sp) * NHEAD + h
+            src = fx.Int64(src_row) * V_DIM + fx.Int64(tid * vec)
+            v = fx.ptr_load(fx.add_offset(partial, src), result_type=value_type)
+            values.append(fx.Vector(v).to(fx.Float32))
+        m = pairs[0][0]
+        for sp in range_constexpr(1, num_splits):
+            m = fx.maxnumf(m, pairs[sp][0])
+        # Empty splits contribute zero; avoid -inf - -inf for an empty sequence.
+        m_safe = (m > neg_inf).select(m, zero)
+        acc = fx.Vector.filled(vec, 0.0, fx.Float32)
+        denom = zero
+        for sp in range_constexpr(num_splits):
+            weight = pairs[sp][1] * _exp2(pairs[sp][0] - m_safe)
+            acc = acc + values[sp] * weight
+            denom = denom + weight
+        inv = (denom > zero).select(fx.Float32(1.0) / denom, zero)
+        dst = fx.Int64(row) * V_DIM + fx.Int64(tid * vec)
+        fx.ptr_store((acc * inv).to(fx.BFloat16), fx.add_offset(out, dst))
+        if tid == 0:
+            val = (denom > zero).select((m_safe + fx.log2(denom)) * LN2, neg_inf)
+            fx.ptr_store(val, fx.add_offset(lse, row))
+
+    @flyc.jit
+    def launch(
+        partial_ptr: fx.Pointer,
+        stats_ptr: fx.Pointer,
+        out_ptr: fx.Pointer,
+        lse_ptr: fx.Pointer,
+        batch: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+    ):
+        with CompilationContext.compile_hints({"fastmath": "contract"}):
+            mla_decode_qh64_merge(partial_ptr, stats_ptr, out_ptr, lse_ptr).launch(
+                grid=(NHEAD, batch, 1), block=(threads, 1, 1), stream=stream
+            )
+
+    return launch
