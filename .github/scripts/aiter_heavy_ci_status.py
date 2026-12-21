@@ -35,7 +35,9 @@ HEAVY_SUCCESS_JOB_PREFIXES = (
 )
 TRITON_LABELS = {"ci:triton-300x", "ci:triton-355"}
 TRITON_PATH_PREFIXES = (
+    "aiter/aot/triton/",
     "aiter/ops/triton/",
+    "aiter/utility/triton/",
     "op_tests/triton_tests/",
     "op_tests/op_benchmarks/triton/",
 )
@@ -43,10 +45,12 @@ TRITON_PATHS = {
     ".github/requirements/triton-test.txt",
     ".github/scripts/build_aiter_triton.sh",
     ".github/scripts/download_triton_wheel.sh",
+    ".github/scripts/ensure_zstd.sh",
     ".github/scripts/install_triton.sh",
     ".github/scripts/select_triton_tests.py",
     ".github/scripts/split_tests.sh",
     ".github/scripts/verify_triton_pin.py",
+    ".github/workflows/ci-config.yaml",
     ".github/workflows/prepare-triton-wheel.yaml",
     ".github/workflows/triton-test.yaml",
 }
