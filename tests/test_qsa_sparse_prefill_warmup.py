@@ -263,26 +263,33 @@ def compiled_keys(monkeypatch, group, hk, layouts, fp8, invariant, pool, topk=51
     return _keys(caches)
 
 
+def _workspace(group, hk, layout, fp8, invariant, pool, topk=512):
+    """A layout's _Workspace (which compiles nothing) and the operands of its call. pool:
+    None for packed K/V, else a slot pool holding the context from its fifth row."""
+    query_lens, prefix_lens = layout
+    rows, tokens = sum(query_lens), sum(query_lens) + sum(prefix_lens)
+    q = torch.empty(rows, group * hk, 256, dtype=torch.bfloat16)
+    dtype = torch.bfloat16 if fp8 is None else torch.float8_e4m3fnuz
+    kv_rows = tokens if pool is None else tokens + 4
+    k = torch.empty(kv_rows, hk, 256, dtype=dtype)
+    v = torch.empty(kv_rows, hk, 256, dtype=dtype)
+    slots = None if pool is None else torch.arange(4, kv_rows, dtype=torch.int32)
+    indices = torch.empty(rows, 4 * topk + 3, dtype=torch.int32)
+    scale = (kv_rows, hk) if fp8 == "token" else (1,)
+    k_scale, v_scale = (None, None) if fp8 is None else (torch.ones(scale),) * 2
+    workspace = op._Workspace(
+        q, k, v, indices, query_lens, prefix_lens, hk * 256, slots, invariant, fp8
+    )
+    out = torch.empty_like(q)
+    return workspace, (q, k, v, indices, out, slots, 1.0, k_scale, v_scale)
+
+
 def _first_calls(group, hk, layouts, fp8, invariant, pool, topk=512):
     """The first call of each layout: it builds the op's workspace and its launches
-    (_Workspace, _Hot). pool: None for packed K/V, else a slot pool holding the context
-    from its fifth row."""
-    for query_lens, prefix_lens in layouts:
-        rows, tokens = sum(query_lens), sum(query_lens) + sum(prefix_lens)
-        q = torch.empty(rows, group * hk, 256, dtype=torch.bfloat16)
-        dtype = torch.bfloat16 if fp8 is None else torch.float8_e4m3fnuz
-        kv_rows = tokens if pool is None else tokens + 4
-        k = torch.empty(kv_rows, hk, 256, dtype=dtype)
-        v = torch.empty(kv_rows, hk, 256, dtype=dtype)
-        slots = None if pool is None else torch.arange(4, kv_rows, dtype=torch.int32)
-        indices = torch.empty(rows, 4 * topk + 3, dtype=torch.int32)
-        scale = (kv_rows, hk) if fp8 == "token" else (1,)
-        k_scale, v_scale = (None, None) if fp8 is None else (torch.ones(scale),) * 2
-        workspace = op._Workspace(
-            q, k, v, indices, query_lens, prefix_lens, hk * 256, slots, invariant, fp8
-        )
-        out = torch.empty_like(q)
-        op._Hot(workspace, q, k, v, indices, out, slots, 1.0, k_scale, v_scale)
+    (_Workspace, _Hot)."""
+    for layout in layouts:
+        workspace, operands = _workspace(group, hk, layout, fp8, invariant, pool, topk)
+        op._Hot(workspace, *operands)
 
 
 ROWS = [1, 255, 383, 384, 767, 768, 800, 1280, 1535, 1536, 1680, 2047, 2048, 2560]
@@ -372,6 +379,80 @@ def test_a_warmup_for_a_second_pool_compiles_every_kernel_its_layouts_take(
     _first_calls(group, hk, SWEEP, fp8, invariant, second)
     swept = _keys(caches)
     assert swept == warm, sorted(map(str, swept - warm))
+
+
+def _raw(workspace):
+    """Whether the call's direct kernel reads K/V in place (raw) rather than packed."""
+    plan = workspace.direct
+    return plan.raw if workspace.fp8 is not None else not plan.pack_shape
+
+
+@pytest.mark.parametrize(("first", "second"), [("slots", "wide"), ("wide", "slots")])
+@pytest.mark.parametrize("invariant", [False, True], ids=["default", "invariant"])
+@pytest.mark.parametrize(("group", "hk"), [(12, 1), (6, 1), (3, 1), (16, 1), (6, 2)])
+@pytest.mark.parametrize(
+    ("gfx", "cus", "fp8"),
+    [
+        ("gfx942", 80, None),
+        ("gfx942", 80, "tensor"),
+        ("gfx942", 80, "token"),
+        ("gfx950", 256, None),
+    ],
+)
+def test_a_captured_call_compiles_nothing_its_graph_does_not_launch(
+    monkeypatch, cpu_launches, gfx, cus, fp8, group, hk, invariant, first, second
+):
+    # Warm up over one slot pool, then capture each sweep layout over a slot pool that
+    # differs only in WIDE. Raw direct compiles per WIDE and packed direct does not, so
+    # a packed call's graph launches only warm kernels and captures; a raw call's own
+    # kernel is cold, and its capture raises. Nothing compiles while capturing.
+    cpu_launches(gfx, cus)
+    caches = _empty_caches(monkeypatch)
+    span = op._WIDE_SPAN
+    monkeypatch.setattr(op, "_WIDE_SPAN", 0 if first == "wide" else span)
+    _first_calls(group, hk, op._warmup_layouts(group, hk), fp8, invariant, first)
+    warm = _keys(caches)
+    monkeypatch.setattr(op, "_WIDE_SPAN", 0 if second == "wide" else span)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    captured = 0
+    for layout in SWEEP:
+        workspace, operands = _workspace(group, hk, layout, fp8, invariant, second)
+        if _raw(workspace):
+            with pytest.raises(RuntimeError, match="before graph capture"):
+                op._Hot(workspace, *operands)
+        else:
+            op._Hot(workspace, *operands)
+            captured += 1
+    assert captured
+    assert _keys(caches) == warm
+
+
+@pytest.mark.parametrize(
+    ("gfx", "cus", "fp8"),
+    [
+        ("gfx942", 80, None),
+        ("gfx942", 80, "tensor"),
+        ("gfx942", 80, "token"),
+        ("gfx950", 256, None),
+    ],
+)
+def test_a_captured_call_whose_own_direct_kernel_is_cold_raises(
+    monkeypatch, cpu_launches, gfx, cus, fp8
+):
+    # Every kernel of a packed call and of a raw one (past the pack budget) is warm but
+    # direct's: each must still compile its own direct variant, which a capture cannot.
+    cpu_launches(gfx, cus)
+    caches = _empty_caches(monkeypatch)
+    layouts = (((64,), (0,)), ((64,), (131072,)))
+    _first_calls(6, 1, layouts, fp8, False, "slots")
+    module, name = (direct, "_COMPILED") if fp8 is None else (direct_fp8, "_DIRECT")
+    caches[module.__name__, name].clear()
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    for layout, raw in zip(layouts, (False, True)):
+        workspace, operands = _workspace(6, 1, layout, fp8, False, "slots")
+        assert _raw(workspace) == raw
+        with pytest.raises(RuntimeError, match="before graph capture"):
+            op._Hot(workspace, *operands)
 
 
 def _order_plan(tiles, capacity=8224):

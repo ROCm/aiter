@@ -791,8 +791,12 @@ def _bound(inputs, prepared, out, stream):
         prepared.k32,
     )
     compiled = _COMPILED.get((*key, prepared.wide))
-    if compiled is None:
-        if torch.cuda.is_current_stream_capturing():
+    capturing = torch.cuda.is_current_stream_capturing()
+    # While capturing, a packed call whose packed kernel is warm skips raw direct: its
+    # graph launches only the packed kernel.
+    packed_warm = prepared.packed_key is not None and key in _COMPILED
+    if compiled is None and not (capturing and packed_warm):
+        if capturing:
             raise RuntimeError("Warm direct QSA before graph capture")
         # Packed and raw variants initialize together: a later packed/raw layout switch
         # never JITs.

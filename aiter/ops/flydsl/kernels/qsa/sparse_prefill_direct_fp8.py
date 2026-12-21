@@ -1330,10 +1330,12 @@ def _compiled(inputs, prepared, out, stream):
         return compiled, args
 
     other = not prepared.raw
-    if _direct_key(inputs, prepared, other) not in _DIRECT:
-        # Packed and raw direct compile together, as BF16 direct's do: a later call whose
-        # context crosses the pack budget never compiles. The other variant's own key
-        # decides: only raw direct's key has SLOTTED and WIDE set.
+    # Packed and raw direct compile together, as BF16 direct's do: a later call whose
+    # context crosses the pack budget never compiles. The other variant's own key
+    # decides: only raw direct's key has SLOTTED and WIDE set. While capturing, the other
+    # variant is skipped: the graph launches only the call's own, which must be warm.
+    capturing = torch.cuda.is_current_stream_capturing()
+    if not capturing and _direct_key(inputs, prepared, other) not in _DIRECT:
         compile_direct(other)
     direct_fn, direct = compile_direct(prepared.raw)
     return pack, direct, pack_fn, direct_fn
