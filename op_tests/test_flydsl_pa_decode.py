@@ -4135,6 +4135,26 @@ def test_pa_decode_gfx950_wide_kv_page_base(
             False,
             id="q4-d512-page64",
         ),
+        # Head-256 tiles of two M-tiles take page bases unstreamed (idle
+        # grid) but not streamed (busy grid, 0.78-0.94x there); streamed
+        # four-M-tile tiles keep them.
+        pytest.param(
+            {"query_group_size": 32, "num_kv_heads": 1, "work_capacity": 64},
+            True,
+            False,
+            True,
+            id="two-mtiles-unstreamed",
+        ),
+        pytest.param(
+            {"query_length": 4}, False, False, False, id="two-mtiles-streamed"
+        ),
+        pytest.param(
+            {"query_length": 4, "query_group_size": 16},
+            True,
+            False,
+            True,
+            id="four-mtiles-streamed",
+        ),
         # Below 2 GiB, at page 16, and on the BF16 D128 page-128 tiles that
         # stream (BF16_DECODE_NT_KV) or fuse (BF16_MTP_FUSED) K/V their own
         # way, K/V keep 64-bit element offsets.
@@ -4170,6 +4190,11 @@ def test_pa_decode_gfx950_wide_kv_select(monkeypatch, overrides, page_base, ilp,
     _, traits = _gfx950_select(monkeypatch, **options)
     assert traits.WIDE_KV_PAGE_BASE == page_base
     assert traits.WIDE_KV_ILP_SCHED == ilp and traits.WIDE_KV_NT == nt
+    if options["wide_kv_addressing"] and options["head_dim"] == 256:
+        if traits.M_TILES == 2:
+            assert traits.WIDE_KV_PAGE_BASE == (not traits.STREAM_KV)
+        if traits.M_TILES == 4:
+            assert traits.STREAM_KV and traits.WIDE_KV_PAGE_BASE
 
 
 _FP8_PT_MTP4 = {

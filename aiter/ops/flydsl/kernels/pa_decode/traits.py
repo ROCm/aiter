@@ -1372,40 +1372,6 @@ class PaDecodeTraits:
             and sliding_window == 0
             and not BUFFER_KV
         )
-        # gfx950 BF16 page-64/128 tiles on a >= 2 GiB cache address K/V as a
-        # 64-bit page base plus a 32-bit in-page offset instead of one 64-bit
-        # element offset per load (one hoisted 64-bit pointer per load made
-        # the D512/D1024 tiles spill). A K load's 16 tokens lie in one page,
-        # so its base is wave-uniform (SGPRs) and the load takes the
-        # SGPR-base, 32-bit VGPR-offset global form; V lanes span pages and
-        # keep a per-lane base. See PaDecodeKVLoader.load_k_chunk_wide.
-        WIDE_KV_PAGE_BASE = (
-            is_gfx950
-            and (kv_dtype == fx.BFloat16)
-            and trans_v
-            and block_size >= 64
-            and wide_kv_addressing
-            and not BUFFER_KV
-            and not nhd_layout
-            and not BF16_DECODE_NT_KV
-            and not BF16_MTP_FUSED
-        )
-        # Their head-512/1024 multi-query tiles hold 418-479 of the 512
-        # registers, and the default occupancy scheduler then issues a K load
-        # and waits for it at once (head 512: six vmcnt(1) waits in a row per
-        # tile). The iterative ILP scheduling strategy keeps more loads in
-        # flight (compile_pa_decode_tile picks it). Single-query tiles stream
-        # at their memory roof and keep the default, as do the other head
-        # sizes (head 128: iterative ILP 0.98x; the streamed head-256
-        # four-M-tile tile: max ILP 0.88x).
-        WIDE_KV_ILP_SCHED = (
-            WIDE_KV_PAGE_BASE and query_length > 1 and head_dim in (512, 1024)
-        )
-        # With one query split, a page-base tile is the only reader of its
-        # K/V lines, and a >= 2 GiB cache cannot stay in the caches between
-        # calls: load K and V nontemporally. Query-split tiles keep cached
-        # loads, as their sibling CTAs re-read the same lines from L2.
-        WIDE_KV_NT = WIDE_KV_PAGE_BASE and query_splits == 1
         # gfx950 FP8 single-M-tile page-128 decode reads every V byte once:
         # stream V nontemporally. K stays cached: streaming it too slowed the
         # short single-tile tasks, and on page 16 streaming fights the V pipe.
@@ -1524,6 +1490,45 @@ class PaDecodeTraits:
                 )
             )
         )
+        # gfx950 BF16 page-64/128 tiles on a >= 2 GiB cache address K/V as a
+        # 64-bit page base plus a 32-bit in-page offset instead of one 64-bit
+        # element offset per load (one hoisted 64-bit pointer per load made
+        # the D512/D1024 tiles spill). A K load's 16 tokens lie in one page,
+        # so its base is wave-uniform (SGPRs) and the load takes the
+        # SGPR-base, 32-bit VGPR-offset global form; V lanes span pages and
+        # keep a per-lane base. See PaDecodeKVLoader.load_k_chunk_wide.
+        # Streamed two-M-tile head-256 tiles (busy grids) keep the 64-bit
+        # element offsets: with page bases they ran at 0.78-0.94x the speed
+        # (ATOM-style busy calls 0.65-0.85x), warm and cold. Unstreamed
+        # two-M-tile and streamed four-M-tile head-256 tiles gain from them.
+        WIDE_KV_PAGE_BASE = (
+            is_gfx950
+            and (kv_dtype == fx.BFloat16)
+            and trans_v
+            and block_size >= 64
+            and wide_kv_addressing
+            and not BUFFER_KV
+            and not nhd_layout
+            and not BF16_DECODE_NT_KV
+            and not BF16_MTP_FUSED
+            and not (STREAM_KV and M_TILES == 2 and head_dim == 256)
+        )
+        # Their head-512/1024 multi-query tiles hold 418-479 of the 512
+        # registers, and the default occupancy scheduler then issues a K load
+        # and waits for it at once (head 512: six vmcnt(1) waits in a row per
+        # tile). The iterative ILP scheduling strategy keeps more loads in
+        # flight (compile_pa_decode_tile picks it). Single-query tiles stream
+        # at their memory roof and keep the default, as do the other head
+        # sizes (head 128: iterative ILP 0.98x; the streamed head-256
+        # four-M-tile tile: max ILP 0.88x).
+        WIDE_KV_ILP_SCHED = (
+            WIDE_KV_PAGE_BASE and query_length > 1 and head_dim in (512, 1024)
+        )
+        # With one query split, a page-base tile is the only reader of its
+        # K/V lines, and a >= 2 GiB cache cannot stay in the caches between
+        # calls: load K and V nontemporally. Query-split tiles keep cached
+        # loads, as their sibling CTAs re-read the same lines from L2.
+        WIDE_KV_NT = WIDE_KV_PAGE_BASE and query_splits == 1
         # Two streamed BF16 M-tiles past the 64 KiB Q/P limit (gfx950 selects
         # them only on loaded grids) keep Q in padded LDS rows and reread each
         # K piece's Q operands there: as registers, two M-tiles of D1024 Q
