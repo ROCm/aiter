@@ -69,6 +69,7 @@ fi
 
 skip_tests=(
     "op_tests/multigpu_tests/bench_mega_moe_v2.py"
+    "op_tests/multigpu_tests/bench_mega_moe_gfx942.py"
     "op_tests/multigpu_tests/bench_attention_a2a.py"
     "op_tests/multigpu_tests/test_megamoe_internode.py"
     "op_tests/multigpu_tests/test_wide_ep_moe.py"
@@ -275,14 +276,9 @@ for file in "${sharded_files[@]}"; do
             ;;
         op_tests/multigpu_tests/test_mega_moe_v2.py)
             {
-                echo "Running MegaMoE V2 CI suite (DeepSeek-V4-Pro, V4.1-Flash EP8 A8W4 / A4W4 and draft) on 8 GPUs when supported"
+                echo "Running MegaMoE V2 CI suite (DeepSeek-V4-Pro, V4.1-Flash EP8 A8W4 / A4W4 and draft, Muse Spark EP8 A4W4) on 8 GPUs when supported"
             } | tee -a latest_test.log
-            # One process (--suite ci): the small- and large-input routes of each
-            # production instance once against the fp32 reference (plus a hot-expert
-            # small-input call mixing FP8 and BF16 combine rows), the staged route
-            # once, layer rebinding, CUDA graph replay, V4.1-Flash shared_in and the
-            # draft MoE's BF16 return. --suite routes / size are the full runs, by hand.
-            # Needs an 8-XCD gfx950 and mori.
+            # --suite ci: one process, all production instances. Full runs (routes, size, norm) are by hand.
             test_cmd=(
                 timeout 60m
                 bash -c '

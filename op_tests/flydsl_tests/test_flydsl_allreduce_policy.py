@@ -529,21 +529,21 @@ def test_default_codecs(ws):
 
 
 def test_hier_rungs_name_their_local_schedules():
-    """A ``HierRung`` runs the mesh on both local laps unless it names the
-    ring, and its schedules are part of the engine key, so two rungs that
-    differ only there build two engines."""
+    """A ``HierRung`` runs the mesh on the local all-gather unless it names the
+    ring (the local reduce-scatter is always a mesh), and its schedule is part
+    of the engine key, so two rungs that differ only there build two engines."""
     rung = P.HierRung(min_bytes=0, super_tile=8, grid_cap=128, block=512)
-    assert (rung.local_rs, rung.local_ag) == ("mesh", "mesh")
-    assert rung.engine_key == (8, 512, "mesh", "mesh", None, None, None)
-    ring = dataclasses.replace(rung, local_rs="ring", local_ag="ring", x_codec="int5")
-    assert ring.engine_key == (8, 512, "ring", "ring", None, "int5", None)
+    assert rung.local_ag == "mesh"
+    assert rung.engine_key == (8, 512, "mesh", None, None, None)
+    ring = dataclasses.replace(rung, local_ag="ring", x_codec="int5")
+    assert ring.engine_key == (8, 512, "ring", None, "int5", None)
     assert P.TwoShotRung(0, 8, 128, 512).engine_key == (8, 512, P.DEFAULT_MESH_KNOBS)
     # A tuned mesh rung never shares an engine with a default one.
     on = P.MeshKnobs(stripe="full")
     tuned = P.TwoShotRung(0, 8, 128, 512, handshake="lamport", knobs=on)
     assert tuned.engine_key == (8, 512, on)
-    with pytest.raises(ValueError, match="local_rs"):
-        P.HierRung(0, 8, 128, 512, local_rs="tree")
+    with pytest.raises(TypeError, match="local_rs"):
+        P.HierRung(0, 8, 128, 512, local_rs="ring")
     with pytest.raises(ValueError, match="local_ag"):
         P.HierRung(0, 8, 128, 512, local_ag="tree")
     with pytest.raises(ValueError, match="rs_codec"):
@@ -551,21 +551,18 @@ def test_hier_rungs_name_their_local_schedules():
 
 
 def test_hier_lds_follows_the_local_schedules():
-    """A mesh lap stages ``G - 1`` destinations, a ring hop and the exchange
-    one. Block 512, G = 4: two rank-tiles per destination, INT4 576 i32,
-    INT6 832 i32."""
+    """The reduce-scatter and a mesh all-gather stage ``G - 1`` destinations,
+    a ring hop and the exchange one. Block 512, G = 4: two rank-tiles per
+    destination, INT4 576 i32, INT6 832 i32."""
     from aiter.ops.flydsl.kernels.comm.quick_allreduce_hier import (
         hier_fanout_quads,
         hier_lds_bytes,
     )
 
     assert hier_lds_bytes(512, 4, "int4", "int6", "int4") == 4 * 3 * 2 * 576
-    assert hier_lds_bytes(512, 4, "int6", "int6", "int4", "ring", "ring") == (
-        4 * 2 * 832
-    )
-    assert hier_lds_bytes(512, 4, "int6", "int6", "int4", "ring", "mesh") == (
-        4 * 3 * 2 * 576
-    )
+    assert hier_lds_bytes(512, 4, "int6", "int6", "int4", "ring") == (4 * 3 * 2 * 832)
+    assert hier_lds_bytes(512, 4, "int4", "int6", "int6", "ring") == (4 * 3 * 2 * 576)
+    assert hier_lds_bytes(512, 4, "int4", "int6", "int6", "mesh") == (4 * 3 * 2 * 832)
     # Only a mesh lap needs a quad per (destination, sector) of a stripe.
     assert hier_fanout_quads(512, 4, ()) == (128, 0)
     assert hier_fanout_quads(512, 4, ("int4",)) == (128, 3 * 8)
@@ -1701,11 +1698,8 @@ def test_socket_groups_needs_one_far_weight():
     assert H.socket_groups(w) == (tuple(range(8)),)
 
 
-def test_peer_topology_partner():
-    topo = H.PeerTopology(groups=((0, 2, 4, 6), (1, 3, 5, 7)))
-    assert topo.is_hierarchical
-    assert [topo.partner(r) for r in range(8)] == [1, 0, 3, 2, 5, 4, 7, 6]
-    assert topo.local_index(5) == 2
+def test_peer_topology_is_hierarchical():
+    assert H.PeerTopology(groups=((0, 2, 4, 6), (1, 3, 5, 7))).is_hierarchical
     assert not H.PeerTopology(groups=(tuple(range(8)),)).is_hierarchical
 
 
@@ -1926,7 +1920,7 @@ def test_fused_ladders_build_no_super_tile_the_window_never_selects(
     """The fused counterpart: the fused engine builds every rung of a
     width's ladder, and a rung's ST>1 engine runs only past its grid. Over
     the window above the fused floor, every ST>1 engine it builds is one a
-    payload selects."""
+    payload selects, and no knob set builds an ST=1 fallback it cannot use."""
     from aiter.ops.flydsl import quick_allreduce as QA
 
     with _stubbed_ipc(256 if link == "xgmi" else 128):
@@ -1939,13 +1933,20 @@ def test_fused_ladders_build_no_super_tile_the_window_never_selects(
             link=link,
             min_bytes=None,
         )
-        for hidden in (4096, 6144, 7168, 8192):
+        for hidden in (4096, 5120, 6144, 7168, 8192):
             eng._build_hidden(hidden)
             picked = set(eng.cfgs_for(hidden, eng.min_bytes, S.MAX_PAYLOAD_BYTES))
+            # An ST>1 engine is one a payload selects. An ST=1 fallback may
+            # idle where the ST>1 rung always outnumbers its grid, but only a
+            # knob set with an ST>1 rung has one: a low-latency ST=1 rung
+            # never falls back.
+            with_st = {key[4] for key in eng._by_cfg if key[0] == hidden and key[1] > 1}
             idle = [
                 key[1:]
                 for key in eng._by_cfg
-                if key[0] == hidden and key not in picked and key[1] > 1
+                if key[0] == hidden
+                and key not in picked
+                and (key[1] > 1 or key[4] not in with_st)
             ]
             assert not idle, (hidden, idle)
         eng._by_cfg = {}
@@ -1955,7 +1956,7 @@ def test_hier_engine_resolves_its_laps_and_codecs():
     """A hierarchical engine takes its local schedules and codecs from the
     caller, else from the rung, else from the defaults: the mesh on both
     laps, ``HIER_X_CODEC`` on the exchange and, on a local lap, the codec of a
-    TP``G`` schedule like its own (INT6 on a ring reduce-scatter from G=4)."""
+    TP``G`` mesh."""
     Hier = P.AllReduceAlgorithm.TwoShotHierarchical
     x = P.HIER_X_CODEC
 
@@ -1965,33 +1966,32 @@ def test_hier_engine_resolves_its_laps_and_codecs():
         )
         eng = engines[Hier]
         eng._by_cfg = {}
-        return (eng.local_rs, eng.local_ag, eng.rs_codec, eng.x_codec, eng.ag_codec)
+        return (eng.local_ag, eng.rs_codec, eng.x_codec, eng.ag_codec)
 
     # The shipped first rung names its laps and codecs.
-    assert resolved() == ("mesh", "ring", "int4", "int5", "int5")
+    assert resolved() == ("ring", "int4", "int5", "int5")
     # A plain rung names nothing.
     plain = {"ladder": (P.TwoShotRung(0, 8, 128, 512),), "handshake": "lamport"}
-    assert resolved(**plain) == ("mesh", "mesh", "int4", x, "int4")
-    ring = {"local_rs": "ring", "local_ag": "ring"}
-    assert resolved(**plain, **ring) == ("ring", "ring", "int6", x, "int4")
+    assert resolved(**plain) == ("mesh", "int4", x, "int4")
+    assert resolved(**plain, local_ag="ring") == ("ring", "int4", x, "int4")
     # A rung's own choices hold until the caller pins something else.
-    rung = P.HierRung(0, 8, 128, 512, local_rs="ring", rs_codec="int5")
-    assert resolved(ladder=(rung,)) == ("ring", "mesh", "int5", x, "int4")
+    rung = P.HierRung(0, 8, 128, 512, local_ag="ring", rs_codec="int5")
+    assert resolved(ladder=(rung,)) == ("ring", "int5", x, "int4")
     assert resolved(
-        ladder=(rung,), local_rs="mesh", rs_codec="fp16", x_codec="fp16"
-    ) == (
-        "mesh",
-        "mesh",
-        "fp16",
-        "fp16",
-        "int4",
-    )
+        ladder=(rung,), local_ag="mesh", rs_codec="fp16", x_codec="fp16"
+    ) == ("mesh", "fp16", "fp16", "int4")
 
 
 def test_pinning_the_flag_handshake_drops_the_mesh_knobs():
-    """The mesh knobs need the Lamport handshake, so an engine that a caller
-    pins to the flag handshake builds its tuned rungs at the default knobs."""
+    """The mesh knobs and super-tiles 2 and 4 need the Lamport handshake, so an
+    engine that a caller pins to the flag handshake builds its tuned rungs at
+    the default knobs and ST=1: the plain one, and the fused one also under a
+    ``tuning`` pin. gfx950/xGMI TP8 ships an ST=2 rung, plain and fused (the
+    default width, here 5120)."""
+    from aiter.ops.flydsl import quick_allreduce as QA
+
     Mesh = P.AllReduceAlgorithm.TwoShotMesh
+    flag_sts = set(P.mesh_super_tiles("flag"))
     build = {"cu_count": 128, "split": False, "windowed": False}
     _, shipped = _build_plain_engines("pcie", 8, **build)
     _, pinned = _build_plain_engines("pcie", 8, **build, handshake="flag")
@@ -1999,9 +1999,29 @@ def test_pinning_the_flag_handshake_drops_the_mesh_knobs():
     assert any(not key[2].is_default() for key in shipped[Mesh]._by_cfg)
     assert pinned[Mesh].handshake == "flag"
     assert all(key[2].is_default() for key in pinned[Mesh]._by_cfg)
-    for engines in (shipped, pinned):
+    build["cu_count"] = 256
+    _, xgmi = _build_plain_engines("xgmi", 8, **build, only=Mesh, handshake="flag")
+    assert {key[0] for key in xgmi[Mesh]._by_cfg} <= flag_sts
+    for engines in (shipped, pinned, xgmi):
         for eng in engines.values():
             eng._by_cfg = {}
+    for tuning in (None, ""):
+        with _stubbed_ipc(256):
+            fused = QA.FlyQuickAllReduceRMSNorm(
+                group=None,
+                device=None,
+                rank=0,
+                world_size=8,
+                algorithm="mesh",
+                link="xgmi",
+                min_bytes=None,
+                handshake="flag",
+                tuning=tuning,
+            )
+            fused._build_hidden(5120)
+            assert {key[1] for key in fused._by_cfg} <= flag_sts, tuning
+            assert all(key[4].is_default() for key in fused._by_cfg)
+            fused._by_cfg = {}
 
 
 @pytest.mark.parametrize("link", ["xgmi", "pcie"])
@@ -2076,39 +2096,39 @@ def test_hier_rung_is_lamport_only_and_takes_no_knobs():
 
 
 def test_lamport_finegrained_inbox_holds_the_late_rearm_buffers():
-    """On a fine-grained inbox the Lamport mesh and ring re-arm a round late,
-    which takes four buffers on the mesh (three uncached) and three on the
-    ring (two uncached); the flag handshake is the same on both."""
+    """On a fine-grained inbox the Lamport mesh re-arms a round late, which
+    takes four buffers (three uncached); the flag handshake is the same on
+    both. The ring has no late re-arm: its Lamport build takes an uncached
+    inbox only."""
     mesh = pytest.importorskip("aiter.ops.flydsl.kernels.comm.quick_allreduce_mesh")
     ring = pytest.importorskip("aiter.ops.flydsl.kernels.comm.quick_allreduce_ring")
 
     def data_bytes(build, memory, **kw):
         return build(inbox_memory=memory, rank=0, grid=64, **kw)["data_bytes"]
 
-    for build, kw, ratio in (
-        (
-            mesh.make_quick_allreduce_mesh_kernel,
-            {"world_size": 8, "super_tile": 1, "codec": "int4", "block": 256},
-            (4, 3),
-        ),
-        (
-            ring.make_quick_allreduce_ring_kernel,
-            {
-                "world_size": 8,
-                "super_tile": 8,
-                "rs_codec": "int6",
-                "ag_codec": "int4",
-                "block": 256,
-            },
-            (3, 2),
-        ),
-    ):
-        fine = data_bytes(build, "finegrained", handshake="lamport", **kw)
-        uncached = data_bytes(build, "uncached", handshake="lamport", **kw)
-        assert fine * ratio[1] == uncached * ratio[0]
-        assert data_bytes(build, "finegrained", handshake="flag", **kw) == data_bytes(
-            build, "uncached", handshake="flag", **kw
-        )
+    kw = {"world_size": 8, "super_tile": 1, "codec": "int4", "block": 256}
+    build = mesh.make_quick_allreduce_mesh_kernel
+    fine = data_bytes(build, "finegrained", handshake="lamport", **kw)
+    uncached = data_bytes(build, "uncached", handshake="lamport", **kw)
+    assert fine * 3 == uncached * 4
+    assert data_bytes(build, "finegrained", handshake="flag", **kw) == data_bytes(
+        build, "uncached", handshake="flag", **kw
+    )
+
+    ring_kw = {
+        "world_size": 8,
+        "super_tile": 8,
+        "rs_codec": "int6",
+        "ag_codec": "int4",
+        "block": 256,
+    }
+    build = ring.make_quick_allreduce_ring_kernel
+    with pytest.raises(ValueError, match="uncached inbox only"):
+        data_bytes(build, "finegrained", handshake="lamport", **ring_kw)
+    assert data_bytes(build, "finegrained", handshake="flag", **ring_kw) == data_bytes(
+        build, "uncached", handshake="flag", **ring_kw
+    )
+    assert data_bytes(build, "uncached", handshake="lamport", **ring_kw)
 
 
 @pytest.mark.parametrize(

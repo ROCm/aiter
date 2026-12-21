@@ -314,7 +314,7 @@ class FlyDSLQuickAllReduce:
                     exc_info=True,
                 )
                 ok = False
-            if all_ranks_agree(ok, group) and len(topo.groups) >= 2:
+            if all_ranks_agree(ok, group) and topo.is_hierarchical:
                 # The topology is identical on every rank, so every rank falls
                 # back together. A groups override that the kernel cannot
                 # build on (unequal sizes, not two groups) must not reach the

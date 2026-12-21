@@ -465,9 +465,9 @@ class TwoShotRung:
 
 @dataclass(frozen=True)
 class HierRung(TwoShotRung):
-    """A hierarchical rung: a ``TwoShotRung`` plus the schedule of each local
-    lap, ``local_rs`` for the reduce-scatter and ``local_ag`` for the
-    all-gather inside a group, ``"mesh"`` or ``"ring"``.
+    """A hierarchical rung: a ``TwoShotRung`` plus the schedule of the local
+    all-gather inside a group, ``local_ag``, ``"mesh"`` or ``"ring"``. The
+    local reduce-scatter is always a mesh.
 
     The choice follows the TP``G`` policy of the same platform: the mesh's one
     hop wins on small payloads, the ring's ``G - 1`` single-destination hops
@@ -475,10 +475,8 @@ class HierRung(TwoShotRung):
 
     ``rs_codec``, ``x_codec`` and ``ag_codec`` are the rung's wire formats,
     ``None`` for the default: ``HIER_X_CODEC`` on the exchange and, on a local
-    lap, that of a TP``G`` schedule like its own (``default_codecs``; a ring
-    reduce-scatter requantizes its partial at every hop, so it is INT6 from
-    ``RS_INT6_MIN_WORLD``). Codecs a caller passes to the engine override
-    them.
+    lap, that of a TP``G`` mesh (``default_codecs``). Codecs a caller passes to
+    the engine override them.
 
     The hierarchical kernel runs the Lamport handshake only, on all three
     laps, so ``handshake`` must be ``"lamport"``, the default here. It has no
@@ -486,7 +484,6 @@ class HierRung(TwoShotRung):
     """
 
     handshake: str = "lamport"
-    local_rs: str = "mesh"
     local_ag: str = "mesh"
     rs_codec: str | None = None
     x_codec: str | None = None
@@ -504,12 +501,11 @@ class HierRung(TwoShotRung):
                 f"HierRung.knobs: the hierarchical kernel takes no mesh tuning "
                 f"knobs, got {str(self.knobs)!r}"
             )
-        for name in ("local_rs", "local_ag"):
-            if getattr(self, name) not in HIER_LOCAL_SCHEDULES:
-                raise ValueError(
-                    f"{name} must be one of {HIER_LOCAL_SCHEDULES}, "
-                    f"got {getattr(self, name)!r}"
-                )
+        if self.local_ag not in HIER_LOCAL_SCHEDULES:
+            raise ValueError(
+                f"local_ag must be one of {HIER_LOCAL_SCHEDULES}, "
+                f"got {self.local_ag!r}"
+            )
         for name in ("rs_codec", "x_codec", "ag_codec"):
             value = getattr(self, name)
             if value is not None and value not in HIER_CODECS:
@@ -519,12 +515,10 @@ class HierRung(TwoShotRung):
 
     @property
     def engine_key(self) -> tuple:
-        """``(super_tile, block, local_rs, local_ag, rs_codec, x_codec,
-        ag_codec)``."""
+        """``(super_tile, block, local_ag, rs_codec, x_codec, ag_codec)``."""
         return (
             self.super_tile,
             self.block,
-            self.local_rs,
             self.local_ag,
             self.rs_codec,
             self.x_codec,
@@ -1234,7 +1228,6 @@ HIER_ST_LADDER: dict[tuple[str, str, int], tuple[HierRung, ...]] = {
             grid_cap=256,
             block=512,
             handshake="lamport",
-            local_rs="mesh",
             local_ag="ring",
             rs_codec="int4",
             x_codec="int5",
