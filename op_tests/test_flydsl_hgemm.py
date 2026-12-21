@@ -508,12 +508,26 @@ def test_hgemm_small_m(m, n, k, name):
     }
 
 
+def _shipped_small_m_rows_or_skip(check):
+    """The shipped small-M rows of this GPU; when it has none (another arch or CU count), the checks built on them
+    say they are skipped instead of passing without checking anything."""
+    rows = _small_m_rows()
+    if not rows:
+        aiter.logger.warning(
+            "%s skipped: no shipped small-M row for %s with %d CUs",
+            check,
+            get_gfx_runtime(),
+            get_cu_num(),
+        )
+    return rows
+
+
 def check_small_m_shipped_rows():
     """Every shipped small-M row of this arch: its name parses and round-trips, and the dispatcher picks it for its
     exact M. Its kernel is not compiled here."""
     from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config
 
-    rows = _small_m_rows()
+    rows = _shipped_small_m_rows_or_skip("small-M shipped rows")
     for m, n, k, name in rows:
         params = get_flydsl_hgemm_kernel_params(name)
         assert (
@@ -660,7 +674,7 @@ def check_small_m_layout_fallback():
     """A small-M row met with a B its kernels cannot read (strided rows) must fall back, not raise."""
     from aiter.tuned_gemm import tgemm
 
-    rows = _small_m_rows()
+    rows = _shipped_small_m_rows_or_skip("check_small_m_layout_fallback")
     if not rows:
         return
     m, n, k, _ = rows[0]
@@ -688,7 +702,7 @@ def check_small_m_batched_out():
     from aiter.ops.flydsl import gemm_kernels
     from aiter.tuned_gemm import gemm_a16w16_out
 
-    rows = _small_m_rows()
+    rows = _shipped_small_m_rows_or_skip("check_small_m_batched_out")
     if not rows:
         return
     m, n, k, _ = rows[0]
@@ -727,7 +741,7 @@ def check_small_m_unfused_bias():
     """
     from aiter import tuned_gemm
 
-    rows = _small_m_rows()
+    rows = _shipped_small_m_rows_or_skip("check_small_m_unfused_bias")
     if not rows:
         return
     m, n, k, name = rows[0]
@@ -790,7 +804,7 @@ def check_small_m_aot_strided_a():
             for job in aot_gemm.parse_csv(path)
             if job.get("strided_a")
         )
-    for m, n, k, name in _small_m_rows():
+    for m, n, k, name in _shipped_small_m_rows_or_skip("check_small_m_aot_strided_a"):
         replayed = (m, n, k, name) in strided
         # one row of A has no row stride: the dispatcher serves it with the packed kernel
         assert replayed == (
@@ -802,7 +816,10 @@ def check_small_m_exact_m():
     """A small-M row is compiled for its M: a smaller M that pads up to it must not get that row."""
     from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config
 
-    shipped = {(m, n, k) for m, n, k, _ in _small_m_rows()}
+    shipped = {
+        (m, n, k)
+        for m, n, k, _ in _shipped_small_m_rows_or_skip("check_small_m_exact_m")
+    }
     checked = 0
     for m, n, k in sorted(shipped):
         for smaller in range(1, m):
