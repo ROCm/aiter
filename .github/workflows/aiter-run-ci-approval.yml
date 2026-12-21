@@ -38,6 +38,7 @@ jobs:
             const pr = context.payload.pull_request;
             const action = context.payload.action;
             const eventHeadSha = pr.head.sha;
+            const previousHeadSha = context.payload.before || '';
             const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
 
             const live = (await github.rest.pulls.get({
@@ -130,14 +131,71 @@ jobs:
                 .write();
             }
 
+            async function latestApprovalStatus(sha) {
+              const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
+                owner,
+                repo,
+                ref: sha,
+                per_page: 100,
+              });
+              return statuses
+                .filter(status => status.context === APPROVAL_CONTEXT)
+                .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0];
+            }
+
+            async function canCarryForwardApproval() {
+              if (!previousHeadSha) {
+                core.info('No previous head SHA is present on this synchronize event.');
+                return false;
+              }
+
+              const previousStatus = await latestApprovalStatus(previousHeadSha);
+              if (!previousStatus) {
+                core.info(`Previous head ${previousHeadSha} has no ${APPROVAL_CONTEXT} status.`);
+                return false;
+              }
+              if (previousStatus.state !== 'success') {
+                core.info(`Previous head ${previousHeadSha} approval status is ${previousStatus.state}.`);
+                return false;
+              }
+              if (previousStatus.creator?.login !== 'github-actions[bot]') {
+                core.info(`Previous head ${previousHeadSha} approval status was created by ${previousStatus.creator?.login || '<unknown>'}.`);
+                return false;
+              }
+
+              const { data: headCommit } = await github.rest.repos.getCommit({
+                owner,
+                repo,
+                ref: live.head.sha,
+              });
+              const parentShas = headCommit.parents.map(parent => parent.sha);
+              const isUpdateBranchMerge = (
+                parentShas.length === 2 &&
+                parentShas.includes(previousHeadSha) &&
+                parentShas.includes(live.base.sha)
+              );
+              if (!isUpdateBranchMerge) {
+                core.info(`New head ${live.head.sha} is not a two-parent update-branch merge of ${previousHeadSha} and ${live.base.sha}.`);
+                return false;
+              }
+
+              return true;
+            }
+
             let approver = context.actor;
             let description = `run-ci approved by @${approver}`;
             let authorized;
             let denial = '';
 
             if (action === 'synchronize') {
-              await removeRunCi(`New commit pushed; ${RUN_CI_LABEL} requires fresh approval from a non-author write-access user`);
-              return;
+              if (await canCarryForwardApproval()) {
+                authorized = true;
+                approver = 'github-actions[bot]';
+                description = `run-ci approval carried forward after update branch`;
+              } else {
+                await removeRunCi(`New commit pushed; ${RUN_CI_LABEL} requires fresh approval from a non-author write-access user`);
+                return;
+              }
             } else {
               const actorHasWriteAccess = await hasWriteAccess(approver);
               const isSelfApproval = approver === live.user.login;
