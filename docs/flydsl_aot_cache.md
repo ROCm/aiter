@@ -279,52 +279,28 @@ GEMM entries beneath their routed custom ops.
   alignment and the weight tags of `TENSOR_ATTRS`, never by data. A value
   outside the supported set (an object, a closure) makes the call
   unreplayable; its launches build what they miss.
-- **When.** On gfx950 and gfx1250 (`MOE_REPLAY["entry_archs"]`, resolved
-  once per entry from the current device), MoE waits for its replay at the
-  first replayable eager call for a signature, before dispatch. A decode hit
-  in memory or on disk says nothing about the other tiles that prefill can
-  need. gfx950 MegaMoEV2 does this at construction. Graph capture does not
-  start those replays. On other archs (gfx942: CK/ASM MoE) MoE, like every
-  other entry, still waits until the first launch that misses. Both use
-  the same per-process signature lock and a
+- **When.** The entry wrapper only notes the call for the thread. The first
+  launch inside it that misses the AOT cache (`FlyDSLAotCache`, or a FlyDSL
+  trace/compile on the JIT path) replays the call's signature and waits for
+  it, outside the cache's lock. A signature has a per-process lock and a
   per-stamp file lock, so ranks with the same call share one replay;
   concurrent replays of a cache directory are bounded by
-  `aot_warm_up.replay_slot`. One deadline (`_TIMEOUT` from the request)
+  `aot_warm_up.replay_slot`. One deadline (`_TIMEOUT` from the first miss)
   bounds the waits for the per-stamp lock and for a slot; the warm-up is
   skipped, with nothing recorded, when either does not come free in time.
   The replay then has the full `_TIMEOUT` of its own, and one that times
-  out leaves a `.failed` file. Only one replay runs per signature per
-  process. An eager MoE call outside every other entry and warm-up frame
-  identifies its signature: a full capture (100-200 us) once per key of
-  its arguments' types, values, and tensor shapes, strides, dtypes,
-  devices, address alignment and `TENSOR_ATTRS` (`call_warm_up._fast_key`);
-  later calls of the key look it up, about 0.6 us per tensor argument
-  (some 11 us for a 9-tensor `fused_moe` call against 0.5 us without the
-  warm-up, on an MI355X host). Graph replay runs none of it, and a MegaMoE
-  instance's calls do not identify one. Measure startup time and eager
-  latency on the serving workload.
-- **In process** (gfx1250 `MegaMoEGfx1250`). Its dispatch, combine, plan,
-  fused stage-1 and grouped GEMM launchers take this process's arena, so no
-  replay process can remake them, and none is started. Instead
-  `call_warm_up.warm_up_locally` compiles them (compile-only, no peer memory
-  or collective) at construction, and for a biased call at its first eager
-  call of those bias dtypes, once per instance; a failure is logged and not
-  retried, as a signature's. Calls then run inside `call_warm_up.local_frame`
-  of that warm-up, as a `MegaMoEV2`'s run inside its instance frame: a kernel
-  built at a launch is logged once, or raises under strict mode, and nested
-  MoE entries do not capture a signature. On a warm cache the grouped GEMMs
-  load from the AOT cache; the other launchers are traced again in each
-  process (FlyDSL's disk cache spares their compile), since they are not
-  AOT entries.
+  out leaves a `.failed` file. A MegaMoE instance (`@replayed_instance`)
+  captures its constructor's signature and is warmed up the same way, at
+  the first launch inside it that misses: an instance whose entries are on
+  disk starts no replay.
 - **Replay** (`call_replay.py`, in a process of its own): calls the wrapped
   function under `dry_run` on FakeTensors at every M the runtime may tell
   apart (0-16, powers of two and neighbours up to
   `AITER_FLYDSL_AOT_WARM_UP_MAX_M`, tuned M of the tables the call read,
-  padded-M tiers and the exact serving limit, plus tile edges for GEMMs).
-  Grouped MoE adds route, gather and quantization transitions for the
-  call's top-k, hidden dimension and CU count. The replay bisects between M that
-  request different kernels, includes tables first reached by bisection,
-  and builds each missing entry once. The
+  padded-M tiers; GEMMs also every tile edge; on gfx1250 a grouped MoE
+  call also its route, gather and quantization transitions for its top-k,
+  hidden dimension and CU count, `MOE_REPLAY["edges"]`), bisects between M that
+  request different kernels, and builds each missing entry once. The
   default bound is eight times the last padded-M tier (1,048,576), for MoE
   and GEMM alike: some 65 points for a MoE call, some 4,400 for a GEMM,
   whose tile edges are every 16 rows up to 16,384 and every 256 up to
@@ -346,10 +322,7 @@ GEMM entries beneath their routed custom ops.
   replay depended on: the aiter sources it imported, the variables they
   name (with the values of the process that waited for the replay, not the
   replay process's, which differ by design), and the tuned tables it read
-  (`call_replay._config_reads`), each with its path and hash. MoE stamps also
-  list the exact object stems. The first check in a process requires each
-  sidecar and an object with an ELF header. A missing pair triggers a new
-  replay that only builds the missing entries. Stamps that no longer
+  (`call_replay._config_reads`), each with its path and hash. It is reused only while all of them are unchanged. Stamps that no longer
   hold are not removed (another install sharing the cache directory may
   hold under them); a signature keeps its eight most recently used ones.
 - **Strict mode.** `AITER_FLYDSL_AOT_STRICT=1` raises `StrictCompileError`
@@ -363,12 +336,11 @@ GEMM entries beneath their routed custom ops.
   gfx1250 EP scatter context (`stage2_scatter`, `ep_source_token_map`),
   calls with no tokens,
   calls of one token with a one-element token argument other than the one
-  M is read from or the explicit top-1 routing tensors (a per-tensor
-  scale cannot be told from a per-token one
+  M is read from (a per-tensor scale cannot be told from a per-token one
   there: the first call of more tokens warms up),
   calls whose tensors are on another device than the current one, and
   launches outside every entry.
-- **Serving.** The replay runs at the first eligible call or miss, on the
+- **Serving.** The replay runs at the first launch that misses, on the
   thread of that call, which waits for it (up to the timeout). A server
   should therefore make its warm-up (dummy) run of every shape it serves
   before its collectives run under a timeout, or a rank waiting on its
@@ -1117,23 +1089,18 @@ An EP-scatter launch of the grouped GEMM bakes its arena handle, a value of
 the process, as a constexpr, so no prebuild can write its entry: it launches
 through `launch_gemm_a8w4_tdm_ep()`, an unbound copy of the launcher that stays
 on the JIT path. With call warm-up enabled, gfx1250 MegaMoE compiles those
-handles locally using the live arena and meta tensors. It covers the compact
-plan alignments and widths, the dispatch schedule, the configured combine
-wires and the grouped GEMMs at receive-bucket boundaries including CSV splits.
-At construction the no-bias path also compiles the eligible fused stage-1
-launchers using the local arena. Its first eager collective still runs in
-the original order on all ranks. Bias dtypes are only known at the first
-biased call. The gfx942 EP
-runtime prepares its main, hybrid and small-M launchers at construction.
-MegaMoE TP's collective `prepare` arms distinct small-engine configurations
-for all reachable local counts and retains the explicit list for the actual warm-up runs.
-These preloads are optional (`call_warm_up.try_preload`): a compile that
-fails is logged once and left to compile at first use, as without them, and
-raises under strict mode. None of them runs a collective, except TP's
-`_arm_all`: it compiles every configuration first and then exchanges the
-failures in one collective that every rank reaches, arming only the
-configurations that compiled on every rank, so later lazy arms stay
-symmetric.
+handles at construction, in its process, with the live arena and meta tensors
+(`mega_moe_gfx1250/warmup.py`, `tensor_shim.preload_launches`: compile-only,
+no launch, no peer memory or collective): the compact plan alignments and
+widths, the dispatch schedule, the configured combine wires, the grouped GEMMs
+at receive-bucket boundaries (CSV splits and the capacity included) and the
+eligible fused stage-1 launchers. Its first eager collective still runs in the
+original order on all ranks. Bias dtypes are known only at a forward, so a
+biased call compiles its GEMMs at its first eager launch, as before. Nothing
+runs per forward. A failed preload is logged once and its kernels compile at
+first use; it raises under strict mode. On a warm cache the grouped GEMMs load
+from the AOT cache; the other launchers are traced again in each process
+(FlyDSL's disk cache spares their compile), since they are not AOT entries.
 The activation builders of `moe_kernels.py`
 (`silu_and_mul_fq`, `swiglu_and_mul`: split-K stage 1 and the CK-Tile stage 1
 of an interleaved a8w4 call reach them) go through the caches

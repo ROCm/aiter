@@ -1303,34 +1303,52 @@ def test_s1f_preload_uses_live_policy_without_launching(monkeypatch):
     assert len(ran) == 1
 
 
-def test_grouped_warm_up_is_settled_once_per_bias_dtypes(monkeypatch):
+@pytest.mark.parametrize("fused", [False, True])
+def test_construction_warm_up_is_unbiased_local_and_optional(monkeypatch, fused):
     from types import SimpleNamespace as NS
 
     from aiter.aot.flydsl import call_warm_up
     from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import warmup
 
     mega = object.__new__(MM.MegaMoEGfx1250)
-    mega._warm_states = {}
-    mega._config = NS(stage1_fused=False)
+    preloaded = []
+    fusion = NS(preload=lambda: preloaded.append("s1f"))
+    mega._config = NS(stage1_fused=fused)
+    mega._ep = NS(_dispatch=NS(fusion=fusion))
     mega.geometry = _geometry(4, 7168, 8, 4096, 8)
-    monkeypatch.setattr(call_warm_up, "_ACTIVE", True)
+    monkeypatch.setattr(call_warm_up, "_enabled", lambda: True)
+    monkeypatch.setattr(call_warm_up, "_logged", set())
+    monkeypatch.delenv(call_warm_up.STRICT_ENV, raising=False)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     seen = []
 
     def build(mega, biases):
-        seen.append(tuple(None if b is None else b.dtype for b in biases))
-        if len(seen) == 1:
-            raise RuntimeError("a build failure")
+        seen.append(biases)
 
     monkeypatch.setattr(warmup, "_preload", build)
-    # A failure is settled too: the launches build what they miss, once.
-    assert mega._warm_up(None, None) is call_warm_up._FAILED
-    assert mega._warm_up(None, None) is call_warm_up._FAILED
-    bias = torch.empty(4, dtype=torch.float32)
-    state = mega._warm_up(bias, None)
-    assert type(state) is call_warm_up.Local and "float32" in state.what
-    assert mega._warm_up(bias, torch.empty(0)) is state
-    assert seen == [(None, None), (torch.float32, None)]
-    monkeypatch.setattr(call_warm_up, "_ACTIVE", False)
-    assert mega._warm_up(None, torch.empty(1, dtype=torch.bfloat16)) is None
-    assert len(seen) == 2
+    warmup.warm_up(mega)
+    assert seen == [(None, None)]
+    assert preloaded == (["s1f"] if fused else [])
+
+    def fail(mega, biases):
+        raise RuntimeError("a build failure")
+
+    # A failure is logged once and left to the first launch; strict raises.
+    monkeypatch.setattr(warmup, "_preload", fail)
+    warned = []
+    monkeypatch.setattr(warmup.logger, "warning", lambda msg, **kw: warned.append(msg))
+    warmup.warm_up(mega)
+    warmup.warm_up(mega)
+    assert len(warned) == 1 and "in-process warm-up failed" in warned[0]
+    monkeypatch.setenv(call_warm_up.STRICT_ENV, "1")
+    with pytest.raises(RuntimeError, match="a build failure"):
+        warmup.warm_up(mega)
+    monkeypatch.setattr(call_warm_up, "_enabled", lambda: False)
+    warmup.warm_up(mega)
+
+
+def test_recv_bounds_include_a_non_power_of_two_capacity():
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import warmup
+
+    config = _config(D.COMPACT, C.FUSED_SCATTER, "fp4", ("bf16",), 4, 7168, 8, 4096, 8)
+    assert int(config.max_recv) in warmup.recv_bounds(config)

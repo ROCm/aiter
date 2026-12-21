@@ -202,7 +202,9 @@ class _FusedScatterCombine:
             off_xdb_mem=res.arena.offset("cross_device_barrier"),
         )
 
-        from aiter.aot.flydsl.call_warm_up import _enabled, try_preload
+        from aiter.aot.flydsl.call_warm_up import _enabled
+
+        from ..warmup import try_preload
 
         if _enabled():
             try_preload("the gfx1250 MegaMoE combine", self._preload)

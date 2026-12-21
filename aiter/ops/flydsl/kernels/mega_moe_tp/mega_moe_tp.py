@@ -13,12 +13,11 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 
-from aiter import logger
 from aiter.jit.core import AITER_CONFIGS
 
 from ...ipc_heap import IpcHeap as _Ipc
 from ..kernels_common import ceildiv
-from ..tensor_shim import _run_compiled, preload_launches
+from ..tensor_shim import _preload_compiled, _run_compiled
 from .common import device_key, nearest, tuned_rows
 from .mega_moe_tp_config import (
     CTRL_ERR,
@@ -485,7 +484,6 @@ class MegaMoeTPEngine:
         self._tail_cfgs: dict = {}
         self._launchers: dict = {}
         self._armed: set = set()
-        self._warm_counts = range(1, self.mmax + 1)
         self._args = (None, None)
 
     def capacity(self, upto: int) -> int:
@@ -1099,10 +1097,6 @@ class MegaMoeTPEngine:
                         runs.append((m, tn))
         if not warmup:
             return
-        from aiter.aot.flydsl.call_warm_up import _enabled
-
-        if _enabled():
-            self._arm_all(tail, tail_bf16)
         for attempt in range(2):
             for m, tn in runs:
                 self._warmup(m, tn)
@@ -1113,60 +1107,6 @@ class MegaMoeTPEngine:
                 return
             self.reset()
         raise RuntimeError(f"MegaMoeTP.prepare: warmup launches timed out ({errs})")
-
-    def _arm_all(self, tail, tail_bf16):
-        # A distinct tuned row can lie strictly between two captured counts.
-        # Pick one local count per key. Only the requested counts execute
-        # warm-up forwards or participate in watchdog validation.
-        representatives = {}
-        for m in self._warm_counts:
-            try:
-                cfg = self.config(m)
-            except ValueError:
-                # Capacity can include unservable counts (e.g. bf16 beyond
-                # small-M). Explicit prepare requests are checked above.
-                continue
-            representatives.setdefault(cfg, m)
-            if (tail or tail_bf16) and self.tail_ok(m):
-                for on, tn in ((tail, 1), (tail_bf16, 2)):
-                    if on:
-                        cfg = dataclasses.replace(self.tail_config(m), tn=tn)
-                        representatives.setdefault(cfg, m)
-        pending = [
-            (cfg, m)
-            for cfg, m in representatives.items()
-            if self._key(cfg) not in self._armed
-        ]
-        from aiter.aot.flydsl import call_warm_up
-
-        # Optional configs: compile them all, then one collective that every
-        # rank reaches whether or not a compile failed. A config is armed
-        # only where it compiled on every rank, so a later lazy _arm (one
-        # barrier each) stays symmetric; a failed one compiles at first use.
-        failed = []
-        for index, (cfg, m) in enumerate(pending):
-            try:
-                self._compile(cfg, m)
-            except Exception:  # noqa: BLE001  logged; first use retries it
-                failed.append(index)
-                if call_warm_up._first("mega_moe_tp_arm", self._key(cfg)):
-                    logger.warning(
-                        f"MegaMoeTP: preloading launch config {cfg} failed; "
-                        "it compiles at first use",
-                        exc_info=True,
-                    )
-        torch.cuda.synchronize(self.device)
-        got = [None] * self.tp
-        dist.all_gather_object(got, failed, group=self.arena.group)
-        bad = {index for ranks in got for index in ranks}
-        if bad and call_warm_up.strict():
-            raise RuntimeError(
-                f"MegaMoeTP: {len(bad)} launch config(s) failed to preload "
-                f"under {call_warm_up.STRICT_ENV}=1"
-            )
-        for index, (cfg, _) in enumerate(pending):
-            if index not in bad:
-                self._armed.add(self._key(cfg))
 
     def _warmup(self, m: int, tn: int = 0) -> None:
         rows = m * self.tp if self.ar else m
@@ -1196,18 +1136,13 @@ class MegaMoeTPEngine:
                 f"MegaMoeTP: launch config {cfg} first used inside CUDA graph "
                 "capture; call prepare(local_tokens) (or run it eagerly) first"
             )
-        self._compile(cfg, m)
-        torch.cuda.synchronize(self.device)
-        self.arena.barrier()
-        self._armed.add(self._key(cfg))
-
-    def _compile(self, cfg: LaunchCfg, m: int = 0) -> None:
-        """Compile ``cfg``'s launcher on this rank (no launch, no collective)."""
         fn = self._launcher(cfg)
         m = m or next(m for m, c in self._cfgs.items() if c == cfg)
         args = self._launch_args(m, cfg, self.y, None, None, None)
-        with preload_launches():
-            _run_compiled(fn, *args, torch.cuda.current_stream())
+        _preload_compiled(fn, *args, torch.cuda.current_stream())
+        torch.cuda.synchronize(self.device)
+        self.arena.barrier()
+        self._armed.add(self._key(cfg))
 
     def _launch_args(self, m, cfg, y, x, ids, tw, tail=None):
         peers = [int(b) for b in self.arena.base_ptrs] + [0] * (MAX_TP - self.tp)

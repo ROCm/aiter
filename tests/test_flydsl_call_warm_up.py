@@ -16,7 +16,6 @@ def _fresh_warm_ups(monkeypatch):
     from aiter.aot.flydsl import call_warm_up
 
     monkeypatch.setattr(call_warm_up, "_settled", {})
-    monkeypatch.setattr(call_warm_up, "_on_entry_by", {})
 
 
 def test_a_call_stamp_holds_the_waiting_process_s_values(monkeypatch, tmp_path):
@@ -1310,51 +1309,23 @@ def test_a_replay_s_job_count_is_capped_like_its_default(monkeypatch):
     assert aot_warm_up._workers() == 3
 
 
-@pytest.mark.parametrize(
-    "capture,moe,expected", [(True, True, 0), (False, True, 1), (False, False, 0)]
-)
-def test_moe_warms_before_dispatch_even_on_memory_hits(
-    monkeypatch, warming, entry_name, capture, moe, expected
-):
-    import torch
-
-    from aiter.aot.flydsl import call_warm_up as wu
-
-    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capture)
-    monkeypatch.setattr(wu, "_device_info", lambda *a: (("arch", "gfx950"),))
-
-    @wu.replayed_entry(
-        entry_name, tokens=("x",), **(wu.MOE_REPLAY if moe else wu.GEMM_REPLAY)
-    )
-    def call(x):
-        assert len(warming) == expected  # no launch, trace or cache lookup
-
-    call(torch.empty(32, 16))
-    assert len(warming) == expected
-
-
-def test_non_power_of_two_serving_limit_is_replayed():
-    from aiter.aot.flydsl.call_replay import token_points
-
-    assert 6153 in token_points(32, 6153)
-
-
-def test_preload_is_local_does_not_dispatch_and_keeps_jit_handles(monkeypatch):
+def test_preload_compiles_without_launching_and_keeps_the_function(monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
     import torch
 
     from aiter.ops.flydsl.kernels import tensor_shim as ts
 
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    trace, launched = [], []
+    built, launched = [], []
 
-    def build(exe, *args):
-        trace.append(args)
+    def compile_only(exe, *args):
+        built.append(args)
         return lambda *a: launched.append(a)
 
-    monkeypatch.setattr(ts, "_compile_only", build)
+    monkeypatch.setattr(ts, "_compile_only", compile_only)
+    monkeypatch.setattr(
+        ts, "_compile_and_run", lambda *a: pytest.fail("a launch while preloading")
+    )
 
     def fn():
         pass
@@ -1365,15 +1336,13 @@ def test_preload_is_local_does_not_dispatch_and_keeps_jit_handles(monkeypatch):
         with pytest.raises(TypeError):
             ts._run_compiled(fn, torch.empty(1))
         assert launched == []
+        # Another thread's launch is not preloaded: it runs.
         with ThreadPoolExecutor(1) as pool:
             pool.submit(ts._run_compiled, fn, 3, 64, specialization_key=64).result()
     ts._run_compiled(fn, 7, 16, specialization_key=16)
-    assert trace == [(0, 16), (0, 64)]
+    assert built == [(0, 16), (0, 64)]
     assert launched == [(3, 64), (7, 16)]
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
-    with ts.preload_launches():
-        ts._run_compiled(fn, 0, 16, specialization_key=16)
-    assert len(trace) == 3
+    assert ts._preload_scopes == 0
 
 
 def test_grouped_replay_sees_both_sides_of_a_non_power_of_two_quant_threshold(
@@ -1385,50 +1354,11 @@ def test_grouped_replay_sees_both_sides_of_a_non_power_of_two_quant_threshold(
     monkeypatch.setenv("AITER_FLYDSL_COMPACT_SCALE_MIN_TOKENS", "3501")
     points = token_points(32, 8192, extra_edges=grouped_token_edges(6))
     assert {3500, 3501, 3502} <= set(points)
+    # Without extra edges, the points are those of every other arch.
+    assert 3501 not in token_points(32, 8192)
 
 
-def test_tp_arms_one_count_per_configuration_including_a_single_prefill_row(
-    monkeypatch,
-):
-    import types
-
-    from aiter.ops.flydsl.kernels.mega_moe_tp import mega_moe_tp as tp
-    from aiter.ops.flydsl.kernels.mega_moe_tp.mega_moe_tp import (
-        LaunchCfg,
-        MegaMoeTPEngine,
-    )
-
-    engine = object.__new__(MegaMoeTPEngine)
-    engine.mmax = 8192
-    engine._warm_counts = range(1, 4097)
-
-    def config(m):
-        assert m <= 4096
-        if m == 3501:
-            raise ValueError("outside this schedule")
-        return LaunchCfg(5 if m == 3502 else 3)
-
-    engine.config = config
-    engine.tail_ok = lambda m: m <= 32
-    engine.tail_config = engine.config
-    armed = []
-    engine._compile = lambda cfg, m: armed.append((cfg.mt, cfg.tn, m))
-    engine._key = lambda cfg: cfg
-    engine._armed = set()
-    engine.device, engine.tp = "cpu", 1
-    engine.arena = types.SimpleNamespace(group=None)
-    monkeypatch.setattr(tp.torch.cuda, "synchronize", lambda *a: None)
-    monkeypatch.setattr(
-        tp.dist,
-        "all_gather_object",
-        lambda out, obj, group=None: out.__setitem__(0, obj),
-    )
-    engine._arm_all(True, True)
-    assert armed == [(3, 0, 1), (3, 1, 1), (3, 2, 1), (5, 0, 3502)]
-    assert len(engine._armed) == 4
-
-
-def test_moe_replays_single_token_top1_and_router_edges():
+def test_moe_replays_the_grouped_edges_on_gfx1250_only():
     import torch
 
     from aiter.aot.flydsl import call_signature as cs
@@ -1443,19 +1373,18 @@ def test_moe_replays_single_token_top1_and_router_edges():
         tokens=("hidden_states", "topk_ids", "topk_weight"),
         **wu.MOE_REPLAY,
     )
-    hidden = torch.empty(1, 6144)
+    hidden = torch.empty(2, 6144)
     sig = cs.capture(
         "moe",
         entry,
         {
             "hidden_states": hidden,
-            "topk_ids": torch.empty(1, 1, dtype=torch.int32),
-            "topk_weight": torch.empty(1, 1),
+            "topk_ids": torch.empty(2, 1, dtype=torch.int32),
+            "topk_weight": torch.empty(2, 1),
         },
         (),
         32768,
     )
-    assert dict(sig.args)["topk_ids"].token_dim == 0
     assert moe.call_edges(sig, "gfx1250", 192) == grouped_token_edges(1, 6144, 192)
     router = cs.capture(
         "moe",
@@ -1470,398 +1399,3 @@ def test_moe_replays_single_token_top1_and_router_edges():
     )
     assert 86 in edges
     assert not moe.call_edges(router, "gfx950", 256)
-
-
-def test_moe_instance_warms_before_init_and_retries_after_capture(
-    monkeypatch, warming, entry_name
-):
-    import torch
-
-    from aiter.aot.flydsl import call_warm_up as wu
-
-    capturing = True
-    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
-    counts = []
-
-    @wu.replayed_instance(entry_name, warm_on_entry=True)
-    class Model:
-        def __init__(self, width):
-            counts.append(len(warming))
-
-        def forward(self):
-            counts.append(len(warming))
-
-    model = Model(64)
-    capturing = False
-    model.forward()
-    model.forward()
-    Model(128)
-    assert counts == [0, 1, 1, 2]
-
-
-@pytest.mark.parametrize("missing", ["json", "o", "truncated"])
-def test_moe_stamp_requires_each_artifact(tmp_path, missing):
-    import json
-
-    from aiter.aot.flydsl import aot_warm_up as aw
-
-    stamp = tmp_path / "warm_up" / "call-moe.done"
-    stamp.parent.mkdir()
-    stem = tmp_path / "grouped" / "digest-ir"
-    stem.parent.mkdir()
-    deps = {"artifacts": ["grouped/digest-ir"]}
-    stamp.with_suffix(".a.done").write_text(json.dumps({"deps": deps}))
-    if missing != "json":
-        stem.with_suffix(".json").write_text("{}")
-    if missing != "o":
-        stem.with_suffix(".o").write_bytes(
-            b"bad" if missing == "truncated" else b"\x7fELF"
-        )
-    assert aw._stamped(stamp) is None
-    stem.with_suffix(".json").write_text("{}")
-    stem.with_suffix(".o").write_bytes(b"\x7fELF")
-    assert aw._stamped(stamp) == aw.ALREADY_WARMED_UP
-
-
-def test_moe_replays_tables_discovered_only_during_bisection(monkeypatch, tmp_path):
-    from types import SimpleNamespace
-
-    from aiter.aot.flydsl import call_replay as cr
-
-    csv = tmp_path / "new.csv"
-    csv.write_text("token\n3501\n")
-    reads = {}
-    seen = set()
-
-    def point(m):
-        seen.add(m)
-        return {"m": m, "entries": [], "kernels": []}
-
-    def bisect(named):
-        reads[("table",)] = str(csv)
-        return True
-
-    monkeypatch.setattr(cr, "_READS", reads)
-    monkeypatch.setattr(cr, "_note_deps", lambda: None)
-    monkeypatch.setattr(cr, "_replay_point", point)
-    monkeypatch.setattr(cr, "_name_points", lambda ms: {m: point(m) for m in ms})
-    monkeypatch.setattr(cr, "_bisect_points", bisect)
-    monkeypatch.setattr(cr, "run_jobs_parallel", lambda *a: [])
-    assert cr._replay(
-        SimpleNamespace(m=1, args=(), max_m=4096),
-        SimpleNamespace(kind="call", edges=None, tiles=False),
-    )
-    assert {3500, 3501, 3502} <= seen
-
-
-def test_an_in_process_warm_up_settles_once(monkeypatch, warming):
-    """Like a signature's: built once, a failure is not retried (its launches
-    build what they miss), COMPILE_ONLY and graph capture ask again."""
-    import torch
-
-    from aiter.aot.flydsl import call_warm_up as wu
-
-    capturing = True
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
-    built = []
-    settled = {}
-
-    def build():
-        built.append(wu._local.busy)  # its trace is not a launch
-
-    assert wu.warm_up_locally(settled, "k", "x", build) is None
-    capturing = False
-    monkeypatch.setenv("COMPILE_ONLY", "1")
-    assert wu.warm_up_locally(settled, "k", "x", build) is None
-    monkeypatch.delenv("COMPILE_ONLY")
-    state = wu.warm_up_locally(settled, "k", "x", build)
-    assert type(state) is wu.Local and state.describe() == "x (in process)"
-    assert wu.warm_up_locally(settled, "k", "x", build) is state
-    assert built == [True] and not wu._local.busy
-
-    def broken():
-        built.append("broken")
-        raise RuntimeError("no")
-
-    assert wu.warm_up_locally(settled, "b", "y", broken) is wu._FAILED
-    assert wu.warm_up_locally(settled, "b", "y", broken) is wu._FAILED
-    assert built.count("broken") == 1
-    monkeypatch.setattr(wu, "_ACTIVE", False)
-    assert wu.warm_up_locally({}, "k", "x", build) is None
-
-
-@pytest.mark.parametrize("failed", [False, True])
-def test_a_build_inside_a_local_frame_is_seen(monkeypatch, failed):
-    from aiter.aot.flydsl import call_warm_up as wu
-
-    state = wu._FAILED if failed else wu.Local("mega")
-    monkeypatch.setattr(wu, "_logged", set())
-    with wu.local_frame(None):
-        assert wu._local.call is None
-    monkeypatch.setenv(wu.STRICT_ENV, "1")
-    with (
-        wu.local_frame(state),
-        pytest.raises(wu.StrictCompileError, match="failed" if failed else "mega"),
-    ):
-        wu.check_launch("kernel", "trace")
-    assert wu._local.call is None
-    monkeypatch.delenv(wu.STRICT_ENV)
-    with wu.local_frame(state):
-        wu.check_launch("kernel", "trace")  # logged (unless failed), no raise
-
-
-def test_an_entry_inside_a_local_frame_does_not_warm_on_entry(
-    monkeypatch, warming, entry_name
-):
-    """Its launches are the in-process warm-up's: no signature is
-    identified at each call."""
-    import torch
-
-    from aiter.aot.flydsl import call_warm_up as wu
-
-    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-
-    @wu.replayed_entry(entry_name, tokens=("x",), warm_on_entry=True)
-    def op(x):
-        return wu._local.call
-
-    x = torch.empty(4, 8)
-    with wu.local_frame(wu.Local("mega")):
-        frame = op(x)
-    assert not warming and frame[0][4].what == "mega"
-    op(x)
-    assert len(warming) == 1
-
-
-@pytest.fixture
-def counting_capture(monkeypatch):
-    """The calls of capture() made by entry calls."""
-    from aiter.aot.flydsl import call_warm_up as wu
-
-    made = []
-    real = wu.capture
-
-    def capture(*args, **kwargs):
-        made.append(args[2])
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(wu, "capture", capture)
-    return made
-
-
-def test_a_warm_on_entry_call_captures_its_signature_once_per_key(
-    monkeypatch, warming, entry_name, counting_capture
-):
-    """New tensors of the same shapes are recognised without capture() (some
-    100-200 us a call); what the signature settled to is still read each call."""
-    import torch
-
-    from aiter.aot.flydsl import call_warm_up as wu
-
-    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-
-    @wu.replayed_entry(entry_name, tokens=("x",), warm_on_entry=True)
-    def op(x, w, scale=1.0, flag=False):
-        return wu._local.call[4]
-
-    w = torch.empty(8, 16)
-    w.is_shuffled = True
-    first = op(torch.empty(4, 16), w)
-    again = op(torch.empty(4, 16), torch.empty(8, 16).requires_grad_(False), 1.0)
-    assert len(counting_capture) == 2  # w without its attribute; scale passed
-    for _ in range(3):
-        assert op(torch.empty(4, 16), w) is first
-    assert len(counting_capture) == 2 and len(warming) == 2
-    assert again is not first
-    # A settled state forgotten (a new process's view) is settled again.
-    wu._settled.clear()
-    assert op(torch.empty(4, 16), w) is first
-    assert len(counting_capture) == 2 and len(warming) == 3
-
-
-@pytest.mark.parametrize(
-    "change",
-    ["dtype", "strides", "alignment", "negative_zero", "int_flag", "attr", "m"],
-)
-def test_calls_of_distinct_signatures_never_share_a_key(
-    monkeypatch, warming, entry_name, counting_capture, change
-):
-    import torch
-
-    from aiter.aot.flydsl import call_warm_up as wu
-
-    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-
-    @wu.replayed_entry(entry_name, tokens=("x",), warm_on_entry=True)
-    def op(x, w, scale=0.0, flag=False):
-        return wu._local.call[4]
-
-    def weight():
-        w = torch.empty(16, 16)
-        w.is_shuffled = True
-        return w
-
-    first = op(x=torch.empty(4, 17), w=weight(), scale=0.0, flag=False)
-    call = {"x": torch.empty(4, 17), "w": weight(), "scale": 0.0, "flag": False}
-    if change == "dtype":
-        call["x"] = call["x"].half()
-    elif change == "strides":
-        call["w"] = weight().t()
-        call["w"].is_shuffled = True
-    elif change == "alignment":
-        call["x"] = torch.empty(4 * 17 + 1)[1:].view(4, 17)
-    elif change == "negative_zero":
-        call["scale"] = -0.0
-    elif change == "int_flag":
-        call["flag"] = 0
-    elif change == "attr":
-        call["w"].is_shuffled = 1
-    else:
-        call["x"] = torch.empty(5, 17)
-    second = op(**call)
-    assert len(counting_capture) == 2
-    if change == "m":
-        assert second.digest() == first.digest()  # M is not in the signature
-    else:
-        assert second.digest() != first.digest()
-
-
-def test_a_call_no_replay_can_remake_is_known_by_its_key(
-    monkeypatch, warming, entry_name, counting_capture
-):
-    """An idle rank's M=0 call is not captured again at every step; an
-    argument with no key (a dict) is captured at every call, as before."""
-    import torch
-
-    from aiter.aot.flydsl import call_warm_up as wu
-
-    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-
-    @wu.replayed_entry(entry_name, tokens=("x",), warm_on_entry=True)
-    def op(x, extra=None):
-        return wu._local.call[4]
-
-    for _ in range(3):
-        assert op(torch.empty(0, 8)) is wu._NOT_WARMED_UP
-    assert len(counting_capture) == 1 and not warming
-    for _ in range(2):
-        op(torch.empty(4, 8), {"a": 1})
-    assert len(counting_capture) == 3 and len(warming) == 1
-
-
-def test_a_warm_on_entry_call_under_graph_capture_settles_nothing(
-    monkeypatch, warming, entry_name, counting_capture
-):
-    """Even a key already known leaves the frame unsettled while capturing."""
-    import torch
-
-    from aiter.aot.flydsl import call_warm_up as wu
-
-    capturing = []
-    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
-    monkeypatch.setattr(
-        torch.cuda, "is_current_stream_capturing", lambda: bool(capturing)
-    )
-
-    @wu.replayed_entry(entry_name, tokens=("x",), warm_on_entry=True)
-    def op(x):
-        return wu._local.call[4]
-
-    assert op(torch.empty(4, 8)) is not None
-    capturing.append(True)
-    assert op(torch.empty(4, 8)) is None
-    assert len(counting_capture) == 1
-
-
-def test_moe_entries_settle_on_entry_only_on_gfx950_and_gfx1250():
-    from aiter.aot.flydsl import call_warm_up as wu
-
-    assert wu.MOE_REPLAY["warm_on_entry"]
-    assert wu.MOE_REPLAY["entry_archs"] == ("gfx950", "gfx1250")
-
-
-@pytest.mark.parametrize(
-    "arch, on_entry",
-    [("gfx950", True), ("gfx1250", True), ("gfx942", False), (None, False)],
-)
-def test_warm_on_entry_follows_the_entry_archs(
-    monkeypatch, warming, entry_name, counting_capture, arch, on_entry
-):
-    """Elsewhere an entry call captures nothing and settles nothing on entry:
-    its first miss settles it, as before warm_on_entry (main's behaviour)."""
-    import torch
-
-    from aiter.aot.flydsl import call_warm_up as wu
-
-    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    info = (("arch", arch), ("cu_num", 256)) if arch else ()
-    looked = []
-    monkeypatch.setattr(wu, "_device_info", lambda *a: looked.append(1) or info)
-
-    @wu.replayed_entry(
-        entry_name,
-        tokens=("x",),
-        warm_on_entry=True,
-        entry_archs=("gfx950", "gfx1250"),
-    )
-    def op(x):
-        return wu._local.call[4]
-
-    for _ in range(3):
-        state = op(torch.empty(4, 16))
-    assert wu._on_entry_by[entry_name] is on_entry  # resolved once per entry
-    if on_entry:
-        assert len(counting_capture) == 1 and len(warming) == 1
-        assert state is not None
-    else:
-        assert len(looked) == 1 and counting_capture == [] and warming == []
-        assert state is None  # left for warm_up_launch() at a miss
-
-
-def test_warm_on_entry_without_entry_archs_applies_everywhere(
-    monkeypatch, warming, entry_name, counting_capture
-):
-    import torch
-
-    from aiter.aot.flydsl import call_warm_up as wu
-
-    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(wu, "_device_info", lambda *a: (("arch", "gfx942"),))
-
-    @wu.replayed_entry(entry_name, tokens=("x",), warm_on_entry=True)
-    def op(x):
-        return wu._local.call[4]
-
-    op(torch.empty(4, 16))
-    assert len(counting_capture) == 1 and len(warming) == 1
-
-
-def test_a_failed_optional_preload_is_logged_once_and_left_to_first_use(
-    monkeypatch, caplog
-):
-    from aiter.aot.flydsl import call_warm_up as wu
-
-    monkeypatch.delenv(wu.STRICT_ENV, raising=False)
-    monkeypatch.setattr(wu, "_logged", set())
-    ran = []
-
-    def boom():
-        ran.append(1)
-        raise ValueError("no such tile")
-
-    assert wu.try_preload("a test launcher", boom) is False
-    assert wu.try_preload("a test launcher", boom) is False
-    assert len(ran) == 2
-    assert wu.try_preload("a fine launcher", ran.append, 2) is True
-    assert ran[-1] == 2
-    assert (("preload", "a test launcher")) in wu._logged
-    monkeypatch.setenv(wu.STRICT_ENV, "1")
-    with pytest.raises(ValueError, match="no such tile"):
-        wu.try_preload("a test launcher", boom)

@@ -38,7 +38,6 @@ _ARCH = None
 _CU = None
 _READS: dict = {}
 _SOURCES: set = set()
-_ARTIFACTS: set = set()
 
 
 def _config_reads() -> dict:
@@ -182,7 +181,6 @@ def token_points(
     neighbours, tuned-table/padding/policy edges (also divided by
     ``factors``), tile edges with ``tiles``, and the captured M."""
     points = set(range(17))
-    points.add(bound)  # also cover a non-power-of-two serving limit
     power = 16
     while power <= bound:
         points.update((power - 1, power, power + 1))
@@ -434,7 +432,6 @@ def _replay_point(m=None, only=None) -> dict:
         result["kernels"] = sorted(str(k) for k in kernels or ())
     # (Also what was requested before a refusal.)
     result["entries"] = sorted(list(e) for e in (entries or ()))
-    result["artifacts"] = sorted(getattr(entries, "artifacts", ()))
     result["absent"] = sorted(list(e) for e in getattr(entries, "absent", ()))
     result["compile_time"] = time.time() - started
     if only is not None:
@@ -566,7 +563,6 @@ def replay(signature, arch: str, cu_num: int, probes=()) -> tuple:
     importlib.import_module(signature.module)  # which declares the entry
     entry = ENTRIES[signature.entry]
     _SIG, _ARCH, _CU, _ENTRY = signature, arch, cu_num, entry
-    _ARTIFACTS.clear()
     _PROBE_ANSWERS.clear()
     _PROBE_ANSWERS.update(((name, tuple(a)), answer) for name, a, answer in probes)
     started = time.time()
@@ -586,8 +582,6 @@ def replay(signature, arch: str, cu_num: int, probes=()) -> tuple:
         if isinstance(spec, str) and os.path.isfile(spec)
     ]
     deps = aot_warm_up.replay_deps(_SOURCES, dict(_READS), named)
-    if ok and entry.warm_on_entry:
-        deps["artifacts"] = sorted(_ARTIFACTS)
     print(
         f"[aiter] FlyDSL call replay {'done' if ok else 'FAILED'} in "
         f"{time.time() - started:.1f} s ({len(deps['sources'])} sources, "
@@ -615,12 +609,7 @@ def _replay(signature, entry) -> bool:
             _note_deps()
             read = set(_READS.values())
             if read <= tables and len(named) > 1:
-                # A bisection may be the first call to visit another table.
-                capped |= not _bisect_points(named)
-                _note_deps()
-                if capped or set(_READS.values()) <= tables:
-                    break
-                read = set(_READS.values())
+                break
             tables = read
             points = token_points(
                 signature.m,
@@ -641,6 +630,7 @@ def _replay(signature, entry) -> bool:
                 flush=True,
             )
             named.update(_name_points(new))
+        capped = not _bisect_points(named)
     fatal = [r for r in named.values() if r.get("fatal")]
     captured = named[captured_m]
     if "error" in captured and not captured.get("fatal"):
@@ -649,8 +639,6 @@ def _replay(signature, entry) -> bool:
         r["error"] for r in named.values() if "error" in r and not r.get("fatal")
     )
     covered = {tuple(e) for r in named.values() for e in r.get("entries", ())}
-    for point in named.values():
-        _ARTIFACTS.update(point.get("artifacts", ()))
     absent = _absent(named)
     print(
         f"[aiter] FlyDSL call replay: {len(named)} token counts, "
@@ -667,7 +655,6 @@ def _replay(signature, entry) -> bool:
             errors.append((job, "the worker died"))
             continue
         _merge_deps(result)
-        _ARTIFACTS.update(result.get("artifacts", ()))
         if [list(e) for e in result["entries"]] != job["only"]:
             errors.append((job, result.get("error") or "the call did not request it"))
     for reason, count in refused.most_common(10):

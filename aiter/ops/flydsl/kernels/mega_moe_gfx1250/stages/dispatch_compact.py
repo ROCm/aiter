@@ -11,7 +11,7 @@ import torch
 
 from aiter import dtypes, logger
 
-from ...tensor_shim import _run_compiled, preload_launches
+from ...tensor_shim import _preload_compiled, _run_compiled, preload_launches
 from ..arena import _align_up
 from ..config import (
     _COMPACT_ROUTE_SPEC,
@@ -606,7 +606,9 @@ class _CompactDispatch(_Dispatch):
             kernels[spec] = built[geom]
         # The schedule picks a different dispatch for prefill. Its only
         # runtime inputs are addresses, integers and a stream.
-        from aiter.aot.flydsl.call_warm_up import _enabled, try_preload
+        from aiter.aot.flydsl.call_warm_up import _enabled
+
+        from ..warmup import try_preload
 
         def preload():
             with preload_launches():
@@ -1020,13 +1022,12 @@ class _CompactDispatch(_Dispatch):
                 **extra,
             )
             # Compiled now, without a launch, so a graph capture never has to.
-            with preload_launches():
-                _run_compiled(
-                    launch,
-                    *self._plan_args(
-                        0, 0, slot, plan_s1f=plan_s1f, quant_src_ptr=0, wire_ptr=0
-                    ),
-                )
+            _preload_compiled(
+                launch,
+                *self._plan_args(
+                    0, 0, slot, plan_s1f=plan_s1f, quant_src_ptr=0, wire_ptr=0
+                ),
+            )
             self._plan_launches[key] = launch
         return launch
 

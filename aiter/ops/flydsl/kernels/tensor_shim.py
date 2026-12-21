@@ -372,21 +372,52 @@ def _compile_only(exe, *args):
         raise
 
 
+# ``preload_launches``: this context's launches compile without running. The
+# count of open scopes keeps a launch outside any scope to one global read.
 _preload_scope = ContextVar("flydsl_preload_scope", default=False)
+_preload_scopes = 0
+_preload_scopes_lock = threading.Lock()
 
 
 @contextmanager
 def preload_launches():
-    """Trace pointer/scalar launchers without executing them, in this context only.
-
-    For process-local MoE launchers. Never flip COMPILE_ONLY in the environment
-    of a serving process: unrelated threads must keep executing their calls.
-    """
+    """Inside it, a ``_run_compiled`` of this thread (or task) compiles its
+    launcher without launching, and keeps the function where its launches
+    look it up (or loads an AOT-bound launcher's entry), even when a caller
+    reaches the launcher through other code, e.g. a grouped MoE call on meta
+    tensors. Its arguments must be pointers, scalars and streams. Unlike
+    ``_preload_compiled`` it never sets ``COMPILE_ONLY`` in the environment, so
+    the launches of other threads still run."""
+    global _preload_scopes
     token = _preload_scope.set(True)
+    with _preload_scopes_lock:
+        _preload_scopes += 1
     try:
         yield
     finally:
+        with _preload_scopes_lock:
+            _preload_scopes -= 1
         _preload_scope.reset(token)
+
+
+def _preload_launch(exe, args, specialization_key) -> None:
+    """``_run_compiled`` inside ``preload_launches``."""
+    if any(isinstance(arg, torch.Tensor) for arg in args):
+        raise TypeError("preload_launches takes pointer/scalar arguments only")
+    aot = getattr(exe, "_aiter_aot", None)
+    if aot:
+        from aiter.aot.flydsl.aot_launch import preload_bound
+
+        if preload_bound(exe, args, specialization_key) is not None:
+            return
+        exe = aot.launcher()
+    if specialization_key is None:
+        if getattr(exe, "_cf", None) is None:
+            exe._cf = _compile_only(exe, *args)
+        return
+    cache = vars(exe).setdefault("_cf_by_specialization", {})
+    if specialization_key not in cache:
+        cache[specialization_key] = _compile_only(exe, *args)
 
 
 def _run_compiled(exe, *args, specialization_key=None):
@@ -399,41 +430,19 @@ def _run_compiled(exe, *args, specialization_key=None):
     A launcher bound by ``aiter.aot.flydsl.aot_launch`` launches through its
     ``FlyDSLAotCache`` instead.
     """
-    preloading = _preload_scope.get()
+    if _preload_scopes and _preload_scope.get():
+        _preload_launch(exe, args, specialization_key)
+        return
     aot = getattr(exe, "_aiter_aot", None)
-    if preloading and any(isinstance(arg, torch.Tensor) for arg in args):
-        raise TypeError("preload_launches requires pointer/scalar arguments")
-    if preloading and aot:
-        from aiter.aot.flydsl.aot_launch import preload_bound
-
-        if preload_bound(exe, args, specialization_key) is not None:
-            return
-        exe = aot.launcher()
-    elif aot:
+    if aot:
         if aot(args, specialization_key):
             return
         exe = aot.launcher()
     if env.compile.compile_only:
-        # Preserve any live handles for execution to resume.
-        (_compile_only if preloading else _compile_and_run)(exe, *args)
+        # A callable warmed during execution must not dispatch when a later
+        # preload switches to compile-only. Preserve it for execution to resume.
+        _compile_and_run(exe, *args)
         return
-    preloaded = getattr(exe, "_aiter_preloaded", None)
-    if preloading or preloaded is not None:
-        # Factories may return the same launcher on multiple GPUs. These
-        # handles accept addresses, scalars and streams only, and belong
-        # to the device that compiled them. Never execute a cached handle
-        # while walking a second batch of placeholder arguments.
-        key = (torch.cuda.current_device(), specialization_key)
-        if preloaded is None:
-            preloaded = vars(exe).setdefault("_aiter_preloaded", {})
-        cf = preloaded.get(key)
-        if cf is not None:
-            if not preloading:
-                cf(*args)
-            return
-        if preloading:
-            preloaded[key] = _compile_only(exe, *args)
-            return
     if specialization_key is None:
         cf = getattr(exe, "_cf", None)
     else:

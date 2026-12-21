@@ -5,7 +5,7 @@
 
 import torch
 
-from aiter import dtypes
+from aiter import dtypes, logger
 from aiter.aot.flydsl import call_warm_up
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.moev2.policy import resolve_activation_dtype
@@ -47,6 +47,7 @@ def recv_bounds(config):
         edges.update(
             grouped.grouped_token_edges(config.topk, config.hidden_dim, get_cu_num())
         )
+    edges.add(cap)  # a non-power-of-two capacity
     return [n for n in token_points(None, cap, extra_edges=edges) if n]
 
 
@@ -156,29 +157,45 @@ def _preload(mega, biases):
                     raise RuntimeError(f"grouped GEMM declined recv bound {bound}")
 
 
-def warm_up(mega, key):
-    """The in-process warm-up of ``mega`` for the bias dtypes ``key``
-    (``call_warm_up.warm_up_locally``): every grouped GEMM a recv bound and
-    combine width can launch, and with no bias the fused stage-1 launchers.
-    Its launchers take this process's arena, so no replay process remakes
-    them; the dispatch, combine and plan launchers were compiled when the
-    stages were made."""
-    if not call_warm_up.warms_up():
-        return None
-    biases = tuple(
-        torch.empty(1, device="meta", dtype=d) if d is not None else None for d in key
-    )
+def try_preload(what: str, fn, *args) -> bool:
+    """Run an optional in-process preload. A failure is logged once and its
+    kernels compile at their first launch, as without the preload; under
+    ``AITER_FLYDSL_AOT_STRICT=1`` it raises."""
+    try:
+        fn(*args)
+    except Exception:
+        if call_warm_up.strict():
+            raise
+        if call_warm_up._first("preload", what):
+            logger.warning(
+                f"[FlyDSL AOT] {what}: the in-process warm-up failed; its "
+                "kernels compile at their first launch",
+                exc_info=True,
+            )
+        return False
+    return True
 
-    def build():
-        _preload(mega, biases)
-        if mega._config.stage1_fused and key == (None, None):
-            mega._ep._dispatch.fusion.preload()
 
+def warm_up(mega) -> None:
+    """Compile, at construction, the grouped GEMMs every recv bound and
+    combine width can launch and, with stage-1 fusion, its launchers: they
+    take this process's arena, so no replay process remakes them. The
+    dispatch, combine and plan launchers are compiled as the stages are
+    made. Without a bias: the bias dtypes are first known at a forward, and
+    a biased call compiles its GEMMs at its first (eager) launch, as before.
+    Nothing here communicates or launches."""
+    if not call_warm_up._enabled() or torch.cuda.is_current_stream_capturing():
+        return
     g = mega.geometry
     what = (
         f"MegaMoEGfx1250(world_size={g.world_size}, hidden={g.model_dim}, "
         f"inter={g.inter_dim}, experts={g.experts}, topk={g.topk}, "
-        f"max_tokens_per_rank={g.max_tokens_per_rank}, "
-        f"bias={tuple(None if d is None else str(d) for d in key)})"
+        f"max_tokens_per_rank={g.max_tokens_per_rank})"
     )
-    return call_warm_up.warm_up_locally(mega._warm_states, key, what, build)
+
+    def build():
+        _preload(mega, (None, None))
+        if mega._config.stage1_fused:
+            mega._ep._dispatch.fusion.preload()
+
+    try_preload(what, build)

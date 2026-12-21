@@ -341,31 +341,12 @@ def dep_stamps(stamp: Path) -> list:
     return sorted(stamp.parent.glob(f"{stamp.stem}.*.done"))
 
 
-def _artifacts_present(root: Path, stems) -> bool:
-    """Check the exact objects and sidecars named by a successful MoE replay."""
-    from .aot_cache import _is_object
-
-    for stem in stems:
-        path = root / stem
-        if not path.with_suffix(".json").is_file() or not _is_object(
-            path.with_suffix(".o")
-        ):
-            return False
-    return True
-
-
 def valid_stamp(stamp: Path) -> Path | None:
     """The stamp of ``stamp``'s call replay whose deps still hold."""
     for each in dep_stamps(stamp):
         deps = read_deps(each)
         try:
             changed = deps_changed(deps) if deps is not None else True
-            if (
-                changed is None
-                and deps.get("artifacts")
-                and not _artifacts_present(stamp.parent.parent, deps["artifacts"])
-            ):
-                continue
         except (AttributeError, TypeError):  # a torn file
             changed = True
         if changed is None:

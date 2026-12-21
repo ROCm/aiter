@@ -440,13 +440,7 @@ def capture(name: str, entry, bound: dict, device: tuple, max_m: int) -> CallSig
                 dim = 0 if len(shape) and shape[0] == rows else None
             else:
                 dim, pad = token_dim(shape, m, arg in tokens)
-            if (
-                dim is not None
-                and m == 1
-                and arg != source
-                and value.numel() == 1
-                and arg not in ("topk_ids", "topk_weight")
-            ):
+            if dim is not None and m == 1 and arg != source and value.numel() == 1:
                 # One token and one element: a per-token value (a scale per
                 # row) or a per-tensor one, which the replay would remake
                 # with M rows at every M. The call M comes from (``source``)

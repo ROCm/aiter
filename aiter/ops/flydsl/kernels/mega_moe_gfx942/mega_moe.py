@@ -249,13 +249,6 @@ class MegaMoEGfx942:
 
             self._small = SmallMRuntime(layer, self.world_size * small_mtpr)
 
-        from aiter.aot.flydsl.call_warm_up import _enabled, try_preload
-
-        if _enabled():
-            # Local only (the barriers above are done): a failure leaves
-            # the launchers to compile at first use, on this rank alone.
-            try_preload("the gfx942 MegaMoE launchers", self.preload_aot_bundles)
-
     def _check_capacities(self, layer, small_mtpr):
         """Refuse a capacity the kernels cannot address before the first collective
         allocation -> the receive rows the extend paths need."""
@@ -337,28 +330,7 @@ class MegaMoEGfx942:
         """No per-layer protocol state on gfx942."""
 
     def preload_aot_bundles(self):
-        """Compile the per-device launchers without running EP communication."""
-        from ..tensor_shim import preload_launches
-
-        if torch.cuda.is_current_stream_capturing():
-            return
-        with torch.cuda.device(self.dev), preload_launches():
-            # The launchers take addresses and runtime row counts. The two
-            # hybrid kernels differ at big_tokens, even within one route.
-            for runtime in (self._main, self._hybrid):
-                if runtime is None:
-                    continue
-                for rows in sorted({0, 1, self.mtpr}):
-                    x = torch.empty((rows, self.model_dim), device="meta")
-                    ids = torch.empty(
-                        (rows, self.topk), device="meta", dtype=torch.int32
-                    )
-                    runtime.forward(x, ids, ids, self._W)
-            if self._small is not None:
-                x = torch.empty((1, self.model_dim), device="meta")
-                ids = torch.empty((1, self.topk), device="meta", dtype=torch.int32)
-                for limit in (1, None):
-                    self._small.forward(x, ids, ids, self._W, max_tokens=limit)
+        """No AOT bundles yet: the kernels compile on the first call."""
 
     # ---- paths -------------------------------------------------------------------
 

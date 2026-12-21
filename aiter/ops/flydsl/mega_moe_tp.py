@@ -379,11 +379,6 @@ class MegaMoeTP:
                 )
             else:
                 self.a16_local = 0
-        if self.engine16 is not None:
-            # The bf16 engine's LDS limit can cut its range short even
-            # when its buffers fit. Only arm counts routed to each engine.
-            self.engine16._warm_counts = range(1, self.a16_local)
-            self.engine._warm_counts = range(self.a16_local, self.engine.mmax + 1)
 
     def _ar_pad(self, x, tw, ids):
         """(ar, a batch that is not a multiple of tp) the batch in buffers padded to one
@@ -658,12 +653,6 @@ class MegaMoeTP:
             mine = [t for t in small if self._eng(t) is eng]
             if mine:
                 eng.prepare(mine, tail, tail_bf16, warmup)
-            elif warmup:
-                # A small engine may have no captured buckets.
-                from aiter.aot.flydsl.call_warm_up import _enabled
-
-                if _enabled():
-                    eng._arm_all(tail, tail_bf16)
         hi = max([self.cfg.max_local_tokens, *ts])
         if not self._big(hi):
             return
