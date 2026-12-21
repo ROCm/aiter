@@ -319,6 +319,8 @@ class TestMhaV4Candidate(unittest.TestCase):
         """Run the screen and dispatch's own v4 gate on the inputs the tuner
         builds: a shape the screen passes must reach mha_v4 in dispatch."""
         entries = tuple(torch.empty(1) for _ in range(4))
+        gfx950_fwd = mock.Mock(return_value=entries)
+        gfx950_fwd._eager_body = gfx950_fwd
         for name, overrides in (
             ("plain", {}),
             ("causal", {"causal": 1, "window_right": 0}),
@@ -336,12 +338,13 @@ class TestMhaV4Candidate(unittest.TestCase):
             with (
                 self.subTest(name),
                 mock.patch.object(mha, "_IS_GFX1250_ASM_DEVICE", False),
-                mock.patch.object(mha, "get_gfx", return_value=problem.gfx),
+                mock.patch.object(mha, "_FMHA_ARCH", problem.gfx),
                 mock.patch.object(
                     mha, "_mha_v4_thd_entry", return_value=(self.v4, "bf16", 128)
                 ),
                 mock.patch.object(mha, "fmha_v3_varlen_fwd", return_value=entries),
                 mock.patch.object(mha, "mha_varlen_fwd", return_value=entries),
+                mock.patch.object(mha, "_gfx950_varlen_fwd", gfx950_fwd),
                 mock.patch.object(mha, "warn_declined_mha_fwd_row") as declined,
             ):
                 mha._flash_attn_varlen_forward(
