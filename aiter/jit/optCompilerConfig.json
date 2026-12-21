@@ -2346,6 +2346,21 @@
         "torch_exclude": "True",
         "blob_gen_cmd": "''"
     },
+    "module_mega_mhc_rows_gfx942": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/mega_mhc_rows_gfx942_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/mega_mhc_rows_gfx942.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [
+            "'-ffp-contract=off'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "torch_exclude": "True",
+        "blob_gen_cmd": "''"
+    },
     "module_mhc": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/mhc_pybind.cu'",

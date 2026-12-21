@@ -22,6 +22,8 @@ __all__ = [
     "MEGA_MHC_RES_KS",
     "MegaMHCWorkspace",
     "mega_mhc",
+    "mega_mhc_gfx942_rows_supported",
+    "mega_mhc_pack_rows_fn",
     "mega_mhc_post_shuffled",
     "mega_mhc_res_preshuffle_supported",
     "mega_mhc_res_repeat",
@@ -451,6 +453,219 @@ def _native_launcher(hidden):
     )(launch)
 
 
+# gfx942 prefill rows path (csrc/kernels/mega_mhc_rows_gfx942.cu): a row kernel,
+# one hipBLASLt GEMM of the updated residual against the hi/lo pack of fn, and a
+# gate kernel. Measured and checked at H=5120 only; AITER_MEGA_MHC_GFX942_ROWS=0
+# keeps the ASM seam. On MI308X the rows path beats the ASM seam (post-mix, with
+# or without pre_mix) from 4096 tokens on and is slower below; no post-mix has no
+# ASM seam and the rows path beats the generic stream kernel at every size from
+# 512 to 4096 tokens measured, so it starts at 1024.
+_ROWS_GFX942_HIDDEN = 5120
+_ROWS_GFX942_POST_MIN_TOKENS = 4096
+_ROWS_GFX942_NO_POST_MIN_TOKENS = 1024
+# hipBLASLt on gfx942, K = 4 * H = 20480: the padded (T, 64) product wins below
+# this many rows, the transposed (48, T) one (fn rows as M) from here on.
+_ROWS_GFX942_TRANSPOSED_MIN_TOKENS = 12288
+_ROWS_GFX942_PACK_ROWS = 64
+
+
+def mega_mhc_gfx942_rows_supported(
+    hidden_size: int, hc_mult: int = 4, arch: str | None = None
+) -> bool:
+    """Whether the gfx942 prefill rows path of mega_mhc can run.
+
+    True on gfx942 for H=5120 and hc_mult=4, unless AITER_MEGA_MHC_GFX942_ROWS=0.
+    arch defaults to the current device's.
+    """
+    if arch is None:
+        arch = get_gfx_runtime()
+    return (
+        arch == "gfx942"
+        and hc_mult == 4
+        and hidden_size == _ROWS_GFX942_HIDDEN
+        and os.environ.get("AITER_MEGA_MHC_GFX942_ROWS", "1") != "0"
+    )
+
+
+def _rows_pack_values(fn):
+    hi = fn.to(torch.bfloat16)
+    lo = (fn - hi.float()).to(torch.bfloat16)
+    pad = hi.new_zeros(_ROWS_GFX942_PACK_ROWS - 2 * fn.shape[0], fn.shape[1])
+    return torch.cat([hi, lo, pad], 0)
+
+
+def mega_mhc_pack_rows_fn(fn: Tensor, out: Tensor | None = None) -> Tensor:
+    """(64, 4*H) BF16 pack of fn for the gfx942 rows path: hi, lo, zero rows.
+
+    fn is a contiguous GPU FP32 (24, 4*H) matrix with H divisible by 32. Rows
+    0..23 hold fn rounded to BF16, rows 24..47 the BF16 rounding of the
+    remainder, and rows 48..63 zeros. Pass the pack as mega_mhc(rows_pack=...)
+    to pack once after loading weights.
+
+    With out, the pack is written to out in place and out is returned. Call it
+    again after fn changes (for example fn.data.copy_(new_fn)): a captured CUDA
+    graph reads the pack at its address.
+    """
+    if not isinstance(fn, Tensor) or not fn.is_cuda or fn.dtype != torch.float32:
+        raise ValueError("fn must be a GPU FP32 matrix")
+    if (
+        fn.ndim != 2
+        or fn.shape[0] != 24
+        or fn.shape[1] <= 0
+        or fn.shape[1] % 128
+        or not fn.is_contiguous()
+    ):
+        raise ValueError("fn must be contiguous (24, 4*H), H divisible by 32")
+    shape = (_ROWS_GFX942_PACK_ROWS, fn.shape[1])
+    if out is not None:
+        _require_tensor(out, "out", shape, torch.bfloat16, fn.device)
+    with torch.no_grad():
+        pack = _rows_pack_values(fn)
+        if out is None:
+            return pack
+        out.copy_(pack)
+        return out
+
+
+@cache
+def _rows_launchers():
+    """(row pass, gate pass) of the gfx942 rows path; builds the module once."""
+
+    def _mega_mhc_rows_gfx942_phase1(
+        residual_out: Tensor,
+        layer_input: Tensor,
+        sq: Tensor,
+        residual: Tensor,
+        sublayer_out: Tensor,
+        post_mix: Tensor,
+        comb_mix: Tensor,
+        pre_mix: Tensor,
+        norm_weight: Tensor,
+        norm_eps: float,
+        has_post: bool,
+        identity_pre: bool,
+    ) -> None: ...
+
+    def _mega_mhc_rows_gfx942_gates(
+        next_pre: Tensor,
+        post_out: Tensor,
+        comb_out: Tensor,
+        dots: Tensor,
+        sq: Tensor,
+        hc_scale: Tensor,
+        hc_base: Tensor,
+        hidden: int,
+        rms_eps: float,
+        hc_pre_eps: float,
+        hc_sinkhorn_eps: float,
+        hc_post_mult: float,
+        sinkhorn_repeat: int,
+        transposed: bool,
+    ) -> None: ...
+
+    return tuple(
+        compile_ops(
+            "module_mega_mhc_rows_gfx942",
+            fc_name=f"mega_mhc_rows_gfx942_{name}",
+            develop=True,
+        )(fn)
+        for name, fn in (
+            ("phase1", _mega_mhc_rows_gfx942_phase1),
+            ("gates", _mega_mhc_rows_gfx942_gates),
+        )
+    )
+
+
+@cache
+def _rows_mm_available():
+    """Whether this torch build has the mm overload with an out_dtype argument.
+
+    A metadata check, so it is safe during graph capture. Builds without it
+    keep the ASM seam and the stream kernels.
+    """
+    return hasattr(torch.ops.aten.mm, "dtype")
+
+
+def _rows_mm(a, b):
+    return torch.mm(a, b, out_dtype=torch.float32)
+
+
+def _rows_aligned(*tensors):
+    return all(t.data_ptr() % 16 == 0 for t in tensors)
+
+
+def _mega_mhc_rows_gfx942(
+    residual,
+    fn,
+    hc_scale,
+    hc_base,
+    rms_eps,
+    hc_pre_eps,
+    hc_sinkhorn_eps,
+    hc_post_mult_value,
+    sinkhorn_repeat,
+    pre_mix,
+    sublayer_out,
+    post_layer_mix,
+    comb_res_mix,
+    norm_weight,
+    norm_eps,
+    residual_out,
+    rows_pack,
+):
+    """gfx942 prefill path of mega_mhc: row kernel, hipBLASLt GEMM, gate kernel."""
+    t, _, h = residual.shape
+    device = residual.device
+    has_post = sublayer_out is not None
+    identity_pre = pre_mix is None
+    row_pass, gate_pass = _rows_launchers()
+    if rows_pack is None:
+        rows_pack = mega_mhc_pack_rows_fn(fn)
+    layer_input = torch.empty((t, h), device=device, dtype=torch.bfloat16)
+    sq = torch.empty((t, 2), device=device, dtype=torch.float32)
+    post_out = torch.empty((t, 4, 1), device=device, dtype=torch.float32)
+    comb_out = torch.empty((t, 4, 4), device=device, dtype=torch.float32)
+    next_pre = torch.empty((t, 4), device=device, dtype=torch.float32)
+    # Inputs a mode does not read are placeholders.
+    row_pass(
+        residual_out,
+        layer_input,
+        sq,
+        residual,
+        sublayer_out if has_post else residual,
+        post_layer_mix if has_post else hc_base,
+        comb_res_mix if has_post else hc_base,
+        hc_base if identity_pre else pre_mix,
+        norm_weight,
+        norm_eps,
+        has_post,
+        identity_pre,
+    )
+    copies = residual_out.view(t, 4 * h)
+    transposed = t >= _ROWS_GFX942_TRANSPOSED_MIN_TOKENS
+    if transposed:
+        dots = _rows_mm(rows_pack[: 2 * 24], copies.t())
+    else:
+        dots = _rows_mm(copies, rows_pack.t())
+    gate_pass(
+        next_pre,
+        post_out,
+        comb_out,
+        dots,
+        sq,
+        hc_scale,
+        hc_base,
+        h,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        transposed,
+    )
+    return residual_out, post_out, comb_out, layer_input, next_pre
+
+
 @dataclass(frozen=True)
 class MegaMHCWorkspace:
     """Scratch and dispatch configuration for one shape on one device/stream.
@@ -765,6 +980,7 @@ def mega_mhc(
     out_dtype: str = "bf16",
     res_preshuffle: bool = False,
     scale_row_major: bool = False,
+    rows_pack: Tensor | None = None,
 ):
     """Delayed post/pre/RMSNorm seam, returning (R, post, comb, norm, next_pre).
 
@@ -787,6 +1003,17 @@ def mega_mhc(
     input to BF16 before RMSNorm, so it can differ by one BF16 ulp. Elsewhere
     fn is packed with mega_mhc_shuffle_fn on every call before the HIP kernel;
     pack once and pass w_preshuffle_bf16=True to avoid that cost.
+
+    On gfx942 with H=5120, BF16 output and T >= 4096 (T >= 1024 without
+    post-mix), every post/pre mode runs the rows path instead (see
+    mega_mhc_gfx942_rows_supported): a row kernel, one hipBLASLt GEMM against
+    the hi/lo pack of fn, and a gate kernel. It needs raw FP32 fn and Sinkhorn
+    repeat >= 1, and ignores workspace. It takes the pack from rows_pack, a
+    (64, 4*H) BF16 tensor built once with mega_mhc_pack_rows_fn; without
+    rows_pack it packs fn on every call. It also needs a torch build whose mm
+    takes out_dtype. Fewer tokens and AITER_MEGA_MHC_GFX942_ROWS=0 keep the ASM
+    seam (post-mix) or the generic stream kernel (no post-mix). Results are not
+    bitwise equal to the ASM seam.
     H=5120/7168 on gfx950 and gfx1250 uses stream dispatch for Sinkhorn=20;
     other positive repeat counts use the generic stream kernel with the same
     pack.
@@ -838,6 +1065,14 @@ def mega_mhc(
         _require_tensor(fn, "fn", (h // 32, 4, 3, 4, 16, 4), torch.int32, device)
     else:
         _require_tensor(fn, "fn", (24, 4 * h), torch.float32, device)
+    if rows_pack is not None:
+        _require_tensor(
+            rows_pack,
+            "rows_pack",
+            (_ROWS_GFX942_PACK_ROWS, 4 * h),
+            torch.bfloat16,
+            device,
+        )
     _require_tensor(hc_scale, "hc_scale", (3,), torch.float32, device)
     _require_tensor(hc_base, "hc_base", (24,), torch.float32, device)
     _require_tensor(norm_weight, "norm_weight", (h,), torch.bfloat16, device)
@@ -888,6 +1123,43 @@ def mega_mhc(
         if res_preshuffle and arch != "gfx1250":
             raise RuntimeError("Mega-MHC res_preshuffle requires gfx1250")
         if not w_preshuffle_bf16:
+            if (
+                out_dtype == "bf16"
+                and not res_preshuffle
+                and t
+                >= (
+                    _ROWS_GFX942_POST_MIN_TOKENS
+                    if has_post
+                    else _ROWS_GFX942_NO_POST_MIN_TOKENS
+                )
+                and sinkhorn_repeat >= 1
+                and mega_mhc_gfx942_rows_supported(h, 4, arch)
+                and _rows_mm_available()
+                and _rows_aligned(
+                    residual,
+                    norm_weight,
+                    *((sublayer_out, residual_out) if has_post else ()),
+                )
+            ):
+                return _mega_mhc_rows_gfx942(
+                    residual,
+                    fn,
+                    hc_scale,
+                    hc_base,
+                    rms_eps,
+                    hc_pre_eps,
+                    hc_sinkhorn_eps,
+                    hc_post_mult_value,
+                    sinkhorn_repeat,
+                    pre_mix,
+                    sublayer_out,
+                    post_layer_mix,
+                    comb_res_mix,
+                    norm_weight,
+                    norm_eps,
+                    residual_out,
+                    rows_pack,
+                )
             from .mhc import mhc_fused_post_pre_delayed_asm_supported
 
             if (
