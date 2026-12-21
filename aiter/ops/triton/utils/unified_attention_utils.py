@@ -353,14 +353,18 @@ def _programs_per_cu(params) -> int:
     return triton.next_power_of_2(triton.cdiv(params.num_2d_prgms, params.num_sms))
 
 
-def _load(op: str, backend, arch: str | None) -> tuple:
-    """Return ``(table, axes, cfg_dir)`` for one op."""
+def _read_config(backend: str, arch: str | None):
     if arch is None:
         arch = arch_info.get_arch()
     cfg_dir = resolve_config_dir(
         "attention", _CONFIG_NAME, backend=backend, arch=_ARCH_ALIAS.get(arch, arch)
     )
-    config = load_config_json(f"{cfg_dir}/DEFAULT.json", required=False)
+    return load_config_json(f"{cfg_dir}/DEFAULT.json", required=False), cfg_dir
+
+
+def _load(op: str, backend, arch: str | None) -> tuple:
+    """Return ``(table, axes, cfg_dir)`` for one op."""
+    config, cfg_dir = _read_config(backend, arch)
     if config is None:
         raise AssertionError(
             f"Required config file doesn't exist: {cfg_dir}/DEFAULT.json"
@@ -377,17 +381,12 @@ def _load(op: str, backend, arch: str | None) -> tuple:
     return config[op], axes, cfg_dir
 
 
-@functools.lru_cache(maxsize=64)
+@functools.lru_cache(maxsize=64 if USE_LRU_CACHE else 0)
 def has_unified_attention_config(
     op: str, backend: str = "triton", arch: str | None = None
 ) -> bool:
     """Return whether the arch opts into this mode through its config section."""
-    if arch is None:
-        arch = arch_info.get_arch()
-    cfg_dir = resolve_config_dir(
-        "attention", _CONFIG_NAME, backend=backend, arch=_ARCH_ALIAS.get(arch, arch)
-    )
-    config = load_config_json(f"{cfg_dir}/DEFAULT.json", required=False)
+    config, _ = _read_config(backend, arch)
     return config is not None and op in config
 
 

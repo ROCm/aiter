@@ -174,7 +174,6 @@ In unified attention configs, flag:
 - A new `attn_decode_2h` section on an arch without measurements there. The
   section alone turns the two-head constexpr mode on for that arch.
 
-
 ## Configs: Python code
 
 Tuning values are in JSON files in `configs/`, never in Python or CSV files.

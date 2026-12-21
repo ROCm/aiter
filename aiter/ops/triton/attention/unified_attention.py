@@ -1159,6 +1159,7 @@ def unified_attention(
         segm_tiles = None
         if use_gluon_3d and IS_DEVICE_ARCH_GFX12:
             NUM_SEGMENTS, segm_tiles = _gfx12_split_rebalance(params, TILE_SIZE)
+
         if NUM_SEGMENTS > 1:
             segm_output = torch.empty(
                 q.shape[0],
@@ -1536,7 +1537,7 @@ def _unified_attention_2d_triton(params: _UAParams):
     )
 
 
-def decode_2h_supported(params: _UAParams, tile_size: int, num_segments: int) -> bool:
+def _decode_2h_supported(params: _UAParams, tile_size: int, num_segments: int) -> bool:
     """Check the input limits of the two-head constexpr mode."""
     k, v = params.k, params.v
     return (
@@ -1576,7 +1577,7 @@ def _unified_attention_3d_triton(
     _reject_nvfp4_kv_on_triton(params)
     pack_two_kv_heads = has_unified_attention_config(
         "attn_decode_2h", backend="triton"
-    ) and decode_2h_supported(params, TILE_SIZE, NUM_SEGMENTS)
+    ) and _decode_2h_supported(params, TILE_SIZE, NUM_SEGMENTS)
     config = get_unified_attention_config("attn_3d", params, backend="triton")
     if pack_two_kv_heads:
         config.update(

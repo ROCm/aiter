@@ -1,5 +1,8 @@
 {
   "schema": {
+    "attn_decode_2h": [
+      "DT"
+    ],
     "attn_2d": [
       "D",
       "Q",
@@ -22,9 +25,6 @@
       "SHUF",
       "DT",
       "BS"
-    ],
-    "attn_decode_2h": [
-      "DT"
     ]
   },
   "attn_2d": {
