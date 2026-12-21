@@ -5,14 +5,7 @@ import torch
 import torch.distributed as dist
 import triton
 
-from aiter.ops.triton._gluon_kernels.gfx1250.comms.fused.gemm_a16w16_all_reduce_rmsnorm import (
-    _gemm_a16w16_all_reduce_rmsnorm_kernel,
-)
-from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a16w16 import (
-    create_shared_layouts,
-    create_wmma_layouts,
-)
-from aiter.ops.triton.comms.all_reduce import _LINES, _MAXIT
+from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 
@@ -42,18 +35,35 @@ def gemm_a16w16_all_reduce_rmsnorm(
         x (torch.Tensor): bf16 (tokens, K), the input of this rank. K is a multiple
             of the BLOCK_K of the tile.
         w (torch.Tensor): bf16 (hidden, K), the weight of this rank. hidden is a
-            power of 2 and at least 256.
+            power of 2 and at least 256. An x or w that does not start on 16 bytes
+            is copied first.
         residual (torch.Tensor): bf16 (tokens, hidden), the same on all ranks.
         weight (torch.Tensor): bf16 (hidden,). With gemma, the norm uses 1 + weight.
         inboxes, calls: The result of ``all_reduce_init``, for this op and one hidden
             size only.
     """
+    assert get_arch() in ("gfx1250", "gfx1250-strict")
+    # Gluon loads only here, on an arch that has the kernel.
+    from aiter.ops.triton._gluon_kernels.gfx1250.comms.fused.gemm_a16w16_all_reduce_rmsnorm import (
+        _gemm_a16w16_all_reduce_rmsnorm_kernel,
+    )
+    from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a16w16 import (
+        create_shared_layouts,
+        create_wmma_layouts,
+    )
+    from aiter.ops.triton.comms.all_reduce import _LINES, _MAXIT
+
     tokens, k = x.shape
     hidden = w.shape[0]
     assert x.dtype == w.dtype == residual.dtype == weight.dtype == torch.bfloat16
     assert w.shape == (hidden, k) and residual.shape == (tokens, hidden)
     assert weight.shape == (hidden,)
     assert all(t.is_contiguous() for t in (x, w, residual, weight))
+    # TDM needs 16-byte bases: a view such as flat[1:].view(tokens, k) gets an aligned copy.
+    if x.data_ptr() % 16:
+        x = x.clone()
+    if w.data_ptr() % 16:
+        w = w.clone()
     assert hidden >= 256 and hidden & (hidden - 1) == 0
     config, _ = get_gemm_config(
         "GEMM-A16W16-ALL-REDUCE-RMSNORM", tokens, hidden, k, backend="gluon"

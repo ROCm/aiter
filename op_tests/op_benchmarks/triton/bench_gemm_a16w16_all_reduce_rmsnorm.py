@@ -24,6 +24,7 @@ from aiter.ops.triton.comms.fused.gemm_a16w16_all_reduce_rmsnorm import (
 )
 from aiter.ops.triton.gemm.basic.gemm_a16w16 import gemm_a16w16
 from aiter.ops.triton.utils._triton import arch_info
+from aiter.ops.triton.utils.gemm_config_utils import get_gemm_config
 from aiter.test_common import ensure_spawn_method
 from op_tests.op_benchmarks.triton.utils.argparse import (
     get_do_bench_graph_kwargs,
@@ -31,10 +32,9 @@ from op_tests.op_benchmarks.triton.utils.argparse import (
     get_rot_bufs_kwargs,
     override_parser_action,
 )
-from op_tests.op_benchmarks.triton.utils.benchmark_utils import (
-    do_bench_aiter_triton_synced,
-    generate_rotating_buffers_pool,
-    get_caller_name_no_ext,
+from op_tests.op_benchmarks.triton.utils.benchmark_utils import get_caller_name_no_ext
+from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
+    RotatingBufferBench,
 )
 
 WORLD_SIZE = 4
@@ -52,6 +52,9 @@ def benchmark(args, rank, device, tp, fused_state, ar_state):
         ylabel="us",
         plot_name=get_caller_name_no_ext(),
         args={},
+    )
+    bencher = RotatingBufferBench.from_dict(
+        {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
     )
 
     @triton.testing.perf_report([config])
@@ -84,15 +87,8 @@ def benchmark(args, rank, device, tp, fused_state, ar_state):
             return x, w, res
 
         # The weights rotate too: a layer of a model reads its own from memory.
-        bufs = generate_rotating_buffers_pool(
-            [gen], [["x", "w", "res"]], **get_rot_bufs_kwargs(args)
-        )
-        ms = do_bench_aiter_triton_synced(
-            fns[provider],
-            bufs,
-            dist_group=tp.cpu_group,
-            **get_do_bench_graph_kwargs(args),
-        )
+        bencher.build_pool([gen], [["x", "w", "res"]])
+        ms = bencher.bench_synced(fns[provider], dist_group=tp.cpu_group)
         per_rank = [None] * WORLD_SIZE
         dist.all_gather_object(per_rank, ms, group=tp.cpu_group)
         return max(per_rank) * 1e3
@@ -101,14 +97,34 @@ def benchmark(args, rank, device, tp, fused_state, ar_state):
     _run.run(save_path="." if write_csv else None, print_data=rank == 0)
 
 
+def _inbox_bytes(args):
+    """max_bytes of all_reduce_init for the fused op and for the Gluon all-reduce, for
+    all token counts. A triple of rows takes 2 * hidden int32 words of inbox, and
+    max_bytes of 2 bytes a word holds them (as in all_reduce_init). The fused op pads
+    the triples to whole blocks of its config."""
+    fused, unfused = 0, 0
+    for tokens in args.tokens:
+        config, _ = get_gemm_config(
+            "GEMM-A16W16-ALL-REDUCE-RMSNORM",
+            tokens,
+            args.hidden,
+            args.k,
+            backend="gluon",
+        )
+        rows = config["ROWS"]
+        fused = max(fused, triton.cdiv(tokens, 3 * rows) * rows)
+        unfused = max(unfused, triton.cdiv(tokens, 3))
+    return 4 * args.hidden * fused, 4 * args.hidden * unfused
+
+
 def _worker(rank, init_method, args):
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
     aiter.init_dist_env(WORLD_SIZE, rank, distributed_init_method=init_method)
     tp = get_tp_group()
-    max_bytes = max(args.tokens) * args.hidden * 2
-    fused_state = all_reduce_init(tp.cpu_group, max_bytes)
-    ar_state = all_reduce_init(tp.cpu_group, max_bytes)
+    fused_bytes, unfused_bytes = _inbox_bytes(args)
+    fused_state = all_reduce_init(tp.cpu_group, fused_bytes)
+    ar_state = all_reduce_init(tp.cpu_group, unfused_bytes)
     try:
         benchmark(args, rank, device, tp, fused_state, ar_state)
         timeouts = fused_state[1][-1].item() + ar_state[1][-1].item()

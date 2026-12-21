@@ -98,6 +98,17 @@ def _worker(rank, init_method):
             name = f"rank {rank} tokens {tokens}"
             failures += _compare(name, outs, *ref, tp.device_group)
 
+        # x and w that start 2 bytes after a 16-byte boundary.
+        x, w, residual, weight, *ref = _inputs(17, rank, device)
+        x_flat = torch.empty(x.numel() + 1, dtype=x.dtype, device=device)
+        w_flat = torch.empty(w.numel() + 1, dtype=w.dtype, device=device)
+        x_off = x_flat[1:].view(x.shape).copy_(x)
+        w_off = w_flat[1:].view(w.shape).copy_(w)
+        outs = gemm_a16w16_all_reduce_rmsnorm(
+            x_off, w_off, residual, weight, EPS, True, group, inboxes, calls
+        )
+        failures += _compare(f"rank {rank} unaligned", outs, *ref, tp.device_group)
+
         # All token counts in one HIP graph, replayed 10 times.
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
