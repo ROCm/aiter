@@ -229,7 +229,7 @@ jobs:
           CHECK_SIGNAL_HEAD_REF: ${{ github.event.pull_request.head.ref || github.head_ref || github.ref_name }}
           CHECK_SIGNAL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
-  build_aiter_wheels:
+  build_aiter_wheels_rocm72:
     if: >-
       needs.ci-gate.outputs.should_run == 'true' &&
       (needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||
@@ -507,9 +507,38 @@ jobs:
           # (SEC-00837 / ROCM-26712).
           docker logout || true
 
+  # ROCm 10.3 consumers (ATOM) need a wheel built against torch 2.14+rocm10.3.
+  build_aiter_wheels_rocm103:
+    if: >-
+      github.ref == 'refs/heads/main' && github.event_name != 'schedule' &&
+      needs.ci-gate.outputs.should_run == 'true' &&
+      (needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||
+      needs.detect_aiter_test_scope.outputs.run_multigpu_tests == 'true')
+    needs: [detect_aiter_test_scope, ci-gate]
+    uses: ./.github/workflows/aiter-release.yaml
+    with:
+      release_type: none
+      docker_image_py310: pytorch/manylinux2_28-builder:rocm10.2
+      docker_image_py312: pytorch/manylinux2_28-builder:rocm10.2
+      build_py310: false
+      build_py312: true
+      runner: build-only-aiter
+      add_date_stamp: false
+      use_manylinux: true
+      docker_login: false
+      commit: ${{ github.sha }}
+      artifact_suffix: rocm10.3
+      torch_index_url: 'https://rc.repo.amd.com/rocm/whl-next/'
+      torch_pin: '2.14.0+rocm10.3.0rc0'
+      rocm_label: rocm10.3.g${{ github.sha }}
+    permissions:
+      id-token: write
+      contents: read
+      actions: read
+
   upload_s3_manifest:
-    if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'schedule' }}
-    needs: [build_aiter_wheels]
+    if: ${{ always() && github.ref == 'refs/heads/main' && github.event_name != 'schedule' && needs.build_aiter_wheels_rocm72.result == 'success' }}
+    needs: [build_aiter_wheels_rocm72, build_aiter_wheels_rocm103]
     name: Upload wheels and manifest to S3
     runs-on: ubuntu-latest
     permissions:
@@ -529,6 +558,14 @@ jobs:
           path: all-wheels
           merge-multiple: true
 
+      - name: Download the ROCm 10.3 wheel
+        if: ${{ needs.build_aiter_wheels_rocm103.result == 'success' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: aiter-whl-packages-py3.12-rocm10.3-${{ github.run_id }}-*
+          path: rocm103-wheels
+          merge-multiple: true
+
       - name: Setup AWS CLI
         uses: ./.github/actions/setup-aws-cli
         with:
@@ -541,7 +578,8 @@ jobs:
           S3_PUBLIC="https://rocm.frameworks-nightlies.amd.com/whl-staging/gfx942-gfx950"
 
           echo "=== Uploading all wheels to S3 ==="
-          for WHL in all-wheels/amd_aiter*.whl; do
+          for WHL in all-wheels/amd_aiter*.whl rocm103-wheels/amd_aiter*.whl; do
+            [ -f "${WHL}" ] || continue
             WHL_NAME=$(basename "${WHL}")
             echo "Uploading ${WHL_NAME}..."
             aws s3 cp "${WHL}" "${S3_STAGING}/${WHL_NAME}" \
@@ -554,6 +592,7 @@ jobs:
           python3 - <<'PY'
           import json, glob, os, re, sys
           from urllib.parse import quote
+          from urllib.request import urlopen
 
           s3_public = os.environ["S3_PUBLIC"]
           timestamp = os.environ["MANIFEST_TIMESTAMP"]
@@ -579,6 +618,26 @@ jobs:
                   default_wheel_name = whl_name
                   default_wheel_url = whl_url
 
+          # "wheels" stays the ROCm 7.2 build; other ROCm lines go under
+          # "rocm". A run whose 10.3 build failed keeps the previous one.
+          rocm = {}
+          for whl_path in glob.glob("rocm103-wheels/amd_aiter*.whl"):
+              whl_name = os.path.basename(whl_path)
+              tag = re.search(r"-(cp3\d+)-", whl_name).group(1)
+              rocm.setdefault("10.3", {})[tag] = {
+                  "wheel_name": whl_name,
+                  "wheel_url": f"{s3_public}/{quote(whl_name, safe='')}",
+              }
+          if "10.3" not in rocm:
+              try:
+                  with urlopen(f"{s3_public}/main/latest.json", timeout=30) as r:
+                      previous = json.load(r).get("rocm", {}).get("10.3")
+              except Exception as e:
+                  print(f"::warning::Could not read the previous manifest: {e}")
+                  previous = None
+              if previous:
+                  rocm["10.3"] = previous
+
           manifest = {
               "branch": branch,
               "timestamp": timestamp,
@@ -586,6 +645,7 @@ jobs:
               "wheels": wheels_by_tag,
               "wheel_name": default_wheel_name,
               "wheel_url": default_wheel_url,
+              "rocm": rocm,
           }
 
           with open("latest-main-wheel.json", "w") as f:
@@ -621,7 +681,7 @@ jobs:
   split_aiter_tests:
     if: ${{ needs.ci-gate.outputs.should_run == 'true' && needs.detect_aiter_test_scope.outputs.run_tests == 'true' }}
     runs-on: ubuntu-latest
-    needs: [detect_aiter_test_scope, ci-gate, check-signal, build_aiter_wheels]
+    needs: [detect_aiter_test_scope, ci-gate, check-signal, build_aiter_wheels_rocm72]
     outputs:
       shard_count: 8
       standard_matrix: ${{ steps.standard_matrix.outputs.matrix }}
@@ -718,9 +778,9 @@ jobs:
       (needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||
       needs.detect_aiter_test_scope.outputs.run_multigpu_tests == 'true') &&
       needs.check-signal.result == 'success' &&
-      needs.build_aiter_wheels.result == 'success' &&
+      needs.build_aiter_wheels_rocm72.result == 'success' &&
       needs.prepare_triton_wheel.result == 'success'
-    needs: [detect_aiter_test_scope, ci-gate, check-signal, build_aiter_wheels, prepare_triton_wheel]
+    needs: [detect_aiter_test_scope, ci-gate, check-signal, build_aiter_wheels_rocm72, prepare_triton_wheel]
     runs-on: ubuntu-latest
     permissions:
       pull-requests: read
@@ -795,7 +855,7 @@ jobs:
       needs.detect_aiter_test_scope.outputs.run_tests == 'true' &&
       (github.event.action != 'labeled' || github.event.label.name == 'ci:mi300x' || github.event.label.name == 'run-ci')
     name: Standard Tests (1 GPU)
-    needs: [detect_aiter_test_scope, ci-gate, build_aiter_wheels, split_aiter_tests, prepare_triton_wheel, ci_config]
+    needs: [detect_aiter_test_scope, ci-gate, build_aiter_wheels_rocm72, split_aiter_tests, prepare_triton_wheel, ci_config]
     env:
       DOCKER_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
       TRITON_WHEEL_ARTIFACT_NAME: ${{ needs.ci_config.outputs.triton_wheel_artifact_name }}
@@ -1284,7 +1344,7 @@ jobs:
   multi-gpu:
     name: Multi-GPU Tests (8 GPU)
     if: ${{ needs.ci-gate.outputs.should_run == 'true' && needs.detect_multigpu_test_scope.outputs.run_multigpu_tests == 'true' }}
-    needs: [ci-gate, detect_multigpu_test_scope, build_aiter_wheels, prepare_triton_wheel, ci_config]
+    needs: [ci-gate, detect_multigpu_test_scope, build_aiter_wheels_rocm72, prepare_triton_wheel, ci_config]
     env:
       DOCKER_IMAGE: ${{ needs.ci_config.outputs.pytorch_py312_image }}
       TRITON_WHEEL_ARTIFACT_NAME: ${{ needs.ci_config.outputs.triton_wheel_artifact_name }}
@@ -1808,7 +1868,7 @@ jobs:
       - detect_aiter_test_scope
       - ci-gate
       - check-signal
-      - build_aiter_wheels
+      - build_aiter_wheels_rocm72
       - split_aiter_tests
       - prepare_triton_wheel
       - detect_multigpu_test_scope
@@ -1829,7 +1889,7 @@ jobs:
           DETECT_RESULT: ${{ needs.detect_aiter_test_scope.result }}
           MULTIGPU_DETECT_RESULT: ${{ needs.detect_multigpu_test_scope.result }}
           CHECK_SIGNAL_RESULT: ${{ needs['check-signal'].result }}
-          BUILD_RESULT: ${{ needs.build_aiter_wheels.result }}
+          BUILD_RESULT: ${{ needs.build_aiter_wheels_rocm72.result }}
           SPLIT_RESULT: ${{ needs.split_aiter_tests.result }}
           TRITON_RESULT: ${{ needs.prepare_triton_wheel.result }}
           STANDARD_RESULT: ${{ needs.standard.result }}
@@ -1884,7 +1944,7 @@ jobs:
           }
 
           check_result "check-signal" "${CHECK_SIGNAL_RESULT}"
-          check_result "build_aiter_wheels" "${BUILD_RESULT}"
+          check_result "build_aiter_wheels_rocm72" "${BUILD_RESULT}"
           check_result "prepare_triton_wheel" "${TRITON_RESULT}"
           check_result "detect_multigpu_test_scope" "${MULTIGPU_DETECT_RESULT}"
 
