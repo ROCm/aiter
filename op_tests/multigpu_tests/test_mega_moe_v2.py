@@ -21,9 +21,10 @@ The fused routes need a layout of FUSED_LAYOUTS (mega_moe_config.py) on an
 8-XCD gfx950: DeepSeek-V4-Pro (--network v4_pro), Kimi-K2.6 (--network kimi_k26, a8w4 only), DeepSeek-R1 / V3
 (--network r1_v3: R1 a4w4, V3 a8w4) or Kimi-K3 (--network kimi_k3_route: top-16, SiTUv2) on 8 ranks,
 DeepSeek-V4.1-Flash (--network v41_flash) on the rank counts listed there (EP8: 8 ranks, EP4: 4 ranks, EP2: 2
-ranks), or MiniMax-M3.1 (--network m31) on 4 ranks, which has no large-input route.
-With --quant a4w4 the instance has the same routes; its fused routes write an FP8 GEMM1 output where the
-staged route writes FP4, so a fused route matches the staged one to --rtol (0.25), not bit for bit.
+ranks), or MiniMax-M3.1 (--network m31) on 4 or 8 ranks, which has no large-input route.
+With --quant a4w4 the default fused routes write an FP8 GEMM1 output where the staged route writes FP4,
+so they match to --rtol (0.25), not bit for bit. The M3.1 EP8 A4W4 --shared-in-only check instead opts into
+packed FP4 at both routed GEMMs and a fused MXFP8 shared expert.
 
 --suite ci (the CI run, 8 ranks): one production instance at a time, in one process, each call against the fp32
 reference (0.08 relL2, 0.25 for A4W4) on uneven ranks with an idle one. DeepSeek-V4-Pro A8W4: the small-input
@@ -53,9 +54,13 @@ staged route once through forward(); no other call takes the staged route (--sui
         --mtpr 32768 --check-time-acc --time-bs 16384,16385,32768
     # V4.1-Flash's FP8 shared expert (shared_in) against routed + dense, bit for bit, and timed:
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network v41_flash --mtpr 4096 --shared-in-only
-    # MiniMax-M3.1 EP4 (SwiGLU-OAI), every built route on a BF16 combine wire:
+    # MiniMax-M3.1 EP4 / EP8 (SwiGLU-OAI), every built route on a BF16 combine wire:
     torchrun --nproc-per-node 4 test_mega_moe_v2.py --suite routes --network m31 --mtpr 1024 \
         --combine-wire bf16 --check-time-acc --time-bs 104,144,152
+    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network m31 --mtpr 512 \
+        --combine-wire bf16 --shared-in-only
+    torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network m31 --mtpr 512 \
+        --quant a4w4 --shared-in-only
     # DeepSeek-R1 (a4w4) / V3 (a8w4) EP8; on a BF16 combine wire the large-input route is not built:
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network r1_v3 --quant a4w4 --mtpr 16384
     torchrun --nproc-per-node 8 test_mega_moe_v2.py --suite routes --network r1_v3 --quant a8w4 --mtpr 1024 \
@@ -655,6 +660,7 @@ def _reference(
     situ_linear_beta=1.0,
     quantize=None,
     post_norm=None,
+    full_a4w4=False,
 ):
     """fp32 MoE output; ``quantize`` = (input, hidden) formats ("fp8" / "fp4") emulates the op's MX rounding of
     its input and of the GEMM1 activation output. ``post_norm`` = (gain, eps): the output is
@@ -695,6 +701,8 @@ def _reference(
             up = situ_linear_beta * torch.tanh(up / situ_linear_beta)
             hidden = gate * up
         elif act == "swigluoai":
+            if full_a4w4:
+                gate, up = gate.bfloat16().float(), up.bfloat16().float()
             gate = gate.clamp(max=swiglu_limit)
             up = up.clamp(-swiglu_limit, swiglu_limit)
             hidden = gate * torch.sigmoid(1.702 * gate) * (up + 1)
@@ -712,8 +720,10 @@ def _reference(
             routes[rows, slots] = hidden @ w2.T
             del w1, w2, inp, hidden
             continue
-        out = (hidden @ w2.T) * weights_all[rows, slots, None]
-        partial.index_add_(0, rows, out)
+        out = hidden @ w2.T
+        if full_a4w4:
+            out = out.bfloat16().float()  # Unweighted BF16 return to the source.
+        partial.index_add_(0, rows, out * weights_all[rows, slots, None])
         del w1, w2, inp, hidden, out
     start = sum(token_counts[:rank])
     if post_norm is not None:
@@ -752,6 +762,7 @@ def _moe_reference(
         moe.situ_linear_beta,
         quantize,
         post_norm,
+        full_a4w4=moe._m31_full_a4w4,
     )
 
 
@@ -1589,13 +1600,14 @@ def _routes_instance(args, rank, world, device):
         small_m_mtprs=tuple(args.small_m_mtprs),
         routed=True,
         combine_wire=args.combine_wire,
+        m31_full_a4w4=_m31_full_a4w4(args),
         **{k: v for k, v in net.items() if k != "logical_experts"},
     )
     if moe.small_m_mtpr != max(args.small_m_mtprs):
         raise AssertionError(
             f"small-input route not built (small_m_mtpr={moe.small_m_mtpr}); it needs a fused "
             "layout of FUSED_LAYOUTS (DeepSeek-V4-Pro on 8 ranks, DeepSeek-V4.1-Flash on 8, 4 or 2 ranks, "
-            "MiniMax-M3.1 on 4 ranks) "
+            "MiniMax-M3.1 on 4 or 8 ranks) "
             "on an 8-XCD gfx950"
         )
     x, w, ids = _make_inputs(
@@ -2109,16 +2121,18 @@ def _routes_timing(ctx, args):
             print(f"{line} (median of {args.time_trials}, max over ranks)", flush=True)
 
 
-def _shared_in_expert(device, seed):
-    """A V4.1-Flash-shaped FP8 shared expert: (16, 16)-preshuffled E4M3 [gate | up] and down weights with
-    32x32-block E8M0 scales, and its dense launches (group-32 MXFP8 GEMMs, clamped SiLU-mul).
-    """
-    from aiter import silu_and_mul
+def _shared_in_expert(device, seed, network="v41_flash"):
+    """FP8 shared weights and dense reference: 32x32 scales for V4.1, 1x32 for M3.1."""
+    from aiter import silu_and_mul, swiglu_and_mul
     from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
-    from aiter.ops.flydsl.kernels.mega_moe.weights import SharedExpertInput
+    from aiter.ops.flydsl.kernels.mega_moe.weights import (
+        SharedExpertInput,
+        block_major_shared_scales,
+    )
     from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale
 
-    net = NETWORKS["v41_flash"]
+    net = NETWORKS[network]
+    m31 = network == "m31"
     model_dim, inter_dim, limit = (
         net["model_dim"],
         net["inter_dim"],
@@ -2132,9 +2146,9 @@ def _shared_in_expert(device, seed):
             torch.float8_e4m3fn
         )
         scale = torch.randint(
-            117,
-            122,
-            (rows // 32, cols // 32),
+            122 if m31 else 117,
+            126 if m31 else 122,
+            (rows if m31 else rows // 32, cols // 32),
             device=device,
             generator=gen,
             dtype=torch.uint8,
@@ -2143,6 +2157,9 @@ def _shared_in_expert(device, seed):
 
     gate_up, gate_up_scale = weight(2 * inter_dim, model_dim)
     down, down_scale = weight(model_dim, inter_dim)
+    # The dense GEMMs still read the original row-major scales.
+    gu_scale = block_major_shared_scales(gate_up_scale) if m31 else gate_up_scale
+    dn_scale = block_major_shared_scales(down_scale) if m31 else down_scale
 
     def shared_in(x):
         if x.shape[0]:
@@ -2165,7 +2182,10 @@ def _shared_in_expert(device, seed):
                 isBpreshuffled=True,
             )
             mid = torch.empty((x.shape[0], inter_dim), dtype=dtypes.bf16, device=device)
-            silu_and_mul(mid, gu, limit)
+            if m31:
+                swiglu_and_mul(mid, gu)
+            else:
+                silu_and_mul(mid, gu, limit)
             mid_fp8, mid_scale = per_1x32_mx_quant(mid, quant_mode="fp8")
             return gemm_a8w8_blockscale(
                 mid_fp8,
@@ -2180,10 +2200,11 @@ def _shared_in_expert(device, seed):
             x_fp8=x_fp8,
             x_scale=x_scale.view(e8),
             gate_up=gate_up,
-            gate_up_scale=gate_up_scale,
+            gate_up_scale=gu_scale,
             down=down,
-            down_scale=down_scale,
+            down_scale=dn_scale,
             dense=dense,
+            w_scale_1x32=m31,
         )
 
     return shared_in
@@ -2219,6 +2240,8 @@ def _shared_in_expected_fused(moe, n, max_tokens):
         return True
     if kind != ROUTE_SMALL_M:
         return False
+    if moe.act == "swigluoai":
+        return True  # M3.1 uses an unsplit shared GEMM for every small-input bucket.
     runtime = moe._small_m_runtimes[moe._bundle_plan.small_m_mtprs.index(capacity)]
     config = runtime._configs[nearest_token_bucket(n, FUSED_TOKEN_BUCKETS)]
     return not config.fused_stage1.tok_done and bool(
@@ -2227,13 +2250,13 @@ def _shared_in_expected_fused(moe, n, max_tokens):
 
 
 def _routes_shared_in(ctx, args):
-    """V4.1-Flash shared_in: forward(shared_in=S) == forward() + S.dense() bit for bit on every route and rank
+    """Compare forward(shared_in=S) with forward() + S.dense() on every route and rank
     count (uneven and idle ranks), computed in the kernels where they take it; AITER_MEGA_SHARED_IN=0 runs it
     dense. Every rank that should take the kernel path (_shared_in_expected_fused) must take it. Times the call
     against routed + dense."""
     moe, rank, world, device = ctx.moe, ctx.rank, ctx.world, ctx.device
     experts = ctx.net["experts"]
-    shared_in = _shared_in_expert(device, args.seed + 5)
+    shared_in = _shared_in_expert(device, args.seed + 5, args.network)
     rows_cases = [
         [8] * world,
         [64] * world,
@@ -2247,6 +2270,7 @@ def _routes_shared_in(ctx, args):
             [min(2048, moe.mtpr)] * world,
             ([min(4096, moe.mtpr), 0, 777, 3] * 2)[:world],
         ]
+    rows_cases = [rows for rows in rows_cases if max(rows) <= moe.mtpr]
     ctx.bind(0, 0)
     bad = fused_ranks = dense_ranks = expected_fused = wrong_path = 0
     for i, rows in enumerate(rows_cases):
@@ -2272,7 +2296,15 @@ def _routes_shared_in(ctx, args):
                 routed = moe.forward(x, w, ids, max_tokens=max_tokens)[:n]
                 ref = (routed + s_ref.dense()) if n else routed.clone()
                 out = moe.forward(x, w, ids, max_tokens=max_tokens, shared_in=s_in)[:n]
-            bad += int((out.view(torch.int16) != ref.view(torch.int16)).sum().item())
+            if args.network == "m31" and env == "1":
+                # SwiGLU-OAI uses unsplit GEMMs, unlike some dense kernels.
+                rel = _rel_l2(out, ref)
+                if not 0 <= rel < args.rtol or _mismatched_rows(out, ref):
+                    raise AssertionError(f"M3.1 shared expert: {rows=}, {rel=}")
+            else:
+                bad += int(
+                    (out.view(torch.int16) != ref.view(torch.int16)).sum().item()
+                )
             if n and env == "1":
                 fused_ranks += int(not s_in.used_dense)
                 wrong_path += int(s_in.used_dense == expect)
@@ -2340,9 +2372,52 @@ def _routes_shared_in(ctx, args):
             )
 
 
+def _m31_full_a4w4(args):
+    return args.network == "m31" and args.quant == "a4w4" and args.shared_in_only
+
+
+def _check_m31_full_a4w4(ctx, args):
+    """Both entry formats must match, including masked slots with NaN weights."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import M31_A4_CAPACITY
+    from aiter.ops.flydsl.kernels.mega_moe.weights import pack_m31_routed_fp4
+
+    moe = ctx.moe
+    make_shared = _shared_in_expert(ctx.device, args.seed + 5, "m31")
+    cases = [
+        n
+        for n, cap in M31_A4_CAPACITY.items()
+        if n <= moe.mtpr and cap in moe._bundle_plan.small_m_mtprs
+    ]
+    if not cases:
+        raise ValueError("no supported M3.1 EP8 A4W4 shape for these capacities")
+    ctx.bind(0, 0)
+    with _env("AITER_MEGA_SHARED_IN", "1"):
+        for n in cases:
+            x, w, ids = _ci_inputs(
+                ctx, [n] * ctx.world, args.seed + n, hot=n == 384, invalid=True
+            )
+            routed = _moe_reference(
+                moe, x, w, ids, ctx.refw[0], quantize=("fp4", "fp4")
+            )
+            ref = routed + make_shared(x).dense().float()
+            shared = make_shared(x)
+            inline = moe.forward(x, w, ids, max_tokens=n, shared_in=shared).clone()
+            shared.routed_fp4 = pack_m31_routed_fp4(x)
+            packed = moe.forward(x, w, ids, max_tokens=n, shared_in=shared)
+            rel = _rel_l2(packed, ref)
+            ok = _all_ranks(
+                not shared.used_dense and torch.equal(inline, packed), ctx.device
+            )
+            if not ok or not 0 <= rel < 0.02 or _mismatched_rows(packed, ref):
+                raise AssertionError(f"M3.1 EP8 full A4W4: {n=}, {rel=}, {ok=}")
+
+
 def _shared_in_applies(args):
-    """The [SHARED_IN] check runs with V4.1-Flash's FP8 route (its shared expert's layout), not on --time-only."""
-    return args.network == "v41_flash" and args.quant == "a8w4" and not args.time_only
+    return (
+        args.network in ("v41_flash", "m31")
+        and (args.quant == "a8w4" or _m31_full_a4w4(args))
+        and not args.time_only
+    )
 
 
 def _count_staged_routes(moe):
@@ -2383,7 +2458,9 @@ def _run_routes(args, rank, world, device):
             ctx.failures.append("combine wire")
     if args.redundant and not args.time_only:
         _routes_replicas(ctx, args)
-    if _shared_in_applies(args):
+    if _m31_full_a4w4(args):
+        _check_m31_full_a4w4(ctx, args)
+    elif _shared_in_applies(args):
         _routes_shared_in(ctx, args)
     if args.shared_in_only:
         _barrier()
@@ -3130,7 +3207,7 @@ def main():
     routes.add_argument(
         "--shared-in-only",
         action="store_true",
-        help="v41_flash: only the shared_in check (bit-exact against routed + dense) and its timing",
+        help="check shared_in against routed + dense (M3.1 EP8 A4W4: full FP4, both input formats)",
     )
     routes.add_argument(
         "--shared-in-time-bs", type=_int_list, default=[8, 64, 256, 512, 4096]
@@ -3172,7 +3249,7 @@ def main():
             )
         if args.shared_in_only and not _shared_in_applies(args):
             raise ValueError(
-                "--shared-in-only needs --network v41_flash --quant a8w4 without --time-only"
+                "--shared-in-only needs v41_flash or m31 A8W4, or m31 EP8 A4W4, and no --time-only"
             )
         args.seed = 7 if args.seed is None else args.seed
         if args.rtol is None:

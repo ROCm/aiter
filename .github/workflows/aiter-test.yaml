@@ -23,6 +23,8 @@ env:
   AITER_PREBUILD_CACHE_SUFFIX: ${{ (!github.event.pull_request || contains(github.event.pull_request.labels.*.name, 'ci:mi300x') || github.event.label.name == 'ci:mi300x') && 'gfx942-gfx950' || 'gfx950' }}
   AITER_WHEEL_ARTIFACT_NAME: aiter-whl-${{ github.run_id }}
   AITER_PREBUILD_MAX_JOBS: "64"
+  AITER_CI_S3_STAGING: s3://framework-whls-nightlies/ci-artifacts/aiter
+  AITER_CI_S3_PUBLIC: https://rocm.frameworks-nightlies.amd.com/ci-artifacts/aiter
 
 permissions:
   contents: read
@@ -191,6 +193,7 @@ jobs:
         op_tests/windows/*
       duplicate-job-patterns: |
         build_aiter_wheels
+        Build Aiter wheel
         Standard Tests (1 GPU)
         Standard Test Results
 
@@ -228,6 +231,8 @@ jobs:
           CHECK_SIGNAL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
   build_aiter_wheels:
+    # The arch expression mirrors GPU_ARCH_LIST; job names cannot read env.
+    name: Build Aiter wheel (ROCm 7.2.4) / py${{ matrix.python_version }} ${{ (!github.event.pull_request || contains(github.event.pull_request.labels.*.name, 'ci:mi300x') || github.event.label.name == 'ci:mi300x') && 'gfx942;gfx950' || 'gfx950' }}
     if: >-
       needs.ci-gate.outputs.should_run == 'true' &&
       (needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||
@@ -313,20 +318,9 @@ jobs:
 
       - name: Pull Aiter build image
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
-        env:
-          DOCKER_IMAGE: ${{ matrix.docker_image }}
-          DOCKER_PULL_MAX_ATTEMPTS: "5"
-          DOCKER_PULL_RETRY_DELAY_SECONDS: "60"
-        run: |
-          set -euo pipefail
-          # Fork PRs intentionally have no registry credentials. Reuse the
-          # runner's pinned image when present; otherwise tolerate transient
-          # registry throttling without retrying the whole wheel build.
-          if docker image inspect "${DOCKER_IMAGE}" >/dev/null 2>&1; then
-            echo "Using locally cached build image: ${DOCKER_IMAGE}"
-          else
-            bash .github/scripts/docker_pull_with_retry.sh "${DOCKER_IMAGE}"
-          fi
+        uses: ./.github/actions/pull-docker-image
+        with:
+          image: ${{ matrix.docker_image }}
 
       - name: Build Aiter wheel in base container
         if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' }}
@@ -479,6 +473,24 @@ jobs:
           compression-level: 0
           retention-days: 14
 
+      - name: Setup AWS CLI for CI wheel mirror
+        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && (!github.event.pull_request || !github.event.pull_request.head.repo.fork) }}
+        continue-on-error: true
+        uses: ./.github/actions/setup-aws-cli
+        with:
+          role-to-assume: arn:aws:iam::661452401056:role/framework-aiter-nightlies
+
+      - name: Upload wheel to S3 CI mirror
+        if: ${{ matrix.build_enabled && steps.restore_aiter_wheel.outputs.cache-hit != 'true' && (!github.event.pull_request || !github.event.pull_request.head.repo.fork) }}
+        continue-on-error: true
+        uses: ./.github/actions/upload-aiter-wheel-s3
+        with:
+          wheel-dir: aiter_wheels
+          python-version: ${{ matrix.python_version }}
+          s3-staging: ${{ env.AITER_CI_S3_STAGING }}
+          s3-public: ${{ env.AITER_CI_S3_PUBLIC }}
+          retention-days: "14"
+
       - name: Drop registry credentials
         if: always()
         run: |
@@ -488,14 +500,20 @@ jobs:
           docker logout || true
 
   upload_s3_manifest:
-    if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'schedule' }}
-    needs: [build_aiter_wheels]
+    if: ${{ always() && github.ref == 'refs/heads/main' && github.event_name != 'schedule' && needs.build_aiter_wheels.result == 'success' }}
+    needs: [build_aiter_wheels, build_aiter_rocm10_3]
     name: Upload wheels and manifest to S3
     runs-on: ubuntu-latest
     permissions:
       id-token: write
       contents: read
     steps:
+      - name: Checkout local actions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/setup-aws-cli
+
       - name: Download all wheel artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -503,20 +521,18 @@ jobs:
           path: all-wheels
           merge-multiple: true
 
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6
+      - name: Download the ROCm 10.3 wheel
+        if: ${{ needs.build_aiter_rocm10_3.result == 'success' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          aws-region: us-east-1
-          role-to-assume: arn:aws:iam::661452401056:role/framework-aiter-nightlies
+          pattern: aiter-whl-packages-py3.12-rocm10.3-${{ github.run_id }}-*
+          path: rocm103-wheels
+          merge-multiple: true
 
-      - name: Install AWS CLI
-        run: |
-          if ! command -v aws &> /dev/null; then
-            curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
-            unzip -q awscliv2.zip
-            sudo ./aws/install
-            rm -rf awscliv2.zip aws
-          fi
+      - name: Setup AWS CLI
+        uses: ./.github/actions/setup-aws-cli
+        with:
+          role-to-assume: arn:aws:iam::661452401056:role/framework-aiter-nightlies
 
       - name: Upload wheels and versioned manifest to S3
         run: |
@@ -525,7 +541,8 @@ jobs:
           S3_PUBLIC="https://rocm.frameworks-nightlies.amd.com/whl-staging/gfx942-gfx950"
 
           echo "=== Uploading all wheels to S3 ==="
-          for WHL in all-wheels/amd_aiter*.whl; do
+          for WHL in all-wheels/amd_aiter*.whl rocm103-wheels/amd_aiter*.whl; do
+            [ -f "${WHL}" ] || continue
             WHL_NAME=$(basename "${WHL}")
             echo "Uploading ${WHL_NAME}..."
             aws s3 cp "${WHL}" "${S3_STAGING}/${WHL_NAME}" \
@@ -538,6 +555,7 @@ jobs:
           python3 - <<'PY'
           import json, glob, os, re, sys
           from urllib.parse import quote
+          from urllib.request import urlopen
 
           s3_public = os.environ["S3_PUBLIC"]
           timestamp = os.environ["MANIFEST_TIMESTAMP"]
@@ -563,6 +581,26 @@ jobs:
                   default_wheel_name = whl_name
                   default_wheel_url = whl_url
 
+          # "wheels" stays the ROCm 7.2 build; other ROCm lines go under
+          # "rocm". A run whose 10.3 build failed keeps the previous one.
+          rocm = {}
+          for whl_path in glob.glob("rocm103-wheels/amd_aiter*.whl"):
+              whl_name = os.path.basename(whl_path)
+              tag = re.search(r"-(cp3\d+)-", whl_name).group(1)
+              rocm.setdefault("10.3", {})[tag] = {
+                  "wheel_name": whl_name,
+                  "wheel_url": f"{s3_public}/{quote(whl_name, safe='')}",
+              }
+          if "10.3" not in rocm:
+              try:
+                  with urlopen(f"{s3_public}/main/latest.json", timeout=30) as r:
+                      previous = json.load(r).get("rocm", {}).get("10.3")
+              except Exception as e:
+                  print(f"::warning::Could not read the previous manifest: {e}")
+                  previous = None
+              if previous:
+                  rocm["10.3"] = previous
+
           manifest = {
               "branch": branch,
               "timestamp": timestamp,
@@ -570,6 +608,7 @@ jobs:
               "wheels": wheels_by_tag,
               "wheel_name": default_wheel_name,
               "wheel_url": default_wheel_url,
+              "rocm": rocm,
           }
 
           with open("latest-main-wheel.json", "w") as f:
@@ -601,6 +640,37 @@ jobs:
         env:
           S3_PUBLIC: "https://rocm.frameworks-nightlies.amd.com/whl-staging/gfx942-gfx950"
           CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.AITER_WHEEL_CLOUDFRONT_DISTRIBUTION_ID }}
+
+  # ROCm 10.3 wheel for 10.3 consumers (ATOM), built on main and listed under
+  # rocm.10.3 in main/latest.json. Tests still run on ROCm 7.2.4.
+  build_aiter_rocm10_3:
+    name: Build Aiter wheel (ROCm 10.3.0rc0)
+    if: >-
+      github.ref == 'refs/heads/main' && github.event_name != 'schedule' &&
+      needs.ci-gate.outputs.should_run == 'true' &&
+      needs.detect_aiter_test_scope.outputs.run_tests == 'true'
+    needs: [detect_aiter_test_scope, ci-gate, check-signal]
+    uses: ./.github/workflows/aiter-release.yaml
+    with:
+      release_type: none
+      docker_image_py310: pytorch/manylinux2_28-builder:rocm10.2
+      docker_image_py312: pytorch/manylinux2_28-builder:rocm10.2
+      build_py310: false
+      build_py312: true
+      gpu_archs: gfx942;gfx950
+      runner: build-only-aiter
+      add_date_stamp: false
+      use_manylinux: true
+      docker_login: false
+      commit: ${{ github.sha }}
+      artifact_suffix: rocm10.3
+      torch_index_url: https://rc.repo.amd.com/rocm/whl-next/
+      torch_pin: 2.14.0+rocm10.3.0rc0
+      rocm_label: rocm10.3.g${{ github.sha }}
+    permissions:
+      id-token: write
+      contents: read
+      actions: read
 
   split_aiter_tests:
     if: ${{ needs.ci-gate.outputs.should_run == 'true' && needs.detect_aiter_test_scope.outputs.run_tests == 'true' }}
@@ -856,8 +926,18 @@ jobs:
           path: aiter_wheels
           key: ${{ runner.os }}-aiter-wheel-${{ github.event.pull_request.head.sha || github.sha }}-py3.12-${{ env.AITER_PREBUILD_CACHE_SUFFIX }}
 
+      - name: Download Aiter wheel from S3 CI mirror
+        if: ${{ steps.restore_aiter_wheel.outputs.cache-hit != 'true' && (!github.event.pull_request || !github.event.pull_request.head.repo.fork) }}
+        id: download_aiter_wheel_s3
+        continue-on-error: true
+        timeout-minutes: 15
+        uses: ./.github/actions/download-aiter-wheel-s3
+        with:
+          manifest-url: ${{ env.AITER_CI_S3_PUBLIC }}/runs/${{ github.run_id }}/${{ github.run_attempt }}/py3.12/manifest.json
+          output-dir: aiter_wheels
+
       - name: Download Aiter wheel artifact
-        if: steps.restore_aiter_wheel.outputs.cache-hit != 'true'
+        if: steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.download_aiter_wheel_s3.outcome != 'success'
         id: download_aiter_wheel
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 30
@@ -867,7 +947,7 @@ jobs:
           path: aiter_wheels
 
       - name: Retry Download Aiter wheel artifact
-        if: steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.download_aiter_wheel.outcome == 'failure'
+        if: steps.restore_aiter_wheel.outputs.cache-hit != 'true' && steps.download_aiter_wheel_s3.outcome != 'success' && steps.download_aiter_wheel.outcome == 'failure'
         id: retry_aiter_wheel
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 30
@@ -971,6 +1051,11 @@ jobs:
           echo "Docker login failed after 3 attempts, continuing anyway"
           exit 0
 
+      - name: Pull Aiter test image
+        uses: ./.github/actions/pull-docker-image
+        with:
+          image: ${{ env.DOCKER_IMAGE }}
+
       - name: Run the container
         run: |
           set -ex
@@ -984,7 +1069,7 @@ jobs:
 
           IMAGE_TAG="${DOCKER_IMAGE}"
 
-          docker run -dt \
+          docker run -dt --pull=never \
           --device=/dev/kfd $DEVICE_FLAG \
           --shm-size=16G \
           --network=host \
@@ -1266,7 +1351,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: linux-aiter-mi35x-8
+          - runner: linux-aiter-do-mi350x-8
             label: MI350X
     runs-on: ${{ matrix.runner }}
 
@@ -1382,6 +1467,11 @@ jobs:
           echo "Docker login failed after 3 attempts, continuing anyway"
           exit 0
 
+      - name: Pull Aiter test image
+        uses: ./.github/actions/pull-docker-image
+        with:
+          image: ${{ env.DOCKER_IMAGE }}
+
       - name: Run the container
         run: |
           set -ex
@@ -1395,7 +1485,7 @@ jobs:
 
           IMAGE_TAG="${DOCKER_IMAGE}"
 
-          docker run -dt \
+          docker run -dt --pull=never \
           --device=/dev/kfd $DEVICE_FLAG \
           --shm-size=16G \
           --network=host \
