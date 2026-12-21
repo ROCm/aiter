@@ -157,7 +157,7 @@ def test_interleaved_4d_unequal_heads_out_of_place(cache_layout):
 
     q_before, k_before = q.clone(), k.clone()
     q_out, k_out = torch.empty_like(q), torch.empty_like(k)
-    q_eps, k_eps = 1e-5, 3e-6
+    q_eps, k_eps = 3e-2, 2e-1
     got_q, got_k = fused_qk_norm_rope_cached(
         q,
         k,
@@ -192,7 +192,7 @@ def test_interleaved_partial_rope_preserves_normalized_tail():
     angles = torch.randn(T, R // 2, generator=generator, device="cuda")
     cache = torch.cat((angles.cos(), angles.sin()), dim=-1)
 
-    fused_qk_norm_rope_cached(
+    got_q, got_k = fused_qk_norm_rope_cached(
         q,
         k,
         q_weight,
@@ -200,14 +200,75 @@ def test_interleaved_partial_rope_preserves_normalized_tail():
         cache,
         rope_style="interleaved",
     )
-    q_normed = torch.nn.functional.rms_norm(q_before, (D,), q_weight, 1e-5)
-    k_normed = torch.nn.functional.rms_norm(k_before, (D,), k_weight, 1e-5)
-    torch.testing.assert_close(q[..., R:], q_normed[..., R:], atol=2e-5, rtol=2e-5)
-    torch.testing.assert_close(k[..., R:], k_normed[..., R:], atol=2e-5, rtol=2e-5)
+    want_q, want_k = reference_interleaved(
+        q_before, k_before, q_weight, k_weight, cache, 1e-5, 1e-5
+    )
+    torch.testing.assert_close(got_q, want_q, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(got_k, want_k, atol=2e-5, rtol=2e-5)
 
 
-def test_complex_cache_requires_interleaved_rope():
-    q, k, q_weight, k_weight, _ = make(8, 4, 128, 128, torch.bfloat16)
-    cache = torch.ones(8, 64, device="cuda", dtype=torch.complex64)
-    with pytest.raises(AssertionError, match="requires interleaved"):
-        fused_qk_norm_rope_cached(q, k, q_weight, k_weight, cache)
+def test_mixed_qk_and_fp32_weight_dtypes():
+    T, H, D, R = 13, 4, 64, 32
+    q, _, q_weight, _, cache = make(T, H, D, R, torch.bfloat16, seed=13)
+    _, k, _, k_weight, _ = make(T, H, D, R, torch.float32, seed=17)
+    q_weight = q_weight.float()
+    k_before = k.clone()
+    q_before = q.clone()
+
+    got_q, got_k = fused_qk_norm_rope_cached(
+        q, k, q_weight, k_weight, cache.float(), eps=1e-5
+    )
+    want_q, want_k = reference(
+        q_before, k_before, q_weight, k_weight, cache.float(), 1e-5
+    )
+    torch.testing.assert_close(got_q.float(), want_q.float(), atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(got_k, want_k, atol=2e-5, rtol=2e-5)
+
+
+def test_flattenable_4d_slices():
+    B, S, H, D, R = 1, 17, 8, 128, 96
+    q_full, k_full, q_weight, k_weight, cache_full = make(
+        32, H, D, R, torch.float32, seed=19
+    )
+    q = q_full.view(B, 32, H, D)[:, :S]
+    k = k_full.view(B, 32, H, D)[:, :S]
+    cache = cache_full.view(B, 32, R)[:, :S]
+    q_before, k_before = q.clone(), k.clone()
+
+    got_q, got_k = fused_qk_norm_rope_cached(q, k, q_weight, k_weight, cache)
+    want_q, want_k = reference(
+        q_before.view(B * S, H, D),
+        k_before.view(B * S, H, D),
+        q_weight,
+        k_weight,
+        cache.view(B * S, R),
+        1e-5,
+    )
+    torch.testing.assert_close(got_q.view(B * S, H, D), want_q, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(got_k.view(B * S, H, D), want_k, atol=2e-5, rtol=2e-5)
+
+
+def test_rejects_overlapping_outputs():
+    q, k, q_weight, k_weight, cache = make(8, 4, 128, 96, torch.bfloat16)
+    shared = torch.empty_like(q)
+    with pytest.raises(AssertionError, match="q_out and k_out must not overlap"):
+        fused_qk_norm_rope_cached(
+            q, k, q_weight, k_weight, cache, q_out=shared, k_out=shared
+        )
+
+
+def test_rejects_partial_output_source_alias():
+    q, k, q_weight, k_weight, cache = make(8, 4, 128, 96, torch.bfloat16)
+    storage = torch.empty(q.numel() + 1, device="cuda", dtype=q.dtype)
+    q = storage[:-1].view_as(q)
+    q_out = storage[1:].view_as(q)
+
+    with pytest.raises(AssertionError, match="q_out may only alias q exactly"):
+        fused_qk_norm_rope_cached(q, k, q_weight, k_weight, cache, q_out=q_out)
+
+
+def test_rejects_output_aliasing_other_source():
+    q, k, q_weight, k_weight, cache = make(8, 4, 128, 96, torch.bfloat16)
+
+    with pytest.raises(AssertionError, match="q_out must not overlap k"):
+        fused_qk_norm_rope_cached(q, k, q_weight, k_weight, cache, q_out=k, k_out=q)

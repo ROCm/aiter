@@ -8,8 +8,57 @@ from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 _fused_qk_norm_rope_cached_repr = make_kernel_repr(
     "_fused_qk_norm_rope_cached_kernel",
-    ["BLOCK_H", "BLOCK_D", "INTERLEAVED", "CACHE_COMPLEX"],
+    [
+        "BLOCK_H",
+        "BLOCK_D",
+        "INTERLEAVED",
+        "CACHE_COMPLEX",
+        "SAME_QK_CONFIG",
+        "IN_PLACE",
+    ],
 )
+
+
+@triton.jit
+def _norm_rope_one(
+    base,
+    out_base,
+    weight_ptr,
+    head_count,
+    D,
+    epsilon,
+    heads,
+    dims,
+    dim_mask,
+    offsets,
+    partner,
+    rotate,
+    cos,
+    sin,
+    sign,
+):
+    mask = (heads < head_count)[:, None] & dim_mask[None, :]
+    values = tl.load(base + offsets, mask=mask, other=0.0).to(tl.float32)
+    rstd = tl.rsqrt(tl.sum(values * values, axis=1) / D + epsilon)
+    weight = tl.load(weight_ptr + dims, mask=dim_mask, other=0.0).to(tl.float32)
+    normed = values * rstd[:, None] * weight[None, :]
+
+    partner_values = tl.load(
+        base + heads[:, None] * D + partner[None, :],
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    partner_weight = tl.load(weight_ptr + partner, mask=dim_mask, other=0.0).to(
+        tl.float32
+    )
+    normed_partner = partner_values * rstd[:, None] * partner_weight[None, :]
+    rotated = normed * cos[None, :] + sign[None, :] * normed_partner * sin[None, :]
+    output = tl.where(rotate[None, :], rotated, normed)
+    tl.store(
+        out_base + offsets,
+        output.to(out_base.dtype.element_ty),
+        mask=mask,
+    )
 
 
 @triton.jit(repr=_fused_qk_norm_rope_cached_repr)
@@ -34,6 +83,8 @@ def _fused_qk_norm_rope_cached_kernel(
     k_eps,
     INTERLEAVED: tl.constexpr,
     CACHE_COMPLEX: tl.constexpr,
+    SAME_QK_CONFIG: tl.constexpr,
+    IN_PLACE: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
@@ -98,46 +149,44 @@ def _fused_qk_norm_rope_cached_kernel(
     # and drop the result below rather than masking every use.
     partner = tl.where(rotate, partner, 0)
 
-    q_base = q_ptr + tok * stride_q_tok
-    q_out_base = q_out_ptr + tok * stride_q_out_tok
-    q_mask = (heads < HQ)[:, None] & dim_mask[None, :]
-    q = tl.load(q_base + offs, mask=q_mask, other=0.0).to(tl.float32)
-    q_rstd = tl.rsqrt(tl.sum(q * q, axis=1) / D + q_eps)
-    qw = tl.load(qw_ptr + dims, mask=dim_mask, other=0.0).to(tl.float32)
-    q_normed = q * q_rstd[:, None] * qw[None, :]
-    qp = tl.load(
-        q_base + heads[:, None] * D + partner[None, :],
-        mask=q_mask,
-        other=0.0,
-    ).to(tl.float32)
-    qwp = tl.load(qw_ptr + partner, mask=dim_mask, other=0.0).to(tl.float32)
-    q_normed_p = qp * q_rstd[:, None] * qwp[None, :]
-    q_rotated = q_normed * cos[None, :] + sign[None, :] * q_normed_p * sin[None, :]
-    q_out = tl.where(rotate[None, :], q_rotated, q_normed)
-    tl.store(
-        q_out_base + offs,
-        q_out.to(q_out_base.dtype.element_ty),
-        mask=q_mask,
+    q_out_base = (
+        q_ptr + tok * stride_q_tok if IN_PLACE else q_out_ptr + tok * stride_q_out_tok
+    )
+    k_out_base = (
+        k_ptr + tok * stride_k_tok if IN_PLACE else k_out_ptr + tok * stride_k_out_tok
     )
 
-    k_base = k_ptr + tok * stride_k_tok
-    k_out_base = k_out_ptr + tok * stride_k_out_tok
-    k_mask = (heads < HK)[:, None] & dim_mask[None, :]
-    k = tl.load(k_base + offs, mask=k_mask, other=0.0).to(tl.float32)
-    k_rstd = tl.rsqrt(tl.sum(k * k, axis=1) / D + k_eps)
-    kw = tl.load(kw_ptr + dims, mask=dim_mask, other=0.0).to(tl.float32)
-    k_normed = k * k_rstd[:, None] * kw[None, :]
-    kp = tl.load(
-        k_base + heads[:, None] * D + partner[None, :],
-        mask=k_mask,
-        other=0.0,
-    ).to(tl.float32)
-    kwp = tl.load(kw_ptr + partner, mask=dim_mask, other=0.0).to(tl.float32)
-    k_normed_p = kp * k_rstd[:, None] * kwp[None, :]
-    k_rotated = k_normed * cos[None, :] + sign[None, :] * k_normed_p * sin[None, :]
-    k_out = tl.where(rotate[None, :], k_rotated, k_normed)
-    tl.store(
-        k_out_base + offs,
-        k_out.to(k_out_base.dtype.element_ty),
-        mask=k_mask,
+    _norm_rope_one(
+        q_ptr + tok * stride_q_tok,
+        q_out_base,
+        qw_ptr,
+        HQ,
+        D,
+        q_eps,
+        heads,
+        dims,
+        dim_mask,
+        offs,
+        partner,
+        rotate,
+        cos,
+        sin,
+        sign,
+    )
+    _norm_rope_one(
+        k_ptr + tok * stride_k_tok,
+        k_out_base,
+        kw_ptr,
+        HQ if SAME_QK_CONFIG else HK,
+        D,
+        q_eps if SAME_QK_CONFIG else k_eps,
+        heads,
+        dims,
+        dim_mask,
+        offs,
+        partner,
+        rotate,
+        cos,
+        sin,
+        sign,
     )

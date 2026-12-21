@@ -18,17 +18,81 @@ def _flatten_tokens(tensor: torch.Tensor, name: str) -> torch.Tensor:
         return tensor
     assert tensor.ndim == 4, f"{name} must be [T,H,D] or [B,S,H,D]"
     batch, sequence, heads, dim = tensor.shape
-    assert (
-        tensor.stride(-1) == 1 and tensor.stride(-2) == dim
-    ), f"{name} must have contiguous [H,D] blocks, got strides {tensor.stride()}"
-    assert tensor.stride(0) == sequence * tensor.stride(
-        1
-    ), f"{name} batch and sequence dimensions cannot be flattened without a copy"
-    return tensor.as_strided(
-        (batch * sequence, heads, dim),
-        (tensor.stride(1), tensor.stride(2), tensor.stride(3)),
-        tensor.storage_offset(),
+    try:
+        return tensor.view(batch * sequence, heads, dim)
+    except RuntimeError as error:
+        raise AssertionError(
+            f"{name} batch and sequence dimensions cannot be flattened without a copy"
+        ) from error
+
+
+def _exact_alias(left: torch.Tensor, right: torch.Tensor) -> bool:
+    return (
+        left.data_ptr() == right.data_ptr()
+        and left.shape == right.shape
+        and left.stride() == right.stride()
     )
+
+
+def _views_are_disjoint(left: torch.Tensor, right: torch.Tensor) -> bool:
+    """Prove two [T,H,D] row views do not share bytes.
+
+    The periodic-row check admits disjoint Q/K slices from one packed QKV
+    allocation without iterating over every token.
+    """
+    if left.numel() == 0 or right.numel() == 0:
+        return True
+    left_width = left.shape[1] * left.shape[2] * left.element_size()
+    right_width = right.shape[1] * right.shape[2] * right.element_size()
+    left_span = (
+        left.data_ptr(),
+        left.data_ptr()
+        + (left.shape[0] - 1) * left.stride(0) * left.element_size()
+        + left_width,
+    )
+    right_span = (
+        right.data_ptr(),
+        right.data_ptr()
+        + (right.shape[0] - 1) * right.stride(0) * right.element_size()
+        + right_width,
+    )
+    if left_span[1] <= right_span[0] or right_span[1] <= left_span[0]:
+        return True
+    if left.untyped_storage().data_ptr() != right.untyped_storage().data_ptr():
+        return False
+    left_period = left.stride(0) * left.element_size()
+    right_period = right.stride(0) * right.element_size()
+    if left_period != right_period or left_period == 0:
+        return False
+    storage_start = left.untyped_storage().data_ptr()
+    left_start = (left.data_ptr() - storage_start) % left_period
+    right_start = (right.data_ptr() - storage_start) % right_period
+    if (
+        left_start + left_width > left_period
+        or right_start + right_width > right_period
+    ):
+        return False
+    return (
+        left_start + left_width <= right_start
+        or right_start + right_width <= left_start
+    )
+
+
+def _assert_safe_outputs(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_out: torch.Tensor,
+    k_out: torch.Tensor,
+) -> None:
+    assert _views_are_disjoint(q_out, k_out), "q_out and k_out must not overlap"
+    assert _views_are_disjoint(q_out, k), "q_out must not overlap k"
+    assert _views_are_disjoint(k_out, q), "k_out must not overlap q"
+    assert _exact_alias(q_out, q) or _views_are_disjoint(
+        q_out, q
+    ), "q_out may only alias q exactly"
+    assert _exact_alias(k_out, k) or _views_are_disjoint(
+        k_out, k
+    ), "k_out may only alias k exactly"
 
 
 def _flatten_cache(
@@ -52,8 +116,12 @@ def _flatten_cache(
         ), f"complex cache leading shape must be {token_shape} or ({tokens},)"
         cache_ri = torch.view_as_real(cache)
         assert cache_ri.stride(-1) == 1 and cache_ri.stride(-2) == 2
-        cache_ri = cache_ri.reshape(tokens, cache.shape[-1], 2)
-        assert cache_ri.data_ptr() == cache.data_ptr(), "complex cache reshape copied"
+        try:
+            cache_ri = cache_ri.view(tokens, cache.shape[-1], 2)
+        except RuntimeError as error:
+            raise AssertionError(
+                "complex cache cannot be flattened without a copy"
+            ) from error
         return cache_ri, 2 * cache.shape[-1], True
 
     assert cache.dtype in (
@@ -66,8 +134,10 @@ def _flatten_cache(
         token_shape,
         (tokens,),
     ), f"real cache leading shape must be {token_shape} or ({tokens},)"
-    cache_2d = cache.reshape(tokens, cache.shape[-1])
-    assert cache_2d.data_ptr() == cache.data_ptr(), "real cache reshape copied"
+    try:
+        cache_2d = cache.view(tokens, cache.shape[-1])
+    except RuntimeError as error:
+        raise AssertionError("real cache cannot be flattened without a copy") from error
     assert cache_2d.stride(-1) == 1, "real cache inner dimension must be contiguous"
     return cache_2d, cache.shape[-1], False
 
@@ -122,14 +192,11 @@ def fused_qk_norm_rope_cached(
     assert q.ndim == k.ndim and q.ndim in (3, 4), "q and k must both be 3-D or 4-D"
     assert q.shape[:-2] == k.shape[:-2], "q and k token dimensions must match"
     assert q.shape[-1] == k.shape[-1], "q and k head dimensions must match"
-    assert q.dtype == k.dtype, "q and k dtypes must match"
     assert q.device == k.device, "q and k devices must match"
     assert q.is_cuda, "q and k must be CUDA tensors"
-    assert q.dtype in (
-        torch.bfloat16,
-        torch.float16,
-        torch.float32,
-    ), f"unsupported dtype: {q.dtype}"
+    supported_dtypes = (torch.bfloat16, torch.float16, torch.float32)
+    assert q.dtype in supported_dtypes, f"unsupported q dtype: {q.dtype}"
+    assert k.dtype in supported_dtypes, f"unsupported k dtype: {k.dtype}"
 
     token_shape = tuple(q.shape[:-2])
     q_flat = _flatten_tokens(q, "q")
@@ -147,7 +214,12 @@ def fused_qk_norm_rope_cached(
         D,
     ), f"norm weights must be [{D}]"
     assert q_weight.device == q.device and k_weight.device == q.device
-    assert q_weight.dtype == q.dtype and k_weight.dtype == q.dtype
+    assert (
+        q_weight.dtype in supported_dtypes
+    ), f"unsupported q_weight dtype: {q_weight.dtype}"
+    assert (
+        k_weight.dtype in supported_dtypes
+    ), f"unsupported k_weight dtype: {k_weight.dtype}"
     assert q_weight.is_contiguous() and k_weight.is_contiguous()
 
     cache, rot, cache_complex = _flatten_cache(
@@ -173,9 +245,11 @@ def fused_qk_norm_rope_cached(
         assert (
             out.shape[0] <= 1 or out.stride(0) >= out.shape[1] * D
         ), f"{name} token rows must not overlap"
+    _assert_safe_outputs(q_flat, k_flat, q_out_flat, k_out_flat)
 
     q_epsilon = eps if q_eps is None else q_eps
     k_epsilon = eps if k_eps is None else k_eps
+    in_place = _exact_alias(q_out_flat, q_flat) and _exact_alias(k_out_flat, k_flat)
 
     _fused_qk_norm_rope_cached_kernel[(T,)](
         q_flat,
@@ -198,6 +272,8 @@ def fused_qk_norm_rope_cached(
         k_epsilon,
         INTERLEAVED=rope_style == "interleaved",
         CACHE_COMPLEX=cache_complex,
+        SAME_QK_CONFIG=HQ == HK and q_epsilon == k_epsilon,
+        IN_PLACE=in_place,
         BLOCK_H=triton.next_power_of_2(max(HQ, HK)),
         BLOCK_D=triton.next_power_of_2(D),
         num_warps=4,
