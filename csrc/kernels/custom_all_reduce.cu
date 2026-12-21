@@ -617,6 +617,10 @@ void all_reduce(fptr_t _fa,
                 bool use_new, bool open_fp8_quant,
                 int64_t reg_inp_ptr, int64_t reg_inp_bytes)
 {
+    // An fp32 out (below): before the guard, whose hipSetDevice aborts on a CPU
+    // tensor's device id (-1).
+    if(out.dtype() != inp.dtype() && !inp.is_gpu())
+        throw std::runtime_error("all_reduce: with an fp32 out, inp must be on a GPU");
     HipDeviceGuard device_guard(inp.device_id);
     hipStream_t stream = aiter::getCurrentHIPStream();
     auto dtype     = inp.dtype();
@@ -639,6 +643,15 @@ void all_reduce(fptr_t _fa,
                                      "for an fp16 / bf16 inp, fp32");
         if(!use_new)
             throw std::runtime_error("all_reduce: an fp32 out with an fp16 / bf16 inp needs use_new");
+        if(out.device_id != inp.device_id)
+            throw std::runtime_error("all_reduce: an fp32 out must be on inp's device");
+        if(numel > std::numeric_limits<int>::max())
+            throw std::runtime_error("all_reduce: an fp32 out takes at most INT_MAX elements");
+        // the kernels and the copy into the pool read inp densely
+        if(!inp.is_contiguous())
+            throw std::runtime_error("all_reduce: with an fp32 out, inp must be contiguous");
+        if(!out.is_contiguous())
+            throw std::runtime_error("all_reduce: an fp32 out must be contiguous");
         if(reinterpret_cast<uintptr_t>(actual_out) % 16 != 0)
             throw std::runtime_error("all_reduce: an fp32 out must be 16B aligned");
         auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
@@ -653,10 +666,14 @@ void all_reduce(fptr_t _fa,
                 throw std::runtime_error(
                     "all_reduce: an fp32 out must not overlap a registered inp");
         }
-        else
+        else if(data_bytes > reg_inp_bytes)
+            throw std::runtime_error("registered buffer is too small to contain the input");
+        // As the fused op, nothing to launch for no elements: a grid of 0 blocks
+        // fails, and the next launch would report it.
+        if(numel == 0)
+            return;
+        if(reg_inp_ptr != 0)
         {
-            if(data_bytes > reg_inp_bytes)
-                throw std::runtime_error("registered buffer is too small to contain the input");
             HIP_CALL(hipMemcpyAsync((void*)reg_inp_ptr, actual_inp, data_bytes,
                                     hipMemcpyDeviceToDevice, stream));
             actual_inp = (void*)reg_inp_ptr;

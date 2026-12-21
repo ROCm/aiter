@@ -1471,11 +1471,44 @@ def checkUpcastThrows(ca, tp, rank, dtype):
     # a registered inp in the first half of the fp32 out's bytes
     out32_aliased = torch.empty(numel, dtype=dtypes.fp32, device=x.device)
     x_aliased = out32_aliased.view(dtype)[:numel]
+    # outs that are also misaligned, so that a build without the device and
+    # contiguity checks raises on the alignment before any launch
+    peer = torch.device("cuda", (x.device.index + 1) % torch.cuda.device_count())
+    out32_peer = torch.empty(numel + 1, dtype=dtypes.fp32, device=peer)[1:]
+    out32_strided = torch.empty(2 * numel + 1, dtype=dtypes.fp32, device=x.device)
+    out32_strided = out32_strided[1::2]
+    # an inp of every other element, with the misaligned out for the same reason
+    x_strided = torch.empty(2 * numel, dtype=dtype, device=x.device)[::2]
+    # 2**31 elements over one element's storage each; such a view is not
+    # contiguous, so all_reduce checks the count first
+    huge = 1 << 31
+    x_huge = torch.empty(1, dtype=dtype, device=x.device).expand(huge)
+    out32_huge = torch.empty(1, dtype=dtypes.fp32, device=x.device).expand(huge)
     calls = [
         (lambda: allReduce(torch.empty_like(x, dtype=other)), out_dtype),
         (lambda: allReduce(out32_long), out_dtype),
         (lambda: allReduce(out32, use_new=False), "needs use_new"),
         (lambda: allReduce(out32_misaligned), "fp32 out must be 16B aligned"),
+        (lambda: allReduce(out32_peer), "fp32 out must be on inp's device"),
+        (lambda: allReduce(out32_strided), "fp32 out must be contiguous"),
+        (
+            lambda: opAllReduce(
+                ca._ptr,
+                x_strided,
+                out32_misaligned,
+                True,
+                False,
+                pool.data_ptr,
+                pool.max_size,
+            ),
+            "inp must be contiguous",
+        ),
+        (
+            lambda: opAllReduce(
+                ca._ptr, x_huge, out32_huge, True, False, pool.data_ptr, pool.max_size
+            ),
+            "at most INT_MAX elements",
+        ),
         (
             lambda: allReduceRegistered(x_shifted, out32),
             "registered inp with an fp32 out must be 8B aligned",
@@ -1493,6 +1526,7 @@ def checkUpcastThrows(ca, tp, rank, dtype):
         (lambda: aiter.lamportAllReduce(ca._ptr, cpu_x, cpu_out32, 1), on_gpu),
         (lambda: aiter.lamportAllReduce(ca._ptr, cpu_x, cpu_out, 1), on_gpu),
         (lambda: aiter.lamportAllReduceAdd(ca._ptr, cpu_x, cpu_x, cpu_out, 1), on_gpu),
+        (lambda: opAllReduce(ca._ptr, cpu_x, out32, True, False, 0, 0), on_gpu),
     ]
     errs = []
     for call, fragment in calls:
@@ -1530,7 +1564,8 @@ def launchedKernels(fn):
 def checkUpcastAllReduce(ca, tp, rank, dtype, graphs):
     """all_reduce's 1-/2-stage kernels into fp32: the all_reduce op with an fp16
     / bf16 inp and an fp32 out, eager through the copy-in pool, at
-    UPCAST12_SHAPES, must give the fp32 sum in rank order bit for bit. Then
+    UPCAST12_SHAPES, must give the fp32 sum in rank order bit for bit. An empty
+    inp must launch nothing: the next kernel launch must not fail. Then
     custom_all_reduce(x, out_dtype=fp32) one pack past the communicator's cap
     (8 KiB without one), where the custom size window admits the fp32 form, must
     give the same and launch only all-reduce kernels of the upcast form. The
@@ -1545,6 +1580,21 @@ def checkUpcastAllReduce(ca, tp, rank, dtype, graphs):
         out = torch.empty(x.shape, dtype=dtypes.fp32, device=x.device)
         opAllReduce(ca._ptr, x, out, True, False, pool.data_ptr, pool.max_size)
         errs.append(bitErr(out, sumFp32(xs)))
+    # a grid of 0 blocks would fail, and the next launch would report it
+    try:
+        opAllReduce(
+            ca._ptr,
+            x.view(-1)[:0],
+            out.view(-1)[:0],
+            True,
+            False,
+            pool.data_ptr,
+            pool.max_size,
+        )
+        torch.ones(1, device=x.device).sum().item()
+        errs.append(0.0)
+    except RuntimeError:
+        errs.append(1.0)
     cap = ca._lamport_upcast_max_bytes
     nbytes = cap + PACK_BYTES if cap > 0 else 8192
     x, xs = makeInputs(tp, rank, 5100, 1, nbytes // dtype.itemsize, dtype)
