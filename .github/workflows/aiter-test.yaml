@@ -644,7 +644,7 @@ jobs:
   # ROCm 10.3 wheel for 10.3 consumers (ATOM), built on main and listed under
   # rocm.10.3 in main/latest.json. Tests still run on ROCm 7.2.4.
   build_aiter_rocm10_3:
-    name: Build Aiter wheel (ROCm 10.3.0rc0)
+    name: Build Aiter wheel (ROCm 10.3.0)
     if: >-
       github.ref == 'refs/heads/main' && github.event_name != 'schedule' &&
       needs.ci-gate.outputs.should_run == 'true' &&
@@ -653,8 +653,8 @@ jobs:
     uses: ./.github/workflows/aiter-release.yaml
     with:
       release_type: none
-      docker_image_py310: pytorch/manylinux2_28-builder:rocm10.2
-      docker_image_py312: pytorch/manylinux2_28-builder:rocm10.2
+      docker_image_py310: pytorch/manylinux2_28-builder:rocm10.3
+      docker_image_py312: pytorch/manylinux2_28-builder:rocm10.3
       build_py310: false
       build_py312: true
       gpu_archs: gfx942;gfx950
@@ -664,8 +664,8 @@ jobs:
       docker_login: false
       commit: ${{ github.sha }}
       artifact_suffix: rocm10.3
-      torch_index_url: https://rc.repo.amd.com/rocm/whl-next/
-      torch_pin: 2.14.0+rocm10.3.0rc0
+      torch_index_url: https://stable.repo.amd.com/rocm/whl-next/
+      torch_pin: 2.14.0+rocm10.3.0
       rocm_label: rocm10.3.g${{ github.sha }}
     permissions:
       id-token: write
