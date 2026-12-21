@@ -12,6 +12,44 @@ RUNTIME_SILU_LIMIT_QUANT_TYPES = (
     QuantType.per_Tensor,
 )
 
+# CK's gfx11 WMMA host probe accepts every operand no wider than 16 bits, while
+# its FP8 MFMA implementation is empty. Keep this restricted to the gfx11
+# devices validated by the CK device-property helper; other architectures may
+# have different FP8 support and must not be rejected by this check.
+GFX11_ARCHS = frozenset(
+    {
+        "gfx1100",
+        "gfx1101",
+        "gfx1102",
+        "gfx1103",
+        "gfx1150",
+        "gfx1151",
+        "gfx1152",
+        "gfx1153",
+    }
+)
+BLOCKSCALE_FP8_QUANT_TYPES = frozenset({QuantType.per_128x128, QuantType.per_1x128})
+
+
+def ck_blockscale_fp8_unsupported_reason(gfx, weight_is_fp8, quant_type):
+    """Return why CK blockscale FP8 MoE is unsafe on this device, or None.
+
+    This is intentionally limited to the legacy CK stage kernels. It must not
+    reject Triton, CK-Tile, ASM, or FlyDSL backends that happen to use the same
+    quant type.
+    """
+    if (
+        gfx in GFX11_ARCHS
+        and weight_is_fp8
+        and quant_type in BLOCKSCALE_FP8_QUANT_TYPES
+    ):
+        return (
+            f"CK blockscale FP8 MoE is not supported on {gfx}: the gfx11 FP8 "
+            "WMMA/MFMA instance is unavailable and launching it can produce "
+            "all-zero outputs; select a non-CK MoE backend"
+        )
+    return None
+
 
 def normalize_swiglu_limit(limit):
     """A SiLU `swiglu_limit`: None, 0 and +inf do not clamp (None); a positive finite
