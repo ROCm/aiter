@@ -223,29 +223,33 @@ def num_ctas_cta_split(config):
 def a8w8_blockscale_gfx1250_skip(config, K, b_preshuffled):
     """What the gfx1250 Gluon A8W8 blockscale wrapper and kernel assert, and what fits one CTA."""
     from aiter.ops.triton.utils._triton.arch_info import _LDS_CAP_BYTES
+    from aiter.ops.triton.utils.gemm_config_utils import compute_splitk_params
 
-    block_k, num_buffers = config["BLOCK_SIZE_K"], config["NUM_BUFFERS"]
-    num_ksplit = config["NUM_KSPLIT"]
-    k_tiles = cdiv(cdiv(K, num_ksplit), block_k)  # rounded up as the wrapper does
-    c_bytes = 4 if num_ksplit > 1 else 2  # fp32 split-K partials, else bf16
+    # The split-K the wrapper launches: it can lower NUM_KSPLIT and round the splits.
+    launched = compute_splitk_params(dict(config), K)
+    block_k, num_buffers = launched["BLOCK_SIZE_K"], config["NUM_BUFFERS"]
+    k_tiles = cdiv(launched["SPLITK_BLOCK_SIZE"], block_k)
+    c_bytes = 4 if launched["NUM_KSPLIT"] > 1 else 2  # fp32 split-K partials, else bf16
+    block_m, block_n = config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"]
     ctas_m, ctas_n = num_ctas_cta_split(config)
-    cta_m = config["BLOCK_SIZE_M"] // ctas_m
-    cta_n = config["BLOCK_SIZE_N"] // ctas_n
+    cta_m, cta_n = block_m // ctas_m, block_n // ctas_n
     if config["num_warps"] not in (2, 4, 8):
         return True  # the warp layouts the kernel has
     if cta_m % 16 or cta_n % 16:
         return True  # 16x16 WMMA tiles per CTA; preshuffled B rows are N // 16
+    if max(block_m * block_k, block_n * block_k, block_m * block_n) > 1 << 20:
+        return True  # Triton's largest tensor
     if config["num_ctas"] > 1 and config["REGISTER_STORE"] == 2:
         return True  # the coalesced store runs on one CTA
     if num_buffers > max(k_tiles + 1, 2):
         return True  # the wrapper clamps it there anyway
     # LDS of one CTA: A rows of BLOCK_K + 8, B rows of BLOCK_K (+ 8 unless preshuffled),
-    # the fp32 B scales of the cluster tile and, in the loop that keeps both scales in
-    # LDS (B as (N, K), or any B in a cluster), the A scales.
+    # its share of the fp32 B scales and, in the loop that keeps both scales in LDS
+    # (B as (N, K), or any B in a cluster), its A scales.
     b_row = block_k + (0 if b_preshuffled else 8)
     a_scales_in_lds = not b_preshuffled or config["num_ctas"] > 1
     lds_bytes = num_buffers * (cta_m * (block_k + 8) + cta_n * b_row)
-    lds_bytes += 4 * config["BLOCK_SIZE_N"] + (4 * cta_m if a_scales_in_lds else 0)
+    lds_bytes += 4 * cta_n + (4 * cta_m if a_scales_in_lds else 0)
     if config["REGISTER_STORE"] == 0:
         if cta_n * c_bytes > 1024:
             return True  # the TDM store: a C row must fit the 1 KB LDS pad interval
