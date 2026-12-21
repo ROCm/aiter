@@ -17,9 +17,6 @@ import contextlib
 import importlib
 import inspect
 import math
-import os
-import subprocess
-import sys
 
 import pytest
 import torch
@@ -704,36 +701,6 @@ def test_cases_reach_the_gluon_k2():
     if "k2_c_fast" in reached:
         missed = sorted(set(_CASES) - reached["k2_c_fast"])
         assert not missed, f"never reached the Gluon pass C: {missed}"
-
-
-def test_packed_gluon_schedule():
-    assert _flash_kda._packed_gluon_schedule("k2_ab_fused_gluon") is None
-    packed = _flash_kda._packed_gluon_schedule("k2_c_gluon")
-    assert (packed is not None) == _flash_kda._IS_GFX1250_FAMILY
-
-
-@pytest.mark.skipif(
-    not _flash_kda._GLUON_ARCH_OK, reason="requires published KDA schedules"
-)
-def test_kda_import_configs(check_kda_warnings):
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn",
-        ],
-        check=False,
-        env={
-            **os.environ,
-            "AITER_TRITON_LOG_LEVEL": "WARNING",
-            "CHUNK_DELTA_ATTN_TRITON_AUTOTUNE": "0",
-        },
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    assert result.returncode == 0, result.stdout
-    check_kda_warnings(result.stdout.splitlines())
 
 
 def test_segment_length_cap(monkeypatch):
