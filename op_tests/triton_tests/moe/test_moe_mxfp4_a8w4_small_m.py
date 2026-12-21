@@ -17,7 +17,11 @@ pytestmark = pytest.mark.skipif(
     reason="moe_mxfp4_a8w4_small_m has pinned configs for gfx950 only",
 )
 
-E, H, N, TOP_K = 384, 7168, 384, 6
+# (experts, hidden size, intermediate size, top-k): DeepSeek-V4-Pro TP8, and another
+# shape with other sizes and an odd top-k.
+DSV4 = (384, 7168, 384, 6)
+OTHER = (32, 2048, 256, 5)
+E, H, N, TOP_K = DSV4
 LIMIT = 10.0
 # Against the reference below, the relative L2 error on gfx950 was at most 1.4e-3 in
 # 40 cases: the FP32 sums have another order, which moves some MXFP8 roundings.
@@ -25,12 +29,13 @@ REL_L2_TOL = 5e-3
 _E2M1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
 
 
-def _codes(rows, cols, generator, low, high):
-    """Random E2M1 codes [E, rows, cols / 2] and E8M0 scales [E, rows, cols / 32]."""
+def _codes(experts, rows, cols, generator, low, high):
+    """Random E2M1 codes [experts, rows, cols / 2] and E8M0 scales [experts, rows,
+    cols / 32]."""
     w = torch.randint(
         0,
         256,
-        (E, rows, cols // 2),
+        (experts, rows, cols // 2),
         dtype=torch.uint8,
         device="cuda",
         generator=generator,
@@ -38,7 +43,7 @@ def _codes(rows, cols, generator, low, high):
     s = torch.randint(
         low,
         high,
-        (E, rows, cols // 32),
+        (experts, rows, cols // 32),
         dtype=torch.uint8,
         device="cuda",
         generator=generator,
@@ -47,7 +52,7 @@ def _codes(rows, cols, generator, low, high):
 
 
 @functools.cache
-def _weights(case="regular"):
+def _weights(case="regular", shape=DSV4):
     """Unshuffled weights (w1 rows are [gate; up]) and the layout the op reads.
 
     "scale_fallback" gives a few blocks of experts 0 and 1 scales outside the range
@@ -57,9 +62,10 @@ def _weights(case="regular"):
     that these scales and their activations meet are positive, so a decode to +inf
     instead of NaN would give +inf.
     """
+    e, h, n, _ = shape
     g = torch.Generator(device="cuda").manual_seed(7)
-    w1, s1 = _codes(2 * N, H, g, 118, 122)
-    w2, s2 = _codes(H, N, g, 118, 122)
+    w1, s1 = _codes(e, 2 * n, h, g, 118, 122)
+    w2, s2 = _codes(e, h, n, g, 118, 122)
     if case == "scale_fallback":
         s1[0, ::64, ::16] = 1
         s1[1, 5::64, 3::16] = 130
@@ -69,46 +75,47 @@ def _weights(case="regular"):
         s1 -= 66
     elif case == "nan_scale":
         w1[0, 64:96] = 0x22
-        w1[0, N + 64 : N + 96] = 0x22
+        w1[0, n + 64 : n + 96] = 0x22
         w2[0, 3::512, 32:48] = 0x22
         s2[0, 3::512, 2] = 255
     op = (
         shuffle_weight_a16w4(w1, 16, True),
-        shuffle_scale_a16w4(s1.view(E * 2 * N, H // 32), E, True),
+        shuffle_scale_a16w4(s1.view(e * 2 * n, h // 32), e, True),
         shuffle_weight_a16w4(w2, 16, False),
-        shuffle_scale_a16w4(s2.view(E * H, N // 32), E, False),
+        shuffle_scale_a16w4(s2.view(e * h, n // 32), e, False),
     )
     return (w1, s1, w2, s2), op
 
 
-def _routing(tokens, routing, generator):
+def _routing(tokens, routing, generator, shape):
+    e, _, _, top_k = shape
     if routing == "uniform":
         scores = torch.rand(
-            (tokens, E), dtype=torch.float32, device="cuda", generator=generator
+            (tokens, e), dtype=torch.float32, device="cuda", generator=generator
         )
-        ids = torch.argsort(scores, dim=1)[:, :TOP_K]
+        ids = torch.argsort(scores, dim=1)[:, :top_k]
     elif routing == "skewed":
-        # Every token takes the same six experts, in a different order.
-        hot = torch.randperm(E, device="cuda", generator=generator)[:TOP_K]
+        # Every token takes the same experts, in a different order.
+        hot = torch.randperm(e, device="cuda", generator=generator)[:top_k]
         ids = torch.stack([hot.roll(t) for t in range(tokens)])
     else:
         # Experts 0 and 1 hold the scales of the "scale_fallback" weights.
-        ids = torch.arange(TOP_K, device="cuda").repeat(tokens, 1)
+        ids = torch.arange(top_k, device="cuda").repeat(tokens, 1)
     weights = torch.rand(
-        (tokens, TOP_K), dtype=torch.float32, device="cuda", generator=generator
+        (tokens, top_k), dtype=torch.float32, device="cuda", generator=generator
     )
     return weights / weights.sum(dim=1, keepdim=True), ids.to(torch.int32).contiguous()
 
 
 def generate_moe_mxfp4_a8w4_small_m_inputs(
-    tokens, routing="uniform", seed=0, case="regular", x_scale=1.0
+    tokens, routing="uniform", seed=0, case="regular", x_scale=1.0, shape=DSV4
 ):
     """(x, w1, w1_scale, w2, w2_scale, topk_weights, topk_ids) for the op, on the GPU."""
     g = torch.Generator(device="cuda").manual_seed(seed)
-    x = torch.randn((tokens, H), dtype=torch.float32, device="cuda", generator=g)
+    x = torch.randn((tokens, shape[1]), dtype=torch.float32, device="cuda", generator=g)
     x = (x * x_scale).to(torch.bfloat16)
-    topk_weights, topk_ids = _routing(tokens, routing, g)
-    return (x, *_weights(case)[1], topk_weights, topk_ids)
+    topk_weights, topk_ids = _routing(tokens, routing, g, shape)
+    return (x, *_weights(case, shape)[1], topk_weights, topk_ids)
 
 
 def _dequant(w, s):
@@ -129,19 +136,20 @@ def _mxfp8(v):
     return ((blocks / scale).to(torch.float8_e4m3fn).float() * scale).reshape(v.shape)
 
 
-def _reference(x, topk_weights, topk_ids, case="regular", limit=LIMIT):
+def _reference(x, topk_weights, topk_ids, case="regular", limit=LIMIT, shape=DSV4):
     """The op in FP32 torch, route by route, with the same quantization points."""
-    w1, s1, w2, s2 = _weights(case)[0]
+    experts, hidden, n, top_k = shape
+    w1, s1, w2, s2 = _weights(case, shape)[0]
     xq = _mxfp8(x.float())
-    out = torch.zeros((x.shape[0], H), dtype=torch.float32, device="cuda")
+    out = torch.zeros((x.shape[0], hidden), dtype=torch.float32, device="cuda")
     for t in range(x.shape[0]):
-        for r in range(TOP_K):
+        for r in range(top_k):
             e = int(topk_ids[t, r])
-            if not 0 <= e < E:
+            if not 0 <= e < experts:
                 continue
             gate_up = _dequant(w1[e], s1[e]) @ xq[t]
-            gate = gate_up[:N].clamp(max=limit)
-            up = gate_up[N:].clamp(min=-limit, max=limit)
+            gate = gate_up[:n].clamp(max=limit)
+            up = gate_up[n:].clamp(min=-limit, max=limit)
             y = _dequant(w2[e], s2[e]) @ _mxfp8(F.silu(gate) * up)
             out[t] += (topk_weights[t, r] * y).to(torch.bfloat16).float()
     return out.to(torch.bfloat16)
@@ -161,10 +169,13 @@ def _run(inputs, limit=LIMIT, **kwargs):
 @pytest.mark.parametrize("tokens", [1, 2])
 @pytest.mark.parametrize("routing", ["uniform", "skewed"])
 @pytest.mark.parametrize("limit", [LIMIT, 0.75])
-def test_moe_mxfp4_a8w4_small_m(tokens, routing, limit):
-    inputs = generate_moe_mxfp4_a8w4_small_m_inputs(tokens, routing, seed=tokens)
+@pytest.mark.parametrize("shape", [DSV4, OTHER], ids=["dsv4", "other"])
+def test_moe_mxfp4_a8w4_small_m(tokens, routing, limit, shape):
+    inputs = generate_moe_mxfp4_a8w4_small_m_inputs(
+        tokens, routing, seed=tokens, shape=shape
+    )
     x, topk_weights, topk_ids = inputs[0], inputs[5], inputs[6]
-    expected = _reference(x, topk_weights, topk_ids, limit=limit)
+    expected = _reference(x, topk_weights, topk_ids, limit=limit, shape=shape)
     _assert_matches(_run(inputs, limit), expected)
 
 
