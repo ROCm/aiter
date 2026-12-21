@@ -6,11 +6,18 @@ import triton.language as tl
 
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
+_topk_hist_init_repr = make_kernel_repr("moe_topk_align_hist_init", ["NUM_EXPERTS"])
 _topk_hist_repr = make_kernel_repr("moe_topk_align_hist", ["BLOCK"])
 _topk_prefix_repr = make_kernel_repr(
     "moe_topk_align_prefix", ["BLOCK_M", "NUM_EXPERTS"]
 )
 _topk_scatter_repr = make_kernel_repr("moe_topk_align_scatter", ["BLOCK_M", "BLOCK"])
+
+
+@triton.jit(repr=_topk_hist_init_repr)
+def _topk_hist_init_kernel(Hist, NUM_EXPERTS: tl.constexpr, BLOCK_E: tl.constexpr):
+    offs = tl.arange(0, BLOCK_E)
+    tl.store(Hist + offs, 0, mask=offs < NUM_EXPERTS)
 
 
 @triton.jit(repr=_topk_hist_repr)

@@ -10,12 +10,10 @@ On gfx1201 it benchmarks the selected-large-M BF16 G1U1 fused-MoE helper.
 import argparse
 import functools
 import sys
-from functools import partial
 
 import torch
-import triton
 
-from aiter import dtypes, logger
+from aiter import logger
 from aiter.ops.triton.moe.moe_op_gemm_a16w16 import (
     fused_moe_bf16_g1u1_gfx1201_large_m,
     moe_gemm_a16w16,
@@ -25,14 +23,11 @@ from aiter.ops.triton.utils._triton.arch_info import get_arch
 from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
     RotatingBufferBench,
 )
+from op_tests.triton_tests.moe.test_moe_gemm_a16w16 import _make_large_m_a16w16_case
 
 _GLUON_SUPPORTED_ARCHS = ("gfx1250",)
 _GFX1201_SUPPORTED_ARCHS = ("gfx1201",)
 _GFX1201_SELECTED_TOKENS = [1152, 1543, 1728, 1799, 1803, 1815, 1837, 1945, 2048]
-_MODEL_DIM = 2048
-_INTER_DIM = 128
-_EXPERTS = 256
-_TOPK = 8
 
 # Names the values make_inputs returns, so the pool entry is the kernel's kwargs.
 _INPUT_KEYS = [
@@ -43,6 +38,7 @@ _INPUT_KEYS = [
     "scatter_indx",
     "apply_swiglu",
 ]
+_GFX1201_INPUT_KEYS = ["hidden_states", "w1", "w2", "topk_weight", "topk_ids"]
 
 # (n, k, n_expts_tot, n_expts_act)
 DEFAULT_SHAPES = [
@@ -71,38 +67,6 @@ def make_inputs(m, n, k, n_expts_tot, n_expts_act, apply_swiglu, device):
     x = torch.randn((m, k), dtype=torch.bfloat16, device=device)
     w = torch.randn((n_expts_tot, k, n), dtype=torch.bfloat16, device=device)
     return x, w, routing_data, gather_idx, scatter_idx, apply_swiglu
-
-
-def _make_case_gfx1201(tokens: int, device: torch.device):
-    torch.manual_seed(2026 + tokens)
-    hidden = torch.randn((tokens, _MODEL_DIM), dtype=dtypes.bf16, device=device)
-    w1 = torch.randn(
-        (_EXPERTS, 2 * _INTER_DIM, _MODEL_DIM),
-        dtype=dtypes.bf16,
-        device=device,
-    ).contiguous()
-    w2 = torch.randn(
-        (_EXPERTS, _MODEL_DIM, _INTER_DIM),
-        dtype=dtypes.bf16,
-        device=device,
-    ).contiguous()
-    topk_ids = torch.randint(
-        0,
-        _EXPERTS,
-        (tokens, _TOPK),
-        dtype=torch.int32,
-        device=device,
-    )
-    topk_weight = torch.rand((tokens, _TOPK), dtype=torch.float32, device=device)
-    topk_weight = topk_weight / topk_weight.sum(dim=-1, keepdim=True)
-    return hidden, w1, w2, topk_weight.contiguous(), topk_ids.contiguous()
-
-
-def _flops_gfx1201(tokens: int) -> int:
-    routed = tokens * _TOPK
-    stage1 = 2 * routed * _MODEL_DIM * (2 * _INTER_DIM)
-    stage2 = 2 * routed * _INTER_DIM * _MODEL_DIM
-    return stage1 + stage2
 
 
 def run_shape(m, n, k, n_expts_tot, n_expts_act, args, device):
@@ -134,20 +98,30 @@ def benchmark_gfx1201(args):
     metric_name = "time_ms" if args.metric == "time" else "tflops"
     print(f"tokens,{metric_name}", flush=True)
     for tokens in args.tokens:
-        hidden, w1, w2, topk_weight, topk_ids = _make_case_gfx1201(tokens, device)
-        fn = partial(
-            fused_moe_bf16_g1u1_gfx1201_large_m,
-            hidden,
-            w1,
-            w2,
-            topk_weight,
-            topk_ids,
+        generator = torch.Generator(device=device).manual_seed(2026 + tokens)
+        gen = functools.partial(
+            _make_large_m_a16w16_case, tokens, device=device, generator=generator
         )
-        ms = triton.testing.do_bench(fn, warmup=args.warmup, rep=args.rep)
+        bencher = RotatingBufferBench()
+        bencher.min_pool_len = args.rotating_buffers
+        bencher.max_pool_len = args.rotating_buffers
+        pool = bencher.build_pool([gen], [_GFX1201_INPUT_KEYS])
+        ms = bencher.bench(
+            fused_moe_bf16_g1u1_gfx1201_large_m,
+            warmup_iters=args.warmup,
+            warmup_replays=args.warmup_replays,
+            kernels_per_graph=args.kernels_per_graph,
+            num_replays=args.rep if args.rep is not None else args.replays,
+        )
         if args.metric == "time":
             value = ms
         else:
-            value = _flops_gfx1201(tokens) / ms * 1e-9
+            inputs = pool[0]
+            _, gate_up_dim, model_dim = inputs["w1"].shape
+            inter_dim = inputs["w2"].shape[-1]
+            routed = inputs["topk_ids"].numel()
+            flops = 2 * routed * model_dim * (gate_up_dim + inter_dim)
+            value = flops / ms * 1e-9
         print(f"{tokens},{value:.6f}", flush=True)
 
 
@@ -181,8 +155,7 @@ def main():
     parser.add_argument(
         "--rep",
         type=positive_int,
-        default=100,
-        help="gfx1201 mode only",
+        help="override the number of graph replays in gfx1201 mode",
     )
     args = parser.parse_args()
 

@@ -5,6 +5,7 @@ import torch
 import triton
 
 from aiter.ops.triton._triton_kernels.moe.moe_routing.topk_align import (
+    _topk_hist_init_kernel,
     _topk_hist_kernel,
     _topk_prefix_kernel,
     _topk_scatter_kernel,
@@ -80,8 +81,10 @@ def align_topk_ids(
     """Group selected routes by expert and build tiled routing metadata.
 
     Args:
-        topk_ids: Expert IDs in ``[0, num_experts)`` with shape ``[tokens, topk]``.
-        topk_weights: Route weights with the same shape and device as ``topk_ids``.
+        topk_ids: Contiguous int32 expert IDs in ``[0, num_experts)`` with
+            shape ``[tokens, topk]``.
+        topk_weights: Contiguous route weights with the same shape and device
+            as ``topk_ids``. The scatter kernel stores the weights as float32.
         num_experts: Number of experts in the routing domain.
         block_m: Positive number of rows per expert tile.
 
@@ -108,10 +111,10 @@ def align_topk_ids(
         raise ValueError("num_experts must be positive")
     if block_m <= 0:
         raise ValueError("block_m must be positive")
-    if topk_ids.dtype != torch.int32:
-        topk_ids = topk_ids.to(torch.int32)
-    topk_ids = topk_ids.contiguous()
-    topk_weights = topk_weights.to(torch.float32).contiguous()
+    if topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous():
+        raise ValueError("topk_ids must be contiguous int32")
+    if not topk_weights.is_contiguous():
+        raise ValueError("topk_weights must be contiguous")
     tokens, topk = topk_ids.shape
     route_count = tokens * topk
     device = topk_ids.device
@@ -128,10 +131,12 @@ def align_topk_ids(
     sorted_routes = scratch["sorted_routes"][:route_count]
     sorted_weights = scratch["sorted_weights"][:route_count]
     inverse = scratch["inverse"][:route_count]
-    hist.zero_()
-
     block = cfg["route_block"]
     num_warps = cfg["num_warps"]
+    block_e = triton.next_power_of_2(num_experts)
+    _topk_hist_init_kernel[(1,)](
+        hist, NUM_EXPERTS=num_experts, BLOCK_E=block_e, num_warps=num_warps
+    )
     _topk_hist_kernel[(triton.cdiv(route_count, block),)](
         topk_ids,
         hist,
@@ -139,7 +144,6 @@ def align_topk_ids(
         BLOCK=block,
         num_warps=num_warps,
     )
-    block_e = triton.next_power_of_2(num_experts)
     _topk_prefix_kernel[(1,)](
         hist,
         raw_offsets,

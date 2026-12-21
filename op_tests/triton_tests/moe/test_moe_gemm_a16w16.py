@@ -12,7 +12,7 @@ from aiter.fused_moe import torch_moe
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.triton.moe.moe_op_gemm_a16w4 import moe_gemm_torch
 from aiter.ops.triton.moe.moe_op_gemm_a16w16 import (
-    build_routing_from_topk,
+    fused_moe_bf16_g1u1_gfx1201_large_m,
     get_topk_align_config,
     is_triton_a16w16_available,
     moe_gemm_a16w16,
@@ -73,22 +73,39 @@ def init_compute_data(
     return x, w, bias, gammas
 
 
-def _make_large_m_a16w16_case(tokens: int, *, scaled: bool = False):
-    torch.manual_seed(2026 + tokens)
+def _make_large_m_a16w16_case(
+    tokens: int, *, scaled: bool = False, device="cuda", generator=None
+):
+    if generator is None:
+        generator = torch.Generator(device=device).manual_seed(2026 + tokens)
     model_dim = 2048
     inter_dim = 128
     expert = 256
     topk = 8
-    hidden = torch.randn((tokens, model_dim), dtype=dtypes.bf16, device="cuda")
-    w1 = torch.randn(
-        (expert, 2 * inter_dim, model_dim), dtype=dtypes.bf16, device="cuda"
+    hidden = torch.randn(
+        (tokens, model_dim), dtype=dtypes.bf16, device=device, generator=generator
     )
-    w2 = torch.randn((expert, model_dim, inter_dim), dtype=dtypes.bf16, device="cuda")
+    w1 = torch.randn(
+        (expert, 2 * inter_dim, model_dim),
+        dtype=dtypes.bf16,
+        device=device,
+        generator=generator,
+    )
+    w2 = torch.randn(
+        (expert, model_dim, inter_dim),
+        dtype=dtypes.bf16,
+        device=device,
+        generator=generator,
+    )
     if scaled:
         w1 = (w1.float() * (model_dim**-0.5)).to(dtypes.bf16)
         w2 = (w2.float() * (inter_dim**-0.5)).to(dtypes.bf16)
-    ids = torch.randint(0, expert, (tokens, topk), dtype=torch.int32, device="cuda")
-    weights = torch.rand((tokens, topk), dtype=torch.float32, device="cuda")
+    ids = torch.randint(
+        0, expert, (tokens, topk), dtype=torch.int32, device=device, generator=generator
+    )
+    weights = torch.rand(
+        (tokens, topk), dtype=torch.float32, device=device, generator=generator
+    )
     weights = weights / weights.sum(dim=-1, keepdim=True)
     return (
         hidden,
@@ -208,29 +225,15 @@ def test_op(
 )
 def test_moe_gemm_a16w16_triton_backend_direct(scaled, atol):
     hidden, w1, w2, weights, ids = _make_large_m_a16w16_case(1152, scaled=scaled)
-    route_cfg = get_topk_align_config()
-    routing_data, gather_idx, scatter_idx, sorted_weights = build_routing_from_topk(
-        ids, weights, num_experts=w1.shape[0], block_m=route_cfg["block_m"]
+    output = None
+    if scaled:
+        rows, width = hidden.shape
+        output = hidden.new_empty((rows, width + 8))[:, :width]
+    actual = fused_moe_bf16_g1u1_gfx1201_large_m(
+        hidden, w1, w2, weights, ids, output=output
     )
-
-    stage1 = moe_gemm_a16w16(
-        hidden.contiguous(),
-        w1,
-        routing_data=routing_data,
-        gather_indx=gather_idx,
-        out_dtype=torch.bfloat16,
-        apply_swiglu=True,
-        backend="triton",
-    )
-    actual = moe_gemm_a16w16(
-        stage1.contiguous(),
-        w2,
-        routing_data=routing_data,
-        scatter_indx=scatter_idx,
-        gammas=sorted_weights,
-        out_dtype=torch.bfloat16,
-        backend="triton",
-    )
+    if output is not None:
+        assert actual is output
     expected = torch_moe(
         hidden,
         w1,

@@ -19,7 +19,7 @@ from aiter.ops.triton.moe.moe_routing.topk_align import (
     align_topk_ids,
     get_topk_align_config,
 )
-from aiter.ops.triton.moe.reduce import reduce_grouped
+from aiter.ops.triton.moe.reduce import reduce_grouped, validate_reduce_out
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.logger import AiterTritonLogger
 from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
@@ -96,6 +96,7 @@ def allocate_output(
     scatter_indx,
     split_k,
     device,
+    output=None,
 ):
     if routing_data.n_expts_act == 1 or scatter_indx is None:
         y_rows = M
@@ -106,8 +107,9 @@ def allocate_output(
     final_shape = (y_rows, N // reduction_n_matmul // reduction_n_reduction)
     matmul_output = torch.empty(matmul_shape, device=device, dtype=out_dtype)
     if scatter_indx is not None or split_k > 1:
-        final_output = torch.empty(final_shape, device=device, dtype=out_dtype)
+        final_output = validate_reduce_out(output, final_shape, out_dtype, device)
     else:
+        assert output is None, "output requires scatter or split-K reduction"
         final_output = None
     return matmul_output, final_output
 
@@ -266,17 +268,45 @@ def moe_gemm_a16w16(
     unpadded_N=None,
     unpadded_K=None,
     backend: str | None = None,
+    *,
+    output: torch.Tensor | None = None,
 ):
-    """
-    Computes MoE GEMM with 16-bit activations and 16-bit weights.
+    """Multiply routed 16-bit activation rows by their expert weights.
 
-    Y[:, :] = 0.
-    for e in num_experts:
-        Y[idxs_y_m(e), :] += matmul(X[idxs_x_m(e), :], W[e, :, :])
+    Args:
+        x: Activation matrix of shape ``[rows, K]``.
+        w: Expert weights. Gluon uses ``[E, K, N]`` with a packed last
+            dimension. Triton uses contiguous ``[E, N, K]``.
+        x_scales: Must be None for 16-bit activations.
+        w_scales: Must be None for 16-bit weights.
+        x_static_scale: Must be None.
+        quant_static_scale: Must be None.
+        bias: Optional per-expert bias for Gluon.
+        routing_data: Expert metadata and tile size from the routing wrapper.
+        gather_indx: Optional indices that gather activation rows by expert.
+        scatter_indx: Optional indices that group routed rows by output token.
+        gammas: Optional weights in expert-grouped route order.
+        out_dtype: 16-bit output dtype.
+        apply_swiglu: Apply SwiGLU and halve the output width.
+        alpha: SwiGLU multiplier.
+        limit: SwiGLU clamp limit.
+        swiglu_add_residual: Add the residual term in SwiGLU.
+        unpadded_N: Logical Gluon output width when the M tile has 16 rows.
+        unpadded_K: Logical Gluon input width when the M tile has 16 rows.
+        backend: "gluon", "triton", or None to prefer Gluon when available.
+        output: Optional destination for scatter or split-K reduction. It must
+            match the result shape, dtype and device, and have a packed last
+            dimension.
 
-    Backend-specific weight layouts:
-      - Gluon expects ``w`` as ``[E, K, N]``.
-      - Triton expects ``w`` as ``[E, N, K]``.
+    Returns:
+        The result with one row per grouped token when scattering, or one row
+        per gathered route (input row if there is no gather). The width is N,
+        or N // 2 with SwiGLU. Returns ``output`` when supplied.
+
+    Limits:
+        Gluon runs on gfx1250. Triton requires a matching config, contiguous
+        BF16 or FP16 activations and weights, and no bias or unpadded dimensions.
+        Triton SwiGLU requires alpha=1.0, limit=1.0 and swiglu_add_residual=True.
     """
     arch = get_arch()
     backend_name = None if backend is None else backend.lower()
@@ -361,6 +391,7 @@ def moe_gemm_a16w16(
         scatter_indx,
         config["split_k"],
         x.device,
+        output,
     )
     stride_bias = None if bias is None else bias.stride(0)
 
@@ -485,7 +516,25 @@ def fused_moe_bf16_g1u1_gfx1201_large_m(
     *,
     output: torch.Tensor | None = None,
 ):
-    """gfx1201 BF16 G1U1 selected-large-M path built on current MoE ops."""
+    """Run two BF16 expert GEMMs with SwiGLU and weighted route reduction.
+
+    Args:
+        hidden_states: Contiguous activations with shape ``[tokens, model_dim]``.
+        w1: Contiguous gate and up weights with shape ``[E, 2 * inter_dim, model_dim]``.
+        w2: Contiguous down weights with shape ``[E, model_dim, inter_dim]``.
+        topk_weight: Contiguous weights for each selected route.
+        topk_ids: Contiguous int32 expert IDs with shape ``[tokens, topk]``.
+        output: Optional BF16 result buffer on the activation device with shape
+            ``[tokens, model_dim]`` and a packed last dimension.
+
+    Returns:
+        Reduced BF16 activations with shape ``[tokens, model_dim]``. Returns
+        the caller's buffer when supplied.
+
+    Limits:
+        Requires gfx1201 configs for route alignment and both GEMMs.
+    """
+    assert hidden_states.is_contiguous()
     assert w1.is_contiguous()
     assert w2.is_contiguous()
     experts = w1.shape[0]
@@ -494,7 +543,7 @@ def fused_moe_bf16_g1u1_gfx1201_large_m(
         topk_ids, topk_weight, num_experts=experts, block_m=route_cfg["block_m"]
     )
     stage1 = moe_gemm_a16w16(
-        hidden_states.contiguous(),
+        hidden_states,
         w1,
         routing_data=routing_data,
         gather_indx=gather_indx,
@@ -502,15 +551,13 @@ def fused_moe_bf16_g1u1_gfx1201_large_m(
         out_dtype=torch.bfloat16,
         backend="triton",
     )
-    ret = moe_gemm_a16w16(
-        stage1.contiguous(),
+    return moe_gemm_a16w16(
+        stage1,
         w2,
         routing_data=routing_data,
         scatter_indx=scatter_indx,
         gammas=sorted_weights,
         out_dtype=torch.bfloat16,
         backend="triton",
+        output=output,
     )
-    if output is None:
-        return ret
-    return output.copy_(ret)

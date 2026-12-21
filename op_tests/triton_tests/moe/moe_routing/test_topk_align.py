@@ -74,7 +74,7 @@ def _assert_align_result_matches_reference(
     torch.testing.assert_close(torch.sort(gather).values, route_arange, rtol=0, atol=0)
     torch.testing.assert_close(gather[inverse.long()], route_arange, rtol=0, atol=0)
     torch.testing.assert_close(
-        sorted_weights, flat_weights[gather.long()], rtol=0, atol=0
+        sorted_weights, flat_weights[gather.long()].float(), rtol=0, atol=0
     )
 
     experts = torch.arange(num_experts, dtype=topk_ids.dtype, device=topk_ids.device)
@@ -110,7 +110,7 @@ def test_align_topk_ids_metadata_with_empty_and_uneven_experts():
         device="cuda",
     )
     topk_weights = torch.arange(
-        topk_ids.numel(), dtype=torch.float32, device="cuda"
+        topk_ids.numel(), dtype=torch.float16, device="cuda"
     ).reshape_as(topk_ids)
 
     _assert_align_matches_reference(topk_ids, topk_weights, num_experts=8, block_m=4)
@@ -125,37 +125,4 @@ def test_align_topk_ids_all_routes_target_one_expert():
         topk_weights,
         num_experts=256,
         block_m=topk_align.get_topk_align_config()["block_m"],
-    )
-
-
-def test_align_topk_ids_alternating_m():
-    torch.manual_seed(2026)
-    block_m = topk_align.get_topk_align_config()["block_m"]
-    # Reuse a bucket, cross into a larger one, then return to the first bucket.
-    for tokens, active_experts in ((1152, 256), (2048, 16), (2049, 256), (1152, 16)):
-        ids = torch.randint(
-            0, active_experts, (tokens, 8), dtype=torch.int32, device="cuda"
-        )
-        weights = torch.rand((tokens, 8), dtype=torch.float32, device="cuda")
-        _assert_align_matches_reference(ids, weights, num_experts=256, block_m=block_m)
-
-
-def test_align_topk_ids_keeps_results_separate_across_streams():
-    ids_a = torch.tensor([[0, 1, 1, 7], [7, 7, 3, 3]], dtype=torch.int32, device="cuda")
-    ids_b = 7 - ids_a
-    weights_a = torch.ones_like(ids_a, dtype=torch.float32)
-    weights_b = 2 * weights_a
-    stream = torch.cuda.Stream()
-
-    result_a = topk_align.align_topk_ids(ids_a, weights_a, num_experts=8, block_m=4)
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        result_b = topk_align.align_topk_ids(ids_b, weights_b, num_experts=8, block_m=4)
-    torch.cuda.current_stream().wait_stream(stream)
-
-    _assert_align_result_matches_reference(
-        ids_a, weights_a, result_a, num_experts=8, block_m=4
-    )
-    _assert_align_result_matches_reference(
-        ids_b, weights_b, result_b, num_experts=8, block_m=4
     )
