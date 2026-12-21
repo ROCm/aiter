@@ -102,7 +102,7 @@ configs/gfx1250/96cu/gluon/moe/a8w4/DEFAULT.json
 | `utils/conv_config_utils.py` | `get_conv_config` and the shape-key helpers |
 | `utils/mhc_config_utils.py` | `get_mhc_config`, `get_mhc_post_config` and the other MHC loaders |
 | `utils/tuned_config_utils.py` | `get_tuned_kernel_config`, `autotune_configs` |
-| `utils/quant_config_utils.py` | `get_quant_config` (Gluon quant) |
+| `utils/quant_config_utils.py` | `get_quant_config` (Gluon quant; gfx1250 MXFP4 entries also have `SCALE_TDM`, MXFP8 entries `NO_PAD_MIN_GRID_M` / `NO_PAD_GRID_M_MOD_8`) |
 | `utils/normalization_config_utils.py` | `get_normalization_config` |
 | `utils/unified_attention_utils.py` | `get_unified_attention_config` (see [Unified attention](#unified-attention)) |
 
@@ -237,8 +237,13 @@ there is no file. Do not change the returned dict.
   rows: under EP it counts every gate slot of the received tokens (tokens x
   top-k), so decode steps are in `xlarge` and prefill steps are in `xxlarge`.
 - Each Gluon file has a `bm<block_m>_any` entry for each `block_m`.
-- A4W4 `x_scales_tdm_min_m`: from this many gathered rows (M) up, the x scales load by TDM
-  instead of the async copy.
+- A4W4 `x_scales_tdm_min_m`: from this many gathered rows (M) up, and when K has more
+  than one `block_k` step, the x scales load by TDM instead of the async copy. No key:
+  never (unless a TDM limit forces it).
+- `REDUCE-GROUPED-VALID` (`gluon`, op `moe`): the Gluon valid-gate reduce of
+  `reduce_grouped`. `max_block_n` (columns a program), `max_num_warps`,
+  `loads_per_thread` (16-byte loads per lane and row) and `max_loads_per_lane` (above
+  it, `reduce_grouped` uses the Triton kernel).
 - `EP-SORT` (`ep_sort_routing`) and `DOWNCAST-MXFP` (`downcast_to_mxfp`) run
   on every arch. An arch without a table, or with `{}`, runs the untuned
   launch of the wrapper (`two_kernel_join` with 256 gates a CTA; 128x32

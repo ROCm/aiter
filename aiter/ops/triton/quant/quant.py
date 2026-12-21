@@ -349,14 +349,13 @@ def dynamic_mxfp4_quant(
             MXFP4_QUANT_BLOCK_SIZE=MXFP4_QUANT_BLOCK_SIZE,
             EVEN_M=M % BLOCK_SIZE_M == 0,
             EVEN_N=N % BLOCK_SIZE_N == 0,
-            # TDM scale store: row-major scales, >= 2 rows per tile and >= 8 B per
-            # row (the padded LDS layout needs an interval of >= 2 dwords); it
-            # measured faster only for N > 2048.
+            # TDM scale store where the config says so; TDM needs row-major scales,
+            # >= 2 rows per tile and >= 8 B per row (padding interval >= 2 dwords)
             SCALE_TDM=(
-                blockscale_e8m0.stride(1) == 1
+                cfg["SCALE_TDM"]
+                and blockscale_e8m0.stride(1) == 1
                 and BLOCK_SIZE_N >= 256
                 and BLOCK_SIZE_M >= 2
-                and N > 2048
             ),
             NUM_ITER=NUM_ITER,
             BLOCK_SIZE_M=BLOCK_SIZE_M,
@@ -597,14 +596,16 @@ def dynamic_mxfp8_quant(
 
         # CTAs go round-robin over the 8 XCDs. With grid dim 0 a multiple of 8, all
         # CTAs of a row block run on one XCD, so no cache line of the scales is
-        # written from two XCDs. CTAs past M exit. One row block stays as is.
-        # 1024 < K <= 2048 and grid_m % 8 == 1 or 7 at grid_m >= 600: the CTAs of a
-        # row run on adjacent XCDs and the split costs little; the padded grid was
-        # 1-3% slower near a full wave (2400-2600 CTAs): no padding there.
+        # written from two XCDs. CTAs past M exit. One row block stays as is. The
+        # config can skip the padding from NO_PAD_MIN_GRID_M row blocks up when
+        # grid_m % 8 is in NO_PAD_GRID_M_MOD_8.
         grid_m = triton.cdiv(M, BLOCK_SIZE_M)
-        pad_m = grid_m > 1 and not (
-            1024 < K <= 2048 and grid_m >= 600 and grid_m % 8 in (1, 7)
+        no_pad = (
+            cfg["NO_PAD_MIN_GRID_M"] is not None
+            and grid_m >= cfg["NO_PAD_MIN_GRID_M"]
+            and grid_m % 8 in cfg["NO_PAD_GRID_M_MOD_8"]
         )
+        pad_m = grid_m > 1 and not no_pad
         grid = (
             triton.cdiv(grid_m, 8) * 8 if pad_m else grid_m,
             triton.cdiv(K, BLOCK_SIZE_N * NUM_ITER),

@@ -1,0 +1,6 @@
+{
+    "max_block_n": 2048,
+    "max_num_warps": 4,
+    "loads_per_thread": 2,
+    "max_loads_per_lane": 32
+}
