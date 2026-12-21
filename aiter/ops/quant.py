@@ -78,11 +78,12 @@ def _smoothquant_operands(
     smoothquant_fwd writes the first n elements of each row of ``out`` (its
     last dim, at least n wide), moe_smoothquant_fwd takes ``out`` as flat rows
     of n. The kernel walks ``x_scale`` and ``y_scale`` as dense memory and
-    ``input`` as dense rows a multiple of n apart, so any other input or
-    x_scale layout is copied and a strided y_scale is refused. It runs on the
-    GPU of ``input`` and takes every argument as memory of that GPU, and with
-    ``topk_ids`` it reads expert e's scales at ``e * n``: an argument on
-    another device and an ``x_scale`` whose rows are not n wide are refused."""
+    ``input`` as dense rows a multiple of n apart (fewer than 2^31 rows from
+    the first to the last), so any other input or x_scale layout is copied
+    and a strided y_scale is refused. It runs on the GPU of ``input`` and
+    takes every argument as memory of that GPU, and with ``topk_ids`` it
+    reads expert e's scales at ``e * n``: an argument on another device and
+    an ``x_scale`` whose rows are not n wide are refused."""
     # The HIP kernel aborts the process on any other input / out dtype (or
     # takes a uint8 out for fp4), so refuse here.
     if input.dtype not in (dtypes.fp16, dtypes.bf16):
@@ -189,9 +190,13 @@ def _smoothquant_operands(
         raise ValueError(
             f"{name}: x_scale must be [experts, {n}], got {tuple(x_scale.shape)}"
         )
-    # The kernel takes dense rows a multiple of n apart; anything else is copied.
+    # The kernel takes dense rows a multiple of n apart and counts the rows
+    # between them in 32 bits; anything else is copied.
     if not input.is_contiguous() and not (
-        input.dim() == 2 and input.stride(1) == 1 and input.stride(0) % n == 0
+        input.dim() == 2
+        and input.stride(1) == 1
+        and input.stride(0) % n == 0
+        and input.stride(0) // n * tokens < 2**31
     ):
         input = input.contiguous()
     if input.dim() != 2:
