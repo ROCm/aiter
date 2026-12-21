@@ -113,6 +113,11 @@ _LAZY_IMPORTS = {
     "Mxfp6MoeWeights": (".mxfp6_moe.op", "Mxfp6MoeWeights"),
     "Mxfp6StageConfig": (".mxfp6_moe.policy", "Mxfp6StageConfig"),
     "flydsl_mxfp6_moe": (".mxfp6_moe.op", "flydsl_mxfp6_moe"),
+    "flydsl_pa_decode_sparse": (".pa_decode_sparse", "flydsl_pa_decode_sparse"),
+    "flydsl_pa_decode_sparse_supported": (
+        ".pa_decode_sparse",
+        "flydsl_pa_decode_sparse_supported",
+    ),
     "prepare_mxfp6_moe_packed_weights": (
         ".mxfp6_moe.op",
         "prepare_mxfp6_moe_packed_weights",
