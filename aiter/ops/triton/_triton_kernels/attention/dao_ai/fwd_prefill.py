@@ -252,7 +252,6 @@ fwd_prefill_autotune_configs = autotune_configs(
     "FLASH_ATTN",
     get_fwd_prefill_configs(AUTOTUNE),
     env="FLASH_ATTENTION_TRITON_AMD_AUTOTUNE",
-    default="1",
 )
 
 
@@ -279,6 +278,10 @@ def _attn_fwd_inner(
     sd_mask,
     stride_sz,
     stride_sh,
+    stride_dropoutb,
+    stride_dropouth,
+    stride_dropoutm,
+    stride_dropoutn,
     off_z,
     off_h_q,
     offs_m,
@@ -425,11 +428,15 @@ def _attn_fwd_inner(
         l_ij = tl.sum(p, 1)
         if ENABLE_DROPOUT:
             # Compute pointers for this block
-            philox_base = philox_offset_base + off_z * stride_sz + off_h_q * stride_sh
+            # The random numbers are indexed by the logical position, not by the score
+            # tensor's layout, so the backward draws the same ones.
+            philox_base = (
+                philox_offset_base + off_z * stride_dropoutb + off_h_q * stride_dropouth
+            )
             philox_ptrs = (
                 philox_base
-                + offs_m[:, None] * stride_sm
-                + kv_offs_n[None, :] * stride_sn
+                + offs_m[:, None] * stride_dropoutm
+                + kv_offs_n[None, :] * stride_dropoutn
             )
 
             # compute dropout mask
@@ -831,6 +838,10 @@ def attn_fwd(
     stride_sh,
     stride_sm,
     stride_sn,
+    stride_dropoutb,
+    stride_dropouth,
+    stride_dropoutm,
+    stride_dropoutn,
     stride_lse_z,
     stride_lse_h,
     stride_lse_m,
@@ -1132,6 +1143,10 @@ def attn_fwd(
             SD_MASK,
             stride_sz,
             stride_sh,
+            stride_dropoutb,
+            stride_dropouth,
+            stride_dropoutm,
+            stride_dropoutn,
             off_z,
             off_h_q,
             offs_m,
@@ -1199,6 +1214,10 @@ def attn_fwd(
             SD_MASK,
             stride_sz,
             stride_sh,
+            stride_dropoutb,
+            stride_dropouth,
+            stride_dropoutm,
+            stride_dropoutn,
             off_z,
             off_h_q,
             offs_m,
@@ -1271,6 +1290,10 @@ def attn_fwd(
             SD_MASK,
             stride_sz,
             stride_sh,
+            stride_dropoutb,
+            stride_dropouth,
+            stride_dropoutm,
+            stride_dropoutn,
             off_z,
             off_h_q,
             offs_m,
@@ -1745,6 +1768,14 @@ def attention_forward_prefill_triton_impl(
     else:
         stride_sz, stride_sh, stride_sm, stride_sn = (0, 0, 0, 0)
 
+    # The dropout random numbers are indexed as in a contiguous
+    # (batch, nheads_q, max_seqlens_q, max_seqlens_k) tensor, as the backward indexes them,
+    # whatever the layout of the score tensor.
+    stride_dropoutn = 1
+    stride_dropoutm = max_seqlens_k
+    stride_dropouth = max_seqlens_q * max_seqlens_k
+    stride_dropoutb = nheads_q * stride_dropouth
+
     if bias is not None:
         stride_bz, stride_bh, stride_bm, stride_bn = (
             bias.stride(0),
@@ -1815,6 +1846,10 @@ def attention_forward_prefill_triton_impl(
         stride_sh,
         stride_sm,
         stride_sn,
+        stride_dropoutb,
+        stride_dropouth,
+        stride_dropoutm,
+        stride_dropoutn,
         stride_lse_z,
         stride_lse_h,
         stride_lse_m,

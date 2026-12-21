@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""DeepSeek-V4.1-Flash shared expert on the ring GEMM cores (``shared_in``).
+"""DeepSeek-V4.1-Flash and MiniMax-M3.1 shared expert on the ring GEMM cores (``shared_in``).
 
 The shared expert keeps the checkpoint's MXFP8 weights (E4M3 in the (16, 16) preshuffle,
-32x32-block E8M0 scales) and is computed apart from the MXFP4 routed experts. Its tiles here
-give the bits of the dense launches the model runs otherwise:
+32x32-block E8M0 scales) and is computed apart from the MXFP4 routed experts. For V4.1-Flash its
+tiles here give the bits of the dense launches the model runs otherwise:
 
   GEMM1  x [rows, model_dim] MXFP8 (row-major 1x32 E8M0) x ``[gate | up]`` [2 inter, model_dim]
          -> gate / up rounded to BF16 -> clamped SiLU-mul (BF16) -> group-32 MXFP8, written in the
@@ -13,14 +13,24 @@ give the bits of the dense launches the model runs otherwise:
 
 Both run ``gemm_ring._Ring`` (``kt`` 128-K steps, the weights as the scaled MFMA's operand A,
 zero-initialized accumulators, K ascending: the order of the dense group-32 MXFP8 kernels). A
-split-K 2 dense GEMM is reproduced as ``0 + p0 + p1``. The activation arithmetic is that of
+split-K N dense GEMM (N in SHARED_KSPLITS) is reproduced as ``((0 + p0) + p1) + ...`` over its N
+K-contiguous slices. The activation arithmetic is that of
 ``silu_mul_mxfp8`` (gate / up rounded to BF16, the clamp, ``1 / (1 + exp(-x))`` as the device
 library expands it, group amax floored at 1e-10, E8M0 = ceil_pow2(amax / 448)), which the dense
 ``silu_and_mul`` + group-32 quant give bit for bit; it runs with FP32 denormals flushed, as that
 kernel does. The arithmetic helpers and the epilogue order follow ROCm/aiter#8491 (zhiding512).
 
-Only the V4.1-Flash layouts use this module (``v41_shared_in_layout``); an m-tile is 32 or 64 rows
-(``v41_shared_tile``).
+The V4.1-Flash layouts (``v41_shared_in_layout``) and the SwiGLU-OAI ones (``swigluoai_shared_in_layout``,
+MiniMax-M3.1) use this module; an m-tile is 32, 64 or 128 rows (``v41_shared_tile``,
+FusedStage1Knobs.shared_tile).
+
+The SwiGLU-OAI shared expert (``act="swigluoai"``, MiniMax-M3.1 on the small-input kernel) runs the same tiles with
+two differences: its weights carry 1x32 E8M0 scales (``[N, K / 32]``, one scale a weight row and 32-K group, in
+weights.block_major_shared_scales' order: a 16-row block's 128-K step is one 64-byte line, where the row-major
+order spreads it over 16 lines) instead of 32x32 blocks, and its activation is SwiGLU-OAI (gate clamped above and
+up to +-limit, ``g * sigmoid(1.702 g) * (u + 1)``, rounded to BF16) in the kernel's float mode, ahead of the same
+group-32 MXFP8 quant. Its GEMMs always run unsplit (K split 1): the result is the kernel's own (an FP32 reference
+and the dense shared chain agree with it to rounding, not bit for bit).
 """
 
 import logging
@@ -53,11 +63,14 @@ from .gemm_ring import (
 )
 from .mega_moe_config import (
     FUSED_TOKEN_BUCKETS,
+    M31_EP4_LAYOUT,
+    M31_EP8_LAYOUT,
     nearest_token_bucket,
     v41_flash_base_layout,
 )
 
 __all__ = [
+    "SHARED_KSPLITS",
     "SHARED_ROWS",
     "SHARED_TILES",
     "V41_SHARED_ENV",
@@ -65,6 +78,7 @@ __all__ = [
     "kernel_name_ksplit",
     "make_v41_shared_gemm1",
     "make_v41_shared_gemm2",
+    "swigluoai_shared_in_layout",
     "v41_shared_enabled",
     "v41_shared_in_layout",
     "v41_shared_lds_bytes",
@@ -74,8 +88,8 @@ __all__ = [
     "v41_shared_variants",
 ]
 
-# Rows of a shared-expert m-tile (of the call's own rows): one of SHARED_TILE_ROWS (128: 8-wave units only, the
-# large-input kernel's); SHARED_ROWS is the default bm.
+# Rows of a shared-expert m-tile (of the call's own rows): one of SHARED_TILE_ROWS (128: the large-input kernel's
+# 8-wave units and the SwiGLU-OAI tiles of FusedStage1Knobs.shared_tile); SHARED_ROWS is the default bm.
 SHARED_ROWS = 32
 SHARED_TILE_ROWS = (32, 64, 128)
 # Default activation columns of a GEMM1 unit (its gate and up rows interleaved per wave) and hidden columns of a
@@ -99,6 +113,10 @@ _NEG_LOG2E_LO = 0xB2A5705F  # -(log2(e) - its rounding)
 _EXP_UNDERFLOW = 0x42CE8ED0  # exp(-x) is 0 past this x
 _AMAX_FLOOR = 1e-10
 _INV_448 = 0x3B124925  # 1 / 448
+_LOG2E = 0x3FB8AA3B  # log2(e), rounded
+# SwiGLU-OAI's sigmoid slope and up offset (swiglu_alpha / swiglu_beta).
+_OAI_ALPHA = 1.702
+_OAI_BETA = 1.0
 _DPP_SWAP_1 = 0xB1  # quad_perm [1, 0, 3, 2]
 _DPP_SWAP_2 = 0x4E  # quad_perm [2, 3, 0, 1]
 # An 8-byte store index past every buffer bound (1 GiB; its byte offset still fits 32 bits).
@@ -125,6 +143,15 @@ def v41_shared_in_layout(world_size, experts_per_rank, model_dim, inter_dim) -> 
     return v41_flash_base_layout(*layout) is not None
 
 
+def swigluoai_shared_in_layout(
+    world_size, experts_per_rank, model_dim, inter_dim
+) -> bool:
+    """The layouts whose small-input kernel computes ``shared_in`` with the SwiGLU-OAI tiles (1x32 weight scales,
+    the v41_shared_tile tile by rows): MiniMax-M3.1 EP4 / EP8."""
+    layout = (int(world_size), int(experts_per_rank), int(model_dim), int(inter_dim))
+    return layout in (M31_EP4_LAYOUT, M31_EP8_LAYOUT)
+
+
 def v41_shared_units(model_dim, inter_dim, g1_cols=_G1_COLS, g2_cols=_G2_COLS):
     """(GEMM1 units, GEMM2 units) of one m-tile."""
     return inter_dim // g1_cols, model_dim // g2_cols
@@ -137,6 +164,9 @@ _TILE_SMALL = (32, 64, 128)
 _TILE_LARGE = (64, 128, 256)
 _TILE_LARGE_FROM = 128
 SHARED_TILES = (_TILE_SMALL, _TILE_LARGE)
+# GEMM1 K splits the tiles run (a split-K N dense gate_up GEMM: ((0 + p0) + p1) + ... over its N K-contiguous
+# slices): the splits of V4.1-Flash's 40 128-K steps the dense kernels take (decsk: 2, 4 or 5).
+SHARED_KSPLITS = (1, 2, 4, 5)
 
 
 def v41_shared_tile(rows):
@@ -144,31 +174,45 @@ def v41_shared_tile(rows):
     return _TILE_LARGE if rows >= _TILE_LARGE_FROM else _TILE_SMALL
 
 
-def v41_shared_variants(bucket, mtpr):
+def v41_shared_variants(bucket, mtpr, model_dim=5120, inter_dim=2304):
     """(GEMM1 K split, tile) of the shared_in kernels a small-input token bucket may launch, for the AOT preload:
-    the tiles of its rows (those nearest_token_bucket maps to it, at most ``mtpr``), each with either split (the
-    dense tuned table, which picks the split per row count, is not read at prebuild time).
+    for each of its rows (those nearest_token_bucket maps to it, at most ``mtpr``) its tile with the split
+    dense_gate_up_ksplit reads off the dense tuned table for that row count (none where it is 0: those rows run
+    dense); each tile with every SHARED_KSPLITS split where the table cannot be read (no chip to look it up for).
     """
-    tiles = {
-        v41_shared_tile(rows)
-        for rows in range(1, mtpr + 1)
-        if nearest_token_bucket(rows, FUSED_TOKEN_BUCKETS) == bucket
-    }
-    return sorted((split, tile) for split in (1, 2) for tile in tiles)
+    rows = [
+        r
+        for r in range(1, mtpr + 1)
+        if nearest_token_bucket(r, FUSED_TOKEN_BUCKETS) == bucket
+    ]
+    try:
+        pairs = {
+            (dense_gate_up_ksplit(r, model_dim, inter_dim), v41_shared_tile(r))
+            for r in rows
+        }
+    except (
+        RuntimeError
+    ):  # the chip info (gfx, CU count) the table is keyed by cannot be read
+        tiles = {v41_shared_tile(r) for r in rows}
+        return sorted((split, tile) for split in SHARED_KSPLITS for tile in tiles)
+    return sorted(pair for pair in pairs if pair[0])
 
 
 # Dense group-32 MXFP8 kernel families whose split-K <N> kernels add N partial sums of K-contiguous slices, each
 # accumulated from zero over its 128-K steps in ascending K with the 16x16x128 scaled MFMA (unsplit: N = 1): the
 # order the tiles reproduce. op_tests/test_mega_moe_v41_shared.py checks the tiles bit for bit against the dense
 # launches over the V4.1-Flash tuned rows. Another family or split syntax is not assumed to match (0).
-_SPLIT_K_NAME = re.compile(r"^flydsl_(?:mxpsh|bmm_mxfp8_mfma)_.*?_sk(\d+)(?:_|$)")
+_SPLIT_K_NAME = re.compile(
+    r"^flydsl_(?:mxpsh|bmm_mxfp8_mfma|mxfp8_decsk)_.*?_sk(\d+)(?:_|$)"
+)
 _REPORTED_NAMES = set()
 
 
 def kernel_name_ksplit(name):
     """The K split of the dense kernel ``name`` (a tuned row's kernelName) when the tiles reproduce it, else 0.
 
-    flydsl_mxpsh_* / flydsl_bmm_mxfp8_mfma_*: their ``_sk<N>``. flydsl_mxfp8_8w_*: 1 without ``_ns<N>``; with it
+    flydsl_mxpsh_* / flydsl_bmm_mxfp8_mfma_* / flydsl_mxfp8_decsk_*: their ``_sk<N>`` (decsk sums its splits'
+    FP32 partials in split order, rounding once to BF16). flydsl_mxfp8_8w_*: 1 without ``_ns<N>``; with it
     (N > 1) the tail columns' K is split through an FP32 workspace and a reduce, another order: 0.
     flydsl_mxfp8_4w_*: 1 (the kernel has no K split).
     """
@@ -219,9 +263,9 @@ def dense_kernel_ksplit(rows, n, k):
 
 
 def dense_gate_up_ksplit(rows, model_dim=5120, inter_dim=2304):
-    """The K split (1 or 2) GEMM1 runs with so that ``rows`` rows get the dense launches' bits, or 0
-    when the tiles cannot reproduce them (the dense gate_up kernel neither unsplit nor split-K 2, or
-    the dense down kernel split). Read from AITER's live tuned table: a re-tuned row moves the split or
+    """The K split (one of SHARED_KSPLITS) GEMM1 runs with so that ``rows`` rows get the dense launches' bits, or 0
+    when the tiles cannot reproduce them (the dense gate_up kernel's split not one of SHARED_KSPLITS, or the dense
+    down kernel split). Read from AITER's live tuned table: a re-tuned row moves the split or
     turns the fused path off for those rows instead of changing the output."""
     rows = int(rows)
     if rows <= 0:
@@ -230,7 +274,7 @@ def dense_gate_up_ksplit(rows, model_dim=5120, inter_dim=2304):
     down = dense_kernel_ksplit(rows, model_dim, inter_dim)
     if gate_up is None or down is None:
         return 0
-    return gate_up if gate_up in (1, 2) and down == 1 else 0
+    return gate_up if gate_up in SHARED_KSPLITS and down == 1 else 0
 
 
 def v41_shared_lds_bytes(
@@ -337,6 +381,42 @@ def _silu_mul_bf16(gate_words, up_words, limit):
     return out
 
 
+def _swiglu_oai_bf16(gate_words, up_words, limit):
+    """SwiGLU-OAI of BF16 pairs (i32 words), each result rounded to BF16 (i32 words):
+    ``(g * (1 / (1 + exp2(-(alpha g) log2 e)))) * (u + beta)`` with g = min(gate, limit) and
+    u = clamp(up, -limit, limit), in FP32.
+    """
+    lim = fx.Float32(float(limit))
+    neg = fx.Float32(-float(limit))
+    out = []
+    for w in range_constexpr(len(gate_words)):
+        g = (
+            Vec.from_elements([gate_words[w]], fx.Int32)
+            .bitcast(fx.BFloat16)
+            .to(fx.Float32)
+        )
+        u = (
+            Vec.from_elements([up_words[w]], fx.Int32)
+            .bitcast(fx.BFloat16)
+            .to(fx.Float32)
+        )
+        act = []
+        for e in range_constexpr(2):
+            x = fx.minnumf(g[e], lim)
+            y = fx.Float32(rocdl_ops.fmed3(T.f32, _raw(neg), _raw(u[e]), _raw(lim)))
+            t = -(x * fx.Float32(_OAI_ALPHA))
+            emu = fx.Float32(
+                llvm_ops.call_intrinsic(
+                    T.f32, "llvm.exp2.f32", [_raw(t * _f32(_LOG2E))], [], []
+                )
+            )
+            sig = fx.Float32(1.0) / (fx.Float32(1.0) + emu)
+            act.append((x * sig) * (y + fx.Float32(_OAI_BETA)))
+        prod = Vec.from_elements(act, fx.Float32)
+        out.append(prod.to(fx.BFloat16).bitcast(fx.Int32)[0])
+    return out
+
+
 def _group_code(act_words):
     """The E8M0 exponent of the 32-value group a lane quad holds (eight BF16 values a lane)."""
     amax = fx.Float32(_AMAX_FLOOR)
@@ -395,10 +475,12 @@ def _mfma8(atom, acc, w, a, sw, sa):
     return cf.load()
 
 
-def _w_loader(*, wbuf, swbuf, blocks, scale_rows, k_dim, w_cm, k0):
+def _w_loader(*, wbuf, swbuf, blocks, scale_rows, k_dim, w_cm, k0, block_major=False):
     """The per-step FP8 weight loads of one wave: ``blocks`` 16-row blocks (two 16-byte loads each: K
-    halves 0 and 1 of the step, the (16, 16) preshuffle) and the dword of 32x32 scales of each of
-    ``scale_rows`` (four K-group bytes a step). ``load_w(k)`` returns its loads as thunks and a
+    halves 0 and 1 of the step, the (16, 16) preshuffle) and the scale dword of each of ``scale_rows``
+    (four K-group bytes a step: a 32-row block's with 32x32 scales, the lane's weight row's with 1x32).
+    ``block_major`` (1x32, block_major_shared_scales): ``scale_rows`` are the dword of step 0 and a step is 16 dwords on.
+    ``load_w(k)`` returns its loads as thunks and a
     ``finish`` returning (weights, scale words)."""
     sc_dwords = k_dim // _STEP_K
 
@@ -420,7 +502,11 @@ def _w_loader(*, wbuf, swbuf, blocks, scale_rows, k_dim, w_cm, k0):
         for i, row in enumerate(scale_rows):
 
             def scales(i=i, row=row):
-                sbox[i] = _load_w(swbuf, row * fx.Int32(sc_dwords), kg, 0, 1)
+                sbox[i] = (
+                    _load_w(swbuf, row, kg * 16, 0, 1)
+                    if block_major
+                    else _load_w(swbuf, row * fx.Int32(sc_dwords), kg, 0, 1)
+                )
 
             pieces.append(scales)
         return pieces, lambda: (wbox, sbox)
@@ -445,14 +531,21 @@ def make_v41_shared_gemm1(
     nw=_NW,
     pf=_PF1,
     nbuf=_NB1,
+    act="silu",
 ):
     """GEMM1 + SiLU-mul + MXFP8 of one unit (``bm`` rows x ``g1_cols`` activation columns, ``nw`` waves), traced by
-    ``tile``.
+    ``tile``. ``act`` "swigluoai": 1x32 weight scales and SwiGLU-OAI (see the module docstring).
 
     Writes the m-tile's activation in the order ``make_v41_shared_gemm2`` copies it: per 16-row block
     and 128-K step two 1 KiB slots (``q``), and one scale dword per row and step (``qs``).
     """
-    assert ksplit in (1, 2) and swiglu_limit > 0 and model_dim % (_STEP_K * ksplit) == 0
+    assert (
+        ksplit in SHARED_KSPLITS
+        and swiglu_limit > 0
+        and model_dim % (_STEP_K * ksplit) == 0
+    )
+    assert act in ("silu", "swigluoai")
+    oai = act == "swigluoai"
     assert bm in SHARED_TILE_ROWS and nw in (4, 8) and g1_cols in (16 * nw, 32 * nw)
     assert bm * g1_cols <= 64 * 32 * nw, "accumulators of a wave"
     nj = g1_cols // 16 // nw
@@ -495,8 +588,16 @@ def make_v41_shared_gemm1(
             for gu in range(2):
                 blk = cb + fx.Int32(j + gu * (inter_dim // 16))
                 blocks.append(blk * fx.Int32(model_dim) + q16 * 16 + l16)
-        g32 = cb >> fx.Int32(1)
-        scale_rows = [g32, g32 + fx.Int32(inter_dim // 32)]
+        if oai:
+            # 1x32 (block-major): each block's own scale line, the lane's weight row (block index c = 2 j + gu).
+            scale_rows = [
+                (cb + fx.Int32(j + gu * (inter_dim // 16))) * fx.Int32(16 * kt) + l16
+                for j in range(nj)
+                for gu in range(2)
+            ]
+        else:
+            g32 = cb >> fx.Int32(1)
+            scale_rows = [g32, g32 + fx.Int32(inter_dim // 32)]
 
         a_src = []
         for d in ring.slot_ids(wave, nw):
@@ -528,6 +629,7 @@ def make_v41_shared_gemm1(
                 k_dim=model_dim,
                 w_cm=w_cm,
                 k0=k0,
+                block_major=oai,
             )
             w_ring = [load_all(load_w(k)) for k in range(pf)]
 
@@ -583,7 +685,8 @@ def make_v41_shared_gemm1(
 
             def mma(k, mi, c, acc, wk, a, sa):
                 wv, sv = wk
-                return _mfma8(atom, acc, wv[c], a, _scale_byte(sv[c % 2], q16), sa[mi])
+                sw_c = sv[c] if oai else sv[c % 2]
+                return _mfma8(atom, acc, wv[c], a, _scale_byte(sw_c, q16), sa[mi])
 
             return ring.run(
                 issue=issue,
@@ -597,40 +700,50 @@ def make_v41_shared_gemm1(
         if ksplit == 1:
             acc = run_half(0)
         else:
-            p0 = run_half(0)
-            # The second half reissues its ring once every wave has read the first half's last stage.
-            fx.gpu.barrier()
-            p1 = run_half(kh)
+            # ((0 + p0) + p1) + ...: the dense split-K kernels' sum of their K slices' partials, in slice order.
             acc = [
-                [
-                    (Vec.filled(4, 0.0, fx.Float32) + Vec(p0[mi][c])) + Vec(p1[mi][c])
-                    for c in range(2 * nj)
-                ]
-                for mi in range(ring.mr)
+                [Vec.filled(4, 0.0, fx.Float32) for _c in range(2 * nj)]
+                for _mi in range(ring.mr)
             ]
+            for part in range(ksplit):
+                if part:
+                    # The next slice reissues the ring once every wave has read the previous slice's last stage.
+                    fx.gpu.barrier()
+                p = run_half(part * kh)
+                acc = [
+                    [Vec(acc[mi][c]) + Vec(p[mi][c]) for c in range(2 * nj)]
+                    for mi in range(ring.mr)
+                ]
         # The ring's LDS becomes the activation staging tile: every wave is past its last read.
         fx.gpu.barrier()
 
         # Accumulator c = 2 j + gu of row block mi: lane (l16, q16) holds gate (gu 0) / up (gu 1) of
         # activation columns 16 j + 4 q16 .. + 4 of the wave's 16 nj, tile row 16 mi + l16. Gate / up are
-        # rounded to BF16 in the kernel's float mode, the rest runs with FP32 denormals flushed.
+        # rounded to BF16 in the kernel's float mode; the SiLU-mul runs with FP32 denormals flushed, SwiGLU-OAI in
+        # the kernel's float mode.
+        def bf16_words(v):
+            words = Vec(v).to(fx.BFloat16).bitcast(fx.Int32)
+            return words if oai else _pinned(words)
+
         rounded = [
-            [
-                _pinned(Vec(acc[mi][c]).to(fx.BFloat16).bitcast(fx.Int32))
-                for c in range(2 * nj)
-            ]
-            for mi in range(ring.mr)
+            [bf16_words(acc[mi][c]) for c in range(2 * nj)] for mi in range(ring.mr)
         ]
-        _set_fp32_denormals(0)
-        rounded = [[_pinned(v) for v in per_mi] for per_mi in rounded]
+        if not oai:
+            _set_fp32_denormals(0)
+            rounded = [[_pinned(v) for v in per_mi] for per_mi in rounded]
         for mi in range(ring.mr):
             gate = [rounded[mi][2 * j][h] for j in range(nj) for h in range(2)]
             up = [rounded[mi][2 * j + 1][h] for j in range(nj) for h in range(2)]
-            act = _silu_mul_bf16(gate, up, swiglu_limit)
+            if oai:
+                act_words = _swiglu_oai_bf16(gate, up, swiglu_limit)
+            else:
+                act_words = _silu_mul_bf16(gate, up, swiglu_limit)
             row = fx.Int32(mi * 16) + l16
             for j in range(nj):
                 vals = (
-                    Vec.from_elements([act[2 * j], act[2 * j + 1]], fx.Int32)
+                    Vec.from_elements(
+                        [act_words[2 * j], act_words[2 * j + 1]], fx.Int32
+                    )
                     .bitcast(fx.BFloat16)
                     .to(fx.Float32)
                 )
@@ -706,7 +819,8 @@ def make_v41_shared_gemm1(
             )
         rocdl.s_waitcnt(lgkmcnt=0)
         fx.gpu.barrier()
-        _set_fp32_denormals(_FP32_DENORM_KEPT)
+        if not oai:
+            _set_fp32_denormals(_FP32_DENORM_KEPT)
 
     return tile
 
@@ -721,9 +835,13 @@ def make_v41_shared_gemm2(
     nw=_NW,
     pf=_PF2,
     nbuf=_NB2,
+    act="silu",
 ):
     """GEMM2 of one unit (``bm`` rows x ``g2_cols`` hidden columns, ``nw`` waves) from GEMM1's activation, traced by
-    ``tile``; BF16 rows to ``out`` (row stride ``model_dim``)."""
+    ``tile``; BF16 rows to ``out`` (row stride ``model_dim``). ``act`` "swigluoai": 1x32 weight scales.
+    """
+    assert act in ("silu", "swigluoai")
+    oai = act == "swigluoai"
     kt = inter_dim // _STEP_K
     ni = g2_cols // 16 // nw
     assert nw in (4, 8) and g2_cols in (32 * nw, 64 * nw)
@@ -760,7 +878,12 @@ def make_v41_shared_gemm2(
             (blk0 + fx.Int32(c)) * fx.Int32(inter_dim) + q16 * 16 + l16
             for c in range(ni)
         ]
-        scale_rows = [(blk0 >> fx.Int32(1)) + fx.Int32(p) for p in range(ni // 2)]
+        if oai:
+            scale_rows = [
+                (blk0 + fx.Int32(c)) * fx.Int32(16 * kt) + l16 for c in range(ni)
+            ]
+        else:
+            scale_rows = [(blk0 >> fx.Int32(1)) + fx.Int32(p) for p in range(ni // 2)]
         load_w = _w_loader(
             wbuf=wbuf,
             swbuf=swbuf,
@@ -769,6 +892,7 @@ def make_v41_shared_gemm2(
             k_dim=inter_dim,
             w_cm=w_cm,
             k0=0,
+            block_major=oai,
         )
         w_ring = [load_all(load_w(k)) for k in range(pf)]
         a_src = [
@@ -831,7 +955,8 @@ def make_v41_shared_gemm2(
 
         def mma(k, mi, c, acc, wk, a, sa):
             wv, sv = wk
-            return _mfma8(atom, acc, wv[c], a, _scale_byte(sv[c // 2], q16), sa[mi])
+            sw_c = sv[c] if oai else sv[c // 2]
+            return _mfma8(atom, acc, wv[c], a, _scale_byte(sw_c, q16), sa[mi])
 
         acc = ring.run(
             issue=issue,
@@ -881,6 +1006,7 @@ def compile_v41_shared_test(
     g2_cols=_G2_COLS,
     nw=_NW,
     ring=None,
+    act="silu",
 ):
     """A standalone kernel of one shared GEMM (op_tests/test_mega_moe_v41_shared.py): one workgroup a unit.
 
@@ -908,6 +1034,7 @@ def compile_v41_shared_test(
             nw=nw,
             pf=pf1,
             nbuf=nb1,
+            act=act,
         )
         if which == 1
         else make_v41_shared_gemm2(
@@ -918,6 +1045,7 @@ def compile_v41_shared_test(
             nw=nw,
             pf=pf2,
             nbuf=nb2,
+            act=act,
         )
     )
 
@@ -928,7 +1056,8 @@ def compile_v41_shared_test(
     @flyc.kernel(
         name=f"v41_shared_test_g{which}_sk{ksplit}_m{bm}_n{g1_cols}x{g2_cols}"
         f"{'' if nw == _NW else f'_w{nw}'}"
-        f"{'' if ring is None else '_r' + 'x'.join(str(v) for v in ring)}",
+        f"{'' if ring is None else '_r' + 'x'.join(str(v) for v in ring)}"
+        f"{'' if act == 'silu' else '_' + act}",
         known_block_size=[nw * 64, 1, 1],
     )
     def kernel(

@@ -40,7 +40,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Wait for Checks workflow
         run: ./.github/scripts/check_signal.sh
@@ -59,7 +59,7 @@ jobs:
     runs-on: build-only-aiter
     steps:
       - name: Checkout aiter repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -89,11 +89,15 @@ jobs:
           echo "Docker login failed after 3 attempts, continuing anyway"
           exit 0
 
+      - name: Pull vLLM base image
+        uses: ./.github/actions/pull-docker-image
+        with:
+          image: ${{ env.BASE_IMAGE }}
+
       - name: Build Aiter wheel in vLLM base image
         run: |
           set -euo pipefail
-          bash .github/scripts/docker_pull_with_retry.sh "${{ env.BASE_IMAGE }}"
-          docker run --rm \
+          docker run --rm --pull=never \
             --network=host \
             -v "${{ github.workspace }}:/workspace" \
             -w /workspace \
@@ -118,7 +122,7 @@ jobs:
             '
 
       - name: Upload wheel as artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ env.AITER_WHEEL_ARTIFACT_NAME }}
           path: dist/*.whl
@@ -182,15 +186,16 @@ jobs:
         
     steps:
       - name: Checkout Docker pull retry helper
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           sparse-checkout: |
+            .github/actions/pull-docker-image
             .github/scripts
 
       - name: Download Aiter wheel artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 30
         with:
           name: ${{ env.AITER_WHEEL_ARTIFACT_NAME }}
@@ -216,8 +221,9 @@ jobs:
           exit 0
 
       - name: Download the vLLM base image
-        run: |
-          bash .github/scripts/docker_pull_with_retry.sh "${{ env.BASE_IMAGE }}"
+        uses: ./.github/actions/pull-docker-image
+        with:
+          image: ${{ env.BASE_IMAGE }}
     
       - name: Run benchmarks
         run: |
@@ -246,7 +252,7 @@ jobs:
             GPU_FLAG="--device=/dev/kfd --device=/dev/dri --group-add video"
           fi
 
-          docker run --rm ${GPU_FLAG} \
+          docker run --rm --pull=never ${GPU_FLAG} \
               --ulimit core=0:0 --ulimit memlock=-1:-1 --ulimit stack=67108864 --cap-add=SYS_PTRACE \
               --network=host --security-opt seccomp=unconfined --shm-size=16G \
               $MODEL_MOUNT \
