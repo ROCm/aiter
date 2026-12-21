@@ -4544,6 +4544,33 @@ def test_mha_v4_causal_kv_splits_auto_at_head_dim_128(
     assert picked == [mxfp4, eight_bit, eight_bit], picked
 
 
+@skipif(get_gfx() != "gfx950", reason="gfx950 dense causal")
+@parametrize(
+    ("batch", "query_length", "heads", "key_length", "mxfp4", "bf16"),
+    [
+        param(4, 2048, 2, 2048, 1, 3, id="64_work_groups"),
+        param(2, 4096, 3, 4096, 2, 3, id="96_work_groups"),
+        param(1, 4096, 8, 4096, 1, 3, id="128_work_groups"),
+        param(1, 2048, 16, 2048, 1, 2, id="128_work_groups_of_short_keys"),
+        param(1, 8192, 8, 8192, 1, 2, id="one_wave_of_long_keys"),
+        param(1, 4096, 16, 4096, 1, 1, id="one_wave"),
+    ],
+)
+def test_mha_v4_causal_kv_splits_auto_bf16_at_head_dim_128(
+    batch, query_length, heads, key_length, mxfp4, bf16
+):
+    """A BF16 Q walks its hd128 keys about twice as slowly as an MXFP4 one, so its merge pays
+    for itself on smaller grids. The counts measured best for both the BF16 and the BF16/FP8
+    rows on a 256-CU GPU."""
+    shape = (batch, query_length, heads, key_length)
+    with _patched_cu_count(256):
+        picked = [
+            mha_v4_kv_splits(*shape, q_format=q_format, causal=True, head_dim=128)
+            for q_format in (AttentionFormat.MXFP4, AttentionFormat.BF16)
+        ]
+    assert picked == [mxfp4, bf16], picked
+
+
 @skipif(get_gfx() != "gfx950", reason="gfx950 hd256 MX causal")
 @parametrize(
     "kwargs,error,match",
