@@ -26,19 +26,25 @@ _LOGGER = AiterTritonLogger()
 _GLUON_SUPPORTED_ARCHS = ("gfx950",)
 
 
-def _prepare_scale(scale: torch.Tensor, expected_len: int, name: str) -> torch.Tensor:
-    """Materialize scalar or non-contiguous scale views for unit-stride loads."""
+def _get_scale_stride(scale: torch.Tensor, expected_len: int, name: str) -> int:
+    """Validate scale element count and return its 1D element stride without copying."""
     numel = scale.numel()
-    if numel == 1 and expected_len != 1:
-        return scale.reshape(1).expand(expected_len).contiguous()
+    if numel == 1:
+        return 0
     if numel != expected_len:
         raise ValueError(
             f"{name} must have 1 or {expected_len} elements, "
             f"got shape {tuple(scale.shape)} ({numel} elements)."
         )
-    if not scale.is_contiguous():
-        return scale.contiguous()
-    return scale
+    non_unit_dims = [dim for dim, size in enumerate(scale.shape) if size > 1]
+    if len(non_unit_dims) == 1:
+        return scale.stride(non_unit_dims[0])
+    if scale.is_contiguous():
+        return 1
+    raise ValueError(
+        f"{name} with shape {tuple(scale.shape)} and strides {tuple(scale.stride())} "
+        "cannot be represented with a single 1D stride."
+    )
 
 
 def gemm_a8w8(
@@ -89,8 +95,8 @@ def gemm_a8w8(
     M, K = x.shape
     N, K = w.shape
 
-    x_scale = _prepare_scale(x_scale, M, "x_scale")
-    w_scale = _prepare_scale(w_scale, N, "w_scale")
+    stride_as = _get_scale_stride(x_scale, M, "x_scale")
+    stride_bs = _get_scale_stride(w_scale, N, "w_scale")
 
     w = w.T
 
@@ -151,6 +157,8 @@ def gemm_a8w8(
             w.stride(1),
             y.stride(0),
             y.stride(1),
+            stride_as,
+            stride_bs,
             bias is not None,
             NUM_XCDS=get_num_xcds(),
             NUM_WARPS=config["num_warps"],
@@ -192,6 +200,8 @@ def gemm_a8w8(
         0 if config["NUM_KSPLIT"] == 1 else y_pp.stride(0),
         y.stride(0) if config["NUM_KSPLIT"] == 1 else y_pp.stride(1),
         y.stride(1) if config["NUM_KSPLIT"] == 1 else y_pp.stride(2),
+        stride_as,
+        stride_bs,
         (bias is not None) and (config["NUM_KSPLIT"] == 1),
         **config,
         NUM_XCDS=get_num_xcds(),
@@ -284,8 +294,8 @@ def gemm_a8w8_preshuffle(
     assert x.shape[1] == K, "Incompatible dimensions!!!"
     assert K % 32 == 0, "K must be a multiple of 32 for preshuffled weights"
 
-    x_scale = _prepare_scale(x_scale, M, "x_scale")
-    w_scale = _prepare_scale(w_scale, N, "w_scale")
+    stride_as = _get_scale_stride(x_scale, M, "x_scale")
+    stride_bs = _get_scale_stride(w_scale, N, "w_scale")
 
     assert backend in (
         "triton",
@@ -348,6 +358,8 @@ def gemm_a8w8_preshuffle(
             w.stride(1),
             y.stride(0),
             y.stride(1),
+            stride_as,
+            stride_bs,
             bias is not None,
             NUM_XCDS=get_num_xcds(),
             NUM_WARPS=config["num_warps"],
@@ -389,6 +401,8 @@ def gemm_a8w8_preshuffle(
         0 if config["NUM_KSPLIT"] == 1 else y_pp.stride(0),
         y.stride(0) if config["NUM_KSPLIT"] == 1 else y_pp.stride(1),
         y.stride(1) if config["NUM_KSPLIT"] == 1 else y_pp.stride(2),
+        stride_as,
+        stride_bs,
         (bias is not None) and (config["NUM_KSPLIT"] == 1),
         **config,
         NUM_XCDS=get_num_xcds(),
