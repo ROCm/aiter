@@ -356,11 +356,12 @@ def mhc_res_unshuffle(shuffled: torch.Tensor, ks: int | None = None) -> torch.Te
 
 @functools.lru_cache(maxsize=1024)
 def _mhc_pre_deterministic_splitk(hc_hidden_size: int) -> tuple[int, int]:
-    """(split_k, tile_k) from the shape alone. 16 splits of tile_k 64 ran batch-
-    invariant and as fast as the token-count choice at hc_mult 4, hidden 4096."""
+    """(split_k, tile_k) from the shape alone. Every fixed split ran batch-invariant;
+    64 of tile_k 64 is within ~10% of the token-count choice from 1 to 4,096 tokens
+    at hc_mult 4, hidden 4096 and 7168 (MI350X)."""
     prefetch_stages = 2
     tile_k = 64
-    for splitk in (16, 8, 4, 2, 1):
+    for splitk in (64, 32, 16, 8, 4, 2, 1):
         if (
             hc_hidden_size % (splitk * tile_k) == 0
             and hc_hidden_size // splitk >= tile_k * prefetch_stages
