@@ -1098,9 +1098,9 @@ eligible fused stage-1 launchers. Its first eager collective still runs in the
 original order on all ranks. Bias dtypes are known only at a forward, so a
 biased call compiles its GEMMs at its first eager launch, as before. Nothing
 runs per forward. A failed preload is logged once and its kernels compile at
-first use; it raises under strict mode. On a warm cache the grouped GEMMs load
-from the AOT cache; the other launchers are traced again in each process
-(FlyDSL's disk cache spares their compile), since they are not AOT entries.
+first use; it raises under strict mode. These launchers, the EP-scatter
+grouped GEMMs included, are not AOT entries: each process traces them again
+(FlyDSL's disk cache spares their compile).
 The activation builders of `moe_kernels.py`
 (`silu_and_mul_fq`, `swiglu_and_mul`: split-K stage 1 and the CK-Tile stage 1
 of an interleaved a8w4 call reach them) go through the caches

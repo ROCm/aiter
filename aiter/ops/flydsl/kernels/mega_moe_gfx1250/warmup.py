@@ -34,19 +34,19 @@ def recv_bounds(config):
             if blocks != previous:
                 edges.add(n)
                 previous = blocks
-        # A compact bound can split a power-of-two bucket anywhere, including
-        # consecutive rows that a fixed sampling stride would miss entirely.
-        for row in grouped._load_grouped_config_rows():
-            try:
-                edges.add(int(float(row["token"])))
-            except (KeyError, ValueError, TypeError, OverflowError):
-                continue
     else:
         from aiter.jit.utils.chip_info import get_cu_num
 
         edges.update(
             grouped.grouped_token_edges(config.topk, config.hidden_dim, get_cu_num())
         )
+    # A grouped CSV row can split a power-of-two bucket anywhere, including
+    # consecutive rows that a fixed sampling stride would miss entirely.
+    for row in grouped._load_grouped_config_rows():
+        try:
+            edges.add(int(float(row["token"])))
+        except (KeyError, ValueError, TypeError, OverflowError):
+            continue
     edges.add(cap)  # a non-power-of-two capacity
     return [n for n in token_points(None, cap, extra_edges=edges) if n]
 
