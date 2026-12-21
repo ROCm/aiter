@@ -1,34 +1,96 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Time of fused_qk_norm_mrope (us) for 4 Q + 1 K heads and 16 Q + 2 K heads."""
+"""Time of fused_qk_norm_mrope for 4 Q + 1 K heads and 16 Q + 2 K heads."""
 
-import pandas as pd
+import triton
 
-from aiter import logger
 from aiter.ops.triton.fusions.fused_qk_norm_mrope import fused_qk_norm_mrope
-from aiter.test_common import run_perftest
+from op_tests.op_benchmarks.triton.utils.argparse import (
+    get_do_bench_graph_kwargs,
+    get_parser,
+    get_rot_bufs_kwargs,
+    override_parser_action,
+)
+from op_tests.op_benchmarks.triton.utils.benchmark_utils import get_caller_name_no_ext
+from op_tests.op_benchmarks.triton.utils.rotating_buffer_bench import (
+    RotatingBufferBench,
+)
 from op_tests.triton_tests.fusions.test_fused_qk_norm_mrope import make_inputs
 
 TOKEN_COUNTS = [1, 16, 64, 256, 1024, 4096, 16384]
 HEAD_COUNTS = [(4, 1), (16, 2)]
+KEYS = [
+    "q",
+    "k",
+    "q_weight",
+    "k_weight",
+    "eps",
+    "positions",
+    "cos",
+    "sin",
+    "mrope_section",
+]
 
 
-def main():
-    results = []
-    for q_heads, k_heads in HEAD_COUNTS:
-        for num_tokens in TOKEN_COUNTS:
-            inputs = make_inputs(num_tokens, q_heads, k_heads)
-            # The first timing of new inputs is too high. Run once and drop it.
-            run_perftest(fused_qk_norm_mrope, **inputs, num_rotate_args=4)
-            _, us = run_perftest(fused_qk_norm_mrope, **inputs, num_rotate_args=4)
-            results.append(
-                {"Hq": q_heads, "Hk": k_heads, "T": num_tokens, "us": round(us, 2)}
-            )
-    logger.info(
-        "fused_qk_norm_mrope (us):\n%s",
-        pd.DataFrame(results).to_markdown(index=False),
+def run_benchmark(args):
+    if args.shape is not None:
+        x_vals = [list(args.shape)]
+    else:
+        x_vals = [[t, hq, hk] for hq, hk in HEAD_COUNTS for t in TOKEN_COUNTS]
+    ylabel = "Time_(us)" if args.metric == "time" else "Bandwidth_(GB/s)"
+    benchmark = triton.testing.Benchmark(
+        x_names=["T", "Hq", "Hk"],
+        x_vals=x_vals,
+        line_arg="unit",
+        line_vals=[ylabel],
+        line_names=[""],
+        styles=[("green", "-")],
+        ylabel=ylabel,
+        plot_name=get_caller_name_no_ext(),
+        args={"metric": args.metric},
     )
+    bencher = RotatingBufferBench.from_dict(
+        {**get_rot_bufs_kwargs(args), **get_do_bench_graph_kwargs(args)}
+    )
+
+    @triton.testing.perf_report([benchmark])
+    def bench_fused_qk_norm_mrope(T, Hq, Hk, metric, **kwargs):
+        def gen():
+            inputs = make_inputs(T, Hq, Hk)
+            return tuple(inputs[key] for key in KEYS)
+
+        bencher.build_pool([gen], [KEYS])
+        ms = bencher.bench(fused_qk_norm_mrope)
+        if metric == "time":
+            return ms * 1e3
+        # Q and K rows in and out (bf16), and the 3 positions of each token.
+        mem = 2 * T * (Hq + Hk) * 256 * 2 + 3 * T * 8
+        return mem / (ms * 1e-3) * 1e-9
+
+    bench_fused_qk_norm_mrope.run(save_path="." if args.o else None, print_data=True)
+
+
+def parse_args(args: list[str] | None = None):
+    parser = get_parser(kernel_name="fused_qk_norm_mrope")
+    parser.add_argument(
+        "--shape",
+        type=int,
+        nargs=3,
+        metavar=("T", "Hq", "Hk"),
+        help="tokens, Q heads and K heads to benchmark",
+    )
+    override_parser_action(
+        parser, action="--metric", choices=["time", "bandwidth"], default="time"
+    )
+    parser.add_argument(
+        "-o", action="store_true", help="Write performance results to CSV file"
+    )
+    return parser.parse_args(args=args)
+
+
+def main(args: list[str] | None = None) -> None:
+    run_benchmark(parse_args(args=args))
 
 
 if __name__ == "__main__":
