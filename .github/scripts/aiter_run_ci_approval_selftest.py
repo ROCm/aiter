@@ -185,6 +185,7 @@ def run_ci_label_event(actor: str) -> dict[str, object]:
 def commit(
     parents: list[str],
     *,
+    message: str = "Merge branch 'main' into feature",
     verified: bool = True,
     committer_name: str = "GitHub",
     committer_email: str = "noreply@github.com",
@@ -192,7 +193,7 @@ def commit(
     return {
         "parents": [{"sha": parent} for parent in parents],
         "commit": {
-            "message": "Merge branch 'main' into feature",
+            "message": message,
             "committer": {"name": committer_name, "email": committer_email},
             "verification": {
                 "verified": verified,
@@ -229,6 +230,32 @@ def scenarios() -> list[dict[str, object]]:
                 "removeLabelCalls": 0,
                 "descriptionIncludes": "refreshed from @maintainer",
             },
+        },
+        {
+            "name": "trusted update-branch parents refresh despite nonstandard message",
+            "actor": "author",
+            "payload": base_payload("synchronize", before="old-head"),
+            "live": live_pr(),
+            "timeline": [run_ci_label_event("maintainer")],
+            "permissions": {"maintainer": "write"},
+            "headCommit": commit(
+                ["old-head", "base"], message="Merge main into feature"
+            ),
+            "expect": {
+                "statusCalls": 1,
+                "removeLabelCalls": 0,
+                "descriptionIncludes": "refreshed from @maintainer",
+            },
+        },
+        {
+            "name": "trusted update branch without active run-ci event skips refresh",
+            "actor": "author",
+            "payload": base_payload("synchronize", before="old-head"),
+            "live": live_pr(),
+            "timeline": [],
+            "permissions": {"maintainer": "write"},
+            "headCommit": commit(["old-head", "base"]),
+            "expect": {"statusCalls": 0, "removeLabelCalls": 0},
         },
         {
             "name": "ordinary push removes run-ci",
