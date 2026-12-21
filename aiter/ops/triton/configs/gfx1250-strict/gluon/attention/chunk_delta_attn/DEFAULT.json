@@ -1,7 +1,7 @@
 {
     "k1_prepare_gluon": {
         "num_warps": 4,
-        "waves_per_eu": 7
+        "waves_per_eu": 5
     },
     "k2_ab_fused_gluon_wide": {
         "BW": 128,
