@@ -1,0 +1,52 @@
+# The review-pr skill's own tests: pure logic, no GPU, no self-hosted runner.
+name: review-pr selftest
+
+on:
+  pull_request:
+    paths:
+      - '.claude/skills/review-pr/**'
+      - '.claude/skills/validate-kernel-pr/**'
+      - '.github/workflows/review-pr-selftest.yml'
+      - 'REVIEW.md'
+      # The review depth reads review-depth=data from it (_aiter_triage.py is_data).
+      - '.gitattributes'
+  push:
+    branches: [main]
+    paths:
+      - '.claude/skills/review-pr/**'
+      - '.claude/skills/validate-kernel-pr/**'
+      - '.github/workflows/review-pr-selftest.yml'
+      - 'REVIEW.md'
+      # The review depth reads review-depth=data from it (_aiter_triage.py is_data).
+      - '.gitattributes'
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.10"
+
+      - name: Install test deps
+        run: python3 -m pip install --quiet pytest jsonschema pyyaml
+
+      - name: fetch.sh against a local "GitHub"
+        run: bash .claude/skills/review-pr/_livefetch_test.sh .claude/skills/review-pr
+
+      # GH_TOKEN and REVIEW_PR_RENDER_REQUIRED: _panel_test.py's github_renders case asks
+      # GitHub's renderer (gh api markdown, nothing posted) and does not skip here.
+      - name: Unit tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_PR_RENDER_REQUIRED: "1"
+        run: python3 -m pytest .claude/skills/review-pr/*_test.py .claude/skills/validate-kernel-pr/tests/ -v

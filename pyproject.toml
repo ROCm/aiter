@@ -35,11 +35,11 @@ target-version = "py310"
 # against the root-relative path, so the setuptools output directory stays
 # excluded while aiter/dist/ is now checked (+348 pre-existing findings).
 exclude = [
-    # The review bot's tooling. It is not part of the package, and this repo's style tools have
-    # never seen it: `.gitignore` hid `.claude/` wholesale, and both ruff and black skip what git
-    # ignores. Narrowing that ignore -- so a new skill file can actually be committed instead of
-    # vanishing silently -- must not also drag an unrelated 174-finding burndown into every PR
-    # that touches the bot. The skill has its own check (review-bot-selftest.yml).
+    # Claude Code skills. They are not part of the package, and this repo's style tools have
+    # never seen them: `.gitignore` hid `.claude/` wholesale, and both ruff and black skip what
+    # git ignores. Narrowing that ignore -- so a new skill file can actually be committed instead
+    # of vanishing silently -- must not also drag an unrelated burndown into every PR that
+    # touches a skill. The review-pr skill has its own check (review-pr-selftest.yml).
     ".claude",
     ".bzr",
     ".direnv",

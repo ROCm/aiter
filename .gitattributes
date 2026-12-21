@@ -1,2 +1,23 @@
 *.csv text eol=lf
 tests/moe_dispatch/golden/*.jsonl.gz diff=gzip
+# review-depth=data: the file holds data or configuration, not code. The review-pr
+# skill's depth (.claude/skills/review-pr/_aiter_triage.py is_data) reads a change to
+# one as no code; any other product file that is not Python, binary or not, reads as
+# code it cannot parse (Deep). Read from the PR's merge base, so a PR does not declare
+# its own files data.
+*.csv review-depth=data
+*.json review-depth=data
+*.jsonl review-depth=data
+*.yaml review-depth=data
+*.yml review-depth=data
+*.yml.in review-depth=data
+*.toml review-depth=data
+*.lock review-depth=data
+*.png review-depth=data
+*.svg review-depth=data
+LICENSE review-depth=data
+LICENSE-APACHE review-depth=data
+NOTICE review-depth=data
+.gitignore review-depth=data
+.dockerignore review-depth=data
+.gitkeep review-depth=data
