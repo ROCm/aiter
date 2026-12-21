@@ -167,11 +167,19 @@ class TestFmoeTuneDispatch(unittest.TestCase):
             got["default_device"] = kwargs.get("default_device")
             return []
 
+        # The fake tasks carry no shape, so record the sizing instead of doing it.
+        sized = []
+
+        def with_working_set(task, used=None, rows=None):
+            sized.append(task)
+            return task
+
         cleaned = {k: v for k, v in os.environ.items() if k not in _TUNER_ENV}
         cleaned.update(env or {})
         with (
             mock.patch.object(self.fused_moe, "get_gfx", return_value=gfx),
             mock.patch.object(self.fused_moe, "mp_tuner", fake_mp),
+            mock.patch.object(self.tuner, "with_working_set", with_working_set),
             mock.patch.dict(os.environ, cleaned, clear=True),
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.ExitStack() as stack,
@@ -181,6 +189,7 @@ class TestFmoeTuneDispatch(unittest.TestCase):
             out = self.tuner.tune(frame, None, self.args)
         if "default_device" in got:
             self.assertEqual(got["default_device"], "cuda")
+            self.assertEqual(sized, got["tasks"])
         return out, calls, got
 
     def info(
