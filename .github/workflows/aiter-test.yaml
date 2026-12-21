@@ -231,7 +231,8 @@ jobs:
           CHECK_SIGNAL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
   build_aiter_wheels:
-    name: Build Aiter wheel (ROCm 7.2.4) / py${{ matrix.python_version }}
+    # The arch expression mirrors GPU_ARCH_LIST; job names cannot read env.
+    name: Build Aiter wheel (ROCm 7.2.4) / py${{ matrix.python_version }} ${{ (!github.event.pull_request || contains(github.event.pull_request.labels.*.name, 'ci:mi300x') || github.event.label.name == 'ci:mi300x') && 'gfx942;gfx950' || 'gfx950' }}
     if: >-
       needs.ci-gate.outputs.should_run == 'true' &&
       (needs.detect_aiter_test_scope.outputs.run_tests == 'true' ||

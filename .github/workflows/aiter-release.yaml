@@ -158,9 +158,10 @@ jobs:
     uses: ./.github/workflows/ci-config.yaml
 
   build_whl_package:
-    name: py${{ matrix.python_version }}
+    name: py${{ matrix.python_version }} ${{ inputs.gpu_archs || github.event.inputs.gpu_archs }}
     needs: ci_config
-    runs-on: ${{ inputs.runner || github.event.inputs.runner }}
+    # A disabled Python version skips every step; keep it off the build runners.
+    runs-on: ${{ matrix.build_enabled && (inputs.runner || github.event.inputs.runner) || 'ubuntu-latest' }}
     permissions:
       id-token: write
       contents: read
