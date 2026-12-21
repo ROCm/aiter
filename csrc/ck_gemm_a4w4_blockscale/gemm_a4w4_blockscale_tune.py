@@ -127,8 +127,10 @@ def generate_data(m, n, k, seed, device="cuda", dtype=dtypes.bf16):
 
 
 def opus_candidates(M, N, K):
-    """gfx950 OPUS a4w4 kids as {instance name: local kid}; tuned rows store both."""
+    """gfx950 OPUS a4w4 kids as {instance name: (local kid, splitK)}; tuned rows
+    store all three. splitK is the K segments the kid picks (1: no split)."""
     from aiter.ops.opus._arch import _device_arch_and_cu
+    from aiter.ops.opus.gemm_op_a4w4 import _a4w4_bpreshuffle_plan
     from csrc.opus_gemm.opus_gemm_common import A4W4_BPRESHUFFLE_TAGS, get_registry
 
     if min(M, N, K) <= 0 or N % 16 or K % 256:
@@ -138,9 +140,16 @@ def opus_candidates(M, N, K):
         registry = get_registry("a4w4", gfx, cu_num)
     except ValueError:  # no OPUS a4w4 table for this CU count (e.g. a CPX partition)
         return {}
+
+    def split_k(kid):
+        try:
+            return _a4w4_bpreshuffle_plan(gfx, cu_num, kid, M, N, K, 1, 0)[0]
+        except ValueError:  # the kid does not run this shape: its candidate fails
+            return 1
+
     # The namespace also holds the layout="plain" kids, which gemm_a4w4 cannot run.
     return {
-        inst.name: kid
+        inst.name: (kid, split_k(kid))
         for kid, inst in sorted(registry.items())
         if inst.kernel_tag in A4W4_BPRESHUFFLE_TAGS
     }
@@ -538,8 +547,8 @@ class GemmA4W4BlockScaleTuner(GemmCommonTuner):
             for candidate_id, name in enumerate(
                 preshuffle_candidates(M, N, K, backends, useSplitK)
             ):
-                kernel_id = opus_kids.get(name, 100000 + candidate_id)
-                info = ((gfx, cu_num, M, N, K), kernel_id, 0, name)
+                kernel_id, split_k = opus_kids.get(name, (100000 + candidate_id, 0))
+                info = ((gfx, cu_num, M, N, K), kernel_id, split_k, name)
                 task.append(
                     (
                         info,

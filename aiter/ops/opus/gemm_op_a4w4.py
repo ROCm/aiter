@@ -70,9 +70,11 @@ through ``opus_gemm`` / ``opus_bmm`` (``family="a4w4"``, ``layout="plain"``) or
 
 * ``XQ``: [M, K/2] (or [batch, M, K/2]) fp4x2, row-major.
 * ``WQ``: [N, K/2] (or [batch, N, K/2]) fp4x2 in ``shuffle_weight(w, layout=(16, 16))``.
-* ``x_scale`` / ``w_scale``: 1x32 e8m0 in the ``e8m0_shuffle`` layout, 2D
-  [batch * rows, cols] or 3D [batch, rows, cols], rows >= M / N padded to 32
-  (a multiple of 32), cols = K/32 padded to 8.
+* ``x_scale`` / ``w_scale``: 1x32 e8m0 (or uint8) in the ``e8m0_shuffle`` layout,
+  [rows, cols] per batch with rows >= M / N padded to 32 (a multiple of 32) and
+  cols = K/32 padded to 8: 2D [rows, cols] for ``opus_gemm`` and 3D
+  [batch, rows, cols] for ``opus_bmm`` (the rank of XQ, as in every OPUS family).
+  Only the raw C++ entry also takes the batches flattened, 2D [batch * rows, cols].
 
 Any M; N % 16 == 0; K % 256 == 0. Output bf16 [M, N] (or [batch, M, N]). A kid
 needs the same tile ranges as a plain one (:func:`_tile_ranges_fit`), checked by
@@ -260,14 +262,17 @@ def _splitk_partials_fit(
     return 4 * S * batch * _splitk_padded(B_M, B_N, M, N) <= _SPLITK_PARTIAL_BYTES_MAX
 
 
-def _check_a4w4_shape(M: int, N: int, K: int, batch: int) -> None:
-    """Reject a shape no a4w4 plain kid runs (the C++ entry repeats these checks)."""
+def _check_a4w4_shape(M: int, N: int, K: int, batch: int, n_align: int = 8) -> None:
+    """Reject a shape no a4w4 kid of the layout runs (the C++ entry repeats these
+    checks); ``n_align`` is 8 for plain and 16 for bpreshuffle."""
     if M < 1 or batch < 1:
         raise ValueError(
             f"OPUS a4w4 needs M >= 1 and batch >= 1, got M={M} batch={batch}"
         )
-    if N < 8 or N % 8:
-        raise ValueError(f"OPUS a4w4 needs N to be a positive multiple of 8, got N={N}")
+    if N < n_align or N % n_align:
+        raise ValueError(
+            f"OPUS a4w4 needs N to be a positive multiple of {n_align}, got N={N}"
+        )
     if K < 256 or K % 256:
         raise ValueError(
             f"OPUS a4w4 needs K to be a positive multiple of 256, got K={K}"
@@ -349,6 +354,7 @@ def _a4w4_bpreshuffle_plan(
     Split-K .co kids with split_k = 0 pick S: the largest of {8, 4, 2} with
     tiles * S <= CUs and K a multiple of S * 256 (whole K tiles per segment).
     """
+    _check_a4w4_shape(M, N, K, batch, 16)
     inst = get_kernel_instance(arch, A4W4_FAMILY, kid, torch.bfloat16, cu_num=cu_num)
     if inst is None:
         raise ValueError(

@@ -352,13 +352,20 @@ def gemm_a4w4_fake(
 
 @functools.cache
 def _opus_a4w4_kid(name, gfx, cu_num):
-    from csrc.opus_gemm.opus_gemm_common import A4W4_BPRESHUFFLE_TAGS, get_registry
+    from csrc.opus_gemm.opus_gemm_common import (
+        A4W4_BPRESHUFFLE_TAGS,
+        a4w4_bpreshuffle_co_kernels_declared,
+        get_registry,
+    )
 
     # gemm_a4w4 passes bpreshuffle operands: the layout="plain" kids of the same
     # namespace are not valid tuned rows.
     for kid, inst in get_registry("a4w4", gfx, cu_num).items():
         if inst.name == name and inst.kernel_tag in A4W4_BPRESHUFFLE_TAGS:
             return kid, inst
+    # A declared .co kid without its image (the registry drops it) cannot launch.
+    if any(i.name == name for i in a4w4_bpreshuffle_co_kernels_declared.values()):
+        return None
     raise ValueError(f"Invalid tuned OPUS a4w4 kernel {name!r}")
 
 
@@ -388,17 +395,28 @@ def _gemm_a4w4_opus(A, B, A_scale, B_scale, out, name, split_k=0):
         and B_scale.shape[0] % 32 == 0
         and A_scale.shape[0] >= m
         and B_scale.shape[0] >= n
+        and max(A_scale.shape[0], B_scale.shape[0]) < 2**31
     ):
         return None
     from .opus._arch import _device_arch_and_cu
+    from .opus.gemm_op_a4w4 import _a4w4_bpreshuffle_plan
 
     # The row was looked up for (get_gfx(), get_cu_num()); decline when A lives
     # on a device the row was not tuned for.
     gfx, cu_num = _device_arch_and_cu(A.device)
     if (gfx, cu_num) != (get_gfx(), get_cu_num()):
         return None
-    # A row tuned at a padded M also serves the smaller M that pad up to it.
-    kid, _ = _opus_a4w4_kid(name, gfx, cu_num)
+    # A row tuned at a padded M also serves the smaller M that pad up to it. A kid
+    # without its .co image and a shape the planner rejects for the kid (int32
+    # dims, tile and scale ranges, launch grid, split-K) decline too.
+    found = _opus_a4w4_kid(name, gfx, cu_num)
+    if found is None:
+        return None
+    kid, _ = found
+    try:
+        _a4w4_bpreshuffle_plan(gfx, cu_num, kid, m, n, k, 1, split_k)
+    except ValueError:
+        return None
     from .opus import opus_gemm
 
     # out is padded to 32 rows; the kernel writes the first m. The scales go in as

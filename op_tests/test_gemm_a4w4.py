@@ -1539,8 +1539,8 @@ def opus_a4w4_kid_sweep(dtype=dtypes.bf16):
     A tuned row also serves the smaller M that pad up to it, so each kid runs
     M below one tile, at +-1 of a 16-row block, of half a tile and of one / one
     and a half / two tiles, plus 3 tiles + 17 rows; N has a partial last tile.
-    The tuned CSV always has splitK=0, so the split-K and small-tile kids also
-    run split_k=2. Rows past M of the output must stay untouched.
+    Only one row of the tuned CSV splits K, so the split-K and small-tile kids
+    also run split_k=2. Rows past M of the output must stay untouched.
     """
     from aiter.ops.opus import opus_gemm
 
@@ -1673,12 +1673,15 @@ def check_bpreshuffle_launch_limits():
     launch: a small-tile grid over the limit in y / z (also unsplit, which the
     split-K reduce limit on batch * M does not cover), a tile of A / B / C or the
     scale range of a small-tile kid over 2 GiB, more than 2^31 - 1 .co blocks."""
-    from aiter.ops.gemm_op_a4w4 import _gemm_a4w4_preshuffle
+    from unittest import mock
+
+    from aiter.ops.gemm_op_a4w4 import _gemm_a4w4_preshuffle, _opus_a4w4_kid
     from aiter.ops.opus import opus_bmm
     from aiter.ops.opus.gemm_op_a4w4 import (
         _a4w4_bpreshuffle_plan,
         _opus_gemm_a4w4_bpreshuffle_launch_raw,
     )
+    from csrc.opus_gemm import opus_gemm_common
 
     try:
         kids = _bpreshuffle_kids()
@@ -1694,6 +1697,16 @@ def check_bpreshuffle_launch_limits():
     grid, span, scales = "launch grid needs", "2 GiB buffer range", "scales of one tile"
     for kid, inst in sorted(kids.items()):
         bm, bn = inst.B_M, inst.B_N
+        # The shape bounds of the C++ entry, before a split-K workspace is sized.
+        for m, n, k, batch in [
+            (0, 16, 256, 1),
+            (1, 16, 256, 0),
+            (1, 8, 256, 1),
+            (1, 16, 257, 1),
+            (1, 16, 0, 1),
+            (2**31, 16, 256, 1),
+        ]:
+            _raises("OPUS a4w4 needs", plan, kid, m, n, k, batch, 0)
         # One tile of A / B / C: max(B_M, B_N) * K / 2 and 2 * B_M * N below 2^31.
         k_max = (2**31 - 1) // max(bm, bn) * 2 // 256 * 256
         n_max = (2**31 - 1) // (2 * bm) // 256 * 256
@@ -1704,7 +1717,7 @@ def check_bpreshuffle_launch_limits():
         if inst.kernel_tag != small:
             # .co kids launch on grid.x, one block per tile (and K segment).
             assert plan(kid, bm, bn, 256, 2**31 - 1, 1) == (1, 0)
-            _raises("blocks", plan, kid, bm, bn, 256, 2**31, 1)
+            _raises("blocks", plan, kid, 2 * bm, bn, 256, 2**31 - 1, 1)
             continue
         # Small-tile grid (tiles of N, tiles of M, batch * split_k): y, z <= 65536.
         assert plan(kid, 65536 * bm, bn, 256, 1, 0) == (1, 0)
@@ -1828,6 +1841,27 @@ def check_bpreshuffle_launch_limits():
         ref.float(), y[0].float(), msg="gemm_a4w4, OPUS row, int8 scales"
     )
     assert err == 0, f"gemm_a4w4, OPUS row, int8 scales: {err:.2%} off the reference"
+    # The OPUS adapter of gemm_a4w4 declines (-> CK/ASM fallback), with no launch,
+    # a shape the planner rejects for the row's kid and a row whose .co image is
+    # absent (the registry drops such a kid).
+    xq, wq, y, xs, ws = operands(1, 65536 * inst.B_M + 1, inst.B_N, 256)
+    assert _gemm_a4w4_preshuffle(xq[0], wq[0], xs[0], ws[0], y[0], inst.name) is None
+    assert bool(y.isnan().all()), "a declined OPUS row wrote Y"
+    co_kid, co_inst = min((k, i) for k, i in kids.items() if i.kernel_tag != small)
+    registry = opus_gemm_common.get_registry
+
+    def without_co_kid(*args, **kwargs):
+        return {k: i for k, i in registry(*args, **kwargs).items() if k != co_kid}
+
+    xq, wq, y, xs, ws = operands(1, 32, co_inst.B_N, 256)
+    _opus_a4w4_kid.cache_clear()
+    with mock.patch.object(opus_gemm_common, "get_registry", without_co_kid):
+        assert (
+            _gemm_a4w4_preshuffle(xq[0], wq[0], xs[0], ws[0], y[0], co_inst.name)
+            is None
+        )
+    _opus_a4w4_kid.cache_clear()
+    assert bool(y.isnan().all()), "a declined OPUS row wrote Y"
     aiter.logger.info("opus a4w4 bpreshuffle launch limits: rejected before launch")
 
 

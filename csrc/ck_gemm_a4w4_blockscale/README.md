@@ -51,6 +51,8 @@ FP16 there. Those that replaced an ASM kernel have no fallback: ASM writes BF16 
 too, and a call OPUS declines (a bias, for example) runs the default ASM path. The
 tuner writes both columns: a shape won by OPUS keeps the CK choice of the row it
 replaces (or the CK fallback that row already carried), and any other winner has none.
+`splitK` of an OPUS row is the launcher's `split_k`, not a log2: the number of K
+segments the kid ran the shape in during the tune, 1 when it does not split K.
 `op_tests/test_gemm_a4w4.py` runs every row with a CK fallback through
 `gemm_a4w4(..., dtype=torch.float16)` at its own M and at a padded M, with the
 default table discovery and with `AITER_CONFIG_GEMM_A4W4` naming the main CSV.
