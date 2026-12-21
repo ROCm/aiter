@@ -203,6 +203,7 @@ AOT_CACHES = {
             "kernels/dpp_utils.py",
             "kernels/gemm_hooks.py",
             "kernels/communication_ops_utils.py",
+            "kernels/act.py",
         ),
     },
     "mxscale_preshuffle_gemm": {
