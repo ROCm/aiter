@@ -813,6 +813,85 @@ def _mla_sparse_prefill_native(
     ``backend`` argument. ``out`` is written in place when given and returned
     either way, so a provider that allocates must still return what it wrote.
     """
+    # The accepted eager prefill scope keeps contiguous Q/O TDM and
+    # one QK chain. CSR row lengths remain device-side runtime values.
+    if (
+        num_kv_splits is None
+        and q.shape == (1024, 64, 512)
+        and kv_indices_prefix.numel() == 1024 * 128
+        and kv_indices_extend.numel() == 1024 * 128
+        and os.getenv("AITER_FLYDSL_SPARSE_MLA") == "1"
+        and get_gfx_runtime() == "gfx1250"
+        and q.is_cuda
+        and q.dtype == torch.bfloat16
+        and attn_sink is not None
+        and attn_sink.shape == (64,)
+        and attn_sink.dtype == torch.float32
+        and unified_kv.ndim == 2
+        and kv.ndim == 2
+    ):
+        device = q.device
+        prefix_shape, extend_shape = unified_kv.shape, kv.shape
+        if (
+            prefix_shape[1] == 512
+            and extend_shape[1] == 512
+            and min(prefix_shape[0], extend_shape[0]) > 0
+            and unified_kv.dtype == torch.bfloat16
+            and kv.dtype == torch.bfloat16
+            and min(kv_indptr_prefix.numel(), kv_indptr_extend.numel()) >= 1025
+            and (out is None or (out.shape == q.shape and out.dtype == q.dtype))
+            and all(
+                tensor.ndim == 1 and tensor.dtype == torch.int32
+                for tensor in (
+                    kv_indices_prefix,
+                    kv_indptr_prefix,
+                    kv_indices_extend,
+                    kv_indptr_extend,
+                )
+            )
+            and all(
+                tensor.device == device and tensor.is_contiguous()
+                for tensor in (
+                    q,
+                    unified_kv,
+                    kv_indices_prefix,
+                    kv_indptr_prefix,
+                    kv,
+                    kv_indices_extend,
+                    kv_indptr_extend,
+                    attn_sink,
+                    out if out is not None else q,
+                )
+            )
+        ):
+            from .flydsl.kernels.sparse_mla_prefill_io import (
+                build_prefill_io_sparse_mla,
+            )
+            from .flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
+
+            with torch.cuda.device(device):
+                if out is None:
+                    out = torch.empty_like(q)
+                _run_compiled(
+                    build_prefill_io_sparse_mla(device.index, 512, 64),
+                    q,
+                    unified_kv,
+                    kv_indices_prefix,
+                    kv_indptr_prefix,
+                    kv,
+                    kv_indices_extend,
+                    kv_indptr_extend,
+                    attn_sink,
+                    out,
+                    float(softmax_scale),
+                    1024,
+                    attn_sink,
+                    prefix_shape[0],
+                    extend_shape[0],
+                    current_stream_arg(device),
+                )
+                return out
+
     # Short eager launches expose the generic dispatcher's repeated shape reads.
     # Keep the full input contract, but resolve this accepted scope once.
     if (
