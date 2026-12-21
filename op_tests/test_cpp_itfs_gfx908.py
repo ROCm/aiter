@@ -1,10 +1,23 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import importlib
+import sys
+from pathlib import Path
+
 import pytest
 
-from csrc.cpp_itfs import utils as cpp_itfs_utils
-from csrc.cpp_itfs.pa import pa, pa_ragged, pa_v1
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if (REPO_ROOT / "csrc").is_dir():
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+else:
+    importlib.import_module("aiter.jit.core")
+
+cpp_itfs_utils = importlib.import_module("csrc.cpp_itfs.utils")
+pa = importlib.import_module("csrc.cpp_itfs.pa.pa")
+pa_ragged = importlib.import_module("csrc.cpp_itfs.pa.pa_ragged")
+pa_v1 = importlib.import_module("csrc.cpp_itfs.pa.pa_v1")
 
 
 @pytest.fixture(autouse=True)
@@ -118,3 +131,7 @@ def test_validate_pa_archs_allows_supported_cdna2_plus(monkeypatch):
         assert pa.validate_pa_archs("paged_attention_rocm", check_runtime=True) == [
             arch
         ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
