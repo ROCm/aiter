@@ -207,7 +207,8 @@ class MegaKernel:
         if t.get("ep4") == "iod" and bp1 and bp2:
             # A model loaded before enabling the megakernel can still use
             # the native placed reader. X1 vetoes a move from/to such a rank.
-            ready = tab1.numel() == 96 * 9 * 16 and tab2.numel() == 96 * 10 * 16
+            epr = self.config.experts_per_rank
+            ready = tab1.numel() == epr * 9 * 16 and tab2.numel() == epr * 10 * 16
             placed = (*placed, ready)
         return (tab1, tab2), placed
 

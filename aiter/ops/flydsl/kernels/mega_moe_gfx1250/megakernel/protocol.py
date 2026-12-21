@@ -637,9 +637,12 @@ def bind_protocol(kc):
         if const_expr(COMPACT):
             # After unpacking, expert e = lane + 32 j is entry e.
             if const_expr(SPLIT):  # noqa: SIM102 - preserve DSL staging
-                if lane == fx.Int32(1):
-                    # Word 97 follows the 96 native counts and the shard.
-                    comm_ops.store_i32_lds(fx.Int64(bc + fx.Int32(24)), pkw[3])
+                cmd_e = EPR + 1
+                if lane == fx.Int32(cmd_e % WAVE):
+                    # Word EPR+1 follows the native counts and the shard.
+                    comm_ops.store_i32_lds(
+                        fx.Int64(bc + fx.Int32(24)), pkw[cmd_e // WAVE]
+                    )
             cnts = [
                 fx.Int32(
                     (lane + fx.Int32(j * WAVE) < fx.Int32(PLAN_EPR)).select(
@@ -903,19 +906,23 @@ def gemm_queue(kc, n_mt):
     rsrc_actl = kc.rsrc_actl
     SLOT_DECODE = bool(kc.PEER_CLOSE and not COMPACT)
     if const_expr(SLOT_DECODE):
-        # Three register lookups cover all 96 local experts. A count is
-        # bounded by 4 * 128 and the endpoint by 96 * 16.
+        # Register lookups cover all local experts (3 chunks for EPR=96,
+        # 2 chunks for EPR=48). A count fits in 12 bits (< 4096) and the
+        # endpoint in the upper 20 bits.
+        slot_ch = (EPR + WAVE - 1) // WAVE
         slot_ends = []
-        for j in range_constexpr(3):
+        for j in range_constexpr(slot_ch):
             p = (lane + fx.Int32(j * WAVE)) * fx.Int32(4)
             end = fx.Int32(comm_ops.load_i32_lds(fx.Int64(lds_end + p)))
             count = fx.Int32(comm_ops.load_i32_lds(fx.Int64(lds_rows + p)))
-            slot_ends.append((end << fx.Int32(10)) | count)
+            slot_ends.append((end << fx.Int32(12)) | count)
     if const_expr(HALF):
-        # Four invariant packed endpoints per lane, including the helper
-        # at 96. No plan location changes while a CTA executes the queue.
+        # Invariant packed endpoints per lane (4 chunks for EP4 including the
+        # helper at 96; 2 chunks for EP8 EPR=48). No plan location changes
+        # while a CTA executes the queue.
+        half_ch = max(EPR_CH, (EPR + int(SPLIT) + WAVE - 1) // WAVE)
         ends = []
-        for j in range_constexpr(4):
+        for j in range_constexpr(half_ch):
             p = lds_end + (lane + fx.Int32(j * WAVE)) * fx.Int32(4)
             ends.append(fx.Int32(comm_ops.load_i32_lds(fx.Int64(p))))
     if const_expr(STREAM):
@@ -992,17 +999,25 @@ def gemm_queue(kc, n_mt):
         expert is the number of inclusive m-tile ends <= i."""
         e_ = fx.Int32(0)
         if const_expr(SLOT_DECODE):
-            for j in range_constexpr(3):
-                passed = (slot_ends[j] >> fx.Int32(10)) <= i
+            for j in range_constexpr(slot_ch):
+                e_j = lane + fx.Int32(j * WAVE)
+                passed = (e_j < fx.Int32(EPR)) & (
+                    (slot_ends[j] >> fx.Int32(12)) <= i
+                )
                 e_ = e_ + _popc_i32(fx.Int32(ballot(T.i32, passed)))
             e_ = _uniform(e_)
-            low = fx.Int32((e_ < fx.Int32(32)).select(slot_ends[0], slot_ends[1]))
-            word = fx.Int32((e_ < fx.Int32(64)).select(low, slot_ends[2]))
+            if const_expr(slot_ch == 2):
+                word = fx.Int32(
+                    (e_ < fx.Int32(32)).select(slot_ends[0], slot_ends[1])
+                )
+            else:
+                low = fx.Int32((e_ < fx.Int32(32)).select(slot_ends[0], slot_ends[1]))
+                word = fx.Int32((e_ < fx.Int32(64)).select(low, slot_ends[2]))
             pk = fx.Int32(
                 readlane(T.i32, arith.unwrap(word), arith.unwrap(e_ & fx.Int32(31)))
             )
-            count = pk & fx.Int32(1023)
-            end = pk >> fx.Int32(10)
+            count = pk & fx.Int32(4095)
+            end = pk >> fx.Int32(12)
             num = (count + fx.Int32(TM - 1)) // fx.Int32(TM)
             tile = e_ * fx.Int32(MT_PER_E) + i + num - end
             last = i + fx.Int32(1) == end
@@ -1014,15 +1029,34 @@ def gemm_queue(kc, n_mt):
             )
             return e_, tile, rows
         if const_expr(HALF):
-            # Count only the 96 native ends. If all are <= i, the helper
-            # owns i. Read its last-row count from the fourth chunk.
-            for j in range_constexpr(3):
-                passed = (ends[j] >> fx.Int32(8)) <= i
-                e_ = e_ + _popc_i32(fx.Int32(ballot(T.i32, passed)))
-            e_ = _uniform(e_)
-            low = fx.Int32((e_ < fx.Int32(32)).select(ends[0], ends[1]))
-            high = fx.Int32((e_ < fx.Int32(96)).select(ends[2], ends[3]))
-            packed = fx.Int32((e_ < fx.Int32(64)).select(low, high))
+            if const_expr(SPLIT):
+                # Count only the EPR native ends. If all are <= i, the helper
+                # owns i (at index EPR).
+                for j in range_constexpr(EPR_CH):
+                    e_j = lane + fx.Int32(j * WAVE)
+                    passed = (e_j < fx.Int32(EPR)) & ((ends[j] >> fx.Int32(8)) <= i)
+                    e_ = e_ + _popc_i32(fx.Int32(ballot(T.i32, passed)))
+                e_ = _uniform(e_)
+                if const_expr(half_ch == 2):
+                    packed = fx.Int32((e_ < fx.Int32(32)).select(ends[0], ends[1]))
+                else:
+                    low = fx.Int32((e_ < fx.Int32(32)).select(ends[0], ends[1]))
+                    high = fx.Int32((e_ < fx.Int32(96)).select(ends[2], ends[3]))
+                    packed = fx.Int32((e_ < fx.Int32(64)).select(low, high))
+            else:
+                for j in range_constexpr(half_ch):
+                    e_j = lane + fx.Int32(j * WAVE)
+                    passed = (e_j < fx.Int32(EPR)) & (
+                        (ends[j] >> fx.Int32(8)) <= i
+                    )
+                    e_ = e_ + _popc_i32(fx.Int32(ballot(T.i32, passed)))
+                e_ = _uniform(e_)
+                if const_expr(half_ch == 2):
+                    packed = fx.Int32((e_ < fx.Int32(32)).select(ends[0], ends[1]))
+                else:
+                    low = fx.Int32((e_ < fx.Int32(32)).select(ends[0], ends[1]))
+                    high = fx.Int32((e_ < fx.Int32(96)).select(ends[2], ends[3]))
+                    packed = fx.Int32((e_ < fx.Int32(64)).select(low, high))
             pk = fx.Int32(
                 readlane(T.i32, arith.unwrap(packed), arith.unwrap(e_ & fx.Int32(31)))
             )
@@ -1567,20 +1601,21 @@ def gemm_queue(kc, n_mt):
                 sent_word = fx.Int32(SENT_OFFSET // 4) + (
                     bid & fx.Int32(127)
                 ) * fx.Int32(32)
-                sent = fx.Vector(
-                    buffer_load(
-                        rsrc_actl,
-                        sent_word,
-                        vec_width=4,
-                        dtype=T.i32,
-                        cache_modifier=SCOPE_SYS | (1 << 31),
-                    )
-                )
                 ok = fx.Int32(1)
-                for s in range_constexpr(4):
-                    ok = ok & fx.Int32(
-                        (fx.Int32(sent[s]) == gen).select(fx.Int32(1), fx.Int32(0))
+                for chunk in range_constexpr(npes // 4):
+                    sent = fx.Vector(
+                        buffer_load(
+                            rsrc_actl,
+                            sent_word + fx.Int32(chunk * 4),
+                            vec_width=4,
+                            dtype=T.i32,
+                            cache_modifier=SCOPE_SYS | (1 << 31),
+                        )
                     )
+                    for s in range_constexpr(4):
+                        ok = ok & fx.Int32(
+                            (fx.Int32(sent[s]) == gen).select(fx.Int32(1), fx.Int32(0))
+                        )
                 landed = _uniform(ok)
         # go2 = 1: this GEMM1 item is the early CTA's last; its claim takes
         # the next item from the GEMM2 head instead of the group's GEMM1 one.
@@ -1872,7 +1907,7 @@ def close(kc, n2_done, total_units):
             # Only after every local scatter retired. Every reader has a
             # separate line per small group of CTAs, not a single hot word.
             if old + n_units == total_units:
-                for pe in range_constexpr(4):
+                for pe in range_constexpr(npes):
                     dst = peer_va(pe, off_ctl + PEER_OFFSET + rank * 4)
                     for j in range_constexpr(PEER_LINES // WAVE):
                         line = lane + fx.Int32(j * WAVE)
@@ -1986,7 +2021,7 @@ def reduce_rows(kc, comb_base):
         routed = use & (expert >= fx.Int32(0)) & (expert < fx.Int32(E))
         valid = fx.Int32(ballot(T.i32, routed))
         if const_expr(kc.PEER_CLOSE == 1):
-            pe = fx.Int32(routed.select(expert, fx.Int32(0))) // fx.Int32(96)
+            pe = fx.Int32(routed.select(expert, fx.Int32(0))) // fx.Int32(kc.EPR)
             wait_close(kc, pe, routed)
         if const_expr(chunks == 1):
             one(t, first, valid, comb, token_base)
@@ -2017,7 +2052,9 @@ def reduce(kc):
         # but a CTA can consume them without a lead CTA and a second gate.
         if const_expr(kc.PEER_CLOSE == 2):
             if wave == fx.Int32(0):
-                wait_close(kc, lane & fx.Int32(3), lane < fx.Int32(4))
+                wait_close(
+                    kc, lane & fx.Int32(kc.npes - 1), lane < fx.Int32(kc.npes)
+                )
             rocdl.s_wait_dscnt(0)
             rocdl.s_barrier_signal(-1)
             rocdl.s_barrier_wait(-1)
@@ -2029,7 +2066,9 @@ def reduce(kc):
             # started their reductions. This wait cannot block a claim:
             # each CTA called close() before entering reduce().
             if (bid == fx.Int32(0)) & (wave == fx.Int32(0)):
-                wait_close(kc, lane & fx.Int32(3), lane < fx.Int32(4))
+                wait_close(
+                    kc, lane & fx.Int32(kc.npes - 1), lane < fx.Int32(kc.npes)
+                )
         stamp(7)
         return
     # CTA 0 alone polls the peers' comb_flag (and the shared experts' last
