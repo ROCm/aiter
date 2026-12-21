@@ -147,3 +147,30 @@ def test_fused_qk_norm_mrope_cache(num_tokens, q_heads, k_heads):
         inputs["k_cache"].float(), ref_k_cache, atol=1e-2, rtol=1e-2
     )
     torch.testing.assert_close(inputs["v_cache"], ref_v_cache, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("bad", ["cache_heads", "block", "slot_stride"])
+def test_fused_qk_norm_mrope_cache_bad_args(bad):
+    inputs = make_cache_inputs(16, 4, 2)
+    if bad == "cache_heads":
+        # A one-head cache for two K/V heads.
+        inputs["k_cache"] = inputs["k_cache"][:, :1].contiguous()
+        inputs["v_cache"] = inputs["v_cache"][:, :1].contiguous()
+    elif bad == "block":
+        # A block of 12 slots is not a multiple of X.
+        shape = inputs["k_cache"].shape
+        inputs["k_cache"] = torch.zeros(
+            (shape[0], shape[1], HEAD_DIM // X, 12, X),
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        inputs["v_cache"] = torch.zeros(
+            (shape[0], shape[1], 12 // X, HEAD_DIM, X),
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+    else:
+        slots = torch.arange(32, device="cuda")
+        inputs["slot_mapping"] = slots[::2]
+    with pytest.raises(AssertionError):
+        fused_qk_norm_mrope_cache(**inputs)
