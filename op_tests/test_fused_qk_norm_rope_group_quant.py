@@ -775,6 +775,166 @@ def test_fused_qk_norm_rope_group_quant_swa(T, H, D, RD, *, is_neox, q_fp8, G, G
 # ============================================================================
 
 
+# ============================================================================
+# gfx1250 path differential: multi-row kernel vs coarse kernel vs K-only kernel
+# ============================================================================
+
+
+def _tie_row_templates(count, D, rng):
+    """Rows of odd integers whose mean square is 4**k, so with eps=0 the RMSNorm
+    scale is exactly 2**-k. A quarter of the values are 17..31: 5 significant bits,
+    so after the power-of-two e8m0 scale each lands exactly halfway between two
+    e4m3 values. The rest are 1..15, chosen greedily to hit the mean square."""
+    rows = []
+    for _ in range(count):
+        ties = [rng.choice(range(17, 32, 2)) for _ in range(D // 4)]
+        fill = [1] * (D - len(ties))
+        target = D
+        while target < sum(v * v for v in ties) + len(fill):
+            target *= 4
+        # Odd squares are 1 + 8 * (a triangular number): raise fill values until
+        # the remaining square sum is met.
+        extra = (target - sum(v * v for v in ties) - len(fill)) // 8
+        for i in range(len(fill)):
+            for v in (15, 13, 11, 9, 7, 5, 3):
+                if (v * v - 1) // 8 <= extra:
+                    fill[i] = v
+                    extra -= (v * v - 1) // 8
+                    break
+        assert extra == 0
+        rows.append(ties + fill)
+    return torch.tensor(rows, dtype=torch.float32, device=_DEV)
+
+
+def _path_rows(n, D, *, exact_ties, rng, g):
+    """[n, D] bf16 rows cycling through: random; random with one 64-wide group zero;
+    with one group 2**-60 smaller; with one group of bf16 subnormals; and either an
+    all-zero row (eps > 0) or an exact-tie row (exact_ties, for eps = 0)."""
+    rows = torch.randn(n, D, device=_DEV, generator=g) * 0.1
+    kind = torch.arange(n, device=_DEV) % 5
+    group = (torch.arange(n, device=_DEV) // 5) % (D // 64)
+    in_group = (torch.arange(D, device=_DEV) // 64)[None, :] == group[:, None]
+    rows = torch.where((kind == 1)[:, None] & in_group, 0.0, rows)
+    rows = torch.where((kind == 2)[:, None] & in_group, rows * 2.0**-60, rows)
+    rows = torch.where((kind == 3)[:, None] & in_group, rows * 2.0**-125, rows)
+    last = kind == 4
+    if exact_ties:
+        templates = _tie_row_templates(16, D, rng)
+        pick = torch.randint(0, 16, (n,), device=_DEV, generator=g)
+        perm = torch.rand(n, D, device=_DEV, generator=g).argsort(-1)
+        sign = torch.randint(0, 2, (n, D), device=_DEV, generator=g) * 2.0 - 1.0
+        tie_rows = templates[pick].gather(1, perm) * sign
+        rows = torch.where(last[:, None], tie_rows, rows)
+    else:
+        rows = torch.where(last[:, None], 0.0, rows)
+    return rows.bfloat16()
+
+
+def _assert_bytes_equal(got, ref, msg):
+    diff = got != ref
+    assert not diff.any(), f"{msg}: {int(diff.sum())} of {diff.numel()} differ"
+
+
+def _kernel_names(fn):
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CUDA]
+    ) as prof:
+        fn()
+        torch.cuda.synchronize()
+    return [e.name for e in prof.events() if e.device_type.name == "CUDA"]
+
+
+@benchmark()
+def test_fused_qk_norm_rope_group_quant_paths(T, H, eps):
+    """gfx1250: the multi-row kernel (packed Q) against the coarse kernel (the same
+    Q as a strided view, which the multi-row kernel does not take) and the K-only
+    kernel. The defined bytes must match exactly: NoPE fp8 + the duplicated e8m0
+    scales (the pad after them is not compared) and the BF16 RoPE rows."""
+    D, RD, NK = 512, 64, 1
+    nope_scale = D - RD + 2 * ((D - RD) // 64)  # 448 fp8 + 14 scale bytes
+    g = torch.Generator(device=_DEV).manual_seed(T * 1000 + H)
+    rng = random.Random(T * 1000 + H)
+    exact_ties = eps == 0.0
+    cos, sin = _cos_sin(max(T, 64) + 4, RD, torch.bfloat16)
+    pos = torch.randint(0, cos.shape[0] - 1, (T,), device=_DEV, generator=g)
+    q = _path_rows(T * H, D, exact_ties=exact_ties, rng=rng, g=g).view(T, H, D)
+    kv = _path_rows(T, D, exact_ties=exact_ties, rng=rng, g=g).view(T, NK, D)
+    # Powers of two keep the K tie rows exact after the weight.
+    kw = (2.0 ** torch.randint(-1, 2, (D,), device=_DEV, generator=g)).bfloat16()
+    # Rows 576 apart: q.stride(1) != 512 sends the call to the coarse kernel.
+    q_strided = torch.empty(T, H, D + 64, dtype=torch.bfloat16, device=_DEV)[..., :D]
+    q_strided.copy_(q)
+
+    def run(q_in):
+        out = (
+            torch.zeros(T, H, D, dtype=_FP8, device=_DEV),
+            torch.empty(T, H, RD, dtype=torch.bfloat16, device=_DEV),
+            torch.zeros(T, NK, D, dtype=_FP8, device=_DEV),
+            torch.empty(T, NK, RD, dtype=torch.bfloat16, device=_DEV),
+        )
+        names = _kernel_names(
+            lambda: aiter.fused_qk_norm_rope_group_quant(
+                q_in,
+                kv,
+                kw,
+                pos,
+                cos,
+                sin,
+                eps,
+                is_neox=False,
+                q_out_dtype=_FP8,
+                q_nope_scale_buff=out[0],
+                q_rope_buff=out[1],
+                k_nope_scale_buff=out[2],
+                k_rope_buff=out[3],
+                quant_group_size=64,
+                scale_dtype="e8m0",
+            )
+        )
+        return out, any("qknr_gfx1250" in n for n in names)
+
+    multi_row, multi_row_ran = run(q)
+    coarse, multi_row_ran_strided = run(q_strided)
+    assert multi_row_ran, "packed Q did not run the gfx1250 multi-row kernel"
+    assert not multi_row_ran_strided, "strided Q ran the gfx1250 multi-row kernel"
+
+    # K-only kernel: token t into paged slot t of a [T, 1, entry] cache.
+    k_only_nope = torch.zeros(T, 1, D, dtype=_FP8, device=_DEV)
+    k_only_rope = torch.empty(T, 1, RD, dtype=torch.bfloat16, device=_DEV)
+    aiter.fused_kv_norm_rope_group_quant(
+        kv,
+        kw,
+        pos,
+        torch.arange(T, dtype=torch.int64, device=_DEV),
+        cos,
+        sin,
+        eps,
+        k_only_nope,
+        k_only_rope,
+        is_neox=False,
+        quant_group_size=64,
+        scale_dtype="e8m0",
+    )
+
+    def payload(t):
+        return t.view(torch.uint8)[..., :nope_scale]
+
+    def rope_bits(t):
+        return t.view(torch.int16)
+
+    msg = f"T={T} H={H} eps={eps}"
+    for name, got, ref in (
+        ("Q nope+scale", payload(multi_row[0]), payload(coarse[0])),
+        ("Q rope", rope_bits(multi_row[1]), rope_bits(coarse[1])),
+        ("K nope+scale", payload(multi_row[2]), payload(coarse[2])),
+        ("K rope", rope_bits(multi_row[3]), rope_bits(coarse[3])),
+        ("K nope+scale vs K-only", payload(multi_row[2]), payload(k_only_nope)),
+        ("K rope vs K-only", rope_bits(multi_row[3]), rope_bits(k_only_rope)),
+    ):
+        _assert_bytes_equal(got, ref, f"{msg} {name}")
+    return {"multi_row_kernel": multi_row_ran, "bytes_equal": True}
+
+
 def main():
     if get_gfx() not in SUPPORTED_GFX:
         aiter.logger.warning(
@@ -887,6 +1047,17 @@ def main():
         aiter.logger.info(
             "fused_qk_norm_rope_group_quant paged-SWA write summary (markdown):\n%s",
             swa_df.to_markdown(index=False),
+        )
+
+    # --- gfx1250: multi-row kernel vs coarse and K-only kernels, byte-exact ---
+    if get_gfx() == "gfx1250" and q_fp8:
+        path_rows = [
+            test_fused_qk_norm_rope_group_quant_paths(T, H, eps)
+            for T, H, eps in itertools.product(args.T, args.H, (1e-6, 0.0))
+        ]
+        aiter.logger.info(
+            "fused_qk_norm_rope_group_quant gfx1250 path differential (markdown):\n%s",
+            pd.DataFrame(path_rows).to_markdown(index=False),
         )
 
 
