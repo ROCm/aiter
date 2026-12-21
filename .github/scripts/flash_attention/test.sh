@@ -10,7 +10,8 @@
 set -euo pipefail
 cd /flash-attention || exit 2
 export FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE
-export FLASH_ATTENTION_TRITON_AMD_AUTOTUNE=0
+# These tests run the default, which is autotune off. Stop if autotune is on.
+python -c "from aiter.ops.triton._triton_kernels.attention.dao_ai.utils import AUTOTUNE; assert AUTOTUNE == 'off', 'autotune is on: unset FLASH_ATTENTION_TRITON_AMD_AUTOTUNE'"
 V2=tests/test_flash_attn_triton_amd.py
 V3=hopper/test_flash_attn_triton_amd.py
 status=0
