@@ -1307,3 +1307,63 @@ def test_a_replay_s_job_count_is_capped_like_its_default(monkeypatch):
     assert aot_warm_up._workers() == aot_warm_up._MAX_WORKERS
     monkeypatch.setenv(aot_warm_up._JOBS_ENV, "3")
     assert aot_warm_up._workers() == 3
+
+
+def test_moe_replays_tables_discovered_only_during_bisection(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from aiter.aot.flydsl import call_replay as cr
+
+    csv = tmp_path / "new.csv"
+    csv.write_text("token\n3501\n")
+    reads = {}
+    seen = set()
+
+    def point(m):
+        seen.add(m)
+        return {"m": m, "entries": [], "kernels": []}
+
+    def bisect(named):
+        reads[("table",)] = str(csv)
+        return True
+
+    monkeypatch.setattr(cr, "_READS", reads)
+    monkeypatch.setattr(cr, "_note_deps", lambda: None)
+    monkeypatch.setattr(cr, "_replay_point", point)
+    monkeypatch.setattr(cr, "_name_points", lambda ms: {m: point(m) for m in ms})
+    monkeypatch.setattr(cr, "_bisect_points", bisect)
+    monkeypatch.setattr(cr, "run_jobs_parallel", lambda *a: [])
+    assert cr._replay(
+        SimpleNamespace(m=1, args=(), max_m=4096),
+        SimpleNamespace(kind="call", tiles=False),
+    )
+    assert {3500, 3501, 3502} <= seen
+
+
+def test_a_one_token_top1_call_keeps_its_routing_as_token_rows():
+    import torch
+
+    from aiter.aot.flydsl import call_signature as cs
+    from aiter.aot.flydsl import call_warm_up as wu
+
+    entry = wu.Entry(
+        "moe",
+        "m",
+        "f",
+        tokens=("hidden_states", "topk_ids", "topk_weight"),
+        **wu.MOE_REPLAY,
+    )
+    sig = cs.capture(
+        "moe",
+        entry,
+        {
+            "hidden_states": torch.empty(1, 6144),
+            "topk_ids": torch.empty(1, 1, dtype=torch.int32),
+            "topk_weight": torch.empty(1, 1),
+        },
+        (),
+        32768,
+    )
+    args = dict(sig.args)
+    assert args["topk_ids"].token_dim == 0
+    assert args["topk_weight"].token_dim == 0

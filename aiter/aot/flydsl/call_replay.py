@@ -605,7 +605,13 @@ def _replay(signature, entry) -> bool:
             _note_deps()
             read = set(_READS.values())
             if read <= tables and len(named) > 1:
-                break
+                # A bisection may be the first call to visit another table:
+                # then name that table's points too, and bisect again.
+                capped |= not _bisect_points(named)
+                _note_deps()
+                if capped or set(_READS.values()) <= tables:
+                    break
+                read = set(_READS.values())
             tables = read
             points = token_points(
                 signature.m,
@@ -625,7 +631,6 @@ def _replay(signature, entry) -> bool:
                 flush=True,
             )
             named.update(_name_points(new))
-        capped = not _bisect_points(named)
     fatal = [r for r in named.values() if r.get("fatal")]
     captured = named[captured_m]
     if "error" in captured and not captured.get("fatal"):
