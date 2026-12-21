@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 """Host side of the fused decode all-reduce + AttnRes read. Kernel and algorithm: kernels/comm/fused_ar_attn_res.py."""
 
+import os
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
@@ -257,6 +259,16 @@ class FlyQuickAllReduceAttnResDecode:
             # the caller's own all-reduce + read is faster here
             return None
         self._check(inp, residual, bank, nvb, cw, ow)
+        # EXPERIMENT (branch attn_res_oneshot_epilogue only): the same read as an epilogue of the one-shot all-reduce
+        if os.environ.get("AITER_AR_ATTN_RES_ONESHOT", "0") == "1" and float(score_eps) == float(out_eps):
+            if getattr(self, "_oneshot", None) is None:
+                from aiter.ops.flydsl.one_shot_attn_res_proto import OneShotAttnResProto
+
+                self._oneshot = OneShotAttnResProto(
+                    group=self.group, device=self.device, rank=self.rank, world_size=self.world_size,
+                    hidden=self.hidden,
+                )
+            return self._oneshot(inp, residual, bank, nvb, cw, ow, score_eps)
         rows = self.rows(m, (score_eps, out_eps))
         out2 = torch.empty((2, m, self.hidden), dtype=inp.dtype, device=inp.device)
         rows.run(

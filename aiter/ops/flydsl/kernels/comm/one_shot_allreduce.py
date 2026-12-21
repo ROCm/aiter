@@ -340,6 +340,8 @@ def make_one_shot_allreduce_kernel(
             eps=eps,
             xchg_ptr=xchg_ptr,
             wrap=_wrap,
+            out_ptr=out_ptr,
+            nbytes=nbytes,
         )
         # Bare names, not ``ep.<hook>(...)``: the rewriter takes a method call
         # inside a runtime loop or branch as a possible mutation of its base

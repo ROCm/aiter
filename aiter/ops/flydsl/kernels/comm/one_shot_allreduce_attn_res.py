@@ -16,8 +16,10 @@ non-negative fixed-point value, these are 54 signed values at nvb 8), and finish
     score_k = dot_k * rsqrt(G_kk / H + eps), w = softmax(score), mix = sum_k w_k B_k,
     out     = bf16(mix * rsqrt(w^T G w / H + eps) * ow)
 
-Extra operands ride a parameter block at ``w_ptr`` (the schedule has one kernel signature for every build):
-[cw_ptr, ow_ptr, bank_ptr, bank_stride_t, bank_stride_b] as i64 words. One tile per workgroup and launch (the host
+Operands (the schedule has one kernel signature for every build): ``res_out_ptr`` carries the bank pointer (it changes
+per call, also inside a graph capture), the prefix goes to ``out_ptr + nbytes`` (out is [2, M, H]: out, prefix), and
+a parameter block at ``w_ptr`` holds [cw_ptr, ow_ptr, unused, bank_stride_t, bank_stride_b] as i64 words (stable per
+layer, written once outside capture). One tile per workgroup and launch (the host
 launches grid = tokens * split); geometry split 7, block 128, 1 atom per thread at H 7168.
 """
 
@@ -51,6 +53,7 @@ from aiter.ops.flydsl.kernels.comm.transport import (
 )
 
 WAVE = 64
+MAX_ROWS = 64  # prototype token cap of the exchange slots
 ATOM_ELEMS = 8
 ATOM_I32 = 4
 
@@ -95,7 +98,8 @@ class OneShotAttnResEpilogue:
         # the schedule views (M, hidden) as (M*split, hidden/split)
         self.row_stride_i32 = self.slice // 2
         # one epoch-tagged NV-word slot per (row, part) and its mirror; rows up to the grid's token count
-        self.max_rows = self.grid // self.split
+        # a workgroup may take several tiles (grid below tokens * split), so size the slots by the token cap
+        self.max_rows = max(self.grid // self.split, MAX_ROWS)
         self.xchg_bytes = self.max_rows * 2 * self.split * self.nv * 8
         self.ncol = self.n_cand + 2  # the candidates, then cw as two bf16 columns (hi, lo)
         assert self.ncol <= 16
@@ -120,13 +124,15 @@ class OneShotAttnResEpilogue:
             "xchg_bytes": self.xchg_bytes,
         }
 
-    def bind(self, *, tid, bid, io, out_buf, res_in_ptr, res_out_ptr, w_ptr, eps, xchg_ptr, wrap):
+    def bind(self, *, tid, bid, io, out_buf, res_in_ptr, res_out_ptr, w_ptr, eps, xchg_ptr, wrap, out_ptr, nbytes,
+             **_unused):
         return _BoundAttnRes(self, tid=tid, io=io, out_buf=out_buf, res_in_ptr=res_in_ptr,
-                             res_out_ptr=res_out_ptr, w_ptr=w_ptr, eps=eps, xchg_ptr=xchg_ptr)
+                             pre_ptr=fx.Int64(out_ptr) + fx.Int64(nbytes), bank_ptr=res_out_ptr, w_ptr=w_ptr, eps=eps,
+                             xchg_ptr=xchg_ptr)
 
 
 class _BoundAttnRes:
-    def __init__(self, epi, *, tid, io, out_buf, res_in_ptr, res_out_ptr, w_ptr, eps, xchg_ptr):
+    def __init__(self, epi, *, tid, io, out_buf, res_in_ptr, pre_ptr, bank_ptr, w_ptr, eps, xchg_ptr):
         self.epi = epi
         self.tid = tid
         self.io = io
@@ -134,11 +140,11 @@ class _BoundAttnRes:
         self.eps = eps
         self.xchg_ptr = xchg_ptr
         self.res_in_buf = io.operand(res_in_ptr)
-        self.res_out_buf = io.operand(res_out_ptr)
+        self.res_out_buf = io.operand(pre_ptr)
         prm = _global_ptr(fx.Int64(w_ptr), T.i64, 8)
         self.cw_ptr = fx.Int64(fx.generic_load(prm, dtype=fx.Int64))
         self.ow_ptr = fx.Int64(fx.generic_load(prm + fx.Int64(1), dtype=fx.Int64))
-        self.bank_ptr = fx.Int64(fx.generic_load(prm + fx.Int64(2), dtype=fx.Int64))
+        self.bank_ptr = fx.Int64(bank_ptr)
         self.stride_t = fx.Int64(fx.generic_load(prm + fx.Int64(3), dtype=fx.Int64))
         self.stride_b = fx.Int64(fx.generic_load(prm + fx.Int64(4), dtype=fx.Int64))
         sh = fx.SharedAllocator().allocate(epi._shared).peek()
