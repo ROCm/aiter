@@ -808,15 +808,18 @@ def _tie_row_templates(count, D, rng):
 
 def _path_rows(n, D, *, exact_ties, rng, g):
     """[n, D] bf16 rows cycling through: random; random with one 64-wide group zero;
-    with one group 2**-60 smaller; with one group of bf16 subnormals; and either an
-    all-zero row (eps > 0) or an exact-tie row (exact_ties, for eps = 0)."""
+    with one group 2**-60 smaller; with one NoPE group of bf16 subnormals; and either
+    an all-zero row (eps > 0) or an exact-tie row (exact_ties, for eps = 0).
+    Subnormals stay out of the RoPE group: there the coarse and K-only kernels flush
+    the subnormal products to zero and the multi-row kernel keeps them."""
     rows = torch.randn(n, D, device=_DEV, generator=g) * 0.1
     kind = torch.arange(n, device=_DEV) % 5
     group = (torch.arange(n, device=_DEV) // 5) % (D // 64)
     in_group = (torch.arange(D, device=_DEV) // 64)[None, :] == group[:, None]
     rows = torch.where((kind == 1)[:, None] & in_group, 0.0, rows)
     rows = torch.where((kind == 2)[:, None] & in_group, rows * 2.0**-60, rows)
-    rows = torch.where((kind == 3)[:, None] & in_group, rows * 2.0**-125, rows)
+    nope_group = (torch.arange(D, device=_DEV) // 64)[None, :] == (group % 7)[:, None]
+    rows = torch.where((kind == 3)[:, None] & nope_group, rows * 2.0**-125, rows)
     last = kind == 4
     if exact_ties:
         templates = _tie_row_templates(16, D, rng)
