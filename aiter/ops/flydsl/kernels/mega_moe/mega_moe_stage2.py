@@ -12,9 +12,10 @@ from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr.typing import Int8, T
 from flydsl.runtime.device import get_rocm_arch
 
-from aiter.ops.flydsl.aot_launch import aot_factory
+from aiter.aot.flydsl.aot_launch import aot_factory
 
 from .. import communication_ops_utils as comm_ops
+from ..dpp_utils import quad_umax_f32
 from ..mxfp4_gemm_common import _fabs_f32 as fabs_f32
 from ..mxfp4_gemm_common import (
     global_typed_ptr,
@@ -151,7 +152,16 @@ def _fp8_scale_e8m0(local_max, qmax_inv_bits=0x3B124925):
     return (max_bits == fx.Int32(0)).select(fx.Int32(0), e8m0)
 
 
-def _fp8_quant_1x32_lean(vals, route_i8=False):
+def _fp8_scale_e8m0_tight(local_max, qmax_inv_bits=0x3B124925):
+    """_fp8_scale_e8m0 in four instructions: the mantissa carry rounds the exponent up, and a zero max gives 0."""
+    working_bits = (local_max * fx.Int32(qmax_inv_bits).bitcast(fx.Float32)).bitcast(
+        fx.Uint32
+    )
+    e8m0 = (working_bits + fx.Uint32(0x7FFFFF)) >> fx.Uint32(23)
+    return (e8m0 > fx.Uint32(0xFF)).select(fx.Uint32(0xFF), e8m0).bitcast(fx.Int32)
+
+
+def _fp8_quant_1x32_lean(vals, route_i8=False, tight=False):
     """_fp8_quant_1x32 for 8 values a lane without LDS round trips: the 4-lane |max| is a width-4 warp_max and every
     lane derives the E8M0 scale itself. ``route_i8``: the values are packed as offset int8 (u8 = q + 128,
     q = round(v / scale) in [-127, 127], max / scale <= 127) instead of E4M3. Returns the scale and the packed
@@ -160,8 +170,12 @@ def _fp8_quant_1x32_lean(vals, route_i8=False):
     local_max = fabs_f32(vals[0])
     for q in range_constexpr(1, 8):
         local_max = local_max.maximumf(fabs_f32(vals[q]))
-    local_max = fx.coop.warp_max(local_max, width=4)
-    e8m0 = _fp8_scale_e8m0(local_max, 0x3C010204 if route_i8 else 0x3B124925)
+    if const_expr(tight):
+        local_max = quad_umax_f32(local_max)
+        e8m0 = _fp8_scale_e8m0_tight(local_max, 0x3C010204 if route_i8 else 0x3B124925)
+    else:
+        local_max = fx.coop.warp_max(local_max, width=4)
+        e8m0 = _fp8_scale_e8m0(local_max, 0x3C010204 if route_i8 else 0x3B124925)
     if const_expr(route_i8):
         return e8m0, _pack_offset_u8(vals, e8m0)
     return e8m0, _pack_fp8_e4m3(vals, e8m0)
@@ -268,11 +282,13 @@ class Stage2Meta:
 
 # fmt: off
 def _scatter_fp8_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW, npes, topk, log2_max_tok,
-    mask_max_tok, recv_cap, token_nbytes, meta, c_pitch, N_OUT, bf16_head_tokens):
+    mask_max_tok, recv_cap, token_nbytes, meta, c_pitch, N_OUT, bf16_head_tokens, spread=False, tight=False):
 # fmt: on
     """_scatter_bf16_rows_wide for FP8 rows (1x32 E8M0 scales after the values, BF16 row stride): every lane
     stores 8 columns of its row, two rows a store at BN 256, where the per-wave scatter covers one. The rows of
     destination tokens below ``bf16_head_tokens`` stay BF16. Same values and bytes as the per-wave scatter.
+    ``tight``: every lane derives its group's scale itself (no leader branch and broadcast) and a head row's BF16
+    form is converted under its branch.
     """
     vec = 8
     tpr = BN // vec
@@ -285,7 +301,9 @@ def _scatter_fp8_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW,
     row0 = wave * fx.Int32(rpw) + lane // fx.Int32(tpr)
     stores = []
     for it in range_constexpr(BM // rows_per_pass):
-        row = row0 + fx.Int32(it * rows_per_pass)
+        # spread: a pass takes every (BM // rows_per_pass)-th row, so its stores go to the rows' several peers
+        # when consecutive tile rows share one (slots grouped by source rank).
+        row = row0 * fx.Int32(BM // rows_per_pass) + fx.Int32(it) if spread else row0 + fx.Int32(it * rows_per_pass)
         p = meta.packed[row]
         weight = meta.weight[row]
         t = p & fx.Int32(0x00FFFFFF)
@@ -309,7 +327,11 @@ def _scatter_fp8_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW,
             )
         )
         vals = [v8[i] * weight for i in range_constexpr(vec)]
-        e8m0, payload, leader = _fp8_quant_1x32(vals, lane)
+        if const_expr(tight):
+            e8m0, payload = _fp8_quant_1x32_lean(vals, tight=True)
+            leader = (lane & fx.Int32(32 // vec - 1)) == fx.Int32(0)
+        else:
+            e8m0, payload, leader = _fp8_quant_1x32(vals, lane)
         row_addr = peer_base + fx.Int64(
             (dest_lid * fx.Int32(topk) + s) * fx.Int32(token_nbytes)
         )
@@ -328,7 +350,8 @@ def _scatter_fp8_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW,
                 ),
                 e8m0,
                 row_addr + fx.Int64(n_block_idx * fx.Int32(BN * 2) + col * fx.Int32(2)),
-                fx.Vector.from_elements(vals, fx.Float32).to(fx.BFloat16),
+                fx.Vector.from_elements(vals, fx.Float32) if const_expr(tight)
+                else fx.Vector.from_elements(vals, fx.Float32).to(fx.BFloat16),
             )
         )
 
@@ -338,7 +361,8 @@ def _scatter_fp8_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW,
         def store_valid_row():
             if valid:
                 if head:
-                    fx.ptr_store(pk, global_typed_ptr(bf16_addr, T.bf16, align=16))
+                    fx.ptr_store(pk.to(fx.BFloat16) if const_expr(tight) else pk,
+                        global_typed_ptr(bf16_addr, T.bf16, align=16))
                 else:
                     fx.ptr_store(payload, global_typed_ptr(fp8_addr, T.i32, align=8))
                     if leader:
@@ -349,18 +373,18 @@ def _scatter_fp8_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW,
 
 # fmt: off
 def _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW, npes, topk, log2_max_tok,
-    mask_max_tok, recv_cap, token_nbytes, meta, c_pitch):
+    mask_max_tok, recv_cap, token_nbytes, meta, c_pitch, spread=False, unweighted=False):
 # fmt: on
-    """Store the FP32 tile staged in LDS as weighted BF16 rows to their peers with every lane of the workgroup.
+    """Send weighted FP32 accumulators or already rounded, unweighted BF16 rows to their peers.
 
     Lane l of wave w stores 8 columns (16 bytes) of tile row ``it * NW * rpw + w * rpw + l // (BN // 8)``, so
     one store covers ``rpw = 64 // (BN // 8)`` rows (two at BN 256) where the per-wave scatter covers one row
     with ``BN // 8`` lanes. The rows of a store may go to different peers, hence a global store through each
     lane's own peer address (a buffer store needs one resource per wave); invalid rows are masked off instead of
-    sent out of bounds. Each element is the per-wave scatter's ``f32(acc) * f32(weight)`` rounded once to BF16,
-    at the same destination byte, so the rows are bitwise the same.
+    sent out of bounds. The weighted path rounds ``f32(acc) * f32(weight)`` once to BF16 as in the per-wave scatter.
     """
     vec = 8
+    elem, size = (fx.BFloat16, 2) if unweighted else (fx.Float32, 4)
     tpr = BN // vec
     assert 64 % tpr == 0, BN
     rpw = 64 // tpr
@@ -373,11 +397,14 @@ def _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW
     # all passes are in flight together instead of one dependent chain per store.
     stores = []
     for it in range_constexpr(BM // rows_per_pass):
-        row = row0 + fx.Int32(it * rows_per_pass)
+        # spread: as _scatter_fp8_rows_wide.
+        row = row0 * fx.Int32(BM // rows_per_pass) + fx.Int32(it) if spread else row0 + fx.Int32(it * rows_per_pass)
         p = meta.packed[row]
-        weight = meta.weight[row]
+        if not unweighted:
+            weight = meta.weight[row]
         t = p & fx.Int32(0x00FFFFFF)
-        # Slots 8..15 set bit 31, so decode the high byte as unsigned.
+        # Decode the high byte unsigned: a slot (0..15, bits 24..27) and an empty (-1) word's 0xFF stay
+        # non-negative, so s < topk rejects the latter.
         s = p.shrui(fx.Int32(24)) & fx.Int32(0xFF)
         dest_pe = t >> fx.Int32(log2_max_tok)
         dest_lid = t & fx.Int32(mask_max_tok)
@@ -391,13 +418,13 @@ def _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW
         v8 = fx.Vector(
             lds_vec_load(
                 lds_acc_base,
-                (row * fx.Int32(c_pitch) + col) * fx.Int32(4),
-                fx.Vector.make_type(vec, fx.Float32),
-                fx.Float32,
+                (row * fx.Int32(c_pitch) + col) * fx.Int32(size),
+                fx.Vector.make_type(vec, elem),
+                elem,
                 align=16,
             )
         )
-        pk = fx.Vector.from_elements(
+        pk = v8 if unweighted else fx.Vector.from_elements(
             [v8[i] * weight for i in range_constexpr(vec)], fx.Float32
         ).to(fx.BFloat16)
         off = (dest_lid * fx.Int32(topk) + s) * fx.Int32(token_nbytes) + col_off
@@ -418,7 +445,7 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
     log2_max_tok, mask_max_tok, recv_cap, comb_inp_nbytes, meta, g2_bf16_lds=False, p2p_quant_type="none",
     scatter_vec=8, NW=4, store_cm=2, fp8_store_cm=None, fp8_rows=None, elem_view_stores=False, lean=0, tok_off=None, bf16_head_tokens=0,
     row_nbytes=None, scale_stage=None, epi_lean=False, route_i8=False, wide_bf16=False, acc_t=False,
-    wide_fp8=False, merge=None):
+    wide_fp8=False, merge=None, wide_spread=False, wide_tight=False, m31_unweighted=False):
 # fmt: on
     """CShuffle one GEMM2 tile into weighted BF16 rows and scatter them to peers.
 
@@ -450,11 +477,13 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
     ``wide_bf16`` (dynamic, no lean / tok_off): when ``fp8_rows`` is 0 the BF16 rows are stored by
     _scatter_bf16_rows_wide (every lane, several rows per store) instead of one row per wave store.
     ``wide_fp8`` (with wide_bf16): the FP8 rows too are stored by every lane (_scatter_fp8_rows_wide).
+    ``wide_spread`` (with wide_bf16): each pass of those stores takes rows a stride apart instead of adjacent ones.
     ``merge = (rank-local arena address, RetMerge layout)`` (epi_lean, route_i8): a row whose id carries a pair mask
     (bits 27..31: the other top-k slots of its token on this rank) is staged rank-locally as BF16; the unit that
     completes a (token, n-block) of such a pair sums the staged rows and sends one row to the pair's lowest slot.
     ``acc_t``: ``accm[i][J]`` holds row ``16 i + lane % 16``, columns ``16 J + 4 (lane // 16)`` .. + 3 of the
     wave's (the MFMA with the weights as operand A); the LDS tile rows are then ``BN + 4`` floats apart.
+    ``m31_unweighted``: the source rank applies the weights. Stage raw BF16 with a 16-byte row pad in LDS.
     """
     kMChunks = BM // 16
     numAccN = (BN // NW) // 16
@@ -480,14 +509,18 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
     if row_nbytes is not None:
         token_nbytes = int(row_nbytes)
     assert not (lean and epi_lean) and not ((lean or epi_lean) and g2_bf16_lds)
-    # The lane-fed peer bases decode the top-k slot as topk <= 8 does.
-    assert tok_off is None or (lean >= 2 and topk <= 8)
+    # The lane-fed peer bases decode the top-k slot with a signed shift, as topk <= 8 does; the route words put the
+    # slot in bits 24..27 for topk <= 16 (source | slot << 24), so that holds up to top-16 (Kimi-K3).
+    assert tok_off is None or (lean >= 2 and topk <= 16)
     assert not bf16_head_tokens or dynamic
     assert not epi_lean or (quant_fp8 and scatter_vec == 8 and elem_view_stores)
+    epi_vec = int(epi_lean) >= 2
+    assert not epi_vec or (scale_stage is not None and merge is None and topk <= 8)
     assert not route_i8 or epi_lean
     assert scale_stage is None or quant_fp8
     assert not wide_bf16 or (dynamic and not lean and not epi_lean and tok_off is None)
     assert not wide_fp8 or wide_bf16
+    assert not m31_unweighted or (wide_bf16 and acc_t and not (wide_fp8 or bf16_head_tokens))
     assert merge is None or (epi_lean and route_i8 and scatter_vec == 8 and topk <= 6 and BN // scatter_vec == 64)
     if merge is not None:
         mg_addr, mg, mg_rank = merge
@@ -543,13 +576,18 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
 
     fx.barrier()
 
-    c_pitch = BN + 4 if acc_t else BN
+    c_pitch = BN + 8 if m31_unweighted else BN + 4 if acc_t else BN
     assert not acc_t or not g2_bf16_lds
     for i in range_constexpr(kMChunks if acc_t else 0):
         for J in range_constexpr(numAccN):
             col = wave * fx.Int32(wave_n) + J * 16 + lane_div_16 * 4
-            fx.ptr_store(fx.Vector(accm[i][J]), lds_typed_ptr(lds_acc_base, T.f32, align=16,
-                byte_offset=((fx.Int32(i * 16) + lane_mod_16) * fx.Int32(c_pitch) + col) * fx.Int32(4)))
+            offset = (fx.Int32(i * 16) + lane_mod_16) * fx.Int32(c_pitch) + col
+            if const_expr(m31_unweighted):
+                fx.ptr_store(fx.Vector(accm[i][J]).to(fx.BFloat16), lds_typed_ptr(
+                    lds_acc_base, T.bf16, align=8, byte_offset=offset * fx.Int32(2)))
+            else:
+                fx.ptr_store(fx.Vector(accm[i][J]), lds_typed_ptr(
+                    lds_acc_base, T.f32, align=16, byte_offset=offset * fx.Int32(4)))
     for i in range_constexpr(0 if acc_t else kMChunks):
         row_base = fx.Int32(i * 16) + lane_div_16 * 4
         if const_expr(g2_bf16_lds):
@@ -574,6 +612,22 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
             meta_off = meta_off + (n_block_idx < fx.Int32(0)).select(n_block_idx, fx.Int32(0))
         p_lanes = fx.ptr_load(meta.packed.at_byte(meta_off))
         w_lanes = fx.ptr_load(meta.weight.at_byte(meta_off)).bitcast(fx.Int32)
+        if const_expr(epi_vec):
+            # Lane l decodes row (wave + l * NW) once: its peer base and row offset (out of bounds when invalid).
+            t_l = p_lanes & fx.Int32(0x00FFFFFF)
+            s_l = p_lanes >> fx.Int32(24)
+            pe_l = t_l >> fx.Int32(log2_max_tok)
+            valid_l = (t_l < fx.Int32(recv_cap)) & (s_l < fx.Int32(topk)) & (pe_l < fx.Int32(npes))
+            peer_lo_l, peer_hi_l = meta.peer_pair(valid_l.select(pe_l, fx.Int32(0)))
+            stage_off_l = ((lane < fx.Int32(BN // scatter_vec)) & ((lane & fx.Int32(3)) == fx.Int32(0))).select(
+                (scale_stage[1] + wave) * fx.Int32(16) + lane // fx.Int32(4),
+                fx.Int32(scale_stage[0].num_records_bytes),
+            )
+            row_off_l = valid_l.select(
+                ((t_l & fx.Int32(mask_max_tok)) * fx.Int32(topk) + s_l) * fx.Int32(token_nbytes)
+                + n_block_idx * fx.Int32(BN * out_elem_bytes),
+                fx.Int32(comb_inp_nbytes),
+            )
         if const_expr(lean >= 2):
             t_l = p_lanes & fx.Int32(0x00FFFFFF)
             pe_l = t_l >> fx.Int32(log2_max_tok)
@@ -587,7 +641,10 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
         # Wave w scatters rows w, w + NW, ...: one row per store, BN // scatter_vec lanes active.
         for row_iter in range_constexpr(BM // NW):
             row = wave + fx.Int32(row_iter * NW)
-            if const_expr(lean or epi_lean):
+            if const_expr(epi_vec):
+                p = None
+                weight = fx.Int32(rocdl.readlane(T.i32, w_lanes, row_iter)).bitcast(fx.Float32)
+            elif const_expr(lean or epi_lean):
                 p = fx.Int32(rocdl.readlane(T.i32, p_lanes, row_iter))
                 weight = fx.Int32(rocdl.readlane(T.i32, w_lanes, row_iter)).bitcast(fx.Float32)
             else:
@@ -597,29 +654,39 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
                 p = fx.Int32(rocdl.readfirstlane(T.i32, p))
                 if const_expr(not g2_bf16_lds):
                     weight = fx.Float32(rocdl.readfirstlane(T.f32, weight))
-            t = p & fx.Int32(0x00FFFFFF)
-            if const_expr(merge is not None):
+            if const_expr(epi_vec):
+                lo = fx.Uint32(rocdl.readlane(T.i32, peer_lo_l, row_iter))
+                hi = fx.Uint32(rocdl.readlane(T.i32, peer_hi_l, row_iter))
+                peer_base = fx.Int64((fx.Uint64(hi) << 32) | fx.Uint64(lo))
+                row_off = fx.Int32(rocdl.readlane(T.i32, row_off_l, row_iter))
+                valid = True
+            t = fx.Int32(0) if const_expr(epi_vec) else p & fx.Int32(0x00FFFFFF)
+            if const_expr(epi_vec):
+                s = None
+            elif const_expr(merge is not None):
                 s = (p >> fx.Int32(24)) & fx.Int32(7)
             elif const_expr(topk <= 8 and (lean or epi_lean)):
                 # Preserve the established DSV4-Pro instruction sequence.
                 s = p >> fx.Int32(24)
             else:
-                # Slots 8..15 set bit 31, so decode the high byte as unsigned.
+                # Decode the high byte unsigned: a slot (0..15, bits 24..27) and an empty (-1) word's 0xFF stay
+                # non-negative, so s < topk rejects the latter.
                 s = p.shrui(fx.Int32(24)) & fx.Int32(0xFF)
-            dest_pe = t >> fx.Int32(log2_max_tok)
-            dest_lid = t & fx.Int32(mask_max_tok)
-            valid = (t < fx.Int32(recv_cap)) & (s < fx.Int32(topk)) & (dest_pe < fx.Int32(npes))
-            dest_pe_safe = valid.select(dest_pe, fx.Int32(0))
-            if const_expr(lean >= 2):
-                lo = fx.Uint32(rocdl.readlane(T.i32, peer_lo_l, row_iter))
-                hi = fx.Uint32(rocdl.readlane(T.i32, peer_hi_l, row_iter))
-                peer_base = fx.Int64((fx.Uint64(hi) << 32) | fx.Uint64(lo))
-            else:
-                peer_base = fx.Int64(rocdl.readfirstlane(T.i64, meta.peer[dest_pe_safe]))
-            slot = dest_lid * fx.Int32(topk) + s
-            row_base = slot * fx.Int32(token_nbytes)
-            if const_expr(not dynamic):
-                row_off = row_base + n_block_idx * fx.Int32(BN * out_elem_bytes)
+            if const_expr(not epi_vec):
+                dest_pe = t >> fx.Int32(log2_max_tok)
+                dest_lid = t & fx.Int32(mask_max_tok)
+                valid = (t < fx.Int32(recv_cap)) & (s < fx.Int32(topk)) & (dest_pe < fx.Int32(npes))
+                dest_pe_safe = valid.select(dest_pe, fx.Int32(0))
+                if const_expr(lean >= 2):
+                    lo = fx.Uint32(rocdl.readlane(T.i32, peer_lo_l, row_iter))
+                    hi = fx.Uint32(rocdl.readlane(T.i32, peer_hi_l, row_iter))
+                    peer_base = fx.Int64((fx.Uint64(hi) << 32) | fx.Uint64(lo))
+                else:
+                    peer_base = fx.Int64(rocdl.readfirstlane(T.i64, meta.peer[dest_pe_safe]))
+                slot = dest_lid * fx.Int32(topk) + s
+                row_base = slot * fx.Int32(token_nbytes)
+                if const_expr(not dynamic):
+                    row_off = row_base + n_block_idx * fx.Int32(BN * out_elem_bytes)
 
             # Inactive lanes read safe LDS and issue a bounded OOB store.
             active = lane < fx.Int32(BN // scatter_vec)
@@ -658,21 +725,26 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
                 ]
                 scale_group_lanes = 32 // scatter_vec
                 if const_expr(epi_lean):
-                    e8m0, payload = _fp8_quant_1x32_lean(vals, route_i8)
+                    e8m0, payload = _fp8_quant_1x32_lean(vals, route_i8, tight=epi_vec)
                     scale_leader = active & ((lane & fx.Int32(3)) == fx.Int32(0))
                 else:
                     e8m0, payload, is_scale_leader = _fp8_quant_1x32(vals, lane)
                     scale_leader = active & is_scale_leader
-                payload_off = (valid & active).select(
-                    row_off + col,
-                    fx.Int32(comb_inp_nbytes),
-                )
+                if const_expr(epi_vec):
+                    payload_off = active.select(row_off + col, fx.Int32(comb_inp_nbytes))
+                else:
+                    payload_off = (valid & active).select(
+                        row_off + col,
+                        fx.Int32(comb_inp_nbytes),
+                    )
                 # Adjacent active lanes issue contiguous 8-byte stores without ds_bpermute gathers.
                 store_peer(peer_base, payload_off, payload, fx.Int32, scatter_vec // 4, fp8_store_cm)
 
                 if const_expr(scale_stage is not None):
                     stage_buf, stage_group0 = scale_stage
-                    if const_expr(epi_lean):
+                    if const_expr(epi_vec):
+                        store_stage_scale(stage_buf, stage_off_l + fx.Int32(row_iter * NW * 16), e8m0)
+                    elif const_expr(epi_lean):
                         # Every lane stores; non-leaders go out of bounds (no branch around the store).
                         stage_off = scale_leader.select(
                             (stage_group0 + row) * fx.Int32(16) + lane // fx.Int32(4),
@@ -759,7 +831,11 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
             else:
                 store_bf16(row_off, pk)
 
-    if const_expr(wide_bf16):
+    if const_expr(m31_unweighted):
+        _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, BM=BM, BN=BN, NW=NW, npes=npes,
+            topk=topk, log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=recv_cap,
+            token_nbytes=token_nbytes, meta=meta, c_pitch=c_pitch, spread=wide_spread, unweighted=True)
+    elif const_expr(wide_bf16):
 
         @flyc.jit
         def scatter_rows():
@@ -770,13 +846,13 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
                     _scatter_fp8_rows_wide(lds_acc_base, n_block_idx, wave, lane, BM=BM, BN=BN, NW=NW, npes=npes,
                         topk=topk, log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=recv_cap,
                         token_nbytes=token_nbytes, meta=meta, c_pitch=c_pitch, N_OUT=N_OUT,
-                        bf16_head_tokens=bf16_head_tokens)
+                        bf16_head_tokens=bf16_head_tokens, spread=wide_spread, tight=wide_tight)
                 else:
                     scatter_rows_by_wave()
             else:
                 _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, BM=BM, BN=BN, NW=NW, npes=npes,
                     topk=topk, log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=recv_cap,
-                    token_nbytes=token_nbytes, meta=meta, c_pitch=c_pitch)
+                    token_nbytes=token_nbytes, meta=meta, c_pitch=c_pitch, spread=wide_spread)
 
         scatter_rows()
     else:

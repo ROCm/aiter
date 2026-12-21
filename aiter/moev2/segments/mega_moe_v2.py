@@ -8,7 +8,8 @@ MORI symmetric-heap buffers, bundle plan and routes) per structure, owned by the
 segment, which adopts it or creates it at `prepare`. A call takes one of the instance's
 routes (`MegaMoEBundlePlan.route_for` of the call's `max_tokens`, the rows on its
 largest rank): the staged route (fixed-slot or compact dispatch, then stage 1 and
-stage 2), a small-input runtime, or the large-input runtime. Structure: `dispatch`
+stage 2), a small-input runtime, or the large-input runtime (on a `fused_only` plan,
+EP8 Kimi-K3, never the staged route). Structure: `dispatch`
 (the staged route's), `capacity` (`max_tok_per_rank`, which sizes the heap),
 `p2p_quant` (the staged GEMM2's payload to the peers; fp8 is lossy), `small_m` (the
 small-input capacities built) and `large_m` (whether the large-input route is built);
@@ -32,7 +33,7 @@ from aiter.jit.utils.chip_info import get_gfx_runtime
 from ..dispatch.buf import CALL_INPUT, Buf
 from ..dispatch.ops import Op
 from ..problem import FrozenMap, ScaleSpec
-from .base import Cap, MemoryNeed, Params, Segment
+from .base import RUNTIME_CLAMPS, Cap, MemoryNeed, Params, Segment
 from .mxfp4 import mxfp4
 
 
@@ -78,9 +79,15 @@ class MegaV2Spec:
         """The instance's bundle plan, as its constructor builds it on `arch` with
         `num_cu` CUs."""
         cfg = _config()
-        small = self.small_m_mtprs
-        if small is None:
-            small = cfg.DEFAULT_SMALL_M_MTPRS if self.routed else ()
+        epr = self.experts // self.world_size
+        small = cfg.instance_small_m_mtprs(
+            self.small_m_mtprs,
+            self.routed,
+            self.world_size,
+            epr,
+            self.model_dim,
+            self.inter_dim,
+        )
         fused = cfg.fused_layout_supported(
             arch=arch,
             world_size=self.world_size,
@@ -93,7 +100,6 @@ class MegaV2Spec:
             act=self.act,
             fanout_masks=tuple(int(m) for m in self.fanout_masks),
         )
-        epr = self.experts // self.world_size
         return cfg.build_mega_moe_bundle_plan(
             self.max_tok_per_rank,
             a_dtype="fp4" if self.quant == "a4w4" else "fp8",
@@ -103,13 +109,23 @@ class MegaV2Spec:
             inter_dim=self.inter_dim,
             world_size=self.world_size,
             small_m_mtprs=(
-                tuple(small) if fused and cfg.small_m_cu_supported(num_cu) else ()
+                tuple(small)
+                if fused
+                and cfg.small_m_cu_supported(num_cu)
+                and (self.world_size, epr, self.model_dim, self.inter_dim)
+                not in cfg.LARGE_M_ONLY_LAYOUTS
+                else ()
             ),
             large_m=fused
             and self.routed
-            and self.max_tok_per_rank in cfg.LARGE_M_MTPRS
-            and (self.world_size, epr, self.model_dim, self.inter_dim)
-            not in cfg.SMALL_M_ONLY_LAYOUTS,
+            and cfg.large_m_layout_mtpr(
+                self.max_tok_per_rank,
+                world_size=self.world_size,
+                experts_per_rank=epr,
+                model_dim=self.model_dim,
+                inter_dim=self.inter_dim,
+                quant=self.quant,
+            ),
         )
 
 
@@ -281,6 +297,7 @@ class MegaMoEV2Segment(Segment):
             features=frozenset({"invalid_slots"}),
             shared=True,
             parallel=True,
+            clamps=RUNTIME_CLAMPS,
         ),
     )
     structure_params = frozenset(
@@ -408,7 +425,8 @@ class MegaMoEV2Segment(Segment):
     # `MegaMoEV2.forward` and `forward_prequant`, in their order.
 
     def route(self, run_tokens: int, max_tokens, small_m: bool = True) -> tuple:
-        """`(route, capacity)` of the call (`_route`; None: the staged route)."""
+        """`(route, capacity)` of the call (`_route`; None: the staged route, or on a
+        `fused_only` plan the instance capacity)."""
         return self.mega._route(run_tokens, max_tokens, small_m=small_m)
 
     def check_prequant(self, run_tokens: int) -> None:

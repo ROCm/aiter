@@ -4,13 +4,16 @@
 
 `prepare_process()` must run before torch or aiter is imported: it hides the GPUs and
 removes environment variables that change dispatch, so results depend only on the code
-and the shipped tuned tables.
+and the tuned tables (the shipped ones, or those it is given).
 
 `simulated_arch(name)` then patches, for the duration of the block:
 - the chip-info functions (`get_gfx`, `get_gfx_runtime`, `get_cu_num`) in every loaded
   module that bound them by name;
-- `aiter.dtypes.fp8` and the import-time copies of it in `fused_moe_1stage_dict`;
-- hardware probes that ask the compiled kernels about the real GPU (`PROBE_STUBS`).
+- `aiter.dtypes.fp8` and the import-time copies of it in `fused_moe_1stage_dict` and
+  the mega_moe recipe's `_DISPATCH_WIRE_SPECS`;
+- hardware probes that ask the compiled kernels about the real GPU (`PROBE_STUBS`);
+- `FLYDSL_GPU_ARCH`, the arch FlyDSL reads itself (with the GPUs hidden, it may raise
+  without it).
 
 Probe stubs are a documented approximation: they answer from the shape alone, so a
 snapshot records dispatch logic, not the contents of each arch's kernel tables.
@@ -24,6 +27,7 @@ the PR.
 """
 
 import contextlib
+import dataclasses
 import os
 import sys
 
@@ -40,6 +44,12 @@ ARCHS = {
 CALL_ONLY_ARCHS = {
     "gfx1250": ("gfx1250", 256),
 }
+# Archs only shipped tuned rows name (MI300A, gfx950 with 128 CUs): `convert_tables.py`
+# converts their rows, and the dispatch snapshot does not cover them.
+TABLE_ONLY_ARCHS = {
+    "gfx942_cu228": ("gfx942", 228),
+    "gfx950_cu128": ("gfx950", 128),
+}
 
 _KEEP_ENV = {
     "AITER_ROOT_DIR",
@@ -52,11 +62,15 @@ _EXTRA_SCRUB_ENV = {"GPU_ARCHS", "GPTOSS_SWIGLU_MXFP4_BF16_BOUND"}
 _CHIP_FUNCS = ("get_gfx", "get_gfx_runtime", "get_cu_num")
 
 
-def prepare_process(tuned_tables=None):
+def prepare_process(legacy_tables=None, v2_tables=None, env=()):
     """Hide GPUs and drop dispatch-affecting env vars. Call before importing torch.
 
-    `tuned_tables` maps `AITER_CONFIG_*` names to CSV paths to use instead of the
-    shipped tables (the snapshot freezes its inputs this way).
+    `legacy_tables` (`{"fmoe": path, "fhmoe": path}`, either optional) gives legacy
+    dispatch these CSVs instead of the shipped tables (`use_legacy_tables`, which
+    imports aiter), and `v2_tables` (paths) v2 dispatch these instead of its shipped
+    tables (`AITER_MOEV2_TUNED_TABLE`, mode replace): the snapshot freezes its inputs
+    this way. `env` (`NAME=VALUE` items) is set after the variables are dropped and
+    before aiter is imported.
     """
     if "torch" in sys.modules:
         raise RuntimeError("prepare_process() must run before torch is imported")
@@ -69,8 +83,34 @@ def prepare_process(tuned_tables=None):
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     os.environ["ROCR_VISIBLE_DEVICES"] = "-1"
     os.environ["AITER_LOG_LEVEL"] = "ERROR"
-    for name, path in (tuned_tables or {}).items():
-        os.environ[name] = str(path)
+    for item in env:
+        name, _, value = item.partition("=")
+        os.environ[name] = value
+    if v2_tables is not None:
+        os.environ["AITER_MOEV2_TUNED_TABLE"] = os.pathsep.join(map(str, v2_tables))
+        os.environ["AITER_MOEV2_TUNED_TABLE_MODE"] = "replace"
+    if legacy_tables:
+        use_legacy_tables(legacy_tables)
+
+
+_LEGACY_TABLE_FILES = {
+    "fmoe": "AITER_CONFIG_FMOE_FILE",
+    "fhmoe": "AITER_CONFIG_FHMOE_FILE",
+}
+
+
+def use_legacy_tables(tables):
+    """Make legacy dispatch in this process read `tables` (`{"fmoe": path, "fhmoe":
+    path}`), as with AITER_CONFIG_FMOE and AITER_CONFIG_FHMOE naming them, without
+    setting those (while they are set, v2 hands its calls back to legacy)."""
+    from aiter.jit import core
+
+    for name, path in tables.items():
+        setattr(
+            core.AITER_CONFIG,
+            _LEGACY_TABLE_FILES[name],
+            property(lambda self, path=str(path): path),
+        )
 
 
 def _probe_fmoe_fp8_blockscale_g1u1_has_kernel(
@@ -141,18 +181,34 @@ def _patched(obj, name, value):
 
 
 @contextlib.contextmanager
+def _env(name, value):
+    old = os.environ.get(name)
+    os.environ[name] = value
+    try:
+        yield
+    finally:
+        if old is None:
+            del os.environ[name]
+        else:
+            os.environ[name] = old
+
+
+@contextlib.contextmanager
 def simulated_arch(name):
+    import torch
+
     import aiter
     import aiter.fhmoe as _fhmoe  # noqa: F401 - preload before scanning bindings
     import aiter.fused_moe as fm
     from aiter.jit.utils import chip_info
     from aiter.moev2 import paths
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import recipe as _mega_recipe
     from aiter.utility import dtypes
 
     # Built-in paths bind chip-info helpers at import time. Load them before the module
     # scan so every alias is patched for this context and restored when it exits.
     paths.registered()
-    gfx, cu_num = {**ARCHS, **CALL_ONLY_ARCHS}[name]
+    gfx, cu_num = {**ARCHS, **CALL_ONLY_ARCHS, **TABLE_ONLY_ARCHS}[name]
     fakes = {
         "get_gfx": lambda: gfx,
         "get_gfx_runtime": lambda: gfx,
@@ -168,6 +224,24 @@ def simulated_arch(name):
         }
         for arch, table in fm.fused_moe_1stage_dict.items()
     }
+    # The mega_moe recipe freezes the host's fp8 flavor into its dispatch-wire specs
+    # at import, one more import-time copy of `dtypes.fp8` to re-point at the
+    # simulated arch's flavor (a gfx942 host would otherwise dispatch e4m3fnuz
+    # over a wire gfx1250 does not have). Only a real e4m3 encoding is re-pointed:
+    # with no GPU the import-time flavor is the uint8 fallback, which the fp4 wire's
+    # recv_dtype also uses, and the no-GPU snapshot has always frozen it that way.
+    e4m3 = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+    mega_wires = {
+        wire: dataclasses.replace(
+            spec,
+            **{
+                field: arch_fp8
+                for field in ("mori_dtype", "quant_dtype", "recv_dtype")
+                if import_fp8 in e4m3 and getattr(spec, field) is import_fp8
+            },
+        )
+        for wire, spec in _mega_recipe._DISPATCH_WIRE_SPECS.items()
+    }
 
     with contextlib.ExitStack() as stack:
         for module in list(sys.modules.values()):
@@ -175,8 +249,10 @@ def simulated_arch(name):
                 stack.enter_context(_patched(module, bound_as, fakes[key]))
         stack.enter_context(_patched(dtypes, "fp8", arch_fp8))
         stack.enter_context(_patched(fm, "fused_moe_1stage_dict", one_stage))
+        stack.enter_context(_patched(_mega_recipe, "_DISPATCH_WIRE_SPECS", mega_wires))
         for probe, stub in PROBE_STUBS.items():
             stack.enter_context(_patched(aiter, probe, stub))
+        stack.enter_context(_env("FLYDSL_GPU_ARCH", gfx))
         clear_dispatch_caches()
         try:
             yield gfx, cu_num
