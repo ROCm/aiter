@@ -3334,11 +3334,23 @@ def _run_ret_merge(args, rank, world, device):
     variants = [
         (
             "r4_i8",
-            {"ret_merge": 4, "ret_merge_i8": True, "route_i8": True, "comb_split": 1},
+            {
+                "ret_merge": 4,
+                "ret_merge_i8": True,
+                "route_i8": True,
+                "epi_vec": True,
+                "comb_split": 1,
+            },
         ),
         (
             "r4_i8_e4m3",
-            {"ret_merge": 4, "ret_merge_i8": True, "route_i8": False, "comb_split": 1},
+            {
+                "ret_merge": 4,
+                "ret_merge_i8": True,
+                "route_i8": False,
+                "epi_vec": False,
+                "comb_split": 1,
+            },
         ),
         (
             f"r3_bf16_s{split2}",
@@ -3346,6 +3358,7 @@ def _run_ret_merge(args, rank, world, device):
                 "ret_merge": 3,
                 "ret_merge_i8": False,
                 "route_i8": True,
+                "epi_vec": False,
                 "comb_split": split2,
             },
         ),
@@ -3354,16 +3367,29 @@ def _run_ret_merge(args, rank, world, device):
     failures = []
     for label, ov in variants:
 
-        def _patched(*a, _ov=ov, **kw):
+        def _patched(*a, _ov=ov, _lbl=label, **kw):
             c = orig_select(*a, **kw)
+            k2 = c.fused_stage2
+            extra = dict(_ov)
+            if (
+                _lbl == "r4_i8"
+                and k2.ascale_lds
+                and k2.skip_pad
+                and not k2.xcd_n
+                and not k2.a_ahead
+                and k2.m_group
+                and not k2.unit128_gate
+                and not k2.fast_next
+            ):
+                extra.update({"unit128": 1, "unit128_pre": True})
+            else:
+                extra["unit128_pre"] = False
             return replace(
                 c,
                 fused_stage2=replace(
-                    c.fused_stage2,
+                    k2,
                     comb_tok_wait=True,
-                    epi_vec=False,
-                    unit128_pre=False,
-                    **_ov,
+                    **extra,
                 ),
             )
 

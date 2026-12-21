@@ -2793,8 +2793,9 @@ def test_kimi_k3_fused_layout():
 
 def test_ret_merge_spec_supports_topk_up_to_16(dry):
     """RetMerge generalizes across topk <= 16 (2..5 merged rows), BF16 or 1x32 i8 staging,
-    route_i8 or E4M3 wire, comb_split > 1, and unit128=1 / unit128=0, while rejecting
-    epi_vec, non-power-of-two npes, post_norm (in both spec and compiler), and merge without scale_stage.
+    route_i8 or E4M3 wire, comb_split > 1, epi_vec=True, and unit128=1 (with unit128_pre) /
+    unit128=0, while rejecting non-power-of-two npes, post_norm (in both spec and compiler),
+    and merge without scale_stage.
     """
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
         RET_MERGE_MAX_ROWS,
@@ -2839,7 +2840,7 @@ def test_ret_merge_spec_supports_topk_up_to_16(dry):
                     ) == stage_i8
                     assert bool(s2.get("route_i8", False)) == route_i8
                     assert bool(c.get("route_i8", False)) == route_i8
-        # Reject out-of-range rows, topk > 16, ret_merge_i8 without ret_merge, epi_vec,
+        # Reject out-of-range rows, topk > 16, ret_merge_i8 without ret_merge,
         # invalid npes (npes < 2 or non-power-of-two), and post_norm.
         for bad_rows in (1, 6, 16):
             bad = replace(
@@ -2865,14 +2866,27 @@ def test_ret_merge_spec_supports_topk_up_to_16(dry):
                 ),
                 **kw,
             )
-        with pytest.raises(AssertionError):
-            large_m_kernel_specs(
-                replace(
-                    base,
-                    fused_stage2=replace(base.fused_stage2, ret_merge=3, epi_vec=True),
-                ),
-                **kw,
-            )
+        # epi_vec and unit128_pre are supported with ret_merge up to topk <= 16.
+        cfg_rm_full = replace(
+            base,
+            fused_stage2=replace(
+                base.fused_stage2,
+                ret_merge=3,
+                ret_merge_i8=True,
+                route_i8=True,
+                epi_vec=True,
+                unit128_pre=(base.fused_stage2.unit128 == 1),
+            ),
+        )
+        s2_rm_full, c_rm_full = large_m_kernel_specs(cfg_rm_full, **kw)
+        s2_rm_full_d, c_rm_full_d = dict(s2_rm_full), dict(c_rm_full)
+        assert s2_rm_full_d["ret_merge"][1:] == (3, True)
+        assert s2_rm_full_d["epi_lean"] == 2
+        assert s2_rm_full_d.get("route_i8") is True
+        assert bool(s2_rm_full_d.get("g2_u128_pre", 0)) == (
+            base.fused_stage2.unit128 == 1
+        )
+        assert c_rm_full_d.get("route_i8") is True
         for bad_npes in (1, 3, 6):
             with pytest.raises(AssertionError):
                 large_m_kernel_specs(
@@ -2928,7 +2942,7 @@ def test_ret_merge_spec_supports_topk_up_to_16(dry):
             num_dispatch_cu=96,
         )
 
-    # p2p_scatter_epilog refuses merge without scale_stage.
+    # p2p_scatter_epilog refuses merge without scale_stage, and accepts epi_lean=2 (epi_vec) with merge at topk=16.
     import flydsl.expr as fx
     from flydsl._mlir import ir
     from flydsl._mlir.dialects import func
@@ -2962,6 +2976,30 @@ def test_ret_merge_spec_supports_topk_up_to_16(dry):
                     elem_view_stores=True,
                     epi_lean=True,
                     scale_stage=None,
+                    merge=(0, mg_dummy, 0),
+                )
+            with ir.InsertionPoint(bb), pytest.raises(AssertionError):
+                p2p_scatter_epilog(
+                    fx.Int32(bb.arguments[0]),
+                    (),
+                    fx.Int32(bb.arguments[1]),
+                    fx.Int32(bb.arguments[2]),
+                    fx.Int32(bb.arguments[3]),
+                    N_OUT=5120,
+                    BM=64,
+                    BN=512,
+                    npes=4,
+                    topk=17,
+                    log2_max_tok=10,
+                    mask_max_tok=1023,
+                    recv_cap=4096,
+                    comb_inp_nbytes=1024 * 17 * 5376,
+                    meta=None,
+                    p2p_quant_type="fp8_blockwise_1x32",
+                    NW=8,
+                    elem_view_stores=True,
+                    epi_lean=2,
+                    scale_stage=(object(), 0),
                     merge=(0, mg_dummy, 0),
                 )
 

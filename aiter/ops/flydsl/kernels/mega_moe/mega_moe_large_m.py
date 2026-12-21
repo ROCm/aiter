@@ -2858,19 +2858,30 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
             group = lane_has_scales.select(group, fx.Int32(ceildiv(scale_stage_nbytes, 16)))
             groups.append(buf_copy_load(stage_buf, group, unit_elems=4))
         vec = int(epi_lean) >= 2 and mg is None
-        if const_expr(vec):
+        vec_mg = int(epi_lean) >= 2 and mg is not None
+        if const_expr(vec or vec_mg):
             # Lane l decodes row (wave + l * NW) once: its peer base and first scale group (out of bounds when invalid).
             p_l = fx.ptr_load(meta.packed.at_byte((wave + (lane % fx.Int32(rows // NW)) * fx.Int32(NW)) * fx.Int32(4)))
             t_l = p_l & fx.Int32(0x00FFFFFF)
             s_l = p_l.shrui(fx.Int32(24))
+            if const_expr(vec_mg):
+                s_l = s_l & fx.Int32(15)
             pe_l = t_l >> fx.Int32(log2_max_tok)
             valid_l = (t_l < fx.Int32(_recv_cap)) & (s_l < fx.Int32(topk)) & (pe_l < fx.Int32(npes))
             peer_lo_l, peer_hi_l = meta.peer_pair(valid_l.select(pe_l, fx.Int32(0)))
-            group0_l = valid_l.select(
-                ((t_l & fx.Int32(mask_max_tok)) * fx.Int32(topk) + s_l) * fx.Int32(p2p_row_nbytes // 16)
-                + fx.Int32(N_OUT // 16),
-                fx.Int32(ceildiv(_comb_inp_nbytes, 16)),
-            )
+            if const_expr(vec_mg):
+                single_l = valid_l & (p_l.shrui(fx.Int32(28)) == fx.Int32(0))
+                group0_l = single_l.select(
+                    ((t_l & fx.Int32(mask_max_tok)) * fx.Int32(topk) + s_l) * fx.Int32(p2p_row_nbytes // 16)
+                    + fx.Int32(N_OUT // 16),
+                    fx.Int32(ceildiv(_comb_inp_nbytes, 16)),
+                )
+            else:
+                group0_l = valid_l.select(
+                    ((t_l & fx.Int32(mask_max_tok)) * fx.Int32(topk) + s_l) * fx.Int32(p2p_row_nbytes // 16)
+                    + fx.Int32(N_OUT // 16),
+                    fx.Int32(ceildiv(_comb_inp_nbytes, 16)),
+                )
             lane_group = (lane < fx.Int32(scale_groups)).select(lane, fx.Int32(ceildiv(_comb_inp_nbytes, 16)))
         for row_iter in range_constexpr(rows // NW if vec else 0):
             lo = fx.Uint32(fx.rocdl.readlane(T.i32, peer_lo_l, row_iter))
@@ -2881,7 +2892,13 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
                 groups[row_iter], unit_elems=4, cache_modifier=p2p_cache_mod)
         for row_iter in range_constexpr(0 if vec else rows // NW):
             row = wave + fx.Int32(row_iter * NW)
-            p = fx.Int32(fx.rocdl.readfirstlane(T.i32, meta.packed[row]))
+            if const_expr(vec_mg):
+                p = fx.Int32(fx.rocdl.readlane(T.i32, p_l, row_iter))
+                lo = fx.Uint32(fx.rocdl.readlane(T.i32, peer_lo_l, row_iter))
+                hi = fx.Uint32(fx.rocdl.readlane(T.i32, peer_hi_l, row_iter))
+                peer_base = fx.Int64((fx.Uint64(hi) << 32) | fx.Uint64(lo))
+            else:
+                p = fx.Int32(fx.rocdl.readfirstlane(T.i32, meta.packed[row]))
             t = p & fx.Int32(0x00FFFFFF)
             s = p.shrui(fx.Int32(24))
             if const_expr(mg is not None):
@@ -2890,7 +2907,8 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
             dest_lid = t & fx.Int32(mask_max_tok)
             valid = (t < fx.Int32(_recv_cap)) & (s < fx.Int32(topk)) & (dest_pe < fx.Int32(npes))
             dest_pe_safe = valid.select(dest_pe, fx.Int32(0))
-            peer_base = fx.Int64(fx.rocdl.readfirstlane(T.i64, meta.peer[dest_pe_safe]))
+            if const_expr(not vec_mg):
+                peer_base = fx.Int64(fx.rocdl.readfirstlane(T.i64, meta.peer[dest_pe_safe]))
             # 16-byte scale groups of the peer's rows (p2p_row_nbytes and N_OUT are multiples of 16).
             dst = ptr_buf_tensor(peer_base, fx.Int32, unit_elems=4, num_records_bytes=_comb_inp_nbytes)
             group = groups[row_iter]
@@ -2917,10 +2935,13 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
                     fx.Int32(ceildiv(_comb_inp_nbytes, 16))), mg_group, unit_elems=4, cache_modifier=p2p_cache_mod)
                 mg_sends.append((mg_send, dest_pe_safe, dest_lid, mg_ntot))
             # Lanes past the n-blocks send zeros so the row's scale lines are written whole.
-            scale_group = (valid & (lane < fx.Int32(scale_groups))).select(
-                (dest_lid * fx.Int32(topk) + s) * fx.Int32(p2p_row_nbytes // 16) + fx.Int32(N_OUT // 16) + lane,
-                fx.Int32(ceildiv(_comb_inp_nbytes, 16)),
-            )
+            if const_expr(vec_mg):
+                scale_group = fx.Int32(fx.rocdl.readlane(T.i32, group0_l, row_iter)) + lane_group
+            else:
+                scale_group = (valid & (lane < fx.Int32(scale_groups))).select(
+                    (dest_lid * fx.Int32(topk) + s) * fx.Int32(p2p_row_nbytes // 16) + fx.Int32(N_OUT // 16) + lane,
+                    fx.Int32(ceildiv(_comb_inp_nbytes, 16)),
+                )
             buf_copy_store(dst, scale_group, group, unit_elems=4, cache_modifier=p2p_cache_mod)
         rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
         for mg_i in range_constexpr(len(mg_sends)):
@@ -3292,7 +3313,7 @@ def large_m_kernel_specs(
         assert int(k2.unit128) in (1, 2) and (int(k2.unit128) == 1 or k2.fold_tail)
         assert not k2.unit128_gate or (int(k2.unit128) == 2 and k1.skew_gate and not k2.fast_next)
         if k2.unit128_pre:
-            assert int(k2.unit128) == 1 and not (k2.unit128_gate or k2.fast_next or k2.ret_merge)
+            assert int(k2.unit128) == 1 and not (k2.unit128_gate or k2.fast_next)
             s2_spec += (("g2_u128_pre", 1),)
         s2_spec += (("g2_u128", (int(k2.unit128), int(k2.unit128_a_look), int(k2.unit128_w_groups),
             int(k2.unit128_gate))),)
@@ -3323,7 +3344,6 @@ def large_m_kernel_specs(
         assert (
             k2.scale_stage
             and k2.epi_lean
-            and not k2.epi_vec
             and k2.comb_tok_wait
             and k1.batch_rows
             and topk <= 16
