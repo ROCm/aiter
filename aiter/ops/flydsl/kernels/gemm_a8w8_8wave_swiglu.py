@@ -8,11 +8,18 @@ The gate-up GEMM of a SwiGLU feed-forward, with silu(gate) * up applied to the
 fp32 accumulators and written as bf16. The kernel runs the stock kernel's
 _Pipeline8w with the second B half reading the up rows of the same output
 columns.
+
+The epilogue computes SiLU on the hardware exp2 and reciprocal and writes the
+bf16 values that g / (1 + exp(-g)) * u rounds to (swiglu_bf16_pair).
 """
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl.expr import range_constexpr
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import llvm as _llvm
+from flydsl._mlir.dialects import scf
+from flydsl.expr import range_constexpr, rocdl
+from flydsl.expr.typing import T, as_ir_value
 from flydsl.expr.typing import Vector as Vec
 
 from aiter.ops.flydsl.kernels.gemm_a8w8_8wave import (
@@ -21,9 +28,99 @@ from aiter.ops.flydsl.kernels.gemm_a8w8_8wave import (
     _wave_row_barrier,
 )
 from aiter.ops.flydsl.kernels.kernels_common import (
+    LOG2E,
     ceildiv,
     set_slp_vectorize_once_used,
 )
+
+# For every fp32 g above SILU_G_FLUSH, silu_mul_fast and silu_mul_exact at
+# u = 1 give bitwise equal quotients, or quotients within the bound below. The
+# bound covers their gap plus one rounding of each line's multiply by u, as a
+# fraction of the fast quotient:
+#   b(g) = SILU_BOUND_A + SILU_BOUND_B * max(-g, 0).
+#
+# SILU_BOUND_B covers the rounding of g * -log2 e before v_exp_f32,
+# SILU_BOUND_A the other roundings and the exp and reciprocal errors. The op
+# test checks the bound at every such g (run_fp8_8wave_swiglu_silu_checks in
+# op_tests/test_gemm_a8w8.py).
+#
+# From about g = -87.34 down, 1 + exp2(g * -log2 e) exceeds 2^126 and
+# v_rcp_f32 flushes its result to zero. SILU_G_FLUSH, -87, flags values from a
+# little above that point.
+SILU_BOUND_A = 2e-6
+SILU_BOUND_B = 1.6e-7
+SILU_G_FLUSH = -87.0
+# llvm.is.fpclass test bits: NaN, +-inf, +-subnormal.
+_FPCLASS_NAN_INF_SUBNORMAL = 0x3 | 0x4 | 0x200 | 0x10 | 0x80
+
+
+def silu_mul_exact(g, u):
+    """silu(g) * u as the epilogue defines it: g / (1 + exp(-g)) * u on expf
+    and the IEEE divide, no fast-math flags."""
+    return g / (fx.Float32(1.0) + fx.exp(fx.Float32(0.0) - g)) * u
+
+
+def silu_mul_fast(g, u):
+    """silu(g) * u on v_exp_f32 and v_rcp_f32, the sigmoid of kernels/act.py.
+    Not shared with act.py: SILU_BOUND_A and SILU_BOUND_B hold for this
+    sequence only."""
+    e = fx.exp2(g * fx.Float32(-LOG2E), fastmath="afn")
+    r = fx.Float32(rocdl.rcp(T.f32, as_ir_value(fx.Float32(1.0) + e)))
+    return g * r * u
+
+
+def pack_bf16_pair(a, b):
+    """bf16(a) in the low half of an i32, bf16(b) in the high half."""
+    pair = Vec.from_elements([a, b], dtype=fx.Float32).to(fx.BFloat16)
+    return pair.bitcast(fx.Int32)[0]
+
+
+def swiglu_bf16_pair(g0, u0, g1, u1):
+    """silu(g) * u of two values of a lane in bf16, packed by pack_bf16_pair
+    and equal bit for bit to the rounding of silu_mul_exact; and whether the
+    wave took silu_mul_exact for them.
+
+    Each y = silu_mul_fast(g, u) is bracketed by y (1 -+ b(g)), each end
+    rounded once by an fma. Rounding to bf16 is monotonic, so where both ends
+    round to the same bf16, the exact value, which lies between them, rounds
+    to it too; the upper end also keeps a zero's sign.
+
+    A value is flagged when its ends round apart (a zero's sign aside), when
+    g <= SILU_G_FLUSH, or when y is NaN, infinite or subnormal, where the bound
+    does not hold.
+
+    If any lane of the wave flags a value, the wave computes its pair by
+    silu_mul_exact in one wave-uniform branch.
+    """
+    gs, us = (g0, g1), (u0, u1)
+    ys = [silu_mul_fast(g, u) for g, u in zip(gs, us)]
+    los, his, bad = [], [], None
+    for y, g in zip(ys, gs):
+        b = fx.math.fma(
+            fx.max(-g, fx.Float32(0.0), propagate_nan=False),
+            fx.Float32(SILU_BOUND_B),
+            fx.Float32(SILU_BOUND_A),
+        )
+        los.append(fx.math.fma(y, -b, y))
+        his.append(fx.math.fma(y, b, y))
+        odd = fx.Boolean(
+            _llvm.intr_is_fpclass(
+                fx.Boolean.ir_type, as_ir_value(y), _FPCLASS_NAN_INF_SUBNORMAL
+            )
+        )
+        flag = odd | (g <= fx.Float32(SILU_G_FLUSH))
+        bad = flag if bad is None else bad | flag
+    lo = pack_bf16_pair(*los)
+    hi = pack_bf16_pair(*his)
+    bad = bad | (((lo ^ hi) & 0x7FFF7FFF) != 0)
+    take_exact = fx.Int64(rocdl.ballot(T.i64, bad)) != 0
+    op = scf.IfOp(as_ir_value(take_exact), [T.i32], has_else=True)
+    with ir.InsertionPoint(op.then_block):
+        exact = pack_bf16_pair(silu_mul_exact(g0, u0), silu_mul_exact(g1, u1))
+        scf.YieldOp([as_ir_value(exact)])
+    with ir.InsertionPoint(op.else_block):
+        scf.YieldOp([as_ir_value(hi)])
+    return fx.Int32(op.results[0]), take_exact
 
 
 class StoreSwiGLU:
@@ -31,9 +128,11 @@ class StoreSwiGLU:
 
     ``c_gate`` and ``c_up`` hold the same output elements: B half 0 loads the
     gate rows [n0, n0 + 128) of the weight and B half 1 the up rows c_n
-    further, so out[m, n] = silu(g) * u with g = acc_g * (sa[m] * sb[n]) and
-    u = acc_u * (sa[m] * sb[c_n + n]); silu(g) = g / (1 + exp(-g)), no
-    fast-math flags, and one rounding of the fp32 result to bf16.
+    further.
+
+    So out[m, n] = silu(g) * u, with g = acc_g * (sa[m] * sb[n]) and
+    u = acc_u * (sa[m] * sb[c_n + n]). It is the bf16 rounding of
+    silu_mul_exact, computed two values at a time by swiglu_bf16_pair.
     """
 
     def __init__(
@@ -110,8 +209,6 @@ class StoreSwiGLU:
             self._load_sb(self.c_cols + cols[tj])
             for tj in range_constexpr(self.n_tiles_b)
         ]
-        one = fx.Float32(1.0)
-        zero = fx.Float32(0.0)
         oob = fx.Int32(self.c_rows * self.c_cols)
         for ti in range_constexpr(self.n_tiles_a):
             row0 = base_row + ti * 16 + (lane // 16) * 4
@@ -119,12 +216,17 @@ class StoreSwiGLU:
                 g_vec = Vec(c_gate[self.c_idx_fn(ti, tj)])
                 u_vec = Vec(c_up[self.c_idx_fn(ti, tj)])
                 col_valid = cols[tj] < self.c_cols
-                for r in range_constexpr(4):
-                    g = g_vec[r] * (a_scales[ti][r] * b_gate[tj])
-                    u = u_vec[r] * (a_scales[ti][r] * b_up[tj])
-                    y = g / (one + fx.exp(zero - g)) * u
-                    index = (row0 + r) * self.c_cols + cols[tj]
-                    self._store(y.to(fx.BFloat16), col_valid.select(index, oob))
+                for r in range_constexpr(0, 4, 2):
+                    gu = []
+                    for i in range_constexpr(r, r + 2):
+                        gu.append(g_vec[i] * (a_scales[ti][i] * b_gate[tj]))
+                        gu.append(u_vec[i] * (a_scales[ti][i] * b_up[tj]))
+                    bits, _ = swiglu_bf16_pair(*gu)
+                    halves = Vec.from_elements([bits], dtype=fx.Int32)
+                    halves = halves.bitcast(fx.BFloat16)
+                    for i in range_constexpr(2):
+                        index = (row0 + r + i) * self.c_cols + cols[tj]
+                        self._store(halves[i], col_valid.select(index, oob))
 
 
 def compile_fp8_gemm_8w_swiglu(

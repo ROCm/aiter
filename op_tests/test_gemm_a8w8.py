@@ -1573,6 +1573,258 @@ def run_fp8_8wave_swiglu_correctness():
     )
 
 
+def _swiglu_silu_probes():
+    """Two elementwise kernels on the SwiGLU epilogue's own functions:
+
+    - quotients(G, QF, QE, n): QF = silu_mul_fast(g, 1) and
+      QE = silu_mul_exact(g, 1);
+    - pairs(G, U, P, E, X, lanes): lane i takes values 2i and 2i + 1.
+      P = swiglu_bf16_pair's bits, E = silu_mul_exact rounded to bf16 (packed
+      the same way), X = 1 where its wave took silu_mul_exact.
+    """
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+    from flydsl.expr.typing import Vector as Vec
+
+    from aiter.ops.flydsl.kernels import gemm_a8w8_8wave_swiglu as kern
+    from aiter.ops.flydsl.kernels.kernels_common import ceildiv
+
+    block = 256
+
+    class Flat:
+        def __init__(self, t, n, dtype):
+            buf = fx.rocdl.make_buffer_tensor(
+                t, max_size=False, num_records_bytes=n * 4
+            )
+            self.div = fx.logical_divide(buf, fx.make_layout(1, 1))
+            self.atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), dtype)
+            self.reg = fx.make_rmem_tensor(fx.make_layout(1, 1), dtype)
+            self.dtype = dtype
+
+        def __getitem__(self, i):
+            fx.copy(self.atom, fx.slice(self.div, (None, fx.Int32(i))), self.reg)
+            return Vec(fx.memref_load_vec(self.reg))[0]
+
+        def __setitem__(self, i, value):
+            fx.memref_store_vec(fx.full(1, value, self.dtype), self.reg)
+            fx.copy(self.atom, self.reg, fx.slice(self.div, (None, fx.Int32(i))))
+
+    @flyc.kernel(name="swiglu_silu_quotients", known_block_size=[block, 1, 1])
+    def quotients_kernel(G: fx.Tensor, QF: fx.Tensor, QE: fx.Tensor, n: fx.Int32):
+        i = fx.block_idx.x * block + fx.thread_idx.x
+        g = Flat(G, n, fx.Float32)[i]
+        Flat(QF, n, fx.Float32)[i] = kern.silu_mul_fast(g, fx.Float32(1.0))
+        Flat(QE, n, fx.Float32)[i] = kern.silu_mul_exact(g, fx.Float32(1.0))
+
+    @flyc.kernel(name="swiglu_silu_pairs", known_block_size=[block, 1, 1])
+    def pairs_kernel(
+        G: fx.Tensor,
+        U: fx.Tensor,
+        P: fx.Tensor,
+        E: fx.Tensor,
+        X: fx.Tensor,
+        lanes: fx.Int32,
+    ):
+        i = fx.block_idx.x * block + fx.thread_idx.x
+        g, u = Flat(G, 2 * lanes, fx.Float32), Flat(U, 2 * lanes, fx.Float32)
+        g0, u0, g1, u1 = g[2 * i], u[2 * i], g[2 * i + 1], u[2 * i + 1]
+        bits, took_exact = kern.swiglu_bf16_pair(g0, u0, g1, u1)
+        Flat(P, lanes, fx.Int32)[i] = bits
+        Flat(E, lanes, fx.Int32)[i] = kern.pack_bf16_pair(
+            kern.silu_mul_exact(g0, u0), kern.silu_mul_exact(g1, u1)
+        )
+        Flat(X, lanes, fx.Int32)[i] = took_exact.select(fx.Int32(1), fx.Int32(0))
+
+    @flyc.jit
+    def quotients(
+        G: fx.Tensor, QF: fx.Tensor, QE: fx.Tensor, n: fx.Int32, stream: fx.Stream
+    ):
+        quotients_kernel(G, QF, QE, n).launch(
+            grid=(ceildiv(n, block), 1, 1), block=(block, 1, 1), stream=stream
+        )
+
+    @flyc.jit
+    def pairs(
+        G: fx.Tensor,
+        U: fx.Tensor,
+        P: fx.Tensor,
+        E: fx.Tensor,
+        X: fx.Tensor,
+        lanes: fx.Int32,
+        stream: fx.Stream,
+    ):
+        pairs_kernel(G, U, P, E, X, lanes).launch(
+            grid=(ceildiv(lanes, block), 1, 1), block=(block, 1, 1), stream=stream
+        )
+
+    return quotients, pairs
+
+
+@torch.no_grad()
+def run_fp8_8wave_swiglu_silu_checks():
+    """The SwiGLU epilogue's SiLU against its exact line: the bound of
+    kernels/gemm_a8w8_8wave_swiglu.py at every fp32 g above SILU_G_FLUSH, and
+    swiglu_bf16_pair bit for bit against silu_mul_exact rounded to bf16."""
+    if get_gfx() != "gfx950":
+        aiter.logger.info("FP8 8-wave SwiGLU SiLU checks: skipped, requires gfx950")
+        return
+    import flydsl.expr as fx
+
+    from aiter.ops.flydsl.kernels import gemm_a8w8_8wave_swiglu as kern
+    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+    quotients, pairs = _swiglu_silu_probes()
+    stream = fx.Stream(torch.cuda.current_stream())
+
+    # Every fp32 g above SILU_G_FLUSH, as bit patterns: +0 to +inf, then -0 up
+    # to SILU_G_FLUSH. Where the two quotients differ, the fast one must be
+    # normal and finite.
+    #
+    # Their gap must stay within the bound less what each line's multiply by u
+    # adds. Each multiply adds one rounding, 2^-24 of a normal value. So:
+    #   (rho + (1 + rho) 2^-24 (1 + 2^-8) + 2^-24) / (1 - 2^-24) <= b(g).
+    #
+    # Here b(g) is as the kernel's fp32 fma computes it:
+    #   (A + B max(-g, 0)) (1 - 2^-24).
+    flush_bits = torch.tensor([kern.SILU_G_FLUSH]).view(torch.int32).item()
+    eps = 2.0**-24
+    bound_a = torch.tensor(kern.SILU_BOUND_A, dtype=torch.float32).item()
+    bound_b = torch.tensor(kern.SILU_BOUND_B, dtype=torch.float32).item()
+    values, worst = 0, 0.0
+    chunk = 1 << 26
+    for lo, hi in ((0, 0x7F800001), (1 << 31, flush_bits + (1 << 32))):
+        for start in range(lo, hi, chunk):
+            bits = torch.arange(start, min(start + chunk, hi), device="cuda")
+            g = torch.where(bits >= 1 << 31, bits - (1 << 32), bits)
+            g = g.to(torch.int32).view(torch.float32)
+            qf, qe = torch.empty_like(g), torch.empty_like(g)
+            _run_compiled(quotients, g, qf, qe, g.numel(), stream)
+            same = qf.view(torch.int32) == qe.view(torch.int32)
+            fd, ed = qf.double(), qe.double()
+            normal = torch.isfinite(fd) & (fd.abs() >= 2.0**-126)
+            rho = (ed - fd).abs() / fd.abs().clamp(min=2.0**-126)
+            need = (rho + (1 + rho) * eps * (1 + 2.0**-8) + eps) / (1 - eps)
+            bound = (bound_a + bound_b * (-g.double()).clamp(min=0)) * (1 - eps)
+            ratio = torch.where(same, 0.0, torch.where(normal, need / bound, 1e300))
+            bad = ~(ratio <= 1)  # a NaN gap fails too
+            assert not bad.any(), (
+                f"SiLU bound fails at g = {g[bad][:4].tolist()}: fast "
+                f"{qf[bad][:4].tolist()}, exact {qe[bad][:4].tolist()}"
+            )
+            values += g.numel()
+            worst = max(worst, ratio.max().item())
+
+    # swiglu_bf16_pair on sets that reach each of its flags: values near bf16
+    # rounding midpoints, normal and subnormal, the flush band, subnormal g and
+    # y, overflowing y, special values and signed zeros. Each set holds 2^20
+    # values.
+    n = 1 << 20
+    gen = torch.Generator(device="cuda").manual_seed(1221)
+
+    def randn():
+        return torch.randn(n, device="cuda", generator=gen)
+
+    def uniform(lo, hi):
+        return lo + (hi - lo) * torch.rand(n, device="cuda", generator=gen)
+
+    sign = torch.where(uniform(0, 1) < 0.5, -1.0, 1.0)
+    g_mid = randn() * 4
+    # u puts y = silu(g) u within a few fp32 ulps of a bf16 rounding midpoint
+    y_bf16 = (randn() * 8).to(dtypes.bf16).double()
+    ulp = (y_bf16.abs().clamp(min=2.0**-120) * 2.0**-7).log2().floor().exp2()
+    midpoint = y_bf16 + y_bf16.sign() * ulp / 2
+    u_mid = (midpoint / F.silu(g_mid.double())).float().nan_to_num(1.0, 1.0, 1.0)
+    # Subnormal y: each line's multiply by u rounds y to 2^-149 steps. u puts
+    # the two lines' products (their quotients times u) on either side of the
+    # point halfway between the two steps next to a bf16 midpoint
+    # (k + 1/2) 2^-133, k < 2.
+    #
+    # Where the quotients differ, the two y can then round to the two steps,
+    # and their bf16 can differ. With g in [-16, -8], u stays normal and b(g) y
+    # below half a step: the bracket's ends round to y, and only the subnormal
+    # flag sends these values to the exact line.
+    g_sub = uniform(-16, -8)
+    qf, qe = torch.empty_like(g_sub), torch.empty_like(g_sub)
+    _run_compiled(quotients, g_sub, qf, qe, n, stream)
+    k = torch.randint(0, 2, (n,), device="cuda", generator=gen)
+    side = torch.where(uniform(0, 1) < 0.5, -1.0, 1.0).double()
+    point = sign.double() * ((k + 0.5) * 2.0**-133 + side * 2.0**-150)
+    u_sub = (point * 2 / (qf.double() + qe.double())).float()
+    u_sub = u_sub.nan_to_num(1.0, 1.0, 1.0)
+    special = torch.tensor(
+        [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            2.0**-126,
+            -(2.0**-126),
+            2.0**-149,
+            -(2.0**-149),
+            3.4028234663852886e38,
+            -3.4028234663852886e38,
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+            -87.0,
+            -86.99999,
+            -87.00001,
+            88.7,
+            -88.7,
+            17.33,
+            1e-30,
+            -1e-30,
+            448.0,
+            -448.0,
+            100.0,
+        ],
+        device="cuda",
+    )
+    pick = torch.randint(0, len(special), (2, n), device="cuda", generator=gen)
+    zero = torch.zeros(n, device="cuda")
+    z = uniform(0, 1)
+    sets = {
+        "gauss": (randn() * 3, randn() * 3),
+        "midpoints": (g_mid, u_mid),
+        "flush band": (uniform(-100, -80), randn() * 1e3),
+        "subnormal g": (sign * 2.0 ** uniform(-149, -100), randn()),
+        "subnormal y": (randn(), sign * 2.0 ** uniform(-149, -110)),
+        "subnormal midpoints": (g_sub, u_sub),
+        "large u": (randn() * 4, sign * 2.0 ** uniform(100, 127)),
+        "specials": (special[pick[0]], special[pick[1]]),
+        "signed zeros": (
+            torch.where(z < 0.3, zero, torch.where(z > 0.85, -zero, randn())),
+            torch.where((z > 0.2) & (z < 0.5), -zero, randn()),
+        ),
+    }
+    took = {}
+    for name, (g, u) in sets.items():
+        g, u = g.float().contiguous(), u.float().contiguous()
+        out = torch.full((n // 2,), -1, dtype=torch.int32, device="cuda")
+        exact = torch.full((n // 2,), -2, dtype=torch.int32, device="cuda")
+        took_exact = torch.full((n // 2,), -1, dtype=torch.int32, device="cuda")
+        _run_compiled(pairs, g, u, out, exact, took_exact, n // 2, stream)
+        differ = out != exact
+        assert not differ.any(), (
+            f"{name}: {int(differ.sum())} bf16 pairs differ from the exact line, "
+            f"first at g = {g.view(-1, 2)[differ][0].tolist()}, "
+            f"u = {u.view(-1, 2)[differ][0].tolist()}"
+        )
+        assert took_exact.ge(0).all(), f"{name}: a lane left its flag unwritten"
+        took[name] = took_exact.float().mean().item()
+    # Both branches ran: the gauss set compares the fast path's own bits.
+    assert 0 < took["gauss"] < 1, took
+    aiter.logger.info(
+        "FP8 8-wave SwiGLU SiLU checks: passed the bound at %d fp32 g (largest "
+        "gap %.3f of the bound) and %d bf16 pairs bit for bit; share of pairs "
+        "on the exact line: %s",
+        values,
+        worst,
+        len(sets) * n // 2,
+        ", ".join(f"{name} {share:.3f}" for name, share in took.items()),
+    )
+
+
 def _iter_flydsl_csv_cases(compare_hipblaslt=False):
     """Yield (test_gemm kwargs, bench metadata) for flydsl tuned CSV rows."""
     gfx, cu = get_gfx(), get_cu_num()
@@ -1781,6 +2033,7 @@ args = parser.parse_args()
 run_int8_4wave_ci_correctness()
 run_int8_4wave_dispatch_checks()
 run_fp8_8wave_swiglu_correctness()
+run_fp8_8wave_swiglu_silu_checks()
 if get_gfx() == "gfx950":
     df_swiglu = pd.DataFrame(
         [test_gemm_a8w8_8wave_swiglu(m, n, k) for m, n, k in args.swiglu_mnk]
