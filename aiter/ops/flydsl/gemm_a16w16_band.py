@@ -99,11 +99,13 @@ def gemm_a16w16_band(a, b, out, bias, out_dtype, stream, config):
     expected = band_stream_config(m, n, k)
     if expected is None or bk != k:
         raise ValueError("unsupported band-stream M/N/K")
+    n_real = n // 256
     row = next(
         (
             row
             for row in _BANDS
             if m <= row[0]
+            and row[2] >= n_real
             and (
                 config["block_m"],
                 config["block_n"],
@@ -135,14 +137,25 @@ def gemm_a16w16_band(a, b, out, bias, out_dtype, stream, config):
             "band-stream out must be aligned contiguous BF16 [M,N] on A's device"
         )
     _, bm, bn, stages, wm, wn, _, c_policy, skip_a = row
-    exe = build_band_stream(
-        m, n, k, bm, bn, stages, wm, wn, config["k_stagger"], c_policy, skip_a
-    )
-    _run_compiled(
-        exe,
-        ptr_arg(out, fx.BFloat16),
-        ptr_arg(a, fx.BFloat16),
-        ptr_arg(b, fx.BFloat16),
-        fx.Stream(stream),
-    )
+    with torch.cuda.device(a.device):
+        _run_compiled(
+            build_band_stream.lazy(
+                m,
+                n,
+                k,
+                bm,
+                bn,
+                stages,
+                wm,
+                wn,
+                config["k_stagger"],
+                c_policy,
+                skip_a,
+                a.device,
+            ),
+            ptr_arg(out, fx.BFloat16),
+            ptr_arg(a, fx.BFloat16),
+            ptr_arg(b, fx.BFloat16),
+            fx.Stream(stream),
+        )
     return out

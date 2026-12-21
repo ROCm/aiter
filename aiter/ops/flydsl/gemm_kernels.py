@@ -400,8 +400,12 @@ def flydsl_hgemm(
         with torch.cuda.stream(launch_stream):
             if not a.is_contiguous():
                 a = a.contiguous()
+            elif a.data_ptr() % 16:
+                a = a.clone()
             if not b.is_contiguous():
                 b = b.contiguous()
+            elif b.data_ptr() % 16:
+                b = b.clone()
         return gemm_a16w16_band(
             a,
             b,

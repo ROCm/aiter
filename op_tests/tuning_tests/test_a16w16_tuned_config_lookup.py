@@ -1128,6 +1128,62 @@ class TestLegacyFlydslHgemmConfigs(unittest.TestCase):
             self.assertIs(launch.call_args.args[5], stream)
             context.assert_called_once_with(stream)
 
+        # Misaligned contiguous views (2-byte offset) are cloned to 16-byte alignment.
+        a_mis = torch.empty(8 * 1536 + 1, dtype=torch.bfloat16)[1:].view(8, 1536)
+        b_mis = torch.empty(22528 * 1536 + 1, dtype=torch.bfloat16)[1:].view(
+            22528, 1536
+        )
+        self.assertNotEqual(a_mis.data_ptr() % 16, 0)
+        self.assertNotEqual(b_mis.data_ptr() % 16, 0)
+        cfg_22528 = band_stream_config(8, 22528, 1536)
+        cfg_22528.pop("use_half_tile_interleaved")
+        with (
+            mock.patch.object(kernels, "get_gfx_runtime", return_value="gfx950"),
+            mock.patch.object(torch.cuda, "stream", return_value=nullcontext()),
+            mock.patch.object(kernels, "gemm_a16w16_band") as launch_mis,
+        ):
+            kernels.flydsl_hgemm(a_mis, b_mis, stream=stream, **cfg_22528)
+            norm_a, norm_b = launch_mis.call_args.args[:2]
+            self.assertEqual(norm_a.data_ptr() % 16, 0)
+            self.assertEqual(norm_b.data_ptr() % 16, 0)
+
+    def test_band_rejects_narrow_block_n_override_for_22528(self):
+        from types import SimpleNamespace
+
+        import aiter.ops.flydsl.gemm_a16w16_band as band_mod
+
+        cfg_128x80 = band_mod.band_stream_config(128, 18432, 1536)
+        self.assertEqual(cfg_128x80["block_n"], 80)
+        fake_dev = SimpleNamespace(type="cuda", index=0)
+        fake_a = SimpleNamespace(
+            ndim=2,
+            device=fake_dev,
+            dtype=torch.bfloat16,
+            shape=(96, 1536),
+            is_contiguous=lambda: True,
+            data_ptr=lambda: 0,
+        )
+        fake_b = SimpleNamespace(
+            ndim=2,
+            device=fake_dev,
+            dtype=torch.bfloat16,
+            shape=(22528, 1536),
+            is_contiguous=lambda: True,
+            data_ptr=lambda: 0,
+        )
+        with (
+            mock.patch.object(band_mod, "get_gfx", return_value="gfx950"),
+            mock.patch.object(
+                torch.cuda,
+                "get_device_properties",
+                return_value=SimpleNamespace(multi_processor_count=256),
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "unsupported band-stream tile"):
+                band_mod.gemm_a16w16_band(
+                    fake_a, fake_b, None, None, torch.bfloat16, None, cfg_128x80
+                )
+
     def test_gfx1250_legacy_wrapper_routing(self):
         from contextlib import nullcontext
         from types import SimpleNamespace
