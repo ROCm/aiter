@@ -500,14 +500,31 @@ def gemm_a16w16(shape, backend):
             return True  # the wrapper clamps it there anyway (to 1 buffer for 1 K tile)
         # The buffers the wrapper launches with.
         num_buffers = min(num_buffers, k_tiles - 2 if config["READ_AHEAD"] else k_tiles)
-        # LDS of one CTA (TN layout): A and B rows of BLOCK_K, 8 elements of pad per 512.
-        row = block_k + 8 * cdiv(block_k, 512)
-        lds_bytes = num_buffers * (cta_m + cta_n) * row * 2
+
+        def padded_bytes(buffers, rows, cols, interval, pad):
+            # The kernel's PaddedSharedLayout: pad elements after each interval but the last.
+            elements = buffers * rows * cols
+            return 2 * (elements + pad * (elements // interval - 1))
+
+        # LDS of one CTA. One config file serves all four layouts, so take the worst one:
+        # A stored (M, K) or (K, M), B stored (N, K) or (K, N). The wrapper reads an A of
+        # one row as (M, K).
+        a_bytes = padded_bytes(num_buffers, cta_m, block_k, min(block_k, 512), 8)
+        if M > 1:
+            a_bytes = max(
+                a_bytes,
+                padded_bytes(num_buffers, block_k, cta_m, min(cta_m, 512), 8),
+            )
+        b_bytes = max(
+            padded_bytes(num_buffers, cta_n, block_k, min(block_k, 512), 8),
+            padded_bytes(num_buffers, block_k, cta_n, min(cta_n, 512), 16),
+        )
+        lds_bytes = a_bytes + b_bytes
         if config["REGISTER_STORE"] == 0:
             if cta_n * 2 > 1024:
                 return True  # the TDM store: a C row must fit the 1 KB LDS pad interval
             # The C tile reuses the LDS of the A and B tiles.
-            lds_bytes = max(lds_bytes, cta_m * (cta_n + 8) * 2)
+            lds_bytes = max(lds_bytes, padded_bytes(1, cta_m, cta_n, cta_n, 8))
         return lds_bytes > _LDS_CAP_BYTES["gfx1250"]
 
     return call, (x, w, bias, y), should_skip
