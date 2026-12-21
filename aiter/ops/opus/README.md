@@ -266,13 +266,65 @@ k_grouped_bf16_gemm_tn_contiguous(a_packed, b_packed, d, group_rows, pad=False)
 
 Shapes and dtypes are in the docstring of `gemm_op_a16w16_grouped.py`.
 
-All groups in one call share the logical output width `N`. NT and NN accept
-different valid row counts `M_g` for each expert. In TN each expert has its
-own reduction length and produces an `[M, N]` matrix. TN accepts odd widths
-and row-major tensors with odd row pitches. A distinct
-`N_g` for each expert is outside the scope of these DeepGEMM-style tensor
-interfaces. It would require an interface that describes each expert's shape
-and storage separately.
+All groups in one call of these DeepGEMM-style interfaces share the logical
+output width `N`. NT and NN accept different valid row counts `M_g` for each
+expert. In TN each expert has its own reduction length and produces an
+`[M, N]` matrix.
+
+A distinct `(M_g, N_g)` for each expert goes through the per-group views,
+lists with one 2-D view per group (the shapes come from the views, nothing is
+read back from the device):
+
+```python
+from aiter.ops.opus import (
+    grouped_bf16_gemm_nn,
+    grouped_bf16_gemm_nt,
+    grouped_bf16_gemm_tn,
+)
+
+# d[g] = a[g] @ b[g].T: a[g] [M_g, K], b[g] [N_g, K], d[g] [M_g, N_g]
+grouped_bf16_gemm_nt(a_views, b_views, d_views)
+# d[g] = a[g] @ b[g]: b[g] [K, N_g]
+grouped_bf16_gemm_nn(a_views, b_views, d_views)
+# d[g] = a[g].T @ b[g]: a[g] [R_g, M_g], b[g] [R_g, N_g], d[g] [M_g, N_g]
+grouped_bf16_gemm_tn(a_views, b_views, d_views)
+```
+
+The per-group views always run one dense GEMM per group. Groups of one `N` in
+one packed tensor run on the native kernels through the shared-width
+interfaces above.
+
+#### Native path and backup
+
+Every entry point computes every valid request. The native OPUS kernels take:
+
+- a gfx950 device with the grouped images built;
+- M-grouped: any `K >= 1` (the kernel cuts its last K tile of 64 at `K`);
+  `a` and `b` are read as stored, with any row pitch and any element-aligned
+  base, `b` K-contiguous `[G, N, K]` or N-contiguous `[G, K, N]`; rows of
+  `a` / `d` contiguous; a 16-byte aligned base of `d`. With an odd number of
+  contiguous elements per row (`K`, or `N` of an NN weight) the kernel's last
+  load reads one element after the operand: an operand that ends on a page
+  boundary at the end of its device allocation runs on the backup;
+- K-grouped: row-major `a` / `b` / `d` of any widths and row pitches. With an
+  odd width the kernel's last load reads one element after the last row: as
+  above, an `a` / `b` that ends on a page boundary at the end of its device
+  allocation runs on the backup;
+- shapes inside the kernels' 32-bit byte offsets and plan / grid limits.
+
+A valid request outside that is selected before any launch, from host facts
+only (shapes, strides, base pointers, the end of the device allocation, the
+device and the launcher's checked bounds: the launcher returns a status instead of
+launching), and runs one dense GEMM per group. The backup reads the layout on
+the host and raises `ValueError` for an invalid one. Invalid requests (dtypes,
+shapes that do not match, outputs that overlap) raise on either path; a device
+trap is never used to pick the backup. The one layout-dependent bound, an
+unsplit K-grouped group past the 32-bit offsets, can only occur when `R`
+itself is past that bound: only then is the layout read back to choose.
+
+`aiter.ops.opus.gemm_op_a16w16_grouped.last_dispatch` holds the `(path, reason)`
+of the last call: `("opus", None)` or `("per_group", "device" | "shape" |
+"layout" | "bounds")`.
 
 #### `grouped_layout` contract
 
@@ -292,8 +344,8 @@ to the host, so the host cannot validate its contents:
   `seg_len=0`) a group has at most
   `INT_MAX / (2 * max(row pitch of a, b)) - 64` rows.
 
-A layout outside the contract never computes wrong rows silently: the plan
-kernel traps and **the process fails**. The failure does not name the row or
+On the native path a layout outside the contract never computes wrong rows
+silently: the plan kernel traps and **the process fails**. The failure does not name the row or
 the group, and because launches are asynchronous it can surface at a later
 launch or synchronization rather than at the offending call.
 

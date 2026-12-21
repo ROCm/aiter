@@ -14,10 +14,9 @@ def _traced(t: torch.Tensor) -> bool:
     )
 
 
-def _run_on_device_of(t: torch.Tensor, op, *args) -> None:
+def _run_on_device_of(t: torch.Tensor, op, *args):
     """op(*args) with the device of t current (the launcher uses its current stream)."""
     if _traced(t):
-        op(*args)
-        return
+        return op(*args)
     with torch.cuda.device(t.device):
-        op(*args)
+        return op(*args)

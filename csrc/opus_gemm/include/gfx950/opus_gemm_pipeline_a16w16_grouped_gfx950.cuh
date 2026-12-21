@@ -543,8 +543,12 @@ __device__ inline tile_t m_grouped_tile(const K& kargs, int wgid, int tiles_n, i
 // 2 x 2 waves, quadrants C00 / C10 / C01 / C11.
 // Way (K-grouped): how C goes out. 0: 16-byte streaming stores, no chunk of the tile across column N;
 // 1: the chunk across column N in pieces; 2: as 1 with ordinary stores (see OPUS_K_GROUPED_PLAIN_STORES).
-// A tile picks its body up front: a branch in the write-back itself slows every tile (measured 5-9%).
-template<typename Traits, int Way = 0, typename Kargs>
+// KCut (M-grouped): the last K tile reaches past K (K off the K tile grid, or under two tiles) and is read
+// through the K tail masks.
+// A tile picks its body up front: a branch in the write-back itself slows every tile (measured 5-9%), and
+// one around the last two K tiles puts the read-out of the accumulators after the last MFMAs instead of
+// between them (measured 0.6 us a launch).
+template<typename Traits, int Way = 0, bool KCut = false, typename Kargs>
 __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs,
                                                               const opus_a16w16_grouped::tile_t& c_tile, int col,
                                                               char* const smem_ab) {
@@ -555,6 +559,7 @@ __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs
 
     using T = opus::remove_cvref_t<Traits>;
     static_assert(Way == 0 || T::K_GROUPED);
+    static_assert(!KCut || !T::K_GROUPED);
     using D_A = typename T::D_A;
     using D_B = typename T::D_B;
     using D_ACC = typename T::D_ACC;
@@ -567,10 +572,12 @@ __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs
     const int wave_id = __builtin_amdgcn_readfirstlane(thread_id_x() / T::WARP_SIZE);
     const int lane_id = thread_id_x() % T::WARP_SIZE;
 
-    // K-grouped: the segment's K tiles, at least 2 (rows past k_rows read 0).
+    // K tiles, at least 2 (the prologue primes two). K-grouped: the segment's rows (rows past k_rows read 0).
+    // M-grouped: ceil(K / B_K), any K. A last tile that reads past K (the KCut body): B [K][N] there is outside
+    // its descriptor (zeros); A [M][K] / B [N][K] read on into the next row and are cleared in registers (k_tail).
     const int loops = [&] {
         if constexpr (T::K_GROUPED) return max(2, ceil_div(c_tile.k_rows, T::B_K));
-        else return kargs.k / T::B_K;
+        else return max(2, ceil_div(kargs.k, T::B_K));
     }();
 
     // Buffer views of A / B / C: 64-bit tile bases, ranges ending at the tile.
@@ -588,12 +595,13 @@ __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs
                                  + static_cast<long long>(c_tile.k_row0) * kargs.stride_a + row,
                              __builtin_amdgcn_readfirstlane(static_cast<unsigned int>(
                                  (c_tile.k_rows ? (c_tile.k_rows - 1) * kargs.stride_a + kargs.m - row + 1 : 0) * sizeof(D_A))));
-        else   // A [M][K] (masked: + the batch of the group)
+        else   // A [M][K] (masked: + the batch of the group): read as stored, the range ends one element past
+               // the tile's last one (the copy holding it is kept with K odd)
             return make_gmem(reinterpret_cast<const D_A*>(kargs.ptr_a)
                                  + static_cast<long long>(batch_id) * kargs.stride_a_batch
                                  + static_cast<long long>(row) * kargs.stride_a,
                              __builtin_amdgcn_readfirstlane(static_cast<unsigned int>(
-                                 rows_in * kargs.stride_a * sizeof(D_A))));
+                                 (rows_in > 0 ? (rows_in - 1) * kargs.stride_a + kargs.k + 1 : 0) * sizeof(D_A))));
     }();
     auto g_b = [&] {
         if constexpr (T::K_GROUPED)   // B [R][N]
@@ -601,11 +609,12 @@ __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs
                                  + static_cast<long long>(c_tile.k_row0) * kargs.stride_b + col,
                              __builtin_amdgcn_readfirstlane(static_cast<unsigned int>(
                                  (c_tile.k_rows ? (c_tile.k_rows - 1) * kargs.stride_b + kargs.n - col + 1 : 0) * sizeof(D_B))));
-        else   // B[g]: [N][K] (B_T: [K][N])
+        else   // B[g]: [N][K] (B_T: [K][N]), read as stored: the range ends one element past the group's last one
             return make_gmem(reinterpret_cast<const D_B*>(kargs.ptr_b) + c_tile.group * kargs.stride_b_group
                                  + col * (T::B_T ? 1 : kargs.stride_b),
                              __builtin_amdgcn_readfirstlane(static_cast<unsigned int>(
-                                 (T::B_T ? kargs.k * kargs.stride_b - col : (kargs.n - col) * kargs.stride_b)
+                                 (T::B_T ? (kargs.k - 1) * kargs.stride_b + kargs.n - col + 1
+                                         : (kargs.n - col - 1) * kargs.stride_b + kargs.k + 1)
                                  * sizeof(D_B))));
     }();
     const int c_m_rem = rows_in;
@@ -687,11 +696,12 @@ __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs
     auto lds_b = [&](int stage) { return reinterpret_cast<OPUS_LDS_ADDR D_B*>(s_b.ptr) + sb_offset(stage, 0); };
 
     // Global -> LDS: half tile half_tile_m / half_tile_n of K tile tile_k into stage.
-    auto prefetch_a = [&](int stage, int tile_k, int half_tile_m) {
-        async_load<T::VEC_A>(g_a, s_a.ptr, u_ga, u_sa + sa_offset(stage, half_tile_m), ga_offset(half_tile_m, tile_k));
+    // shift: added to the source offset (the prologue's K < B_K case)
+    auto prefetch_a = [&](int stage, int tile_k, int half_tile_m, int shift = 0) {
+        async_load<T::VEC_A>(g_a, s_a.ptr, u_ga, u_sa + sa_offset(stage, half_tile_m), ga_offset(half_tile_m, tile_k) + shift);
     };
-    auto prefetch_b = [&](int stage, int tile_k, int half_tile_n) {
-        async_load<T::VEC_B>(g_b, s_b.ptr, u_gb, u_sb + sb_offset(stage, half_tile_n), gb_offset(half_tile_n, tile_k));
+    auto prefetch_b = [&](int stage, int tile_k, int half_tile_n, int shift = 0) {
+        async_load<T::VEC_B>(g_b, s_b.ptr, u_gb, u_sb + sb_offset(stage, half_tile_n), gb_offset(half_tile_n, tile_k) + shift);
     };
 
     // LDS -> registers: v[kk][e] = the operand of MFMA kk (K 32 kk .. 32 kk + 31) of repeat e, 8 bf16 per
@@ -704,14 +714,32 @@ __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs
         return __builtin_bit_cast(i32x2_t, __builtin_amdgcn_ds_read_tr16_b64_v4i16(
             reinterpret_cast<OPUS_LDS_ADDR opus::vector_t<short, 4>*>(reinterpret_cast<OPUS_LDS_ADDR short*>(sm_.ptr) + ofs)));
     };
-    auto load_k = [&](auto& sm_, const auto& u_r0, const auto& u_r1, auto& v, int half_ofs, auto agpr_) {
+    // K tail of a K-contiguous operand: lane l holds k = 32 kk + 8 (l / W_M) + i (i = 0 .. 7) of the K tile in
+    // the operand of K step kk; k_tail[kk] keeps the elements under K. Set (set_k_tail) by the KCut body for
+    // its last tile, the only tile read through it.
+    using k_mask_t = opus::vector_t<unsigned int, 4>;
+    k_mask_t k_tail[2];
+    auto set_k_tail = [&](int k_left) {   // k_left: K elements from the first k of the tile on (<= 0: none)
+        opus::static_for<2>([&](auto kk) { opus::static_for<4>([&](auto d) {
+            const int left = k_left - 32 * kk.value - 8 * (lane_id / T::W_M) - 2 * d.value;
+            k_tail[kk.value][d.value] = left >= 2 ? 0xffffffffu : (left == 1 ? 0x0000ffffu : 0u);
+        }); });
+    };
+    auto load_k = [&](auto& sm_, const auto& u_r0, const auto& u_r1, auto& v, int half_ofs, auto agpr_, auto tail_) {
         constexpr int E = sizeof(v[0]) / sizeof(v[0][0]);
         const auto x0 = load<T::VEC_A>(sm_, u_r0 + half_ofs);         // E operands of K step 0
         const auto x1 = load<T::VEC_A>(sm_, u_r1 + half_ofs);         // E operands of K step 1
+        auto operand = [&](const auto& x, auto e, auto kk) {
+            const operand_t o = opus::slice(x, opus::number<8 * e.value>{}, opus::number<8 * e.value + 8>{});
+            if constexpr (decltype(tail_)::value)
+                return __builtin_bit_cast(operand_t, __builtin_bit_cast(k_mask_t, o) & k_tail[kk.value]);
+            else
+                return o;
+        };
         opus::static_for<E>([&](auto e) {
             constexpr int agpr = decltype(agpr_)::value + 8 * e.value;
-            set_operand<agpr>(v[0][e.value], opus::slice(x0, opus::number<8 * e.value>{}, opus::number<8 * e.value + 8>{}));
-            set_operand<agpr + 4>(v[1][e.value], opus::slice(x1, opus::number<8 * e.value>{}, opus::number<8 * e.value + 8>{}));
+            set_operand<agpr>(v[0][e.value], operand(x0, e, number<0>{}));
+            set_operand<agpr + 4>(v[1][e.value], operand(x1, e, number<1>{}));
         });
     };
     // M/N-contiguous read bases [e][h] (K step 0, swizzled), built once
@@ -738,15 +766,16 @@ __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs
                 tr16(sm_, b[tr_per_mfma * e.value] + k_ofs), tr16(sm_, b[tr_per_mfma * e.value + 1] + k_ofs))));
         }); });
     };
-    auto load_a = [&](auto& sm_, auto half_) {
+    // tail_: the tile read reaches past K (K-contiguous operands go through k_tail)
+    auto load_a = [&](auto& sm_, auto half_, auto tail_) {
         constexpr int half = decltype(half_)::value;
         if constexpr (T::A_T) load_mn(sm_, ra_mn, v_a[half], sa_offset(0, half), number<T::HALF_B_M>{}, number<half * A_REGS<T> / 2>{});
-        else load_k(sm_, u_ra0, u_ra1, v_a[half], sa_offset(0, half), number<half * A_REGS<T> / 2>{});
+        else load_k(sm_, u_ra0, u_ra1, v_a[half], sa_offset(0, half), number<half * A_REGS<T> / 2>{}, tail_);
     };
-    auto load_b = [&](auto& sm_, auto half_) {
+    auto load_b = [&](auto& sm_, auto half_, auto tail_) {
         constexpr int half = decltype(half_)::value;
         if constexpr (T::B_T) load_mn(sm_, rb_mn, v_b[half], sb_offset(0, half), number<T::HALF_B_N>{}, number<A_REGS<T> + half * B_REGS<T> / 2>{});
-        else load_k(sm_, u_rb0, u_rb1, v_b[half], sb_offset(0, half), number<A_REGS<T> + half * B_REGS<T> / 2>{});
+        else load_k(sm_, u_rb0, u_rb1, v_b[half], sb_offset(0, half), number<A_REGS<T> + half * B_REGS<T> / 2>{}, tail_);
     };
 
     // LDS reads go through __restrict__ copies of the views passed as function parameters (clang ignores
@@ -776,7 +805,8 @@ __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs
 
     // One K tile t with tile t+1 in stage next_stage: C10(t) | C01(t) | C11(t) | C00(t+1). PREFETCH: copy
     // tile t+2 into stage(t) (B_a: every wave is done reading stage(t)); B_b: tile t+1 has landed.
-    auto k_tile = [&](auto& rd_a, auto& rd_b, int stage, int tile, auto prefetch_) {
+    // tail_: tile t+1 reaches past K (the last tile of the KCut body only).
+    auto k_tile = [&](auto& rd_a, auto& rd_b, int stage, int tile, auto prefetch_, auto tail_) {
         constexpr bool PREFETCH = decltype(prefetch_)::value;
         if constexpr (PREFETCH) {
             s_waitcnt_lgkmcnt(0_I);
@@ -794,7 +824,7 @@ __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs
         sync_threads();
         __builtin_amdgcn_sched_barrier(0);
         // C01(t) + B0 of tile t+1 + A1, B1 of tile t+2
-        load_b(rd_b, number<0>{});
+        load_b(rd_b, number<0>{}, tail_);
         if constexpr (PREFETCH) {
             prefetch_a(stage, tile + 2, 1);
             prefetch_b(stage, tile + 2, 1);
@@ -803,28 +833,37 @@ __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs
         sched_gen<SL, DSB, T::SCHED_C01CAP, PREFETCH ? VMH : 0>();
         __builtin_amdgcn_sched_barrier(0);
         // C11(t) + A0 of tile t+1
-        load_a(rd_a, number<0>{});
+        load_a(rd_a, number<0>{}, tail_);
         quadrant(number<1>{}, number<1>{});
         sched_gen<SL, DSA, T::SCHED_C11CAP, 0>();
         __builtin_amdgcn_sched_barrier(0);
         // C00(t+1) + A1, B1 of tile t+1
-        load_a(rd_a, number<1>{});
-        load_b(rd_b, number<1>{});
+        load_a(rd_a, number<1>{}, tail_);
+        load_b(rd_b, number<1>{}, tail_);
         quadrant(number<0>{}, number<0>{});
         sched_gen<SL, DSA + DSB, T::SCHED_C00CAP, 0>();
         __builtin_amdgcn_sched_barrier(0);
     };
 
     // Prologue: copy tiles 0 and 1, wait for tile 0, read it and compute C00(0)
-    prefetch_a(0, 0, 0);
-    prefetch_b(0, 0, 0);
-    prefetch_a(0, 0, 1);
-    prefetch_b(0, 0, 1);
+    // KCut, K < B_K (2 tiles): only the last tile is read through k_tail, so K goes there. Tile 0 is
+    // copied from 2^31 bytes on, outside every descriptor (zeros), and tile 1 from k = 0.
+    const bool k_short = [&] {
+        if constexpr (KCut) return kargs.k < T::B_K;
+        else return false;
+    }();
+    const int shift0 = k_short ? static_cast<int>((1u << 31) / sizeof(D_A)) : 0;
+    const int shift1_a = k_short ? -ga_offset(0, 1) : 0;
+    const int shift1_b = k_short ? -gb_offset(0, 1) : 0;
+    prefetch_a(0, 0, 0, shift0);
+    prefetch_b(0, 0, 0, shift0);
+    prefetch_a(0, 0, 1, shift0);
+    prefetch_b(0, 0, 1, shift0);
     if (loops > 1) {
-        prefetch_a(1, 1, 0);
-        prefetch_b(1, 1, 0);
-        prefetch_a(1, 1, 1);
-        prefetch_b(1, 1, 1);
+        prefetch_a(1, 1, 0, shift1_a);
+        prefetch_b(1, 1, 0, shift1_b);
+        prefetch_a(1, 1, 1, shift1_a);
+        prefetch_b(1, 1, 1, shift1_b);
         s_waitcnt_vmcnt(number<2 * VMH>{});   // tile 1 may fly
     } else {
         s_waitcnt_vmcnt(0_I);
@@ -832,11 +871,11 @@ __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs
     sync_threads();
     __builtin_amdgcn_sched_barrier(0);
     views(lds_a(0), lds_b(0), [&](auto& rd_a, auto& rd_b) {   // tile 1 may still be in flight
-        load_a(rd_a, number<0>{});
-        load_b(rd_b, number<0>{});
+        load_a(rd_a, number<0>{}, false_type{});
+        load_b(rd_b, number<0>{}, false_type{});
         __builtin_amdgcn_sched_barrier(0);
-        load_a(rd_a, number<1>{});
-        load_b(rd_b, number<1>{});
+        load_a(rd_a, number<1>{}, false_type{});
+        load_b(rd_b, number<1>{}, false_type{});
         quadrant(number<0>{}, number<0>{});
         sched_gen<SL, DSA + DSB, 2, 0>();
         __builtin_amdgcn_sched_barrier(0);
@@ -849,10 +888,10 @@ __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs
 #pragma clang loop unroll(disable)
     for (; tile + 3 < loops; tile += 2) {
         views(lds_a(1), lds_b(1), [&](auto& rd_a, auto& rd_b) {
-            k_tile(rd_a, rd_b, 0, tile, true_type{});
+            k_tile(rd_a, rd_b, 0, tile, true_type{}, false_type{});
         });
         views(lds_a(0), lds_b(0), [&](auto& rd_a, auto& rd_b) {
-            k_tile(rd_a, rd_b, 1, tile + 1, true_type{});
+            k_tile(rd_a, rd_b, 1, tile + 1, true_type{}, false_type{});
         });
     }
     // At most one more tile with a prefetch (odd number of them).
@@ -860,27 +899,36 @@ __device__ __forceinline__ void gemm_a16w16_grouped_tile_body(const Kargs& kargs
     for (int once = 0; once < 1 && tile + 2 < loops; ++once, ++tile) {
         const int stage = tile & 1;
         views(lds_a(stage ^ 1), lds_b(stage ^ 1), [&](auto& rd_a, auto& rd_b) {
-            k_tile(rd_a, rd_b, stage, tile, true_type{});
+            k_tile(rd_a, rd_b, stage, tile, true_type{}, false_type{});
         });
     }
 
-    // Epilogue: the last two K tiles
-    {   // second-to-last tile (loops >= 2): no more copies
-        const int next_stage = (tile & 1) ^ 1;
-        views(lds_a(next_stage), lds_b(next_stage), [&](auto& rd_a, auto& rd_b) {
-            k_tile(rd_a, rd_b, 0, tile, false_type{});
-        });
-        ++tile;
-    }
-    {   // last tile: C10, C01, C11 (its operands are already in registers)
-        auto last = [&](auto hm_, auto hn_) {
-            quadrant(hm_, hn_);
-            sched_gen<SL, 0, 0, 0>();
-            __builtin_amdgcn_sched_barrier(0);
-        };
-        last(number<1>{}, number<0>{});
-        last(number<0>{}, number<1>{});
-        last(number<1>{}, number<1>{});
+    // Epilogue: the last two K tiles (tail_: the last one reaches past K)
+    auto epilogue = [&](auto tail_) {
+        {   // second-to-last tile (loops >= 2): no more copies; reads the last tile
+            const int next_stage = (tile & 1) ^ 1;
+            views(lds_a(next_stage), lds_b(next_stage), [&](auto& rd_a, auto& rd_b) {
+                k_tile(rd_a, rd_b, 0, tile, false_type{}, tail_);
+            });
+            ++tile;
+        }
+        {   // last tile: C10, C01, C11 (its operands are already in registers)
+            auto last = [&](auto hm_, auto hn_) {
+                quadrant(hm_, hn_);
+                sched_gen<SL, 0, 0, 0>();
+                __builtin_amdgcn_sched_barrier(0);
+            };
+            last(number<1>{}, number<0>{});
+            last(number<0>{}, number<1>{});
+            last(number<1>{}, number<1>{});
+        }
+    };
+    // The KCut body reads its last tile through the K tail masks; every other body runs the plain epilogue.
+    if constexpr (KCut) {
+        set_k_tail(k_short ? kargs.k : kargs.k - (loops - 1) * T::B_K);   // K elements of the last tile
+        epilogue(true_type{});
+    } else {
+        epilogue(false_type{});
     }
 
     // Write back C through LDS
@@ -1107,11 +1155,20 @@ __device__ __forceinline__ void gemm_a16w16_m_grouped_body(const Kargs& kargs) {
     if (tile.row < 0) return;
     __shared__ __attribute__((aligned(16))) char smem_ab[LDS_BYTES];
     const int col = n_tile * T0::B_N;
+    // The last K tile reaches past K when K is off the K tile grid or under two tiles: the KCut bodies.
     // each body runs to the end: no pinned value crosses the branches
-    if (tile.height == T0::B_M) gemm_a16w16_grouped_tile_body<T0>(kargs, tile, col, smem_ab);
-    else if (tile.height == T1::B_M) gemm_a16w16_grouped_tile_body<T1>(kargs, tile, col, smem_ab);
-    else if (tile.height == 64) gemm_a16w16_grouped_tile_body<T64>(kargs, tile, col, smem_ab);
-    else gemm_a16w16_grouped_tile_body<T2>(kargs, tile, col, smem_ab);
+    const bool k_cut = kargs.k % T0::B_K != 0 || kargs.k < 2 * T0::B_K;
+    if (__builtin_expect(!k_cut, 1)) {
+        if (tile.height == T0::B_M) gemm_a16w16_grouped_tile_body<T0>(kargs, tile, col, smem_ab);
+        else if (tile.height == T1::B_M) gemm_a16w16_grouped_tile_body<T1>(kargs, tile, col, smem_ab);
+        else if (tile.height == 64) gemm_a16w16_grouped_tile_body<T64>(kargs, tile, col, smem_ab);
+        else gemm_a16w16_grouped_tile_body<T2>(kargs, tile, col, smem_ab);
+    } else {
+        if (tile.height == T0::B_M) gemm_a16w16_grouped_tile_body<T0, 0, true>(kargs, tile, col, smem_ab);
+        else if (tile.height == T1::B_M) gemm_a16w16_grouped_tile_body<T1, 0, true>(kargs, tile, col, smem_ab);
+        else if (tile.height == 64) gemm_a16w16_grouped_tile_body<T64, 0, true>(kargs, tile, col, smem_ab);
+        else gemm_a16w16_grouped_tile_body<T2, 0, true>(kargs, tile, col, smem_ab);
+    }
 #endif // __gfx950__
 #endif // __HIP_DEVICE_COMPILE__
 }

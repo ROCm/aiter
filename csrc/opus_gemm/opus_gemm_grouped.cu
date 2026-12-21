@@ -46,7 +46,6 @@ struct GroupedKid
 
 const GroupedKid& find_kid(const char* entry, const GroupedKid* kids, int kid)
 {
-  AITER_CHECK(opus_get_gfx_arch() == OpusGfxArch::Gfx950, entry, ": gfx950 only");
   const GroupedKid* k = kids;
   while (k->name != nullptr && k->kid != kid)
     ++k;
@@ -56,6 +55,21 @@ const GroupedKid& find_kid(const char* entry, const GroupedKid* kids, int kid)
 
 constexpr GroupedKid m_grouped_kids[] = {OPUS_A16W16_M_GROUPED_KID_TABLE{-1, 0, 0, nullptr}};
 constexpr GroupedKid k_grouped_kids[] = {OPUS_A16W16_K_GROUPED_KID_TABLE{-1, 0, 0, nullptr}};
+
+// The kernels copy 4 bytes at a time: with an odd number of contiguous elements per row, the copy holding
+// an operand's last element takes the 2 bytes after it too (never used). They are in the page of the last
+// element unless the operand ends on a page boundary; then the device allocation has to go on past it.
+// elements: from the base of t to the end of its last row; contiguous: the elements of a row.
+bool ends_at_allocation(const aiter_tensor_t& t, int64_t elements, int64_t contiguous)
+{
+  const uintptr_t end = reinterpret_cast<uintptr_t>(t.data_ptr()) + static_cast<uintptr_t>(elements * 2);
+  if (contiguous % 2 == 0 || end % 4096 != 0)
+    return false;
+  hipDeviceptr_t base = nullptr;
+  size_t bytes = 0;
+  return !(hipMemGetAddressRange(&base, &bytes, t.data_ptr()) == hipSuccess &&
+           end < reinterpret_cast<uintptr_t>(base) + bytes);
+}
 #endif
 
 #ifdef OPUS_BUILD_HAS_GFX950
@@ -79,11 +93,19 @@ const OpusA4W4KGroupedKid& opus_a4w4_k_grouped_find_kid(const char* entry, int k
 }
 #endif
 
+// A valid request outside the native contract: nothing is launched, the caller runs its backup.
+#define OPUS_GROUPED_UNSUPPORTED_IF(cond, status) \
+  do                                              \
+  {                                               \
+    if (cond)                                     \
+      return status;                              \
+  } while (0)
+
 } // namespace
 
 // M-grouped GEMM (DeepGEMM m_grouped): group = grouped_layout [M] (contiguous, plan kernel -> workspace [2 G])
 // or masked_m [G] (masked).
-void opus_gemm_a16w16_grouped_launch(
+int opus_gemm_a16w16_grouped_launch(
     aiter_tensor_t &XQ,
     aiter_tensor_t &WQ,
     aiter_tensor_t &Y,
@@ -96,6 +118,7 @@ void opus_gemm_a16w16_grouped_launch(
   const char* entry = "opus_gemm_a16w16_grouped_launch";
   check_devices(entry, {&XQ, &WQ, &Y, &group, &workspace});
 #ifdef OPUS_BUILD_HAS_GFX950
+  OPUS_GROUPED_UNSUPPORTED_IF(opus_get_gfx_arch() != OpusGfxArch::Gfx950, OPUS_GROUPED_UNSUPPORTED_DEVICE);
   const GroupedKid& k = find_kid(entry, m_grouped_kids, kid);
 
   AITER_CHECK(XQ.dtype() == AITER_DTYPE_bf16 && WQ.dtype() == AITER_DTYPE_bf16 &&
@@ -114,43 +137,56 @@ void opus_gemm_a16w16_grouped_launch(
               entry, ": shapes of XQ / WQ / Y do not match");
   AITER_CHECK(group.size(0) == (masked ? G : M), entry, ": the group tensor must have ",
               masked ? "G" : "M", " entries");
-  AITER_CHECK(K % 64 == 0 && K >= 128, entry, ": K=", K, " must be a multiple of 64 and >= 128");
-  // contiguous: the plan kernel scans the rows a step of OPUS_M_GROUPED_PLAN_UNROLL *
-  // OPUS_M_GROUPED_PLAN_THREADS at a time with an int row index.
-  constexpr int M_PLAN_MAX = INT_MAX - OPUS_M_GROUPED_PLAN_UNROLL * OPUS_M_GROUPED_PLAN_THREADS;
-  AITER_CHECK(masked || M <= M_PLAN_MAX, entry, ": contiguous M=", M, " must be at most ", M_PLAN_MAX);
-  AITER_CHECK(masked || (G <= OPUS_M_GROUPED_PLAN_MAX_GROUPS && workspace.dtype() == AITER_DTYPE_i32 &&
-                         workspace.dim() == 1 && workspace.stride(0) == 1 && workspace.size(0) >= 2 * G),
-              entry, ": contiguous needs G <= ", OPUS_M_GROUPED_PLAN_MAX_GROUPS,
-              " and an int32 workspace of 2 G entries");
   if (M == 0 || N == 0 || G == 0)
-    return;
-
-  // B: K-contiguous [G, N, K] (NT) or N-contiguous [G, K, N] (NN).
-  const bool b_t = !(WQ.stride(2) == 1 && WQ.stride(1) >= K);
-  AITER_CHECK(!b_t || (WQ.stride(1) == 1 && WQ.stride(2) >= N), entry,
-              ": WQ must be K-contiguous [G, N, K] or N-contiguous [G, K, N]");
-  const int64_t ldb = b_t ? WQ.stride(2) : WQ.stride(1);
+    return OPUS_GROUPED_LAUNCHED;
+  // contiguous: the plan kernel scans the rows a step of OPUS_M_GROUPED_PLAN_UNROLL *
+  // OPUS_M_GROUPED_PLAN_THREADS at a time with an int row index, and keeps OPUS_M_GROUPED_PLAN_MAX_GROUPS groups.
+  constexpr int M_PLAN_MAX = INT_MAX - OPUS_M_GROUPED_PLAN_UNROLL * OPUS_M_GROUPED_PLAN_THREADS;
+  OPUS_GROUPED_UNSUPPORTED_IF(!masked && (M > M_PLAN_MAX || G > OPUS_M_GROUPED_PLAN_MAX_GROUPS),
+                              OPUS_GROUPED_UNSUPPORTED_BOUNDS);
   const int64_t lda = XQ.stride(-2), ldc = Y.stride(-2);
-  AITER_CHECK(XQ.stride(-1) == 1 && lda >= K && Y.stride(-1) == 1 && ldc >= N, entry,
-              ": XQ and Y rows must be contiguous");
   const int64_t a_batch = masked ? XQ.stride(0) : 0, c_batch = masked ? Y.stride(0) : 0;
-  AITER_CHECK(lda % 8 == 0 && ldb % 8 == 0 && WQ.stride(0) % 8 == 0 && a_batch % 8 == 0,
-              entry, ": leading dimensions and batch strides must be multiples of 8 elements");
-  for (const auto* t : {&XQ, &WQ, &Y})
-    AITER_CHECK(reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 == 0, entry,
-                ": XQ / WQ / Y must be 16-byte aligned");
-  // masked: the groups of Y must not overlap (e.g. an expanded Y), every group writes its own rows.
-  AITER_CHECK(!masked || G == 1 || c_batch >= M * ldc, entry,
+  // Invalid: rows or groups of Y that overlap (e.g. an expanded Y), every row is written on its own.
+  AITER_CHECK(M == 1 || Y.stride(-1) != 1 || ldc >= N, entry, ": the rows of Y overlap (Y row pitch < N)");
+  AITER_CHECK(!masked || G == 1 || Y.stride(-1) != 1 || c_batch >= M * ldc, entry,
               ": the groups of a masked Y overlap (Y.stride(0) < max_m * Y.stride(1))");
+
+  // The request is valid; what the kernels do not take returns a status, nothing launched.
+  // Shape: any K >= 1. The kernel walks ceil(K / 64) K tiles, at least two, and cuts the last one at K.
+  OPUS_GROUPED_UNSUPPORTED_IF(K < 1, OPUS_GROUPED_UNSUPPORTED_SHAPE);
+  const int64_t k_tiles = std::max<int64_t>(2, (K + 63) / 64);
+  AITER_CHECK(masked || (workspace.dtype() == AITER_DTYPE_i32 && workspace.dim() == 1 &&
+                         workspace.stride(0) == 1 && workspace.size(0) >= 2 * G),
+              entry, ": contiguous needs an int32 workspace of 2 G entries");
+
+  // Layout. B: K-contiguous [G, N, K] (NT) or N-contiguous [G, K, N] (NN); rows of XQ / Y contiguous. XQ and
+  // WQ are read as stored (any row pitch, any element-aligned base); Y: 16-byte aligned base.
+  const bool b_t = !(WQ.stride(2) == 1 && WQ.stride(1) >= K);
+  OPUS_GROUPED_UNSUPPORTED_IF(b_t && !(WQ.stride(1) == 1 && WQ.stride(2) >= N), OPUS_GROUPED_UNSUPPORTED_LAYOUT);
+  const int64_t ldb = b_t ? WQ.stride(2) : WQ.stride(1);
+  OPUS_GROUPED_UNSUPPORTED_IF(!(XQ.stride(-1) == 1 && lda >= K && Y.stride(-1) == 1 && ldc >= N),
+                              OPUS_GROUPED_UNSUPPORTED_LAYOUT);
+  OPUS_GROUPED_UNSUPPORTED_IF(reinterpret_cast<uintptr_t>(Y.data_ptr()) % 16 != 0 ||
+                                  reinterpret_cast<uintptr_t>(XQ.data_ptr()) % 2 != 0 ||
+                                  reinterpret_cast<uintptr_t>(WQ.data_ptr()) % 2 != 0,
+                              OPUS_GROUPED_UNSUPPORTED_LAYOUT);
+  // An operand with an odd number of contiguous elements per row that ends its device allocation on a page
+  // boundary (see ends_at_allocation).
+  OPUS_GROUPED_UNSUPPORTED_IF(
+      ends_at_allocation(XQ, (masked ? (G - 1) * a_batch : 0) + (M - 1) * lda + K, K) ||
+          ends_at_allocation(WQ, (G - 1) * WQ.stride(0) + (b_t ? (K - 1) * ldb + N : (N - 1) * ldb + K),
+                             b_t ? N : K),
+      OPUS_GROUPED_UNSUPPORTED_LAYOUT);
   // The kernel addresses a tile of A / C (<= 256 rows) and a group of B with 32-bit byte offsets (bf16: 2
   // bytes), and keeps the shape and the batch strides of A / C in 32-bit ints. A C tile under 2^31 bytes
-  // also keeps the kernel's out-of-range store offset (2^31 bytes) outside the tile.
+  // also keeps the kernel's out-of-range store offset (2^31 bytes) outside the tile. Offsets of A / B reach
+  // the end of the last K tile: one K tile past the last row stored [rows, K], k_tiles rows stored [K, N].
   constexpr int64_t ELEM = 2;
-  AITER_CHECK(M <= INT_MAX && N <= INT_MAX && K <= INT_MAX && a_batch <= INT_MAX && c_batch <= INT_MAX &&
-                  lda <= INT_MAX / (256 * ELEM) && ldc <= INT_MAX / (256 * ELEM) &&
-                  ldb <= INT_MAX / ((b_t ? K : N) * ELEM),
-              entry, ": a tile of XQ / Y or a group of WQ exceeds the kernel's 32-bit byte offsets");
+  OPUS_GROUPED_UNSUPPORTED_IF(
+      !(M <= INT_MAX && N <= INT_MAX && K <= INT_MAX && a_batch <= INT_MAX && c_batch <= INT_MAX &&
+        lda <= (INT_MAX / ELEM - 64) / 256 && ldc <= INT_MAX / (256 * ELEM) &&
+        ldb <= (b_t ? INT_MAX / (k_tiles * 64 * ELEM) : (INT_MAX / ELEM - 64) / N)),
+      OPUS_GROUPED_UNSUPPORTED_BOUNDS);
 
   opus_gemm_a16w16_grouped_kargs_gfx950 kargs{};
   kargs.ptr_a = XQ.data_ptr();
@@ -175,7 +211,7 @@ void opus_gemm_a16w16_grouped_launch(
   const int64_t tiles_n = (N + k.b_n - 1) / k.b_n;
   const int64_t nonempty = std::min(G, M);
   const int64_t slots = masked ? G * ((M + 255) / 256) : nonempty + (M - nonempty) / 256;
-  AITER_CHECK(slots * tiles_n <= INT_MAX, entry, ": grid too large");
+  OPUS_GROUPED_UNSUPPORTED_IF(slots * tiles_n > INT_MAX, OPUS_GROUPED_UNSUPPORTED_BOUNDS);
   const std::string symbol = std::string(k.name) + (b_t ? "_nn" : "_nt");
   const std::string image = symbol + ".co";
   const hipStream_t stream = aiter::getCurrentHIPStream();
@@ -193,14 +229,15 @@ void opus_gemm_a16w16_grouped_launch(
   opus_co_launch_gfx950<sizeof(kargs)>(
       opus_gfx950_co::co_kernel(symbol, image, OPUS_A16W16_GROUPED_CO_DIR),
       dim3(static_cast<unsigned>(slots * tiles_n), 1, 1), dim3(256), kargs, stream);
+  return OPUS_GROUPED_LAUNCHED;
 #else
-  AITER_CHECK(false, entry, ": the module was built without gfx950");
+  return OPUS_GROUPED_UNSUPPORTED_DEVICE;   // the module was built without gfx950
 #endif
 }
 
 // K-grouped GEMM (DeepGEMM k_grouped): Y[g] = (C[g] +) XQ[rows of g]^T WQ[rows of g], grouped_layout [G] rows
 // per group (pad: each rounded up to OPUS_A16W16_GROUP_ALIGN rows before the next group starts, else packed); groups over seg_len rows split (fp32 Y), workspace = plan table + turn counters.
-void opus_gemm_a16w16_k_grouped_launch(
+int opus_gemm_a16w16_k_grouped_launch(
     aiter_tensor_t &XQ,
     aiter_tensor_t &WQ,
     aiter_tensor_t &Y,
@@ -218,6 +255,7 @@ void opus_gemm_a16w16_k_grouped_launch(
   else
     check_devices(entry, {&XQ, &WQ, &Y, &grouped_layout, &workspace});
 #ifdef OPUS_BUILD_HAS_GFX950
+  OPUS_GROUPED_UNSUPPORTED_IF(opus_get_gfx_arch() != OpusGfxArch::Gfx950, OPUS_GROUPED_UNSUPPORTED_DEVICE);
   const GroupedKid& k = find_kid(entry, k_grouped_kids, kid);
 
   const bool f32 = Y.dtype() == AITER_DTYPE_fp32;
@@ -237,31 +275,40 @@ void opus_gemm_a16w16_k_grouped_launch(
   const int64_t R = XQ.size(0), M = XQ.size(1), N = WQ.size(1), G = Y.size(0);
   AITER_CHECK(WQ.size(0) == R && Y.size(1) == M && Y.size(2) == N && grouped_layout.size(0) == G, entry,
               ": shapes of XQ / WQ / Y / grouped_layout do not match");
-  // R < NO_SPLIT: an unsplit launch has no full segment (full_items 0, the workspace of 4 G entries), and
-  // the plan kernel rounds a group's rows (<= R) up to OPUS_A16W16_GROUP_ALIGN in an int.
   constexpr int NO_SPLIT = INT_MAX / OPUS_A16W16_GROUP_ALIGN * OPUS_A16W16_GROUP_ALIGN;
-  AITER_CHECK(R < NO_SPLIT, entry, ": R=", R, " must be under ", NO_SPLIT, " rows");
   if (C)
     AITER_CHECK(C->dtype() == Y.dtype() && C->dim() == 3 && C->size(0) == G &&
                     C->size(1) == M && C->size(2) == N && C->stride(0) == Y.stride(0) &&
                     C->stride(1) == Y.stride(1) && C->stride(2) == Y.stride(2),
                 entry, ": C must have the dtype, shape and strides of Y");
-  if (M == 0 || N == 0 || G == 0)
-    return;
-
-  const int64_t lda = XQ.stride(0), ldb = WQ.stride(0), ldc = Y.stride(1);
-  AITER_CHECK(XQ.stride(1) == 1 && lda >= M && WQ.stride(1) == 1 && ldb >= N &&
-                  Y.stride(2) == 1 && ldc >= N &&
-                  (G == 1 || (Y.stride(0) >= N && (Y.stride(0) - N) / ldc >= M - 1)),
-              entry, ": XQ, WQ and the matrices of Y must be row-major");
   AITER_CHECK(seg_len <= 0 || seg_len % OPUS_A16W16_GROUP_ALIGN == 0, entry, ": seg_len=", seg_len,
               " must be a multiple of ", OPUS_A16W16_GROUP_ALIGN);
+  if (M == 0 || N == 0 || G == 0)
+    return OPUS_GROUPED_LAUNCHED;
+
+  const int64_t lda = XQ.stride(0), ldb = WQ.stride(0), ldc = Y.stride(1);
+  // Invalid: rows or matrices of Y that overlap, every element is written on its own.
+  AITER_CHECK(Y.stride(2) != 1 ||
+                  (ldc >= N && (G == 1 || (Y.stride(0) >= N && (Y.stride(0) - N) / ldc >= M - 1))),
+              entry, ": the rows or the matrices of Y overlap");
+
+  // The request is valid; what the kernels do not take returns a status, nothing launched.
+  // R < NO_SPLIT: an unsplit launch has no full segment (full_items 0, the workspace of 4 G entries), and
+  // the plan kernel rounds a group's rows (<= R) up to OPUS_A16W16_GROUP_ALIGN in an int.
+  OPUS_GROUPED_UNSUPPORTED_IF(R >= NO_SPLIT, OPUS_GROUPED_UNSUPPORTED_BOUNDS);
+  // Layout: XQ, WQ and the matrices of Y row-major.
+  OPUS_GROUPED_UNSUPPORTED_IF(!(XQ.stride(1) == 1 && lda >= M && WQ.stride(1) == 1 && ldb >= N && Y.stride(2) == 1),
+                              OPUS_GROUPED_UNSUPPORTED_LAYOUT);
+  // An odd-width XQ / WQ that ends its device allocation on a page boundary (see ends_at_allocation).
+  OPUS_GROUPED_UNSUPPORTED_IF(R > 0 && (ends_at_allocation(XQ, (R - 1) * lda + M, M) ||
+                                        ends_at_allocation(WQ, (R - 1) * ldb + N, N)),
+                              OPUS_GROUPED_UNSUPPORTED_LAYOUT);
   const int seg = seg_len > 0 ? seg_len : NO_SPLIT;
   // A segment is addressed with 32-bit byte offsets: at most max_rows rows (the plan kernel traps past it).
   const int64_t max_rows = (INT_MAX / 2) / std::max(lda, ldb) - 64;
-  AITER_CHECK(max_rows >= OPUS_A16W16_GROUP_ALIGN && ldc <= INT_MAX / (256 * 4) &&
-                  (seg_len <= 0 || seg_len <= max_rows),
-              entry, ": seg_len=", seg_len, " exceeds the kernel's 32-bit offsets (at most ", max_rows, " rows)");
+  OPUS_GROUPED_UNSUPPORTED_IF(!(max_rows >= OPUS_A16W16_GROUP_ALIGN && ldc <= INT_MAX / (256 * 4) &&
+                                (seg_len <= 0 || seg_len <= max_rows)),
+                              OPUS_GROUPED_UNSUPPORTED_BOUNDS);
 
   const int64_t tiles_m = (M + k.b_m - 1) / k.b_m, tiles_n = (N + k.b_n - 1) / k.b_n;
   const int64_t tiles = tiles_m * tiles_n;
@@ -270,9 +317,9 @@ void opus_gemm_a16w16_k_grouped_launch(
   const int64_t items = full_items + G;
   // full_items < 32767: a group's segment count (<= full_items + 1) is packed as nseg << 16 in an int.
   // items <= INT_MAX / 4: the kernels index the table (4 entries per item) with an int.
-  AITER_CHECK(items * tiles <= INT_MAX && G * tiles <= INT_MAX && full_items < 32767 &&
-                  items <= INT_MAX / 4,
-              entry, ": grid too large");
+  OPUS_GROUPED_UNSUPPORTED_IF(!(items * tiles <= INT_MAX && G * tiles <= INT_MAX && full_items < 32767 &&
+                                items <= INT_MAX / 4),
+                              OPUS_GROUPED_UNSUPPORTED_BOUNDS);
   AITER_CHECK(workspace.size(0) >= 4 * items + turn_count, entry, ": workspace needs ",
               4 * items + turn_count, " int32 entries, got ", workspace.size(0));
 
@@ -320,8 +367,9 @@ void opus_gemm_a16w16_k_grouped_launch(
   opus_co_launch_gfx950<sizeof(kargs)>(
       opus_gfx950_co::co_kernel(symbol, image, OPUS_A16W16_GROUPED_CO_DIR),
       dim3(static_cast<unsigned>(items * tiles)), dim3(256), kargs, stream);
+  return OPUS_GROUPED_LAUNCHED;
 #else
-  AITER_CHECK(false, entry, ": the module was built without gfx950");
+  return OPUS_GROUPED_UNSUPPORTED_DEVICE;   // the module was built without gfx950
 #endif
 }
 

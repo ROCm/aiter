@@ -22,7 +22,8 @@ Token distributions (-t / --dist), mean M_e = ΣM / G:
     one_group  every token in one group
     tiny       M_e uniform in [1, 63]
 Edge cases (-p edge) cover packed M-grouped rows, shapes off the tile grid (N not a multiple of 8 /
-of a tile), more than 64 and more than 1024 groups, K-grouped bf16 / fp32 / fp32 += / fp32 = c +
+of a tile, M-grouped K not a multiple of 64, odd, under one K tile), operands that end a device
+allocation, more than 64 and more than 1024 groups, K-grouped bf16 / fp32 / fp32 += / fp32 = c +
 with and without a split, layout checks, traps on unchecked layouts outside the contract, launcher
 rejections, and FakeTensor / meta tracing. Repeated launches (-p repeat) run the same call --launches times, back
 to back in bursts (nothing waits between the launches of a burst), every output bit-equal to the
@@ -48,11 +49,15 @@ import torch
 import triton
 
 import aiter
+import aiter.ops.opus.gemm_op_a16w16_grouped as grouped_mod
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.gradlib import hipb_grouped_mm, hipb_multistream_mm
 from aiter.ops.opus import (
     get_mk_alignment_for_contiguous_layout,
+    grouped_bf16_gemm_nn,
+    grouped_bf16_gemm_nt,
+    grouped_bf16_gemm_tn,
     k_grouped_bf16_gemm_tn_contiguous,
     m_grouped_bf16_gemm_nn_contiguous,
     m_grouped_bf16_gemm_nt_contiguous,
@@ -798,10 +803,12 @@ def test_m_grouped_heterogeneous():
     ranges = list(itertools.pairwise(itertools.accumulate([0, *rows])))
     for N in (129, 257):
         b_nt = torch.randn(G, N, K, dtype=dtypes.bf16) * K**-0.5
-        ref = torch.cat(
-            [run_torch(a[s:e], b_nt[g], "nt") for g, (s, e) in enumerate(ranges)]
-        ).to(a.dtype)
-        # NN needs an 8-element row pitch for its [G, K, N] weights.
+        refs = [
+            run_torch(a[s:e], b_nt[g], "nt").to(a.dtype)
+            for g, (s, e) in enumerate(ranges)
+        ]
+        # NN weights [G, K, N] with a row pitch padded to 8 elements (the compact odd pitch is in
+        # test_fallback_dispatch).
         b_nn = torch.zeros(G, K, (N + 7) // 8 * 8, dtype=dtypes.bf16)[:, :, :N]
         b_nn.copy_(b_nt.transpose(1, 2))
         for launch, b in (
@@ -810,14 +817,22 @@ def test_m_grouped_heterogeneous():
         ):
             # the same call takes packed rows and rows padded with -1 (NaN in a_pad): -1 rows stay untouched
             for x, ids in ((a, group), (a_pad, padded_group)):
-                d = torch.full((x.size(0) + 1, N), sentinel, dtype=a.dtype)
-                launch(x, b, d[:-1], ids)
-                torch.testing.assert_close(d[:-1][ids >= 0], ref, rtol=1e-2, atol=1e-2)
-                assert (d[:-1][ids < 0] == sentinel).all() and (d[-1] == sentinel).all()
-        d = torch.full((G, max_m, N), sentinel, dtype=a.dtype)
+                # caller-owned guards: a row after d and 3 columns after every row of d
+                buf = torch.full((x.size(0) + 1, N + 3), sentinel, dtype=a.dtype)
+                d = buf[:-1, :N]
+                launch(x, b, d, ids)
+                assert grouped_mod.last_dispatch == (grouped_mod.PATH_OPUS, None)
+                for g, ref in enumerate(refs):
+                    torch.testing.assert_close(d[ids == g], ref, rtol=1e-2, atol=1e-2)
+                assert (d[ids < 0] == sentinel).all()
+                assert (buf[-1] == sentinel).all() and (buf[:, N:] == sentinel).all()
+        buf = torch.full((G, max_m, N + 3), sentinel, dtype=a.dtype)
+        d = buf[..., :N]
         m_grouped_bf16_gemm_nt_masked(a_masked, b_nt, d, counts, M // G)
-        torch.testing.assert_close(d[valid], ref, rtol=1e-2, atol=1e-2)
-        assert (d[~valid] == sentinel).all()
+        assert grouped_mod.last_dispatch == (grouped_mod.PATH_OPUS, None)
+        for g, ref in enumerate(refs):
+            torch.testing.assert_close(d[g, : rows[g]], ref, rtol=1e-2, atol=1e-2)
+        assert (d[~valid] == sentinel).all() and (buf[..., N:] == sentinel).all()
     aiter.logger.info("m_grouped heterogeneous packed, padded and masked: passed")
 
 
@@ -828,6 +843,12 @@ def test_k_grouped_strided():
         (7, 1, 0, (0, 1, 129, 257)),
         (16, 17, 0, (0, 0)),
         (129, 257, 0, _BOUNDARY_ROWS),
+        (
+            129,
+            257,
+            -1,
+            _BOUNDARY_ROWS,
+        ),  # compact, the buffer ends right after the last row
         (257, 129, 2, (0, 1, 129, 257)),
         (257, 257, 7, (0, 1, 129, 257)),
         (16, 24, 1, (0, 1, 129, 257)),
@@ -842,9 +863,25 @@ def test_k_grouped_strided():
         R = starts[-1] + rows[-1]  # The final input row has no following pad rows.
         counts = torch.tensor(rows, dtype=dtypes.i32)
         offset = int(extra > 0)
+        # extra 0: compact rows and one spare element after the last one (the kernel's last load of
+        # an odd width reads it); -1: no spare element, native as well (the 2 bytes after the last
+        # row are in its page; the end of a device allocation: test_grouped_allocation_end).
+        tight, extra = extra < 0, max(extra, 0)
 
-        def operand(width, R=R, extra=extra, offset=offset, starts=starts, rows=rows):
-            buf = torch.full((R, width + extra), float("nan"), dtype=dtypes.bf16)
+        def operand(
+            width,
+            R=R,
+            extra=extra,
+            offset=offset,
+            starts=starts,
+            rows=rows,
+            tight=tight,
+        ):
+            pitch = width + extra
+            buf = torch.full(
+                (R * pitch + (not tight),), float("nan"), dtype=dtypes.bf16
+            )
+            buf = buf[: R * pitch].view(R, pitch)
             x = buf[:, offset : offset + width]
             for start, count in zip(starts, rows):
                 x[start : start + count] = torch.randint(-1, 2, (count, width)).to(
@@ -875,6 +912,12 @@ def test_k_grouped_strided():
             expected = products if c is None else products + c
             k_grouped_bf16_gemm_tn_contiguous(
                 a, b, d, counts, c=c, seg_len=seg, pad=pad
+            )
+            assert grouped_mod.last_dispatch == (grouped_mod.PATH_OPUS, None), (
+                M,
+                N,
+                extra,
+                grouped_mod.last_dispatch,
             )
             torch.testing.assert_close(d, expected.to(dtype), rtol=0, atol=0)
             assert (buf[..., :offset] == -999).all() and (
@@ -1048,30 +1091,33 @@ def test_k_grouped_layout_check():
         assert "ends at row 200 of 199" in str(e), e
     else:
         raise AssertionError("packed groups past the rows were not rejected")
-    # rejected: an unsplit group over the 32-bit byte offsets of a (row pitch 2^22: 447 rows); the
-    # same rows in two groups pass the check
+    # backup: an unsplit group over the 32-bit byte offsets of a (row pitch 2^22: 191 rows). Only
+    # with more rows than that is the layout read to choose; the same rows in two groups are native.
     pitch, rows = 1 << 22, 448
-    wide = torch.empty((rows - 1) * pitch + N, dtype=dtypes.bf16).as_strided(
+    wide = torch.zeros((rows - 1) * pitch + N, dtype=dtypes.bf16).as_strided(
         (rows, N), (pitch, 1)
     )
-    x = torch.empty(rows, K, dtype=dtypes.bf16)
-    dw = torch.empty(1, N, K, dtype=dtypes.bf16)
-    try:
+    wide.copy_(torch.randint(-1, 2, (rows, N)))
+    x = torch.randint(-1, 2, (rows, K)).to(dtypes.bf16)
+    for sizes, path in (
+        ([rows], (grouped_mod.PATH_PER_GROUP, "bounds")),
+        ([128, 128, 128, 64], (grouped_mod.PATH_OPUS, None)),
+    ):
+        dw = torch.empty(len(sizes), N, K, dtype=dtypes.bf16)
         k_grouped_bf16_gemm_tn_contiguous(
-            wide, x, dw, torch.tensor([rows], dtype=dtypes.i32), check_layout=True
+            wide, x, dw, torch.tensor(sizes, dtype=dtypes.i32), check_layout=True
         )
-    except ValueError as e:
-        assert "32-bit offsets" in str(e), e
-    else:
-        raise AssertionError(f"an unsplit group of {rows} rows was not rejected")
+        assert grouped_mod.last_dispatch == path, (sizes, grouped_mod.last_dispatch)
+        start = 0
+        for g, m in enumerate(sizes):
+            ref = run_torch(wide[start : start + m], x[start : start + m], "tn")
+            torch.testing.assert_close(dw[g], ref.to(dw.dtype), rtol=0, atol=0)
+            start += m
     del wide
-    # rejected by the launcher: a group of 32767 full segments (nseg << 16 would overflow)
-    try:
-        call([32767 * align], 32767 * align, seg_len=align, check_layout=False)
-    except RuntimeError as e:
-        assert "grid too large" in str(e), e
-    else:
-        raise AssertionError("32767 segments in one group were not rejected")
+    # backup: a group of 32767 full segments is past the launcher's bounds (nseg << 16 would
+    # overflow): nothing is launched
+    call([32767 * align], 32767 * align, seg_len=align, check_layout=False)
+    assert grouped_mod.last_dispatch == (grouped_mod.PATH_PER_GROUP, "bounds")
     aiter.logger.info("k_grouped layout check: passed")
 
 
@@ -1157,46 +1203,47 @@ def test_bad_layout_traps():
 
 
 def test_launcher_checks():
-    """Launches the M-grouped launcher must reject: a masked d whose groups overlap, and a d / a
-    whose 256-row tile passes the kernel's 32-bit byte offsets."""
+    """An invalid M-grouped request is rejected: a masked d whose groups overlap. A valid one past
+    the kernel's 32-bit byte offsets (a d / a whose 256-row tile passes them) launches nothing and
+    runs on the backup."""
     G, max_m, N, K = 2, 128, 128, 128
     a = torch.randn(G, max_m, K, dtype=dtypes.bf16)
-    b = torch.randn(G, N, K, dtype=dtypes.bf16)
+    b = torch.randn(G, N, K, dtype=dtypes.bf16) * K**-0.5
     masked_m = torch.tensor([max_m] * G, dtype=dtypes.i32)
     pitch = 1 << 22  # 256 rows x 2^22 bf16 = 2^31 bytes
-    wide = torch.empty(pitch + N, dtype=dtypes.bf16)
-    cases = {
-        "overlap": (a, torch.empty(1, max_m, N, dtype=dtypes.bf16).expand(G, -1, -1)),
-        "32-bit": (a[:1, :2], wide.as_strided((1, 2, N), (2 * pitch, pitch, 1))),
-        "32-bit ": (
-            wide.as_strided((1, 2, K), (2 * pitch, pitch, 1)),
-            a[:1, :2].clone(),
-        ),
-    }
-    for want, (x, d) in cases.items():
-        g = x.shape[0]
-        try:
-            m_grouped_bf16_gemm_nt_masked(x, b[:g], d, masked_m[:g].clamp(max=2), 2)
-        except RuntimeError as e:
-            assert want.strip() in str(e), e
-        else:
-            raise AssertionError(f"masked launch ({want.strip()}) was not rejected")
+    wide = torch.zeros(pitch + N, dtype=dtypes.bf16)
+    overlap = torch.empty(1, max_m, N, dtype=dtypes.bf16).expand(G, -1, -1)
+    try:
+        m_grouped_bf16_gemm_nt_masked(a, b, overlap, masked_m.clamp(max=2), 2)
+    except RuntimeError as e:
+        assert "overlap" in str(e), e
+    else:
+        raise AssertionError("masked launch (overlap) was not rejected")
+    for x, d in (
+        (a[:1, :2], wide.as_strided((1, 2, N), (2 * pitch, pitch, 1))),
+        (wide.as_strided((1, 2, K), (2 * pitch, pitch, 1)), a[:1, :2].clone()),
+    ):
+        m_grouped_bf16_gemm_nt_masked(x, b[:1], d, masked_m[:1].clamp(max=2), 2)
+        assert grouped_mod.last_dispatch == (grouped_mod.PATH_PER_GROUP, "bounds")
+        ref = run_torch(x[0], b[0], "nt").to(d.dtype)
+        torch.testing.assert_close(d[0], ref, rtol=1e-2, atol=1e-2)
     aiter.logger.info("m_grouped launcher checks: passed")
 
 
 def test_launcher_int32_limits():
-    """The launcher's bounds on the plan kernels' int arithmetic. An expanded tensor (stride 0)
-    has the rows without the memory: past the bound the launcher names the bound, one step under
-    it the launch reaches the next check (the strides). The layouts and the K-grouped d / workspace
-    of 2^29 groups are real (18 GiB): skipped on a device with less free memory."""
-
-    def rejected(want, op, *args):
-        try:
-            op(*args)
-        except RuntimeError as e:
-            assert want in str(e), e
-        else:
-            raise AssertionError(f"a launch past the bound ({want}) was not rejected")
+    """The launcher's bounds on the plan kernels' int arithmetic, as the status of the raw
+    launchers (4: bounds, nothing launched; the public interfaces then run the backup). An expanded
+    tensor (stride 0) has the rows without the memory: past the bound the launcher returns bounds,
+    one step under it the launch reaches the next check (the strides). The layouts and the
+    K-grouped d / workspace of 2^29 groups are real (18 GiB): skipped on a device with less free
+    memory."""
+    bounds, layout_status = 4, 3
+    assert grouped_mod._UNSUPPORTED[bounds] == "bounds"
+    assert grouped_mod._UNSUPPORTED[layout_status] == "layout"
+    k_launch = grouped_mod._opus_gemm_a16w16_k_grouped_launch_raw
+    m_launch = grouped_mod._opus_gemm_a16w16_grouped_launch_raw
+    k_kid = grouped_mod._k_kid_for(8, 8)
+    m_kid = grouped_mod._M_KID_OF_B_N[128]
 
     align = get_mk_alignment_for_contiguous_layout()
     bf16, i32 = dtypes.bf16, dtypes.i32
@@ -1204,9 +1251,10 @@ def test_launcher_int32_limits():
     limit = 2**31 - align
     d = torch.empty(1, 8, 8, dtype=bf16)
     ks = torch.tensor([align], dtype=i32)
-    for rows, want in ((limit, "must be under"), (limit - align, "row-major")):
+    ws = torch.empty(4, dtype=i32)
+    for rows, want in ((limit, bounds), (limit - align, layout_status)):
         a = torch.empty(1, 8, dtype=bf16).expand(rows, 8)
-        rejected(want, k_grouped_bf16_gemm_tn_contiguous, a, a, d, ks)
+        assert k_launch(a, a, d, ks, None, ws, k_kid, 0, True) == want, rows
     if torch.cuda.mem_get_info()[0] < 24 << 30:
         aiter.logger.warning(
             "launcher int32 limits: under 24 GiB free, the rest skipped"
@@ -1216,19 +1264,429 @@ def test_launcher_int32_limits():
     limit = 2**31 - 4096
     layout = torch.empty(limit, dtype=i32)
     b = torch.empty(1, 128, 128, dtype=bf16)
-    for m, want in ((limit, "must be at most"), (limit - align, "must be contiguous")):
-        a = torch.empty(1, 128, dtype=bf16).expand(m, 128)
-        rejected(want, m_grouped_bf16_gemm_nt_contiguous, a, b, a, layout[:m])
+    ws = torch.empty(2, dtype=i32)
+    a = torch.empty(1, 128, dtype=bf16).expand(limit, 128)
+    assert m_launch(a, b, a, layout, ws, m_kid, False) == bounds
+    # one step under the bound the launch reaches the next check: the rows of the expanded d overlap
+    m = limit - align
+    try:
+        m_launch(a[:m], b, a[:m], layout[:m], ws, m_kid, False)
+    except RuntimeError as e:
+        assert "overlap" in str(e), e
+    else:
+        raise AssertionError("an expanded d was not rejected")
     del layout
     # K-grouped: 4 x (full segments + G) fits an int (the plan table index)
     G = 2**29
     a = torch.empty(align, 8, dtype=bf16)
     d = torch.empty(G, 1, 8, dtype=bf16)
     ks = torch.empty(G, dtype=i32)
-    rejected("grid too large", k_grouped_bf16_gemm_tn_contiguous, a[:, :1], a, d, ks)
-    del d, ks
+    ws = torch.empty(4 * G, dtype=i32)
+    assert k_launch(a[:, :1], a, d, ks, None, ws, k_kid, 0, True) == bounds
+    del d, ks, ws
     torch.cuda.empty_cache()
     aiter.logger.info("launcher int32 limits: passed")
+
+
+def _native_or(reason):
+    """The dispatch of a request the native kernels take on gfx950 (reason None), or do not."""
+    if get_gfx_runtime() not in SUPPORTED_GFX:
+        return (grouped_mod.PATH_PER_GROUP, "device")
+    if reason is None:
+        return (grouped_mod.PATH_OPUS, None)
+    return (grouped_mod.PATH_PER_GROUP, reason)
+
+
+def _guarded(shape, dtype, sentinel=-512, col_pad=3, offset=0):
+    """(buffer, view): a view of shape in a sentinel buffer, with a guard row after it, col_pad
+    guard columns after every row and offset guard elements before it."""
+    *lead, rows, cols = shape
+    numel = 1
+    for n in (*lead, rows + 1, cols + col_pad):
+        numel *= n
+    flat = torch.full((offset + numel,), sentinel, dtype=dtype)
+    full = flat[offset:].view(*lead, rows + 1, cols + col_pad)
+    view = full[..., :rows, :cols]
+    guard = torch.ones_like(flat, dtype=torch.bool)
+    guard[offset:].view(*lead, rows + 1, cols + col_pad)[..., :rows, :cols] = False
+    return (flat, guard), view
+
+
+def _guards_intact(buf, sentinel=-512):
+    flat, guard = buf
+    return bool((flat[guard] == sentinel).all())
+
+
+def test_fallback_dispatch():
+    """The path of valid requests at the edges of the native contract, chosen before any launch.
+    M-grouped K tails, odd pitches and unaligned inputs and K-grouped odd compact inputs are native;
+    a d off its alignment, K = 0, more groups than the plan kernel keeps, a column-major K-grouped
+    input and CPU tensors run on the per-group backup. Every group is compared with its reference,
+    padding rows and the caller's guards around d stay intact, and an invalid layout is still
+    rejected. Runs on any GPU (off gfx950 every request takes the backup).
+    """
+    bf16 = dtypes.bf16
+    rows = (1, 0, 127, 129, 257)
+    G, M = len(rows), sum(rows)
+    counts = torch.tensor(rows, dtype=dtypes.i32)
+    ids = torch.repeat_interleave(torch.arange(G, dtype=dtypes.i32), counts)
+    # two padding rows between the groups 2 and 3
+    cut = sum(rows[:3])
+    padded_ids = torch.cat([ids[:cut], ids.new_full((2,), -1), ids[cut:]])
+    ranges = list(itertools.pairwise(itertools.accumulate([0, *rows])))
+
+    def m_case(name, K, N, reason, nn=False, a_offset=0, b_pitch=None, d_offset=0):
+        def rows_at_offset(n):  # [n, K], a_offset elements into its buffer
+            flat = torch.full((a_offset + n * K,), float("nan"), dtype=bf16)
+            return flat[a_offset:].view(n, K)
+
+        a, a_pad = rows_at_offset(M), rows_at_offset(M + 2)
+        a.copy_(torch.randn(M, K, dtype=bf16))
+        a_pad[padded_ids >= 0] = a
+        b_nt = torch.randn(G, N, K, dtype=bf16) * K**-0.5
+        refs = [
+            run_torch(a[s:e], b_nt[g], "nt").to(bf16) for g, (s, e) in enumerate(ranges)
+        ]
+        if nn:  # [G, K, N], compact (pitch N) or with the pitch given
+            pitch = b_pitch or N
+            b = torch.zeros(G, K, pitch, dtype=bf16)[:, :, :N]
+            b.copy_(b_nt.transpose(1, 2))
+            launch = m_grouped_bf16_gemm_nn_contiguous
+        else:
+            b, launch = b_nt, m_grouped_bf16_gemm_nt_contiguous
+        for x, layout in ((a, ids), (a_pad, padded_ids)):
+            buf, d = _guarded((x.shape[0], N), bf16, offset=d_offset)
+            launch(x, b, d, layout)
+            assert grouped_mod.last_dispatch == _native_or(reason), (
+                name,
+                grouped_mod.last_dispatch,
+            )
+            for g, ref in enumerate(refs):
+                torch.testing.assert_close(d[layout == g], ref, rtol=1e-2, atol=1e-2)
+            assert (d[layout < 0] == -512).all() and _guards_intact(buf), name
+        if nn:
+            return
+        max_m = max(rows)
+        a_masked = rows_at_offset(G * max_m).view(G, max_m, K)
+        valid = torch.arange(max_m)[None, :] < counts[:, None]
+        a_masked[valid] = a
+        buf, d = _guarded((G, max_m, N), bf16, offset=d_offset)
+        m_grouped_bf16_gemm_nt_masked(a_masked, b, d, counts, M // G)
+        assert grouped_mod.last_dispatch == _native_or(reason), name
+        for g, ref in enumerate(refs):
+            torch.testing.assert_close(d[g, : rows[g]], ref, rtol=1e-2, atol=1e-2)
+        assert (d[~valid] == -512).all() and _guards_intact(buf), name
+
+    # native: K tails, K under two tiles, odd pitches and unaligned inputs are read as stored
+    m_case("K tail", 100, 129, None)
+    m_case("K under two tiles", 64, 257, None)
+    m_case("K tail, NN", 200, 17, None, nn=True)
+    m_case("compact odd NN weight pitch", 128, 129, None, nn=True)
+    m_case("NN weight pitch of 8", 128, 129, None, nn=True, b_pitch=136)
+    m_case("a off the 16-byte alignment", 128, 129, None, a_offset=1)
+    # native: K on both sides of one and of two K tiles (64), odd K, K under one tile
+    for K in (1, 2, 37, 63, 65, 127, 129, 191):
+        m_case(f"K = {K}", K, 129, None)
+        m_case(f"K = {K}, NN", K, 17, None, nn=True)
+    # backup: d off the 16-byte alignment (C is stored in 16-byte vectors)
+    m_case("d off the 16-byte alignment", 128, 129, "layout", d_offset=1)
+    m_case("K tail, d off the 16-byte alignment", 100, 129, "layout", d_offset=1)
+    m_case("NN, d off the 16-byte alignment", 200, 17, "layout", nn=True, d_offset=1)
+    # backup: K = 0 (the one shape the launcher declines), every row of a group is zeros
+    for nn in (False, True):
+        b = torch.empty((G, 0, 17) if nn else (G, 17, 0), dtype=bf16)
+        launch = (
+            m_grouped_bf16_gemm_nn_contiguous
+            if nn
+            else m_grouped_bf16_gemm_nt_contiguous
+        )
+        buf, d = _guarded((M + 2, 17), bf16)
+        launch(torch.empty(M + 2, 0, dtype=bf16), b, d, padded_ids)
+        assert grouped_mod.last_dispatch == _native_or("shape"), (
+            nn,
+            grouped_mod.last_dispatch,
+        )
+        assert (d[padded_ids >= 0] == 0).all() and (d[padded_ids < 0] == -512).all()
+        assert _guards_intact(buf), nn
+    # backup: one group more than the contiguous plan kernel keeps (4096), one row per group
+    many = 4097
+    a = torch.randn(many, 64, dtype=bf16)
+    b = torch.randn(many, 16, 64, dtype=bf16) * 0.125
+    buf, d = _guarded((many, 16), bf16)
+    m_grouped_bf16_gemm_nt_contiguous(a, b, d, torch.arange(many, dtype=dtypes.i32))
+    assert grouped_mod.last_dispatch == _native_or("bounds"), grouped_mod.last_dispatch
+    ref = torch.einsum("gk,gnk->gn", a.float(), b.float()).to(bf16)
+    torch.testing.assert_close(d, ref, rtol=1e-2, atol=1e-2)
+    assert _guards_intact(buf)
+    # backup: CPU tensors, on any machine
+    a = torch.randn(M, 64, dtype=bf16, device="cpu")
+    b = torch.randn(G, 16, 64, dtype=bf16, device="cpu") * 0.125
+    d = torch.empty(M, 16, dtype=bf16, device="cpu")
+    m_grouped_bf16_gemm_nt_contiguous(a, b, d, ids.cpu())
+    assert grouped_mod.last_dispatch == (grouped_mod.PATH_PER_GROUP, "device")
+    for g, (s, e) in enumerate(ranges):
+        ref = run_torch(a[s:e], b[g], "nt").to(bf16)
+        torch.testing.assert_close(d[s:e], ref, rtol=1e-2, atol=1e-2)
+
+    # K-grouped: odd compact inputs are native (the end of a device allocation is tested in
+    # test_grouped_allocation_end); a transposed (column-major) input runs on the backup.
+    k_rows = (0, 1, 129, 257)
+    R = sum(k_rows)
+    k_counts = torch.tensor(k_rows, dtype=dtypes.i32)
+    k_ranges = list(itertools.pairwise(itertools.accumulate([0, *k_rows])))
+    for name, Mw, Nw, spare, transposed, reason in (
+        ("odd compact", 129, 257, 0, False, None),
+        ("odd compact, one spare element", 129, 257, 1, False, None),
+        ("odd M alone", 7, 16, 0, False, None),
+        ("even compact", 128, 256, 0, False, None),
+        ("column-major a", 16, 24, 1, True, "layout"),
+    ):
+
+        def operand(width, R=R, spare=spare):
+            flat = torch.zeros(R * width + spare, dtype=bf16)
+            x = flat[: R * width].view(R, width)
+            x.copy_(torch.randint(-1, 2, (R, width)))
+            return x
+
+        a, b = operand(Mw), operand(Nw)
+        if transposed:
+            a = a.t().contiguous().t()
+        refs = [run_torch(a[s:e], b[s:e], "tn") for s, e in k_ranges]
+        for dtype in (bf16, dtypes.fp32):
+            buf, d = _guarded((len(k_rows), Mw, Nw), dtype)
+            k_grouped_bf16_gemm_tn_contiguous(a, b, d, k_counts, pad=False)
+            assert grouped_mod.last_dispatch == _native_or(reason), (
+                name,
+                grouped_mod.last_dispatch,
+            )
+            for g, ref in enumerate(refs):
+                torch.testing.assert_close(d[g], ref.to(dtype), rtol=0, atol=0)
+            assert _guards_intact(buf), name
+
+    # Invalid metadata is rejected on the backup as well (it reads the layout on the host).
+    K, N = 100, 16
+    a = torch.randn(4, K, dtype=bf16)
+    b = torch.randn(2, N, K, dtype=bf16)
+    # d off the 16-byte alignment: the request runs on the backup
+    d = torch.empty(4 * N + 1, dtype=bf16)[1:].view(4, N)
+    for bad in ([0, 1, 0, 1], [0, 0, 2, 2]):  # a group in two runs, an id >= G
+        try:
+            m_grouped_bf16_gemm_nt_contiguous(
+                a, b, d, torch.tensor(bad, dtype=dtypes.i32)
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"layout {bad} was not rejected")
+    # masked_m over max_m counts as max_m on both paths (the kernel clamps it): both rows of
+    # group 0, one row of group 1; its other row and the guards stay untouched
+    masked_a = a.view(2, 2, K)
+    refs = [run_torch(masked_a[g], b[g], "nt").to(bf16) for g in range(2)]
+    for offset, reason in ((0, None), (1, "layout")):  # 1: d off the 16-byte alignment
+        buf, d = _guarded((2, 2, N), bf16, offset=offset)
+        m_grouped_bf16_gemm_nt_masked(
+            masked_a, b, d, torch.tensor([3, 1], dtype=dtypes.i32), 2
+        )
+        assert grouped_mod.last_dispatch == _native_or(reason), (
+            offset,
+            grouped_mod.last_dispatch,
+        )
+        torch.testing.assert_close(d[0], refs[0], rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(d[1, :1], refs[1][:1], rtol=1e-2, atol=1e-2)
+        assert (d[1, 1:] == -512).all() and _guards_intact(buf), offset
+    # column-major a / b: the request runs on the backup
+    x = torch.zeros(7, 4, dtype=bf16).t()
+    try:  # packed groups past the rows of a / b
+        k_grouped_bf16_gemm_tn_contiguous(
+            x,
+            x,
+            torch.empty(2, 7, 7, dtype=bf16),
+            torch.tensor([3, 2], dtype=dtypes.i32),
+            pad=False,
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a K-grouped layout past the rows was not rejected")
+    aiter.logger.info(
+        "dispatch at the native edges (K tails, pitches, alignment, group count, device): passed"
+    )
+
+
+def test_grouped_allocation_end():
+    """An operand with an odd number of contiguous elements per row (M-grouped: K, or N of an NN
+    weight; K-grouped: the width of a / b) that ends its device allocation on a page boundary:
+    the kernel's last 4-byte load would take 2 bytes of the next page, so the launcher declines
+    the request (layout) and the backup computes it. One element before the end, or with an even
+    length, it is native.
+    """
+    bf16 = dtypes.bf16
+    rows = (7, 0, 40)
+    G, M, max_m = len(rows), sum(rows), max(rows)
+    counts = torch.tensor(rows, dtype=dtypes.i32)
+    ids = torch.repeat_interleave(
+        torch.arange(G, dtype=dtypes.i32), counts, output_size=M
+    )
+    ranges = list(itertools.pairwise(itertools.accumulate([0, *rows])))
+
+    def tail_of_new_allocation(shape, short):
+        """(view, ends): a view of shape on the last elements of a new device allocation (short:
+        it stops one element before them), and whether it ends that allocation on a page
+        boundary."""
+        torch.cuda.empty_cache()
+        cached = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+        # More than every cached block, in the allocator's 2 MiB steps of a large request: it
+        # has to make a new allocation of exactly this size.
+        nbytes = (max(cached, 16 << 20) // (2 << 20) + 1) * (2 << 20)
+        buf = torch.zeros(nbytes // 2, dtype=bf16)
+        stop = buf.numel() - short
+        view = buf[stop - torch.Size(shape).numel() : stop].view(shape)
+        end = buf.data_ptr() + 2 * stop
+        ends = end % 4096 == 0 and any(
+            seg["address"] + seg["total_size"] == end
+            for seg in torch.cuda.memory_snapshot()
+        )
+        return view, ends
+
+    def case(name, kind, K, N, operand, short=0):
+        # K-grouped (tn): a [R, K], b [R, N], the rows of the groups packed
+        b = torch.randn((M, N) if kind == "tn" else (G, N, K), dtype=bf16) * K**-0.5
+        if kind == "tn":
+            a = torch.randn(M, K, dtype=bf16)
+            refs = [run_torch(a[s:e], b[s:e], "tn").to(bf16) for s, e in ranges]
+        elif kind == "masked":
+            a = torch.randn(G, max_m, K, dtype=bf16)
+            refs = [
+                run_torch(a[g, :m], b[g], "nt").to(bf16) for g, m in enumerate(rows)
+            ]
+        else:
+            a = torch.randn(M, K, dtype=bf16)
+            refs = [
+                run_torch(a[s:e], b[g], "nt").to(bf16)
+                for g, (s, e) in enumerate(ranges)
+            ]
+        if kind == "nn":
+            b = b.transpose(1, 2).contiguous()  # [G, K, N]
+        src = a if operand == "a" else b
+        view, ends = tail_of_new_allocation(src.shape, short)
+        view.copy_(src)
+        a, b = (view, b) if operand == "a" else (a, view)
+        assert ends == (short == 0), f"{name}: the view does not end a new allocation"
+        declined = ends and src.shape[-1] % 2 == 1
+        if kind == "masked":
+            buf, d = _guarded((G, max_m, N), bf16)
+            m_grouped_bf16_gemm_nt_masked(a, b, d, counts, M // G)
+            out = [d[g, :m] for g, m in enumerate(rows)]
+            assert all((d[g, m:] == -512).all() for g, m in enumerate(rows)), name
+        elif kind == "tn":
+            buf, d = _guarded((G, K, N), bf16)
+            k_grouped_bf16_gemm_tn_contiguous(a, b, d, counts, pad=False)
+            out = list(d)
+        else:
+            buf, d = _guarded((M, N), bf16)
+            launch = (
+                m_grouped_bf16_gemm_nn_contiguous
+                if kind == "nn"
+                else m_grouped_bf16_gemm_nt_contiguous
+            )
+            launch(a, b, d, ids)
+            out = [d[s:e] for s, e in ranges]
+        expected = (
+            (grouped_mod.PATH_PER_GROUP, "layout")
+            if declined
+            else (grouped_mod.PATH_OPUS, None)
+        )
+        assert grouped_mod.last_dispatch == expected, (name, grouped_mod.last_dispatch)
+        for o, ref in zip(out, refs):
+            torch.testing.assert_close(o, ref, rtol=1e-2, atol=1e-2)
+        assert _guards_intact(buf), name
+
+    case("a [M, K], odd K", "nt", 101, 129, "a")
+    case("a [M, K], odd K, one element before the end", "nt", 101, 129, "a", short=1)
+    case("a [M, K], even K", "nt", 100, 129, "a")
+    case("a [G, max_m, K], odd K", "masked", 101, 129, "a")
+    case("b [G, N, K], odd K", "nt", 101, 129, "b")
+    case("b [G, K, N], odd N", "nn", 100, 129, "b")
+    case("b [G, K, N], even N", "nn", 101, 128, "b")
+    case("K-grouped a [R, M], odd M", "tn", 101, 130, "a")
+    case("K-grouped a, odd M, one element before the end", "tn", 101, 130, "a", short=1)
+    case("K-grouped b [R, N], odd N", "tn", 100, 129, "b")
+    case("K-grouped b [R, N], even N", "tn", 101, 128, "b")
+    aiter.logger.info("operands that end a device allocation: passed")
+
+
+def test_grouped_views():
+    """The per-group views: groups with their own (M_g, N_g) are one call. Every request runs on
+    the backup, mixed shapes and groups of one N packed in one buffer alike; every group is
+    compared with its reference, and the guards around every d[g] stay intact."""
+    bf16 = dtypes.bf16
+    shapes = ((1, 129), (127, 257), (257, 17))  # (M_g, N_g)
+    K = 128
+    a = [torch.randn(m, K, dtype=bf16) for m, _ in shapes]
+    b = [torch.randn(n, K, dtype=bf16) * K**-0.5 for _, n in shapes]
+    for nn in (False, True):
+        guarded = [_guarded(shape, bf16) for shape in shapes]
+        d = [view for _, view in guarded]
+        if nn:
+            grouped_bf16_gemm_nn(a, [w.t().contiguous() for w in b], d)
+        else:
+            grouped_bf16_gemm_nt(a, b, d)
+        assert grouped_mod.last_dispatch == (grouped_mod.PATH_PER_GROUP, "shape")
+        for g, (x, w) in enumerate(zip(a, b)):
+            ref = run_torch(x, w, "nt").to(bf16)
+            torch.testing.assert_close(d[g], ref, rtol=1e-2, atol=1e-2)
+            assert _guards_intact(guarded[g][0]), g
+    # weight gradient: a[g] [R_g, M_g], b[g] [R_g, N_g]
+    k_rows = (5, 0, 300)
+    x = [torch.randint(-1, 2, (r, m)).to(bf16) for r, (m, _) in zip(k_rows, shapes)]
+    w = [torch.randint(-1, 2, (r, n)).to(bf16) for r, (_, n) in zip(k_rows, shapes)]
+    for dtype in (bf16, dtypes.fp32):
+        guarded = [_guarded(shape, dtype) for shape in shapes]
+        d = [view for _, view in guarded]
+        grouped_bf16_gemm_tn(x, w, d)
+        assert grouped_mod.last_dispatch == (grouped_mod.PATH_PER_GROUP, "shape")
+        for g in range(len(shapes)):
+            ref = run_torch(x[g], w[g], "tn").to(dtype)
+            torch.testing.assert_close(d[g], ref, rtol=0, atol=0)
+            assert _guards_intact(guarded[g][0]), g
+
+    # One N, packed rows in one buffer: the views run one GEMM per group as well.
+    rows, N = (1, 127, 0, 257, 129), 129
+    M, G = sum(rows), len(rows)
+    ranges = list(itertools.pairwise(itertools.accumulate([0, *rows])))
+    a_full = torch.randn(M, K, dtype=bf16)
+    b_full = torch.randn(G, N, K, dtype=bf16) * K**-0.5
+    buf, d_full = _guarded((M, N), bf16)
+    grouped_bf16_gemm_nt(
+        [a_full[s:e] for s, e in ranges],
+        list(b_full),
+        [d_full[s:e] for s, e in ranges],
+    )
+    assert grouped_mod.last_dispatch == (grouped_mod.PATH_PER_GROUP, "layout")
+    for g, (s, e) in enumerate(ranges):
+        ref = run_torch(a_full[s:e], b_full[g], "nt").to(bf16)
+        torch.testing.assert_close(d_full[s:e], ref, rtol=1e-2, atol=1e-2)
+    assert _guards_intact(buf)
+    R = sum(rows)
+    xs = torch.randint(-1, 2, (R, 128)).to(bf16)
+    ws = torch.randint(-1, 2, (R, 256)).to(bf16)
+    buf, d_full = _guarded((G, 128, 256), dtypes.fp32)
+    grouped_bf16_gemm_tn(
+        [xs[s:e] for s, e in ranges], [ws[s:e] for s, e in ranges], list(d_full)
+    )
+    assert grouped_mod.last_dispatch == (grouped_mod.PATH_PER_GROUP, "layout")
+    for g, (s, e) in enumerate(ranges):
+        ref = run_torch(xs[s:e], ws[s:e], "tn")
+        torch.testing.assert_close(d_full[g], ref, rtol=0, atol=0)
+    assert _guards_intact(buf)
+    # views that do not match are rejected
+    try:
+        grouped_bf16_gemm_nt(a, b, [d[0], d[0], d[0]])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("views of the wrong shape were not rejected")
+    aiter.logger.info("per-group views, mixed (M_g, N_g) and packed: passed")
 
 
 def test_traced():
@@ -1274,8 +1732,11 @@ def summarize(name, rows):
 def main():
     if get_gfx_runtime() not in SUPPORTED_GFX:
         aiter.logger.warning(
-            "opus grouped GEMM unsupported on %s; skipping", get_gfx_runtime()
+            "opus grouped GEMM kernels unsupported on %s; the backup alone is tested",
+            get_gfx_runtime(),
         )
+        test_fallback_dispatch()
+        test_grouped_views()
         return
 
     parser = argparse.ArgumentParser(
@@ -1411,6 +1872,9 @@ def main():
         test_m_grouped_layout_check()
         test_k_grouped_layout_check()
         test_bad_layout_traps()
+        test_fallback_dispatch()
+        test_grouped_allocation_end()
+        test_grouped_views()
         test_launcher_checks()
         test_launcher_int32_limits()
         test_traced()
