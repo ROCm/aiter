@@ -14,8 +14,11 @@ decode-size GEMM and leaves the fp32 partials to the kernel that reads the outpu
   itself, and returns a tensor that already holds its values as it is.
 * check_handoff_table (every arch, host only; both FlyDSL launchers stubbed):
   claim once, a leading row slice claims, any other view of a deferred output
-  raises, the oldest unclaimed output is reduced when the table is full, and off
-  gfx1250 the deferred GEMM returns gemm_a8w8_bpreshuffle's output.
+  raises, the oldest unclaimed output is reduced when the table is full, a fused
+  split-K row (_fsk) is not deferred, and off gfx1250 the deferred GEMM returns
+  gemm_a8w8_bpreshuffle's output.
+* check_fused_row (gfx1250): a fused split-K row reduces in the kernel; the
+  deferred call returns its final output, with no reduce launch and no partials.
 """
 
 import argparse
@@ -129,6 +132,27 @@ def check_claim(m, n, k):
     assert splitk_reduce(base) is base  # holds its values already
 
 
+def check_fused_row(m, n, k):
+    """A fused split-K row (_fsk) reduces in the kernel: the deferred call is the
+    plain GEMM, its output final, and no reduce kernel is launched."""
+    args, _ = gemm_inputs(m, n, k)
+    row = {
+        "libtype": "flydsl",
+        "splitK": 0,
+        "kernelName": "flydsl_bpreshuffle_wmma_t32x64x256_mw1_nw4_nb3_sk4_cm1_cn1_fsk",
+    }
+    reduce_launcher = bpreshuffle_gemm_gfx1250.splitk_reduce_launcher
+    with mock.patch.object(gemm_op_a8w8, "_bpreshuffle_config", return_value=row):
+        base = aiter.gemm_a8w8_bpreshuffle(*args)
+        with mock.patch.object(
+            reduce_launcher, "lazy", wraps=reduce_launcher.lazy
+        ) as reduce:
+            y = deferred_gemm(*args, max_m=MAX_M)
+    assert reduce.call_count == 0, "a fused row launched a reduce kernel"
+    assert splitk_partials(y) is None, "a fused row was deferred"
+    assert bitwise_equal(y, base)
+
+
 def check_handoff_table():
     """The hand-off table on the host: the GEMM stub writes partials s + 1 and the
     reduce stub sums them, so a finished [m, n] output holds split_k * (split_k + 1) / 2.
@@ -191,6 +215,13 @@ def check_handoff_table():
         assert ys[0].eq(done).all(), "evicted output left unreduced"
         assert splitk_partials(ys[0]) is None
         assert all(splitk_partials(y) is not None for y in ys[1:])
+        # A fused split-K row reduces in the kernel: its output is final.
+        row["kernelName"] += "_fsk"
+        fused = torch.zeros(m, n, dtype=dtypes.bf16, device="cpu")
+        with mock.patch.object(
+            gemm_op_a8w8, "gemm_a8w8_bpreshuffle", return_value=fused
+        ):
+            assert deferred() is fused and not gemm_op_a8w8._SPLITK_DEFERRED
         plain = torch.zeros(m, n, dtype=dtypes.bf16, device="cpu")
         stack.enter_context(
             mock.patch.object(gemm_op_a8w8, "get_gfx", return_value="gfx950")
@@ -228,6 +259,7 @@ def main():
         "gemm_a8w8_bpreshuffle_splitk_deferred summary (markdown):\n%s",
         df.to_markdown(index=False),
     )
+    check_fused_row(16, 2560, 6144)
     # A split_k 1 row compares gemm_a8w8_bpreshuffle with itself: when some M can
     # defer, the tuned rows must still split K somewhere, and the claim check
     # runs on the first shape that does.
