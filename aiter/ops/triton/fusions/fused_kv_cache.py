@@ -669,6 +669,7 @@ def fused_qk_rope_reshape_and_cache(
     -     needed when q is set. The cache takes k_out after its rounding, so the result is that
     -     of separate norm, RoPE and cache-write kernels. Needs T_slot == T. Not on
     -     the NVFP4 cache.
+    -     The weights can be strided views: the kernel reads them in place.
     - saturate_fp8: clamp the scaled k and v to the FP8 cache dtype's range before
     -     the FP8 cast, so an out-of-range value is stored as +-max and not as NaN.
     -     It has no effect on a BF16 or NVFP4 cache. Not on the A8K4V8 cache (ValueError).
@@ -824,10 +825,6 @@ def fused_qk_rope_reshape_and_cache(
         assert (
             q_norm_weight is None or q_norm_weight.dtype == q.dtype
         ), f"q_norm_weight dtype {q_norm_weight.dtype} must match q ({q.dtype})"
-        # The kernel reads the weights with unit stride.
-        k_norm_weight = k_norm_weight.contiguous()
-        if q_norm_weight is not None:
-            q_norm_weight = q_norm_weight.contiguous()
     else:
         assert q_norm_weight is None, "q_norm_weight needs k_norm_weight"
     if saturate_fp8 and k4v8:
@@ -942,8 +939,8 @@ def fused_qk_rope_reshape_and_cache(
             if have_qk_norm:
                 # A QK-norm program also loads the rotated row of each head; on
                 # gfx950 and gfx942 more than 4 heads a program measured slower.
-                # Arches with a table cap the tile at its BLOCK_H_MAX. gfx1250's
-                # table is gfx950's value, not yet measured on gfx1250.
+                # Arches with a table cap the tile at its BLOCK_H_MAX. The gfx1250
+                # and gfx1250-strict tables hold gfx950's value, not yet measured.
                 norm_config = _get_config("qk_norm")
                 if norm_config is not None:
                     cands = tuple(c for c in cands if c <= norm_config["BLOCK_H_MAX"])
@@ -965,9 +962,12 @@ def fused_qk_rope_reshape_and_cache(
             _extra_args.update(
                 q_norm_weight_ptr=q_norm_weight,
                 k_norm_weight_ptr=k_norm_weight,
+                k_norm_weight_stride=k_norm_weight.stride(0),
                 norm_eps=norm_eps,
                 HAVE_QK_NORM=True,
             )
+            if have_q:
+                _extra_args["q_norm_weight_stride"] = q_norm_weight.stride(0)
         if saturate_fp8:
             _extra_args.update(
                 SATURATE_FP8=True, FP8_MAX=torch.finfo(kv_cache_dtype).max

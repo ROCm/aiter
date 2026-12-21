@@ -786,34 +786,13 @@ def _norm_rope(
     eps,
     BLOCK_D: tl.constexpr,
 ):
-    """RMSNorm, then RoPE, of one head row [BLOCK_D]. The norm is fp32, rounded
-    to x's dtype; RoPE is fp32. The rotated row is loaded at its permuted
-    offsets (x_rot_ptrs, w_rot, negated where rot_neg), not shuffled."""
+    """RMSNorm, then RoPE, of each head row: one row [BLOCK_D] or a tile
+    [BLOCK_H, BLOCK_D]. The norm is fp32, rounded to x's dtype; RoPE is fp32.
+    The rotated row is loaded at its permuted offsets (x_rot_ptrs, w_rot,
+    negated where rot_neg), not shuffled."""
     x = tl.load(x_ptrs)
     x_f32 = x.to(tl.float32)
-    inv_rms = _inverse_rms(x_f32, BLOCK_D, eps, False)
-    n = (x_f32 * inv_rms * w).to(x.dtype).to(tl.float32)
-    n_rot = (tl.load(x_rot_ptrs).to(tl.float32) * inv_rms * w_rot).to(x.dtype)
-    n_rot = n_rot.to(tl.float32)
-    return n * cos + tl.where(rot_neg, -n_rot, n_rot) * sin
-
-
-@triton.jit
-def _norm_rope_2d(
-    x_ptrs,
-    x_rot_ptrs,
-    w,
-    w_rot,
-    cos,
-    sin,
-    rot_neg,
-    eps,
-    BLOCK_D: tl.constexpr,
-):
-    """`_norm_rope` on each row of [BLOCK_H, BLOCK_D]."""
-    x = tl.load(x_ptrs)
-    x_f32 = x.to(tl.float32)
-    inv_rms = _inverse_rms(x_f32, BLOCK_D, eps, False)[:, None]
+    inv_rms = tl.expand_dims(_inverse_rms(x_f32, BLOCK_D, eps, False), -1)
     n = (x_f32 * inv_rms * w).to(x.dtype).to(tl.float32)
     n_rot = (tl.load(x_rot_ptrs).to(tl.float32) * inv_rms * w_rot).to(x.dtype)
     n_rot = n_rot.to(tl.float32)
@@ -923,6 +902,8 @@ def _fused_qk_rope_reshape_and_cache_kernel(
     SCALE_PRESHUFFLE: tl.constexpr = 128,
     q_norm_weight_ptr=None,
     k_norm_weight_ptr=None,
+    q_norm_weight_stride=1,
+    k_norm_weight_stride=1,
     norm_eps=None,
     HAVE_Q: tl.constexpr = True,
     HAVE_QK_NORM: tl.constexpr = False,
@@ -1012,11 +993,17 @@ def _fused_qk_rope_reshape_and_cache_kernel(
                 + d_pe_offs[None, :] * q_stride_d
             )
             if HAVE_QK_NORM:
-                q_pe = _norm_rope_2d(
+                q_norm_w = tl.load(
+                    q_norm_weight_ptr + d_pe_offs * q_norm_weight_stride
+                ).to(tl.float32)
+                q_norm_w_rot = tl.load(
+                    q_norm_weight_ptr + d_rot_offs * q_norm_weight_stride
+                ).to(tl.float32)
+                q_pe = _norm_rope(
                     q_ptrs,
                     q_ptrs + (d_rot_offs - d_pe_offs)[None, :] * q_stride_d,
-                    tl.load(q_norm_weight_ptr + d_pe_offs).to(tl.float32)[None, :],
-                    tl.load(q_norm_weight_ptr + d_rot_offs).to(tl.float32)[None, :],
+                    q_norm_w[None, :],
+                    q_norm_w_rot[None, :],
                     cos[None, :],
                     sin[None, :],
                     rot_neg[None, :],
@@ -1068,10 +1055,12 @@ def _fused_qk_rope_reshape_and_cache_kernel(
                 else:
                     v_scale = 1
                 if HAVE_QK_NORM:
-                    k_norm_w = tl.load(k_norm_weight_ptr + d_pe_offs).to(tl.float32)
-                    k_norm_w_rot = tl.load(k_norm_weight_ptr + d_rot_offs).to(
-                        tl.float32
-                    )
+                    k_norm_w = tl.load(
+                        k_norm_weight_ptr + d_pe_offs * k_norm_weight_stride
+                    ).to(tl.float32)
+                    k_norm_w_rot = tl.load(
+                        k_norm_weight_ptr + d_rot_offs * k_norm_weight_stride
+                    ).to(tl.float32)
                 for i in tl.static_range(KH_BLOCK):
                     pid_hk = pid_hq_base // QH_PER_KH + i
                     k_ptrs = (
