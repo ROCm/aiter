@@ -200,14 +200,21 @@ AiterAsmKernel* get_or_load_kernel(const std::string& selectedKernelName,
 AITER_CTYPES_ERROR_DEF
 
 // 1 when gemm_a16w16_asm's auto-selecting heuristic (no kernelName) finds a kernel
-// for N on the running device's arch, else 0. The CFG map holds only the arches
-// this module was built for (GPU_ARCHS), so a build without the running arch
-// answers 0 for every shape instead of failing inside the launch.
+// for N on `arch` (the caller's runtime arch; the device's when null or empty),
+// else 0. The CFG map holds only the arches this module was built for
+// (GPU_ARCHS), so a build without that arch answers 0 for every shape instead
+// of failing inside the launch. The tuned-config lookup asks it with the arch
+// it already has: it also runs in AOT replays, which hide the GPUs.
 AITER_CTYPES_DEFINE_ENTRYPOINT(gemm_a16w16_asm_has_kernel,
-                               (int N, int bpreshuffle, int add_bias, hipStream_t stream),
-                               (N, bpreshuffle, add_bias, stream))
+                               (const char* arch,
+                                int N,
+                                int bpreshuffle,
+                                int add_bias,
+                                hipStream_t stream),
+                               (arch, N, bpreshuffle, add_bias, stream))
 {
-    std::string arch_id = get_gpu_arch();
+    (void)stream;
+    const std::string arch_id = asm_arch_id_or_device(arch);
     for(const auto& el : cfg_bf16gemm_fp32bf16)
         if(el.first.find(arch_id) == 0 &&
            bf16gemm_cfg_fits(el.second, N, bpreshuffle != 0, add_bias))

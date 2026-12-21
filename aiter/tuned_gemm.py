@@ -24,12 +24,13 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from aiter import dtypes, gemm_a16w16_asm, hipb_create_extension, hipb_mm, logger
+from aiter.aot.flydsl.call_warm_up import GEMM_REPLAY, replayed_entry
 from aiter.jit.core import AITER_CONFIGS, AITER_LOG_TUNED_CONFIG
 from aiter.jit.utils.build_targets import base_gfx_arch
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.gemm_op_a16w16 import gemm_a16w16_asm_has_kernel
-from aiter.ops.gemm_op_common import get_padded_m, warm_up_tuned_shape
+from aiter.ops.gemm_op_common import get_padded_m
 from aiter.plugin import route as _route
 
 try:
@@ -202,7 +203,7 @@ def get_GEMM_A16W16_tuned_config(
                     config = None
             elif (
                 config["libtype"] == "asm"
-                and gemm_a16w16_asm_has_kernel(N, bpreshuffle, bias) != 1
+                and gemm_a16w16_asm_has_kernel(runtime_gfx, N, bpreshuffle, bias) != 1
             ):
                 # The asm module's kernel table holds only the arches it was
                 # built for (GPU_ARCHS): without the running one, launching this
@@ -409,18 +410,6 @@ def get_GEMM_A16W16_config(
     cu_num = get_cu_num() if cu_num is None else cu_num
     if gfx is None:
         gfx = get_gfx_runtime()
-    warm_up_tuned_shape(
-        AITER_CONFIGS.AITER_CONFIG_GEMM_BF16_FILE,
-        N,
-        K,
-        gfx,
-        cu_num,
-        bias=bias,
-        dtype=dtype,
-        outdtype=otype,
-        scaleAB=scaleAB,
-        bpreshuffle=bpreshuffle,
-    )
     config = get_GEMM_A16W16_tuned_config(
         M, N, K, bias, dtype, otype, scaleAB, bpreshuffle, gfx, cu_num
     )
@@ -438,7 +427,7 @@ def get_GEMM_A16W16_config(
                 and K % 64 == 0
                 and (eval(otype) == dtypes.bf16 or eval(otype) == dtypes.fp32)
             ):
-                if gemm_a16w16_asm_has_kernel(N, True, bias) == 1:
+                if gemm_a16w16_asm_has_kernel(gfx, N, True, bias) == 1:
                     default_config["libtype"] = "asm"
                     default_config["solidx"] = 0
                     default_config["splitK"] = None
@@ -600,6 +589,7 @@ def _opus_reads_layout(operand: Tensor, k: int) -> bool:
 # Routed here, beneath both guarded spellings and `tgemm.mm`, for the reason
 # `rmsnorm` is: every one of them arrives here, so this is where the op begins.
 @_route(op="gemm_a16w16", version=1)
+@replayed_entry("gemm_a16w16", tokens=("A", "out"), flat=("A", "out"), **GEMM_REPLAY)
 def _gemm_a16w16(
     A: Tensor,
     B: Tensor,
