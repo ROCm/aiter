@@ -1,0 +1,662 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""MegaMoEGfx942Fp8: the expert-parallel (EP 2 / 4 / 8) fp8 block-scale MoE layer of the Qwen3 / Qwen3.5 / Qwen3-Next
+families as ONE FlyDSL kernel launch per rank on gfx942 (MI300X / MI325X; other 8-XCD parts such as MI308X by CU
+count).
+
+One persistent launch (8 XCDs x CUs-per-XCD blocks x 256 threads, one block per CU) runs the whole routed-expert layer
+on each EP rank: per-1x128 fp8 activation quant, P2P dispatch over the mori shmem heap, a deterministic device-side
+work plan from the per-expert row counts (one static unit per block, then a dynamic ticket pool; experts with many
+rows are cut into smaller row tiles when the machine would otherwise idle, so hot experts spread over the whole GPU),
+GEMM1 + SiLU*up and GEMM2 on fp8 MFMA 16x16x32 with 128x128 block-scale weights, and an int8 (+ fp32 scale per 16
+features) P2P combine summed in top-k order. All flags and counters are epoch-tagged and compared wrap-safely:
+CUDA-graph capturable, no host synchronisation, bit-identical across calls and replays.
+
+Configurations (SiLU, fp8 e4m3fnuz weights with 128x128 block scales; each rank may pass a different token count,
+0 included, up to max_tok_per_rank <= 512):
+
+    model                hidden  inter  experts  top-k  EP 8 (<= 128 tokens)          EP 2 / 4, or > 128 tokens
+    Qwen3-235B-A22B        4096   1536      128      8  kernels/mega_moe_gfx942_fp8.py     kernels/mega_moe_gfx942_fp8_ag35.py
+    Qwen3-30B-A3B          2048    768      128      8  kernels/mega_moe_gfx942_fp8.py     kernels/mega_moe_gfx942_fp8_ag35.py
+    Qwen3.5-35B-A3B        2048    512      256      8  kernels/mega_moe_gfx942_fp8_ag35.py
+    Qwen3.5-122B-A10B      3072   1024      256      8  kernels/mega_moe_gfx942_fp8_ag35.py
+    Qwen3.5-397B-A17B      4096   1024      512     10  kernels/mega_moe_gfx942_fp8_fly35.py   kernels/mega_moe_gfx942_fp8_ag35.py
+    Qwen3-Next-80B-A3B     2048    512      512     10  kernels/mega_moe_gfx942_fp8_ag35.py
+
+The kernel is chosen by geometry, not by model name: any geometry the ag35 family supports runs (hidden a multiple
+of 512 up to 4096, inter a multiple of 256 in [512, 1536], experts / EP a power of two up to 256, even top-k <= 10),
+e.g. Qwen3-VL and Qwen3-Coder-30B share Qwen3-30B's. The token capacity is fixed per instance (128 or 512 by
+max_tok_per_rank): every rank must run the same kernel. (Qwen3.5's / Qwen3-Next's shared expert is a separate dense
+MLP, outside this operator.) topk_ids is int32 [M, topk]; an id outside [0, experts) is a masked slot that
+contributes nothing; the valid ids of a row must be distinct (as a router's top-k: mask padded rows with an
+out-of-range id rather than repeating one expert). topk_weights is fp32 [M, topk].
+
+    moe = MegaMoEGfx942Fp8(rank=rank, world_size=8, model_dim=4096, inter_dim=1024, experts=512, topk=10)
+    packed = moe.prepare_weights(w1, w1_scale, w2, w2_scale)  # once per layer (kernel weight layout)
+    moe.bind_layer(layer_id, *packed)                          # cheap, also inside a CUDA graph capture
+    out = moe(x, topk_weights, topk_ids)                       # bf16 [M, model_dim], valid until the next call
+"""
+
+from __future__ import annotations
+
+import functools
+from dataclasses import dataclass
+
+import torch
+
+from aiter.aot.flydsl.aot_launch import aot_factory
+
+FP8 = torch.float8_e4m3fnuz
+WORLD_SIZES = (2, 4, 8)
+MAX_TOK_PER_RANK = 512
+_MAXT = (
+    128,
+    512,
+)  # token capacities a kernel is built for (layout constant); the smallest that fits is used
+
+# Known Qwen MoE routed-expert geometries (model_dim, inter_dim, experts, topk). The operator does not look the model
+# up: any geometry a kernel family supports runs (e.g. Qwen3-VL / Qwen3-Coder-30B share Qwen3-30B's); this table
+# names them in errors, the AOT prebuild and the tests.
+MODELS = {
+    "Qwen3-235B-A22B": (4096, 1536, 128, 8),
+    "Qwen3-30B-A3B": (2048, 768, 128, 8),
+    "Qwen3.5-35B-A3B": (2048, 512, 256, 8),
+    "Qwen3.5-122B-A10B": (3072, 1024, 256, 8),
+    "Qwen3.5-397B-A17B": (4096, 1024, 512, 10),
+    "Qwen3-Next-80B-A3B": (2048, 512, 512, 10),
+}
+
+
+@dataclass(frozen=True)
+class _Config:
+    """One compiled kernel: family + compile-time geometry, EP size, token capacity and CUs per XCD."""
+
+    kernel: str  # "q3" | "ag35" | "fly35"
+    model_dim: int
+    inter_dim: int
+    experts: int
+    topk: int
+    world: int = 8
+    maxt: int = 128
+    nb: int = 38
+
+    @property
+    def n_local(self) -> int:
+        return self.experts // self.world
+
+    @property
+    def model(self) -> str:
+        key = (self.model_dim, self.inter_dim, self.experts, self.topk)
+        return next((m for m, v in MODELS.items() if v == key), "custom")
+
+    def build_args(self) -> tuple:
+        if self.kernel == "ag35":
+            return (
+                self.model_dim,
+                self.inter_dim,
+                self.n_local,
+                self.topk,
+                self.experts,
+                self.world,
+                self.maxt,
+                self.nb,
+            )
+        if self.kernel == "q3":
+            return (self.model_dim, self.inter_dim)
+        return (self.model_dim, self.inter_dim, self.experts, self.topk)
+
+    def layout(self):
+        k = _module(self.kernel)
+        if self.kernel == "ag35":
+            return k.Layout(*self.build_args())
+        return k  # module-level layout (EP 8, 128 tokens, 38 CUs per XCD)
+
+
+def _legacy(model_dim, inter_dim, experts, topk, world, maxt, nb) -> bool:
+    return (world, maxt, nb) == (8, 128, 38)
+
+
+def _select(model_dim, inter_dim, experts, topk, world, maxt, nb, kernel=None):
+    """The kernel family for a geometry / EP size / capacity / device (kernel: "ag35" forces the generic family,
+    e.g. so a decode and a larger capacity share one prepared-weight layout), or None.
+    """
+    a = (model_dim, inter_dim, experts, topk, world, maxt, nb)
+    if experts % world:
+        return None
+    if kernel == "ag35":
+        ok = _module("ag35").supports(
+            model_dim, inter_dim, experts // world, topk, experts, world, maxt, nb
+        )
+        return _Config("ag35", *a) if ok else None
+    if _legacy(*a) and (model_dim, inter_dim, experts, topk) in (
+        MODELS["Qwen3-235B-A22B"],
+        MODELS["Qwen3-30B-A3B"],
+    ):
+        return _Config("q3", *a)
+    if (
+        _legacy(*a)
+        and (model_dim, inter_dim, experts, topk) == MODELS["Qwen3.5-397B-A17B"]
+    ):
+        return _Config("fly35", *a)
+    if _module("ag35").supports(
+        model_dim, inter_dim, experts // world, topk, experts, world, maxt, nb
+    ):
+        return _Config("ag35", *a)
+    return None
+
+
+def _module(kernel: str):
+    if kernel == "q3":
+        from .kernels import mega_moe_gfx942_fp8 as m
+    elif kernel == "ag35":
+        from .kernels import mega_moe_gfx942_fp8_ag35 as m
+    else:
+        from .kernels import mega_moe_gfx942_fp8_fly35 as m
+    return m
+
+
+@aot_factory("mega_moe_gfx942_fp8")
+@functools.cache
+def _launcher(kernel: str, build_args: tuple):
+    """The FlyDSL launcher of one configuration (kernel family + compile-time arguments), through the AOT cache."""
+    return _module(kernel).build(*build_args)
+
+
+def _launch(cfg: _Config, ptrs, m: int, rank: int, peers: int, loc: int, stream):
+    from .kernels.tensor_shim import _run_compiled
+
+    args = [*ptrs, int(m), int(rank), int(peers), int(loc)]
+    if cfg.kernel == "q3":
+        args.append(0)  # no phase-timestamp buffer
+    _run_compiled(_launcher.lazy(cfg.kernel, cfg.build_args()), *args, stream)
+
+
+def precompile(
+    model_dim, inter_dim, experts, topk, world_size=8, max_tok_per_rank=128, nb=38
+) -> None:
+    """Compile (and, under COMPILE_ONLY / an AOT prebuild, persist) the kernel of one configuration without
+    launching it on real buffers: the launch arguments are runtime values, so any pointers do. Used by the AOT replay
+    (aiter/aot/flydsl/mega_moe_gfx942_fp8.py)."""
+    from .kernels.tensor_shim import current_stream_arg
+
+    cfg = _config(model_dim, inter_dim, experts, topk, world_size, max_tok_per_rank, nb)
+    _launch(cfg, (0,) * 8, 0, 0, 0, 0, current_stream_arg())
+
+
+def _config(
+    model_dim, inter_dim, experts, topk, world, mtpr, nb, kernel=None
+) -> _Config:
+    if kernel not in (None, "ag35"):
+        raise ValueError(
+            f"kernel={kernel!r}: only None (automatic) or 'ag35' can be requested"
+        )
+    maxt = next((t for t in _MAXT if mtpr <= t), None)
+    cfg = None
+    if maxt is not None and world in WORLD_SIZES:
+        cfg = _select(
+            int(model_dim),
+            int(inter_dim),
+            int(experts),
+            int(topk),
+            world,
+            maxt,
+            nb,
+            kernel,
+        )
+    if cfg is None:
+        raise ValueError(
+            f"MegaMoEGfx942Fp8: unsupported configuration model_dim={model_dim} inter_dim={inter_dim} "
+            f"experts={experts} topk={topk} world_size={world} max_tok_per_rank={mtpr} ({nb} CUs per XCD); "
+            "known models: " + ", ".join(f"{m} {v}" for m, v in MODELS.items())
+        )
+    return cfg
+
+
+def _probe_xcc(out: torch.Tensor, n: int) -> None:
+    """out[b] = XCC index of workgroup b of an n-workgroup launch (n <= out.numel(), on the current stream)."""
+    q3 = _module("q3")
+    q3.xcc_probe_launch(
+        out.data_ptr(), int(n), q3.fx.Stream(torch.cuda.current_stream().cuda_stream)
+    )
+
+
+# ----------------------------------------------------------------------------- weight layouts (host, once per layer)
+def _shuffle_w1_96(w1):
+    """[NL, 2I, H] fp8 -> per (expert, CTA slice s of 96 gate + 96 up features, k-block, wave, tile, v, lane)
+    16-byte chunks (GEMM1 stream of the Qwen3 and 397B kernels)."""
+    ne, n2, h = w1.shape
+    inter, nc, kb = n2 // 2, n2 // 192, h // 128
+    s = torch.arange(nc).view(nc, 1, 1, 1)
+    w = torch.arange(4).view(1, 4, 1, 1)
+    i = torch.arange(16).view(1, 1, 1, 16)
+    fb = 96 * s + 24 * w
+    r0 = (fb + i).expand(nc, 4, 1, 16)
+    r1 = (inter + fb + i).expand(nc, 4, 1, 16)
+    r2 = torch.where(i < 8, fb + 16 + i, inter + fb + 16 + (i - 8)).expand(nc, 4, 1, 16)
+    idx = torch.cat([r0, r1, r2], dim=2).reshape(-1).to(w1.device)
+    u = w1.view(torch.uint8)[:, idx]
+    u = u.view(ne, nc, 4, 3, 16, kb, 4, 2, 16)  # e s w t i kb q v b
+    return (
+        u.permute(0, 1, 5, 2, 3, 7, 6, 4, 8).contiguous().view(-1)
+    )  # e s kb w t v q i b
+
+
+def _shuffle_w1_64(w1):
+    """[NL, 2I, H] fp8 -> per (expert, slice s of 64 gate + 64 up features, k-block, wave, tile, v, lane) 16-byte
+    chunks (GEMM1 stream of the 35B / 122B kernel)."""
+    ne, n2, h = w1.shape
+    inter, nc, kb = n2 // 2, n2 // 128, h // 128
+    s = torch.arange(nc).view(nc, 1, 1, 1)
+    w = torch.arange(4).view(1, 4, 1, 1)
+    i = torch.arange(16).view(1, 1, 1, 16)
+    fb = 64 * s + 16 * w
+    r0 = (fb + i).expand(nc, 4, 1, 16)
+    r1 = (inter + fb + i).expand(nc, 4, 1, 16)
+    idx = torch.cat([r0, r1], dim=2).reshape(-1).to(w1.device)
+    u = w1.view(torch.uint8)[:, idx]
+    u = u.view(ne, nc, 4, 2, 16, kb, 4, 2, 16)  # e s w t i kb q v b
+    return (
+        u.permute(0, 1, 5, 2, 3, 7, 6, 4, 8).contiguous().view(-1)
+    )  # e s kb w t v q i b
+
+
+def _shuffle_w2(w2):
+    """[NL, H, I] fp8 -> per (expert, slice s of 256 outputs, k-step 64, wave, tile, lane) 16-byte chunks; lane q's
+    16 bytes are k = 8q..8q+7 and 32+8q..32+8q+7 of the k-step (MFMA 16x16x32 operand order).
+    """
+    ne, h, inter = w2.shape
+    u = w2.view(torch.uint8).view(
+        ne, h // 256, 4, 4, 16, inter // 64, 2, 4, 8
+    )  # e s w t i ks h q bb
+    return (
+        u.permute(0, 1, 5, 2, 3, 7, 4, 6, 8).contiguous().view(-1)
+    )  # e s ks w t q i h bb
+
+
+def _pad_inter(w1, s1, w2, s2, ip):
+    """Pad INTER to ip (zero weights, unit scales: padded features give act = 0) for the 397B kernel, whose GEMM1
+    slices are 96 features and whose GEMM2 k-loop runs in groups of 384."""
+    ne, n2, h = w1.shape
+    i = n2 // 2
+    u1 = w1.view(torch.uint8)
+    p1 = torch.zeros(ne, 2 * ip, h, dtype=torch.uint8, device=w1.device)
+    p1[:, :i] = u1[:, :i]
+    p1[:, ip : ip + i] = u1[:, i:]
+    kb, ib, ipb = h // 128, i // 128, ip // 128
+    q1 = torch.ones(ne, 2 * ipb, kb, dtype=torch.float32, device=w1.device)
+    q1[:, :ib] = s1[:, :ib]
+    q1[:, ipb : ipb + ib] = s1[:, ib:]
+    p2 = torch.zeros(ne, h, ip, dtype=torch.uint8, device=w1.device)
+    p2[:, :, :i] = w2.view(torch.uint8)
+    q2 = torch.ones(ne, h // 128, ipb, dtype=torch.float32, device=w1.device)
+    q2[:, :, :ib] = s2
+    return p1.view(FP8), q1, p2.view(FP8), q2
+
+
+def _packed_spec(cfg: _Config):
+    """(numel of the w1 / w2 streams, w1_scale shape, w2_scale shape) of prepared weights."""
+    nl, h, i = cfg.n_local, cfg.model_dim, cfg.inter_dim
+    if cfg.kernel == "fly35":
+        i = _module("fly35").padded_inter(h, cfg.inter_dim, cfg.experts, cfg.topk)
+    return (
+        nl * 2 * i * h,
+        nl * h * i,
+        (nl, 2 * i // 128, h // 128),
+        (nl, h // 128, i // 128),
+    )
+
+
+def _prepare(cfg: _Config, w1, w1_scale, w2, w2_scale):
+    nl, h, i = cfg.n_local, cfg.model_dim, cfg.inter_dim
+    for name, t, shape, dt in (
+        ("w1", w1, (nl, 2 * i, h), FP8),
+        ("w1_scale", w1_scale, (nl, 2 * i // 128, h // 128), torch.float32),
+        ("w2", w2, (nl, h, i), FP8),
+        ("w2_scale", w2_scale, (nl, h // 128, i // 128), torch.float32),
+    ):
+        if tuple(t.shape) != shape or t.dtype != dt or not t.is_cuda:
+            raise ValueError(
+                f"{name} must be a CUDA {dt} tensor of shape {shape}, got {t.dtype} {tuple(t.shape)}"
+            )
+    w1, w1_scale, w2, w2_scale = (t.contiguous() for t in (w1, w1_scale, w2, w2_scale))
+    # GEMM2 keeps its accumulator in the current k-block's w2 scale and rescales it by the ratio of consecutive block
+    # scales. Checkpoints hold blocks with scales down to ~1e-30 next to normal ones (ratios ~1e26 overflow fp32): a
+    # block 2^24 below the largest scale of its row contributes below bf16 precision, so floor it there.
+    w2_scale = torch.maximum(
+        w2_scale, w2_scale.amax(dim=-1, keepdim=True) * 2.0**-24
+    ).clamp_min(1e-30)
+    if cfg.kernel == "ag35":
+        return _shuffle_w1_64(w1), w1_scale, _shuffle_w2(w2), w2_scale
+    if cfg.kernel == "fly35":
+        ip = _module("fly35").padded_inter(h, i, cfg.experts, cfg.topk)
+        w1, w1_scale, w2, w2_scale = _pad_inter(w1, w1_scale, w2, w2_scale, ip)
+    return (
+        _shuffle_w1_96(w1),
+        w1_scale.contiguous(),
+        _shuffle_w2(w2),
+        w2_scale.contiguous(),
+    )
+
+
+def prepare_weights(
+    w1,
+    w1_scale,
+    w2,
+    w2_scale,
+    *,
+    experts,
+    topk,
+    max_tok_per_rank=128,
+    nb=None,
+    kernel=None,
+):
+    """This rank's experts in the kernel layout: (w1 stream, w1_scale, w2 stream, w2_scale).
+
+    w1 [NL, 2*inter, hidden] (gate | up) and w2 [NL, hidden, inter] are fp8 e4m3fnuz with fp32 128x128 block scales
+    w1_scale [NL, 2*inter/128, hidden/128] and w2_scale [NL, hidden/128, inter/128] (w ~= q * scale); NL = experts /
+    world_size (the EP size follows from NL). The layout depends on the kernel the operator picks, so pass the
+    operator's experts / topk / max_tok_per_rank (or use MegaMoEGfx942Fp8.prepare_weights). Run it once per layer,
+    outside graphs; the result must stay alive while it is bound.
+    """
+    nl, n2, h = w1.shape
+    if nl <= 0 or experts % nl:
+        raise ValueError(f"prepare_weights: {nl} local experts do not divide {experts}")
+    cfg = _config(
+        h,
+        n2 // 2,
+        experts,
+        topk,
+        experts // nl,
+        max_tok_per_rank,
+        nb or _nb(),
+        kernel,
+    )
+    return _prepare(cfg, w1, w1_scale, w2, w2_scale)
+
+
+def weight_layout(
+    model_dim,
+    inter_dim,
+    experts,
+    topk,
+    world_size,
+    max_tok_per_rank=128,
+    nb=None,
+    kernel=None,
+) -> str:
+    """Name of the prepared-weight layout an operator of this configuration binds (the kernel family): instances
+    whose layouts match can bind the same prepare_weights() result (e.g. a decode and a larger capacity).
+    """
+    return _config(
+        model_dim,
+        inter_dim,
+        experts,
+        topk,
+        world_size,
+        max_tok_per_rank,
+        nb or _nb(),
+        kernel,
+    ).kernel
+
+
+def _nb(device=None) -> int:
+    """CUs per XCD of the device (8 XCDs on the supported gfx942 parts)."""
+    cus = torch.cuda.get_device_properties(
+        device or torch.cuda.current_device()
+    ).multi_processor_count
+    return cus // 8 if cus % 8 == 0 else 0
+
+
+def is_supported(world_size: int = 8, device=None) -> bool:
+    """Whether this device and EP size can run the operator (gfx942 with 8 XCDs, EP 2 / 4 / 8)."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    if world_size not in WORLD_SIZES or get_gfx_runtime() != "gfx942":
+        return False
+    return 1 <= _nb(device) <= 38
+
+
+class MegaMoEGfx942Fp8:
+    """EP 2 / 4 / 8 fp8 block-scale MoE layer (Qwen3 / Qwen3.5 / Qwen3-Next routed experts), one FlyDSL kernel
+    launch per rank (gfx942); see the module docstring for the supported configurations.
+    """
+
+    MAX_TOK_PER_RANK = MAX_TOK_PER_RANK
+
+    def __init__(
+        self,
+        *,
+        rank: int,
+        world_size: int,
+        model_dim: int = 4096,
+        inter_dim: int = 1536,
+        experts: int = 128,
+        topk: int = 8,
+        max_tok_per_rank: int = 128,
+        activation: str = "silu",
+        nb: int | None = None,
+        kernel: str | None = None,
+    ):
+        import mori.shmem as ms
+
+        # every refusal happens before the first collective (shmem_malloc), so no rank is left waiting
+        if activation != "silu":
+            raise ValueError(
+                f"MegaMoEGfx942Fp8 implements SiLU(gate) * up only, got activation={activation!r}"
+            )
+        if world_size not in WORLD_SIZES:
+            raise ValueError(
+                f"MegaMoEGfx942Fp8 supports EP {WORLD_SIZES}, got world_size={world_size}"
+            )
+        if not 1 <= max_tok_per_rank <= MAX_TOK_PER_RANK:
+            raise ValueError(
+                f"max_tok_per_rank={max_tok_per_rank} must be in [1, {MAX_TOK_PER_RANK}]"
+            )
+        if not is_supported(world_size):
+            raise RuntimeError(
+                "MegaMoEGfx942Fp8 needs gfx942 with 8 XCDs (MI300X / MI325X / MI308X: one persistent block per CU)"
+            )
+        # nb (CUs per XCD used by the launch) defaults to the device's; a smaller value is a test hook (it runs the
+        # grid of a smaller part, e.g. 10 for MI308X)
+        dev_nb = _nb()
+        nb = dev_nb if nb is None else int(nb)
+        if not 1 <= nb <= dev_nb:
+            raise ValueError(f"nb={nb} must be in [1, {dev_nb}]")
+        # kernel="ag35" picks the generic family even where a tuned EP8 decode kernel exists: instances of different
+        # capacities then share one prepared-weight layout (one copy of the experts in memory)
+        cfg = self.config = _config(
+            model_dim,
+            inter_dim,
+            experts,
+            topk,
+            int(world_size),
+            max_tok_per_rank,
+            nb,
+            kernel,
+        )
+        self.geometry = cfg  # model_dim / inter_dim / experts / topk / n_local
+        self._k = _module(cfg.kernel)
+        lay = self._lay = cfg.layout()
+        self.rank, self.world_size = int(rank), int(world_size)
+        self.mtpr = int(max_tok_per_rank)
+        dev = self.device = torch.device("cuda", torch.cuda.current_device())
+        # The kernels need workgroups b and b' with b % 8 == b' % 8 to share an XCD (XCD-local L2 handoffs): the
+        # dispatcher hands workgroups to the 8 XCDs round-robin. The first XCD depends on the launches before (the
+        # round-robin continues across kernels), so the check accepts any rotation of b % 8.
+        nblk = 8 * nb
+        xcc = torch.full((nblk,), -1, dtype=torch.int32, device=dev)
+        _probe_xcc(xcc, nblk)
+        torch.cuda.synchronize()
+        rr = torch.arange(nblk, dtype=torch.int32, device=dev)
+        if not torch.equal(xcc, (rr + xcc[0]) % 8):
+            raise RuntimeError(
+                f"workgroup -> XCD mapping is not round-robin: {xcc[:16].tolist()}"
+            )
+        # Cross-rank buffers (receive slots, entries, counts, combine slots, flags) in the symmetric heap; per-rank
+        # scratch (activations, row lists, pool counters, epochs) in a local buffer. Both start at epoch 0.
+        self._heap_ptr = ms.shmem_malloc(lay.HEAP_BYTES)
+        if not self._heap_ptr:
+            raise RuntimeError(
+                f"mori shmem_malloc({lay.HEAP_BYTES}) failed; raise MORI_SHMEM_HEAP_SIZE"
+            )
+        self._heap = torch.as_tensor(
+            ms.MoriShmemBuffer(self._heap_ptr, lay.HEAP_BYTES, torch.uint8), device=dev
+        )
+        self._heap.zero_()
+        torch.cuda.synchronize()
+        peers = [
+            (
+                self._heap_ptr
+                if p == self.rank
+                else ms.shmem_ptr_p2p(self._heap_ptr, self.rank, p)
+            )
+            for p in range(self.world_size)
+        ]
+        if not all(peers):
+            raise RuntimeError(
+                "mori shmem_ptr_p2p returned 0: the EP ranks must share one node with P2P access"
+            )
+        self._peers = torch.tensor(peers, dtype=torch.int64, device=dev)
+        self._loc = torch.zeros(lay.LOC_BYTES, dtype=torch.uint8, device=dev)
+        self._out = torch.empty(
+            self.mtpr, cfg.model_dim, dtype=torch.bfloat16, device=dev
+        )
+        self._bound = None
+        ms.shmem_barrier_all()
+        torch.cuda.synchronize()
+
+    # ---------------------------------------------------------------- weights
+    def prepare_weights(self, w1, w1_scale, w2, w2_scale):
+        """This layer's weights in this instance's kernel layout (see the module-level prepare_weights)."""
+        return _prepare(self.config, w1, w1_scale, w2, w2_scale)
+
+    def bind_weights(self, w1p, w1_scale, w2p, w2_scale) -> None:
+        """Bind prepared weights. Keeps references only: no copy, no launch, so it may be called between calls
+        inside a CUDA graph capture. Every check runs before the binding changes: a refused call leaves the previous
+        weights bound."""
+        n1, n2, s1, s2 = _packed_spec(self.config)
+        spec = (
+            ("w1", w1p, (n1,), torch.uint8),
+            ("w1_scale", w1_scale, s1, torch.float32),
+            ("w2", w2p, (n2,), torch.uint8),
+            ("w2_scale", w2_scale, s2, torch.float32),
+        )
+        for name, t, shape, dt in spec:
+            # the kernel keeps raw pointers: a strided tensor (or a temporary contiguous copy that a captured graph
+            # would outlive) cannot be bound
+            if not isinstance(t, torch.Tensor) or not t.is_contiguous():
+                raise ValueError(
+                    f"bind_weights: {name} must be a contiguous tensor (use prepare_weights())"
+                )
+            if tuple(t.shape) != shape or t.dtype != dt or t.device != self.device:
+                raise ValueError(
+                    f"bind_weights: {name} is {tuple(t.shape)} {t.dtype} on {t.device}, expected {shape} {dt} "
+                    f"on {self.device} (use prepare_weights())"
+                )
+        self._bound = (w1p, w1_scale, w2p, w2_scale)
+
+    def bind_layer(self, layer_slot: int, w1p, w1_scale, w2p, w2_scale) -> None:
+        """Bind a layer's prepared weights. The protocol state is shared by all layers (one call in flight per
+        instance), so the slot only names the layer; it is accepted for API parity with MegaMoEV2.
+        """
+        del layer_slot
+        self.bind_weights(w1p, w1_scale, w2p, w2_scale)
+
+    # ---------------------------------------------------------------- forward
+    def __call__(self, x, topk_weights, topk_ids, stream=None):
+        return self.forward(x, topk_weights, topk_ids, stream=stream)
+
+    def forward(self, x, topk_weights, topk_ids, stream=None):
+        """bf16 [M, model_dim] for this rank's M tokens (a view of an operator buffer, valid until the next call).
+
+        Every EP rank must call it once per layer (with its own M, possibly 0): the ranks exchange tokens.
+        """
+        g = self.geometry
+        if self._bound is None:
+            raise RuntimeError(
+                "no weights bound: call bind_layer()/bind_weights() first"
+            )
+        m = int(x.shape[0])
+        if m > self.mtpr:
+            raise ValueError(f"{m} tokens exceed max_tok_per_rank={self.mtpr}")
+        if (
+            x.dtype != torch.bfloat16
+            or tuple(x.shape[1:]) != (g.model_dim,)
+            or not x.is_contiguous()
+        ):
+            raise ValueError(f"x must be contiguous bf16 [M, {g.model_dim}]")
+        if (
+            topk_ids.dtype != torch.int32
+            or tuple(topk_ids.shape) != (m, g.topk)
+            or not topk_ids.is_contiguous()
+        ):
+            raise ValueError(f"topk_ids must be contiguous int32 [M, {g.topk}]")
+        if (
+            topk_weights.dtype != torch.float32
+            or tuple(topk_weights.shape) != (m, g.topk)
+            or not topk_weights.is_contiguous()
+        ):
+            raise ValueError(f"topk_weights must be contiguous fp32 [M, {g.topk}]")
+        w1p, w1s, w2p, w2s = self._bound
+        # raw pointers go to the kernel: every tensor must live on this operator's device
+        for name, t in (
+            ("x", x),
+            ("topk_ids", topk_ids),
+            ("topk_weights", topk_weights),
+            ("w1", w1p),
+            ("w2", w2p),
+        ):
+            if t.device != self.device:
+                raise ValueError(
+                    f"{name} is on {t.device}, the operator runs on {self.device}"
+                )
+        s = stream if stream is not None else torch.cuda.current_stream()
+        ptrs = (x, topk_ids, topk_weights, self._out, w1p, w1s, w2p, w2s)
+        _launch(
+            self.config,
+            tuple(t.data_ptr() for t in ptrs),
+            m,
+            self.rank,
+            self._peers.data_ptr(),
+            self._loc.data_ptr(),
+            self._k.fx.Stream(s.cuda_stream),
+        )
+        return self._out[:m]
+
+    def close(self) -> None:
+        """Free the symmetric heap (collective: every rank must call it; no call may be in flight)."""
+        import mori.shmem as ms
+
+        if self._heap_ptr:
+            torch.cuda.synchronize()
+            ms.shmem_barrier_all()
+            self._heap = None
+            ms.shmem_free(self._heap_ptr)
+            self._heap_ptr = 0
+
+    # ---------------------------------------------------------------- tests
+    def _preset_epoch(self, base: int) -> None:
+        """Test hook: put every epoch-carrying word of this rank as if `base` launches had completed, so the next
+        launches run with epochs base + 1, ... and cross the 32-bit wrap. Every rank must call it between the same
+        two calls with all ranks idle (synchronise before and after)."""
+        k = self._lay
+        i32 = (base & 0xFFFFFFFF) - (1 << 32 if base & 0x80000000 else 0)
+
+        def view(buf, sizes, offs, name, dt):
+            return buf[offs[name] : offs[name] + sizes[name]].view(dt)
+
+        ls, hs = k._LSIZES, k._SIZES
+        view(self._loc, ls, k.LOC_OFF, "st", torch.int32).fill_(
+            i32
+        )  # per-block launch epoch
+        view(
+            self._loc, ls, k.LOC_OFF, "sync", torch.int32
+        ).zero_()  # pool counters (parity, zeroed a call ahead)
+        # tagged 64-bit words: count / entry code in the high half, epoch in the low half
+        view(self._heap, hs, k.HEAP_OFF, "cntw", torch.int64).fill_(base & 0xFFFFFFFF)
+        view(self._heap, hs, k.HEAP_OFF, "ent", torch.int64).fill_(base & 0xFFFFFFFF)
+        view(self._heap, hs, k.HEAP_OFF, "cflag", torch.int32).fill_(
+            i32
+        )  # per-(token, k) combine flags
+        torch.cuda.synchronize()

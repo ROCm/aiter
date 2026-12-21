@@ -484,6 +484,14 @@ AOT_CACHES = {
             "kernels/conv/conv3d_gfx950_utils.py",
         ),
     },
+    # gfx942 fp8 block-scale MegaMoE (Qwen3 / Qwen3.5 / Qwen3-Next)
+    "mega_moe_gfx942_fp8": {
+        "sources": (
+            "kernels/mega_moe_gfx942_fp8.py",
+            "kernels/mega_moe_gfx942_fp8_ag35.py",
+            "kernels/mega_moe_gfx942_fp8_fly35.py",
+        ),
+    },
     # gfx950 intranode MegaMoE
     "mega_moe_small_m": {
         "sources": (
@@ -581,4 +589,5 @@ WARM_UP_MODULES = {
         "archs": ("gfx950",),
     },
     "unified_attention": {"caches": (), "jit": True, "archs": ("gfx950",)},
+    "mega_moe_gfx942_fp8": {"caches": ("mega_moe_gfx942_fp8",), "archs": ("gfx942",)},
 }
