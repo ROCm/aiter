@@ -35,12 +35,52 @@ def make_pool(slots):
     return kv
 
 
-def make_inputs(kv, queries, keys, mode, seed):
+def correlated_ids(slots, queries, keys, seed, context, overlap):
+    """Select distinct IDs from a shared, paged, causal prompt suffix."""
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    page = 128
+    pages = rng.choice(slots // page, (context + page - 1) // page, replace=False)
+    ids = np.empty((queries, keys), dtype=np.int32)
+    # Approximate the layer-3 overlap curve, not just its value at lag one.
+    # Each column samples a different residue modulo keys to avoid duplicates.
+    spans = (2, 16, 128, 256, 1024, context)
+    weights = np.array([0.16, 0.06, 0.06, 0.10, 0.06, 0.30])
+    # A two-query block shares IDs across only half the adjacent pairs.
+    # Scale the measured profile towards independent or fully shared IDs.
+    weights *= min(overlap / 0.67, (1 - overlap) / 0.33)
+    weights[-1] += max(0, (overlap - 0.67) / 0.33)
+    counts = np.diff(np.rint(keys * np.cumsum([0, *weights])).astype(int))
+    first = context - queries + 1
+    columns = rng.permutation(keys)
+    start = 0
+    for span, count in zip((*spans, 1), (*counts, keys - counts.sum())):
+        if not count:
+            continue
+        # Each block uses only tokens visible to its first query.
+        stop = start + count
+        offsets = columns[start:stop]
+        for row in range(0, queries, span):
+            groups = (first + row - 1 - offsets) // keys + 1
+            ids[row : row + span, start:stop] = rng.integers(groups) * keys + offsets
+        start = stop
+    # Randomize the order of the selected rows independently per query.
+    rng.permuted(ids, axis=1, out=ids)
+    for tile in np.array_split(ids, max(1, queries // 512)):
+        tile[:] = pages[tile // page] * page + tile % page
+    return torch.from_numpy(ids).cuda()
+
+
+def make_inputs(kv, queries, keys, mode, seed, *, context=None, overlap=None):
     gen = torch.Generator(device="cuda").manual_seed(seed + queries + len(kv))
     q = random_fp8((queries, 32, 512), gen)
-    ids = torch.randint(
-        len(kv), (queries, keys), device="cuda", dtype=torch.int32, generator=gen
-    )
+    if context is None:
+        ids = torch.randint(
+            len(kv), (queries, keys), device="cuda", dtype=torch.int32, generator=gen
+        )
+    else:
+        ids = correlated_ids(len(kv), queries, keys, seed, context, overlap)
     if mode == "masked":
         ids = torch.nn.functional.pad(ids, (0, 2176 - keys), value=-1)
     if mode in ("masked", "interleaved"):
@@ -207,7 +247,7 @@ def main():
     p.add_argument(
         "--queries", type=int, nargs="+", default=[1, 512, 2048, 8192, 16384]
     )
-    p.add_argument("--pools", nargs="+", choices=tuple(POOLS), default=list(POOLS))
+    p.add_argument("--pools", nargs="+", choices=tuple(POOLS))
     p.add_argument(
         "--modes",
         nargs="+",
@@ -240,7 +280,33 @@ def main():
     p.add_argument("--rounds", type=int, default=21)
     p.add_argument("--seeds", type=int, nargs="+", default=[1501, 2501, 3501])
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--selection", choices=("random", "correlated"), default="random")
+    p.add_argument("--context", type=int, help="Prompt length for correlated selection")
+    p.add_argument(
+        "--overlap",
+        type=float,
+        help="Target adjacent overlap before incidental matches and masks",
+    )
     args = p.parse_args()
+    if args.selection == "correlated":
+        args.pools = args.pools or ["5GiB"]
+        args.keys = args.keys or 2048
+        args.context = 131072 if args.context is None else args.context
+        args.overlap = 0.67 if args.overlap is None else args.overlap
+        if not 0 <= args.overlap <= 1:
+            p.error("Use an overlap from 0 to 1")
+        if (
+            not max(args.queries) + args.keys - 1
+            <= args.context
+            <= min(POOLS[k][0] for k in args.pools)
+        ):
+            p.error(
+                "The prompt must fit the pool and supply enough IDs for the first query"
+            )
+    else:
+        args.pools = args.pools or list(POOLS)
+        if args.context is not None or args.overlap is not None:
+            p.error("Use --selection correlated with --context or --overlap")
     if not torch.cuda.is_available():
         p.error("A gfx950 GPU is required")
     if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx950"):
@@ -257,13 +323,24 @@ def main():
         for mode in args.modes:
             for queries in args.queries:
                 for seed in args.seeds:
-                    q, ids = make_inputs(kv, queries, keys, mode, seed)
+                    q, ids = make_inputs(
+                        kv,
+                        queries,
+                        keys,
+                        mode,
+                        seed,
+                        context=args.context,
+                        overlap=args.overlap,
+                    )
                     arms = bench_case(args, kv, q, ids, mode != "valid", eviction, seed)
                     if not arms:
                         continue
                     results.append(
                         {
                             "pool": pool,
+                            "selection": args.selection,
+                            "context": args.context,
+                            "overlap": args.overlap,
                             "decode": args.decode,
                             "warm": args.warm,
                             "ids_per_query": ids.shape[1],

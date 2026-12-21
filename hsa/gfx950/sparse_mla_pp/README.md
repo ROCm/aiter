@@ -146,8 +146,24 @@ python op_tests/op_benchmarks/bench_sparse_mla_pp.py \
     --modes valid interleaved tail --rounds 50 --output /tmp/pp-decode.json
 ```
 
-The benchmark uses random KV IDs. It does not reproduce model locality.
-The default cases use 2,048 entries for 8 MiB and 2,051 for 5 GiB.
+The default mode selects independent random KV IDs.
+For a synthetic prefill test, use this command:
+
+```sh
+python op_tests/op_benchmarks/bench_sparse_mla_pp.py \
+    --backend pp --selection correlated --queries 512 2048 8192 16384 \
+    --modes valid --output /tmp/pp-correlated.json
+```
+
+`correlated` uses the last queries of one 131,072-token prompt by default.
+It scatters 128-row pages across a 5 GiB pool. Each query selects 2,048 distinct causal IDs.
+Groups of queries share subsets of IDs for different intervals.
+The default `--overlap 0.67` approximates adjacent query overlap in one GLM layer 3 capture.
+Actual overlap depends on the prompt length, query count and masks.
+Use `--context` to change the prompt length. The first query must have at least `--keys` available rows.
+This test does not replay model tensors or reproduce the exact model latency.
+
+The default random cases use 2,048 entries for 8 MiB and 2,051 for 5 GiB.
 `--keys 2048` selects 2,048 entries for both pools.
 `--decode` changes the PP policy only. To compare policies, keep all other options the same.
 Independent random IDs in the 5 GiB pool can favor the decode policy.
