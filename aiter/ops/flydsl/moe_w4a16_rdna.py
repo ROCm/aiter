@@ -615,7 +615,8 @@ def _flydsl_rdna_moe(
     SiLU-and-multiply itself. ``N`` is the width of the activation output.
     Routes with expert id -1 contribute nothing; other ids must be below
     ``num_experts``. ``workspace`` holds the intermediates, ``M * top_k *
-    (gate_up + N + K)`` elements of the activation dtype. ``w1_pairs`` /
+    (N + K)`` elements of the activation dtype, plus ``M * top_k * gate_up``
+    with an ``activation``. ``w1_pairs`` /
     ``w2_pairs`` (required) are whether ``w1`` / ``w2`` were packed with zero
     points, and ``group_size`` must be the group they were packed with: the
     packed layouts of group g without and of group 2 g with zero points have the
@@ -636,7 +637,9 @@ def _flydsl_rdna_moe(
     gate_up = w1.size(1) * TILE_N
     rows = M * top_k
     widths = (gate_up, N, K)
-    sizes = [rows * n for n in widths]
+    # GEMM1 output, activation output, GEMM2 output; fused SiLU writes the
+    # activation output directly.
+    sizes = [0 if silu_mul else rows * gate_up, rows * N, rows * K]
     # Everything is checked here, before GEMM1; the kernels are then launched
     # without the checks of the public GEMM functions.
     device = output.device
@@ -807,12 +810,17 @@ def fused_moe_a16wi4_gfx11(
     w1_i32, w2_i32 = _packed_i32(w1, K), _packed_i32(w2, N)
     chunk = _max_chunk_tokens(top_k, N, K, x.element_size())
     workspace = torch.empty(
-        min(M, chunk) * top_k * (3 * N + K), dtype=x.dtype, device=x.device
+        min(M, chunk) * top_k * (N + K), dtype=x.dtype, device=x.device
     )
     parts = [(out, x, topk_weight, topk_ids)]
     if M > chunk:
-        # Each chunk checks only its own slices.
+        # Each chunk checks only its own slices. A chunk's output may be its
+        # own input, but not a later chunk's.
         _check_out(out, topk_weight, topk_ids)
+        _require(
+            out.data_ptr() == x.data_ptr() or not _overlaps(out, x, x.nbytes),
+            "output must be hidden_states or not overlap it",
+        )
         parts = zip(*(t.split(chunk) for t in parts[0]))
     for o, xs, tw, ids in parts:
         _flydsl_rdna_moe(

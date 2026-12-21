@@ -595,9 +595,11 @@ def shuffle_weight_a16wi4_gfx11(
     Returns:
         ``(w, scale)`` for ``w1`` / ``w1_scale`` or ``w2`` / ``w2_scale``:
         ``w`` an ``[E, N, K // 2]`` ``dtypes.i4x2`` view whose bytes are the
-        kernel's tile layout (padded, so not contiguous), ``scale`` float16
-        coefficients. Both carry ``a16wi4_gfx11_layout = (group, gate_up)``,
-        which ``fused_moe`` checks against the quant type and operand; like
+        kernel's padded tile layout, ``scale`` float16 coefficients. ``w``
+        covers fewer bytes than the layout, so it refuses in-place writes:
+        copying into it (``load_state_dict``) raises; pack again instead.
+        Both carry ``a16wi4_gfx11_layout = (group, gate_up)``, which
+        ``fused_moe`` checks against the quant type and operand; like
         ``is_shuffled`` it is a Python attribute that views, copies and
         ``nn.Parameter`` wrapping drop, so a caller that wraps the result must
         set it on the final tensors again.
@@ -625,11 +627,14 @@ def shuffle_weight_a16wi4_gfx11(
     w, coef = (
         pad_expert_stride(t) for t in pack_w4a16_weights(q, scale.contiguous(), None)
     )
+    # The kernels use only the data pointer and expert stride of w4. No N x K/2
+    # view covers the padded tiles, so a copy into one would leave part of the
+    # weights stale; the zero row stride makes torch refuse in-place writes.
     w4 = torch.empty(0, dtype=dtypes.i4x2, device=w.device).set_(
         w.untyped_storage(),
         w.storage_offset() * 4,
         (E, N, K // 2),
-        (w.stride(0) * 4, K // 2, 1),
+        (w.stride(0) * 4, 0, 1),
     )
     for t in (w4, coef):
         setattr(t, A16WI4_GFX11_LAYOUT, (K // w_scale.shape[1], gate_up))

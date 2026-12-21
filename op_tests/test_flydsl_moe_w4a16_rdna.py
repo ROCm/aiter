@@ -25,7 +25,7 @@ import torch
 import torch.nn.functional as F
 
 from aiter import ActivationType, QuantType, dtypes, logger
-from aiter.fused_moe import fused_moe
+from aiter.fused_moe import fused_moe, resolve_activation_dtype
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.flydsl.moe_w4a16_rdna import (
@@ -169,8 +169,13 @@ def test_flydsl_moe_w4a16_rdna(
 
     # NaN, so rows the op does not write fail the finite check.
     out = torch.full((tokens, hidden), torch.nan, dtype=dtype, device=device)
+    # Exactly the size the call needs: GEMM1's output only without fused SiLU.
+    gemm1 = 0 if fused_silu else 2 * inter
     workspace = torch.full(
-        (tokens * top_k * (3 * inter + hidden),), torch.nan, dtype=dtype, device=device
+        (tokens * top_k * (gemm1 + inter + hidden),),
+        torch.nan,
+        dtype=dtype,
+        device=device,
     )
     _, us = run_perftest(
         _flydsl_rdna_moe,
@@ -283,7 +288,7 @@ def test_fused_moe_a16wi4_gfx11(
     assert bad <= MAX_MISMATCHED_ELEMENTS, f"fused_moe a16wi4: {bad} elements off"
     direct = torch.empty_like(out)
     workspace = torch.empty(
-        tokens * top_k * (3 * inter + hidden), dtype=dtype, device="cuda"
+        tokens * top_k * (inter + hidden), dtype=dtype, device="cuda"
     )
     _flydsl_rdna_moe(
         direct,
@@ -383,8 +388,34 @@ def check_fused_moe_declines():
             assert msg in str(e), e
         else:
             raise AssertionError(f"fused_moe accepted: {msg}")
-    # The defaults the a16wi4 contract spells out are accepted.
+    # The defaults the a16wi4 contract spells out are accepted, and so is the
+    # activation dtype resolve_activation_dtype reports for the call.
     fused_moe(*args, **kw, block_size_M=BLOCK_M, splitk=0, dtype=dtypes.bf16)
+    for act in (dtypes.bf16, dtypes.fp16):
+        for qt in (QuantType.per_1x32, QuantType.per_1x128):
+            q_dtype_a = resolve_activation_dtype(qt, w1.dtype, hidden_dtype=act)
+            assert q_dtype_a == act, (qt, act, q_dtype_a)
+        fused_moe(x.to(act), *args[1:], **kw, quant_dtype_a=q_dtype_a)
+
+
+def check_packed_weights_copy():
+    """Copies into packed weights are refused: the ``[E, N, K // 2]`` view
+    covers fewer bytes than the padded tiles, so a copy would leave part of
+    the weights stale. A byte view of it refuses too."""
+    torch.manual_seed(3)
+    w, _, _ = symmetric_weights(256, 256, 4, 32, True)
+    other, _, _ = symmetric_weights(256, 256, 4, 32, True)
+    for dst, src in ((w, other), (w.view(torch.uint8), other.view(torch.uint8))):
+        m = torch.nn.Module()
+        m.register_buffer("w", dst)
+        try:
+            m.load_state_dict({"w": src})
+        except RuntimeError as e:
+            # This torch has no int4 copy_ at all; the byte view hits the
+            # overlap check every torch has.
+            assert dst.dtype != torch.uint8 or "memory location" in str(e), e
+        else:
+            raise AssertionError(f"copy into packed {dst.dtype} weights accepted")
 
 
 def check_fused_moe_chunks():
@@ -430,6 +461,24 @@ def check_fused_moe_chunks():
     )
     bad = round(err * out.numel())
     assert bad <= MAX_MISMATCHED_ELEMENTS, f"fused_moe in chunks: {bad} elements off"
+    # Called directly, chunks may write into their own input but not into a
+    # later chunk's: an output one row past the input is refused.
+    call = (w1, w2, c1, c2, weights, ids, group)
+    rdna._max_chunk_tokens = lambda *args: size
+    try:
+        aliased = x.clone()
+        rdna.fused_moe_a16wi4_gfx11(aliased, *call, output=aliased)
+        assert torch.equal(aliased, out), "output aliasing x changed the result"
+        buf = torch.empty((21, hidden), dtype=x.dtype, device="cuda")
+        buf[:-1] = x
+        try:
+            rdna.fused_moe_a16wi4_gfx11(buf[:-1], *call, output=buf[1:])
+        except ValueError as e:
+            assert "must be hidden_states or not overlap" in str(e), e
+        else:
+            raise AssertionError("accepted an output one row past hidden_states")
+    finally:
+        rdna._max_chunk_tokens = limit
 
 
 def check_rejects_raw_pointer_misuse():
@@ -464,6 +513,8 @@ def check_rejects_raw_pointer_misuse():
         ("16 B aligned", misaligned, x, ws),
         ("16 B aligned", out, x, misaligned_ws),
         ("x must be 16 B aligned", out, misaligned_x, ws),
+        # Fused SiLU needs (inter + hidden) per routed row.
+        ("workspace too small", out, x, ws[: 2 * top_k * (inter + hidden) - 1]),
     )
     for msg, bad_out, bad_x, bad_ws in cases:
         bad_args = args[:6] + (bad_ws,) + args[7:]
@@ -786,6 +837,7 @@ def main():
     # fused_moe routes a16wi4 on gfx11 to these kernels.
     check_fused_moe_declines()
     check_fused_moe_chunks()
+    check_packed_weights_copy()
     for dtype in args.dtype:
         rows = [
             test_fused_moe_a16wi4_gfx11(tokens, *shape, group, dtype)
