@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Accepted compact projection partials for the N128 MXFP8 no-post decode seam."""
+"""Compact eight-row DMA and norm-weight reuse for N128 MXFP8 no-post decode."""
 
 from functools import cache
 
@@ -29,15 +29,18 @@ def build_mhc_compact128(
     large=False,
 ):
 
+    assert quantize and not fuse_post and width == 5120 and splits == 16
+
     @fx.struct
     class Staging:
-        inputs: fx.Array[fx.BFloat16, 28800, 16]
+        inputs: fx.Array[fx.BFloat16, 11520, 16]
         collapsed: fx.Array[fx.BFloat16, 3072, 16]
         partials: fx.Array[fx.Float32, 1280, 16]
         norms: fx.Array[fx.Float32, 32, 16]
         gate_totals: fx.Array[fx.Float32, 256, 16]
         cached_scale: fx.Array[fx.Float32, 3, 16]
         cached_base: fx.Array[fx.Float32, 24, 16]
+        norm_weights: fx.Array[fx.BFloat16, 320, 16]
 
     @flyc.jit
     def mhc_lane_gates(
@@ -130,7 +133,7 @@ def build_mhc_compact128(
         split = fx.block_idx.x
         base_row = fx.block_idx.y * 8
         storage = fx.SharedAllocator().allocate(Staging)
-        raw_inputs = storage.inputs.peek().view(fx.make_layout(28800, 1))
+        raw_inputs = storage.inputs.peek().view(fx.make_layout(11520, 1))
         folded_shared = storage.collapsed.peek().view(fx.make_layout(3072, 1))
         partials = storage.partials.peek().view(
             fx.make_layout((8, 5, 32), (160, 32, 1))
@@ -144,6 +147,10 @@ def build_mhc_compact128(
             cached_scale[thread] = scale[thread]
         if thread < 24:
             cached_base[thread] = base[thread]
+        cache_weight = storage.norm_weights.peek().view(fx.make_layout(320, 1))
+        if thread < 40:
+            weight_values = fx.add_offset(fx.get_iter(weight), split * 320 + thread * 8).load(T.vec(8, T.bf16))
+            fx.add_offset(fx.get_iter(cache_weight), thread * 8).store(weight_values)
         residual_buffer = ptr_buf_tensor(residual, fx.BFloat16, unit_elems=8)
         packed_buffer = ptr_buf_tensor(packed, fx.BFloat16, unit_elems=8)
 
@@ -159,12 +166,12 @@ def build_mhc_compact128(
             ),
             tensor_shape=(64, width),
             strides=(width, 1),
-            tile_shape=(64, 64),
+            tile_shape=(32, 64),
             elem_bytes=2,
             pad_interval=64,
             pad_amount=8,
             num_warps=1,
-            lds_byte_offset=fx.arith.index_cast(T.index, (wave * 11520).ir_value()),
+            lds_byte_offset=fx.arith.index_cast(T.index, (wave * 4608).ir_value()),
             oob_outer_bound=(tile_stop * 4).ir_value(),
         )
         tdm.tensor_load_2d(descriptor, cache_policy=1)
@@ -184,7 +191,7 @@ def build_mhc_compact128(
                 pad_amount=8,
                 num_warps=1,
                 lds_byte_offset=fx.arith.index_cast(
-                    T.index, (wave * 11520 + 9216).ir_value()
+                    T.index, (wave * 4608 + 9216).ir_value()
                 ),
                 oob_outer_bound=tile_stop.ir_value(),
             )
@@ -216,7 +223,7 @@ def build_mhc_compact128(
             safe = valid.select(row, fx.Int32(0))
             local_column = lane % 8 * 8
             column = wave * 64 + local_column
-            address = wave * 5760 + local * 288 + local_column
+            address = wave * 2304 + local * 288 + local_column
             total, folded_total = fx.Float32(0.0), fx.Float32(0.0)
             if valid:
                 # The accepted one-token kernel already uses these float4
@@ -239,7 +246,7 @@ def build_mhc_compact128(
                     hidden_values = (
                         fx.add_offset(
                             fx.get_iter(raw_inputs),
-                            wave * 5760
+                            wave * 2304
                             + 4608
                             + local * 64
                             + local // 1 * 8
@@ -310,8 +317,8 @@ def build_mhc_compact128(
         for column_part in range_constexpr(2):
             for source in range_constexpr(4):
                 address = (
-                    wave * 5760
-                    + local_row * 288
+                    wave * 2304
+                    + (local_row % 8) * 288
                     + source * 72
                     + column_part * 32
                     + half * 8
@@ -440,9 +447,7 @@ def build_mhc_compact128(
                         .to(fx.Float32)
                     )
                     normalize_global_column = split * 320 + normalize_column
-                    normalize_weights = buf_copy_load(
-                        weight_buffer, normalize_global_column // 8, fx.BFloat16, 8
-                    ).to(fx.Float32)
+                    normalize_weights = fx.add_offset(fx.get_iter(cache_weight), normalize_column).load(T.vec(8, T.bf16)).to(fx.Float32)
                     normalize_norm = norms[0, normalize_local_row, 0]
                     normalize_rounded = (
                         ((normalize_values * normalize_norm) * normalize_weights)
