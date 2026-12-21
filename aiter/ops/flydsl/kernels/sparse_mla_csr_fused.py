@@ -13,8 +13,8 @@ from flydsl.expr.typing import T
 def _softmax_exp2(value, native):
     if native:
         # fx.exp2 includes range-repair code. The native lowering is faster for
-        # nonpositive softmax differences: N8/S16/K4 passes all eight captured
-        # short-context shapes in 17 alternating rounds against Gluon and OPUS.
+        # nonpositive softmax differences. Both S16 and S32 are validated
+        # against an independent FP32 reference and the original OPUS path.
         return fx.Float32(fx.rocdl.exp2(T.f32, value.ir_value()))
     return fx.exp2(value)
 
@@ -100,8 +100,8 @@ def build_fused_sparse_mla(device, width, splits=32):
                     score = valid.select(score * score_scale, fx.Float32(float('-inf')))
                     logits.append(score)
                     maximum = fx.maxnumf(maximum, score)
-                alpha = _softmax_exp2(fx.Float32(state[count]) - maximum, splits == 16)
-                weights = [_softmax_exp2(logits[key] - maximum, splits == 16)
+                alpha = _softmax_exp2(fx.Float32(state[count]) - maximum, True)
+                weights = [_softmax_exp2(logits[key] - maximum, True)
                            for key in fx.range_constexpr(key_tile)]
                 total = fx.Float32(state[count + 1]) * alpha
                 for key in fx.range_constexpr(key_tile):
@@ -128,11 +128,13 @@ def build_fused_sparse_mla(device, width, splits=32):
             maximum = peak
             for shift in (16, 8, 4, 2, 1):
                 maximum = fx.maxnumf(maximum, maximum.shuffle_xor(shift, 32))
-            weight = _softmax_exp2(peak - maximum, splits == 16)
+            weight = _softmax_exp2(peak - maximum, True)
             denominator = weight * total
             for shift in (16, 8, 4, 2, 1):
                 denominator = denominator + denominator.shuffle_xor(shift, 32)
-            inverse = fx.Float32(1.0) / denominator
+            # Native rcp avoids the full division sequence for the softmax
+            # denominator; correctness and timing are checked independently.
+            inverse = fx.Float32(fx.rocdl.rcp(T.f32, denominator.ir_value()))
             for index in fx.range_constexpr(width // (32 * merge_vec * merge_waves)):
                 col = lane * merge_vec + (wave + index * merge_waves) * (32 * merge_vec)
                 accumulators = [fx.Vector.filled(merge_vec, 0.0, fx.Float32)
