@@ -58,7 +58,7 @@ from .gemm import (
     _bm_constants,
     _gemm1_body,
 )
-from .layout import MAX_FUSED_TOKENS_PER_RANK, Stage1ArenaLayout
+from .layout import MAX_FUSED_TOKENS_PER_RANK, RDY_TAG_BITS, Stage1ArenaLayout
 
 BK = 256
 CCO_TICKET = 0
@@ -81,6 +81,9 @@ _COMPILED: dict = {}
 
 def compile_stage1(layout: Stage1ArenaLayout, stage2_layout, **kwargs):
     """Compile (or reuse) one EP16 Stage-1 persistent-kernel shape specialization."""
+    if not kwargs.get("real_rows", False):
+        # real_rows=False is the default kernel: keep the key of callers that omit it.
+        kwargs.pop("real_rows", None)
     key = (
         repr(layout),
         repr(stage2_layout),
@@ -112,6 +115,7 @@ def _compile_stage1(
     gda_peer_stride: int = 1,
     gda_peer_lane: int = 0,
     gda_physical_width: int = 0,
+    real_rows: bool = False,
 ):
     """Compile one EP16 Stage-1 persistent-kernel shape specialization.
 
@@ -285,6 +289,21 @@ def _compile_stage1(
     # start on the earliest-posted transfer instead of all receivers favoring node 0.
     SEND_ORDER = tuple((node + 1 + i) % NODES for i in range(NODES - 1))
     RECV_ORDER = tuple((node - 1 - i) % NODES for i in range(NODES - 1))
+    # Opt-in (EP16 work, default off = unchanged kernel):
+    # REAL_ROWS: post only the caller's ntokens records over the rail instead of the
+    # whole capacity. The ready words carry generation << RDY_TAG_BITS | ntokens, so a
+    # receiver knows the sender's rows (rows of remote_dispatch_rx past them hold an
+    # older generation). The fan2 routing loop stops at the sender's rows. T0 still
+    # reads the records up to the capacity, then zeroes node_dest_slot_mask past the
+    # sender's rows, which is what empty records gave before. Local records keep the
+    # capacity bound (they are padded).
+    # The switch is MegaMoEInternode's real_rows constructor argument, passed here as
+    # real_rows=, so it is part of compile_stage1's cache key.
+    REAL_ROWS = bool(real_rows)
+    if REAL_ROWS and NODES != 2:
+        # MegaMoEInternode rejects this at construction; this guards direct callers.
+        raise NotImplementedError("real_rows supports two nodes only")
+    # RDY_TAG_BITS (layout.py): ntokens <= MAX_FUSED_TOKENS_PER_RANK < 1 << RDY_TAG_BITS.
     stage2_window_offset = int(stage2_window_offset)
     # rail_soa layout shared by dispatch_staging[p] and remote_dispatch_rx[p].
     from .quant import rail_record_layout as _rail_record_layout
@@ -449,6 +468,7 @@ def _compile_stage1(
             else f"_swl{float(swiglu_limit):g}".replace(".", "p")
         )
         + ("_independent_sealer" if SEPARATE_SEALER else "")
+        + ("_rrows" if REAL_ROWS else "")
         + "_rord_bsdefer"
         + f"_r{rank}_h{HIDDEN}_i{INTER}_e{EXPERTS}_k{TOPK}"
         f"_mt{MAX_TOKENS}_rpc{layout.max_routes_per_token_per_rank}"
@@ -533,6 +553,26 @@ def _compile_stage1(
         # freezes host arguments. Each CTA increments entry_count once; each forward
         # launches this kernel once with worker_blocks CTAs.
         generation = ticket64 // fx.Int64(worker_blocks) + fx.Int64(1)
+        # Rail ready words: the generation, or with REAL_ROWS generation << RDY_TAG_BITS | ntokens.
+        rdy_gen = (
+            generation * fx.Int64(1 << RDY_TAG_BITS)
+            if const_expr(REAL_ROWS)
+            else generation
+        )
+
+        def _rdy_rows(remote_node):
+            # The sender's ntokens from its ready word (after the >= rdy_gen spin).
+            v = fx.Int64(
+                comm.load_i64_global_system_relaxed(
+                    peer_local_addr("remote_chunk_ready", remote_node)
+                )
+            )
+            return fx.Int32(
+                rocdl.readfirstlane(
+                    T.i32, fx.Int32(v & fx.Int64((1 << RDY_TAG_BITS) - 1)).ir_value()
+                )
+            )
+
         parity = fx.Int64(generation & fx.Int64(1))
 
         def local_addr(name):
@@ -657,7 +697,10 @@ def _compile_stage1(
                             * fx.Int64(8),
                             generation - fx.Int64(2),
                         )
-                rows = fx.Int32((MAX_TOKENS + RAIL_QPS - 1) // RAIL_QPS)
+                if const_expr(REAL_ROWS):
+                    rows = (ntokens + fx.Int32(RAIL_QPS - 1)) // fx.Int32(RAIL_QPS)
+                else:
+                    rows = fx.Int32((MAX_TOKENS + RAIL_QPS - 1) // RAIL_QPS)
                 r0 = post_qp * rows
                 left = ntokens - r0
                 left = (left > fx.Int32(0)).select(left, fx.Int32(0))
@@ -686,7 +729,11 @@ def _compile_stage1(
                             window_handle("remote_chunk_ready"),
                             peer_window_off("remote_chunk_ready", remote_node)
                             + fx.Int64(w * 8),
-                            generation,
+                            (
+                                rdy_gen + fx.Int64(ntokens)
+                                if const_expr(REAL_ROWS)
+                                else generation
+                            ),
                             aggregate=True,
                         )
                 request = _rail.flush_async(dev_comm, post_qp, fx.Int32(remote_node))
@@ -770,8 +817,9 @@ def _compile_stage1(
                     # word 8: ready queue write head; word 9: consumer job claim head.
                     buffer_ops.buffer_store(fx.Int32(0), _jh_res, fx.Int32(8))
                     buffer_ops.buffer_store(fx.Int32(0), _jh_res, fx.Int32(9))
-                if ntokens != fx.Int32(MAX_TOKENS):
-                    comm.atomic_add_system(error_addr, fx.Int32(1))
+                if const_expr(not REAL_ROWS):  # noqa: SIM102
+                    if ntokens != fx.Int32(MAX_TOKENS):
+                        comm.atomic_add_system(error_addr, fx.Int32(1))
             if const_expr(static_g0):
                 # Static group 0: tx0 just cleared tile_alloc in this thread; now set it to LE*G.
                 if tx == fx.Int32(0):
@@ -891,15 +939,22 @@ def _compile_stage1(
                     _spin(
                         peer_local_addr("remote_chunk_ready", remote_node)
                         + fx.Int64(qp) * fx.Int64(8),
-                        generation,
+                        rdy_gen,
                     )
                 _cta_acquire()
+                if const_expr(REAL_ROWS):
+                    # T0 parses all MAX_TOKENS records (the tail is stale) and zeroes
+                    # the mask of rows at or past the sender's t0_rows below.
+                    t0_rows = _rdy_rows(remote_node)
+                    t0_end = fx.Int32(MAX_TOKENS)
+                else:
+                    t0_end = ntokens
                 rx_all = buffer_ops.create_buffer_resource_from_addr(
                     peer_local_addr("remote_dispatch_rx", remote_node)
                 )
                 # agent: the 256-thread CCO CTA parses all remote tokens with a strided loop.
                 # Capacities above THREADS must process more than the first 256 records.
-                for token in range(tx, ntokens, fx.Int32(THREADS)):
+                for token in range(tx, t0_end, fx.Int32(THREADS)):
                     remote_slot_mask = fx.Int32(0)
                     # Token IDs vary by lane, but descriptors must be scalar. Per-token descriptors
                     # generate readfirstlane waterfall loops (up to 64 iterations per load).
@@ -925,6 +980,12 @@ def _compile_stage1(
                         remote_slot_mask = on_node.select(
                             remote_slot_mask | (fx.Int32(1) << fx.Int32(slot)),
                             remote_slot_mask,
+                        )
+                    if const_expr(REAL_ROWS):
+                        # Rows past the sender's ntokens were not sent (the IDs just
+                        # loaded are stale): no routes.
+                        remote_slot_mask = (token < t0_rows).select(
+                            remote_slot_mask, fx.Int32(0)
                         )
                     buffer_ops.buffer_store(
                         remote_slot_mask,
@@ -1212,8 +1273,17 @@ def _compile_stage1(
             remote=False,
             resv_last=None,
             resv_n=None,
+            ntok=None,
         ):
             # rs describes REC_BYTES-byte AoS records; batch token IDs are tok0+r*tstride.
+            # Live rows: ntok (REAL_ROWS remote: the sender's rows), else ntokens; with
+            # REAL_ROWS local records stay live up to the capacity (they are padded).
+            if const_expr(ntok is not None):
+                lim = ntok
+            elif const_expr(REAL_ROWS):
+                lim = fx.Int32(MAX_TOKENS)
+            else:
+                lim = ntokens
             # In split_local, remote=True uses expert_count/map's [LE,2LE) half, counting
             # and grouping separately from local rows while sharing the same tile_alloc.
             _EO = LOCAL_EXPERTS if (split_local and remote) else 0
@@ -1229,7 +1299,7 @@ def _compile_stage1(
             r = tx // fx.Int32(TOPK)
             slot = tx % fx.Int32(TOPK)
             tok = tok0 + r * tstride
-            live = tok < ntokens
+            live = tok < lim
             if const_expr(_GB_LANES < THREADS):
                 # Extra threads with r == _GB_NB point into the next batch and must be invalidated.
                 live = live & (tx < fx.Int32(_GB_LANES))
@@ -1388,7 +1458,7 @@ def _compile_stage1(
                 for rr in range_constexpr(_GB_NB // WAVES):
                     prec = wave + fx.Int32(rr * WAVES)
                     ptok = tok0 + prec * tstride
-                    ptok_c = (ptok < ntokens).select(ptok, fx.Int32(0))
+                    ptok_c = (ptok < lim).select(ptok, fx.Int32(0))
                     q0 = ptok_c * fx.Int32(REC_BYTES // 4) + fx.Int32(REC_Q // 4)
                     vals = []
                     for it in range_constexpr(_GB_IT):
@@ -1975,7 +2045,7 @@ def _compile_stage1(
                                             + fx.Int64(w * 8)
                                         )
                                     )
-                                    f2_ok = f2_ok & (f2_v >= generation)
+                                    f2_ok = f2_ok & (f2_v >= rdy_gen)
                                 f2_pick = ((f2_pick < fx.Int32(0)) & f2_ok).select(
                                     fx.Int32(ri), f2_pick
                                 )
@@ -2041,11 +2111,23 @@ def _compile_stage1(
                         _spin(
                             peer_local_addr("remote_chunk_ready", remote_node)
                             + fx.Int64(tx) * fx.Int64(8),
-                            generation,
+                            rdy_gen,
                         )
                     _cta_acquire()
+                    if const_expr(REAL_ROWS):
+                        # CTAs that did not spin may read a stale word, harmlessly: split
+                        # shards without fan2 work (fan_wshard >= F2S) have f2_end == 0, and
+                        # posting CTAs (either path) have fan_wshard == 1 << 20, above any
+                        # row count. Their loop is empty either way. On the unsplit
+                        # tile-ready path they still take the no-batch _tr_resv_signal
+                        # branch below (fan_wshard >= f2_end_n); split compiles it out.
+                        f2_rows = _rdy_rows(remote_node)
+                        f2_end_n = (f2_rows < f2_end).select(f2_rows, f2_end)
+                    else:
+                        f2_rows = None
+                        f2_end_n = f2_end
                     for token in range(
-                        fan_wshard, f2_end, f2_stride * fx.Int32(_GB_NB)
+                        fan_wshard, f2_end_n, f2_stride * fx.Int32(_GB_NB)
                     ):
                         _route_gbatch(
                             buffer_ops.create_buffer_resource_from_addr(
@@ -2059,17 +2141,19 @@ def _compile_stage1(
                             ),
                             remote=True,
                             resv_last=(
-                                token + f2_stride * fx.Int32(_GB_NB) >= f2_end
+                                token + f2_stride * fx.Int32(_GB_NB) >= f2_end_n
                                 if tile_ready and remote_node == RECV_ORDER[-1]
                                 else None
                             ),
                             resv_n=fan_stride,
+                            ntok=f2_rows,
                         )
                     if const_expr(  # noqa: SIM102
                         tile_ready and remote_node == RECV_ORDER[-1]
                     ):
                         # Fan CTAs with no batch, including posting CTAs, must still report once to reach fan_stride.
-                        if (fan_wshard >= f2_end) & (tx == fx.Int32(0)):
+                        # (Unsplit tile-ready path only: tile_ready is off under split, so this branch is compiled out.)
+                        if (fan_wshard >= f2_end_n) & (tx == fx.Int32(0)):
                             _tr_resv_signal(dest, fan_stride)
             fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
             gpu.barrier()

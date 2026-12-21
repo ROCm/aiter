@@ -41,6 +41,10 @@ the small-op baseline (quant + MORI dispatch + tuned fused_moe + MORI combine).
   --network dsv4 --tpr-list 512 --paths smallop --timing total
   --network kimi_k3 --tpr-list 128,512 --fixtures permuted --timing none
   --network dsv41_flash --tpr-list 128 --fixtures hot-rank0,zipf-1.0,zipf-1.2
+  --network dsv41_flash --tpr-list 512,128 --fused-quant a8w4 --real-rows
+
+--real-rows builds the fused operator with real_rows=True (rail traffic bounded
+by each forward's real rows; two nodes only); the default keeps it off.
 
 Every fixture reports received routes per rank and max/mean load. Zipf draws
 distinct experts per token; hot-rank0 biases rank0's experts by 6.0. The
@@ -219,6 +223,12 @@ def parse_args(argv=None):
         help="explicit fused receive-route capacity; overflow aborts the GPU launch",
     )
     p.add_argument("--fmoe-csv", help="fused_moe tune table for the small-op baseline")
+    p.add_argument(
+        "--real-rows",
+        action="store_true",
+        help="build MegaMoEInternode with real_rows=True (rail dispatch and combine "
+        "bounded by each forward's rows; two nodes only)",
+    )
     p.add_argument(
         "--allow-tune-miss",
         action="store_true",
@@ -940,9 +950,25 @@ def tile_fragments(tile):
     return has, lacks
 
 
-def check_fused_config(stage1_name, stage2_names, comm_quant, tile, s2tile):
-    """Kernel-name guard.  stage2_names come from the profiler (None without it)."""
+def check_fused_config(
+    stage1_name,
+    stage2_names,
+    comm_quant,
+    tile,
+    s2tile,
+    real_rows=False,
+    k2_compile=None,
+):
+    """Kernel-name guard.  stage2_names come from the profiler (None without it).
+
+    real_rows is checked on both levels: Stage1 by ``_rrows``, kernel2 by ``_rr_``
+    in its own (split-out) name, with ``_trf`` (token_ready) absent when on.
+    Without profiler names kernel2 falls back to the operator's compile config
+    ``k2_compile`` (``op._k2_compile``).
+    """
     problems = []
+    if ("_rrows" in stage1_name) != bool(real_rows):
+        problems.append(f"fused_stage1 real_rows={real_rows} mismatch: {stage1_name}")
     has, lacks = tile_fragments(tile)
     missing = [f for f in has if f not in stage1_name]
     if missing:
@@ -951,6 +977,15 @@ def check_fused_config(stage1_name, stage2_names, comm_quant, tile, s2tile):
     if extra:
         problems.append(f"fused_stage1 has {extra}, tile config {tile}")
     if stage2_names is None:
+        if k2_compile is not None:
+            k2_rr = bool(k2_compile.get("real_rows", False))
+            k2_tr = bool(k2_compile.get("token_ready", False))
+            if k2_rr != bool(real_rows) or (real_rows and k2_tr):
+                problems.append(
+                    f"kernel2 compile config real_rows={k2_rr} token_ready={k2_tr}, "
+                    f"want real_rows={bool(real_rows)}"
+                    + (" without token_ready" if real_rows else "")
+                )
         return problems
     # A fused stage2 kernel carries both names: megamoe_s2f_<k1>__<k2>.
     split = []
@@ -971,6 +1006,12 @@ def check_fused_config(stage1_name, stage2_names, comm_quant, tile, s2tile):
         problems.append(f"expected one megamoe_k2 kernel, got {k2}")
     elif ("_qr8" in k2[0]) != (comm_quant == "fp8"):
         problems.append(f"k2 rail fp8 mismatch: {k2[0]}")
+    # Match "_rr_" on the kernel2 name only: the fused name also holds Stage1's "_rrows".
+    if len(k2) == 1:
+        if ("_rr_" in k2[0]) != bool(real_rows):
+            problems.append(f"kernel2 real_rows={real_rows} mismatch: {k2[0]}")
+        elif real_rows and "_trf" in k2[0]:
+            problems.append(f"kernel2 real_rows with token_ready: {k2[0]}")
     k1 = [n for n in stage2_names if n.startswith("megamoe_k1")]
     want = (
         f"_t{s2tile['gemm2_bm']}x{s2tile['gemm2_bn']}x256_",
@@ -986,6 +1027,45 @@ def check_fused_config(stage1_name, stage2_names, comm_quant, tile, s2tile):
             f"(stage2 tile {s2tile}): {k1[0][:90]}"
         )
     return problems
+
+
+def rail_pair_row_patterns(mtpr, chunk, gpus_per_node=GPUS_PER_NODE):
+    """Per-rank row counts of the two-node rail-pair test patterns A and B.
+
+    Rail pair p is (rank p, rank p + gpus_per_node). Pattern A gives the eight
+    pairs (0,0), (0,M), (M,0), (1,M-1), (2,3), (C-1,C+1), (M//2,M//2), (M,M)
+    with M = mtpr and C the combine chunk rows: empty pairs, one-sided pairs,
+    extreme asymmetry, a short last chunk and full capacity. Pattern B swaps
+    each pair and rotates the pairs by one, so most ranks change their row
+    count between A and B. Every count is clamped to [0, mtpr].
+    """
+    m, c = int(mtpr), int(chunk)
+    pairs = [
+        (0, 0),
+        (0, m),
+        (m, 0),
+        (1, m - 1),
+        (2, 3),
+        (c - 1, c + 1),
+        (m // 2, m // 2),
+        (m, m),
+    ]
+    if gpus_per_node != len(pairs):
+        raise ValueError(
+            f"rail-pair patterns are defined for 8 GPUs per node, got {gpus_per_node}"
+        )
+    clamp = lambda v: max(0, min(m, int(v)))
+    pat_a = [(clamp(a), clamp(b)) for a, b in pairs]
+    swapped = [(b, a) for a, b in pat_a]
+    pat_b = [swapped[(p + 1) % len(swapped)] for p in range(len(swapped))]
+
+    def per_rank(pattern):
+        return [
+            pattern[r % gpus_per_node][r // gpus_per_node]
+            for r in range(2 * gpus_per_node)
+        ]
+
+    return per_rank(pat_a), per_rank(pat_b)
 
 
 class TuneLog(logging.Handler):
@@ -1723,6 +1803,39 @@ class Runner:
             "ok": value < threshold,
         }
 
+    def exact_zero(self, label, actual):
+        """Rank-max of max|actual| (non-finite counts as inf); passes only at 0."""
+        torch = self.torch
+        a = actual.float()
+        if a.numel() == 0:
+            value = 0.0
+        elif not bool(torch.isfinite(a).all()):
+            value = float("inf")
+        else:
+            value = float(a.abs().max())
+        worst = torch.tensor(value, dtype=torch.float64)
+        self.dist.all_reduce(worst, op=self.dist.ReduceOp.MAX)
+        value = float(worst.item())
+        return {"label": label, "rel_l2": value, "threshold": 0.0, "ok": value == 0.0}
+
+    def all_finite(self, label, actual):
+        """Rank-max count of non-finite elements; passes only at 0."""
+        torch = self.torch
+        bad = float((~torch.isfinite(actual.float())).sum().item())
+        worst = torch.tensor(bad, dtype=torch.float64)
+        self.dist.all_reduce(worst, op=self.dist.ReduceOp.MAX)
+        value = float(worst.item())
+        return {"label": label, "rel_l2": value, "threshold": 0.0, "ok": value == 0.0}
+
+    def full_output_checks(self, label, expected, actual, tokens, threshold=1e-2):
+        """Checks of a slice_output=False output that was poisoned with NaN before
+        the call: valid rows vs expected, the whole capacity finite, pad rows 0."""
+        return [
+            self.rel_l2(label, expected[:tokens], actual[:tokens], threshold),
+            self.all_finite(f"{label}_finite", actual),
+            self.exact_zero(f"{label}_pad_zero", actual[tokens:]),
+        ]
+
     def check_routes(self, shape, shared, fixture, cap):
         torch, epr = self.torch, shape.local_experts
         ids = shared.topk_ids.long()
@@ -1885,6 +1998,7 @@ class Runner:
                 comm_quant=args.comm_quant,
                 communicator=self.comm,
                 max_recv_routes_per_rank=args.max_recv_routes_per_rank,
+                real_rows=args.real_rows,
             )
             need = MegaMoEInternode.required_vmm_bytes(
                 **vmm_args, max_tok_per_rank=shape.tokens
@@ -1928,6 +2042,7 @@ class Runner:
             ),
             "mori_kernel": args.mori_kernel,
             "mori_config": reference.mori_config if reference is not None else None,
+            "real_rows": args.real_rows,
             "stage1_kernel": op.stage1_kernel_name,
             "stage1_tile": dict(op._s1_tile),
             "stage2_tile": stage2_tile(
@@ -2013,6 +2128,7 @@ class Runner:
                 if do_check:
                     replay_vs("after_timing", eager, 1e-2)
                     self.check_variable_rows(op, shared, res)
+                    self.check_rail_pair_rows(op, shared, res)
                     ok = all(c["ok"] for c in checks)
             res["ok"] = ok
             if self.rank == 0 and self.guard:
@@ -2022,6 +2138,8 @@ class Runner:
                     args.comm_quant,
                     res["stage1_tile"],
                     res["stage2_tile"],
+                    real_rows=args.real_rows,
+                    k2_compile=op._k2_compile,
                 )
         except RuntimeError as exc:
             exit_on_fatal_device_error(exc, self.rank)
@@ -2045,16 +2163,33 @@ class Runner:
         x[:tokens].copy_(shared.x[:tokens])
         ids[:tokens].copy_(shared.topk_ids[:tokens])
         weights[:tokens].copy_(shared.route_weights[:tokens])
-        expected = op.forward(x, weights, ids, slice_output=False).clone()
+        # The operator reuses one output buffer. Keep the reference, then poison
+        # the buffer so rows the variable call leaves unwritten cannot pass by
+        # holding the reference's (correct) values.
+        full = op.forward(x, weights, ids, slice_output=False)
+        expected = full.clone()
+        full.fill_(float("nan"))
         actual = op.forward(
             x[:tokens], weights[:tokens], ids[:tokens], slice_output=False
         )
         torch.cuda.synchronize(self.device)
-        res["checks"].append(
-            self.rel_l2("variable_rows_full_output", expected, actual, 1e-2)
+        res["checks"].extend(
+            self.full_output_checks(
+                "variable_rows_full_output", expected, actual, tokens, 1e-2
+            )
         )
         res["rank_input_rows"] = self.gather(tokens)
         q, scales = op.quantize(x[:tokens])
+        full.fill_(float("nan"))
+        actual = op.forward_prequant(
+            q, scales, weights[:tokens], ids[:tokens], slice_output=False
+        )
+        torch.cuda.synchronize(self.device)
+        res["checks"].extend(
+            self.full_output_checks(
+                "variable_rows_prequant_full_output", expected, actual, tokens, 1e-2
+            )
+        )
         for label, call in (
             (
                 "variable_rows",
@@ -2076,6 +2211,27 @@ class Runner:
                     self.rel_l2(f"{label}_replay{replay}", expected[:tokens], out, 1e-2)
                 )
             del graph
+
+        # Variable rows into the full output under graph replay: poison the
+        # whole capacity before each replay.
+        graph, out = capture_graph(
+            torch,
+            dist,
+            lambda: op.forward(
+                x[:tokens], weights[:tokens], ids[:tokens], slice_output=False
+            ),
+            self.device,
+        )
+        for replay in range(2):
+            out.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize(self.device)
+            res["checks"].extend(
+                self.full_output_checks(
+                    f"variable_rows_full_replay{replay}", expected, out, tokens, 1e-2
+                )
+            )
+        del graph
 
         # Every rank may be empty simultaneously. Poison the complete output
         # before replay so an empty return cannot hide unwritten capacity rows.
@@ -2109,6 +2265,86 @@ class Runner:
                     self.rel_l2(f"{label}_replay{replay}", zeros, out, 1e-2)
                 )
             del graph
+
+    def check_rail_pair_rows(self, op, shared, res):
+        """Rail pairs with different row counts on one instance (EP16 only).
+
+        Every expected output is computed first (padded input, capacity call)
+        and cloned, then the variable-row calls run back to back, so no
+        interleaved reference forward changes the tested generation parity.
+        Each call poisons the full output with NaN first.
+        """
+        torch, dist = self.torch, self.dist
+        if EP_SIZE != 2 * GPUS_PER_NODE:
+            res["rail_pair_rows_skipped"] = (
+                f"world_size {EP_SIZE} != {2 * GPUS_PER_NODE}"
+            )
+            self.log(
+                f"[FUSED_CHECK] rail_pair_rows skipped: {res['rail_pair_rows_skipped']}"
+            )
+            return
+        rows_a, rows_b = rail_pair_row_patterns(op.mtpr, op._chunk_tokens)
+        res["rail_pair_rows"] = {"chunk": op._chunk_tokens, "A": rows_a, "B": rows_b}
+        self.log(
+            f"[FUSED_CHECK] rail_pair_rows chunk={op._chunk_tokens} A={rows_a} B={rows_b}"
+        )
+        cases = {}
+        for name, rows in (("A", rows_a), ("B", rows_b)):
+            tokens = rows[self.rank]
+            x = torch.zeros_like(shared.x)
+            ids = torch.full_like(shared.topk_ids, -1)
+            weights = torch.zeros_like(shared.route_weights)
+            x[:tokens].copy_(shared.x[:tokens])
+            ids[:tokens].copy_(shared.topk_ids[:tokens])
+            weights[:tokens].copy_(shared.route_weights[:tokens])
+            cases[name] = (tokens, x, ids, weights)
+        expected = {}
+        for name, (tokens, x, ids, weights) in cases.items():
+            full = op.forward(x, weights, ids, slice_output=False)
+            expected[name] = full.clone()
+        out_buf = full  # the operator's one output buffer (every call returns it)
+        torch.cuda.synchronize(self.device)
+        dist.barrier()
+
+        def variable_call(name):
+            tokens, x, ids, weights = cases[name]
+            return lambda: op.forward(
+                x[:tokens], weights[:tokens], ids[:tokens], slice_output=False
+            )
+
+        def check(label, name, out):
+            torch.cuda.synchronize(self.device)
+            res["checks"].extend(
+                self.full_output_checks(
+                    f"rail_pair_rows_{label}", expected[name], out, cases[name][0], 1e-2
+                )
+            )
+
+        def eager(label, name):
+            out_buf.fill_(float("nan"))
+            check(label, name, variable_call(name)())
+
+        for step, name in enumerate(("A", "B", "A")):
+            eager(f"eager{step}_{name}", name)
+
+        graphs = {}
+        for name in ("A", "B"):
+            graphs[name] = capture_graph(torch, dist, variable_call(name), self.device)
+
+        def replay(label, name):
+            graph, out = graphs[name]
+            out.fill_(float("nan"))
+            graph.replay()
+            check(label, name, out)
+
+        replay("replay0_A", "A")
+        replay("replay1_B", "B")
+        eager("eager3_A", "A")
+        replay("replay2_A", "A")
+        replay("replay3_B", "B")
+        graphs.clear()
+        torch.cuda.synchronize(self.device)
+        dist.barrier()
 
     def run_smallop(self, shape, path, fixture):
         res = {
@@ -2427,7 +2663,7 @@ def main(argv=None):
         f"[CONFIG] network={args.network} shape={net} tpr={args.tprs} "
         f"fixtures={args.fixtures} paths={sorted(args.paths)} "
         f"timing={sorted(args.timing) or 'none'} check={args.check} "
-        f"comm_quant={args.comm_quant} set={args.env_set}"
+        f"comm_quant={args.comm_quant} real_rows={args.real_rows} set={args.env_set}"
     )
     try:
         failed = runner.run()

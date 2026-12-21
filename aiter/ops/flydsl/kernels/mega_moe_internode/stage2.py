@@ -62,7 +62,7 @@ from .communication import RailGda
 from .communication import ccqe_enabled as _rail_ccqe
 from .gemm import gemm2_compute_v2, issue_a_load_lds_dt, kStages
 from .gemm2_pipe import gemm2_compute_pipe
-from .layout import MAX_FUSED_MODEL_DIM
+from .layout import MAX_FUSED_MODEL_DIM, RDY_TAG_BITS
 from .mega_moe_internode_config import GEMM2_BNS
 
 # Keep constexpr and runtime guards separate (local SIM102/SIM114 exemptions).
@@ -1638,6 +1638,9 @@ def compile_stage2_node_combine(
     recv_overflow_off: int = 0,
     recv_overflow_plane: int = 0,
     forward_status_off: int = 0,
+    real_rows: bool = False,
+    rdy_off=None,
+    rdy_plane=None,
 ):
     """Build kernel2's body for a 512-thread (8-wave) CTA.
 
@@ -1665,6 +1668,20 @@ def compile_stage2_node_combine(
         raise ValueError("rank must belong to the Stage2 node topology")
     if NODES != 2 and token_ready:
         raise NotImplementedError("multi-node Stage2 uses fixed-order rail")
+    if real_rows and (NODES != 2 or token_ready):
+        # The token-ready helpers count the caller's own rows, not the pair max.
+        raise NotImplementedError("real_rows needs two nodes and no token_ready")
+    if real_rows:
+        # The peer's row count is read from Stage1's rail ready word (region
+        # remote_chunk_ready). A missing address would silently read the wrong word.
+        if buffer_regions:
+            if (1, "remote_chunk_ready") not in region_indices:
+                raise ValueError("real_rows needs the Stage1 remote_chunk_ready region in buffer_regions")
+        elif rdy_off is None or rdy_plane is None:
+            raise ValueError("real_rows on a single window needs rdy_off and rdy_plane "
+                             "(Stage1 remote_chunk_ready window offset and parity plane bytes)")
+        elif int(rdy_off) < 0 or int(rdy_plane) <= 0:
+            raise ValueError("real_rows needs rdy_off >= 0 and rdy_plane > 0")
     if epoch_off <= 0 or len(parity_planes) != 8:
         raise ValueError("kernel2 needs the epoch_gate offset and eight parity_planes")
 
@@ -1805,6 +1822,7 @@ def compile_stage2_node_combine(
     _POLL32 = comm.load_i32_global_system_relaxed
     kernel_name = (
         f"megamoe_k2_h{HIDDEN}_t{MAX_TOKENS}_k{TOPK}"
+        + ("_rr" if real_rows else "")
         + ("_cra" if CREDIT_ASYNC else "") + "_la" + ("_cnw" if CREDIT_NOWAIT else "")
         + ("_qd" if QPDED else "")
         + ("_crp" if CRPAR else "")
@@ -1907,6 +1925,29 @@ def compile_stage2_node_combine(
             # Single fused kernel: Stage1 handed the generation over in registers.
             generation = gen_value
             _par = generation & fx.Int64(1)
+        if const_expr(real_rows):
+            # REAL_ROWS (stage1.py): local_tokens is this rank's row count; the aligned
+            # peer's arrives in Stage1's rail ready word (generation << RDY_TAG_BITS |
+            # rows), which Stage1 has already waited for. Both GPUs of a rail pair take
+            # the same max, so chunk counts (QP posts, ready words, Phase 3 waits) agree
+            # on both sides and only ceil(max / CHUNK) chunks of the remote plane cross
+            # the rail.
+            if const_expr(bool(buffer_regions)):
+                _rdy_ptr = region_local_address(arena_ptr, region_indices[1, "remote_chunk_ready"], _par)
+            else:
+                _rdy_ptr = arena_ptr + fx.Int64(rdy_off) + _par * fx.Int64(rdy_plane)
+            _rdy_v = fx.Int64(comm.load_i64_global_system_relaxed(_rdy_ptr))
+            _peer_rows = fx.Int32(rocdl.readfirstlane(
+                T.i32, fx.Int32(_rdy_v & fx.Int64((1 << RDY_TAG_BITS) - 1)).ir_value()))
+            local_tokens = (_peer_rows > local_tokens).select(_peer_rows, local_tokens)
+            # Both GPUs of the pair may have 0 rows. Keep one row so total_chunks >= 1
+            # (the work split divides by it). Both sides clamp the same max, so they
+            # still agree. The pad row has zero masks on both nodes (padded local
+            # record, T0 clears the remote plane past the peer's rows), so it reduces
+            # to zeros and returns zeros; output row 0 is written as 0 by Phase 3 and
+            # the pad zeroing below starts at this clamped local_tokens, so the
+            # slice_output contract (rows [0, tokens), zero pad rows) is unchanged.
+            local_tokens = (local_tokens > fx.Int32(0)).select(local_tokens, fx.Int32(1))
         inbox_ptr = _s2_local(arena_ptr, "plane_slot_inbox", inbox_off, parity_planes[0], _par)
         mask_ptr = _s2_local(arena_ptr, "node_dest_slot_mask", slot_mask_off, parity_planes[1], _par)
         accum_ptr = _s2_local(arena_ptr, "node_accumulator", accumulator_off, parity_planes[2], _par)
@@ -2545,6 +2586,17 @@ def compile_stage2_node_combine(
                             comm.atomic_add_agent(
                                 arg_scratch + fx.Int64(S_FINAL) * fx.Int64(4),
                                 fx.Int32(0) - local_tokens)
+          if const_expr(real_rows):
+              # Rows past both GPUs' real rows were not merged: zero them, so the
+              # capacity view (slice_output=False) keeps its zero pad rows.
+              _zero_dw = (fx.Int32(MAX_TOKENS) - local_tokens) * fx.Int32(HIDDEN // 8)
+              _zero_v = fx.Vector.from_elements([fx.Int32(0)] * 4, fx.Int32)
+              if is_worker:
+                  for _zi in range(wbx * fx.Int32(THREADS) + tx, _zero_dw,
+                                   wgrid * fx.Int32(THREADS)):
+                      buffer_ops.buffer_store(
+                          _zero_v, out_rsrc,
+                          local_tokens * fx.Int32(HIDDEN // 2) + _zi * fx.Int32(4))
           fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
           gpu.barrier()
           # Finalization: exchange return_consumed credits.

@@ -39,6 +39,10 @@ from dataclasses import dataclass
 import torch
 
 MAX_FUSED_TOKENS_PER_RANK = 16384
+# REAL_ROWS (stage1.py): the Stage1 rail ready word carries generation << RDY_TAG_BITS
+# | rows; Stage1 (writer, T0/fan2 readers) and kernel2 (reader) share this width.
+RDY_TAG_BITS = 16
+assert MAX_FUSED_TOKENS_PER_RANK < 1 << RDY_TAG_BITS
 MAX_FUSED_MODEL_DIM = 8192
 MAX_PACKED_SOURCE_CAPACITY = (1 << 24) - 1
 MAX_BUFFER_ADDRESSABLE_BYTES = 1 << 32
@@ -1068,6 +1072,7 @@ __all__ = [
     "MAX_FUSED_MODEL_DIM",
     "MAX_FUSED_TOKENS_PER_RANK",
     "MAX_PACKED_SOURCE_CAPACITY",
+    "RDY_TAG_BITS",
     "ArenaRegion",
     "Stage1ArenaLayout",
     "Stage1ArenaRegion",
