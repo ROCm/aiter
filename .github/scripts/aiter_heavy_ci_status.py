@@ -35,7 +35,9 @@ HEAVY_SUCCESS_JOB_PREFIXES = (
 )
 TRITON_LABELS = {"ci:triton-300x", "ci:triton-355"}
 TRITON_PATH_PREFIXES = (
+    "aiter/aot/triton/",
     "aiter/ops/triton/",
+    "aiter/utility/triton/",
     "op_tests/triton_tests/",
     "op_tests/op_benchmarks/triton/",
 )
@@ -43,10 +45,12 @@ TRITON_PATHS = {
     ".github/requirements/triton-test.txt",
     ".github/scripts/build_aiter_triton.sh",
     ".github/scripts/download_triton_wheel.sh",
+    ".github/scripts/ensure_zstd.sh",
     ".github/scripts/install_triton.sh",
     ".github/scripts/select_triton_tests.py",
     ".github/scripts/split_tests.sh",
     ".github/scripts/verify_triton_pin.py",
+    ".github/workflows/ci-config.yaml",
     ".github/workflows/prepare-triton-wheel.yaml",
     ".github/workflows/triton-test.yaml",
 }
@@ -357,18 +361,19 @@ def post_status(
 ) -> None:
     statuses = api.request(f"commits/{sha}/statuses?per_page=100")
     description = description[:140]
-    existing = next(
-        (
-            status
-            for status in statuses
-            if status.get("context") == CONTEXT
-            and status.get("state") == state
-            and status.get("description") == description
-            and status.get("target_url") == target_url
-        ),
-        None,
+    # The API lists statuses newest first, and only the newest one for a context
+    # counts. Skip the write only when that one already says the same thing: an
+    # identical older status (e.g. a success later overwritten by pending) must
+    # not stop the head from being set back to it.
+    latest = next(
+        (status for status in statuses if status.get("context") == CONTEXT), None
     )
-    if existing:
+    if (
+        latest
+        and latest.get("state") == state
+        and latest.get("description") == description
+        and latest.get("target_url") == target_url
+    ):
         return
     api.request(
         f"statuses/{sha}",

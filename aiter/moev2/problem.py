@@ -19,6 +19,7 @@ import torch
 
 from aiter import ActivationType, QuantType, dtypes
 from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.moe_limits import activation_clamp, caller_swiglu_limit
 
 from .shapes import get_padded_M
 
@@ -101,6 +102,10 @@ _ACT_BY_KIND = {name.lower(): m for name, m in ActivationType.__members__.items(
 
 @dataclass(frozen=True)
 class ActSpec:
+    """`swiglu_limit`: the value the activation clamps at, None for no clamp
+    (`moe_limits.activation_clamp` of the caller's limit: a Swiglu clamps at 7.0 unless
+    the caller's limit is inf or another value)."""
+
     kind: str  # ActivationType name in lower case: "silu", "gelu", "swiglu", ...
     swiglu_limit: float | None = None
     situ_beta: float | None = None
@@ -186,6 +191,10 @@ class FrozenMap(Mapping):
     def __hash__(self):
         return self._hash
 
+    def __reduce__(self):
+        # Rebuilt, not restored: `_hash` hashes strings, which differ per process.
+        return type(self), (self._items,)
+
     def __eq__(self, other):
         return isinstance(other, FrozenMap) and self._items == other._items
 
@@ -268,13 +277,14 @@ class MoeProblem:
     result. `tuned_table`: a dedicated tuned table (FHMoE's), with its own key columns.
     `block_size_M`: the sort block the caller fixes. `disable_inline_sort`,
     `exclude_mxmoe`: legacy's internal switches that keep a lookup off the tuned
-    inline-sort or MXMOE rows. From legacy's other key arguments (`config_file`,
-    `block_size_M`, `_disable_inline_sort`, `_exclude_mxmoe`). With or without one the
-    MoE computes the same thing; what changes is which table, block size or kernels
-    are used. A segment that did not know an extra would silently disobey it, so
-    matching is closed by name as well: a segment must list every extra the problem
-    sets (`Cap.extras`) and honor its value; `block_size_M`, which every segment
-    takes at launch, is listed for all (`segments.base.LAUNCH_EXTRAS`).
+    inline-sort or MXMOE rows (`exclude_mxmoe` only on per_1x32 keys: legacy reads it
+    checking an MXMOE row, which no other key has). From legacy's other key arguments
+    (`config_file`, `block_size_M`, `_disable_inline_sort`, `_exclude_mxmoe`). With or
+    without one the MoE computes the same thing; what changes is which table, block
+    size or kernels are used. A segment that did not know an extra would silently
+    disobey it, so matching is closed by name as well: a segment must list every extra
+    the problem sets (`Cap.extras`) and honor its value; `block_size_M`, which every
+    segment takes at launch, is listed for all (`segments.base.LAUNCH_EXTRAS`).
 
     Call facts (`call`, `CallFacts`): what this call's tensors or the environment
     allow, which legacy reads on every call after its cached lookup. The exact output
@@ -479,6 +489,7 @@ class MoeProblem:
         _exclude_mxmoe=False,
         _has_input_activation_scales=False,
         has_global_scale=False,
+        _exclude_flydsl_blockscale=False,
         block_size_M=None,
         *,
         arch: str,
@@ -505,11 +516,13 @@ class MoeProblem:
             extras["tuned_table"] = config_file
         if _disable_inline_sort:
             extras["disable_inline_sort"] = True
-        if _exclude_mxmoe:
+        q_type = QuantType(q_type)
+        if _exclude_mxmoe and q_type == QuantType.per_1x32:
             extras["exclude_mxmoe"] = True
+        if _exclude_flydsl_blockscale:
+            extras["exclude_flydsl_blockscale"] = True
         if block_size_M is not None:
             extras["block_size_M"] = int(block_size_M)
-        q_type = QuantType(q_type)
         return cls(
             arch=arch,
             cu_num=cu_num,
@@ -520,7 +533,9 @@ class MoeProblem:
             w2=scale_spec(q_type, q_dtype_w),
             activation=ActSpec(
                 ActivationType(activation).name.lower(),
-                swiglu_limit=swiglu_limit,
+                swiglu_limit=activation_clamp(
+                    ActivationType(activation), swiglu_limit, bool(use_g1u1)
+                ),
                 situ_beta=situ_beta,
                 situ_linear_beta=situ_linear_beta,
             ),
@@ -565,7 +580,7 @@ class MoeProblem:
             "has_stage2_bias": "bias2" in self.features,
             "situ_beta": act.situ_beta,
             "situ_linear_beta": act.situ_linear_beta,
-            "swiglu_limit": act.swiglu_limit,
+            "swiglu_limit": caller_swiglu_limit(act.activation, act.swiglu_limit),
             "opus_weights_shuffled": self.fully_shuffled,
             "gate_up_interleave": layout.gate_up_interleave,
             "config_file": self.extras.get("tuned_table"),
@@ -578,6 +593,9 @@ class MoeProblem:
             "_exclude_mxmoe": bool(self.extras.get("exclude_mxmoe")),
             "_has_input_activation_scales": "a1_scale" in self.features,
             "has_global_scale": "global_scale" in self.features,
+            "_exclude_flydsl_blockscale": bool(
+                self.extras.get("exclude_flydsl_blockscale")
+            ),
             "block_size_M": self.extras.get("block_size_M"),
         }
         return args, kwargs
