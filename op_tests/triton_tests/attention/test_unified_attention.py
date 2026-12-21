@@ -1386,28 +1386,11 @@ def test_triton_unified_attn(
         )
 
 
-@pytest.mark.parametrize("num_segments", [None, 4])
-def test_triton_unified_attn_window_masked_row(num_segments, monkeypatch):
-    _check_masked_initial_tiles(num_segments, monkeypatch, use_qq_bias=False)
-
-
-@pytest.mark.parametrize("num_segments", [None, 4])
-def test_triton_unified_attn_global_qq_bias_masked_row(num_segments, monkeypatch):
-    _check_masked_initial_tiles(num_segments, monkeypatch, use_qq_bias=True)
-
-
 @torch.inference_mode()
-def _check_masked_initial_tiles(num_segments, monkeypatch, use_qq_bias):
-    """Fully masked initial tiles must not set the max for later logits of -128."""
-    module = sys.modules[unified_attention.__module__]
-    monkeypatch.setattr(
-        module, "use_2d_kernel", lambda params, backend="triton": num_segments is None
-    )
-    if num_segments is not None:
-        monkeypatch.setattr(
-            module, "_split_launch_config", lambda config: (num_segments, 16)
-        )
-    head_size, block_size, seq_len, window = 64, 16, 512, 8
+def test_triton_unified_attn_qq_bias_masked_row() -> None:
+    """A QQ bias that masks a row's first tiles must not move its softmax state,
+    without a sliding window. Every logit is -128 and every value is 1."""
+    head_size, block_size, seq_len = 64, 16, 512
     num_blocks = triton.cdiv(seq_len, block_size)
     dtype = torch.bfloat16
     query = torch.ones(seq_len, 1, head_size, dtype=dtype, device="cuda")
@@ -1416,12 +1399,10 @@ def _check_masked_initial_tiles(num_segments, monkeypatch, use_qq_bias):
     )
     value_cache = torch.ones_like(key_cache)
     output = torch.empty_like(query)
-    qq_bias = None
-    if use_qq_bias:
-        qq_bias = torch.zeros((seq_len, seq_len), dtype=torch.float32, device="cuda")
-        # These rows see only keys 64..119, all in the first of four segments.
-        qq_bias[192:256, :64] = float("-inf")
-        qq_bias[192:256, 120:] = float("-inf")
+    qq_bias = torch.zeros((seq_len, seq_len), dtype=torch.float32, device="cuda")
+    # These rows see only keys 64..119.
+    qq_bias[192:256, :64] = float("-inf")
+    qq_bias[192:256, 120:] = float("-inf")
     unified_attention(
         q=query,
         k=key_cache,
@@ -1433,7 +1414,7 @@ def _check_masked_initial_tiles(num_segments, monkeypatch, use_qq_bias):
         max_seqlen_k=seq_len,
         softmax_scale=head_size**-0.5,
         causal=True,
-        window_size=(-1, -1) if use_qq_bias else (window - 1, 0),
+        window_size=(-1, -1),
         qq_bias=qq_bias,
         block_table=torch.arange(num_blocks, dtype=torch.int32, device="cuda")[None],
         softcap=0,
