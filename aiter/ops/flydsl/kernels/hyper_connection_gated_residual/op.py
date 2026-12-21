@@ -23,12 +23,14 @@ from .common import (
     check_hidden,
     check_norm_weight,
     check_tensor,
+    is_skinny_only_arch,
     merge_down_inject,
     require_supported_arch,
     split_down_inject,
     stream_scope,
 )
 from .k1 import (
+    _SKINNY_TWO_KERNEL,
     DECODE_MAX_M,
     _build_combine_rms,
     _k1_combine_norm_down,
@@ -166,11 +168,11 @@ def _k1_then_k2(
         block_input = residual.new_empty(0, hidden // hc_count)
         inj_next = residual.new_empty(0, hc_count) if need_inj else None
         return r2, block_input, inj_next
-    # The skinny path avoids row padding and requires the folded down weight.
-    # Limit it to DECODE_MAX_M because each lane holds one accumulator per row;
-    # shapes its builders cannot tile use the tiled path.
+    # The skinny path avoids row padding. Limit it to DECODE_MAX_M because each
+    # lane holds one accumulator per row; shapes its builders cannot tile use
+    # the tiled path. Only the two-kernel schedule takes an unfolded weight.
     if (
-        fold_w
+        (fold_w or _SKINNY_TWO_KERNEL)
         and tokens <= DECODE_MAX_M
         and skinny_decode_supported(hidden, w_down_merged.shape[0], hc_count, lowrank)
     ):
@@ -186,6 +188,13 @@ def _k1_then_k2(
             eps,
             need_inj,
             stream=stream,
+            fold_w=fold_w,
+        )
+    if is_skinny_only_arch():
+        raise NotImplementedError(
+            f"tokens={tokens}, hidden={hidden}, n_pad={w_down_merged.shape[0]}, "
+            f"lowrank={lowrank}, fold_w={fold_w}: no skinny decode kernel; this "
+            "architecture has no tiled path, use the Triton chain"
         )
     # GEMM stages use a padded row count while the combine prologue reads only
     # real tokens. K1-to-K2 buffers retain the padded shape until the final slice.
@@ -247,7 +256,7 @@ def flydsl_gr_two_stage_combine_and_mix(
     :func:`fold_norm_weight`) to keep the fold off the timed path, or let this
     build it. ``fold_w=False`` (default) applies the affine inside K1.
     """
-    require_supported_arch()
+    require_supported_arch(skinny=True)
     lowrank = w_down.shape[0]
     need_inj = w_inject is not None
     ctx, stream = stream_scope(stream, residual.device)
@@ -299,7 +308,7 @@ def flydsl_gr_two_stage_mix(
     Returns ``(residual, block_input, inj_next)``. The kernels skip the combine,
     so no block output or injection is read and no ``r2`` copy is written.
     """
-    require_supported_arch()
+    require_supported_arch(skinny=True)
     lowrank = w_down.shape[0]
     need_inj = w_inject is not None
     ctx, stream = stream_scope(stream, residual.device)

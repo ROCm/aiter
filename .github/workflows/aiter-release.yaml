@@ -184,7 +184,7 @@ jobs:
     steps:
       - name: Checkout aiter repo
         if: ${{ matrix.build_enabled }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0  # Fetch all history and tags for version generation
 
@@ -262,6 +262,15 @@ jobs:
           --name aiter_build_${{ matrix.python_version }} \
           ${{ env.BUILD_DOCKER_IMAGE }} \
           sleep infinity
+
+      - name: Configure Git workspace trust
+        if: ${{ matrix.build_enabled }}
+        run: |
+          set -e
+          docker exec \
+          -w /workspace \
+          aiter_build_${{ matrix.python_version }} \
+          git config --global --add safe.directory /workspace
 
       - name: Install Dependencies (legacy rocm/pytorch image)
         if: ${{ matrix.build_enabled && env.USE_MANYLINUX != 'true' }}
@@ -444,8 +453,8 @@ jobs:
                 export ROCM_PATH="${ROCM_HOME}"
                 export PATH="$(python -m rocm_sdk path --bin):${PATH}"
                 echo "Using pip ROCm SDK: ROCM_HOME=${ROCM_HOME}"
-                # install_triton.sh has no triton builds for pip ROCm SDKs; keep
-                # the triton that torch pins (e.g. 3.8.0+git...rocm10.0.0).
+                # Keep the triton that the SDK torch pins (e.g. 3.8.0+git...rocm10.0.0)
+                # instead of replacing it with the aiter triton build.
                 export AITER_USE_SYSTEM_TRITON=1
               fi
               python --version
@@ -574,7 +583,7 @@ jobs:
 
       - name: Upload whl file as artifact
         if: ${{ matrix.build_enabled }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: aiter-whl-packages-py${{ matrix.python_version }}${{ env.ARTIFACT_SUFFIX != '' && format('-{0}', env.ARTIFACT_SUFFIX) || '' }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: dist/*.whl
@@ -598,22 +607,11 @@ jobs:
             ls -lh dist/*.whl | awk '{print "- " $9}' >> $GITHUB_STEP_SUMMARY || true
           fi
 
-      - name: Configure AWS credentials
+      - name: Setup AWS CLI
         if: ${{ matrix.build_enabled && env.RELEASE_TYPE != 'none' && github.repository_owner == 'ROCm' && !github.event.pull_request.head.repo.fork }}
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: ./.github/actions/setup-aws-cli
         with:
-          aws-region: us-east-1
           role-to-assume: arn:aws:iam::661452401056:role/framework-aiter-${{ env.RELEASE_TYPE }}
-
-      - name: Install AWS CLI
-        if: ${{ matrix.build_enabled && env.RELEASE_TYPE != 'none' && github.repository_owner == 'ROCm' && !github.event.pull_request.head.repo.fork }}
-        run: |
-          if ! command -v aws &> /dev/null; then
-            curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
-            unzip -q awscliv2.zip
-            sudo ./aws/install
-            rm -rf awscliv2.zip aws
-          fi
 
       - name: Upload wheels to S3 staging
         if: ${{ matrix.build_enabled && env.RELEASE_TYPE != 'none' && github.repository_owner == 'ROCm' && !github.event.pull_request.head.repo.fork }}
@@ -641,7 +639,7 @@ jobs:
       wheel_names: ${{ steps.collect-wheels.outputs.wheel_names }}
     steps:
       - name: Download all wheel artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         timeout-minutes: 30
         with:
           pattern: aiter-whl-packages-py*
