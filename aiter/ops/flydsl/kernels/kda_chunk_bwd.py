@@ -2385,8 +2385,14 @@ def compile_dhu_mfma(
     )
     assert not mixed or (parts and wave_local and num_xcds == 1)
     narrow = wave_local and bv == 16
+    # The standalone narrow grid leaves most CUs empty on an imbalanced
+    # pack. Use two four-wave teams per V tile, one per K half.
+    teams = narrow and not (
+        parts or use_initial_state or use_final_state_gradient or transpose_state
+    )
+    threads = NUM_THREADS * (2 if teams else 1)
     VEC = 4 if narrow or VN is fx.Float32 else 8
-    NE = bv * K // NUM_THREADS  # 16 state cells per thread
+    NE = bv * K // threads
 
     @fx.struct
     class Smem:
@@ -2468,7 +2474,8 @@ def compile_dhu_mfma(
         s_cq = _lds(lds.c_q.peek(), BT * ldb)
         s_gl = _lds(lds.gl.peek(), K)
         cq_tile = fx.make_view(fx.get_iter(s_cq), fx.make_layout((BT, bv), (ldb, 1)))
-        mma = _Mma(tid)
+        mma = _Mma(tid % NUM_THREADS if teams else tid)
+        k_base = (tid // NUM_THREADS) * 64 if teams else 0
 
         state_v = _flat(dht, fx.Int64(i_bh) * (K * V))
         h0_v = _flat(dh0, fx.Int64(i_bh) * (K * V))
@@ -2482,11 +2489,13 @@ def compile_dhu_mfma(
         # round trip.
         c_rows = mma.thr.partition_C(fx.make_view(0, fx.make_layout((64, bv), (1, 0))))
         c_cols = mma.thr.partition_C(fx.make_view(0, fx.make_layout((64, bv), (0, 1))))
-        NC = NE // 2
+        NC = NE if teams else NE // 2
         st_row = [fx.get_scalar(c_rows[e]) for e in range_constexpr(NC)]
         st_col = [fx.get_scalar(c_cols[e]) for e in range_constexpr(NC)]
 
         def cell(e):
+            if const_expr(teams):
+                return k_base + st_row[e], st_col[e]
             return 64 * (e // NC) + st_row[e % NC], st_col[e % NC]
 
         init = []
@@ -2500,14 +2509,14 @@ def compile_dhu_mfma(
         # The kg / qg / w tiles of the next chunk (in time order, the previous
         # one) are loaded into registers while the current chunk computes, so
         # the serial chunk chain does not wait on their global loads.
-        NVT = BT * (K // 8) // NUM_THREADS  # 128-bit loads per thread per tile
+        NVT = BT * (K // 8) // threads  # 128-bit loads per thread per tile
         cp8 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.BFloat16)
 
         def tile_coord(e, transpose):
             """(row, 8-column group) of this thread's e-th vector of a tile.
 
-            A thread holds 4 rows (e < 4) of one 8-column group, so the
-            transposed LDS write packs its 4 rows per column into one b64 and
+            A thread holds 4 rows (2 with two teams) of one 8-column group, so the
+            transposed LDS write packs its rows per column into one b64 (b32) and
             the row-major one writes each row as one b128. Row-major (kg): 16
             lanes cover one row's 16 column groups. Transposed (qg / w): a
             half wave covers 8 row groups x 4 column groups and the other half
@@ -2568,11 +2577,18 @@ def compile_dhu_mfma(
             vals = [fx.Vector(vecs[e]) for e in range(NVT)]
             if const_expr(transpose):
                 for p in range_constexpr(8):
-                    _lds_st_bf16(
-                        dst,
-                        (cv_ * 8 + p) * ld_dst + t_,
-                        [vals[e][p] for e in range(NVT)],
-                    )
+                    off = (cv_ * 8 + p) * ld_dst + t_
+                    if const_expr(teams):
+                        atom = fx.make_copy_atom(fx.UniversalCopy32b(), BF)
+                        frag = fx.make_rmem_tensor(2, BF)
+                        pair = [vals[0][p], vals[1][p]]
+                        frag.store(fx.Vector.from_elements(pair, dtype=BF))
+                        v2 = fx.make_view(
+                            fx.get_iter(dst) + off, fx.make_layout((1, 2), (2, 1))
+                        )
+                        fx.copy(atom, frag, fx.slice(v2, (0, None)))
+                    else:
+                        _lds_st_bf16(dst, off, [vals[e][p] for e in range(NVT)])
             else:
                 for e in range_constexpr(NVT):
                     _lds_st_bf16(
@@ -2628,58 +2644,38 @@ def compile_dhu_mfma(
             row = fx.Int64(row0 + t0_ + nv_ - 1)
             return ldg(_flat(g, (row * H + fx.Int64(h)) * K), tid % K, fx.Float32)
 
+        def team_vt(it_, ahead=False):
+            # Both teams use the same [64, 16] coordinates. Only team 0
+            # needs dv; only team 1 publishes do to the entire workgroup.
+            _, nv_ = _chunk(it_, T_loc)
+            t_, cv_ = vt_coord(0)
+            row = v_rows[0] if ahead else _sel(t_ < nv_, t_, 0)
+            frag = fx.make_rmem_tensor(4, BF)
+            if tid < NUM_THREADS:
+                fx.copy(cpv, fx.slice(vt_view(dv, it_), (row, cv_, None)), frag)
+            else:
+                fx.copy(cpv, fx.slice(vt_view(do, it_), (row, cv_, None)), frag)
+            return [frag.load()]
+
         def prefetch(it_):
             return (
                 tile_regs(kg, it_, False)
                 + tile_regs(qg, it_, True)
                 + tile_regs(w, it_, True)
-                + vt_regs(do, it_)
-                + vt_regs(dv, it_)
+                + (team_vt(it_) if teams else vt_regs(do, it_) + vt_regs(dv, it_))
                 + [gl_reg(it_)]
             )
 
-        NPF = 3 * NVT + 2 * NDV + 1
-        it_first = _sel(NT > 0, NT - 1, fx.Int32(0))
-        for i, st in range(0, NT, 1, init=init + prefetch(it_first)):
-            it = NT - 1 - fx.Int32(i)
-            t0, nvalid = _chunk(it, T_loc)
-            gpu.barrier()
-            dh_v = _flat(dh, ((fx.Int64(boh + it)) * H + fx.Int64(h)) * (K * V))
-            for e in range_constexpr(NE):
-                kk, cc = cell(e)
-                stg(dh_v, kk * V + v0 + cc, st[e], KN)
-                lds_st(s_dhT, cc * LDK + kk, st[e], BF)
-            pf = st[NE:]
-            tile_store(pf[0:NVT], it, s_kg, LDQ, False)
-            tile_store(pf[NVT : 2 * NVT], it, s_qgT, LDT, True)
-            tile_store(pf[2 * NVT : 3 * NVT], it, s_wT, LDT, True)
-            do_r = pf[3 * NVT : 3 * NVT + NDV]
-            dv_r = pf[3 * NVT + NDV : 3 * NVT + 2 * NDV]
+        def publish_do(vt_r, nvalid):
             for e in range_constexpr(NDV):
                 t_, cv_ = vt_coord(e)
                 ok = t_ < nvalid
-                vals = fx.Vector(do_r[e])
+                vals = fx.Vector(vt_r[e])
                 for p in range_constexpr(VEC):
                     x = vals[p] if VN is fx.Float32 else vals[p].to(fx.Float32)
                     lds_st(s_doT, (cv_ * VEC + p) * LDT + t_, _sel(ok, x, _zero()), BF)
-            if tid < K:
-                # All V columns use the same fp32 decay. Compute it before
-                # the products rather than on the recurrent update edge.
-                gl = fx.Float32(pf[NPF - 1])
-                lds_st(s_gl, tid, _decay(gl) if wave_local else gl)
-            it_next = (it > 0).select(it - 1, 0)
-            # dv is still read below, so its next tile is loaded after the
-            # dv2 pass: loaded now it would need other registers and a copy
-            # at the loop edge, and that copy waits for every load in flight.
-            pf_next = (
-                tile_regs(kg, it_next, False, True)
-                + tile_regs(qg, it_next, True, True)
-                + tile_regs(w, it_next, True, True)
-                + vt_regs(do, it_next, True)
-            )
-            gl_next = gl_reg(it_next, True)
-            gpu.barrier()
 
+        def produce_dv2(dv_r, t0, nvalid):
             # dv2 = dv + kg @ dh
             acc = mma.acc(cq_tile)
             mma.gemm(acc, s_kg, LDQ, s_dhT, LDK, bv, K)
@@ -2716,26 +2712,85 @@ def compile_dhu_mfma(
                     lds_st(s_dv2T, (cv_ * VEC + p) * LDT + t_, val, BF)
                     out.append(val)
                 vt_store(dv2_3, t_, cv_, out)
-            dv_next = vt_regs(dv, it_next, True)
+
+        def query_product(base_k):
+            acc_q = mma.acc(cq_tile)
+            mma.gemm(
+                acc_q,
+                _offset_view(s_qgT, base_k * LDT, 64 * LDT),
+                LDT,
+                s_doT,
+                LDT,
+                bv,
+                BT,
+            )
+            return acc_q
+
+        NPF = 3 * NVT + (1 if teams else 2 * NDV) + 1
+        it_first = _sel(NT > 0, NT - 1, fx.Int32(0))
+        for i, st in range(0, NT, 1, init=init + prefetch(it_first)):
+            it = NT - 1 - fx.Int32(i)
+            t0, nvalid = _chunk(it, T_loc)
+            gpu.barrier()
+            dh_v = _flat(dh, ((fx.Int64(boh + it)) * H + fx.Int64(h)) * (K * V))
+            for e in range_constexpr(NE):
+                kk, cc = cell(e)
+                stg(dh_v, kk * V + v0 + cc, st[e], KN)
+                lds_st(s_dhT, cc * LDK + kk, st[e], BF)
+            pf = st[NE:]
+            tile_store(pf[0:NVT], it, s_kg, LDQ, False)
+            tile_store(pf[NVT : 2 * NVT], it, s_qgT, LDT, True)
+            tile_store(pf[2 * NVT : 3 * NVT], it, s_wT, LDT, True)
+            # In team mode the same prefetch slot has dv or do by wave.
+            vt_r = pf[3 * NVT : 3 * NVT + NDV]
+            if const_expr(teams):
+                if tid >= NUM_THREADS:
+                    publish_do(vt_r, nvalid)
+            else:
+                publish_do(vt_r, nvalid)
+            if tid < K:
+                # All V columns use the same fp32 decay. Compute it before
+                # the products rather than on the recurrent update edge.
+                gl = fx.Float32(pf[NPF - 1])
+                lds_st(s_gl, tid, _decay(gl) if wave_local else gl)
+            it_next = (it > 0).select(it - 1, 0)
+            # dv is still read below, so its next tile is loaded after the
+            # dv2 pass: loaded now it would need other registers and a copy
+            # at the loop edge, and that copy waits for every load in flight.
+            pf_next = (
+                tile_regs(kg, it_next, False, True)
+                + tile_regs(qg, it_next, True, True)
+                + tile_regs(w, it_next, True, True)
+                + ([] if teams else vt_regs(do, it_next, True))
+            )
+            gl_next = gl_reg(it_next, True)
+            gpu.barrier()
+
+            if const_expr(teams):
+                # Only team 0 forms dv2. Team 1 can start its independent
+                # upper-half query product without waiting for that chain.
+                if tid < NUM_THREADS:
+                    produce_dv2(vt_r, t0, nvalid)
+                team_q = query_product(k_base)
+                dv_next = team_vt(it_next, True)
+            else:
+                dv_r = pf[3 * NVT + NDV : 3 * NVT + 2 * NDV]
+                produce_dv2(dv_r, t0, nvalid)
+                dv_next = vt_regs(dv, it_next, True)
             gpu.barrier()
 
             # dh = dh * exp2(g_last) + scale * qg^T do - w^T dv2, by K halves
             new_st = []
-            for half in range_constexpr(2):
-                acc_q = mma.acc(cq_tile)
-                mma.gemm(
-                    acc_q,
-                    _offset_view(s_qgT, half * 64 * LDT, 64 * LDT),
-                    LDT,
-                    s_doT,
-                    LDT,
-                    bv,
-                    BT,
-                )
+            for half in range_constexpr(1 if teams else 2):
+                base_k = k_base if teams else half * 64
+                if const_expr(teams):
+                    acc_q = team_q
+                else:
+                    acc_q = query_product(base_k)
                 acc_w = mma.acc(cq_tile)
                 mma.gemm(
                     acc_w,
-                    _offset_view(s_wT, half * 64 * LDT, 64 * LDT),
+                    _offset_view(s_wT, base_k * LDT, 64 * LDT),
                     LDT,
                     s_dv2T,
                     LDT,
@@ -2816,7 +2871,7 @@ def compile_dhu_mfma(
         stream: fx.Stream,
     ):
         kernel(qg, kg, w, g, do, dv, dht, dh, dh0, dv2, cu, co, T, scale).launch(
-            grid=(V // bv, NBH, 1), block=(NUM_THREADS, 1, 1), stream=stream
+            grid=(V // bv, NBH, 1), block=(threads, 1, 1), stream=stream
         )
 
     return launch
