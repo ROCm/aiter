@@ -40,7 +40,7 @@ Contents
 | adds a new op or kernel variant | HK6 unit test, D7 fake function, E4 downstream CI, K13 test placement |
 | changes an API signature (param added / removed / renamed, default or return type) | B6 propagation, E2 dead param, E5 core-API sign-off, K3 callers |
 | adds a constexpr / dispatch value / routing flag | B4, C4 |
-| changes dispatch (`aiter/ops/*.py`, `tuned_gemm.py`, `fused_moe.py`) | B1, B3, B4, A3, K9 |
+| changes dispatch (`aiter/ops/*.py`, `tuned_gemm.py`, `fused_moe.py`, `moev2/dispatch/`) | B1, B3, B4, A3, K9 |
 | changes an arch / dtype gate | C1, C3, C4, C5 |
 | changes a tuned config / CSV | A2, A3, D3, K10 |
 | fixes a bug | A1 sibling variant, A4 regression test, root cause explained? |
@@ -64,7 +64,7 @@ Contents
 A file is **Tier 1** when every op goes through it: `aiter/jit/core.py` (the JIT build
 and module loader) and `aiter/__init__.py` (every `import aiter`). **Tier 2** holds the
 dispatch or public API of an op shared across models and consumers, where a bug silently
-corrupts all of them (`fused_moe.py`, `ops/mha.py`, `ops/attention.py`,
+corrupts all of them (`fused_moe.py` and its rewrite `moev2/`, `ops/mha.py`, `ops/attention.py`,
 `ops/gemm_op_a8w8.py`, `mla.py`, `tuned_gemm.py`, `ops/moe_op.py`, `ops/quant.py`), and a
 header under `csrc/include/` that ten or more translation units include
 (`rocm_ops.hpp`, the op registry that changes by mechanical append, excepted). An

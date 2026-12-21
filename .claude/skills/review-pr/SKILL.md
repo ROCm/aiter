@@ -226,7 +226,7 @@ rules`). The rule ids this checklist names are a reading aid, not the derived se
 - [ ] **New op / new kernel variant** → a unit test in `op_tests/` that CI runs (K13), a fake/meta function for a new `@compile_ops` (D6/D7), the downstream labels if a consumer calls it (E4)
 - [ ] **API signature change** (param added / removed / renamed in an `aiter.*` op, a binding or a `csrc/` interface; default or return type changed) → B6 (propagation to every caller and backend), E2 (dead param), K3 (callers on the base tip and in ATOM/SGLang/vLLM)
 - [ ] **New constexpr / dispatch value / routing flag** → B4 (do ALL dispatch branches handle the new value, or assert on it?); a new arch string literal? (C4)
-- [ ] **Dispatch logic change** (`aiter/ops/*.py`, `tuned_gemm.py`, `fused_moe.py`) → B1 (gated-off parameter), B3 (string alias), B4 (new value unhandled?), A3 (scope too broad), K9 (wrong backend or silent fallback)
+- [ ] **Dispatch logic change** (`aiter/ops/*.py`, `tuned_gemm.py`, `fused_moe.py`, `moev2/dispatch/`) → B1 (gated-off parameter), B3 (string alias), B4 (new value unhandled?), A3 (scope too broad), K9 (wrong backend or silent fallback)
 - [ ] **Arch / dtype gate** → C1 (fnuz by dtype), C3 (dtype hardcoded), C4 (arch string literal), C5 (chip_info helpers are the gate)
 - [ ] **Tuned config / CSV change** (`aiter/configs/`, `hsa/**/*.csv`, `aiter/ops/triton/configs/`) → A2 (other GPU archs), A3 (scope too broad), K10 (the key it is looked up by)
 - [ ] **Bug fix** → A1 (sibling variant), a regression test; root cause explained?
@@ -279,6 +279,7 @@ Backbone files ranked by git commit frequency (2025–2026) and blast radius:
 | **1** | `aiter/jit/core.py` | 253 | **ALL** ops — every native module is built and loaded here | Build break on one arch, stale JIT cache, wrong module loaded |
 | **1** | `aiter/__init__.py` | 79 | Every `import aiter` | Import error, an op missing or shadowed |
 | **2** | `aiter/fused_moe.py` | 274 | All MoE models | Wrong kernel or stage choice, wrong quant path |
+| **2** | `aiter/moev2/*.py` | 30 (since 2026-11) | All MoE models: the rewrite replacing fused_moe, whose legacy path already runs its helpers | A legacy-path helper changing behavior, a call-cache key missing a decision input, a fix not mirrored from fused_moe |
 | **2** | `aiter/ops/mha.py` | 140 | All MHA / flash attention | Wrong attention output, wrong backend |
 | **2** | `aiter/ops/gemm_op_a8w8.py` | 124 | FP8/INT8 GEMM for every model | Wrong scale handling, wrong kernel per shape |
 | **2** | `aiter/ops/attention.py` | 110 | Paged attention | Wrong KV read, wrong block table |

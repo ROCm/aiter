@@ -105,6 +105,8 @@ AREAS = [
     ("hsa/gfx950/x.csv", {"configs"}),
     ("hsa/codegen.py", {"kernel", "python"}),
     ("gradlib/csrc/hipbsolgemm.cu", {"kernel"}),
+    ("aiter/moev2/segments/ck.py", {"aiter", "tier2", "python"}),
+    ("aiter/moev2/README.md", {"aiter"}),
     ("gradlib/include/g.h", {"kernel", "header"}),
     (
         "aiter/ops/triton/configs/gemm/gfx950-GEMM-A8W8.json",

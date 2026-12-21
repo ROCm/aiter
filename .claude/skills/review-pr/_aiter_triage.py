@@ -106,6 +106,10 @@ TIER1 = (
 )
 TIER2 = (
     "aiter/fused_moe.py",
+    # MoE v2, the rewrite replacing fused_moe: the legacy path already runs its helpers
+    # (policy, segments, execute, dispatch/tuned), so a defect anywhere in it reaches every
+    # MoE model. Its Python only: the package's README and glossary are prose.
+    "aiter/moev2/*.py",
     "aiter/mla.py",
     "aiter/tuned_gemm.py",
     "aiter/ops/mha.py",

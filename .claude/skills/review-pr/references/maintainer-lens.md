@@ -21,7 +21,7 @@ aiter PR, or a defect an earlier review missed.
   table does. A new backend for an existing op plugs into that dispatch, not a parallel
   entry point.
 - **No kernel-, arch- or caller-specific branch in shared code** (`aiter/jit/core.py`,
-  `fused_moe.py`, `tuned_gemm.py`, the headers under `csrc/include/`). It goes in the
+  `fused_moe.py`, `moev2/`, `tuned_gemm.py`, the headers under `csrc/include/`). It goes in the
   kernel's own module, its config row or its own wrapper.
 - **The Nth variant of an op family** (`_v2`, `_opt`, `_fast`, another dtype copy) asks
   whether a unified API with a parameter would do (HK5).

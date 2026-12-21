@@ -18,15 +18,16 @@ selected, and states the test configuration and results it read.
   names where it can: a tail tile, an empty shard, an odd dimension, an
   architecture-specific limit. The lines below name the failures particular to aiter. (K11)
 - **Shared code** (`aiter/jit/core.py` and `aiter/__init__.py`, which every op goes
-  through; the shared ops `aiter/fused_moe.py`, `aiter/mla.py`, `aiter/tuned_gemm.py`,
-  `aiter/ops/mha.py`, `aiter/ops/attention.py`, `aiter/ops/gemm_op_a8w8.py`,
+  through; the shared ops `aiter/fused_moe.py` and its rewrite `aiter/moev2/`, `aiter/mla.py`,
+  `aiter/tuned_gemm.py`, `aiter/ops/mha.py`, `aiter/ops/attention.py`,
+  `aiter/ops/gemm_op_a8w8.py`,
   `aiter/ops/moe_op.py`, `aiter/ops/quant.py`; headers under `csrc/include/` that many
   translation units include): it grows a field, branch or special case that exists for
   one kernel, one arch, one model or one caller. The new path keeps its state in its own
   module and plugs in through the existing dispatch, and every other caller keeps the
   behaviour it relied on. (K7)
 - **Dispatch and backends** (the `aiter/ops/*.py` wrappers, `aiter/tuned_gemm.py`,
-  `aiter/fused_moe.py`, the arch and dtype gates in front of CK, ASM, Triton, FlyDSL and
+  `aiter/fused_moe.py` and `aiter/moev2/dispatch/`, the arch and dtype gates in front of CK, ASM, Triton, FlyDSL and
   HIP kernels): it takes the wrong path. A gate sends some arch, dtype or shape to a
   kernel that does not support it, a new parameter is not threaded to the kernel, or a
   case nobody handles falls back silently to another backend or a slower path. An arch is
