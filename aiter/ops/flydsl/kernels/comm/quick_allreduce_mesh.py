@@ -209,6 +209,8 @@ def make_quick_allreduce_mesh_kernel(
     mxfp4: bool = False,
     low_latency: bool = False,
     rank: int,
+    attn_res_nvb: int = 0,
+    attn_res_nb: int = 0,
 ):
     check_fusion_args(fusion, hidden, h_pad, mxfp4=mxfp4)
     if low_latency and (fusion == "none" or super_tile != 1):
@@ -228,6 +230,17 @@ def make_quick_allreduce_mesh_kernel(
 
     if fusion == "none":
         epilogue = QuickReducePlainEpilogue(block=block, world_size=world_size)
+    elif fusion == "attn_res":
+        # research prototype (PR #7157 item 3)
+        from .quick_allreduce_attn_res import MeshAttnResEpilogue
+
+        epilogue = MeshAttnResEpilogue(
+            hidden=hidden,
+            block=block,
+            world_size=world_size,
+            nvb=attn_res_nvb,
+            nb=attn_res_nb,
+        )
     else:
         epilogue = MeshRMSNormEpilogue(
             hidden=hidden,
