@@ -3288,6 +3288,42 @@ def test_pa_decode_gfx950_busy_grid_streaming(
     assert traits.STREAM_KV == stream
 
 
+@pytest.mark.parametrize(
+    "kv_dtype, per_token, num_seqs, context",
+    [
+        # Two M-tiles of head 256 stream on busy grids whatever the context
+        # bound: the bound cannot tell long tasks from skewed batches of one
+        # long and many short rows, where unstreamed tiles ran up to 1.16x
+        # slower (and the table width bounds every unhinted call).
+        pytest.param(torch.bfloat16, False, 16, 8192, id="bf16-b16-bound8k"),
+        pytest.param(torch.bfloat16, False, 16, 32768, id="bf16-b16-bound32k"),
+        pytest.param(torch.bfloat16, False, 16, None, id="bf16-b16-no-bound"),
+        pytest.param(torch.float8_e4m3fn, False, 64, 32768, id="fp8-b64-bound32k"),
+        pytest.param(torch.float8_e4m3fn, False, 128, 32768, id="fp8-b128-bound32k"),
+        pytest.param(
+            torch.float8_e4m3fn, True, 128, 32768, id="fp8-per-token-b128-bound32k"
+        ),
+    ],
+)
+def test_pa_decode_gfx950_two_mtile_streaming(
+    monkeypatch, kv_dtype, per_token, num_seqs, context
+):
+    key, traits = _gfx950_select(
+        monkeypatch,
+        head_dim=256,
+        kv_dtype=kv_dtype,
+        per_token_kv=per_token,
+        query_group_size=32,
+        query_length=1,
+        num_seqs=num_seqs,
+        work_capacity=512,
+        num_partitions=256,
+        max_context_length=context,
+    )
+    assert key.busy_grid and traits.M_TILES == 2
+    assert traits.STREAM_KV
+
+
 def _one_hot_kv(key, value, table, context, compute_type, tokens_per_channel=256):
     """Zero K and one-hot V in channel (token // tokens_per_channel) % dim.
 
