@@ -3,12 +3,14 @@
 
 import argparse
 import contextlib
+import csv
 import ctypes
 import itertools
 import math
 import os
 import sys
 import weakref
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -18,6 +20,8 @@ from einops import rearrange, repeat
 import aiter
 from aiter import dtypes, per_tensor_quant
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.asm.asm_utils import strip_csv_comments
+from aiter.ops.mha import _FLYDSL_AVAILABLE
 from aiter.test_common import (
     benchmark,
     checkAllclose,
@@ -30,6 +34,44 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from op_tests.triton_tests.utils.test_common_utils import (
     is_gpu_memory_fault,
     run_in_subprocess,
+)
+
+
+def get_batch_prefill_asm_cases() -> list[tuple[str, int, int, bool, int, int, int]]:
+    """Return dtype/shape/range data for each ASM manifest row."""
+    manifest = (
+        Path(__file__).resolve().parents[1]
+        / "hsa"
+        / "gfx950"
+        / "fmha_v3_fwd"
+        / "fmha_batch_prefill.csv"
+    )
+    with manifest.open(newline="") as handle:
+        rows = csv.DictReader(strip_csv_comments(handle))
+        cases = set()
+        for row in rows:
+            hdim_q, hdim_v = int(row["hdim_q"]), int(row["hdim_v"])
+            if hdim_q != hdim_v:
+                raise ValueError(
+                    "batch-prefill ASM test requires matching Q/V head dims"
+                )
+            cases.add(
+                (
+                    row["dtype"],
+                    hdim_q,
+                    int(row["page_size"]),
+                    int(row["mask"]) == 2,
+                    int(row["min_seqlen_q"]),
+                    int(row["max_seqlen_q"]),
+                    int(row["ts_qo"]),
+                )
+            )
+        return sorted(cases)
+
+
+_BATCH_PREFILL_ASM_CASES = get_batch_prefill_asm_cases()
+_BATCH_PREFILL_ASM_PAGE_SIZES = sorted(
+    {page_size for _, _, page_size, _, _, _, _ in _BATCH_PREFILL_ASM_CASES}
 )
 
 
@@ -1322,18 +1364,38 @@ def vectorize_kv_cache(
     return k_cache, v_cache
 
 
-@pytest.mark.parametrize("causal", [False, True])
+_STATIC_PAGE_ASM_SHAPES = [
+    (1, 512, 512, 8, 1, False),
+    (1, 128, 1024, 8, 1, False),
+    (2, 512, 768, 8, 1, True),
+    (2, 256, 256, 16, 2, False),
+    (1, 1023, 1023, 8, 1, False),
+    (1, 1024, 1024, 8, 1, False),
+    (1, 1025, 1025, 8, 1, False),
+    (1, 2048, 2048, 8, 1, False),
+    (1, 2304, 2304, 8, 1, False),
+    (1, 4096, 4096, 8, 1, False),
+    (1, 4097, 4097, 8, 1, False),
+    (1, 4608, 4608, 8, 1, False),
+]
+
+
+@pytest.mark.parametrize(
+    "kernel_dtype,head_dim,page_size,causal,min_seqlen_q,max_seqlen_q,kernel_ts_qo",
+    _BATCH_PREFILL_ASM_CASES,
+)
 @pytest.mark.parametrize(
     "batch_size,qo_len,kv_len,num_qo_heads,num_kv_heads,randomize_lengths",
-    [
-        (1, 512, 512, 8, 1, False),
-        (1, 128, 1024, 8, 1, False),
-        (2, 512, 768, 8, 1, True),
-        (2, 256, 256, 16, 2, False),
-    ],
+    _STATIC_PAGE_ASM_SHAPES,
 )
-def test_batch_prefill_hd256_fp8_page64_asm(
+def test_batch_prefill_static_page_asm(
+    kernel_dtype,
+    head_dim,
+    page_size,
     causal,
+    min_seqlen_q,
+    max_seqlen_q,
+    kernel_ts_qo,
     batch_size,
     qo_len,
     kv_len,
@@ -1341,22 +1403,43 @@ def test_batch_prefill_hd256_fp8_page64_asm(
     num_kv_heads,
     randomize_lengths,
 ):
-    """LINEAR FP8 hd256 page_size=64 -- asm PAGED_VARLEN (packed Q/O + varlen)."""
+    """Manifest-declared LINEAR static-page ASM PAGED_VARLEN correctness."""
+    if skip_test_if(
+        (min_seqlen_q > 0 and qo_len < min_seqlen_q)
+        or (max_seqlen_q > 0 and qo_len > max_seqlen_q),
+        f"Q length {qo_len} is outside this ts_qo={kernel_ts_qo} row",
+    ):
+        return
     if skip_test_if(
         get_gpu_arch() != "gfx950",
-        "hd256 FP8 page_size=64 asm is gfx950-only",
+        "static-page batch-prefill asm is gfx950-only",
     ):
         return
     torch.manual_seed(19378)
-    page_size = 64
-    head_dim = 256
-    dtype = torch.bfloat16
-    k_vector_size_fp8 = get_vector_size(dtypes.fp8)
+    if kernel_dtype == "fp8bf16":
+        dtype = torch.bfloat16
+        is_input_fp8 = True
+    elif kernel_dtype == "bf16":
+        dtype = torch.bfloat16
+        is_input_fp8 = False
+    elif kernel_dtype == "fp16":
+        dtype = torch.float16
+        is_input_fp8 = False
+    else:
+        raise ValueError(f"unsupported batch-prefill ASM dtype: {kernel_dtype}")
 
     qo_lens = build_qo_lens(batch_size, qo_len, randomize=randomize_lengths)
     q_indptr_cpu = convert_lens_to_indptr(qo_lens)
     q = build_q_tensor_for_test(
-        qo_lens, batch_size, qo_len, num_qo_heads, head_dim, dtype, -10, 10, True
+        qo_lens,
+        batch_size,
+        qo_len,
+        num_qo_heads,
+        head_dim,
+        dtype,
+        -10,
+        10,
+        is_input_fp8,
     )
     kv_lens = build_kv_lens(batch_size, kv_len, qo_lens, randomize=randomize_lengths)
     kv_cache = build_paged_kv_cache(
@@ -1366,10 +1449,10 @@ def test_batch_prefill_hd256_fp8_page64_asm(
         num_kv_heads,
         head_dim,
         kv_lens,
-        None,
-        None,
+        None if is_input_fp8 else -5,
+        None if is_input_fp8 else 5,
         dtype,
-        use_uniform=True,
+        use_uniform=is_input_fp8,
         contiguous_kv=True,
     )
     q_indptr_gpu = q_indptr_cpu.to(0)
@@ -1393,42 +1476,47 @@ def test_batch_prefill_hd256_fp8_page64_asm(
         return_lse=False,
     )
 
-    q_quant, q_descale = per_tensor_quant(q, quant_dtype=dtypes.fp8)
-    k_cache_quant, k_descale = per_tensor_quant(
-        k_cache_ref.to(dtype), quant_dtype=dtypes.fp8
-    )
-    v_cache_quant, v_descale = per_tensor_quant(
-        v_cache_ref.to(dtype), quant_dtype=dtypes.fp8
-    )
-    k_cache_quant, v_cache_quant = apply_kv_layout(
-        k_cache_quant,
-        v_cache_quant,
-        num_kv_heads,
-        head_dim,
-        page_size,
-        k_vector_size_fp8,
-        "linear",
-    )
+    kernel_kwargs = {"kv_last_page_lens": kv_last_page_len_gpu}
+    if is_input_fp8:
+        q_input, q_descale = per_tensor_quant(q, quant_dtype=dtypes.fp8)
+        k_input, k_descale = per_tensor_quant(
+            k_cache_ref.to(dtype), quant_dtype=dtypes.fp8
+        )
+        v_input, v_descale = per_tensor_quant(
+            v_cache_ref.to(dtype), quant_dtype=dtypes.fp8
+        )
+        kernel_kwargs.update(
+            q_descale=q_descale,
+            k_descale=k_descale,
+            v_descale=v_descale,
+        )
+    else:
+        q_input = q
+        k_input = k_cache_ref.to(dtype)
+        v_input = v_cache_ref.to(dtype)
 
-    out_fp8 = aiter.mha_batch_prefill_func(
-        q_quant,
-        k_cache_quant,
-        v_cache_quant,
-        q_indptr_gpu,
-        kv_indptr_gpu,
-        kv_indices_gpu,
-        int(qo_lens.max().item()),
-        int(kv_lens.max().item()),
-        causal=causal,
-        q_descale=q_descale,
-        k_descale=k_descale,
-        v_descale=v_descale,
-        kv_last_page_lens=kv_last_page_len_gpu,
-    )
-    fp8_threshold = 0.06 if causal and kv_len < qo_len else 0.055
-    if head_dim > 128:
-        fp8_threshold = max(fp8_threshold, 0.06)
-    verify_fp8_output(out_fp8, o_ref, threshold=fp8_threshold)
+    with _count_flydsl_batch_prefill() as served:
+        output = aiter.mha_batch_prefill_func(
+            q_input,
+            k_input.contiguous(),
+            v_input.contiguous(),
+            q_indptr_gpu,
+            kv_indptr_gpu,
+            kv_indices_gpu,
+            int(qo_lens.max().item()),
+            int(kv_lens.max().item()),
+            causal=causal,
+            **kernel_kwargs,
+        )
+    assert served[0] == 0, "FlyDSL served a CSV case"
+    if is_input_fp8:
+        fp8_threshold = 0.06 if causal and kv_len < qo_len else 0.055
+        if head_dim > 128:
+            fp8_threshold = max(fp8_threshold, 0.06)
+        verify_fp8_output(output, o_ref, threshold=fp8_threshold)
+    else:
+        rtol, atol = get_tolerances(dtype)
+        assert_output_matches_reference(output, q_indptr_cpu, o_ref, rtol, atol)
 
 
 _HD128_BF16_PS128_CASES = [
@@ -1501,18 +1589,20 @@ def test_batch_prefill_hd128_bf16_page128_asm(
         return_lse=False,
     )
 
-    out = aiter.mha_batch_prefill_func(
-        q,
-        k_cache,
-        v_cache,
-        q_indptr_gpu,
-        kv_indptr_gpu,
-        kv_indices_gpu,
-        max_qo_len,
-        max_kv_len,
-        causal=True,
-        kv_last_page_lens=kv_last_page_len_gpu,
-    )
+    with _count_flydsl_batch_prefill() as served:
+        out = aiter.mha_batch_prefill_func(
+            q,
+            k_cache,
+            v_cache,
+            q_indptr_gpu,
+            kv_indptr_gpu,
+            kv_indices_gpu,
+            max_qo_len,
+            max_kv_len,
+            causal=True,
+            kv_last_page_lens=kv_last_page_len_gpu,
+        )
+    assert served[0] == 0, "FlyDSL served a CSV case"
     rtol, atol = get_tolerances(dtype)
     assert_output_matches_reference(out, q_indptr_cpu, o_ref, rtol, atol)
 
@@ -2778,6 +2868,9 @@ def _env_var(name, value):
 @contextlib.contextmanager
 def _count_flydsl_batch_prefill():
     """Count the calls the FlyDSL gate serves; mha_batch_prefill_func looks it up per call."""
+    if not _FLYDSL_AVAILABLE:
+        yield [0]
+        return
     from aiter.ops.flydsl import fmha_kernels
 
     orig = fmha_kernels.flydsl_mha_batch_prefill
@@ -3059,7 +3152,7 @@ parser.add_argument(
     "--pagesize",
     type=int,
     const=None,
-    choices=[1, 16, 64, 1024],
+    choices=sorted({1, 16, 1024, *_BATCH_PREFILL_ASM_PAGE_SIZES}),
     default=[1, 16, 1024],
     nargs="*",
     help="""page size.
@@ -4364,6 +4457,11 @@ if __name__ == "__main__":
     for case in _HD128_BF16_PS128_CASES:
         test_batch_prefill_hd128_bf16_page128_asm(*case)
 
+    for case, shape in itertools.product(
+        _BATCH_PREFILL_ASM_CASES, _STATIC_PAGE_ASM_SHAPES
+    ):
+        test_batch_prefill_static_page_asm(*case, *shape)
+
     for qo_len, with_sink, (causal, window) in itertools.product(
         [1, 4], [False, True], _FULL_ATTENTION_CASES
     ):
@@ -4398,9 +4496,9 @@ if __name__ == "__main__":
                     args.return_lse,
                 )
             )
-            # fp8 has a bf16 output, and its hd256 page 64 goes to the ASM kernel.
-            if quant == "none"
-            or (dtype == torch.bfloat16 and (head_dim, page) != (256, 64))
+            # CK has no kernel at a page size of the ASM CSV. fp8 has a bf16 output.
+            if page not in _BATCH_PREFILL_ASM_PAGE_SIZES
+            and (quant == "none" or dtype == torch.bfloat16)
         ]
         aiter.logger.info(
             "FlyDSL vs CK batch prefill (markdown):\n%s",
