@@ -189,6 +189,7 @@ def make_one_shot_allreduce_kernel(
     hidden: int | None = None,
     h_pad: int | None = None,
     split: int = 1,
+    nvb: int | None = None,
 ):
     """Build the one-shot all-reduce, plain or fused with residual-add + RMSNorm.
 
@@ -224,6 +225,18 @@ def make_one_shot_allreduce_kernel(
 
     if fusion == "none":
         epilogue = _PlainEpilogue(block=block, atoms=atoms)
+    elif fusion == "attn_res":  # research prototype
+        from .one_shot_allreduce_attn_res import OneShotAttnResEpilogue
+
+        epilogue = OneShotAttnResEpilogue(
+            hidden=hidden,
+            nvb=nvb,
+            split=split,
+            atoms=atoms,
+            block=block,
+            grid=grid,
+            n_colors=INBOX_BUFFERS,
+        )
     else:
         epilogue = OneShotRMSNormEpilogue(
             hidden=hidden,

@@ -306,7 +306,11 @@ def build(
     )  # G_ii in lane 16 + i: one permlane16_swap brings it beside dot_i
     NPC = NV
     TOTWG = M * NWG
-    REMAP = M < 8
+    # EXPERIMENT (branch attn_res_oneshot_epilogue only): AITER_AR_ATTN_RES_NO_REMAP=1 places a row's NWG workgroups
+    # as consecutive blocks, one per XCD, as the one-shot schedule's split builds do, instead of all on one XCD
+    import os as _os
+
+    REMAP = M < 8 and _os.environ.get("AITER_AR_ATTN_RES_NO_REMAP", "0") != "1"
     GRID = (
         (((M - 1) // 8) * NWG + NWG - 1) * 8 + (M - 1) % 8 + 1
         if (REMAP and M % 8)

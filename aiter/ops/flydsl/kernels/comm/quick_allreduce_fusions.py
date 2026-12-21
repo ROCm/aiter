@@ -62,7 +62,7 @@ from .transport import (
 #: Epilogues a kernel factory may be asked to build. ``"none"`` is the plain
 #: all-reduce, and is not a special case anywhere except in the factories'
 #: argument validation.
-FUSIONS = ("none", "rmsnorm")
+FUSIONS = ("none", "rmsnorm", "attn_res")  # attn_res: research prototype
 
 #: bf16 values in one 16 B atom, per thread.
 ATOM_ELEMS = 8
