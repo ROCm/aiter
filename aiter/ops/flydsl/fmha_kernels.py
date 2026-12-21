@@ -43,9 +43,10 @@ import torch.nn.functional as F
 from ...jit.utils import chip_info
 from ...utility.graph_alloc import capture_scoped_cache, persistent_alloc
 from .fmha_bwd_gfx942 import flash_attn_varlen_bwd_gfx942
-from .fmha_dense_config import (
+from .kernels.fmha_dense.fmha_dense_config import (
     GFX942_REBASE_MIN_K,
     GFX942_SMALL_TILE,
+    RegisterPipelineGfx950,
     gfx942_dense_tiles,
 )
 from .kernels.fmha_gfx1201.flash_attn_func import (
@@ -2209,7 +2210,6 @@ def _dense_rng(q, dropout_p, gen):
 
 def _dense_cast_fp8_qkv(q, k, v):
     """Cast all three inputs together when each has whole, aligned vectors."""
-    from .kernels.fmha_dense_gfx950 import build_fp8_qkv_cast
     from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 
     tensors = (q, k, v)
@@ -2223,7 +2223,7 @@ def _dense_cast_fp8_qkv(q, k, v):
     workspace = q.new_empty(total, dtype=torch.bfloat16)
     with torch.cuda.device(q.device):
         _run_compiled(
-            build_fp8_qkv_cast(q.device.index),
+            RegisterPipelineGfx950.build_fp8_qkv_cast(q.device.index),
             ptr_arg(q),
             ptr_arg(k),
             ptr_arg(v),
@@ -2270,7 +2270,7 @@ def flydsl_mha_fwd(
     if arch not in ("gfx942", "gfx950"):
         return None
 
-    from .kernels.fmha_dense_gfx950 import build_dense_fwd
+    from .kernels.fmha_dense_fwd import build_dense_fwd
     from .kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 
     b, sq, sk, h, hk, d, dv = _dense_inputs(q, k, v)

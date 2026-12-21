@@ -19,67 +19,11 @@ from flydsl.expr.typing import Vector as Vec
 
 from aiter.jit.utils.chip_info import get_lds_capacity_bytes
 
-from ..fmha_dense_config import DENSE_MFMA
-from .fmha_dense_gfx942 import RegisterPipeline, rebase_max
+from .fmha_dense.fmha_dense_config import PIPELINES, WAVE
 from .tensor_shim import torch_to_fx_dtype
 
 LOG2E = math.log2(math.e)
 LN2 = math.log(2.0)
-WAVE = 64
-
-
-@functools.lru_cache(maxsize=16)
-def build_fp8_qkv_cast(device_index: int):
-    """Convert contiguous E4M3 Q, K and V into a single BF16 workspace."""
-
-    @flyc.kernel(known_block_size=[256, 1, 1])
-    def cast_fp8_qkv_kernel(
-        Q: fx.Pointer,
-        K: fx.Pointer,
-        V: fx.Pointer,
-        Out: fx.Pointer,
-        nq: fx.Int32,
-        nk: fx.Int32,
-        total: fx.Int32,
-    ):
-        idx = fx.Int32(gpu.block_idx.x) * 256 + fx.Int32(gpu.thread_idx.x)
-        if idx < total:
-            # Sizes are in eight-element vectors. The output has no padding.
-            q = fx.Int64(ptrtoint(Q))
-            k = fx.Int64(ptrtoint(K)) - fx.Int64(nq) * 8
-            v = fx.Int64(ptrtoint(V)) - fx.Int64(nq + nk) * 8
-            src = fx.Int64((idx < nq).select(q, (idx < nq + nk).select(k, v)))
-            dst = fx.Int64(ptrtoint(Out))
-
-            def view(base, ty, size):
-                pt = fx.PointerType.get(
-                    ty.ir_type, address_space=fx.AddressSpace.Global, alignment=size
-                )
-                return fx.make_view(
-                    fx.inttoptr(pt, base + fx.Int64(idx) * size), fx.make_layout(8, 1)
-                )
-
-            data = Vec(view(src, fx.Float8E4M3FN, 8).load())
-            view(dst, fx.BFloat16, 16).store(data.to(fx.Float32).to(fx.BFloat16))
-
-    @flyc.jit
-    def launch(
-        Q: fx.Pointer,
-        K: fx.Pointer,
-        V: fx.Pointer,
-        Out: fx.Pointer,
-        nq: fx.Int32,
-        nk: fx.Int32,
-        total: fx.Int32,
-        stream: fx.Stream,
-    ):
-        cast_fp8_qkv_kernel(Q, K, V, Out, nq, nk, total).launch(
-            grid=((fx.Int64(total) + 255) // 256, 1, 1),
-            block=(256, 1, 1),
-            stream=stream,
-        )
-
-    return launch
 
 
 @functools.lru_cache(maxsize=256)
@@ -123,22 +67,15 @@ def build_dense_fwd(
     D, DV = head_dim, value_dim
     GROUP = num_heads // num_kv_heads
     elem = torch_to_fx_dtype(dtype)
-    cdna3 = arch == "gfx942"
-    register_pipeline = register_steps is not None
+    Pipeline, bf16_lane, fp8_lane, PROB_SHIFT = PIPELINES[arch]
     fp8 = dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
     fp32 = dtype == torch.float32
     # Preserve the dense path's higher precision for per-head scales and
     # FP32 output. Keep V in E4M3 in LDS and widen only the PV fragments.
     wide_pv = fp8 and (fp32_output or any(per_head_scales or ()))
     fp8_pv = fp8 and not wide_pv
-    bf16_lane, fp8_lane, PROB_SHIFT = DENSE_MFMA[arch]
-    async_lds = not cdna3 or aligned_loads
-    k_dma = async_lds and not wide_k_load
     LDS_VEC = 128 // elem.width
-    VEC = 32 // elem.width if cdna3 and async_lds else LDS_VEC
-    K_VEC = LDS_VEC if wide_k_load else VEC
-    V_WORDS = DV // VEC
-    V_SWIZZLE = min(V_WORDS & -V_WORDS, 16) - 1
+    K_VEC, VEC = Pipeline.load_widths(elem, aligned_loads, wide_k_load)
     out_elem = fx.Float32 if fp32_output else fx.BFloat16 if fp8 else elem
     padded_q, padded_k = cuq_dtype is not None, cuk_dtype is not None
     q_index = fx.Int32 if cuq_dtype == torch.int32 else fx.Int64
@@ -152,7 +89,6 @@ def build_dense_fwd(
     KD = WAVE * LANE_K // M
     PV_LANE_K = bf16_lane if wide_pv else LANE_K
     PV_KD = WAVE * PV_LANE_K // M
-    TR_N = 8 if fp8 else 4
     if fp8:
         assert D % 64 == 0 and DV % 32 == 0
         assert not (has_sink or dropout_p or has_bias or alibi)
@@ -217,20 +153,19 @@ def build_dense_fwd(
         return chunks, loads, swz, shift
 
     KL, VL = layout(D, True), layout(DV, False)
-    if register_pipeline:
-        assert cdna3 and aligned and aligned_loads and M == 32
+    if register_steps:
+        assert aligned and aligned_loads and M == 32
         assert not (wide_pv or dropout_p or window or padded_q or padded_k)
-        k_step, v_step = register_steps
         assert KD == PV_KD == LDS_VEC
-        assert D % k_step == BLOCK_N % v_step == 0
-        assert k_step % (2 * KD) == 0 and v_step % PV_KD == 0
-        # When split, K and V alternate between two slots apiece.
-        staged = k_step < D
-        assert staged == (v_step < BLOCK_N)
-        slots = 2 if staged else 1
-        K_SIZE, V_SIZE = slots * BLOCK_N * k_step, slots * v_step * DV
-    else:
-        K_SIZE, V_SIZE = KL[1] * THREADS * K_VEC, VL[1] * THREADS * VEC
+    K_SIZE, V_SIZE = Pipeline.lds_sizes(
+        register_steps,
+        D,
+        DV,
+        BLOCK_N,
+        KD,
+        KL[1] * THREADS * K_VEC,
+        VL[1] * THREADS * VEC,
+    )
     assert BLOCK_N % KD == 0 and min(D, DV) >= M and M in (16, 32)
     assert BLOCK_N % (GROUPS * 16) == 0
     assert (K_SIZE + V_SIZE) * (elem.width // 8) <= get_lds_capacity_bytes(arch)
@@ -326,56 +261,15 @@ def build_dense_fwd(
         def lds_load(base, off, n):
             return Vec(fx.make_view(base + fx.Int32(off), fx.make_layout(n, 1)).load())
 
-        if const_expr(not cdna3 and not fp32):
-            tr_atom = fx.make_copy_atom(
-                fx.rocdl.cdna4.LDSReadTrans(elem.width, 64), elem
-            )
-
-        def lds_load_tr(base, off):
-            frag = fx.make_rmem_tensor(TR_N, elem)
-            fx.copy(
-                tr_atom,
-                fx.make_view(base + fx.Int32(off), fx.make_layout(TR_N, 1)),
-                frag,
-            )
-            return Vec(frag.load())
-
+        pipe = Pipeline(
+            elem, M, D, DV, BLOCK_N, THREADS, aligned_loads, wide_k_load, register_steps
+        )
         c_frag = fx.make_rmem_tensor(ACC, fx.Float32)
-
-        def make_mfma(k, widen=False):
-            if const_expr(fp8 and not widen and not cdna3):
-                # CDNA4's unscaled F8F6F4 instruction takes eight packed i32
-                # operands per lane. Q/K/V descales stay in FP32 below.
-                atom = fx.make_mma_atom(fx.rocdl.cdna4.MFMA_Scale(M, M, k, elem))
-                a8 = fx.make_rmem_tensor(8, fx.Int32)
-                b8 = fx.make_rmem_tensor(8, fx.Int32)
-
-                def call_fp8(a, b, c):
-                    a8.store(Vec(a).bitcast(fx.Int32))
-                    b8.store(Vec(b).bitcast(fx.Int32))
-                    c_frag.store(Vec(c))
-                    fx.mma_atom_call(atom, c_frag, a8, b8, c_frag)
-                    return Vec(c_frag.load())
-
-                return call_fp8
-
-            # MxMxk: a lane feeds M * k // 64 contiguous A / B elements.
-            operand = fx.BFloat16 if widen else elem
-            mma_atom = fx.make_mma_atom(fx.rocdl.MFMA(M, M, k, operand))
-            a_frag = fx.make_rmem_tensor(M * k // WAVE, operand)
-            b_frag = fx.make_rmem_tensor(M * k // WAVE, operand)
-
-            def call(a, b, c):
-                a_frag.store(Vec(a))
-                b_frag.store(Vec(b))
-                c_frag.store(Vec(c))
-                fx.gemm(mma_atom, c_frag, a_frag, b_frag, c_frag)
-                return Vec(c_frag.load())
-
-            return call
-
-        mfma = {k: make_mfma(k) for k in sorted({KD} | {w for _, w in QK_STEPS})}
-        pv_mfma = make_mfma(PV_KD, True) if wide_pv else mfma[KD]
+        mfma = {
+            k: pipe.make_mfma(k, c_frag)
+            for k in sorted({KD} | {w for _, w in QK_STEPS})
+        }
+        pv_mfma = pipe.make_mfma(PV_KD, c_frag, True) if wide_pv else mfma[KD]
 
         tid = fx.Int32(gpu.thread_idx.x)
         # Issue the heaviest causal tiles first. Adjacent K/V heads
@@ -410,7 +304,7 @@ def build_dense_fwd(
         lane = tid % WAVE
         lm = lane % M
         h = lane // M
-        l16 = lane % 16
+        pipe.set_lane(lane, lm, h)
         q0 = q_tile * BLOCK_M
         q_row = q0 + wave * M + lm
 
@@ -443,36 +337,12 @@ def build_dense_fwd(
         k_head = offset(k_s_batch, k_s_head, kv_head)
         v_head = offset(v_s_batch, v_s_head, kv_head)
 
-        # Redirect missing lanes to the start of the tail and zero the
-        # corresponding Q register. The FP8 16x16x128 tail is 64 elements.
-        def column(o, n):
-            if const_expr(register_pipeline):
-                # Keep the operands of adjacent MFMAs contiguous in each
-                # lane, enabling 128-bit Q loads and paired K reads.
-                return h * (2 * n) + (o // (2 * KD)) * (2 * KD) + (o // KD % 2) * n
-            col = h * n + o
-            if const_expr(o + n * GROUPS > D):
-                col = (h * n) % (D - o) + o
-            return col
-
         q_frag = []
         for ks in range_constexpr(len(QK_STEPS)):
             o, w = QK_STEPS[ks]
             n = M * w // WAVE
-            if const_expr(fp8 and not cdna3):
-                off = q_off + fx.Int64(column(o, n))
-                frag = Vec.from_elements(
-                    [
-                        x[j]
-                        for x in (gload(q_base, off, 16), gload(q_base, off + 16, 16))
-                        for j in range_constexpr(16)
-                    ],
-                    elem,
-                )
-            else:
-                frag = gload(
-                    q_base, q_off + fx.Int64(column(o, n)), n, elem, aligned_loads
-                )
+            off = q_off + fx.Int64(pipe.column(o, n))
+            frag = pipe.load_q(gload, q_base, off, n)
             if const_expr(o + w > D):
                 frag = (h * n < D - o).select(frag, Vec.filled(n, 0.0, elem))
             q_frag.append(frag)
@@ -520,38 +390,29 @@ def build_dense_fwd(
                 return fx.Int32((t < n_full).select(full_start + t, edge))
             return t
 
-        if const_expr(async_lds):
-            dma_op = (
-                fx.rocdl.cdna4.GlobalLoadAsyncLDS32b()
-                if cdna3
-                else fx.rocdl.cdna4.GlobalLoadAsyncLDS128b()
-            )
-            dma = fx.make_copy_atom(dma_op, elem)
-            # DMA requires wave-uniform m0, for which gpu has no typed API.
-            wave_u = fx.Int32(rocdl.readfirstlane(fx.Int32.ir_type, wave))
+        def lds_col(r, col, is_key):
+            layout = KL if is_key else VL
+            return ((col // LDS_VEC) ^ swz(r, layout)) * LDS_VEC + col % LDS_VEC
+
+        pipe.bind_kv(
+            tid,
+            wave,
+            (k_base, k_head, k_lds),
+            (v_base, v_head, v_lds),
+            num_kv_heads,
+            gload,
+            lds_load,
+            lds_col,
+        )
 
         def issue(buf, base, hd, stride, kv0, is_key):
             layout = KL if is_key else VL
             chunks, loads, _, _ = layout
             vec = K_VEC if is_key else VEC
-            packed_v = not is_key and cdna3 and async_lds and not fp32
-            use_dma = k_dma if is_key else async_lds
+            use_dma = pipe.dma_k if is_key else pipe.dma_v
             for i in range_constexpr(loads):
                 c = tid + i * THREADS
-                if const_expr(packed_v):
-                    # Each dword contains adjacent V columns. Put dwords for
-                    # four consecutive keys next to each other in LDS so one
-                    # vector read feeds each four-key group of a PV operand.
-                    key_group = c // (V_WORDS * 4)
-                    r = key_group * 4 + c % 4
-                    word = ((c // 4) % V_WORDS) ^ (key_group & V_SWIZZLE)
-                    col = word * VEC
-                else:
-                    r = c // chunks
-                    packed_col = (c % chunks) * vec
-                    col = (
-                        (packed_col // LDS_VEC) ^ swz(r, layout)
-                    ) * LDS_VEC + packed_col % LDS_VEC
+                r, col = pipe.load_coords(c, chunks, vec, is_key)
                 key = kv0 + r
                 if const_expr(
                     padded_k or not aligned or BLOCK_N * chunks % THREADS != 0
@@ -562,71 +423,16 @@ def build_dense_fwd(
                     gptr(base, off, elem, 16 if aligned_loads else elem.width // 8),
                     fx.make_layout(vec, 1),
                 )
-                if const_expr(use_dma):
-                    dst = fx.make_view(
-                        buf + (wave_u * WAVE + i * THREADS) * VEC,
-                        fx.make_layout(VEC, 1),
-                    )
-                    fx.copy(dma, src, dst)
-                else:
-                    fx.make_view(buf + c * vec, fx.make_layout(vec, 1)).store(
-                        Vec(src.load())
-                    )
+                pipe.copy_to_lds(src, buf, i, vec, use_dma)
             if const_expr(use_dma):
                 rocdl.asyncmark()
 
-        def lds_col(r, col, layout):
-            return ((col // LDS_VEC) ^ swz(r, layout)) * LDS_VEC + col % LDS_VEC
-
-        # A transposed 64-bit read spans four BF16 or eight FP8 keys.
-        # FP8's second group of four follows the score accumulator layout.
-        tr_row = l16 // (16 // TR_N)
-        y = h * 4 + (tr_row // 4) * (4 * GROUPS) + tr_row % 4
-        vc = (lm // 16) * 16 + (l16 % (16 // TR_N)) * TR_N
-
-        # The P operand is packed in the score accumulator order. Read
-        # the corresponding four-key groups of V in exactly that order.
         def read_v(dt, c):
             if const_expr(fp32):
                 # FP32 MFMA consumes one key per lane, in score-register order.
                 r = (c // ACC) * M + h * 4 + acc_row(c % ACC)
-                return lds_load(v_lds, r * DV + lds_col(r, lm + D_OFFS[dt], VL), 1)
-            if const_expr(cdna3):
-                col = lm + D_OFFS[dt]
-                if const_expr(async_lds and not register_pipeline):
-                    shift = fx.Uint32((col % VEC) * elem.width)
-                    narrow = fx.Uint8 if fp8 else fx.Uint16
-                values = []
-                for part in range_constexpr(PV_LANE_K // 4):
-                    f = c * PV_LANE_K + part * 4
-                    r = (f // ACC) * M + h * 4 + acc_row(f % ACC)
-                    if const_expr(register_pipeline):
-                        val = pipe.read_v(r, col)
-                        values.extend([val[i] for i in range_constexpr(4)])
-                    elif const_expr(async_lds):
-                        group = r // 4
-                        word = (col // VEC) ^ (group & V_SWIZZLE)
-                        off = (group * V_WORDS + word) * 4 * VEC
-                        packed = lds_load(v_lds, off, 4 * VEC).bitcast(fx.Uint32)
-                        for i in range_constexpr(4):
-                            values.append((packed[i] >> shift).to(narrow).bitcast(elem))
-                    else:
-                        for i in range_constexpr(4):
-                            off = (r + i) * DV + lds_col(r + i, col, VL)
-                            values.append(lds_load(v_lds, off, 1)[0])
-                frag = Vec.from_elements(values, elem)
-                if const_expr(wide_pv):
-                    return frag.to(fx.Float32).to(fx.BFloat16)
-                return frag
-            parts = []
-            for part in range_constexpr(PV_LANE_K // TR_N):
-                f = c * PV_LANE_K + part * TR_N
-                kb = (f // ACC) * M + acc_row(f % ACC)
-                r = kb + y
-                off = r * DV + lds_col(r, vc + D_OFFS[dt], VL)
-                vec = lds_load_tr(v_lds, off)
-                parts.extend([vec[i] for i in range_constexpr(TR_N)])
-            v_frag = Vec.from_elements(parts, elem)
+                return lds_load(v_lds, r * DV + lds_col(r, lm + D_OFFS[dt], False), 1)
+            v_frag = pipe.read_v(D_OFFS[dt], c, PV_LANE_K, acc_row)
             if const_expr(wide_pv):
                 return v_frag.to(fx.Float32).to(fx.BFloat16)
             return v_frag
@@ -634,6 +440,7 @@ def build_dense_fwd(
         neg_inf = fx.Float32(float("-inf"))
         f_zero = fx.Float32(0.0)
         zero_acc = Vec.filled(ACC, 0.0, fx.Float32)
+        pipe.bind_qk(q_frag, zero_acc, mfma, QK_STEPS)
         c_scale = fx.Float32(SCALE_LOG2E)
         if const_expr(per_head_scales is not None):
             # GQA shares all three descales within each KV group. Apply V's
@@ -716,66 +523,16 @@ def build_dense_fwd(
         def issue_k(start):
             issue(k_lds, k_base, k_head, k_s_tok, start, is_key=True)
 
-        if const_expr(register_pipeline):
-            pipe = RegisterPipeline(
-                register_steps,
-                BLOCK_N,
-                THREADS,
-                elem,
-                num_kv_heads,
-                tid,
-                (k_base, k_head, k_lds, D),
-                (v_base, v_head, v_lds, DV),
-                gload,
-                lds_load,
-            )
-            pipe.write_k(pipe.fetch_k(zero))
-        elif const_expr(window or padded_q or padded_k):
+        def issue_v(start):
+            issue(v_lds, v_base, v_head, v_s_tok, start, is_key=False)
+
+        if const_expr(window or padded_q or padded_k):
             if n_tiles > 0:
-                issue_k(tile_at(zero) * BLOCK_N)
+                pipe.prefetch_k(tile_at(zero) * BLOCK_N, issue_k)
         else:
-            issue_k(tile_at(zero) * BLOCK_N)
+            pipe.prefetch_k(tile_at(zero) * BLOCK_N, issue_k)
 
-        def dma_barrier():
-            # gpu.barrier() may drain VMEM. A separate hardware barrier
-            # preserves the partial wait (vmcnt(6) at D192, N64), keeping
-            # K(t+1) in flight during PV(t). Pin the scheduler at the boundary.
-            rocdl.s_barrier()
-            rocdl.sched_barrier(0)
-
-        def wait_for_tile(use_dma, pending=0):
-            if const_expr(use_dma):
-                rocdl.wait_asyncmark(pending)
-                dma_barrier()
-            else:
-                gpu.barrier()
-
-        def qk(b):
-            s = zero_acc
-            for ks in range_constexpr(len(QK_STEPS)):
-                o, w = QK_STEPS[ks]
-                n = M * w // WAVE
-                r = lm + b * M
-                if const_expr(fp8 and not cdna3):
-                    # The two 16-byte chunks have independent LDS swizzles.
-                    parts = [
-                        lds_load(
-                            k_lds,
-                            r * D + lds_col(r, column(o, n) + j * 16, KL),
-                            16,
-                        )
-                        for j in range_constexpr(2)
-                    ]
-                    k_a = Vec.from_elements(
-                        [p[i] for p in parts for i in range_constexpr(16)], elem
-                    )
-                else:
-                    k_a = lds_load(k_lds, r * D + lds_col(r, column(o, n), KL), n)
-                s = mfma[w](k_a, q_frag[ks], s)
-            return s
-
-        def maximum(a, b):
-            return fx.maxnumf(a, b) if register_pipeline else a.maximumf(b)
+        maximum = pipe.maximum
 
         def process_tile(state, t, with_mask):
             m_old = fx.Float32(state[0])
@@ -784,16 +541,10 @@ def build_dense_fwd(
             tile = tile_at(fx.Int32(t))
             kv0 = tile * BLOCK_N
 
-            if const_expr(register_pipeline):
-                scores, v_regs = pipe.qk(kv0, q_frag, zero_acc, mfma[KD], column, lm)
-            else:
-                # K(t) is ready and all waves have finished reading V(t-1).
-                wait_for_tile(k_dma)
-                issue(v_lds, v_base, v_head, v_s_tok, kv0, is_key=False)
-
+            score_at, v_regs = pipe.begin_qk(kv0, issue_v)
             x = []
             for b in range_constexpr(N_BLK):
-                s = scores[b] if register_pipeline else qk(b)
+                s = score_at(b)
                 for i in range_constexpr(ACC):
                     score = s[i]
                     if const_expr(not FOLD):
@@ -838,19 +589,10 @@ def build_dense_fwd(
                         score = vis.select(score, neg_inf)
                     x.append(fx.Float32(score))
 
-            if const_expr(not register_pipeline):
-                # Finish reading K before overwriting it, without draining V DMA.
-                if const_expr(async_lds):
-                    rocdl.s_waitcnt(lgkmcnt=0)
-                    dma_barrier()
-                else:
-                    gpu.barrier()
+            pipe.finish_qk()
             # On the last tile, repeat K(t) to keep the prefetch in bounds.
             next_key = tile_at(imin(fx.Int32(t) + 1, n_tiles - 1)) * BLOCK_N
-            if const_expr(register_pipeline):
-                k_regs = pipe.begin_pv(v_regs, next_key)
-            else:
-                issue_k(next_key)
+            k_regs = pipe.begin_pv(v_regs, next_key, issue_k)
 
             row_max = x[0]
             for i in range_constexpr(len(x) - 1):
@@ -859,8 +601,7 @@ def build_dense_fwd(
             if const_expr(FOLD):
                 row_max = row_max * c_scale
             m_new = maximum(m_old, row_max)
-            if const_expr(relaxed_max):
-                m_new, update = rebase_max(m_old, m_new)
+            m_new, update = pipe.rebase_max(m_old, m_new, relaxed_max)
             m_use = fx.Float32((m_new == neg_inf).select(f_zero, m_new))
             alpha = fx.Float32(fx.exp2(m_old - m_use, fastmath="afn"))
             if const_expr(fp8_pv):
@@ -873,7 +614,7 @@ def build_dense_fwd(
                 e = [xi - m_use for xi in x]
             p = [fx.Float32(fx.exp2(ei, fastmath="afn")) for ei in e]
             if const_expr(
-                relaxed_max or fp8_pv or (bf16_n128 and (vertical or M == 32))
+                update is not None or fp8_pv or (bf16_n128 and (vertical or M == 32))
             ):
                 # Reduce this tile independently of the running denominator.
                 tile_sum = Vec.from_elements(p, fx.Float32).reduce(
@@ -885,7 +626,7 @@ def build_dense_fwd(
                 for pi in p:
                     l_new = l_new + pi
             alpha_acc = Vec.from_elements([alpha], fx.Float32).broadcast_to(ACC)
-            if const_expr(relaxed_max):
+            if const_expr(update is not None):
                 if update:
                     o_acc = [o * alpha_acc for o in o_acc]
             else:
@@ -905,16 +646,7 @@ def build_dense_fwd(
                     for c in range_constexpr(PV_STEPS)
                 ]
 
-            if const_expr(register_pipeline):
-                o_acc = pipe.pv(kv0, next_key, k_regs, o_acc, p_b, pv_mfma, read_v)
-            else:
-                # V(t) must be ready but K(t+1) can still be in flight.
-                wait_for_tile(async_lds, pending=1 if k_dma else 0)
-                for dt in range_constexpr(D_TILES):
-                    acc = o_acc[dt]
-                    for c in range_constexpr(PV_STEPS):
-                        acc = pv_mfma(read_v(dt, c), p_b[c], acc)
-                    o_acc[dt] = acc
+            o_acc = pipe.pv(kv0, next_key, k_regs, o_acc, p_b, pv_mfma, read_v)
             return [m_new, l_new] + o_acc
 
         start_m, start_l = neg_inf, f_zero
@@ -936,8 +668,7 @@ def build_dense_fwd(
         if const_expr(MASK):
             for t, state in range(first_edge, n_tiles, fx.Int32(1), init=results):
                 results = yield process_tile(state, t, True)
-        if const_expr(async_lds and not register_pipeline):
-            rocdl.wait_asyncmark(0)
+        pipe.finish()
         m_fin = fx.Float32(results[0])
         if const_expr(fp8_pv):
             m_fin = m_fin - fx.Float32(PROB_SHIFT)
