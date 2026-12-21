@@ -169,7 +169,8 @@ class MegaMoEProductionJobsTest(unittest.TestCase):
         # EP8 / EP4 (6 MTPRs each, a4w4) and D=4608 EP8 / EP4 (3 MTPRs x 2 quants each);
         # one job serves every rank.
         self.assertEqual(
-            len(jobs), 18 + 6 + 3 * 8 + 3 * 6 + 3 + 2 * 6 + 2 * 4 + 3 * 2 + 2 * 6 + 2 * 6
+            len(jobs),
+            18 + 6 + 3 * 8 + 3 * 6 + 3 + 2 * 6 + 2 * 4 + 3 * 2 + 2 * 6 + 2 * 6,
         )
         self.assertEqual(
             sorted((job["quant"], job["mtpr"]) for job in ep4),

@@ -542,6 +542,121 @@ def test_small_route_max_tokens():
     assert _plan(1024).route_for(512) == (ROUTE_SMALL_M, 512)
 
 
+def test_high_tile_small_m_crossover_physical_rule():
+    """Physical high-rows-per-expert MXFP4 crossover switches 465..512-row calls to large_m when skip_pad=True
+    and return-wire cost is offset by int4 compression or topk > world_size, keeping 448 and FP8 weights on small_m.
+    """
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        H4608_EP4_LAYOUT,
+        H4608_EP8_LAYOUT,
+        K3_EP8_LAYOUT,
+        SMALL_M_HIGH_TILE_CROSSOVER_TOKENS,
+        small_m_route_max_tokens,
+    )
+
+    assert SMALL_M_HIGH_TILE_CROSSOVER_TOKENS == 464
+    for a_dtype in ("fp8", "fp4"):
+        for mtpr in (1024, 2048, 4096, 8192, 16384):
+            for wire in ("auto", "fp8", "int4"):
+                assert (
+                    small_m_route_max_tokens(
+                        mtpr, K3_EP8_LAYOUT, a_dtype, combine_wire=wire
+                    )
+                    == 464
+                ), (a_dtype, mtpr, wire)
+        # K3 mtpr=32768 disables skip_pad -> stays on small_m; FP8 weights stay on small_m everywhere.
+        assert small_m_route_max_tokens(32768, K3_EP8_LAYOUT, a_dtype) == 512
+        assert (
+            small_m_route_max_tokens(8192, K3_EP8_LAYOUT, "fp8", w_dtype="fp8") == 512
+        )
+        # H4608 EP8 (topk == world_size) crosses at 464 under int4, stays at 512 under auto/fp8/FP8 weights.
+        assert (
+            small_m_route_max_tokens(
+                8192, H4608_EP8_LAYOUT, a_dtype, combine_wire="int4"
+            )
+            == 464
+        )
+        assert (
+            small_m_route_max_tokens(
+                8192, H4608_EP8_LAYOUT, a_dtype, combine_wire="fp8"
+            )
+            == 512
+        )
+        assert (
+            small_m_route_max_tokens(
+                8192, H4608_EP8_LAYOUT, "fp8", w_dtype="fp8", combine_wire="int4"
+            )
+            == 512
+        )
+        # H4608 EP4 (avg_rows@512 = 42.7 <= 64) stays on small_m.
+        assert (
+            small_m_route_max_tokens(
+                8192, H4608_EP4_LAYOUT, a_dtype, combine_wire="int4"
+            )
+            == 512
+        )
+    # Untuned layout without skip_pad stays on small_m; a skip_pad-capable shape with topk > world_size
+    # (or R1/K26 under combine_wire='int4') inherits the crossover automatically without any allowlist.
+    assert small_m_route_max_tokens(8192, (8, 32, 4608, 2304), "fp8", topk=12) == 512
+    assert small_m_route_max_tokens(8192, H4608_EP8_LAYOUT, "fp8", topk=12) == 464
+    assert (
+        small_m_route_max_tokens(8192, (8, 32, 7168, 2048), "fp8", combine_wire="int4")
+        == 464
+    )
+    assert (
+        small_m_route_max_tokens(8192, H4608_EP8_LAYOUT, "fp8", w_dtype="fp8", topk=12)
+        == 512
+    )
+
+    k3_plan = build_mega_moe_bundle_plan(
+        8192,
+        a_dtype="fp8",
+        small_m_mtprs=DEFAULT_SMALL_M_MTPRS,
+        large_m=True,
+        experts_per_rank=112,
+        model_dim=3584,
+        inter_dim=3072,
+        world_size=8,
+        topk=16,
+    )
+    assert k3_plan.route_for(448) == (ROUTE_SMALL_M, 512)
+    assert k3_plan.route_for(464) == (ROUTE_SMALL_M, 512)
+    assert k3_plan.route_for(465) == (ROUTE_LARGE_M, 8192)
+    assert k3_plan.route_for(512) == (ROUTE_LARGE_M, 8192)
+
+
+def test_fp8_combine_always_high_tile_512():
+    """High-tile local_counts 512-capacity small_m sends FP8 rows on non-tok_done buckets without mixed
+    double-loads while keeping mtpr=256 and low-row-density / BF16-return layouts unchanged.
+    """
+    for shape in (
+        {
+            "world_size": 8,
+            "experts_per_rank": 112,
+            "model_dim": 3584,
+            "inter_dim": 3072,
+        },
+        {"world_size": 8, "experts_per_rank": 48, "model_dim": 4608, "inter_dim": 2304},
+    ):
+        for quant in ("a8w4", "a4w4"):
+            # mtpr=256 (1K-global / 128-per-rank regime) never sets fp8_combine_always.
+            assert not any(
+                select_fused_config(
+                    b, 256, quant=quant, **shape
+                ).fused_stage1.fp8_combine_always
+                for b in FUSED_TOKEN_BUCKETS
+                if b <= 256
+            )
+            for b in FUSED_TOKEN_BUCKETS:
+                if b > 512:
+                    continue
+                cfg = select_fused_config(b, 512, quant=quant, **shape)
+                assert cfg.fused_stage1.fp8_combine_always == (
+                    not cfg.fused_stage1.tok_done
+                )
+                assert not cfg.fused_stage2.comb_fp8_flat
+
+
 def test_route_exclusions():
     plan = _plan(8192)
     assert plan.route_for(100) == (ROUTE_SMALL_M, 256)
@@ -1241,6 +1356,7 @@ _LATE_KNOBS = (
     "prod_cnt_first",
     "shared_kernel_16ths",
     "bf16_rows_always",
+    "fp8_combine_always",
     "en_order",
     "presend_order",
     "unit_fresh",
@@ -1262,6 +1378,8 @@ _LATE_KNOBS = (
     "shared_in_only",
     "m31_rows",
     "m31_prepacked",
+    "g2_ready_first",
+    "g2_a4",
 )
 
 
@@ -2337,14 +2455,14 @@ _A4W4_FUSED_DIGESTS = {
     "v41_flash_ep4": "0b70fb3eb45b2b8ae707240bfe37fb630ddccdb79d135c998ef39ca7af8f8130",
     "v41_flash_ep2": "33f3d469fa5c059ce6cffc285e4a2adf967fc55e05c737fc4111a78fd84f90da",
     "r1_v3_ep8": "abf931f945aa3b4d89b6c998026505d25b342da3eb70f7ae9fa408718a09bc95",
-    "kimi_k3_ep8": "53fd797f8ab56a248c0bc4da4f3ff052aa6563650607c2457339d5c346ee49c1",
-    "h4608_ep8": "d79c6aa36b363617b4ec33340e21191ee24e617a652197cce8091e631b7b80f5",
-    "h4608_ep4": "b01e61ec38a9ad8f3d5011f30682b77acb2aed7dededf819eaadf1cc2e36664e",
+    "kimi_k3_ep8": "b36d59b024d8c48a821456606aef42919e68d669d705dff1568c25c972e31ccf",
+    "h4608_ep8": "9e1da167ec106a9ad7b86a43cf4100b7667940a983ad9aee0a8b80fb00a466bb",
+    "h4608_ep4": "e07c7b6c886db97c432d4115e09e726d4fa71ae174bd8e64065c359251d4985c",
 }
 _A8W4_FUSED_DIGESTS = {
-    "kimi_k3_ep8": "a95d2e57c08730dd943dd2d463cae776c5908e86b7e8d7db228d4c647acc2834",
-    "h4608_ep8": "6320e33c441c343a4a786550eaa2c09f6ab8004775d029e763603dd6208af42c",
-    "h4608_ep4": "27c24405e70feff44bff992fcfdd140ca2bedfbcfaa9e834615f1001a7876abf",
+    "kimi_k3_ep8": "9f621dbcdd24e9f018627f9fbd2fdda71975f760e6bbbc672b39134989903c13",
+    "h4608_ep8": "f31958a2ec9db77cbc8e96ee0da72cee0ebdef9248603259b6241c112a86b18b",
+    "h4608_ep4": "b7a8d87895050f992d6688117cf68c10bad529e72932f60b242b728d9b93082d",
 }
 _ROUTED_FUSED_DIGESTS = {
     **{(layout, "a4w4"): d for layout, d in _A4W4_FUSED_DIGESTS.items()},
@@ -2994,3 +3112,94 @@ def test_gate_ordered_spec():
     )
     with pytest.raises(AssertionError):
         large_m_kernel_specs(bad_no_tag, **kw)
+
+
+def test_g2_a4_opt_in_specs_and_ready_first(dry):
+    """Opt-in MXFP4 intermediate H (g2_a4), ready-first G2 claiming, and average-rows W1 caching."""
+    from aiter.aot.flydsl import mega_moe as aot
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import apply_g2_a4
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
+        compile_mega_moe_stage1,
+        large_m_kernel_specs,
+    )
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_v2 import MegaMoEV2
+
+    # 1. g2_a4 is strictly gated on quant="a4w4" in MegaMoEV2 and compiler.
+    job = next(
+        j
+        for j in aot.production_jobs(quants=("a8w4",))
+        if j["world_size"] == 4 and j["mtpr"] >= 1024
+    )
+    with pytest.raises(ValueError, match="g2_a4=True requires quant='a4w4'"):
+        MegaMoEV2(**aot._moe_kwargs(job), **aot._weights(job, dry), g2_a4=True)
+
+    # 2. General apply_g2_a4 sets g2_a4=True and shifts early_p / early_p_base upward across layouts.
+    for layout_name, shape, topk, mtpr in (
+        ("kimi_k3_ep8", _ROUTED_LAYOUTS["kimi_k3_ep8"], 16, 2048),
+        ("h4608_ep4", _ROUTED_LAYOUTS["h4608_ep4"], 8, 2048),
+        ("v41_flash_ep4", V41_FLASH_EP4_SHAPE, 6, 4096),
+    ):
+        base = select_fused_config(mtpr, mtpr, quant="a4w4", **shape)
+        assert not base.fused_stage2.g2_a4
+        cfg_a4 = apply_g2_a4(base)
+        assert cfg_a4.fused_stage2.g2_a4 is True
+        if base.fused_stage2.early_k > 0 and 0 < base.fused_stage2.early_p < 16:
+            assert cfg_a4.fused_stage2.early_p > base.fused_stage2.early_p
+        kw = {
+            "model_dim": shape["model_dim"],
+            "inter_dim": shape["inter_dim"],
+            "topk": topk,
+            "npes": shape["world_size"],
+            "mtpr": mtpr,
+            "experts_per_rank": shape["experts_per_rank"],
+            "num_valid_max": shape["world_size"] * mtpr * topk,
+        }
+        s2_t, c_t = large_m_kernel_specs(cfg_a4, **kw)
+        s2_d = dict(s2_t)
+        assert s2_d["a_dtype"] == "fp4", layout_name
+        # Compiler rejects a_dtype="fp8" (a8w4) when Stage2 a_dtype="fp4".
+        with pytest.raises(AssertionError, match="FP4 intermediate H"):
+            compile_mega_moe_stage1(
+                model_dim=shape["model_dim"],
+                inter_dim=shape["inter_dim"],
+                experts_per_rank=shape["experts_per_rank"],
+                fuse_npes=shape["world_size"],
+                fuse_topk=topk,
+                fuse_cap=shape["world_size"] * mtpr,
+                fuse_mtpr=mtpr,
+                fuse_scale_dim=shape["model_dim"] // 32,
+                fused_stage2=s2_t,
+                fused_combine=c_t,
+                sort_block_m=base.stage1.sort_block_m,
+                tile_n=base.stage1.tile_n,
+                num_waves=base.stage1.num_waves,
+                grid_mult=base.stage1.grid_mult,
+                num_dispatch_cu=base.stage1.num_dispatch_cu,
+                a_dtype="fp8",
+            )
+        # Ready-first modes (1, 2) wire cleanly; invalid mode rejected.
+        for rf in (1, 2):
+            cfg_rf = replace(
+                base, fused_stage2=replace(base.fused_stage2, g2_ready_first=rf)
+            )
+            s2_rf = dict(large_m_kernel_specs(cfg_rf, **kw)[0])
+            assert s2_rf["g2_ready_first"] == rf
+        with pytest.raises(AssertionError):
+            large_m_kernel_specs(
+                replace(
+                    base, fused_stage2=replace(base.fused_stage2, g2_ready_first=3)
+                ),
+                **kw,
+            )
+
+    # 3. General average-rows-per-expert W1 caching rule on EP4 H4608:
+    # bucket=1024 (avg 85.3 <= 128) streams cold experts (b_nt=3) with multi_tile_cached_w=True;
+    # bucket=2048 (avg 170.7 > 128) caches W1 in L2 (b_nt=0).
+    h4_1k = select_fused_config(
+        1024, 1024, quant="a4w4", **_ROUTED_LAYOUTS["h4608_ep4"]
+    )
+    h4_2k = select_fused_config(
+        2048, 2048, quant="a4w4", **_ROUTED_LAYOUTS["h4608_ep4"]
+    )
+    assert h4_1k.stage1.b_nt == 3 and h4_1k.fused_stage1.multi_tile_cached_w is True
+    assert h4_2k.stage1.b_nt == 0 and h4_2k.fused_stage1.multi_tile_cached_w is False

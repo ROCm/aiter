@@ -71,6 +71,7 @@ from .mega_moe_config import (
     LARGE_M_MIN_TOKENS,
     LARGE_M_MTPRS,
     MegaMoEConfig,
+    apply_g2_a4,
     fused_layout_supported,
     fused_quant,
     large_m_buckets,
@@ -2747,7 +2748,7 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
     FOLD = int(g2_fold)
     U128 = u128 is not None
     assert FOLD in (0, 16, 64) and (not FOLD or (g2_as_lds and BM == 64 and scale_stage_nbytes))
-    assert U128 == (FOLD == 64) and (not U128 or (SBM == 2 * BM and a_dtype == "fp8" and not has_pad))
+    assert U128 == (FOLD == 64) and (not U128 or (SBM == 2 * BM and a_dtype in ("fp8", "fp4") and not has_pad))
     c = derive_stage2_emit_constants(model_dim=model_dim, topk=topk, npes=npes,
         max_tok=max_tok, experts=experts, BM=BM, BN=BN, BK=BK, NW=NW, a_dtype=a_dtype,
         recv_cap=recv_cap, comb_inp_nbytes=comb_inp_nbytes, g2_bf16_lds=g2_bf16_lds,
@@ -2980,7 +2981,7 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
                     is_f8, KH_TILE_A, k_bytes, BM=BM, NW=NW, slot_rows=BM + FOLD)
                 if const_expr(FOLD):
                     issue_a_fold_rows_dt(arg_aq, lds_base_i32, slot, slot, p_m_row, wave, lane, KH_TILE_A, k_bytes,
-                        p_rows, BM=BM, slot_rows=BM + FOLD)
+                        p_rows, BM=BM, slot_rows=BM + FOLD, is_f8=is_f8)
 
         if const_expr(U128):
             # gemm2_compute_u128 issues its own A and A-scale copies.
@@ -3056,7 +3057,7 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
                 m_block_idx // fx.Int32(2), n_block_idx, lane, wave, ROWS=SBM, BN=BN, NW=NW, INTER=INTER_MAX,
                 N_OUT=N_OUT, use_nt=use_nt, experts_per_rank=experts, as_lds_off=2 * SBM * KH_TILE_A,
                 a_look=int(u128[0]), w_groups=int(u128[1]),
-                pre=None if u128_pre is None else (u128_pre[1], u128_pre[2]))
+                pre=None if u128_pre is None else (u128_pre[1], u128_pre[2]), a_dtype=a_dtype)
         else:
             accm_vecs, _m_row, n_block_idx, _n_out_rt = gemm2_compute_v2(lds_base_i32, arg_ascale, arg_bq,
                 arg_bscale, arg_eids, arg_aq, i32_max_m_blocks, unit_bx, lane, wave, i32_inter, i32_hidden,
@@ -3115,7 +3116,8 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
                 n_row0 = nd_ok.select(fx.Int32(fx.rocdl.readfirstlane(T.i32, fl[3])), fx.Int32(0))
                 words = gemm2_u128_prefetch(lds_base_i32, arg_bq, arg_bscale, arg_aq, arg_ascale,
                     nd_ok.select(nd, fx.Int32(0)), n_nb, n_e, lane, wave, ROWS=SBM, BN=BN, NW=NW, INTER=INTER_MAX,
-                    N_OUT=N_OUT, use_nt=use_nt, experts_per_rank=experts, as_lds_off=2 * SBM * KH_TILE_A)
+                    N_OUT=N_OUT, use_nt=use_nt, experts_per_rank=experts, as_lds_off=2 * SBM * KH_TILE_A,
+                    a_dtype=a_dtype)
                 r_pos = n_row0 + (tx_i32 < fx.Int32(SBM)).select(tx_i32, fx.Int32(0))
                 r_id = ptr_buf_tensor(arg_stids, fx.Int32)[r_pos]
                 r_w = ptr_buf_tensor(arg_sweights, fx.Float32)[r_pos]
@@ -3212,11 +3214,12 @@ def large_m_kernel_specs(
     row_nbytes = stage2_p2p_row_nbytes(model_dim, "fp8_blockwise_1x32")
     if k2.row_align:
         row_nbytes = ceildiv(row_nbytes, int(k2.row_align)) * int(k2.row_align)
+    s2_a_dtype = "fp4" if k2.g2_a4 else "fp8"
     # fmt: off
     s2_spec = (
         ("model_dim", model_dim), ("topk", topk), ("npes", npes), ("max_tok", mtpr),
         ("experts", experts_per_rank), ("BM", s2_bm), ("BN", s2_bn), ("BK", int(stage2.block_k)), ("NW", nw),
-        ("SBM", int(s1.sort_block_m)), ("a_dtype", "fp8"), ("use_nt", bool(stage2.use_nt)),
+        ("SBM", int(s1.sort_block_m)), ("a_dtype", s2_a_dtype), ("use_nt", bool(stage2.use_nt)),
         ("INTER_MAX", inter_dim), ("has_pad", False), ("g2_bhoist", bool(g2_bhoist)),
         ("g2_ascale_pf", bool(g2_ascale_pf)), ("recv_cap", npes * mtpr),
         ("comb_inp_nbytes", mtpr * topk * row_nbytes), ("g2_bf16_lds", False),
@@ -3225,6 +3228,9 @@ def large_m_kernel_specs(
     )
     if k2.xcd_chunk:
         s2_spec += (("g2_xcd_chunk", int(k2.xcd_chunk)),)
+    if k2.g2_ready_first:
+        assert k2.xcd_chunk and not k2.xcd_n and int(k2.g2_ready_first) in (1, 2)
+        s2_spec += (("g2_ready_first", int(k2.g2_ready_first)),)
     if k2.m_group:
         assert k2.xcd_chunk
         s2_spec += (("g2_m_group", int(k2.m_group)),)
@@ -3625,6 +3631,9 @@ def compile_mega_moe_stage1(
     if S2_NW != NUM_WAVES:
         raise ValueError(f"persistent Stage2 NW={S2_NW} must equal the Stage1 block wave count {NUM_WAVES}")
     S2_BM, S2_BN, S2_SBM = int(_s2["BM"]), int(_s2["BN"]), int(_s2["SBM"])
+    S2_A_DTYPE = str(_s2.get("a_dtype", "fp8"))
+    assert S2_A_DTYPE in ("fp8", "fp4")
+    assert S2_A_DTYPE == "fp8" or a_fp4, "FP4 intermediate H requires quant='a4w4'"
     if S2_SBM != sort_block_m or sort_block_m % S2_BM:
         raise ValueError(f"Stage2 BM={S2_BM}/SBM={S2_SBM} must tile Stage1 sort_block_m={sort_block_m}")
     MAX_G2_M_BLOCKS = int(_s2["max_g2_m_blocks"])
@@ -3632,6 +3641,9 @@ def compile_mega_moe_stage1(
     # chunks of that many units, so the m-blocks sharing a W2 (expert, n-block) slab run together on one
     # XCD and its L2 fetches the slab once. An exhausted XCD steals from the others.
     G2_XCD_CHUNK = int(_s2.get("g2_xcd_chunk", 0))
+    G2_READY_FIRST = int(_s2.get("g2_ready_first", 0))
+    assert G2_READY_FIRST in (0, 1, 2)
+    assert not G2_READY_FIRST or (G2_XCD_CHUNK > 0 and not bool(_s2.get("g2_xcd_n", 0)))
     G2_SHARDS = 8 if G2_XCD_CHUNK else WORK_SHARDS
     # g2_m_group > 0: the XCD claims walk groups of that many m-blocks, all n-blocks of a group before the next
     # group (n-major inside the group), so m-blocks close, and their tokens complete, throughout GEMM2.
@@ -3661,7 +3673,7 @@ def compile_mega_moe_stage1(
             "plan_lean", "plan_tag", "plan_spread", "g1_multi_cw", "disp_bucket", "disp_presend", "disp_presend_rows", "disp_ordered", "disp_ordered_par", "disp_presend_all", "g1_ord_claim", "sched_gate", "gate_ordered", "gate_order_tokens", "disp_pmb_small", "disp_pmb_max", "g2_m_group", "g2_early", "g2_early_xcd", "g2_nt_single", "g2_a_ahead", "g2_fast_next", "g2_fresh", "g2_xcd_n",
             "g2_early_mid", "disp_early_hist", "disp_hist_groups", "disp_fast_gate", "disp_peer_hoist",
             "disp_early_clear", "disp_free_launch", "plan_early_counts", "disp_src_plan", "disp_early_presend", "disp_exact_chunks", "disp_wave_tasks", "disp_presend_order", "g2_u128",
-            "g1_khalf", "g1_xcd_n2", "g1_claim_pre", "g2_u128_pre")
+            "g1_khalf", "g1_xcd_n2", "g1_claim_pre", "g2_u128_pre", "g2_ready_first")
     }
     # g1_short_rows > 0: a GEMM1 m-tile whose row g1_short_rows is padding (an expert's tail tile) runs a
     # g1_short_rows-row tile; padding sits at the end of an expert's rows, so so does every later row.
@@ -3935,7 +3947,14 @@ def compile_mega_moe_stage1(
     fz_enable_scales = fz_scale_bytes > 0
     fz_safe_end_i32 = (fz_n_i32 // 512) * 512
     _validate_dispatch_capacity(
-        fz_mtpr, fz_npes, fz_epr, fz_k, fz_tile_m, fz_nbytes, inter_dim, use_tile_resource
+        fz_mtpr,
+        fz_npes,
+        fz_epr,
+        fz_k,
+        fz_tile_m,
+        fz_nbytes,
+        inter_dim // 2 if S2_A_DTYPE == "fp4" else inter_dim,
+        use_tile_resource,
     )
 
     @fx.struct
@@ -4821,8 +4840,12 @@ def compile_mega_moe_stage1(
         if const_expr(use_tile_resource):
             out_rsrc = None
         else:
-            out_nbytes = tokens * fx.Int32(inter_dim)
-            out_rsrc = ptr_buf_tensor(fx.get_iter(out), fx.Int16, num_records_bytes=out_nbytes)
+            out_nbytes = tokens * fx.Int32(inter_dim // 2 if S2_A_DTYPE == "fp4" else inter_dim)
+            out_rsrc = ptr_buf_tensor(
+                fx.get_iter(out),
+                fx.Int8 if S2_A_DTYPE == "fp4" else fx.Int16,
+                num_records_bytes=out_nbytes,
+            )
         os_rsrc = ptr_buf_tensor(fx.get_iter(out_scale), fx.Int8, num_records_bytes=os_nbytes)
 
         if const_expr(G1_TEAM):
@@ -4919,7 +4942,7 @@ def compile_mega_moe_stage1(
             evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, out_cache_modifier=G1_OUT_CACHE, tile_zero=G1_TILE_ZERO,
             act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
             fused_v8=True, epi_lean=G1_EPI_LEAN, short_rows=G1_SHORT_ROWS, fold_rows=G1_FOLD, row_map=g1_row_map,
-            a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, pair_k=G1_PAIR_K,
+            a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, out_dtype=S2_A_DTYPE, pair_k=G1_PAIR_K,
             a_look=G1_A_LOOK, w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, fresh=G1_FRESH, under=g1_under,
             khalf=G1_KHALF,
             w1_gate_up_separated=w1_gate_up_separated,
@@ -4943,7 +4966,7 @@ def compile_mega_moe_stage1(
                     evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, out_cache_modifier=G1_OUT_CACHE, tile_zero=G1_TILE_ZERO,
                     act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
                     fused_v8=True, epi_lean=G1_EPI_LEAN, short_rows=G1_SHORT_ROWS, fold_rows=G1_FOLD, row_map=g1_row_map,
-                    a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, pair_k=G1_PAIR_K,
+                    a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, out_dtype=S2_A_DTYPE, pair_k=G1_PAIR_K,
                     a_look=G1_A_LOOK, w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, fresh=G1_FRESH, under=g1_under,
                     m_groups=g1_tg, khalf=G1_KHALF,
                     w1_gate_up_separated=w1_gate_up_separated,
@@ -4968,7 +4991,7 @@ def compile_mega_moe_stage1(
                 evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, out_cache_modifier=G1_OUT_CACHE, tile_zero=G1_TILE_ZERO,
                 act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
                 fused_v8=True, epi_lean=G1_EPI_LEAN, short_rows=G1_SHORT_ROWS, fold_rows=G1_FOLD, row_map=g1_row_map,
-                a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, pair_k=G1_PAIR_K,
+                a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, out_dtype=S2_A_DTYPE, pair_k=G1_PAIR_K,
                 a_look=G1_A_LOOK, w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, fresh=G1_FRESH, under=g1_under,
                 khalf=G1_KHALF,
                 w1_gate_up_separated=w1_gate_up_separated,
@@ -4991,7 +5014,7 @@ def compile_mega_moe_stage1(
                 evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, out_cache_modifier=G1_OUT_CACHE, tile_zero=G1_TILE_ZERO,
                 act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
                 fused_v8=True, epi_lean=G1_EPI_LEAN, short_rows=G1_MID_ROWS, row_map=g1_row_map,
-                a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, pair_k=G1_PAIR_K,
+                a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, out_dtype=S2_A_DTYPE, pair_k=G1_PAIR_K,
                 w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, fresh=G1_FRESH, under=g1_under,
                 khalf=G1_KHALF,
                 w1_gate_up_separated=w1_gate_up_separated,
@@ -5593,8 +5616,15 @@ def compile_mega_moe_stage1(
         # fast_next: 1 once thread 0 left the next unit's claim word in the scratch line during a unit's close.
         g2_fast_word = g2_scratch + 7
 
-        def _g2_claim():
-            # Thread 0: the next unit of this CTA's claim order and whether it exists.
+        def _g2_unit_m(u):
+            if const_expr(G2_M_GROUP > 0):
+                return _g2_group_decode(u, g2_total_m, g2_tile_order, g2_mix if G2_U128_GATE else None)[0]
+            if const_expr(G2_XCD_CHUNK > 0):
+                return u - (u // g2_total_m) * g2_total_m
+            return u // fx.Int32(g2_num_n_blocks)
+
+        def _g2_claim(nonblocking=False):
+            # Thread 0: the next unit of this CTA's claim order and whether it exists (-1: deferred when nonblocking).
             g2_unit = fx.Int32(0)
             g2_has = fx.Int32(0)
             if const_expr(G2_XCDN):
@@ -5620,6 +5650,64 @@ def compile_mega_moe_stage1(
                     if g2x_u < g2_total:
                         g2_unit = g2x_u
                         g2_has = fx.Int32(1)
+            elif const_expr(G2_XCD_CHUNK > 0 and G2_READY_FIRST > 0):
+                g2_xcd = fx.Int32(comm_ops.hw_xcc_id()) & fx.Int32(7)
+                g2_scan = fx.Int32(1)
+                while (g2_has == fx.Int32(0)) & (g2_scan != fx.Int32(0)):
+                    g2_best_sh = fx.Int32(-1)
+                    g2_best_u = fx.Int32(0x7FFFFFFF)
+                    for g2_i in range_constexpr(8):
+                        if g2_has == fx.Int32(0):
+                            g2_sh = (g2_xcd + fx.Int32(g2_i)) & fx.Int32(7)
+                            g2_haddr = addr_mtile_ctr + fx.Int64(G2_HEAD_BYTE_OFF) + fx.Int64(g2_sh) * fx.Int64(64)
+                            g2_pj = fx.Int32(comm_ops.load_i32_acquire(g2_haddr))
+                            g2_pq = g2_pj // fx.Int32(G2_XCD_CHUNK)
+                            g2_pu = (g2_pq * fx.Int32(8) + g2_sh) * fx.Int32(G2_XCD_CHUNK) + (
+                                g2_pj - g2_pq * fx.Int32(G2_XCD_CHUNK))
+                            if g2_pu < g2_total:
+                                if g2_pu < g2_best_u:
+                                    g2_best_u = g2_pu
+                                    g2_best_sh = g2_sh
+                                g2_pm = _g2_unit_m(g2_pu)
+                                g2_rdy = fx.Int32(0)
+                                if const_expr(G2_SKIP_PAD):  # noqa: SIM102
+                                    if (fx.ptr_load(g2_class + g2_pm).to(fx.Int32) & fx.Int32(1)) != fx.Int32(0):
+                                        g2_rdy = fx.Int32(1)
+                                if g2_rdy == fx.Int32(0):
+                                    g2_pt = g2_pm * g2_m_rows // fx.Int32(S2_SBM)
+                                    g2_pctr = fx.Int32(comm_ops.load_i32_acquire(
+                                        addr_mtile_ctr + fx.Int64(g2_pt) * fx.Int64(4)))
+                                    if g2_pctr > fx.Int32(N_TILES - 1):
+                                        g2_rdy = fx.Int32(1)
+                                if g2_rdy != fx.Int32(0):
+                                    g2_j = fx.Int32(comm_ops.atomic_add_agent(g2_haddr, fx.Int32(1)))
+                                    g2_q = g2_j // fx.Int32(G2_XCD_CHUNK)
+                                    g2_u = (g2_q * fx.Int32(8) + g2_sh) * fx.Int32(G2_XCD_CHUNK) + (
+                                        g2_j - g2_q * fx.Int32(G2_XCD_CHUNK))
+                                    if g2_u < g2_total:
+                                        g2_unit = g2_u
+                                        g2_has = fx.Int32(1)
+                    if g2_has == fx.Int32(0):
+                        if g2_best_sh < fx.Int32(0):
+                            # Every shard head is past g2_total (monotonic): all work is claimed.
+                            g2_scan = fx.Int32(0)
+                        elif const_expr(nonblocking):
+                            # Defer claim to _g2_head so claim_ahead never blocks or commits an unready unit.
+                            g2_has = fx.Int32(-1)
+                            g2_scan = fx.Int32(0)
+                        elif const_expr(G2_READY_FIRST == 1):
+                            # Fallback: commit the earliest unready shard (smallest peek_u).
+                            g2_haddr = addr_mtile_ctr + fx.Int64(G2_HEAD_BYTE_OFF) + fx.Int64(g2_best_sh) * fx.Int64(64)
+                            g2_j = fx.Int32(comm_ops.atomic_add_agent(g2_haddr, fx.Int32(1)))
+                            g2_q = g2_j // fx.Int32(G2_XCD_CHUNK)
+                            g2_u = (g2_q * fx.Int32(8) + g2_best_sh) * fx.Int32(G2_XCD_CHUNK) + (
+                                g2_j - g2_q * fx.Int32(G2_XCD_CHUNK))
+                            if g2_u < g2_total:
+                                g2_unit = g2_u
+                                g2_has = fx.Int32(1)
+                        else:
+                            # Mode 2: spin briefly until any shard head becomes ready (or all shards exhaust).
+                            fx.rocdl.s_sleep(1)
             elif const_expr(G2_XCD_CHUNK > 0):
                 g2_xcd = fx.Int32(comm_ops.hw_xcc_id()) & fx.Int32(7)
                 for g2_i in range_constexpr(8):
@@ -5659,17 +5747,17 @@ def compile_mega_moe_stage1(
 
         def _g2_claim_ahead():
             if tid == fx.Int32(0):
-                g2_next = _g2_claim()
+                g2_next = _g2_claim(nonblocking=True)
                 fx.ptr_store(g2_next[0], g2_ahead_unit)
                 fx.ptr_store(g2_next[1], g2_ahead_has)
 
         def _g2_ahead_issue():
             if tid == fx.Int32(0):
-                g2_next = _g2_claim()
+                g2_next = _g2_claim(nonblocking=True)
                 fx.ptr_store(g2_next[0], g2_ahead_unit)
                 fx.ptr_store(g2_next[1], g2_ahead_has)
                 g2_desc = fx.Int32(-1)
-                if const_expr(not G2_A_AHEAD_CLAIM_ONLY) and g2_next[1] != fx.Int32(0):
+                if const_expr(not G2_A_AHEAD_CLAIM_ONLY) and g2_next[1] > fx.Int32(0):
                     g2_am = _g2_group_decode(g2_next[0], g2_total_m, g2_tile_order)[0]
                     g2_acls = fx.ptr_load(g2_class + g2_am).to(fx.Int32)
                     if (g2_acls & fx.Int32(1)) == fx.Int32(0):
@@ -5687,11 +5775,11 @@ def compile_mega_moe_stage1(
             # issues (-1: none, skipped, or its GEMM1 not complete yet), with its n-block, raw expert id and first
             # srcmap row in the route rows' flag words 1..3.
             if tid == fx.Int32(0):
-                g2_next = _g2_claim()
+                g2_next = _g2_claim(nonblocking=True)
                 fx.ptr_store(g2_next[0], g2_ahead_unit)
                 fx.ptr_store(g2_next[1], g2_ahead_has)
                 g2_desc = fx.Int32(-1)
-                if g2_next[1] != fx.Int32(0):
+                if g2_next[1] > fx.Int32(0):
                     g2_amn = _g2_group_decode(g2_next[0], g2_total_m, g2_tile_order)
                     g2_am = g2_amn[0]
                     g2_acls = fx.ptr_load(g2_class + g2_am).to(fx.Int32)
@@ -5721,14 +5809,14 @@ def compile_mega_moe_stage1(
             n_has = fx.ptr_load(g2_ahead_has)
             n_m = _g2_group_decode(n_unit, g2_total_m, g2_tile_order)[0]
             n_cls = fx.Int32(0)
-            if n_has != fx.Int32(0):
+            if n_has > fx.Int32(0):
                 n_cls = fx.ptr_load(g2_class + n_m).to(fx.Int32)
                 if (n_cls & fx.Int32(1)) != fx.Int32(0):
                     n_has = fx.Int32(2)
             n_go = n_has == fx.Int32(1)
             n_bits = ((n_cls & fx.Int32(2)) << fx.Int32(29)) | ((n_cls & fx.Int32(4)) << fx.Int32(27))
             n_word = n_go.select(n_unit | n_bits, (n_has == fx.Int32(2)).select(fx.Int32(-2), fx.Int32(-1)))
-            n_ok = fx.Int32(1)
+            n_ok = (n_has >= fx.Int32(0)).select(fx.Int32(1), fx.Int32(0))
             if n_go:
                 n_ctr = fx.Int32(comm_ops.load_i32_acquire(
                     addr_mtile_ctr + fx.Int64(n_m * fx.Int32(S2_BM * G2_CM) // fx.Int32(S2_SBM)) * fx.Int64(4)))
@@ -6325,6 +6413,7 @@ class LargeMRuntime:
     # one per source token under dedup_rows (indexed_payload).
     GM_UNIT_SIZE = 128
     GM_COMPACT = True
+    _g2_a4 = False
 
     @classmethod
     def indexed_payload(
@@ -6423,13 +6512,14 @@ class LargeMRuntime:
         state_slots: int = 1, payload_arena=None, s1_output_arena=None, combine_input=None,
         quant_buffers=None, device: int | None = None, post_gemm2_rmsnorm: bool = False,
         post_gemm2_rms_zero_centered: bool = False, w1_gate_up_separated: bool = False, act: str = "silu",
-        situ_beta: float = 1.0, situ_linear_beta: float = 1.0):
+        situ_beta: float = 1.0, situ_linear_beta: float = 1.0, g2_a4: bool = False):
     # fmt: on
         """``payload_arena`` / ``s1_output_arena`` / ``combine_input`` / ``quant_buffers``:
         storage shared by the routes of one MegaMoEV2 (see GroupMajorPayloadArena,
         stage1_output_buffers and FlyDSLDispatchCombineIntraNodeOp; the quant buffers are
         the FP8 (a8w4) or packed FP4 (a4w4) rows and E8M0 scales of max_tok_per_rank
-        inputs); None allocates. The GEMM1 output is FP8 for both quants.
+        inputs); None allocates. The GEMM1 output is FP8 by default, or 1x32 MXFP4 when
+        ``g2_a4=True`` (opt-in, ``quant="a4w4"`` only).
 
         ``post_gemm2_rmsnorm`` / ``post_gemm2_rms_zero_centered``: MegaMoEV2's post-GEMM2 RMSNorm, whose
         (weight, eps) each forward() passes as ``post_norm``; GEMM2 rows travel unweighted.
@@ -6437,6 +6527,11 @@ class LargeMRuntime:
         ``w1_gate_up_separated``: ``w1`` holds each expert's gate rows then its up rows (see BWeightLoader._stripe)."""
         if quant not in FUSED_QUANTS:
             raise ValueError(f"LargeMRuntime supports quant in {FUSED_QUANTS}")
+        if g2_a4 and quant != "a4w4":
+            raise ValueError(
+                f"LargeMRuntime g2_a4=True requires quant='a4w4', got quant={quant!r}"
+            )
+        self._g2_a4 = bool(g2_a4)
         if experts % world_size != 0:
             raise ValueError(f"experts={experts} must be divisible by world_size={world_size}")
         if max_tok_per_rank <= 0 or max_tok_per_rank & (max_tok_per_rank - 1):
@@ -6602,8 +6697,15 @@ class LargeMRuntime:
         self._s1_scale_i32 = v["scale_em_i32"]
 
         self._s1_out, self._s1_osd = stage1_output_buffers(
-            self._s1_nvm, self.inter_dim, self.dev, arena=self._s1_output_arena
+            self._s1_nvm,
+            self.inter_dim,
+            self.dev,
+            a_dtype="fp4" if self._g2_a4 else "fp8",
+            arena=self._s1_output_arena,
         )
+        if self._g2_a4:
+            # Pass packed FP4 output to FlyDSL as 1-byte uint8 elements (matches _s1_rx).
+            self._s1_out = self._s1_out.view(torch.uint8)
 
     def _allocate_pair_order(self):
         # Per-expert buckets of mtpr routes for bucket_pairs, else mtpr * topk routes.
@@ -6778,11 +6880,14 @@ class LargeMRuntime:
         self.select_layer_state(layer_slot)
 
     def _config_for(self, tokens: int) -> MegaMoEConfig:
-        return select_fused_config(
+        config = select_fused_config(
             tokens, self.mtpr, world_size=self.world_size, experts_per_rank=self.epr,
             model_dim=self.model_dim, inter_dim=self.inter_dim, quant=fused_quant(self._a_dtype),
             combine_wire="fp8",
         )
+        if self._g2_a4:
+            config = apply_g2_a4(config)
+        return config
 
     def _select_config(self, tokens: int) -> MegaMoEConfig:
         config = self._config_for(tokens)

@@ -126,6 +126,7 @@ class MegaV2Spec:
                 inter_dim=self.inter_dim,
                 quant=self.quant,
             ),
+            topk=self.topk,
         )
 
 
