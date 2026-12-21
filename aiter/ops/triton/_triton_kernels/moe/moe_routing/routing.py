@@ -390,7 +390,11 @@ def _combined_routing_decode(
     BLOCK_EXPERT_TILES: tl.constexpr,
     BLOCK_MAP: tl.constexpr,
 ):
-    """Sort top-k gates in stable token order without cross-program dependencies."""
+    """Sort top-k gates in stable token order without cross-program dependencies.
+
+    N_EXPTS and BLOCK_TOKENS * TOPK must be powers of two. Expert and tile IDs
+    must each fit in the block map's 16-bit fields.
+    """
     expert_id = tl.program_id(0)
     tokens = tl.arange(0, BLOCK_TOKENS)
     all_gates = tl.arange(0, BLOCK_TOKENS * TOPK)
@@ -411,9 +415,10 @@ def _combined_routing_decode(
     tl.store(TileStart + expert_id, tile_start)
 
     block_ids = tl.arange(0, BLOCK_EXPERT_TILES)
+    # Block-map ABI: (tile << 16) | expert; GEMM decodes the tile with >> 16.
     tl.store(
         MDTileInfo + tile_start + block_ids,
-        (block_ids << tl.int16.primitive_bitwidth) | expert_id,
+        (block_ids << 16) | expert_id,
         mask=block_ids < n_tiles,
     )
     if expert_id == 0:

@@ -171,16 +171,17 @@ def sort_tokens_decode(expt_scal, expt_indx, bitmatrix, block_m, config):
     min_tokens = config.pop("MIN_TOKENS")
     max_tokens = config.pop("MAX_TOKENS")
     assert min_tokens <= n_tokens <= max_tokens and topk == 4 and block_m == 16
+    n_expts = 128
     n_gates = n_tokens * topk
     device = expt_scal.device
-    hist = torch.empty(128, dtype=torch.int32, device=device)
+    hist = torch.empty(n_expts, dtype=torch.int32, device=device)
     indices = torch.empty((2, n_gates), dtype=torch.uint16, device=device)
     gather, scatter = indices.unbind(0)
     weights = torch.empty(n_gates, dtype=expt_scal.dtype, device=device)
     raw, padded, block_map, _, _, _ = _compute_expt_data_internal(
-        128, n_gates, block_m, device
+        n_expts, n_gates, block_m, device
     )
-    _combined_routing_decode[(128,)](
+    _combined_routing_decode[(n_expts,)](
         gather,
         scatter,
         weights,
@@ -197,7 +198,7 @@ def sort_tokens_decode(expt_scal, expt_indx, bitmatrix, block_m, config):
         block_map.numel(),
         BLOCK_TOKENS=triton.next_power_of_2(n_tokens),
         BLOCK_EXPERT_TILES=triton.next_power_of_2(triton.cdiv(n_tokens, block_m)),
-        N_EXPTS=128,
+        N_EXPTS=n_expts,
         TOPK=topk,
         BLOCK_M=block_m,
         BLOCK_MAP=triton.next_power_of_2(block_map.numel()),

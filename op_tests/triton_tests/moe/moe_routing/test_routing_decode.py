@@ -53,6 +53,7 @@ def test_routing_decode_exact(batch, pattern, dtype):
     logits = make_logits(batch, pattern, dtype)
     reference = mod.routing_torch(logits, 4, sm_first=False)
     candidate = mod.routing(logits, 4, sm_first=False)
+    assert candidate[0].block_m == reference[0].block_m
     for actual, expected in zip(tensors(candidate)[1:], tensors(reference)[1:]):
         assert torch.equal(actual.to(torch.int32), expected.to(torch.int32))
     torch.testing.assert_close(
