@@ -180,6 +180,12 @@ def launch_gemm_a8w8(
         )
     if not use_cluster and cluster_n * cluster_k > 1:
         raise ValueError("[FlyDSL gfx1250] a plain launch has no cluster_n or K splits")
+    if fused_splitk and fuse_quant_out:
+        raise ValueError(
+            "[FlyDSL gfx1250] fused_splitk does not support fuse_quant_out"
+        )
+    if no_loop_cbar and cluster_n > 1:
+        raise ValueError("[FlyDSL gfx1250] no_loop_cbar requires cluster_n == 1")
     WMMA_M = WMMA_N = 16
     WMMA_K = 128
     WAVE = 32
@@ -277,6 +283,11 @@ def launch_gemm_a8w8(
     out_elem = fx.Float16 if out_is_f16 else fx.BFloat16
     out_cls = fx.Float32 if split_k > 1 else out_elem
     c_bytes = 4 if split_k > 1 else 2
+    if c_pad >= 0 and (c_pad * c_bytes) % 16 != 0:
+        raise ValueError(
+            f"[FlyDSL gfx1250] c_pad={c_pad} must keep LDS rows 16-byte aligned "
+            f"(multiple of {16 // c_bytes})"
+        )
     C_PAD = c_pad if c_pad >= 0 else (8 if tile_n >= 128 else 0)
     C_LDS_ROW = tile_n + C_PAD
     C_STORE_B = (tile_m * C_LDS_ROW * c_bytes + 127) // 128 * 128

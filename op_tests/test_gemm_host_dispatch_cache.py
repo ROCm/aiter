@@ -252,6 +252,194 @@ def test_blockscale_bpreshuffle_nested_body_and_rebind(monkeypatch):
     assert bool((y == 1).all())
 
 
+def test_gfx1250_validation_and_device_specialization_keys(monkeypatch):
+    """gfx1250 launchers validate GPU placement, shapes, strides, and c_pad, and key JIT caches by device."""
+    from types import SimpleNamespace
+
+    from aiter.aot.flydsl.dry_run import dry_run
+    from aiter.ops.flydsl import batched_gemm_a8w8_gfx1250 as bmm
+    from aiter.ops.flydsl import bpreshuffle_gemm_gfx1250 as ptpc
+    from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as mxfp8
+
+    ptpc_keys = []
+    mx_keys = []
+    bmm_keys = []
+    for mod, sink in ((ptpc, ptpc_keys), (mxfp8, mx_keys), (bmm, bmm_keys)):
+        monkeypatch.setattr(mod, "_lazy_import", lambda: None)
+        monkeypatch.setattr(mod, "_ptr_arg", lambda t: t)
+        monkeypatch.setattr(mod, "_fx", SimpleNamespace(Stream=lambda s: s))
+        monkeypatch.setattr(
+            mod,
+            "_run_compiled",
+            lambda exe, *args, specialization_key=None, _s=sink: _s.append(
+                (args, specialization_key)
+            ),
+        )
+    monkeypatch.setattr(bmm, "_check_e8m0", lambda *a, **kw: None)
+
+    with dry_run("gfx1250", 256):
+        x_back = torch.empty((16, 1024), dtype=dtypes.fp8, device="cuda")
+        x_strided = x_back[:, ::2]
+        x_pad = x_back[:, :512]
+        w_ok = torch.empty((128, 512), dtype=dtypes.fp8, device="cuda")
+        w_nc = torch.empty((512, 128), dtype=dtypes.fp8, device="cuda").t()
+        sa = torch.empty((16,), dtype=torch.float32, device="cuda")
+        sb = torch.empty((128,), dtype=torch.float32, device="cuda")
+        out = torch.empty((16, 128), dtype=dtypes.bf16, device="cuda")
+
+        # PTPC rejects strided XQ, non-contiguous WQ, cross-device tensors, bad Out shape.
+        with pytest.raises(
+            ValueError, match="XQ needs non-overlapping contiguous rows"
+        ):
+            ptpc.run_preshuffle_gemm_a8_gfx1250(
+                x_strided,
+                w_ok,
+                sa,
+                sb,
+                out,
+                16,
+                64,
+                128,
+                num_buffers=2,
+                m_warp=1,
+                n_warp=2,
+            )
+        with pytest.raises(ValueError, match="WQ must be contiguous"):
+            ptpc.run_preshuffle_gemm_a8_gfx1250(
+                x_pad, w_nc, sa, sb, out, 16, 64, 128, num_buffers=2, m_warp=1, n_warp=2
+            )
+        with pytest.raises(ValueError, match="same GPU"):
+            ptpc.run_preshuffle_gemm_a8_gfx1250(
+                x_pad,
+                w_ok,
+                torch.empty((16,), dtype=torch.float32, device="cpu"),
+                sb,
+                out,
+                16,
+                64,
+                128,
+                num_buffers=2,
+                m_warp=1,
+                n_warp=2,
+                split_k=4,
+                fused_splitk=True,
+            )
+        with pytest.raises(ValueError, match="expected Out"):
+            ptpc.run_gemm_a8w8_bpreshuffle_gfx1250(
+                x_pad,
+                w_ok,
+                sa,
+                sb,
+                torch.empty((15, 128), dtype=dtypes.bf16, device="cuda"),
+                "flydsl_bpreshuffle_wmma_t16x64x128_mw1_nw2_nb2_sk2_cm1_cn1_fsk",
+            )
+        with pytest.raises(ValueError, match="same GPU"):
+            ptpc.reduce_splitk_partials_gfx1250(
+                torch.empty((2, 16, 128), dtype=torch.float32, device="cpu"),
+                out,
+            )
+        with pytest.raises(RuntimeError, match="not a multiple of cluster_m"):
+            ptpc.run_preshuffle_gemm_a8_gfx1250(
+                x_pad,
+                w_ok,
+                sa,
+                sb,
+                out,
+                16,
+                64,
+                128,
+                num_buffers=2,
+                m_warp=1,
+                n_warp=2,
+                cluster_m=2,
+            )
+
+        # Row-padded XQ stays zero-copy and specialization_key carries XQ.device.
+        ptpc.run_preshuffle_gemm_a8_gfx1250(
+            x_pad, w_ok, sa, sb, out, 16, 64, 128, num_buffers=2, m_warp=1, n_warp=2
+        )
+        args_ptpc, key_ptpc = ptpc_keys[-1]
+        assert key_ptpc[0] == x_pad.device
+        assert args_ptpc[1].stride() == (1024, 1)
+
+        # MXFP8 validates same-GPU, preshuffled A contiguity, c_pad alignment, and device keys.
+        m, n, k = 256, 1024, 1024
+        xq = torch.empty((m, k), dtype=dtypes.fp8, device="cuda")
+        wq = torch.empty((n, k), dtype=dtypes.fp8, device="cuda")
+        xs = torch.empty((m, k // 128), dtype=dtypes.fp8_e8m0, device="cuda")
+        ws = torch.empty((n // 128, k // 128), dtype=dtypes.fp8_e8m0, device="cuda")
+        y = torch.empty((m, n), dtype=dtypes.bf16, device="cuda")
+        with pytest.raises(ValueError, match="same GPU"):
+            mxfp8.run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
+                xq,
+                wq,
+                xs.cpu(),
+                ws,
+                y,
+                "flydsl_mxfp8_128_bpreshuffle_wmma_t64x128x128_mw2_nw2_nb2_sk1_cm1_cn1",
+            )
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            mxfp8.run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
+                xq,
+                wq,
+                xs,
+                ws,
+                y,
+                "flydsl_mxfp8_128_bpreshuffle_wmma_t64x128x128_mw2_nw2_nb2_sk1_cm1_cn1_cp4",
+            )
+        xq_pad = torch.empty((m, k + 128), dtype=dtypes.fp8, device="cuda")[:, :k]
+        with pytest.raises(ValueError, match="preshuffled A must be contiguous"):
+            mxfp8.run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
+                xq_pad,
+                wq,
+                xs,
+                ws,
+                y,
+                "flydsl_mxfp8_128_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm1_cn2_apre",
+                a_is_preshuffled=True,
+            )
+        mxfp8.run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
+            xq_pad,
+            wq,
+            xs,
+            ws,
+            y,
+            "flydsl_mxfp8_128_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm1_cn2",
+        )
+        mxfp8.run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
+            xq_pad,
+            wq,
+            xs,
+            ws,
+            y,
+            "flydsl_mxfp8_128_bpreshuffle_wmma_t64x128x128_mw2_nw2_nb2_sk1_cm1_cn1",
+        )
+        assert mx_keys[-2][1][0] == xq_pad.device and mx_keys[-1][1][0] == xq_pad.device
+
+        # Batched MX32 & MX128 specialization keys carry XQ.device.
+        bm, bb, bn, bk = 16, 2, 256, 512
+        bx = torch.empty((bm, bb, bk), dtype=dtypes.fp8, device="cuda")
+        bw = torch.empty((bb, bn, bk), dtype=dtypes.fp8, device="cuda")
+        bo = torch.empty((bm, bb, bn), dtype=dtypes.bf16, device="cuda")
+        bmm.run_bmm_a8w8_mxfp8_32_gfx1250(
+            bx,
+            bw,
+            torch.empty((bm, bb, bk // 32), dtype=dtypes.fp8_e8m0, device="cuda"),
+            torch.empty((bb, bn, bk // 32), dtype=dtypes.fp8_e8m0, device="cuda"),
+            bo,
+        )
+        bmm.run_bmm_a8w8_mxfp8_128_gfx1250(
+            bx,
+            bw,
+            torch.empty((bm, bb, bk // 128), dtype=dtypes.fp8_e8m0, device="cuda"),
+            torch.empty(
+                (bb, bn // 128, bk // 128), dtype=dtypes.fp8_e8m0, device="cuda"
+            ),
+            bo,
+        )
+        assert bmm_keys[-2][1][0] == bx.device and bmm_keys[-1][1][0] == bx.device
+
+
 def _gpu():
     return torch.cuda.is_available()
 

@@ -98,10 +98,36 @@ def run_preshuffle_gemm_a8_gfx1250(
     if XQ.element_size() != 1 or WQ.element_size() != 1:
         raise RuntimeError("[FlyDSL gfx1250] A/B must be 1-byte fp8 storage")
 
+    dev = XQ.device
+    if dev.type != "cuda" or any(
+        t.device != dev
+        for t in (WQ, x_scale, w_scale, Out) + (() if partials is None else (partials,))
+    ):
+        raise ValueError(
+            "[FlyDSL gfx1250] inputs, scales, output and partials must be on the same GPU"
+        )
+
     M, K = XQ.shape
     N = WQ.shape[0]
     if K != WQ.shape[1]:
         raise RuntimeError(f"[FlyDSL gfx1250] K mismatch: A.K={K} vs B.K={WQ.shape[1]}")
+    if Out.shape != (M, N):
+        raise ValueError(
+            f"[FlyDSL gfx1250] expected Out ({M}, {N}), got {tuple(Out.shape)}"
+        )
+    xq_s0, xq_s1 = XQ.stride()
+    lda = K if M == 1 else xq_s0
+    if xq_s1 != 1 or not K <= lda < 1 << 31:
+        raise ValueError(
+            "[FlyDSL gfx1250] XQ needs non-overlapping contiguous rows and an "
+            f"int32 row stride, got strides={(xq_s0, xq_s1)} for {M}x{K}"
+        )
+    wq_s0, wq_s1 = WQ.stride()
+    if wq_s1 != 1 or (N > 1 and wq_s0 != K):
+        raise ValueError(
+            "[FlyDSL gfx1250] WQ must be contiguous, got "
+            f"strides={(wq_s0, wq_s1)} for {N}x{K}"
+        )
     if N % tile_n != 0:
         raise RuntimeError(f"[FlyDSL gfx1250] N={N} not a multiple of tile_n={tile_n}")
     if K % _WMMA_K != 0 or K % tile_k != 0:
@@ -119,6 +145,17 @@ def run_preshuffle_gemm_a8_gfx1250(
     split_k = max(1, int(split_k))
     cluster_m = max(1, int(cluster_m))
     cluster_n = max(1, int(cluster_n))
+    if not (1 <= cluster_m < 16 and 1 <= cluster_n < 16) or cluster_m * cluster_n > 16:
+        raise RuntimeError(
+            f"[FlyDSL gfx1250] cluster dimensions must be 1..15 with product <= 16, "
+            f"got {cluster_m}x{cluster_n}"
+        )
+    if not cluster_m_grid_ok(M, tile_m, cluster_m):
+        raise RuntimeError(
+            f"[FlyDSL gfx1250] M={M} gives "
+            f"ceil(M/tile_m)={(M + tile_m - 1) // tile_m} M-tiles, which is not a "
+            f"multiple of cluster_m={cluster_m}"
+        )
     if N % (tile_n * cluster_n) != 0:
         raise RuntimeError(
             f"[FlyDSL gfx1250] N={N} must be a multiple of "
@@ -152,26 +189,25 @@ def run_preshuffle_gemm_a8_gfx1250(
             f"[FlyDSL gfx1250] {nb}-buffer pipeline needs >= {min_k_tiles} K-tiles per "
             f"split-k chunk, got {num_k_tiles} (K={K}, split_k={split_k}, tile_k={tile_k})"
         )
-    if split_k > 1:
-        if Out.stride(1) != 1:
-            raise RuntimeError(
-                "[FlyDSL gfx1250] split_k>1 needs contiguous Out rows, got "
-                f"strides={tuple(Out.stride())} for {M}x{N}"
-            )
-        # A padded row stride is reduced row-by-row, so each row start must keep
-        # the 16B alignment the vectorised copy needs.
-        if Out.stride(0) != N and (Out.stride(0) & 7 or N & 7):
-            raise RuntimeError(
-                f"[FlyDSL gfx1250] split_k>1 with padded Out rows needs N and "
-                f"stride(0) to be multiples of 8, got N={N}, "
-                f"stride(0)={Out.stride(0)}"
-            )
+    out_s0, out_s1 = Out.stride()
+    ldc = N if M == 1 else out_s0
+    if out_s1 != 1 or not N <= ldc < 1 << 31:
+        raise ValueError(
+            "[FlyDSL gfx1250] Out needs non-overlapping contiguous rows and an "
+            f"int32 row stride, got strides={(out_s0, out_s1)} for {M}x{N}"
+        )
+    # A padded row stride is reduced row-by-row, so each row start must keep
+    # the 16B alignment the vectorised copy needs.
+    if split_k > 1 and ldc != N and (ldc & 7 or N & 7):
+        raise RuntimeError(
+            f"[FlyDSL gfx1250] split_k>1 with padded Out rows needs N and "
+            f"stride(0) to be multiples of 8, got N={N}, "
+            f"stride(0)={ldc}"
+        )
 
     sa = _as_1d_fp32(x_scale, M, "x_scale")
     sb = _as_1d_fp32(w_scale, N, "w_scale")
 
-    lda = XQ.stride(0)
-    ldc = Out.stride(0)
     defer_reduce = partials is not None
     fused = (
         bool(fused_splitk)
@@ -181,11 +217,6 @@ def run_preshuffle_gemm_a8_gfx1250(
         )
         and lean_stripe_fits(tile_m, split_k, ldc)
     )
-    if fused and not cluster_m_grid_ok(M, tile_m, cluster_m):
-        raise RuntimeError(
-            f"[FlyDSL gfx1250] fused split-K needs ceil(M/tile_m) to be a multiple "
-            f"of cluster_m={cluster_m}, got M={M}, tile_m={tile_m}"
-        )
     if defer_reduce:
         if split_k == 1 or ldc != N:
             raise RuntimeError(
@@ -257,7 +288,7 @@ def run_preshuffle_gemm_a8_gfx1250(
         1,  # batch (runtime)
         *gemm_spec[15:],
         _ptr_arg(Out),  # arg_scale_out
-        specialization_key=gemm_spec,
+        specialization_key=(XQ.device, *gemm_spec),
     )
     if partials is not None and not fused and not defer_reduce:
         _launch_splitk_reduce(partials, Out, out_dtype, stream)
@@ -286,6 +317,8 @@ def reduce_splitk_partials_gfx1250(partials: Tensor, Out: Tensor) -> Tensor:
     ``(split_k, M, N)`` partials into the dense ``(M, N)`` bf16/f16 ``Out`` with
     the same kernel the GEMM would have launched."""
     _lazy_import()
+    if Out.device.type != "cuda" or partials.device != Out.device:
+        raise ValueError("[FlyDSL gfx1250] partials and Out must be on the same GPU")
     out_dtype = _OUT_DTYPE_NAME.get(Out.dtype)
     if (
         out_dtype is None
@@ -340,9 +373,9 @@ def run_gemm_a8w8_bpreshuffle_gfx1250(
     if cfg is None:
         raise ValueError(f"[FlyDSL gfx1250] unrecognised kernelName: {kernel_name!r}")
     cluster_m = cfg["cluster_m"]
-    if cfg["fused_splitk"]:
+    if (cfg["fused_splitk"] or cluster_m > 1) and XQ.dim() == 2:
         cluster_m = (
-            resolve_cluster_m(Out.shape[0], cfg["tile_m"], cluster_m) or cluster_m
+            resolve_cluster_m(XQ.shape[0], cfg["tile_m"], cluster_m) or cluster_m
         )
     return run_preshuffle_gemm_a8_gfx1250(
         XQ,

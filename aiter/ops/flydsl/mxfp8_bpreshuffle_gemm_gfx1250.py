@@ -294,6 +294,10 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     compute_bound = is_compute_wmma_kernel_name(kernel_name)
     if compute_bound and c_pad >= 0:
         raise ValueError("c_pad applies to the generic kernel only")
+    if c_pad >= 0 and (c_pad * (4 if int(split_k) > 1 else 2)) % 16 != 0:
+        raise ValueError(
+            f"[FlyDSL gfx1250 mxfp8] c_pad={c_pad} must keep LDS rows 16-byte aligned"
+        )
     if compute_bound and quad_early:
         raise ValueError(
             "quad_early applies to the generic mxscale quadrant kernel only"
@@ -408,12 +412,35 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
     a_rows, K = XQ.shape
     M = Out.shape[0] if a_preshuffle else a_rows
     N = WQ.shape[0]
-    if Out.shape != (M, N) or Out.device != XQ.device:
+    dev = XQ.device
+    if dev.type != "cuda" or any(
+        t.device != dev
+        for t in (WQ, x_scale, w_scale, Out)
+        + (() if y_scale_out is None else (y_scale_out,))
+    ):
         raise ValueError(
-            f"[FlyDSL gfx1250 mxfp8] expected Out ({M}, {N}) on {XQ.device}, "
+            "[FlyDSL gfx1250 mxfp8] inputs, scales and output must be on the same GPU"
+        )
+    if Out.shape != (M, N):
+        raise ValueError(
+            f"[FlyDSL gfx1250 mxfp8] expected Out ({M}, {N}) on {dev}, "
             f"got {tuple(Out.shape)} on {Out.device}"
         )
     # A one-row view may have an arbitrary unused row stride.
+    lda = K if a_rows == batch == 1 else XQ.stride(0)
+    if XQ.stride(1) != 1 or not K <= lda < 1 << 31:
+        raise ValueError(
+            "[FlyDSL gfx1250 mxfp8] XQ needs non-overlapping contiguous rows "
+            f"and an int32 row stride, got strides={tuple(XQ.stride())}"
+        )
+    if a_preshuffle and not XQ.is_contiguous():
+        raise ValueError("gfx1250 MXFP8 preshuffled A must be contiguous")
+    wq_s0, wq_s1 = WQ.stride()
+    if wq_s1 != 1 or (N > 1 and wq_s0 != K):
+        raise ValueError(
+            "[FlyDSL gfx1250 mxfp8] WQ must be contiguous, got "
+            f"strides={(wq_s0, wq_s1)} for {N}x{K}"
+        )
     ldc = N if M == batch == 1 and not fuse_quant else Out.stride(0)
     if Out.stride(1) != 1 or not N <= ldc < 1 << 31:
         raise ValueError(
@@ -627,7 +654,6 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             f"{tuple(Out.stride())}"
         )
 
-    lda = XQ.stride(0)
     _lazy_import()
     torch_stream = torch.cuda.current_stream(device=XQ.device)
     stream = _fx.Stream(torch_stream)
@@ -714,7 +740,7 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             *specialization,
             batch,
             *tail,
-            specialization_key=specialization + tail,
+            specialization_key=(XQ.device, *specialization, *tail),
         )
     else:
         specialization = constexpr_args + (
@@ -742,7 +768,14 @@ def _run_mxfp8_bpreshuffle_gemm_a8_gfx1250(
             quad_early,
             no_loop_cbar,
             rank0,
-            specialization_key=(specialization, c_pad, quad_early, no_loop_cbar, rank0),
+            specialization_key=(
+                XQ.device,
+                specialization,
+                c_pad,
+                quad_early,
+                no_loop_cbar,
+                rank0,
+            ),
         )
     if partials is not None and not fused:
         dense = ldc == N
@@ -918,7 +951,10 @@ def run_gemm_a8w8_mxfp8_128_bpreshuffle_gfx1250(
     # Out always carries true M; a preshuffled XQ may include one pad row.
     cfg = dict(
         _resolved_wmma_config(
-            kernel_name, Out.shape[0], allow_cluster_m_fallback, False
+            kernel_name,
+            Out.shape[0] if Out.dim() >= 1 else 0,
+            allow_cluster_m_fallback,
+            False,
         )
     )
     if cfg["a_preshuffle"] and not a_is_preshuffled:
@@ -980,7 +1016,11 @@ def run_gemm_a8w8_mxfp8_32_bpreshuffle_gfx1250(
     ``w_scale_32x32``; WQ is 16x16 preshuffled. ``batch`` and
     ``y_scale_out``: see ``_run_mxfp8_bpreshuffle_gemm_a8_gfx1250``.
     """
-    cfg = dict(_resolved_wmma_config(kernel_name, Out.shape[0], True, True))
+    cfg = dict(
+        _resolved_wmma_config(
+            kernel_name, Out.shape[0] if Out.dim() >= 1 else 0, True, True
+        )
+    )
     if cfg["a_preshuffle"]:
         raise ValueError(
             f"[FlyDSL gfx1250 mxfp8_32] a_preshuffle is not supported: {kernel_name!r}"
