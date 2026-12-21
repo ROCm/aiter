@@ -3802,7 +3802,8 @@ def test_triton_unified_attn_deterministic_supported(monkeypatch) -> None:
 
     for arch, decode, prefill in (
         ("gfx950", True, True),
-        ("gfx942", True, True),
+        # gfx942 prefill needs a head size, which this call does not pass
+        ("gfx942", True, False),
         ("gfx90a", False, False),
     ):
         monkeypatch.setattr(ua, "DEVICE_ARCH", arch)
@@ -3867,11 +3868,13 @@ def test_triton_unified_attn_deterministic_supported_head_size(monkeypatch) -> N
     monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx942")
     assert not supported(prefill=True, head_size=256)
     assert supported(prefill=True, head_size=128)
-    assert supported(prefill=True)  # head_size not given: not checked
+    # gfx942 prefill is verified per head size: an unknown one is unsupported
+    assert not supported(prefill=True)
     # the limit is for prefill only
     assert supported(head_size=256)
     monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx950")
     assert supported(prefill=True, head_size=256)
+    assert supported(prefill=True)  # no head size limit on gfx950
 
 
 @requires_det_prefill

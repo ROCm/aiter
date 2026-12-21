@@ -211,15 +211,17 @@ def _deterministic_unsupported(
         # block, which follows the batch.
         unsupported.append(f"prefill on the {backend} backend (Triton backend only)")
     max_head_size = _DETERMINISTIC_PREFILL_MAX_HEAD_SIZE.get(DEVICE_ARCH)
-    if (
-        head_size is not None
-        and max_head_size is not None
-        and head_size > max_head_size
-    ):
-        unsupported.append(
-            f"prefill with head size {head_size} on {DEVICE_ARCH} "
-            f"(verified up to {max_head_size})"
-        )
+    if max_head_size is not None:
+        if head_size is None:
+            unsupported.append(
+                f"prefill with an unknown head size on {DEVICE_ARCH} "
+                f"(verified up to {max_head_size})"
+            )
+        elif head_size > max_head_size:
+            unsupported.append(
+                f"prefill with head size {head_size} on {DEVICE_ARCH} "
+                f"(verified up to {max_head_size})"
+            )
     if bidirectional_query_block:
         unsupported.append("prefill with bidirectional_query_block")
     if position_biases:
@@ -249,8 +251,9 @@ def unified_attention_deterministic_supported(
     """Whether unified_attention(deterministic=True) runs these calls on this device:
     decode batches (max_seqlen_q == 1), or with prefill=True also prefill batches.
     Decode runs on gfx942 and gfx950. Prefill runs on gfx950, and on gfx942 with
-    head_size <= 128 (head_size is the larger of the q/k and v head sizes, and is
-    not checked when None). Prefill also requires bf16 and the Triton backend.
+    head_size <= 128 (head_size is the larger of the q/k and v head sizes; gfx942
+    prefill requires it, and a missing head_size counts as unsupported there).
+    Prefill also requires bf16 and the Triton backend.
     The arguments that are given are checked as unified_attention checks them.
     use_alibi_slopes and use_qq_bias tell if the calls pass alibi_slopes and
     qq_bias, as in the kernel config.
@@ -872,7 +875,10 @@ def unified_attention(
     up to 1.3x that of deterministic=False for one long full-attention prompt (32k
     tokens), and about 0.9x with a 128-token sliding window. On gfx942 about
     0.90-1.01x of deterministic=False at head size 64 and 128 for prefills of 1024
-    tokens or more.
+    tokens or more. Short extends (few new tokens over a long cached prefix) can be
+    over 10x slower than deterministic=False: deterministic mode runs the 2d kernel
+    with no KV split, so the grid has only num_seqs x num_kv_heads programs and each
+    reads the full KV range.
     """
     # Not an assert: `python -O` strips it and the kernel would mask causally.
     if not causal:
