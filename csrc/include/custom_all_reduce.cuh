@@ -651,6 +651,20 @@ __global__ void __launch_bounds__(512, 1)
 // these packs.
 constexpr int kUpcastPack = 4;
 using UpcastSums          = opus::vector_t<opus::fp32_t, kUpcastPack>;
+// The bytes of one load: kUpcastPack 2-byte inputs. Every rank loads a
+// registered input in place, so it must start on this width.
+constexpr int kUpcastLoadBytes = kUpcastPack * 2;
+
+// Whether the byte ranges [a, a + na) and [b, b + nb) share a byte. A rank's
+// upcast kernel may store into its outputs while peers still load its
+// registered input: their barriers are per block. So no output may overlap a
+// registered input.
+inline bool bytes_overlap(const void* a, size_t na, const void* b, size_t nb)
+{
+    const auto x = reinterpret_cast<uintptr_t>(a);
+    const auto y = reinterpret_cast<uintptr_t>(b);
+    return na != 0 && nb != 0 && x < y + nb && y < x + na;
+}
 
 template <typename T, int ngpus>
 __global__ void __launch_bounds__(512, 1)

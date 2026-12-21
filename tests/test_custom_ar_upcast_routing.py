@@ -1,17 +1,24 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """The host-side routes of the all-reduce into fp32 and of the fused all-reduce
-+ short convolution: which kernels custom_all_reduce(x, out_dtype=fp32) takes
-above the Lamport one-shot's cap, and the archs launch_fused_allreduce_short_conv
-runs on. No GPU or process group is needed: the communicator is a stub and the
-ops are mocks.
++ short convolution. They cover which kernels
+custom_all_reduce(x, out_dtype=fp32) takes above the Lamport one-shot's cap,
+and the copy that a captured input they cannot load in place gets. They also
+cover the archs launch_fused_allreduce_short_conv runs on. No GPU or process
+group is needed: the communicator is a stub and the ops are mocks.
 """
+
+import re
+from pathlib import Path
 
 import pytest
 import torch
 
+from aiter.dist.device_communicators import custom_all_reduce as car
 from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
 from aiter.ops import custom_all_reduce as ops
+
+CUH = Path(__file__).resolve().parents[1] / "csrc/include/custom_all_reduce.cuh"
 
 
 def _comm(is_gfx1250, world_size):
@@ -96,3 +103,122 @@ def test_fused_short_conv_launcher_arch(monkeypatch, gfx, runs):
         with pytest.raises(RuntimeError, match=f"not {gfx}"):
             ops.launch_fused_allreduce_short_conv(**_short_conv_operands())
         assert not calls
+
+
+class _Store:
+    """The store exchange of a communicator: records what this rank sends.
+    The routes into fp32 must send nothing."""
+
+    def __init__(self):
+        self.sent = []
+
+    def all_gather_object(self, obj):
+        self.sent.append(obj)
+        return [obj] * 4
+
+
+def _capturing_comm(monkeypatch):
+    """A communicator of four ranks inside a capture on the registered path,
+    whose all_reduce records the input it gets and registered_input."""
+    ca = CustomAllreduce.__new__(CustomAllreduce)
+    ca.disabled = False
+    ca._ptr = 0
+    ca._IS_CAPTURING = True
+    ca._register_for_capturing = True
+    ca._pool = _Store()
+    ca.calls = []
+    ca._capture_registered = lambda inp: ca.enable_register_for_capturing
+
+    def all_reduce(inp, *, out=None, use_new, open_fp8_quant, registered_input):
+        ca.calls.append((inp, registered_input))
+        return out
+
+    ca.all_reduce = all_reduce
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    return ca
+
+
+@pytest.mark.parametrize(
+    "offset,out_dtype,copied",
+    [
+        (0, torch.float32, False),
+        (1, torch.float32, True),  # 2B past an 8B boundary
+        (2, torch.float32, True),  # 4B
+        (4, torch.float32, False),  # 8B
+        (1, torch.bfloat16, False),  # the plain all-reduce keeps its input
+    ],
+)
+def test_captured_input_alignment(monkeypatch, offset, out_dtype, copied):
+    """Into fp32 on the registered path, a captured input the kernels cannot
+    load in place (not _UPCAST_LOAD_BYTES aligned) reaches the op as an
+    aligned copy, which is registered. Each case registers its input, as
+    every other rank does, and no case uses the store."""
+    ca = _capturing_comm(monkeypatch)
+    x = torch.arange(4096 + 8, dtype=torch.bfloat16)
+    assert x.data_ptr() % 8 == 0  # kUpcastLoadBytes
+    view = x[offset : offset + 4096]
+    ca._all_reduce_out_of_place(view, out_dtype, True, False)
+    [(inp, registered)] = ca.calls
+    assert registered and ca._pool.sent == []
+    if copied:
+        assert inp.data_ptr() % 8 == 0 and inp.data_ptr() != view.data_ptr()
+        assert torch.equal(inp, view)
+    else:
+        assert inp is view
+
+
+@pytest.mark.parametrize("offset", [0, 1])  # on 8B; 2B past it
+def test_unexportable_captured_input_raises_on_every_rank(monkeypatch, offset):
+    """Into fp32 on the registered path, an input that cannot be IPC-exported
+    raises whatever its address, so every rank fails at the same collective.
+    A rank whose input is not aligned must not check its copy instead, which
+    can be exported: it would go on to flush_graph_buffers alone."""
+    ca = _capturing_comm(monkeypatch)
+    del ca._capture_registered  # the export check itself
+    x = torch.arange(4096 + 8, dtype=torch.bfloat16)
+    view = x[offset : offset + 4096]
+    lo = x.untyped_storage().data_ptr()
+    hi = lo + x.untyped_storage().nbytes()
+    monkeypatch.setattr(car, "_ipc_exportable", lambda ptr: not lo <= ptr < hi)
+    with pytest.raises(RuntimeError, match="cannot be IPC-exported"):
+        ca._all_reduce_out_of_place(view, torch.float32, True, False)
+    assert ca.calls == []
+
+
+@pytest.mark.parametrize("state", ["copy-in path", "eager", "warm-up"])
+def test_upcast_input_not_copied(monkeypatch, state):
+    """Into fp32, an input that is not _UPCAST_LOAD_BYTES aligned is not
+    copied where nothing loads it in place. On the copy-in path the ranks
+    agreed at capture start and in eager mode, it goes to the copy-in pool.
+    In the warm-up before a capture the call returns zeros. No case copies a
+    tensor or uses the store."""
+    ca = _capturing_comm(monkeypatch)
+    x = torch.ones(4096 + 8, dtype=torch.bfloat16)
+    view = x[1:4097]
+
+    def no_clone(*args, **kwargs):
+        raise AssertionError("copied")
+
+    monkeypatch.setattr(torch.Tensor, "clone", no_clone)
+    if state == "copy-in path":
+        ca._register_for_capturing = False
+    elif state == "eager":
+        ca._IS_CAPTURING = False
+    else:
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    out = ca._all_reduce_out_of_place(view, torch.float32, True, False)
+    assert ca._pool.sent == []
+    if state == "warm-up":
+        assert ca.calls == [] and out.dtype == torch.float32 and not out.any()
+    else:
+        [(inp, registered)] = ca.calls
+        assert inp is view and not registered
+
+
+def test_upcast_load_bytes_match_the_kernels():
+    """_UPCAST_LOAD_BYTES is kUpcastLoadBytes of custom_all_reduce.cuh."""
+    src = CUH.read_text()
+    pack = re.search(r"constexpr int kUpcastPack = (\d+);", src)
+    load = re.search(r"constexpr int kUpcastLoadBytes = kUpcastPack \* (\d+);", src)
+    assert pack and load
+    assert car._UPCAST_LOAD_BYTES == int(pack[1]) * int(load[1])

@@ -28,6 +28,11 @@ call above the cap launches them ("fp32 err"); and the argument checks of
 lamportAllReduce and all_reduce and the device check of lamportAllReduceAdd
 ("throws err"), which launch nothing.
 
+The first case also captures the call above the cap ("fp32 err"). On the
+registered path an input 2B past an 8B boundary is copied, and the copy is
+registered. Inputs whose alignment differs by rank must record one graph buffer
+per call on every rank, and the replays must sum new inputs too.
+
 --full adds, per world size and dtype: the regressions (the tail shapes, eager
 and graph; with bf16 the LL128 mixed sizes at TP2 and TP4, the gfx1250 LL /
 two-shot mixed sizes, LL in place and the two-shot sentinel payload, and the
@@ -88,6 +93,7 @@ from aiter.dist.parallel_state import (
 from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.custom_all_reduce import all_reduce as opAllReduce
+from aiter.ops.custom_all_reduce import get_graph_buffer_count
 from aiter.test_common import (
     add_multigpu_args,
     benchmark,
@@ -239,7 +245,7 @@ def _run_allreduce_case(rankID, tp_size, case_idx, shape, dtype, withGraph, grap
         result["throws err"] = checkUpcastThrows(ca, tp_size, rankID, dtype)
         result["fp32 err"] = max(
             result.get("fp32 err", 0.0),
-            checkUpcastAllReduce(ca, tp_size, rankID, dtype),
+            checkUpcastAllReduce(ca, tp_size, rankID, dtype, graphs),
         )
     return result
 
@@ -1453,16 +1459,31 @@ def checkUpcastThrows(ca, tp, rank, dtype):
     def allReduce(out, use_new=True):
         opAllReduce(ca._ptr, x, out, use_new, False, pool.data_ptr, pool.max_size)
 
+    def allReduceRegistered(inp, out):
+        # reg_inp_ptr 0: inp itself is registered and every rank loads it in place
+        opAllReduce(ca._ptr, inp, out, True, False, 0, 0)
+
     # all_reduce with an out of another dtype or size: every out holds at least
     # x's bytes, so a build without these checks writes within it
     out_dtype = "and its dtype or, for an fp16 / bf16 inp, fp32"
     out32_long = torch.empty(numel + 4, dtype=dtypes.fp32, device=x.device)
     out32_misaligned = torch.empty(numel + 1, dtype=dtypes.fp32, device=x.device)[1:]
+    # a registered inp in the first half of the fp32 out's bytes
+    out32_aliased = torch.empty(numel, dtype=dtypes.fp32, device=x.device)
+    x_aliased = out32_aliased.view(dtype)[:numel]
     calls = [
         (lambda: allReduce(torch.empty_like(x, dtype=other)), out_dtype),
         (lambda: allReduce(out32_long), out_dtype),
         (lambda: allReduce(out32, use_new=False), "needs use_new"),
         (lambda: allReduce(out32_misaligned), "fp32 out must be 16B aligned"),
+        (
+            lambda: allReduceRegistered(x_shifted, out32),
+            "registered inp with an fp32 out must be 8B aligned",
+        ),
+        (
+            lambda: allReduceRegistered(x_aliased, out32_aliased),
+            "must not overlap a registered inp",
+        ),
         (lambda: aiter.lamportAllReduce(ca._ptr, x, out32_shifted, 1), aligned),
         (lambda: aiter.lamportAllReduce(ca._ptr, x_shifted, out32, 1), aligned),
         (lambda: aiter.lamportAllReduce(ca._ptr, x, x_shifted, 1), aligned),
@@ -1506,13 +1527,17 @@ def launchedKernels(fn):
     return out, names
 
 
-def checkUpcastAllReduce(ca, tp, rank, dtype):
+def checkUpcastAllReduce(ca, tp, rank, dtype, graphs):
     """all_reduce's 1-/2-stage kernels into fp32: the all_reduce op with an fp16
     / bf16 inp and an fp32 out, eager through the copy-in pool, at
     UPCAST12_SHAPES, must give the fp32 sum in rank order bit for bit. Then
     custom_all_reduce(x, out_dtype=fp32) one pack past the communicator's cap
     (8 KiB without one), where the custom size window admits the fp32 form, must
-    give the same and launch only all-reduce kernels of the upcast form."""
+    give the same and launch only all-reduce kernels of the upcast form. The
+    same input 2B past an 8B boundary, captured in a graph (kept in graphs),
+    must give the same on replay. The kernels cannot load it in place, so on
+    the registered path its copy is recorded, one graph buffer, and on the
+    copy-in path none. Then checkUpcastSplitAlignment at that size."""
     pool = ca._pool["input"]
     errs = []
     for i, (m, n) in enumerate(UPCAST12_SHAPES):
@@ -1532,7 +1557,62 @@ def checkUpcastAllReduce(ca, tp, rank, dtype):
         reduces = [k for k in names if "cross_device_reduce" in k]
         errs.append(bitErr(out, sumFp32(xs)))
         errs.append(not reduces or any("_upcast" not in k for k in reduces))
+        shifted = torch.empty(x.numel() + 1, dtype=dtype, device=x.device)
+        shifted = shifted[1:].view(x.shape).copy_(x)
+        graph = torch.cuda.CUDAGraph()
+        with graph_capture() as gc, torch.cuda.graph(graph, stream=gc.stream):
+            registered = ca.enable_register_for_capturing
+            out = ca.custom_all_reduce(shifted, out_dtype=dtypes.fp32)
+            recorded = get_graph_buffer_count(ca._ptr)
+        graphs.append((graph, shifted, out))
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        errs += [bitErr(out, sumFp32(xs)), recorded != int(registered)]
+        errs += checkUpcastSplitAlignment(ca, tp, rank, dtype, x.numel(), graphs)
     return float(max(errs))
+
+
+def checkUpcastSplitAlignment(ca, tp, rank, dtype, numel, graphs):
+    """custom_all_reduce(x, out_dtype=fp32) on numel elements, three calls
+    captured in one graph, twice (a recapture). Even ranks pass call A an
+    input 2B past an 8B boundary and call B an aligned one; odd ranks the
+    opposite; every rank passes call C an aligned one.
+
+    On the registered path a rank whose input is not aligned passes a copy, so
+    every rank records the three calls' inputs, one graph buffer each, and
+    pairs them by position; on the copy-in path none. Each graph is replayed
+    on the inputs it was captured with, then on new values written into them:
+    each replay must give each call's fp32 sum in rank order bit for bit.
+    Returns the error of each check."""
+    xs = []
+    for i, shifted in enumerate((rank % 2 == 0, rank % 2 == 1, False)):
+        x, _ = makeInputs(tp, rank, 5200 + i, 1, numel, dtype)
+        if shifted:
+            buf = torch.empty(numel + 1, dtype=dtype, device=x.device)
+            x = buf[1:].view(x.shape).copy_(x)
+        xs.append(x)
+    errs = []
+    for capture in range(2):
+        graph = torch.cuda.CUDAGraph()
+        with graph_capture() as gc, torch.cuda.graph(graph, stream=gc.stream):
+            registered = ca.enable_register_for_capturing
+            outs = [ca.custom_all_reduce(x, out_dtype=dtypes.fp32) for x in xs]
+            recorded = get_graph_buffer_count(ca._ptr)
+        graphs.append((graph, xs, outs))
+        for seed in (5200, 5210 + 10 * capture):
+            refs = []
+            for i, x in enumerate(xs):
+                new, news = makeInputs(tp, rank, seed + i, 1, numel, dtype)
+                x.copy_(new)
+                refs.append(sumFp32(news))
+            for out in outs:
+                out.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize()
+            errs += [bitErr(out, ref) for out, ref in zip(outs, refs)]
+        errs.append(recorded != 3 * int(registered))
+    return errs
 
 
 def caseErrors(row):
@@ -1590,12 +1670,12 @@ def _lamport_worker(tp, rank, shapes, dtype, lamport, init_method):
     unaligned_err = checkUnalignedInput(ca, tp, rank, dtype) if lamport else None
     # the fp32 output's route at and past the cap, and the 1-/2-stage kernels
     # into fp32, which need no lamport path
+    graphs = GraphKeeper()
     gate_err = max(
         checkUpcastGate(ca, tp, rank, dtype),
-        checkUpcastAllReduce(ca, tp, rank, dtype),
+        checkUpcastAllReduce(ca, tp, rank, dtype, graphs),
     )
     throws_err = checkUpcastThrows(ca, tp, rank, dtype) if lamport else None
-    graphs = GraphKeeper()
     rows = []
     for path in CAPTURE_PATHS:
         # copy_in: a host opt-out of the registered capture path

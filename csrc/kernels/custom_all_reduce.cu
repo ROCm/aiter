@@ -643,7 +643,17 @@ void all_reduce(fptr_t _fa,
             throw std::runtime_error("all_reduce: an fp32 out must be 16B aligned");
         auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
         fa->check_upcast(numel);
-        if(reg_inp_ptr != 0)
+        if(reg_inp_ptr == 0)
+        {
+            // inp is registered: every rank loads it in place (aiter::bytes_overlap)
+            if(reinterpret_cast<uintptr_t>(actual_inp) % aiter::kUpcastLoadBytes != 0)
+                throw std::runtime_error("all_reduce: a registered inp with an fp32 out must be " +
+                                         std::to_string(aiter::kUpcastLoadBytes) + "B aligned");
+            if(aiter::bytes_overlap(actual_inp, data_bytes, actual_out, numel * sizeof(float)))
+                throw std::runtime_error(
+                    "all_reduce: an fp32 out must not overlap a registered inp");
+        }
+        else
         {
             if(data_bytes > reg_inp_bytes)
                 throw std::runtime_error("registered buffer is too small to contain the input");

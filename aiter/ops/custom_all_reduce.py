@@ -809,8 +809,12 @@ def launch_fused_allreduce_short_conv(
     same fp32 steps in a separate kernel (csrc/kernels/fused_ar_short_conv.cu).
     has_state and track_mask are bool (or uint8), one per row. reg_ptr /
     reg_bytes: the registered input buffer inp is first copied into, or 0 when
-    inp itself is registered (graph capture). Raises RuntimeError on an arch
-    outside FUSED_AR_SHORT_CONV_GFX, before any launch.
+    inp itself is registered (graph capture). A registered inp must be 8B
+    aligned and must not overlap conv_state. In a capture,
+    CustomAllreduce._capture_upcast_input(inp) gives the inp to pass and
+    whether it is registered; on the registered path that inp is a copy where
+    inp is not 8B aligned. Raises RuntimeError on an arch outside
+    FUSED_AR_SHORT_CONV_GFX, before any launch.
     """
     gfx = get_gfx_runtime()
     if gfx not in FUSED_AR_SHORT_CONV_GFX:

@@ -418,6 +418,11 @@ _LAMPORT_AR_UPCAST_MAX_BYTES: dict[tuple[str, int], int] = {
     # into fp32 are faster on the registered path
     ("gfx950", 8): 72 * 1024,
 }
+# The bytes of one load of all_reduce's kernels into fp32 (kUpcastLoadBytes in
+# csrc/include/custom_all_reduce.cuh). They load a registered input in place,
+# so a captured input that does not start on this width is copied first
+# (CustomAllreduce._capture_upcast_input).
+_UPCAST_LOAD_BYTES = 8
 
 
 # On the gfx9 archs in _LAMPORT_GFX, all_reduce takes the lamport one-shot /
@@ -2547,6 +2552,29 @@ class CustomAllreduce:
             )
         return True
 
+    def _capture_upcast_input(self, inp: torch.Tensor) -> tuple[torch.Tensor, bool]:
+        """The fp16 / bf16 inp of the kernels into fp32 in a capture, and
+        whether it is registered: inp and _capture_registered(inp), with a copy
+        in inp's place on the registered path where inp does not start on
+        _UPCAST_LOAD_BYTES.
+
+        Those kernels load a registered input in place, _UPCAST_LOAD_BYTES at
+        a time. The copy is a new allocation, which starts on a block of the
+        caching allocator, and the graph records it as any other captured
+        input. So every rank stays on the path capture() agreed and records
+        one graph buffer per call, whatever its address: flush_graph_buffers
+        pairs the ranks' buffers by position.
+
+        The export check sees inp itself, before any copy, so an inp that
+        cannot be exported raises on every rank, whatever its address. The
+        copy is allocated after capture() found expandable_segments off on
+        every rank, so it can be exported.
+        """
+        registered = self._capture_registered(inp)
+        if registered and inp.data_ptr() % _UPCAST_LOAD_BYTES:
+            inp = inp.clone()
+        return inp, registered
+
     def register_input_buffer(self, inp: torch.Tensor):
         """Register an external tensor as an IPC input buffer."""
         # No-op on symm_mem: it cannot share an external tensor (see
@@ -3170,7 +3198,9 @@ class CustomAllreduce:
         Only shapes, dtypes, sizes and contiguity decide the path; an input
         that is not contiguous gives None before any cast, as without
         out_dtype. Every rank must pass the same layout, so that all take the
-        same path: the lamport kernel waits for its peers.
+        same path: the lamport kernel waits for its peers. In a capture on the
+        registered path, the kernels into fp32 load a copy of an input that
+        does not start on _UPCAST_LOAD_BYTES (_capture_upcast_input).
         """
         if out_dtype is not None and out_dtype != input.dtype:
             if out_dtype != torch.float32 or input.dtype not in (
@@ -3240,11 +3270,16 @@ class CustomAllreduce:
         """all_reduce of input into a new tensor of out_dtype: in capture on
         the path the ranks agreed, in eager mode through the copy-in pool, and
         in the warm-up before a capture zeros, the allocation pattern of the
-        captured call."""
+        captured call. Into fp32 on the registered path, the kernels load a
+        copy of an input that does not start on _UPCAST_LOAD_BYTES
+        (_capture_upcast_input)."""
         if self._IS_CAPTURING:
             if not torch.cuda.is_current_stream_capturing():
                 return torch.zeros(input.shape, dtype=out_dtype, device=input.device)
-            registered = self._capture_registered(input)
+            if out_dtype == input.dtype:
+                registered = self._capture_registered(input)
+            else:
+                input, registered = self._capture_upcast_input(input)
         else:
             # note: outside of cuda graph context,
             # custom allreduce incurs a cost of cudaMemcpy, which should

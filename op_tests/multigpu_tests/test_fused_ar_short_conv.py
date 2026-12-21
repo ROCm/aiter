@@ -15,6 +15,11 @@ the fraction not equal bit for bit, which must be 0:
   out err    out
   state err  conv_state, every slot
 
+On the registered capture path, each graph case is captured again with odd
+ranks' inp 2B past an 8B boundary, which _capture_upcast_input copies
+("shifted out err", "shifted state err"). Each capture must record one graph
+buffer on the registered path and none on the copy-in path ("buffers err").
+
 Cases: rows 1, 33, 40, 48 and 64 of 4608 and 33 of 2048; every mix of bf16 and
 fp32 for weight, conv_state and attention / partial / out; with and without
 partial and track copies. Rows map to distinct slots, some to the padding slot 0
@@ -53,6 +58,8 @@ from aiter.dist.utils import get_distributed_init_method, get_ip, get_open_port
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.custom_all_reduce import (
     FUSED_AR_SHORT_CONV_GFX,
+    fused_allreduce_short_conv,
+    get_graph_buffer_count,
     launch_fused_allreduce_short_conv,
 )
 from aiter.test_common import add_multigpu_args, resolve_multigpu_args
@@ -204,15 +211,43 @@ def checkEager(ca, tp, rank, seed, rows, dim, mix, partial, track):
 
 
 def checkGraph(ca, tp, rank, seed, rows, dim, mix, partial, track, path, graphs):
-    """Capture once, then replay on two input sets written in place."""
+    """The case captured on path and replayed (replayCase). On the registered
+    path it is captured again with odd ranks' inp 2B past an 8B boundary,
+    which the kernel then loads from the copy _capture_upcast_input makes."""
+    args = (ca, tp, rank, seed, rows, dim, mix, partial, track, path, graphs)
+    errs = replayCase(*args, shifted=False)
+    if path == "registered":
+        shifted = replayCase(*args, shifted=rank % 2 == 1)
+        errs["shifted out err"] = shifted["out err"]
+        errs["shifted state err"] = shifted["state err"]
+        errs["buffers err"] = max(errs["buffers err"], shifted["buffers err"])
+    return errs
+
+
+def replayCase(
+    ca, tp, rank, seed, rows, dim, mix, partial, track, path, graphs, shifted
+):
+    """Capture once, then replay on two input sets written in place. The
+    capture must record one graph buffer where the ranks agreed on the
+    registered path and none on copy-in ("buffers err"), so every rank
+    records as many."""
     ops, _ = makeCase(tp, rank, seed, rows, dim, mix, partial, track)
+    if shifted:
+        buf = torch.empty(ops["inp"].numel() + 1, dtype=dtypes.bf16, device="cuda")
+        ops["inp"] = buf[1:].view(ops["inp"].shape).copy_(ops["inp"])
     state0 = ops["conv_state"].clone()
     ca.enable_register_for_capturing = path == "registered"
     graph = torch.cuda.CUDAGraph()
     with graph_capture() as gc, torch.cuda.graph(graph, stream=gc.stream):
-        out = runFused(ca, ops, registered=ca._capture_registered(ops["inp"]))
+        inp, registered = ca._capture_upcast_input(ops["inp"])
+        out = runFused(ca, {**ops, "inp": inp}, registered=registered)
+        recorded = get_graph_buffer_count(ca._ptr)
     graphs.append((graph, ops, out))
-    errs = {"out err": 0.0, "state err": 0.0}
+    errs = {
+        "out err": 0.0,
+        "state err": 0.0,
+        "buffers err": float(recorded != int(registered)),
+    }
     for k in range(2):
         new, xs = makeCase(tp, rank, seed + 1000 * k, rows, dim, mix, partial, track)
         for name in ("inp", "attention", "weight", "partial"):
@@ -262,8 +297,27 @@ def checkThrows(ca, tp, rank):
     def call(**changes):
         return lambda: runFused(ca, {**ops, **changes}, registered=False)
 
+    def registeredCall(**changes):
+        return lambda: runFused(ca, {**ops, **changes}, registered=True)
+
+    def rawRegisteredCall(out):
+        # the op itself, whose out the caller passes; inp is registered
+        return lambda: fused_allreduce_short_conv(
+            ca._ptr,
+            ops["inp"],
+            out,
+            ops["attention"],
+            ops["weight"],
+            ops["conv_state"],
+            ops["conv_state_indices"],
+            ops["has_state"].view(torch.uint8),
+            SCALE,
+        )
+
     rows, dim = ops["inp"].shape
     shifted = torch.empty(rows * dim + 1, dtype=dtypes.bf16, device="cuda")[1:]
+    in_state = ops["conv_state"].view(-1)[: rows * dim].view(rows, dim)
+    overlap = "out and conv_state must not overlap a registered inp"
     calls = [
         (call(inp=ops["inp"].half()), "inp must be a contiguous bf16"),
         (call(inp=ops["inp"][:, :-2]), "inp must be a contiguous bf16"),
@@ -280,6 +334,12 @@ def checkThrows(ca, tp, rank):
         (call(has_state=ops["has_state"].long()), "has_state must be"),
         (call(track_mask=ops["track_mask"].long()), "track_mask must be"),
         (call(track_indices=None), "come together"),
+        (
+            registeredCall(inp=shifted.view(rows, dim)),
+            "a registered inp must be 8B aligned",
+        ),
+        (registeredCall(inp=in_state), overlap),
+        (rawRegisteredCall(ops["inp"]), overlap),
         (call(inp=ops["inp"].cpu()), "inp must be on a GPU"),
     ]
     errs = []

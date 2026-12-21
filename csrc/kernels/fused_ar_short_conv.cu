@@ -225,6 +225,17 @@ bool aligned16(const aiter_tensor_t& t)
     return reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0;
 }
 
+// the bytes from t's first element to its last (torch strides are not negative)
+size_t span_bytes(const aiter_tensor_t& t)
+{
+    if(t.numel() == 0)
+        return 0;
+    int64_t last = 0;
+    for(int d = 0; d < t.dim(); ++d)
+        last += (t.size(d) - 1) * t.stride(d);
+    return (last + 1) * t.element_size();
+}
+
 // a contiguous [rows] or longer vector of int64, or of uint8 (a bool mask), on
 // inp's device: one element per row
 void check_per_row(const aiter_tensor_t& t,
@@ -316,6 +327,18 @@ void fused_allreduce_short_conv(fptr_t _fa,
     {
         check_per_row(*track_mask, AITER_DTYPE_u8, rows, dev, "track_mask");
         check_per_row(*track_indices, AITER_DTYPE_i64, rows, dev, "track_indices");
+    }
+    if(reg_ptr == 0)
+    {
+        // inp is registered: every rank loads it in place (bytes_overlap)
+        const size_t inp_bytes = numel * inp.element_size();
+        if(reinterpret_cast<uintptr_t>(inp.data_ptr()) % kUpcastLoadBytes != 0)
+            throw std::runtime_error("fused_allreduce_short_conv: a registered inp must be " +
+                                     std::to_string(kUpcastLoadBytes) + "B aligned");
+        if(bytes_overlap(inp.data_ptr(), inp_bytes, out.data_ptr(), span_bytes(out)) ||
+           bytes_overlap(inp.data_ptr(), inp_bytes, conv_state.data_ptr(), span_bytes(conv_state)))
+            throw std::runtime_error("fused_allreduce_short_conv: out and conv_state must not "
+                                     "overlap a registered inp");
     }
     if(numel == 0)
         return;
