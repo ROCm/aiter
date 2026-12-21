@@ -3212,3 +3212,62 @@ def test_flash_attn_varlen_func_sink_bypasses_v3_asm(sink, window, monkeypatch):
         assert fallback_args["sink_ptr"] is None
     else:
         assert torch.equal(fallback_args["sink_ptr"], sink_ptr)
+
+
+def test_gfx942_fp16_varlen_backward_rounding():
+    """Check round-to-nearest-even on signed FP16 ties in packed sequences (#9650)."""
+    if not torch.cuda.is_available() or get_gfx_runtime() != "gfx942":
+        pytest.skip("Requires gfx942")
+
+    cu = torch.tensor([0, 64, 192], dtype=torch.int32, device="cuda")
+    q = torch.zeros((192, 1, 128), dtype=torch.float16, device="cuda")
+    k, v, do = (torch.zeros_like(q) for _ in range(3))
+    lse = torch.empty((1, 192), dtype=torch.float32, device="cuda")
+    eps = torch.finfo(q.dtype).eps
+    pair = q.new_tensor([[1, 1 + eps], [1 + eps, 1 + 2 * eps]])
+    sequences = ((0, 64, 1), (64, 128, -1))
+
+    # Disjoint Q and K columns give uniform attention and zero output.
+    # The first two keys have dS = +/- 1/2, so the gradients average the
+    # two rows of pair. RTNE chooses the smaller magnitude for the first
+    # tie and the larger magnitude for the second, for either sign.
+    do[..., 0] = 1
+    for start, length, sign in sequences:
+        lse[:, start : start + length] = math.log(length)
+        q[start : start + 2, 0, 4:6] = sign * pair
+        k[start, 0, 2:4] = sign * pair[0]
+        k[start + 1, 0, 2:4] = -sign * pair[1]
+        v[start, 0, 0], v[start + 1, 0, 0] = length / 2, -length / 2
+        do[start : start + 2, 0, 2:4] = sign * (length / 2) * pair
+
+    dq, dk, dv = mha_ops.fmha_v3_varlen_bwd(
+        do,
+        q,
+        k,
+        v,
+        torch.zeros_like(q),
+        lse,
+        cu,
+        cu,
+        128,
+        128,
+        dropout_p=0.0,
+        softmax_scale=1.0,
+        zero_tensors=False,
+        is_causal=False,
+        window_size_left=-1,
+        window_size_right=-1,
+        deterministic=False,
+        is_v3_atomic_fp32=True,
+        how_v3_bf16_cvt=1,
+    )[:3]
+
+    for start, length, sign in sequences:
+        expected = sign * q.new_tensor([1, 1 + 2 * eps])
+        for grad in (dq, dv):
+            values = grad[start : start + length, 0, 2:4]
+            torch.testing.assert_close(
+                values, expected.expand_as(values), rtol=0, atol=0
+            )
+        torch.testing.assert_close(dk[start, 0, 4:6], expected, rtol=0, atol=0)
+        torch.testing.assert_close(dk[start + 1, 0, 4:6], -expected, rtol=0, atol=0)

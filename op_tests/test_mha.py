@@ -1928,3 +1928,36 @@ def test_flash_attn_func_sink_bypasses_v3_asm(sink, window, monkeypatch):
         assert ck_args["sink_ptr"] is None
     else:
         assert torch.equal(ck_args["sink_ptr"], sink_ptr)
+
+
+def test_gfx942_fp16_backward_rounding():
+    """Check for systematic truncation of FP16 gradients in FMHA v3 (#9650)."""
+    if not torch.cuda.is_available() or get_gfx_runtime() != "gfx942":
+        pytest.skip("Requires gfx942")
+
+    # 512 is not divisible by the 192-token KV tile, so this uses psskddv.
+    shape = (1, 512, 4, 128)
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    q, k, v, do = (
+        torch.randn(shape, dtype=torch.float16, device="cuda", generator=gen)
+        for _ in range(4)
+    )
+    inputs = tuple(x.requires_grad_() for x in (q, k, v))
+    out = mha_ops.flash_attn_func(*inputs, deterministic=False, return_lse=True)[0]
+    actual = torch.autograd.grad(out, inputs, do)
+
+    ref_inputs = tuple(x.detach().double().requires_grad_() for x in inputs)
+    q64, k64, v64 = (x.transpose(1, 2) for x in ref_inputs)
+    scores = (q64 @ k64.transpose(-1, -2)) * shape[-1] ** -0.5
+    ref = (scores.softmax(dim=-1) @ v64).transpose(1, 2)
+    expected = torch.autograd.grad(ref, ref_inputs, do.double())
+
+    for name, got, want in zip(("dQ", "dK", "dV"), actual, expected):
+        error = got.double() - want
+        assert error.norm() / want.norm() < 1e-3, name
+        # Exclude values near zero so cancellation does not dominate ULP counts.
+        keep = want.abs() > 4 * torch.finfo(got.dtype).tiny
+        ulp = torch.exp2(torch.floor(torch.log2(want[keep].abs())) - 10)
+        bias = (error[keep] * want[keep].sign() / ulp).mean().item()
+        # A single truncation contributes about -0.5 ULP on average.
+        assert abs(bias) < 0.15, f"{name} mean signed bias {bias:.4f} ULP"
