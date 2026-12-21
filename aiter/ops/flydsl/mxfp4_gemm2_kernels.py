@@ -45,7 +45,7 @@ def _get_compiled_mxfp4_gemm2_port(
     xcd_swizzle=0,
     use_valid_token_count=False,
 ):
-    from .kernels.mxfp4_gemm2 import compile_gemm2_a4w4_port
+    from .kernels.moe.fused_moe.mxfp4_gemm2 import compile_gemm2_a4w4_port
 
     return compile_gemm2_a4w4_port(
         BM=BM,

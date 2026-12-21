@@ -57,11 +57,11 @@ from aiter.ops.flydsl.fused_moe_gfx942 import (
     _quant_per_tensor,
     get_tune_space,
 )
-from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import (
+from aiter.ops.flydsl.kernels.moe.fused_moe.moe_gemm_2stage.gfx9_fp8 import (
     gemm2_8x1_compact as compact,
 )
-from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8 import sorted_sum
-from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.common import _ptr
+from aiter.ops.flydsl.kernels.moe.fused_moe.moe_gemm_2stage.gfx9_fp8 import sorted_sum
+from aiter.ops.flydsl.kernels.moe.fused_moe.moe_gemm_2stage.gfx9_fp8.common import _ptr
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import benchmark, checkAllclose, run_perftest

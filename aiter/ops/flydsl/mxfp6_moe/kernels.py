@@ -18,9 +18,12 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 
-from ..kernels.moe_gather_reduce import MAX_GATHER_TOPK, build_moe_gather_reduce_module
-from ..kernels.mxfp6_moe import gemm as _gemm
-from ..kernels.mxfp6_moe import quant_route as _aux
+from ..kernels.moe.fused_moe.mxfp6_moe import gemm as _gemm
+from ..kernels.moe.fused_moe.mxfp6_moe import quant_route as _aux
+from ..kernels.moe.moe_aux.moe_gather_reduce import (
+    MAX_GATHER_TOPK,
+    build_moe_gather_reduce_module,
+)
 from ..kernels.tensor_shim import _run_compiled, current_stream_arg, ptr_arg
 from .policy import H_LAYOUTS, Mxfp6StageConfig, route_tiles
 from .quant import FORMATS, kq

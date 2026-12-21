@@ -115,8 +115,8 @@ import torch.nn.functional as F
 import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
-from aiter.ops.flydsl.kernels.mega_moe import MegaMoEV2
-from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2 import MegaMoEV2
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_config import (
     BF16_RETURN_LAYOUTS,
     FUSED_TOKEN_BUCKETS,
     LARGE_M_MTPRS,
@@ -131,7 +131,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     nearest_token_bucket,
     small_m_cu_supported,
 )
-from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_small_m import (
     _CACHED_W_MIN_ROWS,
     _HOT_EXPERT_MIN_ROWS,
     _fp8_rows_min_rows,
@@ -2124,8 +2124,8 @@ def _routes_timing(ctx, args):
 def _shared_in_expert(device, seed, network="v41_flash"):
     """FP8 shared weights and dense reference: 32x32 scales for V4.1, 1x32 for M3.1."""
     from aiter import silu_and_mul, swiglu_and_mul
-    from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
-    from aiter.ops.flydsl.kernels.mega_moe.weights import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.v2.quant import per_1x32_mx_quant
+    from aiter.ops.flydsl.kernels.moe.mega_moe.v2.weights import (
         SharedExpertInput,
         block_major_shared_scales,
     )
@@ -2229,7 +2229,7 @@ def _shared_in_expected_fused(moe, n, max_tokens):
     the route and the dense tuned table rather than the runtimes' own shared_in_ready: the small-input route at a
     bucket without tok_done where the dense gate_up / down kernels are ones the tiles reproduce, and the
     large-input route."""
-    from aiter.ops.flydsl.kernels.mega_moe.v41_shared_expert import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.v2.v41_shared_expert import (
         dense_gate_up_ksplit,
     )
 
@@ -2378,8 +2378,8 @@ def _m31_full_a4w4(args):
 
 def _check_m31_full_a4w4(ctx, args):
     """Both entry formats must match, including masked slots with NaN weights."""
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import M31_A4_CAPACITY
-    from aiter.ops.flydsl.kernels.mega_moe.weights import pack_m31_routed_fp4
+    from aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_config import M31_A4_CAPACITY
+    from aiter.ops.flydsl.kernels.moe.mega_moe.v2.weights import pack_m31_routed_fp4
 
     moe = ctx.moe
     make_shared = _shared_in_expert(ctx.device, args.seed + 5, "m31")

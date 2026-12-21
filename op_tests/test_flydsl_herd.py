@@ -16,7 +16,7 @@ from aiter.ops.flydsl.herd_topk import (
     herd_topk_candidates,
 )
 from aiter.ops.flydsl.kernels.herd_topk import build_herd_finalize_module
-from aiter.ops.flydsl.kernels.moe_herd_route_psum import (
+from aiter.ops.flydsl.kernels.moe.moe_aux.moe_herd_route_psum import (
     HERD_ROUTE_BLOCK,
     build_herd_route_psum_module,
 )
@@ -105,7 +105,7 @@ def test_route_skips_unrouted_pad_rows(valid):
     reaches the grouped MoE the same way: those routes take no grouped row."""
     if get_gfx_runtime() not in ("gfx950", "gfx1250"):
         pytest.skip("requires gfx950 or gfx1250")
-    from aiter.ops.flydsl.kernels.moe_route_maps import DROPPED_ROUTE_ROW
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_route_maps import DROPPED_ROUTE_ROW
     from aiter.ops.flydsl.moe_kernels import flydsl_moe_topids_to_rows
 
     experts, topk, tokens = 256, 6, 64
@@ -165,7 +165,7 @@ def _check_route_psum(outputs, ids, values, experts, tile_m, count):
     """herd_route_psum over the first `count` rows of candidates: the HERD
     finalize's routes and weights bit for bit, laid out in tile-aligned expert
     bands that the kept routes fill once each. The other rows are padding."""
-    from aiter.ops.flydsl.kernels.moe_route_maps import DROPPED_ROUTE_ROW
+    from aiter.ops.flydsl.kernels.moe.moe_aux.moe_route_maps import DROPPED_ROUTE_ROW
 
     weights, kept, counts, rows, psum = outputs
     topk = kept.shape[1]

@@ -29,7 +29,7 @@ import aiter
 from aiter import dtypes
 from aiter.fused_moe import torch_moe_stage1, torch_moe_stage2
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.flydsl.kernels.mega_moe_tp.sp_rs_norm import SpRsNorm
+from aiter.ops.flydsl.kernels.moe.mega_moe.tp.sp_rs_norm import SpRsNorm
 from aiter.ops.flydsl.mega_moe_tp import (
     MegaMoeTP,
     MegaMoeTPConfig,

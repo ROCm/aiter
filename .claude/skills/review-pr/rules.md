@@ -260,7 +260,7 @@ History: an earlier version of this rule asserted that `flyc.compile` does not e
 **D10b — Raw `arith.*` dialect op in new FlyDSL kernel code** ⚠️
 Only the names in `fx.arith.__all__` (`cmpi`, `cmpf`, the `max`/`min` variants, `ceildiv`, `shrui`, `fastmath` and its enums) are stable FlyDSL API. Raw ops such as `arith.bitcast` are the upstream MLIR dialect, and FlyDSL's `api-stability` skill reports every direct use. A raw `arith` op given an fx numeric value also fails at trace time (`Operand 0 of operation "arith.bitcast" must be a Value`).
 FIRE when a `+` line in a FlyDSL kernel calls a raw `arith.*` op that is not in `fx.arith.__all__`. Ask for the typed fx form, such as `fx.Float32(v).bitcast(fx.Int32)`, a Python operator, or `fx.arith.cmpi`. Where no typed form exists, the call needs a comment naming the missing API.
-FP self-check: only `+` lines count; existing raw calls (for example in `mega_moe_gfx1250/dispatch_tdm.py`) are pre-existing. Do not ask for `arith.unwrap()`: it keeps the raw op.
+FP self-check: only `+` lines count; existing raw calls (for example in `kernels/moe/mega_moe/gfx1250/dispatch_tdm.py`) are pre-existing. Do not ask for `arith.unwrap()`: it keeps the raw op.
 Verified (FlyDSL 0.4.0 and 0.4.1, MI355X): the typed `.bitcast` and `arith.bitcast(arith.unwrap(v))` lower to the same `llvm.bitcast` and are bit-exact.
 → `⚠️ D10b: raw arith.[op] at [file:line] — use the typed fx form ([suggestion]) or comment which API is missing`
 

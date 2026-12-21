@@ -13,8 +13,8 @@ import pytest
 
 pytest.importorskip("flydsl", reason="MegaMoE is built with FlyDSL")
 
-import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
-from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+import aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_config as cfg
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_config import (
     FUSED_TOKEN_BUCKETS,
     select_fused_config,
 )
@@ -139,7 +139,7 @@ def test_tables_are_a8w4_and_their_layouts_only():
 
 def test_kernel_knobs_pass_new_knobs_only_when_set():
     """Configs without bf16_rows_always / en_order keep their kernels' factory arguments (and cache keys)."""
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import _kernel_knobs
+    from aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_small_m import _kernel_knobs
 
     with _without_tables():
         plain = _kernel_knobs(select_fused_config(64, 512, **SHAPES["ep8"]))

@@ -1406,11 +1406,11 @@ def test_heterogeneous_moe_uses_a_separate_custom_op_schema():
         flydsl_fhmoe_stage1,
         flydsl_fhmoe_stage2,
     )
-    from aiter.ops.flydsl.kernels.fhmoe import (
+    from aiter.ops.flydsl.kernels.moe.fused_moe.fhmoe import (
         compile_mixed_fhmoe_gemm1,
         compile_mixed_fhmoe_gemm2,
     )
-    from aiter.ops.flydsl.kernels.mixed_moe_gemm_2stage import (
+    from aiter.ops.flydsl.kernels.moe.fused_moe.mixed_moe_gemm_2stage import (
         compile_mixed_moe_gemm1,
         compile_mixed_moe_gemm2,
     )

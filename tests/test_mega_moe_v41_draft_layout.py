@@ -25,8 +25,8 @@ import pytest
 
 pytest.importorskip("flydsl", reason="MegaMoE is built with FlyDSL")
 
-import aiter.ops.flydsl.kernels.mega_moe.mega_moe_config as cfg
-from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+import aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_config as cfg
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_config import (
     FUSED_TOKEN_BUCKETS,
     LARGE_M_MIN_TOKENS,
     LARGE_M_MTPRS,
@@ -503,7 +503,7 @@ def test_knob_defaults_off():
 @pytest.mark.parametrize("mtpr", SMALL_MTPRS + (DRAFT_SMALL_MAX,))
 def test_direct_fixed_slot(mtpr):
     """The small-input kernel dispatches the draft layout into fixed slots, as the 48-expert one."""
-    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_small_m import (
         _use_direct_fixed_slot,
     )
 
@@ -522,7 +522,7 @@ def _mega_modules():
     from mori_stand_in import install_mori_stand_in
 
     install_mori_stand_in()
-    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_large_m, mega_moe_v2
+    from aiter.ops.flydsl.kernels.moe.mega_moe.v2 import mega_moe_large_m, mega_moe_v2
 
     return mega_moe_v2, mega_moe_large_m
 

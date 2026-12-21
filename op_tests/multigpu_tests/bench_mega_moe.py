@@ -718,7 +718,7 @@ class DeviceMoEPipeline:
             q1, gs1, q2, gs2, self.spec, self.EPR + self.n_shared
         )
 
-        from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import (
+        from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250 import (
             MegaMoEGeometry,
             MegaMoEGfx1250,
             MegaMoERecipe,
@@ -1603,7 +1603,7 @@ def main():
 def _parse_args():
     # Imported here, not at module scope: pulling in the mega package before
     # FLYDSL_GPU_ARCH is set below would hand flydsl the wrong arch.
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import read_dispatch_wire_env
+    from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250 import read_dispatch_wire_env
 
     p = argparse.ArgumentParser(description="multi-layer EP MoE perf + accuracy")
     p.add_argument(

@@ -32,7 +32,7 @@ from .problem import MoeProblem, SharedExpertSpec, scale_spec
 from .shapes import get_padded_M
 
 if TYPE_CHECKING:
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
+    from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250.types import Stage2ScatterContext
 
     from .execute.executor import Call
 

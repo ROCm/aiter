@@ -4,7 +4,7 @@
 whole layer from the TP gather to the reduce in one launch, with the fused tail where
 legacy fuses it.
 
-The kernels stay in `aiter.ops.flydsl.kernels.mega_moe_tp`. Both segments wrap one
+The kernels stay in `aiter.ops.flydsl.kernels.moe.mega_moe.tp`. Both segments wrap one
 `MegaMoeTP` instance (`adopt`), which the caller builds and closes: `small` is its
 small-batch engine (`MegaMoeTPEngine`, graph-capturable), `bigm` its big-M kernel
 (`MegaMoeTPBigM`, chunked over SDMA, not capturable, set up on first use or by the
@@ -42,7 +42,7 @@ from .mxfp4 import mxfp4
 
 
 def _engine_module():
-    from aiter.ops.flydsl.kernels.mega_moe_tp import mega_moe_tp
+    from aiter.ops.flydsl.kernels.moe.mega_moe.tp import mega_moe_tp
 
     return mega_moe_tp
 
@@ -263,7 +263,7 @@ def bigm_need(cfg) -> MemoryNeed:
     """The bytes `MegaMoeTPBigM(...)` allocates for this `MegaMoeTPConfig`, as
     `MegaMoeTP.bigm()` builds it: its `SdmaComm` arena (`symmetric`) and the device
     buffers of its constructor and `SdmaComm.commit`."""
-    from aiter.ops.flydsl.kernels.mega_moe_tp import mega_moe_tp_config as c
+    from aiter.ops.flydsl.kernels.moe.mega_moe.tp import mega_moe_tp_config as c
 
     tp, H, K1, NE = cfg.world_size, cfg.model_dim, cfg.topk, cfg.experts
     T = -(-cfg.max_local_tokens // c.PAD) * c.PAD * tp

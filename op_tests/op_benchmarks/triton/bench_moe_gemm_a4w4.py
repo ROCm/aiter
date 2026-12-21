@@ -374,12 +374,12 @@ def init_mori_combine(rank, world, group, hidden, mtpr, inter, experts, topk):
     from mori.cco import Communicator
 
     from aiter import ActivationType, QuantType
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250 import (
         MegaMoEGeometry,
         MegaMoEGfx1250,
         MegaMoERecipe,
     )
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import _from_gpu_ptr
+    from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250.types import _from_gpu_ptr
     from aiter.ops.flydsl.moe_common import GateMode
 
     # ATOM's _cco_per_rank_vmm: every rank could send all its tokens to one peer
@@ -817,7 +817,7 @@ def bench_mlp(
 
     combine_fn = None
     if mori is not None:
-        from aiter.ops.flydsl.kernels.mega_moe_gfx1250.mega_moe import Routing
+        from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250.mega_moe import Routing
 
         # Deterministic given (batch, world): not part of the rotating pool.
         mega_routing = Routing(

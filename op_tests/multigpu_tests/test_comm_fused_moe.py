@@ -65,7 +65,9 @@ from aiter.ops.flydsl.comm_fused_moe_host import (
     is_flydsl_comm_fused_moe_available,
     winners_for,
 )
-from aiter.ops.flydsl.kernels.comm_fused_moe.gfx950.a8w4.config import WindowConfig
+from aiter.ops.flydsl.kernels.moe.mega_moe.comm_fused_moe.gfx950.a8w4.config import (
+    WindowConfig,
+)
 from aiter.ops.quant import (
     mxfp4_moe_sort_fwd,
     per_1x32_f4_quant,

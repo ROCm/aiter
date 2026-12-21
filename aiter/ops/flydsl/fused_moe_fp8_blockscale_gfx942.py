@@ -23,7 +23,7 @@ per sorted row as FP8 with one FP32 scale per (row, 128 columns); Down reads
 those rows, accumulates the whole K in FP32 and adds routing weight * row to the
 token's output row in BF16. Each workgroup picks a 256-row LDS pipeline or, for
 a block of at most 128 routes, a 128-row pipeline that streams the weights once
-(see kernels/moe_a8w8_blockscale_gfx942).
+(see kernels/moe/fused_moe/moe_a8w8_blockscale_gfx942).
 
 The config string chooses how the output is cleared and written:
 
@@ -46,19 +46,19 @@ from aiter import ActivationType, QuantType, dtypes, get_hip_quant
 from aiter.fused_moe_registry import FusedMoeRequest
 
 from .kernels.kernels_common import ceildiv
-from .kernels.moe_a8w8_blockscale_gfx942.moe_down_a8w8_blockscale_gfx942_lds import (
+from .kernels.moe.fused_moe.moe_a8w8_blockscale_gfx942.moe_down_a8w8_blockscale_gfx942_lds import (
     moe_down_a8w8_blockscale_gfx942_lds,
     moe_route_counts,
     moe_zero_rows,
 )
-from .kernels.moe_a8w8_blockscale_gfx942.moe_down_a8w8_blockscale_gfx942_lds import (
+from .kernels.moe.fused_moe.moe_a8w8_blockscale_gfx942.moe_down_a8w8_blockscale_gfx942_lds import (
     validate_parameters as validate_down,
 )
-from .kernels.moe_a8w8_blockscale_gfx942.moe_gateup_a8w8_blockscale_gfx942_lds import (
+from .kernels.moe.fused_moe.moe_a8w8_blockscale_gfx942.moe_gateup_a8w8_blockscale_gfx942_lds import (
     SORT_BLOCK_M,
     moe_gateup_a8w8_blockscale_gfx942_lds,
 )
-from .kernels.moe_a8w8_blockscale_gfx942.moe_gateup_a8w8_blockscale_gfx942_lds import (
+from .kernels.moe.fused_moe.moe_a8w8_blockscale_gfx942.moe_gateup_a8w8_blockscale_gfx942_lds import (
     validate_parameters as validate_gateup,
 )
 

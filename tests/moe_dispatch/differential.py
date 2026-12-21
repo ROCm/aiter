@@ -789,7 +789,7 @@ def _sorted_scale_defined(rows, groups, padded_groups, native=False):
     e8m0 scale (`mx_scale_shuffle_idx` in csrc/include/mx_quant_utils.h): the sorted
     positions `rows` (routed rows, not block padding, in the order given), the `groups`
     columns (not the pad to 8). `native`: the FlyDSL a4w4 stage 1 `native_scale_layout`
-    (`store_scales` in aiter/ops/flydsl/kernels/mxfp4_gemm1.py), one chunk per 16 rows
+    (`store_scales` in aiter/ops/flydsl/kernels/moe/fused_moe/mxfp4_gemm1.py), one chunk per 16 rows
     instead of 32, each scale written to both bytes of its 16-bit half."""
     import torch
 

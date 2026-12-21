@@ -171,7 +171,7 @@ class SdmaComm:
     as mapped here (the kernel's put destinations)."""
 
     def __init__(self, *, group=None, num_queues: int = 8, device=None):
-        from .flydsl.kernels.mega_moe_tp.mega_moe_tp import SymmetricArena
+        from .flydsl.kernels.moe.mega_moe.tp.mega_moe_tp import SymmetricArena
 
         Communicator, Reqs, gda_none = _mori()
         self.group = group
@@ -285,7 +285,7 @@ def compile_signal_read(tp, nq):
     from flydsl.expr import gpu
     from flydsl.expr.extern import ffi
 
-    from .flydsl.kernels.mega_moe_tp.common import g_ld_sys, g_st_sys, i32
+    from .flydsl.kernels.moe.mega_moe.tp.common import g_ld_sys, g_st_sys, i32
 
     sig_slot = link_extern(
         ffi("cco_sdma_signal_slot", ["uint64", "int32", "int32"], "uint64"),

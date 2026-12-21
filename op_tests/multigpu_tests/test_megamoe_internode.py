@@ -794,7 +794,7 @@ def prepare_weights(shape, rank, device, *, seed, gate_up_w1=False):
     small-op fused_moe (INTERLEAVE gating)."""
     import torch
 
-    from aiter.ops.flydsl.kernels.mega_moe_internode import MegaMoEInternode
+    from aiter.ops.flydsl.kernels.moe.mega_moe.internode import MegaMoEInternode
     from aiter.ops.quant import per_1x32_f4_quant
     from aiter.ops.shuffle import (
         shuffle_scale_a16w4,
@@ -878,7 +878,7 @@ def coalesce_reference_routes(ids, weights, *, experts_per_rank, num_experts):
 def stage2_tile(net, tpr, s1, *, quant="a4w4", gpus_per_node=8):
     """GEMM2 (kernel1) N tile, resolved exactly as the operator does."""
     from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
-    from aiter.ops.flydsl.kernels.mega_moe_internode.mega_moe_internode_config import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.internode.mega_moe_internode_config import (
         lookup_tune,
         select_gemm2_bm,
         select_gemm2_bn,
@@ -1163,7 +1163,7 @@ class MoriSmallOp:
             self._quant_op = dynamic_per_group_scaled_quant
             data_type = shared.a_quant.dtype
         else:
-            from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
+            from aiter.ops.flydsl.kernels.moe.mega_moe.v2.quant import per_1x32_mx_quant
 
             self._quant_op = per_1x32_mx_quant
             data_type = torch.float8_e4m3fn
@@ -1826,11 +1826,11 @@ class Runner:
         return rec
 
     def run_fused(self, shape, shared, reference, fixture):
-        from aiter.ops.flydsl.kernels.mega_moe_gfx1250.arena import (
+        from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250.arena import (
             _CCO_VMM_GRANULARITY,
             _cco_alloc_bytes,
         )
-        from aiter.ops.flydsl.kernels.mega_moe_internode import MegaMoEInternode
+        from aiter.ops.flydsl.kernels.moe.mega_moe.internode import MegaMoEInternode
 
         torch, dist, args, device = self.torch, self.dist, self.args, self.device
         tokens = shared.input_rows if shared.input_rows is not None else shape.tokens

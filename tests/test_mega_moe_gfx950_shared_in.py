@@ -22,9 +22,9 @@ import torch
 
 from aiter.aot.flydsl import aot_cache
 from aiter.aot.flydsl.sources import AOT_CACHES, ENV_NOT_CODE
-from aiter.ops.flydsl.kernels.mega_moe import mega_moe_v2
-from aiter.ops.flydsl.kernels.mega_moe import v41_shared_expert as v41
-from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2 import mega_moe_v2
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2 import v41_shared_expert as v41
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_config import (
     FUSED_TOKEN_BUCKETS,
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
@@ -32,13 +32,13 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     nearest_token_bucket,
     select_fused_config,
 )
-from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import LargeMRuntime
-from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_large_m import LargeMRuntime
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_small_m import (
     _SH_SYNC_WORDS,
     DispatchSlot,
     SmallMRuntime,
 )
-from aiter.ops.flydsl.kernels.mega_moe.weights import SharedExpertInput
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2.weights import SharedExpertInput
 
 MODEL_DIM, INTER_DIM = 5120, 2304
 CPU = torch.device("cpu")
@@ -315,7 +315,7 @@ def test_m31_requires_per_row_scales(world):
 
 def test_small_route_takes_shared_in(monkeypatch):
     monkeypatch.setattr(
-        "aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m.dense_gate_up_ksplit",
+        "aiter.ops.flydsl.kernels.moe.mega_moe.v2.mega_moe_small_m.dense_gate_up_ksplit",
         lambda rows, *a: 2 if 33 <= rows <= 64 else 1,
     )
     stub = _small_stub()
@@ -357,7 +357,7 @@ def test_large_route_shared_fused(monkeypatch):
     """FusedStage1Knobs.shared_fused: off in every tune (the dense launches + the combine add), and where a config
     turns it on the kernel computes the shared expert for the row counts whose dense split its tiles reproduce.
     """
-    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_large_m as large
+    from aiter.ops.flydsl.kernels.moe.mega_moe.v2 import mega_moe_large_m as large
 
     for world, epr in ((8, 48), (4, 96), (2, 192)):
         for quant in ("a8w4", "a4w4"):
@@ -565,7 +565,10 @@ def test_aot_caches_declare_the_shared_expert():
     assert v41.V41_SHARED_ENV in aot_cache._env_reads(v41.__file__)
     assert v41.V41_SHARED_ENV in ENV_NOT_CODE
     for name in ("mega_moe_small_m_stage1", "mega_moe_large_m_stage1"):
-        assert "kernels/mega_moe/v41_shared_expert.py" in AOT_CACHES[name]["sources"]
+        assert (
+            "kernels/moe/mega_moe/v2/v41_shared_expert.py"
+            in AOT_CACHES[name]["sources"]
+        )
         assert v41.V41_SHARED_ENV not in AOT_CACHES[name].get("env", ())
         assert not aot_cache._undeclared_env(
             [v41.__file__], AOT_CACHES[name].get("env", ())

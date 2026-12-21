@@ -36,7 +36,9 @@ from aiter.fused_moe import (
     torch_moe_stage2,
 )
 from aiter.jit.utils.chip_info import get_gfx_runtime
-from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import flydsl_a8w4_gemm1_gfx942
+from aiter.ops.flydsl.kernels.moe.fused_moe.moe_2stage_a16wmix import (
+    flydsl_a8w4_gemm1_gfx942,
+)
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.flydsl.moe_kernels import (
     A8W4_GFX942_QI_MAX_TOKEN,

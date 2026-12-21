@@ -23,15 +23,15 @@ install_mori_stand_in()
 
 from aiter import ActivationType, QuantType, dtypes
 from aiter.jit.utils import chip_info
-from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import (
+from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250 import (
     arena,
     mori_caps,
     recipe,
     s1f_ctl,
     transport,
 )
-from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import mega_moe as MM
-from aiter.ops.flydsl.kernels.mega_moe_gfx1250.compact_plan import (
+from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250 import mega_moe as MM
+from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250.compact_plan import (
     compact_done_nbytes,
     compact_hist_stride,
     compact_row_capacity,
@@ -818,7 +818,7 @@ def test_compact_gemm_tiles_matches_resolve_tdm_tiles(monkeypatch, wire, recv_bo
     arena-capacity bucket, and tdm_b_th goes through _select_tdm_b_th. No AITER_TDM_*
     env override here (no mori fixture): that case is its own test below."""
     import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.dispatch_compact import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250.stages.dispatch_compact import (
         _compact_gemm_tiles,
     )
 
@@ -853,7 +853,7 @@ def test_compact_gemm_tiles_tile_m_env_override_skips_s1f_widening(mori, monkeyp
     """AITER_TDM_TILE_M (COMPACT_TILE, set by the mori fixture) wins over the
     CSV row and skips the fp4 wire's S1F prefill widening."""
     import aiter.ops.flydsl.grouped_moe_gfx1250 as GM
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.dispatch_compact import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250.stages.dispatch_compact import (
         _compact_gemm_tiles,
     )
 
@@ -891,7 +891,7 @@ def _stub_grouped_gemm_internals(monkeypatch, GM):
 
 
 def _grouped_gemm_call(**overrides):
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.types import Stage2ScatterContext
+    from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250.types import Stage2ScatterContext
 
     model_dim, topk, experts = 7168, 8, 8
     tokens = int(overrides.pop("tokens", 4))

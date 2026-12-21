@@ -25,7 +25,7 @@ from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
 )
 from aiter.ops.flydsl.kernels.gfx1250_cluster import compute_mcast_masks
 from aiter.ops.flydsl.kernels.kernels_common import format_kernel_name
-from aiter.ops.flydsl.kernels.mega_moe_gfx1250.tdm_gather_shim import (
+from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250.tdm_gather_shim import (
     TDMGatherDescriptor,
     make_tensor_gather_descriptor,
 )

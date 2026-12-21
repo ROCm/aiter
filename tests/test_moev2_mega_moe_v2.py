@@ -37,9 +37,9 @@ from aiter.moev2.problem import ParallelSpec
 from aiter.moev2.segments import mega_moe_v2 as seg_mod
 from aiter.moev2.segments.base import MemoryNeed
 from aiter.moev2.segments.mega_moe_v2 import MegaMoEV2Segment
-from aiter.ops.flydsl.kernels.mega_moe import mega_moe_config as cfg
-from aiter.ops.flydsl.kernels.mega_moe import mega_moe_v2 as legacy
-from aiter.ops.flydsl.kernels.mega_moe.weights import weight_spec
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2 import mega_moe_config as cfg
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2 import mega_moe_v2 as legacy
+from aiter.ops.flydsl.kernels.moe.mega_moe.v2.weights import weight_spec
 
 MODEL, INTER, TOPK = 64, 32, 2
 # The bundle plans' shape: EP8 with 48 experts per rank (fixed-slot up to 255 rows).
@@ -1327,7 +1327,9 @@ def dry_device(monkeypatch):
 
 @pytest.mark.parametrize("strided", [False, True])
 def test_instance_need_counts_what_the_constructor_holds(dry_device, strided):
-    from aiter.ops.flydsl.kernels import flydsl_dispatch_combine_intranode_op as op
+    from aiter.ops.flydsl.kernels.moe.mega_moe import (
+        flydsl_dispatch_combine_intranode_op as op,
+    )
 
     seen = {}
 

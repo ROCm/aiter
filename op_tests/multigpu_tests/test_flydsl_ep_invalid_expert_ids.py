@@ -100,7 +100,7 @@ def _close(got, ref):
 def _worker(rank, world, port, cfg, result_q):
     import mori
 
-    from aiter.ops.flydsl.kernels.flydsl_dispatch_combine_intranode_op import (
+    from aiter.ops.flydsl.kernels.moe.mega_moe.flydsl_dispatch_combine_intranode_op import (
         FlyDSLDispatchCombineConfig,
         FlyDSLDispatchCombineIntraNodeOp,
     )

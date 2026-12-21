@@ -344,7 +344,7 @@ def test_buf_fields_come_from_declared_sets():
 
     install_mori_stand_in()
     from aiter.moev2.segments.grouped_gfx1250 import STAGED, TOKEN_ROWS
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.base import BatchLayout
+    from aiter.ops.flydsl.kernels.moe.mega_moe.gfx1250.stages.base import BatchLayout
 
     # The gfx1250 dispatch's rows, per `BatchLayout`, are the ones its GEMM reads.
     received = {

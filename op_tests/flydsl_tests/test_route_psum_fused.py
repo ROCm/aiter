@@ -9,7 +9,7 @@ from aiter.ops.flydsl.grouped_moe_gfx1250 import (
     _tdm_align_up,
     fused_route_psum_remap,
 )
-from aiter.ops.flydsl.kernels.moe_route_maps import DROPPED_ROUTE_ROW
+from aiter.ops.flydsl.kernels.moe.moe_aux.moe_route_maps import DROPPED_ROUTE_ROW
 
 
 @pytest.mark.skipif(

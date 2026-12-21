@@ -53,7 +53,7 @@ range), else the defaults (lb_min 256, lb_mt 5, lb_npp 2, lb_q 3).
 
 Small-M (fp8 or bf16 comm, any activation format, up to 256 global tokens; the only small
 schedule of bf16 activations and of the MXFP8 shared expert): the small-M kernel
-(kernels/mega_moe_tp/smallm.py) splits GEMM1 (inter blocks, evenly over the CTAs, the
+(kernels/moe/mega_moe/tp/smallm.py) splits GEMM1 (inter blocks, evenly over the CTAs, the
 intermediate exported) from GEMM2 (output column shares over the full inter dim: contiguous
 w2 rows, one partial row per route) and evens the bytes per CTA. Its per-batch launch
 configs (row tile, CTAs, ar two-shot all-reduce) come from configs/mega_moe_tp_sm_tuned.csv
@@ -90,7 +90,7 @@ environment switches.
 Decode-size steps without the persistent kernel (``MegaMoeTP.small_weights`` / ``small_ok`` /
 ``forward_small``, static: no instance, no collective): 8-128 rows of the E128 top-4, H6144 /
 I768 shape with MXFP4 routed experts and an MXFP8 shared expert (MiniMax-M3.1 at TP4) can run
-a chain of five ordinary launches instead (kernels/mega_moe_tp/chain.py): router GEMM, top-4
+a chain of five ordinary launches instead (kernels/moe/mega_moe/tp/chain.py): router GEMM, top-4
 (+ input quant), routed GEMM1 and GEMM2 with the shared expert folded into each, the slot +
 shared sum. Its per-row-count launch configs (expert tiles, router launch) come from
 configs/mega_moe_tp_chain_tuned.csv (``AITER_CONFIG_MEGA_MOE_TP_CHAIN``); a device or row
@@ -114,16 +114,16 @@ from aiter import ActivationType
 from aiter.jit.core import AITER_CONFIGS
 from aiter.moev2 import paths as moev2_paths
 
-from .kernels.mega_moe_tp import chain as _chain
-from .kernels.mega_moe_tp.bigm_compute import MegaMoeTPBigM, _kcopy
-from .kernels.mega_moe_tp.common import device_key, tuned_rows
-from .kernels.mega_moe_tp.mega_moe_tp import (
+from .kernels.moe.mega_moe.tp import chain as _chain
+from .kernels.moe.mega_moe.tp.bigm_compute import MegaMoeTPBigM, _kcopy
+from .kernels.moe.mega_moe.tp.common import device_key, tuned_rows
+from .kernels.moe.mega_moe.tp.mega_moe_tp import (
     COMM_MODES,
     LaunchCfg,
     MegaMoeTPEngine,
     MegaMoeTPLDSError,
 )
-from .kernels.mega_moe_tp.mega_moe_tp_config import DYN_MAX, PAD, ZQ
+from .kernels.moe.mega_moe.tp.mega_moe_tp_config import DYN_MAX, PAD, ZQ
 
 # MegaMoeTP.error_flag(): a big-M wait timed out (the small engine's bits are below it)
 ERR_BIGM = 32
