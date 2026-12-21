@@ -13,9 +13,10 @@ gfx9 at TP4 / TP8 the run also fails if a lamport case does not run the lamport
 kernel it is named for, or another case runs one (CustomAllreduce::lamportKernel);
 the 1-stage / 2-stage choice is inside the C++ dispatch and is not checked.
 With bf16 or fp16, a message whose fp32 form the custom size window takes also
-runs ``custom_all_reduce(x, out_dtype=torch.float32)``: the lamport one-shot
-within the communicator's cap (_lamport_upcast_max_bytes, gfx9 only); above it
-what ``custom_all_reduce(x.float())`` would run, which is all_reduce's
+runs ``custom_all_reduce(x, out_dtype=torch.float32)``. Within the
+communicator's cap for the call's capture path (_lamport_upcast_caps, gfx9
+only; eager calls take the copy-in entry), that is the lamport one-shot. Above
+it, it is what ``custom_all_reduce(x.float())`` would run: all_reduce's
 1-/2-stage kernels into fp32 on gfx9 at 2, 4 and 8 ranks, and that call itself
 on gfx1250 and at 6 ranks. It is captured in its own graph in graph mode, then
 runs once in warm-up, where the one-shot returns the sum and, above the cap, the
@@ -146,15 +147,19 @@ def _dispatched_kernel(x):
 
 def warmupFp32(ca, x):
     """custom_all_reduce(x, out_dtype=fp32) and custom_all_reduce(x.float()), in
-    warm-up (inside graph_capture, not captured). Above the lamport one-shot's
-    cap the first stands for the second, so their results must match whatever
-    route the second takes: zeros where all_reduce's out-of-place kernels run,
-    the sum where a lamport kernel runs (the same eager and in warm-up)."""
+    warm-up (inside graph_capture, not captured), and the lamport one-shot's
+    cap there: the entry of the capture path graph_capture agreed on. Above
+    the cap the first stands for the second, so their results must match
+    whatever route the second takes: zeros where all_reduce's out-of-place
+    kernels run, the sum where a lamport kernel runs (the same eager and in
+    warm-up)."""
     with graph_capture():
         got = ca.custom_all_reduce(x, out_dtype=torch.float32)
         cast = ca.custom_all_reduce(x.float())
+        caps = ca._lamport_upcast_caps
+        cap = caps.registered if ca.enable_register_for_capturing else caps.copy_in
     torch.cuda.synchronize()
-    return got, cast
+    return got, cast, cap
 
 
 def _run_allreduce_case(rankID, tp_size, case_idx, shape, dtype, withGraph, graphs):
@@ -224,7 +229,6 @@ def _run_allreduce_case(rankID, tp_size, case_idx, shape, dtype, withGraph, grap
             torch.empty(x.shape, dtype=torch.float32, device="meta")
         )
     ):
-        lamport = x.numel() * x.element_size() <= ca._lamport_upcast_max_bytes
         if withGraph:
             graph32 = torch.cuda.CUDAGraph()
             with graph_capture() as gc, torch.cuda.graph(graph32, stream=gc.stream):
@@ -235,7 +239,8 @@ def _run_allreduce_case(rankID, tp_size, case_idx, shape, dtype, withGraph, grap
             torch.cuda.synchronize()
         else:
             out32 = ca.custom_all_reduce(x, out_dtype=torch.float32)
-        warm32, warm_cast = warmupFp32(ca, x)
+        warm32, warm_cast, warm_cap = warmupFp32(ca, x)
+        lamport = x.numel() * x.element_size() <= warm_cap
         result["fp32 err"] = max(
             bitErr(out32, ref32), bitErr(warm32, ref32 if lamport else warm_cast)
         )
@@ -1076,10 +1081,11 @@ def check_kernel_cases(rows):
 # without it; "float+ar" the cast and fp32 all-reduce both replace. All three
 # run only at the sizes the one-shot fits, "upcast12" and "float+ar" on both
 # capture paths. _LAMPORT_AR_UPCAST_MAX_BYTES of custom_all_reduce.py lists, for
-# each (arch, tp) it has an entry for, the largest size up to which "upcast us"
-# was below "upcast12 us" at every size this sweep timed, on both capture paths.
-# Up to it custom_all_reduce(x, out_dtype=torch.float32) runs the one-shot;
-# above it, and for every pair the table does not list, the 1-/2-stage kernels.
+# each (arch, tp) it has an entry for and each capture path, the largest size up
+# to which "upcast us" was below that path's "upcast12 us" at every size this
+# sweep timed. Up to it custom_all_reduce(x, out_dtype=torch.float32) runs the
+# one-shot on that path (eager calls take the copy-in entry); above it, and for
+# every pair the table does not list, the 1-/2-stage kernels.
 #
 # Lamport results must match an fp32 rank-order sum bit for bit ("err" is the
 # mismatching fraction, 0 expected; for "upcast" and "upcast12" the fp32 sum
@@ -1373,38 +1379,51 @@ def checkUnalignedInput(ca, tp, rank, dtype):
 
 
 def checkUpcastGate(ca, tp, rank, dtype):
-    """custom_all_reduce(x, out_dtype=fp32) at the cap its communicator holds for
-    this arch and tp (_lamport_upcast_max_bytes: read here, never set), which
+    """custom_all_reduce(x, out_dtype=fp32) at the caps its communicator holds
+    for this arch and tp (_lamport_upcast_caps: read here, never set), which
     every rank decides alike.
 
-    At the cap, where the custom size window admits the message too, the lamport
-    one-shot runs, in eager mode and in warm-up (inside graph_capture, not
-    captured): bitwise the fp32 rank-order sum. One pack past the cap, outside
-    the window, and with no cap (a pair the table does not list, or lamport
-    off), the call gives what custom_all_reduce(x.float()) gives, what a caller
-    would run otherwise: in eager mode bitwise the fp32 rank-order sum (from the
-    1-/2-stage kernels into fp32), and in warm-up that call's result there
-    (warmupFp32). Where that call goes to RCCL both return None. A view that is not contiguous,
-    transposed or sliced, gives None as without out_dtype; an fp32 input is
-    all-reduced as it is, and the other dtype pairs raise ValueError. With the
-    lamport path off the forced fp32 one-shot raises."""
+    The cap is the entry of the call's capture path: copy-in for eager calls,
+    which copy in; in warm-up (inside graph_capture, not captured) the path
+    graph_capture agreed on, both tried here. At a path's cap, where the custom
+    size window admits the message too, the lamport one-shot runs: eagerly it
+    launches the one-shot kernel and gives the fp32 rank-order sum bit for bit,
+    and in warm-up it returns that sum. One pack past the cap, outside the
+    window, and with no cap (a pair the table does not list, or lamport off),
+    the call gives what custom_all_reduce(x.float()) gives, what a caller would
+    run otherwise. Eagerly that is the fp32 rank-order sum bit for bit (from
+    the 1-/2-stage kernels into fp32), with no one-shot kernel; in warm-up it is
+    that call's result there (warmupFp32). Where that call goes to RCCL both return None. A
+    view that is not contiguous, transposed or sliced, gives None as without
+    out_dtype; an fp32 input is all-reduced as it is, and the other dtype pairs
+    raise ValueError. With the lamport path off the forced fp32 one-shot
+    raises."""
 
-    cap = ca._lamport_upcast_max_bytes
+    caps = ca._lamport_upcast_caps
+    sizes = sorted({c + d for c in caps if c > 0 for d in (0, PACK_BYTES)})
+    prev_path = ca.enable_register_for_capturing
     errs = []
-    for i, nbytes in enumerate([cap, cap + PACK_BYTES] if cap > 0 else [8192]):
+    for i, nbytes in enumerate(sizes or [8192]):
         x, xs = makeInputs(tp, rank, 3000 + i, 1, nbytes // dtype.itemsize, dtype)
-        eager = ca.custom_all_reduce(x, out_dtype=dtypes.fp32)
-        if nbytes <= cap and ca.should_custom_ar(x):
+        eager, names = launchedKernels(
+            lambda x=x: ca.custom_all_reduce(x, out_dtype=dtypes.fp32)
+        )
+        one_shot = any("lamportAllReduceWaveSplit" in k for k in names)
+        if nbytes <= caps.copy_in and ca.should_custom_ar(x):
             ref32 = sumFp32(xs)
-            errs += [bitErr(eager, ref32), bitErr(warmupFp32(ca, x)[0], ref32)]
+            errs += [bitErr(eager, ref32), not one_shot]
         else:
             plain = ca.custom_all_reduce(x.float())
             ref32 = None if plain is None else sumFp32(xs)
-            errs += [
-                bitErr(eager, plain),
-                bitErr(eager, ref32),
-                bitErr(*warmupFp32(ca, x)),
-            ]
+            errs += [bitErr(eager, plain), bitErr(eager, ref32), one_shot]
+        for path in CAPTURE_PATHS:
+            ca.enable_register_for_capturing = path == "registered"
+            warm, warm_cast, cap = warmupFp32(ca, x)
+            if nbytes <= cap and ca.should_custom_ar(x):
+                errs.append(bitErr(warm, sumFp32(xs)))
+            else:
+                errs.append(bitErr(warm, warm_cast))
+    ca.enable_register_for_capturing = prev_path
     x32 = x.float()
     other = dtypes.fp16 if dtype == dtypes.bf16 else dtypes.bf16
     # views that are not contiguous: a transposed one, and a sliced one of 8 KiB,
@@ -1710,11 +1729,11 @@ def _lamport_worker(tp, rank, shapes, dtype, lamport, init_method):
         _LAMPORT_AR_UPCAST_MAX_BYTES,
     )
 
-    want = (
-        _LAMPORT_AR_UPCAST_MAX_BYTES.get((get_gfx_runtime(), tp), 0) if lamport else 0
-    )
-    cap = ca._lamport_upcast_max_bytes
-    assert cap == want, f"_lamport_upcast_max_bytes={cap}, want {want}"
+    want = (0, 0)
+    if lamport:
+        want = _LAMPORT_AR_UPCAST_MAX_BYTES.get((get_gfx_runtime(), tp), want)
+    caps = ca._lamport_upcast_caps
+    assert caps == want, f"_lamport_upcast_caps={caps}, want {want}"
 
     resize_err = checkSizeChanges(ca, tp, rank, dtype) if lamport else None
     unaligned_err = checkUnalignedInput(ca, tp, rank, dtype) if lamport else None

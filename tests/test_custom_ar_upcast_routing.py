@@ -3,10 +3,10 @@
 """The host-side routes of the all-reduce into fp32 and of the fused all-reduce
 + short convolution. They cover which kernels
 custom_all_reduce(x, out_dtype=fp32) takes above the Lamport one-shot's cap,
-and the copy that a captured input they cannot load in place gets. They also
-cover which captured outs are checked for export, and the archs
-launch_fused_allreduce_short_conv runs on. No GPU or process group is needed:
-the communicator is a stub and the ops are mocks.
+the cap each capture path takes, and the copy that a captured input they
+cannot load in place gets. They also cover which captured outs are checked for
+export, and the archs launch_fused_allreduce_short_conv runs on. No GPU or
+process group is needed: the communicator is a stub and the ops are mocks.
 """
 
 import re
@@ -31,7 +31,7 @@ def _comm(is_gfx1250, world_size):
     ca.world_size = world_size
     ca._is_gfx1250 = is_gfx1250
     ca.lamport_enabled = False
-    ca._lamport_upcast_max_bytes = 0
+    ca._lamport_upcast_caps = car._UpcastCaps(0, 0)
     ca._IS_CAPTURING = False
     ca.calls = []
     ca.should_custom_ar = lambda inp, prefill_support=False: True
@@ -69,6 +69,48 @@ def test_fp32_out_above_the_one_shot_cap(is_gfx1250, world_size, use_new, route)
     assert out.dtype == torch.float32
     want = (torch.bfloat16 if route == "upcast" else torch.float32, torch.float32)
     assert ca.calls == [want]
+
+
+KIB = 1024
+
+
+@pytest.mark.parametrize(
+    "capturing,registered_path,nbytes,route",
+    [
+        # eager calls copy in: the copy-in entry, whatever the capture path
+        (False, True, 288 * KIB, "one-shot"),
+        (False, True, 288 * KIB + 16, "upcast"),
+        (False, False, 288 * KIB, "one-shot"),
+        # capture (and its warm-up) on the copy-in path
+        (True, False, 288 * KIB, "one-shot"),
+        (True, False, 288 * KIB + 16, "upcast"),
+        # capture on the registered path: its own, smaller entry
+        (True, True, 144 * KIB, "one-shot"),
+        (True, True, 144 * KIB + 16, "upcast"),
+        (True, True, 288 * KIB, "upcast"),
+    ],
+)
+def test_fp32_cap_keyed_on_the_capture_path(
+    monkeypatch, capturing, registered_path, nbytes, route
+):
+    """custom_all_reduce(x, out_dtype=fp32) takes the lamport one-shot up to
+    the entry of the call's capture path: in capture, the path capture()
+    agreed on; otherwise copy-in, as eager calls copy in."""
+    ca = _comm(False, 4)
+    ca.lamport_enabled = True
+    ca._lamport_upcast_caps = car._UpcastCaps(144 * KIB, 288 * KIB)
+    ca._IS_CAPTURING = capturing
+    ca._register_for_capturing = registered_path
+    one_shot = []
+    monkeypatch.setattr(
+        car.ops, "lamportAllReduce", lambda fa, inp, out, k: one_shot.append(k)
+    )
+    x = torch.zeros(nbytes // 2, dtype=torch.bfloat16)
+    ca.custom_all_reduce(x, out_dtype=torch.float32)
+    if route == "one-shot":
+        assert one_shot == [1] and ca.calls == []
+    else:
+        assert one_shot == [] and ca.calls == [(torch.bfloat16, torch.float32)]
 
 
 def _short_conv_operands():
