@@ -326,6 +326,7 @@ def fused_bf16_bmm_cat_quant_pad_mla(shape, backend):
         K,
         False,
         False,
+        False,
     )
 
     def should_skip(config):
@@ -353,6 +354,7 @@ def fused_bf16_bmm_rope_cat_quant_pad_cache_mla(shape, backend):
         N,
         K,
         True,
+        False,
         False,
     )
 

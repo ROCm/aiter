@@ -19,6 +19,7 @@ from op_tests.op_benchmarks.triton.utils.argparse import (
     get_ff_args,
     get_parser,
     get_rot_bufs_kwargs,
+    override_parser_action,
 )
 from op_tests.op_benchmarks.triton.utils.benchmark_utils import (
     config_launch,
@@ -179,6 +180,10 @@ def run_benchmark(args, defaults):
 def parse_args(args: list[str] | None = None):
     parser = get_parser(kernel_name="A16WFP4 GEMM")
     parser = add_argparse_ff(parser)
+    # gemm_a16wfp4 has only a Triton kernel ("auto" parses to None)
+    override_parser_action(
+        parser, action="--backend", choices=["triton", None], metavar="{triton,auto}"
+    )
     parser.add_argument(
         "--atomic",
         action="store_true",

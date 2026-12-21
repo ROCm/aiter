@@ -19,6 +19,7 @@ import triton
 
 from aiter.ops.shuffle import shuffle_weight
 from aiter.ops.triton.gemm.basic.gemm_afp8wfp8 import (
+    _is_gluon_available,
     gemm_afp8wfp8,
     gemm_afp8wfp8_preshuffle,
 )
@@ -85,13 +86,17 @@ def make_bench_case(
     transpose_x_scale: bool,
     w_scale_group_size: tuple[int, int] = (128, 128),
 ):
-    """(launch, rot_bufs, flops, mem) of one shape; backend None lets the wrapper pick.
+    """(launch, rot_bufs, flops, mem) of one shape; backend None picks as the wrapper does.
 
     ``launch(config, **bufs)`` takes a config; None is the installed one.
     The tuning scripts in aiter/ops/triton/utils/_triton/tuning use this function.
     """
     _, group_k = w_scale_group_size
-    if K % x_scale_group_size or K % group_k or (preshuffle and N % 128):
+    if preshuffle and backend is None:
+        backend = "gluon" if _is_gluon_available() else "triton"
+    # the Triton preshuffle kernel needs N % 16, the Gluon one N % 128
+    n_align = {"triton": 16, "gluon": 128}[backend] if preshuffle else 1
+    if K % x_scale_group_size or K % group_k or N % n_align:
         raise ValueError(
             f"M={M} N={N} K={K}: incompatible scale groups or preshuffle alignment"
         )

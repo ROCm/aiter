@@ -42,8 +42,11 @@ file.
 
 `--M` sweeps the listed M values; `--all-buckets` sweeps every M bucket of the family up to 8192
 (`TOP_BUCKET_M` in `_utils.py`); `any` is never swept. Batched kernels take `--B`. `K` is the
-logical K, as the input generators take it (for fp4 families that is twice the byte width). Any
-shape works: the generators take any M, N and K, and the unit tests' shape lists are not used.
+logical K, as the input generators take it (for fp4 families that is twice the byte width). The
+shape must meet the kernel's alignment and scale-group limits (for example K a multiple of the
+AFP8 scale groups, 128 elements by default, and N a multiple of 128 for the Gluon AFP8 preshuffle
+kernel); the benchmark rejects a shape that does not. The unit tests' shape lists are
+not used.
 
 `--gpu` takes one or more GPUs. With several, the candidates of each M are dealt round-robin to
 the GPUs, one serial worker per GPU, and every GPU times the installed baseline first. GPUs of
