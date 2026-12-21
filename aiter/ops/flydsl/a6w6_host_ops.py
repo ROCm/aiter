@@ -9,7 +9,9 @@ Activations (A) are packed as ``quant_mxfp6_gemm`` packs them; weights are the r
 projection in the host's order (``w[host_weight_order(out_features)]``), packed the same
 way. Vectors (bias, gate, the LayerNorm's multiplier and shift) are FP32. An A that an op
 returns leaves its guard tiles and padding rows unset: an A6W6 GEMM reads neither into its
-output. Every op runs on the current stream.
+output. Every op runs on the current stream. Every MXFP6 buffer an op reads or returns is
+at most 2 GiB, as ``mxfp6_gemm_pack_size`` refuses a larger one: the kernels address them
+by Int32 byte offsets.
 """
 
 import flydsl.expr as fx

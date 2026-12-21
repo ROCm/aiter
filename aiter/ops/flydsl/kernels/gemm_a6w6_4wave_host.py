@@ -201,6 +201,9 @@ def compile_a6w6_host_4w(
     (bias included) rounded to BF16, ``gate`` an FP32 column vector (``gate``, or ones with
     ``gate_ones``) and ``res`` BF16 [c_m, c_n] (``residual``, which may be ``C``).
 
+    A, its scales and ``out_a``'s two buffers must each be at most 2 GiB, the most
+    ``mxfp6_gemm_pack_size`` sizes: the kernel addresses them by Int32 byte offsets.
+
     With any of ``k_wait``, ``out_a`` and ``residual_gate`` the launcher takes the six slot
     arguments of the kernel: ``launch(A, B, C, A_scale, B_scale, Columns, Tables,
     Partials, *launch.slots(**runtime), c_m, c_n, stream)``, ``runtime`` the arguments
@@ -223,8 +226,9 @@ def compile_a6w6_host_4w(
         # their nops. A plain projection's A/B loads take SALU-computed addresses: without
         # their nops its main loop matches the plain 4-wave kernel's (9 vs 51 s_nop per
         # three K tiles at K 5120; output bit for bit the same, ~5-10% faster on Wan's FFN
-        # GEMMs, MI355X). Checked by scanning the ISA of the plain, out_a, gelu, out_c=False
-        # and k_wait builds for VALU writes within 5 instructions of an A/B load.
+        # GEMMs, MI355X). Checked by scanning the ISA of the plain, out_a, gelu, out_c=False,
+        # k_wait, residual_gate (with and without gate_ones) and k_wait + residual_gate
+        # builds for VALU writes within 5 instructions of an A/B load.
         load_nops = roles > 1 or prep is not None or hooks is not None
     if gate_ones and not residual_gate:
         raise ValueError("gate_ones needs residual_gate")

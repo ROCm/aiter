@@ -103,6 +103,14 @@ def post_attention_monokernel_unsupported(
         return (
             f"out_features must be a positive multiple of {BLOCK_N}, got {out_features}"
         )
+    from aiter.ops.gemm_op_a6w6 import mxfp6_gemm_pack_size
+
+    # The GEMM's A, the attention output quantized as one block, past the 2 GiB its Int32
+    # byte offsets reach.
+    try:
+        mxfp6_gemm_pack_size(world_size * rows, heads_local * HEAD_DIM)
+    except ValueError as e:
+        return f"the GEMM's A: {e}"
     return None
 
 

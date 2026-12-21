@@ -61,7 +61,8 @@ C1_WORDS = C1_OFFSET // 4  # the 8-byte blocks' region of a packed tile, in 4-by
 
 class StoreAMxfp6:
     """Stores a ``c_rows`` x ``c_cols`` GEMM output as MXFP6 A (``K = c_cols``) at ``packed``
-    and ``scales`` (Int64 addresses)."""
+    and ``scales`` (Int64 addresses). Each buffer must be at most 2 GiB, the most
+    ``mxfp6_gemm_pack_size`` sizes: the offsets into them are Int32."""
 
     def __init__(self, packed, scales, c_rows, c_cols, lane_id):
         self.lane_id = lane_id

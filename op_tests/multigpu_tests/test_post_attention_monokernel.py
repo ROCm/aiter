@@ -12,8 +12,9 @@ output all-to-all's result (RCCL's) with the same epilogue; the plain projection
 be within MXFP6 error of the BF16 one. A flag that landed before its data, or a stale line
 of a receive buffer, shows as a mismatch. A call on another stream must then be refused, and
 one call is timed. With --wrap the calls take the flags across their 32-bit wrap. Before the
-worlds run, MORI_ENABLE_SDMA off and a cached MORI window (CCO_UNCACHED_WINDOW=0) must be
-refused. A configuration the session does not support is skipped, with its reason.
+worlds run, MORI_ENABLE_SDMA off, a cached MORI window (CCO_UNCACHED_WINDOW=0) and an A the
+GEMM's Int32 byte offsets cannot address must be refused. A configuration the session does
+not support is skipped, with its reason.
 
 The ranks run under ``monokernel_rank_harness``, which reruns a world whose ranks died while
 bootstrapping MORI, as in MORI's bootstrap port race.
@@ -205,6 +206,18 @@ def _check_env_refusals():
     env_refusal("CCO_UNCACHED_WINDOW", ("0",), unsupported, "CCO_UNCACHED_WINDOW")
 
 
+def _check_size_refusal():
+    """An A over 2 GiB, past the consumer GEMM's Int32 byte offsets, is refused."""
+    from aiter.ops.flydsl.post_attention_monokernel import (
+        post_attention_monokernel_unsupported,
+    )
+
+    reason = post_attention_monokernel_unsupported(
+        world_size=8, rows=131072, heads_local=40, out_features=5120
+    )
+    assert reason is not None and "2 GiB" in reason, reason
+
+
 def main():
     from aiter.ops.flydsl.post_attention_monokernel import (
         post_attention_monokernel_unsupported,
@@ -270,6 +283,7 @@ def main():
     if not worlds:
         return 0
     _check_env_refusals()
+    _check_size_refusal()
     rows = []
     for world_size, cases in worlds:
         rows += run_world(world_size, test_monokernel, cases)
