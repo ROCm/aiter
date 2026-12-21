@@ -5,7 +5,13 @@
     "BLOCK_SIZE_K": 256,
     "num_warps": 4,
     "NUM_BUFFERS": 2,
-    "num_ctas": 1
+    "num_ctas": 1,
+    "GROUP_SIZE_M": 1,
+    "NUM_KSPLIT": 1,
+    "TDM_FUSION": 1,
+    "REGISTER_STORE": 0,
+    "SCALE_MODE": "n8k0",
+    "B2B_WMMA": 0
   },
   "any": {
     "BLOCK_SIZE_M": 256,
@@ -13,6 +19,12 @@
     "BLOCK_SIZE_K": 256,
     "num_warps": 4,
     "NUM_BUFFERS": 4,
-    "num_ctas": 1
+    "num_ctas": 1,
+    "GROUP_SIZE_M": 1,
+    "NUM_KSPLIT": 1,
+    "TDM_FUSION": 1,
+    "REGISTER_STORE": 0,
+    "SCALE_MODE": "n8k0",
+    "B2B_WMMA": 0
   }
 }
