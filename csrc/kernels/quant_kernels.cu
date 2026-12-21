@@ -1704,6 +1704,15 @@ __global__ void smooth_per_token_scaled_quant_kernel(DTYPE_O* __restrict__ out,
                 vec_input_f[i] = static_cast<float>(vec_input[i]);
             }
         }
+        // block_reduce stages the waves' partial maxima in LDS with its only barrier after the
+        // write: wait until every wave has read the previous row's partials before this row's
+        // are written, or a wave that is behind quantizes its part of that row with this row's
+        // maximum (seen on gfx942 with the GPU shared between processes).
+        if constexpr(block_size > WARP_SIZE)
+        {
+            if(i > 0)
+                __syncthreads();
+        }
         auto res = smooth_data_to_per_row_scale<float, DTYPE_O, block_size, thread_data_size>(
             input_f_ptr, smooth_scale, smscale_map_idx, cols);
         float row_scale = std::get<0>(res);
@@ -4137,6 +4146,13 @@ __global__ void moe_smooth_per_token_scaled_quant_kernel_v1(DTYPE_O* __restrict_
         if(smscale_map_idx < 0)
         {
             continue;
+        }
+        // As in smooth_per_token_scaled_quant_kernel: every wave has read the previous slot's
+        // partial maxima before this slot's are written.
+        if constexpr(block_size > WARP_SIZE)
+        {
+            if(i > 0)
+                __syncthreads();
         }
         auto res = smooth_data_to_per_row_scale<float, DTYPE_O, block_size, thread_data_size>(
             input_f_ptr, smooth_scale, smscale_map_idx, cols);

@@ -79,7 +79,10 @@ def _smoothquant_operands(
     last dim, at least n wide), moe_smoothquant_fwd takes ``out`` as flat rows
     of n. The kernel walks ``x_scale`` and ``y_scale`` as dense memory and
     ``input`` as dense rows a multiple of n apart, so any other input or
-    x_scale layout is copied and a strided y_scale is refused."""
+    x_scale layout is copied and a strided y_scale is refused. It runs on the
+    GPU of ``input`` and takes every argument as memory of that GPU, and with
+    ``topk_ids`` it reads expert e's scales at ``e * n``: an argument on
+    another device and an ``x_scale`` whose rows are not n wide are refused."""
     # The HIP kernel aborts the process on any other input / out dtype (or
     # takes a uint8 out for fp4), so refuse here.
     if input.dtype not in (dtypes.fp16, dtypes.bf16):
@@ -103,6 +106,26 @@ def _smoothquant_operands(
     ):
         if t is not None and t.dtype != dtype:
             raise RuntimeError(f"{name}: {arg} must be {dtype}, got {t.dtype}")
+    # The kernel gets every argument as a pointer on the GPU of input.
+    device = input.get_device()
+    if (
+        device < 0
+        or out.get_device() != device
+        or x_scale.get_device() != device
+        or y_scale.get_device() != device
+        or (topk_ids is not None and topk_ids.get_device() != device)
+    ):
+        others = (
+            ("out", out),
+            ("x_scale", x_scale),
+            ("y_scale", y_scale),
+            ("topk_ids", topk_ids),
+        )
+        got = ", ".join(f"{arg} on {t.device}" for arg, t in others if t is not None)
+        raise RuntimeError(
+            f"{name}: input must be on a GPU and every other argument on the "
+            f"same GPU, got input on {input.device}, {got}"
+        )
     n = input.shape[-1]
     if n > _SMOOTHQUANT_MAX_COLS or n % 4 != 0:
         raise ValueError(
@@ -114,7 +137,7 @@ def _smoothquant_operands(
     tokens = input.numel() // n
     rows = tokens
     if topk_ids is not None:
-        if topk_ids.dim() < 2 or topk_ids.numel() != tokens * topk_ids.shape[1]:
+        if topk_ids.dim() != 2 or topk_ids.shape[0] != tokens:
             raise ValueError(
                 f"{name}: topk_ids must be [{tokens}, topk], "
                 f"got {tuple(topk_ids.shape)}"
@@ -162,6 +185,10 @@ def _smoothquant_operands(
         raise ValueError(
             f"{name}: x_scale must hold {n} elements, got {x_scale.numel()}"
         )
+    if topk_ids is not None and x_scale.shape[-1] != n:
+        raise ValueError(
+            f"{name}: x_scale must be [experts, {n}], got {tuple(x_scale.shape)}"
+        )
     # The kernel takes dense rows a multiple of n apart; anything else is copied.
     if not input.is_contiguous() and not (
         input.dim() == 2 and input.stride(1) == 1 and input.stride(0) % n == 0
@@ -178,8 +205,8 @@ def _smoothquant_launch(out: Tensor, input: Tensor, *args) -> None:
     """Run the HIP kernel on the device of ``input``: the kernel is launched
     on the current stream of the current device, so that device is made
     current when it is not."""
-    device = input.device
-    if device.index == torch.cuda.current_device():
+    device = input.get_device()
+    if device == torch.cuda.current_device():
         smooth_per_token_scaled_quant(out, input, *args)
     else:
         with torch.cuda.device(device):
@@ -205,16 +232,16 @@ def moe_smoothquant_fwd(
 ) -> None:
     """Per-token smooth quant of ``input`` ([tokens, n], fp16 / bf16) once per
     expert slot: row ``k * tokens + t`` of ``out`` ([topk * tokens, n], int8 or
-    fp8) is ``input[t] * x_scale[topk_ids[t, k]]`` quantized, with its fp32
-    scale in ``y_scale``. Served by the HIP kernel of
-    ``smooth_per_token_scaled_quant``, which spreads the output rows over the
-    GPU; ``moe_smooth_per_token_scaled_quant_v1`` writes the same bytes but
-    walks the slots of a token one after the other.
+    fp8) is ``input[t] * x_scale[topk_ids[t, k]]`` quantized (``x_scale``
+    [experts, n], fp32), with its fp32 scale in ``y_scale``. Served by the HIP
+    kernel of ``smooth_per_token_scaled_quant``, which spreads the output rows
+    over the GPU; ``moe_smooth_per_token_scaled_quant_v1`` writes the same
+    bytes but walks the slots of a token one after the other.
 
-    An id in ``topk_ids`` is a row of ``x_scale`` and must be below its row
-    count; a negative id skips its output row and scale. The ids are not
-    checked (that would wait for the GPU on every call): any other id makes
-    the kernel read past ``x_scale``."""
+    An id in ``topk_ids`` ([tokens, topk], int32) is a row of ``x_scale`` and
+    must be below its row count; a negative id skips its output row and
+    scale. The ids are not checked (that would wait for the GPU on every
+    call): any other id makes the kernel read past ``x_scale``."""
     operands = _smoothquant_operands(
         "moe_smoothquant_fwd", out, input, x_scale, y_scale, topk_ids
     )

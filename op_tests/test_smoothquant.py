@@ -334,8 +334,9 @@ def test_smoothquant_layouts():
     ``out`` / ``y_scale`` that may be larger; a strided ``input`` or
     ``x_scale`` gives the result of its contiguous copy. Buffers too small, an
     ``out`` whose row elements are not adjacent or whose rows overlap, a
-    strided ``y_scale`` and an ``x_scale`` shorter than a row raise ValueError
-    untouched."""
+    strided ``y_scale``, an ``x_scale`` shorter than a row and, for
+    moe_smoothquant_fwd, one whose rows are not n wide or a ``topk_ids`` that
+    is not [tokens, topk] raise ValueError untouched."""
     m, n, topk, expert = 6, 64, 3, 8
     rows = topk * m
     sq, moe = aiter.smoothquant_fwd, aiter.moe_smoothquant_fwd
@@ -381,10 +382,13 @@ def test_smoothquant_layouts():
         cases = [
             ((6, n), ids, lambda b: b),  # two rows more than needed
             ((2, 3, n), ids, lambda b: b[:rows].view(m, topk, n)),
-            ((6, 1, n), ids[..., None], lambda b: b[:rows].view(-1)),
+            ((6, 1, n), ids, lambda b: b[:rows].view(-1)),
         ]
         cases = [(s, x.view(s), xscale, l_ids, view) for s, l_ids, view in cases]
         cases += [(what, xi, xs, ids, lambda b: b[:rows]) for what, xi, xs in strided]
+        cases += [
+            ("x_scale [expert, 1, n]", x, xscale[:, None], ids, lambda b: b[:rows])
+        ]
         ref = _moe_ref(x, xscale, ids)
         for what, xi, xs, l_ids, view in cases:
             buf, ys = _buffers(rows + 1, n, qdtype)
@@ -397,8 +401,11 @@ def test_smoothquant_layouts():
         q_t = q.view(2 * n, rows + 2).t()[:, :n]  # row elements rows + 2 apart
         q_x = q[:1, :n].expand(rows, n)  # rows that share their memory
         cont = torch.empty((rows, n), dtype=dtypes.i8, device="cuda").view(qdtype)
+        xs_narrow, xs_wide = xscale.view(-1, n // 2), xscale.view(-1, 2 * n)
+        not_n_wide = f"x_scale must be [experts, {n}]"
         moe(q[:, :n], x, xscale, ids[:, :0], yc)
         ids = ids.contiguous()
+        ids_3d = ids.view(2, topk, m // 2)  # m * topk ids, but not [m, topk]
         _refuse(
             ValueError,
             ("out must hold 6 rows", sq, q[:5, :n], x, xs0, yc),
@@ -417,8 +424,12 @@ def test_smoothquant_layouts():
             (f"y_scale must hold {rows}", moe, cont, x, xscale, ids, yc[: rows - 1]),
             ("y_scale must be contiguous", moe, cont, x, xscale, ids, ys[:rows, :1]),
             (f"x_scale must hold {n}", moe, cont, x, xs0[:1], ids, yc),
+            (not_n_wide, moe, cont, x, xs_narrow, ids, yc),
+            (not_n_wide, moe, cont, x, xs_wide, ids, yc),
             ("topk_ids must be [6, topk]", moe, cont, x, xscale, ids.view(-1), yc),
             ("topk_ids must be [6, topk]", moe, cont, x, xscale, ids[:5], yc),
+            ("topk_ids must be [6, topk]", moe, cont, x, xscale, ids[..., None], yc),
+            ("topk_ids must be [6, topk]", moe, cont, x, xscale, ids_3d, yc),
         )
         assert _is_sentinel(buf, qdtype).all() and ys.isnan().all()
 
@@ -474,6 +485,95 @@ def test_smoothquant_refused():
         moe(buf[:0].view(qdtype), x, xscale, ids, ys[:0])
         torch.cuda.synchronize()
         assert _is_sentinel(buf, qdtype).all() and ys.isnan().all()
+
+
+def test_smoothquant_devices():
+    """The kernel runs on the GPU of ``input`` and reads every argument as
+    memory of that GPU: an argument on the CPU, or on another GPU when there
+    is one, raises RuntimeError with nothing written. All arguments on a GPU
+    that is not the current one give the bytes of the current GPU."""
+    m, n, topk, expert = 3, 64, 2, 4
+    rows = topk * m
+    sq, moe = aiter.smoothquant_fwd, aiter.moe_smoothquant_fwd
+
+    def arguments(device):
+        ids, _ = _ids((m, topk), expert, 7)
+        return {
+            "out": torch.full((rows, n), 77, dtype=dtypes.i8, device=device),
+            "input": _rand((m, n), dtypes.bf16, 5).to(device),
+            "x_scale": _rand((expert, n), dtypes.fp32, 6).to(device),
+            "topk_ids": ids.to(device),
+            "y_scale": torch.full((rows,), 5.0, device=device),
+        }
+
+    def run(a, fn):
+        if fn is moe:
+            moe(a["out"], a["input"], a["x_scale"], a["topk_ids"], a["y_scale"])
+        else:
+            sq(a["out"][:m], a["input"], a["x_scale"][0], a["y_scale"][:m])
+
+    others = ["cpu"] + (["cuda:1"] if torch.cuda.device_count() > 1 else [])
+    for device in others:
+        a = arguments("cuda:0")
+        moved = [{k: a[k].to(device)} for k in a]
+        if device == "cpu":
+            moved += [{k: v.cpu() for k, v in a.items()}]  # no GPU at all
+        for there in moved:
+            b = {**a, **there}
+            cases = [("same GPU", run, b, moe)]
+            if list(there) != ["topk_ids"]:
+                cases += [("same GPU", run, b, sq)]
+            _refuse(RuntimeError, *cases)
+            for c in (a, b):
+                assert (c["out"] == 77).all() and (c["y_scale"] == 5).all(), there
+    if len(others) > 1:
+        for fn in (sq, moe):
+            want, got = arguments("cuda:0"), arguments("cuda:1")
+            run(want, fn)
+            run(got, fn)
+            for k in ("out", "y_scale"):
+                assert torch.equal(got[k].cpu(), want[k].cpu()), (fn.__name__, k)
+            assert (want["out"][: m if fn is sq else rows] != 77).any()
+
+
+def test_smoothquant_rows_of_a_group():
+    """Launches that give a thread group of several waves more than one row
+    (rows past 8 groups a compute unit; 4 for rows longer than 4096): the
+    group reduces one row maximum after the other. Neighbouring rows are 4096x
+    apart, so a maximum taken from the row before or after shows in the
+    result. For moe_smoothquant_fwd a group holds all slots of a token, some
+    of them skipped."""
+
+    def repeated(name, qdtype, ref, fn, args, skipped=None):
+        # the first call against the fp32 reference, the later ones against it
+        rows, n = ref.shape
+        first = None
+        for r in range(20):
+            buf, ys = _buffers(rows, n, qdtype)
+            fn(buf[:rows].view(qdtype), *args, ys[:rows])
+            if first is None:
+                _check(name, buf, ys, qdtype, ref, skipped)
+                first = (buf, ys)
+            _same(f"{name} call {r}", (buf, ys), first)
+
+    sq, moe = aiter.smoothquant_fwd, aiter.moe_smoothquant_fwd
+    for dtype, qdtype in DTYPES:
+        for m, n in [(2500, 2048), (1300, 5120)]:
+            big = (torch.arange(m, device="cuda") % 2 * 4095 + 1)[:, None]
+            x = (_rand((m, n), dtypes.fp32, 31) * big).to(dtype)
+            xs = _rand((n,), dtypes.fp32, 32)
+            name = f"rows of a group [{m}, {n}]"
+            repeated(name, qdtype, x.float() * xs, sq, (x, xs))
+        for m, topk, n in [(2500, 6, 2048), (1300, 6, 5120)]:
+            x = _rand((m, n), dtype, 33)
+            xs = _rand((16, n), dtypes.fp32, 34)
+            xs[1::2] *= 4096.0
+            ids, skip = _ids((m, topk), 16, 35, True)
+            ids[:, 0::2] &= ~1  # even slots even experts, odd slots odd ones
+            ids[:, 1::2] |= 1
+            ids[skip] = -1
+            name, skipped = f"slots of a group [{m}, {topk}, {n}]", skip.t().reshape(-1)
+            repeated(name, qdtype, _moe_ref(x, xs, ids), moe, (x, xs, ids), skipped)
 
 
 # Fixed shapes for the launches smooth_per_token_scaled_quant picks by rows x
@@ -683,6 +783,8 @@ if __name__ == "__main__":
 
     test_moe_v1_wide_topk()
     test_smoothquant_refused()
+    test_smoothquant_devices()
     test_smoothquant_layouts()
+    test_smoothquant_rows_of_a_group()
     test_smoothquant_shapes()
     test_smoothquant_tier_fallbacks()
