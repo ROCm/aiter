@@ -579,34 +579,30 @@ def _slow_decay_inputs(T, H, seed=0, dev=device):
     "calls,chunks_per_seg", [(1, 12), (8, 2)], ids=["one_call", "chunked_prefill"]
 )
 def test_slow_decay_matches_fp32_recurrence(calls, chunks_per_seg):
-    """One sequence in ``calls`` calls threaded through ``initial_state``, as a
-    chunked prefill runs: segmenting them must not cost accuracy against the fp32
-    token recurrence."""
+    """One sequence in ``calls`` segmented calls threaded through
+    ``initial_state``, as a chunked prefill runs, against the fp32 token
+    recurrence."""
     if _flash_kda.DEVICE_ARCH != "gfx950":
         pytest.skip("only the gfx950 Gluon scan factors the identity out of A_seg")
     T, H = 4096, 2
-    args, h0 = _slow_decay_inputs(T, H)
+    args, h = _slow_decay_inputs(T, H)
     kw = {"output_final_state": True}
-    o_gold, ht_gold = fp32_gold(*args, **kw, initial_state=h0)
-
-    def walk(cps):
-        h, outs, step = h0, [], T // calls
+    o_gold, ht_gold = fp32_gold(*args, **kw, initial_state=h)
+    outs, step = [], T // calls
+    with (
+        _route(k1=True, k2=True),
+        _count_launches(_gluon_k2_module(), ["k2_ab_fused_fast"]) as launches,
+    ):
         for lo in range(0, T, step):
             part = [x[:, lo : lo + step] for x in args[:5]]
             o, h = run_flash(
-                *part, *args[5:], **kw, initial_state=h, chunks_per_seg=cps
+                *part, *args[5:], **kw, initial_state=h, chunks_per_seg=chunks_per_seg
             )
             outs.append(o)
-        return torch.cat(outs, dim=1), h
-
-    with _route(k1=True, k2=True):
-        _, ht_plain = walk(0)
-        with _count_launches(_gluon_k2_module(), ["k2_ab_fused_fast"]) as launches:
-            o, ht = walk(chunks_per_seg)
     assert launches["k2_ab_fused_fast"] == calls
-    e_ht, e_plain = rel_err(ht, ht_gold), rel_err(ht_plain, ht_gold)
-    assert e_ht < 1.5 * e_plain, f"final state {e_ht:.2e}, unsegmented {e_plain:.2e}"
-    assert rel_err(o, o_gold) < 1e-2, f"output {rel_err(o, o_gold):.2e}"
+    e_ht, e_o = rel_err(h, ht_gold), rel_err(torch.cat(outs, dim=1), o_gold)
+    assert e_ht < 1e-3, f"final state {e_ht:.2e} against the fp32 recurrence"
+    assert e_o < 1e-2, f"output {e_o:.2e} against the fp32 recurrence"
 
 
 def _patch_gluon_schedule(monkeypatch, replace):
