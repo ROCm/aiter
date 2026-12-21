@@ -80,6 +80,23 @@ async function approvalScript(scenario, calls) {{
           return {{ data: {{ permission }} }};
         }},
         getCommit: async () => ({{ data: scenario.headCommit }}),
+        compareCommitsWithBasehead: async (request) => {{
+          const comparison = (scenario.comparisons || {{}})[request.basehead];
+          if (comparison) {{
+            return {{ data: comparison }};
+          }}
+          return {{ data: {{ status: 'identical', files: [
+            {{
+              filename: 'aiter/kernel.py',
+              status: 'modified',
+              additions: 1,
+              deletions: 1,
+              changes: 2,
+              patch: '@@ -1 +1 @@\\n-old\\n+new',
+              sha: 'file-sha',
+            }},
+          ] }} }};
+        }},
         createCommitStatus: async (request) => {{
           calls.push({{ method: 'createCommitStatus', request }});
           return {{ data: {{}} }};
@@ -203,6 +220,28 @@ def commit(
     }
 
 
+def comparison(
+    *,
+    status: str = "identical",
+    patch: str = "@@ -1 +1 @@\n-old\n+new",
+    sha: str = "file-sha",
+) -> dict[str, object]:
+    return {
+        "status": status,
+        "files": [
+            {
+                "filename": "aiter/kernel.py",
+                "status": "modified",
+                "additions": 1,
+                "deletions": 1,
+                "changes": 2,
+                "patch": patch,
+                "sha": sha,
+            }
+        ],
+    }
+
+
 def scenarios() -> list[dict[str, object]]:
     return [
         {
@@ -230,6 +269,49 @@ def scenarios() -> list[dict[str, object]]:
                 "removeLabelCalls": 0,
                 "descriptionIncludes": "refreshed from @maintainer",
             },
+        },
+        {
+            "name": "trusted update branch allows base to move after merge",
+            "actor": "author",
+            "payload": base_payload("synchronize", before="old-head"),
+            "live": live_pr(),
+            "timeline": [run_ci_label_event("maintainer")],
+            "permissions": {"maintainer": "write"},
+            "headCommit": commit(["old-head", "base-parent"]),
+            "comparisons": {"main...base-parent": comparison(status="behind")},
+            "expect": {
+                "statusCalls": 1,
+                "removeLabelCalls": 0,
+                "descriptionIncludes": "refreshed from @maintainer",
+            },
+        },
+        {
+            "name": "trusted-shaped update with changed PR diff removes run-ci",
+            "actor": "author",
+            "payload": base_payload("synchronize", before="old-head"),
+            "live": live_pr(),
+            "timeline": [run_ci_label_event("maintainer")],
+            "permissions": {"maintainer": "write"},
+            "headCommit": commit(["old-head", "base"]),
+            "comparisons": {
+                "base...old-head": comparison(patch="@@ -1 +1 @@\n-old\n+new"),
+                "base...head": comparison(
+                    patch="@@ -1 +1 @@\n-old\n+conflict-editor-change",
+                    sha="changed-file-sha",
+                ),
+            },
+            "expect": {"statusCalls": 0, "removeLabelCalls": 1},
+        },
+        {
+            "name": "base parent not on main removes run-ci",
+            "actor": "author",
+            "payload": base_payload("synchronize", before="old-head"),
+            "live": live_pr(),
+            "timeline": [run_ci_label_event("maintainer")],
+            "permissions": {"maintainer": "write"},
+            "headCommit": commit(["old-head", "base-parent"]),
+            "comparisons": {"main...base-parent": comparison(status="diverged")},
+            "expect": {"statusCalls": 0, "removeLabelCalls": 1},
         },
         {
             "name": "trusted update-branch parents refresh despite nonstandard message",

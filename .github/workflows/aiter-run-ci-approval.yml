@@ -112,12 +112,67 @@ jobs:
               return activeEvent;
             }
 
+            async function compareCommits(basehead) {
+              const { data } = await github.rest.repos.compareCommitsWithBasehead({
+                owner,
+                repo,
+                basehead,
+              });
+              return data;
+            }
+
+            function comparableFiles(files) {
+              return (files || []).map(file => ({
+                filename: file.filename || '',
+                previous_filename: file.previous_filename || '',
+                status: file.status || '',
+                additions: Number(file.additions || 0),
+                deletions: Number(file.deletions || 0),
+                changes: Number(file.changes || 0),
+                patch: file.patch || '',
+                sha: file.sha || '',
+              })).sort((left, right) => {
+                const leftKey = `${left.filename}\0${left.previous_filename}\0${left.status}`;
+                const rightKey = `${right.filename}\0${right.previous_filename}\0${right.status}`;
+                return leftKey.localeCompare(rightKey);
+              });
+            }
+
+            async function isBaseParentOnBaseBranch(baseParent, baseSha, baseRef) {
+              if (!baseParent) {
+                return false;
+              }
+              if (baseSha && baseParent === baseSha) {
+                return true;
+              }
+              const comparison = await compareCommits(`${baseRef}...${baseParent}`);
+              const status = comparison.status || '';
+              core.info(`base parent ancestry check: baseRef=${baseRef} baseParent=${baseParent} status=${status || '<empty>'}`);
+              return ['behind', 'identical'].includes(status);
+            }
+
+            async function prDiffUnchangedAcrossUpdate(baseParent, beforeSha, headSha) {
+              const before = await compareCommits(`${baseParent}...${beforeSha}`);
+              const after = await compareCommits(`${baseParent}...${headSha}`);
+              const beforeFiles = before.files || [];
+              const afterFiles = after.files || [];
+              if (beforeFiles.length >= 300 || afterFiles.length >= 300) {
+                core.info(`PR diff comparison reached GitHub's compare file limit: beforeFiles=${beforeFiles.length} afterFiles=${afterFiles.length}.`);
+                return false;
+              }
+              const beforeComparable = JSON.stringify(comparableFiles(beforeFiles));
+              const afterComparable = JSON.stringify(comparableFiles(afterFiles));
+              const unchanged = beforeComparable === afterComparable;
+              core.info(`PR diff unchanged check: beforeFiles=${beforeFiles.length} afterFiles=${afterFiles.length} unchanged=${unchanged}`);
+              return unchanged;
+            }
+
             async function isTrustedUpdateBranchMerge() {
               const beforeSha = context.payload.before || '';
               const baseSha = (pr.base || {}).sha || (live.base || {}).sha || '';
               const baseRef = (pr.base || {}).ref || (live.base || {}).ref || 'main';
-              if (!beforeSha || !baseSha) {
-                core.info(`Missing before/base SHA for synchronize event: before=${beforeSha || '<empty>'} base=${baseSha || '<empty>'}.`);
+              if (!beforeSha) {
+                core.info('Missing before SHA for synchronize event.');
                 return false;
               }
 
@@ -132,13 +187,15 @@ jobs:
               const verification = (headCommit.commit || {}).verification || {};
               const githubWebMerge = committer.name === 'GitHub' && committer.email === 'noreply@github.com';
               const githubVerified = verification.verified === true;
-              const updateBranchParents = parents.length === 2 && parents.includes(beforeSha) && parents.includes(baseSha);
+              const baseParent = parents.find(parent => parent !== beforeSha) || '';
+              const updateBranchParents = parents.length === 2 && parents.includes(beforeSha) && baseParent !== '';
               const updateBranchMessage = message.startsWith(`Merge branch '${baseRef}' into `);
 
               core.info([
                 `synchronize update-branch check: parents=${parents.join(',') || '<none>'}`,
                 `before=${beforeSha}`,
                 `base=${baseSha}`,
+                `baseParent=${baseParent || '<empty>'}`,
                 `githubWebMerge=${githubWebMerge}`,
                 `githubVerified=${githubVerified}`,
                 `verificationReason=${verification.reason || '<empty>'}`,
@@ -150,17 +207,35 @@ jobs:
                 core.info(`Update-branch merge message did not match the expected GitHub format: ${message || '<empty>'}.`);
               }
 
-              return githubWebMerge && githubVerified && updateBranchParents;
+              if (!githubWebMerge || !githubVerified || !updateBranchParents) {
+                return false;
+              }
+
+              if (!(await isBaseParentOnBaseBranch(baseParent, baseSha, baseRef))) {
+                core.info(`Base parent ${baseParent || '<empty>'} is not an ancestor of ${baseRef}.`);
+                return false;
+              }
+
+              if (!(await prDiffUnchangedAcrossUpdate(baseParent, beforeSha, live.head.sha))) {
+                core.info('PR diff changed across update-branch merge.');
+                return false;
+              }
+
+              return true;
             }
 
             function runCiDenialComment(reason) {
               let reasonText = reason;
-              if (reason.includes('cannot self-approve')) {
+              if (reason.startsWith('Approval refresh denied') && reason.includes('cannot self-approve')) {
+                reasonText = `A trusted update-branch merge was pushed, but the active \`${RUN_CI_LABEL}\` label was added by the PR author.`;
+              } else if (reason.startsWith('Approval refresh denied') && reason.includes('is not a write-access user')) {
+                reasonText = `A trusted update-branch merge was pushed, but the active \`${RUN_CI_LABEL}\` label no longer has a valid non-author write-access approver.`;
+              } else if (reason.includes('cannot self-approve')) {
                 reasonText = `PR authors cannot approve their own \`${RUN_CI_LABEL}\` request.`;
               } else if (reason.includes('is not a write-access user')) {
                 reasonText = `Only users with write, maintain, or admin repository permission can approve \`${RUN_CI_LABEL}\`.`;
               } else if (reason.startsWith('New commit pushed')) {
-                reasonText = `A new commit was pushed, but the active \`${RUN_CI_LABEL}\` label no longer has a valid non-author write-access approver.`;
+                reasonText = `A new commit was pushed, so any previous \`${RUN_CI_LABEL}\` approval no longer applies to the current SHA.`;
               }
 
               return [
@@ -240,7 +315,7 @@ jobs:
             }
 
             if (!authorized) {
-              const prefix = action === 'synchronize' ? 'New commit pushed; ' : '';
+              const prefix = action === 'synchronize' ? 'Approval refresh denied; ' : '';
               await removeRunCi(`${prefix}${denial}`);
               return;
             }
