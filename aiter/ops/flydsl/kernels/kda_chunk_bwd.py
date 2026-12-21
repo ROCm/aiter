@@ -2354,6 +2354,7 @@ def compile_dhu_mfma(
     bv: int = BV,
     num_xcds: int = 8,
     parts: bool = False,
+    mixed: bool = False,
 ):
     """``compile_dhu`` with the per-chunk contractions on 16x16x32 bf16 MFMA.
 
@@ -2365,7 +2366,8 @@ def compile_dhu_mfma(
     V-block width per workgroup, a tunable (``AITER_CONFIG_KDA_CHUNK_BWD``).
     Workgroups are renumbered so the V blocks of one state run on one of the
     ``num_xcds`` XCDs and share its L2 for their common kg / qg / w / g loads.
-    ``parts=True`` returns ``(Smem, body)`` instead, for ``compile_fwd_h_dhu``.
+    ``parts=True`` returns ``(Smem, body)`` for the fused or mixed launcher.
+    Only the mixed launcher supplies a precomputed per-CTA sequence span.
     """
     assert bv in (16, 32, 64), bv
     NV = V // bv
@@ -2374,8 +2376,14 @@ def compile_dhu_mfma(
     VN = _num(v_dtype)
     BF = fx.BFloat16
     wave_local = (
-        H == 12 and varlen and not parts and bv in (16, 32) and KN is BF and VN is BF
+        H == 12
+        and varlen
+        and (not parts or mixed)
+        and bv in (16, 32)
+        and KN is BF
+        and VN is BF
     )
+    assert not mixed or (parts and wave_local and num_xcds == 1)
     narrow = wave_local and bv == 16
     VEC = 4 if narrow or VN is fx.Float32 else 8
     NE = bv * K // NUM_THREADS  # 16 state cells per thread
@@ -2395,7 +2403,7 @@ def compile_dhu_mfma(
 
     @ASTRewriter.transform
     def body(
-        alloc, n_pid, pid, qg, kg, w, g, do, dv, dht, dh, dh0, dv2, cu, co, T, scale
+        alloc, n_pid, pid, qg, kg, w, g, do, dv, dht, dh, dh0, dv2, cu, co, T, scale, span
     ):
         # Dispatch puts linear workgroup p on XCD p % num_xcds; remap so each
         # XCD gets a contiguous range of (state, V block) programs.
@@ -2413,7 +2421,9 @@ def compile_dhu_mfma(
         b = i_bh // H
         h = i_bh % H
         tid = fx.thread_idx.x
-        if const_expr(varlen):
+        if const_expr(mixed):
+            row0, T_loc, boh = span
+        elif const_expr(varlen):
             cu_v = _flat(cu, None)
             bos = ldi(cu_v, b)
             T_loc = ldi(cu_v, b + 1) - bos
@@ -2766,6 +2776,7 @@ def compile_dhu_mfma(
             co,
             T,
             scale,
+            None,
         )
 
     @flyc.jit
@@ -2789,6 +2800,161 @@ def compile_dhu_mfma(
     ):
         kernel(qg, kg, w, g, do, dv, dht, dh, dh0, dv2, cu, co, T, scale).launch(
             grid=(V // bv, NBH, 1), block=(NUM_THREADS, 1, 1), stream=stream
+        )
+
+    return launch
+
+
+def _dhu_column_task(cu, n, pid):
+    """Map a physical block to a complete reverse walk, without a host plan."""
+    # Load all boundaries together. Derive the same exclusive chunk prefix
+    # as the device tables, avoiding dependent cu/co loads after selection.
+    starts = [ldi(cu, fx.Int32(i)) for i in range(n + 1)]
+    lengths = [starts[i + 1] - starts[i] for i in range(n)]
+    chunks = [(length + (BT - 1)) // BT for length in lengths]
+    largest = chunks[0]
+    runner = fx.Int32(0)
+    winner = fx.Int32(0)
+    for i in range(1, n):
+        count = chunks[i]
+        larger = count > largest
+        runner = _sel(larger, largest, _sel(count > runner, count, runner))
+        winner = _sel(larger, fx.Int32(i), winner)
+        largest = _sel(larger, count, largest)
+
+    # The runner-up stays wide. Allow an extra 1/12 of its walk for the
+    # added V traffic; require at least four chunks of absolute headroom
+    # so small length differences alone don't double the longest grid.
+    # One sequence occupies 48 wide or 96 narrow CTAs (H=12, V=128).
+    gap = largest - runner
+    extra = _sel((gap >= 4) & (gap * 12 > runner), fx.Int32(48), fx.Int32(0))
+    narrow_count = extra * 2
+    wide_count = fx.Int32(n * 48) - extra
+    # Place the longest walk first. Remap each population independently
+    # across eight XCDs so that adjacent V tiles can share the common loads.
+    xcd = pid % 8
+    narrow_pid = winner * 96 + xcd * 12 + pid // 8
+    compact = xcd * (wide_count // 8) + (pid - narrow_count) // 8
+    wide_pid = compact + _sel(compact >= winner * 48, extra, fx.Int32(0))
+    seq = _sel(pid < narrow_count, winner, wide_pid // 48)
+    row0, length, boh = starts[0], lengths[0], fx.Int32(0)
+    prefix = fx.Int32(0)
+    for i in range(1, n):
+        prefix = prefix + chunks[i - 1]
+        row0 = _sel(seq == i, starts[i], row0)
+        length = _sel(seq == i, lengths[i], length)
+        boh = _sel(seq == i, prefix, boh)
+    span = (row0, length, boh)
+    return narrow_count, narrow_count + wide_count, narrow_pid, wide_pid, span
+
+
+@functools.cache
+def compile_dhu_mfma_skew(n: int):
+    """H12 saved-state training: split only the critical chain along V.
+
+    One fixed-size grid for each N, including graph replays that change
+    sequence lengths. No workgroup produces a state for another workgroup.
+    """
+    assert n in (3, 4)
+    bf = torch.bfloat16
+    # Pass linear logical IDs; _dhu_column_task already did the XCD remap.
+    S16, walk16 = compile_dhu_mfma(
+        12, bf, bf, False, False, False, True, 16, num_xcds=1, parts=True, mixed=True
+    )
+    S32, walk32 = compile_dhu_mfma(
+        12, bf, bf, False, False, False, True, 32, num_xcds=1, parts=True, mixed=True
+    )
+
+    @fx.union
+    class Smem:
+        narrow: S16
+        wide: S32
+
+    @flyc.kernel(name="kda_bwd_dhu_mfma_flydsl")
+    def kernel(
+        qg: fx.Tensor,
+        kg: fx.Tensor,
+        w: fx.Tensor,
+        g: fx.Tensor,
+        do: fx.Tensor,
+        dv: fx.Tensor,
+        dht: fx.Tensor,
+        dh: fx.Tensor,
+        dh0: fx.Tensor,
+        dv2: fx.Tensor,
+        cu: fx.Tensor,
+        co: fx.Tensor,
+        T: fx.Int32,
+        scale: fx.Float32,
+    ):
+        pid = fx.Int32(fx.block_idx.x)
+        limit, active, narrow_id, wide_id, span = _dhu_column_task(_flat(cu, None), n, pid)
+        lds = fx.SharedAllocator().allocate(Smem)
+        if pid < limit:
+            walk16(
+                lambda: lds.narrow,
+                fx.Int32(n * 96),
+                narrow_id,
+                qg,
+                kg,
+                w,
+                g,
+                do,
+                dv,
+                dht,
+                dh,
+                dh0,
+                dv2,
+                cu,
+                co,
+                T,
+                scale,
+                span,
+            )
+        else:
+            if pid < active:
+                walk32(
+                    lambda: lds.wide,
+                    fx.Int32(n * 48),
+                    wide_id,
+                    qg,
+                    kg,
+                    w,
+                    g,
+                    do,
+                    dv,
+                    dht,
+                    dh,
+                    dh0,
+                    dv2,
+                    cu,
+                    co,
+                    T,
+                    scale,
+                    span,
+                )
+
+    @flyc.jit
+    def launch(
+        qg: fx.Tensor,
+        kg: fx.Tensor,
+        w: fx.Tensor,
+        g: fx.Tensor,
+        do: fx.Tensor,
+        dv: fx.Tensor,
+        dht: fx.Tensor,
+        dh: fx.Tensor,
+        dh0: fx.Tensor,
+        dv2: fx.Tensor,
+        cu: fx.Tensor,
+        co: fx.Tensor,
+        T: fx.Int32,
+        scale: fx.Float32,
+        NBH: fx.Int32,
+        stream: fx.Stream,
+    ):
+        kernel(qg, kg, w, g, do, dv, dht, dh, dh0, dv2, cu, co, T, scale).launch(
+            grid=((n + 1) * 48, 1, 1), block=(NUM_THREADS, 1, 1), stream=stream
         )
 
     return launch
@@ -4389,6 +4555,7 @@ def compile_fwd_h_dhu(
                     co,
                     T,
                     scale,
+                    None,
                 )
 
     @flyc.jit

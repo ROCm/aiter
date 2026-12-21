@@ -49,6 +49,7 @@ from .kernels.kda_chunk_bwd import (
     compile_dav_mfma,
     compile_dhu,
     compile_dhu_mfma,
+    compile_dhu_mfma_skew,
     compile_dhu_mfma_wcol,
     compile_fwd_h_dhu,
     compile_fwd_h_mfma,
@@ -836,6 +837,7 @@ def chunk_kda_bwd_flydsl_full(
     bnd = sched is not None and sched.bounded
     NBH = B * H
     cfg = tuned_config(N, T // N if varlen else T, H, varlen)
+    auto_dhu = not dhu_bv and not cfg.get("dhu_bv") and _DHU_AUTO_BV and _MFMA
     dhu_bv = (
         dhu_bv
         or cfg.get("dhu_bv")
@@ -1046,33 +1048,44 @@ def chunk_kda_bwd_flydsl_full(
             specialization_key=dev.index,
         )
     else:
-        _run_compiled(
-            (
+        # One spare BV32 sequence grid lets the longest walk use BV16.
+        # Only shape metadata is known here; co determines the split on device.
+        if (
+            auto_dhu
+            and dhu_bv == 32
+            and not _DHU_WCOL
+            and varlen
+            and H == 12
+            and N in (3, 4)
+            and fwd_state is not None
+            and initial_state is None
+            and dht is None
+            and not state_v_first
+            and kg.dtype == v.dtype == torch.bfloat16
+            and (N + 1) * H * (V // dhu_bv) <= _num_cus(dev)
+        ):
+            dhu_launch = compile_dhu_mfma_skew(N)
+        else:
+            dhu_args = (
+                H,
+                kg.dtype,
+                v.dtype,
+                initial_state is not None,
+                dht is not None,
+                state_v_first,
+                varlen,
+            )
+            dhu_launch = (
                 (
                     compile_dhu_mfma_wcol
                     if _dhu_wave_columns(N * H, dhu_bv, dev)
                     else compile_dhu_mfma
-                )(
-                    H,
-                    kg.dtype,
-                    v.dtype,
-                    initial_state is not None,
-                    dht is not None,
-                    state_v_first,
-                    varlen,
-                    dhu_bv,
-                )
+                )(*dhu_args, dhu_bv)
                 if _MFMA
-                else compile_dhu(
-                    H,
-                    kg.dtype,
-                    v.dtype,
-                    initial_state is not None,
-                    dht is not None,
-                    state_v_first,
-                    varlen,
-                )
-            ),
+                else compile_dhu(*dhu_args)
+            )
+        _run_compiled(
+            dhu_launch,
             qg,
             kg,
             w,
