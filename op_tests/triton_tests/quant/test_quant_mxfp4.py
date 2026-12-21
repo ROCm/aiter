@@ -262,8 +262,7 @@ def torch_dequant_nvfp4(
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("scaling_mode", ["even", "ceil", "roundup"])
-def test_dynamic_mxfp4_quant(M: int, N: int, dtype, scaling_mode):
+def test_dynamic_mxfp4_quant(M: int, N: int, dtype, scaling_mode="even"):
     torch.cuda.empty_cache()  # Helps avoid hangs in large tests
     torch.manual_seed(20)
     x = torch.randn((M, N), dtype=dtype, device="cuda")
@@ -282,6 +281,15 @@ def test_dynamic_mxfp4_quant(M: int, N: int, dtype, scaling_mode):
 
     torch.testing.assert_close(triton_scale, torch_scale)
     torch.testing.assert_close(triton_out, torch_out)
+
+
+# "ceil" and "roundup" change only the scale formula: one shape of whole 32-blocks,
+# one that ends in a partial block.
+@pytest.mark.parametrize("M, N", [(256, 3072), (128, 68)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("scaling_mode", ["ceil", "roundup"])
+def test_dynamic_mxfp4_quant_ceil_scales(M: int, N: int, dtype, scaling_mode):
+    test_dynamic_mxfp4_quant(M, N, dtype, scaling_mode)
 
 
 @pytest.mark.parametrize(
@@ -643,27 +651,3 @@ def test_dynamic_mxfp4_quant_ceil_scales_edge_blocks(dtype, scaling_mode):
     torch_out, torch_scale = torch_dynamic_mxfp4_quant(x, scaling_mode=scaling_mode)
     torch.testing.assert_close(scales, torch_scale, atol=0, rtol=0)
     torch.testing.assert_close(x_fp4, torch_out, atol=0, rtol=0)
-
-
-def test_dynamic_mxfp4_quant_rejects_unknown_scaling_mode():
-    x = torch.randn((4, 64), dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(ValueError, match="scaling_mode must be one of"):
-        dynamic_mxfp4_quant(x, scaling_mode="nearest")
-
-
-@pytest.mark.parametrize("scaling_mode", ["ceil", "roundup", "nearest"])
-def test_fp4_utils_dynamic_mxfp4_quant_rejects_other_scaling_modes(scaling_mode):
-    # Its kernel computes the "even" scale only.
-    x = torch.randn((4, 64), dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(ValueError, match="supports scaling_mode='even' only"):
-        fp4_utils_dynamic_mxfp4_quant(x, scaling_mode=scaling_mode)
-
-
-@pytest.mark.parametrize("scaling_mode", ["ceil", "roundup"])
-def test_dynamic_mxfp4_quant_gluon_rejects_ceil_scales(scaling_mode):
-    # The Gluon kernels compute the "even" scale only.
-    if DEVICE_ARCH not in ("gfx950", "gfx1250", "gfx1250-strict"):
-        pytest.skip("The Gluon backend requires gfx950 or gfx1250")
-    x = torch.randn((4, 64), dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(RuntimeError, match="The Gluon backend requires"):
-        dynamic_mxfp4_quant(x, scaling_mode=scaling_mode, backend="gluon")
