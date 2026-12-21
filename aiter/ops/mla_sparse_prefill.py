@@ -998,6 +998,22 @@ def _mla_sparse_prefill_native(
                 )
                 return out
             if (
+                num_kv_splits is None and q.shape == (4, 64, 512)
+                and kv_indices_prefix.numel() == 327680
+                and kv_indices_extend.numel() == 65536
+            ):
+                from .flydsl.kernels.sparse_mla_csr_large import build_large_sparse_mla
+
+                partials = attn_sink.new_empty((4, 64, 64, 516))
+                _run_compiled(
+                    build_large_sparse_mla(q.device.index, 512, 64),
+                    q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv,
+                    kv_indices_extend, kv_indptr_extend, attn_sink, out,
+                    float(softmax_scale), 4, partials, unified_kv.size(0),
+                    kv.size(0), current_stream_arg(q.device),
+                )
+                return out
+            if (
                 num_kv_splits is None and q.size(0) in (1, 2)
                 and q.size(1) == 64 and q.size(2) == 512
                 and kv_indices_prefix.numel() == q.size(0) * 81920
