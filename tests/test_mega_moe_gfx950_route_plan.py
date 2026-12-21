@@ -1228,6 +1228,7 @@ _LATE_KNOBS = (
     "shared_in_only",
     "m31_rows",
     "m31_prepacked",
+    "ret_merge_i8",
 )
 
 
@@ -2788,3 +2789,351 @@ def test_kimi_k3_fused_layout():
     assert not fused_layout_supported(**dict(KIMI_K3, topk=8), act="situv2")
     assert not fused_layout_supported(**dict(KIMI_K3, world_size=4), act="situv2")
     assert not fused_layout_supported(**KIMI_K26, act="situv2")
+
+
+def test_ret_merge_spec_supports_topk_up_to_16(dry):
+    """RetMerge generalizes across topk <= 16 (2..5 merged rows), BF16 or 1x32 i8 staging,
+    route_i8 or E4M3 wire, comb_split > 1, epi_vec=True, and unit128=1 (with unit128_pre) /
+    unit128=0, while rejecting non-power-of-two npes, post_norm (in both spec and compiler),
+    and merge without scale_stage.
+    """
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
+        RET_MERGE_MAX_ROWS,
+        RetMerge,
+        compile_mega_moe_stage1,
+        large_m_kernel_specs,
+    )
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_stage2 import p2p_scatter_epilog
+
+    assert RET_MERGE_MAX_ROWS == 5
+    # Kimi-K3 EP8 (topk=16) at mtpr=8192 (unit128=1) and mtpr=32768 (unit128=0).
+    k3_shape = _ROUTED_LAYOUTS["kimi_k3_ep8"]
+    for mtpr in (8192, 32768):
+        base = select_fused_config(mtpr, mtpr, quant="a8w4", **k3_shape)
+        nvm = 8 * mtpr * 16
+        kw = {
+            "model_dim": 3584,
+            "inter_dim": 3072,
+            "topk": 16,
+            "npes": 8,
+            "mtpr": mtpr,
+            "experts_per_rank": 112,
+            "num_valid_max": nvm,
+        }
+        for rows in (2, 3, 4, 5):
+            for stage_i8 in (False, True):
+                for route_i8 in (True, False):
+                    cfg_rm = replace(
+                        base,
+                        fused_stage2=replace(
+                            base.fused_stage2,
+                            ret_merge=rows,
+                            ret_merge_i8=stage_i8,
+                            route_i8=route_i8,
+                        ),
+                    )
+                    s2_t, c_t = large_m_kernel_specs(cfg_rm, **kw)
+                    s2, c = dict(s2_t), dict(c_t)
+                    assert s2["ret_merge"][1] == rows
+                    assert (
+                        len(s2["ret_merge"]) == 3 and s2["ret_merge"][2] is True
+                    ) == stage_i8
+                    assert bool(s2.get("route_i8", False)) == route_i8
+                    assert bool(c.get("route_i8", False)) == route_i8
+        # Reject out-of-range rows, topk > 16, ret_merge_i8 without ret_merge,
+        # invalid npes (npes < 2 or non-power-of-two), and post_norm.
+        for bad_rows in (1, 6, 16):
+            bad = replace(
+                base,
+                fused_stage2=replace(
+                    base.fused_stage2, ret_merge=bad_rows, ret_merge_i8=False
+                ),
+            )
+            with pytest.raises(AssertionError):
+                large_m_kernel_specs(bad, **kw)
+        with pytest.raises(AssertionError):
+            large_m_kernel_specs(
+                replace(base, fused_stage2=replace(base.fused_stage2, ret_merge=2)),
+                **{**kw, "topk": 17},
+            )
+        with pytest.raises(AssertionError):
+            large_m_kernel_specs(
+                replace(
+                    base,
+                    fused_stage2=replace(
+                        base.fused_stage2, ret_merge=0, ret_merge_i8=True
+                    ),
+                ),
+                **kw,
+            )
+        # epi_vec and unit128_pre are supported with ret_merge up to topk <= 16.
+        cfg_rm_full = replace(
+            base,
+            fused_stage2=replace(
+                base.fused_stage2,
+                ret_merge=3,
+                ret_merge_i8=True,
+                route_i8=True,
+                epi_vec=True,
+                unit128_pre=(base.fused_stage2.unit128 == 1),
+            ),
+        )
+        s2_rm_full, c_rm_full = large_m_kernel_specs(cfg_rm_full, **kw)
+        s2_rm_full_d, c_rm_full_d = dict(s2_rm_full), dict(c_rm_full)
+        assert s2_rm_full_d["ret_merge"][1:] == (3, True)
+        assert s2_rm_full_d["epi_lean"] == 2
+        assert s2_rm_full_d.get("route_i8") is True
+        assert bool(s2_rm_full_d.get("g2_u128_pre", 0)) == (
+            base.fused_stage2.unit128 == 1
+        )
+        assert c_rm_full_d.get("route_i8") is True
+        for bad_npes in (1, 3, 6):
+            with pytest.raises(AssertionError):
+                large_m_kernel_specs(
+                    replace(base, fused_stage2=replace(base.fused_stage2, ret_merge=3)),
+                    **{**kw, "npes": bad_npes},
+                )
+        with pytest.raises(ValueError, match="post_norm excludes"):
+            large_m_kernel_specs(
+                replace(base, fused_stage2=replace(base.fused_stage2, ret_merge=3)),
+                **kw,
+                post_norm=True,
+            )
+
+    # EP4 topk=8 (k / EP = 2) with comb_split > 1 and ret_merge_i8=True.
+    ep4_cfg = select_fused_config(4096, 8192, quant="a8w4", **V41_FLASH_EP4_SHAPE)
+    s2_top8_t, c_top8_t = large_m_kernel_specs(
+        replace(
+            ep4_cfg,
+            fused_stage2=replace(
+                ep4_cfg.fused_stage2, ret_merge=4, ret_merge_i8=True, comb_split=2
+            ),
+        ),
+        model_dim=5120,
+        inter_dim=2304,
+        topk=8,
+        npes=4,
+        mtpr=8192,
+        experts_per_rank=96,
+        num_valid_max=4 * 8192 * 8,
+    )
+    assert dict(s2_top8_t)["ret_merge"][1:] == (4, True)
+    assert dict(c_top8_t)["split"] == 2
+
+    # Compiler-level backstop: compile_mega_moe_stage1 refuses C_NORM + RET_MERGE directly.
+    c_norm_bad = tuple(c_top8_t) + (("post_norm", True),)
+    with pytest.raises(ValueError, match="post_norm excludes ret_merge"):
+        compile_mega_moe_stage1(
+            model_dim=5120,
+            inter_dim=2304,
+            experts_per_rank=96,
+            fuse_npes=4,
+            fuse_topk=8,
+            fuse_cap=4 * 8192,
+            fuse_mtpr=8192,
+            fuse_scale_dim=5120 // 32,
+            fused_stage2=s2_top8_t,
+            fused_combine=c_norm_bad,
+            sort_block_m=128,
+            tile_n=512,
+            tile_k=256,
+            num_waves=8,
+            grid_mult=1,
+            num_dispatch_cu=96,
+        )
+
+    # p2p_scatter_epilog refuses merge without scale_stage, and accepts epi_lean=2 (epi_vec) with merge at topk=16.
+    import flydsl.expr as fx
+    from flydsl._mlir import ir
+    from flydsl._mlir.dialects import func
+
+    mg_dummy = RetMerge.at((1 << 16, 3), npes=4, mtpr=1024, model_dim=5120, bn=512)
+    with ir.Context() as ctx, ir.Location.unknown(ctx):
+        mod = ir.Module.create()
+        i32 = ir.IntegerType.get_signless(32)
+        with ir.InsertionPoint(mod.body):
+            fn = func.FuncOp("check_merge_guard", ([i32, i32, i32, i32], []))
+            bb = fn.add_entry_block()
+            with ir.InsertionPoint(bb), pytest.raises(AssertionError):
+                p2p_scatter_epilog(
+                    fx.Int32(bb.arguments[0]),
+                    (),
+                    fx.Int32(bb.arguments[1]),
+                    fx.Int32(bb.arguments[2]),
+                    fx.Int32(bb.arguments[3]),
+                    N_OUT=5120,
+                    BM=64,
+                    BN=512,
+                    npes=4,
+                    topk=8,
+                    log2_max_tok=10,
+                    mask_max_tok=1023,
+                    recv_cap=4096,
+                    comb_inp_nbytes=1024 * 8 * 5376,
+                    meta=None,
+                    p2p_quant_type="fp8_blockwise_1x32",
+                    NW=8,
+                    elem_view_stores=True,
+                    epi_lean=True,
+                    scale_stage=None,
+                    merge=(0, mg_dummy, 0),
+                )
+            with ir.InsertionPoint(bb), pytest.raises(AssertionError):
+                p2p_scatter_epilog(
+                    fx.Int32(bb.arguments[0]),
+                    (),
+                    fx.Int32(bb.arguments[1]),
+                    fx.Int32(bb.arguments[2]),
+                    fx.Int32(bb.arguments[3]),
+                    N_OUT=5120,
+                    BM=64,
+                    BN=512,
+                    npes=4,
+                    topk=17,
+                    log2_max_tok=10,
+                    mask_max_tok=1023,
+                    recv_cap=4096,
+                    comb_inp_nbytes=1024 * 17 * 5376,
+                    meta=None,
+                    p2p_quant_type="fp8_blockwise_1x32",
+                    NW=8,
+                    elem_view_stores=True,
+                    epi_lean=2,
+                    scale_stage=(object(), 0),
+                    merge=(0, mg_dummy, 0),
+                )
+
+
+def test_ret_merge_arena_layout_and_memory_bounds():
+    """RetMerge.at uses exact (npes - 1) * mtpr remote pairs, aligns off_pscale to 16 B,
+    stays under the 32-bit ABI per buffer resource, and stage_i8 nearly halves the staging bytes.
+    """
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
+        _BUFFER_OFFSET_ABI_BYTES,
+        RetMerge,
+        ret_merge_offset,
+    )
+
+    off = ret_merge_offset(3584, 512, 8 * 8192 * 16)
+    bf16 = RetMerge.at((off, 4), npes=8, mtpr=8192, model_dim=3584, bn=512)
+    i8 = RetMerge.at((off, 4, True), npes=8, mtpr=8192, model_dim=3584, bn=512)
+    pairs = 7 * 8192
+    nb = 3584 // 512
+    assert bf16.off_done == off and i8.off_done == off
+    assert bf16.off_closed == off + pairs * nb * 4
+    assert bf16.off_pscale == bf16.off_closed + pairs * 4
+    assert bf16.off_pscale % 16 == 0
+    assert bf16.pscale_bytes == pairs * nb * 16 < _BUFFER_OFFSET_ABI_BYTES
+    assert bf16.off_stage == i8.off_stage and bf16.off_stage % 4096 == 0
+    assert bf16.row_bytes == 2 * 3584 and not bf16.stage_i8
+    assert i8.row_bytes == 3584 + 3584 // 32 and i8.stage_i8
+    bf16_stage = bf16.total - bf16.off_stage
+    i8_stage = i8.total - i8.off_stage
+    assert i8_stage < 0.55 * bf16_stage
+    assert i8.rows * i8.row_bytes < _BUFFER_OFFSET_ABI_BYTES
+
+    # Small mtpr still keeps off_pscale 16-byte aligned for dwordx4 scale loads.
+    tiny = RetMerge.at((1 << 16, 2), npes=2, mtpr=2, model_dim=512, bn=512)
+    assert tiny.off_pscale % 16 == 0 and tiny.off_pscale >= tiny.off_closed + 2 * 4
+
+    # Reject npes=1, non-power-of-two npes/mtpr, and rows > 5.
+    with pytest.raises(AssertionError):
+        RetMerge.at((off, 2), npes=1, mtpr=1024, model_dim=3584, bn=512)
+    with pytest.raises(AssertionError):
+        RetMerge.at((off, 2), npes=6, mtpr=1024, model_dim=3584, bn=512)
+    with pytest.raises(AssertionError):
+        RetMerge.at((off, 6), npes=8, mtpr=1024, model_dim=3584, bn=512)
+
+
+def test_ret_merge_decode_mlir_trace_bijection():
+    """Trace the real mega_moe_stage2.ret_merge_decode into MLIR IR, verify unsigned
+    bit-28..31 shifting (no arith.shrsi), and execute the emitted SSA graph across every
+    (s0, ntot, place) triple (including bit-31 set codes >= 8), unmerged slots, and 0xFF.
+    """
+    import flydsl.expr as fx
+    from flydsl._mlir import ir
+    from flydsl._mlir.dialects import func
+
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_stage2 import (
+        RET_MERGE_MAX_ROWS,
+        ret_merge_decode,
+    )
+
+    def _s32(x):
+        x &= 0xFFFFFFFF
+        return x - 0x100000000 if x >= 0x80000000 else x
+
+    # Trace once per max_rows and evaluate every unmerged, merged, and padding word on the traced graph.
+    for max_rows in range(2, RET_MERGE_MAX_ROWS + 1):
+        with ir.Context() as ctx, ir.Location.unknown(ctx):
+            mod = ir.Module.create()
+            i32 = ir.IntegerType.get_signless(32)
+            with ir.InsertionPoint(mod.body):
+                fn = func.FuncOp("probe", ([i32], [i32, i32, i32, i32]))
+                bb = fn.add_entry_block()
+                with ir.InsertionPoint(bb):
+                    outs = ret_merge_decode(fx.Int32(bb.arguments[0]), max_rows)
+                    func.ReturnOp([x.ir_value() for x in outs])
+            ir_text = str(mod)
+            assert "arith.shrui" in ir_text and "arith.shrsi" not in ir_text
+            ops = list(bb.operations)
+            arg0 = bb.arguments[0]
+
+            def eval_word(word, _arg0=arg0, _ops=ops):
+                env = {_arg0: word & 0xFFFFFFFF}
+                for op in _ops:
+                    name = op.operation.name
+                    if name == "arith.constant":
+                        env[op.result] = int(op.attributes["value"].value) & 0xFFFFFFFF
+                    elif name == "arith.shrui":
+                        env[op.result] = (
+                            env[op.operands[0]] >> (env[op.operands[1]] & 31)
+                        ) & 0xFFFFFFFF
+                    elif name == "arith.andi":
+                        env[op.result] = (
+                            env[op.operands[0]] & env[op.operands[1]]
+                        ) & 0xFFFFFFFF
+                    elif name == "arith.subi":
+                        env[op.result] = (
+                            env[op.operands[0]] - env[op.operands[1]]
+                        ) & 0xFFFFFFFF
+                    elif name == "arith.cmpi":
+                        assert int(op.attributes["predicate"].value) == 5  # sge
+                        env[op.result] = int(
+                            _s32(env[op.operands[0]]) >= _s32(env[op.operands[1]])
+                        )
+                    elif name == "arith.select":
+                        env[op.result] = (
+                            env[op.operands[1]]
+                            if env[op.operands[0]]
+                            else env[op.operands[2]]
+                        )
+                    elif name == "func.return":
+                        return tuple(_s32(env[v]) for v in op.operands)
+                    else:
+                        raise AssertionError(
+                            f"unexpected op in ret_merge_decode IR: {name}"
+                        )
+
+            # Unmerged words (code == 0, slot 0..15) with arbitrary low-24-bit token id.
+            for s in range(16):
+                slot, code, _, _ = eval_word(0x00ABCDEF | (s << 24))
+                assert (slot, code) == (s, 0)
+
+            # All merged triples (s0, ntot, place), including bit-31 set (code >= 8).
+            seen = set()
+            for s0 in range(15):
+                for ntot in range(2, max_rows + 1):
+                    for place in range(ntot):
+                        code = ntot * (ntot - 1) // 2 + place
+                        assert 1 <= code <= 14
+                        hi = s0 | (code << 4)
+                        assert hi != 0xFF and hi not in seen
+                        seen.add(hi)
+                        got = eval_word(0x00123456 | (hi << 24))
+                        assert got == (s0, code, ntot, place)
+            assert len(seen) == 15 * sum(range(2, max_rows + 1))
+
+            # Padding word 0xFFFFFFFF stays distinct (code == 15).
+            pad_slot, pad_code, _, _ = eval_word(0xFFFFFFFF)
+            assert (pad_slot, pad_code) == (15, 15)
