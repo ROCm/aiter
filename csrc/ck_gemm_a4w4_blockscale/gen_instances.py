@@ -268,12 +268,9 @@ aiter_tensor_t&
         self.gen_manifest_head(kernels_dict)
 
 
-def get_tune_dict(tune_dict_csv, fallback_csv=None):
+def get_tune_dict(tune_dict_csv):
     if os.path.exists(tune_dict_csv):
         df = pd.read_csv(tune_dict_csv)
-        # The OPUS rows that keep a CK fallback are in a table of their own.
-        if fallback_csv and os.path.exists(fallback_csv):
-            df = pd.concat([pd.read_csv(fallback_csv), df], ignore_index=True)
         # Other backends share the CSV but must never enter the CK registry.
         external = ("_ZN", "triton_", "flydsl_", "opus_")
         ck_rows = df[~df["kernelName"].astype(str).str.startswith(external)]
@@ -331,13 +328,6 @@ if __name__ == "__main__":
     )
 
     parser.add_argument(
-        "--fallback_file",
-        default="aiter/configs/a4w4_blockscale_opus_fallback_tuned_gemm.csv",
-        required=False,
-        help="OPUS rows whose fallbackKernelName names a CK kernel to build too",
-    )
-
-    parser.add_argument(
         "--tune", action="store_true", required=False, help="generated tune instances"
     )
 
@@ -365,4 +355,4 @@ if __name__ == "__main__":
     if args.tune:
         codegen.gen_instances(kernels_list)
     else:
-        codegen.gen_instances(get_tune_dict(args.tune_file, args.fallback_file))
+        codegen.gen_instances(get_tune_dict(args.tune_file))

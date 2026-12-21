@@ -63,6 +63,7 @@ struct opus_gemm_a4w4_mxfp4_nt_bpreshuffle_traits_gfx950 {
     using DTYPE = opus::remove_cvref_t<DTYPE_>;
     using VEC   = opus::remove_cvref_t<VEC_>;
     using GROUP = opus::remove_cvref_t<GROUP_>;
+    using D_C = opus::tuple_element_t<2, DTYPE>;               // bf16 or fp16
 
     static constexpr int BLOCK_SIZE = BLOCK_SIZE_;
     static constexpr int MODE = MODE_;
@@ -153,10 +154,10 @@ struct opus_gemm_a4w4_mxfp4_nt_bpreshuffle_traits_gfx950 {
     static_assert(LDS_BYTES <= 163840);
 };
 
-// Shorthand used by gen_co/co_kernels_gfx950_a4w4_bpreshuffle.json: opus_mxfp4_nt_bpreshuffle_traits<B_M, B_N, MODE>.
-template<int BM, int BN, int MODE = 0>
+// Shorthand used by gen_co/co_kernels_gfx950_a4w4_bpreshuffle.json: opus_mxfp4_nt_bpreshuffle_traits<B_M, B_N, MODE[, D_C]>.
+template<int BM, int BN, int MODE = 0, typename D_C = opus::bf16_t>
 using opus_mxfp4_nt_bpreshuffle_traits = opus_gemm_a4w4_mxfp4_nt_bpreshuffle_traits_gfx950<256, opus::seq<BM, BN, 256>,
-    opus::tuple<opus::fp4_t, opus::fp4_t, opus::bf16_t, opus::fp32_t, opus::e8m0_t>, opus::seq<16, 16, 4>, opus::seq<1, 1, 32>, MODE>;
+    opus::tuple<opus::fp4_t, opus::fp4_t, D_C, opus::fp32_t, opus::e8m0_t>, opus::seq<16, 16, 4>, opus::seq<1, 1, 32>, MODE>;
 
 // Split-K workspace (S > 1), fp32 elements: [S][batch][padded_M][padded_N], M / N padded to whole tiles -- the layout
 // splitk_reduce_kernel reads.

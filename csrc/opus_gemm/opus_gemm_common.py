@@ -2752,6 +2752,8 @@ A4W4_BPRESHUFFLE_CO_JSON = os.path.join(
     os.path.dirname(__file__), "gen_co", "co_kernels_gfx950_a4w4_bpreshuffle.json"
 )
 A4W4_BPRESHUFFLE_CO_DIR = "gfx950/a4w4_bpreshuffle"
+# The same kids built for fp16 output: <name>_fp16.co next to <name>.co.
+A4W4_BPRESHUFFLE_FP16_SUFFIX = "_fp16"
 # gfx950 a4w4 (layout="plain") .co kernels: own JSON, images in gen_co/<A4W4_CO_DIR>/.
 A4W4_CO_JSON = os.path.join(
     os.path.dirname(__file__), "gen_co", "co_kernels_gfx950_a4w4.json"
@@ -3031,6 +3033,11 @@ a4w4_bpreshuffle_co_kernels_list = _load_co_kernels(A4W4_BPRESHUFFLE_CO_JSON, ar
 a4w4_bpreshuffle_co_kernels_declared = _load_co_kernels(
     A4W4_BPRESHUFFLE_CO_JSON, require_image=False, arch="gfx950"
 )
+# A kid writes fp16 too when its fp16 image is present.
+for _instance in a4w4_bpreshuffle_co_kernels_list.values():
+    _image = os.path.splitext(co_image_path(A4W4_BPRESHUFFLE_CO_JSON, _instance))[0]
+    if os.path.exists(f"{_image}{A4W4_BPRESHUFFLE_FP16_SUFFIX}.co"):
+        _instance.output_dtypes.append("fp16_t")
 
 # (B_M, B_N, D, KS): D = ring depth, KS = waves splitting K in the block.
 A4W4_BPRESHUFFLE_SMALL_CFGS = {
@@ -3047,7 +3054,7 @@ A4W4_BPRESHUFFLE_SMALL_CFGS = {
 def _a4w4_bpreshuffle_small(bm, bn, d, ks):
     return OpusGemmInstance(
         256, bm, bn, 256, 1, 4, 16, 16, 128, 16, 16, 4, 1, 1, 32,
-        "a4w4_mxfp4_nt_bpreshuffle_small", ["bf16_t"],
+        "a4w4_mxfp4_nt_bpreshuffle_small", ["bf16_t", "fp16_t"],
         arch_prefix="gfx950", name_tag=f"a4w4_mxfp4_nt_bpreshuffle_d{d}ks{ks}",
     )
 

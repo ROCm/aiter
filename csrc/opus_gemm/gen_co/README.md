@@ -117,7 +117,7 @@ gen_co/
 │   │   ├── build_info.json
 │   │   └── asm/           # debug listings, .gitignored
 │   ├── a4w4/              # same contents as a8w8_blockscale_bpreshuffle/
-│   └── a4w4_bpreshuffle/  # same contents as a8w8_blockscale_bpreshuffle/
+│   └── a4w4_bpreshuffle/  # same contents, plus <launcher_name>_fp16.co (fp16 output)
 └── gfx1250/
     ├── <launcher_name>.co  # bare amdhsa ELF, one kernel each   (tracked)
     ├── build_info.json     # compiler + flags + per-kernel metrics (tracked)

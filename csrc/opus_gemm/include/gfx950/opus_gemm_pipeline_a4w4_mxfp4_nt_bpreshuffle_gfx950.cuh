@@ -311,7 +311,7 @@ __device__ __forceinline__ void gemm_a4w4_mxfp4_nt_bpreshuffle_body(opus_gemm_mx
     using D_A = opus::fp4_t;
     using D_B = opus::fp4_t;
     using D_ACC = opus::fp32_t;
-    using D_C = opus::bf16_t;
+    using D_C = typename T::D_C;
     using D_AB = opus::u8_t;     // fp4x2 bytes
     using D_SF = opus::e8m0_t;
 

@@ -31,6 +31,7 @@
 
 using fp8_t = opus::fp8_t;
 using bf16_t = opus::bf16_t;
+using fp16_t = opus::fp16_t;
 using fp32_t = opus::fp32_t;
 using opus::operator""_I;
 

@@ -14,12 +14,7 @@ from aiter import logger
 from aiter.aot.flydsl.call_warm_up import GEMM_REPLAY, replayed_entry
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
-from ..jit.core import (
-    AITER_CONFIG_GEMM_A4W4_OPUS_FALLBACK,
-    AITER_CONFIGS,
-    AITER_LOG_TUNED_CONFIG,
-    compile_ops,
-)
+from ..jit.core import AITER_CONFIGS, AITER_LOG_TUNED_CONFIG, compile_ops
 from ..jit.utils.asm_guard import require_gfx1250_asm
 from ..jit.utils.build_targets import base_gfx_arch
 from ..jit.utils.chip_info import get_cu_num
@@ -114,15 +109,6 @@ def compute_gemm_SplitK(M: int, N: int, K: int, tile_m: int, tile_n: int, tile_k
     return 3
 
 
-def _a4w4_opus_fallback_rows() -> dict:
-    """{(gfx, cu_num, M, N, K): row} of the OPUS rows that keep a CK fallback."""
-    try:
-        df = pd.read_csv(AITER_CONFIG_GEMM_A4W4_OPUS_FALLBACK).drop_duplicates()
-    except (OSError, pd.errors.EmptyDataError):
-        return {}
-    return df.set_index(["gfx", "cu_num", "M", "N", "K"]).to_dict("index")
-
-
 @functools.lru_cache(maxsize=1024)
 def get_GEMM_config(M: int, N: int, K: int):
     tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_FILE
@@ -137,9 +123,6 @@ def get_GEMM_config(M: int, N: int, K: int):
                 ["gfx", "cu_num", "M", "N", "K"]
             ).to_dict("index")
             get_GEMM_config.has_gfx = True
-            # Read with any main table; a shape of the main table keeps its row.
-            for key, row in _a4w4_opus_fallback_rows().items():
-                get_GEMM_config.gemm_dict.setdefault(key, row)
         else:
             logger.warning(
                 f"{AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_FILE} has no 'gfx' column -- "
@@ -367,7 +350,7 @@ def gemm_a4w4_fake(
 
 
 @functools.cache
-def _opus_a4w4_kid(name, gfx, cu_num):
+def _opus_a4w4_kid(name, gfx, cu_num, fp16):
     from csrc.opus_gemm.opus_gemm_common import (
         A4W4_BPRESHUFFLE_TAGS,
         a4w4_bpreshuffle_co_kernels_declared,
@@ -377,7 +360,8 @@ def _opus_a4w4_kid(name, gfx, cu_num):
     # gemm_a4w4 passes bpreshuffle operands: a layout="plain" kid is no tuned row.
     for kid, inst in get_registry("a4w4", gfx, cu_num).items():
         if inst.name == name and inst.kernel_tag in A4W4_BPRESHUFFLE_TAGS:
-            return kid
+            # A kid without its fp16 image cannot write an fp16 output.
+            return None if fp16 and "fp16_t" not in inst.output_dtypes else kid
     # A declared .co kid without its image (the registry drops it) cannot launch.
     if any(i.name == name for i in a4w4_bpreshuffle_co_kernels_declared.values()):
         return None
@@ -388,7 +372,7 @@ def _gemm_a4w4_opus(A, B, A_scale, B_scale, out, name, split_k=0):
     m, n, k = math.prod(A.shape[:-1]), B.shape[0], A.shape[-1] * 2
     # Decline (-> CK/ASM fallback) what the OPUS launcher would reject.
     if not (
-        out.dtype == dtypes.bf16
+        out.dtype in (dtypes.bf16, dtypes.fp16)
         and m > 0
         and n > 0
         and k > 0
@@ -419,7 +403,7 @@ def _gemm_a4w4_opus(A, B, A_scale, B_scale, out, name, split_k=0):
     if (gfx, cu_num) != (get_gfx(), get_cu_num()):
         return None
     # A kid without its .co image and a shape its planner rejects decline too.
-    kid = _opus_a4w4_kid(name, gfx, cu_num)
+    kid = _opus_a4w4_kid(name, gfx, cu_num, out.dtype == dtypes.fp16)
     if kid is None:
         return None
     try:
@@ -645,6 +629,13 @@ def gemm_a4w4(
             )
             if result is not None:
                 return result
+        # ASM writes bf16 only: an fp16 call an OPUS row declined runs CK's default kernel.
+        if dtype == dtypes.fp16 and str(ck_config["kernelName"]).startswith("opus_"):
+            if AITER_LOG_TUNED_CONFIG:
+                _log_a4w4_fallback(
+                    m, n, k, dtype, ck_config["kernelName"], "default CK"
+                )
+            return gemm_a4w4_blockscale(A.view(m, k // 2), B, A_scale, B_scale, out)[:m]
         fallback = _a4w4_fallback_config(ck_config)
         if AITER_LOG_TUNED_CONFIG:
             _log_a4w4_fallback(

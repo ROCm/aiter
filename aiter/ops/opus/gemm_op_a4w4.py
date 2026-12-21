@@ -76,7 +76,7 @@ through ``opus_gemm`` / ``opus_bmm`` (``family="a4w4"``, ``layout="plain"``) or
   [batch, rows, cols] for ``opus_bmm`` (the rank of XQ, as in every OPUS family).
   Only the raw C++ entry also takes the batches flattened, 2D [batch * rows, cols].
 
-Any M; N % 16 == 0; K % 256 == 0. Output bf16 [M, N] (or [batch, M, N]). A kid
+Any M; N % 16 == 0; K % 256 == 0. Output bf16 or fp16 [M, N] (or [batch, M, N]). A kid
 needs the same tile ranges as a plain one (:func:`_tile_ranges_fit`), checked by
 :func:`_a4w4_bpreshuffle_plan` and the C++ launchers; an explicit kid that does
 not fit raises.
@@ -528,6 +528,7 @@ def _check_a4w4_dtypes(
     input_dtype: torch.dtype,
     weight_dtype: torch.dtype,
     output_dtype: torch.dtype,
+    fp16_output: bool = False,
 ) -> None:
     """The operand / output dtype rule every a4w4 layout shares."""
     if input_dtype != dtypes.fp4x2 or weight_dtype != dtypes.fp4x2:
@@ -535,6 +536,8 @@ def _check_a4w4_dtypes(
             f"OPUS a4w4 kid {kid} requires fp4x2 XQ/WQ; got "
             f"{input_dtype}/{weight_dtype}"
         )
+    if output_dtype == torch.float16 and fp16_output:  # the kid has an fp16 build
+        return
     if output_dtype != torch.bfloat16:
         raise ValueError(f"OPUS a4w4 kid {kid} requires bf16 Y; got {output_dtype}")
 
@@ -560,9 +563,10 @@ def _validate_a4w4_public_contract(
     has_w_scale: bool,
     has_bias: bool,
     kid_layout: str = "plain",
+    fp16_output: bool = False,
 ) -> None:
     """Immutable per-kid contract checked (and cached) by ``dispatch._resolve_contract``."""
-    _check_a4w4_dtypes(kid, input_dtype, weight_dtype, output_dtype)
+    _check_a4w4_dtypes(kid, input_dtype, weight_dtype, output_dtype, fp16_output)
     if layout != kid_layout:
         name = "row-major" if kid_layout == "plain" else kid_layout
         raise ValueError(

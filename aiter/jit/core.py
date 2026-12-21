@@ -125,12 +125,6 @@ AITER_CONFIG_GEMM_A4W4 = os.getenv(
     f"{AITER_ROOT_DIR}/aiter/configs/a4w4_blockscale_tuned_gemm.csv",
 )
 
-# The gfx950 OPUS rows that keep a CK fallback (FP16 output), read with any main table.
-AITER_CONFIG_GEMM_A4W4_OPUS_FALLBACK = os.getenv(
-    "AITER_CONFIG_GEMM_A4W4_OPUS_FALLBACK",
-    f"{AITER_ROOT_DIR}/aiter/configs/a4w4_blockscale_opus_fallback_tuned_gemm.csv",
-)
-
 AITER_CONFIG_GEMM_A6W6 = os.getenv(
     "AITER_CONFIG_GEMM_A6W6",
     f"{AITER_ROOT_DIR}/aiter/configs/a6w6_blockscale_tuned_gemm.csv",

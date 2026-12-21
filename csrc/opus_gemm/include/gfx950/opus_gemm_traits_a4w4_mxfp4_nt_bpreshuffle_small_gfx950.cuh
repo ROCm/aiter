@@ -31,8 +31,9 @@ struct opus_gemm_mxfp4_bpreshuffle_small_kargs_gfx950 {
 };
 
 // B_M 16/32/64 x B_N 32..256 x B_K 256; STAGES-deep ring of KS K tiles per step; waves T_N along N x KS along K.
-template<int BM_, int BN_, int D_, int KS_>
+template<int BM_, int BN_, int D_, int KS_, typename D_C_ = opus::bf16_t>
 struct opus_gemm_a4w4_mxfp4_nt_bpreshuffle_small_traits_gfx950 {
+    using D_C = D_C_;                                          // bf16 or fp16
     static constexpr int WARP_SIZE = 64;
     static constexpr int BLOCK_SIZE = 256;
     static constexpr int NUM_WAVES = BLOCK_SIZE / WARP_SIZE;   // 4

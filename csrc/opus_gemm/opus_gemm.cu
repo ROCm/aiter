@@ -615,7 +615,7 @@ void opus_gemm_a4w4_launch(
 
 // MXFP4 x MXFP4 NT (gfx950), layout="bpreshuffle": inputs as aiter gemm_a4w4(bpreshuffle=True).
 // Shapes: XQ [batch, M, K/2], WQ [batch, N, K/2] (fp4x2, WQ in the
-// shuffle_weight(16, 16) layout), Y [batch, M, N] bf16; N % 16, K % 256.
+// shuffle_weight(16, 16) layout), Y [batch, M, N] bf16 or fp16; N % 16, K % 256.
 // Scales: e8m0_shuffle layout, 2D [batch * rows, cols] or 3D [batch, rows, cols]
 // with rows >= M / N padded to 32 (a multiple of 32) and cols = K/32 padded to 8.
 void opus_gemm_a4w4_bpreshuffle_launch(
@@ -632,8 +632,8 @@ void opus_gemm_a4w4_bpreshuffle_launch(
   constexpr const char* entry = "opus_gemm_a4w4_bpreshuffle_launch";
   opus_check_a8_family_tensors(entry, XQ, WQ, Y, AITER_DTYPE_fp4x2);
   opus_check_a8_scale_devices(entry, XQ, x_scale, w_scale);
-  AITER_CHECK(Y.dtype() == AITER_DTYPE_bf16,
-              entry, ": expected bf16 Y, got ", AiterDtype_to_str(Y.dtype()));
+  AITER_CHECK(Y.dtype() == AITER_DTYPE_bf16 || Y.dtype() == AITER_DTYPE_fp16,
+              entry, ": expected bf16 or fp16 Y, got ", AiterDtype_to_str(Y.dtype()));
   AITER_CHECK(XQ.dim() == 3 && WQ.dim() == 3 && Y.dim() == 3,
               entry, ": XQ/WQ/Y must be 3D [batch, M, K/2], [batch, N, K/2], [batch, M, N]");
   AITER_CHECK(XQ.is_contiguous() && WQ.is_contiguous() && Y.is_contiguous() &&
@@ -684,7 +684,8 @@ void opus_gemm_a4w4_bpreshuffle_launch(
   if (info.arch == OpusGfxArch::Gfx950)
   {
 #ifdef OPUS_BUILD_HAS_GFX950
-    opus_a4w4_bpreshuffle_kid_dispatch_gfx950(kid)(XQ, WQ, Y, x_scale, w_scale, workspace, split_k);
+    opus_a4w4_bpreshuffle_kid_dispatch_gfx950(kid, Y.dtype() == AITER_DTYPE_fp16)(
+        XQ, WQ, Y, x_scale, w_scale, workspace, split_k);
     return;
 #else
     AITER_CHECK(false, entry, ": module was not built with gfx950 support for current device ",

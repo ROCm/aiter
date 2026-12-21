@@ -100,6 +100,7 @@ def _resolve_contract(
             has_w_scale=has_w_scale,
             has_bias=has_bias,
             kid_layout="bpreshuffle" if bpreshuffle else "plain",
+            fp16_output="fp16_t" in instance.output_dtypes,
         )
         return "a4w4", instance, _a4w4_family
 

@@ -243,6 +243,10 @@ def splitk_reduce_extra_device_instantiations():
         "template __global__ void opus_bmm_splitk_reduce_kernel<float, 8, 128>(\n"
         "    const void*, float*,\n"
         "    int, int, int, int, int, int, int, int);\n"
+        "// fp16 output (a4w4 bpreshuffle split-K launchers)\n"
+        "template __global__ void splitk_reduce_kernel<16, 64, fp16_t, false, fp16_t, true>(\n"
+        "    const void*, fp16_t*, int, int, int, int, int, int,\n"
+        "    const fp16_t*, int);\n"
     )
 
 
@@ -3467,7 +3471,8 @@ void
 # row-major, WQ [batch, N, K/2] fp4x2 in shuffle_weight(w, layout=(16, 16)),
 # x_scale / w_scale e8m0 in the e8m0_shuffle layout (2D [batch * rows, cols] or
 # 3D [batch, rows, cols]; rows >= M / N padded to 32, cols = K/32 padded to 8),
-# Y [batch, M, N] bf16. opus_gemm_a4w4_bpreshuffle_launch (opus_gemm.cu) checks the shapes.
+# Y [batch, M, N] bf16 or fp16 (the launcher's D_C). opus_gemm_a4w4_bpreshuffle_launch
+# (opus_gemm.cu) checks the shapes.
 
 _A4W4_BPRESHUFFLE_HOST_EXTRA = (
     ",\n    aiter_tensor_t &x_scale,\n    aiter_tensor_t &w_scale,"
@@ -3487,7 +3492,8 @@ void
 
 # Shape and scale geometry shared by both a4w4 launchers.
 _A4W4_BPRESHUFFLE_KARGS = """
-    static_assert(std::is_same<D_C, bf16_t>::value, "a4w4 writes bf16");
+    static_assert(std::is_same<D_C, bf16_t>::value || std::is_same<D_C, fp16_t>::value,
+                  "a4w4 bpreshuffle writes bf16 or fp16");
     // opus_gemm_a4w4_bpreshuffle_launch bounds batch / M / N / K and the scale rows to int.
     const int batch = XQ.size(0);
     const int M = XQ.size(1);
@@ -3534,6 +3540,10 @@ def _a4w4_bpreshuffle_kargs(k, kargs_name, bm, bn):
 
 # splitk_reduce_kernel indexes the workspace with 32-bit element offsets and a 32-bit byte range,
 # and runs one output row per grid.y block (HIP caps grid.y at 65535).
+# D_Y: the launcher's D_C as splitk_reduce_kernel is instantiated for it (bf16: __bf16).
+_A4W4_BPRESHUFFLE_REDUCE_DOUT = (
+    "using D_Y = std::conditional_t<std::is_same<D_C, fp16_t>::value, fp16_t, __bf16>;"
+)
 _A4W4_BPRESHUFFLE_REDUCE_LIMIT = """        AITER_CHECK({numel} <= UINT32_MAX / sizeof(float), "{name}: split-K workspace of ", {numel},
                     " fp32 elements exceeds the reduce kernel's 4 GiB range; use a smaller splitK");
         AITER_CHECK((int64_t)batch * M <= 65535,
@@ -3561,13 +3571,17 @@ def gen_a4w4_bpreshuffle_co_instance(
     """Host launcher of one pre-compiled a4w4 kid.
 
     The device code is gen_co/gfx950/a4w4_bpreshuffle/<k.name>.co (build_co.py --arch gfx950),
-    loaded at runtime by opus_co_launch_gfx950.cuh; no device TU.
+    <k.name>_fp16.co for fp16 output, loaded at runtime by opus_co_launch_gfx950.cuh; no device TU.
     Split-K (variant "sk"): splitK = S segments of K, resolved by the caller
     (aiter/ops/opus/gemm_op_a4w4.py); S > 1: the blocks write fp32 partials to a
     caller-owned workspace of opus_mxfp4_bpreshuffle_sk_ws_numel() elements and
     splitk_reduce_kernel (splitk_reduce_gfx950.cuh) sums them into Y.
     """
-    from opus_gemm_common import A4W4_BPRESHUFFLE_CO_DIR, A4W4_BPRESHUFFLE_CO_MODE
+    from opus_gemm_common import (
+        A4W4_BPRESHUFFLE_CO_DIR,
+        A4W4_BPRESHUFFLE_CO_MODE,
+        A4W4_BPRESHUFFLE_FP16_SUFFIX,
+    )
 
     A4W4_BPRESHUFFLE_KARGS_BYTES = (
         136  # sizeof(opus_gemm_mxfp4_bpreshuffle_kargs_gfx950), as build_co.py checks
@@ -3591,10 +3605,11 @@ def gen_a4w4_bpreshuffle_co_instance(
         kargs.ptr_ws = opus_validate_workspace(workspace.value(), XQ, AITER_DTYPE_fp32, ws_numel, 256, "{k.name}");
     }}"""
         reduce_code = f"""
+    {_A4W4_BPRESHUFFLE_REDUCE_DOUT}
     if (kargs.split_k > 1)
-        splitk_reduce_kernel<16, 64, __bf16, false, __bf16, true>
+        splitk_reduce_kernel<16, 64, D_Y, false, D_Y, true>
             <<<dim3((N + 1023) / 1024, batch * M), dim3(64), 0, stream>>>(
-                kargs.ptr_ws, reinterpret_cast<__bf16*>(Y.data_ptr()), kargs.split_k, M, N, batch,
+                kargs.ptr_ws, reinterpret_cast<D_Y*>(Y.data_ptr()), kargs.split_k, M, N, batch,
                 (M + {k.B_M} - 1) / {k.B_M} * {k.B_M}, (N + {k.B_N} - 1) / {k.B_N} * {k.B_N}, nullptr, 0);"""
     else:
         reduce_code = ""
@@ -3621,7 +3636,9 @@ def gen_a4w4_bpreshuffle_co_instance(
     kargs.ptr_ws = nullptr;
     {mode_code}
     kargs.grid_blocks = grid_x;
-    static AiterAsmKernelFast& kernel = opus_gfx950_co::co_kernel("{k.name}", "{k.name}.co", "{A4W4_BPRESHUFFLE_CO_DIR}");
+    static const std::string image =
+        std::is_same<D_C, fp16_t>::value ? "{k.name}{A4W4_BPRESHUFFLE_FP16_SUFFIX}" : "{k.name}";
+    static AiterAsmKernelFast& kernel = opus_gfx950_co::co_kernel(image, image + ".co", "{A4W4_BPRESHUFFLE_CO_DIR}");
     opus_co_launch_gfx950<{A4W4_BPRESHUFFLE_KARGS_BYTES}>(kernel, dim3(grid_x), dim3({k.BLOCK_SIZE}), kargs, stream);{reduce_code}
 }}
 #endif // launcher only on regular host pass
@@ -3652,7 +3669,8 @@ def gen_a4w4_bpreshuffle_small_instance(
     from opus_gemm_common import A4W4_BPRESHUFFLE_SMALL_CFG_OF
 
     bm, bn, d, ks = A4W4_BPRESHUFFLE_SMALL_CFG_OF[k.name]
-    traits = f"{traits_name}<{bm}, {bn}, {d}, {ks}>"
+    cfg = f"{bm}, {bn}, {d}, {ks}"
+    traits = f"{traits_name}<{cfg}, D_C>"
     kargs_code = _a4w4_bpreshuffle_kargs(k, kargs_name, bm, bn)
     signature = _A4W4_BPRESHUFFLE_SIGNATURE.format(name=k.name)
     INSTANCE_IMPL = f"""{instance_impl_preamble()}
@@ -3702,9 +3720,10 @@ __global__ __launch_bounds__(256, 1) void {kernel_func}({kargs_name} kargs);
                                static_cast<int>(static_cast<uint32_t>(partials >> 32)), 1, stream));
     kargs.ws_handle = reinterpret_cast<const opus_splitk_ws_handle*>(ws);
     {kernel_func}<{traits}><<<dim3(tn, tm, batch * S), dim3(256), 0, stream>>>(kargs);
-    splitk_reduce_kernel<16, 64, __bf16, false, __bf16, true>
+    {_A4W4_BPRESHUFFLE_REDUCE_DOUT}
+    splitk_reduce_kernel<16, 64, D_Y, false, D_Y, true>
         <<<dim3((N + 1023) / 1024, batch * M), dim3(64), 0, stream>>>(
-            ws + 256, reinterpret_cast<__bf16*>(Y.data_ptr()), S, M, N, batch,
+            ws + 256, reinterpret_cast<D_Y*>(Y.data_ptr()), S, M, N, batch,
             padded_m, padded_n, nullptr, 0);
 }}
 #endif // launcher only on regular host pass
@@ -3716,7 +3735,7 @@ __global__ __launch_bounds__(256, 1) void {kernel_func}({kargs_name} kargs);
             {
                 "kid_name": k.name,
                 "dtype": CDtype,
-                "device_decl": f"template __global__ void {kernel_func}<{traits}>({kargs_name});\n",
+                "device_decl": f"template __global__ void {kernel_func}<{traits_name}<{cfg}, opus::{CDtype}>>({kargs_name});\n",
                 # splitK > 1 launches the shared reduce kernel (splitk_reduce TU).
                 "uses_splitk_reduce": True,
             }

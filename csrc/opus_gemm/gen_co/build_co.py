@@ -85,7 +85,8 @@ a4w4_mxfp4_nt pipeline), ``a4w4_bpreshuffle`` is ``layout="bpreshuffle"`` (the
 a4w4_mxfp4_nt_bpreshuffle pipeline). Both pipelines pin their A / B / C fragments
 with ``[[clang::amdgpu_pin_agpr/vgpr]]``; only a pin toolchain compiles them. The
 entries are ``co_kernels_gfx950_<family>.json`` and land in
-``gen_co/gfx950/<family>/``. The stub calls the pipeline's ``__device__`` body and is
+``gen_co/gfx950/<family>/``; ``a4w4_bpreshuffle`` builds every kid twice, ``<name>.co``
+(bf16 output) and ``<name>_fp16.co`` (fp16 output). The stub calls the pipeline's ``__device__`` body and is
 compiled with that toolchain's ``clang++ --cuda-device-only`` (``-cuid`` pinned,
 so a rebuild reproduces the device code; only ``.comment``, which names the
 toolchain and ROCm install, differs between machines); ``--opus-include`` selects the opus headers
@@ -135,6 +136,7 @@ from codegen.gen_instances_gfx1250 import (
 # whose .co is not on disk (so nothing downstream can register an unlaunchable
 # kid), and this script exists to create exactly those files.
 from opus_gemm_common import (
+    A4W4_BPRESHUFFLE_FP16_SUFFIX,
     A4W4_CO_PIPELINE_HEADER,
     A16W16_4WAVE_FP32_SUFFIX,
     a4w4_bpreshuffle_co_kernels_declared,
@@ -924,6 +926,8 @@ class A4W4Family(NamedTuple):
     kernarg_bytes: int  # sizeof of the pipeline's kargs struct
     # Pipeline header build_info.json records the source hash of (None: not recorded).
     hashed_header: str | None
+    # The images of every kid: (symbol suffix, traits arguments appended).
+    images: tuple = (("", ""),)
 
 
 A4W4_FAMILIES = {
@@ -932,8 +936,13 @@ A4W4_FAMILIES = {
         a4w4_co_kernels_declared, a4w4_co_traits_args, 128, A4W4_CO_PIPELINE_HEADER
     ),
     # sizeof(opus_gemm_mxfp4_bpreshuffle_kargs_gfx950).
+    # Every kid twice: bf16 output and fp16 output.
     "a4w4_bpreshuffle": A4W4Family(
-        a4w4_bpreshuffle_co_kernels_declared, a4w4_bpreshuffle_co_traits_args, 136, None
+        a4w4_bpreshuffle_co_kernels_declared,
+        a4w4_bpreshuffle_co_traits_args,
+        136,
+        None,
+        (("", ""), (A4W4_BPRESHUFFLE_FP16_SUFFIX, ", opus::fp16_t")),
     ),
 }
 
@@ -946,13 +955,15 @@ extern "C" __global__ __launch_bounds__({lb_threads}, {lb_waves}) void {symbol}(
 """
 
 
-def build_one_a4w4(k, args, llvm_bin, workdir):
-    """Build one gfx950 a4w4 / a4w4_bpreshuffle entry: device-only clang++ on the pin toolchain."""
+def build_one_a4w4(job, args, llvm_bin, workdir):
+    """Build one gfx950 a4w4 / a4w4_bpreshuffle image: device-only clang++ on the pin toolchain."""
     from codegen import gen_instances_gfx950 as gfx950
 
     family = A4W4_FAMILIES[args.family]
+    k, (suffix, extra_traits) = job
+    traits_args = family.traits_args(k) + extra_traits
 
-    symbol = k.name
+    symbol = k.name + suffix
     stub_path = os.path.join(workdir, f"{symbol}.cc")
     with open(stub_path, "w") as f:
         f.write(
@@ -964,7 +975,7 @@ def build_one_a4w4(k, args, llvm_bin, workdir):
                 kargs_name=gfx950.KARGS_NAME_MAP[k.kernel_tag],
                 body_func=gfx950.KERNEL_FUNC_MAP[k.kernel_tag],
                 traits_name=gfx950.TRAITS_NAME_MAP[k.kernel_tag],
-                traits_args=family.traits_args(k),
+                traits_args=traits_args,
             )
         )
     out_path = os.path.join(args.out_dir, f"{symbol}.co")
@@ -1028,7 +1039,7 @@ def build_one_a4w4(k, args, llvm_bin, workdir):
         "variant": k.co_variant,
         "launch_bounds": [k.BLOCK_SIZE, k.co_min_waves_per_eu],
         "device_flags": device_flags,
-        "traits_args": family.traits_args(k),
+        "traits_args": traits_args,
         **target_md,
         **md,
     }
@@ -1587,6 +1598,7 @@ def main():
     if not instances:
         raise SystemExit(f"build_co: no pre-compiled entries for {args.arch}")
     if a4w4:
+        instances = [(k, image) for k in instances for image in a4w4.images]
         build = build_one_a4w4
     elif grouped:
         instances = _grouped_jobs(grouped, instances)

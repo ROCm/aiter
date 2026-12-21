@@ -10,21 +10,11 @@ from gemm_a4w4_blockscale_common import kernels_list
 
 import aiter
 from aiter import dtypes
-from aiter.jit.core import (
-    AITER_CONFIG_GEMM_A4W4,
-    AITER_CONFIG_GEMM_A4W4_OPUS_FALLBACK,
-    AITER_ROOT_DIR,
-    get_asm_dir,
-)
+from aiter.jit.core import AITER_CONFIG_GEMM_A4W4, get_asm_dir
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import perftest
 from aiter.utility import fp4_utils
-from aiter.utility.base_tuner import (
-    GemmCommonTuner,
-    _key_text,
-    _read_csv,
-    _write_csv_atomic,
-)
+from aiter.utility.base_tuner import GemmCommonTuner
 from aiter.utility.mp_tuner import mp_tuner
 
 # torch.set_default_device("cuda")
@@ -224,114 +214,6 @@ def run_gemm_preshuffle(x, w, x_scale, w_scale, out, kernel_name):
     return result
 
 
-# An OPUS / Triton / FlyDSL row declines some calls (OPUS and Triton write BF16
-# only). These columns keep the CK/ASM choice gemm_a4w4 runs for those calls.
-FALLBACK_COLUMNS = ["fallbackKernelName", "fallbackSplitK"]
-
-
-def _normalize_fallback_columns(df):
-    """Missing fallback cells as "" / 0, never the "Null" the tuner writes for NaN."""
-    df = df.copy()
-    if "fallbackKernelName" in df:
-        names = df["fallbackKernelName"].fillna("").astype(str).str.strip()
-        df["fallbackKernelName"] = names.where(
-            ~names.isin(["Null", "None", "nan", "0"]), ""
-        )
-    if "fallbackSplitK" in df:
-        splits = pd.to_numeric(df["fallbackSplitK"], errors="coerce")
-        df["fallbackSplitK"] = splits.fillna(0).astype(int)
-    return df
-
-
-def carry_fallback(resultdf, prior, keys):
-    """Give each new OPUS winner the CK choice its shape had in ``prior``.
-
-    An OPUS winner keeps the shape's previous CK kernelName and splitK (FP16
-    output): the previous row's own choice, or the fallback that row already
-    carried. Any other winner needs none. Shapes absent from ``prior`` get no
-    fallback, which selects the default ASM kernel.
-    """
-    from aiter.ops.gemm_op_a4w4 import _A4W4_PRESHUFFLE_PREFIXES
-
-    def key_of(row):
-        return tuple(_key_text(row[k]) for k in keys)
-
-    def split_of(value):
-        value = pd.to_numeric(value, errors="coerce")
-        return 0 if pd.isna(value) else int(value)
-
-    previous = {}
-    if set(keys) <= set(prior.columns):
-        prior = _normalize_fallback_columns(prior)
-        for _, row in prior.iterrows():
-            name = str(row.get("kernelName", ""))
-            if name.startswith(_A4W4_PRESHUFFLE_PREFIXES):
-                choice = (
-                    row.get("fallbackKernelName", ""),
-                    split_of(row.get("fallbackSplitK", 0)),
-                )
-            else:
-                choice = (name, split_of(row.get("splitK", 0)))
-            if choice[0] not in ("", "None", "Null", "nan"):
-                previous[key_of(row)] = choice
-    resultdf = resultdf.copy()
-    choices = [
-        (
-            previous.get(key_of(row), ("", 0))
-            if str(row["kernelName"]).startswith("opus_")
-            else ("", 0)
-        )
-        for _, row in resultdf.iterrows()
-    ]
-    # ASM writes BF16 only, like OPUS: of the previous choices only a CK kernel
-    # (FP16 output) is kept.
-    for i, (name, _) in enumerate(choices):
-        if name.startswith("_ZN"):
-            choices[i] = ("", 0)
-    resultdf["fallbackKernelName"] = [name for name, _ in choices]
-    resultdf["fallbackSplitK"] = [split for _, split in choices]
-    return resultdf
-
-
-# The checked-in main table: its rows with a fallback go to the fallback table.
-MAIN_TABLE = f"{AITER_ROOT_DIR}/aiter/configs/a4w4_blockscale_tuned_gemm.csv"
-
-
-def _is_main_table(file):
-    return bool(file) and os.path.realpath(
-        file.split(os.pathsep)[0]
-    ) == os.path.realpath(MAIN_TABLE)
-
-
-def _row_keys(df, keys):
-    return [
-        tuple(_key_text(v) for v in row) for row in df[keys].itertuples(index=False)
-    ]
-
-
-def split_fallback_rows(main_file, fallback_file, keys):
-    """Move the rows of ``main_file`` that keep a fallback to ``fallback_file``."""
-    main = _normalize_fallback_columns(_read_csv(main_file))
-    old = main.iloc[0:0]
-    if os.path.exists(fallback_file):
-        old = _normalize_fallback_columns(_read_csv(fallback_file))
-    held = set(_row_keys(main, keys))
-    stays = [key not in held for key in _row_keys(old, keys)]
-    if not set(FALLBACK_COLUMNS) & set(main.columns) and all(stays):
-        return
-    moves = main.get("fallbackKernelName", pd.Series("", index=main.index)) != ""
-    _write_csv_atomic(
-        main[~moves].drop(columns=FALLBACK_COLUMNS, errors="ignore"),
-        main_file,
-        index=False,
-    )
-    _write_csv_atomic(
-        pd.concat([old.loc[stays], main[moves]], ignore_index=True),
-        fallback_file,
-        index=False,
-    )
-
-
 class GemmA4W4BlockScaleTuner(GemmCommonTuner):
     ARG_DEFAULTS: ClassVar[dict[str, Any]] = {
         **GemmCommonTuner.ARG_DEFAULTS,
@@ -339,52 +221,6 @@ class GemmA4W4BlockScaleTuner(GemmCommonTuner):
         "untune_file": "aiter/configs/a4w4_blockscale_untuned_gemm.csv",
         "config_env_name": "AITER_CONFIG_GEMM_A4W4",
     }
-
-    def _normalize_tuned_csv(self, tunedf):
-        return _normalize_fallback_columns(super()._normalize_tuned_csv(tunedf))
-
-    def get_tuned_gemm_list(self, tuned_gemm_file, columns=None):
-        tunedf = super().get_tuned_gemm_list(tuned_gemm_file, columns)
-        # The main table is read with its fallback rows, as gemm_a4w4 reads it.
-        if (
-            _is_main_table(tuned_gemm_file)
-            and os.path.exists(AITER_CONFIG_GEMM_A4W4_OPUS_FALLBACK)
-            and set(self.keys) <= set(tunedf.columns)
-        ):
-            extra = _read_csv(AITER_CONFIG_GEMM_A4W4_OPUS_FALLBACK)
-            held = set(_row_keys(tunedf, self.keys))
-            extra = extra.loc[[k not in held for k in _row_keys(extra, self.keys)]]
-            tunedf = self._normalize_tuned_csv(
-                pd.concat([tunedf, extra], ignore_index=True)
-            )
-        return tunedf
-
-    def _init_compare_candidate_file(self, args, output_file):
-        candidate = super()._init_compare_candidate_file(args, output_file)
-        # A copy of the main table lacks its fallback rows.
-        if candidate and os.path.exists(candidate) and _is_main_table(output_file):
-            _write_csv_atomic(
-                self.get_tuned_gemm_list(output_file), candidate, index=False
-            )
-        return candidate
-
-    def sortResults(self, tune_file, issorted, values):
-        super().sortResults(tune_file, issorted, values)
-        if _is_main_table(tune_file) and os.path.exists(tune_file):
-            fallback_file = AITER_CONFIG_GEMM_A4W4_OPUS_FALLBACK
-            split_fallback_rows(tune_file, fallback_file, self.keys)
-            super().sortResults(fallback_file, issorted, values)
-
-    def result_to_csv(self, resultdf, file, concat=False):
-        resultdf = carry_fallback(resultdf, self.get_tuned_gemm_list(file), self.keys)
-        # The merge keeps self.columns of a new row; the profile file does not
-        # take the fallback columns.
-        columns = self.columns
-        self.columns = [*columns, *FALLBACK_COLUMNS]
-        try:
-            super().result_to_csv(resultdf, file, concat)
-        finally:
-            self.columns = columns
 
     def _clear_op_caches(self):
         from aiter.ops.gemm_op_a4w4 import get_GEMM_config

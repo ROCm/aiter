@@ -37,9 +37,6 @@ EXPECTED_COLUMNS = [
     "errRatio",
 ]
 
-# The CK kernel an OPUS row keeps for the calls it declines; empty on other rows.
-OPTIONAL_COLUMNS = ["fallbackKernelName", "fallbackSplitK"]
-
 KNOWN_KERNEL_PATTERNS = [
     "f4gemm_bf16_per1x32Fp4",  # ASM kernels
     "a4w4_blockscale",  # CK-Tile kernels
@@ -62,7 +59,7 @@ def validate(csv_path, verbose=False):
     missing_cols = set(EXPECTED_COLUMNS) - set(df.columns)
     if missing_cols:
         errors.append(f"Missing columns: {missing_cols}")
-    extra_cols = set(df.columns) - set(EXPECTED_COLUMNS) - set(OPTIONAL_COLUMNS)
+    extra_cols = set(df.columns) - set(EXPECTED_COLUMNS)
     if extra_cols:
         warnings.append(f"Extra columns (ignored): {extra_cols}")
     if errors:

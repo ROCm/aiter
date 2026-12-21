@@ -943,7 +943,8 @@ class opus_gemm_codegen:
         """Emit the sorted (CU, local kid) launcher tables of the gfx950 A4W4 family.
 
         One table per layout, so that each launch entry (opus_gemm_a4w4_launch,
-        opus_gemm_a4w4_bpreshuffle_launch) only reaches the kids of its layout.
+        opus_gemm_a4w4_bpreshuffle_launch) only reaches the kids of its layout;
+        layout="bpreshuffle" has one more for fp16 output.
         """
         lines = [
             "#pragma once",
@@ -951,9 +952,11 @@ class opus_gemm_codegen:
             "// Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.",
             "// Auto-generated. Do not edit. See gen_instances.py:gen_a4w4_kid_dispatch.",
         ]
-        for macro, tags in (
-            ("GENERATE_A4W4_KID_DISPATCH_GFX950", A4W4_TAGS),
-            ("GENERATE_A4W4_BPRESHUFFLE_KID_DISPATCH_GFX950", A4W4_BPRESHUFFLE_TAGS),
+        bp_tags = A4W4_BPRESHUFFLE_TAGS
+        for macro, tags, ctype in (
+            ("GENERATE_A4W4_KID_DISPATCH_GFX950", A4W4_TAGS, "bf16_t"),
+            ("GENERATE_A4W4_BPRESHUFFLE_KID_DISPATCH_GFX950", bp_tags, "bf16_t"),
+            ("GENERATE_A4W4_BPRESHUFFLE_FP16_KID_DISPATCH_GFX950", bp_tags, "fp16_t"),
         ):
             rows = sorted(
                 (kid, k.name)
@@ -962,13 +965,14 @@ class opus_gemm_codegen:
                 and kid.family == "a4w4"
                 and kid.gfx == "gfx950"
                 and k.kernel_tag in tags
+                and ctype in k.output_dtypes
             )
             lines += [
                 f"#define {macro}_SIZE {len(rows)}",
                 f"#define {macro}" + (" \\" if rows else ""),
             ]
             lines += [
-                f"    {{ {{ {kid.cu_num}, {kid.kid} }}, &{name}<bf16_t> }},"
+                f"    {{ {{ {kid.cu_num}, {kid.kid} }}, &{name}<{ctype}> }},"
                 + (" \\" if index + 1 < len(rows) else "")
                 for index, (kid, name) in enumerate(rows)
             ]
