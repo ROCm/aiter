@@ -168,9 +168,10 @@ class _BoundAttnRes:
         """element index of this thread's atom within the row"""
         return part * fx.Int32(self.epi.slice) + self.tid * fx.Int32(ATOM_ELEMS)
 
-    def _load_atom_bf16(self, base_i64, elem_off_i64):
+    def _load_atom_raw(self, base_i64, elem_off_i64):
+        """one atom of 8 bf16 as 4 packed i32 (staged to LDS as is; unpacked only for the mix)"""
         buf = _buffer_ptr(_to_sgpr_i64(base_i64), T.i32, 16)
-        return atom_bf16_to_f32(_buffer_load(buf, fx.Int32(elem_off_i64 // fx.Int64(2)), ATOM_I32, fx.Int32))
+        return fx.Vector(_buffer_load(buf, fx.Int32(elem_off_i64 // fx.Int64(2)), ATOM_I32, fx.Int32))
 
     def _load_f32x8(self, base_i64, elem_off):
         buf = _buffer_ptr(_to_sgpr_i64(base_i64), T.i32, 16)
@@ -186,33 +187,33 @@ class _BoundAttnRes:
         row, part = self._row_part(tile)
         e0 = fx.Int64(self._elem0(part))
         bank = [
-            self._load_atom_bf16(
+            self._load_atom_raw(
                 self.bank_ptr,
                 fx.Int64(row) * self.stride_t + fx.Int64(k) * self.stride_b + e0,
             )
             for k in range(epi.nvb)
         ]
         res = self.io.load_tile(self.res_in_buf, tile)
+        # cw and ow do not depend on the sum either: load them before the push too
+        e0i = self._elem0(part)
+        cw = self._load_f32x8(self.cw_ptr, e0i)
+        ow = self._load_f32x8(self.ow_ptr, e0i)
         # the epoch: the tag (hi dword) of this slot's word 0, read before the all-reduce instead of after it
         slot = self.xchg_ptr + (fx.Int64(row) * fx.Int64(2 * epi.split) + fx.Int64(part)) * fx.Int64(epi.nv * 8)
         self.epoch_raw = fx.Int32(C.load_i32_global_agent(slot + fx.Int64(4)))
-        return (res, bank)
+        return (res, bank, cw, ow)
 
     def init_state(self, color):
         return ()
 
     def finish(self, tile, color, accs, prefetched, state):
         epi = self.epi
-        res_atoms, bank = prefetched
+        res_atoms, bank, cw, ow = prefetched
         row, part = self._row_part(tile)
         # prefix = bf16(residual + bf16(S)), the all-reduce's bits first
         s_bf = atom_bf16_to_f32(atom_f32_to_bf16(accs[0]))
         pre_i32 = atom_f32_to_bf16(atom_bf16_to_f32(res_atoms[0]) + s_bf)
         self.io.store_tile(self.res_out_buf, tile, [pre_i32])
-        cand = bank + [atom_bf16_to_f32(pre_i32)]
-        e0 = self._elem0(part)
-        cw = self._load_f32x8(self.cw_ptr, e0)
-        ow = self._load_f32x8(self.ow_ptr, e0)
 
         # Gram and dots on the matrix core, as the decode kernel builds them: X = [B_0 .. B_{N-1}, cw_hi, cw_lo] as
         # bf16 columns staged through this wave's LDS so lane l feeds column l % 16 of 4 atoms; C += X^T X over the
@@ -224,20 +225,27 @@ class _BoundAttnRes:
         rbase = (
             self.wave * fx.Int32(WAVE * ncol) + (self.lane // fx.Int32(16)) * fx.Int32(ncol) + mcol
         ) * fx.Int32(ATOM_I32)
-        raws = [fx.Vector(atom_f32_to_bf16(c)) for c in bank] + [fx.Vector(pre_i32)]
+        raws = list(bank) + [fx.Vector(pre_i32)]
         cwh = fx.Vector(atom_f32_to_bf16(cw))
         cwl = fx.Vector(atom_f32_to_bf16(cw - atom_bf16_to_f32(cwh)))
         for c_, r_ in enumerate(raws + [cwh, cwl]):
             fx.ptr_store(r_, self.xp + fx.Int64(xbase + fx.Int32(c_ * ATOM_I32)))
         gacc = fx.Vector.from_elements([fx.Float32(0.0)] * 4, fx.Float32)
-        for t_ in range_constexpr(WAVE // 4):
-            xa = fx.Vector(
-                fx.ptr_load(self.xp + fx.Int64(rbase + fx.Int32(t_ * 4 * xrow)), T.vec(4, T.i32))
-            ).bitcast(fx.BFloat16)
+        # LDS reads issued 4 steps ahead of their MFMA (as the decode kernel), the bank unpacking in the MFMA gaps
+        nt, la = WAVE // 4, 4
+        xld = lambda t_: fx.ptr_load(self.xp + fx.Int64(rbase + fx.Int32(t_ * 4 * xrow)), T.vec(4, T.i32))
+        xq = [xld(t_) for t_ in range(la)]
+        cand = []
+        for t_ in range_constexpr(nt):
+            xa = fx.Vector(xq[t_]).bitcast(fx.BFloat16)
+            if const_expr(t_ + la < nt):
+                xq.append(xld(t_ + la))
             self.g_ab.store(xa)
             self.g_c.store(fx.Vector(gacc))
             fx.mma_atom_call(self.g_mma, self.g_c, self.g_ab, self.g_ab, self.g_c)
             gacc = self.g_c.load()
+            if const_expr(t_ < len(raws)):
+                cand.append(atom_bf16_to_f32(raws[t_]))
         gvec = fx.Vector(gacc)
         for r_ in range_constexpr(4):
             gi = (fx.Int32(4) * (self.lane // fx.Int32(16)) + fx.Int32(r_)) * fx.Int32(16) + self.lane % fx.Int32(16)
