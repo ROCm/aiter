@@ -21,9 +21,18 @@ _relu_sq_grad_repr = make_kernel_repr("moe_relu_sq_grad", [])
 
 @triton.jit(repr=_clip_repr)
 def clip(x, limit, clip_lower: tl.constexpr):
-    # Use tl.minimum rather than inline-asm v_min_f32 so AMDGPU scheduling
-    # inserts the required MFMA wait states on gfx942 (ROCm/aiter#9189).
-    res = tl.minimum(x, limit)
+    # Inline asm keeps the clamp scalar (#5636), but the backend adds no MFMA
+    # wait states before inline asm (#9189). Pass x + 0.0 so the add, which the
+    # backend does protect, reads the MFMA result. Keep the + 0.0: LLVM cannot
+    # fold it without nsz.
+    res = tl.inline_asm_elementwise(
+        "v_min_f32 $0, $1, $2",
+        "=v,v,v",
+        [x + 0.0, limit],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
     if clip_lower:
         res = tl.maximum(-limit, res)
     return res

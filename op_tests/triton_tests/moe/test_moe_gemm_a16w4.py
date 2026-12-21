@@ -275,7 +275,7 @@ def test_op(
     [
         # DeepSeek-V4.1 TP8 bm64 (BK=256, BN=128, NS=2, NW=8, WPE=2): #9189
         (256, 1024, 5120, 32, 6, 1.0, 10.0, False),
-        # GPT-OSS, m=1 resolves to bm16: fails with the inline-asm clamp (#9189)
+        # GPT-OSS, m=1 -> bm16: fails if the inline asm reads the MFMA result (#9189)
         (1, 6144, 3072, 32, 4, 1.702, 7.0, True),
     ],
 )
