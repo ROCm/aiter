@@ -892,6 +892,54 @@ def _mla_sparse_prefill_native(
                 )
                 return out
 
+    # KV32 partitions and exact FP32 local partials are the accepted
+    # default for these short decode capacities. Runtime CSR rows remain
+    # device-side and may be uneven, invalid, empty or oversized.
+    if (
+        num_kv_splits is None
+        and q.ndim == 3 and q.shape[0] in (16, 32, 48, 64)
+        and q.shape[1:] == (64, 512)
+        and kv_indices_prefix.numel() == 0
+        and kv_indices_extend.numel() == q.shape[0] * 128
+        and os.getenv("AITER_FLYDSL_SPARSE_MLA") == "1"
+        and get_gfx_runtime() == "gfx1250"
+        and q.is_cuda and q.dtype == torch.bfloat16
+        and attn_sink is not None and attn_sink.shape == (64,)
+        and attn_sink.dtype == torch.float32
+        and unified_kv.ndim == 2 and kv.ndim == 2
+    ):
+        device, tokens = q.device, q.shape[0]
+        prefix_shape, extend_shape = unified_kv.shape, kv.shape
+        if (
+            prefix_shape[1] == 512 and extend_shape[1] == 512
+            and min(prefix_shape[0], extend_shape[0]) > 0
+            and unified_kv.dtype == torch.bfloat16 and kv.dtype == torch.bfloat16
+            and min(kv_indptr_prefix.numel(), kv_indptr_extend.numel()) >= tokens + 1
+            and (out is None or (out.shape == q.shape and out.dtype == q.dtype))
+            and all(tensor.ndim == 1 and tensor.dtype == torch.int32 for tensor in (
+                kv_indices_prefix, kv_indptr_prefix, kv_indices_extend, kv_indptr_extend
+            ))
+            and all(tensor.device == device and tensor.is_contiguous() for tensor in (
+                q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv, kv_indices_extend,
+                kv_indptr_extend, attn_sink, out if out is not None else q,
+            ))
+        ):
+            from .flydsl.kernels.sparse_mla_wave_decode import build_wave_decode_sparse_mla
+            from .flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
+
+            with torch.cuda.device(device):
+                if out is None:
+                    out = torch.empty_like(q)
+                _run_compiled(
+                    build_wave_decode_sparse_mla(device.index, 512, 64),
+                    q, unified_kv, kv_indices_prefix, kv_indptr_prefix, kv,
+                    kv_indices_extend, kv_indptr_extend, attn_sink, out,
+                    float(softmax_scale), tokens, attn_sink,
+                    prefix_shape[0], extend_shape[0],
+                    current_stream_arg(device),
+                )
+                return out
+
     # Short eager launches expose the generic dispatcher's repeated shape reads.
     # Keep the full input contract, but resolve this accepted scope once.
     if (
