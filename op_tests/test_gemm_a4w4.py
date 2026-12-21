@@ -16,7 +16,12 @@ import torch
 
 import aiter
 from aiter import dtypes
-from aiter.jit.core import AITER_ASM_DIR, AITER_CONFIGS, AITER_ROOT_DIR
+from aiter.jit.core import (
+    AITER_ASM_DIR,
+    AITER_CONFIG_GEMM_A4W4_OPUS_FALLBACK,
+    AITER_CONFIGS,
+    AITER_ROOT_DIR,
+)
 from aiter.jit.utils.chip_info import get_cu_num
 from aiter.jit.utils.chip_info import get_gfx_runtime as get_gfx
 from aiter.ops.gemm_op_a4w4 import (
@@ -1298,14 +1303,26 @@ PLAIN_SPLITK_HEURISTIC_CASES = [
 ]
 
 
+def _gfx950_tuned_table():
+    """The gfx950 rows gemm_a4w4 reads: the tuned table and the OPUS fallback table."""
+    table = pd.read_csv(AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_FILE)
+    if "gfx" in table and os.path.exists(AITER_CONFIG_GEMM_A4W4_OPUS_FALLBACK):
+        extra = pd.read_csv(AITER_CONFIG_GEMM_A4W4_OPUS_FALLBACK)
+        table = pd.concat([table, extra], ignore_index=True)
+        table = table.drop_duplicates(["gfx", "cu_num", "M", "N", "K"])
+    return table
+
+
 def tuned_shapes():
     """CSV-selected preshuffle shapes on gfx950; all tuned shapes on gfx1250."""
     gfx950 = get_gfx() == "gfx950"
     try:
-        table = pd.read_csv(
-            AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_FILE
+        table = (
+            _gfx950_tuned_table()
             if gfx950
-            else AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_MXSCALE_BPRESHUFFLE_FILE
+            else pd.read_csv(
+                AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_MXSCALE_BPRESHUFFLE_FILE
+            )
         )
     except OSError:
         return []  # no tuned shapes on this install
@@ -1380,7 +1397,7 @@ def fp16_fallback_shapes():
     """gfx950: every tuned row of a BF16-only backend that keeps a CK fallback, at
     its own M and at the M below it when that pads up to such a row."""
     try:
-        table = pd.read_csv(AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_FILE)
+        table = _gfx950_tuned_table()
     except OSError:
         return []
     if not {"gfx", "fallbackKernelName"} <= set(table.columns):

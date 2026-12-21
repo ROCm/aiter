@@ -10,11 +10,21 @@ from gemm_a4w4_blockscale_common import kernels_list
 
 import aiter
 from aiter import dtypes
-from aiter.jit.core import AITER_CONFIG_GEMM_A4W4, get_asm_dir
+from aiter.jit.core import (
+    AITER_CONFIG_GEMM_A4W4,
+    AITER_CONFIG_GEMM_A4W4_OPUS_FALLBACK,
+    AITER_ROOT_DIR,
+    get_asm_dir,
+)
 from aiter.ops.shuffle import shuffle_weight
 from aiter.test_common import perftest
 from aiter.utility import fp4_utils
-from aiter.utility.base_tuner import GemmCommonTuner, _key_text
+from aiter.utility.base_tuner import (
+    GemmCommonTuner,
+    _key_text,
+    _read_csv,
+    _write_csv_atomic,
+)
 from aiter.utility.mp_tuner import mp_tuner
 
 # torch.set_default_device("cuda")
@@ -283,6 +293,45 @@ def carry_fallback(resultdf, prior, keys):
     return resultdf
 
 
+# The checked-in main table: its rows with a fallback go to the fallback table.
+MAIN_TABLE = f"{AITER_ROOT_DIR}/aiter/configs/a4w4_blockscale_tuned_gemm.csv"
+
+
+def _is_main_table(file):
+    return bool(file) and os.path.realpath(
+        file.split(os.pathsep)[0]
+    ) == os.path.realpath(MAIN_TABLE)
+
+
+def _row_keys(df, keys):
+    return [
+        tuple(_key_text(v) for v in row) for row in df[keys].itertuples(index=False)
+    ]
+
+
+def split_fallback_rows(main_file, fallback_file, keys):
+    """Move the rows of ``main_file`` that keep a fallback to ``fallback_file``."""
+    main = _normalize_fallback_columns(_read_csv(main_file))
+    old = main.iloc[0:0]
+    if os.path.exists(fallback_file):
+        old = _normalize_fallback_columns(_read_csv(fallback_file))
+    held = set(_row_keys(main, keys))
+    stays = [key not in held for key in _row_keys(old, keys)]
+    if not set(FALLBACK_COLUMNS) & set(main.columns) and all(stays):
+        return
+    moves = main.get("fallbackKernelName", pd.Series("", index=main.index)) != ""
+    _write_csv_atomic(
+        main[~moves].drop(columns=FALLBACK_COLUMNS, errors="ignore"),
+        main_file,
+        index=False,
+    )
+    _write_csv_atomic(
+        pd.concat([old.loc[stays], main[moves]], ignore_index=True),
+        fallback_file,
+        index=False,
+    )
+
+
 class GemmA4W4BlockScaleTuner(GemmCommonTuner):
     ARG_DEFAULTS: ClassVar[dict[str, Any]] = {
         **GemmCommonTuner.ARG_DEFAULTS,
@@ -293,6 +342,38 @@ class GemmA4W4BlockScaleTuner(GemmCommonTuner):
 
     def _normalize_tuned_csv(self, tunedf):
         return _normalize_fallback_columns(super()._normalize_tuned_csv(tunedf))
+
+    def get_tuned_gemm_list(self, tuned_gemm_file, columns=None):
+        tunedf = super().get_tuned_gemm_list(tuned_gemm_file, columns)
+        # The main table is read with its fallback rows, as gemm_a4w4 reads it.
+        if (
+            _is_main_table(tuned_gemm_file)
+            and os.path.exists(AITER_CONFIG_GEMM_A4W4_OPUS_FALLBACK)
+            and set(self.keys) <= set(tunedf.columns)
+        ):
+            extra = _read_csv(AITER_CONFIG_GEMM_A4W4_OPUS_FALLBACK)
+            held = set(_row_keys(tunedf, self.keys))
+            extra = extra.loc[[k not in held for k in _row_keys(extra, self.keys)]]
+            tunedf = self._normalize_tuned_csv(
+                pd.concat([tunedf, extra], ignore_index=True)
+            )
+        return tunedf
+
+    def _init_compare_candidate_file(self, args, output_file):
+        candidate = super()._init_compare_candidate_file(args, output_file)
+        # A copy of the main table lacks its fallback rows.
+        if candidate and os.path.exists(candidate) and _is_main_table(output_file):
+            _write_csv_atomic(
+                self.get_tuned_gemm_list(output_file), candidate, index=False
+            )
+        return candidate
+
+    def sortResults(self, tune_file, issorted, values):
+        super().sortResults(tune_file, issorted, values)
+        if _is_main_table(tune_file) and os.path.exists(tune_file):
+            fallback_file = AITER_CONFIG_GEMM_A4W4_OPUS_FALLBACK
+            split_fallback_rows(tune_file, fallback_file, self.keys)
+            super().sortResults(fallback_file, issorted, values)
 
     def result_to_csv(self, resultdf, file, concat=False):
         resultdf = carry_fallback(resultdf, self.get_tuned_gemm_list(file), self.keys)

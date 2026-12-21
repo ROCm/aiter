@@ -14,7 +14,12 @@ from aiter import logger
 from aiter.aot.flydsl.call_warm_up import GEMM_REPLAY, replayed_entry
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
-from ..jit.core import AITER_CONFIGS, AITER_LOG_TUNED_CONFIG, compile_ops
+from ..jit.core import (
+    AITER_CONFIG_GEMM_A4W4_OPUS_FALLBACK,
+    AITER_CONFIGS,
+    AITER_LOG_TUNED_CONFIG,
+    compile_ops,
+)
 from ..jit.utils.asm_guard import require_gfx1250_asm
 from ..jit.utils.build_targets import base_gfx_arch
 from ..jit.utils.chip_info import get_cu_num
@@ -109,6 +114,15 @@ def compute_gemm_SplitK(M: int, N: int, K: int, tile_m: int, tile_n: int, tile_k
     return 3
 
 
+def _a4w4_opus_fallback_rows() -> dict:
+    """{(gfx, cu_num, M, N, K): row} of the OPUS rows that keep a CK fallback."""
+    try:
+        df = pd.read_csv(AITER_CONFIG_GEMM_A4W4_OPUS_FALLBACK).drop_duplicates()
+    except (OSError, pd.errors.EmptyDataError):
+        return {}
+    return df.set_index(["gfx", "cu_num", "M", "N", "K"]).to_dict("index")
+
+
 @functools.lru_cache(maxsize=1024)
 def get_GEMM_config(M: int, N: int, K: int):
     tuned_file = AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_FILE
@@ -123,6 +137,9 @@ def get_GEMM_config(M: int, N: int, K: int):
                 ["gfx", "cu_num", "M", "N", "K"]
             ).to_dict("index")
             get_GEMM_config.has_gfx = True
+            # Read with any main table; a shape of the main table keeps its row.
+            for key, row in _a4w4_opus_fallback_rows().items():
+                get_GEMM_config.gemm_dict.setdefault(key, row)
         else:
             logger.warning(
                 f"{AITER_CONFIGS.AITER_CONFIG_GEMM_A4W4_FILE} has no 'gfx' column -- "

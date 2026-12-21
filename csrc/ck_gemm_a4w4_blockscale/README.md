@@ -44,13 +44,19 @@ Set `AITER_LOG_TUNED_CONFIG=1` to log a rejected backend choice once per shape,
 dtype and kernel. The default gfx950 op test also runs these CSV-selected shapes.
 
 OPUS rows (`opus_gemm_gfx950_a4w4_*`, tuned with `--backends ...,opus`, part of the
-default) also serve the smaller M that pad up to them, and write BF16 only. The
-OPUS rows of `aiter/configs/a4w4_blockscale_tuned_gemm.csv` that replaced a CK kernel
-keep it in `fallbackKernelName` / `fallbackSplitK`, so an FP16 output still returns
-FP16 there. Those that replaced an ASM kernel have no fallback: ASM writes BF16 only
-too, and a call OPUS declines (a bias, for example) runs the default ASM path. The
-tuner writes both columns: a shape won by OPUS keeps the CK choice of the row it
-replaces (or the CK fallback that row already carried), and any other winner has none.
+default) also serve the smaller M that pad up to them, and write BF16 only. An OPUS
+row that replaced a CK kernel keeps it in `fallbackKernelName` / `fallbackSplitK`, so
+an FP16 output still returns FP16 there. These rows are in
+`aiter/configs/a4w4_blockscale_opus_fallback_tuned_gemm.csv`
+(`AITER_CONFIG_GEMM_A4W4_OPUS_FALLBACK`), so `a4w4_blockscale_tuned_gemm.csv` keeps
+its columns: `gemm_a4w4` reads that table for the shapes the main table (or the one
+`AITER_CONFIG_GEMM_A4W4` names) does not hold, and the CK build compiles the kernels
+it names. The OPUS rows that replaced an ASM kernel stay in the main table and have
+no fallback: ASM writes BF16 only too, and a call OPUS declines (a bias, for example)
+runs the default ASM path. The tuner keeps this layout: a shape won by OPUS keeps the
+CK choice of the row it replaces (or the CK fallback that row already carried) and
+moves to the fallback table; any other winner has none and is a main table row. Any
+other `-o` file is one table that carries both columns.
 `splitK` of an OPUS row is the launcher's `split_k`, not a log2: the number of K
 segments the kid ran the shape in during the tune, 1 when it does not split K.
 `op_tests/test_gemm_a4w4.py` runs every row with a CK fallback through
