@@ -6,11 +6,11 @@ Claims `fused_moe_` calls with `QuantType.per_1x32` and g1u1 fp8 weights on gfx9
 activations are fp8 (the `policy.py` choice or `quant_dtype_a`), Silu or Swiglu,
 separated or interleaved gate/up, outside AITER_ONLINE_TUNE, without `quant_dtype_a2`,
 global scales, scatter, HERD routing, deterministic mode or registered presort. Today
-these resolve to the FlyDSL heuristic (gate/up interleaved), CK 2-stage otherwise
-(unpadded), or a tuned FlyDSL row
-(FlyDSL or layout-v2 stage 2). Interleaved keys outside the FlyDSL heuristic, the padded
-CK default (legacy's CK ignores the padding) and any other tuned row are declined back to the legacy
-code.
+these resolve to the FlyDSL heuristic (gate/up interleaved) or a tuned FlyDSL row
+(FlyDSL or layout-v2 stage 2). Interleaved keys outside the FlyDSL heuristic and any
+other tuned row are declined back to the legacy code. Separated gate/up is declined
+too: legacy raises for it, as FlyDSL's fp8 stage 1 reads interleaved gate/up only and
+CK's MXFP8 module does not build.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See

@@ -6,9 +6,8 @@ Claims `fused_moe_` calls with `QuantType.per_1x32` and g1u1 fp4x2 weights on gf
 whose activations are fp8 (the `policy.py` choice or `quant_dtype_a`), Silu, Swiglu or
 SiTUv2, separated or interleaved gate/up, outside AITER_ONLINE_TUNE, without global
 scales, scatter, HERD routing, deterministic mode or registered presort. Today these
-resolve to the FlyDSL heuristic (gate/up interleaved), CK-Tile (Swiglu; split-K on
-preshuffled weights), CK 2-stage (Silu and SiTUv2 otherwise, unpadded), or a tuned
-FlyDSL, MXMOE or Opus row
+resolve to the FlyDSL heuristic (gate/up interleaved), CK-Tile (interleaved Swiglu),
+or a tuned FlyDSL, MXMOE or Opus row
 (FlyDSL, layout-v2, Opus or CK-Tile stage 2); legacy discards Opus rows for weights not
 both preshuffled, with expert_mask or a stage 2 bias, and MXMOE rows under EP that are
 BM16, not SiTUv2, or without a layout GEMM2. Interleaved keys outside the FlyDSL
@@ -19,7 +18,9 @@ todo 5.17; no shipped row wins a lookup with one), and any other tuned row are d
 back to the legacy code. Interleaved calls that legacy's grouped gfx1250 branch takes (a
 gfx1250 device, or AITER_USE_GROUPED_GEMM with gfx1250 named by the build variables or
 AITER_FORCE_GFX1250; both weight scales set, not expert_mask with `doweight_stage1` on
-tokens, and not AITER_DISABLE_GROUPED_A8W4=1; todo 5.26) are not claimed.
+tokens, and not AITER_DISABLE_GROUPED_A8W4=1; todo 5.26) are not claimed. Separated
+gate/up that no tuned row covers is declined too: legacy raises for it, as FlyDSL's fp8
+stage 1 reads interleaved gate/up only and CK has no kernel for it.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 Please do not modify this code without coordinating with the moev2 owners (@qli88). See

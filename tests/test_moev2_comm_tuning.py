@@ -760,7 +760,8 @@ def _brute_force(problem, group, seeds, axes, settings):
     return best
 
 
-def test_the_search_picks_a_runner_that_beats_the_ordinary_call():
+def test_the_search_picks_a_runner_that_beats_the_ordinary_call(monkeypatch):
+    _keep_gui_rows(monkeypatch)
     from aiter.moev2.tuning import comm_search
 
     problem = _problem(64, "rs")
@@ -913,7 +914,8 @@ def test_a_near_tie_goes_to_the_ordinary_call_unless_a_runner_wins_again(monkeyp
         assert f"failed: timed again: {reason}" in outcomes[0].notes
 
 
-def test_a_near_tie_times_at_most_the_kept_runner_sets_again():
+def test_a_near_tie_times_at_most_the_kept_runner_sets_again(monkeypatch):
+    _keep_gui_rows(monkeypatch)
     from aiter.moev2.tuning import collective, comm_search
 
     problem = _problem(64, "rs")
@@ -1013,7 +1015,8 @@ def test_this_gpu_models_shipped_runner_is_the_current_call(monkeypatch):
     assert "shipped mi355x winner at M=64: direct, 104.1663 us" in outcomes[0].notes
 
 
-def test_failing_runners_are_reported_per_family():
+def test_failing_runners_are_reported_per_family(monkeypatch):
+    _keep_gui_rows(monkeypatch)
     from aiter.moev2.tuning import comm_search
 
     outcomes = _tune(_problem(64, "rs"), _GroupFake(50.0, lambda spec: None))
@@ -1046,6 +1049,7 @@ def _write(path, rows):
 
 
 def test_the_plan_file_keeps_tp_rows_apart_from_local_ones(tmp_path, monkeypatch):
+    _keep_gui_rows(monkeypatch)
     from aiter.moev2 import envs
     from aiter.moev2.dispatch import tuned, tuned_plans, tuned_table
 
@@ -1154,6 +1158,7 @@ def _tuned_rs(m):
 
 
 def test_the_template_serves_the_plan_files_rows(tmp_path, monkeypatch, caplog):
+    _keep_gui_rows(monkeypatch)
     from aiter.moev2 import envs
     from aiter.moev2.dispatch import tuned, tuned_plans, tuned_table
     from aiter.moev2.segments import comm_fused as stage2_rs
@@ -1228,6 +1233,7 @@ def test_the_template_serves_the_plan_files_rows(tmp_path, monkeypatch, caplog):
 
 
 def test_a_tuner_row_with_the_shipped_runner_keeps_its_config(tmp_path, monkeypatch):
+    _keep_gui_rows(monkeypatch)
     from aiter.moev2 import envs
     from aiter.moev2.dispatch import tuned
     from aiter.moev2.tuning import comm_search
@@ -1253,6 +1259,7 @@ def test_a_tuner_row_runs_its_plan_where_the_local_row_declines(tmp_path, monkey
     """A bucket's tuner row runs its own plan: the local tuned row of the padded call
     (here one naming a kernel v2 does not have) has no say. The MXFP4 checks on which
     legacy discards a row still apply to the plan, and decline it."""
+    _keep_gui_rows(monkeypatch)
     from types import SimpleNamespace
 
     from aiter.moev2 import envs
@@ -1355,6 +1362,7 @@ def test_runtime_calls_run_the_cells_of_the_comm_row_with_their_runner(
 
 
 def test_runtime_calls_at_a_tuner_comm_row_go_to_legacy(tmp_path, monkeypatch):
+    _keep_gui_rows(monkeypatch)
     from types import SimpleNamespace
 
     from aiter.moev2 import envs
@@ -1492,6 +1500,7 @@ def test_tuned_window_runners_follow_the_mxfp8_fallback(monkeypatch):
 def test_tuned_rows_are_dropped_when_their_runner_set_does_not_fit(
     tmp_path, monkeypatch, caplog
 ):
+    _keep_gui_rows(monkeypatch)
     from aiter.moev2 import envs
     from aiter.moev2.dispatch import tuned
     from aiter.ops.flydsl import comm_fused_moe_host as host

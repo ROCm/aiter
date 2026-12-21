@@ -972,28 +972,31 @@ def _a16wi4_problem(activation=ActivationType.Silu, token=64, doweight=False, **
     return MoeProblem.from_legacy_key(*args, **kwargs, arch="gfx950", cu_num=256)
 
 
-def _a8w4_problem(activation=ActivationType.Silu, token=64, **kwargs):
+def _a8w4_problem(activation=ActivationType.Silu, token=64, arch="gfx950", **kwargs):
     args = (token, 7168, 256, 256, 8, dtypes.bf16, dtypes.fp8, dtypes.fp4x2)
     args += (QuantType.per_1x32, True, activation, False, 0, 0)
     kwargs.setdefault("is_shuffled", True)
-    return MoeProblem.from_legacy_key(*args, **kwargs, arch="gfx950", cu_num=256)
+    return MoeProblem.from_legacy_key(*args, **kwargs, arch=arch, cu_num=256)
 
 
-def test_a8w4_swiglu_ranks_flydsl_past_ck_tile_only_for_the_clamps_it_skips():
-    """Outside the FlyDSL fallback, an a8w4 Swiglu at the 7.0 CK-Tile builds in runs
-    CK-Tile or is declined, never FlyDSL; another clamp goes to FlyDSL."""
+_FP8_SEPARATED = "fp8 activations with separated gate/up (legacy raises)"
+
+
+def test_a8w4_swiglu_ranks_ck_tile_for_interleaved_and_declines_separated():
+    """An a8w4 Swiglu with gate and up interleaved runs CK-Tile, at any clamp; with
+    gate and up separated it has no kernel on gfx950: declined, and legacy raises."""
     from aiter.moev2.dispatch.ranking import _structures
-    from aiter.moev2.dispatch.ranking_table import (
-        CKTILE_2STAGE,
-        FLYDSL_2STAGE,
-        RANKING,
-    )
+    from aiter.moev2.dispatch.ranking_table import CKTILE_2STAGE, RANKING
 
     entry = next(e for e in RANKING if e.name == "a8w4_swiglu")
-    for limit, prefer in ((7.0, CKTILE_2STAGE), (3.0, FLYDSL_2STAGE)):
-        p = _a8w4_problem(ActivationType.Swiglu, token=16, swiglu_limit=limit)
+    for limit in (7.0, 3.0):
+        p = _a8w4_problem(
+            ActivationType.Swiglu, token=16, swiglu_limit=limit, **_interleaved()
+        )
         _, structures, legacy = entry.region_for(p)
-        assert (structures, legacy) == (_structures([prefer]), None), limit
+        assert (structures, legacy) == (_structures([CKTILE_2STAGE]), None), limit
+        p = _a8w4_problem(ActivationType.Swiglu, token=16, swiglu_limit=limit)
+        assert entry.region_for(p)[2] == _FP8_SEPARATED, limit
 
 
 def _mxfp8_problem(activation=ActivationType.Silu, token=64, **kwargs):
@@ -3053,7 +3056,8 @@ def test_a8w4_defaults_and_tuned_rows(monkeypatch):
         return resolver.resolve(problem, a8w4.SEGMENTS)
 
     # Gate and up interleaved: the FlyDSL heuristic with fp8 names (Silu, SiTUv2) and
-    # the CK-Tile gate-up kernel (Swiglu); separated, CK and CK-Tile.
+    # the CK-Tile gate-up kernel (Swiglu); separated, declined: legacy raises, CK having
+    # no kernel for it.
     interleaved = {"gate_mode": GateMode.INTERLEAVE, "gate_up_interleave": True}
     for activation in (ActivationType.Silu, ActivationType.Situv2):
         res = resolve(_a8w4_problem(activation, **interleaved))
@@ -3063,10 +3067,10 @@ def test_a8w4_defaults_and_tuned_rows(monkeypatch):
     res = resolve(_a8w4_problem(ActivationType.Swiglu, **interleaved))
     assert res.metadata.stage1.func.__name__ == "cktile_moe_stage1"
     assert res.metadata.stage1.keywords["split_k"] == 1 and res.metadata.block_m == 32
-    res = resolve(_a8w4_problem())
-    assert res.plan.structure()[0][2] == "ck.gemm1"
-    res = resolve(_a8w4_problem(ActivationType.Swiglu))
-    assert res.metadata.stage1.func.__name__ == "cktile_moe_stage1"
+    for activation in (ActivationType.Silu, ActivationType.Swiglu):
+        res = resolve(_a8w4_problem(activation))
+        assert res.plan is None, activation
+        assert res.declined.endswith(f": {_FP8_SEPARATED} is not ported"), res.declined
     # Tuned FlyDSL rows: a stage 1 quantizing to fp8, a layout GEMM2. Their "_gui"
     # stage 1 reads interleaved gate/up only, so legacy discards them for separated
     # gate and up, tagged or not.
@@ -3088,9 +3092,8 @@ def test_a8w4_defaults_and_tuned_rows(monkeypatch):
     assert res.metadata.stage1.keywords["out_dtype"] == "fp8"
     for separated in ({}, {"gate_up_interleave": False}):
         res = resolve(_a8w4_problem(**separated), row)
-        assert res.plan.source != "tuned"
-        assert res.plan.structure()[0][2] == "ck.gemm1", separated
-        assert any("reads interleave gate/up weights" in m for _, m in res.logs)
+        assert res.plan is None, separated
+        assert res.declined.endswith(f": {_FP8_SEPARATED} is not ported"), res.declined
     # Opus rows: the stage 2 launch from the row's sort block_m; legacy discards them for
     # weights not both preshuffled or with expert_mask.
     opus = {
@@ -3105,7 +3108,7 @@ def test_a8w4_defaults_and_tuned_rows(monkeypatch):
     assert res.metadata.stage2.keywords["launch"].sort_block_m == 64
     assert res.metadata.fuse_quant == "fp8" and not res.metadata.skip_inter_quant
     for kwargs in ({"opus_weights_shuffled": False}, {"is_ep": True}):
-        res = resolve(_a8w4_problem(**kwargs), opus)
+        res = resolve(_a8w4_problem(**interleaved, **kwargs), opus)
         assert res.plan.source != "tuned"
         assert any("Opus" in m for _, m in res.logs), kwargs
     # A `cktile_*` kernelName1 (legacy: ASM stage 1 under that name, todo 5.17, or a
@@ -3142,7 +3145,7 @@ def test_a8w4_defaults_and_tuned_rows(monkeypatch):
         assert res.metadata.stage1.keywords["kernelName1"] == row["kernelName1"]
         assert res.metadata.prequant is prequantized
     p = MoeProblem.from_legacy_key(
-        *shape, is_shuffled=True, is_ep=True, arch="gfx950", cu_num=256
+        *shape, is_shuffled=True, is_ep=True, **interleaved, arch="gfx950", cu_num=256
     )
     for row, reason in (
         (mxmoe, "BM16 MXMOE is not supported under EP yet"),
@@ -3250,7 +3253,7 @@ def test_mxfp8_defaults_and_tuned_rows(monkeypatch):
 
     # The FlyDSL heuristic (gate/up interleaved: its "_gui" stage 1 reads no other
     # layout) adds the Swiglu bias with fp8 weights too; gate and up separated, w1
-    # tagged as not interleaved or not, CK.
+    # tagged as not interleaved or not, declined: legacy raises.
     for activation in (ActivationType.Silu, ActivationType.Swiglu):
         res = resolve(
             _mxfp8_problem(
@@ -3265,11 +3268,8 @@ def test_mxfp8_defaults_and_tuned_rows(monkeypatch):
     for layout in ({}, {"gate_up_interleave": False}):
         for activation in (ActivationType.Silu, ActivationType.Swiglu):
             res = resolve(_mxfp8_problem(activation, **layout))
-            assert res.plan.structure()[0][2:] == (
-                "ck.gemm1",
-                "quant.inter",
-                "ck.gemm2",
-            ), layout
+            assert res.plan is None, layout
+            assert res.declined.endswith(f": {_FP8_SEPARATED} is not ported"), layout
     # Tuned rows (GLM5, MiniMax-M3): a stage 1 quantizing to fp8 into a layout GEMM2 or
     # a FlyDSL stage 2; the tuned rule adds no Swiglu bias with fp8 weights. Like the
     # heuristic, their "_gui" stage 1 takes interleaved gate/up only.
@@ -3287,8 +3287,8 @@ def test_mxfp8_defaults_and_tuned_rows(monkeypatch):
     assert not res.metadata.has_bias and not res.metadata.stage2_has_bias
     for separated in ({}, {"gate_up_interleave": False}):
         res = resolve(_mxfp8_problem(ActivationType.Swiglu, **separated), row)
-        assert res.plan.source != "tuned", separated
-        assert any("reads interleave gate/up weights" in m for _, m in res.logs)
+        assert res.plan is None, separated
+        assert res.declined.endswith(f": {_FP8_SEPARATED} is not ported"), separated
     row = {
         **row,
         "kernelName1": "flydsl_moe1_afp8_wfp8_bf16_t32x64x256_w2_gui_fp8",
@@ -6430,33 +6430,32 @@ def test_cktile_param_space_lists_what_legacy_runs():
     assert {(p["kernel"], p["block_m"]) for p in gemm2.param_space(interleaved)} == (
         stage2
     )
-    for p in (_a8w4(), _a8w4(ActivationType.Silu, **_interleaved())):
-        assert gemm1.param_space(p) == ()
-        assert {(q["kernel"], q["block_m"]) for q in gemm2.param_space(p)} == stage2
+    p = _a8w4(ActivationType.Silu, **_interleaved())
+    assert gemm1.param_space(p) == ()
+    assert {(q["kernel"], q["block_m"]) for q in gemm2.param_space(p)} == stage2
 
 
-def test_cktile_param_space_lists_the_split_k_branch_without_gate_up_interleave():
+def test_cktile_lists_nothing_for_fp8_activations_with_separated_gate_up():
+    """On gfx950 legacy raises for fp8 activations with gate/up FlyDSL's fp8 stage 1
+    does not read, where its CK-Tile split-K branch used to take them: CK-Tile lists
+    neither stage for them and declines their alias rows."""
     from moe_dispatch.keys import _variant_kwargs
 
     from aiter.moev2.segments import ck_tile
 
-    gemm1 = ck_tile.CktileGemm1()
+    gemm1, gemm2 = ck_tile.CktileGemm1(), ck_tile.CktileGemm2()
     standard = _variant_kwargs("standard", ActivationType.Swiglu)
-    # FlyDSL's fp8 stage 1 reads interleaved gate/up only, so CK-Tile takes this layout.
-    assert gemm1.param_space(_a8w4(**standard)) == (
-        Params(block_m=16, kernel=kernel_names.CKTILE_ALIAS, ksplit=0),
-    )
     interleave_gate = {**_interleaved(), "gate_up_interleave": False}
-    tiers = ((64, 16), (2047, 16), (2048, 32), (16383, 32), (16384, 64), (20000, 64))
-    for token, block_m in tiers:
-        for p in (_a8w4(doweight=True, **standard), _a8w4(**interleave_gate)):
-            p = dataclasses.replace(p, shape=dataclasses.replace(p.shape, m=token))
-            (params,) = gemm1.param_space(p)
-            assert params == ck_tile.cktile_a8w4_split_k_stage1(token)
-            assert params["kernel"] == kernel_names.CKTILE_ALIAS
-            assert params["block_m"] == block_m
-            branch = ck_tile.cktile_branch(p, params["ksplit"], tuned_row=True)
-            assert branch.block_m == block_m and branch.options["split_k"] == 2
+    alias = {"kernelName1": kernel_names.CKTILE_ALIAS}
+    alias["kernelName2"] = kernel_names.CKTILE_ALIAS
+    for p in (
+        _a8w4(),
+        _a8w4(**standard),
+        _a8w4(doweight=True, **standard),
+        _a8w4(**interleave_gate),
+    ):
+        assert gemm1.param_space(p) == gemm2.param_space(p) == ()
+        assert gemm1.declines_row(p, alias).endswith("(legacy raises)")
 
 
 def test_cktile_param_space_lists_none_where_dispatch_discards_the_row():

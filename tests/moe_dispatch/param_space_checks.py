@@ -918,6 +918,10 @@ def known_difference(family, info, raised):
             and _ck_activation_unmapped(info)
         ):
             return Known(f"legacy raises: CK maps no {_activation(info)} (todo 5.46)")
+        if isinstance(raised, ValueError) and "gate/up-interleaved preshuffled w1" in (
+            str(raised)
+        ):
+            return Known("legacy raises: fp8 activations with separated gate/up")
         return None
     if gfx == "gfx1201":
         return Known("gfx1201: no v2 path (todo 1b.2)")

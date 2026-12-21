@@ -254,6 +254,10 @@ def legacy_decline(path, key, declined=None):
             # named 2-stage branch", which `compare()` checks against the
             # golden record's own "error" field instead.
             return None
+        if legacy.endswith("(legacy raises)"):
+            # Legacy raises where this region hands the problem back; compare()
+            # checks the golden record's "error" field, as above.
+            return None
         # An unlisted branch matches no stage 1: compare() reports it.
         return reason, _LEGACY_2STAGE.get(legacy, ())
     return None
