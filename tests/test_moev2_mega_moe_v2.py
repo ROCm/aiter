@@ -28,6 +28,7 @@ requires_mori = pytest.mark.skipif(not HAS_MORI, reason="needs mori")
 import flydsl.expr as fx
 from moe_dispatch.differential import moev2_mode
 
+from aiter.aot.flydsl import mega_moe as aot
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.moev2 import engine as eng
 from aiter.moev2 import paths
@@ -174,6 +175,8 @@ class _Fake(legacy.MegaMoEV2):
         self.model_dim, self.inter_dim, self.topk = model, INTER, topk
         self._a_dtype = "fp4" if quant == "a4w4" else "fp8"
         self._s1_fixed_slot = plan.fixed_slot_dispatch
+        self.post_gemm2_rmsnorm, self.w1_gate_up_separated = False, False
+        self._m31_full_a4w4 = False
         self._small_m_runtimes = [
             _Small(self.log, m, ready) for m in plan.small_m_mtprs
         ]
@@ -211,7 +214,9 @@ class _Fake(legacy.MegaMoEV2):
              prepared)
         )  # fmt: skip
 
-    def _run_stage2(self, run_tokens, stream, slice_output, config, combine_ids=None):
+    def _run_stage2(
+        self, run_tokens, stream, slice_output, config, combine_ids=None, post_norm=None
+    ):
         self.log.append(
             ("stage2", run_tokens, _value(stream), slice_output, config,
              _value(combine_ids))
@@ -355,6 +360,13 @@ CASES = {
         {"max_tokens": 100, "env": "0"},
         True,
     ),
+    "norm weight without the norm": (
+        "routed",
+        {},
+        7,
+        {"max_tokens": 600, "post_gemm2_rms_weight": torch.ones(MODEL).bfloat16()},
+        False,
+    ),
 }
 
 
@@ -400,6 +412,11 @@ PREQUANT = {
     "staged only, max_tokens": ("compact", 6, {"max_tokens": 100}),
     "too many tokens": ("fixed", 129, {}),
     "max_tokens below the rows": ("routed", 6, {"max_tokens": 5}),
+    "norm weight without the norm": (
+        "routed",
+        6,
+        {"max_tokens": 700, "post_gemm2_rms_weight": torch.ones(MODEL).bfloat16()},
+    ),
 }
 
 
@@ -458,6 +475,19 @@ def test_off_gfx950_stays_legacy(streams, monkeypatch):
     with moev2_mode(path.NAME), mock.patch.object(path, "run", runs.append):
         mega.forward(x, wts, ids)
     assert runs == [] and mega.log[-1][0] == "stage2"
+
+
+def test_post_norm_stays_legacy(streams):
+    """The path has no post-GEMM2 RMSNorm: a norm instance runs legacy."""
+    x, wts, ids = _inputs(3)
+    mega = INSTANCES["fixed"]()
+    mega.post_gemm2_rmsnorm, mega._unit_wts = True, torch.ones(mega.mtpr, TOPK)
+    streams.log = mega.log
+    weight = torch.ones(MODEL, dtype=torch.bfloat16)
+    with moev2_mode(path.NAME), mock.patch.object(paths, "route_to_v2") as route:
+        mega.forward(x, wts, ids, post_gemm2_rms_weight=weight)
+    route.assert_not_called()
+    assert mega.log[-1][0] == "stage2"
 
 
 def test_hook_passes_every_argument(streams):
@@ -554,18 +584,24 @@ def device(monkeypatch):
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
 
 
+def _plan_routes(plans, plan, mtpr):
+    """The `route` each bucket's plan names, checked against the bundle plan's route for its max_tokens."""
+    routes = {
+        b: p.description.split("route=")[1].split(",")[0] for b, p in plans.items()
+    }
+    for b, route in routes.items():
+        kind, capacity = plan.route_for(min(b, mtpr))
+        assert route == f"{kind}:{capacity}", (b, route)
+    return routes
+
+
 def test_template_plans(device):
     template = _v4_template(8192, routed=True)
     plan = template.bundle_plan()
     assert plan.small_m_mtprs == (256, 512) and plan.large_m
     assert not plan.fixed_slot_dispatch
     plans = {b: template.resolve(b, False) for b in eng.buckets(8192)}
-    routes = {
-        b: p.description.split("route=")[1].split(",")[0] for b, p in plans.items()
-    }
-    for b, route in routes.items():
-        kind, capacity = plan.route_for(min(b, 8192))
-        assert route == f"{kind}:{capacity}", (b, route)
+    routes = _plan_routes(plans, plan, 8192)
     assert routes[1] == "small_m:256" and routes[8192] == "large_m:8192"
     assert {routes[b] for b in plans if 256 < b <= 512} == {"small_m:512"}
     assert plans[1].stateful[0] is plans[8192].stateful[0]
@@ -653,6 +689,53 @@ def test_template_fused_routes_on_the_v41_flash_ep8_layouts(
     assert f"route={above}" in template.resolve(top + 1, False).description
     assert "route=small_m:256" in template.resolve(1, False).description
     assert f"route=small_m:{top}" in template.resolve(top, False).description
+
+
+@pytest.mark.parametrize("world", [8, 4])
+def test_template_builds_no_small_input_route_on_a_large_input_only_layout(
+    device, world
+):
+    """Muse Spark A4W4 has only the large-input kernel."""
+    template = path.MegaMoEV2Template(
+        _meta_weights(256 // world, model=4096, inter=4096),
+        world_size=world,
+        model_dim=4096,
+        inter_dim=4096,
+        experts=256,
+        topk=8,
+        max_tokens_per_rank=2048,
+        quant="a4w4",
+        routed=True,
+    )
+    plan = template.bundle_plan()
+    assert plan.small_m_mtprs == () and plan.large_m
+    for tokens in (1, 512, 2048):
+        assert "route=large_m:2048" in template.resolve(tokens, False).description
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        seg_mod.MegaV2Spec(8, 4096, 4096, 256, 8, "a4w4", 2048, routed=True),
+        seg_mod.MegaV2Spec(4, 4096, 4096, 256, 8, "a4w4", 2048, routed=True),
+    ],
+    ids=["muse-spark-ep8", "muse-spark-ep4"],
+)
+def test_the_spec_plans_what_the_constructor_builds(spec):
+    """The spec's plan matches the constructor's (dry run); needs no mori."""
+    from aiter.aot.flydsl.dry_run import dry_run
+
+    weights = _meta_weights(
+        spec.experts // spec.world_size, model=spec.model_dim, inter=spec.inter_dim
+    )
+    dev = torch.device("cuda", 0)
+    with dry_run("gfx950", 256), seg_mod._counting_shmem(dev, []):
+        fake = [
+            torch.empty(t.shape, dtype=t.dtype, device=dev)
+            for t in (weights.w1, weights.w1_scale, weights.w2, weights.w2_scale)
+        ]
+        built = seg_mod._build(spec, 0, *fake)._bundle_plan
+    assert built == spec.bundle_plan("gfx950", 256)
 
 
 @pytest.mark.parametrize(
@@ -928,6 +1011,75 @@ def test_prepare_refuses_an_instance_unlike_the_plans(streams, device, monkeypat
     )
     with pytest.raises(Exception, match="the plans were resolved for"):
         _engine(template, [], small=(256,))
+
+
+# EP8 Kimi-K3 (a FUSED_ONLY_LAYOUTS layout): top-16, SiTUv2.
+K3_TEMPLATE = {
+    "world_size": 8,
+    "model_dim": 3584,
+    "inter_dim": 3072,
+    "experts": 896,
+    "topk": 16,
+    "act": aot.K3_ACT,
+    "situ_beta": aot.K3_SITU_BETA,
+    "situ_linear_beta": aot.K3_SITU_LINEAR_BETA,
+    "routed": True,
+}
+
+
+@pytest.mark.parametrize("mtpr", [8192, 16384, 32768])
+def test_template_k3_routes_are_fused(device, mtpr):
+    """On EP8 Kimi-K3 each bucket's plan names a fused route (K3 takes no staged
+    route): the small-input route up to 512 tokens, above it the large-input route at
+    the instance capacity."""
+    template = path.MegaMoEV2Template(
+        _meta_weights(112, model=3584, inter=3072),
+        max_tokens_per_rank=mtpr,
+        **K3_TEMPLATE,
+    )
+    plan = template.bundle_plan()
+    assert plan.large_m and plan.fused_only
+    plans = {b: template.resolve(b, False) for b in eng.buckets(mtpr)}
+    for b, route in _plan_routes(plans, plan, mtpr).items():
+        if b <= 512:
+            assert route == f"small_m:{256 if b <= 256 else 512}", b
+        else:
+            assert route == f"large_m:{mtpr}", b
+
+
+def test_template_k3_unrouted_small_m_matches_the_instance(device):
+    """An EP8 Kimi-K3 template without `routed` but with pinned small-input capacities
+    is a fused_only plan (fused routes, no staged route): its buckets pass no
+    max_tokens, and their route is the instance's for a call without max_tokens
+    (`route_for_call`), the small-input route, not the staged one."""
+    template = path.MegaMoEV2Template(
+        _meta_weights(112, model=3584, inter=3072),
+        max_tokens_per_rank=512,
+        small_m_mtprs=(512,),
+        **{**K3_TEMPLATE, "routed": False},
+    )
+    plan = template.bundle_plan()
+    assert plan.fused_only and not plan.large_m
+    assert plan.route_for_call(None) == (cfg.ROUTE_SMALL_M, 512)
+    plans = {b: template.resolve(b, False) for b in eng.buckets(512)}
+    assert set(_plan_routes(plans, plan, 512).values()) == {"small_m:512"}
+
+
+def test_engine_builds_the_k3_plan(streams, device, monkeypatch):
+    """The segment constructs the EP8 Kimi-K3 instance the plans were resolved for, so
+    prepare succeeds."""
+    monkeypatch.setattr("torch.distributed.all_gather_object", _gather)
+    template = path.MegaMoEV2Template(
+        _cpu_weights(112, 3584, 3072),
+        max_tokens_per_rank=2048,
+        **K3_TEMPLATE,
+    )
+    built = []
+    engine = _engine(template, built)
+    (mega,) = built
+    assert mega._bundle_plan == template.bundle_plan()
+    assert mega._bundle_plan.large_m and mega._bundle_plan.fused_only
+    engine.release()
 
 
 def test_template_checks_the_weights_against_the_geometry():
