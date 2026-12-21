@@ -142,6 +142,8 @@ def run_gemm_flydsl(x, weight_shuffle, x_scale, w_scale, out, kernel_id, k_split
         ki.lds_stage,
         ki.enable_scheduler,
         split_k=k_split,
+        xtile_prefetch=ki.xtile_prefetch,
+        xtile_tail=ki.xtile_tail,
     )
     return out
 

@@ -725,6 +725,17 @@ def _check_preshuffle_split_capacity(
         )
 
 
+def _preshuffle_row_block(m: int, n: int, k: int, a_bytes: int, out_bytes: int) -> int:
+    """Rows one preshuffle launch takes: at most PRESHUFFLE_M_MAX, and few
+    enough that its A and C stay below the 4 GiB flat-buffer limit."""
+    limit = PRESHUFFLE_FLAT_BUFFER_LIMIT_BYTES - 1
+    return min(
+        PRESHUFFLE_M_MAX,
+        limit // max(1, n * out_bytes),
+        limit // max(1, k * a_bytes),
+    )
+
+
 def flydsl_preshuffle_gemm_a8(
     XQ: Tensor,
     WQ: Tensor,
@@ -740,8 +751,78 @@ def flydsl_preshuffle_gemm_a8(
     lds_stage: int = 2,
     enable_scheduler: bool = True,
     split_k: int = 1,
+    xtile_prefetch: int = 0,
+    xtile_tail: int = 0,
 ) -> Tensor:
-    """Compile and run FlyDSL preshuffle GEMM, optionally with fp32 split-K."""
+    """Compile and run FlyDSL preshuffle GEMM, optionally with fp32 split-K.
+
+    An M past PRESHUFFLE_M_MAX, or an A or C past the 4 GiB flat-buffer limit,
+    runs as consecutive launches over row blocks: rows are independent, so a
+    block is the same GEMM on fewer tokens. Such a call drops split-K, whose
+    fp32 workspace is sized for decode M.
+    """
+    m, k = XQ.shape[0], XQ.shape[-1]
+    n = WQ.shape[0]
+    block = _preshuffle_row_block(m, n, k, XQ.element_size(), Out.element_size())
+    tile = (tile_m, tile_n, tile_k, use_async_copy, waves_per_eu, xcd_swizzle)
+    if m <= block or block < 1:
+        _flydsl_preshuffle_gemm_a8_block(
+            XQ,
+            WQ,
+            x_scale,
+            w_scale,
+            Out,
+            *tile,
+            lds_stage=lds_stage,
+            enable_scheduler=enable_scheduler,
+            split_k=split_k,
+            xtile_prefetch=xtile_prefetch,
+            xtile_tail=xtile_tail,
+        )
+        return Out
+    x_scales = x_scale.reshape(-1)
+    if x_scales.numel() != m:
+        raise ValueError(
+            f"[FlyDSL] per-token x_scale must have M={m} elements, got "
+            f"{tuple(x_scale.shape)}"
+        )
+    for s in range(0, m, block):
+        e = min(m, s + block)
+        _flydsl_preshuffle_gemm_a8_block(
+            XQ[s:e],
+            WQ,
+            x_scales[s:e],
+            w_scale,
+            Out[s:e],
+            *tile,
+            lds_stage=lds_stage,
+            enable_scheduler=enable_scheduler,
+            split_k=1,
+            xtile_prefetch=xtile_prefetch,
+            xtile_tail=xtile_tail,
+        )
+    return Out
+
+
+def _flydsl_preshuffle_gemm_a8_block(
+    XQ: Tensor,
+    WQ: Tensor,
+    x_scale: Tensor,
+    w_scale: Tensor,
+    Out: Tensor,
+    tile_m: int,
+    tile_n: int,
+    tile_k: int,
+    use_async_copy: int = 0,
+    waves_per_eu: int = 0,
+    xcd_swizzle: int = 0,
+    lds_stage: int = 2,
+    enable_scheduler: bool = True,
+    split_k: int = 1,
+    xtile_prefetch: int = 0,
+    xtile_tail: int = 0,
+) -> Tensor:
+    """One preshuffle launch: M within PRESHUFFLE_M_MAX."""
     from aiter.utility import dtypes
 
     m, k = XQ.shape[0], XQ.shape[-1]
@@ -813,6 +894,10 @@ def flydsl_preshuffle_gemm_a8(
         "lds_stage": int(lds_stage),
         "split_k": int(split_k),
     }
+    if xtile_prefetch:
+        # Only in the key when set, so every other launcher keeps its AOT key.
+        compile_kwargs["xtile_prefetch"] = int(xtile_prefetch)
+        compile_kwargs["xtile_tail"] = int(xtile_tail)
 
     def _as_i8(t):
         return t.view(torch.int8) if "float8" in str(t.dtype) else t

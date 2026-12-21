@@ -41,6 +41,15 @@ def test_preshuffle_flat_buffers_stay_below_4gib():
         _check_preshuffle_flat_buffer_capacity(16, 65536, 65536, 1, 1, 2)
 
 
+def test_preshuffle_row_block_size():
+    """Rows per launch when the launcher splits M: PRESHUFFLE_M_MAX, or fewer
+    when a block's bf16 C would reach 4 GiB (N=57344: 37449 rows)."""
+    from aiter.ops.flydsl.gemm_kernels import _preshuffle_row_block
+
+    assert _preshuffle_row_block(65537, 6144, 7168, 1, 2) == 65536
+    assert _preshuffle_row_block(65537, 57344, 8192, 1, 2) == 37449
+
+
 @pytest.mark.parametrize(
     "m, n, k, kernel_name, backend",
     [
@@ -87,8 +96,10 @@ def test_flydsl_bpreshuffle_row_falls_back_to_ck_above_m_max(
         seen.append("ck")
         return Y
 
-    # gfx1250 routes every kernel name to its WMMA backend before the M-limit check.
-    monkeypatch.setattr(gemm_mod, "get_gfx", lambda: "gfx950")
+    # gfx942 keeps the CK fallback; gfx950 runs these rows on FlyDSL alone (see
+    # test_gfx950_launcher_reject_rows_match_reference), and gfx1250
+    # routes every kernel name to its WMMA backend before the M-limit check.
+    monkeypatch.setattr(gemm_mod, "get_gfx", lambda: "gfx942")
     monkeypatch.setattr(gemm_kernels, "flydsl_preshuffle_gemm_a8", fake_flydsl)
     monkeypatch.setattr(gemm_mod, "gemm_a8w8_bpreshuffle_ck", fake_ck)
 
@@ -138,7 +149,9 @@ def test_flydsl_bpreshuffle_split_k_falls_back_to_ck_when_k_not_divisible(
         seen.append("ck")
         return Y
 
-    monkeypatch.setattr(gemm_mod, "get_gfx", lambda: "gfx950")
+    # The CK fallback is gfx942's; gfx950 is covered by
+    # test_gfx950_launcher_reject_rows_match_reference.
+    monkeypatch.setattr(gemm_mod, "get_gfx", lambda: "gfx942")
     monkeypatch.setattr(
         gemm_kernels,
         "flydsl_preshuffle_gemm_a8",
@@ -152,6 +165,66 @@ def test_flydsl_bpreshuffle_split_k_falls_back_to_ck_when_k_not_divisible(
 
     assert seen == [backend]
     assert got is out
+
+
+def _record_gfx950_launches(monkeypatch):
+    """Pin dispatch to gfx950, record each FlyDSL preshuffle kernel launch as
+    (rows, (tile_m, tile_n, tile_k), split_k, (xtile_prefetch, xtile_tail))
+    without running it, and fail on any CK call."""
+    from aiter.ops.flydsl import gemm_kernels
+
+    launches = []
+
+    def fake_block(XQ, WQ, x_scale, w_scale, Out, tm, tn, tk, *args, **kwargs):
+        assert XQ.shape[0] == Out.shape[0] == x_scale.numel()
+        xtile = (kwargs.get("xtile_prefetch", 0), kwargs.get("xtile_tail", 0))
+        launches.append((XQ.shape[0], (tm, tn, tk), kwargs.get("split_k", 1), xtile))
+
+    def no_ck(*args, **kwargs):
+        raise AssertionError("gfx950 gemm_a8w8_bpreshuffle must not reach CK")
+
+    monkeypatch.setattr(gemm_mod, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(gemm_kernels, "_flydsl_preshuffle_gemm_a8_block", fake_block)
+    monkeypatch.setattr(gemm_mod, "gemm_a8w8_bpreshuffle_ck", no_ck)
+    monkeypatch.setattr(gemm_mod, "gemm_a8w8_bpreshuffle_cktile", no_ck)
+    return launches
+
+
+def _meta_operands(m, n, k, out_dtype=torch.bfloat16):
+    return (
+        torch.empty((m, k), device="meta", dtype=dtypes.fp8),
+        torch.empty((n, k), device="meta", dtype=dtypes.fp8),
+        torch.empty((m, 1), device="meta", dtype=torch.float32),
+        torch.empty((n, 1), device="meta", dtype=torch.float32),
+        torch.empty((m, n), device="meta", dtype=out_dtype),
+    )
+
+
+def test_gfx950_8wave_fp16_out_uses_preshuffle(monkeypatch):
+    """The 8-wave kernel writes bf16 only; on gfx950 an fp16 call on an 8-wave
+    row runs the FlyDSL preshuffle default instead (CK took it before)."""
+    launches = _record_gfx950_launches(monkeypatch)
+    m, n, k = 256, 512, 1024
+    row = {"kernelName": "flydsl_bpreshuffle_8w_256x256x128_F8_F8_B16_2x4"}
+    args = _meta_operands(m, n, k, torch.float16)
+
+    gemm_mod.gemm_a8w8_bpreshuffle_flydsl(*args, row, None)
+
+    assert [launch[0] for launch in launches] == [m]
+
+
+def test_gfx950_xtile_row_passes_prefetch_to_launch(monkeypatch):
+    """An _xpPxT row reaches the launch with its prefetch depth and tail; a
+    name parsed without them would still compute right, only slower."""
+    launches = _record_gfx950_launches(monkeypatch)
+    m, n, k = 72, 4096, 4096
+    row = {
+        "kernelName": "flydsl_bpreshuflle_80x64x256_F8_F8_B16_1x0x0x2_default_xp3x3_ks4"
+    }
+
+    gemm_mod.gemm_a8w8_bpreshuffle_flydsl(*_meta_operands(m, n, k), row, None)
+
+    assert launches == [(m, (80, 64, 256), 4, (3, 3))]
 
 
 def test_two_wave_vgpr_estimate_uses_128_threads():
@@ -287,6 +360,8 @@ def test_gemm_a8w8_bpreshuffle_pads_activation_for_untuned_cktile(monkeypatch):
     def fake_ck(*args, **kwargs):
         raise AssertionError("padded-K untuned fallback should use CKTile")
 
+    # The untuned CK/CKTile fallback is gfx942's; gfx950 runs FlyDSL (below).
+    monkeypatch.setattr(gemm_mod, "get_gfx", lambda: "gfx942")
     monkeypatch.setattr(gemm_mod, "get_GEMM_config_with_quant_type", fake_config)
     monkeypatch.setattr(gemm_mod, "gemm_a8w8_bpreshuffle_cktile", fake_cktile)
     monkeypatch.setattr(gemm_mod, "gemm_a8w8_bpreshuffle_ck", fake_ck)
@@ -383,10 +458,13 @@ def test_cktile_pad_k_to_off_warp_tile(monkeypatch, pad_k_to):
     must match the reference over the logical K."""
     if get_gfx() not in SUPPORTED_GFX:
         pytest.skip(f"CKTile bpreshuffle is not built for {get_gfx()}")
-    # A tuned row for this shape would move it off the default CKTile kernel.
+    # A tuned row for this shape would move it off the default CKTile kernel,
+    # and dispatch as gfx942: gfx950 has no CKTile fallback (see
+    # test_gfx950_k_not_multiple_of_128).
     monkeypatch.setattr(
         gemm_mod, "get_GEMM_config_with_quant_type", lambda *args, **kwargs: None
     )
+    monkeypatch.setattr(gemm_mod, "get_gfx", lambda: "gfx942")
     m, n, k = 32, 4096, 340
     xq, x_scale, wq, w_scale = _fp8_operands(m, n, k)
     wq_padded = shuffle_weight(wq, layout=(16, 16), pad_k_to=pad_k_to)
@@ -402,6 +480,51 @@ def test_cktile_pad_k_to_off_warp_tile(monkeypatch, pad_k_to):
     ref = run_torch(xq, x_scale, wq, w_scale)
     err = checkAllclose(ref.float(), out.float(), rtol=1e-2, atol=1e-2)
     assert err == 0, err
+
+
+@pytest.mark.parametrize(
+    "m, k, pad_k_to",
+    [
+        # CK refused both K.
+        (1, 96, None),
+        (300, 96, None),
+        (1, 7232, None),
+        (300, 7232, None),
+        # Weight padded to K=352 for an activation of K=340.
+        (32, 340, 32),
+    ],
+)
+def test_gfx950_k_not_multiple_of_128(monkeypatch, m, k, pad_k_to):
+    """A weight K that is not a multiple of 128 still runs on gfx950 without
+    CK: the op zero-pads the (16, 16)-preshuffled weight and the activation to
+    the next multiple of 128. Checked against the reference over the logical K
+    through both the allocating and the _out op."""
+    if get_gfx() != "gfx950":
+        pytest.skip("gfx950 serves gemm_a8w8_bpreshuffle from FlyDSL alone")
+
+    def no_ck(*args, **kwargs):
+        raise AssertionError("gfx950 gemm_a8w8_bpreshuffle must not reach CK")
+
+    monkeypatch.setattr(
+        gemm_mod, "get_GEMM_config_with_quant_type", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(gemm_mod, "gemm_a8w8_bpreshuffle_ck", no_ck)
+    monkeypatch.setattr(gemm_mod, "gemm_a8w8_bpreshuffle_cktile", no_ck)
+    n = 1024
+    xq, x_scale, wq, w_scale = _fp8_operands(m, n, k)
+    if pad_k_to is None:
+        wq_shuffled = shuffle_weight(wq, layout=(16, 16))
+    else:
+        wq_shuffled = shuffle_weight(wq, layout=(16, 16), pad_k_to=pad_k_to)
+    out = gemm_mod.gemm_a8w8_bpreshuffle(
+        xq, wq_shuffled, x_scale, w_scale, dtype=dtypes.bf16
+    )
+    ref = run_torch(xq, x_scale, wq, w_scale)
+    err = checkAllclose(ref.float(), out.float(), rtol=1e-2, atol=1e-2)
+    assert err == 0, err
+    out2 = torch.empty_like(out)
+    gemm_mod.gemm_a8w8_bpreshuffle_out(out2, xq, wq_shuffled, x_scale, w_scale)
+    assert torch.equal(out2, out)
 
 
 @pytest.mark.parametrize("k", [704, 768])
@@ -515,12 +638,12 @@ _UNTUNED_CASES = [
 _PADDED_K_CASES = {
     ("gfx950", 256): _UNTUNED_CASES
     + [
-        ("ck-logical-k", ("ck", False), (1, 64, 4096, 4224)),
-        ("ck-splitk-logical-k", ("ck", True), (4, 64, 4096, 4224)),
-        ("cktile-logical-k", ("cktile", False), (1, 1536, 128, 256)),
-        ("ck-padded-k-row", ("ck", False), (32, 384, 7040, 7168)),
-        ("cktile-padded-k-row", ("cktile", False), (2048, 384, 7040, 7168)),
-        ("flydsl-padded-k-row", ("flydsl", False), (512, 384, 7040, 7168)),
+        # The logical-K 16x32x1024 row does not divide K_w=4224, so the shape's
+        # FlyDSL default kernel runs.
+        ("flydsl-logical-k-default-kernel", ("flydsl", False), (1, 64, 4096, 4224)),
+        ("flydsl-k128-logical-k", ("flydsl", False), (1, 1536, 128, 256)),
+        ("flydsl-splitk-padded-k-row", ("flydsl", True), (32, 384, 7040, 7168)),
+        ("flydsl-padded-k-row", ("flydsl", False), (2048, 384, 7040, 7168)),
     ],
     # The 304-CU gfx942 table has no fp8 rows, so only the untuned fallback runs.
     ("gfx942", 304): _UNTUNED_CASES,
@@ -564,8 +687,10 @@ def test_gemm_a8w8_bpreshuffle_padded_k_matches_reference(device, backend, mnk):
 
 
 # (case id, tuned FlyDSL kernelName, (m, n, k, w_k)) per (gfx, cu_num) table: Kimi-K3
-# FlyDSL rows the launcher rejects, so gemm_a8w8_bpreshuffle_flydsl hands them to CK.
-_FLYDSL_CK_FALLBACK_CASES = {
+# FlyDSL rows a single preshuffle launch cannot take. gfx950 has no CK fallback:
+# the launcher runs the M past PRESHUFFLE_M_MAX over row blocks, and the K the
+# row's split-K does not divide runs the shape's FlyDSL default kernel.
+_FLYDSL_LAUNCHER_REJECT_CASES = {
     ("gfx950", 256): [
         # M=65537 > PRESHUFFLE_M_MAX takes the M=8192 row through padded-M lookup.
         (
@@ -585,14 +710,18 @@ _FLYDSL_CK_FALLBACK_CASES = {
 
 @pytest.mark.parametrize(
     "device,kernel_name,mnk",
-    [(dev, *c[1:]) for dev, cases in _FLYDSL_CK_FALLBACK_CASES.items() for c in cases],
+    [
+        (dev, *c[1:])
+        for dev, cases in _FLYDSL_LAUNCHER_REJECT_CASES.items()
+        for c in cases
+    ],
     ids=[
         f"{gfx}-cu{cu}-{c[0]}"
-        for (gfx, cu), cases in _FLYDSL_CK_FALLBACK_CASES.items()
+        for (gfx, cu), cases in _FLYDSL_LAUNCHER_REJECT_CASES.items()
         for c in cases
     ],
 )
-def test_gemm_a8w8_bpreshuffle_flydsl_ck_fallback_matches_reference(
+def test_gfx950_launcher_reject_rows_match_reference(
     monkeypatch, device, kernel_name, mnk
 ):
     if (get_gfx(), get_cu_num()) != device:
@@ -608,44 +737,44 @@ def test_gemm_a8w8_bpreshuffle_flydsl_ck_fallback_matches_reference(
     ), f"M={m} N={n} K={k} no longer selects {kernel_name}; pick another row"
 
     seen = []
-    ck, flydsl = (
-        gemm_mod.gemm_a8w8_bpreshuffle_ck,
-        gemm_kernels.flydsl_preshuffle_gemm_a8,
-    )
+    flydsl = gemm_kernels.flydsl_preshuffle_gemm_a8
 
-    def record_ck(*args, **kwargs):
-        seen.append("ck")
-        return ck(*args, **kwargs)
+    def no_ck(*args, **kwargs):
+        raise AssertionError("gfx950 gemm_a8w8_bpreshuffle must not reach CK")
 
     def record_flydsl(*args, **kwargs):
         seen.append("flydsl")
         return flydsl(*args, **kwargs)
 
-    monkeypatch.setattr(gemm_mod, "gemm_a8w8_bpreshuffle_ck", record_ck)
+    monkeypatch.setattr(gemm_mod, "gemm_a8w8_bpreshuffle_ck", no_ck)
+    monkeypatch.setattr(gemm_mod, "gemm_a8w8_bpreshuffle_cktile", no_ck)
     monkeypatch.setattr(gemm_kernels, "flydsl_preshuffle_gemm_a8", record_flydsl)
 
     ret = test_gemm_a8w8_bpreshuffle_pad_k(m, n, k, w_k, dtypes.bf16)
 
-    assert set(seen) == {"ck"}, seen
+    assert set(seen) == {"flydsl"}, seen
     assert ret["a8w8_bpreshuffle err"] <= TOL_ERR_RATIO, ret
 
 
 @pytest.mark.parametrize(
     "device,kernel_name,mnk",
-    [(dev, *c[1:]) for dev, cases in _FLYDSL_CK_FALLBACK_CASES.items() for c in cases],
+    [
+        (dev, *c[1:])
+        for dev, cases in _FLYDSL_LAUNCHER_REJECT_CASES.items()
+        for c in cases
+    ],
     ids=[
         f"{gfx}-cu{cu}-{c[0]}"
-        for (gfx, cu), cases in _FLYDSL_CK_FALLBACK_CASES.items()
+        for (gfx, cu), cases in _FLYDSL_LAUNCHER_REJECT_CASES.items()
         for c in cases
     ],
 )
-def test_gemm_a8w8_bpreshuffle_flydsl_ck_fallback_strided_scales(
-    device, kernel_name, mnk
-):
-    """Row-strided scale views through the CK fallback match contiguous scales.
+def test_gfx950_launcher_reject_rows_strided_scales(device, kernel_name, mnk):
+    """Row-strided scale views on these rows match contiguous scales.
 
-    CK reads the scales through raw pointers, so a view such as backing[:, :1]
-    gave wrongly scaled rows unless the fallback makes it contiguous.
+    The row-block launch slices a flattened x_scale and the default-kernel path
+    re-reads it, so a view such as backing[:, :1] must give the same rows as a
+    contiguous scale (CK, the former fallback, read raw pointers and did not).
     """
     if (get_gfx(), get_cu_num()) != device:
         pytest.skip(f"rows are picked from the {device[0]} cu_num={device[1]} table")
@@ -710,7 +839,7 @@ def main():
         default=[
             c[2]
             for c in _PADDED_K_CASES.get((get_gfx(), get_cu_num()), _UNTUNED_CASES)
-            + _FLYDSL_CK_FALLBACK_CASES.get((get_gfx(), get_cu_num()), [])
+            + _FLYDSL_LAUNCHER_REJECT_CASES.get((get_gfx(), get_cu_num()), [])
         ],
         help="""Shape m,n,k,w_k: k is the activation K, w_k the padded weight K.
     e.g.: -s 37,1280,448,512""",
@@ -732,9 +861,15 @@ def main():
 if __name__ == "__main__":
     main()
     # CI runs this file with python3, which skips its pytest functions; run the
-    # FlyDSL-to-CK fallback and CKTile K checks here so CI exercises them.
+    # FlyDSL-to-CK fallback (gfx942), gfx950 (no CK) and CKTile K checks
+    # here so CI exercises them.
     sys.exit(
         pytest.main(
-            [__file__, "-q", "-k", "falls_back or ck_fallback or off_warp_tile"]
+            [
+                __file__,
+                "-q",
+                "-k",
+                "falls_back or off_warp_tile or row_block or test_gfx950_",
+            ]
         )
     )

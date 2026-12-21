@@ -57,6 +57,10 @@ class kernelInstance:
     lds_stage: int = 2  # 2=double-buffer ping-pong, 1=single A-LDS buffer (half LDS)
     sScheduler: str = "Default"  # scheduler hints on; "Off" = compiler default
     k_split: int = 1  # >1 splits the K loop over gridDim.z (fp32 workspace + reduce)
+    # >0: cross-tile A prefetch (gfx950 FP8, tile_k=128, async A): this many
+    # 16-row blocks of the next tile's A are read before the last xtile_tail MFMAs.
+    xtile_prefetch: int = 0
+    xtile_tail: int = 0
 
     @property
     def enable_scheduler(self) -> bool:
@@ -89,6 +93,11 @@ class kernelInstance:
                 ),
                 self.sScheduler.lower(),
             ]
+            + (
+                [f"xp{self.xtile_prefetch}x{self.xtile_tail}"]
+                if self.xtile_prefetch > 0
+                else []
+            )
             + ([f"ks{self.k_split}"] if self.k_split > 1 else [])
         )
 
@@ -208,6 +217,15 @@ def _padded_m(M: int) -> int:
         return (M + 127) // 128 * 128
 
 
+def _is_gfx950() -> bool:
+    return arch == "gfx950"
+
+
+def _ragged_m_waste(tile_m: int, M: int) -> int:
+    """Rows a tile_m grid computes past M."""
+    return (M + tile_m - 1) // tile_m * tile_m - M
+
+
 def kernel_fits_shape(ki: kernelInstance, M: int, N: int, K: int) -> bool:
     """Whether a preshuffle candidate is worth tuning for this shape.
 
@@ -227,12 +245,25 @@ def kernel_fits_shape(ki: kernelInstance, M: int, N: int, K: int) -> bool:
     if ki.k_split > 1 and (K // ki.tile_k) % ki.k_split != 0:
         return False
     # Preserve the bounded decode search space. Ragged-M candidates target the
-    # large-M wave-quantization cliffs where tile-row waste is small.
+    # large-M wave-quantization cliffs where tile-row waste is small. gfx950
+    # also takes a ragged tile below M=2048 when it computes at most a quarter
+    # of the tuned bucket past it (one 16-row group for the smallest buckets):
+    # tiles such as 112 or 80 rows at M=200, or a 32-row tile_k=128 tile at
+    # decode M when K is an odd multiple of 128.
     if M < 2048 and _padded_m(M) % ki.tile_m != 0:
-        return False
+        padded = _padded_m(M)
+        if not _is_gfx950() or _ragged_m_waste(ki.tile_m, padded) > max(
+            16, padded // 4
+        ):
+            return False
     num_ctas = ((M + ki.tile_m - 1) // ki.tile_m) * ((N + ki.tile_n - 1) // ki.tile_n)
-    if num_ctas < max(4, min(16, N // 64)):
-        return False
+    min_ctas = max(4, min(16, N // 64))
+    if num_ctas < min_ctas:
+        # On gfx950 a tile whose grid is too small on its own still fills the
+        # GPU through split-K (narrow N such as 64): count its deepest split.
+        splits = k_split_candidates(ki, M, N, K) if _is_gfx950() else []
+        if num_ctas * max(splits, default=1) < min_ctas:
+            return False
     if ki.tile_m == 16 and ki.tile_n == 512:
         return False
     if M >= 8192 and ki.tile_m < 64:
@@ -289,6 +320,16 @@ _base_tiles_942_extra = [
 # gfx950-only tile
 _base_tiles_950_extra = [
     (256, 256, 128),
+]
+
+# Appended after the 2-wave tiles so earlier kernel IDs keep their values.
+# 160x256 and 192x256 are CK's tiles on mid-M (1-3K) FP8 shapes with N of
+# 3.5-8.5K, where 160x192 and the 8-wave 256x256 trail them.
+_base_tiles_950_mid_m = [
+    (160, 256, 128),
+]
+_base_tiles_950_mid_m_2 = [
+    (192, 256, 128),
 ]
 
 _base_tiles_950_2wave = [
@@ -423,6 +464,68 @@ kernels_list_950.update(
         start_idx=max(kernels_list_950) + 1,
     )
 )
+kernels_list_950.update(
+    _build_kernels_list(
+        _base_tiles_950_mid_m,
+        total_vgpr=_vgpr_per_simd("gfx950"),
+        start_idx=max(kernels_list_950) + 1,
+    )
+)
+
+
+def _build_xtile_list(kernels, start_idx, tile_ks=(128,), m_repeats=None):
+    """Cross-tile A prefetch variants of the gfx950 async-copy, two-stage tiles
+    with at least six 16-row blocks and a tile_k in ``tile_ks``: prefetch about
+    a third of the next tile's rows (and one more) under its last three MFMA
+    rows. Limited to waves_per_eu 0/1, whose VGPR budget holds the second A
+    fragment."""
+    out, idx = {}, start_idx
+    for ki in kernels.values():
+        m_repeat, num_acc_n = ki.tile_m // 16, ki.tile_n // 64
+        if not (
+            ki.tile_k in tile_ks
+            and ki.use_async_copy
+            and ki.lds_stage == 2
+            and ki.waves_per_eu in (0, 1)
+            and (m_repeat >= 6 if m_repeats is None else m_repeat in m_repeats)
+            and ki.tile_n % 64 == 0
+        ):
+            continue
+        p = -(-3 * m_repeat // 10)
+        for prefetch in (p, p + 1):
+            out[idx] = replace(
+                ki, xtile_prefetch=prefetch, xtile_tail=3 * num_acc_n
+            )
+            idx += 1
+    return out
+
+
+_tiles_before_xtile = dict(kernels_list_950)
+kernels_list_950.update(
+    _build_xtile_list(_tiles_before_xtile, max(kernels_list_950) + 1)
+)
+# Later additions, appended so the IDs above keep their values: the 192x256
+# tile, and xtile variants of tile_k=256 tiles (two K steps per tile) and of
+# the 192x256 tile.
+_tiles_192x256 = _build_kernels_list(
+    _base_tiles_950_mid_m_2,
+    total_vgpr=_vgpr_per_simd("gfx950"),
+    start_idx=max(kernels_list_950) + 1,
+)
+kernels_list_950.update(_tiles_192x256)
+kernels_list_950.update(
+    _build_xtile_list(_tiles_before_xtile, max(kernels_list_950) + 1, (256,))
+)
+kernels_list_950.update(
+    _build_xtile_list(_tiles_192x256, max(kernels_list_950) + 1)
+)
+# xtile variants of the 64- and 80-row tiles (decode-to-prefill boundary M),
+# where a K tile holds few MFMAs and its LDS read latency weighs the most.
+kernels_list_950.update(
+    _build_xtile_list(
+        _tiles_before_xtile, max(kernels_list_950) + 1, (128, 256), (4, 5)
+    )
+)
 # fmt: on
 
 default_kernels_dict_942 = {
@@ -449,6 +552,46 @@ if arch == "gfx942":
 else:
     kernels_list = kernels_list_950
     default_kernels_dict = default_kernels_dict_950
+
+
+# gfx950 serves every FP8 bpreshuffle shape from FlyDSL. A shape with no tuned
+# row (or a row its K cannot run) takes the first tile of its M bucket whose
+# tile_k divides K; the tile_k=128 entry closes each list, so any K that is a
+# multiple of 128 has a kernel. Split-K is added when the tile grid alone
+# leaves most CUs idle.
+_FP8_DEFAULT_TILES_950: tuple[
+    tuple[int | None, tuple[tuple[int, int, int], ...]], ...
+] = (
+    (16, ((16, 64, 512), (16, 64, 256), (32, 64, 128))),
+    (64, ((32, 64, 512), (32, 64, 256), (32, 64, 128))),
+    (256, ((64, 128, 256), (64, 128, 128))),
+    (2048, ((128, 128, 256), (128, 128, 128))),
+    (None, ((128, 256, 128),)),
+)
+_FP8_DEFAULT_MIN_CTA_FRACTION_950 = 4  # split-K below cu_num / 4 output tiles
+
+
+def default_fp8_kernel_name_gfx950(
+    M: int, N: int, K: int, cu_num: int = 256
+) -> str | None:
+    """A FlyDSL preshuffle kernelName that runs FP8 (M, N, K) on gfx950, or
+    None when K is not a multiple of 128 (the smallest gfx950 tile_k)."""
+    if K % 128 or N % 16:
+        return None
+    tiles = next(
+        t for m_max, t in _FP8_DEFAULT_TILES_950 if m_max is None or M <= m_max
+    )
+    tile_m, tile_n, tile_k = next(t for t in tiles if K % t[2] == 0)
+    ki = _ki(tile_m, tile_n, tile_k, 0, 2, 0, 2)
+    ctas = -(-M // tile_m) * -(-N // tile_n)
+    k_split = 1
+    if ctas * _FP8_DEFAULT_MIN_CTA_FRACTION_950 < cu_num:
+        # The deepest split that does not oversubscribe the CUs.
+        fitting = [
+            s for s in k_split_candidates(ki, M, N, K, cu_num) if ctas * s <= cu_num
+        ]
+        k_split = max(fitting, default=1)
+    return kernel_name_for_quant_dtype(replace(ki, k_split=k_split), "fp8")
 
 
 # ===========================================================================
