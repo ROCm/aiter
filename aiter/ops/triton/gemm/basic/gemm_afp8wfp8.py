@@ -85,6 +85,22 @@ def _resolve_x_scale_strides(
     return x_scales.stride(0), x_scales.stride(1)
 
 
+def _check_shuffled_scales(name, scales, rows, K, stripe_rows):
+    """Assert scales hold rows in stripes of stripe_rows (1: not shuffled): at least
+    cdiv(rows, stripe_rows) rows of (K // 32) * stripe_rows bytes, contiguous along K.
+    """
+    stripes, width = triton.cdiv(rows, stripe_rows), (K // 32) * stripe_rows
+    assert (
+        scales.ndim == 2
+        and scales.shape[0] >= stripes
+        and scales.shape[1] == width
+        and scales.stride(1) == 1
+    ), (
+        f"{name} of shape {tuple(scales.shape)} and strides {scales.stride()} does not "
+        f"match the layout: {stripes} or more rows of {width} contiguous bytes"
+    )
+
+
 def gemm_afp8wfp8(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -403,10 +419,10 @@ def _launch_gemm_mxfp8_preshuffle_gfx1250(
             f"SCALE_MODE {scale_mode} needs a CTA tile of {stripe_rows}-row multiples "
             f"for M >= 32, got {cta_m} rows"
         )
-        assert w_scales.shape[1] == (K // 32) * stripe_rows, (
-            f"w_scales shape {tuple(w_scales.shape)} is not SCALE_MODE {scale_mode}: "
-            f"expected (N_pad // {stripe_rows}, {(K // 32) * stripe_rows})"
+        _check_shuffled_scales(
+            "x_scales", x_scales, M, K, stripe_rows if x_scales_shuffled else 1
         )
+        _check_shuffled_scales("w_scales", w_scales, N, K, stripe_rows)
 
     # The pipeline computes NUM_BUFFERS - 1 tiles outside the main loop, and uses
     # at least 2 buffers.

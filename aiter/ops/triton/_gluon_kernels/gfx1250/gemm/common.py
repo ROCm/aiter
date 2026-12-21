@@ -225,6 +225,8 @@ def store_c_tile(
             layout=shared_C,
         )
         c_smem.store(c)
+        # Every wave must finish writing the tile to LDS before the TDM store reads it.
+        gl.barrier()
         gl.amd.gfx1250.tdm.async_store(
             c_desc, [tile_m * BLOCK_SIZE_M, tile_n * BLOCK_SIZE_N], c_smem
         )
