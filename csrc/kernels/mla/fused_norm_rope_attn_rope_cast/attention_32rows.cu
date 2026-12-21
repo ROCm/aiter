@@ -1084,8 +1084,8 @@ fp8_qk_decode_64_step(FusedNormRopeAttnRopeCastArgs a, int4 item, int4 range = {
 #endif
 }
 
-// With one wave per SIMD allowed, clang 23 allocates the non-split-tail instances past 256 VGPRs
-// plus 26-31 AGPRs (occupancy 1, up to 1.6x slower); clang 22 fits them in 239-249 at occupancy 2.
+// With one wave per SIMD allowed, clang 23 gives the non-split-tail instances 256 VGPRs plus
+// 26-30 AGPRs (occupancy 1, up to 1.5x slower); clang 22 fits them in 239-250 VGPRs at occupancy 2.
 #if defined(__clang_major__) && __clang_major__ >= 23
 #define FP8_QK_DECODE_64_MIN_BLOCKS 2
 #else
