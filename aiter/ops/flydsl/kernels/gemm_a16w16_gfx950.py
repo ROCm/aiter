@@ -1650,6 +1650,14 @@ def validate_gemm_a16w16_candidate(m, n, k, kwargs):
     if result is None:
         return None
 
+    # K-contiguous LDS copies must keep the swizzle within each row.
+    if (
+        result.use_split_k_workspace
+        and result.block_k % 64
+        and (not result.a_is_transposed or result.b_is_transposed)
+    ):
+        return None
+
     # Do not generate HTI atomic split-K candidates.
     if (
         result.use_half_tile_interleaved
@@ -1916,8 +1924,13 @@ def gemm_a16w16(
         assert bias.shape[0] == n
         assert bias.dtype == a.dtype
 
-    param = make_gemm_a16w16_param_and_validate(m, n, k, kwargs)
-    assert param is not None, "unsupported gemm_a16w16_gfx950 shape/config"
+    if use_split_k_workspace:
+        param = validate_gemm_a16w16_candidate(m, n, k, kwargs)
+        if param is None:
+            raise ValueError("unsupported gemm_a16w16_gfx950 workspace shape/config")
+    else:
+        param = make_gemm_a16w16_param_and_validate(m, n, k, kwargs)
+        assert param is not None, "unsupported gemm_a16w16_gfx950 shape/config"
     a_arg = _dynamic_tensor_arg(a, 0 if a_is_transposed else 1)
     b_arg = _dynamic_tensor_arg(b, 0 if b_is_transposed else 1)
     out_arg = _dynamic_tensor_arg(out, 1)

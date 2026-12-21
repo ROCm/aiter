@@ -935,36 +935,19 @@ class TestGfx950FlydslMemoryCandidates(unittest.TestCase):
 
 class TestGfx950FlydslCandidates(unittest.TestCase):
     def test_internal_kernel_name_separates_code_changing_fields(self):
-        from aiter.ops.flydsl.kernels.gemm_a16w16_gfx950 import (
-            GEMM_A16W16_DTYPE_BF16,
-            make_gemm_a16w16_gfx950_kernel_name,
-            make_gemm_a16w16_gfx950_param,
-        )
+        from aiter.ops.flydsl.kernels import gemm_a16w16_gfx950 as kernel
 
-        bf16 = GEMM_A16W16_DTYPE_BF16
+        bf16 = kernel.GEMM_A16W16_DTYPE_BF16
 
-        def make(**kwargs):
-            return make_gemm_a16w16_gfx950_param(
-                bf16,
-                bf16,
-                **kwargs,
+        with mock.patch.object(kernel, "get_rocm_arch", return_value="gfx950"):
+            atomic = kernel.make_gemm_a16w16_gfx950_param(
+                bf16, bf16, split_k=4, **_HTI_256
             )
-
-        atomic = make(
-            block_m=256,
-            block_n=256,
-            split_k=4,
-            use_half_tile_interleaved=True,
-        )
-        workspace = make(
-            block_m=256,
-            block_n=256,
-            split_k=4,
-            use_half_tile_interleaved=True,
-            use_split_k_workspace=True,
-        )
-        atomic_name = make_gemm_a16w16_gfx950_kernel_name(atomic)
-        workspace_name = make_gemm_a16w16_gfx950_kernel_name(workspace)
+            workspace = kernel.make_gemm_a16w16_gfx950_param(
+                bf16, bf16, split_k=4, use_split_k_workspace=True, **_HTI_256
+            )
+        atomic_name = kernel.make_gemm_a16w16_gfx950_kernel_name(atomic)
+        workspace_name = kernel.make_gemm_a16w16_gfx950_kernel_name(workspace)
         self.assertNotEqual(atomic_name, workspace_name)
         self.assertNotIn("_skws", atomic_name)
         self.assertIn("_skws", workspace_name)
@@ -1006,6 +989,28 @@ class TestGfx950FlydslCandidates(unittest.TestCase):
                 if workspace:
                     self.assertEqual(calls[1].kwargs["specialization_key"], (device,))
                 launch.reset_mock()
+
+            for m, n, k, block_n, block_k, hti in (
+                (128, 128, 128, 128, 32, False),
+                (64, 100, 256, 64, 64, True),
+                (128, 256, 256, 256, 64, True),
+            ):
+                with self.subTest(m=m, n=n, k=k, block_k=block_k, hti=hti):
+                    a = torch.empty((m, k), device="cpu", dtype=torch.bfloat16)
+                    b = torch.empty((n, k), device="cpu", dtype=a.dtype).t()
+                    with self.assertRaisesRegex(ValueError, "workspace shape/config"):
+                        kernel.gemm_a16w16(
+                            a,
+                            b,
+                            user_kwargs={
+                                **_tile(m, block_n, 2, 2, 2, 2, 0),
+                                "block_k": block_k,
+                                "use_half_tile_interleaved": hti,
+                                "use_split_k_workspace": True,
+                            },
+                            stream=mock.Mock(cuda_stream=0),
+                        )
+                    launch.assert_not_called()
 
         binding = getattr(kernel.gemm_a16w16_gfx950, "_aiter_aot", None)
         if aot_cache_mode() == "0":
@@ -1106,6 +1111,7 @@ class TestGfx950FlydslCandidates(unittest.TestCase):
             flydsl_hgemm_kernel_name,
             get_flydsl_hgemm_kernel_params,
         )
+        from aiter.ops.flydsl.kernels import gemm_a16w16_gfx950 as kernel
         from aiter.ops.flydsl.kernels.gemm_a16w16_gfx950 import (
             GEMM_A16W16_DTYPE_BF16,
             GEMM_A16W16_DTYPE_FP32,
@@ -1213,6 +1219,30 @@ class TestGfx950FlydslCandidates(unittest.TestCase):
         self.assertFalse(
             get_flydsl_hgemm_kernel_params(legacy)["use_split_k_workspace"]
         )
+
+        with mock.patch.object(kernel, "get_rocm_arch", return_value="gfx950"):
+            for block_k in (32, 64):
+                with self.subTest(block_k=block_k):
+                    name = flydsl_hgemm_kernel_name(
+                        dtype=a.dtype,
+                        out_dtype=out.dtype,
+                        config={
+                            **_tile(128, 128, 2, 2, 2, 2, 0),
+                            "block_k": block_k,
+                            "k_waves": 1,
+                            "use_half_tile_interleaved": False,
+                            "use_split_k_workspace": True,
+                        },
+                        has_bias=False,
+                        target_gfx="gfx950",
+                    )
+                    params = get_flydsl_hgemm_kernel_params(name)
+                    self.assertEqual(
+                        gemm_kernels.flydsl_hgemm_workspace_shape_supported(
+                            params, 128, 128, 128
+                        ),
+                        block_k == 64,
+                    )
 
     def test_ragged_large_n_keeps_the_required_large_tile(self):
         with _gfx950_policy() as policy:
