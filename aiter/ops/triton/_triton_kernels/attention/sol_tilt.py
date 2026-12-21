@@ -140,6 +140,7 @@ _sol_jensen_cap_kernel_repr = make_kernel_repr(
         "HAS_VAR_SCALE",
         "EXPONENT_GAIN",
         "STORE_SCALE",
+        "STORE_VAR",
         "TILE_CHUNK",
         "HEAD_DIM",
     ],
@@ -181,13 +182,14 @@ def _sol_jensen_cap_kernel(
     HAS_VAR_SCALE: tl.constexpr,
     EXPONENT_GAIN: tl.constexpr,
     STORE_SCALE: tl.constexpr,
+    STORE_VAR: tl.constexpr,
     TILE_CHUNK: tl.constexpr,
     HEAD_DIM: tl.constexpr,
 ):
     """Per block: J_max = per_nat (qd kd)^2 max over pooling tiles of sum_d qmax_d^2 var_d; gain = min(1, L / J_max).
 
-    HAS_VAR_SCALE and EXPONENT_GAIN apply the gain to the E8M0 scale bytes, and STORE_SCALE=False
-    skips the scale and only stores the gain.
+    HAS_VAR_SCALE and EXPONENT_GAIN apply the gain to the E8M0 scale bytes, which STORE_SCALE
+    stores. STORE_VAR stores var * gain in out_var_ptr's dtype.
     """
     per_nat = tl.cast(per_nat, tl.float32)
     log_kv_tile = tl.cast(log_kv_tile, tl.float32)
@@ -249,7 +251,7 @@ def _sol_jensen_cap_kernel(
                 out_scale_ptr + scale_off,
                 tl.minimum(tl.maximum(scale + shift.to(tl.int32), 0), 254).to(tl.uint8),
             )
-    else:
+    if STORE_VAR:
         tl.store(out_var_ptr + var_off, (var * gain).to(out_var_ptr.dtype.element_ty))
     tl.store(gain_ptr + b * stride_gb + n * stride_gn + h * stride_gh, gain)
 
@@ -666,17 +668,23 @@ _sol_tilt_stack_kernel_repr = make_kernel_repr("_sol_tilt_stack_kernel", ["BLOCK
 
 @triton.jit(repr=_sol_tilt_stack_kernel_repr)
 def _sol_tilt_stack_kernel(
-    plane0_ptr, planes_ptr, out_ptr, size, width, BLOCK: tl.constexpr
+    plane0_ptr, planes_ptr, out_ptr, size, width, rows, tail, BLOCK: tl.constexpr
 ):
-    """Row p of out_ptr's (1 + rank, width) gets plane0 for p = 0, else plane p - 1 of planes.
+    """Row p of out_ptr's (rows, width) gets plane0 for p = 0, else plane p - 1 of planes.
 
-    Each plane holds `size` elements of out_ptr's dtype; the rest of the row is left as it is.
+    Each plane holds `size` elements of out_ptr's dtype and the rest of its row is zeroed.
+    Program row `rows` zeroes the `tail` elements after the last row.
     """
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     p = tl.program_id(1)
-    live = i < size
-    if p == 0:
-        x = tl.load(plane0_ptr + i, mask=live)
+    out = out_ptr + p.to(tl.int64) * width
+    zero = tl.zeros([BLOCK], dtype=out_ptr.dtype.element_ty)
+    if p == rows:
+        tl.store(out + i, zero, mask=i < tail)
     else:
-        x = tl.load(planes_ptr + (p - 1).to(tl.int64) * size + i, mask=live)
-    tl.store(out_ptr + p.to(tl.int64) * width + i, x, mask=live)
+        live = i < size
+        if p == 0:
+            x = tl.load(plane0_ptr + i, mask=live)
+        else:
+            x = tl.load(planes_ptr + (p - 1).to(tl.int64) * size + i, mask=live)
+        tl.store(out + i, tl.where(live, x, zero), mask=i < width)
