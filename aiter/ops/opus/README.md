@@ -285,9 +285,9 @@ Shapes, dtypes and scale storage are in the docstring of
 All groups in one call of these DeepGEMM-style interfaces share `N` (K-grouped:
 `M` and `N`). M-grouped NT, NN and masked GEMMs accept different valid row
 counts `M_g`. K-grouped TN accepts different reduction lengths `K_g`, with
-every result shaped `[M, N]`. Shared `N`, masked `max_m`, and the `M` of a TN
-output can be odd. The input, scale and output tensors can use tight row
-pitches in their required storage orders.
+every result shaped `[M, N]`. Shared `N`, the `K` of the M-grouped GEMMs,
+masked `max_m`, and the `M` of a TN output can be odd. The input, scale and
+output tensors can use tight row pitches in their required storage orders.
 
 A distinct `(M_g, N_g)` for each group goes through the per-group views,
 sequences with one 2-D view per group (the shapes come from the views, nothing
@@ -320,7 +320,7 @@ Every entry point computes every valid request. The OPUS kernels take:
 
 - a gfx950 device with the grouped images built, and `a` / `b` in its e4m3
   encoding (`float8_e4m3fn`);
-- M-grouped: `K` a positive multiple of 128; the rows of `a` / `d` contiguous,
+- M-grouped: any `K` of at least one column; the rows of `a` / `d` contiguous,
   at any row pitch; `b` K-contiguous `[G, N, K]` or N-contiguous `[G, K, N]`
   with `b_scale` stored the same way; `a_scale` M-contiguous (storage
   `[KB, M]`, e.g. per_1x128 quant with `transpose_scale`); a scale dimension
@@ -334,10 +334,19 @@ Every entry point computes every valid request. The OPUS kernels take:
 The kernels read nothing past a tensor: the loads of `a`, `b`, `c` and the
 scales are bounded by the tensor (what lies past it reads as 0) and the layout
 is indexed inside its length. Odd widths and a tensor that ends its device
-allocation are taken like any other.
+allocation are taken like any other. A `K` off the 128 grid ends in a K tile
+of `K % 128` columns with its own scale block: before that tile is read, the
+kernel cuts its copies of `a` and of a K-contiguous `b` at `K`, so that what
+follows column `K` in a row (the row pitch, the next row) enters no product.
+The K tiles before it run as for a whole `K`, and the cut takes about 1 % of a
+tile's time. What such a `K` costs is its storage: rows that do not start on
+64-byte boundaries, as those of any tight pitch off that grid, are copied more
+slowly. Measured on gfx950 (32 groups of 512 rows, `N = 4096`): `K = 6144`
+runs at 2045 TFLOPS, `K = 6200` stored tight at 1612, and `K = 6200` with the
+rows of `a` and `b` 6272 bytes apart at 2048.
 
-A valid request outside that (a K tail, `K = 0`, another scale or operand
-layout, a CPU tensor or another GPU, the other e4m3 encoding, a bound) is
+A valid request outside that (`K = 0`, another scale or operand layout, a CPU
+tensor or another GPU, the other e4m3 encoding, a bound) is
 selected before any launch, from host facts only (shapes, strides, dtypes, the
 device and the launcher's checked bounds: the launcher returns a status instead
 of launching), and runs one dense GEMM per group in torch. The backup keeps

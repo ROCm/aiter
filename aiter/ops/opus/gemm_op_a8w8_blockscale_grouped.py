@@ -33,13 +33,14 @@ K-grouped grouped_layout: int32 [G], rows of each group (negative: 0).
 
 Dispatch. Every entry point computes every valid request. The OPUS kernels (PATH_OPUS) take a
 gfx950 device with the grouped images built, a / b in its e4m3 encoding (float8_e4m3fn) and
-    M-grouped: K a positive multiple of 128; a and d rows contiguous; b K-contiguous [G, N, K]
-        (NT) or N-contiguous [G, K, N] (NN) and b_scale stored as b; a_scale M-contiguous
-        (storage [KB, M], e.g. per_1x128 quant with transpose_scale); a scale dimension of one
-        block has no storage order (a_scale [M, 1] is taken as stored); G <= 4096 (contiguous);
+    M-grouped: any K >= 1 (a K off the 128 grid is cut at K in its last K tile, which has
+        its own scale block); a and d rows contiguous; b K-contiguous [G, N, K] (NT) or
+        N-contiguous [G, K, N] (NN) and b_scale stored as b; a_scale M-contiguous (storage
+        [KB, M], e.g. per_1x128 quant with transpose_scale); a scale dimension of one block
+        has no storage order (a_scale [M, 1] is taken as stored); G <= 4096 (contiguous);
     K-grouped: a, b, the scales and the matrices of d row-major; c with the strides of d;
     a contiguous layout tensor, and shapes inside the kernels' 32-bit offsets and grid limits.
-A valid request outside that (a K tail, another scale or operand layout, another device, a
+A valid request outside that (K = 0, another scale or operand layout, another device, a
 bound) is chosen before any launch, from host facts only (shapes, strides, dtypes, the device
 and the launcher's checked bounds: the launcher returns a status and launches nothing), and runs
 one dense GEMM per group in torch (PATH_PER_GROUP): the operands dequantized with their block

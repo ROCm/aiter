@@ -67,7 +67,7 @@ enum OpusA8W8BsGroupedStatus : int
 {
   OPUS_A8W8_BS_GROUPED_LAUNCHED = 0,
   OPUS_A8W8_BS_GROUPED_UNSUPPORTED_DEVICE = 1,   // not gfx950, or built without it
-  OPUS_A8W8_BS_GROUPED_UNSUPPORTED_SHAPE = 2,    // M-grouped: K is not a positive multiple of 128
+  OPUS_A8W8_BS_GROUPED_UNSUPPORTED_SHAPE = 2,    // M-grouped: K = 0, no column to multiply
   OPUS_A8W8_BS_GROUPED_UNSUPPORTED_LAYOUT = 3,   // storage order or strides of an operand, a scale, C or the layout
   OPUS_A8W8_BS_GROUPED_UNSUPPORTED_BOUNDS = 4,   // past the kernels' 32-bit offsets, plan or grid limits
 };

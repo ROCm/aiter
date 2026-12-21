@@ -624,6 +624,42 @@ __device__ __forceinline__ auto load_partial_vector(Gmem& g, int offset, int byt
     return __builtin_bit_cast(decltype(load<16>(g, offset)), bytes & 8 ? words_t{q8, rest} : words_t{rest, 0ull});
 }
 
+// load_partial_vector for a byte count that many vectors share, in two steps: load() issues the 8 / 4 / 2 /
+// 1-byte parts of a vector and join() puts them together, so that a caller can have the loads of all its
+// vectors in flight before it waits for the first. The count is taken apart once, per lane. Which parts a lane
+// has is arithmetic on their offsets (a part it has not goes out of every range and reads 0): a select per
+// part would keep a lane mask, two scalar registers, across all the loads.
+struct partial_vector_t {
+    static constexpr int OOB = 0x7fffffff;
+    int oob8, oob4, oob2, oob1;   // OOB for a part the count has not, else 0
+    int at4, at2, at1;            // the parts' bytes in the vector
+    unsigned long long high;      // all ones: the count has the 8-byte part, and the others follow it
+    struct parts_t { unsigned long long q8; unsigned q4; unsigned short q2; unsigned char q1; };
+
+    __device__ __forceinline__ explicit partial_vector_t(int bytes)
+        : oob8(without(bytes, 3)), oob4(without(bytes, 2)), oob2(without(bytes, 1)), oob1(without(bytes, 0)),
+          at4(bytes & 8), at2(bytes & 12), at1(bytes & 14), high(0ull - ((bytes >> 3) & 1)) {}
+
+    template<class Gmem>
+    __device__ __forceinline__ parts_t load(Gmem& g, int offset) const {
+        return {__builtin_bit_cast(unsigned long long, opus::load<8>(g, offset | oob8)),
+                __builtin_bit_cast(unsigned, opus::load<4>(g, (offset + at4) | oob4)),
+                __builtin_bit_cast(unsigned short, opus::load<2>(g, (offset + at2) | oob2)),
+                __builtin_bit_cast(unsigned char, opus::load<1>(g, (offset + at1) | oob1))};
+    }
+
+    template<class Vector>
+    __device__ __forceinline__ Vector join(const parts_t& p) const {
+        using words_t = opus::vector_t<unsigned long long, 2>;
+        const auto rest = p.q4 | (static_cast<unsigned long long>(p.q2) << ((at2 & 7) * 8))
+                               | (static_cast<unsigned long long>(p.q1) << ((at1 & 7) * 8));
+        return __builtin_bit_cast(Vector, words_t{p.q8 | (rest & ~high), rest & high});
+    }
+
+private:
+    static __device__ __forceinline__ int without(int bytes, int bit) { return (((bytes >> bit) & 1) - 1) & OOB; }
+};
+
 } // namespace opus_a8w8_bs_grouped
 
 // The views of one B_M x B_N tile: each starts at the tile, its range (bytes) ends where its data ends.
@@ -637,6 +673,7 @@ struct a8w8_bs_tile_view_t {
     int stride_a, stride_b, stride_sfa, stride_sfb, stride_c;
     int rows, cols;
     int loops;   // K tiles (B_K deep)
+    int k_last;  // M-grouped: K columns of the last K tile (B_K: whole; less: cut there)
     // fp32 C: C = src + the tile's sum; segment seg of nseg waits for *turn == seg, then sets seg + 1.
     const void* src;
     unsigned src_range;
@@ -647,6 +684,8 @@ struct a8w8_bs_tile_view_t {
 // One tile of C, operand layouts by storage (A_T / B_T). VOFS (K-grouped): the A / B copies pass their whole
 // offset as the vector offset; otherwise the tile's part is the scalar offset. Either way the buffer load
 // checks vector + scalar offset against the view's range, so rows past the view read 0.
+// M-grouped (A [M, K]): K can end off the B_K grid. The last K tile then holds v.k_last columns and is cut
+// there (cut_operand) before it is read: once a tile, outside the steady K loop.
 template<class Traits, bool VOFS = false>
 __device__ __forceinline__ void opus_gemm_a8w8_bs_grouped_tile(const a8w8_bs_tile_view_t& v, char* smem) {
     using namespace opus;
@@ -793,7 +832,51 @@ __device__ __forceinline__ void opus_gemm_a8w8_bs_grouped_tile(const a8w8_bs_til
             });
         }
     };
+    // K cut: a K-contiguous operand ([M, K] A, [N, K] B) has v.k_last columns in the last K tile. Its copy
+    // took 128 a row: the bytes after column K are the row pitch or the next row (kept out of every product:
+    // an FP8 NaN there times 0 is a NaN), and the vector across K at the view's end is rejected whole. Lane l
+    // copied columns 16 (l % 8) .. + 15 of a row in every pass: it rewrites its vectors that reach past K with
+    // their columns under K, zeros after them. B [K, N] needs none: its rows from K on are past its view.
+    const bool cut_k = !T::A_T && v.k_last != T::B_K;
+    auto cut_operand = [&](auto& g, auto& s, const auto& g_offsets, const auto& s_offsets, auto g_offset,
+                           auto slot_offset, auto halves_i, int tile_k, int stage) {
+        const int have = v.k_last - (lane_id % (T::B_K / 16)) * 16;   // columns under K in this lane's vectors
+        if (have < 16) {
+            constexpr int halves = decltype(halves_i)::value;
+            using vector16_t = decltype(load<16>(g, 0));
+            const partial_vector_t under_k(have > 0 ? have : 0);
+            // Every load of the operand first: they are in flight together, one memory latency for all.
+            partial_vector_t::parts_t parts[halves][4];
+            static_for<halves>([&](auto half_i) {
+                constexpr int half = decltype(half_i)::value;
+                static_for<4>([&](auto pass) {
+                    parts[half][decltype(pass)::value] = under_k.load(g, g_offsets[pass] + g_offset(half, tile_k));
+                });
+            });
+            __builtin_amdgcn_sched_barrier(0);
+            static_for<halves>([&](auto half_i) {
+                constexpr int half = decltype(half_i)::value;
+                static_for<4>([&](auto pass) {
+                    store<16>(s, under_k.join<vector16_t>(parts[half][decltype(pass)::value]),
+                              slot_offset(stage, half) + lane_id * 16 + s_offsets[pass]);
+                });
+            });
+        }
+    };
     auto fix_before_read = [&](int tile_k, int stage) {
+        if constexpr (!T::A_T) {
+            if (__builtin_expect(cut_k && tile_k == v.loops - 1, 0)) {
+                // The tile's copies have landed: nothing reads its stage before the barrier below.
+                s_waitcnt_vmcnt(number<0>{});
+                cut_operand(g_a, s_a, ga_copy_offsets, sa_copy_offsets, ga_offset, sa_offset,
+                            number<T::H_M>{}, tile_k, stage);
+                if constexpr (!T::B_T)
+                    cut_operand(g_b, s_b, gb_copy_offsets, sb_copy_offsets, gb_offset, sb_offset,
+                                number<T::H_N>{}, tile_k, stage);
+                s_waitcnt_lgkmcnt(number<0>{});
+                sync_threads();
+            }
+        }
         // A clipped access is within 15 bytes of the end, at most the last two K tiles.
         if ((fix_a || fix_b) && tile_k >= v.loops - 2) {
             s_waitcnt_vmcnt(number<0>{});
@@ -1524,7 +1607,8 @@ gemm_a8w8_bs_m_grouped_body(const opus_gemm_a8w8_blockscale_grouped_kargs_gfx950
     const int row = tile.row, col = n_tile * T::B_N, group = tile.group, batch = tile.batch;
     const int rows_in = tile.m_end - row < T::B_M ? tile.m_end - row : T::B_M;
     const int cols_in = min(kargs.n - col, T::B_N);
-    const int k128 = kargs.k / T::B_K, n128 = ceil_div(kargs.n, 128);
+    // K tiles and K128 scale columns: the last one can hold fewer than B_K columns
+    const int k128 = ceil_div(kargs.k, T::B_K), n128 = ceil_div(kargs.n, 128);
     const int sfb_col = col / 128;
 
     // Views at the tile, 64-bit bases, ranges ending at the tile (A / C rows) or the group (B / scales).
@@ -1557,6 +1641,7 @@ gemm_a8w8_bs_m_grouped_body(const opus_gemm_a8w8_blockscale_grouped_kargs_gfx950
     v.rows = rows_in;
     v.cols = cols_in;
     v.loops = k128;
+    v.k_last = kargs.k - (k128 - 1) * T::B_K;
     v.src = nullptr;
     v.src_range = 0;
     v.turn = nullptr;
@@ -1614,6 +1699,7 @@ gemm_a8w8_bs_k_grouped_body(const opus_gemm_a8w8_blockscale_k_grouped_kargs_gfx9
     v.rows = rows_in;
     v.cols = cols_in;
     v.loops = loops;
+    v.k_last = T::B_K;
     // fp32 C: segment 0 adds src (none: 0), later ones C itself
     const void* const src = c_tile.seg > 0 ? static_cast<const void*>(c)
         : kargs.ptr_src != nullptr ? static_cast<const void*>(reinterpret_cast<const D_C*>(kargs.ptr_src) + c_ofs)

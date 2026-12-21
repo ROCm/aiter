@@ -40,17 +40,19 @@ segment is off by whole terms of a tile, far above DOT_EPS at the sizes checked 
 one markdown table per pass.
 
 On either path, pinned (the kernels on gfx950, the backup on any GPU): group sizes around the
-tile boundaries with odd N / max_m / M, packed and padded rows, packed tokens, fp32 d with a
-source and in place, layout entries out of range. Every group is compared with its reference;
-padding rows and the guard row and columns around d keep their contents.
+tile boundaries with odd N / max_m / M, packed and padded rows, K tails (a K off the 128 grid,
+with the scale of its partial block, the operands stored tight and with FP8 NaN after every
+row), packed tokens, fp32 d with a source and in place, layout entries out of range. Every
+group is compared with its reference; padding rows and the guard row and columns around d keep
+their contents.
 
-The dispatch, without a pin: K tails with the scale of their partial block, K = 0, scale,
-operand, output and layout-tensor strides, more groups than the plan keeps, segment and offset
-bounds, CPU tensors and the other fp8 encoding run on the backup for the reason the wrapper
-reports, next to the closest request the kernels take; pinned to the kernels such a request
-raises and writes nothing. The kernels take a scale with one block along a dimension however
-it is strided, and an operand, scale or layout tensor that ends its device allocation on a
-page boundary. An invalid request is a ValueError on either path. The per-group
+The dispatch, without a pin: K = 0, scale, operand, output and layout-tensor strides, more
+groups than the plan keeps, segment and offset bounds, CPU tensors and the other fp8 encoding
+run on the backup for the reason the wrapper reports, next to the closest request the kernels
+take; pinned to the kernels such a request raises and writes nothing. The kernels take a K
+tail, a scale with one block along a dimension however it is strided, and an operand, scale or
+layout tensor that ends its device allocation on a page boundary (with a K tail too). An
+invalid request is a ValueError on either path. The per-group
 views: mixed (M_g, N_g) such as (1, 129), (127, 257), (257, 17) with their own K_g and R_g,
 and groups of one shape as views of packed tensors.
 
@@ -230,6 +232,17 @@ def at_allocation_end(t):
         seg["address"] + seg["total_size"] == end for seg in segments
     ), "the view does not end a new device allocation on a page boundary"
     return view.transpose(-1, -2) if by_cols else view
+
+
+def poisoned(t, cols=5, rows=0):
+    """t [..., rows, cols] (the same values) in a tensor of FP8 NaN: cols of them after every
+    row, and rows NaN rows after the last row of every matrix. What follows a row or a matrix
+    cannot enter a product unseen: NaN times 0 is NaN."""
+    *lead, r, c = t.shape
+    wide = torch.full((*lead, r + rows, c + cols), float("nan"), device=t.device)
+    view = wide.to(t.dtype)[..., :r, :c]
+    view.copy_(t)
+    return view
 
 
 def every_other(t):
@@ -534,6 +547,46 @@ def check_m_grouped_compact(backend=None):
         for group, size in enumerate(sizes):
             assert bool((d[group, size:] == SENTINEL).all()), tag
         assert guards_intact(buf), tag
+
+
+# K off the 128 grid: one to six K tiles, a last tile of 1 .. 127 columns (under, at and over
+# the 16-byte vectors the operands are copied in)
+_K_TAILS = (1, 15, 17, 100, 127, 129, 200, 257, 385, 641)
+
+
+def check_m_grouped_k_tails(backend=None):
+    """A K that is not whole blocks of 128, with the scale of its last, partial block, for each
+    M-grouped interface on the path backend pins. Tight: packed rows, a and b end at column K
+    of their last row. Else the groups are padded to 128 rows and FP8 NaN follows every row of
+    a and b and the K rows of an NN weight: nothing after column K enters a product. Every
+    group is compared; the rows of no group and the guards around d keep their contents.
+    """
+    rows = (1, 0, 127, 129, 257)
+    for kind, n, k, tight in itertools.product(
+        _KINDS, (17, 256, 257), _K_TAILS, (True, False)
+    ):
+        tag = f"m_grouped {kind} K tail n={n} k={k} tight={tight} backend={backend}"
+        g, max_m = len(rows), max(rows) + 3
+        a, a_scale, b, b_scale = m_grouped_inputs(
+            kind, rows, n, k, max_m, padded=not tight
+        )
+        if not tight:
+            a = poisoned(a)
+            b = poisoned(b, 7, 2 if kind == "nn" else 0)
+        if kind == "masked":
+            group, first = torch.tensor(rows, dtype=torch.int32, device=DEV), [0] * g
+            shape = (g, max_m, n)
+        else:
+            group, first = m_layout(rows, padded=not tight)
+            shape = (a.size(0), n)
+        buf, d = guarded(shape, dtypes.bf16)
+        run_m_grouped(kind, a, a_scale, b, b_scale, d, group, backend=backend)
+        expect_dispatch(tag, backend)
+        ref, mag = m_grouped_expect(
+            kind, a, a_scale, b, b_scale, rows, first, torch.float64
+        )
+        check(ref, mag, m_grouped_valid(kind, d, rows, first), tag)
+        assert m_grouped_untouched(kind, d, group, rows) and guards_intact(buf), tag
 
 
 def check_broadcast_b_scale():
@@ -976,16 +1029,16 @@ def check_backup_dispatch():
     device), and is compared group by group. Next to a request the kernels do not take, the
     closest one they do. A case: (name, reason or None for the kernels, their objection when
     pinned to them, what differs from the plain request)."""
-    # shape: a K that is not whole blocks of 128, with the scale of its last, partial block
+    # a K that is not whole blocks of 128 is the kernels', with the scale of its partial block
     for kind, n, k in itertools.product(_KINDS, (17, 129, 257), (1, 100, 129, 200)):
         for padded in (False,) if kind == "masked" else (False, True):
             tag = f"K tail n={n} k={k} padded={padded}"
-            m_dispatch_case(tag, kind, "shape", "multiple of 128", n, k, padded=padded)
+            m_dispatch_case(tag, kind, None, None, n, k, padded=padded)
     flipped = {"b": by_columns, "b_scale": by_columns}
     strided = {"group": every_other}
     m_cases = (
         # shape: no K at all, every row of a group is zeros
-        ("K = 0", "shape", "multiple of 128", {"k": 0}),
+        ("K = 0", "shape", "no column", {"k": 0}),
         # layout: an operand, a scale, d or the group tensor stored another way
         ("row-major a_scale", "layout", "M-contiguous", {"a_scale": by_rows}),
         ("column-major a", "layout", "rows must be contiguous", {"a": by_columns}),
@@ -1022,12 +1075,12 @@ def check_backup_dispatch():
         m_dispatch_case(tag, kind, reason, why, 17, 128, rows=(1, 0, 3), a=wide)
     # An operand, a scale or the group tensor that ends its device allocation on a page boundary:
     # the kernels read nothing past it (the last 16 bytes of a row of odd width, the rows of
-    # the last tile below the last row).
-    for kind, name in itertools.product(
-        _KINDS, ("a", "a_scale", "b", "b_scale", "group")
+    # the last tile below the last row, the columns of the last K tile from K on).
+    for kind, name, k in itertools.product(
+        _KINDS, ("a", "a_scale", "b", "b_scale", "group"), (384, 200)
     ):
-        tag = f"{name} ends its device allocation"
-        m_dispatch_case(tag, kind, None, None, **{name: at_allocation_end})
+        tag = f"{name} ends its device allocation, k={k}"
+        m_dispatch_case(tag, kind, None, None, k=k, **{name: at_allocation_end})
 
     def adds(source):
         return {"dtype": dtypes.fp32, "source": source}
@@ -1811,7 +1864,7 @@ def main():
         type=dtypes.str2tuple,
         nargs="*",
         default=[(4096, 6144), (6144, 2048)],
-        help="weight shapes N,K (multiples of 256), e.g. -s 4096,6144 6144,2048",
+        help="weight shapes N,K, of any size (4096,6200: a K tail in fwd), e.g. -s 4096,6144 6144,2048",
     )
     parser.add_argument(
         "--passes",
@@ -1832,6 +1885,7 @@ def main():
     # Either path, pinned: the kernels where this GPU has them, and the backup.
     for backend in backends():
         check_m_grouped_compact(backend)
+        check_m_grouped_k_tails(backend)
         check_k_grouped_compact(backend)
         check_k_grouped_packed_tokens(backend)
         check_layout_clamps(backend)

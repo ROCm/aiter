@@ -715,8 +715,8 @@ static int64_t opus_scale_row_pitch(int64_t rows, int64_t cols, int64_t row_stri
 }
 #endif
 
-// FP8 blockscale M-grouped GEMM (DeepGEMM m_grouped, fwd NT / dgrad NN): E8M0 x_scale 1x128 (storage [K/128, M]),
-// w_scale 128x128; 256-row tiles.
+// FP8 blockscale M-grouped GEMM (DeepGEMM m_grouped, fwd NT / dgrad NN): E8M0 x_scale 1x128 (storage
+// [ceil(K/128), M]), w_scale 128x128; 256-row tiles, any K >= 1.
 int opus_gemm_a8w8_blockscale_grouped_launch(
     aiter_tensor_t &XQ,
     aiter_tensor_t &WQ,
@@ -772,9 +772,8 @@ int opus_gemm_a8w8_blockscale_grouped_launch(
     return OPUS_A8W8_BS_GROUPED_LAUNCHED;
 
   // The request is valid. What the kernels do not take launches nothing (strict: throws).
-  // Shape: whole K tiles of 128 columns, one scale each.
-  OPUS_A8W8_BS_GROUPED_TAKES(K > 0 && K % 128 == 0, OPUS_A8W8_BS_GROUPED_UNSUPPORTED_SHAPE, ": K=", K,
-                             " must be a positive multiple of 128");
+  // Shape: any K of at least one column (the last K tile is cut at K); K = 0 has no K tile to launch.
+  OPUS_A8W8_BS_GROUPED_TAKES(K > 0, OPUS_A8W8_BS_GROUPED_UNSUPPORTED_SHAPE, ": K=", K, " has no column");
   // Contiguous: the plan kernel keeps OPUS_A8W8_BS_M_GROUPED_PLAN_MAX_GROUPS groups and scans grouped_layout
   // with 32-bit row indices up to M + UNROLL * THREADS.
   OPUS_A8W8_BS_GROUPED_TAKES(
@@ -799,13 +798,13 @@ int opus_gemm_a8w8_blockscale_grouped_launch(
                             : opus_scale_row_pitch(n128, k128, w_scale.stride(1), w_scale.stride(2));
   OPUS_A8W8_BS_GROUPED_TAKES(
       ldsfb > 0, OPUS_A8W8_BS_GROUPED_UNSUPPORTED_LAYOUT,
-      ": w_scale must have the layout of WQ ([G, ceil(N/128), K/128] or [G, K/128, ceil(N/128)])");
+      ": w_scale must have the layout of WQ ([G, ceil(N/128), ceil(K/128)] or [G, ceil(K/128), ceil(N/128)])");
   OPUS_A8W8_BS_GROUPED_TAKES(XQ.stride(-1) == 1 && lda >= K && Y.stride(-1) == 1 && ldc >= N,
                              OPUS_A8W8_BS_GROUPED_UNSUPPORTED_LAYOUT, ": XQ and Y rows must be contiguous");
   const int64_t ldsfa = opus_scale_row_pitch(k128, M, x_scale.stride(-1), x_scale.stride(-2));
   OPUS_A8W8_BS_GROUPED_TAKES(
       ldsfa > 0, OPUS_A8W8_BS_GROUPED_UNSUPPORTED_LAYOUT,
-      ": x_scale must be M-contiguous (storage [K/128, M], e.g. per_1x128 quant with transpose_scale)");
+      ": x_scale must be M-contiguous (storage [ceil(K/128), M], e.g. per_1x128 quant with transpose_scale)");
   // Bounds. The kernel keeps a group of B, its scales, a batch of x_scale and the pitches in 32-bit ints. The
   // groups of w_scale may overlap (stride(0) 0: one broadcast scale); a group's range is its shape's.
   OPUS_A8W8_BS_GROUPED_TAKES(
