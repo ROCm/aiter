@@ -1155,7 +1155,9 @@ class TestLegacyFlydslHgemmConfigs(unittest.TestCase):
         self.assertFalse(out_strided.is_contiguous())
         a_ok = torch.empty((8, 1536), dtype=torch.bfloat16)
         b_ok = torch.empty((22528, 1536), dtype=torch.bfloat16)
-        for target_out in (out_mis, out_strided):
+        orig_copy = torch.Tensor.copy_
+
+        def _check_staged_out(target_out):
             active_stream = [None]
             events = []
 
@@ -1172,8 +1174,6 @@ class TestLegacyFlydslHgemmConfigs(unittest.TestCase):
             def _fake_band(*args, **kwargs):
                 events.append(("launch", active_stream[0]))
                 return expected
-
-            orig_copy = torch.Tensor.copy_
 
             def _track_copy(dst, src, *args, **kwargs):
                 if dst is target_out:
@@ -1196,6 +1196,9 @@ class TestLegacyFlydslHgemmConfigs(unittest.TestCase):
                 self.assertEqual(ret.data_ptr(), target_out.data_ptr())
                 self.assertTrue(torch.equal(ret, expected))
                 self.assertEqual(events, [("launch", stream), ("copy", stream)])
+
+        for target_out in (out_mis, out_strided):
+            _check_staged_out(target_out)
 
     def test_band_rejects_narrow_block_n_override_for_22528(self):
         from types import SimpleNamespace
@@ -1228,11 +1231,11 @@ class TestLegacyFlydslHgemmConfigs(unittest.TestCase):
                 "get_device_properties",
                 return_value=SimpleNamespace(multi_processor_count=256),
             ),
+            self.assertRaisesRegex(ValueError, "unsupported band-stream tile"),
         ):
-            with self.assertRaisesRegex(ValueError, "unsupported band-stream tile"):
-                band_mod.gemm_a16w16_band(
-                    fake_a, fake_b, None, None, torch.bfloat16, None, cfg_128x80
-                )
+            band_mod.gemm_a16w16_band(
+                fake_a, fake_b, None, None, torch.bfloat16, None, cfg_128x80
+            )
 
     def test_gfx1250_legacy_wrapper_routing(self):
         from contextlib import nullcontext
