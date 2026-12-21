@@ -60,10 +60,7 @@ def generate_gemm_a16w16_inputs(M, N, K, dtype, layout="TN", output=True, bias=F
 # Test plain BF16 GEMMs - the most common types.
 @pytest.mark.parametrize("M, N, K", get_shapes())
 @pytest.mark.parametrize("backend", ["triton", "gluon"])
-@pytest.mark.parametrize("kernel_type", ["bandwidth_bound", "compute_bound"])
-def test_gemm_a16_w16(M: int, N: int, K: int, backend, kernel_type):
-    if backend == "triton" and kernel_type != "bandwidth_bound":
-        pytest.skip("kernel_type only applies to the gluon backend")
+def test_gemm_a16_w16(M: int, N: int, K: int, backend):
     if backend == "gluon" and not is_gluon_supported():
         pytest.skip("Gluon not supported on this architecture")
     _skip_if_triton_on_gfx1250(backend)
@@ -78,7 +75,7 @@ def test_gemm_a16_w16(M: int, N: int, K: int, backend, kernel_type):
 
     torch_out = F.linear(x, w, bias=None)
 
-    triton_out = gemm_a16w16(x, w, backend=backend, kernel_type=kernel_type)
+    triton_out = gemm_a16w16(x, w, backend=backend)
 
     torch.testing.assert_close(triton_out, torch_out, atol=1e-1, rtol=1e-2)
 
@@ -114,12 +111,9 @@ def test_gemm_a16_w16_large_output(M: int, N: int, K: int):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("output", [True, False])
 @pytest.mark.parametrize("backend", ["triton", "gluon"])
-@pytest.mark.parametrize("kernel_type", ["bandwidth_bound", "compute_bound"])
 def test_gemm_a16_w16_activation(
-    M: int, N: int, K: int, dtype, output, activation, backend, kernel_type
+    M: int, N: int, K: int, dtype, output, activation, backend
 ):
-    if backend == "triton" and kernel_type != "bandwidth_bound":
-        pytest.skip("kernel_type only applies to the gluon backend")
     if backend == "gluon" and not is_gluon_supported():
         pytest.skip("Gluon not supported on this architecture")
     _skip_if_triton_on_gfx1250(backend)
@@ -148,7 +142,6 @@ def test_gemm_a16_w16_activation(
         y,
         activation=activation,
         backend=backend,
-        kernel_type=kernel_type,
     )
 
     torch.testing.assert_close(triton_out, torch_out, atol=1e-1, rtol=1e-2)
@@ -157,10 +150,7 @@ def test_gemm_a16_w16_activation(
 @pytest.mark.parametrize("M, N, K", get_shapes())
 @pytest.mark.parametrize("layout", ["TT", "NN", "NT"])
 @pytest.mark.parametrize("backend", ["triton", "gluon"])
-@pytest.mark.parametrize("kernel_type", ["bandwidth_bound", "compute_bound"])
-def test_gemm_a16_w16_layout(M: int, N: int, K: int, layout, backend, kernel_type):
-    if backend == "triton" and kernel_type != "bandwidth_bound":
-        pytest.skip("kernel_type only applies to the gluon backend")
+def test_gemm_a16_w16_layout(M: int, N: int, K: int, layout, backend):
     if backend == "gluon" and not is_gluon_supported():
         pytest.skip("Gluon not supported on this architecture")
     _skip_if_triton_on_gfx1250(backend)
@@ -173,9 +163,7 @@ def test_gemm_a16_w16_layout(M: int, N: int, K: int, layout, backend, kernel_typ
 
     torch_out = F.linear(x, w, bias=None)
 
-    triton_out = gemm_a16w16(
-        x, w, None, out_dtype, y, backend=backend, kernel_type=kernel_type
-    )
+    triton_out = gemm_a16w16(x, w, None, out_dtype, y, backend=backend)
 
     torch.testing.assert_close(triton_out, torch_out, atol=1e-1, rtol=1e-1)
 
@@ -270,7 +258,7 @@ def test_gemm_a16w16_persistent_output(M: int, N: int, K: int, layout, output, b
     torch.testing.assert_close(triton_out, torch_out, atol=1e-1, rtol=1e-1)
 
 
-# gfx1250 gluon compute_bound epilogues (REGISTER_STORE): 0 = LDS + TDM store, 1 = register store from the WMMA
+# gfx1250 gluon epilogues (REGISTER_STORE): 0 = LDS + TDM store, 1 = register store from the WMMA
 # layout, 2 = coalesced register store.  Shapes cover the gpt-oss bucket edges (1024/1025, 2048/2049, 3072/3073) and
 # M/N tails that a 256x256 or 128x128 tile leaves partial.
 _STORE_CONFIG = {
@@ -280,7 +268,10 @@ _STORE_CONFIG = {
     "NUM_BUFFERS": 4,
     "num_warps": 4,
     "waves_per_eu": 1,
-    "kernel_type": "compute_bound",
+    "num_ctas": 1,
+    "TDM_FUSION": 0,
+    "B2B_WMMA": 0,
+    "READ_AHEAD": 1,
 }
 
 
@@ -310,30 +301,8 @@ def test_gemm_a16w16_gfx1250_register_store(M, N, K, register_store, dtype, bias
     torch.testing.assert_close(out, F.linear(x, w, bias=b), atol=1e-1, rtol=1e-2)
 
 
-def test_gemm_a16w16_gfx1250_store_env_override(monkeypatch):
-    """AITER_GFX1250_A16W16_STORE overrides the entry's REGISTER_STORE (A/B only) and rejects other values."""
-    if not is_gluon_supported():
-        pytest.skip("Gluon not supported on this architecture")
-    torch.manual_seed(0)
-    x = torch.randn((257, 2880), dtype=torch.bfloat16, device="cuda")
-    w = torch.randn((640, 2880), dtype=torch.bfloat16, device="cuda") / 2880**0.5
-    ref = F.linear(x, w)
-    for mode in ("0", "1", "2"):
-        monkeypatch.setenv("AITER_GFX1250_A16W16_STORE", mode)
-        out = gemm_a16w16(
-            x, w, config=dict(_STORE_CONFIG, REGISTER_STORE=0), backend="gluon"
-        )
-        torch.testing.assert_close(out, ref, atol=1e-1, rtol=1e-2)
-    monkeypatch.setenv("AITER_GFX1250_A16W16_STORE", "3")
-    with pytest.raises(ValueError):
-        gemm_a16w16(x, w, config=dict(_STORE_CONFIG), backend="gluon")
-    monkeypatch.delenv("AITER_GFX1250_A16W16_STORE")
-    with pytest.raises(ValueError):
-        gemm_a16w16(x, w, config=dict(_STORE_CONFIG, REGISTER_STORE=5), backend="gluon")
-
-
 # The gpt-oss entries are tuned on a 96-CU DPX partition and live in configs/gfx1250/96cu/: a 96-CU device must pick
-# them (not the 96cu DEFAULT's bandwidth_bound rows), and every bucket they select must compute the right result.
+# them (not the 96cu DEFAULT), and every bucket they select must compute the right result.
 _GPTOSS_SHAPES = [
     (5120, 2880),  # TP1 QKV
     (2880, 4096),  # TP1 O
@@ -363,7 +332,7 @@ def test_gemm_a16w16_gfx1250_gptoss_96cu_lookup(N, K, monkeypatch):
             config, tuned = gemm_config_utils.get_gemm_config(
                 "GEMM-A16W16", M, N, K, backend="gluon", cu_num=96
             )
-            assert tuned and config["kernel_type"] == "compute_bound", (
+            assert tuned, (
                 M,
                 N,
                 K,
@@ -383,4 +352,67 @@ def test_gemm_a16w16_gfx1250_gptoss_tuned(M, N, K):
     w = torch.randn((N, K), dtype=torch.bfloat16, device="cuda") / K**0.5
     torch.testing.assert_close(
         gemm_a16w16(x, w, backend="gluon"), F.linear(x, w), atol=1e-1, rtol=1e-2
+    )
+
+
+def _gfx1250_base_config():
+    # The default of every key.
+    return {
+        "BLOCK_M": 128,
+        "BLOCK_N": 128,
+        "BLOCK_K": 64,
+        "NUM_BUFFERS": 3,
+        "num_warps": 4,
+        "waves_per_eu": 1,
+        "num_ctas": 1,
+        "TDM_FUSION": 0,
+        "REGISTER_STORE": 0,
+        "B2B_WMMA": 0,
+        "READ_AHEAD": 1,
+    }
+
+
+# One key changed at a time from a base config that uses every path's default. K = 2880 is
+# not a multiple of BLOCK_K (a partial last tile); K = 64 has one K tile, fewer than the
+# NUM_BUFFERS - 1 tiles of the pipeline. The keys that change the LDS tiles, the
+# descriptors or the cluster layouts run in every layout; the others only in TN.
+_GFX1250_LAYOUT_KEY_CASES = [
+    {},
+    {"TDM_FUSION": 1},
+    {"num_ctas": 2},
+    {"num_ctas": 4, "REGISTER_STORE": 1},
+    {"num_ctas": 2, "TDM_FUSION": 1},
+    {"READ_AHEAD": 0},
+    {"READ_AHEAD": 0, "TDM_FUSION": 1},
+    {"READ_AHEAD": 0, "num_ctas": 2},
+]
+_GFX1250_TN_KEY_CASES = [
+    {"NUM_BUFFERS": 2},
+    {"NUM_BUFFERS": 6},
+    {"REGISTER_STORE": 1},
+    {"REGISTER_STORE": 2},
+    {"B2B_WMMA": 1},
+    {"num_warps": 2},
+    {"num_warps": 8},
+    {"READ_AHEAD": 0, "NUM_BUFFERS": 6},
+]
+_GFX1250_KEY_CASES = [
+    (layout, keys)
+    for keys in _GFX1250_LAYOUT_KEY_CASES
+    for layout in ("TN", "NN", "NT", "TT")
+] + [("TN", keys) for keys in _GFX1250_TN_KEY_CASES]
+
+
+@pytest.mark.parametrize("M, N, K", [(1, 1024, 2880), (300, 640, 2880), (257, 512, 64)])
+@pytest.mark.parametrize("layout, keys", _GFX1250_KEY_CASES, ids=str)
+def test_gemm_a16w16_gfx1250_keys(layout, M, N, K, keys):
+    if not is_gluon_supported():
+        pytest.skip("Gluon not supported on this architecture")
+    x, w, _, _, _ = generate_gemm_a16w16_inputs(
+        M, N, K, torch.bfloat16, layout=layout, output=False
+    )
+    config = dict(_gfx1250_base_config(), **keys)
+    out = gemm_a16w16(x, w, config=config, backend="gluon")
+    torch.testing.assert_close(
+        out, F.linear(x, w), atol=1e-1, rtol=1e-2, msg=lambda m: f"keys={keys}: {m}"
     )

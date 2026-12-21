@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-import os
+import math
 
 import torch
 import triton
@@ -467,69 +467,39 @@ def _gemm_a16w16_native(
             _is_gluon_available()
         ), f"Gluon backend requires one of {_GLUON_SUPPORTED_ARCHS}, got '{get_arch()}'"
         from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a16w16 import (
-            _KERNEL_MAP,
-            create_shared_layouts,
-            create_wmma_layouts,
+            gemm_a16w16_gfx1250,
         )
         from aiter.ops.triton._gluon_kernels.gfx1250.gemm.common import (
             create_store_layout,
         )
 
-        assert (
-            kernel_type in _KERNEL_MAP
-        ), f"Unknown kernel_type '{kernel_type}', must be one of {list(_KERNEL_MAP.keys())}"
-        _LOGGER.info(
-            "GEMM_A16W16 [gluon/gfx1250]: x=%s w=%s kernel=%s",
-            x.shape,
-            w.shape,
-            kernel_type,
-        )
-
         M, K = x.shape
         N, _ = w.shape
-
         if config is None:
             config, _ = get_gemm_config("GEMM-A16W16", M, N, K, backend="gluon")
+        # gfx1250 has one a16w16 kernel; kernel_type does not select anything.
+        num_warps, num_ctas = config["num_warps"], config["num_ctas"]
+        assert config["TDM_FUSION"] in (0, 1) and config["B2B_WMMA"] in (0, 1)
+        assert config["READ_AHEAD"] in (0, 1)
+        assert config["REGISTER_STORE"] in (
+            0,
+            1,
+            2,
+        ), f"REGISTER_STORE must be 0, 1 or 2, got {config['REGISTER_STORE']}"
+        assert (
+            config["REGISTER_STORE"] != 2 or num_ctas == 1
+        ), "REGISTER_STORE 2 needs num_ctas=1"
 
-        kernel_type_from_config = config.pop("kernel_type", None)
-        if kernel_type_from_config is not None:
-            kernel_type = kernel_type_from_config
-        register_store = config.pop("REGISTER_STORE", 0)
-
-        BLOCK_M = config["BLOCK_M"]
-        BLOCK_N = config["BLOCK_N"]
-        BLOCK_K = config["BLOCK_K"]
-        NUM_BUFFERS = config.get("NUM_BUFFERS", 2)
-        num_warps = config["num_warps"]
-        waves_per_eu = config.get("waves_per_eu", 0)
-
-        num_k_tiles = triton.cdiv(K, BLOCK_K)
-        _MIN_BUFFERS = {"bandwidth_bound": 1, "compute_bound": 2}
-        _DEPTH_SLACK = {"compute_bound": 2}
-
-        if kernel_type_from_config is None:
-            depth_cap = num_k_tiles - _DEPTH_SLACK.get(kernel_type, 0)
-            if depth_cap < _MIN_BUFFERS[kernel_type]:
-                needed = _MIN_BUFFERS[kernel_type] + _DEPTH_SLACK.get(kernel_type, 0)
-                _LOGGER.warning(
-                    "GEMM_A16W16 [gluon/gfx1250]: kernel_type='%s' needs "
-                    "num_k_tiles>=%s but num_k_tiles=%s (K=%s, BLOCK_K=%s); "
-                    "defaults to kernel_type='bandwidth_bound'.",
-                    kernel_type,
-                    needed,
-                    num_k_tiles,
-                    K,
-                    BLOCK_K,
-                )
-                kernel_type = "bandwidth_bound"
-                depth_cap = num_k_tiles
-        else:
-            depth_cap = num_k_tiles - _DEPTH_SLACK.get(kernel_type, 0)
-
-        NUM_BUFFERS = min(NUM_BUFFERS, depth_cap)
+        # READ_AHEAD 1 needs K tiles >= NUM_BUFFERS + 2 and 2 buffers: with fewer K tiles
+        # it runs as READ_AHEAD 0, which needs K tiles >= NUM_BUFFERS.
+        num_k_tiles = triton.cdiv(K, config["BLOCK_K"])
+        read_ahead = config["READ_AHEAD"]
+        num_buffers = min(config["NUM_BUFFERS"], num_k_tiles - 2)
+        if not read_ahead or num_buffers < 2:
+            read_ahead = 0
+            num_buffers = min(config["NUM_BUFFERS"], num_k_tiles)
 
         w = w.T
-
         if x.stride(1) == 1:
             layout = "T"
         elif x.stride(0) == 1:
@@ -538,7 +508,6 @@ def _gemm_a16w16_native(
             raise ValueError(
                 f"x must be contiguous in at least one dimension, got strides {x.stride()}"
             )
-
         if w.stride(1) == 1:
             layout += "T"
         elif w.stride(0) == 1:
@@ -551,40 +520,17 @@ def _gemm_a16w16_native(
         if y is None:
             y = torch.empty((M, N), dtype=dtype, device=x.device)
 
-        wmma_layout, operand_a, operand_b = create_wmma_layouts(num_warps)
-        shared_a, shared_b = create_shared_layouts(
-            BLOCK_M, BLOCK_N, BLOCK_K, layout, x.element_size() * 8
-        )
-
-        grid = (triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N), 1)
-
-        # compute_bound's epilogue, picked by the config entry's "REGISTER_STORE":
-        # 0 = the LDS-staged TDM store (default: entries without the key are unchanged), 1 = register store from the
-        # WMMA layout, 2 = coalesced register store (convert_layout, 16-byte buffer stores). For A/B only,
-        # AITER_GFX1250_A16W16_STORE overrides the entry's value for this (non-persistent gluon compute_bound)
-        # kernel; it must be unset in serving.
-        extra_kwargs = {}
-        if kernel_type == "compute_bound":
-            store_mode = int(
-                os.environ.get("AITER_GFX1250_A16W16_STORE", register_store)
-            )
-            if store_mode not in (0, 1, 2):
-                raise ValueError(
-                    f"REGISTER_STORE / AITER_GFX1250_A16W16_STORE must be 0, 1 or 2, got {store_mode}"
-                )
-            extra_kwargs["REGISTER_STORE"] = store_mode
-            if store_mode == 2:
-                extra_kwargs["STORE_LAYOUT"] = create_store_layout(
-                    BLOCK_N, num_warps, y.element_size() * 8
-                )
+        # The first warp bit walks N, the others walk M (none for one warp).
+        warp_bases = [
+            (0, 1) if i == 0 else (1 << (i - 1), 0)
+            for i in range(int(math.log2(num_warps)))
+        ]
 
         _LOGGER.info(
-            "GEMM_A16W16 [gluon, non-persistent]: x=%s w=%s",
-            x.shape,
-            w.shape,
+            "GEMM_A16W16 [gluon/gfx1250]: x=%s w=%s layout=%s", x.shape, w.shape, layout
         )
-
-        _KERNEL_MAP[kernel_type][grid](
+        grid = (triton.cdiv(M, config["BLOCK_M"]) * triton.cdiv(N, config["BLOCK_N"]),)
+        gemm_a16w16_gfx1250[grid](
             x,
             w,
             y,
@@ -598,24 +544,28 @@ def _gemm_a16w16_native(
             w.stride(1),
             y.stride(0),
             y.stride(1),
-            BLOCK_M=BLOCK_M,
-            BLOCK_N=BLOCK_N,
-            BLOCK_K=BLOCK_K,
-            NUM_BUFFERS=NUM_BUFFERS,
+            BLOCK_M=config["BLOCK_M"],
+            BLOCK_N=config["BLOCK_N"],
+            BLOCK_K=config["BLOCK_K"],
+            NUM_BUFFERS=num_buffers,
             LAYOUT=layout,
-            SHARED_LAYOUT_A=shared_a,
-            SHARED_LAYOUT_B=shared_b,
-            WMMA_LAYOUT=wmma_layout,
-            OPERAND_LAYOUT_A=operand_a,
-            OPERAND_LAYOUT_B=operand_b,
+            warp_bases=tuple(warp_bases),
+            num_warps=num_warps,
+            # num_ctas is the cluster size at launch; the kernel also reads it.
+            num_ctas=num_ctas,
+            TDM_FUSION=config["TDM_FUSION"],
+            REGISTER_STORE=config["REGISTER_STORE"],
+            B2B_WMMA=config["B2B_WMMA"],
+            READ_AHEAD=read_ahead,
+            coalesced_store_layout=create_store_layout(
+                config["BLOCK_N"], num_warps, elem_bits=y.element_size() * 8
+            ),
             activation=_get_activation_from_str(activation) if activation else None,
             USE_ACTIVATION=activation is not None,
             ADD_BIAS=(bias is not None),
-            num_warps=num_warps,
-            waves_per_eu=waves_per_eu,
-            **extra_kwargs,
+            # Triton gives waves_per_eu to the compiler as the amdgpu-waves-per-eu hint.
+            waves_per_eu=config["waves_per_eu"],
         )
-
         return y
 
     _LOGGER.info("GEMM_A16W16 [triton]: x=%s w=%s", x.shape, w.shape)
