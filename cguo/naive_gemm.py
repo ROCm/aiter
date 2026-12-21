@@ -3,15 +3,14 @@
 GEMM2 both call gemm(): one 64-row M tile of MXFP8 activations times a few
 16-row blocks of MXFP4 weight rows per wave, over all of K::
 
-    acc[j][m] = W[w_rows[j] + 0..15, :] @ A[a_rows[16m .. 16m + 15], :]^T     (fp32)
+    acc[j][m] = W[block j, :] @ A[a_rows[16m .. 16m + 15], :]^T     (fp32)
 
-The two GEMMs differ only in where the tile's A rows are (the ``a_rows`` table)
-and which weight rows each wave owns (``w_rows``).
+Each wave computes four 16-row weight blocks. GEMM1 supplies two gate/up
+pairs in small_m's a16w4 layout. GEMM2 supplies four row-major blocks.
 
 Three LDS stages hold activation tiles and E8M0 scales. The prologue issues
 two tiles, the main loop refills the released stage, and the epilogue drains
-the ring. VGPR slots alternate between 128-K steps within a tile. GMEM weights
-and scales keep their plain row-major layouts [N, K/2] and [N, K/32].
+the ring. VGPR slots alternate between 128-K steps within a tile.
 
 MFMA: v_mfma_scale_f32_16x16x128_f8f6f4 with the weights as operand A (FP4) and
 the activations as operand B (FP8), so one instruction is a 16 (weight rows) x
@@ -60,7 +59,7 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k):
     a_rows         LDS table: a_rows[r] is the row of ``a`` that is tile row r
                    (an empty tile row may name any row; the caller drops its output)
     w, w_scale     this expert's FP4 weights [N, k / 2] and E8M0 [N, k / 32]
-    w_rows         first rows of this wave's 16-row weight blocks (wave-uniform)
+    w_rows         first rows of two gate/up pairs (GEMM1) or four independent blocks (GEMM2)
 
     Returns acc[j][m], 4 fp32 per lane in the layout of the module docstring.
     """
@@ -68,6 +67,8 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k):
     K_TILES = k // tile_k
     K_STEPS = tile_k // MFMA_K
     M_BLOCKS = TILE_M // 16
+    gate_up = len(w_rows) == 2  # two paired blocks in GEMM1, four independent blocks in GEMM2
+    N_BLOCKS = 2 * len(w_rows) if gate_up else len(w_rows)
     STEP_BYTES = TILE_M * (MFMA_K + 4)
     STAGE_BYTES = K_STEPS * STEP_BYTES
     SCALE_OFFSET = TILE_M * MFMA_K
@@ -93,7 +94,7 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k):
     mma = fx.make_mma_atom(
         rocdl.cdna4.MFMA_Scale(16, 16, MFMA_K, fx.Float4E2M1FN, fx.Float8E4M3FN, opsel_a=0, opsel_b=0)
     )
-    acc = [[fx.make_rmem_tensor(4, fx.Float32) for _ in range_constexpr(M_BLOCKS)] for _ in w_rows]
+    acc = [[fx.make_rmem_tensor(4, fx.Float32) for _ in range_constexpr(M_BLOCKS)] for _ in range_constexpr(N_BLOCKS)]
     for acc_j in acc:
         for acc_jm in acc_j:
             acc_jm.store(fx.Vector.filled(4, 0.0, fx.Float32))
@@ -102,8 +103,8 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k):
         return (
             [fx.make_rmem_tensor(8, fx.Int32) for _ in range_constexpr(M_BLOCKS)],
             [fx.make_rmem_tensor(1, fx.Int32) for _ in range_constexpr(M_BLOCKS)],
-            [fx.make_rmem_tensor(4, fx.Int32) for _ in w_rows],
-            [fx.make_rmem_tensor(1, fx.Int32) for _ in w_rows],
+            [fx.make_rmem_tensor(4, fx.Int32) for _ in range_constexpr(N_BLOCKS)],
+            [fx.make_rmem_tensor(1, fx.Int32) for _ in range_constexpr(N_BLOCKS)],
         )
 
     slots = [new_slot(), new_slot()]
@@ -133,10 +134,21 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k):
         a_frag, a_scales, w_frag, w_scales = slot
         step = kt * K_STEPS + ks
         for j in range_constexpr(len(w_rows)):
-            row = w_rows[j] + row16
-            w_frag[j].store(buf_copy_load(w_t, row * (k // 32) + step * 4 + g, unit_elems=4))
-            dword = ws_t[row * (k // MFMA_K) + step]
-            w_scales[j].store(fx.Vector.from_elements([dword], fx.Int32))
+            if const_expr(gate_up):
+                block = w_rows[j] // 16
+                # A lane's four E8M0 bytes are [gate even, up even, gate odd, up odd].
+                dword = buf_copy_load(ws_t, block * (k // 4) + (step // 2) * WAVE + lane)
+                for gu in range_constexpr(2):
+                    idx = j + gu * len(w_rows)
+                    w_idx = (block * 2 + gu) * (k // 2) + step * WAVE + lane
+                    w_frag[idx].store(buf_copy_load(w_t, w_idx, unit_elems=4))
+                    scale = (dword >> (((step % 2) * 2 + gu) * 8)) & 0xFF
+                    w_scales[idx].store(fx.Vector.from_elements([scale], fx.Int32))
+            else:
+                row = w_rows[j] + row16
+                w_frag[j].store(buf_copy_load(w_t, row * (k // 32) + step * 4 + g, unit_elems=4))
+                dword = ws_t[row * (k // MFMA_K) + step]
+                w_scales[j].store(fx.Vector.from_elements([dword], fx.Int32))
 
         # Issue the independent GMEM weight loads before waiting on the tile's A DMA.
         if const_expr(newer_tiles is not None):
@@ -154,10 +166,11 @@ def gemm(stage, a, a_scale, a_rows, w, w_scale, w_rows, *, k, tile_k):
     def mma_step(slot):
         a_frag, a_scales, w_frag, w_scales = slot
         for m in range_constexpr(M_BLOCKS):
-            for j in range_constexpr(len(w_rows)):
+            for j in range_constexpr(N_BLOCKS):
+                sw = fx.Vector(w_scales[j].load())[0] if const_expr(gate_up) else scale_of(w_scales[j])
                 fx.gemm(
                     mma, acc[j][m], w_frag[j], a_frag[m], acc[j][m],
-                    scale_a=scale_of(w_scales[j]), scale_b=scale_of(a_scales[m]),
+                    scale_a=sw, scale_b=scale_of(a_scales[m]),
                 )  # fmt: skip
 
     def compute(kt, next_newer):

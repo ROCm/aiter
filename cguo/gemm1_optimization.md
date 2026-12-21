@@ -2,7 +2,7 @@
 
 在单卡 BALANCE 测试中，优化版 GEMM1 从 **282.24 µs 降到 145.26 µs**，加速 **1.94 倍**。同批线上 `small_m` barrier 版为 **139.39 µs**。主要收益来自预排 FP4 权重 W1 和 E8M0 scale，建议先改这两处，保留现有工作分配。
 
-基线为 `cguo/mega355` 的 `91121019a`。下文的 `pair32asc` 等名称对应实验副本，优化尚未合入 [naive_gemm.py](naive_gemm.py)。[原始 README](README.md) 记录的是早期八卡端到端测试，两组时间不能直接比较。
+基线为 `cguo/mega355` 的 `91121019a`。当前 [naive_gemm.py](naive_gemm.py) 对应 `wson64`，保留 BM64。`pair32asc` 是后续实验副本。[原始 README](README.md) 记录的是早期八卡端到端测试，两组时间不能直接比较。
 
 ## 单卡实测
 
@@ -42,7 +42,7 @@
 
 ### FP4 W1 读取次数不变，地址更连续
 
-[naive 的 load_step](naive_gemm.py#L131) 已经用 `buffer_load_dwordx4` 让每个 lane 读 16 B。以一个 16 行权重块为例，省略块起始地址后，字节偏移如下。
+[naive 的 load_step](naive_gemm.py#L132) 已经用 `buffer_load_dwordx4` 让每个 lane 读 16 B。以一个 16 行权重块为例，省略块起始地址后，字节偏移如下。
 
 ```python
 row16, g = lane % 16, lane // 16
@@ -111,13 +111,13 @@ MI355X 每个 CU 有 160 KiB LDS，最多容纳 32 个 wave。每个 WG 有 256 
 
 ## 建议实施顺序
 
-1. 先在 [bind_weights](naive_mega_moe.py#L618) 和 `load_step` 接入预排的 W1 和 scale。分开验证地址与数值，再对预排路径启用 cache hint。
+1. [bind_weights](naive_mega_moe.py#L619) 在绑定时预排 W1 和 scale。下一步可单独验证预排路径的 cache hint。
 2. 两步复用 scale，验证奇数 K 步收尾。再接入 BM32/BM64 选择和 A scale 预载，检查逻辑行距、寄存器用量与驻留数。保留默认工作分配。
 3. 要继续缩短两段总时长，优先测 W2。单独预排 W2 和 scale 并调整 cache hint，GEMM2 从 95.655 降到 68.420 µs。下一步在组合版本和八卡跨 rank 写回下复核。
 
 ## 复现和原始数据
 
-从仓库根目录开始。`test_mega_moe_gemm.py --impl both` 可直接对照基线和线上 barrier 版。复测实验副本需要挂载归档目录。示例使用 GPU 4，可换成空闲卡。
+从仓库根目录开始。`test_mega_moe_gemm.py --impl both` 可直接对照当前 `wson64` 和线上 barrier 版。复测实验副本需要挂载归档目录。示例使用 GPU 4，可换成空闲卡。
 
 ```bash
 set -eo pipefail

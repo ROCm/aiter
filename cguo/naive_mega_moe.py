@@ -23,11 +23,11 @@ combine -- in the phases of small_m::
 GEMM1 and GEMM2 are the same function (naive_gemm.gemm, one K-tile loop); only
 the A rows and the weight rows differ.
 
-Layouts, all plain row-major:
+Input layouts at bind_weights:
 
 * weights: w1 [epr, 2I, D/2] FP4, rows [0, I) gate and [I, 2I) up; w2
   [epr, D, I/2]; scales [.., .., K/32] E8M0 bytes (the reference layout of
-  test_mega_moe_v2._quantize_weights, not shuffled)
+  test_mega_moe_v2._quantize_weights). Only W1 and its scale are shuffled at bind time.
 * activations: MXFP8, [rows, K] bytes and [rows, K/32] E8M0 bytes
 
 Cross-rank: every symmetric tensor comes from the mori heap at the same offset
@@ -62,6 +62,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
     ptr_arg,
     ptr_buf_tensor,
 )
+from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
 from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -439,7 +440,7 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                     w_rows = [col0 + 16 * j for j in range_constexpr(4)]
                 else:
                     col0 = n_tile * G1_COLS + wave * 32
-                    w_rows = [col0, col0 + 16, I + col0, I + col0 + 16]
+                    w_rows = [col0, col0 + 16]  # each block supplies both gate and up
                 acc = gemm(
                     stage, a, a_scale, a_rows,
                     weights + e * (weight_rows * k // 2),
@@ -617,6 +618,8 @@ class NaiveMegaMoE:
 
     def bind_weights(self, w1, w1_scale, w2, w2_scale):
         """Unshuffled MXFP4 weights: w1 [epr, 2I, D/2], w2 [epr, D, I/2], E8M0 scales [.., .., K/32]."""
+        w1 = shuffle_weight_a16w4(w1.contiguous(), 16, True)
+        w1_scale = shuffle_scale_a16w4(w1_scale.reshape(-1, self.model_dim // 32), self.epr, True)
         self.weights = tuple(t.contiguous() for t in (w1, w1_scale, w2, w2_scale))
 
     def forward(self, x, wts, ids):
