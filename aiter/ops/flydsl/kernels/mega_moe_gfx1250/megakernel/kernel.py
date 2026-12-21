@@ -425,6 +425,7 @@ def make_megakernel(
         and not st_kw["XQ"]
         and b_placed1
         and b_placed2
+        and not (ep4 and npes == 8 and int(max_tok_per_rank) >= 4096)
         and not SE
         and not G2E
         and R1S % 2 == 0
@@ -442,9 +443,15 @@ def make_megakernel(
     from .config import EP4_MAX_TOKENS, EP4_PREFILL_TOKENS, EP4_SLOTS_TOKENS
 
     EP4 = bool(ep4 and not SE)
+    IS_EP4 = EP4 and npes == 4
+    IS_EP8 = EP4 and npes == 8
     if ep4 and (
         ep4 not in ("iod", "plain")
-        or (npes, H, I, E, EPR, K, EPR_PAD) != (4, 5120, 2304, 384, 96, 6, 128)
+        or (npes, H, I, E, EPR, K, EPR_PAD)
+        not in (
+            (4, 5120, 2304, 384, 96, 6, 128),
+            (8, 5120, 2304, 384, 48, 6, 64),
+        )
         or stage1_act != 1
         or int(max_tok_per_rank) > EP4_MAX_TOKENS
         or int(comb_slot_stride) < H * 2
@@ -461,11 +468,17 @@ def make_megakernel(
         )
         or (
             not COMPACT
+            and IS_EP4
             and (TM not in (16, 32) or int(max_tok_per_rank) > EP4_SLOTS_TOKENS)
         )
+        or (
+            not COMPACT
+            and IS_EP8
+            and (TM not in (16, 32, 64) or int(cap) >= 4096)
+        )
     ):
-        raise ValueError("unexpected DSV4.1 EP4 geometry")
-    GROUP_RESERVE = EP4 and not COMPACT and TM == 32 and G > 256
+        raise ValueError("unexpected DSV4.1 EP4/EP8 geometry")
+    GROUP_RESERVE = IS_EP4 and not COMPACT and TM == 32 and G > 256
     if GROUP_RESERVE and (
         2 + (DEST_STRIDE + 3) // 4 > min(256, G)
         or GATE_S + 256 * protocol.GATE_STRIDE + DEST_STRIDE > GATE_R
@@ -479,21 +492,25 @@ def make_megakernel(
         and loc_group1 == loc_group2 == 2
     )
     HALF = EP4 and STREAM
-    SPLIT = EP4 and STREAM and TM == 128
+    EP8_OPT = int(os.environ.get("AITER_EP8_OPT", "2")) if IS_EP8 else 0
+    SPLIT = (IS_EP4 or (IS_EP8 and EP8_OPT >= 1)) and STREAM and TM == 128
+    SPLIT_EPLB = IS_EP4 or (IS_EP8 and EP8_OPT >= 2)
     # No rank may hand a plain plane to a placed reader or vice versa.
     # In particular a failed placement on just one rank must not change
     # the scratch layout or cause different ranks to take different cuts.
     COPY_OK = PHASE if ep4 == "iod" else not (b_placed1 or b_placed2)
     HANDOFF = (
-        SPLIT
+        EP4
+        and STREAM
+        and TM == 128
         and not PLANAR_LDS
         and not lds_interleave2
         and num_buffers == num_buffers2 == 3
         and tile_k == tile_k2 == 256
     )
     DEFER_SC = int(DEFER_SC or HANDOFF)
-    SHORT = EP4 and STREAM and npes * int(max_tok_per_rank) <= 65535
-    SEND_PREFIX = 128 if EP4 and STREAM and max_tok_per_rank <= 2048 else 0
+    SHORT = IS_EP4 and STREAM and npes * int(max_tok_per_rank) <= 65535
+    SEND_PREFIX = 128 if IS_EP4 and STREAM and max_tok_per_rank <= 2048 else 0
     if SEND_PREFIX and (
         CAP >= 65536 or MAXR >= 32768 or MAXR > SEND_PREFIX * TALLY_CHUNK
     ):
@@ -517,7 +534,13 @@ def make_megakernel(
 
         # Spare plan entry 96 holds the helper's m-tiles, entry 97 the
         # copy command. They fit the four existing 32-lane plan chunks.
-        if PLAN_SLOT < 128 or CAP >= 1 << 24 or G <= st_kw["P"]:
+        # EP4 (EPR=96) uses plan entries 96/97 of a 128-entry slot; EP8 (EPR=48)
+        # uses entries EPR..EPR+1+npes-1 of a 64-entry slot.
+        if (
+            PLAN_SLOT < (128 if npes == 4 else EPR + 1 + npes)
+            or CAP >= 1 << 24
+            or G <= st_kw["P"]
+        ):
             raise ValueError("EP4 helper plan does not fit")
         shard = ep4_shard(ep4)
         extra = st_kw["FLAG_OFF"] + st_kw["TILE_CAP"] * protocol.FLAG_STRIDE
@@ -578,6 +601,7 @@ def make_megakernel(
             ("fan", WAVE if VOTE_W else 0, 0),
             ("plain", int(ep4 == "plain"), 0),
             ("veto", int(SPLIT and not COPY_OK), 0),
+            ("e8o", EP8_OPT, 0),
             ("ge", G2E * 1000 + G2E_AFTER if G2E else 0, 0),
             ("sl", SLOC, 0),
             ("cl", CLOC, 0),
@@ -602,6 +626,7 @@ def make_megakernel(
         VOTE_W=VOTE_W,
         COPY_OK=COPY_OK,
         SPLIT=SPLIT,
+        SPLIT_EPLB=SPLIT_EPLB,
         SPLIT_SPEC=shard,
         PLAN_EPR=EPR + int(SPLIT),
         PEER_CLOSE=(2 if SPLIT else 1) if EP4 else 0,

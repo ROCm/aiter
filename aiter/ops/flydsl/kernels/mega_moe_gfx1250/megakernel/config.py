@@ -63,12 +63,6 @@ SLOTS_RECV_PLACED = {
     None: 1024,
 }
 COMPACT_MAX_TOKENS = 8192
-#: Inclusive per-rank token cap for compact by (hidden, inter, world) where a
-#: shape stays on compact past COMPACT_MAX_TOKENS (e.g. DSV4.1 Flash EP8
-#: prefill through 32768 tokens per rank).
-COMPACT_MAX_TOKENS_BY_SHAPE = {
-    (5120, 2304, 8): 32768,  # DSV4.1 Flash, EP8
-}
 
 # DSV4.1 Flash EP4 (routed SiLU, no shared replicas). Keep the predicates
 # collective: a layer can fail to place one of its weights on just one rank.
@@ -117,6 +111,37 @@ def _dsv_ep4(config) -> bool:
             or (
                 iod_placement_reason() is not None
                 and _reads_placed(EP4_COMPACT_SMALL, config)
+            )
+        )
+    )
+
+
+def _dsv_ep8(config) -> bool:
+    """Eligibility for DSV4.1 Flash EP8 (32..32768 tpr, plain or IOD-placed)."""
+    geo = config.geometry
+    loc = os.environ.get("AITER_MOE_LOC", "0").strip() or "0"
+    if (
+        (config.world_size, config.hidden_dim, geo.inter_dim, geo.experts, config.topk)
+        != (8, 5120, 2304, 384, 6)
+        or not 32 <= geo.max_tokens_per_rank <= EP4_MAX_TOKENS
+        or not read_megakernel()
+        or not STREAM
+        or loc not in ("0", "1")
+    ):
+        return False
+    from aiter import ActivationType
+
+    from ..s1f_ctl import iod_placement_reason
+
+    return (
+        config.recipe.compute.activation == ActivationType.Silu
+        and config.combine_quant == "none"
+        and _mega_reason(config, COMPACT_TILES[-1][1]) is None
+        and (
+            loc == "0"
+            or (
+                iod_placement_reason() is not None
+                and _reads_placed(COMPACT_TILES[-1][1], config)
             )
         )
     )
@@ -297,6 +322,7 @@ SLOTS_TILE_M_TOKENS_PLACED = {
 SLOTS_G2_256_TOKENS_PLACED = {
     (5120, 2304, 2): 16,  # DSV4.1 Flash, EP2
     (5120, 2304, 4): 1 << 30,  # DSV4.1 Flash, EP4
+    (5120, 2304, 8): 1 << 30,  # DSV4.1 Flash, EP8
     None: 0,
 }
 #: GEMM1 stages of the 512 x 128 tile (IOD-placed W1 on the 512 x 128
@@ -457,6 +483,8 @@ def _slots_tile(config, max_tokens_per_rank, tile_m=None) -> dict:
         if max_tokens_per_rank > 64:
             # Let long runs share one W1 slice over two M16 groups.
             tile["tile_m"] = 32
+    elif _dsv_ep8(config):
+        tile["ep4"] = "iod" if placed else "plain"
     return tile
 
 
@@ -772,15 +800,10 @@ def compact_variants(config) -> list:
     EP4_MAX_TOKENS for eligible DSV4.1 instances. A step runs the kernel
     whose (recv_lo, recv_hi] holds its bound."""
     lo = slots_recv_cap(config) if slots_reason(config) is None else 0
-    cap_tok = COMPACT_MAX_TOKENS_BY_SHAPE.get(
-        (config.hidden_dim, config.geometry.inter_dim, config.world_size)
-    )
-    if cap_tok is not None:
-        top = min(config.max_recv, config.world_size * int(cap_tok))
-    else:
-        top = min(config.max_recv, config.world_size * COMPACT_MAX_TOKENS - 1)
+    top = min(config.max_recv, config.world_size * COMPACT_MAX_TOKENS - 1)
     ep4 = _dsv_ep4(config)
-    if ep4:
+    ep8 = _dsv_ep8(config)
+    if ep4 or ep8:
         top = config.max_recv
     out = []
     for upto, tile, ctas in _compact_tiles(config):
@@ -805,7 +828,7 @@ def compact_variants(config) -> list:
                 config.world_size,
             )
         )
-    if ep4:
+    if ep4 or ep8:
         from ..s1f_ctl import iod_placement_reason
 
         layout = "plain" if iod_placement_reason() is None else "iod"
@@ -813,7 +836,8 @@ def compact_variants(config) -> list:
             if stream_reason(config, tile, ctas) is None:
                 tile["ep4"] = layout
                 if (
-                    tile["tile_m"] == 128
+                    ep4
+                    and tile["tile_m"] == 128
                     and config.geometry.max_tokens_per_rank >= EP4_PREFILL_TOKENS
                 ):
                     # Leave more consumers on the initial GEMM1 wave.
@@ -986,10 +1010,6 @@ GEMM_SHORT_ROWS = {
     (6144, 3072): (96, 0),  # MiniMax-M3.1
     (5120, 2304, 2): (80, 0),  # DSV4.1 Flash, EP2
     (5120, 2304, 4): (80, 0),  # DSV4.1 Flash, EP4
-    # Real 2-node EP8, IOD-placed: 512 tokens per rank 179.7 -> 172.9, 2048
-    # 324.3 -> 317.3, 8192 943.1 -> 922.9, 32768 3458.1 -> 3398.7; unplaced
-    # 512 171.5 -> 168.7, 1024 220.7 -> 219.7, flat at 8192-32768.
-    (5120, 2304, 8): (80, 0),  # DSV4.1 Flash, EP8
     None: (0, 0),
 }
 
@@ -1162,7 +1182,7 @@ def compact_regions(config) -> dict:
             ) + 256 * stream_tile_cap(
                 compact_caps(config, hi, t["tile_m"]), t["tile_m"]
             )
-            if t.get("ep4") and t["tile_m"] == 128:
+            if t.get("ep4") and t["tile_m"] == 128 and config.world_size in (4, 8):
                 nb += ep4_shard(t["ep4"])["size"]
         regions[compact_ctl_region(i)] = nb
     return regions

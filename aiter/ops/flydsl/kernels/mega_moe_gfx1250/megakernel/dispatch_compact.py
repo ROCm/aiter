@@ -105,8 +105,11 @@ def plan_split(kc):
     Move only a suffix of whole source segments. The route list, weights
     and return slots stay in their original order. A rank declining IOD
     placement vetoes the move on all ranks for this launch.
+    Supports both EP4 (npes=4, EPR=96) and EP8 (npes=8, EPR=48, node-local
+    helper preferred to avoid cross-node weight copy when possible).
     """
     lane, wave, tid, rank = kc.lane, kc.wave, kc.tid, kc.rank
+    npes, EPR, EPR_CH, SEGS_PAD = kc.npes, kc.EPR, kc.EPR_CH, kc.SEGS_PAD
     m, tmp, start, counts = kc.l_m, kc.l_scan, kc.l_st, kc.l_rc
     cap = kc.i32_rows
 
@@ -119,64 +122,102 @@ def plan_split(kc):
     def tiles(x):
         return (x + fx.Int32(127)) >> fx.Int32(7)
 
-    # A wave owns one destination. Tie-break on lowest local id.
-    load = fx.Int32(0)
-    key = fx.Int32(0)
-    for j in range_constexpr(3):
-        expert = lane + fx.Int32(j * WAVE)
-        seg = wave * fx.Int32(96) + expert
-        total = fx.Int32(0)
-        for s in range_constexpr(4):
-            total = total + ld(m + (seg + fx.Int32(384 * s)) * fx.Int32(4))
-        load = load + tiles(total)
-        key = maximum(key, (total << fx.Int32(8)) + fx.Int32(95) - expert)
-    for j in range_constexpr(5):
-        src = (lane ^ fx.Int32(1 << j)) * fx.Int32(4)
-        load = load + fx.Int32(ds_bpermute(T.i32, src, load))
-        key = maximum(key, fx.Int32(ds_bpermute(T.i32, src, key)))
-    if lane == fx.Int32(0):
-        comm_ops.store_i32_lds(fx.Int64(tmp + wave * fx.Int32(4)), load)
-        comm_ops.store_i32_lds(fx.Int64(tmp + fx.Int32(16) + wave * fx.Int32(4)), key)
+    # Each wave owns npes // 4 destinations. Tie-break on lowest local id.
+    for dj in range_constexpr((npes + 3) // 4):
+        d_ = wave + fx.Int32(4 * dj)
+        load = fx.Int32(0)
+        key = fx.Int32(0)
+        for j in range_constexpr(EPR_CH):
+            expert = lane + fx.Int32(j * WAVE)
+            live = expert < fx.Int32(EPR)
+            seg = d_ * fx.Int32(EPR) + fx.Int32(live.select(expert, fx.Int32(0)))
+            total = fx.Int32(0)
+            for s in range_constexpr(npes):
+                total = total + ld(m + (seg + fx.Int32(SEGS_PAD * s)) * fx.Int32(4))
+            total = fx.Int32(live.select(total, fx.Int32(0)))
+            load = load + tiles(total)
+            ekey = fx.Int32(
+                live.select((total << fx.Int32(8)) + fx.Int32(EPR - 1) - expert, fx.Int32(0))
+            )
+            key = maximum(key, ekey)
+        for j in range_constexpr(5):
+            src = (lane ^ fx.Int32(1 << j)) * fx.Int32(4)
+            load = load + fx.Int32(ds_bpermute(T.i32, src, load))
+            key = maximum(key, fx.Int32(ds_bpermute(T.i32, src, key)))
+        if lane == fx.Int32(0):
+            comm_ops.store_i32_lds(fx.Int64(tmp + d_ * fx.Int32(4)), load)
+            comm_ops.store_i32_lds(
+                fx.Int64(tmp + fx.Int32(npes * 4) + d_ * fx.Int32(4)), key
+            )
     _rawbar()
-    # Every wave reads exactly the same four load/key pairs.
+    # Every wave reads exactly the same npes load/key pairs.
     hi = _uniform(ld(tmp))
-    lo = hi
+    lo_all = hi
     owner = fx.Int32(0)
-    helper = fx.Int32(0)
-    for d in range_constexpr(1, 4):
+    helper_all = fx.Int32(0)
+    for d in range_constexpr(1, npes):
         v = _uniform(ld(tmp + fx.Int32(4 * d)))
         owner = fx.Int32((v > hi).select(fx.Int32(d), owner))
-        helper = fx.Int32((v < lo).select(fx.Int32(d), helper))
+        helper_all = fx.Int32((v < lo_all).select(fx.Int32(d), helper_all))
         hi = maximum(hi, v)
-        lo = fx.Int32((v < lo).select(v, lo))
-    hkey = _uniform(ld(tmp + fx.Int32(16) + owner * fx.Int32(4)))
-    hot = owner * fx.Int32(96) + fx.Int32(95) - (hkey & fx.Int32(255))
+        lo_all = fx.Int32((v < lo_all).select(v, lo_all))
+    hkey = _uniform(ld(tmp + fx.Int32(npes * 4) + owner * fx.Int32(4)))
+    hot = owner * fx.Int32(EPR) + fx.Int32(EPR - 1) - (hkey & fx.Int32(255))
     rows = hkey >> fx.Int32(8)
     parts = []
-    for s in range_constexpr(4):
-        parts.append(_uniform(ld(m + (hot + fx.Int32(384 * s)) * fx.Int32(4))))
-    # Minimize the larger padded tile count. Keep the smaller transfer on
-    # ties. Require a 16-tile margin and a full, unclipped receive plan.
-    peak, cut = hi, fx.Int32(4)
-    moved = fx.Int32(0)
-    for q in range_constexpr(4):
-        moved = moved + parts[3 - q]
-        work = maximum(hi - tiles(rows) + tiles(rows - moved), lo + tiles(moved))
-        cut = fx.Int32((work < peak).select(fx.Int32(3 - q), cut))
-        peak = fx.Int32((work < peak).select(work, peak))
+    for s in range_constexpr(npes):
+        parts.append(_uniform(ld(m + (hot + fx.Int32(SEGS_PAD * s)) * fx.Int32(4))))
+
+    def best_cut(lo_val):
+        pk, ct = hi, fx.Int32(npes)
+        mv = fx.Int32(0)
+        for q in range_constexpr(npes):
+            mv = mv + parts[npes - 1 - q]
+            wk = maximum(hi - tiles(rows) + tiles(rows - mv), lo_val + tiles(mv))
+            ct = fx.Int32((wk < pk).select(fx.Int32(npes - 1 - q), ct))
+            pk = fx.Int32((wk < pk).select(wk, pk))
+        return pk, ct
+
+    if const_expr(npes == 8):
+        # Prefer a helper in the same 4-GPU node (XGMI copy) over cross-node.
+        node_base = owner & fx.Int32(-4)
+        lo_loc = _uniform(ld(tmp + node_base * fx.Int32(4)))
+        helper_loc = node_base
+        for k_ in range_constexpr(1, 4):
+            d_loc = node_base + fx.Int32(k_)
+            v = _uniform(ld(tmp + d_loc * fx.Int32(4)))
+            helper_loc = fx.Int32((v < lo_loc).select(d_loc, helper_loc))
+            lo_loc = fx.Int32((v < lo_loc).select(v, lo_loc))
+        peak_loc, cut_loc = best_cut(lo_loc)
+        peak_all, cut_all = best_cut(lo_all)
+        use_loc = peak_loc + fx.Int32(16) <= hi
+        helper = fx.Int32(use_loc.select(helper_loc, helper_all))
+        lo = fx.Int32(use_loc.select(lo_loc, lo_all))
+        peak = fx.Int32(use_loc.select(peak_loc, peak_all))
+        cut = fx.Int32(use_loc.select(cut_loc, cut_all))
+        margin = fx.Int32(use_loc.select(fx.Int32(16), fx.Int32(28)))
+    else:
+        helper, lo = helper_all, lo_all
+        peak, cut = best_cut(lo)
+        margin = fx.Int32(16)
+
     veto = fx.Int32(0)
-    for s in range_constexpr(4):
-        veto = veto | _uniform(ld(start + fx.Int32((101 + s) * 4)))
-    active = (
-        (veto == fx.Int32(0))
-        & (peak + fx.Int32(16) <= hi)
-        & (hi * fx.Int32(128) <= cap)
-    )
-    cut = fx.Int32(active.select(cut, fx.Int32(4)))
-    move_mask = (fx.Int32(15) << cut) & fx.Int32(15)
+    for s in range_constexpr(npes):
+        veto = veto | _uniform(ld(counts + fx.Int32((EPR + 1 + s) * 4)))
+    if const_expr(kc.SPLIT_EPLB):
+        active = (
+            (veto == fx.Int32(0))
+            & (peak + margin <= hi)
+            & (hi * fx.Int32(128) <= cap)
+        )
+    else:
+        active = fx.Int32(0) != fx.Int32(0)
+    cut = fx.Int32(active.select(cut, fx.Int32(npes)))
+    full_mask = (1 << npes) - 1
+    move_mask = (fx.Int32(full_mask) << cut) & fx.Int32(full_mask)
     base = lo * fx.Int32(128)
     prefix, extra = fx.Int32(0), fx.Int32(0)
-    for s in range_constexpr(4):
+    for s in range_constexpr(npes):
         n = fx.Int32(
             ((move_mask & fx.Int32(1 << s)) != fx.Int32(0)).select(
                 parts[s], fx.Int32(0)
@@ -186,12 +227,12 @@ def plan_split(kc):
         if const_expr(s < rank):
             prefix = prefix + n
         if tid == fx.Int32(s):
-            comm_ops.store_i32_lds(fx.Int64(start + fx.Int32((97 + s) * 4)), n)
+            comm_ops.store_i32_lds(fx.Int64(start + fx.Int32((EPR + 1 + s) * 4)), n)
     helper_rows = fx.Int32((helper == fx.Int32(rank)).select(extra, fx.Int32(0)))
     if tid == fx.Int32(0):
-        comm_ops.store_i32_lds(fx.Int64(start + fx.Int32(96 * 4)), base)
-        comm_ops.store_i32_lds(fx.Int64(counts + fx.Int32(96 * 4)), helper_rows)
-    primary = (hot - owner * fx.Int32(96)) * fx.Int32(4) + helper + fx.Int32(1)
+        comm_ops.store_i32_lds(fx.Int64(start + fx.Int32(EPR * 4)), base)
+        comm_ops.store_i32_lds(fx.Int64(counts + fx.Int32(EPR * 4)), helper_rows)
+    primary = (hot - owner * fx.Int32(EPR)) * fx.Int32(npes) + helper + fx.Int32(1)
     cmd = fx.Int32((active & (owner == fx.Int32(rank))).select(primary, fx.Int32(0)))
     # Slots 14/17 are unused on compact STREAM. Save the decision in trace
     # builds only; no input arrays or precomputed schedule live across calls.
@@ -494,7 +535,7 @@ def produce(kc, n_mine, n_routes):
                 if w0 % fx.Int32(SEGS_PAD) == fx.Int32(0):
                     src = w0 // fx.Int32(SEGS_PAD)
                     comm_ops.store_i32_lds(
-                        fx.Int64(l_st + (fx.Int32(101) + src) * 4),
+                        fx.Int64(l_rc + (fx.Int32(EPR + 1) + src) * 4),
                         fx.Int32(v4[0]) >> fx.Int32(31),
                     )
             for q in range_constexpr(4):
@@ -577,8 +618,8 @@ def produce(kc, n_mine, n_routes):
             if const_expr(SPLIT):
                 # The send table has consumed the original X1 counts. The
                 # owner's flag masks now cover only its retained sources.
-                bit = fx.Int32(1) << (tid & fx.Int32(3))
-                if (tid < fx.Int32(4)) & ((move_mask & bit) != fx.Int32(0)):
+                bit = fx.Int32(1) << (tid & fx.Int32(npes - 1))
+                if (tid < fx.Int32(npes)) & ((move_mask & bit) != fx.Int32(0)):
                     comm_ops.store_i32_lds(
                         fx.Int64(l_m + (hot + tid * fx.Int32(SEGS_PAD)) * fx.Int32(4)),
                         0,
@@ -622,10 +663,11 @@ def produce(kc, n_mine, n_routes):
                 cnts.append(fx.Int32((e_ < fx.Int32(PLAN_EPR)).select(c_, fx.Int32(0))))
             lead_plan_lds(cnts)
             if const_expr(SPLIT):  # noqa: SIM102 - preserve DSL staging
-                # Replica word 97 is padding and excluded from the scan.
-                if lane == fx.Int32(1):
+                # Replica word EPR+1 is padding and excluded from the scan.
+                cmd_e = EPR + 1
+                if lane == fx.Int32(cmd_e % WAVE):
                     comm_ops.store_i32_lds(
-                        fx.Int64(kc.lds_cnt + fx.Int32(97 * 4)), copy_cmd
+                        fx.Int64(kc.lds_cnt + fx.Int32(cmd_e * 4)), copy_cmd
                     )
         _rawbar()
         lead_plan_replicas()
@@ -840,7 +882,7 @@ def produce(kc, n_mine, n_routes):
                 _rawbar()
                 sent = _uniform(comm_ops.load_i32_lds(fx.Int64(bc + fx.Int32(28))))
                 if sent == fx.Int32(P - 1):
-                    for pe in range_constexpr(4):
+                    for pe in range_constexpr(npes):
                         comm_ops.store_i32_global_system_monotonic(
                             peer_va(pe, off_ctl + SENT_OFFSET + rank * 4)
                             + fx.Int64(tid) * fx.Int64(128),
@@ -983,7 +1025,9 @@ def stream_masks(kc):
             pos = l_m + (fx.Int32(s_ * SEGS_PAD + rank * EPR) + le) * fx.Int32(4)
             if const_expr(SPLIT):
                 pos = fx.Int32(
-                    (le == fx.Int32(EPR)).select(l_st + fx.Int32((97 + s_) * 4), pos)
+                    (le == fx.Int32(EPR)).select(
+                        l_st + fx.Int32((EPR + 1 + s_) * 4), pos
+                    )
                 )
             m_s = lds(pos)
             starts.append(acc)
@@ -1173,19 +1217,26 @@ def copy_shard(kc):
     generation is published only after every wave's data and phase tables
     have retired. No producer holds a static GEMM item.
     """
+    # Hoist every kc / spec read out of the dynamic ifs: the AST rewriter
+    # carries names read inside an scf.if as region state, and a KCtx cannot
+    # be lowered as an IR value. Only the device helpers receive kc.
     wave, bid, bc = kc.wave, kc.bid, kc.bc
     par, gen, peer_va = kc.par, kc.gen, kc.peer_va
     addr_ctl, is_t0 = kc.addr_ctl, kc.is_t0
-    spec = kc.SPLIT_SPEC
+    spec_base = kc.SPLIT_SPEC["base"]
+    E_CNT = kc.E
+    NPES_MASK = kc.npes - 1
+    NPES_SHIFT = kc.npes.bit_length() - 1
+    PHASE = kc.PHASE
     ncta = 30
     if (bid > fx.Int32(0)) & (bid <= fx.Int32(ncta)):
         cmd = _uniform(comm_ops.load_i32_lds(fx.Int64(bc + fx.Int32(24))))
-        if (cmd > fx.Int32(0)) & (cmd <= fx.Int32(384)):
-            helper = (cmd - fx.Int32(1)) & fx.Int32(3)
-            expert = (cmd - fx.Int32(1)) >> fx.Int32(2)
-            target = peer_va(helper, spec["base"])
+        if (cmd > fx.Int32(0)) & (cmd <= fx.Int32(E_CNT)):
+            helper = (cmd - fx.Int32(1)) & fx.Int32(NPES_MASK)
+            expert = (cmd - fx.Int32(1)) >> fx.Int32(NPES_SHIFT)
+            target = peer_va(helper, spec_base)
             part = (bid - fx.Int32(1)) * fx.Int32(4) + wave
-            if const_expr(kc.PHASE):
+            if const_expr(PHASE):
                 _copy_iod(kc, target, expert, part, ncta)
             else:
                 _copy_plain(kc, target, expert, part, ncta)
@@ -1241,12 +1292,14 @@ def _copy_iod(kc, target, expert, part, ncta):
     """
     lane, wave, ar = kc.lane, kc.wave, kc.ar
     length = kc.SPLIT_SPEC["granules"]
+    # Read kc only outside the dynamic ifs (see copy_shard).
+    phase1, phase2, EPR_N = kc.phase1, kc.phase2, kc.EPR
     if part < fx.Int32(2):
         # The helper rows follow the local rows. They carry the
         # sender's phases with the granule and scale origins rebased.
-        table = fx.Int64((part == fx.Int32(0)).select(kc.phase1, kc.phase2))
+        table = fx.Int64((part == fx.Int32(0)).select(phase1, phase2))
         columns = fx.Int32(9) + part
-        row = table + fx.Int64((fx.Int32(96) + expert) * columns) * fx.Int64(16)
+        row = table + fx.Int64((fx.Int32(EPR_N) + expert) * columns) * fx.Int64(16)
         src = create_buffer_resource_from_addr(row, num_records_bytes=160)
         dst = create_buffer_resource_from_addr(
             target + fx.Int64(64) + fx.Int64(part) * fx.Int64(160),

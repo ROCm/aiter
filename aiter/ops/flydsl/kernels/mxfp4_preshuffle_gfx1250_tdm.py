@@ -361,7 +361,7 @@ def build_gemm_a8w4_tdm_task(
     if b_placed:
         assert task_inline, "IOD-placed B reads its phase table in an inlined task"
     if ep4_phase:
-        assert explicit_tile and tile_meta is not None and n_experts == 96
+        assert explicit_tile and tile_meta is not None and n_experts in (48, 96)
         assert ep4_phase in (1, 2) and loc_group == 2 and tile_n * b_placed == 512
         assert tile_k == 128 * b_placed and K in (5120, 2304)
     # gfx1250-strict (MI450 A0 errata) has no wmma-f4-insts, so the fp4 body's
