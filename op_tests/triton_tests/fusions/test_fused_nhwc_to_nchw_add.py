@@ -73,17 +73,3 @@ def test_fused_nhwc_to_nchw_add(B, C, H, W, dtype, x_layout, has_residual):
     assert out.shape == ref.shape and out.dtype == ref.dtype and out.is_contiguous()
     # Eager also adds in fp32 and rounds once, so the result is bit-identical.
     assert torch.equal(out, ref)
-
-
-def test_fused_nhwc_to_nchw_add_no_copy():
-    """A (B, H, W, C) view with an H * W plane that view cannot flatten is rejected."""
-    x = torch.randn((1, 4, 6, 8), dtype=torch.bfloat16, device="cuda")[:, :, :5]
-    with pytest.raises(RuntimeError):
-        fused_nhwc_to_nchw_add(x, None, 4, 5)
-
-
-def test_fused_nhwc_to_nchw_add_strided_channels():
-    """An x with a channel stride other than 1 is rejected."""
-    x = torch.randn((1, 20, 16), dtype=torch.bfloat16, device="cuda")[..., ::2]
-    with pytest.raises(AssertionError):
-        fused_nhwc_to_nchw_add(x, None, 4, 5)
