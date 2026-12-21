@@ -346,8 +346,25 @@ def test_the_warmup_compiles_every_kernel_a_layout_takes(
     }
 
 
+class _Record(_Compile):
+    """_Compile that notes the (RAW, SLOTTED, WIDE) constexpr arguments of each direct
+    compile: FP8 _direct_launch's arguments 26-28 (_direct_args), and BF16 raw direct
+    _launch's SLOTTED and WIDE, 21-22 (_bound); packed BF16 direct is another launch."""
+
+    def __init__(self):
+        self.direct = set()
+
+    def __call__(self, launch, *args):
+        if launch is direct_fp8._direct_launch:
+            self.direct.add(args[26:29])
+        elif launch is direct._launch:
+            self.direct.add((True, *args[21:23]))
+        return super().__call__(launch, *args)
+
+
 @pytest.mark.parametrize(
-    ("first", "second"), [(None, "slots"), ("slots", None), (None, "wide")]
+    ("first", "second"),
+    [(None, "slots"), ("slots", None), (None, "wide"), ("slots", "wide")],
 )
 @pytest.mark.parametrize("invariant", [False, True], ids=["default", "invariant"])
 @pytest.mark.parametrize(("group", "hk"), [(12, 1), (6, 1), (3, 1), (16, 1), (6, 2)])
@@ -367,18 +384,25 @@ def test_a_warmup_for_a_second_pool_compiles_every_kernel_its_layouts_take(
     # A kernel that only the second pool's calls take must compile in the second
     # warmup, also where the first warmup already compiled the other kernels of the
     # call. Such a kernel is raw direct through a slot table, raw direct without one,
-    # or raw direct over a wide pool.
+    # or raw direct over a wide pool. Each pool's raw direct must compile with that
+    # pool's SLOTTED and WIDE: a key that drops one reuses the other pool's kernel.
     cpu_launches(gfx, cus)
-    if second == "wide":
-        monkeypatch.setattr(op, "_WIDE_SPAN", 0)
+    record = _Record()
+    monkeypatch.setattr(flyc, "compile", record)
     caches = _empty_caches(monkeypatch)
+    span = op._WIDE_SPAN
     layouts = op._warmup_layouts(group, hk)
-    _first_calls(group, hk, layouts, fp8, invariant, first)
-    _first_calls(group, hk, layouts, fp8, invariant, second)
+    for pool in (first, second):
+        monkeypatch.setattr(op, "_WIDE_SPAN", 0 if pool == "wide" else span)
+        _first_calls(group, hk, layouts, fp8, invariant, pool)
     warm = _keys(caches)
     _first_calls(group, hk, SWEEP, fp8, invariant, second)
     swept = _keys(caches)
     assert swept == warm, sorted(map(str, swept - warm))
+    raw = {(True, pool is not None, pool == "wide") for pool in (first, second)}
+    assert raw <= record.direct, sorted(record.direct)
+    # Packed FP8 direct reads neither the slot table nor the pool.
+    assert all(compiled[0] or not any(compiled) for compiled in record.direct)
 
 
 def _raw(workspace):
