@@ -529,6 +529,93 @@ def test_ldspa_kernel_names_match_the_generator():
 
 
 @_SKIP_GFX950_FLYDSL
+@pytest.mark.parametrize("streaming", [False, True])
+def test_flydsl_v2_replay_weighted_fp8(monkeypatch, streaming):
+    """The sorted V2 handoff must not change route rounding or consume the K tail."""
+    from aiter.fused_moe import _flydsl_v2_stage2_wrapper
+    from aiter.ops.flydsl import moe_common, moe_kernels
+
+    # Exercise both reduction wrappers without a >192 MiB test allocation.
+    monkeypatch.setattr(moe_common, "_STAGE2_FP8_REDUCE_STREAMING_MIN_MIB", 0)
+    monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8_REDUCE_STREAMING", str(int(streaming)))
+    monkeypatch.setenv("AITER_FLYDSL_STAGE2_FP8", "1")
+    monkeypatch.setenv("AITER_MOE_SKIP_INTER_PAD", "1")
+    reduce = moe_kernels._run_moe_reduction
+    choices = []
+
+    def checked_reduce(*args, **kwargs):
+        choices.append(kwargs["streaming_loads"])
+        return reduce(*args, **kwargs)
+
+    monkeypatch.setattr(moe_kernels, "_run_moe_reduction", checked_reduce)
+    torch.manual_seed(128)
+    # Keep the replay's 128 x top-7 routes and 576/640 K tail. Two N tiles
+    # and eight experts suffice to test arbitrary sorted rows and weights.
+    m, topk, e, n, k = 128, 7, 8, 512, 640
+    x = torch.randn(m, topk, k, device="cuda", dtype=torch.bfloat16) / 4
+    w = torch.randn(e, n, k, device="cuda", dtype=torch.bfloat16) / 4
+    x[..., 576:] = 0
+    w[..., 576:] = 0
+    weights, ids = torch.rand(m, e, device="cuda").topk(topk)
+    weights = weights.softmax(-1)
+    sid, sw, se, valid, _ = moe_sorting(ids.int(), weights, e, n, dtypes.bf16, 32)
+    a, sa = per_1x32_f8_scale_f8_quant(
+        x, quant_dtype=dtypes.fp8, scale_type=dtypes.fp8_e8m0
+    )
+    wq, ws = per_1x32_f4_quant(w, quant_dtype=dtypes.fp4x2)
+    sa = mxfp4_moe_sort_fwd(
+        sa, sorted_ids=sid, num_valid_ids=valid, token_num=m, cols=k
+    )
+    common = dict(
+        w2=shuffle_weight_a16w4(wq.view(e, n, k // 2), 16, False),
+        w2_scale=shuffle_scale_a16w4(ws, e, False),
+        sorted_token_ids=sid,
+        sorted_expert_ids=se,
+        num_valid_ids=valid,
+        sorted_weights=sw,
+        topk=topk,
+        inter_dim_pad=64,
+        a2_scale=sa,
+    )
+    ref = moe_kernels.flydsl_moe_stage2(
+        inter_states=a.view(m, topk, k),
+        tile_m=32,
+        tile_n=256,
+        tile_k=128,
+        b_nt=2,
+        a_dtype="fp8",
+        b_dtype="fp4",
+        mode="reduce",
+        **common,
+    )
+    # Model the nine-tile producer: the 64 omitted columns are uninitialized.
+    sorted_a = torch.full((se.numel() * 32, k), 255, dtype=torch.uint8, device="cuda")
+    packed = sid[: int(valid[0])]
+    rows = torch.where((packed & 0xFFFFFF) < m)[0]
+    route = (packed[rows] & 0xFFFFFF) * topk + (packed[rows] >> 24)
+    sorted_a[rows, :576] = a.view(torch.uint8).view(-1, k)[route, :576]
+    out = torch.empty_like(ref)
+    for weighted in (False, True, False, True):
+        _flydsl_v2_stage2_wrapper(
+            inter_states=sorted_a.view(dtypes.fp8),
+            w1=None,
+            out=out,
+            kernelName="flydsl_moe2_layout_afp8_wfp4_bf16_t32x256x128_reduce",
+            model_dim=n,
+            inter_dim=k,
+            num_experts=e,
+            block_m=32,
+            weighted_fp8_s8=weighted,
+            topk_weights=weights,
+            **common,
+        )
+        assert torch.isfinite(out).all()
+        if weighted:
+            torch.testing.assert_close(out, ref, atol=0, rtol=0)
+    assert choices == [streaming] * 5
+
+
+@_SKIP_GFX950_FLYDSL
 def test_flydsl_stage2_fp8_ep_reduction():
     from aiter.ops.flydsl.kernels.mxfp4_gemm_common import fp8out_row_bytes
     from aiter.ops.flydsl.moe_kernels import _run_moe_reduction
@@ -559,9 +646,12 @@ def test_flydsl_stage2_fp8_ep_reduction():
 
 def test_stage2_fp8_reduce_streaming_threshold(monkeypatch):
     import aiter.fused_moe as fm
+    from aiter.ops.flydsl import moe_common
     from aiter.ops.flydsl.kernels.mxfp4_gemm_common import fp8out_row_bytes
 
-    monkeypatch.setattr(fm, "_STAGE2_FP8_REDUCE_STREAMING_MIN_MIB", 192)
+    flag = "AITER_FLYDSL_STAGE2_FP8_REDUCE_STREAMING"
+    monkeypatch.delenv(flag, raising=False)
+    monkeypatch.setattr(moe_common, "_STAGE2_FP8_REDUCE_STREAMING_MIN_MIB", 192)
     limit = 192 * 2**20
     assert not fm._use_streaming_reduce_loads(limit, True)
     assert fm._use_streaming_reduce_loads(limit + 1, True)
@@ -572,6 +662,18 @@ def test_stage2_fp8_reduce_streaming_threshold(monkeypatch):
     k3_route_bytes_per_token = 16 * fp8out_row_bytes(3584)
     assert not fm._use_streaming_reduce_loads(2048 * k3_route_bytes_per_token, True)
     assert fm._use_streaming_reduce_loads(4096 * k3_route_bytes_per_token, True)
+
+    # DSv4.1 uses weighted scale-8 rows for replay and the legacy fallback.
+    s8 = 7 * fp8out_row_bytes(5120, scale_blk=8, pitch_align=0)
+    s32 = 7 * fp8out_row_bytes(5120)
+    assert not fm._use_streaming_reduce_loads(16384 * s8, True, legacy=True)
+    for value, enabled in (("1", True), ("0", False)):
+        monkeypatch.setenv(flag, value)
+        assert not fm._use_streaming_reduce_loads(128 * s8, True)
+        assert not fm._use_streaming_reduce_loads(1024 * s32, True)
+        for tokens in (16384, 32768):
+            assert fm._use_streaming_reduce_loads(tokens * s32, True) is enabled
+            assert fm._use_streaming_reduce_loads(tokens * s8, True, legacy=True) is enabled
 
 
 @_SKIP_GFX950_FLYDSL

@@ -16,6 +16,12 @@ from aiter.ops.flydsl.kernels.tensor_shim import (
     current_stream_arg,
     ptr_arg,
 )
+from aiter.ops.flydsl.moe_common import (
+    PREFILL_S1_BM64,
+    PREFILL_S1_LDS_AB,
+    _use_streaming_reduce_loads,
+    use_prefill_partial_m,
+)
 
 _KERNEL_PARAMS: dict[str, dict] = {}
 
@@ -780,6 +786,24 @@ def _register_all_configs():
 
 
 _register_all_configs()
+# Keep the two DSv4.1 overrides out of the general tuning search space.
+_KERNEL_PARAMS[PREFILL_S1_BM64] = dict(
+    _KERNEL_PARAMS["flydsl_moe1_afp8_wfp4_bf16_t64x128x256_w3_bnt0_gui_xcd4"],
+    xcd_swizzle=1,
+)
+_KERNEL_PARAMS[PREFILL_S1_LDS_AB] = dict(
+    _KERNEL_PARAMS[PREFILL_S1_BM64], tile_n=256, tile_k=128
+)
+
+
+@functools.lru_cache(maxsize=9)
+def _prefill_s1_b_prefetch(value: str) -> tuple[int, int]:
+    """B/scale queue depths for the short and full BM64 prefill bodies."""
+    if not re.fullmatch(r"[234],[234]", value):
+        raise ValueError(
+            "AITER_MOE_PREFILL_S1_B_PF must be M32,M64 depths in 2..4, e.g. 4,3"
+        )
+    return int(value[0]), int(value[2])
 
 
 def compile_flydsl_moe_stage1(
@@ -809,6 +833,8 @@ def compile_flydsl_moe_stage1(
     k_wave: int = 1,
     v2_output_layout: bool = False,
     activation_bf16: bool = False,
+    stage2_skips_inter_pad: bool = False,
+    skip_m_tail: bool = False,
 ):
     """Compile stage1 kernel (cached via underlying lru_cache)."""
     if activation_bf16 and act != "silu_clamped":
@@ -849,6 +875,9 @@ def compile_flydsl_moe_stage1(
     if b_dtype in ("fp4", "fp8"):
         from .kernels.mixed_moe_gemm_2stage import GateMode, compile_mixed_moe_gemm1
 
+        # Resolve before the compiler cache, independently of the BM64
+        # prefetch and XCD schedule.
+        prefill_bm64 = skip_m_tail and tile_m == 64
         return compile_mixed_moe_gemm1(
             model_dim=model_dim,
             inter_dim=inter_dim,
@@ -875,6 +904,14 @@ def compile_flydsl_moe_stage1(
             xcd_swizzle=xcd_swizzle,
             k_wave=k_wave,
             v2_output_layout=v2_output_layout,
+            stage2_skips_inter_pad=stage2_skips_inter_pad,
+            skip_m_tail=prefill_bm64 and use_prefill_partial_m(),
+            prefill_bm64=prefill_bm64,
+            b_prefetch=(
+                _prefill_s1_b_prefetch(os.getenv("AITER_MOE_PREFILL_S1_B_PF", "3,3"))
+                if prefill_bm64
+                else (2, 2)
+            ),
         )
     else:
         raise ValueError(
@@ -1655,6 +1692,8 @@ def _flydsl_moe_stage1_impl(
     fused_shared_w1_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
+    stage2_skips_inter_pad: bool = False,
+    skip_m_tail: bool = False,
     _compile_kernel=compile_flydsl_moe_stage1,
     _build_mx_args=_s1_args_fp4,
 ):
@@ -1787,7 +1826,12 @@ def _flydsl_moe_stage1_impl(
     # inter_dim, tile_n=256 over-reads/writes the N axis (OOB -> wrong output
     # or memfault). Downgrade to a divisor (128). Applies to both a16w4
     # (bf16 x mxfp4) and a8w4 (fp8 x mxfp4); a4w4 is unaffected.
-    if b_dtype == "fp4" and a_dtype in ("bf16", "fp8"):
+    # The dedicated A+B kernel bounds B loads and masks its last half-tile.
+    # Its compiler validates the full problem and output ABI before launch.
+    if (a_dtype, b_dtype, tile_m, tile_n, tile_k) == ("fp8", "fp4", 64, 256, 128):
+        if token_num != 1024 or _compile_kernel is not compile_flydsl_moe_stage1:
+            raise ValueError("64x256x128 LDS A+B requires ordinary 1024-token prefill")
+    elif b_dtype == "fp4" and a_dtype in ("bf16", "fp8"):
         tile_n = resolve_flydsl_stage1_tile_n(inter_dim, tile_n)
     _splitk_fp4 = _is_splitk and _need_fp4
     _gui_sk = gate_up_interleave and _is_splitk
@@ -1958,6 +2002,10 @@ def _flydsl_moe_stage1_impl(
     # The injected FHMoE compiler does not implement the v2 sorted-row layout.
     if _v2_output_layout:
         compile_kwargs["v2_output_layout"] = True
+        if stage2_skips_inter_pad and inter_dim_pad > 0:
+            compile_kwargs["stage2_skips_inter_pad"] = True
+            if skip_m_tail and token_num == 1024 and tile_m == 64:
+                compile_kwargs["skip_m_tail"] = True
     exe = _compile_kernel(**compile_kwargs)
     _run_compiled(exe, args)
 
@@ -2144,6 +2192,8 @@ def flydsl_moe_stage1(
     fused_shared_w1_scale: torch.Tensor | None = None,
     shared_inter_bf16: torch.Tensor | None = None,
     shared_tile: dict | None = None,
+    stage2_skips_inter_pad: bool = False,
+    skip_m_tail: bool = False,
 ):
     """Fused gate+up GEMM (MOE stage1).
 
@@ -2160,6 +2210,10 @@ def flydsl_moe_stage1(
     add into a zeroed buffer, then silu_and_mul fuses activation + reduction.
 
     gate_mode controls the gate/up computation strategy (see GateMode enum).
+
+    stage2_skips_inter_pad lets a v2 stage 2 omit zero-padded K columns.
+    skip_m_tail permits the BM64 partial-M path on sorted routes with padding
+    only at each expert's end. AITER_MOE_PREFILL_S1_PARTIAL_M=0 disables it.
 
     Returns:
         Basic:                      out
@@ -2206,6 +2260,8 @@ def flydsl_moe_stage1(
         fused_shared_w1_scale=fused_shared_w1_scale,
         shared_inter_bf16=shared_inter_bf16,
         shared_tile=shared_tile,
+        stage2_skips_inter_pad=stage2_skips_inter_pad,
+        skip_m_tail=skip_m_tail,
     )
 
 
@@ -2550,6 +2606,9 @@ def _flydsl_moe_stage2_impl(
             is_fp8=_s2_fp8_inter,
             fp8_scale_blk=_S2_LEGACY_FP8_SCALE_BLK,
             fp8_pitch_align=_S2_LEGACY_FP8_PITCH_ALIGN,
+            streaming_loads=_use_streaming_reduce_loads(
+                target.nbytes, _s2_fp8_inter, legacy=True
+            ),
             skip_dropped=skip_dropped_routes,
         )
     return out

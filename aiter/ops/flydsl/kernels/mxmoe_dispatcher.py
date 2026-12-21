@@ -143,9 +143,17 @@ def compile_gemm2_a4w4_port(
     _output_n_range=None,
     use_valid_token_count=False,
     g2_scatter_lds_pairs=False,
+    K_VALID=None,
+    weighted_fp8_s8=False,
 ):
-    """Compile gemm2 a4w4 down-proj; epilog 'atomic' (weighted atomic-fadd) or 'reduce' (store into out[token_id*topk+slot]). INTER_MAX must equal the runtime inter_dim (unrolled K-loop); SBM None -> SBM==BM byte-identical."""
+    """Compile gemm2 a4w4 down-proj; K_VALID excludes zero padding."""
     SBM = _norm_sbm(SBM, BM)
+    if K_VALID is None or K_VALID >= INTER_MAX:
+        K_VALID = INTER_MAX
+    if K_VALID % 32 or K_VALID <= 0:
+        raise AssertionError(
+            f"K_VALID must be a positive multiple of 32, got {K_VALID}"
+        )
     if BM not in (16, 32, 64, 128) or epilog not in ("atomic", "reduce", "scatter"):
         raise AssertionError(
             f"mxfp4_moe_gemm2 supports only (BM in {{16,32,64,128}}, "
@@ -192,9 +200,11 @@ def compile_gemm2_a4w4_port(
             f"out_dtype='fp4' supports only BN in (128, 256), got {BN}"
         )
     compact_route = _output_n_range is not None
-    if compact_route:
+    if compact_route or weighted_fp8_s8:
         if not route_out_fp8:
-            raise ValueError("weighted compact routes require FP8 reduce output")
+            raise ValueError("weighted scale-8 routes require FP8 reduce output")
+        if weighted_fp8_s8 and BN not in (128, 256):
+            raise ValueError("weighted FP8 scale-8 routes require BN=128 or 256")
         g2_defer_weight = False
         g2_out_pitch_align = 0
         g2_scale_blk = 8
@@ -255,7 +265,7 @@ def compile_gemm2_a4w4_port(
                 "g2_scatter_lds_pairs (_ldspa) needs epilog='scatter', bf16 output and no bias"
             )
         lds_bytes = max(lds_bytes, scatter_lds_pairs_bytes(BM, BN))
-    K_TILES_RT_MAX = INTER_MAX // BK
+    K_TILES_RT_MAX = (K_VALID + BK - 1) // BK
     g2_apre = aStages >= K_TILES_RT_MAX
     a_preload = min(aStages, K_TILES_RT_MAX) if g2_apre else kStages
     # N_OUT = model_dim/hidden is runtime; HIDDEN_MAX is a compile/cache bucket
@@ -330,13 +340,16 @@ def compile_gemm2_a4w4_port(
     )
     out_tag = "_fp8out" if route_out_fp8 else ("_f4out" if out_dtype == "fp4" else "")
     compact_tag = "_weighted_compact_s8" if compact_route else ""
+    if weighted_fp8_s8:
+        compact_tag += "_weighted_s8"
     route_guard_tag = "_routeguard" if use_reduce else ""
     valid_tokens_tag = "_valid_tokens" if use_valid_token_count else ""
     tile_tag = "" if (BN, BK) == (256, 256) else f"_bn{BN}_bk{BK}"
     bias_tag = "_bias" if enable_bias else ""
+    kvalid_tag = "" if K_VALID == INTER_MAX else f"_kv{K_VALID}"
     ldspa_tag = "_ldspa" if g2_scatter_lds_pairs else ""
     g2_epi_lanes = _pick_epi_lanes(BM, BN, route_out_fp8 or route_out_fp4, g2_scale_blk)
-    tag = f"hmax{HIDDEN_MAX}_imax{INTER_MAX}_bm{BM}{tile_tag}{'_nt' if use_nt else ''}_{etag}{atag}{btag}{sbm_tag}{shared_scale_tag}{persist_tag}{bh_tag}{apf_tag}{spart_tag}{bf16lds_tag}{noil_tag}{dw_tag}{pitch_tag}{sblk_tag}{out_tag}{compact_tag}{bias_tag}{output_range_tag}{ldspa_tag}_v2_biasabi7{route_guard_tag}"
+    tag = f"hmax{HIDDEN_MAX}_imax{INTER_MAX}{kvalid_tag}_bm{BM}{tile_tag}{'_nt' if use_nt else ''}_{etag}{atag}{btag}{sbm_tag}{shared_scale_tag}{persist_tag}{bh_tag}{apf_tag}{spart_tag}{bf16lds_tag}{noil_tag}{dw_tag}{pitch_tag}{sblk_tag}{out_tag}{compact_tag}{bias_tag}{output_range_tag}{ldspa_tag}_v2_biasabi7{route_guard_tag}"
     name = f"gemm2_a4w4_port_{tag}{valid_tokens_tag}" + (
         "_idpf" if g2_prefetch_ids else ""
     )
@@ -417,6 +430,11 @@ def compile_gemm2_a4w4_port(
                     k_bytes,
                     BM=BM,
                     resolved_rows=resolved_input_rows,
+                    k_valid_bytes=(
+                        None
+                        if K_VALID == INTER_MAX
+                        else K_VALID // (1 if is_f8 else 2)
+                    ),
                 )
 
         # Keep capacity for addressing and scheduling. Only atomic writes use
@@ -450,6 +468,7 @@ def compile_gemm2_a4w4_port(
                 BK=BK,
                 use_nt=use_nt,
                 INTER_MAX=INTER_MAX,
+                K_VALID=K_VALID,
                 aStages=aStages,
                 a_slot_alias=a_slot_alias,
                 a_dtype=a_dtype,
@@ -741,6 +760,8 @@ def get_g2(
     g2_prefetch_ids=False,
     use_valid_token_count=False,
     g2_scatter_lds_pairs=False,
+    K_VALID=None,
+    weighted_fp8_s8=False,
 ):
     # Cache key uses compile-time buckets; runtime model_dim shares a launcher
     # within HIDDEN_MAX (INTER_MAX is the exact inter_dim: the K-loop is unrolled).
@@ -750,6 +771,8 @@ def get_g2(
     persist = bool(persist or epilog == "scatter")
     use_valid_token_count = bool(use_valid_token_count and epilog == "atomic")
     cu_key = cu_num if persist else 0
+    if K_VALID is None or K_VALID >= INTER_MAX:
+        K_VALID = INTER_MAX
     # gemm2 perf knobs enter the key; defaults ON (env override), matching compile_gemm2_a4w4_port.
     g2_bhoist = os.environ.get("MXFP4_G2_BHOIST", "1") == "1"
     g2_ascale_pf = os.environ.get("MXFP4_G2_ASCALE_PF", "1") == "1"
@@ -782,6 +805,8 @@ def get_g2(
         g2_prefetch_ids,
         use_valid_token_count,
         bool(g2_scatter_lds_pairs),
+        K_VALID,
+        weighted_fp8_s8,
     )
     launch = G2_CACHE.get(key)
     if launch is None:
@@ -808,6 +833,8 @@ def get_g2(
             g2_prefetch_ids=g2_prefetch_ids,
             use_valid_token_count=use_valid_token_count,
             g2_scatter_lds_pairs=g2_scatter_lds_pairs,
+            K_VALID=K_VALID,
+            weighted_fp8_s8=weighted_fp8_s8,
         )
         G2_CACHE[key] = launch
     return launch
@@ -851,8 +878,14 @@ def mxfp4_moe_gemm2(
     out_scale=None,
     use_valid_token_count=False,
     g2_scatter_lds_pairs=False,
+    D_INTER_VALID=None,
+    weighted_fp8_s8=False,
 ):
     """Stage-2 down-proj gemm for unpadded dimensions.
+
+    D_INTER_VALID excludes zero-padded K columns from stage 2.
+    weighted_fp8_s8 applies routing weights before FP8 packing and writes
+    one scale per eight values, matching the legacy FlyDSL reduction.
 
     out_dtype='fp4' (epilog='scatter' only): ``out`` is uint8 [max_sorted, D_HIDDEN//2]
     packed fp4 and ``out_scale`` is uint8 [max_sorted, D_HIDDEN//32] e8m0, both unweighted.
@@ -916,6 +949,18 @@ def mxfp4_moe_gemm2(
             "FlyDSL v2 GEMM2 requires sorted_weights; "
             "doweight_stage1=True is not supported"
         )
+    if weighted_fp8_s8:
+        from .mxfp4_gemm_common import fp8out_row_bytes
+
+        row_bytes = fp8out_row_bytes(D_HIDDEN, scale_blk=8, pitch_align=0)
+        if (
+            out.dtype != torch.uint8
+            or not out.is_contiguous()
+            or tuple(out.shape) != (M_logical * topk, row_bytes)
+        ):
+            raise ValueError(
+                "weighted FP8 output needs contiguous uint8 rows of N + N/8 bytes"
+            )
     if epilog == "scatter":
         HIDDEN_MAX = D_HIDDEN
     if bias is not None:
@@ -953,6 +998,8 @@ def mxfp4_moe_gemm2(
         g2_prefetch_ids=g2_prefetch_ids,
         use_valid_token_count=use_valid_token_count,
         g2_scatter_lds_pairs=g2_scatter_lds_pairs,
+        K_VALID=D_INTER_VALID,
+        weighted_fp8_s8=weighted_fp8_s8,
     )
     max_m_blocks = (max_sorted + BM - 1) // BM
     if persist:

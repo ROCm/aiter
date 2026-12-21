@@ -11,10 +11,49 @@ import torch
 
 DEFAULT_SITUV2_BETA = 4.0
 DEFAULT_SITUV2_LINEAR_BETA = 25.0
+PREFILL_S1_BM64 = "flydsl_moe1_afp8_wfp4_bf16_t64x128x256_w3_bnt0_gui_xcd1"
+PREFILL_S1_LDS_AB = "flydsl_moe1_afp8_wfp4_bf16_t64x256x128_w3_bnt0_gui_xcd1_ldsab"
+
+
+def use_prefill_partial_m() -> bool:
+    """Enable the 32-row body of the BM64 register-B prefill kernel."""
+    value = os.getenv("AITER_MOE_PREFILL_S1_PARTIAL_M", "1")
+    if value not in ("0", "1"):
+        raise ValueError("AITER_MOE_PREFILL_S1_PARTIAL_M must be 0 or 1")
+    return value == "1"
+
+
+def use_exact_fp8_epilogue(tile_m, waves_per_eu, xcd_swizzle):
+    """Whether fused stage 1 rounds like BF16 followed by MXFP8 quantization."""
+    if os.getenv("AITER_DEVB_S1FP8_EXACT") != "1":
+        return False
+    if xcd_swizzle == 0:
+        return True
+    keys = os.getenv("AITER_DEVB_S1FP8_EXACT_KEYS", "").split(",")
+    return f"{tile_m}/{waves_per_eu}/{xcd_swizzle}" in map(str.strip, keys)
 
 
 def _flydsl_stage2_fp8_enabled():
     return os.environ.get("AITER_FLYDSL_STAGE2_FP8", "0") == "1"
+
+
+# The streaming branch selects non-temporal loads by size for V2. Legacy
+# FP8 reductions (including large DSv4.1 TP4) retain their original cache
+# policy unless the production recipe explicitly requests streaming.
+_STAGE2_FP8_REDUCE_STREAMING_MIN_MIB = int(
+    os.environ.get("AITER_FLYDSL_STAGE2_FP8_REDUCE_STREAMING_MIN_MIB", "192")
+)
+
+
+def _use_streaming_reduce_loads(
+    route_out_nbytes: int, is_fp8_route: bool, *, legacy: bool = False
+) -> bool:
+    if not is_fp8_route:
+        return False
+    if route_out_nbytes <= _STAGE2_FP8_REDUCE_STREAMING_MIN_MIB * 2**20:
+        return False
+    default = "0" if legacy else "1"
+    return os.getenv("AITER_FLYDSL_STAGE2_FP8_REDUCE_STREAMING", default) == "1"
 
 
 def _mxfp4_intermediate_enabled():

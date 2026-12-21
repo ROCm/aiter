@@ -1,0 +1,297 @@
+diff --git a/python/sglang/srt/layers/moe/moe_runner/aiter.py b/python/sglang/srt/layers/moe/moe_runner/aiter.py
+--- a/python/sglang/srt/layers/moe/moe_runner/aiter.py
++++ b/python/sglang/srt/layers/moe/moe_runner/aiter.py
+@@ -314,17 +314,57 @@
+             except _smallm.SmallMMoeUnavailable:
+                 pass
+
++        intermediate_pad = quant_info.intermediate_pad
+         if (
+             quant_info.fp8_activations
+             and is_gfx95
+             and runner_input.hidden_states.dtype == torch.bfloat16
+         ):
++            import aiter.fused_moe as aiter_moe
+             from aiter import dtypes
+             from aiter.ops.flydsl.moe_common import GateMode
+
+             # aiter's A8W4 kernels take interleaved gate/up rows only
+             if extra.get("gate_mode") == GateMode.INTERLEAVE.value:
+                 extra.setdefault("quant_dtype_a", dtypes.fp8)
++                # FP4 packing rounds the TP shard up to 128. Only declare
++                # its zero tail to builds that handle both intermediate layouts.
++                supports_pad = getattr(
++                    aiter_moe, "supports_a8w4_intermediate_pad", None
++                )
++                logical_inter = self.config.intermediate_size_per_partition
++                if (
++                    supports_pad is not None
++                    and not intermediate_pad
++                    and logical_inter is not None
++                    and quant_info.w13_weight.shape[1] > 2 * logical_inter
++                    and extra["quant_dtype_a"] == dtypes.fp8
++                    and extra.get("dtype", torch.bfloat16) == torch.bfloat16
++                    and "activation" not in extra
++                    and runner_input.quant_type == AiterQuantType.PER_1X32
++                    and self.config.activation == "silu"
++                    and self.config.gemm1_alpha is None
++                    and self.config.is_gated
++                    and not self.config.no_combine
++                    and not quant_info.doweight_stage1
++                    and quant_info.expert_mask is None
++                    and quant_info.b13 is None
++                    and quant_info.b2 is None
++                    and runner_input.num_local_tokens is None
++                    and quant_info.w13_weight.dtype == dtypes.fp4x2
++                    and getattr(quant_info.w13_weight, "is_shuffled", False)
++                    and supports_pad(
++                        runner_input.hidden_states.shape[0],
++                        runner_input.hidden_states.shape[1],
++                        quant_info.w13_weight.shape[1] // 2,
++                        logical_inter,
++                        quant_info.w13_weight.shape[0],
++                        runner_input.topk_ids.shape[1],
++                    )
++                ):
++                    intermediate_pad = (
++                        quant_info.w13_weight.shape[1] // 2 - logical_inter
++                    )
+         if getattr(runner_input, "dsv4_tp_mxfp8_input", False):
+             from aiter import dtypes as aiter_dtypes
+             from aiter.ops.flydsl.moe_common import GateMode as AiterGateMode
+@@ -360,7 +400,7 @@
+             expert_mask=quant_info.expert_mask,
+             doweight_stage1=quant_info.doweight_stage1,
+             hidden_pad=quant_info.hidden_pad,
+-            intermediate_pad=quant_info.intermediate_pad,
++            intermediate_pad=intermediate_pad,
+             **extra,
+         )
+         return AiterRunnerOutput(hidden_states=output)
+diff --git a/python/sglang/kernels/ops/moe/moe_sorting_small.py b/python/sglang/kernels/ops/moe/moe_sorting_small.py
+--- a/python/sglang/kernels/ops/moe/moe_sorting_small.py
++++ b/python/sglang/kernels/ops/moe/moe_sorting_small.py
+@@ -342,8 +342,8 @@
+             tl.store(qscale_ptr + sw, exp.to(tl.uint8))
+
+
+-# histogram + bitonic sort keep every pair in registers of one CTA; with EMIT_MX, one quant CTA
+-# per (token, column chunk) writes the fp8 row once and the scale bytes of all its pairs
++# With EMIT_MX each (token, column chunk) CTA writes its FP8 slice and
++# the scales for all its pairs. On replay it can also scatter the routes.
+ @triton.jit(do_not_specialize=["M", "moe_buf_numel", "num_buf"])
+ def _moe_sorting_small_kernel_sorted(
+     topk_ids_ptr,  # [M, topk] i32
+@@ -373,8 +373,9 @@
+     N_COLS: tl.constexpr,
+     QCHUNK: tl.constexpr,
+     SCALEN_PAD: tl.constexpr,
++    SCATTER_FROM_QUANT: tl.constexpr = False,
+ ):
+-    # pid 0: the histogram + bitonic sort; writes the sorted ids, weights and expert ids
++    # pid 0: publishes counts and, unless quant CTAs scatter, sorts the pairs
+     # pids 1..num_buf: zero-fill moe_buf, the MoE output buffer
+     # pids num_buf+1.. (EMIT_MX only): each quantizes one (token, column chunk) and writes
+     # its fp8 slice and the e8m0 scale bytes of all the token's pairs
+@@ -391,6 +392,8 @@
+     P = M * TOPK
+     offs_p = tl.arange(0, P_POW2)
+     e = tl.load(topk_ids_ptr + offs_p, mask=offs_p < P, other=E_POW2 - 1)
++    if SCATTER_FROM_QUANT:
++        e = tl.where((e >= 0) & (e < num_experts), e, E_POW2 - 1)
+     if HAS_MASK:
+         # remote pairs join the inactive lanes in bin E_POW2 - 1
+         e, _ = _localize_experts(
+@@ -412,6 +415,9 @@
+         mask_k = offs_k < TOPK
+         pk = t * TOPK + offs_k
+         ek = tl.load(topk_ids_ptr + pk, mask=mask_k, other=0)
++        if SCATTER_FROM_QUANT:
++            mask_k = mask_k & (ek >= 0) & (ek < num_experts)
++            ek = tl.where(mask_k, ek, 0)
+         if HAS_MASK:
+             # the fp8 row is written for every token; scale bytes only for local pairs.
+             # Remote pairs get expert 0 only to keep the gather below in range; mask_k
+@@ -420,9 +426,29 @@
+                 ek, mask_k, expert_mask_ptr, num_experts, E_POW2, 0
+             )
+         # each pair's sorted row: its expert's first padded row plus the number of pairs with
+-        # the same expert and a lower flat index, the stable order of pid 0's sort key
++        # the same expert and a lower flat index, matching the stable bitonic order
+         same = (e[None, :] == ek[:, None]) & (offs_p[None, :] < pk[:, None])
+-        dest = tl.gather(start, ek, 0) + tl.sum(tl.where(same, 1, 0), axis=1)
++        rank = tl.sum(tl.where(same, 1, 0), axis=1)
++        dest = tl.gather(start, ek, 0) + rank
++        if SCATTER_FROM_QUANT:
++            # The first column chunk owns this token's pairs. Their ranks
++            # already give the stable sort, so no bitonic sort or pre-fill
++            # is needed. Only the last pair pads its expert's partial block.
++            if c0 == 0:
++                weight = tl.load(topk_weights_ptr + pk, mask=mask_k, other=0.0)
++                tl.store(sorted_ids_ptr + dest, (offs_k << 24) | t, mask=mask_k)
++                tl.store(sorted_weights_ptr + dest, weight, mask=mask_k)
++                tl.store(
++                    sorted_expert_ids_ptr + dest // BLOCK_SIZE,
++                    ek,
++                    mask=mask_k & (rank % BLOCK_SIZE == 0),
++                )
++                last = mask_k & (rank + 1 == tl.gather(cnt, ek, 0))
++                lane = tl.arange(0, BLOCK_SIZE)
++                tail = (dest // BLOCK_SIZE * BLOCK_SIZE)[:, None] + lane[None, :]
++                pad = last[:, None] & (tail > dest[:, None])
++                tl.store(sorted_ids_ptr + tail, (TOPK << 24) | M, mask=pad)
++                tl.store(sorted_weights_ptr + tail, 0.0, mask=pad)
+
+         offs_q = tl.arange(0, QCHUNK)
+         x = tl.load(qx_ptr + t * N_COLS + c0 + offs_q).to(tl.float32)
+@@ -449,6 +475,11 @@
+             (exp[None, :] + tl.zeros((TOPK_POW2, QCHUNK // 32), tl.int32)).to(tl.uint8),
+             mask=mask_k[:, None],
+         )
++        return
++
++    if SCATTER_FROM_QUANT:
++        tl.store(num_valid_ids_ptr, tl.sum(blocks, 0) * BLOCK_SIZE)
++        tl.store(num_valid_ids_ptr + 1, M)
+         return
+
+     # sorted position of a pair -> padded dest: add the block-tail padding of smaller experts
+@@ -593,6 +624,12 @@
+             N_COLS=n_cols,
+             QCHUNK=qchunk,
+             SCALEN_PAD=scalen_pad,
++            SCATTER_FROM_QUANT=(
++                emit_mx
++                and not has_mask
++                and (m, topk, num_experts, block_size, n_cols)
++                == (128, 7, 385, 32, 5120)
++            ),
+             num_warps=4,
+         )
+         if emit_mx:
+diff --git a/test/registered/amd/test_moe_sorting_small.py b/test/registered/amd/test_moe_sorting_small.py
+--- a/test/registered/amd/test_moe_sorting_small.py
++++ b/test/registered/amd/test_moe_sorting_small.py
+@@ -120,6 +120,54 @@
+                 torch.equal(ref_q.view(torch.uint8), emitted[0].view(torch.uint8)),
+                 f"E={E} m={m}",
+             )
++
++    def test_replay_quant_scatter(self):
++        m, topk, experts, dim, bs = 128, 7, 385, 5120, 32
++        x = torch.randn(m, dim, dtype=torch.bfloat16, device=self.dev)
++        for hot in (7, 19, experts):
++            ids, w = self._routing(m, hot, hot, topk)
++            ids[:, -1] = experts - 1  # shared expert spans four full blocks
++            ref_ids, ref_w, ref_e = _reference(ids.cpu(), w.cpu(), experts, bs)
++            n = len(ref_ids)
++            capacity = m * topk + experts * bs - topk
++            sid = torch.full((capacity,), -1, dtype=torch.int32, device=self.dev)
++            sw = torch.full_like(sid, -1, dtype=torch.float32)
++            se = torch.full(
++                ((capacity + bs - 1) // bs,), -1, dtype=torch.int32, device=self.dev
++            )
++            nv = torch.full_like(sid[:2], -1)
++            buf = torch.ones_like(x)
++            q, scales = self.S._run_small_sort(
++                ids, w, sid, sw, se, nv, buf, bs, x, experts
++            )
++            self.assertEqual(nv.tolist(), [n, m])
++            self.assertEqual(sid[:n].tolist(), ref_ids)
++            self.assertEqual(sw[:n].tolist(), ref_w)
++            self.assertEqual(se[: n // bs].tolist(), ref_e)
++            self.assertTrue(bool((buf == 0).all()))
++            ref_q, ref_scales = self.orig_quant(
++                x,
++                sorted_ids=sid,
++                num_valid_ids=nv,
++                token_num=m,
++                topk=topk,
++                block_size=bs,
++                sorted_weights=sw,
++                num_experts_upper_bound=experts,
++            )
++            self.assertTrue(torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8)))
++            # Unshuffle the E8M0 layout and ignore unwritten padding rows.
++            valid = (sid[:n] & 0xFFFFFF) < m
++
++            def used(s):
++                return (
++                    s.view(torch.uint8)[:n]
++                    .view(n // 32, dim // 256, 4, 16, 2, 2)
++                    .permute(0, 5, 3, 1, 4, 2)
++                    .reshape(n, dim // 32)[valid]
++                )
++
++            self.assertTrue(torch.equal(used(scales), used(ref_scales)))
+
+     def test_falls_back_to_aiter_past_compact_at_513_experts(self):
+         m = 6
+diff --git a/test/registered/unit/layers/moe/test_aiter_runner.py b/test/registered/unit/layers/moe/test_aiter_runner.py
+--- a/test/registered/unit/layers/moe/test_aiter_runner.py
++++ b/test/registered/unit/layers/moe/test_aiter_runner.py
+@@ -47,6 +47,7 @@
+
+     fake_fused_moe = ModuleType("aiter.fused_moe")
+     fake_fused_moe.fused_moe = fused_moe
++    fake_aiter.fused_moe = fake_fused_moe
+
+     fake_ops = ModuleType("aiter.ops")
+     fake_ops.__path__ = []
+@@ -62,6 +63,56 @@
+     monkeypatch.setitem(sys.modules, "aiter.ops", fake_ops)
+     monkeypatch.setitem(sys.modules, "aiter.ops.flydsl", fake_flydsl)
+     monkeypatch.setitem(sys.modules, "aiter.ops.flydsl.moe_common", fake_moe_common)
++
++
++@pytest.mark.parametrize(
++    "rows, logical, supported, expected",
++    [
++        (128, 576, True, 64),
++        (1024, 576, True, 64),
++        (512, 576, True, 0),
++        (128, 640, True, 0),
++        (128, 576, False, 0),
++        (128, None, True, 0),
++    ],
++)
++def test_aiter_runner_a8w4_padding(monkeypatch, rows, logical, supported, expected):
++    captured = {}
++
++    def fused_moe(**kwargs):
++        captured.update(kwargs)
++        return kwargs["hidden_states"]
++
++    _install_fake_aiter(monkeypatch, fused_moe)
++    monkeypatch.setattr(aiter_runner, "is_gfx95_supported", lambda: True)
++    sys.modules["aiter"].dtypes = SimpleNamespace(
++        fp8=torch.float8_e4m3fn, fp4x2=torch.uint8
++    )
++
++    def supports_pad(tokens, *shape):
++        return tokens in (128, 1024) and shape == (5120, 640, 576, 385, 7)
++
++    if supported:
++        sys.modules["aiter.fused_moe"].supports_a8w4_intermediate_pad = supports_pad
++
++    runner = AiterRunnerCore(MoeRunnerConfig(intermediate_size_per_partition=logical))
++    w13 = torch.empty((385, 1280, 2560), dtype=torch.uint8, device="meta")
++    w13.is_shuffled = True
++    info = _quant_info(
++        w13_weight=w13,
++        w2_weight=torch.empty((385, 5120, 320), dtype=torch.uint8, device="meta"),
++        fp8_activations=True,
++        fused_moe_kwargs={"gate_mode": "INTERLEAVE"},
++    )
++    inp = AiterRunnerInput(
++        hidden_states=torch.empty((rows, 5120), dtype=torch.bfloat16),
++        topk_ids=torch.empty((rows, 7), dtype=torch.int32),
++        topk_weights=torch.empty((rows, 7)),
++        quant_type=AiterQuantType.PER_1X32,
++    )
++    runner.run(inp, info, {})
++    assert captured["intermediate_pad"] == expected
++    assert info.intermediate_pad == 0
+
+
+ def test_aiter_runner_forwards_no_combine_and_extra_fused_moe_kwargs(monkeypatch):
