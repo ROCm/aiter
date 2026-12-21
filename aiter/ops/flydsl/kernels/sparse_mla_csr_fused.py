@@ -20,9 +20,11 @@ def _softmax_exp2(value, native):
 
 
 @cache
-def build_fused_sparse_mla(device, width, splits=32):
+def build_fused_sparse_mla(device, width, splits=32, key_tile=None):
     assert width == 512 and splits in (16, 32)
-    key_tile = 4 if splits == 16 else 2
+    if key_tile is None:
+        key_tile = 4 if splits == 16 else 2
+    assert key_tile in (2, 4, 8)
     merge_waves = 8
     merge_vec = 2
     merge_accum = 4

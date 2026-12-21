@@ -1130,9 +1130,20 @@ def _mla_sparse_prefill_native(
             ):
                 from aiter.ops.flydsl.kernels.sparse_mla_csr_fused import build_fused_sparse_mla
 
+                # The validated N1/P512/E128 scope batches eight keys
+                # per wave across sixteen FP32 partials. Keep runtime CSR
+                # lengths, masks and all other fused defaults unchanged.
+                wide_keys = (
+                    q.size(0) == 1
+                    and kv_indices_prefix.numel() == 512
+                    and kv_indices_extend.numel() == 128
+                )
                 _run_compiled(
-                    build_fused_sparse_mla(q.device.index, q.size(2),
-                                           16 if q.size(0) == 8 else 32), q, unified_kv,
+                    build_fused_sparse_mla(
+                        q.device.index, q.size(2),
+                        16 if q.size(0) == 8 or wide_keys else 32,
+                        key_tile=8 if wide_keys else None,
+                    ), q, unified_kv,
                     kv_indices_prefix, kv_indptr_prefix, kv, kv_indices_extend,
                     kv_indptr_extend, attn_sink, out, float(softmax_scale),
                     q.size(0), q.size(1), unified_kv.size(0), kv.size(0), current_stream_arg(q.device),
