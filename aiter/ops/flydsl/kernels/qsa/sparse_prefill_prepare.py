@@ -31,6 +31,7 @@ from .sparse_prefill_common import (
     _buffer,
     _buffer_store_words,
     _buffer_words,
+    _inclusive_scan,
     _lds_load,
     _lds_pointer,
     _lds_store,
@@ -393,14 +394,6 @@ def _put(buffer, index, value):
 
 def _cta_sync():
     fx.gpu.barrier()
-
-
-def _inclusive_scan(value, lane):
-    for offset in (1, 2, 4, 8, 16, 32):
-        source = ((lane - offset) & 63) * 4
-        other = prim.bpermute(source, value)
-        value = (lane >= offset).select(value + other, value)
-    return value
 
 
 def _popcount(value):
