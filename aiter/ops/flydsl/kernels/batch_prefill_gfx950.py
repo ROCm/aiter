@@ -111,12 +111,22 @@ def build_batch_prefill(
     PV_STEPS = BLOCK_N // KD
     LOADS_PER_THREAD = BLOCK_N * CHUNKS // THREADS
     assert BLOCK_N % KD == 0 and BLOCK_N * CHUNKS % THREADS == 0
+    # Packed K stores adjacent tokens of the same channel chunk together.
+    # Transpose groups of 16 tokens in LDS without crossing a page boundary.
+    PACK_K = vectorized and not FP8 and D >= 128 and PAGE % 16 == 0
+    # For aligned tiles, all threads in a load use the same page. Carry one
+    # page ID per distinct page across the pipeline instead of one per load.
+    SHARED_PAGES = PACK_K and (PAGE % BLOCK_N == 0 or BLOCK_N % PAGE == 0)
+    PAGE_LOADS = max(1, BLOCK_N // PAGE) if SHARED_PAGES else LOADS_PER_THREAD
+    LOADS_PER_PAGE = LOADS_PER_THREAD // PAGE_LOADS
     SCALE_LOG2E = softmax_scale * LOG2E
     SOFTCAP = softcap > 0.0
     # Take the max after scaling when a score has an additive term or a
     # tile-dependent scale. A nonpositive scale also reverses the raw order.
     SCALED_SCORE = SOFTCAP or alibi or blockscale or softmax_scale <= 0
     LOCAL = left >= 0 or (not causal and right >= 0)
+    SKIP_LEFT = left >= 0 and not store_rand
+    PREFIX_TILES = (max(sink_size, 0) + BLOCK_N - 1) // BLOCK_N
     page_index_type = fx.Int64 if vllm else fx.Int32
     RED_SHIFTS = [s for s in (16, 32) if s >= M]
     R4 = 4 * GROUPS if ACC >= 8 else M  # key distance of PV operand slots e and e + 4
@@ -332,6 +342,20 @@ def build_batch_prefill(
                 kv_end = kv_len
                 row_lim = kv_len
             num_tiles = (kv_end + BLOCK_N - 1) // BLOCK_N
+            # Every row in this workgroup has its left edge at or after
+            # the first row's. Keep prefix sinks and skip the gap before
+            # the window. A returned dropout mask still needs every byte.
+            if const_expr(SKIP_LEFT):
+                lo = imax(q0 + kv_len - q_len - left, fx.Int32(0)) // BLOCK_N
+                skip = imax(imin(lo, num_tiles) - PREFIX_TILES, fx.Int32(0))
+                num_tiles = num_tiles - skip
+
+            def key_tile(t):
+                if const_expr(SKIP_LEFT):
+                    if const_expr(PREFIX_TILES > 0):
+                        return fx.Int32((t < PREFIX_TILES).select(t, t + skip))
+                    return t + skip
+                return t
 
             kv_head64 = fx.Int64(kv_head)
 
@@ -343,8 +367,11 @@ def build_batch_prefill(
 
             def load_pages(kv0, prologue=False):
                 pages = []
-                for i in range_constexpr(LOADS_PER_THREAD):
-                    _, key = load_key(kv0, i)
+                for i in range_constexpr(PAGE_LOADS):
+                    if const_expr(SHARED_PAGES):
+                        key = imax(imin(kv0 + i * PAGE, kv_len - 1), fx.Int32(0))
+                    else:
+                        _, key = load_key(kv0, i)
                     # Packed offsets fit in i32. Only a strided vLLM table
                     # needs wide row offsets. gload widens the byte address.
                     idx = page_beg + page_index_type(key // PAGE)
@@ -362,12 +389,23 @@ def build_batch_prefill(
                 for i in range_constexpr(LOADS_PER_THREAD):
                     r, key = load_key(kv0, i)
                     col = (((tid + i * THREADS) % CHUNKS) ^ swz(r % SWZ)) * VEC
-                    off = fx.Int64(pages[i]) * fx.Int64(s_page) + kv_head64 * fx.Int64(
+                    page = pages[i // LOADS_PER_PAGE]
+                    off = fx.Int64(page) * fx.Int64(s_page) + kv_head64 * fx.Int64(
                         s_head
                     )
                     # Q is zero-padded. For extra columns read a valid K or V
                     # chunk instead of extending the physical page.
-                    if const_expr(vectorized and is_v):
+                    if const_expr(PACK_K and not is_v):
+                        # K LDS order is [token group, channel chunk, token, VEC].
+                        linear = tid + i * THREADS
+                        key = kv0 + (r // 16) * 16 + linear % 16
+                        key = imax(imin(key, kv_len - 1), fx.Int32(0))
+                        chunk = linear // 16 % CHUNKS
+                        if const_expr(dq != D):
+                            chunk = imin(chunk, fx.Int32(dq // VEC - 1))
+                        off = off + fx.Int64(chunk) * fx.Int64(s_tok)
+                        col = fx.Int64(key % PAGE) * k_inner
+                    elif const_expr(vectorized and is_v):
                         # V[P,H,S/x,Dv,x]. Each lane moves x adjacent tokens
                         # of one channel. LDS keeps that order, with D channels.
                         channel = (tid + i * THREADS) % D
@@ -519,11 +557,11 @@ def build_batch_prefill(
                     x = op(x, x.shuffle_xor(fx.Int32(sh), width))
                 return x
 
-            pages0 = load_pages(fx.Int32(0), prologue=True)
+            first_kv0 = key_tile(fx.Int32(0)) * BLOCK_N
+            pages0 = load_pages(first_kv0, prologue=True)
             issue_kv(
-                k_lds, k_base, k_s_page, k_s_tok, k_s_head, pages0, fx.Int32(0), False
+                k_lds, k_base, k_s_page, k_s_tok, k_s_head, pages0, first_kv0, False
             )
-            last_kv0 = (num_tiles - 1) * BLOCK_N
 
             def v_key_base(c, part):
                 f = c * LANE_K + part * TR_N
@@ -577,11 +615,12 @@ def build_batch_prefill(
                 o_acc = [Vec(state[2 + i]) for i in range_constexpr(D_TILES)]
                 pages = [
                     fx.Int32(state[2 + D_TILES + i])
-                    for i in range_constexpr(LOADS_PER_THREAD)
+                    for i in range_constexpr(PAGE_LOADS)
                 ]
-                kv0 = fx.Int32(t) * BLOCK_N
+                tile = key_tile(fx.Int32(t))
+                kv0 = tile * BLOCK_N
                 # The last trip reloads its own tile rather than branching around the prefetch.
-                kv_next = imin(kv0 + BLOCK_N, last_kv0)
+                kv_next = key_tile(imin(fx.Int32(t) + 1, num_tiles - 1)) * BLOCK_N
 
                 # K(t) has landed for every wave, and every wave is done with V(t-1).
                 if const_expr(kv_dma):
@@ -611,8 +650,15 @@ def build_batch_prefill(
                     for ks in range_constexpr(K_STEPS):
                         parts = []
                         for j in range_constexpr(LANE_K // K_RD):
-                            k_chunk = fx.Int32(ks * (KD // VEC) + j) ^ k_lane
-                            k_off = (lm + b * M) * D + k_chunk * VEC + k_half
+                            if const_expr(PACK_K):
+                                chunk = ks * (KD // VEC) + h
+                                row = lm + b * M
+                                k_off = (
+                                    (row // 16 * CHUNKS + chunk) * 16 + row % 16
+                                ) * VEC
+                            else:
+                                k_chunk = fx.Int32(ks * (KD // VEC) + j) ^ k_lane
+                                k_off = (lm + b * M) * D + k_chunk * VEC + k_half
                             parts.append(lds_load(k_lds, k_off, K_RD))
                         k_a = Vec.from_elements(
                             [x[r] for x in parts for r in range_constexpr(K_RD)], elem
@@ -688,7 +734,7 @@ def build_batch_prefill(
                     l_new = l_new + pi
 
                 if const_expr(dropout_p > 0):
-                    p = dropout(p, fx.Int32(t))
+                    p = dropout(p, tile)
 
                 # PV step c takes P values x[8c : 8c + 8]: operand slot e of this lane is the
                 # key of value 8c + e, i.e. the S^T accumulator order. V must read the same keys.
@@ -722,15 +768,24 @@ def build_batch_prefill(
                                     # DMA moves whole groups of VEC tokens. Clear
                                     # unused slots before MFMA, even if P is zero,
                                     # since padding can contain NaNs.
-                                    bits = values.bitcast(v_bits)
-                                    values = Vec.from_elements(
+                                    # Share the mask across all output channels
+                                    # and clear padding a packed word at a time.
+                                    valid = Vec.from_elements(
                                         [
                                             (kv0 + row + r < kv_len).select(
-                                                bits[r], v_bits(0)
+                                                v_bits((1 << elem.width) - 1), v_bits(0)
                                             )
                                             for r in range_constexpr(4)
                                         ],
                                         v_bits,
+                                    ).bitcast(fx.Uint32)
+                                    words = values.bitcast(fx.Uint32)
+                                    values = Vec.from_elements(
+                                        [
+                                            words[j] & valid[j]
+                                            for j in range_constexpr(elem.width // 8)
+                                        ],
+                                        fx.Uint32,
                                     ).bitcast(elem)
                                 parts.append(values)
                             v_a = Vec.from_elements(

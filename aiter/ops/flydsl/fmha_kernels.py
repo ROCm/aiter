@@ -1371,9 +1371,19 @@ def flydsl_mha_batch_prefill(
         return strides[:3]
 
     blocks_128 = batch * num_heads * ((max_seqlen_q + 127) // 128)
-    small = blocks_128 < 0.8 * get_cu_num_device(device.index)
+    cus = get_cu_num_device(device.index)
+    small = blocks_128 < 0.8 * cus
     block_m = 128 if head_dim <= 128 and not small else 64
     block_n = 128 if fp8 and head_dim >= 128 else block_m
+    if vectorized and not fp8 and head_dim >= 128 and not dropout_p:
+        # Reuse packed KV across 128 queries once D256 has two blocks per
+        # CU. Keep its two LDS buffers at 64 KiB total with 64-key tiles.
+        if head_dim == 256 and blocks_128 >= 2 * cus:
+            block_m = 128
+        # Narrow tiles reduce window overfetch and LDS pressure. With few
+        # blocks and no left edge, wider D128 tiles amortize the loop cost.
+        if left >= 0 or blocks_128 > (2 if causal else 1) * cus:
+            block_n = 64
     exe = build_batch_prefill(
         num_heads,
         num_kv_heads,
