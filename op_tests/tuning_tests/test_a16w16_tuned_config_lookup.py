@@ -1156,12 +1156,37 @@ class TestLegacyFlydslHgemmConfigs(unittest.TestCase):
         a_ok = torch.empty((8, 1536), dtype=torch.bfloat16)
         b_ok = torch.empty((22528, 1536), dtype=torch.bfloat16)
         for target_out in (out_mis, out_strided):
+            active_stream = [None]
+            events = []
+
+            class _TrackStream:
+                def __init__(self, st):
+                    self._st = st
+
+                def __enter__(self):
+                    active_stream[0] = self._st
+
+                def __exit__(self, *exc):
+                    active_stream[0] = None
+
+            def _fake_band(*args, **kwargs):
+                events.append(("launch", active_stream[0]))
+                return expected
+
+            orig_copy = torch.Tensor.copy_
+
+            def _track_copy(dst, src, *args, **kwargs):
+                if dst is target_out:
+                    events.append(("copy", active_stream[0]))
+                return orig_copy(dst, src, *args, **kwargs)
+
             with (
                 mock.patch.object(kernels, "get_gfx_runtime", return_value="gfx950"),
-                mock.patch.object(torch.cuda, "stream", return_value=nullcontext()),
+                mock.patch.object(torch.cuda, "stream", side_effect=_TrackStream),
                 mock.patch.object(
-                    kernels, "gemm_a16w16_band", return_value=expected
+                    kernels, "gemm_a16w16_band", side_effect=_fake_band
                 ) as launch_out,
+                mock.patch.object(torch.Tensor, "copy_", _track_copy),
             ):
                 ret = kernels.flydsl_hgemm(
                     a_ok, b_ok, out=target_out, stream=stream, **cfg_22528
@@ -1170,6 +1195,7 @@ class TestLegacyFlydslHgemmConfigs(unittest.TestCase):
                 self.assertIs(ret, target_out)
                 self.assertEqual(ret.data_ptr(), target_out.data_ptr())
                 self.assertTrue(torch.equal(ret, expected))
+                self.assertEqual(events, [("launch", stream), ("copy", stream)])
 
     def test_band_rejects_narrow_block_n_override_for_22528(self):
         from types import SimpleNamespace
