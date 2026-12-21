@@ -47,7 +47,9 @@ def _find_cpp() -> str | None:
         ("__gfx950__", True),
     ],
 )
-def test_v_pk_mul_f32_guard_preprocessing(rel_path: str, arch_macro: str, expect_pk_mul: bool):
+def test_v_pk_mul_f32_guard_preprocessing(
+    rel_path: str, arch_macro: str, expect_pk_mul: bool
+):
     """Preprocess each guarded source with only arch macros to verify v_pk_mul_f32 gating."""
     cpp = _find_cpp()
     if cpp is None:
@@ -58,13 +60,17 @@ def test_v_pk_mul_f32_guard_preprocessing(rel_path: str, arch_macro: str, expect
     stripped = re.sub(r"^\s*#\s*include\b.*$", "", raw, flags=re.MULTILINE)
 
     cmd = [cpp, "-E", "-P", "-x", "c++", f"-D{arch_macro}", "-"]
-    res = subprocess.run(cmd, input=stripped, text=True, capture_output=True, check=False)
-    assert res.returncode == 0, f"Preprocess failed for {rel_path} ({arch_macro}): {res.stderr}"
+    res = subprocess.run(
+        cmd, input=stripped, text=True, capture_output=True, check=False
+    )
+    assert (
+        res.returncode == 0
+    ), f"Preprocess failed for {rel_path} ({arch_macro}): {res.stderr}"
 
     has_asm = "v_pk_mul_f32" in res.stdout
-    assert has_asm is expect_pk_mul, (
-        f"{rel_path} under {arch_macro}: expected v_pk_mul_f32={expect_pk_mul}, got {has_asm}"
-    )
+    assert (
+        has_asm is expect_pk_mul
+    ), f"{rel_path} under {arch_macro}: expected v_pk_mul_f32={expect_pk_mul}, got {has_asm}"
 
 
 @pytest.mark.parametrize(
@@ -77,7 +83,9 @@ def test_v_pk_mul_f32_guard_preprocessing(rel_path: str, arch_macro: str, expect
         ("gfx950", True),
     ],
 )
-def test_aiter_opus_plus_pk_mul_f32_hipcc_compile(tmp_path: Path, arch: str, expect_pk_mul: bool):
+def test_aiter_opus_plus_pk_mul_f32_hipcc_compile(
+    tmp_path: Path, arch: str, expect_pk_mul: bool
+):
     """Verify hipcc device-only assembly for aiter::pk_mul_f32 across CDNA1/2/3 targets."""
     hipcc = _find_hipcc()
     if hipcc is None:
@@ -117,6 +125,10 @@ def test_aiter_opus_plus_pk_mul_f32_hipcc_compile(tmp_path: Path, arch: str, exp
 
     asm_text = asm_out.read_text(encoding="utf-8")
     has_pk_mul = "v_pk_mul_f32" in asm_text
-    assert has_pk_mul is expect_pk_mul, (
-        f"Expected v_pk_mul_f32={expect_pk_mul} in {arch} assembly, got {has_pk_mul}"
-    )
+    assert (
+        has_pk_mul is expect_pk_mul
+    ), f"Expected v_pk_mul_f32={expect_pk_mul} in {arch} assembly, got {has_pk_mul}"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
