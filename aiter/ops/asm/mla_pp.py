@@ -158,14 +158,24 @@ def _merge(
 _merge_op = register_asm_custom_op("sparse_mla_pp_merge", _merge, ("out", "lse"))
 
 
-@cache
+@torch.compiler.assume_constant_result
 def _has_code_object(path):
+    return _cached_code_object(path)
+
+
+@cache
+def _cached_code_object(path):
     # Triton-only installations omit the packaged assembly.
     return os.path.isfile(path)
 
 
-@cache
 def _decline(reason):
+    if not torch.compiler.is_compiling():
+        _log_decline(reason)
+
+
+@cache
+def _log_decline(reason):
     logger.debug("Sparse MLA PP fallback: %s", reason)
 
 
@@ -209,6 +219,8 @@ def try_mla_pp(
     number of KV rows. Empty and fully masked rows produce zero output
     and negative infinity for LSE.
     A caller-provided output must not overlap any input.
+    Eager mode declines unaligned buffers. Compiled mode copies them to
+    aligned storage because a graph cannot change its return type at runtime.
     """
     if q.ndim != 3 or q.shape[1:] != (32, 512):
         return _decline("expected H32/D512 queries")
@@ -226,6 +238,7 @@ def try_mla_pp(
         num_splits = kv_splits
     else:
         return _decline("unsupported batch size or split count")
+    compiling = torch.compiler.is_compiling()
     if not _has_code_object(_CODE_OBJECT):
         return _decline("missing PP code object")
     if not (
@@ -241,7 +254,7 @@ def try_mla_pp(
             for s in (q_scale, kv_scale)
         )
         and q.is_contiguous()
-        and q.data_ptr() % 16 == 0
+        and (compiling or q.data_ptr() % 16 == 0)
         and kv.device == q.device
         and kv.ndim == 2
         and kv.size(1) == 512
@@ -249,7 +262,7 @@ def try_mla_pp(
         and kv.stride(1) == 1
         and 512 <= kv.stride(0) < 1 << 14
         and kv.stride(0) % 16 == 0
-        and kv.data_ptr() % 16 == 0
+        and (compiling or kv.data_ptr() % 16 == 0)
         and indptr.dtype == indices.dtype == torch.int32
         and indptr.is_contiguous()
         and indices.is_contiguous()
@@ -266,27 +279,42 @@ def try_mla_pp(
         and out.device == q.device
         and out.dtype == torch.bfloat16
         and out.is_contiguous()
-        and out.data_ptr() % 16 == 0
+        and (compiling or out.data_ptr() % 16 == 0)
     ):
         return _decline("unsupported output layout or alignment")
-    else:
-        # Check the caller's output before split-KV substitutes a scratch buffer.
-        out_start = out.data_ptr()
-        out_end = out_start + out.numel() * out.element_size()
-        for inp in (q, kv, indices, indptr, q_scale, kv_scale):
-            if not inp.numel():
-                continue
-            start = inp.data_ptr()
-            span = (
-                1 + sum((n - 1) * stride for n, stride in zip(inp.shape, inp.stride()))
-            ) * inp.element_size()
-            if out_start < start + span and start < out_end:
-                raise ValueError("PP output must not overlap an input")
+    elif not compiling:
+        _check_overlap(out, q, kv, indices, indptr, q_scale, kv_scale)
     lse = (
         torch.empty(q.shape[:2], dtype=torch.float32, device=q.device)
         if return_lse
         else None
     )
+    if compiling:
+        _compiled_op(
+            q, kv, indptr, indices, q_scale, kv_scale, out, lse,
+            float(scale), num_splits, decode,
+        )
+        return out, lse
+    _run(q, kv, indptr, indices, q_scale, kv_scale, out, lse, scale, num_splits, decode)
+    return out, lse
+
+
+def _check_overlap(out, *inputs):
+    out_start = out.data_ptr()
+    out_end = out_start + out.numel() * out.element_size()
+    for inp in inputs:
+        if not inp.numel():
+            continue
+        start = inp.data_ptr()
+        span = (
+            1 + sum((n - 1) * stride for n, stride in zip(inp.shape, inp.stride()))
+        ) * inp.element_size()
+        if out_start < start + span and start < out_end:
+            raise ValueError("PP output must not overlap an input")
+
+
+def _run(q, kv, indptr, indices, q_scale, kv_scale, out, lse, scale, num_splits, decode):
+    n = q.shape[0]
     dst, stats = out, lse
     if num_splits > 1:
         dst = out.new_empty((n * num_splits, *q.shape[1:]))
@@ -306,4 +334,36 @@ def try_mla_pp(
     )
     if num_splits > 1:
         _merge_op(dst, stats, out, lse, num_splits)
-    return out, lse
+
+
+def _compiled(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indptr: torch.Tensor,
+    indices: torch.Tensor,
+    q_scale: torch.Tensor,
+    kv_scale: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor | None,
+    scale: float,
+    num_splits: int,
+    decode: bool,
+) -> None:
+    # Dynamo cannot see actual addresses. Check the original buffers on every
+    # call, before split-KV substitutes scratch space or the merge writes out.
+    _check_overlap(out, q, kv, indices, indptr, q_scale, kv_scale)
+    # A compiled graph cannot switch its return type to None at runtime.
+    # Stage only misaligned buffers. DLPack can hide a shifted base pointer.
+    if q.data_ptr() % 16:
+        q = q.clone(memory_format=torch.contiguous_format)
+    if kv.data_ptr() % 16:
+        kv = kv.clone(memory_format=torch.contiguous_format)
+    dst = torch.empty_like(out) if out.data_ptr() % 16 else out
+    _run(q, kv, indptr, indices, q_scale, kv_scale, dst, lse, scale, num_splits, decode)
+    if dst is not out:
+        out.copy_(dst)
+
+
+_compiled_op = register_asm_custom_op(
+    "sparse_mla_pp_checked_out", _compiled, ("out", "lse")
+)

@@ -595,6 +595,42 @@ def test_pp_unsupported_inputs(gfx950, monkeypatch, tmp_path):
     assert mla_pp.try_mla_pp(**valid) is None
 
 
+@pytest.mark.parametrize("splits", [1, 4])
+def test_pp_compile(gfx950, splits):
+    from aiter.ops.asm.mla_pp import try_mla_pp
+
+    run = torch.compile(try_mla_pp, backend="eager", fullgraph=True)
+    q = torch.zeros((1, 32, 512), device="cuda", dtype=FP8)
+    kv = torch.ones((2, 512), device="cuda").to(FP8)
+    ptr = torch.tensor([0, 512], device="cuda", dtype=torch.int32)
+    ids = torch.zeros(512, device="cuda", dtype=torch.int32)
+    qs, ks = scales()
+    out = torch.empty_like(q, dtype=torch.bfloat16)
+    result, lse = run(q, kv, ptr, ids, qs, ks, None, True, SCALE, splits)
+    assert torch.all(result == 1) and torch.isfinite(lse).all()
+    for shift in (0, 1):
+        buf = torch.empty(kv.numel() + shift, dtype=torch.uint8, device="cuda")
+        rows = torch.from_dlpack(buf[shift:]).view(FP8).view_as(kv)
+        rows.copy_(kv)
+        ks.fill_(shift + 1)
+        result, lse = run(q, rows, ptr, ids, qs, ks, out, False, SCALE, splits)
+        assert result is out and lse is None and torch.all(result == shift + 1)
+    alias = out.view(FP8).flatten()[: q.numel()].view_as(q)
+    with pytest.raises(ValueError, match="overlap"):
+        run(alias, kv, ptr, ids, qs, ks, out, False, SCALE, splits)
+
+
+def test_pp_compile_missing_object(gfx950, monkeypatch, tmp_path):
+    from aiter.ops.asm import mla_pp
+
+    monkeypatch.setattr(mla_pp, "_CODE_OBJECT", str(tmp_path / "missing.co"))
+    run = torch.compile(mla_pp.try_mla_pp, backend="eager", fullgraph=True)
+    q = torch.zeros((1, 32, 512), device="cuda", dtype=FP8)
+    kv = q[0]
+    ptr = torch.zeros(2, device="cuda", dtype=torch.int32)
+    assert run(q, kv, ptr, ptr[:0], *scales(), None, False, SCALE) is None
+
+
 if __name__ == "__main__":
     # The AITER CI runner executes top-level op tests as Python scripts.
     raise SystemExit(pytest.main(["-q", __file__]))
