@@ -38,9 +38,7 @@ from .bigm_v2_frontend import (
     AG_FLAG_BYTES,
     SORT_BLOCK_M,
     compile_bigm_v2_ag_ids_sdma,
-    compile_bigm_v2_sort,
     max_sorted_tiles,
-    sort_scratch_words,
 )
 from .bigm_v2_gemm import (
     DROP_OFF,
@@ -124,8 +122,8 @@ def _storage_overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
 def bigm_sort_scratch_words(
     T: int, NE: int, K1: int, dev: torch.device | None = None
 ) -> int:
-    """Int32 scratch words covering both FlyDSL fallback sort and moe_sorting_opus_fwd."""
-    base = sort_scratch_words(NE)
+    """Int32 scratch words for ``moe_sorting_opus_fwd`` (with CPU sizing fallback)."""
+    base = 3 * ceildiv(int(NE), 64) * 64
     if dev is not None and dev.type == "cuda":
         try:
             import aiter
@@ -550,10 +548,9 @@ class MegaMoeTPBigM:
             torch.empty((T, H), dtype=bf, device=dev) if self.ygather else None
         )
 
-        # Front-end sort workspace (sized to cover moe_sorting_opus_fwd on CUDA + FlyDSL fallback)
+        # Front-end Opus sort workspace
         self.n_tiles_max = max_sorted_tiles(T, self.NE, K1)
         self.ctrl_max_tiles = bigm_ctrl_max_tiles(self.n_tiles_max)
-        self._use_opus_sort = dev.type == "cuda"
         self.sort_scratch = torch.zeros(
             bigm_sort_scratch_words(T, self.NE, K1, dev),
             dtype=torch.int32,
@@ -839,13 +836,6 @@ class MegaMoeTPBigM:
             dev=self._dev_idx(),
         )
 
-    def _sort_launch(self):
-        return compile_bigm_v2_sort(
-            num_experts=self.NE,
-            topk=self.K1,
-            dev=self._dev_idx(),
-        )
-
     def _io_launch(self, m: int, tailq: int, xl: bool = False):
         T = m * self.tp
         eps, gemma, lim = self.cfg
@@ -894,11 +884,6 @@ class MegaMoeTPBigM:
                 if ag_l not in self._ready:
                     n = len(inspect.signature(ag_l.func).parameters)
                     _bigm_cached(ag_l, (0,) * (n - 1) + (strm,))
-            if not self._use_opus_sort:
-                sort_l = self._sort_launch()
-                if sort_l not in self._ready:
-                    n = len(inspect.signature(sort_l.func).parameters)
-                    _bigm_cached(sort_l, (0,) * (n - 1) + (strm,))
             mine = [m for i, m in enumerate(rows) if i % self.tp == self.rank]
             for m in mine:
                 launch = self._io_launch(m, tailq, xl=xl)
@@ -1085,37 +1070,20 @@ class MegaMoeTPBigM:
                 tw_t = self.sd.view("tw", (T, self.K1), torch.float32)
 
             # 2. Graph-safe BM=64 routing sort (runs in parallel with x_q SDMA in ag_rs!)
-            if self._use_opus_sort:
-                import aiter
+            import aiter
 
-                aiter.moe_sorting_opus_fwd(
-                    ids_t,
-                    tw_t,
-                    self.sorted_ids,
-                    self.sorted_weights,
-                    self.sorted_expert_ids,
-                    self.num_valid_ids,
-                    self._sort_dummy,
-                    self.NE,
-                    SORT_BLOCK_M,
-                    workspace=self.sort_scratch.view(torch.uint8),
-                )
-            else:
-                sort_launch = self._sort_launch()
-                self._run(
-                    sort_launch,
-                    (
-                        ids_t.data_ptr(),
-                        tw_t.data_ptr(),
-                        self.sort_scratch.data_ptr(),
-                        self.sorted_ids.data_ptr(),
-                        self.sorted_weights.data_ptr(),
-                        self.sorted_expert_ids.data_ptr(),
-                        self.num_valid_ids.data_ptr(),
-                        T,
-                        strm,
-                    ),
-                )
+            aiter.moe_sorting_opus_fwd(
+                ids_t,
+                tw_t,
+                self.sorted_ids,
+                self.sorted_weights,
+                self.sorted_expert_ids,
+                self.num_valid_ids,
+                self._sort_dummy,
+                self.NE,
+                SORT_BLOCK_M,
+                workspace=self.sort_scratch.view(torch.uint8),
+            )
 
             # 3. Persistent 512x256 occ=2 asymmetric D-band compute + MORI SDMA comm
             self._run(
