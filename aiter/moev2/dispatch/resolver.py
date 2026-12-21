@@ -55,6 +55,7 @@ from ..segments.sort import (
     SORT_QUANT_A1_FP8,
     fused_decode_config,
     fused_decode_fp8_config,
+    fused_decode_fp8_route,
 )
 from ..segments.whole_graph import (
     FusedMoeImplResolutionError,
@@ -1133,7 +1134,8 @@ def _resolve(
 
 def _with_fused_decode_fp8(problem, plan, metadata):
     """`plan` with `sort.quant_a1_fp8` in place of `sort` and `quant.a1`, as legacy's
-    `_is_fused_decode_sort_quant_fp8_enabled` decides for a `per_1x128` call; `plan`
+    `fused_decode_fp8_route` and `_is_fused_decode_sort_quant_fp8_enabled` decide for a
+    `per_1x128` call; `plan`
     unchanged where that gate fails."""
     if (
         plan is None
@@ -1144,12 +1146,16 @@ def _with_fused_decode_fp8(problem, plan, metadata):
     ):
         return plan
     block_m = problem.extras.get("block_size_M", metadata.block_m)
+    if block_m is None or not fused_decode_fp8_route(
+        problem.quant_type,
+        problem.shape.experts,
+        problem.shape.topk,
+        problem.shape.model_dim,
+        int(block_m),
+        problem.arch,
+    ):
+        return plan
     if not fused_decode_fp8_config(
-        quant_type=problem.quant_type,
-        global_experts=problem.shape.experts,
-        topk=problem.shape.topk,
-        model_dim=problem.shape.model_dim,
-        block_m=None if block_m is None else int(block_m),
         q_dtype_a=problem.act_in.dtype,
         q_dtype_w=problem.w1.dtype,
         has_a1_scale="a1_scale" in problem.features,

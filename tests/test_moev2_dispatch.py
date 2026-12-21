@@ -3704,6 +3704,12 @@ def test_fp8_decode_call_fact_is_what_legacy_reads(monkeypatch):
     ):
         assert not local.call_facts(_fp8_decode_call(**changes)).decode_inputs_fp8
     assert not local.call_facts(_fp8_decode_call(hidden=2048)).decode_inputs_fp8
+    # Contiguous activations 8 bytes off 16-byte alignment: the kernel refuses them.
+    backing = torch.zeros(8 + 8 * 2560, dtype=dtypes.bf16)
+    for offset, expected in ((8, True), (4, False)):
+        hidden = backing[offset : offset + 8 * 2560].view(8, 2560)
+        call = _fp8_decode_call(hidden_states=hidden)
+        assert local.call_facts(call).decode_inputs_fp8 == expected, offset
     with hooks.disable_fused_decode_sort_quant():
         assert not local.call_facts(_fp8_decode_call()).decode_inputs_fp8
     monkeypatch.setattr(sort, "get_gfx_runtime", lambda: "gfx942")
@@ -3788,19 +3794,24 @@ def test_the_fp8_call_plan_fuses_the_decode_sort_where_legacy_does(monkeypatch):
 
 
 def test_every_clause_of_the_fp8_decode_gate_decides(monkeypatch):
-    """Legacy's `_is_fused_decode_sort_quant_fp8_enabled` passes for the Qwen3.8 decode
-    call on its CK 2-stage plan and fails when any one clause fails; v2 shares its
-    plan part (`fused_decode_fp8_config`) and its tensor part."""
+    """Legacy's fp8 decode gate (`fused_decode_fp8_route`, then
+    `_is_fused_decode_sort_quant_fp8_enabled`) passes for the Qwen3.8 decode call on
+    its CK 2-stage plan and fails when any one clause fails; v2 shares its route part,
+    its plan part (`fused_decode_fp8_config`) and its tensor part."""
     from aiter import fused_moe as legacy
     from aiter.moev2.segments import sort
 
     monkeypatch.setattr(sort, "get_gfx_runtime", lambda: "gfx950")
     call = _fp8_decode_call()
-    base = {
+    route = {
+        "quant_type": QuantType.per_1x128,
         "global_experts": 512,
+        "topk": 10,
         "model_dim": 2560,
         "block_m": 16,
-        "quant_type": QuantType.per_1x128,
+        "arch": None,  # the runtime's (gfx950 here)
+    }
+    base = {
         "q_dtype_a": dtypes.fp8,
         "q_dtype_w": dtypes.fp8,
         "a1_scale": None,
@@ -3811,21 +3822,38 @@ def test_every_clause_of_the_fp8_decode_gate_decides(monkeypatch):
         "ksplit": 0,
     }
 
-    def gate(**changes):
-        return legacy._is_fused_decode_sort_quant_fp8_enabled(
-            call["hidden_states"],
+    def gate(hidden_states=call["hidden_states"], **changes):
+        scalars = {**route, **{k: v for k, v in changes.items() if k in route}}
+        return legacy.fused_decode_fp8_route(
+            *scalars.values()
+        ) and legacy._is_fused_decode_sort_quant_fp8_enabled(
+            hidden_states,
             call["topk_ids"],
             call["topk_weight"],
-            **{**base, **changes},
+            **{**base, **{k: v for k, v in changes.items() if k not in route}},
         )
 
+    # Views into one flat buffer: 16 bytes in stays aligned, 8 bytes in does not (the
+    # kernel's 16-byte loads refuse it; neither pipeline copies contiguous inputs).
+    backing = torch.zeros(8 + 8 * 2560, dtype=dtypes.bf16)
+    assert backing.data_ptr() % 16 == 0
+    aligned = backing[8:].view(8, 2560)
+    misaligned = backing[4 : 4 + 8 * 2560].view(8, 2560)
     assert gate()
     assert gate(ksplit=1)
+    assert gate(hidden_states=aligned)
+    assert gate(arch="gfx950")
+    # A strided view is accepted wherever it starts: it is copied before the kernel.
+    assert gate(hidden_states=torch.zeros(8, 5121, dtype=dtypes.bf16)[:, 1:2561])
     for changes in (
         {"global_experts": 256},
+        {"topk": 8},
         {"model_dim": 4096},
         {"block_m": 32},
         {"quant_type": QuantType.per_Token},
+        {"quant_type": QuantType.per_1x32},
+        {"arch": "gfx942"},
+        {"hidden_states": misaligned},
         {"q_dtype_a": dtypes.bf16},
         {"q_dtype_w": dtypes.bf16},
         {"a1_scale": torch.empty(1, dtype=dtypes.fp32, device="meta")},

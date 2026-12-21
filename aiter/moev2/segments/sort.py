@@ -15,10 +15,12 @@ it there. Two decode sorts are fused with the stage-1 activation quant: MXFP4 pe
 allocation (`_fused_decode_sort_buffers`). Their legacy gates
 (`_is_fused_decode_sort_quant_enabled`, `_is_fused_decode_sort_quant_fp8_enabled`) stay
 in aiter/fused_moe.py, where tests patch its globals; both pipelines check the same
-two parts here: what the call's tensors decide (`fused_decode_inputs` /
+parts here: what the call's tensors decide (`fused_decode_inputs` /
 `fused_decode_fp8_inputs`, one predicate `_decode_inputs`, which
 `hooks.disable_fused_decode_sort_quant` turns off) and what the problem and its plan
-decide (`fused_decode_config` / `fused_decode_fp8_config`).
+decide (`fused_decode_config` / `fused_decode_fp8_config`). The fp8 gate starts with
+`fused_decode_fp8_route` (quant type, route and arch, scalars only), so a per_1x128
+call of another shape or arch builds no kwargs and reads no tensor.
 
 NOTE: aiter.moev2 is under active development (MoE v2 migration, not graduated).
 `moe_sorting` and the helpers aiter.fused_moe imports from here are shared with the
@@ -99,6 +101,10 @@ _FUSED_DECODE_SORT_QUANT_FP8_ROUTES = frozenset({(512, 10, 2560, 16)})
 _FUSED_DECODE_SORT_QUANT_FP8_MAX_M = 320
 _FUSED_DECODE_SORT_QUANT_FP8_MODEL_DIMS = frozenset(
     route[2] for route in _FUSED_DECODE_SORT_QUANT_FP8_ROUTES
+)
+# The routes without block_m, for the moev2 call facts (read before a plan sets it).
+_FUSED_DECODE_SORT_QUANT_FP8_SHAPES = frozenset(
+    route[:3] for route in _FUSED_DECODE_SORT_QUANT_FP8_ROUTES
 )
 # The quant types of a call legacy runs as `per_1x128` (`policy.quant_remap`), as the
 # enum or its value: what `CallFacts.decode_inputs_fp8` is computed for.
@@ -196,26 +202,45 @@ def fused_decode_config(
     )
 
 
+def fused_decode_fp8_route(
+    quant_type, global_experts, topk, model_dim, block_m=None, arch=None
+) -> bool:
+    """The first part of the gate of the fp8 per-1x128 decode sort+quant kernel, scalars
+    only, tested before any kwargs are built or tensor is read: a `per_1x128` call (the
+    quant type after `quant_remap`) of an instantiated (num_experts, topk, model_dim,
+    block_m) route on gfx950. `block_m=None` (the moev2 call facts, read before a plan
+    sets it) matches the route's other three values; `arch=None` reads the runtime
+    arch, the resolver passes the problem's."""
+    return (
+        quant_type == QuantType.per_1x128
+        and (
+            (global_experts, topk, model_dim) in _FUSED_DECODE_SORT_QUANT_FP8_SHAPES
+            if block_m is None
+            else (global_experts, topk, model_dim, block_m)
+            in _FUSED_DECODE_SORT_QUANT_FP8_ROUTES
+        )
+        and (_on_gfx950() if arch is None else arch == "gfx950")
+    )
+
+
 def fused_decode_fp8_inputs(hidden_states, topk_ids, topk_weights) -> bool:
     """The tensor part of the gate of the fp8 per-1x128 decode sort+quant kernel
     (`CallFacts.decode_inputs_fp8`): `_decode_inputs` with 1 to
-    `_FUSED_DECODE_SORT_QUANT_FP8_MAX_M` rows of a model dim the kernel is built for."""
+    `_FUSED_DECODE_SORT_QUANT_FP8_MAX_M` rows of a model dim the kernel is built for,
+    and the activations 16-byte aligned where they are contiguous (the kernel loads
+    them with 16-byte loads and refuses a misaligned pointer; neither pipeline copies
+    contiguous activations, while strided ones are copied, which aligns them)."""
     return _decode_inputs(
         hidden_states,
         topk_ids,
         topk_weights,
         max_m=_FUSED_DECODE_SORT_QUANT_FP8_MAX_M,
         model_dims=_FUSED_DECODE_SORT_QUANT_FP8_MODEL_DIMS,
-    )
+    ) and (not hidden_states.is_contiguous() or hidden_states.data_ptr() % 16 == 0)
 
 
 def fused_decode_fp8_config(
     *,
-    quant_type: QuantType,
-    global_experts: int,
-    topk: int,
-    model_dim: int,
-    block_m: int,
     q_dtype_a: torch.dtype,
     q_dtype_w: torch.dtype,
     has_a1_scale: bool,
@@ -225,15 +250,11 @@ def fused_decode_fp8_config(
     hidden_pad: int,
     ksplit: int,
 ) -> bool:
-    """The rest of that gate, the problem and its plan: an fp8 per-1x128 CK 2-stage
-    plan of an instantiated route whose stage 1 reads the activations quantized by
-    `get_hip_quant(per_1x128)` (dynamic, plain row-major scales). The quant type and the
-    route come first, so a call of another format or shape pays two comparisons."""
+    """The plan part of that gate, read once `fused_decode_fp8_route` holds: an fp8
+    CK 2-stage plan whose stage 1 reads the activations quantized by
+    `get_hip_quant(per_1x128)` (dynamic, plain row-major scales)."""
     return (
-        quant_type == QuantType.per_1x128
-        and (global_experts, topk, model_dim, block_m)
-        in _FUSED_DECODE_SORT_QUANT_FP8_ROUTES
-        and q_dtype_a == dtypes.fp8
+        q_dtype_a == dtypes.fp8
         and q_dtype_w == dtypes.fp8
         # the kernel derives dynamic scales; a caller's a1_scale stays with the
         # generic quant
@@ -1424,7 +1445,8 @@ class SortQuantA1Fp8(SortQuantA1):
     """The decode sort fused with the fp8 per-1x128 quantization of the activations
     (`_fused_decode_sort_quant_fp8`), for a CK stage 1. Like `sort.quant_a1`, no path
     lists it: `resolver.for_call` puts it in place of `sort` and `quant.a1` where
-    `fused_decode_fp8_inputs` and `fused_decode_fp8_config` pass."""
+    `fused_decode_fp8_route`, `fused_decode_fp8_inputs` and `fused_decode_fp8_config`
+    pass."""
 
     name = "sort.quant_a1_fp8"
     takes_output = True

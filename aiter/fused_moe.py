@@ -171,6 +171,7 @@ from aiter.moev2.segments.sort import (  # noqa: F401
     _mxfp4_aux_instance_supported,
     fused_decode_fp8_config,
     fused_decode_fp8_inputs,
+    fused_decode_fp8_route,
 )
 from aiter.moev2.shapes import (  # noqa: F401
     _PADDED_M_TIERS,
@@ -343,10 +344,6 @@ def _is_fused_decode_sort_quant_fp8_enabled(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     *,
-    global_experts: int,
-    model_dim: int,
-    block_m: int,
-    quant_type: QuantType,
     q_dtype_a: torch.dtype,
     q_dtype_w: torch.dtype,
     a1_scale: torch.Tensor | None,
@@ -358,17 +355,13 @@ def _is_fused_decode_sort_quant_fp8_enabled(
 ) -> bool:
     """Gate the fp8 per-1x128 decode sort+quant kernel (one launch for the route
     sort, the moe_buf zeroing and the stage-1 activation quantization of a CK 2-stage
-    call). Selected automatically where every condition matches; the call falls back
-    to the generic sort + quant otherwise. The scalar part (quant type and route
-    first) is checked before the call's tensors are read."""
+    call) once `fused_decode_fp8_route` (quant type, route, arch: scalars only) holds
+    for the call. Selected automatically where every condition matches; the call falls
+    back to the generic sort + quant otherwise. The plan part is checked before the
+    call's tensors are read."""
     if _fused_decode_sort_quant_disabled:
         return False
     return fused_decode_fp8_config(
-        quant_type=quant_type,
-        global_experts=global_experts,
-        topk=topk_ids.shape[1] if topk_ids.ndim == 2 else 0,
-        model_dim=model_dim,
-        block_m=block_m,
         q_dtype_a=q_dtype_a,
         q_dtype_w=q_dtype_w,
         has_a1_scale=a1_scale is not None,
@@ -1932,9 +1925,10 @@ def _fused_moe_impl(
         ksplit=metadata.ksplit,
     )
     fused_sort_quant = fused_sort_quant and not herd_topk
-    # The quant type first: every other call pays one comparison for this gate.
+    # Quant type, route and arch first, positionally: a call of another format,
+    # shape or arch builds no kwargs and reads no tensor for this gate.
     fused_sort_quant_fp8 = (
-        quant_type == QuantType.per_1x128
+        fused_decode_fp8_route(quant_type, global_E, topk, model_dim, block_size_M)
         and not fused_sort_quant
         and not herd_topk
         and not metadata.output_aux
@@ -1942,10 +1936,6 @@ def _fused_moe_impl(
             hidden_states,
             topk_ids,
             topk_weight,
-            global_experts=global_E,
-            model_dim=model_dim,
-            block_m=block_size_M,
-            quant_type=quant_type,
             q_dtype_a=q_dtype_a,
             q_dtype_w=q_dtype_w,
             a1_scale=a1_scale,

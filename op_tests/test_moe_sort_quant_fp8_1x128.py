@@ -311,10 +311,16 @@ def test_fused_moe_matches_generic(m, monkeypatch):
     assert launches == [m] and moe_bufs == [out.data_ptr()]
     assert torch.equal(fused[-1], out.float())
     # Stage 2 adds atomically in bf16, so each arm differs from itself by about one
-    # bf16 step at the output's magnitude; stage 1 reads bit-identical inputs.
+    # bf16 step at the output's magnitude; stage 1 reads bit-identical inputs. The
+    # bound comes from the runs into fused_moe's own buffers only (the three generic
+    # runs and the first two fused ones): the caller-output run is checked against it,
+    # not part of it, so an un-zeroed or empty result there cannot widen it.
     a = generic[0]
     noise = max(
-        (p - q).abs().max().item() for arm in (generic, fused) for p in arm for q in arm
+        (p - q).abs().max().item()
+        for arm in (generic, fused[:2])
+        for p in arm
+        for q in arm
     )
     peak = a.abs().max().item()
     for f in fused:

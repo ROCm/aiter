@@ -594,7 +594,8 @@ dispatch would run.
    the executor launches, usually a `functools.partial` of the wrapper with the kernel
    name and the problem's constants bound; the executor adds the tensors (section 3.7).
    The sort and quant segments are chosen like any other, but they are not built.
-   Which variant runs (`sort`, `sort.aux`, `sort.flat` or `sort.quant_a1`; `quant.a1`;
+   Which variant runs (`sort`, `sort.aux`, `sort.flat`, `sort.quant_a1` or
+   `sort.quant_a1_fp8`; `quant.a1`;
    `quant.inter`, or none where the stage 1 quantizes its own input or output) is part
    of the structure, decided in steps a to e. Beyond that they
    have nothing to choose: no kernel name and no `param_space`, only the plan's
@@ -682,7 +683,9 @@ legacy does, since taking them may raise), and a stage 2 may replace the launch
 (`Stage2.launch`). What legacy decides on every MXFP4 call, the resolver decides from
 the problem's call facts (`resolver.for_call`): the fused decode sort with quant
 (`sort.quant_a1` in place of `sort` and `quant.a1`), whether stage 2 writes a row per
-route and reduces them, and the rank-local topk ids. The inline-sort fallback (a tuned
+route and reduces them, and the rank-local topk ids. It does the same for the fp8
+per-1x128 fused decode sort of a `per_1x128` CK 2-stage plan (`sort.quant_a1_fp8` in
+place of `sort` and `quant.a1`). The inline-sort fallback (a tuned
 inline-sort row this call cannot run is discarded with a warning, and the problem is
 resolved again without inline-sort rows) happens before the run, in `LocalDispatch`. A
 1-stage plan runs the sort and its 1-stage segment, a whole-graph plan its one segment.
