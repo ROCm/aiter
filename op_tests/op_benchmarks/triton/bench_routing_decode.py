@@ -1,4 +1,4 @@
-"""Compare stock and fused decode routing with rotating CUDA-graph inputs."""
+"""Measure public decode routing with rotating CUDA-graph inputs."""
 
 import functools
 import importlib
@@ -32,33 +32,15 @@ def bench_routing_decode(
         [functools.partial(generate_routing_inputs, batch, pattern)], [["logits"]]
     )
     run_routing = functools.partial(module.routing, n_expts_act=4, sm_first=False)
-    had_switch = hasattr(module, "_FUSED_ROUTING_DECODE")
-    original_switch = getattr(module, "_FUSED_ROUTING_DECODE", False)
-    try:
-        for round_index in range(rounds):
-            module._FUSED_ROUTING_DECODE = False
-            before = bencher.bench(run_routing)
-            module._FUSED_ROUTING_DECODE = True
-            fused = bencher.bench(run_routing)
-            module._FUSED_ROUTING_DECODE = False
-            after = bencher.bench(run_routing)
-            logger.info(
-                "M=%s pattern=%s round=%s off_before_ms=%s on_ms=%s "
-                "off_after_ms=%s change_pct=%s drift_pct=%s",
-                batch,
-                pattern,
-                round_index + 1,
-                before,
-                fused,
-                after,
-                100 * (fused / ((before + after) / 2) - 1),
-                100 * (after / before - 1),
-            )
-    finally:
-        if had_switch:
-            module._FUSED_ROUTING_DECODE = original_switch
-        else:
-            del module._FUSED_ROUTING_DECODE
+    for round_index in range(rounds):
+        latency = bencher.bench(run_routing)
+        logger.info(
+            "M=%s pattern=%s round=%s routing_ms=%s",
+            batch,
+            pattern,
+            round_index + 1,
+            latency,
+        )
 
 
 def main() -> None:

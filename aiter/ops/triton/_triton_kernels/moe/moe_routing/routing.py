@@ -363,7 +363,7 @@ def _combined_routing_fused(
 
 _combined_routing_decode_repr = make_kernel_repr(
     "_combined_routing_decode",
-    ["BLOCK_TOKENS", "BLOCK_EXPERT_TILES", "BLOCK_MAP"],
+    ["N_EXPTS", "TOPK", "BLOCK_M", "BLOCK_TOKENS", "BLOCK_EXPERT_TILES", "BLOCK_MAP"],
 )
 
 
@@ -383,22 +383,29 @@ def _combined_routing_decode(
     TileStart,
     MDTileInfo,
     max_num_tiles,
+    N_EXPTS: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK_M: tl.constexpr,
     BLOCK_TOKENS: tl.constexpr,
     BLOCK_EXPERT_TILES: tl.constexpr,
     BLOCK_MAP: tl.constexpr,
 ):
-    """Sort top4 gates for 128 experts without cross-program dependencies."""
+    """Sort top-k gates in stable token order without cross-program dependencies."""
     expert_id = tl.program_id(0)
     tokens = tl.arange(0, BLOCK_TOKENS)
-    all_gates = tl.arange(0, BLOCK_TOKENS * 4)
-    all_experts = tl.load(ExptIndx + all_gates, mask=all_gates < n_tokens * 4, other=0)
-    hist = tl.histogram(all_experts.to(tl.int32), 128, mask=all_gates < n_tokens * 4)
-    experts = tl.arange(0, 128)
-    tiles = (hist + 15) // 16
+    all_gates = tl.arange(0, BLOCK_TOKENS * TOPK)
+    all_experts = tl.load(
+        ExptIndx + all_gates, mask=all_gates < n_tokens * TOPK, other=0
+    )
+    hist = tl.histogram(
+        all_experts.to(tl.int32), N_EXPTS, mask=all_gates < n_tokens * TOPK
+    )
+    experts = tl.arange(0, N_EXPTS)
+    tiles = tl.cdiv(hist, BLOCK_M)
     token_start = tl.sum(tl.where(experts < expert_id, hist, 0), 0)
     tile_start = tl.sum(tl.where(experts < expert_id, tiles, 0), 0)
     n_rows = tl.sum(tl.where(experts == expert_id, hist, 0), 0)
-    n_tiles = (n_rows + 15) // 16
+    n_tiles = tl.cdiv(n_rows, BLOCK_M)
     tl.store(ExpertHist + expert_id, n_rows)
     tl.store(TokenStart + expert_id, token_start)
     tl.store(TileStart + expert_id, tile_start)
@@ -406,13 +413,13 @@ def _combined_routing_decode(
     block_ids = tl.arange(0, BLOCK_EXPERT_TILES)
     tl.store(
         MDTileInfo + tile_start + block_ids,
-        (block_ids << 16) | expert_id,
+        (block_ids << tl.int16.primitive_bitwidth) | expert_id,
         mask=block_ids < n_tiles,
     )
     if expert_id == 0:
         total_tiles = tl.sum(tiles, 0)
-        tl.store(TokenStart + 128, n_tokens * 4)
-        tl.store(TileStart + 128, total_tiles)
+        tl.store(TokenStart + N_EXPTS, n_tokens * TOPK)
+        tl.store(TileStart + N_EXPTS, total_tiles)
         map_ids = tl.arange(0, BLOCK_MAP)
         tl.store(
             MDTileInfo + map_ids,
@@ -428,11 +435,11 @@ def _combined_routing_decode(
         other=0,
     )
     belongs = ((expert_bits >> (expert_id % 32)) & 1) != 0
-    # Each token selects an expert once. Its four ids are sorted by expert.
-    middle = tl.load(ExptIndx + tokens * 4 + 2, mask=belongs, other=0)
-    slot_base = tl.where(middle <= expert_id, 2, 0)
-    first = tl.load(ExptIndx + tokens * 4 + slot_base, mask=belongs, other=0)
-    gate_ids = tokens * 4 + slot_base + (first != expert_id).to(tl.int32)
+    gate_ids = tl.full((BLOCK_TOKENS,), 0, tl.int32)
+    for slot in tl.static_range(TOPK):
+        gate = tokens * TOPK + slot
+        selected = tl.load(ExptIndx + gate, mask=belongs, other=-1)
+        gate_ids = tl.where(selected == expert_id, gate, gate_ids)
     rank = tl.cumsum(belongs.to(tl.int32), 0) - 1
     sorted_ids = token_start + rank
     weights = tl.load(ExptScal + gate_ids, mask=belongs, other=0)
