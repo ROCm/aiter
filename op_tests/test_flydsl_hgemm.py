@@ -843,6 +843,67 @@ def check_small_m_exact_m():
                 ), f"M={smaller} ({n},{k}) got the small-M row of M={m}: {cfg['kernelName']}"
             checked += 1
     aiter.logger.info("small-M exact-M rule holds for %d padded lookups", checked)
+    _check_small_m_exact_m_isolated(shipped)
+
+
+def _check_small_m_exact_m_isolated(shipped):
+    """The same rule on a table that holds one M=4 small-M row and nothing else, so no other row of the shape can
+    win the lookup first: M=4 selects the row, and every smaller M that pads to 4 gets no tuned match. (On the
+    shipped tables of gfx950 the one padded lookup, M=3 2112 x 7168, has an exact pft row of its own, so the shipped
+    check passed even without the guard.) Row selection only, no GPU launch."""
+    from aiter import tuned_gemm
+    from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config, get_padded_m
+
+    table = tuned_gemm.get_GEMM_A16W16_config_()
+    pick = None
+    for m, n, k in sorted(shipped):
+        smaller = [
+            s
+            for s in range(1, m)
+            if any(get_padded_m(s, n, k, gl) == m for gl in (0, 1))
+        ]
+        if m == 4 and smaller:
+            key = next(
+                (
+                    key
+                    for key, row in table.items()
+                    if key[:6] == (get_gfx_runtime(), get_cu_num(), m, n, k, False)
+                    and key[6] == key[7] == str(dtypes.bf16)
+                    and row["libtype"] == "flydsl"
+                ),
+                None,
+            )
+            if key is not None:
+                pick = (key, table[key], smaller)
+                break
+    if pick is None:
+        aiter.logger.warning(
+            "small-M exact-M isolated check skipped: no shipped M=4 small-M row that a smaller M pads to on %s with "
+            "%d CUs",
+            get_gfx_runtime(),
+            get_cu_num(),
+        )
+        return
+    key, row, smaller = pick
+    m, n, k = key[2:5]
+    # get_GEMM_A16W16_tuned_config is not cached; it reads the table through get_GEMM_A16W16_config_
+    with patch.object(tuned_gemm, "get_GEMM_A16W16_config_", lambda: {key: row}):
+        cfg = get_GEMM_A16W16_tuned_config(m, n, k, False, dtypes.bf16, dtypes.bf16)
+        assert (
+            cfg is not None and cfg.get("kernelName") == row["kernelName"]
+        ), f"M={m} ({n},{k}) did not select its own row: {cfg}"
+        for s in smaller:
+            cfg = get_GEMM_A16W16_tuned_config(s, n, k, False, dtypes.bf16, dtypes.bf16)
+            assert (
+                cfg is None
+            ), f"M={s} ({n},{k}) padded to the small-M row of M={m}: {cfg}"
+    aiter.logger.info(
+        "small-M exact-M rule holds on an isolated M=%d row (%d, %d): M=%s get no tuned match",
+        m,
+        n,
+        k,
+        smaller,
+    )
 
 
 @benchmark()
