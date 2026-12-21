@@ -160,7 +160,9 @@ def _preload(mega, biases):
 def try_preload(what: str, fn, *args) -> bool:
     """Run an optional in-process preload. A failure is logged once and its
     kernels compile at their first launch, as without the preload; under
-    ``AITER_FLYDSL_AOT_STRICT=1`` it raises."""
+    ``AITER_FLYDSL_AOT_STRICT=1`` it raises. Strict is a check for one
+    process: a rank that raises leaves the other EP ranks waiting in their
+    next collective."""
     try:
         fn(*args)
     except Exception:

@@ -1399,3 +1399,31 @@ def test_moe_replays_the_grouped_edges_on_gfx1250_only():
     )
     assert 86 in edges
     assert not moe.call_edges(router, "gfx950", 256)
+
+
+def test_moe_call_edges_take_model_dim_from_w2(monkeypatch):
+    """A packed fp4x2 hidden_states is half model_dim wide: the gather edge
+    follows w2 [E, model_dim, inter], as the call does."""
+    from types import SimpleNamespace as NS
+
+    import torch
+
+    from aiter.aot.flydsl import moe
+    from aiter.ops.flydsl import grouped_moe_gfx1250 as grouped
+
+    dims = []
+
+    def edges(topk, model_dim=None, cu_num=None):
+        dims.append(model_dim)
+        return {1}
+
+    monkeypatch.setattr(grouped, "grouped_token_edges", edges)
+    w2 = torch.empty((8, 7168, 1024), device="meta", dtype=torch.uint8)
+    x = torch.empty((16, 3584), device="meta", dtype=torch.uint8)
+    ids = torch.empty((16, 8), device="meta", dtype=torch.int32)
+    sig = NS(args=(("hidden_states", x), ("w2", w2), ("topk_ids", ids)))
+    assert moe.call_edges(sig, "gfx1250", 256) == {1}
+    assert dims == [7168]
+    sig = NS(args=(("hidden_states", x), ("topk_ids", ids)))
+    moe.call_edges(sig, "gfx1250", 256)
+    assert dims[-1] == 3584

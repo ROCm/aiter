@@ -1200,12 +1200,75 @@ def test_precompile_plan_over_cutoff_and_short_csv_interval(monkeypatch, fusion)
         hits.add((align, slot, None if tok is None else d._plan_waves_for(tok)))
 
     d._plan_for = plan
-    d._precompile_s1f_plans()
+    d._precompile_plans()
     assert d._step is saved
     for slot in (0, 1):
         assert {(32, slot, None), (64, slot, None)} <= hits
         if fusion:
             assert {(64, slot, 16), (64, slot, 32)} <= hits
+
+
+@pytest.mark.parametrize("fusion", [True, False])
+def test_precompile_plans_warm_up_part_is_optional(monkeypatch, fusion):
+    """A failure in the warm-up's plain plans is logged, not raised (strict
+    raises); the S1F plans stay required, and nothing runs with S1F and the
+    warm-up both off."""
+    from aiter.aot.flydsl import call_warm_up
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250 import warmup
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.dispatch_compact import (
+        _CompactDispatch,
+    )
+
+    config = _config(D.COMPACT, C.FUSED_SCATTER, "fp4", ("bf16",), 4, 7168, 8, 4096, 8)
+    monkeypatch.setattr(call_warm_up, "_enabled", lambda: True)
+    monkeypatch.setattr(call_warm_up, "_logged", set())
+    monkeypatch.delenv(call_warm_up.STRICT_ENV, raising=False)
+    monkeypatch.setattr(warmup.grouped, "_load_grouped_config_rows", list)
+    d = object.__new__(_CompactDispatch)
+    d.config = config
+    d._step = None
+    d.fusion = types.SimpleNamespace(
+        enabled=fusion,
+        max_recv=lambda: 1024,
+        step_reasons=lambda st: [],
+        plan_mode=lambda align: True,
+        launch_keys=set(),
+    )
+    d._step_for = lambda b: types.SimpleNamespace(
+        recv_bound=b, align_m=64, quant_wmma_rep=1, g1_tdm_b_th=0
+    )
+    d._plan_waves_for = lambda tok: 16
+
+    def plain_fails(align, slot, tok, **kw):
+        if tok is None:
+            raise RuntimeError("a plain plan failure")
+
+    d._plan_for = plain_fails
+    warned = []
+    monkeypatch.setattr(warmup.logger, "warning", lambda msg, **kw: warned.append(msg))
+    d._precompile_plans()
+    assert len(warned) == 1 and "dispatch plans" in warned[0]
+    monkeypatch.setenv(call_warm_up.STRICT_ENV, "1")
+    with pytest.raises(RuntimeError, match="a plain plan failure"):
+        d._precompile_plans()
+    monkeypatch.delenv(call_warm_up.STRICT_ENV)
+
+    def fused_fails(align, slot, tok, **kw):
+        if tok is not None:
+            raise RuntimeError("an S1F plan failure")
+
+    d._plan_for = fused_fails
+    if fusion:
+        with pytest.raises(RuntimeError, match="an S1F plan failure"):
+            d._precompile_plans()
+    else:
+        d._precompile_plans()
+    monkeypatch.setattr(call_warm_up, "_enabled", lambda: False)
+    calls = []
+    d._plan_for = lambda *a, **kw: calls.append(a)
+    d._precompile_plans()
+    assert bool(calls) == fusion
+    assert all(tok is not None for _, _, tok in calls)
 
 
 def test_compact_preload_uses_real_arena_both_wires_and_no_collectives(monkeypatch):

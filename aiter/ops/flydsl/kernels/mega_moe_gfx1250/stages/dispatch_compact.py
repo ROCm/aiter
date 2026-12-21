@@ -499,7 +499,7 @@ class _CompactDispatch(_Dispatch):
                         tok_map=False,
                         quant_blocks=_QUANT_FUSE_BLOCKS,
                     )
-        self._precompile_s1f_plans()
+        self._precompile_plans()
         self._kernels = self._build_kernels()
         # Width in whatever recv_dtype counts: bytes on both quantizing wires.
         width = (
@@ -844,46 +844,64 @@ class _CompactDispatch(_Dispatch):
         writes (``step_geometry``'s ``align_m``)."""
         return self.step_geometry(recv_token_bound).align_m
 
-    def _precompile_s1f_plans(self) -> None:
-        """Cover both sides of the S1F cutoff, even at identical alignments.
-
-        A plain plan uses (alignment, slot). Below the cutoff even a tile
-        ineligible for S1F has a width-dependent plan. Resolve widths with
-        the corresponding step installed, never the arena capacity step.
+    def _precompile_plans(self) -> None:
+        """The S1F plans, required before graph capture as on main, then,
+        with the warm-up on, the plain plans of the recv bounds above the S1F
+        cutoff (or of every bound with S1F off). The latter only save a
+        first-launch compile: a failure there is logged once and its plans
+        compile at their first launch; ``AITER_FLYDSL_AOT_STRICT=1`` raises.
         """
         from aiter.aot.flydsl.call_warm_up import _enabled
 
+        self._precompile_s1f_plans(fused=True)
+        if _enabled():
+            from ..warmup import try_preload
+
+            try_preload(
+                "the gfx1250 MegaMoE dispatch plans",
+                self._precompile_s1f_plans,
+                False,
+            )
+
+    def _precompile_s1f_plans(self, fused: bool = True) -> None:
+        """Compile the plans of one side of the S1F cutoff, even at alignments
+        the other side shares.
+
+        ``fused``: the recv bounds a fused step can have (S1F on only); else
+        the bounds above them. A plain plan uses (alignment, slot). Below the
+        cutoff even a tile ineligible for S1F has a width-dependent plan.
+        Resolve widths with the corresponding step installed, never the arena
+        capacity step.
+        """
         from ..compact_plan import compact_plan_blocks
         from ..warmup import recv_bounds
 
+        if fused and not self.fusion.enabled:
+            return
         config = self.config
         saved = self._step
-
-        warm = _enabled()
-        if not self.fusion.enabled and not warm:
-            return
         steps = {}
         limit = self.fusion.max_recv() if self.fusion.enabled else 0
         for b in recv_bounds(config):
-            if b > limit and not warm:
+            if (b <= limit) != fused:
                 continue
             st = self._step_for(b)
-            steps.setdefault((b <= limit, st.align_m), st)
-            if b <= limit and not self.fusion.step_reasons(st):
+            steps.setdefault(st.align_m, st)
+            if fused and not self.fusion.step_reasons(st):
                 self.fusion.launch_keys.add(
                     (int(st.align_m), int(st.quant_wmma_rep), int(st.g1_tdm_b_th))
                 )
         widths = {}
+        if fused and steps:
+            for tok in range(1, int(config.max_tokens_per_rank) + 1):
+                wb = (
+                    self._plan_waves_for(tok),
+                    compact_plan_blocks(tok * int(config.topk)),
+                )
+                widths.setdefault(wb, tok)
         try:
-            for (fused, align_m), st in steps.items():
+            for align_m, st in steps.items():
                 self._step = st
-                if fused and not widths:
-                    for tok in range(1, int(config.max_tokens_per_rank) + 1):
-                        wb = (
-                            self._plan_waves_for(tok),
-                            compact_plan_blocks(tok * int(config.topk)),
-                        )
-                        widths.setdefault(wb, tok)
                 for tok in widths.values() if fused else (None,):
                     for slot in range(self._PLAN_SLOTS):
                         self._plan_for(align_m, slot, tok)

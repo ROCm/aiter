@@ -1098,7 +1098,10 @@ eligible fused stage-1 launchers. Its first eager collective still runs in the
 original order on all ranks. Bias dtypes are known only at a forward, so a
 biased call compiles its GEMMs at its first eager launch, as before. Nothing
 runs per forward. A failed preload is logged once and its kernels compile at
-first use; it raises under strict mode. These launchers, the EP-scatter
+first use; it raises under strict mode, which is a check for one process: the
+other EP ranks of a rank that raises wait in their next collective. The S1F
+stage-1 plans stay required, as before the warm-up: they must exist before a
+graph capture. These launchers, the EP-scatter
 grouped GEMMs included, are not AOT entries: each process traces them again
 (FlyDSL's disk cache spares their compile).
 The activation builders of `moe_kernels.py`
