@@ -108,6 +108,7 @@ kernel_unified_attention_3d_repr = make_kernel_repr(
         "num_stages",
         "ALL_DECODE",
         "SHUFFLED_KV_CACHE",
+        "CG_KV_LOADS",
         "IS_Q_FP8",
         "IS_KV_FP8",
     ],
