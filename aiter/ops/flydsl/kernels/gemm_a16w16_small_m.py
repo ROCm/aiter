@@ -1070,10 +1070,12 @@ def _validate(a, b, c, bias) -> tuple[int, int, int]:
 @functools.lru_cache(maxsize=4096)
 def _small_m_launcher(m, n, k, arch, config_items, has_bias, strided_a, num_cus):
     """The launcher and kernel name of one call, checked and built once per config and
-    shape: the name (also the JIT cache identity) is the hgemm name with M, N, K."""
+    shape: the name (also the JIT cache identity) is the hgemm name with M, N, K.
+    ``config_items`` holds (field, type name, value) triples, so values that compare equal
+    across types (True and 1) are cached and validated apart."""
     from ..gemm_kernels import flydsl_hgemm_kernel_name
 
-    config = dict(config_items)
+    config = {key: value for key, _type, value in config_items}
     error = small_m_config_error(m, n, k, arch, config)
     if error is not None:
         raise ValueError(f"small-M GEMM cannot run M={m}, N={n}, K={k}: {error}")
@@ -1149,7 +1151,11 @@ def gemm_a16w16_small_m(
         n,
         k,
         get_gfx_runtime(),
-        tuple(sorted(config.items())),
+        # each value's type is part of the cache key: True == 1 and hash(True) == hash(1), so without it a
+        # malformed block_m=True would find the launcher a valid block_m=1 call cached and skip the validator
+        tuple(
+            sorted((key, type(value).__name__, value) for key, value in config.items())
+        ),
         bias is not None,
         a.stride(0) != k,
         get_cu_num(),

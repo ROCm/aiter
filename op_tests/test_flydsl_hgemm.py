@@ -433,9 +433,10 @@ def _small_m_cases():
     ]
 
 
-def _small_m_call(name, a, w, **kwargs):
+def _small_m_call(name, a, w, config_overrides=None, **kwargs):
     params = get_flydsl_hgemm_kernel_params(name)
     assert params is not None, f"{name}: not a kernel name the parser reads"
+    params = {**params, **(config_overrides or {})}
     fields = (
         "block_m",
         "block_n",
@@ -591,12 +592,20 @@ def check_small_m_rejects():
             lambda: _small_m_call(name.replace("t1x1x", "t1x4x"), a, w[: n - 2]),
         ),
         ("M above 5", lambda: _small_m_call(name, a.expand(6, k), w)),
+        # True == 1 for the launcher cache: the valid block_m=1 call fills it first
+        (
+            "block_m=True after a valid block_m=1 call",
+            lambda: (
+                _small_m_call(name, a, w),
+                _small_m_call(name, a, w, config_overrides={"block_m": True}),
+            ),
+        ),
     ):
         try:
             call()
         except ValueError:
             rejected.append(what)
-    assert len(rejected) == 3, f"small-M rejected only: {rejected}"
+    assert len(rejected) == 4, f"small-M rejected only: {rejected}"
     aiter.logger.info("small-M rejects: %s", ", ".join(rejected))
     # the small-M options are refused, not ignored, by every other policy; ft does not run on every small-M arch
     # (not on gfx942), where its architecture check raises before the option check
