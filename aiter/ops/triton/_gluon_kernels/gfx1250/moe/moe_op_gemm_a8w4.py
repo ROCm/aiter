@@ -29,7 +29,7 @@ _MOE_GEMM_A8W4_REPR_KEYS = [
 ]
 
 _moe_gemm_a8w4_prefill_repr = make_kernel_repr(
-    "_moe_gemm_a8w4_prefill", _MOE_GEMM_A8W4_REPR_KEYS
+    "_moe_gemm_a8w4_prefill", _MOE_GEMM_A8W4_REPR_KEYS + ["MX_SCALE_TDM"]
 )
 
 _moe_gemm_a8w4_decode_repr = make_kernel_repr(

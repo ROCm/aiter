@@ -345,3 +345,61 @@ def test_op(
     elif not act_mxfp8 and fused_quant:
         tri_y = (tri_y.float() * quant_static_scale).to(ref_y.dtype)
     assert_close(ref_y, tri_y, maxtol=maxtol, rmstol=rmstol)
+
+
+# Qwen3.5 GEMM1 (N 1024, K 2048, 256 experts, top-8): m 2048 routes to block_m 64
+# (WARPS_M layout) and m 4096 to block_m 128 (WARPS_M + NPAIR layout).
+@pytest.mark.parametrize("m", [2048, 4096])
+@pytest.mark.parametrize("act_dtype_str", ["float8_e4m3fn", "mxfloat8_e4m3fn"])
+@pytest.mark.parametrize("preshuffled", [False, True])
+def test_op_warp_layouts(m, act_dtype_str, preshuffled):
+    if get_arch() not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("The WARPS_M and NPAIR layouts are in the gfx1250 Gluon kernel.")
+    test_op(
+        m,
+        1024,
+        2048,
+        False,
+        False,
+        False,
+        True,
+        False,
+        True,
+        preshuffled,
+        "gluon",
+        256,
+        8,
+        act_dtype_str,
+        True,
+    )
+
+
+# Unshuffled weights with the large prefill tiles tuned for preshuffled weights
+# (block_n 512 x block_k 256 and gathered block_k 512, three buffers).
+@pytest.mark.parametrize(
+    "m, n, k, do_gather, n_expts_tot, n_expts_act",
+    [
+        (4096, 4096, 1024, False, 128, 4),
+        (1024, 6144, 3072, True, 128, 6),
+    ],
+)
+def test_op_unshuffled_large_tiles(m, n, k, do_gather, n_expts_tot, n_expts_act):
+    if get_arch() not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("The tuned prefill tiles are gfx1250 Gluon configs.")
+    test_op(
+        m,
+        n,
+        k,
+        do_gather,
+        False,
+        False,
+        False,
+        False,
+        False,
+        False,
+        "gluon",
+        n_expts_tot,
+        n_expts_act,
+        "mxfloat8_e4m3fn",
+        True,
+    )

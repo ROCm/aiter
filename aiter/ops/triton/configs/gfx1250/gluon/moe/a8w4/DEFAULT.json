@@ -5,7 +5,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 3,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n7168_k384_small": {
         "block_n": 64,
@@ -13,7 +15,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 3,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n7168_k384_medium": {
         "block_n": 64,
@@ -21,7 +25,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 3,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n7168_k384_medium2": {
         "block_n": 128,
@@ -29,7 +35,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 3,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n7168_k512_tiny": {
         "block_n": 64,
@@ -37,7 +45,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 3,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n7168_k512_small": {
         "block_n": 512,
@@ -45,7 +55,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 3,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n7168_k512_medium": {
         "block_n": 512,
@@ -53,7 +65,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 3,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n7168_k512_medium2": {
         "block_n": 512,
@@ -61,7 +75,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 3,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n7168_k768_tiny": {
         "block_n": 64,
@@ -69,7 +85,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 3,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n7168_k768_small": {
         "block_n": 64,
@@ -77,7 +95,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 3,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n7168_k768_medium": {
         "block_n": 128,
@@ -85,7 +105,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n7168_k768_medium2": {
         "block_n": 512,
@@ -93,7 +115,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n7168_k768_large": {
         "block_n": 128,
@@ -101,7 +125,9 @@
         "num_buffers": 2,
         "num_warps": 2,
         "persistent_iters": 2,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n7168_k768_xlarge": {
         "block_n": 128,
@@ -109,7 +135,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 2,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n7168_k1536_tiny": {
         "block_n": 256,
@@ -117,7 +145,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n7168_k1536_small": {
         "block_n": 512,
@@ -125,7 +155,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n7168_k1536_medium": {
         "block_n": 128,
@@ -133,7 +165,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n7168_k1536_medium2": {
         "block_n": 512,
@@ -141,7 +175,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n4096_k2048_tiny": {
         "block_n": 64,
@@ -149,7 +185,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n4096_k2048_small": {
         "block_n": 64,
@@ -157,7 +195,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n4096_k2048_medium": {
         "block_n": 128,
@@ -165,7 +205,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n4096_k2048_medium2": {
         "block_n": 512,
@@ -173,7 +215,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n4096_k2048_large": {
         "block_n": 256,
@@ -181,7 +225,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n4096_k2048_xlarge": {
         "block_n": 256,
@@ -189,7 +235,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n4096_k4096_tiny": {
         "block_n": 64,
@@ -197,7 +245,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n4096_k4096_small": {
         "block_n": 64,
@@ -205,7 +255,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n4096_k4096_medium": {
         "block_n": 128,
@@ -213,7 +265,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n4096_k4096_medium2": {
         "block_n": 128,
@@ -221,7 +275,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n4096_k4096_large": {
         "block_n": 256,
@@ -229,7 +285,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n4096_k4096_xlarge": {
         "block_n": 256,
@@ -237,7 +295,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n768_k7168_tiny": {
         "block_n": 64,
@@ -245,7 +305,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n768_k7168_small": {
         "block_n": 64,
@@ -253,7 +315,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n768_k7168_medium": {
         "block_n": 64,
@@ -261,7 +325,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n768_k7168_medium2": {
         "block_n": 64,
@@ -269,7 +335,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n1024_k7168_tiny": {
         "block_n": 64,
@@ -277,7 +345,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n1024_k7168_small": {
         "block_n": 64,
@@ -285,7 +355,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n1024_k7168_medium": {
         "block_n": 64,
@@ -293,7 +365,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n1024_k7168_medium2": {
         "block_n": 64,
@@ -301,7 +375,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n1536_k7168_tiny": {
         "block_n": 64,
@@ -309,7 +385,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n1536_k7168_small": {
         "block_n": 64,
@@ -317,7 +395,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n1536_k7168_medium": {
         "block_n": 128,
@@ -325,7 +405,9 @@
         "num_buffers": 1,
         "num_warps": 2,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n1536_k7168_medium2": {
         "block_n": 64,
@@ -333,7 +415,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n1536_k7168_large": {
         "block_n": 128,
@@ -341,7 +425,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n1536_k7168_xlarge": {
         "block_n": 128,
@@ -349,7 +435,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n3072_k7168_tiny": {
         "block_n": 64,
@@ -357,7 +445,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n3072_k7168_small": {
         "block_n": 64,
@@ -365,7 +455,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n3072_k7168_medium": {
         "block_n": 512,
@@ -373,7 +465,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n6144_k7168_large": {
         "block_n": 256,
@@ -381,7 +475,9 @@
         "num_buffers": 1,
         "num_warps": 2,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n6144_k7168_xlarge": {
         "block_n": 256,
@@ -389,7 +485,9 @@
         "num_buffers": 1,
         "num_warps": 2,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n7168_k3072_large": {
         "block_n": 256,
@@ -397,7 +495,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n7168_k3072_xlarge": {
         "block_n": 256,
@@ -405,7 +505,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n6144_k3072_medium2": {
         "block_n": 256,
@@ -413,7 +515,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n6144_k3072_large": {
         "block_n": 256,
@@ -421,7 +525,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n6144_k3072_xlarge": {
         "block_n": 256,
@@ -429,7 +535,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n3072_k3072_medium2": {
         "block_n": 128,
@@ -437,7 +545,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n3072_k3072_large": {
         "block_n": 128,
@@ -445,7 +555,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n3072_k3072_xlarge": {
         "block_n": 128,
@@ -453,7 +565,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n6144_k3584_large": {
         "block_n": 256,
@@ -461,7 +575,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n6144_k3584_xlarge": {
         "block_n": 256,
@@ -469,7 +585,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n4096_k7168_large": {
         "block_n": 128,
@@ -477,7 +595,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n4096_k7168_xlarge": {
         "block_n": 128,
@@ -485,7 +605,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n1536_k3584_large": {
         "block_n": 256,
@@ -493,7 +615,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n1536_k3584_xlarge": {
         "block_n": 256,
@@ -501,7 +625,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n1024_k7168_large": {
         "block_n": 64,
@@ -509,7 +635,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n1024_k7168_xlarge": {
         "block_n": 64,
@@ -517,7 +645,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n7168_k6144_large": {
         "block_n": 256,
@@ -525,7 +655,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n1024_k7168_xlarge": {
         "block_n": 256,
@@ -533,7 +665,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n1536_k7168_xlarge": {
         "block_n": 256,
@@ -541,7 +675,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n3072_k3072_xlarge": {
         "block_n": 128,
@@ -549,7 +685,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": true,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n3072_k7168_xlarge": {
         "block_n": 256,
@@ -557,7 +695,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": true,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n4096_k2048_xlarge": {
         "block_n": 512,
@@ -565,7 +705,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n4096_k4096_xlarge": {
         "block_n": 256,
@@ -573,7 +715,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": true,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n4096_k7168_xlarge": {
         "block_n": 512,
@@ -581,7 +725,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n6144_k3072_xlarge": {
         "block_n": 256,
@@ -589,7 +735,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": true,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n6144_k3584_xlarge": {
         "block_n": 256,
@@ -598,7 +746,9 @@
         "num_warps": 4,
         "persistent_iters": 1,
         "xcd_swizzle": 1,
-        "warps_m": 2
+        "warps_m": 2,
+        "x_scales_tdm": true,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n6144_k7168_xlarge": {
         "block_n": 256,
@@ -606,7 +756,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": true,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n7168_k1536_xlarge": {
         "block_n": 512,
@@ -614,7 +766,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n7168_k3072_xlarge": {
         "block_n": 512,
@@ -622,7 +776,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n7168_k384_xlarge": {
         "block_n": 128,
@@ -630,7 +786,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n7168_k512_xlarge": {
         "block_n": 128,
@@ -638,7 +796,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n7168_k768_xlarge": {
         "block_n": 128,
@@ -646,7 +806,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n768_k7168_xlarge": {
         "block_n": 256,
@@ -654,7 +816,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n1024_k7168_xlarge": {
         "block_n": 128,
@@ -662,7 +826,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n1536_k7168_xlarge": {
         "block_n": 256,
@@ -670,7 +836,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n3072_k3072_xlarge": {
         "block_n": 512,
@@ -678,7 +846,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n3072_k7168_xlarge": {
         "block_n": 256,
@@ -686,7 +856,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n4096_k2048_xlarge": {
         "block_n": 512,
@@ -694,7 +866,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n6144_k3072_xlarge": {
         "block_n": 256,
@@ -702,7 +876,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": true,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n6144_k3584_xlarge": {
         "block_n": 256,
@@ -711,7 +887,9 @@
         "num_warps": 4,
         "persistent_iters": 1,
         "xcd_swizzle": 1,
-        "warps_m": 2
+        "warps_m": 2,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n7168_k1536_xlarge": {
         "block_n": 512,
@@ -719,7 +897,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n7168_k3072_xlarge": {
         "block_n": 512,
@@ -727,7 +907,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n7168_k384_xlarge": {
         "block_n": 512,
@@ -735,7 +917,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n7168_k512_xlarge": {
         "block_n": 512,
@@ -743,7 +927,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n7168_k768_xlarge": {
         "block_n": 512,
@@ -751,7 +937,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n768_k7168_xlarge": {
         "block_n": 256,
@@ -759,7 +947,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n7168_k2048_large": {
         "block_n": 256,
@@ -767,7 +957,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n7168_k2048_xlarge": {
         "block_n": 256,
@@ -775,7 +967,9 @@
         "num_buffers": 4,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n7168_k2048_xlarge": {
         "block_n": 512,
@@ -783,7 +977,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n7168_k6144_xlarge": {
         "block_n": 512,
@@ -791,7 +987,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n1024_k7168_xlarge": {
         "block_n": 128,
@@ -799,7 +997,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": true,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n1536_k7168_xlarge": {
         "block_n": 256,
@@ -807,7 +1007,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": true,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n3072_k3072_xlarge": {
         "block_n": 128,
@@ -815,7 +1017,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": true,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n3072_k7168_xlarge": {
         "block_n": 128,
@@ -823,7 +1027,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": true,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n4096_k2048_xlarge": {
         "block_n": 512,
@@ -831,7 +1037,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n4096_k4096_xlarge": {
         "block_n": 256,
@@ -839,7 +1047,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n4096_k7168_xlarge": {
         "block_n": 256,
@@ -847,7 +1057,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": true,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n6144_k3072_xlarge": {
         "block_n": 256,
@@ -855,7 +1067,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": true,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n6144_k3584_xlarge": {
         "block_n": 256,
@@ -863,7 +1077,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n6144_k7168_xlarge": {
         "block_n": 256,
@@ -871,7 +1087,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": true,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n7168_k1536_xlarge": {
         "block_n": 128,
@@ -879,7 +1097,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n7168_k3072_xlarge": {
         "block_n": 512,
@@ -887,7 +1107,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n7168_k384_xlarge": {
         "block_n": 128,
@@ -895,7 +1117,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n7168_k512_xlarge": {
         "block_n": 512,
@@ -903,7 +1127,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n7168_k768_xlarge": {
         "block_n": 512,
@@ -911,7 +1137,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n768_k7168_xlarge": {
         "block_n": 256,
@@ -919,7 +1147,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": true,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n7168_k2048_xlarge": {
         "block_n": 512,
@@ -927,7 +1157,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n7168_k6144_xlarge": {
         "block_n": 128,
@@ -935,7 +1167,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": true,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n3584_k3072_xlarge": {
         "block_n": 256,
@@ -943,7 +1177,9 @@
         "num_buffers": 4,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n1536_k3584_xlarge": {
         "block_n": 512,
@@ -951,7 +1187,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n3584_k768_xlarge": {
         "block_n": 512,
@@ -959,7 +1197,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n1536_k3584_xlarge": {
         "block_n": 512,
@@ -967,7 +1207,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n3584_k768_xlarge": {
         "block_n": 512,
@@ -975,7 +1217,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n6144_k7168_xlarge": {
         "block_n": 256,
@@ -983,7 +1227,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n4096_k7168_xlarge": {
         "block_n": 256,
@@ -991,7 +1237,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n3584_k3072_xlarge": {
         "block_n": 512,
@@ -999,7 +1247,10 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64,
+        "unshuffled_num_buffers": 2
     },
     "bm128_n4096_k4096_xlarge": {
         "block_n": 256,
@@ -1007,7 +1258,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n7168_k6144_xlarge": {
         "block_n": 256,
@@ -1015,7 +1268,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n3584_k3072_xlarge": {
         "block_n": 512,
@@ -1023,7 +1278,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n1536_k3584_xlarge": {
         "block_n": 256,
@@ -1031,7 +1288,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": true,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n3584_k768_xlarge": {
         "block_n": 512,
@@ -1039,7 +1298,9 @@
         "num_buffers": 1,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_any": {
         "block_n": 256,
@@ -1047,7 +1308,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_any": {
         "block_n": 256,
@@ -1055,7 +1318,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_any": {
         "block_n": 256,
@@ -1063,7 +1328,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_any": {
         "block_n": 256,
@@ -1071,7 +1338,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm256_any": {
         "block_n": 256,
@@ -1079,7 +1348,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n1024_k2048_tiny": {
         "block_n": 256,
@@ -1087,7 +1358,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n1024_k2048_small": {
         "block_n": 256,
@@ -1095,7 +1368,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n1024_k2048_medium": {
         "block_n": 256,
@@ -1103,7 +1378,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n1024_k2048_medium2": {
         "block_n": 256,
@@ -1111,7 +1388,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n1024_k2048_large": {
         "block_n": 256,
@@ -1119,7 +1398,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm16_n1024_k2048_xlarge": {
         "block_n": 256,
@@ -1127,7 +1408,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n1024_k2048_tiny": {
         "block_n": 256,
@@ -1135,7 +1418,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n1024_k2048_small": {
         "block_n": 256,
@@ -1143,7 +1428,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n1024_k2048_medium": {
         "block_n": 256,
@@ -1151,7 +1438,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n1024_k2048_medium2": {
         "block_n": 256,
@@ -1159,7 +1448,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n1024_k2048_large": {
         "block_n": 256,
@@ -1167,7 +1458,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm32_n1024_k2048_xlarge": {
         "block_n": 256,
@@ -1175,7 +1468,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n1024_k2048_tiny": {
         "block_n": 256,
@@ -1184,7 +1479,9 @@
         "num_warps": 4,
         "persistent_iters": 1,
         "xcd_swizzle": 8,
-        "warps_m": 2
+        "warps_m": 2,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n1024_k2048_small": {
         "block_n": 256,
@@ -1193,7 +1490,9 @@
         "num_warps": 4,
         "persistent_iters": 1,
         "xcd_swizzle": 8,
-        "warps_m": 2
+        "warps_m": 2,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n1024_k2048_medium": {
         "block_n": 256,
@@ -1202,7 +1501,9 @@
         "num_warps": 4,
         "persistent_iters": 1,
         "xcd_swizzle": 8,
-        "warps_m": 2
+        "warps_m": 2,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n1024_k2048_medium2": {
         "block_n": 256,
@@ -1211,7 +1512,9 @@
         "num_warps": 4,
         "persistent_iters": 1,
         "xcd_swizzle": 8,
-        "warps_m": 2
+        "warps_m": 2,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n1024_k2048_large": {
         "block_n": 256,
@@ -1220,7 +1523,9 @@
         "num_warps": 4,
         "persistent_iters": 1,
         "xcd_swizzle": 8,
-        "warps_m": 2
+        "warps_m": 2,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n1024_k2048_xlarge": {
         "block_n": 256,
@@ -1229,7 +1534,9 @@
         "num_warps": 4,
         "persistent_iters": 1,
         "xcd_swizzle": 8,
-        "warps_m": 2
+        "warps_m": 2,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n1024_k2048_tiny": {
         "block_n": 256,
@@ -1239,7 +1546,9 @@
         "persistent_iters": 1,
         "xcd_swizzle": 8,
         "warps_m": 2,
-        "npair": 1
+        "npair": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n1024_k2048_small": {
         "block_n": 256,
@@ -1249,7 +1558,9 @@
         "persistent_iters": 1,
         "xcd_swizzle": 8,
         "warps_m": 2,
-        "npair": 1
+        "npair": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n1024_k2048_medium": {
         "block_n": 256,
@@ -1259,7 +1570,9 @@
         "persistent_iters": 1,
         "xcd_swizzle": 8,
         "warps_m": 2,
-        "npair": 1
+        "npair": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n1024_k2048_medium2": {
         "block_n": 256,
@@ -1269,7 +1582,9 @@
         "persistent_iters": 1,
         "xcd_swizzle": 8,
         "warps_m": 2,
-        "npair": 1
+        "npair": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n1024_k2048_large": {
         "block_n": 256,
@@ -1279,7 +1594,9 @@
         "persistent_iters": 1,
         "xcd_swizzle": 8,
         "warps_m": 2,
-        "npair": 1
+        "npair": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n1024_k2048_xlarge": {
         "block_n": 256,
@@ -1289,7 +1606,9 @@
         "persistent_iters": 1,
         "xcd_swizzle": 8,
         "warps_m": 2,
-        "npair": 1
+        "npair": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n2048_k512_tiny": {
         "block_n": 256,
@@ -1297,7 +1616,9 @@
         "num_buffers": 4,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n2048_k512_small": {
         "block_n": 256,
@@ -1305,7 +1626,9 @@
         "num_buffers": 4,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n2048_k512_medium": {
         "block_n": 256,
@@ -1313,7 +1636,9 @@
         "num_buffers": 4,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n2048_k512_medium2": {
         "block_n": 256,
@@ -1321,7 +1646,9 @@
         "num_buffers": 4,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n2048_k512_large": {
         "block_n": 256,
@@ -1329,7 +1656,9 @@
         "num_buffers": 4,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n2048_k512_xlarge": {
         "block_n": 256,
@@ -1337,7 +1666,9 @@
         "num_buffers": 4,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n2048_k512_tiny": {
         "block_n": 512,
@@ -1345,7 +1676,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n2048_k512_small": {
         "block_n": 512,
@@ -1353,7 +1686,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n2048_k512_medium": {
         "block_n": 512,
@@ -1361,7 +1696,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n2048_k512_medium2": {
         "block_n": 512,
@@ -1369,7 +1706,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n2048_k512_large": {
         "block_n": 512,
@@ -1377,7 +1716,9 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n2048_k512_xlarge": {
         "block_n": 512,
@@ -1385,7 +1726,65 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
+    },
+    "bm128_n2048_k4096_tiny": {
+        "block_n": 256,
+        "block_k": 256,
+        "num_buffers": 3,
+        "num_warps": 4,
+        "persistent_iters": 1,
+        "xcd_swizzle": 1,
+        "warps_m": 2,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
+    },
+    "bm128_n2048_k4096_small": {
+        "block_n": 256,
+        "block_k": 256,
+        "num_buffers": 3,
+        "num_warps": 4,
+        "persistent_iters": 1,
+        "xcd_swizzle": 1,
+        "warps_m": 2,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
+    },
+    "bm128_n2048_k4096_medium": {
+        "block_n": 256,
+        "block_k": 256,
+        "num_buffers": 3,
+        "num_warps": 4,
+        "persistent_iters": 1,
+        "xcd_swizzle": 1,
+        "warps_m": 2,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
+    },
+    "bm128_n2048_k4096_medium2": {
+        "block_n": 256,
+        "block_k": 256,
+        "num_buffers": 3,
+        "num_warps": 4,
+        "persistent_iters": 1,
+        "xcd_swizzle": 8,
+        "warps_m": 2,
+        "npair": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
+    },
+    "bm128_n2048_k4096_large": {
+        "block_n": 256,
+        "block_k": 256,
+        "num_buffers": 3,
+        "num_warps": 4,
+        "persistent_iters": 1,
+        "xcd_swizzle": 1,
+        "warps_m": 2,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n2048_k4096_xlarge": {
         "block_n": 256,
@@ -1394,23 +1793,134 @@
         "num_warps": 4,
         "persistent_iters": 1,
         "xcd_swizzle": 1,
-        "warps_m": 2
+        "warps_m": 2,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
-    "bm128_n4096_k1024_xlarge": {
-        "block_n": 512,
+    "bm128_n4096_k1024_tiny": {
+        "block_n": 256,
         "block_k": 256,
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "warps_m": 2,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
-    "bm64_n4096_k1024_xlarge": {
+    "bm128_n4096_k1024_small": {
         "block_n": 256,
-        "block_k": 128,
-        "num_buffers": 4,
+        "block_k": 256,
+        "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 1
+        "xcd_swizzle": 1,
+        "warps_m": 2,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
+    },
+    "bm128_n4096_k1024_medium": {
+        "block_n": 512,
+        "block_k": 256,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "persistent_iters": 1,
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
+    },
+    "bm128_n4096_k1024_medium2": {
+        "block_n": 256,
+        "block_k": 256,
+        "num_buffers": 3,
+        "num_warps": 4,
+        "persistent_iters": 1,
+        "xcd_swizzle": 8,
+        "warps_m": 2,
+        "npair": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
+    },
+    "bm128_n4096_k1024_large": {
+        "block_n": 512,
+        "block_k": 256,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "persistent_iters": 1,
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
+    },
+    "bm128_n4096_k1024_xlarge": {
+        "block_n": 512,
+        "block_k": 256,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "persistent_iters": 1,
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
+    },
+    "bm64_n4096_k1024_tiny": {
+        "block_n": 128,
+        "block_k": 512,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "persistent_iters": 1,
+        "xcd_swizzle": 1,
+        "x_scales_tdm": true,
+        "mx_scale_tdm_min_row_bytes": 64
+    },
+    "bm64_n4096_k1024_small": {
+        "block_n": 128,
+        "block_k": 512,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "persistent_iters": 1,
+        "xcd_swizzle": 1,
+        "x_scales_tdm": true,
+        "mx_scale_tdm_min_row_bytes": 64
+    },
+    "bm64_n4096_k1024_medium": {
+        "block_n": 512,
+        "block_k": 256,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "persistent_iters": 1,
+        "xcd_swizzle": 1,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
+    },
+    "bm64_n4096_k1024_medium2": {
+        "block_n": 256,
+        "block_k": 128,
+        "num_buffers": 3,
+        "num_warps": 4,
+        "persistent_iters": 1,
+        "xcd_swizzle": 8,
+        "warps_m": 2,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
+    },
+    "bm64_n4096_k1024_large": {
+        "block_n": 512,
+        "block_k": 128,
+        "num_buffers": 3,
+        "num_warps": 4,
+        "persistent_iters": 1,
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
+    },
+    "bm64_n4096_k1024_xlarge": {
+        "block_n": 512,
+        "block_k": 128,
+        "num_buffers": 3,
+        "num_warps": 4,
+        "persistent_iters": 1,
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n7168_k2048_xxlarge": {
         "block_n": 512,
@@ -1418,7 +1928,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n7168_k3072_xxlarge": {
         "block_n": 512,
@@ -1426,7 +1938,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n3584_k3072_xxlarge": {
         "block_n": 512,
@@ -1434,7 +1948,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm128_n4096_k1024_xxlarge": {
         "block_n": 512,
@@ -1442,7 +1958,9 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n6144_k3584_xxlarge": {
         "block_n": 256,
@@ -1451,7 +1969,9 @@
         "num_warps": 4,
         "persistent_iters": 1,
         "xcd_swizzle": 8,
-        "warps_m": 2
+        "warps_m": 2,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     },
     "bm64_n3584_k3072_xxlarge": {
         "block_n": 512,
@@ -1459,6 +1979,8 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1,
-        "xcd_swizzle": 8
+        "xcd_swizzle": 8,
+        "x_scales_tdm": false,
+        "mx_scale_tdm_min_row_bytes": 64
     }
 }

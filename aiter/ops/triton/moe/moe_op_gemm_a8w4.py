@@ -33,6 +33,9 @@ from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.ops.triton.utils.gemm_config_utils import pick_gemm_num_stages
 from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
 
+# TDM hardware limit: a tile row has at least 4 bytes.
+TDM_MIN_ROW_BYTES = 4
+
 
 def can_overflow_int32(tensor: torch.Tensor):
     max_int32 = (1 << 31) - 1
@@ -341,6 +344,11 @@ def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
         # optional warp layout of the prefill kernel (see _build_moe_a8w4_layouts)
         "warps_m": cfg.get("warps_m", 0),
         "npair": cfg.get("npair", 0),
+        "unshuffled_num_buffers": min(
+            cfg.get("unshuffled_num_buffers", num_buffers), num_buffers
+        ),
+        "x_scales_tdm": cfg["x_scales_tdm"],
+        "mx_scale_tdm_min_row_bytes": cfg["mx_scale_tdm_min_row_bytes"],
     }
     return ret
 
@@ -452,6 +460,9 @@ def moe_gemm_a8w4(
     # compute optimization flags
     if use_gluon:
         config = get_kernel_config_gluon(M, N, K, routing_data, out_mx_quant)
+        if not preshuffled:
+            # unshuffled W tiles are padded in LDS: some tuned tiles need fewer buffers
+            config["num_buffers"] = config["unshuffled_num_buffers"]
     else:
         config = get_kernel_config_triton(M, N, K, routing_data, swizzle_mx_scale)
     # CDNA4 swizzle requires BLOCK_K % 256 == 0; some tuned small-K entries
@@ -465,13 +476,14 @@ def moe_gemm_a8w4(
     if use_gluon and x_has_mx:
         mx_scale_block_k = config["block_k"] // 32
         ASYNC_COPY_MIN_SCALE_WIDTH = 8
-        # gathered x scales by TDM: the async-copy wait lowers to asynccnt 0 and stalls every K step
+        # gathered x scales by TDM where the config says so and K has more than one
+        # step; with unshuffled (LDS-padded) W tiles the TDM scale ring may not fit
         X_SCALE_TDM = (
             (
-                gather_indx is not None
-                and routing_data.block_m > 16
-                and config["block_k"] >= 512
-                and config["num_buffers"] > 1
+                config["x_scales_tdm"]
+                and preshuffled
+                and gather_indx is not None
+                and K > config["block_k"]
             )
             or mx_scale_block_k < ASYNC_COPY_MIN_SCALE_WIDTH
             or K % config["block_k"] != 0
@@ -786,12 +798,12 @@ def moe_gemm_a8w4(
             stride_y_mx_m=stride_y_mx_m,
             stride_y_mx_n=stride_y_mx_n,
             HAS_MX_OUT=out_mx_quant,
-            # TDM scale store only for wide scale rows (>= 64 B: many N tiles
-            # per row); it is slower at 16-32 B rows. TDM tile rows >= 4 B.
+            # TDM scale store from the config's scale-row width up; the tile row
+            # and the 16-byte stride alignment are TDM limits.
             MX_SCALE_TDM=(
                 out_mx_quant
-                and config["block_n"] // reduction_n_matmul >= 128
-                and y_scale.stride(0) >= 64
+                and config["block_n"] // reduction_n_matmul // 32 >= TDM_MIN_ROW_BYTES
+                and y_scale.stride(0) >= config["mx_scale_tdm_min_row_bytes"]
                 and y_scale.stride(0) % 16 == 0
                 and y_scale.stride(1) == 1
             ),
