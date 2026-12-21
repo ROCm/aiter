@@ -66,9 +66,9 @@ from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
 from aiter.utility.mx_types import MxDtypeInt, MxScaleRoundModeInt
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from naive_gemm import BLOCK, TILE_M, WAVE, WAVES, cat8, gemm, packed_scale_cols, stage_bytes  # noqa: E402
+from naive_gemm import BLOCK, TILE_M, WAVE, WAVES, cat8, gemm, stage_bytes  # noqa: E402
 
-TILE_K = 128  # K of one GEMM K tile
+TILE_K = 256  # two 128-K MFMA steps share a packed weight scale dword
 G1_COLS = 128  # activated columns of one GEMM1 unit (its 128 gate and 128 up weight rows)
 G2_COLS = 256  # hidden columns of one GEMM2 unit
 BYPASS = 17  # sc0 | sc1: the buffer access skips L1 and L2 (small_m's _SC0_SC1_CACHE)
@@ -146,7 +146,8 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
     ROW_UNITS = D // 8  # 16-byte units of one bf16 row
     assert epr <= WAVE and npes <= WAVE and topk <= WAVE, "a lane per expert / rank / route"
     assert D % 1024 == 0 and SC_DWORDS <= WAVE and ROW_UNITS % WAVE == 0
-    assert I % G1_COLS == 0 and D % G2_COLS == 0 and I % TILE_K == 0 and D % TILE_K == 0
+    assert D > 0 and I > 0 and D % TILE_K == 0 and I % TILE_K == 0, f"D={D}, I={I} must be multiples of {TILE_K}"
+    assert I % G1_COLS == 0 and D % G2_COLS == 0
     assert 0 < producers < grid and 0 < reducers <= grid
 
     @fx.struct
@@ -444,7 +445,7 @@ def build_naive_mega_moe(*, npes, epr, topk, model_dim, inter_dim, mtpr, grid, p
                 acc = gemm(
                     stage, a, a_scale, a_rows,
                     weights + e * (weight_rows * k // 2),
-                    scales + e * (weight_rows * packed_scale_cols(k)),
+                    scales + e * (weight_rows * (k // 32)),
                     w_rows, k=k, tile_k=TILE_K,
                 )  # fmt: skip
                 if const_expr(use_a2):

@@ -2,7 +2,7 @@
 
 在单卡 BALANCE 测试中，优化版 GEMM1 从 **282.24 µs 降到 145.26 µs**，加速 **1.94 倍**。同批线上 `small_m` barrier 版为 **139.39 µs**。主要收益来自预排 FP4 权重 W1 和 E8M0 scale，建议先改这两处，保留现有工作分配。
 
-基线为 `cguo/mega355` 的 `91121019a`。当前 [naive_gemm.py](naive_gemm.py) 保留 BM64，GEMM1 对应 `ws64nt`，GEMM2 也已预排权重和 scale。`pair32asc` 是后续实验副本。[原始 README](README.md) 记录的是早期八卡端到端测试，两组时间不能直接比较。
+基线为 `cguo/mega355` 的 `91121019a`。当前 [naive_gemm.py](naive_gemm.py) 保留 BM64，GEMM1 和 GEMM2 均已预排权重并跨两个 K 步复用 scale。`pair32asc` 是后续实验副本。[原始 README](README.md) 记录的是早期八卡端到端测试，两组时间不能直接比较。
 
 ## 单卡实测
 
@@ -76,7 +76,7 @@ GEMM1 共 40 个 K 步。原始版本每个 wave 读 160 次 W1 scale。预排�
 
 ### 在已预排的 BM64 上复测 `sc0 nt`
 
-以 `c6dea5297` 为基线，仅对 [W1 和 scale 的两处加载](naive_gemm.py#L147) 设置 `cache_modifier=3`。按 [AMD CDNA4 ISA 表 49](https://www.amd.com/content/dam/amd/en/documents/instinct-tech-docs/instruction-set-architectures/amd-instinct-cdna4-instruction-set-architecture.pdf#page=93)，`sc0` 在 `sc1=0` 时选择工作组作用域，`nt` 提示数据短期复用少。这组读取绕过向量 L1，L2 按流式策略处理，仍可命中。地址、读取宽度和指令数均不变。
+以 `c6dea5297` 为基线，仅对 [W1 和 scale 的两处加载](naive_gemm.py#L148) 设置 `cache_modifier=3`。按 [AMD CDNA4 ISA 表 49](https://www.amd.com/content/dam/amd/en/documents/instinct-tech-docs/instruction-set-architectures/amd-instinct-cdna4-instruction-set-architecture.pdf#page=93)，`sc0` 在 `sc1=0` 时选择工作组作用域，`nt` 提示数据短期复用少。这组读取绕过向量 L1，L2 按流式策略处理，仍可命中。地址、读取宽度和指令数均不变。
 
 GPU 4 上用相同权重和激活做 20 轮配对，两种执行顺序各 10 轮。GEMM1 中位数从 169.33 降至 160.68 µs，节省 8.65 µs（5.11%），20 轮均更快。两段有效输出逐位一致。GPU 2 上的独立 GEMM1 计数器实验显示，L2 命中率从 31.27% 降至 29.47%，等待 L2 返回数据的累计 stall 降低 24.4%。该计数器跨硬件单元累加，不能直接换算成阶段耗时。
 
@@ -117,8 +117,8 @@ MI355X 每个 CU 有 160 KiB LDS，最多容纳 32 个 wave。每个 WG 有 256 
 
 ## 建议实施顺序
 
-1. [bind_weights](naive_mega_moe.py#L619) 在绑定时预排 W1 和 scale。GEMM1 已对这两类读取启用 `sc0 nt`。
-2. 两步复用 scale，验证奇数 K 步收尾。再接入 BM32/BM64 选择和 A scale 预载，检查逻辑行距、寄存器用量与驻留数。保留默认工作分配。
+1. [bind_weights](naive_mega_moe.py#L620) 在绑定时预排 W1 和 scale。GEMM1 已对这两类读取启用 `sc0 nt`。
+2. 两段 GEMM 均在一个 256-K tile 内复用 W scale。后续可单独评估 BM32/BM64 选择和 A scale 预载。
 3. GEMM2 已接入 W2 和 scale 预排。单卡结果见下节，八卡跨 rank 写回仍需单独复核。
 
 ## GEMM2 预排与 NT
@@ -143,7 +143,26 @@ MI355X 每个 CU 有 160 KiB LDS，最多容纳 32 个 wave。每个 WG 有 256 
 | `sc0 nt` | 默认 | 66.275 | 230.600 | 227.471 |
 | `sc0 nt` | `sc0 nt` | 69.625 | 236.075 | 231.132 |
 
-只调整 W2 时，GEMM2 中位数变化 0.08%，因此让 W1 和 W2 共用 `sc0 nt`。继续给 W2 scale 加相同标记后，GEMM2 比首行慢 5.14%，20 轮都慢。当前 [load_step](naive_gemm.py#L147) 在相邻两个 K 步读取同一份 scale dword，保留默认缓存策略有利于复用。三版有效输出逐位一致。
+只调整 W2 时，GEMM2 中位数变化 0.08%，因此让 W1 和 W2 共用 `sc0 nt`。继续给 W2 scale 加相同标记后，GEMM2 比首行慢 5.14%，20 轮都慢。这组实验在跨 K 复用之前完成，当时相邻两个 K 步都会从显存读取同一份 scale dword。三版有效输出逐位一致。
+
+## 两段 GEMM 跨 K 复用 W scale
+
+以下数据来自 `TILE_K=128` 的跨步复用实验，对照 `f379817d6`，保持 A 的 DMA、BM64、工作分配和缓存策略不变。[load_step](naive_gemm.py#L140) 在偶数步为每对权重块取一个完整 dword，放在两个数据 slot 共享的寄存器中。奇数步无需重算 scale 地址或再次读取。[mma_step](naive_gemm.py#L167) 用编译期常量 `opsel_a = 2 * parity + side` 选择字节，GEMM1 保留 gate 在前的累加器顺序，GEMM2 保留相邻输出列的顺序。
+
+| 指标 | 每步读取 | 跨步复用 |
+|---|---:|---:|
+| GEMM1 每 wave 每单元的 W scale load | 80 | 40 |
+| GEMM2 每 wave 每单元的 W scale load | 36 | 18 |
+| GEMM1 µs | 159.395 | 153.800 |
+| GEMM2 µs | 66.615 | 65.205 |
+| 两段总跨度 µs | 230.780 | 223.895 |
+| 关闭 ktrace 的单卡内核 µs | 227.816 | 221.318 |
+
+GPU 3 的 ATT 确认两段的 FP4 权重 load 仍为 160 和 72，MFMA 仍为 640 和 288。GPU 4 按 20 轮配对测阶段时间和总跨度，GPU 2 用 36 轮事件计时测无打点内核。两版有效输出逐位一致。完整 EP8 编译产物使用 245 个 VGPR，未发生 VGPR spill，仍可驻留 2 WG/CU。当时的 128-K 版本另测了 GEMM2 为 1、2、3 和 17 个 K 步的收尾。
+
+### 当前 256-K 流水线
+
+[入口](naive_mega_moe.py#L149) 要求两段 GEMM 的 K 都是 256 的正整数倍。[主循环](naive_gemm.py#L194) 每轮处理一个 tile，直接按 `kt` 寻址 W scale。每个 tile 的两步共用一份 scale，[compute](naive_gemm.py#L180) 依次给 `mma_step` 传入 `parity=0` 和 `parity=1`。DSv4 的 GEMM1 有 20 个完整 tile，GEMM2 有 9 个完整 tile。
 
 ## 复现和原始数据
 
@@ -169,6 +188,7 @@ python3 static_xcd.py |& tee static.log
 
 归档目录下可按以下路径核对数据。
 
+- `kpair-n9319Fnf/` 的 `timings.csv`、`events.csv` 和 `att_per_wave_unit.csv` 分别保存跨 K 复用的阶段时间、无打点时间和动态指令统计。
 - `w2-sc0nt-AwAsJVME/timings.csv` 和同目录的 `events.csv` 保存 W2 缓存策略对照。
 - `w2nt-EB7JFgzE/timings.csv` 保存 GEMM2 三组对照的逐轮时间。
 - `ws64nt-XgIM3r0i/timings.csv` 保存 20 轮配对数据，同目录的 `pmc/` 保存独立 GEMM1 的计数器结果。

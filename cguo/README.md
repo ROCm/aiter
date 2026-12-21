@@ -3,7 +3,7 @@
 照 MegaMoEV2 small_m 单 kernel 的阶段划分重写的一个可读版本：
 
 - **dispatch 和 combine**：协议照搬原 kernel，目标是时间对齐。
-- **GEMM1 和 GEMM2**：单元划分与原 kernel 相同，内部不做流水，两者共用 `naive_gemm.py` 里同一个 K tile 循环。
+- **GEMM1 和 GEMM2** 共用 [K tile 循环](naive_gemm.py#L194)。当前版本用三阶段 LDS 预取 A，相邻两个 K 步共用 W scale。早期八卡测量数据保留在下文，当前单卡结果见 [GEMM 优化记录](gemm1_optimization.md)。
 
 代码风格参照 `cguo/gfx1250` 分支的 `cguo/naive_grouped_gemm_mxfp4.py`，用的都是 FlyDSL 的高层接口：
 
@@ -51,11 +51,11 @@
 | GEMM2 | 960 个单元（48 × 20），尾声把 BF16 结果行写回源 rank | 960 个单元，静态轮转，同一个 `gemm`；尾声写回方式同原 kernel |
 | combine | 写回落地后取票；最后一张票的 workgroup 给 8 个 rank 写完成 flag；按票序最后 256 个 workgroup 当 reducer，等齐 8 个 flag 后求 top-k 行之和 | 同 |
 
-`gemm()` 的 K tile 循环每步做这几件事：
+两段 GEMM 都要求 K 为 256 的正整数倍。每个 K tile 固定处理 256 个元素，包含两个 128-K 的 MFMA 步。
 
-1. 整个 workgroup 把 64 行 A 的这一段 K（FP8）和对应的 E8M0 搬进 LDS，然后 barrier。
-2. 每个 wave 读自己负责的权重行（FP4）和 E8M0，再从 LDS 读 A，每 128 个 K 做 len(w_rows) × 4 次 MFMA。
-3. barrier，因为下一段 K 会覆盖 LDS。
+1. 序言先发出两块 A 与 A scale 的 DMA。稳态每个 K tile 向释放的 LDS stage 补入下一块。
+2. 每个 wave 每步读四块 FP4 权重。偶数步另外读两个 W scale dword，奇数步继续用寄存器里的值。GEMM1 的每个 dword 对应 gate 和 up，GEMM2 的每个 dword 对应两个相邻的 16 行块。
+3. 每步做 16 次 MFMA。两个 slot 依次调用 `mma_step(slots[0], 0)` 和 `mma_step(slots[1], 1)`，对应 `opsel_a=0,1` 和 `opsel_a=2,3`。
 
 两个 GEMM 的差别只在参数上：
 
