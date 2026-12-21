@@ -2275,6 +2275,68 @@ def test_combine_wire_int4_specs_and_heap_sizing():
                 checked += 1
     assert checked
 
+    # When ret_merge > 0 and ret_merge_i8 (stage_i8) is set under combine_wire="int4",
+    # Stage2 propagates route_i8 for local 1x32 i8 staging while Combine stays wire_int4.
+    from dataclasses import fields
+    from types import SimpleNamespace
+
+    ep4_i4_cfg = select_fused_config(
+        16384, 16384, quant="a8w4", combine_wire="int4", **V41_FLASH_EP4_SHAPE
+    )
+    assert ep4_i4_cfg.fused_stage2.ret_merge > 0 and ep4_i4_cfg.fused_stage2.route_i8
+    k2_attrs = {
+        f.name: getattr(ep4_i4_cfg.fused_stage2, f.name)
+        for f in fields(ep4_i4_cfg.fused_stage2)
+    }
+    ep4_i4_rm_i8 = SimpleNamespace(
+        stage1=ep4_i4_cfg.stage1,
+        stage2=ep4_i4_cfg.stage2,
+        fused_stage1=ep4_i4_cfg.fused_stage1,
+        fused_stage2=SimpleNamespace(**{**k2_attrs, "ret_merge_i8": True}),
+        p2p_quant=ep4_i4_cfg.p2p_quant,
+    )
+    ep4_nvm = LargeMRuntime.payload_capacity(
+        world_size=4,
+        model_dim=V41_FLASH_EP4_SHAPE["model_dim"],
+        inter_dim=V41_FLASH_EP4_SHAPE["inter_dim"],
+        experts=4 * V41_FLASH_EP4_SHAPE["experts_per_rank"],
+        topk=6,
+        max_tok_per_rank=16384,
+        a_dtype="fp8",
+    )[0]
+    s2_rm_i8, c_rm_i8 = large_m_kernel_specs(
+        ep4_i4_rm_i8,
+        model_dim=V41_FLASH_EP4_SHAPE["model_dim"],
+        inter_dim=V41_FLASH_EP4_SHAPE["inter_dim"],
+        topk=6,
+        npes=4,
+        mtpr=16384,
+        experts_per_rank=V41_FLASH_EP4_SHAPE["experts_per_rank"],
+        num_valid_max=ep4_nvm,
+    )
+    assert dict(s2_rm_i8).get("route_i8") is True
+    assert dict(c_rm_i8).get("wire_int4") is True and "route_i8" not in dict(c_rm_i8)
+    ep4_i4_no_rm = SimpleNamespace(
+        stage1=ep4_i4_cfg.stage1,
+        stage2=ep4_i4_cfg.stage2,
+        fused_stage1=ep4_i4_cfg.fused_stage1,
+        fused_stage2=SimpleNamespace(
+            **{**k2_attrs, "ret_merge": 0, "ret_merge_i8": True}
+        ),
+        p2p_quant=ep4_i4_cfg.p2p_quant,
+    )
+    s2_no_rm, _ = large_m_kernel_specs(
+        ep4_i4_no_rm,
+        model_dim=V41_FLASH_EP4_SHAPE["model_dim"],
+        inter_dim=V41_FLASH_EP4_SHAPE["inter_dim"],
+        topk=6,
+        npes=4,
+        mtpr=16384,
+        experts_per_rank=V41_FLASH_EP4_SHAPE["experts_per_rank"],
+        num_valid_max=ep4_nvm,
+    )
+    assert "route_i8" not in dict(s2_no_rm)
+
     # Symmetric combine-input heap sizing and config validation.
     base_cfg = FlyDSLDispatchCombineConfig(
         rank=0,

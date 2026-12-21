@@ -29,9 +29,9 @@ packed FP4 at both routed GEMMs and a fused MXFP8 shared expert.
 --suite ci (the CI run, 8 ranks): one production instance at a time, in one process, each call against the fp32
 reference (0.08 relL2, 0.25 for A4W4) on uneven ranks with an idle one. DeepSeek-V4-Pro A8W4: the small-input
 route with -1 slots on both bound layers, a hot-expert small-input call whose combine reads FP8 and BF16 rows,
-the large-input route, and a CUDA graph over both layers replayed against eager. DeepSeek-V4.1-Flash A8W4 and
-A4W4: the small-input route (uniform and hot-expert) and the large-input route (A4W4 under combine_wire="int4"
-with -1 slots); on A8W4 also, on the small-input
+the large-input route (under combine_wire="int4" with -1 slots, 0.11 relL2), and a CUDA graph over both layers
+replayed against eager. DeepSeek-V4.1-Flash A8W4 and A4W4: the small-input route (uniform and hot-expert) and
+the large-input route; on A8W4 also, on the small-input
 route, forward(shared_in=) == forward() + shared_in.dense() bit for bit, in the kernel where the plan takes it.
 The V4.1-Flash DSpark draft MoE (128 experts, topk 3): the return format of each route (configs), its 1024-row
 small-input runtime on a hot-expert route (no rank sending FP8 rows) and, under the combine_wire="fp8" opt-in,

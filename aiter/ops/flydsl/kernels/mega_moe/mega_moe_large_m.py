@@ -3342,7 +3342,7 @@ def large_m_kernel_specs(
     if k2.epi_lean:
         assert p2p_quant in ("fp8_blockwise_1x32", "int4_blockwise_1x16")
         s2_spec += (("epi_lean", 2 if k2.epi_vec else True),)
-    if k2.route_i8 and not is_int4:
+    if k2.route_i8 and (not is_int4 or (k2.ret_merge and getattr(k2, "ret_merge_i8", False))):
         assert k2.epi_lean
         s2_spec += (("route_i8", True),)
     if k2.meta_batch:
