@@ -31,11 +31,10 @@ from aiter.ops.triton.utils.types import get_dtype_max
 _LOGGER = AiterTritonLogger()
 
 
-_GFX12_ARCHS = ("gfx1200", "gfx1201")
-
-# Largest block that compiles without register spills on gfx12. The kernel
-# reports 0 spilled registers at 8192, 275 at 16384 and 839 at 32768.
-_GFX12_MAX_BLOCK = 8192
+def max_block_size(arch):
+    # The largest block the arch tuned for this kernel, if it tuned one.
+    cfg = get_normalization_config("rmsnorm", arch, required=False)
+    return None if cfg is None else cfg["max_block_size"]
 
 
 def num_programs(x):
@@ -53,11 +52,11 @@ def block_size(x):
             # blocked; still < the row, so use_blocked() holds
             return blocked_max_block_size
         return n_pow2
-    elif get_arch() in _GFX12_ARCHS:
-        # A wider block spills on gfx12 and is slower than the blocked path.
-        if n_pow2 > _GFX12_MAX_BLOCK:
-            return _GFX12_MAX_BLOCK
-        return n_pow2
+
+    tuned_max_block_size = max_block_size(get_arch())
+    if tuned_max_block_size is not None:
+        # A wider block spills, and the blocked path is faster.
+        return min(tuned_max_block_size, n_pow2)
     else:
         # Previous block size selection
         # TODO: retune to account for updated compiler
