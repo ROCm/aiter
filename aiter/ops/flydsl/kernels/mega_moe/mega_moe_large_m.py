@@ -63,6 +63,7 @@ from .gemm2 import (
     u128_a_scale_bytes,
     u128_pf_words,
 )
+from .gemm_util import situv2_name_suffix
 from .mega_moe_config import (
     FUSED_QUANTS,
     K26_INTER_DIM,
@@ -314,6 +315,23 @@ def _token_row(addr, unit_i32=4):
     A column block is 64 units: 1 KiB of an FP8 row (dwordx4 units), 1024 values of an FP4 row (dwordx2 units).
     """
     return ptr_buf_tensor(addr, fx.Int32, unit_elems=unit_i32)
+
+
+def _row_block_split(fz_n_i32, fz_unit_i32):
+    """(whole 64-lane column blocks of a token row, lanes of its partial last block (0: none)) for the batched row
+    copies; Kimi-K3's 3584-value rows end in a half block."""
+    full, rest = divmod(fz_n_i32, 64 * fz_unit_i32)
+    assert rest % fz_unit_i32 == 0, "a token row must tile by the lanes' column units"
+    return full, rest // fz_unit_i32
+
+
+def _load_row_tail(source_row, lane, row_blocks, row_tail, fz_unit_i32):
+    """The load of a token row's partial last column block (_row_block_split): the lanes past row_tail load its last
+    lane's units, which the stores skip."""
+    tail_lane = (lane < fx.Int32(row_tail)).select(lane, fx.Int32(row_tail - 1))
+    return buf_copy_load(
+        source_row, tail_lane + fx.Int32(row_blocks * 64), unit_elems=fz_unit_i32
+    )
 
 
 @flyc.jit
@@ -1627,8 +1645,7 @@ def emit_presend(
     p_rx = dp(DispatchSlot.P2P_TOKEN)
     p_sc = dp(DispatchSlot.P2P_SCALE)
     p_row_arrived = dp(DispatchSlot.P2P_ROW_ARRIVED)
-    row_blocks = fz_n_i32 // (64 * fz_unit_i32)
-    assert row_blocks * 64 * fz_unit_i32 == fz_n_i32, "a token row must tile by 64-lane column blocks"
+    row_blocks, row_tail = _row_block_split(fz_n_i32, fz_unit_i32)
     lane = fx.thread_idx.x & fx.Int32(63)
     warp = fx.Int32(fx.rocdl.readfirstlane(T.i32, fx.thread_idx.x >> fx.Int32(6)))
     r_idx = AddrBuffer(addr_in_idx)
@@ -1650,6 +1667,8 @@ def emit_presend(
             source_row = _token_row(addr_in_tok + fx.Int64(token) * fx.Int64(fz_nbytes), fz_unit_i32)
             row_values = [buf_copy_load(source_row, lane + fx.Int32(c * 64), unit_elems=fz_unit_i32)
                 for c in range_constexpr(row_blocks)]
+            if const_expr(row_tail):
+                row_values.append(_load_row_tail(source_row, lane, row_blocks, row_tail, fz_unit_i32))
             if const_expr(fz_enable_scales):
                 row_values.append(load_at(r_sc, token * fx.Int32(fz_scale_n_i32)
                     + lane * fx.Int32(4), fx.Int32, 4, mask=lane * fx.Int32(4) < fx.Int32(fz_scale_n_i32)))
@@ -1658,6 +1677,10 @@ def emit_presend(
                 + fx.Int64(token_row) * fx.Int64(fz_nbytes), fz_unit_i32)
             for c in range_constexpr(row_blocks):
                 buf_copy_store(destination_row, lane + fx.Int32(c * 64), row_values[c], unit_elems=fz_unit_i32)
+            if const_expr(row_tail):  # noqa: SIM102
+                if lane < fx.Int32(row_tail):
+                    buf_copy_store(destination_row, lane + fx.Int32(row_blocks * 64), row_values[row_blocks],
+                        unit_elems=fz_unit_i32)
             if const_expr(fz_enable_scales):  # noqa: SIM102
                 if lane * fx.Int32(4) < fx.Int32(fz_scale_n_i32):
                     store_at(row_values[-1], AddrBuffer(load_at(AddrBuffer(p_sc), destination, fx.Int64, 1)),
@@ -1879,8 +1902,7 @@ def emit_ordered_rows(
     a_claim = dp(DispatchSlot.LOCAL_CURSOR)
     r_copy = AddrBuffer(dp(DispatchSlot.PAIR_BASE))
     r_pair = AddrBuffer(dp(DispatchSlot.PAIR_ORDER))
-    row_blocks = fz_n_i32 // (64 * fz_unit_i32)
-    assert row_blocks * 64 * fz_unit_i32 == fz_n_i32, "a token row must tile by 64-lane column blocks"
+    row_blocks, row_tail = _row_block_split(fz_n_i32, fz_unit_i32)
     r_sc = AddrBuffer(addr_in_sc, fx.Int32(fz_mtpr * fz_scale_n_i32 * 4))
     payload_epoch = (expected // fx.Int32(fz_npes)) * fx.Int32(2) - parity
     tid = fx.thread_idx.x
@@ -2000,6 +2022,8 @@ def emit_ordered_rows(
                 source_row = _token_row(addr_in_tok + fx.Int64(token) * fx.Int64(fz_nbytes), fz_unit_i32)
                 row_values = [buf_copy_load(source_row, lane + fx.Int32(c * 64), unit_elems=fz_unit_i32)
                     for c in range_constexpr(row_blocks)]
+                if const_expr(row_tail):
+                    row_values.append(_load_row_tail(source_row, lane, row_blocks, row_tail, fz_unit_i32))
                 if const_expr(fz_enable_scales):
                     row_values.append(load_at(r_sc, token * fx.Int32(fz_scale_n_i32)
                         + lane * fx.Int32(4), fx.Int32, 4, mask=lane * fx.Int32(4) < fx.Int32(fz_scale_n_i32)))
@@ -2012,6 +2036,10 @@ def emit_ordered_rows(
                     + fx.Int64(token_row) * fx.Int64(fz_nbytes), fz_unit_i32)
                 for c in range_constexpr(row_blocks):
                     buf_copy_store(destination_row, lane + fx.Int32(c * 64), row_values[c], unit_elems=fz_unit_i32)
+                if const_expr(row_tail):  # noqa: SIM102
+                    if lane < fx.Int32(row_tail):
+                        buf_copy_store(destination_row, lane + fx.Int32(row_blocks * 64), row_values[row_blocks],
+                            unit_elems=fz_unit_i32)
                 if const_expr(fz_enable_scales):  # noqa: SIM102
                     if lane * fx.Int32(4) < fx.Int32(fz_scale_n_i32):
                         store_at(row_values[-1], AddrBuffer(load_at(AddrBuffer(p_sc), to, fx.Int64, 1)),
@@ -2122,8 +2150,8 @@ def emit_dispatch_payload(
     assert dedup == batch_rows
     assert not presend_experts or batch_rows
     if const_expr(batch_rows):
-        row_blocks = fz_n_i32 // (64 * fz_unit_i32)
-        assert payload_chunk_rows <= num_waves * 64 and row_blocks * 64 * fz_unit_i32 == fz_n_i32
+        row_blocks, row_tail = _row_block_split(fz_n_i32, fz_unit_i32)
+        assert payload_chunk_rows <= num_waves * 64
         assert not fz_enable_scales or fz_scale_n_i32 % 4 == 0
         r_sc = AddrBuffer(addr_in_sc, fx.Int32(fz_mtpr * fz_scale_n_i32 * 4))
         # The chunk's sent-row list in the (then idle) LDS pool: a count at word 4, the rows from word 16.
@@ -2279,6 +2307,7 @@ def emit_dispatch_payload(
     if const_expr(wave_tasks):
         assert batch_rows and dedup and bucket_pairs and skip_payload_ready and hoist_peer and merge_release
         assert payload_chunk_rows >= 64 and num_waves * 64 + 16 <= 1024
+        assert not row_tail, "wave_tasks copies whole 64-lane column blocks only: the token row has a partial block"
         # Thread 0 holds the destination's rows per tile and ready-order flag: every wave publishes here.
         if tid == fx.Int32(0):
             fx.ptr_store(fx.Int32(0), lds_words + 10)
@@ -2480,6 +2509,8 @@ def emit_dispatch_payload(
                     source_row = _token_row(addr_in_tok + fx.Int64(token) * fx.Int64(fz_nbytes), fz_unit_i32)
                     row_values = [buf_copy_load(source_row, lane + fx.Int32(c * 64), unit_elems=fz_unit_i32)
                         for c in range_constexpr(row_blocks)]
+                    if const_expr(row_tail):
+                        row_values.append(_load_row_tail(source_row, lane, row_blocks, row_tail, fz_unit_i32))
                     if const_expr(fz_enable_scales):
                         row_values.append(load_at(r_sc, token * fx.Int32(fz_scale_n_i32)
                             + lane * fx.Int32(4), fx.Int32, 4, mask=lane * fx.Int32(4) < fx.Int32(fz_scale_n_i32)))
@@ -2490,6 +2521,10 @@ def emit_dispatch_payload(
                     destination_row = _token_row(token_remote + fx.Int64(token_row) * fx.Int64(fz_nbytes), fz_unit_i32)
                     for c in range_constexpr(row_blocks):
                         buf_copy_store(destination_row, lane + fx.Int32(c * 64), row_values[c], unit_elems=fz_unit_i32)
+                    if const_expr(row_tail):  # noqa: SIM102
+                        if lane < fx.Int32(row_tail):
+                            buf_copy_store(destination_row, lane + fx.Int32(row_blocks * 64), row_values[row_blocks],
+                                unit_elems=fz_unit_i32)
                     if const_expr(fz_enable_scales):  # noqa: SIM102
                         if lane * fx.Int32(4) < fx.Int32(fz_scale_n_i32):
                             store_at(row_values[-1], scale_remote_rsrc,
@@ -2609,6 +2644,7 @@ def derive_stage2_emit_constants(*, model_dim, topk, npes, max_tok, experts, BM,
     _recv_cap = npes * max_tok if recv_cap is None else int(recv_cap)
     _row_nbytes = stage2_p2p_row_nbytes(model_dim, p2p_quant_type)
     _comb_inp_nbytes = max_tok * topk * _row_nbytes if comb_inp_nbytes is None else int(comb_inp_nbytes)
+    # Closest to the ABI: EP8 Kimi-K3 (top-16) at MTPR 32768 (test_large_m_buffers_fit_32bit_offsets).
     if not 0 < _comb_inp_nbytes < _BUFFER_OFFSET_ABI_BYTES:
         raise ValueError("MegaMoE v2 stage2 P2P buffer exceeds the 32-bit buffer-resource ABI")
     return {
@@ -3044,7 +3080,8 @@ def make_stage2_body_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN,
             def u128_preload():
                 # The m-tile the close's claim took ahead (-1: none, or not ready); its n-block, raw expert id and
                 # first srcmap row are in the flag words 1..3. Branch-free: without one the same loads go to m-tile 0,
-                # expert 0, n-block 0 (the next unit issues its own copies after these, which land last).
+                # expert 0, n-block 0 (the next unit issues its own copies after these, which land last). After a
+                # CTA's last unit nothing reads them: the combine that follows does not use this LDS.
                 nd = fx.Int32(fx.rocdl.readfirstlane(T.i32, u128_pre[0]()))
                 nd_ok = nd >= fx.Int32(0)
                 fl = _meta(lds_base_i32).flag
@@ -3096,6 +3133,10 @@ CTL_WORDS = 8
 _SH_DONE, _SH_ALL, _SH_DONE1, _SH_OPEN = 0, 1, 2, 3
 _SH_HEAD1, _SH_HEAD2, _SH_CNT = 16, 16 + 8 * 16, 16 + 16 * 16
 _SH_TILE_ROWS = (32, 64, 128)
+# GEMM1 K splits the large-input kernel computes the shared expert with (of v41_shared_expert.SHARED_KSPLITS): its
+# calls' rows a rank are mostly past the dense gate_up's split-K 4 / 5 rows (up to 160), which run the dense launches,
+# and each preloaded split is one more large-input kernel a shared_fused config builds.
+_SH_KSPLITS = (1, 2)
 
 
 def _sh_tile_done(mtpr):
@@ -3429,9 +3470,13 @@ def compile_mega_moe_stage1(
     work_shards: int = 4, payload_chunk_rows: int = 384, swiglu_limit: float = 0.0, fused_g2_chunk: int = 1,
     payload_min_blocks: int = 0, a_dtype: str = "fp8", shared_add: bool = False,
     v41_shared: int = 0, v41_shared_plan: tuple = (), w1_gate_up_separated: bool = False,
+    act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
 ):
+    # act: the GEMM1 epilogue's gated activation, SiLU or SiTUv2 (Kimi-K3) with compile-time situ_beta /
+    # situ_linear_beta (SiluQuantEpilogue).
+    assert act in ("silu", "situv2") and (act == "situv2" or (situ_beta, situ_linear_beta) == (1.0, 1.0))
     # fused_stage2 / fused_combine are hashable (key, value) specs and part of the compile key.
-    # v41_shared (1 or 2, with shared_add; FusedStage1Knobs.shared_fused): the kernel computes the shared expert of
+    # v41_shared (K split, with shared_add; FusedStage1Knobs.shared_fused): the kernel computes the shared expert of
     # this rank's rows itself, with v41_shared_expert's tiles at GEMM1 K split v41_shared (a workgroup a unit),
     # into the combine output. v41_shared_plan = FusedStage1Knobs.shared_fused (the tile and who claims its units
     # where). Rank-local.
@@ -3477,7 +3522,7 @@ def compile_mega_moe_stage1(
     assert WORK_SHARDS in (1, 2, 4, 8)
 
     SH = int(v41_shared)
-    assert SH in (0, 1, 2) and (not SH or (shared_add and swiglu_limit > 0 and NUM_WAVES == 8))
+    assert SH in (0, *_SH_KSPLITS) and (not SH or (shared_add and swiglu_limit > 0 and NUM_WAVES == 8))
     (SH_BM, SH_G1_COLS, SH_G2_COLS, SH_FRONT, SH_FRONT_UNITS, SH_FRONT_GATE, SH_PROD, SH_PROD_UNITS, SH_PLAN,
         SH_PLAN_UNITS, SH_MID, SH_MID_UNITS, SH_LOOP) = (
         (int(v) for v in v41_shared_plan[:13]) if SH else (64, 256, 512, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
@@ -3873,6 +3918,7 @@ def compile_mega_moe_stage1(
         f"_pc{payload_chunk_rows}"
         f"{f'_pmb{payload_min_blocks}' if payload_min_blocks else ''}"
         f"{swiglu_suffix}"
+        f"{situv2_name_suffix(situ_beta, situ_linear_beta) if act == 'situv2' else ''}"
         f"_s2bm{S2_BM}bn{S2_BN}nw{S2_NW}c{G2_CHUNK}_{S2_KEY}_combu{C_U}"
         f"{'_afp4' if a_fp4 else ''}"
         f"{'_sha' if shared_add else ''}"
@@ -4835,6 +4881,7 @@ def compile_mega_moe_stage1(
             swizzle_a=swizzle_a, pipe_weights=pipe_weights, mfma_amajor=mfma_amajor,
             async_a_copy=async_a_copy, use_tile_resource=use_tile_resource, indirect_input=False,
             evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, out_cache_modifier=G1_OUT_CACHE, tile_zero=G1_TILE_ZERO,
+            act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
             fused_v8=True, epi_lean=G1_EPI_LEAN, short_rows=G1_SHORT_ROWS, fold_rows=G1_FOLD, row_map=g1_row_map,
             a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, pair_k=G1_PAIR_K,
             a_look=G1_A_LOOK, w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, fresh=G1_FRESH, under=g1_under,
@@ -4858,6 +4905,7 @@ def compile_mega_moe_stage1(
                     swizzle_a=swizzle_a, pipe_weights=pipe_weights, mfma_amajor=mfma_amajor,
                     async_a_copy=async_a_copy, use_tile_resource=use_tile_resource, indirect_input=False,
                     evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, out_cache_modifier=G1_OUT_CACHE, tile_zero=G1_TILE_ZERO,
+                    act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
                     fused_v8=True, epi_lean=G1_EPI_LEAN, short_rows=G1_SHORT_ROWS, fold_rows=G1_FOLD, row_map=g1_row_map,
                     a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, pair_k=G1_PAIR_K,
                     a_look=G1_A_LOOK, w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, fresh=G1_FRESH, under=g1_under,
@@ -4882,6 +4930,7 @@ def compile_mega_moe_stage1(
                 swizzle_a=swizzle_a, pipe_weights=pipe_weights, mfma_amajor=mfma_amajor,
                 async_a_copy=async_a_copy, use_tile_resource=use_tile_resource, indirect_input=False,
                 evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, out_cache_modifier=G1_OUT_CACHE, tile_zero=G1_TILE_ZERO,
+                act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
                 fused_v8=True, epi_lean=G1_EPI_LEAN, short_rows=G1_SHORT_ROWS, fold_rows=G1_FOLD, row_map=g1_row_map,
                 a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, pair_k=G1_PAIR_K,
                 a_look=G1_A_LOOK, w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, fresh=G1_FRESH, under=g1_under,
@@ -4904,6 +4953,7 @@ def compile_mega_moe_stage1(
                 swizzle_a=swizzle_a, pipe_weights=pipe_weights, mfma_amajor=mfma_amajor,
                 async_a_copy=async_a_copy, use_tile_resource=use_tile_resource, indirect_input=False,
                 evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, out_cache_modifier=G1_OUT_CACHE, tile_zero=G1_TILE_ZERO,
+                act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
                 fused_v8=True, epi_lean=G1_EPI_LEAN, short_rows=G1_MID_ROWS, row_map=g1_row_map,
                 a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, pair_k=G1_PAIR_K,
                 w_early=G1_W_EARLY, ascale_wide=G1_AS_WIDE, fresh=G1_FRESH, under=g1_under,
@@ -6173,7 +6223,7 @@ def bind_mega_moe_stage1(*, model_dim, inter_dim, experts_per_rank, fuse_npes,
     mfma_amajor=False, swizzle_a=True, async_a_copy=False, num_dispatch_cu=32,
     use_tile_resource=True, waves_per_eu_hint=2, b_nt=-1, work_shards=4, payload_chunk_rows=384,
     swiglu_limit=0.0, fused_g2_chunk=1, payload_min_blocks=0, a_dtype="fp8", shared_add=False, v41_shared=0,
-    v41_shared_plan=(), w1_gate_up_separated=False):
+    v41_shared_plan=(), w1_gate_up_separated=False, act="silu", situ_beta=1.0, situ_linear_beta=1.0):
     """The persistent kernel's launcher and its fused Stage2/Combine launch arguments.
 
     Returns ``(launch, fused, combine_cur_tok, combine_row_nbytes, norm)``: ``fused`` are the i64 addresses
@@ -6200,6 +6250,9 @@ def bind_mega_moe_stage1(*, model_dim, inter_dim, experts_per_rank, fuse_npes,
         a_dtype=a_dtype, w1_gate_up_separated=bool(w1_gate_up_separated),
         **({"shared_add": True} if shared_add else {}),
         **({"v41_shared": int(v41_shared), "v41_shared_plan": tuple(v41_shared_plan)} if v41_shared else {}),
+        # (Passed only for SiTUv2: the SiLU kernels keep their cache keys.)
+        **({"act": act, "situ_beta": float(situ_beta), "situ_linear_beta": float(situ_linear_beta)}
+           if act != "silu" else {}),
     )
     fused = (fx.Int64(int(mtile_ctr)), *[fx.Int64(int(v)) for v in s2_args], *[fx.Int64(int(v)) for v in c_args[:5]])
     norm = (fx.Int64(int(c_args[5])), fx.Float32(float(c_args[6])))
@@ -6333,7 +6386,8 @@ class LargeMRuntime:
         max_tok_per_rank: int, mega_scheme: str = "fixedslot", swiglu_limit: float = 0.0,
         state_slots: int = 1, payload_arena=None, s1_output_arena=None, combine_input=None,
         quant_buffers=None, device: int | None = None, post_gemm2_rmsnorm: bool = False,
-        post_gemm2_rms_zero_centered: bool = False, w1_gate_up_separated: bool = False):
+        post_gemm2_rms_zero_centered: bool = False, w1_gate_up_separated: bool = False, act: str = "silu",
+        situ_beta: float = 1.0, situ_linear_beta: float = 1.0):
     # fmt: on
         """``payload_arena`` / ``s1_output_arena`` / ``combine_input`` / ``quant_buffers``:
         storage shared by the routes of one MegaMoEV2 (see GroupMajorPayloadArena,
@@ -6353,7 +6407,7 @@ class LargeMRuntime:
             raise ValueError(f"max_tok_per_rank={max_tok_per_rank} must be a power of two")
         if not fused_layout_supported(
             arch=get_gfx_runtime(), world_size=world_size, model_dim=model_dim, inter_dim=inter_dim,
-            experts=experts, topk=topk, quant=quant, swiglu_limit=float(swiglu_limit),
+            experts=experts, topk=topk, quant=quant, swiglu_limit=float(swiglu_limit), act=act,
         ) or not large_m_layout_mtpr(
             # This runtime sends FP8 combine rows: it is the combine_wire="fp8" instance's large-input route.
             max_tok_per_rank, world_size=world_size, experts_per_rank=experts // world_size,
@@ -6363,11 +6417,15 @@ class LargeMRuntime:
                 "the large-input path requires a fused layout on gfx950 (EP8 DeepSeek-V4-Pro or EP4 / EP2 / EP8 "
                 "DeepSeek-V4.1-Flash, swiglu_limit=10; EP8 DeepSeek-V4.1-Flash DSpark draft, A4W4, max_tok_per_rank above "
                 "1024, opt-in: MegaMoEV2 builds it only under combine_wire='fp8'; EP8 Kimi-K2.6 "
-                "A8W4 or EP8 / EP4 Muse Spark A4W4 without a SwiGLU clamp; not a small-input-only layout) and a "
-                f"max_tok_per_rank in {LARGE_M_MTPRS}; got (world_size, experts_per_rank, model_dim, inter_dim) = "
+                "A8W4 or EP8 / EP4 Muse Spark A4W4 without a SwiGLU clamp; EP8 Kimi-K3 with SiTUv2; not a "
+                "small-input-only layout) and a max_tok_per_rank in "
+                f"{LARGE_M_MTPRS}; got (world_size, experts_per_rank, model_dim, inter_dim) = "
                 f"{(world_size, experts // world_size, model_dim, inter_dim)}, quant={quant!r}, "
                 f"max_tok_per_rank={max_tok_per_rank}"
             )
+        # The GEMM1 epilogue's activation and SiTUv2's compile-time constants (bind_mega_moe_stage1 passes them on
+        # for SiTUv2 only).
+        self._act_kw = {"act": act, "situ_beta": float(situ_beta), "situ_linear_beta": float(situ_linear_beta)}
         self.rank = int(rank)
         self.world_size = int(world_size)
         self.model_dim = int(model_dim)
@@ -6972,6 +7030,7 @@ class LargeMRuntime:
             "fused_combine": c_spec,
             "fused_combine_args": c_args,
             "fused_g2_chunk": LARGE_M_G2_CHUNK.get((self.model_dim, self.inter_dim), LARGE_M_G2_CHUNK_DEFAULT),
+            **self._act_kw,
             "w1_gate_up_separated": self.w1_gate_up_separated,
         }
         return s1, kw
@@ -7006,7 +7065,7 @@ class LargeMRuntime:
                 # The shared_in calls' kernel (shared_add), and with shared_fused its variants of either K split.
                 self._run_fused_stage1(x_q, wts, scales, topk_ids, stream, config, preload=True, comb_out=x_bf16)
                 if config.fused_stage1.shared_fused:
-                    for sh_split in (1, 2):
+                    for sh_split in _SH_KSPLITS:
                         self._run_fused_stage1(x_q, wts, scales, topk_ids, stream, config, preload=True,
                             comb_out=x_bf16, shared=(sh_split, None, 0))
 
@@ -7048,24 +7107,26 @@ class LargeMRuntime:
 
     def shared_in_ready(self, tokens: int, shared) -> bool:
         """Whether a ``tokens``-row call takes ``shared`` (a weights.SharedExpertInput) in its combine: a V4.1-Flash
-        main-model layout and the tensors in the layout the dense launches read (AITER_MEGA_SHARED_IN is MegaMoEV2's
-        switch, not read here)."""
+        main-model layout and the tensors in the layout the dense launches read, with 32x32 weight scales
+        (AITER_MEGA_SHARED_IN is MegaMoEV2's switch, not read here)."""
         return (
             self._v41_shared
+            and not shared.w_scale_1x32
             and 0 < tokens <= self.mtpr
             and shared.fits(tokens, self.model_dim, self.inter_dim, self.dev)
         )
 
     def _shared_fused_split(self, config, tokens: int) -> int:
-        """The GEMM1 K split (1 or 2) with which ``config``'s kernel computes the shared expert of a ``tokens``-row
-        call (FusedStage1Knobs.shared_fused), bit for bit the dense launches; 0: the dense launches run (the knob
-        is off, the config is not an 8-wave one, or the dense tuned table runs a split the tiles do not reproduce
-        at that row count)."""
+        """The GEMM1 K split (one of _SH_KSPLITS) with which ``config``'s kernel computes the shared expert of a
+        ``tokens``-row call (FusedStage1Knobs.shared_fused), bit for bit the dense launches; 0: the dense launches
+        run (the knob is off, the config is not an 8-wave one, or the dense tuned table runs a split the kernel does
+        not take at that row count)."""
         if not config.fused_stage1.shared_fused or self._sh_workspace is None or config.stage1.num_waves != 8:
             return 0
         if not v41_shared_plan_enabled():
             return 0
-        return dense_gate_up_ksplit(tokens, self.model_dim, self.inter_dim)
+        split = dense_gate_up_ksplit(tokens, self.model_dim, self.inter_dim)
+        return split if split in _SH_KSPLITS else 0
 
     def _shared_kernel_rows(self, config, tokens: int, split: int) -> int:
         """The first rows of a ``tokens``-row shared_in call whose shared expert the kernel computes (whole m-tiles,

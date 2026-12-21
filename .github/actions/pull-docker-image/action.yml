@@ -1,0 +1,37 @@
+name: Pull Docker Image
+
+description: Pull a Docker image with the repository retry helper unless it is already cached locally.
+
+inputs:
+  image:
+    description: Docker image reference to pull.
+    required: true
+  max-attempts:
+    description: Maximum pull attempts.
+    required: false
+    default: "3"
+  retry-delay-seconds:
+    description: Delay between pull attempts.
+    required: false
+    default: "60"
+
+runs:
+  using: composite
+  steps:
+    - name: Pull image
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        DOCKER_PULL_MAX_ATTEMPTS: ${{ inputs.max-attempts }}
+        DOCKER_PULL_RETRY_DELAY_SECONDS: ${{ inputs.retry-delay-seconds }}
+      run: |
+        set -euo pipefail
+        if docker image inspect "${IMAGE}" >/dev/null 2>&1; then
+          echo "Using locally cached Docker image: ${IMAGE}"
+        else
+          retry_script="${GITHUB_ACTION_PATH}/../../scripts/docker_pull_with_retry.sh"
+          if [ ! -f "${retry_script}" ]; then
+            retry_script=".github/scripts/docker_pull_with_retry.sh"
+          fi
+          bash "${retry_script}" "${IMAGE}"
+        fi

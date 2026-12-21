@@ -4,8 +4,8 @@
 
 fmha_v3_varlen_fwd has no sink argument and the launcher hardcodes a null
 sink. On gfx942/gfx950, hdim 128 and hdim 192 used to take that path and
-silently drop sink_ptr. Those calls belong on CK mha_varlen_fwd, or on gfx950
-with hdim_q == hdim_v on the FlyDSL varlen kernel, which runs ahead of both.
+silently drop sink_ptr. Sink calls use CK on gfx942 and FlyDSL on gfx950,
+including asymmetric QK/V head sizes.
 Calls with no sink stay on v3, except gfx950 hdim 192, which the OPUS kernel
 claims first.
 """
@@ -14,7 +14,7 @@ import pytest
 import torch
 
 import aiter
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops import mha
 
 
@@ -45,11 +45,9 @@ def _ref_varlen(q, k, v, cu_q, cu_k, causal, sink, scale):
     return torch.cat(outs, dim=0)
 
 
-def _expected_route(use_sink, hdim_q, hdim_v, gfx):
+def _expected_route(use_sink, hdim_q, gfx):
     if use_sink:
-        # The gfx950 FlyDSL varlen kernel takes a sink, at hdim_q == hdim_v only.
-        flydsl = gfx == "gfx950" and hdim_q == hdim_v and mha._FLYDSL_AVAILABLE
-        return "flydsl" if flydsl else "ck"
+        return "flydsl" if gfx == "gfx950" else "ck"
     # gfx950 OPUS varlen claims hdim 192 before v3, and it rejects a sink.
     if hdim_q == 192 and gfx == "gfx950":
         return "opus"
@@ -68,13 +66,22 @@ def _expected_route(use_sink, hdim_q, hdim_v, gfx):
     ],
 )
 @pytest.mark.parametrize("use_sink", [False, True])
-def test_varlen_fmha_v3_sink_routing(hdim_q, hdim_v, nhead_q, nhead_k, use_sink):
+def test_varlen_fmha_v3_sink_routing(
+    hdim_q, hdim_v, nhead_q, nhead_k, use_sink, monkeypatch
+):
     if not torch.cuda.is_available():
         pytest.skip("CUDA/HIP device required")
-    gfx = get_gfx()
+    gfx = get_gfx_runtime()
     if gfx not in ("gfx942", "gfx950"):
         pytest.skip(f"v3 varlen sink routing is gfx942/gfx950, got {gfx}")
 
+    if gfx == "gfx950" and not mha._FLYDSL_AVAILABLE:
+        pytest.skip("gfx950 sink routing requires FlyDSL")
+    if gfx == "gfx942" and not mha.ENABLE_CK:
+        pytest.skip("gfx942 sink routing requires CK")
+
+    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "0")
+    monkeypatch.setenv("AITER_DISABLE_FMHA_OPUS", "0")
     device = "cuda"
     seqlens_q = [24, 40]
     seqlens_k = [48, 64]
@@ -95,57 +102,40 @@ def test_varlen_fmha_v3_sink_routing(hdim_q, hdim_v, nhead_q, nhead_k, use_sink)
         sink = torch.linspace(-1.5, 2.5, nhead_q, device=device, dtype=torch.float32)
 
     calls = []
-    real_v3 = mha.fmha_v3_varlen_fwd
-    real_ck = mha.mha_varlen_fwd
 
-    def wrap_v3(*args, **kwargs):
-        calls.append("v3")
-        return real_v3(*args, **kwargs)
+    def record(module, name, route):
+        launch = getattr(module, name)
 
-    def wrap_ck(*args, **kwargs):
-        calls.append("ck")
-        return real_ck(*args, **kwargs)
+        def wrapper(*args, **kwargs):
+            calls.append(route)
+            return launch(*args, **kwargs)
 
-    mha.fmha_v3_varlen_fwd = wrap_v3
-    mha.mha_varlen_fwd = wrap_ck
+        monkeypatch.setattr(module, name, wrapper)
+
+    record(mha, "fmha_v3_varlen_fwd", "v3")
+    record(mha, "mha_varlen_fwd", "ck")
+    record(mha, "fmha_fwd_bf16_opus_varlen_fwd", "opus")
     if mha._FLYDSL_AVAILABLE:
         from aiter.ops.flydsl import fmha_kernels
 
-        real_flydsl = fmha_kernels.flydsl_mha_varlen_fwd
+        record(fmha_kernels, "flydsl_mha_varlen_fwd", "flydsl")
 
-        def wrap_flydsl(*args, **kwargs):
-            res = real_flydsl(*args, **kwargs)
-            if res is not None:
-                calls.append("flydsl")
-            return res
-
-        fmha_kernels.flydsl_mha_varlen_fwd = wrap_flydsl
-    try:
-        out = aiter.flash_attn_varlen_func(
-            q,
-            k,
-            v,
-            cu_q,
-            cu_k,
-            max_seqlen_q=max(seqlens_q),
-            max_seqlen_k=max(seqlens_k),
-            min_seqlen_q=1,
-            dropout_p=0.0,
-            softmax_scale=scale,
-            causal=True,
-            window_size=(-1, -1),
-            sink_ptr=sink,
-        )
-        torch.cuda.synchronize()
-    finally:
-        mha.fmha_v3_varlen_fwd = real_v3
-        mha.mha_varlen_fwd = real_ck
-        if mha._FLYDSL_AVAILABLE:
-            fmha_kernels.flydsl_mha_varlen_fwd = real_flydsl
-
-    route = calls[-1] if calls else "opus"
-    expect = _expected_route(use_sink, hdim_q, hdim_v, gfx)
-    assert route == expect, f"route {route}, expected {expect}"
+    out = aiter.flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        cu_q,
+        cu_k,
+        max_seqlen_q=max(seqlens_q),
+        max_seqlen_k=max(seqlens_k),
+        min_seqlen_q=1,
+        dropout_p=0.0,
+        softmax_scale=scale,
+        causal=True,
+        window_size=(-1, -1),
+        sink_ptr=sink,
+    )
+    assert calls == [_expected_route(use_sink, hdim_q, gfx)]
 
     ref_sink = _ref_varlen(q, k, v, cu_q, cu_k, True, sink, scale)
     ref_nosink = _ref_varlen(q, k, v, cu_q, cu_k, True, None, scale)
