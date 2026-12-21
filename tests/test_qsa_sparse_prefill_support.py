@@ -10,8 +10,9 @@ E4M3FNUZ (torch.float8_e4m3fnuz); other FP8 formats are rejected. Each tensor na
 device, since a module imported in the same session may set a default device. Message
 texts are written out here, not taken from the code under test.
 
-The support query (``qsa_sparse_prefill_widths``, ``qsa_sparse_prefill_supports_selection``)
-has to answer exactly what the entry accepts: gfx942 or gfx950, the widths 4T + 3,
+The support query (``qsa_sparse_prefill_available``, ``qsa_sparse_prefill_widths``,
+``qsa_sparse_prefill_supports_selection``) has to answer exactly what the entry
+accepts: FlyDSL, gfx942 or gfx950, the widths 4T + 3,
 T = 256/512/768/1024, and an int32 selection under 2**31 bytes.
 op_tests/test_flydsl_qsa_sparse_prefill.py exercises the kernels themselves.
 """
@@ -699,13 +700,11 @@ def test_without_flydsl_the_op_is_unavailable_and_every_call_has_a_problem(monke
     args = arrange(monkeypatch, Case(dict, ""))
     assert qsa.qsa_sparse_prefill_available()
     assert qsa.qsa_sparse_prefill_problem(**args) is None
-    assert qsa.can_use_flydsl_qsa_sparse_prefill(**args)
     monkeypatch.setattr(qsa, "_HAS_FLYDSL_PREFILL", False)
     assert not qsa.qsa_sparse_prefill_available()
     assert (
         qsa.qsa_sparse_prefill_problem(**args) == "QSA sparse prefill requires FlyDSL"
     )
-    assert not qsa.can_use_flydsl_qsa_sparse_prefill(**args)
     with pytest.raises(RuntimeError, match="requires FlyDSL"):
         qsa.qsa_sparse_prefill(**args)
 
@@ -755,6 +754,7 @@ def _entry_rule(rows, width):
 def test_widths_are_the_kernel_budgets_in_increasing_order(supported_gfx):
     assert op.SELECTION_WIDTHS == WIDTHS
     assert qsa.qsa_sparse_prefill_widths() == WIDTHS
+    assert qsa.qsa_sparse_prefill_available()
 
 
 @pytest.mark.parametrize("width", WIDTHS)
@@ -784,7 +784,15 @@ def test_other_gpus_support_nothing(monkeypatch, gfx):
     assert not qsa.qsa_sparse_prefill_supports_selection(8, 2051)
 
 
+@pytest.mark.parametrize("gfx", ["gfx90a", "gfx1250"])
+def test_the_op_is_unavailable_on_other_gpus_although_flydsl_imports(monkeypatch, gfx):
+    _set_gfx(monkeypatch, gfx)
+    assert qsa._HAS_FLYDSL_PREFILL
+    assert not qsa.qsa_sparse_prefill_available()
+
+
 def test_without_flydsl_nothing_is_supported(supported_gfx, monkeypatch):
     monkeypatch.setattr(qsa, "_HAS_FLYDSL_PREFILL", False)
     assert qsa.qsa_sparse_prefill_widths() == ()
     assert not qsa.qsa_sparse_prefill_supports_selection(8, 2051)
+    assert not qsa.qsa_sparse_prefill_available()

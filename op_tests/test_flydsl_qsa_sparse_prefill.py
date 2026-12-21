@@ -149,7 +149,6 @@ from aiter.ops.flydsl import qsa_sparse_prefill as flydsl_prefill
 from aiter.ops.flydsl.kernels import qsa as qsa_kernels
 from aiter.ops.flydsl.kernels.qsa import sparse_prefill_common
 from aiter.ops.qsa import (
-    can_use_flydsl_qsa_sparse_prefill,
     qsa_paged_kv_pool,
     qsa_paged_kv_slots,
     qsa_sparse_paged_gqa,
@@ -1861,9 +1860,6 @@ def test_qsa_paged_kv(case, heads):
     if kind == "record" and get_gfx_runtime() != "gfx950":
         # Interleaved rows are strided: the op reads them on gfx950 only.
         assert problem == "Strided K/V rows are supported on gfx950 only", problem
-        assert not can_use_flydsl_qsa_sparse_prefill(
-            q, pool.k, pool.v, indices, **kwargs, kv_slots=slots
-        )
         return ret
     assert problem is None, f"{case}: {problem}"
     ref = run_torch(q, k, v, indices, query_lens, prefix_lens, SCALE)

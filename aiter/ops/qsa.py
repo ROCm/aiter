@@ -423,16 +423,13 @@ def qsa_sparse_prefill_problem(
     )
 
 
-def can_use_flydsl_qsa_sparse_prefill(*args, **kwargs) -> bool:
-    """Whether ``qsa_sparse_prefill_problem`` finds no rule broken (same arguments)."""
-    return qsa_sparse_prefill_problem(*args, **kwargs) is None
-
-
 def qsa_sparse_prefill_available() -> bool:
-    """Whether the FlyDSL backend of ``qsa_sparse_prefill`` imports in this process: the
-    answer a consumer asks once. The device and each call are asked of
+    """Whether ``qsa_sparse_prefill`` can run in this process: its FlyDSL backend
+    imports and the live GPU is gfx942 or gfx950. Like ``qsa_sparse_prefill_widths()``,
+    it asks the live GPU when FlyDSL imports, and raises where the GPU cannot be probed
+    (no GPU visible, or an arch AITER does not know). Each call's operands are asked of
     ``qsa_sparse_prefill_problem``."""
-    return _HAS_FLYDSL_PREFILL
+    return bool(qsa_sparse_prefill_widths())
 
 
 def qsa_sparse_prefill_warmup(
@@ -447,8 +444,9 @@ def qsa_sparse_prefill_warmup(
     call of the caller's own per kernel-variant class, on synthetic Q and indices.
     ``run(q, indices, query_lens, prefix_lens)`` makes the call over K/V of each
     request's prefix and query tokens and returns whether it did. Returns the
-    (query_lens, prefix_lens) that ran: none where the op cannot run (FlyDSL missing,
-    see ``qsa_sparse_prefill_available``, or an architecture it does not support).
+    (query_lens, prefix_lens) that ran: none where ``qsa_sparse_prefill_available()``
+    is False (no FlyDSL, or a GPU other than gfx942 and gfx950), or for a
+    ``selection_width`` the op does not take.
 
     See ``aiter.ops.flydsl.qsa_sparse_prefill.qsa_sparse_prefill_warmup``.
     """
@@ -469,7 +467,6 @@ __all__ = [
     "FP8_DTYPE",
     "FP8_MAX",
     "PagedKVPool",
-    "can_use_flydsl_qsa_sparse_prefill",
     "qsa_cache_row_layout",
     "qsa_expand_block_indices",
     "qsa_paged_kv_pool",
