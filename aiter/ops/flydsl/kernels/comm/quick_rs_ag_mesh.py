@@ -22,15 +22,16 @@ atoms of every tile.
   It decodes its own slice from the packets it sends, so all ranks write the
   same bits.
 
-Codecs: ``int4``, ``int5``, ``int6`` (the mesh codecs, packed fp16
-arithmetic), ``int8`` (``int4`` nibble plane plus a 4-bit plane), ``bf16`` and
-``raw`` (all-gather only).
+Codecs: ``int4`` and ``int6`` (the mesh codecs, packed fp16 arithmetic),
+``int8`` (``int4`` nibble plane plus a 4-bit plane), ``bf16`` (reduce-scatter
+only) and ``raw`` (all-gather only).
 
 * ``bf16`` sends the payload bits unchanged and reduces in fp32 in rank order,
   with one rounding at the end (exact, deterministic). A dword of two
   ``0xFFFF`` NaNs is sent as ``0x7FFF7FFF`` (still two NaNs), so it is never
   the sentinel. The rank adds its own share the same way. A NaN sum is
-  written as ``0x7FC0``.
+  written as ``0x7FC0``. A gather could not undo the substitution, so the
+  exact all-gather is ``raw``.
 * ``raw`` moves bytes of any dtype bit for bit. An all-ones dword is sent as
   0 and its bit is set in an escape word (one per thread octet), which the
   reader polls with the data.
@@ -60,7 +61,9 @@ has no quantize to overlap, so it uses one barrier and the striped fanout.
 
 **Inbox.** One inbox and one colour array serve every kernel of an engine,
 whatever its op, codec or halo variant. The inbox has ``BUFFERS`` regions,
-each with one slot per (source, block), sized for the widest codec. Round
+each with one slot per (source, block), sized for the widest codec the
+engine launches (*slot_codecs*): an engine of one quantized level needs no
+room for ``raw``. Round
 ``r`` uses region ``r % BUFFERS``. A block's colour is its next round's
 region. It persists across launches, so any call sequence is legal. Slots are
 source-major, so one source's pushes into a region are consecutive slots.
@@ -94,7 +97,7 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T
 
-from ...allreduce_policy import SUPPORTED_WORLDS
+from ...collectives_shared_policy import SUPPORTED_WORLDS
 from .quick_allreduce_lamport import (
     lamport_offsets,
     lamport_packets,
@@ -145,9 +148,11 @@ from .transport import (
 
 OPS = ("rs", "ag")
 # Wire formats. ``bf16`` and ``raw`` are exact; the others are quantized.
-RS_AG_CODECS = ("bf16", "int4", "int5", "int6", "int8", "raw")
+RS_AG_CODECS = ("bf16", "int4", "int6", "int8", "raw")
 # Reduce-scatter wire formats: all but ``raw``.
 RS_CODECS = tuple(c for c in RS_AG_CODECS if c != "raw")
+# All-gather wire formats: all but ``bf16`` (see the module docstring).
+AG_CODECS = tuple(c for c in RS_AG_CODECS if c != "bf16")
 # Inbox regions; see the module docstring.
 BUFFERS = 3
 # LDS pack buffers per op. The reduce-scatter packs the next tile while the
@@ -228,22 +233,32 @@ def chunk_bytes(world_size: int, block: int) -> int:
     return rank_atoms_of(world_size) * int(block) * 16
 
 
-def slot_i32(world_size: int, block: int) -> int:
-    """i32 of one inbox slot: one slice of the widest codec's packets."""
-    widest = max(rs_ag_codec(n, block).rank_tile_i32 for n in RS_AG_CODECS)
+def slot_i32(world_size: int, block: int, codecs=RS_AG_CODECS) -> int:
+    """i32 of one inbox slot: one slice of the packets of the widest of
+    *codecs*, the codecs that share the inbox."""
+    widest = max(rs_ag_codec(n, block).rank_tile_i32 for n in codecs)
     return rank_atoms_of(world_size) * widest
 
 
-def inbox_bytes(world_size: int, grid: int, block: int) -> int:
-    return BUFFERS * int(grid) * int(world_size) * slot_i32(world_size, block) * 4
+def inbox_bytes(world_size: int, grid: int, block: int, codecs=RS_AG_CODECS) -> int:
+    slot = slot_i32(world_size, block, codecs)
+    return BUFFERS * int(grid) * int(world_size) * slot * 4
 
 
-def lds_bytes(world_size: int, block: int, codec: str, op: str = "rs") -> int:
-    """LDS bytes of one workgroup: one packet per (peer, rank-atom, pack buffer).
-    The reduce-scatter default bounds both ops."""
+def pack_buffers(op: str, prefetch: bool) -> int:
+    """LDS pack buffers of a kernel: two for the pipelined reduce-scatter,
+    else one."""
+    return PACK_BUFFERS[op] if prefetch and op == "rs" else 1
+
+
+def lds_bytes(
+    world_size: int, block: int, codec: str, op: str, prefetch: bool = False
+) -> int:
+    """LDS bytes of one workgroup: one packet per (peer, rank-atom, pack
+    buffer)."""
     c = rs_ag_codec(codec, block)
     return (
-        PACK_BUFFERS[op]
+        pack_buffers(op, prefetch)
         * (int(world_size) - 1)
         * rank_atoms_of(world_size)
         * c.rank_tile_bytes
@@ -279,6 +294,7 @@ def make_quick_rs_ag_kernel(
     own_via_codec: bool = False,
     stacked: bool = False,
     prefetch: bool = True,
+    slot_codecs=RS_AG_CODECS,
 ):
     """Build the reduce-scatter (``op="rs"``) or all-gather (``op="ag"``)
     kernel of *rank* and return its spec (``launch`` and geometry).
@@ -299,6 +315,10 @@ def make_quick_rs_ag_kernel(
     *prefetch* (reduce-scatter): pipeline the tiles of a block (see Prefetch).
     Without it each tile loads, packs, pushes and polls in turn, with one pack
     buffer.
+
+    *slot_codecs*: the codecs of every kernel that shares the inbox, *codec*
+    among them. The inbox slot is sized for the widest, so all of them must
+    pass the same set.
     """
     if op not in OPS:
         raise ValueError(f"op must be one of {OPS}, got {op!r}")
@@ -316,7 +336,12 @@ def make_quick_rs_ag_kernel(
         raise ValueError("stacked is an all-gather option")
     if op == "rs" and codec not in RS_CODECS:
         raise ValueError(f"the reduce-scatter takes {RS_CODECS}, got {codec!r}")
+    if op == "ag" and codec not in AG_CODECS:
+        raise ValueError(f"the all-gather takes {AG_CODECS}, got {codec!r}")
     check_block(block)
+    slot_codecs = tuple(sorted(set(slot_codecs)))
+    if codec not in slot_codecs:
+        raise ValueError(f"codec {codec!r} is not in slot_codecs {slot_codecs}")
     c = rs_ag_codec(codec, block)
     raw = codec == "raw"
     # Bits move unchanged: no fp16 arithmetic or conversion.
@@ -335,14 +360,15 @@ def make_quick_rs_ag_kernel(
     sector_fastest = policy["fanout"] != "peer" and world_size not in PEER_MAJOR_WORLDS
     rearm_cm = lamport_rearm_modifier(INBOX_MEMORY)
     stripes = fanout_stripes(c.n_sectors, min(8, quads_per_block // n_push))
-    slot = slot_i32(world_size, block)
+    slot = slot_i32(world_size, block, slot_codecs)
     pack_rows = n_push * rank_atoms
     prefetch = bool(prefetch) and op == "rs"
-    n_pack = PACK_BUFFERS[op] if prefetch else 1
+    n_pack = pack_buffers(op, prefetch)
     PackStorage = make_pack_storage(n_pack * pack_rows * c.rank_tile_i32)
     # Kernel symbol name; unique per variant.
     tag = (
         f"{op}_{SCALE_CODEC_TAG}_ws{world_size}_r{self_rank}_g{grid}_{codec}_b{block}"
+        + f"_s{slot}"
         + ("_ownq" if own_via_codec else "")
         + ("_stacked" if stacked else "")
         + ("_nopf" if op == "rs" and not prefetch else "")
@@ -391,8 +417,8 @@ def make_quick_rs_ag_kernel(
                 1,
             ),
         )
-        # Inbox: (region, source, block) slots sized for the widest codec,
-        # each holding this codec's rank-atom packets.
+        # Inbox: (region, source, block) slots sized for the widest of
+        # *slot_codecs*, each holding this codec's rank-atom packets.
         wire_layout = fx.make_layout(
             (BUFFERS, world_size, grid, rank_atoms, c.rank_tile_i32),
             (world_size * grid * slot, grid * slot, slot, c.rank_tile_i32, 1),
@@ -876,8 +902,8 @@ def make_quick_rs_ag_kernel(
         "block": block,
         "super_tile": 1,
         "flags_bytes": 0,
-        "data_bytes": inbox_bytes(world_size, grid, block),
-        "lds_bytes": n_pack * (world_size - 1) * rank_atoms * c.rank_tile_bytes,
+        "data_bytes": inbox_bytes(world_size, grid, block, slot_codecs),
+        "lds_bytes": lds_bytes(world_size, block, codec, op, prefetch),
         "tile_bytes": chunk_bytes(world_size, block),
         "tile_fp16": chunk_bytes(world_size, block) // 2,
         "rank_tile_bytes": c.rank_tile_bytes,

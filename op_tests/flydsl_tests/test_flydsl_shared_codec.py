@@ -47,6 +47,7 @@ from flydsl.expr.typing import Int32, Int64, Stream, T
 
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.flydsl.allreduce_policy import MAX_BLOCK
+from aiter.ops.flydsl.kernels.comm.quick_rs_ag_mesh import check_block, rs_ag_codec
 from aiter.ops.flydsl.kernels.comm.shared_codec import (
     CODECS,
     SCALE_CODEC_TAG,
@@ -101,10 +102,28 @@ def _global_i32_ptr(addr_i64):
     return fx.inttoptr(ptr_ty, addr_i64)
 
 
+def _codec(codec_name: str, block: int = BLOCK):
+    """The all-reduce codec *codec_name*, or ``int8``, which only the
+    reduce-scatter and all-gather carry (``quick_rs_ag_mesh``)."""
+    if codec_name == "int8":
+        return rs_ag_codec("int8", block)
+    return codecs_for_block(block)[codec_name]
+
+
+def _skip_unbuilt(codec_name: str, block: int) -> None:
+    """``int8`` runs only at the widths the reduce-scatter and all-gather
+    build."""
+    if codec_name == "int8":
+        try:
+            check_block(block)
+        except ValueError:
+            pytest.skip(f"the RS/AG kernels do not build block {block}")
+
+
 def make_codec_roundtrip_kernel(
     codec_name: str, via_memory: bool = True, block: int = BLOCK
 ):
-    codec = codecs_for_block(block)[codec_name]
+    codec = _codec(codec_name, block)
     PackStorage = make_pack_storage(codec.rank_tile_i32)
 
     @flyc.kernel(known_block_size=[block, 1, 1])
@@ -260,7 +279,7 @@ GROUP_ELEMS = 16
 # fraction of the true one.
 SCALE_REL_SLACK = 1.0 / 8.0
 
-CODEC_NAMES = ("int4", "int5", "int6")
+CODEC_NAMES = ("int4", "int5", "int6", "int8")
 
 
 def _payload(
@@ -306,6 +325,7 @@ def test_memory_path_matches_register_path(codec_name, block):
     pins the mapping is the accuracy set below, which grades against a group
     extremum computed in torch.
     """
+    _skip_unbuilt(codec_name, block)
     x = _payload(n_tiles=2, seed=17, block=block)
     through_lds = codec_roundtrip(x, codec_name, via_memory=True, block=block)
     in_regs = codec_roundtrip(x, codec_name, via_memory=False, block=block)
@@ -321,12 +341,13 @@ def test_memory_path_matches_register_path(codec_name, block):
 def test_error_within_analytic_bound(codec_name, block):
     """The bound has no free parameters and no block term, so a width that
     quantizes against the wrong group fails it."""
+    _skip_unbuilt(codec_name, block)
     x = _payload(n_tiles=4, seed=23, block=block)
     y = codec_roundtrip(x, codec_name, block=block)
     xg, yg = _groups(x), _groups(y)
     ext = _signed_extremum(xg).abs().clamp_min(1e-20)
     worst = float(((yg - xg).abs().max(-1).values / ext).max())
-    bound = _err_bound(CODECS[codec_name].bias)
+    bound = _err_bound(_codec(codec_name).bias)
     assert worst <= bound, f"max |err|/|ext| {worst:.4f} > {bound:.4f}"
 
 
@@ -334,6 +355,7 @@ def test_error_within_analytic_bound(codec_name, block):
 @pytest.mark.parametrize("codec_name", CODEC_NAMES)
 def test_reconstruction_stays_in_range(codec_name, block):
     """A saturating codec cannot amplify: nothing may exceed the group extremum."""
+    _skip_unbuilt(codec_name, block)
     x = _payload(n_tiles=4, seed=29, block=block)
     y = codec_roundtrip(x, codec_name, block=block)
     xg, yg = _groups(x), _groups(y)
@@ -350,6 +372,7 @@ def test_group_extremum_keeps_its_sign(codec_name, block):
     The sharpest of the mapping checks: the scale a thread reads has to be the
     one its own pair wrote, and at a new block width that is a fresh claim.
     """
+    _skip_unbuilt(codec_name, block)
     x = _payload(n_tiles=2, seed=31, block=block)
     xg, yg = _groups(x), _groups(codec_roundtrip(x, codec_name, block=block))
     idx = xg.abs().argmax(-1, keepdim=True)
@@ -360,7 +383,7 @@ def test_group_extremum_keeps_its_sign(codec_name, block):
         (torch.sign(x_ext[live]) == torch.sign(y_ext[live])).all()
     ), "Sign changed"
     rel = float(((y_ext[live] - x_ext[live]).abs() / x_ext[live].abs()).max())
-    bound = _err_bound(CODECS[codec_name].bias)
+    bound = _err_bound(_codec(codec_name).bias)
     assert rel <= bound, f"extremum moved {rel:.4f} > {bound:.4f}"
 
 
@@ -423,7 +446,7 @@ def test_nan_does_not_zero_its_group(codec_name):
     finite = x[0::4, 1:].float()
     ext = _signed_extremum(finite).abs().unsqueeze(-1)
     err = (y[0::4, 1:].float() - finite).abs()
-    bound = _err_bound(CODECS[codec_name].bias)
+    bound = _err_bound(_codec(codec_name).bias)
     assert bool((err <= ext * bound).all()), (
         f"finite values of a group with a NaN off by up to "
         f"{float((err / ext).max()):.3f} of the extremum (bound {bound:.3f})"
@@ -461,7 +484,7 @@ def test_large_extremum_does_not_clip(codec_name, ext):
     error left is the scale's rounding.
     """
     decoded = float(codec_roundtrip(_spike_group(ext), codec_name)[0])
-    bound = _err_bound(CODECS[codec_name].bias)
+    bound = _err_bound(_codec(codec_name).bias)
     assert (
         abs(decoded - ext) <= abs(ext) * bound
     ), f"{ext} decoded to {decoded}: off by more than {bound:.3f} relative"
@@ -474,7 +497,7 @@ def test_extremum_past_fp16_stays_finite(codec_name):
     The bf16 output can hold the scale's rounding of 65504 (65536), so the
     decoded value is checked against fp16's maximum with the codec's bound.
     """
-    bound = _err_bound(CODECS[codec_name].bias)
+    bound = _err_bound(_codec(codec_name).bias)
     for ext in (FP16_MAX, 1.0e6):
         decoded = float(codec_roundtrip(_spike_group(ext), codec_name)[0])
         assert math.isfinite(decoded), decoded
@@ -507,7 +530,7 @@ def test_small_extremum_survives_instead_of_zeroing(codec_name, ext):
 def test_scale_floor_keeps_the_encode_factor_in_fp16():
     """``1 / (scale * |dec_step|)`` is splat to fp16, so the floor must keep it finite."""
     for name in CODEC_NAMES:
-        c = CODECS[name]
+        c = _codec(name)
         smallest = 2.0 ** (c.scale_min_e5 - 12)
         assert 1.0 / (smallest * abs(c.dec_step)) <= FP16_MAX, name
     assert CODECS["int4"].scale_min_e5 == 0
@@ -575,6 +598,8 @@ def test_accuracy_is_block_invariant(codec_name):
     """
     rms = {}
     for block in BLOCK_WIDTHS:
+        if codec_name == "int8" and block % 128:
+            continue
         x = _payload(n_tiles=8, seed=67, block=block)
         rms[block] = float(
             (codec_roundtrip(x, codec_name, block=block).float() - x.float())

@@ -4,9 +4,10 @@
 """FlyDSL reduce-scatter and all-gather behind the communicators
 (``FlyDSLQuickRsAg``, ``AITER_FLY_RS_AG``).
 
-One spawn per world size runs every case below, in one process per rank. The
+One spawn per world size runs the cases below, in one process per rank. The
 default run (what CI runs) takes the largest world size that fits and level
-``INT4``. ``--full`` takes TP 2, 4 and 8 and every level.
+``INT4``, in one process group, without ``skew`` and the direct setup.
+``--full`` takes TP 2, 4 and 8, every level and every case.
 
 Environment setup: for each level, the rank builds the production TP group
 (``init_distributed_environment``, ``ensure_model_parallel_initialized``,
@@ -15,25 +16,24 @@ custom all-reduce on) with ``AITER_FLY_RS_AG=<level>`` and calls
 A wrapper on the engine records whether FlyDSL served each call. Each rank
 grades its own output:
 
+* ``graph``: reduce-scatter and all-gather of its result captured in one graph
+  under ``graph_capture()``, before any eager call, so the first FlyDSL launch
+  is inside the capture. Replayed on fresh inputs.
 * ``window``: payloads at both ends of each shipped window and one row below
   it. Served exactly when the window holds the payload.
 * ``rs`` / ``ag``: ``[T, H]`` along dim 0, ``[1, T, H]`` along dim 1 (only 1s
   before the split). Served. FP is bit for bit equal to the fp32 sum in rank
   order rounded once (``rs``) or ``torch.cat`` (``ag``). INT8, INT6, INT4 stay
-  within sglang ``QuickRsAg`` tolerances.
-* ``ag_raw``: int32 gather, a third of the dwords all ones (inbox sentinel).
-  Served at the RAW level, bit for bit.
+  within sglang ``QuickRsAg`` tolerances (relative L2), over the tensor and
+  over every row.
 * ``rs_misaligned`` / ``ag_misaligned``: input 2 B past a 16 B boundary.
   Served through a staged copy.
 * ``ag_nocustom``: ``all_gather(use_custom=False)``. Still served.
 * ``rs_lastdim`` / ``ag_lastdim``: split along the last dim of ``[T, H]``,
   ``T > 1``. Declined, fallback result correct.
-* ``graph``: reduce-scatter and all-gather of its result captured in one graph
-  under ``graph_capture()`` (first FlyDSL launch inside the capture), replayed
-  on fresh inputs.
-* ``parts``: ``all_gather_parts`` on the environment's object. Its RAW kernel
-  compiles at the first call when no window routes RAW. Bit for bit.
-* ``skew``: ``AITER_FLY_RS_AG`` unset on the last rank only.
+* ``parts``: ``all_gather_parts`` on the environment's object. Without a RAW
+  window its inbox has no room for RAW, and every rank refuses.
+* ``skew`` (``--full``): ``AITER_FLY_RS_AG`` unset on the last rank only.
   No rank builds, init returns, calls fall back.
 
 Windows: ``rs_ag_policy.RS_AG_POLICIES``. A level without a window at a TP
@@ -42,7 +42,7 @@ builds nothing. The spawn reports that.
 Direct setup (``FlyDSLQuickRsAg(group, level=..., max_bytes=...)``, wrapped by
 SGLang's ``QuickRsAg``): over a plain gloo group, with
 ``AITER_FLY_RS_AG`` and the window overrides set to turn the environment setup
-off. These cases run once per world size.
+off. These cases run once per world size, with ``--full``.
 
 * ``direct parts``: ``all_gather_parts`` of 1 to 4 parts of different dtypes
   and widths (packed MoE input of SGLang sequence-parallel prefill), a third of
@@ -109,6 +109,20 @@ def _rel_l2(out, ref):
     return float((out.float() - ref).norm() / ref.norm().clamp_min(1e-30))
 
 
+def _within(out, ref, tol):
+    """``(ok, err)``: relative L2 error of *out* against *ref* at most *tol*
+    over the whole tensor and over each row (last dim). *err* is the worst of
+    them; a NaN makes it inf."""
+    if out.shape != ref.shape:
+        return False, float("inf")
+    diff, ref = out.float() - ref.float(), ref.float()
+    rows = diff.reshape(-1, diff.shape[-1]).norm(dim=-1)
+    rows = rows / ref.reshape(-1, ref.shape[-1]).norm(dim=-1).clamp_min(1e-30)
+    errs = torch.cat([rows, (diff.norm() / ref.norm().clamp_min(1e-30)).view(1)])
+    err = float(errs.nan_to_num(nan=float("inf")).max())
+    return err <= tol, err
+
+
 def _grade(out, ref, level):
     """``(ok, err)``: bit for bit at FP, else within the level bound."""
     if out.shape != ref.shape:
@@ -117,8 +131,7 @@ def _grade(out, ref, level):
         ref = ref.to(out.dtype)
         bad = int((out.view(torch.int16) != ref.view(torch.int16)).sum())
         return bad == 0, float(bad)
-    err = _rel_l2(out, ref)
-    return err <= TOLERANCE[level], err
+    return _within(out, ref, TOLERANCE[level])
 
 
 def _random_bytes(shape, dtype, seed):
@@ -278,6 +291,18 @@ def _worker(*, rank, tp, init_method, level):
             y.copy_(x)
             return y
 
+        t_rs = _rows_in(windows["rs"], tp, row_bytes) if "rs" in windows else None
+        t_ag = _rows_in(windows["ag"], tp, row_bytes) if "ag" in windows else None
+        # First, before any eager call: the capture must find every kernel the
+        # setup's compile() built.
+        if t_rs is not None and t_ag is not None:
+            # A shape both windows hold, if any.
+            t = max(t_rs, t_ag)
+            if windows["rs"].contains(t * row_bytes) and windows["ag"].contains(
+                t * row_bytes
+            ):
+                rows.extend(_graph(tp_group, rank, tp, device, level, t, ran))
+
         # Window edges and one row-block below each window.
         for op, fn in (("rs", rs), ("ag", ag)):
             w = windows.get(op)
@@ -294,13 +319,11 @@ def _worker(*, rank, tp, init_method, level):
                     shape = (below, HIDDEN) if op == "rs" else (below // tp, HIDDEN)
                     fn(f"window_{op}_below", shape, 0, w.contains(below * row_bytes))
 
-        t_rs = _rows_in(windows["rs"], tp, row_bytes) if "rs" in windows else None
         if t_rs is not None:
             rs("rs", (t_rs, HIDDEN), 0, True)
             rs("rs_dim1", (1, t_rs, HIDDEN), 1, True)
             rs("rs_misaligned", (t_rs, HIDDEN), 0, True, x_of=misaligned)
             rs("rs_lastdim", (t_rs, HIDDEN), 1, False)
-        t_ag = _rows_in(windows["ag"], tp, row_bytes) if "ag" in windows else None
         if t_ag is not None:
             s = t_ag // tp
             ag("ag", (s, HIDDEN), 0, True)
@@ -309,9 +332,6 @@ def _worker(*, rank, tp, init_method, level):
             ag("ag_nocustom", (s, HIDDEN), 0, True, use_custom=False)
             # At least 2 rows: a one-row last-dim gather is the flat one.
             ag("ag_lastdim", (max(s, 2), HIDDEN), 1, False, use_custom=True)
-        t_raw = _rows_in(windows["raw"], tp, row_bytes) if "raw" in windows else None
-        if t_raw is not None:
-            ag("ag_raw", (t_raw // tp, HIDDEN // 2), 0, True, integer=True)
 
         # Row-block API of the environment's object.
         parts = [
@@ -321,22 +341,12 @@ def _worker(*, rank, tp, init_method, level):
             ]
             for r in range(tp)
         ]
-        ran.clear()
-        outs = fly.all_gather_parts(*(p.to(device) for p in parts[rank]))
-        torch.cuda.synchronize()
-        ok = all(
-            torch.equal(o.cpu(), torch.cat([p[i] for p in parts]))
-            for i, o in enumerate(outs)
+        ok = _raises(
+            lambda: fly.all_gather_parts(*(p.to(device) for p in parts[rank])),
+            "serves all-gathers at",
         )
-        record("parts", bool(ran), True, ok, 0.0 if ok else 1.0, 64 * 64 * tp)
+        record("parts", False, False, ok, 0.0 if ok else 1.0, 64 * 64 * tp)
 
-        if t_rs is not None and t_ag is not None:
-            # A shape both windows hold, if any.
-            t = max(t_rs, t_ag)
-            if windows["rs"].contains(t * row_bytes) and windows["ag"].contains(
-                t * row_bytes
-            ):
-                rows.extend(_graph(tp_group, rank, tp, device, level, t, ran))
     finally:
         _teardown(tp_group)
     return {"built": True, "windows": sorted(windows), "rows": rows}
@@ -344,6 +354,8 @@ def _worker(*, rank, tp, init_method, level):
 
 def _graph(tp_group, rank, tp, device, level, t, ran):
     """Reduce-scatter and all-gather of its result in one graph."""
+    import torch.distributed as dist
+
     from aiter.dist.parallel_state import graph_capture
 
     x = torch.empty((t, HIDDEN), dtype=torch.bfloat16, device=device)
@@ -362,6 +374,7 @@ def _graph(tp_group, rank, tp, device, level, t, ran):
         mid.fill_(float("nan"))
         out.fill_(float("nan"))
         torch.cuda.synchronize()
+        dist.barrier(group=tp_group.cpu_group)
         g.replay()
         torch.cuda.synchronize()
         total = _sum_rank_order(xs)
@@ -370,8 +383,7 @@ def _graph(tp_group, rank, tp, device, level, t, ran):
             ok_ag, err_ag = _grade(out, total, level)
         else:
             # Quantized twice: both bounds.
-            err_ag = _rel_l2(out, total)
-            ok_ag = err_ag <= 2 * TOLERANCE[level]
+            ok_ag, err_ag = _within(out, total, 2 * TOLERANCE[level])
         rows.append(
             {
                 "case": f"graph_{i}",
@@ -501,6 +513,8 @@ def _direct_worker(*, rank, tp, init_method):
                     torch.zeros((tp * DIRECT_ROWS, 16), dtype=torch.uint8),
                 ),
             )
+            # Peers still read this rank's inbox until they finish.
+            dist.barrier()
 
         top = FlyDSLQuickRsAg.MAX_BYTES
         for case, (level, max_bytes), needle in (
@@ -601,9 +615,9 @@ def _direct_capture(cls, group, rank, tp, device):
             graph.replay()
             torch.cuda.synchronize()
             total = torch.stack(fulls).float().sum(0)
-            err = float((gathered.float().cpu() - total).norm() / total.norm())
+            ok, err = _within(gathered.cpu(), total, INT4_TOLERANCE)
             ok = (
-                err < INT4_TOLERANCE
+                ok
                 and torch.equal(
                     qkv.cpu().view(torch.int16),
                     torch.cat(stacks, dim=1).view(torch.int16),
@@ -622,19 +636,22 @@ def _direct_capture(cls, group, rank, tp, device):
     return rows
 
 
-def _all_worker(*, rank, tp, init_method, init_methods, levels, skew_level, direct):
+def _all_worker(
+    *, rank, tp, init_method, init_methods, levels, skew_level, skew, direct
+):
     """Every case of one world size in one process: ``_worker`` for each of
-    *levels*, ``_skew_worker`` and, with *direct*, ``_direct_worker``. Each
-    sets up and tears down its own group, the first ``len(levels) + 1`` on their
-    own rendezvous from *init_methods*: a group set up again on the address of
-    the one just destroyed can hang in the NCCL setup. Returns
+    *levels*, with *skew* ``_skew_worker`` and with *direct* ``_direct_worker``.
+    Each sets up and tears down its own group, the first ``len(levels) + 1`` on
+    their own rendezvous from *init_methods*: a group set up again on the
+    address of the one just destroyed can hang in the NCCL setup. Returns
     ``{"levels": {level: ...}, "skew": ..., "direct": ...}``."""
     out = {"levels": {}, "skew": None, "direct": None}
     for level, addr in zip(levels, init_methods):
         out["levels"][level] = _worker(rank=rank, tp=tp, init_method=addr, level=level)
-    out["skew"] = _skew_worker(
-        rank=rank, tp=tp, init_method=init_methods[len(levels)], level=skew_level
-    )
+    if skew:
+        out["skew"] = _skew_worker(
+            rank=rank, tp=tp, init_method=init_methods[len(levels)], level=skew_level
+        )
     if direct:
         out["direct"] = _direct_worker(rank=rank, tp=tp, init_method=init_method)
     return out
@@ -699,7 +716,9 @@ def main():
                 init_methods=_rendezvous(len(levels) + 1, directory),
                 levels=levels,
                 skew_level=levels[0],
-                direct=not args.no_direct,
+                # One process group in the default run (what CI runs).
+                skew=args.full,
+                direct=args.full and not args.no_direct,
             )
         for level in levels:
             per_rank = [r["levels"][level] for r in results]
@@ -728,6 +747,8 @@ def main():
                     f"| {row['case']} | {row['nbytes']} | {row['served']} | "
                     f"{row['expect']} | {err:.4g} | {'yes' if ok else '**NO**'} |"
                 )
+        if not args.full:
+            continue
         per_rank = [r["skew"] for r in results]
         ok = not any(r["built"] for r in per_rank) and all(
             r["err"] < 1e-2 for r in per_rank

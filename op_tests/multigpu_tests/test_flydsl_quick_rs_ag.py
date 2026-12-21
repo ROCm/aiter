@@ -15,7 +15,10 @@ spawn. ``--full`` runs TP 2, 4 and 8, one spawn each.
 
 * ``rs`` -- ``reduce_scatter`` vs the fp32 sum of all ranks' inputs in rank
   order. ``FP`` must equal it rounded once to bf16, bit for bit. INT8, INT6,
-  INT4 must stay within sglang ``QuickRsAg`` test tolerances (relative L2).
+  INT4 must stay within sglang ``QuickRsAg`` test tolerances (relative L2),
+  over the tensor and over every row. The kernels move whole packets of 4 KiB:
+  a stale or misplaced one corrupts at least 2048 consecutive values, at
+  least 44% of a row here, so one bad row fails the case.
 * ``rs_int`` -- ``FP`` on integer-valued data must equal the torch sum.
 * ``ag`` -- ``all_gather``. ``FP`` must equal ``torch.cat`` of the shards bit
   for bit; INT8, INT6, INT4 within tolerances. All ranks must hold the same
@@ -34,14 +37,21 @@ spawn. ``--full`` runs TP 2, 4 and 8, one spawn each.
 * ``nan`` -- ``rs``, ``ag``, ``halo`` on inputs with a NaN in every scale
   group and with dwords of two NaNs (``0xFFFF``, the inbox sentinel) on one
   rank only. Where the reference is finite, grading is as ``rs``/``ag``: a NaN
-  costs only its own value, not its group. ``FP`` must keep every NaN. Halo
-  rows must equal their owner's bit for bit.
+  costs only its own value, not its group. ``FP`` must keep every NaN, and its
+  all-gather must equal ``torch.cat`` bit for bit, NaN payloads included.
+  Halo rows must equal their owner's bit for bit.
+* ``collide`` -- INT8 on scale groups of eight -128 then eight +127 (or
+  +112): the high plane comes out all ones, the inbox sentinel, and the
+  producer escapes it (value 0 to 110, or 111). The calls must finish, the
+  all-gather must hold the escaped values on every rank, and the
+  reduce-scatter must stay within the codec's bound.
 * ``refused`` -- engine whose ``max_bytes`` is wrong on rank 0 only. Every
   rank must raise, none hang.
 * ``seq`` -- back-to-back reduce-scatters and all-gathers in mixed order
   (repeats and RAW gathers included), no synchronization between calls, rank
-  0 late on every call, fresh input and own output per call. A slot
-  overwritten while a peer still reads it shows as a wrong answer.
+  0 late on every call, fresh input and own output per call. Every call is
+  graded. A slot overwritten while a peer still reads it shows as a wrong
+  answer.
 * ``gridcap`` -- the ``seq`` calls (rs, halo rs, ag, stacked ag, RAW ag) on a
   one-block engine (``grid_cap=1``). That block runs every tile of a call
   (hundreds of Lamport rounds): pipelined reduce-scatter at every TP, partial
@@ -140,6 +150,8 @@ STACK_N = 3
 SEQ_ITERS = 20
 # gridcap: partial last tile at every TP; whole last tile (with halo).
 GRIDCAP_SHAPES = (SHAPES[0], SHAPES[-1])
+# collide: rows per rank and hidden, whole scale groups.
+COLLIDE_SHAPE = (64, 2048)
 GRIDCAP_ROUNDS = 2
 SEQ_PATTERN = ("rs", "rs", "ag", "ag", "raw", "ag", "rs", "raw", "raw", "ag")
 LATE_CYCLES = 200_000
@@ -233,11 +245,10 @@ def _matches_but_nans(out, ref, level, tol):
     """``(ok, err)`` of *out* vs *ref* where *ref* is finite, graded as ``rs``
     and ``ag``. ``FP`` must also be NaN wherever *ref* is."""
     fin = torch.isfinite(ref)
-    err = _rel_l2(out[fin], ref[fin])
     if level == "FP":
         ok = torch.equal(out[fin], ref[fin].to(torch.bfloat16))
-        return bool(ok and torch.isnan(out[~fin]).all()), err
-    return err <= tol, err
+        return bool(ok and torch.isnan(out[~fin]).all()), _rel_l2(out[fin], ref[fin])
+    return _within(out, ref, tol, mask=fin)
 
 
 def _halo_rows_match(alls, rows, h):
@@ -269,6 +280,33 @@ def _rel_l2(out, ref):
     return float((out.float() - ref).norm() / ref.norm().clamp_min(1e-30))
 
 
+def _within(out, ref, tol, mask=None):
+    """``(ok, err)``: relative L2 error of *out* against *ref* at most *tol*
+    over the whole tensor and over each row (last dim), where *mask* (default
+    everywhere) holds. *err* is the worst of them; a NaN makes it inf."""
+    if out.shape != ref.shape:
+        return False, float("inf")
+    diff, ref = out.float() - ref.float(), ref.float()
+    if mask is not None:
+        diff, ref = diff.where(mask, 0.0), ref.where(mask, 0.0)
+    rows = diff.reshape(-1, diff.shape[-1]).norm(dim=-1)
+    rows = rows / ref.reshape(-1, ref.shape[-1]).norm(dim=-1).clamp_min(1e-30)
+    errs = torch.cat([rows, (diff.norm() / ref.norm().clamp_min(1e-30)).view(1)])
+    err = float(errs.nan_to_num(nan=float("inf")).max())
+    return err <= tol, err
+
+
+def _collide_inputs(tp, rows, hidden, device):
+    """Per-rank ``[rows, hidden]`` scale groups of eight -128 then eight +127
+    (even groups) or +112 (odd groups); see ``collide``."""
+    x = torch.empty((rows * hidden // 16, 16), dtype=torch.float32)
+    x[:, :8] = -128.0
+    x[0::2, 8:] = 127.0
+    x[1::2, 8:] = 112.0
+    x = x.view(rows, hidden).to(device=device, dtype=torch.bfloat16)
+    return [x.clone() for _ in range(tp)]
+
+
 def _large_pattern(seg_bytes, i, r, device):
     """Segment *i* of rank *r* in the large case. Bytes are never 0 (the value
     a dropped lane would store)."""
@@ -291,9 +329,13 @@ def _large_stacked(m, group, *, rank, tp, device):
     shard = torch.stack(
         [_large_pattern(seg, i, rank, device) for i in range(LARGE_N)]
     ).view(LARGE_N, 1, seg)
+    import torch.distributed as dist
+
     with m.FlyQuickRsAg(group, MAX_PAYLOAD_BYTES, device=device) as eng:
         out = eng.all_gather(shard, level=m.RAW)
         torch.cuda.synchronize()
+        # Peers still read this rank's inbox until they finish.
+        dist.barrier(group=group)
     ok = all(
         torch.equal(out[i, r], _large_pattern(seg, i, r, device))
         for i in range(LARGE_N)
@@ -311,6 +353,8 @@ def _large_stacked(m, group, *, rank, tp, device):
 def _grid_cap(eng, m, group, *, level, rank, tp, device):
     """Bit mismatches per ``GRIDCAP_SHAPES`` shape: ``gridcap`` calls on a
     one-block engine vs the same calls on *eng*."""
+    import torch.distributed as dist
+
     bad = []
     with m.FlyQuickRsAg(
         group, eng.max_bytes, level=level, device=device, grid_cap=1
@@ -347,6 +391,8 @@ def _grid_cap(eng, m, group, *, level, rank, tp, device):
                     for a, b in zip(*outs)
                 )
             )
+        # Peers still read this rank's inbox until they finish.
+        dist.barrier(group=group)
     return bad
 
 
@@ -461,9 +507,9 @@ def _verify_worker(*, rank, tp, init_method, cases):
         return all(torch.equal(got[0], g) for g in got[1:])
 
     _log("init done")
+    # The large case builds its own engine.
+    engines = {}
     try:
-        # The large case builds its own engine.
-        engines = {}
         if cases["regular"] or cases["stress"]:
             engines = {
                 name: m.FlyQuickRsAg(gloo, 1 << 30, level=level_of[name], device=device)
@@ -580,8 +626,7 @@ def _verify_worker(*, rank, tp, init_method, cases):
                     ok = torch.equal(out, want.to(torch.bfloat16))
                     err = _rel_l2(out, want)
                 else:
-                    err = _rel_l2(out, want)
-                    ok = err <= tol
+                    ok, err = _within(out, want, tol)
                 rows_out.append(
                     {
                         "case": "rs",
@@ -620,8 +665,7 @@ def _verify_worker(*, rank, tp, init_method, cases):
                     ok = torch.equal(out, want)
                     err = _rel_l2(out, want)
                 else:
-                    err = _rel_l2(out, want)
-                    ok = err <= tol
+                    ok, err = _within(out, want, tol)
                 rows_out.append(
                     {
                         "case": "ag",
@@ -656,8 +700,7 @@ def _verify_worker(*, rank, tp, init_method, cases):
                     ok = torch.equal(out, want)
                     err = _rel_l2(out, want)
                 else:
-                    err = _rel_l2(out, want)
-                    ok = err <= tol
+                    ok, err = _within(out, want, tol)
                 rows_out.append(
                     {
                         "case": "stacked",
@@ -678,11 +721,11 @@ def _verify_worker(*, rank, tp, init_method, cases):
                 ok = _halo_rows_match(alls, rows, h)
                 # Own block must be within tolerance.
                 own = out_h[h:] if rank else out_h[:rows]
-                err = _rel_l2(own, ref[lo:hi])
+                own_ok, err = _within(own, ref[lo:hi], tol)
                 if name == "FP":
                     ok &= torch.equal(own, out_n)
                 else:
-                    ok &= err <= tol
+                    ok &= own_ok
                 rows_out.append(
                     {
                         "case": "halo",
@@ -706,6 +749,11 @@ def _verify_worker(*, rank, tp, init_method, cases):
                     [x[r * rows : (r + 1) * rows] for r, x in enumerate(xn)]
                 )
                 ok_ag, err_ag = _matches_but_nans(ag, want, name, tol)
+                if name == "FP":
+                    # The exact gather keeps NaN payloads too.
+                    ok_ag = ok_ag and torch.equal(
+                        ag.view(torch.int16), want.view(torch.int16)
+                    )
                 # Run collectives first: no rank may skip one that another enters.
                 same = _same_on_all_ranks(ag.view(torch.uint8))
                 alls = [torch.empty_like(out_h) for _ in range(tp)]
@@ -753,6 +801,35 @@ def _verify_worker(*, rank, tp, init_method, cases):
                     }
                 )
 
+            if name == "INT8":
+                _log("collide INT8")
+                rows, hidden = COLLIDE_SHAPE
+                lo, hi = rank * rows, (rank + 1) * rows
+                xs = _collide_inputs(tp, rows * tp, hidden, device)
+                rs = eng.reduce_scatter(xs[rank])
+                ag = eng.all_gather(xs[rank][lo:hi].contiguous())
+                torch.cuda.synchronize()
+                # Escaped value 0 of each odd thread; every other value is
+                # exact (scale 1). Peers' shares carry the same escapes.
+                want = xs[rank].float().clone()
+                want.view(-1, 16)[0::2, 8] = 110.0
+                want.view(-1, 16)[1::2, 8] = 111.0
+                ok = _same_on_all_ranks(ag) and torch.equal(ag.float(), want)
+                # Within the INT8 bound of 1/8 + 1.05/128 of the extremum (128)
+                # per peer, plus the one bf16 rounding of the sum.
+                ref = tp * xs[rank][lo:hi].float()
+                err = float(((rs.float() - ref).abs() - ref.abs() / 256).max())
+                ok = ok and err <= (tp - 1) * 128 * (1 / 8 + 1.05 / 128)
+                rows_out.append(
+                    {
+                        "case": "collide",
+                        "level": name,
+                        "shape": (rows, hidden),
+                        "err": err,
+                        "ok": bool(ok),
+                    }
+                )
+
             # seq: back to back, rank 0 late on every call.
             rows, hidden = cases["shapes"][-1]
             full_rows = rows * tp
@@ -794,13 +871,16 @@ def _verify_worker(*, rank, tp, init_method, cases):
                             )
                         )
             torch.cuda.synchronize()
-            worst = max(_rel_l2(o, w) for o, w in zip(outs, wants))
+            # Every call against its own bound: a NaN in one must not hide
+            # behind the others.
+            graded = [_within(o, w, tol) for o, w in zip(outs, wants)]
+            worst = max(err for _, err in graded)
             if name == "FP":
                 ok = all(
                     torch.equal(o, w.to(torch.bfloat16)) for o, w in zip(outs, wants)
                 )
             else:
-                ok = worst <= tol
+                ok = all(g_ok for g_ok, _ in graded)
             ok = ok and all(torch.equal(o, w) for o, w in raws)
             rows_out.append(
                 {
@@ -827,9 +907,12 @@ def _verify_worker(*, rank, tp, init_method, cases):
                         "ok": b == 0,
                     }
                 )
+    finally:
+        # Peers still read this rank's inbox until they finish.
+        torch.cuda.synchronize()
+        dist.barrier(group=gloo)
         for eng in engines.values():
             eng.close()
-    finally:
         dist.destroy_process_group()
     return rows_out
 
@@ -1100,7 +1183,7 @@ def _bench_rows(per_rank, tp, gfx):
 
 
 def _bench(args, tps, link):
-    from aiter.jit.utils.chip_info import get_gfx
+    from aiter.jit.utils.chip_info import get_gfx_runtime
     from aiter.ops.flydsl.quick_rs_ag import FlyQuickRsAg
 
     operations = args.operation or list(OPERATIONS)
@@ -1122,7 +1205,7 @@ def _bench(args, tps, link):
             eager=args.eager,
             car=not args.no_car,
         )
-        rows += _bench_rows(per_rank, tp, get_gfx())
+        rows += _bench_rows(per_rank, tp, get_gfx_runtime())
     tables = []
     for op in operations:
         op_rows = [r for r in rows if r["operation"] == op]

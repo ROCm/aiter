@@ -850,15 +850,18 @@ def check_build_outside_capture(*, owner: str, hidden: int) -> None:
         )
 
 
-def check_launch_outside_capture(launch, *, owner: str) -> None:
+def check_launch_outside_capture(
+    launch, *, owner: str, hint: str = "call preload(hidden)"
+) -> None:
     """Raise if launching *launch* would JIT-compile it or load its module
-    inside an open HIP graph capture.
+    inside an open HIP graph capture. *hint* names what builds the kernel
+    ahead of the capture.
     """
     if not launcher_loaded(launch) and torch.cuda.is_current_stream_capturing():
         raise RuntimeError(
             f"{owner}: {kernel_symbol(launch)} is not compiled and loaded, and "
-            "neither can run under HIP graph capture; call preload(hidden) on "
-            "every rank before the capture"
+            f"neither can run under HIP graph capture; {hint} on every rank "
+            "before the capture"
         )
 
 

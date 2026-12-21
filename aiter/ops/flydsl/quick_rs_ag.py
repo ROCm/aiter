@@ -15,7 +15,9 @@ handshake (``kernels/comm/quick_rs_ag_mesh.py``).
 
 Levels:
 
-* ``FP``: exact (bf16 on the wire, fp32 sum in rank order).
+* ``FP``: exact. The reduce-scatter sends bf16 and sums in fp32 in rank
+  order. The all-gather is the ``RAW`` kernel, so every bit pattern arrives
+  unchanged, NaN payloads included.
 * ``INT8``, ``INT6``, ``INT4``: quantize each value once per call, in groups
   of 16 with an E5M2 scale.
 * ``RAW``: all-gather only. Moves the shard's bytes unchanged, any dtype.
@@ -55,6 +57,7 @@ from .comm_collectives_host_shared import (
 )
 from .kernels.comm.quick_rs_ag_mesh import (
     INBOX_MEMORY,
+    RS_CODECS,
     check_block,
     chunk_bytes,
     grain_bytes,
@@ -67,8 +70,12 @@ from .rs_ag_policy import SUPPORTED_ARCHS, SUPPORTED_LINKS
 
 FP, INT8, INT6, INT4, RAW = 0, 1, 2, 3, 4
 LEVEL_NAMES = {FP: "FP", INT8: "INT8", INT6: "INT6", INT4: "INT4", RAW: "RAW"}
-# The wire codec of each level.
+# The wire codec of each level's reduce-scatter.
 LEVEL_CODECS = {FP: "bf16", INT8: "int8", INT6: "int6", INT4: "int4", RAW: "raw"}
+# The wire codec of each level's all-gather. The exact gather moves bytes as
+# ``raw`` does: ``bf16`` sends a dword of two ``0xFFFF`` NaNs as
+# ``0x7FFF7FFF``, which a gather could not restore.
+GATHER_CODECS = {**LEVEL_CODECS, FP: "raw"}
 # Threads per workgroup.
 DEFAULT_BLOCK = 256
 _OWNER = "FlyQuickRsAg"
@@ -107,16 +114,45 @@ def _rs_variant(codec: str, num_tiles: int, grid: int, halo: bool) -> tuple:
 
 
 def _codec_of(level: int) -> str:
+    """The reduce-scatter codec of *level*."""
     if level not in LEVEL_NAMES:
         raise ValueError(f"level must be one of {sorted(LEVEL_NAMES)}, got {level!r}")
     return LEVEL_CODECS[level]
+
+
+def _gather_codec_of(level: int) -> str:
+    """The all-gather codec of *level*."""
+    _codec_of(level)
+    return GATHER_CODECS[level]
+
+
+def _max_lds_bytes(world_size: int, block: int, codec: str) -> int:
+    """LDS bytes of the largest kernel a call at *codec* can launch: the
+    pipelined reduce-scatter at a quantized codec (``_rs_prefetch``), else
+    one pack buffer (all-gathers, the exact reduce-scatter)."""
+    pipelined = codec in RS_CODECS and codec != "bf16"
+    op = "rs" if pipelined else "ag"
+    return lds_bytes(world_size, block, codec, op, prefetch=pipelined)
+
+
+def _slot_codecs(level: int, gather_levels) -> tuple[str, ...]:
+    """Codecs of every kernel an object of *level* serving the all-gathers of
+    *gather_levels* can launch. They size its inbox slots."""
+    codecs = {_gather_codec_of(lv) for lv in gather_levels}
+    codecs.add(_codec_of(level))
+    return tuple(sorted(codecs))
 
 
 class FlyQuickRsAg:
     """Reduce-scatter and all-gather of row blocks over an intra-node group.
 
     *max_bytes* bounds the full tensor of any call (reduce-scatter input,
-    all-gather output). The inbox size depends on the grid, not on it.
+    all-gather output). The inbox size depends on the grid and on the widest
+    codec the object serves, not on it.
+
+    *gather_levels* are the levels whose all-gathers the object serves besides
+    its own *level* (default: every level). Leaving out the wider ones shrinks
+    the inbox. An all-gather at a level it does not serve raises.
     """
 
     @staticmethod
@@ -143,6 +179,7 @@ class FlyQuickRsAg:
         device=None,
         grid_cap: int | None = None,
         block: int = DEFAULT_BLOCK,
+        gather_levels=None,
     ):
         self._engine = None
         self._has_launched = False
@@ -153,18 +190,21 @@ class FlyQuickRsAg:
         _validate_ipc_process_group(
             group, rank=rank, world_size=world_size, owner=_OWNER
         )
+        if gather_levels is None:
+            gather_levels = tuple(LEVEL_NAMES)
         # Share the verdict first so all ranks raise together.
         try:
             arch, link, codec = self._check_args(max_bytes, level, block)
-            if device is None:
-                device = torch.device("cuda", torch.cuda.current_device())
-            device = torch.device(device)
+            gather_levels = tuple(sorted({int(lv) for lv in gather_levels} | {level}))
+            for lv in gather_levels:
+                _codec_of(lv)
+            device, cu_count = self._check_device(device)
             error = None
-        except (ValueError, RuntimeError, TypeError) as e:
+        except (ValueError, RuntimeError, TypeError, AssertionError) as e:
             error = e
         # Ranks must agree on the inbox shape and on what a call accepts;
         # a mismatch would hang the first call.
-        mine = (max_bytes, level, block, grid_cap)
+        mine = (max_bytes, level, block, grid_cap, gather_levels)
         theirs = [None] * world_size
         dist.all_gather_object(
             theirs, (mine, None if error is None else repr(error)), group=group
@@ -176,29 +216,27 @@ class FlyQuickRsAg:
             raise RuntimeError(f"{_OWNER}: construction failed on peer ranks: {failed}")
         if any(t != mine for t, _ in theirs):
             raise ValueError(
-                f"{_OWNER}: (max_bytes, level, block, grid_cap) differ across "
-                f"ranks: {[t for t, _ in theirs]}"
+                f"{_OWNER}: (max_bytes, level, block, grid_cap, gather_levels) "
+                f"differ across ranks: {[t for t, _ in theirs]}"
             )
-        self._device_index = (
-            device.index if device.index is not None else torch.cuda.current_device()
-        )
-        self.device = torch.device("cuda", self._device_index)
+        self._device_index = device.index
+        self.device = device
         self.group = group
         self.rank = int(rank)
         self.world_size = int(world_size)
         self.max_bytes = int(max_bytes)
         self.level = int(level)
         self.block = int(block)
+        self.gather_levels = gather_levels
+        self._slot_codecs = _slot_codecs(self.level, gather_levels)
 
         with torch.cuda.device(self._device_index):
-            cu_count = self._cu_count = int(
-                torch.cuda.get_device_properties(
-                    self._device_index
-                ).multi_processor_count
-            )
+            self._cu_count = cu_count
             lds_capacity = get_lds_capacity_bytes(arch)
             requested = int(grid_cap) if grid_cap is not None else 4 * cu_count
             grid = requested
+            # Over every codec, whatever the object serves: the grid, and with
+            # it each kernel's geometry, is the same for every object.
             for c in LEVEL_CODECS.values():
                 grid = clamp_grid_cap(
                     grid,
@@ -210,7 +248,7 @@ class FlyQuickRsAg:
                     handshake="lamport",
                     codec=_RESIDENCY_CODEC[c],
                 )
-                wg_lds = lds_bytes(world_size, self.block, c)
+                wg_lds = _max_lds_bytes(world_size, self.block, c)
                 grid = min(grid, max(1, lds_capacity // wg_lds) * cu_count)
             shared = torch.tensor(grid, dtype=torch.int64)
             dist.all_reduce(shared, op=dist.ReduceOp.MIN, group=group)
@@ -228,6 +266,26 @@ class FlyQuickRsAg:
             )
         self._hints = {}
         self.chunk_bytes = chunk_bytes(world_size, self.block)
+
+    @staticmethod
+    def _check_device(device) -> tuple[torch.device, int]:
+        """``(device, cu_count)`` of *device* (default: the current one), or
+        raise if this process cannot use it. Runs before the construction
+        vote: a rank that failed later, entering the device, would leave its
+        peers waiting in the next collective."""
+        if device is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        device = torch.device(device)
+        if device.type != "cuda":
+            raise ValueError(f"device must be a CUDA device, got {device}")
+        index = (
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
+        count = torch.cuda.device_count()
+        if not 0 <= index < count:
+            raise ValueError(f"device {device} is not one of the {count} visible GPUs")
+        cu_count = int(torch.cuda.get_device_properties(index).multi_processor_count)
+        return torch.device("cuda", index), cu_count
 
     @staticmethod
     def _check_args(max_bytes, level, block) -> tuple[str, str, str]:
@@ -274,6 +332,7 @@ class FlyQuickRsAg:
                 own_via_codec=own_via_codec,
                 stacked=stacked,
                 prefetch=prefetch,
+                slot_codecs=self._slot_codecs,
             )
             self._specs[key] = spec
         return spec
@@ -291,7 +350,11 @@ class FlyQuickRsAg:
         hints = self._hints.get(spec["tag"])
         if hints is not None:
             return hints
-        check_launch_outside_capture(launch, owner=_OWNER)
+        check_launch_outside_capture(
+            launch,
+            owner=_OWNER,
+            hint="compile() the kernels the captured calls take",
+        )
         error = None
         try:
             hints = load_resident(
@@ -355,23 +418,26 @@ class FlyQuickRsAg:
 
     @staticmethod
     def _compile_variants(
-        levels, *, halo: bool, stacked: bool, reduce_scatter: bool
+        level, gather_levels, *, halo: bool, stacked: bool, reduce_scatter: bool
     ) -> list[tuple]:
         """``_spec`` arguments ``(op, codec, own_via_codec, stacked, prefetch)``
-        of every kernel ``compile`` builds."""
+        of every kernel ``compile`` builds: the all-gathers of
+        *gather_levels*, then the reduce-scatters of *level*."""
         variants = []
-        for level in levels:
-            codec = _codec_of(level)
+        for lv in gather_levels:
+            codec = _gather_codec_of(lv)
             variants.append(("ag", codec, False, False, False))
-            if reduce_scatter and level != RAW:
-                # Every reduce-scatter kernel a call can pick (``_rs_prefetch``).
-                for pf in (True, False) if codec != "bf16" else (False,):
-                    variants.append(("rs", codec, False, False, pf))
-                    if halo and codec != "bf16":
-                        variants.append(("rs", codec, True, False, pf))
             if stacked:
                 variants.append(("ag", codec, False, True, False))
-        return variants
+        if reduce_scatter:
+            codec = _codec_of(level)
+            # Every reduce-scatter kernel a call can pick (``_rs_prefetch``).
+            for pf in (True, False) if codec != "bf16" else (False,):
+                variants.append(("rs", codec, False, False, pf))
+                if halo and codec != "bf16":
+                    variants.append(("rs", codec, True, False, pf))
+        # Levels may share a kernel.
+        return list(dict.fromkeys(variants))
 
     def compile(
         self,
@@ -381,17 +447,24 @@ class FlyQuickRsAg:
         stacked: bool = False,
         reduce_scatter: bool = True,
     ) -> None:
-        """Compile and load the kernels of *levels* (default: this object's
-        level) so that a later call can be captured in a graph.
+        """Compile and load the all-gathers of *levels* (default: this
+        object's level) and this object's reduce-scatters, so that a later
+        call can be captured in a graph.
 
         *halo* adds the reduce-scatter halo variant, *stacked* the
         segment-major all-gather, and ``reduce_scatter=False`` builds
-        all-gathers only. ``RAW`` has all-gathers only. Collective: the first
-        load of each kernel is voted (``_load_checked``)."""
+        all-gathers only. Collective: the first load of each kernel is voted
+        (``_load_checked``)."""
         levels = (self.level,) if levels is None else tuple(levels)
+        for lv in levels:
+            self._check_gather_level(lv)
         stream = fx.Stream(torch.cuda.current_stream(self._device_index))
         variants = self._compile_variants(
-            levels, halo=halo, stacked=stacked, reduce_scatter=reduce_scatter
+            self.level,
+            levels,
+            halo=halo,
+            stacked=stacked,
+            reduce_scatter=reduce_scatter,
         )
         for op, c, own_q, stk, pf in variants:
             spec = self._spec(op, c, own_q, stk, pf)
@@ -410,6 +483,18 @@ class FlyQuickRsAg:
                 self._load_checked(spec, args)
 
     # ---- checks ------------------------------------------------------------
+
+    def _check_gather_level(self, level: int) -> str:
+        """The codec of an all-gather at *level*, or raise if this object
+        does not serve it."""
+        codec = _gather_codec_of(level)
+        if level not in self.gather_levels:
+            served = [LEVEL_NAMES[lv] for lv in self.gather_levels]
+            raise ValueError(
+                f"{_OWNER} serves all-gathers at {served}, not "
+                f"{LEVEL_NAMES[level]}: its inbox is sized for those"
+            )
+        return codec
 
     # A call raises only on what all ranks share: dtypes, shapes and sizes.
     # Addresses and strides are per rank, and a raise on one rank would leave
@@ -430,18 +515,29 @@ class FlyQuickRsAg:
 
     @staticmethod
     def _direct(t) -> bool:
-        """Whether the kernel can take *t* as it is."""
-        return t.is_contiguous() and int(t.data_ptr()) % 16 == 0
+        """Whether the kernel can take *t* as it is. The memory of a conjugate
+        or negative view holds the values before the conjugation or negation,
+        so those go through a fresh tensor too."""
+        return (
+            t.is_contiguous()
+            and int(t.data_ptr()) % 16 == 0
+            and not t.is_conj()
+            and not t.is_neg()
+        )
 
     @classmethod
     def _staged_input(cls, t):
-        """*t*, or a contiguous, aligned copy of it."""
+        """*t*, or a contiguous, aligned copy of its values."""
+        if cls._direct(t):
+            return t
+        t = t.resolve_conj().resolve_neg()
         return t if cls._direct(t) else t.clone(memory_format=torch.contiguous_format)
 
     @classmethod
     def _output_of(cls, inp, out):
         """*out* itself, or a fresh tensor to copy from afterwards if *out* is
-        strided, misaligned or overlaps *inp* (the kernel reads *inp* while it
+        strided, misaligned, a conjugate or negative view (``copy_`` applies
+        the view's bit), or overlaps *inp* (the kernel reads *inp* while it
         writes)."""
         a0, b0 = int(inp.data_ptr()), int(out.data_ptr())
         a1 = a0 + inp.numel() * inp.element_size()
@@ -521,7 +617,7 @@ class FlyQuickRsAg:
             with torch.cuda.stream(stream):
                 return self.all_gather(shard, out, level)
         level = self.level if level is None else int(level)
-        codec = _codec_of(level)
+        codec = self._check_gather_level(level)
         if not isinstance(shard, torch.Tensor):
             raise TypeError("shard must be a torch.Tensor")
         dtype = shard.dtype if level == RAW else torch.bfloat16

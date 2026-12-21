@@ -1044,14 +1044,10 @@ _RS_AG_ENV = "AITER_FLY_RS_AG and AITER_FLY_{RS,AG}_*"
 _GATHER_LEVELS = ("FP", "INT8", "INT6", "INT4", "RAW")
 
 
-def _direct_gather_levels(level: int) -> tuple[int, ...]:
-    """Levels besides *level* whose all-gathers the direct setup compiles:
-    every other level ``all_gather`` accepts."""
-    return tuple(
-        lv
-        for lv in (getattr(quick_rs_ag, name) for name in _GATHER_LEVELS)
-        if lv != level
-    )
+def _direct_gather_levels() -> tuple[int, ...]:
+    """Levels whose all-gathers the direct setup serves and compiles: every
+    level ``all_gather`` accepts."""
+    return tuple(getattr(quick_rs_ag, name) for name in _GATHER_LEVELS)
 
 
 class FlyDSLQuickRsAg:
@@ -1088,10 +1084,12 @@ class FlyDSLQuickRsAg:
     * Direct setup compiles every kernel a call can use: the reduce-scatters of
       the level and the all-gathers of every level. Any call can then be the
       first one inside a HIP graph capture.
-    * Environment setup compiles the kernels the windows route. A row-block
-      call the windows do not route (halo, stacked gather, another level's
-      gather) compiles on its first call, which must be outside a capture. All
-      ranks vote on that compile, so a failure on one rank raises on all.
+    * Environment setup serves the all-gathers of its level, and of RAW if
+      the policy gives RAW a window; an all-gather at another level raises.
+      Its inbox is sized for those codecs only. It compiles the kernels the
+      windows route. A row-block call the windows do not route (halo, stacked
+      gather) compiles on its first call, which must be outside a capture.
+      All ranks vote on that compile, so a failure on one rank raises on all.
 
     A strided or misaligned tensor is staged through a fresh one. Calls must
     run in the same order on every rank and must not overlap: use one stream,
@@ -1101,9 +1099,11 @@ class FlyDSLQuickRsAg:
     every rank.
     """
 
-    # Largest max_bytes of the direct setup. A stacked gather uses 32-bit output
-    # offsets; this keeps them in range.
-    MAX_BYTES = 1 << 30
+    # Largest max_bytes of the direct setup: the engine's bound, the window of a
+    # buffer descriptor (``collectives_shared_policy.MAX_PAYLOAD_BYTES``).
+    # ``test_flydsl_quick_rs_ag.py --large`` gathers a stacked block just
+    # under it.
+    MAX_BYTES = 0xFFFFFFFF
     # Most parts one ``all_gather_parts`` takes.
     MAX_PARTS = 4
 
@@ -1150,18 +1150,20 @@ class FlyDSLQuickRsAg:
 
         windows = policy.windows()
         lv = getattr(quick_rs_ag, level)
+        gather_levels = (
+            _direct_gather_levels()
+            if self.direct
+            else _rs_ag_compile_levels(lv, windows)
+        )
         error = None
         try:
             self.engine = quick_rs_ag.FlyQuickRsAg(
-                group, max_bytes, level=lv, device=device
+                group, max_bytes, level=lv, device=device, gather_levels=gather_levels
             )
             if self.direct:
-                self.engine.compile((lv,), halo=True, stacked=True)
-                self.engine.compile(
-                    _direct_gather_levels(lv), stacked=True, reduce_scatter=False
-                )
+                self.engine.compile(gather_levels, halo=True, stacked=True)
             else:
-                self.engine.compile(_rs_ag_compile_levels(lv, windows))
+                self.engine.compile(gather_levels)
         except Exception as e:
             error = e
             logger.warning(
@@ -1423,9 +1425,10 @@ class FlyDSLQuickRsAg:
                 )
         outs = []
         for part in parts:
-            # The byte view needs a contiguous part; the engine stages a
-            # misaligned one.
-            part = part.contiguous()
+            # The byte view needs a contiguous part with its values in memory
+            # (a conjugate or negative view holds them unresolved); the engine
+            # stages a misaligned one.
+            part = part.resolve_conj().resolve_neg().contiguous()
             out = part.new_empty((part.shape[0] * w, *part.shape[1:]))
             # Bytes, one row per rank: RAW moves any dtype.
             engine.all_gather(

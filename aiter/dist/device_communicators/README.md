@@ -199,16 +199,25 @@ reduce-scatters and all-gathers through the FlyDSL Lamport kernels
 `AITER_QUICK_REDUCE_QUANTIZATION`.
 
 - `FP` is exact: bf16 on the wire, an fp32 sum in rank order, rounded once.
-  `INT8`, `INT6` and `INT4` quantize bf16 data in groups of 16.
+  Its all-gather moves every bit unchanged, NaN payloads included (the RAW
+  kernel). `INT8`, `INT6` and `INT4` quantize bf16 data in groups of 16.
 - A gather of any dtype other than bf16 moves its bytes unchanged, whatever
   the level.
 - Only gfx950 over xGMI, at 2, 4 or 8 ranks.
 - `reduce_scatter_tensor` and `all_gather` take this path whatever their
-  `use_custom` argument says, when:
+  `use_custom` argument says, `use_custom=False` included, when:
   - every dim before the split dim is 1, so the split cuts the flat buffer
     into contiguous blocks (dim 0, or dim 1 of `[1, T, H]`);
   - each rank's block is a multiple of 16 bytes;
   - the payload is inside the window.
+
+  The variable is the opt-in, as `AITER_QUICK_REDUCE_QUANTIZATION` is for
+  `all_reduce`. `all_gather` defaults to `use_custom=False`, so gating on
+  `use_custom` would leave the variable without effect on plain
+  `group.all_gather(x)` calls. At `INT8`, `INT6` or `INT4` every bf16 call in
+  a window is quantized. A tensor that must stay exact, such as logits, has
+  to be gathered without the group's dispatch, e.g. with
+  `torch.distributed.all_gather_into_tensor(out, x, group=group.device_group)`.
 - Strides and addresses do not gate a call, since they can differ between
   ranks. A strided or misaligned tensor is copied first.
 - A bf16 reduce-scatter is required: other dtypes fall back.
@@ -220,14 +229,18 @@ reduce-scatters and all-gathers through the FlyDSL Lamport kernels
   the windows, in bytes. A maximum of `none` or `inf` means no limit, and a
   maximum of 0 turns the op off.
 - Every rank must set the same values. If ranks disagree, no rank builds.
+- The IPC inbox is sized for the widest wire format the communicator sends.
+  Its row-block `all_gather` therefore takes only its own level (and RAW
+  when RAW has a window).
 
 A caller that owns its row layout (e.g. SGLang sequence-parallel prefill)
 builds the same communicator without the environment:
 `FlyDSLQuickRsAg(group, device, level="INT4", max_bytes=...)`
 (`aiter.dist.device_communicators.flydsl_backends`).
 
-- `level` is `FP`, `INT8`, `INT6` or `INT4`, and `max_bytes` (at most 1 GiB) is
+- `level` is `FP`, `INT8`, `INT6` or `INT4`, and `max_bytes` (below 4 GiB) is
   the largest tensor of any call. No environment variable and no window apply.
+  The inbox is sized for every level.
 - `reduce_scatter(full, out=None, *, halo_rows=0)`, `all_gather(shard, out=None,
   *, level=None)` (plain, stacked `(n, S, H)`, or `level="RAW"` for any dtype)
   and `all_gather_parts(*parts)` raise on a call they cannot serve.
