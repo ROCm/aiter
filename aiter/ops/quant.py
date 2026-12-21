@@ -83,7 +83,8 @@ def _smoothquant_operands(
     and a strided y_scale is refused. It runs on the GPU of ``input`` and
     takes every argument as memory of that GPU, and with ``topk_ids`` it
     reads expert e's scales at ``e * n``: an argument on another device and
-    an ``x_scale`` whose rows are not n wide are refused."""
+    an ``x_scale`` that is not [experts, n] (or [experts, 1, n]) are refused.
+    It counts its rows in 32 bits: 2^31 rows or more are refused."""
     # The HIP kernel aborts the process on any other input / out dtype (or
     # takes a uint8 out for fp4), so refuse here.
     if input.dtype not in (dtypes.fp16, dtypes.bf16):
@@ -146,6 +147,11 @@ def _smoothquant_operands(
         rows = topk_ids.numel()
         if rows == 0:
             return None
+    # The kernel counts its rows in 32 bits.
+    if rows >= 2**31:
+        raise ValueError(
+            f"{name}: at most 2^31 - 1 rows are quantized in a call, got {rows}"
+        )
     # Rows of out: flat rows of n for moe (and for a 1D out), else the first n
     # elements of each last-dim row. Their elements must be adjacent and the
     # rows at least n apart (the rows of an expanded out share their memory).
@@ -186,9 +192,16 @@ def _smoothquant_operands(
         raise ValueError(
             f"{name}: x_scale must hold {n} elements, got {x_scale.numel()}"
         )
-    if topk_ids is not None and x_scale.shape[-1] != n:
+    # Expert e's scales are read at e * n: the first dim of x_scale is the
+    # experts, each with n adjacent elements.
+    if topk_ids is not None and (
+        x_scale.shape[-1] != n
+        or x_scale.dim() != 2
+        and (x_scale.dim() < 2 or x_scale.numel() != x_scale.shape[0] * n)
+    ):
         raise ValueError(
-            f"{name}: x_scale must be [experts, {n}], got {tuple(x_scale.shape)}"
+            f"{name}: x_scale must be [experts, {n}] or [experts, 1, {n}], got "
+            f"{tuple(x_scale.shape)}"
         )
     # The kernel takes dense rows a multiple of n apart and counts the rows
     # between them in 32 bits; anything else is copied.
@@ -224,7 +237,8 @@ def smoothquant_fwd(
     """Per-token smooth quant of ``input`` ([m, n], fp16 / bf16) into ``out``:
     ``input * x_scale`` ([n], fp32) quantized with one fp32 scale per row,
     written to ``y_scale`` ([m]). ``out`` is int8 or fp8 and may have padded
-    rows. Served by the HIP kernel of ``smooth_per_token_scaled_quant``."""
+    rows. Served by the HIP kernel of ``smooth_per_token_scaled_quant``, which
+    takes fewer than 2^31 rows a call."""
     operands = _smoothquant_operands("smoothquant_fwd", out, input, x_scale, y_scale)
     if operands is None:
         return
@@ -240,8 +254,9 @@ def moe_smoothquant_fwd(
     fp8) is ``input[t] * x_scale[topk_ids[t, k]]`` quantized (``x_scale``
     [experts, n], fp32), with its fp32 scale in ``y_scale``. Served by the HIP
     kernel of ``smooth_per_token_scaled_quant``, which spreads the output rows
-    over the GPU; ``moe_smooth_per_token_scaled_quant_v1`` writes the same
-    bytes but walks the slots of a token one after the other.
+    over the GPU (fewer than 2^31 of them a call);
+    ``moe_smooth_per_token_scaled_quant_v1`` writes the same bytes but walks
+    the slots of a token one after the other.
 
     An id in ``topk_ids`` ([tokens, topk], int32) is a row of ``x_scale`` and
     must be below its row count; a negative id skips its output row and

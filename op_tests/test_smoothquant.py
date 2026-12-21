@@ -335,8 +335,9 @@ def test_smoothquant_layouts():
     ``x_scale`` gives the result of its contiguous copy. Buffers too small, an
     ``out`` whose row elements are not adjacent or whose rows overlap, a
     strided ``y_scale``, an ``x_scale`` shorter than a row and, for
-    moe_smoothquant_fwd, one whose rows are not n wide or a ``topk_ids`` that
-    is not [tokens, topk] raise ValueError untouched."""
+    moe_smoothquant_fwd, one that is not [experts, n] / [experts, 1, n] or a
+    ``topk_ids`` that is not [tokens, topk] raise ValueError untouched. So do
+    2^31 rows or more (the kernel counts its rows in 32 bits)."""
     m, n, topk, expert = 6, 64, 3, 8
     rows = topk * m
     sq, moe = aiter.smoothquant_fwd, aiter.moe_smoothquant_fwd
@@ -402,7 +403,13 @@ def test_smoothquant_layouts():
         q_x = q[:1, :n].expand(rows, n)  # rows that share their memory
         cont = torch.empty((rows, n), dtype=dtypes.i8, device="cuda").view(qdtype)
         xs_narrow, xs_wide = xscale.view(-1, n // 2), xscale.view(-1, 2 * n)
+        xs_3d = xscale.view(2, -1, n)  # rows of n, but two to an entry of dim 0
         not_n_wide = f"x_scale must be [experts, {n}]"
+        # 2^31 rows and one row fewer, expanded from one row (no memory): the
+        # first is refused for its row count, the second only for its out.
+        x_31, x_31m = x[:1].expand(2**31, n), x[:1].expand(2**31 - 1, n)
+        x_25, ids_25 = x[:1].expand(2**25, n), ids[:1, :1].expand(2**25, 64)
+        ids_25m = ids[:1, :1].expand(2**25, 63)
         moe(q[:, :n], x, xscale, ids[:, :0], yc)
         ids = ids.contiguous()
         ids_3d = ids.view(2, topk, m // 2)  # m * topk ids, but not [m, topk]
@@ -426,6 +433,12 @@ def test_smoothquant_layouts():
             (f"x_scale must hold {n}", moe, cont, x, xs0[:1], ids, yc),
             (not_n_wide, moe, cont, x, xs_narrow, ids, yc),
             (not_n_wide, moe, cont, x, xs_wide, ids, yc),
+            (not_n_wide, moe, cont, x, xs_3d, ids, yc),
+            (not_n_wide, moe, cont, x, xs0, ids, yc),
+            ("at most 2^31 - 1 rows", sq, q[:m, :n], x_31, xs0, yc),
+            ("out must hold 2147483647 rows", sq, q[:m, :n], x_31m, xs0, yc),
+            ("at most 2^31 - 1 rows", moe, cont, x_25, xscale, ids_25, yc),
+            ("out must hold 2113929216 rows", moe, cont, x_25, xscale, ids_25m, yc),
             ("topk_ids must be [6, topk]", moe, cont, x, xscale, ids.view(-1), yc),
             ("topk_ids must be [6, topk]", moe, cont, x, xscale, ids[:5], yc),
             ("topk_ids must be [6, topk]", moe, cont, x, xscale, ids[..., None], yc),
