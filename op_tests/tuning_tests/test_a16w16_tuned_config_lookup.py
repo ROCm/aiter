@@ -1147,6 +1147,30 @@ class TestLegacyFlydslHgemmConfigs(unittest.TestCase):
             self.assertEqual(norm_a.data_ptr() % 16, 0)
             self.assertEqual(norm_b.data_ptr() % 16, 0)
 
+        # Misaligned contiguous and strided caller outputs are populated in place.
+        expected = torch.arange(8 * 22528, dtype=torch.bfloat16).view(8, 22528)
+        out_mis = torch.zeros(8 * 22528 + 1, dtype=torch.bfloat16)[1:].view(8, 22528)
+        out_strided = torch.zeros((8, 45056), dtype=torch.bfloat16)[:, ::2]
+        self.assertNotEqual(out_mis.data_ptr() % 16, 0)
+        self.assertFalse(out_strided.is_contiguous())
+        a_ok = torch.empty((8, 1536), dtype=torch.bfloat16)
+        b_ok = torch.empty((22528, 1536), dtype=torch.bfloat16)
+        for target_out in (out_mis, out_strided):
+            with (
+                mock.patch.object(kernels, "get_gfx_runtime", return_value="gfx950"),
+                mock.patch.object(torch.cuda, "stream", return_value=nullcontext()),
+                mock.patch.object(
+                    kernels, "gemm_a16w16_band", return_value=expected
+                ) as launch_out,
+            ):
+                ret = kernels.flydsl_hgemm(
+                    a_ok, b_ok, out=target_out, stream=stream, **cfg_22528
+                )
+                self.assertIsNone(launch_out.call_args.args[2])
+                self.assertIs(ret, target_out)
+                self.assertEqual(ret.data_ptr(), target_out.data_ptr())
+                self.assertTrue(torch.equal(ret, expected))
+
     def test_band_rejects_narrow_block_n_override_for_22528(self):
         from types import SimpleNamespace
 

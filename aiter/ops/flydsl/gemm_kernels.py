@@ -394,9 +394,18 @@ def flydsl_hgemm(
                 stream=launch_stream,
             )
     if policy == "bs":
-        # A tuned row can serve strided inputs too. Preserve the legacy
-        # public HGEMM normalization; only the device kernel requires
-        # contiguous A/B. Copies must precede its launch on the same stream.
+        # A tuned row can serve strided or misaligned inputs/outputs too.
+        # Preserve the legacy public HGEMM normalization; only the device
+        # kernel requires aligned contiguous A/B/out on the launch stream.
+        stage_out = (
+            out is not None
+            and out.shape == (a.shape[0], b.shape[0])
+            and out.dtype == a.dtype
+            and out.device == a.device
+            and (not out.is_contiguous() or out.data_ptr() % 16 != 0)
+        )
+        caller_out = out if stage_out else None
+        kernel_out = None if stage_out else out
         with torch.cuda.stream(launch_stream):
             if not a.is_contiguous():
                 a = a.contiguous()
@@ -406,10 +415,10 @@ def flydsl_hgemm(
                 b = b.contiguous()
             elif b.data_ptr() % 16:
                 b = b.clone()
-        return gemm_a16w16_band(
+        result = gemm_a16w16_band(
             a,
             b,
-            out,
+            kernel_out,
             bias,
             out_dtype,
             launch_stream,
@@ -427,6 +436,11 @@ def flydsl_hgemm(
                 "b_non_temporal": b_non_temporal,
             },
         )
+        if caller_out is not None:
+            with torch.cuda.stream(launch_stream):
+                caller_out.copy_(result)
+            return caller_out
+        return result
     if policy == RING_POLICY:
         if gfx != "gfx950":
             raise RuntimeError("The FlyDSL ring HGEMM policy supports gfx950 only")
