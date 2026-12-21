@@ -37,7 +37,9 @@ struct alignas(1) hip_fp8
   explicit HIP_FP8_DEVICE hip_fp8(_Float16 v)
       : hip_fp8(static_cast<float>(v)) {}
 
-  // Host only implementation using s/w simulation
+  // Host-only fallback uses FNUZ software simulation because the host compiler
+  // does not define device arch macros (__gfx950__/__gfx12xx__). All in-tree
+  // hip_fp8 conversions run in __device__ code.
   explicit HIP_FP8_HOST
 #else  // __HIP__MI300__ || __HIP__FP8_OCP__
   // both Host and DEVICE for other targets using s/w simulation
@@ -59,6 +61,7 @@ struct alignas(1) hip_fp8
     return __builtin_amdgcn_cvt_f32_fp8(static_cast<uint32_t>(data), 0);
   }
 
+  // Host-only fallback uses FNUZ software decoding (see host ctor note above).
   explicit inline HIP_FP8_HOST operator float() const
 #else  // __HIP__MI300__ || __HIP__FP8_OCP__
   explicit inline HIP_FP8_HOST_DEVICE operator float() const
