@@ -222,6 +222,31 @@ def test_pp_ragged_refills(pp):
     assert torch.isneginf(lse[len(rows) :]).all()
 
 
+@pytest.mark.parametrize("shift", [0, 1])
+def test_pp_prefill_id_ring(pp, shift):
+    # Exercise the workgroup vote and the unaligned path that skips it.
+    # Only the second query of a pair has invalid IDs at the ring boundary.
+    gen = torch.Generator(device="cuda").manual_seed(9601)
+    q = random_fp8((BATCH, 32, 512), gen)
+    kv = random_fp8((4096, 512), gen)
+    keys = 2048
+    idx = torch.randint(
+        len(kv),
+        (BATCH * keys + shift,),
+        device="cuda",
+        dtype=torch.int32,
+        generator=gen,
+    )[shift:]
+    rows = idx.view(BATCH, keys)
+    rows[1::4, 255::256] = -1
+    rows[1::4, 256::256] = len(kv)
+    rows[3::8, -1] = -1
+    ptr = torch.arange(BATCH + 1, device="cuda", dtype=torch.int32) * keys
+    qs, ks = scales()
+    out, lse = pp(q, kv, ptr, idx, qs, ks)
+    assert_reference(q, kv, rows, qs, ks, out, lse, sample=(0, 1, 2, 3, 510, 511))
+
+
 def test_pp_handoff_duplicate_head_fragments(pp):
     # Both 16-head QK fragments have identical inputs. A premature VALU
     # read of one score bank can pass a sampled relative-error check.

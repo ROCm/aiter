@@ -73,17 +73,26 @@ Above that limit it uses global loads with 64-bit addresses.
 The test uses the whole KV view, not the selected IDs.
 Both paths load KV directly into LDS.
 
+For prefill pairs with buffer loads, PP can copy both ID lists to LDS before the first tile.
+Both lists must start at 16-byte boundaries and have the same length.
+The length must be a multiple of 128 from 256 to 2,048.
+All eight waves check the IDs. If every ID is valid, the loop processes two tiles per iteration.
+Otherwise, both groups use a four-tile ID ring. Pairs that fail the layout checks also use this ring.
+
 ### LDS layout
 
 The offsets below are in bytes from the start of the workgroup LDS.
 
 - `0x00000`: Four 32 KiB KV slots. Each wave group uses two slots.
-- `0x20000`: Two index buffers. Each buffer holds four tiles of 64 IDs.
+- `0x20000`: Two four-tile ID rings for singles, decode and wide pairs.
 - `0x20800`: Two FP8 probability tiles (P).
 - `0x21800`: The maximum values from each wave.
 - `0x21c00`: The flags for the rescale step.
 - `0x21c10`: The statistics for the final merge.
+- `0x21d00`: Two 8 KiB ID lists for prefill pairs with buffer loads.
+  Each group can reuse the first 1 KiB of its list as a ring.
 - `0x21e00`: A temporary Q tile for singles.
+- `0x25d00`: Eight ID validity flags for the prefill pair.
 
 For pairs, each group uses its second KV slot for Q before the first refill.
 The final single-query merge reuses KV slots after the last read.
@@ -104,8 +113,9 @@ The kernel adds `5.0` to the base-2 exponent. This multiplies the probabilities 
 The rescale threshold is `8.4` because `2^8.4` is below the E4M3 maximum of 448.
 
 Decode uses the non-temporal (`nt`) hint on all KV loads.
-Prefill keeps the default cache policy because adjacent queries can reuse KV rows.
-Q, IDs, output and the merge use the default policy in both modes.
+Prefill keeps the default policy for KV because adjacent queries can reuse KV rows.
+Only the two initial vector loads per wave for the full ID lists use `nt` in prefill.
+Ring refills, Q, output and the merge use the default policy.
 
 ## Code object
 
