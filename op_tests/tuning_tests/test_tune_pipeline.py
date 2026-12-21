@@ -865,6 +865,55 @@ class TestComparePipeline(unittest.TestCase):
 
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_gradlib_fp8_compare(self):
+        """Both production benchmarks must validate per-token/channel FP8 scales."""
+        if __package__:
+            from .test_run_config import _parse_benchmark_results
+        else:
+            from test_run_config import _parse_benchmark_results
+
+        gfx = _get_gfx_runtime()
+        if gfx not in ("gfx942", "gfx950"):
+            self.skipTest("Row-wise hipBLASLt FP8 comparison requires gfx942/gfx950")
+        fp8 = "torch.float8_e4m3fn" if gfx == "gfx950" else "torch.float8_e4m3fnuz"
+        with tempfile.TemporaryDirectory() as tmp:
+            untuned = os.path.join(tmp, "untuned.csv")
+            tuned = os.path.join(tmp, "tuned.csv")
+            _write_csv(
+                untuned,
+                ["M", "N", "K", "bias", "dtype", "outdtype", "scaleAB", "bpreshuffle"],
+                [(80, 4096, 8192, False, fp8, "torch.bfloat16", True, False)],
+            )
+            script = "gradlib/gradlib/gemm_tuner.py"
+            seed = _run_tuner(script, untuned, tuned, timeout=900)
+            self.assertEqual(seed.returncode, 0, seed.stdout + seed.stderr)
+            self.assertTrue(os.path.isfile(tuned), seed.stdout + seed.stderr)
+            self.assertEqual(len(pd.read_csv(tuned)), 1)
+            result = _run_tuner(
+                script,
+                untuned,
+                tuned,
+                extra_args=["--all", "--compare", "--update_improved", "--verbose"],
+                timeout=900,
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            for label in ("Pre-tune", "Post-tune"):
+                self.assertIn(f"{label} Benchmark Results", output)
+            # The final comparison table also ends in OK. Count only the
+            # individual benchmarks (Shape | E2E(us) | Status).
+            benchmark_lines = [
+                line for line in output.splitlines() if line.count("|") == 2
+            ]
+            errors, mismatches, ok_count, skip_count = _parse_benchmark_results(
+                benchmark_lines
+            )
+            self.assertEqual(errors, [], output)
+            self.assertEqual(mismatches, [], output)
+            self.assertEqual(skip_count, 0, output)
+            self.assertEqual(ok_count, 2, output)  # pre-tune and post-tune
+            self.assertIn("Compare Report", output)
+
 
 @unittest.skipUnless(_gpu_available(), "No GPU available")
 class TestOnlineTuneE2E(unittest.TestCase):
