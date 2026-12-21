@@ -2010,10 +2010,10 @@ def main():
             (1920, 8192, 28672),
             (3072, 8192, 28672),
             # gfx950 OPUS rows reached only through the padded-M lookup
-            # (M -> tuned M, kid): small-tile 3 -> 4 (415), one-tile 65 -> 128 (13),
+            # (M -> tuned M, kid): small-tile 3 -> 4 (415), one-tile 65 -> 128 (12),
             # split-K 97 -> 112 (22), persistent 129 -> 256 (1).
             (3, 512, 4096),
-            (65, 32768, 512),
+            (65, 59136, 8192),
             (97, 51200, 5120),
             (129, 32768, 512),
         ],
