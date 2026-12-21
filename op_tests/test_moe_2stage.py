@@ -17,6 +17,7 @@ import torch.nn.functional as F
 import aiter
 from aiter import dtypes, presorted_moe
 from aiter.aot.flydsl.call_warm_up import MAX_REPLAYS_ENV
+from aiter.aot.flydsl.call_warm_up import SWITCH as CALL_WARM_UP_ENV
 from aiter.aot.flydsl.common import override_env, run_only_env
 from aiter.fhmoe_contract import FHMOE_BUFFER_MAX_BYTES
 from aiter.fused_moe import (
@@ -1014,6 +1015,12 @@ parser.add_argument(
     "--bm16-scale-boundary",
     action="store_true",
     help="Run only the deterministic BM16 tiled-scale boundary regression.",
+)
+parser.add_argument(
+    "--padded-stage1",
+    action="store_true",
+    help="Run only the padded stage-1 regression (#6565): tuned stage 1s before a "
+    "stage 2 that reads every intermediate column, with intermediate_pad.",
 )
 parser.add_argument(
     "--swiglu-limit",
@@ -2660,6 +2667,256 @@ def test_bm16_tiled_scale_boundary():
             os.environ["AITER_BF16_FP8_MOE_BOUND"] = old_moe_bound
 
 
+# gfx950 A8W4 rows, each with an intermediate_pad at which a stage 1 given the full
+# pad leaves columns unwritten that its stage 2 reads (#6565); get_2stage_cfgs
+# gives it only the columns stage 2 skips (_stage1_inter_dim_pad, and for an Opus
+# stage 1 _opus_stage1_inter_dim_pad): (model_dim, inter_dim, intermediate_pad, row).
+# Each runs as a call of _PADDED_STAGE1_CALL (token, E, topk).
+_PADDED_STAGE1_CALL = (2, 16, 4)
+_PADDED_STAGE1_CASES = (
+    # #6565's pair, dsv41_fp8_tuned_fmoe.csv: a tile_n 64 FlyDSL stage 1, which with
+    # the pad leaves trailing columns unwritten, before the v2 layout stage 2.
+    (
+        5120,
+        640,
+        64,
+        {
+            "block_m": 32,
+            "ksplit": 0,
+            "kernelName1": "flydsl_moe1_afp8_wfp4_bf16_t32x64x256_w3_gui_kw4_fp8",
+            "kernelName2": "flydsl_moe2_layout_afp8_wfp4_bf16_t32x128x128_atomic_sbm32",
+            "run_1stage": False,
+        },
+    ),
+    # dsv41_fp8fp4_tuned_fmoe.csv: an Opus stage 1 of 192-column tiles, which with the
+    # pad writes 2112 of the 2304 columns, before the v2 layout stage 2.
+    (
+        5120,
+        2304,
+        192,
+        {
+            "block_m": 64,
+            "ksplit": 0,
+            "kernelName1": "opus_moe1_afp8_wfp4_bf16_t64x384_gs_qgb3_aff32_p2_fp8",
+            "kernelName2": "flydsl_moe2_layout_afp8_wfp4_bf16_t64x256x128_atomic_sbm64",
+            "run_1stage": False,
+        },
+    ),
+    # The pairing of a dsv4_fp8fp4_tuned_fmoe.csv row (there at inter_dim 2048): a
+    # tile_n 64 FlyDSL stage 1 before CK-Tile, whose a8w4 pipeline takes no
+    # k_pad_zeros and reads all 768 columns. With pad 192 stage 1 writes 608, with
+    # 128 640; it gets 0.
+    (
+        4096,
+        768,
+        192,
+        {
+            "block_m": 32,
+            "ksplit": 0,
+            "kernelName1": "flydsl_moe1_afp8_wfp4_bf16_t32x64x256_w4_gui_kw2_fp8",
+            "kernelName2": "cktile_a8w4_bm32",
+            "run_1stage": False,
+        },
+    ),
+    # An Opus stage 1 of 192-column tiles, which no tuned table pairs this way, before
+    # CK-Tile: with pad 192 it writes 576 of the 768 columns CK-Tile reads; it gets 0.
+    (
+        4096,
+        768,
+        192,
+        {
+            "block_m": 32,
+            "ksplit": 0,
+            "kernelName1": "opus_moe1_afp8_wfp4_bf16_t32x384_gs_qgb6_stream_fp8",
+            "kernelName2": "cktile_a8w4_bm32",
+            "run_1stage": False,
+        },
+    ),
+    # The same Opus stage 1 before a v1 FlyDSL stage 2, which skips one 128-column
+    # block and reads 640 columns: with pad 192 it writes 576, and its host check
+    # rejects 128 (640 is no whole number of tiles); it gets 0 and writes all 768.
+    (
+        4096,
+        768,
+        192,
+        {
+            "block_m": 32,
+            "ksplit": 0,
+            "kernelName1": "opus_moe1_afp8_wfp4_bf16_t32x384_gs_qgb6_stream_fp8",
+            "kernelName2": "flydsl_moe2_afp8_wfp4_bf16_t32x128x128_atomic",
+            "run_1stage": False,
+        },
+    ),
+)
+
+# The torch.empty results inside fused_moe that each run of
+# test_padded_stage1_regression fills with 0xFF (the others with 0x00), and what a
+# failure under that fill means.
+_PADDED_STAGE1_FILLS = {
+    "none": (
+        "the kernels and the reference disagree even where unwritten memory is zero"
+    ),
+    "stage 1": (
+        "stage 1 leaves intermediate columns or scales unwritten that stage 2 reads"
+    ),
+    "elsewhere": (
+        "a buffer outside stage 1 is read before it is written; the stage-1 pad does "
+        "not cause this"
+    ),
+}
+
+
+@contextmanager
+def _filled_empty(nan_fill, filled, stage1_launches):
+    """Fill every torch.empty result inside the block: with 0xFF (NaN in bf16, fp8
+    e4m3fn and e8m0) those `nan_fill` selects, with 0x00 the others.
+
+    `nan_fill` is "none", "stage 1" (the results a FlyDSL or Opus stage-1 wrapper
+    allocates, its output and scales among them) or "elsewhere" (the others). The call
+    site of each 0xFF-filled result is appended to `filled`. Each stage-1 wrapper that
+    allocates adds its (kernelName, inter_dim_pad) to `stage1_launches`: the binding
+    fused_moe launched.
+    """
+    stage1_codes = {
+        aiter.fused_moe._flydsl_stage1_wrapper.__code__,
+        aiter.fused_moe._opus_a8w4_stage1_wrapper.__code__,
+    }
+    real_empty = torch.empty
+
+    def empty(*args, **kwargs):
+        tensor = real_empty(*args, **kwargs)
+        caller = frame = sys._getframe(1)
+        while frame is not None and frame.f_code not in stage1_codes:
+            frame = frame.f_back
+        in_stage1 = frame is not None
+        if in_stage1:
+            stage1_launches.add(
+                (frame.f_locals["kernelName"], int(frame.f_locals["inter_dim_pad"]))
+            )
+        nan = nan_fill != "none" and in_stage1 == (nan_fill == "stage 1")
+        if tensor.numel() and "out" not in kwargs:
+            tensor.untyped_storage().fill_(0xFF if nan else 0x00)
+            if nan:
+                path = "/".join(caller.f_code.co_filename.split(os.sep)[-2:])
+                filled.append(f"{path}:{caller.f_lineno}")
+        return tensor
+
+    torch.empty = empty
+    try:
+        yield
+    finally:
+        torch.empty = real_empty
+
+
+def test_padded_stage1_regression():
+    """A tuned stage 1 writes every intermediate column its stage 2 reads (#6565).
+
+    Each case of _PADDED_STAGE1_CASES runs through test_fmoe (weights zero in their
+    padding) three times, with every torch.empty result inside fused_moe filled
+    (_filled_empty): all with 0x00, then stage 1's with 0xFF, then the others with
+    0xFF. So the result depends on what the kernels write, not on allocator history,
+    and a failure under each fill names its own cause (_PADDED_STAGE1_FILLS). Every
+    fill of every case runs; the failures are reported together at the end.
+    """
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info("skip padded stage-1 regression on %s", get_gfx_runtime())
+        return
+    global fused_moe
+    fm = aiter.fused_moe
+    real_fused_moe, real_cfgs = fused_moe, fm.cfg_2stages
+    token, E, topk = _PADDED_STAGE1_CALL
+    failures = []
+    for model_dim, inter_dim, pad, row in _PADDED_STAGE1_CASES:
+        key = (
+            get_gfx_runtime(),
+            get_cu_num(),
+            get_padded_M(token),
+            model_dim,
+            inter_dim,
+            E,
+            topk,
+            str(aiter.ActivationType.Silu),
+            str(dtypes.bf16),
+            str(dtypes.fp8),
+            str(dtypes.fp4x2),
+            str(aiter.QuantType.per_1x32),
+            True,
+            False,
+        )
+        case = (
+            f"{row['kernelName1']} -> {row['kernelName2']}, inter_dim {inter_dim}, "
+            f"intermediate_pad {pad}"
+        )
+        for fill, meaning in _PADDED_STAGE1_FILLS.items():
+            filled, launches = [], set()
+            aiter.logger.info("padded stage-1 regression: %s, fill %s", case, fill)
+            error = None
+            try:
+                # test_fmoe calls this module's fused_moe; each call runs inside
+                # _filled_empty (a @contextmanager result is also a decorator).
+                fused_moe = _filled_empty(fill, filled, launches)(real_fused_moe)
+                fm.cfg_2stages = ({key: row}, {})
+                get_2stage_cfgs.cache_clear()
+                torch.manual_seed(0)
+                # The call warm-up replays fused_moe in a process of its own, which
+                # does not see the injected row.
+                with override_env("AITER_BF16_FP8_MOE_BOUND", "0"), override_env(
+                    CALL_WARM_UP_ENV, "0"
+                ):
+                    ret = test_fmoe(
+                        dtype=dtypes.bf16,
+                        token=token,
+                        model_dim=model_dim,
+                        inter_dim=inter_dim,
+                        E=E,
+                        topk=topk,
+                        actType=aiter.ActivationType.Silu,
+                        gateMode=GateMode.INTERLEAVE.value,
+                        qType=aiter.QuantType.per_1x32,
+                        AQDType=dtypes.fp8,
+                        WQDType=dtypes.fp4x2,
+                        use_g1u1=True,
+                        intermediate_pad=pad,
+                        strict_accuracy=True,
+                        check_aot_cache=False,
+                        disable_stage1_bias=True,
+                        disable_stage2_bias=True,
+                    )
+                assert "logits_diff" in ret, "test_fmoe returned before fused_moe"
+            except Exception as e:  # noqa: BLE001  reported below, with its cause
+                error = e
+            finally:
+                fused_moe = real_fused_moe
+                fm.cfg_2stages = real_cfgs
+                get_2stage_cfgs.cache_clear()
+                gc.collect()
+                torch.cuda.empty_cache()
+            sites = sorted(set(filled), key=filled.index)
+            aiter.logger.info(
+                "padded stage-1 regression: %s, fill %s: %s; stage 1 launched %s; "
+                "%d allocations 0xFF at %s",
+                case,
+                fill,
+                "passed" if error is None else f"failed ({error})",
+                sorted(launches),
+                len(filled),
+                sites,
+            )
+            ran_row = [name for name, _ in launches] == [row["kernelName1"]]
+            if error is None and ran_row:
+                continue
+            if not ran_row:
+                meaning = "the row's stage 1 did not run, or not alone"
+            failures.append(
+                f"{case}, fill {fill} ({len(filled)} allocations 0xFF at {sites}, "
+                f"the others 0x00), stage 1 launched as {sorted(launches)}: "
+                f"{type(error).__name__ if error else 'no error'}: {error}. "
+                f"Meaning: {meaning}."
+            )
+    assert not failures, "padded stage-1 regression failed:\n" + "\n".join(failures)
+    aiter.logger.info("moe_2stage: padded stage-1 regression passed")
+
+
 def test_output_buffer_contract():
     """Validate output identity, copy-back, validation, and compile contracts."""
     torch.manual_seed(0)
@@ -2774,11 +3031,26 @@ def test_output_buffer_contract():
     aiter.logger.info("moe_2stage: output buffer contract passed")
 
 
-def test_relu2_gate_only_regression():
-    if get_gfx_runtime() != "gfx950":
-        aiter.logger.info("skip Relu2 gate-only regression on %s", get_gfx_runtime())
-        return
-    model_dim, inter_dim, E, topk = 7168, 256, 257, 9
+import threading
+
+_RELU2_DISPATCH_TRACKING_LOCK = threading.Lock()
+
+
+@contextmanager
+def _track_ck_moe_stage1_dispatch():
+    """Monkeypatch aiter.fused_moe.ck_moe_stage1 to record dispatch calls.
+
+    Holds a process-wide lock for the duration of the patch window and
+    clears get_2stage_cfgs on both sides of it. Without the lock, a
+    concurrent same-process caller of get_2stage_cfgs with the identical
+    cache key could populate (or hit) a cache entry whose stage1 partial
+    is bound to this tracking shim instead of the real ck_moe_stage1 --
+    that entry would persist until the next cache_clear(), silently
+    routing unrelated callers through the shim. Yields the list that
+    accumulates one entry per dispatch.
+    """
+    import aiter.fused_moe as _fused_moe_mod
+
     dispatched = []
     orig_ck_moe_stage1 = ck_moe_stage1
 
@@ -2786,13 +3058,23 @@ def test_relu2_gate_only_regression():
         dispatched.append(True)
         return orig_ck_moe_stage1(*args, **kwargs)
 
-    import aiter.fused_moe as _fused_moe_mod
-
-    for token in (1, 16, 32, 64, 128):
-        dispatched.clear()
+    with _RELU2_DISPATCH_TRACKING_LOCK:
         get_2stage_cfgs.cache_clear()
         _fused_moe_mod.ck_moe_stage1 = _tracking_ck_moe_stage1
         try:
+            yield dispatched
+        finally:
+            _fused_moe_mod.ck_moe_stage1 = orig_ck_moe_stage1
+            get_2stage_cfgs.cache_clear()
+
+
+def test_relu2_gate_only_regression():
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info("skip Relu2 gate-only regression on %s", get_gfx_runtime())
+        return
+    model_dim, inter_dim, E, topk = 7168, 256, 257, 9
+    for token in (1, 16, 32, 64, 128):
+        with _track_ck_moe_stage1_dispatch() as dispatched:
             torch.manual_seed(0)
             test_fmoe(
                 dtype=torch.bfloat16,
@@ -2810,9 +3092,6 @@ def test_relu2_gate_only_regression():
                 strict_accuracy=True,
                 check_aot_cache=False,
             )
-        finally:
-            _fused_moe_mod.ck_moe_stage1 = orig_ck_moe_stage1
-            get_2stage_cfgs.cache_clear()
         assert dispatched, (
             f"{token=}: expected the legacy ck_moe_stage1 path to be used for "
             f"gate-only no-quant BF16 Relu2, but it was never dispatched"
@@ -2929,6 +3208,320 @@ def test_relu2_rejects_unsupported_quant_configs():
     )
 
 
+def test_relu2_fp16_no_quant_regression():
+    # FP16 Relu2 with q_type=No runs on legacy CK (ck_moe_stage1 +
+    # ck_moe_stage2, the f16 relu2 module) and must keep matching the torch
+    # reference. Weights are scaled by 1/sqrt(K): unscaled randn overflows
+    # FP16 in the reference itself.
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info(
+            "skip Relu2 FP16 no-quant regression on %s", get_gfx_runtime()
+        )
+        return
+    model_dim, inter_dim, E, topk = 1024, 512, 8, 2
+    dtype = dtypes.fp16
+    for token in (1, 32, 256):
+        torch.manual_seed(0)
+        x = torch.randn((token, model_dim), dtype=dtype)
+        w1 = (torch.randn((E, inter_dim, model_dim)) / model_dim**0.5).to(dtype)
+        w2 = (torch.randn((E, model_dim, inter_dim)) / inter_dim**0.5).to(dtype)
+        weights, ids = fused_topk(x, torch.randn((token, E), dtype=dtype), topk, True)
+        stage1 = torch_moe_stage1(
+            x,
+            w1,
+            w2,
+            weights,
+            ids,
+            dtype=dtype,
+            activation=aiter.ActivationType.Relu2,
+            quant_type=aiter.QuantType.No,
+            a1_scale=None,
+            w1_scale=None,
+            doweight=False,
+        )
+        ref = torch_moe_stage2(
+            stage1.view(token, topk, -1),
+            w1,
+            w2,
+            weights,
+            ids,
+            dtype=dtype,
+            quant_type=aiter.QuantType.No,
+            w2_scale=None,
+            a2_scale=None,
+            doweight=True,
+        )
+        with _track_ck_moe_stage1_dispatch() as dispatched:
+            out = fused_moe(
+                x,
+                shuffle_weight(w1, layout=(16, 16)),
+                shuffle_weight(w2, layout=(16, 16)),
+                weights,
+                ids,
+                quant_type=aiter.QuantType.No,
+                activation=aiter.ActivationType.Relu2,
+            )
+        assert dispatched, (
+            f"{token=}: expected the legacy ck_moe_stage1 path to be used for "
+            f"gate-only no-quant FP16 Relu2, but it was never dispatched"
+        )
+        assert out.dtype == dtype and torch.isfinite(out).all().item()
+        err = checkAllclose(ref, out, msg=f"Relu2 FP16 no-quant {token=}")
+        assert err < 0.01, f"{token=}: FP16 Relu2 q_type=No mismatch, {err=}"
+    aiter.logger.info("moe_2stage: Relu2 FP16 no-quant regression test passed")
+
+
+def test_relu2_rejects_mismatched_w2_dtype():
+    # Relu2 q_type=No runs on legacy CK, which picks both stages' kernel
+    # modules from w1.dtype; a BF16 w1 with an FP16 w2 would have w2's bits
+    # read as BF16 (wrong output, no error), so fused_moe_2stages rejects it
+    # before any launch.
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info(
+            "skip Relu2 mismatched-w2-dtype rejection on %s", get_gfx_runtime()
+        )
+        return
+    token, model_dim, inter_dim, E, topk = 4, 64, 128, 2, 1
+    try:
+        fused_moe_2stages(
+            torch.randn((token, model_dim), dtype=dtypes.bf16),
+            torch.randn((E, inter_dim, model_dim), dtype=dtypes.bf16),
+            torch.randn((E, model_dim, inter_dim), dtype=dtypes.fp16),
+            topk,
+            torch.arange(token, dtype=dtypes.i32),
+            torch.ones(token, dtype=dtypes.fp32),
+            torch.zeros(token, dtype=dtypes.i32),
+            torch.tensor([token], dtype=dtypes.i32),
+            torch.empty((token, model_dim), dtype=dtypes.bf16),
+            False,
+            32,
+            activation=aiter.ActivationType.Relu2,
+            quant_type=aiter.QuantType.No,
+        )
+        raise AssertionError(
+            "expected NotImplementedError for Relu2 q_type=No with "
+            "mismatched w1/w2 dtype, none raised"
+        )
+    except NotImplementedError as e:
+        # Pin to the guard's own message, not just its exception type: a
+        # future NotImplementedError raised earlier in fused_moe_2stages
+        # (for an unrelated reason) must not let this test pass without
+        # actually exercising the w2 guard (see aiter-bot review on #9818).
+        assert "requires w2.dtype == w1.dtype" in str(
+            e
+        ), f"expected the w2.dtype mismatch guard's message, got: {e!r}"
+    aiter.logger.info("moe_2stage: Relu2 mismatched-w2-dtype rejection test passed")
+
+
+def test_relu2_rejects_mismatched_w2_dtype_per_tensor():
+    # Same hole as test_relu2_rejects_mismatched_w2_dtype, but for q_type=
+    # per_Tensor: get_2stage_cfgs's FP8 guard only checks q_dtype_a/
+    # q_dtype_w (both derived from w1/hidden_states), never w2, and the
+    # legacy CK stage 2 lookup also keys its kernel module off w1.dtype
+    # alone. An FP8 w1 with a mismatched BF16 w2 would have w2's bits read
+    # as FP8 (wrong output, no error) without this check.
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info(
+            "skip Relu2 per_Tensor mismatched-w2-dtype rejection on %s",
+            get_gfx_runtime(),
+        )
+        return
+    token, model_dim, inter_dim, E, topk = 4, 64, 128, 2, 1
+    try:
+        fused_moe_2stages(
+            torch.randn((token, model_dim)).to(dtypes.fp8),
+            torch.randn((E, inter_dim, model_dim)).to(dtypes.fp8),
+            torch.randn((E, model_dim, inter_dim), dtype=dtypes.bf16),
+            topk,
+            torch.arange(token, dtype=dtypes.i32),
+            torch.ones(token, dtype=dtypes.fp32),
+            torch.zeros(token, dtype=dtypes.i32),
+            torch.tensor([token], dtype=dtypes.i32),
+            torch.empty((token, model_dim), dtype=dtypes.bf16),
+            False,
+            32,
+            activation=aiter.ActivationType.Relu2,
+            quant_type=aiter.QuantType.per_Tensor,
+            q_dtype_a=dtypes.fp8,
+            q_dtype_w=dtypes.fp8,
+        )
+        raise AssertionError(
+            "expected NotImplementedError for Relu2 q_type=per_Tensor with "
+            "mismatched w1/w2 dtype, none raised"
+        )
+    except NotImplementedError as e:
+        # See the q_type=No sibling test: pin to the guard's message so a
+        # future earlier NotImplementedError can't mask a broken guard.
+        assert "requires w2.dtype == w1.dtype" in str(
+            e
+        ), f"expected the w2.dtype mismatch guard's message, got: {e!r}"
+    aiter.logger.info(
+        "moe_2stage: Relu2 per_Tensor mismatched-w2-dtype rejection test passed"
+    )
+
+
+def test_swiglu_rejects_mismatched_w2_dtype():
+    # Same w1.dtype-only dispatch hazard as the Relu2 tests above, but for a
+    # gated activation: the guard in fused_moe_2stages is activation-agnostic
+    # (q_type=No/per_Tensor pick stage 2's kernel module from w1.dtype alone,
+    # for every activation), so Swiglu with a mismatched w2 must be rejected
+    # too. See aiter-bot finding on #9818.
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info(
+            "skip Swiglu mismatched-w2-dtype rejection on %s", get_gfx_runtime()
+        )
+        return
+    token, model_dim, inter_dim, E, topk = 4, 64, 128, 2, 1
+    try:
+        fused_moe_2stages(
+            torch.randn((token, model_dim), dtype=dtypes.bf16),
+            torch.randn((E, inter_dim, model_dim), dtype=dtypes.bf16),
+            torch.randn((E, model_dim, inter_dim), dtype=dtypes.fp16),
+            topk,
+            torch.arange(token, dtype=dtypes.i32),
+            torch.ones(token, dtype=dtypes.fp32),
+            torch.zeros(token, dtype=dtypes.i32),
+            torch.tensor([token], dtype=dtypes.i32),
+            torch.empty((token, model_dim), dtype=dtypes.bf16),
+            False,
+            32,
+            activation=aiter.ActivationType.Swiglu,
+            quant_type=aiter.QuantType.No,
+        )
+        raise AssertionError(
+            "expected NotImplementedError for Swiglu q_type=No with "
+            "mismatched w1/w2 dtype, none raised"
+        )
+    except NotImplementedError as e:
+        assert "requires w2.dtype == w1.dtype" in str(
+            e
+        ), f"expected the w2.dtype mismatch guard's message, got: {e!r}"
+    aiter.logger.info("moe_2stage: Swiglu mismatched-w2-dtype rejection test passed")
+
+
+def test_per_token_rejects_mismatched_w2_dtype():
+    # Widened guard check: fused_moe_2stages's w1/w2 dtype guard now covers
+    # every quant type except per_1x32 (not just No/per_Tensor), since
+    # get_2stage_cfgs keys its stage 2 kernel module on q_dtype_w (derived
+    # from w1.dtype) for every quant type. An i8 w1 with a mismatched fp8 w2
+    # under per_Token must be rejected the same way. See aiter-bot finding
+    # on #9818.
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info(
+            "skip per_Token mismatched-w2-dtype rejection on %s", get_gfx_runtime()
+        )
+        return
+    token, model_dim, inter_dim, E, topk = 4, 64, 128, 2, 1
+    try:
+        fused_moe_2stages(
+            torch.randn((token, model_dim), dtype=dtypes.bf16),
+            (torch.randn((E, inter_dim, model_dim)) * 10).to(dtypes.i8),
+            torch.randn((E, model_dim, inter_dim)).to(dtypes.fp8),
+            topk,
+            torch.arange(token, dtype=dtypes.i32),
+            torch.ones(token, dtype=dtypes.fp32),
+            torch.zeros(token, dtype=dtypes.i32),
+            torch.tensor([token], dtype=dtypes.i32),
+            torch.empty((token, model_dim), dtype=dtypes.bf16),
+            False,
+            32,
+            activation=aiter.ActivationType.Silu,
+            quant_type=aiter.QuantType.per_Token,
+            q_dtype_a=dtypes.i8,
+            q_dtype_w=dtypes.i8,
+        )
+        raise AssertionError(
+            "expected NotImplementedError for per_Token with mismatched "
+            "w1/w2 dtype, none raised"
+        )
+    except NotImplementedError as e:
+        assert "requires w2.dtype == w1.dtype" in str(
+            e
+        ), f"expected the w2.dtype mismatch guard's message, got: {e!r}"
+    aiter.logger.info("moe_2stage: per_Token mismatched-w2-dtype rejection test passed")
+
+
+def test_dp_shared_expert_rejects_mismatched_w2_dtype():
+    # fused_moe_dp_shared_expert.fused_moe_dp_share_expert had no w1/w2
+    # dtype guard at all -- its get_2stage_cfgs shares the exact same
+    # w1.dtype-keyed stage 2 dispatch hazard as fused_moe.py's
+    # fused_moe_2stages. See aiter-bot finding on #9818.
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info(
+            "skip dp_shared_expert mismatched-w2-dtype rejection on %s",
+            get_gfx_runtime(),
+        )
+        return
+    from aiter.fused_moe_dp_shared_expert import fused_moe_dp_share_expert
+
+    E, model_dim, inter_dim = 2, 64, 128
+    w1 = torch.randn((E, inter_dim, model_dim), dtype=dtypes.bf16)
+    w2 = torch.randn((E, model_dim, inter_dim), dtype=dtypes.fp16)
+    x = torch.randn((4, model_dim), dtype=dtypes.bf16)
+    try:
+        fused_moe_dp_share_expert(
+            x,
+            w1,
+            w2,
+            activation=aiter.ActivationType.Silu,
+            quant_type=aiter.QuantType.No,
+        )
+        raise AssertionError(
+            "expected NotImplementedError for dp_shared_expert with "
+            "mismatched w1/w2 dtype, none raised"
+        )
+    except NotImplementedError as e:
+        assert "requires w2.dtype == w1.dtype" in str(
+            e
+        ), f"expected the w2.dtype mismatch guard's message, got: {e!r}"
+    aiter.logger.info(
+        "moe_2stage: dp_shared_expert mismatched-w2-dtype rejection test passed"
+    )
+
+
+def test_per_1x32_rejects_mismatched_w2_dtype():
+    # per_1x32 was excluded from the guard on the claim that cktile_moe_gemm2
+    # validates w2's dtype directly in C++ and fails loudly. That's only
+    # true for the a16w4 branch: the fp8-activation branch
+    # (moe_cktile2stages.cu:519-531) has no catch-all for a mismatched
+    # WQ.dtype and silently returns Y untouched. per_1x32 is now covered by
+    # the same guard as every other quant type. See aiter-bot finding on
+    # #9818.
+    if get_gfx_runtime() != "gfx950":
+        aiter.logger.info(
+            "skip per_1x32 mismatched-w2-dtype rejection on %s", get_gfx_runtime()
+        )
+        return
+    token, model_dim, inter_dim, E, topk = 4, 64, 128, 2, 1
+    w1_raw = torch.randint(0, 255, (E, inter_dim * 2, model_dim), dtype=torch.uint8)
+    w1 = w1_raw.view(dtypes.fp4x2)
+    try:
+        fused_moe_2stages(
+            torch.randn((token, model_dim), dtype=dtypes.bf16),
+            w1,
+            torch.randn((E, model_dim, inter_dim)).to(dtypes.fp8),
+            topk,
+            torch.arange(token, dtype=dtypes.i32),
+            torch.ones(token, dtype=dtypes.fp32),
+            torch.zeros(token, dtype=dtypes.i32),
+            torch.tensor([token], dtype=dtypes.i32),
+            torch.empty((token, model_dim), dtype=dtypes.bf16),
+            True,
+            32,
+            activation=aiter.ActivationType.Silu,
+            quant_type=aiter.QuantType.per_1x32,
+        )
+        raise AssertionError(
+            "expected NotImplementedError for per_1x32 with mismatched "
+            "w1/w2 dtype, none raised"
+        )
+    except NotImplementedError as e:
+        assert "requires w2.dtype == w1.dtype" in str(
+            e
+        ), f"expected the w2.dtype mismatch guard's message, got: {e!r}"
+    aiter.logger.info("moe_2stage: per_1x32 mismatched-w2-dtype rejection test passed")
+
+
 def test_relu2_fp8_per_tensor_regression():
     if get_gfx_runtime() != "gfx950":
         aiter.logger.info(
@@ -2936,15 +3529,6 @@ def test_relu2_fp8_per_tensor_regression():
         )
         return
     model_dim, inter_dim, E, topk = 1024, 2688, 512, 22
-    dispatched = []
-    orig_ck_moe_stage1 = ck_moe_stage1
-
-    def _tracking_ck_moe_stage1(*args, **kwargs):
-        dispatched.append(True)
-        return orig_ck_moe_stage1(*args, **kwargs)
-
-    import aiter.fused_moe as _fused_moe_mod
-
     scale_modes = {
         "dynamic": {},
         "static": {
@@ -2952,13 +3536,9 @@ def test_relu2_fp8_per_tensor_regression():
             "static_a2_scale": torch.tensor([150.0], dtype=torch.float32),
         },
     }
-
     for scale_mode, scale_kwargs in scale_modes.items():
         for token in (1, 16, 32, 64, 128):
-            dispatched.clear()
-            get_2stage_cfgs.cache_clear()
-            _fused_moe_mod.ck_moe_stage1 = _tracking_ck_moe_stage1
-            try:
+            with _track_ck_moe_stage1_dispatch() as dispatched:
                 torch.manual_seed(0)
                 test_fmoe(
                     dtype=torch.bfloat16,
@@ -2978,9 +3558,6 @@ def test_relu2_fp8_per_tensor_regression():
                     check_aot_cache=False,
                     **scale_kwargs,
                 )
-            finally:
-                _fused_moe_mod.ck_moe_stage1 = orig_ck_moe_stage1
-                get_2stage_cfgs.cache_clear()
             assert dispatched, (
                 f"{scale_mode=} {token=}: expected ck_moe_stage1 to be dispatched "
                 f"for static per-tensor FP8 Relu2 at the production "
@@ -3827,6 +4404,8 @@ _case_iters = []
 test_route_workspace_token_capacity()
 if args.bm16_scale_boundary:
     test_bm16_tiled_scale_boundary()
+elif args.padded_stage1:
+    test_padded_stage1_regression()
 else:
     test_output_buffer_contract()
     test_swiglu_limit_guards()
@@ -3836,11 +4415,19 @@ else:
     run_plain_fp8_limit_cases()
     test_relu2_gate_only_regression()
     test_relu2_rejects_unsupported_quant_configs()
+    test_relu2_fp16_no_quant_regression()
+    test_relu2_rejects_mismatched_w2_dtype()
+    test_relu2_rejects_mismatched_w2_dtype_per_tensor()
+    test_swiglu_rejects_mismatched_w2_dtype()
+    test_per_token_rejects_mismatched_w2_dtype()
+    test_dp_shared_expert_rejects_mismatched_w2_dtype()
+    test_per_1x32_rejects_mismatched_w2_dtype()
     test_relu2_fp8_per_tensor_regression()
     test_relu2_stage1_rejects_unsafe_args()
     test_swiglu_mxfp4_nonsplit_nobias_dispatch()
     test_swiglu_mxfp4_untagged_layout_dispatch()
     test_swiglu_oai_flat_dispatch()
+    test_padded_stage1_regression()
     # Skip unrelated tuned-CSV validation for an explicit CLI quant sweep.
     if not args.no_flydsl_csv and args.quant is None:
         _csv_cases = _iter_csv_cases()

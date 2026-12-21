@@ -19,6 +19,22 @@ from .common import (
 _K_OUTER_MAX_TILES = 4
 
 
+def uses_k_outer(alg, block_m, weight_quant_type, K, N, down_n_split) -> bool:
+    """A 16-row block-scale Down with a long K whose workgroup owns at most
+    _K_OUTER_MAX_TILES 64-column tiles loops over K outside its columns and holds
+    the activations and weights of one 128-wide K block at a time (otherwise every
+    weight of a 64-column tile is loaded ahead of its MFMAs and the activations of
+    the whole K stay in registers)."""
+    return (
+        alg == "prefill_1x4"
+        and block_m == 16
+        and weight_quant_type == "per_1x128"
+        and K > 512
+        and K % 512 == 0
+        and (N // 64) // down_n_split <= _K_OUTER_MAX_TILES
+    )
+
+
 def compile_moe_gemm2(
     *,
     N,
@@ -179,18 +195,8 @@ def compile_moe_gemm2(
     elif weight_dtype == "fp8":
         weight_dtype = fx.Float8E4M3FNUZ
 
-    # A 16-row block-scale Down with a long K whose workgroup owns at most
-    # _K_OUTER_MAX_TILES 64-column tiles loops over K outside its columns and
-    # holds the activations and weights of one 128-wide K block at a time
-    # (otherwise every weight of a 64-column tile is loaded ahead of its MFMAs
-    # and the activations of the whole K stay in registers).
-    k_outer = (
-        alg == "prefill_1x4"
-        and BLOCK_TILE_SIZE_M == 16
-        and weight_quant_type == "per_1x128"
-        and K > 512
-        and K % 512 == 0
-        and (N // 64) // down_n_split <= _K_OUTER_MAX_TILES
+    k_outer = uses_k_outer(
+        alg, BLOCK_TILE_SIZE_M, weight_quant_type, K, N, down_n_split
     )
 
     TensorWithIndex, _read_sorted_index, gemm_splitk = make_gemm_helpers(

@@ -912,14 +912,34 @@ def test_fork_pool_workers_inherit_a_frozen_heap_and_the_parent_gets_it_back():
 
     from aiter.aot.flydsl import common
 
-    assert gc.get_freeze_count() == 0
+    # What a full collection leaves frozen with nothing frozen by a caller: not
+    # 0 on CPython 3.12, which moves the immortal objects it tracks there.
+    own = int(
+        subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-c",
+                "import gc; gc.collect(); print(gc.get_freeze_count())",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    gc.collect()
+    if gc.get_freeze_count() > own:
+        pytest.skip("this process froze objects of its own")
     with mock.patch.object(common, "get_max_workers", return_value=2):
         results = common.run_jobs_parallel(
             _collects_and_reports, [{"kernel_name": "k"}] * 3
         )
     assert [r["compile_time"] for r in results] == [0.0] * 3
-    assert all(r["frozen"] > 0 for r in results)
-    assert gc.get_freeze_count() == 0
+    assert all(r["frozen"] > own for r in results)
+    gc.collect()
+    assert gc.get_freeze_count() == own
+    assert common._frozen_by_the_interpreter() == own
 
 
 def test_fork_pool_leaves_a_caller_s_frozen_heap_frozen():
@@ -945,8 +965,9 @@ def test_only_a_fork_pool_freezes_or_takes_the_fork_budget():
 
     from aiter.aot.flydsl import common
 
+    frozen = gc.get_freeze_count()
     with common._lean_fork_parent("forkserver"):
-        assert gc.get_freeze_count() == 0
+        assert gc.get_freeze_count() == frozen
     with (
         mock.patch.object(common, "get_fork_worker_count_for", return_value=9),
         mock.patch.object(common, "get_worker_count_for", return_value=4),
@@ -1420,10 +1441,8 @@ def test_run_aot_reports_a_module_whose_jobs_could_not_be_collected(
 def test_chunk_gated_delta_h_disk_key_ignores_aiter_num_xcds(monkeypatch):
     # Replay sets AITER_NUM_XCDS and inference leaves it unset; the XCD count is
     # already keyed by the factory's num_xcds argument.
-    from aiter.ops.flydsl import (
-        aot_cache,
-        linear_attention_prefill_kernels,  # noqa: F401
-    )
+    from aiter.aot.flydsl import aot_cache
+    from aiter.ops.flydsl import linear_attention_prefill_kernels  # noqa: F401
 
     cache = aot_cache._CACHES["chunk_gated_delta_h"]
     key = (128, 128, 64, 64, 8, 4, True, False, True, True, False, True, True)
@@ -1435,8 +1454,7 @@ def test_chunk_gated_delta_h_disk_key_ignores_aiter_num_xcds(monkeypatch):
 
 
 def test_blocked_replay_exports_the_carry_kernel(monkeypatch, tmp_path):
-    from aiter.aot.flydsl import chunk_gdn_blocked
-    from aiter.ops.flydsl import aot_cache
+    from aiter.aot.flydsl import aot_cache, chunk_gdn_blocked
 
     seen = []
     real = aot_cache.FlyDSLAotCache._prebuild

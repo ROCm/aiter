@@ -25,6 +25,7 @@ from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.common import (
     UNREAD_SCALE,
     launch_compiled,
 )
+from aiter.ops.flydsl.kernels.moe_gemm_2stage.gfx9_fp8.gemm2 import uses_k_outer
 from aiter.ops.flydsl.kernels.tensor_shim import current_stream_arg
 from aiter.ops.moe_limits import require_swiglustep_limit
 
@@ -359,6 +360,23 @@ class Config:
             and self.BLOCK_M * problem.inter_dim % 4096 != 0
         ):
             return "FP8 default Down requires BLOCK_M*inter_dim divisible by 4096"
+        if (
+            self.use_prefill
+            and self.default_down
+            and problem.quant_type != "no"
+            # The Down's LDS holds BLOCK_M rows of the whole K (or its bf16 output
+            # staging if larger), except where `k_outer` holds one 128-wide K block.
+            and not uses_k_outer(
+                "prefill_1x4",
+                self.BLOCK_M,
+                problem.quant_type,
+                problem.inter_dim,
+                problem.model_dim,
+                _down_n_split(self, problem),
+            )
+            and max(self.BLOCK_M * problem.inter_dim, 4 * self.BLOCK_M * 64) > 64 * 1024
+        ):
+            return "FP8 default Down exceeds the 64 KiB LDS capacity"
         if self.use_prefill and problem.gateup_dim % self.BLOCK_N != 0:
             return (
                 f"gateup_dim={problem.gateup_dim} is not divisible by "
@@ -573,17 +591,17 @@ def _check_block_scales(w1_shape, s1_shape, s1_dtype, w2_shape, s2_shape, s2_dty
             )
 
 
-def default_config(token: int) -> str:
+def default_config(token: int, prefill: bool = False) -> str:
     """Config for a token bucket with no tuned row: the batch-1 kernels at 2
     tokens, the 16-row split-K decode tiles to 16, the 128-wide ones to 256 and
-    the prefill pipeline above."""
+    the prefill pipeline above (at any token count with ``prefill``)."""
+    if prefill or token > 256:
+        return Config(64, 128, 128, True).to_string()
     if token == 2:
         return Config(16, 16, 16, False, use_batch1_algorithm=True).to_string()
     if token <= 16:
         return Config(16, 16, 16, False).to_string()
-    if token <= 256:
-        return Config(16, 128, 64, False).to_string()
-    return Config(64, 128, 128, True).to_string()
+    return Config(16, 128, 64, False).to_string()
 
 
 def get_tune_space():
