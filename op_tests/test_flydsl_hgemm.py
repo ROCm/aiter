@@ -46,6 +46,10 @@ SEED = 0
 # (m, n, k, block_m, block_n, block_k, stages, split_k, m_waves, n_waves, k_waves,
 #  group_m, hti)
 _TUNED = [
+    # Group-M below, at, and above the 256-workgroup XCD remap threshold.
+    (384, 1152, 1024, 128, 128, 64, 2, 1, 2, 4, 1, 8, False),
+    (2048, 2048, 1024, 128, 128, 64, 2, 1, 2, 4, 1, 8, False),
+    (2176, 2176, 1024, 128, 128, 64, 2, 1, 2, 4, 1, 8, False),
     (8, 4096, 4096, 16, 16, 256, 4, 1, 1, 1, 2, 4, False),
     (16, 4096, 4096, 16, 16, 256, 4, 1, 1, 1, 2, 4, False),
     (32, 4096, 4096, 16, 32, 256, 4, 1, 1, 2, 2, 4, False),
@@ -80,8 +84,35 @@ _TUNED = [
     (800, 384, 7168, 64, 96, 64, 4, 4, 2, 2, 1, 0, False),
     (32, 7168, 2048, 32, 32, 64, 8, 1, 2, 1, 1, 0, False),
     (32, 2880, 2048, 32, 32, 64, 8, 2, 1, 2, 1, 0, False),
+    (1798, 6288, 7168, 256, 256, 64, 2, 1, 2, 4, 1, 0, True),
+    (576, 20480, 7168, 192, 256, 64, 2, 1, 4, 4, 1, 0, False),
+    (4032, 2880, 7168, 192, 256, 64, 2, 1, 4, 4, 1, 0, False),
+    (2079, 6288, 7168, 224, 256, 64, 2, 1, 2, 4, 1, 0, False),
+    (543, 6288, 7168, 128, 128, 64, 3, 1, 2, 2, 2, 1, False),
+    (635, 6288, 7168, 128, 128, 64, 3, 1, 4, 4, 1, 1, False),
+    (640, 6288, 7168, 128, 128, 64, 3, 1, 4, 4, 1, 1, False),
+    (4033, 2880, 7168, 256, 192, 64, 2, 1, 4, 4, 1, 0, False),
+    (3079, 8448, 7168, 288, 192, 64, 2, 1, 2, 4, 1, 0, False),
+    (4609, 3584, 7168, 320, 224, 64, 2, 1, 4, 2, 1, 2, False),
+    (5758, 2880, 7168, 320, 224, 64, 2, 1, 4, 2, 1, 16, False),
+    (5762, 2880, 7168, 224, 320, 64, 2, 1, 2, 4, 1, 8, False),
+    (1025, 8448, 7168, 224, 192, 64, 3, 1, 2, 6, 1, 0, False),
+    (2686, 2880, 7168, 160, 192, 64, 3, 1, 2, 4, 1, 16, False),
+    (2689, 3072, 512, 192, 192, 64, 3, 1, 3, 4, 1, 0, False),
+    (5381, 3072, 512, 320, 224, 64, 2, 1, 4, 2, 1, 4, False),
+    # Split-K tuner tiles. The second and third cases have partial DMA rounds.
+    (279, 7168, 35840, 320, 192, 64, 2, 5, 4, 2, 1, 0, False),
+    (312, 6288, 7168, 320, 192, 64, 2, 7, 4, 4, 1, 0, False),
+    (386, 6288, 7168, 400, 128, 64, 2, 4, 5, 2, 1, 0, False),
+    (322, 6288, 7168, 384, 192, 64, 2, 7, 8, 1, 1, 0, False),
 ]
 _CONCURRENT_COPY_MNK = [(8192, 8192, 128)]
+# (block_m, block_n, m_waves, n_waves)
+_CONCURRENT_COPY_TILES = [(256, 256, 2, 4)]
+# Small 2x2 tile: a wave has few instructions between its LDS reads and the next
+# barrier. Then a tile where one C store pass has fewer rows than one M step.
+_CONCURRENT_COPY_SMALL_MNK = [(995, 3584, 7168)]
+_CONCURRENT_COPY_SMALL_TILES = [(64, 64, 2, 2), (64, 256, 2, 2)]
 # GLM-5.3 / K3.1 Pro indexer wq_b: N = 32 heads * 128, K = q_lora_rank.
 _PRESHUFFLE_MNK = [(m, 4096, k) for m in (6, 32, 512) for k in (1536, 2048)] + [
     (33, 80, 1536),
@@ -406,18 +437,19 @@ def test_hgemm(m, n, k, dtype, policy, split_k):
 
 
 @benchmark()
-def test_hgemm_concurrent_copy(m, n, k, dtype):
-    # The HTI tail LDS race shows only with exactly two K tiles (no main loop) and
-    # memory traffic from another stream. Without split-K the output is
+def test_hgemm_concurrent_copy(m, n, k, dtype, block_m, block_n, m_waves, n_waves):
+    # An HTI LDS race (a read before its load is complete, or after the next load)
+    # shows best with memory traffic from another stream. Two K tiles run the tail
+    # only; more K tiles run the main loop. Without split-K the output is
     # deterministic, so every launch must match the idle-GPU output bitwise.
     tile = {
-        "block_m": 256,
-        "block_n": 256,
-        "block_k": k // 2,
+        "block_m": block_m,
+        "block_n": block_n,
+        "block_k": 64,
         "stages": 2,
         "split_k": 1,
-        "m_waves": 2,
-        "n_waves": 4,
+        "m_waves": m_waves,
+        "n_waves": n_waves,
         "k_waves": 1,
         "group_m": 0,
     }
@@ -433,6 +465,7 @@ def test_hgemm_concurrent_copy(m, n, k, dtype):
         atol=atol,
         msg="flydsl: idle hgemm",
     )
+    assert err == 0, f"idle hgemm: {err:.2%} of elements outside tolerance"
 
     side_stream = torch.cuda.Stream()
     src = torch.empty(256 << 20, dtype=torch.uint8, device="cuda")
@@ -1794,6 +1827,7 @@ def main():
             else (
                 _default_mnk()
                 + _CONCURRENT_COPY_MNK
+                + _CONCURRENT_COPY_SMALL_MNK
                 + [row[:3] for row in _MEMORY_TILES]
                 + _TUNED_MEMORY_MNK
                 + _BAND_MNK
@@ -1902,8 +1936,13 @@ def main():
             rows.append(test_hgemm(m, n, k, dtype, policy, split_k))
         summarize(f"flydsl_hgemm {dtype}", rows)
         rows = [
-            test_hgemm_concurrent_copy(m, n, k, dtype)
-            for m, n, k in _CONCURRENT_COPY_MNK
+            test_hgemm_concurrent_copy(m, n, k, dtype, *tile)
+            for (m, n, k), tile in itertools.chain(
+                itertools.product(_CONCURRENT_COPY_MNK, _CONCURRENT_COPY_TILES),
+                itertools.product(
+                    _CONCURRENT_COPY_SMALL_MNK, _CONCURRENT_COPY_SMALL_TILES
+                ),
+            )
             if (m, n, k) in wanted
         ]
         summarize(f"flydsl_hgemm {dtype} with a concurrent copy", rows)
