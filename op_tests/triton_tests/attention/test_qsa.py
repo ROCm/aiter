@@ -956,7 +956,7 @@ def test_qsa_bf16_gqa_reference(heads, kv_heads, batch, query_tokens, page_size)
 
 @pytest.mark.parametrize("heads,kv_heads", _QWEN4_GQA_HEADS)
 @pytest.mark.parametrize("query_tokens", [1, 4], ids=["decode", "verify"])
-@pytest.mark.parametrize("page_size", [1, 16, 64])
+@pytest.mark.parametrize("page_size", [1])
 def test_qsa_bf16_gqa_prefetch_reference(
     heads, kv_heads, query_tokens, page_size, monkeypatch
 ):

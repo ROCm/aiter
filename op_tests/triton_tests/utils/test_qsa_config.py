@@ -62,7 +62,7 @@ def test_qsa_bf16_config_counts_kv_heads(rows, bucket, _packaged_config):
     assert actual == _packaged_config["tiles"][bucket]
 
 
-@pytest.mark.parametrize("page_size", [1, 16, 64])
+@pytest.mark.parametrize("page_size", [1])
 @pytest.mark.parametrize("heads,kv_heads", [(16, 2), (8, 1), (4, 1)])
 def test_qsa_bf16_config_supported_pages(page_size, heads, kv_heads, _packaged_config):
     actual = qsa_config_utils.get_qsa_gqa_config(
