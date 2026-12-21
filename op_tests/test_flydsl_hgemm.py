@@ -397,8 +397,9 @@ def _small_m_cases():
         ),
         # A read directly
         (2, 512, 1024, dict(smbm, block_n=1, block_k=8, n_waves=8, k_waves=2)),
-        # A in LDS, K and N tails (N is not a multiple of the 16 columns of a workgroup)
-        (5, 520, 1000, dict(smbm, block_n=2, block_k=4, n_waves=8, k_waves=1)),
+        # A in LDS, K and N tails (N is not a multiple of the 16 columns of a workgroup); K = 1002 leaves two
+        # elements per row past the last 8-element vector, so A's scalar tail is staged into LDS too
+        (5, 520, 1002, dict(smbm, block_n=2, block_k=4, n_waves=8, k_waves=1)),
         # persistent over N: twice the workgroups of the CUs, so two turns
         (
             4,
