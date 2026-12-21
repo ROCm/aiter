@@ -154,7 +154,7 @@ def requires_flydsl_stage2_global_a(a: torch.Tensor) -> bool:
     return a.numel() * a.element_size() >= (1 << 32)
 
 
-def resolve_flydsl_stage2_tile_k(inter_dim: int, tile_k: int) -> int:
+def resolve_flydsl_stage2_tile_k(inter_dim: int, tile_k: int, warn: bool = True) -> int:
     """Return a ``tile_k`` that divides ``inter_dim``, preferring the caller value.
 
     For non-256-aligned ``inter_dim`` (e.g. DSV4 ``inter=640``) the stage2 K axis
@@ -163,6 +163,7 @@ def resolve_flydsl_stage2_tile_k(inter_dim: int, tile_k: int) -> int:
     default but logs a one-time warning, because it means ``tile_k=256`` is NOT
     tunable for such shapes: a tuned config that names a 256 kernel here actually
     runs 128. Tuners should not offer 256 candidates for non-256 ``inter_dim``.
+    Dispatch passes ``warn=False``: it only predicts the tile, and the launch warns.
     """
     inter_dim = int(inter_dim)
     tile_k = int(tile_k)
@@ -170,7 +171,8 @@ def resolve_flydsl_stage2_tile_k(inter_dim: int, tile_k: int) -> int:
         return tile_k
     auto = pick_flydsl_stage2_tile_k(inter_dim)
     if inter_dim % auto == 0:
-        _warn_tile_override("tile_k", inter_dim, tile_k, auto)
+        if warn:
+            _warn_tile_override("tile_k", inter_dim, tile_k, auto)
         return auto
     return tile_k
 
@@ -1684,13 +1686,13 @@ def _get_compiled_silu_fused(
     """Compile and cache the fused gate activation + quant + scale-sort kernel."""
     from aiter.ops.flydsl.kernels.silu_and_mul_fq import build_silu_and_mul_fq_module
 
-    return build_silu_and_mul_fq_module(
-        inter_dim,
-        topk,
-        quant_mode,
-        gui_layout,
-        act=act,
-        enable_bias=enable_bias,
+    return build_silu_and_mul_fq_module.lazy(
+        int(inter_dim),
+        int(topk),
+        str(quant_mode),
+        bool(gui_layout),
+        act=str(act),
+        enable_bias=bool(enable_bias),
     )
 
 
@@ -1699,7 +1701,7 @@ def _get_compiled_swiglu(inter_dim: int):
     """Compile and cache the fused swiglu_and_mul kernel (interleaved input)."""
     from aiter.ops.flydsl.kernels.swiglu_and_mul import build_swiglu_and_mul_module
 
-    return build_swiglu_and_mul_module(inter_dim)
+    return build_swiglu_and_mul_module.lazy(int(inter_dim))
 
 
 def flydsl_swiglu_and_mul_interleaved(

@@ -100,5 +100,7 @@ def run(call):
 
 
 # AITER_MOEV2=grouped_gfx1250 until its GPU differential passes on gfx1250.
-PATH = paths.Path(NAME, claims, run, entry="op", supported_archs=frozenset(GFX1250))
+PATH = paths.Path(
+    NAME, claims, run, entry="op", supported_archs=frozenset(GFX1250), tuned_tables=None
+)
 paths.register(PATH)

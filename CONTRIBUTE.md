@@ -418,7 +418,9 @@ PR titles carry two kinds of bracket tags.
 (`.github/workflows/pr-title-tags.yaml`) derives these from the files the PR
 changes and keeps them in sync on every push, so you don't need to add them
 yourself. The same components are also applied as PR labels (the title shows
-at most three; the labels carry the full set). Hand-written variants
+at most three; the labels carry the full set). Kernel-backend tags come first,
+ordered by how many lines the PR changes in each, so the first tag is the
+backend the PR is mostly about. Hand-written variants
 (`[TRITON]`, `[Gluon]`, `[CK_TILE]`, `[Doc]`, ...) are normalized to the
 canonical forms:
 
