@@ -84,6 +84,9 @@ ENV_NOT_CODE = frozenset(
         # its own factory arguments (v41_shared, its tile, shared_add).
         "AITER_MEGA_SHARED_IN",
         "AITER_MEGA_SHARED_PLAN",
+        # iod_locality.mode(): whether MoE weights are placed at load time; a
+        # GEMM reading a placed weight is keyed by its b_placed argument.
+        "AITER_IOD_PLACE",
         # FlyDSL's own cache.
         "FLYDSL_RUNTIME_CACHE_DIR",
         "FLYDSL_RUNTIME_ENABLE_CACHE",
