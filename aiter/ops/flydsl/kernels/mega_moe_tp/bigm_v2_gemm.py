@@ -221,16 +221,53 @@ class BigMV2LdsLayout:
         return 0
 
     @property
+    def _direct_resident_fits(self) -> bool:
+        full_h = hq_tile_bytes(self.inter_dim, self.h_dtype)
+        off_h_pad = 2 * TILE_M * (G2_TURN_N + 16)
+        needed = (
+            off_h_pad
+            + full_h
+            + self.hss_bytes
+            + max(self.xs_bytes, self.max_s8_bytes)
+            + 352
+        )
+        return ceildiv(needed, 256) * 256 <= MAX_LDS_OCC2
+
+    @property
+    def h_xs_overlay(self) -> bool:
+        """True when full H8 fits <= 80 KiB by overlaying XS on the last H8 kb-block
+        (written only after the final G1 K-loop finishes reading XS) and using a
+        256 B XOR-swizzled relay pitch (32 KiB vs 34 KiB)."""
+        if self.h_dtype != "fp8" or self._direct_resident_fits:
+            return False
+        off_h_swz = 2 * TILE_M * G2_TURN_N  # 32,768 B
+        if 2 * self.x_panel_bytes > off_h_swz:
+            return False
+        full_h = hq_tile_bytes(self.inter_dim, "fp8")
+        off_xs = off_h_swz + full_h - TILE_M * 128
+        off_s8 = off_h_swz + full_h
+        off_hss = (
+            ceildiv(max(off_xs + self.xs_bytes, off_s8 + self.max_s8_bytes), 16) * 16
+        )
+        off_claim = ceildiv(off_hss + self.hss_bytes, 16) * 16
+        total = ceildiv(off_claim + 32 + 320, 256) * 256
+        return total <= MAX_LDS_OCC2
+
+    @property
+    def relay_swizzle(self) -> bool:
+        return self.h_xs_overlay
+
+    @property
     def relay_pitch(self) -> int:
-        return G2_TURN_N + 16  # 272 B/row (bank-staggered)
+        return G2_TURN_N if self.relay_swizzle else (G2_TURN_N + 16)
 
     @property
     def relay_slot_bytes(self) -> int:
-        return TILE_M * self.relay_pitch  # 17,408 B
+        return TILE_M * self.relay_pitch
 
     @property
     def off_h(self) -> int:
-        return 2 * self.relay_slot_bytes  # 34,816 B
+        return 2 * self.relay_slot_bytes
 
     @property
     def xs_bytes(self) -> int:
@@ -249,41 +286,46 @@ class BigMV2LdsLayout:
 
     @property
     def h_resident_lds(self) -> bool:
-        if self.h_dtype != "fp4":
-            return False
-        full_h = hq_tile_bytes(self.inter_dim, "fp4")
-        needed = (
-            self.off_h
-            + full_h
-            + self.hss_bytes
-            + max(self.xs_bytes, self.max_s8_bytes)
-            + 352
-        )
-        return ceildiv(needed, 256) * 256 <= MAX_LDS_OCC2
+        return self._direct_resident_fits or self.h_xs_overlay
 
     @property
     def h_bytes(self) -> int:
         if self.h_resident_lds:
-            return hq_tile_bytes(self.inter_dim, "fp4")
+            return hq_tile_bytes(self.inter_dim, self.h_dtype)
         # 1 wide slice (up to 2 kb = 256 cols): 16,384 B (fp8) or 8,192 B (fp4)
         n_kb_slice = min(self.inter_dim // 128, 2)
         return n_kb_slice * TILE_M * (128 if self.h_dtype == "fp8" else 64)
 
     @property
     def off_hss(self) -> int:
+        if self.h_xs_overlay:
+            return (
+                ceildiv(
+                    max(self.off_xs + self.xs_bytes, self.off_s8 + self.max_s8_bytes),
+                    16,
+                )
+                * 16
+            )
         return self.off_h + self.h_bytes
 
     @property
     def off_xs(self) -> int:
+        if self.h_xs_overlay:
+            return self.off_h + self.h_bytes - TILE_M * 128
         return ceildiv(self.off_hss + self.hss_bytes, 16) * 16
 
     @property
     def off_s8(self) -> int:
+        if self.h_xs_overlay:
+            return self.off_h + self.h_bytes
         return self.off_xs
 
     @property
     def off_claim(self) -> int:
-        raw = self.off_xs + max(self.xs_bytes, self.max_s8_bytes)
+        if self.h_xs_overlay:
+            raw = self.off_hss + self.hss_bytes
+        else:
+            raw = self.off_xs + max(self.xs_bytes, self.max_s8_bytes)
         return ceildiv(raw, 16) * 16
 
     @property
@@ -595,6 +637,8 @@ def build_bigm_v2_producers(
     hq_tbytes = hq_tile_bytes(inter_dim, h_dtype)
     hss_tbytes = hss_tile_bytes(inter_dim)
     h_res_lds = lds_layout.h_resident_lds
+    h_xs_overlay = lds_layout.h_xs_overlay
+    relay_swizzle = lds_layout.relay_swizzle
     # Pin all FP4 H fragments in VGPRs across turns when n_kb <= 5 (<= 80 VGPRs -> <= 224 total)
     pin_h_regs = (not is_fp8_h) and (n_kb <= 5)
 
@@ -1215,6 +1259,11 @@ def build_bigm_v2_producers(
                             g1_slices[sl_idx + 1][0], g1_slices[sl_idx + 1][1]
                         )
                     )
+                elif const_expr(h_xs_overlay):
+                    # Ensure all 4 waves finished reading OFF_XS before final slice
+                    # overlays its H8 block onto dead XS LDS.
+                    wait_lgkm0()
+                    gpu.barrier()
 
                 # ---- Slice epilogue: activation + 1x32 MXFP4/MXFP8 requant -> OFF_H & OFF_HSS ----
                 hss_wr_lane = (w * i32(16) + l16) * i32(4)
@@ -1282,11 +1331,12 @@ def build_bigm_v2_producers(
 
                         hv = act_vals[g_i]
                         if const_expr(is_fp8_h):
+                            h_kb_off = (kb if h_res_lds else p) * 8192
                             for jj in range_constexpr(2):
                                 pk32 = fp8x4_pack(hv[4 * jj : 4 * jj + 4], qscale)
                                 lds_st(
                                     L,
-                                    i32(OFF_H + p * 8192 + g_i * 2048) + hq_wr_base[jj],
+                                    i32(OFF_H + h_kb_off + g_i * 2048) + hq_wr_base[jj],
                                     pk32,
                                     align=4,
                                 )
@@ -1343,15 +1393,30 @@ def build_bigm_v2_producers(
             gpu.barrier()
 
             if const_expr(h_res_lds):
-                rd_fp4 = (
-                    w * i32(1024)
-                    + l16 * i32(64)
-                    + ((kgrp ^ (l16.shrui(i32(1)) & i32(3))) * i32(16))
-                )
-                for kb in range_constexpr(n_kb):
-                    v_f4 = lds_ld(L, i32(OFF_H + kb * 4096) + rd_fp4, V4I, 16)
-                    soff_hq = uni(i32(kb * 4096) + w * i32(1024))
-                    bst(v_f4, rhq_tile, v_l16b, soff_hq, AUX_SC1)
+                if const_expr(is_fp8_h):
+                    l16_m7 = l16 & i32(7)
+                    rd_lo = w * i32(2048) + l16 * i32(128) + ((kgrp ^ l16_m7) * i32(16))
+                    rd_hi = (
+                        w * i32(2048)
+                        + l16 * i32(128)
+                        + (((i32(4) + kgrp) ^ l16_m7) * i32(16))
+                    )
+                    for kb in range_constexpr(n_kb):
+                        v_lo = lds_ld(L, i32(OFF_H + kb * 8192) + rd_lo, V4I, 16)
+                        v_hi = lds_ld(L, i32(OFF_H + kb * 8192) + rd_hi, V4I, 16)
+                        soff_hq = uni(i32(kb * 8192) + w * i32(2048))
+                        bst(v_lo, rhq_tile, v_l16b, soff_hq, AUX_SC1)
+                        bst(v_hi, rhq_tile, v_l16b, soff_hq + i32(1024), AUX_SC1)
+                else:
+                    rd_fp4 = (
+                        w * i32(1024)
+                        + l16 * i32(64)
+                        + ((kgrp ^ (l16.shrui(i32(1)) & i32(3))) * i32(16))
+                    )
+                    for kb in range_constexpr(n_kb):
+                        v_f4 = lds_ld(L, i32(OFF_H + kb * 4096) + rd_fp4, V4I, 16)
+                        soff_hq = uni(i32(kb * 4096) + w * i32(1024))
+                        bst(v_f4, rhq_tile, v_l16b, soff_hq, AUX_SC1)
 
             hss_v4_cnt = hss_tbytes // 16
             for r_i in range_constexpr(0, hss_v4_cnt, THREADS_PER_CTA):
@@ -1397,7 +1462,8 @@ def build_bigm_v2_producers(
         h_ld_aux = AUX_SC1_NT if (not h_from_lds and is_last_win) else AUX_SC1
         s8_str = s8_row_stride(d_win)
         s8_pitch = lds_layout.s8_lds_pitch(d_win)
-        use_lds_h = h_from_lds and h_res_lds
+        use_lds_h = h_res_lds and (h_from_lds or is_fp8_h)
+        stage_h8_lds = is_fp8_h and h_res_lds and (not h_from_lds)
         # Full-turn double-buffered W2 for n_kb <= 3 FP4 (768-cy prefetch shadow across 48 MFMAs)
         full_turn_w2 = (not w8) and (not is_fp8_h) and (n_kb <= 3)
         w2_k_row_b = inter_dim if w8 else (inter_dim // 2)
@@ -1495,13 +1561,54 @@ def build_bigm_v2_producers(
                         )
                 hs_regs.append(row_hs)
 
-            # H fragments (pinned in registers for FP4 n_kb <= 5; streamed for FP8 / large I)
+            # H fragments (pinned in registers for FP4 n_kb <= 5; direct LDS for resident FP8/FP4)
             h_swz_off = l16 * i32(64) + (
                 (kgrp ^ (l16.shrui(i32(1)) & i32(3))) * i32(16)
             )
+            l16_m7 = l16 & i32(7)
+            h8_swz_lo = l16 * i32(128) + ((kgrp ^ l16_m7) * i32(16))
+            h8_swz_hi = l16 * i32(128) + (((i32(4) + kgrp) ^ l16_m7) * i32(16))
+
+            # Stage full H8 from global h_q into OFF_H ONCE per tile in w1/w2 so all
+            # turns read H8 from LDS instead of reloading 24-40 KiB/turn from global!
+            if const_expr(stage_h8_lds):
+                st_lo = w * i32(2048) + h8_swz_lo
+                st_hi = w * i32(2048) + h8_swz_hi
+                h8_lds_loads = []
+                for kb_s in range_constexpr(n_kb):
+                    soff_hq = uni(i32(kb_s * 8192) + w * i32(2048))
+                    h8_lds_loads.append(
+                        (
+                            bld(rhq_tile, v_l16b, soff_hq, V4I, h_ld_aux),
+                            bld(rhq_tile, v_l16b, soff_hq + i32(1024), V4I, h_ld_aux),
+                        )
+                    )
+                for kb_s in range_constexpr(n_kb):
+                    lds_st(
+                        L,
+                        i32(OFF_H + kb_s * 8192) + st_lo,
+                        h8_lds_loads[kb_s][0],
+                        align=16,
+                    )
+                    lds_st(
+                        L,
+                        i32(OFF_H + kb_s * 8192) + st_hi,
+                        h8_lds_loads[kb_s][1],
+                        align=16,
+                    )
+                wait_lgkm0()
+                gpu.barrier()
 
             def ld_h_kb(kb_idx):
                 if const_expr(is_fp8_h):
+                    if const_expr(use_lds_h):
+                        out = []
+                        for gi in range_constexpr(N_M_GROUPS):
+                            base = i32(OFF_H + kb_idx * 8192 + gi * 2048)
+                            lo = lds_ld(L, base + h8_swz_lo, V4I, 16)
+                            hi = lds_ld(L, base + h8_swz_hi, V4I, 16)
+                            out.append(cat8(lo, hi))
+                        return out
                     out = []
                     for gi in range_constexpr(N_M_GROUPS):
                         soff = i32(kb_idx * 8192 + gi * 2048)
@@ -1622,8 +1729,42 @@ def build_bigm_v2_producers(
                 v_p8_voff.append(r_off + l16 * i32(16))
 
             # Relay read/write & S8 write lane offsets
-            rel_rd_off = (w * i32(16) + kgrp) * i32(RELAY_PITCH) + l16 * i32(16)
-            rel_wr_off = l16 * i32(RELAY_PITCH) + w * i32(64) + kgrp * i32(4)
+            if const_expr(relay_swizzle):
+                rel_rd_swz = [
+                    (w * i32(16) + i32(m * 4) + kgrp) * i32(RELAY_PITCH)
+                    + ((l16 ^ (i32(m * 4) + kgrp)) * i32(16))
+                    for m in range(4)
+                ]
+                rel_wr_swz = [
+                    l16 * i32(RELAY_PITCH)
+                    + (((w * i32(4) + i32(c_w)) ^ l16) * i32(16))
+                    + kgrp * i32(4)
+                    for c_w in range(4)
+                ]
+            else:
+                rel_rd_off = (w * i32(16) + kgrp) * i32(RELAY_PITCH) + l16 * i32(16)
+                rel_wr_off = l16 * i32(RELAY_PITCH) + w * i32(64) + kgrp * i32(4)
+
+            def rel_rd_lds(m_idx: int, slot_off):
+                if const_expr(relay_swizzle):
+                    return i32(OFF_RELAY) + slot_off + rel_rd_swz[m_idx]
+                return i32(OFF_RELAY + m_idx * 4 * RELAY_PITCH) + slot_off + rel_rd_off
+
+            def rel_wr_lds(gi_idx: int, q_idx: int, jj_idx: int, slot_off):
+                if const_expr(relay_swizzle):
+                    return (
+                        i32(OFF_RELAY + gi_idx * 16 * RELAY_PITCH)
+                        + slot_off
+                        + rel_wr_swz[2 * q_idx + jj_idx]
+                    )
+                return (
+                    i32(
+                        OFF_RELAY + gi_idx * 16 * RELAY_PITCH + 32 * q_idx + 16 * jj_idx
+                    )
+                    + slot_off
+                    + rel_wr_off
+                )
+
             s8_wr_base = i32(OFF_S8) + l16 * i32(s8_pitch) + w * i32(2)
 
             zero = fx.full(4, 0.0, fx.Float32)
@@ -1675,9 +1816,7 @@ def build_bigm_v2_producers(
                             st_pair = [
                                 lds_ld(
                                     L,
-                                    i32(OFF_RELAY + (m_lo + dm) * 4 * RELAY_PITCH)
-                                    + prev_rel_off
-                                    + rel_rd_off,
+                                    rel_rd_lds(m_lo + dm, prev_rel_off),
                                     V4I,
                                     16,
                                 )
@@ -1815,9 +1954,7 @@ def build_bigm_v2_producers(
                                 st_frags = [
                                     lds_ld(
                                         L,
-                                        i32(OFF_RELAY + m * 4 * RELAY_PITCH)
-                                        + prev_rel_off
-                                        + rel_rd_off,
+                                        rel_rd_lds(m, prev_rel_off),
                                         V4I,
                                         16,
                                     )
@@ -1919,14 +2056,7 @@ def build_bigm_v2_producers(
                             pk32 = fp8x4_pack(f8[4 * jj : 4 * jj + 4], qscale)
                             lds_st(
                                 L,
-                                i32(
-                                    OFF_RELAY
-                                    + gi * 16 * RELAY_PITCH
-                                    + 32 * q_i
-                                    + 16 * jj
-                                )
-                                + cur_rel_off
-                                + rel_wr_off,
+                                rel_wr_lds(gi, q_i, jj, cur_rel_off),
                                 pk32,
                                 align=4,
                             )
@@ -1988,7 +2118,7 @@ def build_bigm_v2_producers(
             fin_st = [
                 lds_ld(
                     L,
-                    i32(OFF_RELAY + m * 4 * RELAY_PITCH) + fin_rel_off + rel_rd_off,
+                    rel_rd_lds(m, fin_rel_off),
                     V4I,
                     16,
                 )

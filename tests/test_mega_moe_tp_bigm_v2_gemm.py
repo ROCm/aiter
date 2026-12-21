@@ -118,14 +118,26 @@ def test_lds_layout_fits_occ2_and_disjoint(
     )
     assert lay.total_bytes <= MAX_LDS_OCC2
     assert 2 * lay.x_panel_bytes <= lay.off_h
-    assert lay.off_h + lay.h_bytes <= lay.off_hss
-    assert lay.off_hss + lay.hss_bytes <= lay.off_xs
-    assert lay.off_xs + max(lay.xs_bytes, lay.max_s8_bytes) <= lay.off_claim
+    assert 2 * lay.relay_slot_bytes <= lay.off_h
+    if lay.h_xs_overlay:
+        # G1 slices 0..last-1 write [off_h, off_xs), disjoint from XS; G2 reads all H
+        # [off_h, off_s8), disjoint from S8; HSS sits above both XS and S8.
+        assert lay.off_h + lay.h_bytes - TILE_M * 128 == lay.off_xs
+        assert lay.off_h + lay.h_bytes == lay.off_s8
+        assert lay.off_xs + lay.xs_bytes <= lay.off_hss
+        assert lay.off_s8 + lay.max_s8_bytes <= lay.off_hss
+        assert lay.off_hss + lay.hss_bytes <= lay.off_claim
+    else:
+        assert lay.off_h + lay.h_bytes <= lay.off_hss
+        assert lay.off_hss + lay.hss_bytes <= lay.off_xs
+        assert lay.off_xs + max(lay.xs_bytes, lay.max_s8_bytes) <= lay.off_claim
     assert lay.off_claim + 32 <= lay.off_args
     assert lay.off_args + 160 <= lay.total_bytes
     if h_dtype == "fp4" and inter_dim <= 768:
         assert lay.h_resident_lds
-    if h_dtype == "fp8":
+    if h_dtype == "fp8" and inter_dim <= 640:
+        assert lay.h_resident_lds
+    if h_dtype == "fp8" and inter_dim >= 768:
         assert not lay.h_resident_lds
 
 

@@ -1328,8 +1328,11 @@ def test_bigm_h_dtype_validation_and_lds(monkeypatch):
     max_w = max(default_d_windows(5120))
     lay_h8 = BigMV2LdsLayout(5120, 640, max_w, "fp8", "fp8")
     lay_h4 = BigMV2LdsLayout(5120, 640, max_w, "fp8", "fp4")
+    lay_h8_big = BigMV2LdsLayout(6144, 768, max(default_d_windows(6144)), "fp8", "fp8")
     assert hq_tile_bytes(640, "fp4") == hq_tile_bytes(640, "fp8") // 2
-    assert lay_h4.h_resident_lds and not lay_h8.h_resident_lds
+    assert lay_h4.h_resident_lds and not lay_h4.h_xs_overlay
+    assert lay_h8.h_resident_lds and lay_h8.h_xs_overlay
+    assert not lay_h8_big.h_resident_lds
     assert lay_h4.total_bytes <= MAX_LDS_OCC2 and lay_h8.total_bytes <= MAX_LDS_OCC2
 
 
