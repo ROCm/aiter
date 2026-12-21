@@ -795,11 +795,19 @@ class TestGfx950FlydslMemoryCandidates(unittest.TestCase):
                 name.replace("gfx950", "gfx1250"),
             ):
                 self.assertIsNone(get_flydsl_hgemm_kernel_params(invalid), invalid)
+        for m in (1, 8, 16, 24, 32, 48, 64, 80, 96):
+            config = band_stream_config(m, 22528, 1536)
+            self.assertIsNotNone(config)
+            self.assertEqual(config["block_n"], 96)
         for m, n, k in (
             (0, 18432, 1536),
             (129, 18432, 1536),
             (16, 18440, 1536),
             (16, 18432, 1664),
+            (0, 22528, 1536),
+            (97, 22528, 1536),
+            (112, 22528, 1536),
+            (128, 22528, 1536),
         ):
             self.assertIsNone(band_stream_config(m, n, k))
 

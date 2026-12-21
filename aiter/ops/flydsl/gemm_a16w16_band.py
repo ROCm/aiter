@@ -23,7 +23,10 @@ _BANDS = (
 
 
 def band_stream_config(m, n, k):
-    if not (0 < m <= 128 and (n, k) in ((18432, 1536), (20480, 7168))):
+    if not (
+        (0 < m <= 128 and (n, k) in ((18432, 1536), (20480, 7168)))
+        or (0 < m <= 96 and (n, k) == (22528, 1536))
+    ):
         return None
     row = next(row for row in _BANDS if m <= row[0])
     _, bm, bn, stages, wm, wn, stagger, _, _ = row
