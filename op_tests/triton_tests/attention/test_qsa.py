@@ -911,25 +911,38 @@ _QWEN4_GQA_HEADS = [(16, 2), (8, 1), (4, 1)]
 
 def _bf16_gqa_reference(q, k, v, selected, table, requests):
     """FP32 attention over the valid physical slots of each query."""
-    out = torch.zeros(q.shape, dtype=torch.float32, device="cuda")
+    if q.shape[0] == 0 or selected.shape[1] == 0 or 0 in table.shape or k.shape[0] == 0:
+        return torch.zeros(q.shape, dtype=torch.float32, device="cuda")
+
+    logical = selected.long()
+    pages = logical // k.shape[1]
+    valid = (
+        (requests[:, None] >= 0)
+        & (requests[:, None] < table.shape[0])
+        & (logical >= 0)
+        & (pages < table.shape[1])
+    )
+    physical = table[
+        requests.long().clamp(0, table.shape[0] - 1)[:, None],
+        pages.clamp(0, table.shape[1] - 1),
+    ].long()
+    valid &= (physical >= 0) & (physical < k.shape[0])
+    physical = physical.clamp(0, k.shape[0] - 1)
+    offsets = logical % k.shape[1]
+    kv_mask = valid[:, :, None, None]
+    keys = k[physical, offsets].float().masked_fill(~kv_mask, 0.0)
+    values = v[physical, offsets].float().masked_fill(~kv_mask, 0.0)
+
+    # Keep the KV-head axis separate so shared K/V are not repeated per Q head.
     group = q.shape[1] // k.shape[2]
-    for row in range(q.shape[0]):
-        request = int(requests[row])
-        if request < 0 or request >= table.shape[0]:
-            continue
-        logical = selected[row].long()
-        valid = (logical >= 0) & (logical // k.shape[1] < table.shape[1])
-        logical = logical[valid]
-        physical = table[request, logical // k.shape[1]].long()
-        valid = (physical >= 0) & (physical < k.shape[0])
-        physical, logical = physical[valid], logical[valid]
-        if physical.numel() == 0:
-            continue
-        keys = k[physical, logical % k.shape[1]].float().repeat_interleave(group, 1)
-        values = v[physical, logical % v.shape[1]].float().repeat_interleave(group, 1)
-        scores = torch.einsum("hd,nhd->hn", q[row].float(), keys) / 16
-        out[row] = torch.einsum("hn,nhd->hd", scores.softmax(-1), values)
-    return out
+    query = q.float().reshape(q.shape[0], k.shape[2], group, q.shape[2])
+    scores = torch.einsum("thgd,tnhd->thgn", query, keys) / 16
+    score_mask = valid[:, None, None, :]
+    scores = scores.masked_fill(~score_mask, -float("inf"))
+    # Give empty rows a finite softmax input, then zero all their weights.
+    scores = torch.where(valid.any(dim=-1)[:, None, None, None], scores, 0.0)
+    probabilities = scores.softmax(-1).masked_fill(~score_mask, 0.0)
+    return torch.einsum("thgn,tnhd->thgd", probabilities, values).reshape(q.shape)
 
 
 @pytest.mark.parametrize("heads,kv_heads", _QWEN4_GQA_HEADS)
