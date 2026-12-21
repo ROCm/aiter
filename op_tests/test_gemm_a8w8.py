@@ -1177,18 +1177,36 @@ def run_int8_4wave_dispatch_checks():
 # per-token x and per-channel W scales. Rows are (m, n, k) with n the gate-up
 # width 2 * d.
 #
-# Each check bounds |out - y| per element, y the fp64 reference, by a rounding
-# term and an accumulation term. The GEMM sums fp8 products in fp32 inside MFMA
-# instructions, so G's error scales with E_G, the sum of the absolute products,
-# not with G: the stock 8-wave GEMM stays below 2^-17 E_G (MI350X, K 512 and
-# 3072). Through y = silu(G) * U that bounds y's error by SWIGLU_ACC_TOL *
-# (|silu'(G)| E_G |U| + |silu(G)| E_U), 8x margin.
+# The correctness checks and the summary table bound |out - y| per element,
+# y the fp64 reference, by a rounding term and an accumulation term. The GEMM
+# accumulates fp8 products into fp32 with MFMA instructions, so G's error
+# scales with E_G, the sum of the absolute products, not with G.
+#
+# These bounds assume G's error below 2^-17 E_G and U's below 2^-17 E_U.
+# Through y = silu(G) * U, SWIGLU_ACC_TOL * (|silu'(G)| E_G |U| +
+# |silu(G)| E_U) then bounds y's error with an 8x margin.
+#
+# Measured on MI350X, on 128 rows of operands from this file's generator at
+# M 4116, N 18432, K 3072: the fused kernel's largest errors are 2^-18.68 E_G
+# in G and 2^-18.81 E_U in U.
+#
+# Real activations can exceed 2^-17 E_G. On gate-up inputs captured, as
+# reported, from black-forest-labs/flux-3-image-klein-base (MI350X, K 3072):
+# - of the fused kernel's G values on 128 rows of each of 495 calls, 0.8 %
+#   exceeded 2^-17 E_G;
+# - 361 of those 583,925,760 values exceeded 2^-14 E_G, the largest
+#   2^-13.1 E_G;
+# - of its U values there, 0.18 % exceeded 2^-17 E_U and 144 exceeded
+#   2^-14 E_U, the largest 2^-13.3 E_U;
+# - on 128 rows of each of 33 of those calls, 1 of 38,928,384 outputs fell
+#   outside swiglu_fused_bound.
 SWIGLU_ACC_TOL = 2**-14
 # A rounding to bf16 moves a value by at most 2^-8 of it (half an ulp); 2^-10
 # more covers the fp32 scale products and silu formula.
 SWIGLU_BF16_RTOL = 2**-8 + 2**-10
-# silu(g) is 0 in fp32 below g = -88 (exp(-g) overflows), where the true value
-# is below 2^-120 |u|; 2^-100 of the row's largest value covers it.
+# Below g = -88, the true y = silu(g) * u is below 2^-120 |u|; 2^-100 of the
+# row's largest value covers it. In fp32, silu(g) is 0 from about g = -88.72
+# down, where exp(-g) overflows.
 SWIGLU_FLOOR = 2**-100
 
 
