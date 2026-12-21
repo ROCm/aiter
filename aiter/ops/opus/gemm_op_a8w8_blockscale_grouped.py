@@ -35,7 +35,8 @@ Dispatch. Every entry point computes every valid request. The OPUS kernels (PATH
 gfx950 device with the grouped images built, a / b in its e4m3 encoding (float8_e4m3fn) and
     M-grouped: K a positive multiple of 128; a and d rows contiguous; b K-contiguous [G, N, K]
         (NT) or N-contiguous [G, K, N] (NN) and b_scale stored as b; a_scale M-contiguous
-        (storage [KB, M], e.g. per_1x128 quant with transpose_scale); G <= 4096 (contiguous);
+        (storage [KB, M], e.g. per_1x128 quant with transpose_scale); a scale dimension of one
+        block has no storage order (a_scale [M, 1] is taken as stored); G <= 4096 (contiguous);
     K-grouped: a, b, the scales and the matrices of d row-major; c with the strides of d;
     a contiguous layout tensor, and shapes inside the kernels' 32-bit offsets and grid limits.
 A valid request outside that (a K tail, another scale or operand layout, another device, a

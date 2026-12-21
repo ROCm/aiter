@@ -701,6 +701,18 @@ static bool opus_self_overlapping(const aiter_tensor_t& t)
   }
   return false;
 }
+
+// The pitch between the rows of a scale the kernels read as rows of cols contiguous blocks, or -1 when it is
+// not stored that way. A dimension of one block has no storage order, so its stride is not looked at: one row
+// has the pitch of its length, as x_scale [M, 1] (K = 128) has however it is strided.
+static int64_t opus_scale_row_pitch(int64_t rows, int64_t cols, int64_t row_stride, int64_t col_stride)
+{
+  if (cols > 1 && col_stride != 1)
+    return -1;
+  if (rows <= 1)
+    return cols;
+  return row_stride >= cols ? row_stride : -1;
+}
 #endif
 
 // FP8 blockscale M-grouped GEMM (DeepGEMM m_grouped, fwd NT / dgrad NN): E8M0 x_scale 1x128 (storage [K/128, M]),
@@ -782,18 +794,17 @@ int opus_gemm_a8w8_blockscale_grouped_launch(
   OPUS_A8W8_BS_GROUPED_TAKES(!b_t || (WQ.stride(1) == 1 && WQ.stride(2) >= N),
                              OPUS_A8W8_BS_GROUPED_UNSUPPORTED_LAYOUT,
                              ": WQ must be K-contiguous [G, N, K] or N-contiguous [G, K, N]");
-  OPUS_A8W8_BS_GROUPED_TAKES(
-      b_t ? (w_scale.stride(1) == 1 && w_scale.stride(2) >= n128)
-          : (w_scale.stride(2) == 1 && w_scale.stride(1) >= k128),
-      OPUS_A8W8_BS_GROUPED_UNSUPPORTED_LAYOUT,
-      ": w_scale must have the layout of WQ ([G, ceil(N/128), K/128] or [G, K/128, ceil(N/128)])");
   const int64_t ldb = b_t ? WQ.stride(2) : WQ.stride(1);
-  const int64_t ldsfb = b_t ? w_scale.stride(2) : w_scale.stride(1);
+  const int64_t ldsfb = b_t ? opus_scale_row_pitch(k128, n128, w_scale.stride(2), w_scale.stride(1))
+                            : opus_scale_row_pitch(n128, k128, w_scale.stride(1), w_scale.stride(2));
+  OPUS_A8W8_BS_GROUPED_TAKES(
+      ldsfb > 0, OPUS_A8W8_BS_GROUPED_UNSUPPORTED_LAYOUT,
+      ": w_scale must have the layout of WQ ([G, ceil(N/128), K/128] or [G, K/128, ceil(N/128)])");
   OPUS_A8W8_BS_GROUPED_TAKES(XQ.stride(-1) == 1 && lda >= K && Y.stride(-1) == 1 && ldc >= N,
                              OPUS_A8W8_BS_GROUPED_UNSUPPORTED_LAYOUT, ": XQ and Y rows must be contiguous");
-  const int64_t ldsfa = x_scale.stride(-1);
+  const int64_t ldsfa = opus_scale_row_pitch(k128, M, x_scale.stride(-1), x_scale.stride(-2));
   OPUS_A8W8_BS_GROUPED_TAKES(
-      x_scale.stride(-2) == 1 && ldsfa >= M, OPUS_A8W8_BS_GROUPED_UNSUPPORTED_LAYOUT,
+      ldsfa > 0, OPUS_A8W8_BS_GROUPED_UNSUPPORTED_LAYOUT,
       ": x_scale must be M-contiguous (storage [K/128, M], e.g. per_1x128 quant with transpose_scale)");
   // Bounds. The kernel keeps a group of B, its scales, a batch of x_scale and the pitches in 32-bit ints. The
   // groups of w_scale may overlap (stride(0) 0: one broadcast scale); a group's range is its shape's.

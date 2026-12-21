@@ -323,12 +323,18 @@ Every entry point computes every valid request. The OPUS kernels take:
 - M-grouped: `K` a positive multiple of 128; the rows of `a` / `d` contiguous,
   at any row pitch; `b` K-contiguous `[G, N, K]` or N-contiguous `[G, K, N]`
   with `b_scale` stored the same way; `a_scale` M-contiguous (storage
-  `[KB, M]`, e.g. per_1x128 quant with `transpose_scale`); at most 4096 groups
-  (contiguous);
+  `[KB, M]`, e.g. per_1x128 quant with `transpose_scale`); a scale dimension
+  of one block has no storage order, so `a_scale` `[M, 1]` (`K = 128`) is
+  taken however it is strided; at most 4096 groups (contiguous);
 - K-grouped: `a`, `b`, the scales and the matrices of `d` row-major, of any
   widths and row pitches; `c` with the strides of `d`, or `d` itself;
 - a contiguous layout tensor, and shapes inside the kernels' 32-bit byte
   offsets and plan / grid limits.
+
+The kernels read nothing past a tensor: the loads of `a`, `b`, `c` and the
+scales are bounded by the tensor (what lies past it reads as 0) and the layout
+is indexed inside its length. Odd widths and a tensor that ends its device
+allocation are taken like any other.
 
 A valid request outside that (a K tail, `K = 0`, another scale or operand
 layout, a CPU tensor or another GPU, the other e4m3 encoding, a bound) is

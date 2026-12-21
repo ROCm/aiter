@@ -48,7 +48,9 @@ The dispatch, without a pin: K tails with the scale of their partial block, K = 
 operand, output and layout-tensor strides, more groups than the plan keeps, segment and offset
 bounds, CPU tensors and the other fp8 encoding run on the backup for the reason the wrapper
 reports, next to the closest request the kernels take; pinned to the kernels such a request
-raises and writes nothing. An invalid request is a ValueError on either path. The per-group
+raises and writes nothing. The kernels take a scale with one block along a dimension however
+it is strided, and an operand, scale or layout tensor that ends its device allocation on a
+page boundary. An invalid request is a ValueError on either path. The per-group
 views: mixed (M_g, N_g) such as (1, 129), (127, 257), (257, 17) with their own K_g and R_g,
 and groups of one shape as views of packed tensors.
 
@@ -197,13 +199,37 @@ def k_grouped_inputs(rows, m, n, *, device=DEV, fp8=None):
 
 
 def by_rows(t):
-    """t stored row-major (the same values)."""
-    return t.contiguous()
+    """t stored row-major in a tensor of its own (the same values). Its strides are those of a
+    new tensor of its shape, a dimension of one element included."""
+    return torch.empty_like(t, memory_format=torch.contiguous_format).copy_(t)
 
 
 def by_columns(t):
     """t with its last two dimensions stored the other way round (the same values)."""
-    return t.transpose(-1, -2).contiguous().transpose(-1, -2)
+    return by_rows(t.transpose(-1, -2)).transpose(-1, -2)
+
+
+def at_allocation_end(t):
+    """t, stored as it is (row-major, or its last two dimensions the other way round), on the
+    last bytes of a new device allocation that ends on a page boundary: a load that passes the
+    end of t passes the end of the allocation."""
+    by_cols = not t.is_contiguous()
+    stored = t.transpose(-1, -2) if by_cols else t
+    assert stored.is_contiguous(), (t.shape, t.stride())
+    torch.cuda.empty_cache()
+    cached = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+    # More than every cached block, in the allocator's 2 MiB steps of a large request: it has
+    # to make a new allocation of exactly this size.
+    nbytes = (max(cached, 16 << 20) // (2 << 20) + 1) * (2 << 20)
+    buf = torch.zeros(nbytes, dtype=torch.uint8, device=t.device)
+    size = stored.numel() * stored.element_size()
+    view = buf[nbytes - size :].view(stored.dtype).view(stored.shape).copy_(stored)
+    end = buf.data_ptr() + nbytes
+    segments = torch.cuda.memory_snapshot()
+    assert end % 4096 == 0 and any(
+        seg["address"] + seg["total_size"] == end for seg in segments
+    ), "the view does not end a new device allocation on a page boundary"
+    return view.transpose(-1, -2) if by_cols else view
 
 
 def every_other(t):
@@ -254,9 +280,8 @@ def run_torch_k_grouped(
     if magnitude:
         a, b = a.to(dtype).abs(), b.to(dtype).abs()
     first, _ = k_first_rows(rows)
-    r_total = a.size(
-        0
-    )  # the last scale block can be partial (one group given by its rows)
+    # the last scale block can be partial (one group given by its rows)
+    r_total = a.size(0)
     sa = e8m0_value(a_scale, dtype).repeat_interleave(ALIGN, 0)[:r_total]
     sb = e8m0_value(b_scale, dtype).repeat_interleave(ALIGN, 0)[:r_total]
     af, bf = a.to(dtype) * sa, b.to(dtype) * sb
@@ -381,6 +406,9 @@ _M_GROUPED = {
     "nt": m_grouped_fp8_blockscale_gemm_nt_contiguous,
     "nn": m_grouped_fp8_blockscale_gemm_nn_contiguous,
 }
+
+
+_VIEWS = {"nt": grouped_fp8_blockscale_gemm_nt, "nn": grouped_fp8_blockscale_gemm_nn}
 
 
 def run_m_grouped(kind, a, a_scale, b, b_scale, d, group, **kwargs):
@@ -512,11 +540,8 @@ def check_broadcast_b_scale():
     """One b_scale (and one b) shared by every group through expand (stride(0) == 0) gives the
     result of the same scale stored G times: a group's range of scales comes from its shape, not
     from the distance to the next group. N spans several tiles (256 and 128 wide)."""
-    rows, k, max_m = (
-        [100, 300, 256],
-        384,
-        320,
-    )  # max_m: a multiple of 16 (the x_scale pitch)
+    # max_m: a multiple of 16 (the x_scale pitch)
+    rows, k, max_m = [100, 300, 256], 384, 320
     g = len(rows)
     layout, first = m_layout(rows)
     for kind, n in itertools.product(("nt", "nn", "masked"), (512, 384)):
@@ -831,8 +856,8 @@ def m_dispatch_case(
     kind,
     reason,
     why,
-    n,
-    k,
+    n=257,
+    k=384,
     *,
     rows=(1, 0, 127, 129, 257),
     padded=False,
@@ -879,18 +904,17 @@ def m_dispatch_case(
         backend=OPUS,
         error=RuntimeError,
     )
-    assert bool((d == SENTINEL).all()) and guards_intact(
-        buf
-    ), f"{tag}: refused, wrote d"
+    unwritten = bool((d == SENTINEL).all()) and guards_intact(buf)
+    assert unwritten, f"{tag}: refused, wrote d"
 
 
 def k_dispatch_case(
     tag,
     reason,
     why,
-    m,
-    n,
-    rows,
+    m=129,
+    n=257,
+    rows=(300, 0, 1, 129),
     *,
     dtype=dtypes.bf16,
     source=None,
@@ -950,215 +974,100 @@ def check_backup_dispatch():
     """Valid requests at the edges of what the kernels take, no backend pinned: each runs where
     the dispatch notes say, for the reason they give (off gfx950: all on the backup, for the
     device), and is compared group by group. Next to a request the kernels do not take, the
-    closest one they do."""
+    closest one they do. A case: (name, reason or None for the kernels, their objection when
+    pinned to them, what differs from the plain request)."""
     # shape: a K that is not whole blocks of 128, with the scale of its last, partial block
     for kind, n, k in itertools.product(_KINDS, (17, 129, 257), (1, 100, 129, 200)):
         for padded in (False,) if kind == "masked" else (False, True):
-            m_dispatch_case(
-                f"K tail n={n} k={k} padded={padded}",
-                kind,
-                "shape",
-                "multiple of 128",
-                n,
-                k,
-                padded=padded,
-            )
-    for kind in _KINDS:
+            tag = f"K tail n={n} k={k} padded={padded}"
+            m_dispatch_case(tag, kind, "shape", "multiple of 128", n, k, padded=padded)
+    flipped = {"b": by_columns, "b_scale": by_columns}
+    strided = {"group": every_other}
+    m_cases = (
         # shape: no K at all, every row of a group is zeros
-        m_dispatch_case("K = 0", kind, "shape", "multiple of 128", 129, 0)
+        ("K = 0", "shape", "multiple of 128", {"k": 0}),
         # layout: an operand, a scale, d or the group tensor stored another way
-        m_dispatch_case(
-            "row-major a_scale",
-            kind,
-            "layout",
-            "x_scale must be M-contiguous",
-            257,
-            384,
-            a_scale=by_rows,
-        )
-        m_dispatch_case(
-            "column-major a",
-            kind,
-            "layout",
-            "rows must be contiguous",
-            257,
-            384,
-            a=by_columns,
-        )
-        m_dispatch_case(
-            "b_scale stored unlike b",
-            kind,
-            "layout",
-            "w_scale must have the layout of WQ",
-            257,
-            384,
-            b_scale=by_columns,
-        )
-        m_dispatch_case(
-            "d with a column stride",
-            kind,
-            "layout",
-            "rows must be contiguous",
-            257,
-            384,
-            col_step=2,
-        )
-        m_dispatch_case(
-            "strided group tensor",
-            kind,
-            "layout",
-            "group tensor must be contiguous",
-            257,
-            384,
-            group=every_other,
-        )
-        # the weight and its scale both stored the other way round are the other kernel's
-        m_dispatch_case(
-            "b and b_scale stored the other way",
-            kind,
-            None,
-            None,
-            257,
-            384,
-            b=by_columns,
-            b_scale=by_columns,
-        )
+        ("row-major a_scale", "layout", "M-contiguous", {"a_scale": by_rows}),
+        ("column-major a", "layout", "rows must be contiguous", {"a": by_columns}),
+        ("b_scale stored unlike b", "layout", "layout of WQ", {"b_scale": by_columns}),
+        ("d of column stride 2", "layout", "rows must be contiguous", {"col_step": 2}),
+        ("strided group tensor", "layout", "group tensor must be contiguous", strided),
+        # the weight and its scale both stored the other way are the other kernel's operands
+        ("b and b_scale stored the other way", None, None, flipped),
+        # a scale dimension of one block has no storage order: taken however it is strided
+        ("row-major a_scale, K = 128", None, None, {"k": 128, "a_scale": by_rows}),
+        ("row-major a_scale, one row", None, None, {"rows": (1,), "a_scale": by_rows}),
+        ("b_scale unlike b, N = 17", None, None, {"n": 17, "b_scale": by_columns}),
+        ("b_scale unlike b, K = 128", None, None, {"k": 128, "b_scale": by_columns}),
         # device
-        m_dispatch_case(
-            "CPU tensors", kind, "device", "(device)", 129, 200, device="cpu"
-        )
-        m_dispatch_case(
-            "the other e4m3 encoding",
-            kind,
-            "device",
-            "(device)",
-            129,
-            256,
-            fp8=OTHER_FP8,
-        )
+        ("CPU tensors", "device", "(device)", {"k": 200, "device": "cpu"}),
+        ("the other e4m3 encoding", "device", "(device)", {"fp8": OTHER_FP8}),
+    )
+    for kind, (tag, reason, why, change) in itertools.product(_KINDS, m_cases):
+        m_dispatch_case(tag, kind, reason, why, **change)
     # bounds: one group more than the contiguous plan kernel keeps, one row per group (masked
     # has no plan); a row pitch past the kernel's 32-bit offsets
     for kind, groups in itertools.product(_KINDS, (4096, 4097)):
-        over = kind != "masked" and groups > 4096
-        m_dispatch_case(
-            f"{groups} groups",
-            kind,
-            "bounds" if over else None,
-            "(bounds)" if over else None,
-            17,
-            128,
-            rows=[1] * groups,
-        )
+        reason, why = None, None
+        if kind != "masked" and groups > 4096:
+            reason, why = "bounds", "(bounds)"
+        tag = f"{groups} groups"
+        m_dispatch_case(tag, kind, reason, why, 17, 128, rows=[1] * groups)
     for kind, pitch in itertools.product(("nt", "nn"), (1 << 22, 1 << 23)):
-        over = pitch > (2**31 - 1) // 256
-        m_dispatch_case(
-            f"a row pitch of {pitch}",
-            kind,
-            "bounds" if over else None,
-            "32-bit offsets" if over else None,
-            17,
-            128,
-            rows=(1, 0, 3),
-            a=functools.partial(pitched, pitch=pitch),
-        )
+        reason, why = None, None
+        if pitch > (2**31 - 1) // 256:
+            reason, why = "bounds", "32-bit offsets"
+        wide = functools.partial(pitched, pitch=pitch)
+        tag = f"a row pitch of {pitch}"
+        m_dispatch_case(tag, kind, reason, why, 17, 128, rows=(1, 0, 3), a=wide)
+    # An operand, a scale or the group tensor that ends its device allocation on a page boundary:
+    # the kernels read nothing past it (the last 16 bytes of a row of odd width, the rows of
+    # the last tile below the last row).
+    for kind, name in itertools.product(
+        _KINDS, ("a", "a_scale", "b", "b_scale", "group")
+    ):
+        tag = f"{name} ends its device allocation"
+        m_dispatch_case(tag, kind, None, None, **{name: at_allocation_end})
 
-    rows, m, n = (300, 0, 1, 129), 129, 257
-    fp32 = dtypes.fp32
-    # layout: an operand, the scales, the source or grouped_layout stored another way
-    k_dispatch_case(
-        "column-major a", "layout", "must be row-major", m, n, rows, a=by_columns
+    def adds(source):
+        return {"dtype": dtypes.fp32, "source": source}
+
+    scales = {"a_scale": by_columns, "b_scale": by_columns}
+    in_place = {"b": by_columns, **adds("d")}
+    on_cpu = {"device": "cpu", **adds("strided as d")}
+    k_cases = (
+        # layout: an operand, the scales, the source or grouped_layout stored another way
+        ("column-major a", "layout", "row-major", {"a": by_columns}),
+        ("column-major b, d += d", "layout", "row-major", in_place),
+        ("column-major scales", "layout", "row-major", scales),
+        ("a source strided unlike d", "layout", "strides of Y", adds("contiguous")),
+        ("a source strided as d", None, None, adds("strided as d")),
+        ("strided grouped_layout", "layout", "contiguous", {"layout": every_other}),
+        # device
+        ("CPU tensors", "device", "(device)", on_cpu),
+        ("the other e4m3 encoding", "device", "(device)", {"fp8": OTHER_FP8}),
     )
-    k_dispatch_case(
-        "column-major b, d += d",
-        "layout",
-        "must be row-major",
-        m,
-        n,
-        rows,
-        dtype=fp32,
-        source="d",
-        b=by_columns,
-    )
-    k_dispatch_case(
-        "column-major scales",
-        "layout",
-        "must be row-major",
-        m,
-        n,
-        rows,
-        a_scale=by_columns,
-        b_scale=by_columns,
-    )
-    k_dispatch_case(
-        "a source strided unlike d",
-        "layout",
-        "C must have the strides of Y",
-        m,
-        n,
-        rows,
-        dtype=fp32,
-        source="contiguous",
-    )
-    k_dispatch_case(
-        "a source strided as d",
-        None,
-        None,
-        m,
-        n,
-        rows,
-        dtype=fp32,
-        source="strided as d",
-    )
-    k_dispatch_case(
-        "strided grouped_layout",
-        "layout",
-        "grouped_layout must be contiguous",
-        m,
-        n,
-        rows,
-        layout=every_other,
-    )
+    for tag, reason, why, change in k_cases:
+        k_dispatch_case(tag, reason, why, **change)
+    for name in ("a", "a_scale", "b", "b_scale", "layout"):
+        tag = f"{name} ends its device allocation"
+        k_dispatch_case(tag, None, None, **{name: at_allocation_end})
     # bounds: the segments of one group fill their 16-bit count; an unsplit group (bf16 d) of
     # more rows than 32-bit offsets reach at a row pitch of 4 MiB (383)
     for segs in (65534, 65535):
-        over = segs > 65534
-        k_dispatch_case(
-            f"{segs} segments",
-            "bounds" if over else None,
-            "at most 65534" if over else None,
-            1,
-            1,
-            [segs * ALIGN],
-            dtype=fp32,
-            source="d",
-            seg_len=ALIGN,
-        )
-    for sizes in ([256, 256], [384, 128]):
-        over = max(sizes) > 383
-        k_dispatch_case(
-            f"groups of {sizes} rows 4 MiB apart",
-            "bounds" if over else None,
-            "(bounds)" if over else None,
-            17,
-            n,
-            sizes,
-            a=functools.partial(pitched, pitch=1 << 22),
-        )
-    # device
-    k_dispatch_case(
-        "CPU tensors",
-        "device",
-        "(device)",
-        m,
-        n,
-        rows,
-        dtype=fp32,
-        source="strided as d",
-        device="cpu",
-    )
-    k_dispatch_case(
-        "the other e4m3 encoding", "device", "(device)", m, n, rows, fp8=OTHER_FP8
-    )
+        reason, why = None, None
+        if segs > 65534:
+            reason, why = "bounds", "at most 65534"
+        tag = f"{segs} segments"
+        rows = [segs * ALIGN]
+        k_dispatch_case(tag, reason, why, 1, 1, rows, seg_len=ALIGN, **adds("d"))
+    wide = functools.partial(pitched, pitch=1 << 22)
+    for rows in ([256, 256], [384, 128]):
+        reason, why = None, None
+        if max(rows) > 383:
+            reason, why = "bounds", "(bounds)"
+        tag = f"groups of {rows} rows 4 MiB apart"
+        k_dispatch_case(tag, reason, why, 17, 257, rows, a=wide)
 
 
 def check_invalid_requests():
@@ -1169,32 +1078,26 @@ def check_invalid_requests():
     def sentinel(*shape, dtype=dtypes.bf16):
         return torch.full(shape, SENTINEL, dtype=dtype, device=DEV)
 
-    def refused(
-        tag,
-        match,
-        call,
-        d,
-        paths=({"backend": None}, {"backend": OPUS}, {"backend": PER_GROUP}),
-    ):
+    # either path, pinned or not
+    any_path = ({"backend": None}, {"backend": OPUS}, {"backend": PER_GROUP})
+    # where the host reads the layout: the backup, and a launch with check_layout=True
+    reads_layout = ({"backend": PER_GROUP}, {"backend": None, "check_layout": True})
+
+    def refused(tag, match, call, d, paths=any_path):
         for kwargs in paths:
             _raises(match, call, **kwargs)
         torch.cuda.synchronize()
         assert bool((d == SENTINEL).all()), f"{tag}: a refused request wrote d"
 
     bf16, fp32 = dtypes.bf16, dtypes.fp32
-    # the host reads the layout: on the backup, and before a launch with check_layout=True
-    reads_layout = ({"backend": PER_GROUP}, {"backend": None, "check_layout": True})
     rows, n = (64, 0, 100), 129
     g, max_m = len(rows), max(rows)
     # K = 256 is a request of the kernels, K = 200 of the backup
     for kind, k in itertools.product(_KINDS, (256, 200)):
         a, a_scale, b, b_scale = m_grouped_inputs(kind, rows, n, k, max_m)
         if kind == "masked":
-            group, shape = torch.tensor(rows, dtype=torch.int32, device=DEV), (
-                g,
-                max_m,
-                n,
-            )
+            group = torch.tensor(rows, dtype=torch.int32, device=DEV)
+            shape = (g, max_m, n)
         else:
             group, shape = m_layout(rows)[0], (a.size(0), n)
         good = {"a": a, "a_scale": a_scale, "b": b, "b_scale": b_scale, "group": group}
@@ -1221,40 +1124,16 @@ def check_invalid_requests():
         }
         for tag, (match, change) in cases.items():
             r = {"d": sentinel(*shape), **good, **change}
-
-            def call(r=r, kind=kind, **kwargs):
-                run_m_grouped(
-                    kind,
-                    r["a"],
-                    r["a_scale"],
-                    r["b"],
-                    r["b_scale"],
-                    r["d"],
-                    r["group"],
-                    **kwargs,
-                )
-
+            call = functools.partial(run_m_grouped, kind, **r)
             refused(f"m_grouped {kind} k={k} {tag}", match, call, r["d"])
         if kind == "masked":
             continue
         # a layout outside the contract: an id >= G, a group in two runs
-        d = sentinel(*shape)
         for match, row, group_id in (("must be < G", 5, g), ("not consecutive", -1, 0)):
-            bad = group.clone()
-            bad[row] = group_id
-
-            def call(bad=bad, kind=kind, d=d, good=good, **kwargs):
-                _M_GROUPED[kind](
-                    good["a"],
-                    good["a_scale"],
-                    good["b"],
-                    good["b_scale"],
-                    d,
-                    bad,
-                    **kwargs,
-                )
-
-            refused(f"m_grouped {kind} k={k} layout", match, call, d, reads_layout)
+            r = {"d": sentinel(*shape), **good, "group": group.clone()}
+            r["group"][row] = group_id
+            call = functools.partial(run_m_grouped, kind, **r)
+            refused(f"m_grouped {kind} k={k} layout", match, call, r["d"], reads_layout)
 
     rows, m = (300, 0, 129), 17
     a, a_scale, b, b_scale, layout = k_grouped_inputs(rows, m, n)
@@ -1300,32 +1179,23 @@ def check_invalid_requests():
     # a layout past the rows of a / b
     r = {"d": sentinel(*shape, dtype=fp32), **good}
     r["grouped_layout"] = torch.tensor([300, 0, 300], dtype=torch.int32, device=DEV)
-    refused(
-        "k_grouped layout",
-        "a / b have R",
-        functools.partial(launch, **r),
-        r["d"],
-        reads_layout,
-    )
+    call = functools.partial(launch, **r)
+    refused("k_grouped layout", "a / b have R", call, r["d"], reads_layout)
 
     # a backend these entry points do not have
-    a, a_scale, b, b_scale = m_grouped_inputs("nt", rows, n, 128)
-    d = sentinel(a.size(0), n)
-    _raises(
-        "backend must be",
-        m_grouped_fp8_blockscale_gemm_nt_contiguous,
-        a,
-        a_scale,
-        b,
-        b_scale,
-        d,
-        m_layout(rows)[0],
-        backend="native",
-    )
+    unknown = ({"backend": "native"},)
     r = {"d": sentinel(*shape, dtype=fp32), **good}
-    _raises("backend must be", launch, **r, backend="native")
-    torch.cuda.synchronize()
-    assert bool((d == SENTINEL).all()) and bool((r["d"] == SENTINEL).all())
+    call = functools.partial(launch, **r)
+    refused("k_grouped backend", "backend must be", call, r["d"], unknown)
+    for kind in _KINDS:
+        a, a_scale, b, b_scale = m_grouped_inputs(kind, rows, n, 128, max(rows))
+        if kind == "masked":
+            group = torch.tensor(rows, dtype=torch.int32, device=DEV)
+            d = sentinel(len(rows), max(rows), n)
+        else:
+            group, d = m_layout(rows)[0], sentinel(a.size(0), n)
+        call = functools.partial(run_m_grouped, kind, a, a_scale, b, b_scale, d, group)
+        refused(f"m_grouped {kind} backend", "backend must be", call, d, unknown)
 
 
 def check_grouped_views():
@@ -1337,24 +1207,17 @@ def check_grouped_views():
     bf16, fp32 = dtypes.bf16, dtypes.fp32
     mixed = (PER_GROUP, "shape")
     shapes = ((1, 129), (127, 257), (257, 17), (0, 33))  # (M_g, N_g)
-    for kind, ks in itertools.product(
-        ("nt", "nn"), ((128,) * len(shapes), (100, 384, 129, 1))
-    ):
+    whole_blocks, tails = (128,) * len(shapes), (100, 384, 129, 1)  # K_g
+    for kind, ks in itertools.product(_VIEWS, (whole_blocks, tails)):
         tag = f"views {kind} K_g={ks}"
         # one group each: a [M_g, K_g], b [1, N_g, K_g] (nn: [1, K_g, N_g]) and their scales
-        a, a_scale, b, b_scale = zip(
-            *(
-                m_grouped_inputs(kind, [m], n, k, padded=False)
-                for (m, n), k in zip(shapes, ks)
-            )
-        )
+        groups = [
+            m_grouped_inputs(kind, [m], n, k, padded=False)
+            for (m, n), k in zip(shapes, ks)
+        ]
+        a, a_scale, b, b_scale = zip(*groups)
         bufs, d = zip(*(guarded(shape, bf16) for shape in shapes))
-        views = (
-            grouped_fp8_blockscale_gemm_nn
-            if kind == "nn"
-            else grouped_fp8_blockscale_gemm_nt
-        )
-        views(a, a_scale, [w[0] for w in b], [s[0] for s in b_scale], d)
+        _VIEWS[kind](a, a_scale, [w[0] for w in b], [s[0] for s in b_scale], d)
         assert grouped_mod.last_dispatch == mixed, (tag, grouped_mod.last_dispatch)
         for i, (rows, _) in enumerate(shapes):
             ref, mag = m_grouped_expect(
@@ -1366,26 +1229,14 @@ def check_grouped_views():
     # weight gradient: a[g] [R_g, M_g], b[g] [R_g, N_g], the scales [ceil(R_g / 128), ...]
     shapes = ((1, 129), (127, 257), (257, 17), (3, 5))  # (M_g, N_g)
     k_rows = (5, 0, 300, 128)  # R_g
-    a, a_scale, b, b_scale = [], [], [], []
+    groups, expect = [], []
     for r, (m, n) in zip(k_rows, shapes):
-        x, sx, w, sw, _ = k_grouped_inputs(
-            [r], m, n
-        )  # whole blocks of rows: cut to R_g
-        a, a_scale, b, b_scale = (
-            [*a, x[:r]],
-            [*a_scale, sx],
-            [*b, w[:r]],
-            [*b_scale, sw],
-        )
-    expect = [
-        tuple(
-            x[0]
-            for x in k_grouped_expect(
-                a[i], a_scale[i], b[i], b_scale[i], [r], torch.float64
-            )
-        )
-        for i, r in enumerate(k_rows)
-    ]
+        # whole blocks of rows: cut to R_g
+        x, sx, w, sw, _ = k_grouped_inputs([r], m, n)
+        groups.append((x[:r], sx, w[:r], sw))
+        ref, mag = k_grouped_expect(*groups[-1], [r], torch.float64)
+        expect.append((ref[0], mag[0]))
+    a, a_scale, b, b_scale = zip(*groups)
     for dtype, source in ((bf16, None), (fp32, None), (fp32, "c"), (fp32, "d")):
         tag = f"views tn {dtype} source={source}"
         bufs, d = zip(*(guarded(shape, dtype) for shape in shapes))
@@ -1406,17 +1257,12 @@ def check_grouped_views():
     # GEMM per group as well, with their result.
     packed = (PER_GROUP, "layout")
     rows, n, k = (1, 127, 0, 257, 129), 129, 384
-    for kind in ("nt", "nn"):
+    for kind, views in _VIEWS.items():
         tag = f"views {kind} of packed rows"
         a, a_scale, b, b_scale = m_grouped_inputs(kind, rows, n, k, padded=False)
         layout, first = m_layout(rows, padded=False)
         runs = [slice(r0, r0 + r) for r, r0 in zip(rows, first)]
         buf, d = guarded((a.size(0), n), bf16)
-        views = (
-            grouped_fp8_blockscale_gemm_nn
-            if kind == "nn"
-            else grouped_fp8_blockscale_gemm_nt
-        )
         views(
             [a[run] for run in runs],
             [a_scale[run] for run in runs],
@@ -1480,32 +1326,21 @@ def check_grouped_views():
         "d": [d[run] for run in runs],
     }
     last = len(rows) - 1
+    whole = {"a": [a], "a_scale": [a_scale], "b": [b], "b_scale": [b_scale], "d": [d]}
+    narrow_d = [*good["d"][:-1], d[runs[-1], :-1]]
+    short_scale = [*good["a_scale"][:-1], a_scale[runs[-1], :1]]
     for match, change in (
         ("one view per group", {"b": good["b"][:-1]}),
-        (
-            "must be 2-D",
-            {"a": [a], "a_scale": [a_scale], "b": [b], "b_scale": [b_scale], "d": [d]},
-        ),
-        (f"group {last} needs", {"d": [*good["d"][:-1], d[runs[-1], :-1]]}),
-        (
-            f"group {last} needs",
-            {"a_scale": [*good["a_scale"][:-1], a_scale[runs[-1], :1]]},
-        ),
+        ("must be 2-D", whole),
+        (f"group {last} needs", {"d": narrow_d}),
+        (f"group {last} needs", {"a_scale": short_scale}),
         ("d must be", {"d": [y.to(fp32) for y in good["d"]]}),
         ("overlap", {"d": [*good["d"][:-1], d[:1].expand(rows[-1], n)]}),
     ):
         _raises(match, grouped_fp8_blockscale_gemm_nt, **{**good, **change})
     x, sx, w, sw, _ = k_grouped_inputs([ALIGN], 3, 4)
-    _raises(
-        "c needs fp32 d",
-        grouped_fp8_blockscale_gemm_tn,
-        [x],
-        [sx],
-        [w],
-        [sw],
-        [d[:3, :4]],
-        [torch.zeros(3, 4, device=DEV)],
-    )
+    tn = ([x], [sx], [w], [sw], [d[:3, :4]], [torch.zeros(3, 4, device=DEV)])
+    _raises("c needs fp32 d", grouped_fp8_blockscale_gemm_tn, *tn)
     torch.cuda.synchronize()
     assert bool((d == SENTINEL).all()), "views that do not match wrote d"
 
