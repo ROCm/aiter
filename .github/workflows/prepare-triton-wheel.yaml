@@ -79,18 +79,28 @@ jobs:
           path: triton_wheels
           key: ${{ steps.triton_cache_key.outputs.cache_key }}
 
+      - name: Pull Triton source image
+        if: steps.restore_triton_wheel.outputs.cache-hit != 'true'
+        id: pull_triton_source_image
+        continue-on-error: true
+        uses: ./.github/actions/pull-docker-image
+        with:
+          image: ${{ inputs.docker-image }}
+
       - name: Download Triton wheel
         if: steps.restore_triton_wheel.outputs.cache-hit != 'true'
         id: download_triton_wheel
         env:
           DOCKER_IMAGE: ${{ inputs.docker-image }}
+          PULL_SOURCE_IMAGE_OUTCOME: ${{ steps.pull_triton_source_image.outcome }}
           TRITON_DEFAULT_ROCM_VERSION: "7.2.0"
         run: |
           set -euo pipefail
           rm -rf triton_wheels
 
-          if bash .github/scripts/docker_pull_with_retry.sh "${DOCKER_IMAGE}"; then
+          if [ "${PULL_SOURCE_IMAGE_OUTCOME}" = "success" ]; then
             if docker run --rm \
+              --pull=never \
               -v "${GITHUB_WORKSPACE}:/workspace" \
               -w /workspace \
               "${DOCKER_IMAGE}" \
